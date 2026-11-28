@@ -1,8 +1,8 @@
 /*
  * test_ui_boot.c -- the UI booted as the kernel boots it (BootLoadUI)
- * from a GEOS top (GUBTOP, with Berkeley in USERDATA/FONT) with
- * "[ui] specific = motif": the UI's process starts the system on
- * the host video driver hostvid ("[screen 0]"), its own application and
+ * from a GEOS top (GUBTOP, with Berkeley and Cooper Black, TrueType,
+ * in USERDATA/FONT) with "[ui] specific = motif": the UI's process
+ * starts the system on the host video driver hostvid ("[screen 0]"), its own application and
  * field, the system field, and the application uiboot (Geode/uiboot.goc)
  * of "[ui] execOnStartup", whose primary window holds a display group
  * with a document window.  Where the display is X11, on a screen of its
@@ -35,12 +35,14 @@
 extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   hostvid_geode[], vidmem_geode[], berkeley_fnt[],
 			   text_geode[], styles_geode[], sound_geode[],
-			   stream_geode[], tsnddrv_geode[];
+			   stream_geode[], tsnddrv_geode[], truetype_geode[],
+			   cooper_ttf[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
 			   text_geode_size, styles_geode_size, sound_geode_size,
-			   stream_geode_size, tsnddrv_geode_size;
+			   stream_geode_size, tsnddrv_geode_size,
+			   truetype_geode_size, cooper_ttf_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -111,6 +113,7 @@ typedef struct {
     word		UBS_ssc;
     word		UBS_txc;
     word		UBS_psc;
+    word		UBS_fc;
 } UBState;
 
 static int fails;
@@ -360,6 +363,11 @@ int main(int argc, char **argv)
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
+    /* an outline font for the font controller (step 341) */
+    Put("USERDATA/FONT/TTF", NULL, 0);
+    Put("USERDATA/FONT/TTF/cooper.ttf", cooper_ttf, cooper_ttf_size);
+    Put("SYSTEM/FONT", NULL, 0);
+    Put("SYSTEM/FONT/truetype.geo", truetype_geode, truetype_geode_size);
     /* for the file selector */
     Put("DOCUMENT", NULL, 0);
     Put("DOCUMENT/FSTEST", NULL, 0);
@@ -615,6 +623,16 @@ int main(int argc, char **argv)
 	step(340);
 	printf("point size controller: %u\n", st->UBS_psc);
 	CHECK(st->UBS_psc == 63);
+	/* the font controller: the font lists, a font from the short
+	 * list shown in the lists and the sample */
+	step(341);
+	TimerSleep(30);
+	step(342);
+	TimerSleep(30);
+	step(343);
+	step(344);
+	printf("font controller: %u\n", st->UBS_fc);
+	CHECK(st->UBS_fc == 63);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

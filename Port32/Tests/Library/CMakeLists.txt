@@ -54,7 +54,7 @@ geos_add_test(library.ui.motif test_ui_motif DISPLAY)
 # "[ui] execOnStartup" with a document window
 geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text
-                        sound stream tsnddrv
+                        sound stream tsnddrv truetype cooper
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)

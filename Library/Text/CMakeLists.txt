@@ -33,6 +33,7 @@ geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
                    MarginControlUI ParaAttrControlUI DropCapControlUI
                    HyphenationControlUI HyphenationControlToolboxUI
                    PointSizeControlUI PointSizeControlToolboxUI
+                   FontControlUI FontControlToolboxUI
                    AppTCMonikerResource AppTMMonikerResource
                    AppTCGAMonikerResource ControlStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI

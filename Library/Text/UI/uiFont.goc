@@ -1,9 +1,168 @@
 /*
- * uiFont.goc -- after uiFont.asm: so far GetFeaturesAndChildBlock, the
- * helper of the text controllers that is in uiFont.asm.  FontControlClass
- * follows.
+ * uiFont.goc -- after uiFont.asm:
+ * FontControlClass, the font controller: a short list of fonts (a menu),
+ * the font viewer (a long list with a sample text) and a tool list.  The
+ * lists are built when the UI is duplicated, from GrEnumFonts or from a
+ * custom menu in the .ini file ("fontmenu", "fonttool": 4 hex digits per
+ * font ID, in the object's category or in [system]); they are rebuilt
+ * when fonts are added or deleted (GCNSLT_FONT_CHANGES).  A font that is
+ * not available is shown as the first available one of its family.
+ * Also GetFeaturesAndChildBlock, the helper of the text controllers.
  */
 @include "textInt.goh"
+@include "uiManagerUI.goh"
+@include "textUI.goh"
+#include <font.h>
+#include <initfile.h>
+@include <gcnlist.goh>
+
+@classdecl FontControlClass;
+
+#define FID_FAMILY_MASK		0x0FFF
+#define FID_MAKER_DIVISIONS	0x1000
+
+#define MAX_SHORT_LIST_FONTS	MAX_MENU_FONTS
+#define MAX_LONG_LIST_FONTS	MAX_FONTS
+
+static const GCNListType fcLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_CHAR_ATTR_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_FONT_CHANGE }
+};
+
+static const NotificationType fcNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_CHAR_ATTR_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_FONT_CHANGE }
+};
+
+static GenControlChildInfo fcChildren[2];
+static GenControlFeaturesInfo fcFeatures[2];		/* bit 0 first */
+static GenControlChildInfo fcTools[1];
+static GenControlFeaturesInfo fcToolFeatures[1];
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    TC_SetChild(&fcChildren[0], @ShortFontsList, FCF_SHORT_LIST,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&fcChildren[1], @MoreFontsBox, FCF_LONG_LIST,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetFeature(&fcFeatures[0], @MoreFontsBox, @LongFontsName);
+    TC_SetFeature(&fcFeatures[1], @ShortFontsList, @ShortFontsName);
+    TC_SetChild(&fcTools[0], @FontToolList, FCTF_TOOL_LIST,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetFeature(&fcToolFeatures[0], @FontToolList, @PopupFontsName);
+}
+
+@method FontControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    info->GCBI_initFileKey = "font";
+    info->GCBI_gcnList = fcLists;
+    info->GCBI_gcnCount = ARRAY_LEN(fcLists, GCNListType);
+    info->GCBI_notificationList = fcNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(fcNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @FCName;
+    info->GCBI_dupBlock = OptrToHandle(@ShortFontsList);
+    info->GCBI_childList = fcChildren;
+    info->GCBI_childCount = ARRAY_LEN(fcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = fcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(fcFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = FC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@FontToolList);
+    info->GCBI_toolList = fcTools;
+    info->GCBI_toolCount = ARRAY_LEN(fcTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = fcToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(fcToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = FC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* the sample text of the font viewer in the font */
+static void UpdateFontSample(MemHandle childBlock, word font)
+{
+    optr sample = TC_In(childBlock, @FontSampleTextDisplay);
+
+    @call sample::MSG_VIS_TEXT_SET_FONT_ID(font, 0,
+					   VIS_TEXT_RANGE_SELECTION);
+}
+
+/* the font of the text or of a font notification; one that is not
+ * available is shown as the first available one of its family (by
+ * maker), else no selection */
+@method FontControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    word font, ind, id;
+
+    (void) pself; (void) manufID;
+    if (changeID == GWNT_TEXT_CHAR_ATTR_CHANGE) {
+	VisTextNotifyCharAttrChange *n = MemLock(data);
+
+	font = n->VTNCAC_charAttr.VTCA_fontID;
+	ind = n->VTNCAC_charAttrDiffs.VTCAD_diffs & VTCAF_MULTIPLE_FONT_IDS;
+    } else {
+	NotifyFontChange *n = MemLock(data);
+
+	font = n->NFC_fontID;
+	ind = n->NFC_diffs;
+    }
+    MemUnlock(data);
+    if (GrCheckFontAvailID(FEF_OUTLINES, 0, font) == FID_INVALID) {
+	id = font & FID_FAMILY_MASK;
+	for (;;) {
+	    if (GrCheckFontAvailID(FEF_OUTLINES, 0, id) != FID_INVALID) {
+		font = id;
+		break;
+	    }
+	    if ((word) (id + FID_MAKER_DIVISIONS) < id) {
+		font = (word) -1;
+		break;
+	    }
+	    id += FID_MAKER_DIVISIONS;
+	}
+    }
+    if (toolboxFeatures & FCTF_TOOL_LIST)
+	SendListSetExcl(TC_In(toolBlock, @FontToolList), font, ind);
+    if (features & FCF_SHORT_LIST)
+	SendListSetExcl(TC_In(childBlock, @ShortFontsList), font, ind);
+    if (features & FCF_LONG_LIST) {
+	SendListSetExcl(TC_In(childBlock, @LongFontsList), font, ind);
+	UpdateFontSample(childBlock, font);
+    }
+}
+
+static void SetFont(optr o, word font)
+{
+    GenControlOutputActionEvent(o,
+	@record null::MSG_VIS_TEXT_SET_FONT_ID(font, 0,
+					       VIS_TEXT_RANGE_SELECTION));
+}
+
+@method FontControlClass, MSG_FC_SET_FONT
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    SetFont(oself, selection);
+}
+
+@method FontControlClass, MSG_FC_SET_FONT_FROM_LIST
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    SetFont(oself, selection);
+}
+
+@method FontControlClass, MSG_FC_USER_CHANGED_FONT_FROM_LIST
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    UpdateFontSample(GetFeaturesAndChildBlock(oself, NULL), selection);
+}
 
 /* GetFeaturesAndChildBlock: the features and the block of the
  * controller's UI */
@@ -15,4 +174,173 @@ MemHandle GetFeaturesAndChildBlock(optr controller, WordFlags *features)
     if (features)
 	*features = t->TGCI_features;
     return t->TGCI_childBlock;
+}
+
+/* an entry of a font list: the name, the font ID its identifier */
+static void CreateFontListEntry(optr list, const FontEnumStruct *f)
+{
+    optr item = UserCreateItem(list, f->FES_name, TRUE);
+
+    UserAddItemToGroup(list, item, f->FES_ID);
+}
+
+/* the default moniker font first, when it exists */
+static void AddUIFont(optr list)
+{
+    FontEnumStruct f;
+    word size;
+
+    UserGetDefaultMonikerFont(&f.FES_ID, &size);
+    if (GrGetFontName(f.FES_ID, f.FES_name))
+	CreateFontListEntry(list, &f);
+}
+
+/* the list of the fonts of the type (up to max) */
+static void FontCreateList(optr list, word max, FontEnumFlags type,
+			   Boolean uiFont)
+{
+    MemHandle buf;
+    FontEnumStruct *f;
+    word n, i;
+
+    buf = MemAlloc(max * sizeof(FontEnumStruct), HF_DYNAMIC, HAF_LOCK);
+    if (!buf)
+	return;
+    f = MemDeref(buf);
+    n = GrEnumFonts(f, max, type, 0);
+    if (n) {
+	if (uiFont)
+	    AddUIFont(list);
+	for (i = 0; i < n; i++)
+	    CreateFontListEntry(list, &f[i]);
+    }
+    MemFree(buf);
+}
+
+/* the string of the key in the category, downcased: FALSE when none */
+static Boolean CheckFontKey(const char *category, const char *key,
+			    MemHandle *block, word *size)
+{
+    return !InitFileReadStringBlock(category, key, block,
+		IFCC_DOWNCASE << IFRF_CHAR_CONVERT_OFFSET, size);
+}
+
+/* a value of 4 lower case hex digits */
+static word GetValueFromHexString(const char *s)
+{
+    word v = 0, i;
+
+    for (i = 0; i < 4; i++, s++)
+	v = (word) ((v << 4) |
+		    (*s <= '9' ? *s - '0' : *s - 'a' + 10));
+    return v;
+}
+
+/* a custom font menu from the key in the object's category, else in
+ * [system]: TRUE when built (a key with an empty string is no menu) */
+static Boolean CreateCustomFontMenu(optr o, const char *key, optr list)
+{
+    char category[INI_CATEGORY_BUFFER_SIZE];
+    MemHandle block;
+    word size, n;
+    const char *s;
+    FontEnumStruct f;
+    Boolean built = FALSE;
+
+    UserGetInitFileCategory(o, category);
+    if (!category[0] || !CheckFontKey(category, key, &block, &size))
+	if (!CheckFontKey("system", key, &block, &size))
+	    return FALSE;
+    s = MemLock(block);
+    if (*s) {
+	for (n = size >> 2; n; n--, s += 4) {
+	    f.FES_ID = GetValueFromHexString(s);
+	    if (GrGetFontName(f.FES_ID, f.FES_name))
+		CreateFontListEntry(list, &f);
+	}
+	built = TRUE;
+    }
+    MemFree(block);
+    return built;
+}
+
+/* the type of a list's fonts: the hint, else the default */
+static FontEnumFlags ListFontType(optr o, word hint, FontEnumFlags def)
+{
+    FontEnumFlags *t = ObjVarFindData(o, hint);
+
+    return t ? *t : def;
+}
+
+@method FontControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    Boolean uiFont = ObjVarFindData(oself,
+				ATTR_FONT_CONTROL_INCLUDE_UI_FONT) != NULL;
+
+    (void) pself;
+    if (features & FCF_SHORT_LIST) {
+	FontEnumFlags type = ListFontType(oself,
+		ATTR_FONT_CONTROL_SHORT_LIST_FONT_TYPE,
+		FEF_OUTLINES | FEF_USEFUL | FEF_ALPHABETIZE);
+	optr list = TC_In(childBlock, @ShortFontsList);
+
+	if (!CreateCustomFontMenu(oself, "fontmenu", list))
+	    FontCreateList(list, MAX_SHORT_LIST_FONTS, type, uiFont);
+    }
+    if (features & FCF_LONG_LIST)
+	FontCreateList(TC_In(childBlock, @LongFontsList),
+		       MAX_LONG_LIST_FONTS,
+		       ListFontType(oself,
+				    ATTR_FONT_CONTROL_LONG_LIST_FONT_TYPE,
+				    FEF_OUTLINES | FEF_ALPHABETIZE),
+		       uiFont);
+}
+
+@method FontControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_TOOLBOX_UI
+{
+    optr list;
+
+    (void) pself;
+    if (!(toolboxFeatures & FCTF_TOOL_LIST))
+	return;
+    list = TC_In(toolBlock, @FontToolList);
+    if (!CreateCustomFontMenu(oself, "fonttool", list))
+	FontCreateList(list, MAX_LONG_LIST_FONTS,
+		       FEF_OUTLINES | FEF_USEFUL | FEF_ALPHABETIZE,
+		       ObjVarFindData(oself,
+				      ATTR_FONT_CONTROL_INCLUDE_UI_FONT) != NULL);
+}
+
+@method FontControlClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    (void) pself;
+    @callsuper();
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_FONT_CHANGES);
+}
+
+@method FontControlClass, MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    (void) pself;
+    @callsuper();
+    GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_FONT_CHANGES);
+}
+
+@method FontControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    @callsuper();
+    GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_FONT_CHANGES);
+}
+
+/* fonts added or deleted: the lists again */
+@method FontControlClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    (void) pself;
+    if ((notificationType == GWNT_FONTS_ADDED ||
+	 notificationType == GWNT_FONTS_DELETED) &&
+	manufID == MANUFACTURER_ID_GEOWORKS) {
+	@call oself::MSG_GEN_CONTROL_REBUILD_NORMAL_UI();
+	@call oself::MSG_GEN_CONTROL_REBUILD_TOOLBOX_UI();
+    }
+    @callsuper();
 }
