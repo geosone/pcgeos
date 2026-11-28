@@ -220,6 +220,7 @@ export GenFileSelectorClass
 export GenControlClass
 export GenControlSendToOutput
 export GenControlOutputAction
+export GenControlOutputActionEvent
 export GenToolGroupClass
 export GenDocumentClass
 export GenDocumentControlClass
