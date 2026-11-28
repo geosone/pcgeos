@@ -34,10 +34,14 @@ geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
                    HyphenationControlUI HyphenationControlToolboxUI
                    PointSizeControlUI PointSizeControlToolboxUI
                    FontControlUI FontControlToolboxUI
+                   BorderControlUI
                    AppTCMonikerResource AppTMMonikerResource
                    AppTCGAMonikerResource ControlStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
-         DEPENDS text_art)
+         DEPENDS text_art
+         # (uiBorder.ui gives the sides' boolean group an item group's
+         # status message: esp made it BGROUP_UNUSED, never sent)
+         OMIT_VARDATA GenBooleanGroup:ATTR_GEN_ITEM_GROUP_STATUS_MSG)
 geos_geode(text GP text32.gp GOC ${_text_goc} ${textUI_UI_GOC}
            GOC_DEPENDS ${textUI_UI_GOH}
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
