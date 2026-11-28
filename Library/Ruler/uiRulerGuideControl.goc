@@ -1,0 +1,314 @@
+/*
+ * uiRulerGuideControl.goc -- after uiRulerGuideControl.asm:
+ * RulerGuideControlClass, the guides of the target ruler in a dialog:
+ * vertical or horizontal ones, their list (the first entry creates a
+ * new guide), the position of the selected one (applied: the guide
+ * moved there, or a new one), a trigger that deletes it.  It keeps the
+ * last guide notification block (the guide arrays) for the list.
+ */
+@include "rulerInt.goh"
+@include "rulerUIClasses.goh"
+@include "rulerUI.goh"
+
+@classdecl RulerGuideControlClass;
+
+static const GCNListType rgcLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_RULER_TYPE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_RULER_GUIDE_CHANGE }
+};
+
+static const NotificationType rgcNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_RULER_TYPE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_RULER_GUIDE_CHANGE }
+};
+
+static GenControlChildInfo rgcChildren[4];
+static GenControlFeaturesInfo rgcFeatures[4];		/* bit 0 first */
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    RC_SetChild(&rgcChildren[0], @HorVGuidelineList, RGCF_HV,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    RC_SetChild(&rgcChildren[1], @GuideList, RGCF_LIST,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    RC_SetChild(&rgcChildren[2], @GuidePositionValue, RGCF_POSITION,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    RC_SetChild(&rgcChildren[3], @DeleteGuideTrigger, RGCF_DELETE,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    RC_SetFeature(&rgcFeatures[0], @DeleteGuideTrigger, @DeleteGuideName);
+    RC_SetFeature(&rgcFeatures[1], @GuidePositionValue, @GuidePositionName);
+    RC_SetFeature(&rgcFeatures[2], @GuideList, @GuideListName);
+    RC_SetFeature(&rgcFeatures[3], @HorVGuidelineList, @GuideHorVListName);
+}
+
+@method RulerGuideControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    info->GCBI_initFileKey = "guides";
+    info->GCBI_gcnList = rgcLists;
+    info->GCBI_gcnCount = ARRAY_LEN(rgcLists, GCNListType);
+    info->GCBI_notificationList = rgcNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(rgcNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @RulerGuideControlName;
+    info->GCBI_dupBlock = OptrToHandle(@HorVGuidelineList);
+    info->GCBI_childList = rgcChildren;
+    info->GCBI_childCount = ARRAY_LEN(rgcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = rgcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(rgcFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = RULER_GUIDE_CONTROL_DEFAULT_FEATURES;
+    info->GCBI_helpContext = "dbRulerGuide";
+}
+
+/* CheckHorizOrVert: TRUE if the horizontal guidelines are listed (the
+ * vertical ruler's: the vertical guide messages) */
+static Boolean CheckHorizOrVert(optr o)
+{
+    optr l = RC_In(GetChildBlock(o), @HorVGuidelineList);
+
+    return @call l::MSG_GEN_ITEM_GROUP_GET_SELECTION() != 0;
+}
+
+/* the listed guide array of the notification block, locked (0: none;
+ * the block unlocked again) */
+static ChunkHandle LockListedArray(optr o, MemHandle *block)
+{
+    MemHandle b = ((RulerGuideControlInstance *) ObjDerefGen(o))->
+		  RGCI_dataBlock;
+    Boolean horiz = CheckHorizOrVert(o);
+    VisRulerNotifyGuideChangeBlockHeader *h;
+    ChunkHandle c;
+
+    *block = b;
+    if (!b)
+	return 0;
+    h = MemLock(b);
+    c = horiz ? h->VRNGCBH_horizGuideArray : h->VRNGCBH_vertGuideArray;
+    if (!c)
+	MemUnlock(b);
+    return c;
+}
+
+/* GetGuideLocation: the listed guide's position (0 if out of bounds) */
+static void GetGuideLocation(optr o, word elt, DWFixed *loc)
+{
+    MemHandle b;
+    ChunkHandle c = LockListedArray(o, &b);
+    word size;
+
+    loc->DWF_int = 0;
+    loc->DWF_frac = 0;
+    if (!c)
+	return;
+    if (elt < ChunkArrayGetCount(ConstructOptr(b, c)))
+	*loc = ((Guide *) ChunkArrayElementToPtr(ConstructOptr(b, c), elt,
+						 &size))->Guide_location;
+    MemUnlock(b);
+}
+
+static word GetNumGuides(optr o)
+{
+    MemHandle b;
+    ChunkHandle c = LockListedArray(o, &b);
+    word n;
+
+    if (!c)
+	return 0;
+    n = ChunkArrayGetCount(ConstructOptr(b, c));
+    MemUnlock(b);
+    return n;
+}
+
+/* (the asm left the block locked when there was no array) */
+static word GetSelectedGuide(optr o)
+{
+    MemHandle b;
+    ChunkHandle c = LockListedArray(o, &b);
+    word sel;
+
+    if (!c)
+	return CA_NULL_ELEMENT;
+    sel = ((GuideChunkArrayHeader *) LMemDeref(ConstructOptr(b, c)))->
+	  GCAH_selectedElement;
+    MemUnlock(b);
+    return sel;
+}
+
+/* a guide selected in the list (the first entry: none) */
+@method RulerGuideControlClass, MSG_RGC_SELECT_GUIDE
+{
+    Boolean horiz;
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    if (selection == 0 || selection == GIGS_NONE) {
+	if (CheckHorizOrVert(oself))
+	    RC_SendEvent(oself, @record VisRulerClass::
+			 MSG_VIS_RULER_DESELECT_ALL_VERTICAL_GUIDES());
+	else
+	    RC_SendEvent(oself, @record VisRulerClass::
+			 MSG_VIS_RULER_DESELECT_ALL_HORIZONTAL_GUIDES());
+    } else {
+	DWFixed loc;
+
+	GetGuideLocation(oself, selection - 1, &loc);
+	horiz = CheckHorizOrVert(oself);
+	if (horiz)
+	    RC_SendEvent(oself, @record VisRulerClass::
+		MSG_VIS_RULER_SELECT_VERTICAL_GUIDE(loc.DWF_int, loc.DWF_frac));
+	else
+	    RC_SendEvent(oself, @record VisRulerClass::
+		MSG_VIS_RULER_SELECT_HORIZONTAL_GUIDE(loc.DWF_int,
+						      loc.DWF_frac));
+    }
+}
+
+@method RulerGuideControlClass, MSG_RGC_DELETE_GUIDE
+{
+    word sel = GetSelectedGuide(oself);
+    DWFixed loc;
+
+    (void) pself;
+    if (sel == CA_NULL_ELEMENT)
+	return;
+    GetGuideLocation(oself, sel, &loc);
+    if (CheckHorizOrVert(oself))
+	RC_SendEvent(oself, @record VisRulerClass::
+	    MSG_VIS_RULER_DELETE_VERTICAL_GUIDE(loc.DWF_int, loc.DWF_frac));
+    else
+	RC_SendEvent(oself, @record VisRulerClass::
+	    MSG_VIS_RULER_DELETE_HORIZONTAL_GUIDE(loc.DWF_int, loc.DWF_frac));
+}
+
+/* an entry of the list: "new guide", or a guide's position in the
+ * units of the ruler type */
+@method RulerGuideControlClass, MSG_RGC_QUERY_GUIDE
+{
+    char buf[LOCAL_DISTANCE_BUFFER_SIZE];
+
+    if (item == 0) {
+	MemHandle h = OptrToHandle(@NewGuideString);
+
+	(void) MemLock(h);
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item,
+						LMemDeref(@NewGuideString));
+	MemUnlock(h);
+    } else {
+	DWFixed loc;
+	optr app = GeodeGetAppObject(0);
+	WholeMeasurementType m;
+	VisRulerType t;
+
+	GetGuideLocation(oself, item - 1, &loc);
+	m = @call app::MSG_GEN_APPLICATION_GET_MEASUREMENT_TYPE();
+	pself = ObjDerefGen(oself);
+	t = pself->RGCI_rulerType;
+	(void) LocalDistanceToAscii(buf, ((dword) (word) loc.DWF_int << 16) |
+				    loc.DWF_frac,
+				    ConvertVisRulerTypeToDistanceUnit(t),
+				    m.WMT_measurementType, 0);
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, buf);
+    }
+}
+
+/* the position applied: the selected guide moved there (unless it is
+ * there), or a new guide */
+@method RulerGuideControlClass, MSG_GEN_APPLY
+{
+    MemHandle child = GetChildBlock(oself);
+    optr v = RC_In(child, @GuidePositionValue);
+    optr l = RC_In(child, @GuideList);
+    WWFixedAsDWord pos = @call v::MSG_GEN_VALUE_GET_VALUE();
+    word sel = @call l::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    Boolean horiz = CheckHorizOrVert(oself);
+    sdword i;
+    word f;
+
+    (void) pself;
+    if (sel && sel != GIGS_NONE) {
+	DWFixed loc;
+
+	GetGuideLocation(oself, sel - 1, &loc);
+	if (loc.DWF_int == (sdword) (sword) (pos >> 16) &&
+	    loc.DWF_frac == (word) pos)
+	    return;
+	if (horiz)
+	    GenControlOutputActionEvent(oself, @record VisRulerClass::
+		MSG_VIS_RULER_DELETE_VERTICAL_GUIDE(loc.DWF_int, loc.DWF_frac));
+	else
+	    GenControlOutputActionEvent(oself, @record VisRulerClass::
+		MSG_VIS_RULER_DELETE_HORIZONTAL_GUIDE(loc.DWF_int,
+						      loc.DWF_frac));
+    }
+    i = (sdword) (sword) (pos >> 16);
+    f = (word) pos;
+    if (horiz)
+	GenControlOutputActionEvent(oself, @record VisRulerClass::
+	    MSG_VIS_RULER_ADD_VERTICAL_GUIDE(i, f));
+    else
+	GenControlOutputActionEvent(oself, @record VisRulerClass::
+	    MSG_VIS_RULER_ADD_HORIZONTAL_GUIDE(i, f));
+}
+
+/* a type change: the value's units; a guide change: the block kept,
+ * the list again */
+@method RulerGuideControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) toolBlock; (void) toolboxFeatures; (void) features;
+    (void) manufID;
+    if (changeID == GWNT_RULER_TYPE_CHANGE) {
+	VisRulerType t = ((RulerTypeNotificationBlock *) MemLock(data))->
+			 RTNB_type;
+	optr v = RC_In(childBlock, @GuidePositionValue);
+
+	MemUnlock(data);
+	pself = ObjDerefGen(oself);
+	pself->RGCI_rulerType = t;
+	@call v::MSG_GEN_VALUE_SET_DISPLAY_FORMAT(
+			ConvertVisRulerTypeToDisplayFormat(t));
+	return;
+    }
+    if (pself->RGCI_dataBlock)
+	MemDecRefCount(pself->RGCI_dataBlock);
+    if (data)
+	MemIncRefCount(data);
+    pself = ObjDerefGen(oself);
+    pself->RGCI_dataBlock = data;
+    @call oself::MSG_RGC_UPDATE_UI(0, 0, 0);
+}
+
+@method RulerGuideControlClass, MSG_RGC_UPDATE_UI
+{
+    MemHandle child = GetChildBlock(oself);
+    optr l = RC_In(child, @GuideList);
+    optr v = RC_In(child, @GuidePositionValue);
+    optr d = RC_In(child, @DeleteGuideTrigger);
+    word sel;
+
+    (void) pself; (void) selection; (void) numSelections; (void) stateFlags;
+    @call l::MSG_GEN_DYNAMIC_LIST_INITIALIZE(GetNumGuides(oself) + 1);
+    sel = (word) (GetSelectedGuide(oself) + 1);
+    @call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+    if (!sel)
+	@call oself::MSG_GEN_MAKE_APPLYABLE();
+    else {
+	DWFixed loc;
+
+	@call oself::MSG_GEN_MAKE_NOT_APPLYABLE();
+	GetGuideLocation(oself, sel - 1, &loc);
+	@call v::MSG_GEN_VALUE_SET_VALUE(((dword) (word) loc.DWF_int << 16) |
+					 loc.DWF_frac, FALSE);
+    }
+    if (sel)
+	@call d::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call d::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}

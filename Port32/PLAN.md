@@ -190,8 +190,18 @@ Ordered by dependency, each with host-side tests under `linux`:
   from the list and larger; the font lists with Cooper Black, a font
   shown in the lists and the sample; a simple border and a shadow;
   the counts and a recount; a right tab applied, all cleared).
-  Open: the color controllers (after the color library), the ruler;
-  quick transfer; widows and orphans, sections.
+  The ruler library (2026-11-29; `Library/Ruler`: VisRulerClass with
+  its drawing, grid, guides and constraints, RulerContentClass,
+  RulerViewClass, the type, grid, guide, guide create and ruler show
+  controllers): ctest `library.ruler` (rulers drawn into bitmaps: the
+  ticks of inches and centimeters at two scales, the origin, a
+  vertical ruler; the grid drawn and snapped to; guides added,
+  selected, drawn, snapped to, deleted; constraints and a mouse
+  position ruled) and `library.ui.boot` steps 357 to 360 (the
+  controllers show a ruler's state and change it).
+  Open: the color controllers (after the color library), the text
+  ruler (`Library/Text/Ruler`, `uiTextRuler`); quick transfer; widows
+  and orphans, sections.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

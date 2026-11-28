@@ -7811,6 +7811,47 @@ the test as the hardware would; the master volume.
   empty path (`Tools/uic/outgoc.c`), as the asm's default; C warned of
   the missing field.
 
+## 13ad. The ruler library (`Library/Ruler`, P6)
+
+- **Beside the asm, flat:** one C file per asm file (`rulerDraw.goc`,
+  `rulerGrid.goc`, ... `ui*.goc`), the classes declared in
+  `rulerManager.goc` (the controllers in their own files);
+  `ruler32.gp`, `CMakeLists.txt`. The controllers' objects and strings
+  come from `ruler.ui` through uic -g (`rulerUIClasses.goh` the
+  prolog).
+- **`ruler.goh` under `GEOS_PORT32`:** `RVA_NO_SCROLLBAR` of
+  `ruler.def`; the instance defaults with the braces of their
+  structures. `MSG_VIS_RULER_RULE_LARGE_PTR` takes the point and the
+  strategy (a pointer and a word; 16-bit could not pass stack and
+  register parameters at once and declared none). The guide snap
+  messages (`MSG_VIS_RULER_SNAP_TO_GUIDES`, `_X`, `_Y`) return a
+  `Boolean`, TRUE if they snapped (the asm's carry, which the rule
+  message uses to leave the grid out). The controllers' messages take
+  the prototypes of the gadgets that send them
+  (`GEN_ITEM_GROUP_APPLY_MSG`, `GEN_ITEM_GROUP_STATUS_MSG`,
+  `GEN_VALUE_APPLY_MSG`, `GEN_BOOLEAN_GROUP_APPLY_MSG`,
+  `GEN_DYNAMIC_LIST_QUERY_MSG`); `MSG_RSCC_CHANGE_STATE` keeps its
+  first parameter's name `flags` (the SDK's Rulers subclasses it).
+- **Instantiated rulers have no defaults**, as in 16-bit (the class's
+  defaults are those of objects in resources): the attributes, the
+  scale 1.0, the desired size and the guide influence are the
+  creator's to set.
+- **Taken over:** the 16-bit arithmetic of the drawing (the window's
+  middle as the translation, offsets in words), the approximate
+  distances to the axes of the constraints in the low words.
+- **Not taken over:** `RulerScaleWinToDocCoords` called the document
+  to window routine (divides by the scale now); the guide search
+  compared the fractions of negative positions the wrong way round;
+  the grid notification's block got its size from the wrong register;
+  `MSG_VIS_RULER_CLEAR_CONSTRAIN_TRANSFORM` left the destroyed gstate's
+  handle in the instance; the guide controller left the notification
+  block locked when it had no array and locked a null block before the
+  first notification; the grid controller passed the options inverted
+  as the indeterminate booleans. `MSG_VIS_RULER_DRAW_GUIDE_INDICATORS`
+  had no handler in the asm (it was `if 0`): it draws nothing.
+- **The guide create controller's features** have the names the asm
+  gave them (the horizontal trigger named "Vertical Guides").
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

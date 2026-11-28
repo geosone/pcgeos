@@ -18,6 +18,7 @@ library ui
 library motif
 library text
 library styles
+library ruler
 resource UBAppObjects object
 resource UBAskTemplate object
 resource UBCtlUI object
