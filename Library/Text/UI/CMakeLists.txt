@@ -1,4 +1,4 @@
-# The text library, UI/: the controllers' code (only the attribute list
-# of the style sheet boxes so far).
+# The text library, UI/: the controllers' code (the style sheet
+# controller so far).
 geos_sources(text_goc
   uiTextStyleSheet.goc)

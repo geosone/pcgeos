@@ -7545,11 +7545,18 @@ the modules of the asm; what is there:
   unsuspend); an attribute change waits and the unsuspend makes all
   lines again. Drawing, the notifications and showing the selection
   wait for the unsuspend.
+- **`TextStyleSheetControlClass`** (`UI/uiTextStyleSheet.goc`): the
+  style sheet controller on the text's GCN lists, its attribute list
+  (`TextStyleSheetControlUI`, uic -g of `UI/uiManager.ui` with that
+  resource only) added to the define and the modify box. `vTextC.goh`
+  gets the asm's name `TSF_LEADING_RELATIVE` for `TSF_SPACING_RELATIVE`
+  (Port32 only), which the .ui file uses.
 - **Not yet.** Extended styles, hyphenation, graphics, the large mouse
   messages, selection by words and lines while dragging, quick
   transfer, the pointer image over text; widows and
   orphans, sections; the selection into a VM block, DB item or huge
-  array, search and spelling, the controllers, the ruler.
+  array, search and spelling, the controllers but the style sheet
+  controller, the ruler.
 - **Test.** ctest `library.text` (`test_text.c`, the process geode
   `Port32/Tests/Geode/textobj.goc`): text objects of a resource (with
   and without a text) and an instantiated one, of a subclass that
@@ -7705,7 +7712,22 @@ the test as the hardware would; the master volume.
   reply object with `MSG_STYLE_SHEET_SET_SAVED_STYLE` (a `MemHandle`).
 - **The strings** come from `UI/uiStyleSheet.ui` (`ControlStrings`, uic
   -g).
-- **Not yet:** `StyleSheetControlClass` (`UI/uiStyleSheet.asm`).
+- **`StyleSheetControlClass`** (`UI/uiStyleSheet.goc`): the
+  controller's UI (`StyleSheetControlUI`, `StyleSheetControlToolboxUI`,
+  the tool monikers) comes from `uiStyleSheet.ui` through uic -g; the
+  moniker resources are LMem blocks in `styles32.gp` (the asm declared
+  them `ui-object`). The `MSG_SSC_*` messages of the lists, the file
+  selector and the texts take the parameters of their prototypes
+  (`GEN_ITEM_GROUP_APPLY_MSG`, `GEN_DYNAMIC_LIST_QUERY_MSG`,
+  `GEN_FILE_SELECTOR_NOTIFICATION_MSG`; `styles.goh` includes those
+  classes' headers), `SSCTempAttrInfo` gets the asm's
+  `SSCTAI_styleFlags`. Kept from the asm: the name of the define box is
+  cleared with each style change. Not taken over: `MSG_SSC_SELECT_STYLE`
+  set the stack pointer instead of lowering it; a define without extra
+  UI passed whatever was on the stack as its OD (0 now).
+- **uic -g** writes a `GenFilePath` given with its disk only with an
+  empty path (`Tools/uic/outgoc.c`), as the asm's default; C warned of
+  the missing field.
 
 ## 14. Open
 

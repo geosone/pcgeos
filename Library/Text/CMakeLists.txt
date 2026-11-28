@@ -1,8 +1,8 @@
 # The text library (text.geo) in C, beside the asm: VisTextClass with
 # the text of small objects (TextStorage/), the single character and
 # paragraph attribute (TextAttr/), the lines (TextLine/), the selection
-# with cursor, keys and mouse (TextSelect/), the clipboard (TextTrans/)
-# so far.
+# with cursor, keys and mouse (TextSelect/), the clipboard (TextTrans/),
+# undo (TextUndo/), the style sheet controller (UI/) so far.
 # text32.gp has the parameters; the 16-bit build keeps text.gp.
 if(NOT GEOS_BUILD_GEODES)
   return()
@@ -20,5 +20,15 @@ add_subdirectory(TextTrans)
 add_subdirectory(TextUndo)
 add_subdirectory(UI)
 geos_get_sources(_text_goc text_goc)
-geos_geode(text GP text32.gp GOC ${_text_goc}
-           INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+# The objects of the controllers' UI (UI/uiManager.ui, uic -g): those of
+# the controllers in C so far.  The binary directory first: "Art/mkr*.ui"
+# are then the pictures cvtpcx made (Art/CMakeLists.txt).
+geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
+         PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManagerUI.goh
+         RESOURCES TextStyleSheetControlUI
+         INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
+         DEPENDS text_art)
+geos_geode(text GP text32.gp GOC ${_text_goc} ${textUI_UI_GOC}
+           GOC_DEPENDS ${textUI_UI_GOH}
+           INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
+                    ${textUI_UI_DIR})

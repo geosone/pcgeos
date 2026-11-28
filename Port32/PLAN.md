@@ -171,7 +171,11 @@ Ordered by dependency, each with host-side tests under `linux`:
   undo chains of `procUndo.goc`: replacements, typing, attribute
   changes undone and redone; suspension, one chain; ignored actions),
   steps 27 to 36.
-  Open: the style sheet controllers, quick transfer; widows and
+  The style sheet controllers (`StyleSheetControlClass` of the styles
+  library, `TextStyleSheetControlClass`): ctest `library.ui.boot`
+  steps 329 to 332 (notified by the target text, a style defined and
+  applied by the controller).
+  Open: quick transfer, the other text controllers; widows and
   orphans, sections.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own

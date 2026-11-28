@@ -17,6 +17,7 @@ library geos
 library ui
 library motif
 library text
+library styles
 resource UBAppObjects object
 resource UBAskTemplate object
 resource UBCtlUI object

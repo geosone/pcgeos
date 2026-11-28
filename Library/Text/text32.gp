@@ -22,6 +22,7 @@ tokenid		0
 resource TextTransStrings lmem read-only shared
 resource TextStyleStrings lmem read-only shared
 resource UndoStrings lmem read-only shared
+resource TextStyleSheetControlUI ui-object read-only shared
 
 export VisTextClass
 export TextAllocClipboardObject
@@ -29,3 +30,4 @@ export TextFinishWithClipboardObject
 export VisLargeTextClass
 export VTFClearSmartQuotes
 export MsgVisTextLoadStyleSheetParams
+export TextStyleSheetControlClass
