@@ -705,6 +705,46 @@ EspData(const char *in, int *count, int bytes)
 
 	    if (bytes && WordIs(word, wlen, "gsbeginstring")) {
 		/* nothing */
+	    } else if (bytes && (WordIs(word, wlen, "gsdrawtextatcp") ||
+				 WordIs(word, wlen, "gsdrawtext"))) {
+		/* GSDrawText x, y, <text> / GSDrawTextAtCP <text>: goc
+		 * has the macro with the coordinates, the text follows
+		 * as a string */
+		const char *t = args, *e = args + alen;
+		int i;
+
+		if (wlen == 10) {	/* (GSDrawText: past "x, y,") */
+		    for (i = 0; i < 2 && t < e; t++) {
+			if (*t == ',') {
+			    i++;
+			}
+		    }
+		}
+		if (n++ > 0) {
+		    StrAdd(&s, ",\n\t", 3);
+		}
+		StrAdd(&s, word, wlen);
+		StrAdd(&s, "(", 1);
+		if (wlen == 10 && t > args) {
+		    EspExprTo(&s, args, t - 1 - args);
+		}
+		StrAdd(&s, "),\n\t\"", 5);
+		while (t < e && isspace((unsigned char)*t)) {
+		    t++;
+		}
+		while (e > t && isspace((unsigned char)e[-1])) {
+		    e--;
+		}
+		if (t < e && *t == '<' && e[-1] == '>') {
+		    t++, e--;
+		}
+		for (; t < e; t++) {
+		    if (*t == '"' || *t == '\\') {
+			StrAdd(&s, "\\", 1);
+		    }
+		    StrAdd(&s, t, 1);
+		}
+		StrAdd(&s, "\"", 1);
 	    } else if (bytes && !(isChar || isChunk || isOptr || isClass ||
 				  isPlain)) {
 		/* a macro of gstring.h */
@@ -963,6 +1003,72 @@ CompFields(Symbol *comp)
     return comp->type == ACTION_COMP_SYM ? 2 : 1;
 }
 
+/*
+ * A word component <x>Frac followed by the word component <x>: the
+ * fraction and the integer of a WWFixed, which goc has as one instance
+ * variable (GenValue's valueFrac/value: GVLI_value, a WWFixedAsDWord).
+ * The pair stands for one field.
+ */
+static int
+IsFracPair(Symbol *comp)
+{
+    Symbol *next = comp->data.symByteComp.next;
+    size_t len = strlen(comp->name);
+
+    return comp->type == WORD_COMP_SYM && len > 4 &&
+	strcmp(comp->name + len - 4, "Frac") == 0 && next != NullSymbol &&
+	next->type == WORD_COMP_SYM && strlen(next->name) == len - 4 &&
+	strncmp(next->name, comp->name, len - 4) == 0;
+}
+
+/*
+ * The value of a word component of the object: explicit says whether
+ * the object (or its class) sets it
+ */
+static ObjectField *
+CompValue(Symbol *comp, Symbol *object, int *explicit)
+{
+    ObjectField *field;
+
+    for (field = object->data.symObject.firstField;
+	 field != NullObjectField; field = field->next) {
+	if (field->type == comp) {
+	    *explicit = 1;
+	    return field;
+	}
+    }
+    field = FindDefault(object->data.symObject.class, comp);
+    *explicit = (field != comp->data.symByteComp.defaultValue);
+    return field;
+}
+
+/*
+ * A fraction/integer pair as one WWFixedAsDWord, when the object sets
+ * either of the two
+ */
+static void
+OutputFracPair(Symbol *class, Symbol *comp, Symbol *object, int index,
+	       int count)
+{
+    Symbol *intComp = comp->data.symByteComp.next;
+    ObjectField *ff, *fi;
+    int ef, ei;
+    char *cf, *ci;
+
+    ff = CompValue(comp, object, &ef);
+    fi = CompValue(intComp, object, &ei);
+    if (!ef && !ei) {
+	return;
+    }
+    cf = ff != NullObjectField ? EspExpr(ff->data.fieldByte.value) : NULL;
+    ci = fi != NullObjectField ? EspExpr(fi->data.fieldByte.value) : NULL;
+    OutputFieldName(class, index, count);
+    Output("(((dword) (word) (%s)) << 16) | (word) (%s);\n",
+	   ci ? ci : "0", cf ? cf : "0");
+    free(cf);
+    free(ci);
+}
+
 static void
 OutputOptrValue(ObjectField *field)
 {
@@ -1042,16 +1148,25 @@ OutputClassData(Symbol *class, Symbol *object)
     for (count = 0, comp = class->data.symClass.componentPtr;
 	 comp != NullSymbol; comp = comp->data.symByteComp.next) {
 	count += CompFields(comp);
+	if (IsFracPair(comp)) {
+	    comp = comp->data.symByteComp.next;
+	}
     }
     if ((class->flags & SYM_CLASS_VARIANT) && count == 0) {
 	return;
     }
     for (index = 0, comp = class->data.symClass.componentPtr;
 	 comp != NullSymbol;
-	 index += CompFields(comp), comp = comp->data.symByteComp.next) {
+	 index += CompFields(comp),
+	     comp = (IsFracPair(comp) ? comp->data.symByteComp.next :
+		     comp)->data.symByteComp.next) {
 	int explicit = 0;
 
 	if (comp->flags & SYM_STATIC) {
+	    continue;
+	}
+	if (IsFracPair(comp)) {
+	    OutputFracPair(class, comp, object, index, count);
 	    continue;
 	}
 	field = NullObjectField;
@@ -1357,8 +1472,13 @@ OutputGocVisMonikerDef(Symbol *sym)
 					   V20_VMT_STYLE_FIELD]);
 	Output("    size = %s;\n", sizes[(flags & VMT_GS_SIZE) >>
 					 VMT_GS_SIZE_FIELD]);
-	Output("    color = %s;\n", colors[((flags & VMT_GS_COLOR) >>
-					    VMT_GS_COLOR_FIELD) - 1]);
+	/* (a gstring without a color, as the MKR_TEXT tools have it, is
+	 * DC_TEXT, 0, which goc has no word for: it gets goc's default,
+	 * gray1) */
+	if ((flags & VMT_GS_COLOR) != 0) {
+	    Output("    color = %s;\n", colors[((flags & VMT_GS_COLOR) >>
+						VMT_GS_COLOR_FIELD) - 1]);
+	}
 	Output("    aspectRatio = %s;\n",
 	       ratios[(flags & VMT_GS_ASPECT_RATIO) >>
 		      VMT_GS_ASPECT_RATIO_FIELD]);

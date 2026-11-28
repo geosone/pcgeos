@@ -2225,6 +2225,11 @@ void OutputByteArray(char *bytes, int length)
 }
 
 
+
+/* the mnemonic of a text moniker that is not in its text (written after
+ * the text's null) */
+static char mnemonicAfterText;
+
 /***********************************************************************
  *
  * FUNCTION:	OutputChunk
@@ -2756,7 +2761,18 @@ OutputChunkLow(Symbol *chunk)
 				charToSearchFor = *chunk->data.symVisMoniker.vmText;
 			    }
 			    ptr = (char *) strchr(chunk->data.symVisMoniker.vmText, charToSearchFor);
-			    if (ptr == NULL) {
+			    if (ptr == NULL &&
+				chunk->data.symVisMoniker.navType == NT_CHAR &&
+				charToSearchFor != '\0' &&
+				!(dbcsRelease && (chunk->data.symVisMoniker.ctype[3] != 'A'))) {
+				/*
+				 * As uic: a mnemonic that is not in the
+				 * text is VMO_MNEMONIC_NOT_IN_MKR_TEXT, the
+				 * character after the text's null.
+				 */
+				i = 0xfe;
+				mnemonicAfterText = charToSearchFor;
+			    } else if (ptr == NULL) {
 				yyerror("navigation char not found (text ="
 					" '%s')",
 					chunk->data.symVisMoniker.vmText);
@@ -2780,8 +2796,16 @@ OutputChunkLow(Symbol *chunk)
 			Scan_OutputMultiByteString(chunk->data.symVisMoniker.ctype[3], chunk->data.symVisMoniker.vmText);
 			Output(";\n");
 		    } else {
-			Output("char %s _%s_text[] = \"%s\";\n", lms,
+			Output("char %s _%s_text[] = \"%s\"", lms,
 			       chunk->name, chunk->data.symVisMoniker.vmText);
+			if (mnemonicAfterText != 0) {
+			    Output(" \"\\0\" \"%s%c\"",
+				   (mnemonicAfterText == '"' ||
+				    mnemonicAfterText == '\\') ? "\\" : "",
+				   mnemonicAfterText);
+			    mnemonicAfterText = 0;
+			}
+			Output(";\n");
 		    }
 		}
 	    }
