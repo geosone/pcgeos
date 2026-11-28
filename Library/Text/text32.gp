@@ -42,6 +42,7 @@ resource PointSizeControlToolboxUI ui-object read-only shared
 resource FontControlUI ui-object read-only shared
 resource FontControlToolboxUI ui-object read-only shared
 resource BorderControlUI ui-object read-only shared
+resource TextCountControlUI ui-object read-only shared
 resource AppTCMonikerResource lmem read-only shared
 resource AppTMMonikerResource lmem read-only shared
 resource AppTCGAMonikerResource lmem read-only shared
@@ -67,3 +68,4 @@ export HyphenationControlClass
 export PointSizeControlClass
 export FontControlClass
 export BorderControlClass
+export TextCountControlClass

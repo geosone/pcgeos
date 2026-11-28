@@ -14,4 +14,5 @@ geos_sources(text_goc
   uiDropCap.goc
   uiParaAttr.goc
   uiHyphenation.goc
-  uiPointSize.goc)
+  uiPointSize.goc
+  uiTextCount.goc)
