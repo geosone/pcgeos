@@ -185,6 +185,9 @@ export UserGetFlowObject
 export UserGetSystemObject
 export UserSetDefaultMonikerFont
 export UserGetDefaultMonikerFont
+export UserGetInitFileCategory
+export UserCreateItem
+export UserAddItemToGroup
 export UserSendToApplicationViaProcess
 export UserGetKbdAcceleratorMode
 export VisGetSpecificVisObject

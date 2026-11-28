@@ -7,6 +7,7 @@ geos_sources(ui_goc
   userMain.goc
   userScreen.goc
   userUtils.goc
+  userListUtils.goc
   userVariable.goc
   userDialog.goc
   userDocumentSave.goc
