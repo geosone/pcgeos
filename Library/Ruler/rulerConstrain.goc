@@ -1,0 +1,524 @@
+/*
+ * rulerConstrain.goc -- after rulerConstrain.asm: a mouse position
+ * ruled (MSG_VIS_RULER_RULE_LARGE_PTR): snapped to the guides or the
+ * grid and constrained to the axes, the diagonals or a vector through
+ * the reference point, by the ruler's constrain strategy; the mouse
+ * mark drawn there, the reference point set there.  A transform (of a
+ * rotated object, say) applies to the vector constraints.
+ *
+ * The distances to the axes are approximate, in 16-bit integers of the
+ * low words, as the asm.
+ */
+@include "rulerInt.goh"
+
+#define BASICALLY_VERTICAL	100
+#define BASICALLY_FLAT		(65536 / BASICALLY_VERTICAL)
+
+/* a difference of two DWFixeds in the low word of the integer and the
+ * fraction (the asm's 32-bit subtractions) */
+static sdword Diff32(const DWFixed *a, const DWFixed *b)
+{
+    return (sdword) (dword) (DWFToI(a) - DWFToI(b));
+}
+
+/* the integer of a 32-bit difference, rounded, without its sign */
+static word RoundAbs(sdword d)
+{
+    sword i = (sword) (d >> 16);
+
+    if (d & 0x8000)
+	i++;
+    if (i < 0)
+	i = (sword) -i;
+    return (word) i;
+}
+
+static word DistHoriz(const VisRulerInstance *r, const PointDWFixed *p)
+{
+    return RoundAbs(Diff32(&r->VRI_reference.PDF_y, &p->PDF_y));
+}
+
+static word DistVert(const VisRulerInstance *r, const PointDWFixed *p)
+{
+    return RoundAbs(Diff32(&r->VRI_reference.PDF_x, &p->PDF_x));
+}
+
+static word DistUnity(const VisRulerInstance *r, const PointDWFixed *p)
+{
+    sdword d = (sdword) ((dword) Diff32(&r->VRI_reference.PDF_x, &p->PDF_x) -
+			 (dword) Diff32(&r->VRI_reference.PDF_y, &p->PDF_y));
+
+    return (word) (((dword) RoundAbs(d) * HALF_ROOT_2) >> 16);
+}
+
+static word DistNegUnity(const VisRulerInstance *r, const PointDWFixed *p)
+{
+    sdword d = (sdword) ((dword) Diff32(&r->VRI_reference.PDF_x, &p->PDF_x) +
+			 (dword) Diff32(&r->VRI_reference.PDF_y, &p->PDF_y));
+
+    return (word) (((dword) RoundAbs(d) * HALF_ROOT_2) >> 16);
+}
+
+static dword Abs32(sdword d)
+{
+    return d < 0 ? (dword) -d : (dword) d;
+}
+
+/* XorYDiags: TRUE (y) if the point is further from the reference
+ * vertically than horizontally */
+static Boolean XorYDiags(const VisRulerInstance *r, const PointDWFixed *p)
+{
+    return Abs32(Diff32(&r->VRI_reference.PDF_x, &p->PDF_x)) <
+	   Abs32(Diff32(&r->VRI_reference.PDF_y, &p->PDF_y));
+}
+
+/* y / x, FALSE on an overflow (GrSDivWWFixed's carry) */
+static Boolean SafeDiv(WWFixedAsDWord y, WWFixedAsDWord x, WWFixedAsDWord *q)
+{
+    int64_t r;
+
+    if (!x)
+	return FALSE;
+    r = ((int64_t) (sdword) y << 16) / (sdword) x;
+    if (r > 0x7fffffffLL || r < -0x80000000LL)
+	return FALSE;
+    *q = GrSDivWWFixed(y, x);
+    return TRUE;
+}
+
+/* the point, the reference and the vector's slope into the transform's
+ * document coordinates (FALSE: the slope did not divide) and back */
+static Boolean Untransform(optr o, PointDWFixed *p)
+{
+    VisRulerInstance *r = VR(o);
+    GStateHandle gs = r->VRI_transformGState;
+    PointWWFixed v;
+    WWFixedAsDWord s;
+
+    if (!gs)
+	return TRUE;
+    GrUntransformDWFixed(gs, p);
+    r = VR(o);
+    GrUntransformDWFixed(gs, &r->VRI_reference);
+    r = VR(o);
+    GrUntransformWWFixed(gs, 0x10000, WWFOf(&r->VRI_vectorSlope), &v);
+    if (!SafeDiv(WWFOf(&v.PF_y), WWFOf(&v.PF_x), &s))
+	return FALSE;
+    r = VR(o);
+    r->VRI_vectorSlope.WWF_int = (sword) (s >> 16);
+    r->VRI_vectorSlope.WWF_frac = (word) s;
+    return TRUE;
+}
+
+static void Transform(optr o, PointDWFixed *p)
+{
+    VisRulerInstance *r = VR(o);
+    GStateHandle gs = r->VRI_transformGState;
+    PointWWFixed v;
+    WWFixedAsDWord s;
+
+    if (!gs)
+	return;
+    GrTransformDWFixed(gs, p);
+    r = VR(o);
+    GrTransformDWFixed(gs, &r->VRI_reference);
+    r = VR(o);
+    GrTransformWWFixed(gs, 0x10000, WWFOf(&r->VRI_vectorSlope), &v);
+    if (SafeDiv(WWFOf(&v.PF_y), WWFOf(&v.PF_x), &s)) {
+	r = VR(o);
+	r->VRI_vectorSlope.WWF_int = (sword) (s >> 16);
+	r->VRI_vectorSlope.WWF_frac = (word) s;
+    }
+}
+
+/* XorYVector: TRUE if the vector's y counts (steep, or the point
+ * further off vertically than the slope makes of it horizontally) */
+static Boolean XorYVector(optr o, PointDWFixed *p)
+{
+    Boolean y;
+
+    if (!Untransform(o, p))
+	y = TRUE;
+    else {
+	VisRulerInstance *r = VR(o);
+	WWFixedAsDWord s = WWFOf(&r->VRI_vectorSlope);
+
+	if ((sdword) s < 0)
+	    s = (WWFixedAsDWord) -(sdword) s;
+	if (!(s >> 16) && (word) s <= BASICALLY_FLAT)
+	    y = FALSE;			/* flat */
+	else if ((s >> 16) >= BASICALLY_VERTICAL)
+	    y = TRUE;			/* steep */
+	else
+	    y = Abs32((sdword) GrMulWWFixed(s, (WWFixedAsDWord)
+			Diff32(&r->VRI_reference.PDF_x, &p->PDF_x))) <
+		Abs32(Diff32(&r->VRI_reference.PDF_y, &p->PDF_y));
+    }
+    Transform(o, p);
+    return y;
+}
+
+/* ActualOrReflectedVector: TRUE if the point is on the reflection's
+ * side of the vector */
+static Boolean ActualOrReflectedVector(optr o, PointDWFixed *p)
+{
+    VisRulerInstance *r;
+    word sign;
+
+    (void) Untransform(o, p);
+    r = VR(o);
+    sign = (word) (Diff32(&p->PDF_y, &r->VRI_reference.PDF_y) >> 16) ^
+	   (word) (Diff32(&p->PDF_x, &r->VRI_reference.PDF_x) >> 16) ^
+	   (word) r->VRI_vectorSlope.WWF_int;
+    Transform(o, p);
+    return (sign & 0x8000) != 0;
+}
+
+#define SNAP_X	(VRCS_SNAP_TO_GRID_X_ABSOLUTE | VRCS_SNAP_TO_GRID_X_RELATIVE | \
+		 VRCS_SNAP_TO_GUIDES_X)
+#define SNAP_Y	(VRCS_SNAP_TO_GRID_Y_ABSOLUTE | VRCS_SNAP_TO_GRID_Y_RELATIVE | \
+		 VRCS_SNAP_TO_GUIDES_Y)
+
+/* ProcessConstrainStrategy: one constraint of those asked (the nearest
+ * axis or diagonal; the vector or its reflection by the side), the
+ * snapping along the constrained coordinate left out; VRCS_INTERNAL:
+ * y is the free coordinate */
+static VisRulerConstrainStrategy ProcessConstrainStrategy(optr o,
+		PointDWFixed *p, VisRulerConstrainStrategy cx)
+{
+    VisRulerInstance *r;
+    word d = 0xffff, a;
+
+    if (cx & VRCS_VECTOR_CONSTRAIN) {
+	if (XorYVector(o, p))
+	    cx &= ~(VRCS_INTERNAL | VRCS_SNAP_TO_GRID_X_ABSOLUTE |
+		    VRCS_SNAP_TO_GRID_X_RELATIVE | VRCS_SNAP_TO_GUIDES_X |
+		    VRCS_CONSTRAIN_TO_HV_AXES | VRCS_CONSTRAIN_TO_DIAGONALS);
+	else {
+	    cx |= VRCS_INTERNAL;
+	    cx &= ~(SNAP_Y | VRCS_CONSTRAIN_TO_HV_AXES |
+		    VRCS_CONSTRAIN_TO_DIAGONALS);
+	}
+	if ((cx & VRCS_VECTOR_CONSTRAIN) == VRCS_VECTOR_CONSTRAIN) {
+	    if (ActualOrReflectedVector(o, p))
+		cx &= ~VRCS_CONSTRAIN_TO_VECTOR;
+	    else
+		cx &= ~VRCS_CONSTRAIN_TO_VECTOR_REFLECTION;
+	}
+	return cx;
+    }
+    if (!(cx & (VRCS_CONSTRAIN_TO_HV_AXES | VRCS_CONSTRAIN_TO_DIAGONALS)))
+	return cx;
+    r = VR(o);
+    if (cx & VRCS_CONSTRAIN_TO_HORIZONTAL_AXIS)
+	d = DistHoriz(r, p);
+    if (cx & VRCS_CONSTRAIN_TO_VERTICAL_AXIS) {
+	cx &= ~VRCS_CONSTRAIN_TO_VERTICAL_AXIS;
+	a = DistVert(r, p);
+	if (a < d) {
+	    cx &= ~VRCS_CONSTRAIN_TO_HORIZONTAL_AXIS;
+	    cx |= VRCS_CONSTRAIN_TO_VERTICAL_AXIS;
+	    d = a;
+	}
+    }
+    if (cx & VRCS_CONSTRAIN_TO_UNITY_SLOPE_AXIS) {
+	cx &= ~VRCS_CONSTRAIN_TO_UNITY_SLOPE_AXIS;
+	a = DistUnity(r, p);
+	if (a < d) {
+	    cx &= ~VRCS_CONSTRAIN_TO_HV_AXES;
+	    cx |= VRCS_CONSTRAIN_TO_UNITY_SLOPE_AXIS;
+	    d = a;
+	}
+    }
+    if (cx & VRCS_CONSTRAIN_TO_NEGATIVE_UNITY_SLOPE_AXIS) {
+	cx &= ~VRCS_CONSTRAIN_TO_NEGATIVE_UNITY_SLOPE_AXIS;
+	a = DistNegUnity(r, p);
+	if (a < d) {
+	    cx &= ~(VRCS_CONSTRAIN_TO_HV_AXES |
+		    VRCS_CONSTRAIN_TO_UNITY_SLOPE_AXIS);
+	    cx |= VRCS_CONSTRAIN_TO_NEGATIVE_UNITY_SLOPE_AXIS;
+	}
+    }
+    if (cx & VRCS_CONSTRAIN_TO_HORIZONTAL_AXIS)
+	cx &= ~SNAP_Y;
+    else if (cx & VRCS_CONSTRAIN_TO_VERTICAL_AXIS)
+	cx &= ~SNAP_X;
+    else if (XorYDiags(r, p)) {
+	cx &= ~VRCS_INTERNAL;
+	cx &= ~SNAP_X;
+    } else {
+	cx |= VRCS_INTERNAL;
+	cx &= ~SNAP_Y;
+    }
+    return cx;
+}
+
+static Boolean CheckAxialConstraint(optr o, PointDWFixed *p,
+				    VisRulerConstrainStrategy cx)
+{
+    if (cx & VRCS_CONSTRAIN_TO_HORIZONTAL_AXIS)
+	@call o::MSG_VIS_RULER_CONSTRAIN_TO_HORIZONTAL_AXIS(p);
+    else if (cx & VRCS_CONSTRAIN_TO_VERTICAL_AXIS)
+	@call o::MSG_VIS_RULER_CONSTRAIN_TO_VERTICAL_AXIS(p);
+    else
+	return FALSE;
+    return TRUE;
+}
+
+static Boolean CheckDiagonalConstraint(optr o, PointDWFixed *p,
+				       VisRulerConstrainStrategy cx)
+{
+    if (cx & VRCS_CONSTRAIN_TO_UNITY_SLOPE_AXIS) {
+	if (cx & VRCS_INTERNAL)
+	    @call o::MSG_VIS_RULER_CONSTRAIN_Y_TO_UNITY_SLOPE_AXIS(p);
+	else
+	    @call o::MSG_VIS_RULER_CONSTRAIN_X_TO_UNITY_SLOPE_AXIS(p);
+    } else if (cx & VRCS_CONSTRAIN_TO_NEGATIVE_UNITY_SLOPE_AXIS) {
+	if (cx & VRCS_INTERNAL)
+	    @call o::MSG_VIS_RULER_CONSTRAIN_Y_TO_NEGATIVE_UNITY_SLOPE_AXIS(p);
+	else
+	    @call o::MSG_VIS_RULER_CONSTRAIN_X_TO_NEGATIVE_UNITY_SLOPE_AXIS(p);
+    } else
+	return FALSE;
+    return TRUE;
+}
+
+static Boolean CheckVectorConstraint(optr o, PointDWFixed *p,
+				     VisRulerConstrainStrategy cx)
+{
+    if (cx & VRCS_CONSTRAIN_TO_VECTOR) {
+	if (cx & VRCS_INTERNAL)
+	    @call o::MSG_VIS_RULER_CONSTRAIN_Y_TO_VECTOR(p);
+	else
+	    @call o::MSG_VIS_RULER_CONSTRAIN_X_TO_VECTOR(p);
+    } else if (cx & VRCS_CONSTRAIN_TO_VECTOR_REFLECTION) {
+	if (cx & VRCS_INTERNAL)
+	    @call o::MSG_VIS_RULER_CONSTRAIN_Y_TO_VECTOR_REFLECTION(p);
+	else
+	    @call o::MSG_VIS_RULER_CONSTRAIN_X_TO_VECTOR_REFLECTION(p);
+    } else
+	return FALSE;
+    return TRUE;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_CONSTRAIN_TRANSFORM
+{
+    if (!pself->VRI_transformGState) {
+	GStateHandle gs = GrCreateState(0);
+
+	pself = ObjDerefVis(oself);
+	pself->VRI_transformGState = gs;
+    }
+    GrSetTransform(pself->VRI_transformGState, tm);
+}
+
+/* (the asm left the destroyed gstate's handle in the instance) */
+@extern method VisRulerClass, MSG_VIS_RULER_CLEAR_CONSTRAIN_TRANSFORM
+{
+    GStateHandle gs = pself->VRI_transformGState;
+
+    if (gs) {
+	pself->VRI_transformGState = NullHandle;
+	GrDestroyState(gs);
+    }
+}
+
+/* the slope from the reference point to the point (steep: 0x3fff) */
+@extern method VisRulerClass, MSG_VIS_RULER_SET_VECTOR
+{
+    DWFixed y, x;
+    WWFixedAsDWord s;
+
+    y.DWF_int = yInt;
+    y.DWF_frac = yFrac;
+    x.DWF_int = xInt;
+    x.DWF_frac = xFrac;
+    if (!SafeDiv((WWFixedAsDWord) Diff32(&y, &pself->VRI_reference.PDF_y),
+		 (WWFixedAsDWord) Diff32(&x, &pself->VRI_reference.PDF_x), &s))
+	s = 0x3fff0000UL;
+    pself = ObjDerefVis(oself);
+    pself->VRI_vectorSlope.WWF_int = (sword) (s >> 16);
+    pself->VRI_vectorSlope.WWF_frac = (word) s;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_RULE_LARGE_PTR
+{
+    VisRulerConstrainStrategy cx = strat;
+
+    if (!(cx & VRCS_OVERRIDE))
+	cx = pself->VRI_constrainStrategy;
+    cx = ProcessConstrainStrategy(oself, point, cx);
+    if (cx & VRCS_SNAP_FLAGS) {
+	Boolean done = FALSE;
+
+	if (cx & VRCS_SNAP_TO_GUIDES_X)
+	    done = @call oself::MSG_VIS_RULER_SNAP_TO_GUIDES_X(point);
+	if (!done) {
+	    if (cx & VRCS_SNAP_TO_GRID_X_ABSOLUTE)
+		@call oself::MSG_VIS_RULER_SNAP_TO_GRID_X(point);
+	    else if (cx & VRCS_SNAP_TO_GRID_X_RELATIVE)
+		@call oself::MSG_VIS_RULER_SNAP_RELATIVE_TO_REFERENCE_X(point);
+	}
+	done = FALSE;
+	if (cx & VRCS_SNAP_TO_GUIDES_Y)
+	    done = @call oself::MSG_VIS_RULER_SNAP_TO_GUIDES_Y(point);
+	if (!done) {
+	    if (cx & VRCS_SNAP_TO_GRID_Y_ABSOLUTE)
+		@call oself::MSG_VIS_RULER_SNAP_TO_GRID_Y(point);
+	    else if (cx & VRCS_SNAP_TO_GRID_Y_RELATIVE)
+		@call oself::MSG_VIS_RULER_SNAP_RELATIVE_TO_REFERENCE_Y(point);
+	}
+    }
+    if (cx & VRCS_CONSTRAIN_FLAGS) {
+	if (!CheckAxialConstraint(oself, point, cx) &&
+	    !CheckDiagonalConstraint(oself, point, cx))
+	    (void) CheckVectorConstraint(oself, point, cx);
+    }
+    @call oself::MSG_VIS_RULER_DRAW_MOUSE_TICK(point->PDF_y.DWF_int,
+		point->PDF_y.DWF_frac, point->PDF_x.DWF_int,
+		point->PDF_x.DWF_frac);
+    if (cx & VRCS_SET_REFERENCE)
+	@call oself::MSG_VIS_RULER_SET_REFERENCE(point->PDF_y.DWF_int,
+		point->PDF_y.DWF_frac, point->PDF_x.DWF_int,
+		point->PDF_x.DWF_frac);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_TO_AXES
+{
+    (void) pself;
+    (void) CheckAxialConstraint(oself, point,
+		ProcessConstrainStrategy(oself, point,
+					 VRCS_CONSTRAIN_TO_HV_AXES));
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_TO_HORIZONTAL_AXIS
+{
+    point->PDF_y = pself->VRI_reference.PDF_y;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_TO_VERTICAL_AXIS
+{
+    point->PDF_x = pself->VRI_reference.PDF_x;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_TO_DIAGONALS
+{
+    (void) pself;
+    (void) CheckDiagonalConstraint(oself, point,
+		ProcessConstrainStrategy(oself, point,
+					 VRCS_CONSTRAIN_TO_DIAGONALS));
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_X_TO_UNITY_SLOPE_AXIS
+{
+    point->PDF_x = point->PDF_y;
+    DWFSub(&point->PDF_x, &pself->VRI_reference.PDF_y);
+    DWFAdd(&point->PDF_x, &pself->VRI_reference.PDF_x);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_Y_TO_UNITY_SLOPE_AXIS
+{
+    point->PDF_y = point->PDF_x;
+    DWFSub(&point->PDF_y, &pself->VRI_reference.PDF_x);
+    DWFAdd(&point->PDF_y, &pself->VRI_reference.PDF_y);
+}
+
+@extern method VisRulerClass,
+	       MSG_VIS_RULER_CONSTRAIN_X_TO_NEGATIVE_UNITY_SLOPE_AXIS
+{
+    DWFixed y = point->PDF_y;
+
+    point->PDF_x = pself->VRI_reference.PDF_x;
+    DWFSub(&point->PDF_x, &y);
+    DWFAdd(&point->PDF_x, &pself->VRI_reference.PDF_y);
+}
+
+@extern method VisRulerClass,
+	       MSG_VIS_RULER_CONSTRAIN_Y_TO_NEGATIVE_UNITY_SLOPE_AXIS
+{
+    DWFixed x = point->PDF_x;
+
+    point->PDF_y = pself->VRI_reference.PDF_y;
+    DWFSub(&point->PDF_y, &x);
+    DWFAdd(&point->PDF_y, &pself->VRI_reference.PDF_x);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_TO_VECTOR
+{
+    (void) pself;
+    (void) CheckVectorConstraint(oself, point,
+		ProcessConstrainStrategy(oself, point, VRCS_VECTOR_CONSTRAIN));
+}
+
+/* x on the line of the slope through the reference point, at the
+ * point's y */
+static void ConstrainXToVectorCommon(optr o, PointDWFixed *p,
+				     WWFixedAsDWord slope)
+{
+    VisRulerInstance *r = VR(o);
+    DWFixed inv, dy, prod;
+    WWFixedAsDWord i;
+
+    p->PDF_x = r->VRI_reference.PDF_x;
+    if (!slope)
+	return;
+    i = GrSDivWWFixed(0x10000, slope);
+    inv.DWF_int = (sdword) (sword) (i >> 16);
+    inv.DWF_frac = (word) i;
+    dy = p->PDF_y;
+    DWFSub(&dy, &r->VRI_reference.PDF_y);
+    GrMulDWFixed(&inv, &dy, &prod);
+    DWFAdd(&p->PDF_x, &prod);
+}
+
+/* y on the line at the point's x */
+static void ConstrainYToVectorCommon(optr o, PointDWFixed *p,
+				     WWFixedAsDWord slope)
+{
+    VisRulerInstance *r = VR(o);
+    DWFixed s, dx, prod;
+
+    p->PDF_y = r->VRI_reference.PDF_y;
+    s.DWF_int = (sdword) (sword) (slope >> 16);
+    s.DWF_frac = (word) slope;
+    dx = p->PDF_x;
+    DWFSub(&dx, &r->VRI_reference.PDF_x);
+    GrMulDWFixed(&s, &dx, &prod);
+    DWFAdd(&p->PDF_y, &prod);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_X_TO_VECTOR
+{
+    (void) pself;
+    (void) Untransform(oself, point);
+    ConstrainXToVectorCommon(oself, point,
+			     WWFOf(&VR(oself)->VRI_vectorSlope));
+    Transform(oself, point);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_X_TO_VECTOR_REFLECTION
+{
+    (void) pself;
+    (void) Untransform(oself, point);
+    ConstrainXToVectorCommon(oself, point, (WWFixedAsDWord)
+			     -(sdword) WWFOf(&VR(oself)->VRI_vectorSlope));
+    Transform(oself, point);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_Y_TO_VECTOR
+{
+    (void) pself;
+    (void) Untransform(oself, point);
+    ConstrainYToVectorCommon(oself, point,
+			     WWFOf(&VR(oself)->VRI_vectorSlope));
+    Transform(oself, point);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_CONSTRAIN_Y_TO_VECTOR_REFLECTION
+{
+    (void) pself;
+    (void) Untransform(oself, point);
+    ConstrainYToVectorCommon(oself, point, (WWFixedAsDWord)
+			     -(sdword) WWFOf(&VR(oself)->VRI_vectorSlope));
+    Transform(oself, point);
+}

@@ -1,0 +1,166 @@
+/*
+ * rulerSelect.goc -- after rulerSelect.asm: the ruled object selected
+ * (its inval OD registered) or no longer; the notifications of the
+ * ruler's type, grid and guides for the controllers on the
+ * application's GCN lists.
+ */
+@include "rulerInt.goh"
+
+/* UpdateControllerLow: the notification with the block (none: the
+ * status cleared) to the application's GCN list, by the process that
+ * owns the ruler */
+static void UpdateControllerLow(optr o, MemHandle block, word list,
+				word type)
+{
+    EventHandle ev;
+    GCNListSendFlags flags = GCNLSF_SET_STATUS;
+    optr owner = ConstructOptr(MemOwner(OptrToHandle(o)), 0);
+
+    if (block)
+	MemIncRefCount(block);
+    else
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS, type, block);
+    @send owner::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(flags, ev, block,
+				list, MANUFACTURER_ID_GEOWORKS);
+    if (block)
+	MemDecRefCount(block);
+}
+
+/* AllocNotifyBlock: a zeroed sharable block, one reference */
+static MemHandle AllocNotifyBlock(word size)
+{
+    MemHandle h = MemAlloc(size, HF_DYNAMIC | HF_SHARABLE,
+			   HAF_ZERO_INIT);
+
+    if (h)
+	MemInitRefCount(h, 1);
+    return h;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_GAINED_SELECTION
+{
+    pself->VRI_invalOD = dest;
+    @call oself::MSG_VIS_RULER_UPDATE_CONTROLLERS();
+}
+
+/* (the asm sent all three with the type change's notification type) */
+@extern method VisRulerClass, MSG_VIS_RULER_LOST_SELECTION
+{
+    pself->VRI_invalOD = NullOptr;
+    UpdateControllerLow(oself, 0, GAGCNLT_APP_TARGET_NOTIFY_RULER_TYPE_CHANGE,
+			GWNT_RULER_TYPE_CHANGE);
+    UpdateControllerLow(oself, 0, GAGCNLT_APP_TARGET_NOTIFY_RULER_GRID_CHANGE,
+			GWNT_RULER_GRID_CHANGE);
+    UpdateControllerLow(oself, 0,
+			GAGCNLT_APP_TARGET_NOTIFY_RULER_GUIDE_CHANGE,
+			GWNT_RULER_GUIDE_CHANGE);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_UPDATE_CONTROLLERS
+{
+    @call oself::MSG_VIS_RULER_UPDATE_TYPE_CONTROLLER();
+    @call oself::MSG_VIS_RULER_UPDATE_GRID_CONTROLLER();
+    @call oself::MSG_VIS_RULER_UPDATE_GUIDE_CONTROLLER();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_UPDATE_TYPE_CONTROLLER
+{
+    VisRulerType type = @call oself::MSG_VIS_RULER_GET_TYPE();
+    MemHandle h = AllocNotifyBlock(sizeof(RulerTypeNotificationBlock));
+
+    if (h) {
+	((RulerTypeNotificationBlock *) MemLock(h))->RTNB_type = type;
+	MemUnlock(h);
+    }
+    UpdateControllerLow(oself, h, GAGCNLT_APP_TARGET_NOTIFY_RULER_TYPE_CHANGE,
+			GWNT_RULER_TYPE_CHANGE);
+}
+
+/* (the asm passed the block's size in the wrong register) */
+@extern method VisRulerClass, MSG_VIS_RULER_UPDATE_GRID_CONTROLLER
+{
+    GridSpacing s;
+    GridOptions opts = 0;
+    MemHandle h;
+
+    @call oself::MSG_VIS_RULER_GET_GRID_SPACING(&s);
+    if (@call oself::MSG_VIS_RULER_GET_CONSTRAIN_STRATEGY() &
+	VRCS_SNAP_TO_GRID_ABSOLUTE)
+	opts |= GO_SNAP_TO_GRID;
+    if (VR(oself)->VRI_rulerAttrs & VRA_SHOW_GRID)
+	opts |= GO_SHOW_GRID;
+    h = AllocNotifyBlock(sizeof(RulerGridNotificationBlock));
+    if (h) {
+	RulerGridNotificationBlock *b = MemLock(h);
+
+	b->RGNB_gridSpacing = s.GS_x;
+	b->RGNB_gridOptions = opts;
+	MemUnlock(h);
+    }
+    UpdateControllerLow(oself, h, GAGCNLT_APP_TARGET_NOTIFY_RULER_GRID_CHANGE,
+			GWNT_RULER_GRID_CHANGE);
+}
+
+/* the master's and its slave's guides in one block */
+@extern method VisRulerClass, MSG_VIS_RULER_UPDATE_GUIDE_CONTROLLER
+{
+    MemHandle h;
+    VisRulerNotifyGuideChangeBlockHeader *b;
+
+    if (!(pself->VRI_rulerAttrs & VRA_MASTER))
+	return;
+    h = MemAllocLMem(LMEM_TYPE_GENERAL,
+		     sizeof(VisRulerNotifyGuideChangeBlockHeader));
+    MemModifyFlags(h, HF_SHARABLE, 0);
+    MemInitRefCount(h, 1);
+    b = MemLock(h);
+    b->VRNGCBH_vertGuideArray = 0;
+    b->VRNGCBH_horizGuideArray = 0;
+    MemUnlock(h);
+    @call oself::MSG_VIS_RULER_COMBINE_GUIDE_INFO(h);
+    UpdateControllerLow(oself, h,
+			GAGCNLT_APP_TARGET_NOTIFY_RULER_GUIDE_CHANGE,
+			GWNT_RULER_GUIDE_CHANGE);
+}
+
+/* a copy of the guide array (a horizontal ruler's guides are vertical
+ * lines) in the block, the guides relative to the origin */
+@extern method VisRulerClass, MSG_VIS_RULER_COMBINE_GUIDE_INFO
+{
+    optr ga = pself->VRI_guideArray;
+    optr slave;
+
+    if (ga) {
+	VisRulerAttributes attrs = pself->VRI_rulerAttrs;
+	DWFixed org = pself->VRI_origin;
+	ChunkHandle c;
+	word size, i;
+	ChunkArrayHeader *src, *dst;
+	VisRulerNotifyGuideChangeBlockHeader *b;
+
+	(void) ObjLockObjBlock(OptrToHandle(ga));
+	src = LMemDeref(ga);
+	size = LMemGetChunkSizePtr(src);
+	b = MemLock(data);
+	c = LMemAlloc(data, size);
+	b = MemDeref(data);
+	if (attrs & VRA_HORIZONTAL)
+	    b->VRNGCBH_vertGuideArray = c;
+	else
+	    b->VRNGCBH_horizGuideArray = c;
+	dst = LMemDeref(ConstructOptr(data, c));
+	src = LMemDeref(ga);
+	memcpy(dst, src, size);
+	if (!(attrs & VRA_IGNORE_ORIGIN))
+	    for (i = 0; i < dst->CAH_count; i++)
+		DWFSub((DWFixed *) ((byte *) dst + dst->CAH_offset +
+				    i * dst->CAH_elementSize), &org);
+	MemUnlock(data);
+	MemUnlock(OptrToHandle(ga));
+    }
+    slave = RulerSlave(oself);
+    if (slave)
+	@call slave::MSG_VIS_RULER_COMBINE_GUIDE_INFO(data);
+}

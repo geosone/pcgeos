@@ -8,4 +8,6 @@ endif()
 geos_geode(ruler GP ruler32.gp
            GOC rulerManager.goc rulerC.goc rulerTables.goc rulerUtils.goc
                rulerDraw.goc rulerMethods.goc rulerContent.goc rulerView.goc
+               rulerGrid.goc rulerGuide.goc rulerSelect.goc
+               rulerConstrain.goc
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})

@@ -7,7 +7,10 @@
  *   2. at scale 0.5: only the 1" and 1/2" ticks;
  *   3. the origin moved; ignored;
  *   4. a vertical inch ruler;
- *   5. a centimeter ruler; the scaling routines.
+ *   5. a centimeter ruler; the scaling routines;
+ *   6. the grid;
+ *   7. guides;
+ *   8. constraints; a mouse position ruled.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -128,7 +131,7 @@ int main(int argc, char **argv)
     WAIT_FOR(st->ROS_attached);
     CHECK(st->ROS_attached == 1 && st->ROS_process == app);
 
-    for (i = 1; i <= 5; i++) {
+    for (i = 1; i <= 8; i++) {
 	word f = st->ROS_fails;
 
 	step((word) i);
@@ -141,7 +144,7 @@ int main(int argc, char **argv)
 	   st->ROS_checks, st->ROS_fails, st->ROS_failLine);
     for (i = 0; i < st->ROS_fails && i < 8; i++)
 	printf("  failed: rulerobj.goc line %u\n", st->ROS_failLines[i]);
-    CHECK(st->ROS_checks >= 40 && !st->ROS_fails);
+    CHECK(st->ROS_checks >= 80 && !st->ROS_fails);
 
     /* detach: the process goes, and with it the libraries */
     CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(app, 0), KMSG_META_DETACH,

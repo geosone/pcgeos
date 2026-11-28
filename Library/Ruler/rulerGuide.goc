@@ -1,0 +1,415 @@
+/*
+ * rulerGuide.goc -- after rulerGuide.asm: the guides of a ruler.  A
+ * chunk array of positions (Guides, sorted) in the ruler's block with
+ * one of them selected; added, selected and deleted by position (the
+ * ruler's own guides: a horizontal ruler's for the horizontal guide
+ * messages, the others go to the slave); drawn into the ruled object's
+ * gstate across the window; snapped to within the guide influence.
+ */
+@include "rulerInt.goh"
+
+/* LockGuideArray: the guide array locked, or 0 */
+static optr LockGuideArray(optr o)
+{
+    optr ga = VR(o)->VRI_guideArray;
+
+    if (ga)
+	(void) ObjLockObjBlock(OptrToHandle(ga));
+    return ga;
+}
+
+/* FindBoundingGuides: the last guide before the position (*left) and
+ * the first one after it (*right), each CA_NULL_ELEMENT if none; both
+ * the guide at it if there is one.  (The asm compared the fractions of
+ * negative positions the wrong way round.) */
+static void FindBoundingGuides(optr ga, const DWFixed *p, word *left,
+			       word *right)
+{
+    word n = ChunkArrayGetCount(ga), i, size;
+    int64_t v = DWFToI(p);
+
+    *left = *right = CA_NULL_ELEMENT;
+    for (i = 0; i < n; i++) {
+	int64_t g = DWFToI(&((Guide *) ChunkArrayElementToPtr(ga, i,
+						&size))->Guide_location);
+
+	if (g < v) {
+	    *left = i;
+	    continue;
+	}
+	if (g == v)
+	    *left = i;
+	*right = i;
+	break;
+    }
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_DRAW_GUIDES
+{
+    optr slave;
+
+    if (pself->VRI_guideArray && (pself->VRI_rulerAttrs & VRA_SHOW_GUIDES)) {
+	Boolean horiz = (pself->VRI_rulerAttrs & VRA_HORIZONTAL) != 0;
+	RectDWord wb;
+	sword lo, hi;
+	optr ga;
+	word n, i, size;
+
+	GrSaveState(gstate);
+	GrGetWinBoundsDWord(gstate, &wb);
+	if (horiz) {
+	    sdword mid = (sdword) (((int64_t) wb.RD_bottom + wb.RD_top) >> 1);
+
+	    GrApplyTranslationDWord(gstate, 0, mid);
+	    lo = (sword) ((word) wb.RD_top - (word) mid);
+	    hi = (sword) ((word) wb.RD_bottom - (word) mid);
+	} else {
+	    sdword mid = (sdword) (((int64_t) wb.RD_right + wb.RD_left) >> 1);
+
+	    GrApplyTranslationDWord(gstate, mid, 0);
+	    lo = (sword) ((word) wb.RD_left - (word) mid);
+	    hi = (sword) ((word) wb.RD_right - (word) mid);
+	}
+	ga = LockGuideArray(oself);
+	n = ChunkArrayGetCount(ga);
+	for (i = 0; i < n; i++) {
+	    DWFixed at = ((Guide *) ChunkArrayElementToPtr(ga, i, &size))->
+			 Guide_location;
+
+	    DWFRound(&at);
+	    GrSaveState(gstate);
+	    if (horiz) {
+		GrApplyTranslationDWord(gstate, at.DWF_int, 0);
+		GrDrawVLine(gstate, 0, lo, hi);
+	    } else {
+		GrApplyTranslationDWord(gstate, 0, at.DWF_int);
+		GrDrawHLine(gstate, lo, 0, hi);
+	    }
+	    GrRestoreState(gstate);
+	}
+	GrRestoreState(gstate);
+	MemUnlock(OptrToHandle(ga));
+    }
+    slave = RulerSlave(oself);
+    if (slave)
+	@call slave::MSG_VIS_RULER_DRAW_GUIDES(gstate);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_TURN_GUIDES_SNAPPING_ON
+{
+    pself->VRI_constrainStrategy |= VRCS_SNAP_TO_GUIDES;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_TURN_GUIDES_SNAPPING_OFF
+{
+    pself->VRI_constrainStrategy &= ~VRCS_SNAP_TO_GUIDES;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_GET_GUIDE_INFLUENCE
+{
+    return pself->VRI_guideInfluence;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_GUIDE_INFLUENCE
+{
+    pself->VRI_guideInfluence = influence;
+}
+
+/* the array in the ruler's block (not saved to state yet), nothing
+ * selected */
+@extern method VisRulerClass, MSG_VIS_RULER_CREATE_GUIDE_ARRAY
+{
+    ChunkHandle c = ChunkArrayCreate(OptrToHandle(oself), sizeof(Guide),
+				     sizeof(GuideChunkArrayHeader),
+				     OCF_IGNORE_DIRTY);
+
+    ((GuideChunkArrayHeader *) LMemDeref(ConstructOptr(OptrToHandle(oself),
+					 c)))->GCAH_selectedElement =
+	CA_NULL_ELEMENT;
+    pself = ObjDerefVis(oself);
+    pself->VRI_guideArray = ConstructOptr(OptrToHandle(oself), c);
+}
+
+/* AddGuideCommon: a guide at the position (none twice), selected */
+static void AddGuideCommon(optr o, const DWFixed *p)
+{
+    optr ga;
+    word left, right;
+    Guide *g;
+
+    if (!VR(o)->VRI_guideArray)
+	@call o::MSG_VIS_RULER_CREATE_GUIDE_ARRAY();
+    ga = LockGuideArray(o);
+    FindBoundingGuides(ga, p, &left, &right);
+    if (right == CA_NULL_ELEMENT)
+	g = ChunkArrayAppend(ga, 0);
+    else if (right == left)
+	g = NULL;
+    else {
+	word size;
+
+	g = ChunkArrayInsertAt(ga, ChunkArrayElementToPtr(ga, right, &size),
+			       0);
+    }
+    if (g) {
+	g->Guide_location = *p;
+	((GuideChunkArrayHeader *) LMemDeref(ga))->GCAH_selectedElement =
+	    ChunkArrayPtrToElement(ga, g);
+    }
+    MemUnlock(OptrToHandle(ga));
+}
+
+/* SelectGuideCommon: the guide at the position selected, else none */
+static void SelectGuideCommon(optr o, const DWFixed *p)
+{
+    optr ga = LockGuideArray(o);
+    word left, right;
+
+    if (!ga)
+	return;
+    FindBoundingGuides(ga, p, &left, &right);
+    ((GuideChunkArrayHeader *) LMemDeref(ga))->GCAH_selectedElement =
+	left == right ? left : CA_NULL_ELEMENT;
+    MemUnlock(OptrToHandle(ga));
+}
+
+/* DeleteGuideCommon: the guide at the position */
+static void DeleteGuideCommon(optr o, const DWFixed *p)
+{
+    optr ga = LockGuideArray(o);
+    word left, right;
+
+    if (!ga)
+	return;
+    FindBoundingGuides(ga, p, &left, &right);
+    if (left == right && left != CA_NULL_ELEMENT)
+	ChunkArrayDeleteRange(ga, left, 1);
+    MemUnlock(OptrToHandle(ga));
+}
+
+/* a position of the guide messages plus the origin (unless ignored) */
+static DWFixed GuidePos(optr o, sdword i, word f)
+{
+    VisRulerInstance *r = VR(o);
+    DWFixed p;
+
+    p.DWF_int = i;
+    p.DWF_frac = f;
+    if (!(r->VRI_rulerAttrs & VRA_IGNORE_ORIGIN))
+	DWFAdd(&p, &r->VRI_origin);
+    return p;
+}
+
+/* ours: the ruler's own guides for the message (a horizontal ruler's
+ * for the horizontal ones) */
+#define OURS_H(p)	(((p)->VRI_rulerAttrs & VRA_HORIZONTAL) != 0)
+#define OURS_V(p)	(((p)->VRI_rulerAttrs & VRA_HORIZONTAL) == 0)
+
+static void AddGuide(optr o, Boolean ours, sdword i, word f, Boolean horiz)
+{
+    ObjMarkDirty(o);
+    if (ours) {
+	DWFixed p = GuidePos(o, i, f);
+
+	AddGuideCommon(o, &p);
+    } else {
+	optr slave = RulerSlave(o);
+
+	if (slave) {
+	    if (horiz)
+		@call slave::MSG_VIS_RULER_ADD_HORIZONTAL_GUIDE(i, f);
+	    else
+		@call slave::MSG_VIS_RULER_ADD_VERTICAL_GUIDE(i, f);
+	}
+    }
+    RulerSendInvalAD(o);
+    @call o::MSG_VIS_RULER_UPDATE_GUIDE_CONTROLLER();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_ADD_HORIZONTAL_GUIDE
+{
+    AddGuide(oself, OURS_H(pself), dwfInt, dwfFrac, TRUE);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_ADD_VERTICAL_GUIDE
+{
+    AddGuide(oself, OURS_V(pself), dwfInt, dwfFrac, FALSE);
+}
+
+static void SelectGuide(optr o, Boolean ours, sdword i, word f,
+			Boolean horiz)
+{
+    if (ours) {
+	DWFixed p = GuidePos(o, i, f);
+
+	SelectGuideCommon(o, &p);
+    } else {
+	optr slave = RulerSlave(o);
+
+	if (slave) {
+	    if (horiz)
+		@call slave::MSG_VIS_RULER_SELECT_HORIZONTAL_GUIDE(i, f);
+	    else
+		@call slave::MSG_VIS_RULER_SELECT_VERTICAL_GUIDE(i, f);
+	}
+    }
+    @call o::MSG_VIS_RULER_UPDATE_GUIDE_CONTROLLER();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SELECT_HORIZONTAL_GUIDE
+{
+    SelectGuide(oself, OURS_H(pself), dwfInt, dwfFrac, TRUE);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SELECT_VERTICAL_GUIDE
+{
+    SelectGuide(oself, OURS_V(pself), dwfInt, dwfFrac, FALSE);
+}
+
+static void DeleteGuide(optr o, Boolean ours, sdword i, word f,
+			Boolean horiz)
+{
+    if (ours) {
+	DWFixed p;
+
+	ObjMarkDirty(o);
+	p = GuidePos(o, i, f);
+	DeleteGuideCommon(o, &p);
+    } else {
+	optr slave = RulerSlave(o);
+
+	if (slave) {
+	    if (horiz)
+		@call slave::MSG_VIS_RULER_DELETE_HORIZONTAL_GUIDE(i, f);
+	    else
+		@call slave::MSG_VIS_RULER_DELETE_VERTICAL_GUIDE(i, f);
+	}
+    }
+    RulerSendInvalAD(o);
+    if (horiz)
+	@call o::MSG_VIS_RULER_DESELECT_ALL_HORIZONTAL_GUIDES();
+    else
+	@call o::MSG_VIS_RULER_DESELECT_ALL_VERTICAL_GUIDES();
+    @call o::MSG_VIS_RULER_UPDATE_GUIDE_CONTROLLER();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_DELETE_VERTICAL_GUIDE
+{
+    DeleteGuide(oself, OURS_V(pself), dwfInt, dwfFrac, FALSE);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_DELETE_HORIZONTAL_GUIDE
+{
+    DeleteGuide(oself, OURS_H(pself), dwfInt, dwfFrac, TRUE);
+}
+
+static void DeselectAll(optr o, Boolean ours, Boolean horiz)
+{
+    if (ours) {
+	optr ga = LockGuideArray(o);
+
+	if (ga) {
+	    ((GuideChunkArrayHeader *) LMemDeref(ga))->GCAH_selectedElement =
+		CA_NULL_ELEMENT;
+	    MemUnlock(OptrToHandle(ga));
+	}
+    } else {
+	optr slave = RulerSlave(o);
+
+	if (slave) {
+	    if (horiz)
+		@call slave::MSG_VIS_RULER_DESELECT_ALL_HORIZONTAL_GUIDES();
+	    else
+		@call slave::MSG_VIS_RULER_DESELECT_ALL_VERTICAL_GUIDES();
+	}
+    }
+    @call o::MSG_VIS_RULER_UPDATE_GUIDE_CONTROLLER();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_DESELECT_ALL_HORIZONTAL_GUIDES
+{
+    DeselectAll(oself, OURS_H(pself), TRUE);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_DESELECT_ALL_VERTICAL_GUIDES
+{
+    DeselectAll(oself, OURS_V(pself), FALSE);
+}
+
+/* the guide indicators in the ruler: the asm's handler was never
+ * assembled ("if 0"); nothing drawn */
+@extern method VisRulerClass, MSG_VIS_RULER_DRAW_GUIDE_INDICATORS
+{
+    (void) pself;
+}
+
+/* MSG_VIS_RULER_SNAP_TO_GUIDES: the coordinate of the point's first
+ * field (PDF_x; the y variant passes the point from its PDF_y) to the
+ * nearer of the guides around it, if within the guide influence (in
+ * pixels: divided by the scale) */
+@extern method VisRulerClass, MSG_VIS_RULER_SNAP_TO_GUIDES
+{
+    DWFixed *p = &point->PDF_x;
+    WWFixedAsDWord infl = GrUDivWWFixed((dword) pself->VRI_guideInfluence
+					<< 16, WWFOf(&pself->VRI_scale));
+    optr ga = LockGuideArray(oself);
+    word left, right, size;
+    dword dl = 0xffffffffUL, dr = 0xffffffffUL;
+    int64_t v, d;
+    Boolean snapped = FALSE;
+
+    if (!ga)
+	return FALSE;
+    v = DWFToI(p);
+    FindBoundingGuides(ga, p, &left, &right);
+    if (left != CA_NULL_ELEMENT) {
+	d = v - DWFToI(&((Guide *) ChunkArrayElementToPtr(ga, left,
+						  &size))->Guide_location);
+	if (d <= 0xffffffffLL)
+	    dl = (dword) d;
+    }
+    if (right != CA_NULL_ELEMENT) {
+	d = DWFToI(&((Guide *) ChunkArrayElementToPtr(ga, right,
+					      &size))->Guide_location) - v;
+	if (d <= 0xffffffffLL)
+	    dr = (dword) d;
+    }
+    if (dr < dl) {
+	if (dr <= infl) {
+	    *p = ((Guide *) ChunkArrayElementToPtr(ga, right, &size))->
+		 Guide_location;
+	    snapped = TRUE;
+	}
+    } else if (dl <= infl && left != CA_NULL_ELEMENT) {
+	*p = ((Guide *) ChunkArrayElementToPtr(ga, left, &size))->
+	     Guide_location;
+	snapped = TRUE;
+    }
+    MemUnlock(OptrToHandle(ga));
+    return snapped;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SNAP_TO_GUIDES_Y
+{
+    optr slave;
+
+    if (!(pself->VRI_rulerAttrs & VRA_HORIZONTAL))
+	return @call oself::MSG_VIS_RULER_SNAP_TO_GUIDES(
+				(PointDWFixed *) &point->PDF_y);
+    slave = RulerSlave(oself);
+    if (!slave)
+	return FALSE;
+    return @call slave::MSG_VIS_RULER_SNAP_TO_GUIDES_Y(point);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SNAP_TO_GUIDES_X
+{
+    optr slave;
+
+    if (pself->VRI_rulerAttrs & VRA_HORIZONTAL)
+	return @call oself::MSG_VIS_RULER_SNAP_TO_GUIDES(point);
+    slave = RulerSlave(oself);
+    if (!slave)
+	return FALSE;
+    return @call slave::MSG_VIS_RULER_SNAP_TO_GUIDES_X(point);
+}
