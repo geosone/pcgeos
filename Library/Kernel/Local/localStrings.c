@@ -68,11 +68,21 @@ char *LocalString(word id)
     return strings[id];
 }
 
+/* (the string and its null only, as the asm copies it: not padded to
+ * size, which a caller's buffer may be smaller than, as the 31 bytes of
+ * a GenValue's text for LocalDistanceToAscii's 32) */
 void LocalGetString(word id, char *buf, word size)
 {
+    const char *s;
+    size_t n;
+
     LocalLockStrings();
-    strncpy(buf, LocalString(id), size - 1);
-    buf[size - 1] = 0;
+    s = LocalString(id);
+    n = strlen(s);
+    if (n > (size_t) size - 1)
+	n = (size_t) size - 1;
+    memcpy(buf, s, n);
+    buf[n] = 0;
     LocalUnlockStrings();
 }
 
