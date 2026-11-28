@@ -110,6 +110,7 @@ typedef struct {
     word		UBS_stub[24];
     word		UBS_ssc;
     word		UBS_txc;
+    word		UBS_psc;
 } UBState;
 
 static int fails;
@@ -603,6 +604,17 @@ int main(int argc, char **argv)
 	step(336);
 	printf("text controllers: %u\n", st->UBS_txc);
 	CHECK(st->UBS_txc == 4095);
+	/* the point size controller: numbered entries, a size from the
+	 * list, larger */
+	step(337);
+	TimerSleep(30);
+	step(338);
+	TimerSleep(30);
+	step(339);
+	TimerSleep(30);
+	step(340);
+	printf("point size controller: %u\n", st->UBS_psc);
+	CHECK(st->UBS_psc == 63);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

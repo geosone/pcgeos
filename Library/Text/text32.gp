@@ -37,6 +37,8 @@ resource ParaAttrControlUI ui-object read-only shared
 resource DropCapControlUI ui-object read-only shared
 resource HyphenationControlUI ui-object read-only shared
 resource HyphenationControlToolboxUI ui-object read-only shared
+resource PointSizeControlUI ui-object read-only shared
+resource PointSizeControlToolboxUI ui-object read-only shared
 resource AppTCMonikerResource lmem read-only shared
 resource AppTMMonikerResource lmem read-only shared
 resource AppTCGAMonikerResource lmem read-only shared
@@ -59,3 +61,4 @@ export MarginControlClass
 export ParaAttrControlClass
 export DropCapControlClass
 export HyphenationControlClass
+export PointSizeControlClass

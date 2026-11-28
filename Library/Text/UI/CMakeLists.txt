@@ -13,4 +13,5 @@ geos_sources(text_goc
   uiDefaultTabs.goc
   uiDropCap.goc
   uiParaAttr.goc
-  uiHyphenation.goc)
+  uiHyphenation.goc
+  uiPointSize.goc)
