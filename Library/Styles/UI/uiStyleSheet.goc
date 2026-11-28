@@ -1,0 +1,751 @@
+/*
+ * uiStyleSheet.goc -- after uiStyleSheet.asm: StyleSheetControlClass,
+ * the style sheet controller.  Its UI (uiStyleSheet.ui) defines, applies,
+ * manages (describes, deletes, modifies), loads, saves and recalls
+ * styles; each action goes to the output (the target, a styled object)
+ * as a MSG_META_STYLED_OBJECT_* message for SSCI_targetClass, whose
+ * parameters start with SSCI_styledClass.  The notifications
+ * GWNT_STYLE_CHANGE (the selection's style) and GWNT_STYLE_SHEET_CHANGE
+ * (the styles) update it.  A subclass gives the GCN lists and may add UI
+ * of its own to the define and modify boxes (MSG_STYLE_SHEET_GET_DEFINE_UI,
+ * ..._GET_MODIFY_UI).
+ *
+ * Port32 (Port32/ABI.md section 13ac): the messages of the lists, texts
+ * and file selector take the parameters of their prototypes
+ * (styles.goh).  Kept from the asm: the name of the define box is
+ * cleared with each style change (UpdateDefineBox).  Not taken over: a
+ * MSG_SSC_SELECT_STYLE that set the stack pointer instead of lowering it,
+ * a define without extra UI that passed what was on the stack.
+ */
+@include "stylesInt.goh"
+@include <Objects/gTextC.goh>
+
+@classdecl StyleSheetControlClass;
+
+#define SSC(o)	((StyleSheetControlInstance *) ObjDerefGen(o))
+
+/* ---- the build info ---- */
+
+static const NotificationType sscNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_STYLE_SHEET_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_STYLE_CHANGE }
+};
+
+/* (the chunks of the objects are filled in at the first GET_INFO: goc
+ * gives no constant chunk handles) */
+static GenControlChildInfo sscChildren[7];
+static GenControlFeaturesInfo sscFeatures[8];		/* bit 0 first */
+static GenControlChildInfo sscTools[5];
+static GenControlFeaturesInfo sscToolFeatures[5];	/* bit 0 first */
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+		     GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&sscChildren[0], @ApplyStyleBox, SSCF_APPLY,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscChildren[1], @DefineNewStyleBox, SSCF_DEFINE,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscChildren[2], @RedefineTrigger, SSCF_REDEFINE,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscChildren[3], @ReturnToBaseStyleTrigger,
+	     SSCF_RETURN_TO_BASE, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscChildren[4], @ManageStylesBox, SSCF_MANAGE,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscChildren[5], @LoadStyleSheetBox, SSCF_LOAD,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscChildren[6], @SaveRecallGroup,
+	     SSCF_SAVE_STYLE | SSCF_RECALL_STYLE, 0);
+
+    SetFeature(&sscFeatures[0], @RecallStyleTrigger, @RecallStyleName);
+    SetFeature(&sscFeatures[1], @SaveStyleTrigger, @SaveStyleName);
+    SetFeature(&sscFeatures[2], @LoadStyleSheetBox, @LoadStyleSheetName);
+    SetFeature(&sscFeatures[3], @ManageStylesBox, @ManageStylesName);
+    SetFeature(&sscFeatures[4], @ApplyStyleBox, @ApplyStyleName);
+    SetFeature(&sscFeatures[5], @ReturnToBaseStyleTrigger,
+	       @ReturnToBaseStyleName);
+    SetFeature(&sscFeatures[6], @RedefineTrigger, @RedefineStyleName);
+    SetFeature(&sscFeatures[7], @DefineNewStyleBox, @DefineNewStyleName);
+
+    SetChild(&sscTools[0], @RedefineStyleToolTrigger, SSCTF_REDEFINE,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscTools[1], @ReturnToBaseStyleToolTrigger,
+	     SSCTF_RETURN_TO_BASE, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscTools[2], @SaveStyleToolTrigger, SSCTF_SAVE_STYLE,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscTools[3], @RecallStyleToolTrigger, SSCTF_RECALL_STYLE,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&sscTools[4], @StylesToolList, SSCTF_STYLE_LIST,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+
+    SetFeature(&sscToolFeatures[0], @RecallStyleToolTrigger,
+	       @RecallStyleName);
+    SetFeature(&sscToolFeatures[1], @SaveStyleToolTrigger, @SaveStyleName);
+    SetFeature(&sscToolFeatures[2], @StylesToolList, @PopupStyleListName);
+    SetFeature(&sscToolFeatures[3], @ReturnToBaseStyleToolTrigger,
+	       @ReturnToBaseStyleName);
+    SetFeature(&sscToolFeatures[4], @RedefineStyleToolTrigger,
+	       @RedefineStyleName);
+}
+
+/* StyleSheetControlGetInfo (the GCN lists: the subclass's) */
+@method StyleSheetControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_initFileKey = "styleSheet";
+    info->GCBI_notificationList = sscNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(sscNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @SSCName;
+    info->GCBI_dupBlock = OptrToHandle(@ApplyStyleBox);
+    info->GCBI_childList = sscChildren;
+    info->GCBI_childCount = ARRAY_LEN(sscChildren, GenControlChildInfo);
+    info->GCBI_featuresList = sscFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(sscFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = SSC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@StylesToolList);
+    info->GCBI_toolList = sscTools;
+    info->GCBI_toolCount = ARRAY_LEN(sscTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = sscToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(sscToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = SSC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* ---- helpers ---- */
+
+/* GetChildBlockAndFeatures */
+static MemHandle ChildBlock(optr o, WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarDerefData(o,
+						TEMP_GEN_CONTROL_INSTANCE);
+
+    if (features)
+	*features = t->TGCI_features;
+    return t->TGCI_childBlock;
+}
+
+/* GetToolBlockAndFeatures */
+static MemHandle ToolBlock(optr o, WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarDerefData(o,
+						TEMP_GEN_CONTROL_INSTANCE);
+
+    if (features)
+	*features = t->TGCI_toolboxFeatures;
+    return t->TGCI_toolBlock;
+}
+
+/* the object of a duplicated block (the chunk of the resource's) */
+static optr In(MemHandle block, optr res)
+{
+    return ConstructOptr(block, OptrToChunk(res));
+}
+
+/* SendToOutputStackWithClass: params starts with the styled class */
+static void SendToOutput(optr o, Message msg, void *params, word size)
+{
+    *(ClassStruct **) params = SSC(o)->SSCI_styledClass;
+    GenControlSendToOutput(o, msg, params, size, SSC(o)->SSCI_targetClass);
+}
+
+/* OutputActionStackWithClass */
+static void OutputAction(optr o, Message msg, void *params, word size)
+{
+    *(ClassStruct **) params = SSC(o)->SSCI_styledClass;
+    GenControlOutputAction(o, msg, params, size, SSC(o)->SSCI_targetClass);
+}
+
+/* SSC_ObjMessageFixupDS_VUM_NOW with MSG_GEN_SET_[NOT_]ENABLED */
+static void SetEnabled(optr obj, Boolean enabled)
+{
+    if (enabled)
+	@send obj::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send obj::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* SendSetExcl */
+static void SetExcl(optr list, word item)
+{
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(item, FALSE);
+}
+
+/* the asm's forceListToUpdate: count entries, the selection kept */
+static void ForceListToUpdate(optr list, word count)
+{
+    word sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+}
+
+/* the attribute tokens of the last style change (FALSE: none yet) */
+static Boolean GetAttrInfo(optr o, SSCTempAttrInfo *info)
+{
+    SSCTempAttrInfo *t = ObjVarFindData(o, TEMP_SYTLE_SHEET_ATTR_TOKENS);
+
+    if (!t)
+	return FALSE;
+    *info = *t;
+    return TRUE;
+}
+
+/*
+ * UpdateTriggerCommon: obj enabled (enable) or not; never for the
+ * redefine trigger (redefine) of a style based on none or that does not
+ * differ from it, nor for the define trigger with an indeterminate
+ * attribute; never with an indeterminate style
+ */
+static void UpdateTrigger(optr o, optr obj, Boolean enable,
+			  Boolean redefine)
+{
+    SSCTempAttrInfo t;
+    word i;
+
+    if (!GetAttrInfo(o, &t))
+	enable = FALSE;
+    else {
+	if (redefine) {
+	    if (t.SSCTAI_baseStyle == CA_NULL_ELEMENT ||
+		!t.SSCTAI_differsFromBase)
+		enable = FALSE;
+	} else
+	    for (i = 0; i < MAX_STYLE_SHEET_ATTRS; i++)
+		if (t.SSCTAI_attrTokens[i] == CA_NULL_ELEMENT)
+		    enable = FALSE;
+	if (t.SSCTAI_indeterminate)
+	    enable = FALSE;
+    }
+    SetEnabled(obj, enable);
+}
+
+/* UpdateManageDescription: the description of the style index (and the
+ * delete triggers) */
+static void UpdateManageDescription(optr o, MemHandle block, word index)
+{
+    SSCDescribeStyleParams p;
+
+    memset(&p, 0, sizeof(p));
+    p.SSCDSP_describeTextObject = In(block, @MSDescription);
+    p.SSCDSP_describeDeleteTrigger = In(block, @MSDeleteTrigger);
+    p.SSCDSP_describeDeleteRevertTrigger = In(block,
+					      @MSDeleteRevertTrigger);
+    p.SSCDSP_usedIndex = index;
+    SendToOutput(o, MSG_META_STYLED_OBJECT_DESCRIBE_STYLE, &p, sizeof(p));
+}
+
+/* UpdateDefineBox: the description of the selection's attributes (all
+ * indeterminate with an indeterminate style), the name cleared */
+static void UpdateDefineBox(optr o, MemHandle block)
+{
+    SSCDescribeAttrsParams p;
+    SSCTempAttrInfo t;
+    optr *extra;
+    word i;
+
+    memset(&p, 0, sizeof(p));
+    if (GetAttrInfo(o, &t))
+	for (i = 0; i < MAX_STYLE_SHEET_ATTRS; i++)
+	    p.SSCDAP_attrTokens[i] = t.SSCTAI_indeterminate ?
+				     CA_NULL_ELEMENT : t.SSCTAI_attrTokens[i];
+    extra = ObjVarFindData(o, TEMP_STYLE_SHEET_DEFINE_UI);
+    p.SSCDAP_extraUI = extra ? *extra : NullOptr;
+    p.SSCDAP_textObject = In(block, @CNDescription);
+    p.SSCDAP_attrList = In(block, @CNAttrList);
+    SendToOutput(o, MSG_META_STYLED_OBJECT_DESCRIBE_ATTRS, &p, sizeof(p));
+    /* ClearDefineDescription */
+    @send (In(block, @CNName))::MSG_VIS_TEXT_DO_KEY_FUNCTION(
+					VTKF_DELETE_EVERYTHING, 0);
+}
+
+/* ---- the notifications ---- */
+
+@method StyleSheetControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    WordFlags f = features, tf = toolboxFeatures;
+    MemHandle b = childBlock;
+    Boolean recall, base, save;
+    word i;
+
+    (void) pself; (void) manufID;
+    if (changeID == GWNT_STYLE_CHANGE) {
+	NotifyStyleChange *n = MemLock(data);
+	SSCTempAttrInfo *t;
+
+	/* (the tokens kept for define, redefine, save) */
+	t = ObjVarFindData(oself, TEMP_SYTLE_SHEET_ATTR_TOKENS);
+	if (!t)
+	    t = ObjVarAddData(oself, TEMP_SYTLE_SHEET_ATTR_TOKENS,
+			      sizeof(SSCTempAttrInfo));
+	memcpy(t->SSCTAI_attrTokens, n->NSC_attrTokens,
+	       sizeof(t->SSCTAI_attrTokens));
+	t->SSCTAI_styleFlags = ((StyleElementHeader *) &n->NSC_style)->
+								SEH_flags;
+	t->SSCTAI_baseStyle = n->NSC_styleToken;
+	t->SSCTAI_differsFromBase = n->NSC_differsFromBase;
+	t->SSCTAI_indeterminate = n->NSC_indeterminate;
+
+	if (f & SSCF_APPLY)
+	    SetExcl(In(b, @ApplyList), n->NSC_usedIndex);
+	if (f & SSCF_MANAGE) {
+	    SetExcl(In(b, @MSList), n->NSC_usedIndex);
+	    UpdateManageDescription(oself, b, n->NSC_usedIndex);
+	}
+	if (f & SSCF_DEFINE)
+	    UpdateDefineBox(oself, b);
+	if (f & SSCF_REDEFINE)
+	    UpdateTrigger(oself, In(b, @RedefineTrigger), TRUE, TRUE);
+
+	recall = ObjVarFindData(oself, TEMP_SYTLE_SHEET_SAVED_STYLE) != NULL;
+	if (f & SSCF_RECALL_STYLE)
+	    SetEnabled(In(b, @RecallStyleTrigger), recall);
+	base = n->NSC_canReturnToBase != 0;
+	if (f & SSCF_RETURN_TO_BASE)
+	    SetEnabled(In(b, @ReturnToBaseStyleTrigger), base);
+
+	if (tf & SSCTF_RETURN_TO_BASE)
+	    SetEnabled(In(toolBlock, @ReturnToBaseStyleToolTrigger), base);
+	if (tf & SSCTF_RECALL_STYLE)
+	    SetEnabled(In(toolBlock, @RecallStyleToolTrigger), recall);
+	if (tf & SSCTF_STYLE_LIST)
+	    SetExcl(In(toolBlock, @StylesToolList), n->NSC_usedToolIndex);
+	if (tf & SSCTF_REDEFINE)
+	    UpdateTrigger(oself, In(toolBlock, @RedefineStyleToolTrigger),
+			  TRUE, TRUE);
+
+	/* (an indeterminate attribute: nothing to save) */
+	save = TRUE;
+	for (i = 0; i < MAX_STYLE_SHEET_ATTRS; i++)
+	    if (n->NSC_attrTokens[i] == CA_NULL_ELEMENT)
+		save = FALSE;
+	if (tf & SSCTF_SAVE_STYLE)
+	    SetEnabled(In(toolBlock, @SaveStyleToolTrigger), save);
+	if (f & SSCF_SAVE_STYLE)
+	    SetEnabled(In(b, @SaveStyleTrigger), save);
+    } else {
+	NotifyStyleSheetChange *n = MemLock(data);
+
+	if (f & SSCF_MANAGE) {
+	    ForceListToUpdate(In(b, @MSList), n->NSSHC_styleCount);
+	    ForceListToUpdate(In(b, @BaseStyleList), n->NSSHC_styleCount + 1);
+	}
+	if (f & SSCF_APPLY)
+	    ForceListToUpdate(In(b, @ApplyList), n->NSSHC_styleCount);
+	if (tf & SSCTF_STYLE_LIST)
+	    ForceListToUpdate(In(toolBlock, @StylesToolList),
+			      n->NSSHC_toolStyleCount);
+    }
+    MemUnlock(data);
+}
+
+/* ---- the lists ---- */
+
+/* ListInteractionCommon: the moniker of a list's entry from the output
+ * (the base style list has one entry more, the toolbox list is told) */
+static void ListInteraction(optr o, optr list, word item)
+{
+    SSCListInteractionParams p;
+
+    memset(&p, 0, sizeof(p));
+    p.SSCLIP_list = list;
+    p.SSCLIP_entryNumber = item;
+    p.SSCLIP_defaultEntries =
+	OptrToChunk(list) == OptrToChunk(@BaseStyleList) ? 1 : 0;
+    p.SSCLIP_toolboxFlag = OptrToHandle(list) != ChildBlock(o, NULL);
+    SendToOutput(o, MSG_META_STYLED_OBJECT_REQUEST_ENTRY_MONIKER, &p,
+		 sizeof(p));
+}
+
+@method StyleSheetControlClass, MSG_SSC_QUERY_STYLE
+{
+    (void) pself;
+    ListInteraction(oself, list, item);
+}
+
+/* the base style list's first entry is "no base style" */
+@method StyleSheetControlClass, MSG_SSC_QUERY_BASE_STYLE
+{
+    (void) pself;
+    if (!item)
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER_OPTR(0,
+						@NoBaseStyleMoniker);
+    else
+	ListInteraction(oself, list, item - 1);
+}
+
+/* ApplyDeleteCommon with the token given */
+static void ApplyToken(optr o, Message msg, word token,
+		       SSCApplyDeleteStyleFlags flags, Boolean action)
+{
+    SSCApplyDeleteStyleParams p;
+
+    memset(&p, 0, sizeof(p));
+    p.SSCADSP_token = token;
+    p.SSCADSP_flags = flags;
+    if (action)
+	OutputAction(o, msg, &p, sizeof(p));
+    else
+	SendToOutput(o, msg, &p, sizeof(p));
+}
+
+@method StyleSheetControlClass, MSG_SSC_APPLY_TOOLBOX_STYLE
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    ApplyToken(oself, MSG_META_STYLED_OBJECT_APPLY_STYLE, selection,
+	       SSCADSF_TOOLBOX_STYLE | SSCADSF_TOKEN_IS_USED_INDEX, FALSE);
+}
+
+@method StyleSheetControlClass, MSG_SSC_APPLY_BOX_STYLE
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    ApplyToken(oself, MSG_META_STYLED_OBJECT_APPLY_STYLE, selection,
+	       SSCADSF_TOKEN_IS_USED_INDEX, FALSE);
+}
+
+/* the manage box's list: applied as an action */
+@method StyleSheetControlClass, MSG_SSC_SELECT_STYLE
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    ApplyToken(oself, MSG_META_STYLED_OBJECT_APPLY_STYLE, selection,
+	       SSCADSF_TOKEN_IS_USED_INDEX, TRUE);
+}
+
+@method StyleSheetControlClass, MSG_SSC_STATUS_STYLE
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    UpdateManageDescription(oself, ChildBlock(oself, NULL), selection);
+}
+
+/* ApplyDeleteCommon: the manage list's selection */
+static void ApplyDeleteCommon(optr o, Message msg,
+			      SSCApplyDeleteStyleFlags flags)
+{
+    word sel = @call (In(ChildBlock(o, NULL), @MSList))::
+					MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (sel != GIGS_NONE)
+	ApplyToken(o, msg, sel, flags, FALSE);
+}
+
+@method StyleSheetControlClass, MSG_SSC_APPLY_STYLE
+{
+    (void) pself;
+    ApplyDeleteCommon(oself, MSG_META_STYLED_OBJECT_APPLY_STYLE,
+		      SSCADSF_TOKEN_IS_USED_INDEX);
+}
+
+@method StyleSheetControlClass, MSG_SSC_DELETE_STYLE
+{
+    (void) pself;
+    ApplyDeleteCommon(oself, MSG_META_STYLED_OBJECT_DELETE_STYLE, 0);
+}
+
+@method StyleSheetControlClass, MSG_SSC_DELETE_REVERT_STYLE
+{
+    (void) pself;
+    ApplyDeleteCommon(oself, MSG_META_STYLED_OBJECT_DELETE_STYLE,
+		      SSCADSF_REVERT_TO_BASE_STYLE);
+}
+
+@method StyleSheetControlClass, MSG_SSC_RETURN_TO_BASE_STYLE
+{
+    SSCReturnToBaseStyleParams p;
+
+    (void) pself;
+    SendToOutput(oself, MSG_META_STYLED_OBJECT_RETURN_TO_BASE_STYLE, &p,
+		 sizeof(p));
+}
+
+/* ---- define, redefine ---- */
+
+/* DefineRedefineCommon: the name and attribute list of the define box,
+ * the tokens of the selection */
+static void DefineRedefineCommon(optr o, Message msg)
+{
+    SSCDefineStyleParams p;
+    SSCTempAttrInfo t;
+    optr *extra;
+    MemHandle b;
+
+    memset(&p, 0, sizeof(p));
+    extra = ObjVarFindData(o, TEMP_STYLE_SHEET_DEFINE_UI);
+    if (extra)
+	p.SSCDSP_extraUI = *extra;
+    if (GetAttrInfo(o, &t)) {
+	memcpy(p.SSCDSP_attrTokens, t.SSCTAI_attrTokens,
+	       sizeof(p.SSCDSP_attrTokens));
+	p.SSCDSP_baseStyle = t.SSCTAI_baseStyle;
+    }
+    b = ChildBlock(o, NULL);
+    p.SSCDSP_textObject = In(b, @CNName);
+    p.SSCDSP_attrList = In(b, @CNAttrList);
+    SendToOutput(o, msg, &p, sizeof(p));
+}
+
+/* (the name's apply message too: only with the trigger enabled) */
+@method StyleSheetControlClass, MSG_SSC_DEFINE_STYLE
+{
+    (void) pself;
+    if (@call (In(ChildBlock(oself, NULL), @CNDefineTrigger))::
+							MSG_GEN_GET_ENABLED())
+	DefineRedefineCommon(oself, MSG_META_STYLED_OBJECT_DEFINE_STYLE);
+}
+
+@method StyleSheetControlClass, MSG_SSC_REDEFINE_STYLE
+{
+    (void) pself;
+    DefineRedefineCommon(oself, MSG_META_STYLED_OBJECT_REDEFINE_STYLE);
+}
+
+/* the name of the define box became empty or not empty */
+@method StyleSheetControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    MemHandle b;
+
+    (void) pself;
+    if (OptrToChunk(object) != OptrToChunk(@CNName))
+	return;
+    b = ChildBlock(oself, NULL);
+    UpdateTrigger(oself, In(b, @CNDefineTrigger), hasTextFlag != 0, FALSE);
+}
+
+/* ---- modify ---- */
+
+/* ModifyCommon: msg for the manage list's selection with the modify
+ * box's objects; FALSE without a selection */
+static Boolean ModifyCommon(optr o, Message msg)
+{
+    SSCUpdateModifyParams p;
+    optr *extra;
+    MemHandle b;
+
+    memset(&p, 0, sizeof(p));
+    extra = ObjVarFindData(o, TEMP_STYLE_SHEET_MANAGE_UI);
+    if (extra)
+	p.SSCUMP_extraUI = *extra;
+    b = ChildBlock(o, NULL);
+    p.SSCUMP_usedIndex = @call (In(b, @MSList))::
+					MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (p.SSCUMP_usedIndex == GIGS_NONE)
+	return FALSE;
+    p.SSCUMP_textObject = In(b, @ModifyNameText);
+    p.SSCUMP_baseList = In(b, @BaseStyleList);
+    p.SSCUMP_attrList = In(b, @ModifyAttrList);
+    SendToOutput(o, msg, &p, sizeof(p));
+    return TRUE;
+}
+
+@method StyleSheetControlClass, MSG_SSC_INITIATE_MODIFY_STYLE
+{
+    (void) pself;
+    if (ModifyCommon(oself, MSG_META_STYLED_OBJECT_UPDATE_MODIFY_BOX))
+	@send (In(ChildBlock(oself, NULL), @MSModifyBox))::
+					MSG_GEN_INTERACTION_INITIATE();
+}
+
+@method StyleSheetControlClass, MSG_SSC_MODIFY_STYLE
+{
+    (void) pself;
+    (void) ModifyCommon(oself, MSG_META_STYLED_OBJECT_MODIFY_STYLE);
+}
+
+/* ---- the UI ---- */
+
+/* AddUIComponent: the subclass's UI (of the modify box or the define
+ * box) duplicated and added to the
+ * parent of the feature at the position, remembered in the vardata */
+static void AddUIComponent(optr o, Boolean modify, WordFlags feature,
+			   optr parent, word position, word key)
+{
+    optr child = modify ? @call o::MSG_STYLE_SHEET_GET_MODIFY_UI() :
+			  @call o::MSG_STYLE_SHEET_GET_DEFINE_UI();
+    MemHandle b;
+    WordFlags f;
+
+    if (!child)
+	return;
+    b = ChildBlock(o, &f);
+    if (!(f & feature))
+	return;
+    child = ConstructOptr(ObjDuplicateResource(OptrToHandle(child), 0, 0),
+			  OptrToChunk(child));
+    @call (In(b, parent))::MSG_GEN_ADD_CHILD(child, position);
+    @send child::MSG_GEN_SET_USABLE(VUM_NOW);
+    *(optr *) ObjVarAddData(o, key, sizeof(optr)) = child;
+}
+
+/* the extra UI of the subclass, the path and token of the load box */
+@method StyleSheetControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    void *d;
+    WordFlags f;
+    MemHandle b;
+
+    (void) pself;
+    @callsuper();
+    AddUIComponent(oself, TRUE, SSCF_MANAGE,
+		   @MSModifyBox, 3, TEMP_STYLE_SHEET_MANAGE_UI);
+    AddUIComponent(oself, FALSE, SSCF_DEFINE,
+		   @DefineNewStyleBox, 2, TEMP_STYLE_SHEET_DEFINE_UI);
+    b = ChildBlock(oself, &f);
+    if (!(f & SSCF_LOAD))
+	return;
+    if ((d = ObjVarFindData(oself, ATTR_STYLE_SHEET_LOAD_STYLE_SHEET_PATH))
+	!= NULL) {
+	word size = VarDataSizePtr(d);
+	byte buf[sizeof(GenFilePath) + PATH_BUFFER_SIZE];
+
+	if (size > sizeof(buf))
+	    size = sizeof(buf);
+	memcpy(buf, d, size);
+	@call (In(b, @LoadFileBox))::MSG_META_ADD_VAR_DATA(
+					ATTR_GEN_PATH_DATA, size, buf);
+    }
+    if ((d = ObjVarFindData(oself, ATTR_STYLE_SHEET_LOAD_STYLE_SHEET_TOKEN))
+	!= NULL) {
+	GeodeToken t = *(GeodeToken *) d;
+
+	@call (In(b, @LoadFileBox))::MSG_META_ADD_VAR_DATA(
+		ATTR_GEN_FILE_SELECTOR_TOKEN_MATCH, sizeof(t), &t);
+    }
+}
+
+@method StyleSheetControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    static const word keys[] = {
+	TEMP_STYLE_SHEET_MANAGE_UI, TEMP_STYLE_SHEET_DEFINE_UI
+    };
+    optr *d, ui;
+    word i;
+
+    (void) pself;
+    @callsuper();
+    for (i = 0; i < ARRAY_LEN(keys, word); i++)
+	if ((d = ObjVarFindData(oself, keys[i])) != NULL) {
+	    ui = *d;
+	    @call ui::MSG_META_BLOCK_FREE();
+	    (void) ObjVarDeleteData(oself, keys[i]);
+	}
+}
+
+/* ---- load ---- */
+
+@method StyleSheetControlClass, MSG_SSC_LOAD_STYLE_SHEET_FILE_SELECTED
+{
+    (void) pself; (void) entryNum;
+    if ((entryFlags & GFSEF_OPEN) &&
+	(entryFlags & GFSEF_TYPE) == (GFSET_FILE << GFSEF_TYPE_OFFSET))
+	@call oself::MSG_SSC_LOAD_STYLE_SHEET();
+}
+
+/* a directory or volume opened, a file loaded */
+@method StyleSheetControlClass, MSG_SSC_LOAD_STYLE_SHEET
+{
+    SSCLoadStyleSheetParams p;
+    MemHandle b = ChildBlock(oself, NULL);
+    optr fs = In(b, @LoadFileBox);
+    dword d = @call fs::MSG_GEN_FILE_SELECTOR_GET_SELECTION(NULL);
+    word type = (word) d & GFSEF_TYPE;
+
+    (void) pself;
+    if (type == (GFSET_SUBDIR << GFSEF_TYPE_OFFSET) ||
+	type == (GFSET_VOLUME << GFSEF_TYPE_OFFSET)) {
+	(void) @call fs::MSG_GEN_FILE_SELECTOR_OPEN_ENTRY((word) (d >> 16));
+	return;
+    }
+    memset(&p, 0, sizeof(p));
+    p.SSCLSSP_fileSelector = fs;
+    SendToOutput(oself, MSG_META_STYLED_OBJECT_LOAD_STYLE_SHEET, &p,
+		 sizeof(p));
+    @send (In(ChildBlock(oself, NULL), @LoadStyleSheetBox))::
+		MSG_GEN_GUP_INTERACTION_COMMAND(IC_INTERACTION_COMPLETE);
+}
+
+/* ---- save, recall ---- */
+
+/* the saved style (from StyleSheetSaveStyle), an old one released */
+@method StyleSheetControlClass, MSG_STYLE_SHEET_SET_SAVED_STYLE
+{
+    MemHandle *d = ObjVarFindData(oself, TEMP_SYTLE_SHEET_SAVED_STYLE);
+
+    (void) pself;
+    if (d)
+	MemDecRefCount(*d);
+    else
+	d = ObjVarAddData(oself, TEMP_SYTLE_SHEET_SAVED_STYLE,
+			  sizeof(MemHandle));
+    *d = block;
+    MemInitRefCount(block, 1);
+}
+
+@method StyleSheetControlClass, MSG_META_DETACH
+{
+    MemHandle *d = ObjVarFindData(oself, TEMP_SYTLE_SHEET_SAVED_STYLE);
+
+    (void) pself;
+    if (d) {
+	MemDecRefCount(*d);
+	(void) ObjVarDeleteData(oself, TEMP_SYTLE_SHEET_SAVED_STYLE);
+    }
+    @callsuper();
+}
+
+/* the selection's attributes saved (the output replies with
+ * MSG_STYLE_SHEET_SET_SAVED_STYLE), the recall triggers enabled */
+@method StyleSheetControlClass, MSG_SSC_SAVE_STYLE
+{
+    SSCSaveStyleParams p;
+    SSCTempAttrInfo t;
+    WordFlags f;
+    MemHandle b;
+
+    (void) pself;
+    memset(&p, 0, sizeof(p));
+    if (GetAttrInfo(oself, &t))
+	memcpy(p.SSCSSP_attrTokens, t.SSCTAI_attrTokens,
+	       sizeof(p.SSCSSP_attrTokens));
+    p.SSCSSP_replyObject = oself;
+    SendToOutput(oself, MSG_META_STYLED_OBJECT_SAVE_STYLE, &p, sizeof(p));
+    b = ChildBlock(oself, &f);
+    if (f & SSCF_RECALL_STYLE)
+	SetEnabled(In(b, @RecallStyleTrigger), TRUE);
+    b = ToolBlock(oself, &f);
+    if (f & SSCTF_RECALL_STYLE)
+	SetEnabled(In(b, @RecallStyleToolTrigger), TRUE);
+}
+
+@method StyleSheetControlClass, MSG_SSC_RECALL_STYLE
+{
+    SSCRecallStyleParams p;
+    MemHandle *d = ObjVarFindData(oself, TEMP_SYTLE_SHEET_SAVED_STYLE);
+
+    (void) pself;
+    if (!d)
+	return;
+    memset(&p, 0, sizeof(p));
+    p.SSCRSP_blockHandle = *d;
+    MemIncRefCount(*d);
+    SendToOutput(oself, MSG_META_STYLED_OBJECT_RECALL_STYLE, &p, sizeof(p));
+}

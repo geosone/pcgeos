@@ -6,8 +6,7 @@
 #
 # DESCRIPTION:	The parameters of styles.geo in C (Port32).  The 16-bit
 #		build keeps styles.gp.  Port32 imports by name, so the
-#		exports here grow with the port, in the order of styles.gp
-#		(StyleSheetControlClass comes with the controllers).
+#		exports here grow with the port, in the order of styles.gp.
 #
 ##############################################################################
 name styles.lib
@@ -21,7 +20,14 @@ longname	"Styles Library"
 tokenchars	"STYL"
 tokenid		0
 
+resource AppTCMonikerResource	lmem read-only shared
+resource AppTMMonikerResource	lmem read-only shared
+resource AppTCGAMonikerResource	lmem read-only shared
+resource StyleSheetControlUI		ui-object read-only shared
+resource StyleSheetControlToolboxUI	ui-object read-only shared
 resource ControlStrings		lmem read-only shared
+
+export StyleSheetControlClass
 
 export StyleSheetCopyElement
 export StyleSheetImportStyles
