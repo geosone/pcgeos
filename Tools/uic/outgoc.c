@@ -55,17 +55,29 @@ static char *includes[MAX_GOC_OPTIONS];
 static int  numIncludes = 0;
 static char *externFile = NULL;
 /* -N: vardata not written (goc takes no vardata of another class, such
- * as a specific UI's on a generic object: the code adds it) */
+ * as a specific UI's on a generic object: the code adds it).  As
+ * <class>:<vardata> (the class as the .ui names it) only on objects of
+ * that class: a .ui that gives one class's vardata to an object of
+ * another, where esp's number meant something else */
 static char *omitVarData[MAX_GOC_OPTIONS];
 static int  numOmitVarData = 0;
 
 static int
-VarDataOmitted(const char *name)
+VarDataOmitted(const char *name, const char *className)
 {
     int	i;
 
     for (i = 0; i < numOmitVarData; i++) {
-	if (strcmp(name, omitVarData[i]) == 0) {
+	const char  *o = omitVarData[i];
+	const char  *colon = strchr(o, ':');
+
+	if (colon == NULL) {
+	    if (strcmp(name, o) == 0) {
+		return 1;
+	    }
+	} else if (strcmp(name, colon + 1) == 0 &&
+		   strlen(className) == (size_t)(colon - o) &&
+		   strncmp(className, o, colon - o) == 0) {
 	    return 1;
 	}
     }
@@ -1352,7 +1364,8 @@ OutputVarData(Symbol *object)
     if (hSym != NullSymbol) {
 	for (hint = hSym->data.symHintList.firstHint;
 	     hint != NullObjectField; hint = hint->next) {
-	    if (VarDataOmitted(hint->data.fieldHintEntry.name->name)) {
+	    if (VarDataOmitted(hint->data.fieldHintEntry.name->name,
+			       object->data.symObject.class->name)) {
 		continue;
 	    } else if (hint->data.fieldHintEntry.data != NULL) {
 		int	n;
