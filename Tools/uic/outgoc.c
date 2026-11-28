@@ -789,6 +789,17 @@ EspData(const char *in, int *count, int bytes)
 		    StrAdd(&s, ")", 1);
 		} else if (alen == 0) {
 		    StrAdd(&s, "{0}", 3);
+		} else if (WordIs(word, wlen, "genfilepath") &&
+			   memchr(args, ',', alen) == NULL) {
+		    /* GenFilePath <disk>: the path left empty, as the
+		     * asm's default (C would warn of the missing field) */
+		    int start = s.len;
+
+		    EspExprTo(&s, args, alen);
+		    if (s.len > start && s.text[s.len - 1] == '}') {
+			s.len--;
+			StrAdd(&s, ", \"\"}", 5);
+		    }
 		} else {
 		    EspExprTo(&s, args, alen);
 		}
