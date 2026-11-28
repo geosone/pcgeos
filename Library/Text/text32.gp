@@ -23,6 +23,24 @@ resource TextTransStrings lmem read-only shared
 resource TextStyleStrings lmem read-only shared
 resource UndoStrings lmem read-only shared
 resource TextStyleSheetControlUI ui-object read-only shared
+resource TextStyleControlUI ui-object read-only shared
+resource TextStyleControlToolboxUI ui-object read-only shared
+resource FontAttrControlUI ui-object read-only shared
+resource JustificationControlUI ui-object read-only shared
+resource JustificationControlToolboxUI ui-object read-only shared
+resource ParaSpacingControlUI ui-object read-only shared
+resource LineSpacingControlUI ui-object read-only shared
+resource LineSpacingControlToolboxUI ui-object read-only shared
+resource DefaultTabsControlUI ui-object read-only shared
+resource MarginControlUI ui-object read-only shared
+resource ParaAttrControlUI ui-object read-only shared
+resource DropCapControlUI ui-object read-only shared
+resource HyphenationControlUI ui-object read-only shared
+resource HyphenationControlToolboxUI ui-object read-only shared
+resource AppTCMonikerResource lmem read-only shared
+resource AppTMMonikerResource lmem read-only shared
+resource AppTCGAMonikerResource lmem read-only shared
+resource ControlStrings lmem read-only shared
 
 export VisTextClass
 export TextAllocClipboardObject
@@ -31,3 +49,13 @@ export VisLargeTextClass
 export VTFClearSmartQuotes
 export MsgVisTextLoadStyleSheetParams
 export TextStyleSheetControlClass
+export TextStyleControlClass
+export FontAttrControlClass
+export JustificationControlClass
+export ParaSpacingControlClass
+export LineSpacingControlClass
+export DefaultTabsControlClass
+export MarginControlClass
+export ParaAttrControlClass
+export DropCapControlClass
+export HyphenationControlClass

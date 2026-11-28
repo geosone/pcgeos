@@ -175,8 +175,17 @@ Ordered by dependency, each with host-side tests under `linux`:
   library, `TextStyleSheetControlClass`): ctest `library.ui.boot`
   steps 329 to 332 (notified by the target text, a style defined and
   applied by the controller).
-  Open: quick transfer, the other text controllers; widows and
-  orphans, sections.
+  The paragraph and character controllers (2026-11-28: text style,
+  font attributes, justification, paragraph spacing, line spacing,
+  default tabs, margins, paragraph attributes, drop cap, hyphenation;
+  `UI/ui*.goc`, their UI by uic -g; the missing char attribute
+  messages of `taAttr.goc`, the notifications of an attribute change):
+  ctest `library.ui.boot` steps 333 to 336 (the lists show the
+  selection, bold, centered and a margin by the controllers, the lists
+  after the notification, plain).
+  Open: the font, point size, border, tab and text count controllers,
+  the color controllers (after the color library), the ruler; quick
+  transfer; widows and orphans, sections.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

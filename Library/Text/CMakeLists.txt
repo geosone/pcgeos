@@ -25,7 +25,15 @@ geos_get_sources(_text_goc text_goc)
 # are then the pictures cvtpcx made (Art/CMakeLists.txt).
 geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
          PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManagerUI.goh
-         RESOURCES TextStyleSheetControlUI
+         RESOURCES TextStyleSheetControlUI TextStyleControlUI
+                   TextStyleControlToolboxUI FontAttrControlUI
+                   JustificationControlUI JustificationControlToolboxUI
+                   ParaSpacingControlUI LineSpacingControlUI
+                   LineSpacingControlToolboxUI DefaultTabsControlUI
+                   MarginControlUI ParaAttrControlUI DropCapControlUI
+                   HyphenationControlUI HyphenationControlToolboxUI
+                   AppTCMonikerResource AppTMMonikerResource
+                   AppTCGAMonikerResource ControlStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
          DEPENDS text_art)
 geos_geode(text GP text32.gp GOC ${_text_goc} ${textUI_UI_GOC}

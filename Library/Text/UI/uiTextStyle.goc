@@ -1,0 +1,325 @@
+/*
+ * uiTextStyle.goc -- after uiTextStyle.asm: TextStyleControlClass, the
+ * text style controller (plain, bold, italic, underline, strike thru,
+ * subscript, superscript; the extended styles boxed, button, index, all
+ * caps, small caps), and the helpers the text controllers share to set
+ * their lists and ranges (SendListSetViaData, SendListSetExcl,
+ * SendRange..., CallRange...).
+ *
+ * Port32 (Port32/ABI.md section 13z): the messages of the lists take
+ * the parameters of the gadgets' prototypes (tCtrlC.goh); the text
+ * messages are recorded with their parameters (@record) and go out as
+ * the controller's action (GenControlOutputActionEvent).  Not taken
+ * over from the asm: the features list named the all caps entry for
+ * TSCF_SMALL_CAP and the small caps entry for TSCF_ALL_CAP (the list is
+ * by bit, bit 0 first), and the extended style change tested the
+ * indeterminate booleans (dx) instead of the booleans to set for the
+ * button style.
+ */
+@include "textInt.goh"
+@include "uiManagerUI.goh"
+@include "textUI.goh"
+
+@classdecl TextStyleControlClass;
+
+/* ---- the helpers of the controllers ---- */
+
+/* SendListSetViaData: a boolean group's state */
+void SendListSetViaData(optr list, word selected, word indeterminate)
+{
+    @send list::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(selected,
+						      indeterminate);
+}
+
+/* SendListSetExcl: an item group's selection (-1: none) */
+void SendListSetExcl(optr list, word selection, word indeterminate)
+{
+    if (selection == (word) -1)
+	@send list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(indeterminate != 0);
+    else
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(selection,
+							indeterminate != 0);
+}
+
+word CallListGetExcl(optr list)
+{
+    return @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* SendRangeSet...: a range's value, indeterminate or not */
+void SendRangeSetWWFixedValue(optr range, WWFixedAsDWord value,
+			      word indeterminate)
+{
+    @send range::MSG_GEN_VALUE_SET_VALUE(value, indeterminate != 0);
+}
+
+void SendRangeSetValue(optr range, word value, word indeterminate)
+{
+    SendRangeSetWWFixedValue(range, (WWFixedAsDWord) value << 16,
+			     indeterminate);
+}
+
+void SendRangeSetBBFixedValue(optr range, BBFixedAsWord value,
+			      word indeterminate)
+{
+    /* (the 8.8 value as 16.16) */
+    SendRangeSetWWFixedValue(range, (WWFixedAsDWord) value << 8,
+			     indeterminate);
+}
+
+void SendRangeSetValueTimes8(optr range, word value, word indeterminate)
+{
+    /* (points * 8 as 16.16) */
+    SendRangeSetWWFixedValue(range, (WWFixedAsDWord) value << 13,
+			     indeterminate);
+}
+
+void SendRangeSetValueNoIndeterminate(optr range, word value)
+{
+    SendRangeSetValue(range, value, 0);
+}
+
+void SendRangeSetValueTimes8NoIndeterminate(optr range, word value)
+{
+    SendRangeSetValueTimes8(range, value, 0);
+}
+
+/* CallRangeGetValue: the integer of a range's value */
+word CallRangeGetValue(optr range)
+{
+    return IntegerOf(@call range::MSG_GEN_VALUE_GET_VALUE());
+}
+
+/* CallRangeGetValueTimes8: the value as 13.3 (truncated) */
+word CallRangeGetValueTimes8(optr range)
+{
+    return (word) (@call range::MSG_GEN_VALUE_GET_VALUE() >> 13);
+}
+
+/* the object of a duplicated block of the controller */
+optr TC_In(MemHandle block, optr res)
+{
+    return ConstructOptr(block, OptrToChunk(res));
+}
+
+/* ---- the build info ---- */
+
+static const GCNListType tscLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_CHAR_ATTR_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_STYLE_CHANGE }
+};
+
+static const NotificationType tscNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_CHAR_ATTR_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_STYLE_CHANGE }
+};
+
+#define TSC_STYLES (TSCF_BOLD | TSCF_ITALIC | TSCF_UNDERLINE | \
+		    TSCF_STRIKE_THRU | TSCF_SUBSCRIPT | TSCF_SUPERSCRIPT)
+#define TSC_EXT (TSCF_BOXED | TSCF_BUTTON | TSCF_INDEX | TSCF_ALL_CAP | \
+		 TSCF_SMALL_CAP)
+#define TSCT_STYLES (TSCTF_BOLD | TSCTF_ITALIC | TSCTF_UNDERLINE | \
+		     TSCTF_STRIKE_THRU | TSCTF_SUBSCRIPT | TSCTF_SUPERSCRIPT)
+#define TSCT_EXT (TSCTF_BOXED | TSCTF_BUTTON | TSCTF_INDEX | \
+		  TSCTF_ALL_CAP | TSCTF_SMALL_CAP)
+
+/* (the chunks are filled in at the first GET_INFO) */
+static GenControlChildInfo tscChildren[3];
+static GenControlFeaturesInfo tscFeatures[12];		/* bit 0 first */
+static GenControlChildInfo tscTools[3];
+static GenControlFeaturesInfo tscToolFeatures[12];	/* bit 0 first */
+
+void TC_SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+		 GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+void TC_SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+    GenControlFeaturesInfo *f = tscFeatures, *t = tscToolFeatures;
+
+    if (done)
+	return;
+    done = TRUE;
+    TC_SetChild(&tscChildren[0], @PlainTextList, TSCF_PLAIN,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&tscChildren[1], @TextStyleList, TSC_STYLES, 0);
+    TC_SetChild(&tscChildren[2], @ExtendedStylesGroup, TSC_EXT, 0);
+
+    TC_SetFeature(f++, @SmallCapEntry, @SmallCapName);
+    TC_SetFeature(f++, @AllCapEntry, @AllCapName);
+    TC_SetFeature(f++, @IndexEntry, @IndexName);
+    TC_SetFeature(f++, @ButtonEntry, @ButtonName);
+    TC_SetFeature(f++, @BoxedEntry, @BoxedName);
+    TC_SetFeature(f++, @SuperscriptEntry, @SuperscriptName);
+    TC_SetFeature(f++, @SubscriptEntry, @SubscriptName);
+    TC_SetFeature(f++, @StrikeThruEntry, @StrikeThruName);
+    TC_SetFeature(f++, @UnderlineEntry, @UnderlineName);
+    TC_SetFeature(f++, @ItalicEntry, @ItalicName);
+    TC_SetFeature(f++, @BoldEntry, @BoldName);
+    TC_SetFeature(f++, @PlainTextList, @PlainTextName);
+
+    TC_SetChild(&tscTools[0], @PlainTextToolList, TSCTF_PLAIN,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&tscTools[1], @TextStyleToolList, TSCT_STYLES, 0);
+    TC_SetChild(&tscTools[2], @ExtendedStylesToolList, TSCT_EXT, 0);
+
+    TC_SetFeature(t++, @SmallCapToolEntry, @SmallCapName);
+    TC_SetFeature(t++, @AllCapToolEntry, @AllCapName);
+    TC_SetFeature(t++, @IndexToolEntry, @IndexName);
+    TC_SetFeature(t++, @ButtonToolEntry, @ButtonName);
+    TC_SetFeature(t++, @BoxedToolEntry, @BoxedName);
+    TC_SetFeature(t++, @SuperscriptToolEntry, @SuperscriptName);
+    TC_SetFeature(t++, @SubscriptToolEntry, @SubscriptName);
+    TC_SetFeature(t++, @StrikeThruToolEntry, @StrikeThruName);
+    TC_SetFeature(t++, @UnderlineToolEntry, @UnderlineName);
+    TC_SetFeature(t++, @ItalicToolEntry, @ItalicName);
+    TC_SetFeature(t++, @BoldToolEntry, @BoldName);
+    TC_SetFeature(t++, @PlainTextToolList, @PlainTextName);
+}
+
+@method TextStyleControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    info->GCBI_initFileKey = "textStyle";
+    info->GCBI_gcnList = tscLists;
+    info->GCBI_gcnCount = ARRAY_LEN(tscLists, GCNListType);
+    info->GCBI_notificationList = tscNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(tscNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @TSCName;
+    info->GCBI_dupBlock = OptrToHandle(@PlainTextList);
+    info->GCBI_childList = tscChildren;
+    info->GCBI_childCount = ARRAY_LEN(tscChildren, GenControlChildInfo);
+    info->GCBI_featuresList = tscFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(tscFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = TSC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@PlainTextToolList);
+    info->GCBI_toolList = tscTools;
+    info->GCBI_toolCount = ARRAY_LEN(tscTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = tscToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(tscToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = TSC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* the lists show the styles of the selection; plain is indeterminate if
+ * any extended style (but the background color) is set */
+@method TextStyleControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    word styles, ind, ext, extInd;
+    WordFlags f = features, tf = toolboxFeatures;
+
+    (void) pself; (void) manufID;
+    if (changeID == GWNT_TEXT_CHAR_ATTR_CHANGE) {
+	VisTextNotifyCharAttrChange *n = MemLock(data);
+
+	styles = n->VTNCAC_charAttr.VTCA_textStyles;
+	ind = n->VTNCAC_charAttrDiffs.VTCAD_textStyles;
+	ext = n->VTNCAC_charAttr.VTCA_extendedStyles;
+	extInd = n->VTNCAC_charAttrDiffs.VTCAD_extendedStyles;
+    } else {
+	NotifyTextStyleChange *n = MemLock(data);
+
+	styles = n->NTSC_styles;
+	ind = n->NTSC_indeterminates;
+	ext = extInd = 0;
+    }
+    MemUnlock(data);
+
+    if (f & TSC_STYLES)
+	SendListSetViaData(TC_In(childBlock, @TextStyleList), styles, ind);
+    {
+	word plainInd = ind | (ext & ~VTES_BACKGROUND_COLOR) |
+			(extInd & ~VTES_BACKGROUND_COLOR);
+
+	if (f & TSCF_PLAIN)
+	    SendListSetExcl(TC_In(childBlock, @PlainTextList), styles,
+			    plainInd);
+	if (tf & TSCTF_PLAIN)
+	    SendListSetExcl(TC_In(toolBlock, @PlainTextToolList), styles,
+			    plainInd);
+    }
+    if (tf & TSCT_STYLES)
+	SendListSetViaData(TC_In(toolBlock, @TextStyleToolList), styles,
+			   ind);
+    /* (the extended lists show boxed and button) */
+    ext &= VTES_BOXED | VTES_BUTTON;
+    extInd &= VTES_BOXED | VTES_BUTTON;
+    if (f & TSC_EXT)
+	SendListSetViaData(TC_In(childBlock, @ExtendedStylesList), ext,
+			   extInd);
+    if (tf & TSCT_EXT)
+	SendListSetViaData(TC_In(toolBlock, @ExtendedStylesToolList), ext,
+			   extInd);
+}
+
+/* TextStyleCommon: the styles of the selection set and cleared */
+static void TextStyleCommon(optr o, word extClear, word extSet,
+			    word clear, word set)
+{
+    GenControlOutputActionEvent(o,
+	@record null::MSG_VIS_TEXT_SET_TEXT_STYLE(extClear, extSet, clear,
+						  set, 0,
+						  VIS_TEXT_RANGE_SELECTION));
+}
+
+/* plain: all styles and all extended styles but the background color
+ * cleared */
+@method TextStyleControlClass, MSG_TSC_PLAIN_TEXT_CHANGE
+{
+    (void) pself; (void) selection; (void) numSelections;
+    (void) stateFlags;
+    TextStyleCommon(oself, (word) ~VTES_BACKGROUND_COLOR, 0, 0xff, 0);
+}
+
+/* the changed booleans set or cleared; superscript and subscript
+ * exclude each other */
+@method TextStyleControlClass, MSG_TSC_STYLE_CHANGE
+{
+    word set = selectedBooleans & modifiedBooleans;
+    word clear = ~selectedBooleans & modifiedBooleans;
+
+    (void) pself; (void) indeterminateBooleans;
+    if (set & TS_SUPERSCRIPT) {
+	set &= ~TS_SUBSCRIPT;
+	clear |= TS_SUBSCRIPT;
+    } else if (set & TS_SUBSCRIPT) {
+	set &= ~TS_SUPERSCRIPT;
+	clear |= TS_SUPERSCRIPT;
+    }
+    TextStyleCommon(oself, 0, 0, clear, set);
+}
+
+/* the same for the extended styles; boxed and button exclude each
+ * other */
+@method TextStyleControlClass, MSG_TSC_EXTENDED_STYLE_CHANGE
+{
+    word set = selectedBooleans & modifiedBooleans;
+    word clear = ~selectedBooleans & modifiedBooleans;
+
+    (void) pself; (void) indeterminateBooleans;
+    if (set & VTES_BOXED) {
+	set &= ~VTES_BUTTON;
+	clear |= VTES_BUTTON;
+    } else if (set & VTES_BUTTON) {
+	set &= ~VTES_BOXED;
+	clear |= VTES_BOXED;
+    }
+    TextStyleCommon(oself, clear, set, 0, 0);
+}

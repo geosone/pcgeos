@@ -109,6 +109,7 @@ typedef struct {
     word		UBS_snd[6];
     word		UBS_stub[24];
     word		UBS_ssc;
+    word		UBS_txc;
 } UBState;
 
 static int fails;
@@ -591,6 +592,17 @@ int main(int argc, char **argv)
 	step(332);
 	printf("style sheet controller: %u\n", st->UBS_ssc);
 	CHECK(st->UBS_ssc == 511);
+	/* the text style, justification and margin controllers: they
+	 * show the selection, change it and show the change */
+	step(333);
+	TimerSleep(30);
+	step(334);
+	TimerSleep(30);
+	step(335);
+	TimerSleep(30);
+	step(336);
+	printf("text controllers: %u\n", st->UBS_txc);
+	CHECK(st->UBS_txc == 4095);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

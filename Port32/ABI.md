@@ -5715,6 +5715,10 @@ visual classes of `Library/User/Vis`:
     `GenControlSendToOutputRegs`, `...Stack`,
     `GenControlOutputActionRegs`, `...Stack`: the parameters are a
     structure as for `CObjMessageP`; class 0 is no class.
+    `GenControlOutputActionEvent(controller, event)` takes an action
+    the caller recorded (`@record class::MSG(...)`, which packs the
+    parameters as the handler takes them, as a structure of the
+    declaration's parameters would need to be written by hand).
   - The category of the options is asked with
     `MSG_META_GET_INI_CATEGORY` (`UserGetInitFileCategory` is its
     short cut for applications with one category).
@@ -7551,12 +7555,59 @@ the modules of the asm; what is there:
   resource only) added to the define and the modify box. `vTextC.goh`
   gets the asm's name `TSF_LEADING_RELATIVE` for `TSF_SPACING_RELATIVE`
   (Port32 only), which the .ui file uses.
+- **The paragraph and character controllers** (`UI/uiTextStyle.goc`,
+  `uiFontAttr.goc`, `uiJustification.goc`, `uiParaSpacing.goc`,
+  `uiLineSpacing.goc`, `uiDefaultTabs.goc`, `uiMargin.goc`,
+  `uiParaAttr.goc`, `uiDropCap.goc`, `uiHyphenation.goc`; the dialog
+  class of `uiUtils.goc`; helpers of the asm files they were in:
+  `uiTextStyle.goc` the list and range helpers, `uiFont.goc`
+  `GetFeaturesAndChildBlock`, `uiBorder.goc` the 13.3 rounding,
+  `uiDropCap.goc` `SetParaAttrCommon` and the nibble ranges). Their UI
+  is uic -g of `UI/uiManager.ui` (`UI/uiManagerUI.goh` declares
+  `TextSuspendOnApplyInteractionClass` and `LeadingTypes` for it).
+  - The messages their gadgets send are declared with the gadget's
+    prototype in `tCtrlC.goh` (Port32 only: `GEN_VALUE_APPLY_MSG`,
+    `GEN_ITEM_GROUP_APPLY_MSG`, `..._STATUS_MSG`,
+    `GEN_BOOLEAN_GROUP_APPLY_MSG`), since goc packs the parameters by
+    the declaration; the asm's register names say the same.
+  - A text message goes out recorded with its parameters
+    (`@record null::MSG_VIS_TEXT_SET_...` or `@record VisTextClass::`
+    as the asm's class) as the controller's action,
+    `GenControlOutputActionEvent` (section 13x). The range is the
+    selection (`VIS_TEXT_RANGE_SELECTION`, end 0). A word that the
+    prototype calls `BBFixed` (space on top and bottom, track kerning)
+    goes as its two bytes.
+  - The feature tables are filled at the first `GET_INFO` (goc has no
+    constant chunk handles), bit 0 first.
+  - Not taken over: the text style controller's features list named
+    the all caps entry for small caps and the other way round; its
+    extended style change tested the indeterminate booleans for the
+    button style; `MSG_DCC_SET_DROP_CAP` took the number of selections
+    for the bits changed (nothing changed): the bit is
+    `VTPAA_DROP_CAP`, as hyphenation passes its bit. Character
+    justification (DBCS) is not built.
+  - `taAttr.goc` gets the asm's char attribute messages it lacked:
+    smaller and larger point size, pattern, background color, gray
+    screen and pattern, track kerning. `ReflectChange` sends the
+    standard notifications as the asm's `ReflectChangeWithFlags` (they
+    were missing after an attribute change; while suspended they wait
+    for the unsuspend).
+  - uic -g: a word pair `<x>Frac`, `<x>` of a .ui class (GenValue's
+    value, minimum, maximum, increment) is one `WWFixedAsDWord` for
+    goc; `GSDrawText`/`GSDrawTextAtCP` are written as goc's macro and
+    a string; a gstring moniker without a color (DC_TEXT) gets goc's
+    default. goc takes a mnemonic that is not in the text as uic does
+    (`VMO_MNEMONIC_NOT_IN_MKR_TEXT`, the character after the null).
+  - The kernel's `LocalGetString` copies the string and its null only
+    (it padded to the size, `LOCAL_DISTANCE_BUFFER_SIZE` for
+    `LocalDistanceToAscii`, and so wrote past a GenValue's 31 byte
+    text buffer: the gstate handle of `copenValue.goc` beside it).
 - **Not yet.** Extended styles, hyphenation, graphics, the large mouse
   messages, selection by words and lines while dragging, quick
   transfer, the pointer image over text; widows and
   orphans, sections; the selection into a VM block, DB item or huge
-  array, search and spelling, the controllers but the style sheet
-  controller, the ruler.
+  array, search and spelling, the font, point size, border, tab, text
+  count and color controllers, the ruler.
 - **Test.** ctest `library.text` (`test_text.c`, the process geode
   `Port32/Tests/Geode/textobj.goc`): text objects of a resource (with
   and without a text) and an instantiated one, of a subclass that
