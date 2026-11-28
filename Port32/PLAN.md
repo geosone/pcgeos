@@ -183,9 +183,15 @@ Ordered by dependency, each with host-side tests under `linux`:
   ctest `library.ui.boot` steps 333 to 336 (the lists show the
   selection, bold, centered and a margin by the controllers, the lists
   after the notification, plain).
-  Open: the font, point size, border, tab and text count controllers,
-  the color controllers (after the color library), the ruler; quick
-  transfer; widows and orphans, sections.
+  The font, point size, border, tab and text count controllers
+  (2026-11-28; the UI's `UserCreateItem`, `UserAddItemToGroup`,
+  `UserGetInitFileCategory` for the font lists): ctest
+  `library.ui.boot` steps 337 to 356 (numbered size entries, a size
+  from the list and larger; the font lists with Cooper Black, a font
+  shown in the lists and the sample; a simple border and a shadow;
+  the counts and a recount; a right tab applied, all cleared).
+  Open: the color controllers (after the color library), the ruler;
+  quick transfer; widows and orphans, sections.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

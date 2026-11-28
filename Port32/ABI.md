@@ -7602,12 +7602,42 @@ the modules of the asm; what is there:
     (it padded to the size, `LOCAL_DISTANCE_BUFFER_SIZE` for
     `LocalDistanceToAscii`, and so wrote past a GenValue's 31 byte
     text buffer: the gstate handle of `copenValue.goc` beside it).
+- **The font, point size, border, tab and text count controllers**
+  (`UI/uiFont.goc`, `uiPointSize.goc`, `uiBorder.goc`, `uiTab.goc`,
+  `uiTextCount.goc`), as the paragraph and character controllers.
+  - The point size list's entries get the numbered monikers of the
+    asm ("1. 9 Point"): the prefix moniker (with its mnemonic) and the
+    feature's name, counted over the sizes present, through
+    `MSG_GEN_REPLACE_VIS_MONIKER_OPTR` from a temporary chunk.
+  - The font lists are built from `GrEnumFonts` (outline fonts, the
+    hints `ATTR_FONT_CONTROL_*_LIST_FONT_TYPE`, the UI font first with
+    `ATTR_FONT_CONTROL_INCLUDE_UI_FONT`) or from the custom menus
+    `fontmenu`/`fonttool` (4 hex digits per font ID) in the object's
+    .ini category or `[system]`, and rebuilt on
+    `GCNSLT_FONT_CHANGES`. They need the UI's `UserCreateItem`,
+    `UserAddItemToGroup` (`User/userListUtils.goc`) and
+    `UserGetInitFileCategory` (`userUtils.goc`), which in Port32 take
+    the object (`optr`) where the asm took `*ds:si`; the old C stub of
+    `UserGetInitFileCategory` passed the buffer there.
+  - The border controller's simple borders carry the width in
+    `BCBF_WIDTH` of the identifier; `BorderTypes` and `BCBorderFlags`
+    are in `uiManagerUI.goh` for uic -g. `uiBorder.ui` gives the
+    sides' boolean group an item group's status message, which esp
+    numbered as `BGROUP_UNUSED`: never sent, and uic -g leaves it out
+    (`-N <class>:<vardata>`, `OMIT_VARDATA` of `geos_uic`).
+  - The tab controller keeps a copy of the paragraph's tabs for its
+    dynamic list; its `MSG_GEN_APPLY` sets the tab. Not taken over:
+    the asm searched the selected tab with the offset of
+    `VTPA_numberOfTabs` for the count, tested a pointer for the clear
+    all feature and read the type of no tab for the line gadgets.
+  - The text count controller clears the counts, asks the output for
+    a count notification and keeps the application busy until the
+    output has done it (`MSG_META_DISPATCH_EVENT` as an action).
 - **Not yet.** Extended styles, hyphenation, graphics, the large mouse
   messages, selection by words and lines while dragging, quick
   transfer, the pointer image over text; widows and
   orphans, sections; the selection into a VM block, DB item or huge
-  array, search and spelling, the font, point size, border, tab, text
-  count and color controllers, the ruler.
+  array, search and spelling, the color controllers, the ruler.
 - **Test.** ctest `library.text` (`test_text.c`, the process geode
   `Port32/Tests/Geode/textobj.goc`): text objects of a resource (with
   and without a text) and an instantiated one, of a subclass that
@@ -7626,7 +7656,8 @@ the modules of the asm; what is there:
   after a change; with the focus its cursor, a range, typing over it;
   keys passed to the content (text, cursor keys, selecting, deleting,
   Enter and Backspace); the mouse (press, drag, release, double
-  press).
+  press). The controllers: steps 333 to 356 (test_ui_boot.c boots
+  with the TrueType driver and Cooper Black for the font lists).
 
 ## 13aa. The sound library (`Library/Sound`, P6)
 
