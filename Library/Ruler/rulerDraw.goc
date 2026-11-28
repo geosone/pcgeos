@@ -1,0 +1,350 @@
+/*
+ * rulerDraw.goc -- after rulerDraw.asm: drawing a ruler (MSG_VIS_DRAW)
+ * horizontally or vertically: a line along its preferred size, the
+ * ticks of each interval by the table of its type down to the minimum
+ * tick for its scale, the interval numbers where they fit; then the
+ * guide indicators and the mouse mark.  The mouse mark is an inverted
+ * 50% line, moved by MSG_VIS_RULER_DRAW_MOUSE_TICK.
+ *
+ * The coordinates are those of the window: the gstate is translated to
+ * the middle of the window so that 16-bit offsets reach both edges.
+ */
+@include "rulerInt.goh"
+
+/* RulerSetupCommon: the gstate's line, color and font; the scale table,
+ * its tick size and interval value in window coordinates, the minimum
+ * tick and label increment, the origin, the preferred size */
+static const RulerScale *RulerSetupCommon(optr o, GStateHandle gs,
+					  RulerLocals *l)
+{
+    const RulerScale *t;
+    DWFixed d;
+
+    GrSetLineWidth(gs, 0);
+    l->RL_gstate = gs;
+    GrGetWinBoundsDWord(gs, &l->RL_winBounds);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrSetFont(gs, RULER_FONT, (WWFixedAsDWord) RULER_POINTSIZE << 16);
+    GrSetLineWidth(gs, 0);
+    t = GetRulerTable(o);
+    l->RL_intervalValue = t->RS_intervalValue;
+    d.DWF_int = (sdword) (word) (t->RS_tickSize >> 16);
+    d.DWF_frac = (word) t->RS_tickSize;
+    RulerScaleDocToWin(o, &d);
+    l->RL_tickSize = ((dword) (word) d.DWF_int << 16) | d.DWF_frac;
+    l->RL_intervalMin = l->RL_intervalMult = SetMinTick(o, t,
+							&l->RL_minTick);
+    d.DWF_int = 0;
+    d.DWF_frac = 0;
+    RulerTransformDocToWin(o, &d);
+    l->RL_origin = d;
+    l->RL_prefSize = @call o::MSG_VIS_RULER_GET_DESIRED_SIZE();
+    return t;
+}
+
+/* FormatTickNumber: the interval's number into the buffer, if the
+ * interval is a labeled one and the number does not overlap the last;
+ * FALSE when it is not drawn */
+static Boolean FormatTickNumber(RulerLocals *l, sword inset)
+{
+    sdword n;
+
+    if (l->RL_intervalMult < l->RL_intervalMin ||
+	(sword) (inset + (sword) (l->RL_curOffset >> 16) -
+		 MINIMUM_POINTS_BETWEEN_TICK_NUMBERS) < l->RL_lastTextOffset) {
+	l->RL_intervalMult += l->RL_intervalValue;
+	return FALSE;
+    }
+    l->RL_intervalMult = l->RL_intervalValue;
+    n = l->RL_curInterval < 0 ? -l->RL_curInterval : l->RL_curInterval;
+    UtilHex32ToAscii(l->RL_buffer, (dword) n, UHTAF_NULL_TERMINATE);
+    return TRUE;
+}
+
+/* rndwwf: the rounded integer of a WWFixed */
+static sword RoundWWF(WWFixedAsDWord w)
+{
+    return (sword) ((w >> 16) + ((w & 0x8000) ? 1 : 0));
+}
+
+static void DrawHorizTickNumber(RulerLocals *l, sword x, sword y)
+{
+    if (!FormatTickNumber(l, INCREMENT_X_INSET))
+	return;
+    x += INCREMENT_X_INSET;
+    y += INCREMENT_Y_INSET;
+    GrDrawText(l->RL_gstate, x, y, l->RL_buffer, 0);
+    l->RL_lastTextOffset = (sword) (x + GrTextWidth(l->RL_gstate,
+						     l->RL_buffer, 0xffff));
+}
+
+/* DrawHorizTickIncrement: the number and the ticks of an interval;
+ * the position of the last tick drawn */
+static sword DrawHorizTickIncrement(RulerLocals *l, const RulerTick *tick,
+				    word n)
+{
+    sword x = RoundWWF(l->RL_curOffset);
+
+    DrawHorizTickNumber(l, x, 0);
+    for (; n; n--, tick++) {
+	if (tick->RT_increment >= l->RL_minTick) {
+	    x = RoundWWF(l->RL_curOffset);
+	    GrDrawVLine(l->RL_gstate, x, (sword) l->RL_prefSize,
+			(sword) (l->RL_prefSize - (byte) tick->RT_height));
+	}
+	l->RL_curOffset += l->RL_tickSize;
+    }
+    return x;
+}
+
+static void DrawVertTickNumber(RulerLocals *l, sword x, sword y)
+{
+    const char *s;
+
+    if (!FormatTickNumber(l, INCREMENT_Y_INSET))
+	return;
+    x += INCREMENT_X_INSET;
+    y += INCREMENT_Y_INSET;
+    for (s = l->RL_buffer; *s; s++) {
+	GrDrawChar(l->RL_gstate, x, y, (byte) *s);
+	y += RULER_POINTSIZE;
+    }
+    l->RL_lastTextOffset = y;
+}
+
+static sword DrawVertTickIncrement(RulerLocals *l, const RulerTick *tick,
+				   word n)
+{
+    sword y = RoundWWF(l->RL_curOffset), at = 0;
+
+    DrawVertTickNumber(l, 0, y);
+    for (; n; n--, tick++) {
+	if (tick->RT_increment >= l->RL_minTick) {
+	    at = RoundWWF(l->RL_curOffset);
+	    GrDrawHLine(l->RL_gstate,
+			(sword) (l->RL_prefSize - (byte) tick->RT_height), at,
+			(sword) l->RL_prefSize);
+	}
+	l->RL_curOffset += l->RL_tickSize;
+    }
+    return at;
+}
+
+/* the first interval before the window's start (lo, its left or top):
+ * its number, its window position; the window's middle as the gstate's
+ * translation.  The interval width is the tick size times the ticks
+ * (32 bits, as the asm). */
+static sdword FirstInterval(const RulerScale *t, RulerLocals *l, sdword lo,
+			    DWFixed *pos)
+{
+    WWFixedAsDWord width = l->RL_tickSize * t->RS_numTicks;
+    DWFixed org = l->RL_origin, n, w;
+    sdword count;
+
+    DWFRound(&org);
+    count = (sdword) GrSDivWWFixed((WWFixedAsDWord) (lo - org.DWF_int),
+				   width) - 1;
+    l->RL_curInterval = count * (sdword) l->RL_intervalValue;
+    n.DWF_int = count;
+    n.DWF_frac = 0;
+    w.DWF_int = (sdword) (width >> 16);
+    w.DWF_frac = (word) width;
+    GrMulDWFixed(&n, &w, pos);
+    {
+	dword frac = (dword) pos->DWF_frac + l->RL_origin.DWF_frac;
+
+	pos->DWF_frac = (word) frac;
+	pos->DWF_int += l->RL_origin.DWF_int + (sdword) (frac >> 16);
+    }
+    return count;
+}
+
+static void DrawHorizMouseTickCommon(optr o, GStateHandle gs,
+				     const DWFixed *p, Boolean scaled);
+static void DrawVertMouseTickCommon(optr o, GStateHandle gs,
+				    const DWFixed *p, Boolean scaled);
+
+/* the mouse mark again after the ruler was drawn (the old one far
+ * away: not seen) */
+static void RedrawMouseMark(optr o, GStateHandle gs, Boolean horiz)
+{
+    VisRulerInstance *r = VR(o);
+    DWFixed p;
+
+    if (!(r->VRI_rulerAttrs & VRA_SHOW_MOUSE))
+	return;
+    GrSaveState(gs);
+    p.DWF_int = r->VRI_mouseMark;
+    p.DWF_frac = 0;
+    r->VRI_mouseMark = (sdword) 0xd8f0d8f0;	/* -30000:-30000 */
+    if (horiz)
+	DrawHorizMouseTickCommon(o, gs, &p, TRUE);
+    else
+	DrawVertMouseTickCommon(o, gs, &p, TRUE);
+    GrRestoreState(gs);
+}
+
+static void VisVertRulerDraw(optr o, GStateHandle gs)
+{
+    RulerLocals l;
+    const RulerScale *t = RulerSetupCommon(o, gs, &l);
+    DWFixed pos;
+    sdword mid;
+    sword at, half;
+
+    FirstInterval(t, &l, l.RL_winBounds.RD_top, &pos);
+    mid = (sdword) (((int64_t) l.RL_winBounds.RD_bottom +
+		     l.RL_winBounds.RD_top) >> 1);
+    GrSaveState(gs);
+    GrApplyTranslationDWord(gs, 0, mid);
+    l.RL_curOffset = ((dword) (word) ((word) pos.DWF_int - (word) mid) << 16)
+		     | pos.DWF_frac;
+    l.RL_lastTextOffset = (sword) ((sword) (l.RL_curOffset >> 16) -
+				   MINIMUM_POINTS_BETWEEN_TICK_NUMBERS);
+    half = (sword) ((word) ((word) l.RL_winBounds.RD_bottom -
+			    (word) l.RL_winBounds.RD_top) >> 1) + 1;
+    GrDrawVLine(gs, (sword) l.RL_prefSize, (sword) -half, half);
+    do {
+	at = DrawVertTickIncrement(&l, t->RS_table, t->RS_numTicks);
+	l.RL_curInterval += l.RL_intervalValue;
+    } while (at <= half);
+    GrRestoreState(gs);
+    @call o::MSG_VIS_RULER_DRAW_GUIDE_INDICATORS();
+    RedrawMouseMark(o, gs, FALSE);
+}
+
+@extern method VisRulerClass, MSG_VIS_DRAW
+{
+    RulerLocals l;
+    const RulerScale *t;
+    DWFixed pos;
+    sdword mid;
+    sword at, half;
+
+    (void) drawFlags;
+    if (pself->VRI_type == VRT_NONE || pself->VRI_type == VRT_CUSTOM)
+	return;
+    if (!(pself->VRI_rulerAttrs & VRA_HORIZONTAL)) {
+	VisVertRulerDraw(oself, gstate);
+	return;
+    }
+    t = RulerSetupCommon(oself, gstate, &l);
+    FirstInterval(t, &l, l.RL_winBounds.RD_left, &pos);
+    mid = (sdword) (((int64_t) l.RL_winBounds.RD_right +
+		     l.RL_winBounds.RD_left) >> 1);
+    GrSaveState(gstate);
+    GrApplyTranslationDWord(gstate, mid, 0);
+    l.RL_curOffset = ((dword) (word) ((word) pos.DWF_int - (word) mid) << 16)
+		     | pos.DWF_frac;
+    l.RL_lastTextOffset = (sword) ((sword) (l.RL_curOffset >> 16) -
+				   MINIMUM_POINTS_BETWEEN_TICK_NUMBERS);
+    half = (sword) ((word) ((word) l.RL_winBounds.RD_right -
+			    (word) l.RL_winBounds.RD_left) >> 1) + 1;
+    GrDrawHLine(gstate, (sword) -half, (sword) l.RL_prefSize, half);
+    do {
+	at = DrawHorizTickIncrement(&l, t->RS_table, t->RS_numTicks);
+	l.RL_curInterval += l.RL_intervalValue;
+    } while (at <= half);
+    GrRestoreState(gstate);
+    @call oself::MSG_VIS_RULER_DRAW_GUIDE_INDICATORS();
+    RedrawMouseMark(oself, gstate, TRUE);
+}
+
+/* MulWWFbyDWF: a WWFixed (sign extended) times a DWFixed */
+void MulWWFbyDWF(const WWFixed *w, const DWFixed *p, DWFixed *res)
+{
+    DWFixed t;
+
+    t.DWF_int = (sdword) w->WWF_int;
+    t.DWF_frac = w->WWF_frac;
+    GrMulDWFixed(p, &t, res);
+}
+
+/* the mark at a position (scaled unless it is already), rounded: the
+ * old one inverted away, the new one inverted on, the ruler's size
+ * long */
+static sdword NewMouseMark(optr o, GStateHandle gs, const DWFixed *p,
+			   Boolean scaled)
+{
+    DWFixed d = *p;
+    sdword old;
+    VisRulerInstance *r;
+
+    if (!scaled) {
+	DWFixed s;
+
+	MulWWFbyDWF(&VR(o)->VRI_scale, p, &s);
+	d = s;
+    }
+    DWFRound(&d);
+    r = VR(o);
+    old = r->VRI_mouseMark;
+    r->VRI_mouseMark = d.DWF_int;
+    GrSetMixMode(gs, MM_INVERT);
+    GrSetLineMaskSys(gs, SDM_50);
+    GrSetLineWidth(gs, 0);
+    return old;
+}
+
+static void DrawHorizMouseTickCommon(optr o, GStateHandle gs,
+				     const DWFixed *p, Boolean scaled)
+{
+    sdword old = NewMouseMark(o, gs, p, scaled);
+    sdword new = VR(o)->VRI_mouseMark;
+    word size;
+    sword top;
+
+    GrSaveState(gs);
+    GrApplyTranslationDWord(gs, old, 0);
+    size = @call o::MSG_VIS_RULER_GET_DESIRED_SIZE();
+    top = ((VisInstance *) ObjDerefVis(o))->VI_bounds.R_top;
+    GrDrawVLine(gs, 0, top, (sword) (top + size));
+    GrRestoreState(gs);
+    GrApplyTranslationDWord(gs, new, 0);
+    top = ((VisInstance *) ObjDerefVis(o))->VI_bounds.R_top;
+    GrDrawVLine(gs, 0, top, (sword) (top + size));
+}
+
+static void DrawVertMouseTickCommon(optr o, GStateHandle gs,
+				    const DWFixed *p, Boolean scaled)
+{
+    sdword old = NewMouseMark(o, gs, p, scaled);
+    sdword new = VR(o)->VRI_mouseMark;
+    word size;
+    sword left;
+
+    GrSaveState(gs);
+    GrApplyTranslationDWord(gs, 0, old);
+    size = @call o::MSG_VIS_RULER_GET_DESIRED_SIZE();
+    left = ((VisInstance *) ObjDerefVis(o))->VI_bounds.R_left;
+    GrDrawHLine(gs, left, 0, (sword) (left + size));
+    GrRestoreState(gs);
+    GrApplyTranslationDWord(gs, 0, new);
+    left = ((VisInstance *) ObjDerefVis(o))->VI_bounds.R_left;
+    GrDrawHLine(gs, left, 0, (sword) (left + size));
+}
+
+/* the mark at a document position (not scaled yet), in the slave too */
+@extern method VisRulerClass, MSG_VIS_RULER_DRAW_MOUSE_TICK
+{
+    GStateHandle gs;
+    DWFixed p;
+    optr slave;
+
+    if (!(pself->VRI_rulerAttrs & VRA_SHOW_MOUSE))
+	return;
+    gs = RulerCreateGState(oself);
+    if (VR(oself)->VRI_rulerAttrs & VRA_HORIZONTAL) {
+	p.DWF_int = xInt;
+	p.DWF_frac = xFrac;
+	DrawHorizMouseTickCommon(oself, gs, &p, FALSE);
+    } else {
+	p.DWF_int = yInt;
+	p.DWF_frac = yFrac;
+	DrawVertMouseTickCommon(oself, gs, &p, FALSE);
+    }
+    GrDestroyState(gs);
+    slave = RulerSlave(oself);
+    if (slave)
+	@call slave::MSG_VIS_RULER_DRAW_MOUSE_TICK(yInt, yFrac, xInt, xFrac);
+}

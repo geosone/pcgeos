@@ -1,0 +1,235 @@
+/*
+ * rulerobj.goc -- a process geode for the library.ruler test
+ * (Port32/Tests/Library/test_ruler.c): rulers of the ruler library
+ * (Library/Ruler) drawn into bitmaps, their pixels checked.
+ *
+ * The steps:
+ *   1. a horizontal inch ruler at scale 1.0: the base line, the ticks
+ *      every 9 points with their heights (1", 1/2", 1/4", 1/8");
+ *   2. the same at scale 0.5: only the 1" and 1/2" ticks;
+ *   3. the origin moved by 9 points;
+ *   4. a vertical inch ruler;
+ *   5. a centimeter ruler; the scaling routines; the type, the desired
+ *      size.
+ * The test runs the steps through ROStep on the process thread; the
+ * checks made here count in roState.
+ */
+@include <stdapp.goh>
+@include <ruler.goh>
+
+typedef struct {
+    GeodeHandle	ROS_process;
+    word	ROS_attached;
+    word	ROS_checks, ROS_fails, ROS_failLine;
+    word	ROS_failLines[8];
+    word	ROS_pixels[8];		/* of the last step, to print */
+} ROState;
+
+ROState roState;
+
+#define ROCHECK(c) \
+    do { roState.ROS_checks++; if (!(c)) { \
+	if (roState.ROS_fails < 8) \
+	    roState.ROS_failLines[roState.ROS_fails] = __LINE__; \
+	roState.ROS_fails++; \
+	if (!roState.ROS_failLine) roState.ROS_failLine = __LINE__; } \
+    } while (0)
+
+@class ROProcessClass, GenProcessClass;
+    @message void MSG_RO_STEP(word step);
+@endc
+@classdecl ROProcessClass, neverSaved;
+
+@start ROObjects;
+@object VisRulerClass ROHoriz = {
+    VRI_type = VRT_INCHES;
+}
+@object VisRulerClass ROVert = {
+    VRI_type = VRT_INCHES;
+    VRI_rulerAttrs = VRA_SHOW_GUIDES | VRA_SHOW_GRID | VRA_MASTER;
+}
+@end ROObjects;
+
+@method ROProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    roState.ROS_process = GeodeGetProcessHandle();
+    roState.ROS_attached++;
+}
+
+@method ROProcessClass, MSG_META_DETACH
+{
+    struct { word id; optr caller; } p;
+
+    p.id = callerID;
+    p.caller = caller;
+    CObjCallSuperP((ClassStruct *) &GenProcessClass, oself, MSG_META_DETACH,
+		   &p, sizeof(p), NULL, 0);
+}
+
+#define BLACK	0UL
+#define WHITE	0xffffffUL
+
+static VMFileHandle vm;
+
+/* the ruler drawn into a new bitmap of w by h pixels */
+static GStateHandle Drawn(optr r, word w, word h)
+{
+    GStateHandle g;
+
+    (void) GrCreateBitmap(BMF_24BIT, w, h, vm, 0, &g);
+    @call r::MSG_VIS_DRAW(DF_EXPOSED, g);
+    return g;
+}
+
+static void Done(GStateHandle g)
+{
+    GrDestroyBitmap(g, BMD_KILL_DATA);
+}
+
+/* the pixel at x, y (horizontal) or y, x (vertical) */
+static dword Px(GStateHandle g, Boolean horiz, sword along, sword across)
+{
+    return horiz ? GrGetPoint(g, along, across) : GrGetPoint(g, across, along);
+}
+
+/* a tick at a position: its height in pixels up from the base line */
+static word Tick(GStateHandle g, Boolean horiz, sword at)
+{
+    word n = 0;
+
+    while (n < VIS_RULER_HEIGHT &&
+	   Px(g, horiz, at, (sword) (VIS_RULER_HEIGHT - 1 - n)) == BLACK)
+	n++;
+    return n;
+}
+
+/* the inch ticks of 1" from 0: heights 8 1 3 1 5 1 3 1, then 8 */
+static void InchTicks(GStateHandle g, Boolean horiz, sword at)
+{
+    static const word h[] = { 8, 1, 3, 1, 5, 1, 3, 1, 8 };
+    word i;
+
+    for (i = 0; i < 9; i++) {
+	if (i < 8)
+	    roState.ROS_pixels[i] = Tick(g, horiz, (sword) (at + 9 * i));
+	ROCHECK(Tick(g, horiz, (sword) (at + 9 * i)) == h[i]);
+	/* nothing between the ticks below the numbers */
+	ROCHECK(Px(g, horiz, (sword) (at + 9 * i + 4), VIS_RULER_HEIGHT - 1)
+		== WHITE);
+    }
+}
+
+@method ROProcessClass, MSG_RO_STEP
+{
+    optr h = @ROHoriz, v = @ROVert;
+    GStateHandle g;
+    DWFixed d;
+
+    if (!vm)
+	vm = VMOpen("ROBITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    switch (step) {
+    case 1:
+	g = Drawn(h, 200, 20);
+	/* the base line along the ruler, nothing below it */
+	ROCHECK(GrGetPoint(g, 4, VIS_RULER_HEIGHT) == BLACK &&
+		GrGetPoint(g, 199, VIS_RULER_HEIGHT) == BLACK &&
+		GrGetPoint(g, 4, VIS_RULER_HEIGHT + 1) == WHITE);
+	InchTicks(g, TRUE, 0);
+	/* the number of 1" right of its tick, none at the 1/2" one */
+	ROCHECK(GrGetPoint(g, 72, 1) == WHITE);
+	{
+	    sword x, y;
+	    word n = 0;
+
+	    for (x = 73; x < 80; x++)
+		for (y = 0; y < 8; y++)
+		    if (GrGetPoint(g, x, y) == BLACK)
+			n++;
+	    roState.ROS_pixels[7] = n;
+	    ROCHECK(n > 3);
+	    n = 0;
+	    for (x = 37; x < 44; x++)
+		for (y = 0; y < 4; y++)
+		    if (GrGetPoint(g, x, y) == BLACK)
+			n++;
+	    ROCHECK(n == 0);
+	}
+	Done(g);
+	break;
+    case 2:
+	@call h::MSG_VIS_RULER_SET_SCALE(0x8000);
+	g = Drawn(h, 200, 20);
+	roState.ROS_pixels[0] = Tick(g, TRUE, 0);
+	roState.ROS_pixels[1] = Tick(g, TRUE, 9);
+	roState.ROS_pixels[2] = Tick(g, TRUE, 18);
+	roState.ROS_pixels[3] = Tick(g, TRUE, 36);
+	ROCHECK(Tick(g, TRUE, 0) == 8 && Tick(g, TRUE, 9) == 0 &&
+		Tick(g, TRUE, 18) == 5 && Tick(g, TRUE, 27) == 0 &&
+		Tick(g, TRUE, 36) == 8);
+	Done(g);
+	@call h::MSG_VIS_RULER_SET_SCALE(0x10000);
+	break;
+    case 3: {
+	DWFixedReturn o;
+
+	@call h::MSG_VIS_RULER_SET_ORIGIN(9, 0);
+	@call h::MSG_VIS_RULER_GET_ORIGIN(&o);
+	ROCHECK(o.DWFR_int == 9 && o.DWFR_frac == 0);
+	g = Drawn(h, 200, 20);
+	InchTicks(g, TRUE, 9);
+	Done(g);
+	@call h::MSG_VIS_RULER_SET_IGNORE_ORIGIN(TRUE);
+	g = Drawn(h, 200, 20);
+	ROCHECK(Tick(g, TRUE, 0) == 8 && Tick(g, TRUE, 9) == 1);
+	Done(g);
+	@call h::MSG_VIS_RULER_SET_IGNORE_ORIGIN(FALSE);
+	@call h::MSG_VIS_RULER_SET_ORIGIN(0, 0);
+	break;
+    }
+    case 4:
+	g = Drawn(v, 20, 200);
+	ROCHECK(GrGetPoint(g, VIS_RULER_HEIGHT, 4) == BLACK &&
+		GrGetPoint(g, VIS_RULER_HEIGHT, 199) == BLACK &&
+		GrGetPoint(g, VIS_RULER_HEIGHT + 1, 4) == WHITE);
+	InchTicks(g, FALSE, 0);
+	Done(g);
+	break;
+    case 5:
+	@call h::MSG_VIS_RULER_SET_TYPE(VRT_CENTIMETERS);
+	ROCHECK(@call h::MSG_VIS_RULER_GET_TYPE() == VRT_CENTIMETERS);
+	ROCHECK(@call h::MSG_VIS_RULER_GET_DESIRED_SIZE() == VIS_RULER_HEIGHT);
+	g = Drawn(h, 200, 20);
+	/* 1 cm = 28.35 points: millimeters 2.83 apart (the fourth at
+	 * 11, clear of the number), 5 mm, 1 cm */
+	roState.ROS_pixels[0] = Tick(g, TRUE, 0);
+	roState.ROS_pixels[1] = Tick(g, TRUE, 11);
+	roState.ROS_pixels[2] = Tick(g, TRUE, 14);
+	roState.ROS_pixels[3] = Tick(g, TRUE, 28);
+	ROCHECK(Tick(g, TRUE, 0) == 8 && Tick(g, TRUE, 11) == 1 &&
+		Tick(g, TRUE, 14) == 5 && Tick(g, TRUE, 28) == 8 &&
+		Tick(g, TRUE, 57) == 8);
+	Done(g);
+	@call h::MSG_VIS_RULER_SET_TYPE(VRT_INCHES);
+	/* the scaling routines: times and divided by the scale */
+	@call h::MSG_VIS_RULER_SET_SCALE(0x20000);
+	(void) ObjLockObjBlock(OptrToHandle(h));
+	d.DWF_int = 10;
+	d.DWF_frac = 0x8000;
+	RulerScaleDocToWinCoords(ObjDerefVis(h), &d);
+	ROCHECK(d.DWF_int == 21 && d.DWF_frac == 0);
+	RulerScaleWinToDocCoords(ObjDerefVis(h), &d);
+	ROCHECK(d.DWF_int == 10 && d.DWF_frac == 0x8000);
+	MemUnlock(OptrToHandle(h));
+	@call h::MSG_VIS_RULER_SET_SCALE(0x10000);
+	VMClose(vm, FALSE);
+	vm = 0;
+	break;
+    }
+}
+
+void ROStep(word step)
+{
+    @call ConstructOptr(roState.ROS_process, 0)::MSG_RO_STEP(step);
+}

@@ -29,6 +29,10 @@ geos_add_test(library.ui.vis test_ui_vis)
 geos_test_program(test_text EMBED ui styles text textobj berkeley vidmem)
 geos_add_test(library.text test_text)
 
+# the ruler library (Library/Ruler): rulers drawn into bitmaps
+geos_test_program(test_ruler EMBED ui ruler rulerobj berkeley vidmem)
+geos_add_test(library.ruler test_ruler)
+
 # the flow object between the input manager and two geodes
 geos_test_program(test_ui_flow EMBED ui uiflow)
 geos_add_test(library.ui.flow test_ui_flow)

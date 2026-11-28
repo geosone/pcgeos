@@ -6,6 +6,7 @@ add_subdirectory(Spool)
 add_subdirectory(Sound)
 add_subdirectory(User)
 add_subdirectory(SpecUI)
+add_subdirectory(Ruler)
 add_subdirectory(Styles)
 add_subdirectory(Text)
 

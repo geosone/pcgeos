@@ -47,6 +47,8 @@ geos_geode(tsnddrv tsnddrv.c GP tsnddrv.gp PROTOCOL 3.0)
 geos_geode(uivis GP uivis.gp GOC uivis.goc)
 # text objects off the screen
 geos_geode(textobj GP textobj.gp GOC textobj.goc)
+# rulers drawn into bitmaps
+geos_geode(rulerobj GP rulerobj.gp GOC rulerobj.goc)
 # the flow object between the input manager and two geodes
 geos_geode(uiflow GP uiflow.gp GOC uiflow.goc)
 # the generic classes, built by a specific UI library of the test

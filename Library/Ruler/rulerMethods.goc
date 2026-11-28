@@ -1,0 +1,210 @@
+/*
+ * rulerMethods.goc -- after rulerMethods.asm: the basic VisRuler
+ * methods (constrain strategy, relocation, origin, mouse mark,
+ * invalidation, reference point, type, scale) and the helpers that
+ * invalidate the ruler, the ruled object (the inval OD) and call the
+ * slave ruler.
+ */
+@include "rulerInt.goh"
+
+@extern method VisRulerClass, MSG_VIS_RULER_GET_CONSTRAIN_STRATEGY
+{
+    return pself->VRI_constrainStrategy;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_CONSTRAIN_STRATEGY
+{
+    pself->VRI_constrainStrategy |= setflags;
+    pself->VRI_constrainStrategy &= ~clearflags;
+}
+
+/* after a read from state: nothing of the old window, gstate or inval
+ * OD, not linked and not realized */
+@extern method VisRulerClass, _reloc
+{
+    if (message == MSG_META_RELOCATE &&
+	vmRelocType == VMRT_RELOCATE_AFTER_READ) {
+	VisInstance *v = (VisInstance *) ObjDerefVis(oself);
+
+	v->VI_link.LP_next = NullOptr;
+	v->VI_attrs &= ~VA_REALIZED;
+	pself = ObjDerefVis(oself);
+	pself->VRI_window = NullHandle;
+	pself->VRI_transformGState = NullHandle;
+	pself->VRI_invalOD = NullOptr;
+    }
+    return @callsuper();
+}
+
+@extern method VisRulerClass, MSG_VIS_OPEN
+{
+    pself->VRI_window = window;
+    @callsuper();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_ORIGIN
+{
+    if (pself->VRI_origin.DWF_int == pointInt &&
+	pself->VRI_origin.DWF_frac == pointFrac)
+	return;
+    pself->VRI_origin.DWF_int = pointInt;
+    pself->VRI_origin.DWF_frac = pointFrac;
+    if (pself->VRI_rulerAttrs & VRA_IGNORE_ORIGIN)
+	return;
+    InvalRuler(oself);
+    RulerSendInvalADIfGridShowing(oself);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_GET_ORIGIN
+{
+    retval->unused = 0;
+    retval->DWFR_frac = pself->VRI_origin.DWF_frac;
+    retval->DWFR_int = pself->VRI_origin.DWF_int;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SHOW_MOUSE
+{
+    pself->VRI_rulerAttrs |= VRA_SHOW_MOUSE;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_HIDE_MOUSE
+{
+    pself->VRI_rulerAttrs &= ~VRA_SHOW_MOUSE;
+}
+
+void InvalRuler(optr o)
+{
+    @call o::MSG_VIS_INVALIDATE();
+}
+
+/* the ruled object redraws itself */
+void RulerSendInvalAD(optr o)
+{
+    optr dest = VR(o)->VRI_invalOD;
+
+    if (dest)
+	@call dest::MSG_VIS_INVALIDATE();
+}
+
+/* ... when the grid it shows changes */
+void RulerSendInvalADIfGridShowing(optr o)
+{
+    VisRulerInstance *r = VR(o);
+
+    if (!(r->VRI_rulerAttrs & VRA_SHOW_GRID))
+	return;
+    if (!(r->VRI_grid.G_x.WWF_int | r->VRI_grid.G_x.WWF_frac |
+	  r->VRI_grid.G_y.WWF_int | r->VRI_grid.G_y.WWF_frac))
+	return;
+    RulerSendInvalAD(o);
+}
+
+/* RulerCallSlave sends the current message on to the slave; in C the
+ * caller sends it to the slave it gets here */
+optr RulerSlave(optr o)
+{
+    return VR(o)->VRI_slave;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_INVALIDATE_WITH_SLAVES
+{
+    optr slave;
+
+    @call oself::MSG_VIS_INVALIDATE();
+    slave = RulerSlave(oself);
+    if (slave)
+	@call slave::MSG_VIS_RULER_INVALIDATE_WITH_SLAVES();
+}
+
+/* the whole window, if the ruler is on the screen */
+@extern method VisRulerClass, MSG_VIS_INVALIDATE
+{
+    GStateHandle gs;
+    RectDWord bounds;
+
+    if (!(((VisInstance *) pself)->VI_attrs & VA_REALIZED))
+	return;
+    gs = RulerCreateGState(oself);
+    GrGetWinBoundsDWord(gs, &bounds);
+    GrInvalRectDWord(gs, &bounds);
+    GrDestroyState(gs);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_REFERENCE
+{
+    pself->VRI_reference.PDF_y.DWF_int = yInt;
+    pself->VRI_reference.PDF_y.DWF_frac = yFrac;
+    pself->VRI_reference.PDF_x.DWF_int = xInt;
+    pself->VRI_reference.PDF_x.DWF_frac = xFrac;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_TYPE
+{
+    optr slave;
+
+    if (type == pself->VRI_type)
+	return;
+    ObjMarkDirty(oself);
+    pself->VRI_type = type;
+    InvalRuler(oself);
+    slave = RulerSlave(oself);
+    if (slave)
+	@call slave::MSG_VIS_RULER_SET_TYPE(type);
+    @call oself::MSG_VIS_RULER_UPDATE_TYPE_CONTROLLER();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_IGNORE_ORIGIN
+{
+    VisRulerAttributes a = pself->VRI_rulerAttrs;
+    optr slave;
+
+    if (ignore)
+	a |= VRA_IGNORE_ORIGIN;
+    else
+	a &= ~VRA_IGNORE_ORIGIN;
+    if (a == pself->VRI_rulerAttrs)
+	return;
+    pself->VRI_rulerAttrs = a;
+    InvalRuler(oself);
+    slave = RulerSlave(oself);
+    if (slave)
+	@call slave::MSG_VIS_RULER_SET_IGNORE_ORIGIN(ignore);
+    @call oself::MSG_VIS_RULER_UPDATE_CONTROLLERS();
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_GET_TYPE
+{
+    return pself->VRI_type;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_GET_DESIRED_SIZE
+{
+    return pself->VRI_desiredSize;
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_MIN_INCREMENT
+{
+    if (min.MIT_US == pself->VRI_minIncrement.MIT_US)
+	return;
+    pself->VRI_minIncrement = min;
+    InvalRuler(oself);
+}
+
+/* the view's scale along the ruler */
+@extern method VisRulerClass, MSG_VIS_RULER_VIEW_SCALE_FACTOR_CHANGED
+{
+    WWFixedAsDWord s = (pself->VRI_rulerAttrs & VRA_HORIZONTAL) ?
+		       xScaleFactor : yScaleFactor;
+
+    (void) viewWindow;
+    pself->VRI_scale.WWF_int = (sword) (s >> 16);
+    pself->VRI_scale.WWF_frac = (word) s;
+    InvalRuler(oself);
+}
+
+@extern method VisRulerClass, MSG_VIS_RULER_SET_SCALE
+{
+    pself->VRI_scale.WWF_frac = (word) scale;
+    pself->VRI_scale.WWF_int = (sword) (scale >> 16);
+    InvalRuler(oself);
+}
