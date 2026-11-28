@@ -1,0 +1,404 @@
+/*
+ * uiTab.goc -- after uiTab.asm:
+ * TabControlClass, the tab controller: a dynamic list of the tabs of
+ * the paragraph (first a "new tab" entry, then the positions in the
+ * application's units), the position, type, leader, a line before the
+ * tab with its gray screen, width and spacing, and triggers to clear
+ * the tab or all tabs.  The controller keeps a copy of the tabs to
+ * know the list's entries and the selected tab; its apply sets the tab
+ * (a new one or the selected one moved) and selects it in the text.  A
+ * double click on a tab in the ruler brings the dialog up.
+ *
+ * Port32, asm bugs not taken over: the selected tab is searched for in
+ * the paragraph's tabs (the asm counted with the offset of
+ * VTPA_numberOfTabs, not the number); the clear-all trigger follows its
+ * feature bit (the asm tested a pointer); with no tab selected the line
+ * gadgets go by a left tab (the asm read a byte of the instance data).
+ */
+@include "textInt.goh"
+@include "uiManagerUI.goh"
+@include "textUI.goh"
+#include <localize.h>
+
+@classdecl TabControlClass;
+
+static const GCNListType tcLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE }
+};
+
+static const NotificationType tcNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_PARA_ATTR_CHANGE }
+};
+
+static GenControlChildInfo tcChildren[7];
+static GenControlFeaturesInfo tcFeatures[8];		/* bit 0 first */
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    TC_SetChild(&tcChildren[0], @TabList, TCF_LIST,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&tcChildren[1], @TabPositionRange, TCF_POSITION,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&tcChildren[2], @TabTypeList, TCF_TYPE,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&tcChildren[3], @TabLeaderList, TCF_LEADER,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&tcChildren[4], @TabLineGroup, TCF_LINE | TCF_GRAY_SCREEN,
+		0);
+    TC_SetChild(&tcChildren[5], @ClearTabTrigger, TCF_CLEAR,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&tcChildren[6], @ClearAllTabsTrigger, TCF_CLEAR_ALL,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetFeature(&tcFeatures[0], @ClearAllTabsTrigger, @ClearAllTabsName);
+    TC_SetFeature(&tcFeatures[1], @ClearTabTrigger, @ClearTabName);
+    TC_SetFeature(&tcFeatures[2], @TabLineList, @TabLineName);
+    TC_SetFeature(&tcFeatures[3], @TabLeaderList, @TabLeaderName);
+    TC_SetFeature(&tcFeatures[4], @TabTypeList, @TabTypeName);
+    TC_SetFeature(&tcFeatures[5], @TabGrayScreenRange, @TabGrayScreenName);
+    TC_SetFeature(&tcFeatures[6], @TabPositionRange, @TabPositionName);
+    TC_SetFeature(&tcFeatures[7], @TabList, @TabListName);
+}
+
+@method TabControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY | GCBF_IS_ON_ACTIVE_LIST |
+	GCBF_ALWAYS_ON_GCN_LIST;
+    info->GCBI_initFileKey = "tabs";
+    info->GCBI_gcnList = tcLists;
+    info->GCBI_gcnCount = ARRAY_LEN(tcLists, GCNListType);
+    info->GCBI_notificationList = tcNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(tcNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @TCName;
+    info->GCBI_dupBlock = OptrToHandle(@TabList);
+    info->GCBI_childList = tcChildren;
+    info->GCBI_childCount = ARRAY_LEN(tcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = tcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(tcFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = TC_DEFAULT_FEATURES;
+    info->GCBI_toolFeatures = TC_DEFAULT_TOOLBOX_FEATURES;
+    info->GCBI_helpContext = "dbTab";
+}
+
+#define TCI(o)	((TabControlInstance *) ObjDerefGen(o))
+
+/* the selected tab in the controller's copy, NULL for none */
+static Tab *SelectedTab(optr o)
+{
+    TabControlInstance *t = TCI(o);
+
+    return t->TCI_selectedTab == (word) -1 ? NULL
+	: &t->TCI_tabList[t->TCI_selectedTab];
+}
+
+/* (the list is initialized again with the first notification) */
+@method TabControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    pself->TCI_numberOfTabs = (word) -1;
+    @callsuper();
+}
+
+/* a double click on a tab in the ruler: the dialog */
+@method TabControlClass, MSG_META_NOTIFY
+{
+    (void) pself;
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_TAB_DOUBLE_CLICK)
+	@call oself::MSG_GEN_INTERACTION_INITIATE();
+    else
+	@callsuper();
+}
+
+/* an entry of the list: the text's selected tab is that tab's position
+ * (-1 for the "new tab" entry) */
+@method TabControlClass, MSG_TC_SELECT_TAB
+{
+    word pos = selection ? pself->TCI_tabList[selection - 1].T_position
+			 : (word) -1;
+    EventHandle ev;
+
+    (void) numSelections; (void) stateFlags;
+    ev = @record VisTextClass::MSG_VIS_TEXT_SET_SELECTED_TAB(pos);
+    @call oself::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+}
+
+/* the moniker of an entry: "new tab" or the position in inches or
+ * centimeters, as the application measures */
+@method TabControlClass, MSG_TC_QUERY_TAB
+{
+    char buf[LOCAL_DISTANCE_BUFFER_SIZE];
+
+    if (!item) {
+	MemLock(OptrToHandle(@NewTabString));
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item,
+				LMemDeref(@NewTabString));
+	MemUnlock(OptrToHandle(@NewTabString));
+    } else {
+	word pos = pself->TCI_tabList[item - 1].T_position;
+	optr app = GeodeGetAppObject(0);
+	WholeMeasurementType m =
+	    @call app::MSG_GEN_APPLICATION_GET_MEASUREMENT_TYPE();
+
+	LocalDistanceToAscii(buf, (WWFixedAsDWord) pos << 13,
+			     DU_INCHES_OR_CENTIMETERS,
+			     m.WMT_measurementType, 0);
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, buf);
+    }
+}
+
+static void ClearTab(optr o, word pos)
+{
+    GenControlOutputActionEvent(o,
+	@record VisTextClass::MSG_VIS_TEXT_CLEAR_TAB(pos, 0,
+						VIS_TEXT_RANGE_SELECTION));
+}
+
+/* the tab of the gadgets: a new one or the selected one (cleared first
+ * when it moved), then selected in the text */
+@method TabControlClass, MSG_GEN_APPLY
+{
+    Tab tab, *sel;
+    WordFlags features;
+    MemHandle b = GetFeaturesAndChildBlock(oself, &features);
+    LocalNumericFormat nf;
+    EventHandle ev;
+
+    sel = SelectedTab(oself);
+    if (sel)
+	tab = *sel;
+    else {
+	memset(&tab, 0, sizeof(tab));
+	tab.T_grayScreen = SDM_100;
+    }
+    if (features & TCF_POSITION)
+	tab.T_position = CallRangeGetValueTimes8(TC_In(b, @TabPositionRange));
+    sel = SelectedTab(oself);
+    if (sel && sel->T_position != tab.T_position)
+	ClearTab(oself, sel->T_position);
+    if (features & TCF_TYPE)
+	tab.T_attr = (TabAttributes) ((tab.T_attr & ~TA_TYPE) |
+		(CallListGetExcl(TC_In(b, @TabTypeList)) & 0xff));
+    if (features & TCF_LEADER)
+	tab.T_attr = (TabAttributes) ((tab.T_attr & ~TA_LEADER) |
+		(CallListGetExcl(TC_In(b, @TabLeaderList)) & 0xff));
+    LocalGetNumericFormat(&nf);
+    tab.T_anchor = nf.decimalSeparator;
+    if (features & TCF_GRAY_SCREEN) {
+	word pct = CallRangeGetValue(TC_In(b, @TabGrayScreenRange));
+
+	tab.T_grayScreen = (SysDrawMask) (SDM_100 + 64 -
+		(word) (((dword) pct * ((64 * 256) / 100) + 0x80) >> 8));
+    }
+    if (features & TCF_LINE) {
+	tab.T_lineWidth = (byte) CallRangeGetValueTimes8(
+				TC_In(b, @TabLineWidthRange));
+	tab.T_lineSpacing = (byte) CallRangeGetValueTimes8(
+				TC_In(b, @TabSpacingRange));
+    }
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_SET_TAB(tab, 0,
+						VIS_TEXT_RANGE_SELECTION));
+    ev = @record VisTextClass::MSG_VIS_TEXT_SET_SELECTED_TAB(tab.T_position);
+    GenControlOutputActionEvent(oself, ev);
+}
+
+/* a line or none: the width and spacing (1) reset and enabled with a
+ * line, the gray screen at 100% */
+@method TabControlClass, MSG_TC_SET_TAB_LINE
+{
+    WordFlags features;
+    MemHandle b = GetFeaturesAndChildBlock(oself, &features);
+    optr width = TC_In(b, @TabLineWidthRange);
+    optr spacing = TC_In(b, @TabSpacingRange);
+    optr gray = TC_In(b, @TabGrayScreenRange);
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    SendRangeSetValueNoIndeterminate(width, selection);
+    SendRangeSetValueNoIndeterminate(spacing, 1);
+    if (selection) {
+	@send width::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send spacing::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send width::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send spacing::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    if (features & TCF_GRAY_SCREEN) {
+	if (selection)
+	    @send gray::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send gray::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	SendRangeSetValueNoIndeterminate(gray, 100);
+    }
+}
+
+/* lines only for left and right tabs: for the others no line (its
+ * status sent to disable the gadgets) and the line group disabled */
+static void SetTabTypeCommon(MemHandle b, word type)
+{
+    optr group = TC_In(b, @TabLineGroup);
+
+    if (type == TT_LEFT || type == TT_RIGHT)
+	@send group::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else {
+	optr lineList = TC_In(b, @TabLineList);
+
+	SendListSetExcl(lineList, 0, 0);
+	@send lineList::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+	SendRangeSetValueNoIndeterminate(TC_In(b, @TabLineWidthRange), 0);
+	@send group::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+@method TabControlClass, MSG_TC_SET_TAB_TYPE
+{
+    WordFlags features;
+    MemHandle b = GetFeaturesAndChildBlock(oself, &features);
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    if (features & TCF_LINE)
+	SetTabTypeCommon(b, selection);
+}
+
+@method TabControlClass, MSG_TC_CLEAR_TAB
+{
+    Tab *sel;
+
+    (void) pself;
+    sel = SelectedTab(oself);
+    if (sel)
+	ClearTab(oself, sel->T_position);
+}
+
+@method TabControlClass, MSG_TC_CLEAR_ALL_TABS
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_CLEAR_ALL_TABS(0,
+						VIS_TEXT_RANGE_SELECTION));
+}
+
+/* the gadgets for the selected tab (the defaults for a new one) */
+static void UpdateTabUI(optr o)
+{
+    WordFlags features;
+    MemHandle b = GetFeaturesAndChildBlock(o, &features);
+    word entry = TCI(o)->TCI_selectedTab + 1;	/* "new tab" first */
+    Tab *sel;
+
+    if (features & TCF_LIST) {
+	SendListSetExcl(TC_In(b, @TabList), entry, 0);
+	if (entry)
+	    @call o::MSG_GEN_MAKE_NOT_APPLYABLE();
+	else
+	    @call o::MSG_GEN_MAKE_APPLYABLE();
+    }
+    if (features & TCF_CLEAR) {
+	optr t = TC_In(b, @ClearTabTrigger);
+
+	if (entry)
+	    @send t::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send t::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    if (features & TCF_CLEAR_ALL) {
+	optr t = TC_In(b, @ClearAllTabsTrigger);
+
+	if (TCI(o)->TCI_numberOfTabs)
+	    @send t::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send t::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    if (features & TCF_POSITION) {
+	sel = SelectedTab(o);
+	SendRangeSetValueTimes8NoIndeterminate(TC_In(b, @TabPositionRange),
+					       sel ? sel->T_position : 0);
+    }
+    if (features & TCF_GRAY_SCREEN) {
+	word pct = 100;
+
+	sel = SelectedTab(o);
+	if (sel)
+	    pct = (word) (((dword) (word) (SDM_100 + 64 - sel->T_grayScreen) *
+			   ((100 * 256) / 64) + 0x80) >> 8);
+	SendRangeSetValueNoIndeterminate(TC_In(b, @TabGrayScreenRange), pct);
+    }
+    if (features & TCF_TYPE) {
+	sel = SelectedTab(o);
+	SendListSetExcl(TC_In(b, @TabTypeList),
+			sel ? (sel->T_attr & TA_TYPE) : TT_LEFT, 0);
+    }
+    if (features & TCF_LEADER) {
+	sel = SelectedTab(o);
+	SendListSetExcl(TC_In(b, @TabLeaderList),
+			sel ? (sel->T_attr & TA_LEADER)
+			    : TL_NONE << TA_LEADER_OFFSET, 0);
+    }
+    if (features & TCF_LINE) {
+	word width, spacing = 0;
+	optr widthRange = TC_In(b, @TabLineWidthRange);
+	optr spacingRange = TC_In(b, @TabSpacingRange);
+	optr gray = TC_In(b, @TabGrayScreenRange);
+
+	sel = SelectedTab(o);
+	SetTabTypeCommon(b, sel ? (sel->T_attr & TA_TYPE) : TT_LEFT);
+	sel = SelectedTab(o);
+	width = sel ? sel->T_lineWidth : 0;
+	if (width) {
+	    @send widthRange::MSG_GEN_SET_ENABLED(VUM_NOW);
+	    @send spacingRange::MSG_GEN_SET_ENABLED(VUM_NOW);
+	    if (features & TCF_GRAY_SCREEN)
+		@send gray::MSG_GEN_SET_ENABLED(VUM_NOW);
+	} else {
+	    @send widthRange::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	    @send spacingRange::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	    if (features & TCF_GRAY_SCREEN)
+		@send gray::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	}
+	SendListSetExcl(TC_In(b, @TabLineList), width ? 1 : 0, 0);
+	SendRangeSetValueTimes8NoIndeterminate(widthRange, width);
+	if (width && sel)
+	    spacing = sel->T_lineSpacing;
+	SendRangeSetValueTimes8NoIndeterminate(spacingRange, spacing);
+    }
+}
+
+/* the paragraph's tabs: the list again when they differ from the copy;
+ * the selected tab found by its position */
+@method TabControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    VisTextNotifyParaAttrChange *n = MemLock(data);
+    VisTextParaAttr *pa = &n->VTNPAC_paraAttr.VTMPA_paraAttr;
+    word num = pa->VTPA_numberOfTabs, i, sel = (word) -1;
+    Tab *tabs = n->VTNPAC_paraAttr.VTMPA_tabs;
+
+    (void) toolBlock; (void) toolboxFeatures; (void) changeID;
+    (void) manufID;
+    if (features & TCF_LIST) {
+	if (num != pself->TCI_numberOfTabs ||
+	    memcmp(pself->TCI_tabList, tabs, num * sizeof(Tab)) != 0) {
+	    optr list = TC_In(childBlock, @TabList);
+
+	    pself->TCI_numberOfTabs = num;
+	    memcpy(pself->TCI_tabList, tabs, num * sizeof(Tab));
+	    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(num + 1);
+	}
+    }
+    if (n->VTNPAC_selectedTab != (word) -1)
+	for (i = 0; i < num; i++)
+	    if (tabs[i].T_position == n->VTNPAC_selectedTab) {
+		sel = i;
+		break;
+	    }
+    pself->TCI_selectedTab = sel;
+    MemUnlock(data);
+    UpdateTabUI(oself);
+}

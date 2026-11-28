@@ -116,6 +116,7 @@ typedef struct {
     word		UBS_fc;
     word		UBS_bc;
     word		UBS_tcc;
+    word		UBS_tc;
 } UBState;
 
 static int fails;
@@ -654,6 +655,16 @@ int main(int argc, char **argv)
 	step(352);
 	printf("text count controller: %u\n", st->UBS_tcc);
 	CHECK(st->UBS_tcc == 63);
+	/* the tab controller: a tab applied, all tabs cleared */
+	step(353);
+	TimerSleep(30);
+	step(354);
+	TimerSleep(30);
+	step(355);
+	TimerSleep(30);
+	step(356);
+	printf("tab controller: %u\n", st->UBS_tc);
+	CHECK(st->UBS_tc == 255);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
