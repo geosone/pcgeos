@@ -156,11 +156,25 @@ static void TypeChangeCommon(optr o, dword start, dword end,
     ReflectChangeUpdateGeneric(o);
 }
 
+/* GetTypeCallback: the differences of a type from the one got */
+static VisTextTypeDiffs TypeDiffs(const VisTextType *e, const VisTextType *t)
+{
+    VisTextTypeDiffs d = 0;
+
+    if (e->VTT_hyperlinkFile != t->VTT_hyperlinkFile ||
+	e->VTT_hyperlinkName != t->VTT_hyperlinkName)
+	d |= VTTF_MULTIPLE_HYPERLINKS;
+    if (e->VTT_context != t->VTT_context)
+	d |= VTTF_MULTIPLE_CONTEXTS;
+    return d;
+}
+
 /*
  * VisTextGetType: the type of the range (a cursor: the insertion token,
  * else at a paragraph's start the type to the right, else the one to
- * the left), the token (0 if the range has several types) and in the
- * high word what differs (also in *diffs); an object without types: no
+ * the left; VTGAF_MERGE_WITH_PASSED: compared with the type passed),
+ * the token (0 if the range has several types) and in the high word
+ * what differs (also added to *diffs); an object without types: no
  * hyperlink, no context
  */
 @extern method VisTextClass, MSG_VIS_TEXT_GET_TYPE
@@ -168,10 +182,11 @@ static void TypeChangeCommon(optr o, dword start, dword end,
     VisTextType e;
     VisTextRange r;
     VisTextTypeDiffs d = 0;
-    word i, token;
-    dword next;
+    Boolean have = (flags & VTGAF_MERGE_WITH_PASSED) != 0;
+    word i, token = 0, first;
+    dword p;
 
-    if (!(flags & VTGAF_MERGE_WITH_PASSED) && diffs)
+    if (!have && diffs)
 	*diffs = 0;
     if (!(pself->VTI_storageFlags & VTSF_TYPES)) {
 	type->VTT_hyperlinkName = type->VTT_hyperlinkFile =
@@ -185,34 +200,38 @@ static void TypeChangeCommon(optr o, dword start, dword end,
     TA_GetTextRange(oself, &r, 0);
     if (r.VTR_start == r.VTR_end) {
 	token = GetInsertionElement(oself, TRK_TYPE);
-	if (token != CA_NULL_ELEMENT) {
-	    TA_GetElement(oself, TRK_TYPE, token, type);
-	    return token;
+	if (token == CA_NULL_ELEMENT)
+	    token = TA_RunToken(oself, TRK_TYPE,
+		    TA_RunForPosition(oself, TRK_TYPE, r.VTR_start,
+				      !TSL_IsParagraphStart(oself,
+							    r.VTR_start)));
+	TA_GetElement(oself, TRK_TYPE, token, &e);
+	if (have)
+	    d = TypeDiffs(&e, type);
+	else
+	    *type = e;
+    } else {
+	/* EnumRunsInRange with GetTypeCallback: the runs from the one
+	 * at the start to the end */
+	first = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start, FALSE);
+	for (i = first;; i++) {
+	    p = TA_RunPosition(oself, TRK_TYPE, i);
+	    if (TA_RunAtEnd(p) || (i != first && p >= r.VTR_end))
+		break;
+	    TA_GetElement(oself, TRK_TYPE, TA_RunToken(oself, TRK_TYPE, i),
+			  &e);
+	    if (!have) {
+		*type = e;
+		have = TRUE;
+	    } else
+		d |= TypeDiffs(&e, type);
 	}
-	i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start,
-			      !TSL_IsParagraphStart(oself, r.VTR_start));
-    } else
-	i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start, FALSE);
-    token = TA_RunToken(oself, TRK_TYPE, i);
-    if (!(flags & VTGAF_MERGE_WITH_PASSED))
-	TA_GetElement(oself, TRK_TYPE, token, type);
-    next = TA_RunPosition(oself, TRK_TYPE, i + 1);
-    if (next >= r.VTR_end)
-	return token;
-    /* EnumRunsInRange with GetTypeCallback */
-    i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start, FALSE);
-    for (; TA_RunPosition(oself, TRK_TYPE, i) < r.VTR_end &&
-	   !TA_RunAtEnd(TA_RunPosition(oself, TRK_TYPE, i)); i++) {
-	TA_GetElement(oself, TRK_TYPE, TA_RunToken(oself, TRK_TYPE, i), &e);
-	if (e.VTT_hyperlinkFile != type->VTT_hyperlinkFile ||
-	    e.VTT_hyperlinkName != type->VTT_hyperlinkName)
-	    d |= VTTF_MULTIPLE_HYPERLINKS;
-	if (e.VTT_context != type->VTT_context)
-	    d |= VTTF_MULTIPLE_CONTEXTS;
+	first = TA_RunToken(oself, TRK_TYPE, first);
+	token = first;
     }
     if (diffs)
-	*diffs = d;
-    return (dword) d << 16;
+	*diffs |= d;
+    return (d ? 0 : token) | ((dword) d << 16);
 }
 
 /* VisTextTypeAdd: the type's token, with a reference */
@@ -463,4 +482,36 @@ static void FindRangeForContext(optr o, word type, VisTextRange *r)
 	return;
     FindRangeForContext(oself, type, &r);
     @call oself::MSG_VIS_TEXT_SELECT_RANGE(r.VTR_end, r.VTR_start);
+}
+
+/*
+ * TokensToNames: the list indices of the type's hyperlink file (0: the
+ * current file), its context (among the file's) and its context (among
+ * the current file's) in VTNTC_index
+ */
+void TA_TypeTokensToIndices(optr o, VisTextNotifyTypeChange *n)
+{
+    MemHandle mh;
+    optr a = TA_LockNameArray(o, &mh);
+    word f = n->VTNTC_type.VTT_hyperlinkFile, c;
+
+    n->VTNTC_index.VTT_hyperlinkFile = f == CA_NULL_ELEMENT ? 0 :
+	ElementArrayTokenToUsedIndex(a, f, CountData(VTNT_FILE, f),
+				     CountNamesCallback) + 1;
+    c = n->VTNTC_type.VTT_hyperlinkName;
+    n->VTNTC_index.VTT_hyperlinkName = c == CA_NULL_ELEMENT ? c :
+	ElementArrayTokenToUsedIndex(a, c, CountData(VTNT_CONTEXT, f),
+				     CountNamesCallback);
+    c = n->VTNTC_type.VTT_context;
+    n->VTNTC_index.VTT_context = c == CA_NULL_ELEMENT ? c :
+	ElementArrayTokenToUsedIndex(a, c,
+			CountData(VTNT_CONTEXT, VIS_TEXT_CURRENT_FILE_TOKEN),
+			CountNamesCallback);
+    TA_UnlockNameArray(mh, FALSE);
+}
+
+@extern method VisTextClass, MSG_VIS_TEXT_NAME_TOKENS_TO_LIST_INDICES
+{
+    (void) pself;
+    TA_TypeTokensToIndices(oself, type);
 }

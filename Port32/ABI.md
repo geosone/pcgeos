@@ -8113,6 +8113,12 @@ the text is, tokens of the object's name array.
   the asm does.
 - FOLLOW_HYPERLINK selects the range of the context a hyperlink of the
   current file points to.
+- GET_TYPE with VTGAF_MERGE_WITH_PASSED compares with the type passed
+  and adds the differences; the token is 0 when anything differs.
+- The type notification (GWNT_TEXT_TYPE_CHANGE, `taNotify.goc`
+  GenTypeNotify) carries the type and its names as list indices
+  (TokensToNames, also MSG_VIS_TEXT_NAME_TOKENS_TO_LIST_INDICES): the
+  hyperlink file 0 for the current file.
 - `VIS_TEXT_NIL_CONTEXT_TOKEN` (CA_NULL_ELEMENT) is defined in
   `textInt.goh`; the C headers lack it.
 
@@ -8121,7 +8127,7 @@ Not yet: the dialog of a context already set
 hyperlinks (VTCF_REDIRECT_HYPERLINKS, REDIRECT_HYPERLINKS: its C
 prototype lacks the old and new fields), defining, deleting, renaming
 names and the name lists (UPDATE_NAME_LIST, the monikers), the types
-of a transfer (with their names), the type notification.
+of a transfer (with their names).
 
 Tested: ctest `library.text` step 46.
 
