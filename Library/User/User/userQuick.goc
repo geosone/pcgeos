@@ -1,0 +1,276 @@
+/*
+ * userQuick.goc -- after userQuick.asm: the quick transfer.  A source
+ * starts it with the item in the clipboard's quick slot; while it goes
+ * on the pointer shows what a release would do (move, copy, nothing),
+ * which the objects under the pointer set as feedback, and the source
+ * is told of it (MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_FEEDBACK)
+ * when it asked to be; the destination ends it and the source is told
+ * what became of it (..._CONCLUDED).  A region can follow the pointer
+ * as an outline of what is moved (the video driver's XOR region).
+ *
+ * Port32 (Port32/ABI.md section 13ab): CQTRI_strategy is not used (a
+ * dword holds no pointer of a 64-bit host): the region goes to the
+ * default video driver; CQTRI_region is an optr of the region's block
+ * handle and its offset in it (a handle does not fit a dword's high
+ * word).
+ */
+@include "uiInt.goh"
+@include <Objects/clipbrd.goh>
+#include <Internal/im.h>
+#include <Internal/videoDr.h>
+#include <geosdriver.h>
+#include <string.h>
+#include <geode.h>
+#include <sem.h>
+#include <thread.h>
+
+/* the pointer images (userStrings.asm; in Gen/genPathUtils.goc's
+ * Strings) */
+@extern chunk pDefaultMoveCopy;
+@extern chunk pMove;
+@extern chunk pCopy;
+
+/* userVariable.def */
+static ClipboardQuickTransferFlags quickTransferFlags;
+static optr quickTransferNotifyOD;
+static SemaphoreHandle quickTransferSem;
+
+static void PQuickTransfer(void)
+{
+    if (!quickTransferSem)
+	quickTransferSem = ThreadAllocSem(1);
+    ThreadPSem(quickTransferSem);
+}
+
+static void VQuickTransfer(void)
+{
+    ThreadVSem(quickTransferSem);
+}
+
+/* the region's video driver (Port32: the default one) */
+static void CallRegionDriver(word function, DriverRegs *r)
+{
+    GeodeHandle vid = GeodeGetDefaultDriver(GDDT_VIDEO);
+
+    if (vid)
+	(void) DriverCall(GeodeInfoDriver(vid), function, r);
+}
+
+/* SendToQTSource: a message to the source that asked to be told (not
+ * holding the semaphore meanwhile) */
+static void SendToQTSource(Message msg, word param)
+{
+    optr od = quickTransferNotifyOD;
+
+    if (!OptrToHandle(od))
+	return;
+    VQuickTransfer();
+    if (msg == MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_FEEDBACK)
+	@send od::MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_FEEDBACK(
+		(QuickTransferCursor) param);
+    else
+	@send od::MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED(param);
+    PQuickTransfer();
+}
+
+/* the pointer image of each feedback and its level (FSQTClevel,
+ * FSQTChandle, FSQTCoffset) */
+static const word qtLevel[] = {
+    PIL_3, PIL_3, PIL_FLOW, PIL_FLOW, PIL_FLOW
+};
+
+static optr QTImage(ClipboardQuickTransferFeedback f)
+{
+    switch (f) {
+    case CQTF_SET_DEFAULT:	return @pDefaultMoveCopy;
+    case CQTF_MOVE:		return @pMove;
+    case CQTF_COPY:		return @pCopy;
+    default:			return NullOptr;
+    }
+}
+
+/*
+ * QuickTransferSetCursor: the pointer image of a feedback (move or copy
+ * as the source allows and the move and copy functions held in uifa
+ * force); the source told
+ */
+static void QuickTransferSetCursor(ClipboardQuickTransferFeedback f,
+				   UIFunctionsActive uifa)
+{
+    EC_ERROR_IF(f > CQTF_CLEAR, -1);		/* BAD_QUICK_TRANSFER_CURSOR */
+    if (f == CQTF_MOVE || f == CQTF_COPY) {
+	if (quickTransferFlags & CQTF_COPY_ONLY) {
+	    f = CQTF_COPY;
+	} else {
+	    if (uifa & UIFA_MOVE)
+		f = CQTF_MOVE;
+	    if (uifa & UIFA_COPY)
+		f = CQTF_COPY;
+	}
+    }
+    if (!(quickTransferFlags & CQTF_IN_PROGRESS))
+	return;
+    ImSetPtrImage(qtLevel[f], QTImage(f));
+    SendToQTSource(MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_FEEDBACK, f);
+}
+
+/* QTClearCursor: the pointer images and the region away */
+static void QTClearCursor(void)
+{
+    QuickTransferSetCursor(CQTF_CLEAR_DEFAULT, 0);
+    QuickTransferSetCursor(CQTF_CLEAR, 0);
+    if (quickTransferFlags & CQTF_USE_REGION) {
+	DriverRegs r;
+
+	memset(&r, 0, sizeof(r));
+	CallRegionDriver(DR_VID_CLEAR_XOR, &r);
+    }
+}
+
+/* QTClearQuickTransfer: no quick transfer, no quick item */
+static void QTClearQuickTransfer(void)
+{
+    QTClearCursor();
+    (void) ClipboardRegisterItem(0, CIF_QUICK);
+    quickTransferFlags = 0;
+}
+
+void ClipboardAbortQuickTransfer(void)
+{
+    PQuickTransfer();
+    QTClearQuickTransfer();
+    VQuickTransfer();
+}
+
+/* ClipboardClearQuickTransferNotification: the source is not to be told
+ * any more (it goes away) */
+void ClipboardClearQuickTransferNotification(optr notificationOD)
+{
+    PQuickTransfer();
+    if (quickTransferNotifyOD == notificationOD)
+	quickTransferNotifyOD = NullOptr;
+    VQuickTransfer();
+}
+
+/*
+ * ClipboardStartQuickTransfer: a quick transfer begins (the source has
+ * registered or is about to register the quick item); initialCursor the
+ * first feedback (-1 none), the region at the mouse position with
+ * CQTF_USE_REGION.  TRUE if one is going on already.
+ */
+Boolean ClipboardStartQuickTransfer(ClipboardQuickTransferFlags flags,
+				    ClipboardQuickTransferFeedback initialCursor,
+				    word mouseXPos, word mouseYPos,
+				    ClipboardQuickTransferRegionInfo *regionParams,
+				    optr notificationOD)
+{
+    PQuickTransfer();
+    EC_ERROR_IF(flags & ~(CQTF_IN_PROGRESS | CQTF_COPY_ONLY |
+			  CQTF_USE_REGION | CQTF_NOTIFICATION), -1);
+    if (quickTransferFlags & CQTF_IN_PROGRESS) {
+	VQuickTransfer();
+	return TRUE;
+    }
+    quickTransferNotifyOD = (flags & CQTF_NOTIFICATION) ? notificationOD :
+							   NullOptr;
+    quickTransferFlags = flags & CQTF_COPY_ONLY;
+    if ((flags & CQTF_USE_REGION) && regionParams) {
+	DriverRegs r;
+	VisXORParams p;
+
+	/* the region's position, its parameters for the mouse there */
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = (word) regionParams->CQTRI_regionPos.P_x;
+	r.DR_bx = (word) regionParams->CQTRI_regionPos.P_y;
+	r.DR_cx = OptrToChunk(regionParams->CQTRI_region);
+	r.DR_dx = OptrToHandle(regionParams->CQTRI_region);
+	r.DR_si = VXF_X_POS_FOLLOWS_MOUSE | VXF_Y_POS_FOLLOWS_MOUSE;
+	p.VXP_ax = regionParams->CQTRI_paramAX;
+	p.VXP_bx = regionParams->CQTRI_paramBX;
+	p.VXP_cx = regionParams->CQTRI_paramCX;
+	p.VXP_dx = regionParams->CQTRI_paramDX;
+	p.VXP_mousePos.P_x = (sword) mouseXPos;
+	p.VXP_mousePos.P_y = (sword) mouseYPos;
+	r.DR_bpPtr = &p;
+	CallRegionDriver(DR_VID_SET_XOR, &r);
+	quickTransferFlags |= CQTF_USE_REGION;
+    }
+    quickTransferFlags |= CQTF_IN_PROGRESS;
+    if (initialCursor != (ClipboardQuickTransferFeedback) -1)
+	QuickTransferSetCursor(initialCursor, 0);
+    QuickTransferSetCursor(CQTF_SET_DEFAULT, 0);
+    VQuickTransfer();
+    return FALSE;
+}
+
+/* ClipboardGetQuickTransferStatus: TRUE while one goes on */
+Boolean ClipboardGetQuickTransferStatus(void)
+{
+    Boolean on;
+
+    PQuickTransfer();
+    on = (quickTransferFlags & CQTF_IN_PROGRESS) != 0;
+    VQuickTransfer();
+    return on;
+}
+
+/* ClipboardSetQuickTransferFeedback: what a release here would do */
+void ClipboardSetQuickTransferFeedback(ClipboardQuickTransferFeedback cursor,
+				       UIFunctionsActive buttonFlags)
+{
+    PQuickTransfer();
+    QuickTransferSetCursor(cursor, buttonFlags);
+    VQuickTransfer();
+}
+
+/* QTEndQuickTransfer: over; the source told what became of it */
+static void QTEndQuickTransfer(ClipboardQuickNotifyFlags flags)
+{
+    word op = flags & (CQNF_MOVE | CQNF_COPY | CQNF_NO_OPERATION);
+
+    QTClearQuickTransfer();
+    EC_ERROR_IF(op != CQNF_MOVE && op != CQNF_COPY &&
+		op != CQNF_NO_OPERATION, -1);
+    (void) op;
+    SendToQTSource(MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED, flags);
+    quickTransferNotifyOD = NullOptr;
+}
+
+void ClipboardEndQuickTransfer(ClipboardQuickNotifyFlags flags)
+{
+    PQuickTransfer();
+    QTEndQuickTransfer(flags);
+    VQuickTransfer();
+}
+
+/*
+ * ClipboardHandleEndMoveCopy: a release of the move/copy button where
+ * an object has (activeGrab) or has not the mouse: the cursor and the
+ * region away; without a grab the transfer ends with nothing done.
+ * The message to send instead (MSG_META_END_MOVE_COPY, or
+ * MSG_META_END_OTHER without a grab) and the functions (move made copy
+ * for a copy only transfer) in the high word.  checkQTInProgress: only
+ * while a quick transfer goes on.
+ */
+dword ClipboardHandleEndMoveCopy(word activeGrab, word uifa,
+				 Boolean checkQTInProgress)
+{
+    ClipboardQuickTransferFlags f;
+    Message msg;
+
+    PQuickTransfer();
+    f = quickTransferFlags;
+    if (!checkQTInProgress || (f & CQTF_IN_PROGRESS)) {
+	if (f & CQTF_COPY_ONLY) {
+	    uifa &= ~(UIFA_MOVE << 8);
+	    uifa |= UIFA_COPY << 8;
+	}
+	QTClearCursor();
+	quickTransferFlags = 0;
+	if (!activeGrab)
+	    QTEndQuickTransfer(CQNF_NO_OPERATION);
+    }
+    msg = activeGrab ? MSG_META_END_MOVE_COPY : MSG_META_END_OTHER;
+    VQuickTransfer();
+    return (dword) uifa << 16 | msg;
+}

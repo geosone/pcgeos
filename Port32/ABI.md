@@ -5993,7 +5993,6 @@ visual classes of `Library/User/Vis`:
     (`MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER`), the activation dialog,
     exit to DOS, the express menu; the hard icon bars of `GenScreen`;
   - `MSG_VIS_CALL_ROUTINE`, `MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`;
-  - the quick transfer of `MSG_META_END_MOVE_COPY` (no clipboard);
   - `UserGetDefaultMonikerFont`: Berkeley 10 for now;
   - `MSG_VIS_VUP_QUERY` only goes up the tree.
 - **Test.** ctest `library.ui.vis`: the process geode
@@ -7789,9 +7788,33 @@ the test as the hardware would; the master volume.
   64-bit optrs, so the file is the port's own: one whose item does not
   fit (a header block too small, a bad format count, a missing chain)
   is truncated.
+- **Quick transfer** (`userQuick.goc`). The routines of
+  `userQuick.asm` with the C prototypes of `clipbrd.goh`; the state is
+  guarded by a semaphore that is let go while the source is told
+  (`MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_FEEDBACK`, `..._CONCLUDED`,
+  sent, not called). The pointer images (`pDefaultMoveCopy`, `pMove`,
+  `pCopy`) are chunks of the UI's `Strings` resource
+  (`Gen/genPathUtils.goc`). Port32:
+  - `ClipboardQuickTransferRegionInfo` (under `GEOS_PORT32`):
+    `CQTRI_region` is an optr (the region's block handle, its offset
+    in it), a 32-bit handle not fitting a dword's high word;
+    `CQTRI_strategy` is not used, the XOR region goes to the default
+    video driver (`DR_VID_SET_XOR`, `DR_VID_CLEAR_XOR`);
+  - `QuickTransferCursor`, the type the feedback message names, is a
+    `ClipboardQuickTransferFeedback` (`clipbrd.goh`);
+  - `ClipboardHandleEndMoveCopy` without a grab returns the
+    `UIFunctionsActive` it was given (made a copy for a copy only
+    transfer); the asm returned the `ClipboardQuickNotifyFlags` it had
+    ended the transfer with there.
+  `VisContentClass` calls `ClipboardHandleEndMoveCopy` for
+  `MSG_META_END_MOVE_COPY` (with the active grab: the cursor away, the
+  functions it returns sent on; without: the transfer ends with nothing
+  done), `VisClass` ends it with `CQNF_NO_OPERATION`. Test: ctest
+  `library.ui.vis` steps 15 and 16.
 - **Not yet:** the clipboard sent to and received from another machine
-  (`ClipboardRemoteSend`, `ClipboardRemoteReceive`), quick transfer
-  (`userQuick.asm`).
+  (`ClipboardRemoteSend`, `ClipboardRemoteReceive`); the quick transfer
+  of the text object (`ttQuick.asm`, the text's mouse), of the views'
+  wandering grab (`cviewPaneWindow.asm`).
 
 ## 13ac. The styles library (`Library/Styles`, P6)
 

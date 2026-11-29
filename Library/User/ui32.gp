@@ -171,6 +171,13 @@ export ClipboardFreeItem
 export ClipboardFreeItemsNotInUse
 export ClipboardOpenClipboardFile
 export ClipboardCloseClipboardFile
+export ClipboardStartQuickTransfer
+export ClipboardEndQuickTransfer
+export ClipboardAbortQuickTransfer
+export ClipboardGetQuickTransferStatus
+export ClipboardSetQuickTransferFeedback
+export ClipboardClearQuickTransferNotification
+export ClipboardHandleEndMoveCopy
 export UserGetDefaultUILevel
 export UserGetDefaultLaunchLevel
 export UserGetLaunchModel

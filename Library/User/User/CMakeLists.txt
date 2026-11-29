@@ -12,4 +12,5 @@ geos_sources(ui_goc
   userDialog.goc
   userDocumentSave.goc
   userLibrary.goc
-  userTransfer.goc)
+  userTransfer.goc
+  userQuick.goc)

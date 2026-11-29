@@ -30,7 +30,13 @@
  *      replay, a large grab, window coordinates;
  *  13. keys to the focus or the keyboard grab, focus and target below
  *      the content, classed events to them, input held up;
- *  14. the input that was held up has come; the view closed.
+ *  14. the input that was held up has come; the view closed;
+ *  15. quick transfers (User/userQuick.goc): started, feedback (move,
+ *      copy, forced by the copy function or a copy only transfer), the
+ *      release of the move/copy button with and without a grab, over
+ *      the content and a VisClass object, ended, aborted; the pointer
+ *      images;
+ *  16. what the transfers' source was told.
  */
 #include "kernelC.h"
 #include "Win/winInt.h"
@@ -229,6 +235,13 @@ int main(void)
     step(14);
     CHECK(!st->UVS_cwin);
 
+    /* 15, 16: quick transfers (checked in the geode); the pointer
+     * images gone again */
+    step(15);
+    step(16);
+    CHECK(!OptrToHandle(im.ptrImages[PIL_FLOW]) &&
+	  !OptrToHandle(im.ptrImages[PIL_3]));
+
     printf("geode checks: %u, failed %u (first at uivis.goc line %u)\n",
 	   st->UVS_checks, st->UVS_fails, st->UVS_failLine);
     {
@@ -237,7 +250,7 @@ int main(void)
 	for (i = 0; i < st->UVS_fails && i < 8; i++)
 	    printf("  failed: uivis.goc line %u\n", st->UVS_failLines[i]);
     }
-    CHECK(st->UVS_checks >= 185 && !st->UVS_fails);
+    CHECK(st->UVS_checks >= 219 && !st->UVS_fails);
 
     /* detach: the process goes, and with it the library */
     CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(app, 0), KMSG_META_DETACH,

@@ -20,10 +20,14 @@
  * UVContent is a VisContentClass with the gadgets UVCA and UVCB, which
  * record what they get; UVView stands in for its view (steps 11 to 14).
  * Its window is opened here, on the root.
+ *
+ * UVQT is the source of quick transfers (steps 15 and 16): it records
+ * the feedback and the end it is told of.
  */
 @include <stdapp.goh>
 @include <Objects/vCompC.goh>
 @include <Objects/vCntC.goh>
+@include <Objects/clipbrd.goh>
 #include <string.h>
 #include <chunkarr.h>
 
@@ -69,6 +73,10 @@ typedef struct {
     sdword		UVS_doc[4];	/* bottom, right, top, left */
     word		UVS_docSets, UVS_targetInfos;
     ViewTargetInfo	UVS_targetInfo;
+    /* what the quick transfer's source was told: 0x100 | feedback,
+     * 0x200 | the end's flags */
+    word		UVS_qt[16];
+    word		UVS_nqt;
 } UVState;
 
 UVState uvState;
@@ -282,7 +290,31 @@ UVState uvState;
     uvState.UVS_targetInfos++;
 }
 
+/* the source of a quick transfer */
+@class UVQTClass, MetaClass;
+@endc
+@classdecl UVQTClass;
+
+static void QTNote(word what)
+{
+    if (uvState.UVS_nqt < 16)
+	uvState.UVS_qt[uvState.UVS_nqt] = what;
+    uvState.UVS_nqt++;
+}
+
+@method UVQTClass, MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_FEEDBACK
+{
+    QTNote(0x100 | quickTransferCursor);
+}
+
+@method UVQTClass, MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED
+{
+    QTNote(0x200 | flags);
+}
+
 @start UVObjects;
+@object UVQTClass UVQT = {
+}
 @object UVContentClass UVContent = {
     VCI_comp = @UVCA, @UVCB;
     /* as MSG_META_INITIALIZE sets them */
@@ -1188,6 +1220,91 @@ static Boolean Doc(sdword b, sdword r, sdword t, sdword l)
 	UVCHECK(!Content().VCNI_window);
 	WinClose(win);
 	uvState.UVS_cwin = 0;
+	break;
+    }
+    case 15: {
+	dword ret;
+	MouseReturnParams r;
+
+	/* none going on */
+	uvState.UVS_nqt = 0;
+	UVCHECK(!ClipboardGetQuickTransferStatus());
+	ClipboardEndQuickTransfer(CQNF_NO_OPERATION);
+
+	/* 1: started with move, its source told; not twice; feedback
+	 * copy (forced by the copy function); the release where an object
+	 * has the mouse clears it, the destination ends it as a copy */
+	UVCHECK(!ClipboardStartQuickTransfer(CQTF_NOTIFICATION, CQTF_MOVE,
+					     0, 0, NULL, @UVQT));
+	UVCHECK(ClipboardGetQuickTransferStatus());
+	UVCHECK(ClipboardStartQuickTransfer(0, CQTF_COPY, 0, 0, NULL, 0));
+	ClipboardSetQuickTransferFeedback(CQTF_MOVE, UIFA_COPY);
+	ret = ClipboardHandleEndMoveCopy(0xffff, UIFA_MOVE << 8, TRUE);
+	UVCHECK(MethodFromClipboardHandleEndMoveCopy(ret) ==
+		MSG_META_END_MOVE_COPY &&
+		UIFAFromClipboardHandleEndMoveCopy(ret) == UIFA_MOVE << 8);
+	UVCHECK(!ClipboardGetQuickTransferStatus());
+	ClipboardEndQuickTransfer(CQNF_COPY);
+
+	/* 2: copy only: the release nowhere ends it with nothing done,
+	 * the move made a copy */
+	UVCHECK(!ClipboardStartQuickTransfer(CQTF_COPY_ONLY |
+					     CQTF_NOTIFICATION,
+					     (ClipboardQuickTransferFeedback) -1,
+					     0, 0, NULL, @UVQT));
+	ClipboardSetQuickTransferFeedback(CQTF_MOVE, 0);
+	ret = ClipboardHandleEndMoveCopy(0, (UIFA_MOVE << 8) | 1, TRUE);
+	UVCHECK(MethodFromClipboardHandleEndMoveCopy(ret) ==
+		MSG_META_END_OTHER &&
+		UIFAFromClipboardHandleEndMoveCopy(ret) ==
+		((UIFA_COPY << 8) | 1));
+	UVCHECK(!ClipboardGetQuickTransferStatus());
+	/* not going on: nothing to clean up */
+	ret = ClipboardHandleEndMoveCopy(0, UIFA_MOVE << 8, TRUE);
+	UVCHECK(UIFAFromClipboardHandleEndMoveCopy(ret) == UIFA_MOVE << 8);
+
+	/* 3: the release over the content without an active grab ends
+	 * it (the view is closed: nothing has the mouse) */
+	UVCHECK(!ClipboardStartQuickTransfer(CQTF_NOTIFICATION, CQTF_COPY,
+					     0, 0, NULL, @UVQT));
+	@call UVContent::MSG_META_END_MOVE_COPY(&r, 5, 5, UIFA_MOVE << 8);
+	UVCHECK(!ClipboardGetQuickTransferStatus());
+
+	/* 4: a VisClass object that takes no quick transfer ends it */
+	UVCHECK(!ClipboardStartQuickTransfer(CQTF_NOTIFICATION, CQTF_MOVE,
+					     0, 0, NULL, @UVQT));
+	@call UVCB::MSG_META_END_MOVE_COPY(&r, 5, 5, 0);
+	UVCHECK(r.flags == MRF_PROCESSED);
+	UVCHECK(!ClipboardGetQuickTransferStatus());
+
+	/* 5: a source that goes away is not told any more */
+	UVCHECK(!ClipboardStartQuickTransfer(CQTF_NOTIFICATION, CQTF_MOVE,
+					     0, 0, NULL, @UVQT));
+	ClipboardClearQuickTransferNotification(@UVQT);
+	ClipboardAbortQuickTransfer();
+	UVCHECK(!ClipboardGetQuickTransferStatus());
+	break;
+    }
+    case 16: {
+	/* what the source was told (queued to it, after step 15) */
+	static const word want[] = {
+	    0x100 | CQTF_MOVE, 0x100 | CQTF_SET_DEFAULT,	/* 1 */
+	    0x100 | CQTF_COPY,
+	    0x100 | CQTF_CLEAR_DEFAULT, 0x100 | CQTF_CLEAR,
+	    0x200 | CQNF_COPY,
+	    0x100 | CQTF_SET_DEFAULT, 0x100 | CQTF_COPY,	/* 2 */
+	    0x100 | CQTF_CLEAR_DEFAULT, 0x100 | CQTF_CLEAR,
+	    0x200 | CQNF_NO_OPERATION,
+	    0x100 | CQTF_COPY, 0x100 | CQTF_SET_DEFAULT,	/* 3 */
+	    0x100 | CQTF_CLEAR_DEFAULT, 0x100 | CQTF_CLEAR,
+	    0x200 | CQNF_NO_OPERATION,
+	};
+	word i;
+
+	/* (4 and 5 do not fit: counted only) */
+	UVCHECK(uvState.UVS_nqt == 16 + 5 + 2);
+	for (i = 0; i < 16; i++)
+	    UVCHECK(uvState.UVS_qt[i] == want[i]);
 	break;
     }
     }
