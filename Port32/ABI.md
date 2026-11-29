@@ -8044,14 +8044,19 @@ the test as the hardware would; the master volume.
   registers and stack frame).
 - **The filter** refuses a C_GRAPHIC only of an object without
   `VTSF_GRAPHICS`, as the asm.
-- **Not yet:** the undo of graphic runs, graphics in the transfer
-  format, number graphics (tgNumber), tgOptimize, the recalculation
-  of variable graphics for printing.
+- **Undo:** a graphic inserted gets an undo action that deletes its
+  run; the runs of graphics a replacement deletes are kept by the undo
+  chain with references to their elements (DoUpdateRunUndo), and put
+  back without coalescing.
+- **Not yet:** graphics in the transfer format, number graphics
+  (tgNumber), tgOptimize, the recalculation of variable graphics for
+  printing.
 - **Test:** `library.text` step 38: a gstring in a chunk inserted
   between two characters: its character and run, the line 22 high
   with its baseline at the graphic's height (20), the graphic drawn
   after the first character, six pixels wide; deleted with its text,
-  its run gone, the line as before.
+  its run gone, the line as before. Steps 39 to 42: a graphic inserted
+  undone (its character and run gone) and redone, its deletion undone.
 
 ## 14. Open
 
