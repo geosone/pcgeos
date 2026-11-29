@@ -99,10 +99,12 @@
 #include <string.h>
 
 extern const unsigned char ui_geode[], uimotif_geode[], motif_geode[],
-			   hostvid_geode[], text_geode[], styles_geode[];
+			   hostvid_geode[], text_geode[], styles_geode[],
+			   ruler_geode[];
 extern const unsigned long ui_geode_size, uimotif_geode_size,
 			   motif_geode_size, hostvid_geode_size,
-			   text_geode_size, styles_geode_size;
+			   text_geode_size, styles_geode_size,
+			   ruler_geode_size;
 
 /* as uimotif.goc */
 typedef struct {
@@ -165,6 +167,7 @@ int main(void)
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("uimotif", uimotif_geode, uimotif_geode_size);
     /* (Motif imports the text library) */
+    GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
     GeodeRegisterImage("styles", styles_geode, styles_geode_size);
     GeodeRegisterImage("text", text_geode, text_geode_size);
     GeodeRegisterImage("motif", motif_geode, motif_geode_size);

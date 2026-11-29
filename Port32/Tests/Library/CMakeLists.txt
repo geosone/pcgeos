@@ -26,7 +26,7 @@ geos_test_program(test_ui_vis EMBED ui uivis)
 geos_add_test(library.ui.vis test_ui_vis)
 
 # the text library (Library/Text): text objects off the screen
-geos_test_program(test_text EMBED ui styles text textobj berkeley vidmem)
+geos_test_program(test_text EMBED ui ruler styles text textobj berkeley vidmem)
 geos_add_test(library.text test_text)
 
 # the ruler library (Library/Ruler) and the text ruler (Library/Text/Ruler):
@@ -53,7 +53,7 @@ geos_add_test(library.ui.app test_ui_app)
 
 # the Motif specific UI (Library/SpecUI) on the host video driver: the
 # system, a screen and a field
-geos_test_program(test_ui_motif EMBED ui uimotif motif hostvid styles text)
+geos_test_program(test_ui_motif EMBED ui uimotif motif hostvid ruler styles text)
 geos_add_test(library.ui.motif test_ui_motif DISPLAY)
 
 # the UI booted with the Motif specific UI and an application of
