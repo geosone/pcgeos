@@ -218,8 +218,9 @@ Ordered by dependency, each with host-side tests under `linux`:
   text's color controllers (character, character background,
   paragraph background, border): steps 374 to 376. Graphics in the
   text (`Library/Text/TextGraphic`, the graphic runs, a field split at
-  its graphics, their undo and transfer, a gstring pasted, ABI.md
-  section 13af): ctest `library.text` steps 38 to 44.
+  its graphics, their undo and transfer, a gstring pasted,
+  VisTextFormatNumber, ABI.md section 13af): ctest `library.text`
+  steps 38 to 45.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

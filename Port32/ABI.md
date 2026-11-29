@@ -8065,8 +8065,11 @@ the test as the hardware would; the master volume.
   (FindDrawOffsetForGraphic). MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC makes
   its range real first (the asm's replacement did so in place in the
   parameters it shared).
-- **Not yet:** number graphics (tgNumber), tgOptimize, the
-  recalculation of variable graphics for printing, a gstring format of
+- **VisTextFormatNumber** (`tgNumber.goc`, exported): a number as
+  digits, letters or a roman numeral for the handlers of variable
+  graphics.
+- **Not yet:** tgOptimize (compressing a graphic's bitmaps: it needs
+  the bitmap library), the recalculation of variable graphics for printing, a gstring format of
   a copy (GenerateGStringFormatIfAppropriate).
 - **Test:** `library.text` step 38: a gstring in a chunk inserted
   between two characters: its character and run, the line 22 high
@@ -8077,7 +8080,8 @@ the test as the hardware would; the master volume.
   Step 43: a graphic with a VM chain copied into a transfer format (its
   chain a branch of the format's tree) and pasted into another object
   (a copy of the chain there). Step 44: a gstring in the clipboard
-  pasted as a graphic, as big as its bounds.
+  pasted as a graphic, as big as its bounds. Step 45: numbers formatted
+  as digits, letters and roman numerals.
 
 ## 14. Open
 
