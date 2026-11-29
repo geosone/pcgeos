@@ -119,6 +119,7 @@ typedef struct {
     word		UBS_tcc;
     word		UBS_tc;
     word		UBS_ruler;
+    word		UBS_wander;
 } UBState;
 
 static int fails;
@@ -685,6 +686,12 @@ int main(int argc, char **argv)
 	step(364);
 	printf("ruler controllers: %u\n", st->UBS_ruler);
 	CHECK(st->UBS_ruler == 16383);
+	/* a quick transfer wandering into the view */
+	step(365);
+	TimerSleep(30);
+	step(366);
+	printf("wandering grab: %u\n", st->UBS_wander);
+	CHECK(st->UBS_wander == 15);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

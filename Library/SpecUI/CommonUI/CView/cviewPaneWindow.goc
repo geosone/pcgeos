@@ -8,15 +8,19 @@
  * tells the content when the pointer enters and leaves.  The frame is
  * drawn round the window.
  *
+ * A quick transfer wandering into the window (the move/copy button
+ * down, nobody's press) has the pane take the mouse: a wandering grab,
+ * which lets the mouse go again when the pointer leaves the window
+ * (unless constrained).
+ *
  * Port32 (Port32/ABI.md section 13y), not yet: drag scrolling
  * (OLPaneSelectScroll and its timer), panning, ink
- * (MSG_META_QUERY_IF_PRESS_IS_INK, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK),
- * the quick transfer's wandering grab (MSG_GEN_VIEW_ALLOW_GLOBAL_TRANSFER
- * lets the mouse go).
+ * (MSG_META_QUERY_IF_PRESS_IS_INK, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK).
  */
 @include "CView/cviewInt.goh"
 @include <Internal/flowC.goh>
 @include <Internal/im.h>
+@include <Objects/clipbrd.goh>
 
 /* the windows opened so far (cviewPaneWindow.asm's windowID): a message
  * for an older window of the view is ignored */
@@ -425,6 +429,34 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
 	return;
     }
     UpdateConstrain(oself, inputState);
+
+    /* wander detection: an implied pointer event with the move/copy
+     * button down is a quick transfer wandering in: the mouse taken */
+    p = PVis(oself);
+    if (!(p->OLPI_optFlags & OLPOF_PRESS_GRAB)) {
+	p->OLPI_optFlags &= ~OLPOF_WANDERING_GRAB;
+	if ((GET_BUTTON_INFO(inputState) & (BI_B0_DOWN | BI_B1_DOWN |
+					    BI_B2_DOWN | BI_B3_DOWN)) &&
+	    (GET_UI_FUNCTIONS_ACTIVE(inputState) & UIFA_MOVE_COPY)) {
+	    GrabGadgetExclAndMouse(oself);
+	    PVis(oself)->OLPI_optFlags |= OLPOF_WANDERING_GRAB;
+	}
+    }
+
+    /* unconstrain: wandering out of the window, not constrained: the
+     * mouse let go, the event replayed to the window it is over now */
+    p = PVis(oself);
+    if ((p->OLPI_optFlags & OLPOF_WANDERING_GRAB) &&
+	!(p->OLPI_optFlags & (OLPOF_PTR_IN_RAW_UNIV | OLPOF_CONSTRAIN))) {
+	optr f;
+
+	OLPaneReleaseGadgetExcl(oself);
+	if ((f = UserGetFlowObject()) != 0)
+	    @call f::MSG_FLOW_ALLOW_GLOBAL_TRANSFER();
+	retVal->flags = MRF_PROCESSED | MRF_REPLAY;
+	return;
+    }
+
     if (PGen(oself)->GVI_attrs & GVA_DONT_SEND_PTR_EVENTS)
 	return;
     TransCoords(oself, &xPosition, &yPosition);
@@ -444,6 +476,7 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
 @extern method OLPaneClass, MSG_VIS_LOST_GADGET_EXCL
 {
     WindowHandle win = pself->OLPI_window;
+    Boolean wandering = (pself->OLPI_optFlags & OLPOF_WANDERING_GRAB) != 0;
     optr c;
 
     pself->OLPI_optFlags &= ~(OLPOF_PRESS_GRAB | OLPOF_PANNING_GRAB |
@@ -454,6 +487,10 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
     VisReleaseMouse(oself);
     if (!(PVis(oself)->OLPI_optFlags & OLPOF_PTR_IN_RAW_UNIV))
 	ContentLeave(oself);
+    /* a wandering grab: the quick transfer's cursor that of no
+     * destination (no effect without a quick transfer) */
+    if (wandering)
+	ClipboardSetQuickTransferFeedback(CQTF_CLEAR, 0);
     c = PGen(oself)->GVI_content;
     if (c)
 	@send ,forceQueue c::MSG_META_CONTENT_VIEW_LOST_GADGET_EXCL(win);
@@ -474,14 +511,28 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
 	@send ,forceQueue c::MSG_META_CONTENT_ENTER(oself);
 }
 
-/* OLPaneRawLeave: the pointer out of the window: the mouse let go
- * (drag scrolling not yet); the content told unless the mouse is held */
+/*
+ * OLPaneRawLeave: the pointer out of the window: a wandering grab lets
+ * the mouse go (so that it can wander on) unless constrained with drag
+ * scrolling (drag scrolling not yet); a disabled view lets it go
+ * anyway; the content told unless the mouse is held
+ */
 @extern method OLPaneClass, MSG_META_RAW_UNIV_LEAVE
 {
     optr f;
+    Boolean release = TRUE;
 
     pself->OLPI_optFlags &= ~OLPOF_PTR_IN_RAW_UNIV;
-    if (!(PVis(oself)->OLPI_optFlags & OLPOF_PRESS_GRAB)) {
+    if (ViewEnabled(oself)) {
+	if (!(pself->OLPI_optFlags & OLPOF_WANDERING_GRAB)) {
+	    release = FALSE;
+	} else if ((pself->OLPI_optFlags & OLPOF_CONSTRAIN) &&
+		   (PGen(oself)->GVI_attrs & GVA_DRAG_SCROLLING)) {
+	    pself->OLPI_optFlags |= OLPOF_DRAG_SCROLL_ON_ANY_BUTTON;
+	    release = FALSE;
+	}
+    }
+    if (release) {
 	OLPaneReleaseGadgetExcl(oself);
 	if (ViewEnabled(oself) && (f = UserGetFlowObject()) != 0)
 	    @call f::MSG_FLOW_ALLOW_GLOBAL_TRANSFER();

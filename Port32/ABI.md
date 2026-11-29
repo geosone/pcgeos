@@ -6378,7 +6378,13 @@ are left out), the constants, the variables and the routines.
     content (queued, in document coordinates unless
     `GVA_WINDOW_COORDINATE_MOUSE_EVENTS`; pointer events combined), the
     mouse held from a press to the release; the keys page and scroll.
-    GenView passes `MSG_GEN_ADD_CHILD` and `MSG_GEN_REMOVE_CHILD` to the
+    A quick transfer wandering into the window (the move/copy button
+    down, nobody's press) has the pane take the mouse (a wandering
+    grab); it lets go when the pointer leaves the window (not while
+    constrained with drag scrolling) and sets the transfer's cursor to
+    none's (ctest `library.ui.boot` steps 365 and 366). The pointer
+    leaving the window without one leaves the gadget exclusive alone,
+    as in the asm. GenView passes `MSG_GEN_ADD_CHILD` and `MSG_GEN_REMOVE_CHILD` to the
     specific UI before GenClass (as the asm). Not yet: linked views,
     scaling beyond the scale passed to the window and the content (scale
     to fit), drag scrolling, panning, ink, floating scrollers.
@@ -7813,8 +7819,7 @@ the test as the hardware would; the master volume.
   `library.ui.vis` steps 15 and 16.
 - **Not yet:** the clipboard sent to and received from another machine
   (`ClipboardRemoteSend`, `ClipboardRemoteReceive`); the quick transfer
-  of the text object (`ttQuick.asm`, the text's mouse), of the views'
-  wandering grab (`cviewPaneWindow.asm`).
+  of the text object (`ttQuick.asm`, the text's mouse).
 
 ## 13ac. The styles library (`Library/Styles`, P6)
 
