@@ -15,6 +15,7 @@ library	geos
 library	ui
 library	styles
 library	ruler
+library	color
 entry	TextLibraryEntry
 longname	"Text Library"
 tokenchars	"TEXL"
@@ -76,3 +77,7 @@ export BorderControlClass
 export TextRulerControlClass
 export TextCountControlClass
 export TabControlClass
+export CharFGColorControlClass
+export CharBGColorControlClass
+export ParaBGColorControlClass
+export BorderColorControlClass

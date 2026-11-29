@@ -7997,10 +7997,21 @@ the test as the hardware would; the master volume.
 - **Kernel:** `GrMapColorIndex` and `GrMapColorRGB` with a gstate of 0
   map through the default palette (`graphicsColor.asm`: "di=0 to get
   default mapping"); the C kernel locked handle 0.
+- **The text's color controllers** (`Library/Text/UI/uiCharFGColor.goc`,
+  `uiCharBGColor.goc`, `uiParaBGColor.goc`, `uiBorderColor.goc`):
+  subclasses of ColorSelectorClass that catch the selector's colored
+  object messages in `MSG_GEN_OUTPUT_ACTION` and send the text's
+  messages instead; the text library imports the color library, so
+  every test that loads the text library (or Motif) embeds `color`.
+  The paragraph background and border controllers keep the asm's .ini
+  key `charBGColor`.
 - **Test:** `library.ui.boot` steps 370 to 373: a color updated is the
   selector's color and its list shows it; a list color and a red of
   the spinner (with the list color's green and blue) applied reach the
-  output as `MSG_META_COLORED_OBJECT_SET_COLOR`.
+  output as `MSG_META_COLORED_OBJECT_SET_COLOR`. Steps 374 to 376: the
+  character color controller shows the color of the target text's
+  selection, a list color applied colors the selection only, and the
+  controller shows the new color.
 
 ## 14. Open
 

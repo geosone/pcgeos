@@ -214,9 +214,9 @@ Ordered by dependency, each with host-side tests under `linux`:
   over a large object's regions (`Text/textCalcObject.goc`): ctest
   `library.text` step 37. The color library (2026-11-29;
   `Library/Color`, ColorSelectorClass and the other color dialog,
-  ABI.md section 13ae): `library.ui.boot` steps 370 to 373. Open: the
-  text's color controllers (subclasses of ColorSelector in
-  `Library/Text/UI`).
+  ABI.md section 13ae): `library.ui.boot` steps 370 to 373; the
+  text's color controllers (character, character background,
+  paragraph background, border): steps 374 to 376.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

@@ -17,4 +17,8 @@ geos_sources(text_goc
   uiPointSize.goc
   uiTextCount.goc
   uiTab.goc
-  uiTextRuler.goc)
+  uiTextRuler.goc
+  uiCharFGColor.goc
+  uiCharBGColor.goc
+  uiParaBGColor.goc
+  uiBorderColor.goc)

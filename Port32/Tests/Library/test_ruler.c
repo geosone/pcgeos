@@ -23,10 +23,11 @@
 #include <stdio.h>
 #include <string.h>
 
-extern const unsigned char ui_geode[], ruler_geode[], rulerobj_geode[],
+extern const unsigned char ui_geode[], ruler_geode[], color_geode[],
+			   rulerobj_geode[],
 			   styles_geode[], text_geode[], berkeley_fnt[],
 			   vidmem_geode[];
-extern const unsigned long ui_geode_size, ruler_geode_size,
+extern const unsigned long ui_geode_size, ruler_geode_size, color_geode_size,
 			   rulerobj_geode_size, styles_geode_size,
 			   text_geode_size, berkeley_fnt_size,
 			   vidmem_geode_size;
@@ -115,6 +116,7 @@ int main(int argc, char **argv)
     kernelCurrentGeode = GEODE;
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
+    GeodeRegisterImage("color", color_geode, color_geode_size);
     GeodeRegisterImage("styles", styles_geode, styles_geode_size);
     GeodeRegisterImage("text", text_geode, text_geode_size);
     GeodeRegisterImage("rulerobj", rulerobj_geode, rulerobj_geode_size);

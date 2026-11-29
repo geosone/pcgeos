@@ -713,9 +713,15 @@ int main(int argc, char **argv)
 	step(372);
 	TimerSleep(30);
 	step(373);
+	/* the text's color controller with a text that has the target */
+	step(374);
+	TimerSleep(30);
+	step(375);
+	TimerSleep(30);
+	step(376);
 	printf("color selector: %u (colors at the output %u)\n",
 	       st->UBS_color, st->UBS_colorOuts);
-	CHECK(st->UBS_color == 15);
+	CHECK(st->UBS_color == 127);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
