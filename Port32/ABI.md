@@ -8122,14 +8122,24 @@ the text is, tokens of the object's name array.
 - `VIS_TEXT_NIL_CONTEXT_TOKEN` (CA_NULL_ELEMENT) is defined in
   `textInt.goh`; the C headers lack it.
 
+- Transfer: a format of an object with types has type runs and
+  elements and a name array (TTBH_names, a VM block of its file) with
+  the names its types use (TypeRunCopyNames in `taRunTrans.goc`). On
+  paste each name is added to the object's names, a context of another
+  file taking that file's new token; a file named as the document
+  pasted into becomes the current file (CheckDestFileName, through
+  MSG_GEN_DOCUMENT_GET_FILE_NAME). A copied type's SSEH_style is not
+  cleared (VisTextType has no style: it would hit the hyperlink).
+  TextFinishWithClipboardObject hands a large object's type runs and
+  names on.
+
 Not yet: the dialog of a context already set
 (VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET only refuses), redirecting
 hyperlinks (VTCF_REDIRECT_HYPERLINKS, REDIRECT_HYPERLINKS: its C
 prototype lacks the old and new fields), defining, deleting, renaming
-names and the name lists (UPDATE_NAME_LIST, the monikers), the types
-of a transfer (with their names).
+names and the name lists (UPDATE_NAME_LIST, the monikers).
 
-Tested: ctest `library.text` step 46.
+Tested: ctest `library.text` steps 46 and 47.
 
 ## 14. Open
 

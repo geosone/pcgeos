@@ -222,7 +222,8 @@ Ordered by dependency, each with host-side tests under `linux`:
   VisTextFormatNumber, ABI.md section 13af): ctest `library.text`
   steps 38 to 45. Types (`TextAttr/taType.goc`, `taName.goc`: the
   name array, type runs, hyperlinks and contexts set, got, followed,
-  cleared; ABI.md section 13ag): step 46.
+  cleared, the type notification, types copied and pasted with their
+  names; ABI.md section 13ag): steps 46 and 47.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

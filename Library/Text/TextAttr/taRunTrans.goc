@@ -12,8 +12,13 @@
  * as the asm's when the destination has no style array, and the runs
  * the asm adds at the paragraph edges of a paste for the styles
  * (posToStartStyleCopy, posToEndStyleCopy) are left out (with no styles
- * they repeat the run before and are coalesced).  Not yet: type runs
- * and their names (TypeRunCopyNames), undo.
+ * they repeat the run before and are coalesced).  Not yet: undo.
+ *
+ * Type runs take their names along (TypeRunCopyNames): each name of a
+ * copied type is added to the other side's name array (the transfer's
+ * in a VM block of its file), a context's file token mapped to the
+ * file's new one; a file named as the document pasted into is the
+ * current file there (CheckDestFileName).
  *
  * Graphic runs are one per C_GRAPHIC: those in the range are copied,
  * none is split or coalesced; a graphic's VM chain is copied into the
@@ -21,14 +26,111 @@
  * without its data, as the asm).
  */
 @include "textInt.goh"
+@include <Objects/gDocC.goh>
 #include <stylesh.h>
+
+/* the names of a copy of type runs (TRANS_PARAMS): the transfer's name
+ * array (a VM block of its file), the direction */
+typedef struct {
+    optr		CN_object;
+    VMFileHandle	CN_file;
+    VMBlockHandle	CN_names;
+    Boolean		CN_fromTransfer;
+} CopyNames;
+
+/*
+ * CheckDestFileName: TRUE if the name (len characters) is the file name
+ * of the document the object is in
+ */
+static Boolean CheckDestFileName(optr o, const char *name, word len)
+{
+    FileLongName buf;
+    EventHandle ev;
+
+    buf[0] = 0;
+    ev = @record GenDocumentClass::MSG_GEN_DOCUMENT_GET_FILE_NAME(buf);
+    (void) @call o::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+    return LocalStringLength(buf) == len &&
+	   !LocalCmpStrings(buf, name, len);
+}
+
+/*
+ * CopyName: the name of a token on one side added to the other's names
+ * (fileToken: the token there of the file a context of another file
+ * goes with); its token there (VIS_TEXT_CURRENT_FILE_TOKEN for a file
+ * that is the document pasted into, CA_NULL_ELEMENT for a free element
+ * copied out: left as it was)
+ */
+static word CopyName(const CopyNames *cn, word token, word fileToken)
+{
+    MemHandle omh, xmh;
+    optr oa = TA_LockNameArray(cn->CN_object, &omh), xa, from, to;
+    VisTextNameArrayElement *e;
+    VisTextNameData d;
+    char name[NAME_ARRAY_MAX_NAME_SIZE];
+    word size, len, t = token;
+
+    (void) VMLock(cn->CN_file, cn->CN_names, &xmh);
+    xa = ConstructOptr(xmh, VM_ELEMENT_ARRAY_CHUNK);
+    from = cn->CN_fromTransfer ? xa : oa;
+    to = cn->CN_fromTransfer ? oa : xa;
+    e = ChunkArrayElementToPtr(from, token, &size);
+    if (e->VTNAE_meta.NAE_meta.REH_refCount.WAAH_high == EA_FREE_ELEMENT) {
+	/* (the asm: only copying out; a free element in the clipboard is
+	 * an error) */
+	EC_ERROR_IF(cn->CN_fromTransfer, -1);
+	goto done;
+    }
+    len = size - sizeof(VisTextNameArrayElement);
+    if (len > sizeof(name))
+	len = sizeof(name);
+    d = e->VTNAE_data;
+    memcpy(name, e + 1, len);
+    if (cn->CN_fromTransfer && d.VTND_type == VTNT_FILE &&
+	CheckDestFileName(cn->CN_object, name, len)) {
+	t = VIS_TEXT_CURRENT_FILE_TOKEN;
+	goto done;
+    }
+    if (d.VTND_file != (word) VIS_TEXT_CURRENT_FILE_TOKEN)
+	d.VTND_file = fileToken;
+    t = NameArrayAdd(to, name, len, 0, &d);
+    if (!cn->CN_fromTransfer)
+	VMDirty(xmh);
+    TA_UnlockNameArray(omh, cn->CN_fromTransfer);
+    VMUnlock(xmh);
+    return t;
+done:
+    TA_UnlockNameArray(omh, FALSE);
+    VMUnlock(xmh);
+    return t;
+}
+
+/*
+ * TypeRunCopyNames: the names of a type copied to the other side, the
+ * type's tokens made the other side's (the hyperlink file before its
+ * context: the file's new token goes with it)
+ */
+static void TypeRunCopyNames(const CopyNames *cn, VisTextType *t)
+{
+    word file = VIS_TEXT_CURRENT_FILE_TOKEN;
+
+    if (t->VTT_hyperlinkFile != CA_NULL_ELEMENT)
+	file = t->VTT_hyperlinkFile = CopyName(cn, t->VTT_hyperlinkFile,
+					       file);
+    if (t->VTT_hyperlinkName != CA_NULL_ELEMENT)
+	file = t->VTT_hyperlinkName = CopyName(cn, t->VTT_hyperlinkName,
+					       file);
+    if (t->VTT_context != CA_NULL_ELEMENT)
+	t->VTT_context = CopyName(cn, t->VTT_context, file);
+}
 
 /* CopyTransferElement: the element of a run, a reference to it in the
  * other runs' elements */
 static word CopyTransferElement(const TextRuns *from, const TextRuns *to,
-				TextRunKind kind, word token)
+				TextRunKind kind, word token,
+				const CopyNames *cn)
 {
-    VisTextMaxParaAttr buf;	/* (large enough for both) */
+    VisTextMaxParaAttr buf;	/* (large enough for all) */
 
     if (kind == TRK_GRAPHIC) {
 	VisTextGraphic g;
@@ -40,18 +142,23 @@ static word CopyTransferElement(const TextRuns *from, const TextRuns *to,
 	return TA_RunsAddGraphicElement(to, &g, from->TR_file, &added);
     }
     TA_RunsGetElement(from, kind, token, &buf);
-    ((StyleSheetElementHeader *) &buf)->SSEH_style = CA_NULL_ELEMENT;
+    if (kind == TRK_TYPE)
+	TypeRunCopyNames(cn, (VisTextType *) &buf);
+    else
+	((StyleSheetElementHeader *) &buf)->SSEH_style = CA_NULL_ELEMENT;
     return TA_RunsAddElement(to, kind, &buf);
 }
 
 /*
  * TA_CopyRunToTransfer: the runs of a kind of the object over the
  * range, appended to the transfer's runs (xfer: their huge array in f)
- * with positions from the range's start
+ * with positions from the range's start (names: the transfer's name
+ * array, for type runs)
  */
 void TA_CopyRunToTransfer(optr o, TextRunKind kind, const VisTextRange *range,
-			  VMFileHandle f, VMBlockHandle xfer)
+			  VMFileHandle f, VMBlockHandle xfer, VMBlockHandle names)
 {
+    CopyNames cn = { o, f, names, FALSE };
     TextRuns obj, x;
     word i, xi = 0;
     dword sourceStart, pos;
@@ -71,7 +178,7 @@ void TA_CopyRunToTransfer(optr o, TextRunKind kind, const VisTextRange *range,
 	     pos = TA_RunsPosition(&obj, ++i))
 	    TA_RunsInsert(&x, xi++, pos - range->VTR_start,
 			  CopyTransferElement(&obj, &x, kind,
-					      TA_RunsToken(&obj, i)));
+					      TA_RunsToken(&obj, i), &cn));
 	return;
     }
     i = TA_RunsForPosition(&obj, range->VTR_start, FALSE);
@@ -82,7 +189,8 @@ void TA_CopyRunToTransfer(optr o, TextRunKind kind, const VisTextRange *range,
 	pos = TA_RunsPosition(&obj, i);
 	if (TA_RunAtEnd(pos))
 	    break;
-	token = CopyTransferElement(&obj, &x, kind, TA_RunsToken(&obj, i));
+	token = CopyTransferElement(&obj, &x, kind, TA_RunsToken(&obj, i),
+				    &cn);
 	TA_RunsInsert(&x, xi++, pos - sourceStart, token);
 	i++;
 	sourceStart = range->VTR_start;
@@ -99,8 +207,9 @@ void TA_CopyRunToTransfer(optr o, TextRunKind kind, const VisTextRange *range,
  */
 void TA_CopyRunFromTransfer(optr o, TextRunKind kind,
 			    const VisTextRange *range, VMFileHandle f,
-			    VMBlockHandle xfer)
+			    VMBlockHandle xfer, VMBlockHandle names)
 {
+    CopyNames cn = { o, f, names, TRUE };
     TextRuns obj, x;
     dword textsize = TS_GetTextSize(o), start = range->VTR_start,
 	  adjustment = 0, xpos;
@@ -121,7 +230,8 @@ void TA_CopyRunFromTransfer(optr o, TextRunKind kind,
 	    xpos = TA_RunsPosition(&x, xi);
 	    if (TA_RunAtEnd(xpos) || start + xpos >= range->VTR_end)
 		break;
-	    token = CopyTransferElement(&x, &obj, kind, TA_RunsToken(&x, xi));
+	    token = CopyTransferElement(&x, &obj, kind, TA_RunsToken(&x, xi),
+				    &cn);
 	    TA_RunsInsert(&obj, i++, start + xpos, token);
 	}
 	(void) ObjVarDeleteData(o, TEMP_VIS_TEXT_CACHED_RUN_INFO);
@@ -157,7 +267,8 @@ void TA_CopyRunFromTransfer(optr o, TextRunKind kind,
 	xpos = TA_RunsPosition(&x, xi);
 	if (TA_RunAtEnd(xpos))
 	    break;
-	token = CopyTransferElement(&x, &obj, kind, TA_RunsToken(&x, xi));
+	token = CopyTransferElement(&x, &obj, kind, TA_RunsToken(&x, xi),
+				    &cn);
 	TA_RunsInsert(&obj, i++, start, token);
 	next = TA_RunsPosition(&x, ++xi);
 	start = next - xpos + start - adjustment;
