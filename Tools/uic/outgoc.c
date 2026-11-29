@@ -574,6 +574,7 @@ static char *
 EspData(const char *in, int *count, int bytes)
 {
     Str	    	s = {NULL, 0, 0};
+    Str	    	joined = {NULL, 0, 0};	/* a structure over more lines */
     const char	*p = in;
     int	    	n = 0;
     const char	*lastWord = NULL;
@@ -638,6 +639,35 @@ EspData(const char *in, int *count, int bytes)
 	alen = eol - args;
 	while (alen > 0 && isspace((unsigned char)args[alen - 1])) {
 	    alen--;
+	}
+	if (alen > 0 && *args == '<' && memchr(args, '>', alen) == NULL) {
+	    /* a structure over more lines (PointerDef <...> with a
+	     * comment a field): its lines joined, without the comments,
+	     * up to the line with the '>' */
+	    const char *l = eol, *ls, *le;
+	    int more = 1;
+
+	    joined.len = 0;
+	    StrAdd(&joined, args, alen);
+	    while (*l != '\0' && *l != '\n') {
+		l++;
+	    }
+	    while (more && *l == '\n') {
+		ls = l + 1;
+		for (le = ls; *le != '\0' && *le != '\n' && *le != ';'; le++) {
+		}
+		StrAdd(&joined, " ", 1);
+		StrAdd(&joined, ls, le - ls);
+		more = memchr(ls, '>', le - ls) == NULL;
+		eol = le;
+		for (l = le; *l != '\0' && *l != '\n'; l++) {
+		}
+	    }
+	    args = joined.text;
+	    alen = joined.len;
+	    while (alen > 0 && isspace((unsigned char)args[alen - 1])) {
+		alen--;
+	    }
 	}
 	if (wlen > 0 && (WordIs(word, wlen, "if") || WordIs(word, wlen, "elif") ||
 			 WordIs(word, wlen, "else") ||
@@ -993,6 +1023,7 @@ EspData(const char *in, int *count, int bytes)
     if (ncond != 0) {
 	espDataError = "uic -g: an if without endif in the data";
     }
+    free(joined.text);
     *count = n;
     return espNumLabels > 0 ? EspLabels(s.text) : s.text;
 }
