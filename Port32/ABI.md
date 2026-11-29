@@ -8059,9 +8059,15 @@ the test as the hardware would; the master volume.
 - **The compare callback's data** (ElementArrayAddElementSized) is a
   dword, too small for a pointer on a 64-bit host: the files and the
   array the graphics are compared with are a static.
+- **A gstring pasted** (an item with CIF_GRAPHICS_STRING but no
+  CIF_TEXT, `ttHigh.goc`) into an object with graphics is a graphic as
+  big as the gstring's bounds, drawn moved by their top left
+  (FindDrawOffsetForGraphic). MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC makes
+  its range real first (the asm's replacement did so in place in the
+  parameters it shared).
 - **Not yet:** number graphics (tgNumber), tgOptimize, the
-  recalculation of variable graphics for printing, pasting a gstring
-  (CIF_GRAPHICS_STRING) into an object with graphics.
+  recalculation of variable graphics for printing, a gstring format of
+  a copy (GenerateGStringFormatIfAppropriate).
 - **Test:** `library.text` step 38: a gstring in a chunk inserted
   between two characters: its character and run, the line 22 high
   with its baseline at the graphic's height (20), the graphic drawn
@@ -8070,7 +8076,8 @@ the test as the hardware would; the master volume.
   undone (its character and run gone) and redone, its deletion undone.
   Step 43: a graphic with a VM chain copied into a transfer format (its
   chain a branch of the format's tree) and pasted into another object
-  (a copy of the chain there).
+  (a copy of the chain there). Step 44: a gstring in the clipboard
+  pasted as a graphic, as big as its bounds.
 
 ## 14. Open
 
