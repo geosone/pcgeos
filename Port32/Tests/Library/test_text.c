@@ -40,6 +40,8 @@
  *  38. a graphic in the text: its character and run, the line's height
  *      and baseline, drawn between the characters, deleted.
  *  39-42. a graphic inserted undone and redone, its deletion undone.
+ *  43. a graphic with a VM chain copied into a transfer format and
+ *      pasted into another object.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -86,6 +88,7 @@ typedef struct {
     word	TOS_undo[8];
     word	TOS_keep[8];
     word	TOS_graphic[8];
+    word	TOS_xfer[2];
 } TOState;
 
 static int fails;
@@ -144,7 +147,7 @@ int main(int argc, char **argv)
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
-	"a12b-cE -.F14y#", "a12b-cE -.F14y#"
+	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#"
     };
     GeodeHandle app, mdrv;
     GeodeLoadError e;
@@ -202,7 +205,7 @@ int main(int argc, char **argv)
     WAIT_FOR(st->TOS_attached);
     CHECK(st->TOS_attached == 1 && st->TOS_process == app);
 
-    for (i = 1; i <= 42; i++) {
+    for (i = 1; i <= 43; i++) {
 	step((word) i);
 	if (strcmp(st->TOS_text, text[i - 1]))
 	    printf("step %d: \"%s\"\n", i, st->TOS_text);
@@ -251,6 +254,8 @@ int main(int argc, char **argv)
 	   st->TOS_graphic[0], st->TOS_graphic[1], st->TOS_graphic[2],
 	   st->TOS_graphic[3], st->TOS_graphic[4], st->TOS_graphic[5],
 	   st->TOS_graphic[6], st->TOS_graphic[7]);
+    printf("graphic transfer: pasted %u, height %u\n", st->TOS_xfer[0],
+	   st->TOS_xfer[1]);
     printf("tab: leader %x, line %x\n", st->TOS_tab[0], st->TOS_tab[1]);
     printf("notify: generated %u, types %x, send %x\n", st->TOS_generated, st->TOS_types, st->TOS_send);
     printf("geode checks: %u, failed %u (first at textobj.goc line %u)\n",

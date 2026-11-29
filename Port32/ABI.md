@@ -8048,15 +8048,29 @@ the test as the hardware would; the master volume.
   run; the runs of graphics a replacement deletes are kept by the undo
   chain with references to their elements (DoUpdateRunUndo), and put
   back without coalescing.
-- **Not yet:** graphics in the transfer format, number graphics
-  (tgNumber), tgOptimize, the recalculation of variable graphics for
-  printing.
+- **Transfer format:** the graphic runs in the range are copied (one
+  per C_GRAPHIC, none split or coalesced); a graphic's VM chain is
+  copied into the other side's file, a graphic in a chunk goes without
+  its data (as the asm). The chains of the format's graphics are
+  branches of its VM tree after the header's own, in the order of the
+  elements: the asm appended each as it was copied, the port after the
+  runs (the same order); a paste gives them back to the elements
+  (TT_RelocateGraphics) after the tree was copied.
+- **The compare callback's data** (ElementArrayAddElementSized) is a
+  dword, too small for a pointer on a 64-bit host: the files and the
+  array the graphics are compared with are a static.
+- **Not yet:** number graphics (tgNumber), tgOptimize, the
+  recalculation of variable graphics for printing, pasting a gstring
+  (CIF_GRAPHICS_STRING) into an object with graphics.
 - **Test:** `library.text` step 38: a gstring in a chunk inserted
   between two characters: its character and run, the line 22 high
   with its baseline at the graphic's height (20), the graphic drawn
   after the first character, six pixels wide; deleted with its text,
   its run gone, the line as before. Steps 39 to 42: a graphic inserted
   undone (its character and run gone) and redone, its deletion undone.
+  Step 43: a graphic with a VM chain copied into a transfer format (its
+  chain a branch of the format's tree) and pasted into another object
+  (a copy of the chain there).
 
 ## 14. Open
 

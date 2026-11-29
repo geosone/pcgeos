@@ -58,6 +58,7 @@ typedef struct {
     word	TOS_undo[8];		/* of step 27 */
     word	TOS_keep[8];		/* of step 37 */
     word	TOS_graphic[8];		/* of step 38 */
+    word	TOS_xfer[2];		/* of step 43 */
 } TOState;
 
 TOState toState;
@@ -736,6 +737,82 @@ static void GraphicUndoStep(word step)
 	ClipboardCloseClipboardFile();
 	break;
     }
+}
+
+/*
+ * GraphicTransferStep (step 43): a graphic with a VM chain (objects in a
+ * VM file) copied with its text into a transfer format, its chain a
+ * branch of the format's tree; pasted into another object: the graphic
+ * there with a copy of its chain
+ */
+static void GraphicTransferStep(void)
+{
+    VMFileHandle f = VMOpen("TOGRXFER.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    optr a = ObjInstantiate(OptrToHandle(@TOText),
+			    (ClassStruct *) &VisTextClass);
+    optr b = ObjInstantiate(OptrToHandle(@TOText),
+			    (ClassStruct *) &VisTextClass);
+    TextTransferBlockHeader *t;
+    VisTextGraphic g, ga, gb;
+    VMBlockHandle blk, hdr;
+    GStateHandle gs;
+    MemHandle mh;
+    VMChain branch = 0;
+    word base;
+
+    TOCHECK(f != 0);
+    @call a::MSG_VIS_TEXT_SET_VM_FILE(f);
+    @call a::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_GRAPHICS, 0);
+    @call a::MSG_VIS_TEXT_REPLACE_ALL_PTR("ab", 0);
+    gs = GrCreateGString(f, GST_VMEM, &blk);
+    GrFillRect(gs, 0, 0, 6, 20);
+    (void) GrEndGString(gs);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    memset(&g, 0, sizeof(g));
+    g.VTG_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(blk);
+    g.VTG_size.XYS_width = 6;
+    g.VTG_size.XYS_height = 20;
+    g.VTG_type = VTGT_GSTRING;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e11.WWF_int = 1;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e22.WWF_int = 1;
+    @call a::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(g, f, 0, 1, 1);
+    memset(&ga, 0, sizeof(ga));
+    @call a::MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION(&ga, 1);
+    /* (the object has a copy of the chain) */
+    TOCHECK((ga.VTG_vmChain >> 16) && ga.VTG_vmChain != g.VTG_vmChain &&
+	    VMCompareVMChains(f, ga.VTG_vmChain, f, g.VTG_vmChain));
+    VMFreeVMChain(f, g.VTG_vmChain);
+
+    hdr = @call a::MSG_VIS_TEXT_CREATE_TRANSFER_FORMAT(0, f, 0, 3, 0);
+    TOCHECK(hdr != 0);
+    t = VMLock(f, hdr, &mh);
+    base = (sizeof(TextTransferBlockHeader) -
+	    offsetof(TextTransferBlockHeader, TTBH_text)) / sizeof(VMChain);
+    TOCHECK(t->TTBH_graphicRuns && t->TTBH_graphicElements &&
+	    t->TTBH_meta.VMCT_count == base + 1);
+    if (t->TTBH_meta.VMCT_count == base + 1)
+	branch = *(VMChain *) (t + 1);
+    VMUnlock(mh);
+    TOCHECK(branch && branch != ga.VTG_vmChain &&
+	    VMCompareVMChains(f, branch, f, ga.VTG_vmChain));
+
+    @call b::MSG_VIS_TEXT_SET_VM_FILE(f);
+    @call b::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_GRAPHICS, 0);
+    @call b::MSG_VIS_TEXT_REPLACE_ALL_PTR("xy", 0);
+    @call b::MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT(hdr, f, 0, 1, 1);
+    toState.TOS_xfer[0] = Is(b, "xa\032by");
+    TOCHECK(toState.TOS_xfer[0] && GraphicRuns(b) == 2);
+    memset(&gb, 0, sizeof(gb));
+    @call b::MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION(&gb, 2);
+    toState.TOS_xfer[1] = gb.VTG_size.XYS_height;
+    TOCHECK(gb.VTG_size.XYS_width == 6 && gb.VTG_size.XYS_height == 20 &&
+	    (gb.VTG_vmChain >> 16) && gb.VTG_vmChain != branch &&
+	    VMCompareVMChains(f, gb.VTG_vmChain, f, ga.VTG_vmChain));
+    /* the format freed with its graphic */
+    VMFreeVMChain(f, VMCHAIN_MAKE_FROM_VM_BLOCK(hdr));
+    @call a::MSG_META_OBJ_FREE();
+    @call b::MSG_META_OBJ_FREE();
+    VMClose(f, FALSE);
 }
 
 static void KeepStep(void)
@@ -2451,6 +2528,9 @@ static void KeepStep(void)
 	break;
     case 39: case 40: case 41: case 42:
 	GraphicUndoStep(step);
+	break;
+    case 43:
+	GraphicTransferStep();
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);
