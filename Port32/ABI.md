@@ -8133,13 +8133,33 @@ the text is, tokens of the object's name array.
   TextFinishWithClipboardObject hands a large object's type runs and
   names on.
 
-Not yet: the dialog of a context already set
-(VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET only refuses), redirecting
-hyperlinks (VTCF_REDIRECT_HYPERLINKS, REDIRECT_HYPERLINKS: its C
-prototype lacks the old and new fields), defining, deleting, renaming
-names and the name lists (UPDATE_NAME_LIST, the monikers).
+- Names managed (taType.asm's second half): DEFINE_NAME and
+  RENAME_NAME take the name from another text object (VTNCP_object)
+  and refuse an empty, blank or defined one with an error box
+  (TextTypeStrings, in `taType.goc`); DELETE_NAME clears the
+  hyperlinks to the name and its uses as a context, a file takes its
+  contexts along; the changes of the types, the removals and the
+  unsuspend are queued (as the asm, for the help controller's lists).
+  Each change sends a VisTextNotifyNameChange (VTNF_NAME, the
+  notification count `nameCount` shared with `taNotify.goc`).
+  UPDATE_NAME_LIST initializes a dynamic list with the count,
+  GET_NAME_LIST_MONIKER(_FRAME) gives an item its name (a light green
+  or italic XOR gstring for a context not yet set, a disabled one for a
+  set context, as the flags ask), GET_NAME_LIST_NAME_TYPE sets an item
+  group to the context type. SET_CONTEXT_GIVEN_NAME_TEXT defines the
+  name if new. SET_CONTEXT puts up the error box of a context already
+  set and redirects hyperlinks with VTCF_REDIRECT_HYPERLINKS.
+- MSG_VIS_TEXT_REDIRECT_HYPERLINKS: under GEOS_PORT32 its C prototype
+  has the old and new file and context of
+  VisTextRedirectHyperlinksParams (`vTextC.goh`; it lacked them).
+- Port32: clearing a context by list index (GIGS_NONE) ignores undo
+  like any other SET_CONTEXT; the asm accepted undo actions there
+  without ignoring them first.
 
-Tested: ctest `library.text` steps 46 and 47.
+Not tested: MSG_VIS_TEXT_GET_NAME_LIST_MONIKER (it needs a list with a
+specific UI) and the error boxes.
+
+Tested: ctest `library.text` steps 46 to 49.
 
 ## 14. Open
 

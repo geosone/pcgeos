@@ -16,17 +16,29 @@
  * The name lists of the UI count the names of a type: the files with
  * the current file first (index 0), the contexts of one file.
  *
- * Port32 (Port32/ABI.md section 13ag), not yet: the error dialog of a
- * context set twice (VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET only refuses),
- * redirecting hyperlinks (VTCF_REDIRECT_HYPERLINKS,
- * MSG_VIS_TEXT_REDIRECT_HYPERLINKS), defining, deleting and renaming
- * names and the name lists (VisTextDefineName, _DeleteName,
- * _RenameName, _UpdateNameList, the monikers), the types of a transfer.
+ * Names are defined, deleted and renamed from the text of another
+ * object (the help controllers); the name lists get their counts and
+ * monikers from here; every change is a VisTextNotifyNameChange.
+ *
+ * Port32 (Port32/ABI.md section 13ag): MSG_VIS_TEXT_REDIRECT_HYPERLINKS
+ * has the old and new file and context in its C prototype.
  */
 @include "textInt.goh"
 #include <chunkarr.h>
 
 @extern chunk FormattingString;
+
+/* the strings of the names (uiHelpSet.ui TextTypeStrings) */
+@start TextTypeStrings, data;
+@chunk char currentFileString[] = "\245 current file \245";
+@chunk char nameDefinedString[] = "The name \"\001\" is already defined.";
+@chunk char noNameString[] = "No name has been specified.";
+@chunk char illegalNameString[] =
+    "Name may not consist solely of white space and punctuation.";
+@chunk char contextAlreadySetString[] =
+    "The name \"\001\" already refers to part of the text. To use it "
+    "here, first remove the existing use.";
+@end TextTypeStrings;
 
 /* ---------------------------------------------------------------------
  * Name list indices and tokens
@@ -138,7 +150,7 @@ static void SetContextCallback(optr o, void *element, void *data)
  * character attribute is the selection)
  */
 static void TypeChangeCommon(optr o, dword start, dword end,
-			     TA_ModifyCallback *cb, TypeChange *data)
+			     TA_ModifyCallback *cb, void *data)
 {
     VisTextRange r;
 
@@ -392,30 +404,80 @@ static Boolean FindTypeForContext(optr o, word context, word *type)
     return *type != CA_NULL_ELEMENT;
 }
 
+/* DoNameErrorDialog: one of the TextTypeStrings with the name */
+static void DoNameErrorDialog(char *name, optr string, char *help)
+{
+    MemLock(OptrToHandle(string));
+    (void) UserStandardDialog(help, NULL, NULL, name, LMemDeref(string),
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+}
+
+/* DoContextAlreadySetDialog: the context's name in the error box */
+static void DoContextAlreadySetDialog(optr o, word context)
+{
+    byte buf[sizeof(VisTextNameArrayElement) + NAME_ARRAY_MAX_NAME_SIZE];
+    word size = @call o::MSG_VIS_TEXT_FIND_NAME_BY_TOKEN(context,
+					(NameArrayMaxElement *) buf);
+
+    if (size >= sizeof(buf))
+	size = sizeof(buf) - 1;
+    buf[size] = 0;
+    DoNameErrorDialog((char *) buf + sizeof(VisTextNameArrayElement),
+		      @contextAlreadySetString, NULL);
+}
+
+/*
+ * RedirectHyperlinksWhileSettingContext: the hyperlinks (in all the
+ * text) to the context set on the range now made to point to the new
+ * one
+ */
+static void RedirectWhileSettingContext(optr o, dword start, dword end,
+					word context)
+{
+    VisTextType t;
+    VisTextTypeDiffs d;
+
+    (void) @call o::MSG_VIS_TEXT_GET_TYPE(0, &d, &t, end, start);
+    if (t.VTT_context != VIS_TEXT_NIL_CONTEXT_TOKEN)
+	@call o::MSG_VIS_TEXT_REDIRECT_HYPERLINKS(VTCF_TOKEN, context,
+			VIS_TEXT_CURRENT_FILE_TOKEN, t.VTT_context,
+			VIS_TEXT_CURRENT_FILE_TOKEN, TEXT_ADDRESS_PAST_END, 0);
+}
+
 /*
  * VisTextSetContext: the context of the range set (a token with
  * VTCF_TOKEN, else the index of the current file's contexts; GIGS_NONE
  * clears it), ignoring undo (the old type must go when its references
- * do); with VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET not if text has it
- * already
+ * do; the current chain is flushed); with
+ * VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET not if text has it already (an
+ * error box), with VTCF_REDIRECT_HYPERLINKS the hyperlinks to the
+ * range's old context then point to the new one.  Port32: clearing by
+ * index ignores undo too (the asm accepted undo without ignoring it).
  */
 @extern method VisTextClass, MSG_VIS_TEXT_SET_CONTEXT
 {
     TypeChange c;
     word type;
+    Boolean clearing = !(flags & VTCF_TOKEN) && context == GIGS_NONE;
 
     (void) pself;
     c.TC_context = context;
     c.TC_file = 0;
-    if (!(flags & VTCF_TOKEN) && context != GIGS_NONE)
-	FileAndContextNamesToTokens(oself, &c.TC_context, &c.TC_file);
-    if (!(flags & VTCF_TOKEN) && context == GIGS_NONE)
+    if (clearing)
 	c.TC_context = VIS_TEXT_NIL_CONTEXT_TOKEN;
-    if ((flags & VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET) &&
-	FindTypeForContext(oself, c.TC_context, &type))
-	/* (Port32: no DoContextAlreadySetDialog yet) */
+    else if (!(flags & VTCF_TOKEN))
+	FileAndContextNamesToTokens(oself, &c.TC_context, &c.TC_file);
+    if (!clearing && (flags & VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET) &&
+	FindTypeForContext(oself, c.TC_context, &type)) {
+	DoContextAlreadySetDialog(oself, c.TC_context);
 	return;
+    }
     TU_IgnoreUndoActions(TRUE);
+    if (!clearing && (flags & VTCF_REDIRECT_HYPERLINKS))
+	RedirectWhileSettingContext(oself, rangeStart, rangeEnd,
+				    c.TC_context);
     TypeChangeCommon(oself, rangeStart, rangeEnd, SetContextCallback, &c);
     TU_AcceptUndoActions();
 }
@@ -514,4 +576,581 @@ void TA_TypeTokensToIndices(optr o, VisTextNotifyTypeChange *n)
 {
     (void) pself;
     TA_TypeTokensToIndices(oself, type);
+}
+
+/* ---------------------------------------------------------------------
+ * Names defined, deleted, renamed; the name lists
+ * ------------------------------------------------------------------- */
+
+
+/*
+ * NameToToken: the token of the name at a list index of the params'
+ * type (a context: of the file at VTND_file's index); FALSE if the
+ * index has none (the list is out of date); *real FALSE for the current
+ * file
+ */
+static Boolean ListIndexToToken(optr a, word index, VisTextNameType type,
+				word fileIndex, word *token, Boolean *real)
+{
+    word f;
+
+    *real = TRUE;
+    if (type == VTNT_FILE) {
+	if (!index) {
+	    *real = FALSE;
+	    *token = VIS_TEXT_CURRENT_FILE_TOKEN;
+	    return TRUE;
+	}
+	return FileNameToToken(a, index, token);
+    }
+    if (!FileNameToToken(a, fileIndex, &f))
+	return FALSE;
+    *token = ElementArrayUsedIndexToToken(a, index,
+					  CountData(VTNT_CONTEXT, f),
+					  CountNamesCallback);
+    return *token != CA_NULL_ELEMENT;
+}
+
+/* TokenToName: the list index of a name token (a context: of the file at
+ * a list index) */
+static word TokenToName(optr o, word token, VisTextNameType type,
+			word fileIndex)
+{
+    MemHandle mh;
+    optr a = TA_LockNameArray(o, &mh);
+    word f = 0, i = token;
+
+    if (type == VTNT_CONTEXT && !FileNameToToken(a, fileIndex, &f))
+	f = CA_NULL_ELEMENT;
+    if (token != CA_NULL_ELEMENT) {
+	i = ElementArrayTokenToUsedIndex(a, token, CountData(type, f),
+					 CountNamesCallback);
+	if (type == VTNT_FILE)
+	    i++;
+    }
+    TA_UnlockNameArray(mh, FALSE);
+    return i;
+}
+
+/*
+ * SendNameNotification: the name lists told the names changed (a new
+ * VisTextNotifyNameChange: the type, index, file index, change), also
+ * when the object is not the target
+ */
+static void SendNameNotification(optr o, word index, VisTextNameType type,
+				 VisTextNameChangeType change, word fileIndex)
+{
+    VisTextGenerateNotifyParams p;
+    MemHandle mh = MemAlloc(sizeof(VisTextNotifyNameChange),
+			    HF_DYNAMIC | HF_SHARABLE,
+			    HAF_ZERO_INIT | HAF_NO_ERR);
+    VisTextNotifyNameChange *n;
+    VisTextInstance *t;
+
+    MemInitRefCount(mh, 1);
+    n = MemLock(mh);
+    n->VTNNC_type = type;
+    n->VTNNC_changeType = change;
+    n->VTNNC_index = index;
+    n->VTNNC_fileIndex = fileIndex;
+    n->VTNNC_count = ++nameCount;
+    MemUnlock(mh);
+    memset(&p, 0, sizeof(p));
+    p.VTGNP_notificationTypes = VTNF_NAME;
+    /* (the blocks in the order of the flags, the highest bit first) */
+    {
+	word bit = 0;
+	VisTextNotificationFlags f = VTNF_NAME;
+
+	while (!(f & 0x8000)) {
+	    f <<= 1;
+	    bit++;
+	}
+	p.VTGNP_notificationBlocks[bit] = mh;
+    }
+    t = VT(o);
+    if (t->VTI_intFlags & VTIF_SUSPENDED) {
+	VisTextSuspendData *s = ObjVarFindData(o, ATTR_VIS_TEXT_SUSPEND_DATA);
+
+	if (s)
+	    s->VTSD_notifications |= VTNF_NAME;
+    }
+    p.VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS |
+			VTNSF_STRUCTURE_INITIALIZED | VTNSF_SEND_ONLY;
+    @call o::MSG_VIS_TEXT_GENERATE_NOTIFY(&p);
+}
+
+/* GetNameFromObject: the text of the object in a locked block (*mh),
+ * its length */
+static char *GetNameFromObject(optr obj, MemHandle *mh, word *len)
+{
+    char *s;
+
+    *mh = @call obj::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    s = MemLock(*mh);
+    *len = LocalStringLength(s);
+    return s;
+}
+
+/* NameStringToToken: the token of a name (CA_NULL_ELEMENT if none) */
+static word NameStringToToken(optr o, char *name, word len)
+{
+    return @call o::MSG_VIS_TEXT_FIND_NAME(NULL, len, name);
+}
+
+/*
+ * GetNameCheckUnique: the name in the params' object if it is a name
+ * not yet defined (*mh its block, to free), else NULL after an error
+ * box (no name, only white space and punctuation, defined)
+ */
+static char *GetNameCheckUnique(optr o, VisTextNameCommonParams *p,
+				MemHandle *mh, word *len)
+{
+    static char illegalNameContext[] = "dbBadName";
+    char *name = GetNameFromObject(p->VTNCP_object, mh, len);
+    optr err;
+
+    if (!*len)
+	err = @noNameString;
+    else if (!LocalCmpStringsNoSpace("", name, *len))
+	err = @illegalNameString;
+    else if (NameStringToToken(o, name, *len) != CA_NULL_ELEMENT)
+	err = @nameDefinedString;
+    else
+	return name;
+    DoNameErrorDialog(name, err, illegalNameContext);
+    MemFree(*mh);
+    return NULL;
+}
+
+/*
+ * VisTextDefineName: the name in the params' object defined (a file, or
+ * a context of the file at VTND_file's list index), the lists told
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_DEFINE_NAME
+{
+    MemHandle mh, amh;
+    VisTextNameData d;
+    optr a;
+    word len, token, f = VIS_TEXT_CURRENT_FILE_TOKEN;
+    char *name = GetNameCheckUnique(oself, data, &mh, &len);
+
+    (void) pself;
+    if (!name)
+	return;
+    a = TA_LockNameArray(oself, &amh);
+    if (data->VTNCP_data.VTND_type == VTNT_CONTEXT &&
+	!FileNameToToken(a, data->VTNCP_data.VTND_file, &f))
+	EC_ERROR(-1);		/* VIS_TEXT_NAME_NOT_FOUND_FOR_INDEX */
+    TA_UnlockNameArray(amh, FALSE);
+    d = data->VTNCP_data;
+    d.VTND_file = f;
+    d.VTND_helpText = 0;
+    token = (word) @call oself::MSG_VIS_TEXT_ADD_NAME(d, 0, len, name);
+    MemFree(mh);
+    SendNameNotification(oself,
+			 TokenToName(oself, token, data->VTNCP_data.VTND_type,
+				     data->VTNCP_data.VTND_file),
+			 data->VTNCP_data.VTND_type, VTNCT_ADD,
+			 data->VTNCP_data.VTND_file);
+    TextMarkUserModified(oself);
+}
+
+/* ContextHyperlinkTypeDeleter: the hyperlinks to a context of a file
+ * (all to the file: wholeFile) and the context itself (of the current
+ * file) cleared, queued run by run */
+static void ContextHyperlinkTypeDeleter(optr o, word context, word file,
+					Boolean wholeFile)
+{
+    VisTextType t;
+    word i;
+    dword p, next;
+
+    for (i = 0; ; i++) {
+	p = TA_RunPosition(o, TRK_TYPE, i);
+	if (TA_RunAtEnd(p))
+	    break;
+	next = TA_RunPosition(o, TRK_TYPE, i + 1);
+	if (TA_RunAtEnd(next))
+	    next = TEXT_ADDRESS_PAST_END;
+	TA_GetElement(o, TRK_TYPE, TA_RunToken(o, TRK_TYPE, i), &t);
+	if (t.VTT_hyperlinkFile == file &&
+	    (wholeFile || t.VTT_hyperlinkName == context))
+	    @send, forceQueue o::MSG_VIS_TEXT_SET_HYPERLINK(
+			VTCF_TOKEN | VTCF_SHOWING_HYPERLINKS,
+			VIS_TEXT_CURRENT_FILE_TOKEN, VIS_TEXT_NIL_CONTEXT_TOKEN,
+			next, p);
+	else if (t.VTT_context == context &&
+		 file == (word) VIS_TEXT_CURRENT_FILE_TOKEN)
+	    @send, forceQueue o::MSG_VIS_TEXT_SET_CONTEXT(VTCF_TOKEN,
+			VIS_TEXT_NIL_CONTEXT_TOKEN, next, p);
+    }
+}
+
+/* the file whose contexts AssociatedContextDeleteCallback removes */
+static word deletedFile;
+static optr deletingObject;
+
+static Boolean _pascal AssociatedContextDeleteCallback(void *element,
+						       void *data)
+{
+    VisTextNameArrayElement *e = element;
+
+    (void) data;
+    if (e->VTNAE_meta.NAE_meta.REH_refCount.WAAH_high != EA_FREE_ELEMENT &&
+	e->VTNAE_data.VTND_file == deletedFile &&
+	e->VTNAE_data.VTND_type == VTNT_CONTEXT) {
+	MemHandle mh;
+	optr a = TA_LockNameArray(deletingObject, &mh);
+
+	@send, forceQueue deletingObject::MSG_VIS_TEXT_REMOVE_NAME(
+			ChunkArrayPtrToElement(a, element));
+	TA_UnlockNameArray(mh, FALSE);
+    }
+    return FALSE;
+}
+
+/*
+ * VisTextDeleteName: the name at the list index deleted (a file with its
+ * contexts), the hyperlinks to it and its uses as a context cleared;
+ * the lists told.  The removals and the unsuspend are queued after the
+ * changes of the types.
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_DELETE_NAME
+{
+    MemHandle mh;
+    optr a;
+    word token, file;
+    Boolean real, found;
+    VisTextNameType type = data->VTNCP_data.VTND_type;
+
+    (void) pself;
+    TextSuspend(oself);
+    a = TA_LockNameArray(oself, &mh);
+    found = ListIndexToToken(a, data->VTNCP_index, type,
+			     data->VTNCP_data.VTND_file, &token, &real);
+    if (found) {
+	EC_ERROR_IF(!real, -1);	/* VIS_TEXT_NAME_CANT_MODIFY_CURRENT_FILE */
+	file = token;
+	if (type == VTNT_CONTEXT &&
+	    !FileNameToToken(a, data->VTNCP_data.VTND_file, &file))
+	    found = FALSE;
+    }
+    TA_UnlockNameArray(mh, FALSE);
+    if (found && real) {
+	if (type == VTNT_CONTEXT)
+	    ContextHyperlinkTypeDeleter(oself, token, file, FALSE);
+	else {
+	    ContextHyperlinkTypeDeleter(oself, token, token, TRUE);
+	    deletedFile = token;
+	    deletingObject = oself;
+	    a = TA_LockNameArray(oself, &mh);
+	    ChunkArrayEnum(a, NULL, AssociatedContextDeleteCallback);
+	    TA_UnlockNameArray(mh, FALSE);
+	}
+	@send, forceQueue oself::MSG_VIS_TEXT_REMOVE_NAME(token);
+	SendNameNotification(oself, GIGS_NONE, type, VTNCT_REMOVE,
+			     data->VTNCP_data.VTND_file);
+	TextMarkUserModified(oself);
+    }
+    @send, forceQueue oself::MSG_META_UNSUSPEND();
+}
+
+/* VisTextRenameName: the name at the list index given the params'
+ * object's text (if not defined), the lists told */
+@extern method VisTextClass, MSG_VIS_TEXT_RENAME_NAME
+{
+    MemHandle mh, amh;
+    optr a;
+    word len, token;
+    Boolean real;
+    char *name = GetNameCheckUnique(oself, data, &mh, &len);
+
+    (void) pself;
+    if (!name)
+	return;
+    a = TA_LockNameArray(oself, &amh);
+    if (ListIndexToToken(a, data->VTNCP_index, data->VTNCP_data.VTND_type,
+			 data->VTNCP_data.VTND_file, &token, &real) && real)
+	NameArrayChangeName(a, token, name, len);
+    else
+	EC_ERROR(-1);		/* VIS_TEXT_NAME_CANT_MODIFY_CURRENT_FILE */
+    TA_UnlockNameArray(amh, TRUE);
+    MemFree(mh);
+    SendNameNotification(oself, data->VTNCP_index,
+			 data->VTNCP_data.VTND_type, VTNCT_RENAME,
+			 data->VTNCP_data.VTND_file);
+    TextMarkUserModified(oself);
+}
+
+/*
+ * VisTextUpdateNameList: the params' list told how many names of the
+ * type it shows (the files with the current file; the contexts of the
+ * file at VTND_file's index); nothing if that file is gone
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_UPDATE_NAME_LIST
+{
+    MemHandle mh;
+    optr a = TA_LockNameArray(oself, &mh);
+    word f = 0, n;
+    VisTextNameType type = data->VTNCP_data.VTND_type;
+
+    (void) pself;
+    if (type == VTNT_CONTEXT &&
+	!FileNameToToken(a, data->VTNCP_data.VTND_file, &f)) {
+	TA_UnlockNameArray(mh, FALSE);
+	return;
+    }
+    n = ElementArrayGetUsedCount(a, CountData(type, f), CountNamesCallback);
+    if (type == VTNT_FILE)
+	n++;
+    TA_UnlockNameArray(mh, FALSE);
+    @call data->VTNCP_object::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n);
+}
+
+/*
+ * LockNameArrayString: the name at the list index (null-terminated in
+ * buf; the current file's string), its token; FALSE if the index has
+ * none
+ */
+static Boolean NameListString(optr o, VisTextNameCommonParams *p, char *buf,
+			      word *token, Boolean *real)
+{
+    MemHandle mh;
+    optr a = TA_LockNameArray(o, &mh);
+    word size;
+    Boolean found = ListIndexToToken(a, p->VTNCP_index,
+				     p->VTNCP_data.VTND_type,
+				     p->VTNCP_data.VTND_file, token, real);
+
+    if (found && *real) {
+	VisTextNameArrayElement *e = ChunkArrayElementToPtr(a, *token, &size);
+
+	size -= sizeof(VisTextNameArrayElement);
+	if (size >= NAME_ARRAY_MAX_NAME_SIZE)
+	    size = NAME_ARRAY_MAX_NAME_SIZE - 1;
+	memcpy(buf, e + 1, size);
+	buf[size] = 0;
+    } else if (found) {
+	MemLock(OptrToHandle(@currentFileString));
+	memcpy(buf, LMemDeref(@currentFileString),
+	       LocalStringLength(LMemDeref(@currentFileString)) + 1);
+	MemUnlock(OptrToHandle(@currentFileString));
+    }
+    TA_UnlockNameArray(mh, FALSE);
+    return found;
+}
+
+/* VisTextGetNameListMoniker: the list's item at the index given the
+ * name as its text */
+@extern method VisTextClass, MSG_VIS_TEXT_GET_NAME_LIST_MONIKER
+{
+    char buf[NAME_ARRAY_MAX_NAME_SIZE];
+    word token;
+    Boolean real;
+
+    (void) pself;
+    if (NameListString(oself, data, buf, &token, &real))
+	@call data->VTNCP_object::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(
+			data->VTNCP_index, buf);
+}
+
+/*
+ * DrawMonikerTextToGString: the name drawn light green (a display with
+ * four or more bits of color), else XOR in italics
+ */
+static void DrawMonikerText(optr o, GStateHandle gs, const char *s)
+{
+    DisplayScheme ds;
+    memset(&ds, 0, sizeof(ds));
+    /* GenCallApplication */
+    if (GeodeGetAppObject(0))
+	@call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    (void) o;
+    if ((ds.DS_displayType & DT_DISP_CLASS) >= (DC_COLOR_4 <<
+						DT_DISP_CLASS_OFFSET))
+	GrSetTextColor(gs, CF_INDEX, C_LIGHT_GREEN, 0, 0);
+    else {
+	GrSetMixMode(gs, MM_XOR);
+	GrSetFont(gs, FID_DTC_URW_ROMAN, MakeWWFixed(12));
+	GrSetTextStyle(gs, TS_ITALIC, 0);
+    }
+    GrDrawText(gs, 0, 0, s, 0);
+}
+
+/*
+ * VisTextGetNameListMonikerFrame: the list's item at the index given the
+ * name with the params' message (a ReplaceItemMonikerFrame): a text
+ * moniker, or with VTNCF_COLOR_MONIKERS_FOR_UNSET_CONTEXTS a gstring for
+ * a context of the current file not set on any text; with
+ * VTNCF_DISABLE_MONIKERS_FOR_SET_CONTEXTS one set is disabled
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_GET_NAME_LIST_MONIKER_FRAME
+{
+    char buf[NAME_ARRAY_MAX_NAME_SIZE];
+    word token, type, w = 0, h = 0;
+    Boolean real, gstring = FALSE, enabled = TRUE;
+    MemHandle mh = 0;
+    ChunkHandle ch = 0;
+    Message m = data->VTNCP_message;
+
+    (void) pself;
+    if (!NameListString(oself, data, buf, &token, &real))
+	return;
+    /* ChooseMonikerType */
+    if ((data->VTNCP_flags & (VTNCF_COLOR_MONIKERS_FOR_UNSET_CONTEXTS |
+			      VTNCF_DISABLE_MONIKERS_FOR_SET_CONTEXTS)) &&
+	data->VTNCP_data.VTND_type == VTNT_CONTEXT) {
+	Boolean set = !data->VTNCP_data.VTND_file &&
+		      FindTypeForContext(oself, token, &type);
+
+	if ((data->VTNCP_flags & VTNCF_COLOR_MONIKERS_FOR_UNSET_CONTEXTS) &&
+	    (data->VTNCP_data.VTND_file || !set))
+	    gstring = TRUE;
+	else if (set && (data->VTNCP_flags &
+			 VTNCF_DISABLE_MONIKERS_FOR_SET_CONTEXTS))
+	    enabled = FALSE;
+    }
+    if (gstring) {
+	/* SetUpMonikerData */
+	GStateHandle gs;
+
+	mh = MemAllocLMem(LMEM_TYPE_GENERAL, sizeof(LMemBlockHeader));
+	gs = GrCreateGString(mh, GST_CHUNK, (word *) &ch);
+	DrawMonikerText(oself, gs, buf);
+	w = GrTextWidth(gs, buf, NAME_ARRAY_MAX_NAME_SIZE);
+	h = (word) GrFontMetrics(gs, GFMI_HEIGHT_ROUNDED);
+	(void) GrEndGString(gs);
+	GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    }
+    /* SendMoniker */
+    @call data->VTNCP_object::{MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER}(m)(
+		data->VTNCP_index, enabled ? 0 : RIMF_NOT_ENABLED, h, w, 0,
+		gstring ? VMDT_GSTRING : VMDT_TEXT,
+		gstring ? VMST_OPTR : VMST_FPTR,
+		gstring ? ConstructOptr(mh, ch) : (optr) (uintptr_t) buf);
+    if (mh)
+	MemFree(mh);
+}
+
+/* VisTextGetNameListNameType: the params' item group set to the context
+ * type of the name at the list index (VTCT_TEXT for a file) */
+@extern method VisTextClass, MSG_VIS_TEXT_GET_NAME_LIST_NAME_TYPE
+{
+    MemHandle mh;
+    optr a = TA_LockNameArray(oself, &mh);
+    word token, ct = VTCT_TEXT;
+    Boolean real;
+
+    (void) pself;
+    if (!ListIndexToToken(a, data->VTNCP_index, data->VTNCP_data.VTND_type,
+			  data->VTNCP_data.VTND_file, &token, &real))
+	EC_ERROR(-1);		/* VIS_TEXT_NAME_NOT_FOUND_FOR_INDEX */
+    else if (real)
+	ct = ((VisTextNameArrayElement *)
+	      ChunkArrayElementToPtr(a, token, NULL))->VTNAE_data.
+	      VTND_contextType;
+    TA_UnlockNameArray(mh, FALSE);
+    @call data->VTNCP_object::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(ct,
+								      FALSE);
+}
+
+/*
+ * VisTextSetContextGivenNameText: the context named by the object's
+ * text set on the range (defined first if new; a name that is not a
+ * context of the current file gets DEFINE_NAME's error box)
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_SET_CONTEXT_GIVEN_NAME_TEXT
+{
+    MemHandle mh, amh;
+    word len, token;
+    char *name = GetNameFromObject(object, &mh, &len);
+    Boolean define = FALSE;
+
+    (void) pself;
+    (void) context;
+    token = NameStringToToken(oself, name, len);
+    if (token == CA_NULL_ELEMENT)
+	define = TRUE;
+    else {
+	optr a = TA_LockNameArray(oself, &amh);
+	VisTextNameArrayElement *e = ChunkArrayElementToPtr(a, token, NULL);
+	Boolean ok = e->VTNAE_data.VTND_type == VTNT_CONTEXT &&
+		     e->VTNAE_data.VTND_file ==
+		     (word) VIS_TEXT_CURRENT_FILE_TOKEN;
+
+	TA_UnlockNameArray(amh, FALSE);
+	if (!ok) {
+	    /* (DEFINE_NAME puts up the error box) */
+	    VisTextNameCommonParams p;
+
+	    memset(&p, 0, sizeof(p));
+	    p.VTNCP_data.VTND_type = VTNT_CONTEXT;
+	    p.VTNCP_data.VTND_contextType = VTCT_TEXT;
+	    p.VTNCP_object = object;
+	    @call oself::MSG_VIS_TEXT_DEFINE_NAME(&p);
+	    MemFree(mh);
+	    return;
+	}
+    }
+    if (define) {
+	VisTextNameCommonParams p;
+
+	memset(&p, 0, sizeof(p));
+	p.VTNCP_data.VTND_type = VTNT_CONTEXT;
+	p.VTNCP_data.VTND_contextType = VTCT_TEXT;
+	p.VTNCP_object = object;
+	@call oself::MSG_VIS_TEXT_DEFINE_NAME(&p);
+	token = NameStringToToken(oself, name, len);
+    }
+    MemFree(mh);
+    if (token != CA_NULL_ELEMENT)
+	@call oself::MSG_VIS_TEXT_SET_CONTEXT(flags | VTCF_TOKEN, token,
+					       rangeEnd, rangeStart);
+}
+
+/* RedirectHyperlinksCallback */
+typedef struct {
+    word	RH_oldFile, RH_oldContext, RH_newFile, RH_newContext;
+} Redirect;
+
+static void RedirectHyperlinksCallback(optr o, void *element, void *data)
+{
+    VisTextType *t = element;
+    Redirect *r = data;
+
+    (void) o;
+    if (t->VTT_hyperlinkFile == r->RH_oldFile &&
+	t->VTT_hyperlinkName == r->RH_oldContext) {
+	t->VTT_hyperlinkFile = r->RH_newFile;
+	t->VTT_hyperlinkName = r->RH_newContext;
+    }
+}
+
+/*
+ * VisTextRedirectHyperlinks: the hyperlinks of the range to the old file
+ * and context made to point to the new (tokens with VTCF_TOKEN, else
+ * list indices; a new file GIGS_NONE clears them)
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_REDIRECT_HYPERLINKS
+{
+    Redirect r;
+
+    (void) pself;
+    if (oldFile == newFile && oldContext == newContext)
+	return;
+    r.RH_oldFile = oldFile;
+    r.RH_oldContext = oldContext;
+    r.RH_newFile = newFile;
+    r.RH_newContext = newContext;
+    if (!(flags & VTCF_TOKEN)) {
+	FileAndContextNamesToTokens(oself, &r.RH_oldContext, &r.RH_oldFile);
+	if (newFile == GIGS_NONE)
+	    r.RH_newFile = r.RH_newContext = VIS_TEXT_NIL_CONTEXT_TOKEN;
+	else
+	    FileAndContextNamesToTokens(oself, &r.RH_newContext,
+					&r.RH_newFile);
+    }
+    TypeChangeCommon(oself, rangeStart, rangeEnd,
+		     RedirectHyperlinksCallback, &r);
 }

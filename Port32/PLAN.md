@@ -223,7 +223,8 @@ Ordered by dependency, each with host-side tests under `linux`:
   steps 38 to 45. Types (`TextAttr/taType.goc`, `taName.goc`: the
   name array, type runs, hyperlinks and contexts set, got, followed,
   cleared, the type notification, types copied and pasted with their
-  names; ABI.md section 13ag): steps 46 and 47.
+  names, names defined, renamed, deleted, the name lists; ABI.md
+  section 13ag): steps 46 to 49.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

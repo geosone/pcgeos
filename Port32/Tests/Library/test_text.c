@@ -47,6 +47,8 @@
  *  46. types: names, a context and a hyperlink to it set, got,
  *      followed, moved by a replacement, cleared.
  *  47. types copied and pasted with their names.
+ *  48-49. names defined, counted, renamed; a context set by its name's
+ *      text; hyperlinks redirected; names deleted (with their uses).
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -95,6 +97,7 @@ typedef struct {
     word	TOS_graphic[8];
     word	TOS_xfer[6];
     word	TOS_type[8];
+    word	TOS_names[6];
 } TOState;
 
 static int fails;
@@ -155,7 +158,8 @@ int main(int argc, char **argv)
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
 	"a12b-cE -.F14y#",
-	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#"
+	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
+	"a12b-cE -.F14y#", "a12b-cE -.F14y#"
     };
     GeodeHandle app, mdrv;
     GeodeLoadError e;
@@ -213,7 +217,7 @@ int main(int argc, char **argv)
     WAIT_FOR(st->TOS_attached);
     CHECK(st->TOS_attached == 1 && st->TOS_process == app);
 
-    for (i = 1; i <= 47; i++) {
+    for (i = 1; i <= 49; i++) {
 	step((word) i);
 	if (strcmp(st->TOS_text, text[i - 1]))
 	    printf("step %d: \"%s\"\n", i, st->TOS_text);
@@ -272,6 +276,10 @@ int main(int argc, char **argv)
 	   st->TOS_type[5]);
     printf("types pasted: other file's context %u, hyperlink %u\n",
 	   st->TOS_type[6], st->TOS_type[7]);
+    printf("names: files listed %u, context by text %u, redirected %u, "
+	   "deleted %u; moniker type %u, %u wide\n", st->TOS_names[0],
+	   st->TOS_names[1], st->TOS_names[2], st->TOS_names[3],
+	   st->TOS_names[4], st->TOS_names[5]);
     printf("tab: leader %x, line %x\n", st->TOS_tab[0], st->TOS_tab[1]);
     printf("notify: generated %u, types %x, send %x\n", st->TOS_generated, st->TOS_types, st->TOS_send);
     printf("geode checks: %u, failed %u (first at textobj.goc line %u)\n",
