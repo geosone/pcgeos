@@ -2,7 +2,7 @@
 # the text of small objects (TextStorage/), the single character and
 # paragraph attribute (TextAttr/), the lines (TextLine/), the selection
 # with cursor, keys and mouse (TextSelect/), the clipboard (TextTrans/),
-# undo (TextUndo/), the style sheet controller (UI/) so far.
+# undo (TextUndo/), the controllers (UI/), the text ruler (Ruler/) so far.
 # text32.gp has the parameters; the 16-bit build keeps text.gp.
 if(NOT GEOS_BUILD_GEODES)
   return()
@@ -18,6 +18,7 @@ add_subdirectory(TextRegion)
 add_subdirectory(TextSelect)
 add_subdirectory(TextTrans)
 add_subdirectory(TextUndo)
+add_subdirectory(Ruler)
 add_subdirectory(UI)
 geos_get_sources(_text_goc text_goc)
 # The objects of the controllers' UI (UI/uiManager.ui, uic -g): those of
@@ -35,6 +36,7 @@ geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
                    PointSizeControlUI PointSizeControlToolboxUI
                    FontControlUI FontControlToolboxUI
                    BorderControlUI TextCountControlUI TabControlUI
+                   TextRulerControlUI
                    AppTCMonikerResource AppTMMonikerResource
                    AppTCGAMonikerResource ControlStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
@@ -42,7 +44,14 @@ geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
          # (uiBorder.ui gives the sides' boolean group an item group's
          # status message: esp made it BGROUP_UNUSED, never sent)
          OMIT_VARDATA GenBooleanGroup:ATTR_GEN_ITEM_GROUP_STATUS_MSG)
+# The bitmaps and pointer images of the text ruler (Ruler/rulerManager.ui).
+geos_uic(textRulerUI ${CMAKE_CURRENT_SOURCE_DIR}/Ruler/rulerManager.ui
+         PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/Ruler/rulerManagerUI.goh
+         RESOURCES RulerBitmapUI
+         INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/Ruler)
 geos_geode(text GP text32.gp GOC ${_text_goc} ${textUI_UI_GOC}
-           GOC_DEPENDS ${textUI_UI_GOH}
+               ${textRulerUI_UI_GOC}
+           GOC_DEPENDS ${textUI_UI_GOH} ${textRulerUI_UI_GOH}
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
-                    ${textUI_UI_DIR})
+                    ${CMAKE_CURRENT_SOURCE_DIR}/Ruler
+                    ${textUI_UI_DIR} ${textRulerUI_UI_DIR})

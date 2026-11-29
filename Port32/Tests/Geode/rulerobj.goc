@@ -15,13 +15,21 @@
  *      reference point);
  *   7. guides: added, selected, drawn, snapped to, deleted;
  *   8. constraints: to the axes, the diagonals, a vector; a mouse
- *      position ruled.
+ *      position ruled;
+ *   9. the text ruler (Library/Text/Ruler): the margins, tabs and
+ *      default tabs of a paragraph drawn below the ticks, the arrow of
+ *      the selected tab, the pattern of a selection with more rulers;
+ *  10. its mouse: tabs set, moved, cleared, copied, margins moved: the
+ *      classed events to the target text (ROSink notes them);
+ *  11. the rounding to ruler marks by scale and units.
  * The test runs the steps through ROStep on the process thread; the
  * checks made here count in roState.
  */
 @include <stdapp.goh>
 @include <ruler.goh>
+@include <Objects/Text/tCtrlC.goh>
 #include <chunkarr.h>
+#include <string.h>
 
 typedef struct {
     GeodeHandle	ROS_process;
@@ -46,6 +54,72 @@ ROState roState;
 @endc
 @classdecl ROProcessClass, neverSaved;
 
+/* the target text of the text ruler (steps 9-11): the classed events
+ * the ruler sends to its GCN content, delivered here and noted */
+@class ROSinkClass, VisTextClass;
+@endc
+@classdecl ROSinkClass;
+
+static struct {
+    word	RS_count;		/* events */
+    word	RS_whereTo;
+    Message	RS_msg;
+    word	RS_pos, RS_src;
+    Tab		RS_tab;
+    dword	RS_rangeStart;
+} roSink;
+
+@method ROSinkClass, MSG_META_SEND_CLASSED_EVENT
+{
+    roSink.RS_count++;
+    roSink.RS_whereTo = whereTo;
+    MessageSetDestination(event, oself);
+    CMessageDispatchP(event, 0, NULL, 0);
+}
+
+@method ROSinkClass, MSG_VIS_TEXT_SET_TAB
+{
+    roSink.RS_msg = message;
+    roSink.RS_tab = tab;
+    roSink.RS_pos = tab.T_position;
+    roSink.RS_rangeStart = rangeStart;
+    (void) rangeEnd;
+}
+
+@method ROSinkClass, MSG_VIS_TEXT_CLEAR_TAB
+{
+    roSink.RS_msg = message;
+    roSink.RS_pos = position;
+    roSink.RS_rangeStart = rangeStart;
+    (void) rangeEnd;
+}
+
+@method ROSinkClass, MSG_VIS_TEXT_MOVE_TAB
+{
+    roSink.RS_msg = message;
+    roSink.RS_pos = destPosition;
+    roSink.RS_src = sourcePosition;
+    roSink.RS_rangeStart = rangeStart;
+    (void) rangeEnd;
+}
+
+@method ROSinkClass, MSG_VIS_TEXT_SET_SELECTED_TAB
+{
+    roSink.RS_msg = message;
+    roSink.RS_pos = position;
+}
+
+@method ROSinkClass, MSG_VIS_TEXT_SET_LEFT_MARGIN,
+		     MSG_VIS_TEXT_SET_PARA_MARGIN,
+		     MSG_VIS_TEXT_SET_RIGHT_MARGIN,
+		     MSG_VIS_TEXT_SET_LEFT_AND_PARA_MARGIN
+{
+    roSink.RS_msg = message;
+    roSink.RS_pos = position;
+    roSink.RS_rangeStart = rangeStart;
+    (void) rangeEnd;
+}
+
 @start ROObjects;
 @object VisRulerClass ROHoriz = {
     VRI_type = VRT_INCHES;
@@ -53,6 +127,11 @@ ROState roState;
 @object VisRulerClass ROVert = {
     VRI_type = VRT_INCHES;
     VRI_rulerAttrs = VRA_SHOW_GUIDES | VRA_SHOW_GRID | VRA_MASTER;
+}
+@object TextRulerClass ROText = {
+    VRI_type = VRT_INCHES;
+}
+@object ROSinkClass ROSink = {
 }
 @end ROObjects;
 
@@ -124,6 +203,65 @@ static void InchTicks(GStateHandle g, Boolean horiz, sword at)
 	/* nothing between the ticks below the numbers */
 	ROCHECK(Px(g, horiz, (sword) (at + 9 * i + 4), VIS_RULER_HEIGHT - 1)
 		== WHITE);
+    }
+}
+
+/* TRNotify: the paragraph attributes of a 6" region to the text ruler
+ * (as the text sends them), right margin 1", tabs at 2" (left,
+ * selected) and 3" (center), default tabs every 1/2" */
+static void TRNotify(optr t, word left, word para, word diffs)
+{
+    MemHandle b = MemAlloc(sizeof(VisTextNotifyParaAttrChange), HF_DYNAMIC,
+			   HAF_ZERO_INIT);
+    VisTextNotifyParaAttrChange *n;
+    VisTextParaAttr *pa;
+
+    /* (MetaClass takes the reference back) */
+    MemInitRefCount(b, 1);
+    n = MemLock(b);
+    pa = &n->VTNPAC_paraAttr.VTMPA_paraAttr;
+
+    n->VTNPAC_regionOffset = 0;
+    n->VTNPAC_regionWidth = 432;
+    n->VTNPAC_selectedTab = 144*8;
+    n->VTNPAC_paraAttrDiffs.VTPAD_diffs = diffs;
+    pa->VTPA_leftMargin = left;
+    pa->VTPA_paraMargin = para;
+    pa->VTPA_rightMargin = 72*8;
+    pa->VTPA_defaultTabs = 36*8;
+    pa->VTPA_numberOfTabs = 2;
+    n->VTNPAC_paraAttr.VTMPA_tabs[0].T_position = 144*8;
+    n->VTNPAC_paraAttr.VTMPA_tabs[0].T_attr = TT_LEFT;
+    n->VTNPAC_paraAttr.VTMPA_tabs[1].T_position = 216*8;
+    n->VTNPAC_paraAttr.VTMPA_tabs[1].T_attr = TT_CENTER;
+    MemUnlock(b);
+    @call t::MSG_META_NOTIFY_WITH_DATA_BLOCK(MANUFACTURER_ID_GEOWORKS,
+					     GWNT_TEXT_PARA_ATTR_CHANGE, b);
+}
+
+/* TRMouse: a mouse message at x, y (points) to the text ruler */
+static void TRMouse(optr t, Message m, sword x, sword y, byte uifa,
+		    MouseReturnParams *ret)
+{
+    LargeMouseData lmd;
+
+    memset(&lmd, 0, sizeof(lmd));
+    lmd.LMD_location.PDF_x.DWF_int = x;
+    lmd.LMD_location.PDF_y.DWF_int = y;
+    lmd.LMD_uiFunctionsActive = uifa;
+    switch (m) {
+    case MSG_META_LARGE_START_SELECT:
+	@call t::MSG_META_LARGE_START_SELECT(ret, &lmd);
+	break;
+    case MSG_META_LARGE_DRAG_SELECT:
+	@call t::MSG_META_LARGE_DRAG_SELECT(ret, &lmd);
+	break;
+    case MSG_META_LARGE_END_SELECT:
+	@call t::MSG_META_LARGE_END_SELECT(ret, &lmd);
+	break;
+    default:
+	@call t::MSG_META_LARGE_PTR(ret, &lmd);
+	break;
     }
 }
 
@@ -379,6 +517,236 @@ static void InchTicks(GStateHandle g, Boolean horiz, sword at)
 	ROCHECK(r->VRI_reference.PDF_x.DWF_int == 18 &&
 		r->VRI_reference.PDF_y.DWF_int == 40);
 	MemUnlock(OptrToHandle(h));
+	VMClose(vm, FALSE);
+	vm = 0;
+	break;
+    }
+    case 9: {
+	/* the text ruler: the paragraph of a 6" region (left margin 1",
+	 * paragraph margin 1/2", right margin 1" from the right), tabs
+	 * at 2" (left, selected) and 3" (center), default tabs every
+	 * 1/2" */
+	optr t = @ROText;
+	TextRulerInstance *r;
+
+	TRNotify(t, 72*8, 36*8, 0);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	ROCHECK(r->TRI_valid && r->TRI_regionWidth == 432*8 &&
+		r->TRI_selectedTab == 144*8 &&
+		r->TRI_paraAttr.VTMPA_paraAttr.VTPA_rightMargin == 360*8 &&
+		r->TRI_paraAttr.VTMPA_paraAttr.VTPA_numberOfTabs == 2);
+	MemUnlock(OptrToHandle(t));
+	g = Drawn(t, 450, 30);
+	/* the left margin: its foot at 1" */
+	ROCHECK(GrGetPoint(g, 72, 17) == BLACK &&
+		GrGetPoint(g, 76, 17) == BLACK &&
+		GrGetPoint(g, 77, 17) == WHITE &&
+		GrGetPoint(g, 72, 16) == WHITE);
+	/* the paragraph margin: its top at 1/2" */
+	ROCHECK(GrGetPoint(g, 36, 11) == BLACK &&
+		GrGetPoint(g, 37, 11) == WHITE);
+	/* the right margin: its point at 5" */
+	ROCHECK(GrGetPoint(g, 355, 16) == BLACK &&
+		GrGetPoint(g, 359, 16) == BLACK &&
+		GrGetPoint(g, 354, 16) == WHITE);
+	/* the left tab at 2": the stem, the foot to the right */
+	ROCHECK(GrGetPoint(g, 144, 11) == BLACK &&
+		GrGetPoint(g, 143, 11) == WHITE &&
+		GrGetPoint(g, 146, 20) == BLACK &&
+		GrGetPoint(g, 143, 20) == WHITE);
+	/* the center tab at 3": the foot both ways */
+	ROCHECK(GrGetPoint(g, 214, 20) == BLACK &&
+		GrGetPoint(g, 218, 20) == BLACK);
+	/* the arrow of the selected tab left of it */
+	ROCHECK(GrGetPoint(g, 137, 14) == BLACK &&
+		GrGetPoint(g, 135, 16) == BLACK &&
+		GrGetPoint(g, 139, 16) == BLACK);
+	/* the default tabs after the last tab up to the right margin */
+	ROCHECK(GrGetPoint(g, 252, 11) == BLACK &&
+		GrGetPoint(g, 251, 12) == BLACK &&
+		GrGetPoint(g, 288, 11) == BLACK &&
+		GrGetPoint(g, 324, 11) == BLACK &&
+		GrGetPoint(g, 180, 11) == WHITE &&
+		GrGetPoint(g, 234, 11) == WHITE &&
+		GrGetPoint(g, 396, 11) == WHITE);
+	roState.ROS_pixels[0] = GrGetPoint(g, 72, 17) == BLACK;
+	Done(g);
+	/* more than one ruler in the selection: the red pattern */
+	TRNotify(t, 72*8, 36*8, VTPAF_MULTIPLE_TAB_LISTS);
+	g = Drawn(t, 450, 30);
+	{
+	    sword x, y;
+	    word n = 0;
+
+	    for (y = 11; y < 30; y++)
+		for (x = 400; x < 450; x++)
+		    if (GrGetPoint(g, x, y) != WHITE)
+			n++;
+	    roState.ROS_pixels[1] = n;
+	    ROCHECK(n > 10 && n < 50 * 19 / 2);
+	}
+	Done(g);
+	TRNotify(t, 72*8, 36*8, 0);
+	break;
+    }
+    case 10: {
+	/* the mouse: tabs set, moved, cleared, copied; margins */
+	optr t = @ROText;
+	TextRulerInstance *r;
+	MouseReturnParams ret;
+	word n;
+
+	@call t::MSG_TEXT_RULER_SET_GCN_CONTENT(@ROSink);
+	/* a press at a free place: a left tab there */
+	ret.flags = 0;
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 200, 15, 0, &ret);
+	ROCHECK(ret.flags == MRF_PROCESSED && roSink.RS_count == 1 &&
+		roSink.RS_whereTo == TO_TARGET &&
+		roSink.RS_msg == MSG_VIS_TEXT_SET_TAB &&
+		roSink.RS_pos == 200*8 && roSink.RS_tab.T_attr == TT_LEFT &&
+		roSink.RS_tab.T_lineSpacing == 8 &&
+		roSink.RS_rangeStart == VIS_TEXT_RANGE_SELECTION);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	ROCHECK(!(r->TRI_flags & TRF_OBJECT_SELECTED));
+	MemUnlock(OptrToHandle(t));
+	/* snapped to the ruler marks: 1/8" at 100% */
+	@call t::MSG_TEXT_RULER_SET_CONTROLLED_ATTRS(TRCA_ROUND |
+						     TRCA_IGNORE_ORIGIN);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	ROCHECK((r->TRI_flags & TRF_ROUND_COORDINATES) &&
+		(r->VRI_rulerAttrs & VRA_IGNORE_ORIGIN));
+	MemUnlock(OptrToHandle(t));
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 201, 15, 0, &ret);
+	roState.ROS_pixels[0] = roSink.RS_pos;
+	ROCHECK(roSink.RS_count == 2 && roSink.RS_pos == 198*8);
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 206, 15, 0, &ret);
+	ROCHECK(roSink.RS_count == 3 && roSink.RS_pos == 207*8);
+	@call t::MSG_TEXT_RULER_SET_CONTROLLED_ATTRS(0);
+	/* on the ticks: the ruler's own */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 200, 5, 0, &ret);
+	ROCHECK(roSink.RS_count == 3);
+	/* the tab at 2" selected, dragged to 2.5": moved */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 145, 15, 0, &ret);
+	ROCHECK(roSink.RS_count == 4 &&
+		roSink.RS_msg == MSG_VIS_TEXT_SET_SELECTED_TAB &&
+		roSink.RS_pos == 144*8);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	ROCHECK((r->TRI_flags & (TRF_OBJECT_SELECTED | TRF_SELECTING)) ==
+		(TRF_OBJECT_SELECTED | TRF_SELECTING));
+	MemUnlock(OptrToHandle(t));
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 146, 15, 0, &ret);
+	ret.flags = 0;
+	TRMouse(t, MSG_META_LARGE_PTR, 170, 15, 0, &ret);
+	ROCHECK(ret.flags == MRF_PROCESSED);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	ROCHECK((r->TRI_flags & TRF_DRAGGING) &&
+		r->TRI_action == TRA_MOVE_TAB);
+	MemUnlock(OptrToHandle(t));
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 180, 15, 0, &ret);
+	roState.ROS_pixels[1] = roSink.RS_pos;
+	ROCHECK(roSink.RS_count == 5 &&
+		roSink.RS_msg == MSG_VIS_TEXT_MOVE_TAB &&
+		roSink.RS_pos == 180*8 && roSink.RS_src == 144*8);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	ROCHECK(!(r->TRI_flags & (TRF_OBJECT_SELECTED | TRF_SELECTING |
+				  TRF_DRAGGING)));
+	MemUnlock(OptrToHandle(t));
+	/* dragged off the ruler: cleared */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 145, 15, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 146, 15, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 150, 40, 0, &ret);
+	ROCHECK(roSink.RS_count == 7 &&
+		roSink.RS_msg == MSG_VIS_TEXT_CLEAR_TAB &&
+		roSink.RS_pos == 144*8);
+	/* with adjust: copied */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 217, 15, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 218, 15, UIFA_ADJUST, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 240, 15, 0, &ret);
+	ROCHECK(roSink.RS_count == 9 &&
+		roSink.RS_msg == MSG_VIS_TEXT_SET_TAB &&
+		roSink.RS_pos == 240*8 && roSink.RS_tab.T_attr == TT_CENTER);
+	/* not moved: nothing */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 145, 15, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 145, 15, 0, &ret);
+	n = roSink.RS_count;
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 145, 15, 0, &ret);
+	ROCHECK(roSink.RS_count == n);
+	/* the left margin (below the paragraph margin's height) */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 74, 19, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 75, 19, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 100, 19, 0, &ret);
+	ROCHECK(roSink.RS_msg == MSG_VIS_TEXT_SET_LEFT_MARGIN &&
+		roSink.RS_pos == 100*8);
+	/* the paragraph margin */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 38, 12, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 39, 12, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 20, 12, 0, &ret);
+	ROCHECK(roSink.RS_msg == MSG_VIS_TEXT_SET_PARA_MARGIN &&
+		roSink.RS_pos == 20*8);
+	/* the right margin: as the distance from the right */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 358, 15, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 357, 15, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 350, 15, 0, &ret);
+	ROCHECK(roSink.RS_msg == MSG_VIS_TEXT_SET_RIGHT_MARGIN &&
+		roSink.RS_pos == 82*8);
+	/* a margin past the region: at its edge */
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 74, 19, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 75, 19, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 500, 19, 0, &ret);
+	ROCHECK(roSink.RS_msg == MSG_VIS_TEXT_SET_LEFT_MARGIN &&
+		roSink.RS_pos == 432*8);
+	/* left and paragraph margin at one place: with adjust both */
+	TRNotify(t, 72*8, 72*8, 0);
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 74, 13, UIFA_ADJUST, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 75, 13, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 90, 13, 0, &ret);
+	ROCHECK(roSink.RS_msg == MSG_VIS_TEXT_SET_LEFT_AND_PARA_MARGIN &&
+		roSink.RS_pos == 90*8);
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 74, 13, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_DRAG_SELECT, 75, 13, 0, &ret);
+	TRMouse(t, MSG_META_LARGE_END_SELECT, 90, 13, 0, &ret);
+	ROCHECK(roSink.RS_msg == MSG_VIS_TEXT_SET_PARA_MARGIN);
+	TRNotify(t, 72*8, 36*8, 0);
+	break;
+    }
+    case 11: {
+	/* the rounding: 1/4" at 50%, 1/2 cm at 100% */
+	optr t = @ROText;
+	TextRulerInstance *r;
+	MouseReturnParams ret;
+
+	@call t::MSG_TEXT_RULER_SET_CONTROLLED_ATTRS(TRCA_ROUND);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	r->VRI_scale.WWF_int = 0;
+	r->VRI_scale.WWF_frac = 0x8000;
+	MemUnlock(OptrToHandle(t));
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 210, 15, 0, &ret);
+	roState.ROS_pixels[0] = roSink.RS_pos;
+	ROCHECK(roSink.RS_msg == MSG_VIS_TEXT_SET_TAB &&
+		roSink.RS_pos == 216*8);
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 207, 15, 0, &ret);
+	ROCHECK(roSink.RS_pos == 198*8);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	r->VRI_scale.WWF_int = 1;
+	r->VRI_scale.WWF_frac = 0;
+	r->VRI_type = VRT_CENTIMETERS;
+	MemUnlock(OptrToHandle(t));
+	TRMouse(t, MSG_META_LARGE_START_SELECT, 100, 15, 0, &ret);
+	roState.ROS_pixels[1] = roSink.RS_pos;
+	ROCHECK(roSink.RS_pos == 797);
+	(void) ObjLockObjBlock(OptrToHandle(t));
+	r = ObjDerefVis(t);
+	r->VRI_type = VRT_INCHES;
+	MemUnlock(OptrToHandle(t));
+	@call t::MSG_TEXT_RULER_SET_CONTROLLED_ATTRS(0);
 	VMClose(vm, FALSE);
 	vm = 0;
 	break;

@@ -7633,11 +7633,45 @@ the modules of the asm; what is there:
   - The text count controller clears the counts, asks the output for
     a count notification and keeps the application busy until the
     output has done it (`MSG_META_DISPATCH_EVENT` as an action).
+- **The text ruler** (`Ruler/`: `rulerClass.goc`, `rulerDraw.goc`,
+  `rulerMouse.goc`, the class declared in `rulerManager.goc`;
+  `tRulerInt.goh`), TextRulerClass on VisRulerClass of the ruler
+  library (`library ruler` in `text32.gp`): on the application's list
+  of text rulers and the paragraph attribute list of its content while
+  open; the margins, tabs and default tabs of the notification's
+  paragraph drawn below the ticks (the right margin kept as a position
+  from the left); the mouse sets, moves, copies and clears tabs and
+  moves the margins through classed events to the target text, with
+  the pointer images of what moves.
+  - The bitmaps and pointer images (`rulerManager.ui`, resource
+    `RulerBitmapUI`) come through uic -g (`rulerManagerUI.goh` the
+    prolog, with `GOC_PointerDef` for the images' headers). uic -g
+    joins the lines of a structure that goes on over more lines (the
+    `PointerDef <...>` with a comment a field). The bitmaps are at
+    odd addresses in their chunk: they are copied before drawing.
+  - `TRI_selectedObject` stays the offset of the margin or tab in
+    `TRI_paraAttr` (-1 for both margins at one place).
+  - `tCtrlC.goh` under `GEOS_PORT32`: the instance defaults of the
+    paragraph attributes zero (`{0}`, `{}`) without missing braces;
+    `TRCCF_ROUND` and `TRCCF_IGNORE_ORIGIN` are 2 and 1 as the asm's
+    record of two bits (the C header had the attributes' bits, so the
+    controller never found its features).
+  - Not taken over: the release compared the in-bounds flag and the
+    flags with the press position instead of the release position (a
+    move within the slop did not count as a click); the rounding in
+    inches took the rounding value and the remainder as bytes (off at
+    the scales under 75%) and read past its table at scales from
+    187.5% to 200%; the selected tab's message went with the range
+    written into the mouse data. Without a window (a ruler never
+    shown), losing the gadget exclusive sets no pointer image.
+  - The text ruler controller (`UI/uiTextRuler.goc`) keeps its
+    attributes (in the .ini file) and sends them as the status of the
+    text rulers' GCN list.
 - **Not yet.** Extended styles, hyphenation, graphics, the large mouse
   messages, selection by words and lines while dragging, quick
   transfer, the pointer image over text; widows and
   orphans, sections; the selection into a VM block, DB item or huge
-  array, search and spelling, the color controllers, the ruler.
+  array, search and spelling, the color controllers.
 - **Test.** ctest `library.text` (`test_text.c`, the process geode
   `Port32/Tests/Geode/textobj.goc`): text objects of a resource (with
   and without a text) and an instantiated one, of a subclass that
@@ -7657,7 +7691,9 @@ the modules of the asm; what is there:
   keys passed to the content (text, cursor keys, selecting, deleting,
   Enter and Backspace); the mouse (press, drag, release, double
   press). The controllers: steps 333 to 356 (test_ui_boot.c boots
-  with the TrueType driver and Cooper Black for the font lists).
+  with the TrueType driver and Cooper Black for the font lists), the
+  text ruler controller 361 to 364. The text ruler: ctest
+  `library.ruler` steps 9 to 11 (`rulerobj.goc`).
 
 ## 13aa. The sound library (`Library/Sound`, P6)
 

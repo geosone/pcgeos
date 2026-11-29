@@ -1,0 +1,197 @@
+/*
+ * rulerClass.goc -- after rulerClass.asm: the text ruler on its GCN
+ * lists while open (the application's list of text rulers, the
+ * paragraph attribute list of its content), the paragraph's attributes
+ * from the notification, its content and the controlled attributes, and
+ * the conversions between ruler positions (13.3) and the coordinates of
+ * the ruler object, with the rounding to ruler marks.
+ */
+@include "tRulerInt.goh"
+
+/* OpenCloseCommon: on (MSG_META_GCN_LIST_ADD) or off (..._REMOVE) the
+ * application's text ruler list and the paragraph attribute list: that
+ * of the GCN content, of the application (content 0:1) or of the
+ * content above (0:0) */
+static void OpenCloseCommon(optr o, Boolean add)
+{
+    TextRulerInstance *p = TR(o);
+    optr content = p->TRI_gcnContent;
+    optr app = GeodeGetAppObject(0);
+
+    if (add)
+	@send app::MSG_META_GCN_LIST_ADD(o, GAGCNLT_TEXT_RULER_OBJECTS,
+					 MANUFACTURER_ID_GEOWORKS);
+    else
+	@send app::MSG_META_GCN_LIST_REMOVE(o, GAGCNLT_TEXT_RULER_OBJECTS,
+					    MANUFACTURER_ID_GEOWORKS);
+    if (OptrToHandle(content)) {
+	if (add)
+	    @send content::MSG_META_GCN_LIST_ADD(o,
+			VCGCNLT_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+	else
+	    @send content::MSG_META_GCN_LIST_REMOVE(o,
+			VCGCNLT_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+    } else if (OptrToChunk(content)) {
+	if (add)
+	    @send app::MSG_META_GCN_LIST_ADD(o,
+			GAGCNLT_APP_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+	else
+	    @send app::MSG_META_GCN_LIST_REMOVE(o,
+			GAGCNLT_APP_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+    } else {
+	EventHandle ev;
+	optr parent = VisFindParent(o);
+
+	if (add)
+	    ev = @record VisContentClass::MSG_META_GCN_LIST_ADD(o,
+			VCGCNLT_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+	else
+	    ev = @record VisContentClass::MSG_META_GCN_LIST_REMOVE(o,
+			VCGCNLT_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+	if (parent)
+	    @call parent::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+	else
+	    ObjFreeMessage(ev);
+    }
+}
+
+@extern method TextRulerClass, MSG_VIS_OPEN
+{
+    @callsuper();
+    OpenCloseCommon(oself, TRUE);
+}
+
+@extern method TextRulerClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    OpenCloseCommon(oself, FALSE);
+}
+
+/* the paragraph attributes of the target text: the origin at the
+ * region's offset, the selected tab, the region's width and the
+ * attributes (the right margin as a position from the left) */
+@extern method TextRulerClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_TEXT_PARA_ATTR_CHANGE) {
+	if (!data) {
+	    pself->TRI_valid = FALSE;
+	} else {
+	    VisTextNotifyParaAttrChange *n;
+
+	    pself->TRI_valid = TRUE;
+	    n = MemLock(data);
+	    @call oself::MSG_VIS_RULER_SET_ORIGIN(n->VTNPAC_regionOffset, 0);
+	    pself = TR(oself);
+	    pself->TRI_selectedTab = n->VTNPAC_selectedTab;
+	    pself->TRI_regionWidth = (word) (n->VTNPAC_regionWidth << 3);
+	    EC_ERROR_IF(pself->TRI_regionWidth > 0xf000, -1);
+	    memcpy(&pself->TRI_paraAttr, &n->VTNPAC_paraAttr,
+		   sizeof(VisTextMaxParaAttr));
+	    memcpy(&pself->TRI_diffs, &n->VTNPAC_paraAttrDiffs,
+		   sizeof(VisTextParaAttrDiffs));
+	    pself->TRI_paraAttr.VTMPA_paraAttr.VTPA_rightMargin =
+		pself->TRI_regionWidth -
+		pself->TRI_paraAttr.VTMPA_paraAttr.VTPA_rightMargin;
+	    MemUnlock(data);
+	}
+	TR_RedrawMarginsAndTabs(oself);
+    }
+    @callsuper();
+}
+
+@extern method TextRulerClass, MSG_TEXT_RULER_SET_GCN_CONTENT
+{
+    pself->TRI_gcnContent = content;
+}
+
+@extern method TextRulerClass, MSG_TEXT_RULER_SET_CONTROLLED_ATTRS
+{
+    if (attrs & TRCA_ROUND)
+	pself->TRI_flags |= TRF_ROUND_COORDINATES;
+    else
+	pself->TRI_flags &= ~TRF_ROUND_COORDINATES;
+    @call oself::MSG_VIS_RULER_SET_IGNORE_ORIGIN(attrs & TRCA_IGNORE_ORIGIN);
+}
+
+/* TR_RulerCoordToObjectCoord: a ruler position (13.3) as the window
+ * coordinate: plus the origin, scaled, rounded */
+sword TR_RulerCoordToObjectCoord(optr o, word pos)
+{
+    TextRulerInstance *p = TR(o);
+    DWFixed d;
+    int64_t v = ((int64_t) pos << 13) +
+		(int64_t) p->VRI_origin.DWF_int * 65536 +
+		p->VRI_origin.DWF_frac;
+
+    d.DWF_int = (sdword) (v >> 16);
+    d.DWF_frac = (word) v;
+    RulerScaleDocToWinCoords((VisRulerInstance *) p, &d);
+    return (sword) (d.DWF_int + (d.DWF_frac >= 0x8000));
+}
+
+/* TR_ObjectCoordToRulerCoord: the mouse's x as a ruler position (13.3):
+ * minus the origin, times 8, rounded */
+word TR_ObjectCoordToRulerCoord(optr o, const LargeMouseData *lmd)
+{
+    TextRulerInstance *p = TR(o);
+    int64_t v = (int64_t) lmd->LMD_location.PDF_x.DWF_int * 65536 +
+		lmd->LMD_location.PDF_x.DWF_frac -
+		((int64_t) p->VRI_origin.DWF_int * 65536 +
+		 p->VRI_origin.DWF_frac);
+
+    return (word) ((v * 8 + 0x8000) >> 16);
+}
+
+/* TextRulerScaleZones: the zones of the scale factor */
+#define TRSZ_OVER_200_PERCENT	7
+
+/* the rounding (13.3) in inches by zone: 1, 1/2, 1/4, 1/8 inch, ... */
+static const word roundTable[] = {
+    72*8, 36*8, 18*8, 9*8, 9*8, 9*8, 9*4, 9*4
+};
+/* in metric by zone: 1 cm, 1/2 cm, 1 mm, times 2048 */
+static const word metricRoundTable[] = {
+    58053, 29027, 29027, 29027, 29027, 5805, 5805, 5805
+};
+
+/* TR_RoundCoordinate: the position at the nearest ruler mark of the
+ * scale's zone (when TRF_ROUND_COORDINATES) */
+word TR_RoundCoordinate(optr o, word pos)
+{
+    TextRulerInstance *p = TR(o);
+    word zone, r, rem;
+
+    if (!(p->TRI_flags & TRF_ROUND_COORDINATES))
+	return pos;
+    if (p->VRI_scale.WWF_int >= 2) {
+	zone = TRSZ_OVER_200_PERCENT;
+    } else {
+	dword s = ((dword) p->VRI_scale.WWF_int << 16 |
+		   p->VRI_scale.WWF_frac) * 4 + 0x8000;
+
+	zone = (word) (s >> 16);
+	if (zone > TRSZ_OVER_200_PERCENT)	/* (the asm read past
+						 * the table) */
+	    zone = TRSZ_OVER_200_PERCENT;
+    }
+    if (p->VRI_type == VRT_CENTIMETERS) {
+	dword q = ((dword) pos * (4096 / 8)) / metricRoundTable[zone];
+
+	q = (q + 1) >> 1;
+	return (word) ((q * metricRoundTable[zone] + 2048 / 2) / (2048 / 8));
+    }
+    /* to the nearest multiple (the asm did it in bytes: off for the
+     * zones under 75%) */
+    r = roundTable[zone];
+    rem = pos % r;
+    if (rem <= r / 2)
+	return pos - rem;
+    return pos + (r - rem);
+}

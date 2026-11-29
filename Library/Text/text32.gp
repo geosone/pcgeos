@@ -14,6 +14,7 @@ type	library, single
 library	geos
 library	ui
 library	styles
+library	ruler
 entry	TextLibraryEntry
 longname	"Text Library"
 tokenchars	"TEXL"
@@ -48,12 +49,15 @@ resource AppTCMonikerResource lmem read-only shared
 resource AppTMMonikerResource lmem read-only shared
 resource AppTCGAMonikerResource lmem read-only shared
 resource ControlStrings lmem read-only shared
+resource TextRulerControlUI ui-object read-only shared
+resource RulerBitmapUI lmem read-only shared
 
 export VisTextClass
 export TextAllocClipboardObject
 export TextFinishWithClipboardObject
 export VisLargeTextClass
 export VTFClearSmartQuotes
+export TextRulerClass
 export MsgVisTextLoadStyleSheetParams
 export TextStyleSheetControlClass
 export TextStyleControlClass
@@ -69,5 +73,6 @@ export HyphenationControlClass
 export PointSizeControlClass
 export FontControlClass
 export BorderControlClass
+export TextRulerControlClass
 export TextCountControlClass
 export TabControlClass

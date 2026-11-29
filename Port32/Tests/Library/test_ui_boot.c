@@ -675,8 +675,16 @@ int main(int argc, char **argv)
 	TimerSleep(30);
 	step(359);
 	step(360);
+	/* the text ruler controller with a text ruler */
+	step(361);
+	TimerSleep(30);
+	step(362);
+	TimerSleep(30);
+	step(363);
+	TimerSleep(30);
+	step(364);
 	printf("ruler controllers: %u\n", st->UBS_ruler);
-	CHECK(st->UBS_ruler == 2047);
+	CHECK(st->UBS_ruler == 16383);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

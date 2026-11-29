@@ -10,7 +10,10 @@
  *   5. a centimeter ruler; the scaling routines;
  *   6. the grid;
  *   7. guides;
- *   8. constraints; a mouse position ruled.
+ *   8. constraints; a mouse position ruled;
+ *   9. the text ruler: margins and tabs drawn;
+ *  10. its mouse: the events to the target text;
+ *  11. the rounding to ruler marks.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -21,9 +24,11 @@
 #include <string.h>
 
 extern const unsigned char ui_geode[], ruler_geode[], rulerobj_geode[],
-			   berkeley_fnt[], vidmem_geode[];
+			   styles_geode[], text_geode[], berkeley_fnt[],
+			   vidmem_geode[];
 extern const unsigned long ui_geode_size, ruler_geode_size,
-			   rulerobj_geode_size, berkeley_fnt_size,
+			   rulerobj_geode_size, styles_geode_size,
+			   text_geode_size, berkeley_fnt_size,
 			   vidmem_geode_size;
 
 /* as rulerobj.goc */
@@ -110,6 +115,8 @@ int main(int argc, char **argv)
     kernelCurrentGeode = GEODE;
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
+    GeodeRegisterImage("styles", styles_geode, styles_geode_size);
+    GeodeRegisterImage("text", text_geode, text_geode_size);
     GeodeRegisterImage("rulerobj", rulerobj_geode, rulerobj_geode_size);
     /* the bitmaps to draw into */
     FileSetStandardPath(SP_VIDEO_DRIVERS);
@@ -131,7 +138,7 @@ int main(int argc, char **argv)
     WAIT_FOR(st->ROS_attached);
     CHECK(st->ROS_attached == 1 && st->ROS_process == app);
 
-    for (i = 1; i <= 8; i++) {
+    for (i = 1; i <= 11; i++) {
 	word f = st->ROS_fails;
 
 	step((word) i);
@@ -144,7 +151,7 @@ int main(int argc, char **argv)
 	   st->ROS_checks, st->ROS_fails, st->ROS_failLine);
     for (i = 0; i < st->ROS_fails && i < 8; i++)
 	printf("  failed: rulerobj.goc line %u\n", st->ROS_failLines[i]);
-    CHECK(st->ROS_checks >= 80 && !st->ROS_fails);
+    CHECK(st->ROS_checks >= 120 && !st->ROS_fails);
 
     /* detach: the process goes, and with it the libraries */
     CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(app, 0), KMSG_META_DETACH,
@@ -152,6 +159,7 @@ int main(int argc, char **argv)
     WAIT_FOR(!GeodeFind("rulerobj", GEODE_NAME_SIZE, 0, 0));
     CHECK(!GeodeFind("rulerobj", GEODE_NAME_SIZE, 0, 0));
     CHECK(!GeodeFind("ruler   ", GEODE_NAME_SIZE, 0, 0));
+    CHECK(!GeodeFind("text    ", GEODE_NAME_SIZE, 0, 0));
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;

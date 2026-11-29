@@ -16,4 +16,5 @@ geos_sources(text_goc
   uiHyphenation.goc
   uiPointSize.goc
   uiTextCount.goc
-  uiTab.goc)
+  uiTab.goc
+  uiTextRuler.goc)

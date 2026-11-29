@@ -1,0 +1,164 @@
+/*
+ * rulerDraw.goc -- after rulerDraw.asm: the margins and tabs of the
+ * text ruler drawn below the ruler's ticks: the margins, the tabs (the
+ * selected one with an arrow) and the default tabs from the last tab
+ * up to the right margin; a red pattern when the selection has more
+ * than one ruler.
+ */
+@include "tRulerInt.goh"
+
+#define TEXT_RULER_TOP_ARROW_X	7
+#define TEXT_RULER_TOP_ARROW_Y	3
+
+/* a bitmap of RulerBitmapUI: a mono, uncompacted Bitmap and its bytes,
+ * copied (they are at odd addresses in the chunk) */
+typedef union {
+    Bitmap	TRB_bitmap;
+    byte	TRB_bytes[64];
+} TRBitmap;
+
+static void CopyBitmap(TRBitmap *b, const byte *src)
+{
+    word w = src[0] | src[1] << 8;
+    word h = src[2] | src[3] << 8;
+    word size = sizeof(Bitmap) + h * ((w + 7) / 8);
+
+    if (size > sizeof(b->TRB_bytes))
+	size = sizeof(b->TRB_bytes);
+    memcpy(b->TRB_bytes, src, size);
+    b->TRB_bitmap.B_width = w;
+    b->TRB_bitmap.B_height = h;
+    b->TRB_bitmap.B_compact = src[4];
+    b->TRB_bitmap.B_type = src[5];
+}
+
+/* DrawArrow: the arrow over the selected tab */
+static void DrawArrow(GStateHandle g, sword x, sword y)
+{
+    TRBitmap b;
+
+    MemLock(OptrToHandle(@ArrowBitmap));
+    CopyBitmap(&b, LMemDeref(@ArrowBitmap));
+    MemUnlock(OptrToHandle(@ArrowBitmap));
+    GrFillBitmap(g, x, y, &b.TRB_bitmap, NULL);
+}
+
+/* DrawMarginOrTab: the bitmap at offset off of TabMarginBitmaps at the
+ * position (13.3), its middle there; with the arrow when the position
+ * is that of the selected tab */
+static void DrawMarginOrTab(optr o, GStateHandle g, word pos, word off,
+			    word selected)
+{
+    sword x = TR_RulerCoordToObjectCoord(o, pos);
+    const byte *t, *bm;
+    TRBitmap b;
+
+    MemLock(OptrToHandle(@TabMarginBitmaps));
+    t = LMemDeref(@TabMarginBitmaps);
+    bm = t + (t[off] | t[off + 1] << 8);
+    x -= bm[0];
+    CopyBitmap(&b, bm + 1);
+    MemUnlock(OptrToHandle(@TabMarginBitmaps));
+    GrFillBitmap(g, x, VIS_RULER_HEIGHT + 1, &b.TRB_bitmap, NULL);
+    if (pos == selected)
+	DrawArrow(g, x - TEXT_RULER_TOP_ARROW_X,
+		  VIS_RULER_HEIGHT + 1 + TEXT_RULER_TOP_ARROW_Y);
+}
+
+void TR_DrawMarginsAndTabs(optr o, GStateHandle g)
+{
+    TextRulerInstance *p;
+    VisTextParaAttr *pa;
+    word right, last, i, sel, def;
+    dword d;
+
+    GrSetLineColor(g, CF_INDEX, C_BLACK, 0, 0);
+    GrSetAreaColor(g, CF_INDEX, C_BLACK, 0, 0);
+    p = TR(o);
+    if (!p->TRI_valid)
+	return;
+    if (p->TRI_diffs.VTPAD_diffs &
+	(VTPAF_MULTIPLE_LEFT_MARGINS | VTPAF_MULTIPLE_RIGHT_MARGINS |
+	 VTPAF_MULTIPLE_PARA_MARGINS | VTPAF_MULTIPLE_TAB_LISTS |
+	 VTPAF_MULTIPLE_DEFAULT_TABS)) {
+	Rectangle r;
+
+	GrSetAreaMaskSys(g, SDM_12_5);
+	GrSetAreaColor(g, CF_INDEX, C_RED, 0, 0);
+	GrGetWinBounds(g, &r);
+	GrFillRect(g, r.R_left, VIS_RULER_HEIGHT + 1, r.R_right, r.R_bottom);
+	GrSetAreaMaskSys(g, SDM_100);
+	GrSetAreaColor(g, CF_INDEX, C_BLACK, 0, 0);
+    }
+    /* (the object does not move while drawing: no messages to it) */
+    p = TR(o);
+    pa = &p->TRI_paraAttr.VTMPA_paraAttr;
+    sel = p->TRI_selectedTab;
+    DrawMarginOrTab(o, g, pa->VTPA_leftMargin, TMBO_LEFT_MARGIN, 0xffff);
+    DrawMarginOrTab(o, g, pa->VTPA_paraMargin, TMBO_PARA_MARGIN, 0xffff);
+    right = pa->VTPA_rightMargin;
+    DrawMarginOrTab(o, g, right, TMBO_RIGHT_MARGIN, 0xffff);
+    /* the tabs; the last one not past the right margin */
+    last = 0;
+    for (i = 0; i < pa->VTPA_numberOfTabs; i++) {
+	const Tab *t = &p->TRI_paraAttr.VTMPA_tabs[i];
+	word off = (t->T_attr & (TabLeader | TabType)) << 2;
+
+	if (t->T_lineWidth)
+	    off |= TBTI_LINE;
+	DrawMarginOrTab(o, g, t->T_position, TMBO_TABS + off, sel);
+	if ((sword) right >= (sword) t->T_position)
+	    last = t->T_position;
+    }
+    if (last < pa->VTPA_leftMargin)
+	last = pa->VTPA_leftMargin;
+    /* the default tabs after it */
+    def = pa->VTPA_defaultTabs;
+    if (!def)
+	return;
+    d = 0;
+    do {
+	d += def;
+    } while (d <= last);
+    for (; d < right; d += def)
+	DrawMarginOrTab(o, g, (word) d, TMBO_DEFAULT_TAB, 0xffff);
+}
+
+/* GetRulerGState: a gstate of the ruler with the area in the window's
+ * color: the part below the ticks erased */
+static GStateHandle GetRulerGState(optr o)
+{
+    byte c[8];
+    GStateHandle g;
+    Rectangle r;
+
+    WinGetInfo(TR(o)->VRI_window, WIT_COLOR, c);
+    g = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    if (c[1] & WCF_RGB)
+	GrSetAreaColor(g, CF_RGB, c[0], c[3], c[2]);
+    else
+	GrSetAreaColor(g, CF_INDEX, c[0], 0, 0);
+    GrGetWinBounds(g, &r);
+    GrFillRect(g, r.R_left, VIS_RULER_HEIGHT + 1, r.R_right, r.R_bottom);
+    return g;
+}
+
+void TR_RedrawMarginsAndTabs(optr o)
+{
+    GStateHandle g;
+
+    if (!(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED))
+	return;
+    g = GetRulerGState(o);
+    TR_DrawMarginsAndTabs(o, g);
+    GrDestroyState(g);
+}
+
+@extern method TextRulerClass, MSG_VIS_DRAW
+{
+    Boolean valid = pself->TRI_valid;
+
+    @callsuper();
+    if (valid)
+	TR_DrawMarginsAndTabs(oself, gstate);
+}

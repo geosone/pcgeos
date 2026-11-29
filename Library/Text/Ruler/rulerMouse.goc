@@ -1,0 +1,357 @@
+/*
+ * rulerMouse.goc -- after rulerMouse.asm: the mouse on the text ruler.
+ * A press below the ticks on a margin or tab selects it (a double press
+ * on a tab tells the tab controllers), elsewhere it sets a left tab; a
+ * drag moves the margin or the tab (copies the tab with adjust or
+ * extend), with the pointer image of what moves; the release sets the
+ * margin, moves (copies) the tab or, dragged off the ruler, clears it.
+ * The changes go to the target text as classed events.
+ */
+@include "tRulerInt.goh"
+
+#define RULER_LEFT_PARA_Y	(VIS_RULER_HEIGHT + 6)
+#define RULER_DRAG_SLOP		2
+
+/* the distances (13.3) at which a press hits a margin or tab: left and
+ * right of it */
+#define LM_SLOP_LEFT		(1*8)
+#define LM_SLOP_RIGHT		(6*8)
+#define PM_SLOP_LEFT		(1*8)
+#define PM_SLOP_RIGHT		(6*8)
+#define RM_SLOP_LEFT		(8*8)
+#define RM_SLOP_RIGHT		(1*8)
+#define TAB_SLOP_LEFT		(3*8)
+#define TAB_SLOP_RIGHT		(3*8)
+
+/* TestInBounds: x (13.3) in the region and the mouse on the ruler */
+static Boolean TestInBounds(optr o, word x, const LargeMouseData *lmd)
+{
+    sdword y = lmd->LMD_location.PDF_y.DWF_int;
+
+    if ((sword) x < 0 || (sword) x > (sword) TR(o)->TRI_regionWidth)
+	return FALSE;
+    return y >= 0 && y < TEXT_RULER_HEIGHT;
+}
+
+/* IfMarginThenTweakCoord: a margin stays within the region */
+static word IfMarginThenTweakCoord(optr o, word x)
+{
+    TextRulerInstance *p = TR(o);
+
+    if (p->TRI_action != TRA_MOVE_MARGIN)
+	return x;
+    if ((sword) x < 0)
+	x = 0;
+    if (x > p->TRI_regionWidth)
+	x = p->TRI_regionWidth;
+    return x;
+}
+
+/* UpdatePointer: the pointer image of what is dragged (deleting a tab
+ * off the ruler), the standard one otherwise */
+static void UpdatePointer(optr o, word x, const LargeMouseData *lmd)
+{
+    TextRulerInstance *p = TR(o);
+    optr ptr = NullOptr;
+
+    if (p->TRI_flags & TRF_DRAGGING) {
+	if (TestInBounds(o, x, lmd)) {
+	    word obj = p->TRI_selectedObject;
+
+	    p = TR(o);
+	    if (p->TRI_action == TRA_MOVE_MARGIN) {
+		if (obj == TRSO_BOTH)
+		    ptr = @LeftParaMarginCursor;
+		else if (obj == TRSO_LEFT)
+		    ptr = @LeftMarginCursor;
+		else if (obj == TRSO_PARA)
+		    ptr = @ParaMarginCursor;
+		else
+		    ptr = @RightMarginCursor;
+	    } else {
+		switch (TR_TAB(p, obj)->T_attr & TabType) {
+		case TT_LEFT:	ptr = @LeftTabCursor; break;
+		case TT_CENTER:	ptr = @CenterTabCursor; break;
+		case TT_RIGHT:	ptr = @RightTabCursor; break;
+		default:	ptr = @AnchoredTabCursor; break;
+		}
+	    }
+	} else if (TR(o)->TRI_action == TRA_MOVE_TAB) {
+	    ptr = @DeleteTabCursor;
+	}
+    }
+    p = TR(o);
+    if (p->VRI_window)
+	WinSetPtrImage(p->VRI_window, PIL_GADGET, ptr);
+}
+
+/* GrabFocusAndMouse: the gadget exclusive, the mouse and the focus */
+static void GrabFocusAndMouse(optr o)
+{
+    optr parent = VisFindParent(o);
+
+    if (parent)
+	@call parent::MSG_VIS_TAKE_GADGET_EXCL(o);
+    VisGrabLargeMouse(o);
+    MetaGrabFocusExclLow(o);
+}
+
+/* CompareCoords: whether the press at pos hits value: at most slopLeft
+ * left of it or slopRight right of it (unsigned, as the asm) */
+static Boolean CompareCoords(word value, word pos, word slopLeft,
+			     word slopRight)
+{
+    if (value >= pos)
+	return (word) (value - pos) <= slopLeft;
+    return (word) (pos - value) <= slopRight;
+}
+
+/* WhichMarginOrTab: the margin or tab at pos (TRI_selectedObject), 0
+ * for none */
+static word WhichMarginOrTab(optr o, word pos)
+{
+    TextRulerInstance *p = TR(o);
+    VisTextParaAttr *pa = &p->TRI_paraAttr.VTMPA_paraAttr;
+    Boolean left, para;
+    word i;
+
+    left = CompareCoords(pa->VTPA_leftMargin, pos, LM_SLOP_LEFT,
+			 LM_SLOP_RIGHT);
+    para = CompareCoords(pa->VTPA_paraMargin, pos, PM_SLOP_LEFT,
+			 PM_SLOP_RIGHT);
+    if (para)
+	return left ? TRSO_BOTH : TRSO_PARA;
+    if (left)
+	return TRSO_LEFT;
+    if (CompareCoords(pa->VTPA_rightMargin, pos, RM_SLOP_LEFT,
+		      RM_SLOP_RIGHT))
+	return TRSO_RIGHT;
+    for (i = 0; i < pa->VTPA_numberOfTabs; i++)
+	if (CompareCoords(p->TRI_paraAttr.VTMPA_tabs[i].T_position, pos,
+			  TAB_SLOP_LEFT, TAB_SLOP_RIGHT))
+	    return TRSO_TABS + i * sizeof(Tab);
+    return 0;
+}
+
+/* SendToTargetText: an event of VisTextClass to the target text: by
+ * the GCN content, the application (content 0:1) or the content above
+ * (0:0) */
+static void SendToTargetText(optr o, EventHandle textEv)
+{
+    optr content = TR(o)->TRI_gcnContent;
+
+    if (OptrToHandle(content)) {
+	@send content::MSG_META_SEND_CLASSED_EVENT(textEv,
+						   (TravelOption) TO_TARGET);
+    } else if (OptrToChunk(content)) {
+	optr app = GeodeGetAppObject(0);
+
+	@send app::MSG_META_SEND_CLASSED_EVENT(textEv,
+						   (TravelOption) TO_TARGET);
+    } else {
+	optr parent = VisFindParent(o);
+	EventHandle ev = @record VisContentClass::MSG_META_SEND_CLASSED_EVENT(
+					textEv, (TravelOption) TO_TARGET);
+
+	if (parent)
+	    @call parent::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+	else
+	    ObjFreeMessage(ev);
+    }
+}
+
+@extern method TextRulerClass, MSG_META_LARGE_PTR
+{
+    word x;
+
+    if (!(pself->TRI_flags & TRF_OBJECT_SELECTED) ||
+	!(pself->TRI_flags & TRF_DRAGGING) || !pself->TRI_valid) {
+	@callsuper();
+	return;
+    }
+    x = TR_ObjectCoordToRulerCoord(oself, largeMouseDataStruct);
+    x = IfMarginThenTweakCoord(oself, x);
+    UpdatePointer(oself, x, largeMouseDataStruct);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method TextRulerClass, MSG_META_LARGE_START_SELECT
+{
+    word x, obj;
+
+    if (!pself->TRI_valid ||
+	(sword) largeMouseDataStruct->LMD_location.PDF_y.DWF_int <=
+							VIS_RULER_HEIGHT) {
+	@callsuper();
+	return;
+    }
+    retVal->flags = MRF_PROCESSED;
+    x = TR_ObjectCoordToRulerCoord(oself, largeMouseDataStruct);
+    obj = WhichMarginOrTab(oself, x);
+    if (!obj) {
+	/* a new left tab at a free place */
+	Tab tab;
+	LocalNumericFormat nf;
+
+	if ((sword) x < 0)
+	    return;
+	x = TR_RoundCoordinate(oself, x);
+	if ((sword) x < 0)
+	    return;
+	memset(&tab, 0, sizeof(tab));
+	tab.T_position = x;
+	tab.T_attr = (TL_NONE << TabLeader_OFFSET) | TT_LEFT;
+	tab.T_grayScreen = SDM_100;
+	tab.T_lineWidth = 0;
+	tab.T_lineSpacing = 1*8;
+	LocalGetNumericFormat(&nf);
+	tab.T_anchor = nf.decimalSeparator;
+	SendToTargetText(oself, @record VisTextClass::MSG_VIS_TEXT_SET_TAB(
+				    tab, 0, VIS_TEXT_RANGE_SELECTION));
+	return;
+    }
+    GrabFocusAndMouse(oself);
+    pself = TR(oself);
+    pself->TRI_flags |= TRF_OBJECT_SELECTED | TRF_SELECTING;
+    if (obj == TRSO_BOTH &&
+	!(pself->TRI_flags & TRF_ALWAYS_MOVE_BOTH_MARGINS) &&
+	!(largeMouseDataStruct->LMD_uiFunctionsActive &
+	  (UIFA_ADJUST | UIFA_EXTEND | UIFA_CONSTRAIN))) {
+	/* the left margin below, the paragraph margin above */
+	obj = (sword) largeMouseDataStruct->LMD_location.PDF_y.DWF_int >
+	      RULER_LEFT_PARA_Y ? TRSO_LEFT : TRSO_PARA;
+    }
+    pself->TRI_selectedObject = obj;
+    pself->TRI_selectX = x;
+    pself->TRI_action = TRA_NULL;
+    if (!TR_IS_TAB(obj))
+	return;
+    SendToTargetText(oself, @record VisTextClass::MSG_VIS_TEXT_SET_SELECTED_TAB(
+				    TR_TAB(pself, obj)->T_position));
+    if (largeMouseDataStruct->LMD_buttonInfo & BI_DOUBLE_PRESS) {
+	optr app = GeodeGetAppObject(0);
+	EventHandle ev = @record null::MSG_META_NOTIFY(
+		MANUFACTURER_ID_GEOWORKS, GWNT_TAB_DOUBLE_CLICK, 0);
+
+	@send app::MSG_META_GCN_LIST_SEND(0, ev, 0,
+			GAGCNLT_APP_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+    }
+}
+
+@extern method TextRulerClass, MSG_META_LARGE_DRAG_SELECT
+{
+    word x;
+    TextRulerAction action;
+
+    if (!(pself->TRI_flags & TRF_OBJECT_SELECTED) ||
+	(pself->TRI_flags & TRF_DRAGGING) || !pself->TRI_valid) {
+	@callsuper();
+	return;
+    }
+    pself->TRI_flags |= TRF_DRAGGING;
+    x = TR_ObjectCoordToRulerCoord(oself, largeMouseDataStruct);
+    pself = TR(oself);
+    action = TRA_MOVE_MARGIN;
+    if (TR_IS_TAB(pself->TRI_selectedObject))
+	action = (largeMouseDataStruct->LMD_uiFunctionsActive &
+		  (UIFA_ADJUST | UIFA_EXTEND)) ? TRA_COPY_TAB : TRA_MOVE_TAB;
+    pself->TRI_action = action;
+    UpdatePointer(oself, x, largeMouseDataStruct);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method TextRulerClass, MSG_META_LARGE_END_SELECT
+{
+    TextRulerFlags flags = pself->TRI_flags;
+    word x, obj;
+    Boolean in;
+    Tab *t;
+
+    if (!(flags & TRF_OBJECT_SELECTED) || !(flags & TRF_SELECTING) ||
+	!pself->TRI_valid) {
+	@callsuper();
+	return;
+    }
+    retVal->flags = MRF_PROCESSED;
+    @call oself::MSG_VIS_LOST_GADGET_EXCL();
+    if (!(flags & TRF_DRAGGING))
+	return;
+    x = TR_ObjectCoordToRulerCoord(oself, largeMouseDataStruct);
+    x = IfMarginThenTweakCoord(oself, x);
+    x = TR_RoundCoordinate(oself, x);
+    in = TestInBounds(oself, x, largeMouseDataStruct);
+    pself = TR(oself);
+    obj = pself->TRI_selectedObject;
+    /* not moved: nothing (the asm compared the in-bounds flag and the
+     * flags, not the position) */
+    if (in) {
+	sword dx = (sword) (x - pself->TRI_selectX);
+
+	if (dx < 0)
+	    dx = -dx;
+	if (dx <= RULER_DRAG_SLOP)
+	    return;
+    }
+    switch (pself->TRI_action) {
+    case TRA_MOVE_MARGIN: {
+	sword pos = (sword) x;
+
+	if (!in)
+	    return;
+	if (obj == TRSO_RIGHT)
+	    pos = (sword) (pself->TRI_regionWidth - x);
+	if (pos < 0)
+	    pos = 0;
+	if (obj == TRSO_BOTH)
+	    SendToTargetText(oself,
+		@record VisTextClass::MSG_VIS_TEXT_SET_LEFT_AND_PARA_MARGIN(
+				pos, 0, VIS_TEXT_RANGE_SELECTION));
+	else if (obj == TRSO_LEFT)
+	    SendToTargetText(oself,
+		@record VisTextClass::MSG_VIS_TEXT_SET_LEFT_MARGIN(
+				pos, 0, VIS_TEXT_RANGE_SELECTION));
+	else if (obj == TRSO_PARA)
+	    SendToTargetText(oself,
+		@record VisTextClass::MSG_VIS_TEXT_SET_PARA_MARGIN(
+				pos, 0, VIS_TEXT_RANGE_SELECTION));
+	else
+	    SendToTargetText(oself,
+		@record VisTextClass::MSG_VIS_TEXT_SET_RIGHT_MARGIN(
+				pos, 0, VIS_TEXT_RANGE_SELECTION));
+	break;
+    }
+    case TRA_MOVE_TAB:
+	t = TR_TAB(pself, obj);
+	if (in)
+	    SendToTargetText(oself, @record VisTextClass::MSG_VIS_TEXT_MOVE_TAB(
+				x, t->T_position, 0, VIS_TEXT_RANGE_SELECTION));
+	else
+	    SendToTargetText(oself, @record VisTextClass::MSG_VIS_TEXT_CLEAR_TAB(
+				t->T_position, 0, VIS_TEXT_RANGE_SELECTION));
+	break;
+    default: {
+	/* a copy of the tab at the new place */
+	Tab tab;
+
+	if (!in)
+	    return;
+	tab = *TR_TAB(pself, obj);
+	tab.T_position = x;
+	SendToTargetText(oself, @record VisTextClass::MSG_VIS_TEXT_SET_TAB(
+				tab, 0, VIS_TEXT_RANGE_SELECTION));
+	break;
+    }
+    }
+}
+
+@extern method TextRulerClass, MSG_VIS_LOST_GADGET_EXCL
+{
+    pself->TRI_flags &= ~(TRF_OBJECT_SELECTED | TRF_SELECTING |
+			  TRF_DRAGGING);
+    VisReleaseMouse(oself);
+    /* (the asm without the check: a ruler with the mouse has a window) */
+    pself = TR(oself);
+    if (pself->VRI_window)
+	WinSetPtrImage(pself->VRI_window, PIL_GADGET, NullOptr);
+}

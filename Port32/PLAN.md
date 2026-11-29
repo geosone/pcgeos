@@ -199,9 +199,13 @@ Ordered by dependency, each with host-side tests under `linux`:
   selected, drawn, snapped to, deleted; constraints and a mouse
   position ruled) and `library.ui.boot` steps 357 to 360 (the
   controllers show a ruler's state and change it).
-  Open: the color controllers (after the color library), the text
-  ruler (`Library/Text/Ruler`, `uiTextRuler`); quick transfer; widows
-  and orphans, sections.
+  The text ruler (2026-11-29; `Library/Text/Ruler`: TextRulerClass,
+  the text ruler controller): ctest `library.ruler` steps 9 to 11 (the
+  margins, tabs, default tabs and the selected tab's arrow drawn; tabs
+  set, moved, cleared, copied and the margins moved with the mouse;
+  the rounding to ruler marks) and `library.ui.boot` steps 361 to 364.
+  Open: the color controllers (after the color library); quick
+  transfer; widows and orphans, sections.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

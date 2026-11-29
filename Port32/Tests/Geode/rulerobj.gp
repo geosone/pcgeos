@@ -13,6 +13,7 @@ class  ROProcessClass
 library geos
 library ui
 library ruler
+library text
 resource ROObjects object
 export roState
 export ROStep
