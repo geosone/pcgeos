@@ -86,8 +86,9 @@ static void ElementArrayUnlock(MemHandle vm, Boolean dirty)
 
 static word ElementSize(TextRunKind kind)
 {
-    return kind == TRK_CHAR_ATTR ? sizeof(VisTextCharAttr)
-				 : sizeof(VisTextMaxParaAttr);
+    return kind == TRK_CHAR_ATTR ? sizeof(VisTextCharAttr) :
+	   kind == TRK_GRAPHIC ? sizeof(VisTextGraphic)
+			       : sizeof(VisTextMaxParaAttr);
 }
 
 /* GetElement */
@@ -128,13 +129,81 @@ void TA_RunsElementAddRef(const TextRuns *r, word token)
     ElementArrayUnlock(vm, TRUE);
 }
 
-/* RemoveElement */
+/* (TG_GraphicRunDelete as the callback of a graphic's last reference:
+ * the file in the callback's data) */
+static void GraphicDeleteCallback(void *element, dword file)
+{
+    TG_GraphicRunDelete((VMFileHandle) file, element);
+}
+
+/* RemoveElement: a graphic's data freed with its last reference */
 void TA_RunsRemoveElement(const TextRuns *r, word token)
 {
     MemHandle vm;
+    optr a = ElementArrayLock(r, &vm);
+    TextElementArrayHeader *h = LMemDeref(a);
 
-    ElementArrayRemoveReference(ElementArrayLock(r, &vm), token, 0, NULL);
+    if (h->TEAH_arrayType == TAT_GRAPHICS)
+	ElementArrayRemoveReference(a, token, r->TR_file,
+				    GraphicDeleteCallback);
+    else
+	ElementArrayRemoveReference(a, token, 0, NULL);
     ElementArrayUnlock(vm, TRUE);
+}
+
+/* the files and the block of TG_CompareGraphics, for its callback */
+typedef struct {
+    VMFileHandle	GC_source;	/* the graphic added's */
+    VMFileHandle	GC_dest;	/* the array's */
+    optr		GC_array;
+} GraphicCompare;
+
+static Boolean GraphicCompareCallback(void *add, void *inArray, dword data)
+{
+    GraphicCompare *c = (GraphicCompare *) (uintptr_t) data;
+
+    return TG_CompareGraphics(inArray, c->GC_dest, add, c->GC_source,
+			      c->GC_array);
+}
+
+/*
+ * AddGraphicElement: the graphic's token, with a reference more; the
+ * same graphic (TG_CompareGraphics) is shared, a new one gets its data
+ * copied into the object's file (TG_CopyGraphic)
+ */
+word TA_AddGraphicElement(optr o, VisTextGraphic *g, VMFileHandle source)
+{
+    TextRuns r;
+    MemHandle vm;
+    optr a;
+    GraphicCompare c;
+    Boolean added;
+    word t;
+
+    TA_RunsOf(o, TRK_GRAPHIC, &r);
+    a = ElementArrayLock(&r, &vm);
+    c.GC_source = source;
+    c.GC_dest = r.TR_file;
+    c.GC_array = a;
+    t = ElementArrayAddElementSized(a, g, sizeof(*g),
+				    (dword) (uintptr_t) &c,
+				    GraphicCompareCallback);
+    /* (a new element has one reference: the asm's carry) */
+    {
+	RefElementHeader *e = ChunkArrayElementToPtr(a, t, NULL);
+
+	added = e->REH_refCount.WAAH_low == 1 &&
+		e->REH_refCount.WAAH_high == 0;
+    }
+    if (added) {
+	VisTextGraphic *e;
+
+	TG_CopyGraphic(r.TR_file, source, g);
+	e = ChunkArrayElementToPtr(a, t, NULL);
+	e->VTG_vmChain = g->VTG_vmChain;
+    }
+    ElementArrayUnlock(vm, TRUE);
+    return t;
 }
 
 /* (the object's elements of a kind) */

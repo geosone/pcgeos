@@ -27,6 +27,7 @@
 #include <hugearr.h>
 #include <dbase.h>
 #include <geoworks.h>
+#include <gstring.h>
 
 typedef struct {
     GeodeHandle	TOS_process;
@@ -56,6 +57,7 @@ typedef struct {
     word	TOS_styles[4];		/* of step 26 */
     word	TOS_undo[8];		/* of step 27 */
     word	TOS_keep[8];		/* of step 37 */
+    word	TOS_graphic[8];		/* of step 38 */
 } TOState;
 
 TOState toState;
@@ -565,6 +567,104 @@ static optr KeepText(MemHandle *mh, word lead, VisTextParaAttrAttributes attrs,
 #define KEEP_TWO_TWO	((1 << VTKI_TOP_LINES_OFFSET) | \
 			 (1 << VTKI_BOTTOM_LINES_OFFSET))
 #define KEEP_ONE_TWO	(1 << VTKI_BOTTOM_LINES_OFFSET)
+
+/*
+ * GraphicStep: a graphic in the text (a gstring in a chunk): its
+ * character, its run, the line as high as the graphic on the baseline,
+ * the graphic drawn between the characters; deleted with its text
+ */
+static void GraphicStep(void)
+{
+    static const byte gstr[] = {
+	GSFillRect(0, 0, 6, 20),
+	GSEndString()
+    };
+    optr n = ObjInstantiate(OptrToHandle(@TOText),
+			    (ClassStruct *) &VisTextClass);
+    struct { LineInfo li; FieldInfo more[2]; } b;
+    VisTextGetLineInfoParameters gp;
+    VisTextGetLineInfoReturnValues gr;
+    VisTextGraphic g, got;
+    VisTextInstance *t;
+    ChunkHandle ch;
+    VMFileHandle vm;
+    GStateHandle gs;
+    WWFixed size;
+    char buf[8];
+    sword x, y, i, first = -1, count = 0;
+    word *runs;
+
+    size.WWF_int = 10;
+    size.WWF_frac = 0;
+    @call n::MSG_VIS_TEXT_SET_POINT_SIZE(size, TEXT_ADDRESS_PAST_END, 0);
+    @call n::MSG_VIS_SET_SIZE(80, 40);
+    @call n::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    @call n::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_GRAPHICS, 0);
+    t = ObjDerefVis(n);
+    TOCHECK(t->VTI_storageFlags & VTSF_GRAPHICS);
+    TOCHECK(ObjVarFindData(n, ATTR_VIS_TEXT_GRAPHIC_RUNS) != NULL);
+    @call n::MSG_VIS_TEXT_REPLACE_ALL_PTR("ab", 0);
+
+    ch = LMemAlloc(OptrToHandle(n), sizeof(gstr));
+    memcpy(LMemDerefHandles(OptrToHandle(n), ch), gstr, sizeof(gstr));
+    memset(&g, 0, sizeof(g));
+    g.VTG_vmChain = ch;
+    g.VTG_size.XYS_width = 6;
+    g.VTG_size.XYS_height = 20;
+    g.VTG_type = VTGT_GSTRING;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e11.WWF_int = 1;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e22.WWF_int = 1;
+    @call n::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(g, 0, 0, 1, 1);
+    (void) @call n::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    TOCHECK(LocalStringLength(buf) == 3 && buf[0] == 'a' &&
+	    (byte) buf[1] == C_GRAPHIC && buf[2] == 'b');
+    memset(&got, 0, sizeof(got));
+    @call n::MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION(&got, 1);
+    TOCHECK(got.VTG_vmChain == ch && got.VTG_size.XYS_width == 6 &&
+	    got.VTG_size.XYS_height == 20 && got.VTG_type == VTGT_GSTRING);
+
+    gp.VTGLIP_buffer = &b.li;
+    gp.VTGLIP_bsize = sizeof(b);
+    gp.VTGLIP_line = 0;
+    TOCHECK(!@call n::MSG_VIS_TEXT_GET_LINE_INFO(&gr, &gp));
+    toState.TOS_graphic[0] = b.li.LI_hgt.WBF_int;
+    toState.TOS_graphic[1] = b.li.LI_blo.WBF_int;
+    TOCHECK(b.li.LI_blo.WBF_int == 20 && b.li.LI_hgt.WBF_int > 20);
+
+    vm = VMOpen("TOGRAPH.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    TOCHECK(vm != 0);
+    (void) GrCreateBitmap(BMF_24BIT, 80, 40, vm, 0, &gs);
+    @call n::MSG_VIS_DRAW(DF_EXPOSED, gs);
+    t = ObjDerefVis(n);
+    x = (sword) (t->VI_bounds.R_left + t->VTI_lrMargin);
+    y = (sword) (t->VI_bounds.R_top + t->VTI_tbMargin);
+    /* above the characters only the graphic */
+    for (i = 0; i < 70; i++)
+	if (GrGetPoint(gs, (sword) (x + i), (sword) (y + 2)) == 0) {
+	    if (first < 0)
+		first = i;
+	    count++;
+	}
+    toState.TOS_graphic[2] = (word) first;
+    toState.TOS_graphic[3] = (word) count;
+    toState.TOS_graphic[4] = (word) GrTextWidth(gs, "a", 1);
+    TOCHECK(first == (sword) toState.TOS_graphic[4] && count == 6 &&
+	    GrGetPoint(gs, (sword) (x + first), (sword) (y + 19)) == 0);
+    GrDestroyBitmap(gs, BMD_KILL_DATA);
+    VMClose(vm, FALSE);
+
+    /* deleted: the run gone, the line as before */
+    @call n::MSG_VIS_TEXT_DELETE_ALL();
+    runs = ObjVarFindData(n, ATTR_VIS_TEXT_GRAPHIC_RUNS);
+    TOCHECK(runs != NULL);
+    if (runs)
+	TOCHECK(ChunkArrayGetCount(ConstructOptr(OptrToHandle(n), *runs))
+		== 1);
+    TOCHECK(!@call n::MSG_VIS_TEXT_GET_LINE_INFO(&gr, &gp));
+    toState.TOS_graphic[5] = b.li.LI_hgt.WBF_int;
+    TOCHECK(b.li.LI_hgt.WBF_int < 20);
+    @call n::MSG_META_OBJ_FREE();
+}
 
 static void KeepStep(void)
 {
@@ -2273,6 +2373,9 @@ static void KeepStep(void)
 	break;
     case 37:
 	KeepStep();
+	break;
+    case 38:
+	GraphicStep();
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);

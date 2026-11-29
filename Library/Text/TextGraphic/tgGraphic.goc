@@ -1,0 +1,213 @@
+/*
+ * tgGraphic.goc -- after tgGraphic.asm: the graphics in the text, their
+ * size (TG_GraphicRunSize), drawn (TG_GraphicRunDraw: a gstring of the
+ * object's file, of a DB item or of a chunk; a variable graphic by
+ * MSG_VIS_TEXT_GRAPHIC_VARIABLE_DRAW), deleted with their element
+ * (TG_GraphicRunDelete), and MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION.
+ *
+ * A variable graphic (VTGT_VARIABLE, its size 0) is the string the
+ * document gives for it (MSG_GEN_DOCUMENT_GET_VARIABLE up the visual
+ * tree, "#" if none answers), in the text's attributes.
+ *
+ * Port32 (Port32/ABI.md section 13af), not yet: printing with variable
+ * graphics (TG_IfVariableGraphicsThenRecalc, TG_RecalcAfterPrint).
+ */
+@include "textInt.goh"
+@include <Objects/gDocC.goh>
+#include <vm.h>
+#include <dbase.h>
+#include <gstring.h>
+
+/* TG_GraphicRunSize: the graphic at the position, its width and height
+ * (a variable one's by MSG_VIS_TEXT_GRAPHIC_VARIABLE_SIZE) */
+void TG_GraphicRunSize(optr o, dword pos, word *width, word *height)
+{
+    VisTextGraphic g;
+
+    TA_GetGraphicForPosition(o, pos, &g);
+    *width = g.VTG_size.XYS_width;
+    *height = g.VTG_size.XYS_height;
+    if (!*width && !*height) {
+	SizeAsDWord s;
+
+	EC_ERROR_IF(g.VTG_type != VTGT_VARIABLE, -1);
+	s = @call o::MSG_VIS_TEXT_GRAPHIC_VARIABLE_SIZE(VT(o)->VTI_gstate,
+							&g);
+	*width = DWORD_WIDTH(s);
+	*height = DWORD_HEIGHT(s);
+    }
+}
+
+/*
+ * CalculatePositionInSpace: the current position of the gstate in the
+ * document (the current transformation less the default one, if the
+ * gstate has no window)
+ */
+static void CalculatePositionInSpace(GStateHandle gs, PointDWord *p)
+{
+    TransMatrix cur, def;
+
+    GrGetTransform(gs, &cur);
+    p->PD_x = cur.TM_e31.DWF_int;
+    p->PD_y = cur.TM_e32.DWF_int;
+    if (GrGetWinHandle(gs))
+	return;
+    GrSaveTransform(gs);
+    GrSetDefaultTransform(gs);
+    GrGetTransform(gs, &def);
+    GrRestoreTransform(gs);
+    p->PD_x -= def.TM_e31.DWF_int;
+    p->PD_y -= def.TM_e32.DWF_int;
+}
+
+/* GetVariableString: the document's string for a variable graphic, "#"
+ * if none answers */
+static void GetVariableString(optr o, GStateHandle gs, VisTextGraphic *g,
+			      char *buf)
+{
+    GenDocumentGetVariableParams p;
+    EventHandle ev;
+
+    buf[0] = '#';
+    buf[1] = 0;
+    p.GDGVP_object = o;
+    p.GDGVP_graphic = g;
+    p.GDGVP_buffer = buf;
+    CalculatePositionInSpace(gs, &p.GDGVP_position);
+    ev = @record GenDocumentClass::MSG_GEN_DOCUMENT_GET_VARIABLE(&p);
+    @call o::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+}
+
+/* VisTextGraphicVariableSize: the width of the string, no height */
+@extern method VisTextClass, MSG_VIS_TEXT_GRAPHIC_VARIABLE_SIZE
+{
+    char buf[GEN_DOCUMENT_GET_VARIABLE_BUFFER_SIZE];
+
+    (void) pself;
+    GetVariableString(oself, gstate, graphic, buf);
+    return MAKE_SIZE_DWORD(GrTextWidth(gstate, buf, 0), 0);
+}
+
+/* VisTextGraphicVariableDraw: the string drawn at the current position;
+ * its width, no height */
+@extern method VisTextClass, MSG_VIS_TEXT_GRAPHIC_VARIABLE_DRAW
+{
+    char buf[GEN_DOCUMENT_GET_VARIABLE_BUFFER_SIZE];
+
+    (void) pself;
+    GetVariableString(oself, gstate, graphic, buf);
+    GrDrawTextAtCP(gstate, buf, 0);
+    return MAKE_SIZE_DWORD(GrTextWidth(gstate, buf, 0), 0);
+}
+
+/* DrawGraphicGString: the graphic's gstring transformed and moved by
+ * its offset, drawn at the current position */
+static void DrawGraphicGString(optr o, GStateHandle gs, VisTextGraphic *g)
+{
+    word hi = (word) (g->VTG_vmChain >> 16), lo = (word) g->VTG_vmChain;
+    GStateHandle str;
+    word last;
+
+    GrApplyTransform(gs, &g->VTG_data.VTGD_gstring.VTGG_tmatrix);
+    GrRelMoveTo(gs, (WWFixedAsDWord) g->VTG_data.VTGD_gstring.
+				VTGG_drawOffset.XYO_x << 16,
+		(WWFixedAsDWord) g->VTG_data.VTGD_gstring.
+				VTGG_drawOffset.XYO_y << 16);
+    if (hi && !lo) {
+	/* a VM chain of the object's file */
+	str = GrLoadGString(T_GetVMFile(o), GST_VMEM, hi);
+	(void) GrDrawGStringAtCP(gs, str, 0, &last);
+	GrDestroyGString(str, 0, GSKT_LEAVE_DATA);
+    } else if (hi) {
+	/* a DB item */
+	void *p = DBLock(T_GetVMFile(o), hi, lo);
+
+	str = GrLoadGStringPtr(p);
+	(void) GrDrawGStringAtCP(gs, str, 0, &last);
+	GrDestroyGString(str, 0, GSKT_LEAVE_DATA);
+	DBUnlock(p);
+    } else if (lo) {
+	/* a chunk of the object's block */
+	str = GrLoadGStringPtr(LMemDerefHandles(OptrToHandle(o), lo));
+	(void) GrDrawGStringAtCP(gs, str, 0, &last);
+	GrDestroyGString(str, 0, GSKT_LEAVE_DATA);
+    }
+}
+
+/*
+ * TG_GraphicRunDraw: the graphic at the position drawn at the current
+ * position of the gstate (the top of the line), its bottom on the
+ * baseline, in the text's color (lines and areas too); a rectangle in
+ * its place if the object does not show graphics (VTF_DONT_SHOW_GRAPHICS).
+ * Its width and height.
+ */
+void TG_GraphicRunDraw(optr o, GStateHandle gs, sword baseline, dword pos,
+		       word *width, word *height)
+{
+    VisTextGraphic g;
+    RGBColorAsDWord c;
+    word w, h;
+
+    GrSaveState(gs);
+    c = GrGetTextColor(gs);
+    GrSetLineColor(gs, CF_RGB, RGB_RED(c), RGB_GREEN(c), RGB_BLUE(c));
+    GrSetAreaColor(gs, CF_RGB, RGB_RED(c), RGB_GREEN(c), RGB_BLUE(c));
+    GrSetAreaMaskSys(gs, SDM_100);
+    TA_GetGraphicForPosition(o, pos, &g);
+    if (g.VTG_flags & VTGF_DRAW_FROM_BASELINE)
+	GrSetTextMode(gs, TM_DRAW_BASE, TM_DRAW_BOTTOM | TM_DRAW_ACCENT |
+					TM_DRAW_OPTIONAL_HYPHENS);
+    else
+	GrSetTextMode(gs, 0, TM_DRAW_BASE | TM_DRAW_BOTTOM |
+			     TM_DRAW_ACCENT | TM_DRAW_OPTIONAL_HYPHENS);
+    GrRelMoveTo(gs, 0, (WWFixedAsDWord) (sword) (baseline -
+						 g.VTG_size.XYS_height) << 16);
+    w = g.VTG_size.XYS_width;
+    h = g.VTG_size.XYS_height;
+    if (@call o::MSG_VIS_TEXT_GET_FEATURES() & VTF_DONT_SHOW_GRAPHICS) {
+	/* a rectangle in its place */
+	XYValueAsDWord p;
+	sword x, y;
+
+	GrSetAreaColor(gs, CF_INDEX, C_LIGHT_GRAY, 0, 0);
+	GrSetLineColor(gs, CF_INDEX, C_DARK_GRAY, 0, 0);
+	if (!w) {
+	    SizeAsDWord s = @call o::MSG_VIS_TEXT_GRAPHIC_VARIABLE_SIZE(gs,
+									&g);
+
+	    w = DWORD_WIDTH(s);
+	    h = DWORD_HEIGHT(s);
+	}
+	p = GrGetCurPos(gs);
+	x = DWORD_X(p);
+	y = DWORD_Y(p);
+	GrFillRect(gs, x, y, x + w - 1, y + h - 1);
+	GrDrawRect(gs, x, y, x + w - 1, y + h - 1);
+    } else if (g.VTG_type == VTGT_VARIABLE) {
+	SizeAsDWord s = @call o::MSG_VIS_TEXT_GRAPHIC_VARIABLE_DRAW(gs, &g);
+
+	if (!w) {
+	    w = DWORD_WIDTH(s);
+	    h = DWORD_HEIGHT(s);
+	}
+    } else
+	DrawGraphicGString(o, gs, &g);
+    GrRestoreState(gs);
+    *width = w;
+    *height = h;
+}
+
+/* TG_GraphicRunDelete: a graphic element's VM chain freed (its last
+ * reference gone) */
+void TG_GraphicRunDelete(VMFileHandle f, VisTextGraphic *g)
+{
+    if (g->VTG_vmChain >> 16)
+	VMFreeVMChain(f, g->VTG_vmChain);
+}
+
+/* VisTextGetGraphicAtPosition: the graphic at the position */
+@extern method VisTextClass, MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION
+{
+    (void) pself;
+    TA_GetGraphicForPosition(oself, position, retPtr);
+}

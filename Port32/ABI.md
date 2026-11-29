@@ -8013,6 +8013,46 @@ the test as the hardware would; the master volume.
   selection, a list color applied colors the selection only, and the
   controller shows the new color.
 
+## 13af. Graphics in the text (`Library/Text/TextGraphic`, P6)
+
+- **Beside the asm:** `TextGraphic/tgReplace.goc`
+  (`MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC`, TG_CopyGraphic,
+  TG_CompareGraphics), `TextGraphic/tgGraphic.goc` (TG_GraphicRunSize,
+  TG_GraphicRunDraw, TG_GraphicRunDelete, the variable graphics'
+  size and drawing, `MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION`); the runs in
+  `TextAttr/` (`taRunLow.goc` TA_AddGraphicAndRun, `taElement.goc`
+  TA_AddGraphicElement, `taRunQuery.goc` TA_GraphicRunLength,
+  TA_GetGraphicForPosition, `taStorage.goc` the storage,
+  `taRunManip.goc` the runs after a replacement).
+- **The graphic runs** are vardata `ATTR_VIS_TEXT_GRAPHIC_RUNS` (the
+  asm's OFFSET_FOR_GRAPHIC_RUNS), one run per C_GRAPHIC, their
+  elements `VisTextGraphic` in a TAT_GRAPHICS element array; a graphic
+  whose last reference goes frees its VM chain.
+- **A graphic replaces a dummy character:** as the asm, "x" is inserted
+  (the filter would refuse the C_GRAPHIC of an object without graphics)
+  and then made the C_GRAPHIC. A replacement makes its lines at once in
+  the port (section 13z), so the graphic asks the unsuspend to make
+  them again (`TextNoteSuspendedChange`).
+- **Lines:** the calculation's and the position's graphic callbacks
+  (`TMS_graphicCallBack`) give the graphic's size at the offset into
+  the line or field; the graphic rides on the baseline. The kernel's
+  GrDrawTextField draws no graphics: `LineDraw` splits a field at each
+  graphic (TA_GraphicRunLength) and draws it at the pen
+  (CommonFieldDraw, DrawEmbeddedGraphic).
+- **`gDocC.goh` under `GEOS_PORT32`:** `MSG_GEN_DOCUMENT_GET_VARIABLE`
+  takes a pointer to `GenDocumentGetVariableParams` (the asm's
+  registers and stack frame).
+- **The filter** refuses a C_GRAPHIC only of an object without
+  `VTSF_GRAPHICS`, as the asm.
+- **Not yet:** the undo of graphic runs, graphics in the transfer
+  format, number graphics (tgNumber), tgOptimize, the recalculation
+  of variable graphics for printing.
+- **Test:** `library.text` step 38: a gstring in a chunk inserted
+  between two characters: its character and run, the line 22 high
+  with its baseline at the graphic's height (20), the graphic drawn
+  after the first character, six pixels wide; deleted with its text,
+  its run gone, the line as before.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
