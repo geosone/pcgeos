@@ -3,4 +3,5 @@ geos_sources(text_goc
   ttStrings.goc
   ttCreate.goc
   ttHigh.goc
-  ttReplace.goc)
+  ttReplace.goc
+  ttQuick.goc)

@@ -1,0 +1,327 @@
+/*
+ * ttQuick.goc -- after ttQuick.asm: the quick transfer of a text object.
+ *
+ * A press of the move/copy button in the selection starts a quick
+ * transfer of it (an item in the clipboard's quick slot; copy only from
+ * an object that is not editable) and lets the mouse wander.  Over a
+ * text object the pointer shows what a release would do there: nothing
+ * over the transfer's own selection or where it cannot be pasted, a
+ * move within the object it came from, else a copy (the move and copy
+ * functions force one).  The release pastes the item at the offset
+ * there as one undo chain ("Quick Move", "Quick Copy"), the window and
+ * the application brought to the top, and ends the transfer; a move
+ * deletes the text where it came from: in the same object just before
+ * the paste replaces (QuickMoveSpecial, from ttReplace.goc), in another
+ * by a classed MSG_VIS_TEXT_DELETE_SELECTION to the source.
+ *
+ * Port32 (Port32/ABI.md section 13z): the paste's pasteFrame (a word,
+ * the asm's stack frame) is TT_QUICK_PASTE_FRAME for the paste of a
+ * release, whose parameters this file keeps meanwhile; a refused
+ * replacement is not told (TT_PasteCommon), so the old selection is not
+ * selected again then.
+ */
+@include "textInt.goh"
+@include <Objects/clipbrd.goh>
+@include <Objects/gProcC.goh>
+
+@extern chunk QuickCopyString;
+@extern chunk QuickMoveString;
+
+/* QUICK_TRANS_PARAMS */
+typedef struct {
+    VisTextRange		QTP_oldRange;	/* the selection */
+    VisTextRange		QTP_newRange;	/* the offset at the event */
+    Boolean			QTP_sourceEQdest;
+    optr			QTP_owner;	/* the quick item's */
+    ClipboardQuickNotifyFlags	QTP_quickFlags;
+} QuickTransParams;
+
+/* the release's paste going on (on its thread) */
+static QuickTransParams *quickFrame;
+static ThreadHandle quickThread;
+
+/* IsPositionInLine: the offset at a point; TRUE if the point is over
+ * its line's text */
+static Boolean IsPositionInLine(optr o, const PointDWFixed *p, dword *off)
+{
+    Boolean below = FALSE, over = FALSE;
+    dword line = TL_LineFromExtPosition(o, p->PDF_x.DWF_int,
+					p->PDF_y.DWF_int, &below);
+    sdword lx, ly, rel;
+    sword pos;
+
+    TL_LineToExtPosition(o, line, &lx, &ly);
+    rel = p->PDF_x.DWF_int - (lx + VT(o)->VTI_leftOffset);
+    if (below || rel > 0xffff)
+	rel = 0x7fff;
+    else if (rel < 0)
+	rel = -1;
+    *off = TL_LineTextPosition(o, line, (sword) rel, TEXT_ADDRESS_PAST_END,
+			       &pos, &over);
+    return over;
+}
+
+/*
+ * QuickTransferPositionInfo: the selection and the offset at the event;
+ * with info what a release there would do (q->QTP_quickFlags) and
+ * whether the transfer came from here; *start the flags to start one
+ * from here.  TRUE if the event is in the selection.
+ */
+static Boolean QuickTransferPositionInfo(optr o, const LargeMouseData *l,
+					 QuickTransParams *q, Boolean info,
+					 ClipboardQuickTransferFlags *start)
+{
+    ClipboardQueryArgs qa;
+    ClipboardQuickNotifyFlags dx = CQNF_NO_OPERATION;
+    Boolean inSel, cannot;
+    dword off;
+
+    TextGStateCreate(o);
+    TSL_SelectGetSelection(o, &q->QTP_oldRange.VTR_start,
+			   &q->QTP_oldRange.VTR_end);
+    inSel = IsPositionInLine(o, &l->LMD_location, &off) &&
+	    off >= q->QTP_oldRange.VTR_start &&
+	    off <= q->QTP_oldRange.VTR_end;
+    q->QTP_newRange.VTR_start = q->QTP_newRange.VTR_end = off;
+    q->QTP_sourceEQdest = FALSE;
+    q->QTP_owner = NullOptr;
+    if (info) {
+	ClipboardQueryItem(CIF_QUICK, &qa);
+	q->QTP_owner = qa.CQA_owner;
+	cannot = ClipboardTestItemFormat(qa.CQA_header,
+			FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+							CIF_TEXT));
+	if (cannot && (VT(o)->VTI_storageFlags & VTSF_GRAPHICS))
+	    cannot = ClipboardTestItemFormat(qa.CQA_header,
+			FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+							CIF_GRAPHICS_STRING));
+	if (!cannot) {
+	    if (q->QTP_owner != o) {
+		dx = CQNF_COPY;
+	    } else {
+		q->QTP_sourceEQdest = TRUE;
+		dx = inSel ? CQNF_NO_OPERATION : CQNF_MOVE;
+	    }
+	    if (dx != CQNF_NO_OPERATION) {
+		if (l->LMD_uiFunctionsActive & UIFA_MOVE)
+		    dx = CQNF_MOVE;
+		else if (l->LMD_uiFunctionsActive & UIFA_COPY)
+		    dx = CQNF_COPY;
+	    }
+	}
+	ClipboardDoneWithItem(qa.CQA_header);
+    }
+    *start = CQTF_NOTIFICATION;
+    if (!(VT(o)->VTI_state & VTS_EDITABLE)) {
+	*start |= CQTF_COPY_ONLY;
+	dx = CQNF_NO_OPERATION;
+    }
+    q->QTP_quickFlags = dx;
+    TextGStateDestroy(o);
+    return inSel;
+}
+
+/* VisTextLargeStartMoveCopy: a press in the selection starts a quick
+ * transfer of it */
+static word LargeStartMoveCopy(optr o, LargeMouseData *l)
+{
+    QuickTransParams q;
+    ClipboardQuickTransferFlags flags;
+    VMFileHandle f;
+    VMBlockHandle item;
+
+    if (!(VT(o)->VTI_state & VTS_SELECTABLE))
+	return MRF_PROCESSED;
+    TextTakeGadgetExclAndGrab(o);
+    TextMakeFocusAndTarget(o);
+    if (TR_RegionFromPoint(o, l->LMD_location.PDF_x.DWF_int,
+			   l->LMD_location.PDF_y.DWF_int) == CA_NULL_ELEMENT)
+	return MRF_REPLAY;
+    if (!QuickTransferPositionInfo(o, l, &q, FALSE, &flags))
+	return MRF_PROCESSED;
+    if (TR_CheckCrossSectionChange(o, q.QTP_oldRange.VTR_start,
+				   q.QTP_oldRange.VTR_end))
+	return MRF_PROCESSED;
+    if (ClipboardStartQuickTransfer(flags,
+				    (ClipboardQuickTransferFeedback) -1, 0, 0,
+				    NULL, o))
+	return MRF_PROCESSED;
+    f = ClipboardGetClipboardFile();
+    item = TT_GenerateTransferItem(o, f, 0, o, NULL);
+    if (ClipboardRegisterItem(BlockIDFromFileAndBlock(f, item), CIF_QUICK))
+	return MRF_PROCESSED;
+    TextTakeGadgetExclAndGrab(o);
+    @call o::MSG_VIS_VUP_ALLOW_GLOBAL_TRANSFER();
+    VT(o)->VTI_intSelFlags |= VTISF_DOING_SELECTION |
+			      VTISF_DOING_DRAG_SELECTION;
+    return MRF_PROCESSED;
+}
+
+@extern method VisTextClass, MSG_META_START_MOVE_COPY
+{
+    LargeMouseData l;
+
+    InitLargeMouseStructure(&l, xPosition, yPosition, inputState);
+    retVal->flags = LargeStartMoveCopy(oself, &l);
+}
+
+@extern method VisTextClass, MSG_META_LARGE_START_MOVE_COPY
+{
+    LargeMouseData l = *largeMouseDataStruct;
+
+    retVal->flags = LargeStartMoveCopy(oself, &l);
+}
+
+/* TT_SetClipboardQuickTransferFeedback: the pointer over the object
+ * during a quick transfer: what a release would do; outside its regions
+ * the feedback none's and the event replayed */
+word TT_SetClipboardQuickTransferFeedback(optr o, LargeMouseData *l)
+{
+    QuickTransParams q;
+    ClipboardQuickTransferFlags flags;
+    ClipboardQuickTransferFeedback c;
+
+    if (TR_RegionFromPoint(o, l->LMD_location.PDF_x.DWF_int,
+			   l->LMD_location.PDF_y.DWF_int) == CA_NULL_ELEMENT) {
+	VisTextVisLeave(o);
+	return MRF_REPLAY;
+    }
+    if (!(VT(o)->VTI_intSelFlags & VTISF_DOING_DRAG_SELECTION)) {
+	TextTakeGadgetExclAndGrab(o);
+	VT(o)->VTI_intSelFlags |= VTISF_DOING_DRAG_SELECTION;
+    }
+    (void) QuickTransferPositionInfo(o, l, &q, TRUE, &flags);
+    if (q.QTP_quickFlags & CQNF_NO_OPERATION)
+	c = CQTF_CLEAR;
+    else if (q.QTP_quickFlags & CQNF_MOVE)
+	c = CQTF_MOVE;
+    else
+	c = CQTF_COPY;
+    ClipboardSetQuickTransferFeedback(c, l->LMD_uiFunctionsActive);
+    return MRF_PROCESSED;
+}
+
+/* VisTextLargeEndMoveCopy: the release: the item pasted here (not over
+ * the selection it came from), the transfer ended */
+static word LargeEndMoveCopy(optr o, LargeMouseData *l)
+{
+    QuickTransParams q;
+    ClipboardQuickTransferFlags flags;
+    VisTextInstance *t;
+    EventHandle ev;
+    optr app;
+    dword pos;
+    Boolean error;
+
+    VisTextVisLeave(o);
+    VT(o)->VTI_intSelFlags &= ~VTISF_DOING_SELECTION;
+    VisReleaseMouse(o);
+    (void) QuickTransferPositionInfo(o, l, &q, TRUE, &flags);
+    if (!(q.QTP_quickFlags & CQNF_NO_OPERATION) &&
+	!(q.QTP_sourceEQdest &&
+	  q.QTP_newRange.VTR_start > q.QTP_oldRange.VTR_start &&
+	  q.QTP_newRange.VTR_start < q.QTP_oldRange.VTR_end)) {
+	t = VT(o);
+	t->VTI_intFlags = (byte) ((t->VTI_intFlags & ~VTIF_ADJUST_TYPE) |
+				  AT_QUICK);
+	TextGStateCreate(o);
+	TextMakeFocusAndTarget(o);
+	ev = @record GenClass::MSG_GEN_BRING_TO_TOP();
+	@call o::MSG_VIS_VUP_CALL_WIN_GROUP(ev);
+	app = GeodeGetAppObject(0);
+	if (app)
+	    @call app::MSG_GEN_BRING_TO_TOP();
+	@call o::MSG_VIS_TEXT_SELECT_RANGE(q.QTP_newRange.VTR_end,
+					   q.QTP_newRange.VTR_start);
+	/* a move later in its own object: where it lands after the
+	 * original text is gone */
+	pos = q.QTP_newRange.VTR_start;
+	if (q.QTP_sourceEQdest && !(q.QTP_quickFlags & CQNF_COPY) &&
+	    pos >= q.QTP_oldRange.VTR_end)
+	    pos -= q.QTP_oldRange.VTR_end - q.QTP_oldRange.VTR_start;
+	TU_StartChainIfUndoable(o, (q.QTP_quickFlags & CQNF_COPY) ?
+				   @QuickCopyString : @QuickMoveString);
+	quickFrame = &q;
+	quickThread = ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+	error = TT_PasteCommon(o, pos, pos, CIF_QUICK, TT_QUICK_PASTE_FRAME);
+	quickFrame = NULL;
+	TU_EndChainIfUndoable(o);
+	if (error)
+	    @call o::MSG_VIS_TEXT_SELECT_RANGE(q.QTP_oldRange.VTR_end,
+					       q.QTP_oldRange.VTR_start);
+	t = VT(o);
+	t->VTI_intFlags = (byte) ((t->VTI_intFlags & ~VTIF_ADJUST_TYPE) |
+				  AT_NORMAL);
+	TextGStateDestroy(o);
+    }
+    ClipboardEndQuickTransfer(q.QTP_quickFlags);
+    TA_SendNotification(o, VIS_TEXT_STANDARD_NOTIFICATION_FLAGS);
+    return MRF_PROCESSED;
+}
+
+@extern method VisTextClass, MSG_META_END_MOVE_COPY
+{
+    LargeMouseData l;
+
+    InitLargeMouseStructure(&l, xPosition, yPosition, inputState);
+    retVal->flags = LargeEndMoveCopy(oself, &l);
+}
+
+@extern method VisTextClass, MSG_META_LARGE_END_MOVE_COPY
+{
+    LargeMouseData l = *largeMouseDataStruct;
+
+    retVal->flags = LargeEndMoveCopy(oself, &l);
+}
+
+/*
+ * QuickMoveSpecial: before the paste of a quick move replaces: the
+ * moved text deleted where it came from (in this object at once, as a
+ * normal change; in another by its own message).  TRUE if that was
+ * refused.  pasteFrame: TT_QUICK_PASTE_FRAME for a release's paste.
+ */
+Boolean QuickMoveSpecial(optr o, word pasteFrame)
+{
+    QuickTransParams *q = quickFrame;
+    VisTextReplaceParameters p;
+    EventHandle ev;
+    byte saved;
+    Boolean error;
+
+    if (pasteFrame != TT_QUICK_PASTE_FRAME || !q ||
+	quickThread != ThreadGetInfo(0, TGIT_THREAD_HANDLE) ||
+	!(q->QTP_quickFlags & CQNF_MOVE))
+	return FALSE;
+    if (!q->QTP_sourceEQdest) {
+	ev = @record VisTextClass::MSG_VIS_TEXT_DELETE_SELECTION();
+	@call (q->QTP_owner)::MSG_META_SEND_CLASSED_EVENT(ev,
+						(TravelOption) TO_SELF);
+	return FALSE;
+    }
+    saved = VT(o)->VTI_intFlags;
+    VT(o)->VTI_intFlags = (byte) ((saved & ~VTIF_ADJUST_TYPE) | AT_NORMAL);
+    memset(&p, 0, sizeof(p));
+    p.VTRP_range = q->QTP_oldRange;
+    error = @call o::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+    VT(o)->VTI_intFlags = saved;
+    return error;
+}
+
+/* VisTextNotifyQuickTransferConcluded: the transfer from here is over */
+@extern method VisTextClass, MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED
+{
+    (void) flags;
+    VisTextVisLeave(oself);
+    VT(oself)->VTI_intSelFlags &= ~VTISF_DOING_SELECTION;
+}
+
+/* VisTextPrepForQuickTransfer: a subclass's paste does the quick move's
+ * part first */
+@extern method VisTextClass, MSG_VIS_TEXT_PREP_FOR_QUICK_TRANSFER
+{
+    (void) block;
+    (void) file;
+    (void) end;
+    (void) start;
+    return QuickMoveSpecial(oself, pasteFrame);
+}

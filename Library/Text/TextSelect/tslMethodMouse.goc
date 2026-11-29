@@ -2,109 +2,511 @@
  * tslMethodMouse.goc -- selecting with the mouse (after
  * tslMethodMouse.asm).
  *
- * A press puts the cursor where it was made (with the adjust or extend
- * function held the selection is grown to it), takes the mouse and, as
- * the UI is set up, the focus and the target; while the button is
- * held the selection follows the pointer; the release ends it.  A
- * double press selects the word.
+ * The small mouse messages are made large (InitLargeMouseStructure),
+ * the press takes the large mouse.  A press puts the cursor at the
+ * nearest valid position (with the adjust or extend function held the
+ * selection is grown to it), takes the gadget exclusive, the mouse
+ * and, as the UI is set up, the focus and the target.  A double press
+ * goes on to the next selection type: words, lines, paragraphs, then
+ * all the text.  While the button is dragged the selection follows the
+ * pointer by the selection type, never less than what the press
+ * selected; a one line object scrolls and bumps the mouse along.  The
+ * release ends it: the goal position where the cursor is, the
+ * controllers told.  Over a selectable object the pointer is the
+ * specific UI's text pointer; with the move/copy function the quick
+ * transfer's feedback (ttQuick.goc).
  *
- * Port32 (Port32/ABI.md section 13z): small objects and the small
- * mouse messages.  Not yet: the large ones, selection by words, lines
- * and paragraphs while dragging (a triple press and more), quick
- * transfer, ink, the pointer image over text, scrolling while
- * selecting.
+ * Port32 (Port32/ABI.md section 13z):
+ *   - small MSG_META_DRAG_SELECT and MSG_META_END_SELECT are handled
+ *     like the large ones (the asm got only the large ones, after its
+ *     large grab);
+ *   - the selection on the screen is redrawn as a whole
+ *     (UpdateSelectedArea inverted the difference);
+ *   - not yet: ink (CheckForInk answers no ink), handwriting macros,
+ *     right to left.
  */
 @include "textInt.goh"
+#include <Internal/specUI.h>
 
-/* ComputeEventPositionAndOffset: the offset at a position in the
- * object's parent's coordinates */
-static dword OffsetAtPosition(optr o, sword x, sword y)
+/* ------------------------------------------------------------------- */
+
+/* InitLargeMouseStructure: a small mouse event as a large one */
+void InitLargeMouseStructure(LargeMouseData *l, sword x, sword y,
+			     word inputState)
 {
-    VisTextInstance *t = VT(o);
-    VisInstance *v = (VisInstance *) t;
-    dword line, off, end;
+    memset(l, 0, sizeof(*l));
+    l->LMD_location.PDF_x.DWF_int = x;
+    l->LMD_location.PDF_y.DWF_int = y;
+    l->LMD_buttonInfo = (byte) inputState;
+    l->LMD_uiFunctionsActive = (UIFunctionsActive) (inputState >> 8);
+}
+
+/* GetPtrImageAndMouseFlags: the specific UI's pointer over text */
+typedef optr SpecGetTextPointerImageRoutine(void);
+
+word GetPtrImageAndMouseFlags(MouseReturnParams *ret)
+{
+    SpecGetTextPointerImageRoutine *r = (SpecGetTextPointerImageRoutine *)
+	ProcGetLibraryEntry(UserGetSpecificUI(), SPIR_GET_TEXT_POINTER_IMAGE);
+
+    ret->ptrImage = r ? r() : NullOptr;
+    return MRF_PROCESSED | MRF_SET_POINTER_IMAGE;
+}
+
+/* CheckForInk: TRUE if a press could be ink (Port32: no pen) */
+Boolean CheckForInk(optr o)
+{
+    (void) o;
+    return FALSE;
+}
+
+/* AdjustEventForSingleLineObject: a one line object takes an event
+ * above or below its line as on it */
+void AdjustEventForSingleLineObject(optr o, LargeMouseData *l)
+{
+    PointDWord tl;
+    WBFixed h;
+    sdword *y = &l->LMD_location.PDF_y.DWF_int;
+
+    if (!(VT(o)->VTI_state & VTS_ONE_LINE))
+	return;
+    TR_RegionGetTopLeft(o, 0, &tl);
+    if (*y < tl.PD_y)
+	*y = tl.PD_y;
+    h = TL_LineGetHeight(o, 0);
+    tl.PD_y += h.WBF_int - 1;
+    if (*y > tl.PD_y)
+	*y = tl.PD_y;
+}
+
+/*
+ * TSL_FigureNearestValidCoord: the offset nearest a point, the point
+ * moved there (the line's top, the offset's left edge); below the last
+ * line the end of that line
+ */
+dword TSL_FigureNearestValidCoord(optr o, PointDWFixed *p)
+{
+    Boolean below = FALSE;
+    dword line = TL_LineFromExtPosition(o, p->PDF_x.DWF_int,
+					p->PDF_y.DWF_int, &below);
+    sdword lx, ly, rel;
+    dword off, end;
     sword pos;
 
-    x = (sword) (x - v->VI_bounds.R_left - t->VTI_lrMargin -
-		 t->VTI_leftOffset);
-    y = (sword) (y - v->VI_bounds.R_top - t->VTI_tbMargin);
-    line = TL_LineFromPosition(o, 0, (sword) (y < 0 ? 0 : y), NULL);
-    x = (sword) (x - TL_LineGetLeftEdge(o, line));
-    off = TL_LineTextPosition(o, line, x, TEXT_ADDRESS_PAST_END, &pos,
-			      NULL);
+    TL_LineToExtPosition(o, line, &lx, &ly);
+    p->PDF_y.DWF_int = ly;
+    lx += VT(o)->VTI_leftOffset;
+    rel = p->PDF_x.DWF_int - lx;
+    p->PDF_x.DWF_int = lx;
+    if (below || rel > 0x7fff)
+	rel = 0x7fff;
+    else if (rel < 0)
+	rel = 0;
+    off = TL_LineTextPosition(o, line, (sword) rel, TEXT_ADDRESS_PAST_END,
+			      &pos, NULL);
+    /* (not past the line's last cursor position) */
     end = TSL_LineCursorEnd(o, line);
-    return off > end ? end : off;
+    if (off > end)
+	off = end;
+    p->PDF_x.DWF_int += pos;
+    return off;
 }
 
-/* VisTextStartSelect */
+/* ComputeEventPositionAndOffset (the event's): the offset at the
+ * event, the event moved to it; *same if it is where the last was */
+static dword EventOffset(optr o, LargeMouseData *l, Boolean *same)
+{
+    dword off = TSL_FigureNearestValidCoord(o, &l->LMD_location);
+
+    *same = off == VT(o)->VTI_lastOffset;
+    VT(o)->VTI_lastOffset = off;
+    return off;
+}
+
+/* TextTakeGadgetExclAndGrab: the gadget exclusive and the large mouse */
+void TextTakeGadgetExclAndGrab(optr o)
+{
+    optr parent = VisFindParent(o);
+
+    if (parent)
+	@call parent::MSG_VIS_TAKE_GADGET_EXCL(o);
+    VisGrabLargeMouse(o);
+}
+
+/* ------------------------------------------------------------------- */
+
+/* LineUnderPosition: the line at a point, its carriage return included */
+static void LineUnderPosition(optr o, sdword x, sdword y, dword *start,
+			      dword *end)
+{
+    dword line = TL_LineFromExtPosition(o, x, y, NULL);
+
+    *start = TL_LineToOffsetStart(o, line);
+    *end = TL_LineToOffsetVeryEnd(o, line);
+}
+
+/* SelectByModeWord: from the word edge before the earlier to the one
+ * after the later; a press on an edge selects the word there */
+static void SelectByModeWord(optr o, dword *fixed, dword *adjust)
+{
+    Boolean right;
+
+    if (*fixed == *adjust && IsWordEdge(o, *fixed, &right)) {
+	if (right)
+	    *adjust = FindNextWordEdge(o, *fixed);
+	else
+	    *fixed = FindPreviousWordEdge(o, *fixed);
+	return;
+    }
+    if (*fixed > *adjust) {
+	*adjust = FindWordEdgeBackwards(o, *adjust);
+	*fixed = FindWordEdgeForwards(o, *fixed);
+    } else {
+	*fixed = FindWordEdgeBackwards(o, *fixed);
+	*adjust = FindWordEdgeForwards(o, *adjust);
+    }
+}
+
+/* SelectByModeLine: the lines from the press's to the event's */
+static void SelectByModeLine(optr o, const LargeMouseData *l, dword *a,
+			     dword *b)
+{
+    VisTextInstance *t = VT(o);
+    dword s1, e1, s2, e2;
+    Boolean swap = FALSE;
+
+    LineUnderPosition(o, t->VTI_startEventPos.PD_x,
+		      t->VTI_startEventPos.PD_y, &s1, &e1);
+    LineUnderPosition(o, l->LMD_location.PDF_x.DWF_int,
+		      l->LMD_location.PDF_y.DWF_int, &s2, &e2);
+    if (s2 > s1) {
+	s2 = s1;
+	swap = TRUE;
+    }
+    if (e2 < e1) {
+	e2 = e1;
+	swap = FALSE;
+    }
+    *a = swap ? e2 : s2;
+    *b = swap ? s2 : e2;
+}
+
+/* SelectByModePara: from the paragraph edge before the earlier to the
+ * one after the later */
+static void SelectByModePara(optr o, dword *fixed, dword *adjust)
+{
+    if (*fixed > *adjust) {
+	*adjust = FindParagraphEdgeBackwards(o, *adjust);
+	*fixed = FindParagraphEdgeForwards(o, *fixed);
+    } else {
+	*fixed = FindParagraphEdgeBackwards(o, *fixed);
+	*adjust = FindParagraphEdgeForwards(o, *adjust);
+    }
+}
+
+/* AdjustForLastChar: a line selection does not take a section or page
+ * break at its end */
+static void AdjustForLastChar(optr o, dword start, dword *end)
+{
+    word c;
+
+    if (start == *end)
+	return;
+    c = TS_GetCharAtOffset(o, *end - 1);
+    if (c == C_CTRL_K || c == C_CTRL_L)	/* section, page break */
+	(*end)--;
+}
+
+/*
+ * SelectRangeByMode: the selection from a fixed to an adjusted offset
+ * by the selection type, never less than the minimum selection (made
+ * from the fixed offset first with setMin)
+ */
+static void SelectRangeByMode(optr o, dword fixed, dword adjust,
+			      Boolean setMin, const LargeMouseData *l)
+{
+    word type = VT(o)->VTI_intSelFlags & VTISF_SELECTION_TYPE;
+    dword s, e, show;
+    VisTextInstance *t;
+
+    if (setMin) {
+	s = e = fixed;
+	switch (type) {
+	case ST_DOING_WORD_SELECTION:
+	    SelectByModeWord(o, &s, &e);
+	    if (s > e) {
+		dword x = s;
+
+		s = e;
+		e = x;
+	    }
+	    break;
+	case ST_DOING_LINE_SELECTION:
+	    LineUnderPosition(o, VT(o)->VTI_startEventPos.PD_x,
+			      VT(o)->VTI_startEventPos.PD_y, &s, &e);
+	    break;
+	case ST_DOING_PARA_SELECTION:
+	    ParagraphUnderPoint(o, fixed, &s, &e);
+	    break;
+	}
+	t = VT(o);
+	t->VTI_selectMinStart = s;
+	t->VTI_selectMinEnd = e;
+    }
+    switch (type) {
+    case ST_DOING_WORD_SELECTION:
+	SelectByModeWord(o, &fixed, &adjust);
+	break;
+    case ST_DOING_LINE_SELECTION:
+	SelectByModeLine(o, l, &fixed, &adjust);
+	break;
+    case ST_DOING_PARA_SELECTION:
+	SelectByModePara(o, &fixed, &adjust);
+	break;
+    }
+    show = adjust;
+    /* IncludeMinimumSelection */
+    s = fixed < adjust ? fixed : adjust;
+    e = fixed < adjust ? adjust : fixed;
+    t = VT(o);
+    if (s > t->VTI_selectMinStart)
+	s = t->VTI_selectMinStart;
+    if (e < t->VTI_selectMinEnd)
+	e = t->VTI_selectMinEnd;
+    if (type == ST_DOING_LINE_SELECTION)
+	AdjustForLastChar(o, s, &e);
+    /* UpdateSelectedArea */
+    SetShown(o, s, e, show);
+}
+
+/* SelectCursor (the mouse's): a cursor at the offset, the press's
+ * position kept for line selection */
+static void MouseSelectCursor(optr o, dword off, const LargeMouseData *l)
+{
+    VisTextInstance *t;
+
+    SelectCursor(o, off, FALSE);
+    t = VT(o);
+    t->VTI_startEventPos.PD_x = l->LMD_location.PDF_x.DWF_int;
+    t->VTI_startEventPos.PD_y = l->LMD_location.PDF_y.DWF_int;
+    CursorForceOn(o);
+}
+
+/*
+ * StartSelectNoAdjust: a press: a cursor; a double press the next
+ * selection type, from char to word, line, paragraph and then all the
+ * text (TRUE: that, the mouse let go)
+ */
+static Boolean StartSelectNoAdjust(optr o, dword off,
+				   const LargeMouseData *l)
+{
+    VisTextInstance *t;
+    byte type;
+
+    if (!(l->LMD_buttonInfo & BI_DOUBLE_PRESS)) {
+	MouseSelectCursor(o, off, l);
+	return FALSE;
+    }
+    t = VT(o);
+    type = (byte) ((t->VTI_intSelFlags + 1) & VTISF_SELECTION_TYPE);
+    t->VTI_intSelFlags = (byte) ((t->VTI_intSelFlags &
+				  ~VTISF_SELECTION_TYPE) | type);
+    if (!type) {
+	@call o::MSG_VIS_TEXT_SELECT_ALL();
+	VisReleaseMouse(o);
+	VT(o)->VTI_intSelFlags &= ~(VTISF_DOING_SELECTION |
+				    VTISF_DOING_DRAG_SELECTION);
+	return TRUE;
+    }
+    SelectRangeByMode(o, off, off, TRUE, l);
+    return FALSE;
+}
+
+/* StartSelectAdjust (the mouse's): the selection from its fixed end to
+ * the offset by the selection type */
+static void MouseSelectAdjust(optr o, dword off, const LargeMouseData *l)
+{
+    SelectRangeByMode(o, SelectGetFixedPosition(o), off, FALSE, l);
+}
+
+/* ------------------------------------------------------------------- */
+
+/* VisTextLargeStartSelect */
+static word LargeStartSelect(optr o, LargeMouseData *l,
+			     MouseReturnParams *ret)
+{
+    dword off;
+    Boolean same, all = FALSE;
+    word flags = MRF_PROCESSED;
+
+    TextGStateCreate(o);
+    if ((VT(o)->VTI_state & VTS_SELECTABLE) && TextCheckCanDraw(o)) {
+	AdjustEventForSingleLineObject(o, l);
+	if (TR_RegionFromPoint(o, l->LMD_location.PDF_x.DWF_int,
+			       l->LMD_location.PDF_y.DWF_int) ==
+	    CA_NULL_ELEMENT) {
+	    TextGStateDestroy(o);
+	    return MRF_REPLAY;
+	}
+	VT(o)->VTI_intSelFlags |= VTISF_DOING_SELECTION;
+	TextTakeGadgetExclAndGrab(o);
+	TextMakeFocusAndTarget(o);
+	off = EventOffset(o, l, &same);
+	if (l->LMD_uiFunctionsActive & (UIFA_ADJUST | UIFA_EXTEND))
+	    MouseSelectAdjust(o, off, l);
+	else
+	    all = StartSelectNoAdjust(o, off, l);
+    }
+    TextGStateDestroy(o);
+    if (CheckForInk(o) && !all && (VT(o)->VTI_state & VTS_SELECTABLE))
+	flags = GetPtrImageAndMouseFlags(ret);
+    return flags;
+}
+
 @extern method VisTextClass, MSG_META_START_SELECT
 {
-    optr parent;
-    dword off;
+    LargeMouseData l;
 
-    retVal->flags = MRF_PROCESSED;
-    if (!(pself->VTI_state & VTS_SELECTABLE))
-	return;
-    TextGStateCreate(oself);
-    if (!TextCheckCanDraw(oself)) {
-	TextGStateDestroy(oself);
-	return;
-    }
-    VT(oself)->VTI_intSelFlags |= VTISF_DOING_SELECTION;
-    /* TextTakeGadgetExclAndGrab, TextMakeFocusAndTarget */
-    parent = VisFindParent(oself);
-    if (parent)
-	@call parent::MSG_VIS_TAKE_GADGET_EXCL(oself);
-    VisGrabMouse(oself);
-    if (FlowGetUIButtonFlags() & UIBF_CLICK_TO_TYPE)
-	@call oself::MSG_META_GRAB_FOCUS_EXCL();
-    if (VT(oself)->VTI_state & VTS_TARGETABLE)
-	@call oself::MSG_META_GRAB_TARGET_EXCL();
-    off = OffsetAtPosition(oself, xPosition, yPosition);
-    if ((inputState >> 8) & (UIFA_ADJUST | UIFA_EXTEND))
-	StartSelectAdjust(oself, off);
-    else {
-	SelectCursor(oself, off, TRUE);
-	if (inputState & BI_DOUBLE_PRESS)
-	    (void) TSL_HandleKbdShortcut(oself, VTKF_SELECT_WORD);
-    }
-    /* (a cursor just placed is to be seen) */
-    CursorForceOn(oself);
-    TextGStateDestroy(oself);
+    InitLargeMouseStructure(&l, xPosition, yPosition, inputState);
+    retVal->flags = LargeStartSelect(oself, &l, retVal);
 }
 
-/* VisTextPtr: selecting: the selection to the pointer */
-@extern method VisTextClass, MSG_META_PTR
+@extern method VisTextClass, MSG_META_LARGE_START_SELECT
 {
-    (void) inputState;
-    retVal->flags = MRF_PROCESSED;
-    if (!(pself->VTI_intSelFlags & VTISF_DOING_SELECTION))
-	return;
-    TextGStateCreate(oself);
-    if (TextCheckCanDraw(oself)) {
-	VT(oself)->VTI_intSelFlags |= VTISF_DOING_DRAG_SELECTION;
-	StartSelectAdjust(oself, OffsetAtPosition(oself, xPosition,
-						 yPosition));
-    }
-    TextGStateDestroy(oself);
+    LargeMouseData l = *largeMouseDataStruct;
+
+    retVal->flags = LargeStartSelect(oself, &l, retVal);
+}
+
+/* VisTextLargeDragSelect: dragging: the pointer events select */
+static word LargeDragSelect(optr o)
+{
+    VT(o)->VTI_intSelFlags |= VTISF_DOING_DRAG_SELECTION;
+    return MRF_PROCESSED;
+}
+
+@extern method VisTextClass, MSG_META_LARGE_DRAG_SELECT
+{
+    (void) largeMouseDataStruct;
+    retVal->flags = LargeDragSelect(oself);
+}
+
+@extern method VisTextClass, MSG_META_DRAG_SELECT
+{
+    (void) xPosition; (void) yPosition; (void) inputState;
+    retVal->flags = LargeDragSelect(oself);
 }
 
 /* VisTextLargeEndSelect */
+static word LargeEndSelect(optr o)
+{
+    VisTextInstance *t;
+
+    TextGStateCreate(o);
+    t = VT(o);
+    if (t->VTI_intSelFlags & VTISF_DOING_SELECTION) {
+	t->VTI_goalPosition = t->VTI_cursorPos.P_x;
+	t->VTI_intSelFlags &= ~(VTISF_DOING_SELECTION |
+				VTISF_DOING_DRAG_SELECTION);
+	VisReleaseMouse(o);
+	TA_UpdateRunsForSelectionChange(o);
+	TA_SendNotification(o, VIS_TEXT_STANDARD_NOTIFICATION_FLAGS);
+	SendAbortSearchSpellNotification(o);
+    }
+    TextGStateDestroy(o);
+    return CheckForInk(o) ? MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE
+			  : MRF_PROCESSED;
+}
+
+@extern method VisTextClass, MSG_META_LARGE_END_SELECT
+{
+    (void) largeMouseDataStruct;
+    retVal->flags = LargeEndSelect(oself);
+}
+
 @extern method VisTextClass, MSG_META_END_SELECT
 {
     (void) xPosition; (void) yPosition; (void) inputState;
-    retVal->flags = MRF_PROCESSED;
-    if (!(pself->VTI_intSelFlags & VTISF_DOING_SELECTION))
-	return;
-    pself->VTI_goalPosition = pself->VTI_cursorPos.P_x;
-    pself->VTI_intSelFlags &= ~(VTISF_DOING_SELECTION |
-				VTISF_DOING_DRAG_SELECTION);
-    VisReleaseMouse(oself);
-    TA_SendNotification(oself, VIS_TEXT_STANDARD_NOTIFICATION_FLAGS);
+    retVal->flags = LargeEndSelect(oself);
 }
 
-/* ComputeEventPositionAndOffset: the offset on a line nearest the
- * goal position */
+/* TSL_HandlePtrEvent: dragging: the selection to the event (if it
+ * moved to another offset); a one line object shows it, and the mouse
+ * goes along when that scrolled */
+static void HandlePtrEvent(optr o, LargeMouseData *l)
+{
+    Boolean same;
+    dword off;
+    sword before;
+
+    AdjustEventForSingleLineObject(o, l);
+    TextGStateCreate(o);
+    if (TextCheckCanDraw(o)) {
+	off = EventOffset(o, l, &same);
+	if (!same) {
+	    MouseSelectAdjust(o, off, l);
+	    before = VT(o)->VTI_leftOffset;
+	    if (VT(o)->VTI_state & VTS_ONE_LINE)
+		TextCallShowSelection(o, off, VTSSF_DRAGGING);
+	    /* BumpMouseOnSingleLineObject */
+	    if (VT(o)->VTI_leftOffset != before)
+		@call o::MSG_VIS_VUP_BUMP_MOUSE(
+			(word) (VT(o)->VTI_leftOffset - before), 0);
+	}
+    }
+    TextGStateDestroy(o);
+}
+
+/* VisTextLargePtr */
+static word LargePtr(optr o, LargeMouseData *l, MouseReturnParams *ret)
+{
+    if (l->LMD_uiFunctionsActive & UIFA_MOVE_COPY)
+	return TT_SetClipboardQuickTransferFeedback(o, l);
+    if (!(VT(o)->VTI_state & VTS_SELECTABLE))
+	return MRF_PROCESSED;
+    if ((l->LMD_uiFunctionsActive & UIFA_SELECT) &&
+	(VT(o)->VTI_intSelFlags & VTISF_DOING_DRAG_SELECTION)) {
+	HandlePtrEvent(o, l);
+	return GetPtrImageAndMouseFlags(ret);
+    }
+    if (CheckForInk(o))
+	return MRF_PROCESSED;
+    return GetPtrImageAndMouseFlags(ret);
+}
+
+/* VisTextPtr: made large only with the move/copy or select function */
+@extern method VisTextClass, MSG_META_PTR
+{
+    LargeMouseData l;
+    UIFunctionsActive f = (UIFunctionsActive) (inputState >> 8);
+
+    retVal->flags = MRF_PROCESSED;
+    if (!(f & UIFA_MOVE_COPY)) {
+	if (!(pself->VTI_state & VTS_SELECTABLE))
+	    return;
+	if (!(f & UIFA_SELECT)) {
+	    if (CheckForInk(oself))
+		retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+	    else
+		retVal->flags = GetPtrImageAndMouseFlags(retVal);
+	    return;
+	}
+    }
+    InitLargeMouseStructure(&l, xPosition, yPosition, inputState);
+    retVal->flags = LargePtr(oself, &l, retVal);
+}
+
+@extern method VisTextClass, MSG_META_LARGE_PTR
+{
+    LargeMouseData l = *largeMouseDataStruct;
+
+    retVal->flags = LargePtr(oself, &l, retVal);
+}
+
+/* ------------------------------------------------------------------- */
+
+/* ComputeEventPositionAndOffset (the keyboard's): the offset on a line
+ * nearest the goal position */
 dword ComputeEventPositionAndOffset(optr o, dword line)
 {
     VisTextInstance *t = VT(o);

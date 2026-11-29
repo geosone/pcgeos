@@ -120,6 +120,7 @@ typedef struct {
     word		UBS_tc;
     word		UBS_ruler;
     word		UBS_wander;
+    word		UBS_tmouse;
 } UBState;
 
 static int fails;
@@ -692,6 +693,13 @@ int main(int argc, char **argv)
 	step(366);
 	printf("wandering grab: %u\n", st->UBS_wander);
 	CHECK(st->UBS_wander == 15);
+	/* the text's mouse: selection types, a quick move */
+	step(367);
+	step(368);
+	TimerSleep(30);
+	step(369);
+	printf("text mouse: %u\n", st->UBS_tmouse);
+	CHECK(st->UBS_tmouse == 255);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

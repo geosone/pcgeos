@@ -7343,12 +7343,40 @@ the modules of the asm; what is there:
   the next: End and the moves up and down stop one character before.
   What is not for the object goes up (`MSG_META_FUP_KBD_CHAR`); a one
   line object reports Enter, one without tabs Tab.
-- **Mouse** (`TextSelect/tslMethodMouse.goc`): `MSG_META_START_SELECT`
-  puts the cursor at the press (or grows the selection to it with
-  adjust or extend), takes the gadget exclusive and the mouse, the
-  focus (click to type) and the target (`VTS_TARGETABLE`);
-  `MSG_META_PTR` drags the selection, `MSG_META_END_SELECT` ends it; a
-  double press selects the word.
+- **Mouse** (`TextSelect/tslMethodMouse.goc`): the small messages are
+  made large. A press puts the cursor at the nearest valid position
+  (or grows the selection to it with adjust or extend), takes the
+  gadget exclusive and the large mouse, the focus (click to type) and
+  the target (`VTS_TARGETABLE`). A double press goes on to the next
+  selection type: word, line, paragraph, then all the text. After
+  `MSG_META_(LARGE_)DRAG_SELECT` the pointer events select by the
+  selection type, never less than the press selected (a line
+  selection without a section or page break at its end); a one line
+  object scrolls and bumps the mouse along. The release sets the goal
+  position, tells the controllers and stops an active search or spell
+  check. Over a selectable object the pointer is the specific UI's
+  (`SpecGetTextPointerImage`, exported by Motif now). Port32: the small
+  `MSG_META_DRAG_SELECT` and `MSG_META_END_SELECT` are handled like
+  the large ones (the asm had only the large ones, after its large
+  grab); the selection is redrawn as a whole (`UpdateSelectedArea`
+  inverted the difference); no ink (no pen), no handwriting macros,
+  no right to left.
+- **Quick transfer** (`TextTrans/ttQuick.goc`): a press of the
+  move/copy button in the selection starts one (copy only from an
+  object that is not editable) and lets the mouse wander; over a text
+  object the feedback is nothing over the transfer's own selection or
+  where the item cannot be pasted, a move in its own object, else a
+  copy (the move and copy functions force one); the release pastes
+  the item there as one undo chain ("Quick Move", "Quick Copy"), the
+  window and the application brought to the top, and ends the
+  transfer. A move deletes the original: in its own object just before
+  the paste replaces (`QuickMoveSpecial` from `ttReplace.goc`, also
+  `MSG_VIS_TEXT_PREP_FOR_QUICK_TRANSFER`), in another by a classed
+  `MSG_VIS_TEXT_DELETE_SELECTION` to the source. Port32: the paste's
+  `pasteFrame` (a word, the asm's stack frame) is
+  `TT_QUICK_PASTE_FRAME` for a release's paste, whose parameters
+  `ttQuick.goc` keeps meanwhile (on that thread); a refused replacement
+  is not told, so the old selection is not selected again then.
 - **Filters** (`Text/textFilter.goc`): a replacement with
   `VTRF_FILTER` (what the user types or deletes) is checked character
   by character against `VTI_filters`: no spaces, no tabs
@@ -7499,8 +7527,8 @@ the modules of the asm; what is there:
   kernel's `VMCopyVMChain` and `VMFreeVMChain` treat an `HF_LMEM` block
   as the end of its chain (`VMem/vmemChain.c`), so the asm's
   `MakeTransferFormatNotLMem` is not needed. A cut and a paste are
-  each one undo chain. Graphics,
-  quick transfer and the name/type/style arrays come later.
+  each one undo chain. Graphics
+  and the name/type/style arrays come later.
 - **References.** Text is copied from and to all kinds of references:
   pointer, chunk, block, VM block, DB item and huge array
   (`tsReference.goc`). A destination is first resized to the text plus
@@ -7672,9 +7700,7 @@ the modules of the asm; what is there:
   - The text ruler controller (`UI/uiTextRuler.goc`) keeps its
     attributes (in the .ini file) and sends them as the status of the
     text rulers' GCN list.
-- **Not yet.** Extended styles, hyphenation, graphics, the large mouse
-  messages, selection by words and lines while dragging, quick
-  transfer, the pointer image over text; widows and
+- **Not yet.** Extended styles, hyphenation, graphics, ink; widows and
   orphans, sections; the selection into a VM block, DB item or huge
   array, search and spelling, the color controllers.
 - **Test.** ctest `library.text` (`test_text.c`, the process geode
@@ -7695,7 +7721,8 @@ the modules of the asm; what is there:
   after a change; with the focus its cursor, a range, typing over it;
   keys passed to the content (text, cursor keys, selecting, deleting,
   Enter and Backspace); the mouse (press, drag, release, double
-  press). The controllers: steps 333 to 356 (test_ui_boot.c boots
+  press); steps 367 to 369: the selection types of double presses,
+  dragging by words, a quick move within the text. The controllers: steps 333 to 356 (test_ui_boot.c boots
   with the TrueType driver and Cooper Black for the font lists), the
   text ruler controller 361 to 364. The text ruler: ctest
   `library.ruler` steps 9 to 11 (`rulerobj.goc`).
@@ -7818,8 +7845,7 @@ the test as the hardware would; the master volume.
   done), `VisClass` ends it with `CQNF_NO_OPERATION`. Test: ctest
   `library.ui.vis` steps 15 and 16.
 - **Not yet:** the clipboard sent to and received from another machine
-  (`ClipboardRemoteSend`, `ClipboardRemoteReceive`); the quick transfer
-  of the text object (`ttQuick.asm`, the text's mouse).
+  (`ClipboardRemoteSend`, `ClipboardRemoteReceive`).
 
 ## 13ac. The styles library (`Library/Styles`, P6)
 

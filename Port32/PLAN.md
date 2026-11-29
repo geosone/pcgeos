@@ -207,9 +207,10 @@ Ordered by dependency, each with host-side tests under `linux`:
   Quick transfer, first the UI (2026-11-29; `User/userQuick.goc`,
   VisContent's and VisClass's end of a move or copy, ABI.md section
   13ab): ctest `library.ui.vis` steps 15 and 16; the views'
-  wandering grab: `library.ui.boot` steps 365 and 366. Open: the
-  text's quick transfer (the full text mouse `tslMethodMouse.asm`,
-  then `ttQuick.asm`); the color controllers
+  wandering grab: `library.ui.boot` steps 365 and 366; the text's
+  full mouse (`tslMethodMouse.goc`: the large messages, selection
+  types) and its quick transfer (`ttQuick.goc`): steps 367 to 369.
+  Open: the color controllers
   (after the color library); widows and orphans, sections.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
