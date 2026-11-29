@@ -78,8 +78,7 @@ export OLBuildValue
 # exported routines to do specific UI stuff
 #
 export SpecGetTextKbdBindings
-skip 1
-# SpecGetTextPointerImage
+export SpecGetTextPointerImage
 export SpecGetDisplayScheme
 export SpecDrawTextCursor
 skip 1
