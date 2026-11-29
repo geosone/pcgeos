@@ -265,36 +265,51 @@ static RGBColorAsDWord AsDWord(byte index, const byte *e)
 	   ((dword) e[1] << 8) | e[0];
 }
 
+/* (a gstate of 0: the default palette, as the asm has it) */
+static const byte *LockPaletteOf(GStateHandle gstate, word *last,
+				 Handle *win)
+{
+    if (!gstate) {
+	*last = 255;
+	*win = 0;
+	return grDefaultPalette;
+    }
+    return GrLockPalette(MemLock(gstate), last, win);
+}
+
+static void UnlockPaletteOf(GStateHandle gstate, Handle win)
+{
+    GrUnlockPalette(win);
+    if (gstate)
+	MemUnlock(gstate);
+}
+
 RGBColorAsDWord GrMapColorIndex(GStateHandle gstate, Color c)
 {
-    GState *gs = MemLock(gstate);
     const byte *pal;
     word last;
     Handle win;
     RGBColorAsDWord v;
 
-    pal = GrLockPalette(gs, &last, &win);
+    pal = LockPaletteOf(gstate, &last, &win);
     v = AsDWord(c, pal + 3 * c);
-    GrUnlockPalette(win);
-    MemUnlock(gstate);
+    UnlockPaletteOf(gstate, win);
     return v;
 }
 
 RGBColorAsDWord GrMapColorRGB(GStateHandle gstate, word red, word green,
 			      word blue, Color *index)
 {
-    GState *gs = MemLock(gstate);
     const byte *pal;
     word last;
     Handle win;
     byte i;
     RGBColorAsDWord v;
 
-    pal = GrLockPalette(gs, &last, &win);
+    pal = LockPaletteOf(gstate, &last, &win);
     i = GrMapRGBtoIndex(pal, last, (byte) red, (byte) green, (byte) blue);
     v = AsDWord(i, pal + 3 * i);
-    GrUnlockPalette(win);
-    MemUnlock(gstate);
+    UnlockPaletteOf(gstate, win);
     if (index)
 	*index = i;
     return v;

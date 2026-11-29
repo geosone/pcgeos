@@ -8,11 +8,12 @@ add_subdirectory(User)
 add_subdirectory(SpecUI)
 add_subdirectory(Ruler)
 add_subdirectory(Styles)
+add_subdirectory(Color)
 add_subdirectory(Text)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in
 # C yet; those in C add their own.
-foreach(_art AccPnt Bitmap Chart Color ConView GrObj IDialC ParentC Pen
+foreach(_art AccPnt Bitmap Chart ConView GrObj IDialC ParentC Pen
              Pref Pref/HPrefCN Pref/Prefbg Pref/Prefint Pref/Prefintl
              Pref/Prefkbd Pref/Preflang Pref/Preflf Pref/Preflink Pref/Preflo
              Pref/Preflvl Pref/Prefmous Pref/Prefos Pref/PrefPntC Pref/Prefsnd

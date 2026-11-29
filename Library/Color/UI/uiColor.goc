@@ -1,0 +1,938 @@
+/*
+ * uiColor.goc -- after uiColor.asm: ColorSelectorClass, the controller
+ * of an object's color, its gray screen (draw mask) and its pattern.
+ *
+ * The features: a filled/unfilled list, a list of the 16 standard
+ * colors, RGB spinners, a gray screen percentage, a pattern list and
+ * the other color dialog (uiOtherColor.goc); in the toolbox lists of
+ * colors, gray screens and patterns, as popups with monikers that show
+ * what they are for (an area, a line, text: CSI_toolboxPrefs).  A
+ * change made in the UI marks what changed and makes the controller
+ * applyable (applied at once without a delayed mode); the apply sends
+ * MSG_META_COLORED_OBJECT_SET_* to the output.  The toolbox lists send
+ * MSG_COLOR_SELECTOR_APPLY_* straight away.
+ *
+ * Port32 (Port32/ABI.md section 13ae): the toolbox lists' apply message
+ * is that of an item group (its selection, count and flags); the
+ * MSG_COLOR_SELECTOR_APPLY_* methods read their ColorQuad,
+ * SystemDrawMask or GraphicPattern from its first bytes, as the asm
+ * read them from cx (the selection is the color index, CF_INDEX the
+ * zero above it).  The tables of optrs are set at run time.
+ */
+@include "colorInt.goh"
+@include "colorUI.goh"
+
+@classdecl ColorSelectorClass;
+@classdecl Color256SelectorClass;
+@classdecl ColorSampleClass;
+@classdecl ColorBarClass;
+@classdecl ColorOtherDialogClass;
+@classdecl CustomColorClass;
+@classdecl ColorValueClass;
+
+/* uiOtherColor.goc */
+@extern method ColorOtherDialogClass, MSG_GEN_APPLY;
+@extern method ColorOtherDialogClass, MSG_GEN_INTERACTION_INITIATE;
+@extern method Color256SelectorClass, MSG_VIS_DRAW;
+@extern method Color256SelectorClass, MSG_META_START_SELECT, MSG_META_PTR;
+@extern method Color256SelectorClass, MSG_VIS_RECALC_SIZE;
+@extern method ColorSampleClass, MSG_VIS_DRAW;
+@extern method ColorSampleClass, MSG_VIS_RECALC_SIZE;
+@extern method ColorSelectorClass, MSG_CS_SET_SELECTOR_TYPE;
+@extern method ColorBarClass, MSG_VIS_DRAW;
+@extern method ColorBarClass, MSG_VIS_RECALC_SIZE;
+@extern method CustomColorClass, MSG_CUSTOM_COLOR_READ_SAVED_COLORS;
+@extern method CustomColorClass, MSG_CUSTOM_COLOR_WRITE_SAVED_COLORS;
+@extern method CustomColorClass, MSG_CUSTOM_COLOR_ADD_COLOR;
+@extern method ColorSelectorClass, MSG_CS_ADD_CUSTOM_COLOR;
+@extern method CustomColorClass, MSG_CUSTOM_COLOR_UPDATE;
+@extern method ColorSelectorClass, MSG_CS_SET_COLOR_RGB;
+@extern method ColorSelectorClass, MSG_CS_CUSTOM_COLOR_SELECT;
+@extern method ColorValueClass, MSG_COLOR_VALUE_STATUS_MSG;
+@extern method ColorValueClass, MSG_GEN_VALUE_SET_VALUE;
+@extern method ColorValueClass, MSG_GEN_VALUE_SET_INTEGER_VALUE;
+
+/* ---------------------------------------------------------------------
+ * The build info (CSC_dupInfo)
+ * ------------------------------------------------------------------- */
+
+static GenControlChildInfo cscChildren[4];
+static GenControlChildInfo cscTools[3];
+static GenControlFeaturesInfo cscFeatures[6];		/* bit 0 first */
+static GenControlFeaturesInfo cscToolFeatures[3];
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+		     GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitBuildTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&cscChildren[0], @FilledBox, CSF_FILLED_LIST | CSF_DRAW_MASK,
+	     0);
+    SetChild(&cscChildren[1], @ColorsList, CSF_INDEX,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&cscChildren[2], @ColorRGBGroup, CSF_RGB | CSF_OTHER, 0);
+    SetChild(&cscChildren[3], @PatternList, CSF_PATTERN,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&cscTools[0], @ColorsToolboxList, CSTF_INDEX,
+	     GCCF_IS_DIRECTLY_A_FEATURE | GCCF_NOTIFY_WHEN_ADDING);
+    SetChild(&cscTools[1], @DrawMaskToolboxList, CSTF_DRAW_MASK,
+	     GCCF_IS_DIRECTLY_A_FEATURE | GCCF_NOTIFY_WHEN_ADDING);
+    SetChild(&cscTools[2], @PatternToolboxList, CSTF_PATTERN,
+	     GCCF_IS_DIRECTLY_A_FEATURE | GCCF_NOTIFY_WHEN_ADDING);
+    SetFeature(&cscFeatures[0], @PatternList, @PatternName);
+    SetFeature(&cscFeatures[1], @DrawMaskRange, @DrawMaskName);
+    SetFeature(&cscFeatures[2], @RGBSpinners, @ColorRGBName);
+    SetFeature(&cscFeatures[3], @ColorsList, @ColorListName);
+    SetFeature(&cscFeatures[4], @FilledList, @FilledName);
+    SetFeature(&cscFeatures[5], @OtherColorTrigger, @ColorOtherName);
+    SetFeature(&cscToolFeatures[0], @PatternToolboxList, @PatternName);
+    SetFeature(&cscToolFeatures[1], @DrawMaskToolboxList, @DrawMaskName);
+    SetFeature(&cscToolFeatures[2], @ColorsToolboxList, @ColorListName);
+}
+
+@method ColorSelectorClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself; (void) oself;
+    InitBuildTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_dupBlock = OptrToHandle(@ColorsList);
+    info->GCBI_childList = cscChildren;
+    info->GCBI_childCount = ARRAY_LEN(cscChildren, GenControlChildInfo);
+    info->GCBI_featuresList = cscFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(cscFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = CS_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@ColorsToolboxList);
+    info->GCBI_toolList = cscTools;
+    info->GCBI_toolCount = ARRAY_LEN(cscTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = cscToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(cscToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = CS_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* an object of a duplicated block (the resource's chunk in it) */
+optr CS_In(MemHandle block, optr res)
+{
+    return ConstructOptr(block, OptrToChunk(res));
+}
+
+/* GetChildBlockAndFeatures */
+void CS_ChildBlockAndFeatures(optr o, MemHandle *block, CSFeatures *features)
+{
+    TempGenControlInstance *t = ObjVarFindData(o, TEMP_GEN_CONTROL_INSTANCE);
+
+    *block = t ? t->TGCI_childBlock : 0;
+    *features = t && t->TGCI_childBlock ? t->TGCI_features : 0;
+}
+
+/* GetToolBlockAndFeatures */
+static void ToolBlockAndFeatures(optr o, MemHandle *block,
+				 CSToolboxFeatures *features)
+{
+    TempGenControlInstance *t = ObjVarFindData(o, TEMP_GEN_CONTROL_INSTANCE);
+
+    *block = t ? t->TGCI_toolBlock : 0;
+    *features = t && t->TGCI_toolBlock ? t->TGCI_toolboxFeatures : 0;
+}
+
+/* an indeterminate flag of a word as a byte (its two bytes or'ed) */
+static byte IndeterminateByte(word flag)
+{
+    return (byte) (flag | (flag >> 8));
+}
+
+/* a color's RGB (an index mapped by the default palette) */
+static void ColorRGB(ColorQuad c, byte *r, byte *g, byte *b)
+{
+    if (c.CQ_info != CF_RGB) {
+	RGBColorAsDWord v = GrMapColorIndex(0, c.CQ_redOrIndex);
+
+	*r = (byte) RGB_RED(v);
+	*g = (byte) RGB_GREEN(v);
+	*b = (byte) RGB_BLUE(v);
+    } else {
+	*r = c.CQ_redOrIndex;
+	*g = c.CQ_green;
+	*b = c.CQ_blue;
+    }
+}
+
+/* the index nearest to an RGB */
+static Color NearestIndex(byte r, byte g, byte b)
+{
+    Color idx = 0;
+
+    (void) GrMapColorRGB(0, r, g, b, &idx);
+    return idx;
+}
+
+static word PatternWord(GraphicPattern p)
+{
+    return (word) (p.HP_type | (p.HP_data << 8));
+}
+
+/* MSG_GEN_SET_ENABLED or _NOT_ENABLED */
+static void SendEnable(optr o, Boolean enable, VisUpdateMode mode)
+{
+    if (enable)
+	@send o::MSG_GEN_SET_ENABLED(mode);
+    else
+	@send o::MSG_GEN_SET_NOT_ENABLED(mode);
+}
+
+/* MSG_GEN_SET_NOT_USABLE, delayed */
+static void SetNotUsable(optr o)
+{
+    @send o::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/*
+ * ConvertSysDrawMaskToMaskPercent: the percentage shaded of a system
+ * draw mask (64 steps of 100/64)
+ */
+static WWFixedAsDWord DrawMaskPercent(SystemDrawMask m)
+{
+    word n = (word) (SDM_100 + 64 - m), p = (word) (n * ((100 * 256) / 64));
+
+    return (WWFixedAsDWord) p << 8;
+}
+
+/* ---------------------------------------------------------------------
+ * Getting and setting
+ * ------------------------------------------------------------------- */
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_GET_COLOR
+{
+    (void) oself;
+    retValue->CAFR_unused = 0;
+    retValue->CAFR_color = pself->CSI_color;
+    retValue->CAFR_indeterminate = pself->CSI_colorIndeterminate;
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_GET_DRAW_MASK
+{
+    (void) oself;
+    return (dword) pself->CSI_drawMask << 16 |
+	   pself->CSI_drawMaskIndeterminate;
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_GET_PATTERN
+{
+    (void) oself;
+    return (dword) PatternWord(pself->CSI_pattern) << 16 |
+	   pself->CSI_patternIndeterminate;
+}
+
+/* ColorSelectorUpdateColor: the color of the target: the toolbox's
+ * list, then the rest (MSG_COLOR_SELECTOR_SET_COLOR) */
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_UPDATE_COLOR
+{
+    MemHandle tools;
+    CSToolboxFeatures tf;
+
+    (void) pself;
+    ToolBlockAndFeatures(oself, &tools, &tf);
+    if (tf & CSTF_INDEX) {
+	Color idx = colorQuad.CQ_redOrIndex;
+	optr list = CS_In(tools, @ColorsToolboxList);
+
+	if (colorQuad.CQ_info != CF_INDEX)
+	    idx = NearestIndex(colorQuad.CQ_redOrIndex, colorQuad.CQ_green,
+			       colorQuad.CQ_blue);
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(idx,
+							   indeterminateFlag);
+    }
+    @call oself::MSG_COLOR_SELECTOR_SET_COLOR(colorQuad, indeterminateFlag);
+}
+
+/* ColorSelectorSetColor: the color kept (not changed by the user) and
+ * shown in the spinners, the samples and bars, the list */
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_SET_COLOR
+{
+    MemHandle block;
+    CSFeatures f;
+    byte r, g, b;
+    Color idx;
+
+    pself->CSI_states &= ~CMS_COLOR_CHANGED;
+    pself->CSI_color = colorQuad;
+    pself->CSI_colorIndeterminate = IndeterminateByte(indeterminateFlag);
+    ObjMarkDirty(oself);
+    CS_ChildBlockAndFeatures(oself, &block, &f);
+    ColorRGB(colorQuad, &r, &g, &b);
+    if (f & CSF_RGB) {
+	optr o;
+
+	o = CS_In(block, @RedSpin);
+	@send o::MSG_GEN_VALUE_SET_INTEGER_VALUE(r, indeterminateFlag);
+	o = CS_In(block, @GreenSpin);
+	@send o::MSG_GEN_VALUE_SET_INTEGER_VALUE(g, indeterminateFlag);
+	o = CS_In(block, @BlueSpin);
+	@send o::MSG_GEN_VALUE_SET_INTEGER_VALUE(b, indeterminateFlag);
+    }
+    if (f & CSF_OTHER) {
+	optr o;
+
+	o = CS_In(block, @OtherRedSpin);
+	@send o::MSG_GEN_VALUE_SET_INTEGER_VALUE(r, indeterminateFlag);
+	o = CS_In(block, @OtherGreenSpin);
+	@send o::MSG_GEN_VALUE_SET_INTEGER_VALUE(g, indeterminateFlag);
+	o = CS_In(block, @OtherBlueSpin);
+	@send o::MSG_GEN_VALUE_SET_INTEGER_VALUE(b, indeterminateFlag);
+	o = CS_In(block, @OtherRedBar);
+	@send o::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+	o = CS_In(block, @OtherGreenBar);
+	@send o::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+	o = CS_In(block, @OtherBlueBar);
+	@send o::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+	o = CS_In(block, @OtherColorSample);
+	@send o::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+    }
+    if (f & CSF_RGB) {
+	optr o = CS_In(block, @RGBColorSample);
+
+	@send o::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+    }
+    idx = NearestIndex(r, g, b);
+    if (f & CSF_INDEX) {
+	optr o = CS_In(block, @ColorsList);
+
+	@send o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(idx,
+						indeterminateFlag != 0);
+    }
+    if (f & CSF_OTHER) {
+	optr o = CS_In(block, @Other256List);
+
+	@send o::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+    }
+}
+
+/* ColorSelectorUpdateDrawMask: the toolbox's list, the filled list,
+ * then the rest */
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_UPDATE_DRAW_MASK
+{
+    MemHandle block;
+    CSToolboxFeatures tf;
+    CSFeatures f;
+
+    (void) pself;
+    ToolBlockAndFeatures(oself, &block, &tf);
+    if (tf & CSTF_DRAW_MASK) {
+	optr list = CS_In(block, @DrawMaskToolboxList);
+
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(drawMask,
+							   indeterminateFlag);
+    }
+    CS_ChildBlockAndFeatures(oself, &block, &f);
+    if (f & CSF_FILLED_LIST)
+	@call oself::MSG_COLOR_SELECTOR_UPDATE_FILLED_STATUS(drawMask,
+						indeterminateFlag, f);
+    @call oself::MSG_COLOR_SELECTOR_SET_DRAW_MASK(drawMask, indeterminateFlag);
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_SET_DRAW_MASK
+{
+    MemHandle block;
+    CSFeatures f;
+
+    pself->CSI_states &= ~CMS_DRAW_MASK_CHANGED;
+    pself->CSI_drawMask = drawMask;
+    pself->CSI_drawMaskIndeterminate = IndeterminateByte(indeterminateFlag);
+    ObjMarkDirty(oself);
+    CS_ChildBlockAndFeatures(oself, &block, &f);
+    if (f & CSF_DRAW_MASK) {
+	optr range = CS_In(block, @DrawMaskRange);
+
+	@send range::MSG_GEN_VALUE_SET_VALUE(DrawMaskPercent(drawMask),
+				IndeterminateByte(indeterminateFlag) != 0);
+    }
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_UPDATE_PATTERN
+{
+    MemHandle block;
+    CSToolboxFeatures tf;
+
+    (void) pself;
+    ToolBlockAndFeatures(oself, &block, &tf);
+    if (tf & CSTF_PATTERN) {
+	optr list = CS_In(block, @PatternToolboxList);
+
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+			PatternWord(pattern), indeterminateFlag);
+    }
+    @call oself::MSG_COLOR_SELECTOR_SET_PATTERN(pattern, indeterminateFlag);
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_SET_PATTERN
+{
+    MemHandle block;
+    CSFeatures f;
+
+    pself->CSI_states &= ~CMS_PATTERN_CHANGED;
+    pself->CSI_pattern = pattern;
+    pself->CSI_patternIndeterminate = IndeterminateByte(indeterminateFlag);
+    ObjMarkDirty(oself);
+    CS_ChildBlockAndFeatures(oself, &block, &f);
+    if (f & CSF_PATTERN) {
+	optr list = CS_In(block, @PatternList);
+
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+			PatternWord(pattern),
+			IndeterminateByte(indeterminateFlag) != 0);
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Applying
+ * ------------------------------------------------------------------- */
+
+/* ColorSuspendUnsuspendCommon: the output suspended around an apply if
+ * the controller asks for it (GCBF_SUSPEND_ON_APPLY) */
+static void SuspendUnsuspend(optr o, Message msg)
+{
+    GenControlBuildInfo info;
+
+    @call o::MSG_GEN_CONTROL_GET_INFO(&info);
+    if (info.GCBI_flags & GCBF_SUSPEND_ON_APPLY)
+	GenControlSendToOutput(o, msg, NULL, 0, NULL);
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_APPLY_COLOR
+{
+    (void) pself;
+    SuspendUnsuspend(oself, MSG_META_SUSPEND);
+    GenControlSendToOutput(oself, MSG_META_COLORED_OBJECT_SET_COLOR,
+			   &colorQuad, sizeof(colorQuad), NULL);
+    SuspendUnsuspend(oself, MSG_META_UNSUSPEND);
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_APPLY_DRAW_MASK
+{
+    (void) pself;
+    SuspendUnsuspend(oself, MSG_META_SUSPEND);
+    GenControlSendToOutput(oself, MSG_META_COLORED_OBJECT_SET_DRAW_MASK,
+			   &drawMask, sizeof(drawMask), NULL);
+    SuspendUnsuspend(oself, MSG_META_UNSUSPEND);
+}
+
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_APPLY_PATTERN
+{
+    (void) pself;
+    SuspendUnsuspend(oself, MSG_META_SUSPEND);
+    GenControlSendToOutput(oself, MSG_META_COLORED_OBJECT_SET_PATTERN,
+			   &pattern, sizeof(pattern), NULL);
+    SuspendUnsuspend(oself, MSG_META_UNSUSPEND);
+}
+
+/*
+ * SetApplyable: the controller (and the other color dialog) applyable;
+ * applied now unless the controller is in delayed mode
+ */
+void CS_SetApplyable(optr o)
+{
+    MemHandle block;
+    CSFeatures f;
+    GenReturnParams r;
+
+    @call o::MSG_GEN_MAKE_APPLYABLE();
+    CS_ChildBlockAndFeatures(o, &block, &f);
+    if (f & CSF_OTHER) {
+	optr other = CS_In(block, @OtherColor);
+
+	@call other::MSG_GEN_MAKE_APPLYABLE();
+    }
+    memset(&r, 0, sizeof(r));
+    if (@call o::MSG_GEN_GUP_QUERY(&r, GUQT_DELAYED_OPERATION) && !r.GRP_ax)
+	@call o::MSG_GEN_APPLY();
+}
+
+/* MarkColorChangedAndSetApplyable */
+void CS_MarkColorChangedAndSetApplyable(optr o)
+{
+    ColorSelectorInstance *cs = ObjDerefGen(o);
+
+    cs->CSI_states |= CMS_COLOR_CHANGED;
+    ObjMarkDirty(o);
+    CS_SetApplyable(o);
+}
+
+/* ColorSelectorSetColorIndex: a color of the list */
+@method ColorSelectorClass, MSG_CS_SET_CF_INDEX
+{
+    ColorQuad c;
+
+    (void) pself; (void) stateFlags;
+    if (!numSelections)
+	return;
+    c.CQ_redOrIndex = (byte) selection;
+    c.CQ_info = CF_INDEX;
+    c.CQ_green = 0;
+    c.CQ_blue = 0;
+    @call oself::MSG_COLOR_SELECTOR_SET_COLOR(c, FALSE);
+    CS_MarkColorChangedAndSetApplyable(oself);
+}
+
+/* ColorSelectorSetFilledStatus: filled (a full mask) or unfilled (none)
+ * chosen */
+@method ColorSelectorClass, MSG_CS_SET_FILLED_STATUS
+{
+    SystemDrawMask m = (SystemDrawMask) selection;
+    WWFixedAsDWord percent;
+    MemHandle block;
+    CSFeatures f;
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    @call oself::MSG_COLOR_SELECTOR_UPDATE_FILLED_STATUS(m, FALSE, 0);
+    if (m != SDM_0)
+	m = SDM_100;
+    percent = DrawMaskPercent(m);
+    CS_ChildBlockAndFeatures(oself, &block, &f);
+    if (f & CSF_DRAW_MASK) {
+	optr range = CS_In(block, @DrawMaskRange);
+
+	@send range::MSG_GEN_VALUE_SET_VALUE(percent, FALSE);
+    }
+    {
+	GenValueStateFlagsAsWord none = {0, 0};
+
+	@call oself::MSG_CS_SET_DRAW_MASK(percent, none);
+    }
+}
+
+/*
+ * ColorSelectorUpdateFilledStatus: the filled list; the parts that
+ * make no sense without a fill (and ATTR_COLOR_SELECTOR_DISABLE_OBJECT)
+ * disabled when unfilled or indeterminate, enabled otherwise; those of
+ * the toolbox too if asked
+ */
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_UPDATE_FILLED_STATUS
+{
+    MemHandle block, tools;
+    CSFeatures f;
+    CSToolboxFeatures tf;
+    Boolean enable;
+    optr *disable;
+
+    (void) pself;
+    CS_ChildBlockAndFeatures(oself, &block, &f);
+    if (f & CSF_FILLED_LIST) {
+	optr list = CS_In(block, @FilledList);
+
+	if (drawMask != SDM_0)
+	    drawMask = SDM_100;
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(drawMask,
+							   indeterminateFlag);
+    }
+    enable = !indeterminateFlag && drawMask != SDM_0;
+    disable = ObjVarFindData(oself, ATTR_COLOR_SELECTOR_DISABLE_OBJECT);
+    if (disable) {
+	optr d = *disable;
+
+	SendEnable(d, enable, VUM_NOW);
+    }
+    ToolBlockAndFeatures(oself, &tools, &tf);
+    if (f & CSF_INDEX)
+	SendEnable(CS_In(block, @ColorsList), enable, VUM_NOW);
+    if (f & CSF_RGB) {
+	SendEnable(CS_In(block, @ColorRGBGroup), enable, VUM_NOW);
+	SendEnable(CS_In(block, @RGBColorSample), enable, VUM_NOW);
+    }
+    if (f & CSF_DRAW_MASK)
+	SendEnable(CS_In(block, @DrawMaskRange), enable, VUM_NOW);
+    if (f & CSF_PATTERN)
+	SendEnable(CS_In(block, @PatternList), enable, VUM_NOW);
+    if (!updateToolboxFlag)
+	return;
+    if (tf & CSTF_INDEX)
+	SendEnable(CS_In(tools, @ColorsToolboxList), enable, VUM_NOW);
+    if (tf & CSTF_PATTERN)
+	SendEnable(CS_In(tools, @PatternToolboxList), enable, VUM_NOW);
+}
+
+/* ColorSelectorSetDM: the percentage shaded set in the UI (64 steps) */
+@method ColorSelectorClass, MSG_CS_SET_DRAW_MASK
+{
+    word v = (word) (((value >> 16) & 0xff) << 8 | ((value >> 8) & 0xff));
+    word n = (word) (((dword) v * ((64 * 256) / 100) + 0x8000) >> 16);
+
+    (void) stateFlags;
+    pself->CSI_drawMaskIndeterminate = 0;
+    pself->CSI_states |= CMS_DRAW_MASK_CHANGED;
+    pself->CSI_drawMask = (SystemDrawMask) (SDM_100 + 64 - n);
+    ObjMarkDirty(oself);
+    CS_SetApplyable(oself);
+}
+
+/* ColorSelectorSetH: a pattern of the list */
+@method ColorSelectorClass, MSG_CS_SET_PATTERN
+{
+    (void) numSelections; (void) stateFlags;
+    pself->CSI_pattern.HP_type = (byte) selection;
+    pself->CSI_pattern.HP_data = (byte) (selection >> 8);
+    pself->CSI_patternIndeterminate = 0;
+    pself->CSI_states |= CMS_PATTERN_CHANGED;
+    ObjMarkDirty(oself);
+    CS_SetApplyable(oself);
+}
+
+/* ColorSelectorSetColorRGBRed: a component of a spinner (the others as
+ * the color has them) */
+@method ColorSelectorClass, MSG_CS_SET_CF_RGB_RED, MSG_CS_SET_CF_RGB_GREEN,
+			    MSG_CS_SET_CF_RGB_BLUE
+{
+    if (!(stateFlags.GVSFAW_flags & GVSF_OUT_OF_DATE)) {
+	byte r, g, b, v = (byte) (value >> 16);
+	ColorQuad c;
+
+	ColorRGB(pself->CSI_color, &r, &g, &b);
+	if (message == MSG_CS_SET_CF_RGB_RED)
+	    r = v;
+	else if (message == MSG_CS_SET_CF_RGB_GREEN)
+	    g = v;
+	else
+	    b = v;
+	c.CQ_redOrIndex = r;
+	c.CQ_info = CF_RGB;
+	c.CQ_green = g;
+	c.CQ_blue = b;
+	@call oself::MSG_COLOR_SELECTOR_SET_COLOR(c, FALSE);
+    }
+    CS_MarkColorChangedAndSetApplyable(oself);
+}
+
+/* ColorSelectorApply: what changed to the output */
+@method ColorSelectorClass, MSG_GEN_APPLY
+{
+    ColorModifiedStates s;
+    ColorQuad color;
+    SystemDrawMask m;
+    GraphicPattern p;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    s = pself->CSI_states;
+    pself->CSI_states = 0;
+    ObjMarkDirty(oself);
+    color = pself->CSI_color;
+    m = pself->CSI_drawMask;
+    p = pself->CSI_pattern;
+    if (s & CMS_COLOR_CHANGED)
+	GenControlSendToOutput(oself, MSG_META_COLORED_OBJECT_SET_COLOR,
+			       &color, sizeof(color), NULL);
+    if (s & CMS_DRAW_MASK_CHANGED)
+	GenControlSendToOutput(oself, MSG_META_COLORED_OBJECT_SET_DRAW_MASK,
+			       &m, sizeof(m), NULL);
+    if (s & CMS_PATTERN_CHANGED)
+	GenControlSendToOutput(oself, MSG_META_COLORED_OBJECT_SET_PATTERN,
+			       &p, sizeof(p), NULL);
+}
+
+/* ---------------------------------------------------------------------
+ * The UI made (ColorSelectorGenerateCode)
+ * ------------------------------------------------------------------- */
+
+/* a moniker of the filled list's item if the subclass has one */
+static void ReplaceItemMoniker(optr list, word item, optr moniker)
+{
+    optr o;
+
+    if (!OptrToHandle(moniker))
+	return;
+    o = @call list::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(item);
+    if (OptrToHandle(o))
+	@send o::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(moniker, VUM_NOW);
+}
+
+/* ColorSelectorGenerateUI: the custom colors read; the filled list's
+ * monikers of the subclass */
+@method ColorSelectorClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    MemHandle block;
+    CSFeatures f;
+
+    (void) pself;
+    @callsuper();
+    CS_ChildBlockAndFeatures(oself, &block, &f);
+    if (f & CSF_OTHER) {
+	optr custom = CS_In(block, @OtherCustomGroup);
+
+	@call custom::MSG_CUSTOM_COLOR_READ_SAVED_COLORS();
+    }
+    if (f & CSF_FILLED_LIST) {
+	optr list = CS_In(block, @FilledList), m;
+
+	m = @call oself::MSG_COLOR_SELECTOR_GET_FILLED_MONIKER();
+	ReplaceItemMoniker(list, SDM_100, m);
+	m = @call oself::MSG_COLOR_SELECTOR_GET_UNFILLED_MONIKER();
+	ReplaceItemMoniker(list, SDM_0, m);
+    }
+}
+
+/* ColorSelectorTweakDuplicatedUI: the other color dialog modal in a
+ * modal dialog; without RGB only its 6x6x6 cube */
+@method ColorSelectorClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    (void) pself;
+    if (features & CSF_OTHER) {
+	optr dlg = FindEnclosingDialog(oself);
+
+	if (OptrToHandle(dlg) &&
+	    (@call dlg::MSG_GEN_INTERACTION_GET_ATTRS() & GIA_MODAL)) {
+	    optr other = CS_In(childBlock, @OtherColor);
+
+	    @send other::MSG_GEN_INTERACTION_SET_ATTRS(GIA_MODAL, 0);
+	}
+	if (!(features & CSF_RGB)) {
+	    SetNotUsable(CS_In(childBlock, @OtherRGBGroup));
+	    SetNotUsable(CS_In(childBlock, @OtherModeList));
+	    SetNotUsable(CS_In(childBlock, @OtherCustomGroup));
+	}
+    }
+}
+
+/* the monikers of a toolbox list's items: the identifiers and the
+ * monikers (IdentifierAndMoniker) */
+typedef struct {
+    word	IAM_identifier;
+    optr	IAM_moniker;
+} IdentifierAndMoniker;
+
+#define NUM_COLOR_MONIKERS	16
+#define NUM_MASK_MONIKERS	9
+#define NUM_PATTERN_MONIKERS	7
+
+static IdentifierAndMoniker areaColorMonikerList[NUM_COLOR_MONIKERS];
+static IdentifierAndMoniker lineColorMonikerList[NUM_COLOR_MONIKERS];
+static IdentifierAndMoniker textColorMonikerList[NUM_COLOR_MONIKERS];
+static IdentifierAndMoniker areaDrawMaskMonikerList[NUM_MASK_MONIKERS];
+static IdentifierAndMoniker lineDrawMaskMonikerList[NUM_MASK_MONIKERS];
+static IdentifierAndMoniker textDrawMaskMonikerList[NUM_MASK_MONIKERS];
+static IdentifierAndMoniker areaPatternMonikerList[NUM_PATTERN_MONIKERS];
+static IdentifierAndMoniker textPatternMonikerList[NUM_PATTERN_MONIKERS];
+
+static const Color colorIds[NUM_COLOR_MONIKERS] = {
+    C_BLACK, C_BLUE, C_GREEN, C_CYAN, C_RED, C_VIOLET, C_BROWN,
+    C_LIGHT_GRAY, C_DARK_GRAY, C_LIGHT_BLUE, C_LIGHT_GREEN, C_LIGHT_CYAN,
+    C_LIGHT_RED, C_LIGHT_VIOLET, C_YELLOW, C_WHITE
+};
+static const SystemDrawMask maskIds[NUM_MASK_MONIKERS] = {
+    SDM_100, SDM_87_5, SDM_75, SDM_62_5, SDM_50, SDM_37_5, SDM_25,
+    SDM_12_5, SDM_0
+};
+static const word patternIds[NUM_PATTERN_MONIKERS] = {
+    PT_SOLID,
+    (SH_VERTICAL << 8) | PT_SYSTEM_HATCH,
+    (SH_HORIZONTAL << 8) | PT_SYSTEM_HATCH,
+    (SH_45_DEGREE << 8) | PT_SYSTEM_HATCH,
+    (SH_135_DEGREE << 8) | PT_SYSTEM_HATCH,
+    (SH_BRICK << 8) | PT_SYSTEM_HATCH,
+    (SH_SLANTED_BRICK << 8) | PT_SYSTEM_HATCH
+};
+
+static void SetMonikers(IdentifierAndMoniker *list, const word *ids,
+			const optr *monikers, word n)
+{
+    word i;
+
+    for (i = 0; i < n; i++) {
+	list[i].IAM_identifier = ids[i];
+	list[i].IAM_moniker = monikers[i];
+    }
+}
+
+static void InitMonikerTables(void)
+{
+    static Boolean done;
+    word ids[NUM_COLOR_MONIKERS], i;
+    optr m[NUM_COLOR_MONIKERS];
+
+    if (done)
+	return;
+    done = TRUE;
+    for (i = 0; i < NUM_COLOR_MONIKERS; i++)
+	ids[i] = colorIds[i];
+    m[0] = @AreaBlackMoniker; m[1] = @AreaDarkBlueMoniker;
+    m[2] = @AreaDarkGreenMoniker; m[3] = @AreaDarkCyanMoniker;
+    m[4] = @AreaDarkRedMoniker; m[5] = @AreaDarkVioletMoniker;
+    m[6] = @AreaBrownMoniker; m[7] = @AreaLightGrayMoniker;
+    m[8] = @AreaDarkGrayMoniker; m[9] = @AreaLightBlueMoniker;
+    m[10] = @AreaLightGreenMoniker; m[11] = @AreaLightCyanMoniker;
+    m[12] = @AreaLightRedMoniker; m[13] = @AreaLightVioletMoniker;
+    m[14] = @AreaYellowMoniker; m[15] = @AreaWhiteMoniker;
+    SetMonikers(areaColorMonikerList, ids, m, NUM_COLOR_MONIKERS);
+    m[0] = @LineBlackMoniker; m[1] = @LineDarkBlueMoniker;
+    m[2] = @LineDarkGreenMoniker; m[3] = @LineDarkCyanMoniker;
+    m[4] = @LineDarkRedMoniker; m[5] = @LineDarkVioletMoniker;
+    m[6] = @LineBrownMoniker; m[7] = @LineLightGrayMoniker;
+    m[8] = @LineDarkGrayMoniker; m[9] = @LineLightBlueMoniker;
+    m[10] = @LineLightGreenMoniker; m[11] = @LineLightCyanMoniker;
+    m[12] = @LineLightRedMoniker; m[13] = @LineLightVioletMoniker;
+    m[14] = @LineYellowMoniker; m[15] = @LineWhiteMoniker;
+    SetMonikers(lineColorMonikerList, ids, m, NUM_COLOR_MONIKERS);
+    m[0] = @TextBlackMoniker; m[1] = @TextDarkBlueMoniker;
+    m[2] = @TextDarkGreenMoniker; m[3] = @TextDarkCyanMoniker;
+    m[4] = @TextDarkRedMoniker; m[5] = @TextDarkVioletMoniker;
+    m[6] = @TextBrownMoniker; m[7] = @TextLightGrayMoniker;
+    m[8] = @TextDarkGrayMoniker; m[9] = @TextLightBlueMoniker;
+    m[10] = @TextLightGreenMoniker; m[11] = @TextLightCyanMoniker;
+    m[12] = @TextLightRedMoniker; m[13] = @TextLightVioletMoniker;
+    m[14] = @TextYellowMoniker; m[15] = @TextWhiteMoniker;
+    SetMonikers(textColorMonikerList, ids, m, NUM_COLOR_MONIKERS);
+    for (i = 0; i < NUM_MASK_MONIKERS; i++)
+	ids[i] = maskIds[i];
+    m[0] = @AreaMask100Moniker; m[1] = @AreaMask875Moniker;
+    m[2] = @AreaMask75Moniker; m[3] = @AreaMask625Moniker;
+    m[4] = @AreaMask50Moniker; m[5] = @AreaMask375Moniker;
+    m[6] = @AreaMask25Moniker; m[7] = @AreaMask125Moniker;
+    m[8] = @AreaMask0Moniker;
+    SetMonikers(areaDrawMaskMonikerList, ids, m, NUM_MASK_MONIKERS);
+    m[0] = @LineMask100Moniker; m[1] = @LineMask875Moniker;
+    m[2] = @LineMask75Moniker; m[3] = @LineMask625Moniker;
+    m[4] = @LineMask50Moniker; m[5] = @LineMask375Moniker;
+    m[6] = @LineMask25Moniker; m[7] = @LineMask125Moniker;
+    m[8] = @LineMask0Moniker;
+    SetMonikers(lineDrawMaskMonikerList, ids, m, NUM_MASK_MONIKERS);
+    m[0] = @TextMask100Moniker; m[1] = @TextMask875Moniker;
+    m[2] = @TextMask75Moniker; m[3] = @TextMask625Moniker;
+    m[4] = @TextMask50Moniker; m[5] = @TextMask375Moniker;
+    m[6] = @TextMask25Moniker; m[7] = @TextMask125Moniker;
+    m[8] = @TextMask0Moniker;
+    SetMonikers(textDrawMaskMonikerList, ids, m, NUM_MASK_MONIKERS);
+    for (i = 0; i < NUM_PATTERN_MONIKERS; i++)
+	ids[i] = patternIds[i];
+    m[0] = @AreaPatternSolidMoniker; m[1] = @AreaPatternVerticalMoniker;
+    m[2] = @AreaPatternHorizontalMoniker;
+    m[3] = @AreaPatternDegree45Moniker;
+    m[4] = @AreaPatternDegree135Moniker; m[5] = @AreaPatternBrickMoniker;
+    m[6] = @AreaPatternSlantedBrickMoniker;
+    SetMonikers(areaPatternMonikerList, ids, m, NUM_PATTERN_MONIKERS);
+    m[0] = @TextPatternSolidMoniker; m[1] = @TextPatternVerticalMoniker;
+    m[2] = @TextPatternHorizontalMoniker;
+    m[3] = @TextPatternDegree45Moniker;
+    m[4] = @TextPatternDegree135Moniker; m[5] = @TextPatternBrickMoniker;
+    m[6] = @TextPatternSlantedBrickMoniker;
+    SetMonikers(textPatternMonikerList, ids, m, NUM_PATTERN_MONIKERS);
+}
+
+/*
+ * ColorItemGroupReplaceMonikers: a toolbox list's items get the
+ * monikers of the table; a popup list its own moniker and focus help
+ */
+static void ColorItemGroupReplaceMonikers(optr list,
+					  const IdentifierAndMoniker *tbl,
+					  word n, optr moniker, optr help)
+{
+    if (OptrToHandle(moniker)) {
+	@send list::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(moniker, VUM_MANUAL);
+	@call list::MSG_META_ADD_VAR_DATA(ATTR_GEN_FOCUS_HELP, sizeof(optr),
+					  &help);
+    }
+    while (n--) {
+	optr item = @call list::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(
+					tbl[n].IAM_identifier);
+
+	if (OptrToHandle(item))
+	    @send item::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(tbl[n].IAM_moniker,
+							 VUM_MANUAL);
+    }
+}
+
+/* ColorSelectorTweakDuplicatedToolboxUI: the monikers of the toolbox
+ * lists as the preferences say (area, line or text oriented, popups) */
+@method ColorSelectorClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_TOOLBOX_UI
+{
+    ColorToolboxPreferences prefs = pself->CSI_toolboxPrefs;
+    Boolean popup = (prefs & CTP_IS_POPUP) != 0;
+
+    InitMonikerTables();
+    if (toolboxFeatures & CSTF_INDEX) {
+	word o = (prefs & CTP_INDEX_ORIENTATION) >>
+		 CTP_INDEX_ORIENTATION_OFFSET;
+
+	if (o == COO_AREA_ORIENTED)
+	    ColorItemGroupReplaceMonikers(CS_In(toolBlock, @ColorsToolboxList),
+		areaColorMonikerList, NUM_COLOR_MONIKERS,
+		popup ? @AreaColorMoniker : NullOptr, @AreaColorListHelp);
+	else if (o == COO_LINE_ORIENTED)
+	    ColorItemGroupReplaceMonikers(CS_In(toolBlock, @ColorsToolboxList),
+		lineColorMonikerList, NUM_COLOR_MONIKERS,
+		popup ? @LineColorMoniker : NullOptr, @LineColorListHelp);
+	else
+	    ColorItemGroupReplaceMonikers(CS_In(toolBlock, @ColorsToolboxList),
+		textColorMonikerList, NUM_COLOR_MONIKERS,
+		popup ? @TextColorMoniker : NullOptr, @TextColorListHelp);
+    }
+    if (toolboxFeatures & CSTF_DRAW_MASK) {
+	word o = (prefs & CTP_DRAW_MASK_ORIENTATION) >>
+		 CTP_DRAW_MASK_ORIENTATION_OFFSET;
+	optr list = CS_In(toolBlock, @DrawMaskToolboxList);
+
+	if (o == COO_AREA_ORIENTED)
+	    ColorItemGroupReplaceMonikers(list, areaDrawMaskMonikerList,
+		NUM_MASK_MONIKERS, popup ? @AreaMaskMoniker : NullOptr,
+		@AreaDrawMaskListHelp);
+	else if (o == COO_LINE_ORIENTED)
+	    ColorItemGroupReplaceMonikers(list, lineDrawMaskMonikerList,
+		NUM_MASK_MONIKERS, popup ? @LineMaskMoniker : NullOptr,
+		@LineDrawMaskListHelp);
+	else
+	    ColorItemGroupReplaceMonikers(list, textDrawMaskMonikerList,
+		NUM_MASK_MONIKERS, popup ? @TextMaskMoniker : NullOptr,
+		@TextDrawMaskListHelp);
+    }
+    if (toolboxFeatures & CSTF_PATTERN) {
+	optr list = CS_In(toolBlock, @PatternToolboxList);
+
+	if (!(prefs & CTP_PATTERN_ORIENTATION))
+	    ColorItemGroupReplaceMonikers(list, areaPatternMonikerList,
+		NUM_PATTERN_MONIKERS, popup ? @AreaPatternMoniker : NullOptr,
+		@AreaPatternListHelp);
+	else
+	    ColorItemGroupReplaceMonikers(list, textPatternMonikerList,
+		NUM_PATTERN_MONIKERS, popup ? @TextPatternMoniker : NullOptr,
+		@TextPatternListHelp);
+    }
+}
+
+/* ColorSelectorNotifyAddingFeature: a popup list as small as it can
+ * be */
+@method ColorSelectorClass, MSG_GEN_CONTROL_NOTIFY_ADDING_FEATURE
+{
+    (void) oself;
+    if (pself->CSI_toolboxPrefs & CTP_IS_POPUP)
+	@send feature::MSG_GEN_ADD_GEOMETRY_HINT(HINT_ITEM_GROUP_MINIMIZE_SIZE,
+						 0, VUM_MANUAL);
+}
+
+/* ColorSelectorUseDefaultName: no monikers of their own for the filled
+ * list */
+@method ColorSelectorClass, MSG_COLOR_SELECTOR_GET_FILLED_MONIKER,
+			    MSG_COLOR_SELECTOR_GET_UNFILLED_MONIKER
+{
+    (void) pself; (void) oself; (void) message;
+    return NullOptr;
+}

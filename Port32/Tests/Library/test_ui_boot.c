@@ -35,13 +35,14 @@
 extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   hostvid_geode[], vidmem_geode[], berkeley_fnt[],
 			   text_geode[], styles_geode[], sound_geode[], ruler_geode[],
+			   color_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
 			   cooper_ttf[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
 			   text_geode_size, styles_geode_size, sound_geode_size,
-			   ruler_geode_size,
+			   ruler_geode_size, color_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
 			   truetype_geode_size, cooper_ttf_size;
 
@@ -121,6 +122,8 @@ typedef struct {
     word		UBS_ruler;
     word		UBS_wander;
     word		UBS_tmouse;
+    word		UBS_color;
+    word		UBS_colorOuts;
 } UBState;
 
 static int fails;
@@ -416,6 +419,7 @@ int main(int argc, char **argv)
     GeodeRegisterImage("styles", styles_geode, styles_geode_size);
     GeodeRegisterImage("text", text_geode, text_geode_size);
     GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
+    GeodeRegisterImage("color", color_geode, color_geode_size);
     GeodeRegisterImage("motif", motif_geode, motif_geode_size);
     GeodeRegisterImage("hostvid", hostvid_geode, hostvid_geode_size);
 
@@ -700,6 +704,18 @@ int main(int argc, char **argv)
 	step(369);
 	printf("text mouse: %u\n", st->UBS_tmouse);
 	CHECK(st->UBS_tmouse == 255);
+	/* the color selector: a color updated, a list color and a red
+	 * applied */
+	step(370);
+	TimerSleep(30);
+	step(371);
+	TimerSleep(30);
+	step(372);
+	TimerSleep(30);
+	step(373);
+	printf("color selector: %u (colors at the output %u)\n",
+	       st->UBS_color, st->UBS_colorOuts);
+	CHECK(st->UBS_color == 15);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

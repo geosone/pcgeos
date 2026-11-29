@@ -7968,6 +7968,40 @@ the test as the hardware would; the master volume.
 - **The guide create controller's features** have the names the asm
   gave them (the horizontal trigger named "Vertical Guides").
 
+## 13ae. The color library (`Library/Color`, P6)
+
+- **Beside the asm:** `UI/uiColor.goc` (ColorSelectorClass and every
+  classdecl), `UI/uiOtherColor.goc` (the other color dialog and its
+  gadgets: Color256Selector, ColorSample, ColorBar, CustomColor,
+  ColorValue, `@extern method`s), `UI/uiManager.goc`; `colorInt.goh`
+  has the classes of `colorConstant.def` and is the prolog of the goc
+  source uic -g makes of `UI/uiManager.ui`; `color32.gp`. The pictures
+  come from `Art/` (cvtpcx at build time).
+- **`colorC.goh` under `GEOS_PORT32`:** the internal messages take the
+  prototypes of the gadgets that send them (`GEN_ITEM_GROUP_STATUS_MSG`,
+  `GEN_VALUE_STATUS_MSG`); `MSG_CS_ADD_CUSTOM_COLOR` and
+  `MSG_CS_SET_COLOR_RGB` are declared (the asm had them only in
+  `colorConstant.def`).
+- **Apply messages of the lists overlay their values:** an item
+  group's apply parameters (selection, count, flags) are packed C
+  structs (section 5), so a list whose identifiers are colors, masks
+  or patterns hands them on in the selection word as the asm did in
+  `cx`.
+- **The custom colors' monikers** are gstrings drawn into a chunk of
+  the dialog's block; the chunk is freed once `MSG_GEN_REPLACE_VIS_MONIKER`
+  has copied it (the asm left it).
+- **uic -g:** angle brackets around a value among a gstring macro's
+  arguments (`GSFillRect 0, 0, <W>, <H>`) give the value alone;
+  `GSSet<X>Pattern <<type, data>>` gives the `GraphicPattern` as the
+  word `GOC_PATTERN` takes, the type in the low byte.
+- **Kernel:** `GrMapColorIndex` and `GrMapColorRGB` with a gstate of 0
+  map through the default palette (`graphicsColor.asm`: "di=0 to get
+  default mapping"); the C kernel locked handle 0.
+- **Test:** `library.ui.boot` steps 370 to 373: a color updated is the
+  selector's color and its list shows it; a list color and a red of
+  the spinner (with the list color's green and blue) applied reach the
+  output as `MSG_META_COLORED_OBJECT_SET_COLOR`.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

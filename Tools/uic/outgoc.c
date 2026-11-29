@@ -810,11 +810,44 @@ EspData(const char *in, int *count, int bytes)
 		StrAdd(&s, "(", 1);
 		StrAdd(&a, "", 0);
 		EspExprTo(&a, args, alen);
-		if (a.len >= 2 && a.text[0] == '{' && a.text[a.len - 1] == '}' &&
-		    strchr(a.text, ',') == NULL) {
-		    /* <(x)>: a value of its own */
-		    a.text[0] = ' ';
-		    a.text[a.len - 1] = ' ';
+		if (wlen > 7 && strncmp(word, "GS", 2) == 0 &&
+		    strncmp(word + wlen - 7, "Pattern", 7) == 0 &&
+		    memchr(a.text, ',', a.len) != NULL) {
+		    /* GSSet<X>Pattern <<type, data>>: GOC_PATTERN takes
+		     * the GraphicPattern as a word, the type in its low
+		     * byte */
+		    Str	 w = {NULL, 0, 0};
+		    char *c;
+
+		    for (i = 0; i < a.len; i++) {
+			if (a.text[i] == '{' || a.text[i] == '}') {
+			    a.text[i] = ' ';
+			}
+		    }
+		    c = memchr(a.text, ',', a.len);
+		    StrAdd(&w, "(", 1);
+		    StrAdd(&w, a.text, c - a.text);
+		    StrAdd(&w, ") | ((", 6);
+		    StrAdd(&w, c + 1, a.len - (c + 1 - a.text));
+		    StrAdd(&w, ") << 8)", 7);
+		    free(a.text);
+		    a = w;
+		}
+		for (i = 0; i < a.len; i++) {
+		    /* <x> or <(x)>: a value of its own, wherever it is
+		     * among the arguments */
+		    int j;
+
+		    if (a.text[i] != '{') {
+			continue;
+		    }
+		    for (j = i + 1; j < a.len && a.text[j] != '}' &&
+				    a.text[j] != '{' && a.text[j] != ','; j++) {
+		    }
+		    if (j < a.len && a.text[j] == '}') {
+			a.text[i] = ' ';
+			a.text[j] = ' ';
+		    }
 		}
 		if (strncmp(word, "GS", 2) != 0) {
 		    /* (a structure's values are the macro's arguments) */
