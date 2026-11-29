@@ -1,0 +1,443 @@
+/*
+ * textCalcObject.goc -- after textCalcObject.asm: CalculateObject, the
+ * lines of an object calculated again and, for a large object, put in
+ * its regions.
+ *
+ * Each line is calculated from where the one before ended, on a
+ * paragraph's first line if that one ended a paragraph, until the line
+ * with the null; lines left over are deleted.  A line is marked to draw
+ * (LF_NEEDS_DRAW) if anything of it changed, the change touches it, a
+ * line above it changed its height, or other text came to stand in it.
+ *
+ * A large object's lines fill its regions one after the other.  A line
+ * goes to the top of the next region (made if needed) when it does not
+ * fit below the lines before it, or when it starts a paragraph with a
+ * column break before it (CalculateRegions, CR_rippleToNextRegion);
+ * the lines that are to stay together with it go along
+ * (HandleGroupedLines):
+ *   - the last line of a paragraph takes the lines before it that are
+ *     to be kept at a paragraph's end (VTKI_BOTTOM_LINES), all of them
+ *     if the paragraph is kept together (HandleGeneratedOrphan);
+ *   - a paragraph kept together (VTPAA_KEEP_PARA_TOGETHER) goes as a
+ *     whole, as do the first lines of one (VTKI_TOP_LINES with
+ *     VTPAA_KEEP_LINES: KeepParagraphTogether, KeepLinesTogether);
+ *   - the first line of a paragraph takes the last line of the
+ *     paragraph before when that one is kept with the next
+ *     (VTPAA_KEEP_PARA_WITH_NEXT: HandleKeepWithNext);
+ * never the region's first line.  A paragraph whose last lines start a
+ * region with fewer lines than are to be kept at its end takes lines of
+ * the region before along (CheckAndHandleOrphanProblem).  After a
+ * column break the next line starts the next region, after a section
+ * break the first region of the next section (the regions of the
+ * section after the one the break is in given up); a region's first
+ * line too tall for it has the next line in the next region.  The
+ * regions after the last one with text are given up (TR_RegionIsLast).
+ *
+ * Port32 (Port32/ABI.md section 13z): all the lines are calculated, not
+ * only those from the change on (the asm stops where the lines meet the
+ * old ones again: CheckRecalcFromNextSegment, the blts of
+ * UpdateSegment); lines going back to an earlier line of the region (or
+ * of the region before) are calculated again from the region's top up
+ * to it, instead of their heights taken off (RemoveHeightOfRippledLines,
+ * FigureRippleValues).
+ */
+@include "textInt.goh"
+
+#define NO_LINE		((dword) -1)
+
+/* where the lines of a region started: enough to calculate them again
+ * from there */
+typedef struct {
+    LICL_vars	RS_licl;
+    LineFlags	RS_prev;	/* of the line before */
+    dword	RS_line;
+    word	RS_region;
+    Boolean	RS_valid;
+} RegionStart;
+
+static void SaveRegionStart(RegionStart *rs, const LICL_vars *l,
+			    LineFlags prev, dword line, word region)
+{
+    rs->RS_licl = *l;
+    rs->RS_prev = prev;
+    rs->RS_line = line;
+    rs->RS_region = region;
+    rs->RS_valid = TRUE;
+}
+
+/*
+ * the height lines may fill in a region before the next line goes to
+ * the next region (none for a small object: it has one)
+ */
+static sdword RegionRoom(optr o, word region)
+{
+    if (!(VT(o)->VTI_storageFlags & VTSF_LARGE))
+	return 0x7fffffff;
+    return (sdword) TR_RegionGetTrueHeight(o, region) << 8;
+}
+
+/* a region's lines done: their number, their text, their height; ended
+ * by a column break or not (UpdateRegionBreakFlags) */
+static void CloseRegion(optr o, word region, dword lines, dword chars,
+			sdword bottom, LineFlags last)
+{
+    WBFixed h;
+
+    if (!(VT(o)->VTI_storageFlags & VTSF_LARGE))
+	return;
+    h.WBF_int = (word) (bottom >> 8);
+    h.WBF_frac = (byte) bottom;
+    LargeRegionSetCounts(o, region, lines, chars);
+    LargeRegionAdjustHeight(o, region, h);
+    if (last & LF_ENDS_IN_COLUMN_BREAK)
+	LargeRegionAlterFlags(o, region, VLTRF_ENDED_BY_COLUMN_BREAK, 0);
+    else
+	LargeRegionAlterFlags(o, region, 0, VLTRF_ENDED_BY_COLUMN_BREAK);
+}
+
+/* SkipToParaStart: the first line of a line's paragraph */
+static dword SkipToParaStart(optr o, dword line)
+{
+    while (line && !(TL_LineGetFlags(o, line) & LF_STARTS_PARAGRAPH))
+	line--;
+    return line;
+}
+
+/* the lines kept at a paragraph's end, at its start (VisTextKeepInfo) */
+#define BOTTOM_LINES(k) \
+    ((word) ((((k) & VTKI_BOTTOM_LINES) >> VTKI_BOTTOM_LINES_OFFSET) + 1))
+#define TOP_LINES(k) \
+    ((word) ((((k) & VTKI_TOP_LINES) >> VTKI_TOP_LINES_OFFSET) + 1))
+
+/*
+ * HandleGeneratedOrphan: the line to go to the next region (*line)
+ * ends its paragraph: lines before it go along so that the paragraph's
+ * last lines are not alone there (all of them for a paragraph kept
+ * together), never the region's first line.  TRUE if *line changed.
+ */
+static Boolean HandleGeneratedOrphan(LICL_vars *l, dword *line, dword top,
+				     VisTextKeepInfo keep)
+{
+    optr o = l->LICL_object;
+    dword c = *line, p, r;
+    word n = BOTTOM_LINES(keep);
+
+    if (c == top || !(TL_LineGetFlags(o, c) & LF_ENDS_PARAGRAPH))
+	return FALSE;
+    p = SkipToParaStart(o, c);
+    if (p == c)
+	return FALSE;
+    /* (ripplePartialParagraph: the asm takes this path for any paragraph
+     * of fewer than 65536 lines; c - n may be before the paragraph) */
+    if (T_GetParaAttrAttributes(l, TL_LineToOffsetStart(o, p)) &
+	VTPAA_KEEP_PARA_TOGETHER)
+	r = p;
+    else
+	r = c >= n ? c - n : 0;
+    if (r <= top)
+	r = top + 1;
+    if (r == c)
+	return FALSE;
+    *line = r;
+    return TRUE;
+}
+
+/* KeepParagraphTogether: a paragraph kept together goes as a whole
+ * (unless it starts the region) */
+static void KeepParagraphTogether(optr o, dword *line, dword top,
+				  VisTextParaAttrAttributes attrs)
+{
+    dword p;
+
+    if (!(attrs & VTPAA_KEEP_PARA_TOGETHER))
+	return;
+    p = SkipToParaStart(o, *line);
+    if (p != *line && p > top)
+	*line = p;
+}
+
+/* KeepLinesTogether: the first lines of a paragraph that are to stay
+ * together go with the line */
+static void KeepLinesTogether(optr o, dword *line, dword top,
+			      VisTextParaAttrAttributes attrs,
+			      VisTextKeepInfo keep)
+{
+    dword p;
+
+    if (!(attrs & VTPAA_KEEP_LINES))
+	return;
+    p = SkipToParaStart(o, *line);
+    if (p == *line || p <= top || *line - p > TOP_LINES(keep))
+	return;
+    *line = p;
+}
+
+/* HandleKeepWithNext: a paragraph's first line takes the last line of
+ * the paragraph before if that one is kept with the next.  TRUE if
+ * *line changed. */
+static Boolean HandleKeepWithNext(LICL_vars *l, dword *line, dword top,
+				  VisTextParaAttrAttributes attrs)
+{
+    optr o = l->LICL_object;
+    dword c = *line;
+
+    if (!c || !(TL_LineGetFlags(o, c) & LF_STARTS_PARAGRAPH) ||
+	(attrs & VTPAA_COLUMN_BREAK_BEFORE))
+	return FALSE;
+    if (!(T_GetParaAttrAttributes(l, TL_LineToOffsetStart(o, c) - 1) &
+	  VTPAA_KEEP_PARA_WITH_NEXT))
+	return FALSE;
+    if (c - 1 <= top)
+	return FALSE;
+    *line = c - 1;
+    return TRUE;
+}
+
+/*
+ * CheckGroupedLines, HandleGroupedLines: the line to start the next
+ * region with when the line given is to go there (its flags and its
+ * paragraph's attributes); the line itself if none before it goes
+ * along (FigureRippleValues)
+ */
+static dword CheckGroupedLines(LICL_vars *l, dword line, dword top,
+			       LineFlags flags,
+			       VisTextParaAttrAttributes attrs,
+			       VisTextKeepInfo keep)
+{
+    optr o = l->LICL_object;
+    dword c = line;
+    Boolean again;
+
+    if (!(flags & LF_STARTS_PARAGRAPH) &&
+	!(attrs & (VTPAA_KEEP_PARA_TOGETHER | VTPAA_KEEP_LINES)))
+	return line;
+    do {
+	again = HandleGeneratedOrphan(l, &c, top, keep);
+	KeepParagraphTogether(o, &c, top, attrs);
+	KeepLinesTogether(o, &c, top, attrs, keep);
+	if (HandleKeepWithNext(l, &c, top, attrs))
+	    again = TRUE;
+    } while (again);
+    return c == top ? line : c;
+}
+
+/*
+ * CheckAndHandleOrphanProblem: a paragraph's last line (not its first)
+ * where fewer of its lines start the region than are to be kept at its
+ * end: the line of the region before to start this region with (all
+ * the paragraph if it fits); NO_LINE if there is no such problem
+ */
+static dword CheckAndHandleOrphanProblem(optr o, dword line, dword top,
+					 VisTextKeepInfo keep)
+{
+    word n = BOTTOM_LINES(keep);
+    dword p;
+
+    if (line - top >= n)
+	return NO_LINE;
+    p = SkipToParaStart(o, line);
+    if (p >= top)
+	return NO_LINE;
+    return line - p <= n ? p : line - n;
+}
+
+/*
+ * CalculateObject (CalculateRegions): the lines again after a change:
+ * at start, inserted characters came for deleted ones
+ */
+void CalculateObject(optr o, dword start, dword inserted, dword deleted)
+{
+    LICL_vars l, saved;
+    LineFlags prev = LF_ENDS_PARAGRAPH, last = 0, forceFlags = 0;
+    dword line, oldStart = 0, n, regionLines = 0, regionChars = 0,
+	  forceLine = NO_LINE, restarts = 0;
+    sdword bottom = 0;
+    word region = 0;
+    Boolean large = (VT(o)->VTI_storageFlags & VTSF_LARGE) != 0,
+	    moved = FALSE, wasTop = FALSE, forceCheck = FALSE;
+    VisTextParaAttrAttributes forceAttrs = 0;
+    VisTextKeepInfo forceKeep = 0;
+    RegionStart cur, before;
+    VisTextInstance *t;
+
+    ObjMarkDirty(o);
+    memset(&l, 0, sizeof(l));
+    l.LICL_object = o;
+    l.LICL_calcFlags = CF_SAVE_RESULTS;
+    l.LICL_startPos = start;
+    l.LICL_range.VTR_end = start + inserted;
+    if (l.LICL_range.VTR_end < start)
+	l.LICL_range.VTR_end = TEXT_ADDRESS_PAST_END;
+    T_GetNewParaAttr(&l, 0);
+    SaveRegionStart(&cur, &l, prev, 0, 0);
+    before.RS_valid = FALSE;
+    for (line = 0;; line++) {
+	dword oldCount = 0, count, top, ripple = NO_LINE;
+	sdword h;
+	Boolean breakAfter = FALSE;
+	const VisTextParaAttr *a;
+
+	if (line >= TL_LineGetCount(o)) {
+	    TL_LineInsert(o, line, 1);
+	    l.LICL_calcFlags |= CF_FORCE_CHANGED;
+	} else if (!wasTop)
+	    oldCount = TL_LineGetChars(o, line);
+	/* a line below a change of height, or other text in it, or in
+	 * another place (a region before it changed) */
+	if (l.LICL_insertedSpace || moved ||
+	    (oldStart >= start + deleted &&
+	     oldStart + inserted - deleted != l.LICL_range.VTR_start))
+	    l.LICL_calcFlags |= CF_FORCE_CHANGED;
+	if (!wasTop)
+	    oldStart += oldCount;
+	wasTop = FALSE;
+	if (large)
+	    /* (the text from here on is in the region being filled) */
+	    LargeRegionSetCounts(o, region, regionLines + 1,
+				 TEXT_ADDRESS_PAST_END);
+	saved = l;
+	top = line - regionLines;
+	l.LICL_line = line;
+	l.LICL_regionTopLine = top;
+	l.LICL_lineHeight.WBF_int = 0;
+	l.LICL_lineHeight.WBF_frac = 0;
+	T_EnsureCorrectParaAttr(&l, l.LICL_range.VTR_start);
+	TL_LineCalculate(&l, (prev & LF_ENDS_PARAGRAPH) ?
+			     LF_STARTS_PARAGRAPH : 0);
+	h = ((sdword) l.LICL_lineHeight.WBF_int << 8) +
+	    l.LICL_lineHeight.WBF_frac;
+	a = &l.LICL_theParaAttr.VTMPA_paraAttr;
+	if (large && regionLines) {
+	    /* CheckLineInRegion, checkColumnBreakBefore: to the next
+	     * region with the lines that stay together with it */
+	    if (line == forceLine) {
+		ripple = forceCheck ?
+		    CheckGroupedLines(&l, line, top, forceFlags, forceAttrs,
+				      forceKeep) : line;
+		forceLine = NO_LINE;
+	    } else if (bottom + h > RegionRoom(o, region) ||
+		       ((l.LICL_lineFlags & LF_STARTS_PARAGRAPH) &&
+			(a->VTPA_attributes & VTPAA_COLUMN_BREAK_BEFORE)))
+		ripple = CheckGroupedLines(&l, line, top, l.LICL_lineFlags,
+					   a->VTPA_attributes,
+					   a->VTPA_keepInfo);
+	} else if (large && h > RegionRoom(o, region) &&
+		   !(l.LICL_lineFlags & LF_ENDS_IN_NULL))
+	    /* the region's first line too tall: the next line in the
+	     * next region (CR_calcFromNextColumn) */
+	    breakAfter = TRUE;
+	if (ripple != NO_LINE && ripple != line && cur.RS_valid &&
+	    restarts <= line + 64) {
+	    /* an earlier line goes too: the region's lines again up to
+	     * it */
+	    restarts++;
+	    l = cur.RS_licl;
+	    prev = cur.RS_prev;
+	    region = cur.RS_region;
+	    line = cur.RS_line - 1;
+	    regionLines = regionChars = 0;
+	    bottom = 0;
+	    moved = wasTop = TRUE;
+	    forceLine = ripple;
+	    forceCheck = FALSE;
+	    continue;
+	}
+	if (ripple != NO_LINE) {
+	    /* RippleToNextRegion: this line again at the next region's
+	     * top */
+	    word next = region;
+
+	    if (TR_RegionMakeNextRegion(o, &next, 0)) {
+		CloseRegion(o, region, regionLines, regionChars, bottom, 0);
+		region = next;
+		regionLines = regionChars = 0;
+		bottom = 0;
+		l = saved;
+		l.LICL_calcFlags |= CF_FORCE_CHANGED;
+		moved = wasTop = TRUE;
+		before = cur;
+		SaveRegionStart(&cur, &l, prev, line, region);
+		line--;
+		continue;
+	    }
+	}
+	if (large && !breakAfter && before.RS_valid &&
+	    (l.LICL_lineFlags & (LF_ENDS_PARAGRAPH | LF_STARTS_PARAGRAPH)) ==
+	    LF_ENDS_PARAGRAPH && (a->VTPA_attributes & VTPAA_KEEP_LINES) &&
+	    restarts <= line + 64) {
+	    /* checkOrphan: lines of the region before come along */
+	    dword r = CheckAndHandleOrphanProblem(o, line, top,
+						  a->VTPA_keepInfo);
+
+	    if (r != NO_LINE && r > before.RS_line) {
+		/* FigureRippleFromPrevRegion: that region's lines again
+		 * up to the line */
+		restarts++;
+		forceFlags = l.LICL_lineFlags;
+		forceAttrs = a->VTPA_attributes;
+		forceKeep = a->VTPA_keepInfo;
+		cur = before;
+		before.RS_valid = FALSE;
+		l = cur.RS_licl;
+		prev = cur.RS_prev;
+		region = cur.RS_region;
+		line = cur.RS_line - 1;
+		regionLines = regionChars = 0;
+		bottom = 0;
+		moved = wasTop = TRUE;
+		forceLine = r;
+		forceCheck = TRUE;
+		continue;
+	    }
+	}
+	l.LICL_calcFlags &= ~CF_FORCE_CHANGED;
+	/* the border above the next line (as VisTextCalcHeight) */
+	l.LICL_prevLineBF = a->VTPA_borderFlags;
+	bottom += h;
+	l.LICL_lineBottom.WBF_int = (word) (bottom >> 8);
+	l.LICL_lineBottom.WBF_frac = (byte) bottom;
+	prev = last = l.LICL_lineFlags;
+	count = l.LICL_range.VTR_start - l.LICL_lineStart;
+	regionLines++;
+	regionChars += count;
+	if (prev & LF_ENDS_IN_NULL)
+	    break;
+	if (large && (breakAfter || (prev & (LF_ENDS_IN_COLUMN_BREAK |
+					     LF_ENDS_IN_SECTION_BREAK)))) {
+	    /* CR_calcFromNextColumn, CR_calcFromNextSection: the next
+	     * line at the top of the next region, of the next section
+	     * after a section break (the regions of this section after
+	     * this one given up) */
+	    word next = region;
+
+	    CloseRegion(o, region, regionLines, regionChars, bottom, prev);
+	    if (prev & LF_ENDS_IN_SECTION_BREAK) {
+		TR_RegionIsLast(o, region);
+		cur.RS_valid = FALSE;
+	    }
+	    if (TR_RegionMakeNextRegion(o, &next, prev)) {
+		region = next;
+		regionLines = regionChars = 0;
+		bottom = 0;
+		l.LICL_prevLineBF = 0;
+		before = cur;
+		SaveRegionStart(&cur, &l, prev, line + 1, region);
+	    }
+	}
+    }
+    /* TruncateLines */
+    n = TL_LineGetCount(o);
+    if (n > line + 1)
+	TL_LineDelete(o, line + 1, (word) (n - line - 1));
+    t = VT(o);
+    t->VTI_height = l.LICL_lineBottom;
+    if (large) {
+	dword oldHeight = VLT(o)->VLTI_totalHeight;
+
+	CloseRegion(o, region, regionLines, regionChars, bottom, last);
+	TR_RegionIsLast(o, region);
+	RecalcTotalSize(o);
+	if (VLT(o)->VLTI_totalHeight != oldHeight)
+	    SendLargeHeightNotify(o);
+    }
+}

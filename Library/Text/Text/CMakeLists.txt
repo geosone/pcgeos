@@ -10,6 +10,7 @@ geos_sources(text_goc
   textMethodClipboard.goc
   textGState.goc
   textCalc.goc
+  textCalcObject.goc
   textEntry.goc
   textBGBorder.goc
   textMethodDraw.goc

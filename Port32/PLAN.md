@@ -210,8 +210,10 @@ Ordered by dependency, each with host-side tests under `linux`:
   wandering grab: `library.ui.boot` steps 365 and 366; the text's
   full mouse (`tslMethodMouse.goc`: the large messages, selection
   types) and its quick transfer (`ttQuick.goc`): steps 367 to 369.
-  Open: the color controllers
-  (after the color library); widows and orphans, sections.
+  Widows, orphans, lines kept together, column and section breaks
+  over a large object's regions (`Text/textCalcObject.goc`): ctest
+  `library.text` step 37. Open: the color controllers (after the
+  color library).
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

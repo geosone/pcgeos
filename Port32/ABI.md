@@ -7486,18 +7486,37 @@ the modules of the asm; what is there:
   its own spatial position. Condensed mode stacks the regions by their
   size; galley and draft mode stack them by their calculated height and
   `VLTI_regionSpacing`. In the draft modes the regions are
-  `VLTI_draftRegionSize`. The calculation fills the regions one after
-  another. A line that does not fit below the lines before it starts
-  the next region, and so does a column or section break. The next
-  region is made if needed (`MSG_VIS_LARGE_TEXT_APPEND_REGION`). After
-  the last region with text, `MSG_VIS_LARGE_TEXT_REGION_IS_LAST`
-  removes the rest. A change of the total height sends
-  `MSG_VIS_TEXT_HEIGHT_NOTIFY`, which sets the content's document
-  bounds. Drawing, inverting and the cursor move the gstate to each
-  region (`TR_RegionMoveGState`). Unlike the asm, all the lines are
-  calculated again after a change, not only up to where they meet the
-  old ones. Not done yet: widows, orphans and lines kept together, a
-  section break that starts the next section's first region, and
+  `VLTI_draftRegionSize`. The calculation (`Text/textCalcObject.goc`)
+  fills the regions one after another. A line that does not fit below
+  the lines before it starts the next region, and so does a paragraph
+  with `VTPAA_COLUMN_BREAK_BEFORE`. The lines that are to stay with it
+  go along, as in the asm's `HandleGroupedLines`: the last lines of a
+  paragraph (`VTKI_BOTTOM_LINES`), its first lines (`VTKI_TOP_LINES`
+  with `VTPAA_KEEP_LINES`), a whole paragraph
+  (`VTPAA_KEEP_PARA_TOGETHER`), and the last line of a paragraph kept
+  with the next (`VTPAA_KEEP_PARA_WITH_NEXT`). The region's first line
+  never goes. A paragraph whose last lines would start a region with
+  fewer lines than are to be kept takes lines of the region before
+  along (`CheckAndHandleOrphanProblem`). After a column break the next
+  line starts the next region. After a section break it starts the
+  first region of the next section, and the rest of the break's
+  section is given up. A large object keeps the two breaks in its line
+  flags; a small one makes them carriage returns. The next region is
+  made if needed (`MSG_VIS_LARGE_TEXT_APPEND_REGION`). After the last
+  region with text in a section, `MSG_VIS_LARGE_TEXT_REGION_IS_LAST`
+  removes the rest of that section. Unlike the asm, VisLargeText's
+  default handler deletes only the regions of that section (the asm
+  deletes all after it; an application with sections handles the
+  message itself). A section break in the last section goes on in a
+  region of the same section; the asm would run past the regions. A
+  change of the total height sends `MSG_VIS_TEXT_HEIGHT_NOTIFY`, which
+  sets the content's document bounds. Drawing, inverting and the
+  cursor move the gstate to each region (`TR_RegionMoveGState`).
+  Unlike the asm, all the lines are calculated again after a change,
+  not only up to where they meet the old ones. When lines before the
+  one that did not fit have to go along, the region (or the region
+  before, for the orphan case) is calculated again from its top up to
+  them; the asm takes their heights off instead. Not done yet:
   `MSG_VIS_LARGE_TEXT_REGION_CHANGED` from a subclass.
 - **The clipboard of the text** (`TextTrans/`). `MSG_META_CLIPBOARD_COPY`
   stores the selection in the clipboard file as a transfer item with
@@ -7700,8 +7719,8 @@ the modules of the asm; what is there:
   - The text ruler controller (`UI/uiTextRuler.goc`) keeps its
     attributes (in the .ini file) and sends them as the status of the
     text rulers' GCN list.
-- **Not yet.** Extended styles, hyphenation, graphics, ink; widows and
-  orphans, sections; the selection into a VM block, DB item or huge
+- **Not yet.** Extended styles, hyphenation, graphics, ink; the
+  selection into a VM block, DB item or huge
   array, search and spelling, the color controllers.
 - **Test.** ctest `library.text` (`test_text.c`, the process geode
   `Port32/Tests/Geode/textobj.goc`): text objects of a resource (with
@@ -7715,7 +7734,10 @@ the modules of the asm; what is there:
   right, centered and full justification, a carriage return, a tab,
   lines going away; the sizes for the geometry and the height at a
   width, asked and cached; the filters (classes, spaces, tabs, upper
-  case, a range, by character). ctest `kernel.draw` measures fields
+  case, a range, by character); step 37 a large object's lines kept
+  together over its regions (a paragraph's first and last lines, a
+  paragraph kept together or with the next, a column break before it)
+  and column and section breaks. ctest `kernel.draw` measures fields
   (`GrTextObjCalc`, `GrTextPosition`); `library.ui.boot` has a text
   object in a view's document (steps 40 to 45): drawn with it and
   after a change; with the focus its cursor, a range, typing over it;

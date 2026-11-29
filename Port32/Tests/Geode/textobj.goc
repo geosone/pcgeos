@@ -55,6 +55,7 @@ typedef struct {
     char	TOS_styleDesc[80];	/* (step 26) the style described */
     word	TOS_styles[4];		/* of step 26 */
     word	TOS_undo[8];		/* of step 27 */
+    word	TOS_keep[8];		/* of step 37 */
 } TOState;
 
 TOState toState;
@@ -466,6 +467,214 @@ static void UndoStep(word step)
 	ClipboardCloseClipboardFile();
 	break;
     }
+}
+
+/* ---------------------------------------------------------------------
+ * Step 37: lines kept together over the regions of a large object
+ * ------------------------------------------------------------------- */
+
+/* a large object in draft mode, regions 200 wide and h high, column
+ * breaks allowed */
+static optr KeepMakeLarge(MemHandle *mhp, word h)
+{
+    VisLargeTextInstance *vl;
+    MemHandle mh;
+    ChunkHandle ra;
+    optr lt;
+
+    mh = UserAllocObjBlock(ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    lt = ObjInstantiate(mh, (ClassStruct *) &VisLargeTextClass);
+    @call lt::MSG_VIS_TEXT_SET_VM_FILE(ClipboardGetClipboardFile());
+    ObjLockObjBlock(mh);
+    ra = ChunkArrayCreate(mh, sizeof(VisLargeTextRegionArrayElement), 0, 0);
+    vl = (VisLargeTextInstance *) ObjDerefVis(lt);
+    vl->VLTI_regionArray = ra;
+    vl->VLTI_displayMode = VLTDM_DRAFT_WITH_STYLES;
+    vl->VLTI_attrs = VLTA_EXACT_HEIGHT;
+    vl->VLTI_draftRegionSize.XYS_width = 200;
+    vl->VLTI_draftRegionSize.XYS_height = h;
+    vl->VTI_filters = VTFC_ALLOW_COLUMN_BREAKS;
+    MemUnlock(mh);
+    @call lt::MSG_VIS_LARGE_TEXT_CREATE_DATA_STRUCTURES();
+    @call lt::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_PARA_ATTRS, 0);
+    @call lt::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    *mhp = mh;
+    return lt;
+}
+
+/* a region's element (copied) */
+static VisLargeTextRegionArrayElement KeepRegion(optr lt, MemHandle mh,
+						 word i)
+{
+    VisLargeTextRegionArrayElement e;
+    VisLargeTextInstance *vl;
+
+    ObjLockObjBlock(mh);
+    vl = (VisLargeTextInstance *) ObjDerefVis(lt);
+    e = *(VisLargeTextRegionArrayElement *)
+	ChunkArrayElementToPtr(ConstructOptr(mh, vl->VLTI_regionArray), i,
+			       NULL);
+    MemUnlock(mh);
+    return e;
+}
+
+static word KeepRegionLines(optr lt, MemHandle mh, word i)
+{
+    return (word) KeepRegion(lt, mh, i).VLTRAE_lineCount;
+}
+
+static word KeepLineOf(optr lt, dword offset)
+{
+    return (word) @call lt::MSG_VIS_TEXT_GET_LINE_FROM_OFFSET(offset);
+}
+
+/* a paragraph that takes some lines */
+static const char keepLong[] =
+    "Here is a paragraph long enough to take three or four lines in "
+    "a narrow region of the text.\r";
+
+/*
+ * a large object with some one line paragraphs, then the long one, then
+ * one more; the long paragraph's attributes and keep parameters set
+ * (none if attrs 0); its first and last line
+ */
+static optr KeepText(MemHandle *mh, word lead, VisTextParaAttrAttributes attrs,
+		     VisTextKeepInfo keep, word *first, word *last)
+{
+    optr lt = KeepMakeLarge(mh, 150);
+    dword start = 0;
+    word i;
+
+    for (i = 0; i < lead; i++) {
+	@call lt::MSG_VIS_TEXT_APPEND_PTR("Line.\r", 0);
+	start += 6;
+    }
+    @call lt::MSG_VIS_TEXT_APPEND_PTR(keepLong, 0);
+    @call lt::MSG_VIS_TEXT_APPEND_PTR("End.", 0);
+    if (keep)
+	@call lt::MSG_VIS_TEXT_SET_KEEP_PARAMS(keep, 0xff, start + 1, start);
+    if (attrs)
+	@call lt::MSG_VIS_TEXT_SET_PARA_ATTRIBUTES(0, attrs, start + 1,
+						   start);
+    *first = KeepLineOf(lt, start);
+    *last = KeepLineOf(lt, start + sizeof(keepLong) - 2);
+    return lt;
+}
+
+/* keep the first two and the last two lines of a paragraph together */
+#define KEEP_TWO_TWO	((1 << VTKI_TOP_LINES_OFFSET) | \
+			 (1 << VTKI_BOTTOM_LINES_OFFSET))
+#define KEEP_ONE_TWO	(1 << VTKI_BOTTOM_LINES_OFFSET)
+
+static void KeepStep(void)
+{
+    MemHandle mh;
+    optr lt;
+    word per, n, first, last, top, i;
+    VisLargeTextRegionArrayElement e;
+
+    TOCHECK(ClipboardOpenClipboardFile() == 0);
+    /* (lines per region; the long paragraph's lines) */
+    lt = KeepText(&mh, 0, 0, 0, &first, &last);
+    n = last - first + 1;
+    @call lt::MSG_META_OBJ_FREE();
+    lt = KeepMakeLarge(&mh, 150);
+    for (i = 0; i < 20; i++)
+	@call lt::MSG_VIS_TEXT_APPEND_PTR("Line.\r", 0);
+    per = KeepRegionLines(lt, mh, 0);
+    @call lt::MSG_META_OBJ_FREE();
+    toState.TOS_keep[0] = per;
+    toState.TOS_keep[1] = n;
+    TOCHECK(n >= 3 && per > n + 2);
+
+    /* the first lines of a paragraph kept together: the paragraph
+     * starting on a region's last line goes to the next region */
+    lt = KeepText(&mh, per - 1, 0, 0, &first, &last);
+    TOCHECK(first == per - 1 && KeepRegionLines(lt, mh, 0) == per);
+    @call lt::MSG_META_OBJ_FREE();
+    lt = KeepText(&mh, per - 1, VTPAA_KEEP_LINES, KEEP_TWO_TWO, &first,
+		  &last);
+    toState.TOS_keep[2] = KeepRegionLines(lt, mh, 0);
+    TOCHECK(toState.TOS_keep[2] == per - 1);
+    @call lt::MSG_META_OBJ_FREE();
+
+    /* the last lines of a paragraph kept together: its last line alone
+     * at the next region's top takes lines of the region before along
+     * (KeepLinesTogether may take the whole paragraph then) */
+    lt = KeepText(&mh, per - n + 1, 0, 0, &first, &last);
+    TOCHECK(last == per && KeepRegionLines(lt, mh, 0) == per);
+    @call lt::MSG_META_OBJ_FREE();
+    lt = KeepText(&mh, per - n + 1, VTPAA_KEEP_LINES, KEEP_ONE_TWO, &first,
+		  &last);
+    top = n == 3 ? first : per - 2;
+    if (top - first == 1)
+	top = first;
+    toState.TOS_keep[3] = KeepRegionLines(lt, mh, 0);
+    TOCHECK(toState.TOS_keep[3] == top &&
+	    KeepRegionLines(lt, mh, 1) == last - top + 2);
+    @call lt::MSG_META_OBJ_FREE();
+
+    /* a paragraph kept together goes as a whole */
+    lt = KeepText(&mh, per - 2, VTPAA_KEEP_PARA_TOGETHER, 0, &first, &last);
+    toState.TOS_keep[4] = KeepRegionLines(lt, mh, 0);
+    TOCHECK(toState.TOS_keep[4] == per - 2);
+    @call lt::MSG_META_OBJ_FREE();
+
+    /* a paragraph kept with the next: the region's last line goes with
+     * the next paragraph's first; a column break before a paragraph */
+    lt = KeepText(&mh, per, 0, 0, &first, &last);
+    @call lt::MSG_VIS_TEXT_SET_PARA_ATTRIBUTES(0, VTPAA_KEEP_PARA_WITH_NEXT,
+					       (per - 1) * 6 + 1,
+					       (per - 1) * 6);
+    toState.TOS_keep[5] = KeepRegionLines(lt, mh, 0);
+    TOCHECK(toState.TOS_keep[5] == per - 1);
+    @call lt::MSG_VIS_TEXT_SET_PARA_ATTRIBUTES(0, VTPAA_COLUMN_BREAK_BEFORE,
+					       2 * 6 + 1, 2 * 6);
+    TOCHECK(KeepRegionLines(lt, mh, 0) == 2);
+    @call lt::MSG_META_OBJ_FREE();
+
+    /* a column break: the next line in the next region, the region
+     * marked ended by it */
+    lt = KeepMakeLarge(&mh, 150);
+    @call lt::MSG_VIS_TEXT_APPEND_PTR("One\rTwo\014Three\rFour", 0);
+    e = KeepRegion(lt, mh, 0);
+    TOCHECK(e.VLTRAE_lineCount == 2 &&
+	    (e.VLTRAE_flags & VLTRF_ENDED_BY_COLUMN_BREAK));
+    TOCHECK(KeepRegionLines(lt, mh, 1) == 2 &&
+	    !(KeepRegion(lt, mh, 1).VLTRAE_flags &
+	      VLTRF_ENDED_BY_COLUMN_BREAK));
+    @call lt::MSG_META_OBJ_FREE();
+
+    /* a section break: the next line in the first region of the next
+     * section, the other regions of the section given up (two regions
+     * of each section first) */
+    lt = KeepMakeLarge(&mh, 150);
+    for (i = 0; i < 3; i++)
+	@call lt::MSG_VIS_LARGE_TEXT_APPEND_REGION(i);
+    ObjLockObjBlock(mh);
+    {
+	VisLargeTextInstance *vl = (VisLargeTextInstance *) ObjDerefVis(lt);
+	optr ra = ConstructOptr(mh, vl->VLTI_regionArray);
+
+	for (i = 2; i < 4; i++)
+	    ((VisLargeTextRegionArrayElement *)
+	     ChunkArrayElementToPtr(ra, i, NULL))->VLTRAE_section = 1;
+    }
+    MemUnlock(mh);
+    @call lt::MSG_VIS_TEXT_APPEND_PTR("A\rA\rA\013B\rB", 0);
+    toState.TOS_keep[6] = @call lt::MSG_VIS_LARGE_TEXT_GET_REGION_COUNT();
+    TOCHECK(toState.TOS_keep[6] == 2);
+    if (toState.TOS_keep[6] == 2) {
+	e = KeepRegion(lt, mh, 0);
+	TOCHECK(e.VLTRAE_lineCount == 3 && e.VLTRAE_section == 0 &&
+		e.VLTRAE_charCount == 6);
+	e = KeepRegion(lt, mh, 1);
+	toState.TOS_keep[7] = (word) e.VLTRAE_lineCount;
+	TOCHECK(e.VLTRAE_lineCount == 2 && e.VLTRAE_section == 1 &&
+		e.VLTRAE_charCount == 3);
+    }
+    @call lt::MSG_META_OBJ_FREE();
+    ClipboardCloseClipboardFile();
 }
 
 @method TOProcessClass, MSG_TO_STEP
@@ -2061,6 +2270,9 @@ static void UndoStep(word step)
     case 27: case 28: case 29: case 30: case 31: case 32: case 33:
     case 34: case 35: case 36:
 	UndoStep(step);
+	break;
+    case 37:
+	KeepStep();
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);
