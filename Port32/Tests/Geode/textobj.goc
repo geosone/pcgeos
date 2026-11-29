@@ -59,6 +59,7 @@ typedef struct {
     word	TOS_keep[8];		/* of step 37 */
     word	TOS_graphic[8];		/* of step 38 */
     word	TOS_xfer[6];		/* of steps 43 to 45 */
+    word	TOS_type[6];		/* of step 46 */
 } TOState;
 
 TOState toState;
@@ -465,6 +466,9 @@ static void UndoStep(word step)
 	@call process::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
 	Playback();
 	TOCHECK(Is(n, "Gone"));
+	/* (the redo chain's VM chains are in the clipboard file: gone
+	 * before it closes) */
+	@call process::MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
 	(void) @call process::MSG_GEN_PROCESS_UNDO_SET_CONTEXT(0);
 	@call n::MSG_META_OBJ_FREE();
 	ClipboardCloseClipboardFile();
@@ -732,6 +736,7 @@ static void GraphicUndoStep(word step)
 	break;
     case 42:
 	TOCHECK(IsAGraphicB(n));
+	@call process::MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
 	(void) @call process::MSG_GEN_PROCESS_UNDO_SET_CONTEXT(0);
 	@call n::MSG_META_OBJ_FREE();
 	ClipboardCloseClipboardFile();
@@ -903,6 +908,117 @@ static void NumberStep(void)
 	    TOCHECK(Same(buf, cases[i].s));
     }
     toState.TOS_xfer[5] = ok;
+}
+
+/* the type of a range (GET_TYPE): the hyperlink's context, the
+ * context, the diffs */
+static word TypeOf(optr n, dword start, dword end, word *link, word *ctx)
+{
+    VisTextType t;
+    VisTextTypeDiffs d = 0;
+
+    memset(&t, 0, sizeof(t));
+    (void) @call n::MSG_VIS_TEXT_GET_TYPE(0, &d, &t, end, start);
+    *link = t.VTT_hyperlinkName;
+    *ctx = t.VTT_context;
+    return d;
+}
+
+/*
+ * (step 46) types: context names added, found (by name, by index) and
+ * removed,
+ * the context set on a range and a hyperlink to it on another, their
+ * types got, the hyperlink followed (the context selected), the runs
+ * moved by a replacement, the hyperlink cleared
+ */
+static void TypeStep(void)
+{
+    optr n = ObjInstantiate(OptrToHandle(@TOText),
+			    (ClassStruct *) &VisTextClass);
+    VisTextNameData d;
+    VisTextFollowHyperLinkParams fp;
+    VisTextRange sel;
+    VisTextInstance *t;
+    word ctx, other, link, c, diffs;
+    dword r;
+    byte buf[64];
+
+    @call n::MSG_VIS_SET_SIZE(200, 40);
+    @call n::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    @call n::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS |
+					  VTSF_TYPES, 0);
+    t = ObjDerefVis(n);
+    TOCHECK(t->VTI_storageFlags & VTSF_TYPES);
+    TOCHECK(ObjVarFindData(n, ATTR_VIS_TEXT_TYPE_RUNS) != NULL &&
+	    ObjVarFindData(n, ATTR_VIS_TEXT_NAME_ARRAY) != NULL);
+    @call n::MSG_VIS_TEXT_REPLACE_ALL_PTR("link here target end", 0);
+
+    /* names */
+    d.VTND_type = VTNT_CONTEXT;
+    d.VTND_contextType = 0;
+    d.VTND_file = VIS_TEXT_CURRENT_FILE_TOKEN;
+    d.VTND_helpText = 0;
+    r = @call n::MSG_VIS_TEXT_ADD_NAME(d, 0, 6, "Target");
+    ctx = (word) r;
+    TOCHECK((r >> 16) != 0);
+    r = @call n::MSG_VIS_TEXT_ADD_NAME(d, 0, 5, "Other");
+    other = (word) r;
+    TOCHECK((r >> 16) != 0 && other != ctx);
+    r = @call n::MSG_VIS_TEXT_ADD_NAME(d, 0, 6, "Target");
+    TOCHECK((word) r == ctx && !(r >> 16));
+    TOCHECK(@call n::MSG_VIS_TEXT_FIND_NAME(&d, 6, "Target") == ctx &&
+	    @call n::MSG_VIS_TEXT_FIND_NAME(&d, 4, "None") ==
+	    CA_NULL_ELEMENT);
+    c = @call n::MSG_VIS_TEXT_FIND_NAME_BY_INDEX((char *) buf, 0,
+						 VTNT_CONTEXT, 1);
+    toState.TOS_type[0] = c == other;
+    TOCHECK(c == other);
+    TOCHECK(@call n::MSG_VIS_TEXT_FIND_NAME_BY_INDEX(NULL, 0, VTNT_CONTEXT,
+						     2) == CA_NULL_ELEMENT);
+    /* (a name removed is gone, whatever its references) */
+    @call n::MSG_VIS_TEXT_REMOVE_NAME(other);
+    TOCHECK(@call n::MSG_VIS_TEXT_FIND_NAME(&d, 5, "Other") ==
+	    CA_NULL_ELEMENT &&
+	    @call n::MSG_VIS_TEXT_FIND_NAME_BY_INDEX(NULL, 0, VTNT_CONTEXT,
+						     1) == CA_NULL_ELEMENT);
+
+    /* a context and a hyperlink (by list index) to it */
+    @call n::MSG_VIS_TEXT_SET_CONTEXT(VTCF_TOKEN, ctx, 16, 10);
+    @call n::MSG_VIS_TEXT_SET_HYPERLINK(0, 0, 0, 4, 0);
+    diffs = TypeOf(n, 0, 4, &link, &c);
+    toState.TOS_type[1] = link == ctx && c == CA_NULL_ELEMENT && !diffs;
+    TOCHECK(toState.TOS_type[1]);
+    diffs = TypeOf(n, 10, 16, &link, &c);
+    TOCHECK(link == CA_NULL_ELEMENT && c == ctx && !diffs);
+    diffs = TypeOf(n, 0, 20, &link, &c);
+    TOCHECK(diffs == (VTTF_MULTIPLE_HYPERLINKS | VTTF_MULTIPLE_CONTEXTS));
+
+    /* followed */
+    fp.VTFHLP_range.VTR_start = fp.VTFHLP_range.VTR_end = 2;
+    @call n::MSG_VIS_TEXT_FOLLOW_HYPERLINK(&fp);
+    @call n::MSG_VIS_TEXT_GET_SELECTION_RANGE(&sel);
+    toState.TOS_type[2] = (word) sel.VTR_start;
+    toState.TOS_type[3] = (word) sel.VTR_end;
+    TOCHECK(sel.VTR_start == 10 && sel.VTR_end == 16);
+
+    /* moved by a replacement */
+    @call n::MSG_VIS_TEXT_SELECT_RANGE(0, 0);
+    @call n::MSG_VIS_TEXT_REPLACE_SELECTION_PTR("XX", 2);
+    diffs = TypeOf(n, 12, 18, &link, &c);
+    toState.TOS_type[4] = c == ctx && !diffs;
+    TOCHECK(toState.TOS_type[4]);
+    diffs = TypeOf(n, 2, 6, &link, &c);
+    TOCHECK(link == ctx && !diffs);
+
+    /* cleared (with "XX": inserted at the paragraph's start, it took
+     * the type to the right) */
+    diffs = TypeOf(n, 0, 2, &link, &c);
+    TOCHECK(link == ctx);
+    @call n::MSG_VIS_TEXT_DELETE_ALL_HYPERLINKS(0, 0, 0, 6, 0);
+    diffs = TypeOf(n, 0, 22, &link, &c);
+    toState.TOS_type[5] = link == CA_NULL_ELEMENT;
+    TOCHECK(link == CA_NULL_ELEMENT && !(diffs & VTTF_MULTIPLE_HYPERLINKS));
+    @call n::MSG_META_OBJ_FREE();
 }
 
 static void KeepStep(void)
@@ -2627,6 +2743,9 @@ static void KeepStep(void)
 	break;
     case 45:
 	NumberStep();
+	break;
+    case 46:
+	TypeStep();
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);

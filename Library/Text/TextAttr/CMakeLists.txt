@@ -15,4 +15,6 @@ geos_sources(text_goc
   taStyleMerge.goc
   taStyleDesc.goc
   taStyleStrings.goc
+  taName.goc
+  taType.goc
   taC.goc)

@@ -220,7 +220,9 @@ Ordered by dependency, each with host-side tests under `linux`:
   text (`Library/Text/TextGraphic`, the graphic runs, a field split at
   its graphics, their undo and transfer, a gstring pasted,
   VisTextFormatNumber, ABI.md section 13af): ctest `library.text`
-  steps 38 to 45.
+  steps 38 to 45. Types (`TextAttr/taType.goc`, `taName.goc`: the
+  name array, type runs, hyperlinks and contexts set, got, followed,
+  cleared; ABI.md section 13ag): step 46.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

@@ -1,0 +1,466 @@
+/*
+ * taType.goc -- after taType.asm: the types of a text object, its
+ * hyperlinks and contexts (MSG_VIS_TEXT_GET_TYPE, _ADD_TYPE,
+ * _REMOVE_TYPE, _SET_HYPERLINK, _SET_HYPERLINK_TEXT_STYLE,
+ * _DELETE_ALL_HYPERLINKS, _SET_CONTEXT, _UNSET_ALL_CONTEXTS,
+ * _FOLLOW_HYPERLINK; TypeChangeCommon, the name lists' indices and
+ * tokens: NameToToken, FileNameToToken, VTCountNamesCallback).
+ *
+ * A type (VisTextType) names the hyperlink of its text (a context of a
+ * file: VTT_hyperlinkName, VTT_hyperlinkFile) and the context the text
+ * is (VTT_context), tokens of the name array (taName.goc) or
+ * CA_NULL_ELEMENT (VIS_TEXT_NIL_CONTEXT_TOKEN; a file of
+ * VIS_TEXT_CURRENT_FILE_TOKEN is this one).  The type runs are like the
+ * character attribute runs, with an insertion token of their own.
+ *
+ * The name lists of the UI count the names of a type: the files with
+ * the current file first (index 0), the contexts of one file.
+ *
+ * Port32 (Port32/ABI.md section 13ag), not yet: the error dialog of a
+ * context set twice (VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET only refuses),
+ * redirecting hyperlinks (VTCF_REDIRECT_HYPERLINKS,
+ * MSG_VIS_TEXT_REDIRECT_HYPERLINKS), defining, deleting and renaming
+ * names and the name lists (VisTextDefineName, _DeleteName,
+ * _RenameName, _UpdateNameList, the monikers), the types of a transfer.
+ */
+@include "textInt.goh"
+#include <chunkarr.h>
+
+@extern chunk FormattingString;
+
+/* ---------------------------------------------------------------------
+ * Name list indices and tokens
+ * ------------------------------------------------------------------- */
+
+/* VTCountNamesCallback: TRUE for a name of the type (cbData's low
+ * byte), a context only of the file (its high word) */
+static Boolean _pascal CountNamesCallback(void *element, dword cbData)
+{
+    VisTextNameArrayElement *e = element;
+    VisTextNameType type = (VisTextNameType) cbData;
+
+    if (e->VTNAE_data.VTND_type != type)
+	return FALSE;
+    return type == VTNT_FILE ||
+	   e->VTNAE_data.VTND_file == (word) (cbData >> 16);
+}
+
+static dword CountData(VisTextNameType type, word file)
+{
+    return (dword) type | ((dword) file << 16);
+}
+
+/* FileNameToToken: the file at a list index (0: the current file,
+ * VIS_TEXT_CURRENT_FILE_TOKEN); FALSE if there is none */
+static Boolean FileNameToToken(optr a, word index, word *token)
+{
+    if (!index) {
+	*token = VIS_TEXT_CURRENT_FILE_TOKEN;
+	return TRUE;
+    }
+    *token = ElementArrayUsedIndexToToken(a, index - 1,
+					  CountData(VTNT_FILE, 0),
+					  CountNamesCallback);
+    return *token != CA_NULL_ELEMENT;
+}
+
+/*
+ * NameToToken: the name at an index of a name list of the type (a
+ * context: of the file at the list index file); TRUE if it is a real
+ * name (not the current file)
+ */
+Boolean TA_NameToToken(optr a, word index, VisTextNameType type, word file,
+		       word *token)
+{
+    word f;
+
+    if (type == VTNT_FILE)
+	return FileNameToToken(a, index, token) && index;
+    if (!FileNameToToken(a, file, &f)) {
+	EC_ERROR(-1);		/* VIS_TEXT_NAME_NOT_FOUND_FOR_INDEX */
+	return FALSE;
+    }
+    *token = ElementArrayUsedIndexToToken(a, index,
+					  CountData(VTNT_CONTEXT, f),
+					  CountNamesCallback);
+    return *token != CA_NULL_ELEMENT;
+}
+
+/* FileAndContextNamesToTokens: the tokens of a context and its file
+ * from their list indices */
+static void FileAndContextNamesToTokens(optr o, word *context, word *file)
+{
+    MemHandle mh;
+    optr a = TA_LockNameArray(o, &mh);
+    word f, c = CA_NULL_ELEMENT;
+
+    if (FileNameToToken(a, *file, &f))
+	c = ElementArrayUsedIndexToToken(a, *context,
+					 CountData(VTNT_CONTEXT, f),
+					 CountNamesCallback);
+    EC_ERROR_IF(c == CA_NULL_ELEMENT, -1);
+    TA_UnlockNameArray(mh, FALSE);
+    *context = c;
+    *file = f;
+}
+
+/* ---------------------------------------------------------------------
+ * Changing types
+ * ------------------------------------------------------------------- */
+
+/* the hyperlink and the context of TypeChangeCommon's callbacks */
+typedef struct {
+    word	TC_file;
+    word	TC_context;
+} TypeChange;
+
+/* SetHyperlinkCallback */
+static void SetHyperlinkCallback(optr o, void *element, void *data)
+{
+    VisTextType *t = element;
+    TypeChange *c = data;
+
+    (void) o;
+    t->VTT_hyperlinkFile = c->TC_file;
+    t->VTT_hyperlinkName = c->TC_context;
+}
+
+/* SetContextCallback */
+static void SetContextCallback(optr o, void *element, void *data)
+{
+    (void) o;
+    ((VisTextType *) element)->VTT_context = ((TypeChange *) data)->TC_context;
+}
+
+/*
+ * TypeChangeCommon: the types of the range changed by the callback
+ * (UnHiliteAndFixupCharAttrRange: the range of an object with a single
+ * character attribute is the selection)
+ */
+static void TypeChangeCommon(optr o, dword start, dword end,
+			     TA_ModifyCallback *cb, TypeChange *data)
+{
+    VisTextRange r;
+
+    r.VTR_start = start;
+    r.VTR_end = end;
+    if (!(VT(o)->VTI_storageFlags & VTSF_MULTIPLE_CHAR_ATTRS))
+	r.VTR_start = VIS_TEXT_RANGE_SELECTION | (word) r.VTR_start;
+    TA_GetTextRange(o, &r, VTRC_CHAR_ATTR_CHANGE);
+    TextGStateCreate(o);
+    EditUnHilite(o);
+    TU_StartChainIfUndoable(o, @FormattingString);
+    (void) TA_ModifyRun(o, TRK_TYPE, r.VTR_start, r.VTR_end, cb, data,
+			CA_NULL_ELEMENT);
+    TU_EndChainIfUndoable(o);
+    ReflectChangeUpdateGeneric(o);
+}
+
+/*
+ * VisTextGetType: the type of the range (a cursor: the insertion token,
+ * else at a paragraph's start the type to the right, else the one to
+ * the left), the token (0 if the range has several types) and in the
+ * high word what differs (also in *diffs); an object without types: no
+ * hyperlink, no context
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_GET_TYPE
+{
+    VisTextType e;
+    VisTextRange r;
+    VisTextTypeDiffs d = 0;
+    word i, token;
+    dword next;
+
+    if (!(flags & VTGAF_MERGE_WITH_PASSED) && diffs)
+	*diffs = 0;
+    if (!(pself->VTI_storageFlags & VTSF_TYPES)) {
+	type->VTT_hyperlinkName = type->VTT_hyperlinkFile =
+	    type->VTT_context = CA_NULL_ELEMENT;
+	return 0;
+    }
+    r.VTR_start = rangeStart;
+    r.VTR_end = rangeEnd;
+    if (!(pself->VTI_storageFlags & VTSF_MULTIPLE_CHAR_ATTRS))
+	r.VTR_start = VIS_TEXT_RANGE_SELECTION | (word) r.VTR_start;
+    TA_GetTextRange(oself, &r, 0);
+    if (r.VTR_start == r.VTR_end) {
+	token = GetInsertionElement(oself, TRK_TYPE);
+	if (token != CA_NULL_ELEMENT) {
+	    TA_GetElement(oself, TRK_TYPE, token, type);
+	    return token;
+	}
+	i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start,
+			      !TSL_IsParagraphStart(oself, r.VTR_start));
+    } else
+	i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start, FALSE);
+    token = TA_RunToken(oself, TRK_TYPE, i);
+    if (!(flags & VTGAF_MERGE_WITH_PASSED))
+	TA_GetElement(oself, TRK_TYPE, token, type);
+    next = TA_RunPosition(oself, TRK_TYPE, i + 1);
+    if (next >= r.VTR_end)
+	return token;
+    /* EnumRunsInRange with GetTypeCallback */
+    i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start, FALSE);
+    for (; TA_RunPosition(oself, TRK_TYPE, i) < r.VTR_end &&
+	   !TA_RunAtEnd(TA_RunPosition(oself, TRK_TYPE, i)); i++) {
+	TA_GetElement(oself, TRK_TYPE, TA_RunToken(oself, TRK_TYPE, i), &e);
+	if (e.VTT_hyperlinkFile != type->VTT_hyperlinkFile ||
+	    e.VTT_hyperlinkName != type->VTT_hyperlinkName)
+	    d |= VTTF_MULTIPLE_HYPERLINKS;
+	if (e.VTT_context != type->VTT_context)
+	    d |= VTTF_MULTIPLE_CONTEXTS;
+    }
+    if (diffs)
+	*diffs = d;
+    return (dword) d << 16;
+}
+
+/* VisTextTypeAdd: the type's token, with a reference */
+@extern method VisTextClass, MSG_VIS_TEXT_ADD_TYPE
+{
+    (void) pself;
+    return TA_AddElement(oself, TRK_TYPE, &type);
+}
+
+@extern method VisTextClass, MSG_VIS_TEXT_REMOVE_TYPE
+{
+    (void) pself;
+    TA_RemoveElement(oself, TRK_TYPE, token);
+}
+
+/* ShowHyperlink: the range boxed (VTES_BOXED), or no longer for a
+ * hyperlink cleared */
+static void ShowHyperlink(optr o, const VisTextRange *r, word context)
+{
+    Boolean clear = context == VIS_TEXT_NIL_CONTEXT_TOKEN;
+
+    @call o::MSG_VIS_TEXT_SET_HYPERLINK_TEXT_STYLE(
+		clear ? VTES_BOXED : 0, clear ? 0 : VTES_BOXED, 0, 0,
+		r->VTR_end, r->VTR_start);
+}
+
+/*
+ * VisTextSetHyperlink: the hyperlink of the range set (tokens with
+ * VTCF_TOKEN, else the file and context of the name lists; GIGS_NONE
+ * clears it), shown or hidden if hyperlinks are shown; a cursor clears
+ * the hyperlink it is in (FindRangeForHyperlink)
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_SET_HYPERLINK
+{
+    VisTextRange r;
+    TypeChange c;
+
+    (void) pself;
+    r.VTR_start = rangeStart;
+    r.VTR_end = rangeEnd;
+    TA_GetTextRange(oself, &r, 0);
+    if (r.VTR_end == r.VTR_start) {
+	/* FindRangeForHyperlink */
+	if ((flags & VTCF_TOKEN) ? context != VIS_TEXT_NIL_CONTEXT_TOKEN
+				 : file != GIGS_NONE) {
+	    EC_WARNING_IF(r.VTR_start, -1);
+	    return;
+	}
+	(void) @call oself::MSG_VIS_TEXT_GET_RUN_BOUNDS(&r,
+						OFFSET_FOR_TYPE_RUNS, r.VTR_start);
+    }
+    c.TC_file = file;
+    c.TC_context = context;
+    if (!(flags & VTCF_TOKEN)) {
+	if (file == GIGS_NONE)
+	    c.TC_context = c.TC_file = VIS_TEXT_NIL_CONTEXT_TOKEN;
+	else
+	    FileAndContextNamesToTokens(oself, &c.TC_context, &c.TC_file);
+    }
+    /* SetHyperlink: setting and showing one undo chain */
+    TU_StartChainIfUndoable(oself, @FormattingString);
+    if (flags & VTCF_SHOWING_HYPERLINKS) {
+	/* a hyperlink cleared is hidden first */
+	if (c.TC_context != VIS_TEXT_NIL_CONTEXT_TOKEN)
+	    TypeChangeCommon(oself, r.VTR_start, r.VTR_end,
+			     SetHyperlinkCallback, &c);
+	ShowHyperlink(oself, &r, c.TC_context);
+	if (c.TC_context == VIS_TEXT_NIL_CONTEXT_TOKEN)
+	    TypeChangeCommon(oself, r.VTR_start, r.VTR_end,
+			     SetHyperlinkCallback, &c);
+    } else
+	TypeChangeCommon(oself, r.VTR_start, r.VTR_end, SetHyperlinkCallback,
+			 &c);
+    TU_EndChainIfUndoable(oself);
+}
+
+/*
+ * VisTextSetHyperlinkTextStyle: the text style changed on the hyperlinks
+ * in the range (on the whole hyperlink at a cursor), suspended
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_SET_HYPERLINK_TEXT_STYLE
+{
+    VisTextRange r;
+    VisTextType t;
+    Boolean cursor;
+    word i;
+    dword p, next;
+
+    (void) pself;
+    r.VTR_start = rangeStart;
+    r.VTR_end = rangeEnd;
+    TA_GetTextRange(oself, &r, 0);
+    cursor = r.VTR_start == r.VTR_end;
+    TextSuspend(oself);
+    /* EnumRunsInRange with SetHyperlinkTextStyleCallback */
+    i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start, FALSE);
+    for (;; i++) {
+	p = TA_RunPosition(oself, TRK_TYPE, i);
+	if (TA_RunAtEnd(p) || (p >= r.VTR_end && !(cursor && p == r.VTR_end &&
+						   i == 0)))
+	    if (TA_RunAtEnd(p) || p > r.VTR_start || !cursor)
+		break;
+	TA_GetElement(oself, TRK_TYPE, TA_RunToken(oself, TRK_TYPE, i), &t);
+	next = TA_RunPosition(oself, TRK_TYPE, i + 1);
+	if (t.VTT_hyperlinkName == VIS_TEXT_NIL_CONTEXT_TOKEN) {
+	    if (cursor)
+		break;
+	    continue;
+	}
+	/* FindRangeForHyperlinkTextStyle: the run, within the range */
+	{
+	    dword s = p, e = next;
+
+	    if (!cursor) {
+		if (s < r.VTR_start)
+		    s = r.VTR_start;
+		if (e > r.VTR_end)
+		    e = r.VTR_end;
+	    }
+	    if (TA_RunAtEnd(e))
+		e = TEXT_ADDRESS_PAST_END;
+	    @call oself::MSG_VIS_TEXT_SET_TEXT_STYLE(extBitsToClear,
+						     extBitsToSet,
+						     styleBitsToClear,
+						     styleBitsToSet, e, s);
+	}
+	if (cursor)
+	    break;
+    }
+    TextUnsuspend(oself);
+}
+
+/* VisTextDeleteAllHyperlinks: the hyperlinks of the range cleared (and
+ * hidden) */
+@extern method VisTextClass, MSG_VIS_TEXT_DELETE_ALL_HYPERLINKS
+{
+    VisTextRange r;
+
+    (void) pself; (void) flags; (void) file; (void) context;
+    r.VTR_start = rangeStart;
+    r.VTR_end = rangeEnd;
+    TA_GetTextRange(oself, &r, 0);
+    @call oself::MSG_VIS_TEXT_SET_HYPERLINK(VTCF_SHOWING_HYPERLINKS,
+					     GIGS_NONE, GIGS_NONE,
+					     r.VTR_end, r.VTR_start);
+}
+
+static Boolean ContextCallback(void *element, void *data)
+{
+    return ((VisTextType *) element)->VTT_context == *(word *) data;
+}
+
+/* FindTypeForContext: the type with the context (of the current file);
+ * FALSE if none */
+static Boolean FindTypeForContext(optr o, word context, word *type)
+{
+    *type = TA_FindElement(o, TRK_TYPE, ContextCallback, &context);
+    return *type != CA_NULL_ELEMENT;
+}
+
+/*
+ * VisTextSetContext: the context of the range set (a token with
+ * VTCF_TOKEN, else the index of the current file's contexts; GIGS_NONE
+ * clears it), ignoring undo (the old type must go when its references
+ * do); with VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET not if text has it
+ * already
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_SET_CONTEXT
+{
+    TypeChange c;
+    word type;
+
+    (void) pself;
+    c.TC_context = context;
+    c.TC_file = 0;
+    if (!(flags & VTCF_TOKEN) && context != GIGS_NONE)
+	FileAndContextNamesToTokens(oself, &c.TC_context, &c.TC_file);
+    if (!(flags & VTCF_TOKEN) && context == GIGS_NONE)
+	c.TC_context = VIS_TEXT_NIL_CONTEXT_TOKEN;
+    if ((flags & VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET) &&
+	FindTypeForContext(oself, c.TC_context, &type))
+	/* (Port32: no DoContextAlreadySetDialog yet) */
+	return;
+    TU_IgnoreUndoActions(TRUE);
+    TypeChangeCommon(oself, rangeStart, rangeEnd, SetContextCallback, &c);
+    TU_AcceptUndoActions();
+}
+
+/* VisTextUnsetAllContexts: the contexts of the range cleared */
+@extern method VisTextClass, MSG_VIS_TEXT_UNSET_ALL_CONTEXTS
+{
+    VisTextRange r;
+
+    (void) pself; (void) flags; (void) context;
+    r.VTR_start = rangeStart;
+    r.VTR_end = rangeEnd;
+    TA_GetTextRange(oself, &r, 0);
+    @call oself::MSG_VIS_TEXT_SET_CONTEXT(0, GIGS_NONE, r.VTR_end,
+					   r.VTR_start);
+}
+
+/* FindRangeForContext: the range of the runs with the type */
+static void FindRangeForContext(optr o, word type, VisTextRange *r)
+{
+    word i;
+    dword p;
+    Boolean in = FALSE;
+
+    r->VTR_start = 0xffffffff;
+    r->VTR_end = 0;
+    for (i = 0; ; i++) {
+	p = TA_RunPosition(o, TRK_TYPE, i);
+	if (TA_RunToken(o, TRK_TYPE, i) == type && !TA_RunAtEnd(p)) {
+	    if (p < r->VTR_start)
+		r->VTR_start = p;
+	    in = TRUE;
+	} else if (in) {
+	    if (p > r->VTR_end)
+		r->VTR_end = p;
+	    in = FALSE;
+	}
+	if (TA_RunAtEnd(p))
+	    break;
+    }
+    if (r->VTR_start > r->VTR_end)
+	r->VTR_end = TEXT_ADDRESS_PAST_END;
+}
+
+/*
+ * VisTextFollowHyperlink: the context the hyperlink at the start of the
+ * range points to (in this file) selected
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_FOLLOW_HYPERLINK
+{
+    VisTextRange r = params->VTFHLP_range;
+    VisTextType t;
+    word i, type;
+
+    (void) pself;
+    TA_GetTextRange(oself, &r, 0);
+    i = TA_RunForPosition(oself, TRK_TYPE, r.VTR_start,
+			  !TSL_IsParagraphStart(oself, r.VTR_start) &&
+			  r.VTR_start == r.VTR_end);
+    TA_GetElement(oself, TRK_TYPE, TA_RunToken(oself, TRK_TYPE, i), &t);
+    if (t.VTT_hyperlinkFile != (word) VIS_TEXT_CURRENT_FILE_TOKEN ||
+	t.VTT_hyperlinkName == VIS_TEXT_NIL_CONTEXT_TOKEN ||
+	!FindTypeForContext(oself, t.VTT_hyperlinkName, &type))
+	return;
+    FindRangeForContext(oself, type, &r);
+    @call oself::MSG_VIS_TEXT_SELECT_RANGE(r.VTR_end, r.VTR_start);
+}

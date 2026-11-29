@@ -8083,6 +8083,48 @@ the test as the hardware would; the master volume.
   pasted as a graphic, as big as its bounds. Step 45: numbers formatted
   as digits, letters and roman numerals.
 
+## 13ag. Types: hyperlinks and contexts (`Library/Text/TextAttr`, P6)
+
+`taType.goc` (after `taType.asm`) and `taName.goc` (after
+`taName.asm`) give a text object its types: a VisTextType per range
+naming the hyperlink of the text (a context of a file) and the context
+the text is, tokens of the object's name array.
+
+- Storage: MSG_VIS_TEXT_CREATE_STORAGE with VTSF_TYPES makes the name
+  array (`ATTR_VIS_TEXT_NAME_ARRAY`, a NameArray of VisTextNameData; in
+  a VM block of the object's file for a large object or one with its
+  elements in VM) and the type runs (`ATTR_VIS_TEXT_TYPE_RUNS`), with
+  one empty type (no hyperlink, no context) over the text. The type
+  runs are kept like the character attribute runs (`TRK_TYPE`): they
+  move on replacement, a cursor has its own insertion token
+  (`ATTR_VIS_TEXT_TYPE_INSERTION_TOKEN`), MSG_VIS_TEXT_GET_RUN_BOUNDS
+  takes OFFSET_FOR_TYPE_RUNS.
+- Names: ADD_NAME returns the token and in the high word non-zero for a
+  new name (one reference); REMOVE_NAME deletes the name whatever its
+  references (as the asm: ElementArrayDelete). The name lists count
+  files with the current file (VIS_TEXT_CURRENT_FILE_TOKEN) as index 0
+  and the contexts of one file (VTCountNamesCallback, its data the type
+  in the low and the file in the high word).
+- SET_HYPERLINK / SET_CONTEXT take tokens with VTCF_TOKEN, else list
+  indices (GIGS_NONE clears). A cursor in SET_HYPERLINK clears the
+  whole hyperlink run it is in. With VTCF_SHOWING_HYPERLINKS the
+  hyperlink is boxed (VTES_BOXED, SET_HYPERLINK_TEXT_STYLE) in the same
+  undo chain. SET_CONTEXT ignores undo (flushing the current chain) as
+  the asm does.
+- FOLLOW_HYPERLINK selects the range of the context a hyperlink of the
+  current file points to.
+- `VIS_TEXT_NIL_CONTEXT_TOKEN` (CA_NULL_ELEMENT) is defined in
+  `textInt.goh`; the C headers lack it.
+
+Not yet: the dialog of a context already set
+(VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET only refuses), redirecting
+hyperlinks (VTCF_REDIRECT_HYPERLINKS, REDIRECT_HYPERLINKS: its C
+prototype lacks the old and new fields), defining, deleting, renaming
+names and the name lists (UPDATE_NAME_LIST, the monikers), the types
+of a transfer (with their names), the type notification.
+
+Tested: ctest `library.text` step 46.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
