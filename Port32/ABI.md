@@ -7872,6 +7872,10 @@ the test as the hardware would; the master volume.
   defaults are those of objects in resources): the attributes, the
   scale 1.0, the desired size and the guide influence are the
   creator's to set.
+- **The guide array's header** (`GuideChunkArrayHeader`, rulerInt.goh)
+  has a reserved word after the selected element: the guides
+  (`DWFixed`) are 4-aligned, armhf traps on misaligned doubleword
+  stores. The array is not saved to state.
 - **Taken over:** the 16-bit arithmetic of the drawing (the window's
   middle as the translation, offsets in words), the approximate
   distances to the axes of the constraints in the low words.
