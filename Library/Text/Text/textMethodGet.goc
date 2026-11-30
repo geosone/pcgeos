@@ -9,8 +9,12 @@
  *
  * A huge array written to is emptied first (ZeroHugeArray).
  *
+ * The context of the text (MSG_META_GET_CONTEXT): a ContextData block
+ * with the text of a range by a ContextLocation.
+ *
  * Port32 (Port32/ABI.md section 13z), not yet: the selection into a
- * chunk or block, the context notifications.
+ * chunk or block, the context notifications
+ * (MSG_META_GENERATE_CONTEXT_NOTIFICATION).
  */
 @include "textInt.goh"
 #include <hugearr.h>
@@ -178,4 +182,132 @@ static dword GetInto(optr o, Boolean selection, TextReference *ref,
     r.TR_type = TRT_POINTER;
     r.TR_ref.TRU_pointer.TRP_pointer = text;
     return (word) GetInto(oself, TRUE, &r, 0);
+}
+
+/* ---- the context (CreateTextContextBlock) ---- */
+
+/* GetStartingAtPositionRange */
+static void StartingAtPosition(optr o, dword pos, word n, dword *start,
+			       dword *end)
+{
+    dword size = TS_GetTextSize(o);
+
+    if (pos > size)
+	pos = size;
+    *start = pos;
+    *end = pos + n > size ? size : pos + n;
+}
+
+/* GetEndingAtPositionRange: the n before the position (the asm gave
+ * the range's ends the other way round) */
+static void EndingAtPosition(optr o, dword pos, word n, dword *start,
+			     dword *end)
+{
+    dword size = TS_GetTextSize(o);
+
+    if (pos > size)
+	pos = size;
+    *end = pos;
+    *start = pos >= n ? pos - n : 0;
+}
+
+/* GetCenteredAroundRangeCommon: the range in the middle of n
+ * characters, as many as the text has; the first n of a larger one */
+static void CenteredAroundRange(optr o, dword s, dword e, word n,
+				dword *start, dword *end)
+{
+    dword size, after;
+
+    if (e - s > n) {
+	*start = s;
+	*end = s + n;
+	return;
+    }
+    after = e + (n - (word) (e - s)) / 2;
+    size = TS_GetTextSize(o);
+    if (after > size)
+	after = size;
+    if (after >= n) {
+	*start = after - n;
+	*end = after;
+    } else {
+	*start = 0;
+	*end = (dword) n > size ? size : n;
+    }
+}
+
+/* GetSelectedWordRange: the selection, else the word at the cursor; at
+ * most n characters */
+static void SelectedWord(optr o, word n, dword *start, dword *end)
+{
+    TSL_SelectGetSelection(o, start, end);
+    if (*start == *end)
+	SelectByModeWord(o, start, end);
+    if (*end - *start > n)
+	*end = *start + n;
+}
+
+/* CreateTextContextBlock: ContextData and the text of the range, null
+ * terminated */
+static MemHandle CreateTextContextBlock(optr o, dword position,
+					ContextLocation location, word n)
+{
+    dword start = 0, end = 0, s, e;
+    MemHandle mh;
+    ContextData *cd;
+    TextReference ref;
+    VisTextRange r;
+
+    switch (location) {
+    case CL_STARTING_AT_POSITION:
+	StartingAtPosition(o, position, n, &start, &end);
+	break;
+    case CL_ENDING_AT_POSITION:
+	EndingAtPosition(o, position, n, &start, &end);
+	break;
+    case CL_CENTERED_AROUND_POSITION:
+	CenteredAroundRange(o, position, position, n, &start, &end);
+	break;
+    case CL_CENTERED_AROUND_SELECTION:
+	TSL_SelectGetSelection(o, &s, &e);
+	CenteredAroundRange(o, s, e, n, &start, &end);
+	break;
+    case CL_CENTERED_AROUND_SELECTION_START:
+	TSL_SelectGetSelection(o, &s, &e);
+	CenteredAroundRange(o, s, s, n, &start, &end);
+	break;
+    case CL_GET_SELECTED_WORD:
+	SelectedWord(o, n, &start, &end);
+	break;
+    default:
+	break;
+    }
+    mh = MemAlloc(sizeof(ContextData) + (word) (end - start) + 1,
+		  HF_DYNAMIC | HF_SHARABLE, HAF_LOCK | HAF_NO_ERR);
+    cd = MemDeref(mh);
+    TSL_SelectGetSelection(o, &s, &e);
+    cd->CD_selection.VTR_start = s;
+    cd->CD_selection.VTR_end = e;
+    cd->CD_object = o;
+    cd->CD_numChars = TS_GetTextSize(o);
+    cd->CD_range.VTR_start = start;
+    cd->CD_range.VTR_end = end;
+    memset(&ref, 0, sizeof(ref));
+    ref.TR_type = TRT_POINTER;
+    ref.TR_ref.TRU_pointer.TRP_pointer = (char *) (cd + 1);
+    r.VTR_start = start;
+    r.VTR_end = end;
+    (void) GetTextRange(o, &r, &ref, 0);
+    MemUnlock(mh);
+    return mh;
+}
+
+/* VisTextGetContext: the context block to the reply object */
+@extern method VisTextClass, MSG_META_GET_CONTEXT
+{
+    MemHandle mh = CreateTextContextBlock(oself, position, location,
+					  numCharsToGet);
+
+    (void) pself;
+    @send replyObj::MSG_META_CONTEXT(mh);
 }
