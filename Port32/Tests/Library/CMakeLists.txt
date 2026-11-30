@@ -117,3 +117,8 @@ endforeach()
 geos_test_program(test_sound EMBED sound stream tsnddrv
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.sound test_sound)
+
+# the spell check library (Library/Spell) on the test's Hunspell
+# dictionaries of the GAPI test
+geos_test_program(test_spell EMBED spell)
+geos_add_test(library.spell test_spell ${GEOS_TESTS_SRC}/Gapi/spell)

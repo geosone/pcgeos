@@ -1,0 +1,370 @@
+/*
+ * spell.goc -- after spell.asm: the entry of the spell library and the
+ * spell check routines (ICInit ... ICGetWildcards), with the globals of
+ * icsVariable.def.
+ *
+ * ICCheckWord takes a word apart where the engine does not know it:
+ * English possessives ('s) and words joined by punctuation ("him/her",
+ * "two-year-old"; hyphens and dashes only in English) are checked in
+ * their parts.
+ *
+ * Port32:
+ *   - the routines are the C ones of spelllib.goh (spellC.asm's stubs
+ *     are not needed);
+ *   - SpellEntry does not tell the text library about the spell library
+ *     yet (TextSetSpellLibrary, TEXTSETHYPHENATIONCALL): those come with
+ *     the spell check of the text library (tssMethodSpell);
+ *   - anagrams and wildcards: Hunspell has neither, so ICGetAnagrams and
+ *     ICGetWildcards find nothing (IC_RET_NOT_FOUND, no alternates).
+ */
+@include "spellInt.goh"
+
+/* icsVariable.def */
+word userDictIsDirty = FALSE;
+SemaphoreHandle spellSem, thesaurusSem, hyphenSem;
+
+/* SpellCheckFlags */
+#define SCF_NUKED_POSSESSIVE		0x4000
+
+static SemaphoreHandle AllocLibSem(void)
+{
+    SemaphoreHandle s = ThreadAllocSem(1);
+
+    HandleModifyOwner(s, GeodeGetCodeProcessHandle());
+    return s;
+}
+
+/* SpellEntry */
+Boolean _pascal SpellEntry(LibraryCallType ty, GeodeHandle client)
+{
+    (void) client;
+    if (ty == LCT_ATTACH) {
+	spellSem = AllocLibSem();
+	thesaurusSem = AllocLibSem();
+	hyphenSem = AllocLibSem();
+    } else if (ty == LCT_DETACH) {
+	ThreadFreeSem(spellSem);
+	ThreadFreeSem(thesaurusSem);
+	ThreadFreeSem(hyphenSem);
+    }
+    return FALSE;
+}
+
+/* ICInit: an ICBuff for the language of the .ini file */
+SpellResult _pascal ICInit(MemHandle *icBuffPtr)
+{
+    MemHandle mh;
+    SpellResult r;
+    ICBuff *p;
+    SpellInitFlags f;
+
+    *icBuffPtr = 0;
+    mh = MemAllocSetOwner(GeodeGetCodeProcessHandle(), sizeof(ICBuff),
+			  HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+    if (!mh)
+	return IC_RET_NOMEM;
+    r = @call SpellThreadOf(mh)::MSG_SPELL_THREAD_INIT_IC_BUFF(mh);
+    if (r == IC_RET_OK) {
+	*icBuffPtr = mh;
+	return r;
+    }
+    p = MemLock(mh);
+    f = p->ICB_initFlags;
+    MemUnlock(mh);
+    if (f & SIF_USER_DICT_ERR)
+	r = IC_RET_NO_USER_DICT;
+    else if (f & SIF_ALLOC_ERR)
+	r = IC_RET_NOMEM;
+    else if (f & SIF_OPEN_ERR)
+	r = IC_RET_NO_OPEN;
+    else
+	r = IC_RET_ERR;
+    ICStopCheck(mh);			/* nuke the spell thread */
+    MemFree(mh);
+    return r;
+}
+
+/* ICExit: the ICBuff goes, with its thread */
+SpellResult _pascal ICExit(MemHandle icBuff)
+{
+    @send SpellThreadOf(icBuff)::MSG_SPELL_THREAD_EXIT_IC_BUFF(icBuff);
+    return IC_RET_OK;
+}
+
+/* ICGetAlternate: the index-th alternate of the last checked word, with
+ * the punctuation around it in original */
+void _pascal ICGetAlternate(MemHandle icBuff, word index, char *original,
+			    char *alternate)
+{
+    ICGEOGetAlternate(icBuff, index, original, alternate);
+}
+
+/* ICCheckWord (the ICBuff held so that no one gets alternates meanwhile) */
+static SpellResult SpellCheckWord(MemHandle icBuff, char *str, word flags);
+
+SpellResult _pascal ICCheckWord(MemHandle icBuff, char *lookupWord)
+{
+    SpellResult r;
+
+    HandleP(icBuff);
+    r = SpellCheckWord(icBuff, lookupWord, 0);
+    HandleV(icBuff);
+    return r;
+}
+
+/* CheckIsPunct: punctuation that breaks words (hyphens and dashes only
+ * in English) */
+static Boolean CheckIsPunct(MemHandle icBuff, char c)
+{
+    if (c == C_SLASH || c == (char) C_ELLIPSIS)
+	return TRUE;
+    if (ICGetLanguage(icBuff) == SL_ENGLISH)
+	return c == C_NONBRKHYPHEN || c == (char) C_ENDASH ||
+	    c == (char) C_EMDASH || c == C_MINUS;
+    return FALSE;
+}
+
+/* CheckPunctSubWords: each part between the punctuation checked */
+static SpellResult CheckPunctSubWords(MemHandle icBuff, const char *s)
+{
+    char wordBuf[SPELL_MAX_WORD_LENGTH];
+    word n, r;
+
+    for (;;) {
+	if (!*s)
+	    return IC_RET_PRE_PROC;
+	ICResetSpellCheck(icBuff);
+	for (n = 0; *s && !CheckIsPunct(icBuff, *s); s++)
+	    if (n < SPELL_MAX_WORD_LENGTH - 1)
+		wordBuf[n++] = *s;
+	if (*s)
+	    s++;
+	wordBuf[n] = 0;
+	if (!n)
+	    continue;		/* punctuation after punctuation */
+	r = ICSpl(icBuff, wordBuf);
+	if (r != IC_RET_FOUND && r != IC_RET_PRE_PROC && r != IC_RET_IGNORED)
+	    return r;
+    }
+}
+
+/* CheckPossessive: the word without its 's */
+static SpellResult CheckPossessive(MemHandle icBuff, const char *s,
+				   word flags)
+{
+    char wordBuf[SPELL_MAX_WORD_LENGTH];
+    word first, last;
+
+    ICGetTextOffsets(icBuff, &first, &last);
+    last--;				/* the chars without 's */
+    if (last > SPELL_MAX_WORD_LENGTH - 1)
+	last = SPELL_MAX_WORD_LENGTH - 1;
+    memcpy(wordBuf, s, last);
+    wordBuf[last] = 0;
+    return SpellCheckWord(icBuff, wordBuf, flags | SCF_NUKED_POSSESSIVE);
+}
+
+static Boolean IsApostrophe(char c)
+{
+    return c == C_SNG_QUOTE || c == (char) C_QUOTESNGRIGHT;
+}
+
+/* SpellCheckWord: called recursively; flags 0 at the outer level */
+static SpellResult SpellCheckWord(MemHandle icBuff, char *s, word flags)
+{
+    SpellResult r;
+    word first, last;
+
+    ICSetTask(icBuff, ST_VERIFY);
+    r = ICSpl(icBuff, s);
+    if (r != IC_RET_ALTERNATE && r != IC_RET_NOT_FOUND)
+	return r;
+    /* English possessives */
+    if (ICGetLanguage(icBuff) == SL_ENGLISH) {
+	ICGetTextOffsets(icBuff, &first, &last);
+	if (last >= 1 && IsApostrophe(s[last - 1]) &&
+	    (s[last] == 's' || s[last] == 'S')) {
+	    if (!(flags & SCF_NUKED_POSSESSIVE))
+		r = CheckPossessive(icBuff, s, flags);
+	    else
+		flags = 0;
+	    goto resetExit;
+	}
+    }
+    /* the parts between embedded punctuation */
+    if (!ICCheckForEmbeddedPunctuation(icBuff))
+	return r;
+    r = CheckPunctSubWords(icBuff, s);
+resetExit:
+    if (flags)
+	return r;		/* not the outer level */
+    /* not right in parts: the whole word again, for its alternates and
+     * the fields of the ICBuff */
+    if (r == IC_RET_FOUND || r == IC_RET_PRE_PROC || r == IC_RET_IGNORED)
+	return r;
+    ICResetSpellCheck(icBuff);	/* no stray "double word" errors */
+    ICSetTask(icBuff, ST_VERIFY);
+    return ICSpl(icBuff, s);
+}
+
+/* ICSpl: the task of the ICBuff on the string, on the spell thread */
+word _pascal ICSpl(MemHandle icBuff, char *string)
+{
+    return @call SpellThreadOf(icBuff)::MSG_SPELL_THREAD_SPELL(icBuff,
+								string);
+}
+
+/* ICStopCheck: the spell check is through, its thread goes */
+void _pascal ICStopCheck(MemHandle icBuff)
+{
+    ICBuff *p = MemLock(icBuff);
+    ThreadHandle th = p->ICB_spellThread;
+
+    p->ICB_spellThread = 0;
+    MemUnlock(icBuff);
+    if (th)
+	(void) @call ConstructOptr(th, 0)::MSG_META_DETACH(0, 0);
+}
+
+word _pascal ICGetNumAlts(MemHandle icBuff)
+{
+    ICBuff *p = MemLock(icBuff);
+    word n = p->ICB_numAlts;
+
+    MemUnlock(icBuff);
+    return n;
+}
+
+void _pascal ICSetTask(MemHandle icBuff, SpellTask spellTask)
+{
+    ICBuff *p = MemLock(icBuff);
+
+    p->ICB_task = spellTask;
+    MemUnlock(icBuff);
+}
+
+/* ICCheckForEmbeddedPunctuation: a slash, hyphen or dash in the word */
+Boolean _pascal ICCheckForEmbeddedPunctuation(MemHandle icBuff)
+{
+    ICBuff *p = MemLock(icBuff);
+    const word *m = p->ICB_slashMap.WM_data;
+    Boolean any = FALSE;
+    word i;
+
+    for (i = 0; i < 4 * 4; i++)
+	if (m[i])
+	    any = TRUE;
+    MemUnlock(icBuff);
+    return any;
+}
+
+/* ICGetTextOffsets: where in the checked string the word began and ended
+ * (past the punctuation around it) */
+void _pascal ICGetTextOffsets(MemHandle icBuff, word *firstOffset,
+			      word *lastOffset)
+{
+    ICBuff *p = MemLock(icBuff);
+
+    *firstOffset = p->ICB_lside;
+    *lastOffset = p->ICB_rside;
+    MemUnlock(icBuff);
+}
+
+StandardLanguage _pascal ICGetLanguage(MemHandle icBuff)
+{
+    ICBuff *p = MemLock(icBuff);
+    StandardLanguage l = p->ICB_language;
+
+    MemUnlock(icBuff);
+    return l;
+}
+
+void _pascal ICGetErrorFlags(MemHandle icBuff, SpellErrorFlags *errorFlags,
+			     SpellErrorFlagsHigh *errorFlagsHigh)
+{
+    ICBuff *p = MemLock(icBuff);
+
+    *errorFlags = p->ICB_errorFlags;
+    *errorFlagsHigh = p->ICB_errorFlagsHigh;
+    MemUnlock(icBuff);
+}
+
+/* ICResetSpellCheck: no previous word (the double word check) */
+void _pascal ICResetSpellCheck(MemHandle icBuff)
+{
+    ICBuff *p = MemLock(icBuff);
+
+    p->ICB_prevWord[0] = 0;
+    MemUnlock(icBuff);
+}
+
+/* ICAddUser: the word into the user dictionary */
+void _pascal ICAddUser(MemHandle icBuff, char *addWord,
+		       SpellResult *spellResult, UserResult *userResult)
+{
+    UserResult ur = UR_OK;
+
+    *spellResult = @call SpellThreadOf(icBuff)::
+	MSG_SPELL_THREAD_ADD_TO_USER_DICTIONARY(icBuff, addWord, &ur);
+    *userResult = ur;
+}
+
+/* ICDeleteUser: the word out of the user dictionary */
+void _pascal ICDeleteUser(MemHandle icBuff, char *deleteWord,
+			  SpellResult *spellResult, UserResult *userResult)
+{
+    UserResult ur = UR_OK;
+
+    *spellResult = @call SpellThreadOf(icBuff)::
+	MSG_SPELL_THREAD_REMOVE_FROM_USER_DICTIONARY(icBuff, deleteWord, &ur);
+    *userResult = ur;
+}
+
+/* ICBuildUserList: a block with the words of the user dictionary
+ * (UserDictionaryListInfo, then the words, each null terminated) */
+MemHandle _pascal ICBuildUserList(MemHandle icBuff)
+{
+    return @call SpellThreadOf(icBuff)::
+	MSG_SPELL_THREAD_BUILD_USER_LIST(icBuff);
+}
+
+/* ICUpdateUser: the user dictionary to disk if it changed (a call, so
+ * that the caller waits for the file) */
+void _pascal ICUpdateUser(MemHandle icBuff)
+{
+    if (userDictIsDirty)
+	@call SpellThreadOf(icBuff)::
+	    MSG_SPELL_THREAD_UPDATE_USER_DICTIONARY(icBuff);
+}
+
+/* ICIgnore: the word is right for the rest of the session */
+void _pascal ICIgnore(MemHandle icBuff, char *ignoreWord)
+{
+    @call SpellThreadOf(icBuff)::MSG_SPELL_THREAD_IGNORE_WORD(icBuff,
+							      ignoreWord);
+}
+
+/* ICResetIgnore: no words ignored */
+void _pascal ICResetIgnore(MemHandle icBuff)
+{
+    @send SpellThreadOf(icBuff)::MSG_SPELL_THREAD_RESET_IGNORE_LIST(icBuff);
+}
+
+/* ICGetAnagrams: the anagrams of the word, at least minLength long */
+SpellResult _pascal ICGetAnagrams(MemHandle icBuff, char *lookupWord,
+				  word minLength)
+{
+    ICBuff *p = MemLock(icBuff);
+
+    p->ICB_subsetAnagram = minLength;
+    MemUnlock(icBuff);
+    ICSetTask(icBuff, ST_ANAGRAM);
+    return ICSpl(icBuff, lookupWord);
+}
+
+/* ICGetWildcards: the words that match the word with wildcards */
+SpellResult _pascal ICGetWildcards(MemHandle icBuff, char *lookupWord)
+{
+    ICSetTask(icBuff, ST_WILDCARD);
+    return ICSpl(icBuff, lookupWord);
+}

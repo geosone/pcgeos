@@ -81,6 +81,11 @@ typedef WordFlags LanguageDialect;
 #endif
 
 */
+/* Port32: the typedef above is commented out (icbuff.h needs it) */
+#ifdef GEOS_PORT32
+typedef WordFlags LanguageDialect;
+#endif
+
     #define LD_DEFAULT		0x0080
     #define LD_ISE_BRITISH	0x0040
     #define LD_IZE_BRITISH	0x0020

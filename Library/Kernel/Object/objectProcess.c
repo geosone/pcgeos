@@ -6,8 +6,13 @@
  * (ThreadAttachToQueue), with pself NULL.  ProcessClass makes objects for
  * blocks the thread runs and frees them at the end of a block free.
  *
- * Not yet: creating event and UI threads, MSG_PROCESS_CALL_ROUTINE, the
- * copy-chunk messages, discarding and VM blocks.
+ * MSG_PROCESS_CREATE_EVENT_THREAD (and _WITH_OWNER, and
+ * MSG_PROCESS_CREATE_UI_THREAD, which is the same) makes an event thread
+ * of a class on a new queue with MSG_META_ATTACH on it, as
+ * ProcessCreateEventThread(WithOwner) in objectProcess.asm.
+ *
+ * Not yet: MSG_PROCESS_CALL_ROUTINE, the copy-chunk messages, discarding
+ * and VM blocks.
  */
 #include "kernelC.h"
 
@@ -65,7 +70,49 @@ static void ProcessExit(void *pself, optr oself, Message m, void *params,
     ThreadDestroy(p.callerID, p.ackOD, 0);
 }
 
+/* MSG_PROCESS_CREATE_EVENT_THREAD(_WITH_OWNER), MSG_PROCESS_CREATE_UI_THREAD:
+ * an event thread of the class, owned by the caller's process (the
+ * chunk half of the destination with _WITH_OWNER); the stack size 0 is
+ * 512.  The reply is TRUE (carry) if it could not be made. */
+static void ProcessCreateEventThread(void *pself, optr oself, Message m,
+				     void *params, void *reply)
+{
+    struct {
+	ThreadHandle *newThread;
+	ClassStruct *cls;
+	word stackSize;
+    } *p = params;
+    GeodeHandle owner;
+    QueueHandle q;
+    ThreadHandle th;
+
+    (void) pself;
+    owner = m == KMSG_PROCESS_CREATE_EVENT_THREAD_WITH_OWNER
+	? (GeodeHandle) OptrToChunk(oself)
+	: HandleEntryOf(KernelThisThread())->HE_owner;
+    q = GeodeAllocQueue();
+    HandleEntryOf(q)->HE_owner = owner;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(q, 0), KMSG_META_ATTACH,
+		 NULL, 0, NULL, 0);
+    th = KernelEventThreadCreate(q, p->cls, PRIORITY_STANDARD,
+				 p->stackSize ? p->stackSize : 512, owner);
+    if (!th) {
+	GeodeFreeQueue(q);
+	if (reply)
+	    *(Boolean *) reply = TRUE;
+	return;
+    }
+    if (p->newThread)
+	*p->newThread = th;
+    if (reply)
+	*(Boolean *) reply = FALSE;
+    KernelThreadRun(th);
+}
+
 static const Message processMessages[] = {
+    KMSG_PROCESS_CREATE_UI_THREAD,
+    KMSG_PROCESS_CREATE_EVENT_THREAD,
+    KMSG_PROCESS_CREATE_EVENT_THREAD_WITH_OWNER,
     KMSG_PROCESS_INSTANTIATE,
     KMSG_PROCESS_FINAL_BLOCK_FREE,
     KMSG_PROCESS_INSTANTIATE_FOR_THREAD,
@@ -74,6 +121,9 @@ static const Message processMessages[] = {
 };
 
 static GocMethodThunk *const processMethods[] = {
+    ProcessCreateEventThread,
+    ProcessCreateEventThread,
+    ProcessCreateEventThread,
     ProcessInstantiate,
     ProcessFinalBlockFree,
     ProcessInstantiateForThread,

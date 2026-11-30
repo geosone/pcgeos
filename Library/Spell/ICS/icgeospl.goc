@@ -1,0 +1,772 @@
+/*
+ * icgeospl.goc -- Port32: the spell check engine, in place of the
+ * proprietary ICGEO* C code the asm called (icgeospl.c, not in the
+ * sources), on the host's Hunspell through GAPI (gapi_spell,
+ * CInclude/gapi.h).  It runs on the spell threads (icsThread.goc).
+ *
+ * The dictionary of an ICBuff: [text] dictionary if it names a Hunspell
+ * dictionary ("de_DE"), else the one of [text] language and dialect
+ * (LangCode); if that one is not there, another of the language.  An
+ * open dictionary is shared by the ICBuffs of its language.
+ *
+ * ICGEOSpl (ICB_task):
+ *   ST_VERIFY   the word in the string, without the punctuation around it
+ *               (ICB_lside, ICB_rside: its first and last char): ignored
+ *               words are IC_RET_IGNORED; no letters, IC_RET_PRE_PROC; the
+ *               word again right after itself, IC_RET_NOT_FOUND with
+ *               SEF_DOUBLE_WORD_ERROR; else IC_RET_FOUND or
+ *               IC_RET_NOT_FOUND.  The slash, hyphen and dash maps get a
+ *               bit for each char of the word that is one.
+ *   ST_CORRECT  the alternates of the last word verified, all at once
+ *               (ICB_numAlts, ICB_altList, ICB_correctPtr): IC_RET_OK.
+ *   ST_ANAGRAM, ST_WILDCARD  Hunspell has neither: IC_RET_NOT_FOUND.
+ *
+ * The user dictionary is one for all languages, a text file with a word
+ * a line (CR LF, GEOS characters): PRIVDATA\DICTS\USERDICT.TXT.  Its words
+ * are added to each dictionary opened.  The words ignored are one list
+ * for all ICBuffs, as the ignore dictionary of the asm.
+ *
+ * Words go to Hunspell in UTF-8: GEOS characters through Latin-1 (a word
+ * with characters Latin-1 lacks is not in the dictionary); alternates
+ * with such characters are left out.
+ */
+@include "spellInt.goh"
+#include <gapi.h>
+
+static const char userDictName[] = "USERDICT.TXT";
+
+#define MAX_SPELLERS	4
+#define LANG_CODE_MAX	24
+#define UTF8_MAX	(ICMAX * 3 + 1)
+
+typedef struct {
+    char	SP_lang[LANG_CODE_MAX];
+    gapi_speller *SP_sp;
+    word	SP_refs;
+} Speller;
+
+/* all below under spellSem */
+static Speller spellers[MAX_SPELLERS];
+
+/* a list of words: null terminated, one after the other */
+typedef struct {
+    MemHandle	WL_block;
+    word	WL_size;		/* bytes used */
+    word	WL_count;
+} WordList;
+
+static WordList userWords, ignoreWords;
+static Boolean userLoaded;
+
+/* ---------------------------------------------------------------------
+ * strings
+ * ------------------------------------------------------------------- */
+
+static word StrLen(const char *s)
+{
+    word n = 0;
+
+    while (s[n])
+	n++;
+    return n;
+}
+
+static Boolean StrEqual(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* GEOS characters to UTF-8 (through Latin-1); FALSE if a character has
+ * no Latin-1 one or out is too small */
+static Boolean GeosToUtf8(const char *in, char *out, word size)
+{
+    word o = 0;
+
+    for (; *in; in++) {
+	wchar c = (byte) *in;
+
+	if (c == C_QUOTESNGRIGHT)
+	    c = C_SNG_QUOTE;
+	else if (c >= 0x80) {
+	    c = LocalGeosToCodePageChar(c, CODE_PAGE_LATIN_1, 0);
+	    if (c < 0xa0 || c > 0xff)
+		return FALSE;
+	}
+	if (o + 3 > size)
+	    return FALSE;
+	if (c < 0x80)
+	    out[o++] = (char) c;
+	else {
+	    out[o++] = (char) (0xc0 | (c >> 6));
+	    out[o++] = (char) (0x80 | (c & 0x3f));
+	}
+    }
+    out[o] = 0;
+    return TRUE;
+}
+
+/* UTF-8 to GEOS characters; FALSE if one has none, or out is too small */
+static Boolean Utf8ToGeos(const char *in, char *out, word size)
+{
+    const byte *s = (const byte *) in;
+    word o = 0;
+
+    while (*s) {
+	dword cp;
+	wchar g;
+
+	if (s[0] < 0x80)
+	    cp = *s++;
+	else if ((s[0] & 0xe0) == 0xc0 && (s[1] & 0xc0) == 0x80) {
+	    cp = ((dword) (s[0] & 0x1f) << 6) | (s[1] & 0x3f);
+	    s += 2;
+	} else if ((s[0] & 0xf0) == 0xe0 && (s[1] & 0xc0) == 0x80 &&
+		   (s[2] & 0xc0) == 0x80) {
+	    cp = ((dword) (s[0] & 0x0f) << 12) |
+		((dword) (s[1] & 0x3f) << 6) | (s[2] & 0x3f);
+	    s += 3;
+	} else
+	    return FALSE;
+	if (cp < 0x80)
+	    g = (wchar) cp;
+	else if (cp == 0x2019)
+	    g = C_QUOTESNGRIGHT;
+	else if (cp >= 0xa0 && cp <= 0xff) {
+	    g = LocalCodePageToGeosChar((wchar) cp, CODE_PAGE_LATIN_1, 0);
+	    if (!g)
+		return FALSE;
+	} else
+	    return FALSE;
+	if (o + 2 > size)
+	    return FALSE;
+	out[o++] = (char) g;
+    }
+    out[o] = 0;
+    return TRUE;
+}
+
+static Boolean IsWordChar(char c)
+{
+    return LocalIsAlpha((byte) c) || LocalIsDigit((byte) c);
+}
+
+/* ---------------------------------------------------------------------
+ * word lists
+ * ------------------------------------------------------------------- */
+
+/* the offset of the word in the list, or -1 */
+static sword ListFind(WordList *l, const char *w)
+{
+    const char *base, *p;
+    sword at = -1;
+
+    if (!l->WL_block)
+	return -1;
+    base = MemLock(l->WL_block);
+    for (p = base; p < base + l->WL_size; p += StrLen(p) + 1)
+	if (StrEqual(p, w)) {
+	    at = (sword) (p - base);
+	    break;
+	}
+    MemUnlock(l->WL_block);
+    return at;
+}
+
+static Boolean ListAdd(WordList *l, const char *w)
+{
+    word n = StrLen(w) + 1;
+    char *base;
+
+    if (!l->WL_block) {
+	l->WL_block = MemAllocSetOwner(GeodeGetCodeProcessHandle(), 256,
+				       HF_SWAPABLE | HF_SHARABLE, 0);
+	if (!l->WL_block)
+	    return FALSE;
+    }
+    if (l->WL_size + n > MemGetInfo(l->WL_block, MGIT_SIZE) &&
+	!MemReAlloc(l->WL_block, l->WL_size + n + 256, 0))
+	return FALSE;
+    base = MemLock(l->WL_block);
+    memcpy(base + l->WL_size, w, n);
+    MemUnlock(l->WL_block);
+    l->WL_size += n;
+    l->WL_count++;
+    return TRUE;
+}
+
+static void ListRemove(WordList *l, word at)
+{
+    char *base = MemLock(l->WL_block);
+    word n = StrLen(base + at) + 1, i;
+
+    for (i = at; i + n < l->WL_size; i++)
+	base[i] = base[i + n];
+    MemUnlock(l->WL_block);
+    l->WL_size -= n;
+    l->WL_count--;
+}
+
+static void ListClear(WordList *l)
+{
+    if (l->WL_block)
+	MemFree(l->WL_block);
+    l->WL_block = 0;
+    l->WL_size = l->WL_count = 0;
+}
+
+/* ---------------------------------------------------------------------
+ * the user dictionary
+ * ------------------------------------------------------------------- */
+
+/* LoadUserDict: the file into userWords, once; FALSE if PRIVDATA\DICTS
+ * can not be had */
+static Boolean LoadUserDict(void)
+{
+    FileHandle fh;
+    MemHandle mh;
+    Boolean ok = TRUE;
+
+    if (userLoaded)
+	return TRUE;
+    FilePushDir();
+    if (!GotoSpellCheckDir())
+	ok = FALSE;
+    else if ((fh = FileOpen(userDictName, FILE_ACCESS_R | FILE_DENY_W))
+	     != 0) {
+	dword size = FileSize(fh);
+
+	if (size > 0xfff0)
+	    size = 0xfff0;
+	mh = MemAlloc((word) size + 1, HF_DYNAMIC, 0);
+	if (mh) {
+	    char *buf = MemLock(mh), *p, *w;
+	    word got = FileRead(fh, buf, (word) size, FALSE);
+
+	    if (got == (word) -1)
+		got = 0;
+	    buf[got] = 0;
+	    for (p = buf; *p; ) {
+		for (w = p; *p && *p != '\r' && *p != '\n'; p++)
+		    ;
+		if (*p)
+		    *p++ = 0;
+		if (*w && StrLen(w) <= ICMAX && ListFind(&userWords, w) < 0)
+		    (void) ListAdd(&userWords, w);
+	    }
+	    MemFree(mh);
+	}
+	(void) FileClose(fh, FALSE);
+    }
+    FilePopDir();
+    if (ok)
+	userLoaded = TRUE;
+    return ok;
+}
+
+/* the word to every open dictionary (add) or out of it */
+static void AllSpellers(const char *w, Boolean add)
+{
+    char u[UTF8_MAX];
+    word i;
+
+    if (!GeosToUtf8(w, u, sizeof(u)))
+	return;
+    for (i = 0; i < MAX_SPELLERS; i++)
+	if (spellers[i].SP_sp)
+	    (void) (add ? gapi_spell_add(spellers[i].SP_sp, u)
+			: gapi_spell_remove(spellers[i].SP_sp, u));
+}
+
+/* UpdateUserDictionary: the user dictionary to its file */
+void UpdateUserDictionary(MemHandle icBuff)
+{
+    FileHandle fh;
+
+    (void) icBuff;
+    ThreadPSem(spellSem);
+    FilePushDir();
+    if (GotoSpellCheckDir()) {
+	fh = FileCreate(userDictName, FCF_NATIVE | FILE_CREATE_TRUNCATE |
+			FILE_ACCESS_W | FILE_DENY_RW, 0);
+	if (fh) {
+	    if (userWords.WL_block) {
+		const char *base = MemLock(userWords.WL_block), *p;
+
+		for (p = base; p < base + userWords.WL_size;
+		     p += StrLen(p) + 1) {
+		    (void) FileWrite(fh, p, StrLen(p), FALSE);
+		    (void) FileWrite(fh, "\r\n", 2, FALSE);
+		}
+		MemUnlock(userWords.WL_block);
+	    }
+	    (void) FileClose(fh, FALSE);
+	    userDictIsDirty = FALSE;
+	}
+    }
+    FilePopDir();
+    ThreadVSem(spellSem);
+}
+
+/* ---------------------------------------------------------------------
+ * dictionaries
+ * ------------------------------------------------------------------- */
+
+/* LangCode: the Hunspell dictionary of the language and dialect */
+static void LangCode(StandardLanguage lang, LanguageDialect d,
+		     const char *master, char *code)
+{
+    static const struct { byte l; char c[6]; } codes[] = {
+	{ SL_FRENCH, "fr_FR" }, { SL_GERMAN, "de_DE" },
+	{ SL_SWEDISH, "sv_SE" }, { SL_SPANISH, "es_ES" },
+	{ SL_ITALIAN, "it_IT" }, { SL_DANISH, "da_DK" },
+	{ SL_DUTCH, "nl_NL" }, { SL_PORTUGUESE, "pt_PT" },
+	{ SL_NORWEGIAN, "nb_NO" }, { SL_FINNISH, "fi_FI" },
+	{ SL_SWISS, "de_CH" }, { SL_AUSTRALIAN, "en_AU" },
+	{ SL_GAELIC, "ga_IE" }, { SL_GREEK, "el_GR" },
+	{ SL_HEBREW, "he_IL" }, { SL_HUNGARIAN, "hu_HU" },
+	{ SL_POLISH, "pl_PL" }, { SL_SERBO_CROATN, "hr_HR" },
+	{ SL_SLOVAK, "sk_SK" }, { SL_RUSSIAN, "ru_RU" },
+	{ SL_TURKISH, "tr_TR" }, { SL_AFRIKAANS, "af_ZA" },
+	{ SL_BASQUE, "eu_ES" }, { SL_CATALAN, "ca_ES" },
+	{ SL_CANADIAN, "fr_CA" }, { SL_FLEMISH, "nl_BE" },
+	{ SL_LATIN, "la" }, { SL_NZEALAND, "en_NZ" },
+    };
+    const char *c = "en_US";
+    word i, n;
+    Boolean hun = master[0] != 0;
+
+    /* a Hunspell name: letters, digits, '_' and '-', no '.' */
+    for (i = 0; master[i]; i++)
+	if (!IsWordChar(master[i]) && master[i] != '_' && master[i] != '-')
+	    hun = FALSE;
+    if (hun && i < LANG_CODE_MAX) {
+	memcpy(code, master, i + 1);
+	return;
+    }
+    if (lang == SL_ENGLISH) {
+	if (d & (LD_ISE_BRITISH | LD_IZE_BRITISH))
+	    c = "en_GB";
+	else if (d & LD_AUSTRALIAN)
+	    c = "en_AU";
+    } else
+	for (i = 0; i < sizeof(codes) / sizeof(codes[0]); i++)
+	    if (codes[i].l == lang)
+		c = codes[i].c;
+    n = StrLen(c);
+    memcpy(code, c, n + 1);
+}
+
+/* OpenDictionary: the dictionary of the code, or another of its
+ * language (the letters before '_'); its code to code */
+static gapi_speller *OpenDictionary(char *code)
+{
+    gapi_speller *sp = NULL;
+    MemHandle mh;
+    char *langs, *p;
+    word n;
+    int count = 0;
+
+    if (gapi_spell_open(code, &sp) == GHAL_OK)
+	return sp;
+    for (n = 0; code[n] && code[n] != '_'; n++)
+	;
+    mh = MemAlloc(4096, HF_DYNAMIC, HAF_ZERO_INIT);
+    if (!mh)
+	return NULL;
+    langs = MemLock(mh);
+    if (gapi_spell_list(langs, 4096, &count) == GHAL_OK)
+	for (p = langs; *p && !sp; p += StrLen(p) + 1)
+	    if (!memcmp(p, code, n) && (p[n] == '_' || !p[n]) &&
+		StrLen(p) < LANG_CODE_MAX &&
+		gapi_spell_open(p, &sp) == GHAL_OK)
+		memcpy(code, p, StrLen(p) + 1);
+    MemFree(mh);
+    return sp;
+}
+
+/* the open dictionary of the code, opened if it is not (with the words
+ * of the user dictionary) */
+static gapi_speller *UseSpeller(const char *want)
+{
+    char code[LANG_CODE_MAX];
+    gapi_speller *sp;
+    word i, free = MAX_SPELLERS;
+
+    memcpy(code, want, StrLen(want) + 1);
+    for (i = 0; i < MAX_SPELLERS; i++)
+	if (spellers[i].SP_sp && StrEqual(spellers[i].SP_lang, code)) {
+	    spellers[i].SP_refs++;
+	    return spellers[i].SP_sp;
+	} else if (!spellers[i].SP_sp && free == MAX_SPELLERS)
+	    free = i;
+    if (free == MAX_SPELLERS)
+	return NULL;
+    sp = OpenDictionary(code);
+    if (!sp)
+	return NULL;
+    /* the other code may be open already */
+    for (i = 0; i < MAX_SPELLERS; i++)
+	if (spellers[i].SP_sp && StrEqual(spellers[i].SP_lang, code)) {
+	    gapi_spell_close(sp);
+	    spellers[i].SP_refs++;
+	    return spellers[i].SP_sp;
+	}
+    memcpy(spellers[free].SP_lang, code, StrLen(code) + 1);
+    spellers[free].SP_sp = sp;
+    spellers[free].SP_refs = 1;
+    if (userWords.WL_block) {
+	const char *base = MemLock(userWords.WL_block), *p;
+	char u[UTF8_MAX];
+
+	for (p = base; p < base + userWords.WL_size; p += StrLen(p) + 1)
+	    if (GeosToUtf8(p, u, sizeof(u)))
+		(void) gapi_spell_add(sp, u);
+	MemUnlock(userWords.WL_block);
+    }
+    return sp;
+}
+
+static void ReleaseSpeller(gapi_speller *sp)
+{
+    word i;
+
+    for (i = 0; i < MAX_SPELLERS; i++)
+	if (spellers[i].SP_sp == sp && !--spellers[i].SP_refs) {
+	    gapi_spell_close(sp);
+	    spellers[i].SP_sp = NULL;
+	}
+}
+
+/* ICGEOLanguageAvailable: whether a dictionary of the language can be
+ * opened (CheckIfSpellAvailable) */
+Boolean ICGEOLanguageAvailable(StandardLanguage lang, LanguageDialect d,
+			       const char *masterName)
+{
+    char code[LANG_CODE_MAX];
+    gapi_speller *sp;
+
+    LangCode(lang, d, masterName, code);
+    ThreadPSem(spellSem);
+    sp = UseSpeller(code);
+    if (sp)
+	ReleaseSpeller(sp);
+    ThreadVSem(spellSem);
+    return sp != NULL;
+}
+
+/* ICGEOSplInitICBuff: the ICBuff's language and dictionary */
+SpellResult ICGEOSplInitICBuff(MemHandle icBuff)
+{
+    ICBuff *p = MemLock(icBuff);
+    char code[LANG_CODE_MAX];
+    gapi_speller *sp;
+    SpellResult r = IC_RET_OK;
+
+    GetDictionaryInfo(p);
+    LangCode(p->ICB_language, p->ICB_dialect, p->ICB_masterFname, code);
+    ThreadPSem(spellSem);
+    if (!LoadUserDict()) {
+	p->ICB_initFlags |= SIF_USER_DICT_ERR;
+	r = IC_RET_NO_USER_DICT;
+    } else if ((sp = UseSpeller(code)) == NULL) {
+	p->ICB_initFlags |= SIF_OPEN_ERR;
+	r = IC_RET_NO_OPEN;
+    } else {
+	p->ICB_pctlBuff = sp;
+	p->ICB_initFlags |= SIF_INIT_OK;
+    }
+    ThreadVSem(spellSem);
+    MemUnlock(icBuff);
+    return r;
+}
+
+void ICGEOSplExitICBuff(MemHandle icBuff)
+{
+    ICBuff *p = MemLock(icBuff);
+
+    ThreadPSem(spellSem);
+    if (p->ICB_pctlBuff)
+	ReleaseSpeller(p->ICB_pctlBuff);
+    p->ICB_pctlBuff = NULL;
+    ThreadVSem(spellSem);
+    MemUnlock(icBuff);
+}
+
+/* ---------------------------------------------------------------------
+ * the checks
+ * ------------------------------------------------------------------- */
+
+/* the word of the string without the punctuation around it (first and
+ * last its chars in the string); FALSE if it has no letter */
+static Boolean WordOf(const char *s, char *w, word *first, word *last)
+{
+    word len = StrLen(s), i = 0, j, n = 0;
+    Boolean letter = FALSE;
+
+    *first = *last = 0;
+    while (i < len && !IsWordChar(s[i]))
+	i++;
+    if (i == len) {
+	w[0] = 0;
+	return FALSE;
+    }
+    for (j = len - 1; !IsWordChar(s[j]); j--)
+	;
+    *first = i;
+    *last = j;
+    for (; i <= j && n < ICMAX; i++) {
+	if (LocalIsAlpha((byte) s[i]))
+	    letter = TRUE;
+	w[n++] = s[i];
+    }
+    w[n] = 0;
+    return letter;
+}
+
+static void SetMapBit(WordMap *m, word i)
+{
+    if (i < 64)
+	m->WM_data[i >> 4] |= 1 << (i & 15);
+}
+
+static word Verify(ICBuff *p, const char *s)
+{
+    word i, first, last;
+    char u[UTF8_MAX];
+    int ok = 0;
+
+    p->ICB_numAlts = p->ICB_nextAlt = 0;
+    p->ICB_errorFlags = 0;
+    p->ICB_errorFlagsHigh = 0;
+    p->ICB_processFlags = 0;
+    memset(&p->ICB_slashMap, 0, 4 * sizeof(WordMap));
+    if (!WordOf(s, p->ICB_word, &first, &last)) {
+	p->ICB_lside = first;
+	p->ICB_rside = last;
+	p->ICB_len = StrLen(p->ICB_word);
+	return IC_RET_PRE_PROC;
+    }
+    p->ICB_lside = first;
+    p->ICB_rside = last;
+    p->ICB_len = StrLen(p->ICB_word);
+    for (i = 0; i < p->ICB_len; i++)
+	switch ((byte) p->ICB_word[i]) {
+	case C_SLASH:
+	    SetMapBit(&p->ICB_slashMap, i);
+	    break;
+	case C_MINUS:
+	case C_NONBRKHYPHEN:
+	    SetMapBit(&p->ICB_hyphenMap, i);
+	    break;
+	case C_EMDASH:
+	    SetMapBit(&p->ICB_emDashMap, i);
+	    break;
+	case C_ENDASH:
+	    SetMapBit(&p->ICB_elDashMap, i);
+	    break;
+	}
+    if (ListFind(&ignoreWords, p->ICB_word) >= 0)
+	return IC_RET_IGNORED;
+    if (p->ICB_prevWord[0] &&
+	!LocalCmpStringsNoCase(p->ICB_prevWord, p->ICB_word, 0)) {
+	p->ICB_errorFlags |= SEF_DOUBLE_WORD_ERROR;
+	return IC_RET_NOT_FOUND;
+    }
+    memcpy(p->ICB_prevWord, p->ICB_word, p->ICB_len + 1);
+    if (ListFind(&userWords, p->ICB_word) >= 0) {
+	p->ICB_processFlags |= SPF_IN_USER_DICT;
+	return IC_RET_FOUND;
+    }
+    if (GeosToUtf8(p->ICB_word, u, sizeof(u)) &&
+	gapi_spell_check(p->ICB_pctlBuff, u, &ok) == GHAL_OK && ok)
+	return IC_RET_FOUND;
+    return IC_RET_NOT_FOUND;
+}
+
+/* Correct: the alternates of ICB_word */
+static word Correct(ICBuff *p)
+{
+    MemHandle mh;
+    char *list, *a, u[UTF8_MAX], g[ICMAX + 1];
+    word off = 0, n;
+    int count = 0;
+
+    p->ICB_numAlts = p->ICB_nextAlt = 0;
+    if (!p->ICB_word[0] || !GeosToUtf8(p->ICB_word, u, sizeof(u)))
+	return IC_RET_OK;
+    mh = MemAlloc(2048, HF_DYNAMIC, HAF_ZERO_INIT);
+    if (!mh)
+	return IC_RET_NOMEM;
+    list = MemLock(mh);
+    if (gapi_spell_suggest(p->ICB_pctlBuff, u, list, 2048, &count) !=
+	GHAL_OK)
+	list[0] = 0;			/* (a full buffer: the ones in it) */
+    for (a = list; *a && p->ICB_numAlts < ICMAXALT; a += StrLen(a) + 1) {
+	if (!Utf8ToGeos(a, g, sizeof(g)))
+	    continue;
+	n = StrLen(g) + 1;
+	if (off + n > ICCORMAX)
+	    break;
+	memcpy(p->ICB_altList + off, g, n);
+	p->ICB_correctPtr[p->ICB_numAlts++] = off;
+	off += n;
+    }
+    MemFree(mh);
+    return IC_RET_OK;
+}
+
+/* ICGEOSpl: the task of the ICBuff */
+word ICGEOSpl(MemHandle icBuff, const char *string)
+{
+    ICBuff *p = MemLock(icBuff);
+    word r;
+
+    if (!p->ICB_pctlBuff)
+	r = IC_RET_ERR;
+    else
+	switch (p->ICB_task) {
+	case ST_VERIFY:
+	    ThreadPSem(spellSem);
+	    r = Verify(p, string);
+	    ThreadVSem(spellSem);
+	    break;
+	case ST_CORRECT:
+	    r = Correct(p);
+	    break;
+	case ST_ANAGRAM:
+	case ST_WILDCARD:
+	    p->ICB_numAlts = 0;
+	    r = IC_RET_NOT_FOUND;
+	    break;
+	default:
+	    r = IC_RET_ERR;
+	}
+    p->ICB_retCode = r;
+    MemUnlock(icBuff);
+    return r;
+}
+
+/* ICGEOGetAlternate: alternate index in the punctuation of original */
+void ICGEOGetAlternate(MemHandle icBuff, word index, const char *original,
+		       char *alternate)
+{
+    ICBuff *p = MemLock(icBuff);
+    word o = 0, n, i, len = StrLen(original);
+    const char *a;
+
+    alternate[0] = 0;
+    if (index < p->ICB_numAlts) {
+	for (i = 0; i < p->ICB_lside && i < len && o < ICMAX; i++)
+	    alternate[o++] = original[i];
+	a = p->ICB_altList + p->ICB_correctPtr[index];
+	for (n = 0; a[n] && o < ICMAX; n++)
+	    alternate[o++] = a[n];
+	for (i = p->ICB_rside + 1; i < len && o < ICMAX; i++)
+	    alternate[o++] = original[i];
+	alternate[o] = 0;
+    }
+    MemUnlock(icBuff);
+}
+
+/* ---------------------------------------------------------------------
+ * the user dictionary and the words ignored
+ * ------------------------------------------------------------------- */
+
+SpellResult IPGEOAddUser(MemHandle icBuff, const char *w, UserResult *ur)
+{
+    char word_[ICMAX + 1];
+    word first, last;
+    SpellResult r = IC_RET_OK;
+
+    (void) icBuff;
+    if (!WordOf(w, word_, &first, &last) || StrLen(w) > ICMAX) {
+	*ur = UR_INV;
+	return IC_RET_ERR;
+    }
+    ThreadPSem(spellSem);
+    if (ListFind(&userWords, word_) >= 0)
+	*ur = UR_WORD_ALREADY_ADDED;
+    else if (!ListAdd(&userWords, word_)) {
+	*ur = UR_USER_DICT_FULL;
+	r = IC_RET_ERR;
+    } else {
+	AllSpellers(word_, TRUE);
+	userDictIsDirty = TRUE;
+	*ur = UR_ADD;
+    }
+    ThreadVSem(spellSem);
+    return r;
+}
+
+SpellResult IPGEODeleteUser(MemHandle icBuff, const char *w, UserResult *ur)
+{
+    sword at;
+    SpellResult r = IC_RET_OK;
+
+    (void) icBuff;
+    ThreadPSem(spellSem);
+    at = ListFind(&userWords, w);
+    if (at < 0) {
+	*ur = UR_NFD;
+	r = IC_RET_ERR;
+    } else {
+	AllSpellers(w, FALSE);
+	ListRemove(&userWords, (word) at);
+	userDictIsDirty = TRUE;
+	*ur = UR_OK;
+    }
+    ThreadVSem(spellSem);
+    return r;
+}
+
+/* IPGEOBuildUserList: UserDictionaryListInfo and the words, for the
+ * caller */
+MemHandle IPGEOBuildUserList(MemHandle icBuff)
+{
+    MemHandle mh;
+    UserDictionaryListInfo *h;
+
+    (void) icBuff;
+    ThreadPSem(spellSem);
+    mh = MemAlloc(sizeof(UserDictionaryListInfo) + userWords.WL_size,
+		  HF_SWAPABLE | HF_SHARABLE, 0);
+    if (mh) {
+	h = MemLock(mh);
+	h->UDLI_numEntries = userWords.WL_count;
+	h->UDLI_totalSize = sizeof(*h) + userWords.WL_size;
+	h->UDLI_lastFoundIndex = 0;
+	h->UDLI_lastFoundPtr = sizeof(*h);
+	if (userWords.WL_size) {
+	    memcpy(h + 1, MemLock(userWords.WL_block), userWords.WL_size);
+	    MemUnlock(userWords.WL_block);
+	}
+	MemUnlock(mh);
+    }
+    ThreadVSem(spellSem);
+    return mh;
+}
+
+void ICGEOIgnoreString(MemHandle icBuff, const char *w)
+{
+    char word_[ICMAX + 1];
+    word first, last;
+
+    (void) icBuff;
+    (void) WordOf(w, word_, &first, &last);
+    if (!word_[0])
+	return;
+    ThreadPSem(spellSem);
+    if (ListFind(&ignoreWords, word_) < 0)
+	(void) ListAdd(&ignoreWords, word_);
+    ThreadVSem(spellSem);
+}
+
+void ICResetIgnoreUserDict(MemHandle icBuff)
+{
+    (void) icBuff;
+    ThreadPSem(spellSem);
+    ListClear(&ignoreWords);
+    ThreadVSem(spellSem);
+}

@@ -72,6 +72,10 @@ static const char *const ghalExports[] = {
     "ghal_audio_open", "ghal_audio_close", "ghal_audio_pause",
     "ghal_audio_room", "ghal_audio_write", "ghal_audio_played",
     "ghal_audio_underruns", "ghal_audio_set_tap", "ghal_audio_backend",
+    /* the spell library's engine (Library/Spell/ICS/icgeospl.goc) */
+    "gapi_spell_set_path", "gapi_spell_list", "gapi_spell_open",
+    "gapi_spell_close", "gapi_spell_check", "gapi_spell_suggest",
+    "gapi_spell_add", "gapi_spell_remove",
     NULL
 };
 /* gcc and clang require these of a freestanding environment */

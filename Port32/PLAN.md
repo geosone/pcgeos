@@ -255,7 +255,11 @@ Ordered by dependency, each with host-side tests under `linux`:
   - Order (dependencies first):
     1. `gapi_spell` (done: check, suggest, words for the session;
        ctest `gapi.spell`);
-    2. the library's core: IC* and the spell thread (`ICS/`);
+    2. the library's core: IC* and the spell thread (`ICS/`; done:
+       `ICS/icgeospl.goc` is the engine, the user dictionary is
+       PRIVDATA\DICTS\USERDICT.TXT, `spell32.gp` skips what is not in C;
+       the kernel got MSG_PROCESS_CREATE_EVENT_THREAD for it; ctest
+       `library.spell`);
     3. the text object's spell check (`tssMethodSpell.asm`);
     4. the controllers (`UI/`: SpellControl, SuggestList, the user
        dictionary's editor);
