@@ -660,6 +660,7 @@ EspData(const char *in, int *count, int bytes)
     int	    	n = 0;
     const char	*lastWord = NULL;
     int	    	lastWlen = 0;
+    int		lastComma = 0;	/* the line before ended with a comma */
     int	    	off = 0, part = 0;	/* the bytes (bytes != 0) */
     int	    	i;
     /* Esp's if/elif/else/endif: for each level, whether its lines are
@@ -709,8 +710,10 @@ EspData(const char *in, int *count, int bytes)
 	wlen = p - word;
 	if (lastWord != NULL &&
 	    (isdigit((unsigned char)*word) || *word == '"' ||
-	     *word == '\'' || *word == '-' || *word == '(')) {
-	    /* more operands of the line before (it ended with a comma) */
+	     *word == '\'' || *word == '-' || *word == '(' ||
+	     (*word == '<' && lastComma))) {
+	    /* more operands of the line before (it ended with a comma);
+	     * <...>: more structures of its type */
 	    p = word;
 	    word = lastWord;
 	    wlen = lastWlen;
@@ -778,6 +781,7 @@ EspData(const char *in, int *count, int bytes)
 		alen--;
 	    }
 	}
+	lastComma = alen > 0 && args[alen - 1] == ',';
 	if (wlen > 0 && (WordIs(word, wlen, "if") || WordIs(word, wlen, "elif") ||
 			 WordIs(word, wlen, "else") ||
 			 WordIs(word, wlen, "endif"))) {
@@ -896,6 +900,61 @@ EspData(const char *in, int *count, int bytes)
 		    StrAdd(&s, t, 1);
 		}
 		StrAdd(&s, "\"", 1);
+	    } else if (bytes && !(isChar || isChunk || isOptr || isClass ||
+				  isPlain) &&
+		       strncmp(word, "GS", 2) != 0 &&
+		       !(wlen == 6 && strncmp(word, "Bitmap", 6) == 0) &&
+		       alen > 0 && *args == '<') {
+		/* structures (<Type> <values>[, <values>...], over more
+		 * lines too): GOC_<Type>(values) each */
+		const char *q = args, *e = args + alen;
+
+		while (q < e) {
+		    const char *op = q;
+		    int		olen, d = 0, i;
+		    Str		a = {NULL, 0, 0};
+
+		    for (; q < e; q++) {
+			if (*q == '<') {
+			    d++;
+			} else if (*q == '>') {
+			    d--;
+			} else if (*q == ',' && d == 0) {
+			    break;
+			}
+		    }
+		    olen = q - op;
+		    if (q < e) {
+			q++;
+		    }
+		    while (olen > 0 && isspace((unsigned char)*op)) {
+			op++, olen--;
+		    }
+		    while (olen > 0 && isspace((unsigned char)op[olen - 1])) {
+			olen--;
+		    }
+		    if (olen == 0) {
+			continue;
+		    }
+		    part++, off = 0;
+		    if (n++ > 0) {
+			StrAdd(&s, ",\n\t", 3);
+		    }
+		    StrAdd(&s, "GOC_", 4);
+		    StrAdd(&s, word, wlen);
+		    StrAdd(&s, "(", 1);
+		    StrAdd(&a, "", 0);
+		    EspExprTo(&a, op, olen);
+		    /* (a structure's values are the macro's arguments) */
+		    for (i = 0; i < a.len; i++) {
+			if (a.text[i] == '{' || a.text[i] == '}') {
+			    a.text[i] = ' ';
+			}
+		    }
+		    StrAdd(&s, a.text, a.len);
+		    free(a.text);
+		    StrAdd(&s, ")", 1);
+		}
 	    } else if (bytes && !(isChar || isChunk || isOptr || isClass ||
 				  isPlain)) {
 		/* a macro of gstring.h */
