@@ -55,6 +55,7 @@
  *      replace (in a range, all, the current one, keeping the case).
  *  53. the extended styles drawn: a background color, boxed and
  *      button text; a column break drawn in a large object.
+ *  54. control characters drawn (TM_DRAW_CONTROL_CHARS).
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -107,6 +108,7 @@ typedef struct {
     word	TOS_search[8];
     word	TOS_notFound;
     word	TOS_ext[8];
+    word	TOS_ctrl[4];
 } TOState;
 
 static int fails;
@@ -169,7 +171,8 @@ int main(int argc, char **argv)
 	"a12b-cE -.F14y#",
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
-	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#"
+	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
+	"a12b-cE -.F14y#"
     };
     GeodeHandle app, mdrv;
     GeodeLoadError e;
@@ -227,7 +230,7 @@ int main(int argc, char **argv)
     WAIT_FOR(st->TOS_attached);
     CHECK(st->TOS_attached == 1 && st->TOS_process == app);
 
-    for (i = 1; i <= 53; i++) {
+    for (i = 1; i <= 54; i++) {
 	step((word) i);
 	if (strcmp(st->TOS_text, text[i - 1]))
 	    printf("step %d: \"%s\"\n", i, st->TOS_text);
@@ -296,6 +299,9 @@ int main(int argc, char **argv)
 	   "frame %x; column break %u of 100 pixels, above %u\n",
 	   st->TOS_ext[0], st->TOS_ext[1], st->TOS_ext[2], st->TOS_ext[3],
 	   st->TOS_ext[4], st->TOS_ext[5], st->TOS_ext[6], st->TOS_ext[7]);
+    printf("control characters: black %u, shown %u in %u places (line "
+	   "%u high)\n", st->TOS_ctrl[0], st->TOS_ctrl[1], st->TOS_ctrl[2],
+	   st->TOS_ctrl[3]);
     printf("tab: leader %x, line %x\n", st->TOS_tab[0], st->TOS_tab[1]);
     printf("notify: generated %u, types %x, send %x\n", st->TOS_generated, st->TOS_types, st->TOS_send);
     printf("geode checks: %u, failed %u (first at textobj.goc line %u)\n",

@@ -8354,6 +8354,44 @@ ctest `library.text` step 53 draws "ab" with a light gray background,
 along the line's bottom row and at the frames' corners. Then it draws
 a large object with a column break and counts the break's pixels.
 
+## 13al. Control characters drawn (TM_DRAW_CONTROL_CHARS, P6)
+
+An application shows the "invisible" characters by setting
+TM_DRAW_CONTROL_CHARS in the gstate it draws with. GeoWrite's
+documentContent does this. Two parts do the work:
+
+- **The video driver** (`Driver/Video/VidCom/vidcomChars.c`, after
+  PSL_doCtrlCharMap and PSL_doCtrlCharAdjustment in
+  `vidcomChars.asm`) draws a character up to C_SPACE as a sign:
+  - a space as C_CNTR_DOT;
+  - a carriage return as C_PARAGRAPH;
+  - a tab as C_LOGICAL_NOT;
+  - a column break as C_DBLDAGGER;
+  - a section break as C_SECTION.
+
+  The pen still moves by the width of the character itself, so the
+  text keeps its layout. Space padding also goes by the character
+  itself.
+- **The text library**:
+  - Each line's carriage return or break is drawn as well
+    (CheckDrawControlChars in `tlCommonDraw.goc`; LineDraw in
+    `textMethodDraw.goc`).
+  - The tab at the start of a field is drawn where the field before it
+    ends, on the baseline, in the tab's attributes
+    (DrawHiddenTabCharacter). Port32: VTI_leftOffset is added, as for
+    the fields' text. The asm leaves it out, which only matters for a
+    scrolled one-line object.
+  - SetupGStateForDrawAtOffset (`tlTabLeader.goc`) is no longer
+    static.
+
+The optimized update (`textOptimizedUpdate.asm`) is not ported. Its
+check for control characters comes with it.
+
+ctest `library.text` step 54 draws the line "  <tab><cr>" into a
+bitmap. Without the mode no pixel is black. With it there are black
+pixels in four places: two dots, the tab's sign and the paragraph
+sign.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

@@ -14,10 +14,15 @@
  * built first (VidBuildChar: DR_FONT_GEN_CHAR of the font's maker); the
  * font block may move, the new address goes back in VPS_font.
  *
+ * With TM_DRAW_CONTROL_CHARS a character up to C_SPACE is drawn as its
+ * sign (PSL_doCtrlCharMap): a space as C_CNTR_DOT, a carriage return as
+ * C_PARAGRAPH, a tab as C_LOGICAL_NOT, a column break as C_DBLDAGGER, a
+ * section break as C_SECTION.  The pen still moves by the width of the
+ * character itself (PSL_doCtrlCharAdjustment).
+ *
  * Not yet: CHAR_NOT_LOADED (the default character instead), region and
  * greyscale characters (FBF_IS_REGION, FBF_IS_GREY), rotated text
- * (GS_complexOpcode), control characters (TM_DRAW_CONTROL_CHARS),
- * GS_textDrawOffset.
+ * (GS_complexOpcode), GS_textDrawOffset.
  */
 #include "vidcom.h"
 #include <Internal/fontDr.h>
@@ -31,6 +36,38 @@ static CharTableEntry *Entry(const FontBuf *fb, byte ch)
 	cte[ch - fb->FB_firstChar].CTE_dataOffset <= CHAR_MISSING)
 	ch = fb->FB_defaultChar;
     return &cte[ch - fb->FB_firstChar];
+}
+
+/* PSL_doCtrlCharMap: the sign drawn for a control character */
+static byte CtrlCharMap(byte ch)
+{
+    switch (ch) {
+    case C_SPACE:
+	return C_CNTR_DOT;
+    case C_CR:
+	return C_PARAGRAPH;
+    case C_TAB:
+	return C_LOGICAL_NOT;
+    case C_CTRL_L:			/* C_COLUMN_BREAK */
+	return C_DBLDAGGER;
+    case C_CTRL_K:			/* C_SECTION_BREAK */
+	return C_SECTION;
+    default:
+	return ch;
+    }
+}
+
+/* the font with ch built (CHAR_NOT_BUILT) */
+static const FontBuf *Built(GState *gs, VidPutStringArgs *a,
+			    const FontBuf *fb, byte ch)
+{
+    if (ch >= fb->FB_firstChar && ch <= fb->FB_lastChar &&
+	FB_CHAR_TABLE(fb)[ch - fb->FB_firstChar].CTE_dataOffset ==
+	CHAR_NOT_BUILT) {
+	fb = VidBuildChar(gs, fb, ch);
+	a->VPS_font = (FontBuf *) fb;
+    }
+    return fb;
 }
 
 /* KernChar: the pair's value (BBFixed) in 1/256 */
@@ -103,7 +140,7 @@ void VidPutString(DriverRegs *r)
     VidDevCondHidePtr(w->W_maskRect.R_left, w->W_maskRect.R_top,
 		      w->W_maskRect.R_right, w->W_maskRect.R_bottom);
     for (s = a->VPS_string, n = a->VPS_numChars; n && *s; n--, s++) {
-	byte ch = (byte) *s;
+	byte ch = (byte) *s, orig;
 	const CharTableEntry *cte;
 	sdword adv;
 
@@ -113,15 +150,16 @@ void VidPutString(DriverRegs *r)
 		continue;
 	    ch = C_HYPHEN;
 	}
-	if (ch >= fb->FB_firstChar && ch <= fb->FB_lastChar &&
-	    FB_CHAR_TABLE(fb)[ch - fb->FB_firstChar].CTE_dataOffset ==
-	    CHAR_NOT_BUILT) {
-	    fb = VidBuildChar(gs, fb, ch);
-	    a->VPS_font = (FontBuf *) fb;
-	}
-	cte = Entry(fb, ch);
+	orig = ch;
+	if ((gs->GS_textMode & TM_DRAW_CONTROL_CHARS) && ch <= C_SPACE)
+	    ch = CtrlCharMap(ch);
+	fb = Built(gs, a, fb, orig);
+	fb = Built(gs, a, fb, ch);
+	/* the pen moves by the character's own width */
+	cte = Entry(fb, orig);
 	adv = ((sdword) cte->CTE_width.WBF_int << 8) +
 	      cte->CTE_width.WBF_frac;
+	cte = Entry(fb, ch);
 	if (gs->GS_textMode & (TM_TRACK_KERN | TM_PAIR_KERN)) {
 	    sdword k = ((sdword) gs->GS_trackKernValue.BBF_int << 8) +
 		       gs->GS_trackKernValue.BBF_frac;
@@ -135,7 +173,7 @@ void VidPutString(DriverRegs *r)
 	    pf = cte->CTE_flags;
 	}
 	DrawChar(w, fb, cte, (sword) (x >> 8), (sword) (y >> 8), &ds);
-	if (ch == C_SPACE && (gs->GS_textMode & TM_PAD_SPACES))
+	if (orig == C_SPACE && (gs->GS_textMode & TM_PAD_SPACES))
 	    adv += ((sdword) gs->GS_textSpacePad.WBF_int << 8) +
 		   gs->GS_textSpacePad.WBF_frac;
 	x += adv;

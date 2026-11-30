@@ -237,7 +237,10 @@ Ordered by dependency, each with host-side tests under `linux`:
   381 to 385. Extended styles drawn (background color, boxed and button
   text) and column and section breaks
   (`Library/Text/TextLine/tlCommonDrawExtendedStyles.goc`; ABI.md
-  section 13ak): ctest `library.text` step 53.
+  section 13ak): ctest `library.text` step 53. Control characters
+  drawn (TM_DRAW_CONTROL_CHARS: the video driver's signs, the line's
+  end and a field's tab; ABI.md section 13al): ctest `library.text`
+  step 54.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the
