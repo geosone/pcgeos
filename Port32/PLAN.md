@@ -224,7 +224,10 @@ Ordered by dependency, each with host-side tests under `linux`:
   name array, type runs, hyperlinks and contexts set, got, followed,
   cleared, the type notification, types copied and pasted with their
   names, names defined, renamed, deleted, the name lists; ABI.md
-  section 13ag): steps 46 to 49.
+  section 13ag): steps 46 to 49. The text help controller
+  (`Library/Text/UI/uiHelp.goc`, TextHelpControlClass: contexts and
+  files defined, contexts and hyperlinks set; ABI.md section 13ah):
+  `library.ui.boot` steps 377 to 380.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

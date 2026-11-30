@@ -24,6 +24,7 @@ tokenid		0
 resource TextTransStrings lmem read-only shared
 resource TextStyleStrings lmem read-only shared
 resource UndoStrings lmem read-only shared
+resource TextTypeStrings lmem read-only shared
 resource TextStyleSheetControlUI ui-object read-only shared
 resource TextStyleControlUI ui-object read-only shared
 resource TextStyleControlToolboxUI ui-object read-only shared
@@ -51,6 +52,7 @@ resource AppTMMonikerResource lmem read-only shared
 resource AppTCGAMonikerResource lmem read-only shared
 resource ControlStrings lmem read-only shared
 resource TextRulerControlUI ui-object read-only shared
+resource TextHelpControlUI ui-object read-only shared
 resource RulerBitmapUI lmem read-only shared
 
 export VisTextClass
@@ -82,3 +84,4 @@ export CharFGColorControlClass
 export CharBGColorControlClass
 export ParaBGColorControlClass
 export BorderColorControlClass
+export TextHelpControlClass

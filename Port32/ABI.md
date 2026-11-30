@@ -8161,6 +8161,47 @@ specific UI) and the error boxes.
 
 Tested: ctest `library.text` steps 46 to 49.
 
+## 13ah. The text help controller (`Library/Text/UI/uiHelp.goc`, P6)
+
+`uiHelp.goc` (after `uiHelp.asm`) is TextHelpControlClass, the
+controller for the hyperlinks and contexts of section 13ag. Its UI
+(`uiHelpDefine.ui`, `uiHelpSet.ui`, resource TextHelpControlUI) has
+seven features: the define context and define file boxes, the set
+context and set hyperlink boxes, and the triggers that clear all
+contexts, clear all hyperlinks and follow a hyperlink.
+
+- UPDATE_UI: a display change starts the file and context lists over
+  (only for another display number, kept in a static as the asm
+  keeps it in idata). A name change reloads all the lists through the
+  output (UPDATE_NAME_LIST), clears the name fields and sets the
+  context type list to "text". A type change selects the selection's
+  context, hyperlink file and context, and enables "Follow Hyperlink"
+  for one hyperlink into the current file.
+- The lists' monikers come from the output
+  (GET_NAME_LIST_MONIKER with MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT).
+  Selections are set through the output (MSG_META_DISPATCH_EVENT via
+  GenControlOutputActionEvent) so they come after what the output has
+  queued, as the asm does.
+- `tCtrlC.goh` under GEOS_PORT32: the four MSG_THC_*_GET_MONIKER
+  messages are GEN_DYNAMIC_LIST_QUERY_MSG prototypes (list, item); the
+  C header had them with the list only. THC_DEFAULT_FEATURES and
+  THC_DEFAULT_TOOLBOX_FEATURES are plain #defines (the header had the
+  asm's "equ" in them).
+- The list sizes of the UI (SET_LIST_NUM_ENTRIES, ...,
+  MAX_CONTEXT_NAME_LENGTH) are in `uiManagerUI.goh`.
+- Port32: with no context selected, the type change makes the last
+  context selected visible in the set context list. The asm sent
+  MAKE_ITEM_VISIBLE to a list left in a register, which is no longer
+  the context list at that point.
+- As in the asm, a name field is cleared (VTKF_DELETE_EVERYTHING) only
+  when its box is on the screen, and a text object sends the name
+  notification on gaining the target only when it is realized.
+
+Tested: ctest `library.ui.boot` steps 377 to 380. The steps check the
+seven children, a context of type "chapter" added (the define and set
+lists, the name field cleared, the type list back at "text"), and the
+context set on the selection and shown in the set context list.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

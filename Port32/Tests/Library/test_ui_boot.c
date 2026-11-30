@@ -124,6 +124,7 @@ typedef struct {
     word		UBS_tmouse;
     word		UBS_color;
     word		UBS_colorOuts;
+    word		UBS_thc;
 } UBState;
 
 static int fails;
@@ -722,6 +723,16 @@ int main(int argc, char **argv)
 	printf("color selector: %u (colors at the output %u)\n",
 	       st->UBS_color, st->UBS_colorOuts);
 	CHECK(st->UBS_color == 127);
+	/* the text help controller: a context added and set */
+	step(377);
+	TimerSleep(30);
+	step(378);
+	TimerSleep(30);
+	step(379);
+	TimerSleep(30);
+	step(380);
+	printf("text help controller: %u\n", st->UBS_thc);
+	CHECK(st->UBS_thc == 255);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

@@ -1,0 +1,602 @@
+/*
+ * uiHelp.goc -- after uiHelp.asm: TextHelpControlClass, the text help
+ * controller (the help editor's): define contexts and files (the names
+ * of the target text), set a context on the selection, set a hyperlink
+ * to a context of a file, follow it, clear all contexts or hyperlinks.
+ *
+ * The lists are dynamic: their counts and monikers come from the
+ * output (MSG_VIS_TEXT_UPDATE_NAME_LIST, _GET_NAME_LIST_MONIKER), the
+ * names are defined, renamed and deleted by it from the controller's
+ * name fields.  A type notification selects the selection's context and
+ * hyperlink, a name notification brings all lists up to date, a display
+ * notification of another document starts the file lists afresh.  The
+ * selections go to the lists through the output (MSG_META_DISPATCH_EVENT),
+ * so that they come after the changes the output has queued.
+ */
+@include "textInt.goh"
+@include "uiManagerUI.goh"
+@include "textUI.goh"
+@include <Objects/gDCtrlC.goh>
+
+@classdecl TextHelpControlClass;
+
+/* the display shown last (the asm's idata currentDisplayNum) */
+static word currentDisplayNum;
+
+static const GCNListType thcLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_TYPE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_DISPLAY_CHANGE }
+};
+
+static const NotificationType thcNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_TYPE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_DISPLAY_CHANGE }
+};
+
+static GenControlChildInfo thcChildren[7];
+static GenControlFeaturesInfo thcFeatures[7];		/* bit 0 first */
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    TC_SetChild(&thcChildren[0], @TextHelpDefineContextBox,
+		THCF_DEFINE_CONTEXT, GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&thcChildren[1], @TextHelpDefineFileBox, THCF_DEFINE_FILE,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&thcChildren[2], @TextHelpSetContextBox, THCF_SET_CONTEXT,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&thcChildren[3], @TextHelpSetHyperlinkBox,
+		THCF_SET_HYPERLINK, GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&thcChildren[4], @TextHelpClearAllContextsTrigger,
+		THCF_CLEAR_ALL_CONTEXTS, GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&thcChildren[5], @TextHelpClearAllHyperlinksTrigger,
+		THCF_CLEAR_ALL_HYPERLINKS, GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetChild(&thcChildren[6], @TextHelpFollowHyperlinkTrigger,
+		THCF_FOLLOW_HYPERLINK, GCCF_IS_DIRECTLY_A_FEATURE);
+    /* (the asm's table, in the order of the record's bits: bit 0 first) */
+    TC_SetFeature(&thcFeatures[0], @TextHelpDefineContextBox,
+		  @DefineContextName);
+    TC_SetFeature(&thcFeatures[1], @TextHelpDefineFileBox, @DefineFileName);
+    TC_SetFeature(&thcFeatures[2], @TextHelpSetContextBox, @SetContextName);
+    TC_SetFeature(&thcFeatures[3], @TextHelpSetHyperlinkBox,
+		  @SetHyperlinkName);
+    TC_SetFeature(&thcFeatures[4], @TextHelpFollowHyperlinkTrigger,
+		  @FollowHyperlinkName);
+    TC_SetFeature(&thcFeatures[5], @TextHelpClearAllHyperlinksTrigger,
+		  @ClearHyperlinksName);
+    TC_SetFeature(&thcFeatures[6], @TextHelpClearAllContextsTrigger,
+		  @ClearContextsName);
+}
+
+@method TextHelpControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    info->GCBI_initFileKey = "TextHelp";
+    info->GCBI_gcnList = thcLists;
+    info->GCBI_gcnCount = ARRAY_LEN(thcLists, GCNListType);
+    info->GCBI_notificationList = thcNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(thcNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @THCName;
+    info->GCBI_dupBlock = OptrToHandle(@TextHelpDefineContextBox);
+    info->GCBI_childList = thcChildren;
+    info->GCBI_childCount = ARRAY_LEN(thcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = thcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(thcFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = THC_DEFAULT_FEATURES;
+    info->GCBI_toolFeatures = THC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* ---------------------------------------------------------------------
+ * Utilities (HC_*)
+ * ------------------------------------------------------------------- */
+
+/* HC_GetChildBlockAndFeatures */
+static MemHandle ChildBlock(optr o, WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarDerefData(o,
+						TEMP_GEN_CONTROL_INSTANCE);
+
+    if (features)
+	*features = t->TGCI_features;
+    return t->TGCI_childBlock;
+}
+
+/* HC_GetCurFile: the list index of the file the define box shows */
+static word CurFile(optr o)
+{
+    return ((TextHelpControlInstance *) ObjDerefGen(o))->THCI_file;
+}
+
+/* HC_SendEventViaOutput: an event for an object of the UI dispatched
+ * by the output (after what it has queued) */
+static void SendEventViaOutput(optr o, EventHandle ev)
+{
+    GenControlOutputActionEvent(o,
+	@record VisTextClass::MSG_META_DISPATCH_EVENT(ev, 0));
+}
+
+/* HC_SetListSelection: a list's selection (through the output) */
+static void SetListSelection(optr o, optr list, word item,
+			     Boolean indeterminate)
+{
+    SendEventViaOutput(o, @record list::
+		       MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(item,
+							       indeterminate));
+}
+
+/* HC_GetListSelection */
+static word GetListSelection(optr o, optr res)
+{
+    optr list = TC_In(ChildBlock(o, NULL), res);
+
+    return @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* DoEnableDisable: an object enabled or not */
+static void EnableDisable(optr obj, Boolean enable)
+{
+    if (enable)
+	@send obj::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send obj::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* the params of the name messages: a list (or text) of the UI */
+static void NameParams(VisTextNameCommonParams *p, optr obj,
+		       VisTextNameType type, word file, word index)
+{
+    memset(p, 0, sizeof(*p));
+    p->VTNCP_object = obj;
+    p->VTNCP_data.VTND_type = type;
+    p->VTNCP_data.VTND_file = file;
+    p->VTNCP_index = index;
+}
+
+/* HC_UpdateNameList: a list told its count by the output */
+static void UpdateNameList(optr o, optr list, VisTextNameType type,
+			   word file)
+{
+    VisTextNameCommonParams p;
+
+    NameParams(&p, list, type, file, 0);
+    GenControlOutputActionEvent(o,
+	@record VisTextClass::MSG_VIS_TEXT_UPDATE_NAME_LIST(&p));
+}
+
+/* HC_GetNameMoniker: a list's item given its name by the output */
+static void GetNameMoniker(optr o, optr list, VisTextNameType type,
+			   word file, word index)
+{
+    VisTextNameCommonParams p;
+
+    NameParams(&p, list, type, file, index);
+    p.VTNCP_message = MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT;
+    GenControlOutputActionEvent(o,
+	@record VisTextClass::MSG_VIS_TEXT_GET_NAME_LIST_MONIKER(&p));
+}
+
+/* ClearNameField */
+static void ClearNameField(optr text)
+{
+    @send text::MSG_VIS_TEXT_DO_KEY_FUNCTION(VTKF_DELETE_EVERYTHING, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * Updating the UI
+ * ------------------------------------------------------------------- */
+
+/* UpdateDefineContextUI (updateFiles: the file list too) */
+static void UpdateDefineContextUI(optr o, MemHandle b, WordFlags features,
+				  Boolean updateFiles)
+{
+    if (!(features & THCF_DEFINE_CONTEXT))
+	return;
+    ClearNameField(TC_In(b, @THDCNameEdit));
+    UpdateNameList(o, TC_In(b, @THDCContextList), VTNT_CONTEXT, CurFile(o));
+    if (updateFiles)
+	UpdateNameList(o, TC_In(b, @THDCFileList), VTNT_FILE, (word) -1);
+}
+
+/* UpdateDefineFileUI */
+static void UpdateDefineFileUI(optr o, MemHandle b, WordFlags features)
+{
+    if (!(features & THCF_DEFINE_FILE))
+	return;
+    ClearNameField(TC_In(b, @THDFFileNameEdit));
+    UpdateNameList(o, TC_In(b, @THDFFileList), VTNT_FILE, (word) -1);
+}
+
+/* UpdateSetContextUI */
+static void UpdateSetContextUI(optr o, MemHandle b, WordFlags features)
+{
+    if (features & THCF_SET_CONTEXT)
+	UpdateNameList(o, TC_In(b, @THSCContextList), VTNT_CONTEXT, 0);
+}
+
+/* UpdateSetHyperlinkUI: the files, the first selected */
+static void UpdateSetHyperlinkUI(optr o, MemHandle b, WordFlags features)
+{
+    if (!(features & THCF_SET_HYPERLINK))
+	return;
+    UpdateNameList(o, TC_In(b, @THSHFileList), VTNT_FILE, (word) -1);
+    SetListSelection(o, TC_In(b, @THSHFileList), 0, FALSE);
+}
+
+/* UpdateHyperlinkContextList: the contexts of the file at a list index */
+static void UpdateHyperlinkContextList(optr o, MemHandle b,
+				       WordFlags features, word file)
+{
+    if (features & THCF_SET_HYPERLINK)
+	UpdateNameList(o, TC_In(b, @THSHContextList), VTNT_CONTEXT, file);
+}
+
+/*
+ * UpdateUIForFileChange: the contexts of the define box's file, the
+ * file lists on it, no context selected (nothing to delete), the
+ * context type text
+ */
+static void UpdateUIForFileChange(optr o, MemHandle b, WordFlags features,
+				  Boolean updateFiles)
+{
+    word f = CurFile(o);
+
+    UpdateDefineContextUI(o, b, features, updateFiles);
+    SetListSelection(o, TC_In(b, @THDFFileList), f, FALSE);
+    SetListSelection(o, TC_In(b, @THDCFileList), f, FALSE);
+    SetListSelection(o, TC_In(b, @THDCContextList), GIGS_NONE, FALSE);
+    EnableDisable(TC_In(b, @THDCContextDeleteTrigger), FALSE);
+    SetListSelection(o, TC_In(b, @THDCContextTypeList), VTCT_TEXT, FALSE);
+}
+
+/* ForceUpdateUI: all lists */
+static void ForceUpdateUI(optr o, MemHandle b, WordFlags features)
+{
+    UpdateDefineFileUI(o, b, features);
+    UpdateUIForFileChange(o, b, features, TRUE);
+    UpdateSetContextUI(o, b, features);
+    UpdateSetHyperlinkUI(o, b, features);
+    /* (the asm's dx here: the file the define box shows) */
+    UpdateHyperlinkContextList(o, b, features, CurFile(o));
+}
+
+/*
+ * THelpControlUpdateUI: a display change (another document: the file
+ * lists start afresh), a name change (all lists), a type change (the
+ * selection's context and hyperlink selected; the last context kept
+ * visible; "Follow Hyperlink" for a hyperlink into this file)
+ */
+@method TextHelpControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    VisTextNotifyTypeChange *n;
+    word context, link, file, *last;
+    VisTextTypeDiffs diffs;
+
+    (void) toolBlock; (void) toolboxFeatures; (void) manufID;
+    if (changeID == GWNT_DISPLAY_CHANGE) {
+	NotifyDisplayChange *d;
+	word num;
+
+	pself->THCI_file = 0;
+	d = MemLock(data);
+	num = d->NDC_displayNum;
+	MemUnlock(data);
+	/* (the same display: only renamed) */
+	if (currentDisplayNum == num)
+	    return;
+	currentDisplayNum = num;
+	@call TC_In(childBlock, @THDCFileList)::
+	    MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+	@call TC_In(childBlock, @THDFFileList)::
+	    MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+	@call TC_In(childBlock, @THDCContextList)::
+	    MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+	return;
+    }
+    if (changeID == GWNT_TEXT_NAME_CHANGE) {
+	ForceUpdateUI(oself, childBlock, features);
+	(void) ObjVarDeleteData(oself, TEMP_CURRENT_CONTEXT_INDEX);
+	return;
+    }
+    n = MemLock(data);
+    context = n->VTNTC_index.VTT_context;
+    link = n->VTNTC_index.VTT_hyperlinkName;
+    file = n->VTNTC_index.VTT_hyperlinkFile;
+    diffs = n->VTNTC_typeDiffs;
+    MemUnlock(data);
+    /* the context list (the last selection kept visible) */
+    SetListSelection(oself, TC_In(childBlock, @THSCContextList), context,
+		     (diffs & VTTF_MULTIPLE_CONTEXTS) != 0);
+    if (context != GIGS_NONE)
+	*(word *) ObjVarAddData(oself, TEMP_CURRENT_CONTEXT_INDEX,
+				sizeof(word)) = context;
+    else if ((last = ObjVarFindData(oself, TEMP_CURRENT_CONTEXT_INDEX))
+	     != NULL)
+	/* (the asm's list: the child block's last one it set, the file
+	 * list's chunk being in di no more; the context list meant) */
+	SendEventViaOutput(oself,
+	    @record TC_In(childBlock, @THSCContextList)::
+		MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(*last));
+    /* the file list, its contexts, the hyperlink's context */
+    SetListSelection(oself, TC_In(childBlock, @THSHFileList), file,
+		     (diffs & VTTF_MULTIPLE_HYPERLINKS) != 0);
+    UpdateHyperlinkContextList(oself, childBlock, features, file);
+    SetListSelection(oself, TC_In(childBlock, @THSHContextList), link,
+		     (diffs & VTTF_MULTIPLE_HYPERLINKS) != 0);
+    EnableDisable(TC_In(childBlock, @TextHelpFollowHyperlinkTrigger),
+		  link != GIGS_NONE && !(diffs & VTTF_MULTIPLE_HYPERLINKS) &&
+		  !file);
+}
+
+/* ---------------------------------------------------------------------
+ * The name fields
+ * ------------------------------------------------------------------- */
+
+/* DoEnableDisableRename: also only with a selection in the list */
+static void EnableDisableRename(optr obj, optr list, Boolean enable)
+{
+    if (@call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() == GIGS_NONE)
+	enable = FALSE;
+    EnableDisable(obj, enable);
+}
+
+/*
+ * THelpControlEmptyStatusChanged: a name typed or cleared: "Add" with a
+ * name, "Rename" with a name and a selection, "Delete" without a name
+ * and with a selection (not of the current file)
+ */
+@method TextHelpControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    MemHandle b = ChildBlock(oself, NULL);
+
+    if (object == TC_In(b, @THDCNameEdit)) {
+	optr list = TC_In(b, @THDCContextList);
+
+	EnableDisable(TC_In(b, @THDCContextAddTrigger), hasTextFlag);
+	EnableDisableRename(TC_In(b, @THDCContextRenameTrigger), list,
+			    hasTextFlag);
+	EnableDisable(TC_In(b, @THDCContextDeleteTrigger), !hasTextFlag &&
+		      @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() !=
+		      GIGS_NONE);
+    }
+    if (object == TC_In(b, @THDFFileNameEdit)) {
+	EnableDisable(TC_In(b, @THDFFileAddTrigger), hasTextFlag);
+	if (pself->THCI_file) {
+	    EnableDisableRename(TC_In(b, @THDFFileRenameTrigger),
+				TC_In(b, @THDFFileList), hasTextFlag);
+	    EnableDisable(TC_In(b, @THDFFileDeleteTrigger), !hasTextFlag);
+	}
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Defining, deleting, renaming
+ * ------------------------------------------------------------------- */
+
+/* DefineNameCommon */
+static void DefineNameCommon(optr o, optr res, VisTextNameType type,
+			     VisTextContextType ctype, word file)
+{
+    VisTextNameCommonParams p;
+
+    NameParams(&p, TC_In(ChildBlock(o, NULL), res), type, file, 0);
+    p.VTNCP_data.VTND_contextType = ctype;
+    GenControlOutputActionEvent(o,
+	@record VisTextClass::MSG_VIS_TEXT_DEFINE_NAME(&p));
+}
+
+/* THelpAddContext: of the type chosen, for the define box's file */
+@method TextHelpControlClass, MSG_THC_ADD_CONTEXT
+{
+    (void) pself;
+    DefineNameCommon(oself, @THDCNameEdit, VTNT_CONTEXT,
+		     (VisTextContextType) GetListSelection(oself,
+						@THDCContextTypeList),
+		     CurFile(oself));
+}
+
+@method TextHelpControlClass, MSG_THC_ADD_FILE
+{
+    (void) pself;
+    DefineNameCommon(oself, @THDFFileNameEdit, VTNT_FILE, VTCT_FILE,
+		     (word) -1);
+}
+
+/* DeleteNameCommon */
+static void DeleteNameCommon(optr o, VisTextNameType type, word file,
+			     word index)
+{
+    VisTextNameCommonParams p;
+
+    NameParams(&p, NullOptr, type, file, index);
+    GenControlOutputActionEvent(o,
+	@record VisTextClass::MSG_VIS_TEXT_DELETE_NAME(&p));
+}
+
+@method TextHelpControlClass, MSG_THC_DELETE_CONTEXT
+{
+    (void) pself;
+    DeleteNameCommon(oself, VTNT_CONTEXT, CurFile(oself),
+		     GetListSelection(oself, @THDCContextList));
+}
+
+/* THelpControlDeleteFile: the current file shown first */
+@method TextHelpControlClass, MSG_THC_DELETE_FILE
+{
+    word sel = GetListSelection(oself, @THDFFileList);
+
+    (void) pself;
+    @call oself::MSG_THC_DF_FILE_CHANGED(0);
+    DeleteNameCommon(oself, VTNT_FILE, (word) -1, sel);
+}
+
+/* RenameNameCommon */
+static void RenameNameCommon(optr o, optr res, VisTextNameType type,
+			     word file, word index)
+{
+    VisTextNameCommonParams p;
+
+    NameParams(&p, TC_In(ChildBlock(o, NULL), res), type, file, index);
+    GenControlOutputActionEvent(o,
+	@record VisTextClass::MSG_VIS_TEXT_RENAME_NAME(&p));
+}
+
+@method TextHelpControlClass, MSG_THC_RENAME_CONTEXT
+{
+    (void) pself;
+    RenameNameCommon(oself, @THDCNameEdit, VTNT_CONTEXT, CurFile(oself),
+		     GetListSelection(oself, @THDCContextList));
+}
+
+@method TextHelpControlClass, MSG_THC_RENAME_FILE
+{
+    (void) pself;
+    RenameNameCommon(oself, @THDFFileNameEdit, VTNT_FILE, (word) -1,
+		     GetListSelection(oself, @THDFFileList));
+}
+
+/* ---------------------------------------------------------------------
+ * The monikers of the lists
+ * ------------------------------------------------------------------- */
+
+/* THelpSHGetMoniker: the contexts of the hyperlink box's file */
+@method TextHelpControlClass, MSG_THC_SH_GET_MONIKER
+{
+    (void) pself;
+    GetNameMoniker(oself, list, VTNT_CONTEXT,
+		   GetListSelection(oself, @THSHFileList), item);
+}
+
+/* THelpSCGetMoniker: the contexts of the current file */
+@method TextHelpControlClass, MSG_THC_SC_GET_MONIKER
+{
+    (void) pself;
+    GetNameMoniker(oself, list, VTNT_CONTEXT, 0, item);
+}
+
+/* THelpDCGetMoniker: the contexts of the define box's file */
+@method TextHelpControlClass, MSG_THC_DC_GET_MONIKER
+{
+    GetNameMoniker(oself, list, VTNT_CONTEXT, pself->THCI_file, item);
+}
+
+/* THelpDFGetMoniker: the files */
+@method TextHelpControlClass, MSG_THC_DF_GET_MONIKER
+{
+    (void) pself;
+    GetNameMoniker(oself, list, VTNT_FILE, (word) -1, item);
+}
+
+/* ---------------------------------------------------------------------
+ * The selections of the lists
+ * ------------------------------------------------------------------- */
+
+/* THelpDFFileChanged: another file for the define box (the current
+ * file cannot be deleted) */
+@method TextHelpControlClass, MSG_THC_DF_FILE_CHANGED
+{
+    WordFlags features;
+    MemHandle b;
+
+    pself->THCI_file = curSelection;
+    b = ChildBlock(oself, &features);
+    UpdateUIForFileChange(oself, b, features, FALSE);
+    EnableDisable(TC_In(b, @THDFFileDeleteTrigger), curSelection != 0);
+}
+
+/* THelpControlContextChanged: a context selected: "Delete" enabled,
+ * its type shown */
+@method TextHelpControlClass, MSG_THC_DC_CONTEXT_CHANGED
+{
+    MemHandle b = ChildBlock(oself, NULL);
+    VisTextNameCommonParams p;
+
+    (void) pself;
+    EnableDisable(TC_In(b, @THDCContextDeleteTrigger), TRUE);
+    NameParams(&p, TC_In(b, @THDCContextTypeList), VTNT_CONTEXT,
+	       CurFile(oself), curSelection);
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_GET_NAME_LIST_NAME_TYPE(&p));
+}
+
+/* THelpControlSHFileChanged: the contexts of the file, the first
+ * selected */
+@method TextHelpControlClass, MSG_THC_SH_FILE_CHANGED
+{
+    WordFlags features;
+    MemHandle b = ChildBlock(oself, &features);
+
+    (void) pself;
+    UpdateHyperlinkContextList(oself, b, features, curSelection);
+    SetListSelection(oself, TC_In(b, @THSHContextList), 0, FALSE);
+}
+
+/* ---------------------------------------------------------------------
+ * Setting and clearing
+ * ------------------------------------------------------------------- */
+
+/* THelpControlSetContext: the context at the list index on the
+ * selection */
+@method TextHelpControlClass, MSG_THC_SET_CONTEXT
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_SET_CONTEXT(0, curSelection,
+				0, VIS_TEXT_RANGE_SELECTION));
+}
+
+/* THelpControlUnsetAllContexts: in all the text */
+@method TextHelpControlClass, MSG_THC_UNSET_ALL_CONTEXTS
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_UNSET_ALL_CONTEXTS(0, GIGS_NONE,
+				TEXT_ADDRESS_PAST_END, 0));
+}
+
+/* THelpControlSetHyperlink: the selected file's selected context on
+ * the selection; the box applied */
+@method TextHelpControlClass, MSG_THC_SET_HYPERLINK
+{
+    word file = GetListSelection(oself, @THSHFileList);
+    word context = GetListSelection(oself, @THSHContextList);
+
+    (void) pself;
+    (void) curSelection;
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_SET_HYPERLINK(0, file, context,
+				0, VIS_TEXT_RANGE_SELECTION));
+    @send TC_In(ChildBlock(oself, NULL), @TextHelpSetHyperlinkBox)::
+	MSG_GEN_APPLY();
+}
+
+/* THelpControlDeleteAllHyperlinks: in all the text */
+@method TextHelpControlClass, MSG_THC_DELETE_ALL_HYPERLINKS
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_DELETE_ALL_HYPERLINKS(0,
+				GIGS_NONE, 0, TEXT_ADDRESS_PAST_END, 0));
+}
+
+/* THelpControlFollowHyperlink: the one at the selection */
+@method TextHelpControlClass, MSG_THC_FOLLOW_HYPERLINK
+{
+    VisTextFollowHyperLinkParams p;
+
+    (void) pself;
+    p.VTFHLP_range.VTR_start = VIS_TEXT_RANGE_SELECTION;
+    p.VTFHLP_range.VTR_end = 0;
+    GenControlOutputActionEvent(oself,
+	@record VisTextClass::MSG_VIS_TEXT_FOLLOW_HYPERLINK(&p));
+}

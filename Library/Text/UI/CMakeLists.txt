@@ -21,4 +21,5 @@ geos_sources(text_goc
   uiCharFGColor.goc
   uiCharBGColor.goc
   uiParaBGColor.goc
-  uiBorderColor.goc)
+  uiBorderColor.goc
+  uiHelp.goc)
