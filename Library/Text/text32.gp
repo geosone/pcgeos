@@ -85,3 +85,5 @@ export CharBGColorControlClass
 export ParaBGColorControlClass
 export BorderColorControlClass
 export TextHelpControlClass
+export TextSearchInString
+export TextSearchInHugeArray

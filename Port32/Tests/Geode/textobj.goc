@@ -61,6 +61,8 @@ typedef struct {
     word	TOS_xfer[6];		/* of steps 43 to 45 */
     word	TOS_type[8];		/* of steps 46 and 47 */
     word	TOS_names[6];		/* of steps 48 and 49 */
+    word	TOS_search[8];		/* of steps 50 to 52 */
+    word	TOS_notFound;		/* (steps 51, 52) the reply message */
 } TOState;
 
 TOState toState;
@@ -83,8 +85,15 @@ TOState toState;
 		ReplaceItemMonikerFlags flags, word height, word width,
 		word length, VisMonikerDataType dataType,
 		VisMonikerSourceType sourceType, VisMonikerSource source);
+    /* (steps 51, 52) the reply of a search that found nothing */
+    @message void MSG_TO_NOT_FOUND();
 @endc
 @classdecl TOProcessClass, neverSaved;
+
+@method TOProcessClass, MSG_TO_NOT_FOUND
+{
+    toState.TOS_notFound++;
+}
 
 @method TOProcessClass, MSG_META_DETACH
 {
@@ -1406,6 +1415,241 @@ static void KeepStep(void)
     }
     @call lt::MSG_META_OBJ_FREE();
     ClipboardCloseClipboardFile();
+}
+
+
+/*
+ * Steps 50 to 52: search and replace.  50: TextSearchInString and
+ * TextSearchInHugeArray (whole words, case, wildcards, backward, soft
+ * hyphens, a large object's text over its blocks); 51 and 52: the
+ * text object's search (wrapping around, backward, not found) and
+ * replace (all, all in a range, the current one, with the case of the
+ * text).
+ */
+static optr searchText;
+
+/* a search and replace block: the struct, the two strings */
+static MemHandle SearchBlock(const char *find, const char *repl,
+			     SearchOptions opts)
+{
+    word fs = LocalStringLength(find) + 1, rs = LocalStringLength(repl) + 1;
+    MemHandle h = MemAlloc(sizeof(SearchReplaceStruct) + fs + rs,
+			   HF_DYNAMIC, HAF_LOCK);
+    SearchReplaceStruct *srs = MemDeref(h);
+
+    srs->searchSize = fs;
+    srs->replaceSize = rs;
+    srs->params = opts;
+    srs->replyObject = ConstructOptr(toState.TOS_process, 0);
+    srs->replyMsg = MSG_TO_NOT_FOUND;
+    memcpy((char *) (srs + 1), find, fs);
+    memcpy((char *) (srs + 1) + fs, repl, rs);
+    MemUnlock(h);
+    return h;
+}
+
+/* the offset of a match of TextSearchInString (-1: none) */
+static sword SearchIn(const char *str, word start, word last,
+		      const char *find, SearchOptions opts, word *len)
+{
+    char *p;
+
+    *len = 0;
+    p = TextSearchInString(str, str + start, str + last, 0, find, 0,
+			   opts, len);
+    return p ? (sword) (p - str) : -1;
+}
+
+static void SearchStringStep(void)
+{
+    static const char want[] = "I want some food";
+    static const char wild[] = { 's', WC_MATCH_MULTIPLE_CHARS, 0 };
+    static const char single[] = { 'w', WC_MATCH_SINGLE_CHAR, 'n', 't', 0 };
+    static const char lo[] = { WC_MATCH_MULTIPLE_CHARS, 'l', 'o', 0 };
+    static const char hyph[] = { 'a', 'b', C_OPTHYPHEN, 'c', 'd', ' ', 0 };
+    static const char ws[] = { 'I', WC_MATCH_WHITESPACE_CHAR, 'w', 0 };
+    static char big[9000];
+    VMFileHandle f;
+    MemHandle mh;
+    optr lt;
+    word len, i, n = 0;
+    dword off, l32, want32;
+    VisLargeTextInstance *li;
+
+    /* whole words only, unless partial words */
+    TOCHECK(SearchIn(want, 2, 15, "foo", 0, &len) == -1);
+    TOCHECK(SearchIn(want, 2, 15, "foo", SO_PARTIAL_WORD, &len) == 12 &&
+	    len == 3);
+    /* (a match starts at the last character at the latest) */
+    TOCHECK(SearchIn(want, 2, 11, "foo", SO_PARTIAL_WORD, &len) == -1);
+    /* case */
+    TOCHECK(SearchIn(want, 0, 15, "WANT", 0, &len) == -1);
+    TOCHECK(SearchIn(want, 0, 15, "WANT", SO_IGNORE_CASE, &len) == 2 &&
+	    len == 4);
+    /* wildcards: up to whitespace, one character, one whitespace; the
+     * longest match ("*lo": all of "hello") */
+    if (SearchIn(want, 0, 15, wild, 0, &len) == 7 && len == 4)
+	n |= 1;
+    TOCHECK(SearchIn(want, 0, 15, wild, SO_NO_WILDCARDS, &len) == -1);
+    if (SearchIn(want, 0, 15, single, 0, &len) == 2 && len == 4)
+	n |= 2;
+    if (SearchIn("hello world", 0, 10, lo, 0, &len) == 0 && len == 5)
+	n |= 4;
+    /* (a whole word: not "I w" of "I want") */
+    TOCHECK(SearchIn(want, 0, 15, ws, 0, &len) == -1);
+    TOCHECK(SearchIn(want, 0, 15, ws, SO_PARTIAL_WORD, &len) == 0 &&
+	    len == 3);
+    /* backward: from the last character to the first */
+    if (SearchIn(want, 15, 0, "o", SO_BACKWARD_SEARCH | SO_PARTIAL_WORD,
+		 &len) == 14 && len == 1)
+	n |= 8;
+    TOCHECK(SearchIn(want, 15, 0, "want", SO_BACKWARD_SEARCH, &len) == 2);
+    /* a soft hyphen skipped */
+    TOCHECK(SearchIn(hyph, 0, 5, "abcd", 0, &len) == -1);
+    if (SearchIn(hyph, 0, 5, "abcd", SO_IGNORE_SOFT_HYPHENS, &len) == 0 &&
+	len == 5)
+	n |= 16;
+    /* "foo " matches in "foo foo" whole word or not */
+    TOCHECK(SearchIn("foo foo", 0, 6, "foo ", 0, &len) == 0 && len == 4);
+
+    /* a large object's text: matches far in, over blocks */
+    TOCHECK(ClipboardOpenClipboardFile() == 0);
+    f = ClipboardGetClipboardFile();
+    mh = UserAllocObjBlock(ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    lt = ObjInstantiate(mh, (ClassStruct *) &VisLargeTextClass);
+    @call lt::MSG_VIS_TEXT_SET_VM_FILE(f);
+    @call lt::MSG_VIS_LARGE_TEXT_CREATE_DATA_STRUCTURES();
+    @call lt::MSG_VIS_TEXT_REPLACE_ALL_PTR("large", 0);
+    for (i = 0; i < sizeof(big) - 1; i++)
+	big[i] = (char) ('a' + i % 26);
+    @call lt::MSG_VIS_TEXT_APPEND_PTR(big, sizeof(big) - 1);
+    ObjLockObjBlock(mh);
+    li = ObjDerefVis(lt);
+    /* (the first "qrstu" from 8000 on) */
+    for (want32 = 8000; (want32 - 5) % 26 != 16; want32++)
+	;
+    off = TextSearchInHugeArray("qrstu", 0, 5 + sizeof(big) - 1, 8000,
+				5 + sizeof(big) - 2, f,
+				li->VTI_text,
+				SO_PARTIAL_WORD, &l32);
+    if (off == want32 && l32 == 5)
+	n |= 32;
+    /* backward from the end: the last one */
+    off = TextSearchInHugeArray("qrstu", 0, 5 + sizeof(big) - 1,
+				5 + sizeof(big) - 2, 0, f, li->VTI_text,
+				SO_PARTIAL_WORD | SO_BACKWARD_SEARCH, &l32);
+    for (want32 = 5 + sizeof(big) - 6; (want32 - 5) % 26 != 16; want32--)
+	;
+    if (off == want32 && l32 == 5)
+	n |= 64;
+    TOCHECK(TextSearchInHugeArray("large", 0, 5 + sizeof(big) - 1, 0,
+				  100, f, li->VTI_text, SO_PARTIAL_WORD,
+				  &l32) == 0 && l32 == 5);
+    (void) TextSearchInHugeArray("zzz", 0, 5 + sizeof(big) - 1, 0,
+				 5 + sizeof(big) - 2, f, li->VTI_text, 0,
+				 &l32);
+    TOCHECK(l32 == 0);
+    MemUnlock(mh);
+    @call lt::MSG_META_OBJ_FREE();
+    ClipboardCloseClipboardFile();
+    toState.TOS_search[0] = n;
+    TOCHECK(n == 127);
+}
+
+/* the selection of the search text */
+static Boolean SelIs(dword start, dword end)
+{
+    VisTextRange r;
+
+    @call searchText::MSG_VIS_TEXT_GET_SELECTION_RANGE(&r);
+    return r.VTR_start == start && r.VTR_end == end;
+}
+
+static Boolean SearchTextIs(const char *want)
+{
+    return Is(searchText, want);
+}
+
+static void SearchMessagesStep(word step)
+{
+    optr t;
+    word n = 0;
+    VisTextRange r;
+    MemHandle h;
+
+    if (step == 52) {
+	t = searchText;
+	/* the reply of the search that found nothing, of the replace all
+	 * that replaced nothing */
+	toState.TOS_search[2] = toState.TOS_notFound;
+	TOCHECK(toState.TOS_notFound == 2);
+	@call t::MSG_META_OBJ_FREE();
+	return;
+    }
+    t = searchText = ObjInstantiate(OptrToHandle(@TOText),
+				    (ClassStruct *) &VisTextClass);
+    @call t::MSG_VIS_TEXT_MODIFY_EDITABLE_SELECTABLE(
+			VTS_EDITABLE | VTS_SELECTABLE, 0);
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR("the cat and the hat", 0);
+    @call t::MSG_VIS_TEXT_SELECT_RANGE(0, 0);
+    toState.TOS_notFound = 0;
+    /* found from the selection on, then on after the match, wrapping
+     * around to the start */
+    @call t::MSG_SEARCH(SearchBlock("the", "", 0));
+    if (SelIs(0, 3))
+	n |= 1;
+    @call t::MSG_SEARCH(SearchBlock("the", "", 0));
+    if (SelIs(12, 15))
+	n |= 2;
+    @call t::MSG_SEARCH(SearchBlock("the", "", 0));
+    if (SelIs(0, 3))
+	n |= 4;
+    /* backward from the selection's start: wraps to the last one */
+    @call t::MSG_SEARCH(SearchBlock("the", "", SO_BACKWARD_SEARCH));
+    if (SelIs(12, 15))
+	n |= 8;
+    /* nothing found: the selection stays, the reply comes */
+    @call t::MSG_SEARCH(SearchBlock("dog", "", 0));
+    TOCHECK(SelIs(12, 15));
+    /* all replaced in a range, then in all the text */
+    h = SearchBlock("the", "a", 0);
+    r.VTR_start = 0;
+    r.VTR_end = 10;
+    TOCHECK(@call t::MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_IN_RANGE(r, h)
+	    == 1);
+    TOCHECK(SearchTextIs("a cat and the hat"));
+    r.VTR_end = TEXT_ADDRESS_PAST_END;
+    if (@call t::MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_IN_RANGE(r, h) == 1 &&
+	SearchTextIs("a cat and a hat"))
+	n |= 16;
+    MemFree(h);
+    /* the replace all from the beginning; nothing to replace: the
+     * reply */
+    @call t::MSG_REPLACE_ALL_OCCURRENCES(SearchBlock("hat", "dog", 0),
+					 TRUE);
+    TOCHECK(SearchTextIs("a cat and a dog"));
+    @call t::MSG_REPLACE_ALL_OCCURRENCES(SearchBlock("hat", "dog", 0),
+					 TRUE);
+    /* the current one (the selection) */
+    @call t::MSG_VIS_TEXT_SELECT_RANGE(5, 2);
+    @call t::MSG_REPLACE_CURRENT(SearchBlock("", "rat", 0));
+    if (SearchTextIs("a rat and a dog"))
+	n |= 32;
+    /* with the case of the text replaced */
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR("The cat, THE end, the", 0);
+    @call t::MSG_VIS_TEXT_SELECT_RANGE(0, 0);
+    @call t::MSG_REPLACE_ALL_OCCURRENCES(SearchBlock("the", "my",
+		SO_IGNORE_CASE | SO_PRESERVE_CASE_OF_DOCUMENT_STRING), FALSE);
+    if (SearchTextIs("My cat, MY end, my"))
+	n |= 64;
+    /* the selection replaced in ("MY" only) */
+    @call t::MSG_VIS_TEXT_SELECT_RANGE(12, 8);
+    @call t::MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION(
+		SearchBlock("my", "a", SO_IGNORE_CASE));
+    if (SearchTextIs("My cat, a end, my"))
+	n |= 128;
+    toState.TOS_search[1] = n;
+    TOCHECK(n == 255);
 }
 
 @method TOProcessClass, MSG_TO_STEP
@@ -3028,6 +3272,12 @@ static void KeepStep(void)
 	break;
     case 48: case 49:
 	NameManageStep(step);
+	break;
+    case 50:
+	SearchStringStep();
+	break;
+    case 51: case 52:
+	SearchMessagesStep(step);
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);

@@ -8,4 +8,6 @@ geos_sources(text_goc
   tsLargeCreDest.goc
   tsLargeGetText.goc
   tsLargeModify.goc
-  tsLoadSave.goc)
+  tsLoadSave.goc
+  tsSmallFind.goc
+  tsLargeFind.goc)

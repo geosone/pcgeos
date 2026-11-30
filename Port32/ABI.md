@@ -8202,6 +8202,56 @@ seven children, a context of type "chapter" added (the define and set
 lists, the name field cleared, the type list back at "text"), and the
 context set on the selection and shown in the set context list.
 
+## 13ai. Search and replace (`Library/Text/TextSearchSp`, P6)
+
+`tssSearchInString.goc` (after `tssSearchInString.asm`) has
+TextSearchInString and TextSearchInHugeArray, exported with the C
+prototypes of `vTextC.goh` (the asm's C stubs of `tssC.asm` are not
+needed). `tssMethodSearch.goc` (after `tssMethodSearch.asm`) has the
+text object's search and replace messages. The find routine of the
+storage is in `tsSmallFind.goc` and `tsLargeFind.goc`
+(TS_FindStringInText).
+
+- The search: a match starts at the last character it may start at,
+  at the latest. Without SO_PARTIAL_WORD it starts and ends on word
+  boundaries (a letter or digit is no word break), unless its own
+  first or last character is a word break. The wildcards
+  (WC_MATCH_SINGLE_CHAR, WC_MATCH_MULTIPLE_CHARS,
+  WC_MATCH_WHITESPACE_CHAR) match a non-whitespace character, any
+  characters up to whitespace, and one whitespace character; a graphic
+  counts as whitespace (CheckIsWhitespace, in `tssMethodSpell.goc`). A
+  wildcard takes the longest match: up to 70 states are kept and the
+  last one is tried again when the rest fails. In a huge array the
+  search moves from block to block (HugeArrayLock).
+- Port32: FindChar stops at the last character in both directions.
+  The asm's backward search with a matcher (ignoring case, a wildcard)
+  stopped after one character and was called again for the next one,
+  with the same result.
+- The strings' block: a SearchReplaceStruct, then the null terminated
+  search and replace strings at `sizeof(SearchReplaceStruct)` (the
+  asm's SRS_searchString label).
+- MSG_SEARCH starts at the selection's start, or at its end when a
+  search is going on (VTIF_ACTIVE_SEARCH_SPELL); it wraps around
+  through the objects of MSG_META_GET_OBJECT_FOR_SEARCH_SPELL (a text
+  object alone: itself). A match is selected and its object gets the
+  focus and target. Without a match the reply message of the block is
+  sent. Port32: it is sent only when there is a reply object (the asm
+  sent it without checking).
+- MSG_VIS_TEXT_SEARCH_FROM_OFFSET goes on in the next object in the
+  same handler, as the asm does, with that object's block locked.
+  Under GEOS_PORT32 the start object is an optr in the C prototype
+  (`vTextC.goh`; it was a dword).
+- The replace messages replace in one undo chain ("Replace All"). After
+  300 replaces the rest are not undoable (MSG_GEN_PROCESS_UNDO_ABORT_CHAIN).
+  A replace past the end of the range is done but not counted, as in
+  the asm. With SO_PRESERVE_CASE_OF_DOCUMENT_STRING the replace string
+  takes the case of the text it replaces (lower, all upper, or a
+  capital first letter), in a block of its own instead of the stack.
+- Port32, not yet: the spell check (`tssMethodSpell.asm` needs the
+  spell library) and TextSetSpellLibrary.
+
+Tested: ctest `library.text` steps 50 to 52.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

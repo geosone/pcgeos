@@ -49,6 +49,10 @@
  *  47. types copied and pasted with their names.
  *  48-49. names defined, counted, renamed; a context set by its name's
  *      text; hyperlinks redirected; names deleted (with their uses).
+ *  50. TextSearchInString and TextSearchInHugeArray: whole words, case,
+ *      wildcards, backward, soft hyphens, a large object's text.
+ *  51-52. the object's search (wrapping, backward, not found) and
+ *      replace (in a range, all, the current one, keeping the case).
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -98,6 +102,8 @@ typedef struct {
     word	TOS_xfer[6];
     word	TOS_type[8];
     word	TOS_names[6];
+    word	TOS_search[8];
+    word	TOS_notFound;
 } TOState;
 
 static int fails;
@@ -159,6 +165,7 @@ int main(int argc, char **argv)
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
 	"a12b-cE -.F14y#",
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
+	"a12b-cE -.F14y#", "a12b-cE -.F14y#", "a12b-cE -.F14y#",
 	"a12b-cE -.F14y#", "a12b-cE -.F14y#"
     };
     GeodeHandle app, mdrv;
@@ -217,7 +224,7 @@ int main(int argc, char **argv)
     WAIT_FOR(st->TOS_attached);
     CHECK(st->TOS_attached == 1 && st->TOS_process == app);
 
-    for (i = 1; i <= 49; i++) {
+    for (i = 1; i <= 52; i++) {
 	step((word) i);
 	if (strcmp(st->TOS_text, text[i - 1]))
 	    printf("step %d: \"%s\"\n", i, st->TOS_text);
@@ -280,6 +287,8 @@ int main(int argc, char **argv)
 	   "deleted %u; moniker type %u, %u wide\n", st->TOS_names[0],
 	   st->TOS_names[1], st->TOS_names[2], st->TOS_names[3],
 	   st->TOS_names[4], st->TOS_names[5]);
+    printf("search: in strings %u, in the object %u, not found replies "
+	   "%u\n", st->TOS_search[0], st->TOS_search[1], st->TOS_search[2]);
     printf("tab: leader %x, line %x\n", st->TOS_tab[0], st->TOS_tab[1]);
     printf("notify: generated %u, types %x, send %x\n", st->TOS_generated, st->TOS_types, st->TOS_send);
     printf("geode checks: %u, failed %u (first at textobj.goc line %u)\n",

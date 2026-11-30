@@ -1,0 +1,475 @@
+/*
+ * tssSearchInString.goc -- after tssSearchInString.asm: TextSearchInString
+ * (text in one block) and TextSearchInHugeArray (text in a huge array,
+ * block by block), the search for a string that may hold wildcards
+ * (WC_MATCH_SINGLE_CHAR: one character not whitespace,
+ * WC_MATCH_MULTIPLE_CHARS: up to the next whitespace,
+ * WC_MATCH_WHITESPACE_CHAR: one whitespace character).
+ *
+ * Without SO_PARTIAL_WORD a match starts and ends on word boundaries
+ * (unless its own first or last character is a word break).  A match
+ * with wildcards takes the longest that fits: the states after each
+ * candidate are kept (up to MAX_SEARCH_STATES) and the last one is
+ * tried again when the rest fails.
+ */
+@include "textInt.goh"
+#include <localize.h>
+#include <char.h>
+#include <hugearr.h>
+
+/* (the kernel exports these under the names of localize.h's macros) */
+#undef LocalIsAlpha
+extern Boolean LocalIsAlpha(wchar ch);
+
+#define MAX_SEARCH_STATES	70
+
+/* TextSearchInHugeArrayFrame, and the block of text at hand: the first
+ * character of the block (ES:BX) and its number of characters (DX) */
+typedef struct {
+    dword		str1Size;
+    dword		curOffset;
+    dword		endOffset;
+    VMFileHandle	file;
+    VMBlockHandle	block;
+    SearchOptions	flags;
+    const char		*start;
+    word		count;
+} SearchFrame;
+
+/* the state of a match kept for a wildcard */
+typedef struct {
+    dword		charsLeft;
+    dword		curOffset;
+    dword		charsMatching;
+    const char		*text;
+    const char		*match;
+    word		left;
+} SearchState;
+
+/* CheckIsWordBreak: any character neither a letter nor a digit */
+static Boolean CheckIsWordBreak(word c)
+{
+    if (LocalIsAlpha(c))
+	return FALSE;
+    return c < '0' || c > '9';
+}
+
+/* GetTextFromHugeArray: the block with the character at an offset, *p
+ * the character */
+static void GetTextFromHugeArray(SearchFrame *f, dword off, const char **p)
+{
+    void *e;
+    word size;
+    dword r = HugeArrayLock(f->file, f->block, off, &e, &size);
+    word before = HAL_PREV(r) - 1;
+
+    EC_ERROR_IF(!HAL_COUNT(r), -1);	/* PASSED_OFFSET_DOES_NOT_EXIST_... */
+    *p = e;
+    f->start = (const char *) e - before;
+    f->count = before + HAL_COUNT(r);
+}
+
+/* HugeArrayCallback: the block at hand let go, the one with the
+ * character at an offset locked */
+static void HugeArrayCallback(SearchFrame *f, dword off, const char **p)
+{
+    EC_ERROR_IF(!f->block, -1);		/* SEARCH_EXCEEDED_BLOCK_BOUNDS */
+    HugeArrayUnlock((void *) f->start);
+    GetTextFromHugeArray(f, off, p);
+}
+
+/* CheckLeftWordBoundary: TRUE if the character before p (at
+ * f->curOffset) is no word break */
+static Boolean CheckLeftWordBoundary(SearchFrame *f, const char *p)
+{
+    word c;
+    const char *q;
+
+    if (p != f->start)
+	c = (byte) p[-1];
+    else {
+	/* the first character of the text is on a boundary */
+	if (!f->curOffset)
+	    return FALSE;
+	/* (the previous block's last character) */
+	HugeArrayCallback(f, f->curOffset - 1, &q);
+	c = (byte) f->start[f->count - 1];
+	HugeArrayCallback(f, f->curOffset, &q);
+    }
+    return !CheckIsWordBreak(c);
+}
+
+/* the state of CheckIfMatchFound, for GetCharFromSearchString */
+typedef struct {
+    SearchFrame		*f;
+    const char		*p;		/* the next character of the text */
+    dword		charsLeft;
+    dword		curOffset;
+    dword		charsMatching;
+    Boolean		reload;		/* another block locked */
+} MatchState;
+
+/* GetCharFromSearchString: the next character of the text (soft hyphens
+ * skipped with SO_IGNORE_SOFT_HYPHENS); FALSE at its end */
+static Boolean GetCharFromSearchString(MatchState *m, word *c)
+{
+    SearchFrame *f = m->f;
+
+    for (;;) {
+	if (!m->charsLeft)
+	    return FALSE;
+	EC_ERROR_IF(m->p > f->start + f->count, -1);
+	if (m->p == f->start + f->count) {
+	    m->reload = TRUE;
+	    HugeArrayCallback(f, m->curOffset, &m->p);
+	}
+	*c = (byte) *m->p++;
+	m->charsLeft--;
+	m->curOffset++;
+	m->charsMatching++;
+	if (*c != C_OPTHYPHEN || !(f->flags & SO_IGNORE_SOFT_HYPHENS))
+	    return TRUE;
+    }
+}
+
+/* CheckIfCharMatches: a character of the text against one of the
+ * string (a wildcard, or the same character, or with SO_IGNORE_CASE one
+ * of the other case) */
+static Boolean CheckIfCharMatches(SearchOptions flags, word c, word m)
+{
+    if (!(flags & SO_NO_WILDCARDS)) {
+	if (m == WC_MATCH_SINGLE_CHAR)
+	    return !TSS_CheckIsWhitespace(c);
+	if (m == WC_MATCH_WHITESPACE_CHAR)
+	    return TSS_CheckIsWhitespace(c);
+    }
+    if (flags & SO_IGNORE_CASE)
+	return LocalCmpCharsNoCase(c, m) == 0;
+    return c == m;
+}
+
+/*
+ * CheckIfMatchFound: does the string (s, len characters) match at *pp
+ * (f->curOffset)?  The number of characters matched in *matched; *pp
+ * the same character after (in the block locked again if the match ran
+ * into others).
+ */
+static Boolean CheckIfMatchFound(SearchFrame *f, const char **pp,
+				 const char *s, word len, dword *matched)
+{
+    SearchState states[MAX_SEARCH_STATES];
+    word numStates = 0, left = len, c = 0, matchChar;
+    Boolean wcAll, found = FALSE;
+    MatchState m;
+
+    m.f = f;
+    m.p = *pp;
+    m.charsLeft = f->str1Size - f->curOffset;
+    m.curOffset = f->curOffset;
+    m.charsMatching = 0;
+    m.reload = FALSE;
+    /* a word starting on a word boundary, unless the string starts with
+     * a word break (a wildcard counts as none, a whitespace wildcard
+     * matches only whitespace) */
+    if (!(f->flags & SO_PARTIAL_WORD)) {
+	word first = (byte) *s;
+	Boolean check;
+
+	if (!(f->flags & SO_NO_WILDCARDS) &&
+	    (first == WC_MATCH_SINGLE_CHAR ||
+	     first == WC_MATCH_MULTIPLE_CHARS))
+	    check = TRUE;
+	else if (!(f->flags & SO_NO_WILDCARDS) &&
+		 first == WC_MATCH_WHITESPACE_CHAR)
+	    check = FALSE;
+	else
+	    check = !CheckIsWordBreak(first);
+	if (check && CheckLeftWordBoundary(f, m.p))
+	    goto failed;
+    }
+top:
+    while (left) {
+	matchChar = (byte) *s++;
+	if (!(f->flags & SO_NO_WILDCARDS) &&
+	    matchChar == WC_MATCH_MULTIPLE_CHARS)
+	    goto doWCMatch;
+	if (!GetCharFromSearchString(&m, &c) ||
+	    !CheckIfCharMatches(f->flags, c, matchChar))
+	    goto failed;
+	left--;
+    }
+    /* the longest match: it ends at a word break (if it does not end
+     * in one, "foo " matching the first four of "foo foo") */
+    if (!(f->flags & SO_PARTIAL_WORD) && !CheckIsWordBreak(c) &&
+	GetCharFromSearchString(&m, &c)) {
+	if (!CheckIsWordBreak(c))
+	    goto failed;
+	m.charsMatching--;
+    }
+noCheckFinalChar:
+    /* (at least one character) */
+    if (!m.charsMatching)
+	goto failed;
+    *matched = m.charsMatching;
+    found = TRUE;
+    goto done;
+
+failed:
+    if (!numStates)
+	goto done;
+    /* the last state kept: back at the character that matched the one
+     * after the wildcard, which top matches again */
+    numStates--;
+    m.charsLeft = states[numStates].charsLeft + 1;
+    m.curOffset = states[numStates].curOffset - 1;
+    m.charsMatching = states[numStates].charsMatching - 1;
+    m.p = states[numStates].text - 1;
+    s = states[numStates].match - 1;
+    left = states[numStates].left;
+    /* (the text of another block) */
+    if (m.reload)
+	HugeArrayCallback(f, m.curOffset, &m.p);
+    goto top;
+
+doWCMatch:
+    wcAll = FALSE;
+    for (;;) {
+	if (!--left)
+	    goto scanToEnd;
+	matchChar = (byte) *s++;
+	/* (wildcards in a row: anything matches up to the next char) */
+	if (matchChar != WC_MATCH_MULTIPLE_CHARS)
+	    break;
+	wcAll = TRUE;
+    }
+    for (;;) {
+	if (!GetCharFromSearchString(&m, &c))
+	    goto failed;
+	if (CheckIfCharMatches(f->flags, c, matchChar) &&
+	    numStates != MAX_SEARCH_STATES) {
+	    states[numStates].charsLeft = m.charsLeft;
+	    states[numStates].curOffset = m.curOffset;
+	    states[numStates].charsMatching = m.charsMatching;
+	    states[numStates].text = m.p;
+	    states[numStates].match = s;
+	    states[numStates].left = left;
+	    numStates++;
+	    wcAll = FALSE;
+	}
+	if (!wcAll && TSS_CheckIsWhitespace(c))
+	    goto failed;
+    }
+
+scanToEnd:
+    /* the string ends with a wildcard: up to whitespace or the end (the
+     * whitespace not matched) */
+    for (;;) {
+	if (!GetCharFromSearchString(&m, &c))
+	    goto noCheckFinalChar;
+	if (TSS_CheckIsWhitespace(c)) {
+	    m.charsMatching--;
+	    goto noCheckFinalChar;
+	}
+    }
+
+done:
+    /* the block of the character the match started at */
+    if (m.reload)
+	HugeArrayCallback(f, f->curOffset, pp);
+    return found;
+}
+
+/* the matchers of FindChar */
+typedef Boolean CharMatcher(word c, word m);
+
+static Boolean CheckForWhitespaceMatch(word c, word m)
+{
+    (void) m;
+    return TSS_CheckIsWhitespace(c);
+}
+
+static Boolean CheckForNonWhitespaceMatch(word c, word m)
+{
+    (void) m;
+    return !TSS_CheckIsWhitespace(c);
+}
+
+static Boolean CheckForIgnoreCaseMatch(word c, word m)
+{
+    return LocalCmpCharsNoCase(c, m) == 0;
+}
+
+static Boolean CheckForNormalMatch(word c, word m)
+{
+    return c == m;
+}
+
+/*
+ * FindChar: the character (a wildcard: any whitespace or any other)
+ * from *p to last, both included, in the direction of the search; *p
+ * the character found or last.
+ */
+static Boolean FindChar(word c, const char **p, const char *last,
+			SearchOptions flags)
+{
+    CharMatcher *match = CheckForNormalMatch;
+    const char *q = *p;
+    int step = (flags & SO_BACKWARD_SEARCH) ? -1 : 1;
+
+    if (!(flags & SO_NO_WILDCARDS) && c == WC_MATCH_WHITESPACE_CHAR)
+	match = CheckForWhitespaceMatch;
+    else if (!(flags & SO_NO_WILDCARDS) &&
+	     (c == WC_MATCH_MULTIPLE_CHARS || c == WC_MATCH_SINGLE_CHAR))
+	match = CheckForNonWhitespaceMatch;
+    else if (flags & SO_IGNORE_CASE)
+	match = CheckForIgnoreCaseMatch;
+    /* (the asm's backward search with a matcher looked at one character
+     * per call, the next call going on: the same result) */
+    for (;;) {
+	if (match((byte) *q, c)) {
+	    *p = q;
+	    return TRUE;
+	}
+	if (q == last) {
+	    *p = q;
+	    return FALSE;
+	}
+	q += step;
+    }
+}
+
+/* SetBoundsOfScan: the last character of the block to look at: its end
+ * (start, backward) or the one at endOffset */
+static const char *SetBoundsOfScan(SearchFrame *f, const char *p)
+{
+    dword off;
+
+    if (!(f->flags & SO_BACKWARD_SEARCH)) {
+	const char *last = f->start + f->count - 1;
+
+	off = f->curOffset + (dword) (last - p);
+	if (off < f->endOffset)
+	    return last;
+	return p + (f->endOffset - f->curOffset);
+    }
+    off = f->curOffset - (dword) (p - f->start);
+    if (off > f->endOffset)
+	return f->start;
+    return f->start + (f->endOffset - off);
+}
+
+/* ScanForCharInBlock: the first character of the string in the block
+ * from *p on; f->curOffset follows */
+static Boolean ScanForCharInBlock(SearchFrame *f, const char **p,
+				  const char *s)
+{
+    const char *q = *p;
+    Boolean found = FindChar((byte) *s, &q, SetBoundsOfScan(f, q),
+			     f->flags);
+
+    f->curOffset += (sdword) (q - *p);
+    *p = q;
+    return found;
+}
+
+/*
+ * TextSearchCommon: the string s (len characters, 0: up to its null)
+ * in the text from *p (f->curOffset) to f->endOffset; the offset of the
+ * match in *off, its characters in *matched.
+ */
+static Boolean TextSearchCommon(SearchFrame *f, const char **p,
+				const char *s, word len, dword *off,
+				dword *matched)
+{
+    EC_ERROR_IF(f->endOffset >= f->str1Size, -1);
+    EC_ERROR_IF(f->flags & ~0x7f, -1);	/* BAD_SEARCH_FLAGS */
+    if (!len) {
+	len = LocalStringLength(s);
+	EC_ERROR_IF(!len, -1);	/* NULL_STRING_PASSED_TO_TEXT_SEARCH_... */
+    }
+    for (;;) {
+	if (ScanForCharInBlock(f, p, s) &&
+	    CheckIfMatchFound(f, p, s, len, matched)) {
+	    *off = f->curOffset;
+	    return TRUE;
+	}
+	/* the range looked through */
+	if (f->curOffset == f->endOffset)
+	    return FALSE;
+	if (f->flags & SO_BACKWARD_SEARCH) {
+	    f->curOffset--;
+	    if (*p != f->start) {
+		(*p)--;
+		continue;
+	    }
+	} else {
+	    f->curOffset++;
+	    (*p)++;
+	    if (*p - f->start != f->count)
+		continue;
+	}
+	HugeArrayCallback(f, f->curOffset, p);
+    }
+}
+
+/*
+ * TextSearchInHugeArray: the string (str2Size characters, 0: up to its
+ * null) in a huge array of text of str1Size characters, from curOffset
+ * to endOffset; the offset of the match, its characters in *matchLen (0
+ * if none).
+ */
+dword _pascal TextSearchInHugeArray(char *str2, word str2Size,
+				    dword str1Size, dword curOffset,
+				    dword endOffset, FileHandle hugeArrayFile,
+				    VMBlockHandle hugeArrayBlock,
+				    word searchOptions, dword *matchLen)
+{
+    SearchFrame f;
+    const char *p;
+    dword off = 0, matched;
+
+    f.str1Size = str1Size;
+    f.curOffset = curOffset;
+    f.endOffset = endOffset;
+    f.file = hugeArrayFile;
+    f.block = hugeArrayBlock;
+    f.flags = (SearchOptions) searchOptions;
+    GetTextFromHugeArray(&f, curOffset, &p);
+    if (TextSearchCommon(&f, &p, str2, str2Size, &off, &matched))
+	*matchLen = matched;
+    else
+	*matchLen = 0;
+    HugeArrayUnlock((void *) f.start);
+    return off;
+}
+
+/*
+ * TextSearchInString: the string str2 (str2Size characters, 0: up to
+ * its null) in str1 (str1Size characters, 0: up to its null) from
+ * startPtr to endPtr (a match starts at endPtr at the latest); the
+ * match, its characters in *matchLen, or NULL.
+ */
+char * _pascal TextSearchInString(const char *str1, const char *startPtr,
+				  const char *endPtr, word str1Size,
+				  const char *str2, word str2Size,
+				  word searchOptions, word *matchLen)
+{
+    SearchFrame f;
+    const char *p = startPtr;
+    dword off, matched;
+
+    if (!str1Size)
+	str1Size = LocalStringLength(str1);
+    f.str1Size = str1Size;
+    f.curOffset = startPtr - str1;
+    f.endOffset = endPtr - str1;
+    f.file = 0;
+    f.block = 0;
+    f.flags = (SearchOptions) searchOptions;
+    f.start = str1;
+    f.count = str1Size;
+    if (!TextSearchCommon(&f, &p, str2, str2Size, &off, &matched))
+	return NULL;
+    *matchLen = (word) matched;
+    return (char *) str1 + off;
+}

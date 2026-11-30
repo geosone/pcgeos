@@ -227,7 +227,10 @@ Ordered by dependency, each with host-side tests under `linux`:
   section 13ag): steps 46 to 49. The text help controller
   (`Library/Text/UI/uiHelp.goc`, TextHelpControlClass: contexts and
   files defined, contexts and hyperlinks set; ABI.md section 13ah):
-  `library.ui.boot` steps 377 to 380.
+  `library.ui.boot` steps 377 to 380. Search and replace
+  (`Library/Text/TextSearchSp`: TextSearchInString,
+  TextSearchInHugeArray, the text object's search and replace
+  messages; ABI.md section 13ai): ctest `library.text` steps 50 to 52.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

@@ -1,0 +1,477 @@
+/*
+ * tssMethodSearch.goc -- after tssMethodSearch.asm: search and replace
+ * in a text object, as the search box and the spell check ask for it.
+ *
+ * The strings come in a block: a SearchReplaceStruct, the null
+ * terminated search string after it, then the replace string
+ * (SRS_searchSize and SRS_replaceSize count the nulls).  A search goes
+ * from the selection on through the objects of
+ * MSG_META_GET_OBJECT_FOR_SEARCH_SPELL (a text object alone: only
+ * itself) and wraps around to where it began.  A replace with
+ * SO_PRESERVE_CASE_OF_DOCUMENT_STRING takes the case of the text it
+ * replaces.
+ */
+@include "textInt.goh"
+@include <Objects/gProcC.goh>
+@include <Objects/Text/tCtrlC.goh>
+#include <localize.h>
+
+/* (the kernel exports these under the names of localize.h's macros) */
+#undef LocalIsLower
+#undef LocalIsUpper
+extern Boolean LocalIsLower(wchar ch);
+extern Boolean LocalIsUpper(wchar ch);
+
+@extern chunk ReplaceAllString;
+
+/* only so many undoable replaces: a replace all through a large text
+ * would run out of handles */
+#define MAX_UNDOABLE_REPLACES	300
+
+#define SEARCH_STRING(srs)	((char *) ((srs) + 1))
+#define REPLACE_STRING(srs)	(SEARCH_STRING(srs) + (srs)->searchSize)
+
+#define ACTIVE(o)	(VT(o)->VTI_intFlags & VTIF_ACTIVE_SEARCH_SPELL)
+
+/* VisTextSetSearchInProgress: the object tells the search box when the
+ * user clicks, pastes and so on */
+@extern method VisTextClass, MSG_VIS_TEXT_SET_SEARCH_IN_PROGRESS
+{
+    pself->VTI_intFlags = (pself->VTI_intFlags & ~VTIF_ACTIVE_SEARCH_SPELL) |
+			  (ASST_SEARCH_ACTIVE << ASST_OFFSET);
+}
+
+@extern method VisTextClass, MSG_VIS_TEXT_SET_SPELL_IN_PROGRESS
+{
+    pself->VTI_intFlags = (pself->VTI_intFlags & ~VTIF_ACTIVE_SEARCH_SPELL) |
+			  (ASST_SPELL_ACTIVE << ASST_OFFSET);
+}
+
+/* VisTextGetObjectForSearchSpell: a single object, first and last
+ * itself, no next or previous one */
+@extern method VisTextClass, MSG_META_GET_OBJECT_FOR_SEARCH_SPELL
+{
+    (void) pself;
+    (void) oself;
+    if (option == GSSOT_FIRST_OBJECT || option == GSSOT_LAST_OBJECT)
+	return curObject;
+    return NullOptr;
+}
+
+/* the cases of the text a replace takes */
+#define NO_ALPHABETIC_CHARS	0
+#define STARTS_WITH_LOWER	1
+#define STARTS_WITH_UPPER	2
+#define ALL_UPPER		3
+
+/*
+ * ConvertCaseOfReplaceString: the replace string in dest in the case of
+ * the text it replaces (count characters at start; the first
+ * SEARCH_REPLACE_MAX_WORD_LENGTH of them looked at): lower case if it
+ * starts with lower case, all upper case if it has no lower case
+ * letter, else the first letter upper case and the rest lower case.
+ */
+static void ConvertCaseOfReplaceString(optr o, SearchReplaceStruct *srs,
+				       dword start, dword count, char *dest)
+{
+    char buf[SEARCH_REPLACE_MAX_WORD_LENGTH + 1];
+    TextReference r;
+    word n, i, kind = NO_ALPHABETIC_CHARS;
+    const char *src = REPLACE_STRING(srs);
+
+    if (srs->replaceSize == 1)
+	return;
+    if (count > SEARCH_REPLACE_MAX_WORD_LENGTH)
+	count = SEARCH_REPLACE_MAX_WORD_LENGTH;
+    memset(&r, 0, sizeof(r));
+    r.TR_type = TRT_POINTER;
+    r.TR_ref.TRU_pointer.TRP_pointer = buf;
+    n = (word) @call o::MSG_VIS_TEXT_GET_TEXT_RANGE(0, r, start + count,
+						     start);
+    for (i = 0; i < n; i++) {
+	byte c = buf[i];
+
+	if (LocalIsLower(c)) {
+	    if (kind == NO_ALPHABETIC_CHARS)
+		kind = STARTS_WITH_LOWER;
+	    break;
+	}
+	if (LocalIsUpper(c))
+	    kind = STARTS_WITH_UPPER;
+    }
+    /* (no lower case letter, an upper case one) */
+    if (i == n && kind != NO_ALPHABETIC_CHARS)
+	kind = ALL_UPPER;
+    n = srs->replaceSize - 1;
+    switch (kind) {
+    case NO_ALPHABETIC_CHARS:
+	memcpy(dest, src, n);
+	break;
+    case STARTS_WITH_UPPER:
+	*dest++ = (char) LocalUpcaseChar((byte) *src++);
+	for (i = 1; i < n; i++)
+	    *dest++ = (char) LocalDowncaseChar((byte) *src++);
+	break;
+    case STARTS_WITH_LOWER:
+	for (i = 0; i < n; i++)
+	    *dest++ = (char) LocalDowncaseChar((byte) *src++);
+	break;
+    default:
+	for (i = 0; i < n; i++)
+	    *dest++ = (char) LocalUpcaseChar((byte) *src++);
+	break;
+    }
+}
+
+/*
+ * DoReplace: count characters at start replaced with the replace
+ * string; a replace in the selection during a spell check puts the
+ * selection at its start (to check the new word).
+ */
+static void DoReplace(optr o, SearchReplaceStruct *srs, dword start,
+		      dword count)
+{
+    VisTextReplaceParameters p;
+    dword selStart, selEnd;
+    Boolean moveSel = FALSE;
+    MemHandle mh = 0;
+
+    TSL_SelectGetSelection(o, &selStart, &selEnd);
+    if (start >= selStart && start <= selEnd &&
+	ACTIVE(o) == (ASST_SPELL_ACTIVE << ASST_OFFSET))
+	moveSel = TRUE;
+    memset(&p, 0, sizeof(p));
+    p.VTRP_range.VTR_start = start;
+    p.VTRP_range.VTR_end = start + count;
+    p.VTRP_insCount = srs->replaceSize - 1;
+    p.VTRP_flags = VTRF_USER_MODIFICATION | VTRF_FILTER;
+    p.VTRP_textReference.TR_type = TRT_POINTER;
+    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer =
+	REPLACE_STRING(srs);
+    if (srs->params & SO_PRESERVE_CASE_OF_DOCUMENT_STRING) {
+	/* (the asm's room on the stack) */
+	char *buf;
+
+	mh = MemAlloc(srs->replaceSize, HF_DYNAMIC, HAF_LOCK);
+	buf = MemDeref(mh);
+	ConvertCaseOfReplaceString(o, srs, start, count, buf);
+	p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = buf;
+    }
+    (void) @call o::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+    if (mh)
+	MemFree(mh);
+    if (moveSel)
+	@call o::MSG_VIS_TEXT_SELECT_RANGE(start, start);
+}
+
+/* SendReply: the reply message of the strings' block (nothing found or
+ * replaced) */
+static void SendReply(optr reply, Message msg)
+{
+    if (reply)
+	@send reply::{MSG_META_DUMMY}(msg)();
+}
+
+/* VisTextReplaceCurrent: the selection replaced (the spell check) */
+@extern method VisTextClass, MSG_REPLACE_CURRENT
+{
+    SearchReplaceStruct *srs = MemLock(replaceInfo);
+    dword start, end;
+
+    (void) pself;
+    TSL_SelectGetSelection(oself, &start, &end);
+    DoReplace(oself, srs, start, end - start);
+    MemFree(replaceInfo);
+}
+
+/* VisTextReplaceAllOccurrences: all after the selection's start, or
+ * from the first object on */
+@extern method VisTextClass, MSG_REPLACE_ALL_OCCURRENCES
+{
+    SearchReplaceStruct *srs = MemLock(replaceInfo);
+    optr reply = srs->replyObject, t = oself;
+    Message msg = srs->replyMsg;
+    dword start, end;
+    word n = 0;
+
+    (void) pself;
+    MemUnlock(replaceInfo);
+    if (replaceFromBeginning) {
+	t = GetSearchSpellObject(oself, GSSOT_FIRST_OBJECT);
+	start = 0;
+    } else
+	TSL_SelectGetSelection(oself, &start, &end);
+    if (t)
+	n = @call t::MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_FROM_OFFSET(0,
+							start, replaceInfo);
+    MemFree(replaceInfo);
+    if (!n)
+	SendReply(reply, msg);
+}
+
+/* VisTextReplaceAllOccurrencesInSelection */
+@extern method VisTextClass, MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION
+{
+    SearchReplaceStruct *srs = MemLock(replaceInfo);
+    optr reply = srs->replyObject;
+    Message msg = srs->replyMsg;
+    VisTextRange r;
+    word n;
+
+    (void) pself;
+    MemUnlock(replaceInfo);
+    TSL_SelectGetSelection(oself, &r.VTR_start, &r.VTR_end);
+    n = @call oself::MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_IN_RANGE(r,
+								replaceInfo);
+    MemFree(replaceInfo);
+    if (!n)
+	SendReply(reply, msg);
+}
+
+/*
+ * FindString: the search string from the position start (between
+ * characters; a backward search starts at the character before it) to
+ * last, the last character a match may start at (TEXT_ADDRESS_PAST_END:
+ * the last character of the text).
+ */
+static Boolean FindString(optr o, SearchReplaceStruct *srs, dword start,
+			  dword last, dword *off, dword *len)
+{
+    if (last == TEXT_ADDRESS_PAST_END) {
+	last = TS_GetTextSize(o);
+	if (!last)
+	    return FALSE;
+	last--;
+    }
+    if (srs->params & SO_BACKWARD_SEARCH) {
+	if (!start)
+	    return FALSE;
+	start--;
+    } else if (start > last)
+	return FALSE;
+    return TS_FindStringInText(o, start, last, srs, off, len);
+}
+
+/*
+ * VisTextReplaceAllOccurrencesInRange: each match in the range replaced
+ * (an editable object; one undo chain, after MAX_UNDOABLE_REPLACES the
+ * rest not undoable); the number of replaces.
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_IN_RANGE
+{
+    Boolean undo = (pself->VTI_features & VTF_ALLOW_UNDO) != 0;
+    SearchReplaceStruct *srs;
+    dword start, end, off, len, ins;
+    word n = 0;
+
+    if (!(pself->VTI_state & VTS_EDITABLE))
+	return 0;
+    if (undo)
+	TU_StartUndoChain(oself, @ReplaceAllString);
+    @call oself::MSG_META_SUSPEND();
+    srs = MemLock(infoHan);
+    ins = srs->replaceSize - 1;
+    start = range.VTR_start;
+    end = range.VTR_end;
+    if (end != TEXT_ADDRESS_PAST_END)
+	end--;
+    while (FindString(oself, srs, start, end, &off, &len)) {
+	DoReplace(oself, srs, off, len);
+	/* the end moves with the text (a replace past it not counted, as
+	 * the asm) */
+	if (end != TEXT_ADDRESS_PAST_END) {
+	    end = end - len + ins;
+	    if ((sdword) end < 0)
+		break;
+	}
+	if (++n == MAX_UNDOABLE_REPLACES && undo)
+	    @call ConstructOptr(GeodeGetProcessHandle(), 0)::
+		MSG_GEN_PROCESS_UNDO_ABORT_CHAIN();
+	/* on after the new text */
+	start = off + ins;
+	if (start > end)
+	    break;
+    }
+    MemUnlock(infoHan);
+    if (undo)
+	TU_EndUndoChain(oself);
+    @call oself::MSG_META_UNSUSPEND();
+    return n;
+}
+
+/*
+ * VisTextReplaceAllFromOffset: the replace all from the offset to the
+ * end of this object, then on in the next ones (one undo chain over
+ * all); the number of replaces.
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_FROM_OFFSET
+{
+    Boolean undo = (pself->VTI_features & VTF_ALLOW_UNDO) != 0;
+    VisTextRange r;
+    optr next;
+    word n;
+
+    if (!(flags & RAFOF_CONTINUING_REPLACE) && undo) {
+	flags |= RAFOF_HAS_UNDO;
+	TU_StartUndoChain(oself, @ReplaceAllString);
+    }
+    /* ALL_OBJECTS_IN_REPLACE_ALL_MUST_HAVE_SAME_VTF_ALLOW_UNDO_VALUE */
+    EC_ERROR_IF(undo != ((flags & RAFOF_HAS_UNDO) != 0), -1);
+    r.VTR_start = offset;
+    r.VTR_end = TEXT_ADDRESS_PAST_END;
+    n = @call oself::MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_IN_RANGE(r,
+								infoHan);
+    next = GetSearchSpellObject(oself, GSSOT_NEXT_OBJECT);
+    if (!next) {
+	if (flags & RAFOF_HAS_UNDO)
+	    TU_EndUndoChain(oself);
+	return n;
+    }
+    n += @call next::MSG_VIS_TEXT_REPLACE_ALL_OCCURRENCES_FROM_OFFSET(
+		flags | RAFOF_CONTINUING_REPLACE, 0, infoHan);
+    return n;
+}
+
+/*
+ * VisTextSearch: the search string from the selection's start (a search
+ * going on: forward from its end); a match selected in its object,
+ * which gets the target; else the reply message.  A spell check going
+ * on is told to stop.
+ */
+@extern method VisTextClass, MSG_SEARCH
+{
+    SearchReplaceStruct *srs = MemLock(searchInfo);
+    SearchFromOffsetReturnStruct ret;
+    dword start, end;
+    optr reply, t;
+    Message msg;
+    byte active = ACTIVE(oself);
+
+    (void) pself;
+    TSL_SelectGetSelection(oself, &start, &end);
+    if (active == (ASST_SEARCH_ACTIVE << ASST_OFFSET)) {
+	VT(oself)->VTI_intFlags &= ~VTIF_ACTIVE_SEARCH_SPELL;
+	/* (backward: from the selection's start) */
+	if (!(srs->params & SO_BACKWARD_SEARCH))
+	    start = end;
+    } else if (active != (ASST_NOTHING_ACTIVE << ASST_OFFSET))
+	SendAbortSearchSpellNotification(oself);
+    reply = srs->replyObject;
+    msg = srs->replyMsg;
+    MemUnlock(searchInfo);
+    memset(&ret, 0, sizeof(ret));
+    @call oself::MSG_VIS_TEXT_SEARCH_FROM_OFFSET(&ret, 0, start, start,
+						 oself, searchInfo);
+    t = ret.SFORS_object;
+    if (!t) {
+	/* (Port32: none sent without an object; the asm sent it anyway) */
+	SendReply(reply, msg);
+	return;
+    }
+    /* (unselected first: the same selection flashes) */
+    @call t::MSG_VIS_TEXT_SELECT_RANGE(ret.SFORS_offset, ret.SFORS_offset);
+    SelectTextAndMakeTarget(t, ret.SFORS_offset, (word) ret.SFORS_len);
+    /* (the object tells the search box of clicks and so on) */
+    @call t::MSG_VIS_TEXT_SET_SEARCH_IN_PROGRESS();
+}
+
+/*
+ * VisTextSearchFromOffset: the search from currentOffset to the end of
+ * the object (backward: its start), then on in the next or previous
+ * objects, wrapping around from the last to the first (backward: the
+ * first to the last) and stopping at startOffset in startObject.  The
+ * object and offset of the match in *retStruct (0:0 if none); if the
+ * owner of the objects declines the wrap (no first or last object), the
+ * start object, its end (backward: start) and no length.  Frees the
+ * strings' block.
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_SEARCH_FROM_OFFSET
+{
+    optr o = oself;
+    MemHandle locked = 0;
+    SearchReplaceStruct *srs;
+    Boolean backward, wrap, found;
+    dword size, last, off = 0, len = 0;
+
+    (void) pself;
+    for (;;) {
+	srs = MemLock(searchReplaceStruct);
+	backward = (srs->params & SO_BACKWARD_SEARCH) != 0;
+	size = TS_GetTextSize(o);
+	if (currentOffset == TEXT_ADDRESS_PAST_END)
+	    currentOffset = size;
+	if (startOffset == TEXT_ADDRESS_PAST_END)
+	    startOffset = size;
+	/* to the end (backward: the start) and on to the next object,
+	 * unless wrapped around to the start object: to the starting
+	 * point (a position: the character before it) */
+	last = backward ? 0 : TEXT_ADDRESS_PAST_END;
+	wrap = TRUE;
+	found = FALSE;
+	if ((flags & SFOF_STOP_AT_STARTING_POINT) && o == startObject) {
+	    dword s = startOffset;
+
+	    wrap = FALSE;
+	    if (backward || s) {
+		if (!backward)
+		    s--;
+		EC_ERROR_IF(s > size, -1);
+		if (s != size)
+		    found = FindString(o, srs, currentOffset, s, &off, &len);
+	    }
+	} else
+	    found = FindString(o, srs, currentOffset, last, &off, &len);
+	if (found) {
+	    MemFree(searchReplaceStruct);
+	    retStruct->SFORS_object = o;
+	    retStruct->SFORS_offset = off;
+	    retStruct->SFORS_len = len;
+	    break;
+	}
+	if (!wrap) {
+	    /* not in any object */
+	    MemFree(searchReplaceStruct);
+	    retStruct->SFORS_object = NullOptr;
+	    retStruct->SFORS_offset = off;
+	    retStruct->SFORS_len = len;
+	    break;
+	}
+	/* the next (previous) object, at the end of the chain the first
+	 * (last) one */
+	{
+	    optr next = GetSearchSpellObject(o, backward ? GSSOT_PREV_OBJECT :
+					     GSSOT_NEXT_OBJECT);
+
+	    if (!next) {
+		GetSearchSpellObjectOption opt =
+		    backward ? GSSOT_LAST_OBJECT : GSSOT_FIRST_OBJECT;
+
+		next = GetSearchSpellObject(o, opt);
+		if (!next) {
+		    /* the owner declines the wrap: a match in the start
+		     * object, so that no "not found" comes up */
+		    MemFree(searchReplaceStruct);
+		    retStruct->SFORS_object = startObject;
+		    retStruct->SFORS_offset =
+			opt == GSSOT_FIRST_OBJECT ? TEXT_ADDRESS_PAST_END : 0;
+		    retStruct->SFORS_len = 0;
+		    break;
+		}
+	    }
+	    currentOffset = backward ? TEXT_ADDRESS_PAST_END : 0;
+	    flags |= SFOF_STOP_AT_STARTING_POINT;
+	    MemUnlock(searchReplaceStruct);
+	    /* (on in that object here, as the asm: no recursion) */
+	    if (locked)
+		MemUnlock(locked);
+	    locked = 0;
+	    o = next;
+	    if (OptrToHandle(o) != OptrToHandle(oself)) {
+		locked = OptrToHandle(o);
+		(void) ObjLockObjBlock(locked);
+	    }
+	}
+    }
+    if (locked)
+	MemUnlock(locked);
+}
