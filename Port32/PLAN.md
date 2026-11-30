@@ -241,6 +241,28 @@ Ordered by dependency, each with host-side tests under `linux`:
   drawn (TM_DRAW_CONTROL_CHARS: the video driver's signs, the line's
   end and a field's tab; ABI.md section 13al): ctest `library.text`
   step 54.
+- **Spell library** (decided with the user 2026-11-30: the engine is
+  Hunspell through GAPI). Upstream the library is hollow: its calls
+  into the licensed engine are commented out. Those calls are ICGEOSpl,
+  ICGEOSplInit(ICBuff), ICGEOSplExit(ICBuff), ICGEOGetAlternate,
+  IPGEOUsr, IPGEOAddUser, IPGEODeleteUser, IPGEOBuildUserList,
+  UpdateUserDictionary, ICGEOIgnoreString, ICResetIgnoreUserDict, the
+  IHhyp hyphenation and H-M's thesaurus `et`.
+  - The asm around those calls gets ported one C file per asm file.
+  - The engine functions get a C file of their own (no asm original)
+    on `gapi_spell` (GAPI-Concept.md). It fills the ICBuff fields
+    (`Include/Internal/icbuff.def`) as the engine did.
+  - Order (dependencies first):
+    1. `gapi_spell` (done: check, suggest, words for the session;
+       ctest `gapi.spell`);
+    2. the library's core: IC* and the spell thread (`ICS/`);
+    3. the text object's spell check (`tssMethodSpell.asm`);
+    4. the controllers (`UI/`: SpellControl, SuggestList, the user
+       dictionary's editor);
+    5. hyphenation (`IH/`, libhyphen through GAPI);
+    6. the thesaurus (`ET/`, ThesControl; MyThes through GAPI).
+  - dos32 needs Hunspell built with DJGPP. The i386 build needs a
+    32-bit Hunspell.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the
