@@ -150,6 +150,46 @@ ghal_status gapi_print_job_write(gapi_print_job *job, const void *data,
 ghal_status gapi_print_job_close(gapi_print_job *job, uint32_t *jobId);
 void        gapi_print_job_cancel(gapi_print_job *job);
 
+/* ---------------------------------------------------------------------
+ * gapi_spell -- the host's spelling dictionaries
+ *
+ * The spell library's engine: Hunspell with the host's dictionaries (a
+ * <lang>.aff and <lang>.dic pair, as LibreOffice and Firefox use them).
+ * Words and lists are UTF-8; the spell library converts from the GEOS
+ * character set.  Dictionaries in UTF-8, ISO8859-1 and ISO8859-15 are
+ * taken.  GHAL_ERR_UNSUPPORTED without Hunspell in the build.
+ * ------------------------------------------------------------------- */
+
+/* Where the dictionaries are: directories separated by ':' (';' on
+ * dos32), NULL for the host's default (linux: $DICPATH, then
+ * /usr/share/hunspell and /usr/share/myspell(/dicts)). */
+ghal_status gapi_spell_set_path(const char *dirs);
+
+/* The languages there are dictionaries for ("de_DE", "en_US", ...),
+ * each ended by a NUL, the list by another; *count how many there are
+ * (may be more than fit).  GHAL_ERR_NOSPACE if they did not all fit. */
+ghal_status gapi_spell_list(char *langs, size_t size, int *count);
+
+typedef struct gapi_speller gapi_speller;
+
+/* The dictionary of a language: GHAL_ERR_NOTFOUND if there is none,
+ * GHAL_ERR_FORMAT if its encoding is not taken. */
+ghal_status gapi_spell_open(const char *lang, gapi_speller **sp);
+void        gapi_spell_close(gapi_speller *sp);
+
+/* *correct: the word is spelled right. */
+ghal_status gapi_spell_check(gapi_speller *sp, const char *word,
+                             int *correct);
+/* The suggestions for a word, best first, each ended by a NUL, the list
+ * by another; *count how many fit. */
+ghal_status gapi_spell_suggest(gapi_speller *sp, const char *word,
+                               char *list, size_t size, int *count);
+/* A word taken as right, or no longer, until the speller is closed
+ * (GEOS keeps the user's dictionary itself and adds its words after
+ * opening). */
+ghal_status gapi_spell_add(gapi_speller *sp, const char *word);
+ghal_status gapi_spell_remove(gapi_speller *sp, const char *word);
+
 #ifdef __cplusplus
 }
 #endif

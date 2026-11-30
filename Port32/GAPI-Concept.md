@@ -59,6 +59,7 @@ The GHAL does not cover this:
 | `gapi_storage` | drives and media, mount, eject, format | kernel `Disk`, `Format`, `Diskcopy` | udisks2 | Disk API, the file manager |
 | `gapi_display` | resolution and modes, several screens | VESA modes | X11/RandR, the window size | Preferences Video |
 | `gapi_audio` | volume, output device | SoundBlaster mixer | PulseAudio/PipeWire, ALSA | Preferences Sound |
+| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session; later hyphenation and the thesaurus | Hunspell built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
 
 The order follows what the Preferences need first and what can be tested:
 
@@ -75,7 +76,8 @@ The order follows what the Preferences need first and what can be tested:
 - `CInclude/gapi.h`: the interface, prefix `gapi_`.
 - `Gapi/CMakeLists.txt`: the static library `gapi`, which links `ghal`. The kernel links both.
 - One backend per host: `Gapi/Dos32/gapi_dos32.c` and `Gapi/Linux/gapi_linux.c`. The Linux backend is not POSIX: it uses Linux services (D-Bus, systemd, CUPS). Later `Gapi/Win32` and `Gapi/GonWare`.
-- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`).
+- Code that is the same on every host goes to `Gapi/Common/` (`gapi_spell.c`).
+- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`), `test_gapi_spell.c` (ctest `gapi.spell`).
 
 ## 5. Decisions (2026-11-12)
 
@@ -138,3 +140,41 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
 - ctest `gapi.dbus`: marshalling of every type, containers, skipping, type errors and overflow; on the system bus `Hello`, `GetId`, `ListNames`, `NameHasOwner`, `Peer.Ping` (the bus policy may deny it), errors for unknown services and methods, and timedate1's `Timezone`; one debug line to the journal.
 - It runs on all Linux builds, the cross builds through qemu-user against the host's bus.
 
+**Spelling** (`gapi_spell_*`, `Gapi/Common/gapi_spell.c`):
+- The spell library has no engine upstream: its calls into the
+  licensed engine are commented out in the asm. The engine is now
+  Hunspell (decided with the user, 2026-11-30), through its C interface.
+  The code is the same on every host. Only where the dictionaries are
+  differs: on Linux `$DICPATH`, then `/usr/share/hunspell` and
+  `/usr/share/myspell(/dicts)`; `gapi_spell_set_path` sets it (`;` on
+  dos32).
+- A dictionary is `<lang>.aff` with `<lang>.dic`. `gapi_spell_list`
+  lists the languages, and the first directory that has one wins.
+- Words are UTF-8. The backend converts them for dictionaries in UTF-8,
+  ISO8859-1 and ISO8859-15. Other encodings give `GHAL_ERR_FORMAT` on
+  opening. A word with a character the dictionary's encoding lacks is
+  not in it. The spell library will convert from the GEOS character
+  set (through the kernel's Latin-1 code page).
+- `gapi_spell_add` and `gapi_spell_remove` last until the speller is
+  closed. GEOS keeps the user's dictionary itself and adds its words
+  after opening.
+- Build: CMake option `GEOS_HUNSPELL` (on). It is used only if a
+  program for the target links with the host's library. That is true
+  today for amd64. The i386 build (`-m32`) would need a 32-bit Hunspell
+  (Gentoo: `abi_x86_32`), and the arm builds one for their target.
+  Without it, every call is `GHAL_ERR_UNSUPPORTED`.
+- dos32: Hunspell is portable C++ without required dependencies, and
+  DJGPP's g++ 16 with libstdc++ is there. It still has to be built with
+  DJGPP: the source is not on the machine and must be downloaded. The
+  dictionaries' names (`de_DE.aff`) are 8.3 names.
+- ctest `gapi.spell` uses its own dictionaries
+  (`Port32/Tests/Gapi/spell`: `gx_UT` in UTF-8, `gx_LA` the same in
+  ISO8859-1). It checks:
+  - the list and a list that does not fit;
+  - a missing language and a bad name;
+  - words with and without the suffix, umlauts and ß, and a character
+    outside Latin-1;
+  - a suggestion;
+  - a word added and removed.
+
+  Without Hunspell it checks that every call is `GHAL_ERR_UNSUPPORTED`.
