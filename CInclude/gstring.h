@@ -242,6 +242,8 @@ pragma Alias(GrParseGString, "GRPARSEGSTRING");
 	GR_DRAW_BITMAP_OPTR,GOC_SW(x_w),GOC_SW(y_w),GOC_SOPTR(chunk)
 #define GSFillBitmapOptr(x_w,y_w,chunk)					\
 	GR_FILL_BITMAP_OPTR,GOC_SW(x_w),GOC_SW(y_w),GOC_SOPTR(chunk)
+#define GSDrawTextOptr(x_w,y_w,chunk)					\
+	GR_DRAW_TEXT_OPTR,GOC_SW(x_w),GOC_SW(y_w),GOC_SOPTR(chunk)
 #endif
 
 /*

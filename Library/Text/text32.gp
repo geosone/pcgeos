@@ -53,6 +53,9 @@ resource AppTCGAMonikerResource lmem read-only shared
 resource ControlStrings lmem read-only shared
 resource TextRulerControlUI ui-object read-only shared
 resource TextHelpControlUI ui-object read-only shared
+resource SearchReplaceControlUI ui-object read-only shared
+resource SearchReplaceControlToolboxUI ui-object read-only shared
+resource SearchReplaceStrings lmem read-only shared
 resource RulerBitmapUI lmem read-only shared
 
 export VisTextClass
@@ -87,3 +90,5 @@ export BorderColorControlClass
 export TextHelpControlClass
 export TextSearchInString
 export TextSearchInHugeArray
+export SearchReplaceControlClass
+export NoGraphicsTextClass

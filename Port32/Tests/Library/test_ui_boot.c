@@ -125,6 +125,7 @@ typedef struct {
     word		UBS_color;
     word		UBS_colorOuts;
     word		UBS_thc;
+    word		UBS_src;
 } UBState;
 
 static int fails;
@@ -733,6 +734,19 @@ int main(int argc, char **argv)
 	step(380);
 	printf("text help controller: %u\n", st->UBS_thc);
 	CHECK(st->UBS_thc == 255);
+	/* the search and replace controller: find, replace all, a
+	 * wildcard */
+	step(381);
+	TimerSleep(30);
+	step(382);
+	TimerSleep(30);
+	step(383);
+	TimerSleep(30);
+	step(384);
+	TimerSleep(30);
+	step(385);
+	printf("search and replace controller: %u\n", st->UBS_src);
+	CHECK(st->UBS_src == 127);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

@@ -1,0 +1,881 @@
+/*
+ * uiSearchReplace.goc -- after uiSearchReplace.asm: SearchReplaceControlClass,
+ * the search and replace controller.
+ *
+ * The search and the replace string come from two text fields of its UI.
+ * Its triggers send MSG_SEARCH, MSG_REPLACE_CURRENT and the replace-all
+ * messages to the output (the target).  Each message carries a block:
+ * a SearchReplaceStruct followed by the two strings.  The special
+ * characters (wildcards, graphic, CR, page break, tab) are graphics in
+ * the fields: gstrings in chunks of the UI block, whose chunk handle is
+ * the graphic's VTG_vmChain.  They are mapped to their characters when
+ * the strings are read.  The target's search and replace abilities
+ * (GWNT_SEARCH_REPLACE_ENABLE_CHANGE) and, if the app asks for it, its
+ * selection enable the triggers.  If nothing is found, the target replies
+ * with a "not found" message and the controller tells the user.
+ *
+ * The GPC_SEARCH layout is not built (local.mk leaves it off), so it is
+ * not here either.
+ */
+@include "textInt.goh"
+@include "uiManagerUI.goh"
+@include "textUI.goh"
+@include <Objects/gEditCC.goh>
+@include <initfile.h>
+
+#undef LocalIsLower
+#undef LocalIsUpper
+extern Boolean LocalIsLower(wchar ch);
+extern Boolean LocalIsUpper(wchar ch);
+
+@classdecl SearchReplaceControlClass;
+
+/* the layout the run arrays of uiSearchReplace.ui are written in
+ * (GOC_TextRunArrayHeader, uiManagerUI.goh) */
+_Static_assert(sizeof(TextRunArrayHeader) == 12, "TextRunArrayHeader");
+_Static_assert(sizeof(TextRunArrayElement) == 6 &&
+	       offsetof(TextRunArrayElement, TRAE_token) == 4,
+	       "TextRunArrayElement");
+
+/* the strings of the dialogs (the asm's TextStrings) */
+@start SearchReplaceStrings, data;
+@chunk char GlobalDeleteQueryString[] = "This will delete all occurrences "
+    "of the search string in the document.\r\rDo you wish to continue?";
+@chunk char SearchStringNotFoundString[] = "The search string was not "
+    "found anywhere in the document.";
+@chunk char ReplaceAllInSelectionStringNotFoundString[] = "The search "
+    "string was not found in the selected text.";
+@end SearchReplaceStrings;
+
+#define SR_SEARCH_FEATURES	(SRCF_FIND_NEXT | SRCF_FIND_PREV | \
+				 SRCF_REPLACE_CURRENT | SRCF_REPLACE_ALL | \
+				 SRCF_REPLACE_ALL_IN_SELECTION)
+#define SR_REPLACE_FEATURES	(SRCF_REPLACE_CURRENT | SRCF_REPLACE_ALL | \
+				 SRCF_REPLACE_ALL_IN_SELECTION)
+
+static const GCNListType srcLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SEARCH_REPLACE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE }
+};
+
+static const NotificationType srcNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SEARCH_REPLACE_ENABLE_CHANGE }
+};
+
+static GenControlChildInfo srcChildren[4];
+static GenControlFeaturesInfo srcFeatures[12];		/* bit 0 first */
+static GenControlChildInfo srcTools[1];
+static GenControlFeaturesInfo srcToolFeatures[1];
+
+/* the gstrings of the special characters, in the order of SpecialChar
+ * (its values are word offsets), and their characters */
+static ChunkHandle specialCharChunks[6];
+static const char specialChars[6] = {
+    WC_MATCH_MULTIPLE_CHARS, WC_MATCH_SINGLE_CHAR, C_GRAPHIC, C_CR,
+    C_CTRL_L /* C_PAGE_BREAK */, C_TAB
+};
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    TC_SetChild(&srcChildren[0], @SearchReplyBar,
+		SR_SEARCH_FEATURES | SRCF_CLOSE | SRCF_FIND_FROM_TOP, 0);
+    TC_SetChild(&srcChildren[1], @SearchText,
+		SR_SEARCH_FEATURES | SRCF_FIND_FROM_TOP, 0);
+    TC_SetChild(&srcChildren[2], @ReplaceText, SR_REPLACE_FEATURES, 0);
+    TC_SetChild(&srcChildren[3], @SearchReplaceMisc,
+		SRCF_SPECIAL_CHARS | SRCF_WILDCARDS | SRCF_IGNORE_CASE |
+		SRCF_PARTIAL_WORDS, 0);
+    /* (the asm's table, in the order of the record's bits: bit 0 first) */
+    TC_SetFeature(&srcFeatures[0], @MiscChars, @MiscCharsName);
+    TC_SetFeature(&srcFeatures[1], @WildcardChars, @WildcardName);
+    TC_SetFeature(&srcFeatures[2], @CaseSensitiveOption, @IgnoreCaseName);
+    TC_SetFeature(&srcFeatures[3], @PartialWordOption, @PartialWordName);
+    TC_SetFeature(&srcFeatures[4], @ReplaceAllTrigger, @ReplaceAllName);
+    TC_SetFeature(&srcFeatures[5], @ReplaceAllInSelectionTrigger,
+		  @ReplaceAllInSelectionName);
+    TC_SetFeature(&srcFeatures[6], @ReplaceTrigger, @ReplaceCurrentName);
+    TC_SetFeature(&srcFeatures[7], @FindPrevTrigger, @FindPrevName);
+    TC_SetFeature(&srcFeatures[8], @FindNextTrigger, @FindNextName);
+    TC_SetFeature(&srcFeatures[9], @CloseTrigger, @CloseName);
+    TC_SetFeature(&srcFeatures[10], @FindFromTopTrigger, @FindFromTopName);
+    TC_SetFeature(&srcFeatures[11], @SearchNoteOptions,
+		  @SearchNoteOptionsName);
+    TC_SetChild(&srcTools[0], @SearchReplaceToolTrigger,
+		SRCTF_SEARCH_REPLACE, GCCF_IS_DIRECTLY_A_FEATURE);
+    TC_SetFeature(&srcToolFeatures[0], @SearchReplaceToolTrigger,
+		  @SRCName);
+    specialCharChunks[0] = OptrToChunk(@WildcardGString);
+    specialCharChunks[1] = OptrToChunk(@WildcharGString);
+    specialCharChunks[2] = OptrToChunk(@GraphicGString);
+    specialCharChunks[3] = OptrToChunk(@CRGString);
+    specialCharChunks[4] = OptrToChunk(@PageBreakGString);
+    specialCharChunks[5] = OptrToChunk(@TabGString);
+}
+
+@method SearchReplaceControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_DO_NOT_DESTROY_CHILDREN_WHEN_CLOSED;
+    info->GCBI_initFileKey = "searchreplace";
+    info->GCBI_gcnList = srcLists;
+    info->GCBI_gcnCount = ARRAY_LEN(srcLists, GCNListType);
+    info->GCBI_notificationList = srcNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(srcNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @SRCName;
+    info->GCBI_dupBlock = OptrToHandle(@SearchText);
+    info->GCBI_childList = srcChildren;
+    info->GCBI_childCount = ARRAY_LEN(srcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = srcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(srcFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = SRC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@SearchReplaceToolTrigger);
+    info->GCBI_toolList = srcTools;
+    info->GCBI_toolCount = ARRAY_LEN(srcTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = srcToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(srcToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = SRC_DEFAULT_TOOLBOX_FEATURES;
+    info->GCBI_helpContext = "dbFindRepl";
+}
+
+/* ---------------------------------------------------------------------
+ * Utilities
+ * ------------------------------------------------------------------- */
+
+static SearchReplaceControlInstance *SRC(optr o)
+{
+    return (SearchReplaceControlInstance *) ObjDerefGen(o);
+}
+
+/* SR_GetFeaturesAndChildBlock */
+static MemHandle ChildBlock(optr o, WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarDerefData(o,
+						TEMP_GEN_CONTROL_INSTANCE);
+
+    if (features)
+	*features = t->TGCI_features;
+    return t->TGCI_childBlock;
+}
+
+/* an object of the UI block */
+static optr Child(MemHandle block, optr res)
+{
+    return ConstructOptr(block, OptrToChunk(res));
+}
+
+/* UpdateIfFeatureExists: enabled or not, if it is there */
+static void SetEnabled(MemHandle block, optr res, Boolean exists,
+		       Boolean enabled)
+{
+    optr o;
+
+    if (!exists)
+	return;
+    o = Child(block, res);
+    if (enabled)
+	@send o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* SendMessageToItemsInList: enabled or not, the objects of a list */
+static void SetListEnabled(MemHandle block, const optr *list, word count,
+			   Boolean enabled)
+{
+    word i;
+
+    for (i = 0; i < count; i++)
+	SetEnabled(block, list[i], TRUE, enabled);
+}
+
+/* AddOrRemoveToGCNList: on or off a list of the app, if the app gave a
+ * selection type */
+static void AddOrRemoveToGCNList(optr o, Boolean add, word listType)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (!ObjVarFindData(o, ATTR_SEARCH_CONTROL_SELECTION_TYPE) || !app)
+	return;
+    if (add)
+	(void) @call app::MSG_META_GCN_LIST_ADD(o, listType,
+						MANUFACTURER_ID_GEOWORKS);
+    else
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(o, listType,
+						   MANUFACTURER_ID_GEOWORKS);
+}
+
+/* SearchPutupBox: a standard dialog with a string of SearchReplaceStrings,
+ * its response to the controller (or nowhere) */
+static void PutupBox(optr o, optr string, CustomDialogBoxFlags flags,
+		     Message response)
+{
+    optr app = GeodeGetAppObject(0);
+    char *s;
+
+    if (!app)
+	return;
+    MemLock(OptrToHandle(string));
+    s = LMemDeref(string);
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(response,
+						      response ? o : 0,
+						      NULL, NULL, NULL,
+						      NULL, s, flags);
+    MemUnlock(OptrToHandle(string));
+}
+
+/* GetSearchReplaceOptions: the options of the boolean group, else the
+ * app's default ones */
+static byte GetSearchReplaceOptions(optr o)
+{
+    byte opts = SO_IGNORE_CASE;
+    byte *p = ObjVarFindData(o, ATTR_SEARCH_CONTROL_DEFAULT_SEARCH_OPTIONS);
+    WordFlags features;
+    MemHandle block = ChildBlock(o, &features);
+
+    if (p)
+	opts = *p & (SO_IGNORE_CASE | SO_PARTIAL_WORD);
+    if (features & (SRCF_IGNORE_CASE | SRCF_PARTIAL_WORDS)) {
+	optr g = Child(block, @SearchReplaceOptions);
+
+	opts = (byte) @call g::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    }
+    return opts;
+}
+
+/* SendMessageToReplaceTrigger (only the two messages it is sent) */
+static void SetReplaceTriggerEnabled(optr o, Boolean enabled)
+{
+    WordFlags features;
+    MemHandle block = ChildBlock(o, &features);
+
+    SetEnabled(block, @ReplaceTrigger, features & SRCF_REPLACE_CURRENT,
+	       enabled);
+}
+
+/* UpdateSearchReplaceTriggers: enabled if there is a search string and
+ * the target can search (replace); replace in selection also needs a
+ * selection */
+static void UpdateSearchReplaceTriggers(optr o)
+{
+    WordFlags f;
+    MemHandle block = ChildBlock(o, &f);
+    optr text = Child(block, @SearchText);
+    dword size = @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    SearchReplaceControlInstance *pself = SRC(o);
+    Boolean search = size && (pself->SRCI_enableFlags & SREF_SEARCH);
+    Boolean replace = size && (pself->SRCI_enableFlags & SREF_REPLACE);
+    Boolean sel = pself->SRCI_haveSelection != 0;
+
+    SetEnabled(block, @FindNextTrigger, f & SRCF_FIND_NEXT, search);
+    SetEnabled(block, @FindPrevTrigger, f & SRCF_FIND_PREV, search);
+    SetEnabled(block, @FindFromTopTrigger, f & SRCF_FIND_FROM_TOP, search);
+    SetEnabled(block, @ReplaceAllTrigger, f & SRCF_REPLACE_ALL, replace);
+    SetEnabled(block, @ReplaceAllInSelectionTrigger,
+	       f & SRCF_REPLACE_ALL_IN_SELECTION, replace && sel);
+}
+
+/* UpdateSpecialCharsByFocusInfo: in the search field all special
+ * characters, in the replace field neither wildcards nor graphics */
+static void UpdateSpecialCharsByFocusInfo(optr o)
+{
+    static const optr allChars[] = { @WildcardChars, @GraphicSpecialChar,
+				     @PageBreakSpecialChar, @CRSpecialChar,
+				     @TabSpecialChar };
+    static const optr justGraphics[] = { @GraphicSpecialChar };
+    WordFlags f;
+    MemHandle block = ChildBlock(o, &f);
+    byte focus = SRC(o)->SRCI_focusInfo;
+
+    if (!(f & (SRCF_SPECIAL_CHARS | SRCF_WILDCARDS)))
+	return;
+    if (focus == SRFI_SEARCH_TEXT) {
+	if (!(f & SRCF_WILDCARDS))		/* all but the wildcards */
+	    SetListEnabled(block, allChars + 1, 4, TRUE);
+	else if (f & SRCF_SPECIAL_CHARS)	/* all */
+	    SetListEnabled(block, allChars, 5, TRUE);
+	else					/* just the wildcards */
+	    SetListEnabled(block, allChars, 1, TRUE);
+	return;
+    }
+    EC_ERROR_IF(focus != SRFI_REPLACE_TEXT, -1);
+    if (!(f & SRCF_SPECIAL_CHARS))
+	SetListEnabled(block, allChars, 1, FALSE);
+    else if (f & SRCF_WILDCARDS)
+	SetListEnabled(block, allChars, 2, FALSE);
+    else
+	SetListEnabled(block, justGraphics, 1, FALSE);
+    if (f & SRCF_SPECIAL_CHARS)			/* the other characters */
+	SetListEnabled(block, allChars + 2, 3, TRUE);
+}
+
+/* ---------------------------------------------------------------------
+ * The strings' block
+ * ------------------------------------------------------------------- */
+
+typedef enum {
+    SCI_ALL_LOWER,	/* (or no letters) */
+    SCI_INITIAL_CAP,	/* only the first character a capital */
+    SCI_ALL_CAP,	/* more than one capital and no lower case */
+    SCI_MIXED_CASE	/* a non-initial capital and a lower case character */
+} StringCaseInfo;
+
+/* GetStringCaseInfo */
+static StringCaseInfo GetStringCaseInfo(const char *s)
+{
+    word caps = 0;
+    StringCaseInfo info = SCI_ALL_LOWER;
+    byte c = (byte) *s++;
+
+    if (!c)
+	return info;
+    if (!LocalIsLower(c)) {
+	if (LocalIsUpper(c))
+	    info = SCI_INITIAL_CAP;
+	for (;;) {
+	    c = (byte) *s++;
+	    if (!c)
+		return caps ? SCI_ALL_CAP : info;
+	    if (LocalIsLower(c))
+		break;
+	    if (LocalIsUpper(c))
+		caps++;
+	}
+	if (caps)
+	    return SCI_MIXED_CASE;
+    }
+    while ((c = (byte) *s++) != 0)
+	if (LocalIsUpper(c))
+	    return SCI_MIXED_CASE;
+    return info;
+}
+
+/* CreateSearchReplaceStruct: the block, the document's case kept if
+ * the replace string's case is the search string's (and not mixed) */
+static MemHandle CreateSearchReplaceStruct(optr o, byte opts,
+					   const char *search,
+					   word searchLength,
+					   const char *replace,
+					   word replaceLength, Message reply)
+{
+    MemHandle h = MemAlloc(sizeof(SearchReplaceStruct) + searchLength +
+			   replaceLength, HF_DYNAMIC | HF_SHARABLE,
+			   HAF_LOCK | HAF_NO_ERR);
+    SearchReplaceStruct *srs = MemDeref(h);
+    StringCaseInfo r = GetStringCaseInfo(replace);
+    StringCaseInfo s = GetStringCaseInfo(search);
+
+    srs->replyObject = o;
+    srs->replyMsg = reply;
+    if (s != SCI_MIXED_CASE && s == r)
+	opts |= SO_PRESERVE_CASE_OF_DOCUMENT_STRING;
+    srs->params = opts;
+    srs->searchSize = searchLength;
+    srs->replaceSize = replaceLength;
+    memcpy(srs + 1, search, searchLength);
+    memcpy((char *) (srs + 1) + searchLength, replace, replaceLength);
+    MemUnlock(h);
+    return h;
+}
+
+/* ConvertGraphicToSpecialChar: the character of the graphic at the
+ * position (its gstring chunk) */
+static char ConvertGraphicToSpecialChar(optr text, word pos)
+{
+    VisTextGraphic g;
+    word i;
+
+    @call text::MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION(&g, pos);
+    for (i = 0; i < 6; i++)
+	if ((ChunkHandle) g.VTG_vmChain == specialCharChunks[i])
+	    return specialChars[i];
+    EC_ERROR(-1);
+    return C_GRAPHIC;
+}
+
+/* GetTextStringWithSpecialChars: the text of the field, its graphics
+ * as their characters; the length with the null */
+static word GetTextStringWithSpecialChars(optr text, char *buf)
+{
+    word len = @call text::MSG_VIS_TEXT_GET_ALL_PTR(buf), i;
+
+    for (i = 0; i < len; i++)
+	if (buf[i] == C_GRAPHIC)
+	    buf[i] = ConvertGraphicToSpecialChar(text, i);
+    buf[len] = 0;
+    return len + 1;
+}
+
+/* SearchReplaceControlPassToOutput: the strings' block to the output
+ * with the message the trigger stands for */
+static void PassToOutput(optr o, Message msg)
+{
+    char search[SEARCH_REPLACE_MAX_WORD_LENGTH];
+    char replace[SEARCH_REPLACE_MAX_WORD_LENGTH];
+    word searchLength, replaceLength = 1;
+    WordFlags features;
+    MemHandle block = ChildBlock(o, &features), h;
+    byte opts;
+    Message out, reply;
+
+    replace[0] = 0;
+    if (msg != MSG_SRC_FIND_NEXT && msg != MSG_SRC_FIND_PREV &&
+	msg != MSG_SRC_FIND_FROM_TOP)
+	replaceLength = GetTextStringWithSpecialChars(Child(block,
+							    @ReplaceText),
+						      replace);
+    searchLength = GetTextStringWithSpecialChars(Child(block, @SearchText),
+						 search);
+    EC_ERROR_IF(searchLength == 1, -1);
+    if (replaceLength == 1 && msg == MSG_REPLACE_ALL_OCCURRENCES) {
+	/* replacing all with nothing: ask, unless the .ini says not to */
+	Boolean query;
+
+	if (InitFileReadBoolean("text", "QueryGlobalDelete", &query) ||
+	    query) {
+	    PutupBox(o, @GlobalDeleteQueryString,
+		     (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		     (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET),
+		     MSG_SRC_REPLACE_ALL_OCCURRENCES_QUERY_RESPONSE);
+	    return;
+	}
+    }
+    opts = GetSearchReplaceOptions(o);
+    if (msg == MSG_SRC_FIND_FROM_TOP)
+	opts |= SO_START_FROM_TOP;
+    if (msg == MSG_SRC_FIND_PREV)
+	opts |= SO_BACKWARD_SEARCH;
+    opts |= SO_IGNORE_SOFT_HYPHENS;
+    switch (msg) {
+    case MSG_SRC_REPLACE_ALL_OCCURRENCES_NO_QUERY:
+	out = MSG_REPLACE_ALL_OCCURRENCES;
+	break;
+    case MSG_SRC_FIND_FROM_TOP:
+    case MSG_SRC_FIND_NEXT:
+    case MSG_SRC_FIND_PREV:
+	out = MSG_SEARCH;
+	break;
+    default:
+	out = msg;
+    }
+    if (out == MSG_REPLACE_ALL_OCCURRENCES)
+	reply = MSG_SRC_SEARCH_STRING_NOT_FOUND_FOR_REPLACE_ALL;
+    else if (out == MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION)
+	reply = MSG_SRC_SEARCH_STRING_NOT_FOUND_FOR_REPLACE_ALL_IN_SELECTION;
+    else
+	reply = MSG_SRC_SEARCH_STRING_NOT_FOUND_FOR_SEARCH;
+    h = CreateSearchReplaceStruct(o, opts, search, searchLength, replace,
+				  replaceLength, reply);
+    /* the replace trigger set before the output can answer (and set it
+     * itself): enabled after a search if the target can replace */
+    SetReplaceTriggerEnabled(o, out == MSG_SEARCH &&
+			     (SRC(o)->SRCI_enableFlags & SREF_REPLACE));
+    switch (out) {
+    case MSG_SEARCH:
+	GenControlOutputActionEvent(o, @record VisTextClass::MSG_SEARCH(h));
+	break;
+    case MSG_REPLACE_CURRENT:
+	GenControlOutputActionEvent(o,
+		@record VisTextClass::MSG_REPLACE_CURRENT(h));
+	break;
+    case MSG_REPLACE_ALL_OCCURRENCES:
+	GenControlOutputActionEvent(o,
+		@record VisTextClass::MSG_REPLACE_ALL_OCCURRENCES(h, TRUE));
+	break;
+    default:
+	GenControlOutputActionEvent(o,
+		@record VisTextClass::MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION(h));
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Methods
+ * ------------------------------------------------------------------- */
+
+@method SearchReplaceControlClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    (void) pself;
+    /* on the enable list only if it follows the targeted text */
+    if (ObjVarFindData(oself,
+	    ATTR_SEARCH_CONTROL_INTERACT_ONLY_WITH_TARGETED_TEXT_OBJECTS))
+	@callsuper();
+    AddOrRemoveToGCNList(oself, TRUE,
+			 GAGCNLT_APP_TARGET_NOTIFY_SEARCH_SPELL_CHANGE);
+    AddOrRemoveToGCNList(oself, TRUE,
+			 GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE);
+}
+
+@method SearchReplaceControlClass, MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    (void) pself;
+    if (ObjVarFindData(oself,
+	    ATTR_SEARCH_CONTROL_INTERACT_ONLY_WITH_TARGETED_TEXT_OBJECTS))
+	@callsuper();
+    AddOrRemoveToGCNList(oself, FALSE,
+			 GAGCNLT_APP_TARGET_NOTIFY_SEARCH_SPELL_CHANGE);
+    AddOrRemoveToGCNList(oself, FALSE,
+			 GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE);
+}
+
+/* a selection of the type the app operates on: replace in selection
+ * enabled or not */
+@method SearchReplaceControlClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (notificationType == GWNT_SELECT_STATE_CHANGE &&
+	manufID == MANUFACTURER_ID_GEOWORKS) {
+	byte have = 0;
+
+	if (data) {
+	    NotifySelectStateChange *n = MemLock(data);
+	    SelectionDataType *t = ObjVarFindData(oself,
+					ATTR_SEARCH_CONTROL_SELECTION_TYPE);
+	    SelectionDataType type = t ? *t : SDT_TEXT;
+
+	    if (type == n->NSSC_selectionType)
+		have = n->NSSC_clipboardableSelection;
+	    MemUnlock(data);
+	}
+	pself = SRC(oself);
+	if (have != pself->SRCI_haveSelection) {
+	    pself->SRCI_haveSelection = have;
+	    UpdateSearchReplaceTriggers(oself);
+	}
+    }
+    @callsuper();
+}
+
+@method SearchReplaceControlClass, MSG_META_RESOLVE_VARIANT_SUPERCLASS
+{
+    SpecWinSizePair *p = ObjVarAddData(oself,
+				       HINT_SIZE_WINDOW_AS_RATIO_OF_FIELD,
+				       sizeof(SpecWinSizePair));
+
+    (void) pself;
+    p->SWSP_x = SWSS_RATIO | PCT_55;
+    p->SWSP_y = 0;
+    return @callsuper();
+}
+
+/* the fields' text selected (the triggers by the search string) */
+@method SearchReplaceControlClass, MSG_GEN_CONTROL_NOTIFY_INTERACTABLE
+{
+    WordFlags f;
+    MemHandle block;
+    optr text;
+    dword size;
+
+    @callsuper();
+    block = ChildBlock(oself, &f);
+    if (!(f & (SRCF_FIND_NEXT | SRCF_FIND_PREV | SRCF_REPLACE_CURRENT |
+	       SRCF_REPLACE_ALL)))
+	return;
+    text = Child(block, @SearchText);
+    @send text::MSG_VIS_TEXT_SELECT_ALL();
+    size = @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    @call oself::MSG_META_TEXT_EMPTY_STATUS_CHANGED(text, size != 0);
+    if (f & (SRCF_REPLACE_CURRENT | SRCF_REPLACE_ALL)) {
+	text = Child(block, @ReplaceText);
+	@send text::MSG_VIS_TEXT_SELECT_ALL();
+    }
+    (void) pself;
+}
+
+@method SearchReplaceControlClass,
+	MSG_SRC_REPLACE_ALL_OCCURRENCES_QUERY_RESPONSE
+{
+    (void) pself;
+    if (response == IC_YES)
+	@call oself::MSG_SRC_REPLACE_ALL_OCCURRENCES_NO_QUERY();
+}
+
+@method SearchReplaceControlClass, MSG_SRC_SEARCH_ABORTED
+{
+    (void) pself;
+    SetReplaceTriggerEnabled(oself, FALSE);
+}
+
+@method SearchReplaceControlClass, MSG_ABORT_ACTIVE_SEARCH
+{
+    (void) pself;
+    SetReplaceTriggerEnabled(oself, FALSE);
+}
+
+@method SearchReplaceControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    (void) pself;
+    (void) hasTextFlag;
+    if (OptrToChunk(object) == OptrToChunk(@SearchText))
+	UpdateSearchReplaceTriggers(oself);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_UPDATE_SPECIAL_CHARS_BY_FOCUS_INFO
+{
+    (void) pself;
+    UpdateSpecialCharsByFocusInfo(oself);
+}
+
+@method SearchReplaceControlClass, MSG_META_TEXT_GAINED_FOCUS
+{
+    pself->SRCI_focusInfo = (OptrToChunk(obj) == OptrToChunk(@SearchText))
+	? SRFI_SEARCH_TEXT : SRFI_REPLACE_TEXT;
+    UpdateSpecialCharsByFocusInfo(oself);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_FIND_NEXT
+{
+    (void) pself;
+    PassToOutput(oself, MSG_SRC_FIND_NEXT);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_FIND_PREV
+{
+    (void) pself;
+    PassToOutput(oself, MSG_SRC_FIND_PREV);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_FIND_FROM_TOP
+{
+    (void) pself;
+    PassToOutput(oself, MSG_SRC_FIND_FROM_TOP);
+}
+
+@method SearchReplaceControlClass, MSG_REPLACE_CURRENT
+{
+    (void) pself;
+    (void) replaceInfo;
+    PassToOutput(oself, MSG_REPLACE_CURRENT);
+}
+
+@method SearchReplaceControlClass, MSG_REPLACE_ALL_OCCURRENCES
+{
+    (void) pself;
+    (void) replaceInfo;
+    (void) replaceFromBeginning;
+    PassToOutput(oself, MSG_REPLACE_ALL_OCCURRENCES);
+}
+
+@method SearchReplaceControlClass, MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION
+{
+    (void) pself;
+    (void) replaceInfo;
+    PassToOutput(oself, MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_REPLACE_ALL_OCCURRENCES_NO_QUERY
+{
+    (void) pself;
+    PassToOutput(oself, MSG_SRC_REPLACE_ALL_OCCURRENCES_NO_QUERY);
+}
+
+/* nothing found: the user told, the replace trigger off */
+static void NotFound(optr o, optr string)
+{
+    PutupBox(o, string, (CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+	     (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET), 0);
+    @call o::MSG_SRC_SEARCH_ABORTED();
+}
+
+@method SearchReplaceControlClass, MSG_SRC_SEARCH_STRING_NOT_FOUND_FOR_SEARCH
+{
+    (void) pself;
+    NotFound(oself, @SearchStringNotFoundString);
+}
+
+@method SearchReplaceControlClass,
+	MSG_SRC_SEARCH_STRING_NOT_FOUND_FOR_REPLACE_ALL
+{
+    (void) pself;
+    NotFound(oself, @SearchStringNotFoundString);
+}
+
+@method SearchReplaceControlClass,
+	MSG_SRC_SEARCH_STRING_NOT_FOUND_FOR_REPLACE_ALL_IN_SELECTION
+{
+    (void) pself;
+    NotFound(oself, @ReplaceAllInSelectionStringNotFoundString);
+}
+
+/* the target's abilities: the fields, the options and the triggers
+ * enabled or not */
+@method SearchReplaceControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    NotifySearchReplaceEnableChange *n = MemLock(data);
+    byte flags = n->flags;
+    WordFlags f = features;
+    MemHandle block = childBlock;
+
+    (void) toolBlock; (void) toolboxFeatures; (void) changeID;
+    (void) manufID;
+    MemUnlock(data);
+    pself->SRCI_enableFlags = flags;
+    if (!(f & SR_SEARCH_FEATURES))
+	return;
+    SetEnabled(block, @SearchText, TRUE,
+	       flags & (SREF_SEARCH | SREF_REPLACE));
+    SetEnabled(block, @ReplaceText, f & SR_REPLACE_FEATURES,
+	       flags & SREF_REPLACE);
+    SetEnabled(block, @SearchReplaceOptions,
+	       f & (SRCF_PARTIAL_WORDS | SRCF_IGNORE_CASE),
+	       flags & (SREF_REPLACE | SREF_SEARCH));
+    SetEnabled(block, @SearchNoteOptions, f & SRCF_NOTES_OPTIONS, TRUE);
+    UpdateSearchReplaceTriggers(oself);
+}
+
+/* SetObjMonikerFromVardata: the app's moniker for a trigger */
+static void SetObjMonikerFromVardata(optr o, MemHandle block, optr res,
+				     word attr)
+{
+    ChunkHandle *p = ObjVarFindData(o, attr);
+    optr dest;
+
+    if (!p)
+	return;
+    dest = Child(block, res);
+    (void) @call dest::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
+		ConstructOptr(OptrToHandle(o), *p), VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* the fields' minimum line height (uiSearchReplace.ui's, which uic
+ * leaves out: a VisText vardata on a GenText) */
+@method SearchReplaceControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    static const optr fields[] = { @SearchText, @ReplaceText };
+    word i;
+
+    (void) pself;
+    @callsuper();
+    for (i = 0; i < 2; i++) {
+	optr t = Child(childBlock, fields[i]);
+	WBFixed *h;
+
+	if (i && !(features & SR_REPLACE_FEATURES))
+	    break;
+	h = ObjVarAddData(t, ATTR_VIS_TEXT_MINIMUM_SINGLE_LINE_HEIGHT,
+			  sizeof(WBFixed));
+	h->WBF_frac = 0;
+	h->WBF_int = 15;
+    }
+}
+
+/* the special characters' menu off if not used, the app's monikers */
+@method SearchReplaceControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    WordFlags f;
+    MemHandle block;
+
+    @callsuper();
+    block = ChildBlock(oself, &f);
+    if (!(f & (SRCF_SPECIAL_CHARS | SRCF_WILDCARDS)) &&
+	(f & (SRCF_IGNORE_CASE | SRCF_PARTIAL_WORDS))) {
+	optr menu = Child(block, @SearchReplaceSpecialCharsMenu);
+
+	@call menu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+    if (f & SRCF_FIND_NEXT)
+	SetObjMonikerFromVardata(oself, block, @FindNextTrigger,
+				 ATTR_SEARCH_CONTROL_SET_FIND_NEXT_MONIKER);
+    if (f & SRCF_FIND_PREV)
+	SetObjMonikerFromVardata(oself, block, @FindPrevTrigger,
+				 ATTR_SEARCH_CONTROL_SET_FIND_PREV_MONIKER);
+    if (f & SRCF_FIND_FROM_TOP)
+	SetObjMonikerFromVardata(oself, block, @FindFromTopTrigger,
+			ATTR_SEARCH_CONTROL_SET_FIND_FROM_TOP_MONIKER);
+    if (f & SRCF_REPLACE_CURRENT)
+	SetObjMonikerFromVardata(oself, block, @ReplaceTrigger,
+			ATTR_SEARCH_CONTROL_SET_REPLACE_CURRENT_MONIKER);
+    if (f & SRCF_REPLACE_ALL_IN_SELECTION)
+	SetObjMonikerFromVardata(oself, block, @ReplaceAllInSelectionTrigger,
+		ATTR_SEARCH_CONTROL_SET_REPLACE_ALL_IN_SELECTION_MONIKER);
+    if (f & SRCF_REPLACE_ALL)
+	SetObjMonikerFromVardata(oself, block, @ReplaceAllTrigger,
+				 ATTR_SEARCH_CONTROL_SET_REPLACE_ALL_MONIKER);
+    if (f & SRCF_NOTES_OPTIONS) {
+	SetObjMonikerFromVardata(oself, block, @IncludeNote,
+				 ATTR_SEARCH_CONTROL_SET_INCLUDE_NOTE_MONIKER);
+	SetObjMonikerFromVardata(oself, block, @ExcludeNote,
+				 ATTR_SEARCH_CONTROL_SET_EXCLUDE_NOTE_MONIKER);
+	SetObjMonikerFromVardata(oself, block, @NoteOnly,
+				 ATTR_SEARCH_CONTROL_SET_NOTE_ONLY_MONIKER);
+    }
+    if (f & SR_REPLACE_FEATURES)
+	SetObjMonikerFromVardata(oself, block, @ReplaceText,
+				 ATTR_SEARCH_CONTROL_SET_REPLACE_WITH_MONIKER);
+    (void) pself;
+}
+
+/* a special character (its graphic) in place of the focused field's
+ * selection */
+#define SPECIAL_CHAR_WIDTH	15
+#define SPECIAL_CHAR_HEIGHT	10
+
+@method SearchReplaceControlClass, MSG_SRC_ADD_SPECIAL_CHAR_TO_FOCUS_TEXT
+{
+    MemHandle block;
+    optr text;
+    VisTextGraphic g;
+
+    InitTables();
+    block = ChildBlock(oself, NULL);
+    EC_ERROR_IF(pself->SRCI_focusInfo != SRFI_SEARCH_TEXT &&
+		pself->SRCI_focusInfo != SRFI_REPLACE_TEXT, -1);
+    text = Child(block, pself->SRCI_focusInfo == SRFI_SEARCH_TEXT ?
+		 @SearchText : @ReplaceText);
+    memset(&g, 0, sizeof(g));
+    g.VTG_vmChain = specialCharChunks[specialChar / 2];
+    g.VTG_size.XYS_width = SPECIAL_CHAR_WIDTH;
+    g.VTG_size.XYS_height = SPECIAL_CHAR_HEIGHT;
+    g.VTG_type = VTGT_GSTRING;
+    g.VTG_flags = VTGF_DRAW_FROM_BASELINE;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e11.WWF_int = 1;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e22.WWF_int = 1;
+    @call text::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(g, 0, 0, 0,
+						  VIS_TEXT_RANGE_SELECTION);
+}
+
+/* an event to a field, if it is there */
+static void SendEventTo(optr o, optr res, WordFlags need, EventHandle ev)
+{
+    WordFlags f;
+    MemHandle block = ChildBlock(o, &f);
+
+    if (!(f & need)) {
+	ObjFreeMessage(ev);
+	return;
+    }
+    MessageSetDestination(ev, Child(block, res));
+    (void) CMessageDispatchP(ev, MF_CALL, NULL, 0);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_SEND_EVENT_TO_SEARCH_TEXT
+{
+    (void) pself;
+    SendEventTo(oself, @SearchText, SR_SEARCH_FEATURES, event);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_SEND_EVENT_TO_REPLACE_TEXT
+{
+    (void) pself;
+    SendEventTo(oself, @ReplaceText, SR_REPLACE_FEATURES, event);
+}
+
+@method SearchReplaceControlClass, MSG_SRC_GET_NOTE_SEARCH_STATE
+{
+    WordFlags f;
+    MemHandle block = ChildBlock(oself, &f);
+    optr g;
+
+    (void) pself;
+    if (!(f & SRCF_NOTES_OPTIONS))
+	return SNOT_EXCLUDE_NOTE;
+    g = Child(block, @SearchNoteOptions);
+    return (SearchNoteOptionType) @call g::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}

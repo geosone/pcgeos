@@ -39,13 +39,18 @@ geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
                    FontControlUI FontControlToolboxUI
                    BorderControlUI TextCountControlUI TabControlUI
                    TextRulerControlUI TextHelpControlUI
+                   SearchReplaceControlUI SearchReplaceControlToolboxUI
                    AppTCMonikerResource AppTMMonikerResource
                    AppTCGAMonikerResource ControlStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
          DEPENDS text_art
          # (uiBorder.ui gives the sides' boolean group an item group's
          # status message: esp made it BGROUP_UNUSED, never sent)
-         OMIT_VARDATA GenBooleanGroup:ATTR_GEN_ITEM_GROUP_STATUS_MSG)
+         # (uiSearchReplace.ui gives its fields a minimum line height of
+         # the text object: goc takes no VisText vardata on a GenText,
+         # uiSearchReplace.goc adds it to the duplicated fields)
+         OMIT_VARDATA GenBooleanGroup:ATTR_GEN_ITEM_GROUP_STATUS_MSG
+                      NoGraphicsText:ATTR_VIS_TEXT_MINIMUM_SINGLE_LINE_HEIGHT)
 # The bitmaps and pointer images of the text ruler (Ruler/rulerManager.ui).
 geos_uic(textRulerUI ${CMAKE_CURRENT_SOURCE_DIR}/Ruler/rulerManager.ui
          PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/Ruler/rulerManagerUI.goh

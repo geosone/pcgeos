@@ -231,6 +231,10 @@ Ordered by dependency, each with host-side tests under `linux`:
   (`Library/Text/TextSearchSp`: TextSearchInString,
   TextSearchInHugeArray, the text object's search and replace
   messages; ABI.md section 13ai): ctest `library.text` steps 50 to 52.
+  The search and replace controller (`Library/Text/UI/uiSearchReplace.goc`,
+  SearchReplaceControlClass with its special characters, and
+  NoGraphicsTextClass; ABI.md section 13aj): `library.ui.boot` steps
+  381 to 385.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

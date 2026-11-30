@@ -547,6 +547,11 @@ ParseArgs(int argc, char **argv)
     /* the following doesn't seem to work for win32, so I'll leave the
        fopen in like it uses in dos, (same at pclose) */
 #if defined(unix) || defined(_WIN32) || defined(_LINUX)
+    {
+	extern void GocOption(int option, char *arg);
+
+	GocOption('S', inFile);	/* (uic -g: Esp's "include" beside it) */
+    }
     strcpy(command, pp);
     strcat(command, " ");
     strcat(command, argString);

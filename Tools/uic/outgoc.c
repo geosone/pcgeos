@@ -60,6 +60,8 @@ static char *externFile = NULL;
  * that class: a .ui that gives one class's vardata to an object of
  * another, where esp's number meant something else */
 static char *omitVarData[MAX_GOC_OPTIONS];
+/* the .ui file (uic -g: the directory of Esp's "include" in data) */
+static const char *sourceFile = NULL;
 static int  numOmitVarData = 0;
 
 static int
@@ -95,6 +97,8 @@ GocOption(int option, char *arg)
 	externFile = arg;
     } else if (option == 'N' && numOmitVarData < MAX_GOC_OPTIONS) {
 	omitVarData[numOmitVarData++] = arg;
+    } else if (option == 'S') {
+	sourceFile = arg;
     }
 }
 
@@ -570,6 +574,83 @@ EspCondition(const char *args, int alen)
     return v != 0;
 }
 
+/***********************************************************************
+ *				EspIncludes
+ ***********************************************************************
+ * SYNOPSIS:	    Esp's "include <file>" lines of data replaced by the
+ *		    file's lines (the art of a gstring: INCLUDE_ART of
+ *		    Library/Text/UI/uiSearchReplace.ui), the file's name
+ *		    relative to the directory of the .ui file.
+ * RETURN:	    the data (allocated), or NULL if there is no include
+ ***********************************************************************/
+static char *
+EspIncludes(const char *in, int depth)
+{
+    Str		s = {NULL, 0, 0};
+    const char	*p = in, *eol;
+    int		found = 0;
+
+    StrAdd(&s, "", 0);
+    for (; *p != '\0'; p = *eol ? eol + 1 : eol) {
+	const char *w = p, *e;
+
+	for (eol = p; *eol != '\0' && *eol != '\n'; eol++) {
+	}
+	while (w < eol && isspace((unsigned char)*w)) {
+	    w++;
+	}
+	if (eol - w > 8 && strncmp(w, "include", 7) == 0 &&
+	    isspace((unsigned char)w[7]) && depth < 8) {
+	    char	path[1024];
+	    const char	*slash = sourceFile ? strrchr(sourceFile, '/') : NULL;
+	    int		dlen = slash ? (int)(slash - sourceFile) + 1 : 0;
+	    FILE	*f;
+
+	    for (w += 8; w < eol && isspace((unsigned char)*w); w++) {
+	    }
+	    for (e = eol; e > w && isspace((unsigned char)e[-1]); e--) {
+	    }
+	    if (dlen + (e - w) + 1 > (int)sizeof(path)) {
+		espDataError = "uic -g: an include's name too long";
+		continue;
+	    }
+	    memcpy(path, sourceFile, dlen);
+	    memcpy(path + dlen, w, e - w);
+	    path[dlen + (e - w)] = '\0';
+	    f = fopen(path, "r");
+	    if (f == NULL) {
+		espDataError = "uic -g: an include not found";
+		continue;
+	    } else {
+		Str	file = {NULL, 0, 0};
+		char	buf[512];
+		size_t	n;
+		char	*inner;
+
+		StrAdd(&file, "", 0);
+		while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+		    StrAdd(&file, buf, n);
+		}
+		fclose(f);
+		inner = EspIncludes(file.text, depth + 1);
+		StrAdd(&s, inner ? inner : file.text, -1);
+		StrAdd(&s, "\n", 1);
+		free(inner);
+		free(file.text);
+		found = 1;
+	    }
+	} else {
+	    StrAdd(&s, p, eol - p);
+	    StrAdd(&s, "\n", 1);
+	}
+    }
+    if (!found) {
+	free(s.text);
+	return NULL;
+    }
+    return s.text;
+}
+
 static char *
 EspData(const char *in, int *count, int bytes)
 {
@@ -584,12 +665,17 @@ EspData(const char *in, int *count, int bytes)
     /* Esp's if/elif/else/endif: for each level, whether its lines are
      * had (1), not yet (0), or no more (2: a branch was had) */
     int	    	cond[32], ncond = 0, skip = 0;
+    char	*included;		/* the data with its includes */
 
     for (i = 0; i < espNumLabels; i++) {
 	free(espLabels[i].name);
     }
     espNumLabels = 0;
     espDataError = NULL;
+    included = EspIncludes(in, 0);
+    if (included != NULL) {
+	p = included;
+    }
     StrAdd(&s, "", 0);
     while (*p != '\0') {
 	const char  *word, *args, *eol, *q;
@@ -639,6 +725,29 @@ EspData(const char *in, int *count, int bytes)
 	alen = eol - args;
 	while (alen > 0 && isspace((unsigned char)args[alen - 1])) {
 	    alen--;
+	}
+	if (wlen > 0 && (WordIs(word, wlen, "word") ||
+			 WordIs(word, wlen, "dw"))) {
+	    /* word SpecWidth <...>: the record (a word) is the type */
+	    const char *t = args;
+
+	    while (t < args + alen && !isspace((unsigned char)*t) &&
+		   *t != '<') {
+		t++;
+	    }
+	    if (WordIs(args, t - args, "specwidth") ||
+		WordIs(args, t - args, "specheight") ||
+		WordIs(args, t - args, "specsizespec")) {
+		word = args;
+		wlen = t - args;
+		lastWord = word;
+		lastWlen = wlen;
+		while (t < args + alen && isspace((unsigned char)*t)) {
+		    t++;
+		}
+		alen -= t - args;
+		args = t;
+	    }
 	}
 	if (alen > 0 && *args == '<' && memchr(args, '>', alen) == NULL) {
 	    /* a structure over more lines (PointerDef <...> with a
@@ -1057,6 +1166,7 @@ EspData(const char *in, int *count, int bytes)
 	espDataError = "uic -g: an if without endif in the data";
     }
     free(joined.text);
+    free(included);
     *count = n;
     return espNumLabels > 0 ? EspLabels(s.text) : s.text;
 }

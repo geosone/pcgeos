@@ -8252,6 +8252,69 @@ storage is in `tsSmallFind.goc` and `tsLargeFind.goc`
 
 Tested: ctest `library.text` steps 50 to 52.
 
+## 13aj. The search and replace controller (`Library/Text/UI/uiSearchReplace.goc`, P6)
+
+`uiSearchReplace.goc` (after `uiSearchReplace.asm`) is
+SearchReplaceControlClass. `uiNoGraphicsText.goc` (after
+`uiNoGraphicsText.asm`) is NoGraphicsTextClass, the class of its two
+fields: it filters out C_GRAPHIC typed into them. The UI is the
+resources SearchReplaceControlUI and SearchReplaceControlToolboxUI of
+`uiSearchReplace.ui`. The GPC_SEARCH layout is left out, as `local.mk`
+leaves it out of the 16-bit build.
+
+- The triggers ("Find Next", "Find Previous", "Find From Top",
+  "Replace", "Replace All", "Replace In Selection") build the strings'
+  block of section 13ai and send MSG_SEARCH, MSG_REPLACE_CURRENT or a
+  replace-all message to the output. The reply message for "not found"
+  goes back to the controller, which shows a standard dialog.
+  Replacing all with an empty string first asks, unless `[text]
+  QueryGlobalDelete` is false.
+- The document's case is kept (SO_PRESERVE_CASE_OF_DOCUMENT_STRING)
+  when the search and replace strings have the same case class (all
+  lower, initial capital, all capitals; never mixed case).
+- The special characters are graphics in the fields. Each one is a
+  gstring chunk of the UI block, and the graphic's VTG_vmChain is that
+  chunk handle. Reading a field maps them back to the wildcard, C_GRAPHIC,
+  C_CR, page break and C_TAB characters. In the replace field the
+  wildcards and the graphic character are disabled.
+- The triggers are enabled by the target's
+  GWNT_SEARCH_REPLACE_ENABLE_CHANGE flags and by a search string
+  being there. With ATTR_SEARCH_CONTROL_SELECTION_TYPE, "Replace In
+  Selection" also needs a selection (GWNT_SELECT_STATE_CHANGE). The
+  controller is on the enable list only with
+  ATTR_SEARCH_CONTROL_INTERACT_ONLY_WITH_TARGETED_TEXT_OBJECTS.
+- `tCtrlC.goh` under GEOS_PORT32:
+  - MSG_SRC_REPLACE_ALL_OCCURRENCES_QUERY_RESPONSE is a
+    GEN_APP_DO_STANDARD_DIALOG_MSG, so it gets the response. The C
+    header had it without parameters.
+  - ATTR_SEARCH_CONTROL_SET_REPLACE_WITH_MONIKER and
+    ATTR_SEARCH_CONTROL_DEFAULT_SEARCH_OPTIONS are declared. They were
+    only in `tCtrlC.def`.
+- `CInclude/gstring.h` under GEOS_PORT32 has GSDrawTextOptr (the
+  special characters' monikers), like GSDrawBitmapOptr.
+- uic -g (`Tools/uic/outgoc.c`) changes:
+  - It reads Esp's `include <file>` lines in data (INCLUDE_ART: the
+    special characters' art). The file name is relative to the
+    directory of the .ui file.
+  - It takes `word SpecWidth <...>` as the record, as it already took
+    `SpecWidth <...>`.
+- The fields' empty graphic runs (RUN_ARRAY_HEADER, TRAE_END,
+  GRAPHIC_ELEMENT_ARRAY_HEADER) come out as GOC_TextRunArrayHeader,
+  GOC_TextRunArrayElement and GOC_TextElementArrayHeader. These are
+  defined in `uiManagerUI.goh`: the header and its runs as the bytes
+  of one chunk, with sizes checked in `uiSearchReplace.goc`.
+- ATTR_VIS_TEXT_MINIMUM_SINGLE_LINE_HEIGHT on the fields is a VisText
+  vardata on a GenText, which goc does not take. uic leaves it out
+  (OMIT_VARDATA), and MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI adds it to the
+  duplicated fields.
+
+Tested: ctest `library.ui.boot` steps 381 to 385. The steps check:
+- the four children;
+- "Find Next" selecting the first match, with "Replace" and "Find
+  Next" enabled;
+- "Replace All";
+- a wildcard inserted as a graphic, and "Find From Top" finding "t*".
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
