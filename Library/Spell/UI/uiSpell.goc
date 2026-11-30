@@ -1,0 +1,1131 @@
+/*
+ * uiSpell.goc -- after uiSpell.asm: SpellControlClass, the spell check
+ * controller.  It has its output (a text object) check the text
+ * (MSG_SPELL_CHECK), shows the unknown words it is told of
+ * (MSG_SC_UNKNOWN_WORD_FOUND) with their context and has them skipped,
+ * replaced or added to the user dictionary.  The GPC_SPELL variant of
+ * the asm, as local.mk builds it; no floppy based user dictionary
+ * (FLOPPY_BASED_USER_DICT), the user dictionary kept on disk
+ * (CONSISTENT_USER_DICT).
+ */
+@include "spellInt.goh"
+@include "spellUI.goh"
+
+@classdecl SpellControlClass;
+
+/* ---- the build info ---- */
+
+static const GCNListType scLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SEARCH_SPELL_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE }
+};
+
+static GenControlChildInfo scChildren[6];
+static GenControlFeaturesInfo scFeatures[14];		/* bit 0 first */
+static GenControlChildInfo scTools[1];
+static GenControlFeaturesInfo scToolFeatures[1];
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+		     GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+    GenControlFeaturesInfo *f = scFeatures;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&scChildren[0], @SpellReplyBar, SF_CLOSE | SF_CHECK_TO_END, 0);
+    SetChild(&scChildren[1], @SpellTopGroup,
+	     SF_STATUS | SF_CONTEXT | SF_ADD_TO_USER_DICTIONARY |
+	     SF_EDIT_USER_DICTIONARY, 0);
+    SetChild(&scChildren[2], @SpellBottomGroup, SF_SUGGESTIONS, 0);
+    SetChild(&scChildren[3], @SpellTriggerGroup,
+	     SF_SKIP | SF_SKIP_ALL | SF_REPLACE_CURRENT | SF_REPLACE_ALL, 0);
+    SetChild(&scChildren[4], @SpellCheckToEndTrigger, SF_CHECK_TO_END,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&scChildren[5], @SpellCloseTrigger, SF_CLOSE,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetFeature(f++, @SpellStatusText, @StatusName);
+    SetFeature(f++, @SpellEditUserDictTrigger, @EditUserDictionaryName);
+    SetFeature(f++, @SpellAddToUserDictTrigger, @AddToUserDictionaryName);
+    SetFeature(f++, @SpellReplaceAllTrigger, @ReplaceAllName);
+    SetFeature(f++, @SpellReplaceTrigger, @ReplaceCurrentName);
+    SetFeature(f++, @SpellSkipAllTrigger, @SkipAllName);
+    SetFeature(f++, @SpellSkipTrigger, @SkipCurrentName);
+    SetFeature(f++, @SpellCheckSelectionTrigger, @CheckSelectionName);
+    SetFeature(f++, @SpellCheckToEndTrigger, @CheckToEndName);
+    SetFeature(f++, @SpellCheckAllTrigger, @CheckAllName);
+    SetFeature(f++, @SpellSuggestList, @PopupSuggestName);
+    SetFeature(f++, @SpellSuggestGroup, @SimpleBoxName);
+    SetFeature(f++, @SpellContext, @SpellContextName);
+    SetFeature(f, @SpellCloseTrigger, @SpellCloseName);
+    SetChild(&scTools[0], @SpellToolTrigger, STF_SPELL,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetFeature(&scToolFeatures[0], @SpellToolTrigger, @SpellName);
+}
+
+@method SpellControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_initFileKey = "spell";
+    info->GCBI_gcnList = scLists;
+    info->GCBI_gcnCount = ARRAY_LEN(scLists, GCNListType);
+    info->GCBI_controllerName = @SCName;
+    info->GCBI_dupBlock = OptrToHandle(@SpellReplyBar);
+    info->GCBI_childList = scChildren;
+    info->GCBI_childCount = ARRAY_LEN(scChildren, GenControlChildInfo);
+    info->GCBI_featuresList = scFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(scFeatures, GenControlFeaturesInfo);
+    info->GCBI_features = SC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@SpellToolTrigger);
+    info->GCBI_toolList = scTools;
+    info->GCBI_toolCount = ARRAY_LEN(scTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = scToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(scToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = SC_DEFAULT_TOOLBOX_FEATURES;
+    info->GCBI_helpContext = "dbSpell";
+}
+
+/* ---- utilities ---- */
+
+static SpellControlInstance *SC(optr o)
+{
+    return (SpellControlInstance *) ObjDerefGen(o);
+}
+
+/* GetFeaturesAndChildBlock (also of the edit user dictionary
+ * controller) */
+MemHandle SpellChildBlock(optr o, WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarDerefData(o,
+						TEMP_GEN_CONTROL_INSTANCE);
+
+    if (features)
+	*features = t->TGCI_childBlock ? t->TGCI_features : 0;
+    return t->TGCI_childBlock;
+}
+
+static optr Child(MemHandle block, optr res)
+{
+    return ConstructOptr(block, OptrToChunk(res));
+}
+
+/* EnableObj, DisableObj */
+static void SetObjEnabled(MemHandle block, optr res, Boolean enable)
+{
+    optr o = Child(block, res);
+
+    if (enable)
+	@call o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* EnableFeatureObj, DisableFeatureObj: if the feature is there */
+static void SetFeatureEnabled(MemHandle block, WordFlags f, WordFlags mask,
+			      optr res, Boolean enable)
+{
+    if (block && (f & mask))
+	SetObjEnabled(block, res, enable);
+}
+
+/* SpellPutupBox: a standard dialog with a string of Strings, no
+ * response (also of the edit user dictionary controller) */
+void SpellPutupBox(optr string, CustomDialogBoxFlags flags)
+{
+    optr app = GeodeGetAppObject(0);
+    char *s;
+
+    if (!app)
+	return;
+    MemLock(OptrToHandle(string));
+    s = LMemDeref(string);
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(0, 0, NULL, NULL,
+						      NULL, NULL, s, flags);
+    MemUnlock(OptrToHandle(string));
+}
+
+#define SC_NOTIFY	((CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) | \
+			 (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET))
+#define SC_ERROR	((CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) | \
+			 (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET))
+
+/* CheckIfFlagActive: a boolean of [Text] set */
+static Boolean CheckIfFlagActive(const char *key)
+{
+    Boolean b = FALSE;
+
+    if (InitFileReadBoolean("Text", key, &b))
+	return FALSE;
+    return b;
+}
+
+/* GetICBuffCommon: a new ICBuff, else the error told and the box down */
+static MemHandle GetICBuffCommon(optr o)
+{
+    MemHandle icBuff = 0;
+    SpellResult r = ICInit(&icBuff);
+    optr s;
+
+    if (r == IC_RET_OK)
+	return icBuff;
+    switch (r) {
+    case IC_RET_NO_OPEN:	s = @SpellInitOpenErrString; break;
+    case IC_RET_NOMEM:		s = @SpellInitNoMemString; break;
+    case IC_RET_NO_USER_DICT:	s = @SpellInitNoUserDictString; break;
+    case IC_RET_BAD_LANG:	s = @SpellInitBadLangString; break;
+    default:			s = @SpellInitGenericErrString; break;
+    }
+    SpellPutupBox(s, SC_ERROR | CDBF_SYSTEM_MODAL);
+    (void) @call o::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    return 0;
+}
+
+/* SpellGetICBuff: the controller's ICBuff, made if there is none */
+static MemHandle SpellGetICBuff(optr o)
+{
+    MemHandle icBuff = SC(o)->SCI_ICBuffHan;
+
+    if (!icBuff) {
+	icBuff = GetICBuffCommon(o);
+	SC(o)->SCI_ICBuffHan = icBuff;
+    }
+    return icBuff;
+}
+
+/* EditGetICBuff: the same for the edit user dictionary controller */
+MemHandle EditGetICBuff(optr o)
+{
+    EditUserDictionaryControlInstance *p =
+	(EditUserDictionaryControlInstance *) ObjDerefGen(o);
+    MemHandle icBuff = p->EUDCI_icBuff;
+
+    if (!icBuff) {
+	icBuff = GetICBuffCommon(o);
+	p = (EditUserDictionaryControlInstance *) ObjDerefGen(o);
+	p->EUDCI_icBuff = icBuff;
+    }
+    return icBuff;
+}
+
+/* SendMethodSpellCheckToOutput: MSG_SPELL_CHECK to the output */
+static void SendSpellCheck(optr o, SpellCheckOptions options,
+			   dword numChars)
+{
+    MemHandle icBuff = SpellGetICBuff(o);
+    EventHandle ev;
+
+    if (!icBuff)
+	return;
+    ev = @record null::MSG_SPELL_CHECK(o, numChars, options, icBuff);
+    @call o::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+}
+
+/* SetNumCharsAndSendSpellCheckToOutput: in a selection, the characters
+ * left of it */
+static void SetNumCharsAndSend(optr o, SpellCheckOptions options)
+{
+    SpellControlInstance *p = SC(o);
+    dword n = 0;
+
+    if (p->SCI_spellState == SBS_CHECKING_SELECTION) {
+	options |= SCO_CHECK_NUM_CHARS;
+	n = p->SCI_charsLeft;
+    }
+    SendSpellCheck(o, options, n);
+}
+
+/* ContinueSpellCheck: on from the selection */
+static void ContinueSpellCheck(optr o)
+{
+    SetNumCharsAndSend(o, SCSO_BEGINNING_OF_SELECTION);
+}
+
+/* GetUnknownWord: the word of the unknown word field, its size with
+ * the null */
+static word GetUnknownWord(optr o, char *buf)
+{
+    MemHandle block = SpellChildBlock(o, NULL);
+    optr t;
+
+    buf[0] = 0;
+    if (!block)
+	return 1;
+    t = Child(block, @SpellUnknownText);
+    return @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf) + 1;
+}
+
+/* the suggestion list of the features (SendToSuggestionList), or 0 */
+static optr SuggestionList(optr o)
+{
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f);
+
+    if (!block || !(f & SF_SUGGESTIONS))
+	return 0;
+    return Child(block, (f & SF_SIMPLE_MODAL_BOX) ?
+		 @SpellSeparateSuggestList : @SpellSuggestList);
+}
+
+static void ResetSuggestionList(optr o)
+{
+    optr list = SuggestionList(o);
+
+    if (list)
+	@call list::MSG_SUGGEST_LIST_RESET();
+}
+
+/* DisableReplaceTriggers */
+static void DisableReplaceTriggers(optr o)
+{
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f);
+
+    SetFeatureEnabled(block, f, SF_REPLACE_CURRENT, @SpellReplaceTrigger,
+		      FALSE);
+    SetFeatureEnabled(block, f, SF_REPLACE_ALL, @SpellReplaceAllTrigger,
+		      FALSE);
+}
+
+/* EnableSuggestions, DisableSuggestions */
+static void SetSuggestionsEnabled(optr o, Boolean enable)
+{
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f);
+
+    if (block && (f & SF_SUGGESTIONS))
+	SetObjEnabled(block, (f & SF_SIMPLE_MODAL_BOX) ?
+		      @SpellSuggestGroup : @SpellSuggestList, enable);
+}
+
+/* GiveDefaultToTrigger */
+static void GiveDefaultToTrigger(MemHandle block, optr res)
+{
+    optr t = Child(block, res);
+
+    @call t::MSG_GEN_TRIGGER_MAKE_DEFAULT_ACTION();
+}
+
+/* SetStatusLine */
+static void SetStatusLine(MemHandle block, optr string)
+{
+    optr t = Child(block, @SpellStatusText);
+
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_OPTR(string, 0);
+}
+
+/* UpdateUIFromSpellState: "Resume" by the target's spell enable,
+ * "Check Selection" by a selection */
+static void UpdateUIFromSpellState(optr o)
+{
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f);
+    SpellControlInstance *p = SC(o);
+    Boolean enable = p->SCI_enableFlags != 0;
+    Boolean sel = p->SCI_haveSelection != 0;
+
+    SetFeatureEnabled(block, f, SF_CHECK_TO_END, @SpellCheckToEndTrigger,
+		      enable);
+    SetFeatureEnabled(block, f, SF_CHECK_SELECTION,
+		      @SpellCheckSelectionTrigger, sel);
+}
+
+/* ResetIgnoreBufferIfDesired: the words skipped forgotten when the box
+ * closes, if [Text] ResetSkippedWordsWhenBoxCloses */
+static void ResetIgnoreBufferIfDesired(MemHandle icBuff)
+{
+    if (icBuff && CheckIfFlagActive("ResetSkippedWordsWhenBoxCloses"))
+	ICResetIgnore(icBuff);
+}
+
+/* CheckWildcard: a '?' or '*' in the word */
+static Boolean CheckWildcard(const char *s)
+{
+    for (; *s; s++)
+	if (*s == C_QUESTION_MARK || *s == C_ASTERISK)
+	    return TRUE;
+    return FALSE;
+}
+
+/* ---- the case of the strings (GetStringCaseInfo) ---- */
+
+typedef enum {
+    SCI_ALL_LOWER,
+    SCI_INITIAL_CAP,
+    SCI_ALL_CAP,
+    SCI_MIXED_CASE
+} StringCaseInfo;
+
+static StringCaseInfo GetStringCaseInfo(const char *s)
+{
+    StringCaseInfo info = SCI_ALL_LOWER;
+    word upper = 0;
+    byte c = (byte) *s++;
+
+    if (!c)
+	return SCI_ALL_LOWER;
+    if (!LocalIsLower(c)) {
+	if (LocalIsUpper(c))
+	    info = SCI_INITIAL_CAP;
+	/* checkForAllCaps */
+	for (;;) {
+	    c = (byte) *s++;
+	    if (!c)
+		return upper ? SCI_ALL_CAP : info;
+	    if (LocalIsLower(c))
+		break;
+	    if (LocalIsUpper(c))
+		upper++;
+	}
+	if (upper)
+	    return SCI_MIXED_CASE;
+    }
+    /* checkForMixedCase */
+    while ((c = (byte) *s++) != 0)
+	if (LocalIsUpper(c))
+	    return SCI_MIXED_CASE;
+    return info;
+}
+
+/* CreateSearchReplaceStruct: the block, the document's case kept if the
+ * replacement is lower case or has the case of the word */
+static MemHandle CreateSearchReplaceStruct(byte opts, const char *search,
+					   word searchSize,
+					   const char *replace,
+					   word replaceSize)
+{
+    MemHandle h = MemAllocSetOwner(GeodeGetCodeProcessHandle(),
+				   sizeof(SearchReplaceStruct) + searchSize +
+				   replaceSize, HF_DYNAMIC | HF_SHARABLE,
+				   HAF_LOCK | HAF_NO_ERR);
+    SearchReplaceStruct *srs = MemDeref(h);
+    StringCaseInfo r = GetStringCaseInfo(replace);
+
+    srs->replyObject = 0;
+    srs->replyMsg = 0;
+    if (r == SCI_ALL_LOWER ||
+	(r != SCI_MIXED_CASE && GetStringCaseInfo(search) == r))
+	opts |= SO_PRESERVE_CASE_OF_DOCUMENT_STRING;
+    srs->params = opts;
+    srs->searchSize = searchSize;
+    srs->replaceSize = replaceSize;
+    memcpy(srs + 1, search, searchSize);
+    memcpy((char *) (srs + 1) + searchSize, replace, replaceSize);
+    MemUnlock(h);
+    return h;
+}
+
+/* ReplaceCommon: the unknown word replaced (here or everywhere) by the
+ * "Change To:" text, and on */
+static void ReplaceCommon(optr o, Boolean all)
+{
+    char search[SPELL_MAX_WORD_LENGTH], replace[SPELL_MAX_WORD_LENGTH];
+    word searchSize, replaceSize;
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f), h;
+    optr t;
+    EventHandle ev;
+
+    if (block && (f & (SF_REPLACE_ALL | SF_REPLACE_CURRENT))) {
+	t = Child(block, @SpellReplaceText);
+	replace[0] = 0;
+	replaceSize = @call t::MSG_VIS_TEXT_GET_ALL_PTR(replace) + 1;
+	searchSize = GetUnknownWord(o, search);
+	h = CreateSearchReplaceStruct(SO_IGNORE_CASE | SO_IGNORE_SOFT_HYPHENS,
+				      search, searchSize, replace,
+				      replaceSize);
+	if (all)
+	    ev = @record null::MSG_REPLACE_ALL_OCCURRENCES(h, FALSE);
+	else {
+	    SC(o)->SCI_charsLeft += (sdword) ((sword) replaceSize -
+					      (sword) searchSize);
+	    ev = @record null::MSG_REPLACE_CURRENT(h);
+	}
+	@call o::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+    }
+    ContinueSpellCheck(o);
+}
+
+/* the replacement field: a text, all of it selected, the focus */
+static void SetReplacement(MemHandle block, const char *s, word length)
+{
+    optr t = Child(block, @SpellReplaceText);
+
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, length);
+}
+
+static void SelectReplacement(MemHandle block)
+{
+    optr t = Child(block, @SpellReplaceText);
+
+    @call t::MSG_VIS_TEXT_SELECT_ALL();
+    @call t::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* AdjustWordForAAnError: "a" made "an" and "an" made "a" in the
+ * replacement */
+static void AdjustWordForAAnError(optr o)
+{
+    char err[SPELL_MAX_WORD_LENGTH];
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f);
+    word i = 0;
+    const char *rest;
+    optr t;
+
+    if (!block || !(f & (SF_REPLACE_ALL | SF_REPLACE_CURRENT)))
+	return;
+    (void) GetUnknownWord(o, err);
+    while (err[i] && err[i] != 'a' && err[i] != 'A')
+	i++;
+    if (!err[i])
+	return;
+    i++;
+    /* (up to the "a") */
+    SetReplacement(block, err, i);
+    t = Child(block, @SpellReplaceText);
+    rest = err + i;
+    if (*rest == 'n' || *rest == 'N')
+	rest++;
+    else
+	@call t::MSG_VIS_TEXT_APPEND_PTR("n", 0);
+    @call t::MSG_VIS_TEXT_APPEND_PTR(rest, 0);
+    SelectReplacement(block);
+}
+
+/* CheckIsWhitespace: graphics too */
+static Boolean CheckIsWhitespace(byte c)
+{
+    return c == C_GRAPHIC || LocalIsSpace(c);
+}
+
+/* AdjustWordForDoubleWordError: the first of the two words */
+static void AdjustWordForDoubleWordError(optr o)
+{
+    char err[SPELL_MAX_WORD_LENGTH];
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f);
+    word i = 0;
+
+    if (!block || !(f & (SF_REPLACE_ALL | SF_REPLACE_CURRENT)))
+	return;
+    (void) GetUnknownWord(o, err);
+    while (err[i] && !CheckIsWhitespace((byte) err[i]))
+	i++;
+    SetReplacement(block, err, i);
+    SelectReplacement(block);
+}
+
+/* DisplaySpellStatus: the status line by the error flags */
+static void DisplaySpellStatus(MemHandle block, SpellErrorFlags ef,
+			       SpellErrorFlagsHigh efh)
+{
+    optr s;
+
+    if (efh & SEFH_A_ERROR)
+	s = @SpellAErrorString;
+    else if (efh & SEFH_AN_ERROR)
+	s = @SpellAnErrorString;
+    else if (ef & SEF_DOUBLE_WORD_ERROR)
+	s = @SpellDblWordString;
+    else if (ef & SEF_CAPITALIZATION_ERROR)
+	s = @SpellCapErrorString;
+    else if (ef & SEF_COMPOUNDING_ERROR)
+	s = @SpellCompoundErrorString;
+    else if (ef & SEF_INVALID_PRE_CHARS)
+	s = @SpellInvalidLeadingHyphenString;
+    else if (ef & SEF_INVALID_TRAILING_CHARS)
+	s = @SpellInvalidTrailingHyphenString;
+    else if (ef & SEF_NOT_FREE_STANDING_WORD)
+	s = @SpellNotFreeString;
+    else if (ef & SEF_ACCENT_ERROR)
+	s = @SpellAccentMisplacedString;
+    else
+	s = @SpellNotFoundString;
+    SetStatusLine(block, s);
+}
+
+/* ---- methods ---- */
+
+@method SpellControlClass, MSG_META_RESOLVE_VARIANT_SUPERCLASS
+{
+    GenControlGetFeaturesReturn r;
+
+    (void) pself;
+    memset(&r, 0, sizeof(r));
+    @call oself::MSG_GEN_CONTROL_GET_NORMAL_FEATURES(&r);
+    /* modal only as the simple box */
+    if (r.GCSR_features & SF_SIMPLE_MODAL_BOX)
+	@call oself::MSG_GEN_INTERACTION_SET_ATTRS(GIA_MODAL, 0);
+    else
+	@call oself::MSG_GEN_INTERACTION_SET_ATTRS(0, GIA_MODAL);
+    (void) ObjVarAddData(oself, HINT_KEEP_INITIALLY_ONSCREEN, 0);
+    return @callsuper();
+}
+
+/* the target's spell enable, its selection */
+@method SpellControlClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	(notificationType == GWNT_SPELL_ENABLE_CHANGE ||
+	 notificationType == GWNT_SELECT_STATE_CHANGE)) {
+	if (notificationType == GWNT_SPELL_ENABLE_CHANGE) {
+	    word enable = 0;
+
+	    if (data) {
+		NotifySpellEnableChange *n = MemLock(data);
+
+		enable = n->NSEC_spellEnabled;
+		MemUnlock(data);
+	    }
+	    SC(oself)->SCI_enableFlags = enable;
+	    if (ObjVarFindData(oself,
+		    ATTR_SPELL_CONTROL_INTERACT_ONLY_WITH_TARGETED_TEXT_OBJECTS))
+		@call oself::MSG_GEN_CONTROL_ENABLE_DISABLE(
+			enable ? MSG_GEN_SET_ENABLED : MSG_GEN_SET_NOT_ENABLED,
+			VUM_NOW);
+	} else {
+	    byte have = 0;
+
+	    if (data) {
+		NotifySelectStateChange *n = MemLock(data);
+
+		if (n->NSSC_selectionType == SDT_TEXT)
+		    have = n->NSSC_deleteableSelection;
+		MemUnlock(data);
+	    }
+	    SC(oself)->SCI_haveSelection = have;
+	}
+	if (SC(oself)->SCI_spellState == SBS_NO_SPELL_ACTIVE)
+	    UpdateUIFromSpellState(oself);
+    }
+    (void) pself;
+    @callsuper();
+}
+
+/* not enabled without a dictionary */
+@method SpellControlClass, MSG_GEN_SET_ENABLED
+{
+    if (CheckIfSpellAvailable())
+	@callsuper();
+    else if (pself->GI_states & GS_ENABLED)
+	@call oself::MSG_GEN_SET_NOT_ENABLED(updateMode);
+}
+
+@method SpellControlClass, MSG_GEN_CONTROL_REBUILD_NORMAL_UI
+{
+    (void) pself;
+    @call oself::MSG_SPEC_UNBUILD_BRANCH(SBF_VIS_PARENT_UNBUILDING);
+    @callsuper();
+    @call oself::MSG_VIS_UPDATE_WIN_GROUP(VUM_NOW);
+}
+
+/* SpellControlExit: the user dictionary saved, the ICBuff gone, the
+ * spell check over */
+@method SpellControlClass, MSG_GEN_CONTROL_NOTIFY_NOT_INTERACTABLE
+{
+    MemHandle icBuff = pself->SCI_ICBuffHan;
+
+    pself->SCI_ICBuffHan = 0;
+    if (icBuff) {
+	ICUpdateUser(icBuff);
+	ResetIgnoreBufferIfDesired(icBuff);
+	(void) ICExit(icBuff);
+    }
+    @call oself::MSG_SC_SPELL_CHECK_ABORTED();
+    @callsuper();
+}
+
+/* SpellControlStart: the check of all, to the end or of the selection */
+static void SpellControlStart(optr o, Message msg)
+{
+    WordFlags f;
+    MemHandle block;
+    SpellCheckOptions opts;
+
+    if (!SpellGetICBuff(o))
+	return;
+    SC(o)->SCI_spellState = msg == MSG_SC_CHECK_SELECTION ?
+	SBS_CHECKING_SELECTION : SBS_CHECKING_DOCUMENT;
+    block = SpellChildBlock(o, &f);
+    SetFeatureEnabled(block, f, SF_CHECK_SELECTION,
+		      @SpellCheckSelectionTrigger, FALSE);
+    SetFeatureEnabled(block, f, SF_CHECK_TO_END, @SpellCheckToEndTrigger,
+		      FALSE);
+    SetFeatureEnabled(block, f, SF_CHECK_ALL, @SpellCheckAllTrigger, FALSE);
+    if (msg == MSG_SC_CHECK_ENTIRE_DOCUMENT)
+	opts = SCSO_BEGINNING_OF_DOCUMENT;
+    else if (msg == MSG_SC_CHECK_TO_END)
+	opts = SCSO_WORD_BOUNDARY_BEFORE_SELECTION;
+    else
+	opts = SCSO_WORD_BOUNDARY_BEFORE_SELECTION | SCO_CHECK_SELECTION;
+    SendSpellCheck(o, opts, 0);
+}
+
+@method SpellControlClass, MSG_SC_CHECK_ENTIRE_DOCUMENT
+{
+    (void) pself;
+    SpellControlStart(oself, MSG_SC_CHECK_ENTIRE_DOCUMENT);
+}
+
+@method SpellControlClass, MSG_SC_CHECK_TO_END
+{
+    (void) pself;
+    SpellControlStart(oself, MSG_SC_CHECK_TO_END);
+}
+
+@method SpellControlClass, MSG_SC_CHECK_SELECTION
+{
+    (void) pself;
+    SpellControlStart(oself, MSG_SC_CHECK_SELECTION);
+}
+
+/* SpellControlReplacementTextUserModified: a replacement typed */
+@method SpellControlClass, MSG_META_TEXT_USER_MODIFIED
+{
+    WordFlags f;
+    MemHandle block = SpellChildBlock(oself, &f);
+
+    (void) obj;
+    if (!block)
+	return;
+    if (SC(oself)->SCI_spellState == SBS_CHECKING_DOCUMENT)
+	SetFeatureEnabled(block, f, SF_REPLACE_ALL, @SpellReplaceAllTrigger,
+			  TRUE);
+    if (f & SF_REPLACE_CURRENT) {
+	SetObjEnabled(block, @SpellReplaceTrigger, TRUE);
+	GiveDefaultToTrigger(block, @SpellReplaceTrigger);
+    }
+    (void) pself;
+}
+
+/* SpellControlSpellCheckAborted: no spell check, the box emptied */
+static void SpellCheckAborted(optr o)
+{
+    MemHandle icBuff = SC(o)->SCI_ICBuffHan, block;
+    WordFlags f;
+    optr t;
+
+    if (icBuff)
+	ICStopCheck(icBuff);
+    SC(o)->SCI_spellState = SBS_NO_SPELL_ACTIVE;
+    UpdateUIFromSpellState(o);
+    block = SpellChildBlock(o, &f);
+    if (!block)
+	return;
+    SetFeatureEnabled(block, f, SF_SKIP, @SpellSkipTrigger, FALSE);
+    SetFeatureEnabled(block, f, SF_SKIP_ALL, @SpellSkipAllTrigger, FALSE);
+    SetFeatureEnabled(block, f, SF_ADD_TO_USER_DICTIONARY,
+		      @SpellAddToUserDictTrigger, FALSE);
+    SetFeatureEnabled(block, f, SF_REPLACE_ALL | SF_REPLACE_CURRENT,
+		      @SpellUnknownText, FALSE);
+    SetFeatureEnabled(block, f, SF_REPLACE_ALL | SF_REPLACE_CURRENT,
+		      @SpellReplaceText, FALSE);
+    SetSuggestionsEnabled(o, FALSE);
+    DisableReplaceTriggers(o);
+    ResetSuggestionList(o);
+    if (f & (SF_REPLACE_ALL | SF_REPLACE_CURRENT)) {
+	t = Child(block, @SpellUnknownText);
+	@call t::MSG_VIS_TEXT_DELETE_ALL();
+	t = Child(block, @SpellReplaceText);
+	@call t::MSG_VIS_TEXT_DELETE_ALL();
+    }
+    if (f & SF_CONTEXT) {
+	t = Child(block, @SpellContext);
+	@call t::MSG_VIS_TEXT_DELETE_ALL();
+    }
+    SetFeatureEnabled(block, f, SF_CHECK_ALL, @SpellCheckAllTrigger, TRUE);
+    if (f & SF_STATUS)
+	SetStatusLine(block, @SpellNoCheckString);
+}
+
+@method SpellControlClass, MSG_SC_SPELL_CHECK_ABORTED
+{
+    (void) pself;
+    SpellCheckAborted(oself);
+}
+
+@method SpellControlClass, MSG_ABORT_ACTIVE_SPELL
+{
+    (void) pself;
+    SpellCheckAborted(oself);
+}
+
+/* SpellControlEndOfDocumentReached: the user dictionary saved; the end
+ * of a word or selection asks to check on to the end, the end of the
+ * document is told and the box goes */
+@method SpellControlClass, MSG_SC_SPELL_CHECK_COMPLETED
+{
+    MemHandle icBuff = SpellGetICBuff(oself);
+    optr app = GeodeGetAppObject(0), name;
+    const char *appName = "";
+    char *s;
+
+    (void) pself;
+    if (icBuff)
+	ICUpdateUser(icBuff);
+    if (result >= SCR_DOCUMENT_CHECKED || !app) {
+	SpellPutupBox(@SpellEntireDocumentCompletedString, SC_NOTIFY);
+	(void) @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	return;
+    }
+    /* queryContinue: the application's name in the question */
+    name = @call oself::MSG_GEN_FIND_MONIKER(TRUE,
+		(VMS_TEXT << VMSF_STYLE_OFFSET) | VMSF_COPY_CHUNK,
+		OptrToHandle(oself));
+    if (name) {
+	VisMoniker *vm = LMemDeref(name);
+
+	if (!(vm->VM_type & VMT_GSTRING))
+	    appName = (const char *) vm + VMWT_text;
+    }
+    MemLock(OptrToHandle(@SpellQueryString));
+    s = LMemDeref(@SpellQueryString);
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+		MSG_SC_FINISHED_CHECK_SELECTION, oself, NULL, NULL, NULL,
+		(char *) appName, s,
+		(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@SpellQueryString));
+    if (name)
+	LMemFree(name);
+}
+
+/* SpellControlFinishedCheckSelection: the answer to the question */
+@method SpellControlClass, MSG_SC_FINISHED_CHECK_SELECTION
+{
+    (void) pself;
+    if (response == IC_YES)
+	@call oself::MSG_SC_CHECK_TO_END();
+    else
+	(void) @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+@method SpellControlClass, MSG_SC_REPLACE_WORD
+{
+    (void) pself;
+    ReplaceCommon(oself, FALSE);
+}
+
+@method SpellControlClass, MSG_SC_REPLACE_ALL
+{
+    (void) pself;
+    ReplaceCommon(oself, TRUE);
+}
+
+/* SpellControlUnknownWordFound: the word shown, its suggestions to be
+ * made, the box up, the context asked for */
+@method SpellControlClass, MSG_SC_UNKNOWN_WORD_FOUND
+{
+    const char *w = (const char *) infoPtr + infoPtr->UWI_charOffset;
+    WordFlags f;
+    MemHandle block, icBuff;
+    SpellErrorFlags ef = 0;
+    SpellErrorFlagsHigh efh = 0;
+    optr t;
+    EventHandle ev;
+
+    pself->SCI_charsLeft = infoPtr->UWI_numChars;
+    block = SpellChildBlock(oself, &f);
+    if (!block || !(f & (SF_REPLACE_ALL | SF_REPLACE_CURRENT)))
+	return;
+    SetObjEnabled(block, @SpellUnknownText, TRUE);
+    SetObjEnabled(block, @SpellReplaceText, TRUE);
+    t = Child(block, @SpellUnknownText);
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(w, 0);
+    @call t::MSG_VIS_TEXT_SELECT_START();
+    ResetSuggestionList(oself);
+    icBuff = SpellGetICBuff(oself);
+    if (icBuff)
+	ICGetErrorFlags(icBuff, &ef, &efh);
+    if (f & SF_STATUS)
+	DisplaySpellStatus(block, ef, efh);
+    if ((ef & SEF_DOUBLE_WORD_ERROR) ||
+	(efh & (SEFH_A_ERROR | SEFH_AN_ERROR))) {
+	/* doTwoWordErrorCommon */
+	if (ef & SEF_DOUBLE_WORD_ERROR)
+	    AdjustWordForDoubleWordError(oself);
+	else
+	    AdjustWordForAAnError(oself);
+	SetFeatureEnabled(block, f, SF_SKIP, @SpellSkipTrigger, TRUE);
+	SetFeatureEnabled(block, f, SF_REPLACE_CURRENT, @SpellReplaceTrigger,
+			  TRUE);
+	SetFeatureEnabled(block, f, SF_SKIP_ALL, @SpellSkipAllTrigger, FALSE);
+	SetFeatureEnabled(block, f, SF_REPLACE_ALL, @SpellReplaceAllTrigger,
+			  FALSE);
+	SetFeatureEnabled(block, f, SF_ADD_TO_USER_DICTIONARY,
+			  @SpellAddToUserDictTrigger, FALSE);
+	SetSuggestionsEnabled(oself, FALSE);
+    } else {
+	SetFeatureEnabled(block, f, SF_SKIP, @SpellSkipTrigger, TRUE);
+	SetFeatureEnabled(block, f, SF_SKIP_ALL, @SpellSkipAllTrigger, TRUE);
+	SetFeatureEnabled(block, f, SF_ADD_TO_USER_DICTIONARY,
+			  @SpellAddToUserDictTrigger, TRUE);
+	SetSuggestionsEnabled(oself, TRUE);
+	DisableReplaceTriggers(oself);
+	SetReplacement(block, w, 0);
+	SelectReplacement(block);
+	if (CheckIfFlagActive("AutoSuggest")) {
+	    optr list = SuggestionList(oself);
+
+	    if (list)
+		@call list::MSG_GEN_ACTIVATE();
+	}
+    }
+    /* giveDefault: the box up, "Skip" its default */
+    @call oself::MSG_GEN_INTERACTION_INITIATE();
+    block = SpellChildBlock(oself, &f);
+    if (!block)
+	return;
+    if (f & SF_SKIP)
+	GiveDefaultToTrigger(block, @SpellSkipTrigger);
+    if (f & SF_CONTEXT) {
+	t = Child(block, @SpellContext);
+	@call t::MSG_VIS_TEXT_DELETE_ALL();
+	ev = @record null::MSG_META_GET_CONTEXT(0,
+			CL_CENTERED_AROUND_SELECTION, MAX_CONTEXT_CHARS,
+			oself);
+	@call oself::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+    }
+}
+
+/* SpellControlIgnoreWord: "Skip All" */
+@method SpellControlClass, MSG_SC_IGNORE_WORD
+{
+    char w[SPELL_MAX_WORD_LENGTH];
+    MemHandle icBuff;
+
+    (void) pself;
+    (void) GetUnknownWord(oself, w);
+    icBuff = SpellGetICBuff(oself);
+    if (!icBuff)
+	return;
+    if (CheckWildcard(w)) {
+	SetNumCharsAndSend(oself, SCSO_END_OF_SELECTION);
+	return;
+    }
+    ICIgnore(icBuff, w);
+    ContinueSpellCheck(oself);
+}
+
+/* SpellControlAddUnknownWordToUserDictionary */
+@method SpellControlClass, MSG_SC_ADD_UNKNOWN_WORD_TO_USER_DICTIONARY
+{
+    char w[SPELL_MAX_WORD_LENGTH];
+    MemHandle icBuff;
+    SpellResult sr = IC_RET_OK;
+    UserResult ur = 0;
+
+    (void) pself;
+    (void) GetUnknownWord(oself, w);
+    icBuff = SpellGetICBuff(oself);
+    if (!icBuff)
+	return;
+    if (CheckWildcard(w)) {
+	SpellPutupBox(@SpellUserDictAddWildcardString, SC_ERROR);
+	return;
+    }
+    ICAddUser(icBuff, w, &sr, &ur);
+    if (sr == IC_RET_OK)
+	ICUpdateUser(icBuff);
+    SendChangeNotification(oself);
+    if (sr != IC_RET_OK) {
+	SpellPutupBox(ur == UR_USER_DICT_FULL ? @SpellUserDictFullString :
+		      @SpellUserDictAddGenericString, SC_ERROR);
+	return;
+    }
+    ContinueSpellCheck(oself);
+}
+
+/* "Skip" */
+@method SpellControlClass, MSG_SC_SKIP_WORD
+{
+    (void) pself;
+    SetNumCharsAndSend(oself, SCSO_END_OF_SELECTION);
+}
+
+/* SpellControlDismissInteraction: the skipped words forgotten, if
+ * wanted */
+@method SpellControlClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    if (command == IC_DISMISS)
+	ResetIgnoreBufferIfDesired(pself->SCI_ICBuffHan);
+    return @callsuper();
+}
+
+/* SpellControlInteractionInitiate: the box up; with [Text]
+ * AutoCheckSelections, a spell check started (of the selection, if
+ * there is one) */
+@method SpellControlClass, MSG_GEN_INTERACTION_INITIATE
+{
+    WordFlags f;
+    Message msg = MSG_SC_CHECK_ENTIRE_DOCUMENT;
+    optr app;
+
+    @callsuper();
+    if (SC(oself)->SCI_spellState != SBS_NO_SPELL_ACTIVE)
+	return;
+    (void) SpellChildBlock(oself, &f);
+    if (!(f & SF_SIMPLE_MODAL_BOX)) {
+	if (!(f & SF_CHECK_SELECTION) ||
+	    !CheckIfFlagActive("AutoCheckSelections"))
+	    return;
+	if (SC(oself)->SCI_haveSelection)
+	    msg = MSG_SC_CHECK_SELECTION;
+    }
+    app = GeodeGetAppObject(0);
+    if (app)
+	@call app::MSG_GEN_APPLICATION_IGNORE_INPUT();
+    if (msg == MSG_SC_CHECK_SELECTION)
+	@call oself::MSG_SC_CHECK_SELECTION();
+    else
+	@call oself::MSG_SC_CHECK_ENTIRE_DOCUMENT();
+    if (app)
+	@send, forceQueue app::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+    (void) pself;
+}
+
+@method SpellControlClass, MSG_SC_GET_IC_BUFF
+{
+    return pself->SCI_ICBuffHan;
+}
+
+/* AddGeometryHint */
+static void AddGeometryHint(MemHandle block, optr res, word hint)
+{
+    optr o = Child(block, res);
+
+    @call o::MSG_GEN_ADD_GEOMETRY_HINT(hint, 0, VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* DestroyBXSI */
+static void DestroyChild(MemHandle block, optr res)
+{
+    optr o = Child(block, res);
+
+    @call o::MSG_GEN_DESTROY(VUM_NOW, 0);
+}
+
+/* SpellControlGenerateUI: (a dialog) placed near the bottom of its
+ * parent; the parts of the features not there destroyed, the context's
+ * storage made */
+@method SpellControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    WordFlags f;
+    MemHandle block;
+
+    if (pself->GII_visibility == GIV_DIALOG) {
+	SpecWinSizePair *p = ObjVarAddData(oself,
+				HINT_POSITION_WINDOW_AT_RATIO_OF_PARENT,
+				sizeof(SpecWinSizePair));
+
+	p->SWSP_x = SWSS_RATIO | (PCT_5 - 10);
+	p->SWSP_y = SWSS_RATIO | PCT_90;
+	@call oself::MSG_SPEC_SCAN_GEOMETRY_HINTS();
+    }
+    @callsuper();
+    block = SpellChildBlock(oself, &f);
+    if (!block)
+	return;
+    if (!(f & SF_SIMPLE_MODAL_BOX)) {
+	if (f & SF_SKIP)
+	    DestroyChild(block, @SpellSkipExplain);
+	if (f & SF_REPLACE_CURRENT)
+	    DestroyChild(block, @SpellReplaceExplain);
+    } else {
+	DestroyChild(block, (f & SF_SUGGESTIONS) ? @SpellSuggestList :
+		     @SpellSuggestGroup);
+	if (f & SF_SKIP)
+	    AddGeometryHint(block, @SpellSkipTrigger,
+			    HINT_EXPAND_WIDTH_TO_FIT_PARENT);
+	if (f & SF_REPLACE_CURRENT)
+	    AddGeometryHint(block, @SpellReplaceTrigger,
+			    HINT_EXPAND_WIDTH_TO_FIT_PARENT);
+	if (f & SF_SUGGESTIONS)
+	    AddGeometryHint(block, @SpellSuggestGroup,
+			    HINT_EXPAND_WIDTH_TO_FIT_PARENT);
+    }
+    if (f & SF_CONTEXT) {
+	optr t = Child(block, @SpellContext);
+
+	@call t::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS, 0);
+    } else if (f & (SF_REPLACE_ALL | SF_REPLACE_CURRENT)) {
+	optr t = Child(block, @SpellUnknownText);
+
+	@call t::MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+}
+
+/* AppendEllipsis */
+static void AppendEllipsis(optr t)
+{
+    char e[2];
+
+    e[0] = (char) C_ELLIPSIS;
+    e[1] = 0;
+    @call t::MSG_VIS_TEXT_APPEND_PTR(e, 1);
+}
+
+/* SpellControlContext: the text around the unknown word, the word
+ * underlined (HighlightSelection) */
+@method SpellControlClass, MSG_META_CONTEXT
+{
+    ContextData *cd;
+    char *s;
+    WordFlags f;
+    MemHandle block;
+    optr t;
+    dword start, end;
+
+    if (pself->SCI_spellState == SBS_NO_SPELL_ACTIVE) {
+	MemFree(data);
+	return;
+    }
+    block = SpellChildBlock(oself, &f);
+    if (!block || !(f & SF_CONTEXT)) {
+	MemFree(data);
+	return;
+    }
+    cd = MemLock(data);
+    for (s = (char *) (cd + 1); *s; s++)
+	if ((byte) *s < C_SPACE)
+	    *s = C_SPACE;
+    t = Child(block, @SpellContext);
+    @call t::MSG_META_SUSPEND();
+    @call t::MSG_VIS_TEXT_DELETE_ALL();
+    if (cd->CD_range.VTR_start) {
+	cd->CD_selection.VTR_start++;
+	cd->CD_selection.VTR_end++;
+	AppendEllipsis(t);
+    }
+    @call t::MSG_VIS_TEXT_APPEND_PTR((char *) (cd + 1), 0);
+    if (cd->CD_range.VTR_end != cd->CD_numChars)
+	AppendEllipsis(t);
+    /* HighlightSelection: no styles, the word underlined */
+    @call t::MSG_VIS_TEXT_SET_TEXT_STYLE(0xffff, 0, 0xff, 0,
+					 TEXT_ADDRESS_PAST_END, 0);
+    start = cd->CD_selection.VTR_start - cd->CD_range.VTR_start;
+    end = cd->CD_selection.VTR_end - cd->CD_range.VTR_start;
+    @call t::MSG_VIS_TEXT_SET_TEXT_STYLE(0, 0, 0, TS_UNDERLINE, end, start);
+    @call t::MSG_META_UNSUSPEND();
+    MemUnlock(data);
+    /* (the asm left the block; nothing else frees it) */
+    MemFree(data);
+}

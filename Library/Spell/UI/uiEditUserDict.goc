@@ -1,0 +1,489 @@
+/*
+ * uiEditUserDict.goc -- after uiEditUserDict.asm:
+ * EditUserDictionaryControlClass, the controller that edits the user
+ * dictionary: a list of its words (from ICBuildUserList), a word to
+ * add, the selected one to delete.  The other controllers and boxes
+ * hear of a change through the GCNSLT_DICTIONARY list.  No floppy based
+ * user dictionary (FLOPPY_BASED_USER_DICT); the user dictionary kept on
+ * disk (CONSISTENT_USER_DICT).
+ */
+@include "spellInt.goh"
+@include "spellUI.goh"
+
+@classdecl EditUserDictionaryControlClass;
+
+/* ---- the build info ---- */
+
+static GenControlChildInfo eudcChildren[1];
+static GenControlFeaturesInfo eudcFeatures[1];
+static GenControlChildInfo eudcTools[1];
+static GenControlFeaturesInfo eudcToolFeatures[1];
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    eudcChildren[0].GCCI_object = OptrToChunk(@EditDictionaryGroup);
+    eudcChildren[0].GCCI_featureMask = EUDF_EDIT_USER_DICTIONARY;
+    eudcChildren[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    eudcFeatures[0].GCFI_object = OptrToChunk(@EditDictionaryGroup);
+    eudcFeatures[0].GCFI_name = @EditUserDictionaryName;
+    eudcFeatures[0].GCFI_flags = 0;
+    eudcTools[0].GCCI_object = OptrToChunk(@EditUserDictToolTrigger);
+    eudcTools[0].GCCI_featureMask = EUDTF_EDIT_USER_DICTIONARY;
+    eudcTools[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    eudcToolFeatures[0].GCFI_object = OptrToChunk(@EditUserDictToolTrigger);
+    eudcToolFeatures[0].GCFI_name = @SpellName;
+    eudcToolFeatures[0].GCFI_flags = 0;
+}
+
+@method EditUserDictionaryControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_initFileKey = "editUserDictionary";
+    info->GCBI_controllerName = @EditUserDictionaryName;
+    info->GCBI_dupBlock = OptrToHandle(@EditDictionaryGroup);
+    info->GCBI_childList = eudcChildren;
+    info->GCBI_childCount = ARRAY_LEN(eudcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = eudcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(eudcFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = EUDC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@EditUserDictToolTrigger);
+    info->GCBI_toolList = eudcTools;
+    info->GCBI_toolCount = ARRAY_LEN(eudcTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = eudcToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(eudcToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = EUDC_DEFAULT_TOOLBOX_FEATURES;
+    info->GCBI_helpContext = "dbEditDict";
+}
+
+/* ---- utilities ---- */
+
+static EditUserDictionaryControlInstance *EUDC(optr o)
+{
+    return (EditUserDictionaryControlInstance *) ObjDerefGen(o);
+}
+
+static optr Child(MemHandle block, optr res)
+{
+    return ConstructOptr(block, OptrToChunk(res));
+}
+
+static void SetObjEnabled(MemHandle block, optr res, Boolean enable)
+{
+    optr o = Child(block, res);
+
+    if (enable)
+	@call o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+#define EUDC_ERROR	((CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) | \
+			 (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET) | \
+			 CDBF_SYSTEM_MODAL)
+
+/* GetWordFromUserDictionaryList: word n of the list (it remembers the
+ * last one found, the next is near) */
+static void GetWordFromUserDictionaryList(MemHandle list, word n,
+					  char *dest)
+{
+    UserDictionaryListInfo *h = MemLock(list);
+    const char *base = (const char *) h, *p;
+    word i, len;
+
+    if (n >= h->UDLI_numEntries) {
+	dest[0] = 0;
+	MemUnlock(list);
+	return;
+    }
+    if (n >= h->UDLI_lastFoundIndex) {
+	p = base + h->UDLI_lastFoundPtr;
+	i = h->UDLI_lastFoundIndex;
+    } else {
+	p = base + sizeof(UserDictionaryListInfo);
+	i = 0;
+    }
+    for (; i < n; i++)
+	while (*p++)
+	    ;
+    h->UDLI_lastFoundIndex = n;
+    h->UDLI_lastFoundPtr = (word) (p - base);
+    for (len = 0; p[len] && len < SPELL_MAX_WORD_LENGTH - 1; len++)
+	dest[len] = p[len];
+    dest[len] = 0;
+    MemUnlock(list);
+}
+
+/* FindStringInUserDictionaryList: the index of a word (0 if it is not
+ * there) */
+static word FindStringInUserDictionaryList(MemHandle list, const char *w)
+{
+    UserDictionaryListInfo *h = MemLock(list);
+    const char *p = (const char *) (h + 1);
+    word i, j, r = 0;
+
+    for (i = 0; i < h->UDLI_numEntries; i++) {
+	for (j = 0; w[j] && w[j] == p[j]; j++)
+	    ;
+	if (w[j] == p[j]) {
+	    r = i;
+	    break;
+	}
+	while (*p++)
+	    ;
+    }
+    MemUnlock(list);
+    return r;
+}
+
+/* SendChangeNotification: MSG_NOTIFY_USER_DICT_CHANGE to the dictionary
+ * list, from this block (also of the spell controller) */
+void SendChangeNotification(optr o)
+{
+    EventHandle ev = @record null::MSG_NOTIFY_USER_DICT_CHANGE(
+					OptrToHandle(o), 0);
+
+    (void) GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_DICTIONARY, ev, 0,
+		       0);
+}
+
+/* FreeEditBuff */
+static void FreeEditBuff(optr o)
+{
+    MemHandle list = EUDC(o)->EUDCI_userDictList;
+
+    EUDC(o)->EUDCI_userDictList = 0;
+    if (list)
+	MemFree(list);
+}
+
+/* the list's selection told to the controller */
+static void ListSendStatus(optr list)
+{
+    @call list::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+/* ResetUserDictList: the list of the words built again and shown, the
+ * first selected */
+static void ResetUserDictList(optr o)
+{
+    WordFlags f;
+    MemHandle block = SpellChildBlock(o, &f), icBuff, list = 0;
+    word n = 0;
+    optr l;
+
+    if (!block)
+	return;
+    icBuff = EUDC(o)->EUDCI_icBuff;
+    if (icBuff) {
+	list = ICBuildUserList(icBuff);
+	if (list) {
+	    UserDictionaryListInfo *h = MemLock(list);
+
+	    n = h->UDLI_numEntries;
+	    MemUnlock(list);
+	}
+    }
+    EUDC(o)->EUDCI_userDictList = list;
+    l = Child(block, @EditDictionaryList);
+    @call l::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n);
+    if (n)
+	@call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    else
+	@call l::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    ListSendStatus(l);
+}
+
+/* ---- methods ---- */
+
+/* EditUserDictionaryControlRequestAlternate: a word as an item's
+ * moniker */
+@method EditUserDictionaryControlClass,
+	MSG_EUDC_GET_USER_DICTIONARY_LIST_MONIKER
+{
+    char w[SPELL_MAX_WORD_LENGTH];
+
+    w[0] = 0;
+    if (pself->EUDCI_userDictList)
+	GetWordFromUserDictionaryList(pself->EUDCI_userDictList, item, w);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, w);
+}
+
+/* EditUserDictionaryControlDetach: the list and the ICBuff gone (the
+ * user dictionary saved) */
+static void EditDetach(optr o)
+{
+    MemHandle icBuff;
+
+    FreeEditBuff(o);
+    icBuff = EUDC(o)->EUDCI_icBuff;
+    EUDC(o)->EUDCI_icBuff = 0;
+    if (icBuff) {
+	ICUpdateUser(icBuff);
+	(void) ICExit(icBuff);
+    }
+}
+
+@method EditUserDictionaryControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    @callsuper();
+    EditDetach(oself);
+}
+
+@method EditUserDictionaryControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    (void) pself;
+    @callsuper();
+    EditDetach(oself);
+}
+
+@method EditUserDictionaryControlClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    (void) pself;
+    @callsuper();
+    (void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_DICTIONARY);
+}
+
+@method EditUserDictionaryControlClass,
+	MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    (void) pself;
+    @callsuper();
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_DICTIONARY);
+}
+
+/* EditUserDictionaryControlUpdateSelectedWord: the word selected as the
+ * new word, "Delete" enabled; none selected: "Add" by the new word */
+@method EditUserDictionaryControlClass, MSG_EUDC_UPDATE_SELECTED_WORD
+{
+    char w[SPELL_MAX_WORD_LENGTH];
+    MemHandle list = pself->EUDCI_userDictList;
+    MemHandle block = SpellChildBlock(oself, NULL);
+    word sel = GIGS_NONE;
+    optr l, t;
+
+    if (!block)
+	return;
+    l = Child(block, @EditDictionaryList);
+    t = Child(block, @EditDictionaryNewWord);
+    if (list)
+	sel = @call l::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (!list || sel == GIGS_NONE) {
+	dword size = @call t::MSG_VIS_TEXT_GET_TEXT_SIZE();
+
+	SetObjEnabled(block, @EditDictionaryAddWordTrigger, size != 0);
+	SetObjEnabled(block, @EditDictionaryDeleteSelectedWordTrigger, FALSE);
+	return;
+    }
+    GetWordFromUserDictionaryList(list, sel, w);
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(w, 0);
+    @call t::MSG_VIS_TEXT_SELECT_ALL();
+    SetObjEnabled(block, @EditDictionaryAddWordTrigger, FALSE);
+    SetObjEnabled(block, @EditDictionaryDeleteSelectedWordTrigger, TRUE);
+}
+
+/* EditUserDictionaryControlGenerateUI: the ICBuff and the list; none:
+ * the box goes */
+@method EditUserDictionaryControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    WordFlags f;
+    MemHandle block;
+    optr t;
+
+    (void) pself;
+    @callsuper();
+    block = SpellChildBlock(oself, &f);
+    if (!block || !(f & EUDF_EDIT_USER_DICTIONARY))
+	return;
+    if (!EditGetICBuff(oself)) {
+	@send, forceQueue, insertAtFront
+	    oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	return;
+    }
+    if (!EUDC(oself)->EUDCI_userDictList)
+	ResetUserDictList(oself);
+    t = Child(block, @EditDictionaryNewWord);
+    @call t::MSG_VIS_TEXT_SELECT_ALL();
+}
+
+/* EditUserDictionaryInitiate: the list made again (the user dictionary
+ * on disk may have changed) */
+@method EditUserDictionaryControlClass, MSG_GEN_INTERACTION_INITIATE
+{
+    (void) pself;
+    if (!EditGetICBuff(oself))
+	return;
+    FreeEditBuff(oself);
+    ResetUserDictList(oself);
+    @callsuper();
+}
+
+/* EditUserDictionaryControlDeleteSelectedWordFromUserDictionary */
+@method EditUserDictionaryControlClass,
+	MSG_EUDC_DELETE_SELECTED_WORD_FROM_USER_DICTIONARY
+{
+    char w[SPELL_MAX_WORD_LENGTH];
+    MemHandle block = SpellChildBlock(oself, NULL), icBuff;
+    SpellResult sr = IC_RET_OK;
+    UserResult ur = 0;
+    word sel;
+    optr l;
+
+    if (!block || !pself->EUDCI_userDictList || !pself->EUDCI_icBuff)
+	return;
+    l = Child(block, @EditDictionaryList);
+    sel = @call l::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel != GIGS_NONE) {
+	GetWordFromUserDictionaryList(EUDC(oself)->EUDCI_userDictList, sel,
+				      w);
+	icBuff = EUDC(oself)->EUDCI_icBuff;
+	ICDeleteUser(icBuff, w, &sr, &ur);
+	if (sr == IC_RET_OK)
+	    ICUpdateUser(icBuff);
+	if (sr != IC_RET_OK) {
+	    SpellPutupBox(@SpellUserDictDeleteGenericString, EUDC_ERROR);
+	    return;
+	}
+	SendChangeNotification(oself);
+	FreeEditBuff(oself);
+	EUDC(oself)->EUDCI_userDictList = ICBuildUserList(icBuff);
+	@call l::MSG_GEN_DYNAMIC_LIST_REMOVE_ITEMS(sel, 1);
+    }
+    @call l::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    ListSendStatus(l);
+}
+
+/* EditUserDictionaryControlAddNewWordToUserDictionary */
+@method EditUserDictionaryControlClass,
+	MSG_EUDC_ADD_NEW_WORD_TO_USER_DICTIONARY
+{
+    char w[SPELL_MAX_WORD_LENGTH];
+    MemHandle block = SpellChildBlock(oself, NULL), icBuff, list;
+    SpellResult sr = IC_RET_OK;
+    UserResult ur = 0;
+    word n, at;
+    optr t, l;
+
+    if (!block || !pself->EUDCI_icBuff)
+	return;
+    SetObjEnabled(block, @EditDictionaryAddWordTrigger, FALSE);
+    t = Child(block, @EditDictionaryNewWord);
+    @call t::MSG_VIS_TEXT_SELECT_ALL();
+    @call t::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    w[0] = 0;
+    if (!@call t::MSG_VIS_TEXT_GET_ALL_PTR(w)) {
+	SpellPutupBox(@SpellNoNewWordString, EUDC_ERROR);
+	return;
+    }
+    icBuff = EUDC(oself)->EUDCI_icBuff;
+    ICAddUser(icBuff, w, &sr, &ur);
+    if (sr == IC_RET_OK)
+	ICUpdateUser(icBuff);
+    if (sr != IC_RET_OK) {
+	SpellPutupBox(ur == UR_USER_DICT_FULL ? @SpellUserDictFullString :
+		      ur == UR_WORD_ALREADY_ADDED ?
+		      @SpellUserDictWordAlreadyAddedString :
+		      @SpellUserDictAddGenericString, EUDC_ERROR);
+	return;
+    }
+    SendChangeNotification(oself);
+    FreeEditBuff(oself);
+    list = ICBuildUserList(icBuff);
+    EUDC(oself)->EUDCI_userDictList = list;
+    n = 0;
+    at = 0;
+    if (list) {
+	UserDictionaryListInfo *h = MemLock(list);
+
+	n = h->UDLI_numEntries;
+	MemUnlock(list);
+	at = FindStringInUserDictionaryList(list, w);
+    }
+    l = Child(block, @EditDictionaryList);
+    @call l::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n);
+    @call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(at, FALSE);
+    ListSendStatus(l);
+}
+
+/* EditUserDictionaryControlUserDictChangeNotification: another changed
+ * the user dictionary; the ICBuff and the list made again */
+@method EditUserDictionaryControlClass, MSG_NOTIFY_USER_DICT_CHANGE
+{
+    MemHandle icBuff;
+
+    if (sendingSpellBox != OptrToHandle(oself)) {
+	icBuff = pself->EUDCI_icBuff;
+	pself->EUDCI_icBuff = 0;
+	if (icBuff)
+	    (void) ICExit(icBuff);
+	(void) EditGetICBuff(oself);
+	if (EUDC(oself)->EUDCI_userDictList) {
+	    FreeEditBuff(oself);
+	    ResetUserDictList(oself);
+	}
+    }
+    @callsuper();
+}
+
+/* EditUserDictionaryControlReplacementTextUserModified: a new word
+ * typed, the selection of the list gone */
+@method EditUserDictionaryControlClass, MSG_META_TEXT_USER_MODIFIED
+{
+    MemHandle block = SpellChildBlock(oself, NULL);
+    optr l, t;
+    dword size;
+
+    (void) pself;
+    if (!block || OptrToChunk(obj) != OptrToChunk(@EditDictionaryNewWord))
+	return;
+    l = Child(block, @EditDictionaryList);
+    @call l::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    ListSendStatus(l);
+    t = Child(block, @EditDictionaryNewWord);
+    size = @call t::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    @call oself::MSG_META_TEXT_EMPTY_STATUS_CHANGED(t, size != 0);
+}
+
+/* EditUserDictionaryControlReplacementTextEmptyStatusChanged: "Add" by
+ * a typed new word */
+@method EditUserDictionaryControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    MemHandle block = SpellChildBlock(oself, NULL);
+    Boolean modified;
+
+    (void) pself;
+    if (!block || OptrToChunk(object) != OptrToChunk(@EditDictionaryNewWord))
+	return;
+    modified = @call object::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE();
+    SetObjEnabled(block, @EditDictionaryAddWordTrigger,
+		  modified && hasTextFlag);
+}
+
+/* EditUserDictionaryControlDismiss: the user dictionary saved, the
+ * ICBuff gone, the output told */
+@method EditUserDictionaryControlClass, MSG_VIS_CLOSE
+{
+    MemHandle icBuff;
+    EventHandle ev;
+
+    @callsuper();
+    icBuff = EUDC(oself)->EUDCI_icBuff;
+    EUDC(oself)->EUDCI_icBuff = 0;
+    if (icBuff) {
+	ICUpdateUser(icBuff);
+	(void) ICExit(icBuff);
+    }
+    ev = @record null::MSG_META_EDIT_USER_DICTIONARY_COMPLETED();
+    @call oself::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+    (void) pself;
+}

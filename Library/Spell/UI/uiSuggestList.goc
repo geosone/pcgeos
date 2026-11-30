@@ -1,0 +1,172 @@
+/*
+ * uiSuggestList.goc -- after uiSuggestList.asm: SuggestListClass, the
+ * dynamic list of the spell box's suggestions.  It gets the ICBuff of
+ * its spell controller, has the alternates of the unknown word made
+ * (ST_CORRECT) and puts the one the user picks into the "Change To:"
+ * field.  (The GPC_SPELL variant of the asm, as local.mk builds it.)
+ */
+@include "spellInt.goh"
+@include "spellUI.goh"
+
+@classdecl SuggestListClass;
+
+/* CallSpellControl: the spell controller above the list */
+optr SuggestListSpellControl(optr list)
+{
+    return @call list::MSG_GEN_GUP_FIND_OBJECT_OF_CLASS(
+				(ClassStruct *) &SpellControlClass);
+}
+
+/* an object of the list's block (the spell box) */
+static optr InBlock(optr list, optr res)
+{
+    return ConstructOptr(OptrToHandle(list), OptrToChunk(res));
+}
+
+static SuggestListInstance *SL(optr o)
+{
+    return (SuggestListInstance *) ObjDerefGen(o);
+}
+
+static WordFlags ControlFeatures(optr control)
+{
+    GenControlGetFeaturesReturn r;
+
+    memset(&r, 0, sizeof(r));
+    if (control)
+	@call control::MSG_GEN_CONTROL_GET_NORMAL_FEATURES(&r);
+    return r.GCSR_features;
+}
+
+/* SuggestListSelectEntry: the suggestion picked, as the replacement */
+@method SuggestListClass, MSG_SUGGEST_LIST_SELECT_ENTRY
+{
+    char source[SPELL_MAX_WORD_LENGTH], alt[SPELL_MAX_WORD_LENGTH];
+    MemHandle icBuff = pself->SLI_icBuff;
+    optr unknown, replace;
+    word sel;
+    VisTextReplaceParameters p;
+
+    (void) selection; (void) numSelections; (void) stateFlags;
+    if (!(ControlFeatures(ObjBlockGetOutput(OptrToHandle(oself))) &
+	  (SF_REPLACE_ALL | SF_REPLACE_CURRENT)) || !icBuff)
+	return;
+    sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    unknown = InBlock(oself, @SpellUnknownText);
+    source[0] = 0;
+    (void) @call unknown::MSG_VIS_TEXT_GET_ALL_PTR(source);
+    if (!source[0])
+	return;
+    alt[0] = 0;
+    ICGetAlternate(icBuff, sel, source, alt);
+    if (!alt[0])
+	return;
+    /* (a user modification: the controller enables its replace
+     * triggers) */
+    replace = InBlock(oself, @SpellReplaceText);
+    memset(&p, 0, sizeof(p));
+    p.VTRP_range.VTR_start = 0;
+    p.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
+    p.VTRP_insCount = (dword) INSERT_COMPUTE_TEXT_LENGTH << 16;
+    p.VTRP_textReference.TR_type = TRT_POINTER;
+    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = alt;
+    p.VTRP_flags = VTRF_USER_MODIFICATION;
+    (void) @call replace::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+    @call replace::MSG_VIS_TEXT_SELECT_ALL();
+    @call replace::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* SuggestListGetSuggestion: the moniker of an item, an alternate or
+ * "No Suggestions Found" (not enabled) */
+@method SuggestListClass, MSG_SUGGEST_LIST_GET_SUGGESTION
+{
+    char source[SPELL_MAX_WORD_LENGTH], alt[SPELL_MAX_WORD_LENGTH];
+    MemHandle icBuff = pself->SLI_icBuff;
+    ReplaceItemMonikerFlags flags = 0;
+    optr unknown;
+
+    if (icBuff && ICGetNumAlts(icBuff)) {
+	unknown = InBlock(oself, @SpellUnknownText);
+	source[0] = 0;
+	(void) @call unknown::MSG_VIS_TEXT_GET_ALL_PTR(source);
+	alt[0] = 0;
+	ICGetAlternate(icBuff, item, source, alt);
+    } else {
+	optr s = @SpellNoSuggestionsString;
+	const char *p;
+	word i = 0;
+
+	MemLock(OptrToHandle(s));
+	p = LMemDeref(s);
+	while (p[i] && i < SPELL_MAX_WORD_LENGTH - 1) {
+	    alt[i] = p[i];
+	    i++;
+	}
+	alt[i] = 0;
+	MemUnlock(OptrToHandle(s));
+	flags = RIMF_NOT_ENABLED;
+    }
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER(item, flags, 0, 0,
+				0, VMDT_TEXT, VMST_FPTR,
+				(VisMonikerSource) (uintptr_t) alt);
+}
+
+/* SuggestListReset: no items, no ICBuff; the suggestions made again
+ * (GPC_SPELL: at once, the first selected and taken) */
+@method SuggestListClass, MSG_SUGGEST_LIST_RESET
+{
+    pself->GIGI_destination = oself;
+    pself->SLI_icBuff = 0;
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+    @send, forceQueue oself::MSG_SUGGEST_LIST_GENERATE_SUGGESTIONS();
+    @send, forceQueue oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0,
+								     FALSE);
+    @send, forceQueue oself::MSG_SUGGEST_LIST_SELECT_ENTRY(0, 1, 0);
+}
+
+/* SuggestListGenerateSuggestions: the alternates of the unknown word,
+ * if the list is enabled and has none yet */
+@method SuggestListClass, MSG_SUGGEST_LIST_GENERATE_SUGGESTIONS
+{
+    optr control, app = GeodeGetAppObject(0);
+    MemHandle icBuff;
+    word n;
+    WordFlags f;
+
+    if (!(pself->GI_states & GS_ENABLED) || pself->SLI_icBuff)
+	return;
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+    control = SuggestListSpellControl(oself);
+    icBuff = control ? @call control::MSG_SC_GET_IC_BUFF() : 0;
+    SL(oself)->SLI_icBuff = icBuff;
+    if (!icBuff) {
+	if (app)
+	    @call app::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+	return;
+    }
+    HandleP(icBuff);
+    ICSetTask(icBuff, ST_CORRECT);
+    /* (as long as alternates are found) */
+    while (ICSpl(icBuff, "") == IC_RET_FOUND)
+	;
+    HandleV(icBuff);
+    n = ICGetNumAlts(icBuff);
+    f = ControlFeatures(control);
+    if (!n && (f & SF_SIMPLE_MODAL_BOX)) {
+	SpellPutupBox(@SpellExplicitNoSuggestionsString,
+		      (CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+		      (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+	control = GenFindParent(oself);
+	(void) @call control::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    } else {
+	/* (none: the one "No Suggestions Found") */
+	@call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n ? n : 1);
+	if (f & SF_SIMPLE_MODAL_BOX) {
+	    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+	    @call oself::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	}
+    }
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+}

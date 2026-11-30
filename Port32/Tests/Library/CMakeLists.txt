@@ -62,7 +62,7 @@ geos_add_test(library.ui.motif test_ui_motif DISPLAY)
 # "[ui] execOnStartup" with a document window
 geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
-                        color
+                        color spell
                         sound stream tsnddrv truetype cooper
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
@@ -70,6 +70,10 @@ geos_add_test(library.ui.boot test_ui_boot DISPLAY)
 # the same with the menu bar in the header of a maximized window
 # (windowOptions UIWO_COMBINE_HEADER_AND_MENU_IN_MAXIMIZED_WINDOWS)
 geos_add_test(library.ui.boot.menuhdr test_ui_boot DISPLAY menuhdr)
+# the spell check controller (Library/Spell/UI) on the test's Hunspell
+# dictionaries of the GAPI test (none in the build: nothing checked)
+geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell
+              ${GEOS_TESTS_SRC}/Gapi/spell)
 
 # the PostScript translation library (Library/Trans/Graphics/Vector/EPS),
 # with Berkeley for the metrics of its text; the TrueType font driver

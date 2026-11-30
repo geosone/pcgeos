@@ -20,6 +20,7 @@ library text
 library styles
 library ruler
 library color
+library spell
 resource UBAppObjects object
 resource UBAskTemplate object
 resource UBCtlUI object

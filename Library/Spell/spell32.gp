@@ -5,18 +5,26 @@
 # The entry numbers are those of spell.gp.  The asm routines took
 # registers; their C stubs (ICCHECKWORD ...) are the C routines under
 # further entries.  Not in C yet, so skipped: Hyphenate (IH), the
-# controllers (UI) and the thesaurus (ET).
+# thesaurus controller (UI/thesCtrl.asm) and the thesaurus (ET).
 #
 ##############################################################################
 name	spell.lib
 type	library, single
 entry	SpellEntry
 library	geos
+library	ui
 library	text
 longname	"Spell Check Library"
 tokenchars	"SPLL"
 tokenid		0
 nosort
+
+resource Strings lmem read-only shared
+resource EditUserDictControlUI ui-object read-only shared
+resource SpellControlToolboxUI ui-object read-only shared
+resource AppTCMonikerResource lmem read-only shared
+resource SpellControlUI ui-object read-only shared
+resource ControlStrings lmem read-only shared
 
 export	ICCheckWord
 export	ICGetTextOffsets
@@ -42,9 +50,11 @@ export	ICStopCheck
 # Hyphenate
 skip	1
 
-# ThesControlClass SpellControlClass EditUserDictionaryControlClass
-# SuggestListClass
-skip	4
+# ThesControlClass
+skip	1
+export	SpellControlClass
+export	EditUserDictionaryControlClass
+export	SuggestListClass
 
 incminor
 

@@ -265,7 +265,10 @@ Ordered by dependency, each with host-side tests under `linux`:
        TextSetHyphenationCall; ctest `library.spell` runs it in textobj,
        steps 55 to 59, with a hand-made stand-in for the SpellControl);
     4. the controllers (`UI/`: SpellControl, SuggestList, the user
-       dictionary's editor);
+       dictionary's editor; done, the GPC_SPELL variant local.mk builds,
+       with the text object's MSG_META_GET_CONTEXT for the box's
+       context and uic -g's structures over more lines; ctest
+       `library.ui.boot.spell`, steps 386 to 389);
     5. hyphenation (`IH/`, libhyphen through GAPI);
     6. the thesaurus (`ET/`, ThesControl; MyThes through GAPI).
   - dos32 needs Hunspell built with DJGPP. The i386 build needs a

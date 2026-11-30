@@ -24,6 +24,7 @@
 #include <sysstats.h>
 #include <system.h>
 #include "ghal.h"
+#include "gapi.h"
 #include <sound.h>
 #include <Internal/soundDrv.h>
 #include "tsnddrv.h"
@@ -35,14 +36,14 @@
 extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   hostvid_geode[], vidmem_geode[], berkeley_fnt[],
 			   text_geode[], styles_geode[], sound_geode[], ruler_geode[],
-			   color_geode[],
+			   color_geode[], spell_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
 			   cooper_ttf[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
 			   text_geode_size, styles_geode_size, sound_geode_size,
-			   ruler_geode_size, color_geode_size,
+			   ruler_geode_size, color_geode_size, spell_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
 			   truetype_geode_size, cooper_ttf_size;
 
@@ -126,6 +127,7 @@ typedef struct {
     word		UBS_colorOuts;
     word		UBS_thc;
     word		UBS_src;
+    word		UBS_spell;
 } UBState;
 
 static int fails;
@@ -345,6 +347,9 @@ int main(int argc, char **argv)
      * (windowOptions: UIWO_COMBINE_HEADER_AND_MENU_IN_MAXIMIZED_WINDOWS
      * set), steps 319, 320 only */
     int menuHdr = argc > 1 && !strcmp(argv[1], "menuhdr");
+    /* "spell" <dictionaries>: the spell check controller, steps 386 to
+     * 389, on the test's Hunspell dictionary gx_UT */
+    int spell = argc > 2 && !strcmp(argv[1], "spell");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -408,6 +413,12 @@ int main(int argc, char **argv)
 		 /* (variant 14: the menus in the header when maximized) */
 		 atoi(getenv("UIBOOT_REF")) == 14 ? "26720" : "2048");
 	Put("geos.ini", refIni, strlen(refIni));
+    } else if (spell) {
+	static const char sp[] = "[text]\r\ndictionary = gx_UT\r\n";
+	static char spIni[sizeof(ini) + sizeof(sp)];
+
+	snprintf(spIni, sizeof(spIni), "%s%s", ini, sp);
+	Put("geos.ini", spIni, strlen(spIni));
     } else if (menuHdr) {
 	static const char hdr[] = "[uiFeatures]\r\nwindowOptions = 8224\r\n";
 	static char hdrIni[sizeof(ini) + sizeof(hdr)];
@@ -424,6 +435,7 @@ int main(int argc, char **argv)
     GeodeRegisterImage("color", color_geode, color_geode_size);
     GeodeRegisterImage("motif", motif_geode, motif_geode_size);
     GeodeRegisterImage("hostvid", hostvid_geode, hostvid_geode_size);
+    GeodeRegisterImage("spell", spell_geode, spell_geode_size);
 
     /* booted, with the fonts of SP_FONT: uiboot of execOnStartup up */
     kernelSysNotifyHook = Notify;
@@ -454,6 +466,33 @@ int main(int argc, char **argv)
 	TimerSleep(60);
 	Shot(-1);
 	return 0;
+    }
+    if (spell) {
+	gapi_speller *t = NULL;
+
+	(void) gapi_spell_set_path(argv[2]);
+	if (gapi_spell_open("gx_UT", &t) == GHAL_ERR_UNSUPPORTED) {
+	    printf("no Hunspell in this build\n");
+	    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	    return fails != 0;
+	}
+	if (t)
+	    gapi_spell_close(t);
+	step(386);
+	TimerSleep(60);
+	Shot(386);
+	step(387);
+	TimerSleep(60);
+	step(388);
+	TimerSleep(60);
+	step(389);
+	TimerSleep(10);
+	printf("spell check controller: %u\n", st->UBS_spell);
+	CHECK(st->UBS_spell == 32767);
+	printf("checks %u, fails %u (first at line %u)\n", st->UBS_checks,
+	       st->UBS_fails, st->UBS_failLine);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
     }
     if (menuHdr) {
 	step(319);
