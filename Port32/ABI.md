@@ -8315,6 +8315,45 @@ Tested: ctest `library.ui.boot` steps 381 to 385. The steps check:
 - "Replace All";
 - a wildcard inserted as a graphic, and "Find From Top" finding "t*".
 
+## 13ak. Extended styles and breaks drawn (`Library/Text/TextLine/tlCommonDrawExtendedStyles.goc`, P6)
+
+`tlCommonDrawExtendedStyles.goc` (after `tlCommonDrawExtendedStyles.asm`)
+draws the extended styles behind a line's text. CommonLineClearArea
+calls it at its end for a line with LF_CONTAINS_EXTENDED_STYLE. The
+styles are drawn in this order:
+
+- VTES_BACKGROUND_COLOR: the character attribute's background color,
+  gray screen and pattern, filled from the line's top to its bottom.
+- VTES_BOXED: a one pixel frame in the paragraph border's color, gray
+  screen and pattern (SetBorderColorAndAttributes).
+- VTES_BUTTON: the same frame one pixel smaller at the right and the
+  bottom, with a shadow there.
+
+The stretches of the line come from TA_ExtendedStyleEnum
+(`taRunManip.goc`, after ExtendedStyleEnum in `taRunManip.asm`). It
+calls back once per stretch of runs with the style. Neighbouring runs
+are joined while their background color, gray screen and pattern are
+the same (CompareBackgrounds). A stretch never goes past the right
+margin of the paragraph.
+
+Port32: the callback's range is clamped to the range asked for. The
+asm passes the run's start when the run starts before the line.
+
+Before the extended styles, CommonLineClearArea draws a column or
+section break (DrawColumnOrSectionBreak). This is a line at the bottom
+of the line from the region's left edge to its right one: 62.5% black
+for a column break, black for a section break. It is not drawn when
+printing or with ATTR_VIS_TEXT_DONT_DRAW_BREAKS. Only large objects
+keep these line flags (a small object's line ends in LF_ENDS_IN_CR).
+LICL_vars has LICL_region (as in the asm), set by TextDraw for each
+region. The line's bounds and the break use that region's edges; they
+used region 0 before.
+
+ctest `library.text` step 53 draws "ab" with a light gray background,
+"cd" boxed and "ef" as a button into a bitmap. It checks the pixels
+along the line's bottom row and at the frames' corners. Then it draws
+a large object with a column break and counts the break's pixels.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

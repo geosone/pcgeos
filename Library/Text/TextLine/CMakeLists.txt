@@ -16,4 +16,5 @@ geos_sources(text_goc
   tlTabUtils.goc
   tlCommonPosition.goc
   tlExternal.goc
-  tlCommonDraw.goc)
+  tlCommonDraw.goc
+  tlCommonDrawExtendedStyles.goc)

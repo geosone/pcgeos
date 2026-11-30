@@ -234,7 +234,10 @@ Ordered by dependency, each with host-side tests under `linux`:
   The search and replace controller (`Library/Text/UI/uiSearchReplace.goc`,
   SearchReplaceControlClass with its special characters, and
   NoGraphicsTextClass; ABI.md section 13aj): `library.ui.boot` steps
-  381 to 385.
+  381 to 385. Extended styles drawn (background color, boxed and button
+  text) and column and section breaks
+  (`Library/Text/TextLine/tlCommonDrawExtendedStyles.goc`; ABI.md
+  section 13ak): ctest `library.text` step 53.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

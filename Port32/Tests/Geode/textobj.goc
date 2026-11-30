@@ -63,6 +63,7 @@ typedef struct {
     word	TOS_names[6];		/* of steps 48 and 49 */
     word	TOS_search[8];		/* of steps 50 to 52 */
     word	TOS_notFound;		/* (steps 51, 52) the reply message */
+    word	TOS_ext[8];		/* of step 53 */
 } TOState;
 
 TOState toState;
@@ -1568,6 +1569,148 @@ static Boolean SelIs(dword start, dword end)
 static Boolean SearchTextIs(const char *want)
 {
     return Is(searchText, want);
+}
+
+/*
+ * Step 53: the extended styles drawn behind a line: "ab" with a light
+ * gray background, "cd" boxed, "ef" a button.  At the line's bottom
+ * row the background, the box's bottom side and the button's shadow
+ * one pixel right of its frame; the button's frame one row higher.
+ */
+static void ExtStyleStep(void)
+{
+    optr n = ObjInstantiate(OptrToHandle(@TOText),
+			    (ClassStruct *) &VisTextClass);
+    struct { LineInfo li; FieldInfo more[2]; } b;
+    VisTextGetLineInfoParameters gp;
+    VisTextGetLineInfoReturnValues gr;
+    VisTextInstance *t;
+    VMFileHandle vm;
+    GStateHandle g;
+    ColorQuad gray;
+    WWFixed size;
+    sword x, y, i, bot, run = 0;
+    dword c, prev = 0xffffffUL;
+    word starts[6], lens[6];
+    dword colors[6];
+
+    size.WWF_int = 10;
+    size.WWF_frac = 0;
+    @call n::MSG_VIS_TEXT_SET_POINT_SIZE(size, TEXT_ADDRESS_PAST_END, 0);
+    @call n::MSG_VIS_SET_SIZE(80, 30);
+    @call n::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    @call n::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS, 0);
+    @call n::MSG_VIS_TEXT_REPLACE_ALL_PTR("ab cd ef", 0);
+    gray.CQ_redOrIndex = C_LIGHT_GRAY;
+    gray.CQ_info = CF_INDEX;
+    gray.CQ_green = gray.CQ_blue = 0;
+    @call n::MSG_VIS_TEXT_SET_CHAR_BG_COLOR(gray, 2, 0);
+    @call n::MSG_VIS_TEXT_SET_CHAR_BG_GRAY_SCREEN(SDM_100, 2, 0);
+    @call n::MSG_VIS_TEXT_SET_TEXT_STYLE(0, VTES_BACKGROUND_COLOR, 0, 0,
+					 2, 0);
+    @call n::MSG_VIS_TEXT_SET_TEXT_STYLE(0, VTES_BOXED, 0, 0, 5, 3);
+    @call n::MSG_VIS_TEXT_SET_TEXT_STYLE(0, VTES_BUTTON, 0, 0, 8, 6);
+    gp.VTGLIP_buffer = &b.li;
+    gp.VTGLIP_bsize = sizeof(b);
+    gp.VTGLIP_line = 0;
+    TOCHECK(!@call n::MSG_VIS_TEXT_GET_LINE_INFO(&gr, &gp));
+    TOCHECK(b.li.LI_flags & LF_CONTAINS_EXTENDED_STYLE);
+
+    vm = VMOpen("TOEXT.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    TOCHECK(vm != 0);
+    (void) GrCreateBitmap(BMF_24BIT, 80, 30, vm, 0, &g);
+    @call n::MSG_VIS_DRAW(DF_EXPOSED, g);
+    t = ObjDerefVis(n);
+    x = (sword) (t->VI_bounds.R_left + t->VTI_lrMargin);
+    y = (sword) (t->VI_bounds.R_top + t->VTI_tbMargin);
+    bot = (sword) (y + ((((sdword) b.li.LI_hgt.WBF_int << 8) +
+			 b.li.LI_hgt.WBF_frac + 0xff) >> 8) - 1);
+    /* the runs of color along the line's bottom row */
+    for (i = 0; i < 80 - x; i++) {
+	c = GrGetPoint(g, (sword) (x + i), bot);
+	if (c != prev && c != 0xffffffUL) {
+	    if (run < 6) {
+		starts[run] = (word) i;
+		lens[run] = 0;
+		colors[run] = c;
+	    }
+	    run++;
+	}
+	if (c != 0xffffffUL && run <= 6)
+	    lens[run - 1]++;
+	prev = c;
+    }
+    toState.TOS_ext[0] = (word) run;
+    TOCHECK(run == 3);
+    if (run == 3) {
+	toState.TOS_ext[1] = lens[0];
+	toState.TOS_ext[2] = lens[1];
+	toState.TOS_ext[3] = lens[2];
+	toState.TOS_ext[4] = starts[2];
+	TOCHECK(starts[0] == 0 && colors[0] == 0xaaaaaaUL && lens[0] > 0 &&
+		colors[1] == 0 && lens[1] > 0 && colors[2] == 0);
+	/* the box: its sides from the line's top to its bottom */
+	TOCHECK(GrGetPoint(g, (sword) (x + starts[1]), y) == 0 &&
+		GrGetPoint(g, (sword) (x + starts[1] + lens[1] - 1),
+			   y) == 0);
+	/* the button: its frame's bottom a row higher, starting one
+	 * pixel left of the shadow, its right side a column left of
+	 * the shadow's, nothing at the shadow's corner */
+	toState.TOS_ext[5] = (word) GrGetPoint(g, (sword) (x + starts[2] - 1),
+					       (sword) (bot - 1));
+	TOCHECK(GrGetPoint(g, (sword) (x + starts[2] - 1),
+			   (sword) (bot - 1)) == 0 &&
+		GrGetPoint(g, (sword) (x + starts[2] - 1), bot) ==
+		    0xffffffUL &&
+		GrGetPoint(g, (sword) (x + starts[2] + lens[2]),
+			   (sword) (y + 1)) == 0 &&
+		GrGetPoint(g, (sword) (x + starts[2] + lens[2]), y) ==
+		    0xffffffUL);
+    }
+    GrDestroyBitmap(g, BMD_KILL_DATA);
+
+    /* a column break in a large object: a 62.5% line at the bottom of
+     * its line across the region, none under the line before */
+    {
+	MemHandle mh;
+	optr lt;
+	word black = 0, above = 0, first = 0;
+	sword h0, h1;
+
+	TOCHECK(ClipboardOpenClipboardFile() == 0);
+	lt = KeepMakeLarge(&mh, 150);
+	@call lt::MSG_VIS_TEXT_APPEND_PTR("One\rTwo\014Three", 0);
+	gp.VTGLIP_line = 0;
+	TOCHECK(!@call lt::MSG_VIS_TEXT_GET_LINE_INFO(&gr, &gp));
+	h0 = (sword) ((((sdword) b.li.LI_hgt.WBF_int << 8) +
+		       b.li.LI_hgt.WBF_frac) >> 8);
+	gp.VTGLIP_line = 1;
+	TOCHECK(!@call lt::MSG_VIS_TEXT_GET_LINE_INFO(&gr, &gp));
+	TOCHECK(b.li.LI_flags & LF_ENDS_IN_COLUMN_BREAK);
+	h1 = (sword) ((((sdword) b.li.LI_hgt.WBF_int << 8) +
+		       b.li.LI_hgt.WBF_frac) >> 8);
+	(void) GrCreateBitmap(BMF_24BIT, 200, 40, vm, 0, &g);
+	@call lt::MSG_VIS_DRAW(DF_EXPOSED, g);
+	for (i = 100; i < 200; i++) {
+	    if (GrGetPoint(g, i, (sword) (h0 + h1 - 1)) == 0)
+		black++;
+	    if (GrGetPoint(g, i, (sword) (h0 - 1)) == 0)
+		above++;
+	}
+	for (i = 0; i < 200; i++)
+	    if (GrGetPoint(g, i, (sword) (h0 + h1 - 1)) == 0) {
+		first = (word) i;
+		break;
+	    }
+	toState.TOS_ext[6] = black;
+	toState.TOS_ext[7] = above;
+	TOCHECK(black > 30 && black < 100 && !above && first < 4);
+	GrDestroyBitmap(g, BMD_KILL_DATA);
+	@call lt::MSG_META_OBJ_FREE();
+	ClipboardCloseClipboardFile();
+    }
+    VMClose(vm, FALSE);
+    FileDelete("TOEXT.VM");
 }
 
 static void SearchMessagesStep(word step)
@@ -3278,6 +3421,9 @@ static void SearchMessagesStep(word step)
 	break;
     case 51: case 52:
 	SearchMessagesStep(step);
+	break;
+    case 53:
+	ExtStyleStep();
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);
