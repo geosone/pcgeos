@@ -1,12 +1,24 @@
 /*
  * tssMethodSpell.goc -- after tssMethodSpell.asm: the spell check of a
- * text object.
+ * text object (MSG_SPELL_CHECK, MSG_VIS_TEXT_SPELL_CHECK_FROM_OFFSET), the
+ * thesaurus' word selection and replacement (MSG_THES_SELECT_WORD,
+ * MSG_THES_REPLACE_SELECTED_WORDS) and TextSetSpellLibrary.
  *
- * Port32, not yet: the spell check itself (it needs the spell library);
- * here only what the search uses: CheckIsWhitespace,
- * GetSearchSpellObject, SelectTextAndMakeTarget.
+ * The spell check goes from word to word (between whitespace) and gives
+ * each to the spell library (ICCheckWord through the entry points that
+ * TextSetSpellLibrary got).  A word it does not know is selected and
+ * goes to the reply object (MSG_SC_UNKNOWN_WORD_FOUND), as does a word
+ * twice (both selected); at the end of the text, or of the characters
+ * to check, MSG_SC_SPELL_CHECK_COMPLETED.  A CR, page or section break,
+ * tab or period between words resets the double word check.
+ *
+ * Port32: the text is read through a cursor over TS_LockTextPtr (the
+ * asm's AdjustTextPtr loops); SBCS only (the asm's DBCS word part types
+ * are not ported).
  */
 @include "textInt.goh"
+@include <spell.goh>
+@include <Internal/spelllib.goh>
 #include <localize.h>
 #include <char.h>
 
@@ -37,4 +49,424 @@ void SelectTextAndMakeTarget(optr o, dword off, word len)
     @call o::MSG_VIS_TEXT_SELECT_RANGE(off + len, off);
     @call o::MSG_META_GRAB_FOCUS_EXCL();
     @call o::MSG_META_GRAB_TARGET_EXCL();
+}
+
+/* ---------------------------------------------------------------------
+ * the spell library (TextSetSpellLibrary)
+ * ------------------------------------------------------------------- */
+
+static SpellResult (*checkWordEntryPoint)(MemHandle icBuff, char *w);
+static void (*resetDoubleWordCheckEntryPoint)(MemHandle icBuff);
+static void (*getTextOffsetsEntryPoint)(MemHandle icBuff, word *first,
+					word *last);
+static void (*getErrorFlagsEntryPoint)(MemHandle icBuff,
+				       SpellErrorFlags *f,
+				       SpellErrorFlagsHigh *fh);
+
+/* TextSetSpellLibrary: the routines of the spell library to call (0: the
+ * library goes) */
+void _pascal TextSetSpellLibrary(MemHandle libHandle)
+{
+    GeodeHandle lib = (GeodeHandle) libHandle;
+
+    if (!lib) {
+	checkWordEntryPoint = NULL;
+	resetDoubleWordCheckEntryPoint = NULL;
+	getTextOffsetsEntryPoint = NULL;
+	getErrorFlagsEntryPoint = NULL;
+	return;
+    }
+    checkWordEntryPoint = ProcGetLibraryEntry(lib, SROUT_CHECK_WORD);
+    resetDoubleWordCheckEntryPoint =
+	ProcGetLibraryEntry(lib, SROUT_RESET_SPELL_CHECK);
+    getTextOffsetsEntryPoint = ProcGetLibraryEntry(lib,
+						   SROUT_GET_TEXT_OFFSETS);
+    getErrorFlagsEntryPoint = ProcGetLibraryEntry(lib,
+						  SROUT_GET_ERROR_FLAGS);
+}
+
+/* ---------------------------------------------------------------------
+ * the text, a character at a time (AdjustTextPtr)
+ * ------------------------------------------------------------------- */
+
+typedef struct {
+    optr	TC_o;
+    const char	*TC_p;		/* locked at TC_off */
+    word	TC_left;	/* chars from TC_p on in the lock */
+    dword	TC_off;
+    dword	TC_size;
+} TextCursor;
+
+static void CursorLock(TextCursor *c)
+{
+    c->TC_p = c->TC_off < c->TC_size
+	? TS_LockTextPtr(c->TC_o, c->TC_off, &c->TC_left) : NULL;
+    if (!c->TC_p)
+	c->TC_left = 0;
+}
+
+static void CursorStart(TextCursor *c, optr o, dword off)
+{
+    c->TC_o = o;
+    c->TC_off = off;
+    c->TC_size = TS_GetTextSize(o);
+    CursorLock(c);
+}
+
+static void CursorDone(TextCursor *c)
+{
+    if (c->TC_p)
+	TS_UnlockTextPtr(c->TC_o, c->TC_p);
+    c->TC_p = NULL;
+}
+
+/* the char at the cursor; 0 at the end of the text */
+static word CursorChar(const TextCursor *c)
+{
+    return c->TC_left ? (byte) *c->TC_p : 0;
+}
+
+static void CursorNext(TextCursor *c)
+{
+    c->TC_off++;
+    if (c->TC_left > 1) {
+	c->TC_p++;
+	c->TC_left--;
+	return;
+    }
+    CursorDone(c);
+    CursorLock(c);
+}
+
+static void CursorMove(TextCursor *c, dword off)
+{
+    CursorDone(c);
+    c->TC_off = off;
+    CursorLock(c);
+}
+
+/* the state of a spell check (the asm's inherited stack frame) */
+typedef struct {
+    dword	SC_charsToCheck;
+    SpellCheckFromOffsetFlags SC_flags;
+    Boolean	SC_resetSpell;
+    Boolean	SC_end;		/* the end of the text or of the chars */
+} SpellCheckState;
+
+/* one char less to check; FALSE if there were none */
+static Boolean CountChar(SpellCheckState *st)
+{
+    if (!(st->SC_flags & SCFOF_CHECK_NUM_CHARS))
+	return TRUE;
+    if (!st->SC_charsToCheck)
+	return FALSE;
+    st->SC_charsToCheck--;
+    return TRUE;
+}
+
+/* SkipWhitespace: to the next char that is no whitespace; a CR, page or
+ * section break (C_CTRL_L, C_CTRL_K) or tab on the way resets the double
+ * word check */
+static void SkipWhitespace(TextCursor *c, SpellCheckState *st)
+{
+    word ch;
+
+    st->SC_resetSpell = FALSE;
+    for (;;) {
+	ch = CursorChar(c);
+	if (!TSS_CheckIsWhitespace(ch))
+	    return;
+	if (!CountChar(st) || !ch) {
+	    st->SC_end = TRUE;
+	    return;
+	}
+	if (ch == C_CR || ch == C_CTRL_L || ch == C_CTRL_K ||
+	    ch == C_TAB)
+	    st->SC_resetSpell = TRUE;
+	CursorNext(c);
+    }
+}
+
+/* SkipToWhitespace: past the word, to whitespace, after an ellipsis or
+ * after two periods; a period resets the double word check */
+static void SkipToWhitespace(TextCursor *c, SpellCheckState *st)
+{
+    word ch, prev = 0;
+
+    st->SC_resetSpell = FALSE;
+    for (;;) {
+	ch = CursorChar(c);
+	if (!ch) {
+	    st->SC_end = TRUE;
+	    return;
+	}
+	if (TSS_CheckIsWhitespace(ch) || prev == C_ELLIPSIS)
+	    return;
+	if (ch == '.') {
+	    st->SC_resetSpell = TRUE;
+	    if (prev == '.')
+		return;
+	}
+	if (!CountChar(st)) {
+	    st->SC_end = TRUE;
+	    return;
+	}
+	CursorNext(c);
+	prev = ch;
+    }
+}
+
+/* GetWordFromDocumentText: the word at the cursor into buf (room for
+ * SPELL_MAX_WORD_LENGTH chars and the null), to whitespace or '(', after
+ * an ellipsis or two periods; the cursor stays.  The number of chars. */
+static word GetWordFromDocumentText(TextCursor *c, char *buf)
+{
+    TextCursor w = *c;
+    word n = 0, ch, prev = 0;
+
+    w.TC_p = NULL;
+    CursorMove(&w, c->TC_off);
+    for (;;) {
+	ch = CursorChar(&w);
+	if (!ch)
+	    break;
+	if (n && (TSS_CheckIsWhitespace(ch) || ch == '('))
+	    break;
+	buf[n++] = (char) ch;
+	CursorNext(&w);
+	if (ch == C_ELLIPSIS || (prev == '.' && ch == '.') ||
+	    n == SPELL_MAX_WORD_LENGTH)
+	    break;
+	prev = ch;
+    }
+    buf[n] = 0;
+    CursorDone(&w);
+    return n;
+}
+
+/* FindWordBoundaryBeforeSelection: the start of the word the offset is
+ * in; each char back is one more to check */
+static dword FindWordBoundaryBeforeSelection(optr o, dword off,
+					     dword *numChars)
+{
+    while (off && !TSS_CheckIsWhitespace(TS_GetCharAtOffset(o, off - 1))) {
+	(*numChars)++;
+	off--;
+    }
+    return off;
+}
+
+/* ---------------------------------------------------------------------
+ * the spell check
+ * ------------------------------------------------------------------- */
+
+/* VisTextSpellCheck: where to start, then
+ * MSG_VIS_TEXT_SPELL_CHECK_FROM_OFFSET to the object there */
+@extern method VisTextClass, MSG_SPELL_CHECK
+{
+    SpellCheckFromOffsetFlags flags = 0;
+    dword num = numCharsToCheck, off = 0, start, end;
+    optr obj = oself;
+
+    (void) pself;
+    if (options & SCO_CHECK_NUM_CHARS)
+	flags = SCFOF_CHECK_NUM_CHARS;
+    else if (options & SCO_CHECK_SELECTION) {
+	TSL_SelectGetSelection(oself, &start, &end);
+	num = end - start;
+	flags = SCFOF_CHECK_NUM_CHARS;
+    }
+    switch (options & 3) {	/* SCO_START_OPTIONS */
+    case SCSO_BEGINNING_OF_DOCUMENT:
+	obj = GetSearchSpellObject(oself, GSSOT_FIRST_OBJECT);
+	break;
+    case SCSO_BEGINNING_OF_SELECTION:
+	TSL_SelectGetSelection(oself, &off, &end);
+	break;
+    case SCSO_WORD_BOUNDARY_BEFORE_SELECTION:
+	TSL_SelectGetSelection(oself, &off, &end);
+	off = FindWordBoundaryBeforeSelection(oself, off, &num);
+	break;
+    default:			/* SCSO_END_OF_SELECTION */
+	TSL_SelectGetSelection(oself, &start, &end);
+	if (flags & SCFOF_CHECK_NUM_CHARS) {
+	    if (num < end - start) {
+		@call replyObj::MSG_SC_SPELL_CHECK_COMPLETED(
+		    SCR_SELECTION_CHECKED);
+		return;
+	    }
+	    num -= end - start;
+	}
+	off = end;
+	break;
+    }
+    @send, forceQueue, insertAtFront obj::
+	MSG_VIS_TEXT_SPELL_CHECK_FROM_OFFSET(replyObj, off, num, flags,
+					     ICbuff);
+}
+
+/* the unknown word or words twice to the reply object, the object
+ * marked as spell checking */
+static void ReportUnknown(optr o, optr reply, UnknownWordInfo *uwi,
+			  dword numChars, word displayOffset)
+{
+    uwi->UWI_numChars = numChars;
+    uwi->UWI_charOffset = (word) (offsetof(UnknownWordInfo, UWI_unknownWord)
+				  + displayOffset);
+    @call o::MSG_VIS_TEXT_SET_SPELL_IN_PROGRESS();
+    @send reply::MSG_SC_UNKNOWN_WORD_FOUND(uwi);
+}
+
+/* VisTextSpellCheckFromOffset */
+@extern method VisTextClass, MSG_VIS_TEXT_SPELL_CHECK_FROM_OFFSET
+{
+    SpellCheckState st;
+    TextCursor c;
+    UnknownWordInfo uwi;
+    char w[SPELL_MAX_WORD_LENGTH + 1];
+    dword oldTextOffset = (dword) -1, wordOff;
+    word numWordsChecked = 0, size, first, last;
+    SpellResult r;
+    SpellErrorFlags ef;
+    SpellErrorFlagsHigh efh;
+    SpellCheckResult result;
+    optr next;
+
+    if ((pself->VTI_intFlags & VTIF_ACTIVE_SEARCH_SPELL) ==
+	(ASST_SEARCH_ACTIVE << ASST_OFFSET))
+	SendAbortSearchSpellNotification(oself);
+    VT(oself)->VTI_intFlags &= ~VTIF_ACTIVE_SEARCH_SPELL;
+    memset(&uwi, 0, sizeof(uwi));
+    st.SC_charsToCheck = numCharsToCheck;
+    st.SC_flags = flags;
+    st.SC_end = FALSE;
+    if (!checkWordEntryPoint)
+	goto endOfDocument;		/* no spell library */
+    resetDoubleWordCheckEntryPoint(icBuff);
+    CursorStart(&c, oself, startOffset);
+    for (;;) {
+	SkipWhitespace(&c, &st);
+	if (st.SC_end)
+	    break;
+	if (st.SC_resetSpell)
+	    resetDoubleWordCheckEntryPoint(icBuff);
+	size = GetWordFromDocumentText(&c, w);
+	if (!size)
+	    break;
+	wordOff = c.TC_off;
+	if (size < SPELL_MAX_WORD_LENGTH) {
+	    numWordsChecked++;
+	    r = checkWordEntryPoint(icBuff, w);
+	    getErrorFlagsEntryPoint(icBuff, &ef, &efh);
+	    if ((efh & (SEFH_AN_ERROR | SEFH_A_ERROR)) ||
+		(ef & SEF_DOUBLE_WORD_ERROR)) {
+		/* the word and the one before: both selected */
+		dword len = wordOff + size - oldTextOffset;
+
+		if (oldTextOffset != (dword) -1 &&
+		    len < SPELL_MAX_WORD_LENGTH) {
+		    VisTextRange range;
+		    TextReference ref;
+		    word i;
+
+		    CursorDone(&c);
+		    SelectTextAndMakeTarget(oself, oldTextOffset, (word) len);
+		    range.VTR_start = oldTextOffset;
+		    range.VTR_end = oldTextOffset + len;
+		    memset(&ref, 0, sizeof(ref));
+		    ref.TR_type = TRT_POINTER;
+		    ref.TR_ref.TRU_pointer.TRP_pointer = uwi.UWI_unknownWord;
+		    (void) TS_GetTextRange(oself, &range, &ref);
+		    uwi.UWI_unknownWord[len] = 0;
+		    for (i = 0; i < len; i++)
+			if ((byte) uwi.UWI_unknownWord[i] == C_GRAPHIC)
+			    uwi.UWI_unknownWord[i] = ' ';
+		    ReportUnknown(oself, replyObject, &uwi,
+				  wordOff - oldTextOffset + st.SC_charsToCheck,
+				  0);
+		    return;
+		}
+		resetDoubleWordCheckEntryPoint(icBuff);	/* too far apart */
+	    } else if (r != IC_RET_FOUND && r != IC_RET_PRE_PROC &&
+		       r != IC_RET_IGNORED) {
+		/* misspelled: the word without the punctuation selected */
+		CursorDone(&c);
+		getTextOffsetsEntryPoint(icBuff, &first, &last);
+		SelectTextAndMakeTarget(oself, wordOff + first,
+					(word) (last - first + 1));
+		memcpy(uwi.UWI_unknownWord, w, last + 1);
+		uwi.UWI_unknownWord[last + 1] = 0;
+		ReportUnknown(oself, replyObject, &uwi, st.SC_charsToCheck,
+			      first);
+		return;
+	    }
+	}
+	/* the next word */
+	oldTextOffset = wordOff;
+	SkipToWhitespace(&c, &st);
+	if (st.SC_end)
+	    break;
+	if (st.SC_resetSpell)
+	    resetDoubleWordCheckEntryPoint(icBuff);
+    }
+    CursorDone(&c);
+    /* the next object, unless only some chars were to be checked */
+    if (!(flags & SCFOF_CHECK_NUM_CHARS)) {
+	next = GetSearchSpellObject(oself, GSSOT_NEXT_OBJECT);
+	if (next) {
+	    @send, forceQueue, insertAtFront next::
+		MSG_VIS_TEXT_SPELL_CHECK_FROM_OFFSET(replyObject, 0, 0, 0,
+						     icBuff);
+	    return;
+	}
+    }
+endOfDocument:
+    result = SCR_DOCUMENT_CHECKED;
+    if (flags & SCFOF_CHECK_NUM_CHARS)
+	result = numWordsChecked == 1 ? SCR_ONE_WORD_CHECKED
+				      : SCR_SELECTION_CHECKED;
+    @send replyObject::MSG_SC_SPELL_CHECK_COMPLETED(result);
+}
+
+/* ---------------------------------------------------------------------
+ * the thesaurus
+ * ------------------------------------------------------------------- */
+
+/* VisTextReplaceSelectedWords: the word at the cursor (selected if
+ * nothing is) replaced by the string (a block, freed), then the message
+ * to the output */
+@extern method VisTextClass, MSG_THES_REPLACE_SELECTED_WORDS
+{
+    const char *text;
+
+    (void) pself;
+    @call oself::MSG_VIS_TEXT_DO_KEY_FUNCTION(VTKF_SELECT_WORD, 0);
+    text = MemLock(RSWP_string);
+    @call oself::MSG_VIS_TEXT_REPLACE_SELECTION_PTR(text, 0);
+    MemFree(RSWP_string);
+    @send RSWP_output::{MSG_META_DUMMY}(RSWP_message)();
+}
+
+/* VisTextSelectWord: without a selection, numChars chars selected: back
+ * from the cursor (type non-zero) or from the start of the word the
+ * cursor is in; then the message to the output */
+@extern method VisTextClass, MSG_THES_SELECT_WORD
+{
+    VisTextRange r;
+    dword start, end;
+
+    (void) pself;
+    @call oself::MSG_VIS_TEXT_GET_SELECTION_RANGE(&r);
+    if (r.VTR_start == r.VTR_end) {
+	if (SWP_type) {
+	    r.VTR_start -= SWP_numChars;
+	} else {
+	    start = end = r.VTR_start;
+	    SelectByModeWord(oself, &start, &end);
+	    r.VTR_start = start;
+	    r.VTR_end = start + SWP_numChars;
+	}
+	@call oself::MSG_VIS_TEXT_SELECT_RANGE(r.VTR_end, r.VTR_start);
+    }
+    @send SWP_output::{MSG_META_DUMMY}(SWP_message)();
 }

@@ -18,7 +18,9 @@
 @include <Objects/gEditCC.goh>
 @include <Objects/gBoolGC.goh>
 @include <Objects/styles.goh>
+@include <spell.goh>
 #include <string.h>
+#include <stddef.h>
 #include <font.h>
 #include <fontID.h>
 #include <chunkarr.h>
@@ -66,6 +68,18 @@ typedef struct {
     word	TOS_ext[8];		/* of step 53 */
     word	TOS_ctrl[4];		/* of step 54 */
 } TOState;
+
+/* (steps 55 to 59, from test_spell.c) the spell check: the unknown
+ * words, the completions and their result, the number of chars to check
+ * of the last unknown word, its selection */
+typedef struct {
+    word	TOS_spellUnknown, TOS_spellDone, TOS_spellResult;
+    dword	TOS_spellChars;
+    char	TOS_spellWord[32];
+    dword	TOS_spellSel[2];
+} TOSpell;
+
+TOSpell toSpell;
 
 TOState toState;
 
@@ -1871,6 +1885,103 @@ static void SearchMessagesStep(word step)
     TOCHECK(n == 255);
 }
 
+/* (steps 55 to 58) the replies of the spell check, as a SpellControl
+ * gets them: a class made by hand, the controller not being in C yet */
+static void SpellReplyUnknown(void *pself, optr oself, Message m,
+			      void *params, void *reply)
+{
+    const UnknownWordInfo *u = params;
+    const char *w = (const char *) u + u->UWI_charOffset;
+
+    (void) pself; (void) oself; (void) m; (void) reply;
+    {
+	word i;
+
+	for (i = 0; w[i] && i < sizeof(toSpell.TOS_spellWord) - 1; i++)
+	    toSpell.TOS_spellWord[i] = w[i];
+	toSpell.TOS_spellWord[i] = 0;
+    }
+    toSpell.TOS_spellChars = u->UWI_numChars;
+    TOCHECK(u->UWI_charOffset >= offsetof(UnknownWordInfo,
+					  UWI_unknownWord));
+    {
+	VisTextRange r;
+
+	@call TOText::MSG_VIS_TEXT_GET_SELECTION_RANGE(&r);
+	toSpell.TOS_spellSel[0] = r.VTR_start;
+	toSpell.TOS_spellSel[1] = r.VTR_end;
+    }
+    toSpell.TOS_spellUnknown++;
+}
+
+static void SpellReplyCompleted(void *pself, optr oself, Message m,
+				void *params, void *reply)
+{
+    (void) pself; (void) oself; (void) m; (void) reply;
+    toSpell.TOS_spellResult = *(SpellCheckResult *) params;
+    toSpell.TOS_spellDone++;
+}
+
+static const Message spellReplyMessages[] = {
+    MSG_SC_UNKNOWN_WORD_FOUND,
+    MSG_SC_SPELL_CHECK_COMPLETED
+};
+
+static GocMethodThunk *const spellReplyMethods[] = {
+    SpellReplyUnknown,
+    SpellReplyCompleted
+};
+
+static ClassStruct SpellReplyClass = {
+    (ClassStruct *) &MetaClass, 0,
+    sizeof(spellReplyMessages) / sizeof(spellReplyMessages[0]),
+    sizeof(ClassStruct *), NULL, NULL, 0, 0, spellReplyMessages,
+    (MessageMethod *const *) spellReplyMethods, NULL, NULL
+};
+
+static MemHandle spellBuff;
+static optr spellReply;
+
+/* the spell library's routines (spell32.gp; loaded by the test) */
+static void *SpellEntry(word n)
+{
+    GeodeHandle spl = GeodeFind("spell   ", GEODE_NAME_SIZE, 0, 0);
+
+    return spl ? ProcGetLibraryEntry(spl, n) : NULL;
+}
+
+/* step 55: ICInit, then the spell check of TOText from its start: the
+ * first unknown word; 56: on from the end of the selection: a word
+ * twice; 57: on to the end; 58: the selection only (one word), then
+ * ICExit */
+static void SpellStep(word step)
+{
+    word (*init)(MemHandle *) = SpellEntry(6);
+    word (*exitIC)(MemHandle) = SpellEntry(7);
+    SpellCheckOptions o = SCSO_END_OF_SELECTION;
+
+    switch (step) {
+    case 55:
+	TOCHECK(init && init(&spellBuff) == 0 && spellBuff);
+	spellReply = ObjInstantiate(OptrToHandle(@TOText), &SpellReplyClass);
+	@call TOText::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    "Haus (Gxos), Geos Geos. Geos Haus", 0);
+	o = SCSO_BEGINNING_OF_DOCUMENT;
+	break;
+    case 58:
+	@call TOText::MSG_VIS_TEXT_SELECT_RANGE(4, 0);
+	o = SCSO_BEGINNING_OF_SELECTION | SCO_CHECK_SELECTION;
+	break;
+    }
+    if (step <= 58)
+	@send TOText::MSG_SPELL_CHECK(spellReply, 0, o, spellBuff);
+    if (step == 59) {
+	TOCHECK(exitIC(spellBuff) == 0);
+	@call spellReply::MSG_META_OBJ_FREE();
+	@call TOText::MSG_VIS_TEXT_REPLACE_ALL_PTR("Hello", 0);
+    }
+}
+
 @method TOProcessClass, MSG_TO_STEP
 {
     VisTextReplaceParameters p;
@@ -3503,6 +3614,9 @@ static void SearchMessagesStep(word step)
 	break;
     case 54:
 	CtrlCharStep();
+	break;
+    case 55: case 56: case 57: case 58: case 59:
+	SpellStep(step);
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);

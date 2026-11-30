@@ -12,7 +12,11 @@
  *   - the user dictionary: a word added, listed, written to
  *     PRIVDATA\DICTS\USERDICT.TXT, removed;
  *   - a second ICBuff on the ISO8859-1 dictionary (grün in Latin-1);
- *   - anagrams and wildcards: none (Hunspell has neither).
+ *   - anagrams and wildcards: none (Hunspell has neither);
+ *   - the spell check of a text object (Library/Text, tssMethodSpell) in
+ *     the process geode textobj (steps 55 to 59): an unknown word in
+ *     punctuation, a word twice, the end of the text, a selection of one
+ *     word; the replies to a stand-in for the SpellControl.
  * Without Hunspell in the build ICInit fails (IC_RET_NO_OPEN), which is
  * all that is checked then.
  */
@@ -21,12 +25,38 @@
 #include "gapi.h"
 #include <localize.h>
 #include <initfile.h>
+#include <Internal/videoDr.h>
+#include <driver.h>
 
 #include <stdio.h>
 #include <string.h>
 
-extern const unsigned char spell_geode[];
-extern const unsigned long spell_geode_size;
+extern const unsigned char spell_geode[], ui_geode[], text_geode[],
+			   styles_geode[], ruler_geode[], color_geode[],
+			   textobj_geode[], berkeley_fnt[], vidmem_geode[];
+extern const unsigned long spell_geode_size, ui_geode_size, text_geode_size,
+			   styles_geode_size, ruler_geode_size,
+			   color_geode_size, textobj_geode_size,
+			   berkeley_fnt_size, vidmem_geode_size;
+
+/* as textobj.goc's TOSpell (its entry 2) and TOState's start (entry 0) */
+typedef struct {
+    word	TOS_spellUnknown, TOS_spellDone, TOS_spellResult;
+    dword	TOS_spellChars;
+    char	TOS_spellWord[32];
+    dword	TOS_spellSel[2];
+} TOSpell;
+typedef struct {
+    GeodeHandle	TOS_process;
+    word	TOS_attached;
+    word	TOS_checks, TOS_fails, TOS_failLine;
+} TOStateStart;
+
+#define GEODE	0x2340
+
+#define WAIT_FOR(cond) \
+    do { int n_; for (n_ = 0; n_ < 500 && !(cond); n_++) TimerSleep(1); \
+    } while (0)
 
 static int fails;
 #define CHECK(c) \
@@ -232,6 +262,59 @@ static void UserDict(MemHandle b)
     }
 }
 
+/* the spell check of a text object: textobj's steps 55 to 59 */
+static void TextSpellCheck(void)
+{
+    GeodeHandle app;
+    GeodeLoadError e;
+    TOSpell *st;
+    TOStateStart *ts;
+    void (*step)(word);
+    word n;
+
+    FileSetStandardPath(SP_TOP);
+    app = GeodeLoad("textobj", GA_PROCESS, GA_LIBRARY, 0, 0, &e);
+    CHECK(app != 0);
+    if (!app) {
+	printf("textobj: GeodeLoadError %d\n", (int) e);
+	return;
+    }
+    ts = ProcGetLibraryEntry(app, 0);
+    st = ProcGetLibraryEntry(app, 2);
+    step = (void (*)(word)) ProcGetLibraryEntry(app, 1);
+    WAIT_FOR(ts->TOS_attached);
+    /* the first unknown word: in parentheses, only it selected */
+    step(55);
+    WAIT_FOR(st->TOS_spellUnknown == 1);
+    CHECK(st->TOS_spellUnknown == 1 && !strcmp(st->TOS_spellWord, "Gxos"));
+    CHECK(st->TOS_spellSel[0] == 6 && st->TOS_spellSel[1] == 10);
+    /* on from there: a word twice, both selected */
+    step(56);
+    WAIT_FOR(st->TOS_spellUnknown == 2);
+    CHECK(st->TOS_spellUnknown == 2 &&
+	  !strcmp(st->TOS_spellWord, "Geos Geos."));
+    CHECK(st->TOS_spellSel[0] == 13 && st->TOS_spellSel[1] == 23);
+    /* the rest: right (the period reset the double word check) */
+    step(57);
+    WAIT_FOR(st->TOS_spellDone == 1);
+    CHECK(st->TOS_spellDone == 1 && st->TOS_spellUnknown == 2 &&
+	  st->TOS_spellResult == 2);		/* SCR_DOCUMENT_CHECKED */
+    /* the selection only: one word */
+    step(58);
+    WAIT_FOR(st->TOS_spellDone == 2);
+    CHECK(st->TOS_spellDone == 2 && st->TOS_spellUnknown == 2 &&
+	  st->TOS_spellResult == 0);		/* SCR_ONE_WORD_CHECKED */
+    step(59);
+    n = ts->TOS_fails;
+    if (n)
+	printf("textobj: %u checks failed, first at line %u\n",
+	       (unsigned) n, (unsigned) ts->TOS_failLine);
+    CHECK(!n);
+    printf("text spell check: \"%s\" last, %u unknown, %u done\n",
+	   st->TOS_spellWord, (unsigned) st->TOS_spellUnknown,
+	   (unsigned) st->TOS_spellDone);
+}
+
 int main(int argc, char **argv)
 {
     const char *ini = "[text]\r\ndictionary = gx_UT\r\n";
@@ -256,6 +339,11 @@ int main(int argc, char **argv)
     ghal_fs_mkdir(top);
     Put("SYSTEM", NULL, 0);
     Put("PRIVDATA", NULL, 0);
+    Put("USERDATA", NULL, 0);
+    Put("USERDATA/FONT", NULL, 0);
+    Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
+    Put("SYSTEM/VIDEO", NULL, 0);
+    Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
     Put("SYSTEM/spell.geo", spell_geode, spell_geode_size);
     Put("geos.ini", ini, strlen(ini));
     {
@@ -267,6 +355,21 @@ int main(int argc, char **argv)
     }
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     (void) gapi_spell_set_path(argc > 1 ? argv[1] : "spell");
+    kernelCurrentGeode = GEODE;
+    GeodeRegisterImage("ui", ui_geode, ui_geode_size);
+    GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
+    GeodeRegisterImage("color", color_geode, color_geode_size);
+    GeodeRegisterImage("styles", styles_geode, styles_geode_size);
+    GeodeRegisterImage("text", text_geode, text_geode_size);
+    GeodeRegisterImage("textobj", textobj_geode, textobj_geode_size);
+    FileSetStandardPath(SP_VIDEO_DRIVERS);
+    {
+	GeodeHandle mdrv = GeodeUseDriver("vidmem.geo", VIDEO_PROTO_MAJOR,
+					  VIDEO_PROTO_MINOR, &e);
+
+	CHECK(mdrv != 0);
+	GeodeSetDefaultDriver(GDDT_MEMORY_VIDEO, mdrv);
+    }
     FileSetStandardPath(SP_SYSTEM);
     spl = GeodeUseLibrary("spell.geo", 0, 0, &e);
     CHECK(spl != 0);
@@ -311,6 +414,7 @@ int main(int argc, char **argv)
 	CHECK(Exit(b2) == IC_RET_OK);
     }
     CHECK(Exit(b) == IC_RET_OK);
+    TextSpellCheck();
     GeodeFreeLibrary(spl);
     printf("%s\n", fails ? "FAILED" : "spell: ok");
     return fails != 0;

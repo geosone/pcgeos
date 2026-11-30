@@ -91,4 +91,6 @@ export TextHelpControlClass
 export TextSearchInString
 export TextSearchInHugeArray
 export SearchReplaceControlClass
+export TextSetSpellLibrary
+export TextSetHyphenationCall
 export NoGraphicsTextClass

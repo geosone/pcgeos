@@ -17,3 +17,4 @@ library styles
 resource TOObjects object
 export toState
 export TOStep
+export toSpell

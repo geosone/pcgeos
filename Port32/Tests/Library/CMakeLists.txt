@@ -120,5 +120,6 @@ geos_add_test(library.sound test_sound)
 
 # the spell check library (Library/Spell) on the test's Hunspell
 # dictionaries of the GAPI test
-geos_test_program(test_spell EMBED spell)
+geos_test_program(test_spell EMBED ui ruler styles color text spell textobj
+                  berkeley vidmem)
 geos_add_test(library.spell test_spell ${GEOS_TESTS_SRC}/Gapi/spell)

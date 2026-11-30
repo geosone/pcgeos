@@ -12,6 +12,7 @@ name	spell.lib
 type	library, single
 entry	SpellEntry
 library	geos
+library	text
 longname	"Spell Check Library"
 tokenchars	"SPLL"
 tokenid		0

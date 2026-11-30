@@ -260,7 +260,10 @@ Ordered by dependency, each with host-side tests under `linux`:
        PRIVDATA\DICTS\USERDICT.TXT, `spell32.gp` skips what is not in C;
        the kernel got MSG_PROCESS_CREATE_EVENT_THREAD for it; ctest
        `library.spell`);
-    3. the text object's spell check (`tssMethodSpell.asm`);
+    3. the text object's spell check (`tssMethodSpell.asm`; done, with
+       the thesaurus' word messages, TextSetSpellLibrary and
+       TextSetHyphenationCall; ctest `library.spell` runs it in textobj,
+       steps 55 to 59, with a hand-made stand-in for the SpellControl);
     4. the controllers (`UI/`: SpellControl, SuggestList, the user
        dictionary's editor);
     5. hyphenation (`IH/`, libhyphen through GAPI);

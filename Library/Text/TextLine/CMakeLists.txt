@@ -12,6 +12,7 @@ geos_sources(text_goc
   tlBorder.goc
   tlTabLine.goc
   tlTabLeader.goc
+  tlHyphenation.goc
   tlCommonCalc.goc
   tlTabUtils.goc
   tlCommonPosition.goc
