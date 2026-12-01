@@ -269,10 +269,14 @@ Ordered by dependency, each with host-side tests under `linux`:
        with the text object's MSG_META_GET_CONTEXT for the box's
        context and uic -g's structures over more lines; ctest
        `library.ui.boot.spell`, steps 386 to 389);
-    5. hyphenation (`IH/`, libhyphen through GAPI);
+    5. hyphenation (`IH/`, libhyphen through GAPI; done: `Hyphenate`
+       on `gapi_hyphen`, the text object's automatic hyphenation of a
+       line (`tlHyphenation`, the hyphenation callback of
+       `tlCommonCalc`); ctest `gapi.hyphen`, and `library.spell` with
+       textobj's step 60);
     6. the thesaurus (`ET/`, ThesControl; MyThes through GAPI).
-  - dos32 needs Hunspell built with DJGPP. The i386 build needs a
-    32-bit Hunspell.
+  - dos32 needs Hunspell and libhyphen built with DJGPP. The i386
+    build needs 32-bit ones.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

@@ -13,10 +13,13 @@
  *     PRIVDATA\DICTS\USERDICT.TXT, removed;
  *   - a second ICBuff on the ISO8859-1 dictionary (grün in Latin-1);
  *   - anagrams and wildcards: none (Hunspell has neither);
+ *   - Hyphenate (IH) with the patterns of the GAPI test (../Gapi/hyphen,
+ *     the second argument; Sil-ben-tren-nung, grü-ner);
  *   - the spell check of a text object (Library/Text, tssMethodSpell) in
  *     the process geode textobj (steps 55 to 59): an unknown word in
  *     punctuation, a word twice, the end of the text, a selection of one
- *     word; the replies to a stand-in for the SpellControl.
+ *     word; the replies to a stand-in for the SpellControl; then its
+ *     automatic hyphenation (step 60).
  * Without Hunspell in the build ICInit fails (IC_RET_NO_OPEN), which is
  * all that is checked then.
  */
@@ -45,6 +48,7 @@ typedef struct {
     dword	TOS_spellChars;
     char	TOS_spellWord[32];
     dword	TOS_spellSel[2];
+    word	TOS_hyphLines, TOS_hyphBad, TOS_hyphSeen, TOS_hyphSecond;
 } TOSpell;
 typedef struct {
     GeodeHandle	TOS_process;
@@ -98,6 +102,7 @@ static GeodeHandle spl;
 #define ResetIgnore E(15, void (*)(MemHandle))
 #define NumAlts	    E(16, word (*)(MemHandle))
 #define SetTask	    E(17, void (*)(MemHandle, word))
+#define Hyphenate   E(19, MemHandle (*)(char *, word))
 #define Wildcards   E(49, word (*)(MemHandle, char *))
 
 static void Put(const char *rel, const void *data, unsigned long size)
@@ -262,6 +267,60 @@ static void UserDict(MemHandle b)
     }
 }
 
+/* vTextC.def */
+typedef struct {
+    word	HP_wordLen;
+    byte	HP_array[1];
+} HyphenationPoints;
+
+static int haveHyphen;
+
+/* Hyphenate's points of s as "3,6,10" (its word length in *len); NULL
+ * for no block */
+static const char *Points(const char *s, word shortest, word *len)
+{
+    static char out[64];
+    char w[80];
+    MemHandle mh;
+    HyphenationPoints *hp;
+    int i;
+
+    strcpy(w, s);
+    mh = Hyphenate(w, shortest);
+    if (!mh)
+	return NULL;
+    hp = MemLock(mh);
+    *len = hp->HP_wordLen;
+    out[0] = 0;
+    for (i = 0; hp->HP_array[i]; i++)
+	sprintf(out + strlen(out), "%s%u", i ? "," : "", hp->HP_array[i]);
+    MemFree(mh);
+    return out;
+}
+
+/* Hyphenate (IH) with [text] hyphenationDictionary = gx_UT: the first
+ * word of the string, not one shorter than asked (3 at least) */
+static void Hyphenation(void)
+{
+    const char *p;
+    word len = 0;
+    char w[16];
+
+    p = Points("Silbentrennung", 0, &len);
+    printf("hyphenation: Silbentrennung %s\n", p ? p : "(none)");
+    CHECK(p && !strcmp(p, "3,6,10") && len == 14);
+    p = Points("Silbentrennung, und", 5, &len);
+    CHECK(p && !strcmp(p, "3,6,10") && len == 14);
+    p = Points("Haus", 0, &len);
+    CHECK(p && !*p && len == 4);
+    CHECK(Points("Haus", 5, &len) == NULL);	/* too short */
+    CHECK(Points("nn", 0, &len) == NULL);		/* shorter than 3 */
+    sprintf(w, "gr%cner",
+	    (char) LocalCodePageToGeosChar(0xfc, CODE_PAGE_LATIN_1, 0));
+    p = Points(w, 0, &len);
+    CHECK(p && !strcmp(p, "3") && len == 6);	/* grü-ner */
+}
+
 /* the spell check of a text object: textobj's steps 55 to 59 */
 static void TextSpellCheck(void)
 {
@@ -305,6 +364,17 @@ static void TextSpellCheck(void)
     CHECK(st->TOS_spellDone == 2 && st->TOS_spellUnknown == 2 &&
 	  st->TOS_spellResult == 0);		/* SCR_ONE_WORD_CHECKED */
     step(59);
+    /* the automatic hyphenation of a text object */
+    step(60);
+    printf("text hyphenation: %u widths hyphenated (%u wrong, points "
+	   "seen %#x, %u with a second line hyphenated)\n",
+	   (unsigned) st->TOS_hyphLines, (unsigned) st->TOS_hyphBad,
+	   (unsigned) st->TOS_hyphSeen, (unsigned) st->TOS_hyphSecond);
+    if (haveHyphen)
+	CHECK(st->TOS_hyphLines && !st->TOS_hyphBad &&
+	      st->TOS_hyphSeen == 7);
+    else
+	CHECK(!st->TOS_hyphLines);
     n = ts->TOS_fails;
     if (n)
 	printf("textobj: %u checks failed, first at line %u\n",
@@ -317,7 +387,8 @@ static void TextSpellCheck(void)
 
 int main(int argc, char **argv)
 {
-    const char *ini = "[text]\r\ndictionary = gx_UT\r\n";
+    const char *ini = "[text]\r\ndictionary = gx_UT\r\n"
+		      "hyphenationDictionary = gx_UT\r\n";
     char *slash, w[8];
     GeodeLoadError e;
     MemHandle b = 0, b2 = 0;
@@ -355,6 +426,8 @@ int main(int argc, char **argv)
     }
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     (void) gapi_spell_set_path(argc > 1 ? argv[1] : "spell");
+    haveHyphen = gapi_hyphen_set_path(argc > 2 ? argv[2] : "hyphen") ==
+	GHAL_OK;
     kernelCurrentGeode = GEODE;
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
@@ -414,6 +487,10 @@ int main(int argc, char **argv)
 	CHECK(Exit(b2) == IC_RET_OK);
     }
     CHECK(Exit(b) == IC_RET_OK);
+    if (haveHyphen)
+	Hyphenation();
+    else
+	CHECK(Hyphenate("Silbentrennung", 0) == 0);
     TextSpellCheck();
     GeodeFreeLibrary(spl);
     printf("%s\n", fails ? "FAILED" : "spell: ok");

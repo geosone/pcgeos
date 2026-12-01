@@ -1,15 +1,129 @@
 /*
- * tlHyphenation.goc -- after tlHyphenation.asm: TextSetHyphenationCall,
- * the routine of the spell library that gives the hyphenation points of
- * a word (Hyphenate).
- *
- * Port32, not yet: the automatic hyphenation of lines itself (it needs
- * the spell library's hyphenation, Library/Spell/IH).
+ * tlHyphenation.goc -- after tlHyphenation.asm: the automatic
+ * hyphenation of a word at the end of a line (HyphenateWord, for the
+ * line calculation's hyphenation callback in tlCommonCalc.goc), and
+ * TextSetHyphenationCall, the routine of the spell library that gives
+ * the hyphenation points of a word (Hyphenate).
  */
 @include "textInt.goh"
+#include <char.h>
+
+#define MAX_CHARS_FOR_HYPHENATION	32
+#define BUFFER_SIZE_FOR_HYPHENATION	33
 
 /* hyphenateWordEntryPoint (tVariable.def) */
 void *hyphenateWordEntryPoint;
+
+typedef MemHandle _pascal HyphenateRoutine(char *wordToHyphenate,
+					   word shortest);
+
+/* CopyWordIntoStackBuffer: the word at start (up to
+ * MAX_CHARS_FOR_HYPHENATION characters) into buf, null terminated; the
+ * range it is in; its length */
+static word CopyWordIntoStackBuffer(optr o, dword start, char *buf,
+				    VisTextRange *range)
+{
+    TextReference ref;
+    dword end = start + MAX_CHARS_FOR_HYPHENATION, size = TS_GetTextSize(o);
+    word n;
+
+    if (end > size)
+	end = size;
+    range->VTR_start = start;
+    range->VTR_end = end;
+    memset(&ref, 0, sizeof(ref));
+    ref.TR_type = TRT_POINTER;
+    ref.TR_ref.TRU_pointer.TRP_pointer = buf;
+    n = (word) TS_GetTextRange(o, range, &ref);
+    buf[n] = 0;
+    return n;
+}
+
+/* ComputeRangeWidthAndHyphenWidth: where the range ends from its start
+ * (the hyphen's position) and the width of a hyphen in the style of
+ * its last character */
+static void ComputeRangeWidthAndHyphenWidth(optr o, const VisTextRange *r,
+					    WBFixed *pos, WBFixed *width)
+{
+    sword x;
+    dword w;
+
+    (void) CommonFieldTextPosition(o, r->VTR_start,
+				   r->VTR_end - r->VTR_start, 0x7fff, 0, &x);
+    pos->WBF_int = (word) x;
+    pos->WBF_frac = 0;
+    /* (GrCharWidth only: no kerning or other attributes) */
+    w = GrCharWidth(VT(o)->VTI_gstate, C_HYPHEN);
+    width->WBF_int = (word) (w >> 16);
+    width->WBF_frac = (byte) (w >> 8);
+}
+
+/* ChooseHyphenationPosition: the last hyphenation point of the word
+ * from minPrefix to maxBreakPos with minSuffix characters after it; 0
+ * if there is none */
+static word ChooseHyphenationPosition(char *wordPtr, word minPrefix,
+				      word minSuffix, word minLength,
+				      word maxBreakPos)
+{
+    HyphenateRoutine *hyphenate =
+	(HyphenateRoutine *) hyphenateWordEntryPoint;
+    MemHandle mh;
+    HyphenationPoints *hp;
+    word best = 0, max, i;
+
+    if ((sword) minPrefix < 0 || (sword) minSuffix < 0 ||
+	minPrefix > maxBreakPos || !hyphenate)
+	return 0;
+    mh = hyphenate(wordPtr, minLength);
+    if (!mh)
+	return 0;
+    hp = MemLock(mh);
+    if ((sword) (hp->HP_wordLen - minSuffix) > 0) {
+	max = hp->HP_wordLen - minSuffix;
+	if (max > maxBreakPos)
+	    max = maxBreakPos;
+	for (i = 0; hp->HP_array[i] && hp->HP_array[i] <= max; i++)
+	    if (hp->HP_array[i] >= minPrefix)
+		best = hp->HP_array[i];
+    }
+    MemFree(mh);
+    return best;
+}
+
+/*
+ * HyphenateWord: the word at wordStart broken before wordBreak, the
+ * shortest prefix, suffix and word of the paragraph's hyphenation info
+ * (each 1 to 16): where in the word, where its hyphen starts and how
+ * wide it is.  FALSE if it cannot be broken.
+ */
+Boolean HyphenateWord(optr o, dword wordStart, dword wordBreak,
+		      VisTextHyphenationInfo info, HyphenateResult *r)
+{
+    char wordData[BUFFER_SIZE_FOR_HYPHENATION];
+    VisTextRange range;
+    word n, brk, at;
+
+    n = CopyWordIntoStackBuffer(o, wordStart, wordData, &range);
+    /* the break as an offset into the word, in the buffer */
+    brk = (word) (wordBreak - range.VTR_start);
+    if (brk > n)
+	brk = n;
+    at = ChooseHyphenationPosition(wordData,
+	    ((info & VTHI_HYPHEN_SHORTEST_PREFIX) >>
+	     VTHI_HYPHEN_SHORTEST_PREFIX_OFFSET) + 1,
+	    ((info & VTHI_HYPHEN_SHORTEST_SUFFIX) >>
+	     VTHI_HYPHEN_SHORTEST_SUFFIX_OFFSET) + 1,
+	    ((info & VTHI_HYPHEN_SHORTEST_WORD) >>
+	     VTHI_HYPHEN_SHORTEST_WORD_OFFSET) + 1,
+	    brk);
+    if (!at)
+	return FALSE;
+    range.VTR_end = range.VTR_start + at;
+    ComputeRangeWidthAndHyphenWidth(o, &range, &r->HR_hyphenPos,
+				    &r->HR_hyphenWidth);
+    r->HR_offset = at;
+    return TRUE;
+}
 
 void _pascal TextSetHyphenationCall(void *hyphenationWordEntryPoint)
 {

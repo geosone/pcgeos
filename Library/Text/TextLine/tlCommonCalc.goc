@@ -12,7 +12,7 @@
  * What changed is noted (CF_LINE_CHANGED) and the line marked to draw.
  *
  * Port32 (Port32/ABI.md section 13z): small objects.  Not yet:
- * hyphenation, graphics, character justification.  (The asm
+ * graphics, character justification.  (The asm
  * marks every line as holding an extended style: its style callback
  * notes the position whether there is one or not; here only a line
  * with one is marked.)
@@ -273,6 +273,107 @@ static word CalcGraphicCallback(TextMetricStyles *tms, word offset,
 }
 
 /* ---------------------------------------------------------------------
+ * hyphenation
+ * ------------------------------------------------------------------- */
+
+/* CheckConsecutiveHyphenatedLines: FALSE if as many lines as the
+ * paragraph allows end in a hyphen of their own before this one */
+static Boolean CheckConsecutiveHyphenatedLines(LICL_vars *l)
+{
+    word n = ((PA(l).VTPA_hyphenationInfo & VTHI_HYPHEN_MAX_LINES) >>
+	      VTHI_HYPHEN_MAX_LINES_OFFSET) + 1;
+    dword line = l->LICL_line;
+    LineFlags f;
+
+    if (!line)
+	return TRUE;
+    for (;;) {
+	f = TL_LineGetFlags(l->LICL_object, --line);
+	if (!(f & LF_ENDS_IN_AUTO_HYPHEN))
+	    return TRUE;
+	/* the last line to look at */
+	if ((f & LF_STARTS_PARAGRAPH) || !line)
+	    return n != 1;
+	if (!--n)
+	    return FALSE;
+    }
+}
+
+/* CheckHyphenFits: whether a hyphen after pos (an offset into the
+ * field) fits before the field's end, with a pixel to spare */
+static Boolean CheckHyphenFits(LICL_vars *l, TOC_vars *v, word pos)
+{
+    optr o = l->LICL_object;
+    dword start = l->LICL_range.VTR_start, n = pos;
+    sword x;
+
+    /* (after the field's tab) */
+    if (l->LICL_tabReference != RULER_TAB_TO_LINE_LEFT) {
+	start++;
+	n--;
+    }
+    (void) CommonFieldTextPosition(o, start, n, 0x7fff, 0, &x);
+    return (sword) (EXT(v).TOCE_areaToFill - x) >=
+	(sword) ((GrCharWidth(VT(o)->VTI_gstate, C_HYPHEN) >> 16) + 1);
+}
+
+/* SetHyphenationPosition: the position at or before *pos (where the
+ * line overflowed) with room for a hyphen after the character before
+ * it; FALSE if that leaves fewer than two characters of the word */
+static Boolean SetHyphenationPosition(LICL_vars *l, TOC_vars *v, word *pos)
+{
+    word p = *pos;
+
+    while (!CheckHyphenFits(l, v, p)) {
+	if ((sword) (p - 2) <= (sword) v->TOCV_int.TOCI_lastWordStart)
+	    return FALSE;
+	p--;
+    }
+    *pos = p;
+    return TRUE;
+}
+
+/* CalculateHyphenCallback: the word at TOCI_lastWordStart would be split
+ * at offset: where to break it with a hyphen (TOCI_suggestedHyphen, 0
+ * for not at all), where the hyphen starts and how wide it is */
+static void CalcHyphenCallback(TOC_vars *v, word offset)
+{
+    LICL_vars *l = EXT(v).TOCE_passBack;
+    optr o = l->LICL_object;
+    GStateHandle g = VT(o)->VTI_gstate;
+    HyphenateResult r;
+    word pos = offset, at;
+
+    v->TOCV_int.TOCI_suggestedHyphen = 0;
+    /* (without the results the lines before may not be known as
+     * hyphenated) */
+    if (!(l->LICL_calcFlags & CF_SAVE_RESULTS))
+	return;
+    GrSaveState(g);
+    if (CheckConsecutiveHyphenatedLines(l))
+	while (SetHyphenationPosition(l, v, &pos)) {
+	    if (!HyphenateWord(o, l->LICL_range.VTR_start +
+			       v->TOCV_int.TOCI_lastWordStart,
+			       l->LICL_range.VTR_start + pos,
+			       PA(l).VTPA_hyphenationInfo, &r))
+		break;
+	    at = r.HR_offset + v->TOCV_int.TOCI_lastWordStart;
+	    if (!CheckHyphenFits(l, v, at)) {
+		/* (the hyphen does not fit: before an earlier one) */
+		pos = at;
+		continue;
+	    }
+	    v->TOCV_int.TOCI_suggestedHyphen = at;
+	    EXT(v).TOCE_hyphenWidth = r.HR_hyphenWidth;
+	    SetW(&v->TOCV_int.TOCI_suggestedHyphenPos,
+		 TEXT_WBF(&r.HR_hyphenPos) +
+		 TEXT_WBF(&v->TOCV_int.TOCI_lastWordPos));
+	    break;
+	}
+    GrRestoreState(g);
+}
+
+/* ---------------------------------------------------------------------
  * a field
  * ------------------------------------------------------------------- */
 
@@ -293,7 +394,7 @@ static Boolean FindFieldEnd(LICL_vars *l, TOC_vars *v, word field)
     EXT(v).TOCE_flags = flags;
     v->TOCV_int.TOCI_style.TMS_styleCallBack = CalcStyleCallback;
     v->TOCV_int.TOCI_style.TMS_graphicCallBack = CalcGraphicCallback;
-    EXT(v).TOCE_hyphenCallback = NULL;
+    EXT(v).TOCE_hyphenCallback = CalcHyphenCallback;
     EXT(v).TOCE_tabCallback = CalcTabCallback;
     EXT(v).TOCE_heightCallback = CalcHeightCallback;
     EXT(v).TOCE_passBack = l;
