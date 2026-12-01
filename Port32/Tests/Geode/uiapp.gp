@@ -15,3 +15,5 @@ appobj UAApp
 library geos
 library ui
 resource UAAppObjects object
+# its objects go to state files: their class an entry
+export UAListClass

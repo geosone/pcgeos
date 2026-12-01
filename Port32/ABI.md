@@ -5980,21 +5980,42 @@ visual classes of `Library/User/Vis`:
     launcher replaced on a restart, more than one screen (the screen
     monitor), the mouse released by the flow object at an
     application's close;
-  - in `GenProcessClass` and `GenApplicationClass`: state files (a
-    RESTORE_FROM_STATE launch opens the application), the instance
-    reference for the field's restart list, transparent detach, UI
-    threads, the
-    activation dialog, the save options query on quit, the floating
+  - in `GenProcessClass` and `GenApplicationClass`: transparent
+    detach, UI threads, the activation dialog, the save options query on quit, the floating
     keyboard, the removable disk list; the busy and input messages of
     `genAppMisc.asm`;
-  - in `GenFieldClass`: the system's help objects, restoring
-    applications and their instance references (the reference holders
-    of a shutdown), the default launcher
+  - in `GenFieldClass`: the system's help objects, restarting the
+    applications of its restart list (`GFI_apps`), the default launcher
     (`MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER`), the activation dialog,
     exit to DOS, the express menu; the hard icon bars of `GenScreen`;
   - `MSG_VIS_CALL_ROUTINE`, `MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`;
   - `UserGetDefaultMonikerFont`: Berkeley 10 for now;
   - `MSG_VIS_VUP_QUERY` only goes up the tree.
+- **State files** (`Proc/procClass.goc`, `Gen/genAppAttDet.goc`,
+  `Gen/genField.goc`, as `procClass.asm`, `genAppAttDet.asm`,
+  `genField.asm`): a detach that is not a quit makes a state file in
+  `SP_STATE` (`MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE` under the UI's
+  `uiAttachSem`: the permanent name stretched with `_` to eight
+  characters, the last two a number `00` to `99`, `.sta`; a name held by
+  a file that is not a VM file is freed; out of disk space or no file:
+  `SysNotify`), the kernel saves the application's blocks and its extra
+  state block (from `MSG_GEN_PROCESS_CLOSE_APPLICATION`, kept until
+  the shutdown in `TEMP_GEN_APPLICATION_EXTRA_STATE_BLOCK`) to it, and
+  the application's `AppInstanceReference` (with its disk, `DiskSave`)
+  goes to the field's restart list `GFI_apps`, in the place a
+  shutdown of the field made for it
+  (`MSG_GEN_FIELD_ADD_APP_INSTANCE_REFERENCE_HOLDER`). A launch with
+  `MSG_GEN_PROCESS_RESTORE_FROM_STATE` attaches to the state file of
+  the `AppLaunchBlock` (an error: deleted, `OPEN_APPLICATION`), the
+  application opens in its saved mode with `AAF_RESTORING_FROM_STATE`
+  and the extra block. A quit deletes the state file. Saved, the
+  application forgets its specific UI and the states of its detach
+  (`GenApplicationClass`'s relocation method), and the Vis part of
+  every generic object is discarded as in the asm: `VisClass` is
+  `discardOnSave` (`CLASSF_DISCARD_ON_SAVE`; goc takes `discardOnSave`
+  in `@classdecl` now, as the same token as `neverSaved`, so the
+  grammar's tables stay). Classes of objects that go to a state file
+  must be exported by their geode, as in DOS16.
 - **Test.** ctest `library.ui.vis`: the process geode
   `Port32/Tests/Geode/uivis.goc` has a win group window with two
   rectangles on a fake video driver. The test opens it, draws it,
@@ -6077,8 +6098,13 @@ visual classes of `Library/User/Vis`:
   of its process to uahost, `tspui` counts what the applications tell
   their specific parts. Quit by the user, uiapp goes through the five
   quit levels, the detach with its active list, the close, the
-  shutdown with its startup list and the final detach. Launched again
-  (not on top), it goes down with the UI's detach (a detach, no quit),
+  shutdown with its startup list and the final detach. Launched again,
+  its process is detached without a quit: CLOSE_APPLICATION leaves a
+  value in an object of its active list and gives an extra state block,
+  and both are in the state file `uiapp_00.sta` (in `PRIVDATA/STATE`
+  of a top beside the test); launched with RESTORE_FROM_STATE it gets
+  both back with `AAF_RESTORING_FROM_STATE`, and its quit deletes the
+  file. Launched again (not on top), it goes down with the UI's detach (a detach, no quit),
   the system, the fields and the UI's own application with it; the UI's
   process ends and acks uahost, the library stays.
 - **Build.** goc runs again when a `.goh` or `.h` beside a `.goc`, or in

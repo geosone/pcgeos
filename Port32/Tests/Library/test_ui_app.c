@@ -22,6 +22,11 @@
  *   3. it is up (the field's lists, its state, the acknowledgement);
  *      quit by the user: the quit levels, the detach, the close, the
  *      shutdown, the final detach; it exits;
+ *   10 to 13: launched again; its process detached, not quit: it
+ *      saves itself to a state file in SP_STATE (a value of an object,
+ *      its extra state block); restored from the file (the value and
+ *      the block back, AAF_RESTORING_FROM_STATE); quit, which deletes
+ *      the file;
  *   4. launched again, not on top;
  *   5. up; the UI's process detached: the system detaches the fields
  *      (uiapp's process detached, not quit), then the UI as an
@@ -35,6 +40,7 @@
 #include <geosdriver.h>
 #include <initfile.h>
 #include <sysstats.h>
+#include <ghal.h>
 
 #include <stdio.h>
 #include <stdint.h>
@@ -50,8 +56,12 @@ extern const unsigned long ui_geode_size, uahost_geode_size,
 enum {
     UAE_ATTACH, UAE_OPEN_APP, UAE_ACTIVE_ATTACH, UAE_ACTIVE_DETACH,
     UAE_STARTUP_ATTACH, UAE_STARTUP_SHUTDOWN, UAE_DETACH, UAE_CLOSE_APP,
-    UAE_REAL_DETACH, UAE_FINAL_DETACH, UAE_QUIT, UAE_QUIT_ACK, UAE_COUNT
+    UAE_REAL_DETACH, UAE_FINAL_DETACH, UAE_QUIT, UAE_QUIT_ACK, UAE_VALUE,
+    UAE_EXTRA, UAE_COUNT
 };
+#define UA_SAVED_VALUE	0x5a5a
+#define UA_STATE_FILE	"uiapp_00.sta"
+#define AAF_RESTORING_FROM_STATE	0x8000
 
 /* as uahost.goc */
 typedef struct {
@@ -130,23 +140,56 @@ static void Events(void)
     printf("\n");
 }
 
+/* uiapp's state file in SP_STATE */
+static int StateFileExists(void)
+{
+    FileHandle fh;
+
+    FilePushDir();
+    FileSetStandardPath(SP_STATE);
+    fh = FileOpen(UA_STATE_FILE, FILE_ACCESS_R | FILE_DENY_NONE);
+    if (fh)
+	FileClose(fh, FALSE);
+    FilePopDir();
+    return fh != 0;
+}
+
 static GeodeHandle Find(const char *name)
 {
     return GeodeFind(name, GEODE_NAME_SIZE, 0, 0);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    char top[300], *slash;
     GeodeHandle host, sp, ui;
     GeodeLoadError e;
     TSState *ts;
     void (*step)(word);
     struct { word callerID; optr ackOD; } dp = { 0, 0 };
 
+    (void) argc;
     setvbuf(stdout, NULL, _IONBF, 0);
     kernelCurrentGeode = GEODE;
     KernelThreadInit(PRIORITY_STANDARD);
     KernelTimerInit();
+    /* a file system for the state files: PRIVDATA/STATE beside the test
+     * (no state file of an earlier run) */
+    strncpy(top, argv[0], sizeof(top) - 8);
+    top[sizeof(top) - 8] = 0;
+    slash = strrchr(top, '/');
+    if (!slash || (strrchr(top, '\\') && strrchr(top, '\\') > slash))
+	slash = strrchr(top, '\\');
+    if (slash)
+	strcpy(slash + 1, "UAPTOP");
+    else
+	strcpy(top, "UAPTOP");
+    (void) ghal_fs_mkdir(top);
+    FileSetTopHostPath(top);
+    (void) FileCreateDir("\\PRIVDATA");
+    (void) FileCreateDir("\\PRIVDATA\\STATE");
+    FileSetStandardPath(SP_STATE);
+    (void) FileDelete(UA_STATE_FILE);
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("uahost", uahost_geode, uahost_geode_size);
     GeodeRegisterImage("uiapp", uiapp_geode, uiapp_geode_size);
@@ -255,25 +298,54 @@ int main(void)
 	   st->UAH_iacp[1], st->UAH_iacp[2], st->UAH_iacp[3],
 	   st->UAH_iacp[4], st->UAH_iacp[5]);
 
-    /* 4, 5: again, not on top; the UI detached */
-    step(4);
+    /* 10 to 13: a state file; restored from it; quit */
+    step(10);
     WAIT_FOR(ts->TSS_appOpenCompletes == 5 && ts->TSS_appNotBusy == 5 &&
 	     st->UAH_events[UAE_OPEN_APP] == 2);
-    CHECK(ts->TSS_appToTop == 4);
     CHECK(st->UAH_events[UAE_OPEN_APP] == 2);
+    CHECK(st->UAH_lastData[UAE_VALUE] == 0 && st->UAH_lastData[UAE_EXTRA] == 0);
+    CHECK(!StateFileExists());
+    step(11);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 4 && st->UAH_acks == 1);
+    CHECK(!Find("uiapp   ") && st->UAH_acks == 1);
+    CHECK(st->UAH_events[UAE_QUIT] == 5 && st->UAH_events[UAE_DETACH] == 2 &&
+	  st->UAH_events[UAE_CLOSE_APP] == 2);
+    CHECK(StateFileExists());
+    step(12);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 6 && ts->TSS_appNotBusy == 6 &&
+	     st->UAH_events[UAE_OPEN_APP] == 3);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 3);
+    CHECK(st->UAH_lastData[UAE_OPEN_APP] & AAF_RESTORING_FROM_STATE);
+    CHECK(st->UAH_lastData[UAE_VALUE] == UA_SAVED_VALUE);
+    CHECK(st->UAH_lastData[UAE_EXTRA] == 1);
+    step(13);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 5);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 5);
+    CHECK(!StateFileExists());
+    printf("state file: restored value %#x, extra %u\n",
+	   st->UAH_lastData[UAE_VALUE], st->UAH_lastData[UAE_EXTRA]);
+
+    /* 4, 5: again, not on top; the UI detached */
+    step(4);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 7 && ts->TSS_appNotBusy == 7 &&
+	     st->UAH_events[UAE_OPEN_APP] == 4);
+    CHECK(ts->TSS_appToTop == 6);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 4);
     step(5);
-    WAIT_FOR(st->UAH_acks && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
+    WAIT_FOR(st->UAH_acks == 2 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
 			       GA_PROCESS));
-    CHECK(st->UAH_acks == 1);
-    CHECK(!Find("uiapp   ") && st->UAH_exited == 4);
+    CHECK(st->UAH_acks == 2);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 6);
     CHECK(!(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) & GA_PROCESS));
     Events();
     /* uiapp detached, not quit */
-    CHECK(st->UAH_events[UAE_QUIT] == 5 && st->UAH_events[UAE_DETACH] == 2);
-    CHECK(st->UAH_events[UAE_CLOSE_APP] == 2 &&
-	  st->UAH_events[UAE_FINAL_DETACH] == 2);
-    /* the UI's application and the four uiapps shut down */
-    CHECK(ts->TSS_appShutdowns == 5);
+    CHECK(st->UAH_events[UAE_QUIT] == 10 && st->UAH_events[UAE_DETACH] == 4);
+    CHECK(st->UAH_events[UAE_CLOSE_APP] == 4 &&
+	  st->UAH_events[UAE_FINAL_DETACH] == 4);
+    /* its state file of this detach */
+    CHECK(StateFileExists());
+    /* the UI's application and the six uiapps shut down */
+    CHECK(ts->TSS_appShutdowns == 7);
     CHECK(ts->TSS_fieldDetaches == 2);
 
     /* 6: the library stays */

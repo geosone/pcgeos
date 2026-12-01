@@ -454,6 +454,22 @@ extern void	/*XXX*/
 
 /***/
 
+/* the state file of the process: TRUE if the file does not fit it;
+ * *extra gets the block of ObjSaveExtraStateBlock */
+extern Boolean	/*XXX*/
+    _pascal ObjAssocVMFile(VMFileHandle file, MemHandle *extra);
+
+extern void	/*XXX*/
+    _pascal ObjSaveExtraStateBlock(MemHandle mh);
+
+extern void	/*XXX*/
+    _pascal ObjDisassocVMFile(void);
+
+extern void	/*XXX*/
+    _pascal ObjCloseVMFile(void);
+
+/***/
+
 extern VMBlockHandle	/*XXX*/
     _pascal ObjMapSavedToState(MemHandle mh);
 
@@ -655,6 +671,10 @@ pragma Alias(ObjSetFlags, "OBJSETFLAGS");
 pragma Alias(ObjMarkDirty, "OBJMARKDIRTY");
 pragma Alias(ObjTestIfObjBlockRunByCurThread, "OBJTESTIFOBJBLOCKRUNBYCURTHREAD");
 pragma Alias(ObjSaveBlock, "OBJSAVEBLOCK");
+pragma Alias(ObjAssocVMFile, "OBJASSOCVMFILE");
+pragma Alias(ObjSaveExtraStateBlock, "OBJSAVEEXTRASTATEBLOCK");
+pragma Alias(ObjDisassocVMFile, "OBJDISASSOCVMFILE");
+pragma Alias(ObjCloseVMFile, "OBJCLOSEVMFILE");
 pragma Alias(ObjMapSavedToState, "OBJMAPSAVEDTOSTATE");
 pragma Alias(ObjMapStateToSaved, "OBJMAPSTATETOSAVED");
 pragma Alias(ObjIsObjectInClass, "OBJISOBJECTINCLASS");

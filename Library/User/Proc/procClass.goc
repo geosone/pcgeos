@@ -15,14 +15,21 @@
  *    the process keeps it in its geode private data (genProcessPrivOffset,
  *    allocated by the library entry) from MSG_META_DETACH to
  *    MSG_GEN_PROCESS_FINAL_DETACH; the messages carry the process optr.
- *  - Not yet: state files (a RESTORE_FROM_STATE launch opens the
- *    application), transparent detach, UI threads, the activation
- *    dialog of the field, the application's instance reference sent to
- *    the field.
+ *  - State files as in the asm: a detach that is not a quit saves the
+ *    application to one in SP_STATE (made by
+ *    MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE, kept by the kernel's
+ *    ObjAssocVMFile / ObjDisassocVMFile), and its instance reference
+ *    goes to the field; a RESTORE_FROM_STATE launch attaches to the
+ *    state file named in the AppLaunchBlock.  A quit deletes it.
+ *  - Not yet: transparent detach (UILM_TRANSPARENT), UI threads, the
+ *    activation dialog of the field.
  */
 @include "uiInt.goh"
 @include <Objects/gSysC.goh>
 #include <file.h>
+#include <vm.h>
+#include <system.h>
+#include <sem.h>
 #include <string.h>
 
 @classdecl GenProcessClass;
@@ -42,6 +49,14 @@
 @extern method GenProcessClass, MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS;
 
 word genProcessPrivOffset;
+SemaphoreHandle uiAttachSem;
+
+/* userStrings.asm (Gen/genPathUtils.goc) */
+@extern chunk outOfDiskSpaceStr1;
+@extern chunk outOfDiskSpaceStr2;
+@extern chunk cannotCreateFileStr1;
+@extern chunk cannotCreateFileStr2;
+@extern chunk cannotCreateFileStr2PDA;
 
 /* ---------------------------------------------------------------------
  * The detach in progress (geode private data of the process)
@@ -82,6 +97,49 @@ static void AfterFlush(EventHandle ev)
 }
 
 /* ---------------------------------------------------------------------
+ * The extra state block of the application (kept in the application
+ * object's TEMP_GEN_APPLICATION_EXTRA_STATE_BLOCK; its presence also
+ * says the application comes back with state)
+ * ------------------------------------------------------------------- */
+
+/* SaveTempGenAppExtraStateBlock */
+static void SaveTempGenAppExtraStateBlock(MemHandle block)
+{
+    @call App()::MSG_META_ADD_VAR_DATA(TEMP_GEN_APPLICATION_EXTRA_STATE_BLOCK,
+				      sizeof(block), &block);
+}
+
+/* RetrieveTempGenAppExtraStateBlock: the block, 0 if none (or no entry) */
+static MemHandle RetrieveTempGenAppExtraStateBlock(void)
+{
+    MemHandle block = 0;
+
+    if (@call App()::MSG_META_GET_VAR_DATA(
+	    TEMP_GEN_APPLICATION_EXTRA_STATE_BLOCK, sizeof(block),
+	    &block) == (word) -1)
+	return 0;
+    return block;
+}
+
+/* DestroyTempGenAppExtraStateBlock */
+static void DestroyTempGenAppExtraStateBlock(void)
+{
+    (void) @call App()::MSG_META_DELETE_VAR_DATA(
+	TEMP_GEN_APPLICATION_EXTRA_STATE_BLOCK);
+}
+
+/* GetTransparentStateFileName: the geode's permanent name and extension
+ * and " (transparent)" (at least FILE_LONGNAME_BUFFER_SIZE) */
+static void GetTransparentStateFileName(char *buf)
+{
+    static const char postfix[] = " (transparent)";
+
+    GeodeGetInfo(0, GGIT_PERM_NAME_AND_EXT, buf);
+    memcpy(buf + GEODE_NAME_SIZE + GEODE_NAME_EXT_SIZE, postfix,
+	   sizeof(postfix));
+}
+
+/* ---------------------------------------------------------------------
  * Attach
  * ------------------------------------------------------------------- */
 
@@ -94,44 +152,170 @@ static void AfterFlush(EventHandle ev)
     AppAttachFlags flags = 0;
     optr self = Self();
     EventHandle ev;
+    MemHandle extra = 0;
 
     UserCallSystem(MSG_GEN_SYSTEM_MARK_BUSY, NULL, 0, NULL, 0);
     if (!alb)
 	alb = MemAlloc(sizeof(AppLaunchBlock), HF_SHARABLE | HF_SWAPABLE,
 		       HAF_ZERO_INIT);
     a = MemLock(alb);
-    /* Port32: no state file to restore from yet */
-    if (!a->ALB_appMode || a->ALB_appMode == MSG_GEN_PROCESS_RESTORE_FROM_STATE)
+    if (!a->ALB_appMode)
 	a->ALB_appMode = MSG_GEN_PROCESS_OPEN_APPLICATION;
+    /* (Port32: no UILM_TRANSPARENT yet, which restores an application
+     * opened from its transparent state file) */
+    mode = a->ALB_appMode;
     MemUnlock(alb);
     FileSetStandardPath(SP_TOP);
+
+    /* the state file passed (on an error the mode is OPEN_APPLICATION
+     * then) */
+    if (mode == MSG_GEN_PROCESS_RESTORE_FROM_STATE)
+	extra = @call self::MSG_GEN_PROCESS_ATTACH_TO_PASSED_STATE_FILE(mode,
+									alb);
 
     /* the application object into the generic tree */
     @call App()::MSG_META_APP_STARTUP(alb);
 
     a = MemLock(alb);
     mode = a->ALB_appMode;
+    if (mode == MSG_GEN_PROCESS_RESTORE_FROM_STATE)
+	flags |= AAF_STATE_FILE_PASSED;
     if (a->ALB_dataFile[0])
 	flags |= AAF_DATA_FILE_PASSED;
     MemUnlock(alb);
-    if (mode == MSG_GEN_PROCESS_OPEN_APPLICATION)
-	@call self::MSG_GEN_PROCESS_OPEN_APPLICATION(flags, alb, 0);
-    else if (mode == MSG_GEN_PROCESS_OPEN_ENGINE)
+    if (mode == MSG_GEN_PROCESS_OPEN_ENGINE)
 	@call self::MSG_GEN_PROCESS_OPEN_ENGINE(flags, alb);
     else {
 	struct { AppAttachFlags f; MemHandle alb, extra; } p;
 
 	p.f = flags;
 	p.alb = alb;
-	p.extra = 0;
+	p.extra = extra;
 	CObjMessageP(MF_CALL, self, mode, &p, sizeof(p), NULL, 0);
     }
+    /* the extra state block gone, unless it is kept for later */
+    if (extra && RetrieveTempGenAppExtraStateBlock() != extra)
+	MemFree(extra);
     MemFree(alb);
 
     ev = @record null::MSG_NOTIFY_APP_STARTED(GeodeGetProcessHandle());
     GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_APPLICATION, ev, 0,
 		GCNLSF_FORCE_QUEUE);
     UserCallSystem(MSG_GEN_SYSTEM_MARK_NOT_BUSY, NULL, 0, NULL, 0);
+}
+
+/*
+ * UI_AttachToPassedStateFile: the state file of the AppLaunchBlock (in
+ * SP_STATE) opened and given to the process; the extra state block saved
+ * with it.  On an error the AppLaunchBlock is changed to
+ * OPEN_APPLICATION without a state file (a file that does not fit is
+ * deleted).
+ */
+@method GenProcessClass, MSG_GEN_PROCESS_ATTACH_TO_PASSED_STATE_FILE
+{
+    AppLaunchBlock *a;
+    VMFileHandle vf;
+    MemHandle extra;
+
+    (void) attachFlags;
+    FilePushDir();
+    FileSetStandardPath(SP_STATE);
+    a = MemLock(launchBlock);
+    vf = VMOpen(a->ALB_appRef.AIR_stateFile,
+		VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION | VMAF_FORCE_DENY_WRITE,
+		VMO_OPEN, 0);
+    if (vf) {
+	if (!ObjAssocVMFile(vf, &extra)) {
+	    MemUnlock(launchBlock);
+	    FilePopDir();
+	    return extra;
+	}
+	(void) VMClose(vf, FALSE);
+	(void) FileDelete(a->ALB_appRef.AIR_stateFile);
+    }
+    FilePopDir();
+    a->ALB_appMode = MSG_GEN_PROCESS_OPEN_APPLICATION;
+    a->ALB_appRef.AIR_stateFile[0] = 0;
+    MemUnlock(launchBlock);
+    return 0;
+}
+
+/* DeleteIfBadStateFile: a file that will not open as a VM file deleted */
+static void DeleteIfBadStateFile(char *name)
+{
+    VMFileHandle vf = VMOpen(name, VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION |
+			     VMAF_FORCE_DENY_WRITE, VMO_OPEN, 0);
+
+    if (vf)
+	(void) VMClose(vf, FALSE);
+    else if (ThreadGetError() != VM_FILE_NOT_FOUND)
+	(void) FileDelete(name);
+}
+
+/* the error of a state file not created to the user */
+static void StateFileError(optr s1, optr s2)
+{
+    (void) MemLock(OptrToHandle(s1));
+    (void) SysNotify(SNF_CONTINUE, LMemDeref(s1), LMemDeref(s2));
+    MemUnlock(OptrToHandle(s1));
+}
+
+/*
+ * UI_CreateNewStateFile: a new state file in the current directory
+ * (SP_STATE), its name into the AppInstanceReference: the transparent
+ * name, else the permanent name stretched with '_' to eight characters,
+ * the last two a number 00 to 99, and ".sta" (a name taken by a file
+ * that is not a VM file is freed).  0 if there is none (the user was
+ * told why).
+ */
+@method GenProcessClass, MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+{
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+    VMFileHandle vf = 0;
+    word i, err;
+    AppInstanceReference *air;
+
+    ThreadPSem(uiAttachSem);
+    memset(name, 0, sizeof(name));
+    if (@call App()::MSG_GEN_APPLICATION_GET_STATE() & AS_TRANSPARENT) {
+	GetTransparentStateFileName(name);
+	vf = VMOpen(name, VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION |
+		    VMAF_FORCE_DENY_WRITE, VMO_CREATE_TRUNCATE, 0);
+	err = vf ? 0 : ThreadGetError();
+    } else {
+	GeodeGetInfo(0, GGIT_PERM_NAME_AND_EXT, name);
+	for (i = 0; i < GEODE_NAME_SIZE; i++)
+	    if (name[i] == ' ' || name[i] == '.' || name[i] == '0')
+		break;
+	for (; i < GEODE_NAME_SIZE; i++)
+	    name[i] = '_';
+	memcpy(name + GEODE_NAME_SIZE, ".sta", 5);
+	err = VM_FILE_EXISTS;
+	for (i = 0; i < 100 && !vf; i++) {
+	    name[GEODE_NAME_SIZE - 2] = (char) ('0' + i / 10);
+	    name[GEODE_NAME_SIZE - 1] = (char) ('0' + i % 10);
+	    vf = VMOpen(name, VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION |
+			VMAF_FORCE_DENY_WRITE, VMO_CREATE_ONLY, 0);
+	    if (vf)
+		break;
+	    err = ThreadGetError();
+	    if (err == VM_FILE_EXISTS)
+		DeleteIfBadStateFile(name);
+	    else if (err != VM_SHARING_DENIED)
+		break;
+	}
+    }
+    if (vf) {
+	air = MemLock(appInstanceReference);
+	memcpy(air->AIR_stateFile, name, sizeof(air->AIR_stateFile));
+	MemUnlock(appInstanceReference);
+    } else if (err == VM_UPDATE_INSUFFICIENT_DISK_SPACE)
+	StateFileError(@outOfDiskSpaceStr1, @outOfDiskSpaceStr2);
+    else
+	StateFileError(@cannotCreateFileStr1, UserCheckIfPDA() ?
+		       @cannotCreateFileStr2PDA : @cannotCreateFileStr2);
+    ThreadVSem(uiAttachSem);
+    return vf;
 }
 
 /* UI_OpenApplication: the application object attached, so usable */
@@ -144,8 +328,9 @@ static void AfterFlush(EventHandle ev)
     @call app::MSG_META_ATTACH_OBJECT(attachFlags, launchBlock, extraState);
 }
 
-/* UI_RestoreFromState: the mode the application was in; Port32 has no
- * state files, so it is the application's mode (or OPEN_APPLICATION) */
+/* UI_RestoreFromState: the mode the application was in (saved with it;
+ * OPEN_APPLICATION if the state file had none); the extra state goes
+ * with OPEN_APPLICATION, else it is kept for later */
 @method GenProcessClass, MSG_GEN_PROCESS_RESTORE_FROM_STATE
 {
     optr app = App();
@@ -157,7 +342,11 @@ static void AfterFlush(EventHandle ev)
     @call app::MSG_GEN_APPLICATION_SET_ATTACHED_TO_STATE_FILE();
     p.f = attachFlags | AAF_RESTORING_FROM_STATE;
     p.alb = launchBlock;
-    p.extra = mode == MSG_GEN_PROCESS_OPEN_APPLICATION ? extraState : 0;
+    p.extra = extraState;
+    if (mode != MSG_GEN_PROCESS_OPEN_APPLICATION) {
+	SaveTempGenAppExtraStateBlock(extraState);
+	p.extra = 0;
+    }
     CObjMessageP(MF_CALL, oself, mode, &p, sizeof(p), NULL, 0);
 }
 
@@ -241,8 +430,57 @@ static void AfterFlush(EventHandle ev)
     @call app::MSG_META_DETACH(0, Self());
 }
 
-/* UI_Ack: the application object is detached: the CLOSE message (in
- * application mode), then the application goes on */
+/*
+ * GenProcessCreateStateFileIfAppropriate: a detach that is not a quit
+ * gets a state file (if the process has none yet): created, given to
+ * the process, its name in the application's instance reference.  A
+ * quit with a state file closes and deletes it.
+ */
+static void GenProcessCreateStateFileIfAppropriate(void)
+{
+    optr app = App();
+    ApplicationStates st = @call app::MSG_GEN_APPLICATION_GET_STATE();
+    MemHandle air;
+    VMFileHandle vf;
+    MemHandle extra;
+    AppInstanceReference *r;
+
+    if (!(st & (AS_QUITTING | AS_ATTACHED_TO_STATE_FILE))) {
+	air = @call app::MSG_GEN_APPLICATION_GET_APP_INSTANCE_REFERENCE();
+	FilePushDir();
+	FileSetStandardPath(SP_STATE);
+	vf = @call Self()::MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE(air);
+	FilePopDir();
+	if (!vf) {
+	    MemFree(air);
+	    return;
+	}
+	if (ObjAssocVMFile(vf, &extra)) {
+	    (void) VMClose(vf, FALSE);
+	    MemFree(air);
+	    return;
+	}
+	SaveTempGenAppExtraStateBlock(extra);
+	@call app::MSG_GEN_APPLICATION_SET_APP_INSTANCE_REFERENCE(air);
+	@send app::MSG_GEN_APPLICATION_SET_ATTACHED_TO_STATE_FILE();
+    } else if ((st & AS_QUITTING) && (st & AS_ATTACHED_TO_STATE_FILE)) {
+	air = @call app::MSG_GEN_APPLICATION_GET_APP_INSTANCE_REFERENCE();
+	ObjCloseVMFile();
+	r = MemLock(air);
+	FilePushDir();
+	FileSetStandardPath(SP_STATE);
+	(void) FileDelete(r->AIR_stateFile);
+	FilePopDir();
+	r->AIR_stateFile[0] = 0;
+	MemUnlock(air);
+	@send app::MSG_GEN_APPLICATION_SET_APP_INSTANCE_REFERENCE(air);
+	@call app::MSG_GEN_APPLICATION_SET_NOT_ATTACHED_TO_STATE_FILE();
+    }
+}
+
+/* UI_Ack: the application object is detached: its state file, the CLOSE
+ * message (in application mode, its extra state block kept for the
+ * state file), then the application goes on */
 @method GenProcessClass, MSG_META_ACK
 {
     GenProcessDetachData d;
@@ -259,13 +497,11 @@ static void AfterFlush(EventHandle ev)
 	@send, forceQueue oself::MSG_GEN_PROCESS_FINAL_DETACH();
 	return;
     }
+    GenProcessCreateStateFileIfAppropriate();
     if (@call app::MSG_GEN_APPLICATION_GET_APP_MODE_MESSAGE() ==
-	MSG_GEN_PROCESS_OPEN_APPLICATION) {
-	MemHandle extra = @call oself::MSG_GEN_PROCESS_CLOSE_APPLICATION();
-
-	if (extra)			/* Port32: no state file for it */
-	    MemFree(extra);
-    }
+	MSG_GEN_PROCESS_OPEN_APPLICATION)
+	SaveTempGenAppExtraStateBlock(
+	    @call oself::MSG_GEN_PROCESS_CLOSE_APPLICATION());
     @call app::MSG_GEN_APPLICATION_CLOSE_COMPLETE(d.GPDD_ackOD);
 }
 
@@ -295,24 +531,33 @@ static void AfterFlush(EventHandle ev)
 	@call oself::MSG_GEN_PROCESS_CLOSE_ENGINE();
     else if (mode != MSG_GEN_PROCESS_OPEN_APPLICATION)
 	(void) @call oself::MSG_GEN_PROCESS_CLOSE_CUSTOM();
-    /* Port32: the instance reference for the field's restart list
-     * (MSG_GEN_APPLICATION_SEND_APP_INSTANCE_REFERENCE_TO_FIELD) waits
-     * for state files */
+    /* the instance reference for the field's restart list, unless the
+     * application quits */
+    if (!(@call app::MSG_GEN_APPLICATION_GET_STATE() &
+	  (AS_QUITTING | AS_TRANSPARENT_DETACHING)))
+	@call app::MSG_GEN_APPLICATION_SEND_APP_INSTANCE_REFERENCE_TO_FIELD();
     @call app::MSG_META_APP_SHUTDOWN(0, Self());
 }
 
-/* GenProcessShutdownAck: the application is off its field; the input
- * goes to the process now; once the input queue is flushed, the final
- * detach (or the next quit level) */
+/* GenProcessShutdownAck: the application is off its field; its state
+ * saved; the input goes to the process now; once the input queue is
+ * flushed, the final detach (or the next quit level) */
 @method GenProcessClass, MSG_META_SHUTDOWN_ACK
 {
     ApplicationStates states;
     GeodeHandle gh = GeodeGetProcessHandle();
     EventHandle ev;
+    MemHandle extra;
 
     (void) callerID;
     (void) ackOD;
     states = @call App()::MSG_GEN_APPLICATION_GET_STATE();
+    /* the extra state block into the state file, which is written and
+     * closed (nothing without one) */
+    extra = RetrieveTempGenAppExtraStateBlock();
+    DestroyTempGenAppExtraStateBlock();
+    ObjSaveExtraStateBlock(extra);
+    ObjDisassocVMFile();
     WinGeodeSetInputObj(gh, Self());
     if (states & AS_QUITTING)
 	ev = @record oself::MSG_META_QUIT_ACK(QL_DETACH, 0);
