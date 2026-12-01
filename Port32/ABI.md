@@ -6673,8 +6673,8 @@ are left out), the constants, the variables and the routines.
     passed them in dx).
   - Menus (`Internal/SpecUI/olMenuWinClass.goh`,
     `olMenuButtonClass.goh`, `olMenuBarClass.goh`):
-    `OLMenuBarClass` (`CComp/copenMenuBar.goc`, an `OLCtrl`: its
-    superclass `OLPopoutClass` is not ported) is made by a menued
+    `OLMenuBarClass` (`CComp/copenMenuBar.goc`, an `OLPopout` that
+    pops out with `UIWO_POPOUT_MENU_BAR`) is made by a menued
     window when a menu asks for the build info, first among its
     children, horizontal and wrapping, the menus' build info (top
     menus). With `UIWO_COMBINE_HEADER_AND_MENU_IN_MAXIMIZED_WINDOWS`
@@ -6784,7 +6784,24 @@ are left out), the constants, the variables and the routines.
     end of the list. `GenApplicationClass` keeps the list's order
     (`MSG_GEN_APPLICATION_BRING_WINDOW_TO_TOP`, `_LOWER_WINDOW_TO_
     BOTTOM`). `MSG_GEN_APPLICATION_TOGGLE_CURRENT_MENU_BAR` goes to the
-    target's base window (whose toggle waits for `OLPopoutClass`).
+    target's base window, which toggles its menu bar if it is a popout.
+  - The popout: `OLPopoutClass` (`CComp/copenPopout.goc`,
+    `Internal/SpecUI/olPopoutClass.goh`), a `GIV_POPOUT` GenInteraction
+    or a menu bar. Popped out (`MSG_GEN_INTERACTION_POP_OUT`, or an
+    unused double click) it is in the group of a dialog of its own, a
+    copy of `PopoutDialogTemplate` (`cspecFile.ui`'s `PopoutUI`, its
+    output the popout for the pop in trigger) under its generic parent
+    (a menu bar's: its display, the display's moniker), where the
+    popout was; Motif's toggle hides the dialog and shows it again;
+    popped in (`MSG_GEN_INTERACTION_POP_IN`) the dialog is dismissed
+    and the popout built again in its place. The state for the state
+    file (`ATTR_GEN_INTERACTION_POPPED_OUT`, `..._POPOUT_HIDDEN`, the
+    dialog's place through `TEMP_OL_WIN_SAVE_INFO_OBJECT`) is on the
+    interaction or a menu bar's display; unbuilt the dialog is
+    destroyed. ctest `library.ui.motif` steps 30 to 32.
+  - On a tiny screen (`CSF_TINY`) an organizational dialog with a
+    window menu does without a reply bar that holds only its dismiss
+    trigger (`RemoveReplyBarIfPossible`).
   - The window icon: `OLWinIconClass` (`CWin/cwinWinIcon.goc`, a
     GenPrimary with `HINT_WIN_ICON`: `OLBuildPrimary` builds it so) and
     `OLWinGlyphDisplayClass` (`CWin/cwinGlyphDisplay.goc`, its caption
@@ -6962,8 +6979,7 @@ are left out), the constants, the variables and the routines.
   `OLDialogWinClass`: the file menu's place, discarding the block of
   `HINT_INTERACTION_DISCARD_WHEN_CLOSED` (no discarded resource is
   loaded again yet), the help
-  trigger (its moniker is a picture), the reply bar removed on tiny
-  screens, discarding the block, pinning a dialog (OPEN LOOK only), the focus of a
+  trigger (its moniker is a picture), discarding the block, pinning a dialog (OPEN LOOK only), the focus of a
   dialog run by the UI thread. In `OLButtonClass`: the black and white
   buttons (`copenButtonBW`), the menu marks and menu items, the
   keyboard accelerator text, the stay up menus released on activation,
@@ -6972,8 +6988,7 @@ are left out), the constants, the variables and the routines.
   `OLMenuItemGroupClass` passing on
   `MSG_META_ENSURE_NO_MENUS_IN_STAY_UP_MODE`. In `OLMenuButtonClass`: popup lists and the selection box,
   the keys of popup lists, the focus on a text object, the system menu icon, the default
-  function. `OLPopoutClass` (a plain
-  `OLCtrl`). In `OLGadgetAreaClass`:
+  function. In `OLGadgetAreaClass`:
   the display controls its margins look for. In `OLCtrlClass`:
   an OLCtrl in a menu window, the reply bar's extra line when not under
   a dialog, the menu center, mnemonics, the default

@@ -110,6 +110,7 @@ export OLItemClass
 export OLCheckedItemClass
 export OLMenuWinClass
 export OLMenuButtonClass
+export OLPopoutClass
 export OLMenuBarClass
 export OLWinIconClass
 export OLWinGlyphDisplayClass

@@ -1,0 +1,625 @@
+/*
+ * copenPopout.goc -- OLPopoutClass (after copenPopout.asm): a composite
+ * that can leave its place for a dialog of its own ("popped out") and
+ * come back ("popped in"): a GIV_POPOUT GenInteraction, or the menu bar
+ * of a display or primary (OLMenuBarClass, as [ui] windowOptions
+ * allows).  The dialog is a copy of PopoutDialogTemplate (cspecFile.ui,
+ * PopoutUI), its group the popout's visual parent while it is out, its
+ * trigger pops it back in.  An unused double click pops it in or out;
+ * Motif's toggle: popped in -> popped out, popped out -> hidden,
+ * hidden -> shown.
+ *
+ * The dialog's position and size and whether it is hidden are kept on
+ * the popout (or the menu bar's display) for the state file
+ * (TEMP_OL_WIN_SAVE_INFO_OBJECT); a restored one comes back where it
+ * was.
+ */
+@include "cGeode.goh"
+
+@classdecl OLPopoutClass, neverSaved;
+
+@extern object PopoutDialogTemplate;
+@extern object PopoutDialogGroup;
+
+#define Pop(o)		((OLPopoutInstance *) ObjDerefVis(o))
+
+static void EnsurePopoutDialog(optr o);
+static void PopoutDestroyDialogUI(optr o);
+static void PopInOutCommon(optr o);
+
+/* the popout's dialog (0 if it has none) */
+static optr PopoutDialog(optr o)
+{
+    MemHandle b = Pop(o)->OLPOI_dialog;
+
+    return b ? ConstructOptr(b, OptrToChunk(@PopoutDialogTemplate)) : 0;
+}
+
+/* variable data of another object (a menu bar's display) */
+static Boolean VarHas(optr o, word tag)
+{
+    Boolean r;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    r = ObjVarFindData(o, tag) != NULL;
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static void VarAdd(optr o, word tag)
+{
+    ObjLockObjBlock(OptrToHandle(o));
+    (void) ObjVarAddData(o, tag, 0);
+    MemUnlock(OptrToHandle(o));
+}
+
+static void VarDelete(optr o, word tag)
+{
+    ObjLockObjBlock(OptrToHandle(o));
+    (void) ObjVarDeleteData(o, tag);
+    MemUnlock(OptrToHandle(o));
+}
+
+/* PopoutCheckIfRestoringFromState */
+static Boolean RestoringFromState(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    return OptrToHandle(app) &&
+	(@call app::MSG_GEN_APPLICATION_GET_ATTACH_FLAGS() &
+	 AAF_RESTORING_FROM_STATE) != 0;
+}
+
+/*
+ * OLPopoutInitialize: its visual parent its own (SA_CUSTOM_VIS_PARENT);
+ * allowed unless the .ini disables popouts.  A GenInteraction pops out
+ * if it was (ATTR_GEN_INTERACTION_POPPED_OUT), hidden if it was so on
+ * shutdown or wants to be on startup; a menu bar learns its state from
+ * its display (MSG_OL_CTRL_SET_VIS_PARENT)
+ */
+@method OLPopoutClass, MSG_META_INITIALIZE
+{
+    OLPopoutInstance *p;
+    OLPopoutFlags flags = 0;
+
+    @callsuper();
+    p = Pop(oself);
+    p->VI_specAttrs |= SA_CUSTOM_VIS_PARENT;
+    p->OLPOI_posX = p->OLPOI_posY = 0;
+    p->OLPOI_width = p->OLPOI_height = 0;
+    if (!(UserGetInterfaceOptions() & UIIO_DISABLE_POPOUTS))
+	flags = OLPOF_ALLOWED;
+    if (!ObjIsObjectInClass(oself, (ClassStruct *) &GenInteractionClass))
+	flags |= OLPOF_MENU_BAR;
+    else {
+	if (ObjVarFindData(oself, ATTR_GEN_INTERACTION_POPPED_OUT))
+	    flags |= OLPOF_POPPED_OUT;
+	if (RestoringFromState()) {
+	    if (ObjVarFindData(oself, TEMP_GEN_INTERACTION_POPOUT_HIDDEN))
+		flags |= OLPOF_HIDE_ON_STARTUP;
+	} else if (ObjVarFindData(oself,
+				  HINT_INTERACTION_POPOUT_HIDDEN_ON_STARTUP)) {
+	    (void) ObjVarAddData(oself, TEMP_GEN_INTERACTION_POPOUT_HIDDEN |
+				 VDF_SAVE_TO_STATE, 0);
+	    flags |= OLPOF_HIDE_ON_STARTUP;
+	}
+    }
+    Pop(oself)->OLPOI_flags = flags;
+}
+
+/*
+ * OLPopoutOLCtrlSetVisParent: stored; a menu bar's popped out and hidden
+ * state is its display's (without UIIO_ALLOW_INITIALLY_HIDDEN_MENU_BARS
+ * a menu bar does not start popped out)
+ */
+@method OLPopoutClass, MSG_OL_CTRL_SET_VIS_PARENT
+{
+    OLPopoutFlags set = 0;
+
+    @callsuper();
+    if (!(Pop(oself)->OLPOI_flags & OLPOF_MENU_BAR) ||
+	!OptrToHandle(visParent))
+	return;
+    if (VarHas(visParent,
+	       HINT_DISPLAY_USE_APPLICATION_MONIKER_WHEN_MENU_BAR_POPPED_OUT))
+	set |= OLPOF_USE_GEN_APP_MONIKER;
+    if (VarHas(visParent, ATTR_GEN_DISPLAY_MENU_BAR_POPPED_OUT))
+	set |= OLPOF_POPPED_OUT;
+    if (RestoringFromState()) {
+	if (VarHas(visParent, TEMP_GEN_DISPLAY_MENU_BAR_HIDDEN))
+	    set |= OLPOF_HIDE_ON_STARTUP;
+    } else if (!(UserGetInterfaceOptions() &
+		 UIIO_ALLOW_INITIALLY_HIDDEN_MENU_BARS)) {
+	set &= ~OLPOF_POPPED_OUT;
+	VarDelete(visParent, ATTR_GEN_DISPLAY_MENU_BAR_POPPED_OUT);
+    } else if (VarHas(visParent, HINT_DISPLAY_MENU_BAR_HIDDEN_ON_STARTUP)) {
+	VarAdd(visParent, TEMP_GEN_DISPLAY_MENU_BAR_HIDDEN | VDF_SAVE_TO_STATE);
+	set |= OLPOF_HIDE_ON_STARTUP;
+    }
+    Pop(oself)->OLPOI_flags |= set;
+}
+
+/*
+ * OLPopoutGetVisParent: popped out, the group of its dialog (made if
+ * need be, the gadget area's margins taken away); else the generic
+ * parent
+ */
+@method OLPopoutClass, MSG_SPEC_GET_VIS_PARENT
+{
+    (void) flags;
+    if ((pself->OLPOI_flags & (OLPOF_ALLOWED | OLPOF_POPPED_OUT)) !=
+	(OLPOF_ALLOWED | OLPOF_POPPED_OUT))
+	return 0;
+    if (!pself->OLPOI_dialog)
+	@send, forceQueue oself::MSG_SPEC_VUP_NUKE_GADGET_AREA_MARGINS();
+    EnsurePopoutDialog(oself);
+    return ConstructOptr(Pop(oself)->OLPOI_dialog,
+			 OptrToChunk(@PopoutDialogGroup));
+}
+
+/* the moniker of a popped out menu bar's dialog: its display's text
+ * moniker, else the application's */
+static void SetMenuBarDialogMoniker(optr parent, optr dlg, Boolean app)
+{
+    optr m = 0;
+    VisMonikerSearchFlags sf = (VMS_TEXT << VMSF_STYLE_OFFSET) |
+	VMSF_COPY_CHUNK;
+
+    if (!app)
+	m = @call parent::MSG_GEN_FIND_MONIKER(FALSE, sf,
+					       OptrToHandle(dlg));
+    if (!OptrToHandle(m))
+	m = @call parent::MSG_GEN_FIND_MONIKER(TRUE, sf, OptrToHandle(dlg));
+    if (OptrToHandle(m))
+	@call dlg::MSG_GEN_USE_VIS_MONIKER(OptrToChunk(m),
+					   VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*
+ * EnsurePopoutDialog: the dialog made once (the template copied, its
+ * output the popout for the pop in trigger, under the generic parent or
+ * a menu bar's display, usable); then placed where it was saved or the
+ * popout was (a menu bar's as wide as the screen), saving its state to
+ * the popout or the display, built, and opened unless hidden on startup
+ */
+static void EnsurePopoutDialog(optr o)
+{
+    OLPopoutInstance *p = Pop(o);
+    OLPopoutFlags flags = p->OLPOI_flags;
+    OLGenSaveWindowInfo info;
+    Boolean saved = FALSE, notClosable = FALSE;
+    SaveInfoObjectStruct sios;
+    OLWinInstance *d;
+    optr dlg;
+
+    if (!p->OLPOI_dialog) {
+	MemHandle b = ObjDuplicateResource(
+	    OptrToHandle(@PopoutDialogTemplate),
+	    MemOwner(OptrToHandle(o)), 0);
+	optr parent;
+
+	Pop(o)->OLPOI_dialog = b;
+	ObjBlockSetOutput(b, o);
+	dlg = PopoutDialog(o);
+	parent = (flags & OLPOF_MENU_BAR) ? Pop(o)->OLCI_visParent
+	    : GenFindParent(o);
+	@call parent::MSG_GEN_ADD_CHILD_UPWARD_LINK_ONLY(dlg);
+	if (flags & OLPOF_MENU_BAR)
+	    SetMenuBarDialogMoniker(parent, dlg,
+				    (flags & OLPOF_USE_GEN_APP_MONIKER) != 0);
+	@call dlg::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    dlg = PopoutDialog(o);
+
+    /* the state saved on shutdown, if restoring */
+    if (!(flags & OLPOF_MENU_BAR)) {
+	OLGenSaveWindowInfo *s =
+	    ObjVarFindData(o, TEMP_GEN_INTERACTION_SAVE_POPOUT_INFO);
+
+	if (s) {
+	    info = *s;
+	    (void) ObjVarDeleteData(o, TEMP_GEN_INTERACTION_SAVE_POPOUT_INFO);
+	    saved = TRUE;
+	}
+    } else if (OptrToHandle(Pop(o)->OLCI_visParent)) {
+	optr vp = Pop(o)->OLCI_visParent;
+	OLGenSaveWindowInfo *s;
+
+	ObjLockObjBlock(OptrToHandle(vp));
+	s = ObjVarFindData(vp, TEMP_GEN_DISPLAY_SAVE_POPOUT_MENU_BAR_INFO);
+	if (s) {
+	    info = *s;
+	    (void) ObjVarDeleteData(vp,
+				    TEMP_GEN_DISPLAY_SAVE_POPOUT_MENU_BAR_INFO);
+	    saved = TRUE;
+	}
+	MemUnlock(OptrToHandle(vp));
+    }
+
+    ObjLockObjBlock(OptrToHandle(dlg));
+    if (saved) {
+	d = (OLWinInstance *) ObjDerefVis(dlg);
+	d->VI_bounds.R_left = info.GSWI_winPosition.SWSP_x;
+	d->VI_bounds.R_top = info.GSWI_winPosition.SWSP_y;
+	d->VI_bounds.R_right = info.GSWI_winSize.SWSP_x;
+	d->VI_bounds.R_bottom = info.GSWI_winSize.SWSP_y;
+	d->OLWI_winPosSizeState = info.GSWI_winPosSizeState |
+	    WPSS_HAS_MOVED_OR_RESIZED;
+    } else {
+	sword x, y, top;
+	word w, h;
+	Rectangle hr;
+
+	p = Pop(o);
+	x = p->OLPOI_posX;
+	y = p->OLPOI_posY;
+	w = p->OLPOI_width;
+	h = p->OLPOI_height;
+	if (w | h) {
+	    optr group = ConstructOptr(OptrToHandle(dlg),
+				       OptrToChunk(@PopoutDialogGroup));
+	    GadgetSizeHintArgs *a = ObjVarAddData(group, HINT_INITIAL_SIZE,
+						  sizeof(GadgetSizeHintArgs));
+
+	    a->GSHA_width = w;
+	    a->GSHA_height = h;
+	    @send, forceQueue group::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_NOW);
+	}
+	/* above the popout by the title bar, on the screen */
+	OpenWinGetHeaderBounds(dlg, &hr);
+	top = y - hr.R_bottom;
+	if (top < 0)
+	    top = 0;
+	d = (OLWinInstance *) ObjDerefVis(dlg);
+	d->VI_bounds.R_left = x;
+	d->VI_bounds.R_top = top;
+	d->VI_bounds.R_right = x + RSA_CHOOSE_OWN_SIZE;
+	d->VI_bounds.R_bottom = top + RSA_CHOOSE_OWN_SIZE;
+	if (!(flags & OLPOF_MENU_BAR) && (w | h | x | y)) {
+	    d->OLWI_winPosSizeFlags = WPSF_PERSIST |
+		(WCT_KEEP_PARTIALLY_VISIBLE << 6) | (WPT_AS_REQUIRED << 3) |
+		WST_AS_DESIRED;
+	    d->OLWI_winPosSizeState = WPSS_HAS_MOVED_OR_RESIZED;
+	} else {
+	    d->OLWI_winPosSizeFlags = WPSF_PERSIST |
+		(WCT_KEEP_PARTIALLY_VISIBLE << 6) | (WPT_STAGGER << 3) |
+		WST_AS_DESIRED;
+	    d->OLWI_winPosSizeState = WPSS_POSITION_INVALID |
+		WPSS_HAS_MOVED_OR_RESIZED;
+	    if (flags & OLPOF_MENU_BAR) {
+		word sw, sh;
+
+		OpenGetScreenDimensions(&sw, &sh);
+		d = (OLWinInstance *) ObjDerefVis(dlg);
+		d->VI_bounds.R_right = sw;
+	    }
+	}
+	VisMarkInvalid(dlg, VOF_GEOMETRY_INVALID | VOF_WINDOW_INVALID,
+		       VUM_MANUAL);
+    }
+    MemUnlock(OptrToHandle(dlg));
+
+    /* the dialog saves its position and size to the popout (a menu
+     * bar's display) */
+    if (flags & OLPOF_MENU_BAR) {
+	sios.SIOS_object = Pop(o)->OLCI_visParent;
+	sios.SIOS_tag = TEMP_GEN_DISPLAY_SAVE_POPOUT_MENU_BAR_INFO |
+	    VDF_SAVE_TO_STATE;
+	sios.SIOS_hiddenTag = TEMP_GEN_DISPLAY_MENU_BAR_HIDDEN |
+	    VDF_SAVE_TO_STATE;
+    } else {
+	sios.SIOS_object = o;
+	sios.SIOS_tag = TEMP_GEN_INTERACTION_SAVE_POPOUT_INFO |
+	    VDF_SAVE_TO_STATE;
+	sios.SIOS_hiddenTag = TEMP_GEN_INTERACTION_POPOUT_HIDDEN |
+	    VDF_SAVE_TO_STATE;
+	notClosable = ObjVarFindData(o, ATTR_GEN_INTERACTION_POPOUT_NOT_CLOSABLE)
+	    != NULL;
+    }
+    ObjLockObjBlock(OptrToHandle(dlg));
+    *(SaveInfoObjectStruct *) ObjVarAddData(dlg, TEMP_OL_WIN_SAVE_INFO_OBJECT,
+					     sizeof(sios)) = sios;
+    if (notClosable)
+	((OLWinInstance *) ObjDerefVis(dlg))->OLWI_attrs &= ~OWA_CLOSABLE;
+    MemUnlock(OptrToHandle(dlg));
+    @call dlg::MSG_SPEC_BUILD_BRANCH(SBF_WIN_GROUP |
+				     SBF_VIS_PARENT_FULLY_ENABLED |
+				     VUM_DELAYED_VIA_UI_QUEUE);
+
+    /* opened later, through the popout (ignored if popped in by then);
+     * the hidden state goes when it is shown */
+    p = Pop(o);
+    if (p->OLPOI_flags & OLPOF_HIDE_ON_STARTUP)
+	p->OLPOI_flags &= ~OLPOF_HIDE_ON_STARTUP;
+    else
+	@send, forceQueue o::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* OLPopoutSpecUnbuildBranch: unbuilt, its dialog destroyed (made again
+ * when built) */
+@method OLPopoutClass, MSG_SPEC_UNBUILD_BRANCH
+{
+    @callsuper();
+    PopoutDestroyDialogUI(oself);
+}
+
+/* PopoutDestroyDialogUI: the dialog off the window list, destroyed, its
+ * block freed */
+static void PopoutDestroyDialogUI(optr o)
+{
+    optr dlg = PopoutDialog(o);
+
+    if (!OptrToHandle(dlg))
+	return;
+    Pop(o)->OLPOI_dialog = 0;
+    ObjLockObjBlock(OptrToHandle(dlg));
+    OLWinTakeOffWindowList(dlg);
+    MemUnlock(OptrToHandle(dlg));
+    @call dlg::MSG_GEN_DESTROY(VUM_DELAYED_VIA_UI_QUEUE, 0);
+    @call dlg::MSG_META_BLOCK_FREE();
+}
+
+/* OLPopoutSpecVisCloseNotify: not while popping in or out */
+@method OLPopoutClass, MSG_SPEC_VIS_CLOSE_NOTIFY
+{
+    if (!(pself->OLPOI_flags & OLPOF_POPPING_IN_OR_OUT))
+	@callsuper();
+}
+
+/* OLPopoutStartSelect: a double press nobody used pops it in or out (a
+ * subclass may intercept) */
+@method OLPopoutClass, MSG_META_START_SELECT
+{
+    @callsuper();
+    if ((retVal->flags & MRF_PROCESSED) || !(inputState & BI_DOUBLE_PRESS))
+	return;
+    if (Pop(oself)->OLPOI_flags & OLPOF_POPPED_OUT)
+	@call oself::MSG_GEN_INTERACTION_POP_IN();
+    else
+	@call oself::MSG_GEN_INTERACTION_POP_OUT();
+    retVal->flags = MRF_PROCESSED;
+}
+
+/* OLPopoutQueryIfPressIsInk: never ink (a double press pops out) */
+@method OLPopoutClass, MSG_META_QUERY_IF_PRESS_IS_INK
+{
+    (void) xPosition;
+    (void) yPosition;
+    retVal->inkType = IRV_NO_INK;
+}
+
+/*
+ * OLPopoutGenInteractionPopOut: into its dialog, the state kept for the
+ * state file (on the interaction, or a menu bar's display), the
+ * parent's gadget area without margins
+ */
+@method OLPopoutClass, MSG_GEN_INTERACTION_POP_OUT
+{
+    OLPopoutFlags f = pself->OLPOI_flags;
+    optr vp;
+
+    if (!(f & OLPOF_ALLOWED) || (f & OLPOF_POPPED_OUT))
+	return;
+    pself->OLPOI_flags |= OLPOF_POPPED_OUT | OLPOF_POPPING_IN_OR_OUT;
+    if (!(f & OLPOF_MENU_BAR)) {
+	(void) ObjVarAddData(oself, ATTR_GEN_INTERACTION_POPPED_OUT |
+			     VDF_SAVE_TO_STATE, 0);
+	(void) ObjVarDeleteData(oself, TEMP_GEN_INTERACTION_POPOUT_HIDDEN);
+    } else if (OptrToHandle(vp = Pop(oself)->OLCI_visParent)) {
+	VarAdd(vp, ATTR_GEN_DISPLAY_MENU_BAR_POPPED_OUT | VDF_SAVE_TO_STATE);
+	VarDelete(vp, TEMP_GEN_DISPLAY_MENU_BAR_HIDDEN);
+    }
+    PopInOutCommon(oself);
+    vp = VisFindParent(oself);
+    if (OptrToHandle(vp))
+	@call vp::MSG_SPEC_VUP_NUKE_GADGET_AREA_MARGINS();
+}
+
+/* OLPopoutGenInteractionPopIn: back in its place */
+static void PopIn(optr oself)
+{
+    OLPopoutInstance *p = Pop(oself);
+    OLPopoutFlags f = p->OLPOI_flags;
+    optr vp;
+
+    if (!(f & OLPOF_ALLOWED) || !(f & OLPOF_POPPED_OUT))
+	return;
+    p->OLPOI_flags = (f & ~OLPOF_POPPED_OUT) | OLPOF_POPPING_IN_OR_OUT;
+    if (!(f & OLPOF_MENU_BAR)) {
+	(void) ObjVarDeleteData(oself, ATTR_GEN_INTERACTION_POPPED_OUT);
+	(void) ObjVarDeleteData(oself, TEMP_GEN_INTERACTION_POPOUT_HIDDEN);
+    } else if (OptrToHandle(vp = Pop(oself)->OLCI_visParent)) {
+	VarDelete(vp, ATTR_GEN_DISPLAY_MENU_BAR_POPPED_OUT);
+	VarDelete(vp, TEMP_GEN_DISPLAY_MENU_BAR_HIDDEN);
+    }
+    PopInOutCommon(oself);
+}
+
+@method OLPopoutClass, MSG_GEN_INTERACTION_POP_IN
+{
+    PopIn(oself);
+}
+
+@method OLPopoutClass, MSG_OL_POPOUT_POP_IN
+{
+    PopIn(oself);
+}
+
+/*
+ * PopInOutCommon: its screen position and size kept, taken out of the
+ * visual tree; popped in, the dialog dismissed (off the window list)
+ * and the popout built again in its place; popped out, added to the
+ * dialog's group
+ */
+static void PopInOutCommon(optr o)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    Rectangle b;
+    XYValueAsDWord xy;
+    SizeAsDWord size;
+    OLPopoutInstance *p;
+    optr dlg, vp;
+
+    VisGetBounds(o, &b);
+    xy = GrTransform(gs, b.R_left, b.R_top);
+    GrDestroyState(gs);
+    size = VisGetSize(o);
+    p = Pop(o);
+    p->OLPOI_posX = (sword) DWORD_X(xy);
+    p->OLPOI_posY = (sword) DWORD_Y(xy);
+    p->OLPOI_width = DWORD_WIDTH(size);
+    p->OLPOI_height = DWORD_HEIGHT(size);
+    @call o::MSG_VIS_REMOVE(VUM_DELAYED_VIA_UI_QUEUE);
+
+    if (!(Pop(o)->OLPOI_flags & OLPOF_POPPED_OUT)) {
+	dlg = PopoutDialog(o);
+	if (OptrToHandle(dlg)) {
+	    @send, forceQueue dlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	    /* not saved to the state file as hidden */
+	    ObjLockObjBlock(OptrToHandle(dlg));
+	    OLWinTakeOffWindowList(dlg);
+	    MemUnlock(OptrToHandle(dlg));
+	}
+	if (Pop(o)->VI_typeFlags & VTF_IS_GEN) {
+	    /* unbuilt, its geometry reset, built back in its place */
+	    @call o::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	    @call o::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	    Pop(o)->OLPOI_flags &= ~OLPOF_POPPING_IN_OR_OUT;
+	    return;
+	}
+	@call o::MSG_SPEC_BUILD(SBF_VIS_PARENT_FULLY_ENABLED |
+				VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	optr group;
+
+	EnsurePopoutDialog(o);
+	group = ConstructOptr(Pop(o)->OLPOI_dialog,
+			      OptrToChunk(@PopoutDialogGroup));
+	@call group::MSG_VIS_ADD_CHILD(o, CCO_FIRST);
+    }
+    VisMarkInvalid(o, VOF_IMAGE_INVALID | VOF_GEOMETRY_INVALID,
+		   VUM_DELAYED_VIA_UI_QUEUE);
+    vp = VisFindParent(o);
+    if (OptrToHandle(vp))
+	@call vp::MSG_VIS_MARK_INVALID(VOF_IMAGE_INVALID |
+				       VOF_GEOMETRY_INVALID |
+				       VOF_WINDOW_INVALID,
+				       VUM_DELAYED_VIA_UI_QUEUE);
+    Pop(o)->OLPOI_flags &= ~OLPOF_POPPING_IN_OR_OUT;
+}
+
+/*
+ * OLPopoutGenInteractionTogglePopout: popped in, out; popped out, its
+ * dialog dismissed if up (hidden: saved so on shutdown), else opened
+ * again (no longer hidden)
+ */
+static void Toggle(optr oself)
+{
+    OLPopoutFlags f = Pop(oself)->OLPOI_flags;
+    optr dlg, vp;
+    Boolean up;
+
+    if (!(f & OLPOF_ALLOWED))
+	return;
+    if (!(f & OLPOF_POPPED_OUT)) {
+	@call oself::MSG_GEN_INTERACTION_POP_OUT();
+	return;
+    }
+    dlg = PopoutDialog(oself);
+    if (!OptrToHandle(dlg))
+	return;
+    ObjLockObjBlock(OptrToHandle(dlg));
+    up = (((VisInstance *) ObjDerefVis(dlg))->VI_attrs & VA_REALIZED) != 0;
+    MemUnlock(OptrToHandle(dlg));
+    if (up) {
+	(void) @call dlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	return;
+    }
+    @call dlg::MSG_GEN_INTERACTION_INITIATE();
+    if (!(f & OLPOF_MENU_BAR))
+	(void) ObjVarDeleteData(oself, TEMP_GEN_INTERACTION_POPOUT_HIDDEN);
+    else if (OptrToHandle(vp = Pop(oself)->OLCI_visParent))
+	VarDelete(vp, TEMP_GEN_DISPLAY_MENU_BAR_HIDDEN);
+}
+
+@method OLPopoutClass, MSG_GEN_INTERACTION_TOGGLE_POPOUT
+{
+    Toggle(oself);
+}
+
+@method OLPopoutClass, MSG_OL_POPOUT_TOGGLE_POPOUT
+{
+    Toggle(oself);
+}
+
+/*
+ * OLPopoutGenInteractionSendToDialog: popped out, opening and dismissing
+ * are its dialog's (other commands the superclass's); otherwise nothing
+ */
+static Boolean PoppedOut(optr o)
+{
+    return (Pop(o)->OLPOI_flags & (OLPOF_ALLOWED | OLPOF_POPPED_OUT)) ==
+	(OLPOF_ALLOWED | OLPOF_POPPED_OUT);
+}
+
+@method OLPopoutClass, MSG_GEN_INTERACTION_INITIATE
+{
+    optr dlg;
+
+    if (!PoppedOut(oself))
+	return;
+    dlg = PopoutDialog(oself);
+    if (OptrToHandle(dlg))
+	@call dlg::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@method OLPopoutClass, MSG_GEN_INTERACTION_ACTIVATE_COMMAND
+{
+    optr dlg;
+
+    if (!PoppedOut(oself))
+	return;
+    if (command != IC_DISMISS) {
+	@callsuper();
+	return;
+    }
+    dlg = PopoutDialog(oself);
+    if (OptrToHandle(dlg))
+	@call dlg::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(command);
+}
+
+@method OLPopoutClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    optr dlg;
+
+    if (!PoppedOut(oself))
+	return FALSE;
+    if (command != IC_DISMISS)
+	return @callsuper();
+    dlg = PopoutDialog(oself);
+    return OptrToHandle(dlg) ?
+	@call dlg::MSG_GEN_GUP_INTERACTION_COMMAND(command) : FALSE;
+}
+
+/* OLPopoutNotifyEnabled: the dialog enabled or not with it */
+@method OLPopoutClass, MSG_SPEC_NOTIFY_ENABLED
+{
+    Boolean r = @callsuper();
+    optr dlg = PopoutDialog(oself);
+
+    (void) flags;
+    if (OptrToHandle(dlg))
+	@call dlg::MSG_GEN_SET_ENABLED(updateMode);
+    return r;
+}
+
+@method OLPopoutClass, MSG_SPEC_NOTIFY_NOT_ENABLED
+{
+    Boolean r = @callsuper();
+    optr dlg = PopoutDialog(oself);
+
+    (void) flags;
+    if (OptrToHandle(dlg))
+	@call dlg::MSG_GEN_SET_NOT_ENABLED(updateMode);
+    return r;
+}

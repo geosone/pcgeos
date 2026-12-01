@@ -87,7 +87,13 @@
  *      caption below it (inverted: its pixels checked here);
  *  28. Enter on the icon (the restore is queued);
  *  29. restored: the primary open, the icon not realizable; minimized
- *      again the same icon at the same place; not usable.
+ *      again the same icon at the same place; not usable;
+ *  30. OLPopout: a GIV_POPOUT interaction in the primary, in its gadget
+ *      area; popped out: its dialog (a copy of PopoutDialogTemplate)
+ *      under the primary, the popout in its group;
+ *  31. the dialog came up; toggled it hides and comes back; popped in;
+ *  32. the dialog dismissed; the primary not usable, the dialog
+ *      destroyed.
  */
 #include "kernelC.h"
 #include <Internal/videoDr.h>
@@ -271,11 +277,14 @@ int main(void)
 	  Pixel(st->UMS_iconX + 14, st->UMS_iconY + 14) == BLACK);
     step(28);
     step(29);
+    step(30);
+    step(31);
+    step(32);
 
     printf("geode checks: %u, failed %u\n", st->UMS_checks, st->UMS_fails);
     for (i = 0; i < st->UMS_fails && i < 8; i++)
 	printf("  failed: uimotif.goc line %u\n", st->UMS_failLines[i]);
-    CHECK(st->UMS_checks >= 361 && !st->UMS_fails);
+    CHECK(st->UMS_checks >= 396 && !st->UMS_fails);
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;

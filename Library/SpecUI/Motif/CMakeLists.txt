@@ -24,9 +24,9 @@ geos_uic(cmainManager ${_common}/CMain/cmainManager.ui
          DEFINITIONS MOTIF
          DEPENDS cart_art)
 # Of cspecCUAS.ui the monikers and pictures, the window menus and the
-# template of the standard dialogs and the gadgets of a file selector
-# (cspecFile.ui's StandardDialogUI and FileSelectorUI, which
-# its strings (StringsUI), and the window list dialog
+# template of the standard dialogs, the gadgets of a file selector and
+# the dialog of a popout (cspecFile.ui's StandardDialogUI, FileSelectorUI
+# and PopoutUI), its strings (StringsUI), and the window list dialog
 # (WindowListResource).  The binary directory first, as above; the
 # source directory for "../CommonUI/CSpec/mkr*.ui".  The Esp constants
 # the conditions in its gstrings use, as CommonUI/cConstant.def has them
@@ -42,7 +42,7 @@ geos_uic(cspecCUAS ${_common}/CSpec/cspecCUAS.ui
                    AppFileSMMonikerResource AppFileSCGAMonikerResource
                    StandardMonikers StandardWindowMenuResource
                    DisplayWindowMenuResource StandardDialogUI
-                   FileSelectorUI StringsUI WindowListResource
+                   FileSelectorUI PopoutUI StringsUI WindowListResource
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
                   ${_common}
          DEFINITIONS MOTIF THREE_DIMENSIONAL_BORDERS=0
