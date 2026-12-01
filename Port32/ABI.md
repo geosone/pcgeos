@@ -2172,6 +2172,16 @@ where it is with `FileSetTopHostPath`.
     exists (`FileOpOnPath`, after `FileOpOnPathLow`). If no place has
     it, the error is `ERROR_FILE_NOT_FOUND` when some place had the
     directory, else `ERROR_PATH_NOT_FOUND`.
+  - `FileCreate` with `FILE_CREATE_TRUNCATE` or `FILE_CREATE_ONLY`
+    looks for an existing file only at that place; a file of the same
+    name at a later (shared, read-only) place does not count.
+    `FILE_CREATE_NO_TRUNCATE` opens an existing file at any place
+    (layered setups, `fileOpenClose.asm`).
+  - Write protection: `FileDelete` gives `ERROR_WRITE_PROTECTED` only
+    for a file that is there. `FileCreateDir` in a write-protected
+    directory gives `ERROR_FILE_EXISTS` for an existing directory,
+    `ERROR_ACCESS_DENIED` for a file of that name, else
+    `ERROR_PATH_NOT_FOUND`.
   - A current path below a standard path must exist at one of its
     places.
   - `FileEnum` enumerates every place. A name found at an earlier place
@@ -2929,6 +2939,53 @@ as the asm kernel: geos.ini and the files it chains to.
   `ini.bak` in PRIVDATA.
 - `InitFileReset` (kernel only) forgets what was read, e.g. after
   `FileSetTopHostPath`.
+
+**Layered init files** (the first file is the primary one, the files
+it chains to are lower, factory files; TechDocs/Markdown/Tools/tini.md
+9.1):
+
+- A value `@deleted` (that token, outside a blob, with blanks and a
+  comment around it) is a deletion marker. The key is missing there
+  and in the files after it, for every type and every read flag;
+  `IFRF_READ_ALL` keeps what files before it gave.
+- `InitFileDeleteEntry` writes the marker if a lower file gives a
+  value (an empty one, zero and false count), keeps an existing
+  marker, and else removes the entry. A write replaces the marker.
+  `InitFileWriteString("@deleted")` writes a blob, which is data.
+  `InitFileDeleteCategory` only removes.
+- A list key is merged if `key.list` (read as any value: the first
+  file that has it decides) is `merged` or `local-first` (any case)
+  and there is a lower file. Its visible list is the factory entries
+  of the lower files (up to a marker) without those in the primary
+  `key.disabled`, then the primary entries (`local-first` with local
+  entries: the other way round). Entries compare as token streams:
+  blanks count only between two word characters, and in quotes. Each
+  entry is listed once.
+  - Reads (`InitFileReadString*`, `InitFileReadStringSection*`,
+    `InitFileEnumStringSection`) give the visible list;
+    `IFRF_FIRST_ONLY` the raw primary list. An explicitly empty list
+    is present with no entries; a primary marker makes it missing.
+  - `InitFileWriteString`: the string is the new list. Factory entries
+    in it stay factory entries, the other factory entries go into
+    `key.disabled`, the rest is stored locally. An empty string is an
+    explicitly empty list.
+  - `InitFileWriteStringSection` enables a disabled factory entry
+    again, else appends a local entry (and lifts a primary marker).
+  - `InitFileDeleteStringSection` removes the entry at that position of
+    the visible list and every equal one: factory entries into
+    `key.disabled`, local ones out.
+  - `InitFileDeleteEntry` returns the list to its factory list (the
+    local list and `key.disabled` go).
+- `InitFileWriteStringSection` on an unmarked list that only a lower
+  file has copies that list into the primary file first.
+  `InitFileDeleteStringSection` on one removes from the list as it is
+  read and writes the rest to the primary file.
+- `InitFileWriteInteger` and `InitFileWriteBoolean` never treat a key as
+  a list.
+- The asm kernel rewrites a list through a snapshot it keeps between
+  calls; the port computes the result in one call, so there is nothing
+  pending for `InitFileSave`, `InitFileCommit` or
+  `InitFileDeleteCategory` to finish.
 
 **Return values** follow the C stubs of `initfileC.asm`:
 
@@ -4858,6 +4915,13 @@ geode is built from `spool32.gp`.
   `SpoolCreateSpoolFile` is ported: `SpoolGetPageSize`,
   `SpoolConvertToPaperSizes` and `SpoolGetPaperSizeString` are neither
   exported nor called.
+- **The installed printers** (`Lib/libPrinter.c`): `[printer] printers`
+  may be a merged list of layered init files (§13h), so the number of
+  printers is counted in the list as it is read (the `count` keys of
+  the files are kept, but not added), and the default printer is kept
+  by its name (`defaultPrinterName`, the number in `defaultPrinter` for
+  older Spool versions): deleting a printer before it keeps it, deleting
+  it gives printer 0.
 - **The host's printers** (`Lib/libHost.c`, new in Port32) join the
   printer list at the spooler's start, as if installed in Preferences:
   `gapi_print_list` gives the queues, and each becomes a printer with

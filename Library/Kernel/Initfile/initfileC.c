@@ -23,7 +23,7 @@ Boolean InitFileReadStringBuffer(const char *category, const char *key,
 				 word *dataSize)
 {
     word len, size = flags & IFRF_SIZE;
-    char *s = InitFileReadStringLow(category, key, flags, &len);
+    char *s = InitFileReadListLow(category, key, flags, &len);
 
     *dataSize = 0;
     if (!s)
@@ -44,7 +44,7 @@ Boolean InitFileReadStringBlock(const char *category, const char *key,
 				word *dataSize)
 {
     word len;
-    char *s = InitFileReadStringLow(category, key, flags & ~IFRF_SIZE, &len);
+    char *s = InitFileReadListLow(category, key, flags & ~IFRF_SIZE, &len);
 
     *block = 0;
     *dataSize = 0;
@@ -63,7 +63,7 @@ static char *ReadSection(const char *cat, const char *key, word section,
 			 InitFileReadFlags flags, word *start, word *len)
 {
     word n;
-    char *s = InitFileReadStringLow(cat, key, flags & ~IFRF_SIZE, &n);
+    char *s = InitFileReadListLow(cat, key, flags & ~IFRF_SIZE, &n);
 
     if (s && !IniSection(s, n, section, start, len)) {
 	ghal_mem_free(s);

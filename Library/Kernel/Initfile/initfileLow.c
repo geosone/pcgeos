@@ -9,6 +9,9 @@
  *    starts on the next line (the asm kernel took the next line);
  *  - a blob may start with "{" and a lone LF (files edited on Linux);
  *  - "key = true" at the very end of the file is a valid boolean.
+ *
+ * A value "@deleted" is the deletion marker of layered init files
+ * (IniIsDeleted, initfileHigh.c).
  */
 #include "initfileInt.h"
 
@@ -284,6 +287,28 @@ Boolean IniSection(const char *s, word len, word index, word *start,
 	    return TRUE;
 	}
     }
+}
+
+/*
+ * InitFileIsDeletedString: is the raw value at body the whole-key
+ * deletion marker "@deleted"?  Exactly that token (no case conversion),
+ * only spaces and tabs around it, then a comment, the line end, the
+ * end of the text or a null.  In a blob it is data.
+ */
+Boolean IniIsDeleted(const char *t, word body)
+{
+    const char *m = initfileDeletedValue;
+    word p = body;
+    byte c;
+
+    SkipBlanks(t, &p);
+    while (*m)
+	if (AT(t, p++) != (byte) *m++)
+	    return FALSE;
+    SkipBlanks(t, &p);
+    c = AT(t, p);
+    return c == 0 || c == '\r' || c == '\n' || c == INI_EOF ||
+	   c == INI_COMMENT;
 }
 
 void VInitFile(void)

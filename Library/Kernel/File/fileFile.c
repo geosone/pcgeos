@@ -45,6 +45,14 @@ word FileDelete(const char *name)
     e = FSD_OF(d)->FSD_deleteFile(d, dp);
     if (!e)
 	FileNotify(FCNT_DELETE, d, id);
+    else if (e == ERROR_WRITE_PROTECTED) {
+	/* FileDeleteReal: write protected only if the file is there */
+	FileAttrs a;
+	word pe = FSD_OF(d)->FSD_getAttrs(d, dp, &a);
+
+	if (pe == ERROR_FILE_NOT_FOUND || pe == ERROR_PATH_NOT_FOUND)
+	    e = pe;
+    }
     return Fail(e);
 }
 
@@ -148,9 +156,25 @@ static word CreateDirAt(FSDDisk *d, const char *dp, void *data)
     return e;
 }
 
+/*
+ * FileCreateDirReal: a write protected directory gives what is there
+ * instead: ERROR_FILE_EXISTS for a directory, ERROR_ACCESS_DENIED for
+ * a file of that name, ERROR_PATH_NOT_FOUND for nothing.
+ */
 word FileCreateDir(const char *name)
 {
-    return Fail(FileOpOnPath(name, CreateDirAt, NULL));
+    word e = FileOpOnPath(name, CreateDirAt, NULL), pe;
+    FileAttrs a;
+
+    if (e == ERROR_WRITE_PROTECTED) {
+	a = FileGetAttributes(name);
+	pe = ThreadGetError();
+	if (!pe)
+	    e = (a & FA_SUBDIR) ? ERROR_FILE_EXISTS : ERROR_ACCESS_DENIED;
+	else if (pe == ERROR_FILE_NOT_FOUND || pe == ERROR_PATH_NOT_FOUND)
+	    e = ERROR_PATH_NOT_FOUND;
+    }
+    return Fail(e);
 }
 
 /* not the current directory (the same file as "") */

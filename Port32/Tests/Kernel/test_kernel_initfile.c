@@ -12,7 +12,9 @@
  * and categories, InitFileCommit to the file and reading it again,
  * InitFileSave/Revert, InitFileGrab/Release,
  * InitFileMakeCanonicKeyCategory, and the HostFS name layout from
- * [system] primaryFSD (FSDLoadPrimary).
+ * [system] primaryFSD (FSDLoadPrimary); layered init files: deletion
+ * markers, barriers, merged and local-first lists with key.disabled,
+ * and unmarked lists copied before an append.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -293,9 +295,10 @@ static void Writes(void)
     InitFileDeleteStringSection("sect", "s", 0);
     CHECK(!strcmp(Str("sect", "s", 0), "<none>"));
 
-    /* deleting */
+    /* deleting: SECOND.INI has fs too, so a marker hides it */
     InitFileDeleteEntry("system", "fs");
-    CHECK(!strcmp(Str("system", "fs", 0), "other.geo"));
+    CHECK(!strcmp(Str("system", "fs", 0), "<none>"));
+    CHECK(!strcmp(Str("system", "fs", IFRF_READ_ALL), "<none>"));
     CHECK(!InitFileReadInteger("system", "handles", &v) && v == 2500);
     InitFileDeleteCategory("tricky");
     CHECK(!strcmp(Str("tricky", "t0", 0), "<none>"));
@@ -315,6 +318,7 @@ static void Commit(void)
     CHECK(strstr(text, "newint = 65535\r\n") != NULL);
     CHECK(strstr(text, "[new cat]\r\nflag = false\r\n") != NULL);
     CHECK(strstr(text, "fs = hostfs") == NULL);
+    CHECK(strstr(text, "fs = @deleted\r\n") != NULL);
     InitFileReset();
     CHECK(!InitFileReadInteger("system", "newint", &v) && v == 65535);
     CHECK(!strcmp(Str("system", "only2", 0), "here"));
@@ -398,6 +402,144 @@ static void PrimaryFSD(void)
     HostFSSetDosNames(was);
 }
 
+/* layered init files: deletion markers and lists (tini.md 9.1) */
+static const char layerTop[] =
+    "[paths]\r\n"
+    "ini = NET.INI BASE.INI\r\n"
+    "[k]\r\n"
+    "marked = @deleted ; use the default\r\n"
+    "barrier = local\r\n";
+
+static const char layerNet[] =
+    "[k]\r\n"
+    "marked = factory\r\n"
+    "num = 42\r\n"
+    "flag = true\r\n"
+    "data = 4142\r\n"
+    "zero = 0\r\n"
+    "barrier = @deleted\r\n"
+    "items.list = Merged\r\n"
+    "items = {\r\n"
+    "A\r\n"
+    "*.TXT = \"TeEd\",0\r\n"
+    "B\r\n"
+    "}\r\n"
+    "lf.list = local-first\r\n"
+    "lf = F1\r\n"
+    "plain = {\r\n"
+    "P1\r\n"
+    "P2\r\n"
+    "}\r\n";
+
+static const char layerBase[] =
+    "[k]\r\n"
+    "barrier = base\r\n"
+    "items = {\r\n"
+    "B\r\n"
+    "C\r\n"
+    "}\r\n";
+
+static void Layered(void)
+{
+    static char text[4000];
+    byte back[8];
+    word v, n;
+    Boolean b;
+
+    HostWrite("geos.ini", layerTop);
+    HostWrite("NET.INI", layerNet);
+    HostWrite("BASE.INI", layerBase);
+    InitFileReset();
+
+    /* a marker: missing for every type, outputs unchanged */
+    CHECK(!strcmp(Str("k", "marked", 0), "<none>"));
+    CHECK(!strcmp(Str("k", "marked", IFRF_FIRST_ONLY), "<none>"));
+    CHECK(!strcmp(Str("k", "marked", IFRF_READ_ALL), "<none>"));
+    v = 7;
+    CHECK(InitFileReadInteger("k", "marked", &v) && v == 7);
+
+    /* deleting a key a lower file has writes a marker */
+    InitFileDeleteEntry("k", "num");
+    CHECK(InitFileReadInteger("k", "num", &v));
+    InitFileDeleteEntry("k", "flag");
+    CHECK(InitFileReadBoolean("k", "flag", &b));
+    InitFileDeleteEntry("k", "data");
+    CHECK(InitFileReadDataBuffer("k", "data", back, sizeof(back), &n));
+    InitFileDeleteEntry("k", "zero");		/* zero is a value */
+    CHECK(InitFileReadInteger("k", "zero", &v));
+    InitFileDeleteEntry("k", "num");		/* again: stays */
+    CHECK(InitFileReadInteger("k", "num", &v));
+    InitFileWriteInteger("k", "num", 5);	/* a write replaces it */
+    CHECK(!InitFileReadInteger("k", "num", &v) && v == 5);
+    InitFileWriteString("k", "only", "x");	/* no lower value: gone */
+    InitFileDeleteEntry("k", "only");
+    CHECK(!strcmp(Str("k", "only", 0), "<none>"));
+
+    /* a lower marker is a barrier for the files after it */
+    CHECK(!strcmp(Str("k", "barrier", 0), "local"));
+    CHECK(!strcmp(Str("k", "barrier", IFRF_READ_ALL), "local"));
+    InitFileDeleteEntry("k", "barrier");	/* no value below: gone */
+    CHECK(!strcmp(Str("k", "barrier", 0), "<none>"));
+
+    /* the text "@deleted" written is data */
+    InitFileWriteString("k", "lit", "@deleted");
+    CHECK(!strcmp(Str("k", "lit", 0), "@deleted"));
+
+    /* a merged list: factory entries (NET, then BASE), each once */
+    CHECK(!strcmp(Str("k", "items", 0), "A\r\n*.TXT = \"TeEd\",0\r\nB\r\nC"));
+    CHECK(!strcmp(Str("k", "items", IFRF_FIRST_ONLY), "<none>"));
+    InitFileWriteStringSection("k", "items", "D");
+    CHECK(!strcmp(Str("k", "items", 0),
+		  "A\r\n*.TXT = \"TeEd\",0\r\nB\r\nC\r\nD"));
+    CHECK(!strcmp(Str("k", "items", IFRF_FIRST_ONLY), "D"));
+    InitFileDeleteStringSection("k", "items", 0);	/* A: disabled */
+    CHECK(!strcmp(Str("k", "items", 0), "*.TXT = \"TeEd\",0\r\nB\r\nC\r\nD"));
+    CHECK(!strcmp(Str("k", "items.disabled", 0), "A"));
+    InitFileDeleteStringSection("k", "items", 0);	/* spacing does not count */
+    InitFileWriteStringSection("k", "items", "*.TXT=\"TeEd\", 0");
+    CHECK(!strcmp(Str("k", "items.disabled", 0), "A"));
+    CHECK(!strcmp(Str("k", "items", IFRF_FIRST_ONLY), "D"));
+    InitFileWriteStringSection("k", "items", "A");	/* enabled again */
+    CHECK(!strcmp(Str("k", "items.disabled", 0), "<none>"));
+    CHECK(!strcmp(Str("k", "items", 0),
+		  "A\r\n*.TXT = \"TeEd\",0\r\nB\r\nC\r\nD"));
+    sections[0] = 0;
+    v = 99;
+    CHECK(!InitFileEnumStringSection("k", "items", 0, SectionCB, &v));
+    CHECK(!strcmp(sections, "0:A|1:*.TXT = \"TeEd\",0|2:B|3:C|4:D|"));
+    CHECK(!InitFileReadStringSectionBuffer("k", "items", 3, (char *) text,
+					   sizeof(text), &n) &&
+	  !strcmp(text, "C"));
+
+    /* the string is the new list */
+    InitFileWriteString("k", "items", "C\r\nE");
+    CHECK(!strcmp(Str("k", "items", 0), "C\r\nE"));
+    CHECK(!strcmp(Str("k", "items", IFRF_FIRST_ONLY), "E"));
+    CHECK(!strcmp(Str("k", "items.disabled", 0),
+		  "A\r\n*.TXT = \"TeEd\",0\r\nB"));
+    InitFileWriteString("k", "items", "");		/* explicitly empty */
+    CHECK(!strcmp(Str("k", "items", 0), ""));
+    InitFileDeleteEntry("k", "items");			/* the factory list */
+    CHECK(!strcmp(Str("k", "items", 0), "A\r\n*.TXT = \"TeEd\",0\r\nB\r\nC"));
+    CHECK(!strcmp(Str("k", "items.disabled", 0), "<none>"));
+
+    /* a primary marker blocks a merged list; an append lifts it */
+    HostWrite("geos.ini", "[paths]\r\nini = NET.INI BASE.INI\r\n"
+			  "[k]\r\nitems = @deleted\r\n");
+    InitFileReset();
+    CHECK(!strcmp(Str("k", "items", 0), "<none>"));
+    InitFileWriteStringSection("k", "items", "B");
+    CHECK(!strcmp(Str("k", "items", 0), "A\r\n*.TXT = \"TeEd\",0\r\nB\r\nC"));
+
+    /* local-first, and an unmarked list copied before an append */
+    InitFileWriteStringSection("k", "lf", "L1");
+    CHECK(!strcmp(Str("k", "lf", 0), "L1\r\nF1"));
+    InitFileWriteStringSection("k", "plain", "P3");
+    CHECK(!strcmp(Str("k", "plain", IFRF_FIRST_ONLY), "P1\r\nP2\r\nP3"));
+    InitFileDeleteStringSection("k", "plain", 0);
+    CHECK(!strcmp(Str("k", "plain", 0), "P2\r\nP3"));
+}
+
 int main(int argc, char **argv)
 {
     char canon[40], *slash;
@@ -428,6 +570,7 @@ int main(int argc, char **argv)
     Commit();
     Grab();
     PrimaryFSD();
+    Layered();
 
     InitFileMakeCanonicKeyCategory(canon, "a;b[c]{ ~\001Z");
     CHECK(!strcmp(canon, "a3Bb5Bc5D7B 7E01Z"));

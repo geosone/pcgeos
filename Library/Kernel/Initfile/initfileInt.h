@@ -42,6 +42,7 @@ Boolean	IniGetDecimal(const char *t, word body, word *value);
 Boolean	IniGetBoolean(const char *t, word body, Boolean *value);
 Boolean	IniSection(const char *s, word len, word index, word *start,
 		   word *slen);
+Boolean	IniIsDeleted(const char *t, word body);	/* "@deleted" */
 
 /* initfileConstruct.c: the text of an entry, "key = value\r\n"
  * (ghal_mem; NULL if it would not fit in an init file) */
@@ -71,8 +72,15 @@ Boolean InitFileLocate(const char *cat, const char *key,
 	InitFileReadFlags flags, word *file, word *body);
 char *InitFileReadStringLow(const char *cat, const char *key,
 	InitFileReadFlags flags, word *len);
+char *InitFileReadListLow(const char *cat, const char *key,
+	InitFileReadFlags flags, word *len);	/* merged lists merged */
 
 extern dword initfileLastModified;
 extern const char initfileBackupName[];
+extern const char initfileDeletedValue[];	/* "@deleted" */
+extern const char initfileDisabledSuffix[];	/* ".disabled" */
+extern const char initfileListSuffix[];		/* ".list" */
+extern const char initfileListMerged[];		/* "merged" */
+extern const char initfileListLocalFirst[];	/* "local-first" */
 
 #endif

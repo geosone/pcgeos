@@ -7,6 +7,9 @@
  * MAX_INI_FILES (the loader's chain).  Reads search them in that order
  * (IFRF_FIRST_ONLY: the first only, IFRF_READ_ALL: all of them, the
  * values joined by line ends); writes and deletions change the first.
+ * The files are layered: a value "@deleted" hides the key in the files
+ * after it, and lists marked with key.list merge the lower files'
+ * entries with the first file's (see "Layered init files" below).
  * The text lives in memory until InitFileCommit writes the first file
  * back; InitFileSave and InitFileRevert copy it to and from ini.bak in
  * PRIVDATA.  Port32/ABI.md section 13h.
@@ -26,6 +29,7 @@
  * InitFileBackupLanguage, InitFilePush/PopPrimaryFile.
  */
 #include "initfileInt.h"
+#include "initfileConstant.h"
 #include "ghal.h"
 
 #include <string.h>
@@ -210,18 +214,36 @@ void InitFileReset(void)
  * Finding a key
  */
 
-/* the first file from *file on (only the first with IFRF_FIRST_ONLY)
- * with cat and key: *file and the position of the value */
+/* cat/key in file f: the position of the value (and of the key) */
+static Boolean FindIn(word f, const char *cat, const char *key, word *body,
+		      word *ks)
+{
+    word pos;
+
+    if (f >= iniCount || !iniFiles[f].IT_text ||
+	!IniFindCategory(iniFiles[f].IT_text, cat, &pos) ||
+	!IniFindKey(iniFiles[f].IT_text, &pos, key, ks))
+	return FALSE;
+    *body = pos;
+    return TRUE;
+}
+
+/*
+ * EnterInitfileAndFindKey: the first file from *file on (only the first
+ * with IFRF_FIRST_ONLY) with cat and key: *file and the position of the
+ * value.  A deletion marker ends the search: the key is missing there
+ * and in the files after it.
+ */
 Boolean InitFileLocate(const char *cat, const char *key,
 		      InitFileReadFlags flags, word *file, word *body)
 {
-    word last = (flags & IFRF_FIRST_ONLY) ? 1 : iniCount, f, pos, ks;
+    word last = (flags & IFRF_FIRST_ONLY) ? 1 : iniCount, f, ks;
 
     for (f = *file; f < last; f++) {
-	if (IniFindCategory(iniFiles[f].IT_text, cat, &pos) &&
-	    IniFindKey(iniFiles[f].IT_text, &pos, key, &ks)) {
+	if (FindIn(f, cat, key, body, &ks)) {
+	    if (IniIsDeleted(iniFiles[f].IT_text, *body))
+		return FALSE;
 	    *file = f;
-	    *body = pos;
 	    return TRUE;
 	}
     }
@@ -231,13 +253,14 @@ Boolean InitFileLocate(const char *cat, const char *key,
 /*
  * InitFileRead/InitFileReadAll: the string of cat/key as a null
  * terminated ghal_mem block, *len its length; NULL if there is none.
+ * From file `first' on (InitFileReadLowerString: 1).
  */
-char *InitFileReadStringLow(const char *cat, const char *key,
-			InitFileReadFlags flags, word *len)
+static char *ReadFrom(const char *cat, const char *key,
+		      InitFileReadFlags flags, word first, word *len)
 {
     byte conv = (byte) ((flags & IFRF_CHAR_CONVERT) >>
 			IFRF_CHAR_CONVERT_OFFSET);
-    word f = 0, body, n = 0, size;
+    word f = first, body, n = 0, size;
     char *s = NULL, *ns;
 
     if (flags & IFRF_READ_ALL)
@@ -265,6 +288,324 @@ char *InitFileReadStringLow(const char *cat, const char *key,
     return s;
 }
 
+char *InitFileReadStringLow(const char *cat, const char *key,
+			    InitFileReadFlags flags, word *len)
+{
+    return ReadFrom(cat, key, flags, 0, len);
+}
+
+/* ---------------------------------------------------------------------
+ * Layered init files: deletion markers and lists
+ *
+ * The first file is the primary one; the files after it are lower
+ * (factory) files.  A key whose value is "@deleted" is missing, and so
+ * are the values of that key in the files after it.  A list key with
+ * "key.list = merged" or "local-first" (read as any scalar) is merged:
+ * the factory entries of the lower files, minus those in the primary
+ * "key.disabled", plus the local entries of the primary file.
+ * TechDocs/Markdown/Tools/tini.md, section 9.1.
+ */
+
+/* InitFileHaveLowerIniFile */
+static Boolean HaveLower(void)
+{
+    return iniCount > 1;
+}
+
+/* InitFileBuildDisabledKey/InitFileBuildListKey: key and suffix in buf
+ * (MAX_INITFILE_CATEGORY_LENGTH); FALSE if the names are too long */
+static Boolean SuffixKey(const char *cat, const char *key,
+			 const char *suffix, char *buf)
+{
+    size_t k = strlen(key);
+
+    if (strlen(cat) >= MAX_INITFILE_CATEGORY_LENGTH ||
+	k >= MAX_INITFILE_CATEGORY_LENGTH - INITFILE_DISABLED_SUFFIX_LENGTH - 1)
+	return FALSE;
+    memcpy(buf, key, k);
+    strcpy(buf + k, suffix);
+    return TRUE;
+}
+
+/* the ASCII lower case text s equal to lower (without case)? */
+static Boolean EqualNoCase(const char *s, const char *lower)
+{
+    byte c;
+
+    for (;; s++, lower++) {
+	c = (byte) *s;
+	if (c >= 'A' && c <= 'Z')
+	    c = (byte) (c - 'A' + 'a');
+	if (c != (byte) *lower)
+	    return FALSE;
+	if (!c)
+	    return TRUE;
+    }
+}
+
+enum { LIST_UNMARKED, LIST_MERGED, LIST_LOCAL_FIRST };
+
+/* InitFileKeyListClass: the value of key.list, as a scalar */
+static int ListClass(const char *cat, const char *key)
+{
+    char lkey[MAX_INITFILE_CATEGORY_LENGTH];
+    word n;
+    char *v;
+    int class = LIST_UNMARKED;
+
+    if (!SuffixKey(cat, key, initfileListSuffix, lkey))
+	return LIST_UNMARKED;
+    v = ReadFrom(cat, lkey, 0, 0, &n);
+    if (v) {
+	if (EqualNoCase(v, initfileListMerged))
+	    class = LIST_MERGED;
+	else if (EqualNoCase(v, initfileListLocalFirst))
+	    class = LIST_LOCAL_FIRST;
+	ghal_mem_free(v);
+    }
+    return class;
+}
+
+/* InitFileIsMergedList: marked, and there is a lower file */
+static Boolean IsMergedList(const char *cat, const char *key)
+{
+    return HaveLower() && ListClass(cat, key) != LIST_UNMARKED;
+}
+
+/* InitFilePrimaryIsDeleted */
+static Boolean PrimaryIsDeleted(const char *cat, const char *key)
+{
+    word body, ks;
+
+    return FindIn(0, cat, key, &body, &ks) &&
+	   IniIsDeleted(iniFiles[0].IT_text, body);
+}
+
+/* InitFileFindLowerKey: does a lower file give a value (an empty one,
+ * zero and false count; a marker before it hides it)? */
+static Boolean LowerHasValue(const char *cat, const char *key)
+{
+    word f, body, ks;
+
+    for (f = 1; f < iniCount; f++)
+	if (FindIn(f, cat, key, &body, &ks))
+	    return !IniIsDeleted(iniFiles[f].IT_text, body);
+    return FALSE;
+}
+
+/*
+ * InitFileLexCompareStringSectionEntries: list entries compare as token
+ * streams.  Outside quotes, spaces and tabs count only between two word
+ * characters (letters, digits and . * ? \ / : _ - +), and there each of
+ * them counts; at the start, the end and next to other characters they
+ * do not.
+ */
+static Boolean LexIsSpace(int c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/* InitFileLexIsDelimiterChar */
+static Boolean LexIsDelimiter(int c)
+{
+    if (c == '"' || c <= ' ' || (c >= '0' && c <= '9') ||
+	(c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+	return FALSE;
+    switch (c) {
+    case '.': case '*': case '?': case '\\': case '/': case ':':
+    case '_': case '-': case '+':
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/* InitFileLexGetChar: the next character that counts, 0 at the end */
+static int LexGetChar(const char **s, word *n, Boolean prevDelimiter,
+		      Boolean quoted)
+{
+    const char *d;
+    word m;
+    int c;
+
+    for (;;) {
+	if (!*n)
+	    return 0;
+	c = (byte) **s;
+	if (quoted || !LexIsSpace(c)) {
+	    (*s)++;
+	    (*n)--;
+	    return c;
+	}
+	if (!prevDelimiter) {
+	    for (d = *s, m = *n; m && LexIsSpace((byte) *d); d++, m--)
+		;
+	    if (m && !LexIsDelimiter((byte) *d)) {
+		(*s)++;
+		(*n)--;
+		return c;
+	    }
+	}
+	while (*n && LexIsSpace((byte) **s)) {
+	    (*s)++;
+	    (*n)--;
+	}
+    }
+}
+
+static Boolean LexEqual(const char *a, word an, const char *b, word bn)
+{
+    Boolean prev = TRUE, quoted = FALSE;
+    int ca, cb;
+
+    for (;;) {
+	ca = LexGetChar(&a, &an, prev, quoted);
+	cb = LexGetChar(&b, &bn, prev, quoted);
+	if (ca != cb)
+	    return FALSE;
+	if (!ca)
+	    return TRUE;
+	if (ca == '"') {
+	    quoted = !quoted;
+	    prev = FALSE;
+	} else
+	    prev = !quoted && LexIsDelimiter(ca);
+    }
+}
+
+/* has the list s (len characters, may be NULL) an entry equal to e? */
+static Boolean ListHas(const char *s, word len, const char *e, word en)
+{
+    word i, start, slen;
+
+    for (i = 0; s && IniSection(s, len, i, &start, &slen); i++)
+	if (LexEqual(s + start, slen, e, en))
+	    return TRUE;
+    return FALSE;
+}
+
+/* a list being built: entries separated by CR/LF, null terminated */
+typedef struct {
+    char	*L_text;
+    word	L_len;
+    word	L_count;
+    Boolean	L_ok;
+} List;
+
+static void ListInit(List *l)
+{
+    l->L_text = ghal_mem_alloc(1, 0);
+    l->L_len = 0;
+    l->L_count = 0;
+    l->L_ok = l->L_text != NULL;
+    if (l->L_ok)
+	l->L_text[0] = 0;
+}
+
+/* the entry, if no equal one is there yet */
+static void ListAdd(List *l, const char *e, word en)
+{
+    dword need;
+    char *t;
+
+    if (!l->L_ok || ListHas(l->L_text, l->L_len, e, en))
+	return;
+    need = (dword) l->L_len + (l->L_count ? 2 : 0) + en + 1;
+    t = need <= INI_MAX_SIZE ? ghal_mem_resize(l->L_text, need) : NULL;
+    if (!t) {
+	l->L_ok = FALSE;
+	return;
+    }
+    l->L_text = t;
+    if (l->L_count) {
+	t[l->L_len++] = '\r';
+	t[l->L_len++] = '\n';
+    }
+    memcpy(t + l->L_len, e, en);
+    l->L_len = (word) (l->L_len + en);
+    t[l->L_len] = 0;
+    l->L_count++;
+}
+
+/* the entries of s (len characters, may be NULL) that are (keep) or are
+ * not (!keep) in the list `in' */
+static void ListAddFiltered(List *l, const char *s, word len,
+			    const char *in, word inLen, Boolean keep)
+{
+    word i, start, slen;
+
+    for (i = 0; s && IniSection(s, len, i, &start, &slen); i++)
+	if (ListHas(in, inLen, s + start, slen) == keep)
+	    ListAdd(l, s + start, slen);
+}
+
+static void ListFree(List *l)
+{
+    if (l->L_text)
+	ghal_mem_free(l->L_text);
+    l->L_text = NULL;
+}
+
+static void FreeStr(char *s)
+{
+    if (s)
+	ghal_mem_free(s);
+}
+
+/*
+ * InitFileReadMergedStringSection: the list of cat/key as InitFileRead
+ * gives it, and for a merged list the visible list: the factory entries
+ * (InitFileReadLowerString: the lower files up to a marker) without
+ * those in the primary key.disabled, then the local entries (local-first
+ * and local entries: the other way round), each equal entry once.  An
+ * explicitly empty list gives "", a primary marker NULL.
+ */
+char *InitFileReadListLow(const char *cat, const char *key,
+			  InitFileReadFlags flags, word *len)
+{
+    char dkey[MAX_INITFILE_CATEGORY_LENGTH];
+    char *factory, *local, *disabled;
+    word fn, ln, dn, i, s0, s1;
+    byte conv = (byte) ((flags & IFRF_CHAR_CONVERT) >>
+			IFRF_CHAR_CONVERT_OFFSET);
+    int class;
+    List l;
+
+    if (flags & IFRF_FIRST_ONLY)
+	return InitFileReadStringLow(cat, key, flags, len);
+    PInitFile();
+    class = HaveLower() ? ListClass(cat, key) : LIST_UNMARKED;
+    if (class == LIST_UNMARKED || PrimaryIsDeleted(cat, key) ||
+	!SuffixKey(cat, key, initfileDisabledSuffix, dkey) ||
+	(factory = ReadFrom(cat, key, IFRF_READ_ALL, 1, &fn)) == NULL) {
+	VInitFile();
+	return InitFileReadStringLow(cat, key, flags, len);
+    }
+    local = ReadFrom(cat, key, IFRF_FIRST_ONLY, 0, &ln);
+    disabled = ReadFrom(cat, dkey, IFRF_FIRST_ONLY, 0, &dn);
+    ListInit(&l);
+    if (class == LIST_LOCAL_FIRST && local && IniSection(local, ln, 0, &s0, &s1))
+	ListAddFiltered(&l, local, ln, NULL, 0, FALSE);
+    ListAddFiltered(&l, factory, fn, disabled, dn, FALSE);
+    ListAddFiltered(&l, local, ln, NULL, 0, FALSE);
+    FreeStr(factory);
+    FreeStr(local);
+    FreeStr(disabled);
+    VInitFile();
+    if (!l.L_ok) {
+	ListFree(&l);
+	return NULL;
+    }
+    for (i = 0; i < l.L_len; i++) {
+	byte c = (byte) l.L_text[i];
+	if (conv == IFCC_UPCASE && c >= 'a' && c <= 'z')
+	    l.L_text[i] = (char) (c - 'a' + 'A');
+	else if (conv == IFCC_DOWNCASE && c >= 'A' && c <= 'Z')
+	    l.L_text[i] = (char) (c - 'A' + 'a');
+    }
+    *len = l.L_len;
+    return l.L_text;
+}
+
 /* ---------------------------------------------------------------------
  * Reading
  */
@@ -278,7 +619,7 @@ Boolean InitFileEnumStringSection(const char *category, const char *key,
 				  void *enumData)
 {
     word n, start, len, i;
-    char *s = InitFileReadStringLow(category, key, flags & ~IFRF_SIZE, &n);
+    char *s = InitFileReadListLow(category, key, flags & ~IFRF_SIZE, &n);
     Boolean stop = FALSE;
 
     if (!s)
@@ -398,13 +739,109 @@ static void Write(const char *cat, const char *key, char *entry, word size)
     ghal_mem_free(entry);
 }
 
-void InitFileWriteString(const char *category, const char *key,
-			 const char *str)
+/* InitFileWriteStringNoCheck: no list handling */
+static void WriteRaw(const char *cat, const char *key, const char *str)
 {
     word size = 0;
     char *entry = IniBuildString(key, str, &size);
 
-    Write(category, key, entry, size);
+    Write(cat, key, entry, size);
+}
+
+/* IFOT_DELETED: the bare marker, as no string write gives it */
+static void WriteMarker(const char *cat, const char *key)
+{
+    size_t k = strlen(key), m = strlen(initfileDeletedValue);
+    char *entry = k + m + 6 <= INI_MAX_SIZE ? ghal_mem_alloc(k + m + 6, 0)
+					      : NULL;
+
+    if (!entry)
+	return;
+    memcpy(entry, key, k);
+    memcpy(entry + k, " = ", 3);
+    memcpy(entry + k + 3, initfileDeletedValue, m);
+    memcpy(entry + k + 3 + m, "\r\n", 2);
+    Write(cat, key, entry, (word) (k + m + 5));
+}
+
+/* InitFileDeleteEntryRaw: the primary entry, physically */
+static void DeleteRaw(const char *cat, const char *key)
+{
+    IniText *it;
+    word body, ks;
+
+    PInitFile();
+    it = &iniFiles[0];
+    if (FindIn(0, cat, key, &body, &ks)) {
+	(void) Splice(it, ks, (word) (IniEntryEnd(it->IT_text, body) - ks),
+		      "", 0);
+	initfileLastModified = TimerGetCount();
+    }
+    VInitFile();
+}
+
+/* a list, or its removal if it has no entry */
+static void WriteListOrDelete(const char *cat, const char *key, List *l)
+{
+    if (!l->L_ok)
+	return;
+    if (l->L_count)
+	WriteRaw(cat, key, l->L_text);
+    else
+	DeleteRaw(cat, key);
+}
+
+/*
+ * InitFileReplaceStringSectionList: the visible list of a merged list
+ * becomes the entries of str.  Factory entries in it stay factory
+ * entries, the other factory entries go into key.disabled, the rest is
+ * stored locally.  Without entries the list is explicitly empty: all
+ * factory entries disabled, or "{}" if there are none.
+ */
+static void ReplaceList(const char *cat, const char *key, const char *str)
+{
+    char dkey[MAX_INITFILE_CATEGORY_LENGTH];
+    word fn = 0, n = (word) strlen(str), s0, s1;
+    char *factory;
+    List dis, loc;
+
+    if (!SuffixKey(cat, key, initfileDisabledSuffix, dkey)) {
+	WriteRaw(cat, key, str);
+	return;
+    }
+    factory = ReadFrom(cat, key, IFRF_READ_ALL, 1, &fn);
+    ListInit(&dis);
+    ListInit(&loc);
+    if (!IniSection(str, n, 0, &s0, &s1)) {
+	if (factory && IniSection(factory, fn, 0, &s0, &s1)) {
+	    ListAddFiltered(&dis, factory, fn, NULL, 0, FALSE);
+	    WriteListOrDelete(cat, dkey, &dis);
+	    DeleteRaw(cat, key);
+	} else {
+	    WriteRaw(cat, key, "");
+	    DeleteRaw(cat, dkey);
+	}
+    } else {
+	ListAddFiltered(&dis, factory, fn, str, n, FALSE);
+	ListAddFiltered(&loc, str, n, factory, fn, FALSE);
+	WriteListOrDelete(cat, key, &loc);
+	WriteListOrDelete(cat, dkey, &dis);
+    }
+    ListFree(&dis);
+    ListFree(&loc);
+    FreeStr(factory);
+}
+
+/* for a merged list: the string is the new list (ReplaceList) */
+void InitFileWriteString(const char *category, const char *key,
+			 const char *str)
+{
+    PInitFile();
+    if (IsMergedList(category, key))
+	ReplaceList(category, key, str);
+    else
+	WriteRaw(category, key, str);
+    VInitFile();
 }
 
 void InitFileWriteData(const char *category, const char *key,
@@ -426,24 +863,24 @@ void InitFileWriteInteger(const char *category, const char *key, word value)
 	*--p = (char) ('0' + value % 10);
 	value /= 10;
     } while (value);
-    InitFileWriteString(category, key, p);
+    WriteRaw(category, key, p);
 }
 
 void InitFileWriteBoolean(const char *category, const char *key,
 			  Boolean bool)
 {
-    InitFileWriteString(category, key, bool ? "true" : "false");
+    WriteRaw(category, key, bool ? "true" : "false");
 }
 
-/* a section after the string of the first file (CR/LF between) */
-void InitFileWriteStringSection(const char *category, const char *key,
-				const char *string)
+/* InitFileWriteStringSectionRaw: a section after the string of the
+ * first file (CR/LF between) */
+static void AppendRaw(const char *category, const char *key,
+		      const char *string)
 {
     word len;
     dword slen = strlen(string);
     char *s, *ns;
 
-    PInitFile();
     s = InitFileReadStringLow(category, key, IFRF_FIRST_ONLY, &len);
     if (s && len) {
 	ns = ghal_mem_resize(s, (dword) len + 2 + slen + 1);
@@ -452,30 +889,120 @@ void InitFileWriteStringSection(const char *category, const char *key,
 	    s[len] = '\r';
 	    s[len + 1] = '\n';
 	    memcpy(s + len + 2, string, slen + 1);
-	    InitFileWriteString(category, key, s);
+	    WriteRaw(category, key, s);
 	}
     } else
-	InitFileWriteString(category, key, string);
-    if (s)
-	ghal_mem_free(s);
-    VInitFile();
+	WriteRaw(category, key, string);
+    FreeStr(s);
 }
 
-void InitFileDeleteEntry(const char *category, const char *key)
+/*
+ * A merged list: a disabled factory entry is enabled again, any other
+ * entry is appended locally (InitFilePrepareStringSectionWrite).  An
+ * unmarked list: if only a lower file has it, it is first copied into
+ * the first file, so the new entry does not hide it
+ * (InitFileCopyListOnWrite).
+ */
+void InitFileWriteStringSection(const char *category, const char *key,
+				const char *string)
 {
-    IniText *it;
-    word pos, ks;
+    char dkey[MAX_INITFILE_CATEGORY_LENGTH];
+    word len, n = (word) strlen(string);
+    char *s;
+    List l;
 
     PInitFile();
-    it = &iniFiles[0];
-    if (IniFindCategory(it->IT_text, category, &pos) &&
-	IniFindKey(it->IT_text, &pos, key, &ks))
-	Splice(it, ks, (word) (IniEntryEnd(it->IT_text, pos) - ks), "", 0);
+    if (IsMergedList(category, key)) {
+	if (PrimaryIsDeleted(category, key))
+	    DeleteRaw(category, key);
+	if (SuffixKey(category, key, initfileDisabledSuffix, dkey) &&
+	    (s = ReadFrom(category, dkey, IFRF_FIRST_ONLY, 0, &len)) != NULL) {
+	    if (ListHas(s, len, string, n)) {
+		ListInit(&l);
+		ListAddFiltered(&l, s, len, string, n, FALSE);
+		WriteListOrDelete(category, dkey, &l);
+		ListFree(&l);
+		ghal_mem_free(s);
+		VInitFile();
+		return;
+	    }
+	    ghal_mem_free(s);
+	}
+    } else if ((s = ReadFrom(category, key, IFRF_FIRST_ONLY, 0, &len)) != NULL)
+	ghal_mem_free(s);
+    else if ((s = ReadFrom(category, key, 0, 0, &len)) != NULL) {
+	WriteRaw(category, key, s);
+	ghal_mem_free(s);
+    }
+    AppendRaw(category, key, string);
     VInitFile();
 }
 
-/* the section and the line ends after it (at the end: before it); the
- * entry if nothing is left */
+/*
+ * InitFileDeleteEntry.  A merged list returns to its factory list
+ * (InitFileResetStringSection: the local list and key.disabled go).
+ * Else a value a lower file gives is hidden by a deletion marker; an
+ * existing marker stays; without a lower value the entry goes.
+ */
+void InitFileDeleteEntry(const char *category, const char *key)
+{
+    char dkey[MAX_INITFILE_CATEGORY_LENGTH];
+
+    PInitFile();
+    if (IsMergedList(category, key)) {
+	DeleteRaw(category, key);
+	if (SuffixKey(category, key, initfileDisabledSuffix, dkey))
+	    DeleteRaw(category, dkey);
+    } else if (!PrimaryIsDeleted(category, key)) {
+	if (LowerHasValue(category, key))
+	    WriteMarker(category, key);
+	else
+	    DeleteRaw(category, key);
+    }
+    VInitFile();
+}
+
+/*
+ * InitFileDeleteStringSectionByValue: the entries equal to e go from a
+ * merged list: a factory entry into key.disabled, local copies out.
+ */
+static void DeleteListValue(const char *cat, const char *key, const char *e,
+			    word en)
+{
+    char dkey[MAX_INITFILE_CATEGORY_LENGTH];
+    word fn = 0, dn = 0, ln = 0;
+    char *factory, *disabled, *local;
+    List l;
+
+    if (!SuffixKey(cat, key, initfileDisabledSuffix, dkey))
+	return;
+    factory = ReadFrom(cat, key, IFRF_READ_ALL, 1, &fn);
+    disabled = ReadFrom(cat, dkey, IFRF_FIRST_ONLY, 0, &dn);
+    local = ReadFrom(cat, key, IFRF_FIRST_ONLY, 0, &ln);
+    if (ListHas(factory, fn, e, en) && !ListHas(disabled, dn, e, en)) {
+	ListInit(&l);
+	ListAddFiltered(&l, disabled, dn, NULL, 0, FALSE);
+	ListAdd(&l, e, en);
+	WriteListOrDelete(cat, dkey, &l);
+	ListFree(&l);
+    }
+    if (ListHas(local, ln, e, en)) {
+	ListInit(&l);
+	ListAddFiltered(&l, local, ln, e, en, FALSE);
+	WriteListOrDelete(cat, key, &l);
+	ListFree(&l);
+    }
+    FreeStr(factory);
+    FreeStr(disabled);
+    FreeStr(local);
+}
+
+/*
+ * The section of the list as it is read (merged lists: of the visible
+ * list, InitFileDeleteListEntry).  Unmarked: the section and the line
+ * ends after it (at the end: before it) go; the entry if nothing is
+ * left.
+ */
 void InitFileDeleteStringSection(const char *category, const char *key,
 				 word stringNum)
 {
@@ -483,7 +1010,15 @@ void InitFileDeleteStringSection(const char *category, const char *key,
     char *s;
 
     PInitFile();
-    s = InitFileReadStringLow(category, key, IFRF_FIRST_ONLY, &len);
+    if (IsMergedList(category, key)) {
+	s = InitFileReadListLow(category, key, 0, &len);
+	if (s && IniSection(s, len, stringNum, &start, &slen))
+	    DeleteListValue(category, key, s + start, slen);
+	FreeStr(s);
+	VInitFile();
+	return;
+    }
+    s = InitFileReadStringLow(category, key, 0, &len);
     if (s && IniSection(s, len, stringNum, &start, &slen)) {
 	end = (word) (start + slen);
 	while (end < len && (byte) s[end] < ' ')
@@ -494,12 +1029,11 @@ void InitFileDeleteStringSection(const char *category, const char *key,
 	memmove(s + start, s + end, (size_t) (len - end + 1));
 	len = (word) (len - (end - start));
 	if (IniSection(s, len, 0, &dummy, &slen))
-	    InitFileWriteString(category, key, s);
+	    WriteRaw(category, key, s);
 	else
 	    InitFileDeleteEntry(category, key);
     }
-    if (s)
-	ghal_mem_free(s);
+    FreeStr(s);
     VInitFile();
 }
 

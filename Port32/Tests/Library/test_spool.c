@@ -2850,6 +2850,21 @@ int main(int argc, char **argv)
     CHECK(!pSpoolGetPrinterString(&psi, 0) &&
 	  !strcmp(psi.PSI_stringBuf, "PS File") &&
 	  psi.PSI_driverType == PDT_PRINTER);
+    /* the default printer is kept by its name: deleting a printer
+     * before it moves its number; deleting it gives printer 0 (the
+     * PS File printer stays: the tests after this print with it) */
+    CHECK(pSpoolCreatePrinter("Second", PDT_PRINTER) == 1);
+    CHECK(pSpoolCreatePrinter("Third", PDT_PRINTER) == 2);
+    pSpoolSetDefaultPrinter(2);
+    CHECK(pSpoolGetDefaultPrinter() == 2);
+    pSpoolDeletePrinter(1);
+    CHECK(pSpoolGetDefaultPrinter() == 1);
+    CHECK(!pSpoolGetPrinterString(&psi, 1) &&
+	  !strcmp(psi.PSI_stringBuf, "Third"));
+    pSpoolDeletePrinter(1);
+    CHECK(pSpoolGetDefaultPrinter() == 0);
+    CHECK(!pSpoolGetPrinterString(&psi, 0) &&
+	  !strcmp(psi.PSI_stringBuf, "PS File"));
 
     TestPaper();
     TestDriver();

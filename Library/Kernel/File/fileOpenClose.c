@@ -73,9 +73,10 @@ static word OpenAt(FSDDisk *d, const char *dp, void *data)
 }
 
 /* open or create (create: FileCreate's flags) the file at `name', at
- * the first place of the path that has it (or its directory) */
-static FileHandle Open(const char *name, word flags, FileAttrs attrs,
-		       Boolean create)
+ * the first place of the path that has it (or its directory), or at
+ * dp on disk if that is given */
+static FileHandle OpenOn(FSDDisk *disk, const char *dp, const char *name,
+			 word flags, FileAttrs attrs, Boolean create)
 {
     KFile *kf;
     FSDDisk *d;
@@ -94,7 +95,7 @@ static FileHandle Open(const char *name, word flags, FileAttrs attrs,
     o.O_kf = kf;
     o.O_new = FALSE;
     o.O_dp[0] = 0;
-    e = FileOpOnPath(name, OpenAt, &o);
+    e = disk ? OpenAt(disk, dp, &o) : FileOpOnPath(name, OpenAt, &o);
     if (e) {
 	ghal_mem_free(kf);
 	KernelSetError(e);
@@ -118,20 +119,69 @@ static FileHandle Open(const char *name, word flags, FileAttrs attrs,
     return fh;
 }
 
+static FileHandle Open(const char *name, word flags, FileAttrs attrs,
+		       Boolean create)
+{
+    return OpenOn(NULL, NULL, name, flags, attrs, create);
+}
+
+/* create (open: it is there) at a place found */
+static FileHandle OpenIn(FSDDisk *disk, const char *dp, word flags,
+			 FileAttrs attrs)
+{
+    return OpenOn(disk, dp, NULL, flags, attrs, TRUE);
+}
+
 FileHandle FileOpen(const char *name, FileAccessFlags flags)
 {
     return Open(name, flags, 0, FALSE);
 }
 
-/* without FCF_NATIVE a GEOS file (the driver: with the GeosFileHeader) */
+/* the first place of the path that has the file */
+typedef struct {
+    FSDDisk	*F_disk;
+    char	F_dp[FILE_DISK_PATH_SIZE];
+} FindOp;
+
+static word FindAt(FSDDisk *d, const char *dp, void *data)
+{
+    FindOp *f = data;
+    FileAttrs a;
+    word e = FSD_OF(d)->FSD_getAttrs(d, dp, &a);
+
+    if (e)
+	return e;
+    if (strlen(dp) >= sizeof(f->F_dp))
+	return ERROR_PATH_TOO_LONG;
+    f->F_disk = d;
+    strcpy(f->F_dp, dp);
+    return 0;
+}
+
+/*
+ * Without FCF_NATIVE a GEOS file (the driver: with the GeosFileHeader).
+ * In a standard path spread over several directories the file is
+ * created in the first one whose directory exists, and
+ * FILE_CREATE_TRUNCATE and FILE_CREATE_ONLY look for an existing file
+ * only there: one of the same name in a later (shared, read-only)
+ * directory does not count.  FILE_CREATE_NO_TRUNCATE opens an existing
+ * file in any of them (fileOpenClose.asm, FileCreate).
+ */
 FileHandle FileCreate(const char *name, FileCreateFlags flags,
 		      FileAttrs attributes)
 {
+    FindOp f;
+
     if ((flags & FCF_MODE) != FILE_CREATE_TRUNCATE &&
 	(flags & FCF_MODE) != FILE_CREATE_NO_TRUNCATE &&
 	(flags & FCF_MODE) != FILE_CREATE_ONLY) {
 	KernelSetError(ERROR_ARGS_INVALID);
 	return 0;
+    }
+    if ((flags & FCF_MODE) == FILE_CREATE_NO_TRUNCATE) {
+	f.F_disk = NULL;
+	if (!FileOpOnPath(name, FindAt, &f) && f.F_disk)
+	    return OpenIn(f.F_disk, f.F_dp, flags, attributes);
     }
     return Open(name, flags, attributes, TRUE);
 }

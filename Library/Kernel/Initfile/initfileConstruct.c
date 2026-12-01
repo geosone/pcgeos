@@ -4,7 +4,8 @@
  * initfileConstruct.asm; the reconstruction is in initfileLow.c).
  *
  * A string becomes a blob when it starts or ends with a blank or holds
- * a line end or a ";"; the empty string is "{}".  "[" and "{" are always
+ * a line end or a ";", or when it is the text "@deleted" (which outside
+ * a blob is the deletion marker); the empty string is "{}".  "[" and "{" are always
  * escaped, in a blob also "}" and "\", a lone CR as "\r" and a LF that
  * follows no CR as "\n".  Data are two hex digits a byte, 20 bytes a
  * line, in a blob when the entry would be longer than 40 columns.
@@ -67,7 +68,8 @@ char *IniBuildString(const char *key, const char *str, word *size)
 
     if (len && str[0] != ' ' && str[0] != '\t' &&
 	str[len - 1] != ' ' && str[len - 1] != '\t' &&
-	!strchr(str, '\r') && !strchr(str, '\n') && !strchr(str, INI_COMMENT))
+	!strchr(str, '\r') && !strchr(str, '\n') && !strchr(str, INI_COMMENT) &&
+	!IniIsDeleted(str, 0))
 	blob = FALSE;
     if (!Begin(&b, key, 2 * len + 6))
 	return NULL;
