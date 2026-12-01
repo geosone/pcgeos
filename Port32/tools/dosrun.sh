@@ -20,6 +20,10 @@
 #           8253/8259 model and no DOS emulation.  Closest to hardware.
 #   dosbox  otherwise: DOSBox-X headless, with its built-in DOS.
 #
+# An argument that is a directory of the host (a test's data) is copied
+# to the DOS disk as D1, D2 ... and the program gets that DOS path; its
+# files need DOS 8.3 names.
+#
 # DOSRUN_ENGINE=qemu-hd|qemu|dosbox forces one, DOSRUN_QEMU_ACCEL=kvm|tcg the qemu
 # accelerator.  DOSRUN_TIMEOUT (seconds, default
 # 120).  No DOS files are part of this repository; bring your own image.
@@ -61,12 +65,31 @@ write_batch() {
         printf ':end\r\n%s\r\n' "$1"
     }
 }
+# the arguments with the data directories copied to $work/D1 ...;
+# $1 = drive prefix of the files on DOS
+dirs=""
+map_args() {
+    ARGS=""
+    n=0
+    for a in $ORIG_ARGS; do
+        if [ -d "$a" ]; then
+            n=$((n + 1))
+            rm -rf "$work/D$n"
+            cp -r "$a" "$work/D$n"
+            dirs="$dirs $work/D$n"
+            a="${1}D$n"
+        fi
+        ARGS="${ARGS:+$ARGS }$a"
+    done
+}
+ORIG_ARGS="$*"
 ARGS="$*"
 
 case $engine in
 dosbox)
     command -v dosbox-x >/dev/null || { echo "dosrun: dosbox-x not found" >&2; exit 2; }
     cp "$prog" "$work/T.EXE"
+    map_args ""
     write_batch "" > "$work/RUN.BAT"
     SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
         timeout "${DOSRUN_TIMEOUT:-120}" dosbox-x -silent -nogui -nomenu \
@@ -85,9 +108,13 @@ qemu-hd)
     printf 'label: dos\nstart=63, type=6\n' | sfdisk -q "$x"
     mkfs.fat -F 16 -n DOSRUN --offset 63 -h 63 "$x" >/dev/null
     printf '\260\000\346\364\353\376' > "$work/QEXIT.COM"
+    map_args 'D:\'
     write_batch 'D:\QEXIT.COM' 'D:\' > "$work/RUN.BAT"
     cp "$prog" "$work/T.EXE"
     mcopy -i "$x@@32256" "$work/T.EXE" "$work/QEXIT.COM" "$work/RUN.BAT" ::
+    for d in $dirs; do
+        mcopy -s -i "$x@@32256" "$d" ::
+    done
     accel=${DOSRUN_QEMU_ACCEL:-}
     if [ -z "$accel" ]; then
         accel=tcg
@@ -124,10 +151,14 @@ qemu)
     # QEXIT.COM: mov al,0 / out 0f4h,al / jmp $ -> isa-debug-exit ends qemu
     printf '\260\000\346\364\353\376' > "$work/QEXIT.COM"
     printf '\r\n' > "$work/CONFIG.SYS"
+    map_args ""
     write_batch "QEXIT.COM" > "$work/AUTOEXEC.BAT"
     cp "$prog" "$work/T.EXE"
     mcopy -i "$img" -o "$work/T.EXE" "$work/QEXIT.COM" "$work/CONFIG.SYS" \
         "$work/AUTOEXEC.BAT" :: || { echo "dosrun: image too small for $prog" >&2; exit 2; }
+    for d in $dirs; do
+        mcopy -s -i "$img" "$d" :: || { echo "dosrun: image too small for $d" >&2; exit 2; }
+    done
     accel=${DOSRUN_QEMU_ACCEL:-}
     if [ -z "$accel" ]; then
         accel=tcg
