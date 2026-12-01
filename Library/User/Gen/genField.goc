@@ -12,16 +12,22 @@
  * one of optrs (the asm's words and dwords at their Port32 sizes).
  *
  * Port32 (Port32/ABI.md section 13x): the field takes its specific UI
- * as the application does (UserGetSpecificUI).  Not yet: the system's
- * help objects (UIApp's), restoring applications and their instance
- * references (MSG_GEN_FIELD_RESTORE_APPS ..., the reference holders
- * of a shutdown), the default launcher (MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER,
+ * as the application does (UserGetSpecificUI).  The restart list
+ * GFI_apps: a place for each application at the field's shutdown, its
+ * AppInstanceReference once it has a state file; the applications are
+ * restarted from it (MSG_GEN_FIELD_RESTORE_APPS, when the field gains
+ * the focus or target), the first on top, the rest behind.  Not yet:
+ * the system's help objects (UIApp's), the default launcher
+ * (MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER,
  * which a field in the transparent launch model sends itself), the
  * activation dialog, exit to DOS, the express menu.
  */
 @include "uiInt.goh"
 @include <Objects/gSysC.goh>
 @include <Objects/gFieldC.goh>
+@include <alb.goh>
+#include <chunkarr.h>
+#include <disk.h>
 #include <initfile.h>
 #include <file.h>
 #include <system.h>
@@ -510,6 +516,168 @@ static word FindAppRef(optr field, Handle appBlock)
     memcpy(e, MemLock(appInstanceReference),
 	   (word) MemGetInfo(appInstanceReference, MGIT_SIZE));
     MemFree(appInstanceReference);
+}
+
+/* ---------------------------------------------------------------------
+ * Restarting the applications of the restart list
+ * ------------------------------------------------------------------- */
+
+/* GenFieldRestoreApps: the applications of the restart list restarted,
+ * the first on top (none to restore and none running: the default
+ * launcher) */
+@method GenFieldClass, MSG_GEN_FIELD_RESTORE_APPS
+{
+    ChunkHandle list;
+
+    if ((pself->GFI_flags & (GFF_DETACHING | GFF_RESTORING_APPS)) ||
+	(uiFlags & UIF_DETACHING_SYSTEM))
+	return;
+    if (pself->GFI_numDetachedApps) {
+	pself->GFI_flags |= GFF_RESTORING_APPS;
+	pself->GFI_numRestartedApps = 0;
+	(void) ObjVarAddData(oself, TEMP_GEN_FIELD_OPEN_APP_ON_TOP, 0);
+	@call oself::MSG_GEN_FIELD_RESTORE_NEXT_APP(0);
+	return;
+    }
+    list = pself->GFI_genApplications;
+    if (list && LMemGetChunkSize(ConstructOptr(OptrToHandle(oself), list)))
+	return;				/* applications are running */
+    /* through the queue: it may change the focus, which may be why we
+     * are here */
+    @send, forceQueue oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
+}
+
+/* the end of the restart: the list used up (the field is dirty), the
+ * default launcher if one is needed */
+static void RestoreDone(optr oself)
+{
+    GenFieldInstance *pself = FieldPart(oself);
+
+    pself->GFI_numDetachedApps = 0;
+    if (pself->GFI_apps)
+	ObjMarkDirty(oself);
+    if (FieldPart(oself)->GFI_flags & GFF_NEED_DEFAULT_LAUNCHER)
+	@call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
+}
+
+/* GenFieldRestoreNextApp: the first AppInstanceReference of the list
+ * (its disk restored) into an AppLaunchBlock for MSG_GEN_FIELD_RESTORE_APP,
+ * and out of the list; a disk that cannot be restored: the user told,
+ * the application dropped */
+@method GenFieldClass, MSG_GEN_FIELD_RESTORE_NEXT_APP
+{
+    optr ca;
+    AppInstanceReference *r;
+    byte saved[sizeof(AppInstanceReference) + 128];
+    word size;
+    DiskHandle disk;
+    word err;
+    MemHandle alb;
+    AppLaunchBlock *a;
+
+    if ((pself->GFI_flags & GFF_DETACHING) ||
+	(uiFlags & UIF_DETACHING_SYSTEM) || !pself->GFI_numDetachedApps) {
+	pself->GFI_flags &= ~GFF_RESTORING_APPS;
+	RestoreDone(oself);
+	return;
+    }
+    if (appNum >= pself->GFI_numDetachedApps || !pself->GFI_apps) {
+	RestoreDone(oself);
+	return;
+    }
+    ca = ConstructOptr(OptrToHandle(oself), pself->GFI_apps);
+    if (!ChunkArrayGetCount(ca)) {
+	RestoreDone(oself);
+	return;
+    }
+    pself->GFI_numRestartedApps++;
+    /* a copy: asking for the disk may move the chunk */
+    r = ChunkArrayElementToPtr(ca, 0, &size);
+    if (size > sizeof(saved))
+	size = sizeof(saved);
+    memcpy(saved, r, size);
+    err = UserDiskRestore(((AppInstanceReference *) saved)->AIR_savedDiskData,
+			  &disk);
+    ca = ConstructOptr(OptrToHandle(oself), FieldPart(oself)->GFI_apps);
+    ChunkArrayDelete(ca, ChunkArrayElementToPtr(ca, 0, NULL));
+    if (err) {
+	/* not restarted (whatever restarts first goes on top) */
+	GenPathDiskRestoreError((DiskRestoreError) err);
+	@send, forceQueue, insertAtFront oself::
+	    MSG_GEN_FIELD_RESTORE_NEXT_APP(appNum);
+	@send, forceQueue oself::MSG_GEN_FIELD_RESTORE_APP_ACK(0, TRUE,
+							       0x1234);
+	return;
+    }
+    ((AppInstanceReference *) saved)->AIR_diskHandle = disk;
+    alb = MemAlloc(sizeof(AppLaunchBlock), HF_DYNAMIC | HF_SHARABLE,
+		   HAF_ZERO_INIT | HAF_NO_ERR);
+    a = MemLock(alb);
+    memcpy(&a->ALB_appRef, saved, sizeof(AppInstanceReference));
+    a->ALB_genParent = oself;
+    a->ALB_userLoadAckOutput = oself;
+    a->ALB_userLoadAckMessage = MSG_GEN_FIELD_RESTORE_APP_ACK;
+    a->ALB_userLoadAckID = 0x1234;
+    MemUnlock(alb);
+    @call oself::MSG_GEN_FIELD_RESTORE_APP(appNum, alb);
+}
+
+/* GenFieldRestoreApp: the application of the AppLaunchBlock restarted
+ * from its state file (none: not restarted), the first on top, the
+ * others behind it; then the next */
+@method GenFieldClass, MSG_GEN_FIELD_RESTORE_APP
+{
+    AppLaunchBlock *a = MemLock(launchBlock);
+    AppLaunchFlags alf;
+    GeodeLoadError e;
+
+    if (!a->ALB_appRef.AIR_stateFile[0]) {
+	optr out = a->ALB_userLoadAckOutput;
+	Message msg = a->ALB_userLoadAckMessage;
+	word id = a->ALB_userLoadAckID;
+
+	MemFree(launchBlock);
+	if (msg && OptrToHandle(out)) {
+	    /* as LoadApplication's acknowledgement: not loaded */
+	    struct { GeodeHandle geode; word error; word ackID; } ack;
+
+	    ack.geode = 0;
+	    ack.error = (word) -1;
+	    ack.ackID = id;
+	    CObjMessageP(MF_FORCE_QUEUE, out, msg, &ack, sizeof(ack),
+			 NULL, 0);
+	}
+    } else {
+	MemUnlock(launchBlock);
+	alf = ALF_SEND_LAUNCH_REQUEST_TO_UI_TO_HANDLE | ALF_OPEN_IN_BACK;
+	if (ObjVarFindData(oself, TEMP_GEN_FIELD_OPEN_APP_ON_TOP))
+	    ObjVarDeleteData(oself, TEMP_GEN_FIELD_OPEN_APP_ON_TOP);
+	else
+	    alf |= ALF_DO_NOT_OPEN_ON_TOP;
+	(void) UserLoadApplication(alf, MSG_GEN_PROCESS_RESTORE_FROM_STATE,
+				   launchBlock, NULL, 0, &e);
+    }
+    @send, forceQueue, insertAtFront oself::
+	MSG_GEN_FIELD_RESTORE_NEXT_APP(appNum + 1);
+}
+
+/* GenFieldRestoreAppAck: an application restarted or not; none at all:
+ * MSG_GEN_FIELD_NO_APPS_RESTORED */
+@method GenFieldClass, MSG_GEN_FIELD_RESTORE_APP_ACK
+{
+    (void) geode;
+    (void) ackID;
+    if (!errorFlag || !pself->GFI_numRestartedApps)
+	return;
+    if (!--pself->GFI_numRestartedApps)
+	@call oself::MSG_GEN_FIELD_NO_APPS_RESTORED();
+}
+
+/* GenFieldNoAppsRestored: the default launcher instead */
+@method GenFieldClass, MSG_GEN_FIELD_NO_APPS_RESTORED
+{
+    (void) ObjVarDeleteData(oself, TEMP_GEN_FIELD_OPEN_APP_ON_TOP);
+    @call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
 }
 
 @method GenFieldClass, MSG_META_DETACH_COMPLETE

@@ -27,6 +27,10 @@
  *      its extra state block); restored from the file (the value and
  *      the block back, AAF_RESTORING_FROM_STATE); quit, which deletes
  *      the file;
+ *   14 to 17: launched again; a place for it in the field's restart
+ *      list, its process detached: its instance reference with the
+ *      state file in the list; the field restarts it from there
+ *      (MSG_GEN_FIELD_RESTORE_APPS); quit;
  *   4. launched again, not on top;
  *   5. up; the UI's process detached: the system detaches the fields
  *      (uiapp's process detached, not quit), then the UI as an
@@ -325,27 +329,47 @@ int main(int argc, char **argv)
     printf("state file: restored value %#x, extra %u\n",
 	   st->UAH_lastData[UAE_VALUE], st->UAH_lastData[UAE_EXTRA]);
 
-    /* 4, 5: again, not on top; the UI detached */
-    step(4);
+    /* 14 to 17: the field's restart list; restarted by the field (the
+     * restored uiapp reports to the field, its launcher, not to us) */
+    step(14);
     WAIT_FOR(ts->TSS_appOpenCompletes == 7 && ts->TSS_appNotBusy == 7 &&
 	     st->UAH_events[UAE_OPEN_APP] == 4);
-    CHECK(ts->TSS_appToTop == 6);
     CHECK(st->UAH_events[UAE_OPEN_APP] == 4);
+    step(15);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 6 && st->UAH_acks == 2);
+    CHECK(!Find("uiapp   ") && st->UAH_acks == 2);
+    CHECK(StateFileExists());
+    step(16);
+    WAIT_FOR(Find("uiapp   ") && ts->TSS_appOpenCompletes == 8 &&
+	     ts->TSS_appNotBusy == 8);
+    CHECK(Find("uiapp   ") && ts->TSS_appOpenCompletes == 8);
+    step(17);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 7);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 7);
+    CHECK(!StateFileExists());
+
+    /* 4, 5: again, not on top; the UI detached */
+    step(4);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 9 && ts->TSS_appNotBusy == 9 &&
+	     st->UAH_events[UAE_OPEN_APP] == 5);
+    printf("to top: %u\n", ts->TSS_appToTop);
+    CHECK(ts->TSS_appToTop == 8);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 5);
     step(5);
-    WAIT_FOR(st->UAH_acks == 2 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
+    WAIT_FOR(st->UAH_acks == 3 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
 			       GA_PROCESS));
-    CHECK(st->UAH_acks == 2);
-    CHECK(!Find("uiapp   ") && st->UAH_exited == 6);
+    CHECK(st->UAH_acks == 3);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 8);
     CHECK(!(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) & GA_PROCESS));
     Events();
     /* uiapp detached, not quit */
-    CHECK(st->UAH_events[UAE_QUIT] == 10 && st->UAH_events[UAE_DETACH] == 4);
-    CHECK(st->UAH_events[UAE_CLOSE_APP] == 4 &&
-	  st->UAH_events[UAE_FINAL_DETACH] == 4);
+    CHECK(st->UAH_events[UAE_QUIT] == 10 && st->UAH_events[UAE_DETACH] == 5);
+    CHECK(st->UAH_events[UAE_CLOSE_APP] == 5 &&
+	  st->UAH_events[UAE_FINAL_DETACH] == 5);
     /* its state file of this detach */
     CHECK(StateFileExists());
-    /* the UI's application and the six uiapps shut down */
-    CHECK(ts->TSS_appShutdowns == 7);
+    /* the UI's application and the eight uiapps shut down */
+    CHECK(ts->TSS_appShutdowns == 9);
     CHECK(ts->TSS_fieldDetaches == 2);
 
     /* 6: the library stays */

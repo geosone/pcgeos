@@ -5984,8 +5984,7 @@ visual classes of `Library/User/Vis`:
     detach, UI threads, the activation dialog, the save options query on quit, the floating
     keyboard, the removable disk list; the busy and input messages of
     `genAppMisc.asm`;
-  - in `GenFieldClass`: the system's help objects, restarting the
-    applications of its restart list (`GFI_apps`), the default launcher
+  - in `GenFieldClass`: the system's help objects, the default launcher
     (`MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER`), the activation dialog,
     exit to DOS, the express menu; the hard icon bars of `GenScreen`;
   - `MSG_VIS_CALL_ROUTINE`, `MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`;
@@ -6015,7 +6014,17 @@ visual classes of `Library/User/Vis`:
   `discardOnSave` (`CLASSF_DISCARD_ON_SAVE`; goc takes `discardOnSave`
   in `@classdecl` now, as the same token as `neverSaved`, so the
   grammar's tables stay). Classes of objects that go to a state file
-  must be exported by their geode, as in DOS16.
+  must be exported by their geode, as in DOS16. `MSG_GEN_FIELD_RESTORE_APPS`
+  restarts the applications of the restart list one after the other
+  (`MSG_GEN_FIELD_RESTORE_NEXT_APP`, `MSG_GEN_FIELD_RESTORE_APP`; in
+  Port32 the element's number and the `AppLaunchBlock` are parameters
+  of these messages): the disk of each comes back by `DiskRestore` (an
+  error: `UserStandardDialog`, the next one), a missing state file is
+  skipped, the others are launched in the back
+  (`ALF_SEND_LAUNCH_REQUEST_TO_UI_TO_HANDLE`), the first one on top;
+  each launch acks with `MSG_GEN_FIELD_RESTORE_APP_ACK`, and when none
+  came up `MSG_GEN_FIELD_NO_APPS_RESTORED`; an empty list loads the
+  default launcher when no application runs.
 - **Test.** ctest `library.ui.vis`: the process geode
   `Port32/Tests/Geode/uivis.goc` has a win group window with two
   rectangles on a fake video driver. The test opens it, draws it,
@@ -6104,7 +6113,10 @@ visual classes of `Library/User/Vis`:
   and both are in the state file `uiapp_00.sta` (in `PRIVDATA/STATE`
   of a top beside the test); launched with RESTORE_FROM_STATE it gets
   both back with `AAF_RESTORING_FROM_STATE`, and its quit deletes the
-  file. Launched again (not on top), it goes down with the UI's detach (a detach, no quit),
+  file. Launched once more and detached after the default field made a
+  place for it in its restart list, its reference is in `GFI_apps`;
+  `MSG_GEN_FIELD_RESTORE_APPS` brings it back from the state file and
+  empties the list. Launched again (not on top), it goes down with the UI's detach (a detach, no quit),
   the system, the fields and the UI's own application with it; the UI's
   process ends and acks uahost, the library stays.
 - **Build.** goc runs again when a `.goh` or `.h` beside a `.goc`, or in
