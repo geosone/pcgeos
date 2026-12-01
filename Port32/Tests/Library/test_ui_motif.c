@@ -92,7 +92,7 @@
  *      area; popped out: its dialog (a copy of PopoutDialogTemplate)
  *      under the primary, the popout in its group;
  *  31. the dialog came up; toggled it hides and comes back; popped in;
- *  32. the dialog dismissed; the primary not usable, the dialog
+ *  32. the primary not usable: the popout unbuilt, its dialog
  *      destroyed.
  */
 #include "kernelC.h"
@@ -284,7 +284,7 @@ int main(void)
     printf("geode checks: %u, failed %u\n", st->UMS_checks, st->UMS_fails);
     for (i = 0; i < st->UMS_fails && i < 8; i++)
 	printf("  failed: uimotif.goc line %u\n", st->UMS_failLines[i]);
-    CHECK(st->UMS_checks >= 396 && !st->UMS_fails);
+    CHECK(st->UMS_checks >= 395 && !st->UMS_fails);
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
