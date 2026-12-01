@@ -74,6 +74,10 @@ geos_add_test(library.ui.boot.menuhdr test_ui_boot DISPLAY menuhdr)
 # dictionaries of the GAPI test (none in the build: nothing checked)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell
               ${GEOS_TESTS_SRC}/Gapi/spell)
+# the thesaurus controller on the thesaurus of the GAPI test (none in the
+# build: nothing checked)
+geos_add_test(library.ui.boot.thes test_ui_boot DISPLAY thes
+              ${GEOS_TESTS_SRC}/Gapi/thes)
 
 # the PostScript translation library (Library/Trans/Graphics/Vector/EPS),
 # with Berkeley for the metrics of its text; the TrueType font driver
@@ -127,4 +131,4 @@ geos_add_test(library.sound test_sound)
 geos_test_program(test_spell EMBED ui ruler styles color text spell textobj
                   berkeley vidmem)
 geos_add_test(library.spell test_spell ${GEOS_TESTS_SRC}/Gapi/spell
-              ${GEOS_TESTS_SRC}/Gapi/hyphen)
+              ${GEOS_TESTS_SRC}/Gapi/hyphen ${GEOS_TESTS_SRC}/Gapi/thes)

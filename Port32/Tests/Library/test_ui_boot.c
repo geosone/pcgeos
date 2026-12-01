@@ -128,6 +128,7 @@ typedef struct {
     word		UBS_thc;
     word		UBS_src;
     word		UBS_spell;
+    word		UBS_thes;
 } UBState;
 
 static int fails;
@@ -350,6 +351,9 @@ int main(int argc, char **argv)
     /* "spell" <dictionaries>: the spell check controller, steps 386 to
      * 389, on the test's Hunspell dictionary gx_UT */
     int spell = argc > 2 && !strcmp(argv[1], "spell");
+    /* "thes" <thesauri>: the thesaurus controller, steps 390 to 392, on
+     * the test's thesaurus gx_UT */
+    int thes = argc > 2 && !strcmp(argv[1], "thes");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -419,6 +423,12 @@ int main(int argc, char **argv)
 
 	snprintf(spIni, sizeof(spIni), "%s%s", ini, sp);
 	Put("geos.ini", spIni, strlen(spIni));
+    } else if (thes) {
+	static const char th[] = "[text]\r\nthesaurus = gx_UT\r\n";
+	static char thIni[sizeof(ini) + sizeof(th)];
+
+	snprintf(thIni, sizeof(thIni), "%s%s", ini, th);
+	Put("geos.ini", thIni, strlen(thIni));
     } else if (menuHdr) {
 	static const char hdr[] = "[uiFeatures]\r\nwindowOptions = 8224\r\n";
 	static char hdrIni[sizeof(ini) + sizeof(hdr)];
@@ -489,6 +499,27 @@ int main(int argc, char **argv)
 	TimerSleep(10);
 	printf("spell check controller: %u\n", st->UBS_spell);
 	CHECK(st->UBS_spell == 32767);
+	printf("checks %u, fails %u (first at line %u)\n", st->UBS_checks,
+	       st->UBS_fails, st->UBS_failLine);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (thes) {
+	if (gapi_thes_set_path(argv[2]) == GHAL_ERR_UNSUPPORTED) {
+	    printf("no MyThes in this build\n");
+	    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	    return fails != 0;
+	}
+	step(390);
+	TimerSleep(60);
+	Shot(390);
+	step(391);
+	TimerSleep(60);
+	Shot(391);
+	step(392);
+	TimerSleep(10);
+	printf("thesaurus controller: %u\n", st->UBS_thes);
+	CHECK(st->UBS_thes == 8191);
 	printf("checks %u, fails %u (first at line %u)\n", st->UBS_checks,
 	       st->UBS_fails, st->UBS_failLine);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);

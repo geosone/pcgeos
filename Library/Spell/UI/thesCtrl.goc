@@ -1,0 +1,796 @@
+/*
+ * thesCtrl.goc -- after thesCtrl.asm: ThesControlClass, the thesaurus
+ * controller.  It looks up the word selected in its output (a text
+ * object; MSG_META_GET_CONTEXT, MSG_META_CONTEXT) or typed into it
+ * (ThesNextText), shows its meanings (ThesMeaningList, the part of
+ * speech before each) and the synonyms of the meaning selected
+ * (ThesSynonymList), keeps the words looked up (ThesBackupList) and
+ * replaces the word in the text with the one chosen
+ * (MSG_THES_REPLACE_SELECTED_WORDS, MSG_THES_SELECT_WORD).  The
+ * thesaurus is ET/thes.goc.  The asm's variant without definitions
+ * (DEFINITIONLESS_THESAURUS) is not built (spellConstant.def), nor is
+ * this one's: the text of a meaning shows in ThesDefinitionText.
+ *
+ * The thesaurus has a part of speech the asm does not know: none (4;
+ * ET/thes.goc), shown without one.
+ */
+@include "spellInt.goh"
+@include "spellUI.goh"
+
+@classdecl ThesControlClass;
+
+/* spell.def (StatusFlags: the asm record's bits) */
+#define TSF_DOING_REPLACE		0x40
+#define TSF_DOING_COPY			0x20
+#define TSF_DOING_SELECT		0x10
+#define TSF_DOING_MANUAL_COPY		0x08
+#define TSF_BACKUP_ENABLED		0x04
+#define TSF_SELECTION_EXISTS		0x02
+#define TSF_DOING_REPLACE_AND_SELECT	0x01
+
+#define THES_MAX_BACKUP_LIST_SIZE	11	/* spell.def (spell.goh: 30) */
+#define GRAMMAR_NONE			4	/* (ET/thes.goc) */
+
+/* ---- the strings ---- */
+
+@start ThesStrings, data;
+@chunk char adjectiveString[] = "(adj) ";
+@chunk char nounString[] = "(n) ";
+@chunk char adverbString[] = "(adv) ";
+@chunk char verbString[] = "(v) ";
+@chunk char lookingUpString[] = "Looking up...";
+@chunk char wordNotFoundString[] =
+    "The word was not found. Check for misspellings.";
+/* (no longer about COM_THES.DIS: the thesaurus is the host's) */
+@chunk char lookupErrorString[] =
+    "An error occurred while looking for synonyms. There may be no "
+    "thesaurus for this language.\r\rError Code: TH-02";
+@chunk char synonymErrorString[] =
+    "There was an error while searching for synonyms.\r\r"
+    "Error Code: TH-01";
+@chunk char NoMemoryString[] = "Out of memory";
+@end ThesStrings;
+
+/* ---- the build info ---- */
+
+static const GCNListType tcLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SEARCH_SPELL_CHANGE }
+};
+
+static const NotificationType tcNotify[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SELECT_STATE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPELL_ENABLE_CHANGE }
+};
+
+static GenControlChildInfo tcChildren[1];
+static GenControlFeaturesInfo tcFeatures[1];
+static GenControlChildInfo tcTools[1];
+static GenControlFeaturesInfo tcToolFeatures[1];
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    tcChildren[0].GCCI_object = OptrToChunk(@ThesControlGroup);
+    tcChildren[0].GCCI_featureMask = TDF_THESDICT;
+    tcChildren[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    tcFeatures[0].GCFI_object = OptrToChunk(@ThesControlGroup);
+    tcFeatures[0].GCFI_name = @TCName;
+    tcFeatures[0].GCFI_flags = 0;
+    tcTools[0].GCCI_object = OptrToChunk(@ThesToolTrigger);
+    tcTools[0].GCCI_featureMask = TDTF_THESDICT;
+    tcTools[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    tcToolFeatures[0].GCFI_object = OptrToChunk(@ThesToolTrigger);
+    tcToolFeatures[0].GCFI_name = @TCName;
+    tcToolFeatures[0].GCFI_flags = 0;
+}
+
+/* ThesControlGetInfo */
+@method ThesControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY | GCBF_CUSTOM_ENABLE_DISABLE;
+    info->GCBI_initFileKey = "ThesaurusControl";
+    info->GCBI_gcnList = tcLists;
+    info->GCBI_gcnCount = ARRAY_LEN(tcLists, GCNListType);
+    info->GCBI_notificationList = tcNotify;
+    info->GCBI_notificationCount = ARRAY_LEN(tcNotify, NotificationType);
+    info->GCBI_controllerName = @TCName;
+    info->GCBI_dupBlock = OptrToHandle(@ThesControlGroup);
+    info->GCBI_childList = tcChildren;
+    info->GCBI_childCount = ARRAY_LEN(tcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = tcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(tcFeatures, GenControlFeaturesInfo);
+    info->GCBI_features = TC_GCM_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@ThesToolTrigger);
+    info->GCBI_toolList = tcTools;
+    info->GCBI_toolCount = ARRAY_LEN(tcTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = tcToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(tcToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = TD_GCM_TOOLBOX_FEATURES;
+    info->GCBI_helpContext = "dbThes";
+}
+
+/* ---- utilities ---- */
+
+static ThesControlInstance *TC(optr o)
+{
+    return (ThesControlInstance *) ObjDerefGen(o);
+}
+
+/* ThesControlGetChildBlock */
+static MemHandle ThesChildBlock(optr o)
+{
+    TempGenControlInstance *t = ObjVarDerefData(o,
+						TEMP_GEN_CONTROL_INSTANCE);
+
+    return t->TGCI_childBlock;
+}
+
+static optr Child(MemHandle block, optr res)
+{
+    return ConstructOptr(block, OptrToChunk(res));
+}
+
+/* the text of a text object of the UI replaced */
+static void SetText(MemHandle block, optr res, const char *s)
+{
+    optr t = Child(block, res);
+
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+}
+
+/* ThesStringSet: a string of ThesStrings into a text object */
+static void ThesStringSet(MemHandle block, optr res, optr string)
+{
+    MemLock(OptrToHandle(string));
+    SetText(block, res, LMemDeref(string));
+    MemUnlock(OptrToHandle(string));
+}
+
+/* ThesControlStringLength: the length of a string with its null, at
+ * most max */
+static word StringLength(const char *s, word max)
+{
+    word n = 0;
+
+    while (n < max && s[n])
+	n++;
+    return n < max ? n + 1 : max;
+}
+
+/* SendMessageToItemsInList: ThesTargetedTextEnableList */
+static void EnableTargetedText(MemHandle block, Boolean enable)
+{
+    optr o[2];
+    word i;
+
+    o[0] = Child(block, @ThesReplaceText);
+    o[1] = Child(block, @ThesReplaceTrigger);
+    for (i = 0; i < 2; i++) {
+	if (enable)
+	    @send o[i]::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send o[i]::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* ThesControlDisable: everything not enabled (ThesUsableList), the
+ * error in ThesDefinitionText */
+static void ThesControlDisable(MemHandle block, optr string)
+{
+    optr list[10];
+    word i;
+    optr o;
+
+    list[0] = @ThesControlGroup;
+    list[1] = @ThesDefinitionText;
+    list[2] = @ThesReplaceText;
+    list[3] = @ThesLookupTrigger;
+    list[4] = @ThesReplaceTrigger;
+    list[5] = @ThesNextText;
+    list[6] = @ThesBackupList;
+    list[7] = @ThesMeaningMonikerText1;
+    list[8] = @ThesMeaningList;
+    list[9] = @ThesSynonymList;
+    for (i = 0; i < ARRAY_LEN(list, optr); i++) {
+	o = Child(block, list[i]);
+	@send o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    /* (ThesToolTrigger is in the tool block, if there is one) */
+    ThesStringSet(block, @ThesDefinitionText, string);
+}
+
+/* ThesControlGetTextAuto: the selected word asked of the text object */
+static void ThesControlGetTextAuto(optr o)
+{
+    EventHandle ev = @record null::MSG_META_GET_CONTEXT(0,
+			    CL_GET_SELECTED_WORD, MAX_ENTRY_LENGTH - 1, o);
+
+    @call o::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+}
+
+/* the application busy or not, as the output's */
+static void MarkBusy(optr o, Boolean busy)
+{
+    GenControlSendToOutput(o, busy ? MSG_GEN_APPLICATION_MARK_BUSY :
+			   MSG_GEN_APPLICATION_MARK_NOT_BUSY, NULL, 0,
+			   &GenApplicationClass);
+}
+
+/* the block of a chunk array (and what else is in it) freed */
+static void FreeArray(optr *a)
+{
+    if (*a)
+	MemFree(OptrToHandle(*a));
+    *a = 0;
+}
+
+/* ThesControlStripNonCharacters: the characters that are not printable
+ * taken out */
+static void StripNonCharacters(char *s)
+{
+    char *d = s;
+
+    for (; *s; s++)
+	if (LocalIsPrintable((byte) *s))
+	    *d++ = *s;
+    *d = 0;
+}
+
+static Boolean IsSpace(char c)
+{
+    return LocalIsSpace((byte) c);
+}
+
+static Boolean IsPunct(char c)
+{
+    return LocalIsPunctuation((byte) c);
+}
+
+/* ThesControlStripPunctuation: the punctuation before and after taken
+ * off; the new start */
+static char *StripPunctuation(char *s)
+{
+    word n;
+
+    while (*s && IsPunct(*s))
+	s++;
+    n = StringLength(s, MAX_ENTRY_LENGTH) - 1;
+    while (n > 1 && IsPunct(s[n - 1]))
+	s[--n] = 0;
+    return s;
+}
+
+/*
+ * ThesControlFormatLookupWord: the characters that are not printable,
+ * the spaces before and the punctuation around taken out, at most two
+ * words (one if punctuation ends the first): the start; *two whether
+ * there are two words.
+ */
+static char *FormatLookupWord(char *s, Boolean *two)
+{
+    char *w, *p;
+
+    *two = FALSE;
+    StripNonCharacters(s);
+    w = s;
+    while (*w == C_SPACE)
+	w++;
+    if (!*w)
+	return StripPunctuation(s);
+    /* ThesControlGetStringToken: to the first space or punctuation */
+    for (p = w; *p && !IsSpace(*p) && !IsPunct(*p); p++)
+	;
+    if (*p && IsPunct(*p)) {
+	*p = 0;			/* one word, ended by punctuation */
+	return StripPunctuation(w);
+    }
+    if (!*p || !p[1] || p[1] == C_SPACE) {
+	*p = 0;			/* one word */
+	return StripPunctuation(w);
+    }
+    /* two words: the second ends at the next space or punctuation */
+    for (p++; *p && !IsSpace(*p) && !IsPunct(*p); p++)
+	;
+    *two = TRUE;
+    if (*p && IsSpace(*p))
+	*p = 0;
+    return StripPunctuation(w);
+}
+
+/* ThesControlFitStringWithEllipses: the text of a meaning cut at a word
+ * with "..." if it does not fit beside its part of speech */
+static void FitStringWithEllipses(char *s, word grammar)
+{
+    word gsize = grammar == 0 || grammar == 2 ? 6 :
+		 grammar == GRAMMAR_NONE ? 0 : 4;
+    word max = MAX_ENTRY_LENGTH + 5 - gsize, len, i;
+
+    len = StringLength(s, MAX_DEFINITION_SIZE);
+    if (len < max)
+	return;
+    max -= 3;
+    /* back to a space or punctuation */
+    for (i = max; i > 0 && !IsSpace(s[i]) && !IsPunct(s[i]); i--)
+	;
+    if (!i)
+	return;
+    /* and past the spaces and punctuation before it */
+    do {
+	i--;
+	if (!i)
+	    return;
+    } while (IsSpace(s[i]) || IsPunct(s[i]));
+    i++;
+    memcpy(s + i, "...", 4);
+}
+
+/* ThesControlCreateBackupStrings: the chunk array of the words looked
+ * up */
+static Boolean CreateBackupStrings(optr o, MemHandle block)
+{
+    MemHandle mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    ChunkHandle ca;
+
+    if (!mh) {
+	ThesControlDisable(block, @NoMemoryString);
+	return FALSE;
+    }
+    HandleModifyOwner(mh, GeodeGetCodeProcessHandle());
+    MemLock(mh);
+    ca = ChunkArrayCreate(mh, 0, 0, 0);
+    MemUnlock(mh);
+    TC(o)->TCI_backups = ConstructOptr(mh, ca);
+    return TRUE;
+}
+
+/* ThesControlAddToBackupList: a word at the top of the words looked up,
+ * unless it is there already */
+static void AddToBackupList(optr o, MemHandle block, const char *w)
+{
+    ThesControlInstance *p = TC(o);
+    optr a, list = Child(block, @ThesBackupList);
+    word size, count, len = StringLength(w, MAX_ENTRY_LENGTH);
+    char *e;
+
+    if (!(p->TCI_status & TSF_BACKUP_ENABLED)) {
+	p->TCI_status |= TSF_BACKUP_ENABLED;
+	if (!p->TCI_backups && !CreateBackupStrings(o, block))
+	    return;
+	@call list::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    a = TC(o)->TCI_backups;
+    MemLock(OptrToHandle(a));
+    count = ChunkArrayGetCount(a);
+    if (count) {
+	e = ChunkArrayElementToPtr(a, 0, &size);
+	if (size == len && !memcmp(e, w, len - 1) && !e[len - 1]) {
+	    MemUnlock(OptrToHandle(a));
+	    return;
+	}
+	e = ChunkArrayInsertAt(a, e, len);
+    } else
+	e = ChunkArrayAppend(a, len);
+    memcpy(e, w, len - 1);
+    e[len - 1] = 0;
+    count++;
+    if (count >= THES_MAX_BACKUP_LIST_SIZE) {
+	ChunkArrayDeleteRange(a, count - 1, 1);
+	count--;
+    }
+    MemUnlock(OptrToHandle(a));
+    @call list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+}
+
+/* ---- methods ---- */
+
+/* ThesControlUpdateUI: the target's spell enable, its selection */
+@method ThesControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    word enable = 0;
+    byte sel = 0;
+    optr t;
+
+    (void) toolBlock;
+    (void) toolboxFeatures;
+    (void) features;
+    (void) manufID;
+    if (changeID == GWNT_SPELL_ENABLE_CHANGE) {
+	if (data) {
+	    NotifySpellEnableChange *n = MemLock(data);
+
+	    enable = n->NSEC_spellEnabled;
+	    MemUnlock(data);
+	}
+	/* the definition not scrolled to its end all the time */
+	t = Child(childBlock, @ThesDefinitionText);
+	@call t::MSG_GEN_TEXT_SET_ATTRS(GTA_DONT_SCROLL_TO_CHANGES,
+					GTA_TAIL_ORIENTED);
+	EnableTargetedText(childBlock,
+	    !ObjVarFindData(oself,
+		ATTR_THES_CONTROL_INTERACT_ONLY_WITH_TARGETED_TEXT_OBJECTS) ||
+	    enable);
+    } else {
+	if (data) {
+	    NotifySelectStateChange *n = MemLock(data);
+
+	    sel = n->NSSC_deleteableSelection;
+	    MemUnlock(data);
+	}
+	pself = TC(oself);
+	if (sel)		/* (BB_TRUE) */
+	    pself->TCI_status |= TSF_SELECTION_EXISTS;
+	else
+	    pself->TCI_status &= ~TSF_SELECTION_EXISTS;
+	/* (not while it replaces or selects a word itself) */
+	if (!(pself->TCI_status & (TSF_DOING_REPLACE | TSF_DOING_SELECT |
+				   TSF_DOING_REPLACE_AND_SELECT))) {
+	    if (pself->TCI_status & TSF_SELECTION_EXISTS)
+		ThesControlGetTextAuto(oself);
+	    else
+		SetText(childBlock, @ThesReplaceText, "");
+	}
+    }
+    TC(oself)->TCI_status &= ~TSF_DOING_REPLACE_AND_SELECT;
+}
+
+/* ThesControlDestroyUI: the blocks of the lists freed */
+@method ThesControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    FreeArray(&pself->TCI_backups);
+    FreeArray(&pself->TCI_meanings);
+    pself->TCI_grammars = 0;		/* (in the meanings' block) */
+    FreeArray(&pself->TCI_synonyms);
+    pself->TCI_status = 0;
+    @callsuper();
+}
+
+/* ThesControlGetMeaningMoniker: "(adj) " and the text of a meaning */
+@method ThesControlClass, MSG_TC_GET_MEANING_MONIKER
+{
+    optr grammars[4];
+    char text[MAX_DEFINITION_SIZE + MAX_GRAMMAR_STRING];
+    word grammar, gl = 0, size, n;
+    word *g;
+    char *e;
+    optr gs;
+
+    if (!pself->TCI_meanings)
+	return;
+    grammars[0] = @adjectiveString;
+    grammars[1] = @nounString;
+    grammars[2] = @adverbString;
+    grammars[3] = @verbString;
+    MemLock(OptrToHandle(pself->TCI_grammars));
+    g = LMemDeref(pself->TCI_grammars);
+    grammar = g[item];
+    MemUnlock(OptrToHandle(pself->TCI_grammars));
+    if (grammar < ARRAY_LEN(grammars, optr)) {
+	gs = grammars[grammar];
+	MemLock(OptrToHandle(gs));
+	gl = StringLength(LMemDeref(gs), MAX_GRAMMAR_STRING) - 1;
+	memcpy(text, LMemDeref(gs), gl);
+	MemUnlock(OptrToHandle(gs));
+    } else
+	grammar = GRAMMAR_NONE;
+    pself = TC(oself);
+    MemLock(OptrToHandle(pself->TCI_meanings));
+    e = ChunkArrayElementToPtr(pself->TCI_meanings, item, &size);
+    n = size < MAX_DEFINITION_SIZE ? size : MAX_DEFINITION_SIZE;
+    memcpy(text + gl, e, n);
+    text[gl + n - (n ? 1 : 0)] = 0;
+    MemUnlock(OptrToHandle(TC(oself)->TCI_meanings));
+    FitStringWithEllipses(text + gl, grammar);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, text);
+}
+
+/* ThesControlGetSynonymOrBackupMoniker */
+@method ThesControlClass, MSG_TC_GET_BACKUP_MONIKER,
+			  MSG_TC_GET_SYNONYM_MONIKER
+{
+    optr a = message == MSG_TC_GET_BACKUP_MONIKER ? pself->TCI_backups :
+						   pself->TCI_synonyms;
+    word size;
+    char *e;
+
+    if (!a)
+	return;
+    MemLock(OptrToHandle(a));
+    e = ChunkArrayElementToPtr(a, item, &size);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, e);
+    MemUnlock(OptrToHandle(a));
+}
+
+/* ThesControlLookup: the word of ThesNextText looked up (the first one
+ * alone if two are not), its meanings and the synonyms of the first */
+@method ThesControlClass, MSG_TC_LOOKUP
+{
+    char buf[MAX_ENTRY_LENGTH + 1], *w;
+    MemHandle block = ThesChildBlock(oself);
+    MeaningsRetParams r;
+    Boolean two;
+    sword n;
+    word i;
+    optr t;
+
+    if (!block)
+	return;
+    ThesStringSet(block, @ThesDefinitionText, @lookingUpString);
+    MarkBusy(oself, TRUE);
+    t = Child(block, @ThesNextText);
+    memset(buf, 0, sizeof(buf));
+    (void) @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    buf[MAX_ENTRY_LENGTH - 1] = 0;
+    w = FormatLookupWord(buf, &two);
+    n = (sword) ThesaurusGetMeanings(w, &r);
+    if (two && n == 0) {
+	/* the phrase is not there: its first word alone */
+	if (r.MRP_meaningsBlock)
+	    MemFree(r.MRP_meaningsBlock);
+	for (i = 0; w[i] && w[i] != C_SPACE; i++)
+	    ;
+	w[i] = 0;
+	@call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(w, 0);
+	n = (sword) ThesaurusGetMeanings(w, &r);
+    }
+    if (n <= 0) {
+	if (r.MRP_meaningsBlock)
+	    MemFree(r.MRP_meaningsBlock);	/* (the asm kept it) */
+	if (n < 0)
+	    ThesControlDisable(block, @lookupErrorString);
+	else {
+	    ThesStringSet(block, @ThesDefinitionText, @wordNotFoundString);
+	    SetText(block, @ThesMeaningMonikerText1, "");
+	    t = Child(block, @ThesMeaningList);
+	    @call t::MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+	    t = Child(block, @ThesSynonymList);
+	    @call t::MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+	}
+	MarkBusy(oself, FALSE);
+	return;
+    }
+    /* the word looked up */
+    pself = TC(oself);
+    i = StringLength(w, MAX_ENTRY_LENGTH);
+    memcpy(pself->TCI_lastWord, w, i);
+    pself->TCI_lastWord[i < MAX_ENTRY_LENGTH ? i : MAX_ENTRY_LENGTH - 1] = 0;
+    /* ThesControlAddWordToMeaningMoniker */
+    SetText(block, @ThesMeaningMonikerText1, w);
+    pself = TC(oself);
+    FreeArray(&pself->TCI_meanings);
+    pself->TCI_meanings = ConstructOptr(r.MRP_meaningsBlock,
+					r.MRP_meaningsChunk);
+    pself->TCI_grammars = ConstructOptr(r.MRP_meaningsBlock,
+					r.MRP_grammarsChunk);
+    AddToBackupList(oself, block, w);
+    /* ThesControlAddMeanings, the first selected and its synonyms */
+    t = Child(block, @ThesMeaningList);
+    @call t::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n);
+    @call t::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    @call oself::MSG_TC_MEANING_SELECTED(0, 1, 0);
+    MarkBusy(oself, FALSE);
+}
+
+/* ThesControlSynonymSelected: the synonym into ThesNextText */
+@method ThesControlClass, MSG_TC_SYNONYM_SELECTED
+{
+    MemHandle block = ThesChildBlock(oself);
+    optr t, a = pself->TCI_synonyms;
+    word size;
+    char *e;
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == GIGS_NONE || !block || !a)
+	return;
+    t = Child(block, @ThesSynonymList);
+    selection = @call t::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (selection == GIGS_NONE)
+	return;
+    MemLock(OptrToHandle(a));
+    e = ChunkArrayElementToPtr(a, selection, &size);
+    t = Child(block, @ThesNextText);
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(e, 0);
+    MemUnlock(OptrToHandle(a));
+}
+
+/* ThesControlSynonymDoubleClick: selected and looked up */
+@method ThesControlClass, MSG_TC_SYNONYM_DOUBLE_CLICK
+{
+    (void) pself;
+    @call oself::MSG_TC_SYNONYM_SELECTED(selection, numSelections,
+					 stateFlags);
+    @call oself::MSG_TC_LOOKUP();
+}
+
+/* ThesControlMeaningSelected: the text of the meaning in
+ * ThesDefinitionText, its synonyms in ThesSynonymList */
+@method ThesControlClass, MSG_TC_MEANING_SELECTED, MSG_TC_MEANING_DOUBLE_CLICK
+{
+    MemHandle block = ThesChildBlock(oself);
+    optr t, syn;
+    word size, n;
+    char *e;
+    char last[MAX_ENTRY_LENGTH];
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == GIGS_NONE || !block || !pself->TCI_meanings)
+	return;
+    /* the word looked up back in ThesNextText, selected */
+    if (pself->TCI_lastWord[0]) {
+	memcpy(last, pself->TCI_lastWord, MAX_ENTRY_LENGTH);
+	t = Child(block, @ThesNextText);
+	@call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(last, 0);
+	@send t::MSG_VIS_TEXT_SELECT_ALL();
+    }
+    /* the text of the meaning */
+    pself = TC(oself);
+    MemLock(OptrToHandle(pself->TCI_meanings));
+    e = ChunkArrayElementToPtr(pself->TCI_meanings, selection, &size);
+    t = Child(block, @ThesDefinitionText);
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(e, 0);
+    MemUnlock(OptrToHandle(TC(oself)->TCI_meanings));
+    /* its synonyms */
+    memcpy(last, TC(oself)->TCI_lastWord, MAX_ENTRY_LENGTH);
+    n = ThesaurusGetSynonyms(last, selection + 1, &syn);
+    if ((sword) n < 0) {
+	if (syn)
+	    MemFree(OptrToHandle(syn));
+	ThesStringSet(block, @ThesDefinitionText, @synonymErrorString);
+	return;
+    }
+    if (!n) {
+	if (syn)
+	    MemFree(OptrToHandle(syn));
+	return;
+    }
+    pself = TC(oself);
+    FreeArray(&pself->TCI_synonyms);
+    pself->TCI_synonyms = syn;
+    t = Child(block, @ThesSynonymList);
+    @call t::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n);
+    @call t::MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(0);
+}
+
+/* ThesControlBackupSelected: a word looked up before, looked up again
+ * (and the top of the list then selected) */
+@method ThesControlClass, MSG_TC_BACKUP_SELECTED
+{
+    MemHandle block = ThesChildBlock(oself);
+    optr t, a = pself->TCI_backups, item;
+    char w[MAX_ENTRY_LENGTH];
+    word size, n;
+    char *e;
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (!block || !a || selection == GIGS_NONE)
+	return;
+    MemLock(OptrToHandle(a));
+    if (selection >= ChunkArrayGetCount(a)) {
+	MemUnlock(OptrToHandle(a));
+	return;
+    }
+    e = ChunkArrayElementToPtr(a, selection, &size);
+    n = size < MAX_ENTRY_LENGTH ? size : MAX_ENTRY_LENGTH;
+    memcpy(w, e, n);
+    w[MAX_ENTRY_LENGTH - 1] = 0;
+    MemUnlock(OptrToHandle(a));
+    t = Child(block, @ThesNextText);
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(w, 0);
+    @call oself::MSG_TC_LOOKUP();
+    t = Child(block, @ThesBackupList);
+    item = @call t::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    if (item) {
+	n = @call item::MSG_GEN_ITEM_GET_IDENTIFIER();
+	@call t::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(n, FALSE);
+    }
+}
+
+/* ThesControlContext: the selected text into ThesReplaceText, as a word
+ * to look up into ThesNextText, and looked up (LOOKUP_WHEN_WORD_CHANGES)
+ * if there is a selection */
+@method ThesControlClass, MSG_META_CONTEXT
+{
+    MemHandle block = ThesChildBlock(oself);
+    ContextData *cd;
+    char buf[MAX_ENTRY_LENGTH + 1], *s, *w;
+    word i;
+    Boolean two;
+    optr t;
+
+    (void) pself;
+    if (!block) {
+	MemFree(data);
+	return;
+    }
+    cd = MemLock(data);
+    if (cd->CD_numChars) {
+	s = (char *) (cd + 1);
+	for (i = 0; i < MAX_ENTRY_LENGTH && s[i]; i++)
+	    buf[i] = s[i];
+	buf[i] = 0;
+	StripNonCharacters(buf);
+	SetText(block, @ThesReplaceText, buf);
+	w = FormatLookupWord(buf, &two);
+	t = Child(block, @ThesNextText);
+	@call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(w, 0);
+    }
+    MemFree(data);
+    if (TC(oself)->TCI_status & TSF_SELECTION_EXISTS)
+	@call oself::MSG_TC_LOOKUP();
+}
+
+/* ThesControlInteractionInitiate: up, with the word selected */
+@method ThesControlClass, MSG_GEN_INTERACTION_INITIATE
+{
+    (void) pself;
+    @callsuper();
+    ThesControlGetTextAuto(oself);
+}
+
+/* ThesControlReplace: the word of ThesNextText for the one selected in
+ * the text (or at the cursor), and then selected */
+@method ThesControlClass, MSG_TC_REPLACE
+{
+    MemHandle block = ThesChildBlock(oself), mh;
+    char *s;
+    word len;
+    optr t;
+    EventHandle ev;
+
+    if (!block)
+	return;
+    mh = MemAlloc(MAX_ENTRY_LENGTH, HF_SWAPABLE, HAF_LOCK | HAF_NO_ERR);
+    HandleModifyOwner(mh, GeodeGetCodeProcessHandle());
+    s = MemDeref(mh);
+    s[0] = 0;
+    t = Child(block, @ThesNextText);
+    len = @call t::MSG_VIS_TEXT_GET_ALL_PTR(s);
+    s[MAX_ENTRY_LENGTH - 1] = 0;
+    SetText(block, @ThesReplaceText, s);
+    MemUnlock(mh);
+    /* (no lookup when the selection changes meanwhile) */
+    pself = TC(oself);
+    pself->TCI_status |= TSF_DOING_REPLACE | TSF_DOING_REPLACE_AND_SELECT |
+			 TSF_DOING_SELECT;
+    /* (the text object frees the block) */
+    ev = @record null::MSG_THES_REPLACE_SELECTED_WORDS(oself,
+			    MSG_TC_REPLACE_DONE, mh);
+    @call oself::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+    /* back from the cursor over the word */
+    ev = @record null::MSG_THES_SELECT_WORD(oself, MSG_TC_SELECT_DONE, len,
+					    1);
+    @call oself::MSG_GEN_CONTROL_OUTPUT_ACTION(ev);
+}
+
+/* ThesControlActionDone */
+@method ThesControlClass, MSG_TC_COPY_DONE, MSG_TC_REPLACE_DONE,
+			  MSG_TC_SELECT_DONE
+{
+    if (message == MSG_TC_REPLACE_DONE)
+	pself->TCI_status &= ~TSF_DOING_REPLACE;
+    else
+	pself->TCI_status &= ~(TSF_DOING_SELECT |
+			       TSF_DOING_REPLACE_AND_SELECT);
+}
+
+/* ThesaurusControlScanFeatureHints: nothing without a thesaurus */
+@method ThesControlClass, MSG_GEN_CONTROL_SCAN_FEATURE_HINTS
+{
+    (void) pself;
+    @callsuper();
+    if (!ThesaurusCheckAvailable())
+	info->GCSI_appProhibited = type == GCUIT_TOOLBOX ?
+	    TD_GCM_TOOLBOX_FEATURES : TC_GCM_FEATURES;
+}

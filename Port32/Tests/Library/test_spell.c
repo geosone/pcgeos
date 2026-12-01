@@ -15,6 +15,9 @@
  *   - anagrams and wildcards: none (Hunspell has neither);
  *   - Hyphenate (IH) with the patterns of the GAPI test (../Gapi/hyphen,
  *     the second argument; Sil-ben-tren-nung, grü-ner);
+ *   - the thesaurus (ET), ThesaurusGetMeanings and ThesaurusGetSynonyms,
+ *     with the thesaurus of the GAPI test (../Gapi/thes, the third
+ *     argument; [text] thesaurus = gx_UT): glücklich, Haus;
  *   - the spell check of a text object (Library/Text, tssMethodSpell) in
  *     the process geode textobj (steps 55 to 59): an unknown word in
  *     punctuation, a word twice, the end of the text, a selection of one
@@ -28,6 +31,8 @@
 #include "gapi.h"
 #include <localize.h>
 #include <initfile.h>
+#include <chunkarr.h>
+#include <lmem.h>
 #include <Internal/videoDr.h>
 #include <driver.h>
 
@@ -80,6 +85,11 @@ typedef struct {
     word UDLI_numEntries, UDLI_totalSize, UDLI_lastFoundIndex,
 	 UDLI_lastFoundPtr;
 } UserDictionaryListInfo;
+typedef struct {
+    MemHandle	MRP_meaningsBlock;
+    ChunkHandle	MRP_meaningsChunk;
+    ChunkHandle	MRP_grammarsChunk;
+} MeaningsRetParams;
 
 static char top[260], sep = '/';
 static GeodeHandle spl;
@@ -103,6 +113,8 @@ static GeodeHandle spl;
 #define NumAlts	    E(16, word (*)(MemHandle))
 #define SetTask	    E(17, void (*)(MemHandle, word))
 #define Hyphenate   E(19, MemHandle (*)(char *, word))
+#define GetMeanings E(24, word (*)(char *, MeaningsRetParams *))
+#define GetSynonyms E(25, word (*)(char *, word, optr *))
 #define Wildcards   E(49, word (*)(MemHandle, char *))
 
 static void Put(const char *rel, const void *data, unsigned long size)
@@ -273,7 +285,7 @@ typedef struct {
     byte	HP_array[1];
 } HyphenationPoints;
 
-static int haveHyphen;
+static int haveHyphen, haveThes;
 
 /* Hyphenate's points of s as "3,6,10" (its word length in *len); NULL
  * for no block */
@@ -385,15 +397,100 @@ static void TextSpellCheck(void)
 	   (unsigned) st->TOS_spellDone);
 }
 
+/* GEOS text of Latin-1 */
+static void Geos(char *s)
+{
+    for (; *s; s++)
+	if ((byte) *s >= 0x80)
+	    *s = (char) LocalCodePageToGeosChar((byte) *s, CODE_PAGE_LATIN_1,
+						0);
+}
+
+/* element i of a chunk array is s (Latin-1) */
+static Boolean Element(optr a, word i, const char *s)
+{
+    char g[64];
+    word size = 0;
+    const char *e;
+
+    strncpy(g, s, sizeof(g) - 1);
+    g[sizeof(g) - 1] = 0;
+    Geos(g);
+    e = ChunkArrayElementToPtr(a, i, &size);
+    if (size != strlen(g) + 1 || memcmp(e, g, size)) {
+	printf("element %u: \"%.*s\", not \"%s\"\n", (unsigned) i,
+	       (int) size, e, s);
+	return FALSE;
+    }
+    return TRUE;
+}
+
+static void Thesaurus(void)
+{
+    char w[16];
+    MeaningsRetParams r;
+    optr syn = 0;
+    word *g;
+
+    strcpy(w, "gl\xfc" "cklich");
+    Geos(w);
+    memset(&r, 0, sizeof(r));
+    CHECK(GetMeanings(w, &r) == 2 && r.MRP_meaningsBlock);
+    if (r.MRP_meaningsBlock) {
+	optr a = ConstructOptr(r.MRP_meaningsBlock, r.MRP_meaningsChunk);
+
+	MemLock(r.MRP_meaningsBlock);
+	CHECK(ChunkArrayGetCount(a) == 2);
+	CHECK(Element(a, 0, "froh, heiter, fr\xf6hlich"));
+	CHECK(Element(a, 1, "selig"));
+	g = LMemDerefHandles(r.MRP_meaningsBlock, r.MRP_grammarsChunk);
+	CHECK(g[0] == 0 && g[1] == 4);	/* adjective, none */
+	MemFree(r.MRP_meaningsBlock);
+    }
+    CHECK(GetSynonyms(w, 1, &syn) == 3 && syn);
+    if (syn) {
+	MemLock(OptrToHandle(syn));
+	CHECK(Element(syn, 0, "froh") && Element(syn, 1, "heiter") &&
+	      Element(syn, 2, "fr\xf6hlich"));
+	MemFree(OptrToHandle(syn));
+    }
+    /* no third meaning: none */
+    syn = 0;
+    CHECK(GetSynonyms(w, 3, &syn) == 0);
+    if (syn)
+	MemFree(OptrToHandle(syn));
+    /* in lower case */
+    memset(&r, 0, sizeof(r));
+    CHECK(GetMeanings("Haus", &r) == 1 && r.MRP_meaningsBlock);
+    if (r.MRP_meaningsBlock) {
+	MemLock(r.MRP_meaningsBlock);
+	CHECK(Element(ConstructOptr(r.MRP_meaningsBlock,
+				    r.MRP_meaningsChunk), 0,
+		      "Geb\xe4ude, (eingeschossiges) Haus, Heim"));
+	g = LMemDerefHandles(r.MRP_meaningsBlock, r.MRP_grammarsChunk);
+	CHECK(g[0] == 1);			/* noun */
+	MemFree(r.MRP_meaningsBlock);
+    }
+    /* not there: no meanings, an empty block */
+    memset(&r, 0, sizeof(r));
+    CHECK(GetMeanings("Hauses", &r) == 0 && r.MRP_meaningsBlock);
+    if (r.MRP_meaningsBlock)
+	MemFree(r.MRP_meaningsBlock);
+    printf("thesaurus: %s\n", fails ? "failed" : "ok");
+}
+
 int main(int argc, char **argv)
 {
     const char *ini = "[text]\r\ndictionary = gx_UT\r\n"
-		      "hyphenationDictionary = gx_UT\r\n";
+		      "hyphenationDictionary = gx_UT\r\n"
+		      "thesaurus = gx_UT\r\n";
     char *slash, w[8];
     GeodeLoadError e;
     MemHandle b = 0, b2 = 0;
     gapi_speller *t = NULL;
     word r;
+    MeaningsRetParams mr;
+    optr syn;
 
     setvbuf(stdout, NULL, _IONBF, 0);
     strncpy(top, argv[0], sizeof(top) - 8);
@@ -428,6 +525,7 @@ int main(int argc, char **argv)
     (void) gapi_spell_set_path(argc > 1 ? argv[1] : "spell");
     haveHyphen = gapi_hyphen_set_path(argc > 2 ? argv[2] : "hyphen") ==
 	GHAL_OK;
+    haveThes = gapi_thes_set_path(argc > 3 ? argv[3] : "thes") == GHAL_OK;
     kernelCurrentGeode = GEODE;
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
@@ -491,6 +589,15 @@ int main(int argc, char **argv)
 	Hyphenation();
     else
 	CHECK(Hyphenate("Silbentrennung", 0) == 0);
+    if (haveThes)
+	Thesaurus();
+    else {
+	/* no thesaurus: ET_FILE_OPEN_ERROR, no block */
+	mr.MRP_meaningsBlock = 1;
+	CHECK(GetMeanings("Haus", &mr) == (word) -2 && !mr.MRP_meaningsBlock);
+	syn = 1;
+	CHECK(GetSynonyms("Haus", 1, &syn) == (word) -2 && !syn);
+    }
     TextSpellCheck();
     GeodeFreeLibrary(spl);
     printf("%s\n", fails ? "FAILED" : "spell: ok");

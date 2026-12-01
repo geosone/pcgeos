@@ -4,8 +4,7 @@
 #
 # The entry numbers are those of spell.gp.  The asm routines took
 # registers; their C stubs (ICCHECKWORD ...) are the C routines under
-# further entries.  Not in C yet, so skipped: the thesaurus controller
-# (UI/thesCtrl.asm) and the thesaurus (ET).
+# further entries.
 #
 ##############################################################################
 name	spell.lib
@@ -25,6 +24,9 @@ resource SpellControlToolboxUI ui-object read-only shared
 resource AppTCMonikerResource lmem read-only shared
 resource SpellControlUI ui-object read-only shared
 resource ControlStrings lmem read-only shared
+resource ThesControlUI ui-object read-only shared
+resource ThesControlToolboxUI ui-object read-only shared
+resource ThesStrings lmem read-only shared
 
 export	ICCheckWord
 export	ICGetTextOffsets
@@ -49,17 +51,17 @@ export	ICStopCheck
 
 export	Hyphenate
 
-# ThesControlClass
-skip	1
+export	ThesControlClass
 export	SpellControlClass
 export	EditUserDictionaryControlClass
 export	SuggestListClass
 
 incminor
 
-# ThesaurusGetMeanings ThesaurusGetSynonyms THESAURUSGETMEANINGS
-# THESAURUSGETSYNONYMS
-skip	4
+export	ThesaurusGetMeanings
+export	ThesaurusGetSynonyms
+export	ThesaurusGetMeanings as THESAURUSGETMEANINGS
+export	ThesaurusGetSynonyms as THESAURUSGETSYNONYMS
 
 export	ICCheckWord as ICCHECKWORD
 export	ICGetTextOffsets as ICGETTEXTOFFSETS
