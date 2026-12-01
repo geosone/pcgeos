@@ -30,6 +30,16 @@ foreach(_root /usr/${GEOS_ARMHF_TRIPLE} /usr/${GEOS_ARMHF_TRIPLE}/sys-root)
     break()
   endif()
 endforeach()
+# the cross compiler's C++ runtime (libstdc++.so of GAPI's Hunspell and
+# MyThes) is beside the compiler, not in the sysroot
+execute_process(COMMAND ${GEOS_ARMHF_TRIPLE}-g++ -print-file-name=libstdc++.so.6
+                OUTPUT_VARIABLE _cxxrt OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+set(_qemu_env)
+if(IS_ABSOLUTE "${_cxxrt}")
+  get_filename_component(_cxxrt ${_cxxrt} DIRECTORY)
+  set(_qemu_env -E LD_LIBRARY_PATH=${_cxxrt})
+endif()
 if(_qemu)
-  set(CMAKE_CROSSCOMPILING_EMULATOR ${_qemu} -L ${_sysroot})
+  set(CMAKE_CROSSCOMPILING_EMULATOR ${_qemu} -L ${_sysroot} ${_qemu_env})
 endif()

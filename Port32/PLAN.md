@@ -284,7 +284,7 @@ Ordered by dependency, each with host-side tests under `linux`:
     `GEOS_HYPHEN_SOURCE`, `GEOS_MYTHES_SOURCE`), 8.3 names for the
     patterns and thesauri; ctests `gapi.spell`, `gapi.hyphen`,
     `gapi.thes` and the spell library's run on DOS with them. The i386
-    build still needs 32-bit ones.
+    and arm builds build them from the same sources.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

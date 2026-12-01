@@ -162,8 +162,8 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
   after opening.
 - Build: CMake option `GEOS_HUNSPELL` (on). It is used only if a
   program for the target links with the host's library. That is true
-  today for amd64. The i386 build (`-m32`) would need a 32-bit Hunspell
-  (Gentoo: `abi_x86_32`), and the arm builds one for their target.
+  today for amd64. Where it is not (the i386 build with `-m32`, the arm
+  cross builds, dos32), GAPI builds it from its sources (below).
   Without it, every call is `GHAL_ERR_UNSUPPORTED`.
 - dos32: no Hunspell of the target exists, so GAPI builds it from its
   sources with DJGPP's g++ and libstdc++ (`Gapi/CMakeLists.txt`):
@@ -171,7 +171,10 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
   github.com/hunspell; not in the repository, e.g. in
   `Local/thirdparty`). libhyphen and MyThes the same way
   (`GEOS_HYPHEN_SOURCE`, `GEOS_MYTHES_SOURCE`). Any target with a GNU
-  compiler can take that way where it lacks a library.
+  compiler takes that way where it lacks a library: the i386 build
+  (its toolchain file gives C++ `-m32` too) and the arm cross builds as
+  well, whose tests find the cross compiler's `libstdc++.so` through
+  qemu-user (`-E LD_LIBRARY_PATH`, in the toolchain files).
 - DOS without long file names has 8.3 names and no case. A name longer
   than eight characters is never looked for there (DOS would cut it
   short and mix up `hyph_de_DE` with `hyph_de_AT`;
