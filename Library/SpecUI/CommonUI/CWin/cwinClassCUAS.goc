@@ -11,7 +11,9 @@
  * block are linked up to the window too.  Each time the title bar's
  * geometry is worked out the button, the icons and the title bar groups
  * are sized and placed, the icons not needed hidden, and the items of
- * the menu enabled as the icons are.
+ * the menu enabled as the icons are.  The menu's Move and Size move or
+ * resize the window by the keyboard (the keys are cwinPtr.goc's); a
+ * mouse button ends it, seen by an input monitor.
  *
  * The asm used the chunks of the standard block in either block (the
  * two keep their objects at the same offsets); here the chunks are
@@ -568,4 +570,148 @@ word OpenWinGetTitleBarGroupSize(optr o, Boolean right)
     }
     MemUnlock(OptrToHandle(g));
     return cx;
+}
+
+/* ---------------------------------------------------------------------
+ * Move and Size of the system menu: a move or resize by the keyboard
+ * (the keys, cwinPtr.goc)
+ * ------------------------------------------------------------------- */
+
+@extern chunk PrimaryResizeRegion;
+@extern chunk WinIconResizeRegion;
+
+/*
+ * OpenWinMoveResizeAbortMonitor: on the input manager's thread, a mouse
+ * button ends a move or resize by the keyboard: the window gets an
+ * Enter (once) and the button is eaten; the rest goes on
+ */
+static byte MoveResizeAbortMonitor(Monitor *mon, ImEvent *ev)
+{
+    Boolean send = FALSE;
+    optr o;
+
+    (void) mon;
+    if (ev->IE_message != MSG_META_MOUSE_BUTTON)
+	return MF_DATA;
+    ThreadPSem(olMoveResizeMonitorSem);
+    if (!(olMoveResizeMonitorFlags & OLMRMF_REMOVE_PENDING)) {
+	olMoveResizeMonitorFlags |= OLMRMF_REMOVE_PENDING;
+	send = TRUE;
+    }
+    o = olWinObject;
+    ThreadVSem(olMoveResizeMonitorSem);
+    if (send)
+	@send o::MSG_META_KBD_CHAR(VC_ENTER | (CS_CONTROL << 8),
+				   CF_FIRST_PRESS, 0);
+    return 0;
+}
+
+/*
+ * OpenWinStartMoveResizeMonitor: the monitor that ends a move or resize
+ * by the keyboard on a mouse button, with the pointer flags and
+ * position to restore; FALSE if one is going on already
+ */
+static Boolean StartMoveResizeMonitor(optr o)
+{
+    Boolean ok = FALSE;
+    sword x, y;
+
+    ThreadPSem(olMoveResizeMonitorSem);
+    if (!(olMoveResizeMonitorFlags & (OLMRMF_ACTIVE |
+				      OLMRMF_REMOVE_PENDING))) {
+	olWinObject = o;
+	olMoveResizeSavedPtrFlags = ImGetPtrFlags();
+	ImGetMousePos(&x, &y);
+	olMoveResizeSavedMousePos.P_x = x;
+	olMoveResizeSavedMousePos.P_y = y;
+	(void) ImAddMonitor(&olMoveResizeAbortMonitor, ML_OUTPUT - 1,
+			    MoveResizeAbortMonitor);
+	olMoveResizeMonitorFlags = OLMRMF_ACTIVE;
+	ok = TRUE;
+    }
+    ThreadVSem(olMoveResizeMonitorSem);
+    return ok;
+}
+
+/*
+ * OpenWinStartMoveResizeCommon: the pointer to the middle of the
+ * window, the mouse, the focus and the keyboard grabbed; the xor frame
+ * of the window from the pointer
+ */
+static void StartMoveResizeCommon(optr o, XorFlags xf)
+{
+    WindowHandle win = Win(o)->VCI_window;
+    StartMoveResizeParams p;
+    SizeAsDWord size;
+    XYValueAsDWord e;
+    sword x, y;
+    optr f, rg;
+    void *blk;
+
+    size = VisGetSize(o);
+    ImGetMousePos(&x, &y);
+    e = WinUntransform(win, x, y);
+    @call o::MSG_OL_WIN_TURN_ON_AND_BUMP_MOUSE(
+	(sword) (DWORD_WIDTH(size) >> 1) - (sword) DWORD_X(e),
+	(sword) (DWORD_HEIGHT(size) >> 1) - (sword) DWORD_Y(e));
+    f = UserGetFlowObject();
+    if (f)
+	@call f::MSG_FLOW_GRAB_MOUSE();
+    VisForceGrabMouse(o);
+    @call o::MSG_OL_WIN_STARTUP_GRAB();
+    /* the focus (the express menu's; it goes when the system menu
+     * closes), then the keyboard: a dialog's objects grab the keyboard
+     * when they gain the focus */
+    @call o::MSG_META_GRAB_FOCUS_EXCL();
+    VisForceGrabKbd(o);
+    /* from where the pointer got (the screen may have stopped it) */
+    ImGetMousePos(&x, &y);
+    e = WinUntransform(win, x, y);
+    memset(&p, 0, sizeof(p));
+    p.SMRP_xPos = (sword) DWORD_X(e);
+    p.SMRP_yPos = (sword) DWORD_Y(e);
+    olScreenStart.P_x = x;
+    olScreenStart.P_y = y;
+    p.SMRP_bounds.R_right = (sword) DWORD_WIDTH(size);
+    p.SMRP_bounds.R_bottom = (sword) DWORD_HEIGHT(size);
+    p.SMRP_win = win;
+    p.SMRP_boxFlags = xf;
+    p.SMRP_releaseFlags = 0;
+    rg = (Win(o)->OLWI_fixedAttr & OWFA_IS_WIN_ICON) ? @WinIconResizeRegion
+						      : @PrimaryResizeRegion;
+    blk = MemLock(OptrToHandle(rg));
+    p.SMRP_regionHandle = OptrToHandle(rg);
+    p.SMRP_regionOffset = (word) ((byte *) LMemDeref(rg) - (byte *) blk);
+    (void) ImStartMoveResize(&p);
+    MemUnlock(OptrToHandle(rg));
+}
+
+/* OpenWinSysMenuMove: Move: a movable window moved by the keyboard */
+@extern method OLWinClass, MSG_MO_SYSMENU_MOVE
+{
+    if (!(pself->OLWI_attrs & OWA_MOVABLE) || !pself->VCI_window ||
+	!StartMoveResizeMonitor(oself))
+	return;
+    Win(oself)->OLWI_moveResizeState |= OLWMRS_MOVING;
+    StartMoveResizeCommon(oself, XF_NO_END_MATCH_ACTION);
+}
+
+/* OpenWinSysMenuSize: Size: a resizable window resized by the keyboard,
+ * the side the first arrow's (or the mouse's) */
+@extern method OLWinClass, MSG_MO_SYSMENU_SIZE
+{
+    if (!(pself->OLWI_attrs & OWA_RESIZABLE) || !pself->VCI_window ||
+	!StartMoveResizeMonitor(oself))
+	return;
+    Win(oself)->OLWI_moveResizeState |= OLWMRS_RESIZE_PENDING;
+    StartMoveResizeCommon(oself, XF_NO_END_MATCH_ACTION | XF_RESIZE_PENDING);
+}
+
+/* OLWinTurnOnAndBumpMouse: the pointer on (neither disembodied nor
+ * hidden), then moved by xBump, yBump */
+@extern method OLWinClass, MSG_OL_WIN_TURN_ON_AND_BUMP_MOUSE
+{
+    (void) ImSetPtrFlags(0, PF_DISEMBODIED_PTR |
+			    PF_HIDE_PTR_IF_NOT_OF_ALWAYS_SHOW_TYPE);
+    @call oself::MSG_VIS_VUP_BUMP_MOUSE((word) xBump, (word) yBump);
 }

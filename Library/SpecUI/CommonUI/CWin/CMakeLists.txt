@@ -24,4 +24,5 @@ geos_sources(motif_goc
   cwinWinIcon.goc
   cwinDisplayControl.goc
   cwinDisplay.goc
-  cwinGlyphDisplay.goc)
+  cwinGlyphDisplay.goc
+  cwinVariable.goc)

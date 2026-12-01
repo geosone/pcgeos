@@ -6894,9 +6894,7 @@ are left out), the constants, the variables and the routines.
   dialog run by the UI thread. In `OLButtonClass`: the black and white
   buttons (`copenButtonBW`), the menu marks and menu items, the
   keyboard accelerator text, the stay up menus released on activation,
-  `MSG_GEN_TRIGGER_REPLACE_PARAMS`. In `cwinPtr.goc`: moving and resizing by the keyboard
-  (the move/resize keys and their abort monitor, the system menu's
-  Move and Size), ink. In `OLMenuWinClass`: a pinned menu restored from
+  `MSG_GEN_TRIGGER_REPLACE_PARAMS`. In `cwinPtr.goc`: ink. In `OLMenuWinClass`: a pinned menu restored from
   state (`HINT_INITIATED`: no state yet), cascading sub menus, the express menu, the menu centers,
   `OLMenuItemGroupClass` passing on
   `MSG_META_ENSURE_NO_MENUS_IN_STAY_UP_MODE`. In `OLMenuButtonClass`: popup lists and the selection box,

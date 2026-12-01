@@ -14,6 +14,7 @@
 ##############################################################################
 name motif.spui
 type	library, single
+entry	LibraryEntry
 library	geos
 library	ui
 library	text

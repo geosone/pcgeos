@@ -296,7 +296,9 @@ Ordered by dependency, each with host-side tests under `linux`:
   let in), a sub menu's separators, a text's lines after a new
   character attribute, default monikers (user levels, help), moniker
   lists given to built objects, a primary's help trigger and File
-  menu. Waiting
+  menu, moving and resizing a window by the keyboard (the system
+  menu's Move and Size; VisClass passes the mouse queries up as the
+  asm did; ctest `library.ui.boot` steps 393 to 396). Waiting
   (dependency not in C): the task bar, the menu bar's popout, the
   express menu (and its tool area in a header), discarding a popup's
   block (the kernel does not load a discarded resource again).

@@ -129,6 +129,7 @@ typedef struct {
     word		UBS_src;
     word		UBS_spell;
     word		UBS_thes;
+    word		UBS_kmr[12];
 } UBState;
 
 static int fails;
@@ -817,6 +818,21 @@ int main(int argc, char **argv)
 	step(385);
 	printf("search and replace controller: %u\n", st->UBS_src);
 	CHECK(st->UBS_src == 127);
+	/* the system menu's Move and Size by the keyboard; a move ended by
+	 * a click (the input monitor) */
+	step(393);
+	step(394);
+	step(395);
+	Click(st->UBS_kmr[8] + 30, st->UBS_kmr[9] + 20);
+	TimerSleep(20);
+	step(396);
+	printf("keyboard move %u (by %d,%d), size %u (by %d,%d), move ended "
+	       "by a click %u (by %d,%d)\n", st->UBS_kmr[0],
+	       (short) st->UBS_kmr[4], (short) st->UBS_kmr[5], st->UBS_kmr[1],
+	       (short) st->UBS_kmr[6], (short) st->UBS_kmr[7], st->UBS_kmr[2],
+	       (short) st->UBS_kmr[10], (short) st->UBS_kmr[11]);
+	CHECK(st->UBS_kmr[0] == 15 && st->UBS_kmr[1] == 31 &&
+	      st->UBS_kmr[2] == 7);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

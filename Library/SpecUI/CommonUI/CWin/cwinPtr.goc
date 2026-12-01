@@ -8,11 +8,14 @@
  * pointer image shows the move or resize it would start.  A press in a
  * window not on top brings it to the top (the pre-passive grab while
  * the pointer is in the window).  A key press goes to the window's
- * focus.
+ * focus.  Moved or resized by the keyboard (the system menu's Move and
+ * Size, cwinClassCUAS.goc), the arrows move the pointer and with it the
+ * xor frame by ten points (with Ctrl by one), Enter ends it, Escape
+ * aborts it; a resize begins with the side of the first arrow (or the
+ * first move of the mouse), a second arrow across it adds that side.
  *
- * Port32 (Port32/ABI.md section 13y), not yet: moving and resizing by
- * the keyboard (the move/resize keys, the abort monitor, the system
- * menu's Move and Size), the toggle menu navigation, ink
+ * Port32 (Port32/ABI.md section 13y), not yet: the toggle menu
+ * navigation, ink
  * (MSG_META_QUERY_IF_PRESS_IS_INK, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK),
  * the pushpin of Open Look.
  */
@@ -23,10 +26,9 @@
 @include <Internal/SpecUI/olDisplayGroupClass.goh>
 @include <Internal/SpecUI/olDisplayWinClass.goh>
 
-/* the start of a move or resize: the press (window coordinates), from
- * the first drag on the screen's; the xor flags of the resize */
-static Point olScreenStart;
-static XorFlags olXorFlags;
+/* olScreenStart, the start of a move or resize: the press (window
+ * coordinates), from the first drag on the screen's; olXorFlags, the xor
+ * flags of the resize (cwinVariable.goc) */
 
 /* the frame of a resize (and move): the border, RESIZE_WIDTH wide; a
  * window icon's, a line at the bottom */
@@ -172,18 +174,38 @@ static void SetPtrImage(optr o, OLPtrImage img)
 
 /*
  * FinishMoveResize: no move or resize, the xor gone, the pointer image
- * of the window none; the mouse and keyboard released; a menu gives up
- * the focus
+ * of the window none; the monitor of a move or resize by the keyboard
+ * removed, the pointer back where it was if it was disembodied or
+ * hidden, the pointer flags as they were; the mouse and keyboard
+ * released; a menu gives up the focus
  */
 static void FinishMoveResize(optr o)
 {
     optr f, app;
+    sword x, y;
 
     Win(o)->OLWI_moveResizeState &= ~(OLWMRS_MOVING_OR_RESIZING_MASK |
 				       OLWMRS_MOVE_RESIZE_PENDING |
 				       OLWMRS_RESIZE_PENDING);
     ImStopMoveResize();
     SetPtrImage(o, OLPI_NONE);
+    ThreadPSem(olMoveResizeMonitorSem);
+    if (olMoveResizeMonitorFlags & OLMRMF_ACTIVE) {
+	ImRemoveMonitor(&olMoveResizeAbortMonitor, MF_REMOVE_IMMEDIATE);
+	olMoveResizeMonitorFlags = 0;
+	if (olMoveResizeSavedPtrFlags & (PF_DISEMBODIED_PTR |
+					 PF_HIDE_PTR_IF_NOT_OF_ALWAYS_SHOW_TYPE)) {
+	    ImGetMousePos(&x, &y);
+	    f = UserGetFlowObject();
+	    if (f)
+		@send f::MSG_VIS_VUP_BUMP_MOUSE(
+		    (word) (olMoveResizeSavedMousePos.P_x - x),
+		    (word) (olMoveResizeSavedMousePos.P_y - y));
+	}
+	/* (as the asm: the flags of now cleared after the old ones set) */
+	(void) ImSetPtrFlags(olMoveResizeSavedPtrFlags, ImGetPtrFlags());
+    }
+    ThreadVSem(olMoveResizeMonitorSem);
     VisReleaseMouse(o);
     VisReleaseKbd(o);
     f = UserGetFlowObject();
@@ -309,6 +331,29 @@ static Boolean TestForResizeControl(optr o, sword x, sword y,
     return TRUE;
 }
 
+/* the image of a resize of the edges of XorFlags (OLPI_MOVE: none) */
+OLPtrImage OpenWinResizePtrImage(XorFlags f)
+{
+    f &= XOR_RESIZE_ALL;
+    if (!f)
+	return OLPI_MOVE;
+    if (f == (XF_RESIZE_TOP | XF_RESIZE_LEFT))
+	return OLPI_RESIZE_UPL_DIAG;
+    if (f == (XF_RESIZE_TOP | XF_RESIZE_RIGHT))
+	return OLPI_RESIZE_UPR_DIAG;
+    if (f == (XF_RESIZE_BOTTOM | XF_RESIZE_LEFT))
+	return OLPI_RESIZE_DOWNL_DIAG;
+    if (f == (XF_RESIZE_BOTTOM | XF_RESIZE_RIGHT))
+	return OLPI_RESIZE_DOWNR_DIAG;
+    if (f & XF_RESIZE_LEFT)
+	return OLPI_RESIZE_LEFT;
+    if (f & XF_RESIZE_RIGHT)
+	return OLPI_RESIZE_RIGHT;
+    if (f & XF_RESIZE_TOP)
+	return OLPI_RESIZE_UP;
+    return OLPI_RESIZE_DOWN;
+}
+
 /*
  * OpenWinUpdatePtrImage: moving the move image, resizing the image of
  * the edges; else the image of what a press would start (the move only
@@ -338,35 +383,62 @@ static void UpdatePtrImage(optr o, sword x, sword y, word inputState)
 	img = OLPI_MOVE;
     else if (!TestForResizeControl(o, x, y, &ns, &f))
 	f = 0;
-    if (img == OLPI_NONE && f) {
-	if (f == (XF_RESIZE_TOP | XF_RESIZE_LEFT))
-	    img = OLPI_RESIZE_UPL_DIAG;
-	else if (f == (XF_RESIZE_TOP | XF_RESIZE_RIGHT))
-	    img = OLPI_RESIZE_UPR_DIAG;
-	else if (f == (XF_RESIZE_BOTTOM | XF_RESIZE_LEFT))
-	    img = OLPI_RESIZE_DOWNL_DIAG;
-	else if (f == (XF_RESIZE_BOTTOM | XF_RESIZE_RIGHT))
-	    img = OLPI_RESIZE_DOWNR_DIAG;
-	else if (f & XF_RESIZE_LEFT)
-	    img = OLPI_RESIZE_LEFT;
-	else if (f & XF_RESIZE_RIGHT)
-	    img = OLPI_RESIZE_RIGHT;
-	else if (f & XF_RESIZE_TOP)
-	    img = OLPI_RESIZE_UP;
-	else
-	    img = OLPI_RESIZE_DOWN;
-    }
+    if (img == OLPI_NONE && f)
+	img = OpenWinResizePtrImage(f);
     SetPtrImage(o, img);
 }
 
 /*
- * OpenWinPtr: the pointer image (no button working); moving or
- * resizing nothing more; else the child under the pointer
+ * a resize by the keyboard waiting for its side: the pointer moved at
+ * least 3 points from the start begins it on the side it moved to (the
+ * way it moved most)
+ */
+static void StartPendingResize(optr o, sword x, sword y)
+{
+    WindowHandle win = Win(o)->VCI_window;
+    XYValueAsDWord p;
+    sword dx, dy, ax, ay;
+    byte dir;
+
+    if (!win)
+	return;
+    p = WinUntransform(win, olScreenStart.P_x, olScreenStart.P_y);
+    dx = x - (sword) DWORD_X(p);
+    dy = y - (sword) DWORD_Y(p);
+    if (!dx && !dy)
+	return;
+    ax = dx < 0 ? -dx : dx;
+    ay = dy < 0 ? -dy : dy;
+    if (ax >= ay) {
+	if (dx >= 3)
+	    dir = OLWMRS_RESIZING_RIGHT;
+	else if (dx <= -3)
+	    dir = OLWMRS_RESIZING_LEFT;
+	else
+	    return;
+    } else if (dy >= 3)
+	dir = OLWMRS_RESIZING_DOWN;
+    else if (dy <= -3)
+	dir = OLWMRS_RESIZING_UP;
+    else
+	return;
+    OLWMRStartResize(o, dir);
+}
+
+/*
+ * OpenWinPtr: the pointer image (no button working); a resize by the
+ * keyboard waiting for its side may begin; moving or resizing nothing
+ * more; else the child under the pointer
  */
 @extern method OLWinClass, MSG_META_PTR
 {
     if (!((inputState >> 8) & (UIFA_SELECT | UIFA_MOVE_COPY)))
 	UpdatePtrImage(oself, xPosition, yPosition, inputState);
+    if (Win(oself)->OLWI_moveResizeState & OLWMRS_RESIZE_PENDING) {
+	StartPendingResize(oself, xPosition, yPosition);
+	SetResult(retVal, MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE);
+	return;
+    }
     if (Win(oself)->OLWI_moveResizeState & (OLWMRS_MOVING_OR_RESIZING_MASK |
 					    OLWMRS_RESIZE_PENDING)) {
 	SetResult(retVal, MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE);
@@ -591,17 +663,202 @@ static void FinishPrePassive(optr o, MouseReturnParams *retVal)
     @call oself::MSG_VIS_REMOVE_BUTTON_PRE_PASSIVE();
 }
 
+/* ---------------------------------------------------------------------
+ * Move and resize by the keyboard
+ * ------------------------------------------------------------------- */
+
+/* the pointer in the window's coordinates */
+static void GetMousePos(WindowHandle win, sword *x, sword *y)
+{
+    XYValueAsDWord p;
+
+    ImGetMousePos(x, y);
+    if (win) {
+	p = WinUntransform(win, *x, *y);
+	*x = (sword) DWORD_X(p);
+	*y = (sword) DWORD_Y(p);
+    }
+}
+
 /*
- * OpenWinKbdChar: eaten while moving or resizing (Port32: no keys move
- * or resize yet); else to the focus of the window
+ * OLWMRKeyCommon: an arrow (dir, the side it resizes, across, the sides
+ * across it) moving the pointer by dx, dy.  A resize waiting for its
+ * side begins on dir; a resize of a side across it (and none along it)
+ * adds dir; else the pointer moves (and the xor with it).  A resize
+ * begun (again) has the pointer on the edge of its side, the xor frame
+ * from there, the image of its sides.
+ */
+static void KeyCommon(optr o, byte dir, byte across, sword dx, sword dy)
+{
+    OLWinInstance *w = Win(o);
+    byte key = dir, newDirection = 0, mr, s;
+    WindowHandle win;
+    StartMoveResizeParams p;
+    SizeAsDWord min, size;
+    sword x, y, curX, curY, right, bottom;
+    XYValueAsDWord e;
+    optr rg;
+    void *blk;
+    XorFlags xf;
+
+    if (!(w->OLWI_moveResizeState & OLWMRS_RESIZE_PENDING)) {
+	s = w->OLWI_moveResizeState;
+	if (!(s & across) || (s & (across ^ OLWMRS_RESIZING_MASK))) {
+	    @call o::MSG_OL_WIN_TURN_ON_AND_BUMP_MOUSE(dx, dy);
+	    return;
+	}
+	newDirection = dir;
+	dir |= s & across;
+    }
+    /* (again) with these sides */
+    ImStopMoveResize();
+    w = Win(o);
+    w->OLWI_moveResizeState &= ~(OLWMRS_RESIZE_PENDING | OLWMRS_RESIZING_MASK);
+    w->OLWI_moveResizeState |= dir;
+    mr = w->OLWI_moveResizeState;
+    win = w->VCI_window;
+    memset(&p, 0, sizeof(p));
+    min = @call o::MSG_VIS_COMP_GET_MINIMUM_SIZE();
+    p.SMRP_minWidth = (sword) DWORD_WIDTH(min);
+    p.SMRP_minHeight = (sword) DWORD_HEIGHT(min);
+    p.SMRP_maxWidth = 0x4000;
+    p.SMRP_maxHeight = 0x4000;
+    /* the pointer to the edge of the key's side */
+    size = VisGetSize(o);
+    GetMousePos(win, &curX, &curY);
+    x = curX;
+    y = curY;
+    if (key & OLWMRS_RESIZING_UP)
+	y = 1;
+    else if (key & OLWMRS_RESIZING_DOWN)
+	y = (sword) DWORD_HEIGHT(size) - 1;
+    else if (key & OLWMRS_RESIZING_LEFT)
+	x = 1;
+    else if (key & OLWMRS_RESIZING_RIGHT)
+	x = (sword) DWORD_WIDTH(size) - 1;
+    p.SMRP_xPos = x;
+    p.SMRP_yPos = y;
+    /* the start (screen) where it moved: both for a new resize */
+    e = WinTransform(win, x, y);
+    if (!(newDirection & (OLWMRS_RESIZING_UP | OLWMRS_RESIZING_DOWN)))
+	olScreenStart.P_x = (sword) DWORD_X(e);
+    if (!(newDirection & (OLWMRS_RESIZING_LEFT | OLWMRS_RESIZING_RIGHT)))
+	olScreenStart.P_y = (sword) DWORD_Y(e);
+    @call o::MSG_OL_WIN_TURN_ON_AND_BUMP_MOUSE(x - curX, y - curY);
+    /* the xor frame: the window, its moving sides at the pointer */
+    size = VisGetSize(o);
+    right = (mr & OLWMRS_RESIZING_RIGHT) ? x : (sword) DWORD_WIDTH(size);
+    bottom = (mr & OLWMRS_RESIZING_DOWN) ? y : (sword) DWORD_HEIGHT(size);
+    p.SMRP_bounds.R_left = (mr & OLWMRS_RESIZING_LEFT) ? x : 0;
+    p.SMRP_bounds.R_top = (mr & OLWMRS_RESIZING_UP) ? y : 0;
+    p.SMRP_bounds.R_right = right;
+    p.SMRP_bounds.R_bottom = bottom;
+    xf = XF_NO_END_MATCH_ACTION;
+    s = Win(o)->OLWI_moveResizeState;
+    if (s & OLWMRS_RESIZING_LEFT)
+	xf |= XF_RESIZE_LEFT;
+    if (s & OLWMRS_RESIZING_RIGHT)
+	xf |= XF_RESIZE_RIGHT;
+    if (s & OLWMRS_RESIZING_UP)
+	xf |= XF_RESIZE_TOP;
+    if (s & OLWMRS_RESIZING_DOWN)
+	xf |= XF_RESIZE_BOTTOM;
+    p.SMRP_win = win;
+    p.SMRP_boxFlags = xf;
+    p.SMRP_releaseFlags = 0;
+    rg = (Win(o)->OLWI_fixedAttr & OWFA_IS_WIN_ICON) ? @WinIconResizeRegion
+						      : @PrimaryResizeRegion;
+    blk = MemLock(OptrToHandle(rg));
+    p.SMRP_regionHandle = OptrToHandle(rg);
+    p.SMRP_regionOffset = (word) ((byte *) LMemDeref(rg) - (byte *) blk);
+    (void) ImStartMoveResize(&p);
+    MemUnlock(OptrToHandle(rg));
+    SetPtrImage(o, OpenWinResizePtrImage(xf));
+}
+
+/* OLWMRStartResize: a resize waiting for its side begins on dir */
+void OLWMRStartResize(optr o, byte dir)
+{
+    KeyCommon(o, dir, 0, 0, 0);
+}
+
+/* OLWMRKeyStopMoveResize: Enter: moved or resized to the pointer */
+static void KeyStopMoveResize(optr o)
+{
+    WindowHandle win = Win(o)->VCI_window;
+    sword x, y;
+
+    if (win) {
+	SetPtrImage(o, OLPI_NONE);
+	GetMousePos(win, &x, &y);
+	HandleEndMoveResize(o, x, y);
+    }
+    FinishMoveResize(o);
+}
+
+/* the keys of a move or resize (moveResizeKeysTable) */
+#define MR_KEY(k)	((KS_CHAR_SET_CONTROL << 8) | (k))
+static const KeyboardShortcut moveResizeKeys[] = {
+    MR_KEY(VC_LEFT), MR_KEY(VC_RIGHT), MR_KEY(VC_UP), MR_KEY(VC_DOWN),
+    KS_CTRL | MR_KEY(VC_LEFT), KS_CTRL | MR_KEY(VC_RIGHT),
+    KS_CTRL | MR_KEY(VC_UP), KS_CTRL | MR_KEY(VC_DOWN),
+    MR_KEY(VC_ENTER), MR_KEY(VC_ESCAPE)
+};
+#define MOVE_RESIZE_KEYS (sizeof(moveResizeKeys) / sizeof(moveResizeKeys[0]))
+
+/* the routines of the keys (moveResizeKeysRoutineTable) */
+static void MoveResizeKey(optr o, word key)
+{
+    static const sword step[] = { 10, 1 };
+    sword d = step[key >= 4 && key < 8];
+
+    switch (key < 8 ? key & 3 : key) {
+    case 0:
+	KeyCommon(o, OLWMRS_RESIZING_LEFT,
+		  OLWMRS_RESIZING_UP | OLWMRS_RESIZING_DOWN, -d, 0);
+	break;
+    case 1:
+	KeyCommon(o, OLWMRS_RESIZING_RIGHT,
+		  OLWMRS_RESIZING_UP | OLWMRS_RESIZING_DOWN, d, 0);
+	break;
+    case 2:
+	KeyCommon(o, OLWMRS_RESIZING_UP,
+		  OLWMRS_RESIZING_LEFT | OLWMRS_RESIZING_RIGHT, 0, -d);
+	break;
+    case 3:
+	KeyCommon(o, OLWMRS_RESIZING_DOWN,
+		  OLWMRS_RESIZING_LEFT | OLWMRS_RESIZING_RIGHT, 0, d);
+	break;
+    case 8:
+	KeyStopMoveResize(o);
+	break;
+    default:
+	FinishMoveResize(o);
+	break;
+    }
+}
+
+/*
+ * OpenWinKbdChar: moving or resizing, a first or repeated press of its
+ * keys moves or resizes (the rest is eaten); else to the focus of the
+ * window
  */
 @extern method OLWinClass, MSG_META_KBD_CHAR
 {
     optr f;
+    word off;
 
     if (pself->OLWI_moveResizeState & (OLWMRS_RESIZE_PENDING |
-				       OLWMRS_MOVING_OR_RESIZING_MASK))
+				       OLWMRS_MOVING_OR_RESIZING_MASK)) {
+	if ((flags & (CF_STATE_KEY | CF_TEMP_ACCENT)) ||
+	    !(flags & (CF_FIRST_PRESS | CF_REPEAT_PRESS)))
+	    return;
+	off = FlowCheckKbdShortcut((KeyboardShortcut *) moveResizeKeys,
+				   MOVE_RESIZE_KEYS, character, flags, state);
+	if (off != (word) -1)
+	    MoveResizeKey(oself, off / sizeof(KeyboardShortcut));
 	return;
+    }
     f = pself->OLWI_focusExcl.FTVMC_OD;
     if (f)
 	@send f::MSG_META_KBD_CHAR(character, flags, state);
