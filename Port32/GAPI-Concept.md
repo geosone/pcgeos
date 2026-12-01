@@ -59,8 +59,9 @@ The GHAL does not cover this:
 | `gapi_storage` | drives and media, mount, eject, format | kernel `Disk`, `Format`, `Diskcopy` | udisks2 | Disk API, the file manager |
 | `gapi_display` | resolution and modes, several screens | VESA modes | X11/RandR, the window size | Preferences Video |
 | `gapi_audio` | volume, output device | SoundBlaster mixer | PulseAudio/PipeWire, ALSA | Preferences Sound |
-| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session; later the thesaurus | Hunspell built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
+| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session | Hunspell built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
 | `gapi_hyphen` | hyphenation patterns: the places a word may be broken | libhyphen built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | libhyphen with the host's patterns | the spell library's `Hyphenate` (IH, hollow upstream). **Implemented** |
+| `gapi_thes` | thesauri: the meanings of a word, their part of speech and synonyms | MyThes built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | MyThes with the host's thesauri | the spell library's thesaurus (ET, hollow upstream) and ThesControl. **Implemented** |
 
 The order follows what the Preferences need first and what can be tested:
 
@@ -77,8 +78,8 @@ The order follows what the Preferences need first and what can be tested:
 - `CInclude/gapi.h`: the interface, prefix `gapi_`.
 - `Gapi/CMakeLists.txt`: the static library `gapi`, which links `ghal`. The kernel links both.
 - One backend per host: `Gapi/Dos32/gapi_dos32.c` and `Gapi/Linux/gapi_linux.c`. The Linux backend is not POSIX: it uses Linux services (D-Bus, systemd, CUPS). Later `Gapi/Win32` and `Gapi/GonWare`.
-- Code that is the same on every host goes to `Gapi/Common/` (`gapi_spell.c`, `gapi_hyphen.c`, and `gapi_dict.c` with what their dictionaries share).
-- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`), `test_gapi_spell.c` (ctest `gapi.spell`), `test_gapi_hyphen.c` (ctest `gapi.hyphen`).
+- Code that is the same on every host goes to `Gapi/Common/` (`gapi_spell.c`, `gapi_hyphen.c`, `gapi_thes.c` with MyThes behind `gapi_mythes.cpp`, and `gapi_dict.c` with what their dictionaries share).
+- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`), `test_gapi_spell.c` (ctest `gapi.spell`), `test_gapi_hyphen.c` (ctest `gapi.hyphen`), `test_gapi_thes.c` (ctest `gapi.thes`).
 
 ## 5. Decisions (2026-11-12)
 
@@ -206,3 +207,34 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
   places of words in upper and lower case and with umlauts, the end of
   a word, places that do not all fit, the language alone, a missing
   language and a bad name.
+
+**Thesaurus** (`gapi_thes_*`, `Gapi/Common/gapi_thes.c`):
+- The spell library's thesaurus (`ET/thes.asm`, H-M's `et`) is hollow
+  upstream too: `ThesaurusOpen` always fails. Its engine is now MyThes
+  (the thesaurus of LibreOffice). MyThes is C++: `gapi_mythes.cpp`
+  puts it behind a few C calls, the rest is C. The thesauri are
+  `th_<lang>_v2.idx/.dat` (also `th_<lang>`, `thes_<lang>`): on Linux
+  `$DICPATH`, then `/usr/share/mythes` and `/usr/share/myspell(/dicts)`;
+  `gapi_thes_set_path` sets it. A language without its own thesaurus
+  takes that of the language alone (`th_nl_v2` for `nl_NL`).
+- `gapi_thes_lookup` looks a word up as it is, else in lower case (the
+  index has most words in lower case, nouns too); the meanings and
+  synonyms of the last lookup are kept. `gapi_thes_meaning` gives the
+  part of speech (`(adj)`, `(noun)`, `(adv)`, `(verb)`, else other: the
+  German thesauri have none) and the number of synonyms,
+  `gapi_thes_synonym` a synonym without the notes in parentheses after
+  it (`(similar term)`, `(ugs.)`); a note before it stays. The
+  encodings are those of `gapi_spell`.
+- MyThes has no definitions. The spell library makes the text of a
+  meaning of its synonyms, as the asm's `DEFINITIONLESS_THESAURUS` did
+  of H-M's lists.
+- Build: CMake option `GEOS_MYTHES` (on), found by pkg-config and tried
+  as Hunspell is. It needs a C++ compiler for the target: a cross
+  build's is its toolchain's (`CMAKE_CXX_COMPILER` in the toolchain
+  files), never the host's. dos32 needs MyThes built with DJGPP (its
+  C++ works, see PLAN.md).
+- ctest `gapi.thes` uses its own thesauri (`Port32/Tests/Gapi/thes`:
+  `th_gx_UT_v2` in UTF-8, `th_gx` in ISO8859-1): meanings and parts of
+  speech, notes taken off, upper case, a word only in upper case, words
+  not there, a character the encoding lacks, a buffer too small, the
+  language alone, a missing language and a bad name.

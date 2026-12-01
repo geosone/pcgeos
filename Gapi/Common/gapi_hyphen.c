@@ -68,63 +68,6 @@ static int FindPatterns(const char *lang, char *file, size_t size)
     return 0;
 }
 
-/* the lower case of a character (Latin-1, the letters of ISO8859-15
- * and Latin Extended-A, as the patterns have them) */
-static unsigned Lower(unsigned u)
-{
-    if ((u >= 'A' && u <= 'Z') ||
-        (u >= 0xc0 && u <= 0xde && u != 0xd7))
-        return u + 0x20;
-    if (u >= 0x100 && u <= 0x137 && !(u & 1))
-        return u + 1;
-    if (u >= 0x139 && u <= 0x148 && (u & 1))
-        return u + 1;
-    if (u >= 0x14a && u <= 0x177 && !(u & 1))
-        return u + 1;
-    if (u == 0x178)
-        return 0xff;
-    if (u == 0x179 || u == 0x17b || u == 0x17d)
-        return u + 1;
-    return u;
-}
-
-/* a UTF-8 word in lower case */
-static int LowerUtf8(const char *word, char *out, size_t size)
-{
-    const unsigned char *s = (const unsigned char *) word;
-    size_t n = 0;
-
-    while (*s) {
-        unsigned u = Lower(gapi_dict_decode_utf8(&s));
-
-        if (u < 0x80) {
-            if (n + 1 >= size)
-                return 0;
-            out[n++] = (char) u;
-        } else if (u < 0x800) {
-            if (n + 2 >= size)
-                return 0;
-            out[n++] = (char) (0xc0 | (u >> 6));
-            out[n++] = (char) (0x80 | (u & 0x3f));
-        } else if (u < 0x10000) {
-            if (n + 3 >= size)
-                return 0;
-            out[n++] = (char) (0xe0 | (u >> 12));
-            out[n++] = (char) (0x80 | ((u >> 6) & 0x3f));
-            out[n++] = (char) (0x80 | (u & 0x3f));
-        } else {
-            if (n + 4 >= size)
-                return 0;
-            out[n++] = (char) (0xf0 | (u >> 18));
-            out[n++] = (char) (0x80 | ((u >> 12) & 0x3f));
-            out[n++] = (char) (0x80 | ((u >> 6) & 0x3f));
-            out[n++] = (char) (0x80 | (u & 0x3f));
-        }
-    }
-    out[n] = 0;
-    return 1;
-}
-
 ghal_status gapi_hyphen_set_path(const char *dirs)
 {
     free(hyphenPath);
@@ -196,7 +139,7 @@ ghal_status gapi_hyphen_points(gapi_hyphenator *hp, const char *word,
     if (!hp || !word || !points || !count)
         return GHAL_ERR_INVAL;
     *count = 0;
-    if (!LowerUtf8(word, low, sizeof(low)) ||
+    if (!gapi_dict_lower_utf8(word, low, sizeof(low)) ||
         !gapi_dict_to(hp->enc, low, w, sizeof(w)))
         return GHAL_OK;
     len = (int) strlen(w);

@@ -21,6 +21,7 @@ if(NOT GEOS_ARMHF_TRIPLE)
   endforeach()
 endif()
 set(CMAKE_C_COMPILER ${GEOS_ARMHF_TRIPLE}-gcc)
+set(CMAKE_CXX_COMPILER ${GEOS_ARMHF_TRIPLE}-g++)
 
 find_program(_qemu qemu-arm)
 foreach(_root /usr/${GEOS_ARMHF_TRIPLE} /usr/${GEOS_ARMHF_TRIPLE}/sys-root)

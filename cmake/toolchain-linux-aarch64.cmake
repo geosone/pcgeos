@@ -19,6 +19,7 @@ if(NOT GEOS_AARCH64_TRIPLE)
   endforeach()
 endif()
 set(CMAKE_C_COMPILER ${GEOS_AARCH64_TRIPLE}-gcc)
+set(CMAKE_CXX_COMPILER ${GEOS_AARCH64_TRIPLE}-g++)
 
 find_program(_qemu qemu-aarch64)
 foreach(_root /usr/${GEOS_AARCH64_TRIPLE} /usr/${GEOS_AARCH64_TRIPLE}/sys-root)

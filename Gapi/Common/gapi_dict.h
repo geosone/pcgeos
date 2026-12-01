@@ -1,6 +1,6 @@
 /*
- * gapi_dict.h -- what the dictionaries of gapi_spell and gapi_hyphen
- * share (Gapi/Common): their search path, language names and the
+ * gapi_dict.h -- what the dictionaries of gapi_spell, gapi_hyphen and
+ * gapi_thes share (Gapi/Common): their search path, language names and the
  * dictionaries' 8-bit encodings.  Internal to GAPI.
  */
 #ifndef GAPI_DICT_H
@@ -28,6 +28,9 @@ int           gapi_dict_same_name(const char *a, const char *b);
 /* the encoding a dictionary names (a UTF-8 byte order mark before it
  * is skipped) */
 gapi_dict_enc gapi_dict_encoding(const char *name);
+/* UTF-8 text in lower case (Latin-1, ISO8859-15 and Latin Extended-A
+ * letters, as dictionaries have them); 0 if it does not fit */
+int           gapi_dict_lower_utf8(const char *word, char *out, size_t size);
 /* the next character of UTF-8 text; 0xfffd for a bad sequence */
 unsigned      gapi_dict_decode_utf8(const unsigned char **sp);
 /* UTF-8 to the dictionary's encoding; 0 if a character is not in it */

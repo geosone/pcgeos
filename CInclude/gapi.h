@@ -216,6 +216,50 @@ void        gapi_hyphen_close(gapi_hyphenator *hp);
 ghal_status gapi_hyphen_points(gapi_hyphenator *hp, const char *word,
                                uint16_t *points, size_t size, int *count);
 
+/* ---------------------------------------------------------------------
+ * gapi_thes -- the host's thesaurus
+ *
+ * The spell library's thesaurus: MyThes with the host's thesauri
+ * (th_<lang>_v2.idx/.dat, as LibreOffice uses them).  A word has
+ * meanings, each with a part of speech and its synonyms.  Words are
+ * UTF-8, as gapi_spell's.  GHAL_ERR_UNSUPPORTED without MyThes in the
+ * build.
+ * ------------------------------------------------------------------- */
+
+/* Where the thesauri are: directories separated by ':' (';' on dos32),
+ * NULL for the host's default (linux: $DICPATH, then /usr/share/mythes
+ * and /usr/share/myspell(/dicts)). */
+ghal_status gapi_thes_set_path(const char *dirs);
+
+typedef struct gapi_thesaurus gapi_thesaurus;
+
+typedef enum {
+    GAPI_THES_ADJECTIVE, GAPI_THES_NOUN, GAPI_THES_ADVERB, GAPI_THES_VERB,
+    GAPI_THES_OTHER
+} gapi_thes_pos;
+
+/* The thesaurus of a language ("de_DE"; th_de_DE_v2, th_de_DE or
+ * thes_de_DE, else that of the language alone): GHAL_ERR_NOTFOUND if
+ * there is none, GHAL_ERR_FORMAT if its encoding is not taken. */
+ghal_status gapi_thes_open(const char *lang, gapi_thesaurus **tp);
+void        gapi_thes_close(gapi_thesaurus *tp);
+
+/* Looks a word up (as it is, else in lower case): *meanings how many
+ * meanings it has, 0 if it is not there.  The meanings and synonyms
+ * below are those of the last word looked up. */
+ghal_status gapi_thes_lookup(gapi_thesaurus *tp, const char *word,
+                             int *meanings);
+
+/* A meaning (from 0): its part of speech and how many synonyms. */
+ghal_status gapi_thes_meaning(gapi_thesaurus *tp, int meaning,
+                              gapi_thes_pos *pos, int *synonyms);
+
+/* A synonym (from 0) of a meaning, without the thesaurus' notes in
+ * parentheses after it ("blessed (similar term)" is "blessed");
+ * GHAL_ERR_NOMEM if it does not fit. */
+ghal_status gapi_thes_synonym(gapi_thesaurus *tp, int meaning, int synonym,
+                              char *buf, size_t size);
+
 #ifdef __cplusplus
 }
 #endif
