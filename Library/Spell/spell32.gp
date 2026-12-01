@@ -4,8 +4,8 @@
 #
 # The entry numbers are those of spell.gp.  The asm routines took
 # registers; their C stubs (ICCHECKWORD ...) are the C routines under
-# further entries.  Not in C yet, so skipped: Hyphenate (IH), the
-# thesaurus controller (UI/thesCtrl.asm) and the thesaurus (ET).
+# further entries.  Not in C yet, so skipped: the thesaurus controller
+# (UI/thesCtrl.asm) and the thesaurus (ET).
 #
 ##############################################################################
 name	spell.lib
@@ -47,8 +47,7 @@ export	ICGetNumAlts
 export	ICSetTask
 export	ICStopCheck
 
-# Hyphenate
-skip	1
+export	Hyphenate
 
 # ThesControlClass
 skip	1

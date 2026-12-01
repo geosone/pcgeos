@@ -3,8 +3,9 @@
 # spell32.gp has the parameters; the 16-bit build keeps spell.gp.
 # The controllers (UI/): the spell box (SpellControlClass with
 # SuggestListClass) and the user dictionary editor
-# (EditUserDictionaryControlClass).
-# Not in C yet: hyphenation (IH), the thesaurus (ET, UI/thesCtrl.asm).
+# (EditUserDictionaryControlClass).  Hyphenation (IH) on the host's
+# libhyphen (gapi_hyphen, IH/ihCalls.goc).
+# Not in C yet: the thesaurus (ET, UI/thesCtrl.asm).
 add_subdirectory(Art)
 if(NOT GEOS_BUILD_GEODES)
   return()
@@ -27,6 +28,7 @@ geos_uic(spellUI ${sp}/UI/uiManager.ui
 geos_geode(spell GP spell32.gp REV spell.rev
            GOC ${sp}/ICS/spell.goc ${sp}/ICS/icsThread.goc
                ${sp}/ICS/geos_asmcalls.goc ${sp}/ICS/icgeospl.goc
+               ${sp}/IH/ihCalls.goc
                ${sp}/UI/uiSuggestList.goc ${sp}/UI/uiSpell.goc
                ${sp}/UI/uiEditUserDict.goc ${spellUI_UI_GOC}
            GOC_DEPENDS ${spellUI_UI_GOH}

@@ -1,0 +1,130 @@
+/*
+ * ihCalls.goc -- after ihCalls.asm: the hyphenator, Hyphenate (the
+ * text object's hyphenation call, TextSetHyphenationCall) with
+ * HyphenOpen and HyphenClose.  Upstream it is hollow: its calls into
+ * the H-M engine are commented out and HyphenOpen always fails.  Here
+ * the engine is libhyphen with the host's patterns through GAPI
+ * (gapi_hyphen, CInclude/gapi.h).
+ *
+ * The patterns are those of [text] hyphenationDictionary if it names
+ * them ("de_DE"), else those of [text] hyphenationLanguage
+ * (StandardLanguage, English if not set), as the spell check's
+ * dictionaries (LangCode).  The H-M engine's bit map of hyphenation
+ * points (DwordsToWords, BitsToBytes) is not needed: gapi_hyphen gives
+ * the points themselves.  Nor is the hyphenation data directory of
+ * HyphenSetPath (DICTS in PUBLIC_DATA): the patterns are the host's.
+ */
+@include "spellInt.goh"
+#include <gapi.h>
+#include <initfile.h>
+
+#define MAX_WORD_LENGTH		65
+#define MIN_WORD_LENGTH		3
+#define MAX_HYPHENATION_POINTS	64
+#define UTF8_MAX		(MAX_WORD_LENGTH * 2 + 1)
+
+#define IHSUCCESS	0
+#define IHFAILURE	8
+
+/* ihVariables.def (the IHBuff is the hyphenator) */
+static word hyphenOpened;
+static word hyphenStatus;
+static gapi_hyphenator *hyphenator;
+
+/* HyphenOpen: the hyphenator of the .ini file's language; 0 if it is
+ * there */
+word _pascal HyphenOpen(void)
+{
+    char dict[LANG_CODE_MAX], code[LANG_CODE_MAX];
+    word lang = SL_ENGLISH, size = 0;
+
+    dict[0] = 0;
+    if (InitFileReadInteger("text", "hyphenationLanguage", &lang))
+	lang = SL_ENGLISH;
+    if (InitFileReadStringBuffer("text", "hyphenationDictionary", dict,
+				 IFCC_INTACT | (LANG_CODE_MAX - 1), &size))
+	dict[0] = 0;
+    LangCode((StandardLanguage) lang, 0, dict, code);
+    hyphenator = NULL;
+    hyphenStatus = gapi_hyphen_open(code, &hyphenator) == GHAL_OK ?
+	IHSUCCESS : IHFAILURE;
+    hyphenOpened = 1;
+    return hyphenStatus;
+}
+
+/* GetOneWord: the word ended at its first character that is not a
+ * letter; its length */
+static word GetOneWord(char *s)
+{
+    word n = 0;
+
+    while (s[n] && LocalIsAlpha((byte) s[n]))
+	n++;
+    s[n] = 0;
+    return n;
+}
+
+/* HyphenateDoWork: the HyphenationPoints of the word (s, changed), or
+ * 0 if it is shorter than shortest or the hyphenator fails */
+static MemHandle HyphenateDoWork(char *s, word shortest)
+{
+    char u[UTF8_MAX];
+    uint16_t points[MAX_HYPHENATION_POINTS];
+    int count = 0, i, n = 0;
+    word len;
+    MemHandle mh = 0;
+    HyphenationPoints *hp;
+
+    ThreadPSem(hyphenSem);
+    if (shortest < MIN_WORD_LENGTH)
+	shortest = MIN_WORD_LENGTH;
+    len = GetOneWord(s);
+    if (len >= shortest && GeosToUtf8(s, u, sizeof(u)) &&
+	gapi_hyphen_points(hyphenator, u, points, MAX_HYPHENATION_POINTS,
+			   &count) == GHAL_OK) {
+	mh = MemAlloc(MAX_HYPHENATION_POINTS +
+		      offsetof(HyphenationPoints, HP_array) + 1,
+		      HF_SWAPABLE, HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+	HandleModifyOwner(mh, GeodeGetCodeProcessHandle());
+	hp = MemDeref(mh);
+	hp->HP_wordLen = len;
+	/* (a byte each, null terminated) */
+	for (i = 0; i < count; i++)
+	    if (points[i] && points[i] < len && points[i] <= 0xff)
+		hp->HP_array[n++] = (byte) points[i];
+	MemUnlock(mh);
+    }
+    ThreadVSem(hyphenSem);
+    return mh;
+}
+
+/* Hyphenate: the HyphenationPoints of the first word of the string
+ * (a block of them, the caller frees it), or 0 */
+MemHandle _pascal Hyphenate(char *wordToHyphenate, word shortest)
+{
+    char s[MAX_WORD_LENGTH + 1];
+    word n = 0;
+
+    /* (too long: cut) */
+    while (n < MAX_WORD_LENGTH && wordToHyphenate[n]) {
+	s[n] = wordToHyphenate[n];
+	n++;
+    }
+    s[n] = 0;
+    if (!hyphenOpened)
+	(void) HyphenOpen();
+    if (hyphenStatus)
+	return 0;
+    return HyphenateDoWork(s, shortest);
+}
+
+/* HyphenClose: the hyphenator closed; 0 */
+word _pascal HyphenClose(void)
+{
+    if (hyphenOpened && !hyphenStatus) {
+	gapi_hyphen_close(hyphenator);
+	hyphenator = NULL;
+    }
+    hyphenOpened = 0;
+    return 0;
+}
