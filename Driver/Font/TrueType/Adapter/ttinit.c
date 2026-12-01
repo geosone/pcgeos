@@ -393,7 +393,7 @@ EC(     ECCheckFileHandle( truetypeFile ) );
         if ( getNameFromNameTable( trueTypeVars, styleName, STYLE_NAME_ID ) == 0 )
                 goto Fail;
 
-        style      = mapTextStyle( &styleName );  
+        style      = mapTextStyle( styleName );  
         mappedFont = getFontID( trueTypeVars, familyName, &fontID );
 	availIndex = getFontIDAvailIndex( fontID, fontInfoBlock );
 

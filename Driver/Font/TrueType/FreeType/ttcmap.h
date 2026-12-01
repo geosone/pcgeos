@@ -161,6 +161,9 @@
 
   /* Use character mapping table to perform mapping */
 
+  /* the format 4 lookup (ttcmap.c), called by TT_Char_Index */
+  UShort  code_to_index4( UShort  charCode, PCMap4  cmap4 );
+
   LOCAL_DEF
   TT_Error getCharMap( TT_Face              face, 
                        TT_Face_Properties*  faceProperties, 
