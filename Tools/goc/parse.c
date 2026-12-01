@@ -3860,7 +3860,9 @@ yyreduce:
   case 126:
 
     {
-	    (yyval.num) = SYM_NEVER_SAVED;
+	    /* the scanner gives discardOnSave as the same token */
+	    (yyval.num) = strcmp((yyvsp[0].string), "discardOnSave") ? SYM_NEVER_SAVED :
+		SYM_DISCARD_ON_SAVE;
 	}
 
     break;

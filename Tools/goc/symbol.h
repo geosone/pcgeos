@@ -427,6 +427,9 @@ typedef enum {
 #define SYM_RESOURCE_NOT_LMEM   0x40000000  /* Resource is not an LMem block,
 					       and shouldn't be output
 					       as such */
+#define SYM_DISCARD_ON_SAVE	((int) 0x80000000)  /* Class's master part is
+						     * not saved above a
+						     * variant */
 
 /*
  * Structure of a symbol.  All symbol types that have a first/next link put the

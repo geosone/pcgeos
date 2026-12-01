@@ -3645,6 +3645,8 @@ ScanIdentifierThing(YYSTYPE *yylv,char flags)
 #endif
 	DBPRINTF((stderr, "returning reserved word <%s>\n", opp->name));
 	yylv->sym = NullSymbol;
+	if (opp->token == NEVER_SAVED)
+	    yylv->string = opp->name;	/* neverSaved or discardOnSave */
 	return(opp->token);
     }
 
@@ -5326,6 +5328,7 @@ static ReservedWord keywords[] = {
     {"endc", ENDC},
     {"classdecl", CLASSDECL},
     {"neverSaved", NEVER_SAVED},
+    {"discardOnSave", NEVER_SAVED},	/* the action tells them apart */
     {"message", MESSAGE},
     {"stack", STACK},
     {"carry", CARRY},

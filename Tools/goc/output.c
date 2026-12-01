@@ -1735,6 +1735,7 @@ OutputClassTable(Symbol *class)
      */
     Output("%d, ", CLASSF_C_HANDLERS |
 	   ((class->flags & SYM_NEVER_SAVED) ? CLASSF_NEVER_SAVED : 0)|
+	   ((class->flags & SYM_DISCARD_ON_SAVE) ? CLASSF_DISCARD_ON_SAVE : 0)|
 	   ((class->flags & SYM_CLASS_VARIANT) ? CLASSF_VARIANT_CLASS : 0)|
 	   ((class->flags & SYM_CLASS_MASTER) ? CLASSF_MASTER_CLASS : 0)|
 	   ((class->flags & SYM_CLASS_HAS_RELOC) ? CLASSF_HAS_RELOC : 0));

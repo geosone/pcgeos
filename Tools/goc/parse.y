@@ -1587,6 +1587,7 @@ relocType   :
 
 /*
  * @classdecl MyClass, neverSaved ;
+ * @classdecl MyClass, discardOnSave ;
  *
  */
 
@@ -1673,7 +1674,9 @@ classdeclLine	:
 classDeclFlags	:
 	',' NEVER_SAVED
 	{
-	    $$ = SYM_NEVER_SAVED;
+	    /* the scanner gives discardOnSave as the same token */
+	    $$ = strcmp($2, "discardOnSave") ? SYM_NEVER_SAVED :
+		SYM_DISCARD_ON_SAVE;
 	}
 	| { $$ = 0; }
 	;
