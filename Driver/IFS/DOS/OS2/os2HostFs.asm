@@ -221,6 +221,9 @@ OS2HostFsInit	proc	near
 		call	HostIfDetect		; ax <- sub-API version, 0 if none
 		cmp	ax, HOSTFS_API_VERSION
 		jb	done
+if _LFN
+		mov	ds:[hostFsVersion], ax
+endif
 	;
 	; Enable it.
 	;
@@ -230,6 +233,12 @@ OS2HostFsInit	proc	near
 		mov	cx, offset hostFsFuncMap
 		mov	dx, HOSTFS_FUNC_MAP_SIZE
 		mov	di, HOSTFS_OPT_FILE_NOTIFY ; watch for host file changes
+if _LFN
+		push	ax
+		mov	ax, ds:[hostFsVersion]
+		call	OS2LfnOptions		; long file names wanted?
+		pop	ax
+endif
 		call	HostIfCall		; ax <- status, si <- magic,
 						;  cx <- drive generation
 		cmp	ax, HIF_OK
@@ -238,6 +247,17 @@ OS2HostFsInit	proc	near
 		jne	done
 		mov	ds:[hostFsGeneration], cx
 		mov	ds:[hostFsAvail], BB_TRUE
+if _LFN
+	;
+	; Long file names are in effect only if the host took them on: bit
+	; 71h of the function map.
+	;
+		test	ds:[hostFsFuncMap][HOSTFS_LFN_FUNCTION shr 3], \
+			1 shl (HOSTFS_LFN_FUNCTION and 7)
+		jz	noLfn
+		mov	ds:[lfnAvail], BB_TRUE
+noLfn:
+endif
 	;
 	; Have the HostIf library call us when host file changes are pending,
 	; then collect anything queued already.

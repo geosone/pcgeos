@@ -718,6 +718,12 @@ ifdef PROTECTED_MODE
 		mov	ax, 0201h		; DPMI: set real mode interrupt vector
 		int	31h
 else
+	;
+	; The two-word vector write must not be interrupted by the host
+	; event it guards against, hence INT_OFF/INT_ON. esp only accepts
+	; those after .ioenable (the protected mode branch needs none).
+	;
+.ioenable
 		clr	ax
 		mov	es, ax
 		mov	ax, es:[HOST_API_INTERRUPT*4].offset
