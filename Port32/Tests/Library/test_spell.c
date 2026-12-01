@@ -105,8 +105,9 @@ static GeodeHandle spl;
 #define Spl	    E(8, word (*)(MemHandle, char *))
 #define Alternate   E(9, void (*)(MemHandle, word, char *, char *))
 #define Ignore	    E(10, void (*)(MemHandle, char *))
-#define AddUser	    E(11, void (*)(MemHandle, char *, word *, word *))
-#define DeleteUser  E(12, void (*)(MemHandle, char *, word *, word *))
+/* (SpellResult and UserResult are enums: int) */
+#define AddUser	    E(11, void (*)(MemHandle, char *, int *, int *))
+#define DeleteUser  E(12, void (*)(MemHandle, char *, int *, int *))
 #define UserList    E(13, MemHandle (*)(MemHandle))
 #define UpdateUser  E(14, void (*)(MemHandle))
 #define ResetIgnore E(15, void (*)(MemHandle))
@@ -231,7 +232,7 @@ static void Ignored(MemHandle b)
 static void UserDict(MemHandle b)
 {
     char w[] = "Ensemble", path[300], line[40];
-    word sr = 99, ur = 99;
+    int sr = 99, ur = 99;
     MemHandle list;
     FILE *f;
 
