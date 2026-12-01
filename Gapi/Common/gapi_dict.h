@@ -1,0 +1,40 @@
+/*
+ * gapi_dict.h -- what the dictionaries of gapi_spell and gapi_hyphen
+ * share (Gapi/Common): their search path, language names and the
+ * dictionaries' 8-bit encodings.  Internal to GAPI.
+ */
+#ifndef GAPI_DICT_H
+#define GAPI_DICT_H
+
+#include <stddef.h>
+
+#ifdef __DJGPP__
+#define GAPI_DICT_PATH_SEP ';'
+#else
+#define GAPI_DICT_PATH_SEP ':'
+#endif
+
+typedef enum {
+    GAPI_ENC_UTF8, GAPI_ENC_LATIN1, GAPI_ENC_LATIN9, GAPI_ENC_UNKNOWN
+} gapi_dict_enc;
+
+/* the next directory of a path into dir; NULL at the end */
+const char   *gapi_dict_next_dir(const char *p, char *dir, size_t size);
+int           gapi_dict_file_exists(const char *path);
+/* a language name is letters, digits, '_' and '-' only */
+int           gapi_dict_lang_ok(const char *lang);
+/* names the same but for case and '-' against '_' */
+int           gapi_dict_same_name(const char *a, const char *b);
+/* the encoding a dictionary names (a UTF-8 byte order mark before it
+ * is skipped) */
+gapi_dict_enc gapi_dict_encoding(const char *name);
+/* the next character of UTF-8 text; 0xfffd for a bad sequence */
+unsigned      gapi_dict_decode_utf8(const unsigned char **sp);
+/* UTF-8 to the dictionary's encoding; 0 if a character is not in it */
+int           gapi_dict_to(gapi_dict_enc enc, const char *word, char *out,
+                           size_t size);
+/* the dictionary's encoding to UTF-8; 0 if it does not fit */
+int           gapi_dict_from(gapi_dict_enc enc, const char *word, char *out,
+                             size_t size);
+
+#endif /* GAPI_DICT_H */

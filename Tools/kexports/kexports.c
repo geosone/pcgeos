@@ -76,6 +76,9 @@ static const char *const ghalExports[] = {
     "gapi_spell_set_path", "gapi_spell_list", "gapi_spell_open",
     "gapi_spell_close", "gapi_spell_check", "gapi_spell_suggest",
     "gapi_spell_add", "gapi_spell_remove",
+    /* the spell library's hyphenator (Library/Spell/IH/ihCalls.goc) */
+    "gapi_hyphen_set_path", "gapi_hyphen_open", "gapi_hyphen_close",
+    "gapi_hyphen_points",
     NULL
 };
 /* gcc and clang require these of a freestanding environment */

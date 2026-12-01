@@ -59,7 +59,8 @@ The GHAL does not cover this:
 | `gapi_storage` | drives and media, mount, eject, format | kernel `Disk`, `Format`, `Diskcopy` | udisks2 | Disk API, the file manager |
 | `gapi_display` | resolution and modes, several screens | VESA modes | X11/RandR, the window size | Preferences Video |
 | `gapi_audio` | volume, output device | SoundBlaster mixer | PulseAudio/PipeWire, ALSA | Preferences Sound |
-| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session; later hyphenation and the thesaurus | Hunspell built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
+| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session; later the thesaurus | Hunspell built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
+| `gapi_hyphen` | hyphenation patterns: the places a word may be broken | libhyphen built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | libhyphen with the host's patterns | the spell library's `Hyphenate` (IH, hollow upstream). **Implemented** |
 
 The order follows what the Preferences need first and what can be tested:
 
@@ -76,8 +77,8 @@ The order follows what the Preferences need first and what can be tested:
 - `CInclude/gapi.h`: the interface, prefix `gapi_`.
 - `Gapi/CMakeLists.txt`: the static library `gapi`, which links `ghal`. The kernel links both.
 - One backend per host: `Gapi/Dos32/gapi_dos32.c` and `Gapi/Linux/gapi_linux.c`. The Linux backend is not POSIX: it uses Linux services (D-Bus, systemd, CUPS). Later `Gapi/Win32` and `Gapi/GonWare`.
-- Code that is the same on every host goes to `Gapi/Common/` (`gapi_spell.c`).
-- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`), `test_gapi_spell.c` (ctest `gapi.spell`).
+- Code that is the same on every host goes to `Gapi/Common/` (`gapi_spell.c`, `gapi_hyphen.c`, and `gapi_dict.c` with what their dictionaries share).
+- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`), `test_gapi_spell.c` (ctest `gapi.spell`), `test_gapi_hyphen.c` (ctest `gapi.hyphen`).
 
 ## 5. Decisions (2026-11-12)
 
@@ -178,3 +179,30 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
   - a word added and removed.
 
   Without Hunspell it checks that every call is `GHAL_ERR_UNSUPPORTED`.
+
+**Hyphenation** (`gapi_hyphen_*`, `Gapi/Common/gapi_hyphen.c`):
+- The spell library's hyphenator (`IH/ihCalls.asm`) is hollow upstream
+  too: `HyphenOpen` always fails. Its engine is now libhyphen (the
+  hyphenator of LibreOffice), through its C interface, the same on every
+  host. The patterns are `hyph_<lang>.dic`: on Linux `$DICPATH`, then
+  `/usr/share/hyphen` and `/usr/share/myspell(/dicts)`;
+  `gapi_hyphen_set_path` sets it. A language without its own patterns
+  takes those of the language alone (`hyph_nl.dic` for `nl_NL`).
+- `gapi_hyphen_points` gives the places a word may be broken as the
+  number of characters before each. Words are UTF-8 and lowered here
+  (libhyphen's patterns are lower case); the patterns' encodings are
+  those of `gapi_spell`. libhyphen counts in characters for patterns it
+  takes as UTF-8, in bytes for the others, also for UTF-8 patterns
+  whose first line has a byte order mark (`hyph_en_US.dic` on Gentoo):
+  those are counted back to characters.
+- Non-standard hyphenation (Schiff-fahrt from Schiffahrt) is left out:
+  GEOS only breaks a word, it does not change it.
+- Build: CMake option `GEOS_HYPHEN` (on), used as Hunspell is (libhyphen
+  has no pkg-config file: `find_library`). dos32 needs it built with
+  DJGPP (plain C, no dependencies).
+- ctest `gapi.hyphen` uses its own patterns (`Port32/Tests/Gapi/hyphen`:
+  `hyph_gx_UT` in UTF-8, `hyph_gx_LA` in ISO8859-1, `hyph_gx` in UTF-8
+  with a byte order mark), which break l-b, n-t, n-n and ü-n: the
+  places of words in upper and lower case and with umlauts, the end of
+  a word, places that do not all fit, the language alone, a missing
+  language and a bad name.

@@ -190,6 +190,32 @@ ghal_status gapi_spell_suggest(gapi_speller *sp, const char *word,
 ghal_status gapi_spell_add(gapi_speller *sp, const char *word);
 ghal_status gapi_spell_remove(gapi_speller *sp, const char *word);
 
+/* ---------------------------------------------------------------------
+ * gapi_hyphen -- the host's hyphenation patterns
+ *
+ * The spell library's hyphenator: libhyphen with the host's patterns
+ * (hyph_<lang>.dic, as LibreOffice uses them).  Words are UTF-8, as
+ * gapi_spell's.  GHAL_ERR_UNSUPPORTED without libhyphen in the build.
+ * ------------------------------------------------------------------- */
+
+/* Where the patterns are: directories separated by ':' (';' on dos32),
+ * NULL for the host's default (linux: $DICPATH, then /usr/share/hyphen
+ * and /usr/share/myspell(/dicts)). */
+ghal_status gapi_hyphen_set_path(const char *dirs);
+
+typedef struct gapi_hyphenator gapi_hyphenator;
+
+/* The patterns of a language ("de_DE"; hyph_de_DE.dic, else those of
+ * the language alone, hyph_de.dic): GHAL_ERR_NOTFOUND if there are
+ * none, GHAL_ERR_FORMAT if their encoding is not taken. */
+ghal_status gapi_hyphen_open(const char *lang, gapi_hyphenator **hp);
+void        gapi_hyphen_close(gapi_hyphenator *hp);
+
+/* Where a word may be broken: the number of characters before each
+ * place, ascending; *count how many fit.  Case does not matter. */
+ghal_status gapi_hyphen_points(gapi_hyphenator *hp, const char *word,
+                               uint16_t *points, size_t size, int *count);
+
 #ifdef __cplusplus
 }
 #endif
