@@ -4,8 +4,8 @@
  * the thesauri are differs.
  *
  * A language's thesaurus is an index and a data file
- * (th_<lang>_v2.idx and .dat; th_<lang> and thes_<lang> too) in one of
- * the directories; the data file's first line names its encoding.  Each
+ * (th_<lang>_v2.idx and .dat; th_<lang> and thes_<lang> too, th_de_DE
+ * the DOS 8.3 name) in one of the directories; the data file's first line names its encoding.  Each
  * meaning of a word is a line: its part of speech in parentheses
  * ("(adj)") or "-", then its synonyms, some with notes in parentheses
  * after them ("(similar term)", "(ugs.)").  MyThes itself is C++; it
@@ -67,6 +67,8 @@ static int FindThesaurus(const char *lang, char *idx, char *dat,
     while ((p = gapi_dict_next_dir(p, dir, sizeof(dir))) != NULL) {
         for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
             snprintf(base, sizeof(base), names[i], lang);
+            if (!gapi_dict_name_fits(dir, base))
+                continue;
             snprintf(idx, size, "%s/%s.idx", dir, base);
             snprintf(dat, size, "%s/%s.dat", dir, base);
             if (gapi_dict_file_exists(idx) && gapi_dict_file_exists(dat))

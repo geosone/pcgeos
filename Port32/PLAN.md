@@ -279,8 +279,12 @@ Ordered by dependency, each with host-side tests under `linux`:
        a meaning's text its synonyms; the controller in C; ctest
        `gapi.thes`, `library.spell` and `library.ui.boot.thes`, steps
        390 to 392).
-  - dos32 needs Hunspell, libhyphen and MyThes built with DJGPP. The
-    i386 build needs 32-bit ones.
+  - dos32 (2026-12-01): Hunspell, libhyphen and MyThes built with
+    DJGPP from their sources (`GEOS_HUNSPELL_SOURCE`,
+    `GEOS_HYPHEN_SOURCE`, `GEOS_MYTHES_SOURCE`), 8.3 names for the
+    patterns and thesauri; ctests `gapi.spell`, `gapi.hyphen`,
+    `gapi.thes` and the spell library's run on DOS with them. The i386
+    build still needs 32-bit ones.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

@@ -64,6 +64,8 @@ static int FindDict(const char *lang, char *aff, char *dic, size_t size)
     char dir[512];
 
     while ((p = gapi_dict_next_dir(p, dir, sizeof(dir))) != NULL) {
+        if (!gapi_dict_name_fits(dir, lang))
+            continue;
         snprintf(aff, size, "%s/%s.aff", dir, lang);
         snprintf(dic, size, "%s/%s.dic", dir, lang);
         if (gapi_dict_file_exists(aff) && gapi_dict_file_exists(dic))
@@ -112,6 +114,7 @@ ghal_status gapi_spell_list(char *langs, size_t size, int *count)
                 continue;
             memcpy(lang, e->d_name, len - 4);
             lang[len - 4] = 0;
+            gapi_dict_name_case(dir, lang);
             if (!gapi_dict_lang_ok(lang))
                 continue;
             snprintf(dic, sizeof(dic), "%s/%s.dic", dir, lang);

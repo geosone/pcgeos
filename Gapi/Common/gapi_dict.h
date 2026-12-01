@@ -21,6 +21,15 @@ typedef enum {
 /* the next directory of a path into dir; NULL at the end */
 const char   *gapi_dict_next_dir(const char *p, char *dir, size_t size);
 int           gapi_dict_file_exists(const char *path);
+/* whether a file name without its extension can be a file of the
+ * directory: on DOS without long file names (DJGPP's _use_lfn) at most
+ * eight characters, as DOS would cut longer ones short and so mix up
+ * names alike at the start ("hyph_de_DE" and "hyph_de_AT") */
+int           gapi_dict_name_fits(const char *dir, const char *base);
+/* a language name as read from the directory: on DOS without long file
+ * names, whose names have no case, the usual one ("de_DE" for
+ * "de_de", the country in capitals) */
+void          gapi_dict_name_case(const char *dir, char *lang);
 /* a language name is letters, digits, '_' and '-' only */
 int           gapi_dict_lang_ok(const char *lang);
 /* names the same but for case and '-' against '_' */

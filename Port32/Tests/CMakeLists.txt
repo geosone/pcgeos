@@ -13,6 +13,25 @@
 # on it).
 set(GEOS_TESTS_DIR ${CMAKE_CURRENT_BINARY_DIR})
 set(GEOS_TESTS_SRC ${CMAKE_CURRENT_SOURCE_DIR})
+# the tests' dictionaries, hyphenation patterns and thesauri
+# (Gapi/spell, hyphen, thes); on dos32 copies with DOS 8.3 names, which
+# GAPI looks for too: hy_gx_UT.dic for hyph_gx_UT.dic, th_gx_UT.* for
+# th_gx_UT_v2.*
+foreach(_d spell hyphen thes)
+  string(TOUPPER ${_d} _v)
+  set(GEOS_TEST_${_v}_DIR ${GEOS_TESTS_SRC}/Gapi/${_d})
+  if(GEOS_HOST STREQUAL "dos32")
+    set(GEOS_TEST_${_v}_DIR ${CMAKE_CURRENT_BINARY_DIR}/dict83/${_d})
+    file(GLOB _files RELATIVE ${GEOS_TESTS_SRC}/Gapi/${_d}
+         ${GEOS_TESTS_SRC}/Gapi/${_d}/*)
+    foreach(_f ${_files})
+      string(REGEX REPLACE "^hyph_(....+)\\.dic$" "hy_\\1.dic" _n ${_f})
+      string(REGEX REPLACE "_v2\\." "." _n ${_n})
+      configure_file(${GEOS_TESTS_SRC}/Gapi/${_d}/${_f}
+                     ${GEOS_TEST_${_v}_DIR}/${_n} COPYONLY)
+    endforeach()
+  endif()
+endforeach()
 find_program(GEOS_XVFB Xvfb)
 # display tests get a screen of their own (Xvfb) where the display is
 # X11; never the desktop

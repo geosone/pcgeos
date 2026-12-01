@@ -59,9 +59,9 @@ The GHAL does not cover this:
 | `gapi_storage` | drives and media, mount, eject, format | kernel `Disk`, `Format`, `Diskcopy` | udisks2 | Disk API, the file manager |
 | `gapi_display` | resolution and modes, several screens | VESA modes | X11/RandR, the window size | Preferences Video |
 | `gapi_audio` | volume, output device | SoundBlaster mixer | PulseAudio/PipeWire, ALSA | Preferences Sound |
-| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session | Hunspell built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
-| `gapi_hyphen` | hyphenation patterns: the places a word may be broken | libhyphen built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | libhyphen with the host's patterns | the spell library's `Hyphenate` (IH, hollow upstream). **Implemented** |
-| `gapi_thes` | thesauri: the meanings of a word, their part of speech and synonyms | MyThes built with DJGPP (not yet: `GHAL_ERR_UNSUPPORTED`) | MyThes with the host's thesauri | the spell library's thesaurus (ET, hollow upstream) and ThesControl. **Implemented** |
+| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session | Hunspell built with DJGPP from its sources (`GEOS_HUNSPELL_SOURCE`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
+| `gapi_hyphen` | hyphenation patterns: the places a word may be broken | libhyphen built with DJGPP from its sources (`GEOS_HYPHEN_SOURCE`) | libhyphen with the host's patterns | the spell library's `Hyphenate` (IH, hollow upstream). **Implemented** |
+| `gapi_thes` | thesauri: the meanings of a word, their part of speech and synonyms | MyThes built with DJGPP from its sources (`GEOS_MYTHES_SOURCE`) | MyThes with the host's thesauri | the spell library's thesaurus (ET, hollow upstream) and ThesControl. **Implemented** |
 
 The order follows what the Preferences need first and what can be tested:
 
@@ -165,10 +165,22 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
   today for amd64. The i386 build (`-m32`) would need a 32-bit Hunspell
   (Gentoo: `abi_x86_32`), and the arm builds one for their target.
   Without it, every call is `GHAL_ERR_UNSUPPORTED`.
-- dos32: Hunspell is portable C++ without required dependencies, and
-  DJGPP's g++ 16 with libstdc++ is there. It still has to be built with
-  DJGPP: the source is not on the machine and must be downloaded. The
-  dictionaries' names (`de_DE.aff`) are 8.3 names.
+- dos32: no Hunspell of the target exists, so GAPI builds it from its
+  sources with DJGPP's g++ and libstdc++ (`Gapi/CMakeLists.txt`):
+  `GEOS_HUNSPELL_SOURCE` names the unpacked release (hunspell-1.7.2 of
+  github.com/hunspell; not in the repository, e.g. in
+  `Local/thirdparty`). libhyphen and MyThes the same way
+  (`GEOS_HYPHEN_SOURCE`, `GEOS_MYTHES_SOURCE`). Any target with a GNU
+  compiler can take that way where it lacks a library.
+- DOS without long file names has 8.3 names and no case. A name longer
+  than eight characters is never looked for there (DOS would cut it
+  short and mix up `hyph_de_DE` with `hyph_de_AT`;
+  `gapi_dict_name_fits`), and the languages listed get the usual case
+  back (`de_DE` for `DE_DE.AFF`). The dictionaries' names (`de_DE.aff`)
+  fit; the patterns and thesauri have 8.3 names of their own
+  (`hy_de_DE.dic`, `th_de_DE.idx`). The dos32 tests get copies of their
+  dictionaries with such names (`Port32/Tests/CMakeLists.txt`), which
+  `Port32/tools/dosrun.sh` puts on the DOS disk with the program.
 - ctest `gapi.spell` uses its own dictionaries
   (`Port32/Tests/Gapi/spell`: `gx_UT` in UTF-8, `gx_LA` the same in
   ISO8859-1). It checks:
@@ -199,8 +211,9 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
 - Non-standard hyphenation (Schiff-fahrt from Schiffahrt) is left out:
   GEOS only breaks a word, it does not change it.
 - Build: CMake option `GEOS_HYPHEN` (on), used as Hunspell is (libhyphen
-  has no pkg-config file: `find_library`). dos32 needs it built with
-  DJGPP (plain C, no dependencies).
+  has no pkg-config file: `find_library`). dos32 builds it from its
+  sources (`GEOS_HYPHEN_SOURCE`, hyphen-2.8.8; plain C). The 8.3 name of
+  `hyph_<lang>.dic` is `hy_<lang>.dic`.
 - ctest `gapi.hyphen` uses its own patterns (`Port32/Tests/Gapi/hyphen`:
   `hyph_gx_UT` in UTF-8, `hyph_gx_LA` in ISO8859-1, `hyph_gx` in UTF-8
   with a byte order mark), which break l-b, n-t, n-n and ü-n: the
@@ -231,8 +244,9 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
 - Build: CMake option `GEOS_MYTHES` (on), found by pkg-config and tried
   as Hunspell is. It needs a C++ compiler for the target: a cross
   build's is its toolchain's (`CMAKE_CXX_COMPILER` in the toolchain
-  files), never the host's. dos32 needs MyThes built with DJGPP (its
-  C++ works, see PLAN.md).
+  files), never the host's. dos32 builds MyThes from its sources
+  (`GEOS_MYTHES_SOURCE`, mythes-1.2.5) with DJGPP's g++. The 8.3 name
+  of `th_<lang>_v2` is `th_<lang>`.
 - ctest `gapi.thes` uses its own thesauri (`Port32/Tests/Gapi/thes`:
   `th_gx_UT_v2` in UTF-8, `th_gx` in ISO8859-1): meanings and parts of
   speech, notes taken off, upper case, a word only in upper case, words

@@ -3,7 +3,8 @@
  * patterns of the host through libhyphen, the same on every host that
  * has libhyphen.  Only where the patterns are differs.
  *
- * A language's patterns are hyph_<lang>.dic in one of the directories;
+ * A language's patterns are hyph_<lang>.dic in one of the directories
+ * (or hy_<lang>.dic, a DOS 8.3 name for hyph_de_DE.dic);
  * its first line names their encoding.  libhyphen takes lower case
  * words in that encoding.  It counts the places in characters for the
  * patterns it takes as UTF-8, in bytes for the others (and for UTF-8
@@ -54,16 +55,23 @@ static const char *SearchPath(void)
     return def;
 }
 
-/* hyph_<lang>.dic, found in the path */
+/* hyph_<lang>.dic or hy_<lang>.dic, found in the path */
 static int FindPatterns(const char *lang, char *file, size_t size)
 {
+    static const char *const names[] = { "hyph_%s", "hy_%s" };
     const char *p = SearchPath();
-    char dir[512];
+    char dir[512], base[128];
+    size_t i;
 
     while ((p = gapi_dict_next_dir(p, dir, sizeof(dir))) != NULL) {
-        snprintf(file, size, "%s/hyph_%s.dic", dir, lang);
-        if (gapi_dict_file_exists(file))
-            return 1;
+        for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            snprintf(base, sizeof(base), names[i], lang);
+            if (!gapi_dict_name_fits(dir, base))
+                continue;
+            snprintf(file, size, "%s/%s.dic", dir, base);
+            if (gapi_dict_file_exists(file))
+                return 1;
+        }
     }
     return 0;
 }

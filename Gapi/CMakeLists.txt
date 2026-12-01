@@ -17,6 +17,23 @@ else()
   message(FATAL_ERROR "No GAPI backend for GEOS_HOST=${GEOS_HOST} yet")
 endif()
 
+# Where the target has no Hunspell, libhyphen or MyThes of its own
+# (dos32 with DJGPP), GAPI builds them from their sources:
+# GEOS_HUNSPELL_SOURCE, GEOS_HYPHEN_SOURCE and GEOS_MYTHES_SOURCE name the
+# unpacked releases (hunspell-1.7.2, hyphen-2.8.8, mythes-1.2.5 of
+# github.com/hunspell; not part of the repository).  Hunspell and MyThes
+# are C++ and need the target's g++.
+set(GEOS_HUNSPELL_SOURCE "" CACHE PATH "Hunspell's sources, built for the target")
+set(GEOS_HYPHEN_SOURCE "" CACHE PATH "libhyphen's sources, built for the target")
+set(GEOS_MYTHES_SOURCE "" CACHE PATH "MyThes' sources, built for the target")
+set(GAPI_CXX_FROM_SOURCE OFF)
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER)
+  find_program(_gapi_cxx ${CMAKE_CXX_COMPILER})
+  if(_gapi_cxx)
+    set(GAPI_CXX_FROM_SOURCE ON)
+  endif()
+endif()
+
 # gapi_spell: Hunspell where its library is there for the target (the
 # host's may not fit cross and -m32 builds: only if a program links with
 # it), else GHAL_ERR_UNSUPPORTED (GEOS_HUNSPELL=OFF to leave it out)
@@ -41,6 +58,21 @@ int main(void) { Hunspell_destroy(Hunspell_create(\"a\", \"b\")); return 0; }"
     target_compile_definitions(gapi PRIVATE GAPI_HAVE_HUNSPELL)
     target_link_libraries(gapi PUBLIC PkgConfig::HUNSPELL)
   endif()
+endif()
+if(GEOS_HUNSPELL AND NOT GAPI_HAVE_HUNSPELL AND GAPI_CXX_FROM_SOURCE AND
+   EXISTS ${GEOS_HUNSPELL_SOURCE}/src/hunspell/hunspell.h)
+  enable_language(CXX)
+  file(GLOB _src ${GEOS_HUNSPELL_SOURCE}/src/hunspell/*.cxx)
+  add_library(gapi_hunspell STATIC ${_src})
+  target_include_directories(gapi_hunspell SYSTEM PUBLIC
+                             ${GEOS_HUNSPELL_SOURCE}/src/hunspell)
+  target_compile_definitions(gapi_hunspell PUBLIC HUNSPELL_STATIC
+                             PRIVATE BUILDING_LIBHUNSPELL)
+  target_compile_options(gapi_hunspell PRIVATE -w)
+  set(GAPI_HAVE_HUNSPELL 1)
+  target_compile_definitions(gapi PRIVATE GAPI_HAVE_HUNSPELL)
+  target_link_libraries(gapi_hunspell PUBLIC stdc++)
+  target_link_libraries(gapi PUBLIC gapi_hunspell)
 endif()
 if(GAPI_HAVE_HUNSPELL)
   message(STATUS "gapi_spell: hunspell")
@@ -71,6 +103,16 @@ int main(void) { hnj_hyphen_free(hnj_hyphen_load(\"a\")); return 0; }"
     target_include_directories(gapi PRIVATE ${HYPHEN_INCLUDE_DIR})
     target_link_libraries(gapi PUBLIC ${HYPHEN_LIBRARY})
   endif()
+endif()
+if(GEOS_HYPHEN AND NOT GAPI_HAVE_HYPHEN AND
+   CMAKE_C_COMPILER_ID STREQUAL "GNU" AND EXISTS ${GEOS_HYPHEN_SOURCE}/hyphen.h)
+  add_library(gapi_hyphenlib STATIC ${GEOS_HYPHEN_SOURCE}/hyphen.c
+                                    ${GEOS_HYPHEN_SOURCE}/hnjalloc.c)
+  target_include_directories(gapi_hyphenlib SYSTEM PUBLIC ${GEOS_HYPHEN_SOURCE})
+  target_compile_options(gapi_hyphenlib PRIVATE -w)
+  set(GAPI_HAVE_HYPHEN 1)
+  target_compile_definitions(gapi PRIVATE GAPI_HAVE_HYPHEN)
+  target_link_libraries(gapi PUBLIC gapi_hyphenlib)
 endif()
 if(GAPI_HAVE_HYPHEN)
   message(STATUS "gapi_hyphen: libhyphen")
@@ -118,6 +160,18 @@ int main() { MyThes t(\"a\", \"b\"); return t.get_th_encoding() != 0; }"
     # (the C programs that link GAPI link the C++ library too)
     target_link_libraries(gapi PUBLIC PkgConfig::MYTHES stdc++)
   endif()
+endif()
+if(GEOS_MYTHES AND NOT GAPI_HAVE_MYTHES AND GAPI_CXX_FROM_SOURCE AND
+   EXISTS ${GEOS_MYTHES_SOURCE}/mythes.hxx)
+  enable_language(CXX)
+  add_library(gapi_mytheslib STATIC ${GEOS_MYTHES_SOURCE}/mythes.cxx)
+  target_include_directories(gapi_mytheslib SYSTEM PUBLIC ${GEOS_MYTHES_SOURCE})
+  target_compile_options(gapi_mytheslib PRIVATE -w)
+  set(GAPI_HAVE_MYTHES 1)
+  target_sources(gapi PRIVATE Common/gapi_mythes.cpp)
+  target_compile_definitions(gapi PRIVATE GAPI_HAVE_MYTHES)
+  target_link_libraries(gapi_mytheslib PUBLIC stdc++)
+  target_link_libraries(gapi PUBLIC gapi_mytheslib)
 endif()
 if(GAPI_HAVE_MYTHES)
   message(STATUS "gapi_thes: mythes")

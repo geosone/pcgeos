@@ -8,6 +8,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef __DJGPP__
+#include <fcntl.h>
+#endif
 
 /* the next directory of the path into dir; NULL at the end */
 const char *gapi_dict_next_dir(const char *p, char *dir, size_t size)
@@ -36,6 +39,38 @@ int gapi_dict_file_exists(const char *path)
         return 0;
     fclose(f);
     return 1;
+}
+
+int gapi_dict_name_fits(const char *dir, const char *base)
+{
+#ifdef __DJGPP__
+    if (!_use_lfn(dir))
+        return strlen(base) <= 8;
+#else
+    (void) dir;
+    (void) base;
+#endif
+    return 1;
+}
+
+void gapi_dict_name_case(const char *dir, char *lang)
+{
+#ifdef __DJGPP__
+    char *c;
+
+    if (_use_lfn(dir))
+        return;
+    for (c = lang; *c && *c != '_' && *c != '-'; c++)
+        if (*c >= 'A' && *c <= 'Z')
+            *c += 'a' - 'A';
+    if (*c)
+        for (c++; *c && *c != '_' && *c != '-'; c++)
+            if (*c >= 'a' && *c <= 'z')
+                *c -= 'a' - 'A';
+#else
+    (void) dir;
+    (void) lang;
+#endif
 }
 
 /* a language name is letters, digits, '_' and '-' only */
