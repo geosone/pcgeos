@@ -13,18 +13,25 @@
  * help context (AddPrimaryHelp) and a File menu if it has none
  * (EnsureFileMenu: for Exit).
  *
+ * Each usable primary has an entry in its field's window list
+ * (OLWindowListItemClass, run by the UI's thread), with the window's
+ * text moniker behind the application's tool icon, selected while the
+ * primary has the target; selected, it brings the primary up.
+ *
  * Port32 (Port32/ABI.md section 13y), not yet:
- *   - the window list entry (OLWindowListItemClass,
- *     MSG_OL_FIELD_CREATE_WINDOW_LIST_ENTRY), the task bar;
+ *   - the task bar;
  *   - the express tool area (the field has none yet: its size is 0).
  */
 @include "cGeode.goh"
 @include "cwinConstant.goh"
 
 @classdecl OLBaseWinClass, neverSaved;
+@classdecl OLWindowListItemClass, neverSaved;
 
 #define BWin(o)		((OLBaseWinInstance *) ObjDerefVis(o))
 #define Prim(o)		((GenPrimaryInstance *) ObjDerefGen(o))
+
+static void AddWindowListEntry(optr o);
 
 /* the application's launch flags (none without an application) */
 static AppLaunchFlags LaunchFlags(void)
@@ -234,10 +241,11 @@ static void EnsureFileMenu(optr o)
     EnsureFileMenu(oself);
 }
 
-/* OLBaseWinSpecBuild (Port32: no window list entry yet) */
+/* OLBaseWinSpecBuild: an entry in the field's window list */
 @method OLBaseWinClass, MSG_SPEC_BUILD
 {
     @callsuper();
+    AddWindowListEntry(oself);
 }
 
 /* OLBaseWinNotifyOfFileMenu: we have a file menu */
@@ -330,6 +338,8 @@ static void RemoveWindowListEntry(optr o)
     @callsuper();
     if (updateFlags & UWF_DETACHING)
 	RemoveWindowListEntry(oself);
+    else if (updateFlags & UWF_ATTACHING)
+	AddWindowListEntry(oself);
 }
 
 /* the objects the build added destroyed */
@@ -546,14 +556,249 @@ static void UpdateAppMenuItemCommon(optr o, Boolean target)
     @call oself::MSG_OL_BASE_WIN_UPDATE_WINDOW_ENTRY(FALSE);
 }
 
-/* the window list entry (Port32: none yet) */
-@method OLBaseWinClass, MSG_OL_BASE_WIN_UPDATE_WINDOW_ENTRY
+/* ---------------------------------------------------------------------
+ * The window list (WINDOW_LIST_ACTIVE; the task bar is not there yet)
+ * ------------------------------------------------------------------- */
+
+/*
+ * EnsureItemAddedToWindowList: an entry in the field's window list for
+ * a usable primary that has none (not for a custom window on the bottom
+ * layer, nor for one that avoids the menu bar), told what it stands
+ * for, with the window's moniker
+ */
+static void AddWindowListEntry(optr o)
 {
-    (void) selected;
+    OLBaseWinInstance *w;
+    LayerPriority *lp;
+    GenReturnParams r;
+    optr field, entry;
+
+    if (!(((GenInstance *) ObjDerefGen(o))->GI_states & GS_USABLE))
+	return;
+    w = BWin(o);
+    if (w->OLBWI_windowListEntry)
+	return;
+    if ((w->OLWI_moreFixedAttr & OWMFA_CUSTOM_WINDOW) &&
+	(lp = ObjVarFindData(o, ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY)) &&
+	*lp == LAYER_PRIO_ON_BOTTOM)
+	return;
+    if (ObjVarFindData(o, HINT_AVOID_MENU_BAR) ||
+	ObjVarFindData(o, HINT_PRIMARY_AVOID_MENU_BAR_IF_EXTENDIBLE_SYSTRAY))
+	return;
+    memset(&r, 0, sizeof(r));
+    (void) @call o::MSG_SPEC_P32_GUP_QUERY(&r, GUQT_FIELD);
+    field = ConstructOptr(r.GRP_cx, r.GRP_dx);
+    if (!OptrToHandle(field))
+	return;
+    entry = @call field::MSG_OL_FIELD_CREATE_WINDOW_LIST_ENTRY();
+    BWin(o)->OLBWI_windowListEntry = entry;
+    if (!OptrToHandle(entry))
+	return;
+    @call entry::MSG_OL_WINDOW_LIST_ITEM_SET_OPERATING_PARAMS(o,
+					      (WindowHandle) r.GRP_bp);
+    @call o::MSG_OL_BASE_WIN_SET_WINDOW_ENTRY_MONIKER();
 }
 
+/* SearchForToolIconMoniker: the application's tool gstring moniker, if
+ * it is no wider than a window icon */
+static optr ToolIconMoniker(optr o)
+{
+    optr m = @call o::MSG_GEN_FIND_MONIKER(TRUE,
+		VMSF_GSTRING | (VMS_TOOL << VMSF_STYLE_OFFSET), 0);
+    VisMoniker *vm;
+    Boolean ok;
+
+    if (!OptrToHandle(m))
+	return 0;
+    ObjLockObjBlock(OptrToHandle(m));
+    vm = LMemDeref(m);
+    ok = (sword) vm->VM_width <= CUAS_WIN_ICON_WIDTH &&
+	 (vm->VM_type & VMT_GSTRING);
+    MemUnlock(OptrToHandle(m));
+    return ok ? m : 0;
+}
+
+/*
+ * OLBaseWinCreateCombinationMoniker: a copy of the icon moniker in the
+ * block, its gstring led by the text drawn to the right of the icon
+ * and both centered on each other (the cached size reset); without an
+ * icon a copy of the text moniker.  0 if neither.
+ */
+static ChunkHandle CombinationMoniker(MemHandle block, optr icon,
+				      optr text)
+{
+    optr src = OptrToHandle(icon) ? icon : text;
+    ChunkHandle comb;
+    VisMoniker *vm, *tm;
+    word size, len, fh;
+    sword x, y, iconY, d;
+    char *t;
+    OpDrawText *dt;
+    OpMoveTo *mt;
+
+    if (!OptrToHandle(src))
+	return 0;
+    /* UserCopyChunkOut */
+    ObjLockObjBlock(OptrToHandle(src));
+    size = LMemGetChunkSize(src);
+    MemLock(block);
+    comb = LMemAlloc(block, size);
+    memcpy(LMemDeref(ConstructOptr(block, comb)), LMemDeref(src), size);
+    MemUnlock(OptrToHandle(src));
+    if (!OptrToHandle(icon) || !OptrToHandle(text)) {
+	MemUnlock(block);
+	return comb;
+    }
+    vm = LMemDeref(ConstructOptr(block, comb));
+    if (!(vm->VM_type & VMT_GSTRING)) {
+	MemUnlock(block);
+	return comb;
+    }
+    ObjLockObjBlock(OptrToHandle(text));
+    tm = LMemDeref(text);
+    if (tm->VM_type & VMT_GSTRING) {
+	MemUnlock(OptrToHandle(text));
+	MemUnlock(block);
+	return comb;
+    }
+    t = (char *) tm + VMWT_text;
+    for (len = 0; t[len]; len++)
+	;
+    (void) LMemInsertAt(ConstructOptr(block, comb), VMWGS_gString,
+			sizeof(OpDrawText) + len + sizeof(OpMoveTo));
+    tm = LMemDeref(text);
+    t = (char *) tm + VMWT_text;
+    vm = LMemDeref(ConstructOptr(block, comb));
+    /* the text right of the icon; the lower one centered on the other */
+    x = (sword) vm->VM_width + 2;
+    vm->VM_width = 0;
+    d = (sword) ((VisMonikerWithGString *) vm)->VMWGS_height;
+    ((VisMonikerWithGString *) vm)->VMWGS_height = 0;
+    fh = GetSystemFontHeight();
+    d -= (sword) fh;
+    if (d < 0) {
+	iconY = (sword) ((word) -d >> 1);
+	y = 0;
+    } else {
+	iconY = 0;
+	y = (d >> 1) + (d & 1);
+    }
+    dt = (OpDrawText *) ((byte *) vm + VMWGS_gString);
+    dt->ODT_opcode = GR_DRAW_TEXT;
+    dt->ODT_x1 = (word) x;
+    dt->ODT_y1 = (word) y;
+    dt->ODT_len = len;
+    memcpy(dt + 1, t, len);
+    mt = (OpMoveTo *) ((byte *) (dt + 1) + len);
+    mt->OMT_opcode = GR_MOVE_TO;
+    mt->OMT_x1 = 0;
+    mt->OMT_y1 = (word) iconY;
+    MemUnlock(OptrToHandle(text));
+    MemUnlock(block);
+    return comb;
+}
+
+/*
+ * OLBaseWinSetWindowEntryMoniker (also on MSG_SPEC_UPDATE_VIS_MONIKER):
+ * the entry's moniker the window's text moniker (or the application's)
+ * with the application's tool icon in front
+ */
 @method OLBaseWinClass, MSG_OL_BASE_WIN_SET_WINDOW_ENTRY_MONIKER
 {
+    optr entry = pself->OLBWI_windowListEntry, text, icon;
+    MemHandle block;
+    ChunkHandle comb;
+
+    if (!OptrToHandle(entry))
+	return;
+    text = @call oself::MSG_GEN_FIND_MONIKER(FALSE,
+					     VMS_TEXT << VMSF_STYLE_OFFSET, 0);
+    if (!OptrToHandle(text))
+	text = @call oself::MSG_GEN_FIND_MONIKER(TRUE,
+					 VMS_TEXT << VMSF_STYLE_OFFSET, 0);
+    if (!OptrToHandle(text))
+	return;
+    icon = ToolIconMoniker(oself);
+    /* sharable, so that the UI's thread may lock it */
+    block = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    MemModifyFlags(block, HF_SHARABLE, 0);
+    comb = CombinationMoniker(block, icon, text);
+    if (comb)
+	(void) @call entry::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
+	    ConstructOptr(block, comb), VUM_DELAYED_VIA_UI_QUEUE);
+    MemFree(block);
+}
+
+@method OLBaseWinClass, MSG_SPEC_UPDATE_VIS_MONIKER
+{
+    @callsuper();
+    @call oself::MSG_OL_BASE_WIN_SET_WINDOW_ENTRY_MONIKER();
+}
+
+/* OLBaseWinUpdateWindowEntry: the entry selected in the window list
+ * when we gain the target, the selection cleared when we lose it */
+@method OLBaseWinClass, MSG_OL_BASE_WIN_UPDATE_WINDOW_ENTRY
+{
+    optr entry = pself->OLBWI_windowListEntry, list;
+    word id;
+
+    if (!OptrToHandle(entry))
+	return;
+    id = @call entry::MSG_GEN_ITEM_GET_IDENTIFIER();
+    list = @call entry::MSG_GEN_FIND_PARENT();
+    if (!OptrToHandle(list))
+	return;
+    if (selected)
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id, FALSE);
+    else if (@call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() == id)
+	@call list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+}
+
+/* OLBaseWinNotifyWindowSelected: a usable window brought to the front */
+@method OLBaseWinClass, MSG_META_NOTIFY_TASK_SELECTED
+{
+    if (!(((GenInstance *) ObjDerefGen(oself))->GI_states & GS_USABLE))
+	return;
+    @call oself::MSG_GEN_DISPLAY_SET_NOT_MINIMIZED();
+    @call oself::MSG_GEN_BRING_TO_TOP();
+}
+
+/* ---------------------------------------------------------------------
+ * OLWindowListItemClass
+ * ------------------------------------------------------------------- */
+
+/* OLWindowListItemNotifyWindowSelected: the window's geode raised in
+ * the field, then the window told */
+@method OLWindowListItemClass, MSG_META_NOTIFY_TASK_SELECTED
+{
+    optr win = pself->OLWLI_windowObj;
+    GeodeHandle g = MemOwner(OptrToHandle(win));
+
+    @call UserGetSystemObject()::MSG_GEN_SYSTEM_BRING_GEODE_TO_TOP(g,
+						g, pself->OLWLI_parentWin);
+    @send, forceQueue win::MSG_META_NOTIFY_TASK_SELECTED();
+}
+
+@method OLWindowListItemClass, MSG_OL_WINDOW_LIST_ITEM_SET_OPERATING_PARAMS
+{
+    pself->OLWLI_windowObj = windowObj;
+    pself->OLWLI_parentWin = parentWin;
+}
+
+@method OLWindowListItemClass, MSG_OL_WINDOW_LIST_ITEM_CLOSE_WINDOW
+{
+    @send, forceQueue pself->OLWLI_windowObj::MSG_GEN_DISPLAY_CLOSE();
+}
+
+/* OLWindowListItemKeyboardChar: Enter selects the window */
+@method OLWindowListItemClass, MSG_META_KBD_CHAR
+{
+    if ((flags & CF_FIRST_PRESS) && !(flags >> 8) &&
+	character == ((CS_CONTROL << 8) | VC_ENTER)) {
+	@call oself::MSG_META_NOTIFY_TASK_SELECTED();
+	return;
+    }
+    @callsuper();
 }
 
 /* OLBaseWinGetTargetAtTargetLevel: the primary's level */

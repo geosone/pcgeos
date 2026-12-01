@@ -95,6 +95,9 @@ export OLCtrlClass
 export OLWinClass
 export OLMenuedWinClass
 export OLBaseWinClass
+export OLWindowListItemClass
+export WindowListDialogClass
+export WindowListListClass
 export OLGadgetAreaClass
 export OLTitleGroupClass
 export OLPopupWinClass

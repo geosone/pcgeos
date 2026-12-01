@@ -5477,8 +5477,6 @@ visual classes of `Library/User/Vis`:
   - the parameter `message` of `MSG_GEN_ITEM_GROUP_SET_APPLY_MSG` and
     `MSG_GEN_BOOLEAN_GROUP_SET_APPLY_MSG` is `applyMsg` (a method's
     `message` is the message).
-
-  Not yet: `MSG_GEN_BRANCH_REPLACE_PARAMS` (`BRPT_OUTPUT_OPTR`).
 - **The dynamic list** (`Gen/genDynamicList.goc` after
   `genDynamicList.asm`): `GenDynamicListClass` makes its items itself
   (the item class, not dirty, not saved), as many as the specific UI
@@ -5508,8 +5506,7 @@ visual classes of `Library/User/Vis`:
   the target if it is `GA_TARGETABLE`, so a plain text field has the
   focus (and its cursor) but not the target. Port32:
   `MSG_GEN_TEXT_SET_APPLY_MSG`'s parameter is `applyMsg` in
-  `gTextC.goh` (`message` is every method's own); not yet
-  `MSG_GEN_BRANCH_REPLACE_PARAMS`.
+  `gTextC.goh` (`message` is every method's own).
   Motif's `OLTextClass` (`CGadget/copenTextBuild.goc`,
   `copenTextCommon.goc`, `CSpec/cspecText.goc`,
   `Internal/SpecUI/olTextClass.goh`) is a subclass of `VisTextClass`,
@@ -5625,8 +5622,7 @@ visual classes of `Library/User/Vis`:
   `ATTR_GEN_VIEW_INK_DESTINATION_INFO` by the field name (`IDIP_dest`).
   Not yet: the tracking of a `GVA_TRACK_SCROLLING` content
   (`GenSetupTrackingArgs`, `GenReturnTrackingArgs`), the specific part's
-  `MSG_GEN_ADD_CHILD`/`_REMOVE_CHILD` before GenClass,
-  `MSG_GEN_BRANCH_REPLACE_PARAMS`.
+  `MSG_GEN_ADD_CHILD`/`_REMOVE_CHILD` before GenClass.
 - **The value** (`Gen/genValue.goc` after `genValue.asm`):
   `GenValueClass`, a WWFixed between the minimum and the maximum less
   the range length (`HINT_VALUE_DISPLAYS_RANGE`: a scroller's visible
@@ -5689,7 +5685,6 @@ visual classes of `Library/User/Vis`:
     handles are small numbers (section 13f).
   - `MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH` does not write past a
     buffer that is one byte short (the asm did).
-  - Not yet: `MSG_GEN_BRANCH_REPLACE_PARAMS`.
   - `library.ui.boot` step 67 checks both on an object that is not
     built.
 - **`GenControlClass`** (`Gen/genControl.goc`): the base of the
@@ -5964,7 +5959,6 @@ visual classes of `Library/User/Vis`:
 - **Not yet:**
   - in `GenClass`: the icon and text combination moniker
     (`HINT_USE_ICON_TEXT_COMBINATION_MONIKER`), `VMDT_TOKEN` monikers,
-    `MSG_GEN_BRANCH_REPLACE_PARAMS` (dword optrs),
     `MSG_META_BRING_UP_HELP`, the GenView's content in
     `GenSpecShrinkBranch`, `UserSendToApplicationViaProcess`;
     `MSG_GEN_MAKE_APPLYABLE`/`_NOT_APPLYABLE` up the visual tree (goc
@@ -6037,6 +6031,16 @@ visual classes of `Library/User/Vis`:
   (`ReportLoadAppError`, the texts of `userStrings.asm`) and told to
   the field's notification destination, and a field without one goes
   down (not in the transparent launch model).
+- **Branch replace** (`Gen/genClassBuild.goc` and the classes with an
+  output): `MSG_GEN_BRANCH_REPLACE_PARAMS` goes to all generic children;
+  `GenItemGroupClass`, `GenBooleanGroupClass`, `GenValueClass`,
+  `GenViewClass` (its content), `GenTriggerClass`, `GenTextClass` and
+  `GenFileSelectorClass` replace their destination if it is the one
+  searched for (`BRPT_OUTPUT_OPTR`).
+  `MSG_GEN_BRANCH_REPLACE_OUTPUT_OPTR_CONSTANT` replaces the outputs that
+  are a constant (an optr of handle 0), as a copied .ui template has
+  them. Port32: the parameters of `MSG_GEN_BRANCH_REPLACE_PARAMS` are
+  optrs (`genC.goh`), an optr does not fit a dword.
 - **Test.** ctest `library.ui.vis`: the process geode
   `Port32/Tests/Geode/uivis.goc` has a win group window with two
   rectangles on a fake video driver. The test opens it, draws it,
@@ -6927,12 +6931,29 @@ are left out), the constants, the variables and the routines.
     repeat timer per step (the asm started a second one whose
     expiry it then ignored); the item groups' request to scroll comes
     when they are ported.
+- **The window list** (`CWin/cwinBase.goc`, `cwinFieldCommon.goc`,
+  `cwinFieldInit.goc`, `cwinFieldOther.goc`, `cwinFieldUncommon.goc`,
+  `WindowListResource` of `cspecCUAS.ui`): a field with a workspace menu
+  copies the window list dialog (`WinListDialog`, Ctrl+Alt+Esc, outside
+  any application: `WindowListDialogClass` dismisses itself when it
+  loses the target, Escape closes it, Delete closes the selected
+  window, the mouse's state is the flow object's) into its block, its
+  list's destination the field (`OLTPT_FIELD`). Each usable primary gets
+  an entry (`OLWindowListItemClass`, made by
+  `MSG_OL_FIELD_CREATE_WINDOW_LIST_ENTRY`), its moniker the window's text
+  moniker behind the application's tool icon (a gstring that draws the
+  text right of the icon), selected while the primary has the target;
+  selected or entered, it brings the primary's geode to the top and the
+  window up; `MSG_OL_FIELD_NAVIGATE_TO_NEXT_APP` selects the next entry.
+  Unbuilt or detached, the primary's entry goes. ctest
+  `library.ui.motif` step 12 checks the entry and opens and dismisses
+  the dialog.
 - **Not yet.** In `OLWinClass`: the popups, the task
   bar adjustments, the state saved on detach, menus kept beside their buttons and the
   dialog and menu checks in the spacing. In `OLMenuedWinClass` and
   `OLBaseWinClass`: the icon's private data and its window list entry
   (the task bar), the trigger bar, the help trigger and file menu a primary adds,
-  the window list entry, the express tool area (the field has none),
+  the express tool area (the field has none),
   moniker lists, a double click on the title (the pointer code of
   `cwinPtr.asm`). In the display classes:
   `MSG_GEN_DISPLAY_GROUP_SET_MONIKER`,
@@ -6960,8 +6981,7 @@ are left out), the constants, the variables and the routines.
   an application, its standard dialogs, the navigation between its
   windows, the menu bar); the application's express menu entries
   (`OLAppTaskItemClass`); the beep of an unwanted key (no sound driver
-  in C); the express menu, the tool area, the window list and the task
-  bar; the field's background picture; the
+  in C); the express menu, the tool area and the task bar; the field's background picture; the
   options of a field's own category (the specific UI reads `[ui]`);
   the document control's variables.
 - **Test.** ctest `library.ui.motif`: the process geode
