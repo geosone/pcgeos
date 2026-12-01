@@ -16,11 +16,12 @@
  * GFI_apps: a place for each application at the field's shutdown, its
  * AppInstanceReference once it has a state file; the applications are
  * restarted from it (MSG_GEN_FIELD_RESTORE_APPS, when the field gains
- * the focus or target), the first on top, the rest behind.  Not yet:
- * the system's help objects (UIApp's), the default launcher
- * (MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER,
- * which a field in the transparent launch model sends itself), the
- * activation dialog, exit to DOS, the express menu.
+ * the focus or target), the first on top, the rest behind.  The
+ * default launcher ([<category>] defaultLauncher,
+ * MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER) when the field has no
+ * application, with the error box of a launch that fails
+ * (ReportLoadAppError).  Not yet: the system's help objects (UIApp's),
+ * the activation dialog, exit to DOS, the express menu.
  */
 @include "uiInt.goh"
 @include <Objects/gSysC.goh>
@@ -33,8 +34,24 @@
 #include <system.h>
 #include <win.h>
 #include <string.h>
+#include <uDialog.h>
 
 @classdecl GenFieldClass;
+
+@extern chunk LauncherErrorTextOne;
+@extern chunk GeodeLoadNoMemError;
+@extern chunk GeodeLoadFileNotFoundError;
+@extern chunk GeodeLoadLibraryNotFoundError;
+@extern chunk GeodeLoadFileNotFoundErrorPDA;
+@extern chunk GeodeLoadLibraryNotFoundErrorPDA;
+@extern chunk GeodeLoadMiscFileError;
+@extern chunk GeodeLoadMiscFileErrorPDA;
+@extern chunk GeodeLoadDiskFullError;
+@extern chunk GeodeLoadProtocolError;
+@extern chunk GeodeLoadMultiLaunchError;
+@extern chunk GeodeLoadFieldDetachingError;
+@extern chunk GeodeLoadHeapSpaceError;
+@extern chunk GeodeLoadHeapSpaceErrorTransparent;
 
 
 #define FieldPart(o)	((GenFieldInstance *) ObjDerefGen(o))
@@ -154,6 +171,7 @@ static void SaveDefaultLauncherInfo(optr oself)
  * ------------------------------------------------------------------- */
 
 static void HandleFieldDetachLow(optr oself, word callerID, optr caller);
+static Boolean NotifyWithFlag(optr oself, Message msg, word shutdownFlag);
 
 /* 0 if an application may start, -1 if not (detaching, 255 starting) */
 @method GenFieldClass, MSG_GEN_FIELD_APP_STARTUP_NOTIFY
@@ -274,7 +292,7 @@ static void RemoveFromAppList(optr oself, optr app)
     pself = FieldPart(oself);
     if (pself->GFI_flags & GFF_LOAD_DEFAULT_LAUNCHER_WHEN_NEXT_PROCESS_EXITS) {
 	pself->GFI_flags &= ~GFF_LOAD_DEFAULT_LAUNCHER_WHEN_NEXT_PROCESS_EXITS;
-	@call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
+	@call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER(0);
     }
 }
 
@@ -345,7 +363,7 @@ static Boolean NotifyWithShutdownFlag(optr oself, Message msg)
     if (uiLaunchModel == UILM_TRANSPARENT) {
 	if (!(FieldPart(oself)->GFI_flags &
 	      GFF_LOAD_DEFAULT_LAUNCHER_WHEN_NEXT_PROCESS_EXITS))
-	    @call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
+	    @call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER(0);
 	return;
     }
     if (ObjVarFindData(oself, TEMP_GEN_FIELD_EXIT_TO_DOS_PENDING)) {
@@ -544,7 +562,7 @@ static word FindAppRef(optr field, Handle appBlock)
 	return;				/* applications are running */
     /* through the queue: it may change the focus, which may be why we
      * are here */
-    @send, forceQueue oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
+    @send, forceQueue oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER(0);
 }
 
 /* the end of the restart: the list used up (the field is dirty), the
@@ -557,7 +575,7 @@ static void RestoreDone(optr oself)
     if (pself->GFI_apps)
 	ObjMarkDirty(oself);
     if (FieldPart(oself)->GFI_flags & GFF_NEED_DEFAULT_LAUNCHER)
-	@call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
+	@call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER(0);
 }
 
 /* GenFieldRestoreNextApp: the first AppInstanceReference of the list
@@ -677,7 +695,135 @@ static void RestoreDone(optr oself)
 @method GenFieldClass, MSG_GEN_FIELD_NO_APPS_RESTORED
 {
     (void) ObjVarDeleteData(oself, TEMP_GEN_FIELD_OPEN_APP_ON_TOP);
-    @call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER();
+    @call oself::MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER(0);
+}
+
+/* GenFieldLoadDefaultLauncher: the application of [<category>]
+ * defaultLauncher started on this field, unless the field or the
+ * system is going down or a launcher is being loaded already (until it
+ * has the focus).  An error (unless ignoreError): too little heap or
+ * the launcher running already waits for the next process exit, the
+ * others are told to the user and the field's notification
+ * destination; without one the field goes down, but not in the
+ * transparent launch model. */
+@method GenFieldClass, MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    MemHandle nameBlock, alb = 0;
+    word size;
+    char *name;
+    GeodeHandle geode = 0;
+    GeodeLoadError err;
+
+    if (!(pself->GFI_flags & GFF_HAS_DEFAULT_LAUNCHER) ||
+	(uiFlags & UIF_DETACHING_SYSTEM) ||
+	(pself->GFI_flags & GFF_DETACHING))
+	return;
+    pself->GFI_flags &= ~GFF_NEED_DEFAULT_LAUNCHER;
+    if (ObjVarFindData(oself, TEMP_GEN_FIELD_LOADING_DEFAULT_LAUNCHER))
+	return;
+    *(GeodeHandle *) ObjVarAddData(oself,
+				   TEMP_GEN_FIELD_LOADING_DEFAULT_LAUNCHER,
+				   sizeof(GeodeHandle)) = 0;
+    cat[0] = 0;
+    @call oself::MSG_META_GET_INI_CATEGORY(cat);
+    /* none: the field stays empty (and the flag stays, as in the asm) */
+    if (InitFileReadStringBlock(cat, "defaultLauncher", &nameBlock, 0,
+				&size))
+	return;
+    name = MemLock(nameBlock);
+    err = PrepAppLaunchBlock(&alb, ALF_NO_ACTIVATION_DIALOG, 0, NULL, 0,
+			     oself);
+    if (err == GLE_OK)
+	geode = UserLoadApplication(ALF_NO_ACTIVATION_DIALOG, 0, alb, name,
+				    0, &err);
+    else if (alb)
+	MemFree(alb);
+    if (geode) {
+	*(GeodeHandle *) ObjVarFindData(oself,
+			       TEMP_GEN_FIELD_LOADING_DEFAULT_LAUNCHER) = geode;
+    } else {
+	if (!ignoreError) {
+	    if (err == GLE_INSUFFICIENT_HEAP_SPACE ||
+		err == GLE_NOT_MULTI_LAUNCHABLE) {
+		FieldPart(oself)->GFI_flags |=
+		    GFF_LOAD_DEFAULT_LAUNCHER_WHEN_NEXT_PROCESS_EXITS;
+	    } else {
+		ReportLoadAppError(err, name, @LauncherErrorTextOne);
+		if (!NotifyWithFlag(oself,
+				    MSG_META_FIELD_NOTIFY_START_LAUNCHER_ERROR,
+				    0) &&
+		    uiLaunchModel != UILM_TRANSPARENT) {
+		    /* queued, so that dialogs may finish */
+		    @send, forceQueue oself::MSG_GEN_LOWER_TO_BOTTOM();
+		    @send, forceQueue oself::MSG_META_DETACH(0, NullOptr);
+		}
+	    }
+	}
+	/* another try may come */
+	(void) ObjVarDeleteData(oself,
+				TEMP_GEN_FIELD_LOADING_DEFAULT_LAUNCHER);
+    }
+    MemFree(nameBlock);
+}
+
+/* ReportLoadAppError: a system modal error box from the UI's
+ * application: mainStr with the application's name and the text of
+ * the GeodeLoadError (the shorter one on a PDA, where there is one) */
+void ReportLoadAppError(GeodeLoadError e, const char *name, optr mainStr)
+{
+    optr why;
+    optr app = GeodeGetAppObject(GeodeGetCodeProcessHandle());
+    MemHandle strings = OptrToHandle(mainStr);
+    Boolean pda = UserCheckIfPDA();
+
+    switch (e) {
+    case GLE_FILE_NOT_FOUND:
+	why = pda ? @GeodeLoadFileNotFoundErrorPDA
+		  : @GeodeLoadFileNotFoundError;
+	break;
+    case GLE_LIBRARY_NOT_FOUND:
+	why = pda ? @GeodeLoadLibraryNotFoundErrorPDA
+		  : @GeodeLoadLibraryNotFoundError;
+	break;
+    case GLE_FILE_READ_ERROR:
+    case GLE_NOT_GEOS_FILE:
+    case GLE_NOT_GEOS_EXECUTABLE_FILE:
+    case GLE_ATTRIBUTE_MISMATCH:
+    case GLE_LIBRARY_LOAD_ERROR:
+    case GLE_DRIVER_INIT_ERROR:
+    case GLE_LIBRARY_INIT_ERROR:
+	why = pda ? @GeodeLoadMiscFileErrorPDA : @GeodeLoadMiscFileError;
+	break;
+    case GLE_MEMORY_ALLOCATION_ERROR:
+	why = @GeodeLoadNoMemError;
+	break;
+    case GLE_NOT_MULTI_LAUNCHABLE:
+	why = @GeodeLoadMultiLaunchError;
+	break;
+    case GLE_DISK_TOO_FULL:
+	why = @GeodeLoadDiskFullError;
+	break;
+    case GLE_FIELD_DETACHING:
+	why = @GeodeLoadFieldDetachingError;
+	break;
+    case GLE_INSUFFICIENT_HEAP_SPACE:
+	why = uiLaunchModel == UILM_TRANSPARENT
+	    ? @GeodeLoadHeapSpaceErrorTransparent : @GeodeLoadHeapSpaceError;
+	break;
+    default:		/* the protocol errors */
+	why = @GeodeLoadProtocolError;
+	break;
+    }
+    if (!OptrToHandle(app))
+	return;
+    MemLock(strings);
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(0, NullOptr, NULL,
+		NULL, LMemDeref(why), (char *) name, LMemDeref(mainStr),
+		CDBF_SYSTEM_MODAL |
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(strings);
 }
 
 @method GenFieldClass, MSG_META_DETACH_COMPLETE

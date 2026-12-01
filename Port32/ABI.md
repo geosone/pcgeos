@@ -5984,8 +5984,7 @@ visual classes of `Library/User/Vis`:
     detach, UI threads, the activation dialog, the save options query on quit, the floating
     keyboard, the removable disk list; the busy and input messages of
     `genAppMisc.asm`;
-  - in `GenFieldClass`: the system's help objects, the default launcher
-    (`MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER`), the activation dialog,
+  - in `GenFieldClass`: the system's help objects, the activation dialog,
     exit to DOS, the express menu; the hard icon bars of `GenScreen`;
   - `MSG_VIS_CALL_ROUTINE`, `MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`;
   - `UserGetDefaultMonikerFont`: Berkeley 10 for now;
@@ -6025,6 +6024,19 @@ visual classes of `Library/User/Vis`:
   each launch acks with `MSG_GEN_FIELD_RESTORE_APP_ACK`, and when none
   came up `MSG_GEN_FIELD_NO_APPS_RESTORED`; an empty list loads the
   default launcher when no application runs.
+- **Default launcher** (`Gen/genField.goc`, as `genField.asm`):
+  `MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER` starts the application of
+  `[<category>] defaultLauncher` on the field (when it has
+  `GFF_HAS_DEFAULT_LAUNCHER`, is not detaching and no launcher is being
+  loaded, `TEMP_GEN_FIELD_LOADING_DEFAULT_LAUNCHER`, until the launcher
+  has the focus). In Port32 the message takes the asm's `cx`, whether
+  to ignore an error. Too little heap or a launcher that runs already
+  waits for the next process exit
+  (`GFF_LOAD_DEFAULT_LAUNCHER_WHEN_NEXT_PROCESS_EXITS`); another error
+  is shown in a system modal box of the UI's application
+  (`ReportLoadAppError`, the texts of `userStrings.asm`) and told to
+  the field's notification destination, and a field without one goes
+  down (not in the transparent launch model).
 - **Test.** ctest `library.ui.vis`: the process geode
   `Port32/Tests/Geode/uivis.goc` has a win group window with two
   rectangles on a fake video driver. The test opens it, draws it,
@@ -6116,7 +6128,9 @@ visual classes of `Library/User/Vis`:
   file. Launched once more and detached after the default field made a
   place for it in its restart list, its reference is in `GFI_apps`;
   `MSG_GEN_FIELD_RESTORE_APPS` brings it back from the state file and
-  empties the list. Launched again (not on top), it goes down with the UI's detach (a detach, no quit),
+  empties the list. With `[uiFeatures] defaultLauncher` the field
+  starts uiapp as its default launcher (an application that is not
+  there first, its error ignored). Launched again (not on top), it goes down with the UI's detach (a detach, no quit),
   the system, the fields and the UI's own application with it; the UI's
   process ends and acks uahost, the library stays.
 - **Build.** goc runs again when a `.goh` or `.h` beside a `.goc`, or in

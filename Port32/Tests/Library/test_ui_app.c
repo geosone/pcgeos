@@ -348,18 +348,28 @@ int main(int argc, char **argv)
     CHECK(!Find("uiapp   ") && st->UAH_exited == 7);
     CHECK(!StateFileExists());
 
+    /* 18, 19: the field's default launcher, uiapp (its events are not
+     * counted: uahost did not launch it); quit */
+    step(18);
+    WAIT_FOR(Find("uiapp   ") && ts->TSS_appOpenCompletes == 9 &&
+	     ts->TSS_appNotBusy == 9);
+    CHECK(Find("uiapp   ") && ts->TSS_appOpenCompletes == 9);
+    step(19);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 8);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 8);
+
     /* 4, 5: again, not on top; the UI detached */
     step(4);
-    WAIT_FOR(ts->TSS_appOpenCompletes == 9 && ts->TSS_appNotBusy == 9 &&
+    WAIT_FOR(ts->TSS_appOpenCompletes == 10 && ts->TSS_appNotBusy == 10 &&
 	     st->UAH_events[UAE_OPEN_APP] == 5);
     printf("to top: %u\n", ts->TSS_appToTop);
-    CHECK(ts->TSS_appToTop == 8);
+    CHECK(ts->TSS_appToTop == 9);
     CHECK(st->UAH_events[UAE_OPEN_APP] == 5);
     step(5);
     WAIT_FOR(st->UAH_acks == 3 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
 			       GA_PROCESS));
     CHECK(st->UAH_acks == 3);
-    CHECK(!Find("uiapp   ") && st->UAH_exited == 8);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 9);
     CHECK(!(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) & GA_PROCESS));
     Events();
     /* uiapp detached, not quit */
@@ -368,8 +378,8 @@ int main(int argc, char **argv)
 	  st->UAH_events[UAE_FINAL_DETACH] == 5);
     /* its state file of this detach */
     CHECK(StateFileExists());
-    /* the UI's application and the eight uiapps shut down */
-    CHECK(ts->TSS_appShutdowns == 9);
+    /* the UI's application and the nine uiapps shut down */
+    CHECK(ts->TSS_appShutdowns == 10);
     CHECK(ts->TSS_fieldDetaches == 2);
 
     /* 6: the library stays */
