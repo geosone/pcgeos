@@ -3,7 +3,9 @@
  * dynamic list of the spell box's suggestions.  It gets the ICBuff of
  * its spell controller, has the alternates of the unknown word made
  * (ST_CORRECT) and puts the one the user picks into the "Change To:"
- * field.  (The GPC_SPELL variant of the asm, as local.mk builds it.)
+ * field.  (The GPC_SPELL variant of the asm, as local.mk builds it:
+ * the spell controller has the first alternate of each unknown word put
+ * into the field at once, MSG_SUGGEST_LIST_FIRST_ALTERNATE.)
  */
 @include "spellInt.goh"
 @include "spellUI.goh"
@@ -38,14 +40,45 @@ static WordFlags ControlFeatures(optr control)
     return r.GCSR_features;
 }
 
+/* ApplySpellReplacement: the replacement field the text (a user
+ * modification: the controller enables its replace triggers), all of
+ * it selected, the focus */
+static void ApplySpellReplacement(optr list, const char *alt)
+{
+    optr replace = InBlock(list, @SpellReplaceText);
+    VisTextReplaceParameters p;
+
+    memset(&p, 0, sizeof(p));
+    p.VTRP_range.VTR_start = 0;
+    p.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
+    p.VTRP_insCount = (dword) INSERT_COMPUTE_TEXT_LENGTH << 16;
+    p.VTRP_textReference.TR_type = TRT_POINTER;
+    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = (char *) alt;
+    p.VTRP_flags = VTRF_USER_MODIFICATION;
+    (void) @call replace::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+    @call replace::MSG_VIS_TEXT_SELECT_ALL();
+    @call replace::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* GenerateSpellAlternates: the alternates of the ICBuff made (its
+ * correction task; as long as alternates are found), their number */
+static word GenerateSpellAlternates(MemHandle icBuff)
+{
+    HandleP(icBuff);
+    ICSetTask(icBuff, ST_CORRECT);
+    while (ICSpl(icBuff, "") == IC_RET_FOUND)
+	;
+    HandleV(icBuff);
+    return ICGetNumAlts(icBuff);
+}
+
 /* SuggestListSelectEntry: the suggestion picked, as the replacement */
 @method SuggestListClass, MSG_SUGGEST_LIST_SELECT_ENTRY
 {
     char source[SPELL_MAX_WORD_LENGTH], alt[SPELL_MAX_WORD_LENGTH];
     MemHandle icBuff = pself->SLI_icBuff;
-    optr unknown, replace;
+    optr unknown;
     word sel;
-    VisTextReplaceParameters p;
 
     (void) selection; (void) numSelections; (void) stateFlags;
     if (!(ControlFeatures(ObjBlockGetOutput(OptrToHandle(oself))) &
@@ -61,19 +94,7 @@ static WordFlags ControlFeatures(optr control)
     ICGetAlternate(icBuff, sel, source, alt);
     if (!alt[0])
 	return;
-    /* (a user modification: the controller enables its replace
-     * triggers) */
-    replace = InBlock(oself, @SpellReplaceText);
-    memset(&p, 0, sizeof(p));
-    p.VTRP_range.VTR_start = 0;
-    p.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
-    p.VTRP_insCount = (dword) INSERT_COMPUTE_TEXT_LENGTH << 16;
-    p.VTRP_textReference.TR_type = TRT_POINTER;
-    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = alt;
-    p.VTRP_flags = VTRF_USER_MODIFICATION;
-    (void) @call replace::MSG_VIS_TEXT_REPLACE_TEXT(&p);
-    @call replace::MSG_VIS_TEXT_SELECT_ALL();
-    @call replace::MSG_META_GRAB_FOCUS_EXCL();
+    ApplySpellReplacement(oself, alt);
 }
 
 /* SuggestListGetSuggestion: the moniker of an item, an alternate or
@@ -111,17 +132,46 @@ static WordFlags ControlFeatures(optr control)
 				(VisMonikerSource) (uintptr_t) alt);
 }
 
-/* SuggestListReset: no items, no ICBuff; the suggestions made again
- * (GPC_SPELL: at once, the first selected and taken) */
+/* SuggestListReset: no items, no ICBuff (the controller has the
+ * suggestions made, MSG_SUGGEST_LIST_FIRST_ALTERNATE) */
 @method SuggestListClass, MSG_SUGGEST_LIST_RESET
 {
     pself->GIGI_destination = oself;
     pself->SLI_icBuff = 0;
     @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
-    @send, forceQueue oself::MSG_SUGGEST_LIST_GENERATE_SUGGESTIONS();
-    @send, forceQueue oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0,
-								     FALSE);
-    @send, forceQueue oself::MSG_SUGGEST_LIST_SELECT_ENTRY(0, 1, 0);
+}
+
+/*
+ * SuggestListFirstAlternate: the controller's ICBuff kept for the
+ * items; its alternates made, the first (with the unknown word's
+ * punctuation) in the replacement field (not modified before, so that
+ * this edit enables Replace); the list made (none: the one "No
+ * Suggestions Found") with its first item selected.  The number of
+ * alternates (none: the controller puts the typed word in the field).
+ */
+@method SuggestListClass, MSG_SUGGEST_LIST_FIRST_ALTERNATE
+{
+    char alt[SPELL_MAX_WORD_LENGTH], source[SPELL_MAX_WORD_LENGTH];
+    word n, i;
+
+    pself->SLI_icBuff = icBuff;
+    n = GenerateSpellAlternates(icBuff);
+    if (n) {
+	for (i = 0; unknown[i] && i < SPELL_MAX_WORD_LENGTH - 1; i++)
+	    source[i] = unknown[i];
+	source[i] = 0;
+	alt[0] = 0;
+	ICGetAlternate(icBuff, 0, source, alt);
+	if (alt[0]) {
+	    optr t = InBlock(oself, @SpellReplaceText);
+
+	    @call t::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+	    ApplySpellReplacement(oself, alt);
+	}
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n ? n : 1);
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    return n;
 }
 
 /* SuggestListGenerateSuggestions: the alternates of the unknown word,
@@ -145,13 +195,7 @@ static WordFlags ControlFeatures(optr control)
 	    @call app::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
 	return;
     }
-    HandleP(icBuff);
-    ICSetTask(icBuff, ST_CORRECT);
-    /* (as long as alternates are found) */
-    while (ICSpl(icBuff, "") == IC_RET_FOUND)
-	;
-    HandleV(icBuff);
-    n = ICGetNumAlts(icBuff);
+    n = GenerateSpellAlternates(icBuff);
     f = ControlFeatures(control);
     if (!n && (f & SF_SIMPLE_MODAL_BOX)) {
 	SpellPutupBox(@SpellExplicitNoSuggestionsString,
