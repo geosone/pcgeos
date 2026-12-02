@@ -8745,7 +8745,8 @@ whose classes are in C so far (`AppTCMonikerResource`, `ControlStrings`,
 `GenEditControlUI`, `GenEditControlToolboxUI`, `GenPageControlUI`,
 `GenPageControlToolboxUI`, `GenDisplayControlUI`,
 `GenDisplayControlToolboxUI`, `GenViewControlUI`,
-`GenViewControlToolboxUI`, `GenToolControlNormalUI`); the tool icons come of
+`GenViewControlToolboxUI`, `GenToolControlNormalUI`,
+`ExpressMenuControlUI`, `AppSCMonikerResource`); the tool icons come of
 the PCX files (`Art/`).
 
 - `GenEditControlClass` (`uiEdit.goc` beside `uiEdit.asm`): undo, cut,
@@ -8801,7 +8802,58 @@ the PCX files (`Art/`).
   `TempGenToolControlInstance` has `TGTCI_curToolGroup` and
   `TGTCI_toolGroupVisible` as the asm; `GTC_DEFAULT_FEATURES` and
   `GTC_DEFAULT_TOOLBOX_FEATURES` were missing in C.
-- Not yet: the express menu (`uiExpress`).
+- `ExpressMenuControlClass` (`uiExpress.goc` beside `uiExpress.asm`)
+  and its internal classes (`uiEMCInteraction.goh` beside
+  `uiEMCInteraction.def`): the lists of documents, desk accessories,
+  main and other applications are built with `FileEnum` from their
+  directories (sorted, at most 100 entries, 25 directories, "(none)" for
+  an empty list) and built again on a file change in them; the control
+  and utilities panels and the running applications get the items that
+  others ask for (`MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM`, the answer to
+  the given destination). The control and utilities items are ordered
+  by priority. The ini keys of `[expressMenuControl]` work as in the asm
+  (floating keyboard, no or forced submenus, the Run submenu, the other
+  applications as a submenu, maxNumDirs, small icons). ISUI's Start menu
+  has icons and a Settings menu. Motif puts Preferences in the control
+  panel, and Motif Redux (Motif with ISDesk or the task bar) adds "Go to
+  GeoManager". An item starts its application, document or the default
+  launcher through IACP on an `EMCThreadClass` thread. That thread
+  belongs to the UI's process, or to the caller's when the UI has none.
+  Detaching waits for the acknowledgements of everyone on
+  `GCNSLT_EXPRESS_MENU_CHANGE`.
+  - Port32 differences:
+    - The asm freed the child block a second time at
+      `MSG_META_DETACH_COMPLETE`. GenControl's detach has already freed
+      it, so the port frees it once.
+    - The asm's check for a local copy of the list's standard path being
+      created was marked as not working (it compared from the start of
+      the path). The port compares the path's last component.
+    - The asm tried to move the documents list before the control panel
+      by looking for it among the controller's children, where it is
+      not, so the list stayed where it was. The port leaves it there
+      too.
+  - `eMenuC.goh`: `MSG_EMC_LAUNCH_APPLICATION`, `_OPEN_DOCUMENT` and
+    `_SELECT_GEOS_TASKS_LIST_ITEM` take the parameters of the triggers
+    and the list that send them.
+  - Also new for the express menu:
+    - the kernel's `FileStdPathCheckIfSubDir`;
+    - the UI's `GenInstantiateIgnoreDirty`, `LockDAPathname` and
+      `UnlockDAPathname`;
+    - the field's exit to DOS (`MSG_GEN_FIELD_EXIT_TO_DOS`: no keyboard,
+      no exit; the question unless `[ui] confirmShutdown = false`, with
+      `[ui] productName`; then `SysShutdown`, or a wait for the
+      applications of a `quitOnClose` field). Its answer,
+      `MSG_GEN_FIELD_EXIT_TO_DOS_CONFIRMATION_RESPONSE`, takes the
+      `InteractionCommand`.
+  - Not yet: the field making its express menu (`cwinFieldInit`), and
+    the applications' items in the running applications list
+    (`copenAppCommon`).
+  - `eMenuC.goh` (Port32) makes the class enabled by default, as
+    `eMenuC.uih` does. GenControl's default is not enabled, and the
+    express menu gets no notifications that would enable it.
+  - uic -g writes a word of two characters (`word 'PM'`) as
+    `('P' | 'M' << 8)`. Esp stores such a word in string order, while
+    C's `'PM'` puts the first character in the high byte.
 
 Tested: ctest `library.ui.boot` (steps 398 to 401): the controller's
 dialog with a text object as output; its triggers enabled by the
@@ -8819,6 +8871,22 @@ state (the selection, zoom in off at the maximum), back to 100%. Steps 414
 to 418: the tool manager with UBCtl's tool group: selected, highlighted
 while its list shows, its tool hidden and shown, moved to a second
 toolbox, the layout saved and loaded, back, no highlight once closed.
+Steps 419 to 422: the express menu in the primary's menu bar, up. (It
+opens at the top of the screen, not under its button: still to be
+compared with the field's express menu once the field makes one.)
+- The applications are in the Run submenu, already built ("(none)":
+  the test's WORLD is empty), and
+  Preferences is in the control panel.
+- Two control panel items come in the order of their priority, and a
+  running application's item has its chunk as identifier.
+- A file created in the applications' directory builds the list again.
+- An item is destroyed, the task item is told it is selected, and no
+  item is made for another field.
+- The test takes the express menu off the system's GCN lists itself.
+  Its detach would do that, but the test ends without one, and a later
+  file change would reach a freed block.
+
+ctest `kernel.stdpath`: `FileStdPathCheckIfSubDir`.
 
 ## 14. Open
 

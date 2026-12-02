@@ -96,6 +96,18 @@ StandardPath FileStdPathParent(StandardPath sp)
     return IsStdPath(sp) ? stdPaths[sp / 2].parent : SP_NOT_STANDARD_PATH;
 }
 
+/* FileStdPathCheckIfSubDir: from sub upward looking for parent (0: found,
+ * a strict subdirectory; non-zero: not, or no standard path) */
+word _pascal FileStdPathCheckIfSubDir(StandardPath parent, StandardPath sub)
+{
+    if (parent == SP_NOT_STANDARD_PATH || sub == SP_NOT_STANDARD_PATH)
+	return (word) -1;
+    while ((sub = FileStdPathParent(sub)) != SP_NOT_STANDARD_PATH)
+	if (sub == parent)
+	    return 0;
+    return (word) -1;
+}
+
 /* the drive of the top directory, and its disk */
 void FileSetTopHostPath(const char *hostPath)
 {

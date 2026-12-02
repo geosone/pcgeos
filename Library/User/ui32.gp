@@ -253,6 +253,10 @@ export GenPageControlClass
 export GenDisplayControlClass
 export GenViewControlClass
 export GenToolControlClass
+export ExpressMenuControlClass
+export EMCInteractionClass
+export EMCPanelInteractionClass
+export EMCTriggerClass
 export GenToolGroupClass
 export GenDocumentClass
 export GenDocumentControlClass
@@ -290,6 +294,7 @@ resource SystemFieldUI object
 resource Strings lmem read-only shared
 resource ControlStrings lmem read-only shared
 resource AppTCMonikerResource lmem shared read-only
+resource AppSCMonikerResource lmem
 resource GenEditControlUI object read-only shared
 resource GenEditControlToolboxUI object read-only shared
 resource GenPageControlUI object read-only shared
@@ -299,3 +304,4 @@ resource GenDisplayControlToolboxUI object read-only shared
 resource GenViewControlUI object read-only shared
 resource GenViewControlToolboxUI object read-only shared
 resource GenToolControlNormalUI object read-only shared
+resource ExpressMenuControlUI object read-only shared

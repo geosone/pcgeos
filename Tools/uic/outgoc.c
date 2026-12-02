@@ -1206,6 +1206,17 @@ EspData(const char *in, int *count, int bytes)
 			       strncmp(op + olen - 5, "Class", 5) == 0) {
 			StrAdd(&s, "(ClassStruct *) &", -1);
 			StrAdd(&s, op, olen);
+		    } else if (!bytes && olen == 4 && op[0] == '\'' &&
+			       op[3] == '\'' && op[1] != '\\' &&
+			       op[1] != '\'' && op[2] != '\'') {
+			/* a word of two characters: Esp stores them as a
+			 * string, the first in the low byte (C's 'XY' has
+			 * it in the high one) */
+			StrAdd(&s, "('", 2);
+			StrAdd(&s, op + 1, 1);
+			StrAdd(&s, "' | '", 5);
+			StrAdd(&s, op + 2, 1);
+			StrAdd(&s, "' << 8)", 7);
 		    } else {
 			EspExprTo(&s, op, olen);
 		    }

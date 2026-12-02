@@ -28,3 +28,4 @@ resource UBCtlToolUI object
 export ubState
 export UBStep
 export UBPagedClass
+export UBTaskItemClass

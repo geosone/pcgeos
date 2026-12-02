@@ -1,0 +1,2150 @@
+/*
+ * uiExpress.goc -- after uiExpress.asm: ExpressMenuControlClass, the
+ * express menu (the "Start" menu of the field), and its internal
+ * classes (uiEMCInteraction.goh).
+ *
+ * Its features: the documents (SP_DOCUMENT and its subdirectories), the
+ * running GEOS applications (items the applications make with
+ * MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM), the desk accessories, the
+ * applications of SP_APPLICATION and its subdirectories, the control
+ * and utilities panels (items as the running ones, in the order of their
+ * priority), DOS tasks, exit to DOS.  The lists are built from the
+ * directories (FileEnum) when they first come up, and again when a file
+ * in them changes (GCNSLT_FILE_SYSTEM).  An item starts its application
+ * or document through IACP on a thread of its own (EMCThreadClass).
+ * [expressMenuControl] in the ini file: floatingKeyboard, noSubMenus,
+ * forceSubMenus, runSubMenu, otherAppSubMenu, runningAppSubMenu,
+ * maxNumDirs, forceSmallIcons.  Under ISUI the Start menu has icons and
+ * a Settings menu; Motif gets Preferences in its control panel, Motif
+ * Redux (with ISDesk or the task bar) "Go to GeoManager".
+ *
+ * The express menu tells GCNSLT_EXPRESS_MENU_CHANGE when it comes and
+ * goes, and is on GCNSLT_EXPRESS_MENU_OBJECTS while it exists; its
+ * detach waits until everyone on the first list has acknowledged.
+ *
+ * Port32: the asm freed the child block at MSG_META_DETACH_COMPLETE a
+ * second time; GenControl's detach (DestroyGeneratedUI) has already
+ * freed it.  No specific UI takes over exit to DOS; the field's does it
+ * (genField.goc).  The objects are those of uiExpress.ui (uic -g,
+ * ../CMakeLists.txt).
+ */
+@include "uiInt.goh"
+@include <Objects/eMenuC.goh>
+@include <Objects/gFieldC.goh>
+@include <Objects/gAppC.goh>
+@include <Objects/gItemC.goh>
+@include <alb.goh>
+@include <iacp.goh>
+@include "uiEMCInteraction.goh"
+@include "uiManager.goh"
+@include <Internal/flowC.goh>
+#include <initfile.h>
+#include <fileEnum.h>
+#include <file.h>
+#include <token.h>
+#include <chunkarr.h>
+#include <localize.h>
+#include <system.h>
+#include <Internal/im.h>
+#include <string.h>
+
+@classdecl ExpressMenuControlClass;
+@classdecl EMCInteractionClass;
+@classdecl EMCPanelInteractionClass;
+@classdecl EMCTriggerClass;
+@classdecl EMCThreadClass;
+
+@extern chunk GEOSExecErrorTextOne;
+
+#define MAX_NUM_APPS		100
+#define MAX_NUM_APP_DIRS	25
+#define EMC_THREAD_STACK	2048
+
+static const char emcCategory[] = "expressMenuControl";
+static const char ndDirName[] = "@Directory Information";
+
+/* (chunks of the UI's own resources: filled at run time) */
+static GenControlChildInfo emcChildList[9];
+static GenControlFeaturesInfo emcFeaturesList[9];
+
+static void InitTables(void)
+{
+    static Boolean done;
+    /* the children in the order of the asm's table, the features in
+     * that of the record (the lowest bit first) */
+    static const WordFlags masks[9] = {
+	EMCF_DOCUMENTS_LIST, EMCF_GEOS_TASKS_LIST, EMCF_DESK_ACCESSORY_LIST,
+	EMCF_MAIN_APPS_LIST, EMCF_OTHER_APPS_LIST, EMCF_CONTROL_PANEL,
+	EMCF_DOS_TASKS_LIST, EMCF_UTILITIES_PANEL, EMCF_EXIT_TO_DOS
+    };
+    ChunkHandle objs[9];
+    optr names[9];
+    int i;
+
+    if (done)
+	return;
+    done = TRUE;
+    objs[0] = OptrToChunk(@DocumentsMenu);
+    objs[1] = OptrToChunk(@GEOSTasksSubMenu);
+    objs[2] = OptrToChunk(@DeskAccessoryList);
+    objs[3] = OptrToChunk(@MainAppsList);
+    objs[4] = OptrToChunk(@OtherAppsList);
+    objs[5] = OptrToChunk(@ControlPanel);
+    objs[6] = OptrToChunk(@DOSTasksList);
+    objs[7] = OptrToChunk(@UtilitiesPanel);
+    objs[8] = OptrToChunk(@ExitToDOS);
+    names[0] = @DocumentsListName;
+    names[1] = @GEOSTasksListName;
+    names[2] = @DeskAccessoryListName;
+    names[3] = @MainAppsListName;
+    names[4] = @OtherAppsListName;
+    names[5] = @ControlPanelName;
+    names[6] = @DOSTasksListName;
+    names[7] = @UtilitiesPanelName;
+    names[8] = @ExitToDOSName;
+    for (i = 0; i < 9; i++) {
+	emcChildList[i].GCCI_object = objs[i];
+	emcChildList[i].GCCI_featureMask = masks[i];
+	emcChildList[i].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+	emcFeaturesList[8 - i].GCFI_object = objs[i];
+	emcFeaturesList[8 - i].GCFI_name = names[i];
+	emcFeaturesList[8 - i].GCFI_flags = 0;
+    }
+}
+
+@method ExpressMenuControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    /* (never the children destroyed: applications keep their items) */
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST |
+		       GCBF_DO_NOT_DESTROY_CHILDREN_WHEN_CLOSED;
+    info->GCBI_initFileKey = emcCategory;
+    info->GCBI_controllerName = @EMCName;
+    info->GCBI_dupBlock = OptrToHandle(@DocumentsMenu);
+    info->GCBI_childList = emcChildList;
+    info->GCBI_childCount = ARRAY_LEN(emcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = emcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(emcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = EMC_DEFAULT_FEATURES;
+}
+
+/* ---------------------------------------------------------------------
+ * Small helpers
+ * ------------------------------------------------------------------- */
+
+/* EMGetFeaturesAndChildBlock */
+static WordFlags Features(optr oself, MemHandle *block)
+{
+    TempGenControlInstance *t = ObjVarDerefData(oself,
+						TEMP_GEN_CONTROL_INSTANCE);
+
+    *block = t->TGCI_childBlock;
+    return t->TGCI_features;
+}
+
+/* EMGetFeaturesAndEnsureChildBlock: the UI generated if it is not */
+static WordFlags EnsureFeatures(optr oself, MemHandle *block)
+{
+    WordFlags f = Features(oself, block);
+
+    if (*block)
+	return f;
+    @call oself::MSG_GEN_CONTROL_GENERATE_UI();
+    return Features(oself, block);
+}
+
+static optr Child(MemHandle block, optr templ)
+{
+    return ConstructOptr(block, OptrToChunk(templ));
+}
+
+/* checkIniKeyBoolean: TRUE if [expressMenuControl] has the key, its
+ * value in *value */
+static Boolean IniBoolean(const char *key, Boolean *value)
+{
+    *value = FALSE;
+    return !InitFileReadBoolean(emcCategory, key, value);
+}
+
+static Boolean IniTrue(const char *key)
+{
+    Boolean v;
+
+    return IniBoolean(key, &v) && v;
+}
+
+static void SetUsable(optr o, VisUpdateMode mode)
+{
+    @call o::MSG_GEN_SET_USABLE(mode);
+}
+
+static void SetNotUsable(optr o, VisUpdateMode mode)
+{
+    @call o::MSG_GEN_SET_NOT_USABLE(mode);
+}
+
+static void AddHintNoData(optr o, word hint)
+{
+    @call o::MSG_META_ADD_VAR_DATA(hint, 0, NULL);
+}
+
+/* GeodeFind of a library by its permanent name; the answer kept
+ * (the asm's runningISUI, runningMotif: 0x80 until asked) */
+static Boolean Running(const char *name, sbyte *cache)
+{
+    if (*cache < 0)
+	*cache = GeodeFind(name, GEODE_NAME_SIZE, GA_LIBRARY,
+			   GA_PROCESS | GA_DRIVER | GA_APPLICATION) != 0;
+    return *cache != 0;
+}
+
+static sbyte runningISUI = -1, runningMotif = -1, forceSmallIcons = -1;
+
+static Boolean CheckIfRunningISUI(void)
+{
+    return Running("isui    ", &runningISUI);
+}
+
+static Boolean CheckIfRunningMotif(void)
+{
+    return Running("motif   ", &runningMotif);
+}
+
+/* CheckIfRunningISDesk: [uiFeatures] defaultLauncher is ISDesk */
+static Boolean CheckIfRunningISDesk(void)
+{
+    char buf[FILE_LONGNAME_BUFFER_SIZE];
+    word size;
+#if ERROR_CHECK
+    static const char isdesk[] = "EC ISDesk";
+#else
+    static const char isdesk[] = "ISDesk";
+#endif
+
+    if (InitFileReadStringBuffer("uiFeatures", "defaultLauncher", buf,
+				 sizeof(buf), &size))
+	return FALSE;
+    return LocalCmpStrings(isdesk, buf, 0) == 0;
+}
+
+/* CheckIfRunningTaskBar: [motif options] taskBarEnabled */
+static Boolean CheckIfRunningTaskBar(void)
+{
+    Boolean on = FALSE;
+
+    return !InitFileReadBoolean("motif options", "taskBarEnabled", &on) &&
+	on;
+}
+
+/* CheckIfRunningMotifRedux: Motif with ISDesk or the task bar */
+static Boolean CheckIfRunningMotifRedux(void)
+{
+    return CheckIfRunningMotif() &&
+	(CheckIfRunningISDesk() || CheckIfRunningTaskBar());
+}
+
+static Boolean CheckIfForceSmallIcons(void)
+{
+    if (forceSmallIcons < 0)
+	forceSmallIcons = IniTrue("forceSmallIcons") ? 1 : 0;
+    return forceSmallIcons != 0;
+}
+
+/* ---------------------------------------------------------------------
+ * The Start menu's icons (ISUI)
+ * ------------------------------------------------------------------- */
+
+typedef enum {
+    SMMT_APPLICATIONS_MONIKER,
+    SMMT_DOCUMENTS_MONIKER,
+    SMMT_SETTINGS_MONIKER,
+    SMMT_FIND_MONIKER,
+    SMMT_HELP_MONIKER,
+    SMMT_EXIT_MONIKER,
+    SMMT_APPLICATIONS_TOOL_MONIKER,
+    SMMT_DOCUMENTS_TOOL_MONIKER,
+    SMMT_PREFERENCES_TOOL_MONIKER,
+    SMMT_DEFAULT_TOOL_MONIKER,
+    SMMT_DIALUP_TOOL_MONIKER
+} StartMenuMonikerType;
+
+/* StartMenuGetIconMoniker: the color moniker, the tool one on a tiny
+ * screen or with forceSmallIcons */
+static optr StartMenuGetIconMoniker(StartMenuMonikerType t)
+{
+    optr color, tool;
+    word dt = UserGetDisplayType();
+
+    switch (t) {
+    case SMMT_APPLICATIONS_MONIKER:
+	color = @ApplicationsSCMoniker; tool = @ApplicationsTCMoniker; break;
+    case SMMT_DOCUMENTS_MONIKER:
+	color = @DocumentsSCMoniker; tool = @DocumentsTCMoniker; break;
+    case SMMT_SETTINGS_MONIKER:
+	color = @SettingsSCMoniker; tool = @SettingsTCMoniker; break;
+    case SMMT_FIND_MONIKER:
+	color = @FindSCMoniker; tool = @FindTCMoniker; break;
+    case SMMT_HELP_MONIKER:
+	color = @HelpSCMoniker; tool = @HelpTCMoniker; break;
+    case SMMT_EXIT_MONIKER:
+	color = @ExitSCMoniker; tool = @ExitTCMoniker; break;
+    case SMMT_APPLICATIONS_TOOL_MONIKER:
+	color = tool = @ApplicationsTCMoniker; break;
+    case SMMT_DOCUMENTS_TOOL_MONIKER:
+	color = tool = @DocumentsTCMoniker; break;
+    case SMMT_PREFERENCES_TOOL_MONIKER:
+	color = tool = @PreferencesTCMoniker; break;
+    case SMMT_DIALUP_TOOL_MONIKER:
+	color = tool = @DialUpTCMoniker; break;
+    default:
+	color = tool = @DefaultExpressMenuTCMoniker; break;
+    }
+    if (!(((dt >> 8) & DT_DISP_SIZE)) || CheckIfForceSmallIcons())
+	return tool;
+    return color;
+}
+
+/* CreateCombinationMonikerOptr: icon and text moniker in one, a new
+ * chunk in the block */
+static ChunkHandle CombineOptr(optr icon, optr text, MemHandle dest)
+{
+    return OptrToChunk(UserCreateIconTextMoniker(text, icon, dest, 8,
+						 CITMF_CREATE_CHUNK));
+}
+
+/* CreateCombinationMoniker: the same with the text a string */
+static ChunkHandle CombineText(optr icon, const char *text, MemHandle dest)
+{
+    return OptrToChunk(UserCreateIconTextMoniker((optr) (uintptr_t) text,
+						 icon, dest, 8,
+						 CITMF_TEXT_IS_FPTR |
+						 CITMF_CREATE_CHUNK));
+}
+
+/* ---------------------------------------------------------------------
+ * The list entries (FileEnum's: name, FileID, GeodeToken)
+ * ------------------------------------------------------------------- */
+
+#define ENT_ID		sizeof(FileLongName)
+#define ENT_TOKEN	(sizeof(FileLongName) + sizeof(FileID))
+#define ENT_SIZE	(sizeof(FileLongName) + sizeof(FileID) + \
+			 sizeof(GeodeToken))
+
+static const FileExtAttrDesc entryReturnAttrs[] = {
+    { FEA_NAME, (void *) 0, sizeof(FileLongName), NULL },
+    { FEA_FILE_ID, (void *) ENT_ID, sizeof(FileID), NULL },
+    { FEA_TOKEN, (void *) ENT_TOKEN, sizeof(GeodeToken), NULL },
+    { FEA_END_OF_LIST, NULL, 0, NULL }
+};
+
+/* an entry without a token: "(none)" (the empty list's) */
+static Boolean NoToken(const byte *e)
+{
+    static const byte ff[sizeof(GeodeToken)] = {
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+    };
+
+    return memcmp(e + ENT_TOKEN, ff, sizeof(GeodeToken)) == 0;
+}
+
+/* a DOS file: no token at all */
+static Boolean ZeroToken(const byte *e)
+{
+    static const byte z[4] = { 0, 0, 0, 0 };
+
+    return memcmp(e + ENT_TOKEN, z, 4) == 0;
+}
+
+/* CompareFileLongName */
+static word _pascal CompareEntries(void *a, void *b, word unused)
+{
+    (void) unused;
+    return (word) LocalCmpStrings((const char *) a, (const char *) b, 0);
+}
+
+/* SortAppOrDirMenu */
+static void SortEntries(byte *buf, word count)
+{
+    QuickSortParameters q;
+
+    memset(&q, 0, sizeof(q));
+    q.QSP_compareCallback = CompareEntries;
+    /* (zero limits: the defaults) */
+    ArrayQuickSort(buf, count, ENT_SIZE, 0, &q);
+}
+
+/* StorePathInAppList: the directory the list's items are in; TRUE if
+ * it cannot be set */
+static Boolean StorePath(optr list, const char *path, DiskHandle disk)
+{
+    return @call list::MSG_GEN_PATH_SET((char *) path, disk);
+}
+
+/* StorePathIDs: the IDs of the current directory, for the file change
+ * notifications */
+static void StorePathIDs(optr list)
+{
+    ChunkHandle ids = FileGetCurrentPathIDs(OptrToHandle(list));
+    ChunkHandle *p;
+
+    (void) ObjLockObjBlock(OptrToHandle(list));
+    p = ObjVarFindData(list, TEMP_EMC_INTERACTION_PATH_IDS);
+    if (p && *p)
+	LMemFree(ConstructOptr(OptrToHandle(list), *p));
+    p = ObjVarAddData(list, TEMP_EMC_INTERACTION_PATH_IDS,
+		      sizeof(ChunkHandle));
+    *p = ids;
+    MemUnlock(OptrToHandle(list));
+}
+
+/* the list's directory current (FilePushDir before), its IDs kept;
+ * TRUE if it cannot be set */
+static Boolean SetListPath(optr list)
+{
+    if (GenPathSetCurrentPathFromObjectPath(list, ATTR_GEN_PATH_DATA,
+					    TEMP_GEN_PATH_SAVED_DISK_HANDLE))
+	return TRUE;
+    StorePathIDs(list);
+    return FALSE;
+}
+
+/* BuildFileIDs: the FileIDs of the entries, for the notifications */
+static void BuildFileIDs(optr list, const byte *buf, word count)
+{
+    MemHandle mh = OptrToHandle(list);
+    ChunkHandle c;
+    ChunkHandle *p;
+    FileID *ids;
+    word i;
+
+    (void) ObjLockObjBlock(mh);
+    c = LMemAlloc(mh, count * sizeof(FileID));
+    if (!c) {
+	MemUnlock(mh);
+	return;
+    }
+    p = ObjVarFindData(list, TEMP_EMC_INTERACTION_CHILD_FILE_IDS);
+    if (p && *p) {
+	ChunkHandle old = *p;
+
+	*p = 0;
+	LMemFree(ConstructOptr(mh, old));
+    }
+    p = ObjVarAddData(list, TEMP_EMC_INTERACTION_CHILD_FILE_IDS,
+		      sizeof(ChunkHandle));
+    *p = c;
+    ids = LMemDeref(ConstructOptr(mh, c));
+    for (i = 0; i < count; i++)
+	memcpy(&ids[i], buf + i * ENT_SIZE + ENT_ID, sizeof(FileID));
+    MemUnlock(mh);
+}
+
+/*
+ * BuildEmptyList: a list without items gets one "(none)" entry (no
+ * token, no file ID), also one whose only file is the directory's
+ * "@Directory Information"; a list that has items already gets nothing.
+ * The (new) count.
+ */
+static word BuildEmptyList(optr list, MemHandle *bufp, word count)
+{
+    byte *e;
+
+    if (@call list::MSG_GEN_COUNT_CHILDREN())
+	return count;
+    if (count > 1)
+	return count;
+    if (count == 1) {
+	Boolean nd = LocalCmpStrings((const char *) MemLock(*bufp),
+				     ndDirName, 0) == 0;
+
+	MemUnlock(*bufp);
+	if (!nd)
+	    return count;
+	MemFree(*bufp);
+	*bufp = 0;
+    }
+    *bufp = MemAlloc(ENT_SIZE, HF_DYNAMIC, HAF_ZERO_INIT);
+    if (!*bufp)
+	return 0;
+    e = MemLock(*bufp);
+    MemLock(OptrToHandle(@NoneText));
+    memcpy(e, LMemDeref(@NoneText),
+	   LMemGetChunkSize(@NoneText) < sizeof(FileLongName) ?
+	   LMemGetChunkSize(@NoneText) : sizeof(FileLongName));
+    MemUnlock(OptrToHandle(@NoneText));
+    memset(e + ENT_TOKEN, 0xff, sizeof(GeodeToken));
+    MemUnlock(*bufp);
+    return 1;
+}
+
+/* ObjInstantiateForThreadAndSetOutput: a new object of the thread, its
+ * block's output the parent block's (the controller) */
+static optr InstantiateWithOutput(MemHandle parentBlock, ClassStruct *cls)
+{
+    optr output, o;
+
+    ObjLockObjBlock(parentBlock);
+    output = ((ObjLMemBlockHeader *) MemDeref(parentBlock))->OLMBH_output;
+    MemUnlock(parentBlock);
+    o = ObjInstantiateForThread(0, cls);
+    ObjLockObjBlock(OptrToHandle(o));
+    ((ObjLMemBlockHeader *) MemDeref(OptrToHandle(o)))->OLMBH_output =
+	output;
+    MemUnlock(OptrToHandle(o));
+    return o;
+}
+
+/* the item's file name (ATTR_GEN_PATH_DATA, disk 0) */
+static void SetItemName(optr item, const char *name)
+{
+    GenFilePath *p = ObjVarAddData(item, ATTR_GEN_PATH_DATA,
+				   sizeof(GenFilePath));
+    word i;
+
+    p->GFP_disk = 0;
+    for (i = 0; i < sizeof(p->GFP_path) - 1 && name[i]; i++)
+	p->GFP_path[i] = name[i];
+    p->GFP_path[i] = 0;
+}
+
+/*
+ * GetDOSDocumentToken: the application (or icon) token of a DOS file,
+ * from [fileManager] filenameTokens ("*.EXT = icon chars, manuf, app
+ * chars, manuf"); else Text Editor's
+ */
+typedef struct {
+    char ext[3];		/* the extension, upper case, blank padded */
+    Boolean icon;		/* the icon token, not the creator's */
+    GeodeToken *token;
+    Boolean found;
+} DOSTokenData;
+
+static Boolean FindComma(const char **s)
+{
+    for (; **s; (*s)++)
+	if (**s == ',') {
+	    (*s)++;
+	    return TRUE;
+	}
+    return FALSE;
+}
+
+/* GetDOSDocumentTokenEnumCB */
+static Boolean _pascal DOSTokenCB(const char *s, word section, void *data)
+{
+    DOSTokenData *d = data;
+    char c;
+    sdword manuf = 0;
+    word i;
+
+    (void) section;
+    for (;;) {
+	c = *s++;
+	if (!c)
+	    return FALSE;
+	if (c == '.')
+	    break;
+	if (c == '=') {
+	    /* no extension: only for a file without one */
+	    if (d->ext[0] != ' ' || d->ext[1] != ' ' || d->ext[2] != ' ')
+		return FALSE;
+	    goto haveEqual;
+	}
+    }
+    for (i = 0; i < 3; i++) {
+	c = *s++;
+	if (c == '=') {
+	    c = ' ';
+	    s--;
+	}
+	if ((char) LocalUpcaseChar((byte) c) != d->ext[i])
+	    return FALSE;
+    }
+    for (;;) {
+	c = *s++;
+	if (!c)
+	    return FALSE;
+	if (c == '=')
+	    break;
+    }
+haveEqual:
+    if (!d->icon && (!FindComma(&s) || !FindComma(&s)))
+	return FALSE;
+    for (;;) {
+	c = *s++;
+	if (!c)
+	    return FALSE;
+	if (c == '"')
+	    break;
+    }
+    for (i = 0; i < 4 && s[i]; i++)
+	d->token->GT_chars[i] = s[i];
+    s += i;
+    (void) FindComma(&s);
+    (void) UtilAsciiToHex32(s, &manuf);
+    d->token->GT_manufID = (ManufacturerID) manuf;
+    d->found = TRUE;
+    return TRUE;
+}
+
+static void GetDOSDocumentToken(const char *name, GeodeToken *token,
+				Boolean icon)
+{
+    DOSTokenData d;
+    const char *s = name;
+    word i;
+
+    d.ext[0] = d.ext[1] = d.ext[2] = ' ';
+    d.icon = icon;
+    d.token = token;
+    d.found = FALSE;
+    while (*s && *s != '.')
+	s++;
+    if (*s == '.')
+	for (s++, i = 0; i < DOS_FILE_NAME_EXT_LENGTH && *s; i++, s++)
+	    d.ext[i] = (char) LocalUpcaseChar((byte) *s);
+    if (InitFileEnumStringSection("fileManager", "filenameTokens",
+				  IFRF_READ_ALL, DOSTokenCB, &d) && d.found)
+	return;
+    memcpy(token->GT_chars, "TeEd", 4);
+    token->GT_manufID = MANUFACTURER_ID_GEOWORKS;
+}
+
+/*
+ * CreateMonikerFromFilenameAndToken: the item's moniker, the icon of
+ * the token (a tool gstring no wider than 16) before the name, else
+ * the default tool icon; 0 if neither can be made
+ */
+static ChunkHandle CreateMonikerFromToken(optr item, const byte *e)
+{
+    MemHandle mh = OptrToHandle(item);
+    GeodeToken t;
+    DisplayType dt = UserLimitDisplayTypeToStandard(
+	(DisplayType) (UserGetDisplayType() >> 8));
+    ChunkHandle icon = 0, m;
+    word size;
+
+    memcpy(&t, e + ENT_TOKEN, sizeof(t));
+    if (!t.GT_chars[0] && !t.GT_chars[1] && !t.GT_chars[2] &&
+	!t.GT_chars[3]) {
+	memcpy(t.GT_chars, "TeEd", 4);
+	t.GT_manufID = MANUFACTURER_ID_GEOWORKS;
+    }
+    if (TokenLoadMonikerChunk(TOKEN_CHARS(t.GT_chars[0], t.GT_chars[1],
+					  t.GT_chars[2], t.GT_chars[3]),
+			      t.GT_manufID, dt,
+			      (VMS_TOOL << VMSF_STYLE_OFFSET) | VMSF_GSTRING,
+			      mh, &size, &icon) && icon) {
+	VisMoniker *vm;
+	Boolean ok;
+
+	ObjLockObjBlock(mh);
+	vm = LMemDeref(ConstructOptr(mh, icon));
+	ok = (vm->VM_type & VMT_GSTRING) && vm->VM_width <= 16;
+	MemUnlock(mh);
+	if (ok) {
+	    m = CombineText(ConstructOptr(mh, icon), (const char *) e, mh);
+	    LMemFree(ConstructOptr(mh, icon));
+	    return m;
+	}
+	LMemFree(ConstructOptr(mh, icon));
+    }
+    return CombineText(StartMenuGetIconMoniker(SMMT_DEFAULT_TOOL_MONIKER),
+		       (const char *) e, mh);
+}
+
+/*
+ * AddAppListItem / AddDocListItem: a trigger for the entry (its name in
+ * ATTR_GEN_PATH_DATA, icon and name as moniker; the action to the
+ * controller with the trigger as data), usable at the end of the list
+ */
+static void AddFileItem(optr parent, const byte *e, Message action)
+{
+    optr item = InstantiateWithOutput(OptrToHandle(parent),
+				      (ClassStruct *) &GenTriggerClass);
+    Boolean none = NoToken(e);
+    ChunkHandle m = 0;
+    OptrWordArgs data;
+
+    SetItemName(item, (const char *) e);
+    if (!none)
+	m = CreateMonikerFromToken(item, e);
+    if (m)
+	@call item::MSG_GEN_USE_VIS_MONIKER(m, VUM_MANUAL);
+    else
+	(void) @call item::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+	    (char *) e, VUM_MANUAL);
+    if (!none)
+	@call item::MSG_GEN_TRIGGER_SET_ACTION_MSG(action);
+    @call item::MSG_GEN_TRIGGER_SET_DESTINATION(
+	ConstructOptr(0, TO_OBJ_BLOCK_OUTPUT));
+    data.output = item;
+    data.foo = 0;			/* (not as a desk accessory) */
+    @call item::MSG_META_ADD_VAR_DATA(ATTR_GEN_TRIGGER_ACTION_DATA,
+				      sizeof(data), &data);
+    @call parent::MSG_GEN_ADD_CHILD(item, CCO_LAST);
+    SetUsable(item, VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* AddDocListItem: not the directory's information file, not .EXE, .COM
+ * or .BAT (their FileID cleared: they match no notification); a DOS
+ * file gets the icon of its extension */
+static void AddDocItem(optr parent, byte *e)
+{
+    const char *name = (const char *) e, *dot = NULL;
+    word i;
+
+    if (LocalCmpStrings(name, ndDirName, 0) == 0)
+	goto filtered;
+    for (i = 0; i < sizeof(FileLongName) && name[i]; i++)
+	if (name[i] == '.') {
+	    dot = name + i + 1;
+	    break;
+	}
+    if (dot && (LocalCmpStrings(dot, "EXE", 0) == 0 ||
+		LocalCmpStrings(dot, "COM", 0) == 0 ||
+		LocalCmpStrings(dot, "BAT", 0) == 0))
+	goto filtered;
+    if (!NoToken(e) && ZeroToken(e)) {
+	GeodeToken t;
+
+	memcpy(&t, e + ENT_TOKEN, sizeof(t));
+	GetDOSDocumentToken(name, &t, TRUE);
+	memcpy(e + ENT_TOKEN, &t, sizeof(t));
+    }
+    AddFileItem(parent, e, MSG_EMC_OPEN_DOCUMENT);
+    return;
+filtered:
+    memset(e + ENT_ID, 0, sizeof(FileID));
+}
+
+/* the custom window attributes of one object copied to another (the
+ * range of the priorities and parent, the layer ID) */
+static void CopyWindowAttrs(optr from, optr to)
+{
+    ObjVarCopyDataRange(from, to, ATTR_GEN_WINDOW_CUSTOM_WINDOW_PRIORITY,
+			ATTR_GEN_WINDOW_CUSTOM_PARENT);
+    ObjVarCopyDataRange(from, to, ATTR_GEN_WINDOW_CUSTOM_LAYER_ID,
+			ATTR_GEN_WINDOW_CUSTOM_LAYER_ID);
+}
+
+/* EMCUpdateSubMenuPriority: a submenu has the express menu's window
+ * attributes; a layer ID of 0 becomes the express menu's block */
+static void UpdateSubMenuPriority(optr oself, optr sub)
+{
+    MemHandle *layer;
+
+    CopyWindowAttrs(oself, sub);
+    layer = ObjVarFindData(sub, ATTR_GEN_WINDOW_CUSTOM_LAYER_ID);
+    if (layer && !*layer)
+	*layer = OptrToHandle(oself);
+}
+
+/* CheckIfPathIsUnderSP_DOCUMENT */
+static Boolean IsDocumentList(optr list)
+{
+    return @call list::MSG_GEN_PATH_GET_DISK_HANDLE() == SP_DOCUMENT;
+}
+
+/* FileEnum of the current directory: the entries (count; 0 for none or
+ * an error) */
+static word Enum(FileEnumSearchFlags flags, const FileExtAttrDesc *match,
+		 word max, MemHandle *buf)
+{
+    FileEnumParams p;
+    word noFit, n;
+
+    memset(&p, 0, sizeof(p));
+    p.FEP_searchFlags = flags;
+    p.FEP_returnAttrs = (FileExtAttrDesc *) entryReturnAttrs;
+    p.FEP_returnSize = ENT_SIZE;
+    p.FEP_matchAttrs = (FileExtAttrDesc *) match;
+    p.FEP_bufSize = max;
+    *buf = 0;
+    n = FileEnum(&p, buf, &noFit);
+    if (n == (word) -1) {
+	if (*buf)
+	    MemFree(*buf);
+	*buf = 0;
+	return (word) -1;
+    }
+    return n;
+}
+
+/* the items made for each entry, sorted, the file IDs kept */
+static void AddEntries(optr list, MemHandle buf, word count,
+		       Boolean doc)
+{
+    byte *b = MemLock(buf);
+    word i;
+
+    SortEntries(b, count);
+    for (i = 0; i < count; i++) {
+	if (doc)
+	    AddDocItem(list, b + i * ENT_SIZE);
+	else
+	    AddFileItem(list, b + i * ENT_SIZE, MSG_EMC_LAUNCH_APPLICATION);
+    }
+    BuildFileIDs(list, b, count);
+    MemUnlock(buf);
+    MemFree(buf);
+}
+
+/* CreateAppList: the applications of the list's directory (not
+ * hidden ones) */
+static void CreateAppList(optr list)
+{
+    static const FileExtAttrDesc match[] = {
+	{ FEA_GEODE_ATTR, (void *) (uintptr_t) GA_APPLICATION,
+	  sizeof(GeodeAttrs), NULL },
+	{ FEA_FILE_ATTR, (void *) ((uintptr_t) FA_HIDDEN << 16),
+	  sizeof(FileAttrs), NULL },
+	{ FEA_END_OF_LIST, NULL, 0, NULL }
+    };
+    MemHandle buf;
+    word n;
+
+    FilePushDir();
+    if (!SetListPath(list)) {
+	n = Enum(FESF_GEOS_EXECS, match, MAX_NUM_APPS, &buf);
+	if (n != (word) -1) {
+	    n = BuildEmptyList(list, &buf, n);
+	    if (n)
+		AddEntries(list, buf, n, FALSE);
+	    else if (buf)
+		MemFree(buf);
+	}
+    }
+    FilePopDir();
+}
+
+/*
+ * AddDirListItem: an EMCInteraction for the subdirectory, a submenu
+ * with its name (under ISUI an icon too, without the pin), the window
+ * attributes of the parent
+ */
+static optr AddDirItem(optr parent, const char *name)
+{
+    optr item = InstantiateWithOutput(OptrToHandle(parent),
+				      (ClassStruct *) &EMCInteractionClass);
+
+    if (CheckIfRunningISUI()) {
+	ChunkHandle m = CombineText(StartMenuGetIconMoniker(
+	    IsDocumentList(parent) ? SMMT_DOCUMENTS_TOOL_MONIKER :
+	    SMMT_APPLICATIONS_TOOL_MONIKER), name, OptrToHandle(item));
+
+	@call item::MSG_GEN_USE_VIS_MONIKER(m, VUM_MANUAL);
+    } else {
+	(void) @call item::MSG_GEN_REPLACE_VIS_MONIKER_TEXT((char *) name,
+							    VUM_MANUAL);
+    }
+    @call item::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_POPUP);
+    if (CheckIfRunningISUI())
+	AddHintNoData(item, HINT_INFREQUENTLY_USED);
+    @call parent::MSG_GEN_ADD_CHILD(item, CCO_LAST);
+    SetUsable(item, VUM_DELAYED_VIA_UI_QUEUE);
+    /* (the layer ID of the parent is the express menu's already) */
+    CopyWindowAttrs(parent, item);
+    return item;
+}
+
+/*
+ * CreateOtherAppsList: an item for each subdirectory (not the desk
+ * accessories'), its path the list's and its name; the list of the
+ * subdirectory is built when it comes up
+ */
+static void CreateOtherAppsList(optr list)
+{
+    MemHandle buf;
+    word n, i, end;
+    GenFilePath cur;
+    byte *b;
+    const char *da;
+
+    FilePushDir();
+    if (SetListPath(list))
+	goto done;
+    n = Enum(FESF_DIRS, NULL, MAX_NUM_APP_DIRS, &buf);
+    if (n == (word) -1 || !n) {
+	if (buf)
+	    MemFree(buf);
+	goto done;
+    }
+    cur.GFP_disk = FileGetCurrentPath(cur.GFP_path, sizeof(cur.GFP_path));
+    for (end = 0; cur.GFP_path[end]; end++)
+	;
+    cur.GFP_path[end++] = '\\';
+    b = MemLock(buf);
+    SortEntries(b, n);
+    da = LockDAPathname();
+    for (i = 0; i < n; i++) {
+	const char *name = (const char *) (b + i * ENT_SIZE);
+	optr item;
+	word k;
+
+	if (LocalCmpStrings(name, da, 0) == 0)
+	    continue;
+	item = AddDirItem(list, name);
+	for (k = 0; name[k] && end + k < sizeof(cur.GFP_path) - 1; k++)
+	    cur.GFP_path[end + k] = name[k];
+	cur.GFP_path[end + k] = 0;
+	if (StorePath(item, cur.GFP_path, cur.GFP_disk))
+	    SetNotUsable(item, VUM_NOW);
+    }
+    UnlockDAPathname();
+    BuildFileIDs(list, b, n);
+    MemUnlock(buf);
+    MemFree(buf);
+done:
+    FilePopDir();
+}
+
+/* CreateDocumentList: the subdirectories, then the files (GEOS
+ * documents and DOS files, not hidden ones) */
+static void CreateDocumentList(optr list)
+{
+    static const FileExtAttrDesc match[] = {
+	{ FEA_FILE_ATTR, (void *) ((uintptr_t) (FA_HIDDEN | FA_SUBDIR) << 16),
+	  sizeof(FileAttrs), NULL },
+	{ FEA_END_OF_LIST, NULL, 0, NULL }
+    };
+    MemHandle buf;
+    word n;
+
+    FilePushDir();
+    CreateOtherAppsList(list);
+    if (!SetListPath(list)) {
+	n = Enum(FESF_GEOS_NON_EXECS | FESF_NON_GEOS, match, MAX_NUM_APPS,
+		 &buf);
+	if (n != (word) -1) {
+	    n = BuildEmptyList(list, &buf, n);
+	    if (n)
+		AddEntries(list, buf, n, TRUE);
+	    else if (buf)
+		MemFree(buf);
+	}
+    }
+    FilePopDir();
+}
+
+static void CreateAppOrDocList(optr list)
+{
+    if (IsDocumentList(list))
+	CreateDocumentList(list);
+    else
+	CreateAppList(list);
+}
+
+/*
+ * ForceOtherAppsSubdirIfTooManyEntries: with [expressMenuControl]
+ * maxNumDirs, the other applications a submenu (its moniker back) when
+ * they are more, else part of the menu
+ */
+static void ForceOtherAppsSubdir(optr list)
+{
+    sword max;
+    GenInteractionVisibility vis;
+
+    if (InitFileReadInteger(emcCategory, "maxNumDirs", (word *) &max))
+	return;
+    if ((word) max >= @call list::MSG_GEN_COUNT_CHILDREN()) {
+	vis = GIV_SUB_GROUP;
+    } else {
+	@call list::MSG_GEN_USE_VIS_MONIKER(
+	    OptrToChunk(@OtherAppsListMoniker), VUM_DELAYED_VIA_UI_QUEUE);
+	vis = GIV_POPUP;
+    }
+    SetNotUsable(list, VUM_DELAYED_VIA_UI_QUEUE);
+    @call list::MSG_GEN_INTERACTION_SET_VISIBILITY(vis);
+    SetUsable(list, VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+static void AddAppsBuiltFlag(optr list)
+{
+    (void) ObjVarAddData(list, TEMP_EMC_INTERACTION_APPS_BUILT, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * Generating the UI
+ * ------------------------------------------------------------------- */
+
+/* the item added to the controller before "Exit to DOS" (at the end
+ * without one), usable */
+static void AddBeforeExit(optr oself, MemHandle block, optr templ)
+{
+    word pos = @call oself::MSG_GEN_FIND_CHILD(Child(block, @ExitToDOS));
+    optr item = Child(block, templ);
+
+    @call oself::MSG_GEN_ADD_CHILD(item, pos == (word) -1 ? CCO_LAST : pos);
+    SetUsable(item, VUM_MANUAL);
+}
+
+/* emcGUIForceSubMenu */
+static void ForceSubMenu(optr o)
+{
+    SetNotUsable(o, VUM_DELAYED_VIA_UI_QUEUE);
+    @call o::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_POPUP);
+    SetUsable(o, VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* moveItemToRunSubMenu: without its moniker (no sub-submenu when the
+ * room is short) */
+static void MoveToRunSubMenu(optr oself, MemHandle block, optr templ)
+{
+    optr item = Child(block, templ);
+
+    if (@call oself::MSG_GEN_FIND_CHILD(item) == (word) -1)
+	return;
+    SetNotUsable(item, VUM_DELAYED_VIA_UI_QUEUE);
+    @call item::MSG_GEN_USE_VIS_MONIKER(0, VUM_MANUAL);
+    @call oself::MSG_GEN_REMOVE_CHILD(item, 0);
+    @call Child(block, @RunSubMenu)::MSG_GEN_ADD_CHILD(item, CCO_LAST);
+    SetUsable(item, VUM_MANUAL);
+}
+
+/* moveItemToSettingsMenu: the position of the first one moved is where
+ * the Start menu group goes */
+static void MoveToSettingsMenu(optr oself, MemHandle block, optr templ,
+			       word *startPos)
+{
+    optr item = Child(block, templ);
+    word pos = @call oself::MSG_GEN_FIND_CHILD(item);
+
+    if (pos == (word) -1)
+	return;
+    if (*startPos == CCO_LAST)
+	*startPos = pos;
+    SetNotUsable(item, VUM_DELAYED_VIA_UI_QUEUE);
+    @call oself::MSG_GEN_REMOVE_CHILD(item, 0);
+    @call Child(block, @SettingsGroup)::MSG_GEN_ADD_CHILD(item, CCO_LAST);
+    SetUsable(item, VUM_MANUAL);
+}
+
+/* the "Return to <default launcher>" item: its moniker ends with the
+ * last component of the launcher's name */
+static void AddReturnToDefaultLauncher(optr oself, MemHandle block)
+{
+    const char *launcher = ObjVarFindData(oself,
+					  TEMP_EMC_HAS_RETURN_TO_DEFAULT_LAUNCHER);
+    const char *tail, *s;
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+    optr item = Child(block, @ReturnToDefaultLauncher);
+    ChunkHandle m;
+    word len, size;
+    VisMoniker *vm;
+
+    if (!launcher)
+	return;
+    for (tail = s = launcher; *s; s++)
+	if (*s == '\\')
+	    tail = s + 1;
+    if (!*tail)
+	return;
+    for (len = 0; tail[len] && len < sizeof(name) - 1; len++)
+	name[len] = tail[len];
+    name[len] = 0;
+    {
+	word pos = @call oself::MSG_GEN_FIND_CHILD(Child(block, @ExitToDOS));
+
+	@call oself::MSG_GEN_ADD_CHILD(item,
+				       pos == (word) -1 ? CCO_LAST : pos);
+    }
+    m = @call item::MSG_GEN_GET_VIS_MONIKER();
+    ObjLockObjBlock(block);
+    vm = LMemDeref(ConstructOptr(block, m));
+    vm->VM_width = 0;			/* (changed by hand) */
+    size = LMemGetChunkSize(ConstructOptr(block, m));
+    LMemInsertAt(ConstructOptr(block, m), size - 1, len);
+    memcpy((byte *) LMemDeref(ConstructOptr(block, m)) + size - 1, name,
+	   len);
+    MemUnlock(block);
+    SetUsable(item, VUM_MANUAL);
+}
+
+@method ExpressMenuControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    MemHandle block;
+    WordFlags f;
+    Boolean v;
+
+    @callsuper();
+    if (ObjVarFindData(oself, ATTR_EMC_SYSTEM_TRAY)) {
+	(void) Features(oself, &block);
+	@call oself::MSG_GEN_ADD_CHILD(Child(block, @SysTrayPanel),
+				       CCO_LAST);
+	@send, forceQueue Child(block, @SysTrayPanel)::
+	    MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	goto notify;
+    }
+    f = Features(oself, &block);
+    if (!block)
+	return;
+    (void) pself;
+
+    /* the floating keyboard, if the ini file asks for it */
+    if (IniTrue("floatingKeyboard"))
+	AddBeforeExit(oself, block, @OpenFloatingKbd);
+
+    /* Motif: Preferences in the control panel */
+    if (CheckIfRunningMotif() && (f & EMCF_CONTROL_PANEL)) {
+	optr prefs = Child(block, @PreferencesTrigger);
+	optr settings = Child(block, @SettingsGroup);
+	optr panel = Child(block, @ControlPanel);
+
+	if (@call settings::MSG_GEN_FIND_CHILD(prefs) != (word) -1) {
+	    SetNotUsable(prefs, VUM_DELAYED_VIA_UI_QUEUE);
+	    @call settings::MSG_GEN_REMOVE_CHILD(prefs, 0);
+	}
+	if (@call panel::MSG_GEN_FIND_CHILD(prefs) == (word) -1)
+	    @call panel::MSG_EMC_PANEL_ADD_CHILD(prefs,
+						 CEMCIP_STANDARD_PRIORITY);
+	SetUsable(prefs, VUM_MANUAL);
+    }
+
+    /* Motif Redux: "Go to GeoManager" */
+    if (CheckIfRunningMotifRedux())
+	AddBeforeExit(oself, block, @GoToGeoManager);
+
+    /* "Return to <default launcher>" (not with ISDesk) */
+    if (!CheckIfRunningISDesk())
+	AddReturnToDefaultLauncher(oself, block);
+
+    /* no submenus: the lists without their monikers */
+    if ((f & (EMCF_MAIN_APPS_LIST | EMCF_OTHER_APPS_LIST |
+	      EMCF_DESK_ACCESSORY_LIST)) && IniTrue("noSubMenus")) {
+	if (f & EMCF_MAIN_APPS_LIST)
+	    @call Child(block, @MainAppsList)::MSG_GEN_USE_VIS_MONIKER(0,
+		VUM_DELAYED_VIA_UI_QUEUE);
+	if (f & EMCF_OTHER_APPS_LIST)
+	    @call Child(block, @OtherAppsList)::MSG_GEN_USE_VIS_MONIKER(0,
+		VUM_DELAYED_VIA_UI_QUEUE);
+	if (f & EMCF_DESK_ACCESSORY_LIST)
+	    @call Child(block, @DeskAccessoryList)::MSG_GEN_USE_VIS_MONIKER(
+		0, VUM_DELAYED_VIA_UI_QUEUE);
+    }
+
+    /* forced submenus */
+    if ((f & (EMCF_MAIN_APPS_LIST | EMCF_OTHER_APPS_LIST |
+	      EMCF_DESK_ACCESSORY_LIST)) && IniTrue("forceSubMenus")) {
+	if (f & EMCF_MAIN_APPS_LIST)
+	    ForceSubMenu(Child(block, @MainAppsList));
+	if (f & EMCF_OTHER_APPS_LIST)
+	    ForceSubMenu(Child(block, @OtherAppsList));
+	if (f & EMCF_DESK_ACCESSORY_LIST)
+	    ForceSubMenu(Child(block, @DeskAccessoryList));
+    }
+
+    /* the applications in a Run submenu (always under ISUI; else unless
+     * runSubMenu = false) */
+    if (f & (EMCF_MAIN_APPS_LIST | EMCF_OTHER_APPS_LIST)) {
+	Boolean make = CheckIfRunningISUI() || !IniBoolean("runSubMenu", &v)
+	    || v;
+
+	if (make) {
+	    word pos = @call oself::MSG_GEN_FIND_CHILD(
+		Child(block, @DeskAccessoryList));
+	    optr run = Child(block, @RunSubMenu);
+
+	    if (pos == (word) -1)
+		pos = @call oself::MSG_GEN_FIND_CHILD(
+		    Child(block, @GEOSTasksSubMenu));
+	    pos = pos == (word) -1 ? CCO_FIRST : pos + 1;
+	    @call oself::MSG_GEN_ADD_CHILD(run, pos);
+	    UpdateSubMenuPriority(oself, run);
+	    SetUsable(run, VUM_MANUAL);
+	    /* (the subdirectories above the applications) */
+	    MoveToRunSubMenu(oself, block, @OtherAppsList);
+	    MoveToRunSubMenu(oself, block, @MainAppsList);
+	}
+    }
+
+    /* the desk accessories */
+    if (f & EMCF_DESK_ACCESSORY_LIST) {
+	optr list = Child(block, @DeskAccessoryList);
+	const char *da;
+	Boolean err;
+
+	UpdateSubMenuPriority(oself, list);
+	da = LockDAPathname();
+	err = StorePath(list, da, SP_APPLICATION);
+	UnlockDAPathname();
+	if (!err) {
+	    CreateAppList(list);
+	    AddAppsBuiltFlag(list);
+	}
+    }
+
+    /* the applications of SP_APPLICATION itself */
+    if (f & EMCF_MAIN_APPS_LIST) {
+	optr list = Child(block, @MainAppsList);
+
+	UpdateSubMenuPriority(oself, list);
+	if (!StorePath(list, "", SP_APPLICATION)) {
+	    CreateAppList(list);
+	    AddAppsBuiltFlag(list);
+	}
+    }
+
+    /* its subdirectories (a submenu if otherAppSubMenu, not under
+     * ISUI) */
+    if (f & EMCF_OTHER_APPS_LIST) {
+	optr list = Child(block, @OtherAppsList);
+
+	if (!CheckIfRunningISUI() && IniTrue("otherAppSubMenu")) {
+	    SetNotUsable(list, VUM_DELAYED_VIA_UI_QUEUE);
+	    @call list::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_POPUP);
+	    @call list::MSG_GEN_USE_VIS_MONIKER(
+		OptrToChunk(@OtherAppsListMoniker), VUM_DELAYED_VIA_UI_QUEUE);
+	    SetUsable(list, VUM_DELAYED_VIA_UI_QUEUE);
+	}
+	/* (the window attributes, for the subdirectories' submenus) */
+	UpdateSubMenuPriority(oself, list);
+	if (!StorePath(list, "", SP_APPLICATION)) {
+	    CreateOtherAppsList(list);
+	    ForceOtherAppsSubdir(list);
+	    AddAppsBuiltFlag(list);
+	}
+    }
+
+    /* the documents, before the control panel */
+    if (f & EMCF_DOCUMENTS_LIST) {
+	optr menu = Child(block, @DocumentsMenu);
+	optr list = Child(block, @DocumentsList);
+
+	UpdateSubMenuPriority(oself, menu);
+	if (!StorePath(list, "", SP_DOCUMENT)) {
+	    word pos;
+
+	    CreateDocumentList(list);
+	    AddAppsBuiltFlag(list);
+	    SetNotUsable(list, VUM_DELAYED_VIA_UI_QUEUE);
+	    /* (the asm looked for the list among the controller's
+	     * children, where it is not: so it stays where it is) */
+	    pos = @call oself::MSG_GEN_FIND_CHILD(
+		Child(block, @ControlPanel));
+	    if (pos != (word) -1 &&
+		@call oself::MSG_GEN_FIND_CHILD(list) != (word) -1)
+		@call oself::MSG_GEN_MOVE_CHILD(list, pos - 1);
+	    SetUsable(list, VUM_DELAYED_VIA_UI_QUEUE);
+	}
+    }
+
+    /* ISUI: the panels in the Settings menu of the Start menu group */
+    if ((f & (EMCF_CONTROL_PANEL | EMCF_UTILITIES_PANEL)) &&
+	CheckIfRunningISUI()) {
+	word pos = CCO_LAST;
+	optr group = Child(block, @StartMenuGroup);
+
+	MoveToSettingsMenu(oself, block, @ControlPanel, &pos);
+	MoveToSettingsMenu(oself, block, @UtilitiesPanel, &pos);
+	UpdateSubMenuPriority(oself, group);
+	@call oself::MSG_GEN_ADD_CHILD(group, pos);
+	SetUsable(group, VUM_MANUAL);
+    }
+
+    /* the running applications (a submenu if runningAppSubMenu) */
+    if (f & EMCF_GEOS_TASKS_LIST) {
+	optr sub = Child(block, @GEOSTasksSubMenu);
+
+	if (IniTrue("runningAppSubMenu")) {
+	    SetNotUsable(sub, VUM_DELAYED_VIA_UI_QUEUE);
+	    @call sub::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_POPUP);
+	    SetUsable(sub, VUM_DELAYED_VIA_UI_QUEUE);
+	}
+	UpdateSubMenuPriority(oself, sub);
+    }
+
+notify:
+    {
+	EventHandle ev;
+	GCNListParams p;
+
+	/* (forced onto the queues: no deadlock) */
+	ev = @record null::MSG_NOTIFY_EXPRESS_MENU_CHANGE(GCNEMNT_CREATED,
+							   oself);
+	(void) GCNListSend(MANUFACTURER_ID_GEOWORKS,
+			   GCNSLT_EXPRESS_MENU_CHANGE, ev, 0,
+			   GCNLSF_FORCE_QUEUE);
+	(void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS,
+			  GCNSLT_EXPRESS_MENU_OBJECTS);
+	if (!ObjVarFindData(oself, ATTR_EMC_SYSTEM_TRAY))
+	    (void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS,
+			      GCNSLT_FILE_SYSTEM);
+	p.GCNLP_ID.GCNLT_manuf = MANUFACTURER_ID_GEOWORKS;
+	p.GCNLP_ID.GCNLT_type = MGCNLT_ACTIVE_LIST | GCNLTF_SAVE_TO_STATE;
+	p.GCNLP_optr = oself;
+	(void) UserCallApplication(MSG_META_GCN_LIST_ADD, &p, sizeof(p),
+				   NULL, 0);
+    }
+}
+
+/* the item taken from the parent, not usable (if it is there) */
+static void TakeOut(optr parent, optr item)
+{
+    if (@call parent::MSG_GEN_FIND_CHILD(item) == (word) -1)
+	return;
+    SetNotUsable(item, VUM_NOW);
+    @call parent::MSG_GEN_REMOVE_CHILD(item, 0);
+}
+
+/* ExpressMenuControlDestroyUI: what GENERATE_UI added taken out again */
+@method ExpressMenuControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    MemHandle block;
+    WordFlags f = Features(oself, &block);
+
+    (void) pself;
+    if (block) {
+	TakeOut(oself, Child(block, @OpenFloatingKbd));
+	if (f & EMCF_CONTROL_PANEL)
+	    TakeOut(Child(block, @ControlPanel),
+		    Child(block, @PreferencesTrigger));
+	TakeOut(oself, Child(block, @GoToGeoManager));
+	TakeOut(oself, Child(block, @ReturnToDefaultLauncher));
+	TakeOut(oself, Child(block, @RunSubMenu));
+	TakeOut(oself, Child(block, @StartMenuGroup));
+	TakeOut(oself, Child(block, @SysTrayPanel));
+    }
+    @callsuper();
+}
+
+/* ExpressMenuControlTweakDuplicatedUI: ISUI's Start menu with icons */
+static void IconMoniker(MemHandle block, optr templ, StartMenuMonikerType t,
+			optr text)
+{
+    ChunkHandle m = CombineOptr(StartMenuGetIconMoniker(t), text, block);
+
+    @call Child(block, templ)::MSG_GEN_USE_VIS_MONIKER(m, VUM_MANUAL);
+}
+
+@method ExpressMenuControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    word help = 0;
+
+    (void) pself;
+    if (!CheckIfRunningISUI())
+	return;
+    if (features & EMCF_DESK_ACCESSORY_LIST) {
+	IconMoniker(childBlock, @DeskAccessoryList, SMMT_APPLICATIONS_MONIKER,
+		    @DeskAccessoryTextMoniker);
+	AddHintNoData(Child(childBlock, @DeskAccessoryList),
+		      HINT_INFREQUENTLY_USED);
+    }
+    if (features & (EMCF_MAIN_APPS_LIST | EMCF_OTHER_APPS_LIST)) {
+	IconMoniker(childBlock, @RunSubMenu, SMMT_APPLICATIONS_MONIKER,
+		    @ApplicationsTextMoniker);
+	AddHintNoData(Child(childBlock, @RunSubMenu), HINT_INFREQUENTLY_USED);
+    }
+    if (features & EMCF_DOCUMENTS_LIST)
+	IconMoniker(childBlock, @DocumentsMenu, SMMT_DOCUMENTS_MONIKER,
+		    @DocumentsTextMoniker);
+    if (features & (EMCF_CONTROL_PANEL | EMCF_UTILITIES_PANEL)) {
+	IconMoniker(childBlock, @SettingsGroup, SMMT_SETTINGS_MONIKER,
+		    @SettingsTextMoniker);
+	IconMoniker(childBlock, @PreferencesTrigger,
+		    SMMT_PREFERENCES_TOOL_MONIKER, @PreferencesTextMoniker);
+	IconMoniker(childBlock, @DialUpTrigger, SMMT_DIALUP_TOOL_MONIKER,
+		    @DialUpTextMoniker);
+	IconMoniker(childBlock, @FindTrigger, SMMT_FIND_MONIKER,
+		    @FindTextMoniker);
+	IconMoniker(childBlock, @HelpTrigger, SMMT_HELP_MONIKER,
+		    @HelpTextMoniker);
+	/* [motifOptions] helpOptions may hide the help buttons */
+	(void) InitFileReadInteger("motifOptions", "helpOptions", &help);
+	if (help & UIHO_HIDE_HELP_BUTTONS)
+	    @call Child(childBlock, @HelpTrigger)::MSG_GEN_DESTROY(
+		VUM_DELAYED_VIA_UI_QUEUE, 0);
+    }
+    if (features & EMCF_EXIT_TO_DOS)
+	IconMoniker(childBlock, @ExitToDOS, SMMT_EXIT_MONIKER,
+		    @ExitTextMoniker);
+}
+
+/* ---------------------------------------------------------------------
+ * Detaching
+ * ------------------------------------------------------------------- */
+
+/* ExpressMenuControlRemoveFromLists: everyone told that it goes, off the
+ * lists */
+static void RemoveFromLists(optr oself)
+{
+    EventHandle ev = @record null::MSG_NOTIFY_EXPRESS_MENU_CHANGE(
+	GCNEMNT_DESTROYED, oself);
+
+    (void) GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_EXPRESS_MENU_CHANGE,
+		       ev, 0, GCNLSF_FORCE_QUEUE);
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_EXPRESS_MENU_OBJECTS);
+    if (!ObjVarFindData(oself, ATTR_EMC_SYSTEM_TRAY))
+	(void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			     GCNSLT_FILE_SYSTEM);
+}
+
+/*
+ * ExpressMenuDetach: off the lists; everyone on the change list sends a
+ * MSG_META_ACK back (a recorded one, dispatched through their queues),
+ * the detach waits for all of them.  GenControl's detach comes at
+ * MSG_META_DETACH_COMPLETE.
+ */
+@method ExpressMenuControlClass, MSG_META_DETACH
+{
+    EventHandle ack, ev;
+    EMCDetachData *d;
+    MemHandle block;
+    word n;
+
+    (void) pself;
+    ObjInitDetach(message, oself, callerID, caller);
+    RemoveFromLists(oself);
+    ack = @record oself::MSG_META_ACK(0, NullOptr);
+    (void) Features(oself, &block);
+    d = ObjVarAddData(oself, TEMP_EXPRESS_MENU_CONTROL_DETACH_DATA,
+		      sizeof(EMCDetachData));
+    d->EMCDD_childBlock = block;
+    d->EMCDD_ackEvent = ack;
+    ev = @record null::MSG_META_DISPATCH_EVENT(ack,
+					       MF_FORCE_QUEUE | MF_RECORD);
+    n = GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_EXPRESS_MENU_CHANGE,
+		    ev, 0, GCNLSF_FORCE_QUEUE);
+    while (n--)
+	ObjIncDetach(oself);
+    @callsuper oself::GenControlClass::MSG_META_DETACH(callerID, caller);
+    ObjEnableDetach(oself);
+}
+
+@method ExpressMenuControlClass, MSG_META_DETACH_COMPLETE
+{
+    EMCDetachData *d;
+
+    (void) pself;
+    if (ObjVarFindData(oself, ATTR_EMC_SET_NOT_USABLE_ON_DETACH))
+	SetNotUsable(oself, VUM_NOW);
+    /* GenControl's detach now (no ack): the UI goes */
+    @callsuper oself::ExpressMenuControlClass::MSG_META_DETACH(0,
+								NullOptr);
+    d = ObjVarFindData(oself, TEMP_EXPRESS_MENU_CONTROL_DETACH_DATA);
+    if (d) {
+	EventHandle ack = d->EMCDD_ackEvent;
+
+	(void) ObjVarDeleteData(oself, TEMP_EXPRESS_MENU_CONTROL_DETACH_DATA);
+	ObjFreeMessage(ack);
+    }
+    @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ * The items' actions
+ * ------------------------------------------------------------------- */
+
+/* the new thread of the launch (EMCThreadClass), at the UI's priority;
+ * 0 if it cannot be made.  It belongs to the UI's process when there is
+ * one, else to the caller's. */
+static ThreadHandle LaunchThread(void)
+{
+    ThreadHandle th = 0;
+    GeodeHandle ui = GeodeGetCodeProcessHandle();
+    Boolean err;
+
+    if (GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) & GA_PROCESS) {
+	err = @call ConstructOptr(ui, 0)::MSG_PROCESS_CREATE_EVENT_THREAD(
+	    &th, (ClassStruct *) &EMCThreadClass, EMC_THREAD_STACK);
+    } else {
+	/* (goc's @callsuper outside a method goes to oself) */
+	optr oself = ConstructOptr(ThreadGetInfo(0, TGIT_THREAD_HANDLE), 0);
+
+	err = @callsuper oself::EMCThreadClass::
+	    MSG_PROCESS_CREATE_EVENT_THREAD(&th,
+					    (ClassStruct *) &EMCThreadClass,
+					    EMC_THREAD_STACK);
+    }
+    if (err || !th)
+	return 0;
+    (void) ThreadModify(th, PRIORITY_UI, TMF_BASE_PRIO);
+    return th;
+}
+
+/* the token (and the name, for an error) in a block of its own, the
+ * launch handed to a new thread; FALSE if there is no thread */
+static Boolean Launch(const GeodeToken *token, const char *name,
+		      MemHandle alb)
+{
+    MemHandle tb = MemAlloc(sizeof(GeodeToken) + sizeof(FileLongName),
+			    HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+    byte *t;
+    ThreadHandle th;
+    word i;
+
+    if (!tb)
+	return FALSE;
+    t = MemLock(tb);
+    memcpy(t, token, sizeof(GeodeToken));
+    for (i = 0; name && name[i] && i < sizeof(FileLongName) - 1; i++)
+	t[sizeof(GeodeToken) + i] = name[i];
+    MemUnlock(tb);
+    th = LaunchThread();
+    if (!th) {
+	MemFree(tb);
+	return FALSE;
+    }
+    @send, forceQueue ConstructOptr(th, 0)::
+	MSG_EMC_THREAD_LAUNCH_APPLICATION(tb, alb);
+    return TRUE;
+}
+
+/*
+ * ExpressMenuControlLaunchApplication: the application of the trigger
+ * (its name, in the directory of its list) started on a thread of its
+ * own; brought up if it runs already
+ */
+@method ExpressMenuControlClass, MSG_EMC_LAUNCH_APPLICATION
+{
+    char path[PATH_BUFFER_SIZE];
+    DiskHandle disk;
+    optr parent;
+    GenFilePath *gp;
+    GeodeToken token;
+    MemHandle alb = 0;
+    GeodeLoadError err = GLE_FILE_NOT_FOUND;
+    word end, i;
+    char *name;
+    Boolean pathErr;
+
+    (void) pself;
+    FilePushDir();
+    parent = @call trigger::MSG_GEN_FIND_PARENT();
+    if (!OptrToHandle(parent) ||
+	@call parent::MSG_GEN_PATH_GET(path, sizeof(path)))
+	goto done;
+    disk = @call parent::MSG_GEN_PATH_GET_DISK_HANDLE();
+    /* (the current directory: the token is read there) */
+    pathErr = !FileSetCurrentPath(disk, path);
+    for (end = 0; path[end]; end++)
+	;
+    if (end && path[end - 1] != '\\')
+	path[end++] = '\\';
+    name = path + end;
+    gp = ObjVarFindData(trigger, ATTR_GEN_PATH_DATA);
+    for (i = 0; gp && gp->GFP_path[i] && end + i < sizeof(path) - 1 &&
+	     i < sizeof(FileLongName) - 1; i++)
+	name[i] = gp->GFP_path[i];
+    name[i] = 0;
+    if (pathErr)
+	goto report;
+    if (FileGetPathExtAttributes(name, FEA_TOKEN, &token, sizeof(token)))
+	goto report;
+    err = PrepAppLaunchBlock(&alb, ALF_OVERRIDE_MULTIPLE_INSTANCE, 0, path,
+			     disk, NullOptr);
+    if (err != GLE_OK)
+	goto report;
+    if (forceDA) {
+	AppLaunchBlock *a = MemLock(alb);
+
+	a->ALB_launchFlags |= ALF_DESK_ACCESSORY;
+	MemUnlock(alb);
+    }
+    if (Launch(&token, name, alb))
+	goto done;
+    err = GLE_MEMORY_ALLOCATION_ERROR;
+report:
+    ReportLoadAppError(err, name, @GEOSExecErrorTextOne);
+    if (alb)
+	MemFree(alb);
+done:
+    FilePopDir();
+}
+
+/*
+ * ExpressMenuControlOpenDocument: the document's creator (a DOS file:
+ * the application of its extension) started with the document
+ */
+@method ExpressMenuControlClass, MSG_EMC_OPEN_DOCUMENT
+{
+    MemHandle alb;
+    AppLaunchBlock *a;
+    GenFilePath *gp;
+    optr parent;
+    GeodeToken token;
+    GeodeLoadError err = GLE_FILE_NOT_FOUND;
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+    word i;
+
+    (void) pself;
+    FilePushDir();
+    alb = MemAlloc(sizeof(AppLaunchBlock), HF_DYNAMIC | HF_SHARABLE,
+		   HAF_ZERO_INIT);
+    if (!alb)
+	goto done;
+    a = MemLock(alb);
+    gp = ObjVarFindData(trigger, ATTR_GEN_PATH_DATA);
+    for (i = 0; gp && gp->GFP_path[i] && i < sizeof(FileLongName) - 1; i++)
+	a->ALB_dataFile[i] = gp->GFP_path[i];
+    a->ALB_dataFile[i] = 0;
+    memcpy(name, a->ALB_dataFile, sizeof(name) < sizeof(FileLongName) ?
+	   sizeof(name) : sizeof(FileLongName));
+    MemUnlock(alb);
+    parent = @call trigger::MSG_GEN_FIND_PARENT();
+    a = MemLock(alb);
+    if (!OptrToHandle(parent) ||
+	@call parent::MSG_GEN_PATH_GET(a->ALB_path, sizeof(a->ALB_path))) {
+	MemUnlock(alb);
+	goto report;
+    }
+    a->ALB_diskHandle = @call parent::MSG_GEN_PATH_GET_DISK_HANDLE();
+    a->ALB_launchFlags = ALF_OVERRIDE_MULTIPLE_INSTANCE;
+    (void) FileSetCurrentPath(a->ALB_diskHandle, a->ALB_path);
+    MemUnlock(alb);
+    if (FileGetPathExtAttributes(name, FEA_CREATOR, &token, sizeof(token))) {
+	if (ThreadGetError() != ERROR_ATTR_NOT_FOUND)
+	    goto report;
+	GetDOSDocumentToken(name, &token, FALSE);
+    }
+    if (Launch(&token, name, alb))
+	goto done;
+    err = GLE_MEMORY_ALLOCATION_ERROR;
+report:
+    ReportLoadAppError(err, name, @GEOSExecErrorTextOne);
+    MemFree(alb);
+done:
+    FilePopDir();
+}
+
+/* ExpressMenuControlReturnToDefaultLauncher: the launcher (in
+ * SP_APPLICATION, else SP_SYS_APPLICATION) started */
+@method ExpressMenuControlClass, MSG_EMC_RETURN_TO_DEFAULT_LAUNCHER
+{
+    const char *name = ObjVarFindData(oself,
+				      TEMP_EMC_HAS_RETURN_TO_DEFAULT_LAUNCHER);
+    char copy[PATH_BUFFER_SIZE];
+    StandardPath sp = SP_APPLICATION;
+    GeodeToken token;
+    MemHandle alb = 0;
+    GeodeLoadError err = GLE_FILE_NOT_FOUND;
+    word i;
+
+    (void) pself;
+    if (!name)
+	return;
+    for (i = 0; name[i] && i < sizeof(copy) - 1; i++)
+	copy[i] = name[i];
+    copy[i] = 0;
+    FilePushDir();
+    FileSetStandardPath(sp);
+    if (FileGetPathExtAttributes(copy, FEA_TOKEN, &token, sizeof(token))) {
+	if (ThreadGetError() != ERROR_FILE_NOT_FOUND)
+	    goto report;
+	sp = SP_SYS_APPLICATION;
+	FileSetStandardPath(sp);
+	if (FileGetPathExtAttributes(copy, FEA_TOKEN, &token, sizeof(token)))
+	    goto report;
+    }
+    err = PrepAppLaunchBlock(&alb, ALF_OVERRIDE_MULTIPLE_INSTANCE, 0, copy,
+			     sp, NullOptr);
+    if (err != GLE_OK)
+	goto report;
+    if (Launch(&token, copy, alb))
+	goto done;
+    err = GLE_MEMORY_ALLOCATION_ERROR;
+report:
+    ReportLoadAppError(err, copy, @GEOSExecErrorTextOne);
+    if (alb)
+	MemFree(alb);
+done:
+    FilePopDir();
+}
+
+/* ExpressMenuControlExitToDOS: to the field above */
+@method ExpressMenuControlClass, MSG_EMC_EXIT_TO_DOS
+{
+    EventHandle ev = @record GenFieldClass::MSG_GEN_FIELD_EXIT_TO_DOS();
+
+    (void) pself;
+    @call oself::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(ev);
+}
+
+/* ExpressMenuControlOpenFloatingKbd: through the flow object (queued:
+ * the application gets its focus back first) */
+@method ExpressMenuControlClass, MSG_EMC_OPEN_FLOATING_KBD
+{
+    optr flow = UserGetFlowObject();
+
+    (void) pself;
+    if (OptrToHandle(flow))
+	@send, forceQueue flow::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+					      GWNT_HARD_ICON_BAR_FUNCTION,
+					      HIBF_DISPLAY_FLOATING_KEYBOARD);
+}
+
+/* ExpressMenuControlSelectGEOSTaskListItem: the item selected (its
+ * identifier is its chunk) is told; its class does the work */
+@method ExpressMenuControlClass, MSG_EMC_SELECT_GEOS_TASKS_LIST_ITEM
+{
+    MemHandle block;
+
+    (void) pself;
+    (void) stateFlags;
+    if (!numSelections)
+	return;
+    if (!(EnsureFeatures(oself, &block) & EMCF_GEOS_TASKS_LIST))
+	return;
+    @call ConstructOptr(block, (ChunkHandle) selection)::
+	MSG_META_NOTIFY_TASK_SELECTED();
+}
+
+/* ---------------------------------------------------------------------
+ * Items of others
+ * ------------------------------------------------------------------- */
+
+/* IsFieldOkay?: no field asked for, no field above, or that one */
+static Boolean FieldOkay(optr oself, optr field)
+{
+    optr ours;
+
+    if (!OptrToHandle(field))
+	return TRUE;
+    ours = @call oself::MSG_GEN_GUP_FIND_OBJECT_OF_CLASS(
+	(ClassStruct *) &GenFieldClass);
+    return !OptrToHandle(ours) || ours == field;
+}
+
+/*
+ * ExpressMenuControlCreateItem: a new object of the class in the
+ * feature's list (a task item's identifier its chunk; a trigger that
+ * signals interaction complete with
+ * ATTR_EMC_TRIGGERS_SIGNAL_INTERACTION_COMPLETE), left not usable; its
+ * optr to the response destination
+ */
+@method ExpressMenuControlClass, MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM
+{
+    MemHandle block;
+    WordFlags f, mask = 0;
+    optr feature, item;
+    CreateExpressMenuControlItemResponseParams r;
+
+    (void) pself;
+    switch (createParams.CEMCIP_feature) {
+    case CEMCIF_GEOS_TASKS_LIST:
+	mask = EMCF_GEOS_TASKS_LIST;
+	break;
+    case CEMCIF_DOS_TASKS_LIST:
+	mask = EMCF_DOS_TASKS_LIST;
+	break;
+    case CEMCIF_CONTROL_PANEL:
+	mask = EMCF_CONTROL_PANEL;
+	break;
+    case CEMCIF_UTILITIES_PANEL:
+	mask = EMCF_UTILITIES_PANEL;
+	break;
+    default:			/* CEMCIF_SYSTEM_TRAY */
+	if (!ObjVarFindData(oself, ATTR_EMC_SYSTEM_TRAY))
+	    return;
+	break;
+    }
+    f = EnsureFeatures(oself, &block);
+    if (mask && !(f & mask))
+	return;
+    if (!block)
+	return;
+    switch (createParams.CEMCIP_feature) {
+    case CEMCIF_GEOS_TASKS_LIST:
+	feature = Child(block, @GEOSTasksList);
+	break;
+    case CEMCIF_DOS_TASKS_LIST:
+	feature = Child(block, @DOSTasksList);
+	break;
+    case CEMCIF_CONTROL_PANEL:
+	feature = Child(block, @ControlPanel);
+	break;
+    case CEMCIF_UTILITIES_PANEL:
+	feature = Child(block, @UtilitiesPanel);
+	break;
+    default:
+	feature = Child(block, @SysTrayPanel);
+	break;
+    }
+    if (!FieldOkay(oself, createParams.CEMCIP_field))
+	return;
+    item = GenInstantiateIgnoreDirty(block,
+				     (ClassStruct *) createParams.CEMCIP_class);
+    if (mask == EMCF_GEOS_TASKS_LIST)
+	@call item::MSG_GEN_ITEM_SET_IDENTIFIER(OptrToChunk(item));
+    else if (ObjVarFindData(oself,
+			    ATTR_EMC_TRIGGERS_SIGNAL_INTERACTION_COMPLETE))
+	@call item::MSG_GEN_SET_ATTRS(GA_SIGNAL_INTERACTION_COMPLETE, 0);
+    if (createParams.CEMCIP_feature == CEMCIF_CONTROL_PANEL ||
+	createParams.CEMCIP_feature == CEMCIF_UTILITIES_PANEL)
+	@call feature::MSG_EMC_PANEL_ADD_CHILD(item,
+					       createParams.CEMCIP_itemPriority);
+    else
+	@call feature::MSG_GEN_ADD_CHILD(item,
+					 createParams.CEMCIP_itemPriority);
+    /* NotifyOfNewItem */
+    r.CEMCIRP_newItem = item;
+    r.CEMCIRP_data = createParams.CEMCIP_responseData;
+    r.CEMCIRP_expressMenuControl = oself;
+    (void) CObjMessageP(MF_FORCE_QUEUE, createParams.CEMCIP_responseDestination,
+			createParams.CEMCIP_responseMessage, &r, sizeof(r),
+			NULL, 0);
+}
+
+/* ExpressMenuControlDestroyCreatedItem: only objects of the child
+ * block */
+@method ExpressMenuControlClass, MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM
+{
+    MemHandle block;
+
+    (void) pself;
+    (void) Features(oself, &block);
+    if (!block || OptrToHandle(object) != block)
+	return;
+    @call object::MSG_GEN_DESTROY((VisUpdateMode) (mode & 0xff), 0);
+}
+
+/* ---------------------------------------------------------------------
+ * File changes
+ * ------------------------------------------------------------------- */
+
+#define FCNT_ADD_SP_DIRECTORY		9
+#define FCNT_DELETE_SP_DIRECTORY	10
+
+/* ExpressMenuControlNotifyFileChange: to the lists of the features */
+@method ExpressMenuControlClass, MSG_NOTIFY_FILE_CHANGE
+{
+    MemHandle block;
+    WordFlags f;
+
+    switch ((word) notifyType) {
+    case FCNT_ADD_SP_DIRECTORY:
+    case FCNT_DELETE_SP_DIRECTORY:
+    case FCNT_BATCH:
+    case FCNT_CREATE:
+    case FCNT_RENAME:
+    case FCNT_ATTRIBUTES:
+    case FCNT_DELETE:
+	f = Features(oself, &block);
+	if (!block)
+	    break;
+	if (f & EMCF_DESK_ACCESSORY_LIST)
+	    @call Child(block, @DeskAccessoryList)::
+		MSG_EMC_INTERACTION_NOTIFY_FILE_CHANGE(notifyType, data);
+	if (f & EMCF_MAIN_APPS_LIST)
+	    @call Child(block, @MainAppsList)::
+		MSG_EMC_INTERACTION_NOTIFY_FILE_CHANGE(notifyType, data);
+	if (f & EMCF_DOCUMENTS_LIST)
+	    @call Child(block, @DocumentsList)::
+		MSG_EMC_INTERACTION_NOTIFY_FILE_CHANGE(notifyType, data);
+	if (f & EMCF_OTHER_APPS_LIST)
+	    @call Child(block, @OtherAppsList)::
+		MSG_EMC_INTERACTION_NOTIFY_FILE_CHANGE(notifyType, data);
+	break;
+    default:
+	break;
+    }
+    (void) pself;
+    @callsuper();
+}
+
+/* EMCPanelInteractionAddChild: before the first item with a higher
+ * priority number (the priority kept on the item) */
+@method EMCPanelInteractionClass, MSG_EMC_PANEL_ADD_CHILD
+{
+    word pos = CCO_LAST, n, i;
+
+    (void) pself;
+    if (priority != CEMCIP_STANDARD_PRIORITY) {
+	word *p = ObjVarAddData(child, TEMP_GEN_EMC_PANEL_ITEM_PRIORITY,
+				sizeof(word));
+
+	*p = priority;
+	n = @call oself::MSG_GEN_COUNT_CHILDREN();
+	for (i = 0; i < n; i++) {
+	    optr c = @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	    word *cp = ObjVarFindData(c, TEMP_GEN_EMC_PANEL_ITEM_PRIORITY);
+
+	    if (!cp || (sword) priority < (sword) *cp) {
+		pos = i;
+		break;
+	    }
+	}
+    }
+    @call oself::MSG_GEN_ADD_CHILD(child, pos);
+}
+
+/* EMCInteractionSpecBuildBranch: the list built the first time it comes
+ * up as a window */
+@method EMCInteractionClass, MSG_SPEC_BUILD_BRANCH
+{
+    (void) pself;
+    if (!ObjVarFindData(oself, TEMP_EMC_INTERACTION_APPS_BUILT) &&
+	(flags & SBF_WIN_GROUP)) {
+	AddAppsBuiltFlag(oself);
+	(void) UserCallApplication(MSG_GEN_APPLICATION_MARK_BUSY, NULL, 0,
+				   NULL, 0);
+	CreateAppOrDocList(oself);
+	(void) UserCallApplication(MSG_GEN_APPLICATION_MARK_NOT_BUSY, NULL, 0,
+				   NULL, 0);
+    }
+    @callsuper();
+}
+
+/* EMCInteractionFinalObjFree: the chunks of the IDs freed */
+@method EMCInteractionClass, MSG_META_FINAL_OBJ_FREE
+{
+    ChunkHandle *p;
+
+    (void) pself;
+    p = ObjVarFindData(oself, TEMP_EMC_INTERACTION_PATH_IDS);
+    if (p && *p) {
+	ChunkHandle c = *p;
+
+	*p = 0;
+	LMemFree(ConstructOptr(OptrToHandle(oself), c));
+    }
+    p = ObjVarFindData(oself, TEMP_EMC_INTERACTION_CHILD_FILE_IDS);
+    if (p && *p) {
+	ChunkHandle c = *p;
+
+	*p = 0;
+	LMemFree(ConstructOptr(OptrToHandle(oself), c));
+    }
+    @callsuper();
+}
+
+/* emcCheckPathIDs: a place of the list's directory has the ID (0: any
+ * on the disk) */
+static Boolean CheckPathIDs(optr o, DiskHandle disk, FileID id)
+{
+    ChunkHandle *p = ObjVarFindData(o, TEMP_EMC_INTERACTION_PATH_IDS);
+    FilePathID *ids;
+    word n, i;
+
+    if (!p || !*p)
+	return FALSE;
+    ids = LMemDeref(ConstructOptr(OptrToHandle(o), *p));
+    n = LMemGetChunkSize(ConstructOptr(OptrToHandle(o), *p)) /
+	sizeof(FilePathID);
+    for (i = 0; i < n; i++)
+	if (ids[i].FPID_disk == disk && (!id || ids[i].FPID_id == id))
+	    return TRUE;
+    return FALSE;
+}
+
+/* emcCheckFileIDs: one of the items has the ID */
+static Boolean CheckFileIDs(optr o, FileID id)
+{
+    ChunkHandle *p = ObjVarFindData(o, TEMP_EMC_INTERACTION_CHILD_FILE_IDS);
+    FileID *ids;
+    word n, i;
+
+    if (!p || !*p)
+	return FALSE;
+    ids = LMemDeref(ConstructOptr(OptrToHandle(o), *p));
+    n = LMemGetChunkSize(ConstructOptr(OptrToHandle(o), *p)) /
+	sizeof(FileID);
+    for (i = 0; i < n; i++)
+	if (ids[i] == id)
+	    return TRUE;
+    return FALSE;
+}
+
+/*
+ * checkCreateLocalSPLow: the name is the last component of the list's
+ * standard path (a local copy of it made).  (The asm noted that its
+ * version did not work: it compared from the start of the path.  Here
+ * the tail is compared.)
+ */
+static Boolean IsLocalSP(optr o, const char *name)
+{
+    GenFilePath *p = ObjVarFindData(o, ATTR_GEN_PATH_DATA);
+    const char *tail, *s;
+
+    if (!p || !(p->GFP_disk & DISK_IS_STD_PATH_MASK))
+	return FALSE;
+    for (tail = s = p->GFP_path; *s; s++)
+	if (*s == '\\')
+	    tail = s + 1;
+    return LocalCmpStrings(tail, name, 0) == 0;
+}
+
+/* EMCCheckIDIsAncestor: the standard path (disk) is the list's or one
+ * of its parents */
+static Boolean IDIsAncestor(optr o, DiskHandle sp)
+{
+    GenFilePath *p;
+    DiskHandle ours = GenPathFetchDiskHandleAndDerefPath(o,
+	ATTR_GEN_PATH_DATA, TEMP_GEN_PATH_SAVED_DISK_HANDLE, &p);
+
+    if (!(ours & DISK_IS_STD_PATH_MASK))
+	return FALSE;
+    return ours == sp ||
+	FileStdPathCheckIfSubDir((StandardPath) sp,
+				 (StandardPath) ours) == 0;
+}
+
+/* one change: TRUE if the list must be built again */
+static Boolean NeedsRebuild(optr o, word type,
+			    const FileChangeNotificationData *d)
+{
+    switch (type) {
+    case FCNT_ADD_SP_DIRECTORY:
+    case FCNT_DELETE_SP_DIRECTORY:
+	return IDIsAncestor(o, d->FCND_disk);
+    case FCNT_CREATE:
+	/* (the directory's information file does not count) */
+	if (LocalCmpStrings(d->FCND_name, ndDirName, 0) == 0)
+	    return FALSE;
+	return CheckPathIDs(o, d->FCND_disk, d->FCND_id) ||
+	    IsLocalSP(o, d->FCND_name);
+    case FCNT_RENAME:
+	/* renamed to our path's tail: the list can come back */
+	if (IsLocalSP(o, d->FCND_name))
+	    return TRUE;
+	return NeedsRebuild(o, FCNT_DELETE, d);
+    case FCNT_DELETE:
+    case FCNT_ATTRIBUTES:
+	if (CheckPathIDs(o, d->FCND_disk, d->FCND_id))
+	    return TRUE;
+	if (!CheckPathIDs(o, d->FCND_disk, 0))
+	    return FALSE;
+	return CheckFileIDs(o, d->FCND_id);
+    default:
+	return FALSE;
+    }
+}
+
+/* the list built again: its items destroyed, made anew; not usable if
+ * none */
+static void Rebuild(optr oself)
+{
+    EventHandle ev;
+
+    ev = @record null::MSG_GEN_DESTROY(VUM_DELAYED_VIA_UI_QUEUE,
+				       CCF_MARK_DIRTY);
+    @call oself::MSG_GEN_SEND_TO_CHILDREN(ev);
+    (void) UserCallApplication(MSG_GEN_APPLICATION_MARK_BUSY, NULL, 0,
+			       NULL, 0);
+    if (ObjVarFindData(oself, ATTR_EMC_INTERACTION_SUBDIRS)) {
+	CreateOtherAppsList(oself);
+	ForceOtherAppsSubdir(oself);
+    } else {
+	CreateAppOrDocList(oself);
+	if (@call oself::MSG_GEN_COUNT_CHILDREN())
+	    SetUsable(oself, VUM_DELAYED_VIA_UI_QUEUE);
+	else
+	    SetNotUsable(oself, VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    (void) UserCallApplication(MSG_GEN_APPLICATION_MARK_NOT_BUSY, NULL, 0,
+			       NULL, 0);
+}
+
+/*
+ * EMCInteractionNotifyFileChange: a built list looks whether the change
+ * concerns it (its directory, a standard path above it, one of its
+ * items); then the same to its sublists
+ */
+@method EMCInteractionClass, MSG_EMC_INTERACTION_NOTIFY_FILE_CHANGE
+{
+    Boolean rebuild = FALSE;
+    EventHandle ev;
+
+    (void) pself;
+    if (ObjVarFindData(oself, TEMP_EMC_INTERACTION_APPS_BUILT) && data) {
+	byte *base = MemLock(data);
+
+	if (notifyType == FCNT_BATCH) {
+	    FileChangeBatchNotificationData *b = (void *) base;
+	    word at = word_offsetof(FileChangeBatchNotificationData,
+				    FCBND_notifications);
+
+	    while (!rebuild && at < b->FCBND_end) {
+		FileChangeBatchNotificationItem *it = (void *) (base + at);
+		word type = (word) it->FCBNI_type;
+
+		rebuild = NeedsRebuild(oself, type,
+		    (const FileChangeNotificationData *) &it->FCBNI_disk);
+		at += word_offsetof(FileChangeBatchNotificationItem,
+				    FCBNI_name);
+		if (type <= FCNT_RENAME)
+		    at += sizeof(FileLongName);
+	    }
+	} else {
+	    rebuild = NeedsRebuild(oself, notifyType,
+				   (const FileChangeNotificationData *) base);
+	}
+	MemUnlock(data);
+	if (rebuild)
+	    Rebuild(oself);
+    }
+    ev = @record EMCInteractionClass::MSG_EMC_INTERACTION_NOTIFY_FILE_CHANGE(
+	notifyType, data);
+    @call oself::MSG_GEN_SEND_TO_CHILDREN(ev);
+}
+
+/* ---------------------------------------------------------------------
+ * EMCTriggerClass, EMCThreadClass
+ * ------------------------------------------------------------------- */
+
+/* EMCTriggerLaunchApplication: the application of the token, on a
+ * thread of its own */
+@method EMCTriggerClass, MSG_EMC_TRIGGER_LAUNCH_APPLICATION
+{
+    GeodeToken token;
+    MemHandle alb;
+    AppLaunchBlock *a;
+
+    (void) pself;
+    memcpy(&token.GT_chars[0], &chars01, 2);
+    memcpy(&token.GT_chars[2], &chars23, 2);
+    token.GT_manufID = (ManufacturerID) manufID;
+    alb = MemAlloc(sizeof(AppLaunchBlock), HF_DYNAMIC | HF_SHARABLE,
+		   HAF_ZERO_INIT);
+    if (!alb)
+	return;
+    a = MemLock(alb);
+    a->ALB_launchFlags = ALF_OVERRIDE_MULTIPLE_INSTANCE;
+    MemUnlock(alb);
+    /* (the name for an error: the token's characters) */
+    {
+	char name[5];
+
+	memcpy(name, token.GT_chars, 4);
+	name[4] = 0;
+	if (!Launch(&token, name, alb))
+	    MemFree(alb);
+    }
+}
+
+/* EMCTriggerLowerToBottom: the field goes behind */
+@method EMCTriggerClass, MSG_GEN_LOWER_TO_BOTTOM
+{
+    EventHandle ev = @record GenFieldClass::MSG_GEN_LOWER_TO_BOTTOM();
+
+    (void) pself;
+    @call oself::MSG_GEN_GUP_SEND_TO_OBJECT_OF_CLASS(ev);
+}
+
+/* EMCThreadLaunchApplication: IACP connects (starting the application
+ * if it does not run), at once shut down; an error to the user; the
+ * thread goes */
+@method EMCThreadClass, MSG_EMC_THREAD_LAUNCH_APPLICATION
+{
+    byte *t = MemLock(token);
+    word n = 0;
+    IACPConnection c;
+
+    (void) oself;
+    c = IACPConnect((GeodeToken *) t, IACPCF_FIRST_ONLY |
+		    (IACPSM_USER_INTERACTIBLE << IACPCF_SERVER_MODE_OFFSET),
+		    alb, NullOptr, &n);
+    if (c)
+	IACPShutdown(c, NullOptr);
+    else
+	ReportLoadAppError(n ? (GeodeLoadError) n : GLE_FILE_NOT_FOUND,
+			   (const char *) t + sizeof(GeodeToken),
+			   @GEOSExecErrorTextOne);
+    MemUnlock(token);
+    MemFree(token);
+    ThreadDestroy(0, NullOptr, 0);
+}

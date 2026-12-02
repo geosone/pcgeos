@@ -21,7 +21,7 @@
  * MSG_GEN_FIELD_LOAD_DEFAULT_LAUNCHER) when the field has no
  * application, with the error box of a launch that fails
  * (ReportLoadAppError).  Not yet: the system's help objects (UIApp's),
- * the activation dialog, exit to DOS, the express menu.
+ * the activation dialog, the express menu.
  */
 @include "uiInt.goh"
 @include <Objects/gSysC.goh>
@@ -35,6 +35,8 @@
 #include <win.h>
 #include <string.h>
 #include <uDialog.h>
+#include <geosdriver.h>
+#include <Internal/powerDr.h>
 
 @classdecl GenFieldClass;
 
@@ -52,6 +54,10 @@
 @extern chunk GeodeLoadFieldDetachingError;
 @extern chunk GeodeLoadHeapSpaceError;
 @extern chunk GeodeLoadHeapSpaceErrorTransparent;
+@extern chunk noKeyboardMessage;
+@extern chunk shutdownConfirmMessage;
+@extern chunk spaceString;
+@extern chunk nullString;
 
 
 #define FieldPart(o)	((GenFieldInstance *) ObjDerefGen(o))
@@ -842,6 +848,91 @@ void ReportLoadAppError(GeodeLoadError e, const char *name, optr mainStr)
     }
     @callsuper();
     NotifyWithShutdownFlag(oself, MSG_META_FIELD_NOTIFY_DETACH);
+}
+
+/* ---------------------------------------------------------------------
+ * Exit to DOS
+ * ------------------------------------------------------------------- */
+
+/* GenFieldCheckIfExitPermitted: not without a keyboard (a power driver
+ * that says the keyboard is off: a hand-held with its keyboard taken
+ * off), the user told so */
+static Boolean ExitPermitted(optr oself)
+{
+    GeodeHandle pwr = GeodeGetDefaultDriver(GDDT_POWER_MANAGEMENT);
+    DriverRegs r;
+    optr app;
+
+    if (!pwr)
+	return TRUE;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = PDT_KEYBOARD;
+    if (!DriverCall(GeodeInfoDriver(pwr), DR_POWER_DEVICE_ON_OFF, &r))
+	return TRUE;
+    app = GeodeGetAppObject(GeodeGetCodeProcessHandle());
+    if (OptrToHandle(app)) {
+	MemLock(OptrToHandle(@noKeyboardMessage));
+	@call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(MSG_META_DUMMY,
+		oself, NULL, NULL, NULL, NULL, LMemDeref(@noKeyboardMessage),
+		(CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET) |
+		CDBF_SYSTEM_MODAL);
+	MemUnlock(OptrToHandle(@noKeyboardMessage));
+    }
+    return FALSE;
+}
+
+/* GenFieldExitToDOS: unless [ui] confirmShutdown = false, the user is
+ * asked first ("exit <productName>?"); the answer comes back as
+ * MSG_GEN_FIELD_EXIT_TO_DOS_CONFIRMATION_RESPONSE.  (Port32: no
+ * specific UI takes the message over; the asm called the superclass
+ * for ISUI's shutdown dialog.) */
+@method GenFieldClass, MSG_GEN_FIELD_EXIT_TO_DOS
+{
+    Boolean confirm = TRUE;
+    char name[INI_CATEGORY_BUFFER_SIZE];
+    word size;
+    optr app;
+    MemHandle strings = OptrToHandle(@shutdownConfirmMessage);
+
+    if (!ExitPermitted(oself))
+	return;
+    if (!InitFileReadBoolean("ui", "confirmShutdown", &confirm) &&
+	!confirm) {
+	@call oself::MSG_GEN_FIELD_EXIT_TO_DOS_CONFIRMATION_RESPONSE(IC_YES);
+	return;
+    }
+    app = GeodeGetAppObject(GeodeGetCodeProcessHandle());
+    if (!OptrToHandle(app))
+	return;
+    if (InitFileReadStringBuffer("ui", "productName", name, sizeof(name),
+				 &size))
+	name[0] = 0;
+    MemLock(strings);
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+		MSG_GEN_FIELD_EXIT_TO_DOS_CONFIRMATION_RESPONSE, oself, NULL,
+		NULL, name[0] ? name : LMemDeref(@nullString),
+		LMemDeref(name[0] ? @spaceString : @nullString),
+		LMemDeref(@shutdownConfirmMessage),
+		CDBF_SYSTEM_MODAL |
+		(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(strings);
+}
+
+/* the user's answer: a field that quits its applications on close waits
+ * for them (TEMP_GEN_FIELD_EXIT_TO_DOS_PENDING, then SST_CLEAN_FORCED
+ * when the last is gone); else the system goes now */
+@method GenFieldClass, MSG_GEN_FIELD_EXIT_TO_DOS_CONFIRMATION_RESPONSE
+{
+    if (command != IC_YES)
+	return;
+    @call oself::MSG_GEN_FIELD_ABOUT_TO_CLOSE();
+    if (FieldPart(oself)->GFI_flags & GFF_QUIT_ON_CLOSE) {
+	(void) ObjVarAddData(oself, TEMP_GEN_FIELD_EXIT_TO_DOS_PENDING, 0);
+	return;
+    }
+    SysShutdown(SST_CLEAN, NullOptr, 0);
 }
 
 /* ---------------------------------------------------------------------

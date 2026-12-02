@@ -228,6 +228,14 @@ int main(int argc, char **argv)
     CHECK(!strcmp(Get("p.txt"), "priv"));
     FileSetStandardPath(SP_DOCUMENT);
 
+    /* the standard path tree: SYSAPPL below SYSTEM below the top, not
+     * below itself or WORLD */
+    CHECK(FileStdPathCheckIfSubDir(SP_SYSTEM, SP_SYS_APPLICATION) == 0);
+    CHECK(FileStdPathCheckIfSubDir(SP_TOP, SP_SYS_APPLICATION) == 0);
+    CHECK(FileStdPathCheckIfSubDir(SP_APPLICATION, SP_SYS_APPLICATION) != 0);
+    CHECK(FileStdPathCheckIfSubDir(SP_SYSTEM, SP_SYSTEM) != 0);
+    CHECK(FileStdPathCheckIfSubDir(SP_NOT_STANDARD_PATH, SP_SYSTEM) != 0);
+
     /* all places, both.txt once */
     CHECK(Names(names) == 6 &&
 	  !strcmp(names, "BOTH.TXT|LOCAL.TXT|MORE.TXT|NET.TXT|REMOTE.TXT|SUB"));

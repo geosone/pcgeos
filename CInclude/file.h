@@ -613,6 +613,14 @@ extern DiskHandle   	/*XXX*/
 			    FileAttrs *attrsPtr);
 /***/
 
+#ifdef GEOS_PORT32
+/* Port32: the asm's FileStdPathCheckIfSubDir (bp, bx): 0 if sub is a
+ * subdirectory of parent, else non-zero */
+extern word
+    _pascal FileStdPathCheckIfSubDir(StandardPath parent, StandardPath sub);
+#endif
+/***/
+
 typedef ByteEnum PathCompareType;
 
 #define PCT_EQUAL 0

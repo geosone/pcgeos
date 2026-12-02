@@ -40,6 +40,7 @@
 @include <Objects/gDCtrlC.goh>
 @include <Objects/gViewCC.goh>
 @include <Objects/gToolCC.goh>
+@include <Objects/eMenuC.goh>
 @include <spell.goh>
 @include <Objects/colorC.goh>
 @include <ruler.goh>
@@ -330,6 +331,14 @@ typedef struct {
     word		UBS_gvc;
     dword		UBS_scale[5];	/* UBView's x scale after the steps */
     word		UBS_gtc;
+    /* the express menu (steps 419 to 422): 1 its lists made (the
+     * applications in the Run submenu, built), 2 Preferences in the
+     * control panel (Motif), 4 the items asked for, 8 they came, by
+     * priority, the task item's identifier its chunk, 16 the list built
+     * again on a change in its directory, 32 an item destroyed, 64 the
+     * task item told it was selected, 128 none for another field, 256
+     * the express menu enabled (its class's default) */
+    word		UBS_emc;
 } UBState;
 
 UBState ubState;
@@ -388,6 +397,8 @@ static void DocDelete(const char *name)
     @message (GEN_VALUE_APPLY_MSG) MSG_UB_COUNT_APPLIED;
     @message (GEN_FILE_SELECTOR_NOTIFICATION_MSG) MSG_UB_FILE_SELECTED;
     @message void MSG_UB_CTL_OUT(word value);
+    @message void MSG_UB_EMC_ITEM(
+		CreateExpressMenuControlItemResponseParams *p = ss:bp);
 @endc
 @classdecl UBProcessClass, neverSaved;
 
@@ -471,6 +482,19 @@ static word ubFcFont;	/* the font chosen in step 342 */
 @class UBCountTrigClass, GenTriggerClass;
 @endc
 @classdecl UBCountTrigClass;
+
+/* an item of the express menu's running applications: notes that it is
+ * selected (step 421) */
+@class UBTaskItemClass, GenItemClass;
+@endc
+@classdecl UBTaskItemClass;
+static Boolean ubTaskSelected;
+
+@method UBTaskItemClass, MSG_META_NOTIFY_TASK_SELECTED
+{
+    (void) pself; (void) oself;
+    ubTaskSelected = TRUE;
+}
 
 @method UBCountTrigClass, MSG_GEN_ACTIVATE
 {
@@ -628,6 +652,16 @@ static GenControlFeaturesInfo ubCtlToolFeatures[1];
     ubState.UBS_ctl[1] = features;
     ubState.UBS_ctl[2] = toolboxFeatures;
     ubState.UBS_ctl[3] = data != 0 && changeID == GWNT_TEXT_CHAR_ATTR_CHANGE;
+}
+
+/* the express menu's new items, by their data */
+static optr ubEmcItem[5];
+
+@method UBProcessClass, MSG_UB_EMC_ITEM
+{
+    (void) oself;
+    if (p->CEMCIRP_data < 5 && p->CEMCIRP_expressMenuControl)
+	ubEmcItem[p->CEMCIRP_data] = p->CEMCIRP_newItem;
 }
 
 @method UBProcessClass, MSG_UB_CTL_OUT
@@ -1151,6 +1185,12 @@ static word ubColorOuts;
     GTCI_toolboxList = @UBToolboxList;
     GTCI_toolGroupList = @UBToolGroupList;
     ATTR_GEN_INIT_FILE_CATEGORY = "ubtest";
+}
+/* an express menu in the primary's menu bar (steps 419 to 422) */
+@object ExpressMenuControlClass UBEMC = {
+    GI_states = @default & ~GS_USABLE;
+    GI_visMoniker = "Express";
+    GII_visibility = GIV_POPUP;
 }
 @object GenInteractionClass UBToolBox2 = {
     GI_states = @default & ~GS_USABLE;
@@ -1884,6 +1924,45 @@ static Boolean TextIs(optr o, const char *text)
 /* an object of the tool manager's dialog: its group list (0), the
  * tools list of its first dialog (1), the placement list of the
  * second (2) */
+/*
+ * The express menu's objects (the UI's own, so by position).  With the
+ * default features its children are the running applications, the desk
+ * accessories, the Run submenu (the other applications' and the main
+ * applications' lists), the control panel, DOS tasks, the utilities
+ * panel, exit to DOS.
+ */
+#define UBEMC_RUN	2
+#define UBEMC_PANEL	3
+static optr UBEMCChild(word pos)
+{
+    return @call UBEMC::MSG_GEN_FIND_CHILD_AT_POSITION(pos);
+}
+
+static optr UBEMCMainApps(void)
+{
+    optr run = UBEMCChild(UBEMC_RUN);
+
+    return run ? @call run::MSG_GEN_FIND_CHILD_AT_POSITION(1) : NullOptr;
+}
+
+/* a new item of the express menu asked for (its optr comes back with
+ * the data) */
+static void UBEMCCreate(CreateExpressMenuControlItemFeature feature,
+			ClassStruct *cls, word priority, word data, optr field)
+{
+    CreateExpressMenuControlItemParams p;
+
+    memset(&p, 0, sizeof(p));
+    p.CEMCIP_feature = feature;
+    p.CEMCIP_class = cls;
+    p.CEMCIP_itemPriority = priority;
+    p.CEMCIP_responseMessage = MSG_UB_EMC_ITEM;
+    p.CEMCIP_responseDestination = ConstructOptr(GeodeGetProcessHandle(), 0);
+    p.CEMCIP_responseData = data;
+    p.CEMCIP_field = field;
+    @call UBEMC::MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(p);
+}
+
 static optr UBGTCChild(word which)
 {
     optr o = @call UBGTC::MSG_GEN_FIND_CHILD_AT_POSITION(which);
@@ -7378,6 +7457,151 @@ static void UBClickMenu(word n)
 	@call UBApp::MSG_GEN_REMOVE_CHILD(@UBToolBox2, 0);
 	break;
     }
+    case 419: {
+	/* the express menu in the primary's menu bar, up: its applications in the
+	 * Run submenu, already built; Motif's Preferences in the control
+	 * panel; items asked for (two in the control panel, the later one
+	 * of a lower priority number, one of the running applications) */
+	optr main, run, panel, prefs;
+
+	ubState.UBS_emc = 0;
+	memset(ubEmcItem, 0, sizeof(ubEmcItem));
+	@call UBPrimary::MSG_GEN_ADD_CHILD(@UBEMC, CCO_LAST);
+	@call UBEMC::MSG_GEN_SET_USABLE(VUM_NOW);
+	@call UBEMC::MSG_GEN_INTERACTION_INITIATE();
+	/* (built: it has items, the applications or, as WORLD is empty
+	 * here, "(none)") */
+	run = UBEMCChild(UBEMC_RUN);
+	main = UBEMCMainApps();
+	if (@call UBEMC::MSG_GEN_COUNT_CHILDREN() == 7 && main &&
+	    @call run::MSG_GEN_COUNT_CHILDREN() == 2 &&
+	    @call main::MSG_GEN_COUNT_CHILDREN() >= 1)
+	    ubState.UBS_emc |= 1;
+	panel = UBEMCChild(UBEMC_PANEL);
+	prefs = panel ? @call panel::MSG_GEN_FIND_CHILD_AT_POSITION(0) :
+	    NullOptr;
+	if (prefs && @call prefs::MSG_META_IS_OBJECT_IN_CLASS(
+		(ClassStruct *) &GenTriggerClass))
+	    ubState.UBS_emc |= 2;
+	UBEMCCreate(CEMCIF_CONTROL_PANEL, (ClassStruct *) &GenTriggerClass,
+		    CEMCIP_SAVER_SCREEN_SAVER, 1, NullOptr);
+	UBEMCCreate(CEMCIF_CONTROL_PANEL, (ClassStruct *) &GenTriggerClass,
+		    CEMCIP_SPOOL_CONTROL_PANEL, 2, NullOptr);
+	UBEMCCreate(CEMCIF_GEOS_TASKS_LIST,
+		    (ClassStruct *) &UBTaskItemClass, CEMCIP_STANDARD_PRIORITY,
+		    3, NullOptr);
+	if (panel)
+	    ubState.UBS_emc |= 4;
+	break;
+    }
+    case 420: {
+	/* (the answers queued) the items there, the second before the
+	 * first, the task item's identifier its chunk; usable with
+	 * monikers.  A file created in the applications' directory: the
+	 * list built again (new items) */
+	optr panel = UBEMCChild(UBEMC_PANEL), main = UBEMCMainApps();
+	optr a = ubEmcItem[1], b = ubEmcItem[2], t = ubEmcItem[3], first;
+	FilePathID pid;
+	MemHandle nb;
+	word size = 0;
+
+	if (a && b && t && panel &&
+	    @call panel::MSG_GEN_FIND_CHILD(b) <
+	    @call panel::MSG_GEN_FIND_CHILD(a) &&
+	    @call panel::MSG_GEN_FIND_CHILD(a) != (word) -1 &&
+	    @call t::MSG_GEN_ITEM_GET_IDENTIFIER() == OptrToChunk(t))
+	    ubState.UBS_emc |= 8;
+	if (a) {
+	    (void) @call a::MSG_GEN_REPLACE_VIS_MONIKER_TEXT("Saver",
+							     VUM_MANUAL);
+	    @call a::MSG_GEN_SET_USABLE(VUM_NOW);
+	}
+	if (b) {
+	    (void) @call b::MSG_GEN_REPLACE_VIS_MONIKER_TEXT("Printers",
+							     VUM_MANUAL);
+	    @call b::MSG_GEN_SET_USABLE(VUM_NOW);
+	}
+	if (t) {
+	    (void) @call t::MSG_GEN_REPLACE_VIS_MONIKER_TEXT("UI Boot Test",
+							     VUM_MANUAL);
+	    @call t::MSG_GEN_SET_USABLE(VUM_NOW);
+	}
+	if (@call UBEMC::MSG_GEN_CHECK_IF_FULLY_ENABLED())
+	    ubState.UBS_emc |= 256;
+	if (!main)
+	    break;
+	first = @call main::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	/* (the IDs of SP_APPLICATION, the list's directory) */
+	FilePushDir();
+	FileSetStandardPath(SP_APPLICATION);
+	{
+	    MemHandle ib = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+	    ChunkHandle c = ib ? FileGetCurrentPathIDs(ib) : 0;
+
+	    if (c) {
+		MemLock(ib);
+		memcpy(&pid, LMemDeref(ConstructOptr(ib, c)), sizeof(pid));
+		size = sizeof(pid);
+		MemUnlock(ib);
+	    }
+	    if (ib)
+		MemFree(ib);
+	}
+	FilePopDir();
+	nb = size ? MemAlloc(sizeof(FileChangeNotificationData),
+			     HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT) : 0;
+	if (nb) {
+	    FileChangeNotificationData *d = MemLock(nb);
+
+	    d->FCND_disk = pid.FPID_disk;
+	    d->FCND_id = pid.FPID_id;
+	    memcpy(d->FCND_name, "NEWAPP.GEO", 11);
+	    MemUnlock(nb);
+	    @call UBEMC::MSG_NOTIFY_FILE_CHANGE(FCNT_CREATE, nb);
+	    MemFree(nb);
+	}
+	if (first && @call main::MSG_GEN_COUNT_CHILDREN() >= 1 &&
+	    @call main::MSG_GEN_FIND_CHILD(first) == (word) -1)
+	    ubState.UBS_emc |= 16;
+	break;
+    }
+    case 421: {
+	/* the first item destroyed; the task item selected; an item for
+	 * another field: none; the menu down */
+	optr panel = UBEMCChild(UBEMC_PANEL), a = ubEmcItem[1],
+	    t = ubEmcItem[3];
+
+	if (a && panel) {
+	    @call UBEMC::MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(a,
+							       VUM_NOW);
+	    if (@call panel::MSG_GEN_FIND_CHILD(a) == (word) -1)
+		ubState.UBS_emc |= 32;
+	}
+	ubTaskSelected = FALSE;
+	if (t) {
+	    @call UBEMC::MSG_EMC_SELECT_GEOS_TASKS_LIST_ITEM(OptrToChunk(t),
+							     1, 0);
+	    if (ubTaskSelected)
+		ubState.UBS_emc |= 64;
+	}
+	UBEMCCreate(CEMCIF_CONTROL_PANEL, (ClassStruct *) &GenTriggerClass,
+		    CEMCIP_STANDARD_PRIORITY, 4, @UBPrimary);
+	(void) @call UBEMC::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    }
+    case 422:
+	/* (no answer for another field) the express menu out of the
+	 * menu bar; off the system's lists (its detach would do it, but
+	 * the test ends without one) */
+	if (!ubEmcItem[4])
+	    ubState.UBS_emc |= 128;
+	@call UBEMC::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call UBPrimary::MSG_GEN_REMOVE_CHILD(@UBEMC, 0);
+	(void) GCNListRemove(@UBEMC, MANUFACTURER_ID_GEOWORKS,
+			     GCNSLT_EXPRESS_MENU_OBJECTS);
+	(void) GCNListRemove(@UBEMC, MANUFACTURER_ID_GEOWORKS,
+			     GCNSLT_FILE_SYSTEM);
+	break;
     case 408: {
 	/* the view controller; UBView controlled (on the application's
 	 * list: all views together, the default), at most 400%, 200% */

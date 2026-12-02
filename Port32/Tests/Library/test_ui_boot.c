@@ -142,6 +142,7 @@ typedef struct {
     word		UBS_gvc;
     dword		UBS_scale[5];
     word		UBS_gtc;
+    word		UBS_emc;
 } UBState;
 
 static int fails;
@@ -450,6 +451,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/FONT", NULL, 0);
     Put("SYSTEM/FONT/truetype.geo", truetype_geode, truetype_geode_size);
     /* for the file selector */
+    /* the applications (the express menu's list: none) */
+    Put("WORLD", NULL, 0);
     Put("DOCUMENT", NULL, 0);
     Put("DOCUMENT/FSTEST", NULL, 0);
     Put("DOCUMENT/FSTEST/LETTERS", NULL, 0);
@@ -926,6 +929,13 @@ int main(int argc, char **argv)
 	}
 	printf("tool manager: %u\n", st->UBS_gtc);
 	CHECK(st->UBS_gtc == 1023);
+	/* the express menu of the UI */
+	for (i = 419; i <= 422; i++) {
+	    step(i);
+	    Shot(i);
+	}
+	printf("express menu: %u\n", st->UBS_emc);
+	CHECK(st->UBS_emc == 511);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
