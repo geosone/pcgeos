@@ -8425,8 +8425,8 @@ storage is in `tsSmallFind.goc` and `tsLargeFind.goc`
   the asm. With SO_PRESERVE_CASE_OF_DOCUMENT_STRING the replace string
   takes the case of the text it replaces (lower, all upper, or a
   capital first letter), in a block of its own instead of the stack.
-- Port32, not yet: the spell check (`tssMethodSpell.asm` needs the
-  spell library) and TextSetSpellLibrary.
+- The spell check (`tssMethodSpell.goc`) and TextSetSpellLibrary are
+  ported with the spell library (13am).
 
 Tested: ctest `library.text` steps 50 to 52.
 
@@ -8569,6 +8569,28 @@ ctest `library.text` step 54 draws the line "  <tab><cr>" into a
 bitmap. Without the mode no pixel is black. With it there are black
 pixels in four places: two dots, the tab's sign and the paragraph
 sign.
+
+## 13am. The spell library (`Library/Spell`)
+
+- The engine is upstream's OpenSpellGEOS (`Open/spellopen.c`), on every
+  build; its data are the OLX2 files in USERDATA\DICTS (`.DCT`, `.HYP`,
+  `.THS` of the `[text] dictionary`'s stem, EN_US.DCT by default). The
+  user dictionary is USERDATA\DICTS\OPENUSER.USR (with `.BAK`, `.TMP`
+  while it is saved), as in the 16-bit build.
+- SpellResult and SpellTask stay C enums (`spelllib.goh`); the engine,
+  whose ICBuff has words for them, takes the enums' size under
+  GEOS_PORT32 (`icgeos.inc`), so all see one ICBuff.
+- The IHBuff and the EtCtrl, packed asm structures, are C structures of
+  the host (`IH/ihbuff.h`, `ET/etctrl.h`) with 32-bit handles and the
+  host's pointers; the engine uses those under GEOS_PORT32.
+- `ThesaurusClose` gives ET_SUCCESS or an error, as the asm.
+- `CheckIfSpellAvailable` and `ThesaurusCheckAvailable` look for the
+  file in DICTS of the public data, as the asm; `GetDictionaryName`
+  keeps the asm's default IENC9123.DAT, which the engine does not use
+  (it takes EN_US.DCT): a geos.ini names the dictionary.
+
+Tested: ctests `library.spell`, `library.spell.engine`,
+`library.ui.boot.spell`, `library.ui.boot.thes`.
 
 ## 14. Open
 

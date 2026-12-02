@@ -59,9 +59,9 @@ The GHAL does not cover this:
 | `gapi_storage` | drives and media, mount, eject, format | kernel `Disk`, `Format`, `Diskcopy` | udisks2 | Disk API, the file manager |
 | `gapi_display` | resolution and modes, several screens | VESA modes | X11/RandR, the window size | Preferences Video |
 | `gapi_audio` | volume, output device | SoundBlaster mixer | PulseAudio/PipeWire, ALSA | Preferences Sound |
-| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session | Hunspell built with DJGPP from its sources (`GEOS_HUNSPELL_SOURCE`) | Hunspell with the host's dictionaries | the spell library `spell.geo` (its engine is missing upstream). **Check, suggest, add implemented** |
-| `gapi_hyphen` | hyphenation patterns: the places a word may be broken | libhyphen built with DJGPP from its sources (`GEOS_HYPHEN_SOURCE`) | libhyphen with the host's patterns | the spell library's `Hyphenate` (IH, hollow upstream). **Implemented** |
-| `gapi_thes` | thesauri: the meanings of a word, their part of speech and synonyms | MyThes built with DJGPP from its sources (`GEOS_MYTHES_SOURCE`) | MyThes with the host's thesauri | the spell library's thesaurus (ET, hollow upstream) and ThesControl. **Implemented** |
+| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session | Hunspell built with DJGPP from its sources (`GEOS_HUNSPELL_SOURCE`) | Hunspell with the host's dictionaries | none since 2026-12-02 (the spell library has upstream's OpenSpellGEOS). **Check, suggest, add implemented** |
+| `gapi_hyphen` | hyphenation patterns: the places a word may be broken | libhyphen built with DJGPP from its sources (`GEOS_HYPHEN_SOURCE`) | libhyphen with the host's patterns | none since 2026-12-02 (OpenSpellGEOS). **Implemented** |
+| `gapi_thes` | thesauri: the meanings of a word, their part of speech and synonyms | MyThes built with DJGPP from its sources (`GEOS_MYTHES_SOURCE`) | MyThes with the host's thesauri | none since 2026-12-02 (OpenSpellGEOS). **Implemented** |
 
 The order follows what the Preferences need first and what can be tested:
 
@@ -143,7 +143,11 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
 - It runs on all Linux builds, the cross builds through qemu-user against the host's bus.
 
 **Spelling** (`gapi_spell_*`, `Gapi/Common/gapi_spell.c`):
-- The spell library has no engine upstream: its calls into the
+- Since 2026-12-02 the spell library no longer uses these services: it
+  has upstream's own engine, OpenSpellGEOS, on every build (PLAN.md,
+  Spell library). They stay, with their tests, for what may want the
+  host's dictionaries. What follows is how they came about.
+- The spell library had no engine upstream: its calls into the
   licensed engine are commented out in the asm. The engine is now
   Hunspell (decided with the user, 2026-11-30), through its C interface.
   The code is the same on every host. Only where the dictionaries are

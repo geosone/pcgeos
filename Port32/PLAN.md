@@ -241,58 +241,33 @@ Ordered by dependency, each with host-side tests under `linux`:
   drawn (TM_DRAW_CONTROL_CHARS: the video driver's signs, the line's
   end and a field's tab; ABI.md section 13al): ctest `library.text`
   step 54.
-- **Spell library** (decided with the user 2026-11-30: the engine is
-  Hunspell through GAPI). Upstream the library is hollow: its calls
-  into the licensed engine are commented out. Those calls are ICGEOSpl,
-  ICGEOSplInit(ICBuff), ICGEOSplExit(ICBuff), ICGEOGetAlternate,
-  IPGEOUsr, IPGEOAddUser, IPGEODeleteUser, IPGEOBuildUserList,
-  UpdateUserDictionary, ICGEOIgnoreString, ICResetIgnoreUserDict, the
-  IHhyp hyphenation and H-M's thesaurus `et`.
-  - The asm around those calls gets ported one C file per asm file.
-  - The engine functions get a C file of their own (no asm original)
-    on `gapi_spell` (GAPI-Concept.md). It fills the ICBuff fields
-    (`Include/Internal/icbuff.def`) as the engine did.
-  - Order (dependencies first):
-    1. `gapi_spell` (done: check, suggest, words for the session;
-       ctest `gapi.spell`);
-    2. the library's core: IC* and the spell thread (`ICS/`; done:
-       `ICS/icgeospl.goc` is the engine, the user dictionary is
-       PRIVDATA\DICTS\USERDICT.TXT, `spell32.gp` skips what is not in C;
-       the kernel got MSG_PROCESS_CREATE_EVENT_THREAD for it; ctest
-       `library.spell`);
-    3. the text object's spell check (`tssMethodSpell.asm`; done, with
-       the thesaurus' word messages, TextSetSpellLibrary and
-       TextSetHyphenationCall; ctest `library.spell` runs it in textobj,
-       steps 55 to 59, with a hand-made stand-in for the SpellControl);
-    4. the controllers (`UI/`: SpellControl, SuggestList, the user
-       dictionary's editor; done, the GPC_SPELL variant local.mk builds,
-       with the text object's MSG_META_GET_CONTEXT for the box's
-       context and uic -g's structures over more lines; ctest
-       `library.ui.boot.spell`, steps 386 to 389);
-    5. hyphenation (`IH/`, libhyphen through GAPI; done: `Hyphenate`
-       on `gapi_hyphen`, the text object's automatic hyphenation of a
-       line (`tlHyphenation`, the hyphenation callback of
-       `tlCommonCalc`); ctest `gapi.hyphen`, and `library.spell` with
-       textobj's step 60);
-    6. the thesaurus (`ET/`, ThesControl; MyThes through GAPI; done:
-       `ThesaurusGetMeanings` and `ThesaurusGetSynonyms` on `gapi_thes`,
-       a meaning's text its synonyms; the controller in C; ctest
-       `gapi.thes`, `library.spell` and `library.ui.boot.thes`, steps
-       390 to 392).
-  - dos32 (2026-12-01): Hunspell, libhyphen and MyThes built with
-    DJGPP from their sources (`GEOS_HUNSPELL_SOURCE`,
-    `GEOS_HYPHEN_SOURCE`, `GEOS_MYTHES_SOURCE`), 8.3 names for the
-    patterns and thesauri; ctests `gapi.spell`, `gapi.hyphen`,
-    `gapi.thes` and the spell library's run on DOS with them. The i386
-    and arm builds build them from the same sources.
-  - Upstream (2026-11, #1247, #1249, #1306) gave the 16-bit library an
-    engine of its own, OpenSpellGEOS (`Library/Spell/Open`, OLX2 data
-    files). Port32 keeps Hunspell through GAPI as decided; what came
-    with it in the controllers is ported: the first suggestion put into
-    the field synchronously (`MSG_SUGGEST_LIST_FIRST_ALTERNATE`), the
-    box centered, "(?) " for a part of speech the thesaurus does not
-    tell. What only OpenSpell does (it reports SP-11 to SP-14 itself,
-    `UR_SER`) is not: Hunspell's errors still get the library's boxes.
+- **Spell library.** The engine is upstream's OpenSpellGEOS (decided
+  with the user 2026-12-02: on every build, as in the 16-bit one; from
+  2026-11-30 to then it was Hunspell, libhyphen and MyThes through GAPI).
+  Upstream's 16-bit library had no engine until 2026-11 (#1247, #1249,
+  #1306): its calls into the licensed H-M engine were commented out.
+  - The engine is plain C (`Library/Spell/Open/spellopen.c` with its
+    `.inc` files), built as it is; Port32 guards only the packed asm
+    structures (`icgeos.inc`: the ICBuff; `openht.inc`: the IHBuff and
+    EtCtrl, whose C forms are `IH/ihbuff.h` and `ET/etctrl.h`) and the
+    size of SpellResult and SpellTask in its ICBuff (C enums here).
+  - Its data are the product's OLX2 files in USERDATA\DICTS
+    (`Tools/build/product/bbxensem/Userdata/dicts`: EN_US, EN_GB, DE_DE;
+    `.DCT` dictionary, `.HYP` hyphenation, `.THS` thesaurus; the file of
+    `[text] dictionary`, EN_US.DCT by default, the others of its stem).
+    The user dictionary is USERDATA\DICTS\OPENUSER.USR.
+  - The callers are ported after upstream's asm: ICS (`icsThread.goc`,
+    `spell.goc`, `geos_asmcalls.goc`: OpenUserNotify's SP-11 to SP-14
+    notices), IH (`ihCalls.goc`: IHhyp, SLcnv, the bit map of the
+    points), ET (`thes.goc`: et_load, et, et_close, the parsers of et's
+    strings), the user dictionary editor (no second box after SP-11).
+  - Tests: `library.spell` and `library.ui.boot.spell`/`.thes` on the
+    product's EN_US and DE_DE data (copied beside the tests);
+    `library.spell.engine` runs upstream's own test of the engine
+    (`Open/test_icgeos.test`).
+  - The GAPI services `gapi_spell`, `gapi_hyphen` and `gapi_thes` stay
+    (ctests `gapi.spell`, `gapi.hyphen`, `gapi.thes`), no longer used
+    by the spell library.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the
