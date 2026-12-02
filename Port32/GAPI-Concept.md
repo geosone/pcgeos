@@ -59,9 +59,6 @@ The GHAL does not cover this:
 | `gapi_storage` | drives and media, mount, eject, format | kernel `Disk`, `Format`, `Diskcopy` | udisks2 | Disk API, the file manager |
 | `gapi_display` | resolution and modes, several screens | VESA modes | X11/RandR, the window size | Preferences Video |
 | `gapi_audio` | volume, output device | SoundBlaster mixer | PulseAudio/PipeWire, ALSA | Preferences Sound |
-| `gapi_spell` | spelling dictionaries: check, suggest, words added for the session | Hunspell built with DJGPP from its sources (`GEOS_HUNSPELL_SOURCE`) | Hunspell with the host's dictionaries | none since 2026-12-02 (the spell library has upstream's OpenSpellGEOS). **Check, suggest, add implemented** |
-| `gapi_hyphen` | hyphenation patterns: the places a word may be broken | libhyphen built with DJGPP from its sources (`GEOS_HYPHEN_SOURCE`) | libhyphen with the host's patterns | none since 2026-12-02 (OpenSpellGEOS). **Implemented** |
-| `gapi_thes` | thesauri: the meanings of a word, their part of speech and synonyms | MyThes built with DJGPP from its sources (`GEOS_MYTHES_SOURCE`) | MyThes with the host's thesauri | none since 2026-12-02 (OpenSpellGEOS). **Implemented** |
 
 The order follows what the Preferences need first and what can be tested:
 
@@ -78,8 +75,8 @@ The order follows what the Preferences need first and what can be tested:
 - `CInclude/gapi.h`: the interface, prefix `gapi_`.
 - `Gapi/CMakeLists.txt`: the static library `gapi`, which links `ghal`. The kernel links both.
 - One backend per host: `Gapi/Dos32/gapi_dos32.c` and `Gapi/Linux/gapi_linux.c`. The Linux backend is not POSIX: it uses Linux services (D-Bus, systemd, CUPS). Later `Gapi/Win32` and `Gapi/GonWare`.
-- Code that is the same on every host goes to `Gapi/Common/` (`gapi_spell.c`, `gapi_hyphen.c`, `gapi_thes.c` with MyThes behind `gapi_mythes.cpp`, and `gapi_dict.c` with what their dictionaries share).
-- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`), `test_gapi_spell.c` (ctest `gapi.spell`), `test_gapi_hyphen.c` (ctest `gapi.hyphen`), `test_gapi_thes.c` (ctest `gapi.thes`).
+- Code that is the same on every host goes to `Gapi/Common/`.
+- Tests: `Port32/Tests/Gapi/test_gapi.c` (ctest `gapi.time`).
 
 ## 5. Decisions (2026-11-12)
 
@@ -142,120 +139,10 @@ Still open: command-line tools (`timedatectl`, `lpstat`) as a stopgap before the
 - ctest `gapi.dbus`: marshalling of every type, containers, skipping, type errors and overflow; on the system bus `Hello`, `GetId`, `ListNames`, `NameHasOwner`, `Peer.Ping` (the bus policy may deny it), errors for unknown services and methods, and timedate1's `Timezone`; one debug line to the journal.
 - It runs on all Linux builds, the cross builds through qemu-user against the host's bus.
 
-**Spelling** (`gapi_spell_*`, `Gapi/Common/gapi_spell.c`):
-- Since 2026-12-02 the spell library no longer uses these services: it
-  has upstream's own engine, OpenSpellGEOS, on every build (PLAN.md,
-  Spell library). They stay, with their tests, for what may want the
-  host's dictionaries. What follows is how they came about.
-- The spell library had no engine upstream: its calls into the
-  licensed engine are commented out in the asm. The engine is now
-  Hunspell (decided with the user, 2026-11-30), through its C interface.
-  The code is the same on every host. Only where the dictionaries are
-  differs: on Linux `$DICPATH`, then `/usr/share/hunspell` and
-  `/usr/share/myspell(/dicts)`; `gapi_spell_set_path` sets it (`;` on
-  dos32).
-- A dictionary is `<lang>.aff` with `<lang>.dic`. `gapi_spell_list`
-  lists the languages, and the first directory that has one wins.
-- Words are UTF-8. The backend converts them for dictionaries in UTF-8,
-  ISO8859-1 and ISO8859-15. Other encodings give `GHAL_ERR_FORMAT` on
-  opening. A word with a character the dictionary's encoding lacks is
-  not in it. The spell library will convert from the GEOS character
-  set (through the kernel's Latin-1 code page).
-- `gapi_spell_add` and `gapi_spell_remove` last until the speller is
-  closed. GEOS keeps the user's dictionary itself and adds its words
-  after opening.
-- Build: CMake option `GEOS_HUNSPELL` (on). It is used only if a
-  program for the target links with the host's library. That is true
-  today for amd64. Where it is not (the i386 build with `-m32`, the arm
-  cross builds, dos32), GAPI builds it from its sources (below).
-  Without it, every call is `GHAL_ERR_UNSUPPORTED`.
-- dos32: no Hunspell of the target exists, so GAPI builds it from its
-  sources with DJGPP's g++ and libstdc++ (`Gapi/CMakeLists.txt`):
-  `GEOS_HUNSPELL_SOURCE` names the unpacked release (hunspell-1.7.2 of
-  github.com/hunspell; not in the repository, e.g. in
-  `Local/thirdparty`). libhyphen and MyThes the same way
-  (`GEOS_HYPHEN_SOURCE`, `GEOS_MYTHES_SOURCE`). Any target with a GNU
-  compiler takes that way where it lacks a library: the i386 build
-  (its toolchain file gives C++ `-m32` too) and the arm cross builds as
-  well, whose tests find the cross compiler's `libstdc++.so` through
-  qemu-user (`-E LD_LIBRARY_PATH`, in the toolchain files).
-- DOS without long file names has 8.3 names and no case. A name longer
-  than eight characters is never looked for there (DOS would cut it
-  short and mix up `hyph_de_DE` with `hyph_de_AT`;
-  `gapi_dict_name_fits`), and the languages listed get the usual case
-  back (`de_DE` for `DE_DE.AFF`). The dictionaries' names (`de_DE.aff`)
-  fit; the patterns and thesauri have 8.3 names of their own
-  (`hy_de_DE.dic`, `th_de_DE.idx`). The dos32 tests get copies of their
-  dictionaries with such names (`Port32/Tests/CMakeLists.txt`), which
-  `Port32/tools/dosrun.sh` puts on the DOS disk with the program.
-- ctest `gapi.spell` uses its own dictionaries
-  (`Port32/Tests/Gapi/spell`: `gx_UT` in UTF-8, `gx_LA` the same in
-  ISO8859-1). It checks:
-  - the list and a list that does not fit;
-  - a missing language and a bad name;
-  - words with and without the suffix, umlauts and ß, and a character
-    outside Latin-1;
-  - a suggestion;
-  - a word added and removed.
-
-  Without Hunspell it checks that every call is `GHAL_ERR_UNSUPPORTED`.
-
-**Hyphenation** (`gapi_hyphen_*`, `Gapi/Common/gapi_hyphen.c`):
-- The spell library's hyphenator (`IH/ihCalls.asm`) is hollow upstream
-  too: `HyphenOpen` always fails. Its engine is now libhyphen (the
-  hyphenator of LibreOffice), through its C interface, the same on every
-  host. The patterns are `hyph_<lang>.dic`: on Linux `$DICPATH`, then
-  `/usr/share/hyphen` and `/usr/share/myspell(/dicts)`;
-  `gapi_hyphen_set_path` sets it. A language without its own patterns
-  takes those of the language alone (`hyph_nl.dic` for `nl_NL`).
-- `gapi_hyphen_points` gives the places a word may be broken as the
-  number of characters before each. Words are UTF-8 and lowered here
-  (libhyphen's patterns are lower case); the patterns' encodings are
-  those of `gapi_spell`. libhyphen counts in characters for patterns it
-  takes as UTF-8, in bytes for the others, also for UTF-8 patterns
-  whose first line has a byte order mark (`hyph_en_US.dic` on Gentoo):
-  those are counted back to characters.
-- Non-standard hyphenation (Schiff-fahrt from Schiffahrt) is left out:
-  GEOS only breaks a word, it does not change it.
-- Build: CMake option `GEOS_HYPHEN` (on), used as Hunspell is (libhyphen
-  has no pkg-config file: `find_library`). dos32 builds it from its
-  sources (`GEOS_HYPHEN_SOURCE`, hyphen-2.8.8; plain C). The 8.3 name of
-  `hyph_<lang>.dic` is `hy_<lang>.dic`.
-- ctest `gapi.hyphen` uses its own patterns (`Port32/Tests/Gapi/hyphen`:
-  `hyph_gx_UT` in UTF-8, `hyph_gx_LA` in ISO8859-1, `hyph_gx` in UTF-8
-  with a byte order mark), which break l-b, n-t, n-n and ü-n: the
-  places of words in upper and lower case and with umlauts, the end of
-  a word, places that do not all fit, the language alone, a missing
-  language and a bad name.
-
-**Thesaurus** (`gapi_thes_*`, `Gapi/Common/gapi_thes.c`):
-- The spell library's thesaurus (`ET/thes.asm`, H-M's `et`) is hollow
-  upstream too: `ThesaurusOpen` always fails. Its engine is now MyThes
-  (the thesaurus of LibreOffice). MyThes is C++: `gapi_mythes.cpp`
-  puts it behind a few C calls, the rest is C. The thesauri are
-  `th_<lang>_v2.idx/.dat` (also `th_<lang>`, `thes_<lang>`): on Linux
-  `$DICPATH`, then `/usr/share/mythes` and `/usr/share/myspell(/dicts)`;
-  `gapi_thes_set_path` sets it. A language without its own thesaurus
-  takes that of the language alone (`th_nl_v2` for `nl_NL`).
-- `gapi_thes_lookup` looks a word up as it is, else in lower case (the
-  index has most words in lower case, nouns too); the meanings and
-  synonyms of the last lookup are kept. `gapi_thes_meaning` gives the
-  part of speech (`(adj)`, `(noun)`, `(adv)`, `(verb)`, else other: the
-  German thesauri have none) and the number of synonyms,
-  `gapi_thes_synonym` a synonym without the notes in parentheses after
-  it (`(similar term)`, `(ugs.)`); a note before it stays. The
-  encodings are those of `gapi_spell`.
-- MyThes has no definitions. The spell library makes the text of a
-  meaning of its synonyms, as the asm's `DEFINITIONLESS_THESAURUS` did
-  of H-M's lists.
-- Build: CMake option `GEOS_MYTHES` (on), found by pkg-config and tried
-  as Hunspell is. It needs a C++ compiler for the target: a cross
-  build's is its toolchain's (`CMAKE_CXX_COMPILER` in the toolchain
-  files), never the host's. dos32 builds MyThes from its sources
-  (`GEOS_MYTHES_SOURCE`, mythes-1.2.5) with DJGPP's g++. The 8.3 name
-  of `th_<lang>_v2` is `th_<lang>`.
-- ctest `gapi.thes` uses its own thesauri (`Port32/Tests/Gapi/thes`:
-  `th_gx_UT_v2` in UTF-8, `th_gx` in ISO8859-1): meanings and parts of
-  speech, notes taken off, upper case, a word only in upper case, words
-  not there, a character the encoding lacks, a buffer too small, the
-  language alone, a missing language and a bad name.
+**Spelling, hyphenation, thesaurus:** no GAPI services. From
+2026-11-30 to 2026-12-02 the spell library had Hunspell, libhyphen and
+MyThes through `gapi_spell`, `gapi_hyphen` and `gapi_thes`; since then it
+has upstream's own engine, OpenSpellGEOS, with its data in
+`USERDATA\DICTS` on every build (PLAN.md, Spell library), and the
+services, their tests and the source builds of the three libraries are
+gone (decided with the user, 2026-12-02).

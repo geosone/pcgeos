@@ -243,7 +243,8 @@ Ordered by dependency, each with host-side tests under `linux`:
   step 54.
 - **Spell library.** The engine is upstream's OpenSpellGEOS (decided
   with the user 2026-12-02: on every build, as in the 16-bit one; from
-  2026-11-30 to then it was Hunspell, libhyphen and MyThes through GAPI).
+  2026-11-30 to then it was Hunspell, libhyphen and MyThes through GAPI;
+  those services are gone).
   Upstream's 16-bit library had no engine until 2026-11 (#1247, #1249,
   #1306): its calls into the licensed H-M engine were commented out.
   - The engine is plain C (`Library/Spell/Open/spellopen.c` with its
@@ -265,9 +266,6 @@ Ordered by dependency, each with host-side tests under `linux`:
     product's EN_US and DE_DE data (copied beside the tests);
     `library.spell.engine` runs upstream's own test of the engine
     (`Open/test_icgeos.test`).
-  - The GAPI services `gapi_spell`, `gapi_hyphen` and `gapi_thes` stay
-    (ctests `gapi.spell`, `gapi.hyphen`, `gapi.thes`), no longer used
-    by the spell library.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

@@ -276,8 +276,7 @@ void ghal_hostlock_leave(void)
 /* the stack against _STACKLOW; it is switched with the context.      */
 /* ------------------------------------------------------------------ */
 
-/* (as on POSIX: Hunspell's suggestions on the spell thread need more */
-/* than 64K) */
+/* (as on POSIX: the spell thread and others need more than 64K) */
 #define CTX_MIN_STACK (256u * 1024u)
 
 struct ghal_ctx {

@@ -72,16 +72,6 @@ static const char *const ghalExports[] = {
     "ghal_audio_open", "ghal_audio_close", "ghal_audio_pause",
     "ghal_audio_room", "ghal_audio_write", "ghal_audio_played",
     "ghal_audio_underruns", "ghal_audio_set_tap", "ghal_audio_backend",
-    /* the spell library's engine (Library/Spell/ICS/icgeospl.goc) */
-    "gapi_spell_set_path", "gapi_spell_list", "gapi_spell_open",
-    "gapi_spell_close", "gapi_spell_check", "gapi_spell_suggest",
-    "gapi_spell_add", "gapi_spell_remove",
-    /* the spell library's hyphenator (Library/Spell/IH/ihCalls.goc) */
-    "gapi_hyphen_set_path", "gapi_hyphen_open", "gapi_hyphen_close",
-    "gapi_hyphen_points",
-    /* the spell library's thesaurus (Library/Spell/ET/thes.goc) */
-    "gapi_thes_set_path", "gapi_thes_open", "gapi_thes_close",
-    "gapi_thes_lookup", "gapi_thes_meaning", "gapi_thes_synonym",
     NULL
 };
 /* gcc and clang require these of a freestanding environment */
