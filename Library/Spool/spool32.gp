@@ -14,7 +14,10 @@ name	spool.lib
 longname "Print Spool Library"
 tokenchars "SL00"
 tokenid 0
-type	process, library, single
+type	appl, library, process, single
+# (an application, as spool.gp: its threads reserve heap space,
+# GeodeRequestSpace)
+heapspace 6k
 class	SpoolProcClass
 entry	SpoolLibraryEntry
 library	geos

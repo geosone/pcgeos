@@ -40,15 +40,19 @@
  * in the core block (GC_heapSpace; the asm kept GHV_heapSpace in the
  * geode's private data).
  *
+ * An application may reserve more (GeodeRequestSpace: a SIG_RESERVATION
+ * handle, HE_size the K, freed with the geode) and give it back
+ * (GeodeReturnSpace).
+ *
  * Not yet: "noload" libraries, resources loaded on demand
- * (RESF_DISCARDED: all are built at once), the UI thread,
- * GeodeRequestSpace and GeodeReturnSpace (reservations).
+ * (RESF_DISCARDED: all are built at once), the UI thread.
  */
 #include "kernelC.h"
 #include "geodesVariable.h"
 #include "geodesMacro.h"
 #include "geosmod.h"
 #include <vm.h>
+#include <ec.h>
 #include "ghal.h"
 
 #include <string.h>
@@ -395,13 +399,13 @@ static int OwnedHandle(Handle h, HandleEntry *he, void *ctx)
     if (he->HE_owner == gh && h != gh &&
 	(he->HE_type == HT_MEM || he->HE_type == SIG_QUEUE ||
 	 he->HE_type == SIG_SAVED_BLOCK || he->HE_type == SIG_FILE ||
-	 he->HE_type == SIG_VM))
+	 he->HE_type == SIG_VM || he->HE_type == SIG_RESERVATION))
 	return (int) h;
     return 0;
 }
 
-/* the blocks, queues, saved-block entries, open files and VM files
- * the geode owns
+/* the blocks, queues, saved-block entries, open files, VM files and
+ * heap space reservations the geode owns
  * (not its core block) */
 static void FreeOwned(GeodeHandle gh)
 {
@@ -414,6 +418,7 @@ static void FreeOwned(GeodeHandle gh)
 	    GeodeFreeQueue(h);
 	    break;
 	case SIG_SAVED_BLOCK:
+	case SIG_RESERVATION:
 	    HandleFree(h);
 	    break;
 	case SIG_FILE:
@@ -823,6 +828,84 @@ static GeodeLoadError GeodeEnsureEnoughHeapSpace(GeodeAttrs attrs,
     /* paragraphs to K, rounded */
     *k = (word) ((p + 32) / 64);
     return GeodeEnsureEnoughHeapSpaceCore(*k, 0, alb);
+}
+
+/* (geodesConstant.def) a second, before space is asked for again */
+#define GEODE_REQUEST_SPACE_RETRY_WAIT_TIME	60
+
+/* GeodeAddSpace: to the geode's heap space (geode list locked) */
+static void GeodeAddSpace(GeodeHandle gh, sword k)
+{
+    GeodeCore *c = GeodeCoreOf(gh);
+
+    if (c)
+	c->GC_heapSpace = (word) (c->GC_heapSpace + k);
+}
+
+/* TRUE if an application is being detached transparently */
+static Boolean AnyDetaching(void)
+{
+    MemHandle mh = GCNListLockSystemBlock();
+    optr list = GCNListFindSystemList(mh, MANUFACTURER_ID_GEOWORKS,
+				KGCNSLT_TRANSPARENT_DETACH_IN_PROGRESS, FALSE);
+    Boolean any = list && ChunkArrayGetCount(list) != 0;
+
+    MemUnlockV(mh);
+    return any;
+}
+
+/*
+ * GeodeRequestSpace: `amount' K more heap space for the application gh,
+ * made as for loading one (without detaching gh itself); while others
+ * are still detaching, asked again after a while.  The reservation, or
+ * 0 if there is no room (or gh is no application).
+ */
+ReservationHandle _pascal GeodeRequestSpace(int amount, GeodeHandle gh)
+{
+    GeodeLoadError err;
+    ReservationHandle h;
+
+    ECCheckGeodeHandle(gh);
+    if (!(GeodeGetInfo(gh, GGIT_ATTRIBUTES, NULL) & GA_APPLICATION)) {
+#if ERROR_CHECK
+	KernelFatal(ILLEGAL_RESERVATION);
+#endif
+	return 0;
+    }
+    for (;;) {
+	GeodeLock();
+	err = GeodeEnsureEnoughHeapSpaceCore((word) amount, gh, 0);
+	if (err == GLE_OK) {
+	    GeodeAddSpace(gh, (sword) amount);
+	    h = HandleAlloc(SIG_RESERVATION, gh);
+	    HandleEntryOf(h)->HE_size = (word) amount;
+	    GeodeUnlock();
+	    return h;
+	}
+	GeodeUnlock();
+	if (!AnyDetaching())
+	    return 0;
+	TimerSleep(GEODE_REQUEST_SPACE_RETRY_WAIT_TIME);
+    }
+}
+
+/* GeodeReturnSpace: a reservation given back */
+void _pascal GeodeReturnSpace(ReservationHandle resv)
+{
+    HandleEntry *he;
+    GeodeHandle owner;
+    word k;
+
+#if ERROR_CHECK
+    ECCheckReservationHandle(resv);
+#endif
+    he = HandleEntryOf(resv);
+    owner = he->HE_owner;
+    k = he->HE_size;
+    HandleFree(resv);
+    GeodeLock();
+    GeodeAddSpace(owner, (sword) -(sword) k);
+    GeodeUnlock();
 }
 
 /*

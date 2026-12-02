@@ -2,7 +2,7 @@
  * geodesErrorCheck.c -- after geodesErrorCheck.asm:
  * ECCheckResourceHandle, ECCheckGeodeHandle, ECCheckProcessHandle,
  * ECCheckDriverHandle, ECCheckLibraryHandle, ECCheckQueueHandle,
- * ECCheckStack.
+ * ECCheckStack, ECCheckReservationHandle.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -14,3 +14,13 @@ void ECCheckDriverHandle(GeodeHandle gh)    { ECCheckHandleType(gh, HT_MEM, FALS
 void ECCheckLibraryHandle(GeodeHandle gh)   { ECCheckHandleType(gh, HT_MEM, FALSE); }
 void ECCheckQueueHandle(QueueHandle qh)	    { ECCheckHandleType(qh, SIG_QUEUE, FALSE); }
 void ECCheckStack(void)			    { }
+
+/* a heap space reservation (GeodeRequestSpace) of a geode */
+void ECCheckReservationHandle(ReservationHandle h)
+{
+    HandleEntry *he = HandleEntryPeek(h);
+
+    if (!he || he->HE_type != SIG_RESERVATION)
+	KernelFatal(ILLEGAL_RESERVATION);
+    ECCheckGeodeHandle(he->HE_owner);
+}

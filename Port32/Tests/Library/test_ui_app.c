@@ -474,6 +474,7 @@ int main(int argc, char **argv)
     {
 	sdword size = heapSize;
 	GeodeHandle gh;
+	ReservationHandle r2 = 0;
 	int k;
 
 	/* not even without uiapp: refused, uiapp left alone */
@@ -493,13 +494,34 @@ int main(int argc, char **argv)
 	WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 12);
 	CHECK(!Find("uiapp   ") && st->UAH_exited == 12);
 	CHECK(FileInStateExists(UA_TRANSPARENT_STATE_FILE));
+	/* a reservation of uaspace: made with room, refused without
+	 * (nothing left to detach), given back; one left to its exit */
 	heapSize = size;
+	if (gh) {
+	    word k = GeodeCoreOf(gh)->GC_heapSpace;
+	    ReservationHandle r;
+
+	    r = GeodeRequestSpace(50, gh);
+	    CHECK(r != 0 && GeodeCoreOf(gh)->GC_heapSpace == k + 50);
+	    heapSize = 350;
+	    CHECK(!GeodeRequestSpace(1000, gh));
+	    CHECK(GeodeCoreOf(gh)->GC_heapSpace == k + 50);
+	    heapSize = size;
+	    if (r)
+		GeodeReturnSpace(r);
+	    CHECK(GeodeCoreOf(gh)->GC_heapSpace == k);
+	    r2 = GeodeRequestSpace(20, gh);
+	    CHECK(r2 != 0 && HandleEntryOf(r2)->HE_type == SIG_RESERVATION);
+	}
 	heapSpaceLimitsEnforced = FALSE;
 	if (gh) {
 	    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(gh, 0),
 			 KMSG_META_DETACH, &dp, sizeof(dp), NULL, 0);
 	    WAIT_FOR(!Find("uaspace "));
 	    CHECK(!Find("uaspace "));
+	    /* its reservation freed with it */
+	    CHECK(!HandleEntryPeek(r2) ||
+		  HandleEntryPeek(r2)->HE_type != SIG_RESERVATION);
 	}
     }
     /* 25, 26 again: restored from that file, quit */

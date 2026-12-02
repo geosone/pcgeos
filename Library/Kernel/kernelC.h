@@ -136,7 +136,8 @@
     X(BAD_EXIT_FLAGS) \
     X(SYS_GET_INFO_BAD_PARAMETER) \
     X(NOT_VALID_MEMBER_OF_ENUMERATED_TYPE)	/* SysSubsystemType (EC) */ \
-    X(ILLEGAL_RESOURCE)	/* GeodeGetGeodeResourceHandle (EC) */
+    X(ILLEGAL_RESOURCE)	/* GeodeGetGeodeResourceHandle (EC) */ \
+    X(ILLEGAL_RESERVATION)	/* GeodeRequestSpace, GeodeReturnSpace */
 
 #define KFE_ENUM(name) name,
 typedef enum {
@@ -1134,6 +1135,7 @@ MemHandle FSDNewBatch(void);
 
 /* heapErrorCheck.c and fileEC.c */
 void ECCheckHandleType(Handle h, byte type, Boolean nullOk);
+void ECCheckReservationHandle(ReservationHandle h);
 
 /*
  * A place in the child list: the object whose field holds it (the

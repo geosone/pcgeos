@@ -3,8 +3,9 @@
  * it prints the queue's jobs one after the other and goes away with
  * the last; the last queue frees the print queue.
  *
- * Port32: no heap reservation (GeodeRequestSpace: the C kernel's heap
- * has no fixed size).
+ * The thread reserves heap space for its printing (GeodeRequestSpace,
+ * SPOOL_STANDARD_RESERVATION); without it the queue's jobs are removed
+ * with SERROR_RESERVATION_ERROR.
  */
 #include "spoolLocal.h"
 #include <string.h>
@@ -75,6 +76,7 @@ static void SpoolerLoop(ChunkHandle queue)
     ChunkHandle ch;
     QueueInfo *p;
     Boolean b;
+    ReservationHandle resv;
 
     memset(j, 0, sizeof(*j));
     j->SJI_qHan = queue;
@@ -83,6 +85,16 @@ static void SpoolerLoop(ChunkHandle queue)
      * looked at every second instead of every 15 (the ini is in memory) */
     while (!InitFileReadBoolean("spool", "noPrinting", &b) && b)
 	TimerSleep(60);
+
+    resv = GeodeRequestSpace(SPOOL_STANDARD_RESERVATION,
+			     GeodeGetProcessHandle());
+    if (!resv) {
+	SpoolErrorBox(SERROR_RESERVATION_ERROR, j->SJI_qHan);
+	StoppedByError(j);
+	while (!RemoveJob(j))
+	    ;
+	goto jumpOffBridge;
+    }
 
     j->SJI_pstate = MemAllocSetOwner(GeodeGetCodeProcessHandle(),
 				     sizeof(PState) + sizeof(JobParameters),
@@ -98,6 +110,8 @@ static void SpoolerLoop(ChunkHandle queue)
 
     /* the queue is locked: one queue less, or none */
     MemFree(j->SJI_pstate);
+    GeodeReturnSpace(resv);
+jumpOffBridge:
     if (--PQ()->PQ_numQueues == 0) {
 	MemHandle mh = queueHandle;
 	MemUnlockV(mh);
