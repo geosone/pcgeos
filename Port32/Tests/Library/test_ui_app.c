@@ -61,10 +61,10 @@
 #include <string.h>
 
 extern const unsigned char ui_geode[], uahost_geode[], uiapp_geode[],
-			   tspui_geode[], vidmem_geode[];
+			   uaspace_geode[], tspui_geode[], vidmem_geode[];
 extern const unsigned long ui_geode_size, uahost_geode_size,
-			   uiapp_geode_size, tspui_geode_size,
-			   vidmem_geode_size;
+			   uiapp_geode_size, uaspace_geode_size,
+			   tspui_geode_size, vidmem_geode_size;
 
 /* as uiapp.goh */
 enum {
@@ -217,6 +217,7 @@ int main(int argc, char **argv)
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("uahost", uahost_geode, uahost_geode_size);
     GeodeRegisterImage("uiapp", uiapp_geode, uiapp_geode_size);
+    GeodeRegisterImage("uaspace", uaspace_geode, uaspace_geode_size);
     GeodeRegisterImage("tspui", tspui_geode, tspui_geode_size);
     GeodeRegisterImage("vidmem", vidmem_geode, vidmem_geode_size);
     InitFileWriteString("ui", "generic", "ui");
@@ -438,28 +439,102 @@ int main(int argc, char **argv)
     CHECK(!FileInStateExists(UA_TRANSPARENT_STATE_FILE));
     printf("transparent: restored value %#x\n", st->UAH_lastData[UAE_VALUE]);
 
-    /* 4, 5: again, not on top; the UI detached */
-    step(4);
+    /* the heap size: [heapspace] (the test boots without KernelBoot) */
+    {
+	sdword size;
+
+	InitFileWriteBoolean("heapspace", "heapSpaceLimitsEnforced", FALSE);
+	InitHeapSize();
+	CHECK(!heapSpaceLimitsEnforced);
+	InitFileDeleteEntry("heapspace", "heapSpaceLimitsEnforced");
+	InitHeapSize();
+	CHECK(heapSpaceLimitsEnforced);
+	size = heapSize;
+	InitFileWriteInteger("heapspace", "heapAdjustment", (word) -100);
+	InitFileWriteInteger("heapspace", "concurrency", 5);
+	InitHeapSize();
+	/* one more application's reserve (32K + 50K) */
+	CHECK(heapSize == size - 100 - 82);
+	InitFileDeleteEntry("heapspace", "heapAdjustment");
+	InitFileDeleteEntry("heapspace", "concurrency");
+	InitHeapSize();
+	CHECK(heapSize == size);
+	printf("heap size: %ld K\n", (long) size);
+    }
+
+    /* 27, 28: uiapp up again, on the transparent detach list; uaspace
+     * (100K) loaded with too small a heap.  In use: the UI and uiapp,
+     * 160,000 bytes each (no heapspace given), 198K each with error
+     * checking (156K without); uaspace's 113K (100K). */
+    step(27);
     WAIT_FOR(ts->TSS_appOpenCompletes == 13 && ts->TSS_appNotBusy == 13 &&
 	     st->UAH_events[UAE_OPEN_APP] == 8);
-    printf("to top: %u\n", ts->TSS_appToTop);
-    CHECK(ts->TSS_appToTop == 12);
     CHECK(st->UAH_events[UAE_OPEN_APP] == 8);
+    step(28);
+    {
+	sdword size = heapSize;
+	GeodeHandle gh;
+	int k;
+
+	/* not even without uiapp: refused, uiapp left alone */
+	heapSize = 250;
+	gh = GeodeLoad("uaspace", GA_PROCESS | GA_APPLICATION, 0,
+		       PRIORITY_STANDARD, 0, &e);
+	CHECK(!gh && e == GLE_INSUFFICIENT_HEAP_SPACE);
+	for (k = 0; k < 10; k++)
+	    TimerSleep(1);
+	CHECK(Find("uiapp   ") && st->UAH_exited == 11);
+	/* without uiapp: loaded, uiapp detached transparently (it saves
+	 * itself to its transparent state file) */
+	heapSize = 350;
+	gh = GeodeLoad("uaspace", GA_PROCESS | GA_APPLICATION, 0,
+		       PRIORITY_STANDARD, 0, &e);
+	CHECK(gh != 0);
+	WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 12);
+	CHECK(!Find("uiapp   ") && st->UAH_exited == 12);
+	CHECK(FileInStateExists(UA_TRANSPARENT_STATE_FILE));
+	heapSize = size;
+	heapSpaceLimitsEnforced = FALSE;
+	if (gh) {
+	    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(gh, 0),
+			 KMSG_META_DETACH, &dp, sizeof(dp), NULL, 0);
+	    WAIT_FOR(!Find("uaspace "));
+	    CHECK(!Find("uaspace "));
+	}
+    }
+    /* 25, 26 again: restored from that file, quit */
+    step(25);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 14 && ts->TSS_appNotBusy == 14 &&
+	     st->UAH_events[UAE_OPEN_APP] == 9);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 9);
+    CHECK(st->UAH_lastData[UAE_OPEN_APP] & AAF_RESTORING_FROM_STATE);
+    step(26);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 13);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 13);
+    CHECK(!FileInStateExists(UA_TRANSPARENT_STATE_FILE));
+
+    /* 4, 5: again, not on top; the UI detached */
+    step(4);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 15 && ts->TSS_appNotBusy == 15 &&
+	     st->UAH_events[UAE_OPEN_APP] == 10);
+    printf("to top: %u\n", ts->TSS_appToTop);
+    CHECK(ts->TSS_appToTop == 14);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 10);
     step(5);
     WAIT_FOR(st->UAH_acks == 4 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
 			       GA_PROCESS));
     CHECK(st->UAH_acks == 4);
-    CHECK(!Find("uiapp   ") && st->UAH_exited == 12);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 14);
     CHECK(!(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) & GA_PROCESS));
     Events();
     /* uiapp detached, not quit */
-    CHECK(st->UAH_events[UAE_QUIT] == 20 && st->UAH_events[UAE_DETACH] == 8);
-    CHECK(st->UAH_events[UAE_CLOSE_APP] == 8 &&
-	  st->UAH_events[UAE_FINAL_DETACH] == 8);
+    CHECK(st->UAH_events[UAE_QUIT] == 25 && st->UAH_events[UAE_DETACH] == 10);
+    CHECK(st->UAH_events[UAE_CLOSE_APP] == 10 &&
+	  st->UAH_events[UAE_FINAL_DETACH] == 10);
     /* its state file of this detach */
     CHECK(StateFileExists());
-    /* the UI's application and the twelve uiapps shut down */
-    CHECK(ts->TSS_appShutdowns == 13);
+    /* the UI's application and the fourteen uiapps shut down */
+    CHECK(ts->TSS_appShutdowns == 15);
     CHECK(ts->TSS_fieldDetaches == 2);
 
     /* 6: the library stays */

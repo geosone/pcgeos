@@ -565,7 +565,8 @@ Not yet:
 
 - `noload` libraries;
 - resources loaded on demand (`RESF_DISCARDED`);
-- heapspace, the UI thread, `LCT_NEW_CLIENT_THREAD`;
+- the UI thread, `LCT_NEW_CLIENT_THREAD`;
+- `GeodeRequestSpace` and `GeodeReturnSpace` (heap space reservations);
 - freeing a geode's semaphores and timers;
 - `GeodeResolveOptrAt`.
 
@@ -8605,8 +8606,8 @@ Tested: ctests `library.spell`, `library.spell.engine`,
   HT_SYSTEM_HELP.
 - The transparent detach lists (GCNSLT_TRANSPARENT_DETACH, `_DA`,
   `_FULL_SCREEN_EXCL`) are kept up in the transparent launch mode
-  (`[uiFeatures] launchModel = 0`) only; the kernel's heap space check,
-  which detaches the applications on them, is not in C yet.
+  (`[uiFeatures] launchModel = 0`) only; the kernel's heap space check
+  detaches the applications on them (13ao).
 - In the transparent launch mode GenProcessClass restores an
   application opened without a data file from its transparent state
   file (`<permanent name and extension> (transparent)` in SP_STATE),
@@ -8633,6 +8634,41 @@ Tested: ctests `library.spell`, `library.spell.engine`,
   field. `HardIconBarFunction` is in `Internal/im.h`.
 
 Tested: ctest `library.ui.app` (steps 20 to 26).
+
+## 13ao. The heap space check (`Heap/heapInit.c`, `Geodes/geodesLoad.c`)
+
+As the asm (`InitHeapSize`, `GeodeEnsureEnoughHeapSpace`), with these
+differences:
+
+- The heap's size is the memory GHAL reports (`ghal_mem_get_info`,
+  total), in K, a dword; the asm took the heap between its start and end
+  in conventional memory. The `[heapspace]` keys apply as in the asm:
+  `docReserve` (32) and `execReserve` (50) per application times
+  `concurrency` (4), `sysReserve` (209) and `heapAdjustment` (0) come off;
+  `heapSpaceLimitsEnforced` (true) turns the check on. Without a size
+  from GHAL the check is off. `KernelBoot` reads them after the init
+  file is up.
+- An application's heap space (`GM_heapSpace`, paragraphs; 160,000 bytes
+  without) is kept in its core block (`GC_heapSpace`, K); the asm kept
+  `GHV_heapSpace` in the geode's private data. The error checking
+  variant adds an eighth, twice, as the asm.
+- When the applications' total would exceed the size, the applications
+  on `GCNSLT_TRANSPARENT_DETACH`, then (for an application that is not a
+  desk accessory) `..._FULL_SCREEN_EXCL`, then `..._DA` are counted
+  first, and only if they make enough room are they sent
+  `MSG_META_TRANSPARENT_DETACH` (queued), put at the lowest priority and
+  on `GCNSLT_TRANSPARENT_DETACH_IN_PROGRESS`. Otherwise the load fails
+  with `GLE_INSUFFICIENT_HEAP_SPACE`. Before a load, those still
+  detaching get `PRIORITY_UI` and the loading thread yields to them.
+- The check runs inside `GeodeLoadLow` once the image's attributes are
+  known, before the libraries are loaded; the asm ran it after reading
+  the geode header.
+- Not yet: `GeodeRequestSpace`, `GeodeReturnSpace`.
+
+Tested: ctest `library.ui.app`: `InitHeapSize` with `[heapspace]` keys;
+an application (`uaspace`, `heapspace 100k`) refused while uiapp alone
+would not make room, then loaded with uiapp detached transparently to its
+transparent state file, which restores it.
 
 ## 14. Open
 

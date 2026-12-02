@@ -31,8 +31,18 @@
  * A driver gets DR_INIT once it is loaded and DR_EXIT before it is
  * freed (geodesDriver.c).
  *
- * Not yet: "noload" libraries, resources loaded on demand (RESF_DISCARDED: all are built
- * at once), heapspace and the UI thread.
+ * Heap space (as in the asm): an application declares the heap it
+ * needs ("heapspace", HEAP_DEFAULT_SPACE_REQUIRED_FOR_GEODE without);
+ * with [heapspace] heapSpaceLimitsEnforced, one that would take the
+ * applications' total over the heap's size (heapInit.c) first makes
+ * room by detaching applications on the transparent detach lists, else
+ * it is not loaded (GLE_INSUFFICIENT_HEAP_SPACE).  The amount is kept
+ * in the core block (GC_heapSpace; the asm kept GHV_heapSpace in the
+ * geode's private data).
+ *
+ * Not yet: "noload" libraries, resources loaded on demand
+ * (RESF_DISCARDED: all are built at once), the UI thread,
+ * GeodeRequestSpace and GeodeReturnSpace (reservations).
  */
 #include "kernelC.h"
 #include "geodesVariable.h"
@@ -600,7 +610,8 @@ typedef struct {
 #define MAX_LIBRARIES	32
 
 static GeodeLoadError Probe(const void *image, dword size, char *name,
-			    GeodeAttrs *attrs, LibraryNeed *libs, word *nlibs)
+			    GeodeAttrs *attrs, word *heapSpace,
+			    LibraryNeed *libs, word *nlibs)
 {
     ghal_module *m;
     const GeosModuleInfo *info;
@@ -619,6 +630,7 @@ static GeodeLoadError Probe(const void *image, dword size, char *name,
     memcpy(name, info->GM_name, GEODE_NAME_SIZE);
     memcpy(name + GEODE_NAME_SIZE, info->GM_ext, GEODE_NAME_EXT_SIZE);
     *attrs = info->GM_attrs;
+    *heapSpace = info->GM_heapSpace;
     *nlibs = info->GM_libraryCount;
     for (i = 0; i < *nlibs; i++) {
 	const GeosModuleLibrary *l = &info->GM_libraries[i];
@@ -630,6 +642,226 @@ static GeodeLoadError Probe(const void *image, dword size, char *name,
     }
     ghal_module_unload(m);
     return GLE_OK;
+}
+
+/* ---------------------------------------------------------------------
+ * Heap space (GeodeEnsureEnoughHeapSpace ... GeodeSetHeapSpaceUsedByGeode)
+ * ------------------------------------------------------------------- */
+
+/* (kernelConstant.def) 160,000 bytes, in paragraphs */
+#define HEAP_DEFAULT_SPACE_REQUIRED_FOR_GEODE	(160000 / 16)
+
+/* GeodeGetHeapSpaceUsedByGeode: the declared amount in K (EC: an eighth
+ * more) */
+static dword GeodeGetHeapSpaceUsedByGeode(GeodeHandle gh)
+{
+    dword k = CORE(gh)->GC_heapSpace;
+
+#if ERROR_CHECK
+    k += k >> 3;
+#endif
+    return k;
+}
+
+/* GeodeGetTotalHeapSpaceInUse: of all applications, K (geode list
+ * locked) */
+static dword GeodeGetTotalHeapSpaceInUse(void)
+{
+    GeodeHandle g;
+    dword total = 0;
+
+    for (g = geodeListPtr; g; g = CORE(g)->GC_next)
+	if (CORE(g)->GC_attrs & GA_APPLICATION)
+	    total += GeodeGetHeapSpaceUsedByGeode(g);
+    return total;
+}
+
+/* GeodeThreadModify: the priority of the process's threads (its UI
+ * thread too, if it has one) */
+static void GeodeThreadModify(GeodeHandle gh, word prio,
+			      ThreadModifyFlags flags)
+{
+    ThreadHandle th = ProcInfo(gh);
+
+    if (th)
+	ThreadModify(th, prio, flags);
+    if (CORE(gh)->GC_uiThread)
+	ThreadModify(CORE(gh)->GC_uiThread, prio, flags);
+}
+
+/* GeodeTransparentDetach: the application of the object, at the lowest
+ * priority, on the list of those being detached, told to go (queued: the
+ * application may be the one that is loading) */
+static void GeodeTransparentDetach(optr list, optr app)
+{
+    GeodeHandle owner = MemOwner(OptrToHandle(app));
+    MemHandle mh = OptrToHandle(list);
+    optr inProgress;
+
+    GeodeThreadModify(owner, PRIORITY_LOWEST, TMF_BASE_PRIO);
+    inProgress = GCNListFindSystemList(mh, MANUFACTURER_ID_GEOWORKS,
+				KGCNSLT_TRANSPARENT_DETACH_IN_PROGRESS, TRUE);
+    (void) GCNListAddToList(ConstructOptr(owner, 0), inProgress);
+    CObjMessageP(MF_FORCE_QUEUE, app, KMSG_META_TRANSPARENT_DETACH, NULL, 0,
+		 NULL, 0);
+}
+
+#define MAX_DETACHABLE	64
+
+/*
+ * HEOS_check over one list: the applications on it that may go (not the
+ * one asking, not one already going) count against what is needed;
+ * with `detach' they are told to go.  TRUE once enough (need <= size).
+ * (The items are copied first: a detach adds to a list of the block.)
+ */
+static Boolean CheckList(MemHandle mh, word listType, dword *need,
+			 GeodeHandle current, Boolean detach)
+{
+    optr list = GCNListFindSystemList(mh, MANUFACTURER_ID_GEOWORKS,
+				      listType, FALSE);
+    optr items[MAX_DETACHABLE];
+    word n, i;
+
+    if (!list)
+	return FALSE;
+    n = ChunkArrayGetCount(list);
+    if (n > MAX_DETACHABLE)
+	n = MAX_DETACHABLE;
+    for (i = 0; i < n; i++)
+	memcpy(&items[i], &((GCNListElement *)
+			    ChunkArrayElementToPtr(list, i, NULL))->GCNLE_item,
+	       sizeof(optr));
+    for (i = 0; i < n; i++) {
+	GeodeHandle owner = MemOwner(OptrToHandle(items[i]));
+	optr inProgress;
+
+	if (owner == current)
+	    continue;
+	inProgress = GCNListFindSystemList(mh, MANUFACTURER_ID_GEOWORKS,
+				KGCNSLT_TRANSPARENT_DETACH_IN_PROGRESS, FALSE);
+	if (inProgress &&
+	    GCNListFindItemInList(ConstructOptr(owner, 0), inProgress))
+	    continue;
+	*need -= GeodeGetHeapSpaceUsedByGeode(owner);
+	if (detach)
+	    GeodeTransparentDetach(list, items[i]);
+	if ((sdword) *need <= heapSize)
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * LookForHeapSpace: room from the detachable applications, the full
+ * screen ones first; then, for a full screen application being
+ * launched, the top full screen one; then the desk accessories.  TRUE
+ * if there would be enough.
+ */
+static Boolean LookForHeapSpace(MemHandle mh, dword need, GeodeHandle current,
+				MemHandle alb, Boolean detach)
+{
+    if (CheckList(mh, KGCNSLT_TRANSPARENT_DETACH, &need, current, detach))
+	return TRUE;
+    if (!current) {
+	Boolean da = FALSE;
+
+	if (alb) {
+	    KernelAppLaunchHead *a = MemLock(alb);
+
+	    da = (a->KALB_launchFlags & KALF_DESK_ACCESSORY) != 0;
+	    MemUnlock(alb);
+	}
+	if (!da && CheckList(mh, KGCNSLT_TRANSPARENT_DETACH_FULL_SCREEN_EXCL,
+			     &need, current, detach))
+	    return TRUE;
+    }
+    return CheckList(mh, KGCNSLT_TRANSPARENT_DETACH_DA, &need, current,
+		     detach);
+}
+
+/*
+ * GeodeEnsureEnoughHeapSpaceCore: `k' more K for the applications; room
+ * made if the total would exceed the heap's size (`current': the geode
+ * asking, 0 for one being loaded with the launch block `alb').
+ */
+static GeodeLoadError GeodeEnsureEnoughHeapSpaceCore(dword k,
+						     GeodeHandle current,
+						     MemHandle alb)
+{
+    dword need;
+    MemHandle mh;
+    GeodeLoadError err = GLE_OK;
+
+    if (!heapSpaceLimitsEnforced)
+	return GLE_OK;
+    need = GeodeGetTotalHeapSpaceInUse() + k;
+    if ((sdword) need <= heapSize)
+	return GLE_OK;
+    mh = GCNListLockSystemBlock();
+    /* first only count, then detach */
+    if (!LookForHeapSpace(mh, need, current, alb, FALSE) ||
+	!LookForHeapSpace(mh, need, current, alb, TRUE))
+	err = GLE_INSUFFICIENT_HEAP_SPACE;
+    MemUnlockV(mh);
+    return err;
+}
+
+/* GeodeEnsureEnoughHeapSpace: for an application, its heap space (in
+ * paragraphs, 0: the default) in K into *k */
+static GeodeLoadError GeodeEnsureEnoughHeapSpace(GeodeAttrs attrs,
+						 word paras, MemHandle alb,
+						 word *k)
+{
+    dword p = paras ? paras : HEAP_DEFAULT_SPACE_REQUIRED_FOR_GEODE;
+
+    *k = 0;
+    if (!(attrs & GA_APPLICATION))
+	return GLE_OK;
+#if ERROR_CHECK
+    p += p >> 3;
+#endif
+    /* paragraphs to K, rounded */
+    *k = (word) ((p + 32) / 64);
+    return GeodeEnsureEnoughHeapSpaceCore(*k, 0, alb);
+}
+
+/*
+ * GeodeGetRidOfTransparentlyDetachingAppsNow: the applications still
+ * being detached get a high priority, and this thread lets them run a
+ * moment, before space is looked for.
+ */
+static void GeodeGetRidOfTransparentlyDetachingAppsNow(void)
+{
+    MemHandle mh;
+    optr list;
+    word n = 0, i, prio;
+
+    if (!heapSpaceLimitsEnforced)
+	return;
+    mh = GCNListLockSystemBlock();
+    list = GCNListFindSystemList(mh, MANUFACTURER_ID_GEOWORKS,
+				 KGCNSLT_TRANSPARENT_DETACH_IN_PROGRESS, FALSE);
+    if (list) {
+	n = ChunkArrayGetCount(list);
+	GeodeLock();
+	for (i = 0; i < n; i++) {
+	    optr item;
+
+	    memcpy(&item, &((GCNListElement *)
+			    ChunkArrayElementToPtr(list, i, NULL))->GCNLE_item,
+		   sizeof(item));
+	    if (GeodeCoreOf(OptrToHandle(item)))
+		GeodeThreadModify(OptrToHandle(item), PRIORITY_UI,
+				  TMF_BASE_PRIO);
+	}
+	GeodeUnlock();
+    }
+    MemUnlockV(mh);
+    if (!n)
+	return;
+    prio = TGI_PRIORITY(ThreadGetInfo(0, TGIT_PRIORITY_AND_USAGE));
+    ThreadModify(0, PRIORITY_IDLE, TMF_BASE_PRIO);
+    ThreadModify(0, prio, TMF_BASE_PRIO);
 }
 
 static ThreadHandle StartProcess(GeodeHandle gh, const GeosModuleInfo *info,
@@ -665,7 +897,7 @@ GeodeHandle GeodeLoadLow(const char *fileName, GeodeAttrs attrMatch,
     GeodeHandle libs[MAX_LIBRARIES], gh;
     char name[NAME_LEN];
     GeodeAttrs attrs;
-    word nlibs = 0, i;
+    word nlibs = 0, i, heapParas = 0, heapK = 0;
     int img;
     const void *image;
     void *file = NULL;
@@ -688,7 +920,7 @@ GeodeHandle GeodeLoadLow(const char *fileName, GeodeAttrs attrMatch,
 	if (!file)
 	    return 0;
     }
-    *err = Probe(image, size, name, &attrs, need, &nlibs);
+    *err = Probe(image, size, name, &attrs, &heapParas, need, &nlibs);
     if (*err != GLE_OK)
 	goto freeFile;
     if ((attrs & attrMatch) != attrMatch || (attrs & attrNoMatch)) {
@@ -711,6 +943,13 @@ GeodeHandle GeodeLoadLow(const char *fileName, GeodeAttrs attrMatch,
 	    goto freeFile;
 	}
     }
+
+    /* room on the heap for an application (appInfo: its launch block) */
+    *err = GeodeEnsureEnoughHeapSpace(attrs, heapParas,
+				      (attrs & GA_APPLICATION) ?
+				      (MemHandle) appInfo : 0, &heapK);
+    if (*err != GLE_OK)
+	goto freeFile;
 
     /* the libraries first: the module imports from them */
     for (i = 0; i < nlibs; i++) {
@@ -763,6 +1002,7 @@ GeodeHandle GeodeLoadLow(const char *fileName, GeodeAttrs attrMatch,
     c->GC_attrs = attrs;
     c->GC_refCount = 2;			/* one for the duration of the load */
     c->GC_parentProcess = GeodeGetProcessHandle();
+    c->GC_heapSpace = heapK;
     c->GC_libraryCount = nlibs;
     memcpy(c->GC_libraries, libs, nlibs * sizeof(GeodeHandle));
     nlibs = 0;				/* the core block has them now */
@@ -826,6 +1066,8 @@ GeodeHandle GeodeLoad(const char *name, GeodeAttrs attrMatch,
     GeodeLoadError e;
     GeodeHandle gh;
 
+    /* those still detaching hurried along first */
+    GeodeGetRidOfTransparentlyDetachingAppsNow();
     GeodeLock();
     gh = GeodeLoadLow(name, attrMatch, attrNoMatch, priority, appInfo, &e);
     GeodeUnlock();

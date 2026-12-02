@@ -479,6 +479,18 @@ static optr SystemList(MemHandle mh, ManufacturerID manufID, word listType,
     return list ? ConstructOptr(mh, list) : 0;
 }
 
+/* FindGCNList: for the kernel's own walks of a system list */
+MemHandle GCNListLockSystemBlock(void)
+{
+    return LockSystem();
+}
+
+optr GCNListFindSystemList(MemHandle mh, ManufacturerID manufID,
+			   word listType, Boolean create)
+{
+    return SystemList(mh, manufID, listType, create);
+}
+
 /* TRUE if added; the list's status goes to the object after the lists
  * are unlocked */
 Boolean GCNListAdd(optr OD, ManufacturerID manufID, word listType)

@@ -49,7 +49,7 @@ geos_test_program(test_ui_system EMBED ui uisys tspui vidmem)
 geos_add_test(library.ui.system test_ui_system)
 
 # an application's life: GenProcessClass, GenApplicationClass
-geos_test_program(test_ui_app EMBED ui uahost uiapp tspui vidmem)
+geos_test_program(test_ui_app EMBED ui uahost uiapp uaspace tspui vidmem)
 geos_add_test(library.ui.app test_ui_app)
 
 # the Motif specific UI (Library/SpecUI) on the host video driver: the

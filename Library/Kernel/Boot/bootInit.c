@@ -191,6 +191,7 @@ GeodeHandle KernelBoot(const char *topHostPath, const char *cmdTail,
     FileSetTopHostPath(topHostPath);
     FileSetStandardPath(SP_TOP);
     ActiveFile();
+    InitHeapSize();
     FSDLoadPrimary();
     FileInitStdPaths();
     LoadPowerDriver();

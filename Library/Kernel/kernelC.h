@@ -432,6 +432,7 @@ KEvent *EventOf(EventHandle ev);
 #define KMSG_META_GCN_LIST_SEND			39
 #define KMSG_META_GCN_LIST_DESTROY		40
 #define KMSG_META_GCN_LIST_FIND_ITEM		60
+#define KMSG_META_TRANSPARENT_DETACH		61
 #define KMSG_META_ATTACH			5
 #define KMSG_META_DETACH			6
 #define KMSG_META_DETACH_COMPLETE		7
@@ -642,6 +643,16 @@ Boolean GCNListRemove(optr OD, ManufacturerID manufID, word listType);
 word GCNListSend(ManufacturerID manufID, word listType, EventHandle event,
 		 MemHandle dataBlock, GCNListSendFlags flags);
 void GCNListClearList(ManufacturerID manufID, word listType);
+/* the block of the system lists locked (MemPLock; MemUnlockV it) and
+ * one of its lists, or 0 (FindGCNList) */
+MemHandle GCNListLockSystemBlock(void);
+optr GCNListFindSystemList(MemHandle mh, ManufacturerID manufID,
+			   word listType, Boolean create);
+/* system lists the kernel uses (gcnlist.goh) */
+#define KGCNSLT_TRANSPARENT_DETACH			20
+#define KGCNSLT_TRANSPARENT_DETACH_DA			22
+#define KGCNSLT_TRANSPARENT_DETACH_IN_PROGRESS		26
+#define KGCNSLT_TRANSPARENT_DETACH_FULL_SCREEN_EXCL	28
 /* lists in a block: a list of lists */
 ChunkHandle GCNListCreateBlock(MemHandle mh);
 Boolean GCNListAddToBlock(optr OD, ManufacturerID manufID, word listType,
@@ -768,6 +779,8 @@ typedef struct {
     ThreadHandle	GC_uiThread;	/* runs VM_SAVED_UI blocks (PH_uiThread;
 					 * 0: the process thread) */
     word		GC_uiData;	/* GeodeGet/SetUIData (PH_uiData) */
+    word		GC_heapSpace;	/* the heap space of an application,
+					 * K (GHV_heapSpace) */
     word		*GC_privData;	/* geode private data (geodesPriv.c) */
     word		GC_privWords;
     GeodeHandle		GC_parentProcess;	/* the process that loaded it
@@ -816,6 +829,22 @@ word ImGetScreenSaverDelay(void);
 /* geodesLoad.c: the lock of the geode list (reentrant) */
 void GeodeLock(void);
 void GeodeUnlock(void);
+
+/* the heap space scheme (heapInit.c, geodesLoad.c): the heap's size
+ * for applications in K, whether it is enforced ([heapspace]) */
+extern sdword heapSize;
+extern Boolean heapSpaceLimitsEnforced;
+void InitHeapSize(void);
+/* the start of an AppLaunchBlock (alb.goh), for the heap space check */
+typedef struct {
+    PathName		KALB_fileName;
+    FileLongName	KALB_stateFile;
+    DiskHandle		KALB_diskHandle;
+    byte		KALB_savedDiskData[1];
+    word		KALB_appMode;
+    byte		KALB_launchFlags;
+} KernelAppLaunchHead;
+#define KALF_DESK_ACCESSORY	0x20	/* ALF_DESK_ACCESSORY (ui.goh) */
 /* geodesLoad.c: find a loaded geode by the first `n' characters of its
  * permanent name and extension; the caller holds the geode lock */
 GeodeHandle GeodeFindLow(const char *name, word n, GeodeAttrs attrMatch,
