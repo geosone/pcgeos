@@ -8732,7 +8732,8 @@ DOS16 layout.
 The objects of the controllers' `.ui` files are made by uic -g of
 `UI/uiManager.ui` (`Library/User/CMakeLists.txt`), only the resources
 whose classes are in C so far (`AppTCMonikerResource`, `ControlStrings`,
-`GenEditControlUI`, `GenEditControlToolboxUI`); the tool icons come of
+`GenEditControlUI`, `GenEditControlToolboxUI`, `GenPageControlUI`,
+`GenPageControlToolboxUI`); the tool icons come of
 the PCX files (`Art/`).
 
 - `GenEditControlClass` (`uiEdit.goc` beside `uiEdit.asm`): undo, cut,
@@ -8742,14 +8743,23 @@ the PCX files (`Art/`).
   chain's title and the suffix; the alternate shortcuts of `[uiFeatures]
   altEditKeys`. `MSG_GEC_LAUNCH_CLIP_ART` and `_CHAR_MAP` are now in
   `gEditCC.goh` (they were in the asm's class only).
-- Not yet: the view, tool, page and display controllers and the express
-  menu (`uiView`, `uiTool`, `uiPage`, `uiDispCtrl`, `uiExpress`).
+- `GenPageControlClass` (`uiPage.goc` beside `uiPage.asm`): next,
+  previous, first and last page, the go to page dialog and tool, enabled
+  by the page state notification kept in
+  `TEMP_GEN_PAGE_CONTROL_PAGE_STATE`. `gPageCC.goh` now has the asm's
+  `MSG_PC_FIRST_PAGE`, `MSG_PC_LAST_PAGE` and the vardata, and
+  `MSG_PC_GOTO_PAGE` takes the value's apply parameters
+  (`GEN_VALUE_APPLY_MSG`).
+- Not yet: the view, tool and display controllers and the express menu
+  (`uiView`, `uiTool`, `uiDispCtrl`, `uiExpress`).
 
 Tested: ctest `library.ui.boot` (steps 398 to 401): the controller's
 dialog with a text object as output; its triggers enabled by the
 selection; copied through the trigger and pasted through the
 controller; the undo moniker of an undo state, and of one that cannot
-be undone.
+be undone. Steps 402 to 404: the page controller's dialog with an
+object as output; its triggers enabled by the page state; next page by
+its trigger, the last page, a page by the go to page value.
 
 ## 14. Open
 

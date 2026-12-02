@@ -36,6 +36,7 @@
 @include <Objects/styles.goh>
 @include <Objects/Text/tCtrlC.goh>
 @include <Objects/gEditCC.goh>
+@include <Objects/gPageCC.goh>
 @include <spell.goh>
 @include <Objects/colorC.goh>
 @include <ruler.goh>
@@ -320,6 +321,8 @@ typedef struct {
      * (step 312); 32 sized as desired, as large again */
     word		UBS_fsc;
     word		UBS_gec;
+    word		UBS_gpc;
+    word		UBS_pages[4];	/* next, previous, last page asked for */
 } UBState;
 
 UBState ubState;
@@ -422,6 +425,25 @@ static optr ubFakeDoc;
 static optr ubDefDlg;
 static optr ubPrimary2;
 static optr ubStyleText;	/* the target of steps 329 to 332 */
+static optr ubPaged;	/* the page controller's output (steps 402 to 404) */
+
+/* a page state told to the page controller */
+static void UBNotifyPages(optr c, word first, word last, word current)
+{
+    MemHandle nb = MemAlloc(sizeof(NotifyPageStateChange), HF_DYNAMIC,
+			    HAF_ZERO_INIT);
+    NotifyPageStateChange *n = MemLock(nb);
+
+    n->NPSC_firstPage = first;
+    n->NPSC_lastPage = last;
+    n->NPSC_currentPage = current;
+    MemUnlock(nb);
+    MemInitRefCount(nb, 1);
+    /* (the block freed by the controller, MetaClass) */
+    @call c::MSG_META_NOTIFY_WITH_DATA_BLOCK(MANUFACTURER_ID_GEOWORKS,
+					     GWNT_PAGE_STATE_CHANGE, nb);
+}
+
 static optr ubCtlText;	/* the target of steps 333 to 336 */
 static word ubFcFont;	/* the font chosen in step 342 */
 
@@ -541,6 +563,31 @@ static word ubAnswer;
 @class UBCtlClass, GenControlClass;
 @endc
 @classdecl UBCtlClass;
+
+/* the output of the page controller (steps 402 to 404): what it is asked
+ * for */
+@class UBPagedClass, MetaClass;
+@endc
+@classdecl UBPagedClass;
+
+@method UBPagedClass, MSG_META_PAGED_OBJECT_NEXT_PAGE
+{
+    (void) pself; (void) oself;
+    ubState.UBS_pages[0]++;
+}
+
+@method UBPagedClass, MSG_META_PAGED_OBJECT_PREVIOUS_PAGE
+{
+    (void) pself; (void) oself;
+    ubState.UBS_pages[1]++;
+}
+
+@method UBPagedClass, MSG_META_PAGED_OBJECT_GOTO_PAGE
+{
+    (void) pself; (void) oself;
+    ubState.UBS_pages[2] = page;
+    ubState.UBS_pages[3]++;
+}
 
 static GCNListType ubCtlLists[] = {
     { MANUFACTURER_ID_GEOWORKS,
@@ -1074,6 +1121,13 @@ static word ubColorOuts;
 }
 /* the edit controller of the UI (in no tree until step 398), its output
  * a text object of the steps */
+/* the page controller of the UI (in no tree until step 402) */
+@object GenPageControlClass UBGPC = {
+    GI_states = @default & ~GS_USABLE;
+    GI_visMoniker = "Page";
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = GIA_NOT_USER_INITIATABLE;
+}
 @object GenEditControlClass UBGEC = {
     GI_states = @default & ~GS_USABLE;
     GI_visMoniker = "Edit";
@@ -7130,6 +7184,86 @@ static void UBClickMenu(word n)
 	@call UBApp::MSG_GEN_REMOVE_CHILD(c, 0);
 	@call ubCtlText::MSG_META_OBJ_FREE();
 	ubCtlText = 0;
+	break;
+    }
+    case 402: {
+	/* the page controller (a dialog), its output an object that
+	 * notes what it is asked for; told pages 1 to 5, on page 1 */
+	optr p, c = @UBGPC;
+
+	ubState.UBS_gpc = 0;
+	memset(ubState.UBS_pages, 0, sizeof(ubState.UBS_pages));
+	p = ObjInstantiate(OptrToHandle(c), (ClassStruct *) &UBPagedClass);
+	ubPaged = p;
+	ObjLockObjBlock(OptrToHandle(c));
+	((GenControlInstance *) ObjDerefGen(c))->GCI_output = p;
+	MemUnlock(OptrToHandle(c));
+	@call UBApp::MSG_GEN_ADD_CHILD(c, CCO_LAST);
+	@call c::MSG_GEN_SET_USABLE(VUM_NOW);
+	@call c::MSG_GEN_INTERACTION_INITIATE();
+	@call c::MSG_GEN_UPDATE_VISUAL(VUM_NOW);
+	UBNotifyPages(c, 1, 5, 1);
+	break;
+    }
+    case 403: {
+	/* the default features: go to page, next, previous; next on,
+	 * previous off; the value's range and page; next asked for by
+	 * its trigger, the last page by the message, page 3 by the
+	 * value; told it is on the last page */
+	optr c = @UBGPC;
+	optr go, next, prev, range = 0;
+	WWFixedAsDWord max;
+
+	go = @call c::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	next = @call c::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+	prev = @call c::MSG_GEN_FIND_CHILD_AT_POSITION(2);
+	if (@call c::MSG_GEN_COUNT_CHILDREN() == 3 && go && next && prev)
+	    ubState.UBS_gpc |= 1;
+	if (next && @call next::MSG_GEN_GET_ENABLED() &&
+	    prev && !@call prev::MSG_GEN_GET_ENABLED() &&
+	    go && @call go::MSG_GEN_GET_ENABLED())
+	    ubState.UBS_gpc |= 2;
+	if (go)
+	    range = @call go::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	if (range) {
+	    max = @call range::MSG_GEN_VALUE_GET_MAXIMUM();
+	    if (IntegerOf(max) == 5 &&
+		@call range::MSG_GEN_VALUE_GET_INTEGER_VALUE() == 1)
+		ubState.UBS_gpc |= 4;
+	}
+	if (next)
+	    @call next::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	@call c::MSG_PC_LAST_PAGE();
+	if (ubState.UBS_pages[0] == 1 && ubState.UBS_pages[3] == 1 &&
+	    ubState.UBS_pages[2] == 5)
+	    ubState.UBS_gpc |= 8;
+	if (range) {
+	    @call range::MSG_GEN_VALUE_SET_INTEGER_VALUE(3, FALSE);
+	    /* (as the user changed it: applied only if modified) */
+	    @call range::MSG_GEN_VALUE_SET_MODIFIED_STATE(TRUE);
+	    @call range::MSG_GEN_APPLY();
+	}
+	UBNotifyPages(c, 1, 5, 5);
+	break;
+    }
+    case 404: {
+	/* (told) page 3 asked for; next off, previous on; the
+	 * controller taken down */
+	optr c = @UBGPC;
+	optr next, prev;
+
+	if (ubState.UBS_pages[3] == 2 && ubState.UBS_pages[2] == 3)
+	    ubState.UBS_gpc |= 16;
+	next = @call c::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+	prev = @call c::MSG_GEN_FIND_CHILD_AT_POSITION(2);
+	if (next && !@call next::MSG_GEN_GET_ENABLED() &&
+	    prev && @call prev::MSG_GEN_GET_ENABLED())
+	    ubState.UBS_gpc |= 32;
+	(void) @call c::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	@call c::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call UBApp::MSG_GEN_REMOVE_CHILD(c, 0);
+	@call ubPaged::MSG_META_OBJ_FREE();
+	ubPaged = 0;
 	break;
     }
     case 326: {

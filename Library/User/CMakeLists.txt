@@ -24,7 +24,8 @@ geos_get_sources(_ui_goc ui_goc)
 geos_uic(uiManager ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
          PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManagerUI.goh
          RESOURCES AppTCMonikerResource ControlStrings GenEditControlUI
-                   GenEditControlToolboxUI
+                   GenEditControlToolboxUI GenPageControlUI
+                   GenPageControlToolboxUI
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
          DEPENDS user_art)
 geos_geode(ui GP ui32.gp GOC ${_ui_goc} ${uiManager_UI_GOC}

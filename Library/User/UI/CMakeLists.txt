@@ -2,4 +2,5 @@
 # (the objects of their .ui files: ../CMakeLists.txt, uic -g).
 geos_sources(ui_goc
   uiMain.goc
-  uiEdit.goc)
+  uiEdit.goc
+  uiPage.goc)

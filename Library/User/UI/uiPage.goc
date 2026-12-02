@@ -1,0 +1,212 @@
+/*
+ * uiPage.goc -- after uiPage.asm: GenPageControlClass, the next,
+ * previous, first and last page triggers and the go to page dialog and
+ * tool.  The page state notification (first, last, current page) is kept
+ * in TEMP_GEN_PAGE_CONTROL_PAGE_STATE; it enables the triggers and sets
+ * the range of the go to page values.  The requests go to the output as
+ * MSG_META_PAGED_OBJECT_*.
+ *
+ * The objects are those of uiPage.ui (uic -g, ../CMakeLists.txt).
+ */
+@include "uiInt.goh"
+@include <Objects/gPageCC.goh>
+@include "uiManager.goh"
+#include <string.h>
+
+@classdecl GenPageControlClass;
+
+#define ARRAY_LEN(a, t)	(sizeof(a) / sizeof(t))
+
+static const GCNListType gpcGCNList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_PAGE_STATE_CHANGE }
+};
+
+static const NotificationType gpcNotifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_PAGE_STATE_CHANGE }
+};
+
+/* (chunks and optrs of the UI's own resources: filled at run time) */
+static GenControlChildInfo gpcChildList[5];
+static GenControlFeaturesInfo gpcFeaturesList[5];	/* bit 0 first */
+static GenControlChildInfo gpcToolList[5];
+static GenControlFeaturesInfo gpcToolFeaturesList[5];
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&gpcChildList[0], @GotoPageDialog, GPCF_GOTO_PAGE);
+    SetChild(&gpcChildList[1], @NextPageTrigger, GPCF_NEXT_PAGE);
+    SetChild(&gpcChildList[2], @PreviousPageTrigger, GPCF_PREVIOUS_PAGE);
+    SetChild(&gpcChildList[3], @FirstPageTrigger, GPCF_FIRST_PAGE);
+    SetChild(&gpcChildList[4], @LastPageTrigger, GPCF_LAST_PAGE);
+    SetFeature(&gpcFeaturesList[0], @PreviousPageTrigger, @PreviousPageName);
+    SetFeature(&gpcFeaturesList[1], @NextPageTrigger, @NextPageName);
+    SetFeature(&gpcFeaturesList[2], @GotoPageDialog, @GotoPageName);
+    SetFeature(&gpcFeaturesList[3], @LastPageTrigger, @LastPageName);
+    SetFeature(&gpcFeaturesList[4], @FirstPageTrigger, @FirstPageName);
+    SetChild(&gpcToolList[0], @FirstPageToolTrigger, GPCTF_FIRST_PAGE);
+    SetChild(&gpcToolList[1], @PreviousPageToolTrigger,
+	     GPCTF_PREVIOUS_PAGE);
+    SetChild(&gpcToolList[2], @GotoPageToolRange, GPCTF_GOTO_PAGE);
+    SetChild(&gpcToolList[3], @NextPageToolTrigger, GPCTF_NEXT_PAGE);
+    SetChild(&gpcToolList[4], @LastPageToolTrigger, GPCTF_LAST_PAGE);
+    SetFeature(&gpcToolFeaturesList[0], @NextPageToolTrigger,
+	       @NextPageName);
+    SetFeature(&gpcToolFeaturesList[1], @GotoPageToolRange, @GotoPageName);
+    SetFeature(&gpcToolFeaturesList[2], @PreviousPageToolTrigger,
+	       @PreviousPageName);
+    SetFeature(&gpcToolFeaturesList[3], @LastPageToolTrigger,
+	       @LastPageName);
+    SetFeature(&gpcToolFeaturesList[4], @FirstPageToolTrigger,
+	       @FirstPageName);
+}
+
+@method GenPageControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_initFileKey = "pageControl";
+    info->GCBI_gcnList = gpcGCNList;
+    info->GCBI_gcnCount = ARRAY_LEN(gpcGCNList, GCNListType);
+    info->GCBI_notificationList = gpcNotifyList;
+    info->GCBI_notificationCount = ARRAY_LEN(gpcNotifyList,
+					     NotificationType);
+    info->GCBI_controllerName = @GPCName;
+    info->GCBI_dupBlock = OptrToHandle(@GotoPageDialog);
+    info->GCBI_childList = gpcChildList;
+    info->GCBI_childCount = ARRAY_LEN(gpcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = gpcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(gpcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = GPC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@GotoPageToolRange);
+    info->GCBI_toolList = gpcToolList;
+    info->GCBI_toolCount = ARRAY_LEN(gpcToolList, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = gpcToolFeaturesList;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(gpcToolFeaturesList,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = GPC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* UpdateRange: a go to page value's range and value */
+static void UpdateRange(optr v, const NotifyPageStateChange *n)
+{
+    @call v::MSG_GEN_VALUE_SET_MINIMUM(MakeWWFixed(n->NPSC_firstPage));
+    @call v::MSG_GEN_VALUE_SET_MAXIMUM(MakeWWFixed(n->NPSC_lastPage));
+    @call v::MSG_GEN_VALUE_SET_INTEGER_VALUE(n->NPSC_currentPage, FALSE);
+}
+
+/* GenPageControlUpdateUI: the state kept; next and last enabled unless
+ * on the last page, previous and first unless on the first (also the
+ * tools: DISABLE_PAGE_TOOLS_TO_SHOW_STATE), go to page unless there is
+ * one page; the go to page values' range */
+@method GenPageControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    NotifyPageStateChange n;
+    Boolean notLast, notFirst;
+
+    (void) pself;
+    (void) changeID;
+    (void) manufID;
+    n = *(NotifyPageStateChange *) MemLock(data);
+    MemUnlock(data);
+    *(NotifyPageStateChange *) ObjVarAddData(oself,
+	TEMP_GEN_PAGE_CONTROL_PAGE_STATE, sizeof(NotifyPageStateChange)) = n;
+    notLast = n.NPSC_currentPage != n.NPSC_lastPage;
+    notFirst = n.NPSC_currentPage != n.NPSC_firstPage;
+    GECEnableOrDisable(features, toolboxFeatures, childBlock, toolBlock,
+		       GPCF_NEXT_PAGE, GPCTF_NEXT_PAGE, @NextPageTrigger,
+		       @NextPageToolTrigger, notLast,
+		       VUM_DELAYED_VIA_UI_QUEUE);
+    GECEnableOrDisable(features, toolboxFeatures, childBlock, toolBlock,
+		       GPCF_LAST_PAGE, GPCTF_LAST_PAGE, @LastPageTrigger,
+		       @LastPageToolTrigger, notLast,
+		       VUM_DELAYED_VIA_UI_QUEUE);
+    GECEnableOrDisable(features, toolboxFeatures, childBlock, toolBlock,
+		       GPCF_PREVIOUS_PAGE, GPCTF_PREVIOUS_PAGE,
+		       @PreviousPageTrigger, @PreviousPageToolTrigger,
+		       notFirst, VUM_DELAYED_VIA_UI_QUEUE);
+    GECEnableOrDisable(features, toolboxFeatures, childBlock, toolBlock,
+		       GPCF_FIRST_PAGE, GPCTF_FIRST_PAGE, @FirstPageTrigger,
+		       @FirstPageToolTrigger, notFirst,
+		       VUM_DELAYED_VIA_UI_QUEUE);
+    /* (the asm tested the low byte of the page count less one) */
+    GECEnableOrDisable(features, toolboxFeatures, childBlock, toolBlock,
+		       GPCF_GOTO_PAGE, 0, @GotoPageDialog, NullOptr,
+		       (byte) (n.NPSC_lastPage - 1) != 0,
+		       VUM_DELAYED_VIA_UI_QUEUE);
+    if (features & GPCF_GOTO_PAGE)
+	UpdateRange(ConstructOptr(childBlock, OptrToChunk(@GotoPageRange)),
+		    &n);
+    if (toolboxFeatures & GPCTF_GOTO_PAGE)
+	UpdateRange(ConstructOptr(toolBlock,
+				  OptrToChunk(@GotoPageToolRange)), &n);
+}
+
+@method GenPageControlClass, MSG_PC_NEXT_PAGE
+{
+    (void) pself;
+    GenControlOutputAction(oself, MSG_META_PAGED_OBJECT_NEXT_PAGE, NULL, 0,
+			   NULL);
+}
+
+@method GenPageControlClass, MSG_PC_PREVIOUS_PAGE
+{
+    (void) pself;
+    GenControlOutputAction(oself, MSG_META_PAGED_OBJECT_PREVIOUS_PAGE, NULL,
+			   0, NULL);
+}
+
+static void GotoPage(optr oself, word page)
+{
+    GenControlOutputActionEvent(oself,
+	@record null::MSG_META_PAGED_OBJECT_GOTO_PAGE(page));
+}
+
+/* GenPageControlGotoPage: the value's integer part */
+@method GenPageControlClass, MSG_PC_GOTO_PAGE
+{
+    (void) pself;
+    (void) stateFlags;
+    GotoPage(oself, IntegerOf(value));
+}
+
+/* FirstLastPageCommon: to the first or last page of the state kept */
+@method GenPageControlClass, MSG_PC_FIRST_PAGE
+{
+    NotifyPageStateChange *n =
+	ObjVarFindData(oself, TEMP_GEN_PAGE_CONTROL_PAGE_STATE);
+
+    (void) pself;
+    if (n)
+	GotoPage(oself, n->NPSC_firstPage);
+}
+
+@method GenPageControlClass, MSG_PC_LAST_PAGE
+{
+    NotifyPageStateChange *n =
+	ObjVarFindData(oself, TEMP_GEN_PAGE_CONTROL_PAGE_STATE);
+
+    (void) pself;
+    if (n)
+	GotoPage(oself, n->NPSC_lastPage);
+}

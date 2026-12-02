@@ -249,6 +249,7 @@ export GenControlSendToOutput
 export GenControlOutputAction
 export GenControlOutputActionEvent
 export GenEditControlClass
+export GenPageControlClass
 export GenToolGroupClass
 export GenDocumentClass
 export GenDocumentControlClass
@@ -288,3 +289,5 @@ resource ControlStrings lmem read-only shared
 resource AppTCMonikerResource lmem shared read-only
 resource GenEditControlUI object read-only shared
 resource GenEditControlToolboxUI object read-only shared
+resource GenPageControlUI object read-only shared
+resource GenPageControlToolboxUI object read-only shared
