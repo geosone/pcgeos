@@ -8607,6 +8607,11 @@ Tested: ctests `library.spell`, `library.spell.engine`,
   `_FULL_SCREEN_EXCL`) are kept up in the transparent launch mode
   (`[uiFeatures] launchModel = 0`) only; the kernel's heap space check,
   which detaches the applications on them, is not in C yet.
+- In the transparent launch mode GenProcessClass restores an
+  application opened without a data file from its transparent state
+  file (`<permanent name and extension> (transparent)` in SP_STATE),
+  and a detaching process is on GCNSLT_TRANSPARENT_DETACH_IN_PROGRESS
+  until its final detach, as the asm.
 - `MSG_GEN_APPLICATION_QUERY_UI` gives the specific UI the application
   is built with: GAI_specificUI, else the UI's own (the application asks
   no field, see 13x).
@@ -8621,7 +8626,7 @@ Tested: ctests `library.spell`, `library.spell.engine`,
   applications of MSG_META_NOTIFY, the quit on MSG_META_REMOVING_DISK
   (the geode's file is not kept open).
 
-Tested: ctest `library.ui.app` (steps 20 to 22).
+Tested: ctest `library.ui.app` (steps 20 to 26).
 
 ## 14. Open
 

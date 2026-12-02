@@ -38,6 +38,9 @@
  *      the list changed meanwhile (GCNLSF_IGNORE_IF_STATUS_TRANSITIONING),
  *      one set once the queue is through; its features and level
  *      through tables (an object usable, then not); quit;
+ *   23 to 26: the field in the transparent launch mode; launched, its
+ *      process detached: its transparent state file; opened again,
+ *      which restores it from that file; quit, which deletes it;
  *   4. launched again, not on top;
  *   5. up; the UI's process detached: the system detaches the fields
  *      (uiapp's process detached, not quit), then the UI as an
@@ -152,17 +155,26 @@ static void Events(void)
 }
 
 /* uiapp's state file in SP_STATE */
-static int StateFileExists(void)
+/* uiapp's transparent state file: its permanent name and extension,
+ * " (transparent)" */
+#define UA_TRANSPARENT_STATE_FILE	"uiapp   app  (transparent)"
+
+static int FileInStateExists(const char *name)
 {
     FileHandle fh;
 
     FilePushDir();
     FileSetStandardPath(SP_STATE);
-    fh = FileOpen(UA_STATE_FILE, FILE_ACCESS_R | FILE_DENY_NONE);
+    fh = FileOpen(name, FILE_ACCESS_R | FILE_DENY_NONE);
     if (fh)
 	FileClose(fh, FALSE);
     FilePopDir();
     return fh != 0;
+}
+
+static int StateFileExists(void)
+{
+    return FileInStateExists(UA_STATE_FILE);
 }
 
 static GeodeHandle Find(const char *name)
@@ -399,28 +411,51 @@ int main(int argc, char **argv)
 	       st->UAH_lastData[UAE_NOTIFY]);
     }
 
-    /* 4, 5: again, not on top; the UI detached */
-    step(4);
+    /* 23 to 26: the transparent launch mode */
+    step(23);
     WAIT_FOR(ts->TSS_appOpenCompletes == 11 && ts->TSS_appNotBusy == 11 &&
 	     st->UAH_events[UAE_OPEN_APP] == 6);
-    printf("to top: %u\n", ts->TSS_appToTop);
-    CHECK(ts->TSS_appToTop == 10);
     CHECK(st->UAH_events[UAE_OPEN_APP] == 6);
+    /* no transparent state file yet: opened, not restored */
+    CHECK(!(st->UAH_lastData[UAE_OPEN_APP] & AAF_RESTORING_FROM_STATE));
+    step(24);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 10 && st->UAH_acks == 3);
+    CHECK(!Find("uiapp   ") && st->UAH_acks == 3);
+    CHECK(FileInStateExists(UA_TRANSPARENT_STATE_FILE));
+    step(25);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 12 && ts->TSS_appNotBusy == 12 &&
+	     st->UAH_events[UAE_OPEN_APP] == 7);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 7);
+    CHECK(st->UAH_lastData[UAE_OPEN_APP] & AAF_RESTORING_FROM_STATE);
+    CHECK(st->UAH_lastData[UAE_VALUE] == UA_SAVED_VALUE);
+    step(26);
+    WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 11);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 11);
+    CHECK(!FileInStateExists(UA_TRANSPARENT_STATE_FILE));
+    printf("transparent: restored value %#x\n", st->UAH_lastData[UAE_VALUE]);
+
+    /* 4, 5: again, not on top; the UI detached */
+    step(4);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 13 && ts->TSS_appNotBusy == 13 &&
+	     st->UAH_events[UAE_OPEN_APP] == 8);
+    printf("to top: %u\n", ts->TSS_appToTop);
+    CHECK(ts->TSS_appToTop == 12);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 8);
     step(5);
-    WAIT_FOR(st->UAH_acks == 3 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
+    WAIT_FOR(st->UAH_acks == 4 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
 			       GA_PROCESS));
-    CHECK(st->UAH_acks == 3);
-    CHECK(!Find("uiapp   ") && st->UAH_exited == 10);
+    CHECK(st->UAH_acks == 4);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 12);
     CHECK(!(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) & GA_PROCESS));
     Events();
     /* uiapp detached, not quit */
-    CHECK(st->UAH_events[UAE_QUIT] == 15 && st->UAH_events[UAE_DETACH] == 6);
-    CHECK(st->UAH_events[UAE_CLOSE_APP] == 6 &&
-	  st->UAH_events[UAE_FINAL_DETACH] == 6);
+    CHECK(st->UAH_events[UAE_QUIT] == 20 && st->UAH_events[UAE_DETACH] == 8);
+    CHECK(st->UAH_events[UAE_CLOSE_APP] == 8 &&
+	  st->UAH_events[UAE_FINAL_DETACH] == 8);
     /* its state file of this detach */
     CHECK(StateFileExists());
-    /* the UI's application and the ten uiapps shut down */
-    CHECK(ts->TSS_appShutdowns == 11);
+    /* the UI's application and the twelve uiapps shut down */
+    CHECK(ts->TSS_appShutdowns == 13);
     CHECK(ts->TSS_fieldDetaches == 2);
 
     /* 6: the library stays */
