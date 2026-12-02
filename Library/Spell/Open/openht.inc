@@ -30,6 +30,13 @@
 #define OHT_SYNONYM_LIMIT 80
 #define OHT_SYNONYM_LENGTH 26
 
+#ifdef GEOS_PORT32
+/* Port32: the control blocks of the C callers (no asm, not packed) */
+#include "../IH/ihbuff.h"
+#include "../ET/etctrl.h"
+typedef IHBuff OpenIHBuffer;
+typedef EtCtrl OpenETControl;
+#else
 /* The assembly definitions are byte-packed, including their far pointers. */
 #pragma pack(1)
 typedef struct {
@@ -63,6 +70,7 @@ typedef struct {
     void *unusedTableP;
 } OpenETControl;
 #pragma pack()
+#endif
 
 #ifdef __WATCOMC__
 /* A changed memory model or packing option must fail at compile time. */

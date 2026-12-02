@@ -70,14 +70,13 @@ geos_add_test(library.ui.boot test_ui_boot DISPLAY)
 # the same with the menu bar in the header of a maximized window
 # (windowOptions UIWO_COMBINE_HEADER_AND_MENU_IN_MAXIMIZED_WINDOWS)
 geos_add_test(library.ui.boot.menuhdr test_ui_boot DISPLAY menuhdr)
-# the spell check controller (Library/Spell/UI) on the test's Hunspell
-# dictionaries of the GAPI test (none in the build: nothing checked)
+# the spell check controller (Library/Spell/UI) on the English (US)
+# dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell
-              ${GEOS_TEST_SPELL_DIR})
-# the thesaurus controller on the thesaurus of the GAPI test (none in the
-# build: nothing checked)
+              ${GEOS_TEST_DICTS_DIR})
+# the thesaurus controller on the English (US) thesaurus of the product
 geos_add_test(library.ui.boot.thes test_ui_boot DISPLAY thes
-              ${GEOS_TEST_THES_DIR})
+              ${GEOS_TEST_DICTS_DIR})
 
 # the PostScript translation library (Library/Trans/Graphics/Vector/EPS),
 # with Berkeley for the metrics of its text; the TrueType font driver
@@ -126,9 +125,22 @@ geos_test_program(test_sound EMBED sound stream tsnddrv
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.sound test_sound)
 
-# the spell check library (Library/Spell) on the test's Hunspell
-# dictionaries and hyphenation patterns of the GAPI test
+# the spell check library (Library/Spell) on the dictionaries,
+# hyphenation and thesauri of the product (GEOS_TEST_DICTS_DIR)
 geos_test_program(test_spell EMBED ui ruler styles color text spell textobj
                   berkeley vidmem)
-geos_add_test(library.spell test_spell ${GEOS_TEST_SPELL_DIR}
-              ${GEOS_TEST_HYPHEN_DIR} ${GEOS_TEST_THES_DIR})
+geos_add_test(library.spell test_spell ${GEOS_TEST_DICTS_DIR})
+# the engine's own test (upstream's Library/Spell/Open/test_icgeos.test, a
+# C89 program with stand-ins for GEOS): the spelling adapter on a
+# fixture dictionary in a heap that moves every unlocked block, and the
+# OLX2 format's bounds, here with the pointers of the host
+add_executable(test_icgeos
+               ${PROJECT_SOURCE_DIR}/Library/Spell/Open/test_icgeos.test)
+set_source_files_properties(
+  ${PROJECT_SOURCE_DIR}/Library/Spell/Open/test_icgeos.test PROPERTIES
+  LANGUAGE C)
+set_target_properties(test_icgeos PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR} LINKER_LANGUAGE C)
+target_compile_options(test_icgeos PRIVATE -std=c89 -Wno-unknown-pragmas)
+target_include_directories(test_icgeos PRIVATE ${PROJECT_SOURCE_DIR}/CInclude)
+geos_add_test(library.spell.engine test_icgeos)

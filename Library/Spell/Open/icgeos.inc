@@ -31,14 +31,25 @@
 #include <stddef.h>
 
 /* The assembly ABI uses words, whereas compiler enum sizes are configurable. */
+#ifdef GEOS_PORT32
+/* Port32: C enums, as spelllib.goh's (the ICBuff is the C callers') */
+typedef unsigned int SpellTask;
+typedef unsigned int SpellResult;
+#else
 typedef word SpellTask;
 typedef word SpellResult;
+#endif
 typedef word SpellErrorFlags;
 typedef word SpellErrorFlagsHigh;
 typedef word LanguageDialect;
+#ifdef GEOS_PORT32
+/* Port32: the ICBuff as its other users see it (no asm, not packed) */
+#include <Internal/icbuff.h>
+#else
 #pragma pack(push, 1)
 #include <Internal/icbuff.h>
 #pragma pack(pop)
+#endif
 
 #define OPEN_OK 0
 #define OPEN_INVALID 3

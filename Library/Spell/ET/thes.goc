@@ -1,265 +1,354 @@
 /*
- * thes.goc -- after thes.asm (and thesC.asm, whose C stubs these
- * routines are themselves): the thesaurus, ThesaurusGetMeanings and
+ * thes.goc -- after thes.asm and thesC.asm (whose C stubs these routines
+ * are themselves): the thesaurus, ThesaurusGetMeanings and
  * ThesaurusGetSynonyms with ThesaurusOpen, ThesaurusClose and
- * ThesaurusCheckAvailable.  Upstream it is hollow: its calls into the
- * H-M engine (et_load, et, et_close) are commented out and
- * ThesaurusOpen always fails.  Here the engine is MyThes with the
- * host's thesauri through GAPI (gapi_thes, CInclude/gapi.h).
+ * ThesaurusCheckAvailable, on the engine's et_load, et and et_close
+ * (Open/openht.inc: the thesaurus of the [text] dictionary's language,
+ * EN_US.THS for EN_US.DCT, in USERDATA\DICTS).
  *
- * The thesaurus is the one [text] thesaurus names if it names one
- * ("de_DE"; upstream the H-M file, COM_THES.DIS by default), else that
- * of [text] language and dialect, as the spell check's dictionary
- * (LangCode).
+ * et gives the meanings of a word as a string of them, each ended by a
+ * period ("Sense: " before each, which ThesaurusMeaningsParse takes
+ * off), the whole by a second period; the synonyms of a meaning as a
+ * string of them separated by commas, ended by a period.  A meaning's
+ * part of speech: 0 adjective to 3 verb, 4 if the data tells none.
+ * DEFINITIONLESS_THESAURUS is FALSE (spellConstant.def).
  *
- * MyThes has no definitions: a meaning is its synonyms.  So the text of
- * a meaning is the list of its synonyms ("froh, heiter, fröhlich"), as
- * the asm's DEFINITIONLESS_THESAURUS made it of H-M's synonym lists
- * (ThesaurusUseSynonymListsForMeanings); the H-M definitions' parser
- * (ThesaurusMeaningsParse, ThesaurusSynonymsParse) is not needed.  The
- * part of speech of a meaning is 0 (adjective) to 3 (verb), as the
- * asm's, or 4 when the thesaurus gives none (German ones).  Synonyms
- * longer than a word of the thesaurus controller (MAX_ENTRY_LENGTH) or
- * with characters GEOS lacks are left out.
+ * The EtCtrl (etctrl.h) is in a block of the library with the Lookup and
+ * the file name after it; its pointers into the block are set again
+ * whenever it is locked, as the asm sets their segments.
  */
 @include "spellInt.goh"
-#include <gapi.h>
-#include <initfile.h>
 #include <chunkarr.h>
+#include "ET/etctrl.h"
 
-/* etConstant.def */
-#define WORDLEN			26
-#define MAX_THES_DEFINITIONS	26	/* (spell.goh's MAX_DEFINITIONS: 30) */
-#define MAX_THES_DEFINITION_SIZE 190
-#define MAX_THES_SYNONYMS	80
-#define ET_FILE_OPEN_ERROR	(-2)
-#define THES_MEMALLOC_ERROR	(-1)
-
-#define UTF8_WORD	(WORDLEN * 3 + 1)
-#define UTF8_SYNONYM	256
+/* the engine (Open/openht.inc) */
+int et_load(word preloadKilobytes, EtCtrl *controlP);
+int et_close(EtCtrl *controlP);
+int et(const unsigned char *wordP, word option, unsigned char *outputP,
+       word *partsOfSpeechP, EtCtrl *controlP);
+void OpenThesaurusFilename(char *filenameP);
 
 /* etVariable.def */
+static MemHandle anEtCtrlBlock;
 static word thesaurusOpened;
 static word disabledFlag;
-static gapi_thesaurus *thesaurus;
 
-static word StrLen(const char *s)
+static const char thesPathName[] = "DICTS";
+
+#define LOOKUP_OFFSET	sizeof(EtCtrl)
+#define FNAME_OFFSET	(sizeof(EtCtrl) + sizeof(Lookup))
+
+/* ThesPushPath: the current directory pushed, then DICTS of the public
+ * data */
+static void ThesPushPath(void)
 {
-    word n = 0;
-
-    while (s[n])
-	n++;
-    return n;
+    FilePushDir();
+    (void) FileSetCurrentPath(SP_PUBLIC_DATA, thesPathName);
 }
 
-/* ThesaurusGetFilename: [text] thesaurus, else COM_THES.DIS */
+/* ThesaurusGetFilename: the thesaurus' file name (WORDLEN) */
 static void ThesaurusGetFilename(char *buf)
 {
-    static const char thesName[] = "COM_THES.DIS";
-    word size = 0;
-
-    if (InitFileReadStringBuffer("text", "thesaurus", buf,
-				 IFCC_INTACT | (LANG_CODE_MAX - 1), &size))
-	memcpy(buf, thesName, sizeof(thesName));
+    OpenThesaurusFilename(buf);
 }
 
-/* ThesaurusOpen: the thesaurus of the .ini file; disabledFlag if there
- * is none.  Called under thesaurusSem. */
-static void ThesaurusOpen(void)
+/* LockEtCtrl: the EtCtrl, its pointers into its block set */
+static EtCtrl *LockEtCtrl(void)
 {
-    char name[LANG_CODE_MAX], code[LANG_CODE_MAX];
-    word v;
-    StandardLanguage lang = SL_DEFAULT;
-    LanguageDialect dialect = LD_DEFAULT;
+    byte *b = MemLock(anEtCtrlBlock);
+    EtCtrl *c = (EtCtrl *) b;
 
-    ThesaurusGetFilename(name);
-    if (!InitFileReadInteger("text", "language", &v))
-	lang = (StandardLanguage) v;
-    if (!InitFileReadInteger("text", "dialect", &v))
-	dialect = (v & 0x0f) ? 0 : v;
-    LangCode(lang, dialect, name, code);
-    thesaurus = NULL;
-    disabledFlag = gapi_thes_open(code, &thesaurus) != GHAL_OK;
+    c->lookupP = b + LOOKUP_OFFSET;
+    c->filenameP = (char *) b + FNAME_OFFSET;
+    return c;
+}
+
+/* ThesaurusOpen: the thesaurus opened (et_load); ET_SUCCESS or an
+ * error, disabledFlag set on one.  Called under thesaurusSem. */
+static sword ThesaurusOpen(void)
+{
+    EtCtrl *c;
+    sword ax;
+
+    ThesPushPath();
+    anEtCtrlBlock = MemAllocSetOwner(GeodeGetCodeProcessHandle(),
+				     sizeof(EtCtrl) + sizeof(Lookup) + WORDLEN,
+				     HF_SWAPABLE | HF_SHARABLE,
+				     HAF_ZERO_INIT);
+    if (!anEtCtrlBlock) {
+	ax = ET_MEMALLOC_ERROR;
+	goto markFlagDisabled;
+    }
+    c = LockEtCtrl();
+    c->ramSectors = 0;
+    ThesaurusGetFilename(c->filenameP);
+    ax = (sword) et_load(THES_1K_LOAD_SECTORS, c);
+    MemUnlock(anEtCtrlBlock);
+    if (ax != ET_SUCCESS) {
+	MemFree(anEtCtrlBlock);
+	anEtCtrlBlock = 0;
+	goto markFlagDisabled;
+    }
     thesaurusOpened = 1;
+    disabledFlag = 0;
+    FilePopDir();
+    return ax;
+markFlagDisabled:
+    disabledFlag = 1;
+    FilePopDir();
+    return ax;
 }
 
-/* ThesaurusLookup: the meanings of a GEOS word (at most
- * MAX_THES_DEFINITIONS); 0 if it is not there, ET_FILE_OPEN_ERROR if
- * there is no thesaurus.  Called under thesaurusSem. */
-static sword ThesaurusLookup(const char *lookupWord)
+/* ScanMeaning: the length of the meaning at p with its period (as
+ * repne scasb from MAX_DEFINITION_SIZE): to a period followed by a
+ * period or a capital letter, or MAX_DEFINITION_SIZE; Port32 stops at
+ * the end of the buffer too */
+static word ScanMeaning(const char *p, const char *end)
 {
-    char u[UTF8_WORD], w[WORDLEN];
-    int n = 0;
-    word i;
+    word cx = MAX_DEFINITION_SIZE;
 
-    if (!thesaurusOpened)
-	ThesaurusOpen();
-    if (disabledFlag)
-	return ET_FILE_OPEN_ERROR;
-    /* (as the asm's ET: up to WORDLEN - 1 characters) */
-    for (i = 0; i < WORDLEN - 1 && lookupWord[i]; i++)
-	w[i] = lookupWord[i];
-    w[i] = 0;
-    if (!GeosToUtf8(w, u, sizeof(u)) ||
-	gapi_thes_lookup(thesaurus, u, &n) != GHAL_OK)
-	return 0;
-    return n > MAX_THES_DEFINITIONS ? MAX_THES_DEFINITIONS : (sword) n;
+    for (;;) {
+	while (cx && p < end) {
+	    cx--;
+	    if (*p++ == '.')
+		break;
+	}
+	if (!cx || p >= end)
+	    break;
+	if (*p == '.' || (*p >= 'A' && *p <= 'Z'))
+	    break;
+    }
+    return MAX_DEFINITION_SIZE - cx;
 }
 
-/* ThesaurusSynonym: synonym s of meaning m as GEOS characters into buf
- * (WORDLEN); FALSE if it is left out */
-static Boolean ThesaurusSynonym(int m, int s, char *buf)
+/* ThesaurusMeaningsParse: et's meanings string into the chunk array, a
+ * meaning an element (without its period and "Sense: ") */
+static void ThesaurusMeaningsParse(MemHandle mh, ChunkHandle ca,
+				   const char *src, const char *end)
 {
-    char u[UTF8_SYNONYM];
+    static const char sense[] = "Sense: ";
+    const char *start;
+    word n;
+    char *e;
 
-    return gapi_thes_synonym(thesaurus, m, s, u, sizeof(u)) == GHAL_OK &&
-	Utf8ToGeos(u, buf, WORDLEN) && buf[0];
+    for (;;) {
+	while (src < end && *src == ' ')
+	    src++;
+	n = ScanMeaning(src, end);
+	start = src;
+	src += n;
+	if (n)
+	    n--;		/* (not the period) */
+	if (n >= 7 && !memcmp(start, sense, 7)) {
+	    start += 7;
+	    n -= 7;
+	}
+	e = ChunkArrayAppendHandles(mh, ca, n + 1);
+	memcpy(e, start, n);
+	e[n] = 0;
+	if (src >= end || *src == '.' || !*src)
+	    break;
+    }
 }
 
-/* a block for the results: an lmem heap, owned by the library, locked */
-static MemHandle AllocResultBlock(void)
+/* ThesaurusSynonymsParse: et's synonyms string into the chunk array, a
+ * synonym an element (at most MAX_SYNONYM_SIZE characters) */
+static void ThesaurusSynonymsParse(MemHandle mh, ChunkHandle ca,
+				   const char *src, const char *end)
 {
-    MemHandle mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    const char *start;
+    char c;
+    word n;
+    char *e;
 
-    if (!mh)
-	return 0;
-    HandleModifyOwner(mh, GeodeGetCodeProcessHandle());
-    (void) MemLock(mh);
+    for (;;) {
+	while (src < end && *src == ' ')
+	    src++;
+	if (src >= end || *src == '.')
+	    break;
+	start = src;
+	do
+	    c = ++src < end ? *src : '.';
+	while (c != ',' && c != '.');
+	n = src - start;
+	if (n >= MAX_SYNONYM_SIZE)
+	    n = MAX_SYNONYM_SIZE;
+	e = ChunkArrayAppendHandles(mh, ca, n + 1);
+	memcpy(e, start, n);
+	e[n] = 0;
+	if (c != ',')
+	    break;
+	src++;
+    }
+}
+
+/* AllocResultBlock: an lmem heap of the library for the results, of
+ * size bytes with handles handles, locked; 0 if there is no memory */
+static MemHandle AllocResultBlock(word size, word handles, word heap)
+{
+    MemHandle mh = MemAllocSetOwner(GeodeGetCodeProcessHandle(), size,
+				    HF_SWAPABLE, HAF_ZERO_INIT | HAF_LOCK);
+
+    if (mh)
+	LMemInitHeap(mh, LMEM_TYPE_GENERAL, 0, sizeof(LMemBlockHeader),
+		     handles, heap);
     return mh;
 }
 
 /*
  * ThesaurusGetMeanings: the meanings of a word, a chunk array of their
  * texts (null terminated) and a word array of their parts of speech in
- * one block (the caller frees it; none on an error).  The number of
- * meanings, 0 if the word is not there, negative on an error.
+ * one block (the caller frees it; none on an error before it).  The
+ * number of meanings, 0 if the word is not there, negative on an error.
  */
 word _pascal ThesaurusGetMeanings(char *lookupWord, MeaningsRetParams *params)
 {
-    sword n, m;
-    int count, s;
-    gapi_thes_pos pos;
-    MemHandle mh;
-    ChunkHandle ca, gr;
-    word *g, len;
-    char text[MAX_THES_DEFINITION_SIZE], syn[WORDLEN];
-    void *e;
+    MemHandle textBufferBlock, returnBlock = 0;
+    ChunkHandle chunkArrayOffset = 0, grammarArrayHandle = 0;
+    sword indicator;
+    char *text;
+    EtCtrl *c;
 
-    params->MRP_meaningsBlock = 0;
-    params->MRP_meaningsChunk = 0;
-    params->MRP_grammarsChunk = 0;
     ThreadPSem(thesaurusSem);
-    n = ThesaurusLookup(lookupWord);
-    if (n < 0) {
-	ThreadVSem(thesaurusSem);
-	return (word) n;
+    if (!thesaurusOpened)
+	(void) ThesaurusOpen();
+    ThesPushPath();
+    if (disabledFlag) {
+	indicator = ET_FILE_OPEN_ERROR;
+	goto exit;
     }
-    mh = AllocResultBlock();
-    if (!mh) {
-	ThreadVSem(thesaurusSem);
-	return (word) THES_MEMALLOC_ERROR;
+    textBufferBlock = MemAllocSetOwner(GeodeGetCodeProcessHandle(),
+				       MAX_MEANINGS_ARRAY_SIZE, HF_SWAPABLE,
+				       HAF_ZERO_INIT | HAF_LOCK);
+    if (!textBufferBlock) {
+	indicator = THES_MEMALLOC_ERROR;
+	goto exit;
     }
-    ca = ChunkArrayCreate(mh, 0, 0, 0);
-    gr = LMemAlloc(mh, MAX_THES_DEFINITIONS * sizeof(word));
-    for (m = 0; m < n; m++) {
-	pos = GAPI_THES_OTHER;
-	count = 0;
-	(void) gapi_thes_meaning(thesaurus, m, &pos, &count);
-	g = LMemDerefHandles(mh, gr);
-	g[m] = (word) pos;
-	/* the text: its synonyms */
-	text[0] = 0;
-	len = 0;
-	for (s = 0; s < count; s++) {
-	    word l;
-
-	    if (!ThesaurusSynonym(m, s, syn))
-		continue;
-	    l = StrLen(syn);
-	    if (len + (len ? 2 : 0) + l >= (word) sizeof(text))
-		break;
-	    if (len) {
-		text[len++] = ',';
-		text[len++] = ' ';
-	    }
-	    memcpy(text + len, syn, l + 1);
-	    len += l;
-	}
-	e = ChunkArrayAppendHandles(mh, ca, len + 1);
-	memcpy(e, text, len + 1);
+    returnBlock = AllocResultBlock(MAX_MEANINGS_ARRAY_SIZE * 2,
+				   MAX_DEFINITIONS, MAX_MEANINGS_ARRAY_SIZE);
+    if (!returnBlock) {
+	indicator = THES_MEMALLOC_ERROR;
+	goto freeBufferExit;
     }
-    MemUnlock(mh);
+    chunkArrayOffset = ChunkArrayCreate(returnBlock, 0, 0, 0);
+    grammarArrayHandle = LMemAlloc(returnBlock, GRAMMAR_ARRAY_SIZE);
+    c = LockEtCtrl();
+    text = MemDeref(textBufferBlock);
+    indicator = (sword) et((const unsigned char *) lookupWord, 0,
+			   (unsigned char *) text,
+			   LMemDerefHandles(returnBlock, grammarArrayHandle),
+			   c);
+    if (indicator > 0 && indicator <= MAX_DEFINITIONS)
+	ThesaurusMeaningsParse(returnBlock, chunkArrayOffset, text,
+			       text + MAX_MEANINGS_ARRAY_SIZE);
+    MemUnlock(anEtCtrlBlock);
+    MemUnlock(returnBlock);
+freeBufferExit:
+    MemFree(textBufferBlock);
+exit:
+    FilePopDir();
     ThreadVSem(thesaurusSem);
-    params->MRP_meaningsBlock = mh;
-    params->MRP_meaningsChunk = ca;
-    params->MRP_grammarsChunk = gr;
-    return (word) n;
+    params->MRP_meaningsBlock = returnBlock;
+    params->MRP_meaningsChunk = chunkArrayOffset;
+    params->MRP_grammarsChunk = grammarArrayHandle;
+    return (word) indicator;
 }
 
 /*
  * ThesaurusGetSynonyms: the synonyms of meaning senseNumber (1 ...) of a
  * word, a chunk array of them (null terminated) in a block of its own
- * (the caller frees it; none on an error).  The number of synonyms, 0
- * if there are none, negative on an error.
+ * (the caller frees it; none on an error before it).  et for the
+ * meanings first, as the asm, then for the synonyms; the number of
+ * synonyms, 0 if there are none, negative on an error.
  */
 word _pascal ThesaurusGetSynonyms(char *lookupWord, word senseNumber,
 				  optr *synonyms)
 {
-    sword n;
-    int count = 0, s;
-    gapi_thes_pos pos;
-    MemHandle mh;
-    ChunkHandle ca;
-    word found = 0, l;
-    char syn[WORDLEN];
-
-    *synonyms = 0;
-    ThreadPSem(thesaurusSem);
-    n = ThesaurusLookup(lookupWord);
-    if (n < 0) {
-	ThreadVSem(thesaurusSem);
-	return (word) n;
-    }
-    mh = AllocResultBlock();
-    if (!mh) {
-	ThreadVSem(thesaurusSem);
-	return (word) THES_MEMALLOC_ERROR;
-    }
-    ca = ChunkArrayCreate(mh, 0, 0, 0);
-    if (senseNumber >= 1 && senseNumber <= (word) n)
-	(void) gapi_thes_meaning(thesaurus, senseNumber - 1, &pos, &count);
-    for (s = 0; s < count && found < MAX_THES_SYNONYMS; s++) {
-	if (!ThesaurusSynonym(senseNumber - 1, s, syn))
-	    continue;
-	l = StrLen(syn) + 1;
-	memcpy(ChunkArrayAppendHandles(mh, ca, l), syn, l);
-	found++;
-    }
-    MemUnlock(mh);
-    ThreadVSem(thesaurusSem);
-    *synonyms = ConstructOptr(mh, ca);
-    return found;
-}
-
-/* ThesaurusClose: the thesaurus closed (when the library goes) */
-void ThesaurusClose(void)
-{
-    if (thesaurusOpened && !disabledFlag) {
-	gapi_thes_close(thesaurus);
-	thesaurus = NULL;
-    }
-    thesaurusOpened = 0;
-}
-
-/* ThesaurusCheckAvailable: whether there is a thesaurus */
-Boolean ThesaurusCheckAvailable(void)
-{
-    Boolean ok;
+    MemHandle textBufferBlock, returnBlock = 0;
+    ChunkHandle chunkArrayOffset = 0, grammarArrayHandle;
+    sword ax;
+    char *text;
+    EtCtrl *c;
 
     ThreadPSem(thesaurusSem);
     if (!thesaurusOpened)
-	ThesaurusOpen();
-    ok = !disabledFlag;
+	(void) ThesaurusOpen();
+    ThesPushPath();
+    if (disabledFlag) {
+	ax = ET_FILE_OPEN_ERROR;
+	goto exit;
+    }
+    textBufferBlock = MemAllocSetOwner(GeodeGetCodeProcessHandle(),
+				       MAX_MEANINGS_ARRAY_SIZE, HF_SWAPABLE,
+				       HAF_ZERO_INIT | HAF_LOCK);
+    if (!textBufferBlock) {
+	ax = THES_MEMALLOC_ERROR;
+	goto exit;
+    }
+    returnBlock = AllocResultBlock(MAX_SYNONYMS_ARRAY_SIZE * 2,
+				   MAX_SYNONYMS, MAX_SYNONYMS_ARRAY_SIZE);
+    if (!returnBlock) {
+	ax = THES_MEMALLOC_ERROR;
+	MemFree(textBufferBlock);
+	goto exit;
+    }
+    chunkArrayOffset = ChunkArrayCreate(returnBlock, 0, 0, 0);
+    grammarArrayHandle = LMemAlloc(returnBlock, GRAMMAR_ARRAY_SIZE);
+    c = LockEtCtrl();
+    text = MemDeref(textBufferBlock);
+    ax = (sword) et((const unsigned char *) lookupWord, 0,
+		    (unsigned char *) text,
+		    LMemDerefHandles(returnBlock, grammarArrayHandle), c);
+    if (ax > 0 && ax <= MAX_DEFINITIONS) {
+	ax = (sword) et((const unsigned char *) lookupWord, senseNumber,
+			(unsigned char *) text,
+			LMemDerefHandles(returnBlock, grammarArrayHandle), c);
+	if (ax > 0 && ax <= MAX_SYNONYMS)
+	    ThesaurusSynonymsParse(returnBlock, chunkArrayOffset, text,
+				   text + MAX_MEANINGS_ARRAY_SIZE);
+    }
+    MemUnlock(returnBlock);
+    MemFree(textBufferBlock);
+    MemUnlock(anEtCtrlBlock);
+exit:
+    FilePopDir();
     ThreadVSem(thesaurusSem);
+    *synonyms = ConstructOptr(returnBlock, chunkArrayOffset);
+    return (word) ax;
+}
+
+/* ThesaurusClose: the thesaurus closed (et_close; when the library
+ * goes); ET_SUCCESS, else an error */
+word ThesaurusClose(void)
+{
+    EtCtrl *c;
+    sword ax = ET_FILE_OPEN_ERROR;
+
+    ThesPushPath();
+    if (!disabledFlag && thesaurusOpened) {
+	c = LockEtCtrl();
+	c->lookupP = NULL;
+	ax = (sword) et_close(c);
+	MemFree(anEtCtrlBlock);
+	anEtCtrlBlock = 0;
+    }
+    thesaurusOpened = 0;
+    FilePopDir();
+    return (word) ax;
+}
+
+/* ThesaurusCheckAvailable: TRUE if the thesaurus' file is there */
+Boolean ThesaurusCheckAvailable(void)
+{
+    char thesFileName[WORDLEN];
+    Boolean ok = FALSE;
+
+    ThesaurusGetFilename(thesFileName);
+    FilePushDir();
+    if (FileSetCurrentPath(SP_PUBLIC_DATA, thesPathName)) {
+	(void) FileGetAttributes(thesFileName);
+	ok = ThreadGetError() == 0;
+    }
+    FilePopDir();
     return ok;
 }

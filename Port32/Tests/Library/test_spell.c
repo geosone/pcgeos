@@ -1,34 +1,30 @@
 /*
- * test_spell.c -- the spell check library (Library/Spell, ICS) on the
- * test's Hunspell dictionaries (../Gapi/spell: gx_UT in UTF-8, gx_LA in
- * ISO8859-1; Haus/S, grün, Straße, Geos), whose directory is the
- * argument:
- *   - ICInit with [text] dictionary = gx_UT, English (the default);
+ * test_spell.c -- the spell check library (Library/Spell) on its engine,
+ * OpenSpellGEOS, with the product's German data (DE_DE.DCT, .HYP, .THS)
+ * and English dictionary (EN_US.DCT), copied from the directory of the
+ * argument into USERDATA\DICTS:
+ *   - ICInit with [text] dictionary = DE_DE.DCT, English (the default);
  *   - words right and wrong, the punctuation around them (offsets), a
  *     word without letters, a word twice (SEF_DOUBLE_WORD_ERROR);
  *   - the alternates of a wrong word in its punctuation (ST_CORRECT);
  *   - words with a slash or hyphen checked in parts, a possessive;
  *   - words ignored and no more;
- *   - the user dictionary: a word added, listed, written to
- *     PRIVDATA\DICTS\USERDICT.TXT, removed;
- *   - a second ICBuff on the ISO8859-1 dictionary (grün in Latin-1);
- *   - anagrams and wildcards: none (Hunspell has neither);
- *   - Hyphenate (IH) with the patterns of the GAPI test (../Gapi/hyphen,
- *     the second argument; Sil-ben-tren-nung, grü-ner);
- *   - the thesaurus (ET), ThesaurusGetMeanings and ThesaurusGetSynonyms,
- *     with the thesaurus of the GAPI test (../Gapi/thes, the third
- *     argument; [text] thesaurus = gx_UT): glücklich, Haus;
+ *   - the user dictionary: a word added, listed, on disk at once
+ *     (USERDATA\DICTS\OPENUSER.USR), removed;
+ *   - a second ICBuff on the English dictionary;
+ *   - wildcards: none (the engine has none);
+ *   - the thesaurus of a language without one: ET_FILE_OPEN_ERROR;
+ *   - Hyphenate (IH): Kin-der-gar-ten, Fens-ter;
+ *   - the thesaurus (ET), ThesaurusGetMeanings and ThesaurusGetSynonyms:
+ *     Auto, haus;
  *   - the spell check of a text object (Library/Text, tssMethodSpell) in
  *     the process geode textobj (steps 55 to 59): an unknown word in
  *     punctuation, a word twice, the end of the text, a selection of one
  *     word; the replies to a stand-in for the SpellControl; then its
  *     automatic hyphenation (step 60).
- * Without Hunspell in the build ICInit fails (IC_RET_NO_OPEN), which is
- * all that is checked then.
  */
 #include "kernelC.h"
 #include "ghal.h"
-#include "gapi.h"
 #include <localize.h>
 #include <initfile.h>
 #include <chunkarr.h>
@@ -74,7 +70,8 @@ static int fails;
 
 /* spelllib.goh (a .goh, not for C) */
 enum {
-    IC_RET_OK = 0x0, IC_RET_ALTERNATE = 0x2, IC_RET_PRE_PROC = 0x4,
+    IC_RET_OK = 0x0, IC_RET_ALTERNATE = 0x2, IC_RET_INVALID,
+    IC_RET_PRE_PROC,
     IC_RET_ERR = 0x8, IC_RET_FOUND = 0xa, IC_RET_NOT_FOUND,
     IC_RET_NO_OPEN = 0x10, IC_RET_IGNORED = 0x14
 };
@@ -118,6 +115,31 @@ static GeodeHandle spl;
 #define GetSynonyms E(25, word (*)(char *, word, optr *))
 #define Wildcards   E(49, word (*)(MemHandle, char *))
 
+/* the data file name of the directory dir into USERDATA\DICTS */
+static void CopyDict(const char *dir, const char *name)
+{
+    static char buf[32768];
+    char src[300], dst[300];
+    ghal_file *in = NULL, *out = NULL;
+    size_t n = 0, done = 0;
+
+    sprintf(src, "%s%c%s", dir, sep, name);
+    sprintf(dst, "%s%cUSERDATA%cDICTS%c%s", top, sep, sep, sep, name);
+    CHECK(ghal_fs_open(src, GHAL_FS_READ, &in) == GHAL_OK);
+    CHECK(ghal_fs_open(dst, GHAL_FS_WRITE | GHAL_FS_CREATE |
+			    GHAL_FS_TRUNCATE, &out) == GHAL_OK);
+    if (!in || !out) {
+	printf("%s: not copied\n", src);
+	return;
+    }
+    while (ghal_fs_read(in, buf, sizeof(buf), &n) == GHAL_OK && n) {
+	ghal_fs_write(out, buf, n, &done);
+	CHECK(done == n);
+    }
+    ghal_fs_close(in);
+    ghal_fs_close(out);
+}
+
 static void Put(const char *rel, const void *data, unsigned long size)
 {
     char path[300], *p;
@@ -148,7 +170,7 @@ static word Check(MemHandle b, const char *w)
 }
 
 /* grün in GEOS characters */
-static char gruen[16], gruenComma[24];
+static char gruen[16];
 
 static void Words(MemHandle b)
 {
@@ -156,21 +178,21 @@ static void Words(MemHandle b)
 
     CHECK(Check(b, "Haus") == IC_RET_FOUND);
     ResetCheck(b);
-    CHECK(Check(b, "(Hauss),") == IC_RET_FOUND);
+    CHECK(Check(b, "(Hauses),") == IC_RET_FOUND);
     TextOffsets(b, &first, &last);
-    CHECK(first == 1 && last == 5);
+    CHECK(first == 1 && last == 6);
     ResetCheck(b);
     CHECK(Check(b, gruen) == IC_RET_FOUND);
     CHECK(Check(b, "grun") == IC_RET_NOT_FOUND);
     CHECK(Check(b, "1234") == IC_RET_PRE_PROC);
-    /* a word twice */
+    /* a word twice (the second found, with SEF_DOUBLE_WORD_ERROR) */
     ResetCheck(b);
-    CHECK(Check(b, "Geos") == IC_RET_FOUND);
-    CHECK(Check(b, "geos") == IC_RET_NOT_FOUND);
+    CHECK(Check(b, "und") == IC_RET_FOUND);
+    CHECK(Check(b, "und") == IC_RET_FOUND);
     ErrorFlags(b, &ef, &efh);
     CHECK(ef & SEF_DOUBLE_WORD_ERROR);
     ResetCheck(b);
-    CHECK(Check(b, "Geos") == IC_RET_FOUND);
+    CHECK(Check(b, "und") == IC_RET_FOUND);
     ErrorFlags(b, &ef, &efh);
     CHECK(!(ef & SEF_DOUBLE_WORD_ERROR));
 }
@@ -182,7 +204,7 @@ static void Alternates(MemHandle b)
     int found = 0;
 
     ResetCheck(b);
-    strcpy(src, "grun,");
+    strcpy(src, "Hxus,");
     CHECK(CheckWord(b, src) == IC_RET_NOT_FOUND);
     SetTask(b, ST_CORRECT);
     while (Spl(b, empty) == IC_RET_FOUND)
@@ -191,25 +213,23 @@ static void Alternates(MemHandle b)
     CHECK(n >= 1);
     for (i = 0; i < n; i++) {
 	Alternate(b, i, src, alt);
-	found += !strcmp(alt, gruenComma);
+	found += !strcmp(alt, "Haus");
+	if (!i)
+	    CHECK(!strcmp(alt, "Haus"));	/* the best first */
     }
     CHECK(found == 1);
     alt[0] = 1;
     Alternate(b, n, src, alt);
     CHECK(alt[0] == 0);
-    printf("%u alternates for \"grun\"\n", (unsigned) n);
+    printf("%u alternates for \"Hxus\"\n", (unsigned) n);
 }
 
 /* right in parts: IC_RET_PRE_PROC (CheckPunctSubWords) */
 static void Parts(MemHandle b)
 {
-    word r;
-
     ResetCheck(b);
     CHECK(Check(b, "Haus/Geos") == IC_RET_PRE_PROC);
-    /* (Hunspell takes words with hyphens itself: FOUND) */
-    r = Check(b, "Haus-Geos");
-    CHECK(r == IC_RET_PRE_PROC || r == IC_RET_FOUND);
+    CHECK(Check(b, "Haus-Geos") == IC_RET_PRE_PROC);
     CHECK(Check(b, "Haus/Gxos") == IC_RET_NOT_FOUND);
     ResetCheck(b);
     CHECK(Check(b, "Geos's") == IC_RET_FOUND);
@@ -231,19 +251,20 @@ static void Ignored(MemHandle b)
 
 static void UserDict(MemHandle b)
 {
-    char w[] = "Ensemble", path[300], line[40];
+    char w[] = "Geoworks", path[300], line[40];
     int sr = 99, ur = 99;
     MemHandle list;
     FILE *f;
 
     ResetCheck(b);
-    CHECK(Check(b, "Ensemble") == IC_RET_NOT_FOUND);
+    CHECK(Check(b, "Geoworks") == IC_RET_NOT_FOUND);
     AddUser(b, w, &sr, &ur);
     CHECK(sr == IC_RET_OK && ur == UR_ADD);
+    /* (there already: IC_RET_ERR, as the engine has it) */
     AddUser(b, w, &sr, &ur);
-    CHECK(sr == IC_RET_OK && ur == UR_WORD_ALREADY_ADDED);
+    CHECK(sr == IC_RET_ERR && ur == UR_WORD_ALREADY_ADDED);
     ResetCheck(b);
-    CHECK(Check(b, "Ensemble") == IC_RET_FOUND);
+    CHECK(Check(b, "Geoworks") == IC_RET_FOUND);
     list = UserList(b);
     CHECK(list != 0);
     if (list) {
@@ -252,17 +273,19 @@ static void UserDict(MemHandle b)
 	CHECK(h->UDLI_numEntries == 1 && h->UDLI_lastFoundIndex == 0 &&
 	      h->UDLI_lastFoundPtr == sizeof(*h) &&
 	      h->UDLI_totalSize == sizeof(*h) + 9 &&
-	      !strcmp((char *) (h + 1), "Ensemble"));
+	      !strcmp((char *) (h + 1), "Geoworks"));
 	MemFree(list);
     }
+    /* on disk at once: "OSU1", the bytes of the words, their number,
+     * the words */
     UpdateUser(b);
-    sprintf(path, "%s%cPRIVDATA%cDICTS%cUSERDICT.TXT", top, sep, sep, sep);
+    sprintf(path, "%s%cUSERDATA%cDICTS%cOPENUSER.USR", top, sep, sep, sep);
     f = fopen(path, "rb");
     CHECK(f != NULL);
     if (f) {
 	memset(line, 0, sizeof(line));
-	CHECK(fread(line, 1, sizeof(line) - 1, f) == 10);
-	CHECK(!strcmp(line, "Ensemble\r\n"));
+	CHECK(fread(line, 1, sizeof(line) - 1, f) == 17);
+	CHECK(!memcmp(line, "OSU1\x09\x00\x01\x00Geoworks\0", 17));
 	fclose(f);
     }
     DeleteUser(b, w, &sr, &ur);
@@ -270,7 +293,7 @@ static void UserDict(MemHandle b)
     DeleteUser(b, w, &sr, &ur);
     CHECK(sr != IC_RET_OK && ur == UR_NFD);
     ResetCheck(b);
-    CHECK(Check(b, "Ensemble") == IC_RET_NOT_FOUND);
+    CHECK(Check(b, "Geoworks") == IC_RET_NOT_FOUND);
     list = UserList(b);
     if (list) {
 	UserDictionaryListInfo *h = MemLock(list);
@@ -286,7 +309,6 @@ typedef struct {
     byte	HP_array[1];
 } HyphenationPoints;
 
-static int haveHyphen, haveThes;
 
 /* Hyphenate's points of s as "3,6,10" (its word length in *len); NULL
  * for no block */
@@ -311,27 +333,24 @@ static const char *Points(const char *s, word shortest, word *len)
     return out;
 }
 
-/* Hyphenate (IH) with [text] hyphenationDictionary = gx_UT: the first
- * word of the string, not one shorter than asked (3 at least) */
+/* Hyphenate (IH) with DE_DE.HYP (a list of words with their points):
+ * the first word of the string, not one shorter than asked (3 at least) */
 static void Hyphenation(void)
 {
     const char *p;
     word len = 0;
-    char w[16];
 
-    p = Points("Silbentrennung", 0, &len);
-    printf("hyphenation: Silbentrennung %s\n", p ? p : "(none)");
-    CHECK(p && !strcmp(p, "3,6,10") && len == 14);
-    p = Points("Silbentrennung, und", 5, &len);
-    CHECK(p && !strcmp(p, "3,6,10") && len == 14);
+    p = Points("Kindergarten", 0, &len);
+    printf("hyphenation: Kindergarten %s\n", p ? p : "(none)");
+    CHECK(p && !strcmp(p, "3,6,9") && len == 12);	/* Kin-der-gar-ten */
+    p = Points("Kindergarten, und", 5, &len);
+    CHECK(p && !strcmp(p, "3,6,9") && len == 12);
+    p = Points("Fenster", 0, &len);
+    CHECK(p && !strcmp(p, "4") && len == 7);		/* Fens-ter */
     p = Points("Haus", 0, &len);
     CHECK(p && !*p && len == 4);
     CHECK(Points("Haus", 5, &len) == NULL);	/* too short */
     CHECK(Points("nn", 0, &len) == NULL);		/* shorter than 3 */
-    sprintf(w, "gr%cner",
-	    (char) LocalCodePageToGeosChar(0xfc, CODE_PAGE_LATIN_1, 0));
-    p = Points(w, 0, &len);
-    CHECK(p && !strcmp(p, "3") && len == 6);	/* grü-ner */
 }
 
 /* the spell check of a text object: textobj's steps 55 to 59 */
@@ -383,11 +402,7 @@ static void TextSpellCheck(void)
 	   "seen %#x, %u with a second line hyphenated)\n",
 	   (unsigned) st->TOS_hyphLines, (unsigned) st->TOS_hyphBad,
 	   (unsigned) st->TOS_hyphSeen, (unsigned) st->TOS_hyphSecond);
-    if (haveHyphen)
-	CHECK(st->TOS_hyphLines && !st->TOS_hyphBad &&
-	      st->TOS_hyphSeen == 7);
-    else
-	CHECK(!st->TOS_hyphLines);
+    CHECK(st->TOS_hyphLines && !st->TOS_hyphBad && st->TOS_hyphSeen == 7);
     n = ts->TOS_fails;
     if (n)
 	printf("textobj: %u checks failed, first at line %u\n",
@@ -426,6 +441,9 @@ static Boolean Element(optr a, word i, const char *s)
     return TRUE;
 }
 
+/* the thesaurus (ET) with DE_DE.THS: a meaning's text is its label
+ * (et's "Sense: " taken off), its part of speech 4 (the data tell
+ * none) */
 static void Thesaurus(void)
 {
     char w[16];
@@ -433,62 +451,65 @@ static void Thesaurus(void)
     optr syn = 0;
     word *g;
 
-    strcpy(w, "gl\xfc" "cklich");
-    Geos(w);
+    strcpy(w, "Auto");
     memset(&r, 0, sizeof(r));
-    CHECK(GetMeanings(w, &r) == 2 && r.MRP_meaningsBlock);
+    CHECK(GetMeanings(w, &r) == 1 && r.MRP_meaningsBlock);
     if (r.MRP_meaningsBlock) {
 	optr a = ConstructOptr(r.MRP_meaningsBlock, r.MRP_meaningsChunk);
 
 	MemLock(r.MRP_meaningsBlock);
-	CHECK(ChunkArrayGetCount(a) == 2);
-	CHECK(Element(a, 0, "froh, heiter, fr\xf6hlich"));
-	CHECK(Element(a, 1, "selig"));
+	CHECK(ChunkArrayGetCount(a) == 1);
+	CHECK(Element(a, 0, "Automobil / Auto / Kraftwagen"));
 	g = LMemDerefHandles(r.MRP_meaningsBlock, r.MRP_grammarsChunk);
-	CHECK(g[0] == 0 && g[1] == 4);	/* adjective, none */
+	CHECK(g[0] == 4);
 	MemFree(r.MRP_meaningsBlock);
     }
-    CHECK(GetSynonyms(w, 1, &syn) == 3 && syn);
+    CHECK(GetSynonyms(w, 1, &syn) == 2 && syn);
     if (syn) {
 	MemLock(OptrToHandle(syn));
-	CHECK(Element(syn, 0, "froh") && Element(syn, 1, "heiter") &&
-	      Element(syn, 2, "fr\xf6hlich"));
+	CHECK(ChunkArrayGetCount(syn) == 2);
+	CHECK(Element(syn, 0, "Automobil") && Element(syn, 1, "Kraftwagen"));
 	MemFree(OptrToHandle(syn));
     }
-    /* no third meaning: none */
+    /* no second meaning: none */
     syn = 0;
-    CHECK(GetSynonyms(w, 3, &syn) == 0);
+    CHECK(GetSynonyms(w, 2, &syn) == 0);
     if (syn)
 	MemFree(OptrToHandle(syn));
-    /* in lower case */
+    /* in lower case, two meanings */
     memset(&r, 0, sizeof(r));
-    CHECK(GetMeanings("Haus", &r) == 1 && r.MRP_meaningsBlock);
+    CHECK(GetMeanings("haus", &r) == 2 && r.MRP_meaningsBlock);
     if (r.MRP_meaningsBlock) {
+	optr a = ConstructOptr(r.MRP_meaningsBlock, r.MRP_meaningsChunk);
+
 	MemLock(r.MRP_meaningsBlock);
-	CHECK(Element(ConstructOptr(r.MRP_meaningsBlock,
-				    r.MRP_meaningsChunk), 0,
-		      "Geb\xe4ude, (eingeschossiges) Haus, Heim"));
-	g = LMemDerefHandles(r.MRP_meaningsBlock, r.MRP_grammarsChunk);
-	CHECK(g[0] == 1);			/* noun */
+	CHECK(Element(a, 0, "Geb\xe4ude / Haus") &&
+	      Element(a, 1, "Haus / Geb\xe4ude"));
 	MemFree(r.MRP_meaningsBlock);
     }
     /* not there: no meanings, an empty block */
     memset(&r, 0, sizeof(r));
     CHECK(GetMeanings("Hauses", &r) == 0 && r.MRP_meaningsBlock);
-    if (r.MRP_meaningsBlock)
+    if (r.MRP_meaningsBlock) {
+	MemLock(r.MRP_meaningsBlock);
+	CHECK(ChunkArrayGetCount(ConstructOptr(r.MRP_meaningsBlock,
+					       r.MRP_meaningsChunk)) == 0);
 	MemFree(r.MRP_meaningsBlock);
+    }
     printf("thesaurus: %s\n", fails ? "failed" : "ok");
 }
 
 int main(int argc, char **argv)
 {
-    const char *ini = "[text]\r\ndictionary = gx_UT\r\n"
-		      "hyphenationDictionary = gx_UT\r\n"
-		      "thesaurus = gx_UT\r\n";
+    const char *ini = "[text]\r\ndictionary = DE_DE.DCT\r\n";
+    static const char *const dicts[] = {
+	"DE_DE.DCT", "DE_DE.HYP", "DE_DE.THS", "EN_US.DCT"
+    };
+    const char *dir = argc > 1 ? argv[1] : "dicts";
+    int i;
     char *slash, w[8];
     GeodeLoadError e;
     MemHandle b = 0, b2 = 0;
-    gapi_speller *t = NULL;
     word r;
     MeaningsRetParams mr;
     optr syn;
@@ -510,6 +531,9 @@ int main(int argc, char **argv)
     Put("PRIVDATA", NULL, 0);
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
+    Put("USERDATA/DICTS", NULL, 0);
+    for (i = 0; i < (int) (sizeof(dicts) / sizeof(dicts[0])); i++)
+	CopyDict(dir, dicts[i]);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
     Put("SYSTEM/VIDEO", NULL, 0);
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
@@ -517,16 +541,16 @@ int main(int argc, char **argv)
     Put("geos.ini", ini, strlen(ini));
     {
 	/* the user dictionary of an earlier run */
+	static const char *const user[] = { "USR", "BAK", "TMP" };
 	char path[300];
 
-	sprintf(path, "%s%cPRIVDATA%cDICTS%cUSERDICT.TXT", top, sep, sep, sep);
-	remove(path);
+	for (i = 0; i < 3; i++) {
+	    sprintf(path, "%s%cUSERDATA%cDICTS%cOPENUSER.%s", top, sep, sep,
+		    sep, user[i]);
+	    (void) ghal_fs_delete(path);
+	}
     }
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
-    (void) gapi_spell_set_path(argc > 1 ? argv[1] : "spell");
-    haveHyphen = gapi_hyphen_set_path(argc > 2 ? argv[2] : "hyphen") ==
-	GHAL_OK;
-    haveThes = gapi_thes_set_path(argc > 3 ? argv[3] : "thes") == GHAL_OK;
     kernelCurrentGeode = GEODE;
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     GeodeRegisterImage("ruler", ruler_geode, ruler_geode_size);
@@ -551,18 +575,8 @@ int main(int argc, char **argv)
     }
     sprintf(gruen, "gr%cn",
 	    (char) LocalCodePageToGeosChar(0xfc, CODE_PAGE_LATIN_1, 0));
-    sprintf(gruenComma, "%s,", gruen);
 
     r = Init(&b);
-    if (gapi_spell_open("gx_UT", &t) == GHAL_ERR_UNSUPPORTED) {
-	CHECK(r == IC_RET_NO_OPEN && !b);
-	printf("no Hunspell in this build\n");
-	GeodeFreeLibrary(spl);
-	printf("%s\n", fails ? "FAILED" : "spell: ok");
-	return fails != 0;
-    }
-    if (t)
-	gapi_spell_close(t);
     CHECK(r == IC_RET_OK && b);
     if (!b)
 	return 1;
@@ -572,33 +586,31 @@ int main(int argc, char **argv)
     Ignored(b);
     UserDict(b);
     strcpy(w, "Hxus");
-    CHECK(Wildcards(b, w) == IC_RET_NOT_FOUND && NumAlts(b) == 0);
+    /* (the engine has no wildcards: IC_RET_INVALID) */
+    CHECK(Wildcards(b, w) == IC_RET_INVALID && NumAlts(b) == 0);
 
-    /* a second ICBuff on the ISO8859-1 dictionary */
-    InitFileWriteString("text", "dictionary", "gx_LA");
+    /* a second ICBuff on the English dictionary (the first keeps the
+     * German one) */
+    InitFileWriteString("text", "dictionary", "EN_US.DCT");
     CHECK(Init(&b2) == IC_RET_OK && b2);
     if (b2) {
-	CHECK(Check(b2, gruen) == IC_RET_FOUND);
-	sprintf(w, "Stra%ce",
-		(char) LocalCodePageToGeosChar(0xdf, CODE_PAGE_LATIN_1, 0));
-	CHECK(Check(b2, w) == IC_RET_FOUND);
-	CHECK(Check(b2, "grun") == IC_RET_NOT_FOUND);
+	CHECK(Check(b2, "house") == IC_RET_FOUND);
+	CHECK(Check(b2, gruen) == IC_RET_NOT_FOUND);
+	ResetCheck(b);
+	CHECK(Check(b, gruen) == IC_RET_FOUND);
 	CHECK(Exit(b2) == IC_RET_OK);
     }
     CHECK(Exit(b) == IC_RET_OK);
-    if (haveHyphen)
-	Hyphenation();
-    else
-	CHECK(Hyphenate("Silbentrennung", 0) == 0);
-    if (haveThes)
-	Thesaurus();
-    else {
-	/* no thesaurus: ET_FILE_OPEN_ERROR, no block */
-	mr.MRP_meaningsBlock = 1;
-	CHECK(GetMeanings("Haus", &mr) == (word) -2 && !mr.MRP_meaningsBlock);
-	syn = 1;
-	CHECK(GetSynonyms("Haus", 1, &syn) == (word) -2 && !syn);
-    }
+    /* no thesaurus of the language (EN_US.THS is not there):
+     * ET_FILE_OPEN_ERROR, no block; the thesaurus not opened, so the
+     * next call tries again */
+    mr.MRP_meaningsBlock = 1;
+    CHECK(GetMeanings("house", &mr) == (word) -2 && !mr.MRP_meaningsBlock);
+    syn = 1;
+    CHECK(GetSynonyms("house", 1, &syn) == (word) -2 && !syn);
+    InitFileWriteString("text", "dictionary", "DE_DE.DCT");
+    Hyphenation();
+    Thesaurus();
     TextSpellCheck();
     GeodeFreeLibrary(spl);
     printf("%s\n", fails ? "FAILED" : "spell: ok");

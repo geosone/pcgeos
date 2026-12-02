@@ -32,6 +32,17 @@ foreach(_d spell hyphen thes)
     endforeach()
   endif()
 endforeach()
+# the spell library's data (OpenSpellGEOS, OLX2: dictionary .DCT,
+# hyphenation .HYP, thesaurus .THS) of the 16-bit product, English (US)
+# and German, copied beside the tests (DOS reaches the binary directory);
+# a test puts them in its USERDATA\DICTS
+set(GEOS_TEST_DICTS_DIR ${CMAKE_CURRENT_BINARY_DIR}/dicts)
+set(_dicts ${PROJECT_SOURCE_DIR}/Tools/build/product/bbxensem/Userdata/dicts)
+foreach(_f EN_US.DCT EN_US.HYP EN_US.THS german/DE_DE.DCT german/DE_DE.HYP
+           german/DE_DE.THS)
+  get_filename_component(_n ${_f} NAME)
+  configure_file(${_dicts}/${_f} ${GEOS_TEST_DICTS_DIR}/${_n} COPYONLY)
+endforeach()
 find_program(GEOS_XVFB Xvfb)
 # display tests get a screen of their own (Xvfb) where the display is
 # X11; never the desktop

@@ -24,7 +24,6 @@
 #include <sysstats.h>
 #include <system.h>
 #include "ghal.h"
-#include "gapi.h"
 #include <sound.h>
 #include <Internal/soundDrv.h>
 #include "tsnddrv.h"
@@ -158,6 +157,31 @@ static void Check(int ok, int line, const char *what)
 static char top[260], sep = '/';
 
 /* a directory (no data) or a file of the GEOS top */
+/* the spell library's data file name of the directory dir into
+ * USERDATA\DICTS */
+static void CopyDict(const char *dir, const char *name)
+{
+    static char buf[32768];
+    char src[300], dst[300];
+    ghal_file *in = NULL, *out = NULL;
+    size_t n = 0, done = 0;
+
+    snprintf(src, sizeof(src), "%s%c%s", dir, sep, name);
+    snprintf(dst, sizeof(dst), "%s%cUSERDATA%cDICTS%c%s", top, sep, sep,
+	     sep, name);
+    CHECK(ghal_fs_open(src, GHAL_FS_READ, &in) == GHAL_OK);
+    CHECK(ghal_fs_open(dst, GHAL_FS_WRITE | GHAL_FS_CREATE |
+			    GHAL_FS_TRUNCATE, &out) == GHAL_OK);
+    if (!in || !out)
+	return;
+    while (ghal_fs_read(in, buf, sizeof(buf), &n) == GHAL_OK && n) {
+	ghal_fs_write(out, buf, n, &done);
+	CHECK(done == n);
+    }
+    ghal_fs_close(in);
+    ghal_fs_close(out);
+}
+
 static void Put(const char *rel, const void *data, unsigned long size)
 {
     char path[300], *p;
@@ -356,10 +380,10 @@ int main(int argc, char **argv)
      * set), steps 319, 320 only */
     int menuHdr = argc > 1 && !strcmp(argv[1], "menuhdr");
     /* "spell" <dictionaries>: the spell check controller, steps 386 to
-     * 389, on the test's Hunspell dictionary gx_UT */
+     * 389, on the German dictionary of the spell library (DE_DE.DCT) */
     int spell = argc > 2 && !strcmp(argv[1], "spell");
     /* "thes" <thesauri>: the thesaurus controller, steps 390 to 392, on
-     * the test's thesaurus gx_UT */
+     * the German thesaurus (DE_DE.THS) */
     int thes = argc > 2 && !strcmp(argv[1], "thes");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
@@ -424,18 +448,15 @@ int main(int argc, char **argv)
 		 /* (variant 14: the menus in the header when maximized) */
 		 atoi(getenv("UIBOOT_REF")) == 14 ? "26720" : "2048");
 	Put("geos.ini", refIni, strlen(refIni));
-    } else if (spell) {
-	static const char sp[] = "[text]\r\ndictionary = gx_UT\r\n";
+    } else if (spell || thes) {
+	/* the spell library's German data */
+	static const char sp[] = "[text]\r\ndictionary = DE_DE.DCT\r\n";
 	static char spIni[sizeof(ini) + sizeof(sp)];
 
 	snprintf(spIni, sizeof(spIni), "%s%s", ini, sp);
 	Put("geos.ini", spIni, strlen(spIni));
-    } else if (thes) {
-	static const char th[] = "[text]\r\nthesaurus = gx_UT\r\n";
-	static char thIni[sizeof(ini) + sizeof(th)];
-
-	snprintf(thIni, sizeof(thIni), "%s%s", ini, th);
-	Put("geos.ini", thIni, strlen(thIni));
+	Put("USERDATA/DICTS", NULL, 0);
+	CopyDict(argv[2], spell ? "DE_DE.DCT" : "DE_DE.THS");
     } else if (menuHdr) {
 	static const char hdr[] = "[uiFeatures]\r\nwindowOptions = 8224\r\n";
 	static char hdrIni[sizeof(ini) + sizeof(hdr)];
@@ -485,16 +506,6 @@ int main(int argc, char **argv)
 	return 0;
     }
     if (spell) {
-	gapi_speller *t = NULL;
-
-	(void) gapi_spell_set_path(argv[2]);
-	if (gapi_spell_open("gx_UT", &t) == GHAL_ERR_UNSUPPORTED) {
-	    printf("no Hunspell in this build\n");
-	    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
-	    return fails != 0;
-	}
-	if (t)
-	    gapi_spell_close(t);
 	step(386);
 	TimerSleep(60);
 	Shot(386);
@@ -512,11 +523,6 @@ int main(int argc, char **argv)
 	return fails != 0;
     }
     if (thes) {
-	if (gapi_thes_set_path(argv[2]) == GHAL_ERR_UNSUPPORTED) {
-	    printf("no MyThes in this build\n");
-	    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
-	    return fails != 0;
-	}
 	step(390);
 	TimerSleep(60);
 	Shot(390);
