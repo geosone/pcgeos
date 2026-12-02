@@ -135,7 +135,8 @@
     X(THREAD_PRIVATE_DATA_OWNED_BY_SOMEONE_ELSE) \
     X(BAD_EXIT_FLAGS) \
     X(SYS_GET_INFO_BAD_PARAMETER) \
-    X(NOT_VALID_MEMBER_OF_ENUMERATED_TYPE)	/* SysSubsystemType (EC) */
+    X(NOT_VALID_MEMBER_OF_ENUMERATED_TYPE)	/* SysSubsystemType (EC) */ \
+    X(ILLEGAL_RESOURCE)	/* GeodeGetGeodeResourceHandle (EC) */
 
 #define KFE_ENUM(name) name,
 typedef enum {

@@ -8607,8 +8607,19 @@ Tested: ctests `library.spell`, `library.spell.engine`,
   `_FULL_SCREEN_EXCL`) are kept up in the transparent launch mode
   (`[uiFeatures] launchModel = 0`) only; the kernel's heap space check,
   which detaches the applications on them, is not in C yet.
+- `MSG_GEN_APPLICATION_QUERY_UI` gives the specific UI the application
+  is built with: GAI_specificUI, else the UI's own (the application asks
+  no field, see 13x).
+- The feature tables of `MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE`
+  are C pointers (the table of lists, the level list) in the
+  application; their optrs are those of static data (resource
+  numbers), resolved for the running geode as the asm
+  (`GeodeGetGeodeResourceHandle`, now in the C kernel).
 - Not yet: the token installed in the token database, the system's help
-  dialog dismissed when the full screen goes.
+  dialog dismissed when the full screen goes, the floating keyboard
+  (focus and keyboard status), the hard icon bar and indexed
+  applications of MSG_META_NOTIFY, the quit on MSG_META_REMOVING_DISK
+  (the geode's file is not kept open).
 
 Tested: ctest `library.ui.app` (steps 20 to 22).
 

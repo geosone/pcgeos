@@ -70,6 +70,22 @@ word GeodeGetInfo(GeodeHandle gh, GeodeGetInfoType info, void *buf)
     return r;
 }
 
+/* GeodeGetGeodeResourceHandle: the handle of a resource of a geode (0:
+ * the running one); GOCR_PROCESS_RES is the geode itself.  EC: the
+ * resource must exist (ILLEGAL_RESOURCE). */
+MemHandle _pascal GeodeGetGeodeResourceHandle(GeodeHandle geode,
+					      word resourceID)
+{
+    if (!geode)
+	geode = GeodeGetProcessHandle();
+#if ERROR_CHECK
+    if (resourceID != GOCR_PROCESS_RES &&
+	resourceID >= GeodeResourceCount(geode))
+	KernelFatal(ILLEGAL_RESOURCE);
+#endif
+    return (MemHandle) GeodeResourceHandle(geode, resourceID);
+}
+
 /* the application object ("appobj"), relocated; 0 if there is none */
 optr GeodeGetAppObject(GeodeHandle gh)
 {

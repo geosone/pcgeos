@@ -15,6 +15,14 @@
 #include <chunkarr.h>
 #include <file.h>
 #include <initfile.h>
+@include <Objects/gBoolC.goh>
+@include <Objects/gBoolGC.goh>
+@include <Objects/gInterC.goh>
+@include <Objects/gCtrlC.goh>
+@include <Internal/flowC.goh>
+#include <geode.h>
+#include <resource.h>
+@include <mailbox.goh>
 
 /* UIAppAlterFTVMCExcl: a focus below the application (once the request
  * of an object below it is done) gets the application's focus */
@@ -70,6 +78,240 @@
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_GET_ATTACH_FLAGS
 {
     return pself->GAI_attachFlags;
+}
+
+/* GenAppQueryUI: the specific UI of the application (Port32: the one
+ * it is built with, GAI_specificUI or the UI's own, as
+ * GenAppBuild) */
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_QUERY_UI
+{
+    return pself->GAI_specificUI ? pself->GAI_specificUI :
+				   UserGetSpecificUI();
+}
+
+/* GenAppSendClassedEvent: TO_PRINT_CONTROL to the application's print
+ * control (ATTR_GEN_APPLICATION_PRINT_CONTROL; the event is destroyed
+ * without one), the rest as GenClass */
+@extern method GenApplicationClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr *pc;
+
+    (void) pself;
+    if ((word) whereTo != TO_PRINT_CONTROL) {
+	@callsuper();
+	return;
+    }
+    pc = ObjVarFindData(oself, ATTR_GEN_APPLICATION_PRINT_CONTROL);
+    FlowMessageClassedEvent(pc ? *pc : NullOptr, MSG_META_SEND_CLASSED_EVENT,
+			    event, TO_SELF, 0);
+}
+
+/* GenApplicationGetAppFeatures: the features (high word) and the
+ * interface level (low word) */
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_GET_APP_FEATURES
+{
+    return ((dword) pself->GAI_appFeatures << 16) | (word) pself->GAI_appLevel;
+}
+
+/* (UpdateAppCommon) the application told of changed features or level */
+static void UpdateAppCommon(optr oself, word featuresOn, word changed,
+			    UIInterfaceLevel oldLevel, UIInterfaceLevel level)
+{
+    GenApplicationInstance *pself = ObjDerefGen(oself);
+    word opening = pself->GAI_states & AS_ATTACHING;
+
+    @call oself::MSG_GEN_APPLICATION_UPDATE_APP_FEATURES(NullOptr, NullOptr,
+			NULL, 0, NULL, opening, oldLevel, level, changed,
+			featuresOn);
+}
+
+/* GenApplicationSetAppFeatures: new features; the application told of
+ * those that changed */
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_SET_APP_FEATURES
+{
+    word changed = pself->GAI_appFeatures ^ features;
+    UIInterfaceLevel level = pself->GAI_appLevel;
+
+    pself->GAI_appFeatures = features;
+    if (changed)
+	UpdateAppCommon(oself, features, changed, level, level);
+}
+
+/* GenApplicationSetAppLevel: a new interface level; the application
+ * told if it changed */
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_SET_APP_LEVEL
+{
+    UIInterfaceLevel old = pself->GAI_appLevel;
+    word features = pself->GAI_appFeatures;
+
+    pself->GAI_appLevel = level;
+    if (old != level)
+	UpdateAppCommon(oself, features, 0, old, level);
+}
+
+/* (objMessageSendWithMode) now while the application opens, else
+ * through the UI's queue */
+static void SetUsable(optr o, Boolean usable, word opening)
+{
+    VisUpdateMode m = opening ? VUM_NOW : VUM_DELAYED_VIA_UI_QUEUE;
+
+    if (usable)
+	@send o::MSG_GEN_SET_USABLE(m);
+    else
+	@send o::MSG_GEN_SET_NOT_USABLE(m);
+}
+
+/* (GeodeGetResourceHandle) an optr of the application's static data
+ * (its resource number) resolved for the running geode, as the asm */
+static optr ResolveTupleOptr(optr o)
+{
+    if (!GOCR_IS_UNRELOCATED(o))
+	return o;
+    return ConstructOptr(GeodeGetGeodeResourceHandle(0, GOCR_RES_OF(o)),
+			 OptrToChunk(o));
+}
+
+/*
+ * (doOneTable) the objects of a list of GenAppUsabilityTuples, its last
+ * with GAUTF_END_OF_LIST, for a feature on or off: GAUTF_OFF_IF_BIT_ON
+ * turns it round.
+ */
+static void DoOneTable(const GenAppUsabilityTuple *t, Boolean featureOn,
+		       word opening, optr unReparent, optr reparent)
+{
+    for (;;) {
+	byte flags = t->GAUT_flags;
+	Boolean on = featureOn;
+	optr o = ResolveTupleOptr(t->GAUT_object);
+
+	if (flags & GAUTF_OFF_IF_BIT_ON)
+	    on = !on;
+	switch (flags & GAUTF_COMMAND) {
+	case GAUC_RECALC_CONTROLLER:
+	    if (!opening) {
+		@send o::MSG_GEN_CONTROL_REBUILD_NORMAL_UI();
+		@send o::MSG_GEN_CONTROL_REBUILD_TOOLBOX_UI();
+	    }
+	    break;
+	case GAUC_RESTART:
+	    /* not usable, then usable: only if it is usable now */
+	    if (@call o::MSG_GEN_GET_USABLE()) {
+		SetUsable(o, FALSE, opening);
+		SetUsable(o, TRUE, opening);
+	    }
+	    break;
+	case GAUC_POPUP:
+	    SetUsable(o, FALSE, opening);
+	    @send o::MSG_GEN_INTERACTION_SET_VISIBILITY(on ? GIV_POPUP :
+							   GIV_SUB_GROUP);
+	    SetUsable(o, TRUE, opening);
+	    break;
+	case GAUC_REPARENT: {
+	    /* on: up a level (beside its parent, or to unReparent);
+	     * off: the first child of reparent */
+	    optr parent, dest;
+	    word pos = 0;
+
+	    SetUsable(o, FALSE, opening);
+	    parent = @call o::MSG_GEN_FIND_PARENT();
+	    @send parent::MSG_GEN_REMOVE_CHILD(o, CCF_MARK_DIRTY);
+	    if (!on)
+		dest = reparent;
+	    else if (unReparent)
+		dest = unReparent;
+	    else {
+		dest = @call parent::MSG_GEN_FIND_PARENT();
+		pos = @call dest::MSG_GEN_FIND_CHILD(parent) + 1;
+	    }
+	    @send dest::MSG_GEN_ADD_CHILD(o, pos | CCF_MARK_DIRTY);
+	    SetUsable(o, TRUE, opening);
+	    break;
+	}
+	case GAUC_TOOLBAR:
+	    /* turned off: its boolean in the toolbar group unselected
+	     * first, and applied */
+	    if (!on) {
+		word id = @call o::MSG_GEN_BOOLEAN_GET_IDENTIFIER();
+		optr group = @call o::MSG_GEN_FIND_PARENT();
+		word sel = @call group::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+		word nsel = sel & ~id;
+
+		if (sel ^ nsel) {
+		    @send group::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(nsel, 0);
+		    @send group::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(
+			sel ^ nsel, 0);
+		    @send group::MSG_GEN_APPLY();
+		}
+	    }
+	    SetUsable(o, on, opening);
+	    break;
+	default:		/* GAUC_USABILITY */
+	    SetUsable(o, on, opening);
+	    break;
+	}
+	if (flags & GAUTF_END_OF_LIST)
+	    break;
+	t++;
+    }
+}
+
+/*
+ * GenApplicationUpdateFeaturesViaTable: the table has a list of objects
+ * per feature, the first for the most significant bit; those of the
+ * features that changed are made to match.  The level table's objects
+ * are "on" when the level changed.
+ */
+@extern method GenApplicationClass,
+	MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE
+{
+    const GenAppUsabilityTuple * const *tab = table;
+    word i;
+
+    (void) pself;
+    for (i = 0; i < tableLength && i < 16; i++) {
+	word bit = 0x8000 >> i;
+
+	if ((featuresChanged & bit) && tab && tab[i])
+	    DoOneTable(tab[i], (featuresOn & bit) != 0, appOpeningFlag,
+		       unReparentObject, reparentObject);
+    }
+    if (levelTable && level != oldLevel)
+	DoOneTable(levelTable, TRUE, appOpeningFlag, unReparentObject,
+		   reparentObject);
+}
+
+/* GenApplicationSetNotUserInteractable, GenApplicationSetUserInteractable */
+@extern method GenApplicationClass,
+	MSG_GEN_APPLICATION_SET_NOT_USER_INTERACTABLE
+{
+    pself->GAI_states |= AS_NOT_USER_INTERACTABLE;
+}
+
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_SET_USER_INTERACTABLE
+{
+    pself->GAI_states &= ~AS_NOT_USER_INTERACTABLE;
+}
+
+/* GenApplicationInkQueryReply: the reply to MSG_META_QUERY_IF_PRESS_IS_INK,
+ * on to the flow object at the front of its queue */
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_INK_QUERY_REPLY
+{
+    (void) pself;
+#if ERROR_CHECK
+    if (inkReturnValue == 0 || inkReturnValue >= IRV_WAIT)
+	FatalError(UI_BAD_INK_RETURN_VALUE_PASSED_TO_GEN_APP_INK_QUERY_REPLY);
+#endif
+    @send, forceQueue, insertAtFront uiFlowObj::MSG_FLOW_INK_REPLY(
+	inkReturnValue, inkDestInfo);
+}
+
+/* GenAppGainedFocusExcl: the mailbox library told of the new focus
+ * application (Port32: not yet: the floating keyboard brought back) */
+@extern method GenApplicationClass, MSG_META_GAINED_FOCUS_EXCL
+{
+    (void) pself;
+    @callsuper();
+    IACPMailboxNotifyOwner(OptrToHandle(oself), MSN_NEW_FOCUS_APP);
 }
 
 /* GAI_iacpConnects: the connections the application serves, and the
