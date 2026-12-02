@@ -143,6 +143,7 @@ typedef struct {
     dword		UBS_scale[5];
     word		UBS_gtc;
     word		UBS_emc;
+    word		UBS_femc;
 } UBState;
 
 static int fails;
@@ -936,6 +937,13 @@ int main(int argc, char **argv)
 	}
 	printf("express menu: %u\n", st->UBS_emc);
 	CHECK(st->UBS_emc == 511);
+	/* the field's express menu */
+	for (i = 423; i <= 425; i++) {
+	    step(i);
+	    Shot(i);
+	}
+	printf("field express menu: %u\n", st->UBS_femc);
+	CHECK(st->UBS_femc == 63);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

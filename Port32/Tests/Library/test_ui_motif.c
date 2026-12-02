@@ -210,12 +210,15 @@ int main(void)
     CHECK(st->UMS_screenWin != 0);
     step(3);
     CHECK(st->UMS_fieldWin != 0);
-    CHECK(Pixel(0, 0) == BLUE && Pixel(160, 100) == BLUE &&
+    /* (the field's tool area, with the express menu's button, is at
+     * the top left) */
+    CHECK(Pixel(200, 0) == BLUE && Pixel(160, 100) == BLUE &&
 	  Pixel(319, 199) == BLUE);
     printf("field: %06lx\n", Pixel(160, 100));
     step(4);
     step(5);
-    CHECK(Pixel(0, 0) == GREEN && Pixel(319, 199) == GREEN);
+    CHECK(Pixel(200, 0) == GREEN && Pixel(0, 199) == GREEN &&
+	  Pixel(319, 199) == GREEN);
     step(6);
     CHECK(Pixel(160, 100) == GREEN);
     step(7);

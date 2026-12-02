@@ -7071,7 +7071,7 @@ are left out), the constants, the variables and the routines.
   dialog and menu checks in the spacing. In `OLMenuedWinClass` and
   `OLBaseWinClass`: the icon's private data and its window list entry
   (the task bar), the trigger bar, the help trigger and file menu a primary adds,
-  the express tool area (the field has none),
+  the express tool area,
   moniker lists, a double click on the title (the pointer code of
   `cwinPtr.asm`). In the display classes:
   `MSG_GEN_DISPLAY_GROUP_SET_MONIKER`,
@@ -7097,7 +7097,7 @@ are left out), the constants, the variables and the routines.
   an application, its standard dialogs, the navigation between its
   windows, the menu bar); the application's express menu entries
   (`OLAppTaskItemClass`); the beep of an unwanted key (no sound driver
-  in C); the express menu, the tool area and the task bar; the field's background picture; the
+  in C); the task bar; the field's background picture; the
   options of a field's own category (the specific UI reads `[ui]`);
   the document control's variables.
 - **Test.** ctest `library.ui.motif`: the process geode
@@ -8845,8 +8845,30 @@ the PCX files (`Art/`).
       applications of a `quitOnClose` field). Its answer,
       `MSG_GEN_FIELD_EXIT_TO_DOS_CONFIRMATION_RESPONSE`, takes the
       `InteractionCommand`.
-  - Not yet: the field making its express menu (`cwinFieldInit`), and
-    the applications' items in the running applications list
+  - The field makes its express menu (`cwinFieldInit`) when it is
+    built, unless the UI runs in strict compatibility mode or
+    `[ui] expressOptions` gives no position. The menu goes into the
+    field's tool area (`ToolAreaClass`, a copy of `FloatingToolArea`).
+    Its features come from the express options; `[ui]
+    defaultLauncher` adds "Return to ...". The tool area moves to the
+    left of the title of the primary that has the target, or to the
+    lower left. The Windows keys open and close the menu, and Ctrl+Esc
+    is its accelerator. On detach the field destroys the menu and the
+    tool area.
+  - Port32 differences for the field's express menu:
+    - The task bar is not ported (`[ui] taskBarPrefs` is not read). Its
+      classes have class records, but their methods are not there, and
+      neither are the tool area's methods for it.
+    - `MSG_GEN_FIELD_CREATE_EXPRESS_MENU` takes the parent and the
+      `CompChildFlags` and returns the menu (`gFieldC.goh`).
+    - `HINT_EXPRESS_MENU` is an `OLWinClass` hint, so uic -g leaves it
+      out of the `ExpressMenuResource` template (`OMIT_VARDATA`). The
+      field adds it to its copy.
+    - `OpenWinCalcWinHdrGeometry` now does the asm's last step,
+      `OLBaseWinAdjustTitleBoundsForExpressToolArea`. Without it, a
+      primary's title bar lost the express gap whenever its header
+      geometry was done again.
+  - Not yet: the applications' items in the running applications list
     (`copenAppCommon`).
   - `eMenuC.goh` (Port32) makes the class enabled by default, as
     `eMenuC.uih` does. GenControl's default is not enabled, and the
@@ -8872,8 +8894,8 @@ to 418: the tool manager with UBCtl's tool group: selected, highlighted
 while its list shows, its tool hidden and shown, moved to a second
 toolbox, the layout saved and loaded, back, no highlight once closed.
 Steps 419 to 422: the express menu in the primary's menu bar, up. (It
-opens at the top of the screen, not under its button: still to be
-compared with the field's express menu once the field makes one.)
+opens at the top of the screen, not under its button. The field's
+express menu, steps 423 to 425, opens under its button.)
 - The applications are in the Run submenu, already built ("(none)":
   the test's WORLD is empty), and
   Preferences is in the control panel.
@@ -8885,6 +8907,23 @@ compared with the field's express menu once the field makes one.)
 - The test takes the express menu off the system's GCN lists itself.
   Its detach would do that, but the test ends without one, and a later
   file change would reach a freed block.
+
+Steps 423 to 425: the field's express menu.
+- It is an `ExpressMenuControl` with `HINT_EXPRESS_MENU` in the
+  field's tool area, its UI made, and the tool area is up.
+- The test asks the primary to place the tool area again: the primary
+  had the target before the tool area was up, because the test builds
+  the field together with it. The tool area then sits left of the
+  primary's title, after the system menu's button. Step 11 checks that
+  the title bar leaves room for it.
+- The toggle opens the menu and closes it again; Ctrl+Esc opens it.
+- The test takes this menu off the system's GCN lists too.
+- The DOS reference runs with the task bar, which puts the express
+  menu at the lower left. The port has no task bar yet, so its menu
+  sits in the primary's title, as in Motif without the task bar.
+
+ctest `library.ui.motif`: the field's pixel checks avoid its tool area
+at the top left.
 
 ctest `kernel.stdpath`: `FileStdPathCheckIfSubDir`.
 

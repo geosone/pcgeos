@@ -26,13 +26,16 @@ geos_uic(cmainManager ${_common}/CMain/cmainManager.ui
 # Of cspecCUAS.ui the monikers and pictures, the window menus and the
 # template of the standard dialogs, the gadgets of a file selector and
 # the dialog of a popout (cspecFile.ui's StandardDialogUI, FileSelectorUI
-# and PopoutUI), its strings (StringsUI), and the window list dialog
-# (WindowListResource).  The binary directory first, as above; the
+# and PopoutUI), its strings (StringsUI), the window list dialog
+# (WindowListResource), and the field's tool area and express menu
+# (ExpressMenuResource).  The binary directory first, as above; the
 # source directory for "../CommonUI/CSpec/mkr*.ui".  The Esp constants
 # the conditions in its gstrings use, as CommonUI/cConstant.def has them
 # for Motif (uic -g decides them).  HINT_SYS_ICON and
 # ATTR_SYSTEM_MENU_CLOSE (OLButtonClass's, on GenTriggers) are not
 # written: CWin/cwinClassCUAS.goc adds them to each window's copy.
+# Nor is HINT_EXPRESS_MENU (OLWinClass's, on the ExpressMenuControl):
+# CWin/cwinFieldInit.goc adds it to the field's copy.
 geos_uic(cspecCUAS ${_common}/CSpec/cspecCUAS.ui
          PROLOG ${_common}/CSpec/cspecCUASUI.goh
          RESOURCES AppSCMonikerResource AppSMMonikerResource
@@ -43,11 +46,12 @@ geos_uic(cspecCUAS ${_common}/CSpec/cspecCUAS.ui
                    StandardMonikers StandardWindowMenuResource
                    DisplayWindowMenuResource StandardDialogUI
                    FileSelectorUI PopoutUI StringsUI WindowListResource
+                   ExpressMenuResource
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
                   ${_common}
          DEFINITIONS MOTIF THREE_DIMENSIONAL_BORDERS=0
          DEPENDS cart_art
-         OMIT_VARDATA HINT_SYS_ICON ATTR_SYSTEM_MENU_CLOSE)
+         OMIT_VARDATA HINT_SYS_ICON ATTR_SYSTEM_MENU_CLOSE HINT_EXPRESS_MENU)
 geos_geode(motif GP motif32.gp
            GOC ${_motif_goc} ${cmainManager_UI_GOC} ${cspecCUAS_UI_GOC}
            GOC_DEPENDS ${cmainManager_UI_GOH} ${cspecCUAS_UI_GOH}

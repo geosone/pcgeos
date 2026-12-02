@@ -46,6 +46,7 @@ resource AppTCGAMonikerResource read-only shared lmem
 resource DrawBitmapOptrSCResource read-only shared lmem
 resource DrawBitmapOptrSMResource read-only shared lmem
 resource DrawBitmapOptrSCGAResource read-only shared lmem
+resource ExpressMenuResource ui-object shared
 
 #
 # Export routines called by UI, by offset (*must* be first)
@@ -97,6 +98,10 @@ export OLBaseWinClass
 export OLWindowListItemClass
 export WindowListDialogClass
 export WindowListListClass
+export ToolAreaClass
+export TaskBarListClass
+export SysTrayInteractionClass
+export TaskBarMenuClass
 export OLGadgetAreaClass
 export OLTitleGroupClass
 export OLPopupWinClass
