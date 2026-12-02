@@ -1,0 +1,338 @@
+/*
+ * uiDispCtrl.goc -- after uiDispCtrl.asm: GenDisplayControlClass, the
+ * window menu of an application with a GenDisplayGroup: overlapping or
+ * full sized, tile, the list of the displays (a GenDynamicList the
+ * display group fills: MSG_GEN_DISPLAY_GROUP_SET_NUM_ITEMS and
+ * _SET_MONIKER), and the name of the maximized display on the primary
+ * (GDCA_MAXIMIZED_NAME_ON_PRIMARY: its long term moniker).
+ *
+ * The objects are those of uiDispCtrl.ui (uic -g, ../CMakeLists.txt).
+ * MSG_GDC_SWAP_DISPLAYS and _RESIZE_DISPLAYS had no handler but in Nike.
+ */
+@include "uiInt.goh"
+@include <Objects/gDCtrlC.goh>
+@include <Objects/gPrimC.goh>
+@include "uiManager.goh"
+#include <Internal/specUI.h>
+#include <string.h>
+
+@classdecl GenDisplayControlClass;
+
+#define ARRAY_LEN(a, t)	(sizeof(a) / sizeof(t))
+#define GDCI(o)	((GenDisplayControlInstance *) ObjDerefGen(o))
+
+#define GDC_ALL_FEATURES	(GDCF_OVERLAPPING_MAXIMIZED | GDCF_TILE | \
+				 GDCF_DISPLAY_LIST)
+#define GDC_ALL_TOOLBOX_FEATURES (GDCTF_OVERLAPPING_MAXIMIZED | GDCTF_TILE | \
+				  GDCTF_DISPLAY_LIST)
+
+static const GCNListType gdcGCNList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_DISPLAY_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_DISPLAY_LIST_CHANGE }
+};
+
+static const NotificationType gdcNotifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_DISPLAY_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_DISPLAY_LIST_CHANGE }
+};
+
+/* (chunks and optrs of the UI's own resources: filled at run time) */
+static GenControlChildInfo gdcChildList[3];
+static GenControlFeaturesInfo gdcFeaturesList[3];	/* bit 0 first */
+static GenControlChildInfo gdcToolList[3];
+static GenControlFeaturesInfo gdcToolFeaturesList[3];
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&gdcChildList[0], @OverlappingList, GDCF_OVERLAPPING_MAXIMIZED);
+    SetChild(&gdcChildList[1], @TileTrigger, GDCF_TILE);
+    SetChild(&gdcChildList[2], @DisplayListGroup, GDCF_DISPLAY_LIST);
+    SetFeature(&gdcFeaturesList[0], @DisplayListGroup, @DisplayListName);
+    SetFeature(&gdcFeaturesList[1], @TileTrigger, @TileName);
+    SetFeature(&gdcFeaturesList[2], @OverlappingList, @OverlappingName);
+    SetChild(&gdcToolList[0], @OverlappingToolList,
+	     GDCTF_OVERLAPPING_MAXIMIZED);
+    SetChild(&gdcToolList[1], @TileToolTrigger, GDCTF_TILE);
+    SetChild(&gdcToolList[2], @DisplayToolList, GDCTF_DISPLAY_LIST);
+    SetFeature(&gdcToolFeaturesList[0], @DisplayToolList, @DisplayListName);
+    SetFeature(&gdcToolFeaturesList[1], @TileToolTrigger, @TileName);
+    SetFeature(&gdcToolFeaturesList[2], @OverlappingToolList,
+	       @OverlappingName);
+}
+
+@method GenDisplayControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_CUSTOM_ENABLE_DISABLE | GCBF_ALWAYS_ON_GCN_LIST |
+		       GCBF_ALWAYS_INTERACTABLE | GCBF_ALWAYS_UPDATE |
+		       GCBF_IS_ON_ACTIVE_LIST;
+    info->GCBI_initFileKey = "displayControl";
+    info->GCBI_gcnList = gdcGCNList;
+    info->GCBI_gcnCount = ARRAY_LEN(gdcGCNList, GCNListType);
+    info->GCBI_notificationList = gdcNotifyList;
+    info->GCBI_notificationCount = ARRAY_LEN(gdcNotifyList,
+					     NotificationType);
+    info->GCBI_controllerName = @GDCName;
+    info->GCBI_dupBlock = OptrToHandle(@OverlappingList);
+    info->GCBI_childList = gdcChildList;
+    info->GCBI_childCount = ARRAY_LEN(gdcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = gdcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(gdcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = GDC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@OverlappingToolList);
+    info->GCBI_toolList = gdcToolList;
+    info->GCBI_toolCount = ARRAY_LEN(gdcToolList, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = gdcToolFeaturesList;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(gdcToolFeaturesList,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = GDC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* SendToTargetDGRegs: a recorded message to the output's display group */
+static void SendToTargetDG(optr oself, EventHandle ev)
+{
+    GenControlOutputActionEvent(oself, ev);
+}
+
+/* setSingleSelection: queued (after the display group's list
+ * initialization, which is queued at the front) */
+static void SetSelection(MemHandle block, optr o, word sel)
+{
+    optr l = ConstructOptr(block, OptrToChunk(o));
+
+    @send, forceQueue l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+}
+
+/* the long term moniker of the primary: the display's name, or none
+ * (text NULL) */
+static void SetPrimaryName(optr oself, const char *text)
+{
+    char buf[MAX_DISPLAY_NAME_SIZE];
+    EventHandle ev;
+
+    buf[0] = 0;
+    if (text) {
+	memcpy(buf, text, sizeof(buf));
+	buf[sizeof(buf) - 1] = 0;
+    }
+    ev = @record GenPrimaryClass::MSG_GEN_PRIMARY_REPLACE_LONG_TERM_MONIKER(
+		VUM_DELAYED_VIA_UI_QUEUE, 0, 0, 0,
+		text ? VMDT_TEXT : VMDT_NULL, VMST_FPTR,
+		(VisMonikerSource) (uintptr_t) buf);
+    GenCallParent(oself, MSG_GEN_GUP_CALL_OBJECT_OF_CLASS, &ev, sizeof(ev),
+		  NULL, 0);
+}
+
+/* the name part of GenDisplayControlUpdateUI: TEMP_GDC_CACHED_NAME the
+ * name last put on the primary (empty: none); changed only if it
+ * differs */
+static void UpdateName(optr oself, const NotifyDisplayChange *n)
+{
+    char *cached;
+    word len;
+
+    if (n && !(GDCI(oself)->GDCII_attrs & GDCA_MAXIMIZED_NAME_ON_PRIMARY))
+	return;
+    if (!n || n->NDC_overlapping || !n->NDC_name[0]) {
+	/* nullName */
+	cached = ObjVarFindData(oself, TEMP_GDC_CACHED_NAME);
+	if (cached) {
+	    if (!VarDataSizePtr(cached))
+		return;
+	    (void) ObjVarAddData(oself, TEMP_GDC_CACHED_NAME, 0);
+	}
+	SetPrimaryName(oself, NULL);
+	return;
+    }
+    for (len = 0; len < MAX_DISPLAY_NAME_SIZE - 1 && n->NDC_name[len]; len++)
+	;
+    len++;
+    cached = ObjVarFindData(oself, TEMP_GDC_CACHED_NAME);
+    if (cached && VarDataSizePtr(cached) == len &&
+	!memcmp(cached, n->NDC_name, len - 1))
+	return;
+    cached = ObjVarAddData(oself, TEMP_GDC_CACHED_NAME, len);
+    memcpy(cached, n->NDC_name, len - 1);
+    cached[len - 1] = 0;
+    SetPrimaryName(oself, n->NDC_name);
+}
+
+/* testUpdateList: the list data kept under key differs from the
+ * notification's (then kept): the list is filled again */
+static Boolean TestUpdateList(optr oself, VardataKey key,
+			      const NotifyDisplayListChange *n)
+{
+    NotifyDisplayListChange *c = ObjVarFindData(oself, key);
+
+    if (c && c->NDLC_counter == n->NDLC_counter &&
+	c->NDLC_group == n->NDLC_group)
+	return FALSE;
+    c = ObjVarAddData(oself, key, sizeof(NotifyDisplayListChange));
+    *c = *n;
+    return TRUE;
+}
+
+/* updateList: the display group fills the list, the selected display
+ * (none: -1) selected */
+static void UpdateList(optr oself, optr list)
+{
+    word *sel = ObjVarFindData(oself, TEMP_GDC_CACHED_SELECTED_DISPLAY);
+    word s = sel ? *sel : 0xffff;
+
+    SendToTargetDG(oself,
+	@record GenDisplayGroupClass::MSG_GEN_DISPLAY_GROUP_SET_NUM_ITEMS(
+	    list, s));
+}
+
+/* GenDisplayControlUpdateUI: a display list change fills the lists again
+ * (if they changed); a display change selects it in the lists, sets the
+ * overlapping lists and the primary's name */
+@method GenDisplayControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) pself;
+    (void) manufID;
+    if (changeID == GWNT_DISPLAY_LIST_CHANGE) {
+	NotifyDisplayListChange n;
+
+	if (!data)
+	    return;
+	n = *(NotifyDisplayListChange *) MemLock(data);
+	MemUnlock(data);
+	if ((features & GDCF_DISPLAY_LIST) &&
+	    TestUpdateList(oself, TEMP_GDC_CACHED_LIST_DATA, &n))
+	    UpdateList(oself, ConstructOptr(childBlock,
+					    OptrToChunk(@DisplayList)));
+	if ((toolboxFeatures & GDCTF_DISPLAY_LIST) &&
+	    TestUpdateList(oself, TEMP_GDC_CACHED_TOOL_LIST_DATA, &n))
+	    UpdateList(oself, ConstructOptr(toolBlock,
+					    OptrToChunk(@DisplayToolList)));
+	return;
+    }
+    if (!data) {
+	/* (no display: the name off; the lists left as they are) */
+	UpdateName(oself, NULL);
+	return;
+    }
+    {
+	NotifyDisplayChange n = *(NotifyDisplayChange *) MemLock(data);
+
+	MemUnlock(data);
+	*(word *) ObjVarAddData(oself, TEMP_GDC_CACHED_SELECTED_DISPLAY,
+				sizeof(word)) = n.NDC_displayNum;
+	UpdateName(oself, &n);
+	if (features & GDCF_OVERLAPPING_MAXIMIZED)
+	    SetSelection(childBlock, @OverlappingList,
+			 n.NDC_overlapping ? 1 : 0);
+	if (features & GDCF_DISPLAY_LIST)
+	    SetSelection(childBlock, @DisplayList, n.NDC_displayNum);
+	if (toolboxFeatures & GDCTF_OVERLAPPING_MAXIMIZED)
+	    SetSelection(toolBlock, @OverlappingToolList,
+			 n.NDC_overlapping ? 1 : 0);
+	if (toolboxFeatures & GDCTF_DISPLAY_LIST)
+	    SetSelection(toolBlock, @DisplayToolList, n.NDC_displayNum);
+    }
+}
+
+/* GenDisplayControlScanFeatureHints: with DCO_ALWAYS_ALLOW_OVERLAPPING_
+ * DISPLAYS the user cannot take the features away; in transparent
+ * document mode HINT_DISPLAY_CONTROL_NO_FEATURES_IF_TRANSPARENT_DOC_CTRL_
+ * MODE takes them all */
+@method GenDisplayControlClass, MSG_GEN_CONTROL_SCAN_FEATURE_HINTS
+{
+    word (*get)(void);
+    DocControlOptions opts;
+
+    (void) pself;
+    @callsuper();
+    get = (word (*)(void)) ProcGetLibraryEntry(UserGetSpecificUI(),
+					       SPIR_GET_DOC_CONTROL_OPTIONS);
+    opts = get ? get() : 0;
+    if (opts & DCO_ALWAYS_ALLOW_OVERLAPPING_DISPLAYS) {
+	if (type == GCUIT_NORMAL)
+	    info->GCSI_userRemoved &= ~GDC_ALL_FEATURES;
+	return;
+    }
+    if (!(opts & DCO_TRANSPARENT_DOC) ||
+	!ObjVarFindData(oself,
+		HINT_DISPLAY_CONTROL_NO_FEATURES_IF_TRANSPARENT_DOC_CTRL_MODE))
+	return;
+    info->GCSI_appProhibited |= type == GCUIT_NORMAL
+	? GDC_ALL_FEATURES : GDC_ALL_TOOLBOX_FEATURES;
+}
+
+/* GDCDestroyCommon: the list data kept goes with the UI */
+@method GenDisplayControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    (void) pself;
+    (void) ObjVarDeleteData(oself, TEMP_GDC_CACHED_LIST_DATA);
+    @callsuper();
+}
+
+@method GenDisplayControlClass, MSG_GEN_CONTROL_DESTROY_TOOLBOX_UI
+{
+    (void) pself;
+    (void) ObjVarDeleteData(oself, TEMP_GDC_CACHED_TOOL_LIST_DATA);
+    @callsuper();
+}
+
+/* GenDisplayControlSetOverlapping: 1 overlapping, 0 full sized */
+@method GenDisplayControlClass, MSG_GDC_SET_OVERLAPPING
+{
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection)
+	SendToTargetDG(oself, @record GenDisplayGroupClass::
+		       MSG_GEN_DISPLAY_GROUP_SET_OVERLAPPING());
+    else
+	SendToTargetDG(oself, @record GenDisplayGroupClass::
+		       MSG_GEN_DISPLAY_GROUP_SET_FULL_SIZED());
+}
+
+@method GenDisplayControlClass, MSG_GDC_TILE
+{
+    (void) pself;
+    SendToTargetDG(oself, @record GenDisplayGroupClass::
+		   MSG_GEN_DISPLAY_GROUP_TILE_DISPLAYS());
+}
+
+/* GenDisplayControlListApply: the display selected */
+@method GenDisplayControlClass, MSG_GDC_LIST_APPLY
+{
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    SendToTargetDG(oself, @record GenDisplayGroupClass::
+		   MSG_GEN_DISPLAY_GROUP_SELECT_DISPLAY(selection));
+}
+
+/* GenDisplayControlListQuery: the display group gives the item its
+ * display's name */
+@method GenDisplayControlClass, MSG_GDC_LIST_QUERY
+{
+    (void) pself;
+    SendToTargetDG(oself, @record GenDisplayGroupClass::
+		   MSG_GEN_DISPLAY_GROUP_SET_MONIKER(list, item));
+}

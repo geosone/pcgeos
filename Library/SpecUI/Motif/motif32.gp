@@ -82,8 +82,7 @@ export SpecGetTextKbdBindings
 export SpecGetTextPointerImage
 export SpecGetDisplayScheme
 export SpecDrawTextCursor
-skip 1
-# SpecGetDocControlOptions
+export SpecGetDocControlOptions
 export SpecGetWindowOptions
 
 # the classes

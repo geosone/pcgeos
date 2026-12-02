@@ -8733,7 +8733,8 @@ The objects of the controllers' `.ui` files are made by uic -g of
 `UI/uiManager.ui` (`Library/User/CMakeLists.txt`), only the resources
 whose classes are in C so far (`AppTCMonikerResource`, `ControlStrings`,
 `GenEditControlUI`, `GenEditControlToolboxUI`, `GenPageControlUI`,
-`GenPageControlToolboxUI`); the tool icons come of
+`GenPageControlToolboxUI`, `GenDisplayControlUI`,
+`GenDisplayControlToolboxUI`); the tool icons come of
 the PCX files (`Art/`).
 
 - `GenEditControlClass` (`uiEdit.goc` beside `uiEdit.asm`): undo, cut,
@@ -8750,8 +8751,19 @@ the PCX files (`Art/`).
   `MSG_PC_FIRST_PAGE`, `MSG_PC_LAST_PAGE` and the vardata, and
   `MSG_PC_GOTO_PAGE` takes the value's apply parameters
   (`GEN_VALUE_APPLY_MSG`).
-- Not yet: the view, tool and display controllers and the express menu
-  (`uiView`, `uiTool`, `uiDispCtrl`, `uiExpress`).
+- `GenDisplayControlClass` (`uiDispCtrl.goc` beside `uiDispCtrl.asm`):
+  overlapping or full sized, tile, the list of the displays, and the
+  maximized display's name as the primary's long term moniker. The
+  display group fills the list (`OLDisplayGroupClass` now handles
+  `MSG_GEN_DISPLAY_GROUP_SET_NUM_ITEMS` and `_SET_MONIKER`, which take
+  the asm's registers: the list and the selected item or item number).
+  `MSG_GDC_SET_OVERLAPPING`, `MSG_GDC_LIST_APPLY` and `MSG_GDC_LIST_QUERY`
+  take the apply and query parameters of their lists. The specific UI
+  exports `SpecGetDocControlOptions` (`SPIR_GET_DOC_CONTROL_OPTIONS`);
+  `DocControlOptions` moved to `Internal/specUI.h`, as the asm had it in
+  `specUI.def`.
+- Not yet: the view and tool controllers and the express menu (`uiView`,
+  `uiTool`, `uiExpress`).
 
 Tested: ctest `library.ui.boot` (steps 398 to 401): the controller's
 dialog with a text object as output; its triggers enabled by the
@@ -8759,7 +8771,10 @@ selection; copied through the trigger and pasted through the
 controller; the undo moniker of an undo state, and of one that cannot
 be undone. Steps 402 to 404: the page controller's dialog with an
 object as output; its triggers enabled by the page state; next page by
-its trigger, the last page, a page by the go to page value.
+its trigger, the last page, a page by the go to page value. Steps 405
+to 407: the display controller in the primary, its output the display
+group: the list filled and named, overlapping and back, a display
+selected by the list, the display's name on the primary and off again.
 
 ## 14. Open
 

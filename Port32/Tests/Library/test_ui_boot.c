@@ -138,6 +138,7 @@ typedef struct {
     word		UBS_gec;
     word		UBS_gpc;
     word		UBS_pages[4];
+    word		UBS_gdc;
 } UBState;
 
 static int fails;
@@ -868,6 +869,12 @@ int main(int argc, char **argv)
 	       "page %u, %u go to page requests)\n", st->UBS_gpc, st->UBS_pages[0], st->UBS_pages[1],
 	       st->UBS_pages[2], st->UBS_pages[3]);
 	CHECK(st->UBS_gpc == 63);
+	/* the display controller of the UI */
+	step(405);
+	step(406);
+	step(407);
+	printf("display controller: %u\n", st->UBS_gdc);
+	CHECK(st->UBS_gdc == 255);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

@@ -3,4 +3,5 @@
 geos_sources(ui_goc
   uiMain.goc
   uiEdit.goc
-  uiPage.goc)
+  uiPage.goc
+  uiDispCtrl.goc)

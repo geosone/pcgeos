@@ -57,6 +57,23 @@ typedef enum {
     SPIR_BUILD_PEN_INPUT_CONTROL
 } SpecificUIRoutine;
 
+/* the options of the specific UI ([ui] docControlOptions;
+ * SPIR_GET_DOC_CONTROL_OPTIONS returns them) */
+typedef WordFlags DocControlOptions;
+#define DCO_BYPASS_BIG_DIALOG			0x8000
+#define DCO_TRANSPARENT_DOC			0x4000
+#define DCO_HAVE_FILE_OPEN			0x2000
+#define DCO_FS_CANNOT_CHANGE			0x1000
+#define DCO_NAVIGATE_ABOVE_DOC			0x0800
+#define DCO_ALWAYS_ALLOW_OVERLAPPING_DISPLAYS	0x0400
+#define DCO_NO_OTHER_SUBMENU			0x0200
+#define DCO_NO_OPEN_DEFAULT			0x0100
+#define DCO_NO_NOTES_IN_OPEN_BOX		0x0080
+#define DCO_NO_OPEN_READ_ONLY_OPTIONS		0x0040
+#define DCO_USER_CONFIRM_SAVE			0x0020
+#define DCO_NO_DOC_PASSWORD			0x0010
+#define DCO_SINGLE_DOCUMENT_OVERRIDE		0x0008
+
 /* SPIR_BUILD_*: the class for the generic object oself */
 typedef ClassStruct *SpecBuildRoutine(optr oself, word masterOffset);
 
