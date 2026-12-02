@@ -566,7 +566,6 @@ Not yet:
 - `noload` libraries;
 - resources loaded on demand (`RESF_DISCARDED`);
 - the UI thread, `LCT_NEW_CLIENT_THREAD`;
-- `GeodeRequestSpace` and `GeodeReturnSpace` (heap space reservations);
 - freeing a geode's semaphores and timers;
 - `GeodeResolveOptrAt`.
 
@@ -8621,7 +8620,7 @@ Tested: ctests `library.spell`, `library.spell.engine`,
   application; their optrs are those of static data (resource
   numbers), resolved for the running geode as the asm
   (`GeodeGetGeodeResourceHandle`, now in the C kernel).
-- Not yet: the token installed in the token database, the system's help
+- Not yet: the system's help
   dialog dismissed when the full screen goes, the floating keyboard
   (focus and keyboard status), the password screen (which ate the hard
   icon bar's functions while up), the quit on MSG_META_REMOVING_DISK
@@ -8663,12 +8662,60 @@ differences:
 - The check runs inside `GeodeLoadLow` once the image's attributes are
   known, before the libraries are loaded; the asm ran it after reading
   the geode header.
-- Not yet: `GeodeRequestSpace`, `GeodeReturnSpace`.
+- `GeodeRequestSpace` reserves more for an application as the asm (room
+  made the same way, the application itself not detached; asked again
+  every second while others are still detaching): a `SIG_RESERVATION`
+  handle owned by the application, `HE_size` the K; `GeodeReturnSpace`
+  gives it back. The application's reservations go with it. The spooler's
+  queue thread reserves `SPOOL_STANDARD_RESERVATION` again (its Port32
+  stub is gone).
 
 Tested: ctest `library.ui.app`: `InitHeapSize` with `[heapspace]` keys;
 an application (`uaspace`, `heapspace 100k`) refused while uiapp alone
 would not make room, then loaded with uiapp detached transparently to its
-transparent state file, which restores it.
+transparent state file, which restores it; reservations of it made,
+refused, given back and freed with it.
+
+## 13ap. The token database (`Library/User/Token`)
+
+`token.goc` beside `token.asm`, `tokenC.goc` beside `tokenC.asm` (the C
+routines that only wrap `TokenLoadMoniker` and `TokenLoadToken`). As the
+asm: the local file "Token Database" in SP_PRIVATE_DATA (made by the first
+`TokenDefineToken`, one out of date or broken deleted when opened), the
+read-only shared file of `[paths] sharedTokenDatabase`, the local file
+looked in first; a DB group per `VisMonikerListEntryType` from the map
+block; the UI opens both at its start (`[ui] noTokenDatabase`) and the
+system exits with the asm's message if it cannot; `MSG_GEN_APPLICATION_INSTALL_TOKEN`
+defines the geode's token with the application's moniker list unless it
+is there.
+
+- **The files keep the DOS16 layout** (protocol 2.0), so that DOS16 GEOS
+  and Port32 use the same files: a `TokenEntry` is 24 bytes, a list
+  entry 6 (type, group, item), a moniker has no pad byte (width at 1,
+  text at 4, gstring at 5). `token.goc` reads and writes them byte by
+  byte and converts monikers to and from the C layout
+  (`VisMonikerWithText`, `VisMonikerWithGString`); gstrings are byte
+  packed both ways.
+- `TokenLockTokenMoniker` returns a pointer to a converted copy (the chunk
+  size before it, for `LMemGetChunkSizePtr`), freed by
+  `TokenUnlockTokenMoniker`. The asm locked the DB item (its C stub
+  returned the item's handle and chunk as the pointer).
+- `TokenLoadToken*` give the `TokenEntry` of the C layout
+  (`sizeof(TokenEntry)` bytes).
+- `TokenListTokens` returns the block's handle in the low 32 bits, the
+  count above (`token.h`, `GEOS_PORT32`); its macros take them apart.
+- `VisTestMoniker` (moniker list scores) is shared with `VisFindMoniker`.
+- Not ported: the crunched database of `CRUNCH_TOKEN_DB` (off in the
+  asm), readers and writers (`ALLOW_READERS_AND_WRITERS`, off).
+
+Tested: ctest `library.ui.token` (a library `uitoken`): a token
+database of DOS16 GEOS (`token_da.000` of the bbxensem product) as the
+local file, its tokens listed and their monikers converted (compared with
+the file's bytes), a token added and removed; a new file: tokens defined
+from a list of the library and one with twenty types (the map block
+grown), monikers and entries loaded into blocks, chunks and buffers,
+listed with the filters, replaced and removed, the file read back in the
+DOS16 layout.
 
 ## 14. Open
 

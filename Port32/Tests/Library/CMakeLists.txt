@@ -52,6 +52,16 @@ geos_add_test(library.ui.system test_ui_system)
 geos_test_program(test_ui_app EMBED ui uahost uiapp uaspace tspui vidmem)
 geos_add_test(library.ui.app test_ui_app)
 
+# the token database of the UI library; a file of DOS16 GEOS read and
+# changed (not on dos32: the files stay inside the DOS machine)
+geos_test_program(test_ui_token EMBED ui uitoken)
+if(GEOS_HOST STREQUAL "dos32")
+  geos_add_test(library.ui.token test_ui_token)
+else()
+  geos_add_test(library.ui.token test_ui_token
+    ${PROJECT_SOURCE_DIR}/Installed/ProductFiles/Build/bbxensem/Misc/token_da.000)
+endif()
+
 # the Motif specific UI (Library/SpecUI) on the host video driver: the
 # system, a screen and a field
 geos_test_program(test_ui_motif EMBED ui uimotif motif hostvid ruler styles color

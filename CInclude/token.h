@@ -149,19 +149,36 @@ extern void * /*XXX*/
 extern void /*XXX*/
     _pascal TokenUnlockTokenMoniker(void *moniker);
 
+#ifdef GEOS_PORT32
+/* Port32: handles are 32 bits: the block's handle in the low 32 bits of
+ * the result, the count above */
+typedef uint64_t TokenListResult;
+extern TokenListResult
+    _pascal TokenListTokens (TokenRangeFlags tokenRangeFlags,
+			     word headerSize,
+			     ManufacturerID manufacturerID);
+#else
 extern dword /*XXX*/
     _pascal TokenListTokens (TokenRangeFlags tokenRangeFlags,
 			     word headerSize,
 			     ManufacturerID manufacturerID);
+#endif
 
 /*
  * Use these macros to fetch handle and count return values from
  * TokenListTokens.
  */
+#ifdef GEOS_PORT32
+#define TokenListTokensHandleFromDWord(d) \
+    ((MemHandle) (d))
+#define TokenListTokensCountFromDWord(d) \
+    ((word) ((d) >> 32))
+#else
 #define TokenListTokensHandleFromDWord(d) \
     ((MemHandle) (d))
 #define TokenListTokensCountFromDWord(d) \
     ((word) ((d) >> 16))
+#endif
 
 /*
  * Use this macro to pass the tokenChars to the above routines

@@ -1,0 +1,930 @@
+/*
+ * token.goc -- the token database (after token.asm): the monikers of
+ * applications and documents by their tokens, for the file manager,
+ * the file selector and the like.
+ *
+ * Two VM files with a DB map each: the local one, "Token Database" in
+ * SP_PRIVATE_DATA (read/write, made by the first TokenDefineToken), and
+ * the shared one of "[paths] sharedTokenDatabase" (read-only).  A token
+ * is looked for in the local file first.  The DB map item is an array of
+ * TokenEntry (the first a dummy); an entry points to its moniker list, a
+ * DB item of VisMonikerListEntry whose monikers are DB items too.  Each
+ * VisMonikerListEntryType has its own DB group, kept in the VM map block
+ * (a word with the block's size, a word with the space used, then the
+ * MonikerGroupEntry structures; the first for the moniker lists).
+ *
+ * Port32: the files keep the layout of DOS16 GEOS (byte packed, little
+ * endian; protocol 2.0), so that both use the same files.  So the
+ * entries are read and written here byte by byte: a TokenEntry is 24
+ * bytes, a VisMonikerListEntry of a list 6 (the type, the moniker's group
+ * and item), a moniker has no pad bytes (its width at 1, the text at 4,
+ * a gstring at 5).  Monikers are converted to and from the C layout
+ * (VisMonikerWithText, VisMonikerWithGString) on the way in and out;
+ * gstrings are byte packed both ways.  So TokenLockTokenMoniker gives a
+ * converted copy (with the chunk size before it, as LMemGetChunkSizePtr
+ * reads it), which TokenUnlockTokenMoniker frees; the asm locked the DB
+ * item itself (and its C stub returned the item's handle and chunk).
+ * TokenLoadToken returns the TokenEntry of the C layout.
+ *
+ * As the asm (ALLOW_READERS_AND_WRITERS off): no exclusive access to the
+ * files is grabbed; the local file is updated after each change.  The
+ * "crunched" token database of CRUNCH_TOKEN_DB (TokenCrunchMonikerList)
+ * was off and is not ported.
+ */
+@include "uiInt.goh"
+#include <token.h>
+#include <dbase.h>
+#include <vm.h>
+#include <initfile.h>
+#include <string.h>
+
+#define LOCAL_FILE			1
+#define TOKEN_DB_GROUP_SIZE_LIMIT	(8 * 1024)
+#define MONIKER_LIST_TYPE		0xffff
+#define START_OF_ENTRIES_OFFSET		4
+/* MonikerGroupEntry: MGE_type, MGE_group */
+#define MGE_SIZE			4
+#define MAP_BLOCK_SIZE_INCREMENT	(MGE_SIZE * 4)
+#define INITIAL_MAP_BLOCK_SIZE		(MGE_SIZE * 15 + START_OF_ENTRIES_OFFSET)
+#define TOKEN_DATABASE_PROTO_MAJOR	2
+#define TOKEN_DATABASE_PROTO_MINOR	0
+
+/* a TokenEntry in the file */
+#define TE_CHARS		0
+#define TE_MANUF		4
+#define TE_GROUP		6
+#define TE_ITEM			8
+#define TE_FLAGS		10
+#define TE_RELEASE		12
+#define TE_PROTOCOL		20
+#define TE_SIZE			24
+/* a VisMonikerListEntry in the file */
+#define LE_TYPE			0
+#define LE_GROUP		2
+#define LE_ITEM			4
+#define LE_SIZE			6
+/* a moniker in the file */
+#define MK_TYPE			0
+#define MK_WIDTH		1
+#define MK_MNEMONIC		3	/* text */
+#define MK_TEXT			4
+#define MK_HEIGHT		3	/* gstring */
+#define MK_GSTRING		5
+
+/* (tokenVariable.def) */
+static VMFileHandle localTokenDBFileHandle;
+static VMFileHandle sharedTokenDBFileHandle;
+
+static const char tokenDBName[] = "Token Database";
+
+static word GetW(const byte *p)
+{
+    return (word) (p[0] | (p[1] << 8));
+}
+
+static void PutW(byte *p, word v)
+{
+    p[0] = (byte) v;
+    p[1] = (byte) (v >> 8);
+}
+
+static Boolean SameToken(const byte *e, dword chars, ManufacturerID manuf)
+{
+    return e[TE_CHARS] == (byte) chars &&
+	   e[TE_CHARS + 1] == (byte) (chars >> 8) &&
+	   e[TE_CHARS + 2] == (byte) (chars >> 16) &&
+	   e[TE_CHARS + 3] == (byte) (chars >> 24) &&
+	   GetW(e + TE_MANUF) == manuf;
+}
+
+/* ---------------------------------------------------------------------
+ * Monikers: the file's layout and the C one
+ * ------------------------------------------------------------------- */
+
+/* the size of the moniker `m' (of `size' bytes) in the file */
+static word FileMonikerSize(const VisMoniker *m, word size)
+{
+    if (m->VM_type & VMT_GSTRING)
+	return (word) (size - VMWGS_gString + MK_GSTRING);
+    return (word) (size - VMWT_text + MK_TEXT);
+}
+
+static void MonikerToFile(byte *d, const VisMoniker *m, word size)
+{
+    d[MK_TYPE] = m->VM_type;
+    PutW(d + MK_WIDTH, m->VM_width);
+    if (m->VM_type & VMT_GSTRING) {
+	PutW(d + MK_HEIGHT, ((const VisMonikerWithGString *) m)->VMWGS_height);
+	memcpy(d + MK_GSTRING, (const byte *) m + VMWGS_gString,
+	       size - VMWGS_gString);
+    } else {
+	d[MK_MNEMONIC] =
+	    (byte) ((const VisMonikerWithText *) m)->VMWT_mnemonicOffset;
+	memcpy(d + MK_TEXT, (const byte *) m + VMWT_text, size - VMWT_text);
+    }
+}
+
+/* the size of the moniker `s' (of `size' bytes in the file) in C */
+static word MonikerSize(const byte *s, word size)
+{
+    if (s[MK_TYPE] & VMT_GSTRING)
+	return (word) (size - MK_GSTRING + VMWGS_gString);
+    return (word) (size - MK_TEXT + VMWT_text);
+}
+
+static void MonikerFromFile(VisMoniker *m, const byte *s, word size)
+{
+    memset(m, 0, MonikerSize(s, size));
+    m->VM_type = s[MK_TYPE];
+    m->VM_width = GetW(s + MK_WIDTH);
+    if (s[MK_TYPE] & VMT_GSTRING) {
+	((VisMonikerWithGString *) m)->VMWGS_height = GetW(s + MK_HEIGHT);
+	memcpy((byte *) m + VMWGS_gString, s + MK_GSTRING,
+	       size - MK_GSTRING);
+    } else {
+	((VisMonikerWithText *) m)->VMWT_mnemonicOffset = (char) s[MK_MNEMONIC];
+	memcpy((byte *) m + VMWT_text, s + MK_TEXT, size - MK_TEXT);
+    }
+}
+
+static void EntryFromFile(TokenEntry *te, const byte *e)
+{
+    memset(te, 0, sizeof(*te));
+    memcpy(te->TE_token.GT_chars, e + TE_CHARS, TOKEN_CHARS_LENGTH);
+    te->TE_token.GT_manufID = GetW(e + TE_MANUF);
+    te->TE_monikerList = DBCombineGroupAndItem(GetW(e + TE_GROUP),
+					       GetW(e + TE_ITEM));
+    te->TE_flags = GetW(e + TE_FLAGS);
+    te->TE_release.RN_major = GetW(e + TE_RELEASE);
+    te->TE_release.RN_minor = GetW(e + TE_RELEASE + 2);
+    te->TE_release.RN_change = GetW(e + TE_RELEASE + 4);
+    te->TE_release.RN_engineering = GetW(e + TE_RELEASE + 6);
+    te->TE_protocol.PN_major = GetW(e + TE_PROTOCOL);
+    te->TE_protocol.PN_minor = GetW(e + TE_PROTOCOL + 2);
+}
+
+/* ---------------------------------------------------------------------
+ * The files
+ * ------------------------------------------------------------------- */
+
+/* TokenGetDBFile (TokenGrabDBFile): the shared (0) or local file, or 0 */
+static VMFileHandle TokenGetDBFile(word which)
+{
+#if ERROR_CHECK
+    if (which && which != LOCAL_FILE)
+	FatalError(INVALID_TOKEN_DB_FLAG);
+#endif
+    return which ? localTokenDBFileHandle : sharedTokenDBFileHandle;
+}
+
+/*
+ * CheckOrSetProtocol: of a file just made, set; else checked (and the
+ * file closed if it is not one this code knows).  FALSE if bad.
+ */
+static Boolean CheckOrSetProtocol(VMFileHandle f, word status)
+{
+    ProtocolNumber pn;
+
+    if (status == VM_CREATE_OK) {
+	pn.PN_major = TOKEN_DATABASE_PROTO_MAJOR;
+	pn.PN_minor = TOKEN_DATABASE_PROTO_MINOR;
+	(void) FileSetHandleExtAttributes(f, FEA_PROTOCOL, &pn, sizeof(pn));
+	return TRUE;
+    }
+    memset(&pn, 0, sizeof(pn));
+    (void) FileGetHandleExtAttributes(f, FEA_PROTOCOL, &pn, sizeof(pn));
+    if (pn.PN_major == TOKEN_DATABASE_PROTO_MAJOR &&
+	pn.PN_minor <= TOKEN_DATABASE_PROTO_MINOR)
+	return TRUE;
+    (void) VMClose(f, TRUE);
+    return FALSE;
+}
+
+/* NoTokenDB?: [ui] noTokenDatabase true */
+static Boolean NoTokenDB(void)
+{
+    Boolean b = FALSE;
+
+    return !InitFileReadBoolean("ui", "noTokenDatabase", &b) && b;
+}
+
+/* OpenSharedTokenDB: the file of [paths] sharedTokenDatabase, if any */
+static word OpenSharedTokenDB(void)
+{
+    char path[PATH_BUFFER_SIZE];
+    word n;
+    VMFileHandle f;
+
+    if (InitFileReadStringBuffer("paths", "sharedTokenDatabase", path,
+				 sizeof(path), &n))
+	return 0;
+    if (!FileSetCurrentPath(0, path))
+	return ERROR_OPENING_SHARED_TOKEN_DATABASE_FILE;
+    f = VMOpen((char *) tokenDBName,
+	       VMAF_FORCE_SHARED_MULTIPLE | VMAF_FORCE_READ_ONLY |
+	       VMAF_FORCE_DENY_WRITE, VMO_OPEN, 0);
+    if (!f)
+	return ERROR_OPENING_SHARED_TOKEN_DATABASE_FILE;
+    if (!CheckOrSetProtocol(f, ThreadGetError()))
+	return BAD_PROTOCOL_IN_SHARED_TOKEN_DATABASE_FILE;
+    sharedTokenDBFileHandle = f;
+    return 0;
+}
+
+/*
+ * TokenOpenLocalTokenDB: the local file opened if there is one; one out
+ * of date or broken is deleted (TokenDefineToken makes a new one).  0,
+ * or the VMStatus of a failed open.
+ */
+word _pascal TokenOpenLocalTokenDB(void)
+{
+    VMFileHandle f;
+    word e;
+
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    f = VMOpen((char *) tokenDBName,
+	       VMAF_FORCE_SHARED_MULTIPLE | VMAF_FORCE_READ_WRITE, VMO_OPEN,
+	       0);
+    if (!f) {
+	e = ThreadGetError();
+	if (e == VM_FILE_NOT_FOUND)
+	    return 0;
+	if (e != VM_FILE_FORMAT_MISMATCH && e != VM_OPEN_INVALID_VM_FILE)
+	    return e;
+	(void) FileDelete(tokenDBName);
+	return 0;
+    }
+    if (!CheckOrSetProtocol(f, ThreadGetError())) {
+	(void) FileDelete(tokenDBName);
+	return 0;
+    }
+    localTokenDBFileHandle = f;
+    /* the UI's: not closed when the caller exits */
+    HandleModifyOwner(f, GeodeGetCodeProcessHandle());
+    return 0;
+}
+
+/*
+ * TokenInitTokenDB: both files opened (unless [ui] noTokenDatabase).
+ * 0 or a TokenError.
+ */
+word TokenInitTokenDB(void)
+{
+    word e = 0;
+
+    localTokenDBFileHandle = 0;
+    sharedTokenDBFileHandle = 0;
+    FilePushDir();
+    if (!NoTokenDB()) {
+	e = OpenSharedTokenDB();
+	if (!e && TokenOpenLocalTokenDB())
+	    e = ERROR_OPENING_LOCAL_TOKEN_DATABASE_FILE;
+    }
+    FilePopDir();
+    return e;
+}
+
+static void CloseTokenDBFile(VMFileHandle *f)
+{
+    VMFileHandle h = *f;
+
+    *f = 0;
+    if (h)
+	(void) VMClose(h, TRUE);
+}
+
+void _pascal TokenCloseLocalTokenDB(void)
+{
+    CloseTokenDBFile(&localTokenDBFileHandle);
+}
+
+/* TokenExitTokenDB */
+void TokenExitTokenDB(void)
+{
+    TokenCloseLocalTokenDB();
+    CloseTokenDBFile(&sharedTokenDBFileHandle);
+}
+
+/* TokenReleaseDBFile: the local file written */
+static void TokenReleaseDBFile(VMFileHandle f)
+{
+    (void) VMUpdate(f);
+}
+
+/* ---------------------------------------------------------------------
+ * The map block: a group per VisMonikerListEntryType
+ * ------------------------------------------------------------------- */
+
+/* CreateMonikerGroupEntry: a group for `type' at `offset' of the map
+ * block (of `total' bytes) */
+static DBGroup CreateMonikerGroupEntry(VMFileHandle f, word type,
+				       VMBlockHandle map, word total,
+				       word offset)
+{
+    DBGroup g = DBGroupAlloc(f);
+    MemHandle mh;
+    byte *p = VMLock(f, map, &mh);
+
+    PutW(p + offset, type);
+    PutW(p + offset + 2, g);
+    PutW(p, total);
+    PutW(p + 2, (word) (offset + MGE_SIZE));
+    VMDirty(mh);
+    VMUnlock(mh);
+    return g;
+}
+
+/* GetGroup: the group of `type', made if there is none */
+static DBGroup GetGroup(VMFileHandle f, word type)
+{
+    VMBlockHandle map = VMGetMapBlock(f);
+    MemHandle mh;
+    byte *p = VMLock(f, map, &mh);
+    word total = GetW(p), used = GetW(p + 2), off;
+
+    for (off = START_OF_ENTRIES_OFFSET; off < used; off += MGE_SIZE)
+	if (GetW(p + off) == type) {
+	    DBGroup g = GetW(p + off + 2);
+
+	    VMUnlock(mh);
+	    return g;
+	}
+    if (used >= total) {
+	total = (word) (total + MAP_BLOCK_SIZE_INCREMENT);
+	(void) MemReAlloc(mh, total, HAF_NO_ERR);
+	VMDirty(mh);
+    }
+    VMUnlock(mh);
+    return CreateMonikerGroupEntry(f, type, map, total, used);
+}
+
+/* InitializeLocalTokenDB: the protocol, the map block, the map item (a
+ * dummy TokenEntry) */
+static void InitializeLocalTokenDB(VMFileHandle f, word status)
+{
+    VMBlockHandle map;
+    DBGroup g;
+    DBItem i;
+    void *p;
+
+    (void) CheckOrSetProtocol(f, status);
+    map = VMAlloc(f, INITIAL_MAP_BLOCK_SIZE, 0);
+    VMSetMapBlock(f, map);
+    (void) CreateMonikerGroupEntry(f, MONIKER_LIST_TYPE, map,
+				   INITIAL_MAP_BLOCK_SIZE,
+				   START_OF_ENTRIES_OFFSET);
+    g = DBGroupAlloc(f);
+    i = DBAlloc(f, g, TE_SIZE);
+    p = DBLock(f, g, i);
+    memset(p, 0, TE_SIZE);
+    DBDirty(p);
+    DBUnlock(p);
+    DBSetMap(f, g, i);
+}
+
+/* CreateLocalTokenDB: the local file made; 0 or the VMStatus */
+static word CreateLocalTokenDB(VMFileHandle *fp)
+{
+    VMFileHandle f;
+    word status;
+
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    f = VMOpen((char *) tokenDBName,
+	       VMAF_FORCE_SHARED_MULTIPLE | VMAF_FORCE_READ_WRITE,
+	       VMO_CREATE_ONLY, 0);
+    status = ThreadGetError();
+    FilePopDir();
+    if (!f)
+	return status ? status : VM_FILE_NOT_FOUND;
+    InitializeLocalTokenDB(f, status);
+    /* the UI's: not closed when the caller exits */
+    HandleModifyOwner(f, GeodeGetCodeProcessHandle());
+    localTokenDBFileHandle = f;
+    *fp = f;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Finding tokens
+ * ------------------------------------------------------------------- */
+
+/* FindToken: the offset of the token's entry in the map item, or 0 (the
+ * dummy first entry is never one) */
+static word FindToken(const byte *map, dword chars, ManufacturerID manuf)
+{
+    word size = LMemGetChunkSizePtr(map), off;
+
+    for (off = TE_SIZE; off + TE_SIZE <= size; off += TE_SIZE)
+	if (SameToken(map + off, chars, manuf))
+	    return off;
+    return 0;
+}
+
+/*
+ * FindTokenInLocalOrSharedFile: the token's entry in the local, then
+ * the shared file: the locked map item, the offset, the file it is in
+ * (LOCAL_FILE or 0).  NULL if not there.
+ */
+static byte *FindTokenInLocalOrSharedFile(dword chars,
+					  ManufacturerID manuf, word *off,
+					  word *which)
+{
+    word w;
+
+    for (w = LOCAL_FILE; ; w = 0) {
+	VMFileHandle f = TokenGetDBFile(w);
+
+	if (f) {
+	    byte *map = DBLockMap(f);
+
+	    *off = FindToken(map, chars, manuf);
+	    if (*off) {
+		*which = w;
+		return map;
+	    }
+	    DBUnlock(map);
+	}
+	if (!w)
+	    return NULL;
+    }
+}
+
+/* GetToken: the token's entry (C layout); FALSE if not there */
+static Boolean GetToken(dword chars, ManufacturerID manuf, TokenEntry *te,
+			word *which)
+{
+    word off;
+    byte *map = FindTokenInLocalOrSharedFile(chars, manuf, &off, which);
+
+    if (!map)
+	return FALSE;
+    EntryFromFile(te, map + off);
+    DBUnlock(map);
+    return TRUE;
+}
+
+/* ---------------------------------------------------------------------
+ * Defining and removing tokens
+ * ------------------------------------------------------------------- */
+
+/* AllocateTokenDBItem: an item of the group of `type' for `size' bytes */
+static DBGroupAndItem AllocateTokenDBItem(VMFileHandle f, word type,
+					  word size)
+{
+    DBGroup g = GetGroup(f, type);
+
+    return DBCombineGroupAndItem(g, DBAlloc(f, g, size));
+}
+
+/* AddTokenEntry: the token's entry at the end of the map item */
+static void AddTokenEntry(VMFileHandle f, dword chars, ManufacturerID manuf,
+			  TokenFlags flags, DBGroupAndItem list)
+{
+    DBGroupAndItem m = DBGetMap(f);
+    byte *p = DBLockUngrouped(f, m);
+    word size = LMemGetChunkSizePtr(p);
+
+    DBUnlock(p);
+    DBReAllocUngrouped(f, m, (word) (size + TE_SIZE));
+    p = DBLockUngrouped(f, m);
+    memset(p + size, 0, TE_SIZE);
+    p[size + TE_CHARS] = (byte) chars;
+    p[size + TE_CHARS + 1] = (byte) (chars >> 8);
+    p[size + TE_CHARS + 2] = (byte) (chars >> 16);
+    p[size + TE_CHARS + 3] = (byte) (chars >> 24);
+    PutW(p + size + TE_MANUF, manuf);
+    PutW(p + size + TE_FLAGS, (word) (flags & ~TF_NEED_RELOCATION));
+    PutW(p + size + TE_GROUP, DBGroupFromGroupAndItem(list));
+    PutW(p + size + TE_ITEM, DBItemFromGroupAndItem(list));
+    DBDirty(p);
+    DBUnlock(p);
+}
+
+/*
+ * AddMonikers: each moniker of the list (relocated first with
+ * TF_NEED_RELOCATION) in an item of its type's group, its group and item
+ * in the list's item
+ */
+static void AddMonikers(VMFileHandle f, MemHandle listBlock,
+			const VisMonikerListEntry *e, word n,
+			DBGroupAndItem list, TokenFlags flags)
+{
+    word i;
+
+    for (i = 0; i < n; i++) {
+	optr mo = e[i].VMLE_moniker;
+	MemHandle mh = OptrToHandle(mo);
+	const VisMoniker *m;
+	DBGroupAndItem it;
+	word size, fsize;
+	byte *p;
+
+	if (flags & TF_NEED_RELOCATION)
+	    (void) ObjDoRelocation(RELOC_RELOC_HANDLE, listBlock, &mh, &mh);
+	mo = ConstructOptr(mh, OptrToChunk(mo));
+	if (mh != listBlock)
+	    (void) ObjLockObjBlock(mh);
+	m = LMemDeref(mo);
+	size = LMemGetChunkSize(mo);
+	fsize = FileMonikerSize(m, size);
+	it = AllocateTokenDBItem(f, e[i].VMLE_type, fsize);
+	p = DBLockUngrouped(f, it);
+	MonikerToFile(p, m, size);
+	DBDirty(p);
+	DBUnlock(p);
+	if (mh != listBlock)
+	    MemUnlock(mh);
+	p = DBLockUngrouped(f, list);
+	PutW(p + i * LE_SIZE + LE_GROUP, DBGroupFromGroupAndItem(it));
+	PutW(p + i * LE_SIZE + LE_ITEM, DBItemFromGroupAndItem(it));
+	DBDirty(p);
+	DBUnlock(p);
+    }
+}
+
+/*
+ * TokenDefineToken: the token with the moniker list `monikerList' in the
+ * local file (made if there is none), replacing the token's entry there.
+ * 0, or the VMStatus if the file could not be made.  The caller must be
+ * able to lock the list's block.
+ */
+word _pascal TokenDefineToken(dword tokenChars, ManufacturerID manufacturerID,
+			      optr monikerList, TokenFlags flags)
+{
+    VMFileHandle f;
+    MemHandle lh = OptrToHandle(monikerList);
+    const VisMonikerListEntry *e;
+    DBGroupAndItem list;
+    word n, i, err;
+    byte *p;
+
+    (void) TokenRemoveToken(tokenChars, manufacturerID);
+    f = TokenGetDBFile(LOCAL_FILE);
+    if (!f && (err = CreateLocalTokenDB(&f)) != 0)
+	return err;
+
+    (void) ObjLockObjBlock(lh);
+    e = LMemDeref(monikerList);
+#if ERROR_CHECK
+    if (!(((const VisMoniker *) e)->VM_type & VMT_MONIKER_LIST))
+	FatalError(TOKEN_DB_ITEM_IS_NOT_MONIKER_LIST);
+#endif
+    n = (word) (LMemGetChunkSize(monikerList) / sizeof(VisMonikerListEntry));
+    /* the list: the entries' types, their monikers below */
+    list = AllocateTokenDBItem(f, MONIKER_LIST_TYPE, (word) (n * LE_SIZE));
+    p = DBLockUngrouped(f, list);
+    memset(p, 0, n * LE_SIZE);
+    for (i = 0; i < n; i++)
+	PutW(p + i * LE_SIZE + LE_TYPE, e[i].VMLE_type);
+    DBDirty(p);
+    DBUnlock(p);
+    AddTokenEntry(f, tokenChars, manufacturerID, flags, list);
+    AddMonikers(f, lh, e, n, list, flags);
+    MemUnlock(lh);
+    TokenReleaseDBFile(f);
+    return 0;
+}
+
+/* FreeMonikers: the monikers of the list and the list */
+static void FreeMonikers(VMFileHandle f, DBGroupAndItem list)
+{
+    byte *p = DBLockUngrouped(f, list);
+    word size = LMemGetChunkSizePtr(p), off;
+
+    for (off = 0; off + LE_SIZE <= size; off += LE_SIZE)
+	DBFree(f, GetW(p + off + LE_GROUP), GetW(p + off + LE_ITEM));
+    DBUnlock(p);
+    DBFreeUngrouped(f, list);
+}
+
+/* TokenRemoveToken: out of the local file; FALSE if it was not there */
+Boolean _pascal TokenRemoveToken(dword tokenChars,
+				 ManufacturerID manufacturerID)
+{
+    VMFileHandle f = TokenGetDBFile(LOCAL_FILE);
+    DBGroupAndItem m, list;
+    byte *map;
+    word off, size;
+
+    if (!f)
+	return FALSE;
+    m = DBGetMap(f);
+    map = DBLockUngrouped(f, m);
+    off = FindToken(map, tokenChars, manufacturerID);
+    if (!off) {
+	DBUnlock(map);
+	return FALSE;
+    }
+    list = DBCombineGroupAndItem(GetW(map + off + TE_GROUP),
+				 GetW(map + off + TE_ITEM));
+    size = LMemGetChunkSizePtr(map);
+    memmove(map + off, map + off + TE_SIZE, size - off - TE_SIZE);
+    DBDirty(map);
+    DBUnlock(map);
+    DBReAllocUngrouped(f, m, (word) (size - TE_SIZE));
+    FreeMonikers(f, list);
+    TokenReleaseDBFile(f);
+    return TRUE;
+}
+
+/* TokenGetTokenStats: nothing (as the asm) */
+void _pascal TokenGetTokenStats(dword tokenChars,
+				ManufacturerID manufacturerID)
+{
+    (void) tokenChars;
+    (void) manufacturerID;
+}
+
+/* ---------------------------------------------------------------------
+ * Listing tokens
+ * ------------------------------------------------------------------- */
+
+/* TokenFilterGString: TRUE if the token has a gstring moniker */
+static Boolean TokenFilterGString(VMFileHandle f, const byte *e)
+{
+    byte *p = DBLock(f, GetW(e + TE_GROUP), GetW(e + TE_ITEM));
+    word size = LMemGetChunkSizePtr(p), off;
+    Boolean any = FALSE;
+
+    for (off = 0; off + LE_SIZE <= size && !any; off += LE_SIZE)
+	any = (GetW(p + off + LE_TYPE) & VMLET_GSTRING) != 0;
+    DBUnlock(p);
+    return any;
+}
+
+/* CheckIfDuplicateToken: in the list between `from' and `to' already */
+static Boolean CheckIfDuplicateToken(const byte *list, word from, word to,
+				     const byte *e)
+{
+    for (; from + sizeof(GeodeToken) <= to; from += sizeof(GeodeToken)) {
+	const GeodeToken *t = (const GeodeToken *) (list + from);
+
+	if (!memcmp(t->GT_chars, e + TE_CHARS, TOKEN_CHARS_LENGTH) &&
+	    t->GT_manufID == GetW(e + TE_MANUF))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * TokenListTokens: the tokens of both files (the local ones first, each
+ * once) as GeodeToken structures after `headerSize' bytes of a new
+ * block; with TRF_ONLY_PASSED_MANUFID only those of `manufacturerID',
+ * with TRF_ONLY_GSTRING only those with a gstring moniker.  Port32: the
+ * block's handle in the low 32 bits, the count above
+ * (TokenListTokensHandleFromDWord, TokenListTokensCountFromDWord).
+ */
+TokenListResult _pascal TokenListTokens(TokenRangeFlags tokenRangeFlags,
+					word headerSize,
+					ManufacturerID manufacturerID)
+{
+    MemHandle bh = 0;
+    word next = headerSize, count = 0, endOfLocal = headerSize;
+    word which;
+
+    for (which = LOCAL_FILE; ; which = 0) {
+	VMFileHandle f = TokenGetDBFile(which);
+
+	if (f) {
+	    byte *map = DBLockMap(f);
+	    word size = LMemGetChunkSizePtr(map), off;
+
+	    if (size > TE_SIZE) {
+		byte *list;
+
+		if (!bh)
+		    bh = MemAlloc((word) (next + size - TE_SIZE),
+				  HF_DYNAMIC, HAF_NO_ERR);
+		else
+		    (void) MemReAlloc(bh, (word) (next + size - TE_SIZE),
+				      HAF_NO_ERR);
+		list = MemLock(bh);
+		endOfLocal = next;
+		for (off = TE_SIZE; off + TE_SIZE <= size; off += TE_SIZE) {
+		    const byte *e = map + off;
+		    GeodeToken *t;
+
+		    if ((tokenRangeFlags & TRF_ONLY_PASSED_MANUFID) &&
+			GetW(e + TE_MANUF) != manufacturerID)
+			continue;
+		    if ((tokenRangeFlags & TRF_ONLY_GSTRING) &&
+			!TokenFilterGString(f, e))
+			continue;
+		    /* (the local ones are all new) */
+		    if (!which &&
+			CheckIfDuplicateToken(list, headerSize, endOfLocal, e))
+			continue;
+		    t = (GeodeToken *) (list + next);
+		    memcpy(t->GT_chars, e + TE_CHARS, TOKEN_CHARS_LENGTH);
+		    t->GT_manufID = GetW(e + TE_MANUF);
+		    next = (word) (next + sizeof(GeodeToken));
+		    count++;
+		}
+		MemUnlock(bh);
+		(void) MemReAlloc(bh, next ? next : 1, HAF_NO_ERR);
+	    }
+	    DBUnlock(map);
+	}
+	if (!which)
+	    break;
+    }
+    return (TokenListResult) bh | ((TokenListResult) count << 32);
+}
+
+/* ---------------------------------------------------------------------
+ * Getting tokens and monikers
+ * ------------------------------------------------------------------- */
+
+/* TokenGetTokenInfo: TRUE if the token is there, its flags in *flags */
+Boolean _pascal TokenGetTokenInfo(dword tokenChars,
+				  ManufacturerID manufacturerID,
+				  TokenFlags *flags)
+{
+    TokenEntry te;
+    word which;
+
+    if (!GetToken(tokenChars, manufacturerID, &te, &which))
+	return FALSE;
+    if (flags)
+	*flags = te.TE_flags;
+    return TRUE;
+}
+
+/*
+ * TokenSearchMonikerList: the entry of the list (in the file's layout)
+ * that fits the display type and search flags best: its offset
+ */
+static word TokenSearchMonikerList(const byte *list, DisplayType displayType,
+				   VisMonikerSearchFlags searchFlags)
+{
+    word size = LMemGetChunkSizePtr(list), off, best = 0;
+    word f = VisUpdateSearchSpec(searchFlags, displayType);
+    int bestScore = -1;
+
+    for (off = 0; off + LE_SIZE <= size; off += LE_SIZE) {
+	word s = VisTestMoniker(GetW(list + off + LE_TYPE), f);
+
+	if ((int) s > bestScore) {
+	    bestScore = s;
+	    best = off;
+	}
+    }
+    return best;
+}
+
+/*
+ * TokenLookupMoniker: the moniker of the token that fits the display
+ * type and search flags best (VMSF_COPY_CHUNK and VMSF_REPLACE_LIST
+ * ignored); FALSE if the token is not there
+ */
+Boolean _pascal TokenLookupMoniker(dword tokenChars,
+				   ManufacturerID manufacturerID,
+				   DisplayType displayType,
+				   VisMonikerSearchFlags searchFlags,
+				   TokenMonikerInfo *tokenMonikerInfo)
+{
+    TokenEntry te;
+    word which, off;
+    byte *list;
+
+    if (!GetToken(tokenChars, manufacturerID, &te, &which))
+	return FALSE;
+    list = DBLockUngrouped(TokenGetDBFile(which), te.TE_monikerList);
+    off = TokenSearchMonikerList(list, displayType, searchFlags);
+    tokenMonikerInfo->TMI_moniker =
+	DBCombineGroupAndItem(GetW(list + off + LE_GROUP),
+			      GetW(list + off + LE_ITEM));
+    tokenMonikerInfo->TMI_fileFlag = which;
+    DBUnlock(list);
+    return TRUE;
+}
+
+/* the header of a moniker of TokenLockTokenMoniker: the block, the
+ * chunk size (+ 2, as LMem keeps it) right before the moniker */
+typedef struct {
+    MemHandle	TLM_block;
+    word	TLM_pad;
+    word	TLM_size;
+} TokenLockedMoniker;
+#define TLM_OFFSET	8
+
+/*
+ * TokenLockTokenMoniker: the moniker of TokenLookupMoniker, converted
+ * (see above), until TokenUnlockTokenMoniker
+ */
+void * _pascal TokenLockTokenMoniker(TokenMonikerInfo tokenMonikerInfo)
+{
+    VMFileHandle f = TokenGetDBFile(tokenMonikerInfo.TMI_fileFlag);
+    const byte *s;
+    word size, csize;
+    MemHandle mh;
+    byte *b;
+    TokenLockedMoniker *h;
+
+#if ERROR_CHECK
+    if (!f)
+	FatalError(NO_TOKEN_DATABASE_FILE_HANDLE);
+#endif
+    s = DBLockUngrouped(f, tokenMonikerInfo.TMI_moniker);
+    size = LMemGetChunkSizePtr(s);
+    csize = MonikerSize(s, size);
+    mh = MemAlloc((word) (TLM_OFFSET + csize), HF_DYNAMIC,
+		  HAF_NO_ERR | HAF_LOCK);
+    b = MemDeref(mh);
+    h = (TokenLockedMoniker *) (b + TLM_OFFSET - sizeof(*h));
+    h->TLM_block = mh;
+    h->TLM_size = (word) (csize + 2);
+    MonikerFromFile((VisMoniker *) (b + TLM_OFFSET), s, size);
+    DBUnlock((void *) s);
+    return b + TLM_OFFSET;
+}
+
+void _pascal TokenUnlockTokenMoniker(void *moniker)
+{
+    TokenLockedMoniker *h =
+	(TokenLockedMoniker *) ((byte *) moniker - sizeof(*h));
+
+    MemFree(h->TLM_block);
+}
+
+/*
+ * TokenLoadMoniker: the moniker of TokenLookupMoniker copied out
+ * (UserCopyChunkOut): into the buffer (at most `bufferSize' bytes), else
+ * a new chunk of the LMem block `block', else a new block.  The bytes copied, the block or chunk in *result; FALSE if the
+ * token is not there.
+ */
+Boolean TokenLoadMoniker(dword chars, ManufacturerID manuf,
+			 DisplayType displayType,
+			 VisMonikerSearchFlags searchFlags, MemHandle block,
+			 void *buffer, word bufferSize, word *bytes,
+			 dword *result)
+{
+    TokenMonikerInfo tmi;
+    VisMoniker *m;
+    word size;
+
+    *bytes = 0;
+    *result = 0;
+    if (!TokenLookupMoniker(chars, manuf, displayType, searchFlags, &tmi))
+	return FALSE;
+    m = TokenLockTokenMoniker(tmi);
+    size = LMemGetChunkSizePtr(m);
+    if (buffer) {
+	if (size > bufferSize)
+	    size = bufferSize;
+	memcpy(buffer, m, size);
+    } else if (block) {
+	ChunkHandle ch;
+
+	(void) MemLock(block);
+	ch = LMemAlloc(block, size);
+	memcpy(LMemDeref(ConstructOptr(block, ch)), m, size);
+	MemUnlock(block);
+	*result = ch;
+    } else {
+	MemHandle mh = MemAlloc(size, HF_DYNAMIC, HAF_NO_ERR);
+
+	memcpy(MemLock(mh), m, size);
+	MemUnlock(mh);
+	*result = mh;
+    }
+    *bytes = size;
+    TokenUnlockTokenMoniker(m);
+    return TRUE;
+}
+
+/*
+ * TokenLoadToken: the token's TokenEntry (C layout) copied out as
+ * TokenLoadMoniker does
+ */
+Boolean TokenLoadToken(dword chars, ManufacturerID manuf, MemHandle block,
+		       TokenEntry *buffer, word *bytes, dword *result)
+{
+    TokenEntry te;
+    word which;
+
+    *bytes = 0;
+    *result = 0;
+    if (!GetToken(chars, manuf, &te, &which))
+	return FALSE;
+    if (buffer)
+	memcpy(buffer, &te, sizeof(te));
+    else if (block) {
+	ChunkHandle ch;
+
+	(void) MemLock(block);
+	ch = LMemAlloc(block, sizeof(te));
+	memcpy(LMemDeref(ConstructOptr(block, ch)), &te, sizeof(te));
+	MemUnlock(block);
+	*result = ch;
+    } else {
+	MemHandle mh = MemAlloc(sizeof(te), HF_DYNAMIC, HAF_NO_ERR);
+
+	memcpy(MemLock(mh), &te, sizeof(te));
+	MemUnlock(mh);
+	*result = mh;
+    }
+    *bytes = sizeof(te);
+    return TRUE;
+}

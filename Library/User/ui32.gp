@@ -143,6 +143,23 @@ export GenCheckIfFullyUsable
 export GenCheckIfFullyEnabled
 export GenCheckKbdAccelerator
 export GenQueryUICallSpecificUI
+# token DB routines (the C ones of tokenC.asm)
+export TokenDefineToken
+export TokenGetTokenInfo
+export TokenLookupMoniker
+export TokenLoadMonikerBlock
+export TokenLoadMonikerChunk
+export TokenLoadMonikerBuffer
+export TokenRemoveToken
+export TokenGetTokenStats
+export TokenLoadTokenBlock
+export TokenLoadTokenChunk
+export TokenLoadTokenBuffer
+export TokenLockTokenMoniker
+export TokenUnlockTokenMoniker
+export TokenListTokens
+export TokenOpenLocalTokenDB
+export TokenCloseLocalTokenDB
 export UserGetSpecificUI
 export UserFreeSpecificUI
 export UserCallSystem

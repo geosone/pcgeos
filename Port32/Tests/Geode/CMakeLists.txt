@@ -60,6 +60,8 @@ geos_geode(uisys GP uisys.gp GOC uisys.goc)
 geos_geode(uahost GP uahost.gp GOC uahost.goc)
 geos_geode(uiapp GP uiapp.gp GOC uiapp.goc)
 geos_geode(uaspace GP uaspace.gp GOC uaspace.goc)
+# the token database
+geos_geode(uitoken GP uitoken.gp GOC uitoken.goc)
 # Motif: the system, a screen and a field
 geos_geode(uimotif GP uimotif.gp GOC uimotif.goc)
 # the application of "[ui] execOnStartup", with a document window
