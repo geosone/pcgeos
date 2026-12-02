@@ -11,6 +11,7 @@
 @include <Objects/gDocCtrl.goh>
 @include <alb.goh>
 @include <iacp.goh>
+@include <mailbox.goh>
 #include <chunkarr.h>
 #include <file.h>
 #include <initfile.h>
@@ -92,12 +93,51 @@ static void GenAppSendToGCNListUppingDetachCount(optr oself, word listType,
 	CObjMessageP(0, item, msg, &p, sizeof(p), NULL, 0);
     }
 }
-/* GenAppSetState (the transparent detach lists: not yet) */
+/* (the states that decide the transparent detach list) */
+#define TD_STATES (AS_NOT_USER_INTERACTABLE | AS_AVOID_TRANSPARENT_DETACH | \
+		   AS_TRANSPARENT_DETACHING | AS_ATTACHING | AS_DETACHING | \
+		   AS_QUIT_DETACHING)
+
+/* GenAppRemoveFromTransparentDetachLists: the application off the
+ * transparent detach lists, but the list keep (0: off all) */
+static void GenAppRemoveFromTransparentDetachLists(optr oself, word keep)
+{
+    static const word lists[] = {
+	GCNSLT_TRANSPARENT_DETACH, GCNSLT_TRANSPARENT_DETACH_FULL_SCREEN_EXCL,
+	GCNSLT_TRANSPARENT_DETACH_DA
+    };
+    word i;
+
+    for (i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
+	if (lists[i] != keep)
+	    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, lists[i]);
+}
+
+/* GenAppUpdateTransparentDetachLists: on the transparent detach list
+ * the application belongs on now, or on none (transparent launch mode
+ * only, once the UI knows it).  It is not moved between lists: whoever
+ * changes which list it belongs on takes it off all first. */
+void GenAppUpdateTransparentDetachLists(optr oself)
+{
+    word list;
+
+    if ((uiFlags & UIF_INIT) || uiLaunchModel != UILM_TRANSPARENT)
+	return;
+    list = @call oself::MSG_GEN_APPLICATION_GET_TRANSPARENT_DETACH_LIST();
+    GenAppRemoveFromTransparentDetachLists(oself, list);
+    if (list)
+	(void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, list);
+}
+
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_SET_STATE
 {
+    word old = pself->GAI_states;
+
     pself->GAI_states = (pself->GAI_states | set) & ~clear;
     if (GenCheckIfSpecGrown(oself))
 	@callsuper();
+    if ((old ^ AppPart(oself)->GAI_states) & TD_STATES)
+	GenAppUpdateTransparentDetachLists(oself);
 }
 
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_SET_ATTACHED_TO_STATE_FILE
@@ -187,11 +227,18 @@ static void GenAppSendToGCNListUppingDetachCount(optr oself, word listType,
 	IACPSM_NOT_USER_INTERACTIBLE);
 }
 
-/* GenAppOpenComplete: up on the screen */
+/* GenAppOpenComplete: up on the screen; in transparent launch mode no
+ * longer being detached by the kernel (it came back to life), and on
+ * the transparent detach list it belongs on now */
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_OPEN_COMPLETE
 {
     pself->GAI_launchFlags &= ~(ALF_OPEN_IN_BACK | ALF_DO_NOT_OPEN_ON_TOP);
     pself->GAI_states &= ~AS_ATTACHING;
+    if (uiLaunchModel == UILM_TRANSPARENT)
+	(void) GCNListRemove(ConstructOptr(MemOwner(OptrToHandle(oself)), 0),
+			     MANUFACTURER_ID_GEOWORKS,
+			     GCNSLT_TRANSPARENT_DETACH_IN_PROGRESS);
+    GenAppUpdateTransparentDetachLists(oself);
     @send, forceQueue oself::MSG_GEN_APPLICATION_IACP_COMPLETE_CONNECTIONS();
     @callsuper();
 }
@@ -210,6 +257,8 @@ static void GenAppSendToGCNListUppingDetachCount(optr oself, word listType,
 	return;
     }
     pself->GAI_states |= AS_DETACHING;
+    /* (not back on one now that it is detaching) */
+    GenAppRemoveFromTransparentDetachLists(oself, 0);
     @call oself::MSG_GEN_APPLICATION_DETACH_PENDING();
     ObjInitDetach(message, oself, callerID, caller);
     {
@@ -245,7 +294,8 @@ static void GenAppSendToGCNListUppingDetachCount(optr oself, word listType,
  * GenAppAppModeComplete: out of application mode (or a reason to stay
  * open went): an application open for the user stays; one opened for
  * IACP only quits once the last connection in application mode goes;
- * one not usable goes when it has no connections left.
+ * one not usable goes when it has no connections left.  Then on the
+ * transparent detach list it belongs on now.
  */
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_APP_MODE_COMPLETE
 {
@@ -253,11 +303,11 @@ static void GenAppSendToGCNListUppingDetachCount(optr oself, word listType,
 
     if ((pself->GI_states & GS_USABLE) || (pself->GAI_states & AS_ATTACHING)) {
 	if (!(pself->GAI_launchFlags & ALF_OPEN_FOR_IACP_ONLY))
-	    return;
+	    goto done;
 	if (@call oself::MSG_GEN_APPLICATION_IACP_GET_NUMBER_OF_APP_MODE_CONNECTIONS())
-	    return;
+	    goto done;
 	GenAppQuitCommon(oself, QL_AFTER_UI);
-	return;
+	goto done;
     }
     @call oself::MSG_GEN_APPLICATION_IACP_REGISTER(
 	IACPSM_NOT_USER_INTERACTIBLE);
@@ -270,22 +320,25 @@ static void GenAppSendToGCNListUppingDetachCount(optr oself, word listType,
 	ObjVarDeleteData(oself, TEMP_GEN_APPLICATION_SAVED_ALB);
 	(void) GenAppSwitchToAppMode(oself, alb);
 	MemFree(alb);
-	return;
+	goto done;
     }
     if (@call oself::MSG_GEN_APPLICATION_IACP_GET_NUMBER_OF_CONNECTIONS()) {
 	optr *ack;
 
 	if (!OptrToHandle(ackOD))
-	    return;
+	    goto done;
 	ack = ObjVarAddData(oself,
 			    TEMP_GEN_APPLICATION_APP_MODE_COMPLETE_ACK_OD,
 			    sizeof(optr));
 	*ack = ackOD;
-	return;
+	goto done;
     }
     @call oself::MSG_GEN_APPLICATION_IACP_UNREGISTER();
     @send, forceQueue oself::MSG_GEN_APPLICATION_IACP_NO_MORE_CONNECTIONS(
 	ackOD);
+done:
+    /* (detachable again, perhaps) */
+    GenAppUpdateTransparentDetachLists(oself);
 }
 
 /*
@@ -336,9 +389,54 @@ void GenAppQuitCommon(optr oself, word quitLevel)
     @send GenAppProcessOptr()::MSG_META_QUIT_PROCESS(quitLevel, 0);
 }
 
-/* GenAppQuit (Port32: without the [ui] askSaveOptions query) */
+@extern chunk SaveOptionsQuery;		/* genPathUtils.goc */
+
+/*
+ * GenAppQuit: with options changed (its Save Options trigger enabled)
+ * and [ui] askSaveOptions not false, the user is asked whether to save
+ * them first (MSG_GEN_APPLICATION_QUIT_OPTIONS_QUERY then quits); else
+ * the quit starts.
+ */
 @extern method GenApplicationClass, MSG_META_QUIT
 {
+    Boolean ask;
+    optr *trig;
+    optr name;
+    MemHandle strings = OptrToHandle(@SaveOptionsQuery);
+    char empty[1] = "", *appName = empty;
+
+    if (InitFileReadBoolean("ui", "askSaveOptions", &ask))
+	ask = TRUE;
+    trig = ObjVarFindData(oself, ATTR_GEN_APPLICATION_SAVE_OPTIONS_TRIGGER);
+    if (!ask || !trig || !@call (*trig)::MSG_GEN_GET_ENABLED()) {
+	GenAppQuitCommon(oself, QL_BEFORE_UI);
+	return;
+    }
+    /* the application's name: its text moniker */
+    name = @call oself::MSG_GEN_FIND_MONIKER(TRUE,
+		(VMS_TEXT << VMSF_STYLE_OFFSET) | VMSF_COPY_CHUNK,
+		OptrToHandle(oself));
+    if (OptrToHandle(name) &&
+	!(((VisMoniker *) LMemDeref(name))->VM_type & VMT_GSTRING))
+	appName = (char *) LMemDeref(name) + VMWT_text;
+    MemLock(strings);
+    @call oself::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+		MSG_GEN_APPLICATION_QUIT_OPTIONS_QUERY, oself, NULL, NULL,
+		NULL, appName, LMemDeref(@SaveOptionsQuery),
+		(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(strings);
+    if (OptrToHandle(name))
+	LMemFree(name);
+}
+
+/* GenAppQuitOptionsQuery: the answer: the options saved unless "No",
+ * then the quit starts */
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_QUIT_OPTIONS_QUERY
+{
+    (void) pself;
+    if (response != IC_NO)
+	@call oself::MSG_META_SAVE_OPTIONS();
     GenAppQuitCommon(oself, QL_BEFORE_UI);
 }
 
@@ -477,4 +575,126 @@ void GenAppQuitCommon(optr oself, word quitLevel)
 	}
     }
     return @callsuper();
+}
+
+/*
+ * GenAppTransparentDetach: from the kernel, which needs heap space, in
+ * transparent launch mode: unless it is on its way out already, the
+ * application detaches as for a shutdown of its field (the process
+ * told, queued, for a single threaded application).
+ */
+@extern method GenApplicationClass, MSG_META_TRANSPARENT_DETACH
+{
+    if ((pself->GAI_states & (AS_TRANSPARENT_DETACHING | AS_DETACHING |
+			      AS_QUIT_DETACHING)) ||
+	!(pself->GI_states & GS_USABLE))
+	return;
+    pself->GAI_states |= AS_TRANSPARENT_DETACHING;
+    @callsuper();
+    @send, forceQueue GenAppProcessOptr()::MSG_META_DETACH(0, NullOptr);
+}
+
+/*
+ * GenAppGetTransparentDetachList: the transparent detach list the
+ * application belongs on, or 0: none unless in transparent launch
+ * mode, usable, without IACP connections and neither not interactable,
+ * avoiding it, nor attaching or detaching.  A full screen application
+ * on GCNSLT_TRANSPARENT_DETACH (..._FULL_SCREEN_EXCL while it has the
+ * full screen); a desk accessory too, unless it floats above the
+ * standard layer (GCNSLT_TRANSPARENT_DETACH_DA).
+ */
+@extern method GenApplicationClass,
+	MSG_GEN_APPLICATION_GET_TRANSPARENT_DETACH_LIST
+{
+    LayerPriority *prio;
+
+    if ((uiFlags & UIF_INIT) || uiLaunchModel != UILM_TRANSPARENT ||
+	!(pself->GI_states & GS_USABLE) ||
+	@call oself::MSG_GEN_APPLICATION_IACP_GET_NUMBER_OF_CONNECTIONS())
+	return 0;
+    pself = AppPart(oself);
+    if (pself->GAI_states & TD_STATES)
+	return 0;
+    if (!(pself->GAI_launchFlags & ALF_DESK_ACCESSORY))
+	return (pself->GAI_states & AS_HAS_FULL_SCREEN_EXCL)
+	    ? GCNSLT_TRANSPARENT_DETACH_FULL_SCREEN_EXCL
+	    : GCNSLT_TRANSPARENT_DETACH;
+    prio = ObjVarFindData(oself, ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY);
+    if (prio && *prio < LAYER_PRIO_STD)
+	return GCNSLT_TRANSPARENT_DETACH_DA;
+    return GCNSLT_TRANSPARENT_DETACH;
+}
+
+/* UpdateFullScreenExclGCN: the gain or loss to the
+ * GAGCNLT_FULL_SCREEN_EXCL_CHANGE list */
+static void UpdateFullScreenExclGCN(optr oself, Message msg)
+{
+    EventHandle ev = (msg == MSG_META_GAINED_FULL_SCREEN_EXCL)
+	? @record NullOptr::MSG_META_GAINED_FULL_SCREEN_EXCL()
+	: @record NullOptr::MSG_META_LOST_FULL_SCREEN_EXCL();
+
+    @call oself::MSG_META_GCN_LIST_SEND(0, ev, 0,
+					GAGCNLT_FULL_SCREEN_EXCL_CHANGE,
+					MANUFACTURER_ID_GEOWORKS);
+}
+
+/* GenAppAdjustTDLists: a use of the application (brought to the top,
+ * lowered, the full screen gained or lost): off its transparent detach
+ * list and back on the end of the one it belongs on (the lists are in
+ * the order of use) */
+static void GenAppAdjustTDLists(optr oself)
+{
+    GenAppRemoveFromTransparentDetachLists(oself, 0);
+    GenAppUpdateTransparentDetachLists(oself);
+}
+
+@extern method GenApplicationClass, MSG_GEN_BRING_TO_TOP,
+				    MSG_GEN_LOWER_TO_BOTTOM
+{
+    (void) pself;
+    @callsuper();
+    GenAppAdjustTDLists(oself);
+}
+
+/*
+ * GenAppGainedFullScreenExcl: the GAGCNLT_FULL_SCREEN_EXCL_CHANGE list
+ * told, AS_HAS_FULL_SCREEN_EXCL, the transparent detach lists, and the
+ * mailbox library told of a new application in front.
+ */
+@extern method GenApplicationClass, MSG_META_GAINED_FULL_SCREEN_EXCL
+{
+    UpdateFullScreenExclGCN(oself, message);
+    AppPart(oself)->GAI_states |= AS_HAS_FULL_SCREEN_EXCL;
+    @callsuper();
+    GenAppAdjustTDLists(oself);
+    IACPMailboxNotifyOwner(OptrToHandle(oself), MSN_NEW_FOCUS_APP);
+}
+
+/* GenAppLostFullScreenExcl (Port32, not yet: the system's help dialog
+ * dismissed, SysHelpObject of uiMain.ui) */
+@extern method GenApplicationClass, MSG_META_LOST_FULL_SCREEN_EXCL
+{
+    pself->GAI_states &= ~AS_HAS_FULL_SCREEN_EXCL;
+    @callsuper();
+    GenAppAdjustTDLists(oself);
+    UpdateFullScreenExclGCN(oself, message);
+}
+
+/* GenAppFinalObjFree: its GCN lists freed too */
+@extern method GenApplicationClass, MSG_META_FINAL_OBJ_FREE
+{
+    (void) pself;
+    @call oself::MSG_META_GCN_LIST_DESTROY();
+    @callsuper();
+}
+
+/* GenAppFatalError: an application object is never set usable or not
+ * usable (the EC build stops) */
+@extern method GenApplicationClass, MSG_GEN_SET_USABLE, MSG_GEN_SET_NOT_USABLE
+{
+    (void) pself;
+#if ERROR_CHECK
+    FatalError(UI_ILLEGAL_REQUEST_OF_GEN_APPLICATION_OBJECT);
+#endif
+    @callsuper();
 }

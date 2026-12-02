@@ -20,9 +20,10 @@
  *    MSG_SPEC_GUP_QUERY_VIS_PARENT);
  *  - MSG_GEN_APPLICATION_IACP_REGISTER has its parameter, the
  *    IACPServerMode (CL in the asm, missing in the C prototype);
- *  - not yet: state files and the restart list of the field, transparent
- *    detach, the floating keyboard, the removable disk list, the
- *    activation dialog, the save options query on quit.
+ *  - not yet: the floating keyboard, the activation dialog, the
+ *    token installed in the token database (TokenDefineToken, not in C
+ *    yet), the system's help dialog dismissed when the full screen goes
+ *    (SysHelpObject of uiMain.ui, not in C yet).
  *
  * UIApplicationClass, the UI's own application object: its geode's
  * parent object is the system object (so that a system modal dialog of
@@ -47,6 +48,7 @@
 #include <chunkarr.h>
 #include <file.h>
 #include <initfile.h>
+#include <sysstats.h>
 #include <string.h>
 @classdecl GenApplicationClass;
 /* genAppAttDet.goc */
@@ -71,9 +73,17 @@
 @extern method GenApplicationClass, MSG_META_APP_SHUTDOWN;
 @extern method GenApplicationClass, MSG_META_SHUTDOWN_COMPLETE;
 @extern method GenApplicationClass, MSG_META_QUIT;
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_QUIT_OPTIONS_QUERY;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_INITIATE_UI_QUIT;
 @extern method GenApplicationClass, MSG_META_FINISH_QUIT;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_QUIT_AFTER_UI;
+@extern method GenApplicationClass, MSG_META_TRANSPARENT_DETACH;
+@extern method GenApplicationClass, MSG_GEN_APPLICATION_GET_TRANSPARENT_DETACH_LIST;
+@extern method GenApplicationClass, MSG_GEN_BRING_TO_TOP, MSG_GEN_LOWER_TO_BOTTOM;
+@extern method GenApplicationClass, MSG_META_GAINED_FULL_SCREEN_EXCL;
+@extern method GenApplicationClass, MSG_META_LOST_FULL_SCREEN_EXCL;
+@extern method GenApplicationClass, MSG_META_FINAL_OBJ_FREE;
+@extern method GenApplicationClass, MSG_GEN_SET_USABLE, MSG_GEN_SET_NOT_USABLE;
 /* genAppCommonIACP.goc */
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_GET_STATE;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_GET_APP_MODE_MESSAGE;
@@ -264,4 +274,216 @@ optr GenAppIACPConnects(optr oself)
     @call dialog::MSG_GEN_SET_USABLE(VUM_MANUAL);
     memset(retValue, 0, sizeof(*retValue));
     retValue->ND_dialog = dialog;
+}
+
+/* ---------------------------------------------------------------------
+ * The init file and help (IniFile, HelpControlCode)
+ * ------------------------------------------------------------------- */
+
+/* GAGetAttrCommon: the string of the attribute, else the permanent
+ * name of the application's geode; without trailing spaces
+ * (RemoveTrailingSpacesFromHelpFileName) */
+static void GAGetAttrCommon(optr oself, word attr, char *buf)
+{
+    char *s = ObjVarFindData(oself, attr);
+    word n;
+
+    if (s) {
+	n = (word) VarDataSizePtr(s);
+	memcpy(buf, s, n);
+	buf[n] = 0;
+    } else {
+	(void) GeodeGetInfo(MemOwner(OptrToHandle(oself)),
+			    GGIT_PERM_NAME_ONLY, buf);
+	buf[GEODE_NAME_SIZE] = 0;
+    }
+    for (n = 0; buf[n]; n++)
+	;
+    while (n && buf[n - 1] == ' ')
+	buf[--n] = 0;
+}
+
+/* GenAppGetIniCategory: ATTR_GEN_INIT_FILE_CATEGORY, else the geode's
+ * permanent name (not the field's: the application asks no parent) */
+@method GenApplicationClass, MSG_META_GET_INI_CATEGORY
+{
+    (void) pself;
+    GAGetAttrCommon(oself, ATTR_GEN_INIT_FILE_CATEGORY, buf);
+}
+
+/* GenAppGetHelpFile: as GenClass (up the tree, the init file), else
+ * ATTR_GEN_HELP_FILE, else the geode's permanent name */
+@method GenApplicationClass, MSG_META_GET_HELP_FILE
+{
+    (void) pself;
+    if (!@callsuper())
+	GAGetAttrCommon(oself, ATTR_GEN_HELP_FILE, buf);
+    return TRUE;
+}
+
+/* GenAppGetHelpType: as GenClass, else the system's help */
+@method GenApplicationClass, MSG_META_GET_HELP_TYPE
+{
+    (void) pself;
+    if (!@callsuper())
+	retValue->HTR_helpType = HT_SYSTEM_HELP;
+    return TRUE;
+}
+
+/* GenAppBringUpHelp (F1, or a help key): help for the focus */
+@method GenApplicationClass, MSG_GEN_APPLICATION_BRING_UP_HELP
+{
+    EventHandle ev = @record NullOptr::MSG_META_BRING_UP_HELP();
+
+    (void) pself;
+    @call oself::MSG_META_SEND_CLASSED_EVENT(ev, (TravelOption) TO_APP_FOCUS);
+}
+
+/* SetOptionsTriggers: the Save Options trigger, and with it the Reset
+ * Options trigger, enabled or not (the Reset trigger is disabled by
+ * MSG_META_RESET_OPTIONS itself, queued) */
+static void SetOptionsTriggers(optr oself, Boolean enable)
+{
+    optr *save = ObjVarFindData(oself,
+				ATTR_GEN_APPLICATION_SAVE_OPTIONS_TRIGGER);
+    optr *reset, t;
+
+    if (!save)
+	return;
+    t = *save;
+    reset = ObjVarFindData(oself, ATTR_GEN_APPLICATION_RESET_OPTIONS_TRIGGER);
+    if (reset && enable) {
+	optr r = *reset;
+
+	@call r::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    if (enable)
+	@call t::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call t::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* GenApplicationOptionsChanged: options changed: they may be saved */
+@method GenApplicationClass, MSG_GEN_APPLICATION_OPTIONS_CHANGED
+{
+    (void) pself;
+    SetOptionsTriggers(oself, TRUE);
+}
+
+/*
+ * GenApplicationMetaSaveOptions: the application's own options (a
+ * reset deletes its init file category first), then those of the
+ * objects on the GAGCNLT_STARTUP_LOAD_OPTIONS and
+ * GAGCNLT_SELF_LOAD_OPTIONS lists; the init file committed; the
+ * triggers disabled.
+ */
+@method GenApplicationClass, MSG_META_SAVE_OPTIONS, MSG_META_RESET_OPTIONS
+{
+    optr *reset;
+
+    (void) pself;
+    if (message == MSG_META_RESET_OPTIONS) {
+	char cat[INI_CATEGORY_BUFFER_SIZE];
+
+	cat[0] = 0;
+	@call oself::MSG_META_GET_INI_CATEGORY(cat);
+	InitFileDeleteCategory(cat);
+    }
+    @callsuper();
+    SendToGenAppGCNList(oself, GAGCNLT_STARTUP_LOAD_OPTIONS, message, NULL, 0);
+    SendToGenAppGCNList(oself, GAGCNLT_SELF_LOAD_OPTIONS, message, NULL, 0);
+    InitFileCommit();
+    SetOptionsTriggers(oself, FALSE);
+    if (message == MSG_META_RESET_OPTIONS &&
+	(reset = ObjVarFindData(oself,
+				ATTR_GEN_APPLICATION_RESET_OPTIONS_TRIGGER))
+	!= NULL) {
+	optr r = *reset;
+
+	@send, forceQueue r::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* GenApplicationMetaLoadOptions: the application's own options, then
+ * those of the GAGCNLT_STARTUP_LOAD_OPTIONS list */
+@method GenApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    SendToGenAppGCNList(oself, GAGCNLT_STARTUP_LOAD_OPTIONS,
+			MSG_META_LOAD_OPTIONS, NULL, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * GCN lists (AppGCN)
+ * ------------------------------------------------------------------- */
+
+/* (heapInt.def) */
+#define LOW_ON_FREE_HANDLES_THRESHOLD	400
+
+/*
+ * GenApplicationGCNListSend: GCNLSF_IGNORE_IF_STATUS_TRANSITIONING: the
+ * status is set only if the list has not changed by the time the
+ * process's queue (after the UI's) is through; else the event is
+ * dropped (GenApplicationGCNListSendInternal).  Not while detaching,
+ * nor when handles run low (it takes another event).
+ */
+@method GenApplicationClass, MSG_META_GCN_LIST_SEND
+{
+    TempMetaGCNData *g;
+    ChunkHandle list;
+    word count;
+    EventHandle ev;
+
+    if (!(flags & GCNLSF_IGNORE_IF_STATUS_TRANSITIONING) ||
+	SysGetInfo(SGIT_NUMBER_OF_FREE_HANDLES) <
+	    LOW_ON_FREE_HANDLES_THRESHOLD ||
+	(pself->GAI_states & AS_DETACHING) ||
+	(g = ObjVarFindData(oself, TEMP_META_GCN)) == NULL ||
+	(list = GCNListFindListInBlock(listManuf, listType,
+				       OptrToHandle(oself),
+				       g->TMGCND_listOfLists, TRUE)) == 0) {
+	@callsuper();
+	return;
+    }
+    count = ((GCNListHeader *) LMemDerefHandles(OptrToHandle(oself),
+						 list))->GCNLH_statusCount;
+    ev = @record oself::MSG_GEN_APPLICATION_GCN_LIST_SEND_INTERNAL(count,
+				flags, event, block, listType, listManuf);
+    @send, forceQueue, insertAtFront oself::MSG_META_OBJ_FLUSH_INPUT_QUEUE(
+		ev, OFIQNS_PROCESS_OF_OWNING_GEODE, OptrToHandle(oself));
+}
+
+/* GenApplicationGCNListSendInternal: the status set if the list has not
+ * changed since; else the event and the reference to the block go */
+@method GenApplicationClass, MSG_GEN_APPLICATION_GCN_LIST_SEND_INTERNAL
+{
+    TempMetaGCNData *g = ObjVarFindData(oself, TEMP_META_GCN);
+    ChunkHandle list = 0;
+
+    (void) pself;
+    if (g)
+	list = GCNListFindListInBlock(listManuf, listType,
+				      OptrToHandle(oself),
+				      g->TMGCND_listOfLists, TRUE);
+    if (list && ((GCNListHeader *) LMemDerefHandles(OptrToHandle(oself),
+						      list))->GCNLH_statusCount
+	!= statusCount) {
+	if (block)
+	    MemDecRefCount(block);
+	ObjFreeMessage(event);
+	return;
+    }
+    @callsuper oself::GenApplicationClass::MSG_META_GCN_LIST_SEND(flags, event,
+					block, listType, listManuf);
+}
+
+/* GenApplicationGCNListGetListOfLists: for the UI's thread, which works
+ * with the lists itself */
+@method GenApplicationClass, MSG_GEN_APPLICATION_GET_GCN_LIST_OF_LISTS
+{
+    TempMetaGCNData *g = ObjVarFindData(oself, TEMP_META_GCN);
+
+    (void) pself;
+    return g ? g->TMGCND_listOfLists : 0;
 }

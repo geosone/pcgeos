@@ -31,6 +31,12 @@
  *      list, its process detached: its instance reference with the
  *      state file in the list; the field restarts it from there
  *      (MSG_GEN_FIELD_RESTORE_APPS); quit;
+ *   18, 19: the field's default launcher; quit;
+ *   20 to 22: launched again (its options load); its init file category
+ *      and help type, no transparent detach list, its options reset
+ *      and saved (the options lists told), a status dropped because
+ *      the list changed meanwhile (GCNLSF_IGNORE_IF_STATUS_TRANSITIONING),
+ *      one set once the queue is through; quit;
  *   4. launched again, not on top;
  *   5. up; the UI's process detached: the system detaches the fields
  *      (uiapp's process detached, not quit), then the UI as an
@@ -61,7 +67,7 @@ enum {
     UAE_ATTACH, UAE_OPEN_APP, UAE_ACTIVE_ATTACH, UAE_ACTIVE_DETACH,
     UAE_STARTUP_ATTACH, UAE_STARTUP_SHUTDOWN, UAE_DETACH, UAE_CLOSE_APP,
     UAE_REAL_DETACH, UAE_FINAL_DETACH, UAE_QUIT, UAE_QUIT_ACK, UAE_VALUE,
-    UAE_EXTRA, UAE_COUNT
+    UAE_EXTRA, UAE_OPTIONS, UAE_NOTIFY, UAE_COUNT
 };
 #define UA_SAVED_VALUE	0x5a5a
 #define UA_STATE_FILE	"uiapp_00.sta"
@@ -358,28 +364,58 @@ int main(int argc, char **argv)
     WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 8);
     CHECK(!Find("uiapp   ") && st->UAH_exited == 8);
 
+    /* 20 to 22: the options, the init file category, the statuses */
+    {
+	word opts = st->UAH_events[UAE_OPTIONS];
+
+	step(20);
+	WAIT_FOR(ts->TSS_appOpenCompletes == 10 && ts->TSS_appNotBusy == 10);
+	CHECK(Find("uiapp   "));
+	/* the options loaded: the startup options list */
+	CHECK(st->UAH_events[UAE_OPTIONS] == opts + 1 &&
+	      st->UAH_lastData[UAE_OPTIONS] == 1);
+	step(21);
+	WAIT_FOR(st->UAH_events[UAE_OPTIONS] == opts + 5 &&
+		 st->UAH_events[UAE_NOTIFY] >= 1);
+	{ int k; for (k = 0; k < 10; k++) TimerSleep(1); }
+	/* reset, then saved: to both lists, the startup list first */
+	CHECK(st->UAH_events[UAE_OPTIONS] == opts + 5 &&
+	      st->UAH_lastData[UAE_OPTIONS] == 0x12);
+	/* the first status dropped, the second set */
+	CHECK(st->UAH_events[UAE_NOTIFY] == 1 &&
+	      st->UAH_lastData[UAE_NOTIFY] == 2);
+	step(22);
+	WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 9);
+	CHECK(!Find("uiapp   ") && st->UAH_exited == 9);
+	CHECK(st->UAH_events[UAE_NOTIFY] == 2 &&
+	      st->UAH_lastData[UAE_NOTIFY] == 3);
+	printf("options: %u reports, statuses %u (last %u)\n",
+	       st->UAH_events[UAE_OPTIONS], st->UAH_events[UAE_NOTIFY],
+	       st->UAH_lastData[UAE_NOTIFY]);
+    }
+
     /* 4, 5: again, not on top; the UI detached */
     step(4);
-    WAIT_FOR(ts->TSS_appOpenCompletes == 10 && ts->TSS_appNotBusy == 10 &&
-	     st->UAH_events[UAE_OPEN_APP] == 5);
+    WAIT_FOR(ts->TSS_appOpenCompletes == 11 && ts->TSS_appNotBusy == 11 &&
+	     st->UAH_events[UAE_OPEN_APP] == 6);
     printf("to top: %u\n", ts->TSS_appToTop);
-    CHECK(ts->TSS_appToTop == 9);
-    CHECK(st->UAH_events[UAE_OPEN_APP] == 5);
+    CHECK(ts->TSS_appToTop == 10);
+    CHECK(st->UAH_events[UAE_OPEN_APP] == 6);
     step(5);
     WAIT_FOR(st->UAH_acks == 3 && !(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) &
 			       GA_PROCESS));
     CHECK(st->UAH_acks == 3);
-    CHECK(!Find("uiapp   ") && st->UAH_exited == 9);
+    CHECK(!Find("uiapp   ") && st->UAH_exited == 10);
     CHECK(!(GeodeGetInfo(ui, GGIT_ATTRIBUTES, NULL) & GA_PROCESS));
     Events();
     /* uiapp detached, not quit */
-    CHECK(st->UAH_events[UAE_QUIT] == 10 && st->UAH_events[UAE_DETACH] == 5);
-    CHECK(st->UAH_events[UAE_CLOSE_APP] == 5 &&
-	  st->UAH_events[UAE_FINAL_DETACH] == 5);
+    CHECK(st->UAH_events[UAE_QUIT] == 15 && st->UAH_events[UAE_DETACH] == 6);
+    CHECK(st->UAH_events[UAE_CLOSE_APP] == 6 &&
+	  st->UAH_events[UAE_FINAL_DETACH] == 6);
     /* its state file of this detach */
     CHECK(StateFileExists());
-    /* the UI's application and the nine uiapps shut down */
-    CHECK(ts->TSS_appShutdowns == 10);
+    /* the UI's application and the ten uiapps shut down */
+    CHECK(ts->TSS_appShutdowns == 11);
     CHECK(ts->TSS_fieldDetaches == 2);
 
     /* 6: the library stays */

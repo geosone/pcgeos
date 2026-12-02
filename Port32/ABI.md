@@ -8592,6 +8592,26 @@ sign.
 Tested: ctests `library.spell`, `library.spell.engine`,
 `library.ui.boot.spell`, `library.ui.boot.thes`.
 
+## 13an. GenApplicationClass: transparent detach, options, GCN status
+
+- `MSG_GEN_APPLICATION_GCN_LIST_SEND_INTERNAL` has parameters in C
+  (`gAppC.goh`): the list's status count, then those of
+  `MSG_META_GCN_LIST_SEND`; the asm passed them in registers and on the
+  stack. `MSG_GEN_APPLICATION_QUIT_OPTIONS_QUERY` is a
+  `GEN_APP_DO_STANDARD_DIALOG_MSG` (the response), as the asm.
+- `MSG_META_GET_INI_CATEGORY` of an application without
+  ATTR_GEN_INIT_FILE_CATEGORY gives the geode's permanent name, as the
+  asm (GenClass asks the parent); the help file the same, the help type
+  HT_SYSTEM_HELP.
+- The transparent detach lists (GCNSLT_TRANSPARENT_DETACH, `_DA`,
+  `_FULL_SCREEN_EXCL`) are kept up in the transparent launch mode
+  (`[uiFeatures] launchModel = 0`) only; the kernel's heap space check,
+  which detaches the applications on them, is not in C yet.
+- Not yet: the token installed in the token database, the system's help
+  dialog dismissed when the full screen goes.
+
+Tested: ctest `library.ui.app` (steps 20 to 22).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
