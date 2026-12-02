@@ -6511,9 +6511,19 @@ are left out), the constants, the variables and the routines.
     none's (ctest `library.ui.boot` steps 365 and 366). The pointer
     leaving the window without one leaves the gadget exclusive alone,
     as in the asm. GenView passes `MSG_GEN_ADD_CHILD` and `MSG_GEN_REMOVE_CHILD` to the
-    specific UI before GenClass (as the asm). Not yet: linked views,
-    scaling beyond the scale passed to the window and the content (scale
-    to fit), drag scrolling, panning, ink, floating scrollers.
+    specific UI before GenClass (as the asm). Scaling
+    (`CView/cviewPaneScale.goc`): `MSG_GEN_VIEW_SET_SCALE_FACTOR` scales
+    the window around the upper left corner, the center or a point that
+    keeps its place on the screen (the window suspended until the
+    geometry is done); scale to fit (both dimensions, on x, or the
+    smaller of the two, `ATTR_GEN_VIEW_PAGE_SIZE`) and the aspect ratio
+    (the screen's driver resolution) change the factor asked for; a
+    view scaling to fit scales again when its size changes. A controlled
+    view takes a GenViewControl's attributes and scale
+    (`MSG_GEN_VIEW_SET_CONTROLLED_ATTRS`) and sends it its state
+    (`MSG_GEN_VIEW_SEND_NOTIFICATION`, which now takes the asm's "losing
+    the target" in cx). Not yet: linked views, drag scrolling, panning,
+    ink, floating scrollers.
   - **The content** (`CComp/copenContent.goc`, `CSpec/cspecContent.goc`;
     `Internal/SpecUI/olContentClass.goh`): `OLBuildContent` makes a
     GenContent an `OLContentClass` (a VisContent whose visual parent is
@@ -8734,7 +8744,8 @@ The objects of the controllers' `.ui` files are made by uic -g of
 whose classes are in C so far (`AppTCMonikerResource`, `ControlStrings`,
 `GenEditControlUI`, `GenEditControlToolboxUI`, `GenPageControlUI`,
 `GenPageControlToolboxUI`, `GenDisplayControlUI`,
-`GenDisplayControlToolboxUI`); the tool icons come of
+`GenDisplayControlToolboxUI`, `GenViewControlUI`,
+`GenViewControlToolboxUI`); the tool icons come of
 the PCX files (`Art/`).
 
 - `GenEditControlClass` (`uiEdit.goc` beside `uiEdit.asm`): undo, cut,
@@ -8762,8 +8773,22 @@ the PCX files (`Art/`).
   exports `SpecGetDocControlOptions` (`SPIR_GET_DOC_CONTROL_OPTIONS`);
   `DocControlOptions` moved to `Internal/specUI.h`, as the asm had it in
   `specUI.def`.
-- Not yet: the view and tool controllers and the express menu (`uiView`,
-  `uiTool`, `uiExpress`).
+- `GenViewControlClass` (`uiView.goc` beside `uiView.asm`): 100%, scale
+  to fit, the standard and a custom scale, zoom in and out within the
+  zoom limits, the options (aspect ratio, all views together, the
+  scrollbars), redraw and the page tools. The scale and attributes go to
+  the application's `GAGCNLT_CONTROLLED_GEN_VIEW_OBJECTS` list
+  (`MSG_GEN_VIEW_SET_CONTROLLED_ATTRS`); the target view's state comes
+  back as `GWNT_VIEW_STATE_CHANGE`. `gViewCC.goh`: `MSG_GVC_SET_SCALE`,
+  `_SET_SCALE_VIA_LIST` and `_SET_ATTRS` take their value's or list's
+  apply parameters; `ui.goh`: `MSG_META_VIEW_COMMAND_CHANGE_SCALE` takes
+  the `ViewCommandType` and its data, as the asm did in cx and dx.
+- uic -g writes `specificUI` before every keyboard accelerator once the
+  file has a `specificUI;` line anywhere, as the asm output did (it is
+  written after the whole file is parsed): `uiView.ui`'s F5 comes before
+  `uiDispCtrl.ui`'s `specificUI;`.
+- Not yet: the tool controller and the express menu (`uiTool`,
+  `uiExpress`).
 
 Tested: ctest `library.ui.boot` (steps 398 to 401): the controller's
 dialog with a text object as output; its triggers enabled by the
@@ -8774,7 +8799,10 @@ object as output; its triggers enabled by the page state; next page by
 its trigger, the last page, a page by the go to page value. Steps 405
 to 407: the display controller in the primary, its output the display
 group: the list filled and named, overlapping and back, a display
-selected by the list, the display's name on the primary and off again.
+selected by the list, the display's name on the primary and off again. Steps 408
+to 413: the view controller with the test's view controlled: 200%, zoom
+in to 300%, out to 200% and 175%, a maximum of 150%, its UI told a view's
+state (the selection, zoom in off at the maximum), back to 100%.
 
 ## 14. Open
 

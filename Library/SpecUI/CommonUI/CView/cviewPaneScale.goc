@@ -1,9 +1,21 @@
 /*
- * cviewPaneScale.goc -- after cviewPaneScale.asm: FullyInvalidateView,
- * SendNewScaleToOD.
+ * cviewPaneScale.goc -- after cviewPaneScale.asm: scaling a view
+ * (MSG_GEN_VIEW_SET_SCALE_FACTOR, _SCALE_LOW), the modes that change the
+ * scale factor asked for (scale to fit, the aspect ratio, a controlled
+ * view's same scale both ways), the attributes a GenViewControl sets
+ * (MSG_GEN_VIEW_SET_CONTROLLED_ATTRS) and the notification it gets
+ * (MSG_GEN_VIEW_SEND_NOTIFICATION: NotifyViewStateChange).
+ *
+ * Port32 (Port32/ABI.md section 13y), not yet: the scale passed on to
+ * linked views (GenViewSendToLinksIfNeeded).
  */
 @include "CView/cviewInt.goh"
 @include <Internal/flowC.goh>
+#include <Internal/videoDr.h>
+#include <string.h>
+
+#define WWFIX(i, f)	(((WWFixedAsDWord) (word) (i) << 16) | (word) (f))
+#define WWF(p)		WWFIX((p).WWF_int, (p).WWF_frac)
 
 /* FullyInvalidateView: the parent's geometry (now, from the queue) and
  * ours invalid, ahead of other messages */
@@ -25,4 +37,337 @@ void SendNewScaleToOD(optr oself, WWFixedAsDWord x, WWFixedAsDWord y)
     if (c)
 	@send ,forceQueue c::MSG_META_CONTENT_VIEW_SCALE_FACTOR_CHANGED(
 		PVis(oself)->OLPI_window, y, x);
+}
+
+/* ---------------------------------------------------------------------
+ * The attributes
+ * ------------------------------------------------------------------- */
+
+/* OLPaneSetAttrs: scale to fit or the aspect ratio changed on a
+ * controlled view: the geometry again (which scales it) */
+@extern method OLPaneClass, MSG_GEN_VIEW_SET_ATTRS
+{
+    (void) updateMode;
+    if (((attrsToSet | attrsToClear) &
+	 (GVA_SCALE_TO_FIT | GVA_ADJUST_FOR_ASPECT_RATIO)) &&
+	(PGen(oself)->GVI_attrs & GVA_CONTROLLED))
+	FullyInvalidateView(oself);
+    (void) pself;
+}
+
+/* OLPaneSetControlledAttrs: a GenViewControl's attributes and scale (%,
+ * GVCSSF_TO_FIT), taken if they apply to all views or this one is the
+ * target */
+@extern method OLPaneClass, MSG_GEN_VIEW_SET_CONTROLLED_ATTRS
+{
+    GenViewAttrs set = 0;
+    DimensionAttrsToSetClear h, v;
+    VisUpdateModeAsWord now;
+
+    if (!(controlAttrs & GVCA_APPLY_TO_ALL) &&
+	!(pself->OLPI_attrs & OLPA_APP_TARGET))
+	return;
+    if (scaleFactor == GVCSSF_TO_FIT)
+	set |= GVA_SCALE_TO_FIT;
+    if (controlAttrs & GVCA_ADJUST_ASPECT_RATIO)
+	set |= GVA_ADJUST_FOR_ASPECT_RATIO;
+    now.VUMAW_mode = VUM_NOW;
+    now.VUMAW_unused = 0;
+    @call oself::MSG_GEN_VIEW_SET_ATTRS(set, GVA_SCALE_TO_FIT |
+					GVA_ADJUST_FOR_ASPECT_RATIO, now);
+    /* (shown: the flag cleared; not: set) */
+    h.DATSC_attrsToSet = (controlAttrs & GVCA_SHOW_HORIZONTAL)
+	? 0 : GVDA_DONT_DISPLAY_SCROLLBAR;
+    h.DATSC_attrsToClear = (controlAttrs & GVCA_SHOW_HORIZONTAL)
+	? GVDA_DONT_DISPLAY_SCROLLBAR : 0;
+    v.DATSC_attrsToSet = (controlAttrs & GVCA_SHOW_VERTICAL)
+	? 0 : GVDA_DONT_DISPLAY_SCROLLBAR;
+    v.DATSC_attrsToClear = (controlAttrs & GVCA_SHOW_VERTICAL)
+	? GVDA_DONT_DISPLAY_SCROLLBAR : 0;
+    @call oself::MSG_GEN_VIEW_SET_DIMENSION_ATTRS(h, v, now);
+    if (scaleFactor != GVCSSF_TO_FIT) {
+	WWFixedAsDWord f = GrUDivWWFixed(WWFIX(scaleFactor, 0),
+					 WWFIX(100, 0));
+
+	@call oself::MSG_GEN_VIEW_SET_SCALE_FACTOR(0, 0,
+				SVT_AROUND_UPPER_LEFT, f, f);
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Scaling
+ * ------------------------------------------------------------------- */
+
+typedef struct {
+    WWFixedAsDWord	SP_x, SP_y;	/* the scale factor */
+    ScaleViewType	SP_type;
+    sdword		SP_px, SP_py;	/* the point scaled around */
+} ScaleParams;
+
+/* ComputeAspectRatio: vertical over horizontal resolution of the
+ * window's screen; TRUE in *square if they are the same */
+static WWFixedAsDWord ComputeAspectRatio(WindowHandle win, Boolean *square)
+{
+    void *strategy = NULL;
+    DriverRegs r;
+    const VideoDriverInfo *vdi;
+
+    *square = TRUE;
+    if (!win)
+	return WWFIX(1, 0);
+    WinGetInfo(win, WIT_STRATEGY, &strategy);
+    if (!strategy)
+	return WWFIX(1, 0);
+    memset(&r, 0, sizeof(r));
+    (void) ((DriverStrategy *) strategy)(DR_VID_INFO, &r);
+    vdi = (const VideoDriverInfo *) r.DR_dsSi;
+    if (!vdi || !vdi->VDI_hRes)
+	return WWFIX(1, 0);
+    *square = vdi->VDI_hRes == vdi->VDI_vRes;
+    return GrUDivWWFixed(WWFIX(vdi->VDI_vRes, 0), WWFIX(vdi->VDI_hRes, 0));
+}
+
+/* ScalePaneGetScreenWindow: the screen's window (the pane's may not be
+ * open yet) */
+static WindowHandle ScreenWindow(optr oself)
+{
+    GenReturnParams r;
+
+    memset(&r, 0, sizeof(r));
+    (void) @call oself::MSG_SPEC_P32_GUP_QUERY(&r, GUQT_SCREEN);
+    return (WindowHandle) r.GRP_bp;
+}
+
+/* calcXScaleToFit, calcYScaleToFit: the window's size over the
+ * document's (or ATTR_GEN_VIEW_PAGE_SIZE's, if the document is no
+ * smaller; the asm used the low word of the document's size) */
+static WWFixedAsDWord ScaleToFit(optr oself, Boolean vertical)
+{
+    GenViewInstance *g = PGen(oself);
+    OLPaneInstance *p = PVis(oself);
+    word win = vertical ? p->OLPI_winHeight : p->OLPI_winWidth;
+    word size = (word) (vertical
+	? g->GVI_docBounds.RD_bottom - g->GVI_docBounds.RD_top
+	: g->GVI_docBounds.RD_right - g->GVI_docBounds.RD_left);
+    XYSize *page = ObjVarFindData(oself, ATTR_GEN_VIEW_PAGE_SIZE);
+
+    if (page) {
+	word ps = vertical ? page->XYS_height : page->XYS_width;
+
+	if (size >= ps)
+	    size = ps;
+    }
+    if (!size)
+	return WWFIX(1, 0);
+    return GrUDivWWFixed(WWFIX(win, 0), WWFIX(size, 0));
+}
+
+/* ConvertScaleBasedOnMode: a controlled view the x scale both ways;
+ * scale to fit (both dimensions, on x, or the smaller of the two); the
+ * aspect ratio corrected in y (or, scaling to fit on y, in x) */
+static void ConvertScaleBasedOnMode(optr oself, ScaleParams *s)
+{
+    GenViewAttrs a = PGen(oself)->GVI_attrs;
+    WWFixedAsDWord ar;
+    Boolean square;
+
+    if (a & GVA_CONTROLLED)
+	s->SP_y = s->SP_x;
+    if (a & GVA_SCALE_TO_FIT) {
+	if (ObjVarFindData(oself, ATTR_GEN_VIEW_SCALE_TO_FIT_BOTH_DIMENSIONS)) {
+	    s->SP_x = ScaleToFit(oself, FALSE);
+	    s->SP_y = ScaleToFit(oself, TRUE);
+	    return;
+	}
+	if (ObjVarFindData(oself, ATTR_GEN_VIEW_SCALE_TO_FIT_BASED_ON_X)) {
+	    s->SP_x = s->SP_y = ScaleToFit(oself, FALSE);
+	} else {
+	    WWFixedAsDWord y = ScaleToFit(oself, TRUE);
+	    WWFixedAsDWord x = ScaleToFit(oself, FALSE);
+
+	    s->SP_x = s->SP_y = y <= x ? y : x;
+	    if (a & GVA_ADJUST_FOR_ASPECT_RATIO) {
+		ar = ComputeAspectRatio(ScreenWindow(oself), &square);
+		s->SP_x = GrUDivWWFixed(s->SP_y, ar);
+	    }
+	    return;
+	}
+    }
+    if (a & GVA_ADJUST_FOR_ASPECT_RATIO) {
+	ar = ComputeAspectRatio(ScreenWindow(oself), &square);
+	s->SP_y = GrMulWWFixed(s->SP_x, ar);
+    }
+}
+
+/* ScaleNoInvalidate: the mode's scale, MSG_GEN_VIEW_SCALE_LOW */
+static void ScaleNoInvalidate(optr oself, ScaleParams *s)
+{
+    ConvertScaleBasedOnMode(oself, s);
+    @call oself::MSG_GEN_VIEW_SCALE_LOW(s->SP_py, s->SP_px, s->SP_type,
+					s->SP_y, s->SP_x);
+}
+
+/* OLPaneScale */
+@extern method OLPaneClass, MSG_GEN_VIEW_SET_SCALE_FACTOR
+{
+    ScaleParams s;
+
+    (void) pself;
+    s.SP_x = xScaleFactor;
+    s.SP_y = yScaleFactor;
+    s.SP_type = scaleType;
+    s.SP_px = xOrigin;
+    s.SP_py = yOrigin;
+    ScaleNoInvalidate(oself, &s);
+}
+
+/* UpdateScale: scaled again by the scale factor it has (a mode changed,
+ * the size changed scaling to fit) */
+void UpdateScale(optr oself)
+{
+    ScaleParams s;
+    GenViewInstance *g = PGen(oself);
+
+    s.SP_x = WWF(g->GVI_scaleFactor.PF_x);
+    s.SP_y = WWF(g->GVI_scaleFactor.PF_y);
+    s.SP_type = SVT_AROUND_UPPER_LEFT;
+    s.SP_px = s.SP_py = 0;
+    ScaleNoInvalidate(oself, &s);
+}
+
+/* SetupScalePoint: the point scaled around, for the upper left corner or
+ * the center of the window (GetOffsetToCenter: half the page) */
+static sdword ScalePoint(optr oself, ScaleViewType type, sdword point,
+			 Boolean vertical)
+{
+    GenViewInstance *g = PGen(oself);
+    sdword o = vertical ? g->GVI_origin.PDF_y.DWF_int
+			: g->GVI_origin.PDF_x.DWF_int;
+
+    if (type == SVT_AROUND_CENTER)
+	return o + ((vertical ? PVis(oself)->OLPI_pageHeight
+			      : PVis(oself)->OLPI_pageWidth) >> 1);
+    if (type == SVT_AROUND_UPPER_LEFT)
+	return o;
+    return point;
+}
+
+/*
+ * OLPaneScaleLow: a new scale factor stored, the content told; the
+ * window (suspended until the geometry is done) scaled around the point,
+ * which keeps its place on the screen: the origin scrolled to it
+ */
+@extern method OLPaneClass, MSG_GEN_VIEW_SCALE_LOW
+{
+    GenViewInstance *g = PGen(oself);
+    WindowHandle win;
+    PointDWord old, nu;
+    sdword px, py;
+
+    if (WWF(g->GVI_scaleFactor.PF_x) == xScaleFactor &&
+	WWF(g->GVI_scaleFactor.PF_y) == yScaleFactor)
+	return;
+    FullyInvalidateView(oself);
+    g = PGen(oself);
+    g->GVI_scaleFactor.PF_x.WWF_int = IntegerOf(xScaleFactor);
+    g->GVI_scaleFactor.PF_x.WWF_frac = FractionOf(xScaleFactor);
+    g->GVI_scaleFactor.PF_y.WWF_int = IntegerOf(yScaleFactor);
+    g->GVI_scaleFactor.PF_y.WWF_frac = FractionOf(yScaleFactor);
+    SendNewScaleToOD(oself, xScaleFactor, yScaleFactor);
+    py = ScalePoint(oself, scaleType, yOrigin, TRUE);
+    px = ScalePoint(oself, scaleType, xOrigin, FALSE);
+    pself = ObjDerefVis(oself);
+    win = pself->OLPI_window;
+    if (!win)
+	return;
+    if (!(pself->OLPI_flags & OLPF_SUSPENDED_FOR_SCALING)) {
+	pself->OLPI_flags |= OLPF_SUSPENDED_FOR_SCALING;
+	WinSuspendUpdate(win);
+    }
+    WinTransformDWord(win, px, py, &old);
+    WinSetNullTransform(win, WIF_INVALIDATE);
+    WinApplyScale(win, xScaleFactor, yScaleFactor, WIF_INVALIDATE);
+    /* (before the translation: the content keeping in bounds wants the
+     * new page size) */
+    if (OLPaneSetNewPageSize(oself))
+	SendPaneSizeMethod(oself, MSG_META_CONTENT_VIEW_SIZE_CHANGED);
+    WinUntransformDWord(win, old.PD_x, old.PD_y, &nu);
+    g = PGen(oself);
+    WinApplyTranslationDWord(win, -g->GVI_origin.PDF_x.DWF_int,
+			     -g->GVI_origin.PDF_y.DWF_int, WIF_INVALIDATE);
+    /* the origin where the point stays where it was */
+    OLPaneScrollAbsolute(oself, px - nu.PD_x, py - nu.PD_y,
+			 SA_SCALE | OLPSF_ALWAYS_SEND_NORMALIZE);
+}
+
+/* ---------------------------------------------------------------------
+ * The notification
+ * ------------------------------------------------------------------- */
+
+/*
+ * OLPaneSendNotification: a controlled view's state to the application's
+ * GAGCNLT_APP_TARGET_NOTIFY_VIEW_STATE_CHANGE list, if it is the target
+ * (or ATTR_GEN_VIEW_NOTIFY_EVEN_IF_NOT_TARGETED); losing the target, no
+ * state
+ */
+@extern method OLPaneClass, MSG_GEN_VIEW_SEND_NOTIFICATION
+{
+    MemHandle block = 0;
+    EventHandle ev;
+    optr app;
+    word flags = GCNLSF_SET_STATUS;
+
+    if (!(PGen(oself)->GVI_attrs & GVA_CONTROLLED))
+	return;
+    if (!losingTarget) {
+	NotifyViewStateChange *n;
+	GenViewInstance *g;
+	OLPaneInstance *p;
+
+	if (!ObjVarFindData(oself, ATTR_GEN_VIEW_NOTIFY_EVEN_IF_NOT_TARGETED) &&
+	    !(PVis(oself)->OLPI_attrs & OLPA_APP_TARGET))
+	    return;
+	block = MemAlloc(sizeof(NotifyViewStateChange),
+			 HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT | HAF_LOCK);
+	n = MemDeref(block);
+	p = PVis(oself);
+	n->NVSC_contentSize.XYS_width = p->OLPI_winWidth;
+	n->NVSC_contentSize.XYS_height = p->OLPI_winHeight;
+	if (p->OLPI_window) {
+	    Rectangle r;
+
+	    WinGetWinScreenBounds(p->OLPI_window, &r);
+	    n->NVSC_contentScreenSize.XYS_width = r.R_right - r.R_left;
+	    n->NVSC_contentScreenSize.XYS_height = r.R_bottom - r.R_top;
+	}
+	g = PGen(oself);
+	n->NVSC_origin = g->GVI_origin;
+	n->NVSC_docBounds = g->GVI_docBounds;
+	n->NVSC_increment = g->GVI_increment;
+	n->NVSC_scaleFactor = g->GVI_scaleFactor;
+	n->NVSC_color = g->GVI_color;
+	n->NVSC_attrs = g->GVI_attrs;
+	n->NVSC_horizAttrs = g->GVI_horizAttrs;
+	n->NVSC_vertAttrs = g->GVI_vertAttrs;
+	n->NVSC_inkType = g->GVI_inkType;
+	n->NVSC_originRelative.PD_x =
+	    n->NVSC_origin.PDF_x.DWF_int - n->NVSC_docBounds.RD_left;
+	n->NVSC_documentSize.PD_x =
+	    n->NVSC_docBounds.RD_right - n->NVSC_docBounds.RD_left;
+	n->NVSC_originRelative.PD_y =
+	    n->NVSC_origin.PDF_y.DWF_int - n->NVSC_docBounds.RD_top;
+	n->NVSC_documentSize.PD_y =
+	    n->NVSC_docBounds.RD_bottom - n->NVSC_docBounds.RD_top;
+	MemUnlock(block);
+	MemInitRefCount(block, 1);
+    } else
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    (void) pself;
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, GWNT_VIEW_STATE_CHANGE, block);
+    app = GeodeGetAppObject(0);
+    if (app)
+	@call app::MSG_META_GCN_LIST_SEND(flags, ev, block,
+			GAGCNLT_APP_TARGET_NOTIFY_VIEW_STATE_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
 }

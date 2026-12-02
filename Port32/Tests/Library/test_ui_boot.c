@@ -139,6 +139,8 @@ typedef struct {
     word		UBS_gpc;
     word		UBS_pages[4];
     word		UBS_gdc;
+    word		UBS_gvc;
+    dword		UBS_scale[5];
 } UBState;
 
 static int fails;
@@ -332,18 +334,40 @@ static void NoInputBeep(GeodeHandle drv, void (*step)(word))
  * last), a second later or UIBOOT_SHOT_TICKS (a flashing cursor is
  * on for 40 ticks, then off for 40; Port32/tools/uiboot-shot.sh)
  */
+/* UIBOOT_SHOT_AT: a step, or several separated by commas ("all": every
+ * step that has a shot); with several, UIBOOT_SHOT a name with %d for
+ * the step */
+static int ShotAt(const char *at, int step)
+{
+    if (!at)
+	return step == 81;
+    if (!strcmp(at, "all"))
+	return 1;
+    while (*at) {
+	if (atoi(at) == step)
+	    return 1;
+	while (*at && *at != ',')
+	    at++;
+	if (*at)
+	    at++;
+    }
+    return 0;
+}
+
 static void Shot(int step)
 {
     const char *f = getenv("UIBOOT_SHOT"), *at = getenv("UIBOOT_SHOT_AT");
+    char name[400];
     FILE *o;
     int x, y;
 
     /* (step < 0: the reference mode, whatever the step) */
-    if (!f || (step >= 0 && step != (at ? atoi(at) : 81)))
+    if (!f || (step >= 0 && !ShotAt(at, step)))
 	return;
     TimerSleep((word) (getenv("UIBOOT_SHOT_TICKS")
 		       ? atoi(getenv("UIBOOT_SHOT_TICKS")) : 60));
-    o = fopen(f, "wb");
+    snprintf(name, sizeof(name), f, step);
+    o = fopen(name, "wb");
     if (!o)
 	return;
     fprintf(o, "P6\n640 480\n255\n");
@@ -857,13 +881,16 @@ int main(int argc, char **argv)
 	/* the edit controller of the UI */
 	step(398);
 	step(399);
+	Shot(399);
 	step(400);
 	step(401);
 	printf("edit controller: %u\n", st->UBS_gec);
 	CHECK(st->UBS_gec == 127);
 	/* the page controller of the UI */
 	step(402);
+	Shot(402);
 	step(403);
+	Shot(403);
 	step(404);
 	printf("page controller: %u (next %u, previous %u, last went to "
 	       "page %u, %u go to page requests)\n", st->UBS_gpc, st->UBS_pages[0], st->UBS_pages[1],
@@ -871,10 +898,26 @@ int main(int argc, char **argv)
 	CHECK(st->UBS_gpc == 63);
 	/* the display controller of the UI */
 	step(405);
+	Shot(405);
 	step(406);
 	step(407);
 	printf("display controller: %u\n", st->UBS_gdc);
 	CHECK(st->UBS_gdc == 255);
+	/* the view controller of the UI, a view it scales */
+	for (i = 408; i <= 413; i++) {
+	    step(i);
+	    Shot(i);
+	}
+	printf("view controller: %u, scales %#lx %#lx %#lx %#lx %#lx\n",
+	       st->UBS_gvc, (unsigned long) st->UBS_scale[0],
+	       (unsigned long) st->UBS_scale[1],
+	       (unsigned long) st->UBS_scale[2],
+	       (unsigned long) st->UBS_scale[3],
+	       (unsigned long) st->UBS_scale[4]);
+	CHECK(st->UBS_gvc == 7);
+	CHECK(st->UBS_scale[0] == 0x20000 && st->UBS_scale[1] == 0x30000 &&
+	      st->UBS_scale[2] == 0x1c000 && st->UBS_scale[3] == 0x18000 &&
+	      st->UBS_scale[4] == 0x10000);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

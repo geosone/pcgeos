@@ -1345,7 +1345,9 @@ OutputKbdAccelerator(Symbol *object, ObjectField *field)
     int	    key = field->data.fieldKbdAccelerator.key;
     char    *name;
 
-    if (field->data.fieldKbdAccelerator.specificUI) {
+    /* (as output.c: a "specificUI;" anywhere in the file allows them
+     * all, the file being output after it is parsed) */
+    if (field->data.fieldKbdAccelerator.specificUI || specificUI) {
 	Output("specificUI ");
     }
     if (flags & M_ALT) {

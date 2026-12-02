@@ -1,0 +1,642 @@
+/*
+ * uiView.goc -- after uiView.asm: GenViewControlClass, the scale of the
+ * views (100%, scale to fit, the standard scales, a custom one, zoom in
+ * and out), their options (the aspect ratio, all views together, the
+ * scrollbars shown), redraw, and the tools that page the target view.
+ * The scale and attributes go to the controlled views
+ * (GAGCNLT_CONTROLLED_GEN_VIEW_OBJECTS: MSG_GEN_VIEW_SET_CONTROLLED_ATTRS,
+ * which only the target takes unless they apply to all); the target
+ * view's state comes back (GWNT_VIEW_STATE_CHANGE).
+ *
+ * The objects are those of uiView.ui (uic -g, ../CMakeLists.txt).
+ */
+@include "uiInt.goh"
+@include <Objects/gViewCC.goh>
+@include <Objects/gViewC.goh>
+@include "uiManager.goh"
+@include <Internal/specC.goh>
+#include <Internal/videoDr.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <initfile.h>
+#include <string.h>
+
+@classdecl GenViewControlClass;
+
+#define GVCI(o)		((GenViewControlInstance *) ObjDerefGen(o))
+
+static const GCNListType gvcGCNList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_VIEW_STATE_CHANGE }
+};
+
+static const NotificationType gvcNotifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_VIEW_STATE_CHANGE }
+};
+
+/* (chunks and optrs of the UI's own resources: filled at run time) */
+static GenControlChildInfo gvcChildList[6];
+static GenControlFeaturesInfo gvcFeaturesList[15];	/* bit 0 first */
+static GenControlChildInfo gvcToolList[9];
+static GenControlFeaturesInfo gvcToolFeaturesList[13];
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+		     Boolean direct)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = direct ? GCCF_IS_DIRECTLY_A_FEATURE : 0;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+    GenControlFeaturesInfo *f;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&gvcChildList[0], @ZoomOutTrigger, GVCF_ZOOM_OUT, TRUE);
+    SetChild(&gvcChildList[1], @ZoomInTrigger, GVCF_ZOOM_IN, TRUE);
+    SetChild(&gvcChildList[2], @MainScaleList,
+	     GVCF_MAIN_100 | GVCF_MAIN_SCALE_TO_FIT, FALSE);
+    SetChild(&gvcChildList[3], @StandardScaleSubMenu,
+	     GVCF_REDUCE | GVCF_ENLARGE | GVCF_BIG_ENLARGE |
+	     GVCF_SCALE_TO_FIT | GVCF_CUSTOM_SCALE, FALSE);
+    SetChild(&gvcChildList[4], @OptionsSubMenu,
+	     GVCF_ADJUST_ASPECT_RATIO | GVCF_APPLY_TO_ALL |
+	     GVCF_SHOW_HORIZONTAL | GVCF_SHOW_VERTICAL, FALSE);
+    SetChild(&gvcChildList[5], @RedrawSubGroup, GVCF_REDRAW, TRUE);
+    f = gvcFeaturesList;
+    SetFeature(f++, @RedrawTrigger, @RedrawName);
+    SetFeature(f++, @CustomScaleBox, @CustomScaleName);
+    SetFeature(f++, @ShowVerticalEntry, @ShowVerticalName);
+    SetFeature(f++, @ShowHorizontalEntry, @ShowHorizontalName);
+    SetFeature(f++, @ApplyToAllEntry, @ApplyToAllName);
+    SetFeature(f++, @AdjustForAspectRatioEntry, @AdjustForAspectRatioName);
+    SetFeature(f++, @ScaleToFitEntry, @ScaleToFitName);
+    SetFeature(f++, @Zoom300Entry, @BigEnlargeName);
+    SetFeature(f++, @Zoom125Entry, @EnlargeName);
+    SetFeature(f++, @Zoom100Entry, @Zoom100Name);
+    SetFeature(f++, @Zoom25Entry, @ReduceName);
+    SetFeature(f++, @ZoomOutTrigger, @ZoomOutName);
+    SetFeature(f++, @ZoomInTrigger, @ZoomInName);
+    SetFeature(f++, @MainScaleToFitEntry, @ScaleToFitName);
+    SetFeature(f++, @Main100Entry, @Zoom100Name);
+    SetChild(&gvcToolList[0], @ScaleToolList,
+	     GVCTF_100 | GVCTF_SCALE_TO_FIT, FALSE);
+    SetChild(&gvcToolList[1], @ZoomInToolTrigger, GVCTF_ZOOM_IN, TRUE);
+    SetChild(&gvcToolList[2], @ZoomOutToolTrigger, GVCTF_ZOOM_OUT, TRUE);
+    SetChild(&gvcToolList[3], @RedrawToolTrigger, GVCTF_REDRAW, TRUE);
+    SetChild(&gvcToolList[4], @PageLeftToolTrigger, GVCTF_PAGE_LEFT, TRUE);
+    SetChild(&gvcToolList[5], @PageRightToolTrigger, GVCTF_PAGE_RIGHT,
+	     TRUE);
+    SetChild(&gvcToolList[6], @PageUpToolTrigger, GVCTF_PAGE_UP, TRUE);
+    SetChild(&gvcToolList[7], @PageDownToolTrigger, GVCTF_PAGE_DOWN, TRUE);
+    SetChild(&gvcToolList[8], @ViewAttrsToolList,
+	     GVCTF_ADJUST_ASPECT_RATIO | GVCTF_APPLY_TO_ALL |
+	     GVCTF_SHOW_HORIZONTAL | GVCTF_SHOW_VERTICAL, FALSE);
+    f = gvcToolFeaturesList;
+    SetFeature(f++, @ShowVerticalToolEntry, @ShowVerticalName);
+    SetFeature(f++, @ShowHorizontalToolEntry, @ShowHorizontalName);
+    SetFeature(f++, @ApplyToAllToolEntry, @ApplyToAllName);
+    SetFeature(f++, @AdjustForAspectRatioToolEntry,
+	       @AdjustForAspectRatioName);
+    SetFeature(f++, @PageDownToolTrigger, @PageDownName);
+    SetFeature(f++, @PageUpToolTrigger, @PageUpName);
+    SetFeature(f++, @PageRightToolTrigger, @PageRightName);
+    SetFeature(f++, @PageLeftToolTrigger, @PageLeftName);
+    SetFeature(f++, @RedrawToolTrigger, @RedrawName);
+    SetFeature(f++, @ZoomOutToolTrigger, @ZoomOutName);
+    SetFeature(f++, @ZoomInToolTrigger, @ZoomInName);
+    SetFeature(f++, @ScaleToFitToolEntry, @ScaleToFitName);
+    SetFeature(f++, @Zoom100ToolEntry, @Zoom100Name);
+}
+
+@method GenViewControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_IS_ON_ACTIVE_LIST | GCBF_ALWAYS_ON_GCN_LIST;
+    info->GCBI_initFileKey = "viewControl";
+    info->GCBI_gcnList = gvcGCNList;
+    info->GCBI_gcnCount = ARRAY_LEN(gvcGCNList, GCNListType);
+    info->GCBI_notificationList = gvcNotifyList;
+    info->GCBI_notificationCount = ARRAY_LEN(gvcNotifyList,
+					     NotificationType);
+    info->GCBI_controllerName = @GVCName;
+    info->GCBI_dupBlock = OptrToHandle(@MainScaleList);
+    info->GCBI_childList = gvcChildList;
+    info->GCBI_childCount = ARRAY_LEN(gvcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = gvcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(gvcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = GVC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@ScaleToolList);
+    info->GCBI_toolList = gvcToolList;
+    info->GCBI_toolCount = ARRAY_LEN(gvcToolList, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = gvcToolFeaturesList;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(gvcToolFeaturesList,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = GVC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/* ---------------------------------------------------------------------
+ * To the views
+ * ------------------------------------------------------------------- */
+
+/* ToGCNCommon: a message to the controlled views (the application's
+ * list) */
+static void ToViews(EventHandle ev, word flags)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (app)
+	@call app::MSG_META_GCN_LIST_SEND(flags, ev, 0,
+				GAGCNLT_CONTROLLED_GEN_VIEW_OBJECTS,
+				MANUFACTURER_ID_GEOWORKS);
+    else
+	ObjFreeMessage(ev);
+}
+
+/* UpdateTargetViewOrGCN: the attributes and scale to the views (all of
+ * them respond with GVCA_APPLY_TO_ALL, else the target), the status
+ * kept for views that come later */
+static void UpdateTargetViewOrGCN(optr oself)
+{
+    GenViewControlInstance *g = GVCI(oself);
+
+    ToViews(@record null::MSG_GEN_VIEW_SET_CONTROLLED_ATTRS(g->GVCI_attrs,
+							     g->GVCI_scale),
+	    GCNLSF_SET_STATUS);
+}
+
+/* GenViewControlAttach: with GVCA_APPLY_TO_ALL the views told */
+@method GenViewControlClass, MSG_META_ATTACH
+{
+    @callsuper();
+    if (GVCI(oself)->GVCI_attrs & GVCA_APPLY_TO_ALL)
+	UpdateTargetViewOrGCN(oself);
+}
+
+/* LoadInitAttrs: the scale and attributes in the ini file
+ * ("viewControlExtra": two words) */
+static void OptionsCategory(optr oself, char *cat)
+{
+    cat[0] = 0;
+    @call oself::MSG_META_GET_INI_CATEGORY(cat);
+}
+
+@method GenViewControlClass, MSG_META_LOAD_OPTIONS
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    word v[2], size = 0;
+
+    OptionsCategory(oself, cat);
+    if (cat[0] &&
+	!InitFileReadDataBuffer(cat, "viewControlExtra", v, sizeof(v),
+				&size) && size == sizeof(v)) {
+	pself = ObjDerefGen(oself);
+	pself->GVCI_scale = v[0];
+	pself->GVCI_attrs = v[1];
+    }
+    @callsuper();
+}
+
+@method GenViewControlClass, MSG_META_SAVE_OPTIONS
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    word v[2];
+
+    OptionsCategory(oself, cat);
+    if (cat[0]) {
+	pself = ObjDerefGen(oself);
+	v[0] = pself->GVCI_scale;
+	v[1] = pself->GVCI_attrs;
+	InitFileWriteData(cat, "viewControlExtra", v, sizeof(v));
+    }
+    @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ * The UI
+ * ------------------------------------------------------------------- */
+
+/* ComputeAspectRatio's test: a screen with square pixels (the aspect
+ * option then off) */
+static Boolean SquarePixels(void)
+{
+    GenReturnParams r;
+    void *strategy = NULL;
+    DriverRegs d;
+    const VideoDriverInfo *vdi;
+
+    optr app = GeodeGetAppObject(0);
+
+    if (!app)
+	return TRUE;
+    memset(&r, 0, sizeof(r));
+    (void) @call app::MSG_SPEC_P32_GUP_QUERY(&r, GUQT_FIELD);
+    if (!r.GRP_bp)
+	return TRUE;
+    WinGetInfo((WindowHandle) r.GRP_bp, WIT_STRATEGY, &strategy);
+    if (!strategy)
+	return TRUE;
+    memset(&d, 0, sizeof(d));
+    (void) ((DriverStrategy *) strategy)(DR_VID_INFO, &d);
+    vdi = (const VideoDriverInfo *) d.DR_dsSi;
+    return !vdi || vdi->VDI_hRes == vdi->VDI_vRes;
+}
+
+/* SetAdjustCommon: the aspect ratio option off on a square screen */
+static void SetAdjust(MemHandle block, optr o)
+{
+    if (SquarePixels()) {
+	optr e = ConstructOptr(block, OptrToChunk(o));
+
+	@call e::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* the custom scale's range from the zoom limits */
+static void SetRange(optr oself, MemHandle block)
+{
+    optr v = ConstructOptr(block, OptrToChunk(@CustomScaleSpin));
+    word min = GVCI(oself)->GVCI_minZoom, max = GVCI(oself)->GVCI_maxZoom;
+
+    @call v::MSG_GEN_VALUE_SET_MINIMUM(MakeWWFixed(min));
+    @call v::MSG_GEN_VALUE_SET_MAXIMUM(MakeWWFixed(max));
+}
+
+@method GenViewControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    (void) pself;
+    if (features & GVCF_CUSTOM_SCALE)
+	SetRange(oself, childBlock);
+    if (features & GVCF_ADJUST_ASPECT_RATIO)
+	SetAdjust(childBlock, @AdjustForAspectRatioEntry);
+}
+
+@method GenViewControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_TOOLBOX_UI
+{
+    (void) pself;
+    if (toolboxFeatures & GVCTF_ADJUST_ASPECT_RATIO)
+	SetAdjust(toolBlock, @AdjustForAspectRatioToolEntry);
+}
+
+/* ---------------------------------------------------------------------
+ * The scale
+ * ------------------------------------------------------------------- */
+
+/* GenViewControlSetScale: within the zoom limits (0: scale to fit),
+ * to the views */
+static void SetScale(optr oself, word scale)
+{
+    GenViewControlInstance *g = GVCI(oself);
+
+    if (scale) {
+	if (scale < g->GVCI_minZoom)
+	    scale = g->GVCI_minZoom;
+	if (scale > g->GVCI_maxZoom)
+	    scale = g->GVCI_maxZoom;
+    }
+    g->GVCI_scale = scale;
+    UpdateTargetViewOrGCN(oself);
+}
+
+@method GenViewControlClass, MSG_GVC_SET_SCALE
+{
+    (void) pself;
+    (void) stateFlags;
+    SetScale(oself, IntegerOf(value));
+}
+
+@method GenViewControlClass, MSG_GVC_SET_SCALE_VIA_LIST
+{
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    SetScale(oself, selection);
+}
+
+static const word scaleTable[] = { 25, 50, 75, 100, 125, 150, 175, 200,
+				   300, 400 };
+static const word largeScaleTable[] = { 25, 50, 100, 200, 400 };
+
+/* LoadScaleTable: ATR_GEN_VIEW_CONTROL_LARGE_ZOOM the coarser steps */
+static const word *ScaleTable(optr oself, word *n)
+{
+    if (ObjVarFindData(oself, ATR_GEN_VIEW_CONTROL_LARGE_ZOOM)) {
+	*n = ARRAY_LEN(largeScaleTable, word);
+	return largeScaleTable;
+    }
+    *n = ARRAY_LEN(scaleTable, word);
+    return scaleTable;
+}
+
+/* GenViewControlZoomIn: from scale to fit 100%; from 400% on by 100%, to
+ * 20% by 5%; else the next larger step of the table */
+@method GenViewControlClass, MSG_GVC_ZOOM_IN
+{
+    word s = pself->GVCI_scale, n, i;
+    const word *t;
+
+    if (!s)
+	s = 100;
+    else if (s >= 400)
+	s += 100;
+    else if (s <= 20)
+	s += 5;
+    else {
+	t = ScaleTable(oself, &n);
+	for (i = 0; i < n - 1 && t[i] <= s; i++)
+	    ;
+	s = t[i];
+    }
+    SetScale(oself, s);
+}
+
+/* GenViewControlZoomOut: to 25% by 5%; from 500% on by 100%; else the
+ * next smaller step (scale to fit: the asm's 5% less, the minimum) */
+@method GenViewControlClass, MSG_GVC_ZOOM_OUT
+{
+    word s = pself->GVCI_scale, n, i;
+    const word *t;
+
+    if (s <= 25)
+	s = s - 5;
+    else if (s >= 500)
+	s -= 100;
+    else {
+	t = ScaleTable(oself, &n);
+	for (i = 0; i < n && t[i] < s; i++)
+	    ;
+	s = i ? t[i - 1] : t[0];
+    }
+    SetScale(oself, s);
+}
+
+/* GenViewControlCommandChangeScale */
+@method GenViewControlClass, MSG_META_VIEW_COMMAND_CHANGE_SCALE
+{
+    (void) pself;
+    switch (command) {
+    case VCT_ZOOM_IN:
+	@call oself::MSG_GVC_ZOOM_IN();
+	break;
+    case VCT_ZOOM_OUT:
+	@call oself::MSG_GVC_ZOOM_OUT();
+	break;
+    case VCT_SET_SCALE:
+	SetScale(oself, data);
+	break;
+    }
+}
+
+/* the zoom limits changed: the custom scale's range, the views */
+static void UpdateForMinMaxChange(optr oself)
+{
+    TempGenControlInstance *t = ObjVarFindData(oself,
+					       TEMP_GEN_CONTROL_INSTANCE);
+
+    if (t && t->TGCI_childBlock && (t->TGCI_features & GVCF_CUSTOM_SCALE))
+	SetRange(oself, t->TGCI_childBlock);
+    UpdateTargetViewOrGCN(oself);
+}
+
+@method GenViewControlClass, MSG_GEN_VIEW_CONTROL_SET_MINIMUM_SCALE_FACTOR
+{
+    if (pself->GVCI_minZoom == minimumScaleFactor)
+	return;
+    pself->GVCI_minZoom = minimumScaleFactor;
+    if (minimumScaleFactor > pself->GVCI_scale)
+	pself->GVCI_scale = minimumScaleFactor;
+    UpdateForMinMaxChange(oself);
+}
+
+@method GenViewControlClass, MSG_GEN_VIEW_CONTROL_SET_MAXIMUM_SCALE_FACTOR
+{
+    if (pself->GVCI_maxZoom == maximumScaleFactor)
+	return;
+    pself->GVCI_maxZoom = maximumScaleFactor;
+    if (maximumScaleFactor < pself->GVCI_scale)
+	pself->GVCI_scale = maximumScaleFactor;
+    UpdateForMinMaxChange(oself);
+}
+
+/* ---------------------------------------------------------------------
+ * The attributes
+ * ------------------------------------------------------------------- */
+
+@method GenViewControlClass, MSG_GEN_VIEW_CONTROL_SET_ATTRS
+{
+    pself->GVCI_attrs = (pself->GVCI_attrs & ~attrsToClear) | attrsToSet;
+    UpdateTargetViewOrGCN(oself);
+}
+
+/* GenViewControlSetAttrs: from the options; "all views together"
+ * changed: the other list (normal or tool) set too */
+@method GenViewControlClass, MSG_GVC_SET_ATTRS
+{
+    TempGenControlInstance *t;
+    Boolean all = (selectedBooleans & GVCA_APPLY_TO_ALL) != 0;
+
+    (void) indeterminateBooleans;
+    pself->GVCI_attrs = selectedBooleans;
+    UpdateTargetViewOrGCN(oself);
+    if (!(modifiedBooleans & GVCA_APPLY_TO_ALL))
+	return;
+    t = ObjVarFindData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    if (!t)
+	return;
+    if ((t->TGCI_features & GVCF_APPLY_TO_ALL) && t->TGCI_childBlock) {
+	optr l = ConstructOptr(t->TGCI_childBlock,
+			       OptrToChunk(@ViewAttrsList));
+
+	@call l::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(GVCA_APPLY_TO_ALL,
+							 all);
+	t = ObjVarFindData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    }
+    if (t && (t->TGCI_toolboxFeatures & GVCTF_APPLY_TO_ALL) &&
+	t->TGCI_toolBlock) {
+	optr l = ConstructOptr(t->TGCI_toolBlock,
+			       OptrToChunk(@ViewAttrsToolList));
+
+	@call l::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(GVCA_APPLY_TO_ALL,
+							 all);
+    }
+}
+
+/* GenViewControlRedraw: the views draw their content again */
+@method GenViewControlClass, MSG_GVC_REDRAW
+{
+    (void) pself;
+    ToViews(@record null::MSG_GEN_VIEW_REDRAW_CONTENT(), 0);
+}
+
+/* OutputRegsCommon: the target view pages */
+@method GenViewControlClass, MSG_GVC_PAGE_LEFT
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record GenViewClass::MSG_GEN_VIEW_SCROLL_PAGE_LEFT());
+}
+
+@method GenViewControlClass, MSG_GVC_PAGE_RIGHT
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record GenViewClass::MSG_GEN_VIEW_SCROLL_PAGE_RIGHT());
+}
+
+@method GenViewControlClass, MSG_GVC_PAGE_UP
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record GenViewClass::MSG_GEN_VIEW_SCROLL_PAGE_UP());
+}
+
+@method GenViewControlClass, MSG_GVC_PAGE_DOWN
+{
+    (void) pself;
+    GenControlOutputActionEvent(oself,
+	@record GenViewClass::MSG_GEN_VIEW_SCROLL_PAGE_DOWN());
+}
+
+/* ---------------------------------------------------------------------
+ * The notification
+ * ------------------------------------------------------------------- */
+
+/* GetOurScaleValue: the view's x scale in % (rounded), 0 scaling to fit */
+static word OurScale(const NotifyViewStateChange *n)
+{
+    WWFixedAsDWord x;
+
+    if (n->NVSC_attrs & GVA_SCALE_TO_FIT)
+	return GVCSSF_TO_FIT;
+    x = ((WWFixedAsDWord) (word) n->NVSC_scaleFactor.PF_x.WWF_int << 16) |
+	n->NVSC_scaleFactor.PF_x.WWF_frac;
+    return IntegerOf(GrMulWWFixed(x, MakeWWFixed(100)) + 0x8000);
+}
+
+static void EnableOrDisable(MemHandle block, optr o, Boolean on)
+{
+    optr e = ConstructOptr(block, OptrToChunk(o));
+
+    if (on)
+	@call e::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call e::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* GVC_EnableOrDisableZoom: off at the limit; zoom out (not zoom in) off
+ * scaling to fit, the menu's trigger and the tool alike */
+static Boolean ZoomOn(word scale, word limit, Boolean out)
+{
+    if (scale == GVCSSF_TO_FIT)
+	return !out;
+    return scale != limit;
+}
+
+/*
+ * GenViewControlUpdateUI: unless they apply to all, the target view's
+ * attributes and scale taken; the lists, the custom scale and the zoom
+ * triggers set; the page tools enabled where the view can page
+ */
+@method GenViewControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    NotifyViewStateChange n;
+    word scale, attrs, minZ, maxZ;
+
+    (void) changeID;
+    (void) manufID;
+    if (!data)
+	return;
+    n = *(NotifyViewStateChange *) MemLock(data);
+    MemUnlock(data);
+    pself = ObjDerefGen(oself);
+    if (!(pself->GVCI_attrs & GVCA_APPLY_TO_ALL)) {
+	attrs = 0;
+	if (n.NVSC_attrs & GVA_ADJUST_FOR_ASPECT_RATIO)
+	    attrs |= GVCA_ADJUST_ASPECT_RATIO;
+	if (!(n.NVSC_horizAttrs & GVDA_DONT_DISPLAY_SCROLLBAR))
+	    attrs |= GVCA_SHOW_HORIZONTAL;
+	if (!(n.NVSC_vertAttrs & GVDA_DONT_DISPLAY_SCROLLBAR))
+	    attrs |= GVCA_SHOW_VERTICAL;
+	pself->GVCI_attrs = attrs;
+	pself->GVCI_scale = OurScale(&n);
+    }
+    scale = pself->GVCI_scale;
+    attrs = pself->GVCI_attrs;
+    minZ = pself->GVCI_minZoom;
+    maxZ = pself->GVCI_maxZoom;
+    if (features & (GVCF_MAIN_100 | GVCF_MAIN_SCALE_TO_FIT)) {
+	optr l = ConstructOptr(childBlock, OptrToChunk(@MainScaleList));
+
+	@call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(scale, FALSE);
+    }
+    if (features & (GVCF_REDUCE | GVCF_ENLARGE | GVCF_BIG_ENLARGE |
+		    GVCF_SCALE_TO_FIT)) {
+	optr l = ConstructOptr(childBlock, OptrToChunk(@StandardScaleList));
+
+	@call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(scale, FALSE);
+    }
+    if (features & GVCF_CUSTOM_SCALE) {
+	optr v = ConstructOptr(childBlock, OptrToChunk(@CustomScaleSpin));
+
+	@call v::MSG_GEN_VALUE_SET_INTEGER_VALUE(scale,
+						 scale == GVCSSF_TO_FIT);
+    }
+    if (toolboxFeatures & (GVCTF_100 | GVCTF_SCALE_TO_FIT)) {
+	optr l = ConstructOptr(toolBlock, OptrToChunk(@ScaleToolList));
+
+	@call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(scale, FALSE);
+    }
+    if (features & GVCF_ZOOM_OUT)
+	EnableOrDisable(childBlock, @ZoomOutTrigger,
+			ZoomOn(scale, minZ, TRUE));
+    if (toolboxFeatures & GVCTF_ZOOM_OUT)
+	EnableOrDisable(toolBlock, @ZoomOutToolTrigger,
+			ZoomOn(scale, minZ, TRUE));
+    if (features & GVCF_ZOOM_IN)
+	EnableOrDisable(childBlock, @ZoomInTrigger,
+			ZoomOn(scale, maxZ, FALSE));
+    if (toolboxFeatures & GVCTF_ZOOM_IN)
+	EnableOrDisable(toolBlock, @ZoomInToolTrigger,
+			ZoomOn(scale, maxZ, FALSE));
+    if (features & (GVCF_ADJUST_ASPECT_RATIO | GVCF_APPLY_TO_ALL |
+		    GVCF_SHOW_HORIZONTAL | GVCF_SHOW_VERTICAL)) {
+	optr l = ConstructOptr(childBlock, OptrToChunk(@ViewAttrsList));
+
+	@call l::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(attrs, 0);
+    }
+    if (toolboxFeatures & (GVCTF_ADJUST_ASPECT_RATIO | GVCTF_APPLY_TO_ALL |
+			   GVCTF_SHOW_HORIZONTAL | GVCTF_SHOW_VERTICAL)) {
+	optr l = ConstructOptr(toolBlock, OptrToChunk(@ViewAttrsToolList));
+
+	@call l::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(attrs, 0);
+    }
+    /* GVC_EnableOrDisablePage: left and up unless at the start, right
+     * and down unless the window reaches the end */
+    if (toolboxFeatures & GVCTF_PAGE_LEFT)
+	EnableOrDisable(toolBlock, @PageLeftToolTrigger,
+			n.NVSC_originRelative.PD_x != 0);
+    if (toolboxFeatures & GVCTF_PAGE_RIGHT)
+	EnableOrDisable(toolBlock, @PageRightToolTrigger,
+	    n.NVSC_originRelative.PD_x + n.NVSC_contentSize.XYS_width !=
+	    n.NVSC_documentSize.PD_x);
+    if (toolboxFeatures & GVCTF_PAGE_UP)
+	EnableOrDisable(toolBlock, @PageUpToolTrigger,
+			n.NVSC_originRelative.PD_y != 0);
+    if (toolboxFeatures & GVCTF_PAGE_DOWN)
+	EnableOrDisable(toolBlock, @PageDownToolTrigger,
+	    n.NVSC_originRelative.PD_y + n.NVSC_contentSize.XYS_height !=
+	    n.NVSC_documentSize.PD_y);
+}
