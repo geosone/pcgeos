@@ -285,6 +285,14 @@ Ordered by dependency, each with host-side tests under `linux`:
     patterns and thesauri; ctests `gapi.spell`, `gapi.hyphen`,
     `gapi.thes` and the spell library's run on DOS with them. The i386
     and arm builds build them from the same sources.
+  - Upstream (2026-11, #1247, #1249, #1306) gave the 16-bit library an
+    engine of its own, OpenSpellGEOS (`Library/Spell/Open`, OLX2 data
+    files). Port32 keeps Hunspell through GAPI as decided; what came
+    with it in the controllers is ported: the first suggestion put into
+    the field synchronously (`MSG_SUGGEST_LIST_FIRST_ALTERNATE`), the
+    box centered, "(?) " for a part of speech the thesaurus does not
+    tell. What only OpenSpell does (it reports SP-11 to SP-14 itself,
+    `UR_SER`) is not: Hunspell's errors still get the library's boxes.
 - **Interim stubs** (started 2026-11-25): every "Port32: not yet" whose
   dependency is ported since gets filled in after the asm, with its own
   ctest check. Done: the load error of the startup applications, the

@@ -2158,7 +2158,10 @@ where it is with `FileSetTopHostPath`.
     for several lines).
   - Each directory is a GEOS path with a drive name (`D:\DOCS`). DOS16
     used DOS paths; here a drive must exist (`FSDInitDrive`). An entry
-    on an unknown drive is skipped.
+    on an unknown drive is skipped. A relative entry (no drive, not
+    starting with `\`) is below the top, as upstream's loader expands
+    it against the top-level path (`ExpandRelativeTopLevelPathElements`,
+    #1280); one starting at a root with no drive is skipped.
   - The places of a path in standard path S, in order:
     1. the directory below the top;
     2. the `[paths]` directories of S;
@@ -4778,6 +4781,11 @@ through it without an error.
 
 ### 13w. The print spooler (`Library/Spool`, `Driver/Stream/Filestr`)
 
+- The end of a job: a driver's `DR_PRINT_END_JOB` failing (its final
+  output, after the last page) stops the job with
+  `SERROR_CANNOT_CONVERT_PAGE`, unless an error or a cancel is there
+  already (`ExitPrinterDriver`, upstream #1302).
+
 The spool library `spool.geo` in C, beside the asm: the queue routines
 in `Process/processQueue.c`, `processUtils.c`, `processLockQueue.c`,
 the queue's thread in `processLoop.c`, `processThread.c` and
@@ -6608,8 +6616,23 @@ are left out), the constants, the variables and the routines.
     queries go through `MSG_VIS_P32_VUP_QUERY`; `WinOpen`'s parameters
     are a `WinOpenParams` struct (`cGeode.goh`); `GenSaveWindowInfo`
     has no C typedef yet (`OLGenSaveWindowInfo` locally). The UI
-    exports `VisSpecBuildSetEnabledState`, `VisGetVisParent` and
-    `VisConvertRatioToCoords` (`visC.goh`). A window class scans its
+    exports `VisSpecBuildSetEnabledState`, `VisGetVisParent`,
+    `VisConvertRatioToCoords` and `VisConvertCoordsToRatio` (`visC.goh`;
+    the pixels as ratios of the win group's or field's size, the largest
+    ratio for an empty size where the asm divided by zero).
+  - The field changing size (`GWNT_HOST_SCREEN_FIELD_SIZE_CHANGE` to the
+    application, `cwinClassMisc.goc`): a window not moved or resized
+    keeps its bounds as ratios (`MSG_OL_WIN_PREPARE_FIELD_SIZE_CHANGE`,
+    `ConvertPixelBoundsToSpecWinSizePairs`), and if the application's
+    size changed is placed and sized again from them
+    (`MSG_OL_WIN_FIELD_SIZE_CHANGED`). The same keeping happens before a
+    window opens again (`OpenWinPrepForReOpen`); made realizable
+    (`MSG_SPEC_SET_ATTRS`) or its geometry updated, ratios left in the
+    bounds are pixels again first (upstream #1237). Port32 fixes the
+    asm: with the position a ratio and the size none, the asm left the
+    absolute right and bottom where a size belongs, and the window grew
+    by its position at each reopen; Port32 keeps the width and height
+    (ctest `library.ui.boot` step 397). A window class scans its
     geometry hints in `MSG_META_INITIALIZE`, as `cwinDialog`. Modal
     popups as in the asm: `WIN_PRIO_MODAL` with a save under, a system
     modal one in `LAYER_PRIO_MODAL` on the screen's window in a layer
@@ -6881,7 +6904,13 @@ are left out), the constants, the variables and the routines.
     press, Enter or Alt+F5 restores the primary (queued: it takes the
     icon down), the caption is drawn inverted while the icon has the
     focus. Where the geode names no application object (the test) the
-    application is the primary's generic parent. A primary built again
+    application is the primary's generic parent. Each time a primary
+    is minimized its icon gets its monikers again, the caption being
+    the document title (the long term moniker, if text and not empty,
+    copied before the hiding releases it; not with
+    `HINT_DISPLAY_USE_APPLICATION_MONIKER_WHEN_MINIMIZED`), and the
+    window list entry shows the document title too, the usual name
+    again when it is removed (upstream #1237; step 312). A primary built again
     finds the text that replaced its moniker list, as in the asm: its
     icon then comes from the application's list.
   - The document windows: `OLDisplayGroupClass`
