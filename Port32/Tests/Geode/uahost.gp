@@ -13,5 +13,6 @@ type   process, single
 class  UAHostClass
 library geos
 library ui
+resource UAHMonikers lmem read-only shared
 export uaHostState
 export UAHostStep

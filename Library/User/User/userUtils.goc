@@ -14,6 +14,8 @@
  *    the error (0 when loaded), the caller's ID; it is sent when there
  *    is a message;
  *  - the log entries of the asm (LogWriteInitEntry) are not written.
+ *  - UserCreateIconTextMoniker: with CITMF_TEXT_IS_FPTR the text's
+ *    pointer is passed in the optr ((optr) (uintptr_t) text);
  *  - Not yet: the default launcher replaced on a restart
  *    (DefaultLauncherCheck), multi-language paths.
  */
@@ -774,4 +776,148 @@ void _pascal UserGetInitFileCategory(optr obj, char *buf)
 	}
     }
     @call obj::MSG_META_GET_INI_CATEGORY(buf);
+}
+
+/*
+ * UserCreateIconTextMoniker: an icon (a gstring moniker) and a text
+ * combined in one gstring moniker: the text drawn beside the icon (or
+ * above or below it, CITMF_POSITION_ICON_ABOVE_TEXT; swapped with
+ * CITMF_SWAP_ICON_TEXT), centered on it, `spacing' points apart.  The
+ * icon's moniker is changed, or a copy of it in the destination block
+ * (CITMF_CREATE_CHUNK); its cached size is cleared, to be computed again
+ * (VisGetMonikerSize).  An icon that is not a gstring stays as it is.
+ * The text is a text moniker (a gstring one gives no text) or a string
+ * (CITMF_TEXT_IS_FPTR).  The sizes come from a gstate of the current
+ * application.
+ */
+#define CITM_DRAW_TEXT_SIZE	7	/* OpDrawText in the gstring */
+#define CITM_MOVE_TO_SIZE	5	/* OpMoveTo */
+
+static void PutW(byte *p, sword v)
+{
+    p[0] = (byte) v;
+    p[1] = (byte) ((word) v >> 8);
+}
+
+optr _pascal UserCreateIconTextMoniker(optr textMoniker, optr iconMoniker,
+				       Handle destinationBlock, word spacing,
+				       CreateIconTextMonikerFlags flags)
+{
+    struct {
+	CreateIconTextMonikerFlags CITMP_flags;
+	word CITMP_spacing;
+	Handle CITMP_destination;
+	optr CITMP_iconMoniker, CITMP_textMoniker;
+    } params = { flags, spacing, destinationBlock, iconMoniker, textMoniker },
+      *p = &params;
+    optr app = GeodeGetAppObject(0);
+    GStateHandle gs = app ? @call app::MSG_VIS_VUP_CREATE_GSTATE() : 0;
+    optr nm = p->CITMP_iconMoniker;
+    MemHandle nh, th = 0;
+    VisMoniker *vm;
+    const char *txt = "";
+    word len = 0, iw, ih, tw, tht;
+    sword ix, iy, tx, ty, d;
+    byte *g;
+
+    if (!gs)
+	gs = GrCreateState(0);
+    if (p->CITMP_flags & CITMF_CREATE_CHUNK) {
+	/* a copy of the icon in the destination */
+	MemHandle dh = p->CITMP_destination;
+	word size;
+	ChunkHandle ch;
+
+	(void) ObjLockObjBlock(OptrToHandle(nm));
+	(void) ObjLockObjBlock(dh);
+	size = LMemGetChunkSize(nm);
+	ch = LMemAlloc(dh, size);
+	memcpy(LMemDerefHandles(dh, ch), LMemDeref(nm), size);
+	MemUnlock(dh);
+	MemUnlock(OptrToHandle(nm));
+	nm = ConstructOptr(dh, ch);
+    }
+    nh = OptrToHandle(nm);
+    (void) ObjLockObjBlock(nh);
+    vm = LMemDeref(nm);
+    if (!(vm->VM_type & VMT_GSTRING)) {
+	MemUnlock(nh);
+	GrDestroyState(gs);
+	return nm;
+    }
+    iw = vm->VM_width;
+    ih = ((VisMonikerWithGString *) vm)->VMWGS_height;
+    vm->VM_width = 0;
+    ((VisMonikerWithGString *) vm)->VMWGS_height = 0;
+
+    /* the text, before the icon's gstring */
+    if (p->CITMP_flags & CITMF_TEXT_IS_FPTR) {
+	txt = (const char *) (uintptr_t) p->CITMP_textMoniker;
+	len = (word) LocalStringLength(txt);
+    } else {
+	th = OptrToHandle(p->CITMP_textMoniker);
+	if (th != nh)
+	    (void) ObjLockObjBlock(th);
+	vm = LMemDeref(p->CITMP_textMoniker);
+	if (!(vm->VM_type & VMT_GSTRING))
+	    len = (word) LocalStringLength((char *) vm + VMWT_text);
+    }
+    LMemInsertAt(nm, VMWGS_gString,
+		 (word) (CITM_DRAW_TEXT_SIZE + len + CITM_MOVE_TO_SIZE));
+    if (th)
+	txt = (const char *) LMemDeref(p->CITMP_textMoniker) + VMWT_text;
+    g = (byte *) LMemDeref(nm) + VMWGS_gString;
+    if (len)
+	memcpy(g + CITM_DRAW_TEXT_SIZE, txt, len);
+    if (th && th != nh)
+	MemUnlock(th);
+    tw = GrTextWidth(gs, (const char *) g + CITM_DRAW_TEXT_SIZE, len);
+    tht = (word) GrFontMetrics(gs, GFMI_HEIGHT_ROUNDED);
+
+    /* where the icon (ix, iy) and the text (tx, ty) go */
+    if (p->CITMP_flags & CITMF_POSITION_ICON_ABOVE_TEXT) {
+	if (p->CITMP_flags & CITMF_SWAP_ICON_TEXT) {
+	    iy = (sword) (tht + p->CITMP_spacing);
+	    ty = 0;
+	} else {
+	    ty = (sword) (ih + p->CITMP_spacing);
+	    iy = 0;
+	}
+	d = (sword) (tw - iw);
+	if (d >= 0) {
+	    ix = (sword) (d >> 1);
+	    tx = 0;
+	} else {
+	    ix = 0;
+	    tx = (sword) -(d >> 1);
+	}
+    } else {
+	if (p->CITMP_flags & CITMF_SWAP_ICON_TEXT) {
+	    ix = (sword) (tw + p->CITMP_spacing);
+	    tx = 0;
+	} else {
+	    tx = (sword) (iw + p->CITMP_spacing);
+	    ix = 0;
+	}
+	d = (sword) (tht - ih);
+	if (d >= 0) {
+	    iy = (sword) (d >> 1);
+	    ty = 0;
+	} else {
+	    iy = 0;
+	    ty = (sword) -(d >> 1);
+	}
+    }
+    g = (byte *) LMemDeref(nm) + VMWGS_gString;
+    g[0] = GR_DRAW_TEXT;
+    PutW(g + 1, tx);
+    PutW(g + 3, ty);
+    PutW(g + 5, (sword) len);
+    g += CITM_DRAW_TEXT_SIZE + len;
+    g[0] = GR_MOVE_TO;
+    PutW(g + 1, ix);
+    PutW(g + 3, iy);
+    MemUnlock(nh);
+    GrDestroyState(gs);
+    return nm;
 }

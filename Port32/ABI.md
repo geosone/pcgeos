@@ -6029,16 +6029,14 @@ visual classes of `Library/User/Vis`:
   (`gDocCtrl.goh`, `gDCtrlC.goh`, `gToolCC.goh`, `game.goh`) now have
   the parentheses.
 - **Not yet:**
-  - in `GenClass`: the icon and text combination moniker
-    (`HINT_USE_ICON_TEXT_COMBINATION_MONIKER`), `VMDT_TOKEN` monikers,
-    `MSG_META_BRING_UP_HELP`, the GenView's content in
+  - in `GenClass`: `MSG_META_BRING_UP_HELP`, the GenView's content in
     `GenSpecShrinkBranch`, `UserSendToApplicationViaProcess`;
     `MSG_GEN_MAKE_APPLYABLE`/`_NOT_APPLYABLE` up the visual tree (goc
     gives `VisClass` no Gen messages);
   - in `UserClass`: state files (the delete state files dialog,
     `UserCreateNewStateFile`), undo, overstrike, the activation dialog
-    and keyboard accelerator modes, sound, the busy timer, the token
-    database, the screen blanker, pen mode and handwriting, the spooler
+    and keyboard accelerator modes, sound, the busy timer, the screen
+    blanker, pen mode and handwriting, the spooler
     and mailbox loaded at the start, the help objects, graphical setup
     (`[system] continueSetup`), the clipboard file, the task driver,
     passwords, `MSG_META_INVAL_TREE`, the log, the error box of a launch
@@ -8707,6 +8705,18 @@ is there.
 - `VisTestMoniker` (moniker list scores) is shared with `VisFindMoniker`.
 - Not ported: the crunched database of `CRUNCH_TOKEN_DB` (off in the
   asm), readers and writers (`ALLOW_READERS_AND_WRITERS`, off).
+
+Monikers from tokens: `VMDT_TOKEN` in `MSG_GEN_REPLACE_VIS_MONIKER` and
+`MSG_GEN_PRIMARY_REPLACE_LONG_TERM_MONIKER` (`VisCreateMonikerChunk`):
+the GeodeToken copied into the chunk, the specific UI puts the token's
+moniker fitting the display there (`MSG_SPEC_RESOLVE_TOKEN_MONIKER` of
+`VisClass`, which under Port32 returns TRUE if the token was found, the
+asm's carry clear); an object not fully usable or a token not in the
+database: no moniker. `HINT_USE_ICON_TEXT_COMBINATION_MONIKER`: a list
+replaced by a gstring (`MSG_GEN_FIND_MONIKER`) becomes the icon with the
+list's text beside, above or below it (`UserCreateIconTextMoniker` of
+`userUtils.asm`, now in `userUtils.goc`; with `CITMF_TEXT_IS_FPTR` the
+text's pointer goes in the optr). Tested in `library.ui.app` (step 29).
 
 Tested: ctest `library.ui.token` (a library `uitoken`): a token
 database of DOS16 GEOS (`token_da.000` of the bbxensem product) as the

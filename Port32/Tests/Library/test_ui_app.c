@@ -37,7 +37,9 @@
  *      and saved (the options lists told), a status dropped because
  *      the list changed meanwhile (GCNLSF_IGNORE_IF_STATUS_TRANSITIONING),
  *      one set once the queue is through; its features and level
- *      through tables (an object usable, then not); quit;
+ *      through tables (an object usable, then not); monikers from
+ *      the token database (step 29: VMDT_TOKEN, an unknown token, an
+ *      object not usable); quit;
  *   23 to 26: the field in the transparent launch mode; launched, its
  *      process detached: its transparent state file; opened again,
  *      which restores it from that file; quit, which deletes it;
@@ -406,6 +408,8 @@ int main(int argc, char **argv)
 	/* the first status dropped, the second set */
 	CHECK(st->UAH_events[UAE_NOTIFY] == 1 &&
 	      st->UAH_lastData[UAE_NOTIFY] == 2);
+	/* monikers from the token database */
+	step(29);
 	step(22);
 	WAIT_FOR(!Find("uiapp   ") && st->UAH_exited == 9);
 	CHECK(!Find("uiapp   ") && st->UAH_exited == 9);

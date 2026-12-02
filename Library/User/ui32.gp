@@ -270,6 +270,7 @@ export IACPProcessMessage
 export IACPLostConnection
 export IACPShutdownConnection
 export UserStoreDocFileName
+export UserCreateIconTextMoniker
 export UserEncryptPassword
 export IACPCreateDefaultLaunchBlock
 export IACPGetServerNumber
