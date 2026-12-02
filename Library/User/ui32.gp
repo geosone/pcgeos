@@ -260,6 +260,7 @@ export IACPLocateServer
 export IACPBindToken
 export IACPUnbindToken
 export UserStopStandardSound
+export VisConvertCoordsToRatio
 
 resource ApplicationUI object
 resource SystemFieldUI object

@@ -130,6 +130,12 @@ typedef struct {
     word		UBS_spell;
     word		UBS_thes;
     word		UBS_kmr[12];
+    /* the field changing size (step 397): 1 the primary's position
+     * kept as a ratio, 2 its bounds and flags back in pixels after the
+     * change, 4 where it was (to a pixel); 8 the document title as the
+     * minimized primary's icon caption, 16 the window list entry's
+     * (step 312); 32 sized as desired, as large again */
+    word		UBS_fsc;
 } UBState;
 
 static int fails;
@@ -833,6 +839,11 @@ int main(int argc, char **argv)
 	       (short) st->UBS_kmr[10], (short) st->UBS_kmr[11]);
 	CHECK(st->UBS_kmr[0] == 15 && st->UBS_kmr[1] == 31 &&
 	      st->UBS_kmr[2] == 7);
+	step(397);
+	printf("field size change %u (off by %d,%d, size by %d,%d)\n",
+	       st->UBS_fsc, (short) st->UBS_kmr[10], (short) st->UBS_kmr[11],
+	       (short) st->UBS_kmr[8], (short) st->UBS_kmr[9]);
+	CHECK(st->UBS_fsc == 63);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
