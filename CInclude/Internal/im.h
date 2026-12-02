@@ -249,5 +249,20 @@ extern Boolean ImStartMoveResize(const StartMoveResizeParams *params);
 extern void ImStopMoveResize(void);
 #define MSG_IM_STOP_XOR		(IM_FIRST_MESSAGE + 5)
 #define MSG_IM_START_XOR	(IM_FIRST_MESSAGE + 21)
+
+/*
+ *	HardIconBarFunction is passed with MSG_META_NOTIFY with
+ *	GWNT_HARD_ICON_BAR_FUNCTION (im.def)
+ */
+typedef enum {
+    HIBF_TOGGLE_EXPRESS_MENU,
+    HIBF_TOGGLE_MENU_BAR,
+    HIBF_DISPLAY_FLOATING_KEYBOARD,
+    HIBF_DISPLAY_HELP,
+    HIBF_ROTATE_DISPLAY,
+    HIBF_POWER_ON_OFF,
+    HIBF_UP_ARROW,
+    HIBF_DOWN_ARROW
+} HardIconBarFunction;
 
 #endif /* __IM_H */

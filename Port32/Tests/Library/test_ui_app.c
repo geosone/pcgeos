@@ -71,7 +71,8 @@ enum {
     UAE_ATTACH, UAE_OPEN_APP, UAE_ACTIVE_ATTACH, UAE_ACTIVE_DETACH,
     UAE_STARTUP_ATTACH, UAE_STARTUP_SHUTDOWN, UAE_DETACH, UAE_CLOSE_APP,
     UAE_REAL_DETACH, UAE_FINAL_DETACH, UAE_QUIT, UAE_QUIT_ACK, UAE_VALUE,
-    UAE_EXTRA, UAE_OPTIONS, UAE_NOTIFY, UAE_FEATURE, UAE_COUNT
+    UAE_EXTRA, UAE_OPTIONS, UAE_NOTIFY, UAE_FEATURE, UAE_ROTATE,
+    UAE_COUNT
 };
 #define UA_SAVED_VALUE	0x5a5a
 #define UA_STATE_FILE	"uiapp_00.sta"
@@ -390,7 +391,8 @@ int main(int argc, char **argv)
 	step(21);
 	WAIT_FOR(st->UAH_events[UAE_OPTIONS] == opts + 5 &&
 		 st->UAH_events[UAE_NOTIFY] >= 1 &&
-		 st->UAH_events[UAE_FEATURE] >= 2);
+		 st->UAH_events[UAE_FEATURE] >= 2 &&
+		 st->UAH_events[UAE_ROTATE] >= 1);
 	{ int k; for (k = 0; k < 10; k++) TimerSleep(1); }
 	/* reset, then saved: to both lists, the startup list first */
 	CHECK(st->UAH_events[UAE_OPTIONS] == opts + 5 &&
@@ -398,6 +400,8 @@ int main(int argc, char **argv)
 	/* the feature on, the level changed: usable, then not */
 	CHECK(st->UAH_events[UAE_FEATURE] == 2 &&
 	      st->UAH_lastData[UAE_FEATURE] == 0);
+	/* the hard icon bar's function */
+	CHECK(st->UAH_events[UAE_ROTATE] == 1);
 	/* the first status dropped, the second set */
 	CHECK(st->UAH_events[UAE_NOTIFY] == 1 &&
 	      st->UAH_lastData[UAE_NOTIFY] == 2);

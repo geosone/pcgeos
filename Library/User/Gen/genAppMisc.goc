@@ -50,6 +50,7 @@
 #include <initfile.h>
 #include <sysstats.h>
 #include <string.h>
+#include <Internal/im.h>
 @classdecl GenApplicationClass;
 /* genAppAttDet.goc */
 @extern method GenApplicationClass, MSG_GEN_SET_ATTRS;
@@ -98,6 +99,8 @@
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_SET_USER_INTERACTABLE;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_INK_QUERY_REPLY;
 @extern method GenApplicationClass, MSG_META_GAINED_FOCUS_EXCL;
+@extern method GenApplicationClass, MSG_META_NOTIFY;
+@extern method GenApplicationClass, MSG_META_NOTIFY_WITH_DATA_BLOCK;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_IACP_REGISTER;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_IACP_UNREGISTER;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_IACP_COMPLETE_CONNECTIONS;
@@ -246,6 +249,8 @@ optr GenAppIACPConnects(optr oself)
 /* genAppCommonIACP.goc */
 @extern method UIApplicationClass, MSG_META_FUP_KBD_CHAR;
 @extern method UIApplicationClass, MSG_META_NOTIFY_NO_FOCUS_WITHIN_NODE;
+@extern method UIApplicationClass, MSG_META_NOTIFY;
+@extern method UIApplicationClass, MSG_META_NOTIFY_WITH_DATA_BLOCK;
 @extern method UIApplicationClass, MSG_META_MUP_ALTER_FTVMC_EXCL;
 
 /* UIAppSpecBuild: the system object the geode's parent object */
@@ -496,4 +501,197 @@ static void SetOptionsTriggers(optr oself, Boolean enable)
 
     (void) pself;
     return g ? g->TMGCND_listOfLists : 0;
+}
+
+/* ---------------------------------------------------------------------
+ * The hard icon bar and indexed applications (GenAppNotify)
+ * ------------------------------------------------------------------- */
+
+@extern chunk GEOSExecErrorTextOne;
+
+/* DoHardIconBarFunction: the message of the function to the
+ * application (hardIconBarMessages); others are not handled here */
+static void DoHardIconBarFunction(optr oself, word function)
+{
+    switch (function) {
+    case HIBF_TOGGLE_EXPRESS_MENU:
+	@call oself::MSG_GEN_APPLICATION_TOGGLE_EXPRESS_MENU();
+	break;
+    case HIBF_TOGGLE_MENU_BAR:
+	@call oself::MSG_GEN_APPLICATION_TOGGLE_CURRENT_MENU_BAR();
+	break;
+    case HIBF_DISPLAY_FLOATING_KEYBOARD:
+	@call oself::MSG_GEN_APPLICATION_TOGGLE_FLOATING_KEYBOARD();
+	break;
+    case HIBF_DISPLAY_HELP:
+	@call oself::MSG_GEN_APPLICATION_BRING_UP_HELP();
+	break;
+    case HIBF_ROTATE_DISPLAY:
+	@call oself::MSG_GEN_APPLICATION_ROTATE_DISPLAY();
+	break;
+    }
+}
+
+/*
+ * StartupApp: the application of the file `name' (in SP_APPLICATION,
+ * else SP_SYS_APPLICATION) started, or brought up, through IACP with
+ * its token; the application busy meanwhile.  An error to the user
+ * (a file without a token: GLE_FILE_NOT_FOUND).
+ */
+static void StartupApp(optr oself, const char *name)
+{
+    MemHandle alb = 0;
+    GeodeToken token;
+    GeodeLoadError err;
+    StandardPath sp = SP_APPLICATION;
+    Boolean found = FALSE;
+    word n = 0;
+
+    @call oself::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+    err = PrepAppLaunchBlock(&alb, 0, 0, NULL, 0, NullOptr);
+    if (err == GLE_OK) {
+	FilePushDir();
+	for (;;) {
+	    FileSetStandardPath(sp);
+	    if (!FileGetPathExtAttributes(name, FEA_TOKEN, &token,
+					  sizeof(token))) {
+		found = TRUE;
+		break;
+	    }
+	    if (sp == SP_SYS_APPLICATION)
+		break;
+	    sp = SP_SYS_APPLICATION;
+	}
+	FilePopDir();
+	if (!found) {
+	    err = GLE_FILE_NOT_FOUND;
+	    MemFree(alb);
+	} else {
+	    IACPConnection c = IACPConnect(&token, IACPCF_FIRST_ONLY |
+		(IACPSM_USER_INTERACTIBLE << IACPCF_SERVER_MODE_OFFSET),
+		alb, NullOptr, &n);
+
+	    if (c)
+		IACPShutdown(c, NullOptr);
+	    else
+		err = (GeodeLoadError) n;
+	}
+    }
+    @call oself::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+    if (err != GLE_OK)
+	ReportLoadAppError(err, name, @GEOSExecErrorTextOne);
+}
+
+/* StartupIndexedApp: the application of "[hardIconBar] appNN" (NN the
+ * index) */
+static void StartupIndexedApp(optr oself, word index)
+{
+    char key[3 + UHTA_NO_NULL_TERM_BUFFER_SIZE + 1];
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+    word size = 0;
+
+    memcpy(key, "APP", 3);
+    (void) UtilHex32ToAscii(key + 3, index, UHTAF_NULL_TERMINATE);
+    if (InitFileReadStringBuffer("hardIconBar", key, name, sizeof(name),
+				 &size))
+	return;		/* (EC warning NO_INDEXED_APP_KEY_FOUND) */
+    StartupApp(oself, name);
+}
+
+/*
+ * GenAppNotify: once grown, the hard icon bar's functions and the
+ * indexed applications (the specific UI told first, then the rest as
+ * GenClass); before (or while shutting down) MetaClass's handling: none.
+ * Not yet: the floating keyboard's status (GWNT_FOCUS_WINDOW_KBD_STATUS).
+ */
+@extern method GenApplicationClass, MSG_META_NOTIFY
+{
+    (void) pself;
+    if (!GenCheckIfSpecGrown(oself))
+	return;
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	(notificationType == GWNT_HARD_ICON_BAR_FUNCTION ||
+	 notificationType == GWNT_STARTUP_INDEXED_APP)) {
+	@callsuper oself::GenClass::MSG_META_NOTIFY(manufID, notificationType,
+						    data);
+	if (notificationType == GWNT_HARD_ICON_BAR_FUNCTION)
+	    DoHardIconBarFunction(oself, data);
+	else
+	    StartupIndexedApp(oself, data);
+    }
+    @callsuper();
+}
+
+/* (with a data block: before it is grown, the reference given back as
+ * MetaClass does) */
+@extern method GenApplicationClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    (void) pself;
+    if (!GenCheckIfSpecGrown(oself)) {
+	if (data)
+	    MemDecRefCount(data);
+	return;
+    }
+    @callsuper();
+}
+
+/*
+ * UIApplicationNotify: the UI's application has the hard icon bar only
+ * for help, the floating keyboard (when it has the system's focus) and
+ * the express menu (when there is no application on the field); the
+ * rest goes to the top application of the default field.  (Port32: no
+ * password screen yet, which ate them while up.)
+ */
+@extern method UIApplicationClass, MSG_META_NOTIFY
+{
+    optr field = NullOptr, top;
+
+    (void) pself;
+    if (!GenCheckIfSpecGrown(oself))
+	return;
+    if (manufID != MANUFACTURER_ID_GEOWORKS ||
+	(notificationType != GWNT_HARD_ICON_BAR_FUNCTION &&
+	 notificationType != GWNT_STARTUP_INDEXED_APP)) {
+	@callsuper();
+	return;
+    }
+    if (notificationType == GWNT_HARD_ICON_BAR_FUNCTION) {
+	if (data == HIBF_DISPLAY_FLOATING_KEYBOARD) {
+	    optr focus = NullOptr;
+
+	    (void) UserCallSystem(MSG_META_GET_FOCUS_EXCL, NULL, 0, &focus,
+				  sizeof(focus));
+	    if (focus == oself) {
+		@callsuper();
+		return;
+	    }
+	} else if (data == HIBF_DISPLAY_HELP) {
+	    @callsuper();
+	    return;
+	}
+    }
+    (void) UserCallSystem(MSG_GEN_SYSTEM_GET_DEFAULT_FIELD, NULL, 0, &field,
+			  sizeof(field));
+    top = field ? @call field::MSG_GEN_FIELD_GET_TOP_GEN_APPLICATION()
+		: NullOptr;
+    if (top) {
+	@send top::MSG_META_NOTIFY(manufID, notificationType, data);
+	return;
+    }
+    /* no application: only the express menu, here */
+    if (notificationType == GWNT_HARD_ICON_BAR_FUNCTION &&
+	data == HIBF_TOGGLE_EXPRESS_MENU)
+	@callsuper();
+}
+
+/* (with a data block: as MetaClass before it is grown) */
+@extern method UIApplicationClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    (void) pself;
+    if (!GenCheckIfSpecGrown(oself)) {
+	if (data)
+	    MemDecRefCount(data);
+	return;
+    }
+    @callsuper();
 }

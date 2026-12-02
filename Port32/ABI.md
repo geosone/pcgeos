@@ -8622,9 +8622,15 @@ Tested: ctests `library.spell`, `library.spell.engine`,
   (`GeodeGetGeodeResourceHandle`, now in the C kernel).
 - Not yet: the token installed in the token database, the system's help
   dialog dismissed when the full screen goes, the floating keyboard
-  (focus and keyboard status), the hard icon bar and indexed
-  applications of MSG_META_NOTIFY, the quit on MSG_META_REMOVING_DISK
+  (focus and keyboard status), the password screen (which ate the hard
+  icon bar's functions while up), the quit on MSG_META_REMOVING_DISK
   (the geode's file is not kept open).
+- MSG_META_NOTIFY of an application: the hard icon bar's functions and
+  the indexed applications (`[hardIconBar] APPn`, started through IACP
+  with the token of the file; a file without one is reported as
+  GLE_FILE_NOT_FOUND, the asm passed the file error on). The UI's
+  application passes them on to the top application of the default
+  field. `HardIconBarFunction` is in `Internal/im.h`.
 
 Tested: ctest `library.ui.app` (steps 20 to 26).
 
