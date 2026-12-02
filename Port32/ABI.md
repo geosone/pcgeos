@@ -8745,7 +8745,7 @@ whose classes are in C so far (`AppTCMonikerResource`, `ControlStrings`,
 `GenEditControlUI`, `GenEditControlToolboxUI`, `GenPageControlUI`,
 `GenPageControlToolboxUI`, `GenDisplayControlUI`,
 `GenDisplayControlToolboxUI`, `GenViewControlUI`,
-`GenViewControlToolboxUI`); the tool icons come of
+`GenViewControlToolboxUI`, `GenToolControlNormalUI`); the tool icons come of
 the PCX files (`Art/`).
 
 - `GenEditControlClass` (`uiEdit.goc` beside `uiEdit.asm`): undo, cut,
@@ -8787,8 +8787,21 @@ the PCX files (`Art/`).
   file has a `specificUI;` line anywhere, as the asm output did (it is
   written after the whole file is parsed): `uiView.ui`'s F5 comes before
   `uiDispCtrl.ui`'s `specificUI;`.
-- Not yet: the tool controller and the express menu (`uiTool`,
-  `uiExpress`).
+- `GenToolControlClass` (`uiTool.goc` beside `uiTool.asm`): the tool
+  manager. The application's toolboxes (`GTCI_toolboxList`) and tool
+  groups (`GTCI_toolGroupList`) are read directly; their optrs are
+  relocated with the block (section 4), so there is no
+  `ObjDoRelocation`. The dialog shows and hides the selected group's
+  tools, moves the group to another toolbox and nudges it among the
+  visible groups there; while its list is visible all groups are
+  highlighted, the selected one as active. The layout is kept under
+  "toolLayout" (per toolbox the group numbers, high bit set if usable,
+  -1 after each), as in the asm. `gToolCC.goh`: the internal messages
+  take the parameters of the lists and triggers that send them;
+  `TempGenToolControlInstance` has `TGTCI_curToolGroup` and
+  `TGTCI_toolGroupVisible` as the asm; `GTC_DEFAULT_FEATURES` and
+  `GTC_DEFAULT_TOOLBOX_FEATURES` were missing in C.
+- Not yet: the express menu (`uiExpress`).
 
 Tested: ctest `library.ui.boot` (steps 398 to 401): the controller's
 dialog with a text object as output; its triggers enabled by the
@@ -8802,7 +8815,10 @@ group: the list filled and named, overlapping and back, a display
 selected by the list, the display's name on the primary and off again. Steps 408
 to 413: the view controller with the test's view controlled: 200%, zoom
 in to 300%, out to 200% and 175%, a maximum of 150%, its UI told a view's
-state (the selection, zoom in off at the maximum), back to 100%.
+state (the selection, zoom in off at the maximum), back to 100%. Steps 414
+to 418: the tool manager with UBCtl's tool group: selected, highlighted
+while its list shows, its tool hidden and shown, moved to a second
+toolbox, the layout saved and loaded, back, no highlight once closed.
 
 ## 14. Open
 

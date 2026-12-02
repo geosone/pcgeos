@@ -1,0 +1,853 @@
+/*
+ * uiTool.goc -- after uiTool.asm: GenToolControlClass, the tool manager.
+ * The application lists its toolboxes (GTCI_toolboxList, ToolboxInfo:
+ * the GenInteraction and its name) and the controllers' tool groups
+ * (GTCI_toolGroupList, ToolGroupInfo); the dialog shows the tool groups,
+ * which tools of the selected one show (the controller's toolbox
+ * features), in which toolbox it sits and where in it (nudged back and
+ * forth).  The layout is kept in the ini file ("toolLayout": per
+ * toolbox its groups' numbers, the high bit set if usable, -1 ending
+ * the toolbox).
+ *
+ * All controllers tell their status here
+ * (GAGCNLT_GEN_CONTROL_NOTIFY_STATUS_CHANGE): a change of the selected
+ * controller's tools, or a highlighted tool group pressed.  While the
+ * tool group list is visible all groups are highlighted, the selected
+ * one as active.
+ *
+ * The optrs of the two lists are relocated when the block is loaded
+ * (Port32/ABI.md section 4), so no ObjDoRelocation here.  The asm's
+ * highlight of TEMP_GEN_TOOL_CONTROL_HIGHLIGHTED_TOOL_GROUP on
+ * MSG_GEN_CONTROL_NOTIFY_(NOT_)INTERACTABLE was assembled out (if 0),
+ * as was the status of controllers attached and detached.
+ *
+ * The objects are those of uiTool.ui (uic -g, ../CMakeLists.txt).
+ */
+@include "uiInt.goh"
+@include <Objects/gToolCC.goh>
+@include <Objects/gToolGC.goh>
+@include <Objects/gAppC.goh>
+@include "uiManager.goh"
+#include <initfile.h>
+#include <string.h>
+
+@classdecl GenToolControlClass;
+
+#define MAX_TOOL_HOLDERS	100
+#define MAX_TOOLS_IN_HOLDER	16
+
+static const GCNListType gtcGCNList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_GEN_CONTROL_NOTIFY_STATUS_CHANGE }
+};
+
+static const NotificationType gtcNotifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_GEN_CONTROL_NOTIFY_STATUS_CHANGE }
+};
+
+/* (chunks and optrs of the UI's own resources: filled at run time) */
+static GenControlChildInfo gtcChildList[3];
+static GenControlFeaturesInfo gtcFeaturesList[1];
+
+/* FeatureItems: the item of the feature in bit n */
+static ChunkHandle featureItems[MAX_TOOLS_IN_HOLDER];
+
+static void InitTables(void)
+{
+    static Boolean done;
+    int i;
+
+    if (done)
+	return;
+    done = TRUE;
+    gtcChildList[0].GCCI_object = OptrToChunk(@ToolGroupList);
+    gtcChildList[1].GCCI_object = OptrToChunk(@ToolsDialog);
+    gtcChildList[2].GCCI_object = OptrToChunk(@MoveDialog);
+    for (i = 0; i < 3; i++) {
+	gtcChildList[i].GCCI_featureMask = GTCF_TOOL_DIALOG;
+	gtcChildList[i].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    }
+    gtcFeaturesList[0].GCFI_object = OptrToChunk(@ToolGroupList);
+    gtcFeaturesList[0].GCFI_name = @ToolDialogName;
+    gtcFeaturesList[0].GCFI_flags = 0;
+    featureItems[0] = OptrToChunk(@Feature0Item);
+    featureItems[1] = OptrToChunk(@Feature1Item);
+    featureItems[2] = OptrToChunk(@Feature2Item);
+    featureItems[3] = OptrToChunk(@Feature3Item);
+    featureItems[4] = OptrToChunk(@Feature4Item);
+    featureItems[5] = OptrToChunk(@Feature5Item);
+    featureItems[6] = OptrToChunk(@Feature6Item);
+    featureItems[7] = OptrToChunk(@Feature7Item);
+    featureItems[8] = OptrToChunk(@Feature8Item);
+    featureItems[9] = OptrToChunk(@Feature9Item);
+    featureItems[10] = OptrToChunk(@Feature10Item);
+    featureItems[11] = OptrToChunk(@Feature11Item);
+    featureItems[12] = OptrToChunk(@Feature12Item);
+    featureItems[13] = OptrToChunk(@Feature13Item);
+    featureItems[14] = OptrToChunk(@Feature14Item);
+    featureItems[15] = OptrToChunk(@Feature15Item);
+}
+
+@method GenToolControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_IS_ON_START_LOAD_OPTIONS_LIST |
+		       GCBF_CUSTOM_ENABLE_DISABLE;
+    info->GCBI_initFileKey = "uiTools";
+    info->GCBI_gcnList = gtcGCNList;
+    info->GCBI_gcnCount = ARRAY_LEN(gtcGCNList, GCNListType);
+    info->GCBI_notificationList = gtcNotifyList;
+    info->GCBI_notificationCount = ARRAY_LEN(gtcNotifyList,
+					     NotificationType);
+    info->GCBI_controllerName = @GTCName;
+    info->GCBI_dupBlock = OptrToHandle(@ToolGroupList);
+    info->GCBI_childList = gtcChildList;
+    info->GCBI_childCount = ARRAY_LEN(gtcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = gtcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(gtcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = GTC_DEFAULT_FEATURES;
+    info->GCBI_toolFeatures = GTC_DEFAULT_TOOLBOX_FEATURES;
+    info->GCBI_helpContext = "dbCustTool";
+}
+
+/* ---------------------------------------------------------------------
+ * The application's lists
+ * ------------------------------------------------------------------- */
+
+static TempGenToolControlInstance *Temp(optr oself)
+{
+    return ObjVarDerefData(oself, TEMP_GEN_TOOL_CONTROL_INSTANCE);
+}
+
+/* ToolGetNumberOfControllers: the tool groups (one per controller) */
+static word NumGroups(optr oself)
+{
+    ChunkHandle c = ((GenToolControlInstance *)
+		     ObjDerefGen(oself))->GTCI_toolGroupList;
+
+    if (!c)
+	return 0;
+    return LMemGetChunkSize(ConstructOptr(OptrToHandle(oself), c)) /
+	sizeof(ToolGroupInfo);
+}
+
+/* ToolGetNumberOfToolboxes (the asm required at least one) */
+static word NumToolboxes(optr oself)
+{
+    ChunkHandle c = ((GenToolControlInstance *)
+		     ObjDerefGen(oself))->GTCI_toolboxList;
+
+    if (!c)
+	return 0;
+    return LMemGetChunkSize(ConstructOptr(OptrToHandle(oself), c)) /
+	sizeof(ToolboxInfo);
+}
+
+/* ToolGetToolGroupByNumber (0: none) */
+static optr GroupByNumber(optr oself, word n)
+{
+    ChunkHandle c;
+
+    if (n >= NumGroups(oself))
+	return NullOptr;
+    c = ((GenToolControlInstance *) ObjDerefGen(oself))->GTCI_toolGroupList;
+    return ((ToolGroupInfo *) LMemDerefHandles(OptrToHandle(oself), c))[n].
+	TGI_object;
+}
+
+/* ToolGetToolboxByNumber (0: none) */
+static const ToolboxInfo *ToolboxInfoByNumber(optr oself, word n)
+{
+    ChunkHandle c;
+
+    if (n >= NumToolboxes(oself))
+	return NULL;
+    c = ((GenToolControlInstance *) ObjDerefGen(oself))->GTCI_toolboxList;
+    return &((ToolboxInfo *) LMemDerefHandles(OptrToHandle(oself), c))[n];
+}
+
+static optr ToolboxByNumber(optr oself, word n)
+{
+    const ToolboxInfo *t = ToolboxInfoByNumber(oself, n);
+
+    return t ? t->TI_object : NullOptr;
+}
+
+/* ToolGetControllerByNumber: the controller of tool group n */
+static optr ControllerByNumber(optr oself, word n)
+{
+    optr g = GroupByNumber(oself, n), c;
+
+    if (!g)
+	return NullOptr;
+    (void) ObjLockObjBlock(OptrToHandle(g));
+    c = ((GenToolGroupInstance *) ObjDerefGen(g))->GTGI_controller;
+    MemUnlock(OptrToHandle(g));
+    return c;
+}
+
+/* ToolGetToolGroupNumber (-1: none) */
+static word GroupNumber(optr oself, optr group)
+{
+    word i, n = NumGroups(oself);
+
+    for (i = 0; group && i < n; i++)
+	if (GroupByNumber(oself, i) == group)
+	    return i;
+    return (word) -1;
+}
+
+/* ToolGetToolboxNumber (-1: none) */
+static word ToolboxNumber(optr oself, optr box)
+{
+    word i, n = NumToolboxes(oself);
+
+    for (i = 0; box && i < n; i++)
+	if (ToolboxByNumber(oself, i) == box)
+	    return i;
+    return (word) -1;
+}
+
+/* ToolGetToolGroupForController */
+static optr GroupForController(optr oself, optr ctrl)
+{
+    word i, n = NumGroups(oself);
+
+    for (i = 0; ctrl && i < n; i++)
+	if (ControllerByNumber(oself, i) == ctrl)
+	    return GroupByNumber(oself, i);
+    return NullOptr;
+}
+
+/* ToolGetCurToolGroup */
+static optr CurGroup(optr oself)
+{
+    return GroupForController(oself, Temp(oself)->TGTCI_curController);
+}
+
+/* ToolCallChildObject: an object of the dialog (none before it is
+ * made) */
+static optr Child(optr oself, optr o)
+{
+    TempGenControlInstance *t = ObjVarFindData(oself,
+					       TEMP_GEN_CONTROL_INSTANCE);
+
+    if (!t || !t->TGCI_childBlock)
+	return NullOptr;
+    return ConstructOptr(t->TGCI_childBlock, OptrToChunk(o));
+}
+
+/* ---------------------------------------------------------------------
+ * Variable data, building, options
+ * ------------------------------------------------------------------- */
+
+@method GenToolControlClass, MSG_META_INITIALIZE_VAR_DATA
+{
+    void *d;
+
+    (void) pself;
+    if (dataType == TEMP_GEN_TOOL_CONTROL_INSTANCE) {
+	/* (the offset of the entry in the block, as the asm) */
+	d = ObjVarAddData(oself, TEMP_GEN_TOOL_CONTROL_INSTANCE,
+			  sizeof(TempGenToolControlInstance));
+	memset(d, 0, sizeof(TempGenToolControlInstance));
+	return (byte *) d - (byte *) MemDeref(OptrToHandle(oself));
+    }
+    return @callsuper();
+}
+
+/* GenToolControlIniPrepCommon: the category and "toolLayout" */
+static void Category(optr oself, char *cat)
+{
+    cat[0] = 0;
+    UserGetInitFileCategory(oself, cat);
+}
+
+/* GenReParentObject: a tool group not usable, out of its parent, into
+ * the toolbox at a position */
+static void ReParent(optr group, optr box, word position, Boolean dirty)
+{
+    optr parent = @call group::MSG_GEN_FIND_PARENT();
+
+    @call group::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    if (parent)
+	@call parent::MSG_GEN_REMOVE_CHILD(group,
+					   dirty ? CCF_MARK_DIRTY : 0);
+    @call box::MSG_GEN_ADD_CHILD(group, (dirty ? CCF_MARK_DIRTY : 0) |
+				 position);
+}
+
+/* GenToolControlLoadOptions: the tool groups into their toolboxes, in
+ * the order kept, usable where they were */
+@method GenToolControlClass, MSG_META_LOAD_OPTIONS
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    byte data[2 * MAX_TOOL_HOLDERS];
+    word size = 0, box, nBoxes, i = 0;
+
+    @callsuper();
+    Category(oself, cat);
+    if (!cat[0] ||
+	InitFileReadDataBuffer(cat, "toolLayout", data, sizeof(data), &size)
+	|| !size)
+	return;
+    nBoxes = NumToolboxes(oself);
+    for (box = 0; box < nBoxes; box++) {
+	optr b = ToolboxByNumber(oself, box);
+
+	while (i < size && data[i] != 0xff) {
+	    byte c = data[i++];
+	    optr g = GroupByNumber(oself, c & 0x7f);
+
+	    if (!g)
+		continue;
+	    ReParent(g, b, CCO_LAST, FALSE);
+	    if (c & 0x80)
+		@call g::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	}
+	i++;
+    }
+}
+
+/* GenToolControlSaveOptions: per toolbox its tool groups (the high bit:
+ * usable), -1 after each */
+@method GenToolControlClass, MSG_META_SAVE_OPTIONS
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    byte data[2 * MAX_TOOL_HOLDERS];
+    word n = 0, box, nBoxes;
+
+    @callsuper();
+    nBoxes = NumToolboxes(oself);
+    for (box = 0; box < nBoxes; box++) {
+	optr b = ToolboxByNumber(oself, box);
+	word i, count = b ? @call b::MSG_GEN_COUNT_CHILDREN() : 0;
+
+	for (i = 0; i < count && n < sizeof(data) - 1; i++) {
+	    optr g = @call b::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	    word num = GroupNumber(oself, g);
+
+	    if (num == (word) -1)
+		continue;
+	    data[n++] = (byte) num |
+		(@call g::MSG_GEN_GET_USABLE() ? 0x80 : 0);
+	}
+	if (n < sizeof(data))
+	    data[n++] = 0xff;
+    }
+    Category(oself, cat);
+    if (cat[0])
+	InitFileWriteData(cat, "toolLayout", data, n);
+}
+
+/* ToolPurgeGroupList: the tool group list as long as the groups, its
+ * visibility told here */
+static void PurgeGroupList(optr oself)
+{
+    optr l = Child(oself, @ToolGroupList);
+    optr dest = oself;
+
+    if (!l)
+	return;
+    @call l::MSG_GEN_DYNAMIC_LIST_INITIALIZE(NumGroups(oself));
+    @call l::MSG_META_ADD_VAR_DATA(ATTR_GEN_VISIBILITY_DESTINATION,
+				   sizeof(optr), &dest);
+}
+
+/* GroupListSetSingleSelection: the group list's selection, its status
+ * sent (the other lists follow) */
+static void GroupListSelect(optr oself, word n)
+{
+    optr l = Child(oself, @ToolGroupList);
+
+    if (!l)
+	return;
+    @call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(n, FALSE);
+    @call l::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+/* ToolEnsureCurController: the first group selected if none is */
+static void EnsureCurController(optr oself)
+{
+    if (!Temp(oself)->TGTCI_curController && NumGroups(oself))
+	GroupListSelect(oself, 0);
+}
+
+@method GenToolControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    optr l;
+
+    (void) pself;
+    @callsuper();
+    (void) ObjVarAddData(oself, HINT_ORIENT_CHILDREN_HORIZONTALLY, 0);
+    /* SetNumToolboxItems */
+    if ((l = Child(oself, @ToolPlacementList)) != NullOptr)
+	@call l::MSG_GEN_DYNAMIC_LIST_INITIALIZE(NumToolboxes(oself));
+    PurgeGroupList(oself);
+    EnsureCurController(oself);
+}
+
+/* ---------------------------------------------------------------------
+ * The highlights
+ * ------------------------------------------------------------------- */
+
+static void Highlight(optr group, ToolGroupHighlightType type)
+{
+    if (group)
+	@call group::MSG_GEN_TOOL_GROUP_SET_HIGHLIGHT(type);
+}
+
+/* ToolSetHighlightForAllToolGroups */
+static void HighlightAll(optr oself, ToolGroupHighlightType type)
+{
+    word i, n = NumGroups(oself);
+
+    for (i = 0; i < n; i++)
+	Highlight(GroupByNumber(oself, i), type);
+}
+
+/* SwitchActiveToolGroupHighlight: the new group stored; highlighted
+ * (the old one inactive) while the list is visible */
+static void SwitchHighlight(optr oself, word n)
+{
+    optr g = GroupByNumber(oself, n);
+    TempGenToolControlInstance *t = Temp(oself);
+    optr old = t->TGTCI_curToolGroup;
+
+    t->TGTCI_curToolGroup = g;
+    if (!t->TGTCI_toolGroupVisible)
+	return;
+    Highlight(old, TGHT_INACTIVE_HIGHLIGHT);
+    Highlight(g, TGHT_ACTIVE_HIGHLIGHT);
+}
+
+@method GenToolControlClass,
+	MSG_GEN_TOOL_CONTROL_INTERNAL_GROUP_LIST_VISIBILITY
+{
+    TempGenToolControlInstance *t = Temp(oself);
+
+    (void) pself;
+    (void) obj;
+    if (opening) {
+	optr cur = t->TGTCI_curToolGroup;
+
+	t->TGTCI_toolGroupVisible = 0xff;
+	HighlightAll(oself, TGHT_INACTIVE_HIGHLIGHT);
+	Highlight(cur, TGHT_ACTIVE_HIGHLIGHT);
+    } else {
+	t->TGTCI_toolGroupVisible = 0;
+	HighlightAll(oself, TGHT_NO_HIGHLIGHT);
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The dynamic lists' items
+ * ------------------------------------------------------------------- */
+
+/* SetTextFromOptr */
+static void SetItemText(optr list, word item, optr text)
+{
+    char *s;
+
+    if (!text)
+	return;
+    s = LMemDeref(text);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, s);
+    MemUnlock(OptrToHandle(text));
+}
+
+/* GenToolControlGroupListQuery: the controller's name */
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_GROUP_LIST_QUERY
+{
+    optr c = ControllerByNumber(oself, item);
+    GenControlBuildInfo info;
+
+    (void) pself;
+    if (!c)
+	return;
+    memset(&info, 0, sizeof(info));
+    @call c::MSG_GEN_CONTROL_GET_INFO(&info);
+    if (!info.GCBI_controllerName)
+	return;
+    (void) MemLock(OptrToHandle(info.GCBI_controllerName));
+    SetItemText(list, item, info.GCBI_controllerName);
+}
+
+/* GenToolControlGroupPlacementQuery: the toolbox's name */
+@method GenToolControlClass,
+	MSG_GEN_TOOL_CONTROL_INTERNAL_PLACEMENT_LIST_QUERY
+{
+    const ToolboxInfo *t = ToolboxInfoByNumber(oself, item);
+    optr name;
+
+    (void) pself;
+    if (!t)
+	return;
+    name = t->TI_name;
+    if (!name)
+	return;
+    (void) MemLock(OptrToHandle(name));
+    SetItemText(list, item, name);
+}
+
+/* ---------------------------------------------------------------------
+ * The tools of the selected group
+ * ------------------------------------------------------------------- */
+
+/* RedoFeatureListMonikers: the items named after the controller's tool
+ * features */
+static void RedoFeatureMonikers(optr oself)
+{
+    optr c = Temp(oself)->TGTCI_curController;
+    GenControlBuildInfo info;
+    TempGenControlInstance *t;
+    MemHandle block;
+    word i, n;
+
+    if (!c)
+	return;
+    memset(&info, 0, sizeof(info));
+    @call c::MSG_GEN_CONTROL_GET_INFO(&info);
+    n = info.GCBI_toolFeaturesCount;
+    t = ObjVarFindData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    if (!n || !t || !t->TGCI_childBlock)
+	return;
+    block = t->TGCI_childBlock;
+    if (n > MAX_TOOLS_IN_HOLDER)
+	n = MAX_TOOLS_IN_HOLDER;
+    for (i = 0; i < n; i++) {
+	optr item = ConstructOptr(block, featureItems[i]);
+	optr name = info.GCBI_toolFeaturesList[i].GCFI_name;
+	char *s;
+
+	if (!name)
+	    continue;
+	(void) MemLock(OptrToHandle(name));
+	s = LMemDeref(name);
+	(void) @call item::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(s,
+					VUM_DELAYED_VIA_UI_QUEUE);
+	MemUnlock(OptrToHandle(name));
+    }
+}
+
+/* SetFeatureListUsabilityStatus: the items of the allowed features
+ * usable, the others not */
+static void SetFeatureUsability(optr oself, word mask)
+{
+    TempGenControlInstance *t = ObjVarFindData(oself,
+					       TEMP_GEN_CONTROL_INSTANCE);
+    MemHandle block;
+    word i;
+
+    if (!t || !t->TGCI_childBlock)
+	return;
+    block = t->TGCI_childBlock;
+    for (i = 0; i < MAX_TOOLS_IN_HOLDER; i++, mask >>= 1) {
+	optr item = ConstructOptr(block, featureItems[i]);
+
+	if (mask & 1)
+	    @call item::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	else
+	    @call item::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}
+
+/* SetFeatureListActiveStatus: the shown tools selected (high bit
+ * first) */
+static void SetFeatureSelections(optr oself, word features)
+{
+    optr l = Child(oself, @ToolsList);
+    word sel[MAX_TOOLS_IN_HOLDER], n = 0, bit;
+
+    if (!l)
+	return;
+    for (bit = 0x8000; bit; bit >>= 1)
+	if (features & bit)
+	    sel[n++] = bit;
+    @call l::MSG_GEN_ITEM_GROUP_SET_MULTIPLE_SELECTIONS(sel, n);
+}
+
+/* RedoFeatureListStatus: the controller's tool features (none if its
+ * group is not usable), the required and the allowed ones; the list */
+static void RedoFeatureStatus(optr oself)
+{
+    optr c = Temp(oself)->TGTCI_curController, g;
+    GenControlGetFeaturesReturn r;
+    TempGenToolControlInstance *t;
+    word features;
+
+    if (!c) {
+	SetFeatureUsability(oself, 0);
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    @call c::MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES(&r);
+    features = r.GCSR_features;
+    g = CurGroup(oself);
+    if (!g || !@call g::MSG_GEN_GET_USABLE())
+	features = 0;
+    t = Temp(oself);
+    t->TGTCI_features = features;
+    t->TGTCI_required = r.GCSR_required;
+    t->TGTCI_allowed = r.GCSR_supported & ~r.GCSR_prohibited;
+    SetFeatureSelections(oself, features);
+    SetFeatureUsability(oself, Temp(oself)->TGTCI_allowed);
+}
+
+/* RedoPlacementListStatus: the toolbox the group sits in */
+static void RedoPlacementStatus(optr oself)
+{
+    optr g = CurGroup(oself), l = Child(oself, @ToolPlacementList), box;
+
+    if (!g || !l)
+	return;
+    box = @call g::MSG_GEN_FIND_PARENT();
+    @call l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	ToolboxNumber(oself, box), FALSE);
+}
+
+/* CheckIfVisibleChild: usable, with tools */
+static Boolean VisibleChild(optr o)
+{
+    return @call o::MSG_GEN_GET_USABLE() &&
+	@call o::MSG_GEN_COUNT_CHILDREN() != 0;
+}
+
+/* the toolbox selected in the placement list */
+static optr SelectedToolbox(optr oself)
+{
+    optr l = Child(oself, @ToolPlacementList);
+
+    if (!l)
+	return NullOptr;
+    return ToolboxByNumber(oself,
+			   @call l::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+}
+
+/* GetCurrentPosition: the group's position among the visible children
+ * of the selected toolbox (*pos), and their number (0: not there) */
+static word CurrentPosition(optr oself, word *pos)
+{
+    optr g = CurGroup(oself), box;
+    word i, n, visible = 0, at = (word) -1;
+
+    *pos = 0;
+    if (!g || !(box = SelectedToolbox(oself)))
+	return 0;
+    n = @call box::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	optr c = @call box::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+
+	if (c == g)
+	    at = visible;
+	if (VisibleChild(c))
+	    visible++;
+    }
+    if (at == (word) -1)
+	return 0;
+    *pos = at;
+    return visible;
+}
+
+/* ConvertVisibleChildNumberToActualChildNumber: the position among all
+ * children of the visible child v */
+static word ActualPosition(optr oself, word v)
+{
+    optr box = SelectedToolbox(oself);
+    word i, n;
+
+    if (!box)
+	return CCO_LAST;
+    n = @call box::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++)
+	if (VisibleChild(@call box::MSG_GEN_FIND_CHILD_AT_POSITION(i)) &&
+	    v-- == 0)
+	    return i;
+    return CCO_LAST;
+}
+
+/* RedoPositionStatus: nudge back unless first, forward unless last */
+static void RedoPositionStatus(optr oself)
+{
+    optr back = Child(oself, @ToolNudgeBackward);
+    optr fwd = Child(oself, @ToolNudgeForward);
+    word pos, n;
+
+    if (!back || !fwd)
+	return;
+    n = CurrentPosition(oself, &pos);
+    if (n && pos)
+	@call back::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call back::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    if (n && pos + 1 != n)
+	@call fwd::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call fwd::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* GenToolControlInternalGroupList: a group selected (highlighted, its
+ * controller current, the items named) or none; the lists set */
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_GROUP_LIST
+{
+    (void) pself;
+    (void) stateFlags;
+    if (!numSelections)
+	Temp(oself)->TGTCI_curController = NullOptr;
+    else {
+	optr c;
+
+	SwitchHighlight(oself, selection);
+	c = ControllerByNumber(oself, selection);
+	if (c) {
+	    Temp(oself)->TGTCI_curController = c;
+	    RedoFeatureMonikers(oself);
+	}
+    }
+    RedoFeatureStatus(oself);
+    RedoPlacementStatus(oself);
+    RedoPositionStatus(oself);
+}
+
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_RESET_TOOLS
+{
+    (void) pself;
+    RedoFeatureStatus(oself);
+}
+
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_RESET_PLACEMENT
+{
+    (void) pself;
+    RedoPlacementStatus(oself);
+}
+
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_RESET_POSITION
+{
+    (void) pself;
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    RedoPositionStatus(oself);
+}
+
+/* the application told its options changed */
+static void OptionsChanged(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (app)
+	@call app::MSG_GEN_APPLICATION_OPTIONS_CHANGED();
+}
+
+/* GenToolControlInternalToolsList: the selected tools shown (the group
+ * usable if any), the others hidden */
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_TOOLS_LIST
+{
+    optr l = Child(oself, @ToolsList), g, c;
+    word sel[MAX_TOOLS_IN_HOLDER], n, i, mask = 0;
+
+    (void) pself;
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    if (!l)
+	return;
+    n = @call l::MSG_GEN_ITEM_GROUP_GET_MULTIPLE_SELECTIONS(sel,
+						MAX_TOOLS_IN_HOLDER);
+    for (i = 0; i < n && i < MAX_TOOLS_IN_HOLDER; i++)
+	mask |= sel[i];
+    if ((g = CurGroup(oself)) != NullOptr) {
+	if (mask)
+	    @call g::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	else
+	    @call g::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    if ((c = Temp(oself)->TGTCI_curController) != NullOptr) {
+	@call c::MSG_GEN_CONTROL_ADD_TOOLBOX_FEATURE(mask);
+	@call c::MSG_GEN_CONTROL_REMOVE_TOOLBOX_FEATURE((word) ~mask);
+    }
+    OptionsChanged();
+}
+
+/* ReLocateToolGroup: the group into the selected toolbox at a position,
+ * usable */
+static void ReLocate(optr oself, word position)
+{
+    optr box = SelectedToolbox(oself), g = CurGroup(oself);
+
+    if (box && g) {
+	ReParent(g, box, position, TRUE);
+	@call g::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    RedoPositionStatus(oself);
+}
+
+/* GenToolControlInternalLocateCommon: to the end of the toolbox */
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_PLACEMENT_LIST
+{
+    (void) pself;
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    ReLocate(oself, CCO_LAST);
+    OptionsChanged();
+}
+
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_NUDGE_BACK
+{
+    word pos, n = CurrentPosition(oself, &pos);
+
+    (void) pself;
+    if (!n || !pos)
+	return;
+    ReLocate(oself, ActualPosition(oself, pos - 1));
+}
+
+@method GenToolControlClass, MSG_GEN_TOOL_CONTROL_INTERNAL_NUDGE_FORWARD
+{
+    word pos, n = CurrentPosition(oself, &pos);
+
+    (void) pself;
+    if (!n || pos + 1 >= n)
+	return;
+    ReLocate(oself, ActualPosition(oself, pos + 1));
+}
+
+/* ---------------------------------------------------------------------
+ * The controllers' status
+ * ------------------------------------------------------------------- */
+
+/*
+ * GenToolControlUpdateUI: the selected controller's tools changed (the
+ * list set again), or a highlighted tool group pressed (selected in the
+ * group list)
+ */
+@method GenToolControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    NotifyGenControlStatusChange n;
+
+    (void) pself;
+    (void) toolboxFeatures;
+    (void) childBlock;
+    (void) toolBlock;
+    if (!(features & GTCF_TOOL_DIALOG) || !data ||
+	manufID != MANUFACTURER_ID_GEOWORKS ||
+	changeID != GWNT_GEN_CONTROL_NOTIFY_STATUS_CHANGE)
+	return;
+    n = *(NotifyGenControlStatusChange *) MemLock(data);
+    MemUnlock(data);
+    if (n.NGCS_statusChange & GCSF_TOOLBOX_FEATURES_CHANGED) {
+	if (n.NGCS_controller == Temp(oself)->TGTCI_curController)
+	    RedoFeatureStatus(oself);
+    } else if (n.NGCS_statusChange & GCSF_HIGHLIGHTED_TOOLGROUP_SELECTED) {
+	word g = GroupNumber(oself,
+			     GroupForController(oself, n.NGCS_controller));
+	optr l;
+
+	GroupListSelect(oself, g);
+	if ((l = Child(oself, @ToolGroupList)) != NullOptr)
+	    @call l::MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(g);
+    }
+}

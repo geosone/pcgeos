@@ -252,6 +252,7 @@ export GenEditControlClass
 export GenPageControlClass
 export GenDisplayControlClass
 export GenViewControlClass
+export GenToolControlClass
 export GenToolGroupClass
 export GenDocumentClass
 export GenDocumentControlClass
@@ -297,3 +298,4 @@ resource GenDisplayControlUI object read-only shared
 resource GenDisplayControlToolboxUI object read-only shared
 resource GenViewControlUI object read-only shared
 resource GenViewControlToolboxUI object read-only shared
+resource GenToolControlNormalUI object read-only shared

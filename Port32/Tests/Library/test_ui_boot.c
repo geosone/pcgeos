@@ -141,6 +141,7 @@ typedef struct {
     word		UBS_gdc;
     word		UBS_gvc;
     dword		UBS_scale[5];
+    word		UBS_gtc;
 } UBState;
 
 static int fails;
@@ -918,6 +919,13 @@ int main(int argc, char **argv)
 	CHECK(st->UBS_scale[0] == 0x20000 && st->UBS_scale[1] == 0x30000 &&
 	      st->UBS_scale[2] == 0x1c000 && st->UBS_scale[3] == 0x18000 &&
 	      st->UBS_scale[4] == 0x10000);
+	/* the tool manager of the UI */
+	for (i = 414; i <= 418; i++) {
+	    step(i);
+	    Shot(i);
+	}
+	printf("tool manager: %u\n", st->UBS_gtc);
+	CHECK(st->UBS_gtc == 1023);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
