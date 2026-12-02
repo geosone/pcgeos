@@ -365,8 +365,10 @@ static Boolean InitPrinterDriver(SpoolJobInfo *j)
     return FALSE;
 }
 
-/* ExitPrinterDriver: the end of the job; the printer-specific data the
- * driver may have changed goes back to the queue */
+/* ExitPrinterDriver: the end of the job (its final output failing
+ * after the last page: an error box, unless an error or a cancel is
+ * there already); the printer-specific data the driver may have
+ * changed goes back to the queue */
 static void ExitPrinterDriver(SpoolJobInfo *j)
 {
     DriverRegs r;
@@ -376,7 +378,10 @@ static void ExitPrinterDriver(SpoolJobInfo *j)
     word n;
 
     memset(&r, 0, sizeof(r));
-    CallPrinter(j, DR_PRINT_END_JOB, &r);
+    if (CallPrinter(j, DR_PRINT_END_JOB, &r) && !CheckForErrors(j, NULL)) {
+	StoppedByError(j);
+	(void) SpoolErrorBox(SERROR_CANNOT_CONVERT_PAGE, j->SJI_qHan);
+    }
 
     LockQueue();
     job = JOB(QUEUE(j->SJI_qHan)->QI_curJob);

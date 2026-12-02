@@ -5,7 +5,8 @@
  *
  * The top directory, and a second HostFS drive D with directories that
  * [paths] adds to DOCUMENT (two of them), to the top (so D:\NET\SYSTEM
- * belongs to SYSTEM) and an entry on an unknown drive.  Checked: files
+ * belongs to SYSTEM), an entry on an unknown drive and a relative one
+ * (below the top: PRIVDATA in SHARED\PRIV).  Checked: files
  * found at the first place that has them (the local one first), a
  * current path that exists only at a later place, FileEnum over all
  * places with names hidden by earlier ones, new files in the first place
@@ -186,6 +187,9 @@ int main(int argc, char **argv)
     Put("DDRIVE/NET/DOCUMENT/net.txt", "net");
     Dir("DDRIVE/NET/SYSTEM");
     Put("DDRIVE/NET/SYSTEM/sys.txt", "sys");
+    Dir("SHARED");
+    Dir("SHARED/PRIV");
+    Put("SHARED/PRIV/p.txt", "priv");
     Put("geos.ini",
 	"[paths]\r\n"
 	"document = {\r\n"
@@ -193,6 +197,7 @@ int main(int argc, char **argv)
 	"   D:\\MOREDOCS\r\n"
 	"}\r\n"
 	"top = D:\\NET\r\n"
+	"privdata = SHARED\\PRIV \\ROOTED\r\n"
 	"systemfs = Q:\\NOWHERE\r\n");
 
     FileSetTopHostPath(top);
@@ -216,6 +221,12 @@ int main(int argc, char **argv)
 	  ThreadGetError() == 0);
     CHECK(!strcmp(Get("\\SYSTEM\\sys.txt"), "sys"));
     CHECK(!strcmp(Get("D:\\DOCS\\remote.txt"), "remote"));
+
+    /* a relative [paths] element is below the top (one at a root with
+     * no drive is not used) */
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    CHECK(!strcmp(Get("p.txt"), "priv"));
+    FileSetStandardPath(SP_DOCUMENT);
 
     /* all places, both.txt once */
     CHECK(Names(names) == 6 &&

@@ -274,7 +274,9 @@ void FileInitStdPaths(void)
 /*
  * The prefix of place n of the standard path sp (FindNextPathEntry,
  * BuildPathEntry): place 0 is the directory below the top, then come
- * the directories of sp and of the standard paths above it.  Returns
+ * the directories of sp and of the standard paths above it (a relative
+ * one, no drive and not at a root, below the top: upstream's loader
+ * expands it against the top-level path, #1280).  Returns
  * the disk; NULL with *end set if there is no place n, NULL alone if
  * place n cannot be used (an unknown drive).
  */
@@ -297,8 +299,18 @@ static FSDDisk *Place(StandardPath sp, word n, Comps *c, Boolean *end)
 	    if (--n)
 		continue;
 	    q = e;
-	    if (!DriveSpec(&q, &base, &spec) || !spec ||
-		!AddPath(c, q) || !AddStdPathBelow(c, sp, p))
+	    if (!DriveSpec(&q, &base, &spec))
+		return NULL;
+	    if (!spec) {
+		/* ExpandRelativeTopLevelPathElements: an element with no
+		 * drive that does not start at a root is below the top */
+		if (*q == '\\' || *q == '/')
+		    return NULL;
+		if (!AddPath(c, q) || !AddStdPathBelow(c, sp, p))
+		    return NULL;
+		return FSDDiskOf(SP_TOP);
+	    }
+	    if (!AddPath(c, q) || !AddStdPathBelow(c, sp, p))
 		return NULL;
 	    return FSDDiskOf(base);
 	}
