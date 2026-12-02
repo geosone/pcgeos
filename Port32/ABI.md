@@ -8727,6 +8727,30 @@ grown), monikers and entries loaded into blocks, chunks and buffers,
 listed with the filters, replaced and removed, the file read back in the
 DOS16 layout.
 
+## 13aq. The UI's controllers (`Library/User/UI`)
+
+The objects of the controllers' `.ui` files are made by uic -g of
+`UI/uiManager.ui` (`Library/User/CMakeLists.txt`), only the resources
+whose classes are in C so far (`AppTCMonikerResource`, `ControlStrings`,
+`GenEditControlUI`, `GenEditControlToolboxUI`); the tool icons come of
+the PCX files (`Art/`).
+
+- `GenEditControlClass` (`uiEdit.goc` beside `uiEdit.asm`): undo, cut,
+  copy, paste, delete, select all, clip art and character map (both
+  through IACP); enabled by the select and undo state notifications; the
+  undo trigger's moniker built of `UndoTriggerMonikerPrefix`, the undo
+  chain's title and the suffix; the alternate shortcuts of `[uiFeatures]
+  altEditKeys`. `MSG_GEC_LAUNCH_CLIP_ART` and `_CHAR_MAP` are now in
+  `gEditCC.goh` (they were in the asm's class only).
+- Not yet: the view, tool, page and display controllers and the express
+  menu (`uiView`, `uiTool`, `uiPage`, `uiDispCtrl`, `uiExpress`).
+
+Tested: ctest `library.ui.boot` (steps 398 to 401): the controller's
+dialog with a text object as output; its triggers enabled by the
+selection; copied through the trigger and pasted through the
+controller; the undo moniker of an undo state, and of one that cannot
+be undone.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

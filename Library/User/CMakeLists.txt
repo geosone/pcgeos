@@ -17,4 +17,17 @@ add_subdirectory(UI)
 add_subdirectory(IACP)
 add_subdirectory(Token)
 geos_get_sources(_ui_goc ui_goc)
-geos_geode(ui GP ui32.gp GOC ${_ui_goc} INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+# The objects of the controllers' .ui files (uic -g) of UI/uiManager.ui:
+# of its resources those whose classes are in C so far.  The binary
+# directory first: "Art/mkr*.ui" are then the pictures cvtpcx made of
+# the PCX files (Art/CMakeLists.txt), not the ones checked in.
+geos_uic(uiManager ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
+         PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManagerUI.goh
+         RESOURCES AppTCMonikerResource ControlStrings GenEditControlUI
+                   GenEditControlToolboxUI
+         INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
+         DEPENDS user_art)
+geos_geode(ui GP ui32.gp GOC ${_ui_goc} ${uiManager_UI_GOC}
+           GOC_DEPENDS ${uiManager_UI_GOH}
+           INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/UI ${uiManager_UI_DIR})

@@ -135,6 +135,7 @@ typedef struct {
      * minimized primary's icon caption, 16 the window list entry's
      * (step 312); 32 sized as desired, as large again */
     word		UBS_fsc;
+    word		UBS_gec;
 } UBState;
 
 static int fails;
@@ -850,6 +851,13 @@ int main(int argc, char **argv)
 	       st->UBS_fsc, (short) st->UBS_kmr[10], (short) st->UBS_kmr[11],
 	       (short) st->UBS_kmr[8], (short) st->UBS_kmr[9]);
 	CHECK(st->UBS_fsc == 63);
+	/* the edit controller of the UI */
+	step(398);
+	step(399);
+	step(400);
+	step(401);
+	printf("edit controller: %u\n", st->UBS_gec);
+	CHECK(st->UBS_gec == 127);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

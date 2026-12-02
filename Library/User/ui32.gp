@@ -248,6 +248,7 @@ export GenControlClass
 export GenControlSendToOutput
 export GenControlOutputAction
 export GenControlOutputActionEvent
+export GenEditControlClass
 export GenToolGroupClass
 export GenDocumentClass
 export GenDocumentControlClass
@@ -283,3 +284,7 @@ export VisConvertCoordsToRatio
 resource ApplicationUI object
 resource SystemFieldUI object
 resource Strings lmem read-only shared
+resource ControlStrings lmem read-only shared
+resource AppTCMonikerResource lmem shared read-only
+resource GenEditControlUI object read-only shared
+resource GenEditControlToolboxUI object read-only shared

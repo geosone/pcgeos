@@ -1,3 +1,5 @@
-# The user interface library, UI/: the UI process.
+# The user interface library, UI/: the UI process and the controllers
+# (the objects of their .ui files: ../CMakeLists.txt, uic -g).
 geos_sources(ui_goc
-  uiMain.goc)
+  uiMain.goc
+  uiEdit.goc)
