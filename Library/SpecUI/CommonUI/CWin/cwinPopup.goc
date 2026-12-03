@@ -10,11 +10,14 @@
  * As the modal window it lets the mouse into its own windows and into
  * menus not pinned (which come from it).
  *
- * Port32 (Port32/ABI.md section 13y), not yet:
- *   - the application cache (a UserDoDialog of an application on the
- *     transparent detach list ends at once in the asm);
- *   - discarding the block of HINT_INTERACTION_DISCARD_WHEN_CLOSED (the
- *     kernel does not load a discarded resource again yet).
+ * A popup of HINT_INTERACTION_DISCARD_WHEN_CLOSED has its block
+ * discarded once it is off the screen and the input queue is through
+ * (MSG_OL_POPUP_DISCARD_BLOCK); the kernel loads it again from the
+ * geode when it is next locked.
+ *
+ * Port32 (Port32/ABI.md section 13y), not yet: the application cache (a
+ * UserDoDialog of an application on the transparent detach list ends at
+ * once in the asm).
  */
 @include "cGeode.goh"
 @include "cwinConstant.goh"
@@ -382,17 +385,64 @@ static optr FindButtonMenu(optr o)
 }
 
 /*
- * OLPopupDismiss: not realizable any more (Port32: a discardable popup
- * is not discarded yet, only out of use)
+ * OLPopupDismiss: not realizable any more; a discardable popup out of
+ * use, its block discarded once the input queue is through
  */
 void OLPopupDismiss(optr o)
 {
     GenInteractionDiscardInfo *d;
+    EventHandle ev;
 
     @call o::MSG_SPEC_SET_ATTRS(0, SA_REALIZABLE, VUM_NOW);
-    if (ObjVarFindData(o, HINT_INTERACTION_DISCARD_WHEN_CLOSED) &&
-	(d = ObjVarFindData(o, TEMP_INTERACTION_DISCARD_INFO)) != NULL)
-	d->GIDI_inUse = 0;
+    if (!ObjVarFindData(o, HINT_INTERACTION_DISCARD_WHEN_CLOSED))
+	return;
+    /* (added by OLPopupInitiate) */
+    d = ObjVarFindData(o, TEMP_INTERACTION_DISCARD_INFO);
+    EC_ERROR_IF(!d, -1);
+    if (!d)
+	return;
+    d->GIDI_inUse = 0;
+    d->GIDI_discardCount++;
+    ev = @record o::MSG_OL_POPUP_DISCARD_BLOCK();
+    @call o::MSG_META_OBJ_FLUSH_INPUT_QUEUE(ev, OFIQNS_SYSTEM_INPUT_OBJ,
+					    OptrToHandle(o));
+}
+
+/*
+ * OLPopupDiscardBlock: the last discard queued, the popup off the
+ * screen, no button for it, the block not in use and nothing of it on
+ * the active list: the process discards the block (before anything else
+ * it has queued); its objects go off the window list
+ */
+@method OLPopupWinClass, MSG_OL_POPUP_DISCARD_BLOCK
+{
+    GenInteractionDiscardInfo *d;
+    MemHandle mh = OptrToHandle(oself);
+    optr app = GeodeGetAppObject(0);
+    optr thread;
+
+    d = ObjVarFindData(oself, TEMP_INTERACTION_DISCARD_INFO);
+    EC_ERROR_IF(!d, -1);
+    if (!d)
+	return;
+    EC_ERROR_IF(!d->GIDI_discardCount, -1);
+    if (--d->GIDI_discardCount || d->GIDI_inUse)
+	return;
+    if (PWin(oself)->OLPWI_button)
+	return;
+    if (((ObjLMemBlockHeader *) MemDeref(mh))->OLMBH_inUseCount)
+	return;
+    if (app && @call app::MSG_META_GCN_LIST_FIND_ITEM(ConstructOptr(mh, 0),
+					MGCNLT_ACTIVE_LIST,
+					MANUFACTURER_ID_GEOWORKS))
+	return;
+    thread = ConstructOptr(ThreadGetInfo(0, TGIT_THREAD_HANDLE), 0);
+    @send, forceQueue, insertAtFront thread::MSG_PROCESS_OBJ_BLOCK_DISCARD(mh);
+    /* CleanUpObjBlockForNukage */
+    if (app)
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(ConstructOptr(mh, 0),
+						   GAGCNLT_WINDOWS,
+						   MANUFACTURER_ID_GEOWORKS);
 }
 
 /*

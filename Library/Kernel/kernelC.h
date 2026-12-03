@@ -137,7 +137,11 @@
     X(SYS_GET_INFO_BAD_PARAMETER) \
     X(NOT_VALID_MEMBER_OF_ENUMERATED_TYPE)	/* SysSubsystemType (EC) */ \
     X(ILLEGAL_RESOURCE)	/* GeodeGetGeodeResourceHandle (EC) */ \
-    X(ILLEGAL_RESERVATION)	/* GeodeRequestSpace, GeodeReturnSpace */
+    X(ILLEGAL_RESERVATION)	/* GeodeRequestSpace, GeodeReturnSpace */ \
+    X(CANNOT_DISCARD_DUPLICATED_BLOCK) /* MSG_PROCESS_OBJ_BLOCK_DISCARD */ \
+    X(CANNOT_DISCARD_NON_OBJ_BLOCK) \
+    X(CANNOT_DISCARD_BLOCK_THAT_IS_IN_USE) \
+    X(CANNOT_DISCARD_ALLOCATED_OBJ_BLOCK)
 
 #define KFE_ENUM(name) name,
 typedef enum {
@@ -464,6 +468,7 @@ KEvent *EventOf(EventHandle ev);
 #define KMSG_PROCESS_EXIT			8198
 #define KMSG_PROCESS_FINAL_BLOCK_FREE		8204
 #define KMSG_PROCESS_CREATE_EVENT_THREAD_WITH_OWNER 8206
+#define KMSG_PROCESS_OBJ_BLOCK_DISCARD		8207
 #define KMSG_PROCESS_INSTANTIATE_FOR_THREAD	8208
 
 /* Win/winNotification.c: the pointer moved to x, y on the root window
@@ -1053,6 +1058,8 @@ dword LZGUncompressBounded(byte *dst, dword cap, const byte *src,
 			   dword *used);
 MemHandle LMemFromDOS16(const byte *img, word size, Handle owner,
 			word gapAt, word gapLen);
+Boolean LMemReloadResourceBlock(MemHandle mh, const GocResource *r);
+Boolean GeodeReloadResource(MemHandle mh);
 MemHandle LMemCreateResourceBlock(const GocResource *r, GeodeHandle owner,
 				  HeapFlags hf, HeapAllocFlags haf);
 

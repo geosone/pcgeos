@@ -11,8 +11,11 @@
  * of a class on a new queue with MSG_META_ATTACH on it, as
  * ProcessCreateEventThread(WithOwner) in objectProcess.asm.
  *
- * Not yet: MSG_PROCESS_CALL_ROUTINE, the copy-chunk messages, discarding
- * and VM blocks.
+ * MSG_PROCESS_OBJ_BLOCK_DISCARD discards an object resource; its next
+ * lock loads it again from the geode (GeodeReloadResource).
+ *
+ * Not yet: MSG_PROCESS_CALL_ROUTINE, the copy-chunk messages and VM
+ * blocks.
  */
 #include "kernelC.h"
 
@@ -41,6 +44,27 @@ static void ProcessFinalBlockFree(void *pself, optr oself, Message m,
 {
     (void) pself; (void) oself; (void) m; (void) reply;
     MemFree(*(MemHandle *) params);
+}
+
+/* MSG_PROCESS_OBJ_BLOCK_DISCARD: an object resource of this geode that
+ * no one uses (ProcessBlockDiscard) */
+static void ProcessBlockDiscard(void *pself, optr oself, Message m,
+				void *params, void *reply)
+{
+    MemHandle mh = *(MemHandle *) params;
+    ObjLMemBlockHeader *h;
+
+    (void) pself; (void) oself; (void) m; (void) reply;
+    h = MemLock(mh);
+    EC_CHECK(!(h->OLMBH_header.LMBH_flags & LMF_DUPLICATED),
+	     CANNOT_DISCARD_DUPLICATED_BLOCK);
+    EC_CHECK(h->OLMBH_header.LMBH_lmemType == LMEM_TYPE_OBJ_BLOCK,
+	     CANNOT_DISCARD_NON_OBJ_BLOCK);
+    EC_CHECK(h->OLMBH_inUseCount == 0, CANNOT_DISCARD_BLOCK_THAT_IS_IN_USE);
+    EC_CHECK(GeodeHandleToResource(MemOwner(mh), mh) >= 2,
+	     CANNOT_DISCARD_ALLOCATED_OBJ_BLOCK);
+    MemUnlock(mh);
+    MemDiscard(mh);
 }
 
 /* MSG_META_DETACH to a process: the thread exits once its queue is
@@ -116,6 +140,7 @@ static const Message processMessages[] = {
     KMSG_PROCESS_INSTANTIATE,
     KMSG_PROCESS_FINAL_BLOCK_FREE,
     KMSG_PROCESS_INSTANTIATE_FOR_THREAD,
+    KMSG_PROCESS_OBJ_BLOCK_DISCARD,
     KMSG_META_DETACH,
     KMSG_PROCESS_EXIT
 };
@@ -127,6 +152,7 @@ static GocMethodThunk *const processMethods[] = {
     ProcessInstantiate,
     ProcessFinalBlockFree,
     ProcessInstantiateForThread,
+    ProcessBlockDiscard,
     ProcessDetach,
     ProcessExit
 };

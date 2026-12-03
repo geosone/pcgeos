@@ -564,7 +564,8 @@ geode's words in a block the geode owned.
 Not yet:
 
 - `noload` libraries;
-- resources loaded on demand (`RESF_DISCARDED`);
+- resources loaded on demand (`RESF_DISCARDED`; a resource discarded
+  later is built again on its next lock, section 8);
 - the UI thread, `LCT_NEW_CLIENT_THREAD`;
 - freeing a geode's semaphores and timers;
 - `GeodeResolveOptrAt`.
@@ -1540,8 +1541,12 @@ The C kernel starts with the handle table and the memory block API of
 - **Blocks** are one GHAL block each (`ghal_mem_alloc`, as
   `GPMI_CALL_ALLOCATE_BLOCK` in the PM kernel). A block does not move,
   except through `MemReAlloc`. There is no compaction and no swapping;
-  discarding frees the data and keeps the handle, and `MemLock` on a
-  discarded block returns `NULL`.
+  discarding frees the data and keeps the handle. `MemLock` on a
+  discarded resource of a geode builds it again from the geode's module
+  data and relocates it, as the asm loads it from the geode file
+  (`GeodeReloadResource`); on any other discarded block it returns
+  `NULL`. `MSG_PROCESS_OBJ_BLOCK_DISCARD` discards an object resource
+  (the asm's `ProcessBlockDiscard`, with its EC checks).
 - **Sizes stay words** (64K per block): LMem chunk handles are 16-bit
   offsets, and big data lives in HugeArrays and VM files.
 - **`MemGetInfo` returns a `dword`** under `GEOS_PORT32`, so the owner
@@ -6717,6 +6722,13 @@ are left out), the constants, the variables and the routines.
     updates the menu's separators when it changes usable; a button
     asks its generic object (the popup's, for its button) whether it is
     usable in `MSG_SPEC_MENU_SEP_QUERY`.
+    A popup of `HINT_INTERACTION_DISCARD_WHEN_CLOSED` (its own block,
+    a link up only) has the block discarded when it is dismissed, once
+    the input queue is through and nothing of it is on the active list
+    (`MSG_OL_POPUP_DISCARD_BLOCK`, then `MSG_PROCESS_OBJ_BLOCK_DISCARD`
+    to the thread at the front of its queue, the block's objects off
+    the window list); its next initiate locks the resource as the
+    geode holds it (section 8).
     Like the asm, an interaction no generic parent answers the build
     info for becomes a dialog window; a GIV_CONTROL_GROUP in a menu too.
     A reply bar's standard trigger is known by

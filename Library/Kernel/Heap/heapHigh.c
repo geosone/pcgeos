@@ -205,8 +205,11 @@ void *MemLock(MemHandle mh)
     HandleEntry *he = MemEntryOf(mh);
 
     KernelPreemptPoint();
-    if (!he->HE_addr)
-	return NULL;			/* discarded */
+    /* discarded: a resource of a geode is loaded again (the asm's
+     * FullLockReload) */
+    if (!he->HE_addr &&
+	(!(he->HE_flags & HF_DISCARDED) || !GeodeReloadResource(mh)))
+	return NULL;
     if (!(he->HE_flags & HF_FIXED)) {
 	if (he->HE_lockCount == 255)
 	    KernelFatal(TOO_MANY_LOCKS);

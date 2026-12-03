@@ -117,3 +117,26 @@ MemHandle GeodeDuplicateResource(MemHandle mh)
     GeodeDupFlags(resf, &hf, &haf);
     return LMemCreateResourceBlock(r, MemOwner(mh), hf, haf);
 }
+
+/* the discarded resource `mh' loaded again from its geode, relocated
+ * (the LoadResourceData of a discarded block's lock in the asm: an
+ * object block discarded by MSG_PROCESS_OBJ_BLOCK_DISCARD is the
+ * resource as the geode holds it then); FALSE if it is not a resource
+ * of its owner, or there is no memory */
+Boolean GeodeReloadResource(MemHandle mh)
+{
+    GeodeHandle owner = MemOwner(mh);
+    sdword res = GeodeHandleToResource(owner, mh);
+    const GocResource *r;
+    word resf;
+
+    if (res < 2)
+	return FALSE;
+    r = GeodeResourceImage(owner, (word) res, &resf);
+    if (!r || !LMemReloadResourceBlock(mh, r))
+	return FALSE;
+    ObjRelocateResourceChunks(mh, r);
+    if (resf & RESF_OBJECT)
+	ObjRelocateObjBlock(mh, VMRT_RELOCATE_FROM_RESOURCE);
+    return TRUE;
+}

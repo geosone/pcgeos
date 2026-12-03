@@ -555,22 +555,21 @@ void LMemValidate(MemHandle mh)
 	KernelFatal(CORRUPTED_LMEM_BLOCK);
 }
 
-MemHandle LMemCreateResourceBlock(const GocResource *r, GeodeHandle owner,
-				  HeapFlags hf, HeapAllocFlags haf)
+/* the size of a block with resource `r' in it, and where its heap
+ * starts */
+static word ResourceBlockSize(const GocResource *r, dword *start)
 {
     const LMemBlockHeader *src = r->GR_header;
     LMemBlockHeader tmp;
-    dword start, size, pos, i;
-    MemHandle mh;
-    byte *b;
+    dword size, i;
 
     if (r->GR_headerSize < sizeof(LMemBlockHeader) ||
 	src->LMBH_offset < r->GR_headerSize ||
 	src->LMBH_nHandles < r->GR_chunks)
 	KernelFatal(CORRUPTED_LMEM_BLOCK);
     tmp = *src;
-    start = HeapStart((const byte *) &tmp);
-    size = start;
+    *start = HeapStart((const byte *) &tmp);
+    size = *start;
     for (i = 0; i < r->GR_chunks; i++) {
 	dword n = r->GR_chunk[i].GC_size + r->GR_chunk[i].GC_size2;
 	if (n)
@@ -579,11 +578,18 @@ MemHandle LMemCreateResourceBlock(const GocResource *r, GeodeHandle owner,
     size += LMEM_ALIGN;				/* a free chunk */
     if (size > LMEM_MAX_BLOCK)
 	KernelFatal(LMEM_CANNOT_ALLOCATE);
-    mh = MemAllocSetOwner(owner, (word) size, (HeapFlags) (hf | HF_LMEM),
-			  (HeapAllocFlags) (haf | HAF_ZERO_INIT));
-    if (!mh)
-	return 0;
-    b = MemDeref(mh);
+    return (word) size;
+}
+
+/* resource `r' into block `mh' (`size' zeroed bytes, from
+ * ResourceBlockSize) */
+static void FillResourceBlock(MemHandle mh, const GocResource *r,
+			      dword start, dword size)
+{
+    const LMemBlockHeader *src = r->GR_header;
+    dword pos, i;
+    byte *b = MemDeref(mh);
+
     memcpy(b, src, r->GR_headerSize);
     LMEM_HDR(b)->LMBH_handle = mh;
     LMEM_HDR(b)->LMBH_blockSize = (word) size;
@@ -606,7 +612,33 @@ MemHandle LMemCreateResourceBlock(const GocResource *r, GeodeHandle owner,
 	pos += RoundUp(n + 2);
     }
     FreeSlot(b, (word) (pos + 2), size - pos);
+}
+
+MemHandle LMemCreateResourceBlock(const GocResource *r, GeodeHandle owner,
+				  HeapFlags hf, HeapAllocFlags haf)
+{
+    dword start;
+    word size = ResourceBlockSize(r, &start);
+    MemHandle mh;
+
+    mh = MemAllocSetOwner(owner, size, (HeapFlags) (hf | HF_LMEM),
+			  (HeapAllocFlags) (haf | HAF_ZERO_INIT));
+    if (mh)
+	FillResourceBlock(mh, r, start, size);
     return mh;
+}
+
+/* the discarded block `mh' as resource `r' again (the handle stays);
+ * FALSE if there is no memory */
+Boolean LMemReloadResourceBlock(MemHandle mh, const GocResource *r)
+{
+    dword start;
+    word size = ResourceBlockSize(r, &start);
+
+    if (!MemReAlloc(mh, size, HAF_ZERO_INIT))
+	return FALSE;
+    FillResourceBlock(mh, r, start, size);
+    return TRUE;
 }
 
 /* ---------------------------------------------------------------------

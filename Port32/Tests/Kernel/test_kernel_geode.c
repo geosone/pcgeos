@@ -68,6 +68,7 @@ typedef struct {
     word	KGAS_vmChecks;
     word	KGAS_restored;
     word	KGAS_stateChecks;
+    word	KGAS_discardChecks;
 } KGAppState;
 
 #define GEODE	0x2340
@@ -243,6 +244,8 @@ int main(int argc, char **argv)
 	  "optrs in chunk data relocated (optr, structure, chunk array)");
     Check(st->KGAS_gcnFound, "static GCN list relocated");
     Check(st->KGAS_dupChecks == 8, "ObjDuplicateResource, ObjFreeDuplicate");
+    Check(st->KGAS_discardChecks == 4,
+	  "MSG_PROCESS_OBJ_BLOCK_DISCARD, the resource loaded again");
     Check(st->KGAS_vmChecks == 7, "object blocks in a VM file");
     Check(!st->KGAS_restored && st->KGAS_stateChecks == 1,
 	  "a new state file");

@@ -149,6 +149,7 @@ typedef struct {
     word		UBS_bg;
     word		UBS_bgSize[2];
     sword		UBS_bgArea[3];
+    word		UBS_discard;
 } UBState;
 
 static int fails;
@@ -1028,6 +1029,17 @@ int main(int argc, char **argv)
 	}
 	printf("field express menu: %u\n", st->UBS_femc);
 	CHECK(st->UBS_femc == 1023);
+	/* a dialog discarded when closed (once the input queue is
+	 * through), loaded again */
+	step(434);
+	Shot(434);
+	step(435);
+	TimerSleep(20);
+	step(436);
+	TimerSleep(20);
+	step(437);
+	printf("discarded dialog: %u\n", st->UBS_discard);
+	CHECK(st->UBS_discard == 63);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
