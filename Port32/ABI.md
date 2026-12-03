@@ -6368,6 +6368,9 @@ are left out), the constants, the variables and the routines.
     focus then is menu related even for a popup list, so it goes back
     to the text). `SVQT_QUERY_WIN_GROUP_FOR_FOCUS_EXCL` gives the focus
     flags in `GRP_ax` (`MAEF_OD_IS_WINDOW`).
+    A dynamic popup list whose selection's moniker comes later shows
+    it then (`MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER`); a popup
+    list set usable updates its button's window.
     Not yet: popup lists in a view, the black and white look, the stay
     up menus released by a selection (`MSG_SPEC_POPUP_LIST_CANCEL` and
     the selection box are not Motif's).
@@ -7117,11 +7120,11 @@ are left out), the constants, the variables and the routines.
   `MSG_GEN_DISPLAY_GROUP_SET_MONIKER`,
   the number of items for the display control, the document
   control's options. In `OLPopupWinClass` and
-  `OLDialogWinClass`: the file menu's place, discarding the block of
-  `HINT_INTERACTION_DISCARD_WHEN_CLOSED` (no discarded resource is
-  loaded again yet), the help
-  trigger (its moniker is a picture), discarding the block, pinning a dialog (OPEN LOOK only), the focus of a
-  dialog run by the UI thread. In `OLButtonClass`: the black and white
+  `OLDialogWinClass`: the file menu's place, the help
+  trigger (its moniker is a picture), pinning a dialog (OPEN LOOK only)
+  (done: discarding the block of `HINT_INTERACTION_DISCARD_WHEN_CLOSED`;
+  a dialog run by the UI thread takes the UI application's focus with
+  its own, `MSG_META_MUP_ALTER_FTVMC_EXCL`). In `OLButtonClass`: the black and white
   buttons (`copenButtonBW`), the menu marks and menu items, the
   keyboard accelerator text, the stay up menus released on activation,
   `MSG_GEN_TRIGGER_REPLACE_PARAMS`. In `cwinPtr.goc`: ink. In `OLMenuWinClass`: a pinned menu restored from

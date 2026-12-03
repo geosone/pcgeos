@@ -1095,6 +1095,8 @@ int main(int argc, char **argv)
 	    CHECK(ghal_display_read_back(u[2] - 1, u[1] + 5) == bk);
 	}
 	step(443);
+	printf("dynamic popup list: %u\n", st->UBS_tabs);
+	CHECK(st->UBS_tabs == 31);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
