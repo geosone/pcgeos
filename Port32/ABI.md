@@ -7096,7 +7096,7 @@ are left out), the constants, the variables and the routines.
   focus broadcast. The other window and gadget classes (and so the windows of
   an application, its standard dialogs, the navigation between its
   windows, the menu bar); the beep of an unwanted key (no sound driver
-  in C); the task bar; the field's background picture; the
+  in C); the field's background picture; the
   options of a field's own category (the specific UI reads `[ui]`);
   the document control's variables.
 - **Test.** ctest `library.ui.motif`: the process geode
@@ -8855,9 +8855,28 @@ the PCX files (`Art/`).
     is its accelerator. On detach the field destroys the menu and the
     tool area.
   - Port32 differences for the field's express menu:
-    - The task bar is not ported (`[ui] taskBarPrefs` is not read). Its
-      classes have class records, but their methods are not there, and
-      neither are the tool area's methods for it.
+    - The task bar (`TOOL_AREA_IS_TASK_BAR`; switched on at run time by
+      `[motif options] taskBarEnabled`, with `taskBarPosition` (0 top,
+      else the bottom), `taskBarAutoHide` and `taskBarMovable` read into
+      `taskBarPrefs`). The tool area spans the screen at its top or
+      bottom. It holds the express menu, the list of the windows
+      (`TaskBarListClass`, a dynamic list that mirrors the field's
+      window list) and the system tray (an express menu with
+      `ATTR_EMC_SYSTEM_TRAY`). A press on an item, or its menu key,
+      brings up the menu of that window (`TaskBarMenuClass`). The
+      window answers with its system icons
+      (`MSG_OL_WIN_GET_TASK_MENU_STATE`, queued), and the menu checks
+      each command against them again. Maximized windows and menus stay
+      clear of the bar. Minimized windows have no icon: the list brings
+      them back. The field detaches its express menu and tray
+      (`OLFieldDetach`).
+    - `MSG_TASK_BAR_MENU_COMMAND` takes its message as three words (the
+      uic action data), and `Message` is 32-bit.
+    - Window hints got the address 8 bytes past their data
+      (`WinHint` took `extra + 1`, but a `VarDataCHandler` gets the
+      data itself), so `HINT_POSITION_WINDOW_AT_RATIO_OF_PARENT` and
+      `HINT_SIZE_WINDOW_AS_RATIO_OF_PARENT` read the wrong words. The
+      same was true of `HINT_MDI_LIST_ENTRY`'s chunk in `ButtonHint`.
     - `MSG_GEN_FIELD_CREATE_EXPRESS_MENU` takes the parent and the
       `CompChildFlags` and returns the menu (`gFieldC.goh`).
     - `HINT_EXPRESS_MENU` is an `OLWinClass` hint, so uic -g leaves it
@@ -8937,8 +8956,17 @@ Steps 423 to 425: the field's express menu.
   no GEOS tasks list.
 - The test takes this menu off the system's GCN lists too.
 - The DOS reference runs with the task bar, which puts the express
-  menu at the lower left. The port has no task bar yet, so its menu
+  menu at the lower left. The default test runs without it, so its menu
   sits in the primary's title, as in Motif without the task bar.
+  ctest `library.ui.boot.taskbar` turns it on at the bottom (steps 427
+  to 431). The tool area is checked to span the field's bottom, with
+  the express menu and the list first and the primary's entry
+  selected. The maximized primary is checked to end above the bar,
+  with its border pixel under it. The primary's task menu is checked
+  to offer restore and minimize but not maximize. Minimize from that
+  menu leaves no icon, and choosing the primary in the list restores
+  it. `UIBOOT_SHOT_SIZE=1024x768` shoots the whole screen, bar
+  included.
 
 ctest `library.ui.motif`: the field's pixel checks avoid its tool area
 at the top left.

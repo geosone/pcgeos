@@ -144,6 +144,8 @@ typedef struct {
     word		UBS_gtc;
     word		UBS_emc;
     word		UBS_femc;
+    word		UBS_taskbar;
+    sword		UBS_tbBounds[4];
 } UBState;
 
 static int fails;
@@ -362,8 +364,13 @@ static void Shot(int step)
     const char *f = getenv("UIBOOT_SHOT"), *at = getenv("UIBOOT_SHOT_AT");
     char name[400];
     FILE *o;
-    int x, y;
+    int x, y, w = 640, h = 480;
 
+    /* UIBOOT_SHOT_SIZE=<w>x<h>: more of the screen than 640x480 (the
+     * task bar of the "taskbar" variant is at the screen's bottom) */
+    if (getenv("UIBOOT_SHOT_SIZE") &&
+	sscanf(getenv("UIBOOT_SHOT_SIZE"), "%dx%d", &w, &h) != 2)
+	w = 640, h = 480;
     /* (step < 0: the reference mode, whatever the step) */
     if (!f || (step >= 0 && !ShotAt(at, step)))
 	return;
@@ -373,9 +380,9 @@ static void Shot(int step)
     o = fopen(name, "wb");
     if (!o)
 	return;
-    fprintf(o, "P6\n640 480\n255\n");
-    for (y = 0; y < 480; y++)
-	for (x = 0; x < 640; x++) {
+    fprintf(o, "P6\n%d %d\n255\n", w, h);
+    for (y = 0; y < h; y++)
+	for (x = 0; x < w; x++) {
 	    unsigned long p = ghal_display_read_back(x, y);
 
 	    fputc((int) (p >> 16) & 0xff, o);
@@ -416,6 +423,9 @@ int main(int argc, char **argv)
     /* "thes" <thesauri>: the thesaurus controller, steps 390 to 392, on
      * the German thesaurus (DE_DE.THS) */
     int thes = argc > 2 && !strcmp(argv[1], "thes");
+    /* "taskbar": the task bar on ([motif options] taskBarEnabled, at
+     * the bottom), steps 427 to 431 */
+    int taskBar = argc > 1 && !strcmp(argv[1], "taskbar");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -490,6 +500,13 @@ int main(int argc, char **argv)
 	Put("geos.ini", spIni, strlen(spIni));
 	Put("USERDATA/DICTS", NULL, 0);
 	CopyDict(argv[2], spell ? "DE_DE.DCT" : "DE_DE.THS");
+    } else if (taskBar) {
+	static const char tb[] = "[motif options]\r\ntaskBarEnabled = true\r\n"
+				 "taskBarPosition = 2\r\n";
+	static char tbIni[sizeof(ini) + sizeof(tb)];
+
+	snprintf(tbIni, sizeof(tbIni), "%s%s", ini, tb);
+	Put("geos.ini", tbIni, strlen(tbIni));
     } else if (menuHdr) {
 	static const char hdr[] = "[uiFeatures]\r\nwindowOptions = 8224\r\n";
 	static char hdrIni[sizeof(ini) + sizeof(hdr)];
@@ -568,6 +585,19 @@ int main(int argc, char **argv)
 	CHECK(st->UBS_thes == 8191);
 	printf("checks %u, fails %u (first at line %u)\n", st->UBS_checks,
 	       st->UBS_fails, st->UBS_failLine);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (taskBar) {
+	for (i = 427; i <= 431; i++) {
+	    step(i);
+	    TimerSleep(30);
+	    Shot(i);
+	}
+	printf("task bar: %u (at %d,%d..%d,%d)\n", st->UBS_taskbar,
+	       st->UBS_tbBounds[0], st->UBS_tbBounds[1], st->UBS_tbBounds[2],
+	       st->UBS_tbBounds[3]);
+	CHECK(st->UBS_taskbar == 511);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

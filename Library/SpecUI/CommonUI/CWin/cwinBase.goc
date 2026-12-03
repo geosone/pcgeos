@@ -16,17 +16,17 @@
  * Each usable primary has an entry in its field's window list
  * (OLWindowListItemClass, run by the UI's thread), with the window's
  * text moniker behind the application's tool icon, selected while the
- * primary has the target; selected, it brings the primary up.
- *
- * Port32 (Port32/ABI.md section 13y), not yet:
- *   - the task bar;
- *   - the express tool area (the field has none yet: its size is 0).
+ * primary has the target; selected, it brings the primary up.  With
+ * the task bar, the field's task bar list follows the window list, the
+ * express tool area stays in the task bar (not at our title), and the
+ * task bar's menu of a window asks the window what it allows.
  */
 @include "cGeode.goh"
 @include "cwinConstant.goh"
 
 @classdecl OLBaseWinClass, neverSaved;
 @classdecl OLWindowListItemClass, neverSaved;
+@extern method OLWindowListItemClass, MSG_GEN_DESTROY;
 
 #define BWin(o)		((OLBaseWinInstance *) ObjDerefVis(o))
 #define Prim(o)		((GenPrimaryInstance *) ObjDerefGen(o))
@@ -313,14 +313,32 @@ static void RemoveTitleBarIfPossible(optr o)
     w->OLWI_attrs &= ~(OWA_HEADER | OWA_TITLED);
 }
 
+/* UpdateTaskBarList: with the task bar, the field's task bar list
+ * follows the window list (all of it again, or only its selection) */
+static void UpdateTaskBarList(Boolean full)
+{
+    optr app;
+    EventHandle ev;
+
+    if (!(taskBarPrefs & TBF_ENABLED))
+	return;
+    app = GeodeGetAppObject(0);
+    if (!OptrToHandle(app))
+	return;
+    ev = @record OLFieldClass::MSG_OL_FIELD_UPDATE_TASK_BAR_LIST(full);
+    (void) @call app::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(ev);
+}
+
 /* EnsureItemRemovedFromWindowList: the window list entry destroyed */
 static void RemoveWindowListEntry(optr o)
 {
     optr e = BWin(o)->OLBWI_windowListEntry;
 
     BWin(o)->OLBWI_windowListEntry = 0;
-    if (e)
+    if (e) {
 	@call e::MSG_GEN_DESTROY(VUM_NOW, 0);
+	UpdateTaskBarList(TRUE);
+    }
 }
 
 /*
@@ -393,22 +411,33 @@ static void MoveOffScreen(optr o)
 }
 
 /* OLBaseWinMoveOffScreen: minimizable and not minimized: off the
- * screen first (Port32: no task bar) */
+ * screen first; with the task bar (no icon takes the focus) the
+ * application lowered once the window is off */
 @method OLBaseWinClass, MSG_GEN_DISPLAY_SET_MINIMIZED
 {
+    optr app;
+
     if (!(pself->OLWI_attrs & OWA_MINIMIZABLE) ||
 	(pself->OLWI_specState & OLWSS_MINIMIZED))
 	return;
     MoveOffScreen(oself);
     @callsuper();
+    if (!(taskBarPrefs & TBF_ENABLED))
+	return;
+    app = GeodeGetAppObject(0);
+    if (OptrToHandle(app))
+	@send, forceQueue app::MSG_GEN_LOWER_TO_BOTTOM();
 }
 
-/* OLBaseWinDisplaySetNotMinimized: the express tool area at our title
- * again */
+/* OLBaseWinDisplaySetNotMinimized: the entry's moniker again (the
+ * document title may have gone); without the task bar, the express
+ * tool area at our title again */
 @method OLBaseWinClass, MSG_GEN_DISPLAY_SET_NOT_MINIMIZED
 {
     @callsuper();
-    @call oself::MSG_OL_BASE_WIN_UPDATE_EXPRESS_TOOL_AREA();
+    @call oself::MSG_OL_BASE_WIN_SET_WINDOW_ENTRY_MONIKER();
+    if (!(taskBarPrefs & TBF_ENABLED))
+	@call oself::MSG_OL_BASE_WIN_UPDATE_EXPRESS_TOOL_AREA();
 }
 
 /* ---------------------------------------------------------------------
@@ -441,22 +470,26 @@ static word ExpressMenuButtonWidth(optr o)
     return w;
 }
 
-/* OLBaseWinHideExpressToolArea: the tool area back to the field */
+/* OLBaseWinHideExpressToolArea: the tool area back to the field (not
+ * the task bar) */
 static void HideExpressToolArea(optr o)
 {
     OLFieldMoveToolAreaParams p;
 
+    if (taskBarPrefs & TBF_ENABLED)
+	return;
     memset(&p, 0, sizeof(p));
     CallField(o, @record OLFieldClass::MSG_OL_FIELD_MOVE_TOOL_AREA(&p));
 }
 
 /* OLBaseWinAdjustTitleBoundsForExpressToolArea: with the express tool
- * area, the title bar starts after it (Port32: no task bar) */
+ * area, the title bar starts after it (not with the task bar) */
 void OLBaseWinAdjustTitleBoundsForExpressToolArea(optr o)
 {
     word wd;
 
-    if (!(BWin(o)->OLBWI_flags & OLBWF_HAS_EXPRESS_TOOL_AREA))
+    if ((taskBarPrefs & TBF_ENABLED) ||
+	!(BWin(o)->OLBWI_flags & OLBWF_HAS_EXPRESS_TOOL_AREA))
 	return;
     wd = ExpressMenuButtonWidth(o);
     BWin(o)->OLWI_titleBarBounds.R_left += (sword) wd;
@@ -503,6 +536,8 @@ void OLBaseWinAdjustTitleBoundsForExpressToolArea(optr o)
     WinGetInfo(win, WIT_LAYER_ID, &layer);
     p.OLFMTAP_layerID = layer;
     CallField(oself, @record OLFieldClass::MSG_OL_FIELD_MOVE_TOOL_AREA(&p));
+    if (taskBarPrefs & TBF_ENABLED)
+	return;
     /* the canonical height of the title bar's controls next to it */
     h = @call oself::MSG_OL_WIN_GET_TITLE_BAR_HEIGHT();
     CallField(oself, @record OLFieldClass::MSG_OL_FIELD_SIZE_TOOL_AREA(h));
@@ -550,9 +585,12 @@ static void UpdateAppMenuItemCommon(optr o, Boolean target)
 	    HideExpressToolArea(oself);
 	else {
 	    w->OLBWI_flags |= OLBWF_HAS_EXPRESS_TOOL_AREA;
-	    /* (instead of the whole geometry again) */
-	    OLBaseWinAdjustTitleBoundsForExpressToolArea(oself);
-	    RedoMenuBarGeometryIfMenusInHeader(oself);
+	    /* (instead of the whole geometry again; the task bar keeps
+	     * the tool area) */
+	    if (!(taskBarPrefs & TBF_ENABLED)) {
+		OLBaseWinAdjustTitleBoundsForExpressToolArea(oself);
+		RedoMenuBarGeometryIfMenusInHeader(oself);
+	    }
 	    @call oself::MSG_OL_BASE_WIN_UPDATE_EXPRESS_TOOL_AREA();
 	}
     }
@@ -570,9 +608,11 @@ static void UpdateAppMenuItemCommon(optr o, Boolean target)
     w = BWin(oself);
     if (w->OLBWI_flags & OLBWF_HAS_EXPRESS_TOOL_AREA) {
 	w->OLBWI_flags &= ~OLBWF_HAS_EXPRESS_TOOL_AREA;
-	BWin(oself)->OLWI_titleBarBounds.R_left -=
-	    (sword) ExpressMenuButtonWidth(oself);
-	RedoMenuBarGeometryIfMenusInHeader(oself);
+	if (!(taskBarPrefs & TBF_ENABLED)) {
+	    BWin(oself)->OLWI_titleBarBounds.R_left -=
+		(sword) ExpressMenuButtonWidth(oself);
+	    RedoMenuBarGeometryIfMenusInHeader(oself);
+	}
     }
     OpenWinHeaderMarkInvalid(oself, OLWHS_TITLE_IMAGE_INVALID);
     @call oself::MSG_OL_BASE_WIN_UPDATE_WINDOW_ENTRY(FALSE);
@@ -764,6 +804,7 @@ static ChunkHandle CombinationMoniker(MemHandle block, optr icon,
 	(void) @call entry::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
 	    ConstructOptr(block, comb), VUM_DELAYED_VIA_UI_QUEUE);
     MemFree(block);
+    UpdateTaskBarList(TRUE);
 }
 
 @method OLBaseWinClass, MSG_SPEC_UPDATE_VIS_MONIKER
@@ -789,6 +830,9 @@ static ChunkHandle CombinationMoniker(MemHandle block, optr icon,
 	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id, FALSE);
     else if (@call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() == id)
 	@call list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    else
+	return;
+    UpdateTaskBarList(FALSE);
 }
 
 /* OLBaseWinNotifyWindowSelected: a usable window brought to the front */
@@ -857,7 +901,9 @@ static ChunkHandle CombinationMoniker(MemHandle block, optr icon,
 @method OLBaseWinClass, MSG_OL_WIN_GET_HEADER_TITLE_BOUNDS
 {
     @callsuper();
-    if (BWin(oself)->OLBWI_flags & OLBWF_HAS_EXPRESS_TOOL_AREA)
+    /* (the task bar is not in the header) */
+    if (!(taskBarPrefs & TBF_ENABLED) &&
+	(BWin(oself)->OLBWI_flags & OLBWF_HAS_EXPRESS_TOOL_AREA))
 	bounds->OLWHTB_left += ExpressMenuButtonWidth(oself) - 1;
 }
 
@@ -977,3 +1023,175 @@ static Boolean ToggleMenuBarKey(optr o, word c, word f)
     if (ObjIsObjectInClass(bar, (ClassStruct *) &OLPopoutClass))
 	@call bar::MSG_OL_POPOUT_TOGGLE_POPOUT();
 }
+
+/* ---------------------------------------------------------------------
+ * The task bar's menu of a window (cwinBase.asm)
+ * ------------------------------------------------------------------- */
+
+/*
+ * taskMenuCommands: the menu's items in their order, each with the
+ * OLWinSysIcons bit that allows it; the task bar enables the items
+ * from it, the window checks it again for each command
+ */
+const TaskMenuCommand taskMenuCommands[TASK_MENU_COMMAND_COUNT] = {
+    { MSG_OL_RESTORE_WIN, OLWSI_RESTORE },
+    { MSG_MO_SYSMENU_MOVE, OLWSI_MOVE },
+    { MSG_MO_SYSMENU_SIZE, OLWSI_SIZE },
+    { MSG_OL_WIN_MINIMIZE, OLWSI_MINI },
+    { MSG_OL_WIN_MAXIMIZE, OLWSI_MAXI },
+    { MSG_OL_WIN_CLOSE, OLWSI_CLOSABLE }
+};
+
+/*
+ * GetTaskMenuState: what the menu may do with the window (none for a
+ * window not fully usable and enabled, nor while the application has a
+ * modal window or holds up input): close if closable; minimized:
+ * restore if restorable, then maximize if maximizable; else minimize,
+ * restore when maximized (if restorable), else maximize, move and size
+ * on a realized window that may be moved or resized ([motif options]
+ * externalWinAttrs too); minimize, maximize and restore only if the
+ * window has those controls
+ */
+static byte GetTaskMenuState(optr o)
+{
+    OLWinInstance *w;
+    optr app;
+    byte s = 0;
+
+    if (!GenCheckIfFullyUsable(o, FALSE) || !GenCheckIfFullyEnabled(o, FALSE))
+	goto done;
+    app = GeodeGetAppObject(0);
+    if (OptrToHandle(app)) {
+	if (OptrToHandle(@call app::MSG_GEN_APPLICATION_GET_MODAL_WIN()))
+	    goto done;
+	if (!@call app::MSG_META_TEST_WIN_INTERACTIBILITY(o,
+							 VisQueryWindow(o)))
+	    goto done;
+    }
+    w = (OLWinInstance *) ObjDerefVis(o);
+    if (w->OLWI_attrs & OWA_CLOSABLE)
+	s |= OLWSI_CLOSABLE;
+    if (w->OLWI_specState & OLWSS_MINIMIZED) {
+	if (w->OLWI_fixedAttr & OWFA_RESTORABLE) {
+	    s |= OLWSI_RESTORE;
+	    if (w->OLWI_attrs & OWA_MAXIMIZABLE)
+		s |= OLWSI_MAXI;
+	}
+	goto done;
+    }
+    if (w->OLWI_attrs & OWA_MINIMIZABLE)
+	s |= OLWSI_MINI;
+    if (w->OLWI_specState & OLWSS_MAXIMIZED) {
+	if (w->OLWI_fixedAttr & OWFA_RESTORABLE)
+	    s |= OLWSI_RESTORE;
+    } else if (w->OLWI_attrs & OWA_MAXIMIZABLE)
+	s |= OLWSI_MAXI;
+    if (!w->VCI_window)
+	goto done;
+    if ((w->OLWI_attrs & OWA_MOVABLE) && (olExtWinAttrs & EWA_MOVABLE))
+	s |= OLWSI_MOVE;
+    if ((w->OLWI_attrs & OWA_RESIZABLE) && (olExtWinAttrs & EWA_RESIZABLE))
+	s |= OLWSI_SIZE;
+done:
+    /* (primaries keep OWA_MAXIMIZABLE for the start without the
+     * controls) */
+    if (!OpenWinCheckIfMinMaxRestoreControls(o))
+	s &= ~(OLWSI_MINI | OLWSI_MAXI | OLWSI_RESTORE);
+    return s;
+}
+
+/*
+ * OLBaseWinGetTaskMenuState: our state queued to the field's menu (not
+ * to a field we have left), with our entry; the window is neither
+ * selected nor restored
+ */
+@method OLBaseWinClass, MSG_OL_BASE_WIN_GET_TASK_MENU_STATE
+{
+    byte s = GetTaskMenuState(oself);
+    optr entry = BWin(oself)->OLBWI_windowListEntry, m;
+
+    if (!fieldBlock || OptrToHandle(entry) != fieldBlock)
+	return;
+    m = ConstructOptr(fieldBlock, menu);
+    @send, forceQueue m::MSG_TASK_BAR_MENU_STATE(s, OptrToChunk(entry),
+						 request);
+}
+
+/*
+ * OLBaseWinTaskMenuCommand: a command of the menu, if allowed now;
+ * all but close and minimize bring the geode's layer and the window to
+ * the top first; maximize also takes the window out of its minimized
+ * state (as the icon does)
+ */
+@method OLBaseWinClass, MSG_OL_BASE_WIN_TASK_MENU_COMMAND
+{
+    byte s = GetTaskMenuState(oself);
+    word i;
+
+    for (i = 0; i < TASK_MENU_COMMAND_COUNT; i++)
+	if (taskMenuCommands[i].TMC_message == command)
+	    break;
+    if (i == TASK_MENU_COMMAND_COUNT || !(s & taskMenuCommands[i].TMC_allow))
+	return;
+    if (command != MSG_OL_WIN_CLOSE && command != MSG_OL_WIN_MINIMIZE) {
+	GenReturnParams r;
+	struct {
+	    GeodeHandle g; Handle l; WindowHandle w;
+	} p;
+
+	memset(&r, 0, sizeof(r));
+	(void) @call oself::MSG_SPEC_P32_GUP_QUERY(&r, GUQT_FIELD);
+	p.g = MemOwner(OptrToHandle(oself));
+	p.l = p.g;
+	p.w = (WindowHandle) r.GRP_bp;
+	(void) UserCallSystem(MSG_GEN_SYSTEM_BRING_GEODE_TO_TOP, &p,
+			      sizeof(p), NULL, 0);
+	@call oself::MSG_GEN_BRING_TO_TOP();
+	if (command == MSG_OL_WIN_MAXIMIZE) {
+	    @call oself::MSG_OL_WIN_MAXIMIZE();
+	    @call oself::MSG_GEN_DISPLAY_SET_NOT_MINIMIZED();
+	    return;
+	}
+    }
+    (void) CObjMessageP(MF_CALL, oself, command, NULL, 0, NULL, 0);
+}
+
+/* OLWindowListItemTaskMenuState: the task bar's menu (in our block)
+ * asks the window's state (queued to the window's thread) */
+@method OLWindowListItemClass, MSG_OL_WINDOW_LIST_ITEM_GET_TASK_MENU_STATE
+{
+    optr w = pself->OLWLI_windowObj;
+
+    @send, forceQueue w::MSG_OL_BASE_WIN_GET_TASK_MENU_STATE(
+					OptrToHandle(oself), menu, request);
+}
+
+/* OLWindowListItemTaskMenuCommand: a command for the window (queued) */
+@method OLWindowListItemClass, MSG_OL_WINDOW_LIST_ITEM_TASK_MENU_COMMAND
+{
+    optr w = pself->OLWLI_windowObj;
+
+    @send, forceQueue w::MSG_OL_BASE_WIN_TASK_MENU_COMMAND(command);
+}
+
+/*
+ * OLWinGetToolAreaSize: the size of the field's tool area (the task
+ * bar), asked through our application; 0 on the UI's thread (the
+ * field's own)
+ */
+SizeAsDWord OLWinGetToolAreaSize(void)
+{
+    optr app, field;
+
+    if (GeodeGetProcessHandle() == SysGetInfo(SGIT_UI_PROCESS))
+	return 0;
+    app = GeodeGetAppObject(0);
+    if (!OptrToHandle(app))
+	return 0;
+    field = @call app::MSG_GEN_GUP_FIND_OBJECT_OF_CLASS(
+					(ClassStruct *) &OLFieldClass);
+    if (!OptrToHandle(field))
+	return 0;
+    return @call field::MSG_OL_FIELD_GET_TOOL_AREA_SIZE();
+}
+

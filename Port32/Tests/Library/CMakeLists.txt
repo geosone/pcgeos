@@ -80,6 +80,9 @@ geos_add_test(library.ui.boot test_ui_boot DISPLAY)
 # the same with the menu bar in the header of a maximized window
 # (windowOptions UIWO_COMBINE_HEADER_AND_MENU_IN_MAXIMIZED_WINDOWS)
 geos_add_test(library.ui.boot.menuhdr test_ui_boot DISPLAY menuhdr)
+# the same with the task bar ([motif options] taskBarEnabled) at the
+# bottom of the screen
+geos_add_test(library.ui.boot.taskbar test_ui_boot DISPLAY taskbar)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell
