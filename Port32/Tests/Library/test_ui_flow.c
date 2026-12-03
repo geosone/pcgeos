@@ -219,7 +219,7 @@ int main(int argc, char **argv)
     root = WinOpen(0, 0, 0, WCF_PLAIN | CMT_CLOSEST, C_DARK_GRAY, 0, 0,
 		   WPF_ROOT, 0, 0, NULL, 0, 0, 639, 479);
     WinSetInfo(root, WIT_STRATEGY, (optr) (uintptr_t) (void *) Strategy);
-    ImSetPtrWin(root, 0, 0);
+    ImSetPtrWin(0, root, 0, 0);
 
     app = GeodeLoad("uiflow", GA_PROCESS, GA_LIBRARY, 0, 0, &e);
     CHECK(app != 0);

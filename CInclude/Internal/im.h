@@ -189,8 +189,12 @@ extern void ImUnconstrainMouse(void);
 extern void ImSetScreenLimits(sword left, sword top, sword right,
 			      sword bottom);
 /* the root window the pointer is on and where on it: the pointer's
- * limits are its bounds, its video driver draws the pointer */
-extern void ImSetPtrWin(WindowHandle root, sword x, sword y);
+ * limits are its bounds, its video driver draws the pointer (driver:
+ * that driver's handle, 0 if it has none, as ImGetPtrWin gives it back) */
+extern void ImSetPtrWin(GeodeHandle driver, WindowHandle root, sword x,
+			sword y);
+/* the pointer's root window and the handle of its video driver */
+extern WindowHandle ImGetPtrWin(GeodeHandle *driver);
 /* the pointer image of a level (PtrImageLevel, win.h): an optr to a
  * PointerDef chunk, or 0 for none (ConstructOptr(0, PIV_UPDATE) loads
  * the current one again); the first level with an image is shown, the

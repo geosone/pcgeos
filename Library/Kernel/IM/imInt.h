@@ -39,6 +39,7 @@ typedef struct {
     Boolean		drawnValid;		/* drawnX, drawnY */
     /* imPtr.c: the root window and its driver, the pointer images */
     WindowHandle	pointerWin;
+    GeodeHandle		pointerDriverHandle;
     void		*ptrStrategy;
     optr		ptrImages[IM_NUM_PTR_IMAGE_LEVELS];
     optr		curPtrImage;

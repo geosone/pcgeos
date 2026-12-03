@@ -338,7 +338,7 @@ static void PtrTest(WindowHandle root, optr od)
     /* the input manager: the root window takes the pointer and draws
      * it through its driver */
     movePtrs = 0;
-    ImSetPtrWin(root, 100, 100);
+    ImSetPtrWin(0, root, 100, 100);
     CHECK(movePtrs == 1);
 
     /* the pointer images follow the window: PIL_WINDOW of C */

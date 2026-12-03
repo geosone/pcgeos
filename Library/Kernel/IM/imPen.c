@@ -957,7 +957,7 @@ static void CreateInkWinAndGState(void)
     Rectangle b;
 
     WinGetWinScreenBounds(im.pointerWin, &b);
-    ink.inkWin = WinOpen(GeodeGetDefaultDriver(GDDT_VIDEO), 0, 0,
+    ink.inkWin = WinOpen(im.pointerDriverHandle, 0, 0,
 			 WCF_TRANSPARENT | WCF_PLAIN, 0, 0, 0,
 			 (word) (WPF_ROOT | WIN_PRIO_STD), 0,
 			 kernelCurrentGeode, NULL, (word) b.R_left,
@@ -1058,13 +1058,16 @@ static void InkReplyHandler(Boolean isInk, const ImInkReplyParams *p)
 	null = !d.GD_w || (d.GD_w->W_grFlags & WGF_MASK_NULL);
 	GrExitGraphics(&d);
 	if (null) {
+	    IMParams n;
+
+	    memset(&n, 0, sizeof(n));
+	    n.IMP_cx = MANUFACTURER_ID_GEOWORKS;
+	    n.IMP_dx = IM_GWNT_INK;
 	    SetMouseCombineMode(MCM_COMBINE);
 	    CObjMessageP(MF_FORCE_QUEUE | MF_INSERT_AT_FRONT,
 			 ConstructOptr(im.imThread, 0),
-			 KMSG_META_NOTIFY_WITH_DATA_BLOCK,
-			 &(IMParams){ MANUFACTURER_ID_GEOWORKS, IM_GWNT_INK, 0,
-				      0 },
-			 sizeof(IMParams), NULL, 0);
+			 KMSG_META_NOTIFY_WITH_DATA_BLOCK, &n, sizeof(n),
+			 NULL, 0);
 	    ink.status = ICS_SKIP_UNTIL_START_SELECT;
 	    ink.numStrokes = 0;
 	    if (ink.inkHandle) {

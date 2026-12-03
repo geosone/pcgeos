@@ -1,6 +1,7 @@
 /*
  * imPtr.c -- the pointer on the screen (after imPtr.asm: ImSetPtrWin,
- * ImSetPtrImage, LockPtrImageCommon, SetPtrImageLow, CallMovePtr).
+ * ImGetPtrWin, ImSetPtrImage, LockPtrImageCommon, SetPtrImageLow,
+ * CallMovePtr).
  *
  * The pointer is on a root window (ImSetPtrWin): its bounds limit the
  * pointer, and its video driver draws it (DR_VID_MOVEPTR, which also
@@ -86,7 +87,7 @@ static void HidePtrIfWarranted(const PointerDef *def)
     im.hidingPtr = TRUE;
 }
 
-void ImSetPtrWin(WindowHandle root, sword x, sword y)
+void ImSetPtrWin(GeodeHandle driver, WindowHandle root, sword x, sword y)
 {
     DriverRegs r;
     Rectangle b;
@@ -98,6 +99,7 @@ void ImSetPtrWin(WindowHandle root, sword x, sword y)
     WinGetInfo(root, WIT_STRATEGY, &strategy);
     ghal_crit_enter();
     im.pointerWin = root;
+    im.pointerDriverHandle = driver;
     im.ptrStrategy = strategy;
     im.screenXMin = b.R_left;
     im.screenYMin = b.R_top;
@@ -112,6 +114,13 @@ void ImSetPtrWin(WindowHandle root, sword x, sword y)
      * yet; the caller shows it */
     (void) ImCallMovePtr(x, y);
     ImForcePtrMethod();
+}
+
+WindowHandle ImGetPtrWin(GeodeHandle *driver)
+{
+    if (driver)
+	*driver = im.pointerDriverHandle;
+    return im.pointerWin;
 }
 
 static void PtrChange(word x, word y, word info);

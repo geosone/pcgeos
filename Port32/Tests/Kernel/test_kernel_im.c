@@ -163,7 +163,12 @@ static void XorTest(void)
     root = WinOpen(0, 0, 0, WCF_PLAIN | CMT_CLOSEST, C_BLUE, 0, 0,
 		   WPF_ROOT, 0, 0, NULL, 0, 0, 639, 479);
     WinSetInfo(root, WIT_STRATEGY, (optr) (uintptr_t) (void *) Strategy);
-    ImSetPtrWin(root, 50, 50);
+    ImSetPtrWin(0x1234, root, 50, 50);
+    {
+	GeodeHandle d = 0;
+
+	CHECK(ImGetPtrWin(&d) == root && d == 0x1234);
+    }
     PtrAt(50, 50);
     CHECK(im.drawnX == 50 && im.drawnY == 50);
     memset(&p, 0, sizeof(p));
