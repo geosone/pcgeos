@@ -9192,7 +9192,9 @@ After `penCode.asm`:
 Port32:
 - The text library's gesture block (`penConstant.def`) has its data
   right after the type. The grid's `GestureHeader` has a rectangle in
-  between. The C keeps both layouts.
+  between. The C keeps both layouts. The flow sends a gesture to the
+  destination of the ink it came from (`FI_inkDestination`), so each
+  layout has one writer and one reader.
 - The character filter's callback data is the address of a static optr.
   A library recognizes for one client at a time
   (`HWRR_BEGIN_INTERACTION`).
