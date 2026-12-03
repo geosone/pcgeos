@@ -196,6 +196,8 @@ export ClipboardSetQuickTransferFeedback
 export ClipboardClearQuickTransferNotification
 export ClipboardHandleEndMoveCopy
 export UserGetDefaultUILevel
+export UserGetHWRLibraryHandle
+export UserCreateInkDestinationInfo
 export UserGetDefaultLaunchLevel
 export UserGetLaunchModel
 export UserGetLaunchOptions
@@ -251,6 +253,7 @@ export GenControlOutputActionEvent
 export GenEditControlClass
 export GenPageControlClass
 export GenDisplayControlClass
+export GenPenInputControlClass
 export GenViewControlClass
 export GenToolControlClass
 export ExpressMenuControlClass
@@ -281,8 +284,15 @@ export IACPShutdownConnection
 export UserStoreDocFileName
 export UserCreateIconTextMoniker
 export UserEncryptPassword
+# the floating keyboard (genAppMisc.goc, genAppCommonIACP.goc)
+export GenAppCloseKeyboard
+export UserGetFloatingKbdEnabledStatus
 export IACPCreateDefaultLaunchBlock
 export IACPGetServerNumber
+# the text context (userUtils.goc)
+export UserRegisterForTextContext
+export UserUnregisterForTextContext
+export UserCheckIfContextUpdateDesired
 export IACPLocateServer
 export IACPBindToken
 export IACPUnbindToken

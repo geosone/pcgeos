@@ -28,6 +28,7 @@ geos_sources(ui_goc
   genGadget.goc
   genPathUtils.goc
   genFileSelector.goc
+  genPenInputControl.goc
   genControl.goc
   genToolGroup.goc
   genDocument.goc

@@ -20,7 +20,7 @@
  *    MSG_SPEC_GUP_QUERY_VIS_PARENT);
  *  - MSG_GEN_APPLICATION_IACP_REGISTER has its parameter, the
  *    IACPServerMode (CL in the asm, missing in the C prototype);
- *  - not yet: the floating keyboard, the activation dialog, the
+ *  - not yet: the activation dialog, the
  *    system's help dialog dismissed when the full screen goes
  *    (SysHelpObject of uiMain.ui, not in C yet).
  *
@@ -30,9 +30,7 @@
  * the application's focus, keys that come up to it are eaten (but F1,
  * the help), and when nothing below it has the focus any more it lets
  * go of its own and the system finds the focus again.  Not yet: the
- * hard icon bar's keyboard (MSG_META_NOTIFY, GWNT_HARD_ICON_BAR_FUNCTION
- * and GWNT_STARTUP_INDEXED_APP: the floating keyboard is not ported),
- * the mouse and ink messages ignored once the specific UI is gone on a
+ * mouse and ink messages ignored once the specific UI is gone on a
  * shutdown (UIAppPreventCrashOnShutdown).
  */
 @include "uiInt.goh"
@@ -44,6 +42,7 @@
 @include <Objects/gDocCtrl.goh>
 @include <alb.goh>
 @include <iacp.goh>
+@include <Objects/gPenICC.goh>
 #include <chunkarr.h>
 #include <file.h>
 #include <initfile.h>
@@ -98,6 +97,7 @@
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_SET_USER_INTERACTABLE;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_INK_QUERY_REPLY;
 @extern method GenApplicationClass, MSG_META_GAINED_FOCUS_EXCL;
+@extern method GenApplicationClass, MSG_META_LOST_FOCUS_EXCL;
 @extern method GenApplicationClass, MSG_META_NOTIFY;
 @extern method GenApplicationClass, MSG_META_NOTIFY_WITH_DATA_BLOCK;
 @extern method GenApplicationClass, MSG_GEN_APPLICATION_IACP_REGISTER;
@@ -185,6 +185,12 @@ optr GenAppIACPConnects(optr oself)
 	    g->GI_states &= ~GS_USABLE;
 	    GenUnlock(t);
 	}
+    }
+    /* told when the focus window wants the floating keyboard */
+    if (CheckIfFloatingKbdAllowed()) {
+	(void) @call oself::MSG_META_GCN_LIST_ADD(oself,
+					GAGCNLT_FOCUS_WINDOW_KBD_STATUS,
+					MANUFACTURER_ID_GEOWORKS);
     }
     /* the Save Options trigger not enabled until options change */
     if (!(flags & AAF_RESTORING_FROM_STATE) &&
@@ -503,6 +509,223 @@ static void SetOptionsTriggers(optr oself, Boolean enable)
 }
 
 /* ---------------------------------------------------------------------
+ * The floating keyboard: a GenPenInputControl of the application (or
+ * its ATTR_GEN_APPLICATION_KBD_OBJ), up while the application has the
+ * focus, its focus window wants it (GWNT_FOCUS_WINDOW_KBD_STATUS from
+ * the specific UI) and the user has it on (the hard icon bar toggles
+ * it for all applications)
+ * ------------------------------------------------------------------- */
+
+byte uiDisplayKeyboard = 0xff;
+
+/* GenAppFloatingKeyboardClosed: by the user */
+@method GenApplicationClass, MSG_GEN_APPLICATION_FLOATING_KEYBOARD_CLOSED
+{
+    (void) oself;
+    (void) pself;
+    uiDisplayKeyboard = 0;
+}
+
+/*
+ * GetKbdOD: the application's keyboard; without one a
+ * GenPenInputControl is made its first child (a dialog the user cannot
+ * bring up, not enabled until a text object wants it), kept in the
+ * state
+ */
+static optr GetKbdOD(optr oself)
+{
+    optr *p = ObjVarFindData(oself, ATTR_GEN_APPLICATION_KBD_OBJ);
+    optr k;
+
+    if (p) {
+	k = *p;
+#if ERROR_CHECK
+	if (!@call k::MSG_META_IS_OBJECT_IN_CLASS(&GenInteractionClass))
+	    FatalError(UI_FLOATING_KEYBOARD_MUST_BE_SUBCLASS_OF_GEN_INTERACTION);
+#endif
+	return k;
+    }
+    k = ObjInstantiate(OptrToHandle(oself),
+		       (ClassStruct *) &GenPenInputControlClass);
+    @call k::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    (void) ObjVarAddData(k, ATTR_GEN_PEN_INPUT_CONTROL_IS_FLOATING_KEYBOARD |
+			 VDF_SAVE_TO_STATE, 0);
+    p = ObjVarAddData(oself, ATTR_GEN_APPLICATION_KBD_OBJ | VDF_SAVE_TO_STATE,
+		      sizeof(optr));
+    *p = k;
+    ObjSetFlags(oself, OCF_VARDATA_RELOC, 0);
+    @call oself::MSG_GEN_ADD_CHILD(k, CCF_MARK_DIRTY | CCO_FIRST);
+    @call k::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_DIALOG);
+    @call k::MSG_GEN_INTERACTION_SET_ATTRS(GIA_NOT_USER_INITIATABLE, 0);
+    @call k::MSG_GEN_SET_USABLE(VUM_NOW);
+    return k;
+}
+
+@method GenApplicationClass, MSG_GEN_APPLICATION_GET_FLOATING_KEYBOARD_OD
+{
+    (void) pself;
+    return GetKbdOD(oself);
+}
+
+/* CheckIfFocusApp: the application has its field's focus (the UI's
+ * own, under the screen: the system's) */
+static Boolean CheckIfFocusApp(optr oself)
+{
+    optr parent = GenFindParent(oself);
+    optr focus = NullOptr;
+
+    if (!parent || !@call parent::MSG_META_GET_FOCUS_EXCL(&focus))
+	(void) UserCallSystem(MSG_META_GET_FOCUS_EXCL, NULL, 0, &focus,
+			      sizeof(focus));
+    return focus == oself;
+}
+
+/*
+ * HideKbd: the keyboard dismissed through the queue (first in it)
+ * without the application told (GenPenInputControlClass takes the
+ * classed event to itself); the focus is being given out now, and
+ * windows up or down meanwhile would confuse the application
+ */
+static void HideKbd(optr k)
+{
+    EventHandle ev = @record NullOptr::MSG_GEN_GUP_INTERACTION_COMMAND(
+							IC_DISMISS);
+
+    @send, forceQueue, insertAtFront k::MSG_META_SEND_CLASSED_EVENT(ev,
+								  TO_SELF);
+}
+
+/* BringUpKeyboard: through the queue too; at its default position (on
+ * the field) if it asked for it */
+Boolean GenAppBringUpKeyboard(optr oself, Boolean down)
+{
+    FloatingKeyboardInfo *fki;
+    Boolean defaultPos;
+    optr parent, k;
+    word width = 0;
+
+    if (!CheckIfFocusApp(oself))
+	return FALSE;
+    fki = ObjVarFindData(oself, TEMP_GEN_APPLICATION_FLOATING_KEYBOARD_INFO);
+    if (!fki) {
+#if ERROR_CHECK
+	FatalError(UI_CANNOT_BRING_UP_KEYBOARD_WITHOUT_FLOATING_KEYBOARD_INFO);
+#endif
+	return FALSE;
+    }
+    defaultPos = fki->FKI_defaultPosition;
+    fki->FKI_defaultPosition = FALSE;
+    if ((parent = GenFindParent(oself)) != 0)
+	width = DWORD_WIDTH(@call parent::MSG_VIS_GET_SIZE());
+    k = GetKbdOD(oself);
+    if (defaultPos) {
+	down = TRUE;
+	@send k::MSG_GEN_PEN_INPUT_CONTROL_SET_TO_DEFAULT_POSITION(width);
+    }
+    if (!@call k::MSG_GEN_GET_ENABLED())
+	return FALSE;
+    @send, forceQueue, insertAtFront k::MSG_GEN_INTERACTION_INITIATE();
+    /* (in front of the initiate) */
+    if (down)
+	HideKbd(k);
+    return TRUE;
+}
+
+/* BringDownKeyboard: if there is one, and it is enabled */
+Boolean GenAppBringDownKeyboard(optr oself)
+{
+    optr *p = ObjVarFindData(oself, ATTR_GEN_APPLICATION_KBD_OBJ);
+    optr k;
+
+    if (!p)
+	return FALSE;
+    k = *p;
+    if (!@call k::MSG_GEN_GET_ENABLED())
+	return FALSE;
+    HideKbd(k);
+    return TRUE;
+}
+
+/* GenAppDisplayFloatingKeyboard: the hard icon bar's keyboard on or
+ * off (a beep if it cannot be) */
+@method GenApplicationClass, MSG_GEN_APPLICATION_TOGGLE_FLOATING_KEYBOARD
+{
+    (void) pself;
+    if (ObjVarFindData(oself, TEMP_GEN_APPLICATION_FLOATING_KEYBOARD_INFO)) {
+	uiDisplayKeyboard ^= 0xff;
+	if (uiDisplayKeyboard) {
+	    if (GenAppBringUpKeyboard(oself, FALSE))
+		return;
+	    uiDisplayKeyboard = 0;
+	} else {
+	    if (GenAppBringDownKeyboard(oself))
+		return;
+	    uiDisplayKeyboard = 0xff;
+	}
+    }
+    UserStandardSound(SST_NO_INPUT);
+}
+
+/* AddWordOfVardata: through a message (the keyboard may be another
+ * application's object) */
+static void AddVardata(optr k, word type, const void *data, word size)
+{
+    @call k::MSG_META_ADD_VAR_DATA(type, size, (void *) data);
+}
+
+/*
+ * ProcessKbdStatus: the focus window's wish; the keyboard at its
+ * position, above system modal dialogs while one has the focus (moved
+ * to that layer: first down), and up if the user has it on
+ */
+static void ProcessKbdStatus(optr oself, MemHandle data)
+{
+    NotifyFocusWindowKbdStatus *n = data ? MemLock(data) : NULL;
+    FloatingKeyboardInfo *fki;
+    Boolean changeLayer;
+    optr k;
+
+    if (!n || !n->NFWKS_needsFloatingKbd) {
+	if (n)
+	    MemUnlock(data);
+	(void) ObjVarDeleteData(oself,
+				TEMP_GEN_APPLICATION_FLOATING_KEYBOARD_INFO);
+	(void) GenAppBringDownKeyboard(oself);
+	return;
+    }
+    fki = ObjVarFindData(oself, TEMP_GEN_APPLICATION_FLOATING_KEYBOARD_INFO);
+    if (!fki)
+	fki = ObjVarAddData(oself, TEMP_GEN_APPLICATION_FLOATING_KEYBOARD_INFO,
+			    sizeof(*fki));
+    fki->FKI_defaultPosition = n->NFWKS_kbdPosition.P_x == -1;
+    changeLayer = !fki->FKI_sysModal != !n->NFWKS_sysModal;
+    fki->FKI_sysModal = n->NFWKS_sysModal;
+    k = GetKbdOD(oself);
+    if (n->NFWKS_kbdPosition.P_x != -1)
+	@call k::MSG_GEN_SET_WIN_POSITION(
+		GET_MM_AND_TYPE(VUM_NOW, WPT_AT_SPECIFIC_POSITION),
+		n->NFWKS_kbdPosition.P_x, n->NFWKS_kbdPosition.P_y);
+    if (changeLayer) {
+	if (n->NFWKS_sysModal) {
+	    MemHandle id = 0;
+	    LayerPriority prio = LAYER_PRIO_MODAL - 1;
+
+	    AddVardata(k, ATTR_GEN_WINDOW_CUSTOM_LAYER_ID, &id, sizeof(id));
+	    AddVardata(k, ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY, &prio,
+		       sizeof(prio));
+	} else {
+	    (void) @call k::MSG_META_DELETE_VAR_DATA(
+					ATTR_GEN_WINDOW_CUSTOM_LAYER_ID);
+	    (void) @call k::MSG_META_DELETE_VAR_DATA(
+					ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY);
+	}
+    }
+    MemUnlock(data);
+    if (uiDisplayKeyboard)
+	(void) GenAppBringUpKeyboard(oself, changeLayer);
+}
+
+/* ---------------------------------------------------------------------
  * The hard icon bar and indexed applications (GenAppNotify)
  * ------------------------------------------------------------------- */
 
@@ -657,6 +880,9 @@ static void StartupIndexedApp(optr oself, word index)
 	    MemDecRefCount(data);
 	return;
     }
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_FOCUS_WINDOW_KBD_STATUS)
+	ProcessKbdStatus(oself, data);
     @callsuper();
 }
 

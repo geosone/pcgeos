@@ -1,0 +1,162 @@
+/*
+ * genPenInputControl.goc -- GenPenInputControlClass (after
+ * genPenInputControl.asm): the controller of pen input, the keyboard,
+ * the character tables and the handwriting area on the screen.  The
+ * specific UI makes it (SPIR_BUILD_PEN_INPUT_CONTROL); it is always a
+ * dialog of its own.  An application's floating keyboard
+ * (ATTR_GEN_PEN_INPUT_CONTROL_IS_FLOATING_KEYBOARD, genAppMisc.goc) is
+ * brought up and down by the application; another one lets the user
+ * type only while its window has the focus.
+ */
+@include "uiInt.goh"
+@include <Objects/gCtrlC.goh>
+@include <Objects/gPenICC.goh>
+
+@classdecl GenPenInputControlClass;
+
+/* GenPenInputControlBuild: a dialog of the specific UI */
+@method GenPenInputControlClass, MSG_META_RESOLVE_VARIANT_SUPERCLASS
+{
+    pself->GII_visibility = GIV_DIALOG;
+    return GenQueryUICallSpecificUI(oself, SPIR_BUILD_PEN_INPUT_CONTROL,
+				    MasterOffset);
+}
+
+/*
+ * GenPenInputControlNotify: an editable text object with the focus
+ * makes the controller interactable (it must get MSG_GEN_SET_ENABLED);
+ * while the application runs a UserDoDialog only objects of the UI
+ * thread count.  (Here and not in the specific UI: before GenControl
+ * gets the notification.)
+ */
+@method GenPenInputControlClass, MSG_META_NOTIFY
+{
+    if (notificationType == GWNT_TEXT_OBJECT_HAS_FOCUS &&
+	manufID == MANUFACTURER_ID_GEOWORKS) {
+	word running = 0;
+
+	(void) UserCallApplication(
+		    MSG_GEN_APPLICATION_CHECK_IF_RUNNING_USER_DO_DIALOG,
+		    NULL, 0, &running, sizeof(running));
+	if (running && !(data & TFF_OBJECT_RUN_BY_UI_THREAD))
+	    return;
+	data &= ~TFF_OBJECT_RUN_BY_UI_THREAD;
+	if (data & TFF_EDITABLE_TEXT_OBJECT_HAS_FOCUS) {
+	    TempGenControlInstance *t =
+		ObjVarDerefData(oself, TEMP_GEN_CONTROL_INSTANCE);
+
+	    if (!(t->TGCI_interactableFlags & GCIF_CONTROLLER))
+		@call oself::MSG_GEN_CONTROL_NOTIFY_INTERACTABLE(
+							GCIF_CONTROLLER);
+	}
+    }
+    @callsuper();
+}
+
+/*
+ * GenPenInputControlHide: MSG_GEN_GUP_INTERACTION_COMMAND sent to
+ * itself as a classed event (the application's HideKbd) goes to the
+ * superclass: the keyboard closes without the application told
+ */
+@method GenPenInputControlClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+    dword size;
+    const InteractionCommand *ic;
+
+    if (whereTo == TO_SELF && event &&
+	ObjGetMessageInfo(event, &dest) == MSG_GEN_GUP_INTERACTION_COMMAND &&
+	(ic = ObjGetMessageParams(event, &size)) != NULL &&
+	size >= sizeof(*ic)) {
+	InteractionCommand cmd = *ic;
+
+	ObjFreeMessage(event);
+	(void) @callsuper oself::GenPenInputControlClass::MSG_GEN_GUP_INTERACTION_COMMAND(cmd);
+	return;
+    }
+    @callsuper();
+}
+
+/* GenPenInputControlGupInteractionCommand: dismissed by the user (not
+ * because it was disabled), the application told */
+@method GenPenInputControlClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    Boolean r = @callsuper();
+
+    if (command == IC_DISMISS &&
+	!ObjVarFindData(oself, ATTR_GEN_PEN_INPUT_CONTROL_INITIATE_WHEN_ENABLED))
+	(void) UserCallApplication(MSG_GEN_APPLICATION_FLOATING_KEYBOARD_CLOSED,
+				   NULL, 0, NULL, 0);
+    return r;
+}
+
+/*
+ * GenPenInputControlNotifyWithDataBlock: not the floating keyboard: its
+ * main view enabled while its own window has the focus
+ * (GWNT_FOCUS_WINDOW_KBD_STATUS; the asm asked its win group, which is
+ * the controller itself)
+ */
+@method GenPenInputControlClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (!ObjVarFindData(oself, ATTR_GEN_PEN_INPUT_CONTROL_IS_FLOATING_KEYBOARD) &&
+	manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_FOCUS_WINDOW_KBD_STATUS) {
+	Boolean enable = FALSE;
+	optr view;
+
+	if (data) {
+	    NotifyFocusWindowKbdStatus *n = MemLock(data);
+
+	    /* (its win group: itself, always a dialog) */
+	    enable = n->NFWKS_focusWindow == oself;
+	    MemUnlock(data);
+	}
+	view = @call oself::MSG_GEN_PEN_INPUT_CONTROL_GET_MAIN_VIEW();
+	if (view) {
+	    if (enable)
+		@call view::MSG_GEN_SET_ENABLED(VUM_NOW);
+	    else
+		@call view::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	}
+    }
+    @callsuper();
+}
+
+/*
+ * GenPenInputControlSetDisabled: disabled while the keyboard is to be
+ * shown: brought up again when enabled
+ * (ATTR_GEN_PEN_INPUT_CONTROL_INITIATE_WHEN_ENABLED)
+ */
+@method GenPenInputControlClass, MSG_GEN_SET_NOT_ENABLED
+{
+    (void) ObjVarDeleteData(oself,
+			    ATTR_GEN_PEN_INPUT_CONTROL_INITIATE_WHEN_ENABLED);
+    if (uiDisplayKeyboard)
+	(void) ObjVarAddData(oself,
+			     ATTR_GEN_PEN_INPUT_CONTROL_INITIATE_WHEN_ENABLED |
+			     VDF_SAVE_TO_STATE, 0);
+    @callsuper();
+}
+
+/* GenPenInputControlSetEnabled: brought up again if it was up when
+ * disabled and its application still wants the keyboard */
+@method GenPenInputControlClass, MSG_GEN_SET_ENABLED
+{
+    optr app;
+
+    @callsuper();
+    if (!ObjVarFindData(oself,
+			ATTR_GEN_PEN_INPUT_CONTROL_INITIATE_WHEN_ENABLED) ||
+	!uiDisplayKeyboard)
+	return;
+    app = GeodeGetAppObject(0);
+    if (!app || @call app::MSG_META_GET_VAR_DATA(
+		    TEMP_GEN_APPLICATION_FLOATING_KEYBOARD_INFO, 0, NULL) ==
+		(word) -1)
+	return;
+    (void) ObjVarDeleteData(oself,
+			    ATTR_GEN_PEN_INPUT_CONTROL_INITIATE_WHEN_ENABLED);
+    @call oself::MSG_GEN_INTERACTION_INITIATE();
+    /* placed where it was kept visible: no more */
+    @call oself::MSG_GEN_PEN_INPUT_CONTROL_RESET_CONSTRAIN();
+}
