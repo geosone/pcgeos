@@ -12,10 +12,8 @@
  *     screen's (GUQT_SCREEN; MSG_SPEC_GUP_QUERY_VIS_PARENT returns the
  *     optr only);
  *   - SGQT_BUILD_INFO: the OLBuildFlags come and go in GRP_bp;
- *   - not yet: the express menu (its entries, OLAppTaskItemClass:
- *     MSG_NOTIFY_EXPRESS_MENU_CHANGE goes to the superclass only),
- *     the print screen (not in Motif), the animated busy pointer (not
- *     in Motif).
+ *   - not here: the print screen (not in Motif), the animated busy
+ *     pointer (not in Motif).
  */
 @include "cGeode.goh"
 @include "cutilsMacro.goh"
@@ -733,15 +731,185 @@ static word GCNListItems(optr oself, word listType, optr *items, word max)
     SpecGetDisplayScheme(displayScheme);
 }
 
-/* the express menu's entries: not yet */
-@extern method OLApplicationClass, MSG_GEN_APPLICATION_SET_TASK_ENTRY_MONIKER
+/* ---------------------------------------------------------------------
+ * The application's entries in the express menus (OLAI_appMenuItems: a
+ * chunk array of CreateExpressMenuControlItemResponseParams)
+ * ------------------------------------------------------------------- */
+
+/* AppMenuItem: the entry i (copied), FALSE past the last */
+static Boolean AppMenuItem(optr oself, word i,
+			   CreateExpressMenuControlItemResponseParams *e)
 {
-    (void) entryMoniker;
+    ChunkHandle arr = App(oself)->OLAI_appMenuItems;
+    optr a;
+    word sz;
+
+    if (!arr)
+	return FALSE;
+    a = ConstructOptr(OptrToHandle(oself), arr);
+    if (i >= ChunkArrayGetCount(a))
+	return FALSE;
+    *e = *(CreateExpressMenuControlItemResponseParams *)
+	ChunkArrayElementToPtr(a, i, &sz);
+    return TRUE;
 }
 
+/*
+ * OLApplicationExpressMenuChange: a new express menu makes an item for
+ * the application in its GEOS tasks list; a destroyed one's item is
+ * destroyed (by the menu) and forgotten
+ */
+@extern method OLApplicationClass, MSG_NOTIFY_EXPRESS_MENU_CHANGE
+{
+    CreateExpressMenuControlItemResponseParams e;
+    word i;
+
+    if (type == GCNEMNT_CREATED) {
+	CreateExpressMenuControlItemParams p;
+
+	memset(&p, 0, sizeof(p));
+	p.CEMCIP_feature = CEMCIF_GEOS_TASKS_LIST;
+	p.CEMCIP_class = (ClassStruct *) &OLAppTaskItemClass;
+	p.CEMCIP_itemPriority = CEMCIP_STANDARD_PRIORITY;
+	p.CEMCIP_responseMessage =
+	    MSG_OL_APPLICATION_GEOS_TASKS_LIST_ITEM_CREATED;
+	p.CEMCIP_responseDestination = oself;
+	p.CEMCIP_field = @call oself::MSG_GEN_FIND_PARENT();
+	@send affectedExpressMenuControl::
+	    MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(p);
+    } else {
+	for (i = 0; AppMenuItem(oself, i, &e); i++) {
+	    if (e.CEMCIRP_expressMenuControl != affectedExpressMenuControl)
+		continue;
+	    {
+		optr a = ConstructOptr(OptrToHandle(oself),
+				       App(oself)->OLAI_appMenuItems);
+		word sz;
+
+		ChunkArrayDelete(a, ChunkArrayElementToPtr(a, i, &sz));
+	    }
+	    @send affectedExpressMenuControl::
+		MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(
+		    e.CEMCIRP_newItem, VUM_NOW);
+	    break;
+	}
+    }
+    @callsuper();
+}
+
+/*
+ * OLApplicationSetTaskEntryMoniker: the text of the moniker given (the
+ * best of a list) to each entry, in a block of its own sent along: the
+ * items are run by the express menus' threads, and a call could
+ * deadlock (CopyTextMonikerToListEntry)
+ */
+@extern method OLApplicationClass, MSG_GEN_APPLICATION_SET_TASK_ENTRY_MONIKER
+{
+    CreateExpressMenuControlItemResponseParams e;
+    word i;
+
+    for (i = 0; AppMenuItem(oself, i, &e); i++) {
+	optr m;
+	word size;
+	MemHandle b;
+
+	if (!OptrToHandle(entryMoniker))
+	    continue;
+	m = VisFindMoniker(entryMoniker, VMS_TEXT << VMSF_STYLE_OFFSET, 0,
+			   (DisplayType) (UserGetDisplayType() >> 8));
+	if (!OptrToHandle(m))
+	    continue;
+	ObjLockObjBlock(OptrToHandle(m));
+	size = LMemGetChunkSize(m);
+	b = MemAlloc(size, HF_DYNAMIC, HAF_STANDARD_LOCK);
+	if (b) {
+	    MemModifyFlags(b, HF_SHARABLE, 0);
+	    memcpy(MemDeref(b), LMemDeref(m), size);
+	    MemUnlock(b);
+	}
+	MemUnlock(OptrToHandle(m));
+	if (b)
+	    @send e.CEMCIRP_newItem::MSG_OL_APP_TASK_ITEM_SET_MONIKER(b);
+    }
+}
+
+/*
+ * OLApplicationUpdateTaskEntry: each entry told the application and its
+ * field's window, and selected (after any clearing) if the application
+ * has the focus
+ */
 @extern method OLApplicationClass, MSG_OL_APP_UPDATE_TASK_ENTRY
 {
-    (void) hasFocus;
+    CreateExpressMenuControlItemResponseParams e;
+    WindowHandle fw = pself->OLAI_fieldWin;
+    word i;
+
+    for (i = 0; AppMenuItem(oself, i, &e); i++) {
+	@send e.CEMCIRP_newItem::MSG_OL_APP_TASK_ITEM_SET_OPERATING_PARAMS(
+	    oself, fw);
+	if (hasFocus)
+	    @send, forceQueue e.CEMCIRP_newItem::
+		MSG_OL_APP_TASK_ITEM_SET_EXCLUSIVE(TRUE);
+	else
+	    @send, forceQueue, insertAtFront e.CEMCIRP_newItem::
+		MSG_OL_APP_TASK_ITEM_SET_EXCLUSIVE(FALSE);
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * OLAppTaskItemClass (copenAppCommon.asm)
+ * ------------------------------------------------------------------- */
+
+@extern method OLAppTaskItemClass, MSG_OL_APP_TASK_ITEM_SET_OPERATING_PARAMS
+{
+    pself->OLATI_appObj = appObj;
+    pself->OLATI_parentWin = parentWin;
+}
+
+/* OLAppTaskItemSetMoniker: the text of the moniker in the block */
+@extern method OLAppTaskItemClass, MSG_OL_APP_TASK_ITEM_SET_MONIKER
+{
+    VisMoniker *vm = MemLock(monikerBlock);
+
+    (void) pself;
+    (void) @call oself::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+	(const char *) vm + VMWT_text, VUM_NOW);
+    MemFree(monikerBlock);
+}
+
+/* OLAppTaskItemSetExclusive: selected in its list (lost: nothing; the
+ * application gaining the target sets its own) */
+@extern method OLAppTaskItemClass, MSG_OL_APP_TASK_ITEM_SET_EXCLUSIVE
+{
+    word id;
+    EventHandle ev;
+
+    (void) pself;
+    if (!set)
+	return;
+    id = @call oself::MSG_GEN_ITEM_GET_IDENTIFIER();
+    ev = @record GenItemGroupClass::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	id, FALSE);
+    @call oself::MSG_META_SEND_CLASSED_EVENT(ev, (TravelOption) TO_GEN_PARENT);
+}
+
+/* OLAppTaskItemNotifyTaskSelected: the application's geode raised in
+ * its field, then the application told */
+@extern method OLAppTaskItemClass, MSG_META_NOTIFY_TASK_SELECTED
+{
+    optr app = pself->OLATI_appObj;
+    struct {
+	GeodeHandle g; Handle l; WindowHandle w;
+    } p;
+
+    if (!OptrToHandle(app))
+	return;
+    p.g = MemOwner(OptrToHandle(app));
+    p.l = p.g;
+    p.w = pself->OLATI_parentWin;
+    (void) UserCallSystem(MSG_GEN_SYSTEM_BRING_GEODE_TO_TOP, &p, sizeof(p),
+			  NULL, 0);
+    @send, forceQueue app::MSG_META_NOTIFY_TASK_SELECTED();
 }
 
 /* OLAppSendToFlow: the mouse's state is the flow object's */

@@ -7095,8 +7095,7 @@ are left out), the constants, the variables and the routines.
   a dialog, the menu center, mnemonics, the default
   focus broadcast. The other window and gadget classes (and so the windows of
   an application, its standard dialogs, the navigation between its
-  windows, the menu bar); the application's express menu entries
-  (`OLAppTaskItemClass`); the beep of an unwanted key (no sound driver
+  windows, the menu bar); the beep of an unwanted key (no sound driver
   in C); the task bar; the field's background picture; the
   options of a field's own category (the specific UI reads `[ui]`);
   the document control's variables.
@@ -8868,8 +8867,19 @@ the PCX files (`Art/`).
       `OLBaseWinAdjustTitleBoundsForExpressToolArea`. Without it, a
       primary's title bar lost the express gap whenever its header
       geometry was done again.
-  - Not yet: the applications' items in the running applications list
-    (`copenAppCommon`).
+  - The applications' items in the GEOS tasks lists (`copenAppAttDet`,
+    `copenAppCommon`, `OLAppTaskItemClass`):
+    - An application asks every express menu for an item when it is
+      built, and a new express menu makes one for it. The item carries
+      the text of the application's moniker and is selected while the
+      application has the target.
+    - Chosen, the item raises the application's geode and tells the
+      application.
+    - The default launcher's item stays not usable, because "Return
+      to" stands for it.
+    - On detach the items go.
+    - Port32: the item's response comes as a pointer to
+      `CreateExpressMenuControlItemResponseParams`.
   - `eMenuC.goh` (Port32) makes the class enabled by default, as
     `eMenuC.uih` does. GenControl's default is not enabled, and the
     express menu gets no notifications that would enable it.
@@ -8917,6 +8927,14 @@ Steps 423 to 425: the field's express menu.
   primary's title, after the system menu's button. Step 11 checks that
   the title bar leaves room for it.
 - The toggle opens the menu and closes it again; Ctrl+Esc opens it.
+- Step 422 (before the test's express menu goes) and step 426: the
+  test application's item in the GEOS tasks list of the test's express
+  menu is an
+  `OLAppTaskItemClass` for the application, usable, named "Boot" and
+  selected. The application made it when that menu announced itself
+  (`GCNEMNT_CREATED`). Chosen, the item tells the application. The
+  field's menu has no item: its default features (as in the asm) have
+  no GEOS tasks list.
 - The test takes this menu off the system's GCN lists too.
 - The DOS reference runs with the task bar, which puts the express
   menu at the lower left. The port has no task bar yet, so its menu

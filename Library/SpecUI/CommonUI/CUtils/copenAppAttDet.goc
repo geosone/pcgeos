@@ -11,8 +11,9 @@
  *     (MSG_VIS_QUERY_WINDOW; MSG_SPEC_GUP_QUERY_VIS_PARENT returns the
  *     optr only);
  *   - GeodeSetUIData is not set (a word; nothing reads it);
- *   - not yet: the application's entries in the express menus
- *     (OLAppTaskItemClass, MSG_OL_APPLICATION_ADD_TO_FIELD_TASK_LIST).
+ *   - the application's entries in the express menus: the item an
+ *     express menu made comes back as a pointer to the response
+ *     parameters (MSG_OL_APPLICATION_GEOS_TASKS_LIST_ITEM_CREATED).
  */
 @include "cGeode.goh"
 @include <Internal/flowC.goh>
@@ -20,6 +21,7 @@
 @include <Objects/gInterC.goh>
 
 @classdecl OLApplicationClass, neverSaved;
+@classdecl OLAppTaskItemClass, discardOnSave;
 
 /* copenAppMisc.goc: the standard dialogs */
 @extern method OLApplicationClass, MSG_GEN_APPLICATION_BUILD_STANDARD_DIALOG;
@@ -76,6 +78,11 @@
 @extern method OLApplicationClass, MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME;
 @extern method OLApplicationClass, MSG_GEN_APPLICATION_SET_TASK_ENTRY_MONIKER;
 @extern method OLApplicationClass, MSG_OL_APP_UPDATE_TASK_ENTRY;
+@extern method OLApplicationClass, MSG_NOTIFY_EXPRESS_MENU_CHANGE;
+@extern method OLAppTaskItemClass, MSG_OL_APP_TASK_ITEM_SET_OPERATING_PARAMS;
+@extern method OLAppTaskItemClass, MSG_OL_APP_TASK_ITEM_SET_MONIKER;
+@extern method OLAppTaskItemClass, MSG_OL_APP_TASK_ITEM_SET_EXCLUSIVE;
+@extern method OLAppTaskItemClass, MSG_META_NOTIFY_TASK_SELECTED;
 @extern method OLApplicationClass, MSG_VIS_VUP_TERMINATE_ACTIVE_MOUSE_FUNCTION;
 @extern method OLApplicationClass, MSG_VIS_VUP_GET_MOUSE_STATUS;
 @extern method OLApplicationClass, MSG_VIS_VUP_BUMP_MOUSE;
@@ -277,8 +284,21 @@ static void OLAppReleaseSomething(optr oself, MetaAlterFTVMCExclFlags f)
     pself->VI_link.LP_next = vp | LP_IS_PARENT;
     WinGeodeSetParentObj(MemOwner(OptrToHandle(oself)), vp);
 
-    /* the application's entry in its field's task list: not yet (the
-     * express menu is not ported) */
+    /* the application's entry in the GEOS tasks lists of its field's
+     * express menus (not in strict compatibility mode; once; not for an
+     * application going away or not for the user; not for the UI's,
+     * under the screen) */
+    if (!(FlowGetUIButtonFlags() & UIBF_SPECIFIC_UI_COMPATIBLE) &&
+	!App(oself)->OLAI_appMenuItems &&
+	!(GenApp(oself)->GAI_states & (AS_DETACHING |
+				       AS_NOT_USER_INTERACTABLE))) {
+	optr p = @call oself::MSG_GEN_FIND_PARENT();
+
+	if (OptrToHandle(p) &&
+	    @call p::MSG_META_IS_OBJECT_IN_CLASS(
+				(ClassStruct *) &GenFieldClass))
+	    @call oself::MSG_OL_APPLICATION_ADD_TO_FIELD_TASK_LIST(p);
+    }
     GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_HOST_NOTIFICATIONS);
 }
 
@@ -288,14 +308,84 @@ static void OLAppReleaseSomething(optr oself, MetaAlterFTVMCExclFlags f)
     @callsuper();
 }
 
-/* the express menu's entries: not yet */
-@method OLApplicationClass, MSG_OL_APPLICATION_ADD_TO_FIELD_TASK_LIST
+/*
+ * CheckIfDefaultLauncherForField: the application is the field's
+ * default launcher (the express menus have "Return to" it)
+ */
+static Boolean CheckIfDefaultLauncherForField(optr oself)
 {
-    (void) field;
+    GeodeToken field, ours;
+    optr p;
+
+    if (!(SpecGetExpressOptions() & UIEO_RETURN_TO_DEFAULT_LAUNCHER))
+	return FALSE;
+    p = @call oself::MSG_GEN_FIND_PARENT();
+    if (!OptrToHandle(p) ||
+	@call p::MSG_META_GET_VAR_DATA(TEMP_GEN_FIELD_DEFAULT_LAUNCHER_ID,
+				       sizeof(field), &field) !=
+	sizeof(field))
+	return FALSE;
+    GeodeGetInfo(MemOwner(OptrToHandle(oself)), GGIT_TOKEN_ID, &ours);
+    return memcmp(&field, &ours, sizeof(field)) == 0;
 }
 
+/*
+ * OLApplicationAddToFieldTaskList: an item for the application asked of
+ * every express menu (for the field's GEOS tasks list; the item comes
+ * back in MSG_OL_APPLICATION_GEOS_TASKS_LIST_ITEM_CREATED); then on the
+ * list of the express menus' changes, for the express menus to come
+ */
+@method OLApplicationClass, MSG_OL_APPLICATION_ADD_TO_FIELD_TASK_LIST
+{
+    CreateExpressMenuControlItemParams p;
+    EventHandle ev;
+
+    (void) pself;
+    memset(&p, 0, sizeof(p));
+    p.CEMCIP_feature = CEMCIF_GEOS_TASKS_LIST;
+    p.CEMCIP_class = (ClassStruct *) &OLAppTaskItemClass;
+    p.CEMCIP_itemPriority = CEMCIP_STANDARD_PRIORITY;
+    p.CEMCIP_responseMessage =
+	MSG_OL_APPLICATION_GEOS_TASKS_LIST_ITEM_CREATED;
+    p.CEMCIP_responseDestination = oself;
+    p.CEMCIP_field = field;
+    ev = @record null::MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(p);
+    (void) GCNListSend(MANUFACTURER_ID_GEOWORKS,
+		       GCNSLT_EXPRESS_MENU_OBJECTS, ev, 0, 0);
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_EXPRESS_MENU_CHANGE);
+}
+
+/*
+ * OLApplicationGEOSTasksListItemCreated: the new item usable (not for
+ * the default launcher: it has "Return to", but its item is still
+ * there to clear the selection), kept with its express menu; its
+ * moniker the application's; selected if the application is the
+ * field's target
+ */
 @method OLApplicationClass, MSG_OL_APPLICATION_GEOS_TASKS_LIST_ITEM_CREATED
 {
+    CreateExpressMenuControlItemResponseParams r = *p;
+    CreateExpressMenuControlItemResponseParams *e;
+    ChunkHandle arr;
+    optr field, target = NullOptr;
+
+    (void) pself;
+    if (!CheckIfDefaultLauncherForField(oself))
+	@send r.CEMCIRP_newItem::MSG_GEN_SET_USABLE(VUM_NOW);
+    arr = App(oself)->OLAI_appMenuItems;
+    if (!arr) {
+	arr = ChunkArrayCreate(OptrToHandle(oself), sizeof(r), 0,
+			       OCF_IGNORE_DIRTY);
+	App(oself)->OLAI_appMenuItems = arr;
+    }
+    e = ChunkArrayAppend(ConstructOptr(OptrToHandle(oself), arr), 0);
+    *e = r;
+    @call oself::MSG_GEN_APPLICATION_SET_TASK_ENTRY_MONIKER(
+	ConstructOptr(OptrToHandle(oself), GenApp(oself)->GI_visMoniker));
+    field = @call oself::MSG_GEN_FIND_PARENT();
+    if (OptrToHandle(field))
+	(void) @call field::MSG_META_GET_TARGET_EXCL(&target);
+    @call oself::MSG_OL_APP_UPDATE_TASK_ENTRY(target == oself);
 }
 
 /* OLApplicationOpenWin: the field's window is the application's; the
@@ -360,7 +450,27 @@ static ChunkHandle GetUserDoDialogsList(optr oself)
 @method OLApplicationClass, MSG_GEN_APPLICATION_DETACH_PENDING
 {
     @call oself::MSG_GEN_APPLICATION_REMOVE_ALL_BLOCKING_DIALOGS();
-    App(oself)->OLAI_appMenuItems = 0;	/* (none made yet) */
+    /* the entries in the express menus destroyed (by their menus) */
+    {
+	ChunkHandle arr = App(oself)->OLAI_appMenuItems;
+
+	App(oself)->OLAI_appMenuItems = 0;
+	if (arr) {
+	    optr a = ConstructOptr(OptrToHandle(oself), arr);
+	    word i, n = ChunkArrayGetCount(a);
+
+	    for (i = 0; i < n; i++) {
+		CreateExpressMenuControlItemResponseParams e, *ep;
+		word sz;
+
+		ep = ChunkArrayElementToPtr(a, i, &sz);
+		e = *ep;
+		@send e.CEMCIRP_expressMenuControl::
+		    MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(
+			e.CEMCIRP_newItem, VUM_NOW);
+	    }
+	}
+    }
     GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
 		  GCNSLT_EXPRESS_MENU_CHANGE);
     @call oself::MSG_GEN_APPLICATION_IGNORE_INPUT();

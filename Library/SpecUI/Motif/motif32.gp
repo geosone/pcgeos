@@ -99,6 +99,7 @@ export OLWindowListItemClass
 export WindowListDialogClass
 export WindowListListClass
 export ToolAreaClass
+export OLAppTaskItemClass
 export TaskBarListClass
 export SysTrayInteractionClass
 export TaskBarMenuClass
