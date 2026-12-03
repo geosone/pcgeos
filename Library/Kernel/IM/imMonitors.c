@@ -22,7 +22,7 @@
  * the window system (WinMovePtr); a button, key or wheel event first
  * makes sure the UI knows the window under the pointer
  * (WinEnsureChangeNotification).  Not yet: the screen saver (it
- * unblanked here), the move/resize xor, pen and ink.  The
+ * unblanked here), the move/resize xor.  The ink is in imPen.c.  The
  * repeated keys are not thinned out when handles run short.
  */
 #include "kernelC.h"
@@ -422,6 +422,15 @@ static void Send(const ImEvent *ev, word flags)
 	wp.IWP_yPosition = ev->IE_dx;
 	wp.IWP_inputState = ev->IE_bp;
 	CObjMessageP(flags, od, ev->IE_message, &wp, sizeof(wp), NULL, 0);
+	return;
+    }
+    if (ev->IE_message == KMSG_META_NOTIFY_WITH_DATA_BLOCK) {
+	/* the ink (imPen.c): the block is a handle, in si */
+	struct { word cx, dx; MemHandle data; } np;
+	np.cx = ev->IE_cx;
+	np.dx = ev->IE_dx;
+	np.data = ev->IE_si;
+	CObjMessageP(flags, od, ev->IE_message, &np, sizeof(np), NULL, 0);
 	return;
     }
     p.cx = ev->IE_cx;

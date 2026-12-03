@@ -413,6 +413,16 @@ typedef struct {
      * more text; 128 the dialog down again */
     word		UBS_tview;
     sword		UBS_tviewOrg;	/* the second view's origin (y) */
+    /* pen mode (steps 450 to 452, the "pen" variant): 1 pen mode on,
+     * 2 the ink view's window up; 4 a stroke of ink came to the object
+     * in the view, 8 as one stroke of its points, 16 within the view's
+     * window on the screen; 32 a second stroke came as more ink; 64 the
+     * dialog down again */
+    word		UBS_pen;
+    sword		UBS_penWin[4];	/* the ink view's window (screen) */
+    word		UBS_inks;	/* GWNT_INK at UBInkObj */
+    word		UBS_inkPoints, UBS_inkStrokes;
+    sword		UBS_inkBounds[4];
 } UBState;
 
 UBState ubState;
@@ -807,6 +817,40 @@ static word ubQT[8], ubQTn;
     if (ubQTn < 8)
 	ubQT[ubQTn] = quickTransferCursor;
     ubQTn++;
+}
+
+/* in the view of pen mode (UBInkView): takes ink and counts it */
+@class UBInkObjClass, VisClass;
+@endc
+@classdecl UBInkObjClass;
+
+@method UBInkObjClass, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK
+{
+    VisObjectHandlesInkReply(oself, data);
+}
+
+/* the ink: its points and strokes, its bounds on the screen */
+@method UBInkObjClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (manufID == MANUFACTURER_ID_GEOWORKS && notificationType == GWNT_INK &&
+	data) {
+	InkHeader *h = MemLock(data);
+	InkPoint *pt = &h->IH_data;
+	word i, strokes = 0;
+
+	for (i = 0; i < h->IH_count; i++)
+	    if (pt[i].IP_x & IXC_TERMINATE_STROKE)
+		strokes++;
+	ubState.UBS_inks++;
+	ubState.UBS_inkPoints = h->IH_count;
+	ubState.UBS_inkStrokes = strokes;
+	ubState.UBS_inkBounds[0] = h->IH_bounds.R_left;
+	ubState.UBS_inkBounds[1] = h->IH_bounds.R_top;
+	ubState.UBS_inkBounds[2] = h->IH_bounds.R_right;
+	ubState.UBS_inkBounds[3] = h->IH_bounds.R_bottom;
+	MemUnlock(data);
+    }
+    @callsuper();
 }
 
 /* the output of the color selector: the colors it is told */
@@ -1498,6 +1542,32 @@ static word ubColorOuts;
     HINT_FIXED_SIZE = { SST_PIXELS | 120, SST_LINES_OF_TEXT | 2, 0 };
 }
 @end UBScrollUI;
+/* pen mode: a view whose presses are ink, an object in it that takes
+ * the ink */
+@start UBInkUI, notDetachable;
+@object GenInteractionClass UBInkDlg = {
+    GI_visMoniker = "Ink";
+    GI_comp = @UBInkView;
+    GI_link = @UBPrimary;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    GII_visibility = GIV_DIALOG;
+}
+@object GenViewClass UBInkView = {
+    GVI_content = UBInkContent;
+    GVI_docBounds = {0, 0, 160, 80};
+    GVI_inkType = GVIT_PRESSES_ARE_INK;
+    HINT_FIXED_SIZE = { SST_PIXELS | 160, SST_PIXELS | 80, 0 };
+}
+@object VisContentClass UBInkContent = {
+    VCNI_attrs = VCNA_VIEW_DOC_BOUNDS_SET_MANUALLY;
+    VCI_comp = @UBInkObj;
+    VCI_geoAttrs = VCGA_CUSTOM_MANAGE_CHILDREN;
+}
+@object UBInkObjClass UBInkObj = {
+    VI_bounds = {0, 0, 160, 80};
+    VI_optFlags = @default & ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+}
+@end UBInkUI;
 @start UBTabUI, notDetachable;
 @object GenInteractionClass UBTabDlg = {
     GI_visMoniker = "Tabs";
@@ -8428,6 +8498,47 @@ static void UBClickMenu(word n)
 	(void) @call UBScrollDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	if (!UBRealized(@UBScrollDlg))
 	    ubState.UBS_tview |= 128;
+	break;
+    }
+    case 450: {
+	/* pen mode: the dialog of the ink view up, its window */
+	WindowHandle w;
+	Rectangle r;
+
+	ubState.UBS_pen = SysGetPenMode() ? 1 : 0;
+	ubState.UBS_inks = 0;
+	@call UBInkDlg::MSG_GEN_INTERACTION_INITIATE();
+	w = @call UBInkView::MSG_GEN_VIEW_GET_WINDOW();
+	if (!w)
+	    break;
+	WinGetWinScreenBounds(w, &r);
+	ubState.UBS_penWin[0] = r.R_left;
+	ubState.UBS_penWin[1] = r.R_top;
+	ubState.UBS_penWin[2] = r.R_right;
+	ubState.UBS_penWin[3] = r.R_bottom;
+	ubState.UBS_pen |= 2;
+	break;
+    }
+    case 451: {
+	/* (the test drew a stroke on it, the pen up long enough) */
+	const sword *b = ubState.UBS_inkBounds, *w = ubState.UBS_penWin;
+
+	if (ubState.UBS_inks == 1 && ubState.UBS_inkPoints >= 4)
+	    ubState.UBS_pen |= 4;
+	if (ubState.UBS_inkStrokes == 1)
+	    ubState.UBS_pen |= 8;
+	if (b[0] >= w[0] - 2 && b[2] <= w[2] + 2 && b[1] >= w[1] - 2 &&
+	    b[3] <= w[3] + 2 && b[0] < b[2] && b[1] < b[3])
+	    ubState.UBS_pen |= 16;
+	break;
+    }
+    case 452: {
+	/* (a second stroke) as more ink; down again */
+	if (ubState.UBS_inks == 2 && ubState.UBS_inkStrokes == 1)
+	    ubState.UBS_pen |= 32;
+	(void) @call UBInkDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	if (!UBRealized(@UBInkDlg))
+	    ubState.UBS_pen |= 64;
 	break;
     }
     case 446: {

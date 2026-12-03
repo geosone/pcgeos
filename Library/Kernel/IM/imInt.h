@@ -97,6 +97,9 @@ void ImXorMethod(void *pself, optr oself, Message m, void *params,
 		 void *reply);
 void ImUpdateScreenXor(word bp, sword *x, sword *y);
 void ImXorButton(word bp);
+/* imPen.c: the messages of pen mode */
+void ImPenMethod(void *pself, optr oself, Message m, void *params,
+		 void *reply);
 void ImInitScreenSaver(void);
 Boolean MaybeUnblankScreens(void);
 void ImScreenSaverMethod(void *pself, optr oself, Message m, void *params,

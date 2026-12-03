@@ -217,6 +217,7 @@ GeodeHandle KernelBoot(const char *topHostPath, const char *cmdTail,
     GrLoadFontDrivers();
     GrInitDefaultFont();
     LoadMemVid();
+    BootLoadPenDefaults();
     KernelImInit();
     BootLoadKeyboardDriver();
     KernelImStart();

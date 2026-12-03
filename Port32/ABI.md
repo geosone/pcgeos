@@ -3335,6 +3335,33 @@ It checks:
 ctest `driver.keyboard` covers the way from the HID event to
 `MSG_META_KBD_CHAR`.
 
+**Pen mode** (`imPen.c` beside `imPen.asm`). The boot reads `[system]
+penBased`, `inkTimeout`, `penWidth` and `autoCursorCentering`
+(`BootLoadPenDefaults`); `SysGetPenMode` answers from them.
+- `ImStartPenMode` and `ImEndPenMode` are what the UI calls. `ImEndPenMode`
+  queues `MSG_IM_EXIT_PEN_MODE`.
+- The ink monitor sits at `ML_INK` (80), after the pointer combination.
+  It collects points in a circular buffer, draws them into a
+  transparent root window over the pointer's, and keeps or gives up a
+  save under area through the pointer's video driver.
+- `ImInkReply(gstate, brushSize, callback)` takes the flow's answer.
+  The asm passed it in registers; the C kernel queues
+  `MSG_IM_INK_REPLY_POSITIVE` or `_NEGATIVE` with `ImInkReplyParams`
+  (`im.h`). The gesture callback is a C function
+  `Boolean (Point *points, word numPoints, word numStrokes)`.
+- The ink goes out as `MSG_META_NOTIFY_WITH_DATA_BLOCK` with
+  `GWNT_INK`. Its block handle travels in the event's `si`. The output
+  gets `{word cx, dx; MemHandle data}`. `MSG_IM_INK_TIMEOUT` carries the
+  timer id in `bp`, as other timer events do.
+- Erasing the ink asks the UI to redraw: `MSG_IM_REDRAW_AREA` in the
+  IM, then `MSG_META_INVAL_BOUNDS` to the UI with `ImRedrawAreaParams`.
+  The UI declares it as `MSG_META_P32_INVAL_BOUNDS(InvalBoundsParams *)`
+  (`uProcC.goh`) and calls `WinInvalTree`.
+- The window is opened with `WCF_TRANSPARENT | WCF_PLAIN`. The C
+  `WinOpen` takes the color flags unshifted.
+- The video driver is the system's default, not one remembered by
+  `ImSetPtrWin`.
+
 ## 13k. Graphics (`Library/Kernel/Graphics`, P6)
 
 **Regions** (`graphicsRegion.c` beside `graphicsRegion.asm`) are the
@@ -5159,6 +5186,16 @@ visual classes of `Library/User/Vis`:
   - Input held up (`MSG_VIS_CONTENT_HOLD_UP_INPUT_FLOW`) waits in a
     queue of the flow object, pointer events combined, and goes to the
     front of the thread's queue when let go.
+  - Ink, in pen mode: a press of the first button alone is held up.
+    The active or implied grab is asked with
+    `MSG_META_QUERY_IF_PRESS_IS_INK`, which is forced onto the queue
+    without a return value. The answer comes back by
+    `MSG_GEN_APPLICATION_INK_QUERY_REPLY` and then `MSG_FLOW_INK_REPLY`.
+    The flow passes it to `ImInkReply` and lets the input go. The ink
+    (`GWNT_INK`) goes to the grab that wanted it (`FI_inkDestination`,
+    an `InkGrab {optr IG_OD; GStateHandle IG_gState}`). Holding the
+    button down without moving starts ink as well
+    (`MSG_FLOW_INK_PRESS_AND_HOLD_TIMEOUT(dword tick, word timerID)`).
   - `MSG_FLOW_SET_MODAL_GEODE`/`_GET_MODAL_GEODE`,
     `MSG_FLOW_SET_SCREEN` (the video driver of the pointer's screen;
     the pointer image updated and shown),
@@ -5237,8 +5274,15 @@ visual classes of `Library/User/Vis`:
       its parameter is a pointer to the caller's structure;
     - `MSG_VIS_CONTENT_TEST_IF_ACTIVE_OR_IMPLIED_WIN` returns the asm's
       carry: FALSE for the window of the active (else implied) grab;
-    - not yet: ink (`MSG_META_NOTIFY_WITH_DATA_BLOCK` with `GWNT_INK`
-      needs `VisCallChildrenInBounds`), the end of a quick transfer
+    - ink: `MSG_META_NOTIFY_WITH_DATA_BLOCK` with `GWNT_INK` goes to
+      the child under the ink's bounds (`VisCallChildrenInBounds` with
+      `MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`). The child that answers is
+      in the new field `VCCIBF_object` of
+      `VisCallChildrenInBoundsFrame`, because an optr does not fit into
+      `VCCIBF_data1`/`data2`. `VisCallChildrenInBounds(optr, Message,
+      VisCallChildrenInBoundsFrame *)` and `VisObjectHandlesInkReply(optr,
+      VisCallChildrenInBoundsFrame *)` are exported C routines (`visC.goh`);
+    - not yet: the end of a quick transfer
       (`ClipboardHandleEndMoveCopy`), the sound for an unwanted press,
       the EC messages `MSG_VIS_VUP_EC_ENSURE_*`; `CLASSF_DISCARD_ON_SAVE`
       (goc has no keyword for it; nothing is saved to state yet).
@@ -5445,6 +5489,10 @@ visual classes of `Library/User/Vis`:
     and `[secondMouse]`, the system field `SystemField0`
     (`UserMakeScreenFields`), the default field, and the applications
     of `[ui] execOnStartup` and `execOnStartupBG`;
+  - pen mode: with `SysGetPenMode`, the UI loads the handwriting
+    recognition library of `[ui] hwr` (`palm.geo`, `palmec.geo` in EC)
+    from `SP_SYSTEM` and calls `ImStartPenMode`. Without that library,
+    GEOS runs on with ink and no recognition;
   - loading applications: `UserLoadApplication` (the AppLaunchBlock
     prepared and given to the UI, the field told first, the file as a
     full path or in `SP_APPLICATION`, then `SP_SYS_APPLICATION`, the
@@ -6063,7 +6111,7 @@ visual classes of `Library/User/Vis`:
   - in `UserClass`: state files (the delete state files dialog,
     `UserCreateNewStateFile`), undo, overstrike, the activation dialog
     and keyboard accelerator modes, sound, the busy timer, the screen
-    blanker, pen mode and handwriting, the spooler
+    blanker, the spooler
     and mailbox loaded at the start, the help objects, graphical setup
     (`[system] continueSetup`), the clipboard file, the task driver,
     passwords, `MSG_META_INVAL_TREE`, the log, the error box of a launch
@@ -9094,6 +9142,14 @@ driver): the keyboard up on a text object, enabled, a press on the space
 bar types a space. The other `library.ui.boot` runs have no keyboard
 driver: their keys are made without scan codes, which the driver needs
 for the shortcuts of a key (`KS_PHYSICAL`).
+
+ctest `library.ui.boot.pen` (steps 450 to 452) boots with `[system]
+penBased = true` and has no `palm.geo`. A dialog holds a view whose
+presses are ink (`GVIT_PRESSES_ARE_INK`) and a Vis object in its
+content. Two strokes are drawn into the view. Each one comes to the
+object as `GWNT_INK` with its points and bounds, through the
+application, the window, the pane and the content. Then the dialog
+closes. The pen mode ends when the UI exits.
 
 ## 14. Open
 

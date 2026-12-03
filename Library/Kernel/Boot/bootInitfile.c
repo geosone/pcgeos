@@ -1,6 +1,6 @@
 /*
  * bootInitfile.c -- after bootInitfile.asm: BootLoadDriver,
- * BootLoadKeyboardDriver.
+ * BootLoadKeyboardDriver, BootLoadPenDefaults.
  */
 #include "kernelC.h"
 #include "gapi.h"
@@ -43,4 +43,25 @@ void BootLoadKeyboardDriver(void)
     if (!gh)
 	KernelFatal(CANNOT_LOAD_KEYBOARD_DRIVER);
     GeodeSetDefaultDriver(GDDT_KEYBOARD, gh);
+}
+
+/* LoadPenDefaults: [system] penBased (pen mode), inkTimeout (the ticks
+ * the pen is up before the ink goes), penWidth (the brush, as wide as
+ * high), autoCursorCentering */
+void BootLoadPenDefaults(void)
+{
+    Boolean b;
+    word w;
+
+    if (!InitFileReadBoolean("system", "penBased", &b))
+	penBoolean = b ? TRUE : FALSE;
+    if (InitFileReadInteger("system", "inkTimeout", &w))
+	w = 54;
+    penTimeout = w;
+    if (InitFileReadInteger("system", "penWidth", &w))
+	w = 2;
+    inkDefaultWidthAndHeight = (word) (((w & 0xff) << 8) | (w & 0xff));
+    if (InitFileReadBoolean("system", "autoCursorCentering", &b))
+	b = FALSE;
+    autoCenterBoolean = b ? TRUE : FALSE;
 }

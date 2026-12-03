@@ -88,6 +88,9 @@ geos_add_test(library.ui.boot.taskbar test_ui_boot DISPLAY taskbar)
 geos_add_test(library.ui.boot.bg test_ui_boot DISPLAY bg)
 # the floating keyboard (GenPenInputControl) on the keyboard driver
 geos_add_test(library.ui.boot.kbd test_ui_boot DISPLAY kbd)
+# pen mode ([system] penBased): strokes of ink on a view whose presses
+# are ink, without a handwriting library
+geos_add_test(library.ui.boot.pen test_ui_boot DISPLAY pen)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell

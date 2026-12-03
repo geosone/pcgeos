@@ -19,7 +19,9 @@
  * not follow the mouse, only the save under areas under it are checked
  * (DR_VID_CHECK_UNDER).
  *
- * Not yet: re-centering a pen's pointer.
+ * With [system] autoCursorCentering (bootInitfile.c) a new image sends
+ * the pointer to the middle of the screen while no button (pen) is
+ * down and it is not hidden.
  */
 #include "kernelC.h"
 #include "imInt.h"
@@ -112,6 +114,8 @@ void ImSetPtrWin(WindowHandle root, sword x, sword y)
     ImForcePtrMethod();
 }
 
+static void PtrChange(word x, word y, word info);
+
 /* SetPtrImageLow: the image to the driver (NULL: its default) */
 static void SetPtrImageLow(optr image)
 {
@@ -132,6 +136,10 @@ static void SetPtrImageLow(optr image)
 	ShowPtr();
     if (h)
 	MemUnlock(h);
+    if (autoCenterBoolean && !im.hidingPtr && !im.buttonState)
+	PtrChange((word) ((im.screenXMax + im.screenXMin) >> 1),
+		  (word) ((im.screenYMax + im.screenYMin) >> 1),
+		  (word) ((TimerGetCount() & PI_time) | PI_absX | PI_absY));
 }
 
 PtrFlags ImSetPtrFlags(PtrFlags set, PtrFlags clear)

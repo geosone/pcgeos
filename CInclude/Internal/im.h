@@ -249,6 +249,42 @@ extern Boolean ImStartMoveResize(const StartMoveResizeParams *params);
 extern void ImStopMoveResize(void);
 #define MSG_IM_STOP_XOR		(IM_FIRST_MESSAGE + 5)
 #define MSG_IM_START_XOR	(IM_FIRST_MESSAGE + 21)
+/*
+ * Pen mode (imPen.c).  ImStartPenMode adds the ink monitor (TRUE if it
+ * could not); ImEndPenMode takes it away again.  ImInkReply answers
+ * the press the UI was asked about: ink or not, the gstate to draw the
+ * ink through (0: anywhere on the screen; the input manager destroys
+ * it), the brush (width high byte, height low byte; 0: the default)
+ * and a gesture callback (NULL: none), which gets the points, their
+ * number and the number of strokes (GCF_FIRST_CALL in it the first
+ * time) and returns how many of the points are a gesture.
+ */
+typedef Boolean ImGestureCallback(Point *points, word numPoints,
+				  word numStrokes);
+extern Boolean ImStartPenMode(void);
+extern void ImEndPenMode(void);
+extern void ImInkReply(Boolean isInk, GStateHandle gstate, word brushSize,
+		       ImGestureCallback *callback);
+#define MSG_IM_EXIT_PEN_MODE		(IM_FIRST_MESSAGE + 6)
+#define MSG_IM_INK_REPLY_NEGATIVE	(IM_FIRST_MESSAGE + 17)
+#define MSG_IM_INK_REPLY_POSITIVE	(IM_FIRST_MESSAGE + 18)
+#define MSG_IM_INK_TIMEOUT		(IM_FIRST_MESSAGE + 19)
+#define MSG_IM_REDRAW_AREA		(IM_FIRST_MESSAGE + 20)
+/* MSG_IM_INK_REPLY_*: DOS16 bp, bx, cx:dx */
+typedef struct {
+    GStateHandle	IIRP_gstate;
+    word		IIRP_brushSize;
+    ImGestureCallback	*IIRP_callback;
+} ImInkReplyParams;
+/*
+ * MSG_IM_REDRAW_AREA: the bounds (DOS16 on the stack); it sends
+ * MSG_META_INVAL_BOUNDS to the UI with the same structure, the window
+ * the root window of the pointer (DOS16 cx)
+ */
+typedef struct {
+    Rectangle		IRAP_bounds;
+    WindowHandle	IRAP_window;
+} ImRedrawAreaParams;
 
 /*
  *	HardIconBarFunction is passed with MSG_META_NOTIFY with

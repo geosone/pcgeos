@@ -432,6 +432,7 @@ KEvent *EventOf(EventHandle ev);
 #define KMSG_META_GET_OBJ_BLOCK_OUTPUT		56
 #define KMSG_META_NOTIFY			35
 #define KMSG_META_NOTIFY_WITH_DATA_BLOCK	36
+#define KMSG_META_INVAL_BOUNDS			79
 #define KMSG_META_GCN_LIST_ADD			37
 #define KMSG_META_GCN_LIST_REMOVE		38
 #define KMSG_META_GCN_LIST_SEND			39
@@ -1112,6 +1113,13 @@ extern ByteFlags sysConfig;	/* Sys/sysVariable.c: SysConfigFlags */
 GeodeHandle BootLoadDriver(const char *name, StandardPath sp,
 	word major, word minor);
 void BootLoadKeyboardDriver(void);
+/* [system] penBased, inkTimeout, penWidth, autoCursorCentering
+ * (bootInitfile.c, the variables in bootVariable.c) */
+void BootLoadPenDefaults(void);
+extern Boolean penBoolean;
+extern word penTimeout;
+extern word inkDefaultWidthAndHeight;
+extern byte autoCenterBoolean;
 
 /* fileEA.c and fileFile.c */
 word FileEADone(word e);

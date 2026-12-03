@@ -71,6 +71,8 @@ export VisMarkInvalidOnParent
 export VisMarkFullyInvalid
 export VisRemove
 export VisCallChildUnderPoint
+export VisCallChildrenInBounds
+export VisObjectHandlesInkReply
 export VisGrabMouse
 export VisForceGrabMouse
 export VisGrabLargeMouse

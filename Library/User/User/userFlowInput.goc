@@ -33,9 +33,12 @@
  *   - priorities: a geode has no second (UI) thread yet; its first
  *     thread is only touched if it is a process;
  *   - the hold-up queue is freed with the object;
- *   - not yet: ink (pen mode, MSG_FLOW_INK_REPLY and the press-and-hold
- *     timer; ink notifications go to the current geode like the
- *     others), the quick transfer's move/copy keys (UpdateMoveCopy),
+ *   - ink: MSG_META_QUERY_IF_PRESS_IS_INK is sent like the mouse events,
+ *     with a NULL InkReturnParams pointer (the answer comes back as
+ *     MSG_GEN_APPLICATION_INK_QUERY_REPLY, then MSG_FLOW_INK_REPLY);
+ *     the press and hold timer's message gets the tick before its id
+ *     (a timer event's parameters);
+ *   - not yet: the quick transfer's move/copy keys (UpdateMoveCopy),
  *     the hard icon events' duplicate check (MF_CUSTOM).
  */
 @include "uiInt.goh"
@@ -80,6 +83,11 @@ static void UpdateImpliedMouseGrab(optr oself);
 @method FlowClass, MSG_META_FINAL_OBJ_FREE
 {
     QueueHandle q = pself->FI_holdUpInputQueue;
+
+    if (pself->FI_inkPressHoldTimerHan)
+	TimerStop(pself->FI_inkPressHoldTimerHan,
+		  pself->FI_inkPressHoldTimerID);
+    pself->FI_inkPressHoldTimerHan = 0;
 
     pself->FI_holdUpInputQueue = 0;
     if (q)
@@ -427,6 +435,178 @@ static void CheckForReleaseMouse(optr oself, word state)
     @call oself::MSG_FLOW_RELEASE_MOUSE();
 }
 
+/* ---------------------------------------------------------------------
+ * Ink (pen mode)
+ *
+ * A press of the first button alone asks the object under it whether
+ * it is ink (MSG_META_QUERY_IF_PRESS_IS_INK) and holds the input up
+ * until the answer, MSG_FLOW_INK_REPLY, which tells the input manager
+ * (ImInkReply).  The input manager collects the points meanwhile.
+ * Ink: the mouse events are dropped until the ink comes back as
+ * GWNT_INK, which goes to the object; no ink: the press comes again
+ * (from the hold-up queue) and goes on as one.  An object that takes
+ * ink only when the pen is not held down (IRV_INK_WITH_STANDARD_
+ * OVERRIDE, a text) gets it if the pen moves or comes up before
+ * the press and hold timer runs out; else the press is no ink.
+ * ------------------------------------------------------------------- */
+
+#define PRESS_AND_HOLD_TIME			30
+#define MAX_X_MOVEMENT_FOR_PRESS_AND_HOLD	6
+#define MAX_Y_MOVEMENT_FOR_PRESS_AND_HOLD	6
+
+/* NukePressHoldTimer: the timer stopped; an answer that waits for it
+ * is given now (the pen came up: no ink, it moved: ink); the pen up
+ * before the answer makes it ink */
+static void NukePressHoldTimer(optr oself, Boolean button)
+{
+    FlowInstance *f = FlowPart(oself);
+    TimerHandle th = f->FI_inkPressHoldTimerHan;
+    word id = f->FI_inkPressHoldTimerID;
+
+    f->FI_inkPressHoldTimerHan = 0;
+    f->FI_inkPressHoldTimerID = 0;
+    if (th)
+	TimerStop(th, id);
+    if (f->FI_flowFlags & FF_AWAITING_PRESS_AND_HOLD_TIMER)
+	@send, forceQueue, insertAtFront oself::MSG_FLOW_INK_REPLY(
+	    button ? IRV_NO_INK : IRV_DESIRES_INK, 0);
+    else if (button)
+	f->FI_flowFlags |= FF_HAS_INK_OVERRIDE;
+}
+
+/*
+ * The ink check of FlowButton: TRUE if the press waits for the answer
+ * (it is held up); FALSE if it goes on (told the input manager if it
+ * is no ink)
+ */
+static Boolean InkCheck(optr oself, word x, word y, word state)
+{
+    FlowInstance *f = FlowPart(oself);
+    optr dest = 0;
+    word i, id;
+    TimerHandle th;
+    FlowInputParams p;
+    struct { InkReturnParams *r; sword x, y; } q;
+
+    if ((state & (BI_B1_DOWN | BI_B2_DOWN | BI_B3_DOWN)) ||
+	!(state & BI_B0_DOWN))
+	return FALSE;
+    if (f->FI_flowFlags & FF_LAST_PRESS_WAS_NOT_INK) {
+	f->FI_flowFlags &= ~FF_LAST_PRESS_WAS_NOT_INK;
+	return FALSE;		/* the press again, from the hold-up queue */
+    }
+    if (!(f->FI_holdUpInputFlags & HUIF_HOLD_UP_MODE_DISABLED)) {
+	dest = f->FI_activeMouseGrab.GG_OD;
+	if (!dest) {
+	    for (i = 0; i < f->FI_numNoInkWin &&
+			f->FI_noInkWin[i] != f->FI_impliedWin.MG_gWin; i++)
+		;
+	    if (i == f->FI_numNoInkWin)
+		dest = f->FI_impliedMouseGrab.GG_OD;
+	}
+	f->FI_inkDestination.IG_OD = dest;
+	f->FI_inkDestination.IG_gState = 0;
+	f->FI_inkBrushSize = 0;
+	f->FI_inkGestureCallback = NULL;
+    }
+    if (!dest) {
+	ImInkReply(FALSE, 0, 0, NULL);
+	return FALSE;
+    }
+    th = TimerStart(TIMER_EVENT_ONE_SHOT, oself, PRESS_AND_HOLD_TIME,
+		    MSG_FLOW_INK_PRESS_AND_HOLD_TIMEOUT, 0, &id);
+    f = FlowPart(oself);
+    f->FI_inkPressHoldTimerHan = th;
+    f->FI_inkPressHoldTimerID = id;
+    f->FI_inkStartPoint.P_x = (sword) x;
+    f->FI_inkStartPoint.P_y = (sword) y;
+    q.r = NULL;
+    q.x = (sword) x;
+    q.y = (sword) y;
+    CObjMessageP(MF_FORCE_QUEUE, dest, MSG_META_QUERY_IF_PRESS_IS_INK, &q,
+		 sizeof(q), NULL, 0);
+    FlowPart(oself)->FI_holdUpInputCount++;
+    p.FIP_cx = x;
+    p.FIP_dx = y;
+    p.FIP_bp = state;
+    (void) HeldUp(oself, MSG_META_MOUSE_BUTTON, &p, sizeof(p));
+    return TRUE;
+}
+
+/* FlowInkPressAndHoldTimeout: a click; the answer that waits for it is
+ * no ink, an answer still to come may not make the press ink */
+@method FlowClass, MSG_FLOW_INK_PRESS_AND_HOLD_TIMEOUT
+{
+    (void) tick;
+    if (timerID != pself->FI_inkPressHoldTimerID ||
+	!pself->FI_inkPressHoldTimerHan)
+	return;
+    UserStandardSound(SST_KEY_CLICK);
+    pself = FlowPart(oself);
+    pself->FI_inkPressHoldTimerID = 0;
+    pself->FI_inkPressHoldTimerHan = 0;
+    if (pself->FI_flowFlags & FF_AWAITING_PRESS_AND_HOLD_TIMER)
+	@call oself::MSG_FLOW_INK_REPLY(IRV_NO_INK, 0);
+    else
+	pself->FI_flowFlags |= FF_HAS_INK_OVERRIDE;
+}
+
+/*
+ * FlowInkReply: the object's answer (with a block of
+ * InkDestinationInfo: where the ink goes and how it is drawn) to the
+ * input manager; the input flows again
+ */
+@method FlowClass, MSG_FLOW_INK_REPLY
+{
+    GStateHandle gs;
+    word brush;
+    FlowGestureCallback *cb;
+    Boolean ink = FALSE;
+
+    gs = pself->FI_inkDestination.IG_gState;
+    brush = pself->FI_inkBrushSize;
+    cb = pself->FI_inkGestureCallback;
+    if (inkReturnValue != IRV_NO_INK) {
+	if (destInfo) {
+	    InkDestinationInfo *d = MemLock(destInfo);
+
+	    pself = FlowPart(oself);
+	    pself->FI_inkDestination.IG_OD = d->IDI_destObj;
+	    gs = d->IDI_gstate;
+	    brush = d->IDI_brushSize;
+	    cb = d->IDI_gestureCallback;
+	    MemFree(destInfo);
+	}
+	if (inkReturnValue == IRV_DESIRES_INK)
+	    ink = TRUE;
+	else if (!(pself->FI_flowFlags & FF_HAS_INK_OVERRIDE)) {
+	    ink = TRUE;
+	    if (pself->FI_inkPressHoldTimerHan) {
+		/* the timer decides */
+		pself->FI_inkDestination.IG_gState = gs;
+		pself->FI_inkBrushSize = brush;
+		pself->FI_inkGestureCallback = cb;
+		pself->FI_flowFlags |= FF_AWAITING_PRESS_AND_HOLD_TIMER;
+		return;
+	    }
+	}
+    } else if (destInfo)
+	MemFree(destInfo);
+    if (!ink && gs) {
+	GrDestroyState(gs);
+	gs = 0;
+    }
+    if (pself->FI_inkPressHoldTimerHan)
+	NukePressHoldTimer(oself, FALSE);
+    ImInkReply(ink, gs, brush, cb);
+    pself = FlowPart(oself);
+    pself->FI_flowFlags |= ink ? FF_PROCESSING_INK : FF_LAST_PRESS_WAS_NOT_INK;
+    pself->FI_flowFlags &= ~(FF_HAS_INK_OVERRIDE |
+			     FF_AWAITING_PRESS_AND_HOLD_TIMER);
+    if (pself->FI_holdUpInputCount && !--pself->FI_holdUpInputCount)
+	FlushHoldUp(oself);
+}
+
 /* FlowButton */
 @method FlowClass, MSG_META_MOUSE_BUTTON
 {
@@ -436,10 +616,14 @@ static void CheckForReleaseMouse(optr oself, word state)
 
     if (pself->FI_flowFlags & FF_PROCESSING_INK)
 	return;
+    if (pself->FI_inkPressHoldTimerHan && !(state & BI_B0_DOWN))
+	NukePressHoldTimer(oself, TRUE);
     p.FIP_cx = xPosition;
     p.FIP_dx = yPosition;
     p.FIP_bp = inputState;
     if (HeldUp(oself, message, &p, sizeof(p)))
+	return;
+    if (SysGetPenMode() && InkCheck(oself, xPosition, yPosition, state))
 	return;
     CheckForGrabMouse(oself, state);
     pself = FlowPart(oself);
@@ -463,6 +647,20 @@ static void CheckForReleaseMouse(optr oself, word state)
 
     if (pself->FI_flowFlags & FF_PROCESSING_INK)
 	return;
+    if (pself->FI_inkPressHoldTimerHan) {
+	/* moved too far for a press and hold */
+	sword dx = (sword) (x - pself->FI_inkStartPoint.P_x);
+	sword dy = (sword) (y - pself->FI_inkStartPoint.P_y);
+
+	if (dx < 0)
+	    dx = (sword) -dx;
+	if (dy < 0)
+	    dy = (sword) -dy;
+	if (dx > MAX_X_MOVEMENT_FOR_PRESS_AND_HOLD ||
+	    dy > MAX_Y_MOVEMENT_FOR_PRESS_AND_HOLD)
+	    NukePressHoldTimer(oself, FALSE);
+	pself = FlowPart(oself);
+    }
     p.FIP_cx = xPosition;
     p.FIP_dx = yPosition;
     p.FIP_bp = inputState;
@@ -907,13 +1105,47 @@ static optr CurrentGeode(optr oself)
 {
     optr dest = CurrentGeode(oself);
 
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_INK) {
+	/* the input manager is done with the ink (no points) */
+	pself->FI_flowFlags &= ~FF_PROCESSING_INK;
+	return;
+    }
     if (dest)
 	@send dest::MSG_META_NOTIFY(manufID, notificationType, data);
 }
 
+/*
+ * The ink of the input manager (GWNT_INK: its points, InkHeader, or no
+ * block when there was none or they were gestures; GWNT_INK_GESTURE)
+ * goes to where the ink goes; GWNT_INK ends the ink
+ */
 @method FlowClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
 {
     optr dest = CurrentGeode(oself);
+
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	(notificationType == GWNT_INK ||
+	 notificationType == GWNT_INK_GESTURE)) {
+	dest = pself->FI_inkDestination.IG_OD;
+	if (notificationType == GWNT_INK) {
+	    InkHeader *h;
+
+	    pself->FI_flowFlags &= ~FF_PROCESSING_INK;
+	    if (!data)
+		return;
+	    h = MemLock(data);
+	    h->IH_destination = dest;
+	    MemUnlock(data);
+	}
+	if (!dest) {
+	    @callsuper();
+	    return;
+	}
+	@send, forceQueue dest::MSG_META_NOTIFY_WITH_DATA_BLOCK(manufID,
+						notificationType, data);
+	return;
+    }
 
     if (!dest) {
 	@callsuper();		/* the block's reference dropped */

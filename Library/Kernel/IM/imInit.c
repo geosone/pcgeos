@@ -20,7 +20,9 @@
  *
  * The screen saver is in imScreenSaver.c.
  *
- * Not yet: pen mode (its stack).
+ * Pen mode is in imPen.c: its ink monitor gets MSG_IM_INK_TIMEOUT and
+ * the notifications it sends itself through the chain, like the input
+ * messages.  The C stack of the thread is large enough for it.
  */
 #include "kernelC.h"
 #include "imConstant.h"
@@ -85,6 +87,9 @@ static const Message imMessages[] = {
     MSG_IM_KBD_SCAN,
     MSG_IM_MOUSE_WHEEL_VERTICAL,
     IM_META_KBD_CHAR,
+    MSG_IM_INK_TIMEOUT,
+    KMSG_META_NOTIFY,
+    KMSG_META_NOTIFY_WITH_DATA_BLOCK,
     KMSG_META_ATTACH,
     MSG_IM_ENABLE_SCREEN_SAVER,
     MSG_IM_DISABLE_SCREEN_SAVER,
@@ -97,17 +102,23 @@ static const Message imMessages[] = {
     MSG_IM_ACTIVATE_SCREEN_SAVER,
     MSG_IM_DEACTIVATE_SCREEN_SAVER,
     MSG_IM_START_XOR,
-    MSG_IM_STOP_XOR
+    MSG_IM_STOP_XOR,
+    MSG_IM_INK_REPLY_POSITIVE,
+    MSG_IM_INK_REPLY_NEGATIVE,
+    MSG_IM_EXIT_PEN_MODE,
+    MSG_IM_REDRAW_AREA
 };
 
 static GocMethodThunk *const imMethods[] = {
     ImInput, ImInput, ImInput, ImInput, ImInput, ImInput, ImInput,
+    ImInput, ImInput, ImInput,
     ImAttach,
     ImScreenSaverMethod, ImScreenSaverMethod, ImScreenSaverMethod,
     ImScreenSaverMethod, ImScreenSaverMethod, ImScreenSaverMethod,
     ImScreenSaverMethod, ImScreenSaverMethod, ImScreenSaverMethod,
     ImScreenSaverMethod,
-    ImXorMethod, ImXorMethod
+    ImXorMethod, ImXorMethod,
+    ImPenMethod, ImPenMethod, ImPenMethod, ImPenMethod
 };
 
 ClassStruct IMClass = {

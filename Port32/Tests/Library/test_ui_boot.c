@@ -163,6 +163,11 @@ typedef struct {
     sword		UBS_kbdBounds[4];
     word		UBS_tview;
     sword		UBS_tviewOrg;
+    word		UBS_pen;
+    sword		UBS_penWin[4];
+    word		UBS_inks;
+    word		UBS_inkPoints, UBS_inkStrokes;
+    sword		UBS_inkBounds[4];
 } UBState;
 
 static int fails;
@@ -268,6 +273,28 @@ static void Click(word x, word y)
     ToIM(MSG_IM_BUTTON_CHANGE, now, 0, BUTTON_0 | BI_PRESS);
     TimerSleep(2);
     now += 10;
+    ToIM(MSG_IM_BUTTON_CHANGE, now, 0, BUTTON_0);
+}
+
+/* a stroke of the pen from x, y through the points (dx, dy apart),
+ * through the input manager */
+static void Stroke(word x, word y, const sword (*d)[2], int n)
+{
+    static word now = 30000;
+    int i;
+
+    ToIM(MSG_IM_PTR_CHANGE, x, y, PI_absX | PI_absY);
+    TimerSleep(2);
+    now += 1000;
+    ToIM(MSG_IM_BUTTON_CHANGE, now, 0, BUTTON_0 | BI_PRESS);
+    for (i = 0; i < n; i++) {
+	TimerSleep(1);
+	x = (word) (x + d[i][0]);
+	y = (word) (y + d[i][1]);
+	ToIM(MSG_IM_PTR_CHANGE, x, y, PI_absX | PI_absY);
+    }
+    TimerSleep(1);
+    now += 100;
     ToIM(MSG_IM_BUTTON_CHANGE, now, 0, BUTTON_0);
 }
 
@@ -451,6 +478,10 @@ int main(int argc, char **argv)
      * keys are made without scan codes, which a driver needs for the
      * shortcuts of a key (KS_PHYSICAL) */
     int kbdVar = argc > 1 && !strcmp(argv[1], "kbd");
+    /* "pen": pen mode ([system] penBased; no handwriting library, the
+     * default palm.geo is not there), strokes on a view whose presses
+     * are ink, steps 450 to 452 */
+    int pen = argc > 1 && !strcmp(argv[1], "pen");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -545,6 +576,13 @@ int main(int argc, char **argv)
 
 	snprintf(kbIni, sizeof(kbIni), "%s%s", ini, kb);
 	Put("geos.ini", kbIni, strlen(kbIni));
+    } else if (pen) {
+	static const char pn[] = "[system]\r\npenBased = true\r\n"
+				 "inkTimeout = 40\r\n";
+	static char pnIni[sizeof(ini) + sizeof(pn)];
+
+	snprintf(pnIni, sizeof(pnIni), "%s%s", ini, pn);
+	Put("geos.ini", pnIni, strlen(pnIni));
     } else if (taskBar) {
 	static const char tb[] = "[motif options]\r\ntaskBarEnabled = true\r\n"
 				 "taskBarPosition = 2\r\n";
@@ -682,6 +720,48 @@ int main(int argc, char **argv)
 	       st->UBS_kbdBounds[1], st->UBS_kbdBounds[2],
 	       st->UBS_kbdBounds[3]);
 	CHECK(st->UBS_kbd == 63 && st->UBS_kbdChar == ' ');
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (pen) {
+	/* two strokes, each sent as ink after the pen was up long
+	 * enough (inkTimeout 40 ticks); the first one on the screen
+	 * while it is drawn */
+	static const sword zig[][2] = {
+	    { 8, 4 }, { 8, 4 }, { 8, 4 }, { 8, -4 }, { 8, -4 }, { 8, -4 },
+	    { 8, 4 }, { 8, 4 }
+	};
+	static const sword line[][2] = {
+	    { 0, 6 }, { 0, 6 }, { 0, 6 }, { 0, 6 }, { 0, 6 }
+	};
+	sword *w = st->UBS_penWin;
+
+	step(450);
+	TimerSleep(30);
+	printf("pen mode %u, ink window %d,%d-%d,%d\n", st->UBS_pen, w[0],
+	       w[1], w[2], w[3]);
+	CHECK(st->UBS_pen == 3);
+	Stroke((word) (w[0] + 20), (word) (w[1] + 20), zig,
+	       (int) (sizeof(zig) / sizeof(zig[0])));
+	TimerSleep(10);
+	Shot(450);
+	for (i = 0; i < 50 && !st->UBS_inks; i++)
+	    TimerSleep(10);
+	step(451);
+	printf("ink %u: %u points, %u strokes, %d,%d-%d,%d\n", st->UBS_inks,
+	       st->UBS_inkPoints, st->UBS_inkStrokes, st->UBS_inkBounds[0],
+	       st->UBS_inkBounds[1], st->UBS_inkBounds[2],
+	       st->UBS_inkBounds[3]);
+	Stroke((word) (w[0] + 120), (word) (w[1] + 10), line,
+	       (int) (sizeof(line) / sizeof(line[0])));
+	for (i = 0; i < 50 && st->UBS_inks < 2; i++)
+	    TimerSleep(10);
+	TimerSleep(10);
+	Shot(451);
+	step(452);
+	printf("pen: %u (ink %u: %u points)\n", st->UBS_pen, st->UBS_inks,
+	       st->UBS_inkPoints);
+	CHECK(st->UBS_pen == 127);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

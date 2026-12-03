@@ -271,21 +271,20 @@ Boolean SysGetDosEnvironment(const char *variable, char *buffer, word bufSize)
 
 /* no pen digitizer yet: not in pen mode, the default ink size of
  * sysMisc.asm (inkDefaultWidthAndHeight, 2 x 2) */
-static word inkWidthAndHeight = 0x0202;
-
+/* [system] penBased; the brush of ink (bootVariable.c) */
 Boolean SysGetPenMode(void)
 {
-    return FALSE;
+    return penBoolean;
 }
 
 word SysGetInkWidthAndHeight(void)
 {
-    return inkWidthAndHeight;
+    return inkDefaultWidthAndHeight;
 }
 
 void SysSetInkWidthAndHeight(word widthAndHeight)
 {
-    inkWidthAndHeight = widthAndHeight;
+    inkDefaultWidthAndHeight = widthAndHeight;
 }
 
 /* ---------------------------------------------------------------------
