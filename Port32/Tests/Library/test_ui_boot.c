@@ -150,6 +150,9 @@ typedef struct {
     word		UBS_bgSize[2];
     sword		UBS_bgArea[3];
     word		UBS_discard;
+    word		UBS_drag;
+    sword		UBS_dragOrigin[2];
+    sword		UBS_dragWin[4];
 } UBState;
 
 static int fails;
@@ -1040,6 +1043,29 @@ int main(int argc, char **argv)
 	step(437);
 	printf("discarded dialog: %u\n", st->UBS_discard);
 	CHECK(st->UBS_discard == 63);
+	/* drag scrolling below a view, repeated, to its drag bounds */
+	step(438);
+	TimerSleep(10);
+	{
+	    word x = (word) (st->UBS_dragWin[0] + 20);
+
+	    ToIM(MSG_IM_PTR_CHANGE, x, (word) (st->UBS_dragWin[1] + 10),
+		 PI_absX | PI_absY);
+	    TimerSleep(5);
+	    ToIM(MSG_IM_BUTTON_CHANGE, 60000, 0, BUTTON_0 | BI_PRESS);
+	    TimerSleep(5);
+	    ToIM(MSG_IM_PTR_CHANGE, x, (word) (st->UBS_dragWin[3] + 30),
+		 PI_absX | PI_absY);
+	    TimerSleep(90);
+	    Shot(439);
+	    step(439);
+	    ToIM(MSG_IM_BUTTON_CHANGE, 61000, 0, BUTTON_0);
+	    TimerSleep(10);
+	}
+	step(440);
+	printf("drag scrolling: %u (origin %d,%d)\n", st->UBS_drag,
+	       st->UBS_dragOrigin[0], st->UBS_dragOrigin[1]);
+	CHECK(st->UBS_drag == 63);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }

@@ -6532,8 +6532,17 @@ are left out), the constants, the variables and the routines.
     view takes a GenViewControl's attributes and scale
     (`MSG_GEN_VIEW_SET_CONTROLLED_ATTRS`) and sends it its state
     (`MSG_GEN_VIEW_SEND_NOTIFICATION`, which now takes the asm's "losing
-    the target" in cx). Not yet: linked views, drag scrolling, panning,
-    ink, floating scrollers.
+    the target" in cx). Drag scrolling: with the mouse held by the
+    view (select and `GVA_DRAG_SCROLLING`, or any button after
+    `MSG_GEN_VIEW_INITIATE_DRAG_SCROLL`) and the pointer out of its
+    window, the view scrolls toward the pointer by its increment (at
+    most 4000), within the drag bounds if set, again after each update
+    once the application timer has run out. A button event is the
+    pane's own (in its window) when the application's active or
+    implied window is the pane's (`MSG_VIS_CONTENT_TEST_IF_ACTIVE_OR_IMPLIED_WIN`
+    returns TRUE, the carry, when it is not). `library.ui.boot` steps
+    438 to 440. Not yet: linked views, panning, ink, floating
+    scrollers.
   - **The content** (`CComp/copenContent.goc`, `CSpec/cspecContent.goc`;
     `Internal/SpecUI/olContentClass.goh`): `OLBuildContent` makes a
     GenContent an `OLContentClass` (a VisContent whose visual parent is

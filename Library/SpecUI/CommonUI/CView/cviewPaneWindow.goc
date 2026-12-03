@@ -13,8 +13,14 @@
  * which lets the mouse go again when the pointer leaves the window
  * (unless constrained).
  *
- * Port32 (Port32/ABI.md section 13y), not yet: drag scrolling
- * (OLPaneSelectScroll and its timer), panning, ink
+ * Drag scrolling: with the mouse held by the view (select down and
+ * GVA_DRAG_SCROLLING, or any button after MSG_GEN_VIEW_INITIATE_DRAG_SCROLL)
+ * and the pointer out of the window, the view scrolls toward it by its
+ * increment (at most MAX_DRAG_SCROLL_INCREMENT; with drag bounds only as
+ * far as they need), again when the window is drawn and the timer has
+ * run out.
+ *
+ * Port32 (Port32/ABI.md section 13y), not yet: panning, ink
  * (MSG_META_QUERY_IF_PRESS_IS_INK, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK).
  */
 @include "CView/cviewInt.goh"
@@ -25,6 +31,9 @@
 /* the windows opened so far (cviewPaneWindow.asm's windowID): a message
  * for an older window of the view is ignored */
 static word windowID;
+
+static void StartDragTimer(optr oself);
+static void OLPaneSelectScroll(optr oself);
 
 /* ---------------------------------------------------------------------
  * Opening and closing
@@ -166,8 +175,11 @@ void OLPaneWindowScroll(optr oself, const PointDWord *origin)
 			 ((g->GVI_origin.PDF_x.DWF_frac & 0x8000) ? 1 : 0));
     dy = origin->PD_y - (g->GVI_origin.PDF_y.DWF_int +
 			 ((g->GVI_origin.PDF_y.DWF_frac & 0x8000) ? 1 : 0));
-    if ((!dx && !dy) || !win ||
-	(PVis(oself)->OLPI_attrs & OLPA_NON_SCROLLING))
+    if ((!dx && !dy) || !win)
+	return;
+    if (PVis(oself)->OLPI_optFlags & OLPOF_DRAG_SCROLLING)
+	StartDragTimer(oself);
+    if (PVis(oself)->OLPI_attrs & OLPA_NON_SCROLLING)
 	return;
     if (dx > LARGE_TRANSLATION || dx < -LARGE_TRANSLATION ||
 	dy > LARGE_TRANSLATION || dy < -LARGE_TRANSLATION) {
@@ -254,7 +266,8 @@ static Boolean OutsideWindow(optr oself, Message msg,
     optr app = GeodeGetAppObject(0);
     struct { MouseReturnParams *r; sword x; sword y; word s; } a;
 
-    if (app && @call app::MSG_VIS_CONTENT_TEST_IF_ACTIVE_OR_IMPLIED_WIN(
+    /* (TRUE: the mouse is not in that window) */
+    if (!app || !@call app::MSG_VIS_CONTENT_TEST_IF_ACTIVE_OR_IMPLIED_WIN(
 				PVis(oself)->OLPI_window))
 	return FALSE;
     a.r = ret;
@@ -457,6 +470,14 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
 	return;
     }
 
+    /* drag scrolling: maybe a scroll started (the event goes to the
+     * content anyway) */
+    p = PVis(oself);
+    if ((p->OLPI_optFlags & OLPOF_DRAG_SCROLLING) &&
+	!(p->OLPI_optFlags & (OLPOF_DRAG_SCROLL_PENDING |
+			      OLPOF_TIMER_EXPIRED_PENDING)))
+	OLPaneSelectScroll(oself);
+
     if (PGen(oself)->GVI_attrs & GVA_DONT_SEND_PTR_EVENTS)
 	return;
     TransCoords(oself, &xPosition, &yPosition);
@@ -481,10 +502,18 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
 
     pself->OLPI_optFlags &= ~(OLPOF_PRESS_GRAB | OLPOF_PANNING_GRAB |
 			      OLPOF_DRAG_SCROLL_ON_ANY_BUTTON |
-			      OLPOF_DRAG_SCROLLING | OLPOF_DRAG_SCROLL_PENDING |
-			      OLPOF_TIMER_EXPIRED_PENDING |
-			      OLPOF_WANDERING_GRAB);
+			      OLPOF_DRAG_SCROLLING | OLPOF_WANDERING_GRAB);
     VisReleaseMouse(oself);
+    /* OLPaneNoUpdatePending: no scroll waited for, the timer off */
+    if (PVis(oself)->OLPI_optFlags & (OLPOF_DRAG_SCROLL_PENDING |
+				      OLPOF_TIMER_EXPIRED_PENDING)) {
+	optr app = GeodeGetAppObject(MemOwner(OptrToHandle(oself)));
+
+	PVis(oself)->OLPI_optFlags &= ~(OLPOF_DRAG_SCROLL_PENDING |
+					OLPOF_TIMER_EXPIRED_PENDING);
+	if (app)
+	    @call app::MSG_OL_APP_STOP_TIMER(oself);
+    }
     if (!(PVis(oself)->OLPI_optFlags & OLPOF_PTR_IN_RAW_UNIV))
 	ContentLeave(oself);
     /* a wandering grab: the quick transfer's cursor that of no
@@ -514,8 +543,9 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
 /*
  * OLPaneRawLeave: the pointer out of the window: a wandering grab lets
  * the mouse go (so that it can wander on) unless constrained with drag
- * scrolling (drag scrolling not yet); a disabled view lets it go
- * anyway; the content told unless the mouse is held
+ * scrolling; a disabled view lets it go anyway.  With the mouse held
+ * (select down and GVA_DRAG_SCROLLING, or any button) drag scrolling
+ * starts.  The content told unless the mouse is held.
  */
 @extern method OLPaneClass, MSG_META_RAW_UNIV_LEAVE
 {
@@ -537,22 +567,207 @@ static void PaneButton(optr oself, Message msg, MouseReturnParams *ret,
 	if (ViewEnabled(oself) && (f = UserGetFlowObject()) != 0)
 	    @call f::MSG_FLOW_ALLOW_GLOBAL_TRANSFER();
     }
+    /* drag scroll detection */
+    if (ViewEnabled(oself) &&
+	(PVis(oself)->OLPI_optFlags & OLPOF_PRESS_GRAB)) {
+	Boolean start = (PVis(oself)->OLPI_optFlags &
+			 OLPOF_DRAG_SCROLL_ON_ANY_BUTTON) != 0;
+
+	if (!start && (PGen(oself)->GVI_attrs & GVA_DRAG_SCROLLING)) {
+	    optr vp = VisFindParent(oself);
+	    word bp = 0;
+
+	    if (vp)
+		bp = @call vp::MSG_VIS_VUP_GET_MOUSE_STATUS();
+	    start = ((bp >> 8) & UIFA_SELECT) != 0;
+	}
+	if (start) {
+	    PVis(oself)->OLPI_optFlags |= OLPOF_DRAG_SCROLLING;
+	    OLPaneSelectScroll(oself);
+	}
+    }
     if (!(PVis(oself)->OLPI_optFlags & OLPOF_PRESS_GRAB))
 	ContentLeave(oself);
 }
 
-/* OLPaneUpdateComplete: the window drawn: the scrollbars repeat */
-@extern method OLPaneClass, MSG_META_WIN_UPDATE_COMPLETE
+/*
+ * OLPaneInitiateDragScroll: with the mouse held, drag scrolling on any
+ * button; started if the pointer is out of the window already
+ */
+@extern method OLPaneClass, MSG_GEN_VIEW_INITIATE_DRAG_SCROLL
+{
+    if (!ViewEnabled(oself) ||
+	!(pself->OLPI_optFlags & OLPOF_PRESS_GRAB))
+	return;
+    pself->OLPI_optFlags |= OLPOF_DRAG_SCROLL_ON_ANY_BUTTON;
+    if (pself->OLPI_optFlags & (OLPOF_PTR_IN_RAW_UNIV |
+				OLPOF_DRAG_SCROLLING))
+	return;
+    pself->OLPI_optFlags |= OLPOF_DRAG_SCROLLING;
+    OLPaneSelectScroll(oself);
+}
+
+/* OLPaneForceInitiateDragScroll: the mouse taken (no wandering) first */
+@extern method OLPaneClass, MSG_SPEC_VIEW_FORCE_INITIATE_DRAG_SCROLL
+{
+    pself->OLPI_optFlags &= ~OLPOF_WANDERING_GRAB;
+    GrabGadgetExclAndMouse(oself);
+    @call oself::MSG_GEN_VIEW_INITIATE_DRAG_SCROLL();
+}
+
+/*
+ * RepeatSelectScroll: drag scrolling: another scroll once neither the
+ * last one's update nor the timer is waited for; else the scrollbars
+ * repeat (queued: a bar's END_SELECT may be in the queue still)
+ */
+static void RepeatSelectScroll(optr oself)
 {
     optr sb;
 
-    pself->OLPI_optFlags &= ~OLPOF_DRAG_SCROLL_PENDING;
-    if (pself->OLPI_optFlags & OLPOF_DRAG_SCROLLING)
+    if (PVis(oself)->OLPI_optFlags & OLPOF_DRAG_SCROLLING) {
+	if (!(PVis(oself)->OLPI_optFlags & (OLPOF_DRAG_SCROLL_PENDING |
+					    OLPOF_TIMER_EXPIRED_PENDING)))
+	    OLPaneSelectScroll(oself);
 	return;
+    }
     if ((sb = OLPaneScrollbar(oself, FALSE)) != 0)
 	@send ,forceQueue sb::MSG_REPEAT_SCROLL();
     if ((sb = OLPaneScrollbar(oself, TRUE)) != 0)
 	@send ,forceQueue sb::MSG_REPEAT_SCROLL();
+}
+
+/* OLPaneUpdateComplete: the window drawn: the next scroll */
+@extern method OLPaneClass, MSG_META_WIN_UPDATE_COMPLETE
+{
+    pself->OLPI_optFlags &= ~OLPOF_DRAG_SCROLL_PENDING;
+    RepeatSelectScroll(oself);
+}
+
+/* OLPaneTimerExpired: the drag timer run out: the next scroll */
+@extern method OLPaneClass, MSG_TIMER_EXPIRED
+{
+    (void) tick;
+    (void) timerID;
+    pself->OLPI_optFlags &= ~OLPOF_TIMER_EXPIRED_PENDING;
+    RepeatSelectScroll(oself);
+}
+
+/* ---------------------------------------------------------------------
+ * Drag scrolling
+ * ------------------------------------------------------------------- */
+
+#define MAX_DRAG_SCROLL_INCREMENT	4000
+
+/* GetLimitedXIncrement, GetLimitedYIncrement */
+static word LimitedIncrement(sdword inc)
+{
+    if ((dword) inc > MAX_DRAG_SCROLL_INCREMENT)
+	return MAX_DRAG_SCROLL_INCREMENT;
+    return (word) inc;
+}
+
+/*
+ * CheckIfNegativeScrollNeeded: a scroll back needed to see more of the
+ * drag bounds (always without them); `amt' cut to what is needed
+ */
+static Boolean NegativeScrollNeeded(optr oself, Boolean vert, word *amt)
+{
+    sdword o, b;
+    word d;
+
+    if (!(PVis(oself)->OLPI_optFlags & OLPOF_LIMIT_DRAG_SCROLLING))
+	return TRUE;
+    o = vert ? PGen(oself)->GVI_origin.PDF_y.DWF_int :
+	       PGen(oself)->GVI_origin.PDF_x.DWF_int;
+    b = vert ? PVis(oself)->OLPI_dragBounds.RD_top :
+	       PVis(oself)->OLPI_dragBounds.RD_left;
+    /* (the high words compared, then the low ones, as the asm) */
+    if ((sword) (o >> 16) != (sword) (b >> 16))
+	return (sword) (o >> 16) > (sword) (b >> 16);
+    if ((word) o <= (word) b)
+	return FALSE;			/* on screen already */
+    d = (word) o - (word) b;
+    if (d <= *amt)
+	*amt = d;
+    return TRUE;
+}
+
+/*
+ * CheckIfPositiveScrollNeeded: a scroll on needed to see more of the
+ * drag bounds (the origin and the page past their right or bottom)
+ */
+static Boolean PositiveScrollNeeded(optr oself, Boolean vert, word *amt)
+{
+    dword e, b;
+    word d;
+
+    if (!(PVis(oself)->OLPI_optFlags & OLPOF_LIMIT_DRAG_SCROLLING))
+	return TRUE;
+    e = vert ? (dword) PGen(oself)->GVI_origin.PDF_y.DWF_int +
+	       (word) PVis(oself)->OLPI_pageHeight :
+	       (dword) PGen(oself)->GVI_origin.PDF_x.DWF_int +
+	       (word) PVis(oself)->OLPI_pageWidth;
+    b = vert ? (dword) PVis(oself)->OLPI_dragBounds.RD_bottom :
+	       (dword) PVis(oself)->OLPI_dragBounds.RD_right;
+    if ((sword) (e >> 16) != (sword) (b >> 16))
+	return (sword) (e >> 16) < (sword) (b >> 16);
+    if ((word) e >= (word) b)
+	return FALSE;
+    d = (word) b - (word) e;
+    if (d <= *amt)
+	*amt = d;
+    return TRUE;
+}
+
+/*
+ * OLPaneSelectScroll: the pointer left, right, above or below the
+ * window: a drag scroll that way by the increment (none if the drag
+ * bounds are on screen that way)
+ */
+static void OLPaneSelectScroll(optr oself)
+{
+    Rectangle r;
+    WindowHandle win = VisQueryWindow(oself);
+    sword x, y, sx = 0, sy = 0;
+    word a;
+
+    GetPaneWinBounds(oself, &r);
+    ImGetMousePos(&x, &y);
+    if (win) {
+	XYValueAsDWord p = WinUntransform(win, x, y);
+
+	x = DWORD_X(p);
+	y = DWORD_Y(p);
+    }
+    if (x < r.R_left) {
+	a = LimitedIncrement(PGen(oself)->GVI_increment.PD_x);
+	sx = NegativeScrollNeeded(oself, FALSE, &a) ? -(sword) a : 0;
+    } else if (x > r.R_right) {
+	a = LimitedIncrement(PGen(oself)->GVI_increment.PD_x);
+	sx = PositiveScrollNeeded(oself, FALSE, &a) ? (sword) a : 0;
+    }
+    if (y < r.R_top) {
+	a = LimitedIncrement(PGen(oself)->GVI_increment.PD_y);
+	sy = NegativeScrollNeeded(oself, TRUE, &a) ? -(sword) a : 0;
+    } else if (y > r.R_bottom) {
+	a = LimitedIncrement(PGen(oself)->GVI_increment.PD_y);
+	sy = PositiveScrollNeeded(oself, TRUE, &a) ? (sword) a : 0;
+    }
+    if (sx || sy)
+	@call oself::MSG_SPEC_VIEW_DRAG_SCROLL(sx, sy);
+}
+
+/* StartDragTimer: no scroll again before the timer runs out */
+static void StartDragTimer(optr oself)
+{
+    optr app = GeodeGetAppObject(MemOwner(OptrToHandle(oself)));
+
+    if (app) {
+	@call app::MSG_OL_APP_STOP_TIMER(oself);
+	@call app::MSG_OL_APP_START_TIMER(oself, 0);
+    }
+    PVis(oself)->OLPI_optFlags |= OLPOF_DRAG_SCROLLING |
+				  OLPOF_TIMER_EXPIRED_PENDING;
 }
 
 void GetPaneWinBounds(optr oself, Rectangle *r)
