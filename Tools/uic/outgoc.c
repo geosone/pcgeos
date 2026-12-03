@@ -1393,15 +1393,374 @@ OutputKbdAccelerator(Symbol *object, ObjectField *field)
 /*
  * The instance data a class gives the object, superclasses first
  */
+/*
+ * One component of the object as the instance variable at index (of
+ * count) of the class
+ */
+static void
+OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
+	   int count)
+{
+    ObjectField	*field, *tempField;
+    int		explicit = 0;
+
+    field = NullObjectField;
+    for (tempField = object->data.symObject.firstField;
+	 tempField != NullObjectField; tempField = tempField->next) {
+	if (tempField->type == comp) {
+	    field = tempField;
+	    explicit = 1;
+	    break;
+	}
+    }
+    if (field == NullObjectField) {
+	field = FindDefault(object->data.symObject.class, comp);
+	/* a default of a class counts, the component's own is goc's */
+	explicit = (field != comp->data.symByteComp.defaultValue);
+    }
+    switch (comp->type) {
+	case BIT_FIELD_COMP_SYM: {
+	    extern int FindBitFieldValue(ObjectField *, Symbol *, Symbol *);
+	    int v = FindBitFieldValue(field,
+				      object->data.symObject.class, comp);
+
+	    if (object->flags & SYM_HAS_KBD_ACCEL) {
+		v |= comp->data.symBitFieldComp.kbdPathMask;
+	    }
+	    OutputFieldName(class, index, count);
+	    Output("0x%x;\n", v);
+	    break;
+	}
+	case ENUM_COMP_SYM:
+	    OutputFieldName(class, index, count);
+	    Output("%d;\n", field->data.fieldEnum.value);
+	    break;
+	case BYTE_COMP_SYM: case WORD_COMP_SYM: case DWORD_COMP_SYM:
+	case FPTR_COMP_SYM: {
+	    char *c;
+
+	    if (!explicit || field == NullObjectField) {
+		break;
+	    }
+	    c = EspExpr(field->data.fieldByte.value);
+	    OutputFieldName(class, index, count);
+	    if (comp->type != FPTR_COMP_SYM &&
+		field->data.fieldByte.type != NULL) {
+		Output("{ %s };\n", c);
+	    } else {
+		Output("%s;\n", c);
+	    }
+	    free(c);
+	    break;
+	}
+	case TYPE_COMP_SYM: {
+	    char *c;
+
+	    if (!explicit || field == NullObjectField ||
+		field->data.fieldType.value[0] == '\0') {
+		break;
+	    }
+	    c = EspExpr(field->data.fieldType.value);
+	    OutputFieldName(class, index, count);
+	    Output("{ %s };\n", c);
+	    free(c);
+	    break;
+	}
+	case COMPOSITE_COMP_SYM: {
+	    Symbol *child;
+	    ObjectField *link;
+	    Symbol *linkComp = comp->data.symCompositeComp.linkSym;
+	    int n = 0;
+
+	    if (field == NullObjectField ||
+		field->data.fieldComposite.firstChild == NullSymbol) {
+		break;
+	    }
+	    OutputFieldName(class, index, count);
+	    /* the children: along the links, to the one back up */
+	    for (child = field->data.fieldComposite.firstChild;
+		 child != NullSymbol && child != object; ) {
+		Output("%s@%s", n++ ? ",\n\t" : "", child->name);
+		for (link = child->data.symObject.firstField;
+		     link != NullObjectField; link = link->next) {
+		    if (link->type == linkComp) {
+			break;
+		    }
+		}
+		if (link == NullObjectField ||
+		    link->data.fieldLink.isParentLink) {
+		    break;
+		}
+		child = link->data.fieldLink.link;
+	    }
+	    Output(";\n");
+	    break;
+	}
+	case LINK_COMP_SYM:
+	    /* (goc links the children of a composite itself) */
+	    break;
+	case VIS_MONIKER_COMP_SYM:
+	    if (field == NullObjectField ||
+		field->data.fieldVisMoniker.moniker == NullSymbol) {
+		break;
+	    }
+	    OutputFieldName(class, index, count);
+	    if (field->data.fieldVisMoniker.moniker->flags &
+		SYM_GOC_INLINE) {
+		OutputGocVisMonikerDef(
+			    field->data.fieldVisMoniker.moniker);
+	    } else {
+		Output("%s;\n",
+		       field->data.fieldVisMoniker.moniker->name);
+	    }
+	    break;
+	case KBD_ACCELERATOR_COMP_SYM:
+	    if (field == NullObjectField) {
+		break;
+	    }
+	    OutputFieldName(class, index, count);
+	    OutputKbdAccelerator(object, field);
+	    Output(";\n");
+	    break;
+	case OPTR_COMP_SYM:
+	    if (!explicit || field == NullObjectField ||
+		field->data.fieldOptr.type == OPTR_NULL) {
+		break;
+	    }
+	    OutputFieldName(class, index, count);
+	    OutputOptrValue(field);
+	    Output(";\n");
+	    break;
+	case ACTION_COMP_SYM:
+	    if (!explicit || field == NullObjectField) {
+		break;
+	    }
+	    if (field->data.fieldAction.type != OPTR_NULL) {
+		OutputFieldName(class, index, count);
+		OutputOptrValue(field);
+		Output(";\n");
+	    }
+	    if (field->data.fieldAction.method != NullSymbol) {
+		OutputFieldName(class, index + 1, count);
+		Output("%s;\n", field->data.fieldAction.method->name);
+	    }
+	    break;
+	case NPTR_COMP_SYM:
+	    if (field == NullObjectField ||
+		field->data.fieldNptr.target == NullSymbol) {
+		break;
+	    }
+	    OutputFieldName(class, index, count);
+	    Output("OptrToChunk(@%s);\n",
+		   field->data.fieldNptr.target->name);
+	    break;
+	case HPTR_COMP_SYM:
+	    if (field == NullObjectField ||
+		field->data.fieldHptr.target == NullSymbol) {
+		break;
+	    }
+	    uicerror(object, "uic -g: component <%s> of %s: a handle is "
+		     "not written as goc yet", comp->name, class->name);
+	    break;
+	case VARIANT_PTR_SYM:
+	    /* (goc resolves the variant superclass) */
+	    break;
+	case HINT_COMP_SYM:
+	    /* (variable data, see OutputVarData) */
+	    break;
+	default:
+	    uicerror(object, "uic -g: component <%s> of %s is of a kind "
+		     "that is not written as goc yet",
+		     comp->name, class->name);
+	    break;
+    }
+}
+
+/*
+ * Classes whose instance variables in C are not the components of the
+ * .uih file one by one: each C variable (in order) as the components
+ * it is made of, a structure of several of them written { a, b, ... }
+ * with the defaults of those the object does not set ("" a variable
+ * no component stands for).  A component of the class that is not
+ * here (and not static) must not be set.
+ */
+typedef struct {
+    const char	*class;
+    const char	*fields[24];
+} CompMap;
+
+static const CompMap compMaps[] = {
+    { "Vis", { "left top right bottom", "typeFlags", "attr", "optFlags",
+	       "visGeoAttrs", "visSpecAttr", "visLink", NULL } },
+    { "GenView", { "originX originY", "docLeft docTop docRight docBottom",
+		   "horizIncrement vertIncrement", "scaleX scaleY",
+		   "backColorR backColorFlags backColorG backColorB",
+		   "viewAttributes", "horizAttributes", "vertAttributes",
+		   "inkType", "output", "horizLink", "vertLink", NULL } },
+    { "VisContent", { "view", "portGWin", "viewHeight", "viewWidth",
+		      "contentAttrs", "", "", "prePassiveMouseGrabList", "",
+		      "", "postPassiveMouseGrabList", "", "", "", "", "",
+		      "", NULL } },
+};
+
+static Symbol *
+MapComp(Symbol *class, const char *name, int len)
+{
+    Symbol *comp;
+
+    for (comp = class->data.symClass.componentPtr; comp != NullSymbol;
+	 comp = comp->data.symByteComp.next) {
+	if (!(comp->flags & SYM_STATIC) && (int) strlen(comp->name) == len &&
+	    strncmp(comp->name, name, len) == 0) {
+	    return comp;
+	}
+    }
+    return NullSymbol;
+}
+
+/* a member of a structure: its value (the default if not set) */
+static void
+OutputMember(Symbol *class, Symbol *comp, Symbol *object)
+{
+    int explicit;
+    ObjectField *field = CompValue(comp, object, &explicit);
+    char *c;
+
+    switch (comp->type) {
+	case BYTE_COMP_SYM: case WORD_COMP_SYM: case DWORD_COMP_SYM:
+	    c = field != NullObjectField ?
+		EspExpr(field->data.fieldByte.value) : NULL;
+	    Output("%s", c ? c : "0");
+	    free(c);
+	    break;
+	case TYPE_COMP_SYM:
+	    c = field != NullObjectField &&
+		field->data.fieldType.value[0] != '\0' ?
+		EspExpr(field->data.fieldType.value) : NULL;
+	    Output("{ %s }", c ? c : "0");
+	    free(c);
+	    break;
+	default:
+	    uicerror(object, "uic -g: component <%s> of %s is of a kind "
+		     "that is not written as part of a structure",
+		     comp->name, class->name);
+	    Output("0");
+	    break;
+    }
+}
+
+/*
+ * The instance data of a class of compMaps; FALSE if the class is not
+ * one of them
+ */
+static int
+OutputMappedClassData(Symbol *class, Symbol *object)
+{
+    const CompMap *m = NULL;
+    Symbol *comp;
+    ObjectField *f;
+    int i, count;
+
+    for (i = 0; i < (int) (sizeof(compMaps) / sizeof(compMaps[0])); i++) {
+	if (strcmp(compMaps[i].class, class->name) == 0) {
+	    m = &compMaps[i];
+	}
+    }
+    if (m == NULL) {
+	return 0;
+    }
+    for (count = 0; m->fields[count] != NULL; count++) {
+    }
+    /* a component the map does not have must not be set */
+    for (f = object->data.symObject.firstField; f != NullObjectField;
+	 f = f->next) {
+	for (comp = class->data.symClass.componentPtr; comp != NullSymbol;
+	     comp = comp->data.symByteComp.next) {
+	    if (comp == f->type) {
+		break;
+	    }
+	}
+	if (comp == NullSymbol || comp->type == HINT_COMP_SYM ||
+	    comp->type == VARIANT_PTR_SYM) {
+	    continue;
+	}
+	for (i = 0; i < count; i++) {
+	    const char *s = m->fields[i];
+	    int len = (int) strlen(comp->name);
+
+	    while (*s != '\0') {
+		int l = (int) strcspn(s, " ");
+
+		if (l == len && strncmp(s, comp->name, l) == 0) {
+		    break;
+		}
+		s += l;
+		s += strspn(s, " ");
+	    }
+	    if (*s != '\0') {
+		break;
+	    }
+	}
+	if (i == count) {
+	    uicerror(object, "uic -g: component <%s> of %s has no instance "
+		     "variable in C", comp->name, class->name);
+	}
+    }
+    for (i = 0; i < count; i++) {
+	const char *s = m->fields[i];
+	Symbol *members[8];
+	int n = 0, any = 0, j;
+
+	while (*s != '\0' && n < 8) {
+	    int l = (int) strcspn(s, " ");
+
+	    members[n] = MapComp(class, s, l);
+	    if (members[n] == NullSymbol) {
+		uicerror(object, "uic -g: %s has no component %.*s",
+			 class->name, l, s);
+		return 1;
+	    }
+	    n++;
+	    s += l;
+	    s += strspn(s, " ");
+	}
+	if (n == 1) {
+	    OutputComp(class, members[0], object, i, count);
+	    continue;
+	}
+	for (j = 0; j < n; j++) {
+	    int explicit;
+
+	    (void) CompValue(members[j], object, &explicit);
+	    any |= explicit;
+	}
+	if (!any) {
+	    continue;
+	}
+	OutputFieldName(class, i, count);
+	Output("{ ");
+	for (j = 0; j < n; j++) {
+	    if (j) {
+		Output(", ");
+	    }
+	    OutputMember(class, members[j], object);
+	}
+	Output(" };\n");
+    }
+    return 1;
+}
+
 static void
 OutputClassData(Symbol *class, Symbol *object)
 {
     Symbol	*comp;
-    ObjectField	*field, *tempField;
     int		index, count;
 
     if (class->data.symClass.superclass != NullSymbol) {
 	OutputClassData(class->data.symClass.superclass, object);
+    }
+    if (OutputMappedClassData(class, object)) {
+	return;
     }
     for (count = 0, comp = class->data.symClass.componentPtr;
 	 comp != NullSymbol; comp = comp->data.symByteComp.next) {
@@ -1418,8 +1777,6 @@ OutputClassData(Symbol *class, Symbol *object)
 	 index += CompFields(comp),
 	     comp = (IsFracPair(comp) ? comp->data.symByteComp.next :
 		     comp)->data.symByteComp.next) {
-	int explicit = 0;
-
 	if (comp->flags & SYM_STATIC) {
 	    continue;
 	}
@@ -1427,176 +1784,7 @@ OutputClassData(Symbol *class, Symbol *object)
 	    OutputFracPair(class, comp, object, index, count);
 	    continue;
 	}
-	field = NullObjectField;
-	for (tempField = object->data.symObject.firstField;
-	     tempField != NullObjectField; tempField = tempField->next) {
-	    if (tempField->type == comp) {
-		field = tempField;
-		explicit = 1;
-		break;
-	    }
-	}
-	if (field == NullObjectField) {
-	    field = FindDefault(object->data.symObject.class, comp);
-	    /* a default of a class counts, the component's own is goc's */
-	    explicit = (field != comp->data.symByteComp.defaultValue);
-	}
-	switch (comp->type) {
-	    case BIT_FIELD_COMP_SYM: {
-		extern int FindBitFieldValue(ObjectField *, Symbol *, Symbol *);
-		int v = FindBitFieldValue(field,
-					  object->data.symObject.class, comp);
-
-		if (object->flags & SYM_HAS_KBD_ACCEL) {
-		    v |= comp->data.symBitFieldComp.kbdPathMask;
-		}
-		OutputFieldName(class, index, count);
-		Output("0x%x;\n", v);
-		break;
-	    }
-	    case ENUM_COMP_SYM:
-		OutputFieldName(class, index, count);
-		Output("%d;\n", field->data.fieldEnum.value);
-		break;
-	    case BYTE_COMP_SYM: case WORD_COMP_SYM: case DWORD_COMP_SYM:
-	    case FPTR_COMP_SYM: {
-		char *c;
-
-		if (!explicit || field == NullObjectField) {
-		    break;
-		}
-		c = EspExpr(field->data.fieldByte.value);
-		OutputFieldName(class, index, count);
-		if (comp->type != FPTR_COMP_SYM &&
-		    field->data.fieldByte.type != NULL) {
-		    Output("{ %s };\n", c);
-		} else {
-		    Output("%s;\n", c);
-		}
-		free(c);
-		break;
-	    }
-	    case TYPE_COMP_SYM: {
-		char *c;
-
-		if (!explicit || field == NullObjectField ||
-		    field->data.fieldType.value[0] == '\0') {
-		    break;
-		}
-		c = EspExpr(field->data.fieldType.value);
-		OutputFieldName(class, index, count);
-		Output("{ %s };\n", c);
-		free(c);
-		break;
-	    }
-	    case COMPOSITE_COMP_SYM: {
-		Symbol *child;
-		ObjectField *link;
-		Symbol *linkComp = comp->data.symCompositeComp.linkSym;
-		int n = 0;
-
-		if (field == NullObjectField ||
-		    field->data.fieldComposite.firstChild == NullSymbol) {
-		    break;
-		}
-		OutputFieldName(class, index, count);
-		/* the children: along the links, to the one back up */
-		for (child = field->data.fieldComposite.firstChild;
-		     child != NullSymbol && child != object; ) {
-		    Output("%s@%s", n++ ? ",\n\t" : "", child->name);
-		    for (link = child->data.symObject.firstField;
-			 link != NullObjectField; link = link->next) {
-			if (link->type == linkComp) {
-			    break;
-			}
-		    }
-		    if (link == NullObjectField ||
-			link->data.fieldLink.isParentLink) {
-			break;
-		    }
-		    child = link->data.fieldLink.link;
-		}
-		Output(";\n");
-		break;
-	    }
-	    case LINK_COMP_SYM:
-		/* (goc links the children of a composite itself) */
-		break;
-	    case VIS_MONIKER_COMP_SYM:
-		if (field == NullObjectField ||
-		    field->data.fieldVisMoniker.moniker == NullSymbol) {
-		    break;
-		}
-		OutputFieldName(class, index, count);
-		if (field->data.fieldVisMoniker.moniker->flags &
-		    SYM_GOC_INLINE) {
-		    OutputGocVisMonikerDef(
-				field->data.fieldVisMoniker.moniker);
-		} else {
-		    Output("%s;\n",
-			   field->data.fieldVisMoniker.moniker->name);
-		}
-		break;
-	    case KBD_ACCELERATOR_COMP_SYM:
-		if (field == NullObjectField) {
-		    break;
-		}
-		OutputFieldName(class, index, count);
-		OutputKbdAccelerator(object, field);
-		Output(";\n");
-		break;
-	    case OPTR_COMP_SYM:
-		if (!explicit || field == NullObjectField ||
-		    field->data.fieldOptr.type == OPTR_NULL) {
-		    break;
-		}
-		OutputFieldName(class, index, count);
-		OutputOptrValue(field);
-		Output(";\n");
-		break;
-	    case ACTION_COMP_SYM:
-		if (!explicit || field == NullObjectField) {
-		    break;
-		}
-		if (field->data.fieldAction.type != OPTR_NULL) {
-		    OutputFieldName(class, index, count);
-		    OutputOptrValue(field);
-		    Output(";\n");
-		}
-		if (field->data.fieldAction.method != NullSymbol) {
-		    OutputFieldName(class, index + 1, count);
-		    Output("%s;\n", field->data.fieldAction.method->name);
-		}
-		break;
-	    case NPTR_COMP_SYM:
-		if (field == NullObjectField ||
-		    field->data.fieldNptr.target == NullSymbol) {
-		    break;
-		}
-		OutputFieldName(class, index, count);
-		Output("OptrToChunk(@%s);\n",
-		       field->data.fieldNptr.target->name);
-		break;
-	    case HPTR_COMP_SYM:
-		if (field == NullObjectField ||
-		    field->data.fieldHptr.target == NullSymbol) {
-		    break;
-		}
-		uicerror(object, "uic -g: component <%s> of %s: a handle is "
-			 "not written as goc yet", comp->name, class->name);
-		break;
-	    case VARIANT_PTR_SYM:
-		/* (goc resolves the variant superclass) */
-		break;
-	    case HINT_COMP_SYM:
-		/* (variable data, see OutputVarData) */
-		break;
-	    default:
-		uicerror(object, "uic -g: component <%s> of %s is of a kind "
-			 "that is not written as goc yet",
-			 comp->name, class->name);
-		break;
-	}
+	OutputComp(class, comp, object, index, count);
     }
 }
 
