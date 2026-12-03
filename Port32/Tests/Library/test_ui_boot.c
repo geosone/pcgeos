@@ -148,6 +148,7 @@ typedef struct {
     sword		UBS_tbBounds[4];
     word		UBS_bg;
     word		UBS_bgSize[2];
+    sword		UBS_bgArea[3];
 } UBState;
 
 static int fails;
@@ -614,12 +615,17 @@ int main(int argc, char **argv)
 	w = st->UBS_bgSize[0];
 	h = st->UBS_bgSize[1];
 	printf("background %u, %dx%d\n", st->UBS_bg, w, h);
-	/* (the field below the primary, 700..767 down: the picture's
-	 * pixels repeat a tile further right, and are not all one
-	 * color) */
-	p0 = ghal_display_read_back(0, 700);
-	for (y = 700; w > 0 && h > 0 && y < 768; y++)
-	    for (x = 0; x < w; x++) {
+	/* (the field below the primary, the screen's size as the host
+	 * gives it: the picture's pixels repeat a tile further right,
+	 * and are not all one color) */
+	printf("field %dx%d, primary down to %d\n", st->UBS_bgArea[0],
+	       st->UBS_bgArea[1], st->UBS_bgArea[2]);
+	p0 = ghal_display_read_back(0, st->UBS_bgArea[2] + 2);
+	CHECK(st->UBS_bgArea[1] - st->UBS_bgArea[2] > 8 &&
+	      st->UBS_bgArea[0] >= 3 * w);
+	for (y = st->UBS_bgArea[2] + 2;
+	     w > 0 && h > 0 && y < st->UBS_bgArea[1]; y++)
+	    for (x = 0; x < w && x + 2 * w < st->UBS_bgArea[0]; x++) {
 		unsigned long p = ghal_display_read_back(x, y);
 
 		if (p != p0)
