@@ -11,6 +11,7 @@ add_subdirectory(Styles)
 add_subdirectory(Color)
 add_subdirectory(Text)
 add_subdirectory(Spell)
+add_subdirectory(Pen)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in
 # C yet; those in C add their own.

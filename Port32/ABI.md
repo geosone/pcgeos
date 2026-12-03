@@ -9203,6 +9203,60 @@ Port32:
   GState when the crossout's points did not transform. The C unlocks
   the block and frees the GState.
 
+## 13at. The ink object (`Library/Pen/Ink`, InkClass)
+
+- **Beside the asm, flat:** one C file per asm file
+  (`inkClassCommon.goc`, `inkClassEdit.goc`, `inkSelection.goc`,
+  `inkBackspace.goc`, `inkCursors.goc`; `inkMouse.goc` is empty, as
+  `inkMouse.asm` is all `if 0`). The class is declared in
+  `inkManager.goc`; the shared constants and helpers are in `inkInt.goh`.
+  `pen32.gp` and `CMakeLists.txt` build `pen.geo`. The 16-bit build
+  keeps `pen.gp`.
+- **What is in:** InkClass, `InkCompress`, `InkDecompress`,
+  `InkGetBoundsInDigitizerCoords` and `InkClipDigitizerCoordsInk`.
+  - `INK_DIGITIZER_COORDS` is FALSE, so the two digitizer routines
+    return FALSE, as in 16-bit.
+  - Not yet in C: InkControlClass, InkMPClass and the ink database
+    routines of `File/`.
+- **Strings:** `Strings` (`File/fileStrings.ui`) and the undo titles and
+  clipboard name of `ControlStrings` (`Ink/inkControl.ui`) come through
+  uic -g with `stdapp.goh` as the prolog.
+- **The ink:** a chunk array of `Point` in the object block, in object
+  coordinates. Bit 15 of `P_x` ends a stroke. The helpers take the optr
+  and work with element numbers, because the array moves when it grows.
+- **Saved ink is DOS16 data:** the DB item has the asm's bitstream
+  (2-bit deltas, 3-bit small moves, 15-bit absolute points, stroke ends,
+  starting at 0x7fff, 0x7fff). `InkDecompress` reads ink saved by
+  16-bit GEOS, and 16-bit GEOS reads ink saved here. `CIF_INK` on the
+  clipboard is the same.
+- **`pen.goh` under `GEOS_PORT32`:** `MSG_INK_ADVANCE_SELECTION_ANTS`
+  takes the timer's tick count and ID (`dword tick, word timerID`), as
+  timer events deliver them. The asm read the ID from bp; the C message
+  had no parameters. The method ignores events of a stopped timer, as
+  the asm did.
+- **Undo:** the actions go to the process (`MSG_GEN_PROCESS_UNDO_*`, as
+  Text does). They are all data (a VM chain), the number of points
+  (`UADT_PTR`, `UndoNumStrokesStruct`) and stroke data
+  (`UndoStrokeDataStruct`). The two structures have the asm's layout:
+  words and a `Rectangle`.
+- **Not taken over:**
+  - The asm made room for 1.5 times the new points when it clipped ink
+    to the object. A stroke that zigzags across the edge can produce
+    more points than that, so the C makes room for twice as many.
+  - The line clip read a pair's second point past the end of the array
+    for the last point. The C uses the last point again.
+  - `RedrawInk` sets the pen color before it draws; the asm drew in the
+    gstate's color.
+- **Taken over:** the slope fraction of the screen clip
+  (`ClipLineSegment`), the byte arithmetic of the backspace gesture's
+  invalidation (twice the stroke width and height, in object
+  coordinates) and the unsigned compares where the asm used `jb`/`ja`.
+- **Test:** `library.ui.boot.ink`. An InkClass object is the only child
+  of a view's content in pen mode. The test draws two strokes and reads
+  the ink back through `MSG_INK_SAVE_TO_DB_ITEM` and `InkDecompress`.
+  It deletes the last stroke and undoes that, then cuts the second stroke
+  in two with the eraser and undoes that.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

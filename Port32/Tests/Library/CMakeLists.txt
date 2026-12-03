@@ -73,7 +73,7 @@ geos_add_test(library.ui.motif test_ui_motif DISPLAY)
 geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
                         color spell
-                        sound stream tsnddrv truetype cooper bricks kbd thwr
+                        sound stream tsnddrv truetype cooper bricks kbd thwr pen
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)
@@ -94,6 +94,9 @@ geos_add_test(library.ui.boot.pen test_ui_boot DISPLAY pen)
 # the same with a handwriting library ([ui] hwr, thwr.geo of the test):
 # ink and a gesture on a text object
 geos_add_test(library.ui.boot.hwr test_ui_boot DISPLAY hwr)
+# the ink object of the pen library (InkClass) in a view of pen mode:
+# strokes, the backspace gesture, the eraser and undo
+geos_add_test(library.ui.boot.ink test_ui_boot DISPLAY ink)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell

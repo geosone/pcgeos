@@ -1,0 +1,1479 @@
+/*
+ * inkClassEdit.goc -- after inkClassEdit.asm: the ink coming to the
+ * object (GWNT_INK: more strokes, or the eraser), what the eraser and
+ * MSG_META_DELETE cut away (the strokes clipped at a rectangle), paste
+ * and cut, and undo.
+ *
+ * Port32: the room made for the strokes of the ink is twice its points
+ * (the asm: one and a half), as a point that left the object may add
+ * two (where the stroke leaves and where it comes back).  The asm read
+ * the point after the last one of the array here and there (for a pair
+ * of points); the last point stands in for it.  RedrawInk draws in the
+ * pen's color (the asm in the new gstate's, black).
+ */
+@include "inkInt.goh"
+
+/* ---------------------------------------------------------------------
+ * Small helpers
+ * ------------------------------------------------------------------- */
+
+Boolean CheckForUndo(optr o)
+{
+    return (II(o)->II_flags & IF_HAS_UNDO) != 0;
+}
+
+word GetNumPoints(optr o)
+{
+    ChunkHandle ch = II(o)->II_segments;
+
+    if (!ch)
+	return 0;
+    return ChunkArrayGetCount(ConstructOptr(OptrToHandle(o), ch));
+}
+
+/* MarkInkDirty: dirty; the first time the output is told */
+void MarkInkDirty(optr o)
+{
+    InkInstance *ii = II(o);
+    optr out;
+    Message msg;
+
+    if (ii->II_flags & IF_DIRTY)
+	return;
+    ii->II_flags |= IF_DIRTY;
+    out = ii->II_dirtyOutput;
+    msg = ii->II_dirtyMsg;
+    if (out)
+	@send out::{MSG_META_DUMMY}(msg)();
+}
+
+static optr SegmentsArray(optr o)
+{
+    return ConstructOptr(OptrToHandle(o), II(o)->II_segments);
+}
+
+static Point *Points(optr o)
+{
+    ChunkArrayHeader *cah = LMemDeref(SegmentsArray(o));
+
+    return (Point *) ((byte *) cah + cah->CAH_offset);
+}
+
+/* (unsigned, as the asm) */
+static Boolean CheckIfPointInBounds(word x, word y, const Rectangle *r)
+{
+    return x >= (word) r->R_left && x <= (word) r->R_right &&
+	   y >= (word) r->R_top && y <= (word) r->R_bottom;
+}
+
+/* DoTrivialReject: TRUE if the line from (x1, y1) to (x2, y2) may cross
+ * the rectangle (not both points beyond one of its edges) */
+static Boolean DoTrivialReject(word x1, word y1, word x2, word y2,
+			       const Rectangle *r)
+{
+    if (x1 < (word) r->R_left && x2 < (word) r->R_left)
+	return FALSE;
+    if (x1 > (word) r->R_right && x2 > (word) r->R_right)
+	return FALSE;
+    if (y1 < (word) r->R_top && y2 < (word) r->R_top)
+	return FALSE;
+    if (y1 > (word) r->R_bottom && y2 > (word) r->R_bottom)
+	return FALSE;
+    return TRUE;
+}
+
+/* ---------------------------------------------------------------------
+ * Adding points (AddCoord)
+ * ------------------------------------------------------------------- */
+
+/*
+ * DoCollinearTrivialReject: TRUE if the new point cannot be on the line
+ * of the last two (the deltas' signs differ, or one of them is 0 and the
+ * other is not)
+ */
+static Boolean DoCollinearTrivialReject(const Point *last, sword x, sword y)
+{
+    word a, c, t;
+
+    a = (word) (last[-1].P_x - last[-2].P_x);
+    c = (word) (x - last[-1].P_x);
+    t = (word) (a ^ c);
+    if (t & 0x8000)
+	return TRUE;
+    if (t) {
+	if (t == c || c == 0)
+	    return TRUE;
+    }
+    a = (word) (last[-1].P_y - last[-2].P_y);
+    c = (word) (y - last[-1].P_y);
+    t = (word) (a ^ c);
+    if (t & 0x8000)
+	return TRUE;
+    if (!t)
+	return FALSE;
+    if (c == 0)
+	return TRUE;
+    return t == c;
+}
+
+/* CheckIfCollinear: the new point on the line of the last two of the
+ * stroke (then it replaces the last one) */
+static Boolean CheckIfCollinear(const Point *pts, word count, sword x,
+				sword y)
+{
+    const Point *end = pts + count;
+    WWFixedAsDWord slope, s2;
+    sword dx;
+
+    if (count < 2)
+	return FALSE;
+    if ((end[-1].P_x & INK_TERMINATE) || (end[-2].P_x & INK_TERMINATE))
+	return FALSE;
+    if (DoCollinearTrivialReject(end, x, y))
+	return FALSE;
+    dx = (sword) (x - end[-1].P_x);
+    if (!dx)
+	return end[-1].P_x == end[-2].P_x;
+    slope = GrSDivWWFixed(MakeWWFixed((sword) (y - end[-1].P_y)),
+			  MakeWWFixed(dx));
+    dx = (sword) (end[-1].P_x - end[-2].P_x);
+    if (!dx)
+	return FALSE;
+    s2 = GrSDivWWFixed(MakeWWFixed((sword) (end[-1].P_y - end[-2].P_y)),
+		       MakeWWFixed(dx));
+    return s2 == slope;
+}
+
+/* AddCoord: the point at the end of the ink (made room for), or in
+ * place of the last one if on its line */
+static void AddCoord(optr o, sword x, sword y)
+{
+    ChunkArrayHeader *cah = LMemDeref(SegmentsArray(o));
+    Point *pts = (Point *) ((byte *) cah + cah->CAH_offset);
+
+    EC_ERROR_IF(x < 0 || y < 0, -1);
+    if (!CheckIfCollinear(pts, cah->CAH_count, x, y))
+	cah->CAH_count++;
+    pts[cah->CAH_count - 1].P_x = x;
+    pts[cah->CAH_count - 1].P_y = y;
+}
+
+static void TerminateLast(optr o)
+{
+    ChunkArrayHeader *cah = LMemDeref(SegmentsArray(o));
+    Point *pts = (Point *) ((byte *) cah + cah->CAH_offset);
+
+    if (cah->CAH_count)
+	pts[cah->CAH_count - 1].P_x |= INK_TERMINATE;
+}
+
+/* ---------------------------------------------------------------------
+ * Intersections
+ * ------------------------------------------------------------------- */
+
+static sword RndWWF(sdword v)
+{
+    word f = (word) v;
+    sword i = (sword) (v >> 16);
+
+    if (f > 0x8000 || (f == 0x8000 && i >= 0))
+	i++;
+    return i;
+}
+
+/*
+ * FindIntersection: from (x0, y0), outside the rectangle, toward
+ * (x1, y1), a pixel at a time: TRUE if it comes into the rectangle;
+ * *outer: the last point outside, *inner: the first inside
+ */
+static Boolean FindIntersection(const Rectangle *r, sword x0, sword y0,
+				sword x1, sword y1, Point *outer,
+				Point *inner)
+{
+    sdword dX, dY, px, py, ox, oy;
+    sword cx = (sword) (x1 - x0), cy = (sword) (y1 - y0);
+    word ax = (word) (cx < 0 ? -cx : cx), ay = (word) (cy < 0 ? -cy : cy);
+    word steps = ax > ay ? ax : ay;
+
+    EC_ERROR_IF(CheckIfPointInBounds((word) x0, (word) y0, r), -1);
+    dX = cx < 0 ? -0x10000L : 0x10000L;
+    dY = cy < 0 ? -0x10000L : 0x10000L;
+    if (steps) {
+	if (ax > ay)
+	    dY = (sdword) GrSDivWWFixed(MakeWWFixed(cy), MakeWWFixed(steps));
+	else
+	    dX = (sdword) GrSDivWWFixed(MakeWWFixed(cx), MakeWWFixed(steps));
+    }
+    ox = px = (sdword) x0 << 16;
+    oy = py = (sdword) y0 << 16;
+    while (steps--) {
+	px += dX;
+	py += dY;
+	if (CheckIfPointInBounds((word) (px >> 16), (word) (py >> 16), r)) {
+	    outer->P_x = (sword) (ox >> 16);
+	    outer->P_y = (sword) (oy >> 16);
+	    inner->P_x = (sword) (px >> 16);
+	    inner->P_y = (sword) (py >> 16);
+	    return TRUE;
+	}
+	ox = px;
+	oy = py;
+    }
+    outer->P_x = (sword) (px >> 16);
+    outer->P_y = (sword) (py >> 16);
+    inner->P_x = x1;
+    inner->P_y = y1;
+    return CheckIfPointInBounds((word) x1, (word) y1, r);
+}
+
+/* ---------------------------------------------------------------------
+ * Clipping a copy of the ink (ClipPointsToClipRect)
+ * ------------------------------------------------------------------- */
+
+/* appendPoint: relative to the rectangle, its flag kept */
+static word AppendPoint(Point *dest, word n, sword x, sword y,
+			const Rectangle *r)
+{
+    sword nx = (sword) ((x & INK_COORD_MASK) - r->R_left);
+
+    EC_ERROR_IF(nx < 0, -1);
+    EC_ERROR_IF((sword) (y - r->R_top) < 0, -1);
+    if (x & INK_TERMINATE)
+	nx |= INK_TERMINATE;
+    dest[n].P_x = nx;
+    dest[n].P_y = (sword) (y - r->R_top);
+    return (word) (n + 1);
+}
+
+/*
+ * ClipPointsToClipRect: the count points of src within the rectangle to
+ * dest, relative to its top left, the strokes cut where they leave and
+ * enter it; the number of points
+ */
+word ClipPointsToClipRect(Point *dest, const Point *src, word count,
+			  const Rectangle *r)
+{
+    word n = 0;
+    word left = count;
+    Point in, out;
+
+    if (!count)
+	return 0;
+    for (;;) {
+	sword x = src->P_x, y = src->P_y;
+
+	if (CheckIfPointInBounds((word) (x & INK_COORD_MASK), (word) y, r)) {
+	    n = AppendPoint(dest, n, x, y, r);
+	    goto gotoNext;
+	}
+	if (n && !(dest[n - 1].P_x & INK_TERMINATE)) {
+	    /* the stroke leaves the rectangle: cut it at its edge */
+	    sword lx = (sword) (dest[n - 1].P_x + r->R_left);
+	    sword ly = (sword) (dest[n - 1].P_y + r->R_top);
+
+	    (void) FindIntersection(r, (sword) (x & INK_COORD_MASK), y, lx,
+				    ly, &out, &in);
+	    in.P_x = (sword) (in.P_x - r->R_left);
+	    in.P_y = (sword) (in.P_y - r->R_top);
+	    if (in.P_x != dest[n - 1].P_x || in.P_y != dest[n - 1].P_y) {
+		EC_ERROR_IF(in.P_x < 0 || in.P_y < 0, -1);
+		dest[n] = in;
+		n++;
+	    }
+	    dest[n - 1].P_x |= INK_TERMINATE;
+	}
+	/* outside: where the stroke comes back in, if it does */
+	for (;;) {
+	    sword nx, ny;
+
+	    x = src->P_x;
+	    y = src->P_y;
+	    if (x < 0)
+		goto gotoNext;
+	    nx = (left > 1) ? (sword) (src[1].P_x & INK_COORD_MASK) : x;
+	    ny = (left > 1) ? src[1].P_y : y;
+	    if (DoTrivialReject((word) x, (word) y, (word) nx, (word) ny, r) &&
+		FindIntersection(r, x, y, nx, ny, &out, &in)) {
+		n = AppendPoint(dest, n, in.P_x, in.P_y, r);
+		goto gotoNext;
+	    }
+	    src++;
+	    if (!--left)
+		return n;
+	}
+    gotoNext:
+	src++;
+	if (!--left)
+	    return n;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Erasing: the ink cut at a rectangle
+ * ------------------------------------------------------------------- */
+
+/* TerminateLineSegmentAtClipBoundary: the stroke ends at (x, y) after
+ * element i (a new point unless it is the one); the point that ends it */
+static word TerminateLineSegmentAtClipBoundary(optr o, word i, sword x,
+					       sword y)
+{
+    optr arr = SegmentsArray(o);
+    Point *p = ChunkArrayElementToPtr(arr, i, NULL);
+
+    if (p->P_x != x || p->P_y != y) {
+	i++;
+	p = ChunkArrayElementToPtr(arr, i, NULL);
+	p = ChunkArrayInsertAt(arr, p, sizeof(Point));
+	p->P_x = x;
+	p->P_y = y;
+    }
+    p->P_x |= INK_TERMINATE;
+    return i;
+}
+
+/*
+ * EraseCallback: the line from element i to the next cut at the
+ * rectangle: TRUE if the element went (then the next one is at i)
+ */
+static Boolean EraseCallback(optr o, word i, const Rectangle *r)
+{
+    optr arr = SegmentsArray(o);
+    word n = ChunkArrayGetCount(arr);
+    Point *p = ChunkArrayElementToPtr(arr, i, NULL);
+    sword x = p->P_x, y = p->P_y, nx, ny;
+    Point in, out;
+
+    EC_ERROR_IF((r->R_left | r->R_top | r->R_right | r->R_bottom) < 0, -1);
+    if (x < 0) {
+	if (CheckIfPointInBounds((word) (x & INK_COORD_MASK), (word) y, r)) {
+	    ChunkArrayDelete(arr, p);
+	    return TRUE;
+	}
+	return FALSE;
+    }
+    nx = (i + 1 < n) ? (sword) (p[1].P_x & INK_COORD_MASK) : x;
+    ny = (i + 1 < n) ? p[1].P_y : y;
+    if (!DoTrivialReject((word) x, (word) y, (word) nx, (word) ny, r))
+	return FALSE;
+    if (CheckIfPointInBounds((word) x, (word) y, r)) {
+	if (CheckIfPointInBounds((word) nx, (word) ny, r)) {
+	    ChunkArrayDelete(arr, p);
+	    return TRUE;
+	}
+	/* the line leaves the rectangle: it starts where it does */
+	(void) FindIntersection(r, nx, ny, x, y, &out, &in);
+	p = ChunkArrayElementToPtr(arr, i, NULL);
+	p->P_x = out.P_x;
+	p->P_y = out.P_y;
+	return FALSE;
+    }
+    if (CheckIfPointInBounds((word) nx, (word) ny, r)) {
+	/* the line comes into the rectangle: the stroke ends there */
+	(void) FindIntersection(r, x, y, nx, ny, &out, &in);
+	(void) TerminateLineSegmentAtClipBoundary(o, i, out.P_x, out.P_y);
+	return FALSE;
+    }
+    /* through the rectangle: ends where it comes in, starts again where
+     * it leaves */
+    if (!FindIntersection(r, x, y, nx, ny, &out, &in))
+	return FALSE;
+    i = TerminateLineSegmentAtClipBoundary(o, i, out.P_x, out.P_y);
+    if (!FindIntersection(r, nx, ny, out.P_x, out.P_y, &out, &in))
+	return FALSE;
+    i++;
+    p = ChunkArrayElementToPtr(arr, i, NULL);
+    if (p->P_x != out.P_x || p->P_y != out.P_y) {
+	p = ChunkArrayInsertAt(arr, p, sizeof(Point));
+	p->P_x = out.P_x;
+	p->P_y = out.P_y;
+    }
+    return FALSE;
+}
+
+/*
+ * ClipLinesToRectangle: the ink cut at the rectangle, the count points
+ * from first (0: all), then on to the end once something was cut;
+ * quick over runs of points beyond one of its edges
+ */
+static void ClipLinesToRectangle(optr o, const Rectangle *r, word count,
+				 word first)
+{
+    optr arr;
+    word n, i, last;
+
+    if (!II(o)->II_segments)
+	return;
+    arr = SegmentsArray(o);
+    n = ChunkArrayGetCount(arr);
+    if (!n)
+	return;
+    i = 0;
+    last = (word) (n - 1);
+    if (count) {
+	i = first;
+	last = (word) (first + count - 1);
+    }
+    while (i <= last && i < n) {
+	Point *p = ChunkArrayElementToPtr(arr, i, NULL);
+	sword x = p->P_x, y = p->P_y;
+
+	if (x < 0) {
+	    if (!CheckIfPointInBounds((word) (x & INK_COORD_MASK), (word) y,
+				      r)) {
+		i++;
+		continue;
+	    }
+	} else if ((word) x < (word) r->R_left || (word) x > (word) r->R_right ||
+		   (word) y < (word) r->R_top || (word) y > (word) r->R_bottom) {
+	    /* beyond an edge: on while the next points are too */
+	    int edge = (word) x < (word) r->R_left ? 0 :
+		       (word) x > (word) r->R_right ? 1 :
+		       (word) y < (word) r->R_top ? 2 : 3;
+	    Boolean hit = FALSE;
+
+	    for (;;) {
+		word v;
+
+		if (i + 1 >= n)
+		    break;
+		p = ChunkArrayElementToPtr(arr, (word) (i + 1), NULL);
+		v = (word) ((edge < 2) ? (p->P_x & INK_COORD_MASK) : p->P_y);
+		if ((edge == 0 && v >= (word) r->R_left) ||
+		    (edge == 1 && v <= (word) r->R_right) ||
+		    (edge == 2 && v >= (word) r->R_top) ||
+		    (edge == 3 && v <= (word) r->R_bottom)) {
+		    hit = TRUE;
+		    break;
+		}
+		i++;
+		if (!(i < last))
+		    break;
+	    }
+	    if (!hit) {
+		if (i + 1 >= n)
+		    i++;
+		continue;
+	    }
+	}
+	if (!EraseCallback(o, i, r))
+	    i++;
+	n = ChunkArrayGetCount(arr);
+	last = (word) (n - 1);
+    }
+}
+
+/* (DoInkErase's locals, which its helpers inherited) */
+typedef struct {
+    optr	E_obj;
+    InkHeader	*E_ink;
+    word	E_eraseW, E_eraseH;	/* the eraser in the document */
+    word	E_ptFirst;		/* the points that may be hit */
+    word	E_ptCount;
+    word	E_origPtFirst;
+    Rectangle	E_currEraseRect;
+    Point	E_line1, E_line2;
+    sword	E_incr1, E_incr2, E_endCoord, E_bump;
+    sword	E_pixelSize, E_realPixelSize;
+} EraseState;
+
+/* ArePointsToOneSide: elements i and i + 1 both beyond one edge of the
+ * erasure's bounds */
+static Boolean ArePointsToOneSide(EraseState *e, const Point *pts, word n,
+				  word i)
+{
+    const Rectangle *r = &e->E_currEraseRect;
+    const Point *p = &pts[i], *q = (i + 1 < n) ? &pts[i + 1] : &pts[i];
+    sword a, b;
+
+    if (p->P_y < r->R_top && q->P_y < r->R_top)
+	return TRUE;
+    if (p->P_y > r->R_bottom && q->P_y > r->R_bottom)
+	return TRUE;
+    a = INK_SEXT(p->P_x);
+    b = INK_SEXT(q->P_x);
+    if (a < r->R_left && b < r->R_left)
+	return TRUE;
+    if (a > r->R_right && b > r->R_right)
+	return TRUE;
+    return FALSE;
+}
+
+static void SearchWhile(EraseState *e, const Point *pts, word n, word *i,
+			word *cx, Boolean out)
+{
+    for (;;) {
+	if (ArePointsToOneSide(e, pts, n, *i) != out)
+	    return;
+	if (!--*cx)
+	    return;
+	(*i)++;
+    }
+}
+
+/*
+ * LimitPointSearch: the points (from E_origPtFirst) that may be hit by
+ * the eraser within the ink's bounds: from the first pair not beyond an
+ * edge of them to the last
+ */
+static void LimitPointSearch(EraseState *e)
+{
+    optr o = e->E_obj;
+    const Point *pts;
+    word n, i, cx, last = 0, dx;
+    sword ps2 = (sword) (e->E_pixelSize << 1);
+
+    e->E_ptCount = 0;
+    e->E_ptFirst = 0;
+    if (!II(o)->II_segments)
+	return;
+    e->E_currEraseRect.R_left = (sword) (e->E_ink->IH_bounds.R_left - ps2);
+    e->E_currEraseRect.R_top = (sword) (e->E_ink->IH_bounds.R_top - ps2);
+    e->E_currEraseRect.R_right = (sword) (e->E_ink->IH_bounds.R_right +
+					  e->E_eraseW);
+    e->E_currEraseRect.R_bottom = (sword) (e->E_ink->IH_bounds.R_bottom +
+					   e->E_eraseH);
+    n = GetNumPoints(o);
+    if (!n || e->E_origPtFirst >= n)
+	return;
+    pts = Points(o);
+    i = e->E_origPtFirst;
+    cx = (word) (n - i);
+    SearchWhile(e, pts, n, &i, &cx, TRUE);
+    e->E_ptCount = cx;
+    e->E_ptFirst = i;
+    if (!cx)
+	return;
+    do {
+	dx = cx;
+	SearchWhile(e, pts, n, &i, &cx, FALSE);
+	if (dx != cx)
+	    last = (word) (e->E_ptCount - cx + 1);
+	if (!cx)
+	    break;
+	SearchWhile(e, pts, n, &i, &cx, TRUE);
+    } while (cx);
+    e->E_ptCount = last;
+}
+
+/* CalcNewLineBounds: LimitPointSearch within the line's bounds */
+static void CalcNewLineBounds(EraseState *e, sword x1, sword y1, sword x2,
+			      sword y2)
+{
+    Rectangle save = e->E_ink->IH_bounds;
+    sword t;
+
+    x1 = INK_SEXT(x1);
+    x2 = INK_SEXT(x2);
+    if (x1 > x2) {
+	t = x1; x1 = x2; x2 = t;
+    }
+    if (y1 > y2) {
+	t = y1; y1 = y2; y2 = t;
+    }
+    e->E_ink->IH_bounds.R_left = x1;
+    e->E_ink->IH_bounds.R_top = y1;
+    e->E_ink->IH_bounds.R_right = x2;
+    e->E_ink->IH_bounds.R_bottom = y2;
+    LimitPointSearch(e);
+    e->E_ink->IH_bounds = save;
+}
+
+/*
+ * EraseRect: the eraser from (l, t) to (r, b) (its top left corners):
+ * the points that may be hit cut at it
+ */
+static void EraseRect(EraseState *e, sword l, sword t, sword r, sword b)
+{
+    const Rectangle *c = &e->E_currEraseRect;
+    Rectangle er;
+    word before, after;
+
+    if ((sword) e->E_ptCount <= 0)
+	return;
+    MarkInkDirty(e->E_obj);
+    r = (sword) (r + e->E_eraseW - 1);
+    b = (sword) (b + e->E_eraseH - 1);
+    l = (sword) (l - 2 * e->E_realPixelSize);
+    t = (sword) (t - 2 * e->E_realPixelSize);
+    if (l > c->R_right)
+	return;
+    if (l <= c->R_left)
+	l = c->R_left;
+    if (t > c->R_bottom)
+	return;
+    if (t <= c->R_top)
+	t = c->R_top;
+    if (r < c->R_left)
+	return;
+    if (r >= c->R_right)
+	r = c->R_right;
+    if (b < c->R_top)
+	return;
+    if (b >= c->R_bottom)
+	b = c->R_bottom;
+    if (l < 0)
+	l = 0;
+    if (t < 0)
+	t = 0;
+    if (r < 0 || b < 0)
+	return;
+    er.R_left = l;
+    er.R_top = t;
+    er.R_right = r;
+    er.R_bottom = b;
+    before = GetNumPoints(e->E_obj);
+    ClipLinesToRectangle(e->E_obj, &er, e->E_ptCount, e->E_ptFirst);
+    after = GetNumPoints(e->E_obj);
+    e->E_ptCount = (word) (e->E_ptCount + (after - before));
+}
+
+/* EraseX: (Bresenham) the line flatter than steep, in runs of the
+ * eraser */
+static void EraseX(EraseState *e, sword ax, sword bx)
+{
+    sword d, a, t;
+
+    e->E_incr1 = (sword) (bx << 1);
+    d = (sword) ((bx << 1) - ax);
+    e->E_incr2 = (sword) ((bx << 1) - (ax << 1));
+    a = e->E_line2.P_x;
+    if (e->E_line1.P_x > a) {
+	t = a;
+	a = e->E_line1.P_x;
+	e->E_line1.P_x = t;
+	t = e->E_line2.P_y;
+	e->E_line2.P_y = e->E_line1.P_y;
+	e->E_line1.P_y = t;
+    }
+    e->E_endCoord = a;
+    e->E_bump = (e->E_line2.P_y > e->E_line1.P_y) ? e->E_pixelSize
+						  : (sword) -e->E_pixelSize;
+    a = e->E_line1.P_x;
+    while (a < e->E_endCoord) {
+	if (d > 0) {
+	    sword from = e->E_line1.P_x;
+
+	    e->E_line1.P_x = (sword) (a + e->E_pixelSize);
+	    EraseRect(e, from, e->E_line1.P_y, a, e->E_line1.P_y);
+	    e->E_line1.P_y = (sword) (e->E_line1.P_y + e->E_bump);
+	    d = (sword) (d + e->E_incr2);
+	    a = e->E_line1.P_x;
+	} else {
+	    d = (sword) (d + e->E_incr1);
+	    a = (sword) (a + e->E_pixelSize);
+	}
+    }
+    EraseRect(e, e->E_line1.P_x, e->E_line1.P_y, e->E_endCoord,
+	      e->E_line1.P_y);
+}
+
+/* EraseY: the line steeper than flat */
+static void EraseY(EraseState *e, sword ax, sword bx)
+{
+    sword d, a, t;
+
+    e->E_incr1 = (sword) (ax << 1);
+    d = (sword) ((ax << 1) - bx);
+    e->E_incr2 = (sword) ((ax << 1) - (bx << 1));
+    a = e->E_line2.P_y;
+    if (e->E_line1.P_y > a) {
+	t = a;
+	a = e->E_line1.P_y;
+	e->E_line1.P_y = t;
+	t = e->E_line2.P_x;
+	e->E_line2.P_x = e->E_line1.P_x;
+	e->E_line1.P_x = t;
+    }
+    e->E_endCoord = a;
+    e->E_bump = (e->E_line1.P_x < e->E_line2.P_x) ? e->E_pixelSize
+						  : (sword) -e->E_pixelSize;
+    a = e->E_line1.P_y;
+    while (a < e->E_endCoord) {
+	if (d > 0) {
+	    sword from = e->E_line1.P_y;
+
+	    e->E_line1.P_y = (sword) (a + e->E_pixelSize);
+	    EraseRect(e, e->E_line1.P_x, from, e->E_line1.P_x, a);
+	    e->E_line1.P_x = (sword) (e->E_line1.P_x + e->E_bump);
+	    d = (sword) (d + e->E_incr2);
+	    a = e->E_line1.P_y;
+	} else {
+	    d = (sword) (d + e->E_incr1);
+	    a = (sword) (a + e->E_pixelSize);
+	}
+    }
+    EraseRect(e, e->E_line1.P_x, e->E_line1.P_y, e->E_line1.P_x,
+	      e->E_endCoord);
+}
+
+/* EraseLineSegment: the eraser along the line */
+static void EraseLineSegment(EraseState *e, sword x1, sword y1, sword x2,
+			     sword y2)
+{
+    word dx, dy, sx, sy;
+
+    x1 = INK_SEXT(x1);
+    x2 = INK_SEXT(x2);
+    e->E_line1.P_x = x1;
+    e->E_line1.P_y = y1;
+    e->E_line2.P_x = x2;
+    e->E_line2.P_y = y2;
+    dx = (word) (x2 - x1);
+    if ((sword) dx < 0)
+	dx = (word) -dx;
+    dy = (word) (y2 - y1);
+    if ((sword) dy < 0)
+	dy = (word) -dy;
+    sx = (word) (dx / (word) e->E_pixelSize);
+    sy = (word) (dy / (word) e->E_pixelSize);
+    if ((sword) sx >= (sword) sy)
+	EraseX(e, (sword) sx, (sword) sy);
+    else
+	EraseY(e, (sword) sx, (sword) sy);
+}
+
+static void SendToApp(Message msg)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (app)
+	@send app::{MSG_META_DUMMY}(msg)();
+}
+
+/*
+ * DoInkErase: the eraser along the strokes of the ink (in the object's
+ * coordinates): runs along a row or column at once, other lines a pixel
+ * at a time, the points it may hit narrowed down first
+ */
+static void DoInkErase(optr o, InkHeader *h)
+{
+    EraseState e;
+    InkPoint *ip = &h->IH_data;
+    word loopCount, i = 0;
+    sword ax, bx, cx, dx;
+    Boolean whichOpt = FALSE;
+
+    memset(&e, 0, sizeof(e));
+    e.E_obj = o;
+    e.E_ink = h;
+    e.E_eraseW = (word) h->IH_reserved;
+    e.E_eraseH = (word) (h->IH_reserved >> 16);
+    SendToApp(MSG_GEN_APPLICATION_IGNORE_INPUT);
+    e.E_realPixelSize = (sword) (e.E_eraseW / ERASE_WIDTH);
+    e.E_pixelSize = e.E_realPixelSize ? e.E_realPixelSize : 1;
+    loopCount = h->IH_count;
+    if (!loopCount)
+	goto exit;
+    e.E_origPtFirst = 0;
+    LimitPointSearch(&e);
+    e.E_origPtFirst = e.E_ptFirst;
+    if (!e.E_ptCount)
+	goto exit;
+newLineSeg:
+    ax = (sword) ip[i].IP_x;
+    bx = (sword) ip[i].IP_y;
+loopTop:
+    cx = (sword) ip[i].IP_x;
+    dx = (sword) ip[i].IP_y;
+    if (bx == dx) {
+	/* along a row: the run's left and right */
+	sword y = dx;
+
+	cx = INK_SEXT(cx);
+	ax = INK_SEXT(ax);
+	if (ax > cx) {
+	    sword t = ax; ax = cx; cx = t;
+	}
+	for (;;) {
+	    sword v;
+
+	    if (i + 1 >= h->IH_count || (sword) ip[i + 1].IP_y != y ||
+		!loopCount || (ip[i].IP_x & INK_TERMINATE))
+		break;
+	    i++;
+	    v = INK_SEXT(ip[i].IP_x);
+	    loopCount--;
+	    if (v < ax)
+		ax = v;
+	    else if (v > cx)
+		cx = v;
+	}
+	bx = dx = y;
+	goto haveEraseRect;
+    }
+    if (ax == cx) {
+	/* along a column */
+	sword x = INK_SEXT(ax);
+
+	if (bx > dx) {
+	    sword t = bx; bx = dx; dx = t;
+	}
+	for (;;) {
+	    sword v;
+
+	    if (i + 1 >= h->IH_count || INK_SEXT(ip[i + 1].IP_x) != x ||
+		!loopCount || (ip[i].IP_x & INK_TERMINATE))
+		break;
+	    i++;
+	    loopCount--;
+	    v = (sword) ip[i].IP_y;
+	    if (v < bx)
+		bx = v;
+	    else if (v > dx)
+		dx = v;
+	}
+	ax = cx = x;
+	goto haveEraseRect;
+    }
+    if (whichOpt || e.E_ptCount >= 32) {
+	CalcNewLineBounds(&e, ax, bx, cx, dx);
+	whichOpt = TRUE;
+	if (e.E_ptCount)
+	    EraseLineSegment(&e, ax, bx, cx, dx);
+    } else
+	EraseLineSegment(&e, ax, bx, cx, dx);
+    ax = cx;
+    bx = dx;
+nextPoint:
+    i++;
+    if (!--loopCount)
+	goto exit;
+    if (cx >= 0)
+	goto loopTop;
+    goto newLineSeg;
+haveEraseRect:
+    if (whichOpt) {
+	LimitPointSearch(&e);
+	whichOpt = FALSE;
+    }
+    EraseRect(&e, ax, bx, cx, dx);
+    ax = (sword) ip[i].IP_x;
+    bx = (sword) ip[i].IP_y;
+    cx = ax;
+    if (!loopCount)
+	goto exit;
+    goto nextPoint;
+exit:
+    SendToApp(MSG_GEN_APPLICATION_ACCEPT_INPUT);
+    if (II(o)->II_flags & IF_INVALIDATE_ERASURES) {
+	GStateHandle gs = GetGState(o);
+
+	if (gs) {
+	    GrInvalRect(gs, (sword) (h->IH_bounds.R_left - 2 * e.E_pixelSize),
+			(sword) (h->IH_bounds.R_top - 2 * e.E_pixelSize),
+			(sword) (h->IH_bounds.R_right + e.E_eraseW +
+				 e.E_pixelSize),
+			(sword) (h->IH_bounds.R_bottom + e.E_eraseH +
+				 e.E_pixelSize));
+	    GrDestroyState(gs);
+	}
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * MSG_META_DELETE, the ink query
+ * ------------------------------------------------------------------- */
+
+static void ForceInval(optr o, sword l, sword t, sword r, sword b);
+static void GenerateAllUndoAction(optr o, const Rectangle *r);
+static void GenerateInkUndoAction(optr o, const Rectangle *r,
+				  word oldNumPoints);
+
+/* InkDelete: the selected ink away */
+@extern method InkClass, MSG_META_DELETE
+{
+    Rectangle r;
+
+    if (pself->II_flags & IF_SELECTING)
+	return;
+    StartUndoChain(oself, @DeleteUndoString);
+    r = II(oself)->II_selectBounds;
+    GenerateAllUndoAction(oself, &r);
+    EndUndoChain(oself);
+    ClipLinesToRectangle(oself, &r, 0, 0);
+    MarkInkDirty(oself);
+    ForceInval(oself, r.R_left, r.R_top, r.R_right, r.R_bottom);
+}
+
+/* InkQueryIfPressIsInk: (not the selector) ink, drawn in the pen's
+ * color (the eraser: the window's) within the object */
+@extern method InkClass, MSG_META_QUERY_IF_PRESS_IS_INK
+{
+    InkReturnParams r;
+    GStateHandle gs;
+    word brush;
+    Color c;
+
+    (void) xPosition;
+    (void) yPosition;
+    memset(&r, 0, sizeof(r));
+    r.inkType = IRV_NO_INK;
+    if (pself->II_tool != IT_SELECTOR && (gs = GetGState(oself)) != 0) {
+	SetClipRectToVisBounds(oself, gs);
+	brush = GetStrokeWidthAndHeight(oself);
+	pself = II(oself);
+	c = pself->II_penColor;
+	if (pself->II_tool == IT_ERASER) {
+	    byte wc[8];
+
+	    brush = ERASER_WIDTH_AND_HEIGHT;
+	    memset(wc, 0, sizeof(wc));
+	    WinGetInfo(GrGetWinHandle(gs), WIT_COLOR, wc);
+	    c = (Color) wc[0];
+	}
+	GrSetLineColor(gs, CF_INDEX, c, 0, 0);
+	r.destInfo = UserCreateInkDestinationInfo(oself, gs, brush, NULL);
+	if (r.destInfo)
+	    r.inkType = IRV_DESIRES_INK;
+	else
+	    GrDestroyState(gs);
+    }
+    if (retVal)
+	*retVal = r;
+}
+
+/* ---------------------------------------------------------------------
+ * The ink (GWNT_INK)
+ * ------------------------------------------------------------------- */
+
+/* TransformInkBlock: the ink's points, bounds and the eraser's size
+ * (IH_reserved) from the screen to the object's coordinates */
+static void TransformInkBlock(optr o, InkHeader *h)
+{
+    Rectangle vb;
+    WindowHandle win = VisQueryWindow(o);
+    XYValueAsDWord a, z;
+    InkPoint *p = &h->IH_data;
+    word i;
+
+    VisGetBounds(o, &vb);
+    a = WinUntransform(win, h->IH_bounds.R_left, h->IH_bounds.R_top);
+    h->IH_bounds.R_left = (sword) (DWORD_X(a) - vb.R_left);
+    h->IH_bounds.R_top = (sword) (DWORD_Y(a) - vb.R_top);
+    a = WinUntransform(win, h->IH_bounds.R_right, h->IH_bounds.R_bottom);
+    h->IH_bounds.R_right = (sword) (DWORD_X(a) - vb.R_left);
+    h->IH_bounds.R_bottom = (sword) (DWORD_Y(a) - vb.R_top);
+    a = WinUntransform(win, ERASE_WIDTH, ERASE_HEIGHT);
+    z = WinUntransform(win, 0, 0);
+    h->IH_reserved = (dword) (word) (DWORD_X(a) - DWORD_X(z)) |
+		     ((dword) (word) (DWORD_Y(a) - DWORD_Y(z)) << 16);
+    for (i = 0; i < h->IH_count; i++) {
+	word flag = (word) (p[i].IP_x & IXC_TERMINATE_STROKE);
+	sword x;
+
+	a = WinUntransform(win, INK_SEXT(p[i].IP_x), (sword) p[i].IP_y);
+	x = (sword) (DWORD_X(a) - vb.R_left);
+	EC_ERROR_IF(((x >> 14) & 3) == 1 || ((x >> 14) & 3) == 2, -1);
+	p[i].IP_x = (word) ((x & INK_COORD_MASK) | flag);
+	p[i].IP_y = (word) (DWORD_Y(a) - vb.R_top);
+    }
+}
+
+/*
+ * ClipLineSegment: the line from (x0, y0), in the object, to (x1, y1),
+ * not: where it crosses the object's left or top edge
+ */
+static Point ClipLineSegment(sword x0, sword y0, sword x1, sword y1)
+{
+    Point off;
+    sword ddx = (sword) (x0 - x1), ddy = (sword) (y0 - y1);
+    WWFixedAsDWord slope, v;
+
+    EC_ERROR_IF(x0 < 0 || y0 < 0, -1);
+    if (!ddy) {
+	off.P_x = 0;
+	off.P_y = y0;
+	return off;
+    }
+    if (!ddx) {
+	off.P_x = x0;
+	off.P_y = 0;
+	return off;
+    }
+    off.P_x = x1;
+    off.P_y = y1;
+    slope = GrSDivWWFixed(MakeWWFixed(ddx), MakeWWFixed(ddy));
+    if (off.P_x < 0) {
+	/* (the dividend's fraction is the slope's, as the asm has it) */
+	v = GrSDivWWFixed(((dword) (word) x0 << 16) | (word) slope, slope);
+	off.P_x = 0;
+	off.P_y = RndWWF((sdword) MakeWWFixed(y0) - (sdword) v);
+    }
+    if (off.P_y < 0) {
+	v = GrMulWWFixed(slope, MakeWWFixed(y0));
+	off.P_y = 0;
+	off.P_x = RndWWF((sdword) MakeWWFixed(x0) - (sdword) v);
+    }
+    return off;
+}
+
+/*
+ * ClipPointToScreen: a point of the ink left of or above the object:
+ * the stroke before it ends at the edge, the stroke goes on from where
+ * the line to the next point comes back
+ */
+static void ClipPointToScreen(optr o, sword x, sword y, const InkPoint *next)
+{
+    ChunkArrayHeader *cah = LMemDeref(SegmentsArray(o));
+    Point *pts = (Point *) ((byte *) cah + cah->CAH_offset);
+    Point c;
+    sword nx;
+
+    if (cah->CAH_count && !(pts[cah->CAH_count - 1].P_x & INK_TERMINATE)) {
+	Point *l = &pts[cah->CAH_count - 1];
+
+	c = ClipLineSegment(l->P_x, l->P_y, INK_SEXT(x), y);
+	AddCoord(o, c.P_x, c.P_y);
+	TerminateLast(o);
+    }
+    if (x & INK_TERMINATE)
+	return;
+    nx = INK_SEXT(next->IP_x);
+    if (nx < 0 || (sword) next->IP_y < 0)
+	return;
+    c = ClipLineSegment(nx, (sword) next->IP_y, INK_SEXT(x), y);
+    AddCoord(o, c.P_x, c.P_y);
+}
+
+static void InkInk(optr o, MemHandle data)
+{
+    InkHeader *h;
+    optr dest;
+    word first = 0;
+
+    GrabTarget(o);
+    NukeSelection(o);
+    h = MemLock(data);
+    TransformInkBlock(o, h);
+    dest = h->IH_destination;
+    if (dest == o && II(o)->II_tool == IT_ERASER) {
+	Rectangle r;
+
+	StartUndoChain(o, @EraseUndoString);
+	r.R_left = h->IH_bounds.R_left;
+	r.R_top = h->IH_bounds.R_top;
+	r.R_right = (sword) (h->IH_bounds.R_right + (word) h->IH_reserved);
+	r.R_bottom = (sword) (h->IH_bounds.R_bottom +
+			      (word) (h->IH_reserved >> 16));
+	GenerateAllUndoAction(o, &r);
+	EndUndoChain(o);
+	DoInkErase(o, h);
+    } else {
+	first = GetNumPoints(o);
+	if ((dword) first + h->IH_count >= GetMaxNumPoints(o)) {
+	    PutupErrorDialog(@BadInk);
+	    @send, forceQueue, insertAtFront o::MSG_VIS_INVALIDATE();
+	} else {
+	    word room = (word) (h->IH_count * 2), i;
+	    InkPoint *ip = &h->IH_data;
+	    ChunkArrayHeader *cah;
+
+	    StartUndoChain(o, @InkUndoString);
+	    GenerateInkUndoAction(o, &h->IH_bounds, first);
+	    EndUndoChain(o);
+	    (void) CreateRoomForSegments(o, room, NULL);
+	    MarkInkDirty(o);
+	    cah = LMemDeref(SegmentsArray(o));
+	    cah->CAH_count = (word) (cah->CAH_count - room);
+	    for (i = 0; i < h->IH_count; i++) {
+		sword x = (sword) ip[i].IP_x, y = (sword) ip[i].IP_y;
+
+		if (INK_SEXT(x) < 0 || y < 0) {
+		    ClipPointToScreen(o, x, y,
+				      &ip[i + 1 < h->IH_count ? i + 1 : i]);
+		    continue;
+		}
+		AddCoord(o, INK_SEXT(x), y);
+		if (x & INK_TERMINATE)
+		    TerminateLast(o);
+	    }
+	}
+	if (II(o)->II_segments) {
+	    optr arr = SegmentsArray(o);
+	    ChunkArrayHeader *c = LMemDeref(arr);
+
+	    (void) LMemReAlloc(arr, (word) (c->CAH_offset +
+					    c->CAH_count * sizeof(Point)));
+	}
+    }
+    MemUnlock(data);
+    if (dest != o && II(o)->II_segments)
+	RedrawInk(o, first);
+    UpdateEditControlStatus(o);
+}
+
+@extern method InkClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    (void) pself;
+    if (manufID == MANUFACTURER_ID_GEOWORKS && notificationType == GWNT_INK &&
+	data)
+	InkInk(oself, data);
+    @callsuper();
+}
+
+/* PutupErrorDialog: the error (of Strings) in a notification dialog */
+void PutupErrorDialog(optr string)
+{
+    optr app = GeodeGetAppObject(0);
+    char *s;
+
+    (void) MemLock(OptrToHandle(string));
+    s = LMemDeref(string);
+    if (app)
+	@call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(0, NullOptr, NULL,
+		NULL, NULL, NULL, s,
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+}
+
+/*
+ * AppendDataFromTransferFormat: the ink of the clipboard's item
+ * (CIF_INK) at the selection's top left; FALSE if there would be too
+ * many points.  *oldCount: the points before
+ */
+static Boolean AppendDataFromTransferFormat(optr o, VMFileHandle file,
+					    DBGroupAndItem item,
+					    word *oldCount)
+{
+    word num = GetNumPoints(o), max = GetMaxNumPoints(o);
+    XYSize *xy = DBLockUngrouped(file, item);
+    word n = *(word *) (xy + 1);
+    sword w = xy->XYS_width, ht = xy->XYS_height;
+    Rectangle r;
+    InkInstance *ii;
+
+    DBUnlock(xy);
+    *oldCount = num;
+    if ((dword) num + n >= max) {
+	PutupErrorDialog(@BadPaste);
+	return FALSE;
+    }
+    StartUndoChain(o, @PasteUndoString);
+    ii = II(o);
+    r.R_left = ii->II_selectBounds.R_left;
+    r.R_top = ii->II_selectBounds.R_top;
+    r.R_right = (sword) (r.R_left + w);
+    r.R_bottom = (sword) (r.R_top + ht);
+    GenerateInkUndoAction(o, &r, num);
+    EndUndoChain(o);
+    AppendDataFromFile(o, file, item, r.R_left, r.R_top, sizeof(XYSize));
+    MarkInkDirty(o);
+    return TRUE;
+}
+
+/* RedrawInk: the strokes from first drawn (they are new) */
+void RedrawInk(optr o, word first)
+{
+    GStateHandle gs;
+    word n;
+
+    if (!(VI(o)->VI_attrs & VA_DRAWABLE))
+	return;
+    gs = GetGState(o);
+    if (!gs)
+	return;
+    SetClipRectToVisBounds(o, gs);
+    GrSetLineColor(gs, CF_INDEX, II(o)->II_penColor, 0, 0);
+    if (II(o)->II_segments) {
+	n = GetNumPoints(o);
+	if (n > first)
+	    DrawMultipleLineSegments(o, gs, first, (word) (n - first), FALSE);
+    }
+    GrDestroyState(gs);
+}
+
+/* InkPaste: the clipboard's ink at the selection */
+@extern method InkClass, MSG_META_CLIPBOARD_PASTE
+{
+    ClipboardQueryArgs q;
+    ClipboardRequestArgs ra;
+    word first;
+
+    if (pself->II_flags & IF_SELECTING)
+	return;
+    (void) RedrawSelection(oself, NullHandle);
+    ClipboardQueryItem(TIF_NORMAL, &q);
+    if (q.CQA_numFormats) {
+	memset(&ra, 0, sizeof(ra));
+	ClipboardRequestItemFormat(
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_INK),
+	    q.CQA_header, &ra);
+	if (ra.CRA_data &&
+	    AppendDataFromTransferFormat(oself, ra.CRA_file, ra.CRA_data,
+					 &first))
+	    RedrawInk(oself, first);
+    }
+    ClipboardDoneWithItem(q.CQA_header);
+    (void) RedrawSelection(oself, NullHandle);
+}
+
+/* InkCut: copied, then deleted */
+@extern method InkClass, MSG_META_CLIPBOARD_CUT
+{
+    if (pself->II_flags & IF_SELECTING)
+	return;
+    @call oself::MSG_META_CLIPBOARD_COPY();
+    StartUndoChain(oself, @CutUndoString);
+    @call oself::MSG_META_DELETE();
+    EndUndoChain(oself);
+}
+
+/* ---------------------------------------------------------------------
+ * Undo
+ * ------------------------------------------------------------------- */
+
+/* ForceInval: the rectangle (in the object, within it) redrawn */
+static void ForceInval(optr o, sword l, sword t, sword r, sword b)
+{
+    VisInstance *v = VI(o);
+
+    l = (sword) (l + v->VI_bounds.R_left);
+    if ((word) l > (word) v->VI_bounds.R_right)
+	l = v->VI_bounds.R_right;
+    r = (sword) (r + v->VI_bounds.R_left);
+    if ((word) r > (word) v->VI_bounds.R_right)
+	r = v->VI_bounds.R_right;
+    t = (sword) (t + v->VI_bounds.R_top);
+    if ((word) t > (word) v->VI_bounds.R_bottom)
+	t = v->VI_bounds.R_bottom;
+    b = (sword) (b + v->VI_bounds.R_top);
+    if ((word) b > (word) v->VI_bounds.R_bottom)
+	b = v->VI_bounds.R_bottom;
+    @call o::MSG_VIS_ADD_RECT_TO_UPDATE_REGION(0, 0, (word) b, (word) r,
+					       (word) t, (word) l);
+}
+
+/* the rectangle grown by the stroke's width and height */
+static void AddStrokeSize(optr o, Rectangle *r)
+{
+    word s = GetStrokeWidthAndHeight(o);
+
+    r->R_right = (sword) (r->R_right + (s & 0xff));
+    r->R_bottom = (sword) (r->R_bottom + (s >> 8));
+}
+
+/* UndoAllData: all the ink as it was (IUT_ALL_DATA: a DB item with the
+ * bounds, then the ink) */
+static void UndoAllData(optr o, const UndoActionStruct *u)
+{
+    VMFileHandle file = u->UAS_data.UADU_vmChain.UADVMC_file;
+    DBGroupAndItem item = u->UAS_data.UADU_vmChain.UADVMC_vmChain;
+    Rectangle *p, r;
+
+    EC_ERROR_IF(u->UAS_dataType != UADT_VM_CHAIN, -1);
+    p = DBLockUngrouped(file, item);
+    r = *p;
+    DBUnlock(p);
+    GenerateAllUndoAction(o, &r);
+    FreeInkData(o);
+    AppendDataFromFile(o, file, item, 0, 0, sizeof(Rectangle));
+    MarkInkDirty(o);
+    AddStrokeSize(o, &r);
+    ForceInval(o, r.R_left, r.R_top, r.R_right, r.R_bottom);
+}
+
+/* UndoNumStrokes: the strokes that came away again (IUT_NUM_STROKES) */
+static void UndoNumStrokes(optr o, const UndoActionStruct *u)
+{
+    UndoNumStrokesStruct s;
+
+    EC_ERROR_IF(u->UAS_dataType != UADT_OPTR, -1);
+    s = *(UndoNumStrokesStruct *) LMemDeref(u->UAS_data.UADU_optr.UADO_optr);
+    GenerateNumStrokesAction(o, &s.UNSS_bounds, s.UNSS_oldNumPoints);
+    EC_ERROR_IF(!II(o)->II_segments, -1);
+    ChunkArrayDeleteRange(SegmentsArray(o), s.UNSS_oldNumPoints, 0xffff);
+    MarkInkDirty(o);
+    AddStrokeSize(o, &s.UNSS_bounds);
+    ForceInval(o, s.UNSS_bounds.R_left, s.UNSS_bounds.R_top,
+	       s.UNSS_bounds.R_right, s.UNSS_bounds.R_bottom);
+}
+
+/* UndoStrokeData: the strokes that went back (IUT_STROKE_DATA) */
+static void UndoStrokeData(optr o, const UndoActionStruct *u)
+{
+    VMFileHandle file = u->UAS_data.UADU_vmChain.UADVMC_file;
+    MemHandle mh;
+    UndoStrokeDataStruct *s;
+    Point *dest;
+    word old;
+    Rectangle r;
+
+    EC_ERROR_IF(u->UAS_dataType != UADT_VM_CHAIN, -1);
+    s = VMLock(file,
+	       VMCHAIN_GET_VM_BLOCK(u->UAS_data.UADU_vmChain.UADVMC_vmChain),
+	       &mh);
+    old = GetNumPoints(o);
+    r = s->USDS_bounds;
+    GenerateInkUndoAction(o, &r, old);
+    if (s->USDS_numPoints) {
+	dest = CreateRoomForSegments(o, s->USDS_numPoints, NULL);
+	memcpy(dest, s + 1, s->USDS_numPoints * sizeof(Point));
+    }
+    MarkInkDirty(o);
+    RedrawInk(o, old);
+    VMUnlock(mh);
+}
+
+@extern method InkClass, MSG_META_UNDO
+{
+    (void) pself;
+    NukeSelection(oself);
+    switch ((word) undoData->UAS_appType) {
+    case IUT_ALL_DATA:
+	UndoAllData(oself, undoData);
+	break;
+    case IUT_NUM_STROKES:
+	UndoNumStrokes(oself, undoData);
+	break;
+    case IUT_STROKE_DATA:
+	UndoStrokeData(oself, undoData);
+	break;
+    default:
+	EC_ERROR(-1);
+	break;
+    }
+}
+
+/* StartUndoChain: (an object with undo) a chain titled (ControlStrings) */
+void StartUndoChain(optr o, optr title)
+{
+    if (CheckForUndo(o))
+	@call process::MSG_GEN_PROCESS_UNDO_START_CHAIN(title, o);
+}
+
+void EndUndoChain(optr o)
+{
+    if (CheckForUndo(o))
+	@call process::MSG_GEN_PROCESS_UNDO_END_CHAIN(TRUE);
+}
+
+/* ClipBoundsToObjectBounds: (signed, as the asm) */
+static void ClipBoundsToObjectBounds(optr o, Rectangle *r)
+{
+    VisInstance *v = VI(o);
+
+    if (r->R_left < v->VI_bounds.R_left)
+	r->R_left = v->VI_bounds.R_left;
+    if (r->R_top < v->VI_bounds.R_top)
+	r->R_top = v->VI_bounds.R_top;
+    if (r->R_right > v->VI_bounds.R_right)
+	r->R_right = v->VI_bounds.R_right;
+    if (r->R_right < v->VI_bounds.R_left)
+	r->R_right = v->VI_bounds.R_left;
+    if (r->R_bottom > v->VI_bounds.R_bottom)
+	r->R_bottom = v->VI_bounds.R_bottom;
+    if (r->R_bottom < v->VI_bounds.R_top)
+	r->R_bottom = v->VI_bounds.R_top;
+}
+
+/* CreateAllUndoVMChain: all the ink and the rectangle in a DB item of
+ * the undo file */
+static DBGroupAndItem CreateAllUndoVMChain(optr o, Rectangle r)
+{
+    InkDBFrame f;
+    DBGroupAndItem gi;
+    Rectangle *p;
+
+    ClipBoundsToObjectBounds(o, &r);
+    memset(&f, 0, sizeof(f));
+    f.IDBF_DBGroupAndItem = 0;
+    f.IDBF_DBExtra = sizeof(Rectangle);
+    f.IDBF_bounds.R_left = 0;
+    f.IDBF_bounds.R_top = 0;
+    f.IDBF_bounds.R_right = -1;
+    f.IDBF_bounds.R_bottom = -1;
+    f.IDBF_VMFile = GenProcessUndoGetFile();
+    SaveInk(o, &f, &gi);
+    p = DBLockUngrouped(f.IDBF_VMFile, gi);
+    DBDirty(p);
+    *p = r;
+    DBUnlock(p);
+    return gi;
+}
+
+static void AddAction(optr o, AddUndoActionStruct *a)
+{
+    a->AUAS_output = o;
+    (void) @call process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(a);
+}
+
+/* GenerateAllUndoAction: (with undo) all the ink as it is now, to undo
+ * a change within the rectangle */
+static void GenerateAllUndoAction(optr o, const Rectangle *r)
+{
+    AddUndoActionStruct a;
+
+    if (!CheckForUndo(o))
+	return;
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_data.UADU_vmChain.UADVMC_vmChain =
+	CreateAllUndoVMChain(o, *r);
+    a.AUAS_data.UAS_dataType = UADT_VM_CHAIN;
+    a.AUAS_data.UAS_appType = IUT_ALL_DATA;
+    AddAction(o, &a);
+}
+
+/* GenerateInkUndoAction: (with undo) the strokes after oldNumPoints
+ * (new within the rectangle) go away on undo */
+static void GenerateInkUndoAction(optr o, const Rectangle *r,
+				  word oldNumPoints)
+{
+    AddUndoActionStruct a;
+    UndoNumStrokesStruct s;
+
+    if (!CheckForUndo(o))
+	return;
+    s.UNSS_oldNumPoints = oldNumPoints;
+    s.UNSS_bounds = *r;
+    ClipBoundsToObjectBounds(o, &s.UNSS_bounds);
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_dataType = UADT_PTR;
+    a.AUAS_data.UAS_appType = IUT_NUM_STROKES;
+    a.AUAS_data.UAS_data.UADU_ptr.UADP_ptr = &s;
+    a.AUAS_data.UAS_data.UADU_ptr.UADP_size = sizeof(s);
+    AddAction(o, &a);
+}
+
+/* CreateNumStrokesUndoVMChain: the strokes after oldNumPoints in a VM
+ * block of the undo file */
+static VMChain CreateNumStrokesUndoVMChain(optr o, Rectangle r,
+					   word oldNumPoints)
+{
+    VMFileHandle file;
+    VMBlockHandle block;
+    MemHandle mh;
+    UndoStrokeDataStruct *s;
+    word n;
+
+    ClipBoundsToObjectBounds(o, &r);
+    file = @call process::MSG_GEN_PROCESS_UNDO_GET_FILE();
+    n = (word) (GetNumPoints(o) - oldNumPoints);
+    block = VMAlloc(file, (word) (sizeof(UndoStrokeDataStruct) +
+				  n * sizeof(Point)), 0);
+    s = VMLock(file, block, &mh);
+    VMDirty(mh);
+    s->USDS_meta.VMC_next = 0;
+    s->USDS_numPoints = n;
+    s->USDS_bounds = r;
+    if (n)
+	memcpy(s + 1, ChunkArrayElementToPtr(SegmentsArray(o), oldNumPoints,
+					     NULL), n * sizeof(Point));
+    VMUnlock(mh);
+    return VMCHAIN_MAKE_FROM_VM_BLOCK(block);
+}
+
+/* GenerateNumStrokesAction: the strokes after oldNumPoints (about to
+ * go) come back on undo */
+void GenerateNumStrokesAction(optr o, const Rectangle *bounds,
+			      word oldNumPoints)
+{
+    AddUndoActionStruct a;
+
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_data.UADU_vmChain.UADVMC_vmChain =
+	CreateNumStrokesUndoVMChain(o, *bounds, oldNumPoints);
+    a.AUAS_data.UAS_dataType = UADT_VM_CHAIN;
+    a.AUAS_data.UAS_appType = IUT_STROKE_DATA;
+    AddAction(o, &a);
+}

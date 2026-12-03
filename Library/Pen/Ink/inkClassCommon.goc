@@ -1,0 +1,962 @@
+/*
+ * inkClassCommon.goc -- after inkClassCommon.asm: the common methods
+ * of the ink object (opening, the target, drawing, the tool and pen),
+ * its notifications to the edit and ink controllers, and the ink's
+ * compressed form in a DB item (InkCompress, InkDecompress, the
+ * clipboard's CIF_INK).
+ *
+ * The compressed form, as the DOS16 version writes it: a word with the
+ * number of points, then a bit stream (most significant bit first) of
+ * the deltas from the point before (the first from 0x7fff, 0x7fff), x
+ * then y:
+ *	00		0		10 0 0sss	+(sss + 1), 2..8
+ *	01		+1		10 0 1sss	-(sss + 1), 2..8
+ *	11		-1		10 1 1 + 15 bits	the coordinate
+ *	10 0 0000	the end of a stroke (after its last point)
+ *	10 1 0 + 6 bits	a keyword (none is written; skipped)
+ * The last stroke's end is not written; the bits are padded with 0 to
+ * a byte.
+ *
+ * Port32: INK_DIGITIZER_COORDS is FALSE in this product
+ * (Internal/prodFeatures.def): InkGetBoundsInDigitizerCoords and
+ * InkClipDigitizerCoordsInk answer FALSE, as the asm does then.
+ */
+@include "inkInt.goh"
+
+/* ---------------------------------------------------------------------
+ * PenClassStructures
+ * ------------------------------------------------------------------- */
+
+/* VisObjectHandlesInkReply */
+@extern method InkClass, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK
+{
+    (void) pself;
+    VisObjectHandlesInkReply(oself, data);
+}
+
+/* ---------------------------------------------------------------------
+ * InkCommon
+ * ------------------------------------------------------------------- */
+
+/* InkRelocOrUnReloc: no gstate, timer, selection or grabs survive */
+@extern method InkClass, _reloc
+{
+    if (vmRelocType == VMRT_RELOCATE_AFTER_READ ||
+	vmRelocType == VMRT_UNRELOCATE_FROM_RESOURCE ||
+	vmRelocType == VMRT_UNRELOCATE_BEFORE_WRITE) {
+	pself->II_cachedGState = NullHandle;
+	pself->II_antTimer = NullHandle;
+	pself->II_selectBounds.R_left = 0;
+	pself->II_selectBounds.R_right = 0;
+	pself->II_selectBounds.R_top = 0;
+	pself->II_selectBounds.R_bottom = 0;
+	pself->II_flags &= ~(IF_MOUSE_FLAGS | IF_SELECTING | IF_HAS_TARGET |
+			     IF_HAS_SYS_TARGET);
+    }
+    (void) message;
+    return @callsuper();
+}
+
+@extern method InkClass, MSG_INK_SET_MAX_POINTS
+{
+    word *p;
+
+    (void) pself;
+    p = ObjVarAddData(oself, ATTR_INK_MAX_POINTS, sizeof(word));
+    *p = maxPoints;
+}
+
+word GetMaxNumPoints(optr o)
+{
+    word *p = ObjVarFindData(o, ATTR_INK_MAX_POINTS);
+
+    return p ? *p : MAX_INK_POINTS;
+}
+
+void InvalidateIfDrawable(optr o)
+{
+    if (VI(o)->VI_attrs & VA_DRAWABLE)
+	@call o::MSG_VIS_INVALIDATE();
+}
+
+/* GrabTarget: (VisClass's) MSG_META_GRAB_TARGET_EXCL */
+void GrabTarget(optr o)
+{
+    @callsuper o::InkClass::MSG_META_GRAB_TARGET_EXCL();
+}
+
+/* CallToView: the message recorded for the view, up the tree */
+static void CallToViewEvent(optr o, EventHandle ev)
+{
+    optr parent = VisFindParent(o);
+
+    if (parent)
+	@call parent::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+    else
+	ObjFreeMessage(ev);
+}
+
+/* GetStrokeWidthAndHeight: the width in the low byte, the height in the
+ * high one */
+word GetStrokeWidthAndHeight(optr o)
+{
+    InkStrokeSize *s = ObjVarFindData(o, ATTR_INK_STROKE_SIZE);
+
+    if (s)
+	return (word) (s->ISS_width | (s->ISS_height << 8));
+    return SysGetInkWidthAndHeight();
+}
+
+@extern method InkClass, MSG_INK_SET_STROKE_SIZE
+{
+    InkStrokeSize *s;
+
+    (void) pself;
+    s = ObjVarAddData(oself, ATTR_INK_STROKE_SIZE | VDF_SAVE_TO_STATE,
+		      sizeof(InkStrokeSize));
+    s->ISS_width = width;
+    s->ISS_height = height;
+    if (II(oself)->II_flags & IF_ONLY_CHILD_OF_CONTENT)
+	SetInkDestination(oself);
+    InvalidateIfDrawable(oself);
+}
+
+/* GetGState: a gstate for the object's window, or 0 */
+GStateHandle GetGState(optr o)
+{
+    optr parent = VisFindParent(o);
+
+    if (!parent)
+	return NullHandle;
+    return @call parent::MSG_VIS_VUP_CREATE_GSTATE();
+}
+
+/*
+ * SetInkDestination: (the only child of its content) the view's presses
+ * are ink that comes here, drawn in the pen's color (the eraser: the
+ * window's color, the eraser's size); with the selector they are not
+ */
+void SetInkDestination(optr o)
+{
+    InkInstance *ii = II(o);
+    EventHandle ev;
+    word brush;
+    Color c;
+    GenViewInkType type = GVIT_QUERY_OUTPUT;
+
+    if (ii->II_tool == IT_SELECTOR) {
+	ev = @record GenViewClass::MSG_GEN_VIEW_RESET_EXTENDED_INK_TYPE();
+	CallToViewEvent(o, ev);
+    } else {
+	brush = GetStrokeWidthAndHeight(o);
+	ii = II(o);
+	c = ii->II_penColor;
+	if (ii->II_tool == IT_ERASER) {
+	    GStateHandle gs = GetGState(o);
+
+	    if (gs) {
+		byte wc[8];
+
+		memset(wc, 0, sizeof(wc));
+		WinGetInfo(GrGetWinHandle(gs), WIT_COLOR, wc);
+		c = (Color) wc[0];
+		GrDestroyState(gs);
+		brush = ERASER_WIDTH_AND_HEIGHT;
+	    }
+	}
+	ev = @record GenViewClass::MSG_GEN_VIEW_SET_EXTENDED_INK_TYPE(TRUE,
+							c, brush, o);
+	CallToViewEvent(o, ev);
+	type = GVIT_PRESSES_ARE_INK;
+    }
+    ev = @record GenViewClass::MSG_GEN_VIEW_SET_INK_TYPE(type);
+    CallToViewEvent(o, ev);
+}
+
+/* AddOrRemoveFromGCNList: the object to or from the application's list */
+static void AddOrRemoveFromGCNList(optr o, Boolean add, word listType)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (!app)
+	return;
+    if (add)
+	(void) @call app::MSG_META_GCN_LIST_ADD(o, listType,
+						MANUFACTURER_ID_GEOWORKS);
+    else
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(o, listType,
+						   MANUFACTURER_ID_GEOWORKS);
+}
+
+@extern method InkClass, MSG_VIS_OPEN
+{
+    if (pself->II_flags & IF_CONTROLLED) {
+	AddOrRemoveFromGCNList(oself, TRUE, GAGCNLT_CONTROLLED_INK_OBJECTS);
+	(void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_INK);
+    }
+    if (II(oself)->II_flags & IF_ONLY_CHILD_OF_CONTENT)
+	SetInkDestination(oself);
+    @callsuper();
+}
+
+@extern method InkClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    NukeSelection(oself);
+    pself = II(oself);
+    if (pself->II_flags & IF_CONTROLLED) {
+	AddOrRemoveFromGCNList(oself, FALSE,
+			       GAGCNLT_CONTROLLED_INK_OBJECTS);
+	(void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_INK);
+	pself = II(oself);
+    }
+    if (pself->II_flags & IF_ONLY_CHILD_OF_CONTENT)
+	CallToViewEvent(oself,
+	    @record GenViewClass::MSG_GEN_VIEW_RESET_EXTENDED_INK_TYPE());
+}
+
+@extern method InkClass, MSG_INK_GET_FLAGS
+{
+    (void) oself;
+    return pself->II_flags;
+}
+
+@extern method InkClass, MSG_META_GAINED_TARGET_EXCL
+{
+    pself->II_flags |= IF_HAS_TARGET;
+    @callsuper();
+    UpdateEditControlStatus(oself);
+    SendInkControlGCNNotification((word) (II(oself)->II_tool | 0x8000));
+}
+
+@extern method InkClass, MSG_META_LOST_TARGET_EXCL
+{
+    (void) pself;
+    @callsuper();
+    SendEditControlGCNNotification(NullHandle);
+    SendInkControlGCNNotification(0);
+    II(oself)->II_flags &= ~IF_HAS_TARGET;
+}
+
+@extern method InkClass, MSG_META_LOST_SYS_TARGET_EXCL
+{
+    (void) pself;
+    @callsuper();
+    if (RedrawSelection(oself, NullHandle))
+	StopAntTimer(oself);
+    II(oself)->II_flags &= ~IF_HAS_SYS_TARGET;
+}
+
+@extern method InkClass, MSG_META_GAINED_SYS_TARGET_EXCL
+{
+    (void) pself;
+    @callsuper();
+    if (RedrawSelection(oself, NullHandle))
+	StartAntTimerIfNotAlreadyStarted(oself);
+    II(oself)->II_flags |= IF_HAS_SYS_TARGET;
+}
+
+@extern method InkClass, MSG_META_UI_FORCE_CONTROLLER_UPDATE
+{
+    (void) pself;
+    if ((manufID == 0xffff && changeID == 0xffff) ||
+	(manufID == MANUFACTURER_ID_GEOWORKS &&
+	 changeID == GWNT_SELECT_STATE_CHANGE))
+	UpdateEditControlStatus(oself);
+}
+
+void FreeInkData(optr o)
+{
+    InkInstance *ii = II(o);
+    ChunkHandle ch = ii->II_segments;
+
+    ii->II_segments = NullChunk;
+    if (!ch)
+	return;
+    ObjMarkDirty(o);
+    LMemFree(ConstructOptr(OptrToHandle(o), ch));
+}
+
+@extern method InkClass, MSG_META_OBJ_FREE
+{
+    (void) pself;
+    FreeInkData(oself);
+    @callsuper();
+}
+
+@extern method InkClass, MSG_INK_SET_FLAGS
+{
+    EC_ERROR_IF((setflags | clearflags) & IF_HAS_TARGET, -1);
+    pself->II_flags |= setflags;
+    pself->II_flags &= ~clearflags;
+    ObjMarkDirty(oself);
+}
+
+/*
+ * DrawMultipleLineSegments: the strokes of count points from first, in
+ * the object's coordinates; brushed on the screen, polylines of the
+ * stroke's width when printing (a stroke of two equal points: a dot)
+ */
+void DrawMultipleLineSegments(optr o, GStateHandle gs, word first,
+			      word count, Boolean printing)
+{
+    optr arr;
+    Point *pts;
+    Rectangle b;
+    word brush, i, start, width;
+
+    EC_ERROR_IF(count == 0, -1);
+    arr = ConstructOptr(OptrToHandle(o), II(o)->II_segments);
+    GrSaveState(gs);
+    VisGetBounds(o, &b);
+    GrApplyTranslation(gs, MakeWWFixed(b.R_left), MakeWWFixed(b.R_top));
+    brush = GetStrokeWidthAndHeight(o);
+    if (printing)
+	GrSetLineWidth(gs, MakeWWFixed(brush & 0xff));
+    pts = ChunkArrayElementToPtr(arr, first, NULL);
+    start = 0;
+    for (i = 0; i < count; i++) {
+	word n;
+
+	if (!(pts[i].P_x & INK_TERMINATE) && i + 1 < count)
+	    continue;
+	n = (word) (i - start + 1);
+	pts[i].P_x &= INK_COORD_MASK;
+	if (!printing)
+	    GrBrushPolyline(gs, &pts[start], n, (word) (brush & 0xff),
+			    (word) (brush >> 8));
+	else if (n == 2 && pts[start].P_x == pts[start + 1].P_x &&
+		 pts[start].P_y == pts[start + 1].P_y) {
+	    /* a dot: a square of the line's width */
+	    RGBColorAsDWord c;
+	    XYValueAsDWord a, z;
+	    sword w, h;
+
+	    GrSaveState(gs);
+	    c = GrGetLineColor(gs);
+	    GrSetAreaColor(gs, CF_RGB, RGB_RED(c), RGB_GREEN(c),
+			   RGB_BLUE(c));
+	    width = (word) (GrGetLineWidth(gs) >> 16);
+	    a = GrUntransform(gs, (sword) width, (sword) width);
+	    z = GrUntransform(gs, 0, 0);
+	    w = (sword) (DWORD_X(a) - DWORD_X(z));
+	    h = (sword) (DWORD_Y(a) - DWORD_Y(z));
+	    GrFillRect(gs, pts[start].P_x, pts[start].P_y,
+		       (sword) (pts[start].P_x + w),
+		       (sword) (pts[start].P_y + h));
+	    GrRestoreState(gs);
+	} else
+	    GrDrawPolyline(gs, &pts[start], n);
+	pts[i].P_x |= INK_TERMINATE;
+	start = (word) (i + 1);
+    }
+    GrRestoreState(gs);
+}
+
+@extern method InkClass, MSG_VIS_DRAW
+{
+    GStateHandle gs = gstate;
+
+    GrSaveState(gs);
+    GrSetLineColor(gs, CF_INDEX, pself->II_penColor, 0, 0);
+    SetClipRectToVisBounds(oself, gs);
+    pself = II(oself);
+    if (pself->II_segments) {
+	word n = ChunkArrayGetCount(ConstructOptr(OptrToHandle(oself),
+						  pself->II_segments));
+
+	if (n)
+	    DrawMultipleLineSegments(oself, gs, 0, n,
+				     (drawFlags & DF_PRINT) != 0);
+    }
+    GrRestoreState(gs);
+    if (II(oself)->II_flags & IF_HAS_SYS_TARGET)
+	(void) RedrawSelection(oself, gs);
+}
+
+/* SendToAppGCNList: the event (and block) to the application's list,
+ * through the process */
+static void SendToAppGCNList(EventHandle ev, MemHandle block,
+			     word listType, Boolean set)
+{
+    GCNListSendFlags f = GCNLSF_SET_STATUS;
+    optr proc = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    if (!set)
+	f |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send proc::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(f, ev, block,
+				listType, MANUFACTURER_ID_GEOWORKS);
+}
+
+/* SendInkControlGCNNotification: the tool (bit 15 set) to the ink
+ * controllers, 0: none (no longer the target) */
+void SendInkControlGCNNotification(word data)
+{
+    optr none = NullOptr;
+    EventHandle ev = @record none::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+						  GWNT_INK_HAS_TARGET, data);
+
+    SendToAppGCNList(ev, NullHandle,
+		     GAGCNLT_APP_TARGET_NOTIFY_INK_STATE_CHANGE, data != 0);
+}
+
+/*
+ * UpdateEditControlStatus: (the target) what the edit controller may
+ * do: cut, copy and delete with a selection, paste with ink on the
+ * clipboard
+ */
+void UpdateEditControlStatus(optr o)
+{
+    InkInstance *ii = II(o);
+    MemHandle h;
+    NotifySelectStateChange *n;
+    ClipboardQueryArgs q;
+
+    if (!(ii->II_flags & IF_HAS_TARGET))
+	return;
+    h = MemAlloc(sizeof(NotifySelectStateChange), HF_DYNAMIC | HF_SHARABLE,
+		 HAF_STANDARD_NO_ERR_LOCK);
+    MemInitRefCount(h, 1);
+    n = MemDeref(h);
+    memset(n, 0, sizeof(*n));
+    n->NSSC_selectionType = SDT_INK;
+    ii = II(o);
+    if (ii->II_segments &&
+	ii->II_selectBounds.R_right != ii->II_selectBounds.R_left &&
+	ii->II_selectBounds.R_bottom != ii->II_selectBounds.R_top) {
+	n->NSSC_clipboardableSelection = BB_TRUE;
+	n->NSSC_deleteableSelection = BB_TRUE;
+    }
+    n->NSSC_pasteable = BB_FALSE;
+    n->NSSC_selectAllAvailable = BB_FALSE;
+    ClipboardQueryItem(TIF_NORMAL, &q);
+    if (q.CQA_numFormats &&
+	!ClipboardTestItemFormat(q.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_INK)))
+	n->NSSC_pasteable = BB_TRUE;
+    ClipboardDoneWithItem(q.CQA_header);
+    MemUnlock(h);
+    SendEditControlGCNNotification(h);
+}
+
+/* SendEditControlGCNNotification: the block (0: none, no longer the
+ * target) to the edit controllers */
+void SendEditControlGCNNotification(MemHandle block)
+{
+    optr none = NullOptr;
+    EventHandle ev = @record none::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+			MANUFACTURER_ID_GEOWORKS, GWNT_SELECT_STATE_CHANGE,
+			block);
+
+    SendToAppGCNList(ev, block, GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE,
+		     block != NullHandle);
+}
+
+/*
+ * CreateRoomForSegments: n more points at the end of the ink (counted
+ * already); the first of them; *oldCount: the points before
+ */
+Point *CreateRoomForSegments(optr o, word n, word *oldCount)
+{
+    MemHandle mh = OptrToHandle(o);
+    ChunkHandle ch = II(o)->II_segments;
+    optr arr;
+    ChunkArrayHeader *cah;
+    word count;
+
+    if (!ch) {
+	ch = ChunkArrayCreate(mh, sizeof(Point), 0, OCF_DIRTY);
+	II(o)->II_segments = ch;
+	ObjMarkDirty(o);
+    }
+    arr = ConstructOptr(mh, ch);
+    count = ChunkArrayGetCount(arr);
+    (void) LMemReAlloc(arr, (word) (LMemGetChunkSize(arr) +
+				    n * sizeof(Point)));
+    cah = LMemDeref(arr);
+    cah->CAH_count = (word) (cah->CAH_count + n);
+    if (oldCount)
+	*oldCount = count;
+    return (Point *) ((byte *) cah + cah->CAH_offset) + count;
+}
+
+@extern method InkClass, MSG_INK_SET_TOOL
+{
+    EC_ERROR_IF(tool > IT_SELECTOR, -1);
+    if (tool != IT_SELECTOR)
+	NukeSelection(oself);
+    pself = II(oself);
+    pself->II_tool = tool;
+    if (pself->II_flags & IF_ONLY_CHILD_OF_CONTENT)
+	SetInkDestination(oself);
+}
+
+@extern method InkClass, MSG_INK_GET_TOOL
+{
+    (void) oself;
+    return pself->II_tool;
+}
+
+@extern method InkClass, MSG_INK_SET_PEN_COLOR
+{
+    ObjMarkDirty(oself);
+    pself = II(oself);
+    pself->II_penColor = clr;
+    if (pself->II_flags & IF_ONLY_CHILD_OF_CONTENT)
+	SetInkDestination(oself);
+    InvalidateIfDrawable(oself);
+}
+
+@extern method InkClass, MSG_INK_SET_DIRTY_AD
+{
+    ObjMarkDirty(oself);
+    pself = II(oself);
+    pself->II_dirtyMsg = msg;
+    pself->II_dirtyOutput = object;
+}
+
+void SetClipRectToVisBounds(optr o, GStateHandle gs)
+{
+    Rectangle b;
+
+    VisGetBounds(o, &b);
+    GrSetWinClipRect(gs, PCT_INTERSECTION, b.R_left, b.R_top, b.R_right,
+		     b.R_bottom);
+}
+
+@extern method InkClass, MSG_NOTIFY_INK_REDISPLAY
+{
+    (void) pself;
+    InvalidateIfDrawable(oself);
+}
+
+/* ---------------------------------------------------------------------
+ * InkFile: the compressed form
+ * ------------------------------------------------------------------- */
+
+#define SEGMENT_TERMINATOR	0x40	/* 1000000 */
+#define SEGMENT_TERMINATOR_LEN	7
+
+typedef struct {
+    const byte	*BR_ptr;
+    byte	BR_byte;
+    sword	BR_left;	/* bits left in BR_byte */
+} BitReader;
+
+static word InputBits(BitReader *r, word n)
+{
+    word v = 0;
+
+    while (n--) {
+	if (r->BR_left == 0) {
+	    r->BR_byte = *r->BR_ptr++;
+	    r->BR_left = 8;
+	}
+	v = (word) ((v << 1) | (r->BR_byte >> 7));
+	r->BR_byte = (byte) (r->BR_byte << 1);
+	r->BR_left--;
+    }
+    return v;
+}
+
+/*
+ * InputDelta: the next coordinate from the one before (prev); the end
+ * of a stroke on the way terminates the point before (last)
+ */
+static sword InputDelta(BitReader *r, sword prev, Point *last)
+{
+    for (;;) {
+	word b = InputBits(r, 2);
+
+	if (b <= 1)
+	    return (sword) (prev + b);
+	if (b == 3)
+	    return (sword) (prev - 1);
+	if (!InputBits(r, 1)) {
+	    b = InputBits(r, 4);
+	    if (b & 8) {
+		EC_ERROR_IF(b == 8, -1);
+		return (sword) (prev - ((b & 7) + 1));
+	    }
+	    if (b)
+		return (sword) (prev + b + 1);
+	    if (last)
+		last->P_x |= INK_TERMINATE;
+	    continue;
+	}
+	if (InputBits(r, 1))
+	    return (sword) InputBits(r, 15);
+	(void) InputBits(r, 6);		/* a keyword */
+    }
+}
+
+/*
+ * UncompactData: n points of the bit stream at src to dest, offset;
+ * the last one ends its stroke
+ */
+static void UncompactData(Point *dest, const byte *src, word n,
+			  sword xOffset, sword yOffset)
+{
+    BitReader r;
+    sword x = 0, y = 0;
+    word i;
+
+    r.BR_ptr = src;
+    r.BR_left = 0;
+    r.BR_byte = 0;
+    for (i = 0; i < n; i++) {
+	x = InputDelta(&r, x, i ? &dest[i - 1] : NULL);
+	dest[i].P_x = (sword) (x + xOffset);
+	y = InputDelta(&r, y, i ? &dest[i - 1] : NULL);
+	dest[i].P_y = (sword) (y + yOffset);
+    }
+    if (n)
+	dest[n - 1].P_x |= INK_TERMINATE;
+}
+
+/*
+ * AppendDataFromFile: the points of the DB item (after extra bytes) at
+ * the end of the ink, offset; too many: the error dialog
+ */
+void AppendDataFromFile(optr o, VMFileHandle file, DBGroupAndItem item,
+			sword xOffset, sword yOffset, word extra)
+{
+    byte *p = DBLockUngrouped(file, item);
+    word n;
+
+    n = *(word *) (p + extra);
+    if (n) {
+	if ((dword) GetNumPoints(o) + n >= GetMaxNumPoints(o))
+	    PutupErrorDialog(@BadInk);
+	else {
+	    Point *dest = CreateRoomForSegments(o, n, NULL);
+
+	    UncompactData(dest, p + extra + sizeof(word), n, xOffset,
+			  yOffset);
+	}
+    }
+    DBUnlock(p);
+}
+
+@extern method InkClass, MSG_INK_LOAD_FROM_DB_ITEM
+{
+    (void) pself;
+    NukeSelection(oself);
+    FreeInkData(oself);
+    if (ptr->IDBF_DBGroupAndItem)
+	AppendDataFromFile(oself, ptr->IDBF_VMFile, ptr->IDBF_DBGroupAndItem,
+			   ptr->IDBF_bounds.R_left, ptr->IDBF_bounds.R_top,
+			   ptr->IDBF_DBExtra);
+    @call oself::MSG_INK_SET_FLAGS(0, IF_DIRTY);
+    InvalidateIfDrawable(oself);
+}
+
+static word AbsDelta(sword a, sword b)
+{
+    sword d = (sword) (a - b);
+
+    return (word) (d < 0 ? -d : d);
+}
+
+static word DeltaBits(word d)
+{
+    if (d <= 1)
+	return 2;
+    if (d <= 8)
+	return 7;
+    return 19;
+}
+
+/* ComputeCompactedSize: the bytes of the bit stream of the points */
+static word ComputeCompactedSize(const PointBlockHeader *h)
+{
+    const Point *p = PBH_POINTS(h);
+    sword x = 0x7fff, y = 0x7fff;
+    dword bits = 0;
+    word i;
+
+    for (i = 0; i < h->PBH_numPoints; i++) {
+	sword nx = p[i].P_x;
+
+	if (nx < 0)
+	    bits += SEGMENT_TERMINATOR_LEN;
+	nx &= INK_COORD_MASK;
+	bits += DeltaBits(AbsDelta(x, nx));
+	bits += DeltaBits(AbsDelta(y, p[i].P_y));
+	x = nx;
+	y = p[i].P_y;
+    }
+    bits = (bits + 7) >> 3;
+    EC_ERROR_IF(bits > 0xffff, -1);
+    return (word) bits;
+}
+
+typedef struct {
+    byte	*BW_ptr;
+    word	BW_acc;		/* the bits so far behind a 1 */
+} BitWriter;
+
+static void OutputBits(BitWriter *w, word v, word n)
+{
+    while (n--) {
+	w->BW_acc = (word) ((w->BW_acc << 1) | ((v >> n) & 1));
+	if (w->BW_acc & 0x100) {
+	    *w->BW_ptr++ = (byte) w->BW_acc;
+	    w->BW_acc = 1;
+	}
+    }
+}
+
+/* OutputDelta: the delta d to the coordinate v */
+static void OutputDelta(BitWriter *w, sword d, word v)
+{
+    word m;
+    word sign = 0;
+
+    if (d == 0 || d == 1 || d == -1) {
+	OutputBits(w, (word) (d & 3), 2);
+	return;
+    }
+    if (d < 0) {
+	sign = 8;
+	d = (sword) -d;
+    }
+    m = (word) d;
+    if (m > 8) {
+	OutputBits(w, 0xb, 4);		/* 1011 */
+	OutputBits(w, (word) (v & INK_COORD_MASK), 15);
+	return;
+    }
+    OutputBits(w, (word) (0x40 | sign | (m - 1)), 7);
+}
+
+/*
+ * SaveCompactedPoints: the points to the DB item (its first extra bytes
+ * left as they are), which is big enough
+ */
+static void SaveCompactedPoints(const PointBlockHeader *h, VMFileHandle file,
+				DBGroupAndItem item, word extra)
+{
+    byte *base = DBLockUngrouped(file, item);
+    byte *p = base + extra;
+    const Point *pt = PBH_POINTS(h);
+    BitWriter w;
+    sword x = 0x7fff, y = 0x7fff;
+    word i;
+
+    DBDirty(base);
+    *(word *) p = h->PBH_numPoints;
+    if (h->PBH_numPoints) {
+	w.BW_ptr = p + sizeof(word);
+	w.BW_acc = 1;
+	for (i = 0; i < h->PBH_numPoints; i++) {
+	    sword nx = (sword) (pt[i].P_x & INK_COORD_MASK);
+
+	    EC_ERROR_IF(pt[i].P_y < 0, -1);
+	    OutputDelta(&w, (sword) (nx - x), (word) pt[i].P_x);
+	    OutputDelta(&w, (sword) (pt[i].P_y - y), (word) pt[i].P_y);
+	    if (pt[i].P_x < 0)
+		OutputBits(&w, SEGMENT_TERMINATOR, SEGMENT_TERMINATOR_LEN);
+	    x = nx;
+	    y = pt[i].P_y;
+	}
+	if (w.BW_acc != 1) {
+	    while (!(w.BW_acc & 0x100))
+		w.BW_acc = (word) (w.BW_acc << 1);
+	    *w.BW_ptr++ = (byte) w.BW_acc;
+	}
+	EC_ERROR_IF(w.BW_ptr - (p + sizeof(word)) != ComputeCompactedSize(h),
+		    -1);
+    }
+    DBUnlock(base);
+}
+
+/*
+ * GetInkInBounds: a block of the points within the frame's bounds,
+ * relative to its top left (the strokes cut at its edges)
+ */
+static MemHandle GetInkInBounds(optr o, const Rectangle *bounds)
+{
+    ChunkHandle ch = II(o)->II_segments;
+    optr arr = ConstructOptr(OptrToHandle(o), ch);
+    word count = ch ? ChunkArrayGetCount(arr) : 0;
+    MemHandle mh;
+    PointBlockHeader *h;
+
+    mh = MemAlloc((word) (sizeof(PointBlockHeader) +
+			  (count + count / 2) * sizeof(Point)),
+		  HF_DYNAMIC, HAF_STANDARD_NO_ERR_LOCK);
+    h = MemDeref(mh);
+    h->PBH_numPoints = 0;
+    if (count)
+	h->PBH_numPoints = ClipPointsToClipRect(PBH_POINTS(h),
+				ChunkArrayElementToPtr(arr, 0, NULL), count,
+				bounds);
+    return mh;
+}
+
+/*
+ * SaveCompactedInkToDBItem: the points to the frame's DB item (a new
+ * one in its group, or ungrouped, if it has none); the item
+ */
+static DBGroupAndItem SaveCompactedInkToDBItem(const PointBlockHeader *h,
+					       const InkDBFrame *frame)
+{
+    word size = (word) (ComputeCompactedSize(h) + sizeof(word) +
+			frame->IDBF_DBExtra);
+    DBGroupAndItem gi = frame->IDBF_DBGroupAndItem;
+    DBGroup group = DBGroupFromGroupAndItem(gi);
+
+    if (!DBItemFromGroupAndItem(gi)) {
+	if (!group)
+	    group = DB_UNGROUPED;
+	gi = DBRawAlloc(frame->IDBF_VMFile, group, size);
+    } else
+	DBReAllocUngrouped(frame->IDBF_VMFile, gi, size);
+    SaveCompactedPoints(h, frame->IDBF_VMFile, gi, frame->IDBF_DBExtra);
+    return gi;
+}
+
+/* SaveInk: the ink within the frame's bounds to its DB item; the item */
+void SaveInk(optr o, InkDBFrame *frame, DBGroupAndItem *item)
+{
+    MemHandle mh = GetInkInBounds(o, &frame->IDBF_bounds);
+    DBGroupAndItem gi;
+
+    gi = SaveCompactedInkToDBItem(MemDeref(mh), frame);
+    MemFree(mh);
+    if (item)
+	*item = gi;
+}
+
+DBGroupAndItem _pascal InkCompress(MemHandle inkData, VMFileHandle file,
+				   DBGroupAndItem destItem)
+{
+    InkDBFrame f;
+    DBGroupAndItem gi;
+
+    memset(&f, 0, sizeof(f));
+    f.IDBF_VMFile = file;
+    f.IDBF_DBGroupAndItem = destItem;
+    f.IDBF_DBExtra = 0;
+    gi = SaveCompactedInkToDBItem(MemLock(inkData), &f);
+    MemUnlock(inkData);
+    return gi;
+}
+
+MemHandle _pascal InkDecompress(VMFileHandle file, DBGroupAndItem srcItem)
+{
+    byte *p = DBLockUngrouped(file, srcItem);
+    word n = *(word *) p;
+    MemHandle mh;
+
+    mh = MemAlloc((word) (sizeof(PointBlockHeader) + n * sizeof(Point)),
+		  HF_DYNAMIC | HF_SHARABLE, HAF_LOCK);
+    if (mh) {
+	PointBlockHeader *h = MemDeref(mh);
+
+	h->PBH_numPoints = n;
+	if (n)
+	    UncompactData(PBH_POINTS(h), p + sizeof(word), n, 0, 0);
+	MemUnlock(mh);
+    }
+    DBUnlock(p);
+    return mh;
+}
+
+@extern method InkClass, MSG_INK_SAVE_TO_DB_ITEM
+{
+    DBGroupAndItem gi;
+
+    (void) pself;
+    @call oself::MSG_INK_SET_FLAGS(0, IF_DIRTY);
+    SaveInk(oself, ptr, &gi);
+    if (RetValue) {
+	memset(RetValue, 0, sizeof(*RetValue));
+	RetValue->DBR_group = DBGroupFromGroupAndItem(gi);
+	RetValue->DBR_item = DBItemFromGroupAndItem(gi);
+    }
+}
+
+/*
+ * CreateInkTransferFormat: the selected ink in a new DB item of the
+ * file (CIF_INK: the selection's size, XYSize, before the points)
+ */
+static DBGroupAndItem CreateInkTransferFormat(optr o, VMFileHandle file)
+{
+    InkDBFrame f;
+    DBGroupAndItem gi;
+    XYSize *xy;
+    InkInstance *ii;
+
+    memset(&f, 0, sizeof(f));
+    f.IDBF_VMFile = file;
+    f.IDBF_DBGroupAndItem = 0;
+    f.IDBF_DBExtra = sizeof(XYSize);
+    f.IDBF_bounds = II(o)->II_selectBounds;
+    SaveInk(o, &f, &gi);
+    xy = DBLockUngrouped(file, gi);
+    ii = II(o);
+    xy->XYS_width = (word) (ii->II_selectBounds.R_right -
+			    ii->II_selectBounds.R_left);
+    xy->XYS_height = (word) (ii->II_selectBounds.R_bottom -
+			     ii->II_selectBounds.R_top);
+    DBDirty(xy);
+    DBUnlock(xy);
+    return gi;
+}
+
+/* InkCopy: the selected ink to the clipboard (CIF_INK) */
+@extern method InkClass, MSG_META_CLIPBOARD_COPY
+{
+    VMFileHandle file;
+    VMBlockHandle block;
+    MemHandle mh;
+    ClipboardItemHeader *cih;
+    const char *name;
+    word len;
+
+    if (pself->II_flags & IF_SELECTING)
+	return;
+    file = ClipboardGetClipboardFile();
+    block = VMAlloc(file, sizeof(ClipboardItemHeader), 0);
+    cih = VMLock(file, block, &mh);
+    memset(cih, 0, sizeof(*cih));
+    (void) MemLock(OptrToHandle(@InkCopyName));
+    name = LMemDeref(@InkCopyName);
+    len = LMemGetChunkSize(@InkCopyName);
+    if (len > sizeof(cih->CIH_name))
+	len = sizeof(cih->CIH_name);
+    memcpy(cih->CIH_name, name, len);
+    MemUnlock(OptrToHandle(@InkCopyName));
+    cih->CIH_formatCount = 1;
+    cih->CIH_flags = 0;
+    cih->CIH_formats[0].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_INK);
+    cih->CIH_formats[0].CIFI_vmChain = CreateInkTransferFormat(oself, file);
+    VMDirty(mh);
+    VMUnlock(mh);
+    (void) ClipboardRegisterItem(BlockIDFromFileAndBlock(file, block), 0);
+}
+
+/* ---------------------------------------------------------------------
+ * C_Pen, InkCommon: the digitizer's coordinates (INK_DIGITIZER_COORDS
+ * is FALSE)
+ * ------------------------------------------------------------------- */
+
+Boolean _pascal InkGetBoundsInDigitizerCoords(optr visObject,
+					      DigitizerBounds *bounds)
+{
+    (void) visObject;
+    (void) bounds;
+    return FALSE;
+}
+
+Boolean _pascal InkClipDigitizerCoordsInk(MemHandle inkData,
+					  DigitizerBounds *bounds)
+{
+    (void) inkData;
+    (void) bounds;
+    return FALSE;
+}

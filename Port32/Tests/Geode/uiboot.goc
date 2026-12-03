@@ -47,6 +47,7 @@
 @include <spell.goh>
 @include <Objects/colorC.goh>
 @include <ruler.goh>
+@include <pen.goh>
 @include <Internal/SpecUI/olItemGroupClass.goh>
 @include <Internal/SpecUI/olItemClass.goh>
 @include <Internal/SpecUI/olScrollListClass.goh>
@@ -428,6 +429,15 @@ typedef struct {
     word		UBS_hwr;
     sword		UBS_hwrWin[4];
     char		UBS_hwrText[16];
+    /* the ink object (the "ink" variant, 456 to 461): its view's window
+     * on the screen; UBS_ink: 1 up, 2 the first stroke dirtied it, 4
+     * the last stroke deleted, 8 back on undo, 16 the eraser cut the
+     * second stroke, 32 back on undo, 64 down again; its ink as read
+     * (saved to a DB item and decompressed): points, strokes, bounds */
+    word		UBS_ink;
+    sword		UBS_inkWin[4];
+    word		UBS_inkPts, UBS_inkNStrokes;
+    sword		UBS_inkBox[4];
 } UBState;
 
 UBState ubState;
@@ -1584,6 +1594,31 @@ static word ubColorOuts;
     GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT;
     HINT_FIXED_SIZE = { SST_PIXELS | 200, 0, 0 };
 }
+/* the ink object of the pen library, as Appl/SDK_C/SimpInk has it: the
+ * only child of its view's content, with undo */
+@object GenInteractionClass UBPenDlg = {
+    GI_visMoniker = "Pen";
+    GI_comp = @UBPenView;
+    GI_link = @UBPrimary;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    GII_visibility = GIV_DIALOG;
+}
+@object GenViewClass UBPenView = {
+    GVI_content = UBPenContent;
+    GVI_docBounds = {0, 0, 160, 80};
+    GVI_inkType = GVIT_PRESSES_ARE_INK;
+    HINT_FIXED_SIZE = { SST_PIXELS | 160, SST_PIXELS | 80, 0 };
+}
+@object VisContentClass UBPenContent = {
+    VCNI_attrs = VCNA_VIEW_DOC_BOUNDS_SET_MANUALLY;
+    VCI_comp = @UBPenInk;
+    VCI_geoAttrs = VCGA_CUSTOM_MANAGE_CHILDREN;
+}
+@object InkClass UBPenInk = {
+    VI_bounds = {0, 0, 160, 80};
+    VI_optFlags = @default & ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+    II_flags = @default | IF_ONLY_CHILD_OF_CONTENT;
+}
 @end UBInkUI;
 @start UBTabUI, notDetachable;
 @object GenInteractionClass UBTabDlg = {
@@ -2470,6 +2505,52 @@ static void UBClickMenu(word n)
 		((UIFA_SELECT | UIFA_IN) << 8) | BI_PRESS | BI_B0_DOWN);
     @call b::MSG_META_END_SELECT(&mr, r.R_left + 3, r.R_top + 3,
 		UIFA_IN << 8);
+}
+
+/* UBReadInk: the ink of UBPenInk as saved (MSG_INK_SAVE_TO_DB_ITEM) and
+ * decompressed (InkDecompress): its points, strokes and bounds */
+static void UBReadInk(void)
+{
+    VMFileHandle f = ClipboardGetClipboardFile();
+    InkDBFrame idbf;
+    DBReturn ret;
+    DBGroupAndItem gi;
+    MemHandle mh;
+
+    ubState.UBS_inkPts = ubState.UBS_inkNStrokes = 0;
+    memset(&idbf, 0, sizeof(idbf));
+    memset(&ret, 0, sizeof(ret));
+    idbf.IDBF_VMFile = f;
+    idbf.IDBF_bounds.R_right = -1;
+    idbf.IDBF_bounds.R_bottom = -1;
+    @call UBPenInk::MSG_INK_SAVE_TO_DB_ITEM(&ret, &idbf);
+    gi = DBCombineGroupAndItem(ret.DBR_group, ret.DBR_item);
+    if (!ret.DBR_item)
+	return;
+    mh = InkDecompress(f, gi);
+    if (mh) {
+	word *h = MemLock(mh);
+	Point *pt = (Point *) (h + 1);
+	word i;
+
+	ubState.UBS_inkPts = h[0];
+	for (i = 0; i < h[0]; i++) {
+	    sword x = (sword) (pt[i].P_x & 0x7fff);
+
+	    if (pt[i].P_x & 0x8000)
+		ubState.UBS_inkNStrokes++;
+	    if (!i || x < ubState.UBS_inkBox[0])
+		ubState.UBS_inkBox[0] = x;
+	    if (!i || pt[i].P_y < ubState.UBS_inkBox[1])
+		ubState.UBS_inkBox[1] = pt[i].P_y;
+	    if (!i || x > ubState.UBS_inkBox[2])
+		ubState.UBS_inkBox[2] = x;
+	    if (!i || pt[i].P_y > ubState.UBS_inkBox[3])
+		ubState.UBS_inkBox[3] = pt[i].P_y;
+	}
+	MemFree(mh);
+    }
+    DBFreeUngrouped(f, gi);
 }
 
 @method UBProcessClass, MSG_UB_STEP
@@ -8569,6 +8650,63 @@ static void UBClickMenu(word n)
 						ubState.UBS_hwrText);
 	break;
     }
+    case 456: {
+	/* the ink object: undo on, its dialog up, its view's window */
+	WindowHandle w;
+	Rectangle r;
+
+	(void) @call process::MSG_GEN_PROCESS_UNDO_SET_CONTEXT(3);
+	@call UBPenDlg::MSG_GEN_INTERACTION_INITIATE();
+	w = @call UBPenView::MSG_GEN_VIEW_GET_WINDOW();
+	if (!w || !UBRealized(@UBPenDlg))
+	    break;
+	WinGetWinScreenBounds(w, &r);
+	ubState.UBS_inkWin[0] = r.R_left;
+	ubState.UBS_inkWin[1] = r.R_top;
+	ubState.UBS_inkWin[2] = r.R_right;
+	ubState.UBS_inkWin[3] = r.R_bottom;
+	ubState.UBS_ink |= 1;
+	break;
+    }
+    case 457:
+	/* (strokes were drawn) dirty; its ink */
+	if (@call UBPenInk::MSG_INK_GET_FLAGS() & IF_DIRTY)
+	    ubState.UBS_ink |= 2;
+	UBReadInk();
+	break;
+    case 458:
+	/* the last stroke away (the backspace gesture), back on undo */
+	if (@call UBPenInk::MSG_INK_DELETE_LAST_GESTURE()) {
+	    UBReadInk();
+	    if (ubState.UBS_inkNStrokes == 1)
+		ubState.UBS_ink |= 4;
+	}
+	@call process::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+	UBReadInk();
+	if (ubState.UBS_inkNStrokes == 2)
+	    ubState.UBS_ink |= 8;
+	@call UBPenInk::MSG_INK_SET_TOOL(IT_ERASER);
+	break;
+    case 459:
+	/* (the eraser went across the second stroke) its ink: cut in two */
+	UBReadInk();
+	if (ubState.UBS_inkNStrokes == 3)
+	    ubState.UBS_ink |= 16;
+	break;
+    case 460:
+	/* back on undo */
+	@call process::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+	UBReadInk();
+	if (ubState.UBS_inkNStrokes == 2)
+	    ubState.UBS_ink |= 32;
+	@call UBPenInk::MSG_INK_SET_TOOL(IT_PENCIL);
+	break;
+    case 461:
+	(void) @call UBPenDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	if (!UBRealized(@UBPenDlg))
+	    ubState.UBS_ink |= 64;
+	(void) @call process::MSG_GEN_PROCESS_UNDO_SET_CONTEXT(0);
+	break;
     case 455:
 	(void) @call UBHwrDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	if (!UBRealized(@UBHwrDlg))

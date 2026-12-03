@@ -38,7 +38,7 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   color_geode[], spell_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
 			   cooper_ttf[], bricks_bg[], kbd_geode[],
-			   thwr_geode[];
+			   thwr_geode[], pen_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
@@ -46,7 +46,7 @@ extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   ruler_geode_size, color_geode_size, spell_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
 			   truetype_geode_size, cooper_ttf_size, bricks_bg_size,
-			   kbd_geode_size, thwr_geode_size;
+			   kbd_geode_size, thwr_geode_size, pen_geode_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -172,6 +172,10 @@ typedef struct {
     word		UBS_hwr;
     sword		UBS_hwrWin[4];
     char		UBS_hwrText[16];
+    word		UBS_ink;
+    sword		UBS_inkWin[4];
+    word		UBS_inkPts, UBS_inkNStrokes;
+    sword		UBS_inkBox[4];
 } UBState;
 
 static int fails;
@@ -488,8 +492,12 @@ int main(int argc, char **argv)
     /* "hwr": the same with a handwriting library ([ui] hwr: thwr.geo of
      * the test), then ink and a gesture on a line of text, steps 453 to
      * 455 */
+    /* "ink": pen mode with the ink object of the pen library in a view
+     * (as Appl/SDK_C/SimpInk has it): strokes, the backspace gesture,
+     * the eraser, undo, steps 456 to 461 */
     int hwr = argc > 1 && !strcmp(argv[1], "hwr");
-    int pen = hwr || (argc > 1 && !strcmp(argv[1], "pen"));
+    int inkVar = argc > 1 && !strcmp(argv[1], "ink");
+    int pen = hwr || inkVar || (argc > 1 && !strcmp(argv[1], "pen"));
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -621,6 +629,7 @@ int main(int argc, char **argv)
     GeodeRegisterImage("motif", motif_geode, motif_geode_size);
     GeodeRegisterImage("hostvid", hostvid_geode, hostvid_geode_size);
     GeodeRegisterImage("spell", spell_geode, spell_geode_size);
+    GeodeRegisterImage("pen", pen_geode, pen_geode_size);
 
     /* booted, with the fonts of SP_FONT: uiboot of execOnStartup up */
     kernelSysNotifyHook = Notify;
@@ -734,6 +743,73 @@ int main(int argc, char **argv)
 	       st->UBS_kbdBounds[1], st->UBS_kbdBounds[2],
 	       st->UBS_kbdBounds[3]);
 	CHECK(st->UBS_kbd == 63 && st->UBS_kbdChar == ' ');
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (inkVar) {
+	/* two strokes into the ink object (sent as ink after the pen was
+	 * up for inkTimeout), the second one away and back, the eraser
+	 * across the second one (cut in two) and back */
+	static const sword zig[][2] = {
+	    { 8, 4 }, { 8, 4 }, { 8, 4 }, { 8, -4 }, { 8, -4 }, { 8, -4 }
+	};
+	static const sword line[][2] = {
+	    { 0, 6 }, { 0, 6 }, { 0, 6 }, { 0, 6 }, { 0, 6 }, { 0, 6 },
+	    { 0, 6 }, { 0, 6 }
+	};
+	static const sword across[][2] = {
+	    { 10, 0 }, { 10, 0 }, { 10, 0 }, { 10, 0 }
+	};
+	sword *w = st->UBS_inkWin;
+	sword *b = st->UBS_inkBox;
+	word pts;
+
+	step(456);
+	TimerSleep(30);
+	printf("ink object: %u, view window %d,%d-%d,%d\n", st->UBS_ink, w[0],
+	       w[1], w[2], w[3]);
+	CHECK(st->UBS_ink == 1);
+	Stroke((word) (w[0] + 20), (word) (w[1] + 20), zig,
+	       (int) (sizeof(zig) / sizeof(zig[0])));
+	TimerSleep(60);
+	Stroke((word) (w[0] + 120), (word) (w[1] + 10), line,
+	       (int) (sizeof(line) / sizeof(line[0])));
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(10);
+	    step(457);
+	    if (st->UBS_inkNStrokes == 2)
+		break;
+	}
+	Shot(457);
+	printf("ink: %u points, %u strokes, %d,%d-%d,%d\n", st->UBS_inkPts,
+	       st->UBS_inkNStrokes, b[0], b[1], b[2], b[3]);
+	/* (the input manager leaves out the points on a straight line) */
+	CHECK(st->UBS_inkNStrokes == 2 && st->UBS_inkPts >= 4);
+	pts = st->UBS_inkPts;
+	CHECK(b[0] == 20 && b[1] == 10 && b[2] == 120 && b[3] == 58);
+	step(458);
+	printf("ink after delete and undo: %u points, %u strokes\n",
+	       st->UBS_inkPts, st->UBS_inkNStrokes);
+	TimerSleep(10);
+	Stroke((word) (w[0] + 100), (word) (w[1] + 34), across,
+	       (int) (sizeof(across) / sizeof(across[0])));
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(10);
+	    step(459);
+	    if (st->UBS_inkNStrokes == 3)
+		break;
+	}
+	Shot(459);
+	printf("ink erased: %u points, %u strokes\n", st->UBS_inkPts,
+	       st->UBS_inkNStrokes);
+	CHECK(st->UBS_inkNStrokes == 3);
+	step(460);
+	printf("ink after undo: %u points, %u strokes\n", st->UBS_inkPts,
+	       st->UBS_inkNStrokes);
+	CHECK(st->UBS_inkPts == pts && st->UBS_inkNStrokes == 2);
+	step(461);
+	printf("ink: %u\n", st->UBS_ink);
+	CHECK(st->UBS_ink == 127);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

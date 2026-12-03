@@ -1,0 +1,376 @@
+/*
+ * inkSelection.goc -- after inkSelection.asm: the selection of the
+ * selector tool, a rectangle of marching ants (dashed lines in the
+ * invert mode, their pattern moved by a timer), and the mouse while it
+ * is dragged out.
+ *
+ * Port32: MSG_INK_ADVANCE_SELECTION_ANTS gets the timer's ID as its
+ * parameter (the asm: in bp).
+ */
+@include "inkInt.goh"
+
+@extern chunk SelectCursor;		/* (inkCursors.goc) */
+
+#define NUM_ANT_MASKS	8
+
+/* the patterns: 8 bytes from one of the first 8 (the top and right
+ * lines) or of the last 8, backwards (the bottom and left ones) */
+static const byte antMasksTopLeft[] = {
+    0xe1, 0xc3, 0x87, 0x0f, 0x1e, 0x3c, 0x78, 0xf0,
+    0xe1, 0xc3, 0x87, 0x0f, 0x1e, 0x3c, 0x78, 0xf0,
+    0xe1
+};
+
+static const byte *GetMaskPtr(word n, Boolean bottomRight)
+{
+    EC_ERROR_IF(n >= NUM_ANT_MASKS, -1);
+    if (bottomRight)
+	return &antMasksTopLeft[NUM_ANT_MASKS + 1 - n];
+    return &antMasksTopLeft[n];
+}
+
+static void SetAntLineMask(optr o, GStateHandle gs, Boolean bottomRight)
+{
+    GrSetLineMaskCustom(gs, (const DrawMask *)
+			GetMaskPtr(II(o)->II_antMask, bottomRight));
+}
+
+/* SetMaskForAntUpdate: the pattern that turns the old ants into the
+ * new ones (inverted) */
+static void SetMaskForAntUpdate(optr o, GStateHandle gs, word old,
+				Boolean bottomRight)
+{
+    const byte *a = GetMaskPtr(old, bottomRight);
+    const byte *b = GetMaskPtr(II(o)->II_antMask, bottomRight);
+    DrawMask m;
+    int i;
+
+    for (i = 0; i < 8; i++)
+	m[i] = (byte) (a[i] ^ b[i]);
+    GrSetLineMaskCustom(gs, (const DrawMask *) &m);
+}
+
+/* GetAndCheckForSelection: the selection, sorted; FALSE if none */
+static Boolean GetAndCheckForSelection(optr o, Rectangle *r)
+{
+    InkInstance *ii = II(o);
+    sword t;
+
+    *r = ii->II_selectBounds;
+    if (!(r->R_left | r->R_top | r->R_right | r->R_bottom))
+	return FALSE;
+    if ((word) r->R_left > (word) r->R_right) {
+	t = r->R_left; r->R_left = r->R_right; r->R_right = t;
+    }
+    if ((word) r->R_top > (word) r->R_bottom) {
+	t = r->R_top; r->R_top = r->R_bottom; r->R_bottom = t;
+    }
+    return TRUE;
+}
+
+static void ConvertBoundsToWindowCoords(optr o, Rectangle *r)
+{
+    VisInstance *v = VI(o);
+
+    r->R_left = (sword) (r->R_left + v->VI_bounds.R_left);
+    r->R_right = (sword) (r->R_right + v->VI_bounds.R_left);
+    r->R_top = (sword) (r->R_top + v->VI_bounds.R_top);
+    r->R_bottom = (sword) (r->R_bottom + v->VI_bounds.R_top);
+}
+
+static void DrawTopRightLine(GStateHandle gs, const Rectangle *r)
+{
+    GrDrawHLine(gs, r->R_left, r->R_top, r->R_right);
+    if (r->R_top + 1 <= r->R_bottom - 1)
+	GrDrawVLine(gs, r->R_right, (sword) (r->R_top + 1),
+		    (sword) (r->R_bottom - 1));
+}
+
+static void DrawBotLeftLine(GStateHandle gs, const Rectangle *r)
+{
+    if (r->R_top + 1 <= r->R_bottom - 1)
+	GrDrawVLine(gs, r->R_left, (sword) (r->R_top + 1),
+		    (sword) (r->R_bottom - 1));
+    GrDrawHLine(gs, r->R_left, r->R_bottom, r->R_right);
+}
+
+static void DrawMarquee(optr o, GStateHandle gs, const Rectangle *r)
+{
+    SetAntLineMask(o, gs, FALSE);
+    DrawTopRightLine(gs, r);
+    SetAntLineMask(o, gs, TRUE);
+    DrawBotLeftLine(gs, r);
+}
+
+/*
+ * RedrawSelection: the selection's ants inverted, through gs (0: the
+ * cached gstate, set up for it); FALSE if there is no selection (or the
+ * object is not drawable)
+ */
+Boolean RedrawSelection(optr o, GStateHandle gs)
+{
+    Rectangle r;
+
+    if (!(VI(o)->VI_attrs & VA_DRAWABLE))
+	return FALSE;
+    if (!GetAndCheckForSelection(o, &r))
+	return FALSE;
+    ConvertBoundsToWindowCoords(o, &r);
+    r.R_right--;
+    r.R_bottom--;
+    if (r.R_left > r.R_right)
+	return TRUE;
+    if (!gs) {
+	gs = II(o)->II_cachedGState;
+	if (gs)
+	    DrawMarquee(o, gs, &r);
+	return TRUE;
+    }
+    GrSaveState(gs);
+    GrSetLineWidth(gs, 0);
+    GrSetMixMode(gs, MM_INVERT);
+    DrawMarquee(o, gs, &r);
+    GrRestoreState(gs);
+    return TRUE;
+}
+
+/* NukeSelection: no selection (its ants erased, the timer and the
+ * cached gstate gone, the edit controllers told) */
+void NukeSelection(optr o)
+{
+    InkInstance *ii = II(o);
+    GStateHandle gs;
+
+    ii->II_flags &= ~IF_SELECTING;
+    if (!RedrawSelection(o, NullHandle))
+	return;
+    StopAntTimer(o);
+    ii = II(o);
+    gs = ii->II_cachedGState;
+    ii->II_cachedGState = NullHandle;
+    if (gs)
+	GrDestroyState(gs);
+    ii = II(o);
+    ii->II_selectBounds.R_left = 0;
+    ii->II_selectBounds.R_right = 0;
+    ii->II_selectBounds.R_top = 0;
+    ii->II_selectBounds.R_bottom = 0;
+    UpdateEditControlStatus(o);
+}
+
+static void GrabMouse(optr o)
+{
+    InkInstance *ii = II(o);
+    optr parent;
+
+    if (ii->II_flags & IF_MOUSE_FLAGS)
+	return;
+    ii->II_flags |= IF_MOUSE_FLAGS;
+    parent = VisFindParent(o);
+    if (parent)
+	@call parent::MSG_VIS_TAKE_GADGET_EXCL(o);
+    VisGrabMouse(o);
+}
+
+static void ReleaseMouse(optr o)
+{
+    optr parent = VisFindParent(o);
+
+    if (parent)
+	@call parent::MSG_VIS_RELEASE_GADGET_EXCL(o);
+}
+
+@extern method InkClass, MSG_VIS_LOST_GADGET_EXCL
+{
+    (void) pself;
+    VisReleaseMouse(oself);
+    II(oself)->II_flags &= ~IF_MOUSE_FLAGS;
+    @callsuper();
+}
+
+void StopAntTimer(optr o)
+{
+    InkInstance *ii = II(o);
+    TimerHandle th = ii->II_antTimer;
+
+    ii->II_antTimer = NullHandle;
+    if (th)
+	(void) TimerStop(th, ii->II_antTimerID);
+}
+
+static void StartAntTimer(optr o)
+{
+    word id = 0;
+    TimerHandle th = TimerStart(TIMER_EVENT_ONE_SHOT, o,
+				TICKS_BETWEEN_ANT_UPDATES,
+				MSG_INK_ADVANCE_SELECTION_ANTS, 0, &id);
+    InkInstance *ii = II(o);
+
+    ii->II_antTimer = th;
+    ii->II_antTimerID = id;
+}
+
+void StartAntTimerIfNotAlreadyStarted(optr o)
+{
+    if (!II(o)->II_antTimer)
+	StartAntTimer(o);
+}
+
+/* InkStartSelect: (the selector) a new selection from the press */
+@extern method InkClass, MSG_META_START_SELECT
+{
+    MouseReturnParams r;
+    sword x = (sword) (xPosition - VI(oself)->VI_bounds.R_left);
+    sword y = (sword) (yPosition - VI(oself)->VI_bounds.R_top);
+
+    (void) inputState;
+    GrabTarget(oself);
+    memset(&r, 0, sizeof(r));
+    r.flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    pself = II(oself);
+    if (pself->II_tool == IT_SELECTOR) {
+	if (!pself->II_cachedGState) {
+	    GStateHandle gs = GetGState(oself);
+
+	    II(oself)->II_cachedGState = gs;
+	    if (gs) {
+		GrSetLineWidth(gs, 0);
+		GrSetMixMode(gs, MM_INVERT);
+	    }
+	}
+	(void) RedrawSelection(oself, NullHandle);
+	pself = II(oself);
+	pself->II_flags |= IF_SELECTING;
+	pself->II_selectBounds.R_left = x;
+	pself->II_selectBounds.R_right = x;
+	pself->II_selectBounds.R_top = y;
+	pself->II_selectBounds.R_bottom = y;
+	GrabMouse(oself);
+	(void) RedrawSelection(oself, NullHandle);
+	StartAntTimerIfNotAlreadyStarted(oself);
+	r.flags = MRF_PROCESSED | MRF_SET_POINTER_IMAGE;
+	r.ptrImage = @SelectCursor;
+    }
+    if (retVal)
+	*retVal = r;
+}
+
+/* UpdateSelection: the selection's corner to the point (within the
+ * object) */
+static void UpdateSelection(optr o, sword x, sword y)
+{
+    VisInstance *v = VI(o);
+    InkInstance *ii;
+
+    if (x < v->VI_bounds.R_left)
+	x = v->VI_bounds.R_left;
+    if (x > v->VI_bounds.R_right)
+	x = v->VI_bounds.R_right;
+    if (y < v->VI_bounds.R_top)
+	y = v->VI_bounds.R_top;
+    if (y > v->VI_bounds.R_bottom)
+	y = v->VI_bounds.R_bottom;
+    x = (sword) (x - v->VI_bounds.R_left);
+    y = (sword) (y - v->VI_bounds.R_top);
+    ii = II(o);
+    if (ii->II_selectBounds.R_right == x && ii->II_selectBounds.R_bottom == y)
+	return;
+    (void) RedrawSelection(o, NullHandle);
+    ii = II(o);
+    ii->II_selectBounds.R_right = x;
+    ii->II_selectBounds.R_bottom = y;
+    (void) RedrawSelection(o, NullHandle);
+}
+
+@extern method InkClass, MSG_META_PTR
+{
+    MouseReturnParams r;
+
+    memset(&r, 0, sizeof(r));
+    if (pself->II_flags & IF_SELECTING) {
+	UpdateSelection(oself, xPosition, yPosition);
+	r.flags = MRF_PROCESSED | MRF_SET_POINTER_IMAGE;
+	r.ptrImage = @SelectCursor;
+    } else {
+	r.flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+	if (pself->II_tool == IT_SELECTOR) {
+	    if (GET_UI_FUNCTIONS_ACTIVE(inputState) & UIFA_IN) {
+		GrabMouse(oself);
+		r.flags = MRF_PROCESSED | MRF_SET_POINTER_IMAGE;
+		r.ptrImage = @SelectCursor;
+	    } else
+		ReleaseMouse(oself);
+	}
+    }
+    if (retVal)
+	*retVal = r;
+}
+
+@extern method InkClass, MSG_META_END_SELECT
+{
+    MouseReturnParams r;
+    sword t;
+
+    memset(&r, 0, sizeof(r));
+    if (pself->II_flags & IF_SELECTING) {
+	UpdateSelection(oself, xPosition, yPosition);
+	pself = II(oself);
+	pself->II_flags &= ~IF_SELECTING;
+	if ((word) pself->II_selectBounds.R_left >=
+	    (word) pself->II_selectBounds.R_right) {
+	    t = pself->II_selectBounds.R_left;
+	    pself->II_selectBounds.R_left = pself->II_selectBounds.R_right;
+	    pself->II_selectBounds.R_right = t;
+	}
+	if ((word) pself->II_selectBounds.R_top >=
+	    (word) pself->II_selectBounds.R_bottom) {
+	    t = pself->II_selectBounds.R_top;
+	    pself->II_selectBounds.R_top = pself->II_selectBounds.R_bottom;
+	    pself->II_selectBounds.R_bottom = t;
+	}
+	UpdateEditControlStatus(oself);
+    }
+    r.flags = MRF_PROCESSED;
+    if (!(GET_UI_FUNCTIONS_ACTIVE(inputState) & UIFA_IN) ||
+	II(oself)->II_tool != IT_SELECTOR) {
+	ReleaseMouse(oself);
+	r.flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    }
+    if (retVal)
+	*retVal = r;
+}
+
+/* InkAdvanceSelectionAnts: (the timer's) the ants a step on */
+@extern method InkClass, MSG_INK_ADVANCE_SELECTION_ANTS
+{
+    Rectangle r;
+    word old;
+    GStateHandle gs;
+
+    (void) tick;
+    if (!pself->II_antTimer || timerID != pself->II_antTimerID ||
+	!(((VisInstance *) pself)->VI_attrs & VA_DRAWABLE))
+	return;
+    pself->II_antTimer = NullHandle;
+    if (!GetAndCheckForSelection(oself, &r))
+	return;
+    ConvertBoundsToWindowCoords(oself, &r);
+    r.R_right--;
+    r.R_bottom--;
+    if (r.R_left <= r.R_right) {
+	pself = II(oself);
+	old = pself->II_antMask;
+	if (pself->II_antMask == 0)
+	    pself->II_antMask = NUM_ANT_MASKS - 1;
+	else
+	    pself->II_antMask--;
+	gs = pself->II_cachedGState;
+	if (gs) {
+	    SetMaskForAntUpdate(oself, gs, old, FALSE);
+	    DrawTopRightLine(gs, &r);
+	    SetMaskForAntUpdate(oself, gs, old, TRUE);
+	    DrawBotLeftLine(gs, &r);
+	}
+    }
+    StartAntTimer(oself);
+}
