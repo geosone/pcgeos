@@ -6353,10 +6353,24 @@ are left out), the constants, the variables and the routines.
     the list closes it. Port32: the new interaction is
     `ObjInstantiate`d (no `GenInstantiateIgnoreDirty`), its place found
     with `MSG_GEN_FIND_CHILD`.
-    Not yet: popup lists in dialogs (`MSG_SPEC_POPUP_LIST_CANCEL`) and
-    in a view, the selection box, tabs, the black and white look, the
-    focus on a text object, `ATTR_GEN_ITEM_GROUP_CUSTOM_DOUBLE_PRESS`,
-    the stay up menus released by a selection.
+    `HINT_ITEM_GROUP_TAB_STYLE` (`CheckForTabs`, `CheckIfTabItem`):
+    the items are tabs on top, left with
+    `HINT_ORIENT_CHILDREN_VERTICALLY` (right with
+    `HINT_RIGHT_JUSTIFY_CHILDREN`), at the bottom with
+    `HINT_BOTTOM_JUSTIFY_CHILDREN`; drawn as tools, always in full, by
+    the white, black and dark regions of `citemItemColor.asm` (the
+    selected one open to the group), the moniker centered with room
+    around it; `HINT_ITEM_GROUP_DONT_CENTER_TABBED_CHILDREN` stops the
+    centering. A press takes the window's focus only if it is not on a
+    text object (`OpenTestIfFocusOnTextEditObject`: Motif has
+    `TAKE_FOCUS_FROM_TEXT_OBJECT` FALSE; also for triggers, panes with
+    `OLPF_DONT_TAKE_FOCUS_FROM_TEXT_OBJECTS` and menu buttons, whose
+    focus then is menu related even for a popup list, so it goes back
+    to the text). `SVQT_QUERY_WIN_GROUP_FOR_FOCUS_EXCL` gives the focus
+    flags in `GRP_ax` (`MAEF_OD_IS_WINDOW`).
+    Not yet: popup lists in a view, the black and white look, the stay
+    up menus released by a selection (`MSG_SPEC_POPUP_LIST_CANCEL` and
+    the selection box are not Motif's).
   - **The scrollbar** (`CView/cviewScrollbar.goc`,
     `cviewScrollbarSelect.goc`, Motif `View/viewScrollbarDraw.goc`,
     `CSpec/cspecValue.goc`; `Internal/SpecUI/olScrollbarClass.goh`):
@@ -7113,9 +7127,9 @@ are left out), the constants, the variables and the routines.
   `MSG_GEN_TRIGGER_REPLACE_PARAMS`. In `cwinPtr.goc`: ink. In `OLMenuWinClass`: a pinned menu restored from
   state (`HINT_INITIATED`: no state yet), cascading sub menus, the express menu, the menu centers,
   `OLMenuItemGroupClass` passing on
-  `MSG_META_ENSURE_NO_MENUS_IN_STAY_UP_MODE`. In `OLMenuButtonClass`: popup lists and the selection box,
-  the keys of popup lists, the focus on a text object, the system menu icon, the default
-  function. In `OLGadgetAreaClass`:
+  `MSG_META_ENSURE_NO_MENUS_IN_STAY_UP_MODE`. In `OLMenuButtonClass`: the system menu icon, the default
+  function (popup lists, their keys and the focus on a text object
+  are done; the selection box is not Motif's). In `OLGadgetAreaClass`:
   the display controls its margins look for. In `OLCtrlClass`:
   an OLCtrl in a menu window, the reply bar's extra line when not under
   a dialog, the menu center, mnemonics, the default

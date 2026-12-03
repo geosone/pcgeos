@@ -153,6 +153,10 @@ typedef struct {
     word		UBS_drag;
     sword		UBS_dragOrigin[2];
     sword		UBS_dragWin[4];
+    word		UBS_textFocus;
+    word		UBS_tabs;
+    sword		UBS_tabSel[4];
+    sword		UBS_tabUnsel[4];
 } UBState;
 
 static int fails;
@@ -1066,6 +1070,31 @@ int main(int argc, char **argv)
 	printf("drag scrolling: %u (origin %d,%d)\n", st->UBS_drag,
 	       st->UBS_dragOrigin[0], st->UBS_dragOrigin[1]);
 	CHECK(st->UBS_drag == 63);
+	/* the focus left on a text object when a trigger is pressed */
+	step(441);
+	printf("text focus: %u\n", st->UBS_textFocus);
+	CHECK(st->UBS_textFocus == 7);
+	/* tabs: the selected one open below, the others closed by a
+	 * white line; black right edges */
+	step(442);
+	TimerSleep(30);
+	Shot(442);
+	{
+	    const sword *s = st->UBS_tabSel, *u = st->UBS_tabUnsel;
+	    unsigned long wh = ghal_display_read_back(s[0] + 3, s[1]);
+	    unsigned long bg = ghal_display_read_back(u[0] + 3, u[1]);
+	    unsigned long bk = ghal_display_read_back(s[2] - 1, s[1] + 5);
+
+	    printf("tabs: %u, selected %d,%d-%d,%d\n", st->UBS_tabs,
+		   s[0], s[1], s[2], s[3]);
+	    CHECK(st->UBS_tabs == 15);
+	    CHECK(wh != bg && bk != wh && bk != bg);
+	    CHECK(ghal_display_read_back(u[0] + 3, u[1] + 2) == wh);
+	    CHECK(ghal_display_read_back(u[0] + 5, u[3] - 1) == wh);
+	    CHECK(ghal_display_read_back(s[0] + 5, s[3] - 1) == bg);
+	    CHECK(ghal_display_read_back(u[2] - 1, u[1] + 5) == bk);
+	}
+	step(443);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
