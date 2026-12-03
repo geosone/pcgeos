@@ -298,6 +298,8 @@ export IACPBindToken
 export IACPUnbindToken
 export UserStopStandardSound
 export VisConvertCoordsToRatio
+export VisSetNotRealized
+export VisSendSpecBuild
 
 resource ApplicationUI object
 resource SystemFieldUI object

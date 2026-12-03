@@ -5628,13 +5628,20 @@ visual classes of `Library/User/Vis`:
   modified and so applyable; not enabled, it gives up the focus and is
   neither editable nor selectable. `MSG_VIS_TEXT_UPDATE_GENERIC` writes
   the text's state back to the generic object.
-  Port32, not yet: the view. A text of several lines that gets less
-  height than its text needs would be put into a `GenView` of its own
-  and scroll; here it does what the asm does for a text that cannot go
-  into a view (one under a `GenView`): it takes the height of its text
-  from then on (`TDSS_STAY_OUT_OF_VIEW`). `GTA_INIT_SCROLLING`,
-  `MSG_OL_PLACE_IN_VIEW` and the page scrolling messages wait for it.
-  A one line text scrolls sideways (section 13z). Also not yet: the pen's larger margins (the floating keyboard: section 13ar), the
+  A text of several lines that gets less height than its text needs
+  (or has `GTA_INIT_SCROLLING`) goes into a `GenView` of its own:
+  `MSG_OL_PLACE_IN_VIEW` (by the queue, from
+  `MSG_VIS_NOTIFY_GEOMETRY_VALID`) takes it out of its visual parent
+  and builds it again; `CreateView` makes the view with a `GenContent`
+  (`OpenBuildNewParentObject`, as a scrolling list), the text in the
+  content with the margins of a text in a view, the view with the
+  text's wash color, its line as increment, at most the text's old
+  size and at least one line (`SetMinMaxSizeHints`), scrolling to the
+  end unless `GTA_DONT_SCROLL_TO_CHANGES`. The view takes the focus and
+  target for the text; page up and down scroll it. A text under a
+  `GenView` cannot go into one: it takes the height of its text from
+  then on (`TDSS_STAY_OUT_OF_VIEW`). uiboot steps 447 to 449.
+  A one line text scrolls sideways (section 13z). Not yet: the pen's larger margins (the floating keyboard: section 13ar), the
   item group a text runs (`ATTR_GEN_TEXT_RUNS_ITEM_GROUP`). The font of
   editable text (`editableTextFontID`) is set by the font and size
   messages.
@@ -6671,7 +6678,8 @@ are left out), the constants, the variables and the routines.
     are a `WinOpenParams` struct (`cGeode.goh`); `GenSaveWindowInfo`
     has no C typedef yet (`OLGenSaveWindowInfo` locally). The UI
     exports `VisSpecBuildSetEnabledState`, `VisGetVisParent`,
-    `VisConvertRatioToCoords` and `VisConvertCoordsToRatio` (`visC.goh`;
+    `VisConvertRatioToCoords`, `VisConvertCoordsToRatio`,
+    `VisSetNotRealized` and `VisSendSpecBuild` (`visC.goh`;
     the pixels as ratios of the win group's or field's size, the largest
     ratio for an empty size where the asm divided by zero).
   - The field changing size (`GWNT_HOST_SCREEN_FIELD_SIZE_CHANGE` to the

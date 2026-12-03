@@ -22,6 +22,7 @@
  */
 @include "cGeode.goh"
 @include "cgadgetMacro.goh"
+@include "cgadgetConstant.goh"
 @include <Internal/SpecUI/olTextClass.goh>
 @include <Internal/SpecUI/olCtrlClass.goh>
 @include <Internal/specC.goh>
@@ -41,6 +42,7 @@
 @extern method OLTextClass, MSG_SPEC_UNBUILD;
 @extern method OLTextClass, MSG_SPEC_GET_SPECIFIC_VIS_OBJECT;
 @extern method OLTextClass, MSG_VIS_VUP_CREATE_GSTATE;
+@extern method OLTextClass, MSG_OL_PLACE_IN_VIEW;
 
 #define Gen(o)	((GenTextInstance *) ObjDerefGen(o))
 
@@ -111,14 +113,9 @@ void SpecDrawTextCursor(optr o, GStateHandle gstate)
  * OLTextClass: geometry
  * ------------------------------------------------------------------- */
 
-#define DEFAULT_TEXT_WIDTH		220
-#define DEFAULT_NARROW_TEXT_WIDTH	200
-#define DEFAULT_TEXT_HEIGHT		4	/* lines */
-#define DEFAULT_TEXT_MIN_WIDTH		20
-
 /* GetTextObjectLineHeight: of the font of the text's start (the lines
  * are not there before the geometry is valid) */
-static word LineHeight(optr o)
+word GetTextObjectLineHeight(optr o)
 {
     VisTextCharAttr a;
     VisTextCharAttrDiffs d;
@@ -139,6 +136,31 @@ static word LineHeight(optr o)
     return h > 0 ? (word) h : 1;
 }
 
+/*
+ * recalcSizeInView: a text in its view: at least the minimum width (or
+ * the view's width if it chooses its own), the height of its text but
+ * not less than the view's
+ */
+static SizeAsDWord RecalcSizeInView(optr o, sword w)
+{
+    word h;
+    optr content;
+    VisContentInstance *c;
+
+    if ((word) w < DEFAULT_TEXT_MIN_WIDTH)
+	w = DEFAULT_TEXT_MIN_WIDTH;
+    h = @call o::MSG_VIS_TEXT_CALC_HEIGHT((word) w, TRUE);
+    content = VisFindParent(o);
+    if (!content)
+	return MAKE_SIZE_DWORD(w, h);
+    c = (VisContentInstance *) ObjDerefVis(content);
+    if (h < c->VCNI_viewHeight)
+	h = c->VCNI_viewHeight;
+    if (w < 0)
+	w = (sword) c->VCNI_viewWidth;
+    return MAKE_SIZE_DWORD(w, h);
+}
+
 /* OLTextRerecalcSize */
 @method OLTextClass, MSG_VIS_RECALC_SIZE
 {
@@ -149,6 +171,8 @@ static word LineHeight(optr o)
     Boolean single, editable, expandW, expandH;
 
     VisSetupSizeArgs(oself, &a);
+    if (pself->OLTDI_specState & TDSS_IN_VIEW)
+	return RecalcSizeInView(oself, w);
     VisApplyInitialSizeArgs(oself, &a, &w, &h);
     pself = Txt(oself);
     text = LMemDerefHandles(OptrToHandle(oself), pself->VTI_text);
@@ -188,7 +212,7 @@ static word LineHeight(optr o)
 	VisApplySizeArgsToHeight(&a, &h);
 	return MAKE_SIZE_DWORD(w, h);
     }
-    lineH = LineHeight(oself);
+    lineH = GetTextObjectLineHeight(oself);
     if (Txt(oself)->OLTDI_moreState & TDSS_STAY_OUT_OF_VIEW)
 	h = (sword) RSA_CHOOSE_OWN_SIZE;
     if (h < 0 || !expandH) {
@@ -215,10 +239,10 @@ static word LineHeight(optr o)
 /*
  * OLTextNotifyGeometryValid: the lines (not saved); while they are
  * made a change of the height is no reason for new geometry.  Several
- * lines that got less height than their text needs would go into a
- * view; Port32 has none yet, so they do as the asm does for a text
- * that cannot (one under a GenView): from now on they take the height
- * of their text, and the geometry is done again.
+ * lines that got less height than their text needs (or
+ * GTA_INIT_SCROLLING) go into a view of their own (by the queue); a
+ * text under a GenView cannot: from now on it takes the height of its
+ * text, and the geometry is done again.
  */
 @method OLTextClass, MSG_VIS_NOTIFY_GEOMETRY_VALID
 {
@@ -242,6 +266,12 @@ static word LineHeight(optr o)
     if (!(Gen(oself)->GTXI_attrs & GTA_INIT_SCROLLING) &&
 	h >= @call oself::MSG_VIS_TEXT_CALC_HEIGHT(w, FALSE))
 	return;
+    if (!@call oself::MSG_GEN_GUP_TEST_FOR_OBJECT_OF_CLASS(
+					(ClassStruct *) &GenViewClass)) {
+	Txt(oself)->OLTDI_specState |= TDSS_GOING_INTO_VIEW;
+	@send, forceQueue, insertAtFront oself::MSG_OL_PLACE_IN_VIEW();
+	return;
+    }
     Txt(oself)->OLTDI_moreState |= TDSS_STAY_OUT_OF_VIEW;
     @send, forceQueue, insertAtFront oself::MSG_VIS_MARK_INVALID(
 					VOF_GEOMETRY_INVALID, VUM_NOW);
@@ -341,17 +371,27 @@ static optr Composite(optr o)
     retValue->OAGP_grabFlags = 0;
 }
 
-/* only a selectable text takes the focus, the target */
+/* only a selectable text takes the focus, the target; one in a view
+ * has them in the content, the view takes them */
+static optr FocusObj(optr o)
+{
+    OLTextInstance *t = Txt(o);
+
+    if ((t->OLTDI_specState & TDSS_IN_VIEW) && t->OLTDI_viewObj)
+	return ConstructOptr(OptrToHandle(o), t->OLTDI_viewObj);
+    return o;
+}
+
 @method OLTextClass, MSG_META_GRAB_FOCUS_EXCL
 {
     if (pself->OLTDI_moreState & TDSS_SELECTABLE)
-	MetaGrabFocusExclLow(oself);
+	MetaGrabFocusExclLow(FocusObj(oself));
 }
 
 @method OLTextClass, MSG_META_GRAB_TARGET_EXCL
 {
     if (pself->OLTDI_moreState & TDSS_SELECTABLE)
-	MetaGrabTargetExclLow(oself);
+	MetaGrabTargetExclLow(FocusObj(oself));
 }
 
 /* OLTextNotifyEnabled: editable and selectable again (unless

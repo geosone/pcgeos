@@ -10,9 +10,12 @@
  * a moniker it goes into a composite of its own (a GenInteraction made
  * for it, the moniker beside the text).
  *
- * Port32 (Port32/ABI.md section 13z): no view yet (a text that does not
- * fit is not scrolled; GTA_INIT_SCROLLING, MSG_OL_PLACE_IN_VIEW), no
- * pen (margins, keyboard), no hint that runs an item group
+ * Several lines that do not fit (or GTA_INIT_SCROLLING) go into a view
+ * of their own: a GenView made for the text with a GenContent, the
+ * text in the content (MSG_OL_PLACE_IN_VIEW, CreateView).
+ *
+ * Port32 (Port32/ABI.md section 13z): no pen (margins), no hint that
+ * runs an item group
  * (ATTR_GEN_TEXT_RUNS_ITEM_GROUP).  The editable text font is set by
  * the font and size messages (the asm maps a default record itself).
  */
@@ -404,6 +407,180 @@ static void CreateComposite(optr o, SpecBuildFlags flags)
     c->OLCI_moreFlags |= OLCOF_IGNORE_MNEMONIC;
 }
 
+/* RemoveComposite: out of the composite (going into a view) */
+static void RemoveComposite(optr o)
+{
+    OLTextInstance *t = Txt(o);
+
+    if (t->OLTDI_specState & TDSS_IN_COMPOSITE)
+	VisRemove(ConstructOptr(OptrToHandle(o), t->OLTDI_viewObj),
+		  VUM_MANUAL);
+}
+
+/*
+ * AddArgsToSizeHint: a width or height not zero goes into the hint
+ * (added if not there) where the hint has none
+ */
+static void AddArgsToSizeHint(optr view, word hint, SpecWidth w,
+			      SpecHeight h)
+{
+    GadgetSizeHintArgs *a;
+
+    if (!w && !h)
+	return;
+    a = ObjVarFindData(view, hint);
+    if (!a) {
+	a = ObjVarAddData(view, hint, sizeof(GadgetSizeHintArgs));
+	a->GSHA_width = 0;
+	a->GSHA_height = 0;
+    }
+    if (!a->GSHA_width && w)
+	a->GSHA_width = w;
+    if (!a->GSHA_height && h)
+	a->GSHA_height = h;
+}
+
+/*
+ * SetMinMaxSizeHints: the view at most as big as the text was (or the
+ * default size, a text that expands not in that direction), at least
+ * a line high; not with HINT_FIXED_SIZE, no maximum with
+ * HINT_INITIAL_SIZE before the geometry was made
+ */
+static void SetMinMaxSizeHints(optr o, optr view)
+{
+    word w = 0, h = 0;
+    OLTextInstance *t;
+
+    if (VisCheckIfVisGrown(o) &&
+	(Txt(o)->VI_geoAttrs & VGA_GEOMETRY_CALCULATED)) {
+	SizeAsDWord sz = VisGetSize(o);
+
+	w = DWORD_WIDTH(sz);
+	h = DWORD_HEIGHT(sz);
+    }
+    if (!w)
+	w = SST_PIXELS | DEFAULT_TEXT_WIDTH;
+    if (!h)
+	h = SST_LINES_OF_TEXT | DEFAULT_TEXT_HEIGHT;
+    t = Txt(o);
+    if (t->OLTDI_moreState & TDSS_EXPAND_WIDTH_TO_FIT_PARENT)
+	w = 0;
+    if (t->OLTDI_moreState & TDSS_EXPAND_HEIGHT_TO_FIT_PARENT)
+	h = 0;
+    if (ObjVarFindData(o, HINT_FIXED_SIZE))
+	return;
+    if ((Txt(o)->VI_geoAttrs & VGA_GEOMETRY_CALCULATED) ||
+	!ObjVarFindData(o, HINT_INITIAL_SIZE))
+	AddArgsToSizeHint(view, HINT_MAXIMUM_SIZE, w, h);
+    AddArgsToSizeHint(view, HINT_MINIMUM_SIZE, DEFAULT_TEXT_MIN_WIDTH,
+		      SST_LINES_OF_TEXT | 1);
+}
+
+/*
+ * CreateView: a GenView made for the text (its property attributes,
+ * the text's wash color, no frame then), with a GenContent the text
+ * is in: as wide as the text with its frame margins; the text with
+ * the margins of a text in a view and without its frame; ink asked of
+ * an editable text; scrolling vertically, to the end of the text unless
+ * changes are not scrolled to; a line the increment; the text the
+ * focus and target in the content, the view in the window if the text
+ * had the focus
+ */
+static void CreateView(optr o, SpecBuildFlags flags)
+{
+    optr view;
+    SizeAsDWord sz;
+    OLTextInstance *t;
+    GenViewInstance *v;
+    ColorQuad wash;
+    GenViewInkType ink = GVIT_QUERY_OUTPUT;
+    GenViewDimensionAttrs vert = GVDA_SCROLLABLE;
+    GenTextAttrs attrs;
+
+    if (Txt(o)->OLTDI_specState & TDSS_IN_VIEW)
+	return;
+    sz = VisGetSize(o);
+    VisSetSize(o, (sword) (DWORD_WIDTH(sz) + FRAME_TEXT_MARGIN * 2),
+	       (sword) DWORD_HEIGHT(sz));
+    view = OpenCreateNewParentObject(o, (ClassStruct *) &GenViewClass);
+    ObjVarCopyDataRange(o, view, ATTR_GEN_PROPERTY, ATTR_GEN_NOT_PROPERTY);
+    wash = Txt(o)->VTI_washColor;
+    wash.CQ_info &= WCF_RGB;
+    v = (GenViewInstance *) ObjDerefGen(view);
+    v->GVI_color = wash;
+
+    t = Txt(o);
+    t->OLTDI_viewObj = OptrToChunk(view);
+    t->OLTDI_specState |= TDSS_IN_VIEW;
+    t->OLTDI_specState &= ~(TDSS_IN_FRAME | TDSS_GOING_INTO_VIEW);
+    t->VTI_lrMargin = FRAME_TEXT_MARGIN;
+    t->VTI_tbMargin = 0;
+    if (!(t->OLTDI_specState & TDSS_EDITABLE)) {
+	if (CheckIfKeyboardRequired())
+	    (void) ObjVarAddData(view, ATTR_GEN_VIEW_DOES_NOT_ACCEPT_TEXT_INPUT |
+				       VDF_SAVE_TO_STATE, 0);
+	ink = GVIT_PRESSES_ARE_NOT_INK;
+    }
+    if (Txt(o)->OLTDI_moreState & TDSS_GENERAL_CONSUMER_MODE)
+	vert &= ~GVDA_SCROLLABLE;
+    attrs = Gen(o)->GTXI_attrs;
+    if ((attrs & GTA_TAIL_ORIENTED) || !(attrs & GTA_DONT_SCROLL_TO_CHANGES))
+	vert |= GVDA_TAIL_ORIENTED;
+    v = (GenViewInstance *) ObjDerefGen(view);
+    v->GVI_inkType = ink;
+    v->GVI_vertAttrs = vert;
+    v->GVI_attrs |= GVA_TRACK_SCROLLING | GVA_DRAG_SCROLLING |
+		    GVA_DONT_SEND_KBD_RELEASES | GVA_GENERIC_CONTENTS;
+    SetMinMaxSizeHints(o, view);
+    v = (GenViewInstance *) ObjDerefGen(view);
+    v->GVI_increment.PD_y = GetTextObjectLineHeight(o);
+
+    OpenBuildNewParentObject(o, view, flags, TRUE);
+    t = Txt(o);
+    if (t->OLTDI_specState & TDSS_NEEDS_GADGET_EXCL) {
+	optr vp = VisFindParent(o);
+
+	t->OLTDI_specState &= ~TDSS_NEEDS_GADGET_EXCL;
+	if (vp)
+	    @call vp::MSG_VIS_TAKE_GADGET_EXCL(o);
+	MetaGrabFocusExclLow(o);
+	MetaGrabTargetExclLow(o);
+	MetaGrabFocusExclLow(view);
+	MetaGrabTargetExclLow(view);
+    } else {
+	MetaGrabFocusExclLow(o);
+	MetaGrabTargetExclLow(o);
+    }
+}
+
+/*
+ * OLTextPlaceInView: the text (whose lines do not fit) taken out of its
+ * visual parent and built again, into a view: the gadget exclusive and
+ * the focus given up (taken again in the view), the parent's geometry
+ * made again, the gstates made again (the view's window)
+ */
+@extern method OLTextClass, MSG_OL_PLACE_IN_VIEW
+{
+    optr vp = VisFindParent(oself), gp;
+
+    if (vp)
+	@call vp::MSG_VIS_RELEASE_GADGET_EXCL(oself);
+    pself = Txt(oself);
+    if (pself->VTI_intSelFlags & VTISF_IS_FOCUS) {
+	pself->OLTDI_specState |= TDSS_NEEDS_GADGET_EXCL;
+	MetaReleaseFocusExclLow(oself);
+    }
+    VisSetNotRealized(oself);
+    @call oself::MSG_VIS_INVALIDATE();
+    if ((vp = VisFindParent(oself)) != 0)
+	@call vp::MSG_VIS_REMOVE_CHILD(oself, 0);
+    Gen(oself)->GTXI_attrs |= GTA_INIT_SCROLLING;
+    VisSendSpecBuild(oself, 0);
+    if ((gp = GenFindParent(oself)) != 0)
+	@call gp::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID, VUM_NOW);
+    @call oself::MSG_VIS_RECREATE_CACHED_GSTATES();
+}
+
 /*
  * OLTextSpecBuild: enabled as the generic object; the default
  * background (the light color); the hints; with a moniker into a
@@ -436,7 +613,8 @@ static void CreateComposite(optr o, SpecBuildFlags flags)
 		    buildHints, &h);
     /* a wash color, a frame hint: an editable text in its frame */
     pself = Txt(oself);
-    if (h.wash && (pself->OLTDI_specState & TDSS_EDITABLE))
+    if (h.wash && (pself->OLTDI_specState & TDSS_EDITABLE) &&
+	!(pself->OLTDI_specState & TDSS_IN_VIEW))
 	SetTextMargins(oself);
     if (h.frame)
 	SetTextMargins(oself);
@@ -451,14 +629,26 @@ static void CreateComposite(optr o, SpecBuildFlags flags)
     @call oself::MSG_SPEC_SCAN_GEOMETRY_HINTS();
 
     g = Gen(oself);
-    if (g->GI_visMoniker &&
-	!(Txt(oself)->OLTDI_specState & TDSS_NO_MONIKER))
+    if ((Txt(oself)->OLTDI_specState & TDSS_IN_VIEW) ||
+	(g->GTXI_attrs & GTA_INIT_SCROLLING)) {
+	RemoveComposite(oself);
+	CreateView(oself, flags);
+    } else if (g->GI_visMoniker &&
+	       !(Txt(oself)->OLTDI_specState & TDSS_NO_MONIKER))
 	CreateComposite(oself, flags);
     else
 	@callsuper();
 
-    /* SetupDelayedMode */
-    if (OpenGetParentBuildFlagsIfCtrl(oself) & OLBF_DELAYED_MODE)
+    /* SetupDelayedMode: in a view the view's build flags */
+    pself = Txt(oself);
+    if (pself->OLTDI_specState & TDSS_IN_VIEW) {
+	optr view = ConstructOptr(OptrToHandle(oself), pself->OLTDI_viewObj);
+	OLBuildFlags bf = 0;
+
+	(void) @call view::MSG_VUP_GET_BUILD_FLAGS(&bf);
+	if (bf & OLBF_DELAYED_MODE)
+	    Txt(oself)->OLTDI_moreState |= TDSS_DELAYED;
+    } else if (OpenGetParentBuildFlagsIfCtrl(oself) & OLBF_DELAYED_MODE)
 	Txt(oself)->OLTDI_moreState |= TDSS_DELAYED;
     if (ObjVarFindData(oself, ATTR_GEN_PROPERTY))
 	Txt(oself)->OLTDI_moreState |= TDSS_DELAYED;
@@ -489,7 +679,7 @@ done:
 /*
  * OLTextVisUnbuild: the lines go (made again when built); a character
  * attribute chunk made here (the editable font) too; out of the
- * composite, which is destroyed
+ * composite or the view (with its content), which is destroyed
  */
 @extern method OLTextClass, MSG_SPEC_UNBUILD
 {
@@ -513,9 +703,11 @@ done:
 	    LMemFreeHandles(OptrToHandle(oself), c);
     }
     pself = Txt(oself);
-    if (pself->OLTDI_specState & TDSS_IN_COMPOSITE)
+    if (pself->OLTDI_specState & (TDSS_IN_COMPOSITE | TDSS_IN_VIEW))
 	comp = ConstructOptr(OptrToHandle(oself), pself->OLTDI_viewObj);
-    OpenUnbuildCreatedParent(oself, comp, flags, FALSE, TRUE);
+    OpenUnbuildCreatedParent(oself, comp, flags,
+			     (pself->OLTDI_specState & TDSS_IN_VIEW) != 0,
+			     TRUE);
     pself = Txt(oself);
     pself->OLTDI_specState &= ~(TDSS_IN_VIEW | TDSS_IN_COMPOSITE);
     pself->OLTDI_viewObj = 0;

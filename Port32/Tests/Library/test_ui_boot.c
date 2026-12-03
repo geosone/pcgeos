@@ -161,6 +161,8 @@ typedef struct {
     word		UBS_kbd;
     word		UBS_kbdChar;
     sword		UBS_kbdBounds[4];
+    word		UBS_tview;
+    sword		UBS_tviewOrg;
 } UBState;
 
 static int fails;
@@ -1130,6 +1132,17 @@ int main(int argc, char **argv)
 	step(443);
 	printf("dynamic popup list: %u\n", st->UBS_tabs);
 	CHECK(st->UBS_tabs == 31);
+	/* texts in views of their own: from the start, and one that
+	 * did not fit (by the queue); scrolled to the end of more text */
+	step(447);
+	TimerSleep(20);
+	step(448);
+	TimerSleep(20);
+	Shot(448);
+	step(449);
+	printf("texts in views: %u (origin %d)\n", st->UBS_tview,
+	       st->UBS_tviewOrg);
+	CHECK(st->UBS_tview == 255);
 	printf("standard sounds: counts %u %u %u %u\n", st->UBS_snd[0],
 	       st->UBS_snd[1], st->UBS_snd[2], st->UBS_snd[3]);
     }
