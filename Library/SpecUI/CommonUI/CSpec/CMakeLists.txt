@@ -19,4 +19,5 @@ geos_sources(motif_goc
   cspecAppDocumentControl.goc
   cspecDocument.goc
   cspecUIDocumentControl.goc
-  cspecFileSelector.goc)
+  cspecFileSelector.goc
+  cspecPenInputControl.goc)

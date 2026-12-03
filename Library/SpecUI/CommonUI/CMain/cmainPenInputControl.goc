@@ -1,0 +1,645 @@
+/*
+ * cmainPenInputControl.goc -- OLPenInputControlClass (after
+ * cmainPenInputControl.asm): the specific UI's GenPenInputControl, a
+ * dialog of its own above the other windows (on the system screen,
+ * WIN_PRIO_POPUP+1) with a view that shows one of the keyboard, the
+ * character tables and the handwriting area, chosen by a list in its
+ * title bar; and the classes the objects of its view are made of:
+ * VisCachedGStateClass and NotifyEnabledStateGenViewClass.
+ *
+ * Port32: Motif only (the keyboard of the .ini file: "[ui] keyboardSize"
+ * picks the standard or the Zoomer sizes; no stylus keyboard, no
+ * Graffiti).
+ */
+@include "cGeode.goh"
+@include <Internal/specC.goh>
+@include <Internal/SpecUI/olPenInputControlClass.goh>
+@include <Internal/flowC.goh>
+@include <Objects/gCtrlC.goh>
+@include <Objects/gItemGC.goh>
+@include <gcnlist.goh>
+@include "cmainPenInputControl.goh"
+@include "cmainManager.goh"
+#include <initfile.h>
+#include <win.h>
+#include <timer.h>
+@include <Objects/vCntC.goh>
+
+@classdecl OLPenInputControlClass, neverSaved;
+@classdecl VisCachedGStateClass;
+@classdecl NotifyEnabledStateGenViewClass;
+
+/* the table objects of the dup block, the Zoomer size for each */
+static ChunkHandle CharTableN(word i)
+{
+    switch (i) {
+	case 0: return OptrToChunk(@CharTableObj);
+	case 1: return OptrToChunk(@CharTableSymbolsObj);
+	case 2: return OptrToChunk(@CharTableInternationalObj);
+	case 3: return OptrToChunk(@CharTableMathObj);
+	case 4: return OptrToChunk(@CharTableCustomObj);
+    }
+    return 0;
+}
+
+/* the object of each PenInputDisplayType (0: none, as for the stylus
+ * keyboard's) */
+static ChunkHandle DisplayObj(PenInputDisplayType t)
+{
+    switch (t) {
+	case PIDT_KEYBOARD: return OptrToChunk(@KeyboardObj);
+	case PIDT_CHAR_TABLE: return CharTableN(0);
+	case PIDT_CHAR_TABLE_SYMBOLS: return CharTableN(1);
+	case PIDT_CHAR_TABLE_INTERNATIONAL: return CharTableN(2);
+	case PIDT_CHAR_TABLE_MATH: return CharTableN(3);
+	case PIDT_CHAR_TABLE_CUSTOM: return CharTableN(4);
+	case PIDT_HWR_ENTRY_AREA: return OptrToChunk(@HWRGridObj);
+	default: break;
+    }
+    return 0;
+}
+
+/*
+ * OLPenInputControlInitialize: a toolbox dialog on the system screen
+ * above the popups, taking ink while not focused, dismissed when
+ * disabled, its output the application's focus.  Only the floating
+ * keyboard: on the application's active list and its GCN lists (any
+ * other is made not usable).
+ */
+@method OLPenInputControlClass, MSG_META_INITIALIZE
+{
+    WinPriority *prio;
+    WindowHandle *parent;
+
+    prio = ObjVarAddData(oself, ATTR_GEN_WINDOW_CUSTOM_WINDOW_PRIORITY,
+			 sizeof(WinPriority));
+    *prio = WIN_PRIO_POPUP + 1;
+    parent = ObjVarAddData(oself, ATTR_GEN_WINDOW_CUSTOM_PARENT,
+			   sizeof(WindowHandle));
+    *parent = 0;			/* the system screen's window */
+    (void) ObjVarAddData(oself, ATTR_GEN_WINDOW_ACCEPT_INK_EVEN_IF_NOT_FOCUSED,
+			 0);
+    (void) ObjVarAddData(oself, HINT_TOOLBOX, 0);
+    (void) ObjVarAddData(oself, HINT_MINIMIZE_CHILD_SPACING, 0);
+    (void) ObjVarAddData(oself, HINT_CENTER_CHILDREN_HORIZONTALLY, 0);
+    (void) ObjVarAddData(oself, HINT_DISMISS_WHEN_DISABLED, 0);
+    (void) ObjVarAddData(oself,
+			 HINT_DONT_KEEP_INITIALLY_ONSCREEN | VDF_SAVE_TO_STATE,
+			 0);
+    @callsuper();
+    ((GenControlInstance *) ObjDerefGen(oself))->GCI_output =
+	ConstructOptr(0, TO_APP_FOCUS);
+    if (ObjVarFindData(oself, ATTR_GEN_PEN_INPUT_CONTROL_IS_FLOATING_KEYBOARD)) {
+	optr app = GeodeGetAppObject(0);
+
+	if (app)
+	    (void) @call app::MSG_META_GCN_LIST_ADD(oself,
+				MGCNLT_ACTIVE_LIST | GCNLTF_SAVE_TO_STATE,
+				MANUFACTURER_ID_GEOWORKS);
+	@call oself::MSG_GEN_CONTROL_ADD_TO_GCN_LISTS();
+    } else
+	@call oself::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+static const GCNListType gpicGcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_NOTIFY_FOCUS_TEXT_OBJECT },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_CONTROLLERS_WITHIN_USER_DO_DIALOGS },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_FOCUS_WINDOW_KBD_STATUS }
+};
+
+static const NotificationType gpicNotifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_OBJECT_HAS_FOCUS }
+};
+
+/* OLPenInputControlGetInfo */
+@method OLPenInputControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    static GenControlChildInfo children[1];
+    static GenControlFeaturesInfo features[7];
+    static GenControlChildInfo tools[1];
+    static GenControlFeaturesInfo toolFeatures[1];
+
+    (void) pself;
+    children[0].GCCI_object = OptrToChunk(@PenGroup);
+    children[0].GCCI_featureMask = GPICF_KEYBOARD | GPICF_CHAR_TABLE |
+	GPICF_CHAR_TABLE_SYMBOLS | GPICF_CHAR_TABLE_INTERNATIONAL |
+	GPICF_HWR_ENTRY_AREA | GPICF_CHAR_TABLE_CUSTOM;
+    children[0].GCCI_flags = 0;
+    features[0].GCFI_object = OptrToChunk(@TitleHWRGridItem);
+    features[0].GCFI_name = @HWRGridName;
+    features[1].GCFI_object = OptrToChunk(@TitleCharTableCustomItem);
+    features[1].GCFI_name = @CharTableCustomName;
+    features[2].GCFI_object = OptrToChunk(@TitleCharTableMathItem);
+    features[2].GCFI_name = @CharTableMathName;
+    features[3].GCFI_object = OptrToChunk(@TitleCharTableSymbolsItem);
+    features[3].GCFI_name = @CharTableSymbolsName;
+    features[4].GCFI_object = OptrToChunk(@TitleCharTableInternationalItem);
+    features[4].GCFI_name = @CharTableInternationalName;
+    features[5].GCFI_object = OptrToChunk(@TitleCharTableItem);
+    features[5].GCFI_name = @CharTableName;
+    features[6].GCFI_object = OptrToChunk(@TitleKeyboardItem);
+    features[6].GCFI_name = @KeyboardName;
+    tools[0].GCCI_object = OptrToChunk(@InitiateTrigger);
+    tools[0].GCCI_featureMask = GPICTF_INITIATE;
+    tools[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    toolFeatures[0].GCFI_object = OptrToChunk(@InitiateTrigger);
+    toolFeatures[0].GCFI_name = @InitiatePenInputName;
+
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST |
+		       GCBF_DO_NOT_DESTROY_CHILDREN_WHEN_CLOSED |
+		       GCBF_SPECIFIC_UI | GCBF_ALWAYS_ON_GCN_LIST |
+		       GCBF_IS_ON_ACTIVE_LIST |
+		       GCBF_MANUALLY_REMOVE_FROM_ACTIVE_LIST;
+    info->GCBI_initFileKey = "penInputControl";
+    info->GCBI_gcnList = gpicGcnList;
+    info->GCBI_gcnCount = 3;
+    info->GCBI_notificationList = gpicNotifyTypeList;
+    info->GCBI_notificationCount = 1;
+    info->GCBI_controllerName = @GPICName;
+    info->GCBI_dupBlock = OptrToHandle(@PenGroup);
+    info->GCBI_childList = children;
+    info->GCBI_childCount = 1;
+    info->GCBI_featuresList = features;
+    info->GCBI_featuresCount = 7;
+    info->GCBI_features = GPIC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@InitiateTrigger);
+    info->GCBI_toolList = tools;
+    info->GCBI_toolCount = 1;
+    info->GCBI_toolFeaturesList = toolFeatures;
+    info->GCBI_toolFeaturesCount = 1;
+    info->GCBI_toolFeatures = GPIC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/*
+ * OLPenInputControlSetToDefaultPosition: centered at the bottom of the
+ * field (the width passed), placed off the bottom and kept visible
+ * there; enabled, only partially kept visible again (the user may
+ * move it so)
+ */
+@method OLPenInputControlClass, MSG_GEN_PEN_INPUT_CONTROL_SET_TO_DEFAULT_POSITION
+{
+    sword x = (sword) fieldWidth -
+	(floatingKbdSize == KS_STANDARD ?
+	 STANDARD_GUESSTIMATE_OF_FLOATING_KBD_WIDTH :
+	 ZOOMER_GUESSTIMATE_OF_FLOATING_KBD_WIDTH);
+
+    (void) pself;
+    @call oself::MSG_GEN_SET_WIN_CONSTRAIN(VUM_MANUAL, WCT_KEEP_VISIBLE);
+    if (x < 0)
+	x = 0;
+    @call oself::MSG_GEN_SET_WIN_POSITION(
+		GET_MM_AND_TYPE(VUM_DELAYED_VIA_UI_QUEUE,
+				WPT_AT_SPECIFIC_POSITION),
+		(SpecWinSizeSpec) (x >> 1), (SpecWinSizeSpec) 4000);
+    if (@call oself::MSG_GEN_GET_ENABLED())
+	@send, forceQueue, insertAtFront
+	    oself::MSG_GEN_SET_WIN_CONSTRAIN(VUM_MANUAL,
+					     WCT_KEEP_PARTIALLY_VISIBLE);
+    return 0;
+}
+
+/* PI_GetFeaturesAndChildBlock */
+static MemHandle GetFeaturesAndChildBlock(optr o, WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarFindData(o, TEMP_GEN_CONTROL_INSTANCE);
+
+    if (!t) {
+	*features = 0;
+	return 0;
+    }
+    *features = t->TGCI_features;
+    return t->TGCI_childBlock;
+}
+
+/* CallDisplayList: the list of the title bar */
+static optr DisplayList(MemHandle block)
+{
+    return ConstructOptr(block, OptrToChunk(@TitlePenDisplayList));
+}
+
+/*
+ * DetermineStartupMode: ATTR_GEN_PEN_INPUT_CONTROL_STARTUP_DISPLAY_TYPE,
+ * else "[ui] penInputDisplayType", if the list has it; else the first
+ * of the list
+ */
+static PenInputDisplayType DetermineStartupMode(optr o, MemHandle block)
+{
+    optr list = DisplayList(block);
+    word *a =
+	ObjVarFindData(o, ATTR_GEN_PEN_INPUT_CONTROL_STARTUP_DISPLAY_TYPE);
+    word t;
+    GenScanItemsReturn r;
+
+    if (a)
+	t = *a;
+    else if (InitFileReadInteger("ui", "penInputDisplayType", &t))
+	t = (word) -1;
+    if (t != (word) -1 && @call list::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(t))
+	return t;
+    r.GSIR_item = 0;
+    r.GSIR_flags = GSIF_FROM_START | GSIF_FORWARD;
+    (void) @call list::MSG_GEN_ITEM_GROUP_P32_SCAN_ITEMS(&r,
+			GSIF_FROM_START | GSIF_FORWARD, 0, 0);
+    return r.GSIR_item;
+}
+
+/* OLPenInputControlGetMainView: the view (0 before the UI is made) */
+@method OLPenInputControlClass, MSG_GEN_PEN_INPUT_CONTROL_GET_MAIN_VIEW
+{
+    WordFlags f;
+    MemHandle block = GetFeaturesAndChildBlock(oself, &f);
+
+    (void) pself;
+    return block ? ConstructOptr(block, OptrToChunk(@PenInputView)) : 0;
+}
+
+/* ForceApplyMsg: the list's selection applied (SET_DISPLAY) */
+static void ForceApply(optr list)
+{
+    @call list::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @call list::MSG_GEN_APPLY();
+}
+
+/* OLPenInputControlGenerateUI: the start display selected and shown */
+@method OLPenInputControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    WordFlags f;
+    MemHandle block;
+
+    @callsuper();
+    block = GetFeaturesAndChildBlock(oself, &f);
+    (void) pself;
+    if (!f || !block)
+	return;
+    @call DisplayList(block)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+			DetermineStartupMode(oself, block), FALSE);
+    ForceApply(DisplayList(block));
+}
+
+/*
+ * InitPenInputControlUISizes: the Zoomer's sizes for the groups and the
+ * objects of the view
+ */
+static void InitPenInputControlUISizes(MemHandle block)
+{
+    word i;
+
+    if (floatingKbdSize == KS_STANDARD)
+	return;
+    @call ConstructOptr(block, OptrToChunk(@PenGroup))::
+	MSG_GEN_SET_FIXED_SIZE(VUM_DELAYED_VIA_UI_QUEUE, 0,
+			       SST_PIXELS | (ZOOMER_CHAR_TABLE_HEIGHT + 1), 0);
+    @call ConstructOptr(block, OptrToChunk(@HWRContextGroup))::
+	MSG_GEN_SET_FIXED_SIZE(VUM_DELAYED_VIA_UI_QUEUE, 0, 0,
+			       SST_PIXELS | ZOOMER_CHAR_TABLE_WIDTH);
+    @call ConstructOptr(block, OptrToChunk(@KeyboardObj))::
+	MSG_VIS_KEYBOARD_SET_TO_ZOOMER_SIZE();
+    @call ConstructOptr(block, OptrToChunk(@HWRGridObj))::
+	MSG_VIS_HWR_GRID_SET_TO_ZOOMER_SIZE();
+    for (i = 0; i < 5; i++)
+	@call ConstructOptr(block, CharTableN(i))::
+	    MSG_VIS_CHAR_TABLE_SET_TO_ZOOMER_SIZE();
+}
+
+/*
+ * OLPenInputControlTweakDuplicatedUI: the sizes; with more than one
+ * way of entry the list in the title bar (the grid made as wide as the
+ * keyboard); the custom table's lines; the context text's storage; the
+ * view as large as what is shown first
+ */
+@method OLPenInputControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    WordFlags f = features;
+    word n = 0, b;
+    sdword w, h;
+
+    (void) pself;
+    if (!features)
+	return;
+    InitPenInputControlUISizes(childBlock);
+    for (b = 0; b <= 6; b++)		/* GPICF_KEYBOARD is bit 6 */
+	if (f & (1 << b))
+	    n++;
+    if (n >= 2) {
+	if (f & GPICF_HWR_ENTRY_AREA)
+	    @call ConstructOptr(childBlock, OptrToChunk(@HWRGridObj))::
+		MSG_VIS_SET_SIZE(charTableWidth,
+				 hwrGridHeight + hwrGridVerticalMargin + 2);
+	@call oself::MSG_GEN_ADD_CHILD(
+		ConstructOptr(childBlock, OptrToChunk(@TitlePenToolGroup)),
+		CCO_LAST);
+	@call ConstructOptr(childBlock, OptrToChunk(@TitlePenToolGroup))::
+	    MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+    if (f & GPICF_CHAR_TABLE_CUSTOM) {
+	CharTableData *d =
+	    ObjVarFindData(oself, ATTR_GEN_PEN_INPUT_CONTROL_CUSTOM_CHAR_TABLE_DATA);
+
+	if (d)
+	    @call ConstructOptr(childBlock, CharTableN(4))::
+		MSG_CHAR_TABLE_GET_CUSTOM_CHAR_TABLE_DATA(d);
+    }
+    if (f & GPICF_HWR_ENTRY_AREA)
+	@call ConstructOptr(childBlock, OptrToChunk(@HWRContextObj))::
+	    MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS, FALSE);
+    w = charTableWidth;
+    if (DetermineStartupMode(oself, childBlock) == PIDT_HWR_ENTRY_AREA)
+	h = hwrGridHeight + hwrGridVerticalMargin + 3;
+    else
+	h = charTableHeight + 1;
+    @call ConstructOptr(childBlock, OptrToChunk(@PenInputView))::
+	MSG_GEN_VIEW_SET_DOC_BOUNDS(h, w, 0, 0);
+}
+
+/*
+ * RegisterNoInkWin: the window of the view on the flow's list of
+ * windows that take no ink (add), or off it; nothing before the view
+ * has its window
+ */
+static void RegisterNoInkWin(optr o, Boolean add)
+{
+    WordFlags f;
+    MemHandle block = GetFeaturesAndChildBlock(o, &f);
+    WindowHandle win;
+    optr flow;
+
+    if (!block)
+	return;
+    win = @call ConstructOptr(block, OptrToChunk(@PenInputView))::
+	MSG_GEN_VIEW_GET_WINDOW();
+    if (win && (flow = UserGetFlowObject()) != 0)
+	@call flow::MSG_FLOW_REGISTER_NO_INK_WIN(add, win);
+}
+
+/*
+ * OLPenInputControlSetDisplay: the object of the type into the content
+ * (the one there taken out); the handwriting's groups usable with the
+ * grid only; the window as small as it can be again; the view takes no
+ * ink unless it shows the grid
+ */
+@method OLPenInputControlClass, MSG_GEN_PEN_INPUT_CONTROL_SET_DISPLAY
+{
+    WordFlags f;
+    MemHandle block = GetFeaturesAndChildBlock(oself, &f);
+    optr content, child;
+    ChunkHandle ch;
+
+    (void) pself;
+    if (!block || !(f & (GPICF_KEYBOARD | GPICF_CHAR_TABLE |
+			 GPICF_CHAR_TABLE_SYMBOLS |
+			 GPICF_CHAR_TABLE_INTERNATIONAL |
+			 GPICF_HWR_ENTRY_AREA | GPICF_CHAR_TABLE_CUSTOM)))
+	return;
+    if (f & GPICF_HWR_ENTRY_AREA) {
+	optr groups[3];
+	word i;
+
+	groups[0] = ConstructOptr(block, OptrToChunk(@PenToolGroup));
+	groups[1] = ConstructOptr(block, OptrToChunk(@HWRContextGroup));
+	groups[2] = ConstructOptr(block, OptrToChunk(@HWRGridTools));
+	for (i = 0; i < 3; i++)
+	    if (dispType == PIDT_HWR_ENTRY_AREA)
+		@call groups[i]::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	    else
+		@call groups[i]::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    content = ConstructOptr(block, OptrToChunk(@PenInputContent));
+    child = @call content::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+    if (child)
+	@call child::MSG_VIS_REMOVE(VUM_MANUAL);
+    /* AddCorrectDisplayObj */
+    ch = DisplayObj(dispType);
+    if (ch) {
+	child = ConstructOptr(block, ch);
+	@call content::MSG_VIS_ADD_CHILD(child, CCO_FIRST);
+	@call child::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID |
+					  VOF_WINDOW_INVALID |
+					  VOF_IMAGE_INVALID, VUM_NOW);
+    }
+    @call oself::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_DELAYED_VIA_UI_QUEUE);
+    RegisterNoInkWin(oself, dispType != PIDT_HWR_ENTRY_AREA);
+}
+
+/* OLPenInputControlGetDisplay: the list's selection (-1 before the UI
+ * is made) */
+@method OLPenInputControlClass, MSG_GEN_PEN_INPUT_CONTROL_GET_DISPLAY
+{
+    WordFlags f;
+    MemHandle block = GetFeaturesAndChildBlock(oself, &f);
+
+    (void) pself;
+    /* (no features: the objects were destroyed, the asm called the
+     * freed list then) */
+    if (!block || !f)
+	return (PenInputDisplayType) -1;
+    return @call DisplayList(block)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* OLPenInputControlAddToGCNLists: always interactable (it types into
+ * the windows of others) */
+@method OLPenInputControlClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    optr app = GeodeGetAppObject(0);
+
+    (void) pself;
+    if (app)
+	(void) @call app::MSG_META_GCN_LIST_ADD(oself,
+				GAGCNLT_ALWAYS_INTERACTABLE_WINDOWS,
+				MANUFACTURER_ID_GEOWORKS);
+}
+
+/* OLPenInputControlRemoveFromGCNLists: off the active list and the
+ * interactable windows */
+@method OLPenInputControlClass, MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    optr app = GeodeGetAppObject(0);
+
+    (void) pself;
+    if (!app)
+	return;
+    (void) @call app::MSG_META_GCN_LIST_REMOVE(oself,
+				MGCNLT_ACTIVE_LIST | GCNLTF_SAVE_TO_STATE,
+				MANUFACTURER_ID_GEOWORKS);
+    (void) @call app::MSG_META_GCN_LIST_REMOVE(oself,
+				GAGCNLT_ALWAYS_INTERACTABLE_WINDOWS,
+				MANUFACTURER_ID_GEOWORKS);
+}
+
+/* OLPenInputControlDetach: off the lists first */
+@method OLPenInputControlClass, MSG_META_DETACH
+{
+    @call oself::MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS();
+    @callsuper();
+}
+
+/* OLPenInputControlMoveResizeWin: the application's focus told where
+ * the keyboard now is (MSG_GEN_SET_KBD_POSITION) */
+@method OLPenInputControlClass, MSG_VIS_MOVE_RESIZE_WIN
+{
+    dword pos;
+    EventHandle ev;
+
+    @callsuper();
+    pos = @call oself::MSG_VIS_GET_POSITION();
+    ev = @record GenClass::MSG_GEN_SET_KBD_POSITION((sword) (word) pos,
+						    (sword) (word) (pos >> 16));
+    @call oself::MSG_META_SEND_CLASSED_EVENT(ev, (TravelOption) TO_APP_FOCUS);
+}
+
+/*
+ * OLPICVisOpen: a view that does not show the grid takes no ink; while
+ * the application attaches the window goes into the application's
+ * layer (it may be on the screen before the application's windows)
+ */
+@method OLPenInputControlClass, MSG_VIS_OPEN
+{
+    PenInputDisplayType t;
+
+    @callsuper();
+    t = @call oself::MSG_GEN_PEN_INPUT_CONTROL_GET_DISPLAY();
+    if (t != (PenInputDisplayType) -1 && t != PIDT_HWR_ENTRY_AREA)
+	RegisterNoInkWin(oself, TRUE);
+    {
+	optr app = GeodeGetAppObject(0);
+	WindowHandle win;
+
+	if (app &&
+	    (@call app::MSG_GEN_APPLICATION_GET_STATE() & AS_ATTACHING) &&
+	    (win = @call oself::MSG_VIS_QUERY_WINDOW()) != 0) {
+	    WindowHandle parent = 0;
+
+	    (void) WinGetInfo(win, WIT_PARENT_WIN, &parent);
+	    if (parent)
+		WinChangePriority(parent, WPF_LAYER, GeodeGetProcessHandle());
+	}
+    }
+}
+
+/* OLPICVisClose: the view off the flow's list */
+@method OLPenInputControlClass, MSG_VIS_CLOSE
+{
+    PenInputDisplayType t = @call oself::MSG_GEN_PEN_INPUT_CONTROL_GET_DISPLAY();
+
+    if (t != (PenInputDisplayType) -1 && t != PIDT_HWR_ENTRY_AREA)
+	RegisterNoInkWin(oself, FALSE);
+    @callsuper();
+}
+
+/*
+ * OLPenInputControlScanFeatureHints: on a machine with a keyboard and
+ * the floating keyboard off, no features (no tools for the toolbox)
+ * unless ATTR_GEN_PEN_INPUT_CONTROL_MAKE_VISIBLE_ON_ALL_SYSTEMS
+ */
+@method OLPenInputControlClass, MSG_GEN_CONTROL_SCAN_FEATURE_HINTS
+{
+    (void) pself;
+    if (ObjVarFindData(oself, ATTR_GEN_PEN_INPUT_CONTROL_MAKE_VISIBLE_ON_ALL_SYSTEMS) ||
+	(FlowGetUIButtonFlags() & UIBF_NO_KEYBOARD) ||
+	UserGetFloatingKbdEnabledStatus())
+	return;
+    info->GCSI_appProhibited = type == GCUIT_TOOLBOX ?
+	GPIC_DEFAULT_TOOLBOX_FEATURES | GPICTF_INITIATE :
+	(GPICF_KEYBOARD | GPICF_CHAR_TABLE | GPICF_CHAR_TABLE_SYMBOLS |
+	 GPICF_CHAR_TABLE_INTERNATIONAL | GPICF_CHAR_TABLE_MATH |
+	 GPICF_CHAR_TABLE_CUSTOM | GPICF_HWR_ENTRY_AREA);
+}
+
+/* OLPenInputControlResetConstrain: only partially kept on the screen */
+@method OLPenInputControlClass, MSG_GEN_PEN_INPUT_CONTROL_RESET_CONSTRAIN
+{
+    (void) pself;
+    @call oself::MSG_GEN_SET_WIN_CONSTRAIN(VUM_MANUAL,
+					   WCT_KEEP_PARTIALLY_VISIBLE);
+}
+
+/* ---------------------------------------------------------------------
+ * What the objects of the view share
+ * ------------------------------------------------------------------- */
+
+/* CheckIfObjectFullyEnabled: the view of the content the object is in */
+Boolean PenInputCheckIfFullyEnabled(optr o)
+{
+    optr content = VisFindParent(o), view;
+
+    if (!content)
+	return TRUE;
+    view = ((VisContentInstance *) ObjDerefVis(content))->VCNI_view;
+    if (!view)
+	return TRUE;
+    return (@call view::MSG_VIS_GET_ATTRS() & VA_FULLY_ENABLED) != 0;
+}
+
+/* the press and the release of a character to the application of the
+ * current process */
+void PenInputSendKbdChar(word character, word flags, word state)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (!app)
+	return;
+    @send app::MSG_META_KBD_CHAR(character, flags | CF_FIRST_PRESS, state);
+    TimerSleep(10);
+    @send app::MSG_META_KBD_CHAR(character,
+		(flags | CF_RELEASE) & ~(CF_FIRST_PRESS | CF_REPEAT_PRESS),
+		state);
+}
+
+/* ---------------------------------------------------------------------
+ * VisCachedGStateClass: a gstate while open
+ * ------------------------------------------------------------------- */
+
+@method VisCachedGStateClass, MSG_VIS_OPEN
+{
+    GStateHandle gs;
+
+    @callsuper();
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    if (gs)
+	((VisCachedGStateInstance *) ObjDerefVis(oself))->VCGSI_gstate = gs;
+}
+
+@method VisCachedGStateClass, MSG_VIS_CLOSE
+{
+    GStateHandle gs;
+
+    @callsuper();
+    pself = ObjDerefVis(oself);
+    gs = pself->VCGSI_gstate;
+    pself->VCGSI_gstate = 0;
+    if (gs)
+	GrDestroyState(gs);
+}
+
+/* ---------------------------------------------------------------------
+ * NotifyEnabledStateGenViewClass: the content drawn again when the view
+ * is enabled or disabled (it draws itself 50%)
+ * ------------------------------------------------------------------- */
+
+static void InvalidateContent(optr o)
+{
+    optr content = ((GenViewInstance *) ObjDerefGen(o))->GVI_content;
+
+    if (content)
+	@call content::MSG_VIS_INVALIDATE();
+}
+
+@method NotifyEnabledStateGenViewClass, MSG_SPEC_NOTIFY_ENABLED
+{
+    Boolean r = @callsuper();
+
+    (void) pself;
+    if (r)
+	InvalidateContent(oself);
+    return r;
+}
+
+@method NotifyEnabledStateGenViewClass, MSG_SPEC_NOTIFY_NOT_ENABLED
+{
+    Boolean r = @callsuper();
+
+    (void) pself;
+    if (r)
+	InvalidateContent(oself);
+    return r;
+}

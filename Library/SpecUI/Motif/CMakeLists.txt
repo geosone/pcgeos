@@ -19,7 +19,8 @@ geos_uic(cmainManager ${_common}/CMain/cmainManager.ui
                    DocumentNewUI DocumentGetPasswordUI
                    DocumentProtoProgressUI DocumentConfirmSaveUI
                    DocumentUserNotesUI DocumentRenameUI
-                   DocumentQuickBackupUI LowDiskUI
+                   DocumentQuickBackupUI LowDiskUI GenPenInputControlUI
+                   GenPenInputControlToolboxUI CharTableStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${_common}/CMain ${_common}
          DEFINITIONS MOTIF
          DEPENDS cart_art)

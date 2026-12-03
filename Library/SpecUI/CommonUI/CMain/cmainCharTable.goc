@@ -1,0 +1,424 @@
+/*
+ * cmainCharTable.goc -- VisCharTableClass (after cmainCharTable.asm): a
+ * table of characters of the pen input control, up to five lines of the
+ * same number of rectangles; a press types the character into the
+ * application.  ATTR_CHAR_TABLE_SPECIAL_LAST_LINE puts Tab, Space,
+ * Enter and Backspace (or Enter and Backspace) after the eighth
+ * character of the last line, as wide as their names.  A line with
+ * CHAR_TABLE_SPACE_FILLER_CHAR leaves its places empty (and the
+ * rectangles are drawn one by one).
+ */
+@include "cGeode.goh"
+@include <Internal/specC.goh>
+@include "cmainPenInputControl.goh"
+@include "cmainManager.goh"
+#include <char.h>
+#include <input.h>
+#include <font.h>
+
+@classdecl VisCharTableClass;
+
+#define VCT(o)	((VisCharTableInstance *) ObjDerefVis(o))
+
+/* SetupGState: the table's font, white areas, black lines and text */
+static void SetupGState(optr o, GStateHandle gs)
+{
+    GrSetFont(gs, VCT(o)->VCTI_fontType, MakeWWFixed(VCT(o)->VCTI_fontSize));
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrSetTextColor(gs, CF_INDEX, C_BLACK, 0, 0);
+}
+
+/* VisCharTableVisOpen */
+@method VisCharTableClass, MSG_VIS_OPEN
+{
+    GStateHandle gs;
+
+    @callsuper();
+    gs = VCT(oself)->VCGSI_gstate;
+    if (gs)
+	SetupGState(oself, gs);
+}
+
+/* the line of the table (0-4), 0 if none */
+static optr Line(optr o, word i)
+{
+    VisCharTableInstance *t = VCT(o);
+
+    switch (i) {
+	case 0: return t->VCTI_line1;
+	case 1: return t->VCTI_line2;
+	case 2: return t->VCTI_line3;
+	case 3: return t->VCTI_line4;
+	case 4: return t->VCTI_line5;
+    }
+    return 0;
+}
+
+/* CharTableCountNumberRows */
+static word CountRows(optr o)
+{
+    word n = 0;
+
+    while (n < 5 && Line(o, n))
+	n++;
+    return n;
+}
+
+/*
+ * CharTableCountNumberColumns: the characters of the first line; *fill
+ * TRUE if it has a filler (the rectangles drawn one by one)
+ */
+static word CountColumns(optr o, Boolean *fill)
+{
+    optr l = Line(o, 0);
+    const byte *s;
+    word n, i;
+
+    *fill = FALSE;
+    if (!l)
+	return 0;
+    (void) MemLock(OptrToHandle(l));
+    s = LMemDeref(l);
+    n = LMemGetChunkSize(l) - 1;
+    for (i = 0; i < n; i++)
+	if (s[i] == (byte) CHAR_TABLE_SPACE_FILLER_CHAR) {
+	    *fill = TRUE;
+	    break;
+	}
+    MemUnlock(OptrToHandle(l));
+    return n;
+}
+
+/* GetCharTableInfo, GetCenteredTableTopLeftCoord: the table centered */
+typedef struct {
+    sword	top;
+    sword	left;
+    word	rows;
+    word	cols;
+} CharTableInfo;
+
+static void GetCharTableInfo(optr o, CharTableInfo *ti)
+{
+    Boolean fill;
+
+    ti->rows = CountRows(o);
+    ti->cols = CountColumns(o, &fill);
+    ti->left = (sword) (charTableWidth - ti->cols * charTableRectWidth) >> 1;
+    ti->top = (sword) (charTableHeight - ti->rows * charTableRectHeight) >> 1;
+}
+
+/* the special characters of the last line and their names */
+static const byte specChars[] = { C_BS, C_TAB, C_ENTER, C_SPACE };
+static optr SpecString(word i)
+{
+    switch (i) {
+	case 0: return @String_BS;
+	case 1: return @String_TAB;
+	case 2: return @String_ENTER;
+	default: return @String_SPACE;
+    }
+}
+
+/* CheckIfSpecialChar: the name of a special character, else 0 */
+static optr CheckIfSpecialChar(byte c)
+{
+    word i;
+
+    for (i = 0; i < sizeof(specChars); i++)
+	if (specChars[i] == c)
+	    return SpecString(i);
+    return 0;
+}
+
+/* CharTableVirtualCharRectWidthSI: as wide as the name, with margins */
+static sword VirtualCharRectWidth(GStateHandle gs, optr str)
+{
+    sword w;
+
+    (void) MemLock(OptrToHandle(str));
+    w = (sword) GrTextWidth(gs, LMemDeref(str), 0);
+    MemUnlock(OptrToHandle(str));
+    return w + CHAR_TABLE_VIRTUAL_CHAR_LEFT_RIGHT_MARGIN * 2 - 1;
+}
+
+/* OptimizedDrawRect: the whole rectangle, or its left edge (the rows
+ * and the frame drawn once) */
+static void DrawRect(GStateHandle gs, Boolean whole, sword l, sword t,
+		     sword r, sword b)
+{
+    if (whole)
+	GrDrawRect(gs, l, t, r, b);
+    else
+	GrDrawVLine(gs, l, t, b);
+}
+
+/*
+ * CharTableDrawVirtualChar: the name of a special character from the
+ * left edge (kept within the table); the right edge of its rectangle
+ */
+static sword DrawVirtualChar(GStateHandle gs, optr str, sword left,
+			     sword top)
+{
+    const char *s;
+    sword right;
+
+    (void) MemLock(OptrToHandle(str));
+    s = LMemDeref(str);
+    right = left + (sword) GrTextWidth(gs, s, 0) +
+	CHAR_TABLE_VIRTUAL_CHAR_LEFT_RIGHT_MARGIN * 2 - 1;
+    if (right >= (sword) charTableWidth - 3)
+	right = (sword) charTableWidth - 1;
+    GrDrawText(gs, left + CHAR_TABLE_VIRTUAL_CHAR_LEFT_RIGHT_MARGIN,
+	       top + 1, s, 0);
+    MemUnlock(OptrToHandle(str));
+    return right;
+}
+
+/* CharTableDrawOneRow: its characters centered in their rectangles */
+static void DrawOneRow(GStateHandle gs, optr line, sword left, sword top,
+		       Boolean whole)
+{
+    const byte *s;
+    sword w = (sword) charTableRectWidth;
+    sword bottom = top + (sword) charTableRectHeight;
+    sword yOff = ((sword) charTableRectHeight -
+		  (sword) GrFontMetrics(gs, GFMI_HEIGHT_ROUNDED) + 1) >> 1;
+    sword x = left;
+    word n, i;
+
+    (void) MemLock(OptrToHandle(line));
+    s = LMemDeref(line);
+    n = LMemGetChunkSize(line);
+    for (i = 0; i < n && s[i]; i++) {
+	byte c = s[i];
+	optr str = CheckIfSpecialChar(c);
+
+	if (str) {
+	    sword right = DrawVirtualChar(gs, str, x, top);
+
+	    DrawRect(gs, whole, x, top, right, bottom);
+	    x = right;
+	    continue;
+	}
+	if (c != (byte) CHAR_TABLE_SPACE_FILLER_CHAR) {
+	    sword cw = (sword) (GrCharWidth(gs, c) >> 16);
+
+	    DrawRect(gs, whole, x, top, x + w, bottom);
+	    GrDrawChar(gs, x + ((w - cw) >> 1), top + yOff, c);
+	}
+	x += w;
+    }
+    MemUnlock(OptrToHandle(line));
+}
+
+/*
+ * VisCharTableDraw: 50% when the view is not enabled; without fillers
+ * the frame and the lines between the rows drawn once, the rectangles
+ * by their left edges
+ */
+@method VisCharTableClass, MSG_VIS_DRAW
+{
+    CharTableInfo ti;
+    Boolean fill;
+    word r;
+    sword top;
+
+    (void) pself;
+    (void) drawFlags;
+    SetupGState(oself, gstate);
+    if (!PenInputCheckIfFullyEnabled(oself)) {
+	GrSetLineMaskSys(gstate, SDM_50);
+	GrSetAreaMaskSys(gstate, SDM_50);
+	GrSetTextMaskSys(gstate, SDM_50);
+    }
+    (void) CountColumns(oself, &fill);
+    GetCharTableInfo(oself, &ti);
+    if (!ti.rows)
+	return;
+    if (!fill) {
+	/* (as far from the right edge as the left one is from the left) */
+	sword right = (sword) charTableWidth - 1 - ti.left, y = ti.top;
+
+	for (r = 1; r < ti.rows; r++) {
+	    y += (sword) charTableRectHeight;
+	    GrDrawHLine(gstate, ti.left, y, right);
+	}
+	GrDrawRect(gstate, ti.left, ti.top, right,
+		   y + (sword) charTableRectHeight);
+    }
+    top = ti.top;
+    for (r = 0; r < ti.rows; r++) {
+	DrawOneRow(gstate, Line(oself, r), ti.left, top, fill);
+	top += (sword) charTableRectHeight;
+    }
+}
+
+/* the specials of the last line from the right edge of the eighth
+ * character: their right edges */
+static word SpecialRights(optr o, GStateHandle gs, const CharTableInfo *ti,
+			  sword *rights)
+{
+    word *special = ObjVarFindData(o, ATTR_CHAR_TABLE_SPECIAL_LAST_LINE);
+    sword x = ti->left + (sword) charTableRectWidth * 8;
+    word n = 0;
+
+    if (!special)
+	return 0;
+    if (*special != 1) {
+	x += VirtualCharRectWidth(gs, @String_TAB);
+	rights[n++] = x;
+	x += VirtualCharRectWidth(gs, @String_SPACE);
+	rights[n++] = x;
+    }
+    x += VirtualCharRectWidth(gs, @String_ENTER);
+    rights[n++] = x;
+    x += VirtualCharRectWidth(gs, @String_BS);
+    rights[n++] = x;
+    return n;
+}
+
+/*
+ * CharTableFindSelectedRowCol: the row and column (from 1) under the
+ * point, FALSE on a border or outside
+ */
+static Boolean FindSelectedRowCol(optr o, GStateHandle gs, sword x,
+				  sword y, word *row, word *col)
+{
+    CharTableInfo ti;
+    sword dy, dx, rights[4];
+    word n, i;
+
+    GetCharTableInfo(o, &ti);
+    dy = y - ti.top;
+    if (dy < 0)
+	return FALSE;
+    *row = (word) dy / charTableRectHeight + 1;
+    if (*row < 1 || *row > ti.rows)
+	return FALSE;
+    if (*row == ti.rows && (n = SpecialRights(o, gs, &ti, rights)) != 0) {
+	sword edge = ti.left + (sword) charTableRectWidth * 8;
+
+	if (x == edge)
+	    return FALSE;
+	if (x > edge) {
+	    for (i = 0; i < n; i++) {
+		if (x < rights[i]) {
+		    *col = FIRST_SPECIAL_CHAR_IN_LAST_ROW + i;
+		    return TRUE;
+		}
+		if (x == rights[i])
+		    return FALSE;
+	    }
+	    return FALSE;
+	}
+    }
+    dx = x - ti.left;
+    if (dx < 0 || !((word) dx % charTableRectWidth))
+	return FALSE;			/* on the border of a rectangle */
+    *col = (word) dx / charTableRectWidth + 1;
+    return *col >= 1 && *col <= ti.cols;
+}
+
+/*
+ * CharTableFindCharValue: the character at the row and column; a
+ * control character of the control set (CS_CONTROL), the others BSW;
+ * 0 beyond the line
+ */
+static word FindCharValue(optr o, word row, word col)
+{
+    optr l = Line(o, row - 1);
+    const byte *s;
+    byte c = 0;
+
+    if (!l)
+	return 0;
+    (void) MemLock(OptrToHandle(l));
+    s = LMemDeref(l);
+    if (col - 1 < LMemGetChunkSize(l))
+	c = s[col - 1];
+    MemUnlock(OptrToHandle(l));
+    return (word) ((c >= C_SPACE ? CS_BSW : CS_CONTROL) << 8) | c;
+}
+
+/* CharTableGetRectBounds: the rectangle of the row and column */
+static void GetRectBounds(optr o, GStateHandle gs, word row, word col,
+			  sword *l, sword *t, sword *r, sword *b)
+{
+    CharTableInfo ti;
+    sword rights[4];
+    word n;
+
+    GetCharTableInfo(o, &ti);
+    if (row == ti.rows && col >= FIRST_SPECIAL_CHAR_IN_LAST_ROW &&
+	(n = SpecialRights(o, gs, &ti, rights)) != 0 &&
+	col - FIRST_SPECIAL_CHAR_IN_LAST_ROW < n) {
+	word i = col - FIRST_SPECIAL_CHAR_IN_LAST_ROW;
+
+	*l = i ? rights[i - 1] : ti.left + (sword) charTableRectWidth * 8;
+	*r = rights[i];
+    } else {
+	*l = ti.left + (sword) ((col - 1) * charTableRectWidth);
+	*r = *l + (sword) charTableRectWidth;
+    }
+    *t = ti.top + (sword) ((row - 1) * charTableRectHeight);
+    *b = *t + (sword) charTableRectHeight;
+}
+
+/* CharTableInvertChar */
+static void InvertChar(optr o, GStateHandle gs, word row, word col)
+{
+    sword l, t, r, b;
+
+    GetRectBounds(o, gs, row, col, &l, &t, &r, &b);
+    GrSaveState(gs);
+    GrSetMixMode(gs, MM_INVERT);
+    GrFillRect(gs, l + 1, t + 1, r, b);
+    GrRestoreState(gs);
+}
+
+/*
+ * CharTableMouseStartSelect: the character under the point clicks, is
+ * shown pressed, goes to the application, is shown up again
+ */
+@method VisCharTableClass, MSG_META_START_SELECT
+{
+    GStateHandle gs = pself->VCGSI_gstate;
+    word row, col, ch;
+
+    (void) inputState;
+    retVal->flags = MRF_PROCESSED;
+    if (!gs || !FindSelectedRowCol(oself, gs, xPosition, yPosition,
+				   &row, &col))
+	return;
+    ch = FindCharValue(oself, row, col);
+    if ((byte) ch == (byte) CHAR_TABLE_SPACE_FILLER_CHAR)
+	return;
+#if KEY_CLICK_SOUNDS
+    (void) UserStandardSound(SST_KEY_CLICK);
+#endif
+    InvertChar(oself, gs, row, col);
+    PenInputSendKbdChar(ch, 0, 0);
+    gs = VCT(oself)->VCGSI_gstate;
+    if (gs)
+	InvertChar(oself, gs, row, col);
+}
+
+/* CharTableGetCustomCharTableData: the lines of a custom table */
+@method VisCharTableClass, MSG_CHAR_TABLE_GET_CUSTOM_CHAR_TABLE_DATA
+{
+    pself->VCTI_line1 = data->CTD_line1;
+    pself->VCTI_line2 = data->CTD_line2;
+    pself->VCTI_line3 = data->CTD_line3;
+    pself->VCTI_line4 = data->CTD_line4;
+    pself->VCTI_line5 = data->CTD_line5;
+}
+
+/* VisCharTableSetToZoomerSize */
+@method VisCharTableClass, MSG_VIS_CHAR_TABLE_SET_TO_ZOOMER_SIZE
+{
+    pself->VI_bounds.R_right = ZOOMER_CHAR_TABLE_WIDTH;
+    pself->VI_bounds.R_bottom = ZOOMER_CHAR_TABLE_HEIGHT + 1;
+    pself->VCTI_fontType = ZOOMER_FONT_TYPE;
+    pself->VCTI_fontSize = ZOOMER_FONT_SIZE;
+}

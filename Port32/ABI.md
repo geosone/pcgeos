@@ -318,6 +318,16 @@ are not in C yet.
   goc gives an error if its class has another number (a `.uih` and a
   `.goh` that differ). An action is two variables (destination, message),
   the variant pointer of a variant class is component 0.
+- **Classes whose C variables are not the components one by one**
+  (`compMaps` in `outgoc.c`): Vis (`left top right bottom` are
+  `VI_bounds`), GenView (`GVI_origin`, `GVI_docBounds`, `GVI_increment`,
+  `GVI_scaleFactor`, `GVI_color` of two or four components each) and
+  VisContent (the `.uih` has the grabs in pieces, C as structures; only
+  the view, window, sizes, attributes and the passive grab lists can be
+  set). For these uic names a C variable by its index in the map and
+  writes the components of a structure as `{ a, b, ... }` with the
+  defaults of those the object does not set; setting a component the
+  map has no variable for is an error.
 - **Values.** Bit fields and enumerated types are written as numbers
   (their names are Esp's). Expressions in strings (`"mask X or Y"`) are
   translated: `mask` dropped, `offset X` the chunk handle, `or`/`and`/
@@ -5624,7 +5634,7 @@ visual classes of `Library/User/Vis`:
   into a view (one under a `GenView`): it takes the height of its text
   from then on (`TDSS_STAY_OUT_OF_VIEW`). `GTA_INIT_SCROLLING`,
   `MSG_OL_PLACE_IN_VIEW` and the page scrolling messages wait for it.
-  A one line text scrolls sideways (section 13z). Also not yet: the pen (larger margins, the floating keyboard), the
+  A one line text scrolls sideways (section 13z). Also not yet: the pen's larger margins (the floating keyboard: section 13ar), the
   item group a text runs (`ATTR_GEN_TEXT_RUNS_ITEM_GROUP`). The font of
   editable text (`editableTextFontID`) is set by the font and size
   messages.
@@ -9032,6 +9042,50 @@ ctest `library.ui.motif`: the field's pixel checks avoid its tool area
 at the top left.
 
 ctest `kernel.stdpath`: `FileStdPathCheckIfSubDir`.
+
+## 13ar. The pen input control (`Gen/genPenInputControl.goc`, `CMain/cmainPenInputControl.goc`)
+
+The floating keyboard: `GenPenInputControlClass` (User) and Motif's
+`OLPenInputControlClass` with its objects `VisKeyboardClass`
+(`cmainKeyboard.goc`), `VisCharTableClass` (`cmainCharTable.goc`) and
+`VisHWRGridClass` (`cmainHWRGrid.goc`), uic -g of
+`cmainPenInputControl.ui` (resources `GenPenInputControlUI`,
+`GenPenInputControlToolboxUI`, `CharTableStrings`). The application makes
+one (`MSG_GEN_APPLICATION_GET_FLOATING_KEYBOARD_OD`) and brings it up and
+down with the focus (section 13x).
+
+- **The text tells.** An editable text object with the focus sends
+  `GWNT_TEXT_OBJECT_HAS_FOCUS` (asm `GWNT_EDITABLE_TEXT_OBJECT_HAS_FOCUS`,
+  `TextFocusFlags`) to `GAGCNLT_NOTIFY_FOCUS_TEXT_OBJECT`
+  (`tslMethodFocus.goc`); the controller becomes interactable and enabled.
+  Registered objects (`UserRegisterForTextContext`) get the text's context
+  (`GWNT_TEXT_CONTEXT`, `MSG_META_GENERATE_CONTEXT_NOTIFICATION`) when the
+  selection or the text changes.
+- **The keys' characters** come from the keyboard driver
+  (`DR_KBD_MAP_KEY`, `KbdMapKey`); a press sends `MSG_META_KBD_CHAR` with
+  the key's scan code in the high byte of the state, as from the
+  keyboard, to the application. Without a keyboard driver the keys have
+  no characters.
+- **Port32:** `VKI_kbdLayout` is the `KeyboardSize` of the layout (the asm
+  had the offset of its table); `VKI_kbdDrawOutlines` is not used.
+  `MSG_GEN_PEN_INPUT_CONTROL_SET_DISPLAY` and
+  `ATTR_GEN_PEN_INPUT_CONTROL_STARTUP_DISPLAY_TYPE` take the
+  `PenInputDisplayType` as a word (the list's apply message passes a
+  word, a C enum is an int). `IDI_gestureCallback` is a C function
+  pointer; the HWR library's `HWRR_DO_GESTURE_RECOGNITION` returns the
+  `GestureType` in the low word, its data in the high word.
+  `MSG_GEN_PEN_INPUT_CONTROL_GET_DISPLAY` answers -1 when no features are
+  left (the asm read the destroyed list then).
+- **Not yet:** the press and release of a key always 1/6 s apart (the asm
+  did not wait when the next press was queued already: `MF_CUSTOM`, not
+  in the C kernel); the grid as an ink object
+  (`MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`); there is no HWR library.
+
+ctest `library.ui.boot.kbd` (steps 444 to 446, with the keyboard
+driver): the keyboard up on a text object, enabled, a press on the space
+bar types a space. The other `library.ui.boot` runs have no keyboard
+driver: their keys are made without scan codes, which the driver needs
+for the shortcuts of a key (`KS_PHYSICAL`).
 
 ## 14. Open
 

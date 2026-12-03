@@ -1,4 +1,5 @@
-# The specific UI, CommonUI/CMain/: variables, the library entry, the document control.
+# The specific UI, CommonUI/CMain/: variables, the library entry, the
+# document control, the pen input control.
 geos_sources(motif_goc
   cmainVariable.goc
   cmainCode.goc
@@ -12,4 +13,8 @@ geos_sources(motif_goc
   cmainDocumentMisc.goc
   cmainDocObscure.goc
   cmainDocLowDisk.goc
-  cmainUtils.goc)
+  cmainUtils.goc
+  cmainPenInputControl.goc
+  cmainKeyboard.goc
+  cmainCharTable.goc
+  cmainHWRGrid.goc)

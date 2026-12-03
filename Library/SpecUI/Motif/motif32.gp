@@ -85,6 +85,19 @@ export SpecGetDisplayScheme
 export SpecDrawTextCursor
 export SpecGetDocControlOptions
 export SpecGetWindowOptions
+# the classes that come before OLBuildPenInputControl in motif.gp (and
+# the one not in Motif), so that it has its SpecificUIRoutine number
+export ToolAreaClass
+export WindowListDialogClass
+export OLFSDynamicListClass
+skip 1
+export OLBuildPenInputControl
+# the classes of the pen input control's objects
+export NotifyEnabledStateGenViewClass
+export VisKeyboardClass
+export VisCharTableClass
+export VisHWRGridClass
+export HWRGridContextTextClass
 
 # the classes
 export OLSystemClass
@@ -96,9 +109,7 @@ export OLWinClass
 export OLMenuedWinClass
 export OLBaseWinClass
 export OLWindowListItemClass
-export WindowListDialogClass
 export WindowListListClass
-export ToolAreaClass
 export OLAppTaskItemClass
 export TaskBarListClass
 export SysTrayInteractionClass
@@ -134,4 +145,3 @@ export OLSpinGadgetClass
 export OLValueClass
 export OLSliderClass
 export OLFileSelectorClass
-export OLFSDynamicListClass

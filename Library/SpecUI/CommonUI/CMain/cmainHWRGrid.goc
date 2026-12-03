@@ -1,0 +1,941 @@
+/*
+ * cmainHWRGrid.goc -- VisHWRGridClass and HWRGridContextTextClass (after
+ * cmainHWRGrid.asm): the handwriting area of the pen input control, a
+ * row of NUM_HWR_BOXES boxes over the characters of the focus text
+ * around its selection; the text above them (the context text) shows
+ * more of it, the boxes' part underlined.  The context comes from the
+ * focus text object (GWNT_TEXT_CONTEXT, UserRegisterForTextContext);
+ * the ink written into the boxes goes to the text as a replacement of
+ * the characters under it (GWNT_TEXT_REPLACE_WITH_HWR), gestures of the
+ * handwriting library delete, type or erase (GWNT_INK_GESTURE,
+ * GWNT_TEXT_REPLACE_GESTURE).  The tools below scroll the boxes through
+ * the text.
+ *
+ * Port32: the HWR library's HWRR_DO_GESTURE_RECOGNITION returns the
+ * GestureType in the low word and its data (the asm's dx) in the high
+ * word of a dword.  Not yet: the grid as an object that takes ink
+ * (MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK: VisObjectHandlesInkReply and
+ * the ink of the flow are not in C yet); there is no HWR library yet.
+ */
+@include "cGeode.goh"
+@include <Internal/specC.goh>
+@include <Objects/gCtrlC.goh>
+@include <Objects/gItemGC.goh>
+@include "cmainPenInputControl.goh"
+@include "cmainManager.goh"
+#include <hwr.h>
+#include <char.h>
+#include <input.h>
+#include <font.h>
+#include <library.h>
+
+@classdecl VisHWRGridClass;
+@classdecl HWRGridContextTextClass;
+
+#define VHG(o)	((VisHWRGridInstance *) ObjDerefVis(o))
+
+/* the bounds of the last gesture; the context of the grid when the ink
+ * started (for the gestures) */
+static Rectangle gestureBounds;
+static HWRContext savedContext;
+
+/* SendToControl: an event to the controller, queued */
+static void SendToControl(optr o, EventHandle action)
+{
+    EventHandle ev = @record GenControlClass::MSG_GEN_CONTROL_OUTPUT_ACTION(
+								action);
+
+    @send, forceQueue o::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+}
+
+/* GetContext: the context of the focus text asked for */
+static void GetContext(optr o, ContextLocation location, dword position)
+{
+    EventHandle ev = @record null::MSG_META_GENERATE_CONTEXT_NOTIFICATION(
+			position, location, MAX_CONTEXT_CHARS, NullOptr);
+
+    SendToControl(o, ev);
+}
+
+/* CheckIfFullyEnabled */
+static Boolean CheckIfFullyEnabled(optr o)
+{
+    return PenInputCheckIfFullyEnabled(o);
+}
+
+/* SetupHWRGridGState: white boxes, black lines, the font; 50% when the
+ * view is not enabled */
+static void SetupHWRGridGState(optr o, GStateHandle gs)
+{
+    SysDrawMask m = CheckIfFullyEnabled(o) ? SDM_100 : SDM_50;
+
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrSetFont(gs, HWR_FONT, MakeWWFixed(HWR_POINT_SIZE));
+    GrSetLineMaskSys(gs, m);
+    GrSetAreaMaskSys(gs, m);
+    GrSetTextMaskSys(gs, m);
+}
+
+/* VisHWRGridOpen: viewing the text, registered for its context, which
+ * is asked for */
+@method VisHWRGridClass, MSG_VIS_OPEN
+{
+    GStateHandle gs;
+
+    @callsuper();
+    VHG(oself)->VHGI_status = HWRS_VIEWING_TEXT;
+    gs = VHG(oself)->VCGSI_gstate;
+    if (gs)
+	SetupHWRGridGState(oself, gs);
+    UserRegisterForTextContext(oself);
+    GetContext(oself, CL_CENTERED_AROUND_SELECTION_START, 0);
+}
+
+/* VisHWRGridClose: no longer registered, the context let go */
+@method VisHWRGridClass, MSG_VIS_CLOSE
+{
+    MemHandle ctx;
+
+    @callsuper();
+    UserUnregisterForTextContext(oself);
+    pself = VHG(oself);
+    pself->VHGI_status = HWRS_NOT_ON_SCREEN;
+    pself->VHGI_object = 0;
+    ctx = pself->VHGI_context;
+    pself->VHGI_context = 0;
+    if (ctx)
+	(void) MemDecRefCount(ctx);
+}
+
+/* ---------------------------------------------------------------------
+ * The boxes
+ * ------------------------------------------------------------------- */
+
+/* MapCharAndDraw: the breaks, tabs, Enter and graphics as a sign */
+static void MapCharAndDraw(GStateHandle gs, sword x, sword y, word c)
+{
+    switch (c) {
+	case C_CTRL_K:			/* C_SECTION_BREAK */
+	case C_CTRL_L:			/* C_PAGE_BREAK */
+	    c = C_SECTION;
+	    break;
+	case C_GRAPHIC:
+	    c = C_CURRENCY;
+	    break;
+	case C_ENTER:
+	    c = C_PARAGRAPH;
+	    break;
+	case C_TAB:
+	    c = C_LOGICAL_NOT;
+	    break;
+    }
+    GrDrawChar(gs, x, y, c);
+}
+
+/*
+ * DrawHWRBox: a white box with a frame and the character of the text
+ * at it, centered; beyond the text (or without a context) grey
+ */
+static void DrawHWRBox(optr o, GStateHandle gs, word i)
+{
+    sword left = (sword) (hwrGridWidth * i + hwrGridHorizontalMargin + 1);
+    sword right = left + (sword) hwrGridWidth - 1;
+    sword top = (sword) hwrGridVerticalMargin;
+    sword bottom = top + (sword) hwrGridHeight;
+    sword gridLeft = left - 1;
+    MemHandle ctx;
+    ContextData *cd = NULL;
+    dword pos;
+
+    GrFillRect(gs, left, top, right, bottom);
+    GrDrawRect(gs, left - 1, top - 1, right, bottom);
+    ctx = VHG(o)->VHGI_context;
+    if (ctx) {
+	cd = MemLock(ctx);
+	pos = VHG(o)->VHGI_position + i;
+	if (pos < cd->CD_numChars) {
+	    const byte *s = (const byte *) (cd + 1);
+	    word c = s[pos - cd->CD_range.VTR_start];
+	    sword h = (sword) GrFontMetrics(gs, GFMI_HEIGHT_ROUNDED);
+	    sword y = (((sword) hwrGridHeight - h) >> 1) +
+		(sword) hwrGridVerticalMargin;
+	    sword w = (sword) (GrCharWidth(gs, c) >> 16);
+	    sword x = (((sword) hwrGridWidth - w) >> 1) + gridLeft;
+
+	    MapCharAndDraw(gs, x, y, c);
+	    MemUnlock(ctx);
+	    return;
+	}
+    }
+    /* tooBig */
+    GrSaveState(gs);
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrSetAreaMaskSys(gs, SDM_12_5);
+    GrFillRect(gs, gridLeft, top, gridLeft + (sword) hwrGridWidth, bottom);
+    GrRestoreState(gs);
+    if (ctx)
+	MemUnlock(ctx);
+}
+
+/* UpdateHWRDisplay */
+static void UpdateHWRDisplay(optr o, GStateHandle gs)
+{
+    word i;
+
+    for (i = 0; i < NUM_HWR_BOXES; i++)
+	DrawHWRBox(o, gs, i);
+}
+
+/* VisHWRGridDraw */
+@method VisHWRGridClass, MSG_VIS_DRAW
+{
+    (void) pself;
+    (void) drawFlags;
+    SetupHWRGridGState(oself, gstate);
+    UpdateHWRDisplay(oself, gstate);
+}
+
+/* ---------------------------------------------------------------------
+ * The context text
+ * ------------------------------------------------------------------- */
+
+static optr ContextText(optr o)
+{
+    return ConstructOptr(OptrToHandle(o), OptrToChunk(@HWRContextObj));
+}
+
+/* AppendEllipsis */
+static void AppendEllipsis(optr o)
+{
+    static const char ellipsis[] = { (char) C_ELLIPSIS, 0 };
+
+    @call ContextText(o)::MSG_VIS_TEXT_APPEND_PTR(ellipsis, 1);
+}
+
+/*
+ * DetermineRangeOfTextToDisplay: MAX_CHARS_IN_CONTEXT_OBJECT characters
+ * with the boxes' ones in the middle (within the text)
+ */
+static void DetermineRange(optr o, const ContextData *cd, dword *start,
+			   dword *end)
+{
+    dword e = VHG(o)->VHGI_position +
+	(MAX_CHARS_IN_CONTEXT_OBJECT - NUM_HWR_BOXES) / 2 + NUM_HWR_BOXES;
+
+    if (e > cd->CD_numChars)
+	e = cd->CD_numChars;
+    if (e >= MAX_CHARS_IN_CONTEXT_OBJECT) {
+	*start = e - MAX_CHARS_IN_CONTEXT_OBJECT;
+	*end = e;
+	return;
+    }
+    *start = 0;
+    *end = cd->CD_numChars < MAX_CHARS_IN_CONTEXT_OBJECT ?
+	cd->CD_numChars : MAX_CHARS_IN_CONTEXT_OBJECT;
+}
+
+/*
+ * SetContextText: the range of the context, control characters as
+ * spaces, an ellipsis where the text goes on; the start of the range
+ */
+static dword SetContextText(optr o, MemHandle ctx, dword *end)
+{
+    ContextData *cd = MemLock(ctx);
+    dword start, e;
+    optr t = ContextText(o);
+    char buf[MAX_CHARS_IN_CONTEXT_OBJECT];
+    const byte *s;
+    word n, i;
+
+    DetermineRange(o, cd, &start, &e);
+    @call t::MSG_VIS_TEXT_DELETE_ALL();
+    if (start)
+	AppendEllipsis(o);
+    s = (const byte *) (cd + 1) + (start - cd->CD_range.VTR_start);
+    n = (word) (e - start);
+    for (i = 0; i < n; i++)
+	buf[i] = (char) (s[i] < C_SPACE ? C_SPACE : s[i]);
+    if (n)
+	@call t::MSG_VIS_TEXT_APPEND_PTR(buf, n);
+    if (e != cd->CD_numChars)
+	AppendEllipsis(o);
+    MemUnlock(ctx);
+    *end = e;
+    return start;
+}
+
+/* HighlightVisibleChars: the boxes' characters underlined */
+static void HighlightVisibleChars(optr o, dword start, dword end)
+{
+    optr t = ContextText(o);
+    dword s = VHG(o)->VHGI_position - start, e;
+
+    @call t::MSG_VIS_TEXT_SET_TEXT_STYLE(
+		0xffff, 0, 0xff, 0, TEXT_ADDRESS_PAST_END, 0);
+    e = s + NUM_HWR_BOXES;
+    if (e > end - start)
+	e = end - start;
+    if (start) {			/* (after the ellipsis) */
+	s++;
+	e++;
+    }
+    @call t::MSG_VIS_TEXT_SET_TEXT_STYLE(0, 0, 0, TS_UNDERLINE, e, s);
+}
+
+/* UpdateContextArea */
+static void UpdateContextArea(optr o)
+{
+    optr t = ContextText(o);
+    MemHandle ctx = VHG(o)->VHGI_context;
+    dword start, end;
+
+    if (!ctx)
+	return;
+    @call t::MSG_META_SUSPEND();
+    start = SetContextText(o, ctx, &end);
+    HighlightVisibleChars(o, start, end);
+    @call t::MSG_META_UNSUSPEND();
+}
+
+/* the tools of the dup block */
+static optr Tool(optr o, word i)
+{
+    ChunkHandle ch;
+
+    switch (i) {
+	case 0: ch = OptrToChunk(@HWRStartTrigger); break;
+	case 1: ch = OptrToChunk(@HWRFastBackTrigger); break;
+	case 2: ch = OptrToChunk(@HWRBackTrigger); break;
+	case 3: ch = OptrToChunk(@HWRForwardTrigger); break;
+	case 4: ch = OptrToChunk(@HWRFastForwardTrigger); break;
+	default: ch = OptrToChunk(@HWREndTrigger); break;
+    }
+    return ConstructOptr(OptrToHandle(o), ch);
+}
+
+/* EnableDisableScrollTools: back unless at the start, forward unless
+ * at the last character */
+static void EnableDisableScrollTools(optr o)
+{
+    VisHWRGridInstance *g = VHG(o);
+    Boolean back = g->VHGI_position != 0, forward = FALSE;
+    MemHandle ctx = g->VHGI_context;
+    dword pos = g->VHGI_position;
+    word i;
+
+    if (ctx) {
+	ContextData *cd = MemLock(ctx);
+
+	forward = pos + 1 < cd->CD_numChars;
+	MemUnlock(ctx);
+    }
+    for (i = 0; i < 6; i++) {
+	optr t = Tool(o, i);
+
+	if (i < 3 ? back : forward)
+	    @call t::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @call t::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* the boxes and the context text shown again, the tools */
+static void UpdateAll(optr o)
+{
+    GStateHandle gs = VHG(o)->VCGSI_gstate;
+
+    if (gs) {
+	SetupHWRGridGState(o, gs);
+	UpdateHWRDisplay(o, gs);
+    }
+    UpdateContextArea(o);
+    EnableDisableScrollTools(o);
+}
+
+/*
+ * HandleNewContext: the new context (its reference ours); while a
+ * UserDoDialog runs only from the objects of this thread.  Waiting for
+ * the text a change was sent to, the boxes stay where they were (within
+ * the text); else at the selection (a cursor in the middle box).
+ */
+static void HandleNewContext(optr o, MemHandle ctx)
+{
+    ContextData *cd = MemLock(ctx);
+    optr app = GeodeGetAppObject(0);
+    VisHWRGridInstance *g;
+    MemHandle old;
+    Boolean keep = FALSE;
+
+    if (app && @call app::MSG_GEN_APPLICATION_CHECK_IF_RUNNING_USER_DO_DIALOG() &&
+	!ObjTestIfObjBlockRunByCurThread(OptrToHandle(cd->CD_object))) {
+	MemUnlock(ctx);
+	(void) MemDecRefCount(ctx);
+	return;
+    }
+    g = VHG(o);
+    old = g->VHGI_context;
+    g->VHGI_context = ctx;
+    if (old)
+	(void) MemDecRefCount(old);
+    g = VHG(o);
+    if (g->VHGI_status == HWRS_WAITING_FOR_CONTEXT_UPDATE &&
+	g->VHGI_object == cd->CD_object) {
+	keep = TRUE;
+	if (g->VHGI_position >= cd->CD_numChars)
+	    g->VHGI_position = cd->CD_numChars ? cd->CD_numChars - 1 : 0;
+    }
+    if (!keep) {
+	g->VHGI_position = cd->CD_selection.VTR_start;
+	if (cd->CD_selection.VTR_start == cd->CD_selection.VTR_end)
+	    g->VHGI_position = g->VHGI_position >= NUM_HWR_BOXES / 2 ?
+		g->VHGI_position - NUM_HWR_BOXES / 2 : 0;
+    }
+    g->VHGI_object = cd->CD_object;
+    g->VHGI_status = HWRS_VIEWING_TEXT;
+    MemUnlock(ctx);
+    UpdateAll(o);
+}
+
+/* ---------------------------------------------------------------------
+ * Ink and gestures
+ * ------------------------------------------------------------------- */
+
+/* ConvertPositionToCharOffset: the character of the text at an x of
+ * the grid */
+static dword ConvertPositionToCharOffset(optr o, sword x)
+{
+    word box = 0;
+
+    if (x >= 0) {
+	box = (word) x / (byte) hwrGridWidth;
+	if (box > NUM_HWR_BOXES)
+	    box = NUM_HWR_BOXES;
+    }
+    return VHG(o)->VHGI_position + box;
+}
+
+/* CheckIfInserting: the Insert item of the context group on */
+static Boolean CheckIfInserting(optr o)
+{
+    optr list = ConstructOptr(OptrToHandle(o),
+			      OptrToChunk(@HWRInsertList));
+
+    return @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() == 0;
+}
+
+/* FillInHWRContext: the grid's boxes on the screen for the HWR library */
+static void FillInHWRContext(optr o, HWRContext *c)
+{
+    WindowHandle win = @call o::MSG_VIS_QUERY_WINDOW();
+    Rectangle r;
+    sword x, y;
+
+    c->HWRC_grid.HWRGD_mode = HM_GRID;
+    c->HWRC_grid.HWRGD_xOffset = (sword) hwrGridWidth - 1;
+    c->HWRC_grid.HWRGD_yOffset = (sword) hwrGridHeight;
+    @call o::MSG_VIS_GET_BOUNDS(&r);
+    x = r.R_left + (sword) hwrGridHorizontalMargin;
+    y = r.R_top + (sword) hwrGridVerticalMargin;
+    {
+	sdword sx = x, sy = y, ex, ey;
+
+	ex = x + (sword) (hwrGridWidth * NUM_HWR_BOXES) -
+	    (sword) hwrGridWidth - NUM_HWR_BOXES;
+	ey = y + (sword) hwrGridHeight;
+	if (win) {
+	    XYValueAsDWord v = WinTransform(win, (sword) sx, (sword) sy);
+
+	    sx = DWORD_X(v);
+	    sy = DWORD_Y(v);
+	    v = WinTransform(win, (sword) ex, (sword) ey);
+	    ex = DWORD_X(v);
+	    ey = DWORD_Y(v);
+	}
+	c->HWRC_grid.HWRGD_bounds.R_left = (sword) sx;
+	c->HWRC_grid.HWRGD_bounds.R_top = (sword) sy;
+	c->HWRC_grid.HWRGD_bounds.R_right = (sword) ex;
+	c->HWRC_grid.HWRGD_bounds.R_bottom = (sword) ey;
+    }
+}
+
+/* the end of a replacement: the character after the one at x (within
+ * the text, not before start); start itself when inserting */
+static dword ReplaceEnd(optr o, sword x, dword start)
+{
+    dword e;
+    MemHandle ctx = VHG(o)->VHGI_context;
+
+    if (CheckIfInserting(o))
+	return start;
+    e = ConvertPositionToCharOffset(o, x) + 1;
+    if (ctx) {
+	ContextData *cd = MemLock(ctx);
+
+	if (e > cd->CD_numChars)
+	    e = cd->CD_numChars;
+	MemUnlock(ctx);
+    }
+    return e < start ? start : e;
+}
+
+/* the application completely busy (GenCallApplication) */
+static void MarkAppBusy(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+}
+
+/* the action to the controller's output: waiting for the text's new
+ * context, the application busy meanwhile */
+static void SendAction(optr o, EventHandle action)
+{
+    VHG(o)->VHGI_status = HWRS_WAITING_FOR_CONTEXT_UPDATE;
+    MarkAppBusy();
+    SendToControl(o, action);
+    UserSendToApplicationViaProcess(
+		MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY, NULL, 0);
+}
+
+/*
+ * SendInkReplaceNotification: the ink (its reference ours) with a
+ * ReplaceWithHWRData after it to the text: the characters under it
+ * replaced by what is recognized
+ */
+static void SendInkReplaceNotification(optr o, MemHandle ink)
+{
+    InkHeader *ih = MemLock(ink);
+    word off = (word) (sizeof(InkHeader) - sizeof(InkPoint) +
+		       ih->IH_count * sizeof(InkPoint));
+    ReplaceWithHWRData *d;
+    EventHandle ev;
+
+    MemUnlock(ink);
+    if (!MemReAlloc(ink, off + sizeof(ReplaceWithHWRData), HAF_ZERO_INIT)) {
+	(void) MemDecRefCount(ink);
+	return;
+    }
+    ih = MemLock(ink);
+    d = (ReplaceWithHWRData *) ((byte *) ih + off);
+    FillInHWRContext(o, &d->RWHWRD_context);
+    d->RWHWRD_range.VTR_start = ConvertPositionToCharOffset(o,
+		ih->IH_bounds.R_left + HWR_GRID_FUDGE_FACTOR -
+		d->RWHWRD_context.HWRC_grid.HWRGD_bounds.R_left);
+    d->RWHWRD_range.VTR_end = ReplaceEnd(o,
+		ih->IH_bounds.R_right -
+		d->RWHWRD_context.HWRC_grid.HWRGD_bounds.R_left -
+		HWR_GRID_FUDGE_FACTOR, d->RWHWRD_range.VTR_start);
+    MemUnlock(ink);
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_REPLACE_WITH_HWR, ink);
+    SendAction(o, ev);
+}
+
+/* GestureBackspace: the character before the cursor deleted */
+static void GestureBackspace(optr o)
+{
+    EventHandle ev = @record null::MSG_VIS_TEXT_DO_KEY_FUNCTION(
+					VTKF_DELETE_BACKWARD_CHAR, 0);
+
+    SendAction(o, ev);
+}
+
+/*
+ * GestureChar: a character (GT_CHAR, GT_MODE_CHAR, GT_REPLACE_LAST_CHAR)
+ * for the characters under the gesture
+ */
+static void GestureChar(optr o, MemHandle gesture)
+{
+    HWRContext context;
+    GestureHeader *gh;
+    sword left;
+    word type, data;
+    MemHandle mh;
+    ReplaceWithGestureData *r;
+    EventHandle ev;
+
+    FillInHWRContext(o, &context);
+    gh = MemLock(gesture);
+    left = gh->GH_rectangle.R_left;
+    type = gh->GH_gestureType;
+    data = gh->GH_data;
+    MemUnlock(gesture);
+    mh = MemAlloc(sizeof(ReplaceWithGestureData), HF_DYNAMIC | HF_SHARABLE,
+		  HAF_LOCK);
+    if (!mh)
+	return;
+    r = MemDeref(mh);
+    r->RWGD_data = data;
+    r->RWGD_gestureType = type;
+    r->RWGD_range.VTR_start = ConvertPositionToCharOffset(o,
+		left + HWR_GRID_FUDGE_FACTOR -
+		context.HWRC_grid.HWRGD_bounds.R_left);
+    r->RWGD_range.VTR_end = r->RWGD_range.VTR_start;
+    if (!CheckIfInserting(o)) {
+	dword e = r->RWGD_range.VTR_start + 1;
+	MemHandle ctx = VHG(o)->VHGI_context;
+
+	if (ctx) {
+	    ContextData *cd = MemLock(ctx);
+
+	    if (e > cd->CD_numChars)
+		e = cd->CD_numChars;
+	    MemUnlock(ctx);
+	}
+	r = MemDeref(mh);
+	if (e >= r->RWGD_range.VTR_start)
+	    r->RWGD_range.VTR_end = e;
+    }
+    MemUnlock(mh);
+    /* SendReplaceChar */
+    MemInitRefCount(mh, 1);
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_REPLACE_GESTURE, mh);
+    SendAction(o, ev);
+}
+
+/*
+ * GetRangeOfCharactersToDelete: the character under the left edge of
+ * the gesture's bounds, or (a horizontal cross out) those from the left
+ * to the right edge; FALSE if none within the text
+ */
+static Boolean GetRangeToDelete(optr o, word type, const Rectangle *b,
+				VisTextRange *range)
+{
+    sword left = b->R_left - savedContext.HWRC_grid.HWRGD_bounds.R_left;
+    dword s, e;
+    MemHandle ctx;
+    Boolean ok = FALSE;
+
+    if (type != GT_H_CROSSOUT) {
+	s = ConvertPositionToCharOffset(o, left);
+	e = s + 1;
+    } else {
+	e = ConvertPositionToCharOffset(o, b->R_right -
+			savedContext.HWRC_grid.HWRGD_bounds.R_left);
+	s = left < 0 ? VHG(o)->VHGI_position :
+	    ConvertPositionToCharOffset(o, left) + 1;
+    }
+    if (s < e && (ctx = VHG(o)->VHGI_context) != 0) {
+	ContextData *cd = MemLock(ctx);
+
+	if (s < cd->CD_numChars) {
+	    if (e > cd->CD_numChars)
+		e = cd->CD_numChars;
+	    ok = TRUE;
+	}
+	MemUnlock(ctx);
+    }
+    range->VTR_start = s;
+    range->VTR_end = e;
+    return ok;
+}
+
+/* GestureDelete: the characters under the gesture deleted */
+static void GestureDelete(optr o, MemHandle gesture)
+{
+    GestureHeader *gh = MemLock(gesture);
+    Rectangle b = gh->GH_rectangle;
+    word type = gh->GH_gestureType;
+    VisTextRange r;
+
+    MemUnlock(gesture);
+    if (GetRangeToDelete(o, type, &b, &r))
+	SendAction(o, @record null::MSG_META_DELETE_RANGE_OF_CHARS(r));
+}
+
+/* InsertGesture: a gesture of the flow (GWNT_INK_GESTURE) carried out */
+static void InsertGesture(optr o, MemHandle gesture)
+{
+    GestureHeader *gh = MemLock(gesture);
+    word type;
+
+    if (!gh)
+	return;
+    type = gh->GH_gestureType;
+    MemUnlock(gesture);
+    switch (type) {
+	case GT_DELETE_SELECTION:	/* (the asm's GT_DELETE_CHARS) */
+	    GestureDelete(o, gesture);
+	    break;
+	case GT_BACKSPACE:
+	    GestureBackspace(o);
+	    break;
+	case GT_CHAR: case GT_MODE_CHAR: case GT_REPLACE_LAST_CHAR:
+	    GestureChar(o, gesture);
+	    break;
+	default:
+	    break;
+    }
+}
+
+/*
+ * VisHWRGridNotifyWithDataBlock: a new context (on the screen and
+ * enabled), the ink (with a context), a gesture
+ */
+@method VisHWRGridClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (manufID == MANUFACTURER_ID_GEOWORKS) {
+	if (notificationType == GWNT_TEXT_CONTEXT) {
+	    if (pself->VHGI_status != HWRS_NOT_ON_SCREEN && data &&
+		CheckIfFullyEnabled(oself)) {
+		(void) MemIncRefCount(data);
+		HandleNewContext(oself, data);
+	    }
+	} else if (notificationType == GWNT_INK) {
+	    if (pself->VHGI_context && data) {
+		(void) MemIncRefCount(data);
+		SendInkReplaceNotification(oself, data);
+	    }
+	} else if (notificationType == GWNT_INK_GESTURE && data)
+	    InsertGesture(oself, data);
+    }
+    @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ * The gestures of the HWR library (the ink's callback)
+ * ------------------------------------------------------------------- */
+
+typedef Boolean HWRBeginInteractionRoutine(void);
+typedef void HWRVoidRoutine(void);
+typedef void HWRAddPointsRoutine(word numPoints, InkPoint *points);
+typedef dword HWRDoGestureRoutine(void);
+typedef MemHandle HWRHandleRoutine(void);
+
+static void *HWREntry(GeodeHandle lib, word entry)
+{
+    return ProcGetLibraryEntry(lib, entry);
+}
+
+/* GetGestureBounds: a block with the bounds of the gesture */
+static MemHandle GetGestureBounds(void)
+{
+    MemHandle mh = MemAlloc(sizeof(GestureHeader), HF_DYNAMIC | HF_SHARABLE,
+			    HAF_LOCK);
+
+    if (!mh)
+	return 0;
+    memcpy(MemDeref(mh), &gestureBounds, sizeof(Rectangle));
+    MemUnlock(mh);
+    return mh;
+}
+
+/*
+ * SendGesture: the gesture (its bounds copied in, the bounds' block
+ * freed) to the flow (GWNT_INK_GESTURE)
+ */
+static void SendGesture(MemHandle gesture, MemHandle bounds)
+{
+    GestureHeader *gh = MemDeref(gesture);
+    optr flow = UserGetFlowObject();
+
+    if (bounds) {
+	memcpy(&gh->GH_rectangle, MemLock(bounds), sizeof(Rectangle));
+	MemFree(bounds);
+    }
+    MemUnlock(gesture);
+    MemInitRefCount(gesture, 1);
+    if (flow)
+	@send, forceQueue flow::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, GWNT_INK_GESTURE, gesture);
+    else
+	(void) MemDecRefCount(gesture);
+}
+
+/* HandleGestureDelete, HandleGestureChar, HandleGestureModeChar,
+ * HandleGestureReplaceLastChar */
+static void HandleGesture(word type, word data)
+{
+    MemHandle bounds = GetGestureBounds();
+    MemHandle mh = MemAlloc(sizeof(GestureHeader), HF_DYNAMIC | HF_SHARABLE,
+			    HAF_LOCK);
+    GestureHeader *gh;
+
+    if (!mh) {
+	if (bounds)
+	    MemFree(bounds);
+	return;
+    }
+    gh = MemDeref(mh);
+    gh->GH_gestureType = type;
+    gh->GH_data = data;
+    SendGesture(mh, bounds);
+}
+
+/* AbortHWRMacro: the macro being written forgotten */
+static void AbortHWRMacro(void)
+{
+    GeodeHandle lib = UserGetHWRLibraryHandle();
+
+    if (!lib ||
+	((HWRBeginInteractionRoutine *) HWREntry(lib, HWRR_BEGIN_INTERACTION))())
+	return;
+    (void) ((HWRHandleRoutine *) HWREntry(lib, HWRR_RESET_MACRO))();
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_END_INTERACTION))();
+}
+
+/* CheckIfGesture: the points of one stroke a gesture of the library?
+ * Carried out if so */
+static Boolean CheckIfGesture(InkPoint *points, word numPoints)
+{
+    GeodeHandle lib = UserGetHWRLibraryHandle();
+    dword r;
+    word type, data;
+
+    if (!lib ||
+	((HWRBeginInteractionRoutine *) HWREntry(lib, HWRR_BEGIN_INTERACTION))())
+	return FALSE;
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_RESET))();
+    ((HWRAddPointsRoutine *) HWREntry(lib, HWRR_ADD_POINTS))(numPoints,
+								points);
+    r = ((HWRDoGestureRoutine *) HWREntry(lib, HWRR_DO_GESTURE_RECOGNITION))();
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_END_INTERACTION))();
+    type = (word) r;
+    data = (word) (r >> 16);
+    switch (type) {
+	case GT_NO_GESTURE:
+	    return FALSE;
+	case GT_DELETE_SELECTION: case GT_V_CROSSOUT: case GT_H_CROSSOUT:
+	    /* (HandleGestureDelete sends GT_DELETE_CHARS) */
+	    HandleGesture(GT_DELETE_SELECTION, 0);
+	    break;
+	case GT_CHAR: case GT_MODE_CHAR: case GT_REPLACE_LAST_CHAR:
+	    HandleGesture(type, data);
+	    break;
+	case GT_STRING_MACRO:
+	    AbortHWRMacro();
+	    break;
+	default:
+	    break;
+	}
+    return TRUE;
+}
+
+/*
+ * StrokeEnum: the strokes from the start that are gestures (each one's
+ * bounds kept); the number of points they have
+ */
+static word StrokeEnum(InkPoint *points, word numPoints)
+{
+    word done = 0, i = 0;
+
+    while (i < numPoints) {
+	word first = i, n = 0;
+
+	gestureBounds.R_left = gestureBounds.R_right =
+	    points[i].IP_x & ~IXC_TERMINATE_STROKE;
+	gestureBounds.R_top = gestureBounds.R_bottom = points[i].IP_y;
+	for (; i < numPoints; i++) {
+	    sword x = points[i].IP_x & ~IXC_TERMINATE_STROKE;
+	    sword y = points[i].IP_y;
+
+	    n++;
+	    if (x < gestureBounds.R_left) gestureBounds.R_left = x;
+	    if (x > gestureBounds.R_right) gestureBounds.R_right = x;
+	    if (y < gestureBounds.R_top) gestureBounds.R_top = y;
+	    if (y > gestureBounds.R_bottom) gestureBounds.R_bottom = y;
+	    if (points[i].IP_x & IXC_TERMINATE_STROKE) {
+		i++;
+		break;
+	    }
+	}
+	if (!CheckIfGesture(points + first, n))
+	    break;
+	done += n;
+    }
+    return done;
+}
+
+/*
+ * CheckIfGestureCallback: the ink's callback (the first call, or one
+ * stroke): the number of the points that were gestures
+ */
+Boolean _pascal CheckIfGestureCallback(Point *points, word numPoints,
+				       word numStrokes)
+{
+    if (!(numStrokes & GCF_FIRST_CALL) && numStrokes != 1)
+	return 0;
+    return (Boolean) StrokeEnum((InkPoint *) points, numPoints);
+}
+
+/* ---------------------------------------------------------------------
+ * Scrolling
+ * ------------------------------------------------------------------- */
+
+/*
+ * ScrollToPosition: the boxes from the position (within the text); a
+ * range beyond the context asks the text for a new one
+ */
+static void ScrollToPosition(optr o, dword pos)
+{
+    MemHandle ctx = VHG(o)->VHGI_context;
+    ContextData *cd;
+    dword s, e;
+
+    if (!ctx)
+	return;
+    cd = MemLock(ctx);
+    if (pos >= cd->CD_numChars)
+	pos = cd->CD_numChars - 1;
+    VHG(o)->VHGI_position = pos;
+    DetermineRange(o, cd, &s, &e);
+    if (s >= cd->CD_range.VTR_start && e <= cd->CD_range.VTR_end) {
+	MemUnlock(ctx);
+	UpdateAll(o);
+	return;
+    }
+    MemUnlock(ctx);
+    MarkAppBusy();
+    VHG(o)->VHGI_status = HWRS_WAITING_FOR_CONTEXT_UPDATE;
+    GetContext(o, CL_CENTERED_AROUND_POSITION, VHG(o)->VHGI_position);
+    UserSendToApplicationViaProcess(
+		MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY, NULL, 0);
+}
+
+@method VisHWRGridClass, MSG_HWR_GRID_AREA_GOTO_START
+{
+    (void) pself;
+    ScrollToPosition(oself, 0);
+}
+
+@method VisHWRGridClass, MSG_HWR_GRID_AREA_PAGE_BACK
+{
+    dword p = pself->VHGI_position;
+
+    ScrollToPosition(oself, p >= NUM_HWR_BOXES - 1 ?
+		     p - (NUM_HWR_BOXES - 1) : 0);
+}
+
+@method VisHWRGridClass, MSG_HWR_GRID_AREA_STEP_BACK
+{
+    dword p = pself->VHGI_position;
+
+    ScrollToPosition(oself, p ? p - 1 : 0);
+}
+
+@method VisHWRGridClass, MSG_HWR_GRID_AREA_STEP_FORWARD
+{
+    ScrollToPosition(oself, pself->VHGI_position + 1);
+}
+
+@method VisHWRGridClass, MSG_HWR_GRID_AREA_PAGE_FORWARD
+{
+    ScrollToPosition(oself, pself->VHGI_position + NUM_HWR_BOXES - 1);
+}
+
+@method VisHWRGridClass, MSG_HWR_GRID_AREA_GOTO_END
+{
+    (void) pself;
+    ScrollToPosition(oself, TEXT_ADDRESS_PAST_END);
+}
+
+/* VisHWRGridSetToZoomerSize */
+@method VisHWRGridClass, MSG_VIS_HWR_GRID_SET_TO_ZOOMER_SIZE
+{
+    pself->VI_bounds.R_right = ZOOMER_CHAR_TABLE_WIDTH;
+    pself->VI_bounds.R_bottom = ZOOMER_HWR_GRID_HEIGHT +
+	ZOOMER_HWR_GRID_VERTICAL_MARGIN * 2;
+}

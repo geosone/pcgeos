@@ -1,0 +1,679 @@
+/*
+ * cmainKeyboard.goc -- VisKeyboardClass (after cmainKeyboard.asm): the
+ * floating keyboard of the pen input control, a picture of the keys of
+ * the keyboard driver's layout (DR_KBD_MAP_KEY) that types into the
+ * application by a press of the mouse.  Shift, Ctrl, Alt and Caps Lock
+ * are toggles (the others go up again after the next key), a dead
+ * accent waits for the next key.  A new layout of the keyboard driver
+ * (MSG_NOTIFY_KEYBOARD_LAYOUT_CHANGE on GCNSLT_KEYBOARD_OBJECTS) is read
+ * again.  "[ui] keyboardSize" picks the standard or the Zoomer sizes of
+ * the keyboard, the character tables and the handwriting grid
+ * (InitFloatingKbd); "[ui] keyboardShiftRelStr" lets a shift release
+ * the caps lock.
+ *
+ * Port32 (cmainPenInputControl.goh): the layout of the keys is a
+ * KeyboardSize (VKI_kbdLayout), the outlines are those of the size.
+ */
+@include "cGeode.goh"
+@include <Internal/specC.goh>
+@include <gcnlist.goh>
+#define CMAIN_KBD_LAYOUTS
+@include "cmainPenInputControl.goh"
+@include "cmainManager.goh"
+#include <initfile.h>
+#include <geosdriver.h>
+#include <char.h>
+#include <input.h>
+#include <font.h>
+
+@classdecl VisKeyboardClass;
+
+/* the sizes by [ui] keyboardSize */
+KeyboardSize floatingKbdSize;
+word charTableRectWidth;
+word charTableRectHeight;
+word charTableWidth;
+word charTableHeight;
+word hwrGridWidth;
+word hwrGridHeight;
+word hwrGridVerticalMargin;
+word hwrGridHorizontalMargin;
+
+/* InitFloatingKbd: the library attaches */
+void InitFloatingKbd(void)
+{
+    word size = KS_STANDARD;
+
+    if (InitFileReadInteger("ui", "keyboardSize", &size))
+	size = KS_STANDARD;
+    floatingKbdSize = size;
+    if (size != KS_STANDARD) {
+	charTableRectWidth = ZOOMER_CHAR_TABLE_RECT_WIDTH;
+	charTableRectHeight = ZOOMER_CHAR_TABLE_RECT_HEIGHT;
+	charTableWidth = ZOOMER_CHAR_TABLE_WIDTH;
+	charTableHeight = ZOOMER_CHAR_TABLE_HEIGHT;
+	hwrGridWidth = ZOOMER_HWR_GRID_WIDTH;
+	hwrGridHeight = ZOOMER_HWR_GRID_HEIGHT;
+	hwrGridVerticalMargin = ZOOMER_HWR_GRID_VERTICAL_MARGIN;
+	hwrGridHorizontalMargin = ZOOMER_HWR_GRID_HORIZONTAL_MARGIN;
+    } else {
+	charTableRectWidth = KEYBOARD_CHAR_TABLE_RECT_WIDTH;
+	charTableRectHeight = KEYBOARD_CHAR_TABLE_RECT_HEIGHT;
+	charTableWidth = KEYBOARD_CHAR_TABLE_WIDTH;
+	charTableHeight = KEYBOARD_CHAR_TABLE_HEIGHT;
+	hwrGridWidth = KEYBOARD_HWR_GRID_WIDTH;
+	hwrGridHeight = KEYBOARD_HWR_GRID_HEIGHT;
+	hwrGridVerticalMargin = KEYBOARD_HWR_GRID_VERTICAL_MARGIN;
+	hwrGridHorizontalMargin = KEYBOARD_HWR_GRID_HORIZONTAL_MARGIN;
+    }
+}
+
+#define VK(o)	((VisKeyboardInstance *) ObjDerefVis(o))
+
+/* the KeyPic of a key by its index (scan code - 1) */
+static const KeyPic *KeyPicOf(optr o, word i)
+{
+    return (VK(o)->VKI_kbdLayout == KS_ZOOMER ? ZoomerKeyboardLayout :
+	    StdKeyboardLayout) + i;
+}
+
+/* the KeyboardStruct of the keys */
+static KeyboardStruct *Keys(optr o)
+{
+    return LMemDerefHandles(OptrToHandle(o), VK(o)->VKI_kbsHandle);
+}
+
+/* VisKeyboardSetToZoomerSize */
+@method VisKeyboardClass, MSG_VIS_KEYBOARD_SET_TO_ZOOMER_SIZE
+{
+    pself->VI_bounds.R_right = ZOOMER_KBD_WIDTH;
+    pself->VI_bounds.R_bottom = ZOOMER_KBD_HEIGHT + 1;
+    pself->VKI_kbdLayout = KS_ZOOMER;
+    pself->VKI_kbdLayoutLength = KBD_LAYOUT_LENGTH;
+    pself->VKI_keyHeight = ZOOMER_KEY_HEIGHT;
+    pself->VKI_letterFontType = ZOOMER_FONT_TYPE;
+    pself->VKI_letterFontSize = ZOOMER_FONT_SIZE;
+    pself->VKI_wordFontType = ZOOMER_FONT_TYPE;
+    pself->VKI_wordFontSize = ZOOMER_FONT_SIZE;
+}
+
+/* the keys that change the state, the state they change */
+static const byte stateKeys[] = {
+    VC_LSHIFT, VC_RSHIFT, VC_LCTRL, VC_RCTRL, VC_LALT, VC_RALT,
+    VC_CAPSLOCK, VC_ALT_GR
+};
+static const MyKeyState stateBits[] = {
+    MKS_SHIFT, MKS_SHIFT, MKS_CTRL, MKS_CTRL, MKS_ALT, MKS_ALT,
+    MKS_CAPSLOCK, MKS_CTRL | MKS_ALT
+};
+
+/*
+ * KeyboardGetCharacters: what the keyboard driver has on each key, the
+ * state keys and the accentable ones marked; the modifiers none
+ */
+static void KeyboardGetCharacters(optr o)
+{
+    GeodeHandle drv = GeodeGetDefaultDriver(GDDT_KEYBOARD);
+    DriverInfoStruct *dis = drv ? GeodeInfoDriver(drv) : NULL;
+    word n, i, j;
+    KeyboardStruct *k;
+
+    VK(o)->VKI_modState = 0;
+    n = VK(o)->VKI_kbdLayoutLength;
+    k = Keys(o);
+    for (i = 0; i < n; i++, k++) {
+	memset(k, 0, sizeof(*k));
+	if (dis && dis->DIS_strategy) {
+	    DriverRegs r;
+
+	    memset(&r, 0, sizeof(r));
+	    r.DR_ax = i + 1;
+	    r.DR_dsSi = &k->KS_keys;
+	    (void) DriverCall(dis, DR_KBD_MAP_KEY, &r);
+	}
+	if (k->KS_keys.KMS_keyType & KD_STATE_KEY)
+	    for (j = 0; j < sizeof(stateKeys); j++)
+		if (k->KS_keys.KMS_char == stateKeys[j]) {
+		    k->KS_state = stateBits[j];
+		    break;
+		}
+	if (k->KS_keys.KMS_keyType & KD_ACCENTABLE)
+	    k->KS_state |= MKS_ACCENTABLE;
+    }
+}
+
+/*
+ * KeyboardLayoutChange: taken out of the content and put back (opened
+ * again: the characters read again)
+ */
+@method VisKeyboardClass, MSG_NOTIFY_KEYBOARD_LAYOUT_CHANGE
+{
+    optr parent = VisFindParent(oself);
+
+    (void) pself;
+    if (!parent)
+	return;
+    @call oself::MSG_VIS_REMOVE(VUM_MANUAL);
+    @call parent::MSG_VIS_ADD_CHILD(oself, CCO_FIRST);
+    @call oself::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID |
+				      VOF_WINDOW_INVALID | VOF_IMAGE_INVALID,
+				      VUM_NOW);
+}
+
+/*
+ * KeyboardVisOpen: the KeyboardStruct of the keys made the first time
+ * (and whether a shift releases the caps lock), the characters read;
+ * on the list of the keyboard objects
+ */
+@method VisKeyboardClass, MSG_VIS_OPEN
+{
+    @callsuper();
+    if (!VK(oself)->VKI_kbsHandle) {
+	ChunkHandle ch = LMemAlloc(OptrToHandle(oself),
+			    sizeof(KeyboardStruct) *
+			    VK(oself)->VKI_kbdLayoutLength);
+	Boolean b;
+
+	ObjSetFlags(ConstructOptr(OptrToHandle(oself), ch),
+		    OCF_IGNORE_DIRTY, 0);
+	VK(oself)->VKI_kbsHandle = ch;
+	if (!InitFileReadBoolean("ui", "keyboardShiftRelStr", &b) && b)
+	    VK(oself)->VKI_shiftRelease = (byte) -1;
+    }
+    KeyboardGetCharacters(oself);
+    (void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS,
+		      GCNSLT_KEYBOARD_OBJECTS);
+}
+
+@method VisKeyboardClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_KEYBOARD_OBJECTS);
+}
+
+/* KeyboardObjFree: the keys' chunk freed */
+@method VisKeyboardClass, MSG_META_OBJ_FREE
+{
+    if (pself->VKI_kbsHandle)
+	LMemFreeHandles(OptrToHandle(oself), pself->VKI_kbsHandle);
+    @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ * The characters of a key
+ * ------------------------------------------------------------------- */
+
+/* ExtVirtualBits of each combination of Shift, Ctrl and Alt */
+static const byte bitTable[8] = {
+    EV_KEY, EV_SHIFT, EV_CTRL, EV_SHIFT_CTRL, EV_ALT, EV_SHIFT_ALT,
+    EV_CTRL_ALT, EV_SHIFT_CTRL_ALT
+};
+
+/* the characters that can be accented, then for each (the first, the
+ * space, for the accents themselves) the accented ones by accent */
+#define NUM_ACCENTABLES	17
+static const byte kbdAccentables[NUM_ACCENTABLES] = {
+    ' ', 'a', 'A', 'c', 'C', 'e', 'E', 'i', 'I', 'o', 'O', 'u', 'U', 'n',
+    'N', 'y', 'Y'
+};
+static const byte kbdAccentTable[NUM_ACCENTABLES][KBD_NUM_ACCENTS] = {
+    { C_DIERESIS, C_ACUTE, C_TILDE, C_GRAVE, C_CIRCUMFLEX, C_RING,
+      C_CEDILLA, 0 },
+    { C_LA_DIERESIS, C_LA_ACUTE, C_LA_TILDE, C_LA_GRAVE, C_LA_CIRCUMFLEX,
+      C_LA_RING, 0, 0 },
+    { C_UA_DIERESIS, C_UA_ACUTE, C_UA_TILDE, C_UA_GRAVE, C_UA_CIRCUMFLEX,
+      C_UA_RING, 0, 0 },
+    { 0, 0, 0, 0, 0, 0, C_LC_CEDILLA, 0 },
+    { 0, 0, 0, 0, 0, 0, C_UC_CEDILLA, 0 },
+    { C_LE_DIERESIS, C_LE_ACUTE, 0, C_LE_GRAVE, C_LE_CIRCUMFLEX, 0, 0, 0 },
+    { C_UE_DIERESIS, C_UE_ACUTE, 0, C_UE_GRAVE, C_UE_CIRCUMFLEX, 0, 0, 0 },
+    { C_LI_DIERESIS, C_LI_ACUTE, 0, C_LI_GRAVE, C_LI_CIRCUMFLEX, 0, 0, 0 },
+    { C_UI_DIERESIS, C_UI_ACUTE, 0, C_UI_GRAVE, C_UI_CIRCUMFLEX, 0, 0, 0 },
+    { C_LO_DIERESIS, C_LO_ACUTE, C_LO_TILDE, C_LO_GRAVE, C_LO_CIRCUMFLEX,
+      0, 0, 0 },
+    { C_UO_DIERESIS, C_UO_ACUTE, C_UO_TILDE, C_UO_GRAVE, C_UO_CIRCUMFLEX,
+      0, 0, 0 },
+    { C_LU_DIERESIS, C_LU_ACUTE, 0, C_LU_GRAVE, C_LU_CIRCUMFLEX, 0, 0, 0 },
+    { C_UU_DIERESIS, C_UU_ACUTE, 0, C_UU_GRAVE, C_UU_CIRCUMFLEX, 0, 0, 0 },
+    { 0, 0, C_LN_TILDE, 0, 0, 0, 0, 0 },
+    { 0, 0, C_UN_TILDE, 0, 0, 0, 0, 0 },
+    { C_LY_DIERESIS, C_LY_ACUTE, 0, 0, 0, 0, 0, 0 },
+    { C_UY_DIERESIS, C_UY_ACUTE, 0, 0, 0, 0, 0, 0 }
+};
+
+/*
+ * AccentTranslation: with an accent pending (low byte of *accent the
+ * accent, high byte its index) an accentable key gets it (it is gone
+ * after any key but a state key); else an accent becomes pending
+ * (CF_TEMP_ACCENT)
+ */
+static void AccentTranslation(const KeyboardStruct *k, word *ch,
+			      word *flags, word *accent)
+{
+    byte c = (byte) *ch;
+    word i;
+
+    if ((byte) *accent) {
+	if (*flags & CF_STATE_KEY)
+	    return;
+	if ((k->KS_state & MKS_ACCENTABLE) && c != (byte) *accent)
+	    for (i = 0; i < NUM_ACCENTABLES; i++)
+		if (kbdAccentables[i] == c) {
+		    byte a = kbdAccentTable[i][*accent >> 8];
+
+		    if (a)
+			*ch = (*ch & 0xff00) | a;
+		    break;
+		}
+	*accent = 0;
+	return;
+    }
+    for (i = 0; i < KBD_NUM_ACCENTS; i++)
+	if (kbdAccentTable[0][i] == c && c) {
+	    *accent = (word) (c | (i << 8));
+	    *flags |= CF_TEMP_ACCENT;
+	    return;
+	}
+    *accent = 0;
+}
+
+/*
+ * FindCharWithMods: the character of a key with the modifiers (Caps
+ * Lock as Shift on letters without Ctrl or Alt) as the application gets
+ * it, its CharFlags (state key, temporary accent); TRUE if it is a
+ * virtual character (of the control set, or none)
+ */
+static Boolean FindCharWithMods(const KeyboardStruct *k, MyKeyState mods,
+				word *ch, word *flags, word *accent)
+{
+    byte m = mods & (MKS_SHIFT | MKS_CTRL | MKS_ALT);
+    const byte *chars = &k->KS_keys.KMS_char;
+    Boolean virt = FALSE;
+    byte c;
+
+    if (!(m & (MKS_CTRL | MKS_ALT)) && (mods & MKS_CAPSLOCK) &&
+	(k->KS_keys.KMS_keyType & KD_TYPE) == KEY_ALPHA)
+	m ^= MKS_SHIFT;
+    c = chars[m];
+    *flags = 0;
+    if (m && k->KS_keys.KMS_ctrlAlt == VC_SYSTEMRESET) {
+	c = 0;
+	virt = TRUE;
+    } else {
+	if (k->KS_state & MKS_STATE_KEY) {
+	    *flags |= CF_STATE_KEY;
+	    if (!c) {
+		c = k->KS_keys.KMS_char;
+		virt = TRUE;
+	    }
+	}
+	if (!virt && (!c || (k->KS_keys.KMS_virtual & bitTable[m])))
+	    virt = TRUE;
+    }
+    *ch = (word) ((virt ? CS_CONTROL : CS_BSW) << 8) | c;
+    AccentTranslation(k, ch, flags, accent);
+    return virt;
+}
+
+/* ---------------------------------------------------------------------
+ * Drawing
+ * ------------------------------------------------------------------- */
+
+/* the virtual keys with a name (the strings of the toolbox UI) */
+static const byte virtualChars[] = {
+    VC_BACKSPACE, VC_DEL, VC_TAB, VC_ENTER, VC_LSHIFT, VC_RSHIFT,
+    VC_LCTRL, VC_RCTRL, VC_LALT, VC_RALT, VC_ALT_GR, VC_CAPSLOCK
+};
+static optr VirtualString(word i)
+{
+    switch (i) {
+	case 0: return @String_BS;
+	case 1: return @String_DEL;
+	case 2: return @String_TAB;
+	case 3: return @String_ENTER;
+	case 4: return @String_LSHIFT;
+	case 5: return @String_RSHIFT;
+	case 6: return @String_LCTRL;
+	case 7: return @String_RCTRL;
+	case 8: case 9: return @String_ALT;
+	case 10: return @String_ALT_GR;
+	default: return @String_CAPSLOCK;
+    }
+}
+
+/* the characters drawn as a name */
+static const byte specialChars[] = {
+    C_SPACE, C_THINSPACE, C_ENSPACE, C_EMSPACE, C_NONBRKSPACE, C_OPTHYPHEN
+};
+static optr SpecialString(word i)
+{
+    switch (i) {
+	case 0: return @String_SPACE;
+	case 1: return @String_THINSPACE;
+	case 2: return @String_ENSPACE;
+	case 3: return @String_EMSPACE;
+	case 4: return @String_NONBRKSPACE;
+	default: return @String_OPTHYPHEN;
+    }
+}
+
+static sword FontHeight(GStateHandle gs)
+{
+    return (sword) GrFontMetrics(gs, GFMI_HEIGHT_ROUNDED);
+}
+
+/* KeyboardInvertKey */
+static void KeyboardInvertKey(GStateHandle gs, const KeyPic *p)
+{
+    GrSaveState(gs);
+    GrSetMixMode(gs, MM_INVERT);
+    GrFillRect(gs, p->KP_left + 1, p->KP_top + 1, p->KP_right, p->KP_bottom);
+    GrRestoreState(gs);
+}
+
+/*
+ * KeyboardDrawVirtualChar: a key without a character greyed (50%), a
+ * named one with its name in the word font, centered
+ */
+static void KeyboardDrawVirtualChar(optr o, GStateHandle gs,
+				    const KeyPic *p, byte c, sword fontHeight)
+{
+    optr str = 0;
+    word i;
+    sword x = p->KP_left, y = p->KP_top, w = p->KP_right - p->KP_left;
+    sword h;
+    const char *s;
+    word len;
+    VisKeyboardInstance *k;
+    Boolean changed;
+
+    if (c == VC_NULL || c == VC_INVALID_KEY) {
+	DrawMask old;
+
+	(void) GrGetAreaMask(gs, &old);
+	GrSetAreaMaskSys(gs, SDM_50);
+	GrFillRect(gs, p->KP_left, p->KP_top, p->KP_right, p->KP_bottom);
+	GrSetAreaMaskCustom(gs, &old);
+	return;
+    }
+    for (i = 0; i < sizeof(virtualChars); i++)
+	if (virtualChars[i] == c) {
+	    str = VirtualString(i);
+	    break;
+	}
+    if (!str)
+	for (i = 0; i < sizeof(specialChars); i++)
+	    if (specialChars[i] == c) {
+		str = SpecialString(i);
+		break;
+	    }
+    if (!str)
+	return;			/* (the asm stopped: CHAR_NOT_SUPPORTED) */
+    k = VK(o);
+    changed = k->VKI_wordFontType != k->VKI_letterFontType ||
+	      k->VKI_wordFontSize != k->VKI_letterFontSize;
+    if (changed) {
+	GrSetFont(gs, k->VKI_wordFontType, MakeWWFixed(k->VKI_wordFontSize));
+	fontHeight = FontHeight(gs);
+    }
+    h = (sword) VK(o)->VKI_keyHeight - fontHeight;
+    x++;
+    if (h >= 0)
+	y += (h + 1) >> 1;
+    (void) MemLock(OptrToHandle(str));
+    s = LMemDeref(str);
+    len = LMemGetChunkSize(str) - 1;
+    w -= (sword) GrTextWidth(gs, s, len);
+    if (w >= 0)
+	x += w >> 1;
+    GrDrawText(gs, x, y, s, len);
+    MemUnlock(OptrToHandle(str));
+    if (changed) {
+	k = VK(o);
+	GrSetFont(gs, k->VKI_letterFontType,
+		  MakeWWFixed(k->VKI_letterFontSize));
+    }
+}
+
+/*
+ * KeyboardDrawKey: the left edge of the key (all of it white within
+ * when only the keys are drawn), the character centered or the virtual
+ * key's name
+ */
+static void KeyboardDrawKey(optr o, GStateHandle gs, word i,
+			    MyKeyState mods, word accent, Boolean keysOnly,
+			    sword fontHeight)
+{
+    const KeyPic *p = KeyPicOf(o, i);
+    KeyboardStruct *k = Keys(o) + i;
+    word ch, flags;
+    word j;
+
+    if (keysOnly) {
+	DrawMask old;
+
+	(void) GrGetAreaMask(gs, &old);
+	GrSetAreaMaskSys(gs, SDM_100);
+	GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+	GrFillRect(gs, p->KP_left + 1, p->KP_top + 1, p->KP_right,
+		   p->KP_bottom);
+	GrSetAreaMaskCustom(gs, &old);
+	GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    } else
+	GrDrawVLine(gs, p->KP_left, p->KP_top, p->KP_bottom);
+    if (FindCharWithMods(k, mods, &ch, &flags, &accent)) {
+	KeyboardDrawVirtualChar(o, gs, p, (byte) ch, fontHeight);
+	return;
+    }
+    for (j = 0; j < sizeof(specialChars); j++)
+	if (specialChars[j] == (byte) ch) {
+	    KeyboardDrawVirtualChar(o, gs, p, (byte) ch, fontHeight);
+	    return;
+	}
+    {
+	sword cw = (sword) (GrCharWidth(gs, ch & 0xff) >> 16);
+	sword x = p->KP_left +
+	    ((sword) (p->KP_right - p->KP_left - cw + 1) >> 1);
+	sword y = p->KP_top +
+	    ((sword) (p->KP_bottom - p->KP_top - fontHeight + 1) >> 1);
+
+	GrDrawChar(gs, x, y, ch & 0xff);
+    }
+}
+
+/* the outlines of the keyboard of the size: its frame, the lines
+ * between the rows */
+typedef struct {
+    sword KO_left, KO_top, KO_right, KO_bottom;
+    sword KO_row2Top, KO_row3Top, KO_row4Top, KO_row5Top;
+} KeyboardOutline;
+static const KeyboardOutline keyboardOutlines[2] = {
+    { STD_LEFT_MARGIN, STD_ROW_1_T, STD_MAIN_RIGHT, STD_ROW_5_B,
+      STD_ROW_2_T, STD_ROW_3_T, STD_ROW_4_T, STD_ROW_5_T },
+    { ZOOMER_LEFT_MARGIN, ZOOMER_ROW_1_T, ZOOMER_MAIN_RIGHT, ZOOMER_ROW_5_B,
+      ZOOMER_ROW_2_T, ZOOMER_ROW_3_T, ZOOMER_ROW_4_T, ZOOMER_ROW_5_T }
+};
+
+/* KeyboardDrawInitFileKeyOutlines */
+static void KeyboardDrawOutlines(GStateHandle gs)
+{
+    const KeyboardOutline *k =
+	&keyboardOutlines[floatingKbdSize == KS_STANDARD ? 0 : 1];
+
+    GrFillRect(gs, k->KO_left, k->KO_top, k->KO_right, k->KO_bottom);
+    GrDrawRect(gs, k->KO_left, k->KO_top, k->KO_right, k->KO_bottom);
+    GrDrawHLine(gs, k->KO_left, k->KO_row2Top, k->KO_right);
+    GrDrawHLine(gs, k->KO_left, k->KO_row3Top, k->KO_right);
+    GrDrawHLine(gs, k->KO_left, k->KO_row4Top, k->KO_right);
+    GrDrawHLine(gs, k->KO_left, k->KO_row5Top, k->KO_right);
+}
+
+/*
+ * KeyboardRedraw: all of it (50% when the view is not enabled) or only
+ * the keys; the pressed keys inverted
+ */
+static void KeyboardRedraw(optr o, GStateHandle gs, Boolean keysOnly)
+{
+    word i, n;
+    MyKeyState mods;
+    word accent;
+    sword fh;
+
+    GrSaveState(gs);
+    GrSetMixMode(gs, MM_COPY);
+    if (!keysOnly) {
+	SysDrawMask m = PenInputCheckIfFullyEnabled(o) ? SDM_100 : SDM_50;
+
+	GrSetAreaMaskSys(gs, m);
+	GrSetLineMaskSys(gs, m);
+	GrSetTextMaskSys(gs, m);
+	GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+	GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	KeyboardDrawOutlines(gs);
+    }
+    GrSetFont(gs, VK(o)->VKI_letterFontType,
+	      MakeWWFixed(VK(o)->VKI_letterFontSize));
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    accent = VK(o)->VKI_accentInfo;
+    mods = VK(o)->VKI_modState;
+    n = VK(o)->VKI_kbdLayoutLength;
+    fh = FontHeight(gs);
+    for (i = 0; i < n; i++) {
+	const KeyPic *p = KeyPicOf(o, i);
+
+	if (!p->KP_exists)
+	    continue;
+	KeyboardDrawKey(o, gs, i, mods, accent, keysOnly, fh);
+	if (Keys(o)[i].KS_state & MKS_PRESSED)
+	    KeyboardInvertKey(gs, p);
+    }
+    GrRestoreState(gs);
+}
+
+/* KeyboardVisDraw */
+@method VisKeyboardClass, MSG_VIS_DRAW
+{
+    (void) pself;
+    (void) drawFlags;
+    KeyboardRedraw(oself, gstate, FALSE);
+}
+
+/* ---------------------------------------------------------------------
+ * A press
+ * ------------------------------------------------------------------- */
+
+/*
+ * FindScancode: the key under the point (FALSE if none): its index, the
+ * character with the modifiers and its CharFlags (a first press); a
+ * change of the pending accent marked (MKS_ACCENT_CHANGE)
+ */
+static Boolean FindScancode(optr o, sword x, sword y, word *index,
+			    word *ch, word *flags)
+{
+    VisKeyboardInstance *v = VK(o);
+    word n = v->VKI_kbdLayoutLength, i;
+    word accent = v->VKI_accentInfo;
+    MyKeyState mods = v->VKI_modState;
+
+    for (i = 0; i < n; i++) {
+	const KeyPic *p = KeyPicOf(o, i);
+
+	if (p->KP_exists && x >= (sword) p->KP_left &&
+	    x <= (sword) p->KP_right && y >= (sword) p->KP_top &&
+	    y <= (sword) p->KP_bottom)
+	    break;
+    }
+    if (i == n)
+	return FALSE;
+    (void) FindCharWithMods(Keys(o) + i, mods, ch, flags, &accent);
+    *flags |= CF_FIRST_PRESS;
+    *index = i;
+    v = VK(o);
+    if (accent != v->VKI_accentInfo) {
+	v->VKI_accentInfo = accent;
+	v->VKI_modState |= MKS_ACCENT_CHANGE;
+    }
+    return TRUE;
+}
+
+/*
+ * KeyboardPress: a state key pressed toggles its modifiers (a release
+ * does nothing; a shift may release the caps lock); another key is
+ * shown down or up, released it lets the temporary states go; the keys
+ * drawn again for a change of the state
+ */
+static void KeyboardPress(optr o, GStateHandle gs, word index, word flags)
+{
+    KeyboardStruct *table = Keys(o), *k = table + index;
+    VisKeyboardInstance *v = VK(o);
+    MyKeyState mods = v->VKI_modState;
+    word n = v->VKI_kbdLayoutLength, i;
+
+    if ((flags & CF_STATE_KEY) && (k->KS_state & ~MKS_PRESSED)) {
+	MyKeyState bits = k->KS_state & ~MKS_PRESSED;
+
+	if (flags & CF_RELEASE)
+	    return;
+	k->KS_state ^= MKS_PRESSED;
+	mods ^= bits;
+	/* KeyboardCheckForShiftReleaseCapsLock */
+	if (v->VKI_shiftRelease && (bits & MKS_SHIFT) &&
+	    (mods & MKS_CAPSLOCK)) {
+	    mods &= ~(MKS_CAPSLOCK | MKS_SHIFT);
+	    table[CAPS_LOCK_SCANCODE - 1].KS_state &= ~MKS_PRESSED;
+	    k->KS_state &= ~MKS_PRESSED;
+	}
+	v->VKI_modState = mods;
+    } else {
+	/* MarkState */
+	if (flags & CF_RELEASE)
+	    k->KS_state &= ~MKS_PRESSED;
+	else
+	    k->KS_state |= MKS_PRESSED;
+	KeyboardInvertKey(gs, KeyPicOf(o, index));
+	if (!(flags & CF_RELEASE))
+	    return;
+	v = VK(o);
+	if (!(mods & MKS_TEMP_STATE_KEY) &&
+	    !(v->VKI_extraState & VKESB_TEMP_STATE_KEY))
+	    return;
+	v->VKI_modState = mods & ~MKS_TEMP_STATE_KEY;
+	v->VKI_extraState &= ~VKESB_TEMP_STATE_KEY;
+	table = Keys(o);
+	for (i = 0; i < n; i++)
+	    if (table[i].KS_state & MKS_TEMP_STATE_KEY)
+		table[i].KS_state &= ~MKS_PRESSED;
+    }
+    KeyboardRedraw(o, gs, TRUE);
+}
+
+/*
+ * KeyboardMouseStartSelect: a key clicks, is shown down, its character
+ * goes to the application (not for a state key), then it is shown up
+ */
+@method VisKeyboardClass, MSG_META_START_SELECT
+{
+    word index, ch, flags;
+    GStateHandle gs;
+
+    (void) pself;
+    (void) inputState;
+    retVal->flags = MRF_PROCESSED;
+    if (!FindScancode(oself, xPosition, yPosition, &index, &ch, &flags))
+	return;
+#if KEY_CLICK_SOUNDS
+    (void) UserStandardSound(SST_KEY_CLICK);
+#endif
+    gs = VK(oself)->VCGSI_gstate;
+    if (gs)
+	KeyboardPress(oself, gs, index, flags);
+    if (flags & CF_STATE_KEY)
+	return;
+    PenInputSendKbdChar(ch, flags, (word) ((index + 1) << 8));
+    gs = VK(oself)->VCGSI_gstate;
+    if (gs)
+	KeyboardPress(oself, gs, index,
+		      (flags | CF_RELEASE) &
+		      ~(CF_FIRST_PRESS | CF_REPEAT_PRESS));
+}

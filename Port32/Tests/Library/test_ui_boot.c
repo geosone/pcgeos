@@ -37,14 +37,15 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   text_geode[], styles_geode[], sound_geode[], ruler_geode[],
 			   color_geode[], spell_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
-			   cooper_ttf[], bricks_bg[];
+			   cooper_ttf[], bricks_bg[], kbd_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
 			   text_geode_size, styles_geode_size, sound_geode_size,
 			   ruler_geode_size, color_geode_size, spell_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
-			   truetype_geode_size, cooper_ttf_size, bricks_bg_size;
+			   truetype_geode_size, cooper_ttf_size, bricks_bg_size,
+			   kbd_geode_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -157,6 +158,9 @@ typedef struct {
     word		UBS_tabs;
     sword		UBS_tabSel[4];
     sword		UBS_tabUnsel[4];
+    word		UBS_kbd;
+    word		UBS_kbdChar;
+    sword		UBS_kbdBounds[4];
 } UBState;
 
 static int fails;
@@ -440,6 +444,11 @@ int main(int argc, char **argv)
     /* "bg": a background picture on the field ([ui] background: Bricks
      * of the product, tiled), steps 432, 433 */
     int bg = argc > 1 && !strcmp(argv[1], "bg");
+    /* "kbd": the floating keyboard on the keyboard driver (US, its
+     * keys' characters), steps 444 to 446; not in the others: their
+     * keys are made without scan codes, which a driver needs for the
+     * shortcuts of a key (KS_PHYSICAL) */
+    int kbdVar = argc > 1 && !strcmp(argv[1], "kbd");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -466,6 +475,9 @@ int main(int argc, char **argv)
     Put("SYSTEM/stream.geo", stream_geode, stream_geode_size);
     Put("SYSTEM/sound.geo", sound_geode, sound_geode_size);
     Put("SYSTEM/SOUND/tsnddrv.geo", tsnddrv_geode, tsnddrv_geode_size);
+    /* the keyboard driver (US) of the "kbd" variant */
+    Put("SYSTEM/KBD", NULL, 0);
+    Put("SYSTEM/KBD/kbd.geo", kbd_geode, kbd_geode_size);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
@@ -525,6 +537,12 @@ int main(int argc, char **argv)
 	/* (PUBDATA is USERDATA; the file by its GEOS name) */
 	Put("USERDATA/BACKGRND", NULL, 0);
 	Put("USERDATA/BACKGRND/Bricks", bricks_bg, bricks_bg_size);
+    } else if (kbdVar) {
+	static const char kb[] = "[keyboard]\r\ndriver = kbd.geo\r\n";
+	static char kbIni[sizeof(ini) + sizeof(kb)];
+
+	snprintf(kbIni, sizeof(kbIni), "%s%s", ini, kb);
+	Put("geos.ini", kbIni, strlen(kbIni));
     } else if (taskBar) {
 	static const char tb[] = "[motif options]\r\ntaskBarEnabled = true\r\n"
 				 "taskBarPosition = 2\r\n";
@@ -647,6 +665,21 @@ int main(int argc, char **argv)
 	step(433);
 	printf("background %u\n", st->UBS_bg);
 	CHECK(st->UBS_bg == 31);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (kbdVar) {
+	/* the floating keyboard: up on a text object, a press types */
+	step(444);
+	step(445);
+	TimerSleep(30);
+	Shot(445);
+	step(446);
+	printf("floating keyboard: %u, typed 0x%02x (keyboard %d,%d-%d,%d)\n",
+	       st->UBS_kbd, st->UBS_kbdChar, st->UBS_kbdBounds[0],
+	       st->UBS_kbdBounds[1], st->UBS_kbdBounds[2],
+	       st->UBS_kbdBounds[3]);
+	CHECK(st->UBS_kbd == 63 && st->UBS_kbdChar == ' ');
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

@@ -73,7 +73,7 @@ geos_add_test(library.ui.motif test_ui_motif DISPLAY)
 geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
                         color spell
-                        sound stream tsnddrv truetype cooper bricks
+                        sound stream tsnddrv truetype cooper bricks kbd
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)
@@ -86,6 +86,8 @@ geos_add_test(library.ui.boot.taskbar test_ui_boot DISPLAY taskbar)
 # the same with a background picture on the field ([ui] background,
 # tiled)
 geos_add_test(library.ui.boot.bg test_ui_boot DISPLAY bg)
+# the floating keyboard (GenPenInputControl) on the keyboard driver
+geos_add_test(library.ui.boot.kbd test_ui_boot DISPLAY kbd)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell
