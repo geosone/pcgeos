@@ -2416,7 +2416,12 @@ of type `GFT_VM` (section 13c): the VM data follow the 256-byte
   | handle table at `LMBH_offset` | at `LMBH_offset + 4` |
   | chunks in handle order right after the table, size word = data + 2, slots rounded to 4, no free chunk | chunk data aligned to 8, one free chunk at the end |
 
-  The entry gets `VMBF_LMEM`. On reading, the block gets
+  The entry gets `VMBF_LMEM`. A 16-bit kernel sets that flag only when
+  it writes an LMem block back, so older files lack it (the background
+  pictures of the product, for example). On reading, the blocks with
+  the IDs of the huge arrays (`SVMID_HA_DIR_ID`, `SVMID_HA_BLOCK_ID`)
+  and of the DB items (`DB_ITEM_BLOCK_ID`) count as LMem blocks
+  without the flag. On reading, the block gets
   `LMBH_handle`, `LMF_IS_VM` and `HF_LMEM`; `VMAttach` sets
   `LMF_IS_VM`, `VMDetach` clears it. Blocks with `LMF_NO_HANDLES` are
   written as they are. The chunk handles of a file are 4 lower than in
@@ -7096,7 +7101,7 @@ are left out), the constants, the variables and the routines.
   focus broadcast. The other window and gadget classes (and so the windows of
   an application, its standard dialogs, the navigation between its
   windows, the menu bar); the beep of an unwanted key (no sound driver
-  in C); the field's background picture; the
+  in C); the
   options of a field's own category (the specific UI reads `[ui]`);
   the document control's variables.
 - **Test.** ctest `library.ui.motif`: the process geode
@@ -8870,6 +8875,23 @@ the PCX files (`Art/`).
       clear of the bar. Minimized windows have no icon: the list brings
       them back. The field detaches its express menu and tray
       (`OLFieldDetach`).
+    - The background picture (`OpenBGFile`, `OLFieldDrawBG`). A field
+      that loads one (`GFF_LOAD_BITMAP`, as the UI's) opens the VM file
+      of `[ui] background` in `PUBDATA\BACKGRND`. The file needs token
+      `BKGD` and protocol 1. The field draws the file's GString at the
+      upper left, centered or tiled (`[ui] backgroundattr`). A tile
+      that lies wholly in the mask is copied (`GrBitBlt`) to the next
+      tiles instead of being drawn again. A monochrome pattern on a
+      black window is inverted. Other fields are black, as in the asm.
+      `MSG_GEN_FIELD_RESET_BG` loads the picture again.
+      `CInclude/backgrnd.h` is the C side of `Include/backgrnd.def`.
+      The asm's pattern check skips an `OpDrawBitmap` (7 bytes) to reach
+      the bitmap of a `GR_FILL_BITMAP_CP`, whose header is 3 bytes. The
+      port skips the element's own header. OpenBGFile now saves and
+      restores the thread's directory; the asm left the thread in
+      `BACKGRND`.
+      ctest `library.ui.boot.bg` (steps 432, 433) runs with Bricks of
+      the product, tiled.
     - `MSG_TASK_BAR_MENU_COMMAND` takes its message as three words (the
       uic action data), and `Message` is 32-bit.
     - Window hints got the address 8 bytes past their data

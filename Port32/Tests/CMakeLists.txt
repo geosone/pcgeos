@@ -104,6 +104,9 @@ if(GEOS_BUILD_GEODES)
                   berkeley_fnt)
   geos_test_embed(cooper ${PROJECT_SOURCE_DIR}/FontData/Ttf/cooper.ttf
                   cooper_ttf)
+  # a background picture of the product ("Bricks", a tile)
+  geos_test_embed(bricks ${PROJECT_SOURCE_DIR}/Tools/build/product/bbxensem/Userdata/backgrnd/bricks.000
+                  bricks_bg)
 endif()
 
 # (Geode first: the others embed its geodes)

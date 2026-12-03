@@ -1,5 +1,6 @@
 /*
- * cwinFieldOther.goc -- after cwinFieldOther.asm:
+ * cwinFieldOther.goc -- after cwinFieldOther.asm: the background
+ * picture (OpenBGFile, CloseBGFile, OLFieldDrawBG),
  * GetBackgroundColorNoPict, GetBackgroundColorPict,
  * MSG_GEN_FIELD_RESET_BG, MSG_META_KBD_CHAR,
  * MSG_GEN_FIELD_ORDER_GEN_APPLICATION_LIST,
@@ -14,6 +15,8 @@
 @include "cGeode.goh"
 @include <Internal/flowC.goh>
 @include <Internal/specC.goh>
+#include <backgrnd.h>
+#include <gstring.h>
 
 @classdecl OLFieldClass, neverSaved;
 @classdecl ToolAreaClass;
@@ -25,6 +28,8 @@
 @classdecl SysTrayInteractionClass, discardOnSave;
 /* cwinFieldUncommon.goc: the window list */
 @extern method OLFieldClass, MSG_OL_FIELD_SELECT_WINDOW_LIST_ENTRY;
+/* cwinFieldCommon.goc: the background picture drawn */
+@extern method OLFieldClass, MSG_VIS_DRAW;
 @extern method OLFieldClass, MSG_OL_FIELD_WINDOW_LIST_CLOSE_WINDOW;
 @extern method OLFieldClass, MSG_GEN_FIELD_OPEN_WINDOW_LIST;
 @extern method WindowListDialogClass, MSG_OL_WIN_CLOSE;
@@ -138,15 +143,248 @@ word GetBackgroundColorPict(void)
     return ((CMT_CLOSEST | CMM_ON_BLACK) << 8) | c;
 }
 
-/* OLFieldResetBG: the background again (no picture yet), drawn again */
+/* ---------------------------------------------------------------------
+ * The background picture
+ * ------------------------------------------------------------------- */
+
+static const char backgroundKey[] = BACKGROUND_NAME_KEY;
+static const char attrKey[] = BACKGROUND_ATTR_KEY;
+
+/*
+ * CloseBGFile: the picture's GString (its data stays in the file) and
+ * its file closed
+ */
+void CloseBGFile(optr oself)
+{
+    OLFieldInstance *f = OLFieldInstanceOf(oself);
+    VMFileHandle file = f->OLFI_BGFile;
+    MemHandle mh;
+    FieldBGMapBlock *m;
+
+    f->OLFI_BGFile = 0;
+    if (!file)
+	return;
+    m = VMLock(file, VMGetMapBlock(file), &mh);
+    if (m->FBGMB_type == FBGFT_STANDARD_GSTRING) {
+	GStateHandle gs;
+
+	f = OLFieldInstanceOf(oself);
+	gs = (GStateHandle) f->OLFI_BGData;
+	f->OLFI_BGData = 0;
+	GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    }
+    VMUnlock(mh);
+    (void) VMClose(file, FILE_NO_ERRORS);
+}
+
+/*
+ * OpenBGFile: the picture of [ui] background (in PUBDATA\BACKGRND) and
+ * how it is drawn ([ui] backgroundattr: tiled, centered (also without
+ * the key) or at the upper left); FALSE if there is none: no name, no
+ * file, not a background file of this protocol, not a GString
+ */
+Boolean OpenBGFile(optr oself)
+{
+    char attr[2];
+    word size;
+    byte how = FBGDA_CENTER;
+    MemHandle name;
+    VMFileHandle file;
+    GeodeToken token;
+    ProtocolNumber proto;
+    MemHandle mh;
+    FieldBGMapBlock *m;
+    Boolean ok;
+    word data;
+
+    if (!InitFileReadStringBuffer(fieldBackgroundCategory, attrKey, attr,
+				  (IFCC_DOWNCASE << 14) | sizeof(attr), &size))
+	how = attr[0] == 't' ? FBGDA_TILE
+	    : attr[0] == 'c' ? FBGDA_CENTER : FBGDA_UPPER_LEFT;
+    OLFieldInstanceOf(oself)->OLFI_BGFlags =
+	(FieldBGFlags) (how << FBGF_DRAW_ATTR_OFFSET);
+    if (InitFileReadStringBlock(fieldBackgroundCategory, backgroundKey,
+				&name, 0, &size))
+	return FALSE;
+    /* (the asm leaves the thread in the directory) */
+    FilePushDir();
+    file = 0;
+    if (FileSetCurrentPath(SP_PUBLIC_DATA, BACKGROUND_DIR)) {
+	char *n = MemLock(name);
+
+	if (*n)
+	    file = VMOpen(n, VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION |
+			  VMAF_FORCE_DENY_WRITE | VMAF_FORCE_READ_ONLY,
+			  VMO_OPEN, 0);
+    }
+    FilePopDir();
+    MemFree(name);
+    if (!file)
+	return FALSE;
+    /* a background file of the protocol */
+    memset(&token, 0, sizeof(token));
+    memset(&proto, 0, sizeof(proto));
+    (void) FileGetHandleExtAttributes(file, FEA_TOKEN, &token,
+				      sizeof(token));
+    ok = !memcmp(token.GT_chars, "BKGD", 4);
+    if (ok) {
+	(void) FileGetHandleExtAttributes(file, FEA_PROTOCOL, &proto,
+					  sizeof(proto));
+	/* (any minor protocol: BG_PROTO_MINOR is 0) */
+	ok = proto.PN_major == BG_PROTO_MAJOR;
+    }
+    if (ok) {
+	m = VMLock(file, VMGetMapBlock(file), &mh);
+	data = m->FBGMB_data;
+	EC_ERROR_IF(m->FBGMB_type != FBGFT_STANDARD_GSTRING, -1);
+	ok = m->FBGMB_type == FBGFT_STANDARD_GSTRING;
+	VMUnlock(mh);
+    }
+    if (!ok) {
+	(void) VMClose(file, FILE_NO_ERRORS);
+	return FALSE;
+    }
+    OLFieldInstanceOf(oself)->OLFI_BGFile = file;
+    OLFieldInstanceOf(oself)->OLFI_BGData =
+	(word) GrLoadGString(file, GST_VMEM, data);
+    return TRUE;
+}
+
+/* CheckPatternCallback's verdict: 0 invertible, 1 not (the asm keeps
+ * it on the stack; the field draws on the UI's thread only) */
+static byte bgNotInvertible;
+
+/*
+ * CheckPatternCallback: only monochrome fill bitmaps make an invertible
+ * pattern (the asm skips an OpDrawBitmap to the bitmap; here the
+ * element's own header, OpFillBitmapAtCP)
+ */
+static Boolean CheckPatternCallback(void *element)
+{
+    const byte *e = element;
+
+    if (e[0] == GR_FILL_BITMAP_CP &&
+	(((const Bitmap *) (e + sizeof(OpFillBitmapAtCP)))->B_type &
+	 BMT_FORMAT) == BMF_MONO)
+	return FALSE;
+    if (bgNotInvertible)
+	return TRUE;
+    bgNotInvertible = 1;
+    return FALSE;
+}
+
+/*
+ * InvertColorIfPatternDrawOnBlackBackground: TRUE if the picture is
+ * not to be inverted: the window is not black, or the picture is not
+ * a monochrome pattern
+ */
+static Boolean BGNotInvertible(optr oself, GStateHandle gstring)
+{
+    dword info = 0;
+    GStateHandle gs;
+
+    (void) WinGetInfo(OLFieldInstanceOf(oself)->VCI_window, WIT_COLOR,
+		      &info);
+    if ((info & 0xff) != C_BLACK)
+	return TRUE;
+    gs = GrCreateState(0);
+    GrSaveState(gs);
+    bgNotInvertible = 0;
+    GrParseGString(gs, gstring, GSC_OUTPUT, CheckPatternCallback);
+    GrRestoreState(gs);
+    GrDestroyState(gs);
+    GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+    return bgNotInvertible != 0;
+}
+
+/*
+ * OLFieldDrawBG: the picture at the upper left, centered (unless larger
+ * than the field) or tiled over the field; a tile drawn wholly inside
+ * the mask is copied to the next tiles instead of drawn again
+ */
+void OLFieldDrawBG(optr oself, GStateHandle gstate)
+{
+    OLFieldInstance *f = OLFieldInstanceOf(oself);
+    Rectangle b;
+    sword scrW, scrH, bgW, bgH, xoff, yoff, x, y, srcX = 0, srcY = 0;
+    FieldBGFlags flags = f->OLFI_BGFlags;
+    VMFileHandle file = f->OLFI_BGFile;
+    GStateHandle gstring = (GStateHandle) f->OLFI_BGData;
+    MemHandle mh;
+    FieldBGMapBlock *m;
+    Boolean notInvert, haveSource = FALSE;
+
+    VisGetBounds(oself, &b);
+    scrW = b.R_right;
+    scrH = b.R_bottom;
+    m = VMLock(file, VMGetMapBlock(file), &mh);
+    bgW = (sword) m->FBGMB_width;
+    bgH = (sword) m->FBGMB_height;
+    xoff = (sword) -(sword) m->FBGMB_xOffset;
+    yoff = (sword) -(sword) m->FBGMB_yOffset;
+    VMUnlock(mh);
+    if (flags == (FBGDA_CENTER << FBGF_DRAW_ATTR_OFFSET)) {
+	if (scrH - bgH >= 0)
+	    yoff += (sword) ((scrH - bgH) >> 1);
+	if (scrW - bgW >= 0)
+	    xoff += (sword) ((scrW - bgW) >> 1);
+    }
+    notInvert = BGNotInvertible(oself, gstring);
+    /* (tiles up to the right and bottom edges) */
+    scrW += bgW;
+    scrH += bgH;
+    y = yoff;
+    for (;;) {
+	x = xoff;
+	for (;;) {
+	    Boolean inMask = GrTestRectInMask(gstate, x - xoff, y - yoff,
+					      x - xoff + bgW,
+					      y - yoff + bgH) == TRRT_IN;
+
+	    if (haveSource && inMask)
+		GrBitBlt(gstate, srcX - xoff, srcY - yoff, x - xoff,
+			 y - yoff, (word) bgW, (word) bgH, BLTM_COPY);
+	    else {
+		word last;
+
+		GrSaveState(gstate);
+		if (!notInvert)
+		    GrSetMixMode(gstate, MM_INVERT);
+		(void) GrDrawGString(gstate, gstring, x, y, 0, &last);
+		GrRestoreState(gstate);
+		GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+		if (inMask) {
+		    haveSource = TRUE;
+		    srcX = x;
+		    srcY = y;
+		}
+	    }
+	    if (flags != (FBGDA_TILE << FBGF_DRAW_ATTR_OFFSET))
+		return;
+	    x += bgW;
+	    if ((word) x >= (word) scrW)
+		break;
+	}
+	y += bgH;
+	if ((word) y >= (word) scrH)
+	    break;
+    }
+}
+
+/* OLFieldResetBG: the picture loaded again, the window's color for it,
+ * the field's windows drawn again */
 @method OLFieldClass, MSG_GEN_FIELD_RESET_BG
 {
     word color;
     Rectangle b;
 
+    if (pself->OLFI_BGFile)
+	CloseBGFile(oself);
+    color = OpenBGFile(oself) ? GetBackgroundColorPict()
+			      : GetBackgroundColorNoPict();
+    pself = OLFieldInstanceOf(oself);
     if (!pself->VCI_window)
 	return;
-    color = FieldWindowColor(oself);
     WinSetInfo(pself->VCI_window, WIT_COLOR,
 	       ((optr) (color >> 8) << 8) | (color & 0xff));
     VisGetBounds(oself, &b);
@@ -335,6 +573,8 @@ static void Clobber(optr oself, ChunkHandle c)
     @call oself::MSG_META_MUP_ALTER_FTVMC_EXCL(oself, MAEF_FULL_SCREEN |
 					       MAEF_NOT_HERE);
     @callsuper();
+    if (OLFieldInstanceOf(oself)->OLFI_BGFile)
+	CloseBGFile(oself);
     sys = UserGetSystemObject();
     if (sys)
 	@call sys::MSG_META_ENSURE_ACTIVE_FT();

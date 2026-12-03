@@ -37,14 +37,14 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   text_geode[], styles_geode[], sound_geode[], ruler_geode[],
 			   color_geode[], spell_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
-			   cooper_ttf[];
+			   cooper_ttf[], bricks_bg[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
 			   text_geode_size, styles_geode_size, sound_geode_size,
 			   ruler_geode_size, color_geode_size, spell_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
-			   truetype_geode_size, cooper_ttf_size;
+			   truetype_geode_size, cooper_ttf_size, bricks_bg_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -146,6 +146,8 @@ typedef struct {
     word		UBS_femc;
     word		UBS_taskbar;
     sword		UBS_tbBounds[4];
+    word		UBS_bg;
+    word		UBS_bgSize[2];
 } UBState;
 
 static int fails;
@@ -426,6 +428,9 @@ int main(int argc, char **argv)
     /* "taskbar": the task bar on ([motif options] taskBarEnabled, at
      * the bottom), steps 427 to 431 */
     int taskBar = argc > 1 && !strcmp(argv[1], "taskbar");
+    /* "bg": a background picture on the field ([ui] background: Bricks
+     * of the product, tiled), steps 432, 433 */
+    int bg = argc > 1 && !strcmp(argv[1], "bg");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -500,6 +505,17 @@ int main(int argc, char **argv)
 	Put("geos.ini", spIni, strlen(spIni));
 	Put("USERDATA/DICTS", NULL, 0);
 	CopyDict(argv[2], spell ? "DE_DE.DCT" : "DE_DE.THS");
+    } else if (bg) {
+	static const char bgk[] = "[ui]\r\nbackground = Bricks\r\n"
+				  "backgroundattr = tile\r\n";
+	static char bgIni[sizeof(ini) + sizeof(bgk)];
+
+	/* (into the first [ui]: a second one is not read) */
+	snprintf(bgIni, sizeof(bgIni), "%s%s", bgk, ini + 6);
+	Put("geos.ini", bgIni, strlen(bgIni));
+	/* (PUBDATA is USERDATA; the file by its GEOS name) */
+	Put("USERDATA/BACKGRND", NULL, 0);
+	Put("USERDATA/BACKGRND/Bricks", bricks_bg, bricks_bg_size);
     } else if (taskBar) {
 	static const char tb[] = "[motif options]\r\ntaskBarEnabled = true\r\n"
 				 "taskBarPosition = 2\r\n";
@@ -585,6 +601,38 @@ int main(int argc, char **argv)
 	CHECK(st->UBS_thes == 8191);
 	printf("checks %u, fails %u (first at line %u)\n", st->UBS_checks,
 	       st->UBS_fails, st->UBS_failLine);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (bg) {
+	int w, h, x, y, same = 1, varied = 0;
+	unsigned long p0;
+
+	step(432);
+	TimerSleep(30);
+	Shot(432);
+	w = st->UBS_bgSize[0];
+	h = st->UBS_bgSize[1];
+	printf("background %u, %dx%d\n", st->UBS_bg, w, h);
+	/* (the field below the primary, 700..767 down: the picture's
+	 * pixels repeat a tile further right, and are not all one
+	 * color) */
+	p0 = ghal_display_read_back(0, 700);
+	for (y = 700; w > 0 && h > 0 && y < 768; y++)
+	    for (x = 0; x < w; x++) {
+		unsigned long p = ghal_display_read_back(x, y);
+
+		if (p != p0)
+		    varied = 1;
+		if (p != ghal_display_read_back(x + w, y) ||
+		    p != ghal_display_read_back(x + 2 * w, y))
+		    same = 0;
+	    }
+	printf("tiles: repeated %d, varied %d\n", same, varied);
+	CHECK(w > 0 && h > 0 && same && varied);
+	step(433);
+	printf("background %u\n", st->UBS_bg);
+	CHECK(st->UBS_bg == 31);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

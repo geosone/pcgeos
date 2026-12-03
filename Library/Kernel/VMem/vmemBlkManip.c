@@ -293,7 +293,13 @@ static void CallReloc(KVMFile *f, VMBlockHandle h, MemHandle mh,
 word VMReadBlock(KVMFile *f, VMBlockHandle h)
 {
     word size = VHGet16(f, h + VMBH_FILE_SIZE);
-    Boolean lmem = (f->VF_hdr[h + VMBH_FLAGS] & VMBF_LMEM) != 0;
+    word uid = VHGet16(f, h + VMBH_UID);
+    /* (files of older 16-bit kernels lack VMBF_LMEM, which is set only
+     * when an LMem block is written back: the kernel's own LMem blocks
+     * are known by their IDs, the huge arrays' and the DB items') */
+    Boolean lmem = (f->VF_hdr[h + VMBH_FLAGS] & VMBF_LMEM) ||
+		   uid == SVMID_HA_DIR_ID || uid == SVMID_HA_BLOCK_ID ||
+		   uid == DB_ITEM_BLOCK_ID;
     MemHandle mh;
     byte *p;
     word e = 0;

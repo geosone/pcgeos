@@ -73,7 +73,7 @@ geos_add_test(library.ui.motif test_ui_motif DISPLAY)
 geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
                         color spell
-                        sound stream tsnddrv truetype cooper
+                        sound stream tsnddrv truetype cooper bricks
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)
@@ -83,6 +83,9 @@ geos_add_test(library.ui.boot.menuhdr test_ui_boot DISPLAY menuhdr)
 # the same with the task bar ([motif options] taskBarEnabled) at the
 # bottom of the screen
 geos_add_test(library.ui.boot.taskbar test_ui_boot DISPLAY taskbar)
+# the same with a background picture on the field ([ui] background,
+# tiled)
+geos_add_test(library.ui.boot.bg test_ui_boot DISPLAY bg)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell
