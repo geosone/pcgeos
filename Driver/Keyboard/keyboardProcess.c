@@ -16,7 +16,7 @@
  * and toggle bytes (KeyboardTrackBios*), the LEDs and the typematic rate
  * of the 8042 (SetIndicatorState, SetTypematicState: the states are kept,
  * the host repeats keys itself).  Not yet: hotkeys (DR_KBD_ADD_HOTKEY,
- * ...), DR_KBD_MAP_KEY.
+ * ...).
  */
 #include "keyboard.h"
 
@@ -482,11 +482,14 @@ static Boolean KbdStrategy(word function, DriverRegs *r)
 	return FALSE;
     case DR_KBD_CHECK_SHORTCUT:
 	return KbdCheckShortcut(r);
+    case DR_KBD_MAP_KEY:
+	KbdMapKey(r->DR_dsSi, (byte) r->DR_ax);
+	return FALSE;
     case DR_KBD_PASS_HOTKEY:
     case DR_KBD_CANCEL_HOTKEY:
 	return FALSE;
     default:
-	/* hotkeys, DR_KBD_MAP_KEY: not yet */
+	/* hotkeys: not yet */
 	return TRUE;
     }
 }

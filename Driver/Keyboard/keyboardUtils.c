@@ -8,6 +8,33 @@
 #include <ghal.h>
 
 /*
+ * KbdMapKey (DR_KBD_MAP_KEY): all the characters of the key of the scan
+ * code (1 based), and which of them are virtual
+ */
+void KbdMapKey(KeyMapStruct *m, byte scan)
+{
+    const KeyDef *kd;
+    byte t;
+
+    memset(m, 0, sizeof(*m));
+    if (!scan || scan > KBD_NUM_KEYDEFS)
+	return;
+    kd = &kbd.KV_keyDefs[scan - 1];
+    m->KMS_char = kd->KD_char;
+    m->KMS_shift = kd->KD_shiftChar;
+    m->KMS_keyType = kd->KD_keyType;
+    if (kd->KD_keyType & KD_EXTENDED) {
+	const ExtendedDef *e = &kbdKeyboardMap.KBM_extDefTab[kd->KD_extEntry];
+
+	m->KMS_virtual |= e->EDD_charSysFlags;
+	memcpy(&m->KMS_ctrl, &e->EDD_ctrlChar, NUM_EXTENDED_CHARS);
+    }
+    t = (byte) (m->KMS_keyType & KD_TYPE);
+    if (t != KEY_ALPHA && t != KEY_NONALPHA)
+	m->KMS_virtual |= EV_KEY | EV_SHIFT;
+}
+
+/*
  * IsCharOnKey (keyboardUtils.asm): can the key of the scan code make
  * the character (a KeyboardShortcut: the set's low nibble above it)?
  * *mods: the modifiers it takes (KMS_* << 4); as in the asm they are

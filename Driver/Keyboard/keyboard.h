@@ -115,6 +115,8 @@ extern const byte bitTable[8];
 
 /* keyboardUtils.c */
 Boolean KbdCheckShortcut(DriverRegs *r);
+/* DR_KBD_MAP_KEY: the characters of the key of the scan code */
+void KbdMapKey(KeyMapStruct *m, byte scan);
 
 /* keyboardProcess.c and keyboardInit.c */
 extern const char category[];
