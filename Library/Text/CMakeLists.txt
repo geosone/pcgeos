@@ -2,7 +2,8 @@
 # the text of small objects (TextStorage/), the single character and
 # paragraph attribute (TextAttr/), the lines (TextLine/), the selection
 # with cursor, keys and mouse (TextSelect/), the clipboard (TextTrans/),
-# undo (TextUndo/), the controllers (UI/), the text ruler (Ruler/) so far.
+# undo (TextUndo/), ink and handwriting (TextPen/), the controllers (UI/),
+# the text ruler (Ruler/) so far.
 # text32.gp has the parameters; the 16-bit build keeps text.gp.
 if(NOT GEOS_BUILD_GEODES)
   return()
@@ -20,6 +21,7 @@ add_subdirectory(TextSelect)
 add_subdirectory(TextTrans)
 add_subdirectory(TextUndo)
 add_subdirectory(TextGraphic)
+add_subdirectory(TextPen)
 add_subdirectory(Ruler)
 add_subdirectory(UI)
 geos_get_sources(_text_goc text_goc)

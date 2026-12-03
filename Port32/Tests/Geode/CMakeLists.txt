@@ -66,3 +66,5 @@ geos_geode(uitoken GP uitoken.gp GOC uitoken.goc)
 geos_geode(uimotif GP uimotif.gp GOC uimotif.goc)
 # the application of "[ui] execOnStartup", with a document window
 geos_geode(uiboot GP uiboot.gp GOC uiboot.goc)
+# the handwriting library of "[ui] hwr" in library.ui.boot.hwr
+geos_geode(thwr thwr.c GP thwr.gp)

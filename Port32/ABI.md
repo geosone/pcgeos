@@ -3239,7 +3239,9 @@ Positions are screen positions (DOS16 converted them for a window
 passed in di).
 
 **The pointer on the screen** (`IM/imPtr.c`, after `imPtr.asm`).
-`ImSetPtrWin(root, x, y)` puts the pointer on a root window:
+`ImSetPtrWin(driver, root, x, y)` puts the pointer on a root window
+(the asm's `ax`, `bx`, `cx`, `dx`). `ImGetPtrWin(&driver)` returns the
+window and the driver's handle:
 - the window's bounds become the pointer's limits;
 - its video driver draws the pointer. `DR_VID_MOVEPTR` moves it and
   returns the save under areas under it (`vidcomUnder.c`);
@@ -3359,8 +3361,8 @@ penBased`, `inkTimeout`, `penWidth` and `autoCursorCentering`
   (`uProcC.goh`) and calls `WinInvalTree`.
 - The window is opened with `WCF_TRANSPARENT | WCF_PLAIN`. The C
   `WinOpen` takes the color flags unshifted.
-- The video driver is the system's default, not one remembered by
-  `ImSetPtrWin`.
+- The window is opened on the pointer's video driver, the one that
+  `ImSetPtrWin` was given.
 
 ## 13k. Graphics (`Library/Kernel/Graphics`, P6)
 
@@ -9128,14 +9130,20 @@ down with the focus (section 13x).
   `ATTR_GEN_PEN_INPUT_CONTROL_STARTUP_DISPLAY_TYPE` take the
   `PenInputDisplayType` as a word (the list's apply message passes a
   word, a C enum is an int). `IDI_gestureCallback` is a C function
-  pointer; the HWR library's `HWRR_DO_GESTURE_RECOGNITION` returns the
-  `GestureType` in the low word, its data in the high word.
+  pointer. A HWR library's entries are C functions of the types in
+  `hwr.h` (`HWR*Routine`, under `GEOS_PORT32`), in the order of
+  `HWRRoutine`: `HWRR_DO_GESTURE_RECOGNITION(dword *data)` returns the
+  `GestureType` and stores its data (a character, or a block's handle,
+  which no longer fits into the asm's `dx`);
+  `HWRR_DO_MULTIPLE_CHAR_RECOGNITION` takes no argument, as in the asm.
   `MSG_GEN_PEN_INPUT_CONTROL_GET_DISPLAY` answers -1 when no features are
   left (the asm read the destroyed list then).
 - **Not yet:** the press and release of a key always 1/6 s apart (the asm
   did not wait when the next press was queued already: `MF_CUSTOM`, not
-  in the C kernel); the grid as an ink object
-  (`MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`); there is no HWR library.
+  in the C kernel). There is no HWR library in the repository (Palm's
+  was not free); the tests have one of their own.
+- **Ink:** the grid and the text above it take ink
+  (`MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK`, `MSG_META_QUERY_IF_PRESS_IS_INK`).
 
 ctest `library.ui.boot.kbd` (steps 444 to 446, with the keyboard
 driver): the keyboard up on a text object, enabled, a press on the space
@@ -9150,6 +9158,48 @@ content. Two strokes are drawn into the view. Each one comes to the
 object as `GWNT_INK` with its points and bounds, through the
 application, the window, the pane and the content. Then the dialog
 closes. The pen mode ends when the UI exits.
+
+ctest `library.ui.boot.hwr` (steps 453 to 455) is the pen run with
+`[ui] hwr = thwr.geo`, a HWR library of the test
+(`Port32/Tests/Geode/thwr.c`). It reads each stroke as a character
+('a', 'b', ...) and a level stroke from right to left as the backspace
+gesture. A stroke on a line of text writes "a", a second one "aa", and
+the backspace gesture deletes one again.
+
+## 13as. Ink in text (`Library/Text/TextPen/penCode.goc`)
+
+After `penCode.asm`:
+- An editable text takes ink unless it has
+  `ATTR_VIS_TEXT_DOES_NOT_ACCEPT_INK`. A selectable one takes it with
+  the standard override (press and hold selects).
+- While the ink is written, each stroke goes to the HWR library as a
+  possible gesture (the ink's callback `CheckIfTextGesture`). A gesture
+  goes to the flow as `GWNT_INK_GESTURE` and comes back to the text.
+  Crossed out text is deleted. A string macro deletes characters, then
+  inserts its characters and key functions. Characters, backspace,
+  delete, cut, copy and paste are done on the text.
+- The rest of the ink (`GWNT_INK`) is recognized as characters and
+  replaces the selection (`MSG_VIS_TEXT_REPLACE_WITH_HWR`). The library
+  is set up with the object's context (`MSG_VIS_TEXT_SET_HWR_CONTEXT`:
+  OLText gives a line of text as a box) and its filter
+  (`MSG_VIS_TEXT_SET_HWR_FILTER`: the filter class, no spaces or tabs,
+  custom ranges, and a character callback).
+- The handwriting grid sends ink and gestures for a range of the text
+  (`GWNT_TEXT_REPLACE_WITH_HWR`, `GWNT_TEXT_REPLACE_GESTURE`). Spaces are
+  appended up to a range that starts past the end.
+- Without a library, a stroke is never a gesture, and ink beeps.
+
+Port32:
+- The text library's gesture block (`penConstant.def`) has its data
+  right after the type. The grid's `GestureHeader` has a rectangle in
+  between. The C keeps both layouts.
+- The character filter's callback data is the address of a static optr.
+  A library recognizes for one client at a time
+  (`HWRR_BEGIN_INTERACTION`).
+- The text is SBCS: a character of the library is its low byte.
+- The asm left a gesture block locked after some gestures, and kept a
+  GState when the crossout's points did not transform. The C unlocks
+  the block and frees the GState.
 
 ## 14. Open
 

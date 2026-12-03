@@ -391,4 +391,33 @@ typedef	ByteEnum    HWRTemporaryShiftState;
 
 #define CallHWRLibrary_TwoArgs(libHan, callType, arg1, arg2) (ProcCallFixedOrMovable_pascal (arg1, arg2, ProcGetLibraryEntry(libHan, callType)))
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: the entries of a HWR library are C functions, called through
+ * ProcGetLibraryEntry(lib, HWRR_*) cast to these types (the prototypes
+ * above).  HWRR_DO_GESTURE_RECOGNITION returns the GestureType and
+ * puts its data (the asm's dx: a character, or a block's handle for the
+ * crossouts and GT_STRING_MACRO) where data points;
+ * HWRR_DO_MULTIPLE_CHAR_RECOGNITION takes no argument, as the asm.
+ * GET_GESTURE_BOUNDS, RESET_MACRO and GET_CHAR_BOUNDS return a block.
+ */
+typedef Boolean HWRBeginInteractionRoutine(void);
+typedef void HWRVoidRoutine(void);	/* END_INTERACTION, RESET */
+typedef void HWRCharRangeRoutine(wchar firstChar, wchar lastChar);
+typedef void HWRSetCharFilterCallbackRoutine(HWRCharFilter *callback,
+					     void *callbackData);
+typedef void HWRSetStringFilterCallbackRoutine(HWRStringFilter *callback,
+					       void *callbackData);
+typedef void HWRAddPointRoutine(InkXCoord xCoord, sword yCoord,
+				dword timeStamp);
+typedef void HWRAddPointsRoutine(word numPoints, InkPoint *points);
+typedef word HWRDoGestureRecognitionRoutine(dword *data);
+typedef wchar HWRDoSingleCharRecognitionRoutine(void);
+typedef MemHandle HWRDoMultipleCharRecognitionRoutine(void);
+typedef word HWRGetHWRManufIDRoutine(void);	/* ManufacturerID */
+typedef void HWRSetContextRoutine(HWRContext *context);
+typedef void HWRSetLanguageRoutine(word language); /* StandardLanguage */
+typedef MemHandle HWRHandleRoutine(void);
+#endif
+
 #endif

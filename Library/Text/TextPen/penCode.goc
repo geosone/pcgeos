@@ -1,0 +1,752 @@
+/*
+ * penCode.goc -- ink in a text object (after penCode.asm).
+ *
+ * An editable text object takes the presses in it as ink
+ * (MSG_META_QUERY_IF_PRESS_IS_INK, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK)
+ * unless it has ATTR_VIS_TEXT_DOES_NOT_ACCEPT_INK.  While the ink is
+ * written, each stroke is offered to the handwriting library as a
+ * gesture (CheckIfTextGesture): a crossed out piece of text, a string
+ * macro or another gesture goes to the flow (GWNT_INK_GESTURE) and
+ * comes back here (InsertGesture).  The rest of the ink (GWNT_INK) is
+ * recognized as characters (DoHWR) and replaces the selection, under
+ * the text's filter (MSG_VIS_TEXT_SET_HWR_FILTER).  The handwriting
+ * grid of the pen input control sends its ink and gestures for a range
+ * of the text (GWNT_TEXT_REPLACE_WITH_HWR, GWNT_TEXT_REPLACE_GESTURE).
+ *
+ * Without a handwriting library ([ui] hwr) no stroke is a gesture and
+ * ink beeps.
+ *
+ * Port32: the library's entries are called through the types of hwr.h.
+ * The character filter's callback data is the address of the object's
+ * optr, kept here while the library recognizes (one interaction at a
+ * time: HWRR_BEGIN_INTERACTION).  The text is SBCS: a character of the
+ * library is its low byte.
+ */
+@include "textInt.goh"
+@include <Internal/flowC.goh>
+@include <Objects/gPenICC.goh>
+#include <hwr.h>
+#include <input.h>
+#include <localize.h>
+#include <char.h>
+
+@extern chunk InkString;		/* (the undo chain's title) */
+
+/* the gesture block of the text library (penConstant.def): GH_data
+ * right after the type, unlike the handwriting grid's */
+typedef struct {
+    word	GH_gestureType;		/* GestureType */
+    word	GH_data;		/* (a label: what the type needs) */
+} TextGestureHeader;
+
+#define GESTURE_DATA_OFFSET	(sizeof(word))
+
+static Boolean _pascal CheckIfTextGesture(Point *points, word numPoints,
+					  word numStrokes);
+
+/* the object whose filter the library's character callback asks */
+static optr filterObject;
+
+static void *HWREntry(GeodeHandle lib, word entry)
+{
+    return ProcGetLibraryEntry(lib, entry);
+}
+
+static void DisableRange(GeodeHandle lib, wchar first, wchar last)
+{
+    ((HWRCharRangeRoutine *) HWREntry(lib, HWRR_DISABLE_CHAR_RANGE))(first,
+									last);
+}
+
+static void EnableRange(GeodeHandle lib, wchar first, wchar last)
+{
+    ((HWRCharRangeRoutine *) HWREntry(lib, HWRR_ENABLE_CHAR_RANGE))(first,
+								       last);
+}
+
+/* ---------------------------------------------------------------------
+ * The filter
+ * ------------------------------------------------------------------- */
+
+/* FilterChar: the first of the library's choices the text's filter
+ * lets through, 0 if none */
+static wchar _pascal FilterChar(word numChoices, word firstPoint,
+				word lastPoint, wchar *charChoices,
+				void *callbackData)
+{
+    optr o = *(optr *) callbackData;
+    word i;
+
+    (void) firstPoint;
+    (void) lastPoint;
+    EC_ERROR_IF(numChoices > 200, -1);	/* TOO_MANY_CHAR_CHOICES */
+    for (i = 0; i < numChoices; i++)
+	if (!TF_CheckIfCharFiltered(o, charChoices[i]))
+	    return charChoices[i];
+    return 0;
+}
+
+static void DisableNonAlpha(GeodeHandle lib)
+{
+    DisableRange(lib, C_SPACE + 1, 'A' - 1);
+    DisableRange(lib, 'Z' + 1, 'a' - 1);
+    DisableRange(lib, 'z' + 1, 0x7f);
+}
+
+static void DisableNonNumeric(GeodeHandle lib)
+{
+    DisableRange(lib, C_SPACE + 1, '0' - 1);
+    DisableRange(lib, '9' + 1, 0xff);
+}
+
+static void DisableNonSignedNumeric(GeodeHandle lib)
+{
+    DisableNonNumeric(lib);
+    EnableRange(lib, '-', '-');
+    EnableRange(lib, '+', '+');
+}
+
+static void DisableNonSignedDecimal(GeodeHandle lib)
+{
+    LocalNumericFormat f;
+
+    DisableNonSignedNumeric(lib);
+    LocalGetNumericFormat(&f);
+    EnableRange(lib, f.decimalSeparator, f.decimalSeparator);
+}
+
+static void DisableNonFloat(GeodeHandle lib)
+{
+    DisableNonSignedDecimal(lib);
+    EnableRange(lib, 'e', 'e');
+    EnableRange(lib, 'E', 'E');
+}
+
+/* DisableTextRanges: what the filter refuses the library does not
+ * recognize either: spaces, tabs, the filter class, the custom ranges */
+static void DisableTextRanges(optr o, GeodeHandle lib, byte filters)
+{
+    VisTextCustomFilterData *d;
+    word n;
+
+    if (filters & VTF_NO_SPACES)
+	DisableRange(lib, C_SPACE, C_SPACE);
+    if (filters & VTF_NO_TABS)
+	DisableRange(lib, C_TAB, C_TAB);
+    switch (filters & VTF_FILTER_CLASS) {
+	case VTFC_ALPHA:
+	    DisableNonAlpha(lib);
+	    break;
+	case VTFC_NUMERIC:
+	    DisableNonNumeric(lib);
+	    break;
+	case VTFC_SIGNED_NUMERIC:
+	    DisableNonSignedNumeric(lib);
+	    break;
+	case VTFC_SIGNED_DECIMAL:
+	    DisableNonSignedDecimal(lib);
+	    break;
+	case VTFC_FLOAT_DECIMAL:
+	    DisableNonFloat(lib);
+	    break;
+    }
+    {
+	ChunkHandle *ch = ObjVarFindData(o, ATTR_VIS_TEXT_CUSTOM_FILTER);
+
+	if (!ch || !*ch)
+	    return;
+	d = LMemDerefHandles(OptrToHandle(o), *ch);
+	n = LMemGetChunkSizeHandles(OptrToHandle(o), *ch) /
+	    sizeof(VisTextCustomFilterData);
+    }
+    for (; n; n--, d++)
+	DisableRange(lib, d->VTCFD_startOfRange, d->VTCFD_endOfRange);
+}
+
+/* VisTextSetHWRFilter: the text's filter for the library, if it has
+ * one */
+@extern method VisTextClass, MSG_VIS_TEXT_SET_HWR_FILTER
+{
+    GeodeHandle lib;
+    byte filters = pself->VTI_filters;
+
+    if (!filters && !ObjVarFindData(oself, ATTR_VIS_TEXT_CUSTOM_FILTER))
+	return;
+    lib = UserGetHWRLibraryHandle();
+    if (!lib)
+	return;
+    DisableTextRanges(oself, lib, filters);
+    filterObject = oself;
+    ((HWRSetCharFilterCallbackRoutine *)
+     HWREntry(lib, HWRR_SET_CHAR_FILTER_CALLBACK))(FilterChar,
+						    &filterObject);
+}
+
+/* ---------------------------------------------------------------------
+ * Handwriting into the text
+ * ------------------------------------------------------------------- */
+
+/*
+ * DoHWR: the ink recognized: a block of the characters, null
+ * terminated (0 without a library or if it is busy).  The context is
+ * none, passed or the object's (MSG_VIS_TEXT_SET_HWR_CONTEXT), the
+ * filter the object's
+ */
+static MemHandle DoHWR(optr o, HWRContext *context, MemHandle ink,
+		       VisTextHWRFlags flags)
+{
+    GeodeHandle lib = UserGetHWRLibraryHandle();
+    InkHeader *ih;
+    MemHandle r;
+
+    EC_ERROR_IF(flags & ~(VTHWRF_NO_CONTEXT | VTHWRF_USE_PASSED_CONTEXT),
+		-1);			/* BAD_VIS_TEXT_HWR_FLAGS */
+    if (!lib ||
+	((HWRBeginInteractionRoutine *) HWREntry(lib, HWRR_BEGIN_INTERACTION))())
+	return 0;
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_RESET))();
+    if (!(flags & VTHWRF_NO_CONTEXT)) {
+	if (flags & VTHWRF_USE_PASSED_CONTEXT)
+	    ((HWRSetContextRoutine *) HWREntry(lib, HWRR_SET_CONTEXT))(context);
+	else
+	    @call o::MSG_VIS_TEXT_SET_HWR_CONTEXT();
+    }
+    @call o::MSG_VIS_TEXT_SET_HWR_FILTER();
+    ih = MemLock(ink);
+    ((HWRAddPointsRoutine *) HWREntry(lib, HWRR_ADD_POINTS))(ih->IH_count,
+							       &ih->IH_data);
+    MemUnlock(ink);
+    r = ((HWRDoMultipleCharRecognitionRoutine *)
+	 HWREntry(lib, HWRR_DO_MULTIPLE_CHAR_RECOGNITION))();
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_END_INTERACTION))();
+    return r;
+}
+
+/* EnsureRangeValid: the spaces missing up to the range's start (the
+ * grid's range may start beyond the end of the text) */
+static word EnsureRangeValid(optr o, const VisTextRange *range)
+{
+    dword size = TS_GetTextSize(o);
+
+    return range->VTR_start > size ? (word) (range->VTR_start - size) : 0;
+}
+
+/* AppendSpaces: so many spaces appended */
+static void AppendSpaces(optr o, word count)
+{
+    char spaces[50];
+    VisTextReplaceParameters p;
+
+    EC_ERROR_IF(count >= sizeof(spaces), -1); /* APPENDING_TOO_MANY_SPACES */
+    memset(spaces, C_SPACE, count);
+    memset(&p, 0, sizeof(p));
+    p.VTRP_range.VTR_start = TEXT_ADDRESS_PAST_END;
+    p.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
+    p.VTRP_insCount = count;
+    p.VTRP_flags = VTRF_FILTER | VTRF_USER_MODIFICATION |
+		   VTRF_DO_NOT_SEND_CONTEXT_UPDATE;
+    p.VTRP_textReference.TR_type = TRT_POINTER;
+    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = spaces;
+    (void) @call o::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+}
+
+/*
+ * ReplaceWithHWR: the ink recognized in place of the range, after
+ * numSpaces spaces appended; a beep if nothing was recognized.  The
+ * ink's reference goes (MemDecRefCount)
+ */
+static void ReplaceWithHWR(optr o, HWRContext *context, MemHandle ink,
+			   VisTextHWRFlags flags, const VisTextRange *range,
+			   word numSpaces)
+{
+    MemHandle text;
+    VisTextReplaceParameters p;
+
+    if (VT(o)->VTI_state & VTS_EDITABLE) {
+	text = DoHWR(o, context, ink, flags);
+	if (text && !*(char *) MemLock(text)) {
+	    MemFree(text);
+	    text = 0;
+	}
+	if (!text)
+	    UserStandardSound(SST_NOTIFY);
+	else {
+	    TU_StartChainIfUndoable(o, @InkString);
+	    memset(&p, 0, sizeof(p));
+	    p.VTRP_range = *range;
+	    if (numSpaces) {
+		AppendSpaces(o, numSpaces);
+		p.VTRP_range.VTR_start = TEXT_ADDRESS_PAST_END;
+		p.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
+	    }
+	    p.VTRP_insCount = (dword) INSERT_COMPUTE_TEXT_LENGTH << 16;
+	    p.VTRP_flags = VTRF_FILTER | VTRF_USER_MODIFICATION;
+	    p.VTRP_textReference.TR_type = TRT_POINTER;
+	    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer =
+		MemDeref(text);
+	    (void) @call o::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+	    TU_EndChainIfUndoable(o);
+	    MemFree(text);
+	}
+    }
+    (void) MemDecRefCount(ink);
+}
+
+/* VisTextReplaceWithHWR */
+@extern method VisTextClass, MSG_VIS_TEXT_REPLACE_WITH_HWR
+{
+    (void) pself;
+    ReplaceWithHWR(oself, &context, ink, flags, &range, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * Gestures done on the text
+ * ------------------------------------------------------------------- */
+
+/*
+ * InsertChar: one character in place of the selection (or, overstrike,
+ * of the character after the cursor), through the filter if asked
+ */
+static void InsertChar(optr o, const word *c, Boolean filter)
+{
+    VisTextReplaceParameters p;
+    char ch = (char) *c;
+
+    TU_StartChainIfUndoable(o, @InkString);
+    memset(&p, 0, sizeof(p));
+    p.VTRP_insCount = 1;
+    p.VTRP_flags = VTRF_USER_MODIFICATION | (filter ? VTRF_FILTER : 0);
+    p.VTRP_textReference.TR_type = TRT_POINTER;
+    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = &ch;
+    p.VTRP_range.VTR_start = VIS_TEXT_RANGE_SELECTION;
+    if (VT(o)->VTI_state & VTS_OVERSTRIKE_MODE) {
+	dword start, end;
+
+	TSL_SelectGetSelection(o, &start, &end);
+	if (start == end && start != TS_GetTextSize(o)) {
+	    p.VTRP_range.VTR_start = start;
+	    p.VTRP_range.VTR_end = start + 1;
+	}
+    }
+    (void) @call o::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+    TU_EndChainIfUndoable(o);
+}
+
+static void DoVisTextFunction(optr o, VisTextKeyFunction f)
+{
+    @call o::MSG_VIS_TEXT_DO_KEY_FUNCTION(f, 0);
+}
+
+/* GetRegionCoord: a point on the screen in the text's coordinates
+ * (FALSE if it does not fit) */
+static Boolean GetRegionCoord(optr o, GStateHandle gs, sword x, sword y,
+			      sword *rx, sword *ry)
+{
+    XYValueAsDWord v = GrUntransform(gs, x, y);
+    VisTextInstance *t = VT(o);
+
+    if (DWORD_X(v) == (sword) 0x8000)
+	return FALSE;
+    *rx = (sword) (DWORD_X(v) + t->VI_bounds.R_left + t->VTI_lrMargin);
+    *ry = (sword) (DWORD_Y(v) + t->VI_bounds.R_top + t->VTI_tbMargin);
+    return TRUE;
+}
+
+/* PositionAt: the text position nearest a point of the screen */
+static Boolean PositionAt(optr o, GStateHandle gs, sword x, sword y,
+			  dword *pos)
+{
+    PointDWFixed p;
+
+    memset(&p, 0, sizeof(p));
+    if (!GetRegionCoord(o, gs, x, y, &x, &y))
+	return FALSE;
+    p.PDF_x.DWF_int = x;
+    p.PDF_y.DWF_int = y;
+    *pos = @call o::MSG_VIS_TEXT_GET_TEXT_POSITION_FROM_COORD(&p);
+    return TRUE;
+}
+
+/* GestureHCrossout: the text crossed out (between the left and right
+ * ends of the gesture's bounds, at their middle) deleted */
+static void GestureHCrossout(optr o, MemHandle gesture)
+{
+    TextGestureHeader *gh = MemLock(gesture);
+    Rectangle b;
+    sword y;
+    GStateHandle gs;
+    VisTextRange r;
+
+    memcpy(&b, (byte *) gh + GESTURE_DATA_OFFSET, sizeof(b));
+    TextGStateCreate(o);
+    gs = VT(o)->VTI_gstate;
+    y = (sword) ((b.R_top + b.R_bottom) >> 1);
+    if (PositionAt(o, gs, b.R_left, y, &r.VTR_start) &&
+	PositionAt(o, gs, b.R_right, y, &r.VTR_end)) {
+	if ((sdword) r.VTR_end < (sdword) r.VTR_start)
+	    r.VTR_start = r.VTR_end;
+	@call o::MSG_META_DELETE_RANGE_OF_CHARS(r);
+    }
+    TextGStateDestroy(o);
+    MemUnlock(gesture);
+}
+
+/* GestureChar, GestureModeChar, GestureReplaceLastChar */
+static void GestureChar(optr o, MemHandle gesture, Boolean filter,
+			Boolean replaceLast)
+{
+    TextGestureHeader *gh;
+
+    if (replaceLast)
+	DoVisTextFunction(o, VTKF_DELETE_BACKWARD_CHAR);
+    gh = MemLock(gesture);
+    if (!gh)
+	return;
+    if (!replaceLast || gh->GH_data)
+	InsertChar(o, &gh->GH_data, filter);
+    MemUnlock(gesture);
+}
+
+/* GestureStringMacro: so many characters deleted, then the string's
+ * characters inserted and key functions done (after an escape) */
+static void GestureStringMacro(optr o, MemHandle gesture)
+{
+    TextGestureHeader *gh = MemLock(gesture);
+    const word *w;
+    word n;
+
+    if (!gh)
+	return;
+    w = (const word *) ((byte *) gh + GESTURE_DATA_OFFSET);
+    for (n = w[0]; n; n--)		/* HWRSM_deleteCount */
+	DoVisTextFunction(o, VTKF_DELETE_BACKWARD_CHAR);
+    for (w++; *w; w++) {		/* HWRSM_string */
+	if (*w == HWR_STRING_ESCAPE_VALUE) {
+	    w++;
+	    DoVisTextFunction(o, (VisTextKeyFunction) *w);
+	} else
+	    InsertChar(o, w, TRUE);
+    }
+    MemUnlock(gesture);
+}
+
+/* InsertGesture: a gesture of the ink (GWNT_INK_GESTURE) done */
+static void InsertGesture(optr o, MemHandle gesture)
+{
+    TextGestureHeader *gh = MemLock(gesture);
+    word type;
+
+    if (!gh)
+	return;
+    type = gh->GH_gestureType;
+    MemUnlock(gesture);
+    EC_ERROR_IF(type == 0 || type > GT_REPLACE_LAST_CHAR, -1);
+    switch (type) {
+	case GT_DELETE_SELECTION:
+	    @call o::MSG_META_DELETE();
+	    break;
+	case GT_H_CROSSOUT:
+	case GT_V_CROSSOUT:
+	    GestureHCrossout(o, gesture);
+	    break;
+	case GT_BACKSPACE:
+	    DoVisTextFunction(o, VTKF_DELETE_BACKWARD_CHAR);
+	    break;
+	case GT_CHAR:
+	    GestureChar(o, gesture, TRUE, FALSE);
+	    break;
+	case GT_STRING_MACRO:
+	    GestureStringMacro(o, gesture);
+	    break;
+	case GT_COPY:
+	    @call o::MSG_META_CLIPBOARD_COPY();
+	    break;
+	case GT_PASTE:
+	    @call o::MSG_META_CLIPBOARD_PASTE();
+	    break;
+	case GT_CUT:
+	    @call o::MSG_META_CLIPBOARD_CUT();
+	    break;
+	case GT_MODE_CHAR:
+	    GestureChar(o, gesture, FALSE, FALSE);
+	    break;
+	case GT_REPLACE_LAST_CHAR:
+	    GestureChar(o, gesture, TRUE, TRUE);
+	    break;
+    }
+}
+
+/* GestureReplaceChar, GestureReplaceReplaceLastChar: a gesture of the
+ * grid for a range of the text (GWNT_TEXT_REPLACE_GESTURE) */
+static void DoGestureReplace(optr o, MemHandle data)
+{
+    ReplaceWithGestureData *d = MemLock(data);
+    VisTextReplaceParameters p;
+    word spaces;
+    char ch;
+
+    if (!d)
+	return;
+    EC_ERROR_IF(d->RWGD_gestureType > GT_REPLACE_LAST_CHAR, -1);
+    switch (d->RWGD_gestureType) {
+	case GT_CHAR:
+	case GT_MODE_CHAR:
+	    TU_StartChainIfUndoable(o, @InkString);
+	    memset(&p, 0, sizeof(p));
+	    p.VTRP_flags = VTRF_USER_MODIFICATION;
+	    if (d->RWGD_gestureType != GT_MODE_CHAR)
+		p.VTRP_flags |= VTRF_FILTER;
+	    p.VTRP_range = d->RWGD_range;
+	    spaces = EnsureRangeValid(o, &p.VTRP_range);
+	    if (spaces) {
+		AppendSpaces(o, spaces);
+		p.VTRP_range.VTR_start = TEXT_ADDRESS_PAST_END;
+		p.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
+	    }
+	    ch = (char) d->RWGD_data;
+	    p.VTRP_insCount = 1;
+	    p.VTRP_textReference.TR_type = TRT_POINTER;
+	    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = &ch;
+	    (void) @call o::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+	    /* the cursor after the character (the range as the replace
+	     * left it) */
+	    if (p.VTRP_range.VTR_start == p.VTRP_range.VTR_end)
+		p.VTRP_range.VTR_end++;
+	    @call o::MSG_VIS_TEXT_SELECT_RANGE(p.VTRP_range.VTR_end,
+					       p.VTRP_range.VTR_end);
+	    TU_EndChainIfUndoable(o);
+	    break;
+	case GT_REPLACE_LAST_CHAR:
+	    DoVisTextFunction(o, VTKF_DELETE_BACKWARD_CHAR);
+	    if (d->RWGD_data)
+		InsertChar(o, &d->RWGD_data, TRUE);
+	    break;
+    }
+    MemUnlock(data);
+}
+
+/*
+ * VisTextNotifyWithDataBlock: ink and gestures on the text, the grid's
+ * ink and gestures for a range of it; then the superclass
+ */
+@extern method VisTextClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (manufID == MANUFACTURER_ID_GEOWORKS) {
+	switch (notificationType) {
+	    case GWNT_TEXT_REPLACE_GESTURE:
+		DoGestureReplace(oself, data);
+		break;
+	    case GWNT_TEXT_REPLACE_WITH_HWR: {
+		ReplaceWithHWRData d;
+		InkHeader *ih;
+		VisTextRange r;
+
+		(void) MemIncRefCount(data);
+		ih = MemLock(data);
+		memcpy(&d, (byte *) &ih->IH_data +
+			   ih->IH_count * sizeof(InkPoint), sizeof(d));
+		MemUnlock(data);
+		r = d.RWHWRD_range;
+		ReplaceWithHWR(oself, &d.RWHWRD_context, data,
+			       VTHWRF_USE_PASSED_CONTEXT, &r,
+			       EnsureRangeValid(oself, &r));
+		break;
+	    }
+	    case GWNT_INK:
+	    case GWNT_INK_GESTURE: {
+		optr app;
+
+		EC_ERROR_IF(!(pself->VTI_state & VTS_EDITABLE), -1);
+		TextMakeFocusAndTarget(oself);
+		if (notificationType == GWNT_INK_GESTURE) {
+		    InsertGesture(oself, data);
+		    break;
+		}
+		app = GeodeGetAppObject(0);
+		if (app)
+		    @call app::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+		(void) MemIncRefCount(data);
+		{
+		    HWRContext c;
+		    VisTextRange r;
+
+		    memset(&c, 0, sizeof(c));
+		    r.VTR_start = VIS_TEXT_RANGE_SELECTION;
+		    r.VTR_end = 0;
+		    ReplaceWithHWR(oself, &c, data, 0, &r, 0);
+		}
+		if (app)
+		    @call app::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+		break;
+	    }
+	}
+    }
+    @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ * Ink or not
+ * ------------------------------------------------------------------- */
+
+/* VisTextQueryIfPressIsInk: an editable object takes ink (with the
+ * standard override if it is selectable) */
+@extern method VisTextClass, MSG_META_QUERY_IF_PRESS_IS_INK
+{
+    InkReturnParams r;
+
+    (void) xPosition;
+    (void) yPosition;
+    memset(&r, 0, sizeof(r));
+    r.inkType = IRV_NO_INK;
+    if ((pself->VTI_state & VTS_EDITABLE) &&
+	!ObjVarFindData(oself, ATTR_VIS_TEXT_DOES_NOT_ACCEPT_INK)) {
+	r.destInfo = UserCreateInkDestinationInfo(oself, 0, 0,
+						  CheckIfTextGesture);
+	if (r.destInfo)
+	    r.inkType = (VT(oself)->VTI_state & VTS_SELECTABLE)
+			? IRV_INK_WITH_STANDARD_OVERRIDE : IRV_DESIRES_INK;
+    }
+    if (retVal)
+	*retVal = r;
+}
+
+/* VisTextHandlesInkReply: an editable object that takes ink */
+@extern method VisTextClass, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK
+{
+    if ((pself->VTI_state & VTS_EDITABLE) &&
+	!ObjVarFindData(oself, ATTR_VIS_TEXT_DOES_NOT_ACCEPT_INK))
+	VisObjectHandlesInkReply(oself, data);
+}
+
+/* ---------------------------------------------------------------------
+ * The gestures while the ink is written (the ink's callback)
+ * ------------------------------------------------------------------- */
+
+/* SendGestureWithDataToFlow: the gesture's block to the flow, which
+ * sends it on to the text (GWNT_INK_GESTURE) */
+static void SendGestureWithDataToFlow(MemHandle mh)
+{
+    optr flow = UserGetFlowObject();
+
+    MemInitRefCount(mh, 1);
+    if (flow)
+	@send, forceQueue flow::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, GWNT_INK_GESTURE, mh);
+    else
+	(void) MemDecRefCount(mh);
+}
+
+/* NewGesture: a gesture block with size bytes of data, locked */
+static MemHandle NewGesture(word type, word size, TextGestureHeader **gh)
+{
+    MemHandle mh = MemAlloc(GESTURE_DATA_OFFSET + size,
+			    HF_DYNAMIC | HF_SHARABLE, HAF_LOCK);
+
+    if (mh) {
+	*gh = MemDeref(mh);
+	(*gh)->GH_gestureType = type;
+    }
+    return mh;
+}
+
+/* SendGestureToFlow: a gesture with a word of data */
+static void SendGestureToFlow(word type, word data)
+{
+    TextGestureHeader *gh;
+    MemHandle mh = NewGesture(type, sizeof(word), &gh);
+
+    if (!mh)
+	return;
+    gh->GH_data = data;
+    MemUnlock(mh);
+    SendGestureWithDataToFlow(mh);
+}
+
+/* HandleGestureHCrossout, HandleGestureStringMacro: the library's block
+ * (the bounds, the macro) copied into the gesture and freed */
+static void SendGestureWithBlock(word type, MemHandle src, word size)
+{
+    TextGestureHeader *gh;
+    MemHandle mh = NewGesture(type, size, &gh);
+    void *s;
+
+    if (!mh)
+	return;
+    s = MemLock(src);
+    if (!s) {
+	MemFree(mh);
+	return;
+    }
+    memcpy((byte *) gh + GESTURE_DATA_OFFSET, s, size);
+    MemFree(src);
+    MemUnlock(mh);
+    SendGestureWithDataToFlow(mh);
+}
+
+/* CheckIfGesture: the points of one stroke a gesture of the library?
+ * Sent to the flow if so */
+static Boolean CheckIfGesture(InkPoint *points, word numPoints)
+{
+    GeodeHandle lib = UserGetHWRLibraryHandle();
+    dword data = 0;
+    word type;
+
+    if (!lib ||
+	((HWRBeginInteractionRoutine *) HWREntry(lib, HWRR_BEGIN_INTERACTION))())
+	return FALSE;
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_RESET))();
+    ((HWRAddPointsRoutine *) HWREntry(lib, HWRR_ADD_POINTS))(numPoints,
+								points);
+    type = ((HWRDoGestureRecognitionRoutine *)
+	    HWREntry(lib, HWRR_DO_GESTURE_RECOGNITION))(&data);
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_END_INTERACTION))();
+    if (type == GT_NO_GESTURE)
+	return FALSE;
+    EC_ERROR_IF(type > GT_REPLACE_LAST_CHAR, -1);
+    switch (type) {
+	case GT_H_CROSSOUT:
+	case GT_V_CROSSOUT:
+	    /* (data: a block with the bounds; sent as a horizontal one) */
+	    SendGestureWithBlock(GT_H_CROSSOUT, (MemHandle) data,
+				 sizeof(Rectangle));
+	    break;
+	case GT_STRING_MACRO:
+	    SendGestureWithBlock(GT_STRING_MACRO, (MemHandle) data,
+				 (word) MemGetInfo((MemHandle) data, MGIT_SIZE));
+	    break;
+	case GT_SELECT_CHARS:
+	case GT_IGNORE_GESTURE:
+	    break;
+	default:
+	    SendGestureToFlow(type, (word) data);
+	    break;
+    }
+    return TRUE;
+}
+
+/*
+ * CheckIfTextGesture: the ink's callback (the first call, or one
+ * stroke): the strokes from the first that are gestures, the number of
+ * their points
+ */
+static Boolean _pascal CheckIfTextGesture(Point *points, word numPoints,
+					  word numStrokes)
+{
+    InkPoint *p = (InkPoint *) points;
+    word n = 0, count;
+
+    if (!(numStrokes & GCF_FIRST_CALL) && numStrokes != 1)
+	return 0;
+    while (numPoints) {
+	count = 0;
+	do {
+	    count++;
+	    numPoints--;
+	} while (numPoints && !(p[count - 1].IP_x & IXC_TERMINATE_STROKE));
+	if (!CheckIfGesture(p, count))
+	    break;
+	n += count;
+	p += count;
+    }
+    return (Boolean) n;
+}

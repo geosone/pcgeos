@@ -37,7 +37,8 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   text_geode[], styles_geode[], sound_geode[], ruler_geode[],
 			   color_geode[], spell_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
-			   cooper_ttf[], bricks_bg[], kbd_geode[];
+			   cooper_ttf[], bricks_bg[], kbd_geode[],
+			   thwr_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
@@ -45,7 +46,7 @@ extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   ruler_geode_size, color_geode_size, spell_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
 			   truetype_geode_size, cooper_ttf_size, bricks_bg_size,
-			   kbd_geode_size;
+			   kbd_geode_size, thwr_geode_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -168,6 +169,9 @@ typedef struct {
     word		UBS_inks;
     word		UBS_inkPoints, UBS_inkStrokes;
     sword		UBS_inkBounds[4];
+    word		UBS_hwr;
+    sword		UBS_hwrWin[4];
+    char		UBS_hwrText[16];
 } UBState;
 
 static int fails;
@@ -481,7 +485,11 @@ int main(int argc, char **argv)
     /* "pen": pen mode ([system] penBased; no handwriting library, the
      * default palm.geo is not there), strokes on a view whose presses
      * are ink, steps 450 to 452 */
-    int pen = argc > 1 && !strcmp(argv[1], "pen");
+    /* "hwr": the same with a handwriting library ([ui] hwr: thwr.geo of
+     * the test), then ink and a gesture on a line of text, steps 453 to
+     * 455 */
+    int hwr = argc > 1 && !strcmp(argv[1], "hwr");
+    int pen = hwr || (argc > 1 && !strcmp(argv[1], "pen"));
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -511,6 +519,7 @@ int main(int argc, char **argv)
     /* the keyboard driver (US) of the "kbd" variant */
     Put("SYSTEM/KBD", NULL, 0);
     Put("SYSTEM/KBD/kbd.geo", kbd_geode, kbd_geode_size);
+    Put("SYSTEM/thwr.geo", thwr_geode, thwr_geode_size);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
@@ -579,9 +588,14 @@ int main(int argc, char **argv)
     } else if (pen) {
 	static const char pn[] = "[system]\r\npenBased = true\r\n"
 				 "inkTimeout = 40\r\n";
-	static char pnIni[sizeof(ini) + sizeof(pn)];
+	static const char hw[] = "[ui]\r\nhwr = thwr.geo\r\n";
+	static char pnIni[sizeof(ini) + sizeof(pn) + sizeof(hw)];
 
-	snprintf(pnIni, sizeof(pnIni), "%s%s", ini, pn);
+	/* (into the first [ui]: a second one is not read) */
+	if (hwr)
+	    snprintf(pnIni, sizeof(pnIni), "%s%s%s", hw, ini + 6, pn);
+	else
+	    snprintf(pnIni, sizeof(pnIni), "%s%s", ini, pn);
 	Put("geos.ini", pnIni, strlen(pnIni));
     } else if (taskBar) {
 	static const char tb[] = "[motif options]\r\ntaskBarEnabled = true\r\n"
@@ -762,6 +776,46 @@ int main(int argc, char **argv)
 	printf("pen: %u (ink %u: %u points)\n", st->UBS_pen, st->UBS_inks,
 	       st->UBS_inkPoints);
 	CHECK(st->UBS_pen == 127);
+	if (hwr) {
+	    /* a stroke on the text is written as "a" (thwr: a character
+	     * a stroke), one more as another "a"; a stroke from right to
+	     * left is the backspace gesture */
+	    static const sword right[][2] = {
+		{ 8, 3 }, { 8, -3 }, { 8, 3 }, { 8, -3 }, { 8, 3 }
+	    };
+	    static const sword left[][2] = {
+		{ -10, 0 }, { -10, 0 }, { -10, 0 }, { -10, 0 }, { -10, 0 }
+	    };
+	    static const char *const want[] = { "a", "aa", "a" };
+	    sword *h = st->UBS_hwrWin;
+	    word y;
+	    int k;
+
+	    step(453);
+	    TimerSleep(30);
+	    printf("hwr text at %d,%d-%d,%d\n", h[0], h[1], h[2], h[3]);
+	    CHECK(st->UBS_hwr == 1);
+	    y = (word) ((h[1] + h[3]) / 2);
+	    for (k = 0; k < 3; k++) {
+		if (k < 2)
+		    Stroke((word) (h[0] + 20 + 50 * k), y, right,
+			   (int) (sizeof(right) / sizeof(right[0])));
+		else
+		    Stroke((word) (h[0] + 150), y, left,
+			   (int) (sizeof(left) / sizeof(left[0])));
+		for (i = 0; i < 50; i++) {
+		    TimerSleep(10);
+		    step(454);
+		    if (!strcmp(st->UBS_hwrText, want[k]))
+			break;
+		}
+		printf("hwr %d: \"%s\"\n", k, st->UBS_hwrText);
+		CHECK(!strcmp(st->UBS_hwrText, want[k]));
+	    }
+	    Shot(454);
+	    step(455);
+	    CHECK(st->UBS_hwr == 3);
+	}
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }
