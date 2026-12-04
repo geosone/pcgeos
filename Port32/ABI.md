@@ -4926,10 +4926,11 @@ geode is built from `spool32.gp`.
   the custom port loads the driver named by `portDriver` in the
   printer's category (e.g. `cups.geo`) with `STREAM_ESC_LOAD_OPTIONS`;
   the nothing port gets a stream of the spooler that takes everything
-  (the asm gave the driver none). Serial and parallel ports wait for
-  their stream drivers. The `StreamErrorHandler` notification is not
-  used: the C port drivers keep a write error with the unit and fail
-  the writes, so the job ends with an error.
+  (the asm gave the driver none). Serial and parallel ports: 13av (they
+  wait for their stream drivers). Every port gives its driver
+  `StreamErrorHandler` (13av), but the C file and CUPS drivers notify of
+  nothing: they keep a write error with the unit and fail the writes,
+  so the job ends with an error.
 - **Errors.** Without the UI, `SpoolErrorBox` logs the error
   (`ghal_log`, with the `SL-xx` code) and answers as a user most likely
   would: `IC_OK` for a manual paper feed, `IC_DISMISS` for the rest, so
@@ -9370,6 +9371,68 @@ Port32:
   closed and opened again; the item sizes and the stored hashes.
 - **Not yet tested:** the monikers in a real dynamic list under Motif
   and a file written by 16-bit GEOS.
+
+## 13av. The spooler's ports and C stubs (`Library/Spool`)
+
+- **Beside the asm:** `Process/processTables.c` (the tables of the
+  routines of each kind of port, by `PrinterPortType / 2`),
+  `processParallel.c`, `processSerial.c`; `processPort.c` calls the
+  init, exit and verify routines through the tables, as the asm did,
+  instead of its switches. The nothing, file and custom ports got the
+  verify, error, close and input routines the tables name.
+- **Files with nothing in use:** `Lib/libC.c`, `Process/processC.c`,
+  `UI/uiC.c` (the C stubs are the C routines under a second name, the
+  `export X as SPOOLX` lines of `spool32.gp`; `SPOOLSETDOCSIZE` comes
+  with the UI module); `libManager.c`, `processManager.c`,
+  `uiManager.c` (include lists); `libPrintControl.c` (the asm is not
+  in `libManager.asm`, not assembled); `processLabel.c` and
+  `processDualThread.c` (assembled only with `LABELS` /
+  `DUAL_THREADED_PRINTING`, which no product defines: the default
+  spooler, and Port32, print a label sheet as a page and every swath on
+  the queue's thread). The tables of `libTables.asm` and `lib*Tab.asm`
+  stay generated from the asm (papergen, symtabgen).
+- **The parallel and serial ports** go through `parallel.geo` and
+  `serial.geo` with the functions of `Include/Internal/parallDr.def`
+  and `serialDr.def`, in C in `CInclude/Internal/parallDrFn.h` and
+  `serialDrFn.h` (named so that they do not hide `CInclude/parallDr.h`
+  and `serialDr.h` where `CInclude/Internal` comes first in the include
+  path). The drivers themselves are not ported yet: until they are, a
+  job to such a port ends with `SERROR_NO_PORT_DRIVER`.
+- **The drivers' notifications:** every port gives its driver
+  `StreamErrorHandler` as the error notifier (`SNM_ROUTINE`, a
+  `StreamGeneralNotifyRoutine`, the queue's chunk handle as the data).
+  On the driver's thread it sends `MSG_SPOOL_COMM_ERROR` to the
+  spooler's process (force-queue, insert-at-front); the method calls the
+  port's error routine with the queue locked and sets `SI_ABORT` if it
+  says so, or closes the port of a job that is aborted already
+  (`portCloseTable`). The C `filestr.geo` and `cups.geo` keep their
+  errors with the unit and notify of nothing (13w).
+- **Not taken over:**
+  - The serial port's data notifier: the asm registered it without a
+    threshold, so the driver called it for each byte; in C a threshold
+    of 1 calls a different routine type
+    (`StreamSpecialDataNotifyRoutine`), so the spooler sets the reading
+    side's threshold to half the input buffer (64 bytes) and gets the
+    general routine. `InputSerialPort` reads 32 bytes at a time until
+    there are none; the asm passed no count (cx was left over).
+  - `SpoolCommError` / `SpoolCommInput` looked for the queue through
+    the chunks' addresses instead of `QI_next`; the C follows
+    `QI_next`.
+  - `SpoolVerifyPrinterPort` frees the port driver it loaded; the asm
+    kept it.
+  - `ErrorFilePort` takes the C filestr's `STREAM_SHORT_READ_WRITE` as
+    a full disk as well as the asm filestr's `ERROR_SHORT_READ_WRITE`.
+- **Test:** `library.spool.ports` (`test_spool ports`) with a test port
+  driver (`Port32/Tests/Geode/tport.c`) as `parallel.geo` and
+  `serial.geo`, which logs its calls and acts as the ini file says. The
+  verify tests (a parallel printer that answers, one that times out and
+  is driven by a thread from then on, `[parallel] port1 = 0`, one off
+  line; a serial port in the device map and one not); a job to LPT1
+  (open, query, error mask, notifier, timeout, close with linger); a
+  timeout during the job (restarted without a box); no paper during the
+  job (aborted, the port closed with discard, the output cut short); a
+  printer off line at the start; a job to COM1 (format, flow control,
+  both notifiers, the threshold, what comes in read and dropped).
 
 ## 14. Open
 

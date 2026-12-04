@@ -40,3 +40,24 @@ void ExitNothingPort(SpoolJobInfo *j)
 {
     (void) j;
 }
+
+Boolean VerifyNothingPort(PrintPortInfo *port, DriverStrategy *strategy)
+{
+    (void) port;
+    (void) strategy;
+    return FALSE;
+}
+
+/* ErrorNothingPort: there is no driver to notify; abort, as the asm */
+Boolean ErrorNothingPort(ChunkHandle queue, word error)
+{
+    (void) queue;
+    (void) error;
+    return TRUE;
+}
+
+/* InputNothingPort: no port that talks back */
+void InputNothingPort(ChunkHandle queue)
+{
+    (void) queue;
+}

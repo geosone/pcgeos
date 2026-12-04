@@ -70,3 +70,5 @@ geos_geode(uimotif GP uimotif.gp GOC uimotif.goc)
 geos_geode(uiboot GP uiboot.gp GOC uiboot.goc)
 # the handwriting library of "[ui] hwr" in library.ui.boot.hwr
 geos_geode(thwr thwr.c GP thwr.gp)
+# the parallel and serial port driver of library.spool.ports
+geos_geode(tport tport.c GP tport.gp)

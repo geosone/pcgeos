@@ -31,6 +31,8 @@
 #include <Internal/printDr.h>
 #include <spoolC.h>
 #include <Internal/spoolDr.h>
+#include <Internal/parallDrFn.h>
+#include <serialDr.h>
 #include <stddef.h>
 
 #include <stdio.h>
@@ -48,6 +50,8 @@ extern const unsigned char spool_geode[];
 extern const unsigned long spool_geode_size;
 extern const unsigned char filestr_geode[];
 extern const unsigned long filestr_geode_size;
+extern const unsigned char tport_geode[];
+extern const unsigned long tport_geode_size;
 extern const unsigned char eps_geode[];
 extern const unsigned long eps_geode_size;
 extern const unsigned char pscript_geode[];
@@ -2525,6 +2529,145 @@ static void TestNinePin(const NinePin *np, int out)
     free(b);
 }
 
+/* ---------------------------------------------------------------------
+ * The parallel and serial ports (Process/processParallel.c,
+ * processSerial.c, the tables of processTables.c and the notifications
+ * of processPort.c) through the test port driver (Geode/tport.c) as
+ * parallel.geo and serial.geo: it logs its calls to DOCUMENT/tport.log
+ * and writes to DOCUMENT/tportN.out
+ * ------------------------------------------------------------------- */
+
+static void ClearPortLog(void)
+{
+    char path[300];
+
+    HostPath(path, sizeof(path), "DOCUMENT/tport.log");
+    remove(path);
+}
+
+/* the log has the line that starts with s */
+static int PortLogged(const char *s)
+{
+    size_t len;
+    char *log = Get("DOCUMENT/tport.log", &len);
+    int n = log ? Count(log, len, s) : 0;
+
+    if (!n)
+	printf("tport.log has no \"%s\"\n", s);
+    free(log);
+    return n;
+}
+
+/* a job to LPT1 or COM1; TRUE if the output is all there */
+static int PortJob(PrinterPortType type, int notify, int input, int busy)
+{
+    JobParameters jp;
+    char name[13];
+    char *out;
+    size_t len;
+    int whole;
+
+    InitFileWriteInteger("tport", "notify", (word) notify);
+    InitFileWriteInteger("tport", "input", (word) input);
+    InitFileWriteInteger("tport", "busy", (word) busy);
+    ClearPortLog();
+    MakeSpoolFile(name);
+    FillJob(&jp, name, "PS File", type, NULL);
+    if (type == PPT_SERIAL) {
+	SerialPortParams *sp = &jp.JP_portInfo.PPI_params.PP_serial;
+
+	sp->SPP_portNum = SERIAL_COM1;
+	sp->SPP_format = 0x03;
+	sp->SPP_mode = SM_RARE;
+	sp->SPP_baud = SB_9600;
+	sp->SPP_flow = 0x02;
+	sp->SPP_stopRem = 0x01;
+	sp->SPP_stopLoc = 0x02;
+    } else
+	jp.JP_portInfo.PPI_params.PP_parallel.PPP_portNum = PARALLEL_LPT1;
+    CHECK(pSpoolAddJob(&jp) != 0xffff);
+    CHECK(WaitIdle());
+    out = Get("DOCUMENT/tport0.out", &len);
+    whole = out && len > 2 && !memcmp(out, "%!", 2) &&
+	    Count(out, len, "%%Trailer") == 1;
+    free(out);
+    return whole;
+}
+
+static void TestPorts(void)
+{
+    PrintPortInfo port;
+    word v;
+
+    /* the verify tests: a parallel printer that answers, one that times
+     * out (driven by a thread from now on), one off line */
+    memset(&port, 0, sizeof(port));
+    port.PPI_type = PPT_PARALLEL;
+    port.PPI_params.PP_parallel.PPP_portNum = PARALLEL_LPT1;
+    ClearPortLog();
+    InitFileWriteInteger("tport", "verify", 0);
+    CHECK(pSpoolVerifyPrinterPort(&port) == SPOOL_OPERATION_SUCCESSFUL);
+    CHECK(PortLogged("open 0002 0000"));
+    CHECK(PortLogged("verify 0000 0000"));
+    CHECK(PortLogged("close 0000 0000"));
+    CHECK(InitFileReadInteger("parallel", "port1", &v));
+    InitFileWriteInteger("tport", "verify", PE_TIMEOUT);
+    CHECK(pSpoolVerifyPrinterPort(&port) == SPOOL_OPERATION_SUCCESSFUL);
+    CHECK(PortLogged("setint/flow 0000 0000"));
+    CHECK(!InitFileReadInteger("parallel", "port1", &v) && v == 0);
+    InitFileWriteInteger("tport", "verify", PE_ERROR | PE_OFFLINE);
+    CHECK(pSpoolVerifyPrinterPort(&port) == SPOOL_CANT_VERIFY_PORT);
+    InitFileWriteInteger("tport", "verify", 0);
+    /* a serial port is checked against the driver's device map */
+    InitFileWriteInteger("tport", "deviceMap", 1);
+    port.PPI_type = PPT_SERIAL;
+    port.PPI_params.PP_serial.SPP_portNum = SERIAL_COM1;
+    CHECK(pSpoolVerifyPrinterPort(&port) == SPOOL_OPERATION_SUCCESSFUL);
+    CHECK(PortLogged("map 0001"));
+    port.PPI_params.PP_serial.SPP_portNum = SERIAL_COM2;
+    CHECK(pSpoolVerifyPrinterPort(&port) == SPOOL_CANT_VERIFY_PORT);
+
+    /* a job to the parallel port: opened, ready, errors reported to
+     * the spooler, the timeout set; closed once the data are out */
+    CHECK(PortJob(PPT_PARALLEL, 0, 0, 0));
+    CHECK(PortLogged("open 0002 0000"));
+    CHECK(PortLogged("query 0000 0000"));
+    CHECK(PortLogged("mask/format 0000 0000"));
+    CHECK(PortLogged("notify 0001 0000"));
+    CHECK(PortLogged("timeout 0000 0000"));
+    CHECK(PortLogged("close ffff 0000"));
+
+    /* a timeout: retried without a word (DR_PARALLEL_RESTART), the job
+     * goes on */
+    CHECK(PortJob(PPT_PARALLEL, PE_TIMEOUT, 0, 0));
+    CHECK(PortLogged("restart "));
+    CHECK(PortLogged("close ffff 0000"));
+
+    /* out of paper: the user is told (without the UI the answer is to
+     * stop), the job is aborted and the port closed, its data dropped */
+    CHECK(!PortJob(PPT_PARALLEL, PE_ERROR | PE_NOPAPER, 0, 0));
+    CHECK(PortLogged("close 0000 0000"));
+    CHECK(!PortLogged("restart "));
+
+    /* a printer off line when the job starts: the job ends there */
+    CHECK(!PortJob(PPT_PARALLEL, 0, 0, 1));
+    CHECK(PortLogged("query 0010 0000"));
+    CHECK(PortLogged("close ffff 0000"));
+
+    /* a job to the serial port: the format and the flow control of the
+     * job's SerialPortParams, the notifiers; what the printer sends back
+     * is read and dropped, 32 bytes at a time */
+    CHECK(PortJob(PPT_SERIAL, 0, 40, 0));
+    CHECK(PortLogged("mask/format 0103 0000 000c"));
+    CHECK(PortLogged("setint/flow 0002 0000 0201"));
+    CHECK(PortLogged("notify 0001 0000"));
+    CHECK(PortLogged("thresh ffff 0000 0040"));
+    CHECK(PortLogged("notify 0025 0000"));
+    CHECK(PortLogged("read 0000 0000 0020"));
+    CHECK(PortLogged("read 0000 0000 0008"));
+    CHECK(PortLogged("close ffff 0000"));
+}
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -2641,6 +2784,8 @@ int main(int argc, char **argv)
     Put("DOCUMENT", NULL, 0);
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     Put("SYSTEM/filestr.geo", filestr_geode, filestr_geode_size);
+    Put("SYSTEM/parallel.geo", tport_geode, tport_geode_size);
+    Put("SYSTEM/serial.geo", tport_geode, tport_geode_size);
     Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
     Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
     Put("SYSTEM/PRINTER/epson24.geo", epson24_geode, epson24_geode_size);
@@ -2723,6 +2868,14 @@ int main(int argc, char **argv)
 	TimerSleep(6);
     CHECK(!Exists("PRIVDATA/SPOOL/spool005.dat"));
 
+    /* "test_spool ports": the parallel and serial ports
+     * (library.spool.ports) */
+    if (argc > 1 && !strcmp(argv[1], "ports")) {
+	TestPorts();
+	GeodeFreeLibrary(spool);
+	printf("%s: %d failure(s)\n", fails ? "FAILED" : "OK", fails);
+	return fails != 0;
+    }
     /* "test_spool deskjet": the DeskJet driver only (driver.deskjet) */
     if (argc > 1 && !strcmp(argv[1], "deskjet")) {
 	TestDeskjet(30, 1);

@@ -13,8 +13,11 @@
  *     processPDL.c); graphics and text modes come with the printer
  *     drivers that need them;
  *   - the ports: file (processFile.c, filestr.geo), custom
- *     (processCustom.c, e.g. cups.geo) and nothing (processNothing.c);
- *     serial and parallel need their stream drivers;
+ *     (processCustom.c, e.g. cups.geo), nothing (processNothing.c),
+ *     serial (processSerial.c) and parallel (processParallel.c), the
+ *     last two through serial.geo and parallel.geo; the routines of
+ *     each kind of port are in the tables of processTables.c, the
+ *     notifications of the port drivers come in through processPort.c;
  *   - the printers of the ini file (Lib/libPrinter.c) and the spool
  *     files (Lib/libMisc.c).
  * The build options of the default spooler: no labels, no printing
@@ -47,6 +50,8 @@
 #include <spoolC.h>
 #include <Internal/streamDr.h>
 #include <Internal/printDr.h>
+#include <Internal/parallDrFn.h>
+#include <Internal/serialDrFn.h>
 
 /* ---------------------------------------------------------------------
  * processConstant.def
@@ -54,6 +59,8 @@
 
 #define SPOOL_FILE_BUFFER_SIZE		1024
 #define SPOOL_PARALLEL_BUFFER_SIZE	1024
+#define SPOOL_SERIAL_OUTPUT_BUFFER_SIZE	1024
+#define SPOOL_SERIAL_INPUT_BUFFER_SIZE	128
 #define SPOOL_INVALID_JOB_ID		0xffff
 
 /* SpoolPrintState */
@@ -104,6 +111,7 @@
 #define SPOOL_IC_OK		5
 #define SPOOL_IC_YES		6
 #define SPOOL_IC_NO		7
+#define SPOOL_IC_NULL		0	/* the box was not put up */
 
 /* the swath of graphics printing: 256K (processConstant.def) */
 #define SPOOL_SWATH_DATA_SIZE	0x40000UL
@@ -224,6 +232,10 @@ extern word		errorBoxCount;
 extern word		spoolAckID;	/* of the MSG_META_DETACH held back */
 extern optr		spoolAckOD;
 extern Boolean		spoolDetachHeld;	/* until the threads are gone */
+/* the strategy routines of the open parallel and serial ports, for the
+ * port drivers' notifications (processParallel.c, processSerial.c) */
+extern DriverStrategy	*parallelStrategy;
+extern DriverStrategy	*serialStrategy;
 
 /* the queue, while it is locked */
 #define PQ()		((PrintQueue *) MemDeref(queueHandle))
@@ -290,15 +302,65 @@ extern GSRetType PrintTextPage(SpoolJobInfo *j);
 extern Boolean LoadPortDriver(SpoolJobInfo *j);
 extern Boolean InitPrinterPort(SpoolJobInfo *j, word *portError);
 extern void ClosePrinterPort(SpoolJobInfo *j);
+/* the notifiers the ports give their drivers (SNM_ROUTINE): the data is
+ * the queue's chunk handle */
+extern void _pascal StreamErrorHandler(word queue, word error, word side);
+extern void _pascal StreamInputHandler(word queue, word count, word side);
+/* a port driver's error or input, on the spooler's process thread with
+ * the queue locked; TRUE (carry) if the job is to be aborted */
+extern Boolean CommPortErrorHandler(ChunkHandle queue, word error);
+extern void CommPortInputHandler(ChunkHandle queue);
 
-/* the port types (processFile.c, processCustom.c, processNothing.c):
- * init returns TRUE and a PortErrors on an error */
+/* processTables.c: the routines of the kinds of port, by
+ * PrinterPortType / 2.  Init: TRUE and a PortErrors on an error; verify
+ * (the port's driver loaded): TRUE if the port is not usable; error
+ * (the queue locked, may be unlocked meanwhile): TRUE if the job is to
+ * be aborted; close (the queue locked): the port of a job that was
+ * aborted already; input (the queue locked): data came in. */
+typedef Boolean SpoolPortInitRoutine(SpoolJobInfo *j, word *portError);
+typedef void SpoolPortExitRoutine(SpoolJobInfo *j);
+typedef Boolean SpoolPortVerifyRoutine(PrintPortInfo *port,
+				       DriverStrategy *strategy);
+typedef Boolean SpoolPortErrorRoutine(ChunkHandle queue, word error);
+typedef void SpoolPortCloseRoutine(ChunkHandle queue);
+typedef void SpoolPortInputRoutine(ChunkHandle queue);
+#define SPOOL_NUM_PORT_TYPES	5
+extern const char *const portNameTable[SPOOL_NUM_PORT_TYPES];
+extern SpoolPortVerifyRoutine *const portVerifyTable[SPOOL_NUM_PORT_TYPES];
+extern SpoolPortInitRoutine *const portInitTable[SPOOL_NUM_PORT_TYPES];
+extern SpoolPortExitRoutine *const portExitTable[SPOOL_NUM_PORT_TYPES];
+extern const char *const parallelPortNames[4];
+extern SpoolPortErrorRoutine *const portErrorTable[SPOOL_NUM_PORT_TYPES];
+extern SpoolPortCloseRoutine *const portCloseTable[SPOOL_NUM_PORT_TYPES];
+extern SpoolPortInputRoutine *const portInputTable[SPOOL_NUM_PORT_TYPES];
+extern void DoNothing(ChunkHandle queue);
+
+/* the kinds of port (processSerial.c, processParallel.c, processFile.c,
+ * processNothing.c, processCustom.c) */
+extern Boolean InitSerialPort(SpoolJobInfo *j, word *portError);
+extern void ExitSerialPort(SpoolJobInfo *j);
+extern Boolean VerifySerialPort(PrintPortInfo *port, DriverStrategy *s);
+extern Boolean ErrorSerialPort(ChunkHandle queue, word error);
+extern void InputSerialPort(ChunkHandle queue);
+extern Boolean InitParallelPort(SpoolJobInfo *j, word *portError);
+extern void ExitParallelPort(SpoolJobInfo *j);
+extern Boolean VerifyParallelPort(PrintPortInfo *port, DriverStrategy *s);
+extern Boolean ErrorParallelPort(ChunkHandle queue, word error);
+extern void CloseParallelPort(ChunkHandle queue);
 extern Boolean InitFilePort(SpoolJobInfo *j, word *portError);
 extern void ExitFilePort(SpoolJobInfo *j);
-extern Boolean InitCustomPort(SpoolJobInfo *j, word *portError);
-extern void ExitCustomPort(SpoolJobInfo *j);
+extern Boolean VerifyFilePort(PrintPortInfo *port, DriverStrategy *s);
+extern Boolean ErrorFilePort(ChunkHandle queue, word error);
 extern Boolean InitNothingPort(SpoolJobInfo *j, word *portError);
 extern void ExitNothingPort(SpoolJobInfo *j);
+extern Boolean VerifyNothingPort(PrintPortInfo *port, DriverStrategy *s);
+extern Boolean ErrorNothingPort(ChunkHandle queue, word error);
+extern void InputNothingPort(ChunkHandle queue);
+extern Boolean InitCustomPort(SpoolJobInfo *j, word *portError);
+extern void ExitCustomPort(SpoolJobInfo *j);
+extern Boolean VerifyCustomPort(PrintPortInfo *port, DriverStrategy *s);
+extern Boolean ErrorCustomPort(ChunkHandle queue, word error);
+extern void CloseCustomPort(ChunkHandle queue);
 
 /* processError.c: InteractionCommand of the answer */
 extern word SpoolErrorBox(word error, ChunkHandle queue);
@@ -310,6 +372,8 @@ extern void SaveQueueState(void);
 
 /* processApp.goc: messages to the spooler's process, notifications */
 extern void SpoolSendCreateThread(ChunkHandle job);
+extern void SpoolSendCommError(ChunkHandle queue, word error);
+extern void SpoolSendCommInput(ChunkHandle queue);
 extern void SpoolSendJobNotification(Boolean added, word jobID,
 				     PrinterPortType type, word portNum);
 extern void SpoolSendStatusChange(word type, word jobID, word data);

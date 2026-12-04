@@ -130,7 +130,7 @@ set(_dotmatrix epmx9 eplx9 eprx9 bchip9 diconix9 star9 grpr9 nec24 epshi24
 # (Driver/Printer/Ascii)
 set(_color dj500c mercury canonbjc quietjet lbp dumb diablo)
 geos_test_program(test_spool
-  EMBED spool filestr eps pscript epson9 epson24 deskjet pcl4
+  EMBED spool filestr tport eps pscript epson9 epson24 deskjet pcl4
         ${_dotmatrix} ${_color} vidmem berkeley truetype cooper
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
            ${GEOS_TESTS_SRC}/Common)
@@ -142,6 +142,9 @@ if(GEOS_HOST STREQUAL "linux")
   target_compile_definitions(test_spool PRIVATE GEOS_TEST_CUPS)
 endif()
 geos_add_test(library.spool test_spool)
+# the parallel and serial ports (Process/processParallel.c,
+# processSerial.c) through a test port driver (Geode/tport.c)
+geos_add_test(library.spool.ports test_spool ports)
 # the DeskJet driver (Driver/Printer/HP/Deskjet) through the spooler
 geos_add_test(driver.deskjet test_spool deskjet)
 foreach(_d ${_color})

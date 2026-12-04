@@ -14,3 +14,7 @@ word		errorBoxCount;
 word		spoolAckID;
 optr		spoolAckOD;
 Boolean		spoolDetachHeld;	/* Port32: a detach waits for the queues */
+DriverStrategy	*parallelStrategy;
+DriverStrategy	*serialStrategy;
+/* (fileStrategy: processFile.c calls its driver through the job,
+ * CallPort, as the asm did everywhere but for DR_STREAM_SET_NOTIFY) */

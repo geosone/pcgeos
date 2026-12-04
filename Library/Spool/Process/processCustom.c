@@ -45,6 +45,15 @@ Boolean InitCustomPort(SpoolJobInfo *j, word *portError)
     }
     CUSTOM_PARAMS(j).CPP_unit = (word) r.DR_bx;
 
+    /* errors to StreamErrorHandler */
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = (STREAM_EVENT_ERROR << STREAM_TYPE_EVENT_OFFSET) |
+	      STREAM_MODE_ROUTINE;
+    r.DR_bx = CUSTOM_PARAMS(j).CPP_unit;
+    r.DR_farPtr = (void *) StreamErrorHandler;
+    r.DR_bp = j->SJI_qHan;
+    CallPort(j, DR_STREAM_SET_NOTIFY, &r);
+
     memset(&r, 0, sizeof(r));
     r.DR_cx = CUSTOM_PARAMS(j).CPP_unit;
     r.DR_si = PPT_CUSTOM;
@@ -64,4 +73,48 @@ void ExitCustomPort(SpoolJobInfo *j)
     r.DR_bx = CUSTOM_PARAMS(j).CPP_unit;
     CallPort(j, DR_STREAM_CLOSE, &r);
     CUSTOM_PARAMS(j).CPP_unit = 0xffff;
+}
+
+/* VerifyCustomPort: not checked (it would need the printer's category) */
+Boolean VerifyCustomPort(PrintPortInfo *port, DriverStrategy *strategy)
+{
+    (void) port;
+    (void) strategy;
+    return FALSE;
+}
+
+/* ErrorCustomPort: the error is shown; go on (the driver restarts the
+ * output) or abort and close the port */
+Boolean ErrorCustomPort(ChunkHandle queue, word error)
+{
+    SpoolJobInfo *j;
+    DriverRegs r;
+    word answer;
+
+    UnlockQueue();
+    answer = SpoolErrorBox(error, queue);
+    LockQueue();
+    if (answer == SPOOL_IC_OK) {
+	j = QUEUE(queue)->QI_threadInfo;
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = QUEUE(queue)->QI_resend;
+	r.DR_bx = CUSTOM_PARAMS(j).CPP_unit;
+	if (!CallPort(j, STREAM_ESC_RESTART_OUTPUT, &r))
+	    return FALSE;
+    }
+    QUEUE(queue)->QI_error = SI_ABORT;
+    CloseCustomPort(queue);
+    return TRUE;
+}
+
+/* CloseCustomPort: the port of an aborted job, its data dropped */
+void CloseCustomPort(ChunkHandle queue)
+{
+    SpoolJobInfo *j = QUEUE(queue)->QI_threadInfo;
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_DISCARD;
+    r.DR_bx = CUSTOM_PARAMS(j).CPP_unit;
+    CallPort(j, DR_STREAM_CLOSE, &r);
 }

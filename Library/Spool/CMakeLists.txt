@@ -39,6 +39,7 @@ add_custom_command(OUTPUT ${spool_sym}
   VERBATIM)
 add_subdirectory(Process)
 add_subdirectory(Lib)
+add_subdirectory(UI)
 geos_sources(spool spoolVariable.c)
 geos_get_sources(_spool spool)
 geos_get_sources(_spool_goc spool_goc)
