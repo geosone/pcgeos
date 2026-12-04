@@ -126,6 +126,11 @@ geos_add_test(library.ui.boot.printctrl test_ui_boot DISPLAY printctrl)
 # to a file: the printer list, the jobs, the triggers, make next, make
 # last, cancel, a printer without jobs, closed
 geos_add_test(library.ui.boot.spoolpanel test_ui_boot DISPLAY spoolpanel)
+# the help controller (Library/User/Help) on a help file made the way
+# GeoWrite makes one: normal help for a context, a link followed, gone
+# back, closed; first aid through chapter and article, the TOC chosen,
+# jumped back; the hints of both types
+geos_add_test(library.ui.boot.help test_ui_boot DISPLAY help)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell

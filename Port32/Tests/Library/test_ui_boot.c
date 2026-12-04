@@ -227,6 +227,23 @@ typedef struct {
     /* the panel's bounds when the trigger brought it up (532), the
      * field's width and height */
     sword		UBS_emomPanel[6];
+    /* the help controller (Library/User/Help, the "help" variant, 550
+     * to 569): UBS_help: 1 a help file made (GeoWrite's way: three
+     * pages, a link each), 2 normal help up on its TOC (the context,
+     * file, title, text), 4 a link followed by the keys of the help
+     * text, 8 gone back, 16 the features of both types of help and
+     * their dialog's hints, 32 closed (no file, no history), 64 first
+     * aid up on the TOC (the first aid list on the TOC), 128 its
+     * chapter, 256 its article (the list on each), 512 the TOC chosen
+     * in the list, 1024 a link followed and jumped back, 2048 closed;
+     * UBS_helpVal: the pages stored, up, the first aid list's
+     * selection, the features of normal help and of first aid; the
+     * last context, title, text read */
+    word		UBS_help;
+    word		UBS_helpVal[5];
+    char		UBS_helpCtx[22];
+    char		UBS_helpTitle[32];
+    char		UBS_helpText[48];
 } UBState;
 
 static int fails;
@@ -680,6 +697,12 @@ int main(int argc, char **argv)
      * a second express menu that comes and goes, the manager detached,
      * steps 530 to 540 */
     int cpVar = argc > 1 && !strcmp(argv[1], "spoolpanel");
+    /* "help": the help controller (Library/User/Help) on a help file
+     * made by uiboot the way GeoWrite makes one: normal help up for a
+     * context, a link followed by keys, gone back, closed; first aid
+     * through its chapter and article, the TOC chosen, jumped back,
+     * closed; the hints of both, steps 550 to 569 */
+    int helpVar = argc > 1 && !strcmp(argv[1], "help");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -818,6 +841,10 @@ int main(int argc, char **argv)
 	snprintf(spIni, sizeof(spIni), "%s%s%s", spoolIni,
 		 cpVar ? np : "", cpVar ? sp + 9 : sp);
 	Put("geos.ini", spIni, strlen(spIni));
+    } else if (helpVar) {
+	Put("geos.ini", ini, sizeof(ini) - 1);
+	/* (SP_HELP_FILES) */
+	Put("USERDATA/HELP", NULL, 0);
     } else if (pzcVar) {
 	/* (no printers of the host) */
 	static const char sp[] = "[spool]\r\nhostPrinters = false\r\n";
@@ -1142,6 +1169,75 @@ int main(int argc, char **argv)
 	step(512);
 	PC_SHOW("not usable");
 	CHECK(st->UBS_pc & 128);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (helpVar) {
+#define HELP_SHOW(what) \
+	printf("%s: 0x%x, pages %u, up %u, list %u, features 0x%x 0x%x, " \
+	       "context \"%s\", title \"%s\", text \"%s\"\n", what, \
+	       st->UBS_help, st->UBS_helpVal[0], st->UBS_helpVal[1], \
+	       st->UBS_helpVal[2], st->UBS_helpVal[3], st->UBS_helpVal[4], \
+	       st->UBS_helpCtx, st->UBS_helpTitle, st->UBS_helpText)
+#define HELP_POLL(n, bit) \
+	for (i = 0; i < 100 && !(st->UBS_help & (bit)); i++) { \
+	    TimerSleep(5); \
+	    step(n); \
+	}
+	/* the file, the controllers, normal help for the TOC */
+	step(550);
+	HELP_SHOW("made");
+	CHECK(st->UBS_help & 1);
+	CHECK(st->UBS_help & 16);
+	HELP_POLL(551, 2);
+	TimerSleep(30);
+	Shot(551);
+	HELP_SHOW("up");
+	CHECK(st->UBS_help & 2);
+	/* the link (Tab, Enter) to the chapter */
+	step(552);
+	HELP_POLL(553, 4);
+	HELP_SHOW("link");
+	CHECK(st->UBS_help & 4);
+	/* gone back */
+	step(554);
+	HELP_POLL(555, 8);
+	HELP_SHOW("back");
+	CHECK(st->UBS_help & 8);
+	/* closed */
+	step(556);
+	HELP_POLL(557, 32);
+	HELP_SHOW("closed");
+	CHECK(st->UBS_help & 32);
+	/* first aid: the TOC, the chapter, the article */
+	step(558);
+	HELP_POLL(559, 64);
+	TimerSleep(30);
+	Shot(559);
+	HELP_SHOW("first aid");
+	CHECK(st->UBS_help & 64);
+	step(560);
+	HELP_POLL(561, 128);
+	HELP_SHOW("chapter");
+	CHECK(st->UBS_help & 128);
+	step(562);
+	HELP_POLL(563, 256);
+	HELP_SHOW("article");
+	CHECK(st->UBS_help & 256);
+	/* the TOC chosen in the list */
+	step(564);
+	HELP_POLL(565, 512);
+	HELP_SHOW("TOC chosen");
+	CHECK(st->UBS_help & 512);
+	/* to the chapter and jumped back */
+	step(566);
+	HELP_POLL(567, 1024);
+	HELP_SHOW("jumped back");
+	CHECK(st->UBS_help & 1024);
+	step(568);
+	HELP_POLL(569, 2048);
+	HELP_SHOW("closed");
+	CHECK(st->UBS_help & 2048);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }
