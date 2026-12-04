@@ -187,8 +187,21 @@ typedef struct ghal_irq_source ghal_irq_source;
 enum {
     GHAL_IRQ_TICK = 0,      /* scheduler tick (dos32: IRQ0 / PIT) */
     GHAL_IRQ_INPUT = 1,     /* ghal_input has events (every host) */
-    GHAL_IRQ_AUDIO = 2      /* ghal_audio has room (hosts with it) */
+    GHAL_IRQ_AUDIO = 2,     /* ghal_audio has room (hosts with it) */
+    GHAL_IRQ_SERIAL = 3,    /* a ghal_serial port has events (hosts
+                             * with it) */
+    GHAL_IRQ_PARALLEL = 4   /* a ghal_parallel port took data (hosts
+                             * with it) */
 };
+/* A hardware interrupt line (0-15) of the PCs' interrupt controllers;
+ * only where ghal_caps() has GHAL_CAP_HW_IRQ (dos32).  The first handler
+ * of a line hooks its vector and unmasks the line, the last one detached
+ * masks it as it was and gives the vector back.  The handlers run with
+ * interrupts off, inside ghal_crit; GHAL sends the end of interrupt to
+ * the controller(s) after them.  A line is not shared with the handler
+ * that was there before (no chaining). */
+#define GHAL_IRQ_HW(line)   (0x100 + (line))
+#define GHAL_IRQ_HW_LINES   16
 
 ghal_status ghal_irq_attach(int source, ghal_irq_handler fn, void *ctx,
                             ghal_irq_source **out);
@@ -538,6 +551,140 @@ uint64_t    ghal_audio_underruns(ghal_audio *a);
 void        ghal_audio_set_tap(ghal_audio *a, ghal_audio_tap fn, void *ctx);
 /* "pipewire", "null" */
 const char *ghal_audio_backend(ghal_audio *a);
+
+/* ---------------------------------------------------------------------
+ * ghal_io -- the I/O ports and the BIOS data area of a PC, for the
+ * drivers of PC hardware (the serial and parallel port drivers on
+ * dos32).  Only where ghal_caps() has GHAL_CAP_HW_IRQ; elsewhere a read
+ * gives 0xff (no device), a write does nothing and the BIOS data area
+ * reads as zeros.
+ * ------------------------------------------------------------------- */
+
+uint8_t     ghal_io_in8(uint16_t port);
+void        ghal_io_out8(uint16_t port, uint8_t value);
+/* The word at 0040:offset (BIOS_SERIAL_PORTS 0, BIOS_PRINTER_PORTS 8) */
+uint16_t    ghal_bios_word(unsigned offset);
+
+/* ---------------------------------------------------------------------
+ * ghal_serial -- a serial port of the host (GHAL-Concept.md section 5),
+ * for the serial driver where there is no UART of its own to program
+ * (Linux: a tty device, termios).
+ *
+ * GHAL keeps a receive and a transmit ring per port and a host thread
+ * that moves the bytes between them and the device.  Whenever something
+ * happens (bytes came in, the transmit ring took bytes out, a modem
+ * input line changed, a line error, ghal_serial_kick) the handlers of
+ * GHAL_IRQ_SERIAL run, as the UART's interrupt did; ghal_serial_events
+ * tells each port's handler what happened to its port.  The rings never
+ * block GEOS: what does not fit is not taken.  When the receive ring is
+ * full, GHAL stops reading the device (the host's own buffers and flow
+ * control hold the rest).  Flow control (XON/XOFF, RTS/CTS) is the
+ * driver's business, as with a UART: the host does none.
+ *
+ * Modem lines: where the device has none (a pty), ghal_serial_get_modem
+ * says CTS, DSR and DCD are up and ghal_serial_set_modem does nothing.
+ * Line errors are not reported yet (GHAL_SERIAL_ERROR never comes).
+ * Not on dos32 (there the driver programs the UART through ghal_io):
+ * GHAL_ERR_UNSUPPORTED.
+ * ------------------------------------------------------------------- */
+
+typedef struct ghal_serial ghal_serial;
+
+enum {                      /* ghal_serial_events */
+    GHAL_SERIAL_RX     = 1u << 0,   /* bytes came in */
+    GHAL_SERIAL_TX     = 1u << 1,   /* the transmit ring has more room,
+                                     * or ghal_serial_kick */
+    GHAL_SERIAL_MODEM  = 1u << 2,   /* a modem input line changed */
+    GHAL_SERIAL_ERROR  = 1u << 3    /* a line error (*errors) */
+};
+enum {                      /* modem lines */
+    GHAL_SERIAL_DTR = 1u << 0,      /* outputs */
+    GHAL_SERIAL_RTS = 1u << 1,
+    GHAL_SERIAL_CTS = 1u << 4,      /* inputs */
+    GHAL_SERIAL_DSR = 1u << 5,
+    GHAL_SERIAL_RI  = 1u << 6,
+    GHAL_SERIAL_DCD = 1u << 7
+};
+enum {                      /* line errors */
+    GHAL_SERIAL_OVERRUN = 1u << 1,
+    GHAL_SERIAL_PARITY  = 1u << 2,
+    GHAL_SERIAL_FRAMING = 1u << 3,
+    GHAL_SERIAL_BREAK   = 1u << 4
+};
+enum {                      /* parity */
+    GHAL_SERIAL_PARITY_NONE = 0,
+    GHAL_SERIAL_PARITY_ODD,
+    GHAL_SERIAL_PARITY_EVEN,
+    GHAL_SERIAL_PARITY_MARK,
+    GHAL_SERIAL_PARITY_SPACE
+};
+
+/* path: the host device (a tty).  Raw mode, 9600 baud, 8 bits, no
+ * parity, one stop bit; DTR and RTS as the device has them until
+ * ghal_serial_set_modem.  GHAL_ERR_INVAL if it is not a terminal. */
+ghal_status ghal_serial_open(const char *path, ghal_serial **out);
+void        ghal_serial_close(ghal_serial *s);
+/* baud: bits per second (the nearest the host has); bits 5-8; stop 1
+ * or 2; brk: send a break while non-zero */
+ghal_status ghal_serial_set_format(ghal_serial *s, uint32_t baud,
+                                   unsigned bits, unsigned parity,
+                                   unsigned stop, int brk);
+/* the outputs (GHAL_SERIAL_DTR, GHAL_SERIAL_RTS) */
+void        ghal_serial_set_modem(ghal_serial *s, unsigned lines);
+/* the inputs (GHAL_SERIAL_CTS, DSR, RI, DCD) as they are now */
+unsigned    ghal_serial_get_modem(ghal_serial *s);
+/* Up to n bytes into the transmit ring; returns how many. */
+size_t      ghal_serial_write(ghal_serial *s, const void *p, size_t n);
+/* Room in the transmit ring; bytes in it the device has not taken. */
+size_t      ghal_serial_tx_room(ghal_serial *s);
+size_t      ghal_serial_tx_pending(ghal_serial *s);
+/* Up to n bytes out of the receive ring; returns how many. */
+size_t      ghal_serial_read(ghal_serial *s, void *p, size_t n);
+size_t      ghal_serial_rx_avail(ghal_serial *s);
+/* What happened since the last call (GHAL_SERIAL_RX ...), cleared;
+ * errors (may be NULL): the line errors with GHAL_SERIAL_ERROR. */
+unsigned    ghal_serial_events(ghal_serial *s, unsigned *errors);
+/* Empty the rings (rx, tx non-zero) and the host's queues. */
+void        ghal_serial_flush(ghal_serial *s, int rx, int tx);
+/* GHAL_IRQ_SERIAL soon, with GHAL_SERIAL_TX for this port: the
+ * transmitter interrupt a UART gives when it is enabled.  May be called
+ * inside ghal_crit and from a handler. */
+void        ghal_serial_kick(ghal_serial *s);
+
+/* ---------------------------------------------------------------------
+ * ghal_parallel -- a printer port of the host (GHAL-Concept.md section
+ * 5), for the parallel driver where there is no port of its own to
+ * program (Linux: a printer device such as /dev/usb/lp0, or a file).
+ *
+ * GHAL keeps a ring and a host thread that writes it to the device.
+ * Whenever the thread wrote some of it, the handlers of
+ * GHAL_IRQ_PARALLEL run, as the printer's acknowledge interrupt did.
+ * Not on dos32 (there the driver programs the port through ghal_io):
+ * GHAL_ERR_UNSUPPORTED.
+ * ------------------------------------------------------------------- */
+
+typedef struct ghal_parallel ghal_parallel;
+
+enum {                      /* ghal_parallel_status */
+    GHAL_PARALLEL_BUSY    = 1u << 0,    /* the device takes nothing now */
+    GHAL_PARALLEL_OFFLINE = 1u << 1,
+    GHAL_PARALLEL_NOPAPER = 1u << 2,
+    GHAL_PARALLEL_ERROR   = 1u << 3,    /* the printer says error */
+    GHAL_PARALLEL_FAILED  = 1u << 4     /* writing failed for good */
+};
+
+/* path: the device or file (a file is appended to, created if need
+ * be). */
+ghal_status ghal_parallel_open(const char *path, ghal_parallel **out);
+/* drain: write what is in the ring first (else it is dropped) */
+void        ghal_parallel_close(ghal_parallel *p, int drain);
+/* Up to n bytes into the ring; returns how many. */
+size_t      ghal_parallel_write(ghal_parallel *p, const void *b, size_t n);
+size_t      ghal_parallel_room(ghal_parallel *p);
+size_t      ghal_parallel_pending(ghal_parallel *p);
+/* GHAL_PARALLEL_BUSY ...: what the device says (a file: nothing) and
+ * GHAL_PARALLEL_FAILED after a failed write */
+unsigned    ghal_parallel_status(ghal_parallel *p);
 
 #ifdef __cplusplus
 }

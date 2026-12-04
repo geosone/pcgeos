@@ -279,6 +279,37 @@ and sample streams there.
 (`PIPEWIRE_PROPS='{ node.autoconnect = false node.always-process = true }'`),
 which the server's dummy driver drives: the backend runs for real and
 nothing is heard. The test sets that itself, however it is run.
+### 4.9 Serial and parallel ports (implemented 2026-12-04)
+
+The serial and parallel drivers (`Driver/Stream/Serial`, `Parallel`) are
+one C driver each for every host; only the routines that touch the
+hardware differ (Port32/ABI.md 13aw).
+
+- **dos32** keeps the PC's ports ("DOS stays DOS"): `ghal_io_in8`,
+  `ghal_io_out8` (I/O ports) and `ghal_bios_word` (the BIOS data area:
+  the tables of COM and LPT ports) let the drivers program the UARTs and
+  printer ports themselves; their interrupts are the new sources
+  `GHAL_IRQ_HW(line)` (lines 0 to 15 but 0 and 2): GHAL hooks the
+  vector, unmasks the line (and the cascade), runs the handlers inside
+  `ghal_crit` and sends the end of interrupt. The previous handler is not
+  chained.
+- **Other hosts** have no UART and no printer port of their own;
+  `ghal_serial` and `ghal_parallel` give GEOS the host's devices:
+  - `ghal_serial`: a terminal device (termios). A thread of GHAL moves
+    the bytes between the device and two rings and polls the modem
+    inputs; it raises `GHAL_IRQ_SERIAL` when data came, room was made, a
+    modem input changed or there was an error. Format, speed, break,
+    DTR and RTS are set on the device.
+  - `ghal_parallel`: a printer device or a plain file (appended to,
+    created if missing). A thread writes the ring to it and raises
+    `GHAL_IRQ_PARALLEL` as the ring empties, as the printer port's
+    acknowledge interrupt did; the status (busy, off line, no paper,
+    error) comes from `LPGETSTATUS` where the device has it.
+  - Which device a GEOS port is comes from the ini file: `[serial]
+    device1` ... `device8` (COM1 ... COM8) and `[parallel] device1` ...
+    `device4` (LPT1 ... LPT4); nothing is probed.
+  - On dos32 these two are stubs (`GHAL_ERR_UNSUPPORTED`).
+
 ## 5. Driver sets per host
 
 | Driver class | `dos32` (from today's DOS parts, 32-bit) | `linux` | `win32/64` | `gonware` (later) |
@@ -287,7 +318,7 @@ nothing is heard. The test sets that itself, however it is run.
 | Keyboard | `Driver/Keyboard` (int 9, layouts) | driver on `ghal_input` | same | same |
 | Mouse | PS/2, serial (`Driver/Mouse`) | driver on `ghal_input` | same | same |
 | File system | **IFS/DOS** (+ MS7/LFN), IFS/GEOS | **HostFS** on `ghal_fs` | HostFS | HostFS (NSS) |
-| Serial/parallel | `Driver/Stream/Serial`, `Parallel` | termios / CUPS file | COM API | – |
+| Serial/parallel | `Driver/Stream/Serial`, `Parallel` (C, UART/LPT through `ghal_io`, `GHAL_IRQ_HW`) | same drivers on `ghal_serial` (termios) / `ghal_parallel` (device or file), [serial]/[parallel] `deviceN`; printing also CUPS | COM API | – |
 | Sound | SoundBlaster (+ new AC'97) | on `ghal_audio` | same | GWSOUND |
 | Power | APM / hltpwr | NoPower | NoPower | ACPI via host |
 | Swap, task switcher | **dropped** (DPMI memory is enough; the task switcher is a DOS legacy) | dropped | dropped | dropped |

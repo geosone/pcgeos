@@ -45,3 +45,11 @@ if(GEOS_HOST STREQUAL "linux")
     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(driver.hostsnd test_hostsnd)
 endif()
+
+# the C serial driver (Driver/Stream/Serial) with a pseudo terminal of
+# the host as COM1 ([serial] device1), the test at its far end
+if(GEOS_HOST STREQUAL "linux")
+  geos_test_program(test_serial EMBED stream serial LIBS geos_kernel util
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(driver.serial test_serial)
+endif()

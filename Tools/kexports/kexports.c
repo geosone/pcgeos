@@ -72,6 +72,16 @@ static const char *const ghalExports[] = {
     "ghal_audio_open", "ghal_audio_close", "ghal_audio_pause",
     "ghal_audio_room", "ghal_audio_write", "ghal_audio_played",
     "ghal_audio_underruns", "ghal_audio_set_tap", "ghal_audio_backend",
+    /* the serial and parallel drivers (Driver/Stream/Serial, Parallel):
+     * the PC's ports on dos32, the host's ports elsewhere */
+    "ghal_io_in8", "ghal_io_out8", "ghal_bios_word", "ghal_caps",
+    "ghal_serial_open", "ghal_serial_close", "ghal_serial_set_format",
+    "ghal_serial_set_modem", "ghal_serial_get_modem", "ghal_serial_write",
+    "ghal_serial_tx_room", "ghal_serial_tx_pending", "ghal_serial_read",
+    "ghal_serial_rx_avail", "ghal_serial_events", "ghal_serial_flush",
+    "ghal_serial_kick",
+    "ghal_parallel_open", "ghal_parallel_close", "ghal_parallel_write",
+    "ghal_parallel_room", "ghal_parallel_pending", "ghal_parallel_status",
     NULL
 };
 /* gcc and clang require these of a freestanding environment */

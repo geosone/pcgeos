@@ -9396,8 +9396,7 @@ Port32:
   and `serialDr.def`, in C in `CInclude/Internal/parallDrFn.h` and
   `serialDrFn.h` (named so that they do not hide `CInclude/parallDr.h`
   and `serialDr.h` where `CInclude/Internal` comes first in the include
-  path). The drivers themselves are not ported yet: until they are, a
-  job to such a port ends with `SERROR_NO_PORT_DRIVER`.
+  path). The drivers are 13aw.
 - **The drivers' notifications:** every port gives its driver
   `StreamErrorHandler` as the error notifier (`SNM_ROUTINE`, a
   `StreamGeneralNotifyRoutine`, the queue's chunk handle as the data).
@@ -9433,6 +9432,90 @@ Port32:
   job (aborted, the port closed with discard, the output cut short); a
   printer off line at the start; a job to COM1 (format, flow control,
   both notifiers, the threshold, what comes in read and dropped).
+
+## 13aw. The serial and parallel drivers (`Driver/Stream/Serial`, `Driver/Stream/Parallel`)
+
+- **Beside the asm:** `serialMain.c`, `serialInit.c`, `serialInt.c`,
+  `serialHighSpeed.c` (with `serial.h`, the C form of `serial.def`)
+  build `serial.geo` (`serial32.gp`). The stream driver is linked as a
+  library (`library stream`, `strDrInt.h`), not loaded as a driver: the
+  serial driver calls `StreamStrategy`, `StreamNotify`,
+  `StreamReadDataNotify`, `StreamWriteDataNotify`, `StreamShutdown` and
+  `StreamFree` directly, as the C sound driver does. Function names that
+  `CInclude/serialDr.h` already has as library wrappers
+  (`SerialOpen` ...) are `SerialDr...` in the driver.
+- **One driver, two kinds of hardware:**
+  - `dos32` programs the 8250/16550 UARTs as the asm did ("DOS stays
+    DOS"): the registers through `ghal_io_in8` / `ghal_io_out8`, the
+    BIOS's table of COM ports through `ghal_bios_word`, the interrupt
+    of each vector as `GHAL_IRQ_HW(irq)` (`ghal_irq_attach`; GHAL hooks
+    the line, unmasks it at the PIC and sends the end of interrupt; the
+    previous handler is not chained). The interrupt level is still found
+    at the first open by making the UART interrupt (`SerialCheckPort`).
+  - The other hosts use `ghal_serial` (`ghal.h`, `Ghal/Posix/
+    ghal_port_posix.c`, termios): a port is a terminal device of the
+    host, named by the ini file. A thread of GHAL moves the bytes
+    between the device and two rings (4096 bytes in, 64 out) and raises
+    `GHAL_IRQ_SERIAL` when something happened (data in, room out, a
+    modem input changed, a line error); the port's handler
+    (`SerialHostInt`) calls the same handlers as the UART's interrupt,
+    with the line status the rings give (`SS_DATA_AVAIL`, `SS_THRE`,
+    `SS_TSRE`). Turning the transmit interrupt on is
+    `ghal_serial_kick`, as a UART interrupts at once. No 8250 is
+    emulated.
+- **The ini file (not `dos32`):**
+
+  ```
+  [serial]
+  device1 = /dev/ttyUSB0   ; COM1 (device1 ... device8: COM1 ... COM8)
+  device2 = /dev/pts/7     ; COM2: a pseudo terminal
+  port2 = -1               ; as on DOS: the port is off
+  ```
+
+  Only ports with a device are in the device map; nothing is probed
+  (a device that cannot be opened fails the open: `STREAM_NO_DEVICE`).
+  Such a port's `SPD_base` is its number (1 ... 8), its interrupt level
+  0. `[media] comN` works as on DOS. `DR_SERIAL_DEFINE_PORT` takes that
+  number as the base and cannot make ports without a device.
+- **The format and the outputs** go to termios: the divisor as
+  115200 / divisor baud (the nearest speed termios has), 5 to 8 bits,
+  parity none/odd/even/mark/space (`CMSPAR`), one or two stop bits,
+  break (`TIOCSBRK`); DTR and RTS through `TIOCMSET`. The modem inputs
+  (CTS, DSR, RI, DCD) are polled every 50 ms with `TIOCMGET`; a device
+  without them (a pty) shows CTS, DSR and DCD up. A port has 9600 8N1
+  when it is opened (a host device keeps no state worth restoring); the
+  close sets 9600 8N1 again.
+- **Data structures:** `SerialPortData` with C pointers (streams as
+  `StreamToken`, the vector, the next port, the other port's data) and
+  the kernel's `Semaphore` for the open; `SPD_handlers` points at
+  `QuickHandlerTbl` or `FcHandlerTbl` as the NEW_ISR code had it. The
+  stream's `SD_unbalanced` bookkeeping is not needed:
+  `StreamGetByteNB` / `StreamPutByteNB` do the semaphore themselves.
+  The lingering close is woken with `KSemV(&SD_closing)`.
+- **Not taken over:** the old interrupt handler (not NEW_ISR), the
+  interrupt statistics and log, the Zoomer and the infrared dongles,
+  the DBCS/WIN32 variants. The asm's notifications ran with interrupts
+  on; in C they run in the handler, inside `ghal_crit` (dos32: with
+  interrupts off).
+- **Asm behaviour kept on purpose:** `SM_RAW` without hardware flow
+  control turns flow control off both ways and `SM_RARE`/`SM_COOKED` do
+  not turn it on again (`DR_SERIAL_ENABLE_FLOW_CONTROL` does); bytes
+  that find the input stream full are dropped (`SNN_INPUT_FULL`); an
+  active open takes over what a passive port received since its last
+  flush; `DR_SERIAL_SET_BUFFER_SIZE` returns its errors in ax.
+- **Known limits (not dos32):** a passive port that is preempted gives
+  up the host device and the active open opens it again (bytes in the
+  ring of GHAL at that moment are lost); no line errors come from
+  termios (parity marking is not on).
+- **Test:** `driver.serial` (`test_serial`, Linux): COM1 is a pseudo
+  terminal of the host, the test its far end. The device map (COM3
+  with a missing device fails at the open); format and speed (seen in
+  the pty's termios), DTR/RTS, the modem notifier; writes longer than
+  the buffer, `WRITE_BYTE`; a reader data notifier with a threshold,
+  `READ`, `READ_BYTE`, `QUERY`; XON/XOFF obeyed and made at the
+  high-water mark, raw mode passing them as data; a passive open
+  preempted and running again (its notifier told), its flush; the
+  media; `SET_BUFFER_SIZE` keeping the data; a lingering close.
 
 ## 14. Open
 

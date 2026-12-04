@@ -8,7 +8,8 @@ target_include_directories(ghal PUBLIC ${PROJECT_SOURCE_DIR}/CInclude
 target_sources(ghal PRIVATE Common/ghal_input.c Common/ghal_hid_linux.c)
 
 if(GEOS_HOST STREQUAL "linux")
-  target_sources(ghal PRIVATE Posix/ghal_posix.c Posix/ghal_fs_posix.c Elf/ghal_module_elf.c)
+  target_sources(ghal PRIVATE Posix/ghal_posix.c Posix/ghal_fs_posix.c
+                              Posix/ghal_port_posix.c Elf/ghal_module_elf.c)
   find_package(Threads REQUIRED)
   target_link_libraries(ghal PUBLIC Threads::Threads)
   # ghal_display: X11 where its libraries are there for the target (not
@@ -81,6 +82,7 @@ int main(void) { pw_init(0, 0); return 0; }" GHAL_HAVE_PIPEWIRE)
   message(STATUS "ghal_audio: ${_audio}")
 elseif(GEOS_HOST STREQUAL "dos32")
   target_sources(ghal PRIVATE Dos32/ghal_dos32.c Dos32/ghal_fs_dos.c
+                              Dos32/ghal_port_dos.c
                               Display/ghal_display_null.c
                               Audio/ghal_audio_none.c)
   # geodes are DXE3 modules (dxe3gen); the Watcom build has no loader

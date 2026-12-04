@@ -16,7 +16,9 @@
  *   ghal_crit      cli / sti with nesting.
  *   ghal_hostlock  nesting count only (single CPU, no host threads).
  *   ghal_irq       GHAL_IRQ_TICK on IRQ0: the PIT is reprogrammed to the
- *                  tick rate and the BIOS handler is chained at 18.2 Hz.
+ *                  tick rate and the BIOS handler is chained at 18.2 Hz;
+ *                  GHAL_IRQ_HW: the other hardware lines (not chained).
+ *   ghal_io        ghal_port_dos.c.
  *   ghal_fault     DPMI exception handlers (0203h); no fault address.
  */
 #include "ghal.h"
@@ -478,7 +480,7 @@ struct ghal_irq_source {
     void                   *ctx;
 };
 
-#define MAX_SOURCES 8
+#define MAX_SOURCES 16
 static struct ghal_irq_source sources[MAX_SOURCES];
 static struct ghal_irq_source *volatile tick_list;
 static struct ghal_irq_source *volatile input_list; /* GHAL_IRQ_INPUT */
@@ -628,9 +630,12 @@ static void irq0_unhook(void)
  * with our vector installed or the PIT in a mode the BIOS does not use. */
 static void fault_uninstall(void);
 
+static void hw_cleanup(void);
+
 static void dos32_cleanup(void)
 {
     fault_uninstall();
+    hw_cleanup();
     irq0_unhook();
     pit_restore();
 }
@@ -663,6 +668,184 @@ static int irq0_hook(void)
     return 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* ghal_irq: hardware lines (GHAL_IRQ_HW)                             */
+/*                                                                    */
+/* One protected-mode handler per line (the DPMI host reflects a      */
+/* hardware interrupt to it also when it comes in real mode); it runs */
+/* the line's handlers like irq0_work and sends the EOI.  Line 0 is   */
+/* GHAL_IRQ_TICK's, line 2 the cascade.                               */
+/* ------------------------------------------------------------------ */
+
+#define PIC1_MASK     0x21
+#define PIC2_CMD      0xa0
+#define PIC2_MASK     0xa1
+
+static struct ghal_irq_source *volatile hw_list[GHAL_IRQ_HW_LINES];
+static unsigned char hw_was_masked[GHAL_IRQ_HW_LINES];
+
+static int hw_vector(int line)
+{
+    return line < 8 ? 0x08 + line : 0x70 + (line - 8);
+}
+
+static void hw_work(int line)
+{
+    struct ghal_irq_source *s;
+    crit_depth++;                   /* we run with interrupts off */
+    irq_depth++;
+    for (s = hw_list[line]; s; s = s->next)
+        s->fn(s->ctx);
+    irq_depth--;
+    crit_depth--;
+    if (line >= 8)
+        outp(PIC2_CMD, PIC_EOI);
+    outp(PIC1_CMD, PIC_EOI);
+}
+
+#ifdef __DJGPP__
+static _go32_dpmi_seginfo hw_old[GHAL_IRQ_HW_LINES], hw_new[GHAL_IRQ_HW_LINES];
+
+#define HW_HANDLER(n) static void hw_handler##n(void) { hw_work(n); }
+HW_HANDLER(1) HW_HANDLER(3) HW_HANDLER(4) HW_HANDLER(5) HW_HANDLER(6)
+HW_HANDLER(7) HW_HANDLER(8) HW_HANDLER(9) HW_HANDLER(10) HW_HANDLER(11)
+HW_HANDLER(12) HW_HANDLER(13) HW_HANDLER(14) HW_HANDLER(15)
+static void (*const hw_handlers[GHAL_IRQ_HW_LINES])(void) = {
+    0, hw_handler1, 0, hw_handler3, hw_handler4, hw_handler5, hw_handler6,
+    hw_handler7, hw_handler8, hw_handler9, hw_handler10, hw_handler11,
+    hw_handler12, hw_handler13, hw_handler14, hw_handler15
+};
+
+static int hw_hook(int line)
+{
+    _go32_dpmi_get_protected_mode_interrupt_vector(hw_vector(line),
+                                                   &hw_old[line]);
+    hw_new[line].pm_offset = (unsigned long)hw_handlers[line];
+    hw_new[line].pm_selector = _go32_my_cs();
+    if (_go32_dpmi_allocate_iret_wrapper(&hw_new[line]) != 0)
+        return 0;
+    _go32_dpmi_set_protected_mode_interrupt_vector(hw_vector(line),
+                                                   &hw_new[line]);
+    return 1;
+}
+
+static void hw_unhook(int line)
+{
+    _go32_dpmi_set_protected_mode_interrupt_vector(hw_vector(line),
+                                                   &hw_old[line]);
+    _go32_dpmi_free_iret_wrapper(&hw_new[line]);
+}
+#else
+static void (__interrupt __far *hw_old[GHAL_IRQ_HW_LINES])(void);
+
+#pragma off (check_stack)
+#define HW_HANDLER(n) \
+    static void __interrupt __far hw_handler##n(void) { hw_work(n); }
+HW_HANDLER(1) HW_HANDLER(3) HW_HANDLER(4) HW_HANDLER(5) HW_HANDLER(6)
+HW_HANDLER(7) HW_HANDLER(8) HW_HANDLER(9) HW_HANDLER(10) HW_HANDLER(11)
+HW_HANDLER(12) HW_HANDLER(13) HW_HANDLER(14) HW_HANDLER(15)
+#pragma on (check_stack)
+static void (__interrupt __far *const hw_handlers[GHAL_IRQ_HW_LINES])(void) = {
+    0, hw_handler1, 0, hw_handler3, hw_handler4, hw_handler5, hw_handler6,
+    hw_handler7, hw_handler8, hw_handler9, hw_handler10, hw_handler11,
+    hw_handler12, hw_handler13, hw_handler14, hw_handler15
+};
+
+static int hw_hook(int line)
+{
+    hw_old[line] = _dos_getvect(hw_vector(line));
+    _dos_setvect(hw_vector(line), hw_handlers[line]);
+    return 1;
+}
+
+static void hw_unhook(int line)
+{
+    _dos_setvect(hw_vector(line), hw_old[line]);
+}
+#endif
+
+/* the mask bit of a line in its controller */
+static void hw_mask(int line, int masked)
+{
+    int port = line < 8 ? PIC1_MASK : PIC2_MASK;
+    unsigned bit = 1u << (line & 7);
+    unsigned m = inp(port);
+    outp(port, masked ? (m | bit) : (m & ~bit));
+}
+
+static void hw_cleanup(void)
+{
+    int line;
+    for (line = 0; line < GHAL_IRQ_HW_LINES; line++)
+        if (hw_list[line]) {
+            hw_list[line] = NULL;
+            hw_mask(line, hw_was_masked[line]);
+            hw_unhook(line);
+        }
+}
+
+static ghal_status hw_attach(int line, ghal_irq_handler fn, void *ctx,
+                             ghal_irq_source **out)
+{
+    struct ghal_irq_source *s = NULL;
+    int i;
+    if (line < 0 || line >= GHAL_IRQ_HW_LINES || line == 0 || line == 2)
+        return GHAL_ERR_INVAL;
+    ensure_cleanup();
+    ghal_crit_enter();
+    for (i = 0; i < MAX_SOURCES; i++)
+        if (!sources[i].fn) {
+            s = &sources[i];
+            break;
+        }
+    if (!s) {
+        ghal_crit_leave();
+        return GHAL_ERR_NOMEM;
+    }
+    s->fn = fn;
+    s->ctx = ctx;
+    if (!hw_list[line]) {
+        int port = line < 8 ? PIC1_MASK : PIC2_MASK;
+        if (!hw_hook(line)) {
+            s->fn = NULL;
+            ghal_crit_leave();
+            return GHAL_ERR_HOST;
+        }
+        hw_was_masked[line] = (inp(port) >> (line & 7)) & 1;
+        s->next = NULL;
+        hw_list[line] = s;
+        hw_mask(line, 0);
+        if (line >= 8)
+            hw_mask(2, 0);          /* the cascade */
+    } else {
+        s->next = hw_list[line];
+        hw_list[line] = s;
+    }
+    ghal_crit_leave();
+    *out = s;
+    return GHAL_OK;
+}
+
+/* ghal_irq_detach of a hardware line's handler; 0 if it is none */
+static int hw_detach(struct ghal_irq_source *src)
+{
+    struct ghal_irq_source **pp;
+    int line;
+    for (line = 0; line < GHAL_IRQ_HW_LINES; line++)
+        for (pp = (struct ghal_irq_source **)&hw_list[line]; *pp;
+             pp = &(*pp)->next)
+            if (*pp == src) {
+                *pp = src->next;
+                src->fn = NULL;
+                if (!hw_list[line]) {
+                    hw_mask(line, hw_was_masked[line]);
+                    hw_unhook(line);
+                }
+                return 1;
+            }
+    return 0;
+}
+
 ghal_status ghal_irq_attach(int source, ghal_irq_handler fn, void *ctx,
                             ghal_irq_source **out)
 {
@@ -672,6 +855,8 @@ ghal_status ghal_irq_attach(int source, ghal_irq_handler fn, void *ctx,
         *out = NULL;
     if (!fn || !out)
         return GHAL_ERR_INVAL;
+    if (source >= GHAL_IRQ_HW(0) && source < GHAL_IRQ_HW(GHAL_IRQ_HW_LINES))
+        return hw_attach(source - GHAL_IRQ_HW(0), fn, ctx, out);
     if (source != GHAL_IRQ_TICK && source != GHAL_IRQ_INPUT)
         return GHAL_ERR_UNSUPPORTED;
     ghal_crit_enter();
@@ -713,6 +898,10 @@ ghal_status ghal_irq_detach(ghal_irq_source *src)
     if (!src)
         return GHAL_ERR_INVAL;
     ghal_crit_enter();
+    if (hw_detach(src)) {
+        ghal_crit_leave();
+        return GHAL_OK;
+    }
     for (pp = (struct ghal_irq_source **)&input_list; *pp; pp = &(*pp)->next)
         if (*pp == src) {
             *pp = src->next;

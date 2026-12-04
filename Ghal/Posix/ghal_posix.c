@@ -1,9 +1,10 @@
 /*
  * ghal_posix.c -- GHAL backend for POSIX hosts (linux; later other Unix).
  *
- * Implements the whole of ghal.h but ghal_fs, ghal_module, ghal_display
- * and ghal_input.  ghal_irq offers GHAL_IRQ_TICK, GHAL_IRQ_INPUT and
- * GHAL_IRQ_AUDIO.
+ * Implements the whole of ghal.h but ghal_fs, ghal_module, ghal_display,
+ * ghal_input, ghal_audio and the ports (ghal_port_posix.c).  ghal_irq
+ * offers GHAL_IRQ_TICK, GHAL_IRQ_INPUT, GHAL_IRQ_AUDIO, GHAL_IRQ_SERIAL
+ * and GHAL_IRQ_PARALLEL.
  */
 #define _GNU_SOURCE 1   /* MAP_ANONYMOUS, _SC_AVPHYS_PAGES */
 
@@ -527,14 +528,18 @@ struct ghal_irq_source {
 static struct ghal_irq_source *tick_list;
 static struct ghal_irq_source *input_list;  /* GHAL_IRQ_INPUT */
 static struct ghal_irq_source *audio_list;  /* GHAL_IRQ_AUDIO */
+static struct ghal_irq_source *serial_list; /* GHAL_IRQ_SERIAL */
+static struct ghal_irq_source *parallel_list; /* GHAL_IRQ_PARALLEL */
 
 /* the list of a source raised by ghal_irq_raise, else NULL */
 static struct ghal_irq_source **raised_list(int source)
 {
     switch (source) {
-    case GHAL_IRQ_INPUT: return &input_list;
-    case GHAL_IRQ_AUDIO: return &audio_list;
-    default:             return NULL;
+    case GHAL_IRQ_INPUT:    return &input_list;
+    case GHAL_IRQ_AUDIO:    return &audio_list;
+    case GHAL_IRQ_SERIAL:   return &serial_list;
+    case GHAL_IRQ_PARALLEL: return &parallel_list;
+    default:                return NULL;
     }
 }
 static unsigned  tick_hz = 60;          /* GEOS default */
@@ -633,21 +638,20 @@ ghal_status ghal_irq_detach(ghal_irq_source *src)
     if (!src)
         return GHAL_ERR_INVAL;
     ghal_crit_enter();
-    for (pp = &input_list; *pp; pp = &(*pp)->next) {
-        if (*pp == src) {
-            *pp = src->next;
-            ghal_crit_leave();
-            free(src);
-            return GHAL_OK;
-        }
-    }
-    for (pp = &audio_list; *pp; pp = &(*pp)->next) {
-        if (*pp == src) {
-            *pp = src->next;
-            ghal_crit_leave();
-            free(src);
-            return GHAL_OK;
-        }
+    {
+        static const int raised[] = {
+            GHAL_IRQ_INPUT, GHAL_IRQ_AUDIO, GHAL_IRQ_SERIAL,
+            GHAL_IRQ_PARALLEL
+        };
+        unsigned i;
+        for (i = 0; i < sizeof raised / sizeof raised[0]; i++)
+            for (pp = raised_list(raised[i]); *pp; pp = &(*pp)->next)
+                if (*pp == src) {
+                    *pp = src->next;
+                    ghal_crit_leave();
+                    free(src);
+                    return GHAL_OK;
+                }
     }
     ghal_crit_leave();
     pthread_mutex_lock(&tick_ctl);
