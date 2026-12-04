@@ -536,8 +536,14 @@ RevProtocol(const char *rev, long *major, long *minor)
     char    *text, *p;
 
     *major = *minor = 0;
-    if (rev == NULL || (text = GpReadFile(rev)) == NULL) {
+    if (rev == NULL) {
 	return;
+    }
+    if ((text = GpReadFile(rev)) == NULL) {
+	/* a .rev file that was asked for must be there: without it the
+	 * geode would silently get protocol 0.0 */
+	fprintf(stderr, "gpgeode: cannot read %s\n", rev);
+	exit(1);
     }
     for (p = text; *p != '\0'; ) {
 	if (p[0] == 'P' && isspace((unsigned char) p[1])) {
