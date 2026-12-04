@@ -48,6 +48,8 @@
 @include <Objects/colorC.goh>
 @include <ruler.goh>
 @include <pen.goh>
+@include <spool.goh>
+#include <library.h>
 @include <Internal/SpecUI/olItemGroupClass.goh>
 @include <Internal/SpecUI/olItemClass.goh>
 @include <Internal/SpecUI/olScrollListClass.goh>
@@ -451,6 +453,25 @@ typedef struct {
     sword		UBS_mpWin[4];
     sword		UBS_mpPos[2];
     sword		UBS_inkSel[4];
+    /* the PageSizeControl of the spool library (the "pzc" variant, 470
+     * to 480): UBS_pzc: 1 the spooler loaded and the controller made, 2
+     * its UI there; UBS_pzcVal: what it shows: the page type, the size
+     * list's selection, the paper orientation, the width, the height,
+     * the left margin; then its page size (MSG_PZC_GET_PAGE_SIZE): the
+     * width, the height, the layout, the left margin; UBS_pzcExp: the
+     * entries of the size list of Letter and of A4 (SpoolConvertPaper-
+     * Size), the default envelope's entry, width and height;
+     * UBS_pzcApply, UBS_pzcRep: the reports to the output (on apply),
+     * the last one (width, height, layout, left margin);
+     * UBS_pzcChanges: the reports of ATTR_PAGE_SIZE_CONTROL_UI_CHANGES;
+     * UBS_pzcMax: the width's maximum after MSG_PZC_SET_MAXIMUM_WIDTH */
+    word		UBS_pzc;
+    word		UBS_pzcVal[10];
+    word		UBS_pzcExp[5];
+    word		UBS_pzcApply;
+    word		UBS_pzcRep[4];
+    word		UBS_pzcChanges;
+    word		UBS_pzcMax;
 } UBState;
 
 UBState ubState;
@@ -879,6 +900,28 @@ static word ubQT[8], ubQTn;
 	MemUnlock(data);
     }
     @callsuper();
+}
+
+/* the output of the PageSizeControl (UBPzcOut) and the object told of
+ * every change of its UI (UBPzcChg): the page sizes reported */
+@class UBPzcOutClass, MetaClass;
+@endc
+@classdecl UBPzcOutClass;
+
+static optr ubPzcChg;	/* (UBPzcChg) */
+
+@method UBPzcOutClass, MSG_PRINT_REPORT_PAGE_SIZE
+{
+    (void) pself;
+    if (oself == ubPzcChg) {
+	ubState.UBS_pzcChanges++;
+	return;
+    }
+    ubState.UBS_pzcApply++;
+    ubState.UBS_pzcRep[0] = (word) psr->PSR_width;
+    ubState.UBS_pzcRep[1] = (word) psr->PSR_height;
+    ubState.UBS_pzcRep[2] = psr->PSR_layout.PL_paper;
+    ubState.UBS_pzcRep[3] = psr->PSR_margins.PCMP_left;
 }
 
 /* the output of the color selector: the colors it is told */
@@ -1653,6 +1696,21 @@ static word ubColorOuts;
 @object InkControlClass UBInkCtrl = {
 }
 @end UBInkUI;
+/* the dialog of the PageSizeControl of the spool library (made in step
+ * 470: the spooler is loaded in the "pzc" variant only), its output
+ * and the object told of every change */
+@start UBPzcUI, notDetachable;
+@object GenInteractionClass UBPzcDlg = {
+    GI_visMoniker = "Page Size";
+    GI_link = @UBPrimary;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    GII_visibility = GIV_DIALOG;
+}
+@object UBPzcOutClass UBPzcOut = {
+}
+@object UBPzcOutClass UBPzcChg = {
+}
+@end UBPzcUI;
 @start UBTabUI, notDetachable;
 @object GenInteractionClass UBTabDlg = {
     GI_visMoniker = "Tabs";
@@ -2596,6 +2654,8 @@ static optr UBInkToolList(void)
 {
     return @call UBInkCtrl::MSG_GEN_FIND_CHILD_AT_POSITION(0);
 }
+
+static void UBPzcStep(word step);	/* (the "pzc" variant) */
 
 @method UBProcessClass, MSG_UB_STEP
 {
@@ -8856,6 +8916,10 @@ static optr UBInkToolList(void)
 	UBReadInkOf(@UBPenMP);
 	break;
     }
+    case 470: case 471: case 472: case 473: case 474: case 475:
+    case 476: case 477: case 478: case 479: case 480:
+	UBPzcStep(step);
+	break;
     case 461:
 	(void) @call UBPenDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	if (!UBRealized(@UBPenDlg))
@@ -9314,6 +9378,216 @@ static optr UBInkToolList(void)
 	@call UBDocCtl::MSG_GEN_SET_USABLE(VUM_NOW);
 	@call UBPrimary::MSG_GEN_UPDATE_VISUAL(VUM_NOW);
 	UBClickMenu(0);
+	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The PageSizeControl of the spool library ("pzc")
+ * ------------------------------------------------------------------- */
+
+static GeodeHandle ubSpool;
+static optr ubPzc;
+
+/* the spool library's routines, by their entries (spool.gp) */
+#define UB_SPOOL_PZC_CLASS		4
+#define UB_SPOOL_GET_NUM_PAPER_SIZES	5
+#define UB_SPOOL_GET_PAPER_SIZE		7
+#define UB_SPOOL_CONVERT_PAPER_SIZE	8
+#define UB_SPOOL_SET_DOC_SIZE		21
+
+static void *UBSpoolEntry(word n)
+{
+    return ProcGetLibraryEntry(ubSpool, n);
+}
+
+/* UBPzcChild: a generic child of an object (by position) */
+static optr UBPzcChild(optr o, word n)
+{
+    return @call o::MSG_GEN_FIND_CHILD_AT_POSITION(n);
+}
+
+/* UBPzcDocSize: a document size to the controller's GCN list, as an
+ * application does it */
+static void UBPzcDocSize(word w, word h, word layout, word margin)
+{
+    PageSizeReport psr;
+    void (*setDocSize)(Boolean, PageSizeReport *) =
+	(void (*)(Boolean, PageSizeReport *))
+	UBSpoolEntry(UB_SPOOL_SET_DOC_SIZE);
+
+    memset(&psr, 0, sizeof(psr));
+    psr.PSR_width = w;
+    psr.PSR_height = h;
+    psr.PSR_layout.PL_paper = layout;
+    psr.PSR_margins.PCMP_left = psr.PSR_margins.PCMP_top =
+	psr.PSR_margins.PCMP_right = psr.PSR_margins.PCMP_bottom = margin;
+    setDocSize(TRUE, &psr);
+}
+
+/* UBPzcRead: what the controller shows and its page size */
+static void UBPzcRead(void)
+{
+    optr o, c = ubPzc;
+    PageSizeReport psr;
+    word *v = ubState.UBS_pzcVal;
+
+    if (!(ubState.UBS_pzc & 1))
+	return;
+    /* (its children, as its GenControlChildInfo has them: the type, the
+     * layout, the size list's group, the width, the height, the
+     * margins) */
+    if (@call c::MSG_GEN_COUNT_CHILDREN() != 6)
+	return;
+    ubState.UBS_pzc |= 2;
+    o = UBPzcChild(c, 0);
+    v[0] = @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    o = UBPzcChild(UBPzcChild(c, 2), 0);
+    v[1] = @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    o = UBPzcChild(UBPzcChild(UBPzcChild(c, 1), 0), 0);
+    v[2] = @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    o = UBPzcChild(c, 3);
+    v[3] = @call o::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    o = UBPzcChild(c, 4);
+    v[4] = @call o::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    o = UBPzcChild(UBPzcChild(UBPzcChild(c, 5), 0), 0);
+    v[5] = @call o::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    @call c::MSG_PZC_GET_PAGE_SIZE(&psr);
+    v[6] = (word) psr.PSR_width;
+    v[7] = (word) psr.PSR_height;
+    v[8] = psr.PSR_layout.PL_paper;
+    v[9] = psr.PSR_margins.PCMP_left;
+}
+
+/* UBPzcSetItem, UBPzcSetValue: a gadget of the controller set as the
+ * user does it (its status message to the controller) */
+static void UBPzcSetItem(optr o, word sel)
+{
+    @call o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+    @call o::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(TRUE);
+}
+
+static void UBPzcSetValue(optr o, word value)
+{
+    @call o::MSG_GEN_VALUE_SET_INTEGER_VALUE(value, FALSE);
+    @call o::MSG_GEN_VALUE_SEND_STATUS_MSG(TRUE);
+}
+
+/* UBPzcMake: the spooler loaded, its controller made in UBPzcDlg: its
+ * output UBPzcOut, every change of its UI to UBPzcChg, the margins too */
+static void UBPzcMake(void)
+{
+    GeodeLoadError e;
+    ClassStruct *cls;
+    word (*convert)(word, word, PageType);
+    PageSizeControlChanges *chg;
+    MemHandle b = OptrToHandle(@UBPzcDlg);
+    ChunkHandle ch;
+    NumPaperSizesInfo n;
+    PaperSizeInfo psi;
+
+    /* (from SYSTEM, where the test put it) */
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    ubSpool = GeodeUseLibrary("spool.geo", 0, 0, &e);
+    FilePopDir();
+    if (!ubSpool) {
+	ubState.UBS_pzcExp[0] = 0x8000 | e;	/* (the GeodeLoadError) */
+	return;
+    }
+    cls = (ClassStruct *) UBSpoolEntry(UB_SPOOL_PZC_CLASS);
+    convert = (word (*)(word, word, PageType))
+	UBSpoolEntry(UB_SPOOL_CONVERT_PAPER_SIZE);
+    ubState.UBS_pzcExp[0] = convert(612, 792, PT_PAPER);
+    ubState.UBS_pzcExp[1] = convert(595, 842, PT_PAPER);
+    ((void (*)(NumPaperSizesInfo *, PageType))
+     UBSpoolEntry(UB_SPOOL_GET_NUM_PAPER_SIZES))(&n, PT_ENVELOPE);
+    ubState.UBS_pzcExp[2] = n.NPSI_defaultSize;
+    ((void (*)(PaperSizeInfo *, word, PageType))
+     UBSpoolEntry(UB_SPOOL_GET_PAPER_SIZE))(&psi, n.NPSI_defaultSize,
+					   PT_ENVELOPE);
+    ubState.UBS_pzcExp[3] = psi.PSI_width;
+    ubState.UBS_pzcExp[4] = psi.PSI_height;
+    ObjLockObjBlock(b);
+    ch = ObjInstantiate(b, cls);
+    ubPzc = ConstructOptr(b, ch);
+    *(WordFlags *) ObjVarAddData(ubPzc, ATTR_GEN_CONTROL_REQUIRE_UI,
+				 sizeof(WordFlags)) = PSIZECF_MARGINS;
+    chg = ObjVarAddData(ubPzc, ATTR_PAGE_SIZE_CONTROL_UI_CHANGES,
+			sizeof(PageSizeControlChanges));
+    chg->PSCC_destination = ubPzcChg = @UBPzcChg;
+    chg->PSCC_message = MSG_PRINT_REPORT_PAGE_SIZE;
+    MemUnlock(b);
+    @call UBPzcDlg::MSG_GEN_ADD_CHILD(ubPzc, CCO_LAST);
+    /* (its Gen part built now) */
+    ObjLockObjBlock(b);
+    ((GenControlInstance *) ObjDerefGen(ubPzc))->GCI_output = @UBPzcOut;
+    MemUnlock(b);
+    @call ubPzc::MSG_GEN_SET_USABLE(VUM_NOW);
+    ubState.UBS_pzc |= 1;
+}
+
+static void UBPzcStep(word step)
+{
+    optr c = ubPzc;
+
+    switch (step) {
+    case 470:
+	/* the controller made, Letter (and margins of half an inch) the
+	 * document's size, the dialog up */
+	UBPzcMake();
+	if (!(ubState.UBS_pzc & 1))
+	    break;
+	UBPzcDocSize(612, 792, PT_PAPER, 36);
+	@call UBPzcDlg::MSG_GEN_INTERACTION_INITIATE();
+	break;
+    case 471:
+	UBPzcRead();
+	break;
+    case 472:
+	/* A4 of the size list */
+	UBPzcSetItem(UBPzcChild(UBPzcChild(c, 2), 0), ubState.UBS_pzcExp[1]);
+	UBPzcRead();
+	break;
+    case 473:
+	/* landscape */
+	UBPzcSetItem(UBPzcChild(UBPzcChild(UBPzcChild(c, 1), 0), 0), 1);
+	UBPzcRead();
+	break;
+    case 474:
+	/* a custom width */
+	UBPzcSetValue(UBPzcChild(c, 3), 500);
+	UBPzcRead();
+	break;
+    case 475:
+	/* an envelope */
+	UBPzcSetItem(UBPzcChild(c, 0), PT_ENVELOPE);
+	UBPzcRead();
+	break;
+    case 476:
+	/* a left margin of an inch, applied */
+	UBPzcSetValue(UBPzcChild(UBPzcChild(UBPzcChild(c, 5), 0), 0), 72);
+	@call c::MSG_GEN_APPLY();
+	UBPzcRead();
+	break;
+    case 477:
+	/* the document's size changes: Legal */
+	UBPzcDocSize(612, 1008, PT_PAPER, 18);
+	break;
+    case 478:
+	UBPzcRead();
+	break;
+    case 479: {
+	/* a narrower largest page: the width's maximum */
+	optr w = UBPzcChild(c, 3);
+
+	@call c::MSG_PZC_SET_MAXIMUM_WIDTH(400);
+	ubState.UBS_pzcMax = (word) (@call w::MSG_GEN_VALUE_GET_MAXIMUM() >>
+				     16);
+	break;
+    }
+    case 480:
+	(void) @call UBPzcDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	break;
     }
 }

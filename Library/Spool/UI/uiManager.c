@@ -4,7 +4,7 @@
  * (uiSpoolSummons*.asm), the PageSizeControl (uiPageSizeCtrl.asm), their
  * classes (PrintControlClass, SpoolSummonsClass, SpoolChangeClass,
  * PageSizeControlClass, SizeVerifyDialogClass) and uiC.c.  Port32: the
- * module is not ported yet (spoolLocal.h); its files will be C files
- * beside their asm files.
+ * module's files are C files beside their asm files; ported so far: the
+ * PageSizeControl (uiPageSizeCtrl.goc, with SpoolSetDocSize).
  */
 #include "spoolLocal.h"

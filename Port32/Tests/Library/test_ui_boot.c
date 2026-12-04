@@ -38,7 +38,8 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   color_geode[], spell_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
 			   cooper_ttf[], bricks_bg[], kbd_geode[],
-			   thwr_geode[], pen_geode[];
+			   thwr_geode[], pen_geode[],
+			   spool_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
@@ -46,7 +47,8 @@ extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   ruler_geode_size, color_geode_size, spell_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
 			   truetype_geode_size, cooper_ttf_size, bricks_bg_size,
-			   kbd_geode_size, thwr_geode_size, pen_geode_size;
+			   kbd_geode_size, thwr_geode_size, pen_geode_size,
+			   spool_geode_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -180,6 +182,13 @@ typedef struct {
     sword		UBS_mpWin[4];
     sword		UBS_mpPos[2];
     sword		UBS_inkSel[4];
+    word		UBS_pzc;
+    word		UBS_pzcVal[10];
+    word		UBS_pzcExp[5];
+    word		UBS_pzcApply;
+    word		UBS_pzcRep[4];
+    word		UBS_pzcChanges;
+    word		UBS_pzcMax;
 } UBState;
 
 static int fails;
@@ -504,6 +513,11 @@ int main(int argc, char **argv)
     int hwr = argc > 1 && !strcmp(argv[1], "hwr");
     int inkVar = argc > 1 && !strcmp(argv[1], "ink");
     int pen = hwr || inkVar || (argc > 1 && !strcmp(argv[1], "pen"));
+    /* "pzc": the PageSizeControl of the spool library (loaded by
+     * uiboot then): the document's size from the GCN list, a size of
+     * the list, landscape, a custom width, an envelope, a margin,
+     * apply, a new document size, the largest page, steps 470 to 480 */
+    int pzcVar = argc > 1 && !strcmp(argv[1], "pzc");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -534,7 +548,10 @@ int main(int argc, char **argv)
     Put("SYSTEM/KBD", NULL, 0);
     Put("SYSTEM/KBD/kbd.geo", kbd_geode, kbd_geode_size);
     Put("SYSTEM/thwr.geo", thwr_geode, thwr_geode_size);
+    /* the spooler of the "pzc" variant */
+    Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
+    Put("PRIVDATA/SPOOL", NULL, 0);	/* (the spooler's files) */
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
@@ -611,6 +628,13 @@ int main(int argc, char **argv)
 	else
 	    snprintf(pnIni, sizeof(pnIni), "%s%s", ini, pn);
 	Put("geos.ini", pnIni, strlen(pnIni));
+    } else if (pzcVar) {
+	/* (no printers of the host) */
+	static const char sp[] = "[spool]\r\nhostPrinters = false\r\n";
+	static char spIni[sizeof(ini) + sizeof(sp)];
+
+	snprintf(spIni, sizeof(spIni), "%s%s", ini, sp);
+	Put("geos.ini", spIni, strlen(spIni));
     } else if (taskBar) {
 	static const char tb[] = "[motif options]\r\ntaskBarEnabled = true\r\n"
 				 "taskBarPosition = 2\r\n";
@@ -749,6 +773,85 @@ int main(int argc, char **argv)
 	       st->UBS_kbdBounds[1], st->UBS_kbdBounds[2],
 	       st->UBS_kbdBounds[3]);
 	CHECK(st->UBS_kbd == 63 && st->UBS_kbdChar == ' ');
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (pzcVar) {
+	word *v = st->UBS_pzcVal, *x = st->UBS_pzcExp, *r = st->UBS_pzcRep;
+
+#define PZC_SHOW(what) \
+	printf("%s: type %u, list %d, orientation %u, %ux%u, margin %u; " \
+	       "size %ux%u, layout 0x%x, margin %u\n", what, v[0], \
+	       (int) (short) v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], \
+	       v[9])
+	/* made, Letter from the GCN list of the document size */
+	step(470);
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(5);
+	    step(471);
+	    if ((st->UBS_pzc & 2) && v[6] == 612)
+		break;
+	}
+	Shot(471);
+	printf("pzc: 0x%x; Letter is %u, A4 %u, envelope %u (%ux%u)\n",
+	       st->UBS_pzc, x[0], x[1], x[2], x[3], x[4]);
+	PZC_SHOW("letter");
+	CHECK(st->UBS_pzc == 3);
+	CHECK(v[0] == 0 && v[1] == x[0] && v[2] == 0 && v[3] == 612 &&
+	      v[4] == 792 && v[5] == 36);
+	CHECK(v[6] == 612 && v[7] == 792 && v[8] == 0 && v[9] == 36);
+	/* A4 of the list */
+	step(472);
+	PZC_SHOW("A4");
+	CHECK(v[1] == x[1] && v[3] == 595 && v[4] == 842 && v[6] == 595 &&
+	      v[7] == 842 && v[8] == 0);
+	/* landscape: width and height swapped */
+	step(473);
+	Shot(473);
+	PZC_SHOW("landscape");
+	CHECK(v[2] == 1 && v[3] == 842 && v[4] == 595 && v[6] == 842 &&
+	      v[7] == 595 && v[8] == 8);
+	/* a custom width narrower than high: portrait, no size of the
+	 * list */
+	step(474);
+	PZC_SHOW("custom");
+	CHECK(v[1] == 0xffff && v[2] == 0 && v[3] == 500 && v[6] == 500 &&
+	      v[7] == 595 && v[8] == 0);
+	/* an envelope: the default one */
+	step(475);
+	Shot(475);
+	PZC_SHOW("envelope");
+	CHECK(v[0] == 2 && v[1] == x[2] && (v[8] & 7) == 2);
+	CHECK((v[6] == x[3] && v[7] == x[4]) || (v[6] == x[4] && v[7] == x[3]));
+	/* a margin, applied: reported to the output */
+	step(476);
+	for (i = 0; i < 50 && !st->UBS_pzcApply; i++) {
+	    TimerSleep(5);
+	    step(471);
+	}
+	PZC_SHOW("margin");
+	printf("applied %u: %ux%u, layout 0x%x, margin %u\n", st->UBS_pzcApply,
+	       r[0], r[1], r[2], r[3]);
+	CHECK(st->UBS_pzcApply == 1 && r[0] == v[6] && r[1] == v[7] &&
+	      r[2] == v[8] && r[3] == 72 && v[5] == 72 && v[9] == 72);
+	/* the document's size changes: Legal */
+	step(477);
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(5);
+	    step(478);
+	    if (v[7] == 1008)
+		break;
+	}
+	PZC_SHOW("legal");
+	CHECK(v[0] == 0 && v[3] == 612 && v[4] == 1008 && v[6] == 612 &&
+	      v[7] == 1008 && v[8] == 0 && v[5] == 18 && v[9] == 18);
+	/* the largest page narrower: the width's maximum */
+	step(479);
+	printf("maximum width %u, UI changes %u\n", st->UBS_pzcMax,
+	       st->UBS_pzcChanges);
+	CHECK(st->UBS_pzcMax == 400);
+	CHECK(st->UBS_pzcChanges >= 6);
+	step(480);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

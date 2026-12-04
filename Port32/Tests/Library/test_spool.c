@@ -48,6 +48,9 @@ extern const unsigned long cups_geode_size;
 
 extern const unsigned char spool_geode[];
 extern const unsigned long spool_geode_size;
+/* (the spooler's PageSizeControl needs the UI library) */
+extern const unsigned char ui_geode[];
+extern const unsigned long ui_geode_size;
 extern const unsigned char filestr_geode[];
 extern const unsigned long filestr_geode_size;
 extern const unsigned char tport_geode[];
@@ -2880,6 +2883,7 @@ int main(int argc, char **argv)
     Put("PRIVDATA/SPOOL", NULL, 0);
     Put("DOCUMENT", NULL, 0);
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
+    GeodeRegisterImage("ui", ui_geode, ui_geode_size);
     Put("SYSTEM/filestr.geo", filestr_geode, filestr_geode_size);
 #ifdef GEOS_TEST_REAL_PORTS
     if (argc > 1 && !strcmp(argv[1], "realports")) {

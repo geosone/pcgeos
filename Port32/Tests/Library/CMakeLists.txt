@@ -80,6 +80,7 @@ geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
                         color spell
                         sound stream tsnddrv truetype cooper bricks kbd thwr pen
+                        spool
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)
@@ -105,6 +106,11 @@ geos_add_test(library.ui.boot.hwr test_ui_boot DISPLAY hwr)
 # controller (InkControlClass), the selector, copy and the paste into an
 # InkMPClass object, dragged
 geos_add_test(library.ui.boot.ink test_ui_boot DISPLAY ink)
+# the PageSizeControl of the spool library (PageSizeControlClass): the
+# document's size from its GCN list (SpoolSetDocSize), a size of the
+# list, the orientation, a custom width, an envelope, a margin, apply to
+# the output, the UI's changes, the largest page
+geos_add_test(library.ui.boot.pzc test_ui_boot DISPLAY pzc)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell
@@ -130,7 +136,7 @@ set(_dotmatrix epmx9 eplx9 eprx9 bchip9 diconix9 star9 grpr9 nec24 epshi24
 # (Driver/Printer/Ascii)
 set(_color dj500c mercury canonbjc quietjet lbp dumb diablo)
 geos_test_program(test_spool
-  EMBED spool filestr tport eps pscript epson9 epson24 deskjet pcl4
+  EMBED spool ui filestr tport eps pscript epson9 epson24 deskjet pcl4
         ${_dotmatrix} ${_color} vidmem berkeley truetype cooper
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
            ${GEOS_TESTS_SRC}/Common)

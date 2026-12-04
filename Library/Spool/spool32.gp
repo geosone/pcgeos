@@ -3,9 +3,9 @@
 # spool32.gp -- the print spool library, Port32 (C) build.
 #
 # The C port of spool.gp so far: a library with a process (SpoolProcClass)
-# that prints the jobs of its queues on threads of their own, without the
-# UI (the PrintControl, the PageSizeControl, the control panel, the error
-# boxes: see spoolLocal.h).  The entry numbers are those of spool.gp; what
+# that prints the jobs of its queues on threads of their own, and the
+# PageSizeControl (UI/uiPageSizeCtrl.goc); not yet the rest of the UI (the
+# PrintControl, the control panel, the error boxes: see spoolLocal.h).  The entry numbers are those of spool.gp; what
 # is not ported yet is skipped and its entry is empty.  The C stubs of the
 # asm (SPOOLGETPAPERSIZE ...) are the C routines under a second entry.
 #
@@ -21,7 +21,10 @@ heapspace 6k
 class	SpoolProcClass
 entry	SpoolLibraryEntry
 library	geos
-skip	5	# the controller classes
+library	ui
+skip	4	# PrintControlClass, SpoolSummonsClass, SpoolChangeClass,
+		# SpoolApplicationClass
+export	PageSizeControlClass
 export	SpoolGetNumPaperSizes
 export	SpoolGetPaperString
 export	SpoolGetPaperSize
@@ -38,7 +41,7 @@ export	SpoolDeletePrinter
 export	SpoolGetDefaultPrinter
 export	SpoolSetDefaultPrinter
 export	SpoolCreateSpoolFile
-skip	1	# SpoolSetDocSize
+export	SpoolSetDocSize
 export	SpoolAddJob
 export	SpoolDelJob
 export	SpoolInfo
@@ -48,7 +51,7 @@ export	SpoolModifyPriority
 export	SpoolVerifyPrinterPort
 export	SpoolMapToPrinterFont
 export	SpoolUpdateTranslationTable
-skip	1	# SPOOLSETDOCSIZE
+export	SpoolSetDocSize as SPOOLSETDOCSIZE
 export	SpoolGetDefaultPageSizeInfo
 export	SpoolSetDefaultPageSizeInfo
 # the C stubs of the asm are the same C routines

@@ -9553,6 +9553,68 @@ Port32:
   preempted and running again (its notifier told), its flush; the
   media; `SET_BUFFER_SIZE` keeping the data; a lingering close.
 
+## 13ax. The PageSizeControl (`Library/Spool/UI/uiPageSizeCtrl.goc`)
+
+- **Where:** `PageSizeControlClass` and `SpoolSetDocSize` of
+  `uiPageSizeCtrl.asm` are `UI/uiPageSizeCtrl.goc`; its resources
+  (`PageSizeControlUI`, `PageSizeToolboxUI`, `ControlStrings` and the
+  moniker resources of the pictures) are `uic -g` of `UI/uiMain.ui`
+  (`spoolUI.goc`, made in `Library/Spool/CMakeLists.txt` after
+  `spool_art`). `spool32.gp` now has `library ui`, exports
+  `PageSizeControlClass` (entry 4; the other four controller classes
+  stay skipped), `SpoolSetDocSize` and `SPOOLSETDOCSIZE` (the same
+  routine, `uiC.c`). The spooler reads `[spool] uiOptions` when its
+  process attaches (`uiOptions`, `SUIO_*` in `spoolLocal.h`); the
+  controller uses `SUIO_SIMPLE` for the page type's moniker in the
+  print dialog. `UI/uiInt.goh` carries what of `spoolLocal.h` the
+  `.goc` files need: `spoolLocal.h` cannot be included with
+  `spool.goh` (both define the types of `spoolC.h`).
+- **Messages:** the controller's internal messages are declared with the
+  parameters their senders pass (`spool.goh`, `@ifdef GEOS_PORT32`):
+  `MSG_PZC_REQUEST_PAGE_SIZE_MONIKER` is a `GEN_DYNAMIC_LIST_QUERY_MSG`,
+  `MSG_PZC_SET_PAGE_TYPE`, `..._PAGE_SIZE_ENTRY`,
+  `..._PAPER_ORIENTATION`, `..._ENVELOPE_ORIENTATION` are
+  `GEN_ITEM_GROUP_STATUS_MSG`, the width, height, margin and label
+  messages `GEN_VALUE_STATUS_MSG`; the asm took them in registers
+  without a prototype. `spool.goh` includes `gItemGC.goh`,
+  `gDListC.goh` and `gValueC.goh` for this on Port32.
+  `MSG_PRINT_REPORT_PAGE_SIZE` (to the output) and the message of
+  `ATTR_PAGE_SIZE_CONTROL_UI_CHANGES` get the `PageSizeReport` itself
+  as their parameters (a structure of the stack, section 5).
+- **The options in the ini file:** `[<category>] pageSizeCtrl` is the
+  `PageSizeReport` as DOS16 writes it: 18 bytes, little endian (the C
+  structure is 20 bytes with padding); data of another size is ignored
+  and freed (the asm kept the block).
+- **Fixes against the asm:**
+  - `MSG_PZC_SET_PAGE_SIZE` made the orientation match the size on the
+    caller's report; it works on a copy. For an envelope it cleared and
+    set bit 4 instead of `PLE_ORIENTATION` (bit 3); Port32 sets bit 3,
+    as for paper.
+  - `MSG_GEN_CONTROL_UPDATE_UI` without a data block (the document
+    closed) is ignored instead of locking handle 0.
+- **Not taken over:** labels (`_LABELS`: the label layout,
+  `MSG_PZC_SET_LABEL_COLUMNS`/`_ROWS` have no methods), postcards
+  (`_POSTCARDS`), the metric margins of `PZ_PCGEOS` -- the build options
+  of the default spooler. `MSG_GEN_APPLY` with `PZCA_LOAD_SAVE_OPTIONS`
+  marked the application's options changed once the print dialog's
+  `SpoolChangeClass` dialog had been opened; that class comes with the
+  SpoolSummons (not ported), so until then the options are not marked
+  changed, as in the asm without that dialog. The EC fatal error
+  `PAGE_SIZE_CONTROL_MUST_ACT_LIKE_GADGET_TO_INIT` has no number of its
+  own yet (0).
+- **Test:** `library.ui.boot.pzc` (`test_ui_boot pzc`, steps 470 to
+  480): uiboot loads `spool.geo` and makes a PageSizeControl (class from
+  entry 4) in a dialog, with the margins, an output and
+  `ATTR_PAGE_SIZE_CONTROL_UI_CHANGES`. Letter from `SpoolSetDocSize`
+  (through the GCN list) shown in the type, the size list, the
+  orientation, width, height and margin; A4 picked in the list;
+  landscape (width and height swapped); a custom width (portrait, no
+  size of the list); an envelope (its default size); a margin and
+  apply (the report at the output); Legal from a new
+  `SpoolSetDocSize`; `MSG_PZC_SET_MAXIMUM_WIDTH` (the width's maximum);
+  the UI's changes reported. `library.spool*` register the UI library,
+  which the spooler now imports.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

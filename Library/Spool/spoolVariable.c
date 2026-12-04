@@ -14,6 +14,7 @@ word		errorBoxCount;
 word		spoolAckID;
 optr		spoolAckOD;
 Boolean		spoolDetachHeld;	/* Port32: a detach waits for the queues */
+word		uiOptions;		/* SpoolUIOptions */
 DriverStrategy	*parallelStrategy;
 DriverStrategy	*serialStrategy;
 /* (fileStrategy: processFile.c calls its driver through the job,

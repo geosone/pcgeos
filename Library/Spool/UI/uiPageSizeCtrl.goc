@@ -1,0 +1,1036 @@
+/*
+ * uiPageSizeCtrl.goc -- after uiPageSizeCtrl.asm: PageSizeControlClass,
+ * the controller of the page size, type, layout and margins of a
+ * document ("Page Setup"), and SpoolSetDocSize, which tells the
+ * application's PageSizeControl the size of its document.
+ *
+ * The controller keeps a PageSizeReport in its instance data (PZCI_width
+ * to PZCI_margins).  It learns it from the GCN list of the document size
+ * (GWNT_SPOOL_DOC_OR_PAPER_SIZE, sent by SpoolSetDocSize) or, acting
+ * like a gadget, from MSG_PZC_SET_PAGE_SIZE; on apply it reports it to
+ * its output (MSG_PRINT_REPORT_PAGE_SIZE).  Its UI (uiPageSizeCtrl.ui):
+ * the page type, the list of the page sizes of the type, the layout
+ * (orientation), the custom width and height, the margins.
+ *
+ * Port32: the build options of the default spooler: no labels
+ * (_LABELS: the label layout, MSG_PZC_SET_LABEL_COLUMNS and ..._ROWS),
+ * no postcards (_POSTCARDS), no Kanji margins (PZ_PCGEOS) -- their code
+ * is not here.  Port32/ABI.md section 13ax.
+ */
+@include "uiInt.goh"
+#include <initfile.h>
+#include <heap.h>
+#include <geode.h>
+#include <string.h>
+
+@classdecl PageSizeControlClass;
+
+/* PZCA_SIZE_LIST_INITIALIZED of spool.def (PZCA_INITIALIZED of
+ * spool.goh): the UI shows the instance data */
+#define PZCA_SIZE_LIST_INITIALIZED	PZCA_INITIALIZED
+
+/* every feature */
+#define PZC_ALL_FEATURES	(PSIZECF_PAGE_TYPE | PSIZECF_SIZE_LIST | \
+				 PSIZECF_LAYOUT | PSIZECF_CUSTOM_SIZE | \
+				 PSIZECF_MARGINS)
+
+/* PageType: the number of page types, times two (the asm's "PageType") */
+#define PZC_PAGE_TYPES		8
+
+#define PZC_INSTANCE(o)	((PageSizeControlInstance *) ObjDerefGen(o))
+
+/* ---------------------------------------------------------------------
+ * The document size
+ * ------------------------------------------------------------------- */
+
+/*
+ * SpoolSetDocSizeLow: a PageSizeReport (none: the document is closed)
+ * to the GCN list gcnType of the application of the process, as its
+ * status (GWNT_SPOOL_DOC_OR_PAPER_SIZE)
+ */
+static void SpoolSetDocSizeLow(GeodeHandle process, word gcnType,
+			       Boolean open, const PageSizeReport *psr)
+{
+    MemHandle block = NullHandle;
+    EventHandle ev;
+    optr proc = ConstructOptr(process, 0);
+
+    if (open) {
+	block = MemAlloc(sizeof(PageSizeReport), HF_DYNAMIC | HF_SHARABLE,
+			 HAF_STANDARD_NO_ERR_LOCK);
+	memcpy(MemDeref(block), psr, sizeof(PageSizeReport));
+	MemUnlock(block);
+	MemInitRefCount(block, 1);
+    }
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS,
+				GWNT_SPOOL_DOC_OR_PAPER_SIZE, block);
+    @send proc::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(GCNLSF_SET_STATUS, ev,
+						     block, gcnType,
+						     MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * SpoolSetDocSize: the document size to the application's
+ * PageSizeControl (its GCN list of the document size).  Must be called
+ * on the application's thread.  (SPOOLSETDOCSIZE, uiC.asm, is the same
+ * routine.)
+ */
+void SpoolSetDocSize(Boolean openFlag, PageSizeReport *psr)
+{
+    SpoolSetDocSizeLow(GeodeGetProcessHandle(),
+		       GAGCNLT_APP_NOTIFY_DOC_SIZE_CHANGE, openFlag, psr);
+}
+
+/* ---------------------------------------------------------------------
+ * Utilities
+ * ------------------------------------------------------------------- */
+
+/*
+ * PZCGetChildBlock: the block of the controller's UI and its features;
+ * FALSE if it has none
+ */
+static Boolean PZCGetChildBlock(optr o, MemHandle *block,
+				WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarFindData(o, TEMP_GEN_CONTROL_INSTANCE);
+
+    *block = NullHandle;
+    *features = 0;
+    if (!t)
+	return FALSE;
+    *features = t->TGCI_features;
+    *block = t->TGCI_childBlock;
+    return *block != NullHandle;
+}
+
+/* PZCChild: an object of the controller's UI in its block */
+static optr PZCChild(MemHandle block, optr obj)
+{
+    return ConstructOptr(block, OptrToChunk(obj));
+}
+
+/*
+ * PZCTestNewPageTypeOrInitialized: TRUE if nothing has changed (no new
+ * PageType, the UI initialized)
+ */
+static Boolean PZCTestNewPageTypeOrInitialized(PageSizeControlInstance *p)
+{
+    return !(p->PZCI_attrs & PZCA_NEW_PAGE_TYPE) &&
+	   (p->PZCI_attrs & PZCA_SIZE_LIST_INITIALIZED);
+}
+
+/* PZCPageType: the PageType of the instance data */
+static word PZCPageType(PageSizeControlInstance *p)
+{
+    return p->PZCI_layout.PL_paper & PLP_TYPE;
+}
+
+/* PZCGetReport: the instance data as a PageSizeReport */
+static void PZCGetReport(PageSizeControlInstance *p, PageSizeReport *psr)
+{
+    psr->PSR_width = p->PZCI_width;
+    psr->PSR_height = p->PZCI_height;
+    psr->PSR_layout = p->PZCI_layout;
+    psr->PSR_margins = p->PZCI_margins;
+}
+
+/* PZCSetLow: the low word of a dword (the asm kept the sizes there) */
+static void PZCSetLow(dword *d, word v)
+{
+    *d = (*d & 0xffff0000UL) | v;
+}
+
+/*
+ * PZCGetMaximumDimensions: the largest page (TEMP_PAGE_SIZE_CONTROL_MAX_
+ * DIMENSIONS, else 45 inches)
+ */
+static void PZCGetMaximumDimensions(optr o, dword *width, dword *height)
+{
+    PageSizeControlMaxDimensions *m =
+	ObjVarFindData(o, TEMP_PAGE_SIZE_CONTROL_MAX_DIMENSIONS);
+
+    if (m) {
+	*width = m->PZCMD_width;
+	*height = m->PZCMD_height;
+	return;
+    }
+    *width = MAXIMUM_PAGE_WIDTH_VALUE;
+    *height = MAXIMUM_PAGE_HEIGHT_VALUE;
+}
+
+/*
+ * PZCHowWillPageFit: how a page of width by height fits the maximum
+ * dimensions: PZCA_PORTRAIT_VALID, PZCA_LANDSCAPE_VALID (the asm compared
+ * the low words, signed)
+ */
+static WordFlags PZCHowWillPageFit(optr o, word width, word height)
+{
+    dword mw, mh;
+    sword maxW, maxH, a = (sword) width, b = (sword) height, t;
+    WordFlags attrs = 0;
+
+    PZCGetMaximumDimensions(o, &mw, &mh);
+    maxW = (sword) (word) mw;
+    maxH = (sword) (word) mh;
+    if (a > b) {
+	t = a;
+	a = b;
+	b = t;
+    }
+    if (a <= maxW && b <= maxH)
+	attrs |= PZCA_PORTRAIT_VALID;
+    if (a <= maxH && b <= maxW)
+	attrs |= PZCA_LANDSCAPE_VALID;
+    return attrs;
+}
+
+/* PZCSetValue: a GenValue of the UI to a number of points */
+static void PZCSetValue(optr value, word points)
+{
+    @call value::MSG_GEN_VALUE_SET_INTEGER_VALUE(points, FALSE);
+}
+
+/* PZCSetMaximumValue: the maximum of a GenValue of the UI, if it is
+ * there */
+static void PZCSetMaximumValue(optr o, optr value, dword max)
+{
+    MemHandle block;
+    WordFlags features;
+    optr v;
+
+    if (!PZCGetChildBlock(o, &block, &features))
+	return;
+    v = PZCChild(block, value);
+    @call v::MSG_GEN_VALUE_SET_MAXIMUM((WWFixedAsDWord) ((dword) (word) max
+							  << 16));
+}
+
+/* PZCUpdateMaximumDimensions: the maximum dimensions to the width and
+ * height of the UI */
+static void PZCUpdateMaximumDimensions(optr o)
+{
+    dword w, h;
+
+    PZCGetMaximumDimensions(o, &w, &h);
+    PZCSetMaximumValue(o, @PageSizeHeight, h);
+    PZCSetMaximumValue(o, @PageSizeWidth, w);
+}
+
+/* PZCSetMaximumDimensions: new maximum dimensions, kept and shown */
+static void PZCSetMaximumDimensions(optr o, dword width, dword height)
+{
+    PageSizeControlMaxDimensions *m =
+	ObjVarAddData(o, TEMP_PAGE_SIZE_CONTROL_MAX_DIMENSIONS |
+		      VDF_SAVE_TO_STATE,
+		      sizeof(PageSizeControlMaxDimensions));
+
+    m->PZCMD_width = width;
+    m->PZCMD_height = height;
+    PZCUpdateMaximumDimensions(o);
+}
+
+/* PZCEnableDisable: an object of the UI enabled if the attribute bit is
+ * set, else not */
+static void PZCEnableDisable(optr obj, WordFlags attrs, WordFlags bit)
+{
+    if (attrs & bit)
+	@call obj::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@call obj::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* PZCSetLayoutList: an item group of the UI to a field of the layout */
+static void PZCSetLayoutList(optr list, word layout, word mask, word shift)
+{
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+				(word) ((layout & mask) >> shift), FALSE);
+}
+
+/*
+ * PZCSendNotifyToGCNList: a PageSizeReport to the application's GCN list
+ * of the document or the paper size (PZCA_PAPER_SIZE), as a gadget does
+ */
+static void PZCSendNotifyToGCNList(optr o, const PageSizeReport *psr)
+{
+    word type = (PZC_INSTANCE(o)->PZCI_attrs & PZCA_PAPER_SIZE) ?
+		GAGCNLT_APP_NOTIFY_PAPER_SIZE_CHANGE :
+		GAGCNLT_APP_NOTIFY_DOC_SIZE_CHANGE;
+
+    SpoolSetDocSizeLow((GeodeHandle) MemOwner(OptrToHandle(o)), type, TRUE,
+		       psr);
+}
+
+/* ---------------------------------------------------------------------
+ * Updating the UI
+ * ------------------------------------------------------------------- */
+
+/* PZCUpdateType: the page type list */
+static void PZCUpdateType(optr o, MemHandle block, WordFlags f)
+{
+    PageSizeControlInstance *p = PZC_INSTANCE(o);
+    optr list;
+
+    if (!(f & PSIZECF_PAGE_TYPE) || PZCTestNewPageTypeOrInitialized(p))
+	return;
+    list = PZCChild(block, @PageTypeList);
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(PZCPageType(p),
+							 FALSE);
+}
+
+/* PZCUpdateLayoutPaper, ...Envelope: the orientations that fit enabled,
+ * the orientation selected */
+static void PZCUpdateLayoutPaper(optr o, MemHandle block, word layout)
+{
+    WordFlags attrs = PZC_INSTANCE(o)->PZCI_attrs;
+
+    PZCEnableDisable(PZCChild(block, @PageSizePaperOrientationPortrait),
+		     attrs, PZCA_PORTRAIT_VALID);
+    PZCEnableDisable(PZCChild(block, @PageSizePaperOrientationLandscape),
+		     attrs, PZCA_LANDSCAPE_VALID);
+    PZCSetLayoutList(PZCChild(block, @PageSizePaperOrientation), layout,
+		     PLP_ORIENTATION, 3);
+}
+
+static void PZCUpdateLayoutEnvelope(optr o, MemHandle block, word layout)
+{
+    WordFlags attrs = PZC_INSTANCE(o)->PZCI_attrs;
+
+    PZCEnableDisable(PZCChild(block, @PageSizeEnvelopeOrientationPortrait),
+		     attrs, PZCA_PORTRAIT_VALID);
+    PZCEnableDisable(PZCChild(block,
+			      @PageSizeEnvelopeOrientationLandscape),
+		     attrs, PZCA_LANDSCAPE_VALID);
+    PZCSetLayoutList(PZCChild(block, @PageSizeEnvelopeOrientation), layout,
+		     PLE_ORIENTATION, 3);
+}
+
+/*
+ * PZCUpdateLayout: width and height made to match the orientation, the
+ * orientations that fit noted; with the layout feature the layout group
+ * of the page type usable (the others not) and set
+ */
+static void PZCUpdateLayout(optr o, MemHandle block, WordFlags f)
+{
+    PageSizeControlInstance *p = PZC_INSTANCE(o);
+    word layout = p->PZCI_layout.PL_paper, type = layout & PLP_TYPE;
+    word check, t;
+    dword d;
+
+    /* (labels have no orientation) */
+    if (type != PT_LABEL) {
+	check = p->PZCI_width > p->PZCI_height ? (word) ~layout : layout;
+	if (check & PLP_ORIENTATION) {
+	    d = p->PZCI_width;
+	    p->PZCI_width = p->PZCI_height;
+	    p->PZCI_height = d;
+	}
+    }
+    p->PZCI_attrs &= ~(PZCA_PORTRAIT_VALID | PZCA_LANDSCAPE_VALID);
+    {
+	WordFlags fit = PZCHowWillPageFit(o, (word) p->PZCI_width,
+					  (word) p->PZCI_height);
+
+	p = PZC_INSTANCE(o);
+	p->PZCI_attrs |= fit;
+    }
+    if (!(f & PSIZECF_LAYOUT))
+	return;
+    if (!PZCTestNewPageTypeOrInitialized(p)) {
+	ChunkHandle mkr[PZC_PAGE_TYPES / 2];
+	Boolean printer = (p->PZCI_attrs & PZCA_PAPER_SIZE) != 0;
+	optr g, layoutObj = PZCChild(block, @PageSizeLayout);
+
+	mkr[0] = OptrToChunk(printer ? @PageSizeLayoutPaperMkrPrinter :
+			     @PageSizeLayoutPaperMkrPageSize);
+	mkr[1] = OptrToChunk(printer ? @PageSizeLayoutEnvelopeMkrPrinter :
+			     @PageSizeLayoutEnvelopeMkrPageSize);
+	mkr[2] = OptrToChunk(printer ? @PageSizeLayoutLabelMkrPrinter :
+			     @PageSizeLayoutLabelMkrPageSize);
+	mkr[3] = OptrToChunk(printer ? @PageSizeLayoutPostcardMkrPrinter :
+			     @PageSizeLayoutPostcardMkrPageSize);
+	for (t = PZC_PAGE_TYPES; t;) {
+	    t -= 2;
+	    switch (t) {
+	    case PT_PAPER:	g = @PageSizePaperLayout; break;
+	    case PT_ENVELOPE:	g = @PageSizeEnvelopeLayout; break;
+	    case PT_LABEL:	g = @PageSizeLabelLayout; break;
+	    default:		g = @PageSizePostcardLayout; break;
+	    }
+	    g = PZCChild(block, g);
+	    if (t == type) {
+		@call layoutObj::MSG_GEN_USE_VIS_MONIKER(mkr[t / 2],
+						VUM_DELAYED_VIA_UI_QUEUE);
+		@call g::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	    } else
+		@call g::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	}
+    }
+    /* (the label and postcard layouts are not built: _LABELS,
+     * _POSTCARDS) */
+    switch (type) {
+    case PT_PAPER:
+	PZCUpdateLayoutPaper(o, block, layout);
+	break;
+    case PT_ENVELOPE:
+	PZCUpdateLayoutEnvelope(o, block, layout);
+	break;
+    default:
+	break;
+    }
+}
+
+/* PZCUpdateSizeList: the list of the page sizes of the type (anew for a
+ * new type), the size selected (none: a custom size) */
+static void PZCUpdateSizeList(optr o, MemHandle block, WordFlags f)
+{
+    PageSizeControlInstance *p = PZC_INSTANCE(o);
+    optr list = PZCChild(block, @PageSizeList);
+    word type, sel, w, h;
+
+    if (!(f & PSIZECF_SIZE_LIST))
+	return;
+    type = PZCPageType(p);
+    if (!PZCTestNewPageTypeOrInitialized(p)) {
+	NumPaperSizesInfo n;
+
+	SpoolGetNumPaperSizes(&n, (PageType) type);
+	@call list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n.NPSI_numSizes);
+	p = PZC_INSTANCE(o);
+    }
+    w = (word) p->PZCI_width;
+    h = (word) p->PZCI_height;
+    sel = SpoolConvertPaperSize(w, h, (PageType) type);
+    if (sel == (word) -1)
+	@call list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    else
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+}
+
+/* PZCUpdateCustomSize: the width and height values */
+static void PZCUpdateCustomSize(optr o, MemHandle block, WordFlags f)
+{
+    PageSizeControlInstance *p = PZC_INSTANCE(o);
+    word w = (word) p->PZCI_width, h = (word) p->PZCI_height;
+
+    if (!(f & PSIZECF_CUSTOM_SIZE))
+	return;
+    PZCSetValue(PZCChild(block, @PageSizeWidth), w);
+    PZCSetValue(PZCChild(block, @PageSizeHeight), h);
+}
+
+/* PZCUpdateMargins: the margin values */
+static void PZCUpdateMargins(optr o, MemHandle block, WordFlags f)
+{
+    PCMarginParams m = PZC_INSTANCE(o)->PZCI_margins;
+
+    if (!(f & PSIZECF_MARGINS))
+	return;
+    PZCSetValue(PZCChild(block, @PageSizeMarginLeft), m.PCMP_left);
+    PZCSetValue(PZCChild(block, @PageSizeMarginTop), m.PCMP_top);
+    PZCSetValue(PZCChild(block, @PageSizeMarginRight), m.PCMP_right);
+    PZCSetValue(PZCChild(block, @PageSizeMarginBottom), m.PCMP_bottom);
+}
+
+/*
+ * PZCUpdateUI: the features of f the controller's UI has shown anew;
+ * whoever wants every change (ATTR_PAGE_SIZE_CONTROL_UI_CHANGES) told
+ */
+static void PZCUpdateUI(optr o, WordFlags f)
+{
+    MemHandle block;
+    WordFlags features;
+    PageSizeControlInstance *p = PZC_INSTANCE(o);
+    PageSizeControlChanges *c;
+
+    if (p->PZCI_attrs & PZCA_IGNORE_UPDATE)
+	return;
+    if (!PZCGetChildBlock(o, &block, &features))
+	return;
+    f &= features;
+    PZCUpdateType(o, block, f);
+    PZCUpdateLayout(o, block, f);
+    PZCUpdateSizeList(o, block, f);
+    PZCUpdateCustomSize(o, block, f);
+    PZCUpdateMargins(o, block, f);
+    p = PZC_INSTANCE(o);
+    p->PZCI_attrs &= ~PZCA_NEW_PAGE_TYPE;
+    p->PZCI_attrs |= PZCA_SIZE_LIST_INITIALIZED;
+    c = ObjVarFindData(o, ATTR_PAGE_SIZE_CONTROL_UI_CHANGES);
+    if (c) {
+	PageSizeReport psr;
+	optr dest = c->PSCC_destination;
+	EventHandle ev;
+
+	PZCGetReport(p, &psr);
+	/* GenProcessAction: the message with the report, through the
+	 * output's travel options */
+	CObjMessageP(MF_RECORD, NullOptr, c->PSCC_message, &psr,
+		     sizeof(psr), &ev, sizeof(ev));
+	@call o::MSG_GEN_OUTPUT_ACTION(ev, dest);
+    }
+}
+
+/*
+ * PageSizeControlInit: once, the instance data shown (or, with
+ * PZCA_INITIALIZE, the system's default page size set and applied)
+ */
+static void PageSizeControlInit(optr o)
+{
+    PageSizeControlInstance *p = PZC_INSTANCE(o);
+    PageSizeReport psr;
+
+    if (p->PZCI_attrs & PZCA_SIZE_LIST_INITIALIZED)
+	return;
+    if (!(p->PZCI_attrs & PZCA_INITIALIZE)) {
+	PZCUpdateUI(o, PZC_ALL_FEATURES);
+	return;
+    }
+    EC_ERROR_IF(!(p->PZCI_attrs & PZCA_ACT_LIKE_GADGET),
+		PAGE_SIZE_CONTROL_MUST_ACT_LIKE_GADGET_TO_INIT);
+    p->PZCI_attrs &= ~PZCA_INITIALIZE;
+    SpoolGetDefaultPageSizeInfo(&psr);
+    @call o::MSG_PZC_SET_PAGE_SIZE(&psr);
+    @call o::MSG_GEN_APPLY();
+}
+
+/* ---------------------------------------------------------------------
+ * The options (MSG_META_LOAD_OPTIONS, MSG_META_SAVE_OPTIONS)
+ * ------------------------------------------------------------------- */
+
+static const char pageSizeCtrlKey[] = "pageSizeCtrl";
+
+/* the PageSizeReport in the ini file: 18 bytes, little endian, as DOS16
+ * GEOS writes it */
+#define PZC_INI_DATA_SIZE	18
+
+static void PZCPut16(byte *b, word v)
+{
+    b[0] = (byte) v;
+    b[1] = (byte) (v >> 8);
+}
+
+static word PZCGet16(const byte *b)
+{
+    return (word) (b[0] | (b[1] << 8));
+}
+
+/*
+ * PZCLoadSaveOptionsCommon: the superclass first; the category of the
+ * ini file, if the controller keeps its options there
+ * (PZCA_LOAD_SAVE_OPTIONS)
+ */
+static Boolean PZCLoadSaveOptionsCommon(optr o, char *category)
+{
+    if (!(PZC_INSTANCE(o)->PZCI_attrs & PZCA_LOAD_SAVE_OPTIONS))
+	return FALSE;
+    UserGetInitFileCategory(o, category);
+    return TRUE;
+}
+
+@method PageSizeControlClass, MSG_META_LOAD_OPTIONS
+{
+    char category[INI_CATEGORY_BUFFER_SIZE];
+    MemHandle block;
+    word size;
+    const byte *b;
+    PageSizeReport psr;
+
+    @callsuper();
+    if (!PZCLoadSaveOptionsCommon(oself, category))
+	return;
+    if (InitFileReadDataBlock(category, pageSizeCtrlKey, &block, &size))
+	return;
+    /* (the asm kept a block of another size) */
+    if (size == PZC_INI_DATA_SIZE) {
+	b = MemLock(block);
+	psr.PSR_width = PZCGet16(b) | ((dword) PZCGet16(b + 2) << 16);
+	psr.PSR_height = PZCGet16(b + 4) | ((dword) PZCGet16(b + 6) << 16);
+	psr.PSR_layout.PL_paper = PZCGet16(b + 8);
+	psr.PSR_margins.PCMP_left = PZCGet16(b + 10);
+	psr.PSR_margins.PCMP_top = PZCGet16(b + 12);
+	psr.PSR_margins.PCMP_right = PZCGet16(b + 14);
+	psr.PSR_margins.PCMP_bottom = PZCGet16(b + 16);
+	MemUnlock(block);
+	@call oself::MSG_PZC_SET_PAGE_SIZE(&psr);
+    }
+    MemFree(block);
+}
+
+@method PageSizeControlClass, MSG_META_SAVE_OPTIONS
+{
+    char category[INI_CATEGORY_BUFFER_SIZE];
+    byte b[PZC_INI_DATA_SIZE];
+
+    @callsuper();
+    if (!PZCLoadSaveOptionsCommon(oself, category))
+	return;
+    pself = PZC_INSTANCE(oself);
+    PZCPut16(b, (word) pself->PZCI_width);
+    PZCPut16(b + 2, (word) (pself->PZCI_width >> 16));
+    PZCPut16(b + 4, (word) pself->PZCI_height);
+    PZCPut16(b + 6, (word) (pself->PZCI_height >> 16));
+    PZCPut16(b + 8, pself->PZCI_layout.PL_paper);
+    PZCPut16(b + 10, pself->PZCI_margins.PCMP_left);
+    PZCPut16(b + 12, pself->PZCI_margins.PCMP_top);
+    PZCPut16(b + 14, pself->PZCI_margins.PCMP_right);
+    PZCPut16(b + 16, pself->PZCI_margins.PCMP_bottom);
+    InitFileWriteData(category, pageSizeCtrlKey, b, sizeof(b));
+}
+
+/* ---------------------------------------------------------------------
+ * External messages
+ * ------------------------------------------------------------------- */
+
+/* MSG_GEN_APPLY: the page size reported to the output (and, as a
+ * gadget, to the GCN list) */
+@method PageSizeControlClass, MSG_GEN_APPLY
+{
+    PageSizeReport psr;
+
+    @callsuper();
+    pself = PZC_INSTANCE(oself);
+    PZCGetReport(pself, &psr);
+    if (pself->PZCI_attrs & PZCA_ACT_LIKE_GADGET)
+	PZCSendNotifyToGCNList(oself, &psr);
+    GenControlOutputAction(oself, MSG_PRINT_REPORT_PAGE_SIZE, &psr,
+			   sizeof(psr), NULL);
+    /* PZCA_LOAD_SAVE_OPTIONS: the asm marked the application's options
+     * changed (MSG_GEN_APPLICATION_OPTIONS_CHANGED) only once the
+     * SpoolChange dialog of the print dialog had been opened (its right
+     * bound not zero), to keep the print dialog coming up from changing
+     * them.  SpoolChangeClass comes with the SpoolSummons
+     * (uiSpoolSummons.asm), which is not ported yet: until then there
+     * is no such dialog, and the options are not marked changed, as in
+     * the asm. */
+}
+
+/*
+ * PZCVerifyOrientation: the orientation of a paper or envelope layout
+ * made to match its width and height (landscape: wider than high)
+ */
+static void PZCVerifyOrientation(PageSizeReport *psr)
+{
+    word landscape = psr->PSR_height < psr->PSR_width ? 1 : 0;
+    word layout = psr->PSR_layout.PL_paper;
+
+    switch (layout & PLP_TYPE) {
+    case PT_PAPER:
+	psr->PSR_layout.PL_paper = (word) ((layout & PLP_TYPE) |
+					   (landscape << 3));
+	break;
+    case PT_ENVELOPE:
+	/* Port32: the asm cleared and set bit 4, beside
+	 * PLE_ORIENTATION */
+	psr->PSR_layout.PL_envelope = (word) ((layout & ~PLE_ORIENTATION) |
+					      (landscape << 3));
+	break;
+    default:
+	break;
+    }
+}
+
+/* MSG_PZC_SET_PAGE_SIZE: the page size, type, layout and margins to
+ * show */
+@method PageSizeControlClass, MSG_PZC_SET_PAGE_SIZE
+{
+    MemHandle block;
+    WordFlags features;
+    PageSizeReport new, old;
+    Boolean children = PZCGetChildBlock(oself, &block, &features);
+
+    new = *psr;
+    PZCVerifyOrientation(&new);
+    pself = PZC_INSTANCE(oself);
+    PZCGetReport(pself, &old);
+    /* nothing changed: the UI shown, if it does not show it yet (the
+     * margins count with their feature; without a UI it is always
+     * stored) */
+    if (children &&
+	old.PSR_width == new.PSR_width &&
+	old.PSR_height == new.PSR_height &&
+	old.PSR_layout.PL_paper == new.PSR_layout.PL_paper &&
+	(!(features & PSIZECF_MARGINS) ||
+	 !memcmp(&old.PSR_margins, &new.PSR_margins,
+		 sizeof(PCMarginParams)))) {
+	if (!(pself->PZCI_attrs & PZCA_SIZE_LIST_INITIALIZED))
+	    PZCUpdateUI(oself, PZC_ALL_FEATURES);
+	return;
+    }
+    pself->PZCI_width = new.PSR_width;
+    pself->PZCI_height = new.PSR_height;
+    pself->PZCI_layout = new.PSR_layout;
+    pself->PZCI_margins = new.PSR_margins;
+    if ((new.PSR_layout.PL_paper & PLP_TYPE) !=
+	(old.PSR_layout.PL_paper & PLP_TYPE))
+	pself->PZCI_attrs |= PZCA_NEW_PAGE_TYPE;
+    /* a gadget keeps it on the GCN list, for those who come later */
+    if (pself->PZCI_attrs & PZCA_ACT_LIKE_GADGET)
+	PZCSendNotifyToGCNList(oself, &new);
+    PZCUpdateUI(oself, PZC_ALL_FEATURES);
+}
+
+@method PageSizeControlClass, MSG_PZC_GET_PAGE_SIZE
+{
+    PageSizeControlInit(oself);
+    PZCGetReport(PZC_INSTANCE(oself), psr);
+}
+
+/* ---------------------------------------------------------------------
+ * The GenControl messages
+ * ------------------------------------------------------------------- */
+
+static const GCNListType pzcDocList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_NOTIFY_DOC_SIZE_CHANGE }
+};
+
+static const GCNListType pzcPaperList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_NOTIFY_PAPER_SIZE_CHANGE }
+};
+
+static const NotificationType pzcNotifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPOOL_DOC_OR_PAPER_SIZE }
+};
+
+static GenControlChildInfo pzcChildList[6];
+static GenControlFeaturesInfo pzcFeaturesList[5];	/* bit 0 first */
+static GenControlChildInfo pzcToolList[1];
+static GenControlFeaturesInfo pzcToolFeaturesList[1];
+
+static void PZCSetChild(GenControlChildInfo *c, optr obj, WordFlags mask)
+{
+    c->GCCI_object = OptrToChunk(obj);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+}
+
+static void PZCSetFeature(GenControlFeaturesInfo *f, optr obj, optr name)
+{
+    f->GCFI_object = OptrToChunk(obj);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void PZCInitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    PZCSetChild(&pzcChildList[0], @PageTypeList, PSIZECF_PAGE_TYPE);
+    PZCSetChild(&pzcChildList[1], @PageSizeLayout, PSIZECF_LAYOUT);
+    PZCSetChild(&pzcChildList[2], @PageSizeListParent, PSIZECF_SIZE_LIST);
+    PZCSetChild(&pzcChildList[3], @PageSizeWidth, PSIZECF_CUSTOM_SIZE);
+    PZCSetChild(&pzcChildList[4], @PageSizeHeight, PSIZECF_CUSTOM_SIZE);
+    PZCSetChild(&pzcChildList[5], @PageSizeMargins, PSIZECF_MARGINS);
+    PZCSetFeature(&pzcFeaturesList[0], @PageTypeList, @PageTypeListName);
+    PZCSetFeature(&pzcFeaturesList[1], @PageSizeList, @PageSizeListName);
+    PZCSetFeature(&pzcFeaturesList[2], @PageSizeLayout,
+		  @PageSizeLayoutName);
+    /* (the asm: "Need to do something about PageSizeHeight...") */
+    PZCSetFeature(&pzcFeaturesList[3], @PageSizeWidth, @PageCustomSizeName);
+    PZCSetFeature(&pzcFeaturesList[4], @PageSizeMargins,
+		  @PageSizeMarginsName);
+    PZCSetChild(&pzcToolList[0], @PageSizeToolTrigger, PSIZECTF_DIALOG_BOX);
+    PZCSetFeature(&pzcToolFeaturesList[0], @PageSizeToolTrigger,
+		  @PageSizeToolDBName);
+}
+
+@method PageSizeControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    PZCInitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_initFileKey = "pageSizeControl";
+    info->GCBI_gcnList = pzcDocList;
+    info->GCBI_gcnCount = ARRAY_LEN(pzcDocList, GCNListType);
+    info->GCBI_notificationList = pzcNotifyList;
+    info->GCBI_notificationCount = ARRAY_LEN(pzcNotifyList,
+					     NotificationType);
+    info->GCBI_controllerName = @PZCName;
+    info->GCBI_dupBlock = OptrToHandle(@PageTypeList);
+    info->GCBI_childList = pzcChildList;
+    info->GCBI_childCount = ARRAY_LEN(pzcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = pzcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(pzcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = PSIZEC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@PageSizeToolTrigger);
+    info->GCBI_toolList = pzcToolList;
+    info->GCBI_toolCount = ARRAY_LEN(pzcToolList, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = pzcToolFeaturesList;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(pzcToolFeaturesList,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = PSIZECT_DEFAULT_TOOLBOX_FEATURES;
+    info->GCBI_helpContext = (char *) "dbPageSize";
+    /* the paper size, not the document's (in the print dialog) */
+    if (pself->PZCI_attrs & PZCA_PAPER_SIZE) {
+	info->GCBI_gcnList = pzcPaperList;
+	info->GCBI_gcnCount = ARRAY_LEN(pzcPaperList, GCNListType);
+    }
+    if (pself->PZCI_attrs & PZCA_ACT_LIKE_GADGET)
+	info->GCBI_flags |= GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+}
+
+/*
+ * MSG_GEN_CONTROL_GENERATE_UI: a gadget initialized (the UI shown anew);
+ * in the print dialog (PZCA_PAPER_SIZE) the monikers of the printer; the
+ * maximum dimensions shown
+ */
+@method PageSizeControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    WordFlags attrs = pself->PZCI_attrs, features;
+    MemHandle block;
+    optr obj;
+
+    pself->PZCI_attrs &= ~PZCA_SIZE_LIST_INITIALIZED;
+    PageSizeControlInit(oself);
+    @callsuper();
+    if ((attrs & PZCA_PAPER_SIZE) &&
+	PZCGetChildBlock(oself, &block, &features)) {
+	if (!(uiOptions & SUIO_SIMPLE)) {
+	    obj = PZCChild(block, @PageTypeList);
+	    @call obj::MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@PageTypeListMonikerPrinter),
+			VUM_DELAYED_VIA_UI_QUEUE);
+	}
+	obj = PZCChild(block, @PageSizeListParent);
+	@call obj::MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@PageSizeListMonikerPrinter),
+			VUM_DELAYED_VIA_UI_QUEUE);
+	obj = PZCChild(block, @PageSizePaperOrientationPortrait);
+	@call obj::MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@PaperPortraitMonikerListPrinter),
+			VUM_DELAYED_VIA_UI_QUEUE);
+	obj = PZCChild(block, @PageSizePaperOrientationLandscape);
+	@call obj::MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@PaperLandscapeMonikerListPrinter),
+			VUM_DELAYED_VIA_UI_QUEUE);
+	obj = PZCChild(block, @PageSizeEnvelopeOrientationPortrait);
+	@call obj::MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@EnvelopePortraitMonikerListPrinter),
+			VUM_DELAYED_VIA_UI_QUEUE);
+	obj = PZCChild(block, @PageSizeEnvelopeOrientationLandscape);
+	@call obj::MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@EnvelopeLandscapeMonikerListPrinter),
+			VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    PZCUpdateMaximumDimensions(oself);
+}
+
+/* MSG_GEN_CONTROL_DESTROY_UI: a UI made again is shown anew */
+@method PageSizeControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    pself->PZCI_attrs &= ~PZCA_SIZE_LIST_INITIALIZED;
+    pself->PZCI_attrs |= PZCA_NEW_PAGE_TYPE;
+    @callsuper();
+}
+
+/*
+ * MSG_GEN_CONTROL_UPDATE_UI: the document's (or paper's) size of the
+ * notification shown; not sent on to the GCN list again (where it came
+ * from), so not as a gadget
+ */
+@method PageSizeControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    WordFlags gadget = pself->PZCI_attrs & PZCA_ACT_LIKE_GADGET;
+    PageSizeReport psr;
+
+    (void) toolBlock; (void) childBlock; (void) toolboxFeatures;
+    (void) features; (void) changeID; (void) manufID;
+    /* (no block: the document closed; GenControl disables us) */
+    if (!data)
+	return;
+    memcpy(&psr, MemLock(data), sizeof(psr));
+    MemUnlock(data);
+    pself->PZCI_attrs &= ~PZCA_ACT_LIKE_GADGET;
+    @call oself::MSG_PZC_SET_PAGE_SIZE(&psr);
+    PZC_INSTANCE(oself)->PZCI_attrs |= gadget;
+}
+
+/* ---------------------------------------------------------------------
+ * Internal messages (the gadgets of the UI)
+ * ------------------------------------------------------------------- */
+
+/* MSG_PZC_REQUEST_PAGE_SIZE_MONIKER: the name of a page size of the list
+ * (not enabled if the size fits no way) */
+@method PageSizeControlClass, MSG_PZC_REQUEST_PAGE_SIZE_MONIKER
+{
+    PaperSizeInfo psi;
+    PageType type = (PageType) PZCPageType(pself);
+    ReplaceItemMonikerFlags flags;
+    char buf[MAX_PAPER_STRING_LENGTH];
+
+    SpoolGetPaperSize(&psi, item, type);
+    flags = PZCHowWillPageFit(oself, psi.PSI_width, psi.PSI_height) ?
+	    0 : RIMF_NOT_ENABLED;
+    (void) SpoolGetPaperString(buf, item, type);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER(item, flags, 0, 0,
+				0, VMDT_TEXT, VMST_FPTR,
+				(VisMonikerSource) (uintptr_t) buf);
+}
+
+/*
+ * MSG_PZC_SET_PAGE_TYPE: a new page type: its default page size, the
+ * UI shown anew.  (The UI's state may not match the instance data, so
+ * the old type is not relied upon beyond the comparison.)
+ */
+@method PageSizeControlClass, MSG_PZC_SET_PAGE_TYPE
+{
+    word old = PZCPageType(pself), type = selection;
+    NumPaperSizesInfo n;
+
+    (void) numSelections; (void) stateFlags;
+    pself->PZCI_layout.PL_paper =
+	(word) ((pself->PZCI_layout.PL_paper & ~PLP_TYPE) | type);
+    if (old == type)
+	return;
+    pself->PZCI_attrs |= PZCA_NEW_PAGE_TYPE | PZCA_IGNORE_UPDATE;
+    SpoolGetNumPaperSizes(&n, (PageType) type);
+    @call oself::MSG_PZC_SET_PAGE_SIZE_ENTRY(n.NPSI_defaultSize, 1, 0);
+    pself = PZC_INSTANCE(oself);
+    pself->PZCI_attrs &= ~PZCA_IGNORE_UPDATE;
+    PZCUpdateUI(oself, PSIZECF_SIZE_LIST | PSIZECF_LAYOUT |
+		PSIZECF_CUSTOM_SIZE);
+}
+
+/*
+ * MSG_PZC_SET_PAGE_SIZE_ENTRY: a page size of the list: its size and
+ * default layout, turned if it only fits the other way
+ */
+@method PageSizeControlClass, MSG_PZC_SET_PAGE_SIZE_ENTRY
+{
+    PaperSizeInfo psi;
+    word w, h, layout, t;
+    WordFlags fit, need;
+
+    (void) numSelections; (void) stateFlags;
+    SpoolGetPaperSize(&psi, selection, (PageType) PZCPageType(pself));
+    w = psi.PSI_width;
+    h = psi.PSI_height;
+    layout = psi.PSI_defaultLayout.PL_paper;
+    if (!w && !h)
+	return;
+    fit = PZCHowWillPageFit(oself, w, h);
+    need = (layout & PLP_ORIENTATION) ? PZCA_LANDSCAPE_VALID :
+					PZCA_PORTRAIT_VALID;
+    if (!(fit & need)) {
+	t = w;
+	w = h;
+	h = t;
+	layout ^= PLP_ORIENTATION;
+    }
+    pself = PZC_INSTANCE(oself);
+    PZCSetLow(&pself->PZCI_width, w);
+    PZCSetLow(&pself->PZCI_height, h);
+    pself->PZCI_layout.PL_paper = layout;
+    PZCUpdateUI(oself, PSIZECF_LAYOUT | PSIZECF_CUSTOM_SIZE);
+}
+
+/* PZCRound: a WWFixed value rounded to points */
+static word PZCRound(WWFixedAsDWord value)
+{
+    return (word) ((value >> 16) + ((value >> 15) & 1));
+}
+
+/*
+ * PZCSetWidthHeightCommon: a custom width or height: the orientation
+ * made to match (landscape: wider than high)
+ */
+static void PZCSetWidthHeightCommon(optr o, dword *field,
+				    WWFixedAsDWord value)
+{
+    PageSizeControlInstance *p;
+    word layout, check;
+
+    PZCSetLow(field, PZCRound(value));
+    p = PZC_INSTANCE(o);
+    layout = p->PZCI_layout.PL_paper;
+    check = p->PZCI_width > p->PZCI_height ? (word) ~layout : layout;
+    if (check & PLP_ORIENTATION)
+	p->PZCI_layout.PL_paper ^= PLP_ORIENTATION;
+    PZCUpdateUI(o, PSIZECF_SIZE_LIST | PSIZECF_LAYOUT);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_PAGE_WIDTH
+{
+    (void) stateFlags;
+    PZCSetWidthHeightCommon(oself, &pself->PZCI_width, value);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_PAGE_HEIGHT
+{
+    (void) stateFlags;
+    PZCSetWidthHeightCommon(oself, &pself->PZCI_height, value);
+}
+
+/* PZCStoreLayoutOpts: a field of the layout */
+static void PZCStoreLayoutOpts(PageSizeControlInstance *p, word value,
+			       word keep, word shift)
+{
+    p->PZCI_layout.PL_paper =
+	(word) ((p->PZCI_layout.PL_paper & keep) | (value << shift));
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_PAPER_ORIENTATION
+{
+    (void) numSelections; (void) stateFlags;
+    PZCStoreLayoutOpts(pself, selection, (word) ~PLP_ORIENTATION, 3);
+    PZCUpdateUI(oself, PSIZECF_SIZE_LIST | PSIZECF_CUSTOM_SIZE);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_ENVELOPE_ORIENTATION
+{
+    (void) numSelections; (void) stateFlags;
+    PZCStoreLayoutOpts(pself, selection, (word) ~PLE_ORIENTATION, 3);
+    PZCUpdateUI(oself, PSIZECF_CUSTOM_SIZE);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_MAXIMUM_WIDTH
+{
+    dword w, h;
+
+    (void) pself;
+    PZCGetMaximumDimensions(oself, &w, &h);
+    PZCSetMaximumDimensions(oself, width, h);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_MAXIMUM_HEIGHT
+{
+    dword w, h;
+
+    (void) pself;
+    PZCGetMaximumDimensions(oself, &w, &h);
+    PZCSetMaximumDimensions(oself, w, height);
+}
+
+/* PZCStoreMarginValue: a margin, rounded to points */
+static void PZCStoreMarginValue(optr o, word *field, WWFixedAsDWord value)
+{
+    *field = PZCRound(value);
+    PZCUpdateUI(o, 0);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_MARGIN_LEFT
+{
+    (void) stateFlags;
+    PZCStoreMarginValue(oself, &pself->PZCI_margins.PCMP_left, value);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_MARGIN_TOP
+{
+    (void) stateFlags;
+    PZCStoreMarginValue(oself, &pself->PZCI_margins.PCMP_top, value);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_MARGIN_RIGHT
+{
+    (void) stateFlags;
+    PZCStoreMarginValue(oself, &pself->PZCI_margins.PCMP_right, value);
+}
+
+@method PageSizeControlClass, MSG_PZC_SET_MARGIN_BOTTOM
+{
+    (void) stateFlags;
+    PZCStoreMarginValue(oself, &pself->PZCI_margins.PCMP_bottom, value);
+}

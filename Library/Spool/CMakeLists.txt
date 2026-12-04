@@ -41,9 +41,23 @@ add_subdirectory(Process)
 add_subdirectory(Lib)
 add_subdirectory(UI)
 geos_sources(spool spoolVariable.c)
+# the resources of the UI module ported (UI/uiPageSizeCtrl.goc): uic -g
+# of UI/uiMain.ui, after the pictures of Art/ (cvtpcx, in the build)
+geos_uic(spoolUI ${sp}/UI/uiMain.ui
+         PROLOG ${PROJECT_SOURCE_DIR}/CInclude/stdapp.goh
+                ${PROJECT_SOURCE_DIR}/CInclude/spool.goh
+         RESOURCES PageSizeControlUI PageSizeToolboxUI ControlStrings
+                   AppSCMonikerResource AppSMMonikerResource
+                   AppSCGAMonikerResource AppTCMonikerResource
+                   AppTMMonikerResource AppTCGAMonikerResource
+         INCLUDES ${CMAKE_CURRENT_BINARY_DIR}/Art ${sp}/UI ${sp}/Art
+         DEPENDS spool_art)
+geos_sources(spool_goc ${spoolUI_UI_GOC})
 geos_get_sources(_spool spool)
 geos_get_sources(_spool_goc spool_goc)
 # (the generated tables belong to Lib/; made here, where the geode is)
 geos_geode(spool ${_spool} ${spool_paper} ${spool_sym}
            GP spool32.gp GOC ${_spool_goc} REV spool.rev
-           INCLUDES ${sp} ${sp}/Lib ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+           GOC_DEPENDS ${spoolUI_UI_GOH}
+           INCLUDES ${sp} ${sp}/Lib ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                    ${sp}/UI ${spoolUI_UI_DIR})

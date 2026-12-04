@@ -4,9 +4,10 @@
  * far as the C files beside the asm need them.
  *
  * Port32 (Port32/ABI.md section 13w): the spooler is a library with a
- * process (spool32.gp), as in DOS16, but without its UI so far (the
- * PrintControl, the PageSizeControl, the printer control panel and the
- * error boxes need the UI library).  What it does:
+ * process (spool32.gp), as in DOS16; of its UI so far only the
+ * PageSizeControl (UI/uiPageSizeCtrl.goc, section 13ax), not yet the
+ * PrintControl, the printer control panel and the error boxes.  What it
+ * does:
  *   - the queues and their threads (Process/processQueue.c,
  *     processUtils.c, processLoop.c, processLockQueue.c);
  *   - printing a spool file on a PDL printer (processThread.c,
@@ -232,6 +233,17 @@ extern word		errorBoxCount;
 extern word		spoolAckID;	/* of the MSG_META_DETACH held back */
 extern optr		spoolAckOD;
 extern Boolean		spoolDetachHeld;	/* until the threads are gone */
+/* the SpoolUIOptions of [spool] uiOptions (spoolConstant.def), read when
+ * the spooler starts (processApp.goc); the UI module's .goc files, which
+ * cannot include this header (spool.goh has its types), declare them in
+ * UI/uiInt.goh */
+#define SUIO_SIMPLE			0x8000	/* "simplified" UI */
+#define SUIO_PRINT_TO_FILE		0x4000
+#define SUIO_TIMEOUT_RETRY		0x2000
+#define SUIO_NO_PRINTER_GROUP		0x1000
+#define SUIO_NO_MAKE_NEXT_OR_LAST	0x0800
+#define DEFAULT_SPOOL_UI_OPTIONS	(SUIO_TIMEOUT_RETRY | SUIO_PRINT_TO_FILE)
+extern word		uiOptions;
 /* the strategy routines of the open parallel and serial ports, for the
  * port drivers' notifications (processParallel.c, processSerial.c) */
 extern DriverStrategy	*parallelStrategy;
