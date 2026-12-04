@@ -1,0 +1,287 @@
+/*
+ * helpTextClass.goc -- after helpTextClass.asm: HelpTextClass, the text
+ * of the help controller.  A click on a link (a type run with a
+ * hyperlink) selects it a moment and has the controller (the output of
+ * the object's block) follow it; over a link the pointer is the
+ * controller's link pointer.  Keys: Enter, space and the fire buttons
+ * follow the link selected, Tab, Shift-Tab, the left and right arrows
+ * and the joystick go to the next or previous link (wrapping around),
+ * the up and down arrows scroll the view.
+ *
+ * Port32 (Port32/ABI.md section 13bc): the arrows as the asm's DBCS
+ * table has them (its SBCS table had right and left scroll and up and
+ * down go to the links, against the joystick's).
+ */
+@include "helpInt.goh"
+#include <char.h>
+
+@classdecl HelpTextClass;
+
+
+/* HTGetBoundsOfNameArrayRun: the bounds of the type run at a position */
+static void HTGetBoundsOfNameArrayRun(optr o, dword pos, VisTextRange *r)
+{
+    @call o::MSG_VIS_TEXT_GET_RUN_BOUNDS(r, OFFSET_FOR_TYPE_RUNS, pos);
+}
+
+/*
+ * HTGetLinkForPos: the type of a range of the text: its hyperlink
+ * (the name token, -1: none; *file the file's token), *context its
+ * context
+ */
+word HTGetLinkForPos(optr text, dword start, dword end, word *file,
+		     word *context)
+{
+    VisTextType t;
+    VisTextTypeDiffs diffs;
+
+    memset(&t, 0, sizeof(t));
+    (void) @call text::MSG_VIS_TEXT_GET_TYPE(0, &diffs, &t, end, start);
+    *file = t.VTT_hyperlinkFile;
+    *context = t.VTT_context;
+    return t.VTT_hyperlinkName;
+}
+
+/* HTSelectRunAtPosition: the link at a position selected (the run
+ * before if the run at the position is not a link) */
+static void HTSelectRunAtPosition(optr o, dword pos)
+{
+    VisTextRange r;
+    word file, context;
+
+    HTGetBoundsOfNameArrayRun(o, pos, &r);
+    if (HTGetLinkForPos(o, r.VTR_start, r.VTR_end, &file, &context) ==
+	(word) -1) {
+	EC_ERROR_IF(!r.VTR_start, -1);	/* SELECTION_DID_NOT_INCLUDE_LINK */
+	HTGetBoundsOfNameArrayRun(o, r.VTR_start - 1, &r);
+    }
+    @call o::MSG_VIS_TEXT_SELECT_RANGE(r.VTR_end, r.VTR_start);
+}
+
+/* HTGetTextPosFromCoord: the nearest character to a point */
+static dword HTGetTextPosFromCoord(optr o, sword x, sword y)
+{
+    PointDWFixed p;
+
+    memset(&p, 0, sizeof(p));
+    p.PDF_x.DWF_int = x;
+    p.PDF_y.DWF_int = y;
+    return @callsuper o::HelpTextClass::
+			MSG_VIS_TEXT_GET_TEXT_POSITION_FROM_COORD(&p);
+}
+
+/* HTCheckForCRAtCoord: the character at a position is a carriage
+ * return */
+static Boolean HTCheckForCRAtCoord(optr o, dword pos)
+{
+    dword size = @callsuper o::HelpTextClass::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    TCHAR c[2];
+    TextReference ref;
+
+    c[0] = 0;
+    memset(&ref, 0, sizeof(ref));
+    ref.TR_type = TRT_POINTER;
+    ref.TR_ref.TRU_pointer.TRP_pointer = (char *) c;
+    (void) @callsuper o::HelpTextClass::MSG_VIS_TEXT_GET_TEXT_RANGE(0, ref,
+			pos + 1 < size ? pos + 1 : TEXT_ADDRESS_PAST_END, pos);
+    return c[0] == C_CR;
+}
+
+/* HTSetPointer: the controller's pointer for a link (-1: none) */
+static void HTSetPointer(optr o, word link, MouseReturnParams *retVal)
+{
+    optr hc = ObjBlockGetOutput(OptrToHandle(o));
+    PointerImage pi;
+
+    memset(&pi, 0, sizeof(pi));
+    @call hc::MSG_HELP_CONTROL_GET_POINTER_IMAGE(&pi, link);
+    retVal->flags = pi.PI_mouseFlags | MRF_PROCESSED;
+    retVal->ptrImage = pi.PI_pointerImage;
+}
+
+/*
+ * HelpTextStartSelect: a click on a link (not a double click, not on a
+ * carriage return) selects it a tenth of a second and follows it
+ */
+@method HelpTextClass, MSG_META_START_SELECT
+{
+    dword pos = HTGetTextPosFromCoord(oself, xPosition, yPosition);
+    word link = (word) -1, file, context;
+
+    (void) pself;
+    if (!HTCheckForCRAtCoord(oself, pos)) {
+	link = HTGetLinkForPos(oself, pos, pos, &file, &context);
+	if (!(inputState & BI_DOUBLE_PRESS) && link != (word) -1) {
+	    optr hc = ObjBlockGetOutput(OptrToHandle(oself));
+
+	    HTSelectRunAtPosition(oself, pos);
+	    TimerSleep(6);
+	    @call oself::MSG_VIS_TEXT_SELECT_START();
+	    @send hc::MSG_HELP_CONTROL_FOLLOW_LINK(link, file);
+	}
+    }
+    HTSetPointer(oself, link, retVal);
+}
+
+/* HelpTextEndSelect: the pointer as over no link */
+@method HelpTextClass, MSG_META_END_SELECT
+{
+    (void) pself;
+    (void) xPosition;
+    (void) yPosition;
+    (void) inputState;
+    HTSetPointer(oself, (word) -1, retVal);
+}
+
+/* HelpTextPtr: the link pointer over a link */
+@method HelpTextClass, MSG_META_PTR
+{
+    dword pos = HTGetTextPosFromCoord(oself, xPosition, yPosition);
+    word link = (word) -1, file, context;
+
+    (void) pself;
+    (void) inputState;
+    if (!HTCheckForCRAtCoord(oself, pos))
+	link = HTGetLinkForPos(oself, pos, pos, &file, &context);
+    HTSetPointer(oself, link, retVal);
+}
+
+/*
+ * HTNavigateToField: the next (back: previous) link from the selection
+ * selected; once around the text (WRAPPING_LINK_NAVIGATION)
+ */
+static void HTNavigateToField(optr o, Boolean back)
+{
+    VisTextRange r;
+    Boolean wrapped = !WRAPPING_LINK_NAVIGATION, wrap;
+    dword pos;
+    word file, context;
+
+    @call o::MSG_VIS_TEXT_GET_SELECTION_RANGE(&r);
+    for (;;) {
+	wrap = FALSE;
+	if (back) {
+	    if (r.VTR_start)
+		pos = r.VTR_start - 1;
+	    else {
+		pos = TEXT_ADDRESS_PAST_END - 1;
+		wrap = TRUE;
+	    }
+	} else {
+	    pos = r.VTR_end;
+	    if (pos == TEXT_ADDRESS_PAST_END) {
+		pos = 0;
+		wrap = TRUE;
+	    }
+	}
+	if (wrap) {
+	    if (wrapped)
+		return;
+	    wrapped = TRUE;
+	}
+	HTGetBoundsOfNameArrayRun(o, pos, &r);
+	if (HTGetLinkForPos(o, r.VTR_start, r.VTR_end, &file, &context) !=
+	    (word) -1)
+	    break;
+    }
+    @call o::MSG_VIS_TEXT_SELECT_RANGE(r.VTR_end, r.VTR_start);
+}
+
+/* HTFollowSelectedLink: the link selected followed */
+static void HTFollowSelectedLink(optr o)
+{
+    VisTextRange r;
+    word link, file, context;
+    optr hc;
+
+    @call o::MSG_VIS_TEXT_GET_SELECTION_RANGE(&r);
+    if (r.VTR_start == r.VTR_end)
+	return;
+    link = HTGetLinkForPos(o, r.VTR_start, r.VTR_end, &file, &context);
+    EC_ERROR_IF(link == (word) -1, -1);	/* SELECTION_DID_NOT_INCLUDE_LINK */
+    hc = ObjBlockGetOutput(OptrToHandle(o));
+    @send hc::MSG_HELP_CONTROL_FOLLOW_LINK(link, file);
+}
+
+/* ToView: a message to the view the text is in */
+static void ScrollView(optr o, Boolean down)
+{
+    EventHandle ev = down ? @record GenViewClass::MSG_GEN_VIEW_SCROLL_DOWN()
+			  : @record GenViewClass::MSG_GEN_VIEW_SCROLL_UP();
+    optr parent = VisFindParent(o);
+
+    if (parent)
+	@call parent::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+    else
+	ObjFreeMessage(ev);
+}
+
+#define HS_CONTROL(c)	((KS_CHAR_SET_CONTROL << 8) | (c))
+
+/* HelpShortcuts: KeyboardShortcut <physical, alt, ctrl, shift, set,
+ * char> */
+static KeyboardShortcut helpShortcuts[] = {
+    HS_CONTROL(VC_ENTER),
+    C_SPACE,
+    HS_CONTROL(VC_TAB),
+    KS_SHIFT | HS_CONTROL(VC_TAB),
+    KS_PHYSICAL | HS_CONTROL(VC_DOWN),
+    KS_PHYSICAL | HS_CONTROL(VC_UP),
+    KS_PHYSICAL | HS_CONTROL(VC_RIGHT),
+    KS_PHYSICAL | HS_CONTROL(VC_LEFT),
+    KS_PHYSICAL | HS_CONTROL(VC_JOYSTICK_0),
+    KS_PHYSICAL | HS_CONTROL(VC_JOYSTICK_180),
+    KS_PHYSICAL | HS_CONTROL(VC_FIRE_BUTTON_1),
+    KS_PHYSICAL | HS_CONTROL(VC_FIRE_BUTTON_2)
+};
+
+/* HelpShortcutRoutines */
+typedef enum {
+    HSR_FOLLOW, HSR_NEXT, HSR_PREV, HSR_SCROLL_DOWN, HSR_SCROLL_UP
+} HelpShortcutRoutine;
+
+static const byte helpShortcutRoutines[] = {
+    HSR_FOLLOW, HSR_FOLLOW, HSR_NEXT, HSR_PREV, HSR_SCROLL_DOWN,
+    HSR_SCROLL_UP, HSR_NEXT, HSR_PREV, HSR_NEXT, HSR_PREV, HSR_FOLLOW,
+    HSR_FOLLOW
+};
+
+/*
+ * HelpTextKbdChar: the help's keys; the others (and all if there is no
+ * text, and releases) up to the parent
+ */
+@method HelpTextClass, MSG_META_KBD_CHAR
+{
+    word i;
+    optr parent;
+
+    (void) pself;
+    if (@call oself::MSG_VIS_TEXT_GET_TEXT_SIZE() && !(flags & CF_RELEASE)) {
+	i = FlowCheckKbdShortcut(helpShortcuts,
+				 ARRAY_LEN(helpShortcuts, KeyboardShortcut),
+				 character, flags, state);
+	if (i != (word) -1) {
+	    switch (helpShortcutRoutines[i / sizeof(KeyboardShortcut)]) {
+	    case HSR_FOLLOW:
+		HTFollowSelectedLink(oself);
+		break;
+	    case HSR_NEXT:
+		HTNavigateToField(oself, FALSE);
+		break;
+	    case HSR_PREV:
+		HTNavigateToField(oself, TRUE);
+		break;
+	    case HSR_SCROLL_DOWN:
+		ScrollView(oself, TRUE);
+		break;
+	    default:
+		ScrollView(oself, FALSE);
+		break;
+	    }
+	    return;
+	}
+    }
+    parent = VisFindParent(oself);
+    if (parent)
+	(void) @call parent::MSG_META_FUP_KBD_CHAR(character, flags, state);
+}

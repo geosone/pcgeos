@@ -1,0 +1,282 @@
+/*
+ * helpTextUtils.goc -- after helpTextUtils.asm: the help text object put
+ * on the help file (its attribute, type, graphic and name arrays, its
+ * VM file), the text of a context loaded into it (from its DB item, or
+ * decompressed with the compression library), the title and the type of
+ * the text shown for the history.
+ *
+ * Port32 (Port32/ABI.md section 13bc):
+ *   - the title is read into a buffer (MSG_VIS_TEXT_GET_TEXT_RANGE takes
+ *     its reference by value: a chunk it allocates is not seen);
+ *   - a text with no paragraph that has text gets an empty title (the
+ *     asm went on past its end).
+ */
+@include "helpInt.goh"
+#include <compress.h>
+#include <char.h>
+
+/* HTCheckIfTV: the display is a TV */
+static Boolean HTCheckIfTV(void)
+{
+    return ((UserGetDisplayType() >> 8) & DT_DISP_ASPECT_RATIO) ==
+	   (DAR_TV << DT_DISP_ASPECT_RATIO_OFFSET);
+}
+
+/* changeToBlue: black (an index) made blue */
+static void ChangeToBlue(VisTextCharAttr *a)
+{
+    if (a->VTCA_color.CQ_info == CF_INDEX &&
+	a->VTCA_color.CQ_redOrIndex == C_BLACK)
+	a->VTCA_color.CQ_redOrIndex = C_BLUE;
+}
+
+/*
+ * HTConvertForTVCharAttrCB: 10 and 12 points become 14 (Berkeley, or
+ * bold Century Schoolbook 18 in blue if styled but not underlined), 16
+ * becomes 18 (bold italic 16: plain, blue)
+ */
+static Boolean _pascal HTConvertForTVCharAttrCB(void *e, void *data)
+{
+    VisTextCharAttr *a = e;
+    word size = (word) a->VTCA_pointSize.WBF_int, to;
+
+    (void) data;
+    if (size == 10 || size == 12)
+	to = 14;
+    else if (size == 16) {
+	to = 18;
+	if (a->VTCA_textStyles == (TS_BOLD | TS_ITALIC)) {
+	    a->VTCA_textStyles = 0;
+	    ChangeToBlue(a);
+	}
+    } else
+	return FALSE;
+    a->VTCA_pointSize.WBF_int = to;
+    a->VTCA_pointSize.WBF_frac = 0;
+    if (to != 14)
+	return FALSE;
+    if (!(a->VTCA_textStyles & TS_UNDERLINE) && a->VTCA_textStyles) {
+	a->VTCA_textStyles = 0;
+	a->VTCA_pointSize.WBF_int = 18;
+	ChangeToBlue(a);
+	a->VTCA_fontID = FID_DTC_CENTURY_SCHOOLBOOK;
+    } else
+	a->VTCA_fontID = FID_BERKELEY;
+    return FALSE;
+}
+
+/* HTConvertForLargeCharAttrCB: 10 and 12 points become 14, 16 18 */
+static Boolean _pascal HTConvertForLargeCharAttrCB(void *e, void *data)
+{
+    VisTextCharAttr *a = e;
+    word size = (word) a->VTCA_pointSize.WBF_int;
+
+    (void) data;
+    if (size == 10 || size == 12)
+	a->VTCA_pointSize.WBF_int = 14;
+    else if (size == 16)
+	a->VTCA_pointSize.WBF_int = 18;
+    else
+	return FALSE;
+    a->VTCA_pointSize.WBF_frac = 0;
+    return FALSE;
+}
+
+/*
+ * HTConvertFontsForTVOrLarge: on a TV, or with a moniker font of 14
+ * points or more, the character attributes of the file larger
+ */
+static void HTConvertFontsForTVOrLarge(VMFileHandle file, word charAttrs)
+{
+    Boolean (_pascal *cb)(void *, void *) = HTConvertForTVCharAttrCB;
+    FontID id;
+    word size;
+    MemHandle mh;
+
+    if (!HTCheckIfTV()) {
+	UserGetDefaultMonikerFont(&id, &size);
+	if (size < 14)
+	    return;
+	cb = HTConvertForLargeCharAttrCB;
+    }
+    (void) VMLock(file, charAttrs, &mh);
+    (void) ChunkArrayEnum(ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK), NULL,
+			  cb);
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/* a change of the text object's element arrays to a VM block */
+static void ChangeElementArray(optr text, VisTextStorageFlags f, word vm)
+{
+    VisTextChangeElementArrayParams p;
+
+    p.VTCEAP_storageFlags = f;
+    p.VTCEAP_blockOrChunk = TRUE;
+    @call text::MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY(p, vm, 0);
+}
+
+/*
+ * HTConnectTextAttributes: the text object made to have runs of all
+ * kinds, on the file's element arrays (the names first: see
+ * MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY); the VM block of the names
+ */
+word HTConnectTextAttributes(optr hc, HelpLocals *l)
+{
+    VMFileHandle file;
+    HelpFileMapBlock *m, map;
+    optr text = HCChild(l, @HelpTextDisplay);
+
+    HTCreateTextStorage(hc);
+    file = HFGetFile(hc);
+    EC_ERROR_IF(!DBGetMap(file), -1);	/* HELP_FILE_HAS_NO_MAP_BLOCK */
+    m = DBLockMap(file);
+    map = *m;
+    DBUnlock(m);
+    @call text::MSG_VIS_TEXT_SET_VM_FILE(file);
+    HTConvertFontsForTVOrLarge(file, map.HFMB_charAttrs);
+    ChangeElementArray(text, VTSF_NAMES, map.HFMB_names);
+    ChangeElementArray(text, VTSF_MULTIPLE_CHAR_ATTRS, map.HFMB_charAttrs);
+    ChangeElementArray(text, VTSF_MULTIPLE_PARA_ATTRS, map.HFMB_paraAttrs);
+    ChangeElementArray(text, VTSF_GRAPHICS, map.HFMB_graphics);
+    ChangeElementArray(text, VTSF_TYPES, map.HFMB_types);
+    return map.HFMB_names;
+}
+
+/*
+ * Uncompress: the compressed text of a DB item (its size uncompressed,
+ * a word, then the data) loaded; TRUE: an error
+ */
+static Boolean Uncompress(optr hc, optr text, DBGroupAndItem item)
+{
+    typedef word _pascal DecompressRoutine(CompLibFlags flags,
+					   FileHandle sourceFileHandle,
+					   void *sourceBuffer,
+					   word sourceBufferSize,
+					   FileHandle destFileHandle,
+					   void *destBuffer);
+    DecompressRoutine *decompress = (DecompressRoutine *)
+	ProcGetLibraryEntry(HC(hc)->HCI_compressLib, 0);
+    byte *d = DBLockUngrouped(HFGetFile(hc), item);
+    word size = (word) (d[0] | (d[1] << 8)), n;
+    MemHandle mh = MemAlloc(size, HF_DYNAMIC, HAF_LOCK);
+    void *buf;
+
+    if (!mh) {
+	DBUnlock(d);
+	return TRUE;
+    }
+    buf = MemDeref(mh);
+    n = decompress(CLF_SOURCE_IS_BUFFER | CLF_DEST_IS_BUFFER |
+		   CLF_DECOMPRESS | CLF_MOSTLY_ASCII, 0, d + 2,
+		   (word) (LMemGetChunkSizePtr(d) - 2), 0, buf);
+    DBUnlock(d);
+    if (n) {
+	EC_ERROR_IF(n != size, -1);	/* BAD_NUM_BYTES_WRITTEN_OUT */
+	@call text::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT(buf);
+    }
+    MemFree(mh);
+    return n == 0;
+}
+
+/*
+ * HTGetTextForContext: the text of l's context loaded, the cursor at
+ * its start; TRUE if the context or its text is not there
+ */
+Boolean HTGetTextForContext(optr hc, HelpLocals *l)
+{
+    optr text = HCChild(l, @HelpTextDisplay);
+    DBGroupAndItem item;
+
+    if (HNFindNameForContext(hc, l))
+	return TRUE;
+    item = l->HL_nameData.HFND_text.VTND_helpText;
+    if (!DBItemFromGroupAndItem(item))
+	return TRUE;
+    if (HC(hc)->HCI_compressLib) {
+	if (Uncompress(hc, text, item))
+	    return TRUE;
+    } else
+	@call text::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM(item, 0);
+    @send text::MSG_VIS_TEXT_SELECT_START();
+    return FALSE;
+}
+
+/* HTCreateTextStorage: the text object with runs of all kinds */
+void HTCreateTextStorage(optr hc)
+{
+    HPCFeatures f;
+    MemHandle cb;
+    optr text;
+
+    HUGetChildBlockAndFeatures(hc, &f, &cb);
+    text = ConstructOptr(cb, OptrToChunk(@HelpTextDisplay));
+    @call text::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS |
+					    VTSF_MULTIPLE_PARA_ATTRS |
+					    VTSF_GRAPHICS | VTSF_TYPES, 0);
+}
+
+/* HTDestroyTextStorage: its runs freed (the elements are the file's) */
+void HTDestroyTextStorage(optr hc)
+{
+    HPCFeatures f;
+    MemHandle cb;
+    optr text;
+
+    HUGetChildBlockAndFeatures(hc, &f, &cb);
+    text = ConstructOptr(cb, OptrToChunk(@HelpTextDisplay));
+    @call text::MSG_VIS_TEXT_FREE_STORAGE(FALSE);
+}
+
+/*
+ * HTGetTextForHistory: the first paragraph of the text shown that has
+ * text, a new chunk of the history block; more than
+ * MAXIMUM_HISTORY_LENGTH - 1 characters cut with an ellipsis
+ */
+ChunkHandle HTGetTextForHistory(HelpLocals *l, MemHandle history)
+{
+    optr text = HCChild(l, @HelpTextDisplay);
+    dword pos = 0, size = @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    char buf[MAXIMUM_HISTORY_LENGTH + 2];
+    VisTextRange r;
+    TextReference ref;
+    word n = 0;
+    ChunkHandle c;
+
+    for (; pos <= size; pos++) {
+	r.VTR_start = r.VTR_end = pos;
+	@call text::MSG_VIS_TEXT_GET_RANGE(&r, VTRC_PARAGRAPH_CHANGE);
+	if (r.VTR_end)
+	    r.VTR_end--;			/* (-1 for the CR) */
+	if (r.VTR_end > r.VTR_start + MAXIMUM_HISTORY_LENGTH)
+	    r.VTR_end = r.VTR_start + MAXIMUM_HISTORY_LENGTH;
+	memset(&ref, 0, sizeof(ref));
+	ref.TR_type = TRT_POINTER;
+	ref.TR_ref.TRU_pointer.TRP_pointer = buf;
+	n = (word) @call text::MSG_VIS_TEXT_GET_TEXT_RANGE(0, ref, r.VTR_end,
+							    r.VTR_start);
+	if (n)
+	    break;
+    }
+    if (n >= MAXIMUM_HISTORY_LENGTH) {
+	buf[MAXIMUM_HISTORY_LENGTH - 1] = C_ELLIPSIS;
+	n = MAXIMUM_HISTORY_LENGTH;
+    }
+    buf[n] = 0;
+    c = LMemAlloc(history, (word) (n + 1));
+    memcpy(LMemDerefHandles(history, c), buf, n + 1);
+    return c;
+}
+
+/* HTGetTypeForHistory: the context type of the text shown (of the
+ * context at its start; Port32: VTCT_TEXT if there is none) */
+VisTextContextType HTGetTypeForHistory(optr hc, HelpLocals *l)
+{
+    word file, context;
+
+    (void) HTGetLinkForPos(HCChild(l, @HelpTextDisplay), 0, 0, &file,
+			   &context);
+    if (context == CA_NULL_ELEMENT)
+	return VTCT_TEXT;
+    return HNGetTypeForContext(hc, context);
+}
