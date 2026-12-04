@@ -1,0 +1,187 @@
+/*
+ * inkControlClass.goc -- after inkControlClass.asm: InkControlClass, the
+ * ink controller (pencil, eraser, selector: a list and a tool list).
+ * The target ink object tells it its tool (GWNT_INK_HAS_TARGET, the
+ * tool with bit 15 set, a word, not a block); the lists set the tool of
+ * every controlled ink object (GAGCNLT_CONTROLLED_INK_OBJECTS).  Out of
+ * pen mode the controller has no features.
+ */
+@include "inkInt.goh"
+
+@classdecl InkControlClass;
+
+static const GCNListType icLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_INK_STATE_CHANGE }
+};
+
+static const NotificationType icNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_INK_HAS_TARGET }
+};
+
+#define IC_ALL	(ICF_PENCIL_TOOL | ICF_ERASER_TOOL | ICF_SELECTION_TOOL)
+#define ICT_ALL	(ICTF_PENCIL_TOOL | ICTF_ERASER_TOOL | ICTF_SELECTION_TOOL)
+
+static GenControlChildInfo icChildren[1];
+static GenControlFeaturesInfo icFeatures[3];		/* bit 0 first */
+static GenControlChildInfo icTools[1];
+static GenControlFeaturesInfo icToolFeatures[3];	/* bit 0 first */
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = 0;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&icChildren[0], @InkToolList, IC_ALL);
+    SetFeature(&icFeatures[0], @SelectEntry, @SelectName);
+    SetFeature(&icFeatures[1], @EraserEntry, @EraserName);
+    SetFeature(&icFeatures[2], @PencilEntry, @PencilName);
+    SetChild(&icTools[0], @InkTBToolList, ICT_ALL);
+    /* (the asm named the selector tool "Eraser tool") */
+    SetFeature(&icToolFeatures[0], @SelectTool, @EraserName);
+    SetFeature(&icToolFeatures[1], @EraserTool, @EraserName);
+    SetFeature(&icToolFeatures[2], @PencilTool, @PencilName);
+}
+
+@method InkControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_initFileKey = "ink";
+    info->GCBI_gcnList = icLists;
+    info->GCBI_gcnCount = ARRAY_LEN(icLists, GCNListType);
+    info->GCBI_notificationList = icNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(icNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @ICName;
+    info->GCBI_dupBlock = OptrToHandle(@InkToolList);
+    info->GCBI_childList = icChildren;
+    info->GCBI_childCount = ARRAY_LEN(icChildren, GenControlChildInfo);
+    info->GCBI_featuresList = icFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(icFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = IC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@InkTBToolList);
+    info->GCBI_toolList = icTools;
+    info->GCBI_toolCount = ARRAY_LEN(icTools, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = icToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(icToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = IC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/*
+ * SetSelectedTool: the tool kept (TEMP_INK_CONTROL_SELECTED_TOOL, for
+ * UI made later) and selected in the lists there are
+ */
+static void SetSelectedTool(optr o, InkTool tool)
+{
+    InkTool *t = ObjVarAddData(o, TEMP_INK_CONTROL_SELECTED_TOOL,
+			       sizeof(InkTool));
+    TempGenControlInstance *g;
+    MemHandle toolBlock, childBlock;
+    WordFlags toolboxFeatures, features;
+
+    *t = tool;
+    g = ObjVarFindData(o, TEMP_GEN_CONTROL_INSTANCE);
+    if (!g)
+	return;
+    toolBlock = g->TGCI_toolBlock;
+    childBlock = g->TGCI_childBlock;
+    toolboxFeatures = g->TGCI_toolboxFeatures;
+    features = g->TGCI_features;
+    if (toolboxFeatures && toolBlock) {
+	optr list = ConstructOptr(toolBlock, OptrToChunk(@InkTBToolList));
+
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(tool, FALSE);
+    }
+    if (features && childBlock) {
+	optr list = ConstructOptr(childBlock, OptrToChunk(@InkToolList));
+
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(tool, FALSE);
+    }
+}
+
+/* the target's tool (bit 15 set; none: the controller is disabled) */
+@method InkControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) pself; (void) toolBlock; (void) childBlock;
+    (void) toolboxFeatures; (void) features; (void) changeID; (void) manufID;
+    if ((word) data == 0xffff)
+	return;
+    SetSelectedTool(oself, (InkTool) ((word) data & 0x7fff));
+}
+
+/* the tool of the lists (their selection) to every controlled ink
+ * object */
+@method InkControlClass, MSG_IC_SET_TOOL_FROM_LIST
+{
+    optr none = NullOptr;
+    optr app = GeodeGetAppObject(NullHandle);
+    InkTool tool = (InkTool) selection;
+    EventHandle ev = @record none::MSG_INK_SET_TOOL(tool);
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    @send app::MSG_META_GCN_LIST_SEND(GCNLSF_SET_STATUS, ev, NullHandle,
+				      GAGCNLT_CONTROLLED_INK_OBJECTS,
+				      MANUFACTURER_ID_GEOWORKS);
+    SetSelectedTool(oself, tool);
+}
+
+/* the duplicated list: the tool kept */
+static void TweakDuplicated(optr o, MemHandle block, WordFlags features,
+			    optr list)
+{
+    InkTool *t;
+    optr l;
+
+    if (!features)
+	return;
+    t = ObjVarFindData(o, TEMP_INK_CONTROL_SELECTED_TOOL);
+    if (!t)
+	return;
+    l = ConstructOptr(block, OptrToChunk(list));
+    @send l::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(*t, FALSE);
+}
+
+@method InkControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    (void) pself;
+    TweakDuplicated(oself, childBlock, features, @InkToolList);
+}
+
+/* (the asm set InkToolList's chunk in the tool block: the same chunk
+ * number, as each is the first object of its resource) */
+@method InkControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_TOOLBOX_UI
+{
+    (void) pself;
+    TweakDuplicated(oself, toolBlock, toolboxFeatures, @InkTBToolList);
+}
+
+/* out of pen mode: no features */
+@method InkControlClass, MSG_GEN_CONTROL_SCAN_FEATURE_HINTS
+{
+    (void) pself;
+    @callsuper();
+    if (SysGetPenMode())
+	return;
+    info->GCSI_appProhibited = ICT_ALL;
+    if (type != GCUIT_TOOLBOX)
+	info->GCSI_appProhibited = IC_ALL;
+}

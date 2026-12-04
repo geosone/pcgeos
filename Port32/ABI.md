@@ -9203,24 +9203,45 @@ Port32:
   GState when the crossout's points did not transform. The C unlocks
   the block and frees the GState.
 
-## 13at. The ink object (`Library/Pen/Ink`, InkClass)
+## 13at. The ink object (`Library/Pen/Ink`, InkClass, InkControlClass, InkMPClass)
 
 - **Beside the asm, flat:** one C file per asm file
   (`inkClassCommon.goc`, `inkClassEdit.goc`, `inkSelection.goc`,
-  `inkBackspace.goc`, `inkCursors.goc`; `inkMouse.goc` is empty, as
-  `inkMouse.asm` is all `if 0`). The class is declared in
-  `inkManager.goc`; the shared constants and helpers are in `inkInt.goh`.
-  `pen32.gp` and `CMakeLists.txt` build `pen.geo`. The 16-bit build
-  keeps `pen.gp`.
-- **What is in:** InkClass, `InkCompress`, `InkDecompress`,
-  `InkGetBoundsInDigitizerCoords` and `InkClipDigitizerCoordsInk`.
+  `inkBackspace.goc`, `inkCursors.goc`, `inkControlClass.goc`,
+  `inkMP.goc`; `inkMouse.goc` is empty, as `inkMouse.asm` is all
+  `if 0`). InkClass is declared in `inkManager.goc`; the shared
+  constants and helpers are in `inkInt.goh`. `pen32.gp` and
+  `CMakeLists.txt` build `pen.geo`. The 16-bit build keeps `pen.gp`.
+- **What is in:** InkClass, InkControlClass, InkMPClass, `InkCompress`,
+  `InkDecompress`, `InkGetBoundsInDigitizerCoords` and
+  `InkClipDigitizerCoordsInk`.
   - `INK_DIGITIZER_COORDS` is FALSE, so the two digitizer routines
     return FALSE, as in 16-bit.
-  - Not yet in C: InkControlClass, InkMPClass and the ink database
-    routines of `File/`.
-- **Strings:** `Strings` (`File/fileStrings.ui`) and the undo titles and
-  clipboard name of `ControlStrings` (`Ink/inkControl.ui`) come through
-  uic -g with `stdapp.goh` as the prolog.
+  - Not yet in C: the ink database routines of `File/`.
+- **Strings and UI:** `Strings` (`File/fileStrings.ui`) comes through
+  uic -g with `stdapp.goh` as the prolog. `Ink/inkControl.ui` gives the
+  controller's lists (`InkControlUI`, `InkControlToolboxUI`), the tool
+  monikers (`AppTC*MonikerResource`) and `ControlStrings` through uic -g
+  with `stdapp.goh` and `pen.goh`. The tool pictures come from
+  `Library/Pen/Art` (cvtpcx), which the Pen library now builds itself
+  (no longer in the art list of `Library/CMakeLists.txt`).
+- **The controller:** the target ink object tells it its tool with
+  `GWNT_INK_HAS_TARGET` (the tool with bit 15 set, in the notification's
+  word, not a block). The lists send `MSG_INK_SET_TOOL` to
+  `GAGCNLT_CONTROLLED_INK_OBJECTS` through the application. Out of pen
+  mode the controller has no features (`SysGetPenMode`).
+- **InkMPClass:** the paste is appended past the object's bounds, drawn
+  into a monochrome bitmap in the clipboard file and shown inverted,
+  centered in the window. A press on it drags it, the release in the
+  object moves the pasted points there, out of the object they go. The
+  tool is the selector while there is a paste.
+- **`pen.goh` under `GEOS_PORT32`:**
+  - `MSG_IC_SET_TOOL_FROM_LIST` is a `GEN_ITEM_GROUP_APPLY_MSG`. The asm
+    took the selection from cx; the C message's one `InkTool` parameter
+    read the list's selection and count as one 32-bit value.
+  - `MSG_INKMP_DRAG_BITMAP` takes the position (`sword xPosition,
+    sword yPosition`). The asm read cx and dx as `MSG_META_PTR` passes
+    them; the C message had no parameters.
 - **The ink:** a chunk array of `Point` in the object block, in object
   coordinates. Bit 15 of `P_x` ends a stroke. The helpers take the optr
   and work with element numbers, because the array moves when it grows.
@@ -9247,15 +9268,40 @@ Port32:
     for the last point. The C uses the last point again.
   - `RedrawInk` sets the pen color before it draws; the asm drew in the
     gstate's color.
+  - InkMPClass's relocation after a read only clears the bitmap's
+    handles. The asm freed the bitmap with the handles of the session
+    that wrote the block.
+  - InkMPClass's bitmap has no exposure OD. The asm passed the process
+    with the object's chunk, which nothing handles.
+  - The paste's position without a window is centered in the object.
+    The asm read the window bounds through a null gstate.
+  - The duplicated tool list is set by its own chunk. The asm used
+    `InkToolList`'s chunk in the tool block, which is the same number.
 - **Taken over:** the slope fraction of the screen clip
   (`ClipLineSegment`), the byte arithmetic of the backspace gesture's
   invalidation (twice the stroke width and height, in object
   coordinates) and the unsigned compares where the asm used `jb`/`ja`.
+  The selector tool's feature name is "Eraser tool", as in the asm.
+- **Needed from SpecUI:** `OLPaneClass` handles
+  `MSG_GEN_VIEW_SET_INK_TYPE` (`cviewPane.goc`, as `cviewPane.asm`).
+  Before, the type of a grown view did not change, so the selector's
+  presses stayed ink.
 - **Test:** `library.ui.boot.ink`. An InkClass object is the only child
   of a view's content in pen mode. The test draws two strokes and reads
   the ink back through `MSG_INK_SAVE_TO_DB_ITEM` and `InkDecompress`.
   It deletes the last stroke and undoes that, then cuts the second stroke
-  in two with the eraser and undoes that.
+  in two with the eraser and undoes that. Then (steps 462 to 467):
+  - an ink controller in the dialog shows the target's tool (the
+    eraser) and applies the selector from its list to the controlled
+    ink;
+  - the selector makes a selection with marching ants;
+  - the selection is copied as `CIF_INK` and pasted into an InkMPClass
+    object, as a bitmap with the selector;
+  - the bitmap is dragged by 20, 10 and let go. The pasted stroke lands
+    there and the pencil is back.
+- **Not yet tested:** the toolbox UI, the paste let go outside the
+  object (abort) and InkMPClass's handling of a tool change, load,
+  delete or backspace during a paste.
 
 ## 14. Open
 

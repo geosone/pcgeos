@@ -95,7 +95,9 @@ geos_add_test(library.ui.boot.pen test_ui_boot DISPLAY pen)
 # ink and a gesture on a text object
 geos_add_test(library.ui.boot.hwr test_ui_boot DISPLAY hwr)
 # the ink object of the pen library (InkClass) in a view of pen mode:
-# strokes, the backspace gesture, the eraser and undo
+# strokes, the backspace gesture, the eraser and undo; the ink
+# controller (InkControlClass), the selector, copy and the paste into an
+# InkMPClass object, dragged
 geos_add_test(library.ui.boot.ink test_ui_boot DISPLAY ink)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)

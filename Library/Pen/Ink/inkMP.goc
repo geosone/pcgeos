@@ -1,0 +1,524 @@
+/*
+ * inkMP.goc -- after inkMP.asm: InkMPClass, the ink object whose paste
+ * comes as a bitmap the user drags to its place.  The clipboard's ink
+ * is appended out of sight (the selection is set past the object's
+ * bounds), drawn into a monochrome bitmap in the clipboard file and
+ * shown inverted at IMPI_lastPos (centered in the window, within the
+ * object).  A press on the bitmap drags it (MSG_INKMP_DRAG_BITMAP, the
+ * pointer's position, queued with replace); the release within the
+ * object moves the pasted points there (MSG_INKMP_FINISH_PASTE), out of
+ * it they go (MSG_INKMP_ABORT_PASTE).  A press beside the bitmap, a new
+ * tool, a load, a delete or a backspace gesture finish the paste where
+ * it is.  While there is a paste the tool is the selector; the old one
+ * comes back at its end.
+ */
+@include "inkInt.goh"
+
+@extern chunk NoWayCursor;		/* (inkCursors.goc) */
+
+@classdecl InkMPClass;
+
+/* InkMPFlags (pen.def) */
+#define IMPF_DRAGGING			0x80
+#define IMPF_HAS_PASTE_SELECTION	0x40
+
+#define PEN_DRAG_WOBBLE_TOLERANCE	2
+
+#define MP(o)		((InkMPInstance *) ObjDerefVis(o))
+
+/* GetPointsArray: the first pasted point and how many there are */
+static word GetPasted(optr o, word *first)
+{
+    InkMPInstance *mp = MP(o);
+
+    *first = mp->IMPI_pastedStart;
+    return (word) (mp->IMPI_pastedEnd - mp->IMPI_pastedStart);
+}
+
+static Point *PastedPoints(optr o, word first)
+{
+    return ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(o),
+						II(o)->II_segments),
+				  first, NULL);
+}
+
+/*
+ * GetPasteSelectionBoundingBox: the bounds of the pasted points (x
+ * without the stroke end flag), with the stroke's width and height
+ * added on the right and at the bottom (signed bytes)
+ */
+static void GetPasteSelectionBoundingBox(optr o)
+{
+    word first, n = GetPasted(o, &first), i, brush;
+    Point *pts;
+    Rectangle b;
+
+    b.R_left = 0x7fff;
+    b.R_top = 0x7fff;
+    b.R_right = (sword) 0x8000;
+    b.R_bottom = (sword) 0x8000;
+    if (n) {
+	pts = PastedPoints(o, first);
+	for (i = 0; i < n; i++) {
+	    sword x = (sword) (pts[i].P_x & INK_COORD_MASK);
+
+	    if (x < b.R_left)
+		b.R_left = x;
+	    if (x > b.R_right)
+		b.R_right = x;
+	    if (pts[i].P_y < b.R_top)
+		b.R_top = pts[i].P_y;
+	    if (pts[i].P_y > b.R_bottom)
+		b.R_bottom = pts[i].P_y;
+	}
+    }
+    brush = GetStrokeWidthAndHeight(o);
+    b.R_right = (sword) (b.R_right + (sbyte) (brush & 0xff));
+    b.R_bottom = (sword) (b.R_bottom + (sbyte) (brush >> 8));
+    MP(o)->IMPI_pastedBounds = b;
+}
+
+/* DragPasteSelection: the pasted points moved */
+static void DragPasteSelection(optr o, sword dx, sword dy)
+{
+    word first, n = GetPasted(o, &first), i;
+    Point *pts;
+
+    if (!n)
+	return;
+    pts = PastedPoints(o, first);
+    for (i = 0; i < n; i++) {
+	pts[i].P_x = (sword) (pts[i].P_x + dx);
+	pts[i].P_y = (sword) (pts[i].P_y + dy);
+    }
+}
+
+/* InvertPasteBitmap: the whole bitmap inverted */
+static void InvertPasteBitmap(optr o)
+{
+    InkMPInstance *mp = MP(o);
+    GStateHandle bgs = mp->IMPI_pasteBitmapGState;
+
+    if (!bgs)
+	return;
+    GrSetMixMode(bgs, MM_INVERT);
+    GrFillRect(bgs, 0, 0,
+	       (sword) (mp->IMPI_pastedBounds.R_right -
+			mp->IMPI_pastedBounds.R_left + 1),
+	       (sword) (mp->IMPI_pastedBounds.R_bottom -
+			mp->IMPI_pastedBounds.R_top + 1));
+}
+
+/* EraseBitmap: the bitmap drawn again (inverting) where it is */
+static void EraseBitmap(optr o)
+{
+    GStateHandle gs = GetGState(o);
+
+    if (!gs)
+	return;
+    @call o::MSG_INKMP_DRAW_PASTE_BITMAP(gs);
+    GrDestroyState(gs);
+}
+
+/* FreeBitmap: the bitmap and its gstate gone */
+static void FreeBitmap(optr o)
+{
+    InkMPInstance *mp = MP(o);
+    VMBlockHandle bm = mp->IMPI_pasteBitmap;
+    GStateHandle bgs = mp->IMPI_pasteBitmapGState;
+
+    mp->IMPI_pasteBitmap = NullHandle;
+    mp->IMPI_pasteBitmapGState = NullHandle;
+    if (bgs)
+	GrDestroyBitmap(bgs, BMD_KILL_DATA);
+    else if (bm)
+	VMFreeVMChain(ClipboardGetClipboardFile(), VMCHAIN_MAKE_FROM_VM_BLOCK(bm));
+}
+
+/* the pasted points drawn where they are */
+static void DrawPasted(optr o, GStateHandle gs)
+{
+    word first, n = GetPasted(o, &first);
+
+    if (n)
+	DrawMultipleLineSegments(o, gs, first, n, FALSE);
+}
+
+/* the paste's position on one axis: centered in the window's part of
+ * the object, within the object */
+static sword CenterPaste(sword winLo, sword winHi, sword lo, sword hi,
+			 sword pLo, sword pHi)
+{
+    sword pos;
+
+    if (winHi > hi)
+	winHi = hi;
+    if (winLo < lo)
+	winLo = lo;
+    pos = (sword) (((sword) (pLo - pHi + winHi - winLo)) >> 1);
+    pos = (sword) (pos + winLo);
+    if (pos > hi)
+	pos = (sword) (hi - pHi + pLo);
+    if (pos < lo)
+	pos = lo;
+    return pos;
+}
+
+/* InkMPMetaClipboardPaste: the paste as a bitmap to drag */
+@method InkMPClass, MSG_META_CLIPBOARD_PASTE
+{
+    GStateHandle gs;
+    Rectangle wb;
+    word end;
+
+    if (pself->IMPI_flags & IMPF_HAS_PASTE_SELECTION)
+	@call oself::MSG_INKMP_FINISH_PASTE();
+    MP(oself)->IMPI_pastedStart = GetNumPoints(oself);
+    NukeSelection(oself);
+    /* (past the bounds: the paste lands out of sight) */
+    pself = MP(oself);
+    pself->II_selectBounds.R_left = pself->II_selectBounds.R_right =
+	(sword) (pself->VI_bounds.R_right - pself->VI_bounds.R_left + 1);
+    pself->II_selectBounds.R_top = pself->II_selectBounds.R_bottom =
+	(sword) (pself->VI_bounds.R_bottom - pself->VI_bounds.R_top + 1);
+    @callsuper();
+    pself = MP(oself);
+    end = pself->II_segments ? GetNumPoints(oself) : pself->IMPI_pastedStart;
+    pself = MP(oself);
+    pself->IMPI_pastedEnd = end;
+    if (pself->IMPI_pastedStart == end)
+	return;
+    pself->IMPI_oldTool = pself->II_tool;
+    @call oself::MSG_INK_SET_TOOL(IT_SELECTOR);
+    MP(oself)->IMPI_flags = IMPF_HAS_PASTE_SELECTION;
+    GetPasteSelectionBoundingBox(oself);
+    /* (the asm read the window's bounds from a null gstate if there
+     * was no window; then: the object's) */
+    gs = GetGState(oself);
+    VisGetBounds(oself, &wb);
+    if (gs) {
+	GrGetWinBounds(gs, &wb);
+	GrDestroyState(gs);
+    }
+    pself = MP(oself);
+    pself->IMPI_lastPos.P_x = CenterPaste(wb.R_left, wb.R_right,
+	pself->VI_bounds.R_left, pself->VI_bounds.R_right,
+	pself->IMPI_pastedBounds.R_left, pself->IMPI_pastedBounds.R_right);
+    pself->IMPI_lastPos.P_y = CenterPaste(wb.R_top, wb.R_bottom,
+	pself->VI_bounds.R_top, pself->VI_bounds.R_bottom,
+	pself->IMPI_pastedBounds.R_top, pself->IMPI_pastedBounds.R_bottom);
+    @call oself::MSG_INKMP_CREATE_PASTE_BITMAP();
+    gs = GetGState(oself);
+    if (gs) {
+	@call oself::MSG_INKMP_DRAW_PASTE_BITMAP(gs);
+	GrDestroyState(gs);
+    }
+}
+
+/*
+ * InkMPCreatePasteBitmap: the pasted points drawn into a monochrome
+ * bitmap in the clipboard file, inverted
+ */
+@method InkMPClass, MSG_INKMP_CREATE_PASTE_BITMAP
+{
+    GStateHandle bgs = NullHandle;
+    VMBlockHandle bm;
+    sword w, h, tx, ty;
+
+    GetPasteSelectionBoundingBox(oself);
+    pself = MP(oself);
+    w = (sword) (pself->IMPI_pastedBounds.R_right -
+		 pself->IMPI_pastedBounds.R_left);
+    h = (sword) (pself->IMPI_pastedBounds.R_bottom -
+		 pself->IMPI_pastedBounds.R_top);
+    /* (the asm passed the process and the object's chunk as the
+     * exposure OD: nothing handles the bitmap's exposures) */
+    bm = GrCreateBitmap(BMF_MONO, (word) w, (word) h,
+			ClipboardGetClipboardFile(), NullOptr, &bgs);
+    pself = MP(oself);
+    pself->IMPI_pasteBitmap = bm;
+    pself->IMPI_pasteBitmapGState = bgs;
+    if (!bgs)
+	return;
+    /* (DrawMultipleLineSegments moves by the object's top left) */
+    tx = (sword) -(pself->IMPI_pastedBounds.R_left + pself->VI_bounds.R_left);
+    ty = (sword) -(pself->IMPI_pastedBounds.R_top + pself->VI_bounds.R_top);
+    GrSaveState(bgs);
+    GrApplyTranslation(bgs, MakeWWFixed(tx), MakeWWFixed(ty));
+    DrawPasted(oself, bgs);
+    GrRestoreState(bgs);
+    InvertPasteBitmap(oself);
+}
+
+/*
+ * InkMPMetaStartSelect: (a paste) on the bitmap the drag starts, the
+ * bitmap kept as data only; beside it the paste is finished there
+ */
+@method InkMPClass, MSG_META_START_SELECT
+{
+    MouseReturnParams r;
+    sword dx, dy;
+    GStateHandle gs, bgs;
+
+    if (!(pself->IMPI_flags & IMPF_HAS_PASTE_SELECTION)) {
+	pself->IMPI_flags &= ~(IMPF_DRAGGING | IMPF_HAS_PASTE_SELECTION);
+	@callsuper();
+	return;
+    }
+    pself->IMPI_flags |= IMPF_DRAGGING;
+    dx = (sword) (xPosition - pself->IMPI_lastPos.P_x);
+    dy = (sword) (yPosition - pself->IMPI_lastPos.P_y);
+    (void) inputState;
+    if (dx < 0 || dy < 0 ||
+	(word) dx >= (word) (pself->IMPI_pastedBounds.R_right -
+			     pself->IMPI_pastedBounds.R_left) ||
+	(word) dy >= (word) (pself->IMPI_pastedBounds.R_bottom -
+			     pself->IMPI_pastedBounds.R_top)) {
+	InkTool old;
+
+	@call oself::MSG_INKMP_FINISH_PASTE();
+	old = MP(oself)->IMPI_oldTool;
+	@call oself::MSG_INK_SET_TOOL(old);
+    } else {
+	pself->IMPI_bitmapMouseOffset.P_x = (sword) -dx;
+	pself->IMPI_bitmapMouseOffset.P_y = (sword) -dy;
+	/* (the bitmap erased, inverted back to the strokes, its gstate
+	 * gone, and drawn again: what is dragged) */
+	gs = GetGState(oself);
+	if (gs)
+	    @call oself::MSG_INKMP_DRAW_PASTE_BITMAP(gs);
+	InvertPasteBitmap(oself);
+	pself = MP(oself);
+	bgs = pself->IMPI_pasteBitmapGState;
+	pself->IMPI_pasteBitmapGState = NullHandle;
+	if (bgs)
+	    GrDestroyBitmap(bgs, BMD_LEAVE_DATA);
+	if (gs) {
+	    @call oself::MSG_INKMP_DRAW_PASTE_BITMAP(gs);
+	    GrDestroyState(gs);
+	}
+	VisGrabMouse(oself);
+    }
+    if (retVal) {
+	memset(&r, 0, sizeof(r));
+	r.flags = MRF_PROCESSED;
+	*retVal = r;
+    }
+}
+
+/* InkMPMetaPtr: (dragging) the bitmap follows within the object */
+@method InkMPClass, MSG_META_PTR
+{
+    MouseReturnParams r;
+
+    if (!(pself->IMPI_flags & IMPF_DRAGGING)) {
+	@callsuper();
+	return;
+    }
+    (void) inputState;
+    memset(&r, 0, sizeof(r));
+    if (VisTestPointInBounds(oself, xPosition, yPosition)) {
+	@send ,forceQueue ,checkDuplicate ,replace
+	    oself::MSG_INKMP_DRAG_BITMAP(xPosition, yPosition);
+	r.flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    } else {
+	r.flags = MRF_PROCESSED | MRF_SET_POINTER_IMAGE;
+	r.ptrImage = @NoWayCursor;
+    }
+    if (retVal)
+	*retVal = r;
+}
+
+/* IMPInkmpDragBitmap: the bitmap to the pointer (within the object),
+ * if it moved more than a little */
+@method InkMPClass, MSG_INKMP_DRAG_BITMAP
+{
+    sword x = (sword) (xPosition + pself->IMPI_bitmapMouseOffset.P_x);
+    sword y = (sword) (yPosition + pself->IMPI_bitmapMouseOffset.P_y);
+    sword lim;
+    GStateHandle gs;
+
+    if (x < pself->VI_bounds.R_left)
+	x = pself->VI_bounds.R_left;
+    else {
+	lim = (sword) (pself->VI_bounds.R_right -
+		       pself->IMPI_pastedBounds.R_right +
+		       pself->IMPI_pastedBounds.R_left);
+	if (x > lim)
+	    x = lim;
+    }
+    if (y < pself->VI_bounds.R_top)
+	y = pself->VI_bounds.R_top;
+    else {
+	lim = (sword) (pself->VI_bounds.R_bottom -
+		       pself->IMPI_pastedBounds.R_bottom +
+		       pself->IMPI_pastedBounds.R_top);
+	if (y > lim)
+	    y = lim;
+    }
+    if ((word) (x - pself->IMPI_lastPos.P_x + PEN_DRAG_WOBBLE_TOLERANCE) <=
+	    PEN_DRAG_WOBBLE_TOLERANCE * 2 &&
+	(word) (y - pself->IMPI_lastPos.P_y + PEN_DRAG_WOBBLE_TOLERANCE) <=
+	    PEN_DRAG_WOBBLE_TOLERANCE * 2)
+	return;
+    gs = GetGState(oself);
+    if (!gs)
+	return;
+    @call oself::MSG_INKMP_DRAW_PASTE_BITMAP(gs);
+    pself = MP(oself);
+    pself->IMPI_lastPos.P_x = x;
+    pself->IMPI_lastPos.P_y = y;
+    @call oself::MSG_INKMP_DRAW_PASTE_BITMAP(gs);
+    GrDestroyState(gs);
+}
+
+/* InkMPDrawPasteBitmap: the bitmap (if any) inverting at IMPI_lastPos,
+ * within the object */
+@method InkMPClass, MSG_INKMP_DRAW_PASTE_BITMAP
+{
+    VMBlockHandle bm = pself->IMPI_pasteBitmap;
+    sword x = pself->IMPI_lastPos.P_x, y = pself->IMPI_lastPos.P_y;
+    MixMode old;
+
+    if (!bm)
+	return;
+    SetClipRectToVisBounds(oself, gstate);
+    old = GrGetMixMode(gstate);
+    GrSetMixMode(gstate, MM_INVERT);
+    GrDrawHugeBitmap(gstate, x, y, ClipboardGetClipboardFile(), bm);
+    GrSetMixMode(gstate, old);
+}
+
+/* InkMPMetaEndSelect: (dragging) the paste where it was let go, or
+ * gone if that is out of the object; the old tool back */
+@method InkMPClass, MSG_META_END_SELECT
+{
+    MouseReturnParams r;
+    InkTool old;
+
+    if (!(pself->IMPI_flags & IMPF_DRAGGING)) {
+	pself->IMPI_flags &= ~(IMPF_DRAGGING | IMPF_HAS_PASTE_SELECTION);
+	@callsuper();
+	return;
+    }
+    (void) inputState;
+    VisReleaseMouse(oself);
+    if (VisTestPointInBounds(oself, xPosition, yPosition))
+	@call oself::MSG_INKMP_FINISH_PASTE();
+    else
+	@call oself::MSG_INKMP_ABORT_PASTE();
+    old = MP(oself)->IMPI_oldTool;
+    @call oself::MSG_INK_SET_TOOL(old);
+    if (retVal) {
+	memset(&r, 0, sizeof(r));
+	r.flags = MRF_PROCESSED;
+	*retVal = r;
+    }
+}
+
+/* IMPInkmpAbortPaste: the bitmap and the pasted points gone */
+@method InkMPClass, MSG_INKMP_ABORT_PASTE
+{
+    word first, n;
+
+    if (!(pself->IMPI_flags & (IMPF_DRAGGING | IMPF_HAS_PASTE_SELECTION)))
+	return;
+    EraseBitmap(oself);
+    FreeBitmap(oself);
+    n = GetPasted(oself, &first);
+    if (!n)
+	return;
+    ChunkArrayDeleteRange(ConstructOptr(OptrToHandle(oself),
+					II(oself)->II_segments), first, n);
+    MP(oself)->IMPI_flags &= ~(IMPF_DRAGGING | IMPF_HAS_PASTE_SELECTION);
+}
+
+/* InkMPFinishPaste: the bitmap gone, the pasted points moved to where
+ * it was and drawn */
+@method InkMPClass, MSG_INKMP_FINISH_PASTE
+{
+    GStateHandle gs;
+
+    if (!(pself->IMPI_flags & IMPF_HAS_PASTE_SELECTION))
+	return;
+    pself->IMPI_flags &= ~(IMPF_DRAGGING | IMPF_HAS_PASTE_SELECTION);
+    EraseBitmap(oself);
+    FreeBitmap(oself);
+    GetPasteSelectionBoundingBox(oself);
+    pself = MP(oself);
+    DragPasteSelection(oself,
+	(sword) (pself->IMPI_lastPos.P_x - pself->IMPI_pastedBounds.R_left -
+		 pself->VI_bounds.R_left),
+	(sword) (pself->IMPI_lastPos.P_y - pself->IMPI_pastedBounds.R_top -
+		 pself->VI_bounds.R_top));
+    gs = GetGState(oself);
+    if (!gs)
+	return;
+    DrawPasted(oself, gs);
+    GrDestroyState(gs);
+}
+
+/* InkMPDraw: the ink, then the bitmap */
+@method InkMPClass, MSG_VIS_DRAW
+{
+    @callsuper();
+    @call oself::MSG_INKMP_DRAW_PASTE_BITMAP(gstate);
+    (void) pself; (void) drawFlags;
+}
+
+/* InkMPSetTool: a paste is finished first */
+static void FinishPasteFirst(optr o)
+{
+    if (MP(o)->IMPI_flags & IMPF_HAS_PASTE_SELECTION)
+	@call o::MSG_INKMP_FINISH_PASTE();
+}
+
+@method InkMPClass, MSG_INK_SET_TOOL
+{
+    (void) pself;
+    FinishPasteFirst(oself);
+    @callsuper();
+}
+
+@method InkMPClass, MSG_INK_LOAD_FROM_DB_ITEM
+{
+    (void) pself;
+    FinishPasteFirst(oself);
+    @callsuper();
+}
+
+@method InkMPClass, MSG_META_DELETE
+{
+    (void) pself;
+    FinishPasteFirst(oself);
+    @callsuper();
+}
+
+@method InkMPClass, MSG_INK_DELETE_LAST_GESTURE
+{
+    (void) pself;
+    FinishPasteFirst(oself);
+    return @callsuper();
+}
+
+/*
+ * InkMPRelocOrUnReloc: no paste in a block read or written.  (The asm
+ * freed the bitmap after a read too, with the handles of the session
+ * that wrote the block; the C clears them only.)
+ */
+@method InkMPClass, _reloc
+{
+    if (vmRelocType == VMRT_UNRELOCATE_FROM_RESOURCE ||
+	vmRelocType == VMRT_UNRELOCATE_BEFORE_WRITE)
+	FreeBitmap(oself);
+    if (vmRelocType == VMRT_RELOCATE_AFTER_READ ||
+	vmRelocType == VMRT_UNRELOCATE_FROM_RESOURCE ||
+	vmRelocType == VMRT_UNRELOCATE_BEFORE_WRITE) {
+	pself = MP(oself);
+	pself->IMPI_pasteBitmap = NullHandle;
+	pself->IMPI_pasteBitmapGState = NullHandle;
+	pself->IMPI_flags &= ~(IMPF_DRAGGING | IMPF_HAS_PASTE_SELECTION);
+    }
+    (void) message;
+    return @callsuper();
+}

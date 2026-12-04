@@ -176,6 +176,10 @@ typedef struct {
     sword		UBS_inkWin[4];
     word		UBS_inkPts, UBS_inkNStrokes;
     sword		UBS_inkBox[4];
+    word		UBS_inkCtl;
+    sword		UBS_mpWin[4];
+    sword		UBS_mpPos[2];
+    sword		UBS_inkSel[4];
 } UBState;
 
 static int fails;
@@ -494,7 +498,9 @@ int main(int argc, char **argv)
      * 455 */
     /* "ink": pen mode with the ink object of the pen library in a view
      * (as Appl/SDK_C/SimpInk has it): strokes, the backspace gesture,
-     * the eraser, undo, steps 456 to 461 */
+     * the eraser, undo, steps 456 to 461; the ink controller, the
+     * selector, copy and the paste into an InkMPClass object dragged as
+     * a bitmap, steps 462 to 467 */
     int hwr = argc > 1 && !strcmp(argv[1], "hwr");
     int inkVar = argc > 1 && !strcmp(argv[1], "ink");
     int pen = hwr || inkVar || (argc > 1 && !strcmp(argv[1], "pen"));
@@ -760,6 +766,13 @@ int main(int argc, char **argv)
 	static const sword across[][2] = {
 	    { 10, 0 }, { 10, 0 }, { 10, 0 }, { 10, 0 }
 	};
+	/* (the selector from 10,5 to 75,45; the paste dragged by 20,10) */
+	static const sword sel[][2] = {
+	    { 13, 8 }, { 13, 8 }, { 13, 8 }, { 13, 8 }, { 13, 8 }
+	};
+	static const sword drag[][2] = {
+	    { 4, 2 }, { 4, 2 }, { 4, 2 }, { 4, 2 }, { 4, 2 }
+	};
 	sword *w = st->UBS_inkWin;
 	sword *b = st->UBS_inkBox;
 	word pts;
@@ -807,6 +820,53 @@ int main(int argc, char **argv)
 	printf("ink after undo: %u points, %u strokes\n", st->UBS_inkPts,
 	       st->UBS_inkNStrokes);
 	CHECK(st->UBS_inkPts == pts && st->UBS_inkNStrokes == 2);
+	/* the ink controller: the target's tool (the eraser) shown in
+	 * its list, the selector applied there to the controlled ink */
+	step(462);
+	for (i = 0; i < 50 && !(st->UBS_inkCtl & 2); i++) {
+	    TimerSleep(5);
+	    step(463);
+	}
+	for (i = 0; i < 50 && (st->UBS_inkCtl & 12) != 12; i++) {
+	    TimerSleep(5);
+	    step(464);
+	}
+	printf("ink controller: 0x%x\n", st->UBS_inkCtl);
+	CHECK((st->UBS_inkCtl & 15) == 15);
+	/* the selector around the first stroke: a selection, marching */
+	Stroke((word) (w[0] + 10), (word) (w[1] + 5), sel,
+	       (int) (sizeof(sel) / sizeof(sel[0])));
+	TimerSleep(20);
+	step(465);
+	Shot(465);
+	printf("selection %d,%d-%d,%d: 0x%x\n", st->UBS_inkSel[0],
+	       st->UBS_inkSel[1], st->UBS_inkSel[2], st->UBS_inkSel[3],
+	       st->UBS_inkCtl);
+	CHECK((st->UBS_inkCtl & 48) == 48);
+	CHECK(st->UBS_inkSel[0] == 10 && st->UBS_inkSel[1] == 5 &&
+	      st->UBS_inkSel[2] == 75 && st->UBS_inkSel[3] == 45);
+	/* copied, pasted into the other object as a bitmap to drag */
+	step(466);
+	TimerSleep(10);
+	Shot(466);
+	printf("pasted: 0x%x, bitmap at %d,%d\n", st->UBS_inkCtl,
+	       st->UBS_mpPos[0], st->UBS_mpPos[1]);
+	CHECK((st->UBS_inkCtl & 192) == 192);
+	/* the bitmap dragged by 20, 10 and let go: the strokes there */
+	Stroke((word) (st->UBS_mpWin[0] + st->UBS_mpPos[0] + 3),
+	       (word) (st->UBS_mpWin[1] + st->UBS_mpPos[1] + 3), drag,
+	       (int) (sizeof(drag) / sizeof(drag[0])));
+	for (i = 0; i < 50 && !(st->UBS_inkCtl & 256); i++) {
+	    TimerSleep(5);
+	    step(467);
+	}
+	Shot(467);
+	printf("dragged: 0x%x, %u points, %u strokes, %d,%d-%d,%d\n",
+	       st->UBS_inkCtl, st->UBS_inkPts, st->UBS_inkNStrokes, b[0], b[1],
+	       b[2], b[3]);
+	CHECK(st->UBS_inkCtl & 256);
+	CHECK(st->UBS_inkNStrokes == 1 && st->UBS_inkPts >= 2);
+	CHECK(b[0] == st->UBS_mpPos[0] + 20 && b[1] == st->UBS_mpPos[1] + 10);
 	step(461);
 	printf("ink: %u\n", st->UBS_ink);
 	CHECK(st->UBS_ink == 127);

@@ -438,6 +438,19 @@ typedef struct {
     sword		UBS_inkWin[4];
     word		UBS_inkPts, UBS_inkNStrokes;
     sword		UBS_inkBox[4];
+    /* the ink controller, the selector and the paste to drag (the "ink"
+     * variant, 462 to 469); UBS_inkCtl: 1 the controller's list, 2 it
+     * shows the target's tool, 4 its apply set the ink's tool, 8 it
+     * shows that one, 16 a selection, 32 its ants march, 64 copied as
+     * ink, 128 pasted into UBPenMP as a bitmap with the selector, 256
+     * dragged there: the bitmap gone, the old tool back.  UBS_mpWin:
+     * UBPenMPView's window on the screen; UBS_mpPos: the bitmap's
+     * position after the paste; UBS_inkSel: the selection; UBPenMP's ink
+     * as read in UBS_inkPts, UBS_inkNStrokes and UBS_inkBox */
+    word		UBS_inkCtl;
+    sword		UBS_mpWin[4];
+    sword		UBS_mpPos[2];
+    sword		UBS_inkSel[4];
 } UBState;
 
 UBState ubState;
@@ -1595,10 +1608,12 @@ static word ubColorOuts;
     HINT_FIXED_SIZE = { SST_PIXELS | 200, 0, 0 };
 }
 /* the ink object of the pen library, as Appl/SDK_C/SimpInk has it: the
- * only child of its view's content, with undo */
+ * only child of its view's content, with undo, set by the ink
+ * controller; beside it an ink object whose paste comes as a bitmap to
+ * drag (InkMPClass) */
 @object GenInteractionClass UBPenDlg = {
     GI_visMoniker = "Pen";
-    GI_comp = @UBPenView;
+    GI_comp = @UBPenView, @UBPenMPView, @UBInkCtrl;
     GI_link = @UBPrimary;
     GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
     GII_visibility = GIV_DIALOG;
@@ -1617,7 +1632,25 @@ static word ubColorOuts;
 @object InkClass UBPenInk = {
     VI_bounds = {0, 0, 160, 80};
     VI_optFlags = @default & ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+    II_flags = @default | IF_ONLY_CHILD_OF_CONTENT | IF_CONTROLLED;
+}
+@object GenViewClass UBPenMPView = {
+    GVI_content = UBPenMPContent;
+    GVI_docBounds = {0, 0, 160, 80};
+    GVI_inkType = GVIT_PRESSES_ARE_INK;
+    HINT_FIXED_SIZE = { SST_PIXELS | 160, SST_PIXELS | 80, 0 };
+}
+@object VisContentClass UBPenMPContent = {
+    VCNI_attrs = VCNA_VIEW_DOC_BOUNDS_SET_MANUALLY;
+    VCI_comp = @UBPenMP;
+    VCI_geoAttrs = VCGA_CUSTOM_MANAGE_CHILDREN;
+}
+@object InkMPClass UBPenMP = {
+    VI_bounds = {0, 0, 160, 80};
+    VI_optFlags = @default & ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
     II_flags = @default | IF_ONLY_CHILD_OF_CONTENT;
+}
+@object InkControlClass UBInkCtrl = {
 }
 @end UBInkUI;
 @start UBTabUI, notDetachable;
@@ -2507,9 +2540,9 @@ static void UBClickMenu(word n)
 		UIFA_IN << 8);
 }
 
-/* UBReadInk: the ink of UBPenInk as saved (MSG_INK_SAVE_TO_DB_ITEM) and
- * decompressed (InkDecompress): its points, strokes and bounds */
-static void UBReadInk(void)
+/* UBReadInkOf: the ink of an ink object as saved (MSG_INK_SAVE_TO_DB_ITEM)
+ * and decompressed (InkDecompress): its points, strokes and bounds */
+static void UBReadInkOf(optr ink)
 {
     VMFileHandle f = ClipboardGetClipboardFile();
     InkDBFrame idbf;
@@ -2523,7 +2556,7 @@ static void UBReadInk(void)
     idbf.IDBF_VMFile = f;
     idbf.IDBF_bounds.R_right = -1;
     idbf.IDBF_bounds.R_bottom = -1;
-    @call UBPenInk::MSG_INK_SAVE_TO_DB_ITEM(&ret, &idbf);
+    @call ink::MSG_INK_SAVE_TO_DB_ITEM(&ret, &idbf);
     gi = DBCombineGroupAndItem(ret.DBR_group, ret.DBR_item);
     if (!ret.DBR_item)
 	return;
@@ -2551,6 +2584,17 @@ static void UBReadInk(void)
 	MemFree(mh);
     }
     DBFreeUngrouped(f, gi);
+}
+
+static void UBReadInk(void)
+{
+    UBReadInkOf(@UBPenInk);
+}
+
+/* UBInkToolList: the ink controller's list (its first child) */
+static optr UBInkToolList(void)
+{
+    return @call UBInkCtrl::MSG_GEN_FIND_CHILD_AT_POSITION(0);
 }
 
 @method UBProcessClass, MSG_UB_STEP
@@ -8701,6 +8745,117 @@ static void UBReadInk(void)
 	    ubState.UBS_ink |= 32;
 	@call UBPenInk::MSG_INK_SET_TOOL(IT_PENCIL);
 	break;
+    case 462: {
+	/* the ink controller: the target (UBPenInk, with the eraser now)
+	 * anew; UBPenMPView's window */
+	WindowHandle w;
+	Rectangle r;
+
+	if (UBInkToolList())
+	    ubState.UBS_inkCtl |= 1;
+	@call UBPenInk::MSG_INK_SET_TOOL(IT_ERASER);
+	/* (as the controller tests have it: the target's change told to
+	 * the object) */
+	@call UBPenInk::MSG_META_LOST_TARGET_EXCL();
+	@call UBPenInk::MSG_META_GAINED_TARGET_EXCL();
+	w = @call UBPenMPView::MSG_GEN_VIEW_GET_WINDOW();
+	if (!w)
+	    break;
+	WinGetWinScreenBounds(w, &r);
+	ubState.UBS_mpWin[0] = r.R_left;
+	ubState.UBS_mpWin[1] = r.R_top;
+	ubState.UBS_mpWin[2] = r.R_right;
+	ubState.UBS_mpWin[3] = r.R_bottom;
+	break;
+    }
+    case 463: {
+	/* (the notification came) the list shows the eraser; the
+	 * selector chosen there and applied */
+	optr list = UBInkToolList();
+
+	if (!list)
+	    break;
+	if (@call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() != IT_ERASER)
+	    break;
+	ubState.UBS_inkCtl |= 2;
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(IT_SELECTOR, FALSE);
+	@call list::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call list::MSG_GEN_APPLY();
+	break;
+    }
+    case 464: {
+	/* (the controlled ink objects were told) the selector, shown */
+	optr list = UBInkToolList();
+
+	if (@call UBPenInk::MSG_INK_GET_TOOL() == IT_SELECTOR)
+	    ubState.UBS_inkCtl |= 4;
+	if (list &&
+	    @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() == IT_SELECTOR)
+	    ubState.UBS_inkCtl |= 8;
+	break;
+    }
+    case 465: {
+	/* (a drag of the selector) the selection, its ants */
+	InkInstance *ii;
+
+	(void) ObjLockObjBlock(OptrToHandle(@UBPenInk));
+	ii = ObjDerefVis(@UBPenInk);
+	ubState.UBS_inkSel[0] = ii->II_selectBounds.R_left;
+	ubState.UBS_inkSel[1] = ii->II_selectBounds.R_top;
+	ubState.UBS_inkSel[2] = ii->II_selectBounds.R_right;
+	ubState.UBS_inkSel[3] = ii->II_selectBounds.R_bottom;
+	if (ii->II_selectBounds.R_right > ii->II_selectBounds.R_left &&
+	    ii->II_selectBounds.R_bottom > ii->II_selectBounds.R_top &&
+	    !(ii->II_flags & IF_SELECTING))
+	    ubState.UBS_inkCtl |= 16;
+	if (ii->II_antTimer)
+	    ubState.UBS_inkCtl |= 32;
+	MemUnlock(OptrToHandle(@UBPenInk));
+	break;
+    }
+    case 466: {
+	/* the selection copied (ink on the clipboard), pasted into
+	 * UBPenMP: a bitmap to drag, the selector */
+	ClipboardQueryArgs q;
+	InkMPInstance *mp;
+	word tool;
+
+	@call UBPenInk::MSG_META_CLIPBOARD_COPY();
+	ClipboardQueryItem(TIF_NORMAL, &q);
+	/* (FALSE: the item has the format) */
+	if (q.CQA_numFormats &&
+	    !ClipboardTestItemFormat(q.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_INK)))
+	    ubState.UBS_inkCtl |= 64;
+	ClipboardDoneWithItem(q.CQA_header);
+	@call UBPenMP::MSG_META_CLIPBOARD_PASTE();
+	tool = @call UBPenMP::MSG_INK_GET_TOOL();
+	(void) ObjLockObjBlock(OptrToHandle(@UBPenMP));
+	mp = ObjDerefVis(@UBPenMP);
+	if ((mp->IMPI_flags & 0x40) && mp->IMPI_pasteBitmap &&
+	    mp->IMPI_pastedEnd > mp->IMPI_pastedStart && tool == IT_SELECTOR)
+	    ubState.UBS_inkCtl |= 128;
+	ubState.UBS_mpPos[0] = mp->IMPI_lastPos.P_x;
+	ubState.UBS_mpPos[1] = mp->IMPI_lastPos.P_y;
+	MemUnlock(OptrToHandle(@UBPenMP));
+	break;
+    }
+    case 467: {
+	/* (the bitmap dragged and let go) the paste there, the pencil
+	 * back; UBPenMP's ink */
+	InkMPInstance *mp;
+	word tool = @call UBPenMP::MSG_INK_GET_TOOL();
+
+	(void) ObjLockObjBlock(OptrToHandle(@UBPenMP));
+	mp = ObjDerefVis(@UBPenMP);
+	if (!mp->IMPI_flags && !mp->IMPI_pasteBitmap &&
+	    !mp->IMPI_pasteBitmapGState && tool == IT_PENCIL)
+	    ubState.UBS_inkCtl |= 256;
+	MemUnlock(OptrToHandle(@UBPenMP));
+	UBReadInkOf(@UBPenMP);
+	break;
+    }
     case 461:
 	(void) @call UBPenDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	if (!UBRealized(@UBPenDlg))
