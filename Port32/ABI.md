@@ -9994,17 +9994,15 @@ Port32:
   `tsLoadSave.goc`); the element and name arrays are Port32 LMem VM
   blocks. DOS16 help files need the converter of section 14 (open).
 - **Compression:** help files compressed with the PKware compression
-  library (`HCT_PKZIP`) need that library, which is not ported: they
-  report `noCompressLibrary`. Uncompressed files work.
+  library (`HCT_PKZIP`) load it (section 13bd); `noCompressLibrary`
+  only when it cannot be loaded.
 - **HTML help:** `ThreadCreate` passes a word and a launch block handle
   is 32 bits, so the thread that connects to the HTML viewer (`HTHP`)
   gets the slot of a static table (claimed and emptied atomically).
   The name `<file>.htm#<context>` is cut to `ALB_dataFile` (the asm
   copied a `PathName` into the `FileLongName`).
-- **Not done:** the UI's own help objects (`HelpObjectUI`:
-  `SysHelpObject`, `SysModalHelpObject` in `uiMain.ui`) are not yet
-  made and attached by the field and application (their "not yet"
-  stubs stay); no `MULTI_LANGUAGE`.
+- **Not done:** no `MULTI_LANGUAGE`. (The UI's own help objects:
+  section 13be.)
 - **Test:** `library.ui.boot.help`, steps 550 to 569. uiboot makes a
   help file in `SP_HELP_FILES` the way GeoWrite's "Generate Help File"
   does (`documentHelp.asm`): three pages of a source text with names,
@@ -10019,6 +10017,89 @@ Port32:
   first aid list on each type), the TOC chosen in the list, a link
   followed and jumped back, closed; the required features and dialog
   hints of both types are checked.
+
+## 13bd. The compression library (`Library/Compress`)
+
+- **Where:** `compress.geo` ("PKware Compression Library", token
+  `CMPL`) with one C file beside each `.asm`: `compressMain.c`
+  (`CompressDecompress`), `compressIO.c` (`ReadData`, `WriteData`),
+  `compressManager.c` and `memory.c` (no code: the files are compiled
+  one by one, and the kernel exports `memcpy`, `memmove`, `memset`,
+  `memcmp` that `memory.asm` assembled in); `compressConstant.h`,
+  `compressVariable.h` after the `.def` files. `implode.c`,
+  `explode.c`, `pklib.h` (the PKWARE Data Compression Library) are the
+  C of the 16-bit build, unchanged, compiled without `__GEOS__` (their
+  `read_buf`/`write_buf` take a `void *param`). `compress32.gp` keeps
+  `compress.gp`'s entry order.
+- **Entries:** entry 0 is `CompressDecompress` (the help controller
+  and GeoWrite take entry 0 by `ProcGetLibraryEntry`), entry 1 the
+  same routine under the asm's name `COMPRESSDECOMPRESS`. The
+  parameters and the result are those of `compress.h`: the number of
+  bytes written, 0 on an error (and a fatal error in EC code on bad
+  data, as the asm).
+- **State:** the asm kept a call's state in `idata` behind one
+  semaphore (`DecompSem`), one call at a time. Port32 keeps it in a
+  `CompressState` on the caller's stack that the read and write
+  routines get through pklib's `param`, so calls run at once and the
+  library has no entry routine. The work buffers (`TCmpStruct`,
+  `TDcmpStruct`) are allocated per call with their Port32 sizes (the
+  asm's `PK_COMPRESS_BUFFER`/`PK_DECOMPRESS_BUFFER` were the 16-bit
+  sizes).
+- **Files:** `FileRead` of up to the buffer pklib asks for (at most
+  0xffff); a short read is the end, another error ends the data.
+- **Data:** the format is PKWARE's; data of another implementation
+  decompresses (the example of zlib's `contrib/blast`). Data written by
+  the 16-bit library is not checked: it would have to come from the
+  16-bit GEOS itself (QEMU), and the repository has no compressed help
+  file or other sample.
+- **Long name:** a geode of the port has no GEOS file header, so on a
+  host of DOS names `GeodeUseLibrary("PKware Compression Library")`
+  finds nothing; the help controller then loads `compress.geo`
+  (`helpLink.goc`).
+- **Test:** `library.compress` (buffers as text and as binary, a
+  file from its position to a file at its position, buffer to file to
+  file to buffer, almost 64K, one byte, the same output twice, both
+  entries, the `blast` example, two threads at once);
+  `library.ui.boot.help` steps 570 to 575: a help file whose pages are
+  compressed as GeoWrite's `CompressDBItem` does (a word of the size,
+  the data compressed as text), normal help up on its TOC with the
+  library loaded, a link followed, closed with the library freed.
+
+## 13be. The system's help objects (`Library/User/UI/uiMain.goc`)
+
+- **Objects:** `SysHelpObject` (system help, `HT_SYSTEM_HELP`, no close
+  feature, its children destroyed when not interactable) and
+  `SysModalHelpObject` (system modal help, `GIA_SYS_MODAL`, no history)
+  are `HelpControlClass` objects of the resource `HelpObjectUI`
+  (`notDetachable`, in `ui32.gp`), `UIApp`'s children and on its active
+  list; `UIApp` has `ATTR_GEN_HELP_FILE` "ui", as `uiMain.ui`.
+- **Wiring, as the asm:** the UI's process puts both on the system's
+  `GAGCNLT_NOTIFY_HELP_CONTEXT_CHANGE` list when it opens (after the
+  spooler; `userMain.goc`); a field makes them usable when it attaches
+  and not usable when it shuts down (`genField.goc`); an application
+  that loses the full screen sends `IC_DISMISS` to `SysHelpObject`
+  (`genAppAttDet.goc`). The field and the application leave them alone
+  when `ui.geo` is a library only (not `SGIT_UI_PROCESS`: `UIApp` has
+  no thread then).
+- **Tests' specific UI:** `UIApp` attaches its help controllers, so
+  `tspui` (the stand-in specific UI of `library.ui.gen`, `.system`,
+  `.app`) builds views and interactions (`TSBuildView`,
+  `TSBuildInteractionGroup`, plain composites); its routines in
+  `SpecificUIRoutine` order come first, `tspState` is now entry 8.
+- **MSG_META_BRING_UP_HELP:** `GenClass` sends help notification for
+  its `ATTR_GEN_HELP_CONTEXT` with the help file and help type found up
+  the tree (an application without a help type gives system help);
+  without a context it queues the message (at the front) to its
+  visual parent. `VisClass` passes it to its parent (the asm's
+  `VisCallParentEnsureStack`). The context is copied before the calls
+  up the tree.
+- **Test:** `library.ui.boot.help` steps 576 to 584: `UIApp`'s two
+  children are help controllers of the two types and usable;
+  `MSG_META_BRING_UP_HELP` to a trigger without help in a dialog with a
+  help context and file brings up `SysHelpObject` on that context (the
+  application's normal help controller stays down); the application
+  losing the full screen dismisses it; system modal help comes up in
+  `SysModalHelpObject` and closes.
 
 ## 14. Open
 
