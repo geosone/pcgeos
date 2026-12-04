@@ -44,6 +44,12 @@ include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/GeosGoc.cmake)
 
 set(_geos_geode_cflags -ffreestanding -fno-stack-protector -fno-sanitize=all)
+# On AArch64 gcc calls libgcc's outline atomics, whose constructor reads
+# the CPU features with getauxval, a host import: geodes inline their
+# atomics instead (plain ARMv8.0 exclusives)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  list(APPEND _geos_geode_cflags -mno-outline-atomics)
+endif()
 
 function(geos_geode name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "" "GP;REV;PROTOCOL"
