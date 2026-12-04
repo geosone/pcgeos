@@ -49,6 +49,8 @@ geos_uic(spoolUI ${sp}/UI/uiMain.ui
                 ${sp}/UI/uiConstant.goh
          RESOURCES PageSizeControlUI PageSizeToolboxUI ControlStrings
                    PrintUI SpoolErrorBlock Strings
+                   PrintControlUI PrintControlToolboxUI SizeVerifyUI
+                   ProgressUI
                    AppSCMonikerResource AppSMMonikerResource
                    AppSCGAMonikerResource AppTCMonikerResource
                    AppTMMonikerResource AppTCGAMonikerResource

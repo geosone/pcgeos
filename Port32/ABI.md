@@ -9627,8 +9627,8 @@ Port32:
   makes `PrintUI`, `SpoolErrorBlock` and `Strings` of `UI/uiMain.ui`
   too). `SizeVerifyDialogClass` is declared there; its methods come with
   the PrintControl. `spool32.gp` exports `SpoolSummonsClass` (entry 1)
-  and `SpoolChangeClass` (entry 2); `PrintControlClass` and
-  `SpoolApplicationClass` stay skipped.
+  and `SpoolChangeClass` (entry 2); `SpoolApplicationClass` stays
+  skipped (`PrintControlClass`: section 13az).
 - **`.ui` change:** `PrintDialogBox`'s `spoolOptions` was written as a
   record initializer (`SpoolOptions <SFT_DELETE_FILE, ...>`), which C
   cannot take; it is `"mask SO_DELETE"`, the same value
@@ -9690,9 +9690,9 @@ Port32:
   and two printers: PostScript (`pscript.geo`, port `FILE`) and an
   Epson FX-85 (`epson9.geo`). uiboot loads `spool.geo`, copies its
   `PrintUI` (the resource number from `spool32_res.h`, the block's
-  output a plain object: `PrintControlClass` is not in C yet, so the
-  output's `MSG_PRINT_CONTROL_GET_OUTPUT` and `MSG_PRINT_NOTIFY_PRINT_DB`
-  path is not tested), waits for the spooler's process to attach (it
+  output a plain object; the output's `MSG_PRINT_CONTROL_GET_OUTPUT`
+  and `MSG_PRINT_NOTIFY_PRINT_DB` path is tested with the PrintControl,
+  section 13az), waits for the spooler's process to attach (it
   reads `uiOptions` then), finds the summons
   by its class (entry 1), sets it up as the PrintControl does (driver
   type, UI level, attributes, page range) and brings it up under its
@@ -9701,6 +9701,92 @@ Port32:
   low quality and text (draft); the options dialog with the paper's
   largest width; printing to a file (the triggers swapped, the paper
   announced); the margins; the dialog going down.
+
+## 13az. The PrintControl (`Library/Spool/UI/uiPrintControl*.goc`)
+
+- **Where:** `PrintControlClass` (the controller an application prints
+  with) and the method of `SizeVerifyDialogClass` are
+  `UI/uiPrintControl.goc` (after `uiPrintControl.asm`); its small
+  routines (temporary data, the print dialog built and destroyed, the
+  copies of the spooler's resources, the address control) are
+  `UI/uiPrintControlUtils.goc` (after `uiPrintControlUtils.asm`).
+  `uic -g` now also makes `PrintControlUI`, `PrintControlToolboxUI`,
+  `SizeVerifyUI` and `ProgressUI`. `spool32.gp` exports
+  `PrintControlClass` (entry 0) and `SizeVerifyDialogClass` (after the
+  C stubs, where `spool.gp` has it after `incminor PostZoomerMessages`);
+  the `@classdecl` of `SizeVerifyDialogClass` stays in
+  `uiSpoolSummons.goc` (`uiManager.asm` had both classes).
+- **`TempPrintCtrlInstance`:** `TPCI_jobParHandle`,
+  `TPCI_printBlockHan` are `MemHandle`, `TPCI_fileHandle` a
+  `FileHandle`, `TPCI_gstringHandle` a `GStateHandle` (the asm's words
+  and a `ChunkHandle` cut 32-bit handles; `spool.goh`).
+- **Messages (`spool.goh`, Port32 only):**
+  - `MSG_PRINT_CONTROL_REPORT_STRING(PCProgressType, char *)` is a
+    message of its own; as an `@alias` of
+    `MSG_PRINT_CONTROL_REPORT_PROGRESS` (word, word) its pointer did not
+    fit the parameters the method gets.
+  - `MSG_PRINT_CONTROL_VERIFY_PRINT`, `_SCALE`, `_CANCEL` have the
+    prototype `GEN_TRIGGER_ACTION` (the trigger's optr): the asm took
+    the block of the SizeVerifyDialog that sent them in CX; the triggers
+    of Port32 send their optr (section 13y).
+  - `MSG_PRINT_CONTROL_VERIFY_COMPLETED(Boolean cont)`: the parameter
+    was named `continue`, a word of C.
+  - The register returns are C returns and filled structures as goc
+    `-cg` makes them (`GET_PAPER_SIZE`, `GET_PRINTER_MARGINS`,
+    `GET_TOTAL_PAGE_RANGE`, `GET_DOC_SIZE` ...);
+    `MSG_PRINT_GET_MAILBOX_OBJECT_TYPE` returns `TRUE` (the carry) when
+    there is no address control.
+- **Outputs:** the messages to `PCI_output` and `PCI_docNameOutput` are
+  recorded with the PrintControl's optr as first parameter and go
+  through `MSG_GEN_OUTPUT_ACTION` (GenProcessAction). An output of the
+  same thread gets them at once, inside the PrintControl's method
+  (`MSG_PRINT_VERIFY_PRINT_REQUEST` within `MSG_PRINT_CONTROL_PRINT`).
+- **Routines:** `PCCallSummons`/`PCCallAddressControl` (message in AX)
+  are `PCGetSummons`/`PCGetAddressControl`; the callers send their own
+  messages. `GenAddChildUpwardLinkOnly` (UI library) and
+  `WillDocumentFit`, `SpoolAddJob` (Process/) are declared in
+  `UI/uiInt.goh`, since `spoolLocal.h` and `spoolC.h` cannot be included
+  with `spool.goh`. `TokenLoadMonikerChunk` returns `TRUE` when it found
+  the moniker (the application's name, `JP_parent`).
+- **Behaviour change:** a job aborted after it was drawn (the
+  SizeVerifyDialog's cancel, `PSF_ABORT`) keeps its parameters until
+  the queued `MSG_PRINT_CONTROL_PRINTING_CANCELLED`, which deletes its
+  spool file; the asm freed them first and left the spool file in
+  `SP_SPOOL`.
+- **Address control:** the messages of the mailbox's
+  `MailboxSpoolAddressControlClass` (`Internal/mboxInt.goh`) are sent
+  as in the asm; the mailbox library is not ported, so that mode is
+  not tested. `MSG_MSAC_PRINTING_COMPLETE` is `void` in C: the job is
+  the address control's whenever there is one (the asm's carry was
+  always set then).
+- **Not taken over:** single-byte strings only (no DBCS), no
+  `_HACK_20_FAX` margins, no `_LABELS` margins in
+  `MSG_PRINT_CONTROL_CALC_DOC_DIMENSIONS`; the EC checks of the
+  parameters.
+- **Test:** `library.ui.boot.printctrl` (`test_ui_boot printctrl`,
+  steps 500 to 512), with the printers of `summons` and `filestr.geo`
+  and `eps.geo` (the PostScript driver's header) installed. uiboot
+  makes a PrintControl (entry 0) in its primary with an output of its
+  own (`UBPrintAppClass`) that verifies, names the document, reports
+  progress (page, percent, text), draws a page or gives up. Checked:
+  `MSG_PRINT_CONTROL_INITIATE_PRINT` brings the print dialog up and the
+  output hears `MSG_PRINT_NOTIFY_PRINT_DB` (visible, then not visible);
+  "Print To File" of the dialog (the trigger's `PCPT_PRINT_CTRL`
+  output) prints through the verify request, the name, the progress
+  dialog and `SpoolAddJob` to `DOCUMENT/UBPRINT.PS` (one page, the
+  title); a document larger than the paper brings up the
+  SizeVerifyDialog (the faxing cancel trigger not usable), "Scale"
+  prints it scaled (`[0.192 0 0 0.192 18 108]` instead of
+  `[1 0 0 1 106 146]`), "Cancel" prints nothing and leaves no spool
+  file; an output that gives up (`MSG_PRINT_CONTROL_PRINTING_CANCELLED`)
+  leaves no job and no spool file; the PrintControl not usable takes
+  its dialog down.
+- **Open:** `SpoolInfo(SIT_JOB_PARAMETERS / SIT_JOB_INFO)` does not
+  find the jobs the PrintControl created (job IDs 0 and 1; the test
+  reads them when it can and checks the output instead); the delayed
+  `GWNT_SPOOL_PRINTING_COMPLETE` (`MSG_META_DISPATCH_EVENT`), the fax
+  trigger (needs a fax driver) and the address-control mode are not
+  tested.
 
 ## 14. Open
 

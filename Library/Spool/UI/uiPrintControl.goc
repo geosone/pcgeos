@@ -1,0 +1,1730 @@
+/*
+ * uiPrintControl.goc -- after uiPrintControl.asm: PrintControlClass, the
+ * controller an application prints with, and the method of
+ * SizeVerifyDialogClass (the dialog of a document that does not fit the
+ * paper).
+ *
+ * The PrintControl's normal UI is a "Print" (and a "Fax") trigger; on
+ * MSG_PRINT_CONTROL_INITIATE_PRINT it builds the print dialog (a copy of
+ * the PrintUI resource: the SpoolSummons) and puts it up.  The dialog's
+ * print trigger sends MSG_PRINT_CONTROL_PRINT: the PrintControl reads
+ * the options of the printer (the summons), asks the application to
+ * verify if it wants to (MSG_PRINT_VERIFY_PRINT_REQUEST), creates the
+ * spool file and its graphics string and sends MSG_PRINT_START_PRINTING
+ * to its output, and MSG_PRINT_GET_DOC_NAME to its document name output.
+ * When the application has drawn (MSG_PRINT_CONTROL_PRINTING_COMPLETED),
+ * has named the document (MSG_PRINT_CONTROL_SET_DOC_NAME) and the
+ * document fits the paper (or the user said what to do: the
+ * SizeVerifyDialog), the job goes to the spooler (SpoolAddJob), and the
+ * output hears MSG_PRINT_NOTIFY_PRINT_JOB_CREATED.  A progress dialog
+ * shows the application's progress if it wants one.  An application
+ * may hold back a GWNT_SPOOL_PRINTING_COMPLETE notification until the
+ * print dialog is gone (MSG_META_DISPATCH_EVENT).
+ *
+ * The PrintControl may also work for an address control of the mailbox
+ * (a MailboxSendControl: TEMP_PRINT_CONTROL_ADDRESS_CONTROL); its normal
+ * UI is then the print dialog itself, and the jobs go to the address
+ * control.
+ *
+ * Port32 (Port32/ABI.md section 13az):
+ *  - TempPrintCtrlInstance holds handles (MemHandle, FileHandle,
+ *    GStateHandle);
+ *  - MSG_PRINT_CONTROL_REPORT_STRING is a message of its own, not an
+ *    alias of MSG_PRINT_CONTROL_REPORT_PROGRESS;
+ *  - MSG_PRINT_CONTROL_VERIFY_PRINT, _SCALE and _CANCEL carry the
+ *    trigger that sends them (the asm had its block in CX);
+ *  - single-byte strings only (no DBCS), the build options of the
+ *    default spooler: no _HACK_20_FAX, no _LABELS margins.
+ */
+@include "uiInt.goh"
+@include <Objects/gTrigC.goh>
+@include <mailbox.goh>
+@include <Internal/mboxInt.goh>
+#include <initfile.h>
+#include <heap.h>
+#include <geode.h>
+#include <token.h>
+#include <gstring.h>
+#include <file.h>
+#include <system.h>
+#include <string.h>
+
+@classdecl PrintControlClass;
+
+/* the methods of SizeVerifyDialogClass (declared in uiSpoolSummons.goc) */
+@extern method SizeVerifyDialogClass, MSG_META_UPDATE_WINDOW;
+
+/* the length of the progress text of a page, with its null */
+#define MAX_PROGRESS_PAGE_TEXT_LENGTH	64
+
+static void PrintRequestDocName(optr oself);
+static void PrintGetApplicationName(optr oself, JobParameters *jp);
+static Boolean PrintGetPrinterInfo(optr oself, JobParameters *jp);
+static void PrinterGetPortInfo(optr summons, const char *cat,
+			       JobParameters *jp, MemHandle port);
+static Boolean PrintCreateSpoolFile(optr oself, JobParameters *jp,
+				    FileHandle *file, GStateHandle *gstring);
+static void PrintCreateProgressDB(optr oself, JobParameters *jp);
+static void PrintDestroyProgressDB(optr oself);
+static void PrintMarkAppBusy(optr oself, PrintControlAttrs attrs);
+static void PrintMarkAppNotBusy(optr oself);
+static PrintStatusFlags PrintGetDocumentInfo(optr oself, JobParameters *jp);
+static void StartPrintJob(optr oself);
+static void PCAbortPrint(optr oself, MemHandle jobPar);
+static void ProgressUpdatePage(optr oself, MemHandle box, word page);
+static void ProgressSetText(MemHandle box, optr obj, const char *text);
+
+/* the application object of the PrintControl's owner */
+static optr PCGetApplication(optr oself)
+{
+    return GeodeGetAppObject(MemOwner(OptrToHandle(oself)));
+}
+
+/* ---------------------------------------------------------------------
+ * The GenControl messages
+ * ------------------------------------------------------------------- */
+
+static const GCNListType pcGCNList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_MODAL_WIN_CHANGE }
+};
+
+static GenControlChildInfo pcChildList[2];
+static GenControlFeaturesInfo pcFeaturesList[2];	/* bit 0 first */
+static GenControlChildInfo pcToolList[2];
+static GenControlFeaturesInfo pcToolFeaturesList[2];
+static GenControlChildInfo pcAddrCtrlChildList[1];
+
+static void PCSetChild(GenControlChildInfo *c, optr obj, WordFlags mask,
+		       GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(obj);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void PCSetFeature(GenControlFeaturesInfo *f, optr obj, optr name)
+{
+    f->GCFI_object = OptrToChunk(obj);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void PCInitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    PCSetChild(&pcChildList[0], @PrintTrigger, PRINTCF_PRINT_TRIGGER,
+	       GCCF_IS_DIRECTLY_A_FEATURE);
+    PCSetChild(&pcChildList[1], @FaxTrigger, PRINTCF_FAX_TRIGGER,
+	       GCCF_IS_DIRECTLY_A_FEATURE);
+    PCSetFeature(&pcFeaturesList[0], @FaxTrigger, @FaxTriggerName);
+    PCSetFeature(&pcFeaturesList[1], @PrintTrigger, @PrintTriggerName);
+    PCSetChild(&pcToolList[0], @PrintToolTrigger, PRINTCTF_PRINT_TRIGGER,
+	       GCCF_IS_DIRECTLY_A_FEATURE);
+    PCSetChild(&pcToolList[1], @FaxToolTrigger, PRINTCTF_FAX_TRIGGER,
+	       GCCF_IS_DIRECTLY_A_FEATURE);
+    PCSetFeature(&pcToolFeaturesList[0], @FaxToolTrigger,
+		 @FaxTriggerToolName);
+    PCSetFeature(&pcToolFeaturesList[1], @PrintToolTrigger,
+		 @PrintTriggerToolName);
+    PCSetChild(&pcAddrCtrlChildList[0], @PrintDialogBox, 0, GCCF_ALWAYS_ADD);
+}
+
+/* MSG_GEN_CONTROL_GET_INFO: the print (and fax) trigger, or, for an
+ * address control, the print dialog itself */
+@method PrintControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    PCInitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_DO_NOT_DESTROY_CHILDREN_WHEN_CLOSED;
+    info->GCBI_initFileKey = "printControl";
+    info->GCBI_gcnList = pcGCNList;
+    info->GCBI_gcnCount = ARRAY_LEN(pcGCNList, GCNListType);
+    info->GCBI_controllerName = @PCName;
+    info->GCBI_dupBlock = OptrToHandle(@PrintTrigger);
+    info->GCBI_childList = pcChildList;
+    info->GCBI_childCount = ARRAY_LEN(pcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = pcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(pcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = PRINTC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@PrintToolTrigger);
+    info->GCBI_toolList = pcToolList;
+    info->GCBI_toolCount = ARRAY_LEN(pcToolList, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = pcToolFeaturesList;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(pcToolFeaturesList,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = PRINTC_DEFAULT_TOOLBOX_FEATURES;
+    if (PCIsAddrControl(oself)) {
+	info->GCBI_childList = pcAddrCtrlChildList;
+	info->GCBI_childCount = ARRAY_LEN(pcAddrCtrlChildList,
+					  GenControlChildInfo);
+	info->GCBI_dupBlock = OptrToHandle(@PrintDialogBox);
+	info->GCBI_featuresCount = 0;
+	info->GCBI_flags |= GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    }
+}
+
+/* MSG_GEN_CONTROL_GET_NORMAL_FEATURES: an address control (no features)
+ * stays user-initiatable: every feature there and supported */
+@method PrintControlClass, MSG_GEN_CONTROL_GET_NORMAL_FEATURES
+{
+    (void) pself;
+    if (!PCIsAddrControl(oself)) {
+	@callsuper();
+	return;
+    }
+    ret->GCSR_features = 0xffff;
+    ret->GCSR_required = 0xffff;
+    ret->GCSR_prohibited = 0;
+    ret->GCSR_supported = 0xffff;
+}
+
+/* MSG_GEN_CONTROL_GENERATE_UI: the UI, the PrintControl on the list of
+ * the printers; for an address control the print dialog (its UI) set
+ * up at once */
+@method PrintControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    TempPrintAddressControlData *a;
+    PrinterDriverType type;
+    optr summons;
+
+    (void) pself;
+    @callsuper();
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_INSTALLED_PRINTERS);
+    a = ObjVarFindData(oself, TEMP_PRINT_CONTROL_ADDRESS_CONTROL);
+    if (!a)
+	return;
+    type = a->TPACD_driverType;
+    (void) ObjVarAddData(oself, HINT_EXPAND_WIDTH_TO_FIT_PARENT, 0);
+    summons = @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    if (!summons)
+	return;
+    (void) ObjVarAddData(summons, HINT_EXPAND_WIDTH_TO_FIT_PARENT, 0);
+    InitializeDialogBox(oself, summons);
+    @send summons::MSG_SPOOL_SUMMONS_SET_DRIVER_TYPE(type);
+}
+
+/* MSG_GEN_CONTROL_GENERATE_TOOLBOX_UI: the tools, the PrintControl on
+ * the list of the printers */
+@method PrintControlClass, MSG_GEN_CONTROL_GENERATE_TOOLBOX_UI
+{
+    (void) pself; (void) parent;
+    @callsuper();
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_INSTALLED_PRINTERS);
+}
+
+/* MSG_PRINT_CANNOT_PRINT: the print dialog cannot print (no printers,
+ * ...): it goes away (an address control hears the address is not
+ * valid), the error is shown */
+@method PrintControlClass, MSG_PRINT_CANNOT_PRINT
+{
+    optr ac = PCGetAddressControl(oself), summons;
+
+    (void) pself;
+    if (ac)
+	@call ac::MSG_MAILBOX_ADDRESS_CONTROL_SET_VALID_STATE(FALSE);
+    else {
+	summons = PCGetSummons(oself);
+	if (summons)
+	    (void) @call summons::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    UISpoolErrorBox(OptrToHandle(oself), (PrintControlErrors) error, 0,
+		    MSG_META_DUMMY, NULL);
+}
+
+/* MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI: for an address control the print
+ * dialog becomes a part of the address control's dialog (no dialog of
+ * its own, no moniker, no print triggers), with the application's UI */
+@method PrintControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    optr box = ConstructOptr(childBlock, OptrToChunk(@PrintDialogBox));
+    optr group = ConstructOptr(childBlock, OptrToChunk(@PrintTriggerGroup));
+
+    (void) pself; (void) features;
+    @callsuper();
+    if (!PCIsAddrControl(oself))
+	return;
+    @call box::MSG_GEN_INTERACTION_SET_TYPE(GIT_ORGANIZATIONAL);
+    @call box::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_SUB_GROUP);
+    @call box::MSG_GEN_INTERACTION_SET_ATTRS(0, GIA_MODAL |
+					     GIA_NOT_USER_INITIATABLE);
+    @call box::MSG_GEN_USE_VIS_MONIKER(0, VUM_MANUAL);
+    @call group::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    PCAddAppUI(oself, box);
+}
+
+/* MSG_GEN_CONTROL_DESTROY_UI: an address control's application UI out
+ * of the print dialog first */
+@method PrintControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    optr *ui, app;
+
+    (void) pself;
+    if (PCIsAddrControl(oself)) {
+	ui = ObjVarFindData(oself, ATTR_PRINT_CONTROL_APP_UI);
+	if (ui) {
+	    app = *ui;
+	    @call app::MSG_GEN_REMOVE(VUM_NOW, CCF_MARK_DIRTY);
+	}
+    }
+    @callsuper();
+}
+
+/* MSG_META_NOTIFY: a modal window came or went: the held-back
+ * completion notification may go out now */
+@method PrintControlClass, MSG_META_NOTIFY
+{
+    (void) pself;
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_MODAL_WIN_CHANGE) {
+	CheckUpOnPrintCompletionMessage(oself);
+	return;
+    }
+    @callsuper();
+}
+
+/* DispatchPrintCompletionEvent: the held-back event dispatched (by the
+ * superclass) */
+static void DispatchPrintCompletionEvent(optr oself)
+{
+    TempPrintCompletionEventData *d =
+	ObjVarFindData(oself, TEMP_PRINT_COMPLETION_EVENT);
+    struct { EventHandle event; MessageFlags flags; } p;
+
+    if (!d)
+	return;
+    p.event = d->TPCED_event;
+    p.flags = d->TPCED_messageFlags;
+    (void) ObjVarDeleteData(oself, TEMP_PRINT_COMPLETION_EVENT);
+    (void) CObjCallSuperP(&PrintControlClass, oself,
+			  MSG_META_DISPATCH_EVENT, &p, sizeof(p), NULL, 0);
+}
+
+/*
+ * CheckUpOnPrintCompletionMessage: when no job is being made, a
+ * detach waiting for the job goes on, and the held-back completion
+ * notification goes out when no modal window is up (or the
+ * PrintControl is not enabled)
+ */
+void CheckUpOnPrintCompletionMessage(optr oself)
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    optr app, modal;
+
+    if (t->TPCI_jobParHandle || t->TPCI_holdUpCompletionCount)
+	return;
+    if (ObjVarFindData(oself, DETACH_DATA)) {
+	(void) PCDestroySummons(oself);
+	ObjEnableDetach(oself);
+    }
+    if (@call oself::MSG_GEN_GET_ENABLED()) {
+	app = PCGetApplication(oself);
+	if (app) {
+	    modal = @call app::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	    if (modal)
+		return;
+	}
+    }
+    DispatchPrintCompletionEvent(oself);
+}
+
+/* MSG_GEN_CONTROL_SCAN_FEATURE_HINTS: no fax trigger without a fax
+ * driver */
+@method PrintControlClass, MSG_GEN_CONTROL_SCAN_FEATURE_HINTS
+{
+    (void) pself;
+    @callsuper();
+    if (PCAccessTemp(oself)->TPCI_status & PSF_FAX_AVAILABLE)
+	return;
+    info->GCSI_appProhibited |= (type == GCUIT_NORMAL) ?
+	PRINTCF_FAX_TRIGGER : PRINTCTF_FAX_TRIGGER;
+}
+
+/* MSG_META_INITIALIZE: the instance data that is not 0 */
+@method PrintControlClass, MSG_META_INITIALIZE
+{
+    pself->PCI_attrs = PCA_COPY_CONTROLS | PCA_PAGE_CONTROLS |
+		       PCA_QUALITY_CONTROLS | PCA_USES_DIALOG_BOX |
+		       PCA_GRAPHICS_MODE | PCA_TEXT_MODE;
+    pself->PCI_startPage = 1;
+    pself->PCI_endPage = 1;
+    pself->PCI_endUserPage = 0x7fff;
+    pself->PCI_defPrinter = 0xffff;
+    @callsuper();
+}
+
+/* MSG_META_DETACH: the print dialog gone; while a job is being made the
+ * detach waits for it (CheckUpOnPrintCompletionMessage) */
+@method PrintControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    if (PCDestroySummons(oself))
+	ObjInitDetach(MSG_META_DETACH, oself, callerID, caller);
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_INSTALLED_PRINTERS);
+    @callsuper();
+}
+
+/* MSG_SPEC_UNBUILD: the print dialog gone (if no job is being made) */
+@method PrintControlClass, MSG_SPEC_UNBUILD
+{
+    (void) pself; (void) flags;
+    (void) PCDestroySummons(oself);
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_INSTALLED_PRINTERS);
+    @callsuper();
+}
+
+/* MSG_GEN_GUP_INTERACTION_COMMAND: IC_NULL and IC_DISMISS go to the
+ * print dialog (an address control's: to its printer and file dialogs) */
+@method PrintControlClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    optr summons, box;
+
+    (void) pself;
+    if (command <= IC_DISMISS) {
+	summons = PCGetSummons(oself);
+	if (summons && PCIsAddrControl(oself)) {
+	    box = SS_OBJ(summons, @PrinterChangeBox);
+	    @send box::MSG_GEN_GUP_INTERACTION_COMMAND(command);
+	    box = SS_OBJ(summons, @PrintFileDialogBox);
+	    @send box::MSG_GEN_GUP_INTERACTION_COMMAND(command);
+	} else if (summons)
+	    (void) @call summons::MSG_GEN_GUP_INTERACTION_COMMAND(command);
+    }
+    return @callsuper();
+}
+
+/* MSG_PRINTER_INSTALLED_REMOVED: a fax driver came or went: the UI
+ * rebuilt; the print dialog told */
+@method PrintControlClass, MSG_PRINTER_INSTALLED_REMOVED
+{
+    optr summons;
+
+    (void) pself;
+    if (!PCIsAddrControl(oself)) {
+	(void) PCAccessTemp(oself);
+	if (PCCheckForFax(oself)) {
+	    @send, forceQueue oself::MSG_GEN_CONTROL_REBUILD_NORMAL_UI();
+	    @send, forceQueue oself::MSG_GEN_CONTROL_REBUILD_TOOLBOX_UI();
+	}
+    }
+    summons = PCGetSummons(oself);
+    if (summons)
+	@call summons::MSG_PRINTER_INSTALLED_REMOVED();
+}
+
+/* ---------------------------------------------------------------------
+ * The instance data
+ * ------------------------------------------------------------------- */
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_ATTRS
+{
+    optr summons;
+
+    pself->PCI_attrs = attributes;
+    summons = PCGetSummons(oself);
+    if (summons)
+	@call summons::MSG_SPOOL_SUMMONS_SET_PRINT_ATTRS(attributes);
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_ATTRS
+{
+    (void) oself;
+    return pself->PCI_attrs;
+}
+
+/* MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE: the document's pages; if they
+ * changed, the pages to print set again (the dialog fits them in) */
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE
+{
+    Boolean same = firstPage == pself->PCI_startPage &&
+		   lastPage == pself->PCI_endPage;
+    word startUser, endUser;
+    optr summons;
+
+    pself->PCI_startPage = firstPage;
+    pself->PCI_endPage = lastPage;
+    summons = PCGetSummons(oself);
+    if (!summons)
+	return;
+    @call summons::MSG_SPOOL_SUMMONS_SET_PAGE_RANGE(firstPage, lastPage);
+    if (same)
+	return;
+    pself = PC_INSTANCE(oself);
+    startUser = pself->PCI_startUserPage;
+    endUser = pself->PCI_endUserPage;
+    @call summons::MSG_SPOOL_SUMMONS_SET_USER_PAGE_RANGE(startUser, endUser);
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_TOTAL_PAGE_RANGE
+{
+    PCPageRange r;
+
+    (void) oself;
+    r.PCPR_firstPage = pself->PCI_startPage;
+    r.PCPR_lastPage = pself->PCI_endPage;
+    return r;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_SELECTED_PAGE_RANGE
+{
+    optr summons;
+
+    pself->PCI_startUserPage = firstPage;
+    pself->PCI_endUserPage = lastPage;
+    summons = PCGetSummons(oself);
+    if (summons)
+	@call summons::MSG_SPOOL_SUMMONS_SET_USER_PAGE_RANGE(firstPage,
+							      lastPage);
+}
+
+/* MSG_PRINT_CONTROL_GET_SELECTED_PAGE_RANGE: the address control's, the
+ * dialog's, or the instance data's pages to print */
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_SELECTED_PAGE_RANGE
+{
+    PCPageRange r;
+    optr ac, summons;
+    dword range;
+
+    r.PCPR_firstPage = pself->PCI_startUserPage;
+    r.PCPR_lastPage = pself->PCI_endUserPage;
+    ac = PCGetAddressControl(oself);
+    if (ac) {
+	range = @call ac::MSG_MSAC_GET_PAGE_RANGE();
+	r.PCPR_firstPage = (word) MSCA_FIRST_PAGE(range);
+	r.PCPR_lastPage = (word) MSCA_LAST_PAGE(range);
+	return r;
+    }
+    summons = PCGetSummons(oself);
+    if (summons)
+	r = @call summons::MSG_SPOOL_SUMMONS_GET_USER_PAGE_RANGE();
+    return r;
+}
+
+/* MSG_PRINT_GET_MAILBOX_OBJECT_TYPE: the object type of the address
+ * control's transaction; TRUE (the asm's carry) if there is none */
+@method PrintControlClass, MSG_PRINT_GET_MAILBOX_OBJECT_TYPE
+{
+    optr ac = PCGetAddressControl(oself);
+    word type;
+
+    (void) pself;
+    if (!ac)
+	return TRUE;
+    type = @call ac::MSG_MSAC_GET_OBJECT_TYPE();
+    *dataType = type;
+    return FALSE;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_DOC_SIZE
+{
+    (void) oself;
+    pself->PCI_docSizeInfo.PSR_width = width;
+    pself->PCI_docSizeInfo.PSR_height = height;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_DOC_SIZE
+{
+    (void) oself;
+    return MAKE_SIZE_DWORD((word) pself->PCI_docSizeInfo.PSR_width,
+			   (word) pself->PCI_docSizeInfo.PSR_height);
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_EXTENDED_DOC_SIZE
+{
+    (void) oself;
+    pself->PCI_docSizeInfo.PSR_width = ptr->PCDSP_width;
+    pself->PCI_docSizeInfo.PSR_height = ptr->PCDSP_height;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_EXTENDED_DOC_SIZE
+{
+    (void) oself;
+    ptr->PCDSP_width = pself->PCI_docSizeInfo.PSR_width;
+    ptr->PCDSP_height = pself->PCI_docSizeInfo.PSR_height;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_DOC_MARGINS
+{
+    (void) oself;
+    pself->PCI_docSizeInfo.PSR_margins = *ptr;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_DOC_MARGINS
+{
+    (void) oself;
+    *ptr = pself->PCI_docSizeInfo.PSR_margins;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_DOC_SIZE_INFO
+{
+    (void) oself;
+    pself->PCI_docSizeInfo = *ptr;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_DOC_SIZE_INFO
+{
+    (void) oself;
+    *ptr = pself->PCI_docSizeInfo;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_OUTPUT
+{
+    (void) oself;
+    pself->PCI_output = objectPtr;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_OUTPUT
+{
+    (void) oself;
+    return pself->PCI_output;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_DOC_NAME_OUTPUT
+{
+    (void) oself;
+    pself->PCI_docNameOutput = document;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_DOC_NAME_OUTPUT
+{
+    (void) oself;
+    return pself->PCI_docNameOutput;
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_DEFAULT_PRINTER
+{
+    optr summons;
+
+    pself->PCI_defPrinter = printerNum;
+    summons = PCGetSummons(oself);
+    if (summons)
+	@call summons::MSG_SPOOL_SUMMONS_SET_DEFAULT_PRINTER(printerNum);
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_DEFAULT_PRINTER
+{
+    (void) oself;
+    return pself->PCI_defPrinter;
+}
+
+/* MSG_PRINT_CONTROL_GET_PRINT_MODE: the mode chosen in the dialog (0
+ * without one) */
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_PRINT_MODE
+{
+    optr summons = PCGetSummons(oself);
+
+    (void) pself;
+    if (!summons)
+	return 0;
+    return @call summons::MSG_SPOOL_SUMMONS_GET_PRINT_MODE();
+}
+
+/* MSG_PRINT_CONTROL_GET_PAPER_SIZE_INFO: the paper of the dialog (left
+ * alone without one) */
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_PAPER_SIZE_INFO
+{
+    optr summons = PCGetSummons(oself);
+
+    (void) pself;
+    if (summons)
+	@call summons::MSG_SPOOL_SUMMONS_GET_PAPER_SIZE_INFO(ptr);
+}
+
+/* MSG_PRINT_CONTROL_GET_PAPER_SIZE: the paper's width and height */
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_PAPER_SIZE
+{
+    PageSizeReport psr;
+    optr summons = PCGetSummons(oself);
+
+    (void) pself;
+    memset(&psr, 0, sizeof(psr));
+    if (summons)
+	@call summons::MSG_SPOOL_SUMMONS_GET_PAPER_SIZE_INFO(&psr);
+    retValue->PD_widthHigh = (word) (psr.PSR_width >> 16);
+    retValue->PD_widthLow = (word) psr.PSR_width;
+    retValue->PD_height = psr.PSR_height;
+}
+
+/* MSG_PRINT_CONTROL_GET_PRINTER_MARGINS: the printer's margins (the
+ * dialog built for them if need be), the document's set to them if
+ * asked */
+@method PrintControlClass, MSG_PRINT_CONTROL_GET_PRINTER_MARGINS
+{
+    optr summons = PCForceGetSummons(oself);
+
+    (void) pself;
+    memset(retValue, 0, sizeof(*retValue));
+    if (summons)
+	(void) @call summons::MSG_SPOOL_SUMMONS_GET_PRINTER_MARGINS(retValue);
+    if (setMargins)
+	PC_INSTANCE(oself)->PCI_docSizeInfo.PSR_margins = *retValue;
+}
+
+/* MSG_PRINT_CONTROL_CALC_DOC_DIMENSIONS: the paper (turned if the output
+ * is forced to be), the document's size set to it, the room inside the
+ * margins returned */
+@method PrintControlClass, MSG_PRINT_CONTROL_CALC_DOC_DIMENSIONS
+{
+    PCMarginParams *m = &ptr->PSR_margins;
+    dword d;
+    word w;
+
+    @call oself::MSG_PRINT_CONTROL_GET_PAPER_SIZE_INFO(ptr);
+    pself = PC_INSTANCE(oself);
+    if (pself->PCI_attrs & PCA_FORCE_ROTATION) {
+	d = ptr->PSR_width;
+	ptr->PSR_width = ptr->PSR_height;
+	ptr->PSR_height = d;
+	w = m->PCMP_left;
+	m->PCMP_left = m->PCMP_top;
+	m->PCMP_top = w;
+	w = m->PCMP_right;
+	m->PCMP_right = m->PCMP_bottom;
+	m->PCMP_bottom = w;
+    }
+    @call oself::MSG_PRINT_CONTROL_SET_DOC_SIZE_INFO(ptr);
+    ptr->PSR_width -= (word) (m->PCMP_left + m->PCMP_right);
+    ptr->PSR_height -= (word) (m->PCMP_top + m->PCMP_bottom);
+}
+
+/* MSG_PRINT_CONTROL_CHECK_IF_DOC_WILL_FIT: TRUE if the document fits the
+ * paper (turned or not); if not and asked to, the user told */
+@method PrintControlClass, MSG_PRINT_CONTROL_CHECK_IF_DOC_WILL_FIT
+{
+    PageSizeReport doc, paper;
+    word fits;
+    optr summons;
+
+    (void) pself;
+    memset(&paper, 0, sizeof(paper));
+    @call oself::MSG_PRINT_CONTROL_GET_DOC_SIZE_INFO(&doc);
+    @call oself::MSG_PRINT_CONTROL_GET_PAPER_SIZE_INFO(&paper);
+    fits = WillDocumentFit(&doc, &paper);
+    if (fits)
+	return TRUE;
+    if (warning) {
+	summons = PCGetSummons(oself);
+	if (summons)
+	    @call summons::MSG_SPOOL_SUMMONS_REMOTE_ERROR(PCERR_DOC_WONT_FIT,
+							  0, MSG_META_DUMMY);
+    }
+    return FALSE;
+}
+
+/* MSG_PRINT_GET_FIRST_PAGE_OFFSET: the room the address control's cover
+ * page leaves on the first page (0 without one) */
+@method PrintControlClass, MSG_PRINT_GET_FIRST_PAGE_OFFSET
+{
+    optr ac = PCGetAddressControl(oself);
+
+    (void) pself;
+    if (!ac)
+	return 0;
+    return @call ac::MSG_MSAC_GET_EXTRA_TOP_SPACE();
+}
+
+/* ---------------------------------------------------------------------
+ * Printing
+ * ------------------------------------------------------------------- */
+
+@method PrintControlClass, MSG_PRINT_CONTROL_INITIATE_PRINT
+{
+    (void) pself;
+    @call oself::MSG_PRINT_CONTROL_INITIATE_OUTPUT_UI(PDT_PRINTER);
+}
+
+/*
+ * MSG_PRINT_CONTROL_INITIATE_OUTPUT_UI: the print dialog put up (built
+ * the first time) for the printers or the fax drivers; a beep while a
+ * job is being made or the PrintControl is not enabled
+ */
+@method PrintControlClass, MSG_PRINT_CONTROL_INITIATE_OUTPUT_UI
+{
+    optr summons;
+
+    (void) pself;
+    if (PCAccessTemp(oself)->TPCI_jobParHandle ||
+	!@call oself::MSG_GEN_GET_ENABLED()) {
+	(void) UserStandardSound(SST_NO_INPUT);
+	return;
+    }
+    if (PCIsAddrControl(oself))
+	return;
+    summons = PCAccessTemp(oself)->TPCI_currentSummons;
+    if (!summons) {
+	summons = PCBuildSummons(oself);
+	InitializeDialogBox(oself, summons);
+    }
+    @send summons::MSG_SPOOL_SUMMONS_SET_DRIVER_TYPE(type);
+    @send summons::MSG_GEN_INTERACTION_INITIATE();
+    @send summons::MSG_GEN_BRING_TO_TOP();
+}
+
+/* InitializeDialogBox: the print dialog told the PrintControl's
+ * attributes, default printer, pages and UI level */
+void InitializeDialogBox(optr oself, optr summons)
+{
+    PrintControlInstance *pself = PC_INSTANCE(oself);
+    PrintControlAttrs attrs = pself->PCI_attrs;
+    word def = pself->PCI_defPrinter;
+    word start = pself->PCI_startPage, end = pself->PCI_endPage;
+    word startUser = pself->PCI_startUserPage;
+    word endUser = pself->PCI_endUserPage;
+
+    @send summons::MSG_SPOOL_SUMMONS_SET_PRINT_ATTRS(attrs);
+    @send summons::MSG_SPOOL_SUMMONS_SET_DEFAULT_PRINTER(def);
+    @send summons::MSG_SPOOL_SUMMONS_SET_PAGE_RANGE(start, end);
+    @send summons::MSG_SPOOL_SUMMONS_SET_USER_PAGE_RANGE(startUser, endUser);
+    @send summons::MSG_SPOOL_SUMMONS_INITIALIZE_UI_LEVEL();
+}
+
+/*
+ * PCAbortPrint: a job given up before the application was asked to
+ * print: its parameters freed, the address control told, the
+ * application not busy
+ */
+static void PCAbortPrint(optr oself, MemHandle jobPar)
+{
+    optr ac;
+
+    MemFree(jobPar);
+    ac = PCGetAddressControl(oself);
+    if (ac)
+	@call ac::MSG_MSAC_PRINTING_CANCELED(oself);
+    PrintMarkAppNotBusy(oself);
+    PCAccessTemp(oself)->TPCI_jobParHandle = NullHandle;
+    CheckUpOnPrintCompletionMessage(oself);
+}
+
+/*
+ * MSG_PRINT_CONTROL_PRINT: (the print trigger of the dialog) the job's
+ * parameters, the printer's options read into them; the application
+ * asked to verify, or the job started at once
+ */
+@method PrintControlClass, MSG_PRINT_CONTROL_PRINT
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    MemHandle jobPar;
+    JobParameters *jp;
+    optr summons, out;
+    word err = 1;
+    EventHandle ev;
+
+    if (t->TPCI_jobParHandle) {
+	CheckUpOnPrintCompletionMessage(oself);
+	return;
+    }
+    jobPar = MemAlloc(sizeof(JobParameters), HF_SHARABLE | HF_SWAPABLE,
+		      HAF_LOCK | HAF_NO_ERR | HAF_ZERO_INIT);
+    t = PCAccessTemp(oself);
+    t->TPCI_jobParHandle = jobPar;
+    t->TPCI_status &= ~(PSF_ABORT | PSF_RECEIVED_COMPLETED |
+			PSF_RECEIVED_NAME | PSF_VERIFIED);
+    jp = MemDeref(jobPar);
+    jp->JP_fname[0] = 0;
+    jp->JP_size = sizeof(JobParameters);
+    summons = PCGetSummons(oself);
+    if (summons)
+	err = @call summons::MSG_SPOOL_SUMMONS_GET_PRINTER_OPTIONS(jobPar);
+    if (err) {
+	PCAbortPrint(oself, jobPar);
+	return;
+    }
+    MemUnlock(jobPar);
+    if (PC_INSTANCE(oself)->PCI_attrs & PCA_VERIFY_PRINT) {
+	out = PC_INSTANCE(oself)->PCI_output;
+	ev = @record null::MSG_PRINT_VERIFY_PRINT_REQUEST(oself);
+	PCSendToOutputOD(oself, out, ev);
+	CheckUpOnPrintCompletionMessage(oself);
+	return;
+    }
+    (void) pself;
+    @call oself::MSG_PRINT_CONTROL_VERIFY_COMPLETED(TRUE);
+}
+
+/*
+ * MSG_PRINT_CONTROL_VERIFY_COMPLETED: the application's answer (or the
+ * PrintControl's own): the dialog dismissed, the document's name asked
+ * for, the job's parameters filled in, the spool file and its graphics
+ * string made and handed to the output (MSG_PRINT_START_PRINTING)
+ */
+@method PrintControlClass, MSG_PRINT_CONTROL_VERIFY_COMPLETED
+{
+    PrintControlAttrs attrs = pself->PCI_attrs;
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    MemHandle jobPar = t->TPCI_jobParHandle;
+    JobParameters *jp;
+    FileHandle file;
+    GStateHandle gstring;
+    optr summons, out;
+    EventHandle ev;
+
+    if (!jobPar)
+	return;
+    if (!cont) {
+	PCAbortPrint(oself, jobPar);
+	return;
+    }
+    PrintMarkAppBusy(oself, attrs);
+    summons = PCAccessTemp(oself)->TPCI_currentSummons;
+    if (summons)
+	(void) @call summons::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    jp = MemLock(jobPar);
+    PrintRequestDocName(oself);
+    PrintGetApplicationName(oself, jp);
+    if (!PrintGetPrinterInfo(oself, jp) ||
+	!PrintCreateSpoolFile(oself, jp, &file, &gstring)) {
+	PCAbortPrint(oself, jobPar);
+	return;
+    }
+    PrintCreateProgressDB(oself, jp);
+    MemUnlock(jobPar);
+    t = PCAccessTemp(oself);
+    t->TPCI_fileHandle = file;
+    t->TPCI_gstringHandle = gstring;
+    out = PC_INSTANCE(oself)->PCI_output;
+    ev = @record null::MSG_PRINT_START_PRINTING(oself, gstring);
+    PCSendToOutputOD(oself, out, ev);
+}
+
+/* MSG_PRINT_CONTROL_REPORT_PROGRESS: the progress dialog (if there is
+ * one) shows the page or the percentage; FALSE if the user aborted */
+@method PrintControlClass, MSG_PRINT_CONTROL_REPORT_PROGRESS
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    MemHandle box = OptrToHandle(t->TPCI_progressBox);
+    optr percent;
+
+    (void) pself;
+    if (t->TPCI_status & PSF_ABORT)
+	return FALSE;
+    if (!box)
+	return TRUE;
+    if (progress == PCPT_PAGE)
+	ProgressUpdatePage(oself, box, pageOrPercent);
+    else if (progress == PCPT_PERCENT) {
+	percent = ConstructOptr(box, OptrToChunk(@ProgressPercent));
+	@call percent::MSG_GEN_VALUE_SET_INTEGER_VALUE(pageOrPercent, FALSE);
+    }
+    return TRUE;
+}
+
+/* MSG_PRINT_CONTROL_REPORT_STRING: the progress dialog (if there is one)
+ * shows the application's text; FALSE if the user aborted */
+@method PrintControlClass, MSG_PRINT_CONTROL_REPORT_STRING
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    MemHandle box = OptrToHandle(t->TPCI_progressBox);
+
+    (void) pself;
+    if (t->TPCI_status & PSF_ABORT)
+	return FALSE;
+    if (box && progress == PCPT_TEXT)
+	ProgressSetText(box, @ProgressText, progressString);
+    return TRUE;
+}
+
+/* MSG_PRINT_CONTROL_SET_DOC_NAME: (the document name output's answer)
+ * the name into the job's parameters and the progress dialog; the job
+ * released if it is ready */
+@method PrintControlClass, MSG_PRINT_CONTROL_SET_DOC_NAME
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    MemHandle jobPar = t->TPCI_jobParHandle;
+    MemHandle box = OptrToHandle(t->TPCI_progressBox);
+    JobParameters *jp;
+    optr doc;
+    word i;
+
+    (void) pself;
+    if (!jobPar)
+	return;
+    jp = MemLock(jobPar);
+    for (i = 0; i < FILE_LONGNAME_LENGTH && string[i]; i++)
+	jp->JP_documentName[i] = string[i];
+    jp->JP_documentName[i] = 0;
+    MemUnlock(jobPar);
+    if (box) {
+	doc = ConstructOptr(box, OptrToChunk(@ProgressDocument));
+	(void) MemLock(OptrToHandle(@progressAppDivider));
+	@call doc::MSG_VIS_TEXT_APPEND_PTR(LMemDeref(@progressAppDivider), 0);
+	MemUnlock(OptrToHandle(@progressAppDivider));
+	@call doc::MSG_VIS_TEXT_APPEND_PTR(string, 0);
+    }
+    PCAccessTemp(oself)->TPCI_status |= PSF_RECEIVED_NAME;
+    StartPrintJob(oself);
+}
+
+/*
+ * MSG_PRINT_CONTROL_PRINTING_COMPLETED: (the output has drawn) the
+ * graphics string ended, the spool file closed, the rest of the job's
+ * parameters filled in (the document checked against the paper); the
+ * job released if it is ready.  A full disk cancels the job.
+ */
+@method PrintControlClass, MSG_PRINT_CONTROL_PRINTING_COMPLETED
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    GStateHandle gstring;
+    FileHandle file;
+    GStringErrorType err;
+    MemHandle jobPar;
+    PrintStatusFlags flags = PSF_VERIFIED;
+    optr summons;
+
+    (void) pself;
+    t->TPCI_holdUpCompletionCount++;
+    PrintDestroyProgressDB(oself);
+    PrintMarkAppNotBusy(oself);
+    t = PCAccessTemp(oself);
+    gstring = t->TPCI_gstringHandle;
+    t->TPCI_gstringHandle = NullHandle;
+    err = GSET_NO_ERROR;
+    if (gstring) {
+	err = GrEndGString(gstring);
+	GrDestroyGString(gstring, NullHandle, GSKT_LEAVE_DATA);
+    }
+    if (err == GSET_DISK_FULL) {
+	@call oself::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+	summons = PCGetSummons(oself);
+	if (summons)
+	    @call summons::MSG_SPOOL_SUMMONS_REMOTE_ERROR(PCERR_DISK_FULL, 0,
+							  MSG_META_DUMMY);
+    } else {
+	t = PCAccessTemp(oself);
+	file = t->TPCI_fileHandle;
+	t->TPCI_fileHandle = NullHandle;
+	if (file)
+	    (void) FileClose(file, TRUE);
+	t = PCAccessTemp(oself);
+	jobPar = t->TPCI_jobParHandle;
+	if (jobPar && !(t->TPCI_status & PSF_ABORT)) {
+	    flags = PrintGetDocumentInfo(oself, MemLock(jobPar));
+	    MemUnlock(jobPar);
+	}
+	PCAccessTemp(oself)->TPCI_status |= PSF_RECEIVED_COMPLETED | flags;
+	StartPrintJob(oself);
+    }
+    PCAccessTemp(oself)->TPCI_holdUpCompletionCount--;
+    CheckUpOnPrintCompletionMessage(oself);
+}
+
+/*
+ * MSG_PRINT_CONTROL_PRINTING_CANCELLED: the job given up: the progress
+ * dialog gone, the graphics string destroyed, the spool file closed
+ * and deleted, the parameters freed, the address control told
+ */
+@method PrintControlClass, MSG_PRINT_CONTROL_PRINTING_CANCELLED
+{
+    TempPrintCtrlInstance *t;
+    GStateHandle gstring;
+    FileHandle file;
+    MemHandle jobPar;
+    JobParameters *jp;
+    optr ac;
+
+    (void) pself;
+    PrintDestroyProgressDB(oself);
+    PrintMarkAppNotBusy(oself);
+    t = PCAccessTemp(oself);
+    gstring = t->TPCI_gstringHandle;
+    t->TPCI_gstringHandle = NullHandle;
+    file = t->TPCI_fileHandle;
+    t->TPCI_fileHandle = NullHandle;
+    jobPar = t->TPCI_jobParHandle;
+    t->TPCI_jobParHandle = NullHandle;
+    if (gstring)
+	GrDestroyGString(gstring, NullHandle, GSKT_LEAVE_DATA);
+    if (file)
+	(void) FileClose(file, FALSE);
+    if (jobPar) {
+	jp = MemLock(jobPar);
+	if (jp->JP_fname[0]) {
+	    FilePushDir();
+	    (void) FileSetStandardPath(SP_SPOOL);
+	    (void) FileDelete(jp->JP_fname);
+	    FilePopDir();
+	}
+	MemFree(jobPar);
+    }
+    ac = PCGetAddressControl(oself);
+    if (ac)
+	@call ac::MSG_MSAC_PRINTING_CANCELED(oself);
+    CheckUpOnPrintCompletionMessage(oself);
+}
+
+/*
+ * MSG_PRINT_CONTROL_VERIFY_PRINT, _SCALE, _CANCEL: (the triggers of the
+ * SizeVerifyDialog) the dialog gone; the job printed as it is, scaled
+ * to the paper, or not at all
+ */
+static void PCVerifyAnswer(optr oself, optr trigger, Message msg)
+{
+    optr box = ConstructOptr(OptrToHandle(trigger),
+			     OptrToChunk(@SizeVerifyDialogBox));
+    TempPrintCtrlInstance *t;
+    MemHandle jobPar;
+    JobParameters *jp;
+
+    PCSetNotUsable(box);
+    @send box::MSG_META_BLOCK_FREE();
+    t = PCAccessTemp(oself);
+    t->TPCI_status |= PSF_VERIFIED;
+    if (msg == MSG_PRINT_CONTROL_VERIFY_CANCEL)
+	t->TPCI_status |= PSF_ABORT;
+    jobPar = t->TPCI_jobParHandle;
+    if (!jobPar)
+	return;
+    if (msg == MSG_PRINT_CONTROL_VERIFY_SCALE) {
+	jp = MemLock(jobPar);
+	jp->JP_spoolOpts |= SO_SCALE;
+	MemUnlock(jobPar);
+    }
+    StartPrintJob(oself);
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_VERIFY_PRINT
+{
+    (void) pself;
+    PCVerifyAnswer(oself, trigger, message);
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_VERIFY_SCALE
+{
+    (void) pself;
+    PCVerifyAnswer(oself, trigger, message);
+}
+
+@method PrintControlClass, MSG_PRINT_CONTROL_VERIFY_CANCEL
+{
+    (void) pself;
+    PCVerifyAnswer(oself, trigger, message);
+}
+
+/* MSG_META_UPDATE_WINDOW: a SizeVerifyDialog going away with the
+ * application (detaching) cancels the job */
+@extern method SizeVerifyDialogClass, MSG_META_UPDATE_WINDOW
+{
+    optr parent, cancel;
+
+    (void) pself;
+    if (updateFlags & UWF_DETACHING) {
+	parent = GenFindParent(oself);
+	cancel = ConstructOptr(OptrToHandle(oself),
+			       OptrToChunk(@AlertCancelPrintingTrigger));
+	if (parent)
+	    @call parent::MSG_PRINT_CONTROL_VERIFY_CANCEL(cancel);
+    }
+    @callsuper();
+}
+
+/*
+ * StartPrintJob: a job that is drawn, named and verified goes to the
+ * address control or the spooler (the output hears its ID); an aborted
+ * one is cancelled (through the queue)
+ */
+static void StartPrintJob(optr oself)
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    MemHandle jobPar;
+    optr ac, out;
+    word jobID;
+    EventHandle ev;
+
+    if ((t->TPCI_status & READY_TO_RELEASE_JOB) != READY_TO_RELEASE_JOB)
+	return;
+    jobPar = t->TPCI_jobParHandle;
+    if (!(t->TPCI_status & PSF_ABORT)) {
+	t->TPCI_jobParHandle = NullHandle;
+	ac = PCGetAddressControl(oself);
+	if (ac) {
+	    @call ac::MSG_MSAC_PRINTING_COMPLETE(jobPar, oself);
+	    CheckUpOnPrintCompletionMessage(oself);
+	    return;
+	}
+	jobID = SpoolAddJob(MemLock(jobPar));
+	MemFree(jobPar);
+	out = PC_INSTANCE(oself)->PCI_output;
+	ev = @record null::MSG_PRINT_NOTIFY_PRINT_JOB_CREATED(oself, jobID);
+	PCSendToOutputOD(oself, out, ev);
+    } else
+	/* (the parameters stay for the cancel to free them and delete
+	 * the spool file) */
+	@send, forceQueue oself::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+    CheckUpOnPrintCompletionMessage(oself);
+}
+
+/* MSG_PRINT_CONTROL_ABORT_PRINT_JOB: (the progress dialog's cancel
+ * trigger) the job to be given up */
+@method PrintControlClass, MSG_PRINT_CONTROL_ABORT_PRINT_JOB
+{
+    (void) pself;
+    PCAccessTemp(oself)->TPCI_status |= PSF_ABORT;
+}
+
+/*
+ * PrintGetDocumentInfo: the document's size, pages and the dialog's
+ * print options and paper into the job's parameters; PSF_VERIFIED if the
+ * document fits the paper, otherwise the SizeVerifyDialog put up (0: its
+ * answer verifies the job), or, while the application detaches,
+ * PSF_VERIFIED | PSF_ABORT
+ */
+static PrintStatusFlags PrintGetDocumentInfo(optr oself, JobParameters *jp)
+{
+    optr summons = PCGetSummons(oself), box, obj;
+    PCPageRange r;
+    SpoolSummonsPrintInfo info;
+    PrinterDriverType type;
+    MemHandle dup;
+    optr app;
+    ApplicationStates state = 0;
+
+    @call oself::MSG_PRINT_CONTROL_GET_DOC_SIZE_INFO(&jp->JP_docSizeInfo);
+    if (!summons)
+	return PSF_VERIFIED | PSF_ABORT;
+    if (PC_INSTANCE(oself)->PCI_attrs & PCA_PAGE_CONTROLS)
+	r = @call summons::MSG_SPOOL_SUMMONS_GET_USER_PAGE_RANGE();
+    else
+	r = @call summons::MSG_SPOOL_SUMMONS_GET_PAGE_RANGE();
+    jp->JP_numPages = (word) (r.PCPR_lastPage - r.PCPR_firstPage + 1);
+    @call summons::MSG_SPOOL_SUMMONS_GET_PRINT_INFO(&info);
+    jp->JP_printMode = info.SSPI_mode;
+    jp->JP_spoolOpts = info.SSPI_spoolOptions;
+    jp->JP_retries = info.SSPI_retries;
+    jp->JP_numCopies = info.SSPI_numCopies;
+    jp->JP_timeout = info.SSPI_timeout;
+    @call summons::MSG_SPOOL_SUMMONS_GET_PAPER_SIZE_INFO(
+						&jp->JP_paperSizeInfo);
+    if (@call oself::MSG_PRINT_CONTROL_CHECK_IF_DOC_WILL_FIT(FALSE))
+	return PSF_VERIFIED;
+
+    /* the document does not fit: the user decides */
+    type = @call summons::MSG_SPOOL_SUMMONS_GET_DRIVER_TYPE();
+    box = PCDuplicateBlock(oself, @SizeVerifyDialogBox);
+    dup = OptrToHandle(box);
+    obj = ConstructOptr(dup, OptrToChunk(@AlertMessage));
+    if (type == PDT_FACSIMILE)
+	@call obj::MSG_VIS_TEXT_REPLACE_ALL_OPTR(@SpoolDocWontFitFax, 0);
+    else
+	@call obj::MSG_VIS_TEXT_REPLACE_ALL_OPTR(@SpoolDocWontFitPrint, 0);
+    obj = ConstructOptr(dup, type == PDT_FACSIMILE ?
+			OptrToChunk(@AlertCancelPrintingTrigger) :
+			OptrToChunk(@AlertCancelFaxingTrigger));
+    @call obj::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    if (uiOptions & SUIO_SIMPLE) {
+	obj = ConstructOptr(dup, OptrToChunk(@AlertPrintTrigger));
+	@send obj::MSG_GEN_USE_VIS_MONIKER(OptrToChunk(@ShortActualSizeMoniker),
+					   VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    (void) UserStandardSound(SST_ERROR);
+    @call box::MSG_GEN_INTERACTION_INITIATE();
+    app = PCGetApplication(oself);
+    if (app)
+	state = @call app::MSG_GEN_APPLICATION_GET_STATE();
+    if (!(state & AS_DETACHING))
+	return 0;
+    PCSetNotUsable(box);
+    @send box::MSG_META_BLOCK_FREE();
+    return PSF_VERIFIED | PSF_ABORT;
+}
+
+/* PrintGetApplicationName: the text moniker of the application's token
+ * (the PrintControl's owner) into JP_parent (empty if there is none;
+ * TokenLoadMonikerChunk is TRUE when it found one) */
+static void PrintGetApplicationName(optr oself, JobParameters *jp)
+{
+    GeodeToken token;
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle chunk;
+    word size;
+    VisMoniker *vm;
+    const char *text;
+    word i;
+
+    jp->JP_parent[0] = 0;
+    (void) GeodeGetInfo(MemOwner(block), GGIT_TOKEN_ID, &token);
+    if (!TokenLoadMonikerChunk(TOKEN_CHARS(token.GT_chars[0],
+					  token.GT_chars[1],
+					  token.GT_chars[2],
+					  token.GT_chars[3]),
+			      token.GT_manufID, (DisplayType) DC_TEXT,
+			      (VisMonikerSearchFlags)
+			      (VMS_TEXT << VMSF_STYLE_OFFSET),
+			      block, &size, &chunk) || !chunk)
+	return;
+    vm = LMemDerefHandles(block, chunk);
+    if (!(vm->VM_type & VMT_GSTRING)) {
+	text = (const char *) vm + VMWT_text;
+	for (i = 0; i < FILE_LONGNAME_LENGTH && text[i]; i++)
+	    jp->JP_parent[i] = text[i];
+	jp->JP_parent[i] = 0;
+    }
+    LMemFreeHandles(block, chunk);
+}
+
+/*
+ * PrintGetPrinterInfo: the printer chosen in the dialog, its device and
+ * its port (from its category of the .ini file) into the job's
+ * parameters; FALSE if the .ini file does not have them
+ */
+static Boolean PrintGetPrinterInfo(optr oself, JobParameters *jp)
+{
+    optr summons = PCGetSummons(oself);
+    const char *names, *cat;
+    word current, len, i, size;
+    MemHandle port;
+    Boolean ok = FALSE;
+
+    names = PCOpenPrintStrings(oself, &current);
+    if (!names || !summons) {
+	PCClosePrintStrings(oself);
+	return FALSE;
+    }
+    cat = SSGetPrinterCategory(names, current, &len);
+    for (i = 0; i < len && i < GEODE_MAX_DEVICE_NAME_SIZE - 1; i++)
+	jp->JP_printerName[i] = cat[i];
+    jp->JP_printerName[i] = 0;
+    if (!InitFileReadStringBuffer(cat, "device", jp->JP_deviceName,
+				  MAX_DEVICE_NAME_SIZE |
+				  (IFCC_INTACT << IFRF_CHAR_CONVERT_OFFSET),
+				  &size) &&
+	!InitFileReadStringBlock(cat, "port", &port,
+				 IFCC_UPCASE << IFRF_CHAR_CONVERT_OFFSET,
+				 &size)) {
+	PrinterGetPortInfo(summons, cat, jp, port);
+	ok = TRUE;
+    }
+    PCClosePrintStrings(oself);
+    return ok;
+}
+
+/* the port types by the first two letters of the port's name */
+static const struct {
+    char		name[2];
+    PrinterPortType	type;
+} portTable[] = {
+    { { 'L', 'P' }, PPT_PARALLEL },
+    { { 'C', 'O' }, PPT_SERIAL },
+    { { 'C', 'U' }, PPT_CUSTOM },
+    { { 'U', 'N' }, PPT_NOTHING }
+};
+
+/* PCReadIniString: a string of the printer's category, locked (NULL if
+ * the key is not there) */
+static char *PCReadIniString(const char *cat, const char *key,
+			     InitFileCharConvert conv, MemHandle *block,
+			     word *size)
+{
+    if (InitFileReadStringBlock(cat, key, block,
+				(InitFileReadFlags)
+				(conv << IFRF_CHAR_CONVERT_OFFSET), size))
+	return NULL;
+    return MemLock(*block);
+}
+
+/* PCNextLine: the next line of a string of several (NULL: none) */
+static const char *PCNextLine(const char *s, word size)
+{
+    word i;
+
+    for (i = 0; i < size && s[i]; i++)
+	if (s[i] == '\n')
+	    return (i + 1 < size && s[i + 1]) ? s + i + 1 : NULL;
+    return NULL;
+}
+
+/* PrinterGetSerialPort: the serial port's settings: the defaults, then
+ * the .ini file's (PrinterGetBaudRate ... PrinterGetControlBits) */
+static void PrinterGetSerialPort(const char *cat, SerialPortParams *sp)
+{
+    MemHandle blk;
+    const char *s, *line;
+    word n, size;
+    byte bits;
+
+    sp->SPP_format = (SERIAL_PARITY_NONE << SERIAL_FORMAT_PARITY_OFFSET) |
+		     (SERIAL_LENGTH_8 << SERIAL_FORMAT_LENGTH_OFFSET);
+    sp->SPP_mode = SM_RAW;
+    sp->SPP_baud = SB_300;
+    sp->SPP_flow = SFC_SOFTWARE;
+    sp->SPP_stopRem = SMC_RTS;
+    sp->SPP_stopLoc = SMS_CTS;
+
+    /* the baud rate: the divisor of 115200 */
+    if (!InitFileReadInteger(cat, "baudRate", &n) && n) {
+	n = (word) (115200UL / n);
+	if (n == 57)
+	    n = 58;
+	sp->SPP_baud = (SerialBaud) n;
+    }
+    /* the parity: by its second letter (nOne, oDd, eVen, oNe, zero) */
+    s = PCReadIniString(cat, "parity", IFCC_DOWNCASE, &blk, &size);
+    if (s) {
+	bits = SERIAL_PARITY_ZERO;
+	if (size > 1) {
+	    if (s[1] == 'o')
+		bits = SERIAL_PARITY_NONE;
+	    else if (s[1] == 'd')
+		bits = SERIAL_PARITY_ODD;
+	    else if (s[1] == 'v')
+		bits = SERIAL_PARITY_EVEN;
+	    else if (s[1] == 'n')
+		bits = SERIAL_PARITY_ONE;
+	}
+	MemFree(blk);
+	sp->SPP_format = (sp->SPP_format & ~SF_PARITY) |
+			 (bits << SERIAL_FORMAT_PARITY_OFFSET);
+    }
+    /* the word length: 7 bits are cooked */
+    if (!InitFileReadInteger(cat, "wordLength", &n)) {
+	bits = (byte) (n - 5);
+	if (bits == SERIAL_LENGTH_7)
+	    sp->SPP_mode = SM_COOKED;
+	sp->SPP_format = (sp->SPP_format & ~SF_LENGTH) |
+			 ((bits << SERIAL_FORMAT_LENGTH_OFFSET) & SF_LENGTH);
+    }
+    /* the stop bits: anything but "1" is an extra one */
+    s = PCReadIniString(cat, "stopBits", IFCC_INTACT, &blk, &size);
+    if (s) {
+	if (size != 1 || s[0] != '1')
+	    sp->SPP_format |= SF_EXTRA_STOP;
+	MemFree(blk);
+    }
+    /* the handshake: hardware, software, or (two lines) both */
+    s = PCReadIniString(cat, "handshake", IFCC_DOWNCASE, &blk, &size);
+    if (s) {
+	bits = s[0] == 'h' ? SFC_HARDWARE : s[0] == 's' ? SFC_SOFTWARE : 0;
+	if (PCNextLine(s, size))
+	    bits = SFC_HARDWARE | SFC_SOFTWARE;
+	sp->SPP_flow = bits;
+	MemFree(blk);
+    }
+    if (!(sp->SPP_flow & SFC_HARDWARE))
+	return;
+    /* the signals that stop the other side: DTR, RTS, or both */
+    s = PCReadIniString(cat, "stopRemote", IFCC_DOWNCASE, &blk, &size);
+    if (s) {
+	bits = s[0] == 'd' ? SMC_DTR : SMC_RTS;
+	if (PCNextLine(s, size))
+	    bits = SMC_RTS | SMC_DTR;
+	sp->SPP_stopRem = bits;
+	MemFree(blk);
+    }
+    /* the signals that stop us: by their second letter (cTs, dCd, dsr),
+     * one a line */
+    s = PCReadIniString(cat, "stopLocal", IFCC_DOWNCASE, &blk, &size);
+    if (s) {
+	bits = 0;
+	for (line = s; line; line = PCNextLine(line, (word) (size -
+							     (line - s))))
+	    bits |= line[1] == 't' ? SMS_CTS : line[1] == 'c' ? SMS_DCD :
+		    SMS_DSR;
+	sp->SPP_stopLoc = bits;
+	MemFree(blk);
+    }
+}
+
+/*
+ * PrinterGetPortInfo: the port of the job: a file (the dialog's print to
+ * file: the file selector's folder and the name typed), or the port of
+ * the .ini file (port: LPTn, COMn, CUSTOM, UNKNOWN) with its settings
+ */
+static void PrinterGetPortInfo(optr summons, const char *cat,
+			       JobParameters *jp, MemHandle port)
+{
+    const char *name = MemLock(port);
+    PrinterPortType type = PPT_NOTHING;
+    word i, num = 0, size;
+    optr fs, text;
+    FilePortParams *fp;
+    Boolean toFile;
+
+    for (i = 0; i < ARRAY_LEN(portTable, portTable[0]); i++)
+	if (name[0] == portTable[i].name[0] &&
+	    name[1] == portTable[i].name[1]) {
+	    type = portTable[i].type;
+	    break;
+	}
+    if (name[0] && name[1] && name[2] && name[3] >= '1')
+	num = (word) ((name[3] - '1') * 2);
+    MemFree(port);
+
+    toFile = @call summons::MSG_SPOOL_SUMMONS_PRINTING_TO_FILE() != 0;
+    if (toFile) {
+	jp->JP_portInfo.PPI_type = PPT_FILE;
+	fp = &jp->JP_portInfo.PPI_params.PP_file;
+	fs = SS_OBJ(summons, @PrintFileFileSelector);
+	(void) @call fs::MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH(
+						fp->FPP_path,
+						sizeof(fp->FPP_path));
+	fp->FPP_diskHandle = @call fs::MSG_GEN_PATH_GET_DISK_HANDLE();
+	text = SS_OBJ(summons, @PrintFileNameText);
+	(void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(fp->FPP_fileName);
+	return;
+    }
+    jp->JP_portInfo.PPI_type = type;
+    switch (type) {
+    case PPT_PARALLEL:
+	jp->JP_portInfo.PPI_params.PP_parallel.PPP_portNum =
+	    (ParallelPortNum) num;
+	break;
+    case PPT_SERIAL:
+	jp->JP_portInfo.PPI_params.PP_serial.SPP_portNum =
+	    (SerialPortNum) num;
+	PrinterGetSerialPort(cat, &jp->JP_portInfo.PPI_params.PP_serial);
+	break;
+    case PPT_CUSTOM:
+	memset(jp->JP_portInfo.PPI_params.PP_custom.CPP_info, 0,
+	       sizeof(jp->JP_portInfo.PPI_params.PP_custom.CPP_info));
+	(void) InitFileReadDataBuffer(cat, "customPortData",
+			jp->JP_portInfo.PPI_params.PP_custom.CPP_info,
+			sizeof(jp->JP_portInfo.PPI_params.PP_custom.CPP_info),
+			&size);
+	break;
+    default:
+	break;
+    }
+}
+
+/*
+ * PrintCreateSpoolFile: the spool file and its graphics string (the
+ * printer's page prologue in it); FALSE, the user told, if the file
+ * cannot be made
+ */
+static Boolean PrintCreateSpoolFile(optr oself, JobParameters *jp,
+				    FileHandle *file, GStateHandle *gstring)
+{
+    optr summons = PCGetSummons(oself);
+    word vmBlock;
+
+    *file = SpoolCreateSpoolFile(jp->JP_fname);
+    if (!*file) {
+	if (summons)
+	    @call summons::MSG_SPOOL_SUMMONS_REMOTE_ERROR(
+			PCERR_FAIL_FILE_CREATE, 0, MSG_META_DUMMY);
+	return FALSE;
+    }
+    *gstring = GrCreateGString(*file, GST_STREAM, &vmBlock);
+    if (summons)
+	@call summons::MSG_SPOOL_SUMMONS_PREPEND_APPEND_PAGE(
+			DR_PRINT_ESC_PREPEND_PAGE, *gstring);
+    return TRUE;
+}
+
+/* PrintRequestDocName: the document name output asked for the
+ * document's name (it answers with MSG_PRINT_CONTROL_SET_DOC_NAME) */
+static void PrintRequestDocName(optr oself)
+{
+    optr out = PC_INSTANCE(oself)->PCI_docNameOutput;
+    EventHandle ev = @record null::MSG_PRINT_GET_DOC_NAME(oself);
+
+    PCSendToOutputOD(oself, out, ev);
+}
+
+/*
+ * PrintCreateProgressDB: the progress dialog (if the application wants
+ * one), with the page or the percentage, the application's name, and
+ * the first page
+ */
+static void PrintCreateProgressDB(optr oself, JobParameters *jp)
+{
+    PrintControlAttrs attrs = PC_INSTANCE(oself)->PCI_attrs;
+    optr box, obj, summons;
+    MemHandle dup;
+    PCPageRange r;
+
+    if (!(attrs & PCA_SHOW_PROGRESS))
+	return;
+    box = PCDuplicateBlock(oself, @ProgressDialogBox);
+    PCAccessTemp(oself)->TPCI_progressBox = box;
+    dup = OptrToHandle(box);
+    if (!(attrs & PCA_PROGRESS_PAGE)) {
+	obj = ConstructOptr(dup, OptrToChunk(@ProgressPage));
+	PCSetNotUsable(obj);
+    }
+    if (!(attrs & PCA_PROGRESS_PERCENT)) {
+	obj = ConstructOptr(dup, OptrToChunk(@ProgressPercent));
+	PCSetNotUsable(obj);
+    }
+    @call box::MSG_GEN_INTERACTION_INITIATE();
+    ProgressSetText(dup, @ProgressDocument, jp->JP_parent);
+    summons = PCGetSummons(oself);
+    if (!summons)
+	return;
+    r = @call summons::MSG_SPOOL_SUMMONS_GET_USER_PAGE_RANGE();
+    (void) @call oself::MSG_PRINT_CONTROL_REPORT_PROGRESS(PCPT_PAGE,
+							  r.PCPR_firstPage);
+}
+
+/* PrintDestroyProgressDB: the progress dialog gone */
+static void PrintDestroyProgressDB(optr oself)
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    optr box = t->TPCI_progressBox;
+
+    t->TPCI_progressBox = NullOptr;
+    if (!box)
+	return;
+    PCSetNotUsable(box);
+    @send box::MSG_META_BLOCK_FREE();
+}
+
+/* PrintMarkAppBusy: the attributes of the job kept; the application
+ * marked busy if it wants to be */
+static void PrintMarkAppBusy(optr oself, PrintControlAttrs attrs)
+{
+    optr app;
+
+    PCAccessTemp(oself)->TPCI_attrs = attrs;
+    if (!(attrs & PCA_MARK_APP_BUSY))
+	return;
+    app = PCGetApplication(oself);
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_BUSY();
+}
+
+/* PrintMarkAppNotBusy: the application not busy any more (if it was
+ * marked) */
+static void PrintMarkAppNotBusy(optr oself)
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    PrintControlAttrs attrs = t->TPCI_attrs;
+    optr app;
+
+    t->TPCI_attrs = 0;
+    if (!(attrs & PCA_MARK_APP_BUSY))
+	return;
+    app = PCGetApplication(oself);
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/* PCAppendString: a string appended to the text in buf (up to the end
+ * of the buffer) */
+static word PCAppendString(char *buf, word pos, const char *s)
+{
+    while (*s && pos < MAX_PROGRESS_PAGE_TEXT_LENGTH - 1)
+	buf[pos++] = *s++;
+    buf[pos] = 0;
+    return pos;
+}
+
+/* PCAppendNumber: a number appended */
+static word PCAppendNumber(char *buf, word pos, word n)
+{
+    char num[UHTA_NULL_TERM_BUFFER_SIZE];
+
+    (void) UtilHex32ToAscii(num, n, UHTAF_NULL_TERMINATE);
+    return PCAppendString(buf, pos, num);
+}
+
+/* ProgressUpdatePage: "Printing page n (m more to go)" */
+static void ProgressUpdatePage(optr oself, MemHandle box, word page)
+{
+    char buf[MAX_PROGRESS_PAGE_TEXT_LENGTH];
+    optr summons = PCGetSummons(oself);
+    PrinterDriverType type = PDT_PRINTER;
+    PCPageRange r;
+    word pos;
+
+    r.PCPR_lastPage = page;
+    if (summons) {
+	type = @call summons::MSG_SPOOL_SUMMONS_GET_DRIVER_TYPE();
+	r = @call summons::MSG_SPOOL_SUMMONS_GET_USER_PAGE_RANGE();
+    }
+    (void) MemLock(OptrToHandle(@progressPrintingString));
+    pos = PCAppendString(buf, 0, LMemDeref(type == PDT_FACSIMILE ?
+					   @progressFaxingString :
+					   @progressPrintingString));
+    pos = PCAppendNumber(buf, pos, page);
+    pos = PCAppendString(buf, pos, LMemDeref(@progressPageString2));
+    pos = PCAppendNumber(buf, pos, (word) (r.PCPR_lastPage - page));
+    (void) PCAppendString(buf, pos, LMemDeref(@progressPageString3));
+    MemUnlock(OptrToHandle(@progressPrintingString));
+    ProgressSetText(box, @ProgressPage, buf);
+}
+
+/* ProgressSetText: a text of the progress dialog set */
+static void ProgressSetText(MemHandle box, optr obj, const char *text)
+{
+    optr o = ConstructOptr(box, OptrToChunk(obj));
+
+    @call o::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * Events, enabling
+ * ------------------------------------------------------------------- */
+
+/*
+ * MSG_META_DISPATCH_EVENT: a GWNT_SPOOL_PRINTING_COMPLETE notification
+ * waits until the print dialog is gone (one at a time: an earlier one
+ * goes out first); other events are dispatched
+ */
+@method PrintControlClass, MSG_META_DISPATCH_EVENT
+{
+    optr dest;
+    dword size;
+    const struct { ManufacturerID manufID; word type; word data; } *p;
+    TempPrintCompletionEventData *d;
+
+    (void) pself;
+    if (ObjGetMessageInfo(eventHandle, &dest) != MSG_META_NOTIFY ||
+	(p = ObjGetMessageParams(eventHandle, &size)) == NULL ||
+	size < sizeof(*p) || p->manufID != MANUFACTURER_ID_GEOWORKS ||
+	p->type != GWNT_SPOOL_PRINTING_COMPLETE) {
+	@callsuper();
+	return;
+    }
+    DispatchPrintCompletionEvent(oself);
+    d = ObjVarAddData(oself, TEMP_PRINT_COMPLETION_EVENT,
+		      sizeof(TempPrintCompletionEventData));
+    d->TPCED_event = eventHandle;
+    d->TPCED_messageFlags = msgFlags;
+    CheckUpOnPrintCompletionMessage(oself);
+}
+
+/* MSG_GEN_NOTIFY_ENABLED, _NOT_ENABLED: (only while usable) the print
+ * dialog told too */
+static Boolean PCNotifyEnabled(optr oself, Message msg, VisUpdateMode mode,
+			       byte flags)
+{
+    optr summons = PCGetSummons(oself);
+
+    flags &= ~NEF_STATE_CHANGING;
+    if (!summons)
+	return FALSE;
+    if (msg == MSG_GEN_NOTIFY_ENABLED)
+	@send summons::MSG_GEN_NOTIFY_ENABLED(mode, flags);
+    else
+	@send summons::MSG_GEN_NOTIFY_NOT_ENABLED(mode, flags);
+    return FALSE;
+}
+
+@method PrintControlClass, MSG_GEN_NOTIFY_ENABLED
+{
+    Boolean r;
+
+    if (!(((GenInstance *) pself)->GI_states & GS_USABLE))
+	return FALSE;
+    r = @callsuper();
+    (void) PCNotifyEnabled(oself, message, updateMode, flags);
+    return r;
+}
+
+@method PrintControlClass, MSG_GEN_NOTIFY_NOT_ENABLED
+{
+    Boolean r;
+
+    if (!(((GenInstance *) pself)->GI_states & GS_USABLE))
+	return FALSE;
+    r = @callsuper();
+    (void) PCNotifyEnabled(oself, message, updateMode, flags);
+    return r;
+}

@@ -1,0 +1,260 @@
+/*
+ * uiPrintControlUtils.goc -- after uiPrintControlUtils.asm: the small
+ * routines of the PrintControl: its temporary data
+ * (TEMP_PRINT_CONTROL_INSTANCE), whether a fax driver is there, the
+ * address control of the mailbox (when the PrintControl works for a
+ * MailboxSendControl), the print dialog (the SpoolSummons, a copy of
+ * the PrintUI resource) built, found and destroyed, the copies of the
+ * spooler's resources it makes, the printer names, the messages to its
+ * output.
+ *
+ * Port32 (Port32/ABI.md section 13az):
+ *  - the routines return what the asm returned in registers and the
+ *    carry (PCGetSummons: the summons' optr, 0 for none;
+ *    PCDestroySummons: TRUE while a job is being printed);
+ *  - PCCallSummons and PCCallAddressControl, which called with the
+ *    message in AX, are PCGetSummons and PCGetAddressControl: the
+ *    callers send their messages with their own parameters;
+ *  - the temporary data is reached anew after anything that may move
+ *    the PrintControl's block (ObjVarAddData, messages to its objects).
+ */
+@include "uiInt.goh"
+
+/* ---------------------------------------------------------------------
+ * The temporary data
+ * ------------------------------------------------------------------- */
+
+/*
+ * PCAccessTemp: the PrintControl's temporary data, added (and whether a
+ * fax driver is there found out) the first time.  (A pointer into the
+ * PrintControl's block: good until the block changes.)
+ */
+TempPrintCtrlInstance *PCAccessTemp(optr oself)
+{
+    TempPrintCtrlInstance *t = ObjVarFindData(oself,
+					      TEMP_PRINT_CONTROL_INSTANCE);
+
+    if (t)
+	return t;
+    t = ObjVarAddData(oself, TEMP_PRINT_CONTROL_INSTANCE,
+		      sizeof(TempPrintCtrlInstance));
+    (void) PCCheckForFax(oself);
+    return ObjVarFindData(oself, TEMP_PRINT_CONTROL_INSTANCE);
+}
+
+/*
+ * PCCheckForFax: PSF_FAX_AVAILABLE set if a fax driver is installed;
+ * TRUE if that changed
+ */
+Boolean PCCheckForFax(optr oself)
+{
+    word n = SpoolGetNumPrinters((PrinterDriverType) PDT_FACSIMILE, 0);
+    TempPrintCtrlInstance *t = ObjVarFindData(oself,
+					      TEMP_PRINT_CONTROL_INSTANCE);
+    PrintStatusFlags old;
+
+    if (!t)
+	return FALSE;
+    old = t->TPCI_status;
+    t->TPCI_status &= ~PSF_FAX_AVAILABLE;
+    if (n)
+	t->TPCI_status |= PSF_FAX_AVAILABLE;
+    return ((old ^ t->TPCI_status) & PSF_FAX_AVAILABLE) != 0;
+}
+
+/* PCDestroyTemp: the temporary data gone */
+void PCDestroyTemp(optr oself)
+{
+    (void) ObjVarDeleteData(oself, TEMP_PRINT_CONTROL_INSTANCE);
+}
+
+/* ---------------------------------------------------------------------
+ * The address control (a MailboxSendControl's)
+ * ------------------------------------------------------------------- */
+
+/* PCIsAddrControl: TRUE if the PrintControl works for an address
+ * control of the mailbox (TEMP_PRINT_CONTROL_ADDRESS_CONTROL) */
+Boolean PCIsAddrControl(optr oself)
+{
+    return ObjVarFindData(oself, TEMP_PRINT_CONTROL_ADDRESS_CONTROL) != NULL;
+}
+
+/* PCGetAddressControl: the address control the PrintControl works for,
+ * 0 if none (the asm's PCCallAddressControl called it with the
+ * PrintControl's optr in DX:BP: the callers pass it) */
+optr PCGetAddressControl(optr oself)
+{
+    TempPrintAddressControlData *a =
+	ObjVarFindData(oself, TEMP_PRINT_CONTROL_ADDRESS_CONTROL);
+
+    return a ? a->TPACD_addrControl : NullOptr;
+}
+
+/* ---------------------------------------------------------------------
+ * The print dialog
+ * ------------------------------------------------------------------- */
+
+/*
+ * PCBuildSummons: the controller's normal UI generated (once), the
+ * controller interactable, the print dialog copied (with the
+ * application's UI) and set usable; its optr
+ */
+optr PCBuildSummons(optr oself)
+{
+    TempGenControlInstance *g = ObjVarFindData(oself,
+					       TEMP_GEN_CONTROL_INSTANCE);
+    optr summons;
+
+    if (!g || !g->TGCI_childBlock)
+	@call oself::MSG_GEN_CONTROL_GENERATE_UI();
+    @call oself::MSG_GEN_CONTROL_NOTIFY_INTERACTABLE(GCIF_CONTROLLER);
+    summons = PCDuplicateBlock(oself, @PrintDialogBox);
+    PCAccessTemp(oself)->TPCI_currentSummons = summons;
+    PCAddAppUI(oself, summons);
+    @send summons::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    return summons;
+}
+
+/*
+ * PCAddAppUI: the application's UI (ATTR_PRINT_CONTROL_APP_UI) into the
+ * print dialog, before its print triggers
+ */
+void PCAddAppUI(optr oself, optr summons)
+{
+    optr *ui = ObjVarFindData(oself, ATTR_PRINT_CONTROL_APP_UI), app;
+    word pos;
+
+    if (!ui)
+	return;
+    app = *ui;
+    pos = @call summons::MSG_GEN_FIND_CHILD(
+		ConstructOptr(OptrToHandle(summons),
+			      OptrToChunk(@PrintTriggerGroup)));
+    @call summons::MSG_GEN_ADD_CHILD(app, (CompChildFlags) pos);
+    @call app::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*
+ * PCDestroySummons: the print dialog (and the application's UI in it)
+ * gone, the temporary data too; TRUE (nothing done) while a job is
+ * being printed
+ */
+Boolean PCDestroySummons(optr oself)
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    optr summons, *ui;
+    optr app;
+
+    if (t->TPCI_jobParHandle)
+	return TRUE;
+    summons = t->TPCI_currentSummons;
+    t->TPCI_currentSummons = NullOptr;
+    if (summons) {
+	ui = ObjVarFindData(oself, ATTR_PRINT_CONTROL_APP_UI);
+	if (ui) {
+	    optr appUI = *ui;
+
+	    PCSetNotUsable(appUI);
+	    @call summons::MSG_GEN_REMOVE_CHILD(appUI, 0);
+	}
+	@call summons::MSG_SPOOL_SUMMONS_CLEAN_UP();
+	PCSetNotUsable(summons);
+	app = GeodeGetAppObject(0);
+	if (app)
+	    (void) @call app::MSG_META_GCN_LIST_REMOVE(summons,
+				GAGCNLT_WINDOWS, MANUFACTURER_ID_GEOWORKS);
+	@send summons::MSG_META_BLOCK_FREE();
+    }
+    PCDestroyTemp(oself);
+    return FALSE;
+}
+
+/*
+ * PCDuplicateBlock: a copy of the resource of root (owned by the
+ * PrintControl's owner, run by this thread), its root linked upward to
+ * the PrintControl, its outputs of PCPT_PRINT_CTRL and the block's
+ * output the PrintControl; the copy's root
+ */
+optr PCDuplicateBlock(optr oself, optr root)
+{
+    MemHandle dup = ObjDuplicateResource(OptrToHandle(root),
+					 MemOwner(OptrToHandle(oself)), 0);
+    optr copy = ConstructOptr(dup, OptrToChunk(root));
+
+    GenAddChildUpwardLinkOnly(oself, copy);
+    @call copy::MSG_GEN_BRANCH_REPLACE_OUTPUT_OPTR_CONSTANT(oself,
+							    PCPT_PRINT_CTRL);
+    ObjBlockSetOutput(dup, oself);
+    return copy;
+}
+
+/*
+ * PCForceGetSummons: the print dialog, built if there is none (except
+ * for an address control, whose summons is its child)
+ */
+optr PCForceGetSummons(optr oself)
+{
+    if (!PCIsAddrControl(oself) && !PCAccessTemp(oself)->TPCI_currentSummons)
+	(void) PCBuildSummons(oself);
+    return PCGetSummons(oself);
+}
+
+/*
+ * PCGetSummons: the print dialog, 0 if there is none: an address
+ * control's is the PrintControl's first child (its normal UI), the
+ * others' the copy in the temporary data
+ */
+optr PCGetSummons(optr oself)
+{
+    if (PCIsAddrControl(oself))
+	return ((GenInstance *) ObjDerefGen(oself))->GI_comp.CP_firstChild;
+    return PCAccessTemp(oself)->TPCI_currentSummons;
+}
+
+/*
+ * PCOpenPrintStrings: a copy of the print dialog's printer names,
+ * locked (kept in TPCI_printBlockHan); the current printer.  NULL if
+ * there is no dialog.
+ */
+const char *PCOpenPrintStrings(optr oself, word *current)
+{
+    optr summons = PCGetSummons(oself);
+    MemHandle names;
+    word size;
+
+    *current = 0;
+    if (!summons)
+	return NULL;
+    names = @call summons::MSG_SPOOL_SUMMONS_GET_PRINTER_STRINGS(&size,
+								  current);
+    PCAccessTemp(oself)->TPCI_printBlockHan = names;
+    return names ? MemLock(names) : NULL;
+}
+
+/* PCClosePrintStrings: the copy of the names freed */
+void PCClosePrintStrings(optr oself)
+{
+    TempPrintCtrlInstance *t = PCAccessTemp(oself);
+    MemHandle names = t->TPCI_printBlockHan;
+
+    t->TPCI_printBlockHan = NullHandle;
+    if (names)
+	MemFree(names);
+}
+
+/* PCSetNotUsable: an object not usable, now */
+void PCSetNotUsable(optr obj)
+{
+    @call obj::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+/*
+ * PCSendToOutputOD: an event (made with the PrintControl's optr as its
+ * first parameter) sent to one of the PrintControl's outputs
+ * (PCI_output, PCI_docNameOutput) as GenProcessAction does: through
+ * the output's travel options
+ */
+void PCSendToOutputOD(optr oself, optr dest, EventHandle event)
+{
+    @call oself::MSG_GEN_OUTPUT_ACTION(event, dest);
+}

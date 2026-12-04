@@ -4,10 +4,11 @@
 #
 # The C port of spool.gp so far: a library with a process (SpoolProcClass)
 # that prints the jobs of its queues on threads of their own, the
-# PageSizeControl (UI/uiPageSizeCtrl.goc) and the print dialog
-# (SpoolSummonsClass, SpoolChangeClass: UI/uiSpoolSummons*.goc); not yet
-# the rest of the UI (the PrintControl, the control panel, the error
-# boxes of the spooler: see spoolLocal.h).  The entry numbers are those of spool.gp; what
+# PageSizeControl (UI/uiPageSizeCtrl.goc), the print dialog
+# (SpoolSummonsClass, SpoolChangeClass: UI/uiSpoolSummons*.goc) and the
+# PrintControl (PrintControlClass, SizeVerifyDialogClass:
+# UI/uiPrintControl*.goc); not yet the rest of the UI (the control
+# panel, the error boxes of the spooler: see spoolLocal.h).  The entry numbers are those of spool.gp; what
 # is not ported yet is skipped and its entry is empty.  The C stubs of the
 # asm (SPOOLGETPAPERSIZE ...) are the C routines under a second entry.
 #
@@ -24,7 +25,7 @@ class	SpoolProcClass
 entry	SpoolLibraryEntry
 library	geos
 library	ui
-skip	1	# PrintControlClass
+export	PrintControlClass
 export	SpoolSummonsClass
 export	SpoolChangeClass
 skip	1	# SpoolApplicationClass
@@ -81,3 +82,5 @@ export	SpoolHurryJob as SPOOLHURRYJOB
 export	SpoolDelayJob as SPOOLDELAYJOB
 export	SpoolModifyPriority as SPOOLMODIFYPRIORITY
 export	SpoolVerifyPrinterPort as SPOOLVERIFYPRINTERPORT
+# (incminor PostZoomerMessages)
+export	SizeVerifyDialogClass

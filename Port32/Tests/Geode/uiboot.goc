@@ -495,6 +495,27 @@ typedef struct {
     word		UBS_ssVal[16];
     word		UBS_ssMax;
     word		UBS_ssMargins[5];
+    /* the PrintControl of the spool library (the "printctrl" variant,
+     * 500 to 512): UBS_pc: 1 made (in the primary), 2 its print dialog
+     * up, 4 the dialog down, 8 the SizeVerifyDialog up (its cancel
+     * trigger of faxing not usable, of printing usable), 16 it went,
+     * 32 the job's parameters gone after the cancel, 64 the progress
+     * dialog was up while the output drew, 128 the dialog gone with
+     * the PrintControl not usable; UBS_pcDB: MSG_PRINT_NOTIFY_PRINT_DB
+     * (visible, not visible); UBS_pcVerify, UBS_pcDocName,
+     * UBS_pcStart, UBS_pcJobs: the requests to verify, for the name, to
+     * print, the jobs created; UBS_pcProgress: what the progress
+     * reports returned (1 page, 2 percent, 4 text: TRUE); UBS_pcJob:
+     * the last job's numbers of pages and copies, its spool options,
+     * its port type (0xffff: not read); UBS_pcFile: its file (path,
+     * name); UBS_pcDone: the spooler's queues empty (step 503) */
+    word		UBS_pc;
+    word		UBS_pcDB[2];
+    word		UBS_pcVerify, UBS_pcDocName, UBS_pcStart, UBS_pcJobs;
+    word		UBS_pcProgress;
+    word		UBS_pcJob[4];
+    char		UBS_pcFile[48];
+    word		UBS_pcDone;
 } UBState;
 
 UBState ubState;
@@ -953,6 +974,12 @@ static optr ubPzcChg;	/* (UBPzcChg) */
 @class UBPcOutClass, MetaClass;
 @endc
 @classdecl UBPcOutClass;
+
+/* the application of the PrintControl ("printctrl"): its output and its
+ * document name output */
+@class UBPrintAppClass, MetaClass;
+@endc
+@classdecl UBPrintAppClass;
 
 /* the output of the color selector: the colors it is told */
 @class UBColorOutClass, MetaClass;
@@ -1741,6 +1768,8 @@ static word ubColorOuts;
 @object UBPzcOutClass UBPzcChg = {
 }
 @object UBPcOutClass UBPcOut = {
+}
+@object UBPrintAppClass UBPrintApp = {
 }
 @end UBPzcUI;
 @start UBTabUI, notDetachable;
@@ -2689,6 +2718,7 @@ static optr UBInkToolList(void)
 
 static void UBPzcStep(word step);	/* (the "pzc" variant) */
 static void UBSsStep(word step);	/* (the "summons" variant) */
+static void UBPcStep(word step);	/* (the "printctrl" variant) */
 
 @method UBProcessClass, MSG_UB_STEP
 {
@@ -8957,6 +8987,11 @@ static void UBSsStep(word step);	/* (the "summons" variant) */
     case 496: case 497: case 498: case 499:
 	UBSsStep(step);
 	break;
+    case 500: case 501: case 502: case 503: case 504: case 505:
+    case 506: case 507: case 508: case 509: case 510: case 511:
+    case 512:
+	UBPcStep(step);
+	break;
     case 461:
 	(void) @call UBPenDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	if (!UBRealized(@UBPenDlg))
@@ -9907,6 +9942,310 @@ static void UBSsStep(word step)
     case 499:
 	if (ubSs && !UBRealized(ubSs))
 	    ubState.UBS_ss |= 8;
+	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The PrintControl of the spool library ("printctrl")
+ * ------------------------------------------------------------------- */
+
+#define UB_SPOOL_PRINT_CONTROL_CLASS	0
+#define UB_SPOOL_INFO			24
+
+static optr ubPc;
+static word ubPcMode;			/* 1: the output cancels */
+static word ubPcJobID = 0xffff;
+static optr ubPcVerifyBox;
+
+/* UBSpoolInfo: the spooler's SpoolInfo */
+static SpoolOpStatus UBSpoolInfo(SpoolInfoType type, SpoolInfoParams *p)
+{
+    return ((SpoolOpStatus (*)(SpoolInfoType, SpoolInfoParams *))
+	    UBSpoolEntry(UB_SPOOL_INFO))(type, p);
+}
+
+/* UBPcTemp: the PrintControl's temporary data (zeros: none) */
+static void UBPcTemp(TempPrintCtrlInstance *t)
+{
+    TempPrintCtrlInstance *v;
+
+    memset(t, 0, sizeof(*t));
+    if (!ubPc)
+	return;
+    ObjLockObjBlock(OptrToHandle(ubPc));
+    v = ObjVarFindData(ubPc, TEMP_PRINT_CONTROL_INSTANCE);
+    if (v)
+	*t = *v;
+    MemUnlock(OptrToHandle(ubPc));
+}
+
+/* MSG_PRINT_NOTIFY_PRINT_DB: the print dialog comes or goes */
+@method UBPrintAppClass, MSG_PRINT_NOTIFY_PRINT_DB
+{
+    (void) oself; (void) pself; (void) printCtrlOD;
+    if (pcs == PCS_PRINT_BOX_VISIBLE)
+	ubState.UBS_pcDB[0]++;
+    else
+	ubState.UBS_pcDB[1]++;
+}
+
+/* MSG_PRINT_VERIFY_PRINT_REQUEST: (PCA_VERIFY_PRINT) yes, print */
+@method UBPrintAppClass, MSG_PRINT_VERIFY_PRINT_REQUEST
+{
+    (void) oself; (void) pself;
+    ubState.UBS_pcVerify++;
+    @call printCtrlOD::MSG_PRINT_CONTROL_VERIFY_COMPLETED(TRUE);
+}
+
+/* MSG_PRINT_GET_DOC_NAME: the document's name */
+@method UBPrintAppClass, MSG_PRINT_GET_DOC_NAME
+{
+    (void) oself; (void) pself;
+    ubState.UBS_pcDocName++;
+    @call printCtrlOD::MSG_PRINT_CONTROL_SET_DOC_NAME("UB Print");
+}
+
+/* MSG_PRINT_START_PRINTING: the progress reported, a page drawn, done
+ * (or, ubPcMode 1, given up) */
+@method UBPrintAppClass, MSG_PRINT_START_PRINTING
+{
+    TempPrintCtrlInstance t;
+
+    (void) oself; (void) pself;
+    ubState.UBS_pcStart++;
+    if (ubPcMode == 1) {
+	@call printCtrlOD::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+	return;
+    }
+    ubState.UBS_pcProgress = 0;
+    if (@call printCtrlOD::MSG_PRINT_CONTROL_REPORT_PROGRESS(PCPT_PAGE, 1))
+	ubState.UBS_pcProgress |= 1;
+    if (@call printCtrlOD::MSG_PRINT_CONTROL_REPORT_PROGRESS(PCPT_PERCENT,
+							    50))
+	ubState.UBS_pcProgress |= 2;
+    if (@call printCtrlOD::MSG_PRINT_CONTROL_REPORT_STRING(PCPT_TEXT,
+							  "Drawing"))
+	ubState.UBS_pcProgress |= 4;
+    UBPcTemp(&t);
+    if (t.TPCI_progressBox)
+	ubState.UBS_pc |= 64;
+    GrDrawText(gstate, 72, 72, "UIBOOT PRINT", 0);
+    GrNewPage(gstate, PEC_FORM_FEED);
+    @send printCtrlOD::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+}
+
+/* UBPcReadJob: the last job's parameters read back from the spooler
+ * (UBS_pcJob, UBS_pcFile), if it has the job in its queue */
+static void UBPcReadJob(void)
+{
+    SpoolInfoParams sip;
+    JobParameters *jp;
+    word i, n;
+    const char *s;
+
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = ubPcJobID;
+    if (UBSpoolInfo(SIT_JOB_PARAMETERS, &sip) != SPOOL_OPERATION_SUCCESSFUL)
+	return;
+    jp = MemLock(sip.SIP_jobParams.SIJP_retBlock);
+    ubState.UBS_pcJob[0] = jp->JP_numPages;
+    ubState.UBS_pcJob[1] = jp->JP_numCopies;
+    ubState.UBS_pcJob[2] = jp->JP_spoolOpts;
+    ubState.UBS_pcJob[3] = jp->JP_portInfo.PPI_type;
+    /* path, "/", name */
+    n = 0;
+    s = jp->JP_portInfo.PPI_params.PP_file.FPP_path;
+    for (i = 0; s[i] && n < sizeof(ubState.UBS_pcFile) - 16; i++)
+	ubState.UBS_pcFile[n++] = s[i] == '\\' ? '/' : s[i];
+    ubState.UBS_pcFile[n++] = '/';
+    s = jp->JP_portInfo.PPI_params.PP_file.FPP_fileName;
+    for (i = 0; s[i] && n < sizeof(ubState.UBS_pcFile) - 1; i++)
+	ubState.UBS_pcFile[n++] = s[i];
+    ubState.UBS_pcFile[n] = 0;
+    MemFree(sip.SIP_jobParams.SIJP_retBlock);
+}
+
+/* MSG_PRINT_NOTIFY_PRINT_JOB_CREATED: the job counted, its parameters
+ * read back (the spooler's process may not have queued it yet: then
+ * step 503 reads them) */
+@method UBPrintAppClass, MSG_PRINT_NOTIFY_PRINT_JOB_CREATED
+{
+    (void) oself; (void) pself; (void) printCtrlOD;
+    ubState.UBS_pcJobs++;
+    ubPcJobID = jobID;
+    ubState.UBS_pcDone = 0;
+    ubState.UBS_pcJob[0] = ubState.UBS_pcJob[1] = ubState.UBS_pcJob[2] =
+	ubState.UBS_pcJob[3] = 0xffff;
+    ubState.UBS_pcFile[0] = 0;
+    UBPcReadJob();
+}
+
+/* UBPcMake: the spooler loaded, a PrintControl made in the primary (its
+ * output and document name output UBPrintApp, one page, verified by
+ * the application, with a progress dialog), its print dialog up */
+static void UBPcMake(void)
+{
+    GeodeLoadError e;
+    ClassStruct *cls;
+    MemHandle b = OptrToHandle(@UBPrintApp);
+    ChunkHandle ch;
+    PageSizeReport psr;
+
+    if (!ubSpool) {
+	FilePushDir();
+	FileSetStandardPath(SP_SYSTEM);
+	ubSpool = GeodeUseLibrary("spool.geo", 0, 0, &e);
+	FilePopDir();
+	if (!ubSpool)
+	    return;
+	@call ConstructOptr(ubSpool, 0)::MSG_META_DUMMY();
+    }
+    cls = (ClassStruct *) UBSpoolEntry(UB_SPOOL_PRINT_CONTROL_CLASS);
+    ObjLockObjBlock(b);
+    ch = ObjInstantiate(b, cls);
+    ubPc = ConstructOptr(b, ch);
+    MemUnlock(b);
+    @call ubPc::MSG_PRINT_CONTROL_SET_OUTPUT(@UBPrintApp);
+    @call ubPc::MSG_PRINT_CONTROL_SET_DOC_NAME_OUTPUT(@UBPrintApp);
+    @call ubPc::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(1, 1);
+    @call ubPc::MSG_PRINT_CONTROL_SET_ATTRS(PCA_COPY_CONTROLS |
+	PCA_PAGE_CONTROLS | PCA_QUALITY_CONTROLS | PCA_USES_DIALOG_BOX |
+	PCA_GRAPHICS_MODE | PCA_TEXT_MODE | PCA_VERIFY_PRINT |
+	PCA_SHOW_PROGRESS | PCA_PROGRESS_PAGE | PCA_PROGRESS_PERCENT);
+    memset(&psr, 0, sizeof(psr));
+    psr.PSR_width = 400;
+    psr.PSR_height = 500;
+    @call ubPc::MSG_PRINT_CONTROL_SET_DOC_SIZE_INFO(&psr);
+    @call UBPrimary::MSG_GEN_ADD_CHILD(ubPc, CCO_LAST);
+    @call ubPc::MSG_GEN_SET_USABLE(VUM_NOW);
+    ubState.UBS_pc |= 1;
+    @call ubPc::MSG_PRINT_CONTROL_INITIATE_PRINT();
+}
+
+/* UBPcToFile: the print dialog's "Print To File", a file name typed,
+ * its "Print To File" */
+static void UBPcToFile(const char *name)
+{
+    optr o;
+
+    o = SS_TO_FILE_TRIGGER;
+    if (!o)
+	return;
+    @call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    o = UBSsObj(3, 1, 0xffff, 0xffff);
+    @call o::MSG_VIS_TEXT_REPLACE_ALL_PTR(name, 0);
+    o = UBSsObj(3, 2, 0, 0xffff);
+    @call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+}
+
+static void UBPcStep(word step)
+{
+    static const char *const names[] = {
+	"UBPRINT.PS", "UBSCALE.PS", "UBCANCEL.PS", "UBAPPCAN.PS"
+    };
+    static word nextName;
+    TempPrintCtrlInstance t;
+    SpoolInfoParams sip;
+    optr o, app = @UBApp;
+
+    switch (step) {
+    case 500:
+	UBPcMake();
+	break;
+    case 501:
+	/* (polled) the print dialog up */
+	UBPcTemp(&t);
+	ubSs = t.TPCI_currentSummons;
+	if (ubSs && UBRealized(ubSs))
+	    ubState.UBS_pc |= 2;
+	break;
+    case 502:
+	/* to a file (PS File's port is a file) */
+	if (nextName < 4)
+	    UBPcToFile(names[nextName++]);
+	break;
+    case 503:
+	/* (polled) the dialog down; the job printed */
+	UBPcTemp(&t);
+	if (t.TPCI_currentSummons && !UBRealized(t.TPCI_currentSummons))
+	    ubState.UBS_pc |= 4;
+	if (ubPcJobID == 0xffff)
+	    break;
+	/* (the job's parameters: once the spooler's process has put it
+	 * into its queue) */
+	if (ubState.UBS_pcJob[0] == 0xffff)
+	    UBPcReadJob();
+	memset(&sip, 0, sizeof(sip));
+	sip.SIP_queueParams.SIQP_activityQuery = TRUE;
+	if (ubState.UBS_pcJob[0] != 0xffff &&
+	    UBSpoolInfo(SIT_QUEUE_INFO, &sip) == SPOOL_QUEUE_EMPTY)
+	    ubState.UBS_pcDone = 1;
+	break;
+    case 504:
+	/* a document larger than the paper, the dialog up again */
+	@call ubPc::MSG_PRINT_CONTROL_SET_DOC_SIZE(3000, 3000);
+	ubState.UBS_pc &= ~(2 | 4 | 8 | 16);
+	ubPcVerifyBox = 0;
+	@call ubPc::MSG_PRINT_CONTROL_INITIATE_PRINT();
+	break;
+    case 506:
+	/* (polled) the SizeVerifyDialog up: its cancel trigger of
+	 * printing usable, the one of faxing not */
+	o = @call app::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	if (o && UBPzcChild(o, 4) && UBRealized(o)) {
+	    ubPcVerifyBox = o;
+	    o = UBPzcChild(ubPcVerifyBox, 3);
+	    if (@call o::MSG_GEN_GET_USABLE()) {
+		o = UBPzcChild(ubPcVerifyBox, 4);
+		if (!@call o::MSG_GEN_GET_USABLE())
+		    ubState.UBS_pc |= 8;
+	    }
+	}
+	break;
+    case 507:
+	/* scale it */
+	if (ubPcVerifyBox) {
+	    o = UBPzcChild(ubPcVerifyBox, 1);
+	    @call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	}
+	break;
+    case 508:
+	/* do not print it */
+	if (ubPcVerifyBox) {
+	    o = UBPzcChild(ubPcVerifyBox, 3);
+	    @call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	}
+	break;
+    case 509:
+	/* (polled) the dialog gone, the job's parameters too */
+	o = @call app::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	if (ubPcVerifyBox && o != ubPcVerifyBox)
+	    ubState.UBS_pc |= 16;
+	UBPcTemp(&t);
+	if ((ubState.UBS_pc & 16) && !t.TPCI_jobParHandle)
+	    ubState.UBS_pc |= 32;
+	break;
+    case 510:
+	/* a document that fits, the output gives up */
+	@call ubPc::MSG_PRINT_CONTROL_SET_DOC_SIZE(400, 500);
+	ubState.UBS_pc &= ~(2 | 4 | 32);
+	ubPcMode = 1;
+	@call ubPc::MSG_PRINT_CONTROL_INITIATE_PRINT();
+	break;
+    case 511:
+	/* (polled) the job given up */
+	UBPcTemp(&t);
+	if (ubState.UBS_pcStart == 4 && !t.TPCI_jobParHandle)
+	    ubState.UBS_pc |= 32;
+	break;
+    case 512:
+	/* the PrintControl not usable: its dialog gone */
+	o = ubSs;
+	@call ubPc::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	UBPcTemp(&t);
+	if (!t.TPCI_currentSummons && !(o && UBRealized(o)))
+	    ubState.UBS_pc |= 128;
 	break;
     }
 }

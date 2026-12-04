@@ -31,6 +31,8 @@
 /* as spool.goh and Internal/spoolInt.h have them */
 #define PQT_HIGH	0
 #define SO_COLLATE	0x40
+#define SO_SCALE	0x04		/* (the "printctrl" variant) */
+#define PPT_FILE	4
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,7 +45,8 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
 			   cooper_ttf[], bricks_bg[], kbd_geode[],
 			   thwr_geode[], pen_geode[],
-			   spool_geode[], pscript_geode[], epson9_geode[];
+			   spool_geode[], pscript_geode[], epson9_geode[],
+			   filestr_geode[], eps_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
@@ -53,7 +56,8 @@ extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   truetype_geode_size, cooper_ttf_size, bricks_bg_size,
 			   kbd_geode_size, thwr_geode_size, pen_geode_size,
 			   spool_geode_size, pscript_geode_size,
-			   epson9_geode_size;
+			   epson9_geode_size, filestr_geode_size,
+			   eps_geode_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -198,6 +202,13 @@ typedef struct {
     word		UBS_ssVal[16];
     word		UBS_ssMax;
     word		UBS_ssMargins[5];
+    word		UBS_pc;
+    word		UBS_pcDB[2];
+    word		UBS_pcVerify, UBS_pcDocName, UBS_pcStart, UBS_pcJobs;
+    word		UBS_pcProgress;
+    word		UBS_pcJob[4];
+    char		UBS_pcFile[48];
+    word		UBS_pcDone;
 } UBState;
 
 static int fails;
@@ -264,6 +275,98 @@ static void Put(const char *rel, const void *data, unsigned long size)
     ghal_fs_write(f, data, size, &done);
     CHECK(done == size);
     ghal_fs_close(f);
+}
+
+/* Get: a file of the test's GEOS tree (NULL: not there) */
+static char *Get(const char *rel, size_t *len)
+{
+    char path[300], *p, *buf;
+    FILE *f;
+    long n;
+
+    snprintf(path, sizeof(path), "%s%c%s", top, sep, rel);
+    for (p = path; *p; p++)
+	if (*p == '/')
+	    *p = sep;
+    f = fopen(path, "rb");
+    if (!f)
+	return NULL;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf = malloc((size_t) n + 1);
+    *len = fread(buf, 1, (size_t) n, f);
+    buf[*len] = 0;
+    fclose(f);
+    return buf;
+}
+
+/* Count: how often s is in buf */
+static int Count(const char *buf, size_t len, const char *s)
+{
+    size_t n = strlen(s), i;
+    int c = 0;
+
+    for (i = 0; i + n <= len; i++)
+	if (!memcmp(buf + i, s, n))
+	    c++;
+    return c;
+}
+
+/* SpoolFiles: the spool files (spoolNNN.dat) left in PRIVDATA/SPOOL */
+static int SpoolFiles(void)
+{
+    char path[300], name[260];
+    ghal_dir *dir;
+    ghal_fs_info info;
+    int n = 0;
+
+    snprintf(path, sizeof(path), "%s%cPRIVDATA%cSPOOL", top, sep, sep);
+    if (ghal_fs_opendir(path, &dir) != GHAL_OK)
+	return -1;
+    while (ghal_fs_readdir(dir, name, sizeof(name), &info) == GHAL_OK)
+	if ((name[0] == 's' || name[0] == 'S') &&
+	    (name[1] == 'p' || name[1] == 'P'))
+	    n++;
+    ghal_fs_closedir(dir);
+    return n;
+}
+
+/* Printed: the job printed to DOCUMENT/name (the spool file gone, the
+ * output's PostScript trailer there) */
+static int Printed(const char *name)
+{
+    char rel[80], *b;
+    size_t n = 0;
+    int ok;
+
+    snprintf(rel, sizeof(rel), "DOCUMENT/%s", name);
+    b = Get(rel, &n);
+    ok = b && n > 12 && !memcmp(b + n - 12, "%%Trailer\r\n\x04", 12) &&
+	 SpoolFiles() == 0;
+    free(b);
+    return ok;
+}
+
+/* PrintedFile: the PostScript a job of the "printctrl" variant printed
+ * to DOCUMENT/<its file> (one page, its title) */
+static void PrintedFile(const char *file)
+{
+    char rel[80];
+    char *ps;
+    size_t len = 0;
+
+    snprintf(rel, sizeof(rel), "DOCUMENT/%s", file[0] == '/' ? file + 1 :
+	     file);
+    ps = Get(rel, &len);
+    printf("%s: %lu bytes\n", rel, (unsigned long) len);
+    CHECK(ps != NULL);
+    if (!ps)
+	return;
+    CHECK(len > 1000 && !memcmp(ps, "%!PS-Adobe-3.0\r\n", 16));
+    CHECK(Count(ps, len, "%%Title: UB Print\r\n") == 1);
+    CHECK(Count(ps, len, "%%Page: ") == 1);
+    free(ps);
 }
 
 /* SysNotify: an application of execOnStartupBG that is not there
@@ -535,6 +638,15 @@ int main(int argc, char **argv)
      * width, printing to a file, the paper announced, the margins,
      * steps 490 to 499 */
     int ssVar = argc > 1 && !strcmp(argv[1], "summons");
+    /* "printctrl": the PrintControl of the spool library (PrintControl-
+     * Class, made by uiboot in its primary) with the printers of
+     * "summons": its print dialog up (the output told), printing to a
+     * file (verified by the application, its name asked for, the
+     * progress dialog, the job to the spooler: the PostScript in the
+     * file), a document larger than the paper (the SizeVerifyDialog:
+     * scaled, then not printed), the application giving up, the
+     * PrintControl not usable, steps 500 to 512 */
+    int pcVar = argc > 1 && !strcmp(argv[1], "printctrl");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -571,6 +683,11 @@ int main(int argc, char **argv)
     Put("SYSTEM/PRINTER", NULL, 0);
     Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
     Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
+    /* the file port's stream driver of the "printctrl" variant */
+    Put("SYSTEM/filestr.geo", filestr_geode, filestr_geode_size);
+    /* (the PostScript driver's header and prolog: the EPS translator) */
+    Put("SYSTEM/IMPEX", NULL, 0);
+    Put("SYSTEM/IMPEX/eps.geo", eps_geode, eps_geode_size);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
     Put("PRIVDATA/SPOOL", NULL, 0);	/* (the spooler's files) */
     Put("USERDATA", NULL, 0);
@@ -649,7 +766,7 @@ int main(int argc, char **argv)
 	else
 	    snprintf(pnIni, sizeof(pnIni), "%s%s", ini, pn);
 	Put("geos.ini", pnIni, strlen(pnIni));
-    } else if (ssVar) {
+    } else if (ssVar || pcVar) {
 	/* (no printers of the host; the timeout and print to file in the
 	 * options dialog: SUIO_PRINT_TO_FILE | SUIO_TIMEOUT_RETRY) */
 	static const char sp[] =
@@ -888,6 +1005,107 @@ int main(int argc, char **argv)
 	CHECK(st->UBS_pzcMax == 400);
 	CHECK(st->UBS_pzcChanges >= 6);
 	step(480);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (pcVar) {
+	word *j = st->UBS_pcJob;
+
+#define PC_SHOW(what) \
+	printf("%s: 0x%x, print box %u/%u, verify %u, name %u, start %u, " \
+	       "jobs %u, progress 0x%x, job %u pages %u copies options " \
+	       "0x%x port %u, file %s, done %u, spool files %d\n", what, \
+	       st->UBS_pc, st->UBS_pcDB[0], st->UBS_pcDB[1], \
+	       st->UBS_pcVerify, st->UBS_pcDocName, st->UBS_pcStart, \
+	       st->UBS_pcJobs, st->UBS_pcProgress, j[0], j[1], j[2], j[3], \
+	       st->UBS_pcFile, st->UBS_pcDone, SpoolFiles())
+#define PC_POLL(s, cond) \
+	for (i = 0; i < 200 && !(cond); i++) { \
+	    TimerSleep(5); \
+	    step(s); \
+	}
+	/* the PrintControl in the primary, its print dialog up */
+	step(500);
+	PC_POLL(501, st->UBS_pc & 2);
+	Shot(501);
+	PC_SHOW("up");
+	CHECK((st->UBS_pc & 3) == 3 && st->UBS_pcDB[0] >= 1);
+	/* to a file: verified, named, drawn (the progress dialog), the
+	 * job to the spooler, printed */
+	step(502);
+	PC_POLL(503, (st->UBS_pc & 4) && st->UBS_pcJobs == 1 &&
+		Printed("UBPRINT.PS"));
+	PC_SHOW("printed");
+	CHECK((st->UBS_pc & 4) && st->UBS_pcDB[1] >= 1);
+	CHECK(st->UBS_pcVerify == 1 && st->UBS_pcDocName == 1 &&
+	      st->UBS_pcStart == 1 && st->UBS_pcJobs == 1);
+	CHECK(st->UBS_pcProgress == 7 && (st->UBS_pc & 64));
+	/* (the job's parameters, if the spooler gave them: SpoolInfo
+	 * does not find the PrintControl's jobs yet, Port32/ABI.md
+	 * section 13az) */
+	CHECK(j[0] == 0xffff || (j[0] == 1 && j[1] == 1 &&
+				 j[3] == PPT_FILE && !(j[2] & SO_SCALE)));
+	PrintedFile("UBPRINT.PS");
+	/* larger than the paper: the SizeVerifyDialog; scaled */
+	step(504);
+	PC_POLL(501, st->UBS_pc & 2);
+	step(502);
+	PC_POLL(506, st->UBS_pc & 8);
+	Shot(506);
+	PC_SHOW("too large");
+	CHECK(st->UBS_pc & 8);
+	CHECK(st->UBS_pcStart == 2 && st->UBS_pcJobs == 1);
+	step(507);
+	PC_POLL(503, st->UBS_pcJobs == 2 && Printed("UBSCALE.PS"));
+	PC_SHOW("scaled");
+	CHECK(st->UBS_pcJobs == 2);
+	CHECK(j[0] == 0xffff || ((j[2] & SO_SCALE) && j[3] == PPT_FILE));
+	PrintedFile("UBSCALE.PS");
+	/* scaled: the same page smaller */
+	{
+	    size_t n1 = 0, n2 = 0;
+	    char *b1 = Get("DOCUMENT/UBPRINT.PS", &n1);
+	    char *b2 = Get("DOCUMENT/UBSCALE.PS", &n2);
+
+	    /* (the page's transformation: 1:1, scaled down to the paper) */
+	    CHECK(b1 && b2 && Count(b1, n1, "[1 0 0 1 106 146] SPT") == 1 &&
+		  Count(b2, n2, "[0.192 0 0 0.192 18 108] SPT") == 1 &&
+		  Count(b2, n2, "%%BoundingBox: 0 0 3000 3000") == 1);
+	    free(b1);
+	    free(b2);
+	}
+	/* again, not printed: the spool file deleted, no job */
+	step(504);
+	PC_POLL(501, st->UBS_pc & 2);
+	step(502);
+	PC_POLL(506, st->UBS_pc & 8);
+	step(508);
+	PC_POLL(509, st->UBS_pc & 32);
+	TimerSleep(10);
+	PC_SHOW("not printed");
+	CHECK((st->UBS_pc & 48) == 48 && st->UBS_pcStart == 3 &&
+	      st->UBS_pcJobs == 2);
+	CHECK(SpoolFiles() == 0);
+	{
+	    size_t n;
+	    char *b = Get("DOCUMENT/UBCANCEL.PS", &n);
+
+	    CHECK(b == NULL);
+	    free(b);
+	}
+	/* the application gives up while drawing */
+	step(510);
+	PC_POLL(501, st->UBS_pc & 2);
+	step(502);
+	PC_POLL(511, st->UBS_pc & 32);
+	TimerSleep(10);
+	PC_SHOW("given up");
+	CHECK((st->UBS_pc & 32) && st->UBS_pcStart == 4 &&
+	      st->UBS_pcJobs == 2 && SpoolFiles() == 0);
+	/* the PrintControl not usable: the dialog gone */
+	step(512);
+	PC_SHOW("not usable");
+	CHECK(st->UBS_pc & 128);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }
