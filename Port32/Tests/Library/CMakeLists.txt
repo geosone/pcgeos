@@ -80,7 +80,7 @@ geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
                         color spell
                         sound stream tsnddrv truetype cooper bricks kbd thwr pen
-                        spool pscript epson9 filestr eps
+                        spool pscript epson9 filestr eps compress
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)

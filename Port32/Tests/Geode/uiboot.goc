@@ -55,6 +55,7 @@
 #include <resource.h>
 #include "spool32_res.h"
 #include <library.h>
+#include <compress.h>
 @include <Internal/SpecUI/olItemGroupClass.goh>
 @include <Internal/SpecUI/olItemClass.goh>
 @include <Internal/SpecUI/olScrollListClass.goh>
@@ -563,6 +564,19 @@ typedef struct {
     char		UBS_helpCtx[22];
     char		UBS_helpTitle[32];
     char		UBS_helpText[48];
+    /* (the "help" variant, 570 to 589) UBS_help2: 1 a compressed help
+     * file made (the pages compressed as GeoWrite does, each smaller),
+     * 2 normal help up on its TOC (the compression library loaded),
+     * 4 a link followed, 8 closed (the library freed); the system's
+     * help objects (UIApp's): 16 on the UI's help GCN list and usable,
+     * 32 MSG_META_BRING_UP_HELP of a dialog with a help context (no
+     * help controller of the application) up in SysHelpObject on the
+     * context, 64 it dismissed when the application lost the full
+     * screen, 128 system modal help up in SysModalHelpObject, 256 it
+     * closed; UBS_help2Val: the pages' bytes uncompressed and
+     * compressed */
+    word		UBS_help2;
+    word		UBS_help2Val[2];
 } UBState;
 
 UBState ubState;
@@ -9050,7 +9064,9 @@ static void UBHelpStep(word step);	/* (the "help" variant) */
     case 550: case 551: case 552: case 553: case 554: case 555:
     case 556: case 557: case 558: case 559: case 560: case 561:
     case 562: case 563: case 564: case 565: case 566: case 567:
-    case 568: case 569:
+    case 568: case 569: case 570: case 571: case 572: case 573:
+    case 574: case 575: case 576: case 577: case 578: case 579:
+    case 580: case 581: case 582: case 583: case 584:
 	UBHelpStep(step);
 	break;
     case 461:
@@ -10796,6 +10812,8 @@ typedef struct {
 } GOCR_PACKED UBHelpFileMap;
 
 #define UB_HELP_FILE	"UB Help"
+#define UB_HELP_ZFILE	"UB Help Z"	/* (compressed, 570 to 579) */
+#define UB_HCT_PKZIP	2	/* HelpCompressType (helpConstant.goh) */
 #define UB_HELP_PAD	8	/* HelpFileNameData's HFND_help */
 
 /* the help controller's text (exported by the UI, declared in
@@ -10805,7 +10823,13 @@ typedef struct {
 
 static optr ubHelp;		/* the normal help controller */
 static optr ubHelpFA;		/* the first aid one */
+static optr ubSysHelp;		/* UIApp's SysHelpObject (576) */
+static optr ubSysModalHelp;	/* and SysModalHelpObject */
+static optr ubHelpDialog;	/* a dialog with a help context (577) */
+static optr ubHelpDialogTrig;	/* its trigger */
 static Boolean ubHelpJumped;	/* (567) Jump Back pressed */
+static const char *ubHelpFile = UB_HELP_FILE;	/* the file read */
+static GeodeHandle ubHelpZLib;	/* the compression library (570) */
 
 /* the source of the help file: three pages (each a context, its first
  * paragraph the title) with a link each */
@@ -10890,14 +10914,57 @@ static void UBHelpStorePage(VMFileHandle f, word names, const char *name,
 }
 
 /*
+ * UBHelpCompressItem: a page's DB item compressed as GeoWrite does
+ * (CompressDBItem of documentHelp.asm): a new item, its size
+ * uncompressed (a word) and the data compressed as text by the
+ * compression library's CompressDecompress (entry 0), cut to its
+ * size; the old item freed; the new item (0 if it failed)
+ */
+static DBGroupAndItem UBHelpCompressItem(VMFileHandle f, DBGroupAndItem old)
+{
+    typedef word CDRoutine(CompLibFlags flags, FileHandle sourceFileHandle,
+			   void *sourceBuffer, word sourceBufferSize,
+			   FileHandle destFileHandle, void *destBuffer);
+    CDRoutine *cd = (CDRoutine *) ProcGetLibraryEntry(ubHelpZLib, 0);
+    byte *src = DBLockUngrouped(f, old), *dst;
+    word size = (word) LMemGetChunkSizePtr(src), n;
+    DBGroupAndItem item;
+
+    DBUnlock(src);
+    /* (no compaction in place: a new item, then both locked; room for
+     * twice the size: GeoWrite's 1.5 times is not enough for a few
+     * bytes of text, whose codes can take more bits than a byte) */
+    item = DBAllocUngrouped(f, (word) (size * 2 + 16));
+    src = DBLockUngrouped(f, old);
+    dst = DBLockUngrouped(f, item);
+    dst[0] = (byte) size;
+    dst[1] = (byte) (size >> 8);
+    n = cd(CLF_SOURCE_IS_BUFFER | CLF_DEST_IS_BUFFER | CLF_MOSTLY_ASCII, 0,
+	   src, size, 0, dst + 2);
+    DBDirty(dst);
+    DBUnlock(dst);
+    DBUnlock(src);
+    DBFreeUngrouped(f, old);
+    if (!n) {
+	DBFreeUngrouped(f, item);
+	return 0;
+    }
+    ubState.UBS_help2Val[0] += size;
+    ubState.UBS_help2Val[1] += n;
+    DBReAllocUngrouped(f, item, (word) (n + 2));
+    return item;
+}
+
+/*
  * UBHelpMakeFile: a help file as GeoWrite's "Generate Help File" makes
  * it (documentHelp.asm): its element arrays copied from the source
  * text's (here: those of a transfer item of all of it), each page
  * pasted into a text object on them and saved to a DB item (its runs
- * only) that the page's name has; the names given room for
+ * only) that the page's name has (compressed if `compress': the
+ * compression library ubHelpZLib); the names given room for
  * HelpFileNameData; token "hlpf"; TRUE if done
  */
-static Boolean UBHelpMakeFile(void)
+static Boolean UBHelpMakeFile(const char *name, Boolean compress)
 {
     static const GeodeToken token = {
 	{'h', 'l', 'p', 'f'}, MANUFACTURER_ID_GEOWORKS
@@ -10916,7 +10983,7 @@ static Boolean UBHelpMakeFile(void)
 
     FilePushDir();
     (void) FileSetStandardPath(SP_HELP_FILES);
-    f = VMOpen(UB_HELP_FILE, VMAF_FORCE_READ_WRITE, VMO_CREATE_TRUNCATE, 0);
+    f = VMOpen((char *) name, VMAF_FORCE_READ_WRITE, VMO_CREATE_TRUNCATE, 0);
     FilePopDir();
     if (!f)
 	return FALSE;
@@ -10955,6 +11022,8 @@ static Boolean UBHelpMakeFile(void)
     m = &map;
     memset(m, 0, sizeof(*m));
     m->UBHFMB_protocolMajor = 2;	/* HELP_FILE_PROTO_MAJOR */
+    if (compress)
+	m->UBHFMB_compressType = UB_HCT_PKZIP;
     m->UBHFMB_charAttrs = VMCopyVMBlock(f,
 	VMCHAIN_GET_VM_BLOCK(t->TTBH_charAttrElements), f);
     m->UBHFMB_paraAttrs = VMCopyVMBlock(f,
@@ -10988,6 +11057,8 @@ static Boolean UBHelpMakeFile(void)
 	    (VTST_RUNS_ONLY << VTSDBF_PARA_ATTR_OFFSET) |
 	    (VTST_RUNS_ONLY << VTSDBF_TYPE_OFFSET) |
 	    (VTST_RUNS_ONLY << VTSDBF_GRAPHIC_OFFSET));
+	if (compress)
+	    item = UBHelpCompressItem(f, item);
 	UBHelpStorePage(f, m->UBHFMB_names, ubHelpPage[i].name, item);
     }
     UBHelpAddSpace(f, m->UBHFMB_names);
@@ -11081,10 +11152,11 @@ static Boolean UBHelpRead(optr hc, word page)
     n = LocalStringLength(ubState.UBS_helpTitle);
     ok = ubState.UBS_helpVal[1] &&
 	!LocalCmpStrings(ubState.UBS_helpCtx, ubHelpPage[page].name, 0) &&
-	!LocalCmpStrings(p.GCCP_fileName, UB_HELP_FILE, 0) &&
+	!LocalCmpStrings(p.GCCP_fileName, ubHelpFile, 0) &&
 	UBHelpIsPage(buf, page);
-    /* (titles only for the history list: none in first aid) */
-    if (hc == ubHelpFA)
+    /* (titles only for the history list: none in first aid, none in
+     * system modal help) */
+    if (hc == ubHelpFA || hc == ubSysModalHelp)
 	return ok && !n;
     ok = ok && n > 0 &&
 	!memcmp(ubState.UBS_helpTitle, ubHelpPages + ubHelpPage[page].start,
@@ -11151,12 +11223,71 @@ static Boolean UBHelpClosed(optr hc)
     return r && !UBRealized(hc);
 }
 
+/* UBHelpCompressLib: the compression library a controller has loaded */
+static GeodeHandle UBHelpCompressLib(optr hc)
+{
+    GeodeHandle r;
+
+    ObjLockObjBlock(OptrToHandle(hc));
+    r = ((HelpControlInstance *) ObjDerefGen(hc))->HCI_compressLib;
+    MemUnlock(OptrToHandle(hc));
+    return r;
+}
+
+/* UBHelpType: a controller's help type */
+static HelpType UBHelpType(optr hc)
+{
+    HelpType r;
+
+    ObjLockObjBlock(OptrToHandle(hc));
+    r = ((HelpControlInstance *) ObjDerefGen(hc))->HCI_helpType;
+    MemUnlock(OptrToHandle(hc));
+    return r;
+}
+
+/*
+ * UBHelpMakeDialog: a dialog in the primary with a help context ("TOC"
+ * of UB Help: ATTR_GEN_HELP_CONTEXT, ATTR_GEN_HELP_FILE) and no help
+ * type, with a trigger without either; up
+ */
+static void UBHelpMakeDialog(void)
+{
+    static const char ctx[] = "TOC", file[] = UB_HELP_FILE;
+    MemHandle b = OptrToHandle(@UBPrintApp);
+
+    ObjLockObjBlock(b);
+    ubHelpDialog = ConstructOptr(b, ObjInstantiate(b,
+	(ClassStruct *) &GenInteractionClass));
+    ubHelpDialogTrig = ConstructOptr(b, ObjInstantiate(b,
+	(ClassStruct *) &GenTriggerClass));
+    memcpy(ObjVarAddData(ubHelpDialog, ATTR_GEN_HELP_CONTEXT, sizeof(ctx)),
+	   ctx, sizeof(ctx));
+    memcpy(ObjVarAddData(ubHelpDialog, ATTR_GEN_HELP_FILE, sizeof(file)),
+	   file, sizeof(file));
+    MemUnlock(b);
+    @call ubHelpDialog::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_DIALOG);
+    (void) @call ubHelpDialog::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+	"UB Help Dialog", VUM_MANUAL);
+    (void) @call ubHelpDialogTrig::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+	"Trigger", VUM_MANUAL);
+    @call ubHelpDialog::MSG_GEN_ADD_CHILD(ubHelpDialogTrig, CCO_LAST);
+    @call ubHelpDialogTrig::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call UBPrimary::MSG_GEN_ADD_CHILD(ubHelpDialog, CCO_LAST);
+    @call ubHelpDialog::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call ubHelpDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
 static void UBHelpStep(word step)
 {
+    GeodeLoadError e;
+    optr uiApp;
+    Boolean usable, usable2;
+
     switch (step) {
     case 550:
 	/* the file; both controllers (their hints); help for "TOC" */
-	if (UBHelpMakeFile() && ubState.UBS_helpVal[0] == 3)
+	if (UBHelpMakeFile(UB_HELP_FILE, FALSE) &&
+	    ubState.UBS_helpVal[0] == 3)
 	    ubState.UBS_help |= 1;
 	ubHelp = UBHelpMake(HT_NORMAL_HELP);
 	ubHelpFA = UBHelpMake(HT_FIRST_AID);
@@ -11252,6 +11383,109 @@ static void UBHelpStep(word step)
     case 569:
 	if (UBHelpClosed(ubHelpFA))
 	    ubState.UBS_help |= 2048;
+	break;
+    case 570:
+	/* a compressed file (the library of SP_SYSTEM for the making);
+	 * normal help for its TOC */
+	FilePushDir();
+	(void) FileSetStandardPath(SP_SYSTEM);
+	ubHelpZLib = GeodeUseLibrary("compress.geo", 0, 0, &e);
+	FilePopDir();
+	ubState.UBS_help2Val[0] = ubState.UBS_help2Val[1] = 0;
+	if (ubHelpZLib && UBHelpMakeFile(UB_HELP_ZFILE, TRUE) &&
+	    ubState.UBS_help2Val[1] &&
+	    ubState.UBS_help2Val[1] < ubState.UBS_help2Val[0])
+	    ubState.UBS_help2 |= 1;
+	if (ubHelpZLib)
+	    GeodeFreeLibrary(ubHelpZLib);
+	ubHelpFile = UB_HELP_ZFILE;
+	HelpSendHelpNotification(HT_NORMAL_HELP, "TOC", UB_HELP_ZFILE);
+	break;
+    case 571:
+	/* (polled) up on the TOC, the library loaded */
+	if (UBHelpRead(ubHelp, 0) && UBHelpCompressLib(ubHelp))
+	    ubState.UBS_help2 |= 2;
+	break;
+    case 572:
+	UBHelpFollow(ubHelp);
+	break;
+    case 573:
+	/* (polled) the chapter */
+	if (UBHelpRead(ubHelp, 1))
+	    ubState.UBS_help2 |= 4;
+	break;
+    case 574:
+	(void) @call ubHelp::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    case 575:
+	/* (polled) closed, the library freed */
+	if (UBHelpClosed(ubHelp) && !UBHelpCompressLib(ubHelp))
+	    ubState.UBS_help2 |= 8;
+	break;
+    case 576:
+	/* the system's help objects: UIApp's children, of their types,
+	 * usable (the field made them so) */
+	ubHelpFile = UB_HELP_FILE;
+	uiApp = GeodeGetAppObject((GeodeHandle) SysGetInfo(SGIT_UI_PROCESS));
+	ubSysHelp = @call uiApp::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	ubSysModalHelp = @call uiApp::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+	if (!ubSysHelp || !ubSysModalHelp)
+	    break;
+	usable = @call ubSysHelp::MSG_GEN_GET_USABLE();
+	usable2 = @call ubSysModalHelp::MSG_GEN_GET_USABLE();
+	if (usable && usable2 &&
+	    ObjIsObjectInClass(ubSysHelp, (ClassStruct *) &HelpControlClass) &&
+	    ObjIsObjectInClass(ubSysModalHelp,
+			       (ClassStruct *) &HelpControlClass) &&
+	    UBHelpType(ubSysHelp) == HT_SYSTEM_HELP &&
+	    UBHelpType(ubSysModalHelp) == HT_SYSTEM_MODAL_HELP)
+	    ubState.UBS_help2 |= 16;
+	break;
+    case 577:
+	/* a dialog with a help context; MSG_META_BRING_UP_HELP to its
+	 * trigger: up to the dialog (VisClass, GenClass), help of the
+	 * application's type (none: system help) for the dialog's
+	 * context; no help controller of the application takes it */
+	UBHelpMakeDialog();
+	@call ubHelpDialogTrig::MSG_META_BRING_UP_HELP();
+	break;
+    case 578:
+	/* (polled) system help up on the TOC; the application's normal
+	 * help controller not */
+	if (UBHelpRead(ubSysHelp, 0) && !UBRealized(ubHelp))
+	    ubState.UBS_help2 |= 32;
+	break;
+    case 579:
+	/* the application loses the full screen (as when another one
+	 * comes to the top): system help dismissed; given back */
+	uiApp = GeodeGetAppObject(0);
+	@call uiApp::MSG_META_LOST_FULL_SCREEN_EXCL();
+	@call uiApp::MSG_META_GAINED_FULL_SCREEN_EXCL();
+	break;
+    case 580:
+	/* (polled) system help down */
+	if (!UBRealized(ubSysHelp))
+	    ubState.UBS_help2 |= 64;
+	break;
+    case 581:
+	/* system modal help (no history: no titles) */
+	(void) @call ubHelpDialog::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+	HelpSendHelpNotification(HT_SYSTEM_MODAL_HELP, "TOC", UB_HELP_FILE);
+	break;
+    case 582:
+	/* (polled) up on the TOC */
+	if (UBHelpRead(ubSysModalHelp, 0))
+	    ubState.UBS_help2 |= 128;
+	break;
+    case 583:
+	(void) @call ubSysModalHelp::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+	break;
+    case 584:
+	/* (polled) closed */
+	if (UBHelpClosed(ubSysModalHelp))
+	    ubState.UBS_help2 |= 256;
 	break;
     }
 }

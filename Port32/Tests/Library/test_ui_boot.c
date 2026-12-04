@@ -46,7 +46,7 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   cooper_ttf[], bricks_bg[], kbd_geode[],
 			   thwr_geode[], pen_geode[],
 			   spool_geode[], pscript_geode[], epson9_geode[],
-			   filestr_geode[], eps_geode[];
+			   filestr_geode[], eps_geode[], compress_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
@@ -57,7 +57,7 @@ extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   kbd_geode_size, thwr_geode_size, pen_geode_size,
 			   spool_geode_size, pscript_geode_size,
 			   epson9_geode_size, filestr_geode_size,
-			   eps_geode_size;
+			   eps_geode_size, compress_geode_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -244,6 +244,19 @@ typedef struct {
     char		UBS_helpCtx[22];
     char		UBS_helpTitle[32];
     char		UBS_helpText[48];
+    /* (the "help" variant, 570 to 589) UBS_help2: 1 a compressed help
+     * file made (the pages compressed as GeoWrite does, each smaller),
+     * 2 normal help up on its TOC (the compression library loaded),
+     * 4 a link followed, 8 closed (the library freed); the system's
+     * help objects (UIApp's): 16 on the UI's help GCN list and usable,
+     * 32 MSG_META_BRING_UP_HELP of a dialog with a help context (no
+     * help controller of the application) up in SysHelpObject on the
+     * context, 64 it dismissed when the application lost the full
+     * screen, 128 system modal help up in SysModalHelpObject, 256 it
+     * closed; UBS_help2Val: the pages' bytes uncompressed and
+     * compressed */
+    word		UBS_help2;
+    word		UBS_help2Val[2];
 } UBState;
 
 static int fails;
@@ -744,6 +757,9 @@ int main(int argc, char **argv)
     /* (the PostScript driver's header and prolog: the EPS translator) */
     Put("SYSTEM/IMPEX", NULL, 0);
     Put("SYSTEM/IMPEX/eps.geo", eps_geode, eps_geode_size);
+    /* the compression library of the "help" variant's compressed file
+     * (found as compress.geo: Library/User/Help/helpLink.goc) */
+    Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
     Put("PRIVDATA/SPOOL", NULL, 0);	/* (the spooler's files) */
     Put("USERDATA", NULL, 0);
@@ -1238,6 +1254,58 @@ int main(int argc, char **argv)
 	HELP_POLL(569, 2048);
 	HELP_SHOW("closed");
 	CHECK(st->UBS_help & 2048);
+#define HELP2_SHOW(what) \
+	printf("%s: 0x%x, bytes %u compressed %u, up %u, context \"%s\", " \
+	       "title \"%s\", text \"%s\"\n", what, st->UBS_help2, \
+	       st->UBS_help2Val[0], st->UBS_help2Val[1], st->UBS_helpVal[1], \
+	       st->UBS_helpCtx, st->UBS_helpTitle, st->UBS_helpText)
+#define HELP2_POLL(n, bit) \
+	for (i = 0; i < 100 && !(st->UBS_help2 & (bit)); i++) { \
+	    TimerSleep(5); \
+	    step(n); \
+	}
+	/* a compressed help file: its TOC, a link, closed */
+	step(570);
+	HELP2_SHOW("compressed");
+	CHECK(st->UBS_help2 & 1);
+	HELP2_POLL(571, 2);
+	HELP2_SHOW("compressed up");
+	CHECK(st->UBS_help2 & 2);
+	step(572);
+	HELP2_POLL(573, 4);
+	HELP2_SHOW("compressed link");
+	CHECK(st->UBS_help2 & 4);
+	step(574);
+	HELP2_POLL(575, 8);
+	HELP2_SHOW("compressed closed");
+	CHECK(st->UBS_help2 & 8);
+	/* the system's help objects */
+	step(576);
+	HELP2_SHOW("system help objects");
+	CHECK(st->UBS_help2 & 16);
+	/* MSG_META_BRING_UP_HELP of a dialog: system help */
+	step(577);
+	HELP2_POLL(578, 32);
+	TimerSleep(30);
+	Shot(578);
+	HELP2_SHOW("system help");
+	CHECK(st->UBS_help2 & 32);
+	/* the full screen lost: system help dismissed */
+	step(579);
+	HELP2_POLL(580, 64);
+	HELP2_SHOW("full screen lost");
+	CHECK(st->UBS_help2 & 64);
+	/* system modal help */
+	step(581);
+	HELP2_POLL(582, 128);
+	TimerSleep(30);
+	Shot(582);
+	HELP2_SHOW("system modal help");
+	CHECK(st->UBS_help2 & 128);
+	step(583);
+	HELP2_POLL(584, 256);
+	HELP2_SHOW("system modal closed");
+	CHECK(st->UBS_help2 & 256);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }
