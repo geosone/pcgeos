@@ -3,9 +3,11 @@
 # spool32.gp -- the print spool library, Port32 (C) build.
 #
 # The C port of spool.gp so far: a library with a process (SpoolProcClass)
-# that prints the jobs of its queues on threads of their own, and the
-# PageSizeControl (UI/uiPageSizeCtrl.goc); not yet the rest of the UI (the
-# PrintControl, the control panel, the error boxes: see spoolLocal.h).  The entry numbers are those of spool.gp; what
+# that prints the jobs of its queues on threads of their own, the
+# PageSizeControl (UI/uiPageSizeCtrl.goc) and the print dialog
+# (SpoolSummonsClass, SpoolChangeClass: UI/uiSpoolSummons*.goc); not yet
+# the rest of the UI (the PrintControl, the control panel, the error
+# boxes of the spooler: see spoolLocal.h).  The entry numbers are those of spool.gp; what
 # is not ported yet is skipped and its entry is empty.  The C stubs of the
 # asm (SPOOLGETPAPERSIZE ...) are the C routines under a second entry.
 #
@@ -22,8 +24,10 @@ class	SpoolProcClass
 entry	SpoolLibraryEntry
 library	geos
 library	ui
-skip	4	# PrintControlClass, SpoolSummonsClass, SpoolChangeClass,
-		# SpoolApplicationClass
+skip	1	# PrintControlClass
+export	SpoolSummonsClass
+export	SpoolChangeClass
+skip	1	# SpoolApplicationClass
 export	PageSizeControlClass
 export	SpoolGetNumPaperSizes
 export	SpoolGetPaperString

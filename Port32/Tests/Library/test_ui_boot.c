@@ -27,6 +27,10 @@
 #include <sound.h>
 #include <Internal/soundDrv.h>
 #include "tsnddrv.h"
+#include <print.h>		/* (PrinterMode: the "summons" variant) */
+/* as spool.goh and Internal/spoolInt.h have them */
+#define PQT_HIGH	0
+#define SO_COLLATE	0x40
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +43,7 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   stream_geode[], tsnddrv_geode[], truetype_geode[],
 			   cooper_ttf[], bricks_bg[], kbd_geode[],
 			   thwr_geode[], pen_geode[],
-			   spool_geode[];
+			   spool_geode[], pscript_geode[], epson9_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
@@ -48,7 +52,8 @@ extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   stream_geode_size, tsnddrv_geode_size,
 			   truetype_geode_size, cooper_ttf_size, bricks_bg_size,
 			   kbd_geode_size, thwr_geode_size, pen_geode_size,
-			   spool_geode_size;
+			   spool_geode_size, pscript_geode_size,
+			   epson9_geode_size;
 
 /* as uiboot.goc */
 typedef struct {
@@ -189,6 +194,10 @@ typedef struct {
     word		UBS_pzcRep[4];
     word		UBS_pzcChanges;
     word		UBS_pzcMax;
+    word		UBS_ss;
+    word		UBS_ssVal[16];
+    word		UBS_ssMax;
+    word		UBS_ssMargins[5];
 } UBState;
 
 static int fails;
@@ -518,6 +527,14 @@ int main(int argc, char **argv)
      * the list, landscape, a custom width, an envelope, a margin,
      * apply, a new document size, the largest page, steps 470 to 480 */
     int pzcVar = argc > 1 && !strcmp(argv[1], "pzc");
+    /* "summons": the print dialog of the spool library (SpoolSummons-
+     * Class, in a copy of its PrintUI made by uiboot) with two printers
+     * (PostScript to a file, an Epson): the printer list, the qualities
+     * of each, the page range, copies and collating, the print mode,
+     * the options dialog (SpoolChangeClass) with the paper's largest
+     * width, printing to a file, the paper announced, the margins,
+     * steps 490 to 499 */
+    int ssVar = argc > 1 && !strcmp(argv[1], "summons");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -550,6 +567,10 @@ int main(int argc, char **argv)
     Put("SYSTEM/thwr.geo", thwr_geode, thwr_geode_size);
     /* the spooler of the "pzc" variant */
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
+    /* the printer drivers of the "summons" variant */
+    Put("SYSTEM/PRINTER", NULL, 0);
+    Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
+    Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
     Put("PRIVDATA/SPOOL", NULL, 0);	/* (the spooler's files) */
     Put("USERDATA", NULL, 0);
@@ -628,6 +649,21 @@ int main(int argc, char **argv)
 	else
 	    snprintf(pnIni, sizeof(pnIni), "%s%s", ini, pn);
 	Put("geos.ini", pnIni, strlen(pnIni));
+    } else if (ssVar) {
+	/* (no printers of the host; the timeout and print to file in the
+	 * options dialog: SUIO_PRINT_TO_FILE | SUIO_TIMEOUT_RETRY) */
+	static const char sp[] =
+	    "[spool]\r\nhostPrinters = false\r\nuiOptions = 24576\r\n"
+	    "[printer]\r\nprinters = {\r\nPS File\r\nEpson\r\n}\r\n"
+	    "count = 2\r\nnumPrinters = 2\r\ndefaultPrinter = 0\r\n"
+	    "[PS File]\r\ndriver = pscript.geo\r\n"
+	    "device = PostScript Compatible\r\nport = FILE\r\n"
+	    "[Epson]\r\ndriver = epson9.geo\r\n"
+	    "device = Epson FX-85 (Epson Mode)\r\nport = LPT1\r\n";
+	static char spIni[sizeof(ini) + sizeof(sp)];
+
+	snprintf(spIni, sizeof(spIni), "%s%s", ini, sp);
+	Put("geos.ini", spIni, strlen(spIni));
     } else if (pzcVar) {
 	/* (no printers of the host) */
 	static const char sp[] = "[spool]\r\nhostPrinters = false\r\n";
@@ -852,6 +888,81 @@ int main(int argc, char **argv)
 	CHECK(st->UBS_pzcMax == 400);
 	CHECK(st->UBS_pzcChanges >= 6);
 	step(480);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (ssVar) {
+	word *v = st->UBS_ssVal, *m = st->UBS_ssMargins;
+
+#define SS_SHOW(what) \
+	printf("%s: printer %u, list %d, mode %u, quality %d (enabled %u), " \
+	       "pages %u-%u, copies %u, to file %u, collate %u, options " \
+	       "0x%x, triggers %u/%u, file entry %d, paper %u\n", what, v[0], \
+	       (int) (short) v[1], v[2], (int) (short) v[3], v[4], v[5], \
+	       v[6], v[7], v[8], v[9], v[10], v[11], v[12], \
+	       (int) (short) v[13], v[14])
+	/* up, the default printer chosen (PostScript: high quality only) */
+	step(490);
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(5);
+	    step(491);
+	    if ((st->UBS_ss & 2) && v[0] == 0)
+		break;
+	}
+	Shot(491);
+	SS_SHOW("up");
+	CHECK((st->UBS_ss & 3) == 3);
+	CHECK(v[0] == 0 && v[1] == 0 && v[2] == PM_GRAPHICS_HI_RES &&
+	      v[3] == PQT_HIGH && v[4] == 1);
+	/* (its port is a file: printing to a file, the trigger for it) */
+	CHECK(v[5] == 1 && v[6] == 5 && v[7] == 1 && v[9] == 0);
+	CHECK(v[8] == 1 && v[11] == 0 && v[12] == 1 && v[13] == 1);
+	/* the Epson: all three qualities, to the printer */
+	step(492);
+	SS_SHOW("epson");
+	CHECK(v[0] == 1 && v[1] == 1 && v[4] == 7 && v[2] == PM_GRAPHICS_HI_RES);
+	CHECK(v[8] == 0 && v[11] == 1 && v[12] == 0);
+	/* pages 2 to 4, three copies collated */
+	step(493);
+	SS_SHOW("pages");
+	CHECK(v[5] == 2 && v[6] == 4 && v[7] == 3 && v[9] == 1 &&
+	      (v[10] & SO_COLLATE));
+	/* low quality, then text (draft) */
+	step(494);
+	SS_SHOW("text");
+	printf("low quality: mode %u\n", v[15]);
+	CHECK(v[15] == PM_GRAPHICS_LOW_RES && v[2] == PM_TEXT_DRAFT);
+	/* the options dialog: the paper no wider than the Epson's */
+	step(495);
+	for (i = 0; i < 50 && !(st->UBS_ss & 4); i++) {
+	    TimerSleep(5);
+	    step(491);
+	}
+	for (i = 0; i < 50 && !st->UBS_ssMax; i++) {
+	    TimerSleep(5);
+	    step(491);
+	}
+	Shot(495);
+	printf("options dialog: 0x%x, largest width %u\n", st->UBS_ss,
+	       st->UBS_ssMax);
+	CHECK((st->UBS_ss & 4) && st->UBS_ssMax != 0);
+	/* PostScript again, to a file, applied */
+	step(496);
+	SS_SHOW("to file");
+	CHECK(v[0] == 0 && v[8] == 1 && v[11] == 0 && v[12] == 1 &&
+	      v[13] == 1 && v[14] == 1);
+	/* its margins */
+	step(497);
+	printf("margins %u: %u %u %u %u\n", m[4], m[0], m[1], m[2], m[3]);
+	CHECK(m[4] == 0);
+	/* down */
+	step(498);
+	for (i = 0; i < 50 && !(st->UBS_ss & 8); i++) {
+	    TimerSleep(5);
+	    step(499);
+	}
+	printf("down: 0x%x\n", st->UBS_ss);
+	CHECK(st->UBS_ss & 8);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

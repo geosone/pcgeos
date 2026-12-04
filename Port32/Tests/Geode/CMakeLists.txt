@@ -67,7 +67,14 @@ geos_geode(uitoken GP uitoken.gp GOC uitoken.goc)
 # Motif: the system, a screen and a field
 geos_geode(uimotif GP uimotif.gp GOC uimotif.goc)
 # the application of "[ui] execOnStartup", with a document window
-geos_geode(uiboot GP uiboot.gp GOC uiboot.goc)
+# (the "summons" variant: the SpoolSummons' messages and the spooler's
+# resource numbers; the spooler first, which writes them)
+geos_geode(uiboot GP uiboot.gp GOC uiboot.goc
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Spool/UI
+                    ${CMAKE_BINARY_DIR}/Library/Spool/goc/spool32)
+if(TARGET geode_spool)
+  add_dependencies(geode_uiboot geode_spool)
+endif()
 # the handwriting library of "[ui] hwr" in library.ui.boot.hwr
 geos_geode(thwr thwr.c GP thwr.gp)
 # the parallel and serial port driver of library.spool.ports

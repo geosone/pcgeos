@@ -1,0 +1,490 @@
+/*
+ * uiSpoolSummonsPrint.goc -- after uiSpoolSummonsPrint.asm: the printers
+ * of the SpoolSummons (the print dialog).  The names of the installed
+ * printers of the summons' driver type are read into a block (one
+ * GEODE_MAX_DEVICE_NAME_SIZE entry each); a PrinterInfoStruct for each
+ * (an LMem chunk of the summons' block) is filled in when the printer
+ * is first looked at, from its driver (DR_PRINT_DRIVER_INFO,
+ * DR_PRINT_DEVICE_INFO) and its ini category.  Printer drivers are
+ * loaded with a PState (UserLoadExtendedDriver) and the last one freed
+ * is kept, the cached driver.
+ *
+ * Port32 (ABI.md section 13ay):
+ *  - a driver's PrintDriverInfo and PrinterInfo are pointers in DR_dsSi
+ *    (the C printer drivers' own data), not blocks to lock;
+ *  - SpoolLoadDriver returns the strategy routine as a C function;
+ *  - single-byte names only (no ConvPrinterNameToIniCat: DBCS).
+ */
+@include "uiInt.goh"
+#include <initfile.h>
+#include <string.h>
+
+/* ---------------------------------------------------------------------
+ * The printer list
+ * ------------------------------------------------------------------- */
+
+/* MSG_PRINTER_INSTALLED_REMOVED: the list is read again; without a
+ * printer the dialogs go down */
+@extern method SpoolSummonsClass, MSG_PRINTER_INSTALLED_REMOVED
+{
+    pself->SSI_flags |= SSF_RELOAD_PRINTER_LIST;
+    if (SpoolGetNumPrinters((PrinterDriverType) PDT_ALL_LOCAL_AND_NETWORK,
+			    0)) {
+	(void) SpoolSummonsInitialize(oself);
+	return;
+    }
+    (void) @call SS_OBJ(oself, @PrinterChangeBox)::MSG_GEN_GUP_INTERACTION_COMMAND(
+							IC_DISMISS);
+    (void) @call SS_OBJ(oself, @PrintDialogBox)::MSG_GEN_GUP_INTERACTION_COMMAND(
+							IC_DISMISS);
+}
+
+/* MSG_SPOOL_SUMMONS_REQUEST_PRINTER_MONIKER: a printer's name to the
+ * dynamic list */
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_REQUEST_PRINTER_MONIKER
+{
+    const char *strings, *name;
+    char buf[GEODE_MAX_DEVICE_NAME_SIZE];
+    word len;
+
+    if (!pself->SSI_printDataHan || item >= pself->SSI_numPrinters)
+	return;
+    strings = SSOpenPrintStrings(oself);
+    name = SSGetPrinterCategory(strings, item, &len);
+    /* (a copy: the list's block may move ours) */
+    memcpy(buf, name, len + 1);
+    SSClosePrintStrings(oself);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, buf);
+}
+
+/*
+ * SpoolSummonsLoadPrinterNames: the names of the printers of the
+ * summons' driver type into a new block (owned by the application, 0:
+ * none); their number, the block's size, the default printer
+ */
+static word SpoolSummonsLoadPrinterNames(optr oself, MemHandle *block,
+					 word *size, word *defPrinter)
+{
+    PrinterDriverType type = SS_INSTANCE(oself)->SSI_driverType;
+    PrinterStringInfo psi;
+    word total, n, count = 0;
+    char *names;
+
+    *block = 0;
+    *size = 0;
+    *defPrinter = 0;
+    total = SpoolGetNumPrinters(type, 0);
+    if (!total)
+	return 0;
+    *size = (word) (total * GEODE_MAX_DEVICE_NAME_SIZE);
+    *block = MemAllocSetOwner(MemOwner(OptrToHandle(oself)), *size,
+			      HF_SHARABLE | HF_SWAPABLE, HAF_LOCK);
+    if (!*block) {
+	*size = 0;
+	return 0;
+    }
+    names = MemDeref(*block);
+    for (n = 0; count < total && !SpoolGetPrinterString(&psi, n); n++) {
+	if (type != (PrinterDriverType) PDT_ALL &&
+	    psi.PSI_driverType != type)
+	    continue;
+	memcpy(names + count * GEODE_MAX_DEVICE_NAME_SIZE, psi.PSI_stringBuf,
+	       GEODE_MAX_DEVICE_NAME_SIZE);
+	names[count * GEODE_MAX_DEVICE_NAME_SIZE +
+	      GEODE_MAX_DEVICE_NAME_SIZE - 1] = 0;
+	count++;
+    }
+    MemUnlock(*block);
+    /* printers: the ini file's default; other devices: the first */
+    *defPrinter = type == PDT_PRINTER ? (word) SpoolGetDefaultPrinter() : 0;
+    return count;
+}
+
+/* SpoolSummonsLoadInfo: a new chunk of PrinterInfoStructs, none read */
+static void SpoolSummonsLoadInfo(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    word n = p->SSI_numPrinters;
+    ChunkHandle ch = p->SSI_printInfoChunk;
+    PrinterInfoStruct *pis;
+
+    p->SSI_printInfoChunk = 0;
+    p->SSI_numValidPrinters = 0;
+    if (ch)
+	LMemFreeHandles(OptrToHandle(oself), ch);
+    if (!n)
+	return;
+    ch = LMemAlloc(OptrToHandle(oself), (word) (n * sizeof(PrinterInfoStruct)));
+    /* (the block may have moved) */
+    SS_INSTANCE(oself)->SSI_printInfoChunk = ch;
+    pis = LMemDerefHandles(OptrToHandle(oself), ch);
+    memset(pis, 0, n * sizeof(PrinterInfoStruct));
+}
+
+/*
+ * SpoolSummonsAssignDefault: the default printer: the application's,
+ * else the system's, if it is valid; else the first valid one (0xffff:
+ * none)
+ */
+static word SpoolSummonsAssignDefault(optr oself, word appDefault,
+				      word sysDefault)
+{
+    word n = SS_INSTANCE(oself)->SSI_numPrinters, i;
+    word first = appDefault == 0xffff ? sysDefault : appDefault;
+    PrinterInfoStruct *pis;
+
+    if (!SS_INSTANCE(oself)->SSI_printInfoChunk)
+	return first;
+    pis = AccessPrinterInfoStruct(oself, first);
+    if (pis && (pis->PIS_info & SSPI_VALID))
+	return first;
+    for (i = 0; i < n; i++) {
+	pis = AccessPrinterInfoStruct(oself, i);
+	if (pis && (pis->PIS_info & SSPI_VALID))
+	    return i;
+    }
+    return 0xffff;
+}
+
+/*
+ * SpoolSummonsLoadPrinters: the printers read again if they changed
+ * (SSF_RELOAD_PRINTER_LIST): TRUE then (everything is to be reset), no
+ * printer current, *defPrinter the printer to choose (0xffff: none)
+ */
+Boolean SpoolSummonsLoadPrinters(optr oself, word *defPrinter)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    MemHandle block, old;
+    word num, size, sysDefault;
+
+    *defPrinter = p->SSI_currentPrinter;
+    if (!(p->SSI_flags & SSF_RELOAD_PRINTER_LIST))
+	return FALSE;
+    p->SSI_flags &= ~SSF_RELOAD_PRINTER_LIST;
+    RemovePrinterUIBoth(oself, p->SSI_currentPrinter);
+    num = SpoolSummonsLoadPrinterNames(oself, &block, &size, &sysDefault);
+    p = SS_INSTANCE(oself);
+    p->SSI_numPrinters = num;
+    old = p->SSI_printDataHan;
+    p->SSI_printDataHan = block;
+    p->SSI_printDataLen = size;
+    p->SSI_sysDefPrinter = sysDefault;
+    if (old)
+	MemFree(old);
+    SpoolSummonsLoadInfo(oself);
+    *defPrinter = SpoolSummonsAssignDefault(oself,
+					    SS_INSTANCE(oself)->SSI_appDefPrinter,
+					    sysDefault);
+    SS_INSTANCE(oself)->SSI_currentPrinter = 0xffff;
+    return TRUE;
+}
+
+/* SSGetPrinterCategory: printer n's name in the names' block, its
+ * length */
+const char *SSGetPrinterCategory(const char *strings, word n, word *length)
+{
+    const char *s = strings + n * GEODE_MAX_DEVICE_NAME_SIZE;
+    word len = 0;
+
+    while (s[len])
+	len++;
+    *length = len;
+    return s;
+}
+
+/* ---------------------------------------------------------------------
+ * A printer's information
+ * ------------------------------------------------------------------- */
+
+/*
+ * SpoolSummonsGetPrinterInfo: a printer's output modes, information and
+ * error (PCERR_NO_PRINTERS and no information if there is no such
+ * printer)
+ */
+void SpoolSummonsGetPrinterInfo(optr oself, word printer,
+				PrinterOutputModes *modes,
+				SpoolSummonsPrinterInfo *info,
+				PrintControlErrors *error)
+{
+    PrinterInfoStruct *pis = AccessPrinterInfoStruct(oself, printer);
+
+    *modes = 0;
+    *info = 0;
+    *error = PCERR_NO_PRINTERS;
+    if (!pis)
+	return;
+    *modes = pis->PIS_POM;
+    *info = pis->PIS_info;
+    *error = pis->PIS_error;
+}
+
+/* CopyDriverInfo: what is wanted of the driver's PrintDriverInfo */
+static void CopyDriverInfo(const PrintDriverInfo *pdi, PrinterInfoStruct *pis)
+{
+    pis->PIS_timeout = pdi->PDI_timeoutValue;
+    pis->PIS_driverType = pdi->PDI_driverType;
+}
+
+/* CopyPrinterInfo: what is wanted of the device's PrinterInfo */
+static void CopyPrinterInfo(const PrinterInfo *pi, PrinterInfoStruct *pis)
+{
+    PrinterOutputModes m = 0;
+
+    if (pi->PI_lowRes)
+	m |= POM_GRAPHICS_LOW;
+    if (pi->PI_medRes)
+	m |= POM_GRAPHICS_MEDIUM;
+    if (pi->PI_hiRes)
+	m |= POM_GRAPHICS_HIGH;
+    if (pi->PI_draft)
+	m |= POM_TEXT_DRAFT;
+    if (pi->PI_nlq)
+	m |= POM_TEXT_NLQ;
+    pis->PIS_POM = m;
+    pis->PIS_maxWidth = pi->PI_paperWidth;
+    if (pi->PI_connect & PC_FILE)
+	pis->PIS_info |= SSPI_CAPABLE_TO_FILE;
+    if (OptrToChunk(pi->PI_mainUI))
+	pis->PIS_info |= SSPI_UI_IN_DIALOG_BOX;
+    if (OptrToChunk(pi->PI_optionsUI))
+	pis->PIS_info |= SSPI_UI_IN_OPTIONS_BOX;
+}
+
+/*
+ * SpoolLoadDriverLow: the driver of the printer category, its device
+ * set with a new PState.  TRUE (the asm's carry) on an error,
+ * *error = PCERR_PRINTER_NOT_KNOWN.
+ */
+static Boolean SpoolLoadDriverLow(const char *category, MemHandle *pstate,
+				  GeodeHandle *driver,
+				  DriverStrategy **strategy,
+				  PrintControlErrors *error)
+{
+    GeodeLoadError e;
+    MemHandle ps = MemAlloc(sizeof(PState), HF_DYNAMIC,
+			    HAF_ZERO_INIT | HAF_NO_ERR);
+    GeodeHandle gh;
+
+    gh = UserLoadExtendedDriver(category, SP_PRINTER_DRIVERS,
+				PRINT_PROTO_MAJOR, PRINT_PROTO_MINOR, ps, &e);
+    if (!gh) {
+	MemFree(ps);
+	*error = PCERR_PRINTER_NOT_KNOWN;
+	return TRUE;
+    }
+    *pstate = ps;
+    *driver = gh;
+    *strategy = DriverStrategyOf(GeodeInfoDriver(gh));
+    return FALSE;
+}
+
+/*
+ * GrabPrinterInfo: the information of the printer category (its port a
+ * file: SSPI_PRINT_TO_FILE; its driver and device: SSPI_VALID) into the
+ * PrinterInfoStruct (a copy)
+ */
+static void GrabPrinterInfo(optr oself, const char *category,
+			    PrinterInfoStruct *pis)
+{
+    char port[GEODE_MAX_DEVICE_NAME_SIZE];
+    MemHandle pstate;
+    GeodeHandle driver;
+    DriverStrategy *strategy;
+    DriverRegs r;
+    const PrinterInfo *pi;
+    SpoolSummonsPrinterInfo info = 0;
+    word len;
+
+    if (!InitFileReadStringBuffer(category, "port", port, sizeof(port),
+				  &len) &&
+	(port[0] == 'F' || port[0] == 'f'))	/* "FILE" */
+	info |= SSPI_PRINT_TO_FILE;
+    if (SpoolLoadDriverLow(category, &pstate, &driver, &strategy,
+			   &pis->PIS_error)) {
+	pis->PIS_info |= info;
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = pstate;
+    (void) strategy(DR_PRINT_DRIVER_INFO, &r);
+    if (r.DR_dsSi)
+	CopyDriverInfo(r.DR_dsSi, pis);
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = pstate;
+    (void) strategy(DR_PRINT_DEVICE_INFO, &r);
+    MemFree(pstate);
+    pi = r.DR_dsSi;
+    if (pi) {
+	CopyPrinterInfo(pi, pis);
+	info |= SSPI_VALID;
+    } else
+	/* (a device the driver does not know) */
+	pis->PIS_error = PCERR_PRINTER_NOT_KNOWN;
+    SpoolFreeDriver(oself, driver);
+    pis->PIS_info |= info;
+}
+
+/* LoadPrinterInfo: printer n's information read (it is valid: one more
+ * valid printer) */
+static void LoadPrinterInfo(optr oself, word printer)
+{
+    char category[GEODE_MAX_DEVICE_NAME_SIZE];
+    PrinterInfoStruct pis;
+    const char *strings, *name;
+    PrinterInfoStruct *p;
+    word len;
+
+    p = (PrinterInfoStruct *)
+	LMemDerefHandles(OptrToHandle(oself),
+			 SS_INSTANCE(oself)->SSI_printInfoChunk) + printer;
+    pis = *p;
+    pis.PIS_info |= SSPI_INITIALIZED;
+    strings = SSOpenPrintStrings(oself);
+    name = SSGetPrinterCategory(strings, printer, &len);
+    memcpy(category, name, len + 1);
+    SSClosePrintStrings(oself);
+    GrabPrinterInfo(oself, category, &pis);
+    p = (PrinterInfoStruct *)
+	LMemDerefHandles(OptrToHandle(oself),
+			 SS_INSTANCE(oself)->SSI_printInfoChunk) + printer;
+    *p = pis;
+    if (pis.PIS_info & SSPI_VALID)
+	SS_INSTANCE(oself)->SSI_numValidPrinters++;
+}
+
+/*
+ * AccessPrinterInfoStruct: printer n's PrinterInfoStruct, read when it
+ * is first wanted; NULL if there is no such printer.  (A pointer into
+ * the summons' block: good until the block changes.)
+ */
+PrinterInfoStruct *AccessPrinterInfoStruct(optr oself, word printer)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    PrinterInfoStruct *pis;
+
+    if (printer >= p->SSI_numPrinters || !p->SSI_printInfoChunk)
+	return NULL;
+    pis = (PrinterInfoStruct *)
+	LMemDerefHandles(OptrToHandle(oself), p->SSI_printInfoChunk) + printer;
+    if (!(pis->PIS_info & SSPI_INITIALIZED)) {
+	LoadPrinterInfo(oself, printer);
+	pis = (PrinterInfoStruct *)
+	    LMemDerefHandles(OptrToHandle(oself),
+			     SS_INSTANCE(oself)->SSI_printInfoChunk) + printer;
+    }
+    return pis;
+}
+
+/* ---------------------------------------------------------------------
+ * The printer drivers
+ * ------------------------------------------------------------------- */
+
+/*
+ * SpoolLoadDriver: printer n's driver, set to its device with a new
+ * PState.  TRUE (the asm's carry) on an error.
+ */
+Boolean SpoolLoadDriver(optr oself, word printer, MemHandle *pstate,
+			GeodeHandle *driver, DriverStrategy **strategy)
+{
+    char category[GEODE_MAX_DEVICE_NAME_SIZE];
+    const char *strings, *name;
+    PrintControlErrors error;
+    word len;
+
+    if (printer >= SS_INSTANCE(oself)->SSI_numPrinters)
+	return TRUE;
+    strings = SSOpenPrintStrings(oself);
+    name = SSGetPrinterCategory(strings, printer, &len);
+    memcpy(category, name, len + 1);
+    SSClosePrintStrings(oself);
+    return SpoolLoadDriverLow(category, pstate, driver, strategy, &error);
+}
+
+/*
+ * SpoolFreeDriver: a driver let go: it is kept (cached) and the one kept
+ * before is freed; FREE_DRIVER_IMMEDIATELY frees the kept one and keeps
+ * none from then on
+ */
+void SpoolFreeDriver(optr oself, GeodeHandle driver)
+{
+    optr summons = SS_OBJ(oself, @PrintDialogBox);
+    SpoolSummonsInstance *p = SS_INSTANCE(summons);
+    MemHandle old = p->SSI_cachedDriver;
+
+    p->SSI_cachedDriver = driver;
+    if (!old)
+	return;
+    if (old == FREE_DRIVER_IMMEDIATELY) {
+	/* (the summons is going away: nothing is kept) */
+	p->SSI_cachedDriver = FREE_DRIVER_IMMEDIATELY;
+	old = driver;
+	if (old == FREE_DRIVER_IMMEDIATELY)
+	    return;
+    }
+    GeodeFreeDriver(old);
+}
+
+/*
+ * SpoolFreeDriverAndUIBlock: a driver and the block of its UI copied
+ * into the dialog freed once the input queue is through with the block
+ * (MSG_SPOOL_SUMMONS_FREE_UI_BLOCK_AND_DRIVER after the flush)
+ */
+void SpoolFreeDriverAndUIBlock(optr oself, GeodeHandle driver, optr ui)
+{
+    optr summons = SS_OBJ(oself, @PrintDialogBox);
+    EventHandle ev;
+
+    ev = @record summons::MSG_SPOOL_SUMMONS_FREE_UI_BLOCK_AND_DRIVER(ui,
+								     driver);
+    @call summons::MSG_META_OBJ_FLUSH_INPUT_QUEUE(ev, OFIQNS_SYSTEM_INPUT_OBJ,
+						  OptrToHandle(ui));
+}
+
+/* MSG_SPOOL_SUMMONS_FREE_UI_BLOCK_AND_DRIVER: the copied UI's block and
+ * then the driver freed */
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_FREE_UI_BLOCK_AND_DRIVER
+{
+    (void) pself;
+    @call ui::MSG_META_BLOCK_FREE();
+    SpoolFreeDriver(oself, driver);
+}
+
+/* ---------------------------------------------------------------------
+ * The printer names
+ * ------------------------------------------------------------------- */
+
+/* MSG_SPOOL_SUMMONS_GET_PRINTER_STRINGS: a copy of the names' block
+ * (the caller frees it), its size, the current printer */
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PRINTER_STRINGS
+{
+    word len = pself->SSI_printDataLen;
+    MemHandle copy;
+    const char *strings;
+    char *dest;
+
+    *current = pself->SSI_currentPrinter;
+    *size = len;
+    copy = MemAlloc((word) (len + 1), HF_SHARABLE | HF_SWAPABLE,
+		    HAF_LOCK | HAF_NO_ERR);
+    dest = MemDeref(copy);
+    dest[len] = 0;
+    if (len) {
+	strings = SSOpenPrintStrings(oself);
+	memcpy(dest, strings, len);
+	SSClosePrintStrings(oself);
+    }
+    MemUnlock(copy);
+    return copy;
+}
+
+/* SSOpenPrintStrings, SSClosePrintStrings: the names' block locked and
+ * unlocked */
+const char *SSOpenPrintStrings(optr oself)
+{
+    return MemLock(SS_INSTANCE(oself)->SSI_printDataHan);
+}
+
+void SSClosePrintStrings(optr oself)
+{
+    MemUnlock(SS_INSTANCE(oself)->SSI_printDataHan);
+}

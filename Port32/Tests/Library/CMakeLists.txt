@@ -80,7 +80,7 @@ geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
                         color spell
                         sound stream tsnddrv truetype cooper bricks kbd thwr pen
-                        spool
+                        spool pscript epson9
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)
@@ -111,6 +111,11 @@ geos_add_test(library.ui.boot.ink test_ui_boot DISPLAY ink)
 # list, the orientation, a custom width, an envelope, a margin, apply to
 # the output, the UI's changes, the largest page
 geos_add_test(library.ui.boot.pzc test_ui_boot DISPLAY pzc)
+# the print dialog of the spool library (SpoolSummonsClass) with two
+# printers: the printer list, the qualities, the pages, copies and
+# collating, the print mode, the options dialog (SpoolChangeClass),
+# printing to a file, the paper announced, the margins
+geos_add_test(library.ui.boot.summons test_ui_boot DISPLAY summons)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell

@@ -170,6 +170,7 @@ export UserCallSystem
 export UserCreateSystemObject
 export UserDestroySystemObject
 export UserGetDisplayType
+export UserLoadExtendedDriver
 export UserGetOverstrikeMode
 export UserSetOverstrikeMode
 export ClipboardRegisterItem

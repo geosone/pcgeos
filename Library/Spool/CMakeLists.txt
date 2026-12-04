@@ -46,7 +46,9 @@ geos_sources(spool spoolVariable.c)
 geos_uic(spoolUI ${sp}/UI/uiMain.ui
          PROLOG ${PROJECT_SOURCE_DIR}/CInclude/stdapp.goh
                 ${PROJECT_SOURCE_DIR}/CInclude/spool.goh
+                ${sp}/UI/uiConstant.goh
          RESOURCES PageSizeControlUI PageSizeToolboxUI ControlStrings
+                   PrintUI SpoolErrorBlock Strings
                    AppSCMonikerResource AppSMMonikerResource
                    AppSCGAMonikerResource AppTCMonikerResource
                    AppTMMonikerResource AppTCGAMonikerResource

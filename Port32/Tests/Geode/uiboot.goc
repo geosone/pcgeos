@@ -49,6 +49,11 @@
 @include <ruler.goh>
 @include <pen.goh>
 @include <spool.goh>
+/* the SpoolSummons' messages (the "summons" variant: Library/Spool/UI)
+ * and the spooler's resources (its PrintUI) */
+@include "uiConstant.goh"
+#include <resource.h>
+#include "spool32_res.h"
 #include <library.h>
 @include <Internal/SpecUI/olItemGroupClass.goh>
 @include <Internal/SpecUI/olItemClass.goh>
@@ -472,6 +477,24 @@ typedef struct {
     word		UBS_pzcRep[4];
     word		UBS_pzcChanges;
     word		UBS_pzcMax;
+    /* the print dialog of the spool library (the "summons" variant, 490
+     * to 499): UBS_ss: 1 the spooler loaded, the dialog (SpoolSummons-
+     * Class) found in a copy of its PrintUI resource, 2 it is up, 4 its
+     * options dialog (SpoolChangeClass) came up, 8 it went down;
+     * UBS_ssVal: what it shows and says (UBSsRead): the current printer,
+     * the printer list's selection, the print mode, the quality's
+     * selection, the qualities enabled (1 high, 2 medium, 4 low), the
+     * user's first and last page, the copies, printing to a file (1),
+     * the collate option enabled, the spool options, the print trigger
+     * usable, the print to file trigger usable, the "File" entry
+     * enabled, the paper announcement begins "Paper in Printer: " (1),
+     * the mode after low quality (step 494); UBS_ssMax: the paper's largest
+     * width in the options dialog; UBS_ssMargins: the printer's margins
+     * (left, top, right, bottom) and the result (0: read) */
+    word		UBS_ss;
+    word		UBS_ssVal[16];
+    word		UBS_ssMax;
+    word		UBS_ssMargins[5];
 } UBState;
 
 UBState ubState;
@@ -923,6 +946,13 @@ static optr ubPzcChg;	/* (UBPzcChg) */
     ubState.UBS_pzcRep[2] = psr->PSR_layout.PL_paper;
     ubState.UBS_pzcRep[3] = psr->PSR_margins.PCMP_left;
 }
+
+/* the output of the print dialog's block, where the PrintControl is
+ * (a MetaClass object: the PrintControl's own messages are not there
+ * before PrintControlClass is) */
+@class UBPcOutClass, MetaClass;
+@endc
+@classdecl UBPcOutClass;
 
 /* the output of the color selector: the colors it is told */
 @class UBColorOutClass, MetaClass;
@@ -1709,6 +1739,8 @@ static word ubColorOuts;
 @object UBPzcOutClass UBPzcOut = {
 }
 @object UBPzcOutClass UBPzcChg = {
+}
+@object UBPcOutClass UBPcOut = {
 }
 @end UBPzcUI;
 @start UBTabUI, notDetachable;
@@ -2656,6 +2688,7 @@ static optr UBInkToolList(void)
 }
 
 static void UBPzcStep(word step);	/* (the "pzc" variant) */
+static void UBSsStep(word step);	/* (the "summons" variant) */
 
 @method UBProcessClass, MSG_UB_STEP
 {
@@ -8920,6 +8953,10 @@ static void UBPzcStep(word step);	/* (the "pzc" variant) */
     case 476: case 477: case 478: case 479: case 480:
 	UBPzcStep(step);
 	break;
+    case 490: case 491: case 492: case 493: case 494: case 495:
+    case 496: case 497: case 498: case 499:
+	UBSsStep(step);
+	break;
     case 461:
 	(void) @call UBPenDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	if (!UBRealized(@UBPenDlg))
@@ -9588,6 +9625,288 @@ static void UBPzcStep(word step)
     }
     case 480:
 	(void) @call UBPzcDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The print dialog of the spool library ("summons")
+ * ------------------------------------------------------------------- */
+
+#define UB_SPOOL_SUMMONS_CLASS		1
+
+static optr ubSs;
+
+/* UBSsObj: an object of the dialog, by the positions of its generic
+ * children (uiPrintControl.ui), up to 4 deep; 0xffff ends */
+static optr UBSsObj(word a, word b, word c, word d)
+{
+    optr o = ubSs;
+    word path[4], i;
+
+    path[0] = a;
+    path[1] = b;
+    path[2] = c;
+    path[3] = d;
+    for (i = 0; i < 4 && o && path[i] != 0xffff; i++)
+	o = UBPzcChild(o, path[i]);
+    return o;
+}
+
+#define SS_PRINTER_CHOICE	UBSsObj(0, 0, 0, 0xffff)
+#define SS_PAPER_SIZE		UBSsObj(0, 1, 0, 0xffff)
+#define SS_CHANGE_BOX		UBSsObj(0, 1, 2, 0xffff)
+#define SS_PAGE_SIZE_CTRL	UBPzcChild(UBSsObj(0, 1, 2, 0), 2)
+#define SS_QUALITY		UBSsObj(1, 0, 0, 0xffff)
+#define SS_OUTPUT_TYPE		UBSsObj(1, 0, 1, 0xffff)
+#define SS_PAGE_CHOICES		UBSsObj(1, 1, 0, 0)
+#define SS_PAGE_FROM		UBSsObj(1, 1, 0, 1)
+#define SS_PAGE_TO		UBSsObj(1, 1, 0, 2)
+#define SS_COPIES		UBSsObj(1, 2, 0, 0xffff)
+#define SS_COLLATE_GROUP	UBSsObj(1, 2, 1, 0xffff)
+#define SS_PRINT_TRIGGER	UBSsObj(2, 0, 0xffff, 0xffff)
+#define SS_TO_FILE_TRIGGER	UBSsObj(2, 1, 0xffff, 0xffff)
+
+/* UBSsAppUI: an object the dialog gave its PageSizeControl as UI of the
+ * application (ATTR_GEN_CONTROL_APP_UI: 0 the timeout, 1 print to) */
+static optr UBSsAppUI(word n)
+{
+    optr pzc = SS_PAGE_SIZE_CTRL, o = 0, *list;
+
+    if (!pzc)
+	return 0;
+    ObjLockObjBlock(OptrToHandle(pzc));
+    list = ObjVarFindData(pzc, ATTR_GEN_CONTROL_APP_UI);
+    if (list && (n + 1) * sizeof(optr) <=
+		((VarDataEntry *) list - 1)->VDE_entrySize -
+		sizeof(VarDataEntry))
+	o = list[n];
+    MemUnlock(OptrToHandle(pzc));
+    return o;
+}
+
+/* the moniker of a generic object begins with t */
+static Boolean UBMonikerStarts(optr o, const char *t)
+{
+    ChunkHandle m;
+    VisMoniker *v;
+    Boolean r = FALSE;
+
+    if (!o)
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    m = ((GenInstance *) ObjDerefGen(o))->GI_visMoniker;
+    if (m) {
+	v = LMemDerefHandles(OptrToHandle(o), m);
+	if (!(v->VM_type & VMT_GSTRING)) {
+	    const char *c = (const char *) v + VMWT_text;
+
+	    while (*t && *c == *t)
+		c++, t++;
+	    r = !*t;
+	}
+    }
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static word UBEnabled(optr o)
+{
+    return o && @call o::MSG_GEN_GET_ENABLED() ? 1 : 0;
+}
+
+/* UBSsRead: what the dialog shows and says (UBS_ssVal) */
+static void UBSsRead(void)
+{
+    word *v = ubState.UBS_ssVal, size, cur;
+    optr o, q = SS_QUALITY, toFile = UBSsAppUI(1);
+    SpoolSummonsPrintInfo info;
+    PCPageRange r;
+    MemHandle names;
+
+    if (!(ubState.UBS_ss & 1))
+	return;
+    names = @call ubSs::MSG_SPOOL_SUMMONS_GET_PRINTER_STRINGS(&size, &cur);
+    if (names)
+	MemFree(names);
+    v[0] = cur;
+    o = SS_PRINTER_CHOICE;
+    v[1] = @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    v[2] = @call ubSs::MSG_SPOOL_SUMMONS_GET_PRINT_MODE();
+    v[3] = @call q::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    v[4] = UBEnabled(UBPzcChild(q, 0)) | (UBEnabled(UBPzcChild(q, 1)) << 1) |
+	   (UBEnabled(UBPzcChild(q, 2)) << 2);
+    r = @call ubSs::MSG_SPOOL_SUMMONS_GET_USER_PAGE_RANGE();
+    v[5] = r.PCPR_firstPage;
+    v[6] = r.PCPR_lastPage;
+    memset(&info, 0, sizeof(info));
+    @call ubSs::MSG_SPOOL_SUMMONS_GET_PRINT_INFO(&info);
+    v[7] = info.SSPI_numCopies;
+    v[8] = @call ubSs::MSG_SPOOL_SUMMONS_PRINTING_TO_FILE();
+    v[9] = UBEnabled(UBPzcChild(SS_COLLATE_GROUP, 0));
+    v[10] = info.SSPI_spoolOptions;
+    o = SS_PRINT_TRIGGER;
+    v[11] = @call o::MSG_GEN_GET_USABLE() ? 1 : 0;
+    o = SS_TO_FILE_TRIGGER;
+    v[12] = @call o::MSG_GEN_GET_USABLE() ? 1 : 0;
+    v[13] = toFile ? UBEnabled(UBPzcChild(toFile, 1)) : 0xffff;
+    v[14] = UBMonikerStarts(SS_PAPER_SIZE, "Paper in Printer: ");
+}
+
+/* UBSsSetItem, UBSsSetValue: a gadget of the dialog set as the user does
+ * it (its status message) */
+#define UBSsSetItem(o, sel)	UBPzcSetItem(o, sel)
+#define UBSsSetValue(o, v)	UBPzcSetValue(o, v)
+
+/* UBSsMake: the spooler loaded, its PrintUI copied (the block's output
+ * UBPcOut, as the PrintControl does it), the dialog found in it (the
+ * object of SpoolSummonsClass), set up as the PrintControl does it and
+ * brought up under the primary */
+static void UBSsMake(void)
+{
+    GeodeLoadError e;
+    ClassStruct *cls;
+    MemHandle b;
+    LMemBlockHeader *h;
+    word i, n;
+
+    if (!ubSpool) {
+	FilePushDir();
+	FileSetStandardPath(SP_SYSTEM);
+	ubSpool = GeodeUseLibrary("spool.geo", 0, 0, &e);
+	FilePopDir();
+	if (!ubSpool)
+	    return;
+	/* (its process attached, which reads [spool] uiOptions: a call
+	 * after the attach in its queue) */
+	@call ConstructOptr(ubSpool, 0)::MSG_META_DUMMY();
+    }
+    cls = (ClassStruct *) UBSpoolEntry(UB_SPOOL_SUMMONS_CLASS);
+    b = ObjDuplicateResource(GeodeGetGeodeResourceHandle(ubSpool,
+							 GOCR_RES_PRINTUI),
+			     0, 0);
+    ObjBlockSetOutput(b, @UBPcOut);
+    h = ObjLockObjBlock(b);
+    n = h->LMBH_nHandles;
+    for (i = 0; i < n && !ubSs; i++) {
+	ChunkHandle ch = (ChunkHandle) (h->LMBH_offset + 2 * i);
+
+	if (!*(word *) ((byte *) h + ch) || *(word *) ((byte *) h + ch) ==
+	    0xffff || !(ObjGetFlags(ConstructOptr(b, ch)) & OCF_IS_OBJECT))
+	    continue;
+	if (*(ClassStruct **) LMemDerefHandles(b, ch) == cls)
+	    ubSs = ConstructOptr(b, ch);
+	h = MemDeref(b);
+    }
+    MemUnlock(b);
+    if (!ubSs)
+	return;
+    ubState.UBS_ss |= 1;
+    @call UBPrimary::MSG_GEN_ADD_CHILD(ubSs, CCO_LAST);
+    @call ubSs::MSG_SPOOL_SUMMONS_SET_DRIVER_TYPE(PDT_PRINTER);
+    @call ubSs::MSG_SPOOL_SUMMONS_INITIALIZE_UI_LEVEL();
+    @call ubSs::MSG_SPOOL_SUMMONS_SET_PRINT_ATTRS(PCA_USES_DIALOG_BOX |
+	PCA_COPY_CONTROLS | PCA_PAGE_CONTROLS | PCA_QUALITY_CONTROLS |
+	PCA_GRAPHICS_MODE | PCA_TEXT_MODE | PQT_HIGH);
+    @call ubSs::MSG_SPOOL_SUMMONS_SET_PAGE_RANGE(1, 5);
+    @call ubSs::MSG_SPOOL_SUMMONS_SET_USER_PAGE_RANGE(1, 5);
+    @call ubSs::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call ubSs::MSG_GEN_INTERACTION_INITIATE();
+}
+
+static void UBSsStep(word step)
+{
+    optr o;
+
+    switch (step) {
+    case 490:
+	/* made and up: the default printer (PS File) chosen */
+	UBSsMake();
+	break;
+    case 491: {
+	/* (polled) up; the options dialog up: the paper's largest width */
+	optr w;
+
+	if (ubSs && UBRealized(ubSs))
+	    ubState.UBS_ss |= 2;
+	o = SS_CHANGE_BOX;
+	if (o && UBRealized(o)) {
+	    ubState.UBS_ss |= 4;
+	    w = UBPzcChild(SS_PAGE_SIZE_CTRL, 3);
+	    if (w)
+		ubState.UBS_ssMax =
+		    (word) (@call w::MSG_GEN_VALUE_GET_MAXIMUM() >> 16);
+	}
+	UBSsRead();
+	break;
+    }
+    case 492:
+	/* the second printer (the Epson) */
+	UBSsSetItem(SS_PRINTER_CHOICE, 1);
+	UBSsRead();
+	break;
+    case 493:
+	/* pages 2 to 4, three copies, collated */
+	UBSsSetItem(SS_PAGE_CHOICES, 1);
+	UBSsSetValue(SS_PAGE_FROM, 2);
+	UBSsSetValue(SS_PAGE_TO, 4);
+	UBSsSetValue(SS_COPIES, 3);
+	o = SS_COLLATE_GROUP;
+	@call o::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(SO_COLLATE, 0);
+	@call o::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(SO_COLLATE,
+								  0);
+	@call o::MSG_GEN_APPLY();
+	UBSsRead();
+	break;
+    case 494:
+	/* low quality, then text */
+	UBSsSetItem(SS_QUALITY, PQT_LOW);
+	UBSsRead();
+	ubState.UBS_ssVal[15] = ubState.UBS_ssVal[2];
+	o = SS_OUTPUT_TYPE;
+	@call o::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(1, 0);
+	@call o::MSG_GEN_BOOLEAN_GROUP_SEND_STATUS_MSG(1);
+	UBSsRead();
+	break;
+    case 495:
+	/* the options dialog up (the paper's largest width the
+	 * printer's: step 491) */
+	o = SS_CHANGE_BOX;
+	@call o::MSG_GEN_INTERACTION_INITIATE();
+	break;
+    case 496:
+	/* back to PS File, to a file (in the options dialog), applied:
+	 * the paper announced */
+	UBSsSetItem(SS_PRINTER_CHOICE, 0);
+	o = UBSsAppUI(1);
+	if (o)
+	    UBSsSetItem(o, 1);
+	o = SS_CHANGE_BOX;
+	(void) @call o::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+	UBSsRead();
+	break;
+    case 497: {
+	/* the printer's margins */
+	PCMarginParams m;
+
+	memset(&m, 0, sizeof(m));
+	ubState.UBS_ssMargins[4] =
+	    @call ubSs::MSG_SPOOL_SUMMONS_GET_PRINTER_MARGINS(&m);
+	ubState.UBS_ssMargins[0] = m.PCMP_left;
+	ubState.UBS_ssMargins[1] = m.PCMP_top;
+	ubState.UBS_ssMargins[2] = m.PCMP_right;
+	ubState.UBS_ssMargins[3] = m.PCMP_bottom;
+	break;
+    }
+    case 498:
+	/* the options dialog down, then the dialog */
+	o = SS_CHANGE_BOX;
+	(void) @call o::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	(void) @call ubSs::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    case 499:
+	if (ubSs && !UBRealized(ubSs))
+	    ubState.UBS_ss |= 8;
 	break;
     }
 }

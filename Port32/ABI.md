@@ -9595,11 +9595,10 @@ Port32:
 - **Not taken over:** labels (`_LABELS`: the label layout,
   `MSG_PZC_SET_LABEL_COLUMNS`/`_ROWS` have no methods), postcards
   (`_POSTCARDS`), the metric margins of `PZ_PCGEOS` -- the build options
-  of the default spooler. `MSG_GEN_APPLY` with `PZCA_LOAD_SAVE_OPTIONS`
-  marked the application's options changed once the print dialog's
-  `SpoolChangeClass` dialog had been opened; that class comes with the
-  SpoolSummons (not ported), so until then the options are not marked
-  changed, as in the asm without that dialog. The EC fatal error
+  of the default spooler. (`MSG_GEN_APPLY` with `PZCA_LOAD_SAVE_OPTIONS`
+  marks the application's options changed once the print dialog's
+  `SpoolChangeClass` dialog has been opened: section 13ay.) The EC fatal
+  error
   `PAGE_SIZE_CONTROL_MUST_ACT_LIKE_GADGET_TO_INIT` has no number of its
   own yet (0).
 - **Test:** `library.ui.boot.pzc` (`test_ui_boot pzc`, steps 470 to
@@ -9614,6 +9613,94 @@ Port32:
   `SpoolSetDocSize`; `MSG_PZC_SET_MAXIMUM_WIDTH` (the width's maximum);
   the UI's changes reported. `library.spool*` register the UI library,
   which the spooler now imports.
+
+## 13ay. The print dialog (`Library/Spool/UI/uiSpoolSummons*.goc`)
+
+- **Where:** `SpoolSummonsClass` (the print dialog of a PrintControl,
+  `PrintDialogBox`) and `SpoolChangeClass` (its options dialog,
+  `PrinterChangeBox`) of `uiSpoolSummons.asm`,
+  `uiSpoolSummonsExternal.asm`, `uiSpoolSummonsPrint.asm` and
+  `uiSpoolSummonsUtils.asm` are the `.goc` files of the same names
+  beside them; the classes, their instance data (in the order of the
+  `.ui` file: `uic -g` names instance variables by position) and
+  constants are `UI/uiConstant.goh` (a `PROLOG` of `uic -g`, which now
+  makes `PrintUI`, `SpoolErrorBlock` and `Strings` of `UI/uiMain.ui`
+  too). `SizeVerifyDialogClass` is declared there; its methods come with
+  the PrintControl. `spool32.gp` exports `SpoolSummonsClass` (entry 1)
+  and `SpoolChangeClass` (entry 2); `PrintControlClass` and
+  `SpoolApplicationClass` stay skipped.
+- **`.ui` change:** `PrintDialogBox`'s `spoolOptions` was written as a
+  record initializer (`SpoolOptions <SFT_DELETE_FILE, ...>`), which C
+  cannot take; it is `"mask SO_DELETE"`, the same value
+  (`uiPrintControl.ui`).
+- **Messages:** the summons' messages return what the asm returned in
+  registers as C values or structures: `MSG_SPOOL_SUMMONS_GET_PRINT_INFO`
+  fills a `SpoolSummonsPrintInfo` (mode, spool options, retries, copies,
+  timeout), `..._GET_PRINTER_STRINGS` returns the block of names with
+  its size and the current printer, `..._GET_PRINTER_MARGINS` fills a
+  `PCMarginParams` and returns `TRUE` if the driver could not be loaded,
+  `..._GET_PRINTER_OPTIONS` returns 1 on an error. The status and apply
+  messages of the gadgets are declared with the prototypes of their
+  gadgets (`GEN_ITEM_GROUP_STATUS_MSG`, `GEN_VALUE_STATUS_MSG`, ...).
+  `MSG_SPOOL_SUMMONS_FREE_UI_BLOCK_AND_DRIVER` takes the optr of the UI
+  and the driver's 32-bit handle.
+- **Printer drivers:** they are called through `DriverStrategy` with
+  `DriverRegs` (section 7): `DR_PRINT_DRIVER_INFO` and
+  `DR_PRINT_DEVICE_INFO` give pointers (`DR_dsSi`) into the driver, not
+  blocks to lock; `DR_PRINT_GET_MARGINS` gets a PState with the
+  `JobParameters` behind it (`PS_JOB_PARAMS`), zeroed before
+  `DR_PRINT_EVAL_UI` fills it; an escape gets its number in `DR_di`
+  too, which the driver clears when it does not know it
+  (`DR_PRINT_ESC_GET_OUTPUT_FORMAT`: PostScript or PDF for the file's
+  moniker and default name). The last driver freed stays loaded (the
+  cached driver), as in the asm. `UserLoadExtendedDriver` took the
+  PState to set as a `word` (`testAndSetBX`), which cut a 32-bit handle;
+  it is a `dword` now, declared in `ui.goh` for Port32 and exported by
+  `ui32.gp`.
+- **PageSizeControl instance data:** `uic -g` names instance variables
+  by position, and `Include/spool.uih` has the margins as four words;
+  on Port32 `spool.goh` declares them so (`PZCI_marginLeft` ...
+  `PZCI_marginBottom`) and `PZC_MARGINS(pself)` reads them as the
+  `PCMarginParams` `PZCI_margins` was (same layout).
+- **UI library fix:** `MSG_META_GET_INI_CATEGORY` and
+  `MSG_META_GET_HELP_FILE` (`GenClass`) wrote a null after a string
+  that filled the caller's whole buffer (a printer's category of 64
+  bytes into `INI_CATEGORY_BUFFER_SIZE`): one byte past the buffer.
+  They cut the string to the buffer now.
+- **Errors:** `UISpoolErrorBox` shows the strings of `SpoolErrorBlock`
+  in `MSG_GEN_APPLICATION_DO_STANDARD_DIALOG` of the block owner's
+  application. It is called, not sent: its strings are in a block it
+  unlocks afterwards and in a buffer of the stack. The error table
+  (`ErrorArray`) is read as little-endian word pairs (chunk, argument
+  type). The full messages are used only when `[ui] productName` is
+  "Ensemble", as in the asm; otherwise the generic ones.
+- **`PZCA_LOAD_SAVE_OPTIONS`:** the PageSizeControl's apply finds the
+  `SpoolChangeClass` dialog above it (`MSG_GEN_GUP_FIND_OBJECT_OF_CLASS`).
+  When that dialog is built and has been opened (its right bound is not
+  0), it marks the application's options changed
+  (`MSG_GEN_APPLICATION_OPTIONS_CHANGED`), as the asm did.
+- **Not taken over:** the build options of the default spooler only:
+  no labels (`_LABELS`), the unavailable qualities disabled, not hidden;
+  no `_OVERRIDE_DEFAULT_PRINT_QUALITY`, `_SINGLE_PRINT_OPTIONS_INI_CATEGORY`,
+  `_HACK_20_FAX`, `GPC_ONLY`; single-byte printer names (no
+  `ConvPrinterNameToIniCat`). The EC stack borrowing of
+  `SpoolSummonsInitialize` is not needed.
+- **Test:** `library.ui.boot.summons` (`test_ui_boot summons`, steps 490
+  to 499) with `[spool] uiOptions` for the timeout and print to file,
+  and two printers: PostScript (`pscript.geo`, port `FILE`) and an
+  Epson FX-85 (`epson9.geo`). uiboot loads `spool.geo`, copies its
+  `PrintUI` (the resource number from `spool32_res.h`, the block's
+  output a plain object: `PrintControlClass` is not in C yet, so the
+  output's `MSG_PRINT_CONTROL_GET_OUTPUT` and `MSG_PRINT_NOTIFY_PRINT_DB`
+  path is not tested), waits for the spooler's process to attach (it
+  reads `uiOptions` then), finds the summons
+  by its class (entry 1), sets it up as the PrintControl does (driver
+  type, UI level, attributes, page range) and brings it up under its
+  primary. Checked: the default printer and its only quality; the
+  Epson's three qualities; pages 2 to 4, three copies and collating;
+  low quality and text (draft); the options dialog with the paper's
+  largest width; printing to a file (the triggers swapped, the paper
+  announced); the margins; the dialog going down.
 
 ## 14. Open
 

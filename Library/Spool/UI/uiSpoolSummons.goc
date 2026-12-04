@@ -1,0 +1,1211 @@
+/*
+ * uiSpoolSummons.goc -- after uiSpoolSummons.asm: SpoolSummonsClass,
+ * the print dialog of a PrintControl (PrintDialogBox in the PrintUI
+ * resource, uiPrintControl.ui, which the PrintControl duplicates), and
+ * SpoolChangeClass, its options dialog (PrinterChangeBox).
+ *
+ * The summons shows the installed printers of its driver type
+ * (PrinterChoice), the print quality and mode, the page range and the
+ * copies; its options dialog the paper (a PageSizeControl), the
+ * timeout and retries and printing to a file.  When a printer is
+ * chosen its information is read (uiSpoolSummonsPrint.goc) and the UI
+ * set up for it: the printer driver's own UI (if any) is copied into
+ * the dialogs, the modes it has are offered, its options loaded from
+ * its ini category.  Errors are shown in a standard dialog of the
+ * application (UISpoolErrorBox, the strings of SpoolErrorBlock).  The
+ * block's output is the PrintControl: it hears when the dialog comes
+ * up or goes away and when no printer can print.
+ *
+ * Port32 (ABI.md section 13ay):
+ *  - the build options of the default spooler: no labels (_LABELS), the
+ *    unavailable qualities disabled (not _HIDE_UNAVAILABLE_QUALITY_CHOICE),
+ *    no _OVERRIDE_DEFAULT_PRINT_QUALITY, no single options category
+ *    (_SINGLE_PRINT_OPTIONS_INI_CATEGORY), no GPC_ONLY;
+ *  - the error box is called (MF_CALL), not sent: the strings it is
+ *    given are in a block unlocked after it and in a buffer of the
+ *    stack;
+ *  - the EC stack borrowing of SpoolSummonsInitialize is not needed.
+ */
+@include "uiInt.goh"
+#include <initfile.h>
+#include <localize.h>
+#include <string.h>
+
+@classdecl SpoolSummonsClass;
+@classdecl SpoolChangeClass;
+@classdecl SizeVerifyDialogClass;
+/* (the methods of uiSpoolSummonsExternal.goc and uiSpoolSummonsPrint.goc) */
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_INITIALIZE_UI_LEVEL;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PRINT_INFO;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PAPER_SIZE_INFO;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PRINTER_OPTIONS;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_PAGE_RANGE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PAGE_RANGE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_USER_PAGE_RANGE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_USER_PAGE_RANGE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_PRINT_ATTRS;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PRINT_MODE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_DEFAULT_PRINTER;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_PRINTING_TO_FILE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PRINTER_MARGINS;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_PREPEND_APPEND_PAGE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_DRIVER_TYPE;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_DRIVER_TYPE;
+@extern method SpoolSummonsClass, MSG_PRINTER_INSTALLED_REMOVED;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_REQUEST_PRINTER_MONIKER;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_FREE_UI_BLOCK_AND_DRIVER;
+@extern method SpoolSummonsClass, MSG_SPOOL_SUMMONS_GET_PRINTER_STRINGS;
+
+/* ---------------------------------------------------------------------
+ * The dialog coming and going
+ * ------------------------------------------------------------------- */
+
+/* MSG_GEN_GUP_INTERACTION_COMMAND: dismissing (or IC_NULL) resets the
+ * options dialog first, so that changes to its options are undone */
+@method SpoolSummonsClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    (void) pself;
+    if (command == IC_NULL || command == IC_DISMISS)
+	(void) @call SS_OBJ(oself, @PrinterChangeBox)::
+	    MSG_GEN_GUP_INTERACTION_COMMAND(IC_RESET);
+    return @callsuper();
+}
+
+/* SpoolSummonsForcePrinter: the printer selected in the list (its status
+ * message chooses it) */
+static void SpoolSummonsForcePrinter(optr oself, word printer)
+{
+    SSSetItemSelectionStatus(SS_OBJ(oself, @PrinterChoice), printer);
+}
+
+/*
+ * SpoolSummonsInitialize: the printers read if they changed, one chosen;
+ * TRUE if there is none that can print (the output told
+ * MSG_PRINT_CANNOT_PRINT, the dialog disabled)
+ */
+Boolean SpoolSummonsInitialize(optr oself)
+{
+    word def, num;
+    Boolean reset = SpoolSummonsLoadPrinters(oself, &def);
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    PrintControlErrors error;
+    optr out;
+
+    num = p->SSI_numPrinters;
+    if (!num || !p->SSI_numValidPrinters) {
+	error = num ? PCERR_ALL_BAD_PRINTERS : PCERR_NO_PRINTERS;
+	out = ObjBlockGetOutput(OptrToHandle(oself));
+	if (out)
+	    @call out::MSG_PRINT_CANNOT_PRINT(error);
+	@call oself::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	return TRUE;
+    }
+    if (reset) {
+	@call SS_OBJ(oself, @PrinterChoice)::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+								num);
+	SpoolSummonsForcePrinter(oself, def);
+    }
+    @call oself::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    return FALSE;
+}
+
+/*
+ * MSG_GEN_INTERACTION_INITIATE: with a dialog (PCA_USES_DIALOG_BOX) it
+ * comes up (and initializes itself when it opens); without, the default
+ * printer is chosen and the print (or print to file) trigger pressed
+ */
+@method SpoolSummonsClass, MSG_GEN_INTERACTION_INITIATE
+{
+    PrinterOutputModes modes;
+    SpoolSummonsPrinterInfo info;
+    PrintControlErrors error;
+    word def;
+    optr trigger;
+
+    if (pself->SSI_printAttrs & PCA_USES_DIALOG_BOX) {
+	@callsuper();
+	return;
+    }
+    if (SpoolSummonsInitialize(oself))
+	return;
+    pself = SS_INSTANCE(oself);
+    def = pself->SSI_appDefPrinter;
+    if (def == 0xffff)
+	def = pself->SSI_sysDefPrinter;
+    if (def != pself->SSI_currentPrinter) {
+	SpoolSummonsGetPrinterInfo(oself, def, &modes, &info, &error);
+	if (info & SSPI_VALID)
+	    SpoolSummonsForcePrinter(oself, def);
+    }
+    InitPaperSize(oself);
+    trigger = (SS_INSTANCE(oself)->SSI_printerInfo & SSPI_PRINT_TO_FILE)
+	? SS_OBJ(oself, @PrintToFileTrigger) : SS_OBJ(oself, @PrintOKTrigger);
+    @send, forceQueue trigger::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+}
+
+/* MSG_SPOOL_SUMMONS_INITIALIZE: (queued when the dialog opens) */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_INITIALIZE
+{
+    (void) pself;
+    (void) SpoolSummonsInitialize(oself);
+}
+
+/*
+ * NotifyOD: the output of the block's output (the PrintControl's) told
+ * that the print dialog comes or goes (MSG_PRINT_NOTIFY_PRINT_DB)
+ */
+static void NotifyOD(optr oself, PrintControlStatus status)
+{
+    optr pc = ObjBlockGetOutput(OptrToHandle(oself)), dest;
+    EventHandle ev;
+
+    if (!pc)
+	return;
+    dest = @call pc::MSG_PRINT_CONTROL_GET_OUTPUT();
+    ev = @record null::MSG_PRINT_NOTIFY_PRINT_DB(pc, status);
+    @call oself::MSG_GEN_OUTPUT_ACTION(ev, dest);
+}
+
+/* MSG_VIS_OPEN: initialized (queued, first), the output told */
+@method SpoolSummonsClass, MSG_VIS_OPEN
+{
+    (void) pself;
+    @send, forceQueue, insertAtFront oself::MSG_SPOOL_SUMMONS_INITIALIZE();
+    NotifyOD(oself, PCS_PRINT_BOX_VISIBLE);
+    @callsuper();
+}
+
+/* MSG_VIS_CLOSE: the output told */
+@method SpoolSummonsClass, MSG_VIS_CLOSE
+{
+    (void) pself;
+    NotifyOD(oself, PCS_PRINT_BOX_NOT_VISIBLE);
+    @callsuper();
+}
+
+/* MSG_SPEC_UNBUILD: everything cleaned up first */
+@method SpoolSummonsClass, MSG_SPEC_UNBUILD
+{
+    (void) pself;
+    @call oself::MSG_SPOOL_SUMMONS_CLEAN_UP();
+    @callsuper();
+}
+
+/* RemoveFromGCNList: an object of the block off a GCN list of the
+ * application */
+static void RemoveFromGCNList(optr oself, optr obj, word listType)
+{
+    optr app = GeodeGetAppObject(0);
+
+    (void) oself;
+    if (app)
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(obj, listType,
+						   MANUFACTURER_ID_GEOWORKS);
+}
+
+static void DeletePrinterUIState(optr oself);
+
+/* MSG_SPOOL_SUMMONS_CLEAN_UP: the printer names freed, the printer's UI
+ * removed, the controller and the options dialog off the application's
+ * lists, the cached driver freed (and none kept from now on) */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_CLEAN_UP
+{
+    MemHandle h = pself->SSI_printDataHan;
+
+    pself->SSI_printDataHan = 0;
+    if (h)
+	MemFree(h);
+    pself->SSI_backupPrinter = pself->SSI_currentPrinter;
+    pself->SSI_currentPrinter = 0xffff;
+    InitPrinterUI(oself);
+    RemoveFromGCNList(oself, SS_OBJ(oself, @PrinterPageSizeControl),
+		      MGCNLT_ACTIVE_LIST);
+    RemoveFromGCNList(oself, SS_OBJ(oself, @PrinterChangeBox),
+		      GAGCNLT_WINDOWS);
+    SpoolFreeDriver(oself, FREE_DRIVER_IMMEDIATELY);
+    DeletePrinterUIState(oself);
+}
+
+/* ---------------------------------------------------------------------
+ * The options dialog (SpoolChangeClass)
+ * ------------------------------------------------------------------- */
+
+static Boolean SavePrinterUIState(optr summons);
+
+/* MSG_GEN_INTERACTION_INITIATE: the printer's UI state kept (for a
+ * reset), the paper's width limited to the printer's; on an error the
+ * dialog does not come up */
+@method SpoolChangeClass, MSG_GEN_INTERACTION_INITIATE
+{
+    optr summons = SS_OBJ(oself, @PrintDialogBox);
+
+    (void) pself;
+    if (SavePrinterUIState(summons))
+	return;
+    SetPaperSizeMaxWidth(summons);
+    @callsuper();
+}
+
+/* MSG_GEN_APPLY: applied, then the summons applies */
+@method SpoolChangeClass, MSG_GEN_APPLY
+{
+    (void) pself;
+    @callsuper();
+    @call SS_OBJ(oself, @PrintDialogBox)::MSG_GEN_APPLY();
+}
+
+/* MSG_GEN_RESET: the summons resets, then the dialog */
+@method SpoolChangeClass, MSG_GEN_RESET
+{
+    (void) pself;
+    @call SS_OBJ(oself, @PrintDialogBox)::MSG_GEN_RESET();
+    @callsuper();
+}
+
+static void SpoolSummonsAnnouncePaperSize(optr oself);
+
+/*
+ * MSG_GEN_APPLY (of the options dialog): the timeout, retries and flags
+ * kept for a reset, the paper announced.  Not a dialog itself (part of
+ * something larger) and printing to a file without a name yet: the file
+ * dialog comes up as a notification (no cancel)
+ */
+@method SpoolSummonsClass, MSG_GEN_APPLY
+{
+    optr box;
+
+    pself->SSI_backupTimeout = pself->SSI_timeout;
+    pself->SSI_backupRetries = pself->SSI_retries;
+    pself->SSI_backupFlags = pself->SSI_flags;
+    DeletePrinterUIState(oself);
+    SpoolSummonsAnnouncePaperSize(oself);
+    pself = SS_INSTANCE(oself);
+    if (pself->GII_visibility == GIV_DIALOG ||
+	!(pself->SSI_flags & SSF_PRINTING_TO_FILE) ||
+	(pself->SSI_flags & SSF_HAVE_FILE_NAME))
+	return;
+    pself->SSI_flags |= SSF_HAVE_FILE_NAME;
+    @call SS_OBJ(oself, @PrintFileNonACReplyGroup)::MSG_GEN_REMOVE(VUM_NOW,
+							CCF_MARK_DIRTY);
+    box = SS_OBJ(oself, @PrintFileDialogBox);
+    @call box::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call box::MSG_GEN_INTERACTION_SET_TYPE(GIT_NOTIFICATION);
+    @call box::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @call box::MSG_GEN_INTERACTION_INITIATE();
+}
+
+static void ResetPrinterUI(optr oself);
+static void ResetTimeoutRetry(optr oself);
+static void ResetPrintToFile(optr oself);
+
+/* MSG_GEN_RESET (of the options dialog): its UI as it was */
+@method SpoolSummonsClass, MSG_GEN_RESET
+{
+    (void) pself;
+    ResetPrinterUI(oself);
+    DeletePrinterUIState(oself);
+    ResetTimeoutRetry(oself);
+    ResetPrintToFile(oself);
+}
+
+/* MSG_SPOOL_SUMMONS_LOAD_OPTIONS: the options of the printer's category
+ * (each object told: controllers do not pass the message on) */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_LOAD_OPTIONS
+{
+    (void) pself;
+    @call SS_OBJ(oself, @PrinterChangeBox)::MSG_META_LOAD_OPTIONS();
+    @call SS_OBJ(oself, @TimeoutRetryGroup)::MSG_META_LOAD_OPTIONS();
+    @call SS_OBJ(oself, @PrintToOptionsList)::MSG_META_LOAD_OPTIONS();
+}
+
+/* MSG_SPOOL_SUMMONS_SAVE_OPTIONS: saved and committed */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SAVE_OPTIONS
+{
+    (void) pself;
+    @call SS_OBJ(oself, @PrinterChangeBox)::MSG_META_SAVE_OPTIONS();
+    @call SS_OBJ(oself, @TimeoutRetryGroup)::MSG_META_SAVE_OPTIONS();
+    @call SS_OBJ(oself, @PrintToOptionsList)::MSG_META_SAVE_OPTIONS();
+    InitFileCommit();
+}
+
+/* ---------------------------------------------------------------------
+ * A printer chosen
+ * ------------------------------------------------------------------- */
+
+static void InitOptionsCategory(optr oself);
+static void InitTimeoutRetry(optr oself);
+static void InitPrintToFile(optr oself);
+
+/*
+ * MSG_SPOOL_SUMMONS_PRINTER_SELECTED: a new printer: the dialogs set up
+ * for it (its UI, modes, paper, timeout, print to file, its options);
+ * a bad one gets an error box, and the list goes back to the current
+ * printer after it
+ */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_PRINTER_SELECTED
+{
+    PrinterOutputModes modes;
+    SpoolSummonsPrinterInfo info;
+    PrintControlErrors error;
+    optr box;
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == pself->SSI_currentPrinter)
+	return;
+    SpoolSummonsGetPrinterInfo(oself, selection, &modes, &info, &error);
+    if (!(info & SSPI_VALID)) {
+	UISpoolErrorBox(OptrToHandle(oself), error, selection,
+			MSG_SPOOL_SUMMONS_RESET_PRINTER, NULL);
+	return;
+    }
+    pself = SS_INSTANCE(oself);
+    pself->SSI_printerAttrs = modes;
+    pself->SSI_printerInfo = info;
+    pself->SSI_backupPrinter = pself->SSI_currentPrinter;
+    pself->SSI_currentPrinter = selection;
+    InitOptionsCategory(oself);
+    InitPrinterUI(oself);
+    InitPrinterModes(oself);
+    InitPaperSize(oself);
+    InitTimeoutRetry(oself);
+    InitPrintToFile(oself);
+    @call oself::MSG_SPOOL_SUMMONS_LOAD_OPTIONS();
+    box = SS_OBJ(oself, @PrinterChangeBox);
+    @call box::MSG_GEN_APPLY();
+    @send, forceQueue box::MSG_GEN_RESET_TO_INITIAL_SIZE(
+						VUM_DELAYED_VIA_UI_QUEUE);
+    @call SS_OBJ(oself, @PrintDialogBox)::MSG_GEN_RESET_TO_INITIAL_SIZE(
+						VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* InitOptionsCategoryLow: the current printer's name as the ini
+ * category of an object */
+static void InitOptionsCategoryLow(optr oself, optr obj)
+{
+    char name[MAXIMUM_PRINTER_NAME_LENGTH];
+    const char *strings, *s;
+    word printer = SS_INSTANCE(oself)->SSI_currentPrinter, len;
+    char *cat;
+
+    if (printer == 0xffff)
+	return;
+    strings = SSOpenPrintStrings(oself);
+    s = SSGetPrinterCategory(strings, printer, &len);
+    if (len >= sizeof(name))
+	len = sizeof(name) - 1;
+    memcpy(name, s, len);
+    name[len] = 0;
+    SSClosePrintStrings(oself);
+    cat = ObjVarAddData(obj, ATTR_GEN_INIT_FILE_CATEGORY,
+			MAXIMUM_PRINTER_NAME_LENGTH);
+    memcpy(cat, name, len + 1);
+}
+
+/* InitOptionsCategory: the printer's category for the options: the
+ * summons, and the objects hooked into the options dialog */
+static void InitOptionsCategory(optr oself)
+{
+    InitOptionsCategoryLow(oself, oself);
+    InitOptionsCategoryLow(oself, SS_OBJ(oself, @TimeoutRetryGroup));
+    InitOptionsCategoryLow(oself, SS_OBJ(oself, @PrintToOptionsList));
+}
+
+/* MSG_SPOOL_SUMMONS_RESET_PRINTER: (after the error box of a bad
+ * printer) the list back to the current printer */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_RESET_PRINTER
+{
+    (void) response;
+    SSSetItemSelection(SS_OBJ(oself, @PrinterChoice),
+		       pself->SSI_currentPrinter);
+}
+
+/* CopyStringsChunk: a string of the Strings resource appended */
+static char *CopyStringsChunk(char *dest, optr str)
+{
+    const char *s;
+    word len;
+
+    MemLock(OptrToHandle(str));
+    s = LMemDeref(str);
+    len = LMemGetChunkSize(str);
+    if (len)
+	len--;			/* (without the null) */
+    memcpy(dest, s, len);
+    MemUnlock(OptrToHandle(str));
+    dest[len] = 0;
+    return dest + len;
+}
+
+/* the length of a string */
+static word SSStrLen(const char *s)
+{
+    word n = 0;
+
+    while (s[n])
+	n++;
+    return n;
+}
+
+static void SpoolSummonsGetPaperSize(optr oself, word *width, word *height,
+				     word *layout);
+
+/*
+ * SpoolSummonsAnnouncePaperSize: what is to be in the printer ("Paper
+ * in Printer: Letter", or a custom size) as the moniker of
+ * PrinterPaperSize
+ */
+static void SpoolSummonsAnnouncePaperSize(optr oself)
+{
+    /* (resolved at run time: not static) */
+    optr paperTypeStrings[4] = {
+	@PaperInPrinterText, @EnvelopeInPrinterText, @LabelInPrinterText,
+	@PostcardInPrinterText
+    };
+    char buf[MAX_PAPER_STRING_LENGTH + 2 * LOCAL_DISTANCE_BUFFER_SIZE + 64];
+    char *d;
+    word w, h, layout, type, size;
+
+    SpoolSummonsGetPaperSize(oself, &w, &h, &layout);
+    type = (word) (layout & PLP_TYPE);
+    d = CopyStringsChunk(buf, paperTypeStrings[(type >> 1) & 3]);
+    size = SpoolConvertPaperSize(w, h, (PageType) type);
+    if (size != 0xffff)
+	(void) SpoolGetPaperString(d, size, (PageType) type);
+    else {
+	d = CopyStringsChunk(d, @CustomSizeText);
+	(void) LocalDistanceToAscii(d, (WWFixedAsDWord) w << 16,
+				    DU_INCHES_OR_CENTIMETERS,
+				    LocalGetMeasurementType(),
+				    LDF_OMIT_UNITS_STRING);
+	d += SSStrLen(d);
+	d = CopyStringsChunk(d, @CustomSizeByText);
+	(void) LocalDistanceToAscii(d, (WWFixedAsDWord) h << 16,
+				    DU_INCHES_OR_CENTIMETERS,
+				    LocalGetMeasurementType(), 0);
+    }
+    (void) @call SS_OBJ(oself, @PrinterPaperSize)::
+	MSG_GEN_REPLACE_VIS_MONIKER_TEXT(buf, VUM_NOW);
+}
+
+/* ---------------------------------------------------------------------
+ * The printer driver's UI
+ * ------------------------------------------------------------------- */
+
+#define MAIN_INSERTION_POSITION		2
+#define OPTIONS_INSERTION_POSITION	2
+
+/* AddPrinterUIMain: the driver's UI into the print dialog */
+static void AddPrinterUIMain(optr oself, optr ui)
+{
+    @call SS_OBJ(oself, @PrintDialogBox)::MSG_GEN_ADD_CHILD(ui,
+						MAIN_INSERTION_POSITION);
+}
+
+/*
+ * AddPrinterUIOptions: the driver's UI into the options dialog, which is
+ * made usable (fax drivers); on a CGA screen it becomes a dialog of its
+ * own ("More Options"), if it is an interaction
+ */
+static void AddPrinterUIOptions(optr oself, optr ui)
+{
+    optr box = SS_OBJ(oself, @PrinterChangeBox);
+
+    @call box::MSG_GEN_ADD_CHILD(ui, OPTIONS_INSERTION_POSITION);
+    @call box::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    if ((((UserGetDisplayType() >> 8) & DT_DISP_SIZE) >> DT_DISP_SIZE_OFFSET)
+	!= DS_TINY)
+	return;
+    if (!@call ui::MSG_META_IS_OBJECT_IN_CLASS(&GenInteractionClass))
+	return;
+    @call ui::MSG_GEN_INTERACTION_SET_VISIBILITY(GIV_DIALOG);
+    @call ui::MSG_GEN_INTERACTION_SET_ATTRS(GIA_MODAL, 0);
+    @call ui::MSG_GEN_INTERACTION_SET_TYPE(GIT_COMMAND);
+    (void) @call ui::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(@moreOptionsMoniker,
+						      VUM_NOW);
+    @call ui::MSG_GEN_ADD_CHILD(SS_OBJ(oself, @CGAMoreOptionsOKTrigger), 0);
+}
+
+/*
+ * AddPrinterUI: the UI of a printer's driver (DR_PRINT_GET_MAIN_UI or
+ * DR_PRINT_GET_OPTIONS_UI) copied (owned by the block's owner) and added
+ * to the dialog; the driver stays loaded with it
+ */
+static void AddPrinterUI(optr oself, word printer, Boolean options)
+{
+    PrinterInfoStruct *pis;
+    SpoolSummonsPrinterInfo bit = options ? SSPI_UI_IN_OPTIONS_BOX
+					   : SSPI_UI_IN_DIALOG_BOX;
+    MemHandle pstate, dup;
+    GeodeHandle driver;
+    DriverStrategy *strategy;
+    DriverRegs r;
+    optr ui;
+
+    if (printer == 0xffff)
+	return;
+    pis = AccessPrinterInfoStruct(oself, printer);
+    if (!pis)
+	return;
+    if (options)
+	pis->PIS_optionsUI = NullOptr;
+    else
+	pis->PIS_mainUI = NullOptr;
+    if (!(pis->PIS_info & bit))
+	return;
+    if (SpoolLoadDriver(oself, printer, &pstate, &driver, &strategy))
+	return;		/* (EC: SPOOL_SUMMONS_PRINT_DRIVER_MUST_BE_VALID) */
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = pstate;
+    (void) strategy(options ? DR_PRINT_GET_OPTIONS_UI : DR_PRINT_GET_MAIN_UI,
+		    &r);
+    MemFree(pstate);
+    if (!r.DR_cx) {
+	SpoolFreeDriver(oself, driver);
+	return;
+    }
+    dup = ObjDuplicateResource((MemHandle) r.DR_cx,
+			       MemOwner(OptrToHandle(oself)), 0);
+    ui = ConstructOptr(dup, (ChunkHandle) r.DR_dx);
+    if (options)
+	AddPrinterUIOptions(oself, ui);
+    else
+	AddPrinterUIMain(oself, ui);
+    /* (called, not queued: RemovePrinterUIBoth may come first) */
+    @call ui::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    pis = AccessPrinterInfoStruct(oself, printer);
+    pis->PIS_driverHandle = driver;
+    if (options)
+	pis->PIS_optionsUI = ui;
+    else
+	pis->PIS_mainUI = ui;
+}
+
+/* RemovePrinterUI: a printer's UI out of a dialog, freed with the driver
+ * once the input queue is through with it */
+static void RemovePrinterUI(optr oself, word printer, Boolean options)
+{
+    PrinterInfoStruct *pis;
+    GeodeHandle driver;
+    optr ui, parent;
+
+    if (printer == 0xffff)
+	return;
+    pis = AccessPrinterInfoStruct(oself, printer);
+    if (!pis ||
+	!(pis->PIS_info & (options ? SSPI_UI_IN_OPTIONS_BOX
+				   : SSPI_UI_IN_DIALOG_BOX)))
+	return;
+    driver = pis->PIS_driverHandle;
+    ui = options ? pis->PIS_optionsUI : pis->PIS_mainUI;
+    if (!ui)
+	return;
+    parent = options ? SS_OBJ(oself, @PrinterChangeBox)
+		     : SS_OBJ(oself, @PrintDialogBox);
+    @call ui::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @call parent::MSG_GEN_REMOVE_CHILD(ui, 0);
+    pis = AccessPrinterInfoStruct(oself, printer);
+    if (options)
+	pis->PIS_optionsUI = NullOptr;
+    else
+	pis->PIS_mainUI = NullOptr;
+    SpoolFreeDriverAndUIBlock(oself, driver, ui);
+}
+
+/* RemovePrinterUIBoth: a printer's UI out of both dialogs */
+void RemovePrinterUIBoth(optr oself, word printer)
+{
+    RemovePrinterUI(oself, printer, TRUE);
+    RemovePrinterUI(oself, printer, FALSE);
+}
+
+/* InitPrinterUI: the previous printer's UI removed, the current one's
+ * added */
+void InitPrinterUI(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    word current = p->SSI_currentPrinter;
+
+    RemovePrinterUIBoth(oself, p->SSI_backupPrinter);
+    AddPrinterUI(oself, current, TRUE);
+    AddPrinterUI(oself, current, FALSE);
+}
+
+/* ResetPrinterUI: the printer's UI back to the state kept */
+static void ResetPrinterUI(optr oself)
+{
+    MemHandle state = SS_INSTANCE(oself)->SSI_printerUIState, msg;
+    Boolean noUI;
+
+    if (!state)
+	return;
+    (void) MemLock(state);
+    (void) StuffPrinterUI(oself, state, &msg, &noUI);
+    MemUnlock(state);
+}
+
+/* SavePrinterUIState: the printer's UI state kept (none if it has no
+ * UI); TRUE on an error */
+static Boolean SavePrinterUIState(optr summons)
+{
+    MemHandle state = MemAlloc(sizeof(JobParameters), HF_DYNAMIC, HAF_LOCK);
+    MemHandle msg;
+    Boolean noUI, error;
+
+    if (!state)
+	return TRUE;
+    error = EvalPrinterUI(summons, state, &msg, &noUI);
+    if (error || noUI) {
+	if (error && msg)
+	    MemFree(msg);
+	MemFree(state);
+	return error;
+    }
+    SS_INSTANCE(summons)->SSI_printerUIState = state;
+    MemUnlock(state);
+    return FALSE;
+}
+
+/* DeletePrinterUIState: the state kept freed */
+static void DeletePrinterUIState(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    MemHandle state = p->SSI_printerUIState;
+
+    p->SSI_printerUIState = 0;
+    if (state)
+	MemFree(state);
+}
+
+/* ---------------------------------------------------------------------
+ * The print mode and quality
+ * ------------------------------------------------------------------- */
+
+/* the output types (0 graphics, 1 text) */
+static const PrinterOutputModes outputTable[2] = {
+    PRINT_GRAPHICS, PRINT_TEXT
+};
+
+/*
+ * InitPrinterModes: graphics or text, as the application and the
+ * printer can; the choice usable only if both can; neither: an error
+ * (queued) and no printing
+ */
+void InitPrinterModes(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    optr types = SS_OBJ(oself, @OutputTypeChoices);
+    PrinterOutputModes modes = 0;
+    word sel, count = 0;
+    Boolean disable = FALSE;
+
+    if (!p->SSI_printDataHan) {
+	SSEnableDisablePrinting(oself, FALSE);
+	return;
+    }
+    if (p->SSI_printAttrs & PCA_TEXT_MODE)
+	modes |= PRINT_TEXT;
+    if (p->SSI_printAttrs & PCA_GRAPHICS_MODE)
+	modes |= PRINT_GRAPHICS;
+    modes &= p->SSI_printerAttrs;
+    sel = (word) (@call types::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS()
+		  & 1);
+    if (!(outputTable[sel] & modes)) {
+	if (modes & PRINT_GRAPHICS)
+	    sel = 0;
+	else if (modes & PRINT_TEXT)
+	    sel = 1;
+	else {
+	    @send, forceQueue SS_OBJ(oself, @PrintDialogBox)::
+		MSG_SPOOL_SUMMONS_REMOTE_ERROR(PCERR_NO_MODE_AVAIL, 0,
+					       MSG_META_DUMMY);
+	    SSEnableDisablePrinting(oself, TRUE);
+	    return;
+	}
+	@call types::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(sel, 0);
+    }
+    @call types::MSG_GEN_BOOLEAN_GROUP_SEND_STATUS_MSG(sel);
+    if (modes & PRINT_TEXT)
+	count++;
+    if (modes & PRINT_GRAPHICS)
+	count++;
+    SetUsableOrNotUsableObject(types, count > 1);
+    SSEnableDisablePrinting(oself, disable);
+}
+
+/* the modes of each quality (PQT_HIGH, _MEDIUM, _LOW) */
+static const PrinterOutputModes qualityTable[4] = {
+    POM_GRAPHICS_HIGH | POM_TEXT_NLQ, POM_GRAPHICS_MEDIUM,
+    POM_GRAPHICS_LOW | POM_TEXT_DRAFT, 0
+};
+
+/*
+ * ChooseBestOutputMatch: the quality wanted if the modes have it; else
+ * for high the best there is, for low the worst, for medium the best
+ * (a fax: the worst)
+ */
+static word ChooseBestOutputMatch(PrinterDriverType type,
+				  PrinterOutputModes modes, word wanted)
+{
+    word lowest = PQT_HIGH, q;
+
+    for (q = PQT_HIGH; q <= PQT_LOW; q++) {
+	if (!(modes & qualityTable[q]))
+	    continue;
+	if (q == wanted || wanted == PQT_HIGH)
+	    return q;
+	lowest = q;
+    }
+    if (wanted == PQT_LOW)
+	return lowest;
+    /* (the asm's medium case: its "highest" stayed PQT_LOW, and only a
+     * fax took it) */
+    return type == PDT_FACSIMILE ? PQT_LOW : lowest;
+}
+
+/*
+ * MSG_SPOOL_SUMMONS_SET_OUTPUT_TYPE: the qualities the printer has in the
+ * mode enabled; the quality chosen again if it is gone (or always,
+ * without quality controls: the application's default)
+ */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_OUTPUT_TYPE
+{
+    PrinterOutputModes modes = (selectedBooleans & 1) ? PRINT_TEXT
+						      : PRINT_GRAPHICS;
+    PrinterDriverType type = pself->SSI_driverType;
+    PrintControlAttrs attrs = pself->SSI_printAttrs;
+    optr quality = SS_OBJ(oself, @OutputQualityChoices);
+    word old, wanted;
+
+    (void) indeterminateBooleans;
+    (void) changedBooleans;
+    modes &= pself->SSI_printerAttrs;
+    old = @call quality::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    EnableOrDisableObject(SS_OBJ(oself, @HighEntry),
+			  (modes & (POM_GRAPHICS_HIGH | POM_TEXT_NLQ)) != 0);
+    EnableOrDisableObject(SS_OBJ(oself, @MediumEntry),
+			  (modes & POM_GRAPHICS_MEDIUM) != 0);
+    EnableOrDisableObject(SS_OBJ(oself, @LowEntry),
+			  (modes & (POM_GRAPHICS_LOW | POM_TEXT_DRAFT)) != 0);
+    wanted = attrs & PCA_DEFAULT_QUALITY;
+    if (attrs & PCA_QUALITY_CONTROLS) {
+	if (old != GIGS_NONE && old <= PQT_LOW && (modes & qualityTable[old]))
+	    return;
+	if (type == PDT_FACSIMILE)
+	    wanted = DEFAULT_FAX_QUALITY;
+    }
+    SSSetItemSelection(quality, ChooseBestOutputMatch(type, modes, wanted));
+}
+
+/* ---------------------------------------------------------------------
+ * The pages and copies
+ * ------------------------------------------------------------------- */
+
+static void PageOrderEnableDisable(optr oself);
+
+/* AllOrSelectPageRange: "All" if the user's range is the whole
+ * document, else "Selected"; the order and collate options updated */
+static void AllOrSelectPageRange(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    word excl = (p->SSI_firstPage == p->SSI_firstUserPage &&
+		 p->SSI_lastPage == p->SSI_lastUserPage) ? 0 : 1;
+
+    if (excl != p->SSI_pageExcl) {
+	p->SSI_pageExcl = excl;
+	SSSetItemSelection(SS_OBJ(oself, @PageChoices), excl);
+    }
+    PageOrderEnableDisable(oself);
+    CollateEnableDisable(oself);
+}
+
+/* MSG_SPOOL_SUMMONS_SET_PAGE_FROM: the first page; the last one not
+ * before it */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_PAGE_FROM
+{
+    word page = (word) (value >> 16);
+
+    if (stateFlags.GVSFAW_flags & GVSF_OUT_OF_DATE)
+	return;
+    pself->SSI_firstUserPage = page;
+    AllOrSelectPageRange(oself);
+    pself = SS_INSTANCE(oself);
+    if ((sword) page <= (sword) pself->SSI_lastUserPage)
+	return;
+    pself->SSI_lastUserPage = page;
+    SSSetIntegerValue(SS_OBJ(oself, @PageTo), page);
+}
+
+/* MSG_SPOOL_SUMMONS_SET_PAGE_TO: the last page; the first one not after
+ * it */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_PAGE_TO
+{
+    word page = (word) (value >> 16);
+
+    if (stateFlags.GVSFAW_flags & GVSF_OUT_OF_DATE)
+	return;
+    pself->SSI_lastUserPage = page;
+    AllOrSelectPageRange(oself);
+    pself = SS_INSTANCE(oself);
+    if ((sword) page >= (sword) pself->SSI_firstUserPage)
+	return;
+    pself->SSI_firstUserPage = page;
+    SSSetIntegerValue(SS_OBJ(oself, @PageFrom), page);
+}
+
+/* MSG_SPOOL_SUMMONS_SET_PAGE_EXCL: All or Selected; All sets the range to
+ * the whole document */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_PAGE_EXCL
+{
+    word first = pself->SSI_firstPage, last = pself->SSI_lastPage;
+
+    (void) numSelections;
+    (void) stateFlags;
+    pself->SSI_pageExcl = selection;
+    if (selection)
+	return;
+    SSSetIntegerValueStatus(SS_OBJ(oself, @PageFrom), first);
+    SSSetIntegerValueStatus(SS_OBJ(oself, @PageTo), last);
+}
+
+/* MSG_SPOOL_SUMMONS_SET_NUM_COPIES: the copies (at most 255) */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_NUM_COPIES
+{
+    (void) stateFlags;
+    pself->SSI_numCopies = (byte) (value >> 16);
+    CollateEnableDisable(oself);
+}
+
+/*
+ * CollateEnableDisable: collating is possible with more than one copy,
+ * and with page controls only for more than one page
+ */
+void CollateEnableDisable(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    Boolean enable = TRUE;
+
+    if (p->SSI_numCopies == 1)
+	enable = FALSE;
+    else if ((p->SSI_printAttrs & PCA_PAGE_CONTROLS) &&
+	     (sword) p->SSI_lastUserPage <= (sword) p->SSI_firstUserPage)
+	enable = FALSE;
+    EnableOrDisableObject(SS_OBJ(oself, @CopyChoiceCollate), enable);
+}
+
+/* MSG_SPOOL_SUMMONS_SET_COLLATE_MODE: SO_COLLATE (the boolean's
+ * identifier) or not */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_COLLATE_MODE
+{
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    pself->SSI_spoolOptions = (byte) ((pself->SSI_spoolOptions & ~SO_COLLATE)
+				      | (selectedBooleans & SO_COLLATE));
+}
+
+/* PageOrderEnableDisable: the page order options enabled for more than
+ * one page */
+static void PageOrderEnableDisable(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+
+    EnableOrDisableObject(SS_OBJ(oself, @PageOrderOptions),
+			  (sword) p->SSI_lastUserPage >
+			  (sword) p->SSI_firstUserPage);
+}
+
+/* ---------------------------------------------------------------------
+ * Timeout and retries
+ * ------------------------------------------------------------------- */
+
+/* InitTimeoutRetry: the printer driver's timeout (the minimum and the
+ * value), no retries */
+static void InitTimeoutRetry(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    PrinterInfoStruct *pis = AccessPrinterInfoStruct(oself,
+						     p->SSI_currentPrinter);
+    word timeout = pis ? pis->PIS_timeout : 0;
+    optr t = SS_OBJ(oself, @TimeoutValue);
+
+    p = SS_INSTANCE(oself);
+    p->SSI_timeout = timeout;
+    p->SSI_retries = 0;
+    SSSetMinimumValue(t, timeout);
+    SSSetIntegerValue(t, timeout);
+    SSSetIntegerValue(SS_OBJ(oself, @RetryValue), 0);
+}
+
+/* ResetTimeoutRetry: the values kept by the last apply */
+static void ResetTimeoutRetry(optr oself)
+{
+    SpoolSummonsInstance *p = SS_INSTANCE(oself);
+    word timeout = p->SSI_backupTimeout, retries = p->SSI_backupRetries;
+
+    SSSetIntegerValue(SS_OBJ(oself, @TimeoutValue), timeout);
+    SSSetIntegerValue(SS_OBJ(oself, @RetryValue), retries);
+}
+
+/* MSG_SPOOL_SUMMONS_SET_TIMEOUT: the timeout (seconds) */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_TIMEOUT
+{
+    (void) stateFlags;
+    pself->SSI_timeout = (word) (value >> 16);
+}
+
+/* MSG_SPOOL_SUMMONS_SET_RETRY: the retries */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_RETRY
+{
+    (void) stateFlags;
+    pself->SSI_retries = (byte) (value >> 16);
+}
+
+/* ---------------------------------------------------------------------
+ * Printing to a file
+ * ------------------------------------------------------------------- */
+
+static void InitPrintFileFormat(optr oself);
+
+/*
+ * InitPrintToFile: "File" enabled if the printer can print to a file,
+ * "Printer" unless its port is a file; the default chosen, the file's
+ * format the driver's
+ */
+static void InitPrintToFile(optr oself)
+{
+    SpoolSummonsPrinterInfo info = SS_INSTANCE(oself)->SSI_printerInfo;
+
+    EnableOrDisableObject(SS_OBJ(oself, @PrintToFileEntry),
+			  (info & SSPI_CAPABLE_TO_FILE) != 0);
+    EnableOrDisableObject(SS_OBJ(oself, @PrintToPrinterEntry),
+			  !(info & SSPI_PRINT_TO_FILE));
+    SSSetItemSelectionStatus(SS_OBJ(oself, @PrintToOptionsList),
+			     (info & (SSPI_PRINT_TO_FILE |
+				      SSPI_DEF_PRINT_TO_FILE)) ? 1 : 0);
+    InitPrintFileFormat(oself);
+}
+
+/*
+ * InitPrintFileFormat: the format of the file (PostScript, or PDF if the
+ * driver says so: DR_PRINT_ESC_GET_OUTPUT_FORMAT) as the moniker of the
+ * raw format, and its default name, unless the user typed one
+ */
+static void InitPrintFileFormat(optr oself)
+{
+    PrinterOutputFormat format = POF_POSTSCRIPT;
+    MemHandle pstate;
+    GeodeHandle driver;
+    DriverStrategy *strategy;
+    DriverRegs r;
+    optr text = SS_OBJ(oself, @PrintFileNameText);
+
+    if (!SpoolLoadDriver(oself, SS_INSTANCE(oself)->SSI_currentPrinter,
+			 &pstate, &driver, &strategy)) {
+	memset(&r, 0, sizeof(r));
+	r.DR_bx = pstate;
+	r.DR_di = DR_PRINT_ESC_GET_OUTPUT_FORMAT;
+	if (!strategy(DR_PRINT_ESC_GET_OUTPUT_FORMAT, &r) && r.DR_di &&
+	    (word) r.DR_ax == POF_PDF)
+	    format = POF_PDF;
+	MemFree(pstate);
+	SpoolFreeDriver(oself, driver);
+    }
+    (void) @call SS_OBJ(oself, @PrintFileFormatRawEntry)::
+	MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
+	    format == POF_PDF ? SS_OBJ(oself, @PrintFilePDFFormat)
+			      : SS_OBJ(oself, @PrintFilePostScriptFormat),
+	    VUM_DELAYED_VIA_UI_QUEUE);
+    /* (a name the user edited stays, even an empty one) */
+    if (@call text::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE())
+	return;
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_OPTR(
+	format == POF_PDF ? SS_OBJ(oself, @PrintFilePDFName)
+			  : SS_OBJ(oself, @PrintFilePostScriptName), 0);
+    @call text::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+}
+
+/* ResetPrintToFile: printing to a file as at the last apply */
+static void ResetPrintToFile(optr oself)
+{
+    SSSetItemSelectionStatus(SS_OBJ(oself, @PrintToOptionsList),
+			     (SS_INSTANCE(oself)->SSI_backupFlags &
+			      SSF_PRINTING_TO_FILE) ? 1 : 0);
+}
+
+/*
+ * MSG_SPOOL_SUMMONS_SET_PRINT_TO_FILE: to the printer (0) or a file (1):
+ * the timeout and retries only for a printer; the print to file trigger
+ * instead of the print trigger (the old one away first, so that the
+ * dialog does not get too wide)
+ */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_SET_PRINT_TO_FILE
+{
+    Boolean toFile = selection != 0;
+
+    (void) numSelections;
+    (void) stateFlags;
+    pself->SSI_flags &= ~(SSF_PRINTING_TO_FILE | SSF_HAVE_FILE_NAME);
+    if (toFile)
+	pself->SSI_flags |= SSF_PRINTING_TO_FILE;
+    EnableOrDisableObject(SS_OBJ(oself, @TimeoutRetryGroup), !toFile);
+    SetUsableOrNotUsableObject(SS_OBJ(oself, @PrintOKTrigger), !toFile);
+    SetUsableOrNotUsableObject(SS_OBJ(oself, @PrintToFileTrigger), toFile);
+}
+
+/* ---------------------------------------------------------------------
+ * The paper
+ * ------------------------------------------------------------------- */
+
+/* InitPaperSize: the default page size to the PageSizeControl */
+void InitPaperSize(optr oself)
+{
+    PageSizeReport psr;
+
+    SpoolGetDefaultPageSizeInfo(&psr);
+    @call SS_OBJ(oself, @PrinterPageSizeControl)::MSG_PZC_SET_PAGE_SIZE(&psr);
+}
+
+/* SetPaperSizeMaxWidth: the current printer's paper width as the
+ * PageSizeControl's largest width */
+void SetPaperSizeMaxWidth(optr summons)
+{
+    PrinterInfoStruct *pis =
+	AccessPrinterInfoStruct(summons,
+				SS_INSTANCE(summons)->SSI_currentPrinter);
+    word width;
+
+    if (!pis)
+	return;
+    width = pis->PIS_maxWidth;
+    @call SS_OBJ(summons, @PrinterPageSizeControl)::MSG_PZC_SET_MAXIMUM_WIDTH(
+							(dword) width);
+}
+
+/* SpoolSummonsGetPaperSize: the PageSizeControl's width, height and
+ * layout */
+static void SpoolSummonsGetPaperSize(optr oself, word *width, word *height,
+				     word *layout)
+{
+    PageSizeReport psr;
+
+    memset(&psr, 0, sizeof(psr));
+    @call SS_OBJ(oself, @PrinterPageSizeControl)::MSG_PZC_GET_PAGE_SIZE(&psr);
+    *width = (word) psr.PSR_width;
+    *height = (word) psr.PSR_height;
+    *layout = psr.PSR_layout.PL_paper;
+}
+
+/* ---------------------------------------------------------------------
+ * Errors
+ * ------------------------------------------------------------------- */
+
+/* MSG_SPOOL_SUMMONS_REMOTE_ERROR: an error box (for the PrintControl),
+ * about the current printer */
+@method SpoolSummonsClass, MSG_SPOOL_SUMMONS_REMOTE_ERROR
+{
+    (void) printerNum;
+    UISpoolErrorBox(OptrToHandle(oself), error, pself->SSI_currentPrinter,
+		    msg, NULL);
+}
+
+/* IsEnsemble: TRUE if [ui] productName is "Ensemble" (the full error
+ * messages; else the generic ones for some) */
+static Boolean IsEnsemble(void)
+{
+    static const char ensemble[] = "Ensemble";
+    char name[sizeof(ensemble) + 1];
+    word len;
+
+    if (InitFileReadStringBuffer("ui", "productName", name, sizeof(name),
+				 &len))
+	return FALSE;
+    name[sizeof(name) - 1] = 0;
+    return memcmp(name, ensemble, sizeof(ensemble)) == 0;
+}
+
+#define STRING_BUFFER_SIZE		100
+#define MAX_PRINT_CATEGORY_LENGTH	50
+
+/*
+ * ErrorGetFirstArgument: the first argument of an error's string: none,
+ * the word "device" or "driver" (a field missing in the ini file), the
+ * printer's name or its driver's
+ */
+static const char *ErrorGetFirstArgument(MemHandle block,
+					 ErrorArgumentType type,
+					 word printer, char *buf)
+{
+    optr summons = ConstructOptr(block, OptrToChunk(@PrintDialogBox));
+    const char *strings, *name;
+    word len;
+
+    switch (type) {
+    case 0:
+	return NULL;
+    case EAT_DEVICE_FIELD:
+	return "device";
+    case EAT_DRIVER_FIELD:
+	return "driver";
+    }
+    buf[0] = 0;
+    if (!SS_INSTANCE(summons)->SSI_printDataHan ||
+	printer >= SS_INSTANCE(summons)->SSI_numPrinters)
+	return buf;
+    strings = SSOpenPrintStrings(summons);
+    name = SSGetPrinterCategory(strings, printer, &len);
+    if (type == EAT_PRINTER_NAME) {
+	if (len > MAX_PRINT_CATEGORY_LENGTH)
+	    len = MAX_PRINT_CATEGORY_LENGTH;
+	memcpy(buf, name, len);
+	buf[len] = 0;
+    } else if (InitFileReadStringBuffer(name, "driver", buf,
+					STRING_BUFFER_SIZE, &len))
+	buf[0] = 0;
+    SSClosePrintStrings(summons);
+    return buf;
+}
+
+/*
+ * UISpoolErrorBox: the error in a standard dialog of the application of
+ * the block's owner; msg (not MSG_META_DUMMY) to the block's
+ * PrintDialogBox when it is answered.  The second argument is the name
+ * of the preferences manager.
+ */
+void UISpoolErrorBox(MemHandle block, PrintControlErrors error,
+		     word printer, Message msg, const char *external)
+{
+    char buf[STRING_BUFFER_SIZE];
+    MemHandle strings = OptrToHandle(@ErrorArray);
+    const byte *array;
+    const char *str, *arg1 = NULL;
+    ChunkHandle ch;
+    ErrorArgumentType type;
+    optr app = GeodeGetAppObject(MemOwner(block)), finish;
+    Boolean generic = !IsEnsemble();
+
+    (void) MemLock(strings);
+    if (generic && error == PCERR_NO_PRINTERS)
+	str = LMemDeref(@ErrorNoPrintersGeneric);
+    else if (generic && error == PCERR_FAIL_FILE_CREATE)
+	str = LMemDeref(@ErrorFailFileCreateGeneric);
+    else if (error == PCERR_EXTERNAL) {
+	str = external;
+	msg = MSG_META_DUMMY;
+    } else {
+	array = (const byte *) LMemDeref(@ErrorArray) + error;
+	ch = (ChunkHandle) (array[0] | (array[1] << 8));
+	type = (ErrorArgumentType) (array[2] | (array[3] << 8));
+	arg1 = ErrorGetFirstArgument(block, type, printer, buf);
+	str = LMemDerefHandles(strings, ch);
+    }
+    finish = msg == MSG_META_DUMMY ? NullOptr
+				   : ConstructOptr(block,
+						   OptrToChunk(@PrintDialogBox));
+    if (app && str)
+	@call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(msg, finish, NULL,
+		NULL, LMemDeref(@PreferenceManagerName), (char *) arg1,
+		(char *) str,
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(strings);
+}
