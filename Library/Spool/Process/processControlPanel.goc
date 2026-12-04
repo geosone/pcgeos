@@ -1,0 +1,951 @@
+/*
+ * processControlPanel.goc -- the printer control panel (the C port of
+ * processControlPanel.asm): the "Printer Status" dialog of the spooler's
+ * application (PrinterControlPanel, UI/uiPrinterControlPanel.ui), with a
+ * list of the printers of the ini file and, for the one chosen, the jobs
+ * of its queue (document, program, pages, minutes waiting or
+ * "Printing"), and triggers that make the selected job the next or the
+ * last one or cancel it.  MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL brings it
+ * up; while it is up, its data is in an LMem block of the process
+ * (printerControlPanelBlock) and a timer updates the minutes.
+ *
+ * Port32 (Port32/ABI.md section 13ba):
+ *   - the express menu's "Printer Status" trigger (SpoolEMOMClass,
+ *     MSG_EMOM_INITIALIZE_ITEM: SpoolExpressMenuControlItemCreated)
+ *     needs the express menu object manager (EMObjectManagerClass,
+ *     Library/User/UI/uiEMOM.asm), which is not ported yet: the panel
+ *     comes up by MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL from an
+ *     application (as from the file manager's printer folder);
+ *   - a job's moniker is a gstring moniker built from the asm's
+ *     template, byte by byte (the gstring format is that of DOS16); the
+ *     moniker header is VisCreateMonikerChunk's (VMDT_GSTRING);
+ *   - the text of the jobs uses the font of a gstate of the screen when
+ *     the panel has none yet (the asm asked the panel before it was
+ *     built: MSG_VIS_VUP_CREATE_GSTATE).
+ */
+#include <geos.h>
+#include <heap.h>
+#include <geode.h>
+@include "processInt.goh"
+@include <Objects/gItemC.goh>
+@include <Objects/gSysC.goh>
+#include <string.h>
+#include <object.h>
+#include "spoolLocal.h"
+
+/* ---------------------------------------------------------------------
+ * The template of a job's moniker (PCPMonikerStart): per column a clip
+ * rectangle and a text, the text followed by room for it (GR_NULL_OP);
+ * the gstring format of DOS16, words little-endian
+ * ------------------------------------------------------------------- */
+
+#define CLIP_SIZE		11	/* OpSetClipRect */
+#define TEXT_SIZE		7	/* OpDrawText, before the string */
+#define FIELD_HEAD		(CLIP_SIZE + TEXT_SIZE)
+#define NAME_ROOM		FILE_LONGNAME_LENGTH
+#define STATUS_ROOM		PRINTER_STATUS_MAX_LEN
+
+#define PCPM_DOC_NAME_OFFSET	0
+#define PCPM_PARENT_NAME_OFFSET	(PCPM_DOC_NAME_OFFSET + FIELD_HEAD + NAME_ROOM)
+#define PCPM_NUM_PAGES_OFFSET	(PCPM_PARENT_NAME_OFFSET + FIELD_HEAD + \
+				 NAME_ROOM)
+#define PCPM_TIME_IN_QUEUE_OFFSET (PCPM_NUM_PAGES_OFFSET + FIELD_HEAD + \
+				 STATUS_ROOM)
+#define PCPM_END_OFFSET		(PCPM_TIME_IN_QUEUE_OFFSET + FIELD_HEAD + \
+				 STATUS_ROOM)
+#define PCPM_MONIKER_SIZE	(PCPM_END_OFFSET + 1)
+
+#define SIMPLE_UI_WIDTH		160
+#define CLIP_SPACE		5
+#define NUMBER_BUFFER_SIZE	12
+
+/* a column's offsets: right edges of the four columns, each starting at
+ * the previous one's (SpoolPushMonikerOffsets) */
+typedef struct {
+    sword	MO_right[4];
+} MonikerOffsets;
+
+/* the strings of the title and of the empty list (SpoolTitleCallBack,
+ * SpoolEmptyCallBack) */
+typedef optr SpoolNonJobStrings[4];
+
+static void PutWord(byte *p, word w)
+{
+    p[0] = (byte) w;
+    p[1] = (byte) (w >> 8);
+}
+
+/* the template, the clip rectangles as high as the font */
+static void InitMoniker(byte *gs)
+{
+    static const word fields[4] = {
+	PCPM_DOC_NAME_OFFSET, PCPM_PARENT_NAME_OFFSET,
+	PCPM_NUM_PAGES_OFFSET, PCPM_TIME_IN_QUEUE_OFFSET
+    };
+    word i;
+    byte *f;
+
+    memset(gs, GR_NULL_OP, PCPM_MONIKER_SIZE);
+    for (i = 0; i < 4; i++) {
+	f = gs + fields[i];
+	f[0] = GR_SET_CLIP_RECT;
+	PutWord(f + 1, PCT_REPLACE);
+	PutWord(f + 3, 0);
+	PutWord(f + 5, 0);
+	PutWord(f + 7, 0);
+	PutWord(f + 9, monikerHeight);
+	f[CLIP_SIZE] = GR_DRAW_TEXT;
+	PutWord(f + CLIP_SIZE + 1, 0);
+	PutWord(f + CLIP_SIZE + 3, 0);
+	PutWord(f + CLIP_SIZE + 5, 0);
+    }
+    gs[PCPM_END_OFFSET] = GR_END_GSTRING;
+}
+
+/* SpoolPushMonikerOffsets: the columns from a left edge (the title and
+ * the empty list are 2 pixels to the right, as the asm's "HACK") */
+static void MonikerColumns(MonikerOffsets *mo, sword left)
+{
+    sword right = (sword) (left + avgFontWidth * 60);
+    sword eight = (sword) (avgFontWidth * 8);
+
+    mo->MO_right[3] = right;			/* far right (60 x) */
+    mo->MO_right[2] = (sword) (right - eight);	/* 4th column (52 x) */
+    mo->MO_right[1] = (sword) (right - 2 * eight);	/* 3rd (44 x) */
+    mo->MO_right[0] = (sword) (right - 4 * eight);	/* 2nd (26 x) */
+}
+
+/* SpoolCopyStringToMoniker: a string into a column (from left to the
+ * next column's left edge); "-" for an empty one.  Simple UI: a column
+ * beyond the moniker's width draws nothing. */
+static void CopyStringToMoniker(byte *gs, word field, const char *s,
+				sword left, sword next)
+{
+    byte *f = gs + field;
+    word n = 0;
+
+    if ((uiOptions & SUIO_SIMPLE) && left >= SIMPLE_UI_WIDTH) {
+	memset(f, GR_NULL_OP, FIELD_HEAD);
+	return;
+    }
+    PutWord(f + 3, (word) left);
+    PutWord(f + 7, (word) (next - CLIP_SPACE));
+    while (s[n] && n < (field >= PCPM_NUM_PAGES_OFFSET ? STATUS_ROOM
+			: NAME_ROOM)) {
+	f[FIELD_HEAD + n] = (byte) s[n];
+	n++;
+    }
+    if (!n) {
+	f[FIELD_HEAD] = '-';
+	n = 1;
+    }
+    PutWord(f + CLIP_SIZE + 1, (word) left);
+    PutWord(f + CLIP_SIZE + 3, 0);
+    PutWord(f + CLIP_SIZE + 5, n);
+}
+
+/* SpoolCopyStringsString: a string of the Strings resource */
+static void CopyStringsString(char *buf, word size, optr str)
+{
+    const char *s;
+    word n = 0;
+
+    MemLock(OptrToHandle(str));
+    s = LMemDeref(str);
+    while (s[n] && n < size - 1) {
+	buf[n] = s[n];
+	n++;
+    }
+    buf[n] = 0;
+    MemUnlock(OptrToHandle(str));
+}
+
+/* SpoolCopyNumberToMoniker: a number (and " min") into a column */
+static void CopyNumberToMoniker(byte *gs, word field, word value,
+				Boolean minutes, sword left, sword next)
+{
+    char buf[NUMBER_BUFFER_SIZE + 8];
+    word n;
+
+    n = UtilHex32ToAscii(buf, value, UHTAF_NULL_TERMINATE);
+    if (minutes) {
+	buf[n++] = ' ';
+	CopyStringsString(buf + n, (word) (sizeof(buf) - n), @minutesString);
+    }
+    CopyStringToMoniker(gs, field, buf, left, next);
+}
+
+/* ---------------------------------------------------------------------
+ * The panel's data (printerControlPanelBlock)
+ * ------------------------------------------------------------------- */
+
+#define PCP_DATA(p)	(&(p)->PCPLH_data)
+
+/* SpoolControlPanelAccessBlock: the block locked */
+static PrinterControlPanelLMemHeader *AccessBlock(void)
+{
+    return MemLock(printerControlPanelBlock);
+}
+
+static void ReleaseBlock(void)
+{
+    MemUnlock(printerControlPanelBlock);
+}
+
+/* CheckPanelBlock: the panel is up */
+static Boolean CheckPanelBlock(void)
+{
+    return printerControlPanelBlock != 0;
+}
+
+/* SpoolGetNumberOfPrinters */
+static word GetNumberOfPrinters(void)
+{
+    word n = PCP_DATA(AccessBlock())->PCP_numberOfPrinters;
+
+    ReleaseBlock();
+    return n;
+}
+
+/* SpoolSetPrinterIndex, SpoolGetPrinterIndex */
+static void SetPrinterIndex(word n)
+{
+    PCP_DATA(AccessBlock())->PCP_currentPrinter = n;
+    ReleaseBlock();
+}
+
+static word GetPrinterIndex(void)
+{
+    word n = PCP_DATA(AccessBlock())->PCP_currentPrinter;
+
+    ReleaseBlock();
+    return n;
+}
+
+/* SpoolGetNumberOfJobs */
+static word GetNumberOfJobs(void)
+{
+    word n = PCP_DATA(AccessBlock())->PCP_numberOfJobs;
+
+    ReleaseBlock();
+    return n;
+}
+
+/* SpoolSetSelectedJobInfo */
+static void SetSelectedJobInfo(byte info)
+{
+    PCP_DATA(AccessBlock())->PCP_selectedJobInfo = info;
+    ReleaseBlock();
+}
+
+/* SpoolGetPtrToPrinterElement: the printer's element (the block left
+ * locked: ReleaseBlock), NULL if there is none */
+static BasicPrinterInfo *GetPrinterElement(word n)
+{
+    PrinterControlPanelLMemHeader *p = AccessBlock();
+    ChunkHandle list = PCP_DATA(p)->PCP_printerList;
+    word size;
+
+    if (!list || n >= ChunkArrayGetCountHandles(printerControlPanelBlock,
+						 list))
+	return NULL;
+    return ChunkArrayElementToPtrHandles(printerControlPanelBlock, list, n,
+					 &size);
+}
+
+/* SpoolGetPortInfoByIndex: the printer's port; FALSE if none */
+static Boolean GetPortInfoByIndex(word n, PrintPortInfo *port)
+{
+    BasicPrinterInfo *b = GetPrinterElement(n);
+
+    if (b)
+	*port = b->BPI_portInfo;
+    ReleaseBlock();
+    return b != NULL;
+}
+
+/* SpoolGetCurrentPrinterPortInfo */
+static Boolean GetCurrentPrinterPortInfo(PrintPortInfo *port)
+{
+    return GetPortInfoByIndex(GetPrinterIndex(), port);
+}
+
+/* SpoolInitPrinterList: an empty printer list */
+static void InitPrinterList(void)
+{
+    PrinterControlPanelLMemHeader *p = AccessBlock();
+    ChunkHandle list;
+
+    list = ChunkArrayCreate(printerControlPanelBlock,
+			    sizeof(BasicPrinterInfo), 0, 0);
+    p = MemDeref(printerControlPanelBlock);
+    PCP_DATA(p)->PCP_printerList = list;
+    PCP_DATA(p)->PCP_numberOfPrinters = 0;
+    PCP_DATA(p)->PCP_currentPrinter = (word) -1;
+    ReleaseBlock();
+}
+
+/* SpoolDestroyPrinterList */
+static void DestroyPrinterList(void)
+{
+    PrinterControlPanelLMemHeader *p = AccessBlock();
+    ChunkHandle list = PCP_DATA(p)->PCP_printerList;
+
+    if (list) {
+	ChunkArrayZeroHandles(printerControlPanelBlock, list);
+	LMemFreeHandles(printerControlPanelBlock, list);
+	p = MemDeref(printerControlPanelBlock);
+	PCP_DATA(p)->PCP_printerList = 0;
+    }
+    ReleaseBlock();
+}
+
+/* SpoolAddPrinterToList */
+static void AddPrinterToList(const char *name, PrinterPortType type,
+			     word portNum)
+{
+    PrinterControlPanelLMemHeader *p = AccessBlock();
+    BasicPrinterInfo *b;
+    word n = 0;
+
+    b = ChunkArrayAppendHandles(printerControlPanelBlock,
+				PCP_DATA(p)->PCP_printerList, 0);
+    memset(b, 0, sizeof(*b));
+    b->BPI_portInfo.PPI_type = type;
+    b->BPI_portInfo.PPI_params.PP_parallel.PPP_portNum =
+	(ParallelPortNum) portNum;
+    while (name[n] && n < sizeof(b->BPI_nameString) - 1) {
+	b->BPI_nameString[n] = name[n];
+	n++;
+    }
+    p = MemDeref(printerControlPanelBlock);
+    PCP_DATA(p)->PCP_numberOfPrinters++;
+    ReleaseBlock();
+}
+
+/* SpoolGetPortNumberType: the port of a port string of the ini file
+ * ("LPT1", "COM2", "FILE", "CUSTOM", else nothing) */
+static PrinterPortType GetPortNumberType(const char *port, word *num)
+{
+    word n = (word) ((port[3] - '0' - 1) * 2);
+
+    if (port[0] == 'L') {
+	*num = (word) (n + PARALLEL_LPT1);
+	return PPT_PARALLEL;
+    }
+    if (port[1] == 'U') {
+	*num = 0;
+	return PPT_CUSTOM;
+    }
+    if (port[0] == 'C') {
+	*num = (word) (n + SERIAL_COM1);
+	return PPT_SERIAL;
+    }
+    *num = 0;
+    return port[0] == 'F' ? PPT_FILE : PPT_NOTHING;
+}
+
+/* SpoolAddPrinterFromInitFile: the printer of the category, unless it
+ * prints only to a file (or has no port) */
+#define PORT_STRING_LENGTH	32
+
+static void AddPrinterFromInitFile(const char *printer)
+{
+    char port[PORT_STRING_LENGTH];
+    word size, num;
+    PrinterPortType type;
+
+    if (InitFileReadStringBuffer(printer, "port", port,
+				 PORT_STRING_LENGTH |
+				 (IFCC_UPCASE << IFRF_CHAR_CONVERT_OFFSET),
+				 &size))
+	return;
+    type = GetPortNumberType(port, &num);
+    if (type == PPT_FILE)
+	return;
+    AddPrinterToList(printer, type, num);
+}
+
+/* SpoolGetQueueInfoForPrinter: the IDs of the printer's jobs (a block,
+ * *count of them); 0 if there are none */
+static MemHandle GetQueueInfoForPrinter(word n, word *count)
+{
+    BasicPrinterInfo *b = GetPrinterElement(n);
+    SpoolInfoQueueParams q;
+    PrintPortInfo port;
+    char name[PRINTER_NAME_PORT_LENGTH];
+
+    *count = 0;
+    if (!b) {
+	ReleaseBlock();
+	return 0;
+    }
+    port = b->BPI_portInfo;
+    memcpy(name, b->BPI_nameString, sizeof(name));
+    ReleaseBlock();
+    memset(&q, 0, sizeof(q));
+    q.SIQP_portInfo = &port;
+    if (SpoolInfoQueueForPrinter(&q, name) != SPOOL_OPERATION_SUCCESSFUL)
+	return 0;
+    *count = q.SIQP_retNumJobs;
+    return q.SIQP_retBlock;
+}
+
+/* SpoolInitPrinterIndex: the default printer, or the first printer with
+ * jobs; FALSE if there are no printers */
+static Boolean InitPrinterIndex(word *index)
+{
+    word num = GetNumberOfPrinters(), i, count;
+    MemHandle mh;
+    int def;
+
+    if (!num) {
+	*index = GetPrinterIndex();
+	return FALSE;
+    }
+    def = SpoolGetDefaultPrinter();
+    SetPrinterIndex((word) def);
+    if (num > 1)
+	for (i = 0; i < num; i++) {
+	    mh = GetQueueInfoForPrinter(i, &count);
+	    if (!mh)
+		continue;
+	    MemFree(mh);
+	    if (!count)
+		continue;
+	    SetPrinterIndex(i);
+	    break;
+	}
+    *index = GetPrinterIndex();
+    return TRUE;
+}
+
+/* ---------------------------------------------------------------------
+ * The jobs list
+ * ------------------------------------------------------------------- */
+
+/* SpoolPanelTriggerEnableDisable: the trigger not enabled if one of the
+ * flags is set */
+static void TriggerEnableDisable(optr trigger, byte info, byte flags,
+				 VisUpdateMode mode)
+{
+    if (info & flags)
+	@send trigger::MSG_GEN_SET_NOT_ENABLED(mode);
+    else
+	@send trigger::MSG_GEN_SET_ENABLED(mode);
+}
+
+/* SpoolPanelSetStateOfJobTriggers: what can be done with the selected
+ * job */
+static void SetStateOfJobTriggers(void)
+{
+    byte info = PCP_DATA(AccessBlock())->PCP_selectedJobInfo;
+
+    ReleaseBlock();
+    TriggerEnableDisable(@FrontJobTrigger, info,
+			 SJI_NEXT | SJI_NONE | SJI_PRINTING,
+			 VUM_DELAYED_VIA_UI_QUEUE);
+    TriggerEnableDisable(@BackJobTrigger, info,
+			 SJI_LAST | SJI_NONE | SJI_PRINTING,
+			 VUM_DELAYED_VIA_UI_QUEUE);
+    TriggerEnableDisable(@CancelJobTrigger, info, SJI_NONE, VUM_NOW);
+}
+
+/* SpoolCalcSelectedJobInfoFromID: where the job is in its queue */
+static byte CalcSelectedJobInfoFromID(word jobID)
+{
+    SpoolInfoParams sip;
+    PrintPortInfo port;
+    word *ids, n, i;
+    byte info = 0;
+
+    if (jobID == GIGS_NONE || !GetCurrentPrinterPortInfo(&port))
+	return SJI_NONE;
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_queueParams.SIQP_portInfo = &port;
+    if (SpoolInfo(SIT_QUEUE_INFO, &sip) != SPOOL_OPERATION_SUCCESSFUL)
+	return SJI_NONE;
+    n = sip.SIP_queueParams.SIQP_retNumJobs;
+    if (!n)
+	return SJI_NONE;
+    ids = MemLock(sip.SIP_queueParams.SIQP_retBlock);
+    for (i = 0; i < n && ids[i] != jobID; i++)
+	;
+    if (i == n)
+	info = SJI_NONE;
+    else {
+	if (i == 0)
+	    info |= SJI_PRINTING;
+	if (i == 1)
+	    info |= SJI_NEXT;
+	if (i == n - 1)
+	    info |= SJI_LAST;
+    }
+    MemFree(sip.SIP_queueParams.SIQP_retBlock);
+    return info;
+}
+
+/* SpoolCopyVisMoniker: the gstring as the object's moniker */
+static void CopyVisMoniker(optr obj, const byte *gs, VisUpdateMode mode)
+{
+    word width = (uiOptions & SUIO_SIMPLE) ? SIMPLE_UI_WIDTH : 0;
+
+    (void) @call obj::MSG_GEN_REPLACE_VIS_MONIKER(mode, 0, width,
+						  PCPM_MONIKER_SIZE,
+						  VMDT_GSTRING, VMST_FPTR,
+						  (VisMonikerSource) gs);
+}
+
+/* SpoolCreateNonJobString: the title or the "None" entry */
+static void CreateNonJobString(byte *gs, const SpoolNonJobStrings strs)
+{
+    static const word fields[4] = {
+	PCPM_DOC_NAME_OFFSET, PCPM_PARENT_NAME_OFFSET,
+	PCPM_NUM_PAGES_OFFSET, PCPM_TIME_IN_QUEUE_OFFSET
+    };
+    MonikerOffsets mo;
+    sword left = 0, next;
+    char buf[FILE_LONGNAME_LENGTH + 1];
+    word i;
+
+    MonikerColumns(&mo, 2);
+    for (i = 0; i < 4; i++) {
+	next = mo.MO_right[i];
+	if (i == 3)
+	    next = (sword) (next + CLIP_SPACE - 1);
+	CopyStringsString(buf, sizeof(buf), strs[i]);
+	CopyStringToMoniker(gs, fields[i], buf, left, next);
+	left = mo.MO_right[i];
+    }
+}
+
+/* SpoolCreateJobStringFromID: the job's document, program, pages and
+ * minutes waiting ("Printing" for the one printing); FALSE if the job
+ * is gone */
+static Boolean CreateJobStringFromID(byte *gs, word jobID)
+{
+    SpoolInfoParams sip;
+    JobStatus *js;
+    MonikerOffsets mo;
+    TimerDateAndTime now;
+    sword hours, minutes;
+    char buf[NUMBER_BUFFER_SIZE];
+
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = jobID;
+    if (SpoolInfo(SIT_JOB_INFO, &sip) != SPOOL_OPERATION_SUCCESSFUL)
+	return FALSE;
+    MonikerColumns(&mo, 0);
+    js = MemLock(sip.SIP_jobParams.SIJP_retBlock);
+    CopyStringToMoniker(gs, PCPM_DOC_NAME_OFFSET, js->JS_documentName, 0,
+			mo.MO_right[0]);
+    CopyStringToMoniker(gs, PCPM_PARENT_NAME_OFFSET, js->JS_parent,
+			mo.MO_right[0], mo.MO_right[1]);
+    CopyNumberToMoniker(gs, PCPM_NUM_PAGES_OFFSET, js->JS_numPages, FALSE,
+			mo.MO_right[1], mo.MO_right[2]);
+    if (js->JS_printing == SJP_NOT_PRINTING) {
+	TimerGetDateAndTime(&now);
+	hours = (sword) (now.TDAT_hours - js->JS_time.STS_hour);
+	if (hours < 0)
+	    hours += 24;			/* the day has changed */
+	minutes = (sword) (hours * 60 +
+			   ((sword) now.TDAT_minutes - js->JS_time.STS_minute));
+	CopyNumberToMoniker(gs, PCPM_TIME_IN_QUEUE_OFFSET, (word) minutes,
+			    TRUE, mo.MO_right[2],
+			    (sword) (mo.MO_right[3] + CLIP_SPACE - 1));
+    } else {
+	CopyStringsString(buf, sizeof(buf), @printingString);
+	CopyStringToMoniker(gs, PCPM_TIME_IN_QUEUE_OFFSET, buf,
+			    mo.MO_right[2],
+			    (sword) (mo.MO_right[3] + CLIP_SPACE - 1));
+    }
+    MemFree(sip.SIP_jobParams.SIJP_retBlock);
+    return TRUE;
+}
+
+/* SpoolCreateJobEntry: a GenItem for the job in the jobs list (the
+ * title is the list's moniker) */
+static void CreateJobEntry(const byte *gs, word jobID, Boolean select)
+{
+    optr item;
+    PrinterControlPanelLMemHeader *p;
+
+    if (jobID == SPOOL_TITLE_JOB_ID) {
+	CopyVisMoniker(@JobList, gs, VUM_DELAYED_VIA_UI_QUEUE);
+	return;
+    }
+    if (jobID != SPOOL_INVALID_JOB_ID) {
+	p = AccessBlock();
+	PCP_DATA(p)->PCP_numberOfJobs++;
+	ReleaseBlock();
+    }
+    item = ConstructOptr(OptrToHandle(@JobList),
+			 ObjInstantiate(OptrToHandle(@JobList),
+					(ClassStruct *) &GenItemClass));
+    @call item::MSG_GEN_ITEM_SET_IDENTIFIER(jobID);
+    CopyVisMoniker(item, gs, VUM_MANUAL);
+    @call JobList::MSG_GEN_ADD_CHILD(item, CCO_LAST);
+    @send item::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    if (select)
+	@send JobList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(jobID, FALSE);
+}
+
+/* SpoolAppendJobEntryFromID: the job (or the title, or the "None"
+ * entry) into the list; FALSE if the job is gone */
+static Boolean AppendJobEntryFromID(word jobID,
+				    const SpoolNonJobStrings *strs,
+				    Boolean select)
+{
+    byte gs[PCPM_MONIKER_SIZE];
+
+    InitMoniker(gs);
+    if (jobID == SPOOL_INVALID_JOB_ID || jobID == SPOOL_TITLE_JOB_ID)
+	CreateNonJobString(gs, *strs);
+    else if (!CreateJobStringFromID(gs, jobID))
+	return FALSE;
+    CreateJobEntry(gs, jobID, select);
+    return TRUE;
+}
+
+/* SpoolCreateTitleString: the titles above the jobs */
+static void CreateTitleString(void)
+{
+    SpoolNonJobStrings title;
+
+    /* (not a static table: the optrs of the resource are those of the
+     * running geode) */
+    title[0] = @documentString;
+    title[1] = @applicationString;
+    title[2] = @pagesString;
+    title[3] = @waitingString;
+    (void) AppendJobEntryFromID(SPOOL_TITLE_JOB_ID, &title, FALSE);
+}
+
+/* SpoolSetNoDocumentsInJobList: a "None" entry, no job selected */
+static void SetNoDocumentsInJobList(void)
+{
+    SpoolNonJobStrings empty;
+
+    if (@call JobList::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(
+	    SPOOL_INVALID_JOB_ID))
+	return;				/* there is one */
+    empty[0] = @noDocumentsString;
+    empty[1] = empty[2] = empty[3] = @blankString;
+    (void) AppendJobEntryFromID(SPOOL_INVALID_JOB_ID, &empty, FALSE);
+    SetSelectedJobInfo(SJI_NONE);
+    SetStateOfJobTriggers();
+}
+
+/* SpoolDestroyJobQueueList: the list's entries go */
+static void DestroyJobQueueList(void)
+{
+    PrinterControlPanelLMemHeader *p;
+    EventHandle ev;
+
+    if (printerControlPanelBlock) {
+	p = AccessBlock();
+	PCP_DATA(p)->PCP_selectedJobInfo = SJI_NONE;
+	PCP_DATA(p)->PCP_numberOfJobs = 0;
+	ReleaseBlock();
+    }
+    ev = @record GenItemClass::MSG_GEN_DESTROY(VUM_DELAYED_VIA_UI_QUEUE, 0);
+    @call JobList::MSG_GEN_SEND_TO_CHILDREN(ev);
+}
+
+/* SpoolSelectJobInList: the entry at the position selected and applied
+ * (which sets the triggers) */
+static void SelectJobInList(word position)
+{
+    optr child;
+    word id;
+
+    child = @call JobList::MSG_GEN_FIND_CHILD_AT_POSITION(position);
+    if (!child)
+	return;
+    id = @call child::MSG_GEN_ITEM_GET_IDENTIFIER();
+    @send JobList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id, FALSE);
+    @send JobList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send JobList::MSG_GEN_APPLY();
+}
+
+/* SpoolBuildJobQueueListByIndex: the printer's jobs into the list;
+ * FALSE if there are none */
+static Boolean BuildJobQueueListByIndex(word printer)
+{
+    MemHandle mh;
+    word count, i, *ids;
+
+    mh = GetQueueInfoForPrinter(printer, &count);
+    if (!mh)
+	return FALSE;
+    ids = MemLock(mh);
+    for (i = 0; i < count; i++)
+	(void) AppendJobEntryFromID(ids[i], NULL, FALSE);
+    MemFree(mh);
+    /* (a job may have been aborted meanwhile) */
+    return GetNumberOfJobs() != 0;
+}
+
+/* SpoolBuildJobQueueListForCurrentPrinter */
+static void BuildJobQueueListForCurrentPrinter(void)
+{
+    word printer;
+
+    DestroyJobQueueList();
+    printer = GetPrinterIndex();
+    if (printer != (word) -1 && BuildJobQueueListByIndex(printer))
+	SelectJobInList(0);
+    else
+	SetNoDocumentsInJobList();
+}
+
+/* SpoolPanelJobAdded, SpoolPanelJobRemoved: a job joined or left a
+ * queue; which printer it is for is not known from the port (several
+ * may share it), so the shown printer's list is rebuilt */
+void SpoolPanelJobAdded(word jobID, PrinterPortType type, word portNum)
+{
+    (void) jobID;
+    (void) type;
+    (void) portNum;
+    if (CheckPanelBlock())
+	BuildJobQueueListForCurrentPrinter();
+}
+
+void SpoolPanelJobRemoved(word jobID, PrinterPortType type, word portNum)
+{
+    (void) jobID;
+    (void) type;
+    (void) portNum;
+    if (CheckPanelBlock())
+	BuildJobQueueListForCurrentPrinter();
+}
+
+/* ---------------------------------------------------------------------
+ * Bringing the panel up and down
+ * ------------------------------------------------------------------- */
+
+/* SpoolBuildPrinterListFromInitFile: the printers of the ini file (and
+ * "Print to File", if there are printers and printing to a file is
+ * allowed) into the printer list, one of them chosen */
+static void BuildPrinterListFromInitFile(void)
+{
+    PrinterStringInfo psi;
+    word num, i, n;
+    char name[FILE_LONGNAME_LENGTH + 1];
+
+    DestroyPrinterList();
+    InitPrinterList();
+    num = SpoolGetNumPrinters(PDT_PRINTER, FALSE);
+    for (i = 0; i < num; i++) {
+	if (SpoolGetPrinterString(&psi, i))	/* (TRUE: no more) */
+	    break;
+	if (psi.PSI_driverType != PDT_PRINTER)
+	    continue;
+	AddPrinterFromInitFile(psi.PSI_stringBuf);
+    }
+    if (num && (uiOptions & SUIO_PRINT_TO_FILE) && GetNumberOfPrinters()) {
+	CopyStringsString(name, sizeof(name), @toFilePrinterName);
+	AddPrinterToList(name, PPT_FILE, 0);
+    }
+    /* the list, at least one item ("No Printers") */
+    n = GetNumberOfPrinters();
+    @send PrinterList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n ? n : 1);
+    if (!InitPrinterIndex(&n))
+	n = 0;
+    @send PrinterList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(n, FALSE);
+    @send PrinterList::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+/* SpoolCalcMonikerSizes: the height and average width of the font */
+static void CalcMonikerSizes(void)
+{
+    GStateHandle gs = @call PrinterControlPanel::MSG_VIS_VUP_CREATE_GSTATE();
+
+    if (!gs)
+	gs = GrCreateState(0);
+    monikerHeight = (word) GrFontMetrics(gs,
+					 GFMI_MAX_ADJUSTED_HEIGHT_ROUNDED);
+    avgFontWidth = (word) GrFontMetrics(gs, GFMI_AVERAGE_WIDTH_ROUNDED);
+    GrDestroyState(gs);
+}
+
+/* SpoolCheckInterfaceLevel: no "Make Next"/"Make Last" if not wanted;
+ * the simple UI's shorter title and smaller list */
+static void CheckInterfaceLevel(void)
+{
+    static struct {
+	word	SS_width;
+	word	SS_height;
+	word	SS_count;
+    } smallSpecSize = {
+	SST_AVG_CHAR_WIDTHS | 32, SST_LINES_OF_TEXT | 3, 3
+    };
+
+    if (uiOptions & SUIO_NO_MAKE_NEXT_OR_LAST) {
+	@send FrontJobTrigger::MSG_GEN_SET_NOT_USABLE(
+	    VUM_DELAYED_VIA_UI_QUEUE);
+	@send BackJobTrigger::MSG_GEN_SET_NOT_USABLE(
+	    VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    if (!(uiOptions & SUIO_SIMPLE))
+	return;
+    @send PrinterControlPanel::MSG_GEN_USE_VIS_MONIKER(
+	OptrToChunk(@PanelTitleShort), VUM_DELAYED_VIA_UI_QUEUE);
+    @call JobList::MSG_META_ADD_VAR_DATA(HINT_FIXED_SIZE,
+					   sizeof(smallSpecSize),
+					   &smallSpecSize);
+}
+
+/* SpoolInitPrinterControlPanel: the panel's data */
+static void InitPrinterControlPanel(void)
+{
+    PrinterControlPanelLMemHeader *p;
+
+    printerControlPanelBlock = MemAllocLMem(LMEM_TYPE_GENERAL,
+					    sizeof(PrinterControlPanelLMemHeader));
+    p = AccessBlock();
+    PCP_DATA(p)->PCP_selectedJobInfo = SJI_NONE;
+    PCP_DATA(p)->PCP_currentPrinter = (word) -1;
+    PCP_DATA(p)->PCP_printerList = 0;
+    PCP_DATA(p)->PCP_numberOfPrinters = 0;
+    PCP_DATA(p)->PCP_numberOfJobs = 0;
+    ReleaseBlock();
+}
+
+/* SpoolPanelStartTimer, SpoolPanelStopTimer: the minutes updated every
+ * minute */
+static void PanelStartTimer(void)
+{
+    panelTimer = TimerStart(TIMER_EVENT_CONTINUAL,
+			    ConstructOptr(GeodeGetProcessHandle(), 0),
+			    3600, MSG_SPOOL_PANEL_TIMER_TICK, 3600,
+			    &panelTimerID);
+}
+
+static void PanelStopTimer(void)
+{
+    TimerHandle t = panelTimer;
+
+    panelTimer = 0;
+    if (t)
+	(void) TimerStop(t, panelTimerID);
+}
+
+/* SpoolShowPrinterControlPanel: the panel up */
+@extern method SpoolProcClass, MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL
+{
+    (void) UserCallSystem(MSG_GEN_SYSTEM_MARK_BUSY, NULL, 0, NULL, 0);
+    /* (already up: to the front, as the dialog's initiate does) */
+    if (!CheckPanelBlock()) {
+	controlPanelReserve = GeodeRequestSpace(
+	    SPOOL_CONTROL_PANEL_RESERVATION, GeodeGetProcessHandle());
+	CheckInterfaceLevel();
+	CalcMonikerSizes();
+	PanelStartTimer();
+	InitPrinterControlPanel();
+	CreateTitleString();
+	BuildPrinterListFromInitFile();
+    }
+    @send PrinterControlPanel::MSG_GEN_INTERACTION_INITIATE();
+    (void) UserCallSystem(MSG_GEN_SYSTEM_MARK_NOT_BUSY, NULL, 0, NULL, 0);
+}
+
+/* SpoolCloseControlPanel: the panel down, its data gone */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_CLOSE
+{
+    MemHandle mh;
+    ReservationHandle r;
+
+    PanelStopTimer();
+    @send PrinterControlPanel::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    DestroyJobQueueList();
+    mh = printerControlPanelBlock;
+    printerControlPanelBlock = 0;
+    if (mh)
+	MemFree(mh);
+    r = controlPanelReserve;
+    controlPanelReserve = 0;
+    if (r)
+	GeodeReturnSpace(r);
+}
+
+/* SpoolPanelRequestPrinterMoniker: a printer's name for the list ("No
+ * Printers" without any) */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_REQUEST_PRINTER_MONIKER
+{
+    BasicPrinterInfo *b;
+    char name[PRINTER_NAME_PORT_LENGTH];
+
+    if (!CheckPanelBlock())
+	return;
+    b = GetPrinterElement(item);
+    if (b)
+	memcpy(name, b->BPI_nameString, sizeof(name));
+    ReleaseBlock();
+    if (!b)
+	CopyStringsString(name, sizeof(name), @noPrintersString);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, name);
+}
+
+/* SpoolPanelShowPrinterQueue: the chosen printer's jobs */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_SHOW_PRINTER_QUEUE
+{
+    (void) numSelections;
+    (void) stateFlags;
+    if (!CheckPanelBlock())
+	return;
+    SetPrinterIndex(selection);
+    BuildJobQueueListForCurrentPrinter();
+}
+
+/* SpoolPanelJobList: a job selected: what can be done with it */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_JOB_LIST
+{
+    (void) numSelections;
+    (void) stateFlags;
+    if (!CheckPanelBlock())
+	return;
+    SetSelectedJobInfo(CalcSelectedJobInfoFromID(selection));
+    SetStateOfJobTriggers();
+}
+
+/* SpoolPanelCancelQueuedJob: the selected job canceled */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_CANCEL_QUEUED_JOB
+{
+    word id = @call JobList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    PrintPortInfo port;
+
+    if (id == GIGS_NONE || SpoolDelJob(id) != SPOOL_OPERATION_SUCCESSFUL)
+	return;
+    /* the list now, for the user's feedback */
+    if (GetCurrentPrinterPortInfo(&port))
+	SpoolPanelJobRemoved(id, port.PPI_type,
+			     (word) port.PPI_params.PP_serial.SPP_portNum);
+}
+
+/* SpoolPanelMakeJobFirst: the selected job printed next */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_MAKE_JOB_FIRST
+{
+    word id = @call JobList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (id == GIGS_NONE || SpoolHurryJob(id) != SPOOL_OPERATION_SUCCESSFUL)
+	return;
+    BuildJobQueueListForCurrentPrinter();
+}
+
+/* SpoolPanelMakeJobLast: the selected job printed last */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_MAKE_JOB_LAST
+{
+    word id = @call JobList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (id == GIGS_NONE || SpoolDelayJob(id) != SPOOL_OPERATION_SUCCESSFUL)
+	return;
+    BuildJobQueueListForCurrentPrinter();
+}
+
+/* SpoolControlPanelTimerTick: the minutes updated */
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_TIMER_TICK
+{
+    if (CheckPanelBlock())
+	BuildJobQueueListForCurrentPrinter();
+}

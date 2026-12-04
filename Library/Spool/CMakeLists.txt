@@ -51,10 +51,15 @@ geos_uic(spoolUI ${sp}/UI/uiMain.ui
                    PrintUI SpoolErrorBlock Strings
                    PrintControlUI PrintControlToolboxUI SizeVerifyUI
                    ProgressUI
+                   SpoolAppUI PrinterControlPanelUI ErrorBoxesUI
                    AppSCMonikerResource AppSMMonikerResource
                    AppSCGAMonikerResource AppTCMonikerResource
                    AppTMMonikerResource AppTCGAMonikerResource
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR}/Art ${sp}/UI ${sp}/Art
+         # (the express menu object manager is not ported: no
+         # "Printer Status" trigger in the express menu yet; the error
+         # boxes are not ported: not their buffers)
+         DEFINITIONS NO_EMOM NO_ERROR_BOX_BUFFERS
          DEPENDS spool_art)
 geos_sources(spool_goc ${spoolUI_UI_GOC})
 geos_get_sources(_spool spool)

@@ -81,7 +81,11 @@ void InsertJobIntoQueue(ChunkHandle job, ChunkHandle queue)
     j->JIS_next = job;
 }
 
-/* MapJobIDtoHandle: the job's chunk, 0 if there is no such job */
+/* MapJobIDtoHandle: the job's chunk, 0 if there is no such job.
+ * Port32: also a job that waits for the queue of its port (JIS_queue 0):
+ * the asm's searched the queues only, so a job was not found from its
+ * SpoolAddJob until the process had made its queue (and a short job,
+ * once there, was soon printed and gone) */
 ChunkHandle MapJobIDtoHandle(word jobID)
 {
     ChunkHandle qch, jch;
@@ -93,7 +97,28 @@ ChunkHandle MapJobIDtoHandle(word jobID)
 	    if (JOB(jch)->JIS_jobID == jobID)
 		return jch;
     }
+    for (jch = PQ()->PQ_pendingJobs; jch; jch = JOB(jch)->JIS_next)
+	if (JOB(jch)->JIS_jobID == jobID)
+	    return jch;
     return 0;
+}
+
+Boolean UnlinkPendingJob(ChunkHandle job)
+{
+    ChunkHandle ch = PQ()->PQ_pendingJobs, prev = 0;
+
+    while (ch && ch != job) {
+	prev = ch;
+	ch = JOB(ch)->JIS_next;
+    }
+    if (!ch)
+	return FALSE;
+    if (prev)
+	JOB(prev)->JIS_next = JOB(job)->JIS_next;
+    else
+	PQ()->PQ_pendingJobs = JOB(job)->JIS_next;
+    JOB(job)->JIS_next = 0;
+    return TRUE;
 }
 
 /* SendJobNotification: MSG_SPOOL_JOB_ADDED or _REMOVED to the process,

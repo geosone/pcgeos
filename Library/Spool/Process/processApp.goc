@@ -1,47 +1,71 @@
 /*
- * processApp.goc -- the spooler's process (the C port of the
- * SpoolProcClass methods of processApp.asm and processQueue.asm's
- * messages), and the messages and notifications the library routines
- * send.
+ * processApp.goc -- the spooler's process and application (the C port
+ * of processApp.asm: SpoolProcClass, SpoolApplicationClass), and the
+ * messages and notifications the library routines send.
  *
- * Port32: the process class is a ProcessClass, not the GenProcessClass
- * of the asm: the spooler has no UI yet (no application object, no
- * control panel, no detach confirmation).  So:
- *   - MSG_META_ATTACH cleans up the spool files of an earlier session
- *     (SpoolBirth) and reads the SpoolUIOptions ([spool] uiOptions);
+ * The process is a GenProcessClass with an application object
+ * (spoolAppObj of UI/uiSpoolApp.ui, not user interactable), as in the
+ * asm:
+ *   - MSG_META_ATTACH_PROCESS cleans up the spool files of an earlier
+ *     session (SpoolBirth) and reads the SpoolUIOptions ([spool]
+ *     uiOptions), then attaches the application (GenProcessClass:
+ *     MSG_GEN_PROCESS_OPEN_APPLICATION puts the application object on
+ *     the shutdown control list, so the user is asked before a shutdown
+ *     cancels printing).  The UI loads the spooler as an application at
+ *     its start (UserLoadSpooler).  Port32: loaded as a library first
+ *     (without the UI, or with "[ui] noSpooler"), with no AppLaunchBlock
+ *     (the asm's error checking died then), the application is not
+ *     attached; the process prints all the same and detaches as a
+ *     ProcessClass;
  *   - MSG_SPOOL_CREATE_THREAD makes a queue and its thread for a job
  *     whose port has none;
  *   - MSG_META_DETACH makes the queues' threads stop at the next page
- *     (SI_DETACH) and lets no new job in.  The jobs are not saved to a
- *     state file yet.
- * The job added/removed notifications to the process updated the
- * control panel: there is none, so they are not sent.
+ *     (SI_DETACH), saves the queued jobs (SaveQueueState) and lets no new
+ *     job in; the application detaches when the last thread is gone;
+ *   - MSG_SPOOL_JOB_ADDED, _REMOVED update the printer control panel
+ *     (processControlPanel.goc).
  */
 #include <geos.h>
 #include <heap.h>
 #include <geode.h>
-@include <object.goh>
+@include "processInt.goh"
 #include <object.h>
-@include <Objects/metaC.goh>
-@include <Objects/processC.goh>
 #include <library.h>
 #include "spoolLocal.h"
 #include <string.h>
 @include <gcnlist.goh>
 
-@class SpoolProcClass, ProcessClass;
-    @message void MSG_SPOOL_CREATE_THREAD(ChunkHandle job = cx);
-    @message void MSG_SPOOL_COMM_ERROR(ChunkHandle queue = cx,
-				       word error = dx);
-    @message void MSG_SPOOL_COMM_INPUT(ChunkHandle queue = cx);
-@endc;
-
 @classdecl SpoolProcClass, neverSaved;
+@classdecl SpoolApplicationClass;
+/* the printer control panel's methods (processControlPanel.goc) */
+@extern method SpoolProcClass, MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_CLOSE;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_REQUEST_PRINTER_MONIKER;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_SHOW_PRINTER_QUEUE;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_JOB_LIST;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_CANCEL_QUEUED_JOB;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_MAKE_JOB_FIRST;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_MAKE_JOB_LAST;
+@extern method SpoolProcClass, MSG_SPOOL_PANEL_TIMER_TICK;
+
+/* the application object is attached (there is a system UI) */
+static Boolean spoolAppAttached;
+
+/* SpoolDetachProcess: the detach goes on as GenProcessClass's (the
+ * application first), or, without an application, as ProcessClass's */
+static void SpoolDetachProcess(optr self, word callerID, optr caller)
+{
+    struct { word id; optr caller; } p;
+
+    p.id = callerID;
+    p.caller = caller;
+    CObjCallSuperP(spoolAppAttached ? (ClassStruct *) &SpoolProcClass
+		   : (ClassStruct *) &GenProcessClass, self, MSG_META_DETACH,
+		   &p, sizeof(p), NULL, 0);
+}
 
 @method SpoolProcClass, MSG_META_ATTACH_PROCESS
 {
-    (void) value1;
-    (void) value2;
     word v;
 
     SpoolBirth();
@@ -50,6 +74,95 @@
     if (InitFileReadInteger("spool", "uiOptions", &v))
 	v = DEFAULT_SPOOL_UI_OPTIONS;
     uiOptions = v;
+    /* (loaded as a library only: no AppLaunchBlock, no application) */
+    if (!value1 && !value2)
+	return;
+    spoolAppAttached = TRUE;
+    @callsuper();
+}
+
+/* SpoolOpenApplication: on the shutdown control list, so a shutdown
+ * asks first while jobs are printing (SpoolApplicationClass) */
+@method SpoolProcClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    (void) GCNListAdd(@spoolAppObj, MANUFACTURER_ID_GEOWORKS,
+		      GCNSLT_SHUTDOWN_CONTROL);
+    @callsuper();
+}
+
+/* SpoolCloseApplication: off the list; no state to save */
+@method SpoolProcClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    (void) GCNListRemove(@spoolAppObj, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_SHUTDOWN_CONTROL);
+    return 0;
+}
+
+/* SpoolUICreateNewStateFile: no state file (the queue has its own,
+ * SaveQueueState) */
+@method SpoolProcClass, MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+{
+    (void) appInstanceReference;
+    return 0;
+}
+
+/* SpoolQuit: the spooler is not quit by the user; the quit is aborted */
+@method SpoolProcClass, MSG_META_QUIT
+{
+    @send ,forceQueue oself::MSG_META_QUIT_ACK(0, (word) -1);
+}
+
+/* SpoolApplicationDetachConfirm: before a shutdown or suspend, the user
+ * chooses whether printing jobs may be cut short (an unsuspend needs
+ * nothing) */
+@method SpoolApplicationClass, MSG_META_CONFIRM_SHUTDOWN
+{
+    MemHandle mh = OptrToHandle(@ShutDownText);
+    char *text;
+
+    (void) confirmed;
+    if (type == GCNSCT_UNSUSPEND)
+	return;
+    if (SysShutdown(SST_CONFIRM_START)) {
+	/* already denied */
+	@call oself::MSG_SPOOL_APP_DETACH_CHOICE(IC_NULL);
+	return;
+    }
+    spoolStateFlags |= SS_DETACH_DIALOG;
+    if (!SpoolQueueCheckJobsWantingWarning()) {
+	@call oself::MSG_SPOOL_APP_DETACH_CHOICE(IC_NULL);
+	return;
+    }
+    MemLock(mh);
+    text = LMemDeref(type == GCNSCT_SHUTDOWN ? @ShutDownText
+		     : @SuspendText);
+    @call oself::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+	MSG_SPOOL_APP_DETACH_CHOICE, oself, NULL, NULL, NULL, NULL, text,
+	(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET) |
+	CDBF_SYSTEM_MODAL);
+    MemUnlock(mh);
+}
+
+/* SpoolApplicationDetachChoice: the user's answer (IC_NO: no shutdown;
+ * IC_NULL: no question was asked) */
+@method SpoolApplicationClass, MSG_SPOOL_APP_DETACH_CHOICE
+{
+    if (!(spoolStateFlags & SS_DETACH_DIALOG))
+	return;
+    spoolStateFlags &= ~SS_DETACH_DIALOG;
+    (void) SysShutdown(SST_CONFIRM_END, response != IC_NO);
+}
+
+/* SpoolJobAdded, SpoolJobRemoved: the control panel's jobs list */
+@method SpoolProcClass, MSG_SPOOL_JOB_ADDED
+{
+    SpoolPanelJobAdded(jobID, (PrinterPortType) portType, portNum);
+}
+
+@method SpoolProcClass, MSG_SPOOL_JOB_REMOVED
+{
+    SpoolPanelJobRemoved(jobID, (PrinterPortType) portType, portNum);
 }
 
 /* MSG_SPOOL_CREATE_THREAD: a queue for the job's port, unless one was
@@ -60,6 +173,11 @@
     JobInfoStruct *j;
 
     if (LockQueue()) {
+	UnlockQueue();
+	return;
+    }
+    /* (deleted while it waited: SpoolDelJob) */
+    if (!UnlinkPendingJob(job)) {
 	UnlockQueue();
 	return;
     }
@@ -76,7 +194,7 @@
 	    FilePopDir();
 	}
 	LMemFreeHandles(queueHandle, job);
-	if (!PQ()->PQ_numQueues) {
+	if (!PQ()->PQ_numQueues && !PQ()->PQ_pendingJobs) {
 	    MemHandle mh = queueHandle;
 	    MemUnlockV(mh);
 	    queueHandle = 0;
@@ -95,7 +213,9 @@
 /* MSG_META_DETACH (SpoolDetach, KillPrinting): no job is let in any
  * more.  While jobs are printing, their queues are written to the state
  * file and stopped at the next page, and the detach is held back until
- * the last thread is gone (MSG_PROCESS_NOTIFY_THREAD_EXIT). */
+ * the last thread is gone (MSG_PROCESS_NOTIFY_THREAD_EXIT); then the
+ * application detaches (GenProcessClass), or, without one, the process
+ * (ProcessClass). */
 @method SpoolProcClass, MSG_META_DETACH
 {
     ChunkHandle ch;
@@ -104,7 +224,7 @@
 	spoolStateFlags |= SS_DETACHING;
 	spoolDetachHeld = FALSE;
 	UnlockQueue();
-	@callsuper();
+	SpoolDetachProcess(oself, callerID, caller);
 	return;
     }
     spoolStateFlags |= SS_DETACHING;
@@ -141,7 +261,8 @@
 	    GeodeFreeDriver(q->QI_portHan);
 	if (q->QI_pdHan)
 	    GeodeFreeDriver(q->QI_pdHan);
-	if (PQ()->PQ_numQueues != 1) {
+	/* (the block stays while jobs wait for their queues) */
+	if (PQ()->PQ_numQueues != 1 || PQ()->PQ_pendingJobs) {
 	    if (prev)
 		QUEUE(prev)->QI_next = q->QI_next;
 	    else
@@ -228,13 +349,20 @@ void SpoolSendCommInput(ChunkHandle queue)
     @send ,forceQueue,insertAtFront spooler::MSG_SPOOL_COMM_INPUT(queue);
 }
 
+/* SpoolSendJobNotification: MSG_SPOOL_JOB_ADDED or _REMOVED to the
+ * spooler's process (for the control panel), queued: the sender has the
+ * print queue locked */
 void SpoolSendJobNotification(Boolean added, word jobID,
 			      PrinterPortType type, word portNum)
 {
-    (void) added;
-    (void) jobID;
-    (void) type;
-    (void) portNum;
+    optr spooler = ConstructOptr(GeodeGetCodeProcessHandle(), 0);
+
+    if (added)
+	@send ,forceQueue spooler::MSG_SPOOL_JOB_ADDED(jobID, (word) type,
+						       portNum);
+    else
+	@send ,forceQueue spooler::MSG_SPOOL_JOB_REMOVED(jobID, (word) type,
+							 portNum);
 }
 
 /* SpoolSendStatusChange: MSG_PRINT_STATUS_CHANGE to the print job status

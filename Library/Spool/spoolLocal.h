@@ -48,7 +48,15 @@
 #include <font.h>
 #include <print.h>
 #include <streamC.h>
+#ifndef SPOOL_TYPES_FROM_GOH
 #include <spoolC.h>
+#else
+/* a .goc file of the Process module (Process/processInt.goh): spool.goh
+ * has the types and routines of spoolC.h, but not these */
+#define SJP_NOT_PRINTING		0x00
+#define SJP_PRINTING_NO_PAGE_INFO	0xff
+#define SJP_PRINTING			0xfe
+#endif
 #include <Internal/streamDr.h>
 #include <Internal/printDr.h>
 #include <Internal/parallDrFn.h>
@@ -114,6 +122,38 @@
 #define SPOOL_IC_NO		7
 #define SPOOL_IC_NULL		0	/* the box was not put up */
 
+/* the printer control panel (processConstant.def,
+ * Process/processControlPanel.goc) */
+#define SPOOL_TITLE_JOB_ID		0xfffe	/* the list's title */
+#define SPOOL_CONTROL_PANEL_RESERVATION	11	/* 11K */
+#define PRINTER_STATUS_MAX_LEN		12
+/* a printer's name plus "on LPT?" */
+#define PRINTER_NAME_PORT_LENGTH	(GEODE_MAX_DEVICE_NAME_SIZE + 10)
+
+typedef struct {
+    char		BPI_nameString[PRINTER_NAME_PORT_LENGTH];
+    PrintPortInfo	BPI_portInfo;
+} BasicPrinterInfo;
+
+/* SelectedJobInfo */
+#define SJI_PRINTING	0x08	/* the selected job is printing */
+#define SJI_NEXT	0x04	/* it is the next one to print */
+#define SJI_LAST	0x02	/* it is the last one */
+#define SJI_NONE	0x01	/* no job selected: an empty queue */
+
+typedef struct {
+    ChunkHandle	PCP_printerList;	/* chunk array of BasicPrinterInfo */
+    word	PCP_numberOfPrinters;
+    word	PCP_currentPrinter;	/* element shown */
+    word	PCP_numberOfJobs;	/* jobs in the list */
+    byte	PCP_selectedJobInfo;	/* SelectedJobInfo */
+} PrinterControlPanelData;
+
+typedef struct {
+    LMemBlockHeader		PCPLH_header;
+    PrinterControlPanelData	PCPLH_data;
+} PrinterControlPanelLMemHeader;
+
 /* the swath of graphics printing: 256K (processConstant.def) */
 #define SPOOL_SWATH_DATA_SIZE	0x40000UL
 
@@ -162,6 +202,10 @@ typedef struct {
     word		PQ_numQueues;	/* active queues */
     word		PQ_numJobs;	/* jobs in all queues */
     ChunkHandle		PQ_firstQueue;
+    /* Port32: the jobs added while their port had no queue, until the
+     * process has made one (MSG_SPOOL_CREATE_THREAD), chained by
+     * JIS_next; SpoolInfo, SpoolDelJob find them (the asm's did not) */
+    ChunkHandle		PQ_pendingJobs;
 } PrintQueue;
 
 /* the job a queue's thread prints: on its stack, as the asm's curJob */
@@ -244,6 +288,13 @@ extern Boolean		spoolDetachHeld;	/* until the threads are gone */
 #define SUIO_NO_MAKE_NEXT_OR_LAST	0x0800
 #define DEFAULT_SPOOL_UI_OPTIONS	(SUIO_TIMEOUT_RETRY | SUIO_PRINT_TO_FILE)
 extern word		uiOptions;
+/* the printer control panel, while it is up (spoolVariable.def) */
+extern MemHandle	printerControlPanelBlock;	/* its data */
+extern word		monikerHeight;	/* of a line of its job list */
+extern word		avgFontWidth;	/* the average width of its font */
+extern TimerHandle	panelTimer;	/* (timerHandle) the minute timer */
+extern word		panelTimerID;
+extern ReservationHandle controlPanelReserve;	/* GeodeRequestSpace */
 /* the strategy routines of the open parallel and serial ports, for the
  * port drivers' notifications (processParallel.c, processSerial.c) */
 extern DriverStrategy	*parallelStrategy;
@@ -268,6 +319,9 @@ extern void AllocPrintQueue(void);
 extern ChunkHandle FindRightQueue(const PrintPortInfo *port);
 extern void InsertJobIntoQueue(ChunkHandle job, ChunkHandle queue);
 extern ChunkHandle MapJobIDtoHandle(word jobID);
+/* the job off the list of jobs waiting for their queue; FALSE if it is
+ * not on it */
+extern Boolean UnlinkPendingJob(ChunkHandle job);
 extern void SendJobAddedNotification(ChunkHandle job);
 extern void SendJobRemovedNotification(ChunkHandle job);
 extern ChunkHandle AllocDeviceQueue(ChunkHandle job);
@@ -275,6 +329,10 @@ extern ChunkHandle AllocDeviceQueue(ChunkHandle job);
 /* processQueue.c */
 extern word SpoolAddJobInternal(const JobParameters *params, word jobID);
 extern Boolean SpoolQueueCheckJobsWantingWarning(void);
+extern Boolean SpoolCheckJobAndPrinter(const JobInfoStruct *j,
+				       const char *printer);
+extern SpoolOpStatus SpoolInfoQueueForPrinter(SpoolInfoQueueParams *p,
+					      const char *printer);
 
 /* processLoop.c */
 extern word SpoolThreadBirth(word queue);

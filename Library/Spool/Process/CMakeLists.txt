@@ -7,4 +7,4 @@ geos_sources(spool
   processGraphics.c processText.c processTables.c processParallel.c
   processSerial.c processC.c processManager.c processLabel.c
   processDualThread.c)
-geos_sources(spool_goc processApp.goc)
+geos_sources(spool_goc processApp.goc processControlPanel.goc)

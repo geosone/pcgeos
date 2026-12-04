@@ -7,8 +7,11 @@
 # PageSizeControl (UI/uiPageSizeCtrl.goc), the print dialog
 # (SpoolSummonsClass, SpoolChangeClass: UI/uiSpoolSummons*.goc) and the
 # PrintControl (PrintControlClass, SizeVerifyDialogClass:
-# UI/uiPrintControl*.goc); not yet the rest of the UI (the control
-# panel, the error boxes of the spooler: see spoolLocal.h).  The entry numbers are those of spool.gp; what
+# UI/uiPrintControl*.goc), the application object (spoolAppObj,
+# SpoolApplicationClass) and the printer control panel
+# (Process/processControlPanel.goc); not yet the error boxes of the
+# spooler (Process/processError.c) and the express menu's "Printer
+# Status" trigger (SpoolEMOM).  The entry numbers are those of spool.gp; what
 # is not ported yet is skipped and its entry is empty.  The C stubs of the
 # asm (SPOOLGETPAPERSIZE ...) are the C routines under a second entry.
 #
@@ -23,12 +26,13 @@ type	appl, library, process, single
 heapspace 6k
 class	SpoolProcClass
 entry	SpoolLibraryEntry
+appobj	spoolAppObj
 library	geos
 library	ui
 export	PrintControlClass
 export	SpoolSummonsClass
 export	SpoolChangeClass
-skip	1	# SpoolApplicationClass
+export	SpoolApplicationClass
 export	PageSizeControlClass
 export	SpoolGetNumPaperSizes
 export	SpoolGetPaperString

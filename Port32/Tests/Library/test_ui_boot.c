@@ -209,6 +209,9 @@ typedef struct {
     word		UBS_pcJob[4];
     char		UBS_pcFile[48];
     word		UBS_pcDone;
+    word		UBS_cp;
+    word		UBS_cpJob[3];
+    word		UBS_cpVal[16];
 } UBState;
 
 static int fails;
@@ -573,14 +576,17 @@ int main(int argc, char **argv)
 {
     /* a mouse, as it were (there is no mouse driver): not keyboard
      * only, so the system menu has its icons and menus can be pinned */
-    static const char ini[] =
-	"[ui]\r\ngeneric = ui\r\nspecific = motif\r\n"
-	"execOnStartup = uiboot\r\n"
+#define UB_INI_UI "[ui]\r\ngeneric = ui\r\nspecific = motif\r\n" \
+	"execOnStartup = uiboot\r\n" \
 	"execOnStartupBG = ubnosuch\r\n"
-	"[screen 0]\r\ndriver = hostvid\r\n"
-	"device = Host Display: 640x480\r\n"
-	"[input]\r\nkeyboardOnly = false\r\n"
-	"[sound]\r\nsynthDriver = tsnddrv.geo\r\n";
+#define UB_INI_REST "[screen 0]\r\ndriver = hostvid\r\n" \
+	"device = Host Display: 640x480\r\n" \
+	"[input]\r\nkeyboardOnly = false\r\n" \
+	"[sound]\r\nsynthDriver = tsnddrv.geo\r\n"
+    /* (the UI does not load the spooler at its start, but in the
+     * variants of the spool library: UserLoadSpooler) */
+    static const char ini[] = UB_INI_UI "noSpooler = true\r\n" UB_INI_REST;
+    static const char spoolIni[] = UB_INI_UI UB_INI_REST;
     GeodeLoadError e;
     char *slash;
     GeodeHandle ui, app;
@@ -647,6 +653,14 @@ int main(int argc, char **argv)
      * scaled, then not printed), the application giving up, the
      * PrintControl not usable, steps 500 to 512 */
     int pcVar = argc > 1 && !strcmp(argv[1], "printctrl");
+    /* "spoolpanel": the printer control panel of the spooler (loaded by
+     * the UI at its start) with the printers of "summons" and three
+     * jobs to a file that wait ([spool] noPrinting): the printer list
+     * (the Epson, "Print to File", the one with jobs chosen), the jobs
+     * in the queue's order, what the triggers may do with the one
+     * selected, make next, make last, cancel (the queue as SpoolInfo
+     * gives it), the Epson's empty queue, closed, steps 520 to 529 */
+    int cpVar = argc > 1 && !strcmp(argv[1], "spoolpanel");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
     slash = strrchr(top, '/');
@@ -766,9 +780,10 @@ int main(int argc, char **argv)
 	else
 	    snprintf(pnIni, sizeof(pnIni), "%s%s", ini, pn);
 	Put("geos.ini", pnIni, strlen(pnIni));
-    } else if (ssVar || pcVar) {
+    } else if (ssVar || pcVar || cpVar) {
 	/* (no printers of the host; the timeout and print to file in the
-	 * options dialog: SUIO_PRINT_TO_FILE | SUIO_TIMEOUT_RETRY) */
+	 * options dialog: SUIO_PRINT_TO_FILE | SUIO_TIMEOUT_RETRY; the
+	 * control panel's jobs wait) */
 	static const char sp[] =
 	    "[spool]\r\nhostPrinters = false\r\nuiOptions = 24576\r\n"
 	    "[printer]\r\nprinters = {\r\nPS File\r\nEpson\r\n}\r\n"
@@ -777,16 +792,19 @@ int main(int argc, char **argv)
 	    "device = PostScript Compatible\r\nport = FILE\r\n"
 	    "[Epson]\r\ndriver = epson9.geo\r\n"
 	    "device = Epson FX-85 (Epson Mode)\r\nport = LPT1\r\n";
-	static char spIni[sizeof(ini) + sizeof(sp)];
+	static const char np[] = "[spool]\r\nnoPrinting = true\r\n";
+	static char spIni[sizeof(ini) + sizeof(sp) + sizeof(np)];
 
-	snprintf(spIni, sizeof(spIni), "%s%s", ini, sp);
+	/* (into the first [spool]: a second one is not read) */
+	snprintf(spIni, sizeof(spIni), "%s%s%s", spoolIni,
+		 cpVar ? np : "", cpVar ? sp + 9 : sp);
 	Put("geos.ini", spIni, strlen(spIni));
     } else if (pzcVar) {
 	/* (no printers of the host) */
 	static const char sp[] = "[spool]\r\nhostPrinters = false\r\n";
 	static char spIni[sizeof(ini) + sizeof(sp)];
 
-	snprintf(spIni, sizeof(spIni), "%s%s", ini, sp);
+	snprintf(spIni, sizeof(spIni), "%s%s", spoolIni, sp);
 	Put("geos.ini", spIni, strlen(spIni));
     } else if (taskBar) {
 	static const char tb[] = "[motif options]\r\ntaskBarEnabled = true\r\n"
@@ -1040,11 +1058,10 @@ int main(int argc, char **argv)
 	CHECK(st->UBS_pcVerify == 1 && st->UBS_pcDocName == 1 &&
 	      st->UBS_pcStart == 1 && st->UBS_pcJobs == 1);
 	CHECK(st->UBS_pcProgress == 7 && (st->UBS_pc & 64));
-	/* (the job's parameters, if the spooler gave them: SpoolInfo
-	 * does not find the PrintControl's jobs yet, Port32/ABI.md
-	 * section 13az) */
-	CHECK(j[0] == 0xffff || (j[0] == 1 && j[1] == 1 &&
-				 j[3] == PPT_FILE && !(j[2] & SO_SCALE)));
+	/* the job's parameters, from SpoolInfo when the job was created
+	 * (before its queue was made: Port32/ABI.md section 13ba) */
+	CHECK(j[0] == 1 && j[1] == 1 && j[3] == PPT_FILE &&
+	      !(j[2] & SO_SCALE));
 	PrintedFile("UBPRINT.PS");
 	/* larger than the paper: the SizeVerifyDialog; scaled */
 	step(504);
@@ -1059,7 +1076,7 @@ int main(int argc, char **argv)
 	PC_POLL(503, st->UBS_pcJobs == 2 && Printed("UBSCALE.PS"));
 	PC_SHOW("scaled");
 	CHECK(st->UBS_pcJobs == 2);
-	CHECK(j[0] == 0xffff || ((j[2] & SO_SCALE) && j[3] == PPT_FILE));
+	CHECK(j[0] == 1 && (j[2] & SO_SCALE) && j[3] == PPT_FILE);
 	PrintedFile("UBSCALE.PS");
 	/* scaled: the same page smaller */
 	{
@@ -1106,6 +1123,80 @@ int main(int argc, char **argv)
 	step(512);
 	PC_SHOW("not usable");
 	CHECK(st->UBS_pc & 128);
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (cpVar) {
+	word *v = st->UBS_cpVal, *j = st->UBS_cpJob;
+
+#define CP_SHOW(what) \
+	printf("%s: 0x%x, up %u, printers %u (%u), entries %u: %u %u %u " \
+	       "%u, selected %u, triggers 0x%x, queue %u: %u %u %u, " \
+	       "gstrings %u %u\n", what, st->UBS_cp, v[0], v[1], v[2], \
+	       v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], \
+	       v[12], v[13], v[14], v[15])
+#define CP_POLL(cond) \
+	for (i = 0; i < 100 && !(cond); i++) { \
+	    TimerSleep(5); \
+	    step(521); \
+	}
+	/* up: "Print to File" chosen (the Epson has no jobs), its three
+	 * jobs, the first selected: it is printing, it can only be
+	 * canceled */
+	step(520);
+	CHECK(st->UBS_cp & 1);
+	CP_POLL(v[0] && v[3] == 3 && v[8] == j[0] && v[9] == 4);
+	Shot(521);
+	CP_SHOW("up");
+	CHECK(st->UBS_cp & 2);
+	CHECK(v[0] == 1 && v[1] == 2 && v[2] == 1);
+	CHECK(v[3] == 3 && v[4] == j[0] && v[5] == j[1] && v[6] == j[2]);
+	CHECK(v[8] == j[0] && v[9] == 4);
+	CHECK(v[10] == 3 && v[11] == j[0] && v[12] == j[1] && v[13] == j[2]);
+	CHECK(v[14] == 1 && v[15] == 1);
+	/* the next one: it can go last */
+	step(522);
+	CP_POLL(v[8] == j[1] && v[9] == 6);
+	CP_SHOW("next");
+	CHECK(v[8] == j[1] && v[9] == 6);
+	/* the last one: it can go next */
+	step(523);
+	CP_POLL(v[8] == j[2] && v[9] == 5);
+	CP_SHOW("last");
+	CHECK(v[8] == j[2] && v[9] == 5);
+	/* made the next: the list rebuilt in the new order */
+	step(524);
+	CP_POLL(v[5] == j[2] && v[12] == j[2]);
+	CP_SHOW("made next");
+	CHECK(v[3] == 3 && v[4] == j[0] && v[5] == j[2] && v[6] == j[1]);
+	CHECK(v[10] == 3 && v[11] == j[0] && v[12] == j[2] && v[13] == j[1]);
+	/* made the last again */
+	step(525);
+	CP_POLL(v[6] == j[2] && v[13] == j[2]);
+	CP_SHOW("made last");
+	CHECK(v[3] == 3 && v[4] == j[0] && v[5] == j[1] && v[6] == j[2]);
+	CHECK(v[10] == 3 && v[11] == j[0] && v[12] == j[1] && v[13] == j[2]);
+	/* the second canceled */
+	step(526);
+	CP_POLL(v[3] == 2 && v[10] == 2);
+	CP_SHOW("canceled");
+	CHECK(v[3] == 2 && v[4] == j[0] && v[5] == j[2]);
+	CHECK(v[10] == 2 && v[11] == j[0] && v[12] == j[2]);
+	/* the Epson: no documents (the entry "None"), nothing to do */
+	step(527);
+	CP_POLL(v[2] == 0 && v[3] == 1 && v[4] == 0xffff && v[9] == 0);
+	Shot(527);
+	CP_SHOW("Epson");
+	CHECK(v[2] == 0 && v[3] == 1 && v[4] == 0xffff && v[9] == 0);
+	CHECK(v[10] == 2);
+	/* closed */
+	step(528);
+	for (i = 0; i < 100 && (st->UBS_cp & 12) != 12; i++) {
+	    TimerSleep(5);
+	    step(529);
+	}
+	CP_SHOW("closed");
+	CHECK((st->UBS_cp & 12) == 12);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

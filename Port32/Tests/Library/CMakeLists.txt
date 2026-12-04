@@ -121,6 +121,11 @@ geos_add_test(library.ui.boot.summons test_ui_boot DISPLAY summons)
 # named, with the progress dialog), the SizeVerifyDialog (scaled, not
 # printed), the application giving up, the PrintControl not usable
 geos_add_test(library.ui.boot.printctrl test_ui_boot DISPLAY printctrl)
+# the printer control panel of the spooler (Library/Spool/Process/
+# processControlPanel.goc) with the same printers and three waiting jobs
+# to a file: the printer list, the jobs, the triggers, make next, make
+# last, cancel, a printer without jobs, closed
+geos_add_test(library.ui.boot.spoolpanel test_ui_boot DISPLAY spoolpanel)
 # the spell check controller (Library/Spell/UI) on the English (US)
 # dictionary of the product (GEOS_TEST_DICTS_DIR)
 geos_add_test(library.ui.boot.spell test_ui_boot DISPLAY spell

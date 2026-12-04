@@ -1011,11 +1011,14 @@ GeodeHandle GeodeLoadLow(const char *fileName, GeodeAttrs attrMatch,
 	goto freeFile;
     }
 
-    /* loaded already: a library is shared, a process may run again only
-     * if it is multi-launchable */
+    /* loaded already: a library is shared (also one with a process,
+     * the spooler, when it is used as a library: UseLibraryDriverCommon's
+     * checkLoaded), a process may run again only if it is
+     * multi-launchable */
     gh = GeodeFindLow(name, NAME_LEN, 0, 0);
     if (gh) {
-	if (!(attrs & GA_PROCESS)) {
+	if (!(attrs & GA_PROCESS) ||
+	    ((attrMatch & GA_LIBRARY) && (attrs & GA_LIBRARY))) {
 	    CORE(gh)->GC_refCount++;
 	    if (file)
 		ghal_mem_free(file);

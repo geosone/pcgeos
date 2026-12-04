@@ -236,6 +236,7 @@ static GeodeHandle spool;
 #define pSpoolInfo \
     ENTRY(24, SpoolOpStatus (*)(SpoolInfoType, SpoolInfoParams *))
 #define pSpoolHurryJob		ENTRY(25, SpoolOpStatus (*)(word))
+#define pSpoolDelayJob		ENTRY(26, SpoolOpStatus (*)(word))
 #define pSpoolVerifyPrinterPort \
     ENTRY(28, SpoolOpStatus (*)(PrintPortInfo *))
 #define pSpoolGetNumPaperSizes \
@@ -507,6 +508,144 @@ static Boolean WaitIdle(void)
 	TimerSleep(6);
     }
     return FALSE;
+}
+
+/* QueueIDs: the IDs of the jobs in the queue of the port (at most max);
+ * the number of them, -1 if there is no queue */
+static int QueueIDs(PrintPortInfo *port, word *ids, int max)
+{
+    SpoolInfoParams p;
+    word *w;
+    int i, n;
+
+    memset(&p, 0, sizeof(p));
+    p.SIP_queueParams.SIQP_portInfo = port;
+    switch (pSpoolInfo(SIT_QUEUE_INFO, &p)) {
+    case SPOOL_OPERATION_SUCCESSFUL:
+	break;
+    case SPOOL_QUEUE_EMPTY:
+	return 0;
+    default:
+	return -1;
+    }
+    n = p.SIP_queueParams.SIQP_retNumJobs;
+    w = MemLock(p.SIP_queueParams.SIQP_retBlock);
+    for (i = 0; i < n && i < max; i++)
+	ids[i] = w[i];
+    MemFree(p.SIP_queueParams.SIQP_retBlock);
+    return n;
+}
+
+static void CheckOutput(const char *rel, int pages);
+
+/* SpoolInfo, SpoolHurryJob, SpoolDelayJob and SpoolDelJob on the jobs of
+ * a queue that does not print ([spool] noPrinting): a job is found from
+ * its SpoolAddJob on (also before the process has made its queue), the
+ * queue's order, the first job (the one printing) does not move, a job
+ * deleted is gone, its spool file too */
+static void TestQueueInfo(void)
+{
+    char n1[16], n2[16], n3[16], n4[16];
+    JobParameters jp;
+    SpoolInfoParams sip;
+    JobStatus *js;
+    PrintPortInfo port;
+    word a, b, c, d, ids[8];
+    int i, n = -1;
+
+    InitFileWriteBoolean("spool", "noPrinting", TRUE);
+    MakeSpoolFile(n1);
+    MakeSpoolFile(n2);
+    MakeSpoolFile(n3);
+    MakeSpoolFile(n4);
+    FillJob(&jp, n1, "PS File", PPT_FILE, "outq1.ps");
+    port = jp.JP_portInfo;
+    a = pSpoolAddJob(&jp);
+    /* found at once, whether its queue is made yet or not */
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = a;
+    CHECK(pSpoolInfo(SIT_JOB_PARAMETERS, &sip) == SPOOL_OPERATION_SUCCESSFUL);
+    if (sip.SIP_jobParams.SIJP_retBlock) {
+	JobParameters *p = MemLock(sip.SIP_jobParams.SIJP_retBlock);
+	CHECK(!strcmp(p->JP_fname, n1) && p->JP_numPages == 2 &&
+	      p->JP_portInfo.PPI_type == PPT_FILE);
+	MemFree(sip.SIP_jobParams.SIJP_retBlock);
+    }
+    FillJob(&jp, n2, "PS File", PPT_FILE, "outq2.ps");
+    jp.JP_numPages = 3;
+    b = pSpoolAddJob(&jp);
+    FillJob(&jp, n3, "PS File", PPT_FILE, "outq3.ps");
+    c = pSpoolAddJob(&jp);
+    CHECK(b == (word) (a + 1) && c == (word) (a + 2));
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = b;
+    CHECK(pSpoolInfo(SIT_JOB_INFO, &sip) == SPOOL_OPERATION_SUCCESSFUL);
+    if (sip.SIP_jobParams.SIJP_retBlock) {
+	js = MemLock(sip.SIP_jobParams.SIJP_retBlock);
+	CHECK(!strcmp(js->JS_fname, n2) && js->JS_numPages == 3 &&
+	      !strcmp(js->JS_parent, "Port32 Test") &&
+	      js->JS_printing == SJP_NOT_PRINTING);
+	MemFree(sip.SIP_jobParams.SIJP_retBlock);
+    }
+    /* all three in the file port's queue, in order */
+    for (i = 0; i < 100 && (n = QueueIDs(&port, ids, 8)) != 3; i++)
+	TimerSleep(3);
+    CHECK(n == 3 && ids[0] == a && ids[1] == b && ids[2] == c);
+    /* the first is the one printing (though it waits) */
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = a;
+    CHECK(pSpoolInfo(SIT_JOB_INFO, &sip) == SPOOL_OPERATION_SUCCESSFUL);
+    if (sip.SIP_jobParams.SIJP_retBlock) {
+	js = MemLock(sip.SIP_jobParams.SIJP_retBlock);
+	CHECK(js->JS_printing != SJP_NOT_PRINTING);
+	MemFree(sip.SIP_jobParams.SIJP_retBlock);
+    }
+    /* the last made the next: a c b; the first does not move */
+    CHECK(pSpoolHurryJob(c) == SPOOL_OPERATION_SUCCESSFUL);
+    n = QueueIDs(&port, ids, 8);
+    CHECK(n == 3 && ids[0] == a && ids[1] == c && ids[2] == b);
+    CHECK(pSpoolHurryJob(c) == SPOOL_OPERATION_FAILED);	/* already */
+    CHECK(pSpoolHurryJob(a) == SPOOL_OPERATION_FAILED);
+    CHECK(pSpoolDelayJob(a) == SPOOL_OPERATION_FAILED);
+    /* c the last again: a b c */
+    CHECK(pSpoolDelayJob(c) == SPOOL_OPERATION_SUCCESSFUL);
+    n = QueueIDs(&port, ids, 8);
+    CHECK(n == 3 && ids[0] == a && ids[1] == b && ids[2] == c);
+    CHECK(pSpoolDelayJob(c) == SPOOL_OPERATION_FAILED);	/* already */
+    /* b deleted: gone, with its spool file */
+    CHECK(pSpoolDelJob(b) == SPOOL_OPERATION_SUCCESSFUL);
+    n = QueueIDs(&port, ids, 8);
+    CHECK(n == 2 && ids[0] == a && ids[1] == c);
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = b;
+    CHECK(pSpoolInfo(SIT_JOB_INFO, &sip) == SPOOL_JOB_NOT_FOUND);
+    CHECK(pSpoolDelJob(b) == SPOOL_JOB_NOT_FOUND);
+    CHECK(pSpoolHurryJob(b) == SPOOL_JOB_NOT_FOUND);
+    CHECK(!SpoolFileExists(n2));
+    /* a job to the nothing port deleted right after it was added (its
+     * queue made or not): gone, its spool file too */
+    FillJob(&jp, n4, "PS File", PPT_NOTHING, NULL);
+    d = pSpoolAddJob(&jp);
+    CHECK(d == (word) (c + 1));
+    CHECK(pSpoolDelJob(d) == SPOOL_OPERATION_SUCCESSFUL);
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = d;
+    for (i = 0; i < 100 && pSpoolInfo(SIT_JOB_INFO, &sip) ==
+	     SPOOL_OPERATION_SUCCESSFUL; i++) {
+	MemFree(sip.SIP_jobParams.SIJP_retBlock);
+	TimerSleep(3);
+    }
+    CHECK(i < 100);
+    /* the rest printed */
+    InitFileWriteBoolean("spool", "noPrinting", FALSE);
+    CHECK(WaitIdle());
+    CheckOutput("DOCUMENT/outq1.ps", 2);
+    CheckOutput("DOCUMENT/outq3.ps", 2);
+    CHECK(!SpoolFileExists(n1) && !SpoolFileExists(n3) &&
+	  !SpoolFileExists(n4));
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_jobParams.SIJP_jobID = a;
+    CHECK(pSpoolInfo(SIT_JOB_INFO, &sip) == SPOOL_QUEUE_EMPTY);
 }
 
 #ifdef GEOS_TEST_CUPS
@@ -3237,6 +3376,8 @@ int main(int argc, char **argv)
 	CHECK(!SpoolFileExists(name1));
     }
 #endif
+
+    TestQueueInfo();
 
     /* a detach while jobs wait ([spool] noPrinting): their queue goes
      * into the state file, their spool files stay; the next start of the

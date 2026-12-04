@@ -9781,12 +9781,107 @@ Port32:
   file; an output that gives up (`MSG_PRINT_CONTROL_PRINTING_CANCELLED`)
   leaves no job and no spool file; the PrintControl not usable takes
   its dialog down.
-- **Open:** `SpoolInfo(SIT_JOB_PARAMETERS / SIT_JOB_INFO)` does not
-  find the jobs the PrintControl created (job IDs 0 and 1; the test
-  reads them when it can and checks the output instead); the delayed
+- **Open:** (fixed in section 13ba: `SpoolInfo` did not find a job
+  between its `SpoolAddJob` and the queue the process made for it; the
+  test now checks the job's parameters) the delayed
   `GWNT_SPOOL_PRINTING_COMPLETE` (`MSG_META_DISPATCH_EVENT`), the fax
   trigger (needs a fax driver) and the address-control mode are not
   tested.
+
+## 13ba. The printer control panel and the spooler's application (`Library/Spool/Process/processControlPanel.goc`, `processApp.goc`)
+
+- **Where:** the "Printer Status" dialog (`PrinterControlPanel` of
+  `UI/uiPrinterControlPanel.ui`) is `Process/processControlPanel.goc`
+  (after `processControlPanel.asm`): the printers of the ini file in a
+  dynamic list, the jobs of the one chosen in a list of `GenItem`s, the
+  triggers "Make Next" (`SpoolHurryJob`), "Make Last"
+  (`SpoolDelayJob`), "Cancel Print Job" (`SpoolDelJob`) and the minute
+  timer. `MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL` (`spool.goh`) brings it
+  up. `SpoolInfoQueueForPrinter`/`SpoolCheckJobAndPrinter` (the jobs of
+  a port's queue for one printer) are in `processQueue.c`.
+- **Process and application:** `SpoolProcClass` is a `GenProcessClass`
+  again (`spool.goh` had it so; the C process was a `ProcessClass`),
+  with the application object `spoolAppObj` (`SpoolApplicationClass`,
+  `UI/uiSpoolApp.ui`; `spool32.gp`: `appobj spoolAppObj`, entry 3
+  exports `SpoolApplicationClass`). Its methods are those of
+  `processApp.asm`: `MSG_GEN_PROCESS_OPEN_APPLICATION` and `_CLOSE_`
+  put the application on and off `GCNSLT_SHUTDOWN_CONTROL`,
+  `MSG_META_CONFIRM_SHUTDOWN` asks (`ShutDownText`, `SuspendText`)
+  while jobs want a warning, `MSG_SPOOL_APP_DETACH_CHOICE` answers
+  `SysShutdown(SST_CONFIRM_END)`, `MSG_META_QUIT` is refused,
+  `MSG_SPOOL_JOB_ADDED`, `_REMOVED` (now sent: `SpoolSendJobNotification`)
+  rebuild the panel's list.
+- **Loaded by the UI:** the UI loads `spool.geo` from `SP_SYSTEM` as an
+  application at its start (`UserLoadSpooler`, `userMain.goc`, after the
+  pen mode), unless `[ui] noSpooler` is true; `uiSpoolerHandle` keeps
+  its process. A spooler that cannot be loaded leaves the system without
+  printing (the asm gave up and exited).
+- **Without an AppLaunchBlock** (the spooler used as a library before
+  the UI loaded it, a test without UI, `[ui] noSpooler`): the process
+  starts the spooler (`SpoolBirth`, `[spool] uiOptions`) but attaches no
+  application, and its detach goes to `ProcessClass` directly (the
+  asm's error checking died: `UI_Attach` needs the block).
+- **Kernel:** `GeodeUseLibrary` of a library with a process that is
+  loaded already (the spooler the UI loaded as an application) uses it
+  (`GeodeLoadLow`, as `UseLibraryDriverCommon`'s `checkLoaded`); it
+  failed with `GLE_NOT_MULTI_LAUNCHABLE`.
+- **Headers:** the internal messages of `SpoolProcClass` are imported in
+  `Library/Spool/spoolProc.goh` (`@importMessage
+  SpoolProcInternalMessages`, the order of `spoolConstant.def` without
+  the printing dialog's two), with `SpoolApplicationClass`; included by
+  `UI/uiConstant.goh` and `Process/processInt.goh` (the latter defines
+  `SPOOL_TYPES_FROM_GOH`, so `spoolLocal.h` takes the types of
+  `spool.goh` instead of `spoolC.h` in the `.goc` files of `Process/`).
+- **SpoolInfo (fix):** a job added while its port had no queue waits
+  for `MSG_SPOOL_CREATE_THREAD`; `MapJobIDtoHandle` searched the queues
+  only, so `SpoolInfo`, `SpoolDelJob` did not find it until the process
+  had made the queue, and a short job was printed and gone by then
+  (the PrintControl's jobs, section 13az; the asm behaved the same).
+  `PrintQueue` has `PQ_pendingJobs` (Port32), the jobs waiting for their
+  queue chained by `JIS_next`: `MapJobIDtoHandle` finds them,
+  `SpoolInfo` reports them not printing, `SpoolDelJob` removes them
+  (with their spool file under `SO_DELETE`, no notification: they were
+  not announced), `SpoolHurryJob`/`SpoolDelayJob`/`SpoolModifyPriority`
+  return `SPOOL_OPERATION_FAILED`; `MSG_SPOOL_CREATE_THREAD` ignores a
+  job no longer pending; the queue block is not freed while jobs wait.
+- **Monikers:** a job's entry is a gstring moniker made from the asm's
+  template (`PCPMonikerStart`) byte by byte, in the DOS16 gstring format
+  (clip rectangle and text per column: document, program, pages, minutes
+  waiting or "Printing"); `MSG_GEN_REPLACE_VIS_MONIKER` (`VMDT_GSTRING`)
+  adds the header. The font's height and average width come from a
+  gstate of the panel, or of the screen while it has none.
+- **uic:** `uic -g` now also makes `SpoolAppUI`, `PrinterControlPanelUI`
+  and `ErrorBoxesUI`, with `NO_EMOM` (no `SpoolEMOM`: the express menu
+  object manager, `Library/User/UI/uiEMOM.asm`, is not ported) and
+  `NO_ERROR_BOX_BUFFERS` (`uic -g` has no `dup`; the error boxes are not
+  ported) defined for the Port32 build only (`Library/Spool/CMakeLists.txt`).
+  The `.goc` files refer to the objects by name (`@call JobList::...`);
+  tables of the resources' optrs are filled at run time (a static
+  initializer has the unrelocated resource IDs).
+- **Not taken over:** the express menu's "Printer Status" trigger
+  (`MSG_SPOOL_EXPRESS_MENU_CONTROL_ITEM_CREATED`, `SpoolEMOMClass`),
+  the printing dialog (`_PRINTING_DIALOG`: kill, pause), DBCS; the
+  `TimerStop` of the minute timer passes the timer's ID (`panelTimerID`).
+- **Test:** `library.ui.boot.spoolpanel` (`test_ui_boot spoolpanel`,
+  steps 520 to 529): the UI loads the spooler (the other variants set
+  `[ui] noSpooler`), uiboot adds three jobs to a file that wait (`[spool]
+  noPrinting`) and asks for the panel. Checked: the printer list (the
+  Epson; "PS File" prints to a file: "Print to File") with the printer
+  that has jobs chosen, the jobs in order with gstring monikers and a
+  gstring title, the first selected (printing: only cancel), the next
+  (make last), the last (make next), make next and make last (the list
+  and `SpoolInfo`'s queue in the new order), cancel, the Epson's empty
+  queue ("None", no trigger), the close trigger. `library.spool`
+  (`TestQueueInfo`): a job found by `SpoolInfo` right after
+  `SpoolAddJob`, `JobStatus` and `JobParameters`, the queue's order,
+  hurry, delay (the first job and a job in place refused), delete (the
+  spool file gone, then `SPOOL_JOB_NOT_FOUND`), a job deleted right
+  after it was added, the rest printed. `library.ui.boot.printctrl`
+  checks the job's parameters (`SpoolInfo` when the job was created).
+- **Open:** the panel is placed at the screen's bottom right (partly
+  off the screen), not centred; the express menu object manager; the
+  spooler's error boxes (`Process/processError.c` logs); jobs waiting
+  for their queue are not saved in the state file on a detach.
 
 ## 14. Open
 

@@ -15,6 +15,12 @@ word		spoolAckID;
 optr		spoolAckOD;
 Boolean		spoolDetachHeld;	/* Port32: a detach waits for the queues */
 word		uiOptions;		/* SpoolUIOptions */
+MemHandle	printerControlPanelBlock;
+word		monikerHeight;
+word		avgFontWidth;
+TimerHandle	panelTimer;
+word		panelTimerID;		/* Port32: TimerStop needs the ID */
+ReservationHandle controlPanelReserve;
 DriverStrategy	*parallelStrategy;
 DriverStrategy	*serialStrategy;
 /* (fileStrategy: processFile.c calls its driver through the job,

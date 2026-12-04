@@ -71,6 +71,7 @@ geos_geode(uimotif GP uimotif.gp GOC uimotif.goc)
 # resource numbers; the spooler first, which writes them)
 geos_geode(uiboot GP uiboot.gp GOC uiboot.goc
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Spool/UI
+                    ${PROJECT_SOURCE_DIR}/Library/Spool
                     ${CMAKE_BINARY_DIR}/Library/Spool/goc/spool32)
 if(TARGET geode_spool)
   add_dependencies(geode_uiboot geode_spool)

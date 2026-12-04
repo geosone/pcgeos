@@ -1,8 +1,8 @@
 /*
  * processQueue.c -- the spooler's queue routines (the C port of
  * processQueue.asm): SpoolAddJob, SpoolDelJob, SpoolInfo, SpoolHurryJob,
- * SpoolDelayJob, SpoolModifyPriority and
- * SpoolQueueCheckJobsWantingWarning.
+ * SpoolDelayJob, SpoolModifyPriority, SpoolQueueCheckJobsWantingWarning
+ * and, for the control panel, SpoolInfoQueueForPrinter.
  *
  * They run on the caller's thread and lock the queue (LockQueue).
  * Port32 differences: SpoolAddJob returns SPOOL_INVALID_JOB_ID when the
@@ -69,8 +69,12 @@ word SpoolAddJobInternal(const JobParameters *params, word jobID)
 	InsertJobIntoQueue(job, queue);
 	SendJobAddedNotification(job);
 	PQ()->PQ_numJobs++;
-    } else
+    } else {
+	/* (found by SpoolInfo, SpoolDelJob until it is in its queue) */
+	JOB(job)->JIS_next = PQ()->PQ_pendingJobs;
+	PQ()->PQ_pendingJobs = job;
 	SpoolSendCreateThread(job);
+    }
     UnlockQueue();
     return jobID;
 }
@@ -99,6 +103,16 @@ SpoolOpStatus SpoolDelJob(word jobID)
     if (!job) {
 	UnlockQueue();
 	return SPOOL_JOB_NOT_FOUND;
+    }
+    if (!JOB(job)->JIS_queue) {
+	/* waiting for its queue: gone before it is in one (it was not
+	 * announced: no notification) */
+	(void) UnlinkPendingJob(job);
+	if (JOB(job)->JIS_info.JP_spoolOpts & SO_DELETE)
+	    DeleteSpoolFile(JOB(job)->JIS_info.JP_fname);
+	LMemFreeHandles(queueHandle, job);
+	UnlockQueue();
+	return SPOOL_OPERATION_SUCCESSFUL;
     }
     q = QUEUE(JOB(job)->JIS_queue);
     if (q->QI_curJob == job) {
@@ -145,9 +159,9 @@ static SpoolOpStatus SpoolInfoJob(SpoolInfoType type, word jobID,
 	return SPOOL_JOB_NOT_FOUND;
     }
     j = JOB(job);
-    q = QUEUE(j->JIS_queue);
+    q = j->JIS_queue ? QUEUE(j->JIS_queue) : NULL;
     /* a job being aborted is gone already */
-    if (q->QI_error == SI_ABORT && q->QI_curJob == job) {
+    if (q && q->QI_error == SI_ABORT && q->QI_curJob == job) {
 	UnlockQueue();
 	return SPOOL_JOB_NOT_FOUND;
     }
@@ -160,7 +174,7 @@ static SpoolOpStatus SpoolInfoJob(SpoolInfoType type, word jobID,
 		      HAF_NO_ERR | HAF_LOCK | HAF_ZERO_INIT);
 	js = MemDeref(mh);
 	j = JOB(job);
-	q = QUEUE(j->JIS_queue);
+	q = j->JIS_queue ? QUEUE(j->JIS_queue) : NULL;
 	memcpy(js->JS_fname, j->JIS_info.JP_fname, sizeof(js->JS_fname));
 	memcpy(js->JS_parent, j->JIS_info.JP_parent, sizeof(js->JS_parent));
 	memcpy(js->JS_documentName, j->JIS_info.JP_documentName,
@@ -168,8 +182,9 @@ static SpoolOpStatus SpoolInfoJob(SpoolInfoType type, word jobID,
 	js->JS_numPages = j->JIS_info.JP_numPages;
 	js->JS_time = j->JIS_time;
 	js->JS_printing = SJP_NOT_PRINTING;
-	/* the first job of a queue is the one printing */
-	if (q->QI_curJob == job) {
+	/* the first job of a queue is the one printing (one waiting for
+	 * its queue is not) */
+	if (q && q->QI_curJob == job) {
 	    js->JS_printing = SJP_PRINTING;
 	    js->JS_totalPage = q->QI_numPhysPgs;
 	    js->JS_curPage = q->QI_curPhysPg;
@@ -181,9 +196,11 @@ static SpoolOpStatus SpoolInfoJob(SpoolInfoType type, word jobID,
     return SPOOL_OPERATION_SUCCESSFUL;
 }
 
-/* SpoolInfoQueue: a block with the IDs of the jobs in the port's queue;
- * an activity query only says whether there are queues */
-static SpoolOpStatus SpoolInfoQueue(SpoolInfoQueueParams *p)
+/* SpoolInfoQueueCommon: a block with the IDs of the jobs in the port's
+ * queue that the filter takes (all without one); an activity query only
+ * says whether there are queues */
+static SpoolOpStatus SpoolInfoQueueCommon(SpoolInfoQueueParams *p,
+					  const char *printer)
 {
     ChunkHandle queue, ch;
     word n = 0, *ids;
@@ -203,7 +220,8 @@ static SpoolOpStatus SpoolInfoQueue(SpoolInfoQueueParams *p)
 	return SPOOL_QUEUE_NOT_FOUND;
     }
     for (ch = QUEUE(queue)->QI_curJob; ch; ch = JOB(ch)->JIS_next)
-	n++;
+	if (SpoolCheckJobAndPrinter(JOB(ch), printer))
+	    n++;
     if (!n) {
 	UnlockQueue();
 	return SPOOL_QUEUE_EMPTY;
@@ -212,12 +230,38 @@ static SpoolOpStatus SpoolInfoQueue(SpoolInfoQueueParams *p)
 		  HAF_NO_ERR | HAF_LOCK);
     ids = MemDeref(mh);
     for (ch = QUEUE(queue)->QI_curJob; ch; ch = JOB(ch)->JIS_next)
-	*ids++ = JOB(ch)->JIS_jobID;
+	if (SpoolCheckJobAndPrinter(JOB(ch), printer))
+	    *ids++ = JOB(ch)->JIS_jobID;
     MemUnlock(mh);
     p->SIQP_retBlock = mh;
     p->SIQP_retNumJobs = n;
     UnlockQueue();
     return SPOOL_OPERATION_SUCCESSFUL;
+}
+
+/* SpoolCheckJobAndPrinter: the job is for the printer (every job of a
+ * file queue is: "Print to File" of the control panel); without a
+ * printer every job counts (SpoolInfoQueue) */
+Boolean SpoolCheckJobAndPrinter(const JobInfoStruct *j, const char *printer)
+{
+    const char *a = j->JIS_info.JP_printerName;
+
+    if (!printer || j->JIS_info.JP_portInfo.PPI_type == PPT_FILE)
+	return TRUE;
+    while (*a && *a == *printer) {
+	a++;
+	printer++;
+    }
+    return *a == *printer;
+}
+
+/* SpoolInfoQueueForPrinter: the jobs of the port's queue for the
+ * printer, for the control panel (several printers may share a port);
+ * a printer that prints only to a file sees all jobs of its file queue */
+SpoolOpStatus SpoolInfoQueueForPrinter(SpoolInfoQueueParams *p,
+				       const char *printer)
+{
+    return SpoolInfoQueueCommon(p, printer);
 }
 
 SpoolOpStatus SpoolInfo(SpoolInfoType infoType, SpoolInfoParams *params)
@@ -228,7 +272,7 @@ SpoolOpStatus SpoolInfo(SpoolInfoType infoType, SpoolInfoParams *params)
 	return SpoolInfoJob(infoType, params->SIP_jobParams.SIJP_jobID,
 			    &params->SIP_jobParams.SIJP_retBlock);
     case SIT_QUEUE_INFO:
-	return SpoolInfoQueue(&params->SIP_queueParams);
+	return SpoolInfoQueueCommon(&params->SIP_queueParams, NULL);
     }
     return SPOOL_OPERATION_FAILED;
 }
@@ -290,6 +334,8 @@ static SpoolOpStatus JobAction(word action, word jobID, ThreadPriority p)
     job = MapJobIDtoHandle(jobID);
     if (!job)
 	st = SPOOL_JOB_NOT_FOUND;
+    else if (!JOB(job)->JIS_queue)
+	st = SPOOL_OPERATION_FAILED;	/* not in its queue yet */
     else if (action == SJA_HURRY)
 	st = Hurry(job);
     else if (action == SJA_DELAY)
