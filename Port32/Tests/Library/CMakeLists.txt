@@ -201,6 +201,12 @@ geos_test_program(test_sound EMBED sound stream tsnddrv
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.sound test_sound)
 
+# the compression library (Library/Compress): buffers and files
+# compressed and decompressed, PKWARE data of another implementation,
+# two threads at once
+geos_test_program(test_compress EMBED compress)
+geos_add_test(library.compress test_compress)
+
 # the spell check library (Library/Spell) on the dictionaries,
 # hyphenation and thesauri of the product (GEOS_TEST_DICTS_DIR)
 geos_test_program(test_spell EMBED ui ruler styles color text spell textobj
