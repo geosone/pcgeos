@@ -9945,6 +9945,81 @@ Port32:
   screenshots show only their top left 640x480, where the panel looked
   placed at the bottom right. Step 532 checks it is centred.
 
+## 13bc. The help controller (`Library/User/Help`)
+
+- **Where:** `HelpControlClass` and `HelpTextClass` with one `.goc`
+  beside each `.asm` of `Library/User/Help` (`helpControl`,
+  `helpTextClass`, `helpTextUtils`, `helpHistory`, `helpLink`,
+  `helpHint`, `helpFirstAid`, `helpName`, `helpRoutines`, `helpUtils`,
+  `helpFile`, `helpPointerImage`, `helpHelp`; `helpC`, `helpEC`,
+  `helpManager` only include `helpInt.goh`). Shared declarations:
+  `helpConstant.goh` (after `helpConstant.def`), `helpText.goh`,
+  `helpInt.goh`. `helpControl.ui` goes through `uic -g` as `helpUI`
+  (prolog `helpControlUI.goh`; the name keeps it apart from
+  `helpControl.goc`); `PointerImages` is a data resource of
+  `helpPointerImage.goc`. `ui32.gp` exports both classes,
+  `HelpSendHelpNotification` and `HelpSendFocusNotification` and has
+  the resources `HelpControlUI`, `HelpControlStrings`, `PointerImages`.
+  Nothing of help was in C before.
+- **Routines:** the asm's `HELP_LOCALS` frame (`.enter inherit`) is a
+  `HelpLocals` struct passed by pointer with the controller's optr;
+  `TRUE` returns stand for the asm's carry.
+- **helpCC.goh:** under `GEOS_PORT32` the history list's query
+  (`MSG_HC_GET_HISTORY_LIST_MONIKER`, `GEN_DYNAMIC_LIST_QUERY_MSG`),
+  the history list's apply (`MSG_HC_GOTO_HISTORY`,
+  `GEN_ITEM_GROUP_APPLY_MSG`) and the first aid list's status
+  (`MSG_HC_CHOOSE_FIRST_AID`, `GEN_ITEM_GROUP_STATUS_MSG`) take their
+  prototypes (they were `NEEDS PROTOTYPE` or a lone `cx`);
+  `MSG_HELP_CONTROL_GET_CURRENT_CONTEXT`'s parameter type is spelled
+  right; `HelpSendFocusNotification` is declared.
+- **History block:** `HelpHistoryBlockHeader` has the chunks of its two
+  arrays (`HHBH_history`, `HHBH_goBack`) after `HHBH_current`; the asm
+  used the constants `HELP_HISTORY_CHUNK`, `HELP_GO_BACK_CHUNK`.
+  `HHSameFile` takes the last entry if the current one is gone, and
+  `HHDeleteHistory` keeps `HHBH_current` within the entries left (first
+  aid goes back by deleting entries; the asm left the current entry
+  past the array, which `MSG_HELP_CONTROL_GET_CURRENT_CONTEXT` read).
+  `MSG_HELP_CONTROL_GET_CURRENT_TITLE` returns no chunk when the entry
+  has no title (no history feature, as in first aid): the asm
+  dereferenced the null chunk.
+- **Titles:** the history title (the first paragraph) is read through
+  `TRT_POINTER` into a buffer: `MSG_VIS_TEXT_GET_TEXT_RANGE` takes its
+  `TextReference` by value, so a chunk it allocates is not seen.
+- **Keys:** the arrows of the help text are those of the asm's DBCS
+  table (down and up scroll, right and left go to the next or previous
+  link, as the joystick); its SBCS table had them crossed.
+- **Help files:** the map item `HelpFileMapBlock` keeps the DOS16
+  layout (packed). The pages are DB items written by
+  `MSG_VIS_TEXT_SAVE_TO_DB_ITEM` (Port32 layout, section on
+  `tsLoadSave.goc`); the element and name arrays are Port32 LMem VM
+  blocks. DOS16 help files need the converter of section 14 (open).
+- **Compression:** help files compressed with the PKware compression
+  library (`HCT_PKZIP`) need that library, which is not ported: they
+  report `noCompressLibrary`. Uncompressed files work.
+- **HTML help:** `ThreadCreate` passes a word and a launch block handle
+  is 32 bits, so the thread that connects to the HTML viewer (`HTHP`)
+  gets the slot of a static table (claimed and emptied atomically).
+  The name `<file>.htm#<context>` is cut to `ALB_dataFile` (the asm
+  copied a `PathName` into the `FileLongName`).
+- **Not done:** the UI's own help objects (`HelpObjectUI`:
+  `SysHelpObject`, `SysModalHelpObject` in `uiMain.ui`) are not yet
+  made and attached by the field and application (their "not yet"
+  stubs stay); no `MULTI_LANGUAGE`.
+- **Test:** `library.ui.boot.help`, steps 550 to 569. uiboot makes a
+  help file in `SP_HELP_FILES` the way GeoWrite's "Generate Help File"
+  does (`documentHelp.asm`): three pages of a source text with names,
+  contexts (category, question, answer) and a link each; the element
+  arrays copied (`VMCopyVMBlock`) from a transfer item of the whole
+  source; each page pasted (`MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT`)
+  into a text object on those arrays and saved runs only to a DB item
+  its name holds; the names given `HelpFileNameData`'s room; token
+  `hlpf`. Normal help comes up for "TOC" (context, file, title, text),
+  follows the link by Tab and Enter on the help text, goes back, closes
+  (no file, no history); first aid goes TOC, chapter, article (the
+  first aid list on each type), the TOC chosen in the list, a link
+  followed and jumped back, closed; the required features and dialog
+  hints of both types are checked.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
