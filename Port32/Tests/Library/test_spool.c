@@ -52,6 +52,15 @@ extern const unsigned char filestr_geode[];
 extern const unsigned long filestr_geode_size;
 extern const unsigned char tport_geode[];
 extern const unsigned long tport_geode_size;
+#ifdef GEOS_TEST_REAL_PORTS
+extern const unsigned char serial_geode[], parallel_geode[], stream_geode[];
+extern const unsigned long serial_geode_size, parallel_geode_size,
+    stream_geode_size;
+#include <fcntl.h>
+#include <pty.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
 extern const unsigned char eps_geode[];
 extern const unsigned long eps_geode_size;
 extern const unsigned char pscript_geode[];
@@ -2668,6 +2677,94 @@ static void TestPorts(void)
     CHECK(PortLogged("close ffff 0000"));
 }
 
+#ifdef GEOS_TEST_REAL_PORTS
+/*
+ * "test_spool realports" (library.spool.realports): jobs through the
+ * real parallel.geo and serial.geo (Driver/Stream/Parallel, Serial):
+ * LPT1 is a file of the host, COM1 a pseudo terminal whose far end the
+ * test reads while the spooler prints.  The whole PostScript job must
+ * arrive, in order, once.
+ */
+static int RealPortJob(PrinterPortType type, int master, const char *lptFile)
+{
+    JobParameters jp;
+    SpoolInfoParams p;
+    char name[13];
+    static char got[1 << 20];
+    size_t len = 0;
+    int i, whole, idle = 0;
+
+    MakeSpoolFile(name);
+    FillJob(&jp, name, "PS File", type, NULL);
+    if (type == PPT_SERIAL) {
+	SerialPortParams *sp = &jp.JP_portInfo.PPI_params.PP_serial;
+
+	sp->SPP_portNum = SERIAL_COM1;
+	sp->SPP_format = 0x03;		/* 8 bits, no parity */
+	sp->SPP_mode = SM_RARE;
+	sp->SPP_baud = SB_19200;
+	sp->SPP_flow = 0x02;		/* XON/XOFF */
+	sp->SPP_stopRem = 0x01;
+	sp->SPP_stopLoc = 0x02;
+    } else
+	jp.JP_portInfo.PPI_params.PP_parallel.PPP_portNum = PARALLEL_LPT1;
+    CHECK(pSpoolAddJob(&jp) != 0xffff);
+    /* the far end reads until the queue is empty (and a bit more) */
+    for (i = 0; i < 3000 && idle < 30; i++) {
+	if (type == PPT_SERIAL) {
+	    ssize_t n = read(master, got + len, sizeof(got) - 1 - len);
+
+	    if (n > 0)
+		len += (size_t) n;
+	}
+	memset(&p, 0, sizeof(p));
+	p.SIP_queueParams.SIQP_activityQuery = TRUE;
+	if (pSpoolInfo(SIT_QUEUE_INFO, &p) == SPOOL_QUEUE_EMPTY)
+	    idle++;
+	TimerSleep(1);
+    }
+    CHECK(idle >= 30);
+    if (type == PPT_PARALLEL) {
+	FILE *f = fopen(lptFile, "rb");
+
+	len = f ? fread(got, 1, sizeof(got) - 1, f) : 0;
+	if (f)
+	    fclose(f);
+    }
+    whole = len > 2 && !memcmp(got, "%!", 2) &&
+	    Count(got, len, "%%Trailer") == 1 && Count(got, len, "%!") == 1;
+    if (!whole)
+	printf("%s: %lu bytes\n", type == PPT_SERIAL ? "COM1" : "LPT1",
+	       (unsigned long) len);
+    return whole;
+}
+
+static void TestRealPorts(void)
+{
+    char lptFile[300], slaveName[128];
+    int master, slave;
+    struct termios t;
+
+    HostPath(lptFile, sizeof(lptFile), "DOCUMENT/lpt1.prn");
+    remove(lptFile);
+    InitFileWriteString("parallel", "device1", lptFile);
+    CHECK(RealPortJob(PPT_PARALLEL, -1, lptFile));
+
+    if (openpty(&master, &slave, slaveName, NULL, NULL) != 0) {
+	CHECK(!"openpty");
+	return;
+    }
+    CHECK(tcgetattr(slave, &t) == 0);
+    cfmakeraw(&t);
+    CHECK(tcsetattr(slave, TCSANOW, &t) == 0);
+    (void) fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
+    InitFileWriteString("serial", "device1", slaveName);
+    CHECK(RealPortJob(PPT_SERIAL, master, NULL));
+    close(slave);
+    close(master);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -2784,8 +2881,17 @@ int main(int argc, char **argv)
     Put("DOCUMENT", NULL, 0);
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     Put("SYSTEM/filestr.geo", filestr_geode, filestr_geode_size);
-    Put("SYSTEM/parallel.geo", tport_geode, tport_geode_size);
-    Put("SYSTEM/serial.geo", tport_geode, tport_geode_size);
+#ifdef GEOS_TEST_REAL_PORTS
+    if (argc > 1 && !strcmp(argv[1], "realports")) {
+	Put("SYSTEM/stream.geo", stream_geode, stream_geode_size);
+	Put("SYSTEM/parallel.geo", parallel_geode, parallel_geode_size);
+	Put("SYSTEM/serial.geo", serial_geode, serial_geode_size);
+    } else
+#endif
+    {
+	Put("SYSTEM/parallel.geo", tport_geode, tport_geode_size);
+	Put("SYSTEM/serial.geo", tport_geode, tport_geode_size);
+    }
     Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
     Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
     Put("SYSTEM/PRINTER/epson24.geo", epson24_geode, epson24_geode_size);
@@ -2876,6 +2982,14 @@ int main(int argc, char **argv)
 	printf("%s: %d failure(s)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
     }
+#ifdef GEOS_TEST_REAL_PORTS
+    if (argc > 1 && !strcmp(argv[1], "realports")) {
+	TestRealPorts();
+	GeodeFreeLibrary(spool);
+	printf("%s: %d failure(s)\n", fails ? "FAILED" : "OK", fails);
+	return fails != 0;
+    }
+#endif
     /* "test_spool deskjet": the DeskJet driver only (driver.deskjet) */
     if (argc > 1 && !strcmp(argv[1], "deskjet")) {
 	TestDeskjet(30, 1);

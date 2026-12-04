@@ -53,3 +53,11 @@ if(GEOS_HOST STREQUAL "linux")
     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(driver.serial test_serial)
 endif()
+
+# the C parallel driver (Driver/Stream/Parallel) with a file of the host
+# as LPT1 ([parallel] device1)
+if(GEOS_HOST STREQUAL "linux")
+  geos_test_program(test_parallel EMBED stream parallel
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(driver.parallel test_parallel)
+endif()

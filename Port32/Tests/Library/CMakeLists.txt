@@ -140,11 +140,23 @@ if(GEOS_HOST STREQUAL "linux")
   geos_test_embed(cups)
   target_link_libraries(test_spool PRIVATE embed_cups)
   target_compile_definitions(test_spool PRIVATE GEOS_TEST_CUPS)
+  # and through the real serial and parallel drivers
+  # (Driver/Stream/Serial, Parallel) to a pty and a file
+  geos_test_embed(stream)
+  geos_test_embed(serial)
+  geos_test_embed(parallel)
+  target_link_libraries(test_spool PRIVATE embed_stream embed_serial
+                        embed_parallel util)
+  target_compile_definitions(test_spool PRIVATE GEOS_TEST_REAL_PORTS)
 endif()
 geos_add_test(library.spool test_spool)
 # the parallel and serial ports (Process/processParallel.c,
 # processSerial.c) through a test port driver (Geode/tport.c)
 geos_add_test(library.spool.ports test_spool ports)
+# the same ports through the real drivers: LPT1 a file, COM1 a pty
+if(GEOS_HOST STREQUAL "linux")
+  geos_add_test(library.spool.realports test_spool realports)
+endif()
 # the DeskJet driver (Driver/Printer/HP/Deskjet) through the spooler
 geos_add_test(driver.deskjet test_spool deskjet)
 foreach(_d ${_color})

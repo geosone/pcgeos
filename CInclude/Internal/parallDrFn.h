@@ -26,6 +26,11 @@
 #define DR_PARALLEL_STAT_PORT		46
 
 /* ParallelError (the record of parallDr.def) */
+/* the parallel driver's StreamError (parallDr.h defines it wrongly, as
+ * "= ...") */
+#undef STREAM_INTERRUPT_TAKEN
+#define STREAM_INTERRUPT_TAKEN	STREAM_FIRST_DEV_ERROR
+
 #define PE_FATAL	0x0200
 #define PE_TIMEOUT	0x0100
 #define PE_NOPAPER	0x0020

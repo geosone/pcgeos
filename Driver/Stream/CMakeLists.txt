@@ -2,6 +2,7 @@
 add_subdirectory(Cups)
 add_subdirectory(Filestr)
 add_subdirectory(Serial)
+add_subdirectory(Parallel)
 
 # The stream driver (stream.geo) in C, beside stream.asm: the streams
 # other drivers use (the sound library).

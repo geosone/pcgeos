@@ -9507,6 +9507,42 @@ Port32:
   up the host device and the active open opens it again (bytes in the
   ring of GHAL at that moment are lost); no line errors come from
   termios (parity marking is not on).
+- **The parallel driver:** `parallelMain.c`, `parallelInit.c`,
+  `parallelInt.c` (with `parallel.h`) build `parallel.geo`
+  (`parallel32.gp`, `library stream`); `ParallelRestart` of the asm is
+  `ParallelDoRestart` and the strategy's routines `ParallelDr...`
+  (`parallDr.h` has the names). The device map has bit `1 << unit`
+  (`PARALLEL_LPTn`).
+  - `dos32`: the printer ports as the asm drove them, the registers
+    through `ghal_io`, an interrupt-driven port's line as
+    `GHAL_IRQ_HW(irq)` (an IRQ 7 the PIC does not have in service is
+    dropped as spurious). A port at level 1 has a thread writing to
+    DOS's `LPTn` through `FileOpen`/`FileWrite` (the raw mode IOCTL of
+    the asm is not set); at level 0 the thread polls the port itself
+    (the asm called the BIOS's int 17h, which needs a BIOS call GHAL
+    does not have). MCA level-triggered interrupts are not handled.
+  - Other hosts: `ghal_parallel` on the device or file of `[parallel]
+    device1` ... `device4` (LPT1 ... LPT4; a file is appended to and
+    made if missing; nothing is probed). The port works as an
+    interrupt-driven one: the first byte goes through the stream's
+    special reader notifier, the rest whenever `GHAL_IRQ_PARALLEL`
+    says the host's ring has room; a full ring keeps the byte for the
+    next interrupt. The status (busy, off line, no paper, error, a
+    failed write as `PE_FATAL`) comes from `ghal_parallel_status`;
+    `DR_PARALLEL_SET_INTERRUPT` is accepted but changes nothing. The
+    port reports level 7. A lingering close drains the ring.
+  - The watchdog (a routine timer each second), the timeout, the
+    debounced errors and the verify (two NULs sent, told by the
+    writer's special data notifier) are the same on every host.
+- **Test:** `driver.parallel` (`test_parallel`, Linux): LPT1 a file of
+  the host, LPT3 a file that cannot be made (fails at the open): the
+  device map, `STAT_PORT`, query, verify (its two NULs in the file),
+  mask and timeout, writes across the buffer, `WRITE_BYTE`, a lingering
+  close (all of it in the file, in order), a second job appended, a
+  discarding close. `library.spool.realports` (`test_spool realports`,
+  Linux): a PostScript job through the spooler to LPT1 (a file) and to
+  COM1 (a pty, the test reading its far end while the spooler prints)
+  with the real drivers; the job arrives whole, once.
 - **Test:** `driver.serial` (`test_serial`, Linux): COM1 is a pseudo
   terminal of the host, the test its far end. The device map (COM3
   with a missing device fails at the open); format and speed (seen in
