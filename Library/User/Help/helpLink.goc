@@ -1,0 +1,262 @@
+/*
+ * helpLink.goc -- after helpLink.asm: links followed, the text of a
+ * context of a help file shown (HLDisplayText: the file opened and the
+ * text object put on it if it is another, the compression library
+ * loaded for a compressed file, the text loaded; an error reported and
+ * the text shown before back), the table of contents, the version
+ * information and the context information.
+ *
+ * Port32 (Port32/ABI.md section 13bc): the compression library
+ * (Library/Compress, "PKware Compression Library") is not ported yet:
+ * a compressed help file gives the noCompressLibrary error.
+ */
+@include "helpInt.goh"
+#include <compress.h>
+#include <library.h>
+
+/* HelpControlFollowLink: a link of the text followed */
+@extern method HelpControlClass, MSG_HELP_CONTROL_FOLLOW_LINK
+{
+    HelpLocals l;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    HLGetNamesForLink(oself, &l, nameToken, fileToken);
+    if (!HLDisplayText(oself, &l))
+	HHUpdateHistoryForLink(oself, &l);
+}
+
+/* HelpControlGetLinkName: the file and context names of a link */
+@extern method HelpControlClass, MSG_HC_GET_LINK_NAME
+{
+    HelpLocals l;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    HLGetNamesForLink(oself, &l, params->GLNP_linkToken,
+		      params->GLNP_fileToken);
+    memcpy(params->GLNP_fileName, l.HL_filename,
+	   LocalStringSize(l.HL_filename) + 1);
+    memcpy(params->GLNP_linkName, l.HL_context,
+	   LocalStringSize(l.HL_context) + 1);
+}
+
+/*
+ * HLGetNamesForLink: the names of a link's file (-1: the file shown,
+ * l's file taken from the current history entry) and context into l
+ */
+void HLGetNamesForLink(optr hc, HelpLocals *l, word nameToken,
+		       word fileToken)
+{
+    MemHandle mh;
+    optr names;
+    word cur;
+
+    if (fileToken == (word) -1) {
+	cur = HHGetHistoryCurrent(hc);
+	EC_ERROR_IF(!cur, -1);			/* HELP_NO_HISTORY */
+	HHGetHistoryEntry(hc, l, cur - 1);
+    }
+    names = HNLockNameArray(hc, &mh);
+    if (fileToken != (word) -1)
+	HNGetName(names, fileToken, l->HL_filename);
+    HNGetName(names, nameToken, l->HL_context);
+    HNUnlockNameArray(mh);
+}
+
+#ifdef DO_DBCS
+#define COMPRESS_LIB_NAME	"PKware Lib"
+#else
+#define COMPRESS_LIB_NAME	"PKware Compression Library"
+#endif
+#define COMPRESS_LIB_HEAPSPACE_REQUIREMENT	8	/* 8k */
+
+/*
+ * LoadOrFreeCompressLib: the compression library loaded for a
+ * compressed file (with its heap space, unless the controller is run by
+ * the UI), freed for one that is not; TRUE if it cannot be loaded
+ */
+static Boolean LoadOrFreeCompressLib(optr hc)
+{
+    HelpFileMapBlock *m = DBLockMap(HFGetFile(hc));
+    HelpCompressType type = m->HFMB_compressType;
+    GeodeHandle lib, proc;
+    GeodeLoadError e;
+    ReservationHandle space = 0;
+    ReservationHandle *token;
+
+    DBUnlock(m);
+    if (type == HCT_NONE) {
+	lib = HC(hc)->HCI_compressLib;
+	HC(hc)->HCI_compressLib = 0;
+	if (!lib)
+	    return FALSE;
+	GeodeFreeLibrary(lib);
+	token = ObjVarFindData(hc, TEMP_HELP_HEAPSPACE_TOKEN);
+	if (token) {
+	    GeodeReturnSpace(*token);
+	    (void) ObjVarDeleteData(hc, TEMP_HELP_HEAPSPACE_TOKEN);
+	}
+	return FALSE;
+    }
+    EC_ERROR_IF(type != HCT_PKZIP, -1);		/* BAD_HELP_COMPACT_TYPE */
+    if (HC(hc)->HCI_compressLib)
+	return FALSE;
+    proc = GeodeGetProcessHandle();
+    if (proc != GeodeGetCodeProcessHandle()) {
+	/* (not the UI's thread: the space asked for) */
+	space = GeodeRequestSpace(COMPRESS_LIB_HEAPSPACE_REQUIREMENT, proc);
+	if (!space)
+	    return TRUE;
+	*(ReservationHandle *) ObjVarAddData(hc, TEMP_HELP_HEAPSPACE_TOKEN,
+				     sizeof(ReservationHandle)) = space;
+    }
+    FilePushDir();
+    (void) FileSetStandardPath(SP_SYSTEM);
+    lib = GeodeUseLibrary(COMPRESS_LIB_NAME, COMPRESS_PROTO_MAJOR,
+			  COMPRESS_PROTO_MINOR, &e);
+    FilePopDir();
+    if (!lib) {
+	if (space) {
+	    GeodeReturnSpace(space);
+	    (void) ObjVarDeleteData(hc, TEMP_HELP_HEAPSPACE_TOKEN);
+	}
+	return TRUE;
+    }
+    HC(hc)->HCI_compressLib = lib;
+    return FALSE;
+}
+
+/* the text of l's file and context shown: FALSE, or TRUE and the error
+ * (*err) */
+static Boolean ShowText(optr hc, HelpLocals *l, optr *err)
+{
+    if (LoadOrFreeCompressLib(hc)) {
+	*err = @noCompressLibrary;
+	return TRUE;
+    }
+    if (HTGetTextForContext(hc, l)) {
+	*err = @contextNotFound;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* the file opened, the text object put on it */
+static Boolean OpenFile(optr hc, HelpLocals *l, optr *err)
+{
+    VMFileHandle f;
+
+    if (HFOpenFile(hc, l, &f, err))
+	return TRUE;
+    HFSetFileCloseOld(hc, f);
+    HNSetNameArray(hc, HTConnectTextAttributes(hc, l));
+    return FALSE;
+}
+
+/*
+ * HLDisplayText: l's context of l's file shown; on an error, reported,
+ * the text of the current history entry shown again (from its file if
+ * l's was another); TRUE then
+ */
+Boolean HLDisplayText(optr hc, HelpLocals *l)
+{
+    optr err;
+    word cur;
+
+    if (!HHSameFile(hc, l) && OpenFile(hc, l, &err)) {
+	HUReportError(hc, l, err);
+	return TRUE;
+    }
+    if (!ShowText(hc, l, &err))
+	return FALSE;
+    HUReportError(hc, l, err);
+    if (!HHSameFile(hc, l)) {
+	cur = HHGetHistoryCurrent(hc);
+	if (cur) {
+	    HHGetHistoryEntry(hc, l, cur - 1);
+	    if (OpenFile(hc, l, &err) || ShowText(hc, l, &err))
+		EC_ERROR(-1);		/* HELP_RECORDED_HELP_MISSING */
+	}
+    }
+    return TRUE;
+}
+
+/* HelpControlVisClose: the compression library freed */
+@extern method HelpControlClass, MSG_VIS_CLOSE
+{
+    GeodeHandle lib = pself->HCI_compressLib;
+    ReservationHandle *token;
+
+    pself->HCI_compressLib = 0;
+    if (lib)
+	GeodeFreeLibrary(lib);
+    token = ObjVarFindData(oself, TEMP_HELP_HEAPSPACE_TOKEN);
+    if (token) {
+	GeodeReturnSpace(*token);
+	(void) ObjVarDeleteData(oself, TEMP_HELP_HEAPSPACE_TOKEN);
+    }
+    @callsuper();
+}
+
+/* HelpControlBringUpTOC: the table of contents of the TOC file (unless
+ * it is shown) */
+@extern method HelpControlClass, MSG_HC_BRING_UP_TOC
+{
+    HelpLocals l;
+    word n;
+    char *f;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    n = HHGetHistoryCount(oself);
+    if (n) {
+	HHGetHistoryEntry(oself, &l, n - 1);
+	if (HHAtTOC(oself, &l))
+	    return;
+    }
+    f = ObjVarFindData(oself, TEMP_HELP_TOC_FILENAME);
+    if (!f)
+	return;
+    memcpy(l.HL_filename, f, VarDataSizePtr(f));
+    HNGetStandardName(&l, @TableOfContents);
+    if (!HLDisplayText(oself, &l))
+	HHUpdateHistoryForLink(oself, &l);
+}
+
+/* HelpControlJumpToVersionInfo: the version information of the file
+ * shown */
+@extern method HelpControlClass, MSG_HC_JUMP_TO_VERSION_INFO
+{
+    HelpLocals l;
+    word cur;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    cur = HHGetHistoryCurrent(oself);
+    if (!cur)
+	return;
+    HHGetHistoryEntry(oself, &l, cur - 1);
+    HNGetStandardName(&l, @VersionInformation);
+    if (!HLDisplayText(oself, &l))
+	HHUpdateHistoryForLink(oself, &l);
+}
+
+/* HelpControlDisplayContextInfo: the context and file shown, in a box */
+@extern method HelpControlClass, MSG_HC_DISPLAY_CONTEXT_INFO
+{
+    HelpLocals l;
+    word cur;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    cur = HHGetHistoryCurrent(oself);
+    if (!cur)
+	return;
+    HHGetHistoryEntry(oself, &l, cur - 1);
+    HUReportError(oself, &l, @helpFileContextInfo);
+}

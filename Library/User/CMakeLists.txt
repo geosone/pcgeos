@@ -16,6 +16,7 @@ add_subdirectory(User)
 add_subdirectory(UI)
 add_subdirectory(IACP)
 add_subdirectory(Token)
+add_subdirectory(Help)
 geos_get_sources(_ui_goc ui_goc)
 # The objects of the controllers' .ui files (uic -g) of UI/uiManager.ui:
 # of its resources those whose classes are in C so far.  The binary
@@ -31,7 +32,14 @@ geos_uic(uiManager ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
                    ExpressMenuControlUI AppSCMonikerResource
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
          DEPENDS user_art)
-geos_geode(ui GP ui32.gp GOC ${_ui_goc} ${uiManager_UI_GOC}
-           GOC_DEPENDS ${uiManager_UI_GOH}
+# The help controller's objects and strings (Help/helpControl.ui; the
+# pointer image is in Help/helpPointerImage.goc).
+geos_uic(helpUI ${CMAKE_CURRENT_SOURCE_DIR}/Help/helpControl.ui
+         PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/Help/helpControlUI.goh
+         RESOURCES HelpControlUI HelpControlStrings
+         INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/Help)
+geos_geode(ui GP ui32.gp GOC ${_ui_goc} ${uiManager_UI_GOC} ${helpUI_UI_GOC}
+           GOC_DEPENDS ${uiManager_UI_GOH} ${helpUI_UI_GOH}
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/UI ${uiManager_UI_DIR})
+                    ${CMAKE_CURRENT_SOURCE_DIR}/UI
+                    ${CMAKE_CURRENT_SOURCE_DIR}/Help ${uiManager_UI_DIR})

@@ -1,0 +1,425 @@
+/*
+ * helpHistory.goc -- after helpHistory.asm: the history of the help
+ * controller (the texts shown: their file, context, title and type, an
+ * LMem block of its own, HCI_historyBuf), its list (newest first, at
+ * most MAXIMUM_HISTORY_ENTRIES), the go back array (the history entries
+ * to go back to), the current context and title.
+ *
+ * Port32 (Port32/ABI.md section 13bc):
+ *   - HHSameFile takes the last entry if the current one is gone (first
+ *     aid deletes entries; the asm read past the array then);
+ *   - the block's header has the chunks of the two arrays
+ *     (HHBH_history, HHBH_goBack; the asm had the first two handles as
+ *     constants, HELP_HISTORY_CHUNK and HELP_GO_BACK_CHUNK).
+ */
+@include "helpInt.goh"
+
+/* the block's header */
+#define HHBH(h)	((HelpHistoryBlockHeader *) MemDeref(OptrToHandle(h)))
+
+/* the go back array of the (locked) history block */
+static optr GoBackArray(optr history)
+{
+    return ConstructOptr(OptrToHandle(history), HHBH(history)->HHBH_goBack);
+}
+
+/*
+ * HelpControlGetHistoryListMoniker: the title of a history entry for an
+ * item of the list (item 0 the newest)
+ */
+@extern method HelpControlClass, MSG_HC_GET_HISTORY_LIST_MONIKER
+{
+    optr h = HHLockHistoryArray(oself);
+    word n = ChunkArrayGetCount(h);
+    HelpHistoryElement *e;
+
+    (void) pself;
+    EC_ERROR_IF(!n, -1);			/* HELP_NO_HISTORY */
+    if (item < n) {
+	e = ChunkArrayElementToPtr(h, n - 1 - item, NULL);
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item,
+		LMemDerefHandles(OptrToHandle(h), e->HHE_title));
+    }
+    HHUnlockHistoryArray(h);
+}
+
+/* HelpControlGotoHistory: the entry of an item of the list shown */
+@extern method HelpControlClass, MSG_HC_GOTO_HISTORY
+{
+    HelpLocals l;
+    word n;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    n = HHGetHistoryCount(oself);
+    EC_ERROR_IF(!n, -1);			/* HELP_NO_HISTORY */
+    HHGetHistoryEntry(oself, &l, n - 1 - selection);
+    if (HLDisplayText(oself, &l))
+	EC_ERROR(-1);				/* HELP_RECORDED_HELP_MISSING */
+    HHUpdateHistoryForLink(oself, &l);
+}
+
+/* HelpControlGetCurrentContext: the context and file shown (empty:
+ * none) */
+@extern method HelpControlClass, MSG_HELP_CONTROL_GET_CURRENT_CONTEXT
+{
+    HelpLocals l;
+    word cur;
+
+    (void) pself;
+    params->GCCP_contextName[0] = 0;
+    params->GCCP_fileName[0] = 0;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    cur = HHGetHistoryCurrent(oself);
+    if (!cur)
+	return;
+    HHGetHistoryEntry(oself, &l, cur - 1);
+    memcpy(params->GCCP_contextName, l.HL_context, sizeof(ContextName));
+    memcpy(params->GCCP_fileName, l.HL_filename, sizeof(FileLongName));
+}
+
+/* HelpControlGetCurrentTitle: the title shown into a new chunk of an
+ * object block (0: none) */
+@extern method HelpControlClass, MSG_HELP_CONTROL_GET_CURRENT_TITLE
+{
+    optr h = HHLockHistoryArray(oself);
+    word cur = HHBH(h)->HHBH_current, size;
+    HelpHistoryElement *e;
+    ChunkHandle c = 0;
+    void *title;
+
+    (void) pself;
+    if (cur) {
+	e = ChunkArrayElementToPtr(h, cur - 1, NULL);
+	title = LMemDerefHandles(OptrToHandle(h), e->HHE_title);
+	size = (word) (LMemGetChunkSizePtr(title) + sizeof(TCHAR));
+	(void) ObjLockObjBlock(allocHan);
+	c = LMemAlloc(allocHan, size);
+	title = LMemDerefHandles(OptrToHandle(h), e->HHE_title);
+	memcpy(LMemDerefHandles(allocHan, c), title, size - sizeof(TCHAR));
+	((TCHAR *) LMemDerefHandles(allocHan, c))[(size / sizeof(TCHAR)) - 1] =
+	    0;
+	MemUnlock(allocHan);
+    }
+    HHUnlockHistoryArray(h);
+    return ConstructOptr(allocHan, c);
+}
+
+/* HHGotoHistory: entry n shown, recorded */
+static void HHGotoHistory(optr hc, HelpLocals *l, word n)
+{
+    HHGetHistoryEntry(hc, l, n);
+    if (HLDisplayText(hc, l))
+	EC_ERROR(-1);				/* HELP_RECORDED_HELP_MISSING */
+    HHRecordHistory(hc, l);
+}
+
+/* HHGetDeleteGoBack: the last go back entry taken off; its history
+ * entry, *left the entries left */
+static word HHGetDeleteGoBack(optr hc, word *left)
+{
+    optr h = HHLockHistoryArray(hc), g = GoBackArray(h);
+    word n = ChunkArrayGetCount(g);
+    HelpGoBackElement *e;
+    word entry;
+
+    EC_ERROR_IF(!n, -1);			/* HELP_NO_HISTORY */
+    e = ChunkArrayElementToPtr(g, n - 1, NULL);
+    entry = (word) e->HGBE_history;
+    ChunkArrayDelete(g, e);
+    *left = n - 1;
+    HHUnlockHistoryArray(h);
+    return entry;
+}
+
+/* HelpControlGoBack: the text gone back to (Go Back disabled once
+ * there is nothing more to go back to) */
+@extern method HelpControlClass, MSG_HC_GO_BACK
+{
+    HelpLocals l;
+    word entry, left;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    entry = HHGetDeleteGoBack(oself, &left);
+    if (!left)
+	HUDisableFeature(HCChild(&l, @HelpGoBackTrigger));
+    HHGotoHistory(oself, &l, entry);
+}
+
+/* allocCopy: a string into a new chunk of the history block */
+static ChunkHandle AllocCopy(MemHandle mh, const TCHAR *s)
+{
+    word n = (word) (LocalStringSize(s) + sizeof(TCHAR));
+    ChunkHandle c = LMemAlloc(mh, n);
+
+    memcpy(LMemDerefHandles(mh, c), s, n);
+    return c;
+}
+
+/* HHCheckForDuplicateHistoryEntry: the entry of l's context and file
+ * (1 for the first), 0 if none */
+static word HHCheckForDuplicateHistoryEntry(optr h, HelpLocals *l)
+{
+    word n = ChunkArrayGetCount(h), i;
+    MemHandle mh = OptrToHandle(h);
+    HelpHistoryElement *e;
+
+    for (i = 0; i < n; i++) {
+	e = ChunkArrayElementToPtr(h, i, NULL);
+	if (!LocalCmpStrings(LMemDerefHandles(mh, e->HHE_context),
+			     l->HL_context, 0) &&
+	    !LocalCmpStrings(LMemDerefHandles(mh, e->HHE_filename),
+			     l->HL_filename, 0))
+	    return (word) (i + 1);
+    }
+    return 0;
+}
+
+/*
+ * HHRecordHistory: l's text recorded (an entry of the same context and
+ * file is made the current one instead) and selected in the list
+ */
+void HHRecordHistory(optr hc, HelpLocals *l)
+{
+    VisTextContextType type = VTCT_TEXT;
+    optr h;
+    MemHandle mh;
+    word dup, n, sel = 0;
+    ChunkHandle file, context, title = 0;
+    HelpHistoryElement *e;
+
+    if (l->HL_features & HPCF_FIRST_AID)
+	type = HTGetTypeForHistory(hc, l);
+    h = HHLockHistoryArray(hc);
+    mh = OptrToHandle(h);
+    dup = HHCheckForDuplicateHistoryEntry(h, l);
+    if (dup) {
+	HHUnlockHistoryArray(h);
+	HHSetHistoryCurrent(hc, dup);
+	sel = HHGetHistoryCount(hc) - dup;
+    } else {
+	(void) ChunkArrayAppend(h, sizeof(HelpHistoryElement));
+	file = AllocCopy(mh, l->HL_filename);
+	context = AllocCopy(mh, l->HL_context);
+	if (l->HL_features & HPCF_HISTORY)
+	    title = HTGetTextForHistory(l, mh);
+	n = ChunkArrayGetCount(h);
+	e = ChunkArrayElementToPtr(h, n - 1, NULL);
+	e->HHE_filename = file;
+	e->HHE_context = context;
+	e->HHE_title = title;
+	e->HHE_type = type;
+	HHUnlockHistoryArray(h);
+	HHSetHistoryCurrent(hc, n);
+	if (l->HL_features & HPCF_HISTORY)
+	    HHInitList(l, n);
+    }
+    if (l->HL_features & HPCF_HISTORY) {
+	optr list = HCChild(l, @HelpHistoryList);
+
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+    }
+}
+
+/* HHInitList: the history list with as many items (at most
+ * MAXIMUM_HISTORY_ENTRIES) */
+void HHInitList(HelpLocals *l, word count)
+{
+    optr list;
+
+    if (!(l->HL_features & HPCF_HISTORY))
+	return;
+    if (count > MAXIMUM_HISTORY_ENTRIES)
+	count = MAXIMUM_HISTORY_ENTRIES;
+    list = HCChild(l, @HelpHistoryList);
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+}
+
+/* HHGetHistoryEntry: entry n's file, context and context type into l */
+void HHGetHistoryEntry(optr hc, HelpLocals *l, word n)
+{
+    optr h = HHLockHistoryArray(hc);
+    MemHandle mh = OptrToHandle(h);
+    HelpHistoryElement *e = ChunkArrayElementToPtr(h, n, NULL);
+
+    EC_ERROR_IF(n >= ChunkArrayGetCount(h),
+		-1);			/* HELP_HISTORY_ILLEGAL_NUMBER */
+    memcpy(l->HL_filename, LMemDerefHandles(mh, e->HHE_filename),
+	   LMemGetChunkSizeHandles(mh, e->HHE_filename));
+    memcpy(l->HL_context, LMemDerefHandles(mh, e->HHE_context),
+	   LMemGetChunkSizeHandles(mh, e->HHE_context));
+    l->HL_nameData.HFND_text.VTND_contextType = e->HHE_type;
+    HHUnlockHistoryArray(h);
+}
+
+/* HHSameFile: a file is open and it is l's (that of the entry shown) */
+Boolean HHSameFile(optr hc, HelpLocals *l)
+{
+    optr h;
+    word cur, n;
+    HelpHistoryElement *e;
+    Boolean same = FALSE;
+
+    if (!HFGetFile(hc))
+	return FALSE;
+    h = HHLockHistoryArray(hc);
+    cur = HHBH(h)->HHBH_current;
+    n = ChunkArrayGetCount(h);
+    if (cur > n)
+	cur = n;
+    if (cur) {
+	e = ChunkArrayElementToPtr(h, cur - 1, NULL);
+	same = !LocalCmpStrings(LMemDerefHandles(OptrToHandle(h),
+						 e->HHE_filename),
+				l->HL_filename, 0);
+    }
+    HHUnlockHistoryArray(h);
+    return same;
+}
+
+/*
+ * HHLockHistoryArray: the history array, its block (made with the
+ * history and go back arrays the first time) locked
+ */
+optr HHLockHistoryArray(optr hc)
+{
+    MemHandle mh = HC(hc)->HCI_historyBuf;
+    ChunkHandle history, goBack;
+
+    HelpHistoryBlockHeader *b;
+
+    if (mh) {
+	b = MemLock(mh);
+	return ConstructOptr(mh, b->HHBH_history);
+    }
+    mh = MemAllocLMem(LMEM_TYPE_GENERAL, sizeof(HelpHistoryBlockHeader));
+    HC(hc)->HCI_historyBuf = mh;
+    (void) MemLock(mh);
+    history = ChunkArrayCreate(mh, sizeof(HelpHistoryElement), 0, 0);
+    goBack = ChunkArrayCreate(mh, sizeof(HelpGoBackElement), 0, 0);
+    b = MemDeref(mh);
+    b->HHBH_current = 0;
+    b->HHBH_history = history;
+    b->HHBH_goBack = goBack;
+    return ConstructOptr(mh, history);
+}
+
+void HHUnlockHistoryArray(optr history)
+{
+    MemUnlock(OptrToHandle(history));
+}
+
+/* HHFreeHistoryArray: the history gone */
+void HHFreeHistoryArray(optr hc)
+{
+    MemHandle mh = HC(hc)->HCI_historyBuf;
+
+    HC(hc)->HCI_historyBuf = 0;
+    if (mh)
+	MemFree(mh);
+}
+
+/* HHGetHistoryCount: the number of entries */
+word HHGetHistoryCount(optr hc)
+{
+    optr h = HHLockHistoryArray(hc);
+    word n = ChunkArrayGetCount(h);
+
+    HHUnlockHistoryArray(h);
+    return n;
+}
+
+/* HHRecordGoBack: a history entry to go back to */
+static void HHRecordGoBack(optr hc, word entry)
+{
+    optr h = HHLockHistoryArray(hc);
+    HelpGoBackElement *e = ChunkArrayAppend(GoBackArray(h),
+					    sizeof(HelpGoBackElement));
+
+    e->HGBE_history = (sword) entry;
+    HHUnlockHistoryArray(h);
+}
+
+/* HHDeleteHistory: entry n and its strings gone; the number left */
+word HHDeleteHistory(optr hc, word n)
+{
+    optr h = HHLockHistoryArray(hc);
+    MemHandle mh = OptrToHandle(h);
+    HelpHistoryElement *e = ChunkArrayElementToPtr(h, n, NULL);
+    ChunkHandle c[3];
+    word i, left;
+
+    c[0] = e->HHE_filename;
+    c[1] = e->HHE_context;
+    c[2] = e->HHE_title;
+    for (i = 0; i < 3; i++)
+	if (c[i])
+	    LMemFreeHandles(mh, c[i]);
+    e = ChunkArrayElementToPtr(h, n, NULL);
+    ChunkArrayDelete(h, e);
+    left = ChunkArrayGetCount(h);
+    HHUnlockHistoryArray(h);
+    return left;
+}
+
+/*
+ * HHUpdateHistoryForLink: the entry shown before recorded to go back
+ * to, l's text recorded, the UI updated
+ */
+void HHUpdateHistoryForLink(optr hc, HelpLocals *l)
+{
+    word cur;
+
+    if (l->HL_features & HPCF_GO_BACK) {
+	cur = HHGetHistoryCurrent(hc);
+	if (cur)
+	    HHRecordGoBack(hc, cur - 1);
+    }
+    HHRecordHistory(hc, l);
+    /* HHUpdateHistoryUI */
+    if ((l->HL_features & HPCF_GO_BACK) && HHGetHistoryCount(hc) > 1)
+	HUEnableFeature(HCChild(l, @HelpGoBackTrigger));
+    if (l->HL_features & HPCF_FIRST_AID)
+	HFAUpdateForMode(hc, l);
+}
+
+/* HHAtTOC: l's context is the table of contents of the TOC file */
+Boolean HHAtTOC(optr hc, HelpLocals *l)
+{
+    optr toc = @TableOfContents;
+    Boolean at;
+    char *f;
+
+    (void) MemLock(OptrToHandle(toc));
+    at = !LocalCmpStrings(LMemDeref(toc), l->HL_context, 0);
+    MemUnlock(OptrToHandle(toc));
+    if (!at)
+	return FALSE;
+    f = ObjVarFindData(hc, TEMP_HELP_TOC_FILENAME);
+    EC_ERROR_IF(!f, -1);			/* HELP_RECORDED_HELP_MISSING */
+    return f && !LocalCmpStrings(f, l->HL_filename, 0);
+}
+
+/* HHSetHistoryCurrent, HHGetHistoryCurrent: the entry shown + 1 */
+void HHSetHistoryCurrent(optr hc, word current)
+{
+    optr h = HHLockHistoryArray(hc);
+
+    HHBH(h)->HHBH_current = current;
+    HHUnlockHistoryArray(h);
+}
+
+word HHGetHistoryCurrent(optr hc)
+{
+    optr h = HHLockHistoryArray(hc);
+    word cur = HHBH(h)->HHBH_current;
+
+    HHUnlockHistoryArray(h);
+    return cur;
+}

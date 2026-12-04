@@ -1,0 +1,163 @@
+/*
+ * helpHint.goc -- after helpHint.asm: the hints of the help controller
+ * by its type of help (the features it needs, a dialog's place and
+ * size), its text's size and color ([motif options] helpbgcolor), the
+ * initial help (ATTR_HELP_INITIAL_HELP, ATTR_HELP_INITIAL_HELP_FILE).
+ *
+ * Port32: HHGetChildBlockAndFeatures is HUGetChildBlockAndFeatures of
+ * helpUtils.goc (the asm had the same routine twice).
+ */
+@include "helpInt.goh"
+#include <initfile.h>
+
+/* the features each HelpType needs */
+static const HPCFeatures featuresForMode[] = {
+    /* HT_NORMAL_HELP */
+    HPCF_TEXT | HPCF_CLOSE | HPCF_CONTENTS | HPCF_GO_BACK | HPCF_HISTORY,
+    /* HT_FIRST_AID */
+    HPCF_TEXT | HPCF_CLOSE | HPCF_FIRST_AID | HPCF_FIRST_AID_GO_BACK |
+	HPCF_INSTRUCTIONS,
+    /* HT_STATUS_HELP */
+    HPCF_TEXT,
+    /* HT_SIMPLE_HELP */
+    HPCF_TEXT | HPCF_CLOSE,
+    /* HT_SYSTEM_HELP */
+    HPCF_TEXT | HPCF_CLOSE | HPCF_CONTENTS | HPCF_GO_BACK | HPCF_HISTORY,
+    /* HT_SYSTEM_MODAL_HELP */
+    HPCF_TEXT | HPCF_CLOSE
+};
+
+/*
+ * HHAddHintsForMode: a dialog placed at the right of its parent (and
+ * resizable unless HINT_HELP_NOT_RESIZABLE), sized half the field
+ * (unless status help, or the text has a fixed size, or a size is
+ * there); the features of the help type required
+ */
+void HHAddHintsForMode(optr hc)
+{
+    HelpType type = HC(hc)->HCI_helpType;
+    Boolean dialog = ((GenInteractionInstance *) ObjDerefGen(hc))->
+			 GII_visibility == GIV_DIALOG;
+    SpecWinSizePair *p;
+    HPCFeatures *f;
+
+    EC_ERROR_IF(type >= ARRAY_LEN(featuresForMode, HPCFeatures), -1);
+    if (dialog) {
+	p = ObjVarAddData(hc, HINT_POSITION_WINDOW_AT_RATIO_OF_PARENT,
+			  sizeof(SpecWinSizePair));
+	p->SWSP_x = SWSS_RATIO | HT_MON_HELP_POS_X;
+	p->SWSP_y = SWSS_RATIO | HT_MON_HELP_POS_Y;
+	if (!ObjVarFindData(hc, HINT_HELP_NOT_RESIZABLE))
+	    (void) ObjVarAddData(hc, HINT_INTERACTION_MAKE_RESIZABLE, 0);
+    }
+    if (type != HT_STATUS_HELP && dialog &&
+	!ObjVarFindData(hc, HINT_HELP_TEXT_FIXED_SIZE) &&
+	!ObjVarFindData(hc, HINT_SIZE_WINDOW_AS_RATIO_OF_FIELD)) {
+	p = ObjVarAddData(hc, HINT_SIZE_WINDOW_AS_RATIO_OF_FIELD,
+			  sizeof(SpecWinSizePair));
+	p->SWSP_x = SWSS_RATIO | HT_MON_HELP_WIDTH;
+	p->SWSP_y = SWSS_RATIO | HT_MON_HELP_HEIGHT;
+    }
+    f = ObjVarFindData(hc, ATTR_GEN_CONTROL_REQUIRE_UI);
+    if (!f) {
+	f = ObjVarAddData(hc, ATTR_GEN_CONTROL_REQUIRE_UI,
+			  sizeof(HPCFeatures));
+	*f = 0;
+    }
+    *f |= featuresForMode[type];
+    EC_ERROR_IF(!(*f & HPCF_TEXT), -1);	/* HELP_CONTROL_MUST_HAVE_TEXT */
+}
+
+/*
+ * HHSetTextHints: the text at least HT_MIN_TEXT_WIDTH by
+ * HT_MIN_TEXT_HEIGHT pixels, washed with [motif options] helpbgcolor
+ * (an index), scrolling (not for status help)
+ */
+void HHSetTextHints(optr hc)
+{
+    HPCFeatures f;
+    MemHandle cb;
+    optr text;
+    word color;
+    ColorQuad q;
+
+    HUGetChildBlockAndFeatures(hc, &f, &cb);
+    if (HC(hc)->HCI_helpType == HT_STATUS_HELP)
+	return;
+    text = ConstructOptr(cb, OptrToChunk(@HelpTextDisplay));
+    @call text::MSG_GEN_SET_MINIMUM_SIZE(VUM_NOW, 0,
+					 SST_PIXELS | HT_MIN_TEXT_HEIGHT,
+					 SST_PIXELS | HT_MIN_TEXT_WIDTH);
+    if (!InitFileReadInteger("motif options", "helpbgcolor", &color)) {
+	memset(&q, 0, sizeof(q));
+	q.CQ_redOrIndex = (byte) color;
+	q.CQ_info = CF_INDEX;
+	@call text::MSG_META_ADD_VAR_DATA(HINT_TEXT_WASH_COLOR |
+					  VDF_SAVE_TO_STATE,
+					  sizeof(ColorQuad), &q);
+    }
+    @call text::MSG_GEN_TEXT_SET_ATTRS(GTA_INIT_SCROLLING, 0);
+}
+
+/* HCHTextFixedSize: the text of HINT_HELP_TEXT_FIXED_SIZE's size */
+static void HCHTextFixedSize(MemHandle childBlock, CompSizeHintArgs *a)
+{
+    optr text = ConstructOptr(childBlock, OptrToChunk(@HelpTextDisplay));
+
+    @call text::MSG_GEN_SET_FIXED_SIZE(VUM_NOW, 0, a->CSHA_height,
+				       a->CSHA_width);
+}
+
+/*
+ * HCHInitialHelp: help for the context of ATTR_HELP_INITIAL_HELP asked
+ * for, of the file of ATTR_HELP_INITIAL_HELP_FILE (its table of contents
+ * too) or the application's
+ */
+static void HCHInitialHelp(optr hc)
+{
+    HelpType type = HC(hc)->HCI_helpType;
+    const char *file = ObjVarFindData(hc, ATTR_HELP_INITIAL_HELP_FILE);
+    const char *context;
+    NotifyHelpContextChange *n;
+    MemHandle h;
+    FileLongName app;
+    struct { char *buf; } p;
+    Boolean found = FALSE;
+    word len;
+
+    if (file) {
+	h = AllocHelpNotification(&n);
+	n->NHCC_type = type;
+	file = ObjVarFindData(hc, ATTR_HELP_INITIAL_HELP_FILE);
+	len = (word) (LocalStringSize(file) + 1);
+	memcpy(n->NHCC_filename, file, len);
+	memcpy(n->NHCC_filenameTOC, file, len);
+	context = ObjVarFindData(hc, ATTR_HELP_INITIAL_HELP);
+	memcpy(n->NHCC_context, context, LocalStringSize(context) + 1);
+	UnlockSendHelpNotification(h);
+	return;
+    }
+    p.buf = app;
+    (void) UserCallApplication(MSG_META_GET_HELP_FILE, &p, sizeof(p),
+			       &found, sizeof(found));
+    EC_ERROR_IF(!found, -1);			/* HELP_NO_FILENAME_FOUND */
+    if (!found)
+	return;
+    context = ObjVarFindData(hc, ATTR_HELP_INITIAL_HELP);
+    HelpSendHelpNotification(type, context, app);
+}
+
+/* HHScanForHints: the text's fixed size, the initial help */
+void HHScanForHints(optr hc)
+{
+    HPCFeatures f;
+    MemHandle cb;
+    CompSizeHintArgs *a;
+
+    HUGetChildBlockAndFeatures(hc, &f, &cb);
+    a = ObjVarFindData(hc, HINT_HELP_TEXT_FIXED_SIZE);
+    if (a)
+	HCHTextFixedSize(cb, a);
+    if (ObjVarFindData(hc, ATTR_HELP_INITIAL_HELP))
+	HCHInitialHelp(hc);
+}

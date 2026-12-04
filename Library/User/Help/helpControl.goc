@@ -1,0 +1,388 @@
+/*
+ * helpControl.goc -- after helpControl.asm: HelpControlClass, the help
+ * controller.  A help context change notification of its help type
+ * brings it up (unless ATTR_HELP_SUPPRESS_INITIATE) with the text of
+ * the context (or hands the context to the HTML help viewer if there is
+ * an HTML file of the help file), starts a new history and updates first
+ * aid; closing it closes the file and frees the history.
+ *
+ * Port32 (Port32/ABI.md section 13bc): the HTML help thread gets the
+ * launch block through a slot table (ThreadCreate passes a word, a
+ * handle is 32 bits); the HTML file name in ALB_dataFile is cut to the
+ * field (the asm copied a PathName into the FileLongName).
+ */
+@include "helpInt.goh"
+@include <alb.goh>
+@include <iacp.goh>
+#include <file.h>
+#include <initfile.h>
+
+@classdecl HelpControlClass;
+
+/* helpPointerImage.goc */
+@extern method HelpControlClass, MSG_HELP_CONTROL_GET_POINTER_IMAGE;
+/* helpHelp.goc */
+@extern method HelpControlClass, MSG_META_BRING_UP_HELP;
+@extern method HelpControlClass, MSG_HC_BRING_UP_HELP;
+/* helpHistory.goc */
+@extern method HelpControlClass, MSG_HC_GET_HISTORY_LIST_MONIKER;
+@extern method HelpControlClass, MSG_HC_GOTO_HISTORY;
+@extern method HelpControlClass, MSG_HELP_CONTROL_GET_CURRENT_CONTEXT;
+@extern method HelpControlClass, MSG_HELP_CONTROL_GET_CURRENT_TITLE;
+@extern method HelpControlClass, MSG_HC_GO_BACK;
+/* helpLink.goc */
+@extern method HelpControlClass, MSG_HELP_CONTROL_FOLLOW_LINK;
+@extern method HelpControlClass, MSG_HC_GET_LINK_NAME;
+@extern method HelpControlClass, MSG_VIS_CLOSE;
+@extern method HelpControlClass, MSG_HC_BRING_UP_TOC;
+@extern method HelpControlClass, MSG_HC_JUMP_TO_VERSION_INFO;
+@extern method HelpControlClass, MSG_HC_DISPLAY_CONTEXT_INFO;
+/* helpFirstAid.goc */
+@extern method HelpControlClass, MSG_HC_CHOOSE_FIRST_AID;
+@extern method HelpControlClass, MSG_HC_FIRST_AID_GO_BACK;
+
+/* the GenControl info: the tables filled in once (optrs of the UI) */
+static const GCNListType hcGCNList[] = {
+    {MANUFACTURER_ID_GEOWORKS, GAGCNLT_NOTIFY_HELP_CONTEXT_CHANGE},
+    {MANUFACTURER_ID_GEOWORKS, GAGCNLT_ALWAYS_INTERACTABLE_WINDOWS},
+};
+static const NotificationType hcNotifyList[] = {
+    {MANUFACTURER_ID_GEOWORKS, GWNT_HELP_CONTEXT_CHANGE},
+};
+static GenControlChildInfo hcChildList[5];
+static GenControlFeaturesInfo hcFeaturesList[9];	/* bit 0 first */
+
+static void SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+		     WordFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    SetChild(&hcChildList[0], @HelpTopGroup,
+	     HPCF_FIRST_AID | HPCF_CONTENTS | HPCF_GO_BACK | HPCF_HISTORY, 0);
+    SetChild(&hcChildList[1], @HelpInstructions, HPCF_INSTRUCTIONS,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&hcChildList[2], @HelpTextDisplay, HPCF_TEXT, 0);
+    SetChild(&hcChildList[3], @HelpBottomGroup,
+	     HPCF_FIRST_AID_GO_BACK | HPCF_CLOSE, 0);
+    SetChild(&hcChildList[4], @HelpOnHelpTrigger, HPCF_HELP,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetFeature(&hcFeaturesList[0], @HelpFirstAid, @HCFirstAidName);
+    SetFeature(&hcFeaturesList[1], @HelpFirstAidGoBack,
+	       @HCFirstAidGoBackName);
+    SetFeature(&hcFeaturesList[2], @HelpInstructions, @HCInstructionsName);
+    SetFeature(&hcFeaturesList[3], @HelpCloseTrigger, @HCCloseName);
+    SetFeature(&hcFeaturesList[4], @HelpGoBackTrigger, @HCGoBackName);
+    SetFeature(&hcFeaturesList[5], @HelpHistoryList, @HCHistoryName);
+    SetFeature(&hcFeaturesList[6], @HelpContentsTrigger, @HCContentsName);
+    SetFeature(&hcFeaturesList[7], @HelpTextDisplay, @HCTextName);
+    SetFeature(&hcFeaturesList[8], @HelpOnHelpTrigger, @HCHelpOnHelpName);
+    done = TRUE;
+}
+
+/*
+ * HelpGetInfo.  ALWAYS_UPDATE lets duplicate notifications through (help
+ * clicked again after navigating brings help up again);
+ * ALWAYS_ON_GCN_LIST keeps help controllers enabled.
+ */
+@method HelpControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_ALWAYS_UPDATE | GCBF_ALWAYS_ON_GCN_LIST |
+	GCBF_IS_ON_ACTIVE_LIST | GCBF_ALWAYS_INTERACTABLE |
+	GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_initFileKey = "help";
+    info->GCBI_gcnList = hcGCNList;
+    info->GCBI_gcnCount = ARRAY_LEN(hcGCNList, GCNListType);
+    info->GCBI_notificationList = hcNotifyList;
+    info->GCBI_notificationCount = ARRAY_LEN(hcNotifyList, NotificationType);
+    info->GCBI_controllerName = @HelpName;
+    info->GCBI_dupBlock = OptrToHandle(@HelpTopGroup);
+    info->GCBI_childList = hcChildList;
+    info->GCBI_childCount = ARRAY_LEN(hcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = hcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(hcFeaturesList,
+					 GenControlFeaturesInfo);
+}
+
+/* CloseHelpCommon: no file, no history, no error file name */
+static void CloseHelpCommon(optr hc)
+{
+    HFSetFileCloseOld(hc, NullHandle);
+    HHFreeHistoryArray(hc);
+    (void) ObjVarDeleteData(hc, TEMP_HELP_ERROR_FILENAME);
+}
+
+/*
+ * The HTML help thread: IACPConnect may load the viewer, which the UI
+ * thread must not wait for.  ThreadCreate passes a word, so the launch
+ * block goes through a slot.
+ */
+#define HTML_HELP_SLOTS	8
+static MemHandle htmlHelpALB[HTML_HELP_SLOTS];
+
+static const GeodeToken htmlHelpToken = {
+    {'H', 'T', 'H', 'P'}, MANUFACTURER_ID_GEOWORKS
+};
+
+static word HelpControlIACPConnect(word slot)
+{
+    MemHandle alb = __atomic_exchange_n(&htmlHelpALB[slot], NullHandle,
+					__ATOMIC_ACQ_REL);
+    GeodeToken token = htmlHelpToken;
+    IACPConnection conn;
+    word numServers;
+
+    conn = IACPConnect(&token, IACPCF_FIRST_ONLY, alb, NullOptr,
+		       &numServers);
+    if (conn != IACP_NO_CONNECTION)
+	IACPShutdown(conn, NullOptr);
+    return 0;
+}
+
+/* HTMLFileName: the core of the help file's name (up to a space) plus
+ * ".htm" */
+static word HTMLFileName(const NotifyHelpContextChange *n, TCHAR *buf)
+{
+    word i;
+
+    for (i = 0; i < DOS_FILE_NAME_CORE_LENGTH; i++) {
+	if (n->NHCC_filename[i] == C_NULL || n->NHCC_filename[i] == C_SPACE)
+	    break;
+	buf[i] = n->NHCC_filename[i];
+    }
+    buf[i++] = '.';
+    buf[i++] = 'h';
+    buf[i++] = 't';
+    buf[i++] = 'm';
+    buf[i] = C_NULL;
+    return i;
+}
+
+/*
+ * HelpControlUseHTMLHelp: if there is <file>.htm in the help files, the
+ * HTML help viewer gets <file>.htm#<context>; TRUE then
+ */
+static Boolean HelpControlUseHTMLHelp(const NotifyHelpContextChange *n)
+{
+    TCHAR html[PATH_BUFFER_SIZE];
+    word len, i, slot, attrs;
+    MemHandle alb;
+    AppLaunchBlock *a;
+    MemHandle expected;
+
+    len = HTMLFileName(n, html);
+    FilePushDir();
+    (void) FileSetStandardPath(SP_HELP_FILES);
+    attrs = FileGetAttributes(html);
+    i = ThreadGetError();
+    FilePopDir();
+    if (i || (attrs & (FA_SUBDIR | FA_VOLUME)))
+	return FALSE;
+    /* tack on "#<context>" */
+    html[len++] = '#';
+    for (i = 0; i < sizeof(ContextName) / sizeof(TCHAR); i++) {
+	if (n->NHCC_context[i] == C_NULL)
+	    break;
+	html[len++] = n->NHCC_context[i];
+    }
+    html[len] = C_NULL;
+    /* launch the viewer through IACP */
+    alb = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    if (!alb)
+	return FALSE;
+    a = MemLock(alb);
+    len = (len + 1) * sizeof(TCHAR);
+    if (len > sizeof(a->ALB_dataFile)) {
+	len = sizeof(a->ALB_dataFile);
+	html[len / sizeof(TCHAR) - 1] = C_NULL;
+    }
+    memcpy(a->ALB_dataFile, html, len);
+    a->ALB_diskHandle = SP_HELP_FILES;
+    MemUnlock(alb);
+    /* the thread: a free slot for the block */
+    for (slot = 0; slot < HTML_HELP_SLOTS; slot++) {
+	expected = NullHandle;
+	if (__atomic_compare_exchange_n(&htmlHelpALB[slot], &expected, alb,
+					FALSE, __ATOMIC_ACQ_REL,
+					__ATOMIC_ACQUIRE))
+	    break;
+    }
+    if (slot < HTML_HELP_SLOTS &&
+	ThreadCreate(PRIORITY_STANDARD, slot, HelpControlIACPConnect,
+		     INTERFACE_THREAD_MINIMUM_STACK_SIZE,
+		     GeodeGetCodeProcessHandle()))
+	return TRUE;			/* must assume HTML help works */
+    if (slot < HTML_HELP_SLOTS)
+	htmlHelpALB[slot] = NullHandle;
+    MemFree(alb);
+    return FALSE;
+}
+
+/*
+ * HelpControlUpdateUI: a context change of our help type: help up
+ * (unless ATTR_HELP_SUPPRESS_INITIATE; HTML help instead if there is
+ * an HTML file), the text of the context, a new history, first aid
+ * updated, go back disabled.  On an error the help is closed (a dialog
+ * goes away).
+ */
+@method HelpControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    NotifyHelpContextChange *n;
+    HelpLocals l;
+    TCHAR *toc;
+    word size;
+    Boolean err;
+
+    (void) toolBlock;
+    (void) toolboxFeatures;
+    (void) changeID;
+    (void) manufID;
+    if (ObjVarFindData(oself, TEMP_HELP_DETACH_RECEIVED))
+	return;
+    n = MemLock(data);
+    if (n->NHCC_type != pself->HCI_helpType) {
+	MemUnlock(data);
+	return;
+    }
+    if (!ObjVarFindData(oself, ATTR_HELP_SUPPRESS_INITIATE)) {
+	if (HelpControlUseHTMLHelp(n)) {
+	    MemUnlock(data);
+	    return;
+	}
+	@call oself::MSG_GEN_INTERACTION_INITIATE();
+	/* bringing it up made the child UI; the params' are zero */
+	HUGetChildBlockAndFeaturesLocals(oself, &l);
+	n = MemDeref(data);
+    } else {
+	l.HL_features = features;
+	l.HL_childBlock = childBlock;
+    }
+    memcpy(l.HL_context, n->NHCC_context, sizeof(l.HL_context));
+    memcpy(l.HL_filename, n->NHCC_filename, sizeof(l.HL_filename));
+    /* the TOC's file name */
+    size = LocalStringSize(n->NHCC_filenameTOC) + sizeof(TCHAR);
+    toc = ObjVarAddData(oself, TEMP_HELP_TOC_FILENAME, size);
+    n = MemDeref(data);
+    memcpy(toc, n->NHCC_filenameTOC, size);
+    MemUnlock(data);
+    /* the text; a new history */
+    err = HLDisplayText(oself, &l);
+    HHFreeHistoryArray(oself);
+    HHInitList(&l, 0);
+    if (err) {
+	CloseHelpCommon(oself);
+	if (HC(oself)->GII_visibility == GIV_DIALOG) {
+	    @call oself::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(IC_DISMISS);
+	    return;
+	}
+    } else
+	HHRecordHistory(oself, &l);
+    if (l.HL_features & (HPCF_FIRST_AID | HPCF_FIRST_AID_GO_BACK))
+	HFAUpdateForMode(oself, &l);
+    if (l.HL_features & HPCF_GO_BACK)
+	HUDisableFeature(HCChild(&l, @HelpGoBackTrigger));
+}
+
+/* HelpControlAttach: a detach seen before is forgotten (GenApp
+ * lazarus): not initiated, on the application's windows list again */
+@method HelpControlClass, MSG_META_ATTACH
+{
+    optr app;
+
+    (void) pself;
+    if (ObjVarFindData(oself, TEMP_HELP_DETACH_RECEIVED)) {
+	(void) ObjVarDeleteData(oself, TEMP_HELP_DETACH_RECEIVED);
+	(void) ObjVarDeleteData(oself, HINT_INITIATED);
+	app = GeodeGetAppObject(0);
+	if (OptrToHandle(app)) {
+	    (void) @call app::MSG_META_GCN_LIST_ADD(oself, GAGCNLT_WINDOWS,
+						    MANUFACTURER_ID_GEOWORKS);
+	}
+    }
+    @callsuper();
+}
+
+/* HelpControlDetach: remembered (no updates after it); closed */
+@method HelpControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    (void) ObjVarAddData(oself, TEMP_HELP_DETACH_RECEIVED, 0);
+    CloseHelpCommon(oself);
+    @callsuper();
+}
+
+@method HelpControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    (void) pself;
+    CloseHelpCommon(oself);
+    @callsuper();
+}
+
+/* HelpControlGupInteractionCommand: dismissing closes the help */
+@method HelpControlClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    (void) pself;
+    if (command == IC_DISMISS)
+	CloseHelpCommon(oself);
+    return @callsuper();
+}
+
+/* HelpControlGenerateUI: the hints of the controller; the text's
+ * minimum size */
+@method HelpControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    (void) pself;
+    @callsuper();
+    HHScanForHints(oself);
+    HHSetTextHints(oself);
+}
+
+/* HelpControlTweakDuplicatedUI: in [help] debug = true the version and
+ * info triggers are usable */
+@method HelpControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    Boolean debug = FALSE;
+    optr version, info;
+
+    (void) pself;
+    if (!(features & (HPCF_FIRST_AID | HPCF_CONTENTS | HPCF_GO_BACK |
+		      HPCF_HISTORY)))
+	return;
+    if (InitFileReadBoolean("help", "debug", &debug) || !debug)
+	return;
+    version = ConstructOptr(childBlock, OptrToChunk(@HelpVersionTrigger));
+    info = ConstructOptr(childBlock, OptrToChunk(@HelpInfoTrigger));
+    @send ,forceQueue version::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @send ,forceQueue info::MSG_GEN_SET_USABLE(VUM_MANUAL);
+}
+
+/* HelpControlResolveVariantSuperclass: the hints of the mode first */
+@method HelpControlClass, MSG_META_RESOLVE_VARIANT_SUPERCLASS
+{
+    (void) pself;
+    HHAddHintsForMode(oself);
+    return @callsuper();
+}
+
+@method HelpControlClass, MSG_HELP_CONTROL_SET_HELP_TYPE
+{
+    pself->HCI_helpType = helpType;
+}

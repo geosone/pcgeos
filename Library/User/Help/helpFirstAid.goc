@@ -1,0 +1,207 @@
+/*
+ * helpFirstAid.goc -- after helpFirstAid.asm: first aid help, where the
+ * texts are a table of contents (VTCT_CATEGORY), chapters
+ * (VTCT_QUESTION) and articles (VTCT_ANSWER).  The TOC, Chapter and
+ * Article items go back in the history to the last text of their type,
+ * Jump Back one text; what is enabled, the item selected and the
+ * instructions depend on the types of the last two texts shown.
+ */
+@include "helpInt.goh"
+
+#define FAM_DONT_CARE	(VTCT_FILE - 1)	/* don't care about previous */
+#define FAM_NONE	(VTCT_FILE - 2)	/* if there is no previous */
+
+typedef struct {
+    VisTextContextType	FAMS_prevContext;	/* previous context to match */
+    VisTextContextType	FAMS_curContext;	/* current context to match */
+    VisTextContextType	FAMS_listSetting;	/* the first aid list's */
+    Boolean		FAMS_chapterState;	/* enabled */
+    Boolean		FAMS_articleState;	/* enabled */
+    Boolean		FAMS_jumpState;		/* enabled */
+    byte		FAMS_instructions;	/* (FirstAidInstructions) */
+} FirstAidModeStruct;
+
+/* the instructions (chunks of HelpControlStrings) */
+typedef enum {
+    FAI_TOC, FAI_CHAPTER, FAI_ARTICLE, FAI_NO_CHAPTER, FAI_JUMP_BACK,
+    FAI_NULL
+} FirstAidInstructions;
+
+static const FirstAidModeStruct firstAidModes[] = {
+    { FAM_NONE, VTCT_CATEGORY, VTCT_CATEGORY, FALSE, FALSE, FALSE,
+      FAI_TOC },
+    { FAM_NONE, VTCT_QUESTION, VTCT_QUESTION, TRUE, FALSE, FALSE,
+      FAI_CHAPTER },
+    { VTCT_CATEGORY, VTCT_QUESTION, VTCT_QUESTION, TRUE, FALSE, FALSE,
+      FAI_CHAPTER },
+    { VTCT_QUESTION, VTCT_ANSWER, VTCT_ANSWER, TRUE, TRUE, FALSE,
+      FAI_ARTICLE },
+    { VTCT_ANSWER, VTCT_ANSWER, FAM_NONE, TRUE, TRUE, TRUE,
+      FAI_JUMP_BACK },
+    { FAM_DONT_CARE, VTCT_ANSWER, VTCT_ANSWER, FALSE, TRUE, FALSE,
+      FAI_NO_CHAPTER },
+    { FAM_DONT_CARE, FAM_DONT_CARE, FAM_NONE, FALSE, FALSE, FALSE,
+      FAI_NULL }
+};
+
+static optr Instructions(byte i)
+{
+    switch (i) {
+    case FAI_TOC:
+	return @tocInst;
+    case FAI_CHAPTER:
+	return @chapterInst;
+    case FAI_ARTICLE:
+	return @articleInst;
+    case FAI_NO_CHAPTER:
+	return @noChapterInst;
+    case FAI_JUMP_BACK:
+	return @jumpBackInst;
+    default:
+	return @nullInst;
+    }
+}
+
+/*
+ * HFAFindHistory: the number of entries after the first entry of a type
+ * (0: the last is the first, or there is none)
+ */
+static word HFAFindHistory(optr hc, VisTextContextType type)
+{
+    optr h = HHLockHistoryArray(hc);
+    word n = ChunkArrayGetCount(h), i;
+    HelpHistoryElement *e;
+
+    for (i = 0; i < n; i++) {
+	e = ChunkArrayElementToPtr(h, i, NULL);
+	if (e->HHE_type == type)
+	    break;
+    }
+    HHUnlockHistoryArray(h);
+    return i < n ? (word) (n - 1 - i) : 0;
+}
+
+/*
+ * HFAGoBackOne: the last entry deleted (the file closed if it is not the
+ * one of the entry before), the one before into l; TRUE if there is
+ * none
+ */
+static Boolean HFAGoBackOne(optr hc, HelpLocals *l)
+{
+    word n = HHGetHistoryCount(hc);
+
+    if (!n)
+	return TRUE;
+    HHGetHistoryEntry(hc, l, n - 1);
+    n = HHDeleteHistory(hc, n - 1);
+    if (!HHSameFile(hc, l))
+	HFSetFileCloseOld(hc, 0);
+    if (!n)
+	return TRUE;
+    HHGetHistoryEntry(hc, l, n - 1);
+    return FALSE;
+}
+
+/*
+ * HelpControlChooseFirstAid: back to the last text of a type (none: as
+ * far as there is history, then the table of contents)
+ */
+@extern method HelpControlClass, MSG_HC_CHOOSE_FIRST_AID
+{
+    HelpLocals l;
+    dword back;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    EC_ERROR_IF(l.HL_features & HPCF_HISTORY,
+		-1);	/* HELP_CANNOT_HAVE_HISTORY_FOR_FIRST_AID_HELP */
+    /* (the asm's loop on CX: 0 is 65536 times) */
+    back = HFAFindHistory(oself, (VisTextContextType) selection);
+    if (!back)
+	back = 0x10000;
+    for (; back; back--)
+	if (HFAGoBackOne(oself, &l)) {
+	    @call oself::MSG_HC_BRING_UP_TOC();
+	    return;
+	}
+    if (!HLDisplayText(oself, &l))
+	HFAUpdateForMode(oself, &l);
+}
+
+/*
+ * HFAUpdateForMode: the mode of the last two entries (an article seen
+ * further back counts as one before an article): its items enabled, its
+ * list setting and instructions
+ */
+void HFAUpdateForMode(optr hc, HelpLocals *l)
+{
+    VisTextContextType cur = FAM_NONE, prev = FAM_NONE;
+    const FirstAidModeStruct *m;
+    word n = HHGetHistoryCount(hc), i;
+    optr o;
+
+    if (n) {
+	HHGetHistoryEntry(hc, l, n - 1);
+	cur = l->HL_nameData.HFND_text.VTND_contextType;
+	if (n > 1) {
+	    HHGetHistoryEntry(hc, l, n - 2);
+	    prev = l->HL_nameData.HFND_text.VTND_contextType;
+	    if (HFAFindHistory(hc, VTCT_ANSWER))
+		cur = prev = VTCT_ANSWER;
+	}
+    }
+    for (i = 0; ; i++) {
+	EC_ERROR_IF(i >= ARRAY_LEN(firstAidModes, FirstAidModeStruct),
+		    -1);		/* HELP_FIRST_AID_MODE_NOT_FOUND */
+	m = &firstAidModes[i];
+	if ((m->FAMS_prevContext == FAM_DONT_CARE ||
+	     m->FAMS_prevContext == prev) &&
+	    (m->FAMS_curContext == FAM_DONT_CARE ||
+	     m->FAMS_curContext == cur))
+	    break;
+    }
+    if (l->HL_features & HPCF_FIRST_AID) {
+	o = HCChild(l, @HFALQuestionsEntry);
+	if (m->FAMS_chapterState)
+	    @send o::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	o = HCChild(l, @HFALAnswersEntry);
+	if (m->FAMS_articleState)
+	    @send o::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    if (l->HL_features & HPCF_FIRST_AID_GO_BACK) {
+	o = HCChild(l, @HelpFirstAidGoBack);
+	if (m->FAMS_jumpState)
+	    @send o::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    o = HCChild(l, @HelpFirstAid);
+    @send o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(m->FAMS_listSetting,
+				m->FAMS_listSetting == FAM_NONE);
+    if (l->HL_features & HPCF_INSTRUCTIONS) {
+	o = HCChild(l, @HelpInstructionsText);
+	@send o::MSG_VIS_TEXT_REPLACE_ALL_OPTR(
+			Instructions(m->FAMS_instructions), 0);
+    }
+}
+
+/* HelpControlFirstAidGoBack: Jump Back, one text back */
+@extern method HelpControlClass, MSG_HC_FIRST_AID_GO_BACK
+{
+    HelpLocals l;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    HUGetChildBlockAndFeaturesLocals(oself, &l);
+    if (HFAGoBackOne(oself, &l))
+	EC_ERROR(-1);			/* HELP_RECORDED_HELP_MISSING */
+    if (!HLDisplayText(oself, &l))
+	HFAUpdateForMode(oself, &l);
+}

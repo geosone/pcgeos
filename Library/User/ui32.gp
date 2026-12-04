@@ -306,6 +306,10 @@ export UserStopStandardSound
 export VisConvertCoordsToRatio
 export VisSetNotRealized
 export VisSendSpecBuild
+export HelpControlClass
+export HelpTextClass
+export HelpSendHelpNotification
+export HelpSendFocusNotification
 
 resource ApplicationUI object
 resource SystemFieldUI object
@@ -323,3 +327,6 @@ resource GenViewControlUI object read-only shared
 resource GenViewControlToolboxUI object read-only shared
 resource GenToolControlNormalUI object read-only shared
 resource ExpressMenuControlUI object read-only shared
+resource HelpControlUI object read-only shared
+resource HelpControlStrings lmem read-only shared
+resource PointerImages lmem read-only shared
