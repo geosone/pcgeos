@@ -196,6 +196,15 @@ int main(int argc, char **argv)
 	strcpy(top, "GTXTOP");
     ghal_fs_mkdir(top);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
+    {
+	/* each run starts with an empty clipboard: the file a previous
+	 * run left behind only grows, until its VM header is full */
+	char clip[300];
+
+	snprintf(clip, sizeof(clip), "%s%cPRIVDATA%cClipboard", top, sep,
+		 sep);
+	(void) remove(clip);
+    }
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
