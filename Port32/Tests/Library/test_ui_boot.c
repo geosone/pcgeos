@@ -212,6 +212,21 @@ typedef struct {
     word		UBS_cp;
     word		UBS_cpJob[3];
     word		UBS_cpVal[16];
+    /* the express menu object manager of the spooler (spoolEMOM, the
+     * "spoolpanel" variant, 530 to 539): UBS_emom: 1 its trigger in
+     * the field's express menu (an EMTrigger, usable, acking to an
+     * EMObjectManager), 2 its moniker "Printer Status", 4 its action
+     * the spooler's MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL with
+     * HINT_TRIGGER_BRINGS_UP_WINDOW, 8 the panel up by it, 16 down
+     * again, 32 a trigger in a second express menu that came (UBEMC),
+     * 64 out of it when that menu went, 128 the manager detached: no
+     * trigger in the field's menu, its records freed; UBS_emomVal: the
+     * manager's object count and number of menus after 535, 537, 539 */
+    word		UBS_emom;
+    word		UBS_emomVal[6];
+    /* the panel's bounds when the trigger brought it up (532), the
+     * field's width and height */
+    sword		UBS_emomPanel[6];
 } UBState;
 
 static int fails;
@@ -659,7 +674,11 @@ int main(int argc, char **argv)
      * (the Epson, "Print to File", the one with jobs chosen), the jobs
      * in the queue's order, what the triggers may do with the one
      * selected, make next, make last, cancel (the queue as SpoolInfo
-     * gives it), the Epson's empty queue, closed, steps 520 to 529 */
+     * gives it), the Epson's empty queue, closed, steps 520 to 529; the
+     * spooler's express menu object manager: its "Printer Status"
+     * trigger in the field's express menu bringing the panel up, one in
+     * a second express menu that comes and goes, the manager detached,
+     * steps 530 to 540 */
     int cpVar = argc > 1 && !strcmp(argv[1], "spoolpanel");
     strncpy(top, argv[0], sizeof(top) - 8);
     top[sizeof(top) - 8] = 0;
@@ -1197,6 +1216,59 @@ int main(int argc, char **argv)
 	}
 	CP_SHOW("closed");
 	CHECK((st->UBS_cp & 12) == 12);
+	/* the spooler's express menu object manager (spoolEMOM) */
+#define EMOM_SHOW(what) \
+	printf("%s: 0x%x, objects/menus %u/%u %u/%u %u/%u\n", what, \
+	       st->UBS_emom, st->UBS_emomVal[0], st->UBS_emomVal[1], \
+	       st->UBS_emomVal[2], st->UBS_emomVal[3], st->UBS_emomVal[4], \
+	       st->UBS_emomVal[5])
+#define EMOM_POLL(n, cond) \
+	for (i = 0; i < 100 && !(cond); i++) { \
+	    TimerSleep(5); \
+	    step(n); \
+	}
+	/* its "Printer Status" trigger in the field's express menu, an
+	 * EMTrigger set up by the spooler */
+	EMOM_POLL(530, st->UBS_emom & 1);
+	EMOM_SHOW("trigger");
+	CHECK((st->UBS_emom & 7) == 7);
+	/* pressed: the panel up; closed again */
+	step(531);
+	EMOM_POLL(532, st->UBS_emom & 8);
+	Shot(532);
+	EMOM_POLL(533, st->UBS_emom & 16);
+	EMOM_SHOW("panel");
+	printf("panel at %d,%d-%d,%d in %dx%d\n", st->UBS_emomPanel[0],
+	       st->UBS_emomPanel[1], st->UBS_emomPanel[2],
+	       st->UBS_emomPanel[3], st->UBS_emomPanel[4],
+	       st->UBS_emomPanel[5]);
+	/* centred (the field is the screen's size: 1024x768 under
+	 * geos-xserver.sh, of which the screenshots show 640x480) */
+	CHECK(abs(st->UBS_emomPanel[0] + st->UBS_emomPanel[2] -
+		  st->UBS_emomPanel[4]) <= 2 &&
+	      abs(st->UBS_emomPanel[1] + st->UBS_emomPanel[3] -
+		  st->UBS_emomPanel[5]) <= 2);
+	CHECK((st->UBS_emom & 24) == 24);
+	/* a second express menu: a trigger there too */
+	step(534);
+	EMOM_POLL(535, st->UBS_emom & 32);
+	EMOM_SHOW("second menu");
+	CHECK(st->UBS_emom & 32);
+	CHECK(st->UBS_emomVal[0] == 2 && st->UBS_emomVal[1] == 2);
+	/* that menu goes: the trigger out of it, one menu left */
+	step(536);
+	EMOM_POLL(537, st->UBS_emom & 64);
+	EMOM_SHOW("menu gone");
+	CHECK(st->UBS_emom & 64);
+	CHECK(st->UBS_emomVal[2] == 1 && st->UBS_emomVal[3] == 1);
+	step(538);
+	/* the manager detached: its trigger destroyed (it acks), its
+	 * records freed */
+	step(539);
+	EMOM_POLL(540, st->UBS_emom & 128);
+	EMOM_SHOW("detached");
+	CHECK(st->UBS_emom & 128);
+	CHECK(st->UBS_emomVal[4] == 0 && st->UBS_emomVal[5] == 0);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

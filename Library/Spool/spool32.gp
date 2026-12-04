@@ -9,9 +9,9 @@
 # PrintControl (PrintControlClass, SizeVerifyDialogClass:
 # UI/uiPrintControl*.goc), the application object (spoolAppObj,
 # SpoolApplicationClass) and the printer control panel
-# (Process/processControlPanel.goc); not yet the error boxes of the
-# spooler (Process/processError.c) and the express menu's "Printer
-# Status" trigger (SpoolEMOM).  The entry numbers are those of spool.gp; what
+# (Process/processControlPanel.goc) with the express menu's "Printer
+# Status" trigger (SpoolEMOMClass); not yet the error boxes of the
+# spooler (Process/processError.c).  The entry numbers are those of spool.gp; what
 # is not ported yet is skipped and its entry is empty.  The C stubs of the
 # asm (SPOOLGETPAPERSIZE ...) are the C routines under a second entry.
 #
@@ -88,3 +88,5 @@ export	SpoolModifyPriority as SPOOLMODIFYPRIORITY
 export	SpoolVerifyPrinterPort as SPOOLVERIFYPRINTERPORT
 # (incminor PostZoomerMessages)
 export	SizeVerifyDialogClass
+# (incminor, incminor SpoolNewPost21)
+export	SpoolEMOMClass

@@ -56,10 +56,10 @@ geos_uic(spoolUI ${sp}/UI/uiMain.ui
                    AppSCGAMonikerResource AppTCMonikerResource
                    AppTMMonikerResource AppTCGAMonikerResource
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR}/Art ${sp}/UI ${sp}/Art
-         # (the express menu object manager is not ported: no
-         # "Printer Status" trigger in the express menu yet; the error
-         # boxes are not ported: not their buffers)
-         DEFINITIONS NO_EMOM NO_ERROR_BOX_BUFFERS
+         # (the class array of the express menu object manager is made
+         # at run time, SpoolEMOMClass; the error boxes are not
+         # ported: not their buffers)
+         DEFINITIONS NO_EMOM_CLASS_DATA NO_ERROR_BOX_BUFFERS
          DEPENDS spool_art)
 geos_sources(spool_goc ${spoolUI_UI_GOC})
 geos_get_sources(_spool spool)

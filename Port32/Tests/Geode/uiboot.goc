@@ -531,6 +531,21 @@ typedef struct {
     word		UBS_cp;
     word		UBS_cpJob[3];
     word		UBS_cpVal[16];
+    /* the express menu object manager of the spooler (spoolEMOM, the
+     * "spoolpanel" variant, 530 to 539): UBS_emom: 1 its trigger in
+     * the field's express menu (an EMTrigger, usable, acking to an
+     * EMObjectManager), 2 its moniker "Printer Status", 4 its action
+     * the spooler's MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL with
+     * HINT_TRIGGER_BRINGS_UP_WINDOW, 8 the panel up by it, 16 down
+     * again, 32 a trigger in a second express menu that came (UBEMC),
+     * 64 out of it when that menu went, 128 the manager detached: no
+     * trigger in the field's menu, its records freed; UBS_emomVal: the
+     * manager's object count and number of menus after 535, 537, 539 */
+    word		UBS_emom;
+    word		UBS_emomVal[6];
+    /* the panel's bounds when the trigger brought it up (532), the
+     * field's width and height */
+    sword		UBS_emomPanel[6];
 } UBState;
 
 UBState ubState;
@@ -9010,6 +9025,8 @@ static void UBCpStep(word step);	/* (the "spoolpanel" variant) */
 	break;
     case 520: case 521: case 522: case 523: case 524: case 525:
     case 526: case 527: case 528: case 529:
+    case 530: case 531: case 532: case 533: case 534: case 535:
+    case 536: case 537: case 538: case 539: case 540:
 	UBCpStep(step);
 	break;
     case 461:
@@ -10411,6 +10428,242 @@ static void UBCpTrigger(word n)
     @call t::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
 }
 
+/* ---------------------------------------------------------------------
+ * The spooler's express menu object manager ("spoolpanel", 530..540)
+ * ------------------------------------------------------------------- */
+
+static optr ubEmom;		/* the manager (the trigger's ack optr) */
+static optr ubEmomTrigger;	/* its trigger in the field's menu */
+static optr ubEmomTrigger2;	/* in UBEMC, and its parent there */
+static optr ubEmomParent2;
+
+/* the field's express menu */
+static optr UBFieldExpressMenu(void)
+{
+    optr f = @call UBPrimary::MSG_GEN_GUP_FIND_OBJECT_OF_CLASS(
+				(ClassStruct *) &OLFieldClass);
+    OLFieldInstance fi;
+
+    if (!OptrToHandle(f))
+	return NullOptr;
+    VisData(f, &fi, sizeof(fi));
+    return fi.OLFI_expressMenu ?
+	ConstructOptr(OptrToHandle(f), fi.OLFI_expressMenu) : NullOptr;
+}
+
+/* UBFindEMTrigger: an EMTrigger in the generic tree below o */
+static optr UBFindEMTrigger(optr o, word depth)
+{
+    word i, n;
+    optr c, f;
+
+    if (!OptrToHandle(o))
+	return NullOptr;
+    if (InClass(o, (ClassStruct *) &EMTriggerClass))
+	return o;
+    if (!depth)
+	return NullOptr;
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	c = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	f = UBFindEMTrigger(c, depth - 1);
+	if (OptrToHandle(f))
+	    return f;
+    }
+    return NullOptr;
+}
+
+/* the trigger's manager (EMTI_ackDestination) */
+static optr UBEmomOf(optr t)
+{
+    optr a;
+
+    ObjLockObjBlock(OptrToHandle(t));
+    a = ((EMTriggerInstance *) ObjDerefGen(t))->EMTI_ackDestination;
+    MemUnlock(OptrToHandle(t));
+    return a;
+}
+
+/* the manager's object count and number of express menus */
+static void UBEmomCounts(word *v)
+{
+    EMObjectManagerInstance *e;
+
+    v[0] = v[1] = 0xffff;
+    if (!OptrToHandle(ubEmom))
+	return;
+    ObjLockObjBlock(OptrToHandle(ubEmom));
+    e = LMemDeref(ubEmom);
+    v[0] = e->EMOMI_objectCount;
+    v[1] = e->EMOMI_expressMenus ?
+	ChunkArrayGetCountHandles(OptrToHandle(ubEmom), e->EMOMI_expressMenus) :
+	0;
+    MemUnlock(OptrToHandle(ubEmom));
+}
+
+/* UBEmomTriggerChecks: the trigger as the spooler set it up */
+static void UBEmomTriggerChecks(optr t)
+{
+    GenTriggerInstance *g;
+    ChunkHandle m;
+    char text[16];
+    Message action;
+    optr dest;
+    Boolean hint;
+
+    ObjLockObjBlock(OptrToHandle(t));
+    g = (GenTriggerInstance *) ObjDerefGen(t);
+    action = g->GTI_actionMsg;
+    dest = g->GTI_destination;
+    m = g->GI_visMoniker;
+    memset(text, 0, sizeof(text));
+    if (m) {
+	VisMoniker *vm = LMemDerefHandles(OptrToHandle(t), m);
+
+	if (!(vm->VM_type & (VMT_GSTRING | VMT_MONIKER_LIST)))
+	    memcpy(text, (char *) vm + VMWT_text, sizeof(text) - 1);
+    }
+    hint = ObjVarFindData(t, HINT_TRIGGER_BRINGS_UP_WINDOW) != NULL;
+    MemUnlock(OptrToHandle(t));
+    ubEmom = UBEmomOf(t);
+    if (@call t::MSG_GEN_GET_USABLE() && OptrToHandle(ubEmom) &&
+	InClass(ubEmom, (ClassStruct *) &EMObjectManagerClass))
+	ubState.UBS_emom |= 1;
+    if (!memcmp(text, "Printer Status", 15))
+	ubState.UBS_emom |= 2;
+    if (action == MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL &&
+	dest == ConstructOptr(ubSpool, 0) && hint)
+	ubState.UBS_emom |= 4;
+}
+
+static void UBEmomStep(word step)
+{
+    optr t;
+
+    switch (step) {
+    case 530:
+	/* (polled) the spooler's trigger in the field's express menu */
+	if (OptrToHandle(ubEmomTrigger))
+	    break;
+	t = UBFindEMTrigger(UBFieldExpressMenu(), 4);
+	if (!OptrToHandle(t))
+	    break;
+	ubEmomTrigger = t;
+	UBEmomTriggerChecks(t);
+	break;
+    case 531:
+	/* the trigger pressed: the panel comes up */
+	if (OptrToHandle(ubEmomTrigger))
+	    @call ubEmomTrigger::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 532:
+	/* (polled) up: closed by its trigger */
+	if ((ubState.UBS_emom & 8) || !OptrToHandle(ubCp) ||
+	    !UBRealized(ubCp))
+	    break;
+	ubState.UBS_emom |= 8;
+	{
+	    VisInstance v;
+
+	    VisData(ubCp, &v, sizeof(v));
+	    ubState.UBS_emomPanel[0] = v.VI_bounds.R_left;
+	    ubState.UBS_emomPanel[1] = v.VI_bounds.R_top;
+	    ubState.UBS_emomPanel[2] = v.VI_bounds.R_right;
+	    ubState.UBS_emomPanel[3] = v.VI_bounds.R_bottom;
+	}
+	{
+	    /* centred in its parent (the screen: a system modal dialog)
+	     * the size of the field */
+	    optr f = @call UBPrimary::MSG_GEN_GUP_FIND_OBJECT_OF_CLASS(
+				    (ClassStruct *) &OLFieldClass);
+	    WinSizeInfoParams fp;
+
+	    memset(&fp, 0, sizeof(fp));
+	    if (OptrToHandle(f))
+		@call f::MSG_SPEC_VUP_GET_WIN_SIZE_INFO(&fp);
+	    ubState.UBS_emomPanel[4] = (sword) fp.WSIP_windowWidth;
+	    ubState.UBS_emomPanel[5] = (sword) fp.WSIP_windowHeight;
+	}
+	UBCpTrigger(UB_CP_CLOSE);
+	break;
+    case 533:
+	/* (polled) down */
+	if ((ubState.UBS_emom & 8) && !UBRealized(ubCp))
+	    ubState.UBS_emom |= 16;
+	break;
+    case 534:
+	/* a second express menu (the primary's): the manager puts a
+	 * trigger into it too */
+	@call UBPrimary::MSG_GEN_ADD_CHILD(@UBEMC, CCO_LAST);
+	@call UBEMC::MSG_GEN_SET_USABLE(VUM_NOW);
+	@call UBEMC::MSG_GEN_INTERACTION_INITIATE();
+	break;
+    case 535:
+	/* (polled) the trigger there, for the same manager */
+	UBEmomCounts(ubState.UBS_emomVal);
+	if (OptrToHandle(ubEmomTrigger2))
+	    break;
+	t = UBFindEMTrigger(@UBEMC, 4);
+	if (!OptrToHandle(t) || UBEmomOf(t) != ubEmom)
+	    break;
+	ubEmomTrigger2 = t;
+	ubEmomParent2 = @call t::MSG_GEN_FIND_PARENT();
+	ubState.UBS_emom |= 32;
+	break;
+    case 536: {
+	/* UBEMC goes (as its detach tells the change list); the
+	 * manager takes its trigger out of it */
+	EventHandle ev = @record null::MSG_NOTIFY_EXPRESS_MENU_CHANGE(
+	    GCNEMNT_DESTROYED, @UBEMC);
+
+	(void) GCNListSend(MANUFACTURER_ID_GEOWORKS,
+			   GCNSLT_EXPRESS_MENU_CHANGE, ev, 0,
+			   GCNLSF_FORCE_QUEUE);
+	(void) GCNListRemove(@UBEMC, MANUFACTURER_ID_GEOWORKS,
+			     GCNSLT_EXPRESS_MENU_OBJECTS);
+	(void) GCNListRemove(@UBEMC, MANUFACTURER_ID_GEOWORKS,
+			     GCNSLT_FILE_SYSTEM);
+	break;
+    }
+    case 537:
+	/* (polled) out of UBEMC; the manager knows one menu again */
+	UBEmomCounts(ubState.UBS_emomVal + 2);
+	if (OptrToHandle(ubEmomParent2) &&
+	    @call ubEmomParent2::MSG_GEN_FIND_CHILD(ubEmomTrigger2) ==
+	    (word) -1 && ubState.UBS_emomVal[3] == 1)
+	    ubState.UBS_emom |= 64;
+	break;
+    case 538:
+	/* UBEMC out of the primary again */
+	(void) @call UBEMC::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	@call UBEMC::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call UBPrimary::MSG_GEN_REMOVE_CHILD(@UBEMC, 0);
+	break;
+    case 539:
+	/* the manager detached: its trigger destroyed in the field's
+	 * menu */
+	if (OptrToHandle(ubEmom))
+	    @send ubEmom::MSG_META_DETACH(0, NullOptr);
+	break;
+    case 540: {
+	/* (polled) no trigger in the field's menu; the manager's records
+	 * freed (MSG_META_DETACH_COMPLETE), none of its objects left */
+	EMObjectManagerInstance *e;
+	Boolean done;
+
+	UBEmomCounts(ubState.UBS_emomVal + 4);
+	ObjLockObjBlock(OptrToHandle(ubEmom));
+	e = LMemDeref(ubEmom);
+	done = (e->EMOMI_attrs & EMOMA_DETACHING) && !e->EMOMI_expressMenus &&
+	    !e->EMOMI_objectCount;
+	MemUnlock(OptrToHandle(ubEmom));
+	if (done && !OptrToHandle(UBFindEMTrigger(UBFieldExpressMenu(), 4)))
+	    ubState.UBS_emom |= 128;
+	break;
+    }
+    }
+}
+
 static void UBCpStep(word step)
 {
     GeodeLoadError e;
@@ -10479,6 +10732,10 @@ static void UBCpStep(word step)
     case 528:
 	/* the panel closed */
 	UBCpTrigger(UB_CP_CLOSE);
+	break;
+    case 530: case 531: case 532: case 533: case 534: case 535:
+    case 536: case 537: case 538: case 539: case 540:
+	UBEmomStep(step);
 	break;
     case 529:
 	/* (polled) the panel down; the jobs left deleted */

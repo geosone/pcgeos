@@ -9878,10 +9878,72 @@ Port32:
   spool file gone, then `SPOOL_JOB_NOT_FOUND`), a job deleted right
   after it was added, the rest printed. `library.ui.boot.printctrl`
   checks the job's parameters (`SpoolInfo` when the job was created).
-- **Open:** the panel is placed at the screen's bottom right (partly
-  off the screen), not centred; the express menu object manager; the
+- **Open:** the express menu object manager (done: section 13bb); the
+  panel at the bottom right was not a fault (section 13bb); the
   spooler's error boxes (`Process/processError.c` logs); jobs waiting
   for their queue are not saved in the state file on a detach.
+
+## 13bb. The express menu object manager (`Library/User/UI/uiEMOM.goc`, `uiEMTrigger.goc`)
+
+- **Where:** `EMObjectManagerClass` (`uiEMOM.goc`, after `uiEMOM.asm`)
+  and `EMTriggerClass` (`uiEMTrigger.goc`), exported by the UI
+  (`ui32.gp`, after `IACPUnbindToken` as in `ui.gp`). Nothing of them
+  was in C before. At `MSG_META_ATTACH` the manager asks every express
+  menu (`GCNSLT_EXPRESS_MENU_OBJECTS`) for one object per entry of its
+  class array (`MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM`) and joins
+  `GCNSLT_EXPRESS_MENU_CHANGE`; a menu that comes later
+  (`GCNEMNT_CREATED`) is asked the same, one that goes
+  (`GCNEMNT_DESTROYED`) is forgotten with its objects removed. Each
+  object made is handed to `MSG_EMOM_INITIALIZE_ITEM` (the subclass's).
+  `MSG_META_DETACH` destroys the objects
+  (`MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM`) and waits for one
+  `MSG_EMOM_ACK` per object (an `EMTrigger` sends it from
+  `MSG_META_FINAL_OBJ_FREE`); `MSG_META_DETACH_COMPLETE` frees the
+  records of the menus.
+- **EMTriggerClass:** `EMTI_ackDestination` is an `optr` (`emTrigC.goh`
+  declared a word; the asm keeps a dword). `emTrigC.goh` includes
+  `gTrigC.goh` for its superclass.
+- **emomC.goh:** `EMOMAttrs` and its bits are defined before the
+  messages that take them (they came after `@class`).
+- **Geode reference:** the asm added a reference to the geode that owns
+  the manager's class (the class's segment); Port32 takes the owner of
+  the object's block (`MemOwner`), the geode whose classes it uses.
+- **Relocation:** the class pointers of the class array
+  (`CEMCIP_class`) are converted by `MSG_META_RELOCATE` /
+  `_UNRELOCATE` (`RELOC_RELOC_ENTRY_POINT`); under Port32 that only
+  matters for a state file, a loaded resource has the absolute pointer.
+- **Differences:** an object made a second time for the same menu and
+  slot (a menu that answered twice) is destroyed and not initialized
+  (the asm died: `EMOM_SLOT_ALREADY_FILLED` stays for the class array's
+  check); `MSG_EMOM_SET_ATTRS` and `_GET_ATTRS` are implemented (no
+  handler in the asm); `EMOMA_DETACH_WITH_SYSTEM` puts the manager on
+  the application's active list as in the asm.
+- **The spooler's manager:** `spoolEMOM` (`SpoolEMOMClass`, exported by
+  `spool32.gp` after `SizeVerifyDialogClass`, as in `spool.gp`) is on
+  the active list of `spoolAppObj` again: its "Printer Status" trigger
+  (`MSG_EMOM_INITIALIZE_ITEM`, after `SpoolExpressMenuControlItemCreated`
+  in `processControlPanel.asm`: the moniker, short in the simple UI,
+  `MSG_SPOOL_SHOW_PRINTER_CONTROL_PANEL` to the spooler's process,
+  `HINT_TRIGGER_BRINGS_UP_WINDOW`) sits in every express menu's control
+  panel area. `uic -g` cannot write the class of `EMOMDefClass` into a
+  chunk of bytes, so `NO_EMOM_CLASS_DATA` (replacing `NO_EMOM`,
+  `Library/Spool/CMakeLists.txt`) drops the `classes` data of the `.ui`
+  and `SpoolEMOMClass`'s `MSG_META_ATTACH` makes the same array (one
+  `EMTriggerClass`, `CEMCIF_CONTROL_PANEL`, `CEMCIP_SPOOL_CONTROL_PANEL`)
+  with `MSG_EMOM_SETUP` before it attaches.
+- **Test:** `library.ui.boot.spoolpanel`, steps 530 to 540: the trigger
+  in the field's express menu (an `EMTrigger`, usable, acking to an
+  `EMObjectManager`, "Printer Status", its action and hint), pressed (the
+  panel up, closed), a second express menu (`UBEMC` in the primary: a
+  trigger there, the manager with two objects in two menus), that menu
+  gone (`GCNEMNT_DESTROYED`: its trigger removed, one menu left), the
+  manager detached (its trigger destroyed and acked, its records freed,
+  no trigger left in the field's menu).
+- **The panel's place:** the panel (system modal: its parent is the
+  screen) is centred on the screen as in the 16-bit build; under
+  `geos-xserver.sh` the screen and field are 1024x768, and the test's
+  screenshots show only their top left 640x480, where the panel looked
+  placed at the bottom right. Step 532 checks it is centred.
 
 ## 14. Open
 
