@@ -313,6 +313,7 @@ export HelpSendFocusNotification
 
 resource ApplicationUI object
 resource SystemFieldUI object
+resource HelpObjectUI object
 resource Strings lmem read-only shared
 resource ControlStrings lmem read-only shared
 resource AppTCMonikerResource lmem shared read-only

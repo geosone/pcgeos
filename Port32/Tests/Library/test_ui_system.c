@@ -136,7 +136,7 @@ int main(void)
     CHECK(sp != 0);
     if (!sp)
 	return 1;
-    ts = ProcGetLibraryEntry(sp, 6);
+    ts = ProcGetLibraryEntry(sp, 8);	/* tspState */
     CHECK(!ts->TSS_sysBuilds[0] && !ts->TSS_sysBuilds[1] &&
 	  !ts->TSS_sysBuilds[2]);
 

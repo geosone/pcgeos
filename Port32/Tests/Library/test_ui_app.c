@@ -249,7 +249,7 @@ int main(int argc, char **argv)
     CHECK(ui != 0 && ui == Find("ui      "));
     WAIT_FOR(Find("tspui   "));
     sp = GeodeUseLibrary("tspui", 0, 0, NULL);
-    ts = ProcGetLibraryEntry(sp, 6);
+    ts = ProcGetLibraryEntry(sp, 8);	/* tspState */
     WAIT_FOR(Find("uiapp   ") && ts->TSS_appOpenCompletes == 2 &&
 	     ts->TSS_appNotBusy == 2);
     printf("booted: screens %u, opens %u\n", ts->TSS_screenBuilds,

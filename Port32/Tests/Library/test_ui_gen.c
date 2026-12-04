@@ -165,7 +165,7 @@ int main(void)
     CHECK(sp != 0);
     if (!sp)
 	return 1;
-    ts = ProcGetLibraryEntry(sp, 6);
+    ts = ProcGetLibraryEntry(sp, 8);	/* tspState */
     ts->TSS_root = root;
     nRects = 0;
     step(2);
