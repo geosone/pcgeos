@@ -9217,7 +9217,7 @@ Port32:
   `InkClipDigitizerCoordsInk`.
   - `INK_DIGITIZER_COORDS` is FALSE, so the two digitizer routines
     return FALSE, as in 16-bit.
-  - Not yet in C: the ink database routines of `File/`.
+  - The ink database routines of `File/` are in C too (§13au).
 - **Strings and UI:** `Strings` (`File/fileStrings.ui`) comes through
   uic -g with `stdapp.goh` as the prolog. `Ink/inkControl.ui` gives the
   controller's lists (`InkControlUI`, `InkControlToolboxUI`), the tool
@@ -9302,6 +9302,74 @@ Port32:
 - **Not yet tested:** the toolbox UI, the paste let go outside the
   object (abort) and InkMPClass's handling of a tool change, load,
   delete or backspace during a paste.
+
+## 13au. The ink database (`Library/Pen/File`)
+
+- **Beside the asm:** `fileAccess.goc` (all routines of
+  `fileAccess.asm`), `fileC.goc` (the two C routines that were more than
+  argument stubs: `InkDBGetDisplayInfo`, `InkFolderDepthFirstTraverse`)
+  and `fileManager.goc`. The constants and structures are in
+  `fileConstant.goh`, the shared prototypes in `fileInt.goh`;
+  `fileMacro.goh` is empty, as `fileMacro.def` is. `pen32.gp` exports the
+  C functions in `pen.gp` order and now uses the text library
+  (`TextSearchInString`; 16-bit gets it through `vTextC.def`).
+- **The file is DOS16 data:** the map item (38 bytes), `FolderInfo`
+  (18), `NoteInfo` (31) and `KeywordInfo` (12, in a huge array) keep the
+  asm's layout: words only, no padding. A `DBGroupAndItem` is stored as
+  {item, group}, a dword as {low, high}, the page size report as its
+  first 18 bytes. Keyword hashes are the asm's (`HashString`), so 16-bit
+  GEOS and Port32 read each other's ink databases. The custom background
+  gstring is a word in the map (a VM block handle).
+- **`pen.goh` under `GEOS_PORT32`:**
+  - `InkFolderMove(fldr, pfldr, fh)`: the asm took the file in bx,
+    which the C stub never set.
+  - `InkNoteGetNumPages(item, fh)`: the same.
+  - `InkNoteCopyMoniker(const char *title, optr list, word type,
+    word entry)`: the title is a pointer (the stub took a dword).
+  - `NT_TEXT` is 2, as `pen.def` (`NoteType` is an etype byte stepping
+    by 2) and the files of DOS16 GEOS; the C header had 1.
+- **C stubs that did not do what `pen.goh` says** (Port32 follows the
+  prototypes): `InkNoteSetModificationDate` and `InkNoteSetNoteType`
+  swapped the note's group and item; `InkNoteFindByKeywords` took its
+  arguments as (string, opt, fh).
+- **Not taken over:**
+  - The asm did not dirty the items it changed when it inserted into a
+    sorted folder, removed a child, added a note to a keyword or set the
+    note type. The C dirties them.
+  - `InkNoteDelete` frees the `NoteInfo` item itself; the asm leaked it.
+  - A keyword that loses its last note goes with its text and its
+    reference array; the asm leaked both.
+  - The search for notes with at least one of the keywords goes on past
+    an unknown keyword; the asm ended the whole search there.
+  - Moving or retitling a note without a parent folder, and
+    `InkNoteCreate` with parent 0, skip the folder; the asm used 0:0 as
+    one.
+  - `InkNoteCreatePage` returns the new page's number. The stub returned
+    the page passed, so an append returned `CA_NULL_ELEMENT`.
+  - A keyword is cut at 128 characters, a moniker's title at 128 plus
+    the null; the asm overflowed its stack buffers.
+  - The search of the body counts a note as text when it is not
+    `NT_INK`.
+  - `InkFolderDepthFirstTraverse` returns TRUE if the callback stopped
+    it.
+- **Taken over:** `InkGetTitle` and `InkNoteGetKeywords` return 0 when
+  they copy "<< Untitled >>" or "<< No Keywords >>"; folders sort
+  before notes in a list, both by title without case
+  (`LocalCmpStringsNoCase`); the moniker is the icon and the title as a
+  gstring, centered on the font height the list's gstate gives.
+- **Test:** `library.pen.inkdb` (`test_inkdb`, process geode
+  `inkdbobj`), no display. In a VM file: the head folder, display info,
+  backgrounds and page info; folders and notes, sorted; dates and
+  types; keywords (one of them, all of them, unknown ones, changed);
+  pages of ink saved from one `InkClass` object and loaded into
+  another, pages of text from one text object to another, blank pages;
+  searches by title and by the text of the pages; the monikers of
+  folders and notes (to a `GenDynamicList` subclass that keeps them);
+  titles and keywords to and from text objects; moves; deletes (with
+  their keywords); the depth-first traversal and its stop; the file
+  closed and opened again; the item sizes and the stored hashes.
+- **Not yet tested:** the monikers in a real dynamic list under Motif
+  and a file written by 16-bit GEOS.
 
 ## 14. Open
 

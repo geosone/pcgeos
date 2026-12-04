@@ -1,0 +1,1661 @@
+/*
+ * fileAccess.goc -- after fileAccess.asm: the routines that read and
+ * write the common Note DB data file (the ink database of the pen
+ * library): folders, notes, their titles and keywords, the pages of a
+ * note and the searches by title and keyword.
+ *
+ * The tree: the map item (InkDataFileMap) has the head folder and the
+ * huge array of keywords.  A folder (FolderInfo) has chunk arrays of
+ * its sub folders and notes, kept sorted by title.  A note (NoteInfo)
+ * has its title, keywords, dates, type and a chunk array of the DB
+ * items its pages were saved to.  The structures are the DOS16 layout
+ * (fileConstant.goh).
+ *
+ * A pointer from DBLock is good until an item of its block grows or is
+ * added, so the code reads what it needs, unlocks and locks again
+ * where the asm kept ds and es.
+ */
+@include "fileInt.goh"
+
+/* localize.h makes LocalIsSpace a macro for isspace; the kernel's
+ * routine */
+#undef LocalIsSpace
+extern Boolean LocalIsSpace(wchar ch);
+
+#if ERROR_CHECK
+static void EnsureIsTextObject(optr o)
+{
+    EC_ERROR_IF(!@call o::MSG_META_IS_OBJECT_IN_CLASS(&VisTextClass),
+		OBJECT_DOES_NOT_MATCH_NOTE_TYPE);
+}
+
+static void EnsureIsInkObject(optr o)
+{
+    EC_ERROR_IF(!@call o::MSG_META_IS_OBJECT_IN_CLASS(&InkClass),
+		OBJECT_DOES_NOT_MATCH_NOTE_TYPE);
+}
+#endif
+
+/*----------------------------------------------------------------------
+ *		Small helpers
+ *--------------------------------------------------------------------*/
+
+/* the number of elements of the chunk array in a DB item */
+static word ArrayGetCount(VMFileHandle fh, DBGroupAndItem arr)
+{
+    optr o;
+    word n;
+
+    (void) DBLockGetRefUngrouped(fh, arr, &o);
+    n = ChunkArrayGetCount(o);
+    DBUnlock(LMemDeref(o));
+    return n;
+}
+
+/* an element (a DBGroupAndItem) of the chunk array in a DB item */
+static DBGroupAndItem ArrayGet(VMFileHandle fh, DBGroupAndItem arr, word i)
+{
+    optr o;
+    InkDBGI *e;
+    DBGroupAndItem gi;
+
+    (void) DBLockGetRefUngrouped(fh, arr, &o);
+    EC_ERROR_IF(i >= ChunkArrayGetCount(o), BAD_CHILD_NUMBER);
+    e = ChunkArrayElementToPtr(o, i, NULL);
+    gi = INK_GI(*e);
+    DBUnlock(LMemDeref(o));
+    return gi;
+}
+
+/* (FindDBItemCallback) the element that is item, or CA_NULL_ELEMENT */
+static word ArrayFind(VMFileHandle fh, DBGroupAndItem arr,
+		      DBGroupAndItem item)
+{
+    optr o;
+    word n, i;
+
+    (void) DBLockGetRefUngrouped(fh, arr, &o);
+    n = ChunkArrayGetCount(o);
+    for (i = 0; i < n; i++) {
+	InkDBGI *e = ChunkArrayElementToPtr(o, i, NULL);
+
+	if (INK_GI(*e) == item)
+	    break;
+    }
+    DBUnlock(LMemDeref(o));
+    return i < n ? i : CA_NULL_ELEMENT;
+}
+
+/* (ChildGetTitleBlock) the title item of a folder or note */
+static DBGroupAndItem ChildGetTitleBlock(DBGroupAndItem child,
+					 VMFileHandle fh)
+{
+    ChildInfo *ci = DBLockUngrouped(fh, child);
+    DBGroupAndItem gi = INK_GI(ci->CI_title);
+
+    DBUnlock(ci);
+    return gi;
+}
+
+/* the keyword item of a note */
+static DBGroupAndItem NoteGetKeywordItem(DBGroupAndItem note,
+					 VMFileHandle fh)
+{
+    NoteInfo *ni = DBLockUngrouped(fh, note);
+    DBGroupAndItem gi = INK_GI(ni->NI_keywordItem);
+
+    DBUnlock(ni);
+    return gi;
+}
+
+/*----------------------------------------------------------------------
+ *		The map item
+ *--------------------------------------------------------------------*/
+
+void _pascal InkDBInit(VMFileHandle fh)
+{
+    DBGroupAndItem folder, map;
+    VMBlockHandle keywords;
+    InkDataFileMap *m;
+
+    /* a root-level folder */
+    (void) MemLock(OptrToHandle(@defaultRootTitle));
+    folder = InkFolderCreateSubFolder(0, fh);
+    InkFolderSetTitle(folder, fh, LMemDeref(@defaultRootTitle));
+    MemUnlock(OptrToHandle(@defaultRootTitle));
+
+    /* the huge array of keywords */
+    keywords = HugeArrayCreate(fh, sizeof(KeywordInfo), 0);
+
+    map = DBAllocUngrouped(fh, sizeof(InkDataFileMap));
+    DBSetMapUngrouped(fh, map);
+    m = DBLockUngrouped(fh, map);
+    memset(m, 0, sizeof(*m));
+    m->IDFM_keywords = keywords;
+    INK_SET_GI(m->IDFM_headFolder, folder);
+    INK_SET_GI(m->IDFM_curFolder, folder);
+    DBDirty(m);
+    DBUnlock(m);
+}
+
+dword _pascal InkDBGetHeadFolder(VMFileHandle fh)
+{
+    InkDataFileMap *m = DBLockMap(fh);
+    DBGroupAndItem gi = INK_GI(m->IDFM_headFolder);
+
+    DBUnlock(m);
+    return gi;
+}
+
+/* InkDBGetDisplayInfo of the asm (the C one is in fileC.goc) */
+void FileDBGetDisplayInfo(VMFileHandle fh, DBGroupAndItem *folder,
+			  DBGroupAndItem *note, word *page)
+{
+    InkDataFileMap *m = DBLockMap(fh);
+
+    *folder = INK_GI(m->IDFM_curFolder);
+    *note = INK_GI(m->IDFM_curNote);
+    *page = m->IDFM_curPage;
+    DBUnlock(m);
+}
+
+void _pascal InkDBSetDisplayInfo(VMFileHandle fh, dword ofh, dword note,
+				 word page)
+{
+    InkDataFileMap *m = DBLockMap(fh);
+
+    INK_SET_GI(m->IDFM_curNote, note);
+    m->IDFM_curPage = page;
+    INK_SET_GI(m->IDFM_curFolder, ofh);
+    DBDirty(m);
+    DBUnlock(m);
+}
+
+/*
+ * The PageSizeReport: the 18 bytes of the file are those of the C
+ * structure up to its padding (dwords and words at the same offsets,
+ * little endian like the hosts).
+ */
+void _pascal InkSetDocPageInfo(PageSizeReport *psr, VMFileHandle fh)
+{
+    InkDataFileMap *m = DBLockMap(fh);
+
+    memcpy(m->IDFM_pageSizeReport, psr, INK_PAGE_SIZE_REPORT_SIZE);
+    DBDirty(m);
+    DBUnlock(m);
+}
+
+void _pascal InkGetDocPageInfo(PageSizeReport *psr, VMFileHandle fh)
+{
+    InkDataFileMap *m = DBLockMap(fh);
+
+    memcpy(psr, m->IDFM_pageSizeReport, INK_PAGE_SIZE_REPORT_SIZE);
+    DBUnlock(m);
+}
+
+void _pascal InkSetDocGString(VMFileHandle dbfh, word type)
+{
+    InkDataFileMap *m = DBLockMap(dbfh);
+
+    m->IDFM_gstring = type;
+    DBDirty(m);
+    DBUnlock(m);
+}
+
+word _pascal InkGetDocGString(VMFileHandle dbfh)
+{
+    InkDataFileMap *m = DBLockMap(dbfh);
+    word w = m->IDFM_gstring;
+
+    DBUnlock(m);
+    return w;
+}
+
+/* the custom gstring: a word in the file (a VM block handle) */
+Handle _pascal InkGetDocCustomGString(VMFileHandle dbfh)
+{
+    InkDataFileMap *m = DBLockMap(dbfh);
+    word w = m->IDFM_customGstring;
+
+    DBUnlock(m);
+    return w;
+}
+
+void _pascal InkSetDocCustomGString(VMFileHandle dbfh, Handle gh)
+{
+    InkDataFileMap *m = DBLockMap(dbfh);
+
+    EC_ERROR_IF(gh > 0xffff, -1);
+    m->IDFM_customGstring = (word) gh;
+    DBDirty(m);
+    DBUnlock(m);
+}
+
+/*----------------------------------------------------------------------
+ *		Strings in DB items
+ *--------------------------------------------------------------------*/
+
+/* (CopyStringFromDBBlock) the item (all of it) to dest; its size */
+static word CopyStringFromDBBlock(DBGroupAndItem gi, VMFileHandle fh,
+				  char *dest)
+{
+    optr o;
+    void *p = DBLockGetRefUngrouped(fh, gi, &o);
+    word size = LMemGetChunkSize(o);
+
+    memcpy(dest, p, size);
+    DBUnlock(p);
+    return size;
+}
+
+/* (CopyStringIntoDBBlock) the null-terminated string to the item; the
+ * size with the null */
+static word CopyStringIntoDBBlock(DBGroupAndItem gi, VMFileHandle fh,
+				  const char *s)
+{
+    word size = (word) (LocalStringSize(s) + 1);
+    void *p;
+
+    DBReAllocUngrouped(fh, gi, size);
+    p = DBLockUngrouped(fh, gi);
+    DBDirty(p);
+    memcpy(p, s, size);
+    DBUnlock(p);
+    return size;
+}
+
+/* (CopyTextObjectIntoDBBlock) the text of the text object to the item */
+static void CopyTextObjectIntoDBBlock(DBGroupAndItem gi, VMFileHandle fh,
+				      optr text)
+{
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_DB_ITEM(fh,
+					DBGroupFromGroupAndItem(gi),
+					DBItemFromGroupAndItem(gi));
+}
+
+/*
+ * (SendDBBlockToTextObject) the text of the item to the text object,
+ * or the string of Strings if the item is empty
+ */
+static void SendDBBlockToTextObject(DBGroupAndItem gi, VMFileHandle fh,
+				    optr text, optr noText)
+{
+    char *s = DBLockUngrouped(fh, gi);
+
+    if (*s)
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    else
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_OPTR(noText, 0);
+    DBUnlock(s);
+}
+
+/* (AllocateEmptyDBBlock) a new ungrouped item with an empty string */
+static DBGroupAndItem AllocateEmptyDBBlock(VMFileHandle fh)
+{
+    DBGroupAndItem gi = DBAllocUngrouped(fh, 1);
+    char *p = DBLockUngrouped(fh, gi);
+
+    *p = 0;
+    DBDirty(p);
+    DBUnlock(p);
+    return gi;
+}
+
+/* (AllocateDBChunkArray) a new ungrouped item with an empty chunk array
+ * of DBGroupAndItems */
+static DBGroupAndItem AllocateDBChunkArray(VMFileHandle fh)
+{
+    DBGroupAndItem gi = DBAllocUngrouped(fh, 1);
+    optr o;
+
+    (void) DBLockGetRefUngrouped(fh, gi, &o);
+    (void) ChunkArrayCreateAt(o, sizeof(InkDBGI), 0, 0);
+    DBDirty(LMemDeref(o));
+    DBUnlock(LMemDeref(o));
+    return gi;
+}
+
+/*----------------------------------------------------------------------
+ *		Folders
+ *--------------------------------------------------------------------*/
+
+dword _pascal InkFolderGetContents(dword tag, VMFileHandle fh,
+				   DBGroupAndItem *subFolders)
+{
+    FolderInfo *fi = DBLockUngrouped(fh, tag);
+    DBGroupAndItem notes = INK_GI(fi->FI_notes);
+
+    *subFolders = INK_GI(fi->FI_subFolders);
+    DBUnlock(fi);
+    return notes;
+}
+
+dword _pascal InkFolderGetNumChildren(dword fldr, VMFileHandle fh)
+{
+    DBGroupAndItem subs, notes = InkFolderGetContents(fldr, fh, &subs);
+    word nsubs = ArrayGetCount(fh, subs);
+
+    return ((dword) nsubs << 16) | ArrayGetCount(fh, notes);
+}
+
+/*
+ * (FolderAddInSortOrder) the folder or note into the chunk array of a
+ * folder, before the first one whose title is not less (no case)
+ */
+static void FolderAddInSortOrder(DBGroupAndItem arr, VMFileHandle fh,
+				 DBGroupAndItem child)
+{
+    DBGroupAndItem title = ChildGetTitleBlock(child, fh);
+    optr o;
+    word n, i;
+    InkDBGI *e;
+
+    (void) DBLockGetRefUngrouped(fh, arr, &o);
+    n = ChunkArrayGetCount(o);
+    for (i = 0; i < n; i++) {
+	char *s1, *s2;
+	sword c;
+
+	e = ChunkArrayElementToPtr(o, i, NULL);
+	s1 = DBLockUngrouped(fh, ChildGetTitleBlock(INK_GI(*e), fh));
+	s2 = DBLockUngrouped(fh, title);
+	c = LocalCmpStringsNoCase(s1, s2, 0);
+	DBUnlock(s2);
+	DBUnlock(s1);
+	if (c >= 0)
+	    break;
+    }
+    if (i < n)
+	e = ChunkArrayInsertAt(o, ChunkArrayElementToPtr(o, i, NULL), 0);
+    else
+	e = ChunkArrayAppend(o, 0);
+    INK_SET_GI(*e, child);
+    DBDirty(LMemDeref(o));
+    DBUnlock(LMemDeref(o));
+}
+
+/* (FolderAddSubFolder) a sub folder to the folder, in sorted order */
+static void FolderAddSubFolder(DBGroupAndItem folder, VMFileHandle fh,
+			       DBGroupAndItem sub)
+{
+    DBGroupAndItem subs;
+
+    (void) InkFolderGetContents(folder, fh, &subs);
+    FolderAddInSortOrder(subs, fh, sub);
+}
+
+/* (FolderAddNote) a note to the folder, in sorted order */
+static void FolderAddNote(DBGroupAndItem folder, VMFileHandle fh,
+			  DBGroupAndItem note)
+{
+    DBGroupAndItem subs;
+
+    FolderAddInSortOrder(InkFolderGetContents(folder, fh, &subs), fh, note);
+}
+
+dword _pascal InkFolderCreateSubFolder(dword tag, VMFileHandle fh)
+{
+    DBGroupAndItem folder = DBAllocUngrouped(fh, sizeof(FolderInfo));
+    DBGroupAndItem title = AllocateEmptyDBBlock(fh);
+    DBGroupAndItem notes = AllocateDBChunkArray(fh);
+    DBGroupAndItem subs = AllocateDBChunkArray(fh);
+    FolderInfo *fi;
+
+    fi = DBLockUngrouped(fh, folder);
+    INK_SET_GI(fi->FI_meta.CI_title, title);
+    INK_SET_GI(fi->FI_notes, notes);
+    INK_SET_GI(fi->FI_subFolders, subs);
+    INK_SET_GI(fi->FI_meta.CI_parentFolder, tag);
+    fi->FI_meta.CI_flags = 0;
+    DBDirty(fi);
+    DBUnlock(fi);
+
+    /* to the parent's list of children */
+    if (tag)
+	FolderAddSubFolder(tag, fh, folder);
+    return folder;
+}
+
+/*
+ * (FindAndRemoveDBChunkArrayItem) the item out of the chunk array in a
+ * DB item; the elements left
+ */
+static word FindAndRemoveDBChunkArrayItem(DBGroupAndItem arr,
+					  VMFileHandle fh,
+					  DBGroupAndItem item)
+{
+    word i = ArrayFind(fh, arr, item), n;
+    optr o;
+
+    EC_ERROR_IF(i == CA_NULL_ELEMENT, DB_ITEM_NOT_FOUND);
+    (void) DBLockGetRefUngrouped(fh, arr, &o);
+    if (i != CA_NULL_ELEMENT) {
+	ChunkArrayDelete(o, ChunkArrayElementToPtr(o, i, NULL));
+	DBDirty(LMemDeref(o));
+    }
+    n = ChunkArrayGetCount(o);
+    DBUnlock(LMemDeref(o));
+    return n;
+}
+
+/* (FolderRemoveSubFolder) a sub folder out of its parent */
+static void FolderRemoveSubFolder(DBGroupAndItem parent, VMFileHandle fh,
+				  DBGroupAndItem sub)
+{
+    DBGroupAndItem subs;
+
+    (void) InkFolderGetContents(parent, fh, &subs);
+    (void) FindAndRemoveDBChunkArrayItem(subs, fh, sub);
+}
+
+/* (FolderRemoveNote) a note out of its parent */
+static void FolderRemoveNote(DBGroupAndItem parent, VMFileHandle fh,
+			     DBGroupAndItem note)
+{
+    DBGroupAndItem subs;
+
+    (void) FindAndRemoveDBChunkArrayItem(
+		InkFolderGetContents(parent, fh, &subs), fh, note);
+}
+
+void _pascal InkFolderMove(dword fldr, dword pfldr, VMFileHandle fh)
+{
+    ChildInfo *ci = DBLockUngrouped(fh, fldr);
+    DBGroupAndItem old = INK_GI(ci->CI_parentFolder);
+
+    INK_SET_GI(ci->CI_parentFolder, pfldr);
+    DBDirty(ci);
+    DBUnlock(ci);
+    if (old == pfldr)
+	return;
+    /* out of the old parent (if any), into the new one (if any) */
+    if (old)
+	FolderRemoveSubFolder(old, fh, fldr);
+    if (pfldr)
+	FolderAddSubFolder(pfldr, fh, fldr);
+}
+
+/*
+ * (FolderDelete) the folder, its notes and its items (its sub folders
+ * went before it, InkFolderDelete)
+ */
+static Boolean FolderDelete(DBGroupAndItem folder, VMFileHandle fh,
+			    void *data)
+{
+    FolderInfo *fi;
+    DBGroupAndItem notes, subs, title;
+    word n, i;
+
+    (void) data;
+    notes = InkFolderGetContents(folder, fh, &subs);
+
+    /* (InkNoteDeleteCallback) the notes: their parent is going, so it
+     * need not lose them one by one */
+    n = ArrayGetCount(fh, notes);
+    for (i = 0; i < n; i++) {
+	DBGroupAndItem note = ArrayGet(fh, notes, i);
+	ChildInfo *ci = DBLockUngrouped(fh, note);
+
+	DBDirty(ci);
+	INK_SET_GI(ci->CI_parentFolder, 0);
+	DBUnlock(ci);
+	InkNoteDelete(note, fh);
+    }
+
+    fi = DBLockUngrouped(fh, folder);
+    title = INK_GI(fi->FI_meta.CI_title);
+    DBUnlock(fi);
+    DBFreeUngrouped(fh, subs);
+    DBFreeUngrouped(fh, title);
+    DBFreeUngrouped(fh, notes);
+    DBFreeUngrouped(fh, folder);
+    return FALSE;
+}
+
+void _pascal InkFolderDelete(dword tag, VMFileHandle fh)
+{
+    DBGroupAndItem parent = InkGetParentFolder(tag, fh);
+
+    /* out of the parent, then the tree from here, depth first */
+    if (parent)
+	FolderRemoveSubFolder(parent, fh, tag);
+    (void) FileFolderDepthFirstTraverse(tag, fh, FolderDelete, NULL);
+}
+
+/*
+ * (DepthFirstTraverseLow) the folders of the tree, each after its sub
+ * folders; TRUE if a callback stopped it
+ */
+Boolean FileFolderDepthFirstTraverse(DBGroupAndItem folder, VMFileHandle fh,
+				     FileFolderCallback *callback, void *data)
+{
+    DBGroupAndItem subs;
+    word n, i;
+
+    (void) InkFolderGetContents(folder, fh, &subs);
+    n = ArrayGetCount(fh, subs);
+    for (i = 0; i < n; i++)
+	if (FileFolderDepthFirstTraverse(ArrayGet(fh, subs, i), fh,
+					 callback, data))
+	    return TRUE;
+    return callback(folder, fh, data);
+}
+
+/*----------------------------------------------------------------------
+ *		Notes and pages
+ *--------------------------------------------------------------------*/
+
+dword _pascal InkNoteCreate(dword tag, VMFileHandle fh)
+{
+    DBGroupAndItem note = DBAllocUngrouped(fh, INK_NOTE_INFO_SIZE);
+    DBGroupAndItem title = AllocateEmptyDBBlock(fh);
+    DBGroupAndItem keywords = AllocateEmptyDBBlock(fh);
+    DBGroupAndItem pages = AllocateDBChunkArray(fh);
+    TimerDateAndTime t;
+    dword date;
+    NoteInfo *ni;
+
+    /* the date as TimerGetDateAndTime returned it in ax.bx: the year,
+     * the day in bh and the month in bl */
+    TimerGetDateAndTime(&t);
+    date = ((dword) t.TDAT_year << 16) | (word) ((t.TDAT_day << 8) |
+						 (t.TDAT_month & 0xff));
+
+    ni = DBLockUngrouped(fh, note);
+    INK_SET_GI(ni->NI_meta.CI_parentFolder, tag);
+    INK_SET_GI(ni->NI_meta.CI_title, title);
+    INK_SET_GI(ni->NI_keywordItem, keywords);
+    ni->NI_meta.CI_flags = 0;
+    INK_SET_GI(ni->NI_extraData, 0);
+    INK_SET_GI(ni->NI_pageArray, pages);
+    INK_SET_DWORD(ni->NI_creationDate, date);
+    INK_SET_DWORD(ni->NI_modDate, date);
+    ni->NI_typeNote = NT_INK;
+    DBDirty(ni);
+    DBUnlock(ni);
+
+    if (tag)
+	FolderAddNote(tag, fh, note);
+    return note;
+}
+
+dword _pascal InkNoteGetPages(dword tag, VMFileHandle fh)
+{
+    NoteInfo *ni = DBLockUngrouped(fh, tag);
+    DBGroupAndItem pages = INK_GI(ni->NI_pageArray);
+
+    DBUnlock(ni);
+    return pages;
+}
+
+word _pascal InkNoteGetNumPages(dword item, VMFileHandle fh)
+{
+    return ArrayGetCount(fh, item);
+}
+
+word _pascal InkNoteCreatePage(dword tag, VMFileHandle fh, word page)
+{
+    optr o;
+    InkDBGI *e;
+    word n;
+
+    (void) DBLockGetRefUngrouped(fh, InkNoteGetPages(tag, fh), &o);
+    n = ChunkArrayGetCount(o);
+    if (page != CA_NULL_ELEMENT && page < n)
+	e = ChunkArrayInsertAt(o, ChunkArrayElementToPtr(o, page, NULL), 0);
+    else {
+	EC_ERROR_IF(page != CA_NULL_ELEMENT && page != n, BAD_PAGE_NUMBER);
+	e = ChunkArrayAppend(o, 0);
+	page = n;
+    }
+    INK_SET_GI(*e, 0);
+    DBDirty(LMemDeref(o));
+    DBUnlock(LMemDeref(o));
+    return page;
+}
+
+/* the DB item a page of a note was saved to (0 if blank) */
+static DBGroupAndItem NoteGetPage(DBGroupAndItem note, VMFileHandle fh,
+				  word page)
+{
+    DBGroupAndItem pages = InkNoteGetPages(note, fh);
+
+    EC_ERROR_IF(page >= ArrayGetCount(fh, pages), BAD_PAGE_NUMBER);
+    return ArrayGet(fh, pages, page);
+}
+
+/*
+ * (InkLoadSavePageCommon) the ink object loads from or saves to the
+ * page's item; the item it saved to
+ */
+static DBGroupAndItem InkLoadSavePageCommon(Boolean save,
+					    DBGroupAndItem note,
+					    VMFileHandle fh, word page,
+					    optr obj)
+{
+    InkDBFrame f;
+    DBReturn r;
+
+    memset(&f, 0, sizeof(f));
+    f.IDBF_VMFile = fh;
+    f.IDBF_DBExtra = 0;
+    f.IDBF_bounds.R_left = 0;
+    f.IDBF_bounds.R_top = 0;
+    f.IDBF_bounds.R_right = (sword) 0xffff;
+    f.IDBF_bounds.R_bottom = (sword) 0xffff;
+    f.IDBF_DBGroupAndItem = NoteGetPage(note, fh, page);
+    EC(EnsureIsInkObject(obj));
+    if (!save) {
+	@call obj::MSG_INK_LOAD_FROM_DB_ITEM(&f);
+	return f.IDBF_DBGroupAndItem;
+    }
+    memset(&r, 0, sizeof(r));
+    @call obj::MSG_INK_SAVE_TO_DB_ITEM(&r, &f);
+    return DBCombineGroupAndItem(r.DBR_group, r.DBR_item);
+}
+
+/* (TextLoadPage) the text object loads the page's item (a blank page
+ * empties it) */
+static void TextLoadPage(DBGroupAndItem note, VMFileHandle fh, word page,
+			 optr obj)
+{
+    DBGroupAndItem gi = NoteGetPage(note, fh, page);
+
+    if (!gi) {
+	EC(EnsureIsTextObject(obj));
+	@call obj::MSG_VIS_TEXT_DELETE_ALL();
+	return;
+    }
+    @send obj::MSG_VIS_INVALIDATE();
+    @call obj::MSG_VIS_TEXT_REPLACE_ALL_DB_ITEM(fh,
+				DBGroupFromGroupAndItem(gi),
+				DBItemFromGroupAndItem(gi));
+}
+
+/* (TextSavePage) the text object's text to the page's item (a new one
+ * for a blank page); the item */
+static DBGroupAndItem TextSavePage(DBGroupAndItem note, VMFileHandle fh,
+				   word page, optr obj)
+{
+    DBGroupAndItem gi = NoteGetPage(note, fh, page);
+    DBGroup group = DB_UNGROUPED;
+    DBItem item = 0;
+
+    if (gi) {
+	group = DBGroupFromGroupAndItem(gi);
+	item = DBItemFromGroupAndItem(gi);
+    }
+    EC(EnsureIsTextObject(obj));
+    gi = @call obj::MSG_VIS_TEXT_GET_ALL_DB_ITEM(fh, group, item);
+    @send obj::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    return gi;
+}
+
+void _pascal InkNoteLoadPage(dword tag, VMFileHandle fh, word page, optr obj,
+			     word type)
+{
+    EC_ERROR_IF(type > NT_TEXT, BAD_NOTE_TYPE);
+    if (type != NT_INK)
+	TextLoadPage(tag, fh, page, obj);
+    else
+	(void) InkLoadSavePageCommon(FALSE, tag, fh, page, obj);
+}
+
+void _pascal InkNoteSavePage(dword tag, VMFileHandle fh, word page, optr obj,
+			     word type)
+{
+    DBGroupAndItem gi;
+    optr o;
+    InkDBGI *e;
+
+    EC_ERROR_IF(type > NT_TEXT, BAD_NOTE_TYPE);
+    if (type != NT_INK)
+	gi = TextSavePage(tag, fh, page, obj);
+    else
+	gi = InkLoadSavePageCommon(TRUE, tag, fh, page, obj);
+
+    /* the item to the page array (if it is a new one) */
+    (void) DBLockGetRefUngrouped(fh, InkNoteGetPages(tag, fh), &o);
+    EC_ERROR_IF(page >= ChunkArrayGetCount(o), BAD_PAGE_NUMBER);
+    e = ChunkArrayElementToPtr(o, page, NULL);
+    if (INK_GI(*e) != gi) {
+	INK_SET_GI(*e, gi);
+	DBDirty(LMemDeref(o));
+    }
+    DBUnlock(LMemDeref(o));
+}
+
+/*----------------------------------------------------------------------
+ *		Titles
+ *--------------------------------------------------------------------*/
+
+/* (RemoveAndAddNote) the note out of its parent and in again, sorted */
+static void RemoveAndAddNote(DBGroupAndItem note, VMFileHandle fh)
+{
+    DBGroupAndItem parent = InkGetParentFolder(note, fh);
+
+    if (!parent)
+	return;
+    FolderRemoveNote(parent, fh, note);
+    FolderAddNote(parent, fh, note);
+}
+
+/* (RemoveAndAddFolder) the same for a folder (not the root folder) */
+static void RemoveAndAddFolder(DBGroupAndItem folder, VMFileHandle fh)
+{
+    DBGroupAndItem parent = InkGetParentFolder(folder, fh);
+
+    if (!parent)
+	return;
+    FolderRemoveSubFolder(parent, fh, folder);
+    FolderAddSubFolder(parent, fh, folder);
+}
+
+void _pascal InkNoteSetTitle(dword note, VMFileHandle fh, const char *name)
+{
+    (void) CopyStringIntoDBBlock(ChildGetTitleBlock(note, fh), fh, name);
+    RemoveAndAddNote(note, fh);
+}
+
+void _pascal InkFolderSetTitle(dword fldr, VMFileHandle fh, const char *name)
+{
+    (void) CopyStringIntoDBBlock(ChildGetTitleBlock(fldr, fh), fh, name);
+    RemoveAndAddFolder(fldr, fh);
+}
+
+void _pascal InkNoteSetTitleFromTextObject(dword note, VMFileHandle fh,
+					   optr text)
+{
+    CopyTextObjectIntoDBBlock(ChildGetTitleBlock(note, fh), fh, text);
+    RemoveAndAddNote(note, fh);
+}
+
+void _pascal InkFolderSetTitleFromTextObject(dword fldr, VMFileHandle fh,
+					     optr text)
+{
+    CopyTextObjectIntoDBBlock(ChildGetTitleBlock(fldr, fh), fh, text);
+    RemoveAndAddFolder(fldr, fh);
+}
+
+/*
+ * (the asm returned in cx what was left of it: 0 when it copied the
+ * "Untitled" string)
+ */
+word _pascal InkGetTitle(dword tag, VMFileHandle fh, char *dest)
+{
+    word size = CopyStringFromDBBlock(ChildGetTitleBlock(tag, fh), fh, dest);
+    const char *s;
+
+    if (*dest)
+	return size;
+    (void) MemLock(OptrToHandle(@NoTitleString));
+    s = LMemDeref(@NoTitleString);
+    memcpy(dest, s, LMemGetChunkSize(@NoTitleString));
+    MemUnlock(OptrToHandle(@NoTitleString));
+    return 0;
+}
+
+dword _pascal InkGetParentFolder(dword tag, VMFileHandle fh)
+{
+    ChildInfo *ci = DBLockUngrouped(fh, tag);
+    DBGroupAndItem parent = INK_GI(ci->CI_parentFolder);
+
+    DBUnlock(ci);
+    return parent;
+}
+
+void _pascal InkSendTitleToTextObject(dword tag, VMFileHandle fh, optr to)
+{
+    SendDBBlockToTextObject(ChildGetTitleBlock(tag, fh), fh, to,
+			    @NoTitleDisplayString);
+}
+
+/*----------------------------------------------------------------------
+ *		Keywords
+ *--------------------------------------------------------------------*/
+
+/* (HashString) the hash of a keyword (stored in the file) */
+static word HashString(const char *s)
+{
+    word h = 0;
+    byte prev = 0, c;
+
+    while ((c = (byte) *s++) != 0) {
+	h ^= (word) prev << 8;
+	c = (byte) LocalDowncaseChar(c);
+	h ^= c;
+	h = (word) ((h << 1) | (h >> 15));
+	prev = c;
+    }
+    return h;
+}
+
+/* the huge array of keywords */
+static VMBlockHandle KeywordArray(VMFileHandle fh)
+{
+    InkDataFileMap *m = DBLockMap(fh);
+    VMBlockHandle ha;
+
+    EC_ERROR_IF(!m, NO_MAP_BLOCK);
+    ha = m->IDFM_keywords;
+    DBUnlock(m);
+    return ha;
+}
+
+/*
+ * (KeywordFind) the keyword's element in the huge array (searched from
+ * the end); FALSE if it has none
+ */
+static Boolean KeywordFind(VMFileHandle fh, const char *keyword,
+			   dword *index, VMBlockHandle *array)
+{
+    word hash = HashString(keyword);
+    VMBlockHandle ha = KeywordArray(fh);
+    dword n = HugeArrayGetCount(fh, ha), cur;
+
+    *array = ha;
+    if (!n)
+	return FALSE;
+    cur = n - 1;
+    for (;;) {
+	KeywordInfo *ki;
+	word sz, before;
+
+	before = HAL_PREV(HugeArrayLock(fh, ha, cur, (void **) &ki, &sz));
+	for (;;) {
+	    if (ki->KI_hashValue == hash) {
+		char *s = DBLockUngrouped(fh, INK_GI(ki->KI_keyword));
+		sword c = LocalCmpStringsNoCase(s, keyword, 0);
+
+		DBUnlock(s);
+		if (!c) {
+		    HugeArrayUnlock(ki);
+		    *index = cur;
+		    return TRUE;
+		}
+	    }
+	    if (!cur) {
+		HugeArrayUnlock(ki);
+		return FALSE;
+	    }
+	    cur--;
+	    if (!--before)
+		break;
+	    ki--;
+	}
+	HugeArrayUnlock(ki);
+    }
+}
+
+/* the references (chunk array of notes) of a keyword's element */
+static DBGroupAndItem KeywordReferences(VMFileHandle fh, VMBlockHandle ha,
+					dword index)
+{
+    KeywordInfo *ki;
+    word sz;
+    DBGroupAndItem refs;
+
+    (void) HugeArrayLock(fh, ha, index, (void **) &ki, &sz);
+    refs = INK_GI(ki->KI_references);
+    HugeArrayUnlock(ki);
+    return refs;
+}
+
+typedef struct {
+    VMFileHandle	KD_file;
+    DBGroupAndItem	KD_note;
+} KeywordData;
+
+/* (RemoveNoteFromKeywords) the note out of a keyword's references; the
+ * keyword goes with its last note */
+static Boolean RemoveNoteFromKeywords(const char *keyword, void *data)
+{
+    KeywordData *kd = data;
+    VMBlockHandle ha;
+    dword index;
+    DBGroupAndItem refs;
+    KeywordInfo *ki;
+    word sz;
+    DBGroupAndItem text;
+
+    if (!KeywordFind(kd->KD_file, keyword, &index, &ha))
+	return FALSE;		/* (already gone) */
+    refs = KeywordReferences(kd->KD_file, ha, index);
+    if (FindAndRemoveDBChunkArrayItem(refs, kd->KD_file, kd->KD_note))
+	return FALSE;
+    (void) HugeArrayLock(kd->KD_file, ha, index, (void **) &ki, &sz);
+    text = INK_GI(ki->KI_keyword);
+    HugeArrayUnlock(ki);
+    HugeArrayDelete(kd->KD_file, ha, 1, index);
+    DBFreeUngrouped(kd->KD_file, text);
+    DBFreeUngrouped(kd->KD_file, refs);
+    return FALSE;
+}
+
+/* (CreateKeywordInfo) a new element for the keyword; its index */
+static dword CreateKeywordInfo(VMFileHandle fh, VMBlockHandle ha,
+			       const char *keyword)
+{
+    KeywordInfo ki;
+    DBGroupAndItem text;
+
+    memset(&ki, 0, sizeof(ki));
+    ki.KI_hashValue = HashString(keyword);
+    text = AllocateEmptyDBBlock(fh);
+    (void) CopyStringIntoDBBlock(text, fh, keyword);
+    INK_SET_GI(ki.KI_keyword, text);
+    INK_SET_GI(ki.KI_references, AllocateDBChunkArray(fh));
+    ki.KI_flags = 0;
+    return HugeArrayAppend(fh, ha, 1, &ki);
+}
+
+/* (AddNoteToKeywords) the note to a keyword's references (once) */
+static Boolean AddNoteToKeywords(const char *keyword, void *data)
+{
+    KeywordData *kd = data;
+    VMBlockHandle ha;
+    dword index;
+    DBGroupAndItem refs;
+
+    if (!KeywordFind(kd->KD_file, keyword, &index, &ha))
+	index = CreateKeywordInfo(kd->KD_file, ha, keyword);
+    refs = KeywordReferences(kd->KD_file, ha, index);
+    /* the note only once (the same keyword twice in a note) */
+    if (ArrayFind(kd->KD_file, refs, kd->KD_note) == CA_NULL_ELEMENT) {
+	optr o;
+	InkDBGI *e;
+
+	(void) DBLockGetRefUngrouped(kd->KD_file, refs, &o);
+	e = ChunkArrayAppend(o, 0);
+	INK_SET_GI(*e, kd->KD_note);
+	DBDirty(LMemDeref(o));
+	DBUnlock(LMemDeref(o));
+    }
+    return FALSE;
+}
+
+typedef Boolean KeywordCallback(const char *keyword, void *data);
+
+/* (CheckIfKeywordDelimiter) a comma, a space or the null */
+static Boolean CheckIfKeywordDelimiter(char c)
+{
+    return c == ',' || !c || LocalIsSpace((byte) c);
+}
+
+/*
+ * (KeywordStringEnum) the callback for each keyword of the string
+ * (separated by commas and spaces), until it returns TRUE
+ */
+static void KeywordStringEnum(const char *string, KeywordCallback *callback,
+			      void *data)
+{
+    char buf[INK_DB_MAX_NOTE_KEYWORDS_SIZE + 1], *p = buf, *start, c;
+    word i;
+
+    /* a copy (the asm copied it to its stack frame) */
+    for (i = 0; i < sizeof(buf) - 1 && string[i]; i++)
+	buf[i] = string[i];
+    buf[i] = 0;
+    for (;;) {
+	/* to the next word */
+	c = *p++;
+	if (!c)
+	    return;
+	if (CheckIfKeywordDelimiter(c))
+	    continue;
+	start = p - 1;
+	do
+	    c = *p++;
+	while (!CheckIfKeywordDelimiter(c));
+	p[-1] = 0;
+	if (callback(start, data))
+	    return;
+	*--p = c;
+    }
+}
+
+/* (RemoveNoteKeywordReferences) the note out of the references of its
+ * keywords */
+static void RemoveNoteKeywordReferences(DBGroupAndItem note, VMFileHandle fh)
+{
+    char buf[INK_DB_MAX_NOTE_KEYWORDS_SIZE + 1];
+    KeywordData kd;
+    optr o;
+    char *s = DBLockGetRefUngrouped(fh, NoteGetKeywordItem(note, fh), &o);
+    word size = LMemGetChunkSize(o);
+
+    if (size > sizeof(buf) - 1)
+	size = sizeof(buf) - 1;
+    memcpy(buf, s, size);
+    buf[size] = 0;
+    DBUnlock(s);
+    kd.KD_file = fh;
+    kd.KD_note = note;
+    KeywordStringEnum(buf, RemoveNoteFromKeywords, &kd);
+}
+
+/* (AddNoteKeywordReferences) the note to the references of its keywords */
+static void AddNoteKeywordReferences(DBGroupAndItem note, VMFileHandle fh)
+{
+    char buf[INK_DB_MAX_NOTE_KEYWORDS_SIZE + 1];
+    KeywordData kd;
+    optr o;
+    char *s = DBLockGetRefUngrouped(fh, NoteGetKeywordItem(note, fh), &o);
+    word size = LMemGetChunkSize(o);
+
+    if (size > sizeof(buf) - 1)
+	size = sizeof(buf) - 1;
+    memcpy(buf, s, size);
+    buf[size] = 0;
+    DBUnlock(s);
+    kd.KD_file = fh;
+    kd.KD_note = note;
+    KeywordStringEnum(buf, AddNoteToKeywords, &kd);
+}
+
+void _pascal InkNoteSetKeywords(dword tag, VMFileHandle fh, const char *text)
+{
+    word size;
+
+    RemoveNoteKeywordReferences(tag, fh);
+    size = CopyStringIntoDBBlock(NoteGetKeywordItem(tag, fh), fh, text);
+    EC_ERROR_IF(size > INK_DB_MAX_NOTE_KEYWORDS_SIZE + 1, KEYWORDS_TOO_LARGE);
+    (void) size;
+    AddNoteKeywordReferences(tag, fh);
+}
+
+void _pascal InkNoteSetKeywordsFromTextObject(dword tag, VMFileHandle fh,
+					      optr text)
+{
+    RemoveNoteKeywordReferences(tag, fh);
+    CopyTextObjectIntoDBBlock(NoteGetKeywordItem(tag, fh), fh, text);
+    AddNoteKeywordReferences(tag, fh);
+}
+
+/* (as InkGetTitle: 0 when it copied the "No Keywords" string) */
+word _pascal InkNoteGetKeywords(dword tag, VMFileHandle fh, char *text)
+{
+    word size = CopyStringFromDBBlock(NoteGetKeywordItem(tag, fh), fh, text);
+    const char *s;
+
+    EC_ERROR_IF(size > INK_DB_MAX_NOTE_KEYWORDS_SIZE + 1, KEYWORDS_TOO_LARGE);
+    if (*text)
+	return size;
+    (void) MemLock(OptrToHandle(@NoKeywordsString));
+    s = LMemDeref(@NoKeywordsString);
+    memcpy(text, s, LMemGetChunkSize(@NoKeywordsString));
+    MemUnlock(OptrToHandle(@NoKeywordsString));
+    return 0;
+}
+
+void _pascal InkNoteSendKeywordsToTextObject(dword tag, VMFileHandle fh,
+					     optr text)
+{
+    SendDBBlockToTextObject(NoteGetKeywordItem(tag, fh), fh, text,
+			    @NoKeywordsDisplayString);
+}
+
+/*----------------------------------------------------------------------
+ *		Deleting and moving notes, dates, the type
+ *--------------------------------------------------------------------*/
+
+void _pascal InkNoteDelete(dword tag, VMFileHandle fh)
+{
+    NoteInfo *ni;
+    DBGroupAndItem extra, title, keywords, parent, pages;
+    word n, i;
+
+    RemoveNoteKeywordReferences(tag, fh);
+    ni = DBLockUngrouped(fh, tag);
+    extra = INK_GI(ni->NI_extraData);
+    title = INK_GI(ni->NI_meta.CI_title);
+    keywords = INK_GI(ni->NI_keywordItem);
+    parent = INK_GI(ni->NI_meta.CI_parentFolder);
+    pages = INK_GI(ni->NI_pageArray);
+    DBUnlock(ni);
+    if (extra)
+	DBFreeUngrouped(fh, extra);
+    DBFreeUngrouped(fh, title);
+    DBFreeUngrouped(fh, keywords);
+
+    /* (DeletePageCallback) the pages, then their array */
+    n = ArrayGetCount(fh, pages);
+    for (i = 0; i < n; i++)
+	VMFreeVMChain(fh, ArrayGet(fh, pages, i));
+    DBFreeUngrouped(fh, pages);
+
+    if (parent)
+	FolderRemoveNote(parent, fh, tag);
+    DBFreeUngrouped(fh, tag);
+}
+
+void _pascal InkNoteMove(dword tag, dword pfoldr, VMFileHandle fh)
+{
+    ChildInfo *ci = DBLockUngrouped(fh, tag);
+    DBGroupAndItem old = INK_GI(ci->CI_parentFolder);
+
+    DBDirty(ci);
+    INK_SET_GI(ci->CI_parentFolder, pfoldr);
+    DBUnlock(ci);
+    if (old == pfoldr)
+	return;
+    if (old)
+	FolderRemoveNote(old, fh, tag);
+    if (pfoldr)
+	FolderAddNote(pfoldr, fh, tag);
+}
+
+void _pascal InkNoteSetModificationDate(word tdft1, word tdft2, dword note,
+					VMFileHandle fh)
+{
+    NoteInfo *ni = DBLockUngrouped(fh, note);
+
+    DBDirty(ni);
+    ni->NI_modDate.ID_high = tdft1;
+    ni->NI_modDate.ID_low = tdft2;
+    DBUnlock(ni);
+}
+
+dword _pascal InkNoteGetModificationDate(dword note, VMFileHandle fh)
+{
+    NoteInfo *ni = DBLockUngrouped(fh, note);
+    dword d = INK_DWORD(ni->NI_modDate);
+
+    DBUnlock(ni);
+    return d;
+}
+
+dword _pascal InkNoteGetCreationDate(dword note, VMFileHandle fh)
+{
+    NoteInfo *ni = DBLockUngrouped(fh, note);
+    dword d = INK_DWORD(ni->NI_creationDate);
+
+    DBUnlock(ni);
+    return d;
+}
+
+NoteType _pascal InkNoteGetNoteType(dword note, VMFileHandle fh)
+{
+    NoteInfo *ni = DBLockUngrouped(fh, note);
+    NoteType t = ni->NI_typeNote;
+
+    EC_ERROR_IF(t > NT_TEXT, BAD_NOTE_TYPE);
+    DBUnlock(ni);
+    return t;
+}
+
+void _pascal InkNoteSetNoteType(dword note, VMFileHandle fh, NoteType nt)
+{
+    NoteInfo *ni;
+
+    EC_ERROR_IF(nt > NT_TEXT, BAD_NOTE_TYPE);
+    ni = DBLockUngrouped(fh, note);
+    ni->NI_typeNote = nt;
+    DBDirty(ni);
+    DBUnlock(ni);
+}
+
+/*----------------------------------------------------------------------
+ *		Children in a list
+ *--------------------------------------------------------------------*/
+
+/* the moniker of a child: an icon, then the title, as a gstring */
+#define NTAKER_ICON_HEIGHT	11
+#define NTAKER_ICON_WIDTH	16
+#define NTAKER_ICON_SPACING	18
+
+/*
+ * The icon and the text of the moniker (the gstring after its header,
+ * byte packed): a relative move (its y the icon's adjustment), the
+ * bitmap, a relative move past the icon (its y the text's adjustment)
+ * and the text, whose length is set.  The moves are WWFixed: the
+ * fraction, then the integer.
+ */
+#define ICON_HGT_ADJ_OFFSET	7
+#define TEXT_HGT_ADJ_OFFSET	47
+#define ICON_THINGY_SIZE	52
+#define ICON_TEXT_LEN_OFFSET	(ICON_THINGY_SIZE - 2)
+
+#define ICON_BITMAP_HEADER \
+    GR_FILL_BITMAP_CP, 6 + 2 * NTAKER_ICON_HEIGHT, 0, \
+    NTAKER_ICON_WIDTH, 0, NTAKER_ICON_HEIGHT, 0, 0, BMF_MONO
+#define ICON_TEXT_PART(len) \
+    GR_REL_MOVE_TO, 0, 0, NTAKER_ICON_SPACING, 0, 0, 0, 0, 0, \
+    GR_DRAW_TEXT_CP, (len) & 0xff, (len) >> 8
+
+static const byte textNoteIconThingy[ICON_THINGY_SIZE] = {
+    GR_REL_MOVE_TO, 0, 0, 0, 0, 0, 0, 0, 0,
+    ICON_BITMAP_HEADER,
+    0x1f, 0xf0, 0x10, 0x10, 0x17, 0xd0, 0x10, 0x10, 0x17, 0xd0, 0x10, 0x10,
+    0x17, 0xd0, 0x10, 0x10, 0x17, 0xd0, 0x10, 0x10, 0x1f, 0xf0,
+    ICON_TEXT_PART(INK_DB_MAX_TITLE_SIZE)
+};
+
+static const byte inkNoteIconThingy[ICON_THINGY_SIZE] = {
+    GR_REL_MOVE_TO, 0, 0, 0, 0, 0, 0, 0, 0,
+    ICON_BITMAP_HEADER,
+    0x1f, 0xf0, 0x16, 0x10, 0x18, 0x10, 0x16, 0x10, 0x11, 0xd0, 0x16, 0x10,
+    0x14, 0x10, 0x16, 0x10, 0x13, 0x90, 0x18, 0x10, 0x1f, 0xf0,
+    ICON_TEXT_PART(INK_DB_MAX_TITLE_SIZE)
+};
+
+static const byte folderIconThingy[ICON_THINGY_SIZE] = {
+    GR_REL_MOVE_TO, 0, 0, 0, 0, 0, 0, 0, 0,
+    ICON_BITMAP_HEADER,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x80, 0x07, 0xe0, 0x07, 0xe0,
+    0x07, 0xe0, 0x07, 0xe0, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00,
+    ICON_TEXT_PART(NTAKER_ICON_SPACING)
+};
+
+#define MONIKER_SIZE \
+    (sizeof(VisMonikerWithGString) + ICON_THINGY_SIZE + \
+     INK_DB_MAX_TITLE_SIZE + 3)
+
+static void PutWord(byte *p, word w)
+{
+    p[0] = (byte) w;
+    p[1] = (byte) (w >> 8);
+}
+
+/* (CopyInNoteFolderIconAndName) the icon (by type: 1 text note, 0 ink
+ * note, -1 folder) and the title */
+static void CopyInNoteFolderIconAndName(byte *mkr, const char *title,
+					word type)
+{
+    byte *gs = mkr + sizeof(VisMonikerWithGString);
+    word size = (word) (LocalStringSize(title) + 1);
+
+    memcpy(gs, type == 0 ? inkNoteIconThingy :
+	       type == 1 ? textNoteIconThingy : folderIconThingy,
+	   ICON_THINGY_SIZE);
+    /* the title with its null (the asm's length counts it) */
+    if (size > INK_DB_MAX_TITLE_SIZE + 1)
+	size = INK_DB_MAX_TITLE_SIZE + 1;
+    PutWord(gs + ICON_TEXT_LEN_OFFSET, size);
+    memcpy(gs + ICON_THINGY_SIZE, title, size);
+    gs[ICON_THINGY_SIZE + size - 1] = 0;
+    gs[ICON_THINGY_SIZE + size] = GR_END_GSTRING;
+    /* centered later */
+    PutWord(gs + ICON_HGT_ADJ_OFFSET, 0);
+    PutWord(gs + TEXT_HGT_ADJ_OFFSET, 0);
+}
+
+/* (CopyInCorrectIconAndName) the width and height of the moniker, the
+ * icon and the text centered on each other */
+static void CopyInCorrectIconAndName(byte *mkr, optr list)
+{
+    VisMonikerWithGString *h = (VisMonikerWithGString *) mkr;
+    byte *gs = mkr + sizeof(VisMonikerWithGString);
+    GStateHandle g;
+    word height;
+
+    /* (only to calculate: the window does not matter) */
+    g = @call list::MSG_VIS_VUP_CREATE_GSTATE();
+    h->VMWGS_common.VM_width = (word) (GrTextWidth(g,
+				(const char *) gs + ICON_THINGY_SIZE, 0) +
+				NTAKER_ICON_SPACING);
+    height = (word) GrFontMetrics(g, GFMI_HEIGHT_ROUNDED);
+    GrDestroyState(g);
+    h->VMWGS_common.VM_type = VMT_GSTRING;
+    h->VMWGS_height = height;
+    if (height == NTAKER_ICON_HEIGHT)
+	return;
+    if (height > NTAKER_ICON_HEIGHT) {
+	/* the font is bigger: the icon moves down, the text back up */
+	word adj = (word) ((height - NTAKER_ICON_HEIGHT) >> 1);
+
+	PutWord(gs + ICON_HGT_ADJ_OFFSET, adj);
+	PutWord(gs + TEXT_HGT_ADJ_OFFSET, (word) -adj);
+    } else {
+	/* the icon is bigger: its height, the text moves down */
+	h->VMWGS_height = NTAKER_ICON_HEIGHT;
+	PutWord(gs + TEXT_HGT_ADJ_OFFSET,
+		(word) ((NTAKER_ICON_HEIGHT - height) >> 1));
+    }
+}
+
+void _pascal InkNoteCopyMoniker(const char *title, optr list, word type,
+				word entry)
+{
+    byte mkr[MONIKER_SIZE];
+
+    memset(mkr, 0, sizeof(mkr));
+    CopyInNoteFolderIconAndName(mkr, title, type);
+    CopyInCorrectIconAndName(mkr, list);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER(entry, 0, 0, 0,
+				MONIKER_SIZE, VMDT_VIS_MONIKER, VMST_FPTR,
+				(optr) (uintptr_t) mkr);
+}
+
+void _pascal InkFolderDisplayChildInList(dword fldr, VMFileHandle fh,
+					 optr list, word entry,
+					 Boolean displayFolders)
+{
+    DBGroupAndItem subs, notes = InkFolderGetContents(fldr, fh, &subs);
+    DBGroupAndItem child;
+    word type, nsubs = 0;
+    char *title;
+    const char *s;
+
+    /* a sub folder (if they are shown, before the notes) or a note */
+    if (displayFolders)
+	nsubs = ArrayGetCount(fh, subs);
+    if (entry < nsubs) {
+	type = (word) -1;
+	child = ArrayGet(fh, subs, entry);
+    } else {
+	word i = (word) (entry - nsubs);
+
+	EC_ERROR_IF(i >= ArrayGetCount(fh, notes), BAD_CHILD_NUMBER);
+	if (i >= ArrayGetCount(fh, notes))
+	    return;
+	child = ArrayGet(fh, notes, i);
+	type = InkNoteGetNoteType(child, fh) != NT_INK ? 1 : 0;
+    }
+
+    title = DBLockUngrouped(fh, ChildGetTitleBlock(child, fh));
+    if (*title)
+	InkNoteCopyMoniker(title, list, type, entry);
+    else {
+	(void) MemLock(OptrToHandle(@NoTitleString));
+	s = LMemDeref(@NoTitleString);
+	InkNoteCopyMoniker(s, list, type, entry);
+	MemUnlock(OptrToHandle(@NoTitleString));
+    }
+    DBUnlock(title);
+}
+
+Boolean _pascal InkFolderGetChildInfo(dword fldr, VMFileHandle fh,
+				      word child, dword *childID)
+{
+    DBGroupAndItem subs, notes = InkFolderGetContents(fldr, fh, &subs);
+    word nsubs = ArrayGetCount(fh, subs);
+
+    if (child < nsubs) {
+	*childID = ArrayGet(fh, subs, child);
+	return TRUE;
+    }
+    child = (word) (child - nsubs);
+    EC_ERROR_IF(child >= ArrayGetCount(fh, notes), BAD_CHILD_NUMBER);
+    *childID = ArrayGet(fh, notes, child);
+    return FALSE;
+}
+
+word _pascal InkFolderGetChildNumber(dword fldr, VMFileHandle fh, dword note)
+{
+    DBGroupAndItem subs, notes = InkFolderGetContents(fldr, fh, &subs);
+    word i = ArrayFind(fh, subs, note);
+
+    if (i != CA_NULL_ELEMENT)
+	return i;
+    i = ArrayFind(fh, notes, note);
+    EC_ERROR_IF(i == CA_NULL_ELEMENT, DB_ITEM_NOT_FOUND);
+    if (i == CA_NULL_ELEMENT)
+	return CA_NULL_ELEMENT;
+    return (word) (i + ArrayGetCount(fh, subs));
+}
+
+/*----------------------------------------------------------------------
+ *		Searches
+ *--------------------------------------------------------------------*/
+
+/* the result of a search: a block of FindNoteHeader and dword tags */
+typedef struct {
+    VMFileHandle	FS_file;
+    const char		*FS_target;	/* (by title) the string */
+    byte		FS_option;	/* (by title) SearchOptions */
+    byte		FS_textOption;	/* (by title) the body of text notes */
+    MemHandle		FS_block;
+    word		FS_count;	/* (by keywords) the keyword */
+} FindState;
+
+static word ResultCount(FindState *fs)
+{
+    FindNoteHeader *h = MemDeref(fs->FS_block);
+
+    return h->FNH_count;
+}
+
+static dword ResultGet(FindState *fs, word i)
+{
+    byte *p = MemDeref(fs->FS_block);
+    dword d;
+
+    memcpy(&d, p + FNH_data + i * sizeof(dword), sizeof(dword));
+    return d;
+}
+
+/* (FindMatchedNoteHandle) whether the note is in the result */
+static Boolean ResultHas(FindState *fs, DBGroupAndItem note)
+{
+    word n = ResultCount(fs), i;
+
+    for (i = 0; i < n; i++)
+	if (ResultGet(fs, i) == note)
+	    return TRUE;
+    return FALSE;
+}
+
+/*
+ * (AddNoteHandleToSearchResultBlock, SearchBlockAppend) the note to the
+ * result; FALSE if it has too many (more than MAX_NOTES)
+ */
+static Boolean ResultAppend(FindState *fs, DBGroupAndItem note)
+{
+    word n = ResultCount(fs);
+    byte *p;
+
+    if (n > MAX_NOTES)
+	return FALSE;
+    n++;
+    (void) MemReAlloc(fs->FS_block,
+		      (word) (FNH_data + n * sizeof(dword)), 0);
+    p = MemDeref(fs->FS_block);
+    ((FindNoteHeader *) p)->FNH_count = n;
+    memcpy(p + FNH_data + (n - 1) * sizeof(dword), &note, sizeof(dword));
+    return TRUE;
+}
+
+/* (FindRepeatedNoteHandle) the notes of the result that are not in the
+ * chunk array go */
+static void ResultIntersect(FindState *fs, DBGroupAndItem arr)
+{
+    word n = ResultCount(fs), i = 0;
+
+    while (i < n) {
+	if (ArrayFind(fs->FS_file, arr, ResultGet(fs, i)) != CA_NULL_ELEMENT)
+	    i++;
+	else {
+	    byte *p = MemDeref(fs->FS_block);
+	    word j;
+
+	    for (j = i; j + 1 < n; j++)
+		memcpy(p + FNH_data + j * sizeof(dword),
+		       p + FNH_data + (j + 1) * sizeof(dword), sizeof(dword));
+	    n--;
+	    ((FindNoteHeader *) p)->FNH_count = n;
+	}
+    }
+}
+
+/* the search's block, empty, locked */
+static void ResultStart(FindState *fs)
+{
+    fs->FS_block = MemAlloc(sizeof(FindNoteHeader), HF_DYNAMIC | HF_SHARABLE,
+			    HAF_STANDARD_NO_ERR_LOCK);
+    ((FindNoteHeader *) MemDeref(fs->FS_block))->FNH_count = 0;
+}
+
+/* the block (unlocked), or 0 if nothing matched */
+static MemHandle ResultEnd(FindState *fs)
+{
+    if (!ResultCount(fs)) {
+	MemFree(fs->FS_block);
+	return 0;
+    }
+    MemUnlock(fs->FS_block);
+    return fs->FS_block;
+}
+
+/*
+ * (CallTextSearchInString) whether the null-terminated text of the DB
+ * item (0: none) has the string searched for
+ */
+static Boolean CallTextSearchInString(FindState *fs, DBGroupAndItem gi)
+{
+    char *s;
+    word len, matchLen;
+    Boolean found;
+
+    if (!gi)
+	return FALSE;
+    s = DBLockUngrouped(fs->FS_file, gi);
+    len = (word) LocalStringSize(s);
+    found = len && TextSearchInString(s, s, s + len - 1, len,
+				      fs->FS_target, 0, fs->FS_option,
+				      &matchLen) != NULL;
+    DBUnlock(s);
+    return found;
+}
+
+/* (FindMatchedStringInTextNote) whether a page of the text note has it */
+static Boolean FindMatchedStringInTextNote(FindState *fs, DBGroupAndItem note)
+{
+    DBGroupAndItem pages;
+    word n, i;
+
+    if (InkNoteGetNoteType(note, fs->FS_file) == NT_INK)
+	return FALSE;
+    pages = InkNoteGetPages(note, fs->FS_file);
+    n = ArrayGetCount(fs->FS_file, pages);
+    for (i = 0; i < n; i++)
+	if (CallTextSearchInString(fs, ArrayGet(fs->FS_file, pages, i)))
+	    return TRUE;
+    return FALSE;
+}
+
+/*
+ * (TraverseEachNoteFindCallBack) the notes of a folder whose title has
+ * the string, then (if asked) the text notes with it in their pages
+ */
+static Boolean TraverseEachNoteFindCallBack(DBGroupAndItem folder,
+					    VMFileHandle fh, void *data)
+{
+    FindState *fs = data;
+    DBGroupAndItem subs, notes = InkFolderGetContents(folder, fh, &subs);
+    word n = ArrayGetCount(fh, notes), i;
+
+    /* (FindNoteTitleCallBack) */
+    for (i = 0; i < n; i++) {
+	DBGroupAndItem note = ArrayGet(fh, notes, i);
+
+	if (CallTextSearchInString(fs, ChildGetTitleBlock(note, fh)) &&
+	    !ResultAppend(fs, note))
+	    break;
+    }
+    if (!fs->FS_textOption)
+	return FALSE;
+    /* (FindTextCallBack) */
+    for (i = 0; i < n; i++) {
+	DBGroupAndItem note = ArrayGet(fh, notes, i);
+
+	if (FindMatchedStringInTextNote(fs, note) && !ResultHas(fs, note) &&
+	    !ResultAppend(fs, note))
+	    break;
+    }
+    return FALSE;
+}
+
+MemHandle _pascal InkNoteFindByTitle(char *string, byte opt, Boolean body,
+				     VMFileHandle fh)
+{
+    FindState fs;
+
+    memset(&fs, 0, sizeof(fs));
+    fs.FS_file = fh;
+    fs.FS_target = string;
+    fs.FS_option = opt;
+    fs.FS_textOption = body ? 1 : 0;
+    ResultStart(&fs);
+    (void) FileFolderDepthFirstTraverse(InkDBGetHeadFolder(fh), fh,
+					TraverseEachNoteFindCallBack, &fs);
+    return ResultEnd(&fs);
+}
+
+/*
+ * (FindNotesThatMatchAtLeastOneKeywordCallback, FindUnionCallBack) the
+ * notes of the keyword not yet in the result
+ */
+static Boolean FindNotesThatMatchAtLeastOneKeywordCallback(
+				const char *keyword, void *data)
+{
+    FindState *fs = data;
+    VMBlockHandle ha;
+    dword index;
+    DBGroupAndItem refs;
+    word n, i;
+
+    if (!KeywordFind(fs->FS_file, keyword, &index, &ha))
+	return FALSE;
+    refs = KeywordReferences(fs->FS_file, ha, index);
+    n = ArrayGetCount(fs->FS_file, refs);
+    for (i = 0; i < n; i++) {
+	DBGroupAndItem note = ArrayGet(fs->FS_file, refs, i);
+
+	if (!ResultHas(fs, note) && !ResultAppend(fs, note))
+	    break;
+    }
+    return FALSE;
+}
+
+/*
+ * (FindNotesThatMatchAllKeywordsCallback, FindIntersectionCallBack) the
+ * notes of the first keyword, then those of the result that the next
+ * ones have; none if a keyword has no notes
+ */
+static Boolean FindNotesThatMatchAllKeywordsCallback(const char *keyword,
+						     void *data)
+{
+    FindState *fs = data;
+    VMBlockHandle ha;
+    dword index;
+    DBGroupAndItem refs;
+    word n, i;
+
+    if (!KeywordFind(fs->FS_file, keyword, &index, &ha)) {
+	((FindNoteHeader *) MemDeref(fs->FS_block))->FNH_count = 0;
+	return TRUE;
+    }
+    refs = KeywordReferences(fs->FS_file, ha, index);
+    if (fs->FS_count == 1) {
+	n = ArrayGetCount(fs->FS_file, refs);
+	for (i = 0; i < n; i++) {
+	    DBGroupAndItem note = ArrayGet(fs->FS_file, refs, i);
+
+	    if (!ResultHas(fs, note) && !ResultAppend(fs, note))
+		break;
+	}
+    } else
+	ResultIntersect(fs, refs);
+    fs->FS_count++;
+    return FALSE;
+}
+
+MemHandle _pascal InkNoteFindByKeywords(VMFileHandle fh, const char *strings,
+					word opt)
+{
+    FindState fs;
+
+    memset(&fs, 0, sizeof(fs));
+    fs.FS_file = fh;
+    ResultStart(&fs);
+    if (!opt)
+	KeywordStringEnum(strings,
+			  FindNotesThatMatchAtLeastOneKeywordCallback, &fs);
+    else {
+	fs.FS_count = 1;
+	KeywordStringEnum(strings, FindNotesThatMatchAllKeywordsCallback,
+			  &fs);
+    }
+    return ResultEnd(&fs);
+}

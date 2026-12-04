@@ -36,6 +36,12 @@ geos_test_program(test_ruler EMBED ui ruler styles color text rulerobj berkeley
                   vidmem)
 geos_add_test(library.ruler test_ruler)
 
+# the ink database of the pen library (Library/Pen/File): folders, notes,
+# titles, keywords, pages of ink and text, searches, monikers, deletes
+geos_test_program(test_inkdb EMBED ui ruler styles color text pen inkdbobj
+                  berkeley)
+geos_add_test(library.pen.inkdb test_inkdb)
+
 # the flow object between the input manager and two geodes
 geos_test_program(test_ui_flow EMBED ui uiflow)
 geos_add_test(library.ui.flow test_ui_flow)

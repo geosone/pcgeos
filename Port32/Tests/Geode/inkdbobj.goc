@@ -1,0 +1,761 @@
+/*
+ * inkdbobj.goc -- a process geode for the library.pen.inkdb test
+ * (Port32/Tests/Library/test_inkdb.c): the ink database of the pen
+ * library (Library/Pen/File) in a VM file.
+ *
+ * The steps:
+ *   1. InkDBInit: the head folder ("General"), the display info, the
+ *      background gstrings, the page info;
+ *   2. folders: created, titled, sorted by title (no case), counted,
+ *      numbered;
+ *   3. notes: created, titled and sorted, their dates and type;
+ *   4. keywords: set, read, notes found by one and by all keywords,
+ *      changed;
+ *   5. pages: created, inserted; ink saved from an ink object and
+ *      loaded into another (InkClass), text saved from a text object
+ *      and loaded into another, blank pages loaded;
+ *   6. notes found by title, and by the text of their pages;
+ *   7. the monikers of folders and notes (an icon and the title, a
+ *      gstring) for a dynamic list (IDListClass keeps them);
+ *   8. titles and keywords to and from text objects;
+ *   9. notes and folders moved;
+ *  10. a note and a folder (with its notes) deleted, their keywords
+ *      with them; the tree traversed depth first;
+ *  11. the file closed, opened again and read; the DOS16 layout of the
+ *      items (sizes, the hash of a keyword).
+ * The test runs the steps through IDStep on the process thread; the
+ * checks made here count in idState.
+ */
+@include <stdapp.goh>
+@include <pen.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/gDListC.goh>
+#include <dbase.h>
+#include <hugearr.h>
+#include <chunkarr.h>
+#include <gstring.h>
+#include <timedate.h>
+#include <vm.h>
+#include <string.h>
+#include <stdint.h>
+
+typedef struct {
+    GeodeHandle	IDS_process;
+    word	IDS_attached;
+    word	IDS_checks, IDS_fails, IDS_failLine;
+    word	IDS_failLines[8];
+} IDState;
+
+IDState idState;
+
+/* the map item of an ink DB as DOS16 GEOS wrote it (38 bytes) */
+typedef struct {
+    word	headFolder[2];
+    word	keywords;
+    word	curFolder[2];
+    word	curNote[2];
+    word	curPage;
+    word	pageSizeReport[9];
+    word	gstring;
+    word	customGstring;
+} InkDataFileMapView;
+
+#define IDCHECK(c) \
+    do { idState.IDS_checks++; if (!(c)) { \
+	if (idState.IDS_fails < 8) \
+	    idState.IDS_failLines[idState.IDS_fails] = __LINE__; \
+	idState.IDS_fails++; \
+	if (!idState.IDS_failLine) idState.IDS_failLine = __LINE__; } \
+    } while (0)
+
+@class IDProcessClass, GenProcessClass;
+    @message void MSG_ID_STEP(word step);
+@endc
+@classdecl IDProcessClass, neverSaved;
+
+/* the list the monikers go to: it keeps the last one (no specific UI:
+ * it gives the gstate to measure with itself) */
+@class IDListClass, GenDynamicListClass;
+    @uses VisClass;
+@endc
+@classdecl IDListClass;
+
+static struct {
+    word	IL_calls;
+    word	IL_item;
+    word	IL_length;
+    byte	IL_moniker[512];
+} idList;
+
+@method IDListClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    (void) pself;
+    return GrCreateState(0);
+}
+
+@method IDListClass, MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER
+{
+    (void) pself; (void) flags; (void) height; (void) width;
+    idList.IL_calls++;
+    idList.IL_item = item;
+    idList.IL_length = length;
+    if (dataType == VMDT_VIS_MONIKER && sourceType == VMST_FPTR &&
+	length <= sizeof(idList.IL_moniker))
+	memcpy(idList.IL_moniker, (const void *) (uintptr_t) source, length);
+}
+
+@start IDObjects;
+@object InkClass IDInkA = {
+}
+@object InkClass IDInkB = {
+}
+@object VisTextClass IDTextA = {
+}
+@object VisTextClass IDTextB = {
+}
+@object IDListClass IDList = {
+}
+@end IDObjects;
+
+@method IDProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    idState.IDS_process = GeodeGetProcessHandle();
+    idState.IDS_attached++;
+}
+
+@method IDProcessClass, MSG_META_DETACH
+{
+    struct { word id; optr caller; } p;
+
+    p.id = callerID;
+    p.caller = caller;
+    CObjCallSuperP((ClassStruct *) &GenProcessClass, oself, MSG_META_DETACH,
+		   &p, sizeof(p), NULL, 0);
+}
+
+static VMFileHandle fh;
+static dword head, work, archive, beta, old;
+static dword nAlpha, nMid, nZeta, nUntitled;
+
+static Boolean StrEq(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+static Boolean TitleIs(dword tag, const char *s)
+{
+    char buf[INK_DB_MAX_TITLE_SIZE + 1];
+
+    (void) InkGetTitle(tag, fh, buf);
+    return StrEq(buf, s);
+}
+
+/* the i-th child of a folder, and whether it is a folder */
+static dword Child(dword fldr, word i, Boolean *isFolder)
+{
+    dword id = 0;
+
+    *isFolder = InkFolderGetChildInfo(fldr, fh, i, &id) ? TRUE : FALSE;
+    return id;
+}
+
+static Boolean ChildIs(dword fldr, word i, dword tag, Boolean isFolder)
+{
+    Boolean f;
+
+    return Child(fldr, i, &f) == tag && f == isFolder;
+}
+
+/* a search's result: n tags (a, b, c), then freed */
+static Boolean FoundIs(MemHandle mh, word n, dword a, dword b, dword c)
+{
+    const byte *p;
+    dword t[3];
+    Boolean ok;
+    word i;
+
+    if (!mh)
+	return n == 0;
+    p = MemLock(mh);
+    ok = ((const FindNoteHeader *) p)->FNH_count == n;
+    t[0] = a;
+    t[1] = b;
+    t[2] = c;
+    for (i = 0; ok && i < n && i < 3; i++) {
+	dword d;
+
+	memcpy(&d, p + FNH_data + i * sizeof(dword), sizeof(dword));
+	ok = d == t[i];
+    }
+    MemFree(mh);
+    return ok;
+}
+
+/* the page's DB item (the page array's element) */
+static dword PageItem(dword note, word page)
+{
+    optr o;
+    dword d;
+
+    (void) DBLockGetRefUngrouped(fh, InkNoteGetPages(note, fh), &o);
+    memcpy(&d, ChunkArrayElementToPtr(o, page, NULL), sizeof(d));
+    DBUnlock(LMemDeref(o));
+    return d;
+}
+
+/* the size of a DB item */
+static word ItemSize(dword gi)
+{
+    optr o;
+    word n;
+
+    (void) DBLockGetRefUngrouped(fh, gi, &o);
+    n = LMemGetChunkSize(o);
+    DBUnlock(LMemDeref(o));
+    return n;
+}
+
+static void SetText(optr t, const char *s)
+{
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+}
+
+static Boolean TextIs(optr t, const char *s)
+{
+    char buf[200];
+    word n;
+
+    n = @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    buf[n < sizeof(buf) ? n : sizeof(buf) - 1] = 0;
+    return StrEq(buf, s);
+}
+
+/* the strokes of the ink pages */
+static const Point inkPoints[] = {
+    { 10, 10 }, { 20, 15 }, { (sword) (30 | 0x8000), 30 },
+    { 5, 40 }, { (sword) (50 | 0x8000), 45 }
+};
+#define NUM_INK_POINTS	(sizeof(inkPoints) / sizeof(inkPoints[0]))
+
+/* the ink of an ink object (saved to a new item and decompressed) is
+ * inkPoints (or none) */
+static Boolean InkIs(optr ink, Boolean none)
+{
+    InkDBFrame f;
+    DBReturn r;
+    MemHandle mh;
+    const byte *p;
+    Boolean ok;
+    word n;
+
+    memset(&f, 0, sizeof(f));
+    f.IDBF_bounds.R_right = (sword) 0xffff;
+    f.IDBF_bounds.R_bottom = (sword) 0xffff;
+    f.IDBF_VMFile = fh;
+    memset(&r, 0, sizeof(r));
+    @call ink::MSG_INK_SAVE_TO_DB_ITEM(&r, &f);
+    mh = InkDecompress(fh, DBCombineGroupAndItem(r.DBR_group, r.DBR_item));
+    DBFreeUngrouped(fh, DBCombineGroupAndItem(r.DBR_group, r.DBR_item));
+    if (!mh)
+	return FALSE;
+    p = MemLock(mh);
+    n = *(const word *) p;
+    ok = none ? n == 0 :
+	 n == NUM_INK_POINTS && !memcmp(p + sizeof(word), inkPoints,
+					sizeof(inkPoints));
+    MemFree(mh);
+    return ok;
+}
+
+/* the gstring of the moniker the list was given */
+#define MKR_GS	(idList.IL_moniker + sizeof(VisMonikerWithGString))
+
+static Boolean MonikerIs(word item, byte iconRow, byte iconByte,
+			 const char *title)
+{
+    VisMonikerWithGString *h = (VisMonikerWithGString *) idList.IL_moniker;
+    const byte *gs = MKR_GS;
+    word len = 0, height, adj, tadj;
+
+    while (title[len])
+	len++;
+    len++;
+    height = h->VMWGS_height;
+    adj = (word) (gs[7] | (gs[8] << 8));
+    tadj = (word) (gs[47] | (gs[48] << 8));
+    return idList.IL_item == item &&
+	   (h->VMWGS_common.VM_type & VMT_GSTRING) &&
+	   h->VMWGS_common.VM_width > 18 &&
+	   height >= 11 &&
+	   gs[0] == GR_REL_MOVE_TO && gs[9] == GR_FILL_BITMAP_CP &&
+	   gs[12] == 16 && gs[14] == 11 &&
+	   gs[18 + 2 * iconRow] == iconByte &&
+	   gs[40] == GR_REL_MOVE_TO && gs[43] == 18 &&
+	   gs[49] == GR_DRAW_TEXT_CP &&
+	   (word) (gs[50] | (gs[51] << 8)) == len &&
+	   !memcmp(gs + 52, title, len) &&
+	   gs[52 + len] == GR_END_GSTRING &&
+	   /* centered: the icon down and the text back up, or the text
+	    * down */
+	   (height > 11 ? adj == (height - 11) / 2 &&
+			  (word) (adj + tadj) == 0 :
+			  height == 11 && !adj && tadj <= 5);
+}
+
+/* a depth-first traversal: the folders in order, stops after stopAt */
+static struct {
+    word	TV_count, TV_stopAt;
+    dword	TV_folders[8];
+} trav;
+
+static Boolean _pascal TraverseCB(dword fldr, VMFileHandle f, word *info)
+{
+    (void) f;
+    if (trav.TV_count < 8)
+	trav.TV_folders[trav.TV_count] = fldr;
+    trav.TV_count++;
+    (*info)++;
+    return trav.TV_count == trav.TV_stopAt;
+}
+
+static void Step1(void)
+{
+    InkDBDisplayInfo di;
+    PageSizeReport psr, back;
+    char buf[INK_DB_MAX_TITLE_SIZE + 1];
+
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    fh = VMOpen("INKDB.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    IDCHECK(fh != 0);
+    InkDBInit(fh);
+    head = InkDBGetHeadFolder(fh);
+    IDCHECK(head != 0);
+    IDCHECK(InkGetTitle(head, fh, buf) == 8 && StrEq(buf, "General"));
+    IDCHECK(InkGetParentFolder(head, fh) == 0);
+    IDCHECK(InkFolderGetNumChildren(head, fh) == 0);
+    memset(&di, 0xff, sizeof(di));
+    InkDBGetDisplayInfo(&di, fh);
+    IDCHECK(di.IDBDI_dword1 == head && di.IDBDI_dword2 == 0 &&
+	    di.IDBDI_word1 == 0);
+    InkDBSetDisplayInfo(fh, head, 0x12345678UL, 3);
+    InkDBGetDisplayInfo(&di, fh);
+    IDCHECK(di.IDBDI_dword1 == head && di.IDBDI_dword2 == 0x12345678UL &&
+	    di.IDBDI_word1 == 3);
+    InkDBSetDisplayInfo(fh, head, 0, 0);
+    IDCHECK(InkGetDocGString(fh) == IBT_NO_BACKGROUND);
+    InkSetDocGString(fh, IBT_WIDE_LINED_PAPER);
+    IDCHECK(InkGetDocGString(fh) == IBT_WIDE_LINED_PAPER);
+    IDCHECK(InkGetDocCustomGString(fh) == 0);
+    InkSetDocCustomGString(fh, 0x1234);
+    IDCHECK(InkGetDocCustomGString(fh) == 0x1234);
+    memset(&psr, 0, sizeof(psr));
+    psr.PSR_width = 612;
+    psr.PSR_height = 0x10318;
+    psr.PSR_layout.PL_paper = 0x0101;
+    psr.PSR_margins.PCMP_left = 18;
+    psr.PSR_margins.PCMP_top = 36;
+    psr.PSR_margins.PCMP_right = 54;
+    psr.PSR_margins.PCMP_bottom = 72;
+    InkSetDocPageInfo(&psr, fh);
+    memset(&back, 0, sizeof(back));
+    InkGetDocPageInfo(&back, fh);
+    IDCHECK(back.PSR_width == 612 && back.PSR_height == 0x10318 &&
+	    back.PSR_layout.PL_paper == 0x0101 &&
+	    back.PSR_margins.PCMP_left == 18 &&
+	    back.PSR_margins.PCMP_top == 36 &&
+	    back.PSR_margins.PCMP_right == 54 &&
+	    back.PSR_margins.PCMP_bottom == 72);
+}
+
+static void Step2(void)
+{
+    Boolean f;
+
+    work = InkFolderCreateSubFolder(head, fh);
+    InkFolderSetTitle(work, fh, "Work");
+    archive = InkFolderCreateSubFolder(head, fh);
+    InkFolderSetTitle(archive, fh, "archive");
+    beta = InkFolderCreateSubFolder(head, fh);
+    InkFolderSetTitle(beta, fh, "Beta");
+    old = InkFolderCreateSubFolder(work, fh);
+    InkFolderSetTitle(old, fh, "Old");
+    IDCHECK(work && archive && beta && old);
+    IDCHECK(TitleIs(work, "Work") && TitleIs(old, "Old"));
+    IDCHECK(InkGetParentFolder(old, fh) == work);
+    IDCHECK(InkGetParentFolder(work, fh) == head);
+    /* sorted without case: archive, Beta, Work */
+    IDCHECK(InkFolderGetNumChildren(head, fh) == (3UL << 16));
+    IDCHECK(ChildIs(head, 0, archive, TRUE));
+    IDCHECK(ChildIs(head, 1, beta, TRUE));
+    IDCHECK(ChildIs(head, 2, work, TRUE));
+    IDCHECK(InkFolderGetChildNumber(head, fh, work) == 2);
+    IDCHECK(InkFolderGetChildNumber(work, fh, old) == 0);
+    (void) Child(work, 0, &f);
+    IDCHECK(f);
+}
+
+static void Step3(void)
+{
+    TimerDateAndTime t;
+    dword c;
+
+    nZeta = InkNoteCreate(work, fh);
+    InkNoteSetTitle(nZeta, fh, "Zeta");
+    nAlpha = InkNoteCreate(work, fh);
+    InkNoteSetTitle(nAlpha, fh, "alpha");
+    nMid = InkNoteCreate(work, fh);
+    InkNoteSetTitle(nMid, fh, "Mid");
+    IDCHECK(nZeta && nAlpha && nMid);
+    /* after the sub folder Old: alpha, Mid, Zeta */
+    IDCHECK(InkFolderGetNumChildren(work, fh) == ((1UL << 16) | 3));
+    IDCHECK(ChildIs(work, 0, old, TRUE));
+    IDCHECK(ChildIs(work, 1, nAlpha, FALSE));
+    IDCHECK(ChildIs(work, 2, nMid, FALSE));
+    IDCHECK(ChildIs(work, 3, nZeta, FALSE));
+    IDCHECK(InkFolderGetChildNumber(work, fh, nZeta) == 3);
+    IDCHECK(InkGetParentFolder(nMid, fh) == work);
+    /* the dates: year, day and month of TimerGetDateAndTime */
+    TimerGetDateAndTime(&t);
+    c = InkNoteGetCreationDate(nAlpha, fh);
+    IDCHECK((c >> 16) == t.TDAT_year && (byte) c == t.TDAT_month &&
+	    (byte) (c >> 8) == t.TDAT_day);
+    IDCHECK(InkNoteGetModificationDate(nAlpha, fh) == c);
+    InkNoteSetModificationDate(2024, 0x0c05, nAlpha, fh);
+    IDCHECK(InkNoteGetModificationDate(nAlpha, fh) == ((2024UL << 16) | 0x0c05));
+    IDCHECK(InkNoteGetCreationDate(nAlpha, fh) == c);
+    IDCHECK(InkNoteGetNoteType(nMid, fh) == NT_INK);
+    InkNoteSetNoteType(nMid, fh, NT_TEXT);
+    IDCHECK(InkNoteGetNoteType(nMid, fh) == NT_TEXT && NT_TEXT == 2);
+    IDCHECK(InkNoteGetNoteType(nAlpha, fh) == NT_INK);
+}
+
+static void Step4(void)
+{
+    char buf[INK_DB_MAX_NOTE_KEYWORDS_SIZE + 1];
+
+    InkNoteSetKeywords(nAlpha, fh, "red, green blue");
+    InkNoteSetKeywords(nMid, fh, "green  yellow");
+    InkNoteSetKeywords(nZeta, fh, "Red,red");
+    IDCHECK(InkNoteGetKeywords(nAlpha, fh, buf) == 16 &&
+	    StrEq(buf, "red, green blue"));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "green", FALSE), 2,
+		    nAlpha, nMid, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "RED", FALSE), 2,
+		    nAlpha, nZeta, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "red, green", TRUE), 1,
+		    nAlpha, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "yellow red", FALSE), 3,
+		    nMid, nAlpha, nZeta));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "purple", FALSE), 0, 0, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "green purple", TRUE), 0,
+		    0, 0, 0));
+    /* an unknown keyword does not end the search for the others */
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "purple green", FALSE), 2,
+		    nAlpha, nMid, 0));
+    /* changed: alpha only blue */
+    InkNoteSetKeywords(nAlpha, fh, "blue");
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "green", FALSE), 1,
+		    nMid, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "red", FALSE), 1,
+		    nZeta, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "blue", FALSE), 1,
+		    nAlpha, 0, 0));
+    IDCHECK(InkNoteGetKeywords(nMid, fh, buf) == 14 &&
+	    StrEq(buf, "green  yellow"));
+}
+
+static void Step5(void)
+{
+    MemHandle mh;
+    byte *p;
+    dword item;
+    InkDBFrame f;
+
+    /* pages: appended, inserted before the first */
+    IDCHECK(InkNoteCreatePage(nAlpha, fh, CA_NULL_ELEMENT) == 0);
+    IDCHECK(InkNoteCreatePage(nAlpha, fh, CA_NULL_ELEMENT) == 1);
+    IDCHECK(InkNoteCreatePage(nAlpha, fh, 0) == 0);
+    IDCHECK(InkNoteGetNumPages(InkNoteGetPages(nAlpha, fh), fh) == 3);
+    IDCHECK(PageItem(nAlpha, 0) == 0 && PageItem(nAlpha, 1) == 0 &&
+	    PageItem(nAlpha, 2) == 0);
+
+    /* ink: compressed into an item, loaded into IDInkA, saved to page 1,
+     * loaded into IDInkB */
+    mh = MemAlloc(sizeof(word) + sizeof(inkPoints), HF_DYNAMIC, HAF_LOCK);
+    p = MemDeref(mh);
+    *(word *) p = NUM_INK_POINTS;
+    memcpy(p + sizeof(word), inkPoints, sizeof(inkPoints));
+    MemUnlock(mh);
+    item = InkCompress(mh, fh, 0);
+    MemFree(mh);
+    memset(&f, 0, sizeof(f));
+    f.IDBF_VMFile = fh;
+    f.IDBF_DBGroupAndItem = item;
+    @call IDInkA::MSG_INK_LOAD_FROM_DB_ITEM(&f);
+    DBFreeUngrouped(fh, item);
+    IDCHECK(InkIs(@IDInkA, FALSE));
+    InkNoteSavePage(nAlpha, fh, 1, @IDInkA, NT_INK);
+    IDCHECK(PageItem(nAlpha, 1) != 0 && PageItem(nAlpha, 0) == 0);
+    InkNoteLoadPage(nAlpha, fh, 1, @IDInkB, NT_INK);
+    IDCHECK(InkIs(@IDInkB, FALSE));
+    /* saved again: the same item */
+    item = PageItem(nAlpha, 1);
+    InkNoteSavePage(nAlpha, fh, 1, @IDInkB, NT_INK);
+    IDCHECK(PageItem(nAlpha, 1) == item);
+    /* a blank page empties the ink */
+    InkNoteLoadPage(nAlpha, fh, 0, @IDInkB, NT_INK);
+    IDCHECK(InkIs(@IDInkB, TRUE));
+
+    /* text: Mid is a text note */
+    IDCHECK(InkNoteCreatePage(nMid, fh, CA_NULL_ELEMENT) == 0);
+    IDCHECK(InkNoteCreatePage(nMid, fh, CA_NULL_ELEMENT) == 1);
+    SetText(@IDTextA, "The quick brown fox");
+    InkNoteSavePage(nMid, fh, 1, @IDTextA, NT_TEXT);
+    IDCHECK(PageItem(nMid, 1) != 0);
+    SetText(@IDTextB, "something else");
+    InkNoteLoadPage(nMid, fh, 1, @IDTextB, NT_TEXT);
+    IDCHECK(TextIs(@IDTextB, "The quick brown fox"));
+    InkNoteLoadPage(nMid, fh, 0, @IDTextB, NT_TEXT);
+    IDCHECK(TextIs(@IDTextB, ""));
+    /* changed and saved again: the same item */
+    item = PageItem(nMid, 1);
+    SetText(@IDTextA, "jumps over the lazy dog");
+    InkNoteSavePage(nMid, fh, 1, @IDTextA, NT_TEXT);
+    IDCHECK(PageItem(nMid, 1) == item);
+    InkNoteLoadPage(nMid, fh, 1, @IDTextB, NT_TEXT);
+    IDCHECK(TextIs(@IDTextB, "jumps over the lazy dog"));
+}
+
+static void Step6(void)
+{
+    IDCHECK(FoundIs(InkNoteFindByTitle("alpha", 0, FALSE, fh), 1,
+		    nAlpha, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByTitle("ZET", SO_IGNORE_CASE |
+				       SO_PARTIAL_WORD, FALSE, fh), 1,
+		    nZeta, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByTitle("nothing", 0, TRUE, fh), 0,
+		    0, 0, 0));
+    /* the text of a page: only with the body */
+    IDCHECK(FoundIs(InkNoteFindByTitle("lazy", 0, FALSE, fh), 0, 0, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByTitle("lazy", 0, TRUE, fh), 1,
+		    nMid, 0, 0));
+    /* title and text: the note once */
+    SetText(@IDTextA, "Mid of the page");
+    InkNoteSavePage(nMid, fh, 0, @IDTextA, NT_TEXT);
+    IDCHECK(FoundIs(InkNoteFindByTitle("Mid", 0, TRUE, fh), 1,
+		    nMid, 0, 0));
+}
+
+static void Step7(void)
+{
+    char buf[INK_DB_MAX_TITLE_SIZE + 1];
+
+    /* Work: the folder Old, then alpha (ink), Mid (text), Zeta */
+    InkFolderDisplayChildInList(work, fh, @IDList, 0, TRUE);
+    IDCHECK(idList.IL_calls == 1 && MonikerIs(0, 3, 0x01, "Old"));
+    InkFolderDisplayChildInList(work, fh, @IDList, 1, TRUE);
+    IDCHECK(MonikerIs(1, 1, 0x16, "alpha"));
+    InkFolderDisplayChildInList(work, fh, @IDList, 2, TRUE);
+    IDCHECK(MonikerIs(2, 2, 0x17, "Mid"));
+    /* without the folders: the notes only */
+    InkFolderDisplayChildInList(work, fh, @IDList, 1, FALSE);
+    IDCHECK(MonikerIs(1, 2, 0x17, "Mid"));
+    IDCHECK(idList.IL_length == sizeof(VisMonikerWithGString) + 52 +
+				INK_DB_MAX_TITLE_SIZE + 3);
+    /* a note without a title */
+    nUntitled = InkNoteCreate(archive, fh);
+    InkFolderDisplayChildInList(archive, fh, @IDList, 0, TRUE);
+    IDCHECK(MonikerIs(0, 1, 0x16, "<< Untitled >>"));
+    IDCHECK(InkGetTitle(nUntitled, fh, buf) == 0 &&
+	    StrEq(buf, "<< Untitled >>"));
+    IDCHECK(InkNoteGetKeywords(nUntitled, fh, buf) == 0 &&
+	    StrEq(buf, "<< No Keywords >>"));
+    /* the routine for the list's query message, by hand */
+    InkNoteCopyMoniker("by hand", @IDList, (word) -1, 7);
+    IDCHECK(MonikerIs(7, 3, 0x01, "by hand"));
+}
+
+static void Step8(void)
+{
+    InkSendTitleToTextObject(nAlpha, fh, @IDTextA);
+    IDCHECK(TextIs(@IDTextA, "alpha"));
+    InkSendTitleToTextObject(nUntitled, fh, @IDTextA);
+    IDCHECK(TextIs(@IDTextA, ""));
+    InkNoteSendKeywordsToTextObject(nMid, fh, @IDTextA);
+    IDCHECK(TextIs(@IDTextA, "green  yellow"));
+    InkNoteSendKeywordsToTextObject(nUntitled, fh, @IDTextA);
+    IDCHECK(TextIs(@IDTextA, ""));
+    /* Zeta becomes Beta: alpha, Beta, Mid */
+    SetText(@IDTextA, "Beta");
+    InkNoteSetTitleFromTextObject(nZeta, fh, @IDTextA);
+    IDCHECK(TitleIs(nZeta, "Beta"));
+    IDCHECK(ChildIs(work, 1, nAlpha, FALSE));
+    IDCHECK(ChildIs(work, 2, nZeta, FALSE));
+    IDCHECK(ChildIs(work, 3, nMid, FALSE));
+    /* the folder Beta becomes Zulu: archive, Work, Zulu */
+    SetText(@IDTextA, "Zulu");
+    InkFolderSetTitleFromTextObject(beta, fh, @IDTextA);
+    IDCHECK(TitleIs(beta, "Zulu"));
+    IDCHECK(ChildIs(head, 0, archive, TRUE));
+    IDCHECK(ChildIs(head, 1, work, TRUE));
+    IDCHECK(ChildIs(head, 2, beta, TRUE));
+    /* keywords from a text object */
+    SetText(@IDTextA, "orange,blue");
+    InkNoteSetKeywordsFromTextObject(nUntitled, fh, @IDTextA);
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "blue", FALSE), 2,
+		    nAlpha, nUntitled, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "orange", FALSE), 1,
+		    nUntitled, 0, 0));
+}
+
+static void Step9(void)
+{
+    /* Mid to archive (after the untitled note: "" sorts first) */
+    InkNoteMove(nMid, archive, fh);
+    IDCHECK(InkGetParentFolder(nMid, fh) == archive);
+    IDCHECK(InkFolderGetNumChildren(work, fh) == ((1UL << 16) | 2));
+    IDCHECK(InkFolderGetNumChildren(archive, fh) == 2);
+    IDCHECK(ChildIs(archive, 0, nUntitled, FALSE));
+    IDCHECK(ChildIs(archive, 1, nMid, FALSE));
+    /* to the same folder: nothing */
+    InkNoteMove(nMid, archive, fh);
+    IDCHECK(InkFolderGetNumChildren(archive, fh) == 2);
+    /* Old to the head folder: archive, Old, Work, Zulu */
+    InkFolderMove(old, head, fh);
+    IDCHECK(InkGetParentFolder(old, fh) == head);
+    IDCHECK(InkFolderGetNumChildren(work, fh) == 2);
+    IDCHECK(InkFolderGetNumChildren(head, fh) == (4UL << 16));
+    IDCHECK(ChildIs(head, 1, old, TRUE));
+    IDCHECK(ChildIs(head, 2, work, TRUE));
+    IDCHECK(InkFolderGetChildNumber(work, fh, nZeta) == 1);
+}
+
+static void Step10(void)
+{
+    word info = 0;
+
+    /* Beta (was Zeta) goes, and the keyword red with it */
+    InkNoteDelete(nZeta, fh);
+    IDCHECK(InkFolderGetNumChildren(work, fh) == 1);
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "red", FALSE), 0, 0, 0, 0));
+    /* archive goes with its notes (Mid: green, yellow; the untitled
+     * one: orange, blue) */
+    InkFolderDelete(archive, fh);
+    IDCHECK(InkFolderGetNumChildren(head, fh) == (3UL << 16));
+    IDCHECK(ChildIs(head, 0, old, TRUE));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "green yellow orange", FALSE),
+		    0, 0, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "blue", FALSE), 1,
+		    nAlpha, 0, 0));
+    IDCHECK(FoundIs(InkNoteFindByTitle("Mid", 0, TRUE, fh), 0, 0, 0, 0));
+    /* depth first: Old, Work, Zulu, then the head folder */
+    memset(&trav, 0, sizeof(trav));
+    IDCHECK(InkFolderDepthFirstTraverse(head, fh, TraverseCB, &info) ==
+	    FALSE);
+    IDCHECK(trav.TV_count == 4 && info == 4 &&
+	    trav.TV_folders[0] == old && trav.TV_folders[1] == work &&
+	    trav.TV_folders[2] == beta && trav.TV_folders[3] == head);
+    memset(&trav, 0, sizeof(trav));
+    trav.TV_stopAt = 2;
+    IDCHECK(InkFolderDepthFirstTraverse(head, fh, TraverseCB, &info) != 0);
+    IDCHECK(trav.TV_count == 2);
+}
+
+/* the keywords' huge array: its count, and whether one has the hash */
+static dword KeywordCount(word hash, Boolean *found)
+{
+    InkDataFileMapView *m = DBLockMap(fh);
+    VMBlockHandle ha = m->keywords;
+    dword n, i;
+
+    DBUnlock(m);
+    n = HugeArrayGetCount(fh, ha);
+    *found = FALSE;
+    for (i = 0; i < n; i++) {
+	byte *e;
+	word sz;
+
+	(void) HugeArrayLock(fh, ha, i, (void **) &e, &sz);
+	if (sz == 12 && (word) (e[0] | (e[1] << 8)) == hash)
+	    *found = TRUE;
+	HugeArrayUnlock(e);
+    }
+    return n;
+}
+
+static void Step11(void)
+{
+    InkDataFileMapView *m;
+    Boolean found;
+    PageSizeReport psr;
+
+    IDCHECK(VMClose(fh, FALSE) == 0);
+    fh = VMOpen("INKDB.VM", 0, VMO_OPEN, 0);
+    IDCHECK(fh != 0);
+    IDCHECK(InkDBGetHeadFolder(fh) == head);
+    IDCHECK(TitleIs(head, "General") && TitleIs(work, "Work") &&
+	    TitleIs(beta, "Zulu") && TitleIs(nAlpha, "alpha"));
+    IDCHECK(InkFolderGetNumChildren(head, fh) == (3UL << 16));
+    IDCHECK(ChildIs(head, 0, old, TRUE) && ChildIs(head, 1, work, TRUE) &&
+	    ChildIs(head, 2, beta, TRUE) && ChildIs(work, 0, nAlpha, FALSE));
+    IDCHECK(InkGetDocGString(fh) == IBT_WIDE_LINED_PAPER);
+    memset(&psr, 0, sizeof(psr));
+    InkGetDocPageInfo(&psr, fh);
+    IDCHECK(psr.PSR_width == 612 && psr.PSR_margins.PCMP_bottom == 72);
+    IDCHECK(InkNoteGetModificationDate(nAlpha, fh) ==
+	    ((2024UL << 16) | 0x0c05));
+    IDCHECK(FoundIs(InkNoteFindByKeywords(fh, "blue", FALSE), 1,
+		    nAlpha, 0, 0));
+    IDCHECK(InkNoteGetNumPages(InkNoteGetPages(nAlpha, fh), fh) == 3);
+    InkNoteLoadPage(nAlpha, fh, 1, @IDInkB, NT_INK);
+    IDCHECK(InkIs(@IDInkB, FALSE));
+
+    /* the DOS16 layout: the sizes of the map, a folder and a note */
+    m = DBLockMap(fh);
+    IDCHECK(m->headFolder[0] == DBItemFromGroupAndItem(head) &&
+	    m->headFolder[1] == DBGroupFromGroupAndItem(head) &&
+	    m->gstring == IBT_WIDE_LINED_PAPER && m->customGstring == 0x1234);
+    DBUnlock(m);
+    IDCHECK(ItemSize(DBGetMap(fh)) == 38);
+    IDCHECK(ItemSize(head) == 18 && ItemSize(nAlpha) == 31);
+    IDCHECK(sizeof(InkDataFileMapView) == 38);
+    /* the keywords left: blue, with the DOS16 hash */
+    IDCHECK(KeywordCount(0x4e5c, &found) == 1 && found);
+    /* the hashes of the other keywords, as DOS16 GEOS stored them */
+    InkNoteSetKeywords(nAlpha, fh, "red green yellow blue");
+    IDCHECK(KeywordCount(0x00cd, &found) == 4 && found);
+    IDCHECK(KeywordCount(0xb7a4, &found) == 4 && found);
+    IDCHECK(KeywordCount(0x6819, &found) == 4 && found);
+    InkNoteDelete(nAlpha, fh);
+    IDCHECK(KeywordCount(0x4e5c, &found) == 0 && !found);
+    IDCHECK(InkFolderGetNumChildren(work, fh) == 0);
+    IDCHECK(VMClose(fh, FALSE) == 0);
+    fh = 0;
+}
+
+@method IDProcessClass, MSG_ID_STEP
+{
+    (void) oself;
+    switch (step) {
+    case 1: Step1(); break;
+    case 2: Step2(); break;
+    case 3: Step3(); break;
+    case 4: Step4(); break;
+    case 5: Step5(); break;
+    case 6: Step6(); break;
+    case 7: Step7(); break;
+    case 8: Step8(); break;
+    case 9: Step9(); break;
+    case 10: Step10(); break;
+    case 11: Step11(); break;
+    }
+}
+
+void IDStep(word step)
+{
+    @call ConstructOptr(idState.IDS_process, 0)::MSG_ID_STEP(step);
+}
