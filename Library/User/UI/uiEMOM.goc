@@ -1,0 +1,418 @@
+/*
+ * uiEMOM.goc -- after uiEMOM.asm: EMObjectManagerClass, the express
+ * menu object manager (EMOM).  It puts objects of the classes of its
+ * array (EMOMI_classes: CreateExpressMenuControlItemParams) into every
+ * express menu control there is and every one that comes later, keeps
+ * track of them (EMOMI_expressMenus: per express menu an
+ * EMOMExpressMenu followed by one optr per class), lets a subclass set
+ * each one up (MSG_EMOM_INITIALIZE_ITEM), and destroys them again when
+ * it detaches.  Its detach ends when every object it made is freed
+ * (MSG_EMOM_ACK from EMTriggerClass, uiEMTrigger.goc, or a subclass of
+ * it).
+ *
+ * At MSG_META_ATTACH it asks the express menus on
+ * GCNSLT_EXPRESS_MENU_OBJECTS for the objects and joins
+ * GCNSLT_EXPRESS_MENU_CHANGE (MSG_NOTIFY_EXPRESS_MENU_CHANGE: an
+ * express menu came or went).  The answer of an express menu
+ * (MSG_EMOM_EXPRESS_MENU_OBJECT_CREATED) says which one it is
+ * (CEMCIRP_data, the class's CEMCIP_responseData) and where it sits.
+ *
+ * Port32 (Port32/ABI.md section 13bb):
+ *   - the class pointers of the array are relocated as entries only in
+ *     a state file (ObjDoRelocation); in a loaded resource they are the
+ *     classes' addresses;
+ *   - the reference that keeps the class's code loaded until the detach
+ *     is complete is on the owner of the object's block (the asm took
+ *     the owner of the class's segment; the two differ only for a
+ *     manager a geode makes in a block of another geode);
+ *   - an object an express menu makes twice (a menu that came while the
+ *     first request went out) is destroyed and not set up; the asm sent
+ *     MSG_EMOM_INITIALIZE_ITEM for the object it destroyed;
+ *   - MSG_EMOM_SET_ATTRS, MSG_EMOM_GET_ATTRS, which the asm declared
+ *     but did not handle, set and return EMOMI_attrs.
+ */
+@include "uiInt.goh"
+@include <Objects/emomC.goh>
+@include <Objects/emTrigC.goh>
+@include <Objects/eMenuC.goh>
+@include <Objects/gAppC.goh>
+@include <gcnlist.goh>
+#include <chunkarr.h>
+#include <geode.h>
+#include <heap.h>
+#include <ec.h>
+
+@classdecl EMObjectManagerClass;
+
+@extern object UIApp;
+
+/* the FatalErrors of uiConstant.def (by their place) */
+#define EMOM_COULD_NOT_FIND_MATCHING_CLASS	361
+#define EMOM_SLOT_ALREADY_FILLED		362
+
+/* the instance data (a MetaClass subclass: at the chunk's start) */
+static EMObjectManagerInstance *Inst(optr o)
+{
+    return (EMObjectManagerInstance *) LMemDeref(o);
+}
+
+static optr Classes(optr o)
+{
+    return ConstructOptr(OptrToHandle(o), Inst(o)->EMOMI_classes);
+}
+
+static optr Menus(optr o)
+{
+    return ConstructOptr(OptrToHandle(o), Inst(o)->EMOMI_expressMenus);
+}
+
+/* the class array's element n */
+static CreateExpressMenuControlItemParams *ClassAt(optr o, word n)
+{
+    word size;
+
+    return ChunkArrayElementToPtr(Classes(o), n, &size);
+}
+
+/* the created objects of a menu's record */
+static optr *Created(EMOMExpressMenu *m)
+{
+    return EMOMFirstCreatedObject(m);
+}
+
+/* EMOMGetClassOwnerGeode: the geode that keeps the class's code (see
+ * above) */
+static GeodeHandle ClassOwner(optr oself)
+{
+    return MemOwner(OptrToHandle(oself));
+}
+
+/* EMOMAddRemoveUIActiveList: on (add) or off the UI application's
+ * active list, if the manager detaches with the system */
+static void AddRemoveUIActiveList(optr oself, Boolean add)
+{
+    if (!(Inst(oself)->EMOMI_attrs & EMOMA_DETACH_WITH_SYSTEM))
+	return;
+    if (add)
+	(void) @call UIApp::MSG_META_GCN_LIST_ADD(oself, MGCNLT_ACTIVE_LIST,
+						  MANUFACTURER_ID_GEOWORKS);
+    else
+	(void) @call UIApp::MSG_META_GCN_LIST_REMOVE(oself,
+						     MGCNLT_ACTIVE_LIST,
+						     MANUFACTURER_ID_GEOWORKS);
+}
+
+/* EMOMCheckClass_callback, ECEMOMCheckResponseData: every class a
+ * class, every response data once */
+static void CheckClasses(optr oself)
+{
+    word n, i, j;
+
+    if (!Inst(oself)->EMOMI_classes)
+	return;
+    n = ChunkArrayGetCount(Classes(oself));
+    for (i = 0; i < n; i++) {
+	word d = ClassAt(oself, i)->CEMCIP_responseData;
+
+	EC_ERROR_IF(!ClassAt(oself, i)->CEMCIP_class, -1);
+	for (j = 0; j < i; j++)
+	    if (ClassAt(oself, j)->CEMCIP_responseData == d)
+		FatalError(EMOM_SLOT_ALREADY_FILLED);
+    }
+}
+
+/* EMOMSetup: a copy of the passed array for EMOMI_classes */
+@method EMObjectManagerClass, MSG_EMOM_SETUP
+{
+    ChunkHandle ch;
+
+    (void) pself;
+    ch = GenCopyChunk(OptrToHandle(oself), OptrToHandle(classArray),
+		      OptrToChunk(classArray), CCF_MARK_DIRTY);
+    Inst(oself)->EMOMI_classes = ch;
+    CheckClasses(oself);
+}
+
+/*
+ * EMOMCreateClassCommon: MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM for the
+ * class's element (the manager the answer's destination), to the
+ * menu, or recorded (menu 0) for all of them
+ */
+static EventHandle CreateClass(optr oself, word n, optr menu)
+{
+    CreateExpressMenuControlItemParams p, *e = ClassAt(oself, n);
+
+    e->CEMCIP_responseDestination = oself;
+    e->CEMCIP_responseMessage = MSG_EMOM_EXPRESS_MENU_OBJECT_CREATED;
+    e->CEMCIP_field = NullOptr;
+    p = *e;
+    if (!OptrToHandle(menu))
+	return @record null::MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(p);
+    @send menu::MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(p);
+    return 0;
+}
+
+/* EMOMHookExpressMenus: the record array; on the change list; every
+ * class asked for in every express menu there is */
+static void HookExpressMenus(optr oself)
+{
+    word n, i, size;
+    ChunkHandle ch;
+
+    n = ChunkArrayGetCount(Classes(oself));
+    Inst(oself)->EMOMI_numClasses = n;
+    size = sizeof(EMOMExpressMenu) + n * sizeof(optr);
+    ch = ChunkArrayCreate(OptrToHandle(oself), size, 0, OCF_IGNORE_DIRTY);
+    Inst(oself)->EMOMI_expressMenus = ch;
+    (void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS,
+		      GCNSLT_EXPRESS_MENU_CHANGE);
+    for (i = 0; i < n; i++) {
+	/* EMOMHEM_callback, EMOMSendToExpressMenuControllers */
+	EventHandle ev = CreateClass(oself, i, NullOptr);
+
+	(void) GCNListSend(MANUFACTURER_ID_GEOWORKS,
+			   GCNSLT_EXPRESS_MENU_OBJECTS, ev, 0, 0);
+    }
+}
+
+/* EMOMMetaAttach: the class's geode kept; the express menus hooked */
+@method EMObjectManagerClass, MSG_META_ATTACH
+{
+    (void) pself;
+    GeodeAddReference(ClassOwner(oself));
+    EC_ERROR_IF(!Inst(oself)->EMOMI_classes, -1);
+    CheckClasses(oself);
+    @callsuper();
+    HookExpressMenus(oself);
+    AddRemoveUIActiveList(oself, TRUE);
+}
+
+/*
+ * RemoveExpressMenuItems: the objects made for a menu that goes taken
+ * out of its tree (MSG_GEN_REMOVE, not destroyed: that would ack; the
+ * block goes with the menu)
+ */
+static void RemoveExpressMenuItems(optr oself, word index)
+{
+    word n = Inst(oself)->EMOMI_numClasses, i, size;
+
+    for (i = 0; i < n; i++) {
+	EMOMExpressMenu *m = ChunkArrayElementToPtr(Menus(oself), index,
+						    &size);
+	optr o = Created(m)[i];
+
+	if (OptrToHandle(o))
+	    @send o::MSG_GEN_REMOVE(VUM_NOW, CCF_MARK_DIRTY);
+    }
+}
+
+/* EMOMNotifyExpressMenuChange: a new menu gets the objects; a menu that
+ * goes, its record (and its objects out of its tree) */
+@method EMObjectManagerClass, MSG_NOTIFY_EXPRESS_MENU_CHANGE
+{
+    word n, i, size;
+
+    if (pself->EMOMI_attrs & EMOMA_DETACHING)
+	return;
+    if (type == GCNEMNT_CREATED) {
+	/* AddObjectToMenu_callback */
+	n = ChunkArrayGetCount(Classes(oself));
+	for (i = 0; i < n; i++)
+	    (void) CreateClass(oself, i, affectedExpressMenuControl);
+	return;
+    }
+    if (type != GCNEMNT_DESTROYED || !pself->EMOMI_expressMenus)
+	return;
+    /* RemoveExpressMenuEntry_callback */
+    n = ChunkArrayGetCount(Menus(oself));
+    for (i = 0; i < n; i++) {
+	EMOMExpressMenu *m = ChunkArrayElementToPtr(Menus(oself), i, &size);
+
+	if (m->EMOMEM_expressMenu != affectedExpressMenuControl)
+	    continue;
+	RemoveExpressMenuItems(oself, i);
+	(void) ChunkArrayDeleteRange(Menus(oself), i, 1);
+	Inst(oself)->EMOMI_objectCount -= Inst(oself)->EMOMI_numClasses;
+	break;
+    }
+}
+
+/* EMOMUnhookExpressMenu: every object made destroyed by its menu (each
+ * acks); off the change list */
+static void UnhookExpressMenus(optr oself)
+{
+    word n, i, k, size, classes = Inst(oself)->EMOMI_numClasses;
+
+    if (Inst(oself)->EMOMI_expressMenus) {
+	n = ChunkArrayGetCount(Menus(oself));
+	for (i = 0; i < n; i++) {
+	    /* EMOMUEM_callback */
+	    for (k = 0; k < classes; k++) {
+		EMOMExpressMenu *m = ChunkArrayElementToPtr(Menus(oself), i,
+							    &size);
+		optr menu = m->EMOMEM_expressMenu, o = Created(m)[k];
+
+		if (OptrToHandle(o))
+		    @send menu::MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(
+			o, VUM_NOW);
+	    }
+	}
+    }
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_EXPRESS_MENU_CHANGE);
+}
+
+/*
+ * EMOMMetaDetach: no more objects made or taken note of
+ * (EMOMA_DETACHING); one detach reference per object made, each
+ * returned by its MSG_EMOM_ACK as it is freed; one for the MSG_META_ACK
+ * queued to itself behind the express menus' notifications
+ */
+@method EMObjectManagerClass, MSG_META_DETACH
+{
+    word n;
+
+    (void) pself;
+    ObjInitDetach(message, oself, callerID, caller);
+    Inst(oself)->EMOMI_attrs |= EMOMA_DETACHING;
+    AddRemoveUIActiveList(oself, FALSE);
+    for (n = Inst(oself)->EMOMI_objectCount; n; n--)
+	ObjIncDetach(oself);
+    UnhookExpressMenus(oself);
+    ObjIncDetach(oself);
+    @send, forceQueue oself::MSG_META_ACK(0, NullOptr);
+    @callsuper();
+    ObjEnableDetach(oself);
+}
+
+/* EMOMMetaDetachComplete: the records freed; the class's geode let
+ * go */
+@method EMObjectManagerClass, MSG_META_DETACH_COMPLETE
+{
+    GeodeHandle owner = ClassOwner(oself);
+
+    if (pself->EMOMI_expressMenus) {
+	LMemFreeHandles(OptrToHandle(oself), pself->EMOMI_expressMenus);
+	Inst(oself)->EMOMI_expressMenus = 0;
+    }
+    @callsuper();
+    (void) GeodeRemoveReference(owner);
+}
+
+/* EMOMAck: an object made is gone; while detaching, its reference
+ * returned */
+@method EMObjectManagerClass, MSG_EMOM_ACK
+{
+    pself->EMOMI_objectCount--;
+    if (pself->EMOMI_attrs & EMOMA_DETACHING)
+	@call oself::MSG_META_ACK(0, NullOptr);
+}
+
+/* EMOMReloc: the classes of the array as entries (only a state file has
+ * them so) */
+@method EMObjectManagerClass, _reloc
+{
+    word n, i;
+    MemHandle mh = OptrToHandle(oself);
+
+    (void) vmRelocType;
+
+    if (pself->EMOMI_classes) {
+	n = ChunkArrayGetCount(Classes(oself));
+	for (i = 0; i < n; i++) {
+	    CreateExpressMenuControlItemParams *e = ClassAt(oself, i);
+	    Boolean err = message == MSG_META_RELOCATE ?
+		ObjDoRelocation(RELOC_RELOC_ENTRY_POINT, mh, &e->CEMCIP_class,
+				&e->CEMCIP_class) :
+		ObjDoUnRelocation(RELOC_RELOC_ENTRY_POINT, mh,
+				  &e->CEMCIP_class, &e->CEMCIP_class);
+	    if (err)
+		return TRUE;
+	}
+    }
+    return @callsuper();
+}
+
+/* EMOMGetArrayIndexBasedOnData: the class's element with the response
+ * data */
+static word IndexOfData(optr oself, word data)
+{
+    word n = ChunkArrayGetCount(Classes(oself)), i;
+
+    for (i = 0; i < n; i++)
+	if (ClassAt(oself, i)->CEMCIP_responseData == data)
+	    return i;
+    FatalError(EMOM_COULD_NOT_FIND_MATCHING_CLASS);
+    return 0;
+}
+
+/* EMOMSetAckDest: an EMTrigger (or subclass) told to ack to the
+ * manager */
+static void SetAckDest(optr oself, word index, optr item)
+{
+    const ClassStruct *c = ClassAt(oself, index)->CEMCIP_class;
+
+    if (c && ObjIsClassADescendant((ClassStruct *) c,
+				   (ClassStruct *) &EMTriggerClass))
+	@send item::MSG_EMT_SET_EMOM_ACK_DEST(oself);
+}
+
+/*
+ * EMOMExpressMenuObjectCreated: the object in its menu's record (a new
+ * record for a menu not known yet), at the place of its class; an
+ * object a menu made twice destroyed (EMOMEMOC_callback); the subclass
+ * sets the object up (MSG_EMOM_INITIALIZE_ITEM)
+ */
+@method EMObjectManagerClass, MSG_EMOM_EXPRESS_MENU_OBJECT_CREATED
+{
+    word index, n, i, size;
+    optr menu = responseParams.CEMCIRP_expressMenuControl;
+    optr item = responseParams.CEMCIRP_newItem;
+    EMOMExpressMenu *m;
+
+    if (!pself->EMOMI_expressMenus)	/* (never attached, or detached) */
+	return;
+    pself->EMOMI_objectCount++;
+    index = IndexOfData(oself, responseParams.CEMCIRP_data);
+    SetAckDest(oself, index, item);
+    n = ChunkArrayGetCount(Menus(oself));
+    for (i = 0; i < n; i++) {
+	m = ChunkArrayElementToPtr(Menus(oself), i, &size);
+	if (m->EMOMEM_expressMenu != menu)
+	    continue;
+	if (OptrToHandle(Created(m)[index])) {
+	    /* (already there: this one goes again; it acks) */
+	    @send menu::MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(item,
+								      VUM_NOW);
+	    return;
+	}
+	Created(m)[index] = item;
+	break;
+    }
+    if (i == n) {
+	m = ChunkArrayAppend(Menus(oself), 0);
+	if (!m)
+	    return;
+	m->EMOMEM_expressMenu = menu;
+	Created(m)[index] = item;
+    }
+    @call oself::MSG_EMOM_INITIALIZE_ITEM(item, responseParams.CEMCIRP_data);
+}
+
+/* (no default: a subclass sets the object up) */
+@method EMObjectManagerClass, MSG_EMOM_INITIALIZE_ITEM
+{
+    (void) pself;
+    (void) newItem;
+    (void) responseData;
+}
+
+@method EMObjectManagerClass, MSG_EMOM_SET_ATTRS
+{
+    pself->EMOMI_attrs = (pself->EMOMI_attrs | set) & ~clear;
+}
+
+@method EMObjectManagerClass, MSG_EMOM_GET_ATTRS
+{
+    return pself->EMOMI_attrs;
+}

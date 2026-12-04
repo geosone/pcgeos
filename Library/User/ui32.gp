@@ -299,6 +299,9 @@ export UserCheckIfContextUpdateDesired
 export IACPLocateServer
 export IACPBindToken
 export IACPUnbindToken
+# the express menu object manager (UI/uiEMOM.goc, UI/uiEMTrigger.goc)
+export EMObjectManagerClass
+export EMTriggerClass
 export UserStopStandardSound
 export VisConvertCoordsToRatio
 export VisSetNotRealized

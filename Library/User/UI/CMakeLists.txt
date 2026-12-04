@@ -7,4 +7,6 @@ geos_sources(ui_goc
   uiDispCtrl.goc
   uiView.goc
   uiTool.goc
-  uiExpress.goc)
+  uiExpress.goc
+  uiEMOM.goc
+  uiEMTrigger.goc)
