@@ -1,5 +1,6 @@
 /*
- * taStorage.goc -- after taStorage.asm: MSG_VIS_TEXT_CREATE_STORAGE.
+ * taStorage.goc -- after taStorage.asm: MSG_VIS_TEXT_CREATE_STORAGE,
+ * MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY, MSG_VIS_TEXT_FREE_STORAGE.
  */
 @include "textInt.goh"
 #include <chunkarr.h>
@@ -261,4 +262,198 @@ static word TA_CreateNameArray(optr o, Boolean vm)
     ObjMarkDirty(oself);
     if (VT(oself)->VI_typeFlags & VTF_IS_GEN)
 	@call oself::MSG_VIS_TEXT_UPDATE_GENERIC();
+}
+
+/* ---------------------------------------------------------------------
+ * Changing and freeing the storage
+ * ------------------------------------------------------------------- */
+
+/*
+ * ElementArrayFree: the element array of runs freed if it is a chunk of
+ * the object's block (elements in VM are shared, and stay); TRUE if
+ * freed
+ */
+static Boolean ElementArrayFree(const TextRuns *r)
+{
+    TextRunArrayHeader *h;
+
+    if (r->TR_block)
+	return FALSE;
+    h = LMemDeref(r->TR_chunk);
+    if (h->TRAH_elementVMBlock)
+	return FALSE;
+    LMemFreeHandles(OptrToHandle(r->TR_chunk), h->TRAH_elementArray);
+    return TRUE;
+}
+
+/*
+ * ChangeElementArray: runs of a kind given the element array `handle'
+ * (a VM block of the object's file if vm, else a chunk of its block);
+ * the old array freed if it was a chunk.  The first run of character,
+ * paragraph attributes and types gets `token', with a reference.
+ * Port32: TRAH_elementArray is 0 for elements in VM (the asm stored the
+ * VM file's handle there, which does not fit; the elements are found
+ * with the object's file).
+ */
+static void ChangeElementArray(optr o, TextRunKind kind, Boolean vm,
+			       word handle, word token)
+{
+    TextRuns r;
+
+    TA_RunsOf(o, kind, &r);
+    (void) ElementArrayFree(&r);
+    if (r.TR_block) {
+	TextLargeRunArrayHeader *lh;
+
+	EC_ERROR_IF(!vm, -1);	/* ELEMENTS_MUST_BE_VM_IF_RUNS_ARE */
+	/* SetElementBlock */
+	HugeArrayLockDir(r.TR_file, r.TR_block, (void **) &lh);
+	lh->TLRAH_elementVMBlock = handle;
+	HugeArrayDirty(lh);
+	HugeArrayUnlockDir(lh);
+    } else {
+	TextRunArrayHeader *h = LMemDeref(r.TR_chunk);
+
+	h->TRAH_elementArray = vm ? 0 : handle;
+	h->TRAH_elementVMBlock = vm ? handle : 0;
+	ObjMarkDirty(r.TR_chunk);
+    }
+    if (kind != TRK_GRAPHIC) {
+	TA_RunsSetToken(&r, 0, token);
+	TA_RunsElementAddRef(&r, token);
+    }
+}
+
+/*
+ * VisTextChangeElementArray: the object uses another element array of
+ * its attributes, types, graphics (runs), or another name or style
+ * array (vardata; the old one freed: a chunk if the character
+ * attributes' elements are chunks, else a VM block)
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY
+{
+    VisTextStorageFlags f = params.VTCEAP_storageFlags;
+    Boolean vm = params.VTCEAP_blockOrChunk != 0;
+    word v, *w;
+
+    (void) pself;
+    if (f == VTSF_MULTIPLE_CHAR_ATTRS || f == VTSF_MULTIPLE_PARA_ATTRS ||
+	f == VTSF_TYPES || f == VTSF_GRAPHICS) {
+	ChangeElementArray(oself,
+			   f == VTSF_MULTIPLE_CHAR_ATTRS ? TRK_CHAR_ATTR :
+			   f == VTSF_MULTIPLE_PARA_ATTRS ? TRK_PARA_ATTR :
+			   f == VTSF_TYPES ? TRK_TYPE : TRK_GRAPHIC,
+			   vm, arrayHandle, token);
+	return;
+    }
+    EC_ERROR_IF(f != VTSF_NAMES && f != VTSF_STYLES,
+		-1);	/* VIS_TEXT_ILLEGAL_PARAMETER */
+    v = (f == VTSF_NAMES ? ATTR_VIS_TEXT_NAME_ARRAY
+			 : ATTR_VIS_TEXT_STYLE_ARRAY) | VDF_SAVE_TO_STATE;
+    w = ObjVarFindData(oself, v);
+    if (w) {
+	VisTextInstance *t = VT(oself);
+	Boolean old = (t->VTI_storageFlags & VTSF_LARGE) != 0;
+
+	if (!old && (t->VTI_storageFlags & VTSF_MULTIPLE_CHAR_ATTRS)) {
+	    TextRunArrayHeader *h = LMemDerefHandles(OptrToHandle(oself),
+						     t->VTI_charAttrRuns);
+
+	    old = h->TRAH_elementVMBlock != 0;
+	}
+	if (old)
+	    VMFree(T_GetVMFile(oself), *w);
+	else
+	    LMemFreeHandles(OptrToHandle(oself), *w);
+	w = ObjVarFindData(oself, v);
+    } else
+	w = ObjVarAddData(oself, v, sizeof(word));
+    *w = arrayHandle;
+}
+
+/* FreeLMemOrVMem: a chunk of a small object, a VM chain of a large one */
+static void FreeLMemOrVMem(optr o, word h)
+{
+    if (VT(o)->VTI_storageFlags & VTSF_LARGE)
+	VMFreeVMChain(T_GetVMFile(o), VMCHAIN_MAKE_FROM_VM_BLOCK(h));
+    else
+	LMemFreeHandles(OptrToHandle(o), h);
+}
+
+/*
+ * FreeRun: runs of a kind gone if the object has them (`flag'; `def'
+ * set instead: the object's single attribute); their elements too if
+ * `elements' and they are a chunk (TRUE then)
+ * Port32: the single attribute is the initial one (the asm left the
+ * freed run chunk's handle there, which then was read as one).
+ */
+static Boolean FreeRun(optr o, TextRunKind kind, VisTextStorageFlags flag,
+		       VisTextStorageFlags def, Boolean elements)
+{
+    VisTextInstance *t = VT(o);
+    TextRuns r;
+    Boolean freed = FALSE;
+    word runs;
+
+    if (!(t->VTI_storageFlags & flag))
+	return FALSE;
+    t->VTI_storageFlags = (t->VTI_storageFlags | def) & ~flag;
+    TA_RunsOf(o, kind, &r);
+    if (elements)
+	freed = ElementArrayFree(&r);
+    /* RunArrayFree */
+    t = VT(o);
+    if (kind == TRK_TYPE || kind == TRK_GRAPHIC) {
+	word v = kind == TRK_TYPE ? ATTR_VIS_TEXT_TYPE_RUNS
+				  : ATTR_VIS_TEXT_GRAPHIC_RUNS;
+	word *w = ObjVarFindData(o, v);
+
+	EC_ERROR_IF(!w, -1);
+	runs = *w;
+	(void) ObjVarDeleteData(o, v);
+    } else if (kind == TRK_CHAR_ATTR) {
+	runs = t->VTI_charAttrRuns;
+	t->VTI_charAttrRuns = VIS_TEXT_INITIAL_CHAR_ATTR;
+    } else {
+	runs = t->VTI_paraAttrRuns;
+	t->VTI_paraAttrRuns = VIS_TEXT_INITIAL_PARA_ATTR;
+    }
+    FreeLMemOrVMem(o, runs);
+    return freed;
+}
+
+/* FreeVarStruct: the name or style array of vardata `v' freed, with its
+ * vardata (Port32: the asm kept the vardata of the freed array) */
+static void FreeVarStruct(optr o, word v)
+{
+    word *w = ObjVarFindData(o, v);
+
+    if (!w)
+	return;
+    FreeLMemOrVMem(o, *w);
+    (void) ObjVarDeleteData(o, v);
+}
+
+/*
+ * VisTextFreeStorage: the text deleted (no undo, no output), the runs
+ * of all kinds freed; with removeElementArrays their elements too if
+ * they are chunks (with the character attributes' the styles and
+ * names).  Not yet: a large object's regions.
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_FREE_STORAGE
+{
+    pself->VTI_features &= ~VTF_ALLOW_UNDO;
+    pself->VTI_output = NullOptr;
+    @call oself::MSG_VIS_TEXT_DELETE_ALL();
+    if (FreeRun(oself, TRK_CHAR_ATTR, VTSF_MULTIPLE_CHAR_ATTRS,
+		VTSF_DEFAULT_CHAR_ATTR, removeElementArrays)) {
+	FreeVarStruct(oself, ATTR_VIS_TEXT_STYLE_ARRAY);
+	FreeVarStruct(oself, ATTR_VIS_TEXT_NAME_ARRAY);
+    }
+    (void) FreeRun(oself, TRK_PARA_ATTR, VTSF_MULTIPLE_PARA_ATTRS,
+		   VTSF_DEFAULT_PARA_ATTR, removeElementArrays);
+    (void) FreeRun(oself, TRK_TYPE, VTSF_TYPES, 0, removeElementArrays);
+    (void) FreeRun(oself, TRK_GRAPHIC, VTSF_GRAPHICS, 0,
+		   removeElementArrays);
+    ObjMarkDirty(oself);
 }

@@ -1,13 +1,341 @@
 /*
  * tsLoadSave.goc -- after tsLoadSave.asm: MSG_VIS_TEXT_SET_VM_FILE
- * (VisTextSetVMFile).
+ * (VisTextSetVMFile), saving a small text object to a DB item
+ * (MSG_VIS_TEXT_SAVE_TO_DB_ITEM) and loading it again
+ * (MSG_VIS_TEXT_LOAD_FROM_DB_ITEM, MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT).
  *
- * Port32, not yet: loading from and saving to DB items.
+ * A DB item holds the VisTextSaveDBFlags, then each part that was saved
+ * as a size word and the chunk's bytes: the text, the character and
+ * paragraph attribute runs, the type runs, the graphic runs, the style
+ * array, the name array, each as its VisTextSaveType says (one chunk;
+ * the runs only, their elements shared through the file; the runs and
+ * their element array).
+ *
+ * Port32 (Port32/ABI.md section 13bc):
+ *   - the chunks are saved in the Port32 layout (as the transfer
+ *     format's): DOS16 DB items of text need the converter of section
+ *     14 (not yet);
+ *   - not yet: the "with styles" variants
+ *     (MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES,
+ *     MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES).
  */
 @include "textInt.goh"
+#include <dbase.h>
+#include <chunkarr.h>
+#include <char.h>
 
 /* VisTextSetVMFile: the file of the object's huge arrays */
 @extern method VisTextClass, MSG_VIS_TEXT_SET_VM_FILE
 {
     pself->VTI_vmFile = file;
+}
+
+/* the parts of a DB item, in their order */
+typedef enum {
+    LSP_TEXT, LSP_CHAR_ATTR, LSP_PARA_ATTR, LSP_TYPE, LSP_GRAPHIC,
+    LSP_STYLE, LSP_NAME
+} LoadSavePart;
+
+/* GetTestSaveType: the VisTextSaveType of a part in the flags */
+static word SaveType(VisTextSaveDBFlags flags, LoadSavePart part)
+{
+    switch (part) {
+    case LSP_TEXT:
+	return (flags & VTSDBF_TEXT) ? VTST_SINGLE_CHUNK : VTST_NONE;
+    case LSP_CHAR_ATTR:
+	return (flags & VTSDBF_CHAR_ATTR) >> VTSDBF_CHAR_ATTR_OFFSET;
+    case LSP_PARA_ATTR:
+	return (flags & VTSDBF_PARA_ATTR) >> VTSDBF_PARA_ATTR_OFFSET;
+    case LSP_TYPE:
+	return (flags & VTSDBF_TYPE) >> VTSDBF_TYPE_OFFSET;
+    case LSP_GRAPHIC:
+	return (flags & VTSDBF_GRAPHIC) >> VTSDBF_GRAPHIC_OFFSET;
+    case LSP_STYLE:
+	return (flags & VTSDBF_STYLE) ? VTST_SINGLE_CHUNK : VTST_NONE;
+    default:
+	return (flags & VTSDBF_NAME) ? VTST_SINGLE_CHUNK : VTST_NONE;
+    }
+}
+
+/* GetChunkForLoadSave: the chunk of a part (instance data or vardata) */
+static ChunkHandle PartChunk(optr o, LoadSavePart part)
+{
+    VisTextInstance *t = VT(o);
+    word v, *w;
+
+    switch (part) {
+    case LSP_TEXT:
+	return t->VTI_text;
+    case LSP_CHAR_ATTR:
+	return t->VTI_charAttrRuns;
+    case LSP_PARA_ATTR:
+	return t->VTI_paraAttrRuns;
+    case LSP_TYPE:
+	v = ATTR_VIS_TEXT_TYPE_RUNS;
+	break;
+    case LSP_GRAPHIC:
+	v = ATTR_VIS_TEXT_GRAPHIC_RUNS;
+	break;
+    case LSP_STYLE:
+	v = ATTR_VIS_TEXT_STYLE_ARRAY;
+	break;
+    default:
+	v = ATTR_VIS_TEXT_NAME_ARRAY;
+	break;
+    }
+    w = ObjVarFindData(o, v);
+    EC_ERROR_IF(!w, -1);
+    return w ? *w : 0;
+}
+
+/* ------------------------------------------------------------------- */
+/*		Saving						       */
+/* ------------------------------------------------------------------- */
+
+/*
+ * SaveChunkToDB: the chunk appended to the item at *offset (its size,
+ * then its bytes); *offset past it
+ */
+static void SaveChunkToDB(optr o, ChunkHandle c, VMFileHandle file,
+			  DBGroupAndItem item, word *offset)
+{
+    word size = LMemGetChunkSizeHandles(OptrToHandle(o), c);
+    byte *d;
+
+    DBReAllocUngrouped(file, item, (word) (*offset + 2 + size));
+    d = DBLockUngrouped(file, item);
+    d[*offset] = (byte) size;
+    d[*offset + 1] = (byte) (size >> 8);
+    memcpy(d + *offset + 2, LMemDerefHandles(OptrToHandle(o), c), size);
+    DBDirty(d);
+    DBUnlock(d);
+    *offset = (word) (*offset + 2 + size);
+}
+
+/* SaveDataToDB: a part as its save type says */
+static void SaveDataToDB(optr o, LoadSavePart part, word type,
+			 VMFileHandle file, DBGroupAndItem item, word *offset)
+{
+    ChunkHandle c = PartChunk(o, part);
+
+    SaveChunkToDB(o, c, file, item, offset);
+    if (type == VTST_RUNS_AND_ELEMENTS) {
+	TextRunArrayHeader *h = LMemDerefHandles(OptrToHandle(o), c);
+
+	SaveChunkToDB(o, h->TRAH_elementArray, file, item, offset);
+    }
+}
+
+/* NukeUnneededSaveFlags: no part the object does not have */
+static VisTextSaveDBFlags NukeUnneededSaveFlags(optr o,
+						VisTextSaveDBFlags flags)
+{
+    VisTextStorageFlags s = VT(o)->VTI_storageFlags;
+
+    if (!(s & VTSF_MULTIPLE_CHAR_ATTRS))
+	flags &= ~VTSDBF_CHAR_ATTR;
+    if (!(s & VTSF_MULTIPLE_PARA_ATTRS))
+	flags &= ~VTSDBF_PARA_ATTR;
+    if (!(s & VTSF_TYPES))
+	flags &= ~VTSDBF_TYPE;
+    if (!(s & VTSF_GRAPHICS))
+	flags &= ~VTSDBF_GRAPHIC;
+    if (!(s & VTSF_STYLES))
+	flags &= ~VTSDBF_STYLE;
+    return flags;
+}
+
+/*
+ * VisTextSaveToDBItem: the object (small) saved to a DB item of its
+ * file (item 0: a new ungrouped one); the item, the object clean
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_SAVE_TO_DB_ITEM
+{
+    VMFileHandle file = T_GetVMFile(oself);
+    VisTextSaveDBFlags f = NukeUnneededSaveFlags(oself, flags);
+    word offset = 2, type;
+    LoadSavePart part;
+    byte *d;
+
+    EC_ERROR_IF(pself->VTI_storageFlags & VTSF_LARGE,
+		-1);	/* VIS_TEXT_REQUIRES_SMALL_TEXT_OBJECT */
+    pself->VTI_state &= ~VTS_USER_MODIFIED;
+    if (item)
+	DBReAllocUngrouped(file, item, 2);
+    else
+	item = DBAllocUngrouped(file, 2);
+    d = DBLockUngrouped(file, item);
+    d[0] = (byte) f;
+    d[1] = (byte) (f >> 8);
+    DBDirty(d);
+    DBUnlock(d);
+    for (part = LSP_TEXT; part <= LSP_NAME; part++) {
+	type = SaveType(f, part);
+	if (type != VTST_NONE)
+	    SaveDataToDB(oself, part, type, file, item, &offset);
+    }
+    return item;
+}
+
+/* ------------------------------------------------------------------- */
+/*		Loading						       */
+/* ------------------------------------------------------------------- */
+
+/*
+ * DeleteRunsCommon: of runs saved "runs only" all but the first (from
+ * `first') and the last deleted, their elements' references kept (the
+ * runs loaded will use them)
+ */
+static void DeleteRunsCommon(optr o, TextRunKind kind, word first)
+{
+    TextRuns r;
+    word n;
+
+    TA_RunsOf(o, kind, &r);
+    n = TA_RunsCount(&r);
+    while (n > first + 1) {
+	TA_RunsDelete(&r, first);
+	n--;
+    }
+}
+
+/*
+ * DeleteGraphicsForLoad: the graphic characters of the text made
+ * periods, so that deleting the text does not remove the references of
+ * graphics whose runs are gone
+ */
+static void DeleteGraphicsForLoad(optr o)
+{
+    ChunkHandle c = VT(o)->VTI_text;
+    TCHAR *p;
+    word n, i;
+
+    if (!c)
+	return;
+    p = LMemDerefHandles(OptrToHandle(o), c);
+    n = LMemGetChunkSizeHandles(OptrToHandle(o), c) / sizeof(TCHAR);
+    for (i = 0; i < n; i++)
+	if (p[i] == C_GRAPHIC)
+	    p[i] = C_PERIOD;
+}
+
+/* DeleteRunsForLoadFromDBItem: the runs the item replaces */
+static void DeleteRunsForLoadFromDBItem(optr o, VisTextSaveDBFlags flags)
+{
+    if (SaveType(flags, LSP_CHAR_ATTR) == VTST_RUNS_ONLY)
+	DeleteRunsCommon(o, TRK_CHAR_ATTR, 1);
+    if (SaveType(flags, LSP_PARA_ATTR) == VTST_RUNS_ONLY)
+	DeleteRunsCommon(o, TRK_PARA_ATTR, 1);
+    if (SaveType(flags, LSP_TYPE) == VTST_RUNS_ONLY)
+	DeleteRunsCommon(o, TRK_TYPE, 1);
+    if (SaveType(flags, LSP_GRAPHIC) == VTST_RUNS_ONLY) {
+	DeleteRunsCommon(o, TRK_GRAPHIC, 0);
+	DeleteGraphicsForLoad(o);
+    }
+}
+
+/* LoadChunkFromDB: the chunk becomes the saved bytes at *d; *d past
+ * them */
+static void LoadChunkFromDB(optr o, ChunkHandle c, const byte **d)
+{
+    word size = (word) ((*d)[0] | ((*d)[1] << 8));
+
+    LMemReAllocHandles(OptrToHandle(o), c, size);
+    memcpy(LMemDerefHandles(OptrToHandle(o), c), *d + 2, size);
+    *d += 2 + size;
+}
+
+/*
+ * LoadDataFromDB: a part as its save type says; runs keep their
+ * element array (its handles in the header loaded over)
+ */
+static void LoadDataFromDB(optr o, LoadSavePart part, word type,
+			   const byte **d)
+{
+    ChunkHandle c = PartChunk(o, part);
+    VMBlockHandle vm = 0;
+    ChunkHandle els = 0;
+    TextRunArrayHeader *h;
+
+    if (type != VTST_SINGLE_CHUNK) {
+	h = LMemDerefHandles(OptrToHandle(o), c);
+	vm = h->TRAH_elementVMBlock;
+	els = h->TRAH_elementArray;
+    }
+    LoadChunkFromDB(o, c, d);
+    if (type == VTST_SINGLE_CHUNK)
+	return;
+    h = LMemDerefHandles(OptrToHandle(o), c);
+    h->TRAH_elementVMBlock = vm;
+    h->TRAH_elementArray = els;
+    if (type == VTST_RUNS_ONLY)
+	return;
+    LoadChunkFromDB(o, els, d);
+}
+
+/* LoadDataFromDBItem: the parts of saved data at d (its flags first) */
+static void LoadDataFromDBItem(optr o, const byte *d)
+{
+    VisTextSaveDBFlags flags = (VisTextSaveDBFlags) (d[0] | (d[1] << 8));
+    LoadSavePart part;
+    word type;
+
+    d += 2;
+    for (part = LSP_TEXT; part <= LSP_NAME; part++) {
+	type = SaveType(flags, part);
+	if (type != VTST_NONE)
+	    LoadDataFromDB(o, part, type, &d);
+    }
+    ObjMarkDirty(o);
+}
+
+/* the object redrawn and its controllers told, after a load */
+static void LoadDone(optr o)
+{
+    @call o::MSG_VIS_TEXT_RECALC_AND_DRAW();
+    TA_SendNotification(o, VIS_TEXT_STANDARD_NOTIFICATION_FLAGS);
+}
+
+/*
+ * VisTextLoadFromDBItem: the object (small) loaded from a DB item of
+ * `file' (0: the object's file); item 0 empties it
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_LOAD_FROM_DB_ITEM
+{
+    const byte *d;
+
+    EC_ERROR_IF(pself->VTI_storageFlags & VTSF_LARGE,
+		-1);	/* VIS_TEXT_REQUIRES_SMALL_TEXT_OBJECT */
+    if (!file)
+	file = T_GetVMFile(oself);
+    if (item) {
+	d = DBLockUngrouped(file, item);
+	DeleteRunsForLoadFromDBItem(oself,
+				    (VisTextSaveDBFlags) (d[0] | (d[1] << 8)));
+	DBUnlock((void *) d);
+    }
+    @call oself::MSG_VIS_TEXT_DELETE_ALL();
+    if (item) {
+	d = DBLockUngrouped(file, item);
+	LoadDataFromDBItem(oself, d);
+	DBUnlock((void *) d);
+    }
+    LoadDone(oself);
+}
+
+/*
+ * VisTextLoadFromDBItemFormat: the object (small) loaded from data in
+ * the format of a DB item (the help controller's, uncompressed)
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT
+{
+    const byte *d = data;
+
+    EC_ERROR_IF(pself->VTI_storageFlags & VTSF_LARGE,
+		-1);	/* VIS_TEXT_REQUIRES_SMALL_TEXT_OBJECT */
+    DeleteRunsForLoadFromDBItem(oself,
+				(VisTextSaveDBFlags) (d[0] | (d[1] << 8)));
+    @call oself::MSG_VIS_TEXT_DELETE_ALL();
+    LoadDataFromDBItem(oself, d);
+    LoadDone(oself);
 }
