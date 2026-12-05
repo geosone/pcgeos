@@ -62,7 +62,7 @@ typedef struct {
     ThreadHandle   FSV_thread;      /* the thread owning this stack */
     FloatStackType FSV_stackType;   /* GROW, WRAP, ERROR */
     word           FSV_status;      /* flags of the last comparison */
-    int64_t        FSV_randomX;     /* random number state, |x| < 2^32 */
+    FloatNum       FSV_randomX;     /* random number state (FloatRandom) */
     FpValue        FSV_stack[1];    /* FSV_size numbers, top last */
 } FloatStackVars;
 

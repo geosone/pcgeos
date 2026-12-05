@@ -76,3 +76,41 @@ the BIOS mode list (640x480 passed in QEMU by chance, nothing else did).
 `VidFindVesaMode` now finds the BIOS mode by its mode info (resolution,
 16 bpp 5:6:5, windowed access), as VBE 2.0 asks; GEOS32 shows its desktop
 at 1024x768 in QEMU, and the reference run also works in DOSBox-X.
+
+## mathref: the whole library, bit for bit
+
+`mathref` runs the cases of `../mathref_cases.h` (about 50 operations on
+special and random numbers, `FloatAdd` at every exponent distance, the
+integer and IEEE conversions, the random generator, `FloatFloatToAscii`
+and `FloatAsciiToFloat`) and writes one line per case: the case, its
+number and the numbers left on the stack, top first, as
+`exponent:mantissa` in hex. `mathref.txt` is that output of the 16-bit
+library with **software float**: `GEOSRUN_INI` sets `[math] coprocessor`
+to a library that does not exist, so the math library keeps its own
+routines (the `intx87` results differ in the last bits). The C port
+(`../test_mathref.c`, ctest `math.mathref`) has the file built in and
+must give exactly these lines on every host.
+
+```sh
+mkdir -p Local/geosref/mathref
+cp Port32/Tests/Math/GeosRef/mathref.goc Port32/Tests/Math/GeosRef/mathref.gp \
+   Port32/Tests/Math/mathref_cases.h Local/geosref/mathref/
+(cd Local/geosref/mathref && mkmf && pmake full)
+GEOSRUN_ENGINE=dosbox GEOSRUN_INI="math:coprocessor=none.geo" \
+    Port32/tools/geosrun.sh Local/gbuild/localpc/ensemble MATHREF.TXT \
+    Local/geosref/mathref/mathref.geo > Port32/Tests/Math/GeosRef/mathref.txt
+```
+
+The run takes about ten seconds in DOSBox-X. Under QEMU this application
+does not get through yet (once GEOS stopped with "cannot load strings file
+(geos.str)"), so use DOSBox-X here. `test_mathref -p` prints the port's
+lines for a `diff`. Cases the original cannot run are left out: formatting
+the largest and smallest numbers (10^4932 overflows, the original loops
+forever).
+
+The comparison found three differences, all fixed:
+the port's `tableDoArcSin` had a mistyped coefficient (`054ch` for `54ach`), the
+random generator multiplies by `00e6002dh` (the asm loaded `RANDOM_A`
+with `high`/`low`, which take the bytes of its low word), and
+a case of the test, `{FFAF_NO_TRAIL_ZEROS, 18 digits}`, was invalid (EC
+allows 15).

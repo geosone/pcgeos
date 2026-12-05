@@ -1,9 +1,8 @@
 /*
  * floatStack.c -- after floatStack.asm: the floating point stack of a
- * thread (FloatInit, FloatExit, FloatSetStackSize), the conversion between
- * GEOS-80 numbers and the stack's doubles, and the bit level helpers that
- * replace the host's math library.  The routines on the stack are in the
- * float*.c files of their asm files.
+ * thread (FloatInit, FloatExit, FloatSetStackSize) and the access to the
+ * mantissa words.  The routines on the stack are in the float*.c files of
+ * their asm files.
  *
  * The geode keeps the asm's design: FloatInit allocates a block for the
  * calling thread (FloatStackVars and the numbers), keeps its handle in
@@ -26,168 +25,39 @@
 #include "../mathGlobals.h"
 #endif
 
-/* --- bit level helpers --- */
+/* --- the mantissa words --- */
 
-uint64_t FpBits(FpValue x)
+uint64_t FpMant(const FloatNum *n)
 {
-    uint64_t u;
-    memcpy(&u, &x, sizeof u);
-    return u;
+    return ((uint64_t)n->F_mantissa_wd3 << 48) |
+           ((uint64_t)n->F_mantissa_wd2 << 32) |
+           ((uint64_t)n->F_mantissa_wd1 << 16) | n->F_mantissa_wd0;
 }
 
-FpValue FpFromBits(uint64_t u)
+void FpSetMant(FloatNum *n, uint64_t m)
 {
-    FpValue x;
-    memcpy(&x, &u, sizeof x);
-    return x;
-}
-
-#define FP_SIGN_BIT  0x8000000000000000ull
-#define FP_EXP_MASK  0x7ff0000000000000ull
-#define FP_MANT_MASK 0x000fffffffffffffull
-
-int FloatIsNoNAN1Value(FpValue x)
-{
-    return (FpBits(x) & FP_EXP_MASK) != FP_EXP_MASK;
-}
-
-int fp_signbit(FpValue x)
-{
-    return (FpBits(x) >> 63) != 0;
-}
-
-FpValue FpAbs(FpValue x)
-{
-    return FpFromBits(FpBits(x) & ~FP_SIGN_BIT);
-}
-
-FpValue FpTrunc(FpValue x)
-{
-    uint64_t u = FpBits(x);
-    int e = (int)((u >> 52) & 0x7ff) - 1023;
-    if (e >= 52)                        /* integral, infinity or NaN */
-        return x;
-    if (e < 0)                          /* |x| < 1 */
-        return FpFromBits(u & FP_SIGN_BIT);
-    return FpFromBits(u & ~(FP_MANT_MASK >> e));
-}
-
-FpValue FpScale(FpValue x, int n)
-{
-    FloatNum f;
-    int e;
-    ToFloatNum(x, &f);
-    e = f.F_exponent & 0x7fff;
-    if (e == 0 || e == 0x7fff)          /* zero, infinity, NaN */
-        return x;
-    e += n;
-    if (e >= 0x7fff)
-        return fp_signbit(x) ? -FpFromBits(FP_EXP_MASK) : FpFromBits(FP_EXP_MASK);
-    if (e <= 0)
-        return FpFromBits(FpBits(x) & FP_SIGN_BIT);
-    f.F_exponent = (word)((f.F_exponent & 0x8000) | e);
-    return FromFloatNum(&f);
-}
-
-/* m >> sh, rounded to nearest even; sh >= 1 */
-uint64_t FpRoundShift(uint64_t m, int sh)
-{
-    uint64_t q, rest, half;
-    if (sh >= 65)
-        return 0;
-    if (sh == 64) {
-        /* only the rounding: > half rounds up to 1 */
-        return m > 0x8000000000000000ull ? 1 : 0;
-    }
-    q = m >> sh;
-    rest = m & ((1ull << sh) - 1);
-    half = 1ull << (sh - 1);
-    if (rest > half || (rest == half && (q & 1)))
-        q++;
-    return q;
-}
-
-/* --- conversion between GEOS-80 and double, bit by bit --- */
-
-typedef char FloatNumIs10Bytes[sizeof(FloatNum) == 10 ? 1 : -1];
-
-FpValue FromFloatNum(const FloatNum *n)
-{
-    int e = n->F_exponent & 0x7fff;
-    uint64_t sign = (n->F_exponent & 0x8000) ? FP_SIGN_BIT : 0;
-    uint64_t m = ((uint64_t)n->F_mantissa_wd3 << 48) |
-                 ((uint64_t)n->F_mantissa_wd2 << 32) |
-                 ((uint64_t)n->F_mantissa_wd1 << 16) | n->F_mantissa_wd0;
-    int de;
-    if (e == 0x7fff) {                  /* infinity or NaN */
-        int nan = (m & 0x7fffffffffffffffull) != 0;
-        return FpFromBits(sign | FP_EXP_MASK |
-                          (nan ? 0x0008000000000000ull : 0));
-    }
-    if (e == 0 || m == 0)               /* the asm: exponent 0 is zero */
-        return FpFromBits(sign);
-    while (!(m & 0x8000000000000000ull)) {  /* not normalized */
-        m <<= 1;
-        e--;
-    }
-    de = e - 0x3fff + 1023;             /* biased double exponent */
-    if (de >= 0x7ff)
-        return FpFromBits(sign | FP_EXP_MASK);
-    if (de >= 1) {
-        uint64_t q = FpRoundShift(m, 11); /* 53 bits with the integer bit */
-        if (q >> 53) {                  /* rounded up to 2^53 */
-            q >>= 1;
-            de++;
-            if (de >= 0x7ff)
-                return FpFromBits(sign | FP_EXP_MASK);
-        }
-        return FpFromBits(sign | ((uint64_t)de << 52) | (q & FP_MANT_MASK));
-    }
-    /* subnormal: 2^-1074 units */
-    {
-        uint64_t q = FpRoundShift(m, 11 + 1 - de);
-        /* q may round up to 2^52: that is the smallest normal, and the
-         * bit pattern says so by itself */
-        return FpFromBits(sign | q);
-    }
-}
-
-void ToFloatNum(FpValue x, FloatNum *n)
-{
-    uint64_t u = FpBits(x);
-    word sign = (u & FP_SIGN_BIT) ? 0x8000 : 0;
-    int de = (int)((u >> 52) & 0x7ff);
-    uint64_t frac = u & FP_MANT_MASK;
-    uint64_t m;
-    int e;
-    if (de == 0x7ff) {
-        n->F_mantissa_wd3 = frac ? 0xc000 : 0x8000;  /* GEOS NaN / infinity */
-        n->F_mantissa_wd2 = n->F_mantissa_wd1 = n->F_mantissa_wd0 = 0;
-        n->F_exponent = (word)(sign | 0x7fff);
-        return;
-    }
-    if (de == 0 && frac == 0) {         /* zero */
-        n->F_mantissa_wd3 = n->F_mantissa_wd2 = 0;
-        n->F_mantissa_wd1 = n->F_mantissa_wd0 = 0;
-        n->F_exponent = sign;
-        return;
-    }
-    if (de == 0) {                      /* subnormal: normalize */
-        m = frac << 11;
-        e = 1 - 1023 + 0x3fff;
-        while (!(m & 0x8000000000000000ull)) {
-            m <<= 1;
-            e--;
-        }
-    } else {
-        m = (frac << 11) | 0x8000000000000000ull;
-        e = de - 1023 + 0x3fff;
-    }
     n->F_mantissa_wd3 = (word)(m >> 48);
     n->F_mantissa_wd2 = (word)(m >> 32);
     n->F_mantissa_wd1 = (word)(m >> 16);
     n->F_mantissa_wd0 = (word)m;
-    n->F_exponent = (word)(sign | e);
+}
+
+/* FloatIsNoNANCommon: 1 if the exponent is not 7fff (no error code) */
+int FpIsNoNANNum(const FloatNum *n)
+{
+    return (n->F_exponent & 0x7fff) != 0x7fff;
+}
+
+typedef char FloatNumIs10Bytes[sizeof(FloatNum) == 10 ? 1 : -1];
+
+/* what an empty stack gives: an error code */
+static FpValue FpNaN(void)
+{
+    FpValue n;
+    n.F_mantissa_wd3 = 0xc000;
+    n.F_mantissa_wd2 = n.F_mantissa_wd1 = n.F_mantissa_wd0 = 0;
+    n.F_exponent = 0x7fff;
+    return n;
 }
 
 #ifdef FP_STANDALONE
@@ -206,7 +76,7 @@ void ToFloatNum(FpValue x, FloatNum *n)
 static FP_THREAD_LOCAL FpValue fpStack[FP_STACK_MAX];
 static FP_THREAD_LOCAL int fpSP;
 static FP_THREAD_LOCAL word fpStatus;
-static FP_THREAD_LOCAL int64_t fpRandomX;
+static FP_THREAD_LOCAL FloatNum fpRandomX;
 
 void FpReset(void) { fpSP = 0; }
 int  FpDepth(void) { return fpSP; }
@@ -222,7 +92,7 @@ int FloatPushValue(FpValue x)
 FpValue FloatPopValue(void)
 {
     if (fpSP <= 0)
-        return FpFromBits(FP_EXP_MASK | 0x0008000000000000ull);
+        return FpNaN();
     return fpStack[--fpSP];
 }
 
@@ -233,7 +103,7 @@ FpValue *FpElement(int n)
 
 void FpSetStatus(word status) { fpStatus = status; }
 word FpGetStatus(void)        { return fpStatus; }
-int64_t *FpRandomX(void)      { return &fpRandomX; }
+FloatNum *FpRandomX(void)     { return &fpRandomX; }
 
 #else  /* the geode */
 
@@ -332,7 +202,7 @@ FpValue FloatPopValue(void)
     FloatStackVars *v = FpVars();
     if (!v || v->FSV_depth == 0) {
         EC_ERROR(FLOAT_STACK_UNDERFLOW);
-        return FpFromBits(FP_EXP_MASK | 0x0008000000000000ull);
+        return FpNaN();
     }
     return v->FSV_stack[--v->FSV_depth];
 }
@@ -358,28 +228,26 @@ word FpGetStatus(void)
     return v ? v->FSV_status : 0;
 }
 
-int64_t *FpRandomX(void)
+FloatNum *FpRandomX(void)
 {
     FloatStackVars *v = FpVars();
     return v ? &v->FSV_randomX : NULL;
 }
 
-/* InitRandomNumber: a seed from the date and time */
+/* InitRandomNumber: X in [2^32, 2^33) from the registers of
+ * TimerGetDateAndTime (ax = year, bx = month and day, cx = day of the
+ * week and hours, dx = minutes and seconds) */
 static void InitRandomNumber(FloatStackVars *v)
 {
     TimerDateAndTime t;
-    word dx, cx, bx;
     TimerGetDateAndTime(&t);
-    /* the asm put the registers of TimerGetDateAndTime (dx = minutes and
-     * seconds, cx = day of the week and hours, bx = month and day, ax =
-     * year) into the mantissa of a number in [2^32, 2^33).  FloatRandom
-     * only uses it mod 2^32; its fraction (bx, ax) is left out here, the
-     * state is an integer (floatHigh.c). */
-    dx = (word)(t.TDAT_minutes | (t.TDAT_seconds << 8) | 0x8000);
-    cx = (word)(t.TDAT_dayOfWeek | (t.TDAT_hours << 8));
-    bx = (word)(t.TDAT_month | (t.TDAT_day << 8));
-    v->FSV_randomX = (int64_t)(((dword)dx << 17 | (dword)cx << 1 | bx >> 15)
-                               & 0xffffffffu);
+    v->FSV_randomX.F_exponent = 0x3fff + 32;
+    v->FSV_randomX.F_mantissa_wd3 =
+        (word)(t.TDAT_minutes | (t.TDAT_seconds << 8) | 0x8000);
+    v->FSV_randomX.F_mantissa_wd2 =
+        (word)(t.TDAT_dayOfWeek | (t.TDAT_hours << 8));
+    v->FSV_randomX.F_mantissa_wd1 = (word)(t.TDAT_month | (t.TDAT_day << 8));
+    v->FSV_randomX.F_mantissa_wd0 = t.TDAT_year;
 }
 
 void _pascal FloatInit(word stackSize, FloatStackType stackType)
@@ -466,5 +334,5 @@ FpValue FloatTopValue(void)
 #ifndef FP_STANDALONE
     EC_ERROR_IF(!p, FLOAT_STACK_UNDERFLOW);
 #endif
-    return p ? *p : FpFromBits(FP_EXP_MASK | 0x0008000000000000ull);
+    return p ? *p : FpNaN();
 }

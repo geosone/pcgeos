@@ -4,14 +4,11 @@
  *
  * GEOS-80 numbers (FloatNum, 10 bytes: 4 mantissa words + sign/exponent
  * word, bias 0x3fff, explicit integer bit) have the layout of the x87
- * 80-bit extended format.  The stack holds IEEE `double` values (FpValue):
- * the same on every host and compiler (x86, arm64, armhf; GCC, Clang, Open
- * Watcom), as agreed for the port (PLAN.md, upstream #1239).  FloatNum is
- * converted bit by bit, never by copying bytes, so the host's `long double`
- * (80, 64 or 128 bits) does not matter.  No host math library is used.
- *
- * Consequences of double: 53-bit mantissa (15-17 significant digits) and
- * the range of double; GEOS-80 numbers beyond it become +/-inf or 0.
+ * 80-bit extended format.  The stack holds them as they are (FpValue is
+ * FloatNum), and the arithmetic is the asm's integer arithmetic on the
+ * 64-bit mantissa and the 16-bit exponent word, word for word, with its
+ * rounding.  So every host computes the same bits as 16-bit GEOS: no host
+ * floating point (`double`, `long double`) and no host math library.
  *
  * Two builds of the same sources:
  *  - the geode (math.geo): one stack per thread in a GEOS memory block,
@@ -155,6 +152,18 @@ void  FloatArcTanh(void);
 void  FloatRandom(void);
 void  FloatRandomN(void);
 void  FloatRandomize(RandomGenInitFlags rgiflag, dword seed);
+sdword FloatFloatToDword(void);
+dword FloatFloatToUnsigned(void);
+void  FloatGeos80ToIEEE64(double *num);
+void  FloatIEEE64ToGeos80(double *num);
+void  FloatGeos80ToIEEE32(float *num);
+void  FloatIEEE32ToGeos80(float *num);
+
+typedef ByteFlags FloatAsciiToFloatFlags;
+#define FAF_PUSH_RESULT  0x02
+#define FAF_STORE_NUMBER 0x01
+Boolean FloatAsciiToFloat(word floatAtoFflags, word stringLength,
+                          void *string, void *resultLocation);
 
 #else  /* the geode */
 
@@ -163,32 +172,24 @@ void  FloatRandomize(RandomGenInitFlags rgiflag, dword seed);
 
 #endif
 
-typedef double FpValue;       /* one element of the float stack */
+typedef FloatNum FpValue;     /* one element of the float stack */
 
 /* ---- floatStack.c: the stack ---- */
 void    FpReset(void);              /* empty the stack */
 int     FpDepth(void);
-int     FloatPushValue(FpValue x);    /* 0 if the stack is full */
+int     FloatPushValue(FpValue x);  /* 0 if the stack is full */
 FpValue FloatPopValue(void);
 FpValue FloatTopValue(void);
 FpValue *FpElement(int n);          /* n = 1: the top; NULL if not there */
 void    FloatIncSP(int count);      /* drop count numbers */
 
-/* GEOS-80 <-> double, bit by bit (round to nearest even) */
-FpValue FromFloatNum(const FloatNum *n);
-void    ToFloatNum(FpValue x, FloatNum *n);
-
-/* bit level helpers in place of the host's libm */
-uint64_t FpBits(FpValue x);
-FpValue  FpFromBits(uint64_t u);
-int      fp_signbit(FpValue x);
-FpValue  FpAbs(FpValue x);
-FpValue  FpTrunc(FpValue x);        /* toward zero, exact */
-FpValue  FpScale(FpValue x, int n); /* x * 2^n, exact unless it over/underflows */
-uint64_t FpRoundShift(uint64_t m, int sh); /* m >> sh, nearest even */
-int      FloatIsNoNAN1Value(FpValue x);    /* no infinity or NaN */
+/* the mantissa words as one 64-bit number */
+uint64_t FpMant(const FloatNum *n);
+void     FpSetMant(FloatNum *n, uint64_t m);
+int      FpIsNoNANNum(const FloatNum *n);  /* FloatIsNoNANCommon */
 
 /* ---- floatLow.c ---- */
+void    FloatNormalize(FloatNum *n);
 int     FloatSign(void);            /* -1 / 0 / +1, X unchanged */
 int     FloatSignExponent(void);    /* the exponent word, X unchanged */
 int     FloatIsNoNAN1(void);        /* 1 if top is no error (exp != 7fff) */
@@ -208,7 +209,7 @@ word    FloatGetThousandsSeperator(void);
 
 /* ---- floatFixed.c ---- */
 int     FloatIsInfinity(char *signChar);    /* 1 if +/-inf; '+'/'-' */
-int     FpCompare(FpValue x1, FpValue x2);  /* cmp x1, x2: -1 / 0 / 1 */
+int     FpCompare(const FloatNum *x1, const FloatNum *x2); /* -1 / 0 / 1 */
 
 /* ---- floatConstants.c ---- */
 void    FloatErr(void);
@@ -221,6 +222,6 @@ void    FloatCheckLegalDecimalExponent(int exponent);
 /* ---- the routines that report through a FloatStackVars field ---- */
 void    FpSetStatus(word status);
 word    FpGetStatus(void);
-int64_t *FpRandomX(void);           /* random number state */
+FloatNum *FpRandomX(void);          /* random number state */
 
 #endif

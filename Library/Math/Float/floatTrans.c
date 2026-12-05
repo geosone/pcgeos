@@ -5,8 +5,9 @@
  * of Hart et al. "Computer Approximations" (their numbers in the comments)
  * with the GEOS-80 coefficient tables of the asm, range reduction by the
  * exponent (FloatExpFrac, Float2Scale) and Newton's method for the square
- * root.  The translation keeps the order of the operations; the
- * arithmetic is double (fpstack.h).  No host math library.
+ * root.  The translation keeps the order of the operations on the stack,
+ * so the results are those of the asm (fpstack.h).  No host math
+ * library.
  */
 #include "fpstack.h"
 
@@ -219,47 +220,14 @@ void _pascal FloatLn(void)
     FloatDoLn();
 }
 
-/* FloatLog: log10 X = ln X / ln 10.
- * Port32: the stack holds doubles, so ln X / ln 10 may come out a few
- * units in the last place below an integer n where the asm's 64-bit
- * mantissa gave n (log 1000 = 2.9999999999999996): callers take the
- * integer part as the decimal exponent (FloatFloatToAscii).  A result that
- * close to n is set by comparing X with 10^n: n if X >= 10^n, else just
- * below n. */
-#define LOG_SNAP_ULPS 16
-
+/* FloatLog: log10 X = ln X / ln 10 */
 void _pascal FloatLog(void)
 {
-    FpValue x, r, p, n, d, ulp;
-
-    if (!FloatIsNoNAN1())
-        return;
-    x = FloatTopValue();
     FloatLn();
     if (!FloatIsNoNAN1())
         return;
     FloatLn10();
     FloatDivide();
-    r = FloatTopValue();
-    n = (FpValue)(sdword)(r < 0 ? r - 0.5 : r + 0.5);
-    d = r - n;
-    if (d < 0)
-        d = -d;
-    ulp = n < 0 ? -n : n;
-    ulp = FpScale(ulp < 1 ? 1 : ulp, -52) * LOG_SNAP_ULPS;
-    if (r > 4932 || r < -4932 || d > ulp)
-        return;
-    Float10ToTheX((sword)n);
-    p = FloatPopValue();
-    if (x >= p && r < n)
-        r = n;
-    else if (x < p && r >= n)
-        r = n == 0 ? FpFromBits(0x8000000000000001ull) :
-            FpFromBits(n > 0 ? FpBits(n) - 1 : FpBits(n) + 1);
-    else
-        return;
-    FloatDrop();
-    FloatPushValue(r);
 }
 
 /* FloatLg: the exponent of X (log2, integer part) */
@@ -657,7 +625,7 @@ static const FloatNum tableDoArcSin[10] = {
     {0xb16c, 0xee6a, 0x6a7e, 0xa05a, 0xc009},
     {0x5dcb, 0x1d37, 0xa7cc, 0x96d2, 0xc005},
     {0x33f5, 0xf4c3, 0x6316, 0xb3ef, 0x4008},
-    {0x054c, 0x3e26, 0x7eb3, 0x8f62, 0xc00a},
+    {0x54ac, 0x3e26, 0x7eb3, 0x8f62, 0xc00a},
     {0x65a7, 0xed5d, 0xbec6, 0xb67a, 0x400a},
     {0xb1a5, 0xee6a, 0x6a7e, 0xa05a, 0xc009},
 };

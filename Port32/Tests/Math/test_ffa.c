@@ -19,7 +19,7 @@ static void check(const char *name, double x, word flags, int digits,
     char buf[FLOAT_TO_ASCII_HUGE_BUF_LEN];
     memset(buf, 'X', sizeof buf);
     FpReset();
-    FloatPushValue(x);
+    FpIEEE64ToGeos80(&x);                 /* as ffaref.goc */
     int n = FloatFloatToAscii_StdFormat(buf, NULL, flags, (word)digits,
                                         (word)decimals);
     total++;
@@ -39,7 +39,7 @@ static void checkFrame(const char *name, double x, FFA_stackFrame *f,
 {
     char buf[FLOAT_TO_ASCII_HUGE_BUF_LEN];
     FpReset();
-    FloatPushValue(x);
+    FpIEEE64ToGeos80(&x);                 /* as ffaref.goc */
     int n = FloatFloatToAscii(f, buf, NULL);
     total++;
     int ok = strcmp(buf, expect) == 0 && FpDepth() == 0;

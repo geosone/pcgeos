@@ -346,7 +346,9 @@ static void TestArithmetic(void)
     CHECK(((word (*)(void)) Entry(E_FLOATGETNUMDIGITSININTEGERPART))() == 6);
     Push(1);
     CALL(E_FLOATEPSILON);
-    CHECK(Pop() == 1.0 / 4503599627370496.0 && Pop() == 1);
+    /* the last bit of the 64-bit mantissa */
+    CHECK(Pop() == 1.0 / 9223372036854775808.0);
+    CHECK(Pop() == 1);
     CHECK(xDepth() == 0);
 }
 
@@ -442,8 +444,11 @@ static void TestCompare(void)
     n.F_exponent = 0x4000;
     CHECK(((sword (*)(FloatNum *)) Entry(E_FLOATCOMPESDI))(&n) == 1);
     CHECK(Pop() == 2);
-    Push(-0.0);
+    Push(0.0);
     CHECK(((word (*)(void)) Entry(E_FLOATEQ0))() == 1);
+    /* as the original, -0.0 comes in as -2^-1023 (FloatIEEE64ToGeos80) */
+    Push(-0.0);
+    CHECK(((word (*)(void)) Entry(E_FLOATEQ0))() == 0);
     Push(-1);
     CHECK(((word (*)(void)) Entry(E_FLOATLT0))() == 1);
     Push(1);
@@ -475,7 +480,10 @@ static void TestShuffle(void)
     CHECK(xDepth() == 0);
 }
 
-/* the asm's generator: x = (x * 3141592621 + 1) mod 2^32 */
+/*
+ * the asm's generator: x = (x * a + 1) mod 2^32, a = 00e6002dh as the asm
+ * loaded RANDOM_A (see FloatRandom in floatHigh.c)
+ */
 static void TestRandom(void)
 {
     dword x = 12345;
@@ -485,9 +493,9 @@ static void TestRandom(void)
     ((void (*)(RandomGenInitFlags, dword)) Entry(E_FLOATRANDOMIZE))
 	(RGIF_USE_SEED, 12345);
     for (i = 0; i < 3; i++)
-	x = x * 3141592621u + 1;
+	x = x * 0x00e6002du + 1;
     for (i = 0; i < 5; i++) {
-	x = x * 3141592621u + 1;
+	x = x * 0x00e6002du + 1;
 	CALL(E_FLOATRANDOM);
 	r = Pop();
 	CHECK(r == x / 4294967296.0);

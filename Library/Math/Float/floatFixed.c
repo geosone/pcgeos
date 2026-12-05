@@ -19,7 +19,7 @@
  * underflows (the asm's carry) */
 word _pascal FloatPushNumber(FloatNum *number)
 {
-    return FloatPushValue(FromFloatNum(number)) ? 0 : (word)-1;
+    return FloatPushValue(*number) ? 0 : (word)-1;
 }
 
 word _pascal FloatPopNumber(FloatNum *number)
@@ -30,34 +30,29 @@ word _pascal FloatPopNumber(FloatNum *number)
 #endif
         return (word)-1;
     }
-    ToFloatNum(FloatPopValue(), number);
+    *number = FloatPopValue();
     return 0;
 }
 
 /* FpCompare: cmp x1, x2 as FloatCompPtr: on the GEOS-80 sign, exponent
  * and mantissa, so errors (NaN) and infinities compare too */
-int FpCompare(FpValue x1, FpValue x2)
+int FpCompare(const FloatNum *a, const FloatNum *b)
 {
-    FloatNum a, b;
     uint64_t ma, mb;
     word ea, eb;
 
-    ToFloatNum(x1, &a);
-    ToFloatNum(x2, &b);
-    if (((a.F_exponent | b.F_exponent) & 0x7fff) == 0)
+    if (((a->F_exponent | b->F_exponent) & 0x7fff) == 0)
         return 0;                       /* both zero */
-    if ((a.F_exponent ^ b.F_exponent) & 0x8000)
-        return (a.F_exponent & 0x8000) ? -1 : 1;
-    ea = (word)(a.F_exponent & 0x7fff);
-    eb = (word)(b.F_exponent & 0x7fff);
-    ma = ((uint64_t)a.F_mantissa_wd3 << 48) | ((uint64_t)a.F_mantissa_wd2 << 32) |
-         ((uint64_t)a.F_mantissa_wd1 << 16) | a.F_mantissa_wd0;
-    mb = ((uint64_t)b.F_mantissa_wd3 << 48) | ((uint64_t)b.F_mantissa_wd2 << 32) |
-         ((uint64_t)b.F_mantissa_wd1 << 16) | b.F_mantissa_wd0;
+    if ((a->F_exponent ^ b->F_exponent) & 0x8000)
+        return (a->F_exponent & 0x8000) ? -1 : 1;
+    ea = (word)(a->F_exponent & 0x7fff);
+    eb = (word)(b->F_exponent & 0x7fff);
+    ma = FpMant(a);
+    mb = FpMant(b);
     {
         int r = (ea != eb) ? (ea > eb ? 1 : -1)
               : (ma != mb) ? (ma > mb ? 1 : -1) : 0;
-        return (a.F_exponent & 0x8000) ? -r : r;
+        return (a->F_exponent & 0x8000) ? -r : r;
     }
 }
 
@@ -78,7 +73,7 @@ sword _pascal FloatComp(void)
 #endif
     if (!x1)
         return 0;
-    return CompResult(FpCompare(*x1, FloatTopValue()));
+    return CompResult(FpCompare(x1, FpElement(1)));
 }
 
 /* FloatCompAndDrop: ( X1 X2 -- ) */
@@ -93,7 +88,13 @@ sword _pascal FloatCompAndDrop(void)
 /* FloatCompESDI: cmp *number, X; X stays */
 sword _pascal FloatCompESDI(FloatNum *number)
 {
-    return CompResult(FpCompare(FromFloatNum(number), FloatTopValue()));
+    FpValue *x = FpElement(1);
+#ifndef FP_STANDALONE
+    EC_ERROR_IF(!x, FLOAT_INSUFFICIENT_ARGUMENTS_ON_STACK);
+#endif
+    if (!x)
+        return 0;
+    return CompResult(FpCompare(number, x));
 }
 
 void _pascal FloatDup(void)
@@ -121,20 +122,20 @@ void _pascal FloatAbs(void)
 {
     FpValue *p = FpElement(1);
     if (p)
-        *p = FpAbs(*p);
+        p->F_exponent &= 0x7fff;
 }
 
 /* FloatIsNoNAN1: 1 if the top is no error code (exponent != 7fff) */
 int FloatIsNoNAN1(void)
 {
-    return FloatIsNoNAN1Value(FloatTopValue());
+    FpValue *p = FpElement(1);
+    return p ? FpIsNoNANNum(p) : 1;
 }
 
 /* FloatIsInfinity: 1 if the top is +/- infinity; *signChar '+' or '-' */
 int FloatIsInfinity(char *signChar)
 {
-    FloatNum n;
-    ToFloatNum(FloatTopValue(), &n);
+    FloatNum n = FloatTopValue();
     *signChar = (n.F_exponent & 0x8000) ? '-' : '+';
     return (n.F_exponent & 0x7fff) == 0x7fff && n.F_mantissa_wd3 == 0x8000 &&
            n.F_mantissa_wd2 == 0 && n.F_mantissa_wd1 == 0 && n.F_mantissa_wd0 == 0;
@@ -166,6 +167,6 @@ void _pascal FloatSetStackPointer(word newValue)
  * libraries; neither is on the stack */
 sword _pascal FloatCompPtr(FloatNum *dssi, FloatNum *esdi)
 {
-    return CompResult(FpCompare(FromFloatNum(esdi), FromFloatNum(dssi)));
+    return CompResult(FpCompare(esdi, dssi));
 }
 #endif

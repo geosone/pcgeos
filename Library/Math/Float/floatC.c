@@ -17,7 +17,7 @@ word _pascal FloatFloatIEEE64ToAscii_StdFormat(char *string,
                                                word numDigits,
                                                word numFractionalDigits)
 {
-    double d;
+    double d;                           /* only its bits */
     FloatNum n;
     memcpy(&d, &number, sizeof d);
     FpIEEE64ToGeos80(&d);
