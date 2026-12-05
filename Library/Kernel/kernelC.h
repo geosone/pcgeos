@@ -815,6 +815,7 @@ void GeodeRemoveThread(GeodeHandle gh, word exitCode);
 GeodeHandle GeodeUseLibraryLow(const char *pname, word protoMajor,
 			       word protoMinor, GeodeLoadError *err);
 void GeodeFreeLibraryLow(GeodeHandle gh);
+Boolean GeodeNotifyLibraries(GeodeHandle gh, LibraryCallType ty);
 /* geodesLibrary.c: GeodeUseLibrary/Driver(PermName): use a geode of type
  * `attr' by file name (loaded if need be) or by permanent name (loaded
  * already), check its protocol */

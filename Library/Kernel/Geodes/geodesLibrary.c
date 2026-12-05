@@ -129,6 +129,100 @@ static void TellLibrary(GeodeHandle gh, LibraryCallType ty)
 	e(ty, GeodeGetProcessHandle());
 }
 
+#define MAX_ALL_LIBRARIES 128
+
+static Boolean InList(const GeodeHandle *l, word n, GeodeHandle gh)
+{
+    word i;
+
+    for (i = 0; i < n; i++)
+	if (l[i] == gh)
+	    return TRUE;
+    return FALSE;
+}
+
+/* AllLibraries: the libraries `gh' imports, then those they import, and
+ * so on, each once (the asm's library table and extra library table,
+ * FindExtraLibraries; Port32 builds it when needed).  With the geode
+ * lock held. */
+static word AllLibraries(GeodeHandle gh, GeodeHandle *l, word max)
+{
+    word n = 0, i, j;
+    GeodeCore *c = gh ? GeodeCoreOf(gh) : NULL;
+
+    if (!c)
+	return 0;
+    for (j = 0; j < c->GC_libraryCount && n < max; j++)
+	if (!InList(l, n, c->GC_libraries[j]))
+	    l[n++] = c->GC_libraries[j];
+    for (i = 0; i < n; i++) {
+	c = GeodeCoreOf(l[i]);
+	if (!c)
+	    continue;
+	for (j = 0; j < c->GC_libraryCount && n < max; j++)
+	    if (c->GC_libraries[j] != gh &&
+		!InList(l, n, c->GC_libraries[j]))
+		l[n++] = c->GC_libraries[j];
+    }
+    return n;
+}
+
+static Boolean CallEntry(GeodeHandle lib, LibraryCallType ty,
+			 GeodeHandle client)
+{
+    GeodeCore *c = GeodeCoreOf(lib);
+    GeodeLibraryEntry *e = c ? (GeodeLibraryEntry *)
+	((const GeosModuleInfo *) c->GC_info)->GM_entry : NULL;
+
+    return e ? e(ty, client) : FALSE;
+}
+
+/* GeodeNotifyLibraries: tell all libraries of `gh' (0: the running
+ * thread's geode), those it imports and those they import, of a thread
+ * of it (LCT_NEW_CLIENT_THREAD, LCT_CLIENT_THREAD_EXIT); the farthest
+ * first, as the asm called the extra libraries before the imported
+ * ones.  TRUE if any library returned TRUE (the asm's carry); all of
+ * them are called.  The list is built under the geode lock, the entries
+ * are called without it, as the asm only held the core block.  Port32
+ * keeps no table of the libraries a geode took with GeodeUseLibrary
+ * (in the asm's extra libraries too): GeodeUseCommon and
+ * GeodeFreeLibrary tell those for the running thread
+ * (NotifyNewLibraries). */
+Boolean GeodeNotifyLibraries(GeodeHandle gh, LibraryCallType ty)
+{
+    GeodeHandle libs[MAX_ALL_LIBRARIES];
+    word n, i;
+    Boolean err = FALSE;
+
+    if (!gh)
+	gh = GeodeGetProcessHandle();
+    GeodeLock();
+    n = AllLibraries(gh, libs, MAX_ALL_LIBRARIES);
+    GeodeUnlock();
+    for (i = n; i > 0; i--)
+	if (CallEntry(libs[i - 1], ty, gh))
+	    err = TRUE;
+    return err;
+}
+
+/* NotifyNewLibraries: the running thread took (or leaves) the library
+ * `lib' itself: `lib' and the libraries it uses that the thread's geode
+ * does not know get LCT_NEW_CLIENT_THREAD (LCT_CLIENT_THREAD_EXIT).
+ * With the geode lock held. */
+static void NotifyNewLibraries(GeodeHandle lib, LibraryCallType ty)
+{
+    GeodeHandle libs[MAX_ALL_LIBRARIES], known[MAX_ALL_LIBRARIES];
+    GeodeHandle client = GeodeGetProcessHandle();
+    word n, k, i;
+
+    n = AllLibraries(lib, libs, MAX_ALL_LIBRARIES - 1);
+    libs[n++] = lib;
+    k = AllLibraries(client, known, MAX_ALL_LIBRARIES);
+    for (i = 0; i < n; i++)
+	if (libs[i] != client && !InList(known, k, libs[i]))
+	    (void) CallEntry(libs[i], ty, client);
+}
+
 /* UseLibraryDriverCommon: a file name is loaded, or its geode used if it
  * is loaded already (GeodeLoadLow knows it by the permanent name in the
  * file); a permanent name must be loaded already */
@@ -173,8 +267,13 @@ GeodeHandle GeodeUseCommon(const char *name, Boolean permName,
 	    if (!--c->GC_refCount)
 		GeodeFreeLow(gh);
 	    gh = 0;
-	} else if (attr & GA_LIBRARY)
+	} else if (attr & GA_LIBRARY) {
 	    TellLibrary(gh, LCT_NEW_CLIENT);
+	    /* the running thread is a new thread of the library (and of
+	     * those it uses) unless its geode imports them: then the
+	     * thread was told when it started */
+	    NotifyNewLibraries(gh, LCT_NEW_CLIENT_THREAD);
+	}
     }
     GeodeUnlock();
     if (err)
@@ -199,6 +298,8 @@ GeodeHandle GeodeUseLibraryPermName(const char *pname, word protoMajor,
 void GeodeFreeLibrary(GeodeHandle gh)
 {
     GeodeLock();
+    /* the running thread leaves a library it took itself */
+    NotifyNewLibraries(gh, LCT_CLIENT_THREAD_EXIT);
     TellLibrary(gh, LCT_CLIENT_EXIT);
     GeodeFreeLibraryLow(gh);
     GeodeUnlock();

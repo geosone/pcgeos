@@ -354,6 +354,10 @@ static void ThreadStart(void *arg)
     Reap();
     ghal_crit_leave();
     t = ThreadOf(th);
+    /* the libraries of the thread's geode learn of it first (the asm
+     * returned to GeodeNotifyLibraries before the start routine) */
+    (void) GeodeNotifyLibraries(HandleEntryOf(th)->HE_owner,
+				LCT_NEW_CLIENT_THREAD);
     ThreadDestroy(t->T_start(t->T_startValue), 0, 0);
 }
 
@@ -393,10 +397,13 @@ void KernelThreadRun(ThreadHandle th)
 
 static void EventThreadStart(void *arg)
 {
-    (void) arg;
+    ThreadHandle th = (ThreadHandle) (uintptr_t) arg;
+
     ghal_crit_enter();
     Reap();
     ghal_crit_leave();
+    (void) GeodeNotifyLibraries(HandleEntryOf(th)->HE_owner,
+				LCT_NEW_CLIENT_THREAD);
     ThreadAttachToQueue(0, NULL);
 }
 
@@ -443,6 +450,9 @@ void ThreadDestroy(word errorCode, optr ackObject, word ackData)
 	t->T_eventQueue = 0;
     }
     KernelDispatchAbandon(t);
+    /* notify all libraries of our geode of our demise */
+    (void) GeodeNotifyLibraries(HandleEntryOf(cur)->HE_owner,
+				LCT_CLIENT_THREAD_EXIT);
     /* a thread other than the first tells its process (threadThread.asm
      * notFirstThread): MSG_PROCESS_NOTIFY_THREAD_EXIT(thread, exit code),
      * queued */
