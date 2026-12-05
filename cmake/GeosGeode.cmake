@@ -158,14 +158,3 @@ function(geos_geode name)
   endif()
   set(${name}_GEO ${geo} CACHE INTERNAL "the geode ${name}")
 endfunction()
-
-function(geos_embed out_var file symbol)
-  set(out_c ${CMAKE_CURRENT_BINARY_DIR}/${symbol}.c)
-  add_custom_command(OUTPUT ${out_c}
-    COMMAND ${CMAKE_COMMAND} -D IN=${file} -D OUT=${out_c} -D SYMBOL=${symbol}
-            -P ${PROJECT_SOURCE_DIR}/cmake/GeosEmbed.cmake
-    DEPENDS ${file} ${PROJECT_SOURCE_DIR}/cmake/GeosEmbed.cmake
-    COMMENT "embed ${symbol}"
-    VERBATIM)
-  set(${out_var} ${out_c} PARENT_SCOPE)
-endfunction()

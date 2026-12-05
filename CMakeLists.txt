@@ -21,7 +21,8 @@
 #                        generators), built for the build host
 #   GeosGoc.cmake        goc -cg on .goc files
 #   GeosUic.cmake        geos_uic(): uic -g on .ui files
-#   GeosGeode.cmake      geos_geode(): a geode; geos_embed()
+#   GeosGeode.cmake      geos_geode(): a geode
+#   GeosEmbed.cmake      geos_embed(): a file as a C array
 #   GeosSources.cmake    geos_sources(): the files of a geode, listed in
 #                        its directories
 #
@@ -103,6 +104,7 @@ endif()
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 include(GeosSources)
 include(GeosHostTools)
+include(GeosEmbed)
 if(GEOS_HAVE_GOC)
   include(GeosGoc)
   include(GeosUic)

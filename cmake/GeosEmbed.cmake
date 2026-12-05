@@ -1,7 +1,24 @@
-# GeosEmbed.cmake -- write a file as a C array (see geos_embed in
-# GeosGeode.cmake).
+# GeosEmbed.cmake -- a file as a C array, also where no geodes are built.
 #
+#   include(GeosEmbed)        defines geos_embed(<out_var> <file> <symbol>):
+#                             the generated <symbol>.c, holding <symbol>[]
+#                             and <symbol>_size
 #   cmake -D IN=<file> -D OUT=<file.c> -D SYMBOL=<name> -P GeosEmbed.cmake
+#                             writes it (the rule geos_embed makes)
+if(NOT DEFINED IN)
+  function(geos_embed out_var file symbol)
+    set(out_c ${CMAKE_CURRENT_BINARY_DIR}/${symbol}.c)
+    add_custom_command(OUTPUT ${out_c}
+      COMMAND ${CMAKE_COMMAND} -D IN=${file} -D OUT=${out_c} -D SYMBOL=${symbol}
+              -P ${CMAKE_CURRENT_FUNCTION_LIST_FILE}
+      DEPENDS ${file} ${CMAKE_CURRENT_FUNCTION_LIST_FILE}
+      COMMENT "embed ${symbol}"
+      VERBATIM)
+    set(${out_var} ${out_c} PARENT_SCOPE)
+  endfunction()
+  return()
+endif()
+
 file(READ ${IN} hex HEX)
 string(LENGTH "${hex}" len)
 math(EXPR size "${len} / 2")
