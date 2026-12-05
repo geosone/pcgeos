@@ -49,6 +49,7 @@
 @include <ruler.goh>
 @include <pen.goh>
 @include <spool.goh>
+@include <math.goh>
 /* the SpoolSummons' messages (the "summons" variant: Library/Spool/UI)
  * and the spooler's resources (its PrintUI) */
 @include "uiConstant.goh"
@@ -577,6 +578,22 @@ typedef struct {
      * compressed */
     word		UBS_help2;
     word		UBS_help2Val[2];
+    /* the float format controller of the math library (the "format"
+     * variant, 600 to 611): UBS_fmt: 1 math loaded, the format array
+     * made, the controller up; 2 the list read; 4 a format applied;
+     * 8 the user's format dialog up; 16 a user's format made;
+     * 32 edited; 64 deleted (the question answered); 128 the date
+     * format chosen; UBS_fmtVal (UBFmtRead): 0 the list's items, 1 its
+     * selection, 2 the selections the output was told of, 3 the user's
+     * formats of the array, 4 the token applied, 5 the token of the
+     * user's format, 6 the samples found (bit n: ubFmtExpect[n]), 7 the
+     * user's dialog's samples found (the same), 8 the moniker asked for
+     * of item 31; UBS_fmtStr: the numbers formatted: 0 with the format
+     * applied, 1 with the user's format, 2 edited, 3 a long date, 4 a
+     * short date, 5 a 24 hour time */
+    word		UBS_fmt;
+    word		UBS_fmtVal[10];
+    char		UBS_fmtStr[6][32];
 } UBState;
 
 UBState ubState;
@@ -1012,6 +1029,12 @@ static word ubQT[8], ubQTn;
 @class UBPzcOutClass, MetaClass;
 @endc
 @classdecl UBPzcOutClass;
+
+/* the output of the float format controller (the "format" variant):
+ * the document's part, as an application's (FlatFile's database) */
+@class UBFmtOutClass, MetaClass;
+@endc
+@classdecl UBFmtOutClass;
 
 static optr ubPzcChg;	/* (UBPzcChg) */
 
@@ -1833,6 +1856,19 @@ static word ubColorOuts;
 @object UBPrintAppClass UBPrintApp = {
 }
 @end UBPzcUI;
+/* the dialog of the float format controller of the math library (made
+ * in step 600: math is loaded in the "format" variant only) and its
+ * output */
+@start UBFmtUI, notDetachable;
+@object GenInteractionClass UBFmtDlg = {
+    GI_visMoniker = "Number Format";
+    GI_link = @UBPrimary;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    GII_visibility = GIV_DIALOG;
+}
+@object UBFmtOutClass UBFmtOut = {
+}
+@end UBFmtUI;
 @start UBTabUI, notDetachable;
 @object GenInteractionClass UBTabDlg = {
     GI_visMoniker = "Tabs";
@@ -2778,6 +2814,7 @@ static optr UBInkToolList(void)
 }
 
 static void UBPzcStep(word step);	/* (the "pzc" variant) */
+static void UBFmtStep(word step);	/* (the "format" variant) */
 static void UBSsStep(word step);	/* (the "summons" variant) */
 static void UBPcStep(word step);	/* (the "printctrl" variant) */
 static void UBCpStep(word step);	/* (the "spoolpanel" variant) */
@@ -9069,6 +9106,10 @@ static void UBHelpStep(word step);	/* (the "help" variant) */
     case 580: case 581: case 582: case 583: case 584:
 	UBHelpStep(step);
 	break;
+    case 600: case 601: case 602: case 603: case 604: case 605:
+    case 606: case 607: case 608: case 609: case 610: case 611:
+	UBFmtStep(step);
+	break;
     case 461:
 	(void) @call UBPenDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	if (!UBRealized(@UBPenDlg))
@@ -9738,6 +9779,433 @@ static void UBPzcStep(word step)
     case 480:
 	(void) @call UBPzcDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
 	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The float format controller of the math library ("format")
+ * ------------------------------------------------------------------- */
+
+/* the entries of math.geo used (math32.gp's numbers) */
+#define UB_MATH_FLOATINIT			0
+#define UB_MATH_FORMAT_NUMBER			143
+#define UB_MATH_FORMAT_INIT			145
+#define UB_MATH_GET_PARAMS_WITH_LIST_ENTRY	146
+#define UB_MATH_INIT_FORMAT_LIST		147
+#define UB_MATH_PROCESS_FORMAT_SELECTED		148
+#define UB_MATH_INVOKE_USER_DEF_DB		149
+#define UB_MATH_USER_DEF_OK			150
+#define UB_MATH_GET_TOKEN_WITH_NAME		151
+#define UB_MATH_DELETE				153
+#define UB_MATH_FORMAT_CLASS			199
+
+static GeodeHandle ubMath;
+static optr ubFmt;
+static VMFileHandle ubFmtFile;
+static VMBlockHandle ubFmtBlk;
+static word ubFmtCount;
+
+/* the samples the controller shows (1234.567 and -0.567 formatted) */
+static const char *const ubFmtExpect[] = {
+    "1234.57", "-0.57", "$1,234.57 ", "($0.57)", "$1,234.567 ", "$1,234.6 "
+};
+
+static void *UBMathEntry(word n)
+{
+    return ProcGetLibraryEntry(ubMath, n);
+}
+
+/* the routines of the format array, taking a FormatInfoStruc */
+typedef word UBFisWordFunc(FormatInfoStruc *fis);
+typedef void UBFisVoidFunc(FormatInfoStruc *fis);
+#define UB_FIS_WORD(n, fis) (((UBFisWordFunc *) UBMathEntry(n))(fis))
+#define UB_FIS_VOID(n, fis) (((UBFisVoidFunc *) UBMathEntry(n))(fis))
+
+/* UBFmtNotify: the format of the "document" (the GCN lists of the
+ * controller): GWNT_FLOAT_FORMAT_INIT (the list made again) or _CHANGE
+ * (the format of the selection) */
+static void UBFmtNotify(Boolean init, FormatIdType token)
+{
+    MemHandle bh = MemAlloc(sizeof(NotifyFloatFormatChange),
+			    HF_SWAPABLE | HF_SHARABLE, HAF_ZERO_INIT);
+    NotifyFloatFormatChange *n = MemLock(bh);
+    EventHandle ev;
+
+    n->NFFC_vmFileHan = ubFmtFile;
+    n->NFFC_vmBlkHan = ubFmtBlk;
+    n->NFFC_format = token;
+    /* (a new count each time: the GCN list does not send a status that
+     * is the same as the last one) */
+    n->NFFC_count = ++ubFmtCount;
+    MemUnlock(bh);
+    MemInitRefCount(bh, 1);
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS,
+		init ? GWNT_FLOAT_FORMAT_INIT : GWNT_FLOAT_FORMAT_CHANGE, bh);
+    @call UBApp::MSG_META_GCN_LIST_SEND(GCNLSF_SET_STATUS, ev, bh,
+		init ? GAGCNLT_FLOAT_FORMAT_INIT : GAGCNLT_FLOAT_FORMAT_CHANGE,
+		MANUFACTURER_ID_GEOWORKS);
+}
+
+/* UBFmtFormat: a number formatted with a format of the document */
+static void UBFmtFormat(FormatIdType token, const FloatNum *num, char *dest)
+{
+    FloatNum n = *num;
+    /* (FloatFloatToAscii works in the whole buffer) */
+    char buf[FLOAT_TO_ASCII_HUGE_BUF_LEN];
+
+    buf[0] = 0;
+    (void) ((word (*)(FormatIdType, VMBlockHandle, VMFileHandle,
+		      FloatNum *, char *)) UBMathEntry(UB_MATH_FORMAT_NUMBER))(
+	token, ubFmtBlk, ubFmtFile, &n, buf);
+    buf[31] = 0;
+    memcpy(dest, buf, 32);
+}
+
+static const FloatNum ubFmtSample = { 0x9fbe, 0x2f1a, 0x24dd, 0x9a52, 0x4009 };
+
+/* the FormatInfoStruc the controller sent, with the document's array */
+static FormatInfoStruc *UBFmtLock(MemHandle h)
+{
+    FormatInfoStruc *fis = MemLock(h);
+
+    fis->FIS_userDefFmtArrayFileHan = ubFmtFile;
+    fis->FIS_userDefFmtArrayBlkHan = ubFmtBlk;
+    return fis;
+}
+
+@method UBFmtOutClass, MSG_FLOAT_CTRL_REQUEST_MONIKER
+{
+    FormatInfoStruc *fis = UBFmtLock(formatInfoStrucHan);
+    optr list = ConstructOptr(fis->FIS_childBlk,
+			      fis->FIS_chooseFmtListChunk);
+
+    (void) pself; (void) oself;
+    (void) UB_FIS_WORD(UB_MATH_GET_PARAMS_WITH_LIST_ENTRY, fis);
+    if (fis->FIS_curSelection == 31)
+	ubState.UBS_fmtVal[8]++;
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(fis->FIS_curSelection,
+					fis->FIS_curParams.FP_formatName);
+    MemFree(formatInfoStrucHan);
+}
+
+@method UBFmtOutClass, MSG_FLOAT_CTRL_UPDATE_UI
+{
+    (void) pself; (void) oself;
+    UB_FIS_VOID(UB_MATH_INIT_FORMAT_LIST, UBFmtLock(formatInfoStrucHan));
+    MemFree(formatInfoStrucHan);
+}
+
+@method UBFmtOutClass, MSG_FLOAT_CTRL_FORMAT_SELECTED
+{
+    (void) pself; (void) oself;
+    ubState.UBS_fmtVal[2]++;
+    UB_FIS_VOID(UB_MATH_PROCESS_FORMAT_SELECTED,
+		UBFmtLock(formatInfoStrucHan));
+    MemFree(formatInfoStrucHan);
+}
+
+@method UBFmtOutClass, MSG_FLOAT_CTRL_USER_DEF_INVOKE
+{
+    FormatInfoStruc *fis = UBFmtLock(formatInfoStrucHan);
+
+    (void) pself; (void) oself;
+    (void) UB_FIS_WORD(UB_MATH_GET_PARAMS_WITH_LIST_ENTRY, fis);
+    if (fis->FIS_curSelection != FORMAT_ID_INDETERMINATE) {
+	UB_FIS_VOID(UB_MATH_INVOKE_USER_DEF_DB, fis);
+	ubState.UBS_fmt |= 8;
+    }
+    MemUnlock(formatInfoStrucHan);
+}
+
+@method UBFmtOutClass, MSG_FLOAT_CTRL_USER_DEF_OK
+{
+    FormatInfoStruc *fis = UBFmtLock(formatInfoStrucHan);
+    FormatIdType token;
+
+    (void) pself; (void) oself;
+    if (UB_FIS_WORD(UB_MATH_USER_DEF_OK, fis)) {
+	MemUnlock(formatInfoStrucHan);
+	return;
+    }
+    token = UB_FIS_WORD(UB_MATH_GET_TOKEN_WITH_NAME, fis);
+    MemFree(formatInfoStrucHan);
+    ubState.UBS_fmtVal[5] = token;
+    UBFmtNotify(TRUE, token);
+    UBFmtNotify(FALSE, token);
+}
+
+@method UBFmtOutClass, MSG_FLOAT_CTRL_FORMAT_DELETE
+{
+    FormatInfoStruc *fis = UBFmtLock(formatInfoStrucHan);
+    FormatIdType token;
+
+    (void) pself; (void) oself;
+    (void) UB_FIS_WORD(UB_MATH_GET_PARAMS_WITH_LIST_ENTRY, fis);
+    token = UB_FIS_WORD(UB_MATH_DELETE, fis);
+    MemFree(formatInfoStrucHan);
+    if (token == FORMAT_ID_INDETERMINATE)
+	return;
+    ubState.UBS_fmt |= 64;
+    UBFmtNotify(TRUE, FORMAT_ID_GENERAL);
+    UBFmtNotify(FALSE, FORMAT_ID_GENERAL);
+}
+
+@method UBFmtOutClass, MSG_FLOAT_CTRL_FORMAT_APPLY
+{
+    FormatIdType token;
+
+    (void) pself; (void) oself;
+    token = UB_FIS_WORD(UB_MATH_GET_PARAMS_WITH_LIST_ENTRY,
+			UBFmtLock(formatInfoStrucHan));
+    MemFree(formatInfoStrucHan);
+    ubState.UBS_fmtVal[4] = token;
+    ubState.UBS_fmt |= 4;
+    UBFmtFormat(token, &ubFmtSample, ubState.UBS_fmtStr[0]);
+    UBFmtNotify(FALSE, token);
+}
+
+/* UBFmtFind: an object below one by its moniker's text (depth first) */
+static optr UBFmtFind(optr o, const char *moniker)
+{
+    ChunkHandle mc = @call o::MSG_GEN_GET_VIS_MONIKER();
+    optr m = mc ? ConstructOptr(OptrToHandle(o), mc) : NullOptr;
+    word n, i;
+
+    if (m) {
+	VisMoniker *vm;
+	Boolean same;
+
+	(void) ObjLockObjBlock(OptrToHandle(m));
+	vm = LMemDeref(m);
+	same = !(vm->VM_type & VMT_GSTRING) &&
+	       !LocalCmpStrings((char *) vm + VMWT_text, moniker, 0);
+	MemUnlock(OptrToHandle(m));
+	if (same)
+	    return o;
+    }
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	optr c = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	optr f = UBFmtFind(c, moniker);
+	if (f)
+	    return f;
+    }
+    return NullOptr;
+}
+
+/* UBFmtTexts: the samples found in the texts below an object (bit n:
+ * ubFmtExpect[n]), not in those below "skip" */
+static word UBFmtTexts(optr o, optr skip)
+{
+    word n, i, found = 0;
+
+    if (o == skip)
+	return 0;
+    if (@call o::MSG_META_IS_OBJECT_IN_CLASS(&GenTextClass)) {
+	char t[64];
+
+	if (@call o::MSG_VIS_TEXT_GET_TEXT_SIZE() < sizeof(t)) {
+	    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(t);
+	    for (i = 0; i < sizeof(ubFmtExpect) / sizeof(ubFmtExpect[0]); i++)
+		if (!LocalCmpStrings(t, ubFmtExpect[i], 0))
+		    found |= 1 << i;
+	}
+    }
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	optr c = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	found |= UBFmtTexts(c, skip);
+    }
+    return found;
+}
+
+/* UBFmtRead: the list, the samples of the main box and of the user's
+ * dialog */
+static void UBFmtRead(void)
+{
+    optr list, db;
+    MemHandle a;
+    FormatArrayHeader *fah;
+
+    if (!(ubState.UBS_fmt & 1))
+	return;
+    list = UBFmtFind(ubFmt, "Formats");
+    if (list) {
+	ubState.UBS_fmt |= 2;
+	ubState.UBS_fmtVal[0] =
+	    @call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS();
+	ubState.UBS_fmtVal[1] = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    }
+    fah = VMLock(ubFmtFile, ubFmtBlk, &a);
+    ubState.UBS_fmtVal[3] = fah->FAH_numUserDefEntries;
+    VMUnlock(a);
+    db = UBFmtFind(ubFmt, "Define Format");
+    ubState.UBS_fmtVal[6] = UBFmtTexts(ubFmt, db);
+    ubState.UBS_fmtVal[7] = db ? UBFmtTexts(db, NullOptr) : 0;
+}
+
+static void UBFmtMake(void)
+{
+    GeodeLoadError e;
+    ClassStruct *cls;
+    MemHandle b = OptrToHandle(@UBFmtDlg);
+    ChunkHandle ch;
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    ubMath = GeodeUseLibrary("math.geo", 0, 0, &e);
+    FilePopDir();
+    if (!ubMath) {
+	ubState.UBS_fmtVal[9] = 0x8000 | e;	/* (the GeodeLoadError) */
+	return;
+    }
+    /* (a single threaded application: the UI's thread is this one, and
+     * it was there before math: its float stack) */
+    ((void (*)(word, FloatStackType)) UBMathEntry(UB_MATH_FLOATINIT))(
+	FP_DEFAULT_STACK_ELEMENTS, FLOAT_STACK_GROW);
+    /* the "document": a VM file with the format array */
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    ubFmtFile = VMOpen("UBFMT.VM", VMAF_FORCE_READ_WRITE,
+		       VMO_CREATE_TRUNCATE, 0);
+    FilePopDir();
+    if (!ubFmtFile)
+	return;
+    ubFmtBlk = ((VMBlockHandle (*)(VMFileHandle))
+		UBMathEntry(UB_MATH_FORMAT_INIT))(ubFmtFile);
+    cls = (ClassStruct *) UBMathEntry(UB_MATH_FORMAT_CLASS);
+    ObjLockObjBlock(b);
+    ch = ObjInstantiate(b, cls);
+    ubFmt = ConstructOptr(b, ch);
+    MemUnlock(b);
+    @call UBFmtDlg::MSG_GEN_ADD_CHILD(ubFmt, CCO_LAST);
+    ObjLockObjBlock(b);
+    ((GenControlInstance *) ObjDerefGen(ubFmt))->GCI_output = @UBFmtOut;
+    MemUnlock(b);
+    @call ubFmt::MSG_GEN_SET_USABLE(VUM_NOW);
+    ubState.UBS_fmt |= 1;
+}
+
+/* UBFmtSelect: an item of the list chosen as the user does (its status
+ * message), applied if asked */
+static void UBFmtSelect(word item, Boolean apply)
+{
+    optr list = UBFmtFind(ubFmt, "Formats");
+
+    if (!list)
+	return;
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(item, FALSE);
+    @call list::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(TRUE);
+    if (apply) {
+	@call list::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call list::MSG_GEN_APPLY();
+    }
+}
+
+/* UBFmtUserDef: the user's dialog: its name and decimals, OK */
+static void UBFmtUserDef(const char *name, word decimals)
+{
+    optr db = UBFmtFind(ubFmt, "Define Format"), o;
+
+    if (!db)
+	return;
+    if (name) {
+	o = UBFmtFind(db, "Name of Format:");
+	if (o)
+	    @call o::MSG_VIS_TEXT_REPLACE_ALL_PTR(name, 0);
+    }
+    o = UBFmtFind(db, "Places:");
+    if (o)
+	@call o::MSG_GEN_VALUE_SET_INTEGER_VALUE(decimals, FALSE);
+    @call ubFmt::MSG_FORMAT_NUM_DECIMALS(MakeWWFixed(decimals), 0);
+    UBFmtRead();
+    @call ubFmt::MSG_FORMAT_USER_DEF_OK(NullOptr);
+}
+
+static void UBFmtStep(word step)
+{
+    switch (step) {
+    case 600:
+	/* math loaded, the controller in a dialog, the document's
+	 * formats: Fixed */
+	UBFmtMake();
+	if (!(ubState.UBS_fmt & 1))
+	    break;
+	@call UBFmtDlg::MSG_GEN_INTERACTION_INITIATE();
+	UBFmtNotify(TRUE, FORMAT_ID_FIXED);
+	UBFmtNotify(FALSE, FORMAT_ID_FIXED);
+	break;
+    case 601: case 603:
+	UBFmtRead();
+	break;
+    case 602:
+	/* Currency With Commas chosen and applied */
+	UBFmtSelect(5, TRUE);
+	break;
+    case 604:
+	/* Create: the user's dialog from Currency With Commas */
+	@call ubFmt::MSG_FORMAT_USER_DEF_INVOKE(NullOptr);
+	break;
+    case 605:
+	/* "Mine" with 3 decimals, OK: the list's last item */
+	UBFmtUserDef("Mine", 3);
+	break;
+    case 606:
+	UBFmtRead();
+	if (ubState.UBS_fmtVal[5] && !(ubState.UBS_fmtVal[5] &
+				       FORMAT_ID_PREDEF)) {
+	    ubState.UBS_fmt |= 16;
+	    UBFmtFormat(ubState.UBS_fmtVal[5], &ubFmtSample,
+			ubState.UBS_fmtStr[1]);
+	}
+	break;
+    case 607: {
+	/* Edit: one decimal */
+	optr edit = UBFmtFind(ubFmt, "Edit");
+
+	ubState.UBS_fmt &= ~8;
+	if (edit)
+	    @call ubFmt::MSG_FORMAT_USER_DEF_INVOKE(edit);
+	break;
+    }
+    case 608:
+	if (ubState.UBS_fmt & 8)
+	    ubState.UBS_fmt |= 32;
+	UBFmtUserDef(NULL, 1);
+	break;
+    case 609:
+	UBFmtRead();
+	UBFmtFormat(ubState.UBS_fmtVal[5], &ubFmtSample,
+		    ubState.UBS_fmtStr[2]);
+	break;
+    case 610: {
+	/* Delete, the question answered yes */
+	word id;
+
+	ubAnswer = IC_YES;
+	(void) TimerStart(TIMER_EVENT_ONE_SHOT, @UBApp, 20, MSG_UB_ANSWER, 0,
+			  &id);
+	@call ubFmt::MSG_FORMAT_DELETE(NullOptr);
+	break;
+    }
+    case 611: {
+	/* the dates and times: Jan 2 1990 (32874), 6 pm (0.75); the long
+	 * date chosen in the list */
+	static const FloatNum date = { 0, 0, 0, 0x806a, 0x400e };
+	static const FloatNum time = { 0, 0, 0, 0xc000, 0x3ffe };
+
+	UBFmtFormat(FORMAT_ID_DATE_LONG, &date, ubState.UBS_fmtStr[3]);
+	UBFmtFormat(FORMAT_ID_DATE_SHORT, &date, ubState.UBS_fmtStr[4]);
+	UBFmtFormat(FORMAT_ID_TIME_HM_24HR, &time, ubState.UBS_fmtStr[5]);
+	ubState.UBS_fmtVal[2] = 0;
+	UBFmtSelect(12, FALSE);
+	UBFmtRead();
+	if (ubState.UBS_fmtVal[1] == 12 && ubState.UBS_fmtVal[2])
+	    ubState.UBS_fmt |= 128;
+	(void) @call UBFmtDlg::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    }
     }
 }
 

@@ -23,6 +23,22 @@ extern const dword decadeDateNum[20];
 extern const DateTimeFormat stringGetDateNumberLookup[NUM_DATE_FORMATS];
 extern const DateTimeFormat stringGetTimeNumberLookup[NUM_TIME_FORMATS];
 
+/* the pre-defined formats (idata: localized at LCT_ATTACH), by byte
+ * offset: a FormatIdType less FORMAT_ID_PREDEF; and their names'
+ * strings (resource FloatFormatStrings, Float/floatVariable.goc) */
+#define NUM_FORMAT_PARAMS 33
+extern FormatParams FormatPreDefTbl[NUM_FORMAT_PARAMS];
+extern optr FloatFormatGetPreDefName(word i);
+
+/* UI/uiFormatGlobal.goc (CInclude/math.goh, for the .c files) */
+extern void _pascal FloatFormatGetFormatParamsWithToken(
+                                    FormatInfoStruc *formatInfoStruc,
+                                    FormatParams *buffer);
+
+/* Main/mainMain.goc */
+extern void FloatFormatInitFormatNames(void);
+extern void FloatFormatLocalizeFormats(void);
+
 /* Float/floatDateTime.c */
 extern Boolean FloatFloatToDateTime(FFA_stackFrame *frame, char *resultString,
                                     FloatNum *number, word *numChars);

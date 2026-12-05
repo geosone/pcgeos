@@ -46,7 +46,8 @@ extern const unsigned char ui_geode[], uiboot_geode[], motif_geode[],
 			   cooper_ttf[], bricks_bg[], kbd_geode[],
 			   thwr_geode[], pen_geode[],
 			   spool_geode[], pscript_geode[], epson9_geode[],
-			   filestr_geode[], eps_geode[], compress_geode[];
+			   filestr_geode[], eps_geode[], compress_geode[],
+			   math_geode[];
 extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   motif_geode_size, hostvid_geode_size,
 			   vidmem_geode_size, berkeley_fnt_size,
@@ -57,7 +58,14 @@ extern const unsigned long ui_geode_size, uiboot_geode_size,
 			   kbd_geode_size, thwr_geode_size, pen_geode_size,
 			   spool_geode_size, pscript_geode_size,
 			   epson9_geode_size, filestr_geode_size,
-			   eps_geode_size, compress_geode_size;
+			   eps_geode_size, compress_geode_size,
+			   math_geode_size;
+
+/* (math.h's, which this host program does not include: the token of
+ * Currency With Commas, the first user's format's: the size of the
+ * format array's header) */
+#define UB_FORMAT_ID_CURRENCY_WITH_COMMAS	0x81e5
+#define UB_FORMAT_ARRAY_HEADER_SIZE		8
 
 /* as uiboot.goc */
 typedef struct {
@@ -257,6 +265,22 @@ typedef struct {
      * compressed */
     word		UBS_help2;
     word		UBS_help2Val[2];
+    /* the float format controller of the math library (the "format"
+     * variant, 600 to 611): UBS_fmt: 1 math loaded, the format array
+     * made, the controller up; 2 the list read; 4 a format applied;
+     * 8 the user's format dialog up; 16 a user's format made;
+     * 32 edited; 64 deleted (the question answered); 128 the date
+     * format chosen; UBS_fmtVal (UBFmtRead): 0 the list's items, 1 its
+     * selection, 2 the selections the output was told of, 3 the user's
+     * formats of the array, 4 the token applied, 5 the token of the
+     * user's format, 6 the samples found (bit n: ubFmtExpect[n]), 7 the
+     * user's dialog's samples found (the same), 8 the moniker asked for
+     * of item 31; UBS_fmtStr: the numbers formatted: 0 with the format
+     * applied, 1 with the user's format, 2 edited, 3 a long date, 4 a
+     * short date, 5 a 24 hour time */
+    word		UBS_fmt;
+    word		UBS_fmtVal[10];
+    char		UBS_fmtStr[6][32];
 } UBState;
 
 static int fails;
@@ -681,6 +705,12 @@ int main(int argc, char **argv)
      * the list, landscape, a custom width, an envelope, a margin,
      * apply, a new document size, the largest page, steps 470 to 480 */
     int pzcVar = argc > 1 && !strcmp(argv[1], "pzc");
+    /* "format": the float format controller of the math library (loaded
+     * by uiboot then) with a format array of a document: its list,
+     * Currency With Commas chosen and applied, a format of the user made
+     * ("Mine", 3 decimals), edited (1 decimal) and deleted, the
+     * pre-defined date and time formats, steps 600 to 611 */
+    int fmtVar = argc > 1 && !strcmp(argv[1], "format");
     /* "summons": the print dialog of the spool library (SpoolSummons-
      * Class, in a copy of its PrintUI made by uiboot) with two printers
      * (PostScript to a file, an Epson): the printer list, the qualities
@@ -748,6 +778,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/thwr.geo", thwr_geode, thwr_geode_size);
     /* the spooler of the "pzc" variant */
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
+    /* the math library of the "format" variant */
+    Put("SYSTEM/math.geo", math_geode, math_geode_size);
     /* the printer drivers of the "summons" variant */
     Put("SYSTEM/PRINTER", NULL, 0);
     Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
@@ -1006,6 +1038,98 @@ int main(int argc, char **argv)
 	       st->UBS_kbdBounds[1], st->UBS_kbdBounds[2],
 	       st->UBS_kbdBounds[3]);
 	CHECK(st->UBS_kbd == 63 && st->UBS_kbdChar == ' ');
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
+    if (fmtVar) {
+	word *v = st->UBS_fmtVal;
+	char (*t)[32] = st->UBS_fmtStr;
+
+#define FMT_SHOW(what) \
+	printf("%s: 0x%x; items %u, selection %d, selected %u, user's %u, " \
+	       "applied 0x%x, user's token 0x%x, samples 0x%x/0x%x, " \
+	       "moniker %u, load 0x%x\n", what, st->UBS_fmt, v[0], \
+	       (int) (short) v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], \
+	       v[9])
+	/* the controller up with Fixed: 31 formats, the samples */
+	step(600);
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(5);
+	    step(601);
+	    if ((st->UBS_fmt & 2) && v[1] == 1 && (v[6] & 3) == 3)
+		break;
+	}
+	Shot(601);
+	FMT_SHOW("fixed");
+	CHECK(st->UBS_fmt == 3);
+	CHECK(v[0] == 31 && v[1] == 1 && v[3] == 0);
+	CHECK((v[6] & 3) == 3);
+	/* Currency With Commas chosen and applied */
+	step(602);
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(5);
+	    step(603);
+	    if ((st->UBS_fmt & 4) && (v[6] & 12) == 12)
+		break;
+	}
+	Shot(603);
+	FMT_SHOW("currency");
+	printf("applied: \"%s\"\n", t[0]);
+	CHECK(v[1] == 5 && v[4] == UB_FORMAT_ID_CURRENCY_WITH_COMMAS);
+	CHECK((v[6] & 12) == 12);
+	CHECK(strcmp(t[0], "$1,234.57 ") == 0);
+	/* a format of the user: its dialog, "Mine" with 3 decimals */
+	step(604);
+	TimerSleep(20);
+	Shot(604);
+	step(605);
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(5);
+	    step(606);
+	    if ((st->UBS_fmt & 16) && v[1] == 31)
+		break;
+	}
+	Shot(606);
+	FMT_SHOW("made");
+	printf("mine: \"%s\"\n", t[1]);
+	CHECK((st->UBS_fmt & 24) == 24);
+	CHECK(v[0] == 32 && v[1] == 31 && v[3] == 1);
+	CHECK(v[5] == UB_FORMAT_ARRAY_HEADER_SIZE);
+	CHECK(v[7] & 16);			/* the dialog's sample */
+	CHECK(v[6] & 16);			/* the main box's */
+	CHECK(v[8] >= 1);
+	CHECK(strcmp(t[1], "$1,234.567 ") == 0);
+	/* edited: 1 decimal */
+	step(607);
+	TimerSleep(20);
+	step(608);
+	for (i = 0; i < 50; i++) {
+	    TimerSleep(5);
+	    step(609);
+	    if (!strcmp(t[2], "$1,234.6 ") && (v[6] & 32))
+		break;
+	}
+	FMT_SHOW("edited");
+	printf("edited: \"%s\"\n", t[2]);
+	CHECK(st->UBS_fmt & 32);
+	CHECK(v[0] == 32 && v[3] == 1 && (v[6] & 32));
+	CHECK(strcmp(t[2], "$1,234.6 ") == 0);
+	/* deleted: the question answered, General chosen */
+	step(610);
+	for (i = 0; i < 50 && !(st->UBS_fmt & 64); i++)
+	    TimerSleep(5);
+	TimerSleep(20);
+	/* the dates and times, the long date chosen */
+	step(611);
+	Shot(611);
+	FMT_SHOW("date");
+	printf("dates: \"%s\" \"%s\" \"%s\"\n", t[3], t[4], t[5]);
+	CHECK(st->UBS_fmt & 64);
+	CHECK(v[0] == 31 && v[3] == 0);
+	CHECK(st->UBS_fmt & 128);
+	CHECK(strcmp(t[3], "Tuesday, January 2nd, 1990") == 0);
+	CHECK(strcmp(t[4], "1/2/90") == 0);
+	CHECK(strcmp(t[5], "18:00") == 0);
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
     }

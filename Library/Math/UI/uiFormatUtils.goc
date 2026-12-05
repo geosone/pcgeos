@@ -1,0 +1,438 @@
+/*
+ * uiFormatUtils.goc -- after uiFormatUtils.asm: the helpers of the float
+ * format controller (FloatFormatClass): the samples of a format, the
+ * FormatInfoStruc sent to the output, the format array of a document
+ * (a VM block: a FormatArrayHeader and FormatEntry structures, a token
+ * being the byte offset of an entry), the gadgets of the UI, the error
+ * and question dialogs.
+ */
+@include "uiFormatInt.goh"
+#include <uDialog.h>
+#include <stddef.h>
+
+/* the numbers of the samples: 1234.567 and -0.567 (the asm's GEOS-80
+ * bit patterns) */
+static const FloatNum sample1Num = {
+    0x9fbe, 0x2f1a, 0x24dd, 0x9a52, 0x4009
+};
+static const FloatNum sample2Num = {
+    0xf3b6, 0xd4fd, 0xe978, 0x9126, 0xbffe
+};
+
+/* HandleStr: a string of the format to the samples' parameters; flag
+ * (header or trailer present) set in both.  QUIRK: the asm tested the
+ * first character in cl with jcxz, ch being the high byte of the
+ * destination's offset on the stack (never 0): so the flag was set also
+ * for an empty string, in the samples and in FIS_curParams (and so in a
+ * format the user makes); kept. */
+static void HandleStr(FormatInfoStruc *fis, FFA_stackFrame *locals,
+                      const char *src, char *dst, word flag)
+{
+    while ((*dst++ = *src++) != 0)
+        ;
+    fis->FIS_curParams.FP_params.FFAP_FLOAT.formatFlags |= flag;
+    locals->FFA_float.FFA_params.formatFlags |= flag;
+}
+
+/* InitForSamples: the samples of the format of FIS_curParams: the two
+ * numbers formatted, the format string of a positive and of a negative
+ * number ("pos ; neg"); a date or time format formats the first number
+ * only */
+static void InitForSamples(FormatInfoStruc *fis, SamplesStruc *samples)
+{
+    FFA_stackFrame locals;
+    FloatFloatToAsciiParams *cp = FIS_PARAMS(fis);
+    FloatFloatToAsciiParams *lp = &locals.FFA_float.FFA_params;
+    FloatNum n;
+    word flags;
+    char *d;
+    const char *s;
+
+    ECCheckFormatInfoStruc(fis);
+    memset(&locals, 0, sizeof locals);
+    memset(samples, 0, sizeof *samples);
+    flags = cp->formatFlags;
+    if (flags & FFDT_DATE_TIME_OP) {
+        lp->formatFlags = flags | FFDT_FROM_ADDR;
+    } else {
+        lp->formatFlags = flags | FFAF_FROM_ADDR;
+        lp->decimalOffset = cp->decimalOffset;
+        lp->totalDigits = cp->totalDigits;
+        lp->decimalLimit = cp->decimalLimit;
+        HandleStr(fis, &locals, cp->preNegative, lp->preNegative, 0);
+        HandleStr(fis, &locals, cp->postNegative, lp->postNegative, 0);
+        HandleStr(fis, &locals, cp->prePositive, lp->prePositive, 0);
+        HandleStr(fis, &locals, cp->postPositive, lp->postPositive, 0);
+        HandleStr(fis, &locals, cp->header, lp->header,
+                  FFAF_HEADER_PRESENT);
+        HandleStr(fis, &locals, cp->trailer, lp->trailer,
+                  FFAF_TRAILER_PRESENT);
+        FloatGenerateFormatStr(&locals, samples->SS_formatPosStr, TRUE);
+        FloatGenerateFormatStr(&locals, samples->SS_formatNegStr, FALSE);
+        for (d = samples->SS_formatPosStr; *d; d++)
+            ;
+        *d++ = ' ';
+        *d++ = ';';
+        *d++ = ' ';
+        s = samples->SS_formatNegStr;
+        while ((*d++ = *s++) != 0)
+            ;
+        n = sample2Num;
+        (void)FloatFloatToAscii(&locals, samples->SS_sample2Str, &n);
+    }
+    n = sample1Num;
+    (void)FloatFloatToAscii(&locals, samples->SS_sample1Str, &n);
+}
+
+/* UpdateMainSamples: the samples of the format chosen in the list */
+void UpdateMainSamples(FormatInfoStruc *fis)
+{
+    SamplesStruc samples;
+    MemHandle cb = fis->FIS_childBlk;
+
+    InitForSamples(fis, &samples);
+    SetTextRO(FIS_OBJ(cb, @UIFmtMainSample1Sample), samples.SS_sample1Str);
+    SetTextRO(FIS_OBJ(cb, @UIFmtMainSample2Sample), samples.SS_sample2Str);
+    SetTextRO(FIS_OBJ(cb, @UIFmtMainFormatStr), samples.SS_formatPosStr);
+}
+
+/* UpdateUserDefSamples: the samples of the format being defined */
+void UpdateUserDefSamples(FormatInfoStruc *fis)
+{
+    SamplesStruc samples;
+    MemHandle cb = fis->FIS_childBlk;
+
+    InitForSamples(fis, &samples);
+    SetTextRO(FIS_OBJ(cb, @UIFmtSample1Sample), samples.SS_sample1Str);
+    SetTextRO(FIS_OBJ(cb, @UIFmtSample2Sample), samples.SS_sample2Str);
+    SetTextRO(FIS_OBJ(cb, @UIFmtFormatStr), samples.SS_formatPosStr);
+}
+
+/* FISSendToOutput: a new FormatInfoStruc with the selection to the
+ * output with the message (the output frees it) */
+void FISSendToOutput(optr ctrl, Message msg, word curSelection)
+{
+    FormatInfoStruc *fis;
+    MemHandle h = InitFormatInfoStruc(ctrl, &fis);
+
+    fis->FIS_curSelection = curSelection;
+    MemUnlock(h);
+    SendToOutput(ctrl, msg, h);
+}
+
+/* InitFormatInfoStruc: a FormatInfoStruc (locked) with the controller's
+ * child block and features */
+MemHandle InitFormatInfoStruc(optr ctrl, FormatInfoStruc **fisp)
+{
+    WordFlags features;
+    MemHandle cb = GetChildBlockAndFeatures(ctrl, &features);
+    MemHandle h = MemAlloc(sizeof(FormatInfoStruc),
+                           HF_SHARABLE | HF_SWAPABLE,
+                           HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+    FormatInfoStruc *fis = MemDeref(h);
+
+    fis->FIS_signature = FORMAT_INFO_STRUC_ID;
+    fis->FIS_features = features;
+    fis->FIS_childBlk = cb;
+    fis->FIS_chooseFmtListChunk = OptrToChunk(@FormatsList);
+    *fisp = fis;
+    return h;
+}
+
+void ECCheckFormatInfoStruc(const FormatInfoStruc *fis)
+{
+    EC_ERROR_IF(fis->FIS_signature != FORMAT_INFO_STRUC_ID,
+                FLOAT_FORMAT_BAD_FORMAT_INFO_STRUC);
+    EC_ERROR_IF(fis->FIS_features & ~FLOAT_CTRL_DEFAULT_FEATURES,
+                FLOAT_FORMAT_BAD_FORMAT_INFO_STRUC);
+    (void)fis;
+}
+
+/* FloatFormatGetListEntryWithToken: the list entry of a format token
+ * (the indeterminate one: 0) */
+word FloatFormatGetListEntryWithToken(FormatInfoStruc *fis, word token)
+{
+    MemHandle mem;
+    FormatArrayHeader *a;
+    word entry;
+
+    if (token & FORMAT_ID_PREDEF) {
+        if (token == FORMAT_ID_INDETERMINATE)
+            return 0;
+        EC_ERROR_IF((token & ~FORMAT_ID_PREDEF) % sizeof(FormatParams),
+                    FLOAT_FORMAT_ASSERTION_FAILED);
+        return (word)((token & ~FORMAT_ID_PREDEF) / sizeof(FormatParams));
+    }
+    ECCheckFormatInfoStruc(fis);
+    a = FloatFormatLockFormatEntry(fis, token, &mem);
+    entry = FORMAT_ENTRY(a, token)->FE_listEntryNumber;
+    VMUnlock(mem);
+    return entry;
+}
+
+/* FloatFormatLockFreeFormatEntry: the format array locked with a free
+ * entry (*entry; the array grows by one if none is, up to MAX_FORMATS
+ * formats); NULL with *error FLOAT_FORMAT_TOO_MANY_FORMATS or
+ * FLOAT_FORMAT_CANNOT_ALLOC (unlocked then) */
+FormatArrayHeader *FloatFormatLockFreeFormatEntry(FormatInfoStruc *fis,
+                                                  word *entry,
+                                                  MemHandle *mem,
+                                                  word *error)
+{
+    FormatArrayHeader *a;
+    word si, end;
+
+    ECCheckFormatInfoStruc(fis);
+    a = VMLock(fis->FIS_userDefFmtArrayFileHan,
+               fis->FIS_userDefFmtArrayBlkHan, mem);
+    EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+    end = a->FAH_formatArrayEnd;
+    for (si = sizeof(FormatArrayHeader); si < end; si += sizeof(FormatEntry)) {
+        if (FORMAT_ENTRY(a, si)->FE_used == 0) {
+            *entry = si;
+            return a;
+        }
+        ECCheckUsedEntry(a, si);
+    }
+    if (a->FAH_numUserDefEntries == MAX_FORMATS) {
+        *error = FLOAT_FORMAT_TOO_MANY_FORMATS;
+        VMUnlock(*mem);
+        return NULL;
+    }
+    si = (word)(end + sizeof(FormatEntry));
+    if (!MemReAlloc(*mem, si, HAF_ZERO_INIT)) {
+        *error = FLOAT_FORMAT_CANNOT_ALLOC;
+        VMUnlock(*mem);
+        return NULL;
+    }
+    a = MemDeref(*mem);
+    a->FAH_formatArrayEnd = si;
+    si = (word)(si - sizeof(FormatEntry));
+    FORMAT_ENTRY(a, si)->FE_sig = FORMAT_ENTRY_SIG;
+    *entry = si;
+    return a;
+}
+
+/* FloatFormatLockFormatEntry: the format array locked (the entry of a
+ * user's format at the token) */
+FormatArrayHeader *FloatFormatLockFormatEntry(FormatInfoStruc *fis,
+                                              word token, MemHandle *mem)
+{
+    FormatArrayHeader *a;
+
+    ECCheckFormatInfoStruc(fis);
+    EC_ERROR_IF(token & FORMAT_ID_PREDEF, FLOAT_FORMAT_BAD_USER_DEF_TOKEN);
+    a = VMLock(fis->FIS_userDefFmtArrayFileHan,
+               fis->FIS_userDefFmtArrayBlkHan, mem);
+    EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+    EC_ERROR_IF(FORMAT_ENTRY(a, token)->FE_used != 0 &&
+                FORMAT_ENTRY(a, token)->FE_used != 0xff,
+                FLOAT_FORMAT_BAD_FORMAT_ENTRY);
+    return a;
+}
+
+/* FloatFormatDeleteUpdateListEntries: the list entries after that of a
+ * deleted entry one less */
+void FloatFormatDeleteUpdateListEntries(FormatArrayHeader *a, word entry)
+{
+    sword n = (sword)FORMAT_ENTRY(a, entry)->FE_listEntryNumber;
+    word di, end = a->FAH_formatArrayEnd;
+
+    EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+    for (di = sizeof(FormatArrayHeader); di < end; di += sizeof(FormatEntry)) {
+        FormatEntry *e = FORMAT_ENTRY(a, di);
+        if (!e->FE_used)
+            continue;
+        ECCheckUsedEntry(a, di);
+        EC_ERROR_IF(n == (sword)e->FE_listEntryNumber,
+                    FLOAT_FORMAT_BAD_FORMAT_LIST);
+        if (n > (sword)e->FE_listEntryNumber)
+            continue;
+        e->FE_listEntryNumber--;
+    }
+}
+
+/* FloatFormatIsFormatTheSame: whether the parameters and name of the
+ * user's format at the token are those given.  QUIRK: the asm took
+ * "repe cmpsb" and then cx = 0 for a match, so a difference in the last
+ * byte (of the name) counts as none; kept. */
+word _pascal FloatFormatIsFormatTheSame(FormatInfoStruc *fis,
+                                        FormatParams *params,
+                                        word formatToken)
+{
+    MemHandle mem;
+    FormatArrayHeader *a = FloatFormatLockFormatEntry(fis, formatToken,
+                                                      &mem);
+    const byte *s = (const byte *)&FORMAT_ENTRY(a, formatToken)->FE_params;
+    const byte *d = (const byte *)params;
+    word n = offsetof(FormatParams, FP_nameHan), i;
+
+    for (i = 0; i < n && s[i] == d[i]; i++)
+        ;
+    VMUnlock(mem);
+    return (i >= n - 1) ? FLOAT_FORMAT_PARAMS_MATCH
+                        : FLOAT_FORMAT_PARAMS_DONT_MATCH;
+}
+
+/* ---- the gadgets ---- */
+
+word GetEntryPos(optr list)
+{
+    return @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+void SetEntryPosNoFixup(optr item, word selection)
+{
+    @send item::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(selection, FALSE);
+}
+
+/* SetEntryPosViaOutput: the selection set through the output (in its
+ * thread, after what it was sent before); indeterminate if asked (the
+ * asm's dx) */
+void SetEntryPosViaOutput(optr ctrl, optr list, word selection,
+                          Boolean indeterminate)
+{
+    EventHandle ev = @record list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+                                                selection, indeterminate);
+    EventHandle d = @record null::MSG_META_DISPATCH_EVENT(ev, 0);
+
+    GenControlOutputActionEvent(ctrl, d);
+}
+
+/* GetRange: the integer of a value */
+sword GetRange(optr value)
+{
+    return (sword)@call value::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+}
+
+void SetRange(optr value, sword v)
+{
+    @send value::MSG_GEN_VALUE_SET_VALUE(
+        (WWFixedAsDWord)((dword)(word)v << 16), FALSE);
+}
+
+/* GetText: the text of an object in a block (its length in *length;
+ * the asm's carry: none) */
+MemHandle GetText(optr text, word *length)
+{
+    MemHandle h = @call text::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+
+    *length = 0;
+    if (h) {
+        const char *s = MemLock(h);
+        word n = 0;
+        while (s[n])
+            n++;
+        *length = n;
+        MemUnlock(h);
+    }
+    return h;
+}
+
+void SetText(optr text, const char *s)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+}
+
+/* SetTextRO: and (GPC_ONLY) not editable or selectable */
+void SetTextRO(optr text, const char *s)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    @call text::MSG_VIS_TEXT_MODIFY_EDITABLE_SELECTABLE(
+                                    0, VTS_SELECTABLE | VTS_EDITABLE);
+}
+
+/* SetTextStart: the text, the cursor at its start */
+void SetTextStart(optr text, const char *s)
+{
+    @call text::MSG_META_SUSPEND();
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    @call text::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0, 0);
+    @call text::MSG_META_UNSUSPEND();
+}
+
+void SetEnabled(optr o)
+{
+    @send o::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+void SetNotEnabled(optr o)
+{
+    @send o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+MemHandle GetChildBlock(optr ctrl)
+{
+    return ((TempGenControlInstance *)ObjVarDerefData(ctrl,
+                            TEMP_GEN_CONTROL_INSTANCE))->TGCI_childBlock;
+}
+
+MemHandle GetChildBlockAndFeatures(optr ctrl, WordFlags *features)
+{
+    TempGenControlInstance *t = ObjVarDerefData(ctrl,
+                                                TEMP_GEN_CONTROL_INSTANCE);
+
+    *features = t->TGCI_features;
+    return t->TGCI_childBlock;
+}
+
+/* SendToOutput: a message with a FormatInfoStruc to the output, as an
+ * action (recorded: the messages take the handle) */
+void SendToOutput(optr ctrl, Message msg, MemHandle fis)
+{
+    EventHandle ev;
+
+    switch (msg) {
+    case MSG_FLOAT_CTRL_REQUEST_MONIKER:
+        ev = @record null::MSG_FLOAT_CTRL_REQUEST_MONIKER(fis);
+        break;
+    case MSG_FLOAT_CTRL_UPDATE_UI:
+        ev = @record null::MSG_FLOAT_CTRL_UPDATE_UI(fis);
+        break;
+    case MSG_FLOAT_CTRL_FORMAT_SELECTED:
+        ev = @record null::MSG_FLOAT_CTRL_FORMAT_SELECTED(fis);
+        break;
+    case MSG_FLOAT_CTRL_USER_DEF_INVOKE:
+        ev = @record null::MSG_FLOAT_CTRL_USER_DEF_INVOKE(fis);
+        break;
+    case MSG_FLOAT_CTRL_USER_DEF_OK:
+        ev = @record null::MSG_FLOAT_CTRL_USER_DEF_OK(fis);
+        break;
+    case MSG_FLOAT_CTRL_FORMAT_DELETE:
+        ev = @record null::MSG_FLOAT_CTRL_FORMAT_DELETE(fis);
+        break;
+    default:
+        EC_ERROR_IF(msg != MSG_FLOAT_CTRL_FORMAT_APPLY,
+                    FLOAT_FORMAT_ASSERTION_FAILED);
+        ev = @record null::MSG_FLOAT_CTRL_FORMAT_APPLY(fis);
+        break;
+    }
+    GenControlOutputActionEvent(ctrl, ev);
+}
+
+/* MyError: an error box with a string of ControlStrings */
+void MyError(optr string)
+{
+    (void)UserStandardDialogOptr(NULL, NULL, 0, 0, string,
+            (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+            (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/* ConfirmDialog: a question (the string with arg); TRUE if not answered
+ * yes (the asm's carry) */
+Boolean ConfirmDialog(optr string, const char *arg)
+{
+    word r;
+    char *s;
+
+    (void)MemLock(OptrToHandle(string));
+    s = LMemDeref(string);
+    r = UserStandardDialog(NULL, NULL, NULL, (char *)arg, s,
+            (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+            (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+    return r != IC_YES;
+}

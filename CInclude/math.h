@@ -312,7 +312,20 @@ typedef ByteEnum    FloatStackType;
 #define	FORMAT_PARAMS_ID	0x63
 #define	FORMAT_INFO_STRUC_ID	(('y' << 8) | 'c')
 
-typedef struct {
+/*
+ * Port32: the format array is kept in documents (a VM block), so it and
+ * its entries keep the DOS16 layout, packed; a token is the byte offset
+ * of an entry, of the array or of the pre-defined table (FormatIdType),
+ * as on DOS16.  FP_nameHan, FP_nameOff stay words: the asm's table had
+ * the handle and chunk of the name there, which nothing reads; Port32
+ * leaves them 0 (Port32/ABI.md 13bh).
+ */
+#if defined(GEOS_PORT32) && defined(__GNUC__)
+#define FORMAT_PACKED	__attribute__((packed))
+#else
+#define FORMAT_PACKED
+#endif
+typedef struct FORMAT_PACKED {
     word	FAH_signature;
     word	FAH_numFormatEntries;
     word	FAH_numUserDefEntries;
@@ -324,7 +337,7 @@ typedef struct {
  * be sure to update the enum values in the FormatIdType declaration
  * below.
  */
-typedef struct {
+typedef struct FORMAT_PACKED {
     FloatFloatToAsciiParams_Union	FP_params;
 #ifdef DO_DBCS
     wchar	FP_formatName[FORMAT_NAME_LENGTH+1];
@@ -337,7 +350,7 @@ typedef struct {
     word	FP_signature;
 } FormatParams;
 
-typedef struct {
+typedef struct FORMAT_PACKED {
     FormatParams FE_params;
     word	FE_listEntryNumber;
     byte	FE_used;
@@ -348,7 +361,11 @@ typedef struct {
     word	FIS_signature;
     FileHandle	FIS_userDefFmtArrayFileHan;
     VMBlockHandle FIS_userDefFmtArrayBlkHan;
+#if defined(GEOS_PORT32)
+    MemHandle	FIS_childBlk;
+#else
     word	FIS_childBlk;
+#endif
     word	FIS_chooseFmtListChunk;
     word	FIS_features;
     byte	FIS_editFlag;
@@ -654,11 +671,29 @@ extern word _pascal FloatDateNumberGetYear(void);
 extern void _pascal FloatDateNumberGetMonthAndDay(byte *month, byte *day);
 extern word _pascal FloatGetNumDigitsInIntegerPart(void);
 
+#if defined(GEOS_PORT32)
+/* Port32: the handles have 32 bits; it returns the length (the asm's far
+ * routine did, in cx) */
+extern word _pascal FloatFormatNumber(FormatIdType formatToken,
+				      VMBlockHandle userDefBlkHan,
+				      VMFileHandle userDefFileHan,
+				      FloatNum *floatNum,
+				      char *resultLocation);
+/* the format string of a format ("#,##0.00"), of a positive or negative
+ * number; the asm took the frame of its caller (Port32/ABI.md 13bh) */
+extern void _pascal FloatGenerateFormatStr(FFA_stackFrame *frame,
+					   char *resultLocation,
+					   Boolean positive);
+/* the pre-defined formats localized again (LocalGetNumericFormat,
+ * LocalGetCurrencyFormat) */
+extern void _pascal FloatLocalizeFormats(void);
+#else
 extern void _pascal FloatFormatNumber(FormatIdType formatToken,
 				      word userDefBlkHan,
 				      word userDefFileHan,
 				      FloatNum *floatNum,
 				      char *resultLocation);
+#endif
 
 
 #ifdef __HIGHC__

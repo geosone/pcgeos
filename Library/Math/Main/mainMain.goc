@@ -1,0 +1,249 @@
+/*
+ * mainMain.goc -- after mainMain.asm: the library's entry routine, and
+ * the names and localization of the pre-defined formats.
+ *
+ * LCT_ATTACH puts the names of the pre-defined formats into their table
+ * (FloatFormatInitFormatNames), adapts the number formats to the user's
+ * settings (FloatFormatLocalizeFormats) and reserves the thread-private
+ * words of the float stack handle (two words: the handle has 32 bits);
+ * every new client thread gets a stack (FloatInit,
+ * FP_DEFAULT_STACK_ELEMENTS, growing), and loses it when it exits.
+ *
+ * Port32 has no coprocessor libraries (int8087.geo, intx87.geo).  So
+ * there is no "coprocessor" key to read, no DetectCoProcessor and no
+ * OverwriteRelocationTable, and the idata semaphore and the thread list
+ * of mainThread.asm are not needed (Port32/ABI.md 13bg).
+ */
+@include <stdapp.goh>
+#include <library.h>
+#include <thread.h>
+#include <localize.h>
+#include <math.h>
+#include <ec.h>
+#include <string.h>     /* memcpy */
+#include "../mathGlobals.h"
+#include "../mathConstants.h"
+
+#define STACK_HAN_WORDS 2
+
+/* FloatFormatInitFormatNames: the names of the pre-defined formats of
+ * the list (FloatFormatStrings) into their FormatParams */
+void FloatFormatInitFormatNames(void)
+{
+    word i;
+    optr name = FloatFormatGetPreDefName(0);
+    MemHandle h = OptrToHandle(name);
+
+    (void)MemLock(h);
+    for (i = 0; i < NUM_PRE_DEF_FORMATS; i++) {
+        const char *s;
+        char *d = FormatPreDefTbl[i].FP_formatName;
+        EC_ERROR_IF(FormatPreDefTbl[i].FP_signature != FORMAT_PARAMS_ID,
+                    FLOAT_FORMAT_BAD_PARAMS);
+        name = FloatFormatGetPreDefName(i);
+        s = LMemDeref(name);
+        while ((*d++ = *s++) != 0)      /* LocalCopyString */
+            ;
+    }
+    MemUnlock(h);
+}
+
+/* ---- FloatFormatLocalizeFormats: the user's localization of numbers
+ * and currency in the number formats ---- */
+
+#define FFLF_USE_DECIMAL_DIGITS 0x80
+#define FFLF_USE_LEAD_ZERO      0x40
+
+typedef struct {
+    byte    nFormat;                    /* NumberFormatFlags */
+    byte    nDigits;
+    byte    cFormat;                    /* CurrencyFormatFlags */
+    byte    cDigits;
+    char    cSymbol[CURRENCY_SYMBOL_LENGTH];
+} FLLocals;
+
+/* FLDecimalDigits */
+static void FLDecimalDigits(FloatFloatToAsciiParams *p, byte flags,
+                            byte digits)
+{
+    if (flags & FFLF_USE_DECIMAL_DIGITS)
+        p->decimalLimit = digits;
+}
+
+/* FLLeadZero: FFAF_NO_LEAD_ZERO unless the localization has the flag */
+static void FLLeadZero(FloatFloatToAsciiParams *p, byte locFlags,
+                       byte flag)
+{
+    p->formatFlags &= ~FFAF_NO_LEAD_ZERO;
+    if (!(locFlags & flag))
+        p->formatFlags |= FFAF_NO_LEAD_ZERO;
+}
+
+/* FLNumberFormat */
+static void FLNumberFormat(FloatFloatToAsciiParams *p, byte flags,
+                           const FLLocals *l)
+{
+    FLDecimalDigits(p, flags, l->nDigits);
+    if (flags & FFLF_USE_LEAD_ZERO)
+        FLLeadZero(p, l->nFormat, NFF_LEADING_ZERO);
+}
+
+/* FLCopyString: without the NULL; the new end */
+static char *FLCopyString(char *d, const char *s)
+{
+    while (*s)
+        *d++ = *s++;
+    return d;
+}
+
+/* FLSymbolSpace */
+static char *FLSymbolSpace(char *d, const FLLocals *l)
+{
+    if (l->cFormat & CFF_SPACE_AROUND_SYMBOL)
+        *d++ = ' ';
+    return d;
+}
+
+/* FLCurrencySymbol: the symbol as the header or the trailer, a space
+ * around it if the user wants one */
+static void FLCurrencySymbol(FloatFloatToAsciiParams *p, FLLocals *l)
+{
+    char *d;
+
+    p->header[0] = '\0';
+    p->trailer[0] = '\0';
+    l->cSymbol[PAD_STR_LEN - 1] = '\0';         /* (room for a space) */
+    p->formatFlags &= ~(FFAF_HEADER_PRESENT | FFAF_TRAILER_PRESENT);
+    if (l->cFormat & CFF_SYMBOL_BEFORE_NUMBER) {
+        p->formatFlags |= FFAF_HEADER_PRESENT;
+        d = FLCopyString(p->header, l->cSymbol);
+        d = FLSymbolSpace(d, l);
+    } else {
+        p->formatFlags |= FFAF_TRAILER_PRESENT;
+        d = FLSymbolSpace(p->trailer, l);
+        d = FLCopyString(d, l->cSymbol);
+    }
+    *d = '\0';
+}
+
+/* FLCurrencySign: where the sign goes, a minus or parentheses; the asm
+ * stored the characters as words (a character and the NULL) */
+static void FLCurrencySign(FloatFloatToAsciiParams *p, const FLLocals *l)
+{
+    char post = 0, pre = '-', postPos = 0;
+    word signFlags = FFAF_SIGN_CHAR_TO_FOLLOW_HEADER;
+    byte c = l->cFormat;
+
+    if (c & CFF_NEGATIVE_SIGN_BEFORE_SYMBOL)
+        signFlags = FFAF_SIGN_CHAR_TO_PRECEDE_TRAILER;
+    if (!(c & CFF_NEGATIVE_SIGN_BEFORE_NUMBER)) {
+        post = pre;
+        pre = 0;
+    }
+    if (!(c & CFF_USE_NEGATIVE_SIGN)) {
+        pre = '(';
+        post = ')';
+        postPos = ' ';
+        signFlags = 0;
+    }
+    p->formatFlags &= ~(FFAF_SIGN_CHAR_TO_FOLLOW_HEADER |
+                        FFAF_SIGN_CHAR_TO_PRECEDE_TRAILER);
+    p->formatFlags |= signFlags;
+    p->preNegative[0] = pre;
+    p->preNegative[1] = '\0';
+    p->postNegative[0] = post;
+    p->postNegative[1] = '\0';
+    p->prePositive[0] = '\0';
+    p->prePositive[1] = '\0';
+    p->postPositive[0] = postPos;
+    p->postPositive[1] = '\0';
+}
+
+/* FLCurrencyFormat */
+static void FLCurrencyFormat(FloatFloatToAsciiParams *p, byte flags,
+                             FLLocals *l)
+{
+    FLDecimalDigits(p, flags, l->cDigits);
+    FLLeadZero(p, l->cFormat, CFF_LEADING_ZERO);
+    FLCurrencySymbol(p, l);
+    FLCurrencySign(p, l);
+}
+
+/* the number formats, General to Scientific: what to take from the
+ * user's settings, and whether the format is one of currency */
+static const struct {
+    byte flags;
+    byte currency;
+} formatLocalizeInfo[NUM_NUMBER_FORMATS] = {
+    { FFLF_USE_LEAD_ZERO, 0 },                              /* General */
+    { FFLF_USE_DECIMAL_DIGITS | FFLF_USE_LEAD_ZERO, 0 },    /* Fixed */
+    { FFLF_USE_DECIMAL_DIGITS | FFLF_USE_LEAD_ZERO, 0 },    /* .. Commas */
+    { FFLF_USE_LEAD_ZERO, 0 },                              /* .. Integer */
+    { FFLF_USE_DECIMAL_DIGITS | FFLF_USE_LEAD_ZERO, 1 },    /* Currency */
+    { FFLF_USE_DECIMAL_DIGITS | FFLF_USE_LEAD_ZERO, 1 },    /* .. Commas */
+    { FFLF_USE_LEAD_ZERO, 1 },                              /* .. Integer */
+    { FFLF_USE_DECIMAL_DIGITS, 0 },                         /* Percentage */
+    { 0, 0 },                                               /* .. Integer */
+    { FFLF_USE_DECIMAL_DIGITS | FFLF_USE_LEAD_ZERO, 0 },    /* Thousands */
+    { FFLF_USE_DECIMAL_DIGITS | FFLF_USE_LEAD_ZERO, 0 },    /* Millions */
+    { FFLF_USE_DECIMAL_DIGITS, 0 }                          /* Scientific */
+};
+
+void FloatFormatLocalizeFormats(void)
+{
+    LocalNumericFormat nf;
+    LocalCurrencyFormat cf;
+    FLLocals l;
+    word i;
+
+    LocalGetNumericFormat(&nf);
+    l.nFormat = nf.numberFormatFlags;
+    l.nDigits = nf.decimalDigits;
+    LocalGetCurrencyFormat(&cf, l.cSymbol);
+    l.cFormat = cf.currencyFormatFlags;
+    l.cDigits = cf.currencyDigits;
+    for (i = 0; i < NUM_NUMBER_FORMATS; i++) {
+        /* (a copy: the table's entries are packed, FP_params at the
+         * start of each) */
+        FloatFloatToAsciiParams p;
+        memcpy(&p, &FormatPreDefTbl[i].FP_params, sizeof p);
+        if (formatLocalizeInfo[i].currency)
+            FLCurrencyFormat(&p, formatLocalizeInfo[i].flags, &l);
+        else
+            FLNumberFormat(&p, formatLocalizeInfo[i].flags, &l);
+        memcpy(&FormatPreDefTbl[i].FP_params, &p, sizeof p);
+    }
+}
+
+/* FloatLocalizeFormats: the exported routine */
+void _pascal FloatLocalizeFormats(void)
+{
+    FloatFormatLocalizeFormats();
+}
+
+Boolean _pascal MathLibraryEntry(LibraryCallType ty, GeodeHandle client)
+{
+    (void)client;
+    switch (ty) {
+    case LCT_ATTACH:
+        FloatFormatInitFormatNames();
+        FloatFormatLocalizeFormats();
+        stackHanOffset = ThreadPrivAlloc(STACK_HAN_WORDS,
+                                         GeodeGetCodeProcessHandle());
+        return stackHanOffset == 0;     /* no room: carry */
+    case LCT_DETACH:
+        if (stackHanOffset)
+            ThreadPrivFree(stackHanOffset, STACK_HAN_WORDS);
+        stackHanOffset = 0;
+        break;
+    case LCT_NEW_CLIENT_THREAD:
+        FloatInit(FP_DEFAULT_STACK_ELEMENTS, FLOAT_STACK_GROW);
+        break;
+    case LCT_CLIENT_THREAD_EXIT:
+        FloatExit();
+        break;
+    default:
+        break;
+    }
+    return FALSE;
+}

@@ -1,0 +1,179 @@
+/*
+ * uiFormatInternal.goc -- after uiFormatInternal.asm: the float format
+ * controller's messages of its list and triggers (each sends the output
+ * a FormatInfoStruc with the message the output handles: it knows the
+ * document's format array), and the format array's entries found, added
+ * and changed.
+ */
+@include "uiFormatInt.goh"
+
+/* MSG_FORMAT_SELECTED: the list's status message */
+@extern method FloatFormatClass, MSG_FORMAT_SELECTED
+{
+    word sel = GetEntryPos(FIS_OBJ(GetChildBlock(oself), @FormatsList));
+
+    (void)pself; (void)selection; (void)numSelections; (void)stateFlags;
+    if ((sword)sel < 0)
+        return;
+    FISSendToOutput(oself, MSG_FLOAT_CTRL_FORMAT_SELECTED, sel);
+}
+
+/* MSG_FORMAT_DELETE: the Delete trigger */
+@extern method FloatFormatClass, MSG_FORMAT_DELETE
+{
+    word sel = GetEntryPos(FIS_OBJ(GetChildBlock(oself), @FormatsList));
+
+    (void)pself; (void)trigger;
+    if ((sword)sel < 0)
+        return;
+    FISSendToOutput(oself, MSG_FLOAT_CTRL_FORMAT_DELETE, sel);
+}
+
+/* MSG_FORMAT_APPLY: the list's apply message */
+@extern method FloatFormatClass, MSG_FORMAT_APPLY
+{
+    word sel = GetEntryPos(FIS_OBJ(GetChildBlock(oself), @FormatsList));
+
+    (void)pself; (void)selection; (void)numSelections; (void)stateFlags;
+    if ((sword)sel < 0)
+        return;
+    FISSendToOutput(oself, MSG_FLOAT_CTRL_FORMAT_APPLY, sel);
+}
+
+/* FloatFormatGetFormatToken: the token of the user's format of a list
+ * entry */
+word FloatFormatGetFormatToken(FormatInfoStruc *fis, word entry)
+{
+    MemHandle mem;
+    FormatArrayHeader *a;
+    word si = sizeof(FormatArrayHeader);
+
+    ECCheckFormatInfoStruc(fis);
+    EC_ERROR_IF(entry < NUM_PRE_DEF_FORMATS, FLOAT_FORMAT_BAD_PARAMS);
+    a = FloatFormatLockFormatEntry(fis, si, &mem);
+    for (;;) {
+        FormatEntry *e = FORMAT_ENTRY(a, si);
+        if (e->FE_used) {
+            ECCheckUsedEntry(a, si);
+            if (e->FE_listEntryNumber == entry)
+                break;
+        }
+        si += sizeof(FormatEntry);
+        EC_ERROR_IF(si >= a->FAH_formatArrayEnd, FLOAT_FORMAT_BAD_FORMAT_LIST);
+    }
+    VMUnlock(mem);
+    return si;
+}
+
+/* FloatFormatAddFormatLow: a user's format added (the next list entry);
+ * FLOAT_FORMAT_NO_ERROR and its token, or the error */
+word FloatFormatAddFormatLow(FormatInfoStruc *fis, FormatParams *params,
+                             word *token)
+{
+    MemHandle mem;
+    word si, err = FLOAT_FORMAT_NO_ERROR;
+    FormatArrayHeader *a;
+    FormatEntry *e;
+
+    ECCheckFormatInfoStruc(fis);
+    a = FloatFormatLockFreeFormatEntry(fis, &si, &mem, &err);
+    if (!a)
+        return err;
+    e = FORMAT_ENTRY(a, si);
+    e->FE_listEntryNumber = (word)(a->FAH_numUserDefEntries +
+                                   NUM_PRE_DEF_FORMATS);
+    a->FAH_numUserDefEntries++;
+    e->FE_used = 0xff;
+    EC_ERROR_IF(params->FP_signature != FORMAT_PARAMS_ID,
+                FLOAT_FORMAT_BAD_PARAMS);
+    memcpy(&e->FE_params, params, sizeof(FormatParams));
+    VMDirty(mem);
+    VMUnlock(mem);
+    *token = si;
+    return FLOAT_FORMAT_NO_ERROR;
+}
+
+/* FloatFormatAddFormat: as the asm's C stub: the token of the format
+ * added, 0 if it could not be */
+word _pascal FloatFormatAddFormat(FormatInfoStruc *fis,
+                                  FormatParams *params)
+{
+    word token;
+
+    if (FloatFormatAddFormatLow(fis, params, &token) != FLOAT_FORMAT_NO_ERROR)
+        return 0;
+    return token;
+}
+
+/* FloatFormatChangeFormat: the parameters of the user's format at the
+ * token replaced */
+void FloatFormatChangeFormat(FormatInfoStruc *fis, word token,
+                             FormatParams *params)
+{
+    MemHandle mem;
+    FormatArrayHeader *a = FloatFormatLockFormatEntry(fis, token, &mem);
+
+    memcpy(&FORMAT_ENTRY(a, token)->FE_params, params, sizeof(FormatParams));
+    VMDirty(mem);
+    VMUnlock(mem);
+}
+
+/* ECCheckUsedEntry */
+void ECCheckUsedEntry(FormatArrayHeader *a, word entry)
+{
+    EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+    EC_ERROR_IF(entry >= a->FAH_formatArrayEnd, FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+    EC_ERROR_IF(FORMAT_ENTRY(a, entry)->FE_used != 0xff,
+                FLOAT_FORMAT_BAD_FORMAT_ENTRY);
+    (void)a; (void)entry;
+}
+
+/* MSG_FORMAT_USER_DEF_INVOKE: Create or Edit: a FormatInfoStruc kept
+ * for the dialog (formatInfoStrucHan), to the output */
+@extern method FloatFormatClass, MSG_FORMAT_USER_DEF_INVOKE
+{
+    word sel = GetEntryPos(FIS_OBJ(GetChildBlock(oself), @FormatsList));
+    FormatInfoStruc *fis;
+    MemHandle h = InitFormatInfoStruc(oself, &fis);
+
+    pself = ObjDerefGen(oself);
+    pself->formatInfoStrucHan = h;
+    fis->FIS_curSelection = sel;
+    fis->FIS_editFlag =
+        (OptrToChunk(trigger) == OptrToChunk(@UIFmtMainTriggerEdit)) ?
+        0xff : 0;
+    MemUnlock(h);
+    SendToOutput(oself, MSG_FLOAT_CTRL_USER_DEF_INVOKE, h);
+}
+
+/* MSG_FORMAT_USER_DEF_OK: the dialog's OK, once until the output is
+ * done with it (TEMP_FLOAT_CTRL_USER_DEFINE_ACTIVE) */
+@extern method FloatFormatClass, MSG_FORMAT_USER_DEF_OK
+{
+    MemHandle h;
+    word sel;
+    FormatInfoStruc *fis;
+
+    (void)trigger;
+    if (ObjVarFindData(oself, TEMP_FLOAT_CTRL_USER_DEFINE_ACTIVE))
+        return;
+    h = pself->formatInfoStrucHan;
+    (void)ObjVarAddData(oself, TEMP_FLOAT_CTRL_USER_DEFINE_ACTIVE, 0);
+    sel = GetEntryPos(FIS_OBJ(GetChildBlock(oself), @FormatsList));
+    fis = MemLock(h);
+    fis->FIS_curSelection = sel;
+    MemUnlock(h);
+    SendToOutput(oself, MSG_FLOAT_CTRL_USER_DEF_OK, h);
+}
+
+/* MSG_FORMAT_USER_DEF_CANCEL: the dialog's FormatInfoStruc freed */
+@extern method FloatFormatClass, MSG_FORMAT_USER_DEF_CANCEL
+{
+    MemHandle h = pself->formatInfoStrucHan;
+
+    (void)trigger;
+    pself->formatInfoStrucHan = 0;
+    if (h)
+        MemFree(h);
+}

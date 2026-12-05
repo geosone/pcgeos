@@ -10229,7 +10229,8 @@ Port32:
   (the transcendental functions), `floatConvert.c`
   (`FloatAsciiToFloat`), `floatFloatToAscii.c`, `floatGlobal.c`
   (the conversions of the C interface), `floatC.c`, `floatEC.c`,
-  `floatVariable.c`, `floatDateTime.c`; `mathConstants.h`, `Float/floatConstant.h` after
+  `floatVariable.goc`, `floatDateTime.c`, `floatFormat.c`;
+  `mathConstants.h`, `Float/floatConstant.h` after
   the `.def` files. No host math library: the routines are the asm's
   (the Hart approximations with their coefficient tables, `Sqrt` by
   Newton steps), written out in C; the geode is compiled with
@@ -10292,9 +10293,8 @@ Port32:
   of a weekday only is the next such day from today (the asm's loop);
   `FloatDateNumberGetMonthAndDay` rounds the number (as
   `FloatFloatToDword` did).
-- **Not yet** (empty entries): the formats (`floatFormat.asm`,
-  `Format/`, `FloatFormatClass`, `FloatCtrl`) and with them
-  `library ui`.
+- **The formats** (`FloatFormatClass`, the format array): section
+  13bh.
 - **The static library** `geos_math_float` is the same sources without
   the kernel (`FP_STANDALONE`: one stack per thread of 64 numbers) for
   `test_ffa`, which the Open Watcom dos32 build runs (it builds no
@@ -10311,6 +10311,70 @@ Port32:
   `math.floatFloatToAscii` and `.geosref` (against the output of the
   original library); `library.ansic` (`sscanf`, `fscanf`).
 
+## 13bh. The formats of the math library (`Library/Math`)
+
+- **Where:** `Float/floatFormat.c` (`FloatGenerateFormatStr`,
+  `FloatFormatNumber`), the pre-defined formats and their names in
+  `Float/floatVariable.goc` (`FormatPreDefTbl`, resource
+  `FloatFormatStrings`), `Main/mainMain.goc`
+  (`FloatFormatInitFormatNames`, `FloatFormatLocalizeFormats` on
+  `LCT_ATTACH`; `FloatLocalizeFormats`), the controller in `UI/`:
+  `uiFormatGlobal.goc` (the routines its output calls),
+  `uiFormatMethods.goc` (`FloatFormatClass`), `uiFormatInternal.goc`,
+  `uiFormatInternalLow.goc`, `uiFormatUtils.goc`, its objects from
+  `uiMain.ui` (uic -g, resources `FloatFormatUI` and `ControlStrings`).
+  `math32.gp` has `library ui`, as `math.gp`: the asm's far routine and
+  C stub of a format routine are one C routine, exported under both
+  names, and the controller's class is entry 199.
+- **The UI is GPC_ONLY's**, as the 16-bit build (`local.mk`: `-DGPC
+  -DGPC_ONLY`): one dialog with the list, the samples (a number, " is
+  displayed as: ", the number formatted, in texts that are neither
+  editable nor selectable) and the triggers; one child, both features.
+- **Data compatibility.** `FormatArrayHeader`, `FormatParams` (97
+  bytes) and `FormatEntry` are in documents: under `GEOS_PORT32` they
+  are packed (`FORMAT_PACKED`, `math.h`), so the offsets, the tokens
+  (a pre-defined format's: `FORMAT_ID_PREDEF` and its byte offset in
+  the table; a user's: its byte offset in the format array) and the
+  VM block are those of DOS16. `FP_nameHan`/`FP_nameOff` stay words
+  and are 0 (no client reads them). `FormatInfoStruc` is no document
+  data: `FIS_childBlk` is a `MemHandle` (32 bits), as the controller's
+  `formatInfoStrucHan`.
+- **Interfaces (`math.h`, `math.goh` under `GEOS_PORT32`):**
+  `FloatFormatNumber(token, blk, file, FloatNum *, char *)` returns the
+  length; `FloatGenerateFormatStr(FFA_stackFrame *, char *, Boolean
+  positive)` takes the frame the asm took from its caller;
+  `FloatFormatInit(VMFileHandle)`; `FloatFormatIsFormatTheSame(fis,
+  params, token)` returns `FLOAT_FORMAT_PARAMS_MATCH` or `_DONT_MATCH`
+  and `FloatFormatAddFormat(fis, params)` the token or 0, as the asm's
+  C stubs had them (the old prototypes did not); the controller's
+  messages (`MSG_FC_REQUEST_MONIKER`, `MSG_FORMAT_*`) have the
+  prototypes of the gadgets that send them (`GEN_DYNAMIC_LIST_QUERY_MSG`,
+  `GEN_ITEM_GROUP_*_MSG`, `GEN_BOOLEAN_GROUP_APPLY_MSG`,
+  `GEN_VALUE_APPLY_MSG`, `GEN_TRIGGER_ACTION`). `FFCFeatures` and
+  `FormatOption` are in `math.goh`. The `MSG_FLOAT_CTRL_*` messages to
+  the output are recorded with the handle (`GenControlOutputActionEvent`).
+- **Kept quirks:** `HandleStr` set the header/trailer flag also for an
+  empty string (it tested a register whose high byte was never 0);
+  `FloatFormatIsFormatTheSame` ignores a difference in the last byte
+  of the name (`repe cmpsb`, then `cx` = 0). Not kept: the asm's text
+  handler for a text it did not know popped its return address.
+- **`Format/` and `FloatCtrl/`** are dead code in the asm (no manager
+  includes them; `FloatCtrlInfoStruc` and `FLOAT_FORMAT_ADD_ENTRY` are
+  defined nowhere). `Format/formatMain.c` and `formatUtils.c` port them
+  as plain functions (not exported) with the structure as their
+  comments describe it (`Format/formatInt.h`). `FloatCtrl/` has no
+  procedure; there is nothing to port.
+- **Clients:** a geode that imports `math` now loads `ui` (tests that
+  load `math.geo` put `ui.geo` beside it).
+- **Tests:** `library.math` (the format routines without UI:
+  `FloatFormatNumber` of the pre-defined formats and of a format array,
+  `FloatGenerateFormatStr`); `library.ui.boot.format` (the controller
+  in a dialog of the uiboot application with a format array in a VM
+  file: the list of 31 formats and the samples of Fixed, Currency With
+  Commas chosen and applied, a format of the user made, its dialog's
+  samples, edited and deleted after the question, the date and time
+  formats).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
@@ -10325,5 +10389,4 @@ Port32:
    memory.
 3. **The DBCS string functions.** GEOS's `stdio.h`, `string.h` and
    `stdlib.h` are `ansic.geo` (section 13bf) and `math.geo` (13bg), not
-   the host's C library. Open: the DBCS entries of `ansic.gp`, and the
-   format routines of the math library (13bg).
+   the host's C library. Open: the DBCS entries of `ansic.gp`.

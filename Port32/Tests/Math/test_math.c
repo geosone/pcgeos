@@ -31,6 +31,8 @@
 
 extern const unsigned char math_geode[];
 extern const unsigned long math_geode_size;
+extern const unsigned char ui_geode[];
+extern const unsigned long ui_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -101,6 +103,9 @@ enum {
     E_FLOATSETSTACKPOINTER = 136, E_FLOATROLL = 137, E_FLOATROLLDOWN = 138,
     E_FLOATPICK = 139, E_FLOATFSTSW = 140, E_FLOATRANDOMIZE = 141,
     E_GETDATENUMBER = 188, E_GETDAYSINMONTH = 198,
+    E_FLOATGENERATEFORMATSTR = 142, E_FLOATFORMATNUMBER = 143,
+    E_FLOATFORMATNUMBER_C = 144, E_FLOATFORMATINIT = 145,
+    E_FLOATFORMATINIT_C = 156,
     E_FLOATFLOATTOASCII = 201, E_FLOATFLOATTOUNSIGNED = 205,
     E_FLOATUNSIGNEDTOFLOAT = 206
 };
@@ -698,6 +703,63 @@ static void TestDateTime(void)
     CHECK(xDepth() == 0);
 }
 
+/* the formats without their controller: FloatFormatNumber of the
+ * pre-defined formats, FloatGenerateFormatStr */
+static void TestFormats(void)
+{
+    word (*fmtNum)(word, VMBlockHandle, VMFileHandle, FloatNum *, char *) =
+	(word (*)(word, VMBlockHandle, VMFileHandle, FloatNum *, char *))
+	Entry(E_FLOATFORMATNUMBER);
+    void (*genStr)(FFA_stackFrame *, char *, Boolean) =
+	(void (*)(FFA_stackFrame *, char *, Boolean))
+	Entry(E_FLOATGENERATEFORMATSTR);
+    FloatNum n;
+    FFA_stackFrame fr;
+    char buf[FLOAT_TO_ASCII_HUGE_BUF_LEN];
+
+    CHECK(Entry(E_FLOATFORMATNUMBER) == Entry(E_FLOATFORMATNUMBER_C));
+    CHECK(Entry(E_FLOATFORMATINIT) == Entry(E_FLOATFORMATINIT_C));
+#define FMT(token, d, s) \
+    do { \
+	Push(d); \
+	xPopNumber(&n); \
+	buf[0] = 0; \
+	(void) fmtNum((token), 0, 0, &n, buf); \
+	printf("format 0x%x of %g: \"%s\"\n", (token), (double) (d), buf); \
+	CHECK(strcmp(buf, (s)) == 0); \
+    } while (0)
+    FMT(FORMAT_ID_FIXED, 1234.567, "1234.57");
+    FMT(FORMAT_ID_FIXED_WITH_COMMAS, 1234.567, "1,234.57");
+    FMT(FORMAT_ID_FIXED_INTEGER, 1234.567, "1235");
+    /* (the positive trailer of currency is a space: the parentheses of
+     * the negative numbers line up) */
+    FMT(FORMAT_ID_CURRENCY_WITH_COMMAS, 1234.567, "$1,234.57 ");
+    FMT(FORMAT_ID_CURRENCY, -0.567, "($0.57)");
+    FMT(FORMAT_ID_PERCENTAGE, 0.5, "50.00%");
+    FMT(FORMAT_ID_THOUSANDS, 1234567.0, "1234.57");
+    FMT(FORMAT_ID_DATE_SHORT, 32874.0, "1/2/90");
+    FMT(FORMAT_ID_TIME_HM_24HR, 0.75, "18:00");
+#undef FMT
+    CHECK(xDepth() == 0);
+
+    /* the format string of Fixed With Commas, positive and negative */
+    memset(&fr, 0, sizeof(fr));
+    fr.FFA_float.FFA_params.formatFlags = FFAF_USE_COMMAS;
+    fr.FFA_float.FFA_params.decimalLimit = 2;
+    fr.FFA_float.FFA_params.totalDigits = 15;
+    strcpy(fr.FFA_float.FFA_params.preNegative, "-");
+    genStr(&fr, buf, TRUE);
+    printf("format string: \"%s\"\n", buf);
+    CHECK(strcmp(buf, "#,##0.00") == 0);
+    genStr(&fr, buf, FALSE);
+    printf("format string: \"%s\"\n", buf);
+    CHECK(strcmp(buf, "-#,##0.00") == 0);
+    fr.FFA_float.FFA_params.decimalOffset = (byte) -3;
+    genStr(&fr, buf, TRUE);
+    CHECK(strcmp(buf, "#,##0.00 >> 3") == 0);
+    CHECK(xDepth() == 0);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -719,6 +781,8 @@ int main(int argc, char **argv)
     ghal_fs_mkdir(top);
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
+    /* math.geo imports the ui library (its float format controller) */
+    Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     FileSetStandardPath(SP_SYSTEM);
     lib = GeodeUseLibrary("math.geo", 0, 0, &e);
@@ -744,6 +808,7 @@ int main(int argc, char **argv)
     TestRandom();
     TestAscii();
     TestDateTime();
+    TestFormats();
 
     GeodeFreeLibrary(lib);
     printf("%s\n", fails ? "FAILED" : "ok");

@@ -496,6 +496,39 @@ done:
 
 /* ---------------------------------------------------------------------- */
 
+/* FloatDoPreNumeric, FloatDoPostNumeric and ConvertWordToAscii for
+ * FloatGenerateFormatStr (floatFormat.c), which shared them with the
+ * asm's frame: the characters go to buf from offset di, the new offset
+ * is returned */
+int FloatFFADoPreNumeric(FFA_stackFrame *frame, char *buf, int di)
+{
+    Out o;
+    o.buf = buf;
+    o.di = di;
+    FloatDoPreNumeric(frame, &o);
+    return o.di;
+}
+
+int FloatFFADoPostNumeric(FFA_stackFrame *frame, char *buf, int di)
+{
+    Out o;
+    o.buf = buf;
+    o.di = di;
+    FloatDoPostNumeric(frame, &o);
+    return o.di;
+}
+
+int FloatFFAConvertWordToAscii(char *buf, int di, word v)
+{
+    Out o;
+    o.buf = buf;
+    o.di = di;
+    ConvertWordToAscii(&o, v);
+    return o.di;
+}
+
+/* ---------------------------------------------------------------------- */
+
 word _pascal FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
                                FloatNum *number)
 {

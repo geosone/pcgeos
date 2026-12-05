@@ -15,7 +15,7 @@ endif()
 
 # math.geo in the C kernel, each routine by its entry number (math.gp's).
 if(GEOS_BUILD_GEODES)
-  geos_test_program(test_math EMBED math)
+  geos_test_program(test_math EMBED math ui)
   geos_add_test(library.math test_math)
   # (GEOS's math.h declares its own cabs, which gcc knows as a builtin)
   set_source_files_properties(test_math.c PROPERTIES

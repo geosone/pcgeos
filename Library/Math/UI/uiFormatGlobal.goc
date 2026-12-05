@@ -1,0 +1,474 @@
+/*
+ * uiFormatGlobal.goc -- after uiFormatGlobal.asm: the routines of the
+ * float format controller that its output (the target: a spreadsheet,
+ * a database) calls with the FormatInfoStruc the controller sent it:
+ * the format array of a document made, the list initialized, a format
+ * chosen, the dialog of a user's format, a format made, found by name,
+ * deleted, modified.
+ *
+ * The asm passed the FormatInfoStruc in es:0; here it is a pointer, and
+ * the routines are those of CInclude/math.goh (the asm's C stubs,
+ * uiFormatC.asm, are not needed).
+ */
+@include "uiFormatInt.goh"
+
+/* FloatFormatInit: a format array in a VM file: the header and one free
+ * entry */
+VMBlockHandle _pascal FloatFormatInit(VMFileHandle userDefVMFileHan)
+{
+    word size = sizeof(FormatArrayHeader) + sizeof(FormatEntry);
+    VMBlockHandle b = VMAlloc(userDefVMFileHan, size, 0);
+    MemHandle mem;
+    FormatArrayHeader *a = VMLock(userDefVMFileHan, b, &mem);
+
+    a->FAH_signature = FORMAT_ARRAY_HDR_SIG;
+    a->FAH_numFormatEntries = 1;
+    a->FAH_numUserDefEntries = 0;
+    a->FAH_formatArrayEnd = size;
+    FORMAT_ENTRY(a, sizeof(FormatArrayHeader))->FE_used = 0;
+    FORMAT_ENTRY(a, sizeof(FormatArrayHeader))->FE_sig = FORMAT_ENTRY_SIG;
+    VMDirty(mem);
+    VMUnlock(mem);
+    return b;
+}
+
+/* FISGetFormatCount: the pre-defined formats and the user's */
+static void FISGetFormatCount(FormatInfoStruc *fis, word *preDef,
+                              word *userDef)
+{
+    ECCheckFormatInfoStruc(fis);
+    *preDef = NUM_PRE_DEF_FORMATS;
+    *userDef = 0;
+    if (fis->FIS_userDefFmtArrayFileHan) {
+        MemHandle mem;
+        FormatArrayHeader *a = VMLock(fis->FIS_userDefFmtArrayFileHan,
+                                      fis->FIS_userDefFmtArrayBlkHan, &mem);
+        EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                    FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+        *userDef = a->FAH_numUserDefEntries;
+        VMUnlock(mem);
+    }
+}
+
+/* FloatFormatInitFormatList: the list as long as the formats, no
+ * selection (indeterminate) */
+void _pascal FloatFormatInitFormatList(FormatInfoStruc *fis)
+{
+    word preDef, userDef;
+    optr list = FIS_OBJ(fis->FIS_childBlk, @FormatsList);
+
+    ECCheckFormatInfoStruc(fis);
+    FISGetFormatCount(fis, &preDef, &userDef);
+    @call list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(preDef + userDef);
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, TRUE);
+}
+
+/* FloatFormatGetFormatParamsWithListEntry: the parameters of the format
+ * of the list entry FIS_curSelection into FIS_curParams; its token
+ * (FORMAT_ID_INDETERMINATE if none is selected: the asm's carry) */
+word _pascal FloatFormatGetFormatParamsWithListEntry(FormatInfoStruc *fis)
+{
+    word sel = fis->FIS_curSelection, token;
+
+    ECCheckFormatInfoStruc(fis);
+    if (sel == FORMAT_ID_INDETERMINATE)
+        return FORMAT_ID_INDETERMINATE;
+    EC_ERROR_IF(sel >= FORMAT_ID_PREDEF, FLOAT_FORMAT_BAD_FORMAT_ENTRY);
+    if ((sword)sel < NUM_PRE_DEF_FORMATS) {
+        EC_ERROR_IF(FormatPreDefTbl[sel].FP_signature != FORMAT_PARAMS_ID,
+                    FLOAT_FORMAT_BAD_PARAMS);
+        memcpy(&fis->FIS_curParams, &FormatPreDefTbl[sel],
+               sizeof(FormatParams));
+        token = (word)(sel * sizeof(FormatParams)) | FORMAT_ID_PREDEF;
+    } else {
+        MemHandle mem;
+        FormatArrayHeader *a = VMLock(fis->FIS_userDefFmtArrayFileHan,
+                                      fis->FIS_userDefFmtArrayBlkHan, &mem);
+        word si = sizeof(FormatArrayHeader);
+
+        EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                    FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+        for (;;) {
+            FormatEntry *e = FORMAT_ENTRY(a, si);
+            if (e->FE_used) {
+                EC_ERROR_IF(e->FE_used != 0xff,
+                            FLOAT_FORMAT_BAD_FORMAT_ENTRY);
+                if (e->FE_listEntryNumber == sel)
+                    break;
+            }
+            si += sizeof(FormatEntry);
+            EC_ERROR_IF(si >= a->FAH_formatArrayEnd,
+                        FLOAT_FORMAT_BAD_FORMAT_LIST);
+        }
+        memcpy(&fis->FIS_curParams, &FORMAT_ENTRY(a, si)->FE_params,
+               sizeof(FormatParams));
+        VMUnlock(mem);
+        token = si;
+    }
+    fis->FIS_curToken = token;
+    return token;
+}
+
+/* FloatFormatGetFormatParamsWithToken: the parameters of the user's
+ * format FIS_curToken into the buffer */
+void _pascal FloatFormatGetFormatParamsWithToken(FormatInfoStruc *fis,
+                                                 FormatParams *buffer)
+{
+    MemHandle mem;
+    word token = fis->FIS_curToken;
+    FormatArrayHeader *a = FloatFormatLockFormatEntry(fis, token, &mem);
+
+    memcpy(buffer, &FORMAT_ENTRY(a, token)->FE_params, sizeof(FormatParams));
+    VMUnlock(mem);
+}
+
+/* the text of the second sample of the main list (a chunk of the child
+ * block), not editable: a date or time has none */
+static void UseMoniker(MemHandle cb, optr text, optr moniker)
+{
+    optr t = FIS_OBJ(cb, text);
+
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_OPTR(FIS_OBJ(cb, moniker), 0);
+    @call t::MSG_VIS_TEXT_MODIFY_EDITABLE_SELECTABLE(
+                                    0, VTS_EDITABLE | VTS_SELECTABLE);
+}
+
+/* FloatFormatProcessFormatSelected: the format of the list entry
+ * FIS_curSelection chosen: the gadgets that do not apply to it disabled,
+ * its samples */
+void _pascal FloatFormatProcessFormatSelected(FormatInfoStruc *fis)
+{
+    MemHandle cb = fis->FIS_childBlk;
+    word token;
+    Boolean define = (fis->FIS_features & FCF_DEFINE_FORMATS) != 0;
+
+    ECCheckFormatInfoStruc(fis);
+    token = FloatFormatGetFormatParamsWithListEntry(fis);
+    fis->FIS_curToken = token;
+    SetEnabled(FIS_OBJ(cb, @UIFmtMainFormatStr));
+    SetEnabled(FIS_OBJ(cb, @UIFmtMainSample1Group));
+    if (fis->FIS_curParams.FP_params.FFAP_FLOAT.formatFlags &
+        FFDT_DATE_TIME_OP) {
+        SetNotEnabled(FIS_OBJ(cb, @UIFmtMainFormatGroup));
+        SetNotEnabled(FIS_OBJ(cb, @UIFmtMainSample2Group));
+        UseMoniker(cb, @UIFmtMainSample2Base, @UIFmtMainSample2NullMoniker);
+        if (define)
+            SetNotEnabled(FIS_OBJ(cb, @UIFmtMainTriggerCreate));
+    } else {
+        SetEnabled(FIS_OBJ(cb, @UIFmtMainFormatGroup));
+        SetEnabled(FIS_OBJ(cb, @UIFmtMainSample2Group));
+        UseMoniker(cb, @UIFmtMainSample2Base, @UIFmtMainSample2MainMoniker);
+        if (define)
+            SetEnabled(FIS_OBJ(cb, @UIFmtMainTriggerCreate));
+    }
+    if (define) {
+        /* a pre-defined format can be neither edited nor deleted */
+        if (token & FORMAT_ID_PREDEF) {
+            SetNotEnabled(FIS_OBJ(cb, @UIFmtMainTriggerDelete));
+            SetNotEnabled(FIS_OBJ(cb, @UIFmtMainTriggerEdit));
+        } else {
+            SetEnabled(FIS_OBJ(cb, @UIFmtMainTriggerDelete));
+            SetEnabled(FIS_OBJ(cb, @UIFmtMainTriggerEdit));
+        }
+    }
+    UpdateMainSamples(fis);
+}
+
+/* FloatFormatInvokeUserDefDB: the dialog of a user's format up, with
+ * the parameters of FIS_curParams (the format to edit, or the one a new
+ * format starts from) */
+void _pascal FloatFormatInvokeUserDefDB(FormatInfoStruc *fis)
+{
+    MemHandle cb = fis->FIS_childBlk;
+    FloatFloatToAsciiParams *p = FIS_PARAMS(fis);
+    word flags = p->formatFlags;
+    word options = 0;
+    optr o;
+
+    ECCheckFormatInfoStruc(fis);
+    SetText(FIS_OBJ(cb, @UIFmtNameGroup), "");
+    SetRange(FIS_OBJ(cb, @UIFmtNumDecimals), (sbyte)p->decimalLimit);
+    SetRange(FIS_OBJ(cb, @UIFmtDecimalOffset), (sbyte)p->decimalOffset);
+    SetEntryPosNoFixup(FIS_OBJ(cb, @UIFmtBooleanComp1),
+                       (flags & FFAF_SCIENTIFIC) ? 1 : 0);
+    if (flags & FFAF_USE_COMMAS)
+        options |= FO_COMMA;
+    if (flags & FFAF_PERCENT)
+        options |= FO_PCT;
+    if (flags & FFAF_NO_LEAD_ZERO)
+        options |= FO_LEAD_ZERO;
+    if (flags & FFAF_NO_TRAIL_ZEROS)
+        options |= FO_TRAIL_ZERO;
+    if (flags & FFAF_SIGN_CHAR_TO_FOLLOW_HEADER)
+        options |= FO_HEADER_SIGN_POS;
+    if (flags & FFAF_SIGN_CHAR_TO_PRECEDE_TRAILER)
+        options |= FO_TRAILER_SIGN_POS;
+    o = FIS_OBJ(cb, @UIFmtBooleanComp2);
+    @send o::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(options, 0);
+    SetText(FIS_OBJ(cb, @UIFmtPreNegative), p->preNegative);
+    SetText(FIS_OBJ(cb, @UIFmtPostNegative), p->postNegative);
+    SetText(FIS_OBJ(cb, @UIFmtPrePositive), p->prePositive);
+    SetText(FIS_OBJ(cb, @UIFmtPostPositive), p->postPositive);
+    SetText(FIS_OBJ(cb, @UIFmtHeader), p->header);
+    SetText(FIS_OBJ(cb, @UIFmtTrailer), p->trailer);
+    FormatUpdateSamples(fis);
+    o = FIS_OBJ(cb, @UIFmtUserDefDB);
+    @send o::MSG_GEN_INTERACTION_INITIATE();
+    SetTextStart(FIS_OBJ(cb, @UIFmtNameGroup),
+                 fis->FIS_curParams.FP_formatName);
+    {
+        /* (GPC_ONLY) the samples not editable, once the dialog is up */
+        optr texts[5];
+        word i;
+        texts[0] = @UIFmtFormatStr;
+        texts[1] = @UIFmtSample1Base;
+        texts[2] = @UIFmtSample1Sample;
+        texts[3] = @UIFmtSample2Base;
+        texts[4] = @UIFmtSample2Sample;
+        for (i = 0; i < 5; i++) {
+            o = FIS_OBJ(cb, texts[i]);
+            @call o::MSG_VIS_TEXT_MODIFY_EDITABLE_SELECTABLE(
+                                    0, VTS_EDITABLE | VTS_SELECTABLE);
+        }
+    }
+}
+
+/* FloatFormatCallUserDefDB */
+static optr UserDefDB(FormatInfoStruc *fis)
+{
+    return FIS_OBJ(fis->FIS_childBlk, @UIFmtUserDefDB);
+}
+
+/* FloatFormatCreateFormat: the format of the dialog made (or the one
+ * edited changed); TRUE (carry) after an error, which was shown */
+static Boolean FloatFormatCreateFormat(FormatInfoStruc *fis)
+{
+    word token = FloatFormatGetFormatTokenWithName(fis);
+    word err;
+    optr msg = NullOptr;
+
+    if (token != FLOAT_FORMAT_FORMAT_NAME_NOT_FOUND &&
+        (!fis->FIS_editFlag || token != fis->FIS_curToken)) {
+        MyError(@formatNameNotUnique);
+        return TRUE;
+    }
+    if (fis->FIS_editFlag) {
+        token = FloatFormatGetFormatToken(fis, fis->FIS_curSelection);
+        FloatFormatChangeFormat(fis, token, &fis->FIS_curParams);
+        err = FLOAT_FORMAT_NO_ERROR;
+    } else {
+        word newToken;
+        err = FloatFormatAddFormatLow(fis, &fis->FIS_curParams, &newToken);
+    }
+    if (err == FLOAT_FORMAT_TOO_MANY_FORMATS)
+        msg = @formatTooManyFormats;
+    else if (err == FLOAT_FORMAT_CANNOT_ALLOC)
+        msg = @formatAllocError;
+    if (msg) {
+        MyError(msg);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* FloatFormatUserDefOK: the OK of the dialog: the format made with the
+ * name given, the dialog down; 0, or -1 after an error (the dialog
+ * stays) */
+word _pascal FloatFormatUserDefOK(FormatInfoStruc *fis)
+{
+    optr db = UserDefDB(fis), out;
+    MemHandle h;
+    word len;
+    Boolean err;
+
+    ECCheckFormatInfoStruc(fis);
+    @call db::MSG_GEN_APPLY();
+    h = GetText(FIS_OBJ(fis->FIS_childBlk, @UIFmtNameGroup), &len);
+    if (!len) {
+        if (h)
+            MemFree(h);
+        MyError(@formatNoName);
+        err = TRUE;
+    } else {
+        const char *s = MemLock(h);
+        char *d = fis->FIS_curParams.FP_formatName;
+        while ((*d++ = *s++) != 0)
+            ;
+        MemFree(h);
+        err = FloatFormatCreateFormat(fis);
+        if (!err)
+            (void)@call db::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    /* the controller may take the next OK */
+    out = @call db::MSG_META_GET_OBJ_BLOCK_OUTPUT();
+    (void)@call out::MSG_META_DELETE_VAR_DATA(
+                                    TEMP_FLOAT_CTRL_USER_DEFINE_ACTIVE);
+    return err ? 0xffff : 0;
+}
+
+/* DoesNameMatch? */
+static Boolean DoesNameMatch(const char *a, const char *b)
+{
+    while (*a == *b) {
+        if (!*a)
+            return TRUE;
+        a++;
+        b++;
+    }
+    return FALSE;
+}
+
+/* FloatFormatGetFormatTokenWithName: the token of the format named as
+ * FIS_curParams (the pre-defined ones first);
+ * FLOAT_FORMAT_FORMAT_NAME_NOT_FOUND if none is */
+word _pascal FloatFormatGetFormatTokenWithName(FormatInfoStruc *fis)
+{
+    const char *name = fis->FIS_curParams.FP_formatName;
+    MemHandle mem;
+    FormatArrayHeader *a;
+    word i, si, end, token = FLOAT_FORMAT_FORMAT_NAME_NOT_FOUND;
+
+    ECCheckFormatInfoStruc(fis);
+    for (i = 0; i < NUM_FORMAT_PARAMS; i++) {
+        EC_ERROR_IF(FormatPreDefTbl[i].FP_signature != FORMAT_PARAMS_ID,
+                    FLOAT_FORMAT_BAD_PARAMS);
+        if (DoesNameMatch(name, FormatPreDefTbl[i].FP_formatName))
+            return (word)(i * sizeof(FormatParams)) | FORMAT_ID_PREDEF;
+    }
+    a = FloatFormatLockFormatEntry(fis, sizeof(FormatArrayHeader), &mem);
+    end = a->FAH_formatArrayEnd;
+    for (si = sizeof(FormatArrayHeader); si < end; si += sizeof(FormatEntry)) {
+        FormatEntry *e = FORMAT_ENTRY(a, si);
+        if (!e->FE_used)
+            continue;
+        ECCheckUsedEntry(a, si);
+        if (DoesNameMatch(name, e->FE_params.FP_formatName)) {
+            token = si;
+            break;
+        }
+    }
+    VMUnlock(mem);
+    return token;
+}
+
+/* FloatFormatDeleteLow: the user's format at the token deleted */
+static word FloatFormatDeleteLow(FormatInfoStruc *fis, word token)
+{
+    MemHandle mem;
+    FormatArrayHeader *a = FloatFormatLockFormatEntry(fis, token, &mem);
+
+    FORMAT_ENTRY(a, token)->FE_used = 0;
+    FloatFormatDeleteUpdateListEntries(a, token);
+    EC_ERROR_IF(a->FAH_numUserDefEntries == 0, FLOAT_FORMAT_ASSERTION_FAILED);
+    a->FAH_numUserDefEntries--;
+    VMDirty(mem);
+    VMUnlock(mem);
+    return token;
+}
+
+/* FloatFormatDelete: the user's format FIS_curToken deleted if the user
+ * says so; its token, or FORMAT_ID_INDETERMINATE */
+FormatIdType _pascal FloatFormatDelete(FormatInfoStruc *fis)
+{
+    ECCheckFormatInfoStruc(fis);
+    if (ConfirmDialog(@formatConfirmDeleteStr,
+                      fis->FIS_curParams.FP_formatName))
+        return FORMAT_ID_INDETERMINATE;
+    return (FormatIdType)FloatFormatDeleteLow(fis, fis->FIS_curToken);
+}
+
+/* getPreDefFormat: a pre-defined format into FIS_curParams */
+static void GetPreDefFormat(FormatInfoStruc *fis, word token)
+{
+    word i = (word)((token & ~FORMAT_ID_PREDEF) / sizeof(FormatParams));
+
+    EC_ERROR_IF(FormatPreDefTbl[i].FP_signature != FORMAT_PARAMS_ID,
+                FLOAT_FORMAT_BAD_PARAMS);
+    memcpy(&fis->FIS_curParams, &FormatPreDefTbl[i], sizeof(FormatParams));
+}
+
+/* modifyFromPreDefFormat: the pre-defined format with the commas, the
+ * trailing zeros and the decimals of the current one */
+static void ModifyFromPreDefFormat(FormatInfoStruc *fis, word token)
+{
+    FloatFloatToAsciiParams *p = FIS_PARAMS(fis);
+    word flags = p->formatFlags;
+    byte limit = p->decimalLimit;
+
+    GetPreDefFormat(fis, token);
+    flags &= FFAF_USE_COMMAS | FFAF_NO_TRAIL_ZEROS;
+    p->formatFlags &= ~(FFAF_USE_COMMAS | FFAF_NO_TRAIL_ZEROS);
+    p->formatFlags |= flags;
+    p->decimalLimit = limit;
+}
+
+/* FloatFormatGetModifiedFormat: the format FIS_curToken modified (the
+ * commas toggled, currency, percentage, the decimals); the token of the
+ * format that is that: a pre-defined one, a user's one, or a user's one
+ * made for it (named by its number) */
+word _pascal FloatFormatGetModifiedFormat(FormatInfoStruc *fis,
+                                          FloatModifyFormatFlags modifyFlags)
+{
+    word token = fis->FIS_curToken, si, n;
+    FloatFloatToAsciiParams *p = FIS_PARAMS(fis);
+    MemHandle mem;
+    FormatArrayHeader *a;
+    word i;
+
+    ECCheckFormatInfoStruc(fis);
+    if (token & FORMAT_ID_PREDEF) {
+        GetPreDefFormat(fis, token);
+    } else {
+        a = VMLock(fis->FIS_userDefFmtArrayFileHan,
+                   fis->FIS_userDefFmtArrayBlkHan, &mem);
+        EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                    FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+        EC_ERROR_IF(FORMAT_ENTRY(a, token)->FE_used != 0xff,
+                    FLOAT_FORMAT_BAD_FORMAT_ENTRY);
+        memcpy(&fis->FIS_curParams, &FORMAT_ENTRY(a, token)->FE_params,
+               sizeof(FormatParams));
+        VMUnlock(mem);
+    }
+    if (modifyFlags & FMFF_COMMA)
+        p->formatFlags ^= FFAF_USE_COMMAS;
+    if (modifyFlags & FMFF_CURRENCY)
+        ModifyFromPreDefFormat(fis, FORMAT_ID_CURRENCY);
+    if (modifyFlags & FMFF_PERCENTAGE)
+        ModifyFromPreDefFormat(fis, FORMAT_ID_PERCENTAGE);
+    if (modifyFlags & FMFF_SET_DECIMALS) {
+        p->decimalLimit = (byte)(modifyFlags & FMFF_DECIMALS);
+        p->formatFlags &= ~FFAF_NO_TRAIL_ZEROS;
+    }
+    /* a pre-defined format with these parameters? */
+    for (i = 0; i < NUM_FORMAT_PARAMS; i++) {
+        EC_ERROR_IF(FormatPreDefTbl[i].FP_signature != FORMAT_PARAMS_ID,
+                    FLOAT_FORMAT_BAD_PARAMS);
+        if (!memcmp(&FormatPreDefTbl[i].FP_params, p,
+                    sizeof(FloatFloatToAsciiParams)))
+            return (word)(i * sizeof(FormatParams)) | FORMAT_ID_PREDEF;
+    }
+    /* a user's one? */
+    a = VMLock(fis->FIS_userDefFmtArrayFileHan,
+               fis->FIS_userDefFmtArrayBlkHan, &mem);
+    EC_ERROR_IF(a->FAH_signature != FORMAT_ARRAY_HDR_SIG,
+                FLOAT_FORMAT_BAD_FORMAT_ARRAY);
+    n = a->FAH_numUserDefEntries;
+    for (si = sizeof(FormatArrayHeader); n; n--, si += sizeof(FormatEntry)) {
+        EC_ERROR_IF(FORMAT_ENTRY(a, si)->FE_used != 0xff,
+                    FLOAT_FORMAT_BAD_FORMAT_ENTRY);
+        if (!memcmp(&FORMAT_ENTRY(a, si)->FE_params.FP_params, p,
+                    sizeof(FloatFloatToAsciiParams))) {
+            VMUnlock(mem);
+            return si;
+        }
+    }
+    n = a->FAH_numUserDefEntries;
+    VMUnlock(mem);
+    /* no: a new one, named by the number of the user's formats */
+    UtilHex32ToAscii(fis->FIS_curParams.FP_formatName, n,
+                     UHTAF_NULL_TERMINATE);
+    if (FloatFormatAddFormatLow(fis, &fis->FIS_curParams, &si) !=
+        FLOAT_FORMAT_NO_ERROR)
+        return fis->FIS_curToken;
+    return si;
+}

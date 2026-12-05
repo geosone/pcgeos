@@ -104,4 +104,10 @@ word FloatFloatToAscii_StdFormat(char *resultString, FloatNum *number,
 word FloatGetNumDigitsInIntegerPart(void);
 #endif
 
+/* the pieces of FloatFloatToAscii that FloatGenerateFormatStr uses
+ * (floatFormat.c): to buf from offset di, the new offset returned */
+int FloatFFADoPreNumeric(FFA_stackFrame *frame, char *buf, int di);
+int FloatFFADoPostNumeric(FFA_stackFrame *frame, char *buf, int di);
+int FloatFFAConvertWordToAscii(char *buf, int di, word v);
+
 #endif

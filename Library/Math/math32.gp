@@ -9,8 +9,13 @@
 #
 # Port32/ABI.md 13bg: the coprocessor library hooks (FloatHardware*, the
 # stack depth and handle of mainThread.asm) are left out, there are no
-# coprocessor libraries.  Not here yet, as empty entries: the formats
-# (floatFormat.asm, Format/, UI/, FloatFormatClass).
+# coprocessor libraries.
+#
+# The formats (Port32/ABI.md 13bh): FloatFormatClass, its UI (UI/,
+# FloatFormatUI and ControlStrings, uic -g) and the names of the
+# pre-defined formats (FloatFormatStrings) need the ui library, as in
+# math.gp.  The asm's far routine and C stub of a format routine are one
+# C routine (CInclude/math.goh).
 #
 name math.lib
 
@@ -23,6 +28,11 @@ type	library, single
 entry	MathLibraryEntry
 
 library	geos
+library	ui
+
+resource FloatFormatUI		ui-object read-only shared
+resource ControlStrings		lmem read-only shared
+resource FloatFormatStrings	lmem read-only shared
 
 
 export	FloatInit
@@ -167,7 +177,31 @@ export	FloatRollDown as FLOATROLLDOWN
 export	FloatPick as FLOATPICK
 export	FloatFSTSW
 export	FloatRandomize as FLOATRANDOMIZE
-skip 25
+export	FloatGenerateFormatStr
+export	FloatFormatNumber
+export	FloatFormatNumber as FLOATFORMATNUMBER
+export	FloatFormatInit
+export	FloatFormatGetFormatParamsWithListEntry
+export	FloatFormatInitFormatList
+export	FloatFormatProcessFormatSelected
+export	FloatFormatInvokeUserDefDB
+export	FloatFormatUserDefOK
+export	FloatFormatGetFormatTokenWithName
+export	FloatFormatGetFormatParamsWithToken
+export	FloatFormatDelete
+export	FloatFormatIsFormatTheSame
+export	FloatFormatAddFormat
+export	FloatFormatInit as FLOATFORMATINIT
+export	FloatFormatGetFormatParamsWithListEntry as FLOATFORMATGETFORMATPARAMSWITHLISTENTRY
+export	FloatFormatInitFormatList as FLOATFORMATINITFORMATLIST
+export	FloatFormatProcessFormatSelected as FLOATFORMATPROCESSFORMATSELECTED
+export	FloatFormatInvokeUserDefDB as FLOATFORMATINVOKEUSERDEFDB
+export	FloatFormatUserDefOK as FLOATFORMATUSERDEFOK
+export	FloatFormatGetFormatTokenWithName as FLOATFORMATGETFORMATTOKENWITHNAME
+export	FloatFormatGetFormatParamsWithToken as FLOATFORMATGETFORMATPARAMSWITHTOKEN
+export	FloatFormatDelete as FLOATFORMATDELETE
+export	FloatFormatIsFormatTheSame as FLOATFORMATISFORMATTHESAME
+export	FloatFormatAddFormat as FLOATFORMATADDFORMAT
 export	FloatPushNumber as FloatPushNumberInternal
 export	FloatPopNumber as FloatPopNumberInternal
 export	FloatSetStackSize as FloatSetStackSizeInternal
@@ -195,13 +229,14 @@ export	FloatTimeNumberGetSeconds as TimeNumberGetSeconds
 export	FloatStringGetDateNumber as StringGetDateNumber
 export	FloatStringGetTimeNumber as StringGetTimeNumber
 export	FloatGetDaysInMonth as GetDaysInMonth
-skip 1
+export	FloatFormatClass
 incminor
-skip 1
+export	FloatLocalizeFormats
 incminor
 export	FloatFloatToAscii as FLOATFLOATTOASCII
 incminor GetModifiedFormat
-skip 2
+export	FloatFormatGetModifiedFormat
+export	FloatFormatGetModifiedFormat as FLOATFORMATGETMODIFIEDFORMAT
 incminor
 export	FloatUnsignedToFloat
 export	FloatFloatToUnsigned as FLOATFLOATTOUNSIGNED

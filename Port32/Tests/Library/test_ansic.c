@@ -47,6 +47,8 @@ extern const unsigned char compress_geode[];
 extern const unsigned long compress_geode_size;
 extern const unsigned char math_geode[];
 extern const unsigned long math_geode_size;
+extern const unsigned char ui_geode[];
+extern const unsigned long ui_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -788,6 +790,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/ansic.geo", ansic_geode, ansic_geode_size);
     Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
+    /* math.geo imports the ui library (its float format controller) */
+    Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     FileSetStandardPath(SP_SYSTEM);
     lib = GeodeUseLibrary("ansic.geo", 0, 0, &e);

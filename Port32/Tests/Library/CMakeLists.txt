@@ -80,7 +80,7 @@ geos_test_program(test_ui_boot
                   EMBED ui uiboot motif hostvid vidmem berkeley styles text ruler
                         color spell
                         sound stream tsnddrv truetype cooper bricks kbd thwr pen
-                        spool pscript epson9 filestr eps compress
+                        spool pscript epson9 filestr eps compress math
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.ui.boot test_ui_boot DISPLAY)
@@ -111,6 +111,10 @@ geos_add_test(library.ui.boot.ink test_ui_boot DISPLAY ink)
 # list, the orientation, a custom width, an envelope, a margin, apply to
 # the output, the UI's changes, the largest page
 geos_add_test(library.ui.boot.pzc test_ui_boot DISPLAY pzc)
+# the float format controller of the math library (Library/Math/UI):
+# the list, a format applied, a format of the user made, edited and
+# deleted, the date and time formats
+geos_add_test(library.ui.boot.format test_ui_boot DISPLAY format)
 # the print dialog of the spool library (SpoolSummonsClass) with two
 # printers: the printer list, the qualities, the pages, copies and
 # collating, the print mode, the options dialog (SpoolChangeClass),
@@ -209,7 +213,7 @@ geos_add_test(library.compress test_compress)
 
 # the ANSI C library (Library/AnsiC): the string and memory routines and
 # malloc, each by its entry number, with their edge cases
-geos_test_program(test_ansic EMBED ansic math compress)
+geos_test_program(test_ansic EMBED ansic math ui compress)
 geos_add_test(library.ansic test_ansic)
 
 # the spell check library (Library/Spell) on the dictionaries,
