@@ -1,6 +1,7 @@
 # The ANSI C library (ansic.geo, "ANSI C Library") in C, beside the asm:
 # one C file per asm file (ansic.c, string_asm.c, memory_asm.c,
-# malloc_asm.c) and the C files of the 16-bit build (string.c).
+# malloc_asm.c, stdlib_asm.c, stdio_asm.c) and the C files of the 16-bit
+# build (string.c, stdio.c; scanf.c waits for the float library).
 # ansic32.gp has the parameters; the 16-bit build keeps ansic.gp.
 #
 # It is GEOS's own C library: its routines must not become calls of the
@@ -15,7 +16,15 @@ geos_geode(ansic
            ${CMAKE_CURRENT_SOURCE_DIR}/string_asm.c
            ${CMAKE_CURRENT_SOURCE_DIR}/memory_asm.c
            ${CMAKE_CURRENT_SOURCE_DIR}/malloc_asm.c
+           ${CMAKE_CURRENT_SOURCE_DIR}/stdlib_asm.c
+           ${CMAKE_CURRENT_SOURCE_DIR}/stdio_asm.c
            ${CMAKE_CURRENT_SOURCE_DIR}/string.c
+           ${CMAKE_CURRENT_SOURCE_DIR}/stdio.c
            GP ansic32.gp REV ansic.rev
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
            OPTIONS -fno-builtin -fno-tree-loop-distribute-patterns)
+
+# (stdio.c has a comment opened inside a comment, which hides its
+# "FALL-THRU" from the compiler)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/stdio.c
+  PROPERTIES COMPILE_OPTIONS "-Wno-comment;-Wno-implicit-fallthrough")

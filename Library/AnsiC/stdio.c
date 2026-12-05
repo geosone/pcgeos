@@ -28,6 +28,19 @@
 #include <Ansi/string.h>
 #include <Ansi/stdio.h>
 
+#ifdef GEOS_PORT32
+/* Port32 (Port32/ABI.md): the C name; an argument narrower than an int
+ * comes as an int, and an int (%d, %u, %x, %c, the * width) has 32 bits */
+#define VSPRINTF	vsprintf
+#define ARG_WORD	unsigned int
+#define ARG_SWORD	int
+#define ARG_CHAR	int
+#else
+#define ARG_WORD	word
+#define ARG_SWORD	sword
+#define ARG_CHAR	char
+#endif
+
 /***/
 
 #ifdef __HIGHC__
@@ -109,7 +122,7 @@ sword _pascal
 
 	    fieldWidth = 0;
 	    if (mych == _TEXT('*')) {
-		fieldWidth = va_arg(args, word);
+		fieldWidth = va_arg(args, ARG_WORD);
 		mych = *str++;
 	    } else {
 	        while ( (mych >= _TEXT('0')) && (mych <= _TEXT('9')) ) {
@@ -124,7 +137,7 @@ sword _pascal
 	    if (mych == _TEXT('.')) {
 		mych = *str++;
 		if (mych == _TEXT('*')) {
-/*		    precision =  va_arg(args, word); */
+/*		    precision =  va_arg(args, ARG_WORD); */
 		    mych = *str++;
 		} else {
 	            while ( (mych >= _TEXT('0')) && (mych <= _TEXT('9')) ) {
@@ -153,7 +166,7 @@ sword _pascal
 		    if (longSize || (mych == _TEXT('w'))) {
 			d = va_arg(args, sdword);
 		    } else {
-			d = va_arg(args, sword);
+			d = va_arg(args, ARG_SWORD);
 		    }
 		    if (d < 0) {
 			d = -d;
@@ -193,7 +206,7 @@ sword _pascal
 		    if (longSize) {
 			d = va_arg(args, dword);
 		    } else {
-			d = va_arg(args, word);
+			d = va_arg(args, ARG_WORD);
 		    }
 	            UtilHex32ToAscii((char*)fieldBuf, d, UHTAF_NULL_TERMINATE);
 		    break;
@@ -207,7 +220,7 @@ sword _pascal
 		    if (longSize) {
 			d = va_arg(args, dword);
 		    } else {
-			d = va_arg(args, word);
+			d = va_arg(args, ARG_WORD);
 		    }
 		    if (specialConv) {
 			*cptr++ = _TEXT('0');
@@ -243,7 +256,7 @@ sword _pascal
 		    break;
 		}
 		case _TEXT('c') : {	    /* char */
-		    fieldBuf[0] = va_arg(args, char);
+		    fieldBuf[0] = va_arg(args, ARG_CHAR);
 		    break;
 		}
 		case _TEXT('%') : {	    /* % sign */
@@ -406,7 +419,7 @@ sword _pascal
 
 	    fieldWidth = 0;
 	    if (mych == '*') {
-		fieldWidth = va_arg(args, word);
+		fieldWidth = va_arg(args, ARG_WORD);
 		mych = *str++;
 	    } else {
 	        while ( (mych >= '0') && (mych <= '9') ) {
@@ -421,7 +434,7 @@ sword _pascal
 	    if (mych == '.') {
 		mych = *str++;
 		if (mych == '*') {
-/*		    precision =  va_arg(args, word); */
+/*		    precision =  va_arg(args, ARG_WORD); */
 		    mych = *str++;
 		} else {
 	            while ( (mych >= '0') && (mych <= '9') ) {
@@ -450,7 +463,7 @@ sword _pascal
 		    if (longSize || (mych == 'w')) {
 			d = va_arg(args, sdword);
 		    } else {
-			d = va_arg(args, sword);
+			d = va_arg(args, ARG_SWORD);
 		    }
 		    if (d < 0) {
 			d = -d;
@@ -492,7 +505,7 @@ sword _pascal
 		    if (longSize) {
 			d = va_arg(args, dword);
 		    } else {
-			d = va_arg(args, word);
+			d = va_arg(args, ARG_WORD);
 		    }
 	            UtilHex32ToAscii(fieldBuf, d, UHTAF_NULL_TERMINATE|
 			UHTAF_SBCS_STRING);
@@ -507,7 +520,7 @@ sword _pascal
 		    if (longSize) {
 			d = va_arg(args, dword);
 		    } else {
-			d = va_arg(args, word);
+			d = va_arg(args, ARG_WORD);
 		    }
 		    if (specialConv) {
 			*cptr++ = '0';
@@ -542,7 +555,7 @@ sword _pascal
 		    break;
 		}
 		case 'c' : {	    /* char */
-		    fieldBuf[0] = va_arg(args, char);
+		    fieldBuf[0] = va_arg(args, ARG_CHAR);
 		    break;
 		}
 		case '%' : {	    /* % sign */

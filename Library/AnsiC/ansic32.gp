@@ -5,10 +5,10 @@
 # the C name finds the same routine (the C symbol of the export).
 # The "publish"ed entries of ansic.gp are plain exports here.
 #
-# Not here yet, as empty entries (Port32/ABI.md section 13bf): the
-# formatted output (0, 1), the streams (29-39, 49-51), qsort and bsearch
-# (40, 41) and scanf (52, 53).  The DBCS entries (the second "skip 21"
-# of a SBCS build) and the Watcom runtime (__U4M...) are not ported.
+# Not here yet, as empty entries (Port32/ABI.md section 13bf): scanf
+# (52, 53; it needs the float library).  The DBCS entries (the second
+# "skip 21" of a SBCS build) and the Watcom runtime (__U4M...) are not
+# ported.
 #
 name ansic.lib
 
@@ -22,7 +22,8 @@ entry	AnsiCEntry
 
 library	geos
 
-skip 2
+export	sprintf	as _sprintf
+export	vsprintf as VSPRINTF
 export	strlen	as STRLEN
 export	strchr	as STRCHR
 export	strrchr	as STRRCHR
@@ -50,7 +51,19 @@ export	memcmp	as MEMCMP_OLD
 export	_Malloc	as _MALLOC
 export	_Free	as _FREE
 export	_ReAlloc as _REALLOC
-skip 13
+export	fseek	as FSEEK
+export	fopen	as FOPEN
+export	fclose	as FCLOSE
+export	ftell	as FTELL
+export	fwrite	as FWRITE
+export	fread	as FREAD
+export	fgetc	as FGETC_OLD
+export	fflush	as FFLUSH
+export	rename	as RENAME
+export	fdopen	as FDOPEN
+export	fdclose	as FDCLOSE
+export	qsort	as QSORT
+export	bsearch	as BSEARCH
 
 # incminor
 export	memchr	as MEMCHR
@@ -63,8 +76,15 @@ export	memccpy	as MEMCCPY
 # incminor
 export	strncat	as STRNCAT
 
-# incminor, incminor, incminor
-skip 5
+# incminor
+export	feof	as FEOF
+export	fgets	as FGETS
+
+# incminor
+export	fgetc	as FGETC
+
+# incminor: sscanf, fscanf
+skip 2
 
 # incminor: the second skip of ansic.gp is the DBCS one
 skip 19

@@ -12,12 +12,26 @@
  *     8-aligned and apart, freed heaps going away, calloc zeroing
  *     reused memory, large blocks up to the word limit, realloc of
  *     both kinds in place and moved, the heaps of two geodes apart
- *     (compress.geo stands in for a second geode).
+ *     (compress.geo stands in for a second geode);
+ *   - qsort and bsearch (stdlib_asm.c): 0 and 1 elements, equal keys,
+ *     compare routines returning more than 16 bits, a nested qsort,
+ *     bsearch on even and odd counts, before, between and after;
+ *   - sprintf (stdio.c): each conversion and flag as the C of the 16-bit
+ *     build has them (WWFixed %w, the precision taken as more width,
+ *     %f skipped as X, NULL strings);
+ *   - the streams (stdio_asm.c), in a thread of a geode (the list of
+ *     streams is in the geode's private data): write, read back by
+ *     bytes, lines and blocks larger than the buffer, ftell and fseek
+ *     while reading and writing, feof, fdopen and fdclose, fflush of all
+ *     streams, rename, and malloc with NullHandle on that geode's heap.
  */
 #include "kernelC.h"
 #include "ghal.h"
 #include <heap.h>
 #include <file.h>
+#include <thread.h>
+#include <timer.h>
+#include <stdarg.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -65,6 +79,11 @@ enum {
     E_MEMCHR = 42, E_MEMCMP, E_MEMCPY, E_MEMMOVE, E_MEMSET, E_MEMCCPY,
     E_STRNCAT
 };
+enum {
+    E_SPRINTF = 0, E_VSPRINTF, E_FSEEK = 29, E_FOPEN, E_FCLOSE, E_FTELL,
+    E_FWRITE, E_FREAD, E_FGETC_OLD, E_FFLUSH, E_RENAME, E_FDOPEN,
+    E_FDCLOSE, E_QSORT, E_BSEARCH, E_FEOF = 49, E_FGETS, E_FGETC
+};
 
 static GeodeHandle lib, other;
 
@@ -104,6 +123,25 @@ static void *(*xmemccpy)(void *, void *, word, word);
 static void *(*xmalloc)(word, GeodeHandle, word);
 static void (*xfree)(void *, GeodeHandle);
 static void *(*xrealloc)(void *, word, GeodeHandle);
+typedef int Cmp(const void *, const void *);
+static void (*xqsort)(void *, word, word, Cmp *);
+static void *(*xbsearch)(const void *, const void *, word, word, Cmp *);
+static sword (*xsprintf)(char *, const char *, ...);
+static sword (*xvsprintf)(char *, const char *, va_list);
+typedef void XFILE;
+static XFILE *(*xfopen)(const char *, const char *);
+static XFILE *(*xfdopen)(FileHandle, const char *);
+static int (*xfclose)(XFILE *);
+static FileHandle (*xfdclose)(XFILE *);
+static int (*xfseek)(XFILE *, dword, word);
+static dword (*xftell)(XFILE *);
+static word (*xfwrite)(const void *, word, word, XFILE *);
+static word (*xfread)(void *, word, word, XFILE *);
+static int (*xfgetc)(XFILE *);
+static char *(*xfgets)(char *, int, XFILE *);
+static int (*xfeof)(XFILE *);
+static int (*xfflush)(XFILE *);
+static int (*xrename)(const char *, const char *);
 
 static void Strings(void)
 {
@@ -428,6 +466,242 @@ static void Malloc(void)
     }
 }
 
+/* ---- qsort, bsearch ---- */
+
+typedef struct { int key, seq; } Pair;
+
+static int CmpInt(const void *a, const void *b)
+{
+    return *(const int *) a - *(const int *) b;
+}
+
+/* differences of more than 16 bits: only the sign may count */
+static int CmpBig(const void *a, const void *b)
+{
+    long x = *(const int *) a, y = *(const int *) b;
+
+    return x < y ? -0x10000 : x > y ? 0x20000 : 0;
+}
+
+static int CmpPair(const void *a, const void *b)
+{
+    return ((const Pair *) a)->key - ((const Pair *) b)->key;
+}
+
+static int nestedOK;
+
+/* a compare routine that sorts too */
+static int CmpNested(const void *a, const void *b)
+{
+    int t[3] = { 3, 1, 2 };
+
+    xqsort(t, 3, sizeof(int), CmpInt);
+    if (t[0] != 1 || t[1] != 2 || t[2] != 3)
+	nestedOK = 0;
+    return CmpInt(a, b);
+}
+
+static void Sort(void)
+{
+    int a[50], i, k, one = 7;
+    Pair p[20];
+
+    for (i = 0; i < 50; i++)
+	a[i] = (i * 37) % 50 - 25;
+    xqsort(a, 50, sizeof(int), CmpInt);
+    for (i = 1; i < 50; i++)
+	CHECK(a[i - 1] < a[i]);
+    xqsort(&one, 1, sizeof(int), CmpInt);	/* 1 and 0: nothing */
+    CHECK(one == 7);
+    xqsort(NULL, 0, sizeof(int), CmpInt);
+    for (i = 0; i < 50; i++)
+	a[i] = 70000 * ((i * 13) % 50) - 1000000;
+    xqsort(a, 50, sizeof(int), CmpBig);
+    for (i = 1; i < 50; i++)
+	CHECK(a[i - 1] < a[i]);
+    for (i = 0; i < 20; i++) {
+	p[i].key = (i * 7) % 4;
+	p[i].seq = i;
+    }
+    xqsort(p, 20, sizeof(Pair), CmpPair);	/* equal keys */
+    for (i = 1; i < 20; i++)
+	CHECK(p[i - 1].key <= p[i].key);
+    nestedOK = 1;
+    for (i = 0; i < 10; i++)
+	a[i] = 10 - i;
+    xqsort(a, 10, sizeof(int), CmpNested);
+    CHECK(nestedOK && a[0] == 1 && a[9] == 10);
+
+    /* bsearch: every element, and the gaps, of odd and even counts */
+    for (i = 0; i < 9; i++)
+	a[i] = 10 * i;
+    for (k = 8; k <= 9; k++)
+	for (i = -1; i <= 10 * k; i++) {
+	    int *f = xbsearch(&i, a, (word) k, sizeof(int), CmpInt);
+
+	    if (i >= 0 && i % 10 == 0 && i / 10 < k)
+		CHECK(f == a + i / 10);
+	    else
+		CHECK(f == NULL);
+	}
+    CHECK(xbsearch(&one, a, 0, sizeof(int), CmpInt) == NULL);
+    i = 5;
+    CHECK(xbsearch(&i, &i, 1, sizeof(int), CmpInt) == &i);
+}
+
+/* ---- sprintf ---- */
+
+static sword V(char *b, const char *f, ...)
+{
+    va_list ap;
+    sword n;
+
+    va_start(ap, f);
+    n = xvsprintf(b, f, ap);
+    va_end(ap);
+    return n;
+}
+
+#define SP(want, ...) \
+    do { char b_[128]; sword n_ = xsprintf(b_, __VA_ARGS__); \
+	 CHECK(strcmp(b_, want) == 0 && n_ == (sword) strlen(want)); \
+	 if (strcmp(b_, want)) printf("  got \"%s\"\n", b_); } while (0)
+
+static void Printf(void)
+{
+    char b[64];
+
+    SP("plain", "plain");
+    SP("", "");
+    SP("-5|42|0", "%d|%d|%d", -5, 42, 0);
+    SP("  -5|42   |00042", "%4d|%-5d|%05d", -5, 42, 42);
+    SP("+7| 7|-7", "%+d|% d|% d", 7, 7, -7);
+    SP("-2000000000|100000", "%ld|%d", -2000000000L, 100000);
+    SP("65535|4000000000", "%u|%lu", 65535u, 4000000000ul);
+    SP("ff|FF|0xff|0XFF|0", "%x|%X|%#x|%#X|%x", 255, 255, 255, 255, 0);
+    SP("deadbeef", "%lx", 0xdeadbeeful);
+    SP("abc|[  ab]|[ab  ]|", "%s|[%4s]|[%-4s]|%s", "abc", "ab", "ab",
+       (char *) NULL);
+    SP("x|%|y", "%c|%%|%c", 'x', 'y');
+    SP("1.5000|-2.2500|3.0", "%w|%w|%w", (sdword) 0x18000,
+       (sdword) -0x24000, (sdword) 0x30000);
+    SP("X|9", "%f|%d", 1.5, 9);		/* %f is skipped */
+    SP("X", "%q");
+    SP("   7", "%*d", 4, 7);
+    SP("12", "%.2d", 12);			/* precision: more width (2) */
+    CHECK(xsprintf(b, "%5.2d|", 1) == 53);	/* width 52 */
+    CHECK(V(b, "%s-%d", "v", 3) == 3 && strcmp(b, "v-3") == 0);
+}
+
+/* ---- the streams, in a thread of `other' ---- */
+
+static volatile int streamsDone;
+
+static void Streams(void)
+{
+    static char big[10000], back[10000];
+    char line[64];
+    XFILE *f;
+    FileHandle fh;
+    int i, c;
+    unsigned char *m;
+
+    for (i = 0; i < (int) sizeof(big); i++)
+	big[i] = (char) ('a' + i % 26);
+    (void) FileDelete("RENAMED.TXT");		/* of an earlier run */
+    f = xfopen("STREAM.TXT", "w");
+    CHECK(f != NULL);
+    if (!f)
+	return;
+    CHECK(xfwrite("line one\nline two\n", 1, 18, f) == 18);
+    CHECK(xftell(f) == 18);
+    CHECK(xfwrite(big, 100, 100, f) == 100);	/* larger than the buffer */
+    CHECK(xftell(f) == 10018);
+    CHECK(xfwrite("end", 3, 1, f) == 1);
+    CHECK(xfgetc(f) == EOF);			/* not open for reading */
+    CHECK(xfclose(f) == 0);
+
+    f = xfopen("STREAM.TXT", "r");
+    CHECK(f != NULL);
+    if (!f)
+	return;
+    CHECK(xfwrite("x", 1, 1, f) == 0);		/* not open for writing */
+    CHECK(xfgetc(f) == 'l');
+    CHECK(xftell(f) == 1);
+    CHECK(xfgets(line, sizeof(line), f) == line);
+    CHECK(strcmp(line, "ine one\n") == 0);
+    CHECK(xfgets(line, 5, f) == line && strcmp(line, "line") == 0);
+    CHECK(xfgets(line, 1, f) == line && line[0] == 0);
+    CHECK(xfgets(line, sizeof(line), f) && strcmp(line, " two\n") == 0);
+    CHECK(xftell(f) == 18);
+    CHECK(xfread(back, 100, 100, f) == 100);	/* past the buffer */
+    CHECK(memcmp(back, big, 10000) == 0);
+    CHECK(!xfeof(f));
+    CHECK(xfread(back, 1, 10, f) == 3 && memcmp(back, "end", 3) == 0);
+    CHECK(xfeof(f));
+    CHECK(xfgetc(f) == EOF);
+    CHECK(xfgets(line, sizeof(line), f) == line &&
+	  line[0] == (char) EOF && line[1] == 0);
+    CHECK(xfseek(f, 5, FILE_POS_START) == 0);
+    CHECK(!xfeof(f));
+    CHECK(xfgetc(f) == 'o');
+    CHECK(xfseek(f, 3, FILE_POS_RELATIVE) == 0);	/* from the reader */
+    CHECK(xftell(f) == 9);
+    CHECK(xfgetc(f) == 'l');
+    CHECK(xfseek(f, (dword) -3, FILE_POS_END) == 0);
+    CHECK(xfgetc(f) == 'e');
+    CHECK(xfread(back, 0, 5, f) == 0);
+    fh = xfdclose(f);				/* the file stays open */
+    CHECK(fh != 0);
+    CHECK(FileClose(fh, FALSE) == 0);
+
+    /* the file opened for reading and writing, as a stream */
+    fh = FileOpen("STREAM.TXT", FILE_ACCESS_RW | FILE_DENY_NONE);
+    CHECK(fh != 0);
+    f = xfdopen(fh, "r+");
+    CHECK(f != NULL);
+    if (!f)
+	return;
+    CHECK(xfgetc(f) == 'l');
+    CHECK(xfseek(f, 0, FILE_POS_START) == 0);
+    CHECK(xfwrite("LINE", 1, 4, f) == 1 * 4);
+    CHECK(xftell(f) == 4);
+    CHECK(xfflush(NULL) == 0);			/* all of the geode's */
+    CHECK(xfdclose(f) == fh);
+    CHECK(FilePos(fh, 0, FILE_POS_START) == 0);
+    CHECK(FileRead(fh, line, 9, FALSE) == 9 &&
+	  memcmp(line, "LINE one\n", 9) == 0);
+    CHECK(FileClose(fh, FALSE) == 0);
+
+    CHECK(xrename("STREAM.TXT", "RENAMED.TXT") == 0);
+    CHECK(xfopen("STREAM.TXT", "r") == NULL);
+    f = xfopen("RENAMED.TXT", "rN");
+    CHECK(f != NULL);
+    if (f) {
+	c = xfgetc(f);
+	CHECK(c == 'L');
+	CHECK(xfclose(f) == 0);
+    }
+    CHECK(xrename("NOFILE.TXT", "X.TXT") != 0);
+    CHECK(FileDelete("RENAMED.TXT") == 0);
+
+    /* malloc for the current process (NullHandle): this geode's heap */
+    m = xmalloc(20, 0, 0);
+    CHECK(m != NULL);
+    if (m) {
+	CHECK(MemOwner(MemPtrToHandle(m)) == other);
+	xfree(m, 0);
+    }
+}
+
+static word StreamThread(word v)
+{
+    (void) v;
+    Streams();
+    streamsDone = 1;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -488,11 +762,40 @@ int main(int argc, char **argv)
     xmalloc = Entry(E_MALLOC);
     xfree = Entry(E_FREE);
     xrealloc = Entry(E_REALLOC);
-    CHECK(ProcGetLibraryEntry(lib, 0) == NULL);	/* not ported yet */
+    xqsort = Entry(E_QSORT);
+    xbsearch = Entry(E_BSEARCH);
+    xsprintf = Entry(E_SPRINTF);
+    xvsprintf = Entry(E_VSPRINTF);
+    xfopen = Entry(E_FOPEN);
+    xfdopen = Entry(E_FDOPEN);
+    xfclose = Entry(E_FCLOSE);
+    xfdclose = Entry(E_FDCLOSE);
+    xfseek = Entry(E_FSEEK);
+    xftell = Entry(E_FTELL);
+    xfwrite = Entry(E_FWRITE);
+    xfread = Entry(E_FREAD);
+    xfgetc = Entry(E_FGETC);
+    xfgets = Entry(E_FGETS);
+    xfeof = Entry(E_FEOF);
+    xfflush = Entry(E_FFLUSH);
+    xrename = Entry(E_RENAME);
+    CHECK(Entry(E_FGETC_OLD) == Entry(E_FGETC));
+    CHECK(ProcGetLibraryEntry(lib, 52) == NULL);	/* sscanf: not yet */
 
     Strings();
     Memory();
     Malloc();
+    Sort();
+    Printf();
+    if (other) {
+	int i;
+
+	CHECK(ThreadCreate(PRIORITY_STANDARD, 0, StreamThread, 4096,
+			   other) != 0);
+	for (i = 0; i < 600 && !streamsDone; i++)
+	    TimerSleep(1);
+	CHECK(streamsDone);
+    }
 
     if (other)
 	GeodeFreeLibrary(other);

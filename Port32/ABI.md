@@ -10111,10 +10111,14 @@ Port32:
 
 - **Where:** `ansic.geo` ("ANSI C Library", token `ANSI`) with one C
   file beside each `.asm`: `ansic.c` (`AnsiCEntry`, the private data
-  of each geode), `string_asm.c`, `memory_asm.c`, `malloc_asm.c`; the
-  C of the 16-bit build `string.c` (`atoi`, `itoa`, `strrev`, now
-  under their C names: the pascal names of the 16-bit compilers were
-  upper case); `ansic.h`, `ansicErrors.h` after the `.def` files.
+  of each geode), `string_asm.c`, `memory_asm.c`, `malloc_asm.c`,
+  `stdlib_asm.c` (`qsort`, `bsearch`), `stdio_asm.c` (the streams);
+  the C of the 16-bit build `string.c` (`atoi`, `itoa`, `strrev`) and
+  `stdio.c` (`sprintf`, `vsprintf`), now under their C names (the
+  pascal names of the 16-bit compilers were upper case); `ansic.h`,
+  `ansicErrors.h` after the `.def` files. `scanf.c` is not built yet:
+  it needs the float library (`FloatAsciiToFloat`), which is no geode
+  of the port yet.
   It is GEOS's own C library: the routines are written out, nothing
   goes to the host's C library, and the library is compiled with
   `-fno-builtin -fno-tree-loop-distribute-patterns` so its loops do
@@ -10125,10 +10129,9 @@ Port32:
   (`MEMCPY_OLD`..., `strncat_old`) are the same routines as the new
   ones (the asm fell through to them). The kernel's `memcpy`,
   `memmove`, `memset`, `memcmp` (section 13bd) come first for a client
-  that imports those names. Empty entries for now: `sprintf`,
-  `VSPRINTF` (0, 1), the streams (29 to 39, 49 to 51), `qsort`,
-  `bsearch` (40, 41), `sscanf`, `fscanf` (52, 53). Not ported: the
-  DBCS entries and the Watcom runtime (`__U4M`...).
+  that imports those names. Empty entries for now: `sscanf`, `fscanf`
+  (52, 53). Not ported: the DBCS entries and the Watcom runtime
+  (`__U4M`...).
 - **Strings:** SBCS. As the asm: `strchr`/`strrchr` find the null for
   a null char (the low byte of `c` counts), `strpos`/`strrpos` return
   0xffff for nothing, `strncat` with length 0 writes nothing (not even
@@ -10161,12 +10164,49 @@ Port32:
   `MemReAlloc`; to size 0 it frees and returns NULL; of NULL it is
   `malloc`. The fatal errors are those of `ansicErrors.def`, numbered
   in its order.
+- **qsort, bsearch:** `qsort` sorts with the kernel's `ArrayQuickSort`
+  as the asm (equal elements end up as there). The asm's callback found
+  the compare routine in `qsort`'s stack frame; `ArrayQuickSort` passes
+  a word, so Port32 keeps the routine in one of 32 slots and passes the
+  slot (a compare routine may sort, threads sort at once; with all
+  slots in use `qsort` waits a tick). A compare routine returns an int
+  of 32 bits and only its sign counts (the asm took the 16 bits of an
+  int). `bsearch` halves as the asm does, so it finds the same one of
+  equal elements; its EC check that the half fits in 64K is gone.
+- **sprintf:** the C of the 16-bit build, unchanged in what it
+  supports: `%d %u %x %X %s %c %%`, `%w` (WWFixed, four decimals),
+  the flags `- 0 + space #`, a width or `*`, `l`; the digits of a
+  precision add to the width (`%5.2d` is width 52) and `.*` takes no
+  argument; `%f` takes its double and prints `X`, as does an unknown
+  conversion. Port32: an argument without `l` is an int, which has 32
+  bits (`%d` of 100000 prints 100000), `%c` takes an int.
+- **Streams:** as the asm, a stream is a block (`HF_SWAPABLE`) with a
+  header and a buffer of 4096 bytes, used as its semaphore
+  (`MemPLock`); the `FILE *` is the block's handle (the asm: an fptr
+  with the handle in its low word). The streams of the current
+  geode are a list whose head is in its private data (words 4 and 5),
+  for `fflush(NULL)`; a thread that belongs to no geode has no list.
+  The header has the mode word, the offsets of the data's end and the
+  next byte, and 32-bit links and file handles. Mode strings, buffering
+  (writes of half the buffer or more and reads of what is left go
+  straight to the file), `ftell` and `fseek` (relative seeks while
+  reading count from the reader), `feof` (the end seen and the buffer
+  used up), `fgets` (an `EOF` is stored as the byte 0xff, as the asm
+  stored `fgetc`'s low byte), append and binary modes refused, the
+  error indicator missing: as the asm.
 - **Test:** `library.ansic` (every routine by its entry number: empty
   strings, nulls, chars above 127, the limits of the counted routines,
   empty sets; `memmove` over itself both ways; the old entries; malloc
   over several heaps, alignment, contents, a freed heap gone, `calloc`
   of reused memory, large blocks up to the limit, `realloc` in place,
-  moved and from small to large, the heaps of two geodes apart).
+  moved and from small to large, the heaps of two geodes apart;
+  `qsort` with 0 and 1 elements, equal keys, compare results wider than
+  16 bits and a nested sort, `bsearch` on odd and even counts; each
+  `sprintf` conversion and flag with the 16-bit quirks; the streams in
+  a thread of another geode: write, read by bytes, lines and blocks
+  beyond the buffer, `ftell`/`fseek` while reading and writing, `feof`,
+  `fdopen`/`fdclose`, `fflush(NULL)`, `rename`, `malloc` of
+  `NullHandle` on that geode's heap).
 
 ## 14. Open
 
