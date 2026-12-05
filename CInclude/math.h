@@ -143,7 +143,12 @@ typedef struct {
 #define FLOAT_EXPONENT(x) (((FloatNumStruct *)x)->F_exponent)
 
 typedef double IEEE64Number;
-#ifndef __WATCOM__ /* Watcom does not (yet) support 80bit long doubles */
+#if defined(GEOS_PORT32)
+/* Port32: the 10-byte GEOS-80 number as a structure on every host and
+ * compiler; the host's long double is not used (Port32/ABI.md 13bg). */
+typedef FloatNumStruct FloatNum;
+typedef FloatNumStruct FloatNumber;
+#elif !defined(__WATCOM__) /* Watcom does not (yet) support 80bit long doubles */
 typedef long double FloatNumber;
 typedef long double FloatNum;
 #else
@@ -154,7 +159,7 @@ typedef FloatNumStruct FloatNumber;
 /*
  * helpful macro for Watcom C to handle FloatNums
  */
-#ifdef __WATCOM__
+#if defined(__WATCOM__) || defined(GEOS_PORT32)
 #define FLOAT_SET_FLOATNUM_TO_0(x) ((x).F_mantissa_wd0 = \
                                 (x).F_mantissa_wd1 = \
                                 (x).F_mantissa_wd2 = \
@@ -490,11 +495,22 @@ extern void _pascal FloatGeos80ToIEEE64(double *num);
 extern void _pascal FloatGeos80ToIEEE32(float *num);
 extern void _pascal FloatIEEE64ToGeos80(double *num);
 extern void _pascal FloatIEEE32ToGeos80(float *num);
+#ifdef GEOS_PORT32
+/* Port32: dwords are 32 bits on every host (long is 64 on LP64) */
+extern void _pascal FloatDwordToFloat(sdword num);
+#else
 extern void _pascal FloatDwordToFloat(long num);
+#endif
 extern void _pascal FloatWordToFloat(word num);
+#ifdef GEOS_PORT32
+extern sdword _pascal FloatFloatToDword(void);
+extern void _pascal FloatUnsignedToFloat(dword num);
+extern dword _pascal FloatFloatToUnsigned(void);
+#else
 extern long _pascal FloatFloatToDword(void);
 extern void _pascal FloatUnsigedToFloat(dword num);
 extern dword _pascal FloatFloatToUnsiged(void);
+#endif
 
 
 /******************************************************
@@ -569,7 +585,12 @@ extern void _pascal FloatSqrt2(void);
 extern void _pascal FloatSub(void);
 extern void _pascal FloatTan(void);
 extern void _pascal FloatTanh(void);
+#ifdef GEOS_PORT32
+/* Port32: the exponent is an argument (the asm took it in ax) */
+extern void _pascal Float10ToTheX(sword exponent);
+#else
 extern void _pascal Float10ToTheX(void);
+#endif
 extern void _pascal FloatTrunc(void);
 extern void _pascal FloatEpsilon (void);
 

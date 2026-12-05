@@ -12,3 +12,12 @@ if(Python3_Interpreter_FOUND)
                    ${CMAKE_CURRENT_SOURCE_DIR}/test_ffa.c
                    ${CMAKE_CURRENT_SOURCE_DIR}/GeosRef/ffaref.txt)
 endif()
+
+# math.geo in the C kernel, each routine by its entry number (math.gp's).
+if(GEOS_BUILD_GEODES)
+  geos_test_program(test_math EMBED math)
+  geos_add_test(library.math test_math)
+  # (GEOS's math.h declares its own cabs, which gcc knows as a builtin)
+  set_source_files_properties(test_math.c PROPERTIES
+                              COMPILE_OPTIONS -fno-builtin)
+endif()

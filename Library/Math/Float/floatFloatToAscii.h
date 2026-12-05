@@ -7,6 +7,9 @@
 
 #include "fpstack.h"
 
+#ifdef FP_STANDALONE
+/* the types and sizes of CInclude/math.h, which the geode build takes */
+
 #define DECIMAL_PRECISION   15
 #define SIGN_STR_LEN        5
 #define PAD_STR_LEN         8
@@ -90,11 +93,15 @@ typedef union {
 } FFA_stackFrame;
 
 /* number: used only with FFAF_FROM_ADDR, else the fp stack top is popped */
-int FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
-                      const FloatNum *number);
-int FloatFloatToAscii_StdFormat(word formatFlags, byte totalDigits,
-                                byte decimalLimit, char *resultString,
-                                const FloatNum *number);
-int FloatGetNumDigitsInIntegerPart(void);
+
+typedef word FloatFloatToAsciiFormatFlags;
+
+word FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
+                       FloatNum *number);
+word FloatFloatToAscii_StdFormat(char *resultString, FloatNum *number,
+                                 FloatFloatToAsciiFormatFlags formatFlags,
+                                 word totalDigits, word decimalLimit);
+word FloatGetNumDigitsInIntegerPart(void);
+#endif
 
 #endif

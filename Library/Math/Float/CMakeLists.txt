@@ -1,8 +1,8 @@
-# C port of parts of the float library (Library/Math/Float/*.asm).
-#   floatFloatToAscii.c  <- floatFloatToAscii.asm
-#   floatStack.c         <- floatStack.asm: the float stack itself
-#   float*.c             <- the routines on it, each after its asm file
-# The asm build (pmake) lists its sources explicitly and is not affected.
+# C port of the float library (Library/Math/Float/*.asm), one C file per
+# asm file.  This builds the standalone static library (FP_STANDALONE, no
+# kernel, see fpstack.h) for test_ffa; math.geo is built from the same
+# sources in ../CMakeLists.txt.  No host math library.
+# The asm build (pmake) lists its sources explicitly (mkmf.lst).
 add_library(geos_math_float STATIC
   floatFloatToAscii.c
   floatStack.c
@@ -13,7 +13,4 @@ add_library(geos_math_float STATIC
   floatConstants.c
   floatComp.c)
 target_include_directories(geos_math_float PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-find_library(MATH_LIBRARY m)
-if(MATH_LIBRARY)
-  target_link_libraries(geos_math_float PUBLIC ${MATH_LIBRARY})
-endif()
+target_compile_definitions(geos_math_float PUBLIC FP_STANDALONE)

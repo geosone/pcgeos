@@ -7,7 +7,6 @@
  *
  * Run with -v to print every case (useful to generate a vector file).
  */
-#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "floatFloatToAscii.h"
@@ -21,8 +20,8 @@ static void check(const char *name, double x, word flags, int digits,
     memset(buf, 'X', sizeof buf);
     FpReset();
     FloatPushValue(x);
-    int n = FloatFloatToAscii_StdFormat(flags, (byte)digits, (byte)decimals,
-                                        buf, NULL);
+    int n = FloatFloatToAscii_StdFormat(buf, NULL, flags, (word)digits,
+                                        (word)decimals);
     total++;
     int ok = strcmp(buf, expect) == 0 && FpDepth() == 0 &&
              (n == 0 || n == (int)strlen(buf));
@@ -62,8 +61,8 @@ static void checkRaw(const char *name, word w3, word exp, word flags,
     n.F_exponent = exp;
     FpReset();
     FloatPushNumber(&n);
-    int r = FloatFloatToAscii_StdFormat(flags, (byte)digits, (byte)decimals,
-                                        buf, NULL);
+    int r = FloatFloatToAscii_StdFormat(buf, NULL, flags, (word)digits,
+                                        (word)decimals);
     total++;
     int ok = strcmp(buf, expect) == 0 && FpDepth() == 0;
     if (!ok)
@@ -118,7 +117,7 @@ int main(int argc, char **argv)
         FloatNum n = {0, 0, 0xf900, 0x9502, 0x4020};
         char buf[FLOAT_TO_ASCII_NORMAL_BUF_LEN];
         FpReset();
-        FloatFloatToAscii_StdFormat(FFAF_FROM_ADDR | COM, 15, 0, buf, &n);
+        FloatFloatToAscii_StdFormat(buf, &n, FFAF_FROM_ADDR | COM, 15, 0);
         total++;
         if (strcmp(buf, "10,000,000,000") || FpDepth()) {
             fails++;

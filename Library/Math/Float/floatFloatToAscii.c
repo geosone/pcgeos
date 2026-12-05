@@ -15,17 +15,36 @@
  *     (0 still means "none" for FFA_decimalPoint -- see README, open issue.)
  *   - known quirks of the original are preserved and marked "QUIRK".
  */
-#include <assert.h>
-#include "floatConstant.h"
 #include <string.h>
 #include "fpstack.h"
+#include "floatConstant.h"
 #include "floatFloatToAscii.h"
 
+#ifdef FP_STANDALONE
 #ifdef DO_ERROR_CHECKING
+#include <assert.h>
 #define EC(x) assert(x)
 #else
 #define EC(x) ((void)0)
 #endif
+#else
+#include <ec.h>
+#undef EC
+#ifdef DO_ERROR_CHECKING
+#define EC(x) EC_ERROR_IF(!(x), FLOAT_ASSERTION_FAILED)
+#else
+#define EC(x) ((void)0)
+#endif
+#endif
+
+/* memchr(s, 0, n) for the checks */
+static int HasNull(const char *s, int n)
+{
+    while (n-- > 0)
+        if (*s++ == 0)
+            return 1;
+    return 0;
+}
 
 /* DwordToAsciiFlags (subset used here) */
 #define DTAF_INCLUDE_LEADING_ZEROS        0x01
@@ -60,7 +79,7 @@ static void StuffChars(Out *o, const char *s)
 static void StuffDecimalPoint(FFA_stackFrame *frame, Out *o)
 {
     F.FFA_decimalPoint = (word)o->di;
-    PutChar(o, fpDecimalSeparator);
+    PutChar(o, F.FFA_decimalChar);
 }
 
 static void StuffPreSign(FFA_stackFrame *frame, Out *o)
@@ -88,7 +107,7 @@ static void FloatDoPreNumeric(FFA_stackFrame *frame, Out *o)
     }
 
     if (P.decimalOffset != 0) {
-        Float10ToTheX((signed char)P.decimalOffset);   /* cbw */
+        Float10ToTheX((sword)(sbyte)P.decimalOffset);   /* cbw */
         FloatMultiply();
     }
     if (P.formatFlags & FFAF_PERCENT) {
@@ -182,7 +201,7 @@ static int ConvertDwordToAscii(Out *o, dword v, byte flags, int numDigits)
     for (int left = total; left > 0; left--) {
         PutChar(o, tmp[left - 1]);
         if ((flags & DTAF_INCLUDE_COMMAS) && --toComma == 0 && left != 1) {
-            PutChar(o, fpThousandsSeparator);
+            PutChar(o, (char)FloatGetThousandsSeperator());
             toComma = 3;
         }
     }
@@ -202,7 +221,7 @@ static void RoundNumber(FFA_stackFrame *frame)
 
     int s = FloatSign();
     FloatAbs();
-    Float10ToTheX(ax);
+    Float10ToTheX((sword)ax);
     Float5();
     FloatMultiply();
     FloatAdd();
@@ -226,7 +245,7 @@ static int GetDecimalExponent(FFA_stackFrame *frame)
         EC(FloatIsNoNAN1());
         FloatInt();
         dword d;
-        (void)FloatFloatToDword(&d);
+        (void)FpFloatToDword(&d);
         ax = (sword)(word)d;            /* only ax is used */
     }
     F.FFA_decExponent = (word)ax;
@@ -264,7 +283,7 @@ static void InitCommaHandling(FFA_stackFrame *frame)
     ax = (word)((ax & 0xff00) | ((ax + 1) & 0x00ff));   /* inc al */
     byte rem = (byte)(ax % 3);
     F.FFA_charsToComma = rem ? rem : 3;
-    F.FFA_commaChar = fpThousandsSeparator;
+    F.FFA_commaChar = (char)FloatGetThousandsSeperator();
 }
 
 /* stack on entry: ( p -digit*p num ) -- see ConvertBase10Mantissa */
@@ -366,7 +385,7 @@ static int ConvertBase10Mantissa(FFA_stackFrame *frame, Out *o)
             FloatDIV();                 /* ( num p digit ) */
             FloatDup();
             dword d;
-            (void)FloatFloatToDword(&d);
+            (void)FpFloatToDword(&d);
             int digit = (byte)d;        /* al */
             FloatOver();                /* ( num p digit p ) */
             FloatMultiply();            /* ( num p digit*p ) */
@@ -406,7 +425,7 @@ static int FloatFloatToAsciiFixed(FFA_stackFrame *frame, Out *o)
     /* integer portion */
     FloatIntFrac();
     FloatSwap();                        /* ( X frac int ) */
-    if (FloatFloatToDword(&v)) {
+    if (FpFloatToDword(&v)) {
         carry = 1;
         goto popNum;
     }
@@ -440,14 +459,14 @@ static int FloatFloatToAsciiFixed(FFA_stackFrame *frame, Out *o)
             carry = 0;
             goto popNum;
         }
-        Float10ToTheX(n);
+        Float10ToTheX((sword)n);
         FloatMultiply();
         FloatIntFrac();                 /* truncate at the decimal point */
         FloatDrop();
 
         StuffDecimalPoint(frame, o);
 
-        if (FloatFloatToDword(&v)) {
+        if (FpFloatToDword(&v)) {
             carry = 1;
             goto done;
         }
@@ -468,8 +487,8 @@ done:
 
 /* ---------------------------------------------------------------------- */
 
-int FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
-                      const FloatNum *number)
+word _pascal FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
+                               FloatNum *number)
 {
     Out o;
     int cx = 0;
@@ -479,30 +498,32 @@ int FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
 
     if (P.formatFlags & FFAF_FLOAT_RESERVED) {
         /* date/time formatting: FloatFloatToDateTime (floatDateTime.asm),
-         * not part of this pilot */
+         * not ported yet (Port32/ABI.md 13bg): an empty string */
+        resultString[0] = '\0';
         return 0;
     }
 
 #ifdef DO_ERROR_CHECKING
     EC(P.totalDigits >= 1);
-    if (P.formatFlags & FFAF_DONT_USE_SCIENTIFIC)
+    if (P.formatFlags & FFAF_DONT_USE_SCIENTIFIC) {
         EC(P.totalDigits <= MAX_DIGITS_FOR_HUGE_NUMBERS);
-    else
+    } else {
         EC(P.totalDigits <= DECIMAL_PRECISION);
+    }
     EC(P.decimalLimit <= DECIMAL_PRECISION);
-    EC(memchr(P.preNegative, 0, SIGN_STR_LEN + 1));
-    EC(memchr(P.postNegative, 0, SIGN_STR_LEN + 1));
-    EC(memchr(P.prePositive, 0, SIGN_STR_LEN + 1));
-    EC(memchr(P.postPositive, 0, SIGN_STR_LEN + 1));
+    EC(HasNull(P.preNegative, SIGN_STR_LEN + 1));
+    EC(HasNull(P.postNegative, SIGN_STR_LEN + 1));
+    EC(HasNull(P.prePositive, SIGN_STR_LEN + 1));
+    EC(HasNull(P.postPositive, SIGN_STR_LEN + 1));
     if (P.formatFlags & FFAF_HEADER_PRESENT)
-        EC(memchr(P.header, 0, PAD_STR_LEN + 1));
+        EC(HasNull(P.header, PAD_STR_LEN + 1));
     if (P.formatFlags & FFAF_TRAILER_PRESENT)
-        EC(memchr(P.trailer, 0, PAD_STR_LEN + 1));
+        EC(HasNull(P.trailer, PAD_STR_LEN + 1));
 #endif
 
     /* initialize vars and such */
     F.FFA_saveDI = 0;
-    F.FFA_decimalChar = fpDecimalSeparator;
+    F.FFA_decimalChar = (char)FloatGetDecimalSeperator();
     F.FFA_bufSize = (P.formatFlags & FFAF_DONT_USE_SCIENTIFIC)
                         ? FLOAT_TO_ASCII_HUGE_BUF_LEN
                         : FLOAT_TO_ASCII_NORMAL_BUF_LEN;
@@ -521,7 +542,11 @@ int FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
         const char *s = errorStr;
         if (FloatIsInfinity(&sign))
             s = (sign == '+') ? overflowStr : underflowStr;
-        strcpy(resultString, s);        /* LocalCopyString, incl. NULL */
+        {                               /* LocalCopyString, incl. NULL */
+            char *d = resultString;
+            while ((*d++ = *s++) != 0)
+                ;
+        }
         cx = 0;
         goto exit;
     }
@@ -569,9 +594,9 @@ exit:
     return cx;
 }
 
-int FloatFloatToAscii_StdFormat(word formatFlags, byte totalDigits,
-                                byte decimalLimit, char *resultString,
-                                const FloatNum *number)
+word _pascal FloatFloatToAscii_StdFormat(char *resultString, FloatNum *number,
+                                         FloatFloatToAsciiFormatFlags formatFlags,
+                                         word totalDigits, word decimalLimit)
 {
     FFA_stackFrame locals;
 
@@ -582,14 +607,14 @@ int FloatFloatToAscii_StdFormat(word formatFlags, byte totalDigits,
     memset(&locals, 0, sizeof locals);
     locals.FFA_float.FFA_params.formatFlags  = formatFlags;
     locals.FFA_float.FFA_params.decimalOffset = 0;
-    locals.FFA_float.FFA_params.totalDigits  = totalDigits;
-    locals.FFA_float.FFA_params.decimalLimit = decimalLimit;
+    locals.FFA_float.FFA_params.totalDigits  = (byte)totalDigits;
+    locals.FFA_float.FFA_params.decimalLimit = (byte)decimalLimit;
     locals.FFA_float.FFA_params.preNegative[0] = '-';
     return FloatFloatToAscii(&locals, resultString, number);
 }
 
 /* FloatGetNumDigitsInIntegerPart: pops X, returns digits in int(|X|) */
-int FloatGetNumDigitsInIntegerPart(void)
+word _pascal FloatGetNumDigitsInIntegerPart(void)
 {
     FloatAbs();
     FloatTrunc();
@@ -600,6 +625,6 @@ int FloatGetNumDigitsInIntegerPart(void)
     }
     FloatTrunc();
     dword d;
-    (void)FloatFloatToDword(&d);
-    return (word)d + 1;
+    (void)FpFloatToDword(&d);
+    return (word)((word)d + 1);
 }

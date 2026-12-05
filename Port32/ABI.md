@@ -481,6 +481,18 @@ from their modules:
   fails the load). `LCT_CLIENT_EXIT` and `LCT_DETACH` go out when the
   geode is freed. `GeodeUseLibrary` and `GeodeFreeLibrary` also call
   the entry for the running geode.
+- **Client threads** (`GeodeNotifyLibraries`, `geodesLibrary.c`). A new
+  thread (`ThreadCreate`, event threads too) tells the libraries of its
+  geode `LCT_NEW_CLIENT_THREAD` before its start routine runs; an
+  exiting thread tells them `LCT_CLIENT_THREAD_EXIT` after its queue is
+  gone. "The libraries of its geode" are those it imports, those they
+  import, and so on, each once, the farthest first (the asm's library
+  and extra library tables; Port32 builds the list when it needs it).
+  A thread that takes a library itself (`GeodeUseLibrary`) tells it and
+  the libraries it uses that its geode does not know
+  `LCT_NEW_CLIENT_THREAD`, and `LCT_CLIENT_THREAD_EXIT` when it frees it
+  (`NotifyNewLibraries`). Port32 keeps no table of the libraries a
+  geode took itself, so a thread started later is not told of them.
 - **Processes.**
   1. The loader allocates the event queue (owned by the geode) and
      queues `MSG_META_ATTACH`, with the appInfo high and low words as
@@ -576,7 +588,7 @@ Not yet:
 - `noload` libraries;
 - resources loaded on demand (`RESF_DISCARDED`; a resource discarded
   later is built again on its next lock, section 8);
-- the UI thread, `LCT_NEW_CLIENT_THREAD`;
+- the UI thread;
 - freeing a geode's semaphores and timers;
 - `GeodeResolveOptrAt`.
 
@@ -10116,9 +10128,9 @@ Port32:
   the C of the 16-bit build `string.c` (`atoi`, `itoa`, `strrev`) and
   `stdio.c` (`sprintf`, `vsprintf`), now under their C names (the
   pascal names of the 16-bit compilers were upper case); `ansic.h`,
-  `ansicErrors.h` after the `.def` files. `scanf.c` is not built yet:
-  it needs the float library (`FloatAsciiToFloat`), which is no geode
-  of the port yet.
+  `ansicErrors.h` after the `.def` files, and `scanf.c` (`sscanf`,
+  `fscanf`), which takes its numbers from `math.geo`
+  (`FloatAsciiToFloat`, section 13bg) and so imports it, as `ansic.gp`.
   It is GEOS's own C library: the routines are written out, nothing
   goes to the host's C library, and the library is compiled with
   `-fno-builtin -fno-tree-loop-distribute-patterns` so its loops do
@@ -10208,6 +10220,78 @@ Port32:
   `fdopen`/`fdclose`, `fflush(NULL)`, `rename`, `malloc` of
   `NullHandle` on that geode's heap).
 
+## 13bg. The math library (`Library/Math`)
+
+- **Where:** `math.geo` ("Math Library", token `MATH`), with one C file
+  beside each `.asm`: `Main/mainMain.c` (`MathLibraryEntry`),
+  `Float/floatStack.c` (the stack), `floatLow.c`, `floatHigh.c`,
+  `floatFixed.c`, `floatComp.c`, `floatConstants.c`, `floatTrans.c`
+  (the transcendental functions), `floatConvert.c`
+  (`FloatAsciiToFloat`), `floatFloatToAscii.c`, `floatGlobal.c`
+  (the conversions of the C interface), `floatC.c`, `floatEC.c`,
+  `floatVariable.c`; `mathConstants.h`, `Float/floatConstant.h` after
+  the `.def` files. No host math library: the routines are the asm's
+  (the Hart approximations with their coefficient tables, `Sqrt` by
+  Newton steps), written out in C; the geode is compiled with
+  `-fno-builtin`.
+- **The stack holds doubles.** A number on the float stack is an IEEE
+  double, the same on every host and compiler; a `FloatNum` (the
+  10-byte GEOS-80 number of the asm, `FloatNumStruct` in `math.h`
+  under `GEOS_PORT32`) is converted bit by bit when it is pushed or
+  popped. Results carry 53 bits instead of 64. `FloatLog` compares
+  with 10^n when its result is within 16 units in the last place of
+  an integer n, so that log 1000 is 3 and `FloatFloatToAscii` finds the
+  same decimal exponent as the asm. `FloatEpsilon` is one unit in the
+  last place of the double. `FloatIEEE32ToGeos80` keeps infinity and
+  NaN (the asm made a number of them). `FloatAsciiToFloat` gives back a
+  character only if it took one (the asm stepped back before the
+  string at its end).
+- **The stack of a thread** is a block (the asm's: a header and the
+  numbers) whose handle (32 bits) is in two thread-private words
+  (`ThreadPrivAlloc` on `LCT_ATTACH`). Every new client thread gets one
+  (`LCT_NEW_CLIENT_THREAD`, 25 numbers, growing, section 7.1), loses it
+  on `LCT_CLIENT_THREAD_EXIT`. `FloatInit` links the thread's earlier
+  stack (`MemModifyOtherInfo`), `FloatExit` brings it back. Growing,
+  wrapping (the lower half dropped) and the error stack types,
+  `FloatSetStackSize`, `FloatGetStackPointer`/`FloatSetStackPointer`,
+  the status of the last comparison (`FloatFSTSW`: the flags of
+  `lahf`, less 0x9700, equal 0x4600, greater 0x0200) and the random
+  generator (x = A x + 1 mod 2^32 in integers, the asm's numbers; the
+  seed of the time has no fraction): as the asm.
+- **Entries:** `math32.gp` keeps `math.gp`'s numbers. The asm had for a
+  routine a far one (`FloatCompFar`), a C stub (`FLOATCOMP`) and for
+  the coprocessor libraries an internal one; here they are all one C
+  routine with the interface of `math.h`, exported under each name.
+  `math.h` under `GEOS_PORT32`: `FloatDwordToFloat(sdword)`,
+  `FloatFloatToDword()`, `FloatUnsignedToFloat`,
+  `FloatFloatToUnsigned` (the "Unsiged" names fixed), `Float10ToTheX
+  (sword)`. `FLOATFLOATIEEE64TOASCII_STDFORMAT` sets `FFAF_FROM_ADDR`
+  (the asm passed the number's address without it and took the empty
+  stack). Clients that declared a `FloatNum` as `long double` change to
+  `FloatNum` (`Appl/SDK_C/FP2Asc`).
+- **Left out:** the coprocessor libraries (`int8087.geo`...): no
+  `coprocessor` key, `DetectCoProcessor`, `OverwriteRelocationTable`,
+  the hardware hooks (`FloatHardware*`, the stack depth and handle of
+  `mainThread.asm`) and the thread list; their entries are empty.
+- **Not yet** (empty entries): the date and time numbers
+  (`floatDateTime.asm`; `FloatFloatToAscii` of a date or time gives an
+  empty string), the formats (`floatFormat.asm`, `Format/`,
+  `FloatFormatClass`, `FloatCtrl`) and with them `library ui`.
+- **The static library** `geos_math_float` is the same sources without
+  the kernel (`FP_STANDALONE`: one stack per thread of 64 numbers) for
+  `test_ffa`, which the Open Watcom dos32 build runs (it builds no
+  geodes). No geode or application links it.
+- **Tests:** `library.math` (each routine by its entry number: the
+  stack of the thread made by `GeodeUseLibrary`, nested stacks,
+  growing, wrapping, the stack pointer; the entries of a routine being
+  one; GEOS-80 bit patterns, IEEE 64 and 32, dwords and their range;
+  arithmetic, DIV, MOD, rounding, factorial; the transcendental
+  functions and their errors; comparisons and the status; the stack
+  shuffling; the random numbers against the asm's generator;
+  `FloatAsciiToFloat`, `FloatFloatToAscii_StdFormat`);
+  `math.floatFloatToAscii` and `.geosref` (against the output of the
+  original library); `library.ansic` (`sscanf`, `fscanf`).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
@@ -10220,5 +10304,7 @@ Port32:
 2. **DOS16 file formats under dos32**: which structures of VM files and
    documents need converters, given 32-bit handles and 64-bit optrs in
    memory.
-3. **GEOS `stdio.h` and the DBCS string functions** on top of the host C
-   library.
+3. **The DBCS string functions.** GEOS's `stdio.h`, `string.h` and
+   `stdlib.h` are `ansic.geo` (section 13bf) and `math.geo` (13bg), not
+   the host's C library. Open: the DBCS entries of `ansic.gp`, and the
+   date and format routines of the math library (13bg).
