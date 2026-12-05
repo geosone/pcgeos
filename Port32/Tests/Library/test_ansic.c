@@ -19,6 +19,11 @@
  *   - sprintf (stdio.c): each conversion and flag as the C of the 16-bit
  *     build has them (WWFixed %w, the precision taken as more width,
  *     %f skipped as X, NULL strings);
+ *   - sscanf and fscanf (scanf.c): integers in each base and size,
+ *     strings, sets, %c, %n, suppressed assignments, floats and doubles
+ *     (FloatAsciiToFloat of math.geo, on the float stack math.geo made
+ *     for this thread when ansic.geo was taken), a match failure, the
+ *     end of the input; fscanf of a line of a stream;
  *   - the streams (stdio_asm.c), in a thread of a geode (the list of
  *     streams is in the geode's private data): write, read back by
  *     bytes, lines and blocks larger than the buffer, ftell and fseek
@@ -40,6 +45,8 @@ extern const unsigned char ansic_geode[];
 extern const unsigned long ansic_geode_size;
 extern const unsigned char compress_geode[];
 extern const unsigned long compress_geode_size;
+extern const unsigned char math_geode[];
+extern const unsigned long math_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -82,7 +89,8 @@ enum {
 enum {
     E_SPRINTF = 0, E_VSPRINTF, E_FSEEK = 29, E_FOPEN, E_FCLOSE, E_FTELL,
     E_FWRITE, E_FREAD, E_FGETC_OLD, E_FFLUSH, E_RENAME, E_FDOPEN,
-    E_FDCLOSE, E_QSORT, E_BSEARCH, E_FEOF = 49, E_FGETS, E_FGETC
+    E_FDCLOSE, E_QSORT, E_BSEARCH, E_FEOF = 49, E_FGETS, E_FGETC,
+    E_SSCANF, E_FSCANF
 };
 
 static GeodeHandle lib, other;
@@ -95,6 +103,8 @@ static void *Entry(word n)
     return p;
 }
 
+static int (*xsscanf)(const char *, const char *, ...);
+static int (*xfscanf)(void *, const char *, ...);
 static word (*xstrlen)(const char *);
 static char *(*xstrchr)(const char *, int);
 static char *(*xstrrchr)(const char *, int);
@@ -567,6 +577,33 @@ static sword V(char *b, const char *f, ...)
 	 CHECK(strcmp(b_, want) == 0 && n_ == (sword) strlen(want)); \
 	 if (strcmp(b_, want)) printf("  got \"%s\"\n", b_); } while (0)
 
+static void Scanf(void)
+{
+    int i = 0, j = 0, n = 0;
+    long l = 0;
+    short h = 0;
+    char s1[16], s2[16], c3[4];
+    float f = 0;
+    double d = 0;
+
+    CHECK(xsscanf("  12 abc 3.5", "%d %s %lf", &i, s1, &d) == 3);
+    CHECK(i == 12 && strcmp(s1, "abc") == 0 && d == 3.5);
+    CHECK(xsscanf("-0.25e2 1e-3", "%f %lf", &f, &d) == 2);
+    CHECK(f == -25.0f && d > 0.00099999 && d < 0.00100001);
+    CHECK(xsscanf("ff 0x10 017 -7", "%x %i %i %ld", &i, &j, &n, &l) == 4);
+    CHECK(i == 255 && j == 16 && n == 15 && l == -7);
+    CHECK(xsscanf("70000", "%hd", &h) == 1 && h == (short) 70000);
+    CHECK(xsscanf("abcXYZdef", "%[a-z]%3c%s", s1, c3, s2) == 3);
+    CHECK(strcmp(s1, "abc") == 0 && memcmp(c3, "XYZ", 3) == 0 &&
+	  strcmp(s2, "def") == 0);
+    CHECK(xsscanf("12345", "%3d%n%d", &i, &n, &j) == 2);
+    CHECK(i == 123 && n == 3 && j == 45);
+    CHECK(xsscanf("1 2 3", "%*d %d %d", &i, &j) == 2 && i == 2 && j == 3);
+    CHECK(xsscanf("12,x", "%d,%d", &i, &j) == 1);	/* match failure */
+    CHECK(xsscanf("", "%d", &i) == -1);			/* no input */
+    CHECK(xsscanf("abc", "a%sz", s1) == 1 && strcmp(s1, "bc") == 0);
+}
+
 static void Printf(void)
 {
     char b[64];
@@ -694,10 +731,36 @@ static void Streams(void)
     }
 }
 
+/* fscanf reads a line into a buffer and scans that (where it leaves
+ * the stream is a quirk of scanf.c: it seeks by the length of the line
+ * plus the number of assignments, and is not tested) */
+static void FScanf(void)
+{
+    XFILE *f;
+    int i = 0;
+    char w[16];
+
+    f = xfopen("SCAN.TXT", "w");
+    CHECK(f != NULL);
+    if (!f)
+	return;
+    CHECK(xfwrite("42 word 7\nnext\n", 1, 15, f) == 15);
+    CHECK(xfclose(f) == 0);
+    f = xfopen("SCAN.TXT", "r");
+    CHECK(f != NULL);
+    if (!f)
+	return;
+    CHECK(xfscanf(f, "%d %s", &i, w) == 2);
+    CHECK(i == 42 && strcmp(w, "word") == 0);
+    CHECK(xfclose(f) == 0);
+    CHECK(FileDelete("SCAN.TXT") == 0);
+}
+
 static word StreamThread(word v)
 {
     (void) v;
     Streams();
+    FScanf();
     streamsDone = 1;
     return 0;
 }
@@ -724,6 +787,7 @@ int main(int argc, char **argv)
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/ansic.geo", ansic_geode, ansic_geode_size);
     Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
+    Put("SYSTEM/math.geo", math_geode, math_geode_size);
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     FileSetStandardPath(SP_SYSTEM);
     lib = GeodeUseLibrary("ansic.geo", 0, 0, &e);
@@ -780,13 +844,15 @@ int main(int argc, char **argv)
     xfflush = Entry(E_FFLUSH);
     xrename = Entry(E_RENAME);
     CHECK(Entry(E_FGETC_OLD) == Entry(E_FGETC));
-    CHECK(ProcGetLibraryEntry(lib, 52) == NULL);	/* sscanf: not yet */
+    xsscanf = (int (*)(const char *, const char *, ...)) Entry(E_SSCANF);
+    xfscanf = (int (*)(void *, const char *, ...)) Entry(E_FSCANF);
 
     Strings();
     Memory();
     Malloc();
     Sort();
     Printf();
+    Scanf();
     if (other) {
 	int i;
 

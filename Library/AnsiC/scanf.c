@@ -418,7 +418,7 @@ literal:
                         if (flags & SUPPRESS) {
                                 size_t sum = 0;
                                 for (;;) {
-                                        if ((n = inr) < width) {
+                                        if ((size_t)(n = inr) < width) {
                                                 sum += n;
                                                 width -= n;
                                                 inp += n;
@@ -434,8 +434,10 @@ literal:
                                 }
                                 nread += sum;
                         } else {
-			        /* was bcopy */
-                                memcpy((void*) inp, va_arg(ap, char *), width);
+			        /* was bcopy; Port32: memcpy's arguments in its
+				 * order (the 16-bit build copied the
+				 * argument over the input) */
+                                memcpy(va_arg(ap, char *), (void*) inp, width);
                                 inr -= width;
                                 inp += width;
                                 nread += width;
@@ -1051,7 +1053,7 @@ _AsciiToDouble(const char *nptr, int len)
     FloatAsciiToFloat(FAF_PUSH_RESULT, maxlen, sbuf, NULL);
 #else
 
-    FloatAsciiToFloat(FAF_PUSH_RESULT, len, nptr, NULL);
+    FloatAsciiToFloat(FAF_PUSH_RESULT, len, (void *)nptr, NULL);
 #endif
     FloatGeos80ToIEEE64(&retval);
     return retval;

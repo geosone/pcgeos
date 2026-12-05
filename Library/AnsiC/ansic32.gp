@@ -5,10 +5,10 @@
 # the C name finds the same routine (the C symbol of the export).
 # The "publish"ed entries of ansic.gp are plain exports here.
 #
-# Not here yet, as empty entries (Port32/ABI.md section 13bf): scanf
-# (52, 53; it needs the float library).  The DBCS entries (the second
-# "skip 21" of a SBCS build) and the Watcom runtime (__U4M...) are not
-# ported.
+# scanf (52, 53) takes its numbers from the math library
+# (FloatAsciiToFloat, Port32/ABI.md section 13bg).  The DBCS entries
+# (the second "skip 21" of a SBCS build) and the Watcom runtime
+# (__U4M...) are not ported.
 #
 name ansic.lib
 
@@ -21,6 +21,7 @@ type	library, single
 entry	AnsiCEntry
 
 library	geos
+library	math
 
 export	sprintf	as _sprintf
 export	vsprintf as VSPRINTF
@@ -83,8 +84,9 @@ export	fgets	as FGETS
 # incminor
 export	fgetc	as FGETC
 
-# incminor: sscanf, fscanf
-skip 2
+# incminor
+export	sscanf	as _sscanf
+export	fscanf	as _fscanf
 
 # incminor: the second skip of ansic.gp is the DBCS one
 skip 19
