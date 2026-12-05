@@ -3286,9 +3286,15 @@ yyreduce:
 		yyerror("@instance outside class declaration");
 	    } else {
 		for (iptr = &(classBeingParsed->data.symClass.instanceData);
-		     	*iptr != NullSymbol;
+		     	*iptr != NullSymbol && *iptr != (yyvsp[-1].sym);
 		     	iptr = &((*iptr)->data.symRegInstance.next)) ;
-		*iptr = (yyvsp[-1].sym);
+		/*
+		 * (a variable defined again, an error already, is in the
+		 * list: appended once more, its next would be itself and
+		 * the output would never end)
+		 */
+		if (*iptr == NullSymbol)
+		    *iptr = (yyvsp[-1].sym);
 	    }
 	    SWITCH_CONTEXT( LC_NONE);
 	}

@@ -1221,9 +1221,15 @@ instanceLine	:
 		yyerror("@instance outside class declaration");
 	    } else {
 		for (iptr = &(classBeingParsed->data.symClass.instanceData);
-		     	*iptr != NullSymbol;
+		     	*iptr != NullSymbol && *iptr != $3;
 		     	iptr = &((*iptr)->data.symRegInstance.next)) ;
-		*iptr = $3;
+		/*
+		 * (a variable defined again, an error already, is in the
+		 * list: appended once more, its next would be itself and
+		 * the output would never end)
+		 */
+		if (*iptr == NullSymbol)
+		    *iptr = $3;
 	    }
 	    SWITCH_CONTEXT( LC_NONE);
 	}

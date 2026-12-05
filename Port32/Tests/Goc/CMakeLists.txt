@@ -42,3 +42,12 @@ add_test(NAME goc.errors.stop
                  -D OUT=${CMAKE_CURRENT_BINARY_DIR}/gocerrloop.c
                  -P ${PROJECT_SOURCE_DIR}/Port32/tools/goc-errors.cmake)
 set_tests_properties(goc.errors.stop PROPERTIES TIMEOUT 60)
+# an instance variable defined twice: an error, not a cycle in the
+# class's variables and an output that never ends (Tools/goc/parse.y)
+add_test(NAME goc.errors.dupinstance
+         COMMAND ${CMAKE_COMMAND} -D GOC=${GEOS_GOC}
+                 -D IN=${CMAKE_CURRENT_SOURCE_DIR}/gocdupinst.goc
+                 -D OUT=${CMAKE_CURRENT_BINARY_DIR}/gocdupinst.c
+                 -D INC=${PROJECT_SOURCE_DIR}/CInclude
+                 -P ${PROJECT_SOURCE_DIR}/Port32/tools/goc-errors.cmake)
+set_tests_properties(goc.errors.dupinstance PROPERTIES TIMEOUT 60)
