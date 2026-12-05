@@ -207,6 +207,11 @@ geos_add_test(library.sound test_sound)
 geos_test_program(test_compress EMBED compress)
 geos_add_test(library.compress test_compress)
 
+# the ANSI C library (Library/AnsiC): the string and memory routines and
+# malloc, each by its entry number, with their edge cases
+geos_test_program(test_ansic EMBED ansic compress)
+geos_add_test(library.ansic test_ansic)
+
 # the spell check library (Library/Spell) on the dictionaries,
 # hyphenation and thesauri of the product (GEOS_TEST_DICTS_DIR)
 geos_test_program(test_spell EMBED ui ruler styles color text spell textobj

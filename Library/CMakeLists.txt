@@ -13,6 +13,7 @@ add_subdirectory(Text)
 add_subdirectory(Spell)
 add_subdirectory(Pen)
 add_subdirectory(Compress)
+add_subdirectory(AnsiC)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in
 # C yet; those in C add their own.

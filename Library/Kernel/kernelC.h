@@ -1178,6 +1178,7 @@ void GeodeDupFlags(word resf, HeapFlags *hf, HeapAllocFlags *haf);
  * lmemC.c */
 byte *LMemBlockOf(MemHandle mh);
 word *LMemEntryOf(byte *b, ChunkHandle ch);
+word LMemDataOf(byte *b, ChunkHandle ch);
 ChunkArrayHeader *LMemCArrayHdr(optr arr);
 ElementArrayHeader *LMemEArrayHdr(optr arr);
 

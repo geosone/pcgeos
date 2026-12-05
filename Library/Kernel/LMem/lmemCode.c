@@ -24,8 +24,14 @@
  * dereferences again, as in the asm kernel.  The block must not be
  * swapped out (it cannot be in Port32) but need not be locked.
  *
- * Not yet: LMF_NO_HANDLES (DB items), LMemSplitBlock, object block
- * relocation (the object system does that).
+ * LMF_NO_HANDLES (the ANSI C library's malloc heaps): there is no handle
+ * table; a chunk is named by the offset of its data, so chunks never
+ * move: no compaction, and LMemReAlloc only resizes in place (it fails,
+ * TRUE, where the asm moved the chunk and returned its new offset in a
+ * register the C interface does not have; Port32/ABI.md).
+ *
+ * Not yet: LMemSplitBlock, object block relocation (the object system
+ * does that).
  */
 #include "kernelC.h"
 #include "lmemMacros.h"
@@ -72,6 +78,23 @@ word *LMemEntryOf(byte *b, ChunkHandle ch)
     if (LMEM_WORD(b, ch) == 0)
 	KernelFatal(ILLEGAL_HANDLE);	/* freed chunk */
     return &LMEM_WORD(b, ch);
+}
+
+/* LMF_NO_HANDLES: a chunk is the offset of its data */
+static int NoHandles(const byte *b)
+{
+    return (LMEM_HDR(b)->LMBH_flags & LMF_NO_HANDLES) != 0;
+}
+
+/* the data offset of chunk `ch' (LMEM_NOMEM_HANDLE: none) */
+word LMemDataOf(byte *b, ChunkHandle ch)
+{
+    if (NoHandles(b)) {
+	if (ch < HeapStart(b) + 2 || ch >= LMEM_HDR(b)->LMBH_blockSize)
+	    KernelFatal(ILLEGAL_HANDLE);
+	return ch;
+    }
+    return *LMemEntryOf(b, ch);
 }
 
 /* ---------------------------------------------------------------------
@@ -202,7 +225,7 @@ static word AllocSpace(MemHandle mh, word size)
     word *link, data;
 
     link = FindFree(b, need);
-    if (!link && LMEM_HDR(b)->LMBH_totalFree >= need) {
+    if (!link && LMEM_HDR(b)->LMBH_totalFree >= need && !NoHandles(b)) {
 	Compact(b);
 	link = FindFree(b, need);
     }
@@ -337,6 +360,14 @@ ChunkHandle LMemAlloc(MemHandle mh, word chunkSize)
     LMemBlockHeader *h = LMEM_HDR(b);
     word i;
 
+    if (NoHandles(b)) {
+	/* the chunk is its data offset (0 would be no chunk) */
+	word data = AllocSpace(mh, chunkSize);
+	if (!data)
+	    Failed(mh);
+	return data;
+    }
+
     for (i = 0; i < h->LMBH_nHandles; i++)
 	if (LMEM_WORD(b, h->LMBH_offset + 2 * i) == 0)
 	    break;
@@ -397,7 +428,7 @@ static ChunkHandle AllocHandle(MemHandle mh, word i, word chunkSize)
 void *LMemDeref(optr o)
 {
     byte *b = LMemBlockOf(OptrToHandle(o));
-    word v = *LMemEntryOf(b, OptrToChunk(o));
+    word v = LMemDataOf(b, OptrToChunk(o));
 
     return v == LMEM_NOMEM_HANDLE ? NULL : b + v;
 }
@@ -406,7 +437,15 @@ void LMemFree(optr o)
 {
     byte *b = LMemBlockOf(OptrToHandle(o));
     ChunkHandle ch = OptrToChunk(o);
-    word *e = LMemEntryOf(b, ch), v = *e;
+    word *e, v;
+
+    if (NoHandles(b)) {
+	v = LMemDataOf(b, ch);
+	FreeSlot(b, v, SlotOf(b, v));
+	return;
+    }
+    e = LMemEntryOf(b, ch);
+    v = *e;
 
     if (v != LMEM_NOMEM_HANDLE)
 	FreeSlot(b, v, SlotOf(b, v));
@@ -421,10 +460,10 @@ Boolean LMemReAlloc(optr o, word chunkSize)
     MemHandle mh = OptrToHandle(o);
     ChunkHandle ch = OptrToChunk(o);
     byte *b = LMemBlockOf(mh);
-    word v = *LMemEntryOf(b, ch), data;
+    word v = LMemDataOf(b, ch), data;
     dword slot, need = RoundUp((dword) chunkSize + 2);
 
-    if (chunkSize == 0) {
+    if (chunkSize == 0 && !NoHandles(b)) {
 	if (v != LMEM_NOMEM_HANDLE)
 	    FreeSlot(b, v, SlotOf(b, v));
 	LMEM_WORD(b, ch) = LMEM_NOMEM_HANDLE;
@@ -454,6 +493,9 @@ Boolean LMemReAlloc(optr o, word chunkSize)
 	    }
 	}
     }
+    /* LMF_NO_HANDLES: a chunk cannot move (its offset is its name) */
+    if (NoHandles(b))
+	return TRUE;
     /* somewhere else: the handle keeps the old chunk while we look, so
      * compaction moves it along */
     data = AllocSpace(mh, chunkSize);

@@ -45,7 +45,7 @@ ChunkHandle ChunkArrayCreateAt(optr arr, word elementSize, word headerSize,
 word LMemGetChunkSize(optr o)
 {
     byte *b = LMemBlockOf(OptrToHandle(o));
-    word v = *LMemEntryOf(b, OptrToChunk(o));
+    word v = LMemDataOf(b, OptrToChunk(o));
 
     return v == LMEM_NOMEM_HANDLE ? 0 : (word) (LMEM_WORD(b, v - 2) - 2);
 }

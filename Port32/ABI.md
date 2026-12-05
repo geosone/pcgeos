@@ -1656,8 +1656,14 @@ parts of a chunk one after the other.
   `MemAllocLMem(LMEM_TYPE_OBJ_BLOCK)` makes the running thread the exec
   thread, as in the asm kernel.
 - `LMemDeref` of a chunk without data returns `NULL`.
-- Not yet: `LMF_NO_HANDLES` (DB items), `LMemSplitBlock`, GCN lists
-  (they send messages). Object relocation: section 13.
+- `LMF_NO_HANDLES` (the ANSI C library's malloc heaps, section 13bf):
+  no handle table, a chunk is the offset of its data, so chunks never
+  move: no compaction, and `LMemReAlloc` resizes in place only (TRUE
+  where the asm moved the chunk and returned its new offset in a
+  register the C interface has no room for). `LMemAlloc`, `LMemFree`,
+  `LMemDeref`, `LMemReAlloc`, `LMemGetChunkSize` take that offset.
+- Not yet: `LMemSplitBlock`, GCN lists (they send messages). Object
+  relocation: section 13.
 
 **Chunk, element and name arrays** (`lmemChunkArray.c`,
 `lmemElementArray.c`, `lmemNameArray.c`) keep the asm format: header
@@ -10100,6 +10106,67 @@ Port32:
   application's normal help controller stays down); the application
   losing the full screen dismisses it; system modal help comes up in
   `SysModalHelpObject` and closes.
+
+## 13bf. The ANSI C library (`Library/AnsiC`)
+
+- **Where:** `ansic.geo` ("ANSI C Library", token `ANSI`) with one C
+  file beside each `.asm`: `ansic.c` (`AnsiCEntry`, the private data
+  of each geode), `string_asm.c`, `memory_asm.c`, `malloc_asm.c`; the
+  C of the 16-bit build `string.c` (`atoi`, `itoa`, `strrev`, now
+  under their C names: the pascal names of the 16-bit compilers were
+  upper case); `ansic.h`, `ansicErrors.h` after the `.def` files.
+  It is GEOS's own C library: the routines are written out, nothing
+  goes to the host's C library, and the library is compiled with
+  `-fno-builtin -fno-tree-loop-distribute-patterns` so its loops do
+  not become calls of `memcpy` or `memset`.
+- **Entries:** `ansic32.gp` keeps `ansic.gp`'s numbers; each routine
+  is exported under the asm's name (`STRCPY`, `_MALLOC`...), a client
+  that imports the C name gets the same routine. The old entries
+  (`MEMCPY_OLD`..., `strncat_old`) are the same routines as the new
+  ones (the asm fell through to them). The kernel's `memcpy`,
+  `memmove`, `memset`, `memcmp` (section 13bd) come first for a client
+  that imports those names. Empty entries for now: `sprintf`,
+  `VSPRINTF` (0, 1), the streams (29 to 39, 49 to 51), `qsort`,
+  `bsearch` (40, 41), `sscanf`, `fscanf` (52, 53). Not ported: the
+  DBCS entries and the Watcom runtime (`__U4M`...).
+- **Strings:** SBCS. As the asm: `strchr`/`strrchr` find the null for
+  a null char (the low byte of `c` counts), `strpos`/`strrpos` return
+  0xffff for nothing, `strncat` with length 0 writes nothing (not even
+  a null), `strcspn` with an empty set is `strlen`, `strspn` 0,
+  `strpbrk`/`strrpbrk` NULL, `strstr` of an empty string the string
+  itself, `atoi` reads digits only (no sign), `memccpy` returns the
+  destination (not the byte after the copied char), `memchr` of 0
+  bytes NULL. Different: `strcmp`, `strncmp`, `memcmp` return the
+  difference of the first differing bytes as unsigned chars (the asm
+  subtracted them in 8 bits and sign-extended, so a difference above
+  127 had the wrong sign); `strncpy` returns the destination (the asm
+  returned nothing in particular). Counts are `size_t` where
+  `string.h` says so.
+- **malloc:** as the asm, a heap per geode (the `geodeHan` passed, or
+  the current process for `NullHandle`), its blocks owned by that
+  geode: blocks of up to 511 bytes are chunks of fixed 1024-byte LMem
+  heaps with `LMF_NO_HANDLES | LMF_NO_ENLARGE | LMF_RETURN_ERRORS`; a
+  heap that becomes empty is freed. Larger ones are a fixed block each
+  with its handle at the start. Each kind is listed in a block of
+  handles (grown by 8 slots) whose handle is in the geode's private
+  data. Port32: the private data has 6 words per geode instead of 3
+  (two per 32-bit handle: small list, large list, streams), the data of
+  a large block starts at 8 (malloc'd memory is 8-aligned, as chunks
+  are), the asm told the kinds apart by the pointer's offset in its
+  segment, Port32 by looking for the heap of the geode that holds the
+  pointer. Sizes are words: more than 0xffff - 8 bytes is NULL; size
+  0 is a fatal error in EC code (`GEO_MALLOC_PASSED_SIZE_OF_ZERO`), NULL
+  otherwise. `realloc` of a small block resizes it in place or moves it
+  into a new block (`malloc`, copy, `free`); of a large one it is
+  `MemReAlloc`; to size 0 it frees and returns NULL; of NULL it is
+  `malloc`. The fatal errors are those of `ansicErrors.def`, numbered
+  in its order.
+- **Test:** `library.ansic` (every routine by its entry number: empty
+  strings, nulls, chars above 127, the limits of the counted routines,
+  empty sets; `memmove` over itself both ways; the old entries; malloc
+  over several heaps, alignment, contents, a freed heap gone, `calloc`
+  of reused memory, large blocks up to the limit, `realloc` in place,
+  moved and from small to large, the heaps of two geodes apart).
 
 ## 14. Open
 

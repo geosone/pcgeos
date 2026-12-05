@@ -22,6 +22,14 @@
 #include <Ansi/string.h>
 #include <geoMisc.h>
 
+#ifdef GEOS_PORT32
+/* Port32: the C names (Port32/ABI.md); the 16-bit compilers' pascal
+ * names were upper case */
+#define ATOI	atoi
+#define ITOA	itoa
+#define STRREV	strrev
+#endif
+
 /***/
 
 #ifdef __HIGHC__
