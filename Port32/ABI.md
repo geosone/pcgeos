@@ -10229,7 +10229,7 @@ Port32:
   (the transcendental functions), `floatConvert.c`
   (`FloatAsciiToFloat`), `floatFloatToAscii.c`, `floatGlobal.c`
   (the conversions of the C interface), `floatC.c`, `floatEC.c`,
-  `floatVariable.c`; `mathConstants.h`, `Float/floatConstant.h` after
+  `floatVariable.c`, `floatDateTime.c`; `mathConstants.h`, `Float/floatConstant.h` after
   the `.def` files. No host math library: the routines are the asm's
   (the Hart approximations with their coefficient tables, `Sqrt` by
   Newton steps), written out in C; the geode is compiled with
@@ -10273,10 +10273,28 @@ Port32:
   `coprocessor` key, `DetectCoProcessor`, `OverwriteRelocationTable`,
   the hardware hooks (`FloatHardware*`, the stack depth and handle of
   `mainThread.asm`) and the thread list; their entries are empty.
-- **Not yet** (empty entries): the date and time numbers
-  (`floatDateTime.asm`; `FloatFloatToAscii` of a date or time gives an
-  empty string), the formats (`floatFormat.asm`, `Format/`,
-  `FloatFormatClass`, `FloatCtrl`) and with them `library ui`.
+- **Date and time numbers** (`Float/floatDateTime.c`, the tables in
+  `floatVariable`): a date number counts the days from 1 = January 1,
+  1900 to 73049 = December 31, 2099, a time number is the fraction of
+  the day (seconds / 86400). `FloatGetDateNumber`,
+  `FloatGetTimeNumber`, the year, month and day, weekday, hour, minutes
+  and seconds of a number, `FloatGetDaysInMonth` and the parsing of a
+  string (`FloatStringGetDateNumber`/`TimeNumber`, by the formats of
+  `LocalParseDateTime` in the asm's order) are the asm's. Errors are
+  `FLOAT_GEN_ERR` of `math.h` where the asm set the carry (its own
+  value was 252); the string routines return -1 for no date or time,
+  as their C stubs (`FloatStringGetDateNumber` the format,
+  `FloatStringGetTimeNumber` 0): `FLOAT_GEN_ERR` is also
+  `DTF_LONG_NO_WEEKDAY`. The register routines and their C stubs are one C
+  routine each (`math.h`). `FloatFloatToAscii` of a date or time
+  (`FFAF_FLOAT_RESERVED`, `FFDT_*`) formats it with
+  `LocalFormatDateTime`, "error" out of range. Kept quirks: a string
+  of a weekday only is the next such day from today (the asm's loop);
+  `FloatDateNumberGetMonthAndDay` rounds the number (as
+  `FloatFloatToDword` did).
+- **Not yet** (empty entries): the formats (`floatFormat.asm`,
+  `Format/`, `FloatFormatClass`, `FloatCtrl`) and with them
+  `library ui`.
 - **The static library** `geos_math_float` is the same sources without
   the kernel (`FP_STANDALONE`: one stack per thread of 64 numbers) for
   `test_ffa`, which the Open Watcom dos32 build runs (it builds no
@@ -10288,7 +10306,8 @@ Port32:
   arithmetic, DIV, MOD, rounding, factorial; the transcendental
   functions and their errors; comparisons and the status; the stack
   shuffling; the random numbers against the asm's generator;
-  `FloatAsciiToFloat`, `FloatFloatToAscii_StdFormat`);
+  `FloatAsciiToFloat`, `FloatFloatToAscii_StdFormat`; the date and
+  time numbers, their strings and `FloatFloatToAscii` of them);
   `math.floatFloatToAscii` and `.geosref` (against the output of the
   original library); `library.ansic` (`sscanf`, `fscanf`).
 
@@ -10307,4 +10326,4 @@ Port32:
 3. **The DBCS string functions.** GEOS's `stdio.h`, `string.h` and
    `stdlib.h` are `ansic.geo` (section 13bf) and `math.geo` (13bg), not
    the host's C library. Open: the DBCS entries of `ansic.gp`, and the
-   date and format routines of the math library (13bg).
+   format routines of the math library (13bg).

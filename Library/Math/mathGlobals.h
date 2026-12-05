@@ -7,9 +7,28 @@
 
 #include <geos.h>
 #include <math.h>
+#include <localize.h>
 
 /* Float/floatVariable.c */
 extern word stackHanOffset;         /* thread-private words of the handle */
+/* the tables of the date numbers (segment FloatDateTime) */
+extern const byte monthLengths[13];
+extern const word daysRunningTotal[12];
+extern const word daysRunningTotalLeap[12];
+extern const dword decadeDateNum[20];
+/* localize.def's DTF_END_DATE_FORMATS, DTF_END_TIME_FORMATS */
+#define DTF_START_TIME_FORMATS DTF_HMS
+#define NUM_DATE_FORMATS (DTF_HMS - DTF_LONG)
+#define NUM_TIME_FORMATS (DTF_HM_24HOUR + 1 - DTF_HMS)
+extern const DateTimeFormat stringGetDateNumberLookup[NUM_DATE_FORMATS];
+extern const DateTimeFormat stringGetTimeNumberLookup[NUM_TIME_FORMATS];
+
+/* Float/floatDateTime.c */
+extern Boolean FloatFloatToDateTime(FFA_stackFrame *frame, char *resultString,
+                                    FloatNum *number, word *numChars);
+
+/* Float/floatFloatToAscii.c */
+extern void FloatCopyErrorStr(char *dest);
 
 /* Float/floatStack.c */
 extern void _pascal FloatSetStackSize(word size);

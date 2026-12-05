@@ -26,6 +26,7 @@ geos_geode(math
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatConvert.c
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatFloatToAscii.c
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatGlobal.c
+           ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatDateTime.c
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatC.c
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatEC.c
            GP math32.gp REV math.rev

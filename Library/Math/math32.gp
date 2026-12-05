@@ -9,9 +9,8 @@
 #
 # Port32/ABI.md 13bg: the coprocessor library hooks (FloatHardware*, the
 # stack depth and handle of mainThread.asm) are left out, there are no
-# coprocessor libraries.  Not here yet, as empty entries: the date and
-# time numbers (floatDateTime.asm), the formats (floatFormat.asm, Format/,
-# UI/, FloatFormatClass).
+# coprocessor libraries.  Not here yet, as empty entries: the formats
+# (floatFormat.asm, Format/, UI/, FloatFormatClass).
 #
 name math.lib
 
@@ -119,7 +118,17 @@ export	FloatFloatToDword as FLOATFLOATTODWORD
 export	FloatWordToFloat
 export	FloatGetStackPointer as FLOATGETSTACKPOINTER
 export	FloatSetStackPointer
-skip 11
+export	FloatGetDateNumber
+export	FloatDateNumberGetYear as FLOATDATENUMBERGETYEAR
+export	FloatDateNumberGetMonthAndDay
+export	FloatDateNumberGetWeekday as FLOATDATENUMBERGETWEEKDAY
+export	FloatGetTimeNumber
+export	FloatStringGetDateNumber
+export	FloatStringGetTimeNumber
+export	FloatTimeNumberGetHour as FLOATTIMENUMBERGETHOUR
+export	FloatTimeNumberGetMinutes as FLOATTIMENUMBERGETMINUTES
+export	FloatTimeNumberGetSeconds as FLOATTIMENUMBERGETSECONDS
+export	FloatGetDaysInMonth
 export	FloatGeos80ToIEEE64
 export	FloatIEEE64ToGeos80
 export	FloatGeos80ToIEEE32
@@ -137,7 +146,8 @@ export	FloatGt0 as FLOATGT0
 export	FloatPushNumber as FLOATPUSHNUMBER
 export	FloatPopNumber as FLOATPOPNUMBER
 export	FloatRound as FLOATROUND
-skip 2
+export	FloatStringGetDateNumber as FLOATSTRINGGETDATENUMBER
+export	FloatStringGetTimeNumber as FLOATSTRINGGETTIMENUMBER
 export	FloatInit as FLOATINIT
 export	FloatExit as FLOATEXIT
 export	FloatSetStackSize as FLOATSETSTACKSIZE
@@ -147,7 +157,10 @@ export	FloatIEEE64ToGeos80 as FLOATIEEE64TOGEOS80
 export	FloatIEEE32ToGeos80 as FLOATIEEE32TOGEOS80
 export	FloatWordToFloat as FLOATWORDTOFLOAT
 export	FloatDwordToFloat as FLOATDWORDTOFLOAT
-skip 4
+export	FloatGetDaysInMonth as FLOATGETDAYSINMONTH
+export	FloatGetDateNumber as FLOATGETDATENUMBER
+export	FloatGetTimeNumber as FLOATGETTIMENUMBER
+export	FloatDateNumberGetMonthAndDay as FLOATDATENUMBERGETMONTHANDDAY
 export	FloatSetStackPointer as FLOATSETSTACKPOINTER
 export	FloatRoll as FLOATROLL
 export	FloatRollDown as FLOATROLLDOWN
@@ -171,7 +184,18 @@ export	FloatGetNumDigitsInIntegerPart as FloatGetNumDigitsInIntegerPartInternal
 export	FloatCompPtr
 # the coprocessor library hooks (mainThread.asm): no coprocessor libraries
 skip 7
-skip 12
+export	FloatGetDateNumber as GetDateNumber
+export	FloatDateNumberGetYear as DateNumberGetYear
+export	FloatDateNumberGetMonthAndDay as DateNumberGetMonthAndDay
+export	FloatDateNumberGetWeekday as DateNumberGetWeekday
+export	FloatGetTimeNumber as GetTimeNumber
+export	FloatTimeNumberGetHour as TimeNumberGetHour
+export	FloatTimeNumberGetMinutes as TimeNumberGetMinutes
+export	FloatTimeNumberGetSeconds as TimeNumberGetSeconds
+export	FloatStringGetDateNumber as StringGetDateNumber
+export	FloatStringGetTimeNumber as StringGetTimeNumber
+export	FloatGetDaysInMonth as GetDaysInMonth
+skip 1
 incminor
 skip 1
 incminor

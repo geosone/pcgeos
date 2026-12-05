@@ -29,6 +29,7 @@
 #endif
 #else
 #include <ec.h>
+#include "../mathGlobals.h"
 #undef EC
 #ifdef DO_ERROR_CHECKING
 #define EC(x) EC_ERROR_IF(!(x), FLOAT_ASSERTION_FAILED)
@@ -56,6 +57,14 @@ static int HasNull(const char *s, int n)
 static const char overflowStr[]  = "overflow";
 static const char underflowStr[] = "underflow";
 static const char errorStr[]     = "error";
+
+/* FloatCopyErrorStr: "error" into the buffer, NULL included */
+void FloatCopyErrorStr(char *dest)
+{
+    const char *s = errorStr;
+    while ((*dest++ = *s++) != 0)
+        ;
+}
 
 /* Output cursor: replaces es:di */
 typedef struct {
@@ -497,10 +506,17 @@ word _pascal FloatFloatToAscii(FFA_stackFrame *frame, char *resultString,
     o.di = 0;
 
     if (P.formatFlags & FFAF_FLOAT_RESERVED) {
-        /* date/time formatting: FloatFloatToDateTime (floatDateTime.asm),
-         * not ported yet (Port32/ABI.md 13bg): an empty string */
+#ifndef FP_STANDALONE
+        /* a date or time format (floatDateTime.c); 0 after an error */
+        word n;
+        if (FloatFloatToDateTime(frame, resultString, number, &n))
+            return 0;
+        return n;
+#else
+        /* the static library has no kernel to format dates: empty */
         resultString[0] = '\0';
         return 0;
+#endif
     }
 
 #ifdef DO_ERROR_CHECKING

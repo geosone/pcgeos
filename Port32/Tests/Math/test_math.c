@@ -15,13 +15,16 @@
  *   - comparisons and the status word (FloatFSTSW);
  *   - the stack shuffling (roll, roll down, pick, rot);
  *   - the random numbers (seeded: the asm's generator, in integers);
- *   - FloatAsciiToFloat and FloatFloatToAscii_StdFormat.
+ *   - FloatAsciiToFloat and FloatFloatToAscii_StdFormat;
+ *   - the date and time numbers, and FloatFloatToAscii of the date and
+ *     time formats.
  */
 #include "kernelC.h"
 #include "ghal.h"
 #include <heap.h>
 #include <file.h>
 #include <math.h>   /* CInclude/math.h: the library's types */
+#include <localize.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -79,17 +82,25 @@ enum {
     E_FLOATSIN = 77, E_FLOATSINH = 78, E_FLOATSQR = 79, E_FLOATSQRT = 80,
     E_FLOATSUB = 83, E_FLOATSWAP = 84, E_FLOATTAN = 85, E_FLOATTANH = 86,
     E_FLOAT10TOTHEX = 87, E_FLOATTRUNC = 88, E_FLOATFLOATTODWORD = 89,
-    E_FLOATGETSTACKPOINTER = 91, E_FLOATASCIITOFLOAT = 108,
+    E_FLOATGETSTACKPOINTER = 91,
+    E_FLOATGETDATENUMBER_FAR = 93, E_FLOATDATENUMBERGETYEAR = 94,
+    E_FLOATDATENUMBERGETWEEKDAY = 96, E_FLOATTIMENUMBERGETHOUR = 100,
+    E_FLOATTIMENUMBERGETMINUTES = 101, E_FLOATTIMENUMBERGETSECONDS = 102,
+    E_FLOATASCIITOFLOAT = 108,
     E_FLOATFLOATTOASCII_STDFORMAT = 110,
     E_FLOATFLOATIEEE64TOASCII_STDFORMAT = 111, E_FLOATCOMP = 112,
     E_FLOATCOMPANDDROP = 113, E_FLOATCOMPESDI = 114, E_FLOATEQ0 = 115,
     E_FLOATLT0 = 116, E_FLOATGT0 = 117, E_FLOATPUSHNUMBER = 118,
     E_FLOATPOPNUMBER = 119, E_FLOATROUND = 120,
+    E_FLOATSTRINGGETDATENUMBER = 121, E_FLOATSTRINGGETTIMENUMBER = 122,
     E_FLOATGEOS80TOIEEE64 = 126, E_FLOATGEOS80TOIEEE32 = 127,
     E_FLOATIEEE64TOGEOS80 = 128, E_FLOATIEEE32TOGEOS80 = 129,
     E_FLOATWORDTOFLOAT = 130, E_FLOATDWORDTOFLOAT = 131,
+    E_FLOATGETDAYSINMONTH = 132, E_FLOATGETDATENUMBER = 133,
+    E_FLOATGETTIMENUMBER = 134, E_FLOATDATENUMBERGETMONTHANDDAY = 135,
     E_FLOATSETSTACKPOINTER = 136, E_FLOATROLL = 137, E_FLOATROLLDOWN = 138,
     E_FLOATPICK = 139, E_FLOATFSTSW = 140, E_FLOATRANDOMIZE = 141,
+    E_GETDATENUMBER = 188, E_GETDAYSINMONTH = 198,
     E_FLOATFLOATTOASCII = 201, E_FLOATFLOATTOUNSIGNED = 205,
     E_FLOATUNSIGNEDTOFLOAT = 206
 };
@@ -547,6 +558,146 @@ static void TestAscii(void)
     CHECK(xDepth() == 0);
 }
 
+/* the date and time numbers (floatDateTime.c) and FloatFloatToAscii of
+ * the date and time formats; the kernel's default (US) formats */
+static void TestDateTime(void)
+{
+    FloatErrorType (*getDate)(word, byte, byte) =
+	(FloatErrorType (*)(word, byte, byte)) Entry(E_FLOATGETDATENUMBER);
+    FloatErrorType (*getTime)(byte, byte, byte) =
+	(FloatErrorType (*)(byte, byte, byte)) Entry(E_FLOATGETTIMENUMBER);
+    word (*getYear)(void) = (word (*)(void)) Entry(E_FLOATDATENUMBERGETYEAR);
+    void (*getMD)(byte *, byte *) = (void (*)(byte *, byte *))
+	Entry(E_FLOATDATENUMBERGETMONTHANDDAY);
+    byte (*daysIn)(word, byte) = (byte (*)(word, byte))
+	Entry(E_FLOATGETDAYSINMONTH);
+    word (*strDate)(char *) = (word (*)(char *))
+	Entry(E_FLOATSTRINGGETDATENUMBER);
+    word (*strTime)(char *) = (word (*)(char *))
+	Entry(E_FLOATSTRINGGETTIMENUMBER);
+    word (*f2a)(FFA_stackFrame *, char *, FloatNum *) =
+	(word (*)(FFA_stackFrame *, char *, FloatNum *))
+	Entry(E_FLOATFLOATTOASCII);
+    FFA_stackFrame fr;
+    FloatNum n;
+    char buf[FLOAT_TO_ASCII_HUGE_BUF_LEN];
+    byte m = 0, d = 0;
+
+    /* the entries of a routine are one */
+    CHECK(Entry(E_FLOATGETDATENUMBER) == Entry(E_FLOATGETDATENUMBER_FAR));
+    CHECK(Entry(E_FLOATGETDATENUMBER) == Entry(E_GETDATENUMBER));
+    CHECK(Entry(E_FLOATGETDAYSINMONTH) == Entry(E_GETDAYSINMONTH));
+
+    CHECK(getDate(1900, 1, 1) == 0 && Pop() == 1);
+    CHECK(getDate(1990, 1, 1) == 0 && Pop() == 32873);
+    CHECK(getDate(2000, 2, 29) == 0 && Pop() == 36584);
+    CHECK(getDate(2000, 3, 1) == 0 && Pop() == 36585);
+    CHECK(getDate(2099, 12, 31) == 0 && Pop() == 73049);
+    CHECK(getDate(1900, 2, 29) == FLOAT_GEN_ERR);   /* no leap year */
+    CHECK(getDate(2100, 1, 1) == FLOAT_GEN_ERR);
+    CHECK(getDate(1999, 13, 1) == FLOAT_GEN_ERR);
+    CHECK(getDate(1999, 4, 31) == FLOAT_GEN_ERR);
+    CHECK(xDepth() == 0);
+    CHECK(daysIn(2000, 2) == 29 && daysIn(1900, 2) == 28 &&
+	  daysIn(2004, 2) == 29 && daysIn(1999, 12) == 31);
+
+    Push(36584.7);
+    CHECK(getYear() == 2000);
+    Push(73049);
+    CHECK(getYear() == 2099);
+    Push(73050);
+    CHECK(getYear() == FLOAT_GEN_ERR);
+    Push(0);
+    CHECK(getYear() == FLOAT_GEN_ERR);
+    Push(36584);
+    getMD(&m, &d);
+    CHECK(m == 2 && d == 29);
+    Push(32873 + 364);
+    getMD(&m, &d);
+    CHECK(m == 12 && d == 31);
+    Push(1);                            /* Monday: 2 (Sunday is 1) */
+    CALL(E_FLOATDATENUMBERGETWEEKDAY);
+    CHECK(Pop() == 2);
+    Push(36525.9);                      /* Jan 1, 2000: a Saturday */
+    CALL(E_FLOATDATENUMBERGETWEEKDAY);
+    CHECK(Pop() == 7);
+    CHECK(xDepth() == 0);
+
+    CHECK(getTime(12, 0, 0) == 0 && Pop() == 0.5);
+    CHECK(getTime(18, 30, 15) == 0 &&
+	  Near(Pop(), (18 * 3600 + 30 * 60 + 15) / 86400.0, EPS));
+    CHECK(getTime(24, 0, 0) == FLOAT_GEN_ERR);
+    CHECK(getTime(1, 60, 0) == FLOAT_GEN_ERR);
+    Push(36584 + (13 * 3600 + 45 * 60 + 30) / 86400.0);
+    CALL(E_FLOATDUP);
+    CALL(E_FLOATDUP);
+    CALL(E_FLOATTIMENUMBERGETHOUR);
+    CHECK(Pop() == 13);
+    CALL(E_FLOATTIMENUMBERGETMINUTES);
+    CHECK(Pop() == 45);
+    CALL(E_FLOATTIMENUMBERGETSECONDS);
+    CHECK(Near(Pop(), 30, 1e-6));
+    CHECK(xDepth() == 0);
+
+    CHECK(strDate("1/2/90") == DTF_SHORT && Pop() == 32874);
+    /* (the kernel's default long date has the day's suffix) */
+    CHECK(strDate("January 2nd, 1990") == DTF_LONG_NO_WEEKDAY &&
+	  Pop() == 32874);
+    CHECK(strDate("2/30/90") == 0xffff);
+    CHECK(strDate("hello") == 0xffff);
+    CHECK(strTime("hello") == 0xffff);
+    CHECK(strTime("6:30:15 PM") == 0 &&
+	  Near(Pop(), (18 * 3600 + 30 * 60 + 15) / 86400.0, EPS));
+    CHECK(strTime("18:30") == 0 &&
+	  Near(Pop(), (18 * 3600 + 30 * 60) / 86400.0, EPS));
+    CHECK(xDepth() == 0);
+
+    /* FloatFloatToAscii of a date and a time number */
+    memset(&fr, 0, sizeof fr);
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	FFAF_FLOAT_RESERVED | FFDT_FROM_ADDR | DTF_LONG;
+    Push(32874.5);
+    xPopNumber(&n);
+    CHECK(f2a(&fr, buf, &n) == strlen(buf));
+    printf("long date: \"%s\"\n", buf);
+    CHECK(strcmp(buf, "Tuesday, January 2nd, 1990") == 0);
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	FFAF_FLOAT_RESERVED | FFDT_FROM_ADDR | DTF_SHORT;
+    (void) f2a(&fr, buf, &n);
+    CHECK(strcmp(buf, "1/2/90") == 0);
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	FFAF_FLOAT_RESERVED | FFDT_FROM_ADDR | DTF_HMS;
+    (void) f2a(&fr, buf, &n);
+    CHECK(strcmp(buf, "12:00:00 PM") == 0);
+    Push(0.75);
+    xPopNumber(&n);
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	FFAF_FLOAT_RESERVED | FFDT_FROM_ADDR | DTF_HM_24HOUR;
+    (void) f2a(&fr, buf, &n);
+    CHECK(strcmp(buf, "18:00") == 0);
+    /* no date (0) and no time (negative): "error", 0 characters */
+    Push(0);
+    xPopNumber(&n);
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	FFAF_FLOAT_RESERVED | FFDT_FROM_ADDR | DTF_LONG;
+    CHECK(f2a(&fr, buf, &n) == 0 && strcmp(buf, "error") == 0);
+    Push(-0.5);
+    xPopNumber(&n);
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	FFAF_FLOAT_RESERVED | FFDT_FROM_ADDR | DTF_HMS;
+    CHECK(f2a(&fr, buf, &n) == 0 && strcmp(buf, "error") == 0);
+    /* the date in the frame */
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	FFAF_FLOAT_RESERVED | DTF_MD_LONG_NO_WEEKDAY;
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_year = 1999;
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_month = 12;
+    fr.FFA_dateTime.FFA_dateTimeParams.FFA_day = 31;
+    (void) f2a(&fr, buf, NULL);
+    printf("frame date: \"%s\"\n", buf);
+    CHECK(strcmp(buf, "December 31st") == 0);
+    CHECK(xDepth() == 0);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -592,6 +743,7 @@ int main(int argc, char **argv)
     TestShuffle();
     TestRandom();
     TestAscii();
+    TestDateTime();
 
     GeodeFreeLibrary(lib);
     printf("%s\n", fails ? "FAILED" : "ok");
