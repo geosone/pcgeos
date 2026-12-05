@@ -25,7 +25,9 @@
 # SuperVGA: 640x480 64K-color"), GEOSRUN_TIMEOUT (s, default 180),
 # GEOSRUN_MEM (MB, qemu, default 64), DOSRUN_QEMU_ACCEL=kvm|tcg,
 # GEOSRUN_WINDOW_OPTIONS ([uiFeatures] windowOptions instead of the
-# target's).
+# target's), GEOSRUN_INI (more settings, "category:key=value" separated by
+# ";", e.g. "math:coprocessor=none.geo": the math library then finds no
+# coprocessor library and computes in software).
 # GEOSRUN_KEEP=DIR keeps the GEOS tree after the run and, with qemu, a
 # screenshot (screen.png) and the exchange disk; GEOSRUN_SHOT=1 stays at
 # the DOS prompt after GEOS ends, so the screenshot shows its messages.
@@ -58,10 +60,10 @@ for a in "$@"; do
     apps="$apps$ln
 "
 done
-python3 - "$work/GEOS/$ini" "$apps" "${GEOSRUN_VIDEO:-}" "${GEOSRUN_WINDOW_OPTIONS:-}" <<'EOF'
+python3 - "$work/GEOS/$ini" "$apps" "${GEOSRUN_VIDEO:-}" "${GEOSRUN_WINDOW_OPTIONS:-}" "${GEOSRUN_INI:-}" <<'EOF'
 import re, sys
 path, apps, video = sys.argv[1], [a for a in sys.argv[2].split("\n") if a], sys.argv[3]
-winopts = sys.argv[4]
+winopts, extra = sys.argv[4], sys.argv[5]
 text = open(path, encoding="latin-1").read().replace("\r\n", "\n")
 def setblock(text, key, lines):
     """replace 'key = { ... }' with the given lines (or drop it)."""
@@ -79,6 +81,23 @@ if video:                                            # [screen 0] device
 if winopts:                                          # [uiFeatures] windowOptions
     text = re.sub(r"^windowOptions\s*=.*$", "windowOptions = " + winopts,
                   text, count=1, flags=re.M)
+for setting in [x for x in extra.split(";") if x.strip()]:
+    cat, kv = setting.split(":", 1)
+    key, value = kv.split("=", 1)
+    cat, key, value = cat.strip(), key.strip(), value.strip()
+    sect = re.search(r"^\[%s\]\n" % re.escape(cat), text, flags=re.M | re.I)
+    if not sect:
+        text = text.rstrip("\n") + "\n\n[%s]\n%s = %s\n" % (cat, key, value)
+        continue
+    body_end = re.search(r"^\[", text[sect.end():], flags=re.M)
+    end = sect.end() + (body_end.start() if body_end else len(text) - sect.end())
+    body = text[sect.end():end]
+    if re.search(r"^%s\s*=" % re.escape(key), body, flags=re.M | re.I):
+        body = re.sub(r"^%s\s*=.*$" % re.escape(key), "%s = %s" % (key, value),
+                      body, count=1, flags=re.M | re.I)
+    else:
+        body = "%s = %s\n" % (key, value) + body
+    text = text[:sect.end()] + body + text[end:]
 open(path, "w", encoding="latin-1").write(text.replace("\n", "\r\n"))
 EOF
 
