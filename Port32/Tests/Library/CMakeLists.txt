@@ -240,3 +240,12 @@ geos_add_test(library.spell.engine test_icgeos)
 # file written and read again.
 geos_test_program(test_cell EMBED cell)
 geos_add_test(library.cell test_cell)
+
+# The parse library (parse.geo): formulas parsed, formatted and
+# evaluated (cells through the callback and cell.geo), the function
+# list, error texts, the dependency lists of the cells in a VM file.
+geos_test_program(test_parse EMBED parse math ui cell)
+geos_add_test(library.parse test_parse)
+# (GEOS's math.h declares its own cabs, which gcc knows as a builtin)
+set_source_files_properties(test_parse.c PROPERTIES
+                            COMPILE_OPTIONS -fno-builtin)

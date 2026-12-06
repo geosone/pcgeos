@@ -301,7 +301,11 @@ typedef struct {
     CommonParameters	PP_common;
     word		PP_parserBufferSize;
     ParserFlags		PP_flags;
+#ifdef GEOS_PORT32
+    char		*PP_textPtr;
+#else
     dword		PP_textPtr;
+#endif
     ScannerToken	PP_currentToken;
     ScannerToken	PP_lookAheadToken;
     byte		PP_error;	/* ParserScannerEvaluatorError */
@@ -417,11 +421,22 @@ typedef struct {
  *	errorOccurred 	= set to non-zero if an error occurred.
  *	error	     	= error code
  */
+#ifdef GEOS_PORT32
+/* (as parse.def: the stacks of the evaluation, for the Push routines) */
+typedef struct {
+    word    	    	numArgs;
+    word    	    	funcID;
+    byte *  	    	opStack;
+    byte *  	    	argStack;
+    byte 	    	errorOccurred;
+    byte    	    	error;
+#else
 typedef struct {
     word    	    	numArgs;
     word    	    	funcID;
     byte 	    	errorOccurred;
     byte    	    	error;
+#endif
 } CT_EF_CallbackStruct;
 
 /* CT_LOCK_NAME
@@ -638,6 +653,115 @@ typedef struct {
 
 #define FUNCTION_ID_FIRST_EXTERNAL_FUNCTION_BASE	0x8000
 
+#ifdef GEOS_PORT32
+/* (the values of parse.def: FunctionID counts in twos, as the tokens
+ * of documents have it) */
+typedef enum /* word */ {
+    FUNCTION_ID_ABS = 0,
+    FUNCTION_ID_ACOS = 2,
+    FUNCTION_ID_ACOSH = 4,
+    FUNCTION_ID_AND = 6,
+    FUNCTION_ID_ASIN = 8,
+    FUNCTION_ID_ASINH = 10,
+    FUNCTION_ID_ATAN = 12,
+    FUNCTION_ID_ATAN2 = 14,
+    FUNCTION_ID_ATANH = 16,
+    FUNCTION_ID_AVG = 18,
+    FUNCTION_ID_CHAR = 20,
+    FUNCTION_ID_CHOOSE = 22,
+    FUNCTION_ID_CLEAN = 24,
+    FUNCTION_ID_CODE = 26,
+    FUNCTION_ID_COLS = 28,
+    FUNCTION_ID_COS = 30,
+    FUNCTION_ID_COSH = 32,
+    FUNCTION_ID_COUNT = 34,
+    FUNCTION_ID_CTERM = 36,
+    FUNCTION_ID_DATE = 38,
+    FUNCTION_ID_DATEVALUE = 40,
+    FUNCTION_ID_DAY = 42,
+    FUNCTION_ID_DDB = 44,
+    FUNCTION_ID_ERR = 46,
+    FUNCTION_ID_EXACT = 48,
+    FUNCTION_ID_EXP = 50,
+    FUNCTION_ID_FACT = 52,
+    FUNCTION_ID_FALSE = 54,
+    FUNCTION_ID_FIND = 56,
+    FUNCTION_ID_FV = 58,
+    FUNCTION_ID_HLOOKUP = 60,
+    FUNCTION_ID_HOUR = 62,
+    FUNCTION_ID_IF = 64,
+    FUNCTION_ID_INDEX = 66,
+    FUNCTION_ID_INT = 68,
+    FUNCTION_ID_IRR = 70,
+    FUNCTION_ID_ISERR = 72,
+    FUNCTION_ID_ISNUMBER = 74,
+    FUNCTION_ID_ISSTRING = 76,
+    FUNCTION_ID_LEFT = 78,
+    FUNCTION_ID_LENGTH = 80,
+    FUNCTION_ID_LN = 82,
+    FUNCTION_ID_LOG = 84,
+    FUNCTION_ID_LOWER = 86,
+    FUNCTION_ID_MAX = 88,
+    FUNCTION_ID_MID = 90,
+    FUNCTION_ID_MIN = 92,
+    FUNCTION_ID_MINUTE = 94,
+    FUNCTION_ID_MOD = 96,
+    FUNCTION_ID_MONTH = 98,
+    FUNCTION_ID_N = 100,
+    FUNCTION_ID_NA = 102,
+    FUNCTION_ID_NOW = 104,
+    FUNCTION_ID_NPV = 106,
+    FUNCTION_ID_OR = 108,
+    FUNCTION_ID_PI = 110,
+    FUNCTION_ID_PMT = 112,
+    FUNCTION_ID_PRODUCT = 114,
+    FUNCTION_ID_PROPER = 116,
+    FUNCTION_ID_PV = 118,
+    FUNCTION_ID_RANDOM_N = 120,
+    FUNCTION_ID_RANDOM = 122,
+    FUNCTION_ID_RATE = 124,
+    FUNCTION_ID_REPEAT = 126,
+    FUNCTION_ID_REPLACE = 128,
+    FUNCTION_ID_RIGHT = 130,
+    FUNCTION_ID_ROUND = 132,
+    FUNCTION_ID_ROWS = 134,
+    FUNCTION_ID_SECOND = 136,
+    FUNCTION_ID_SIN = 138,
+    FUNCTION_ID_SINH = 140,
+    FUNCTION_ID_SLN = 142,
+    FUNCTION_ID_SQRT = 144,
+    FUNCTION_ID_STD = 146,
+    FUNCTION_ID_STDP = 148,
+    FUNCTION_ID_STRING = 150,
+    FUNCTION_ID_SUM = 152,
+    FUNCTION_ID_SYD = 154,
+    FUNCTION_ID_TAN = 156,
+    FUNCTION_ID_TANH = 158,
+    FUNCTION_ID_TERM = 160,
+    FUNCTION_ID_TIME = 162,
+    FUNCTION_ID_TIMEVALUE = 164,
+    FUNCTION_ID_TODAY = 166,
+    FUNCTION_ID_TRIM = 168,
+    FUNCTION_ID_TRUE = 170,
+    FUNCTION_ID_TRUNC = 172,
+    FUNCTION_ID_UPPER = 174,
+    FUNCTION_ID_VALUE = 176,
+    FUNCTION_ID_VAR = 178,
+    FUNCTION_ID_VARP = 180,
+    FUNCTION_ID_VLOOKUP = 182,
+    FUNCTION_ID_WEEKDAY = 184,
+    FUNCTION_ID_YEAR = 186,
+    FUNCTION_ID_FILENAME = 188,
+    FUNCTION_ID_PAGE = 190,
+    FUNCTION_ID_PAGES = 192,
+    FUNCTION_ID_DEGREES = 194,
+    FUNCTION_ID_RADIANS = 196,
+#ifdef DO_PIZZA
+    FUNCTION_ID_DB = 198,
+#endif
+    FUNCTION_ID_FIRST_EXTERNAL_FUNCTION=FUNCTION_ID_FIRST_EXTERNAL_FUNCTION_BASE
+} FunctionID;
+#else
 typedef enum /* word */ {
     FUNCTION_ID_ABS,
     FUNCTION_ID_ACOS,
@@ -743,6 +867,7 @@ typedef enum /* word */ {
 #endif
     FUNCTION_ID_FIRST_EXTERNAL_FUNCTION=FUNCTION_ID_FIRST_EXTERNAL_FUNCTION_BASE
 } FunctionID;
+#endif
 
 typedef WordFlags FunctionType;
 #define FT_ALL	    	    	0xffff
@@ -848,6 +973,30 @@ typedef ByteFlags EvalFlags;
 
 #define	EVAL_MAX_NESTED_LEVELS	32
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: the asm kept the stacks of the evaluation in es:di (operators,
+ * growing up) and es:bx (arguments, growing down) and returned errors in
+ * al; here they are in the parameters.  The stacks are bytes in the DOS16
+ * layout (OperatorStackElement 5 bytes, ArgumentStackElement a type byte
+ * and its data, unaligned).  A routine that fails returns TRUE and leaves
+ * its ParserScannerEvaluatorError in EP_error.
+ */
+typedef struct {
+    CommonParameters	EP_common;
+    EvalFlags		EP_flags;
+    word		EP_fpStack;
+    MemHandle		EP_depHandle;
+    word		EP_nestedLevel;
+    /* where each nesting level goes on after a name's definition */
+    byte		*EP_nestedAddresses[EVAL_MAX_NESTED_LEVELS];
+    /* the definitions CT_LOCK_NAME gave, for CT_UNLOCK */
+    byte		*EP_nestedDefs[EVAL_MAX_NESTED_LEVELS];
+    byte		*EP_opStack;	/* the top operator (es:di) */
+    byte		*EP_argStack;	/* the top argument (es:bx) */
+    byte		EP_error;	/* ParserScannerEvaluatorError (al) */
+} EvalParameters;
+#else
 typedef struct {
     CommonParameters	EP_common;		
     EvalFlags		EP_flags;
@@ -858,6 +1007,7 @@ typedef struct {
     byte    	    	EP_align;
 	/* align word */
 } EvalParameters;
+#endif
 
 /*
  *	DerefFlags	record
@@ -1058,6 +1208,63 @@ extern int
 		    byte *resultsBuffer,
 		    word bufSize,
 		    CEvalStruct *evalParams);
+
+#ifdef GEOS_PORT32
+/*
+ * Port32: the entries the asm had only with registers, in C.  The ones
+ * of the evaluation take the EvalParameters its callbacks got; those
+ * that fail return TRUE and leave the error in EP_error.  The
+ * dependency entries take the C structure, as the others, and return 0
+ * or the error.
+ */
+extern void _pascal ParserLocalizeFormats(void);
+extern word _pascal ParserErrorMessage(byte error, char *buffer);
+
+extern Boolean _pascal ParserEvalPushArgument(EvalParameters *ep,
+				EvalStackArgumentType type, word size);
+extern void _pascal ParserEvalPopNArgs(EvalParameters *ep, word n);
+extern Boolean _pascal ParserEvalForeachArg(EvalParameters *ep, word nArgs,
+	PCB(Boolean, callback, (EvalParameters *, word, void *)), void *data);
+extern Boolean _pascal ParserEvalPushNumericConstant(EvalParameters *ep,
+				FloatNum *number);
+extern Boolean _pascal ParserEvalPushNumericConstantWord(EvalParameters *ep,
+				word value);
+extern Boolean _pascal ParserEvalPushStringConstant(EvalParameters *ep,
+				const char *str, word length);
+extern Boolean _pascal ParserEvalPushRange(EvalParameters *ep,
+				const EvalRangeData *range);
+extern Boolean _pascal ParserEvalPushCellReference(EvalParameters *ep,
+				word row, word column);
+extern Boolean _pascal ParserEvalPropagateEvalError(EvalParameters *ep,
+				word nArgs, byte error);
+extern Boolean _pascal ParserEvalRangeIntersection(
+				const EvalRangeData *range1,
+				EvalRangeData *range2, byte *error);
+
+extern void _pascal ParserFormatRowReference(word rowNum, char *buffer,
+				word bufferSize);
+extern void _pascal ParserFormatWordConstant(word value, char *buffer,
+				word bufferSize);
+extern word _pascal ParserFormatCellReference(word row, word column,
+				char *buffer);
+extern word _pascal ParserFormatRangeReference(word row1, word column1,
+				word row2, word column2, char *buffer);
+
+extern int _pascal ParserAddDependencies(MemHandle depBlock,
+				CDependencyStruct *dps);
+extern int _pascal ParserRemoveDependencies(MemHandle depBlock,
+				CDependencyStruct *dps);
+extern int _pascal ParserAddSingleDependency(word row, word column,
+				CDependencyStruct *dps);
+/* the callback returns 0 to go on, or the error to stop with */
+extern byte _pascal ParserForeachPrecedent(MemHandle depBlock,
+	PCB(byte, callback, (EvalStackArgumentType, byte *, void *)),
+	void *cbData);
+extern void _pascal ParserForeachToken(byte *tokens,
+	PCB(void, callback, (ParserTokenType, byte *, void *)), void *cbData);
+extern void _pascal ParserForeachReference(byte *tokens,
+	PCB(void, callback, (ParserTokenType, byte *, void *)), void *cbData);
+#endif
 
 #ifdef __HIGHC__
 pragma Alias (ParserGetNumberOfFunctions, "PARSERGETNUMBEROFFUNCTIONS");

@@ -10433,6 +10433,89 @@ Port32:
   equal cells, rows without key, columns, the flags of whole rows),
   the file written, closed and read again.
 
+## 13bj. The parse library (`Library/Parse`)
+
+- **Where:** one C file per asm file (`parseMain.c`, `parseVariables.c`,
+  `parseScanner.c`, `parseParse.c`, `parseWrite.c`, `parseFormat.c`,
+  `parseEval.c`, `parseStack.c`, `parseOperators.c`, `parseDepend.c`,
+  `parseFunctionUtils.c`, `parseFunctSingleArgs.c`,
+  `parseFunctListArgs.c`, `parseFunctFixedArgs.c`,
+  `parseFunctStrBoolArgs.c`, `parseDateTime.c`, `parseError.c`,
+  `parseC.c`, `parseEC.c`), the shared routines and the constants in
+  `parseInt.h`; `parse32.gp`. The asm's routines with registers and
+  its C stubs (`PARSERPARSESTRING`, ...) are one C routine, exported
+  under both names in the numbers of `parse.gp`; the `OLD` foreach
+  entries are the same routines. The `ErrorMessages` and
+  `FunctionArgs` resources of `parseStrings.ui` are tables of strings
+  (`parseError.c`, `parseFunctionUtils.c`).
+- **Data compatibility.** The token stream, the evaluator's argument
+  and operator stacks and the results buffer are the DOS16 bytes
+  (unaligned words, 10-byte `FloatNum`s, a 5-byte
+  `OperatorStackElement`), so token buffers in documents read as
+  before. The dependency block (`EP_depHandle`: a `DB_size` word, then
+  type bytes with the data of the argument type) and the dependency
+  lists of the cells are DOS16 too: a cell's data starts with the DB
+  item (item, group) of its first list item, each list item with the
+  next one's, then 3-byte `Dependency` entries (row, column) in order;
+  a list item is split when it holds 1000 entries. The C header's
+  `DEPENDENCY_BLOCK_MAX_SIZE` counts padded structures; the library
+  uses the DOS16 sizes.
+- **Interfaces (`parse.h` under `GEOS_PORT32`):** the C structures
+  (`CParserStruct`, `CEvalStruct`, `CFormatStruct`,
+  `CDependencyStruct`) are what every entry takes; `CP_callback`
+  points to a context on the entry's stack, and the routines that call
+  back fill the `C_CallbackStruct` themselves (the C stubs did it from
+  registers). `EvalParameters` holds the stacks (`EP_opStack` growing
+  up, `EP_argStack` growing down), `EP_nestedAddresses`/
+  `EP_nestedDefs` as pointers and `EP_error`; the evaluation routines
+  for callbacks (`ParserEvalPushArgument`, ...) take it, return TRUE on
+  error and leave the code in `EP_error`. A callback that changes the
+  stack hands back `newArgStack`, or moves `EP_argStack` with the push
+  routines. `ParserAddDependencies`, `ParserRemoveDependencies` and
+  `ParserAddSingleDependency` take the C structure and return 0 or the
+  error; `ParserForeachPrecedent`'s callback gets the type and data of
+  an entry and returns 0 or the error that stops;
+  `ParserForeachToken`/`ParserForeachReference` call a C routine with
+  the token type and data. `FunctionID`s have explicit values (they
+  count in twos as in `parse.def`).
+- **Floats:** the math library's C routines return nothing where the
+  asm returned the carry; the carry was "the top of the float stack is
+  a NaN" (`ParseFloatError`: infinities give
+  `PSEE_FLOAT_POS/NEG_INFINITY`, other NaNs `PSEE_FLOAT_GEN_ERR`). The
+  C header's `FLOAT_*` error values are not the asm's; the library uses
+  the `PSEE_FLOAT_*` codes.
+- **Kept:** `&` converts the top number first (`1&2` is "21");
+  an operator's result keeps the type of its first argument; HOUR
+  checks against `MINUTE_MAX`; TRIM drops the last blank only if the
+  last character read was one; after a failed `CT_DEREF_CELL` in a
+  range the type and error are the bytes of the row; the variance's
+  error is that of its sum of squares; IRR bisects 40 times to within
+  1/10^5. Date numbers count 1900 as no leap year (`DATE(89,1,7)` is
+  32514, not the asm's comment's 32515). `ParserErrorMessage` takes the
+  chunk by the error code as the asm did, so after `PSEE_GEN_ERR` the
+  texts are those of the next chunks (`PSEE_NA` gives "Positive
+  infinity").
+- **Changed:** HLOOKUP, VLOOKUP, INDEX and REPEAT propagated some
+  errors with their locals' frame as the parameters, and the special
+  functions (FILENAME, PAGE, PAGES) with the function's number as the
+  count of arguments: here the right parameters and counts. The float
+  errors (250...) were past the error texts; they get theirs. The
+  `ParserEvalExpression` stub copied `bufSize` bytes from the top of
+  the stack, past the end of the scratch buffer; here up to its end.
+  `RemoveSingleDependency` left the list locked when the entry was
+  gone; an error of an operator's dependencies was lost. A name in the
+  dependency block has its token and zeros (the asm copied 8 bytes of
+  the token stream).
+- **Tests:** `library.parse`: formulas parsed, formatted back and
+  evaluated (operators and precedence, comparisons of numbers and
+  strings, functions of every kind, cell references and ranges through
+  `CT_DEREF_CELL` and `RangeEnum` on cell.geo, intersections, errors as
+  results), parse errors and their texts, the function list for the
+  UI, the dependencies of a formula (`EF_MAKE_DEPENDENCIES`,
+  `ParserForeachPrecedent`) added to and removed from the cells' lists
+  (`CT_CREATE_CELL`, `CT_EMPTY_CELL`), a list of 1100 entries over two
+  DB items, `ParserForeachToken`/`Reference`.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
