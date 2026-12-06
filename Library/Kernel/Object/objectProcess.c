@@ -18,6 +18,7 @@
  * blocks.
  */
 #include "kernelC.h"
+#include <vm.h>
 
 #include <string.h>
 
@@ -38,12 +39,23 @@ static void ProcessInstantiateForThread(void *pself, optr oself, Message m,
     *(optr *) reply = ObjInstantiateForThread(0, *(ClassStruct **) params);
 }
 
-/* the end of ObjFreeObjBlock: the queue is through */
+/* the end of ObjFreeObjBlock: the queue is through.  A block of a VM
+ * file goes with its VM block (VMFree), as in the asm. */
 static void ProcessFinalBlockFree(void *pself, optr oself, Message m,
 				  void *params, void *reply)
 {
+    MemHandle mh = *(MemHandle *) params;
+    Handle owner = HandleEntryOf(mh)->HE_owner;
+    HandleEntry *he = HandleEntryPeek(owner);
+    VMFileHandle file;
+
     (void) pself; (void) oself; (void) m; (void) reply;
-    MemFree(*(MemHandle *) params);
+    if (he && he->HE_type == SIG_VM) {
+	VMBlockHandle vb = VMMemBlockToVMBlock(mh, &file);
+	VMFree(file, vb);
+	return;
+    }
+    MemFree(mh);
 }
 
 /* MSG_PROCESS_OBJ_BLOCK_DISCARD: an object resource of this geode that

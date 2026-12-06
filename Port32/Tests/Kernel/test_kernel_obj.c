@@ -9,6 +9,7 @@
 #include <Internal/im.h>
 #include "ghal.h"
 #include <vm.h>
+#include <ec.h>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -132,6 +133,16 @@ static int Same(const Saved *s, optr o)
 	   memcmp(s->data, LMemDeref(o), s->size) == 0;
 }
 
+/* LMemValidate and the EC heap check with all of its checks (objects:
+ * flags and classes) */
+static void Validate(MemHandle mh)
+{
+    LMemValidate(mh);
+    SysSetECLevel(ECF_LMEM | ECF_FREE | ECF_NORMAL | ECF_HIGH, 0);
+    ECLMemValidateHeap(mh);
+    SysSetECLevel(0, 0);
+}
+
 int main(void)
 {
     ThreadHandle me, t2, t3;
@@ -178,6 +189,8 @@ int main(void)
 				    HF_SWAPABLE, 0);
     MemModifyOtherInfo(objects, me);
     MemModifyOtherInfo(other, me);
+    Validate(objects);			/* not relocated yet */
+    Validate(other);
     __goc_resource_handles[0] = me;	/* the process */
     __goc_resource_handles[2] = objects;
     __goc_resource_handles[3] = other;
@@ -214,25 +227,25 @@ int main(void)
     ObjRelocateObjBlock(other, VMRT_RELOCATE_FROM_RESOURCE);
     fails += KObjRelocated(obj1, obj2, plain, oth, __goc_resource_handles);
     fails += KObjHptr(obj1, other);
-    LMemValidate(objects);
+    Validate(objects);
 
     fails += KObjVarData(obj1, obj2, plain);
-    LMemValidate(objects);
+    Validate(objects);
     fails += KObjInstantiate(objects);
-    LMemValidate(objects);
+    Validate(objects);
     fails += KObjClassed(obj1, plain);
     fails += KObjComposite(tree, la, lb, lc);
     fails += KObjGCNSystem(la, lb, lc);
     fails += KObjGCNObject(tree, la, lb);
-    LMemValidate(objects);
-    LMemValidate(objects);
-    LMemValidate(other);
+    Validate(objects);
+    Validate(objects);
+    Validate(other);
 
     /* an object of a resource keeps its handle when freed */
     ObjFreeChunk(plain);
     Check(LMemGetChunkSize(plain) == 0 && (ObjGetFlags(plain) & OCF_DIRTY),
 	  "resource object freed");
-    LMemValidate(objects);
+    Validate(objects);
 
     /* a process thread runs a block: remote instantiation, freeing */
     t2 = ThreadCreate(PRIORITY_STANDARD, 0, ProcessThread, 0, GEODE);
@@ -248,6 +261,7 @@ int main(void)
     Check(OptrToHandle(o2) == OptrToHandle(o3) &&
 	  MemGetInfo(OptrToHandle(o2), MGIT_EXEC_THREAD) == t2 &&
 	  KObjClassOf(o2) == &KOMidClass, "ObjInstantiateForThread");
+    Validate(OptrToHandle(o2));
 
     KObjSendFree(o);			/* through t2's queue */
     (void) KObjClassOf(o3);		/* after MSG_META_OBJ_FREE, which

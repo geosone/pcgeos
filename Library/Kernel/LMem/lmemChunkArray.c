@@ -15,11 +15,14 @@
  * elements; CAH_curOffset holds the running enumeration's position (the
  * index of the current element + 1, 0 when none runs) so it continues
  * with the right element.
+ *
+ * ECCheckChunkArray (EC) is at the end, as in the asm.
  */
 #include "kernelC.h"
 #include "lmemMacros.h"
 
 #include <chunkarr.h>
+#include <ec.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -386,4 +389,55 @@ void ChunkArraySort(optr arr, word valueForCallback,
     c.value = valueForCallback;
     c.size = h->CAH_elementSize;
     Sort(&c, (byte *) h + h->CAH_offset, h->CAH_count, 7);
+}
+
+/* ECCheckChunkArray: the heap, that the chunk exists, and that the array
+ * fills it: fixed-size elements end exactly at the chunk's end, the
+ * offsets of variable-sized ones do not decrease and stay inside it.
+ * Port32 also checks (the asm read past the chunk) that the chunk holds
+ * the header and the offset table; a chunk without data (the asm read
+ * at -1) is CORRUPT_CHUNK_ARRAY.  Nothing without ERROR_CHECK, as the
+ * asm. */
+void ECCheckChunkArray(optr arr)
+{
+#if ERROR_CHECK
+    MemHandle mh = OptrToHandle(arr);
+    byte *b;
+    word v, size, i;
+    const CAH *h;
+
+    ECLMemValidateHeap(mh);
+    /* ECLMemExists: a handle in the table that is not free */
+    b = LMemBlockOf(mh);
+    v = LMemDataOf(b, OptrToChunk(arr));
+    if (v == LMEM_NOMEM_HANDLE)
+	KernelFatal(CORRUPT_CHUNK_ARRAY);
+    size = (word) (LMEM_WORD(b, v - 2) - 2);	/* ChunkSizePtr */
+    if (size < sizeof(CAH))
+	KernelFatal(CORRUPT_CHUNK_ARRAY);
+    h = (const CAH *) (b + v);
+    if (h->CAH_elementSize) {
+	dword end = (dword) h->CAH_elementSize * h->CAH_count;
+	if (end > 0xffffu)
+	    KernelFatal(CORRUPT_CHUNK_ARRAY);
+	end += h->CAH_offset;
+	if (end != size)
+	    KernelFatal(CORRUPT_CHUNK_ARRAY);
+	return;
+    }
+    if (h->CAH_count == 0)
+	return;
+    if (h->CAH_offset + 2u * h->CAH_count > size)
+	KernelFatal(CORRUPT_CHUNK_ARRAY);
+    {
+	const word *t = (const word *) ((const byte *) h + h->CAH_offset);
+	for (i = 0; i + 1u < h->CAH_count; i++)
+	    if (t[i + 1] < t[i])
+		KernelFatal(CORRUPT_CHUNK_ARRAY);
+	if (size < t[h->CAH_count - 1])
+	    KernelFatal(CORRUPT_CHUNK_ARRAY);
+    }
+#else
+    (void) arr;
+#endif
 }

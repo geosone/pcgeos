@@ -1,11 +1,14 @@
 /*
  * test_kernel_carray.c -- chunk, element and name arrays of the C kernel
  * (Library/Kernel/LMem/lmemChunkArray.c, lmemElementArray.c,
- * lmemNameArray.c; CInclude/chunkarr.h).
+ * lmemNameArray.c; CInclude/chunkarr.h), and the EC checks of heaps
+ * and chunk arrays (ECLMemValidateHeap, lmemErrorCheck.c;
+ * ECCheckChunkArray).
  */
 #include "kernelC.h"
 
 #include <chunkarr.h>
+#include <ec.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,6 +95,51 @@ static dword Refs(optr arr, word token)
 	   ((dword) (byte) e->REH_refCount.WAAH_high << 16);
 }
 
+/* all heap checks on */
+#define EC_ALL	(ECF_LMEM | ECF_FREE | ECF_NORMAL | ECF_HIGH)
+
+/* LMemValidate and the EC heap check */
+static void Valid(MemHandle mh)
+{
+    LMemValidate(mh);
+    caught = KFE_NONE;
+    if (setjmp(catcher) == 0)
+	ECLMemValidateHeap(mh);
+    if (caught != KFE_NONE) {
+	fails++;
+	printf("FAIL: ECLMemValidateHeap: %s\n", KernelFatalErrorName(caught));
+    }
+}
+
+/* ECCheckChunkArray must pass */
+static void ValidArray(optr arr)
+{
+    caught = KFE_NONE;
+    if (setjmp(catcher) == 0)
+	ECCheckChunkArray(arr);
+    if (caught != KFE_NONE) {
+	fails++;
+	printf("FAIL: ECCheckChunkArray: %s\n", KernelFatalErrorName(caught));
+    }
+}
+
+#if ERROR_CHECK
+/* a class as goc makes them, for the objects of the object block */
+static ClassStruct FakeClass = {
+    .Class_masterOffset = 8, .Class_instanceSize = 64,
+    .Class_flags = CLASSF_MASTER_CLASS
+};
+#endif
+
+/* the block header, a word in the block (lmemMacros.h) */
+#define LMEM_HDR(b)	((LMemBlockHeader *) (b))
+#define LMEM_WORD(b, off)	(*(word *) ((byte *) (b) + (off)))
+
+#if ERROR_CHECK
+static void TestObjBlock(void);
+static void TestCorrupt(MemHandle mh, optr arr, optr va);
+#endif
+
 #define VN 40
 static char vshadow[VN * 4][300];
 static word vlen[VN * 4];
@@ -108,7 +156,9 @@ int main(void)
 
     kernelFatalHook = Catch;
     kernelCurrentGeode = 0x2340;
+    SysSetECLevel(EC_ALL, 0);
     mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    Valid(mh);
 
     /* --- fixed-size array ------------------------------------------- */
     ch = ChunkArrayCreate(mh, sizeof(dword), 0, 0);
@@ -118,8 +168,10 @@ int main(void)
 	p = ChunkArrayAppend(arr, 0);
 	CHECK(p && *p == 0);
 	*p = i;
+	ValidArray(arr);
     }
     CHECK(ChunkArrayGetCount(arr) == 100);
+    Valid(mh);
     p = ChunkArrayElementToPtr(arr, 42, &size);
     CHECK(*p == 42 && size == 4);
     CHECK(ChunkArrayPtrToElement(arr, p) == 42);
@@ -150,9 +202,11 @@ int main(void)
     for (k = 1; k < n; k++)
 	CHECK(*(dword *) ChunkArrayElementToPtr(arr, k - 1, NULL) <=
 	      *(dword *) ChunkArrayElementToPtr(arr, k, NULL));
+    ValidArray(arr);
     ChunkArrayZero(arr);
     CHECK(ChunkArrayGetCount(arr) == 0);
-    LMemValidate(mh);
+    ValidArray(arr);
+    Valid(mh);
 
     /* --- variable-sized array against shadows ------------------------ */
     va = ConstructOptr(mh, ChunkArrayCreate(mh, 0, 0, 0));
@@ -211,7 +265,9 @@ int main(void)
 	    fails++;
 	    break;
 	}
-	LMemValidate(mh);
+	Valid(mh);
+	ValidArray(va);
+	ValidArray(arr);
 	if (n > 3 * VN)
 	    ChunkArrayDeleteRange(va, 0, (word) (n - VN)),
 	    memmove(vshadow[0], vshadow[n - VN], VN * 300),
@@ -257,6 +313,7 @@ int main(void)
 	ElementArrayDelete(ea, 1);
 	CHECK(ElementArrayGetUsedCount(ea, 0, NULL) == 1);
 	EXPECT_FATAL(CHUNK_ARRAY_BAD_ELEMENT, ElementArrayAddReference(ea, 1));
+	ValidArray(ea);
     }
 
     /* --- name array --------------------------------------------------- */
@@ -284,8 +341,15 @@ int main(void)
 	CHECK(NameArrayAdd(na, "delta", 0, 0, NULL) == t2);	/* reused */
 	CHECK(NameArrayFind(na, "delta", 0, NULL) == t2);
 	CHECK(NameArrayFind(na, "alpha", 0, NULL) == t1);
+	ValidArray(na);
     }
-    LMemValidate(mh);
+    Valid(mh);
+
+    /* --- EC checks: an object block, then broken heaps and arrays ----- */
+#if ERROR_CHECK				/* without it they check nothing */
+    TestObjBlock();
+    TestCorrupt(mh, arr, va);
+#endif
 
     /* --- ArrayQuickSort on a plain array ------------------------------ */
     for (i = 0; i < 1000; i++)
@@ -304,6 +368,168 @@ int main(void)
     CHECK(memcmp(plain, sorted, sizeof(plain)) == 0);
 
     MemFree(mh);
+    SysSetECLevel(0, 0);
     printf("%s: %d failure(s)\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;
 }
+
+#if ERROR_CHECK
+/* An object block (flags chunk, LMF_RELOCATED): objects with a class,
+ * plain chunks and a chunk array, allocated, resized and freed with the
+ * heap checked after each step. */
+static void TestObjBlock(void)
+{
+    MemHandle ob = MemAllocLMem(LMEM_TYPE_OBJ_BLOCK, 0);
+    ChunkHandle ch[60];
+    optr ca;
+    word i, k;
+    byte *b;
+
+    Valid(ob);
+    ca = ConstructOptr(ob, ChunkArrayCreate(ob, sizeof(word), 0, 0));
+    for (i = 0; i < 60; i++) {
+	word *w;
+	ch[i] = LMemAlloc(ob, (word) (8 + Rand(90)));
+	if (i % 3 == 0) {			/* an object */
+	    *(ClassStruct **) LMemDeref(ConstructOptr(ob, ch[i])) = &FakeClass;
+	    ObjSetFlags(ConstructOptr(ob, ch[i]),
+			OCF_IS_OBJECT | OCF_DIRTY, 0);
+	}
+	w = ChunkArrayAppend(ca, 0);
+	*w = i;
+	Valid(ob);
+	ValidArray(ca);
+    }
+    for (k = 0; k < 300; k++) {
+	i = (word) Rand(60);
+	if (ch[i] == 0) {
+	    ch[i] = LMemAlloc(ob, (word) (1 + Rand(200)));
+	} else if (i % 3 == 0) {		/* objects grow and shrink */
+	    LMemReAlloc(ConstructOptr(ob, ch[i]), (word) (8 + Rand(200)));
+	} else if (Rand(2)) {
+	    LMemReAlloc(ConstructOptr(ob, ch[i]), (word) Rand(300));
+	} else {
+	    LMemFree(ConstructOptr(ob, ch[i]));
+	    ch[i] = 0;
+	}
+	if (Rand(4) == 0)
+	    ChunkArrayAppend(ca, 0);
+	else if (ChunkArrayGetCount(ca) && Rand(4) == 0)
+	    ChunkArrayDelete(ca, ChunkArrayElementToPtr(ca, 0, NULL));
+	Valid(ob);
+	ValidArray(ca);
+    }
+    LMemContract(ob);
+    Valid(ob);
+    ValidArray(ca);
+
+    /* a flag that is no ObjChunkFlags bit, a class that is none */
+    for (i = 0; i < 60 && (ch[i] == 0 || i % 3); i++)
+	;
+    if (i < 60) {
+	optr o = ConstructOptr(ob, ch[i]);
+	ClassStruct bad = FakeClass;
+	b = MemDeref(ob);
+	b[LMEM_WORD(b, LMEM_HDR(b)->LMBH_offset) +
+	  (ch[i] - LMEM_HDR(b)->LMBH_offset) / 2] |= 0x80;
+	EXPECT_FATAL(LMEM_BAD_FLAGS, ECLMemValidateHeap(ob));
+	b[LMEM_WORD(b, LMEM_HDR(b)->LMBH_offset) +
+	  (ch[i] - LMEM_HDR(b)->LMBH_offset) / 2] &= 0x7f;
+	bad.Class_masterOffset = 7;
+	*(ClassStruct **) LMemDeref(o) = &bad;
+	EXPECT_FATAL(BAD_CLASS, ECLMemValidateHeap(ob));
+	SysSetECLevel(EC_ALL & ~ECF_NORMAL, 0);	/* classes not checked */
+	ECLMemValidateHeap(ob);
+	SysSetECLevel(EC_ALL, 0);
+	*(ClassStruct **) LMemDeref(o) = &FakeClass;
+	Valid(ob);
+    } else {
+	CHECK(!"no object left");
+    }
+    MemFree(ob);
+}
+
+/* broken heaps and arrays: each check fires, and is quiet again once
+ * the damage is undone */
+static void TestCorrupt(MemHandle mh, optr arr, optr va)
+{
+    byte *b = MemDeref(mh);
+    LMemBlockHeader *h = LMEM_HDR(b);
+    word *table = &LMEM_WORD(b, h->LMBH_offset), save, i, j;
+    ChunkArrayHeader *ah;
+
+    Valid(mh);
+    /* the free space */
+    h->LMBH_totalFree += 8;
+    EXPECT_FATAL(LMEM_FREE_SPACE_DOESNT_ADD_UP, ECLMemValidateHeap(mh));
+    SysSetECLevel(EC_ALL & ~ECF_FREE, 0);	/* free list not checked */
+    ECLMemValidateHeap(mh);
+    SysSetECLevel(0, 0);			/* nothing checked */
+    ECLMemValidateHeap(mh);
+    SysSetECLevel(EC_ALL, 0);
+    h->LMBH_flags |= LMF_IN_LMEM_ALLOC;	/* inside LMem: not checked */
+    ECLMemValidateHeap(mh);
+    h->LMBH_flags &= ~LMF_IN_LMEM_ALLOC;
+    h->LMBH_totalFree -= 8;
+    Valid(mh);
+
+    /* two handles, one chunk */
+    for (i = 0; i < h->LMBH_nHandles &&
+		(table[i] == 0 || table[i] == 0xffff); i++)
+	;
+    for (j = (word) (i + 1); j < h->LMBH_nHandles &&
+		(table[j] == 0 || table[j] == 0xffff); j++)
+	;
+    CHECK(j < h->LMBH_nHandles);
+    if (j < h->LMBH_nHandles) {
+	save = table[j];
+	table[j] = table[i];
+	EXPECT_FATAL(LMEM_TWO_HANDLES_WITH_THE_SAME_ADDRESS,
+		     ECLMemValidateHeap(mh));
+	table[j] = (word) (save + 1);		/* not aligned */
+	EXPECT_FATAL(LMEM_ADDR_NOT_WORD_ALIGNED, ECLMemValidateHeap(mh));
+	table[j] = (word) (h->LMBH_blockSize + 8);
+	EXPECT_FATAL(LMEM_ADDR_AFTER_HEAP_END, ECLMemValidateHeap(mh));
+	table[j] = save;
+    }
+    /* a chunk size that does not fit */
+    save = LMEM_WORD(b, table[i] - 2);
+    LMEM_WORD(b, table[i] - 2) = 0xfff0;
+    EXPECT_FATAL(LMEM_HEAP_SIZES_DONT_ADD_UP, ECLMemValidateHeap(mh));
+    LMEM_WORD(b, table[i] - 2) = save;
+    Valid(mh);
+
+    /* fixed-size array: a count that does not match the chunk */
+    ah = LMemDeref(arr);
+    ah->CAH_count++;
+    EXPECT_FATAL(CORRUPT_CHUNK_ARRAY, ECCheckChunkArray(arr));
+    ah->CAH_count--;
+    ValidArray(arr);
+    /* variable-sized array: offsets out of order, past the end */
+    ah = LMemDeref(va);
+    CHECK(ah->CAH_count >= 2);
+    if (ah->CAH_count >= 2) {
+	word *t = (word *) ((byte *) ah + ah->CAH_offset);
+	word last = t[ah->CAH_count - 1];
+	save = t[0];
+	t[0] = t[1];
+	t[1] = save;
+	if (t[0] != t[1]) {
+	    EXPECT_FATAL(CORRUPT_CHUNK_ARRAY, ECCheckChunkArray(va));
+	}
+	t[1] = t[0];
+	t[0] = save;
+	t[ah->CAH_count - 1] = (word) (LMemGetChunkSize(va) + 1);
+	EXPECT_FATAL(CORRUPT_CHUNK_ARRAY, ECCheckChunkArray(va));
+	t[ah->CAH_count - 1] = last;
+	ValidArray(va);
+    }
+    /* a freed chunk is no array */
+    {
+	optr gone = ConstructOptr(mh, ChunkArrayCreate(mh, 4, 0, 0));
+	LMemFree(gone);
+	EXPECT_FATAL(ILLEGAL_HANDLE, ECCheckChunkArray(gone));
+    }
+    Valid(mh);
+}
+#endif /* ERROR_CHECK */

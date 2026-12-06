@@ -7,9 +7,9 @@
  * Port32: a handle is checked for its type in the handle table: a
  * memory handle for the memory, GState, window, LMem, resource and
  * geode checks (they are blocks), a file, thread or queue handle by its
- * signature.  The checks of the contents (the LMem heap, the class of
- * an object) and of addresses (ECCheckBounds, ECCheckStack: the host
- * guards its memory and stacks) do nothing yet.  A failed check is fatal
+ * signature.  The LMem heap is checked by ECLMemValidateHeap
+ * (lmemErrorCheck.c); the checks of addresses (ECCheckBounds,
+ * ECCheckStack: the host guards its memory and stacks) do nothing.  A failed check is fatal
  * (EC_BAD_HANDLE).
  */
 #include "kernelC.h"

@@ -1711,6 +1711,22 @@ in `ElementArrayElementChanged`, used index/token), name arrays and
 `ArrayQuickSort`. `goc.resources` reads a goc `@chunkArray` through the
 C kernel.
 
+**EC heap and array checks** (`lmemErrorCheck.c`, `lmemChunkArray.c`):
+`ECLMemValidateHeap` (geos.gp exports the asm's `ECLMemValidateHeapFar`
+under that name) runs the asm's `LMValidate*` checks against the Port32
+layout above, as `SysGetECLevel` asks (`ECF_LMEM`: sizes, handle table,
+chunks, flags and classes of a relocated object block; `ECF_FREE`: the
+free list; nothing inside `LMF_IN_LMEM_ALLOC`). Port32 writes no `0xcc`
+into free chunks and chunk slack, so those byte checks are left out;
+the output's `ECCheckOD` (`ECF_HIGH`) checks the handle's type only.
+`ECCheckChunkArray` validates the heap, the chunk, and that the array
+fills it (fixed size) or its offsets rise inside it (variable size);
+it also checks that the chunk holds the header and the offset table.
+Both do nothing without `ERROR_CHECK`. `sysECLevel` is 0 until
+`SysSetECLevel`, so by default the heap check returns at once
+(`ECCheckChunkArray` still checks the chunk and the array). ctest `kernel.carray` also breaks heaps and arrays on
+purpose; `kernel.obj` checks the goc object blocks.
+
 ctest `kernel.lmem` runs a random sequence of allocations, frees,
 resizes, inserts and deletes against shadow copies and validates the
 block after every step (`LMemValidate`), then object blocks,
