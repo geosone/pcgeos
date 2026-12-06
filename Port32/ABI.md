@@ -10375,6 +10375,64 @@ Port32:
   samples, edited and deleted after the question, the date and time
   formats).
 
+## 13bi. The cell library (`Library/Cell`)
+
+- **Where:** one C file per asm file (`cellMain.c`, `cellCell.c`,
+  `cellRow.c`, `cellRange.c`, `cellUtils.c`, `cellInsertDelete.c`,
+  `cellSort.c`, `cellFlags.c`, `cellC.c`, `cellEC.c`), the shared
+  routines in `cellInt.h`, the constants of `cellConstants.def` and
+  `cell.def` in `cellConstants.h`, `cellMacros.h`; `cell32.gp`. The
+  asm's far routine and C stub are one C routine with the stub's
+  interface (`CInclude/cell.h`), exported under both names in the
+  numbers of `cell.gp`; `CELLLOCKGETREF` (only a C stub) is
+  `CellLockGetRef` on `DBLockGetRef`.
+- **Data compatibility.** Everything of the library is in the
+  spreadsheet's VM file in the DOS16 layout: a row block is an LMem VM
+  block (user ID `0x0506`) of 32 row chunks, an empty row a chunk
+  without data; a row is a `ColumnArrayHeader` and 5-byte
+  `ColumnArrayElement`s (column, DB group, DB item) read and written as
+  bytes, unaligned; the cells are ungrouped DB items. The kernel
+  converts the LMem layout (§13b); 16-bit kernels mark row blocks
+  `VMBF_LMEM` when they write them. `CellFunctionParameters` (with
+  `CFP_rowBlocks`) is the client's map data as in DOS16.
+- **Interfaces (`cell.h` under `GEOS_PORT32`):** `RIP_cfp`,
+  `RSP_cfp` and `RSP_lockedEntry` are pointers. `RangeEnumParams` has
+  `REP_cellData`: the callback that makes the cell it was called for
+  (`REF_CELL_ALLOCATED`) stores it there, locked (the asm returned it
+  in `es:di`). `RangeSort(cfp, rsp)` is new in C: `RSP_callback(cell1,
+  cell2, RangeSortCellExistsFlags, rsp)` gets NULL for a cell that does
+  not exist and returns < 0, 0 or > 0 in ascending order; `RSP_locals`
+  is the caller's. `RANGE_ENUM_CALLBACK_RETURN_VALUE` makes the halt
+  byte of `TRUE` (-1) without shifting a negative value.
+  `RowGetFlags`/`RowSetFlags` return the row's existence (`TRUE`, -1)
+  in the high word, as the C stubs did.
+- **Sort:** the asm sorted with the kernel's `ArrayQuickSort`, whose
+  callback gets no pointer of the caller; here a merge sort in two
+  blocks of the heap, cells that compare equal in the order of their
+  rows (columns). The asm's tie-break for columns compared the active
+  row with the second column (a typo), so equal cells came out in an
+  order that depended on the sort: changed. The data is reordered
+  with the asm's cycle following (`ReorderRange`): the cell entries of
+  a row swapped between two columns, the ranges of two rows exchanged
+  in place (whole rows with their flags).
+- **Kept:** a row block goes with its last cell, also from inside a
+  `RangeEnum` callback (the enumeration checks that the block is still
+  there before it unlocks it); a row without cells is freed;
+  `RangeInsert` moves complete rows in a row block by moving the
+  chunk's handle entry. Changed: `ECCheckRow`'s check of the order of
+  the cells in a row never ran (it compared with a register it did not
+  set); `CellECCheckRowOrder` checks it. `CellGetExtent` used to
+  replace the caller's callback in the passed parameters; it has its
+  own.
+- **Tests:** `library.cell`: cells made, resized and freed in several
+  row blocks (the last row and column among them), `RangeExists`,
+  `CellGetExtent`, `RangeEnum` (data cells, all cells, no lock, abort,
+  cells freed and made by the callback, row flags, matching flags),
+  `RangeInsert` (columns, complete rows across row blocks and inside
+  one, partial rows), `RangeSort` (rows ascending and descending,
+  equal cells, rows without key, columns, the flags of whole rows),
+  the file written, closed and read again.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

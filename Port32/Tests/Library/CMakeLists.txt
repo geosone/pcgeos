@@ -235,3 +235,8 @@ set_target_properties(test_icgeos PROPERTIES
 target_compile_options(test_icgeos PRIVATE -std=c89 -Wno-unknown-pragmas)
 target_include_directories(test_icgeos PRIVATE ${PROJECT_SOURCE_DIR}/CInclude)
 geos_add_test(library.spell.engine test_icgeos)
+
+# The cell library (cell.geo): cells, ranges, insertion, sorting, a VM
+# file written and read again.
+geos_test_program(test_cell EMBED cell)
+geos_add_test(library.cell test_cell)

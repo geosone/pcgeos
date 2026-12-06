@@ -74,8 +74,15 @@ typedef struct {
 } ColumnArrayHeader;
 
 #define	RANGE_ENUM_CALLBACK_RETURN_TYPE	dword
+#ifdef GEOS_PORT32
+/* (TRUE is -1: the halt byte is 0xff, without shifting a negative int) */
+#define	RANGE_ENUM_CALLBACK_RETURN_VALUE(haltEnumP, rangeEnumFlags)	\
+		((((dword) ((haltEnumP) ? 0xff : 0) << 8) | \
+		  (byte) (rangeEnumFlags)) << 16)
+#else
 #define	RANGE_ENUM_CALLBACK_RETURN_VALUE(haltEnumP, rangeEnumFlags)	\
 		(((dword) ((haltEnumP << 8) | rangeEnumFlags)) << 16)
+#endif
 
 /*
  *	RangeEnumFlags	record
@@ -110,6 +117,14 @@ typedef struct _RangeEnumParams {
     word    	    	    REP_matchFlags;
     word    	    	    REP_flagRow;
     void    	    	    *REP_locals;
+#ifdef GEOS_PORT32
+    /*
+     * The cell of the callback, locked (NULL: none).  A callback that
+     * makes the cell (REF_CELL_ALLOCATED) stores it here, locked, for
+     * RangeEnum to unlock (the asm callbacks returned it in es:di).
+     */
+    void    	    	    *REP_cellData;
+#endif
 } RangeEnumParams;
 
 /*
@@ -129,7 +144,11 @@ extern void 	/* XXX */
 typedef	struct {
     Rectangle	RIP_bounds;
     Point	RIP_delta;
+#ifdef GEOS_PORT32
+    CellFunctionParameters *RIP_cfp;	/* set by RangeInsert */
+#else
     dword	RIP_cfp;
+#endif
 } RangeInsertParams;
 
 extern void
@@ -175,6 +194,30 @@ typedef ByteFlags RangeSortCellExistsFlags;
 #define RSCEF_SECOND_CELL_EXISTS	0x02
 #define RSCEF_FIRST_CELL_EXISTS		0x01
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: RangeSort in C.  RSP_callback compares the cells of two rows
+ * (columns): NULL if a cell does not exist (flags tell which do); it
+ * returns < 0, 0 or > 0 as the first sorts before, with or after the
+ * second, in ascending order.
+ */
+typedef struct _RangeSortParams RangeSortParams;
+struct _RangeSortParams {
+    Rectangle	RSP_range;
+    Point	RSP_active;
+    sword	(*RSP_callback)(const void *cell1, const void *cell2,
+				RangeSortCellExistsFlags flags,
+				RangeSortParams *rsp);
+    RangeSortFlags RSP_flags;
+    CellFunctionParameters *RSP_cfp;	/* set by RangeSort */
+    word	RSP_sourceChunk;
+    word	RSP_destChunk;
+    word	RSP_base;
+    void	*RSP_lockedEntry;
+    byte	RSP_cachedFlags;
+    void	*RSP_locals;	/* the caller's, for RSP_callback */
+};
+#else
 typedef struct {
     Rectangle	RSP_range;
     Point	RSP_active;
@@ -187,11 +230,17 @@ typedef struct {
     dword	RSP_lockedEntry;
     byte	RSP_cachedFlags;
 } RangeSortParams;
+#endif
 
 typedef enum /* word */ {
     RSE_NO_ERROR,
     RSE_UNABLE_TO_ALLOC,
 } RangeSortError;
+
+#ifdef GEOS_PORT32
+extern RangeSortError
+    _pascal RangeSort(CellFunctionParameters *cfp, RangeSortParams *rsp);
+#endif
 
 
 #ifdef __HIGHC__
