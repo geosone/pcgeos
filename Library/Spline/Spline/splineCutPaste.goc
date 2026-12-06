@@ -1,0 +1,456 @@
+/*
+ * splineCutPaste.goc -- after splineCutPaste.asm: the transfer format
+ * (one VM block: a SplineVMChainHeader, then the spline object, the
+ * points, the line and the area attributes), the points set from an
+ * array, regular polygons and stars, the endpoint information.
+ *
+ * The transfer block is in the DOS16 layout.  The points and attribute
+ * chunks already are; the asm copied the object chunk itself, which is
+ * host data on Port32, so a DOS16 image of it is written instead (the
+ * class pointer, Vis_offset, VisInstance, VisSplineInstance; handles
+ * and links 0, no vardata) and a paste reads its three fields at their
+ * DOS16 places, through the image's Vis_offset.
+ */
+@include "splineInt.goh"
+#include <stddef.h>
+
+/* the DOS16 object chunk: MB_class (fptr), Vis_offset, then the Vis
+ * master part (VisInstance, 17 bytes, and VisSplineInstance) */
+#define SPLINE16_VIS_OFFSET_AT	4
+#define SPLINE16_VIS_OFFSET	6
+#define SPLINE16_VI_BOUNDS	0
+#define SPLINE16_VI_TYPE_FLAGS	8
+#define SPLINE16_VI_ATTRS	9
+#define SPLINE16_VI_OPT_FLAGS	10
+#define SPLINE16_VI_GEO_ATTRS	11
+#define SPLINE16_VI_SPEC_ATTRS	12
+#define SPLINE16_VI_LINK	13
+#define SPLINE16_VSI_STATE	17
+#define SPLINE16_VSI_EDIT_STATE	18
+#define SPLINE16_VSI_LMEM_BLOCK	19
+#define SPLINE16_VSI_POINTS	21
+#define SPLINE16_VSI_SELECTED	23
+#define SPLINE16_VSI_LINE_ATTR	25
+#define SPLINE16_VSI_AREA_ATTR	27
+#define SPLINE16_VSI_UNDO	29
+#define SPLINE16_VSI_NEW	31
+#define SPLINE16_VSI_ACTION	33
+#define SPLINE16_VSI_GSTATE	35
+#define SPLINE16_VSI_GS_REFS	37
+#define SPLINE16_VSI_SCRATCH	38
+#define SPLINE16_VSI_HANDLE_SIZE 40
+#define SPLINE16_VSI_HANDLE_HT	42
+#define SPLINE16_VSI_MARKER	44
+#define SPLINE16_VSI_MARKER_FL	45
+#define SPLINE16_VSI_SUSPEND	46
+#define SPLINE16_VSI_UNSUSPEND	47
+#define SPLINE16_VIS_SIZE	48
+#define SPLINE16_OBJ_SIZE	(SPLINE16_VIS_OFFSET + SPLINE16_VIS_SIZE)
+
+static void PutWord(byte *p, word v)
+{
+    p[0] = (byte) v;
+    p[1] = (byte) (v >> 8);
+}
+
+static word GetWord(const byte *p)
+{
+    return (word) (p[0] | (p[1] << 8));
+}
+
+/* the DOS16 image of the spline object (SPLINE16_OBJ_SIZE bytes) */
+static void SplineMakeDOS16Image(byte *d, optr oself)
+{
+    VisSplineInstance *p = SplineInstOf(oself);
+    byte *v = d + SPLINE16_VIS_OFFSET;
+
+    memset(d, 0, SPLINE16_OBJ_SIZE);
+    PutWord(d + SPLINE16_VIS_OFFSET_AT, SPLINE16_VIS_OFFSET);
+    PutWord(v + SPLINE16_VI_BOUNDS, p->VI_bounds.R_left);
+    PutWord(v + SPLINE16_VI_BOUNDS + 2, p->VI_bounds.R_top);
+    PutWord(v + SPLINE16_VI_BOUNDS + 4, p->VI_bounds.R_right);
+    PutWord(v + SPLINE16_VI_BOUNDS + 6, p->VI_bounds.R_bottom);
+    v[SPLINE16_VI_TYPE_FLAGS] = p->VI_typeFlags;
+    v[SPLINE16_VI_ATTRS] = p->VI_attrs;
+    v[SPLINE16_VI_OPT_FLAGS] = p->VI_optFlags;
+    v[SPLINE16_VI_GEO_ATTRS] = p->VI_geoAttrs;
+    v[SPLINE16_VI_SPEC_ATTRS] = p->VI_specAttrs;
+    v[SPLINE16_VSI_STATE] = p->VSI_state;
+    v[SPLINE16_VSI_EDIT_STATE] = p->VSI_editState;
+    PutWord(v + SPLINE16_VSI_POINTS, p->VSI_points);
+    PutWord(v + SPLINE16_VSI_SELECTED, p->VSI_selectedPoints);
+    PutWord(v + SPLINE16_VSI_LINE_ATTR, p->VSI_lineAttr);
+    PutWord(v + SPLINE16_VSI_AREA_ATTR, p->VSI_areaAttr);
+    PutWord(v + SPLINE16_VSI_UNDO, p->VSI_undoPoints);
+    PutWord(v + SPLINE16_VSI_NEW, p->VSI_newPoints);
+    PutWord(v + SPLINE16_VSI_ACTION, p->VSI_actionPoint);
+    v[SPLINE16_VSI_GS_REFS] = p->VSI_gstateRefCount;
+    PutWord(v + SPLINE16_VSI_SCRATCH, p->VSI_scratch);
+    v[SPLINE16_VSI_HANDLE_SIZE] = p->VSI_handleSize.BBF_frac;
+    v[SPLINE16_VSI_HANDLE_SIZE + 1] = (byte) p->VSI_handleSize.BBF_int;
+    v[SPLINE16_VSI_HANDLE_HT] = p->VSI_handleHeight.BBF_frac;
+    v[SPLINE16_VSI_HANDLE_HT + 1] = (byte) p->VSI_handleHeight.BBF_int;
+    v[SPLINE16_VSI_MARKER] = p->VSI_markerShape;
+    v[SPLINE16_VSI_MARKER_FL] = p->VSI_markerFlags;
+    v[SPLINE16_VSI_SUSPEND] = p->VSI_suspendCount;
+    v[SPLINE16_VSI_UNSUSPEND] = p->VSI_unSuspendFlags;
+}
+
+/*
+ * CopyChunkToVMBlock: store *end at the header field at, then append
+ * size bytes of src (none for a null src) to the block mh (locked),
+ * *end advanced.
+ */
+static void CopyChunkToVMBlock(MemHandle mh, word at, word *end,
+			       const void *src, word size)
+{
+    PutWord((byte *) MemDeref(mh) + at, *end);
+    if (!src)
+	return;
+    MemReAlloc(mh, (word) (*end + size), HAF_NO_ERR);
+    memcpy((byte *) MemDeref(mh) + *end, src, size);
+    *end = (word) (*end + size);
+}
+
+static void CopyChunkToVMBlockOptr(MemHandle mh, word at, word *end,
+				   MemHandle block, ChunkHandle ch)
+{
+    optr o = ConstructOptr(block, ch);
+
+    if (!ch) {
+	CopyChunkToVMBlock(mh, at, end, NULL, 0);
+	return;
+    }
+    CopyChunkToVMBlock(mh, at, end, LMemDeref(o), LMemGetChunkSize(o));
+}
+
+@extern method VisSplineClass, MSG_SPLINE_CREATE_TRANSFER_FORMAT
+{
+    VMBlockHandle vmb;
+    MemHandle mh;
+    SplineVMChainHeader *h;
+    SplineCtx sc;
+    VisSplineInstance *p;
+    byte image[SPLINE16_OBJ_SIZE];
+    word end = sizeof(SplineVMChainHeader);
+
+    ObjMarkDirty(oself);
+    vmb = VMAlloc(fileHandle, sizeof(SplineVMChainHeader), 0);
+    h = VMLock(fileHandle, vmb, &mh);
+    PutWord((byte *) h + offsetof(SplineVMChainHeader, SVMCH_protocol),
+	    SPLINE_VM_CHAIN_PROTOCOL);
+
+    SplineMakeDOS16Image(image, oself);
+    CopyChunkToVMBlock(mh, offsetof(SplineVMChainHeader, SVMCH_spline),
+		       &end, image, SPLINE16_OBJ_SIZE);
+
+    SplineMethodCommon(oself, &sc);
+    p = SplineInst(&sc);
+    CopyChunkToVMBlockOptr(mh, offsetof(SplineVMChainHeader, SVMCH_points),
+			   &end, sc.SC_block, p->VSI_points);
+    p = SplineInst(&sc);
+    CopyChunkToVMBlockOptr(mh,
+			   offsetof(SplineVMChainHeader, SVMCH_lineAttr),
+			   &end, sc.SC_block, p->VSI_lineAttr);
+    p = SplineInst(&sc);
+    CopyChunkToVMBlockOptr(mh,
+			   offsetof(SplineVMChainHeader, SVMCH_areaAttr),
+			   &end, sc.SC_block, p->VSI_areaAttr);
+    PutWord((byte *) MemDeref(mh) +
+	    offsetof(SplineVMChainHeader, SVMCH_endOfData), end);
+    SplineEndmCommon(&sc);
+
+    VMDirty(mh);
+    VMUnlock(mh);
+    return vmb;
+}
+
+/*
+ * PasteFromVMBlock: the chunk ch of the points block (none: nothing)
+ * resized to the data of the header field at (up to the next field's
+ * offset) and filled with it.
+ */
+static void PasteFromVMBlock(SplineCtx *sc, ChunkHandle ch,
+			     const byte *xfer, word at)
+{
+    word cur, size;
+    optr o = SplineChunk(sc, ch);
+
+    if (!ch)
+	return;
+    cur = GetWord(xfer + at);
+    size = (word) (GetWord(xfer + at + 2) - cur);
+    LMemReAlloc(o, size);
+    memcpy(LMemDeref(o), xfer + cur, size);
+}
+
+/*
+ * MSG_SPLINE_REPLACE_WITH_TRANSFER_FORMAT: of the object only the
+ * marker shape, SS_CLOSED and SS_FILLED (ORed in, as the asm) and the
+ * bounds; the points and attribute chunks replaced.
+ */
+@extern method VisSplineClass, MSG_SPLINE_REPLACE_WITH_TRANSFER_FORMAT
+{
+    MemHandle mh;
+    const byte *xfer;
+    const byte *v;
+    sword proto;
+    SplineCtx sc;
+
+    xfer = VMLock(fileHandle, blockHandle, &mh);
+    proto = (sword) GetWord(xfer +
+			    offsetof(SplineVMChainHeader, SVMCH_protocol));
+    if (proto > SPLINE_VM_CHAIN_PROTOCOL) {
+	VMUnlock(mh);
+	return SPRT_TOO_NEW;
+    }
+    if (proto < SPLINE_VM_CHAIN_PROTOCOL) {
+	VMUnlock(mh);
+	return SPRT_TOO_OLD;
+    }
+    v = xfer + GetWord(xfer + offsetof(SplineVMChainHeader, SVMCH_spline));
+    v += GetWord(v + SPLINE16_VIS_OFFSET_AT);
+    pself->VSI_markerShape = v[SPLINE16_VSI_MARKER];
+    pself->VSI_state |= v[SPLINE16_VSI_STATE] & (SS_CLOSED | SS_FILLED);
+    pself->VI_bounds.R_left = (sword) GetWord(v + SPLINE16_VI_BOUNDS);
+    pself->VI_bounds.R_top = (sword) GetWord(v + SPLINE16_VI_BOUNDS + 2);
+    pself->VI_bounds.R_right = (sword) GetWord(v + SPLINE16_VI_BOUNDS + 4);
+    pself->VI_bounds.R_bottom = (sword) GetWord(v + SPLINE16_VI_BOUNDS + 6);
+
+    SplineMethodCommon(oself, &sc);
+    PasteFromVMBlock(&sc, SplineInst(&sc)->VSI_points, xfer,
+		     offsetof(SplineVMChainHeader, SVMCH_points));
+    PasteFromVMBlock(&sc, SplineInst(&sc)->VSI_lineAttr, xfer,
+		     offsetof(SplineVMChainHeader, SVMCH_lineAttr));
+    PasteFromVMBlock(&sc, SplineInst(&sc)->VSI_areaAttr, xfer,
+		     offsetof(SplineVMChainHeader, SVMCH_areaAttr));
+    SplineInvalidate(&sc);
+    SplineEndmCommon(&sc);
+
+    VMUnlock(mh);
+    return SPRT_OK;
+}
+
+static const byte pointInfoTable[] = {
+    SPT_ANCHOR_POINT,
+    SPT_NEXT_CONTROL,
+    SPT_PREV_CONTROL
+};
+
+/*
+ * MSG_SPLINE_SET_POINTS: the points replaced by the array (Point or
+ * PointWWFixed; anchors only, or A C C A ..., or C A C C A ...),
+ * suspended meanwhile.  Nothing added if there would be too many.
+ */
+@extern method VisSplineClass, MSG_SPLINE_SET_POINTS
+{
+    SplineCtx sc;
+    const byte *cur;
+    word count = params.SSPP_numPoints;
+    word pointSize, n, lastDX = 0;
+    byte pointType, pointTypeInc;
+    SplinePointStruct *pt;
+
+#if ERROR_CHECK
+    {
+	byte f = params.SSPP_flags;
+
+	EC_ERROR_IF(f & ~(SSPF_HAS_CONTROLS | SSPF_FIRST_POINT_IS_CONTROL |
+			  SSPF_TYPE), ILLEGAL_FLAGS);
+	f &= SSPF_TYPE;
+	EC_ERROR_IF(f != SSPT_POINT && f != SSPT_WWFIXED, ILLEGAL_VALUE);
+    }
+#endif
+
+    @call oself::MSG_META_SUSPEND();
+    @call oself::MSG_SPLINE_DELETE_RANGE(0, SPLINE_MAX_POINT);
+
+    SplineMethodCommon(oself, &sc);
+    if (!SplineCheckToAddPoints(&sc, count)) {
+	cur = params.SSPP_points;
+	pointTypeInc = 0;
+	pointType = SPTE_ANCHOR_POINT;
+	if (params.SSPP_flags & SSPF_HAS_CONTROLS) {
+	    pointTypeInc = 1;
+	    if (params.SSPP_flags & SSPF_FIRST_POINT_IS_CONTROL)
+		pointType = SPTE_PREV_CONTROL;
+	}
+	pointSize = params.SSPP_flags & SSPF_TYPE;
+
+	for (; count; count--) {
+	    if (SplineAddPoint(&sc, 0, 0, pointInfoTable[pointType], &n)) {
+		EC_ERROR(ILLEGAL_SPLINE_POINT_NUMBER);
+	    } else {
+		pt = SplinePointPtr(&sc, n);
+		if (pointSize == SSPT_WWFIXED) {
+		    const PointWWFixed *pw = (const PointWWFixed *) cur;
+
+		    lastDX = (word) pw->PF_x.WWF_int;
+		    SWBFFromWWF(&pt->SPS_point.PWBF_x,
+				  ((dword) (word) pw->PF_x.WWF_int << 16) |
+				  pw->PF_x.WWF_frac);
+		    SWBFFromWWF(&pt->SPS_point.PWBF_y,
+				  ((dword) (word) pw->PF_y.WWF_int << 16) |
+				  pw->PF_y.WWF_frac);
+		} else {
+		    const Point *pi = (const Point *) cur;
+
+		    lastDX = (word) pi->P_y;
+		    SWBFSetInt(&pt->SPS_point.PWBF_x, pi->P_x);
+		    SWBFSetInt(&pt->SPS_point.PWBF_y, pi->P_y);
+		}
+	    }
+	    pointType = (byte) (pointType + pointTypeInc);
+	    if (pointType >= 3)
+		pointType = 0;
+	    cur += pointSize;
+	}
+	/* (cx 0, dx the last point's second word, as the asm) */
+	(void) @call SplineSelf(&sc)::MSG_VIS_RECALC_SIZE(0, lastDX);
+    }
+    @call SplineSelf(&sc)::MSG_META_UNSUSPEND();
+    SplineEndmCommon(&sc);
+}
+
+/* the point (r.x cos a, r.y sin a) of the angle a, WWFixed */
+static void SplinePolarPoint(PointWWFixed *d, WWFixedAsDWord angle,
+			     sword rx, sword ry)
+{
+    WWFixedAsDWord v;
+
+    v = GrMulWWFixed(GrQuickCosine(angle), (dword) (word) rx << 16);
+    d->PF_x.WWF_frac = (word) v;
+    d->PF_x.WWF_int = (sword) (v >> 16);
+    v = GrMulWWFixed(GrQuickSine(angle), (dword) (word) ry << 16);
+    d->PF_y.WWF_frac = (word) v;
+    d->PF_y.WWF_int = (sword) (v >> 16);
+}
+
+/*
+ * MSG_SPLINE_MAKE_POLYGON: a regular polygon of numPoints (3 to
+ * SPLINE_MAX_POINT) corners in the ellipse of the half width and
+ * height, the bottom flat, closed.
+ */
+@extern method VisSplineClass, MSG_SPLINE_MAKE_POLYGON
+{
+    SplineSetPointParams sp;
+    MemHandle mh;
+    PointWWFixed *pts;
+    WWFixedAsDWord inc, angle;
+    word i;
+
+    if (numPoints < 3 || numPoints > SPLINE_MAX_POINT)
+	return;
+    mh = MemAlloc((word) (numPoints << 3), HF_DYNAMIC, 0);
+    if (!mh)
+	return;
+    pts = MemLock(mh);
+    sp.SSPP_numPoints = numPoints;
+    sp.SSPP_points = pts;
+    sp.SSPP_flags = SSPT_WWFIXED;
+
+    inc = GrUDivWWFixed((dword) 360 << 16, (dword) numPoints << 16);
+    /* 90 + half the step: the bottom flat */
+    angle = (inc >> 1) + ((dword) 90 << 16);
+    for (i = 0; i < numPoints; i++) {
+	SplinePolarPoint(&pts[i], angle, (sword) halfWidth,
+			 (sword) halfHeight);
+	angle += inc;
+    }
+
+    @call oself::MSG_SPLINE_SET_POINTS(sp);
+    MemFree(mh);
+    @call oself::MSG_SPLINE_CLOSE_CURVE();
+}
+
+/*
+ * MSG_SPLINE_MAKE_STAR: starPoints (2 to SPLINE_MAX_POINT / 2) points
+ * on the outer and as many on the inner ellipse, alternating, from 270
+ * degrees (a point on top), closed.
+ */
+@extern method VisSplineClass, MSG_SPLINE_MAKE_STAR
+{
+    SplineSetPointParams sp;
+    MemHandle mh;
+    PointWWFixed *pts;
+    WWFixedAsDWord inc, angle;
+    word n = params.SMSP_starPoints, i;
+
+    if (n < 2 || n > SPLINE_MAX_POINT / 2)
+	return;
+    mh = MemAlloc((word) (n << 4), HF_DYNAMIC, 0);
+    if (!mh)
+	return;
+    pts = MemLock(mh);
+    sp.SSPP_points = pts;
+    sp.SSPP_flags = SSPT_WWFIXED;
+
+    inc = GrUDivWWFixed((dword) 180 << 16, (dword) n << 16);
+    sp.SSPP_numPoints = (word) (n << 1);
+    angle = (dword) 270 << 16;
+    for (i = 0; i < n; i++) {
+	SplinePolarPoint(&pts[2 * i], angle, params.SMSP_outerRadius.P_x,
+			 params.SMSP_outerRadius.P_y);
+	angle += inc;
+	SplinePolarPoint(&pts[2 * i + 1], angle,
+			 params.SMSP_innerRadius.P_x,
+			 params.SMSP_innerRadius.P_y);
+	angle += inc;
+    }
+
+    @call oself::MSG_SPLINE_SET_POINTS(sp);
+    MemFree(mh);
+    @call oself::MSG_SPLINE_CLOSE_CURVE();
+}
+
+/*
+ * MSG_SPLINE_GET_ENDPOINT_INFO: the first (last) anchor and the first
+ * point after (before) it that is not on it (anchor or control), in
+ * document coordinates.  TRUE (the asm's carry): no anchors, one
+ * anchor, or no such neighbour.
+ */
+@extern method VisSplineClass, MSG_SPLINE_GET_ENDPOINT_INFO
+{
+    SplineCtx sc;
+    word first, last, n;
+    sword dir, x, y;
+    SplinePointStruct *pt;
+    VisSplineInstance *p;
+
+    SplineMethodCommonReadOnly(oself, &sc);
+    if (SplineGotoFirstAnchor(&sc, &first))
+	goto error;
+    SplineGotoLastAnchor(&sc, &last);
+    if (last == first)
+	goto error;
+    if (type == GET_FIRST) {
+	n = first;
+	dir = 1;
+    } else {
+	n = last;
+	dir = -1;
+    }
+    pt = SplinePointPtr(&sc, n);
+    x = SWBFRound(&pt->SPS_point.PWBF_x);
+    y = SWBFRound(&pt->SPS_point.PWBF_y);
+    do {
+	n = (word) (n + dir);
+	if (n >= SplineNumPoints(&sc))
+	    goto error;
+    } while (SplinePointAtCXDXFar(&sc, n, x, y));
+
+    pt = SplinePointPtr(&sc, n);
+    p = SplineInst(&sc);
+    retVal->SEIP_endPoint.P_x = (sword) (x + p->VI_bounds.R_left);
+    retVal->SEIP_endPoint.P_y = (sword) (y + p->VI_bounds.R_top);
+    retVal->SEIP_adjacentPoint.P_x =
+	(sword) (SWBFRound(&pt->SPS_point.PWBF_x) + p->VI_bounds.R_left);
+    retVal->SEIP_adjacentPoint.P_y =
+	(sword) (SWBFRound(&pt->SPS_point.PWBF_y) + p->VI_bounds.R_top);
+    SplineEndmCommon(&sc);
+    return FALSE;
+
+error:
+    SplineEndmCommon(&sc);
+    return TRUE;
+}

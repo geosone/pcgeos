@@ -1,0 +1,325 @@
+/*
+ * splineGoto.goc -- after splineGoto.asm: moving from a point of the
+ * points array to a related one (its anchor, the next or previous anchor
+ * or control, the controls of the neighbouring anchors).
+ *
+ * The routines only read the points array; they never allocate.  On
+ * failure (TRUE) *pointNum is left as the asm left ax (see the interface
+ * notes in splineProto.goh).
+ */
+@include "splineInt.goh"
+
+/***********************************************************************
+ *		SplineGotoPointCommon
+ ***********************************************************************
+ * SYNOPSIS:	From *pointNum, step dir (MOVE_FORWARD / MOVE_BACK) at most
+ *		count times until a point whose info masked with the high
+ *		byte of find equals its low byte.
+ * RETURN:	FALSE: found, *pointNum is the point.
+ *		TRUE: not found, *pointNum unchanged.
+ ***********************************************************************/
+static Boolean
+SplineGotoPointCommon(SplineCtx *sc, word *pointNum, word find, word count,
+		      sword dir)
+{
+    word n = *pointNum;
+    byte mask = (byte) (find >> 8);
+    byte value = (byte) find;
+
+    for (;;) {
+	n = (word) (n + dir);
+	if ((sword) n < 0) {
+	    return TRUE;		/* gone negative */
+	}
+	if (n >= SplineNumPoints(sc)) {
+	    return TRUE;		/* past the end */
+	}
+	if ((SplinePointPtr(sc, n)->SPS_info & mask) == value) {
+	    *pointNum = n;
+	    return FALSE;
+	}
+	if (--count == 0) {
+	    return TRUE;
+	}
+    }
+}
+
+/***********************************************************************
+ *		SplineGotoAnchor
+ ***********************************************************************
+ * SYNOPSIS:	The anchor that owns the point pointNum (pointNum itself if
+ *		it is an anchor).  Cannot fail: every control has an
+ *		anchor.
+ ***********************************************************************/
+word
+SplineGotoAnchor(SplineCtx *sc, word pointNum)
+{
+    byte info;
+
+    ECSplinePoint(sc, pointNum);
+
+    info = SplinePointPtr(sc, pointNum)->SPS_info;
+    if (info & PIF_CONTROL) {
+	/* a prev control sits before its anchor, a next one after it */
+	(void) SplineGotoPointCommon(sc, &pointNum, FIND_ANCHOR, 1,
+				     (info & CPIF_PREV) ? MOVE_FORWARD
+							: MOVE_BACK);
+    }
+    ECSplineAnchorPoint(sc, pointNum);
+    return pointNum;
+}
+
+/***********************************************************************
+ *		SplineGotoOtherControlPoint
+ ***********************************************************************
+ * SYNOPSIS:	From the control *pointNum to the other control of its
+ *		anchor.  TRUE = none; *pointNum is then the anchor.
+ ***********************************************************************/
+Boolean
+SplineGotoOtherControlPoint(SplineCtx *sc, word *pointNum)
+{
+    byte info;
+
+    ECSplineControlPoint(sc, *pointNum);
+
+    info = SplinePointPtr(sc, *pointNum)->SPS_info;
+    *pointNum = SplineGotoAnchor(sc, *pointNum);
+    info ^= CPIF_PREV;
+    return SplineGotoNextOrPrev(sc, pointNum, info);
+}
+
+/***********************************************************************
+ *		SplineCheckIfOpenCurve
+ ***********************************************************************
+ * SYNOPSIS:	TRUE if the curve is open: always in the create modes,
+ *		otherwise if SS_CLOSED is clear.
+ ***********************************************************************/
+static Boolean
+SplineCheckIfOpenCurve(SplineCtx *sc)
+{
+    SplineMode mode = SplineGetMode(sc);
+
+    if (mode == SM_BEGINNER_POLYLINE_CREATE ||
+	mode == SM_BEGINNER_SPLINE_CREATE ||
+	mode == SM_ADVANCED_CREATE) {
+	return TRUE;
+    }
+    return (SplineInst(sc)->VSI_state & SS_CLOSED) ? FALSE : TRUE;
+}
+
+/***********************************************************************
+ *		SplineGotoPrevAnchor
+ ***********************************************************************
+ * SYNOPSIS:	From the anchor *pointNum back to the previous anchor;
+ *		on a closed curve the first anchor's previous one is the
+ *		last anchor.
+ ***********************************************************************/
+Boolean
+SplineGotoPrevAnchor(SplineCtx *sc, word *pointNum)
+{
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, *pointNum);
+
+    if (!SplineGotoPointCommon(sc, pointNum, FIND_ANCHOR, 3, MOVE_BACK)) {
+	return FALSE;
+    }
+    if (SplineCheckIfOpenCurve(sc)) {
+	return TRUE;
+    }
+    /* a closed curve: go to the last anchor */
+    return SplineGotoLastAnchor(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineGotoNextAnchor
+ ***********************************************************************
+ * SYNOPSIS:	From the anchor *pointNum to the next anchor; on a closed
+ *		curve the last anchor's next one is the first anchor.
+ ***********************************************************************/
+Boolean
+SplineGotoNextAnchor(SplineCtx *sc, word *pointNum)
+{
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, *pointNum);
+
+    if (!SplineGotoPointCommon(sc, pointNum, FIND_ANCHOR, 3,
+			       MOVE_FORWARD)) {
+	return FALSE;
+    }
+    if (SplineCheckIfOpenCurve(sc)) {
+	return TRUE;
+    }
+    /* a closed curve: the next anchor is the first one */
+    return SplineGotoFirstAnchor(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineGotoFirstAnchor
+ ***********************************************************************
+ * SYNOPSIS:	The first anchor of the array.  TRUE = no points
+ *		(*anchorNum unchanged).
+ ***********************************************************************/
+Boolean
+SplineGotoFirstAnchor(SplineCtx *sc, word *anchorNum)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    if (SplineNumPoints(sc) == 0) {
+	return TRUE;
+    }
+    *anchorNum = SplineGotoAnchor(sc, 0);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineGotoLastAnchor
+ ***********************************************************************
+ * SYNOPSIS:	The last anchor of the array.  TRUE = no points
+ *		(*anchorNum unchanged).
+ ***********************************************************************/
+Boolean
+SplineGotoLastAnchor(SplineCtx *sc, word *anchorNum)
+{
+    word count = SplineNumPoints(sc);
+
+    if (count == 0) {
+	return TRUE;
+    }
+    *anchorNum = SplineGotoAnchor(sc, (word) (count - 1));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineGotoFromPrevAnchor, SplineGotoFromNextAnchor
+ ***********************************************************************
+ * SYNOPSIS:	Go to the prev / next anchor of *pointNum, then call func
+ *		from there.  If there is no such anchor, *pointNum is
+ *		unchanged; if func fails, *pointNum is that anchor.
+ ***********************************************************************/
+static Boolean
+SplineGotoFromPrevAnchor(SplineCtx *sc, word *pointNum,
+			 SplineGotoFunc *func)
+{
+    word n = *pointNum;
+
+    if (SplineGotoPrevAnchor(sc, &n)) {
+	return TRUE;
+    }
+    *pointNum = n;
+    return func(sc, pointNum);
+}
+
+static Boolean
+SplineGotoFromNextAnchor(SplineCtx *sc, word *pointNum,
+			 SplineGotoFunc *func)
+{
+    word n = *pointNum;
+
+    if (SplineGotoNextAnchor(sc, &n)) {
+	return TRUE;
+    }
+    *pointNum = n;
+    return func(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineGotoNextFarControl, SplineGotoPrevFarControl
+ ***********************************************************************
+ * SYNOPSIS:	The PREV control of the NEXT anchor / the NEXT control of
+ *		the PREV anchor.
+ ***********************************************************************/
+Boolean
+SplineGotoNextFarControl(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromNextAnchor(sc, pointNum, SplineGotoPrevControl);
+}
+
+Boolean
+SplineGotoPrevFarControl(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromPrevAnchor(sc, pointNum, SplineGotoNextControl);
+}
+
+/***********************************************************************
+ *		SplineGotoNextOrPrev
+ ***********************************************************************
+ * SYNOPSIS:	From the anchor *pointNum to its next control
+ *		(SPT_NEXT_CONTROL) or prev control (CPIF_PREV set in
+ *		controlType).
+ ***********************************************************************/
+Boolean
+SplineGotoNextOrPrev(SplineCtx *sc, word *pointNum, byte controlType)
+{
+    ECSplineAnchorPoint(sc, *pointNum);
+
+    if (controlType & CPIF_PREV) {
+	return SplineGotoPrevControl(sc, pointNum);
+    }
+    return SplineGotoNextControl(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineGotoNextControl, SplineGotoPrevControl
+ ***********************************************************************
+ * SYNOPSIS:	From the anchor *pointNum to its next / prev control.
+ ***********************************************************************/
+Boolean
+SplineGotoNextControl(SplineCtx *sc, word *pointNum)
+{
+    ECSplineAnchorPoint(sc, *pointNum);
+    return SplineGotoPointCommon(sc, pointNum, FIND_NEXT_CONTROL, 1,
+				 MOVE_FORWARD);
+}
+
+Boolean
+SplineGotoPrevControl(SplineCtx *sc, word *pointNum)
+{
+    ECSplineAnchorPoint(sc, *pointNum);
+    return SplineGotoPointCommon(sc, pointNum, FIND_PREV_CONTROL, 1,
+				 MOVE_BACK);
+}
+
+/***********************************************************************
+ *		SplineGoto2nd...
+ ***********************************************************************
+ * SYNOPSIS:	The same points seen from the next / prev anchor: the
+ *		anchor two ahead / back, the next / prev / far controls
+ *		of the next / prev anchor.
+ ***********************************************************************/
+Boolean
+SplineGoto2ndNextAnchor(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromNextAnchor(sc, pointNum, SplineGotoNextAnchor);
+}
+
+Boolean
+SplineGoto2ndPrevAnchor(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromPrevAnchor(sc, pointNum, SplineGotoPrevAnchor);
+}
+
+Boolean
+SplineGoto2ndPrevFarControl(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromPrevAnchor(sc, pointNum,
+				    SplineGotoPrevFarControl);
+}
+
+Boolean
+SplineGoto2ndPrevControl(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromPrevAnchor(sc, pointNum, SplineGotoPrevControl);
+}
+
+Boolean
+SplineGoto2ndNextControl(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromNextAnchor(sc, pointNum, SplineGotoNextControl);
+}
+
+Boolean
+SplineGoto2ndNextFarControl(SplineCtx *sc, word *pointNum)
+{
+    return SplineGotoFromNextAnchor(sc, pointNum,
+				    SplineGotoNextFarControl);
+}

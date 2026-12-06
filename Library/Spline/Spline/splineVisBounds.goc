@@ -1,0 +1,420 @@
+/*
+ * splineVisBounds.goc -- after splineVisBounds.asm: the spline's vis
+ * bounds: recalculating them from the points (the temporary bounding
+ * box in the scratch chunk), moving them without moving the points on
+ * the screen, and the dotted vis boundary.
+ */
+@include "splineInt.goh"
+
+static void SplineDrawVisBoundary(optr oself);
+static void SplineRequestVisBoundsChangeToTemp(SplineCtx *sc);
+
+/***********************************************************************
+ *		MSG_VIS_RECALC_SIZE
+ ***********************************************************************
+ * Recalc the vis bounds from the points after the superclass; while
+ * suspended, only remember SUSF_GEOMETRY.
+ */
+@extern method VisSplineClass, MSG_VIS_RECALC_SIZE
+{
+    SizeAsDWord size = @callsuper();
+
+    pself = SplineInstOf(oself);
+    if (pself->VSI_suspendCount) {
+	pself->VSI_unSuspendFlags |= SUSF_GEOMETRY;
+    } else {
+	SplineCtx sc;
+
+	SplineMethodCommon(oself, &sc);
+	SplineRecalcVisBounds(&sc);
+	SplineEndmCommon(&sc);
+    }
+    return size;
+}
+
+/***********************************************************************
+ *		SplineDrawVisBoundaryLow
+ ***********************************************************************
+ * Draw (invert) the dotted vis boundary if SS_VIS_BOUNDARY_DRAWN.
+ */
+void
+SplineDrawVisBoundaryLow(SplineCtx *sc)
+{
+    GStateHandle gstate;
+    SizeAsDWord size;
+
+    if (!(SplineInst(sc)->VSI_state & SS_VIS_BOUNDARY_DRAWN))
+	return;
+
+    gstate = SplineInst(sc)->VSI_gstate;
+    GrSetLineWidth(gstate, 0);
+    GrSetMixMode(gstate, MM_INVERT);
+    GrSetLineStyle(gstate, LS_DOTTED, 0, NULL, 0);
+
+    size = VisGetSize(SplineSelf(sc));
+    GrDrawRect(gstate, 0, 0, (sword) (word) size,
+	       (sword) (word) (size >> 16));
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_SET_VIS_BOUNDS
+ ***********************************************************************
+ * Set new vis bounds without moving the points on the screen: the
+ * points (and their undo copies, and SD_mouse) get the change of the
+ * left/top, and the gstate is translated back by it.
+ */
+@extern method VisSplineClass, MSG_SPLINE_SET_VIS_BOUNDS
+{
+    VisInstance *v;
+    sword dx, dy, old;
+
+    /* erase the old boundary (if drawn) */
+    SplineDrawVisBoundary(oself);
+
+    v = ObjDerefVis(oself);
+    v->VI_bounds.R_right = rect.R_right;
+    v->VI_bounds.R_bottom = rect.R_bottom;
+
+    /* store the new left and top, get the change (old - new) */
+    old = v->VI_bounds.R_left;
+    v->VI_bounds.R_left = rect.R_left;
+    dx = (sword) (old - rect.R_left);
+    old = v->VI_bounds.R_top;
+    v->VI_bounds.R_top = rect.R_top;
+    dy = (sword) (old - rect.R_top);
+
+    /* any change: re-translate the cached gstate */
+    pself = SplineInstOf(oself);
+    if ((dx | dy) != 0 && pself->VSI_gstateRefCount != 0)
+	GrApplyTranslation(pself->VSI_gstate,
+			   (WWFixedAsDWord) ((dword) (word) -dx << 16),
+			   (WWFixedAsDWord) ((dword) (word) -dy << 16));
+
+    SplineDrawVisBoundary(oself);
+
+    if ((dx | dy) != 0) {
+	SplineCtx sc;
+	ScratchData *sd;
+
+	SplineMethodCommon(oself, &sc);
+
+	/* add the change to the mouse, store it as the deltas */
+	sd = SplineScratch(&sc);
+	sd->SD_mouse.P_x = (sword) (sd->SD_mouse.P_x + dx);
+	sd->SD_mouse.P_y = (sword) (sd->SD_mouse.P_y + dy);
+	sd->SD_deltas.P_x = dx;
+	sd->SD_deltas.P_y = dy;
+
+	/* and to all points */
+	SplineOperateOnAllPoints(&sc, SOT_ADD_DELTAS, 0,
+				 SWP_ANCHOR_AND_CONTROLS, (word) dx,
+				 (word) dy);
+	SplineOperateOnUndoPoints(&sc, SOUT_ADD_DELTAS);
+
+	SplineEndmCommon(&sc);
+    }
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_DRAW_VIS_BOUNDARY
+ ***********************************************************************
+ * Start drawing the vis boundary.
+ */
+@extern method VisSplineClass, MSG_SPLINE_DRAW_VIS_BOUNDARY
+{
+    if (pself->VSI_state & SS_VIS_BOUNDARY_DRAWN)
+	return;
+    pself->VSI_state |= SS_VIS_BOUNDARY_DRAWN;
+    SplineDrawVisBoundary(oself);
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_ERASE_VIS_BOUNDARY
+ ***********************************************************************
+ * Erase the vis boundary; the bit is cleared after drawing, since the
+ * drawing routine checks it.
+ */
+@extern method VisSplineClass, MSG_SPLINE_ERASE_VIS_BOUNDARY
+{
+    if (!(pself->VSI_state & SS_VIS_BOUNDARY_DRAWN))
+	return;
+    SplineDrawVisBoundary(oself);
+    pself = SplineInstOf(oself);
+    pself->VSI_state &= ~SS_VIS_BOUNDARY_DRAWN;
+}
+
+/***********************************************************************
+ *		SplineDrawVisBoundary
+ ***********************************************************************
+ * SplineDrawVisBoundaryLow with a gstate and the points block of its
+ * own.
+ */
+static void
+SplineDrawVisBoundary(optr oself)
+{
+    SplineCtx sc;
+
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+    SplineDrawVisBoundaryLow(&sc);
+    SplineEndmCommon(&sc);
+    SplineDestroyGState(&sc);
+}
+
+/***********************************************************************
+ *		SplineCompareVisBoundsWithTemp
+ ***********************************************************************
+ * TRUE if SD_boundingBox equals the vis bounds (left and top 0, right
+ * and bottom the size).
+ */
+static Boolean
+SplineCompareVisBoundsWithTemp(SplineCtx *sc)
+{
+    ScratchData *sd;
+    SizeAsDWord size;
+
+    ECSplineInstanceAndScratch(sc);
+
+    sd = SplineScratch(sc);
+    if (sd->SD_boundingBox.R_left != 0 || sd->SD_boundingBox.R_top != 0)
+	return FALSE;
+    size = VisGetSize(SplineSelf(sc));
+    sd = SplineScratch(sc);
+    return (word) sd->SD_boundingBox.R_right == (word) size &&
+	   (word) sd->SD_boundingBox.R_bottom == (word) (size >> 16);
+}
+
+/***********************************************************************
+ *		SplineRecalcVisBounds
+ ***********************************************************************
+ * Compute the bounds of all points (grown by the bounding box
+ * increment) and ask for them if they differ from the vis bounds.
+ */
+void
+SplineRecalcVisBounds(SplineCtx *sc)
+{
+    ScratchData *sd;
+
+    ECSplineInstanceAndPoints(sc);
+
+    if (SplineNumPoints(sc) == 0) {
+	sd = SplineScratch(sc);
+	sd->SD_boundingBox.R_left = 0;
+	sd->SD_boundingBox.R_right = 0;
+	sd->SD_boundingBox.R_top = 0;
+	sd->SD_boundingBox.R_bottom = 0;
+    } else {
+	sword increment = SplineGetBoundingBoxIncrement(sc);
+
+	sd = SplineScratch(sc);
+	sd->SD_flags &= ~SDF_BOUNDING_BOX_INITIALIZED;
+	SplineOperateOnAllPoints(sc, SOT_ADD_TO_BOUNDING_BOX, 0,
+				 SWPF_PREV_CONTROL | SWPF_ANCHOR_POINT |
+				 SWPF_NEXT_CONTROL, (word) increment, 0);
+    }
+    if (!SplineCompareVisBoundsWithTemp(sc))
+	SplineRequestVisBoundsChangeToTemp(sc);
+}
+
+/***********************************************************************
+ *		SplineGetBoundingBoxIncrement
+ ***********************************************************************
+ * What to add around each point: the larger of half the line width
+ * (integer part) and the handle size, at least MARKER_STD_SIZE with
+ * markers.
+ */
+sword
+SplineGetBoundingBoxIncrement(SplineCtx *sc)
+{
+    WWFixedAsDWord width;
+    sword inc, handle;
+
+    ECSplineInstanceAndLMemBlock(sc);
+
+    width = @call SplineSelf(sc)::MSG_SPLINE_GET_LINE_WIDTH();
+    inc = (sword) ((word) (width >> 16) >> 1);	/* int only, / 2 */
+    handle = SplineInst(sc)->VSI_handleSize.BBF_int;
+    if (inc < handle)
+	inc = handle;
+    if (SplineInst(sc)->VSI_markerShape != MS_NONE &&
+	inc < MARKER_STD_SIZE)
+	inc = MARKER_STD_SIZE;
+    return inc;
+}
+
+/***********************************************************************
+ *		SplineRequestVisBoundsChangeToTemp
+ ***********************************************************************
+ * Ask for SD_boundingBox (relative to the vis bounds' left/top) as the
+ * new vis bounds (MSG_SPLINE_NOTIFY_CHANGE_BOUNDS).
+ */
+static void
+SplineRequestVisBoundsChangeToTemp(SplineCtx *sc)
+{
+    ScratchData *sd;
+    Rectangle vis, r;
+
+    ECSplineInstanceAndScratch(sc);
+
+    VisGetBounds(SplineSelf(sc), &vis);
+    sd = SplineScratch(sc);
+    r.R_left = (sword) (sd->SD_boundingBox.R_left + vis.R_left);
+    r.R_top = (sword) (sd->SD_boundingBox.R_top + vis.R_top);
+    r.R_right = (sword) (sd->SD_boundingBox.R_right + vis.R_left);
+    r.R_bottom = (sword) (sd->SD_boundingBox.R_bottom + vis.R_top);
+    @call SplineSelf(sc)::MSG_SPLINE_NOTIFY_CHANGE_BOUNDS(r);
+}
+
+/***********************************************************************
+ *		SplineMakeTempCopyOfVisBounds
+ ***********************************************************************
+ * SD_boundingBox = (0, 0, width, height), initialized, not changed.
+ */
+void
+SplineMakeTempCopyOfVisBounds(SplineCtx *sc)
+{
+    SizeAsDWord size = VisGetSize(SplineSelf(sc));
+    ScratchData *sd = SplineScratch(sc);
+
+    sd->SD_flags &= ~SDF_BOUNDING_BOX_CHANGED;
+    sd->SD_flags |= SDF_BOUNDING_BOX_INITIALIZED;
+    sd->SD_boundingBox.R_left = 0;
+    sd->SD_boundingBox.R_top = 0;
+    sd->SD_boundingBox.R_right = (sword) (word) size;
+    sd->SD_boundingBox.R_bottom = (sword) (word) (size >> 16);
+}
+
+/***********************************************************************
+ *		SplineAddPointToBoundingBox
+ ***********************************************************************
+ * Grow SD_boundingBox to include the point +- (word) paramCX (the
+ * bounding box increment), or start it there.  The point's undo data
+ * may be asked for (SDF_USE_UNDO_INSTEAD_OF_TEMP); a point without
+ * data is skipped.
+ */
+void
+SplineAddPointToBoundingBox(SplineCtx *sc, word pointNum,
+			    SplineDrawFlags drawFlags,
+			    SplineOperateParam paramCX,
+			    SplineOperateParam paramDX)
+{
+    sword inc = (sword) paramCX;
+    SplinePointStruct *p;
+    ScratchData *sd;
+    Rectangle *box;
+    sword x, y, v;
+
+    (void) paramDX;
+
+    EC_ERROR_IF(drawFlags & ~SDF_USE_UNDO_INSTEAD_OF_TEMP, ILLEGAL_FLAGS);
+
+    if (SplineGetPointData(sc, pointNum, drawFlags, &p))
+	return;
+    x = SWBFRound(&p->SPS_point.PWBF_x);
+    y = SWBFRound(&p->SPS_point.PWBF_y);
+
+    sd = SplineScratch(sc);
+    box = &sd->SD_boundingBox;
+
+    if (!(sd->SD_flags & SDF_BOUNDING_BOX_INITIALIZED)) {
+	box->R_left = (sword) (x - inc);
+	box->R_top = (sword) (y - inc);
+	box->R_right = (sword) (x + inc);
+	box->R_bottom = (sword) (y + inc);
+	sd->SD_flags |= SDF_BOUNDING_BOX_INITIALIZED;
+	return;
+    }
+
+    /* x: equal to the left edge ends the x check */
+    v = (sword) (x - inc);
+    if (v < box->R_left) {
+	box->R_left = v;
+	sd->SD_flags |= SDF_BOUNDING_BOX_CHANGED;
+    } else if (v > box->R_left) {
+	v = (sword) (x + inc);
+	if (v > box->R_right) {
+	    box->R_right = v;
+	    sd->SD_flags |= SDF_BOUNDING_BOX_CHANGED;
+	}
+    }
+
+    /* y: the same */
+    v = (sword) (y - inc);
+    if (v < box->R_top) {
+	box->R_top = v;
+	sd->SD_flags |= SDF_BOUNDING_BOX_CHANGED;
+    } else if (v > box->R_top) {
+	v = (sword) (y + inc);
+	if (v > box->R_bottom) {
+	    box->R_bottom = v;
+	    sd->SD_flags |= SDF_BOUNDING_BOX_CHANGED;
+	}
+    }
+}
+
+/***********************************************************************
+ *		SplineDetermineIfTempVisBoundsChanged
+ ***********************************************************************
+ * If the bounding box changed, ask for it as the vis bounds (and set
+ * the gstate up for invert mode again).
+ */
+void
+SplineDetermineIfTempVisBoundsChanged(SplineCtx *sc)
+{
+    ECSplineInstanceAndLMemBlock(sc);
+
+    if (!(SplineScratch(sc)->SD_flags & SDF_BOUNDING_BOX_CHANGED))
+	return;
+    SplineRequestVisBoundsChangeToTemp(sc);
+    SplineSetInvertMode(sc);
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_SET_MINIMAL_VIS_BOUNDS
+ ***********************************************************************
+ * Set tight vis bounds: draw to a path in a gstate of our own and take
+ * the path's bounds.
+ */
+/* MAX_COORD, MIN_COORD as the signed words the asm compared with
+ * (MIN_COORD is an unsigned 32-bit constant in graphics.h) */
+#define SV_MAX	((sword) MAX_COORD)
+#define SV_MIN	((sword) (word) MIN_COORD)
+
+@extern method VisSplineClass, MSG_SPLINE_SET_MINIMAL_VIS_BOUNDS
+{
+    SplineCtx sc;
+    GStateHandle gstate;
+    Rectangle r;
+    VisInstance *v;
+    Boolean noPath;
+
+    SplineSetupPassedGState(oself, &sc, GrCreateState(0));
+    SplineSetNormalAttributes(&sc);
+    SplineDrawToPathFar(&sc);
+    gstate = SplineInst(&sc)->VSI_gstate;
+    noPath = GrGetPathBounds(gstate, GPT_CURRENT, &r);
+    SplineRestorePassedGState(&sc);
+    GrDestroyState(gstate);
+
+    if (!noPath) {
+	/* deal with bugs in the graphics code */
+	if (r.R_left > SV_MAX || r.R_left < SV_MIN ||
+	    r.R_top > SV_MAX || r.R_top < SV_MIN ||
+	    r.R_right > SV_MAX || r.R_right < SV_MIN ||
+	    r.R_bottom > SV_MAX || r.R_bottom < SV_MIN) {
+	    r.R_left = 0;
+	    r.R_top = 0;
+	    r.R_right = 0;
+	    r.R_bottom = 0;
+	}
+
+	/* add in our vis bounds' upper left corner */
+	v = ObjDerefVis(oself);
+	r.R_left = (sword) (r.R_left + v->VI_bounds.R_left);
+	r.R_right = (sword) (r.R_right + v->VI_bounds.R_left);
+	r.R_top = (sword) (r.R_top + v->VI_bounds.R_top);
+	r.R_bottom = (sword) (r.R_bottom + v->VI_bounds.R_top);
+	@call oself::MSG_SPLINE_NOTIFY_CHANGE_BOUNDS(r);
+    }
+    SplineEndmCommon(&sc);
+}

@@ -1,0 +1,1311 @@
+/*
+ * splineMath.goc -- after splineMath.asm: the math of the spline
+ * object.  Bezier points of a curve, its bounding rectangle, hit
+ * testing by midpoint subdivision, subdivision at a parameter (with the
+ * new points inserted), the parameter of the curve point nearest the
+ * mouse (Newton iteration on the distance polynomial), curve length,
+ * distance (square root), arc tangent and polar coordinates.
+ *
+ * The arithmetic is the asm's, bit for bit: 16-bit words wrap as
+ * words, the dword multiplies give the asm's results on overflow, and
+ * the WWFixed divisions are the asm GrUDiv32/GrSDiv32 including what
+ * they leave on overflow (the kernel C routines return 0 there).
+ *
+ * The tables InitValueList and SplineTangentTable are in
+ * splineData.goc, as in the asm (splineData.asm).
+ */
+@include "splineInt.goh"
+
+/***********************************************************************
+ *		Helpers: fixed point as the asm did it
+ ***********************************************************************/
+
+/* the high and low words of a dword */
+#define HIW(d)	((word) ((dword) (d) >> 16))
+#define LOW(d)	((word) (d))
+#define MKDW(h, l)	(((dword) (word) (h) << 16) | (word) (l))
+
+/* TRUE if the 16-bit add a + b overflowed as signed (jo) */
+static inline Boolean
+AddOverflows(word a, word b)
+{
+    word s = (word) (a + b);
+
+    return (Boolean) (((a ^ s) & (b ^ s) & 0x8000) != 0);
+}
+
+/*
+ * GrUDiv32: dividend / divisor, both 16.16 unsigned.  On overflow the
+ * asm returned the dividend (a 16-bit divisor too small, or a zero
+ * divisor), 0 (both integers, divisor zero) or the high word of the
+ * 48-bit quotient with a zero fraction (32-bit divisor).
+ */
+static WWFixedAsDWord
+SplineUDiv32(WWFixedAsDWord dividend, WWFixedAsDWord divisor)
+{
+    word dH = HIW(dividend), dL = LOW(dividend);
+    word sH = HIW(divisor), sL = LOW(divisor);
+    word q, r, frac;
+
+    if (dividend == 0)
+	return 0;
+    if (sL == 0) {
+	if (sH == 1)
+	    return dividend;
+	if (dL == 0) {				/* both integers */
+	    if (sH == 0)
+		return 0;
+	    q = (word) (dH / sH);
+	    r = (word) (dH % sH);
+	    if (r == 0)
+		return MKDW(q, 0);
+	    frac = (word) (((dword) r << 16) / sH);
+	    return MKDW(q, frac);
+	}
+    }
+    if (sH == 0) {
+	if (sL > dH) {				/* 16-bit divisor */
+	    q = (word) (dividend / sL);
+	    r = (word) (dividend % sL);
+	    frac = (word) (((dword) r << 16) / sL);
+	    return MKDW(q, frac);
+	}
+	return dividend;			/* overflow */
+    } else {
+	/* the shift-and-subtract loop: 48-bit dividend/quotient, a
+	 * 32-bit partial dividend (its top bit lost on a shift) */
+	uint64_t dq = (uint64_t) dividend << 16;
+	dword part = 0;
+	int n;
+
+	for (n = 0; n < 48; n++) {
+	    dword top = (dword) ((dq >> 47) & 1);
+
+	    dq = (dq << 1) & 0xffffffffffffULL;
+	    part = (part << 1) | top;
+	    if (part >= divisor) {
+		dq |= 1;
+		part -= divisor;
+	    }
+	}
+	if (dq >> 32)				/* overflow */
+	    return MKDW((word) (dq >> 32), 0);
+	return (dword) dq;
+    }
+}
+
+/* GrSDiv32: the signed quotient (sign by the high words) */
+static WWFixedAsDWord
+SplineSDiv32(WWFixedAsDWord dividend, WWFixedAsDWord divisor)
+{
+    Boolean neg = (Boolean) (((dividend ^ divisor) & 0x80000000UL) != 0);
+    WWFixedAsDWord q;
+
+    if (dividend & 0x80000000UL)
+	dividend = 0 - dividend;
+    if (divisor & 0x80000000UL)
+	divisor = 0 - divisor;
+    q = SplineUDiv32(dividend, divisor);
+    return neg ? 0 - q : q;
+}
+
+/*
+ * MulDWords: a * b, signed 32-bit integers.  On overflow (carry, which
+ * no caller looks at) the result is what the asm had in dx:cx then.
+ */
+static dword
+MulDWords(dword a, dword b)
+{
+    Boolean neg = FALSE;
+    word aL, aH, bL, bH, dx, cx, lth, htl;
+    dword ll, m;
+
+    if (a & 0x80000000UL) {
+	a = 0 - a;
+	neg = (Boolean) !neg;
+    }
+    if (b & 0x80000000UL) {
+	b = 0 - b;
+	neg = (Boolean) !neg;
+    }
+    aL = LOW(a);
+    aH = HIW(a);
+    bL = LOW(b);
+    bH = HIW(b);
+
+    ll = (dword) bL * aL;			/* low * low */
+    m = (dword) bL * aH;			/* high * low */
+    if (HIW(m))
+	return MKDW(HIW(m), aL);
+    htl = LOW(m);
+    m = (dword) bH * aL;			/* low * high */
+    if (HIW(m))
+	return MKDW(HIW(m), aL);
+    lth = LOW(m);
+    if (bH && aH)				/* high * high */
+	return MKDW(0, aL);
+
+    dx = HIW(ll);
+    cx = LOW(ll);
+    if (AddOverflows(dx, lth))
+	return MKDW(dx + lth, cx);
+    dx = (word) (dx + lth);
+    if (AddOverflows(dx, htl))
+	return MKDW(dx + htl, cx);
+    dx = (word) (dx + htl);
+
+    return neg ? 0 - MKDW(dx, cx) : MKDW(dx, cx);
+}
+
+/* MulDWordByWord: a * b, signed; overflow as MulDWords */
+static dword
+MulDWordByWord(dword a, sword bs)
+{
+    Boolean neg = FALSE;
+    word b = (word) bs, aL, aH, dx;
+    dword ll, m;
+
+    if (a & 0x80000000UL) {
+	a = 0 - a;
+	neg = (Boolean) !neg;
+    }
+    if (bs < 0) {
+	b = (word) (0 - b);
+	neg = (Boolean) !neg;
+    }
+    aL = LOW(a);
+    aH = HIW(a);
+
+    ll = (dword) b * aL;
+    m = (dword) b * aH;
+    if (HIW(m))
+	return MKDW(HIW(m), aL);
+
+    dx = HIW(ll);
+    if (AddOverflows(dx, LOW(m)))
+	return MKDW(dx + LOW(m), LOW(ll));
+    dx = (word) (dx + LOW(m));
+
+    return neg ? 0 - MKDW(dx, LOW(ll)) : MKDW(dx, LOW(ll));
+}
+
+/* Diff: |dest - source| of the true difference, as a word */
+static inline word
+Diff(sword dest, sword source)
+{
+    sdword d = (sdword) dest - source;
+
+    return (word) (d < 0 ? -d : d);
+}
+
+/* FixRange: widen [*min, *max] to take v */
+static inline void
+FixRange(sword v, sword *min, sword *max)
+{
+    if (v == *min)
+	return;
+    if (v < *min)
+	*min = v;
+    else if (v > *max)
+	*max = v;
+}
+
+/* the points of SD_bezierPoints as arrays */
+static inline Point *
+CurvePoints(BezierPoints *bp)
+{
+    return &bp->BP_curveStruct.CS_P0;
+}
+
+static inline SPointWBFixed *
+WBPoints(BezierPoints *bp)
+{
+    return &bp->BP_wbCurveStruct.WBCS_P0;
+}
+
+/***********************************************************************
+ *		SplinePointInRectangleLow?
+ ***********************************************************************
+ * TRUE if (x, y) is in the rectangle, edges included.
+ */
+static Boolean
+SplinePointInRectangleLow(sword x, sword y, sword left, sword top,
+			  sword right, sword bottom)
+{
+    if (x < left || x > right || y < top || y > bottom)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SplineGetPointCoords
+ ***********************************************************************
+ * *dest: the point pointNum rounded to integers (or its undo copy, by
+ * drawFlags).  TRUE = no such point.
+ */
+static Boolean
+SplineGetPointCoords(SplineCtx *sc, word pointNum,
+		     SplineDrawFlags drawFlags, Point *dest)
+{
+    SplinePointStruct *p;
+
+    if (SplineGetPointData(sc, pointNum, drawFlags, &p))
+	return TRUE;
+    dest->P_x = SWBFRound(&p->SPS_point.PWBF_x);
+    dest->P_y = SWBFRound(&p->SPS_point.PWBF_y);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineGetBezierPoints
+ ***********************************************************************
+ * Fill SD_bezierPoints with the 4 points of the curve from anchorNum;
+ * a missing control is a copy of its anchor.  Without a next anchor,
+ * P2 and P3 are copies of P0 and the result is TRUE.
+ */
+Boolean
+SplineGetBezierPoints(SplineCtx *sc, word anchorNum,
+		      SplineDrawFlags drawFlags, byte *numPoints)
+{
+    CurveStruct *cs;
+    byte n = 4;		/* assume all 4 source points available */
+    Boolean carry;
+    word pn;
+
+    ECSplineInstanceAndPoints(sc);
+
+    cs = &SplineScratch(sc)->SD_bezierPoints.BP_curveStruct;
+
+    /* get point P0 */
+    if (SplineGetPointCoords(sc, anchorNum, drawFlags, &cs->CS_P0)) {
+	carry = TRUE;
+	goto done;
+    }
+
+    /* P1: the next control, or P0 */
+    pn = anchorNum;
+    if (!SplineGotoNextControl(sc, &pn))
+	(void) SplineGetPointCoords(sc, pn, drawFlags, &cs->CS_P1);
+    else {
+	n--;
+	cs->CS_P1 = cs->CS_P0;
+    }
+
+    /* P3: the next anchor */
+    pn = anchorNum;
+    if (SplineGotoNextAnchor(sc, &pn)) {
+	cs->CS_P2.P_x = cs->CS_P3.P_x = cs->CS_P0.P_x;
+	cs->CS_P2.P_y = cs->CS_P3.P_y = cs->CS_P0.P_y;
+	carry = TRUE;
+	goto done;
+    }
+    (void) SplineGetPointCoords(sc, pn, drawFlags, &cs->CS_P3);
+
+    /* P2: the next anchor's prev control, or P3 */
+    if (!SplineGotoPrevControl(sc, &pn))
+	carry = SplineGetPointCoords(sc, pn, drawFlags, &cs->CS_P2);
+    else {
+	n--;
+	cs->CS_P2 = cs->CS_P3;
+	carry = FALSE;
+    }
+done:
+    if (numPoints)
+	*numPoints = n;
+    return carry;
+}
+
+/***********************************************************************
+ *		SplinePolarToCartesian
+ ***********************************************************************
+ * x = r cos(theta), y = -r sin(theta) (to a top-down system), the
+ * integer parts.
+ */
+void
+SplinePolarToCartesian(WWFixedAsDWord angle, WWFixedAsDWord distance,
+		       sword *x, sword *y)
+{
+    *x = (sword) HIW(GrMulWWFixed(GrQuickCosine(angle), distance));
+    *y = (sword) (word) (0 - HIW(GrMulWWFixed(GrQuickSine(angle),
+					      distance)));
+}
+
+/***********************************************************************
+ *		SplineNormalizeAngle
+ ***********************************************************************/
+sword
+SplineNormalizeAngle(sword angle)
+{
+    while (angle < 0)
+	angle = (sword) (angle + 360);
+    while (angle >= 360)
+	angle = (sword) (angle - 360);
+    return angle;
+}
+
+/***********************************************************************
+ *		SplineCalcSquareRoot
+ ***********************************************************************
+ * The square root of the 32-bit integer n as 16.16: Newton on
+ * integers, A = (N/A + A) / 2, then the fraction R / 2A (R = N - A^2).
+ */
+static WWFixedAsDWord
+SplineCalcSquareRoot(dword n)
+{
+    word a, b, d, lo, r, frac;
+    word nH = HIW(n), nL = LOW(n);
+    dword sq;
+    sdword hi;
+
+    EC_ERROR_IF(nH >= 0x1fff, BAD_SQUARE_ROOT_ARG);
+
+    /* the initial approximation: N/300 + 2, or N/8192 + 2 if N is above
+     * 0ffffffh (the asm faulted on a too large quotient) */
+    a = (word) ((word) (n / ((n >> 24) == 0 ? 300 : 8192)) + 2);
+
+    for (;;) {
+	b = a;
+	/* the asm's add lost the carry: (q + A) above 0ffffh gave A = 0
+	 * and a divide fault next; the 17-bit sum here */
+	a = (word) (((dword) (word) (n / b) + b) >> 1);
+	if (a == b)
+	    break;
+	d = (word) (b - a);
+	if (d == 1 || d == 0xffff)
+	    break;
+    }
+
+    for (;;) {				/* gotInteger */
+	sq = (dword) a * a;
+	lo = (word) (LOW(sq) - nL);
+	hi = (sdword) (sword) HIW(sq) - (sword) nH - (LOW(sq) < nL);
+	if (hi <= 0)
+	    break;
+	a--;				/* aWeirdCase: a better A */
+    }
+    r = (word) (0 - lo);
+    frac = LOW(SplineUDiv32(MKDW(r, 0), MKDW((word) (a << 1), 0)));
+    return MKDW(a, frac);
+}
+
+/***********************************************************************
+ *		SplineCalcDistance
+ ***********************************************************************
+ * The distance of (deltaX, deltaY) as 16.16.
+ */
+WWFixedAsDWord
+SplineCalcDistance(sword deltaX, sword deltaY)
+{
+    word x = (word) deltaX, y = (word) deltaY;
+
+    if (deltaX < 0)
+	x = (word) (0 - x);
+    if (deltaY < 0)
+	y = (word) (0 - y);
+    if (y == 0)				/* horizontal */
+	return MKDW(x, 0);
+    if (x == 0)				/* vertical */
+	return MKDW(y, 0);
+    return SplineCalcSquareRoot((dword) y * y + (dword) x * x);
+}
+
+/***********************************************************************
+ *		SplineGetBoundingRectangle
+ ***********************************************************************
+ * The bounding rectangle of the 4 Bezier points of the curve from
+ * anchorNum (a curve lies within their convex hull), grown by the
+ * handle size and line width.
+ */
+void
+SplineGetBoundingRectangle(SplineCtx *sc, word anchorNum,
+			   SplineDrawFlags drawFlags, Rectangle *rect)
+{
+    Point p[4];
+    sword left, top, right, bottom, inc;
+    int i;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    (void) SplineGetBezierPoints(sc, anchorNum, drawFlags, NULL);
+    memcpy(p, CurvePoints(&SplineScratch(sc)->SD_bezierPoints),
+	   sizeof(p));
+
+    left = right = p[0].P_x;
+    top = bottom = p[0].P_y;
+    for (i = 1; i < 4; i++) {
+	FixRange(p[i].P_x, &left, &right);
+	FixRange(p[i].P_y, &top, &bottom);
+    }
+
+    /* expand the rectangle to include handle sizes & line width */
+    inc = SplineGetBoundingBoxIncrement(sc);
+    rect->R_left = (sword) (left - inc);
+    rect->R_top = (sword) (top - inc);
+    rect->R_right = (sword) (right + inc);
+    rect->R_bottom = (sword) (bottom + inc);
+
+    ECSplineInstanceAndLMemBlock(sc);
+}
+
+/***********************************************************************
+ *		SplinePointInCurrentBoundingRectangle
+ ***********************************************************************
+ * TRUE if (x, y) is inside the bounding rectangle of the curve from
+ * anchorNum.
+ */
+static Boolean
+SplinePointInCurrentBoundingRectangle(SplineCtx *sc, word anchorNum,
+				      sword x, sword y,
+				      SplineDrawFlags drawFlags)
+{
+    Rectangle r;
+
+    ECSplineInstanceAndPoints(sc);
+    SplineGetBoundingRectangle(sc, anchorNum, drawFlags, &r);
+    return SplinePointInRectangleLow(x, y, r.R_left, r.R_top, r.R_right,
+				     r.R_bottom);
+}
+
+/***********************************************************************
+ *		WBFixed point arithmetic (splineMacros.def)
+ ***********************************************************************/
+
+/* WBFAverage: dest = (a + b) / 2, the 24-bit sum wrapping as the asm's
+ * add/adc, the halving an arithmetic shift */
+static void
+WBFAverage(SWBFixed *dest, const SWBFixed *a, const SWBFixed *b)
+{
+    dword s = SWBFToWWF(a) + SWBFToWWF(b);
+    dword h = (s >> 1) | (s & 0x80000000UL);
+
+    dest->WBF_int = (sword) HIW(h);
+    dest->WBF_frac = (byte) (h >> 8);
+}
+
+/* MidPointWBFixed */
+static void
+MidPointWBFixed(SPointWBFixed *dest, const SPointWBFixed *a,
+		const SPointWBFixed *b)
+{
+    WBFAverage(&dest->PWBF_x, &a->PWBF_x, &b->PWBF_x);
+    WBFAverage(&dest->PWBF_y, &a->PWBF_y, &b->PWBF_y);
+}
+
+/* DivideWBLine: dest = p1 + param * (p2 - p1), param a fraction; the
+ * product's low byte is dropped */
+static void
+DivideWBField(SWBFixed *dest, const SWBFixed *f1, const SWBFixed *f2,
+	      word param)
+{
+    dword v1 = SWBFToWWF(f1);
+    dword r = GrMulWWFixed(SWBFToWWF(f2) - v1, param);
+
+    r = (r & 0xffffff00UL) + v1;
+    dest->WBF_int = (sword) HIW(r);
+    dest->WBF_frac = (byte) (r >> 8);
+}
+
+static void
+DivideWBLine(const SPointWBFixed *p1, const SPointWBFixed *p2,
+	     SPointWBFixed *dest, word param)
+{
+    DivideWBField(&dest->PWBF_x, &p1->PWBF_x, &p2->PWBF_x, param);
+    DivideWBField(&dest->PWBF_y, &p1->PWBF_y, &p2->PWBF_y, param);
+}
+
+/***********************************************************************
+ *		SplineConvertPointsToWBFixed
+ ***********************************************************************
+ * Convert the first count integer points of bp to WBFixed (in place).
+ */
+static void
+SplineConvertPointsToWBFixed(BezierPoints *bp, word count)
+{
+    Point p[7];
+    SPointWBFixed *w = WBPoints(bp);
+    word i;
+
+    memcpy(p, CurvePoints(bp), count * sizeof(Point));
+    for (i = 0; i < count; i++) {
+	SWBFSetInt(&w[i].PWBF_x, p[i].P_x);
+	SWBFSetInt(&w[i].PWBF_y, p[i].P_y);
+    }
+}
+
+/***********************************************************************
+ *		SplineConvertPointsFromWBFixed
+ ***********************************************************************
+ * Convert the first count WBFixed points of bp to integers, rounded
+ * (in place).
+ */
+static void
+SplineConvertPointsFromWBFixed(BezierPoints *bp, word count)
+{
+    SPointWBFixed w[7];
+    Point *p = CurvePoints(bp);
+    word i;
+
+    memcpy(w, WBPoints(bp), count * sizeof(SPointWBFixed));
+    for (i = 0; i < count; i++) {
+	p[i].P_x = SWBFRound(&w[i].PWBF_x);
+	p[i].P_y = SWBFRound(&w[i].PWBF_y);
+    }
+}
+
+/***********************************************************************
+ *		SplineSubdivideCurveLow
+ ***********************************************************************
+ * Subdivide the WBFixed curve of bp at param: the 7 points of 2 Bezier
+ * curves of the same shape (SS_V0, SS_V01 ... SS_V3).
+ */
+static void
+SplineSubdivideCurveLow(BezierPoints *bp, word param)
+{
+    SubdivideStruct *s = &bp->BP_subdivideStruct;
+
+    /* copy the points from their WBCurveStruct places (V01, V03, V02)
+     * to theirs in the SubdivideStruct */
+    s->SS_V1 = s->SS_V01;
+    s->SS_V3 = s->SS_V03;
+    s->SS_V2 = s->SS_V02;
+
+    /* first level of subdivisions */
+    DivideWBLine(&s->SS_V0, &s->SS_V1, &s->SS_V01, param);
+    DivideWBLine(&s->SS_V1, &s->SS_V2, &s->SS_V11, param);
+    DivideWBLine(&s->SS_V2, &s->SS_V3, &s->SS_V21, param);
+
+    /* 2nd level */
+    DivideWBLine(&s->SS_V01, &s->SS_V11, &s->SS_V02, param);
+    DivideWBLine(&s->SS_V11, &s->SS_V21, &s->SS_V12, param);
+
+    /* 3rd level */
+    DivideWBLine(&s->SS_V02, &s->SS_V12, &s->SS_V03, param);
+}
+
+/***********************************************************************
+ *		SplineSubdivideMidpointLow
+ ***********************************************************************
+ * Subdivide the WBFixed curve of bp at its midpoint, in place
+ * (MSS_S0..MSS_S3, MSS_T1..MSS_T3).
+ */
+static void
+SplineSubdivideMidpointLow(BezierPoints *bp)
+{
+    MidpointSubdivideStruct *m = &bp->BP_midpointSubdivideStruct;
+    SPointWBFixed t;
+
+    /* P3 is S3: move it to T3 */
+    m->MSS_T3 = m->MSS_S3;
+    /* t from P1 and P2 */
+    MidPointWBFixed(&t, &m->MSS_S1, &m->MSS_S2);
+    /* S1 from P0 and P1 (P1 no longer needed) */
+    MidPointWBFixed(&m->MSS_S1, &m->MSS_S0, &m->MSS_S1);
+    /* T2 from P2 and P3 */
+    MidPointWBFixed(&m->MSS_T2, &m->MSS_S2, &m->MSS_T3);
+    /* T1 from t and T2 */
+    MidPointWBFixed(&m->MSS_T1, &t, &m->MSS_T2);
+    /* S2 from S1 and t (over P2) */
+    MidPointWBFixed(&m->MSS_S2, &m->MSS_S1, &t);
+    /* S3 from S2 and T1 (over P3) */
+    MidPointWBFixed(&m->MSS_S3, &m->MSS_S2, &m->MSS_T1);
+}
+
+/***********************************************************************
+ *		SplineCheckMinimalDimensions
+ ***********************************************************************
+ * TRUE if the x or the y extent of the 4 points is within the mouse
+ * tolerance.
+ */
+static Boolean
+SplineCheckMinimalDimensions(const SPointWBFixed *p)
+{
+    sword min, max;
+    int i;
+
+    min = max = p[0].PWBF_x.WBF_int;
+    for (i = 1; i < 4; i++)
+	FixRange(p[i].PWBF_x.WBF_int, &min, &max);
+    if ((sword) (max - min) <= SPLINE_POINT_MOUSE_TOLERANCE)
+	return TRUE;
+
+    min = max = p[0].PWBF_y.WBF_int;
+    for (i = 1; i < 4; i++)
+	FixRange(p[i].PWBF_y.WBF_int, &min, &max);
+    if ((sword) (max - min) <= SPLINE_POINT_MOUSE_TOLERANCE)
+	return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplinePointInWBFRect?
+ ***********************************************************************
+ * TRUE if (x, y) is in the rectangle of the 4 points p (integer parts)
+ * grown by tolerance.
+ */
+static Boolean
+SplinePointInWBFRect(const SPointWBFixed *p, sword tolerance, sword x,
+		     sword y)
+{
+    sword left, top, right, bottom;
+    int i;
+
+    left = right = p[0].PWBF_x.WBF_int;
+    top = bottom = p[0].PWBF_y.WBF_int;
+    for (i = 1; i < 4; i++) {
+	FixRange(p[i].PWBF_x.WBF_int, &left, &right);
+	FixRange(p[i].PWBF_y.WBF_int, &top, &bottom);
+    }
+    return SplinePointInRectangleLow(x, y, (sword) (left - tolerance),
+				     (sword) (top - tolerance),
+				     (sword) (right + tolerance),
+				     (sword) (bottom + tolerance));
+}
+
+/***********************************************************************
+ *		SplineSubdivideAndCheckPoint
+ ***********************************************************************
+ * Subdivide the WBFixed curve of bp until it is small; TRUE if (x, y)
+ * stays inside the half it is in.
+ */
+static Boolean
+SplineSubdivideAndCheckPoint(BezierPoints *bp, sword tolerance, sword x,
+			     sword y)
+{
+    SPointWBFixed *p = WBPoints(bp);
+
+    for (;;) {
+	if (SplineCheckMinimalDimensions(p))
+	    return TRUE;
+
+	/* subdivide it; if in the first half, repeat with it */
+	SplineSubdivideMidpointLow(bp);
+	if (SplinePointInWBFRect(p, tolerance, x, y))
+	    continue;
+
+	/* in the 2nd half (S3, T1, T2, T3)?  Move it up and repeat */
+	if (!SplinePointInWBFRect(p + 3, tolerance, x, y))
+	    return FALSE;
+	memmove(p, p + 3, 4 * sizeof(SPointWBFixed));
+    }
+}
+
+/***********************************************************************
+ *		SplinePointOnSegment?
+ ***********************************************************************
+ * TRUE if (x, y) lies close enough to the curve from anchorNum: inside
+ * its bounding rectangle, then by recursive subdivision.
+ */
+Boolean
+SplinePointOnSegment(SplineCtx *sc, word anchorNum, sword x, sword y)
+{
+    word next = anchorNum;
+    sword inc;
+
+    ECSplineInstanceAndPoints(sc);
+
+    /* no next anchor: no segment to check */
+    if (SplineGotoNextAnchor(sc, &next))
+	return FALSE;
+
+    /* the asm passed its caller's bl as the SplineDrawFlags: there the
+     * SplineMode, which never has SDF_USE_UNDO_INSTEAD_OF_TEMP */
+    if (!SplinePointInCurrentBoundingRectangle(sc, anchorNum, x, y, 0))
+	return FALSE;
+
+    SplineConvertPointsToWBFixed(&SplineScratch(sc)->SD_bezierPoints, 4);
+    inc = SplineGetBoundingBoxIncrement(sc);
+    return SplineSubdivideAndCheckPoint(&SplineScratch(sc)->SD_bezierPoints,
+					inc, x, y);
+}
+
+/***********************************************************************
+ *		SplinePointAtCXDX?
+ ***********************************************************************
+ * TRUE if the point pointNum (its integer parts) is within the handle
+ * size of (x, y).
+ */
+Boolean
+SplinePointAtCXDXFar(SplineCtx *sc, word pointNum, sword x, sword y)
+{
+    SplinePointStruct *p;
+    VisSplineInstance *inst = SplineInst(sc);
+    word d;
+
+    ECSplineInstanceAndPoints(sc);
+
+    p = SplinePointPtr(sc, pointNum);
+
+    d = Diff(x, p->SPS_point.PWBF_x.WBF_int);
+    if ((d >> 8) || (byte) d > (byte) inst->VSI_handleSize.BBF_int)
+	return FALSE;
+    d = Diff(y, p->SPS_point.PWBF_y.WBF_int);
+    if ((d >> 8) || (byte) d > (byte) inst->VSI_handleHeight.BBF_int)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SplineSubdivideLineSegment
+ ***********************************************************************
+ * The curve from anchorNum is a line segment (CS_P0 to CS_P3): insert
+ * an anchor at P0 + param (P3 - P0).
+ */
+static void
+SplineSubdivideLineSegment(SplineCtx *sc, word anchorNum, word param)
+{
+    CurveStruct *cs = &SplineScratch(sc)->SD_bezierPoints.BP_curveStruct;
+    sword x, y;
+
+    x = (sword) (HIW(GrMulWWFixed(MKDW(cs->CS_P3.P_x - cs->CS_P0.P_x, 0),
+				  param)) + cs->CS_P0.P_x);
+    y = (sword) (HIW(GrMulWWFixed(MKDW(cs->CS_P3.P_y - cs->CS_P0.P_y, 0),
+				  param)) + cs->CS_P0.P_y);
+    (void) SplineInsertPoint(sc, (word) (anchorNum + 1), x, y,
+			     SPT_ANCHOR_POINT, NULL);
+}
+
+/***********************************************************************
+ *		SplineAddControlSpecial
+ ***********************************************************************
+ * (SplineAddControlOrUpdateIfAlreadyThereUnlessSameAsAnchor.)  If the
+ * anchor has the control (controlType SPT_NEXT_CONTROL or
+ * SPT_PREV_CONTROL), set it to the curve point idx of SD_bezierPoints;
+ * otherwise add it there, unless that is the anchor's own position.
+ * Returns the anchor's number afterwards.
+ */
+static word
+SplineAddControlSpecial(SplineCtx *sc, word anchorNum, int idx,
+			byte controlType)
+{
+    Point c = CurvePoints(&SplineScratch(sc)->SD_bezierPoints)[idx];
+    SplinePointStruct *p;
+    word pn = anchorNum;
+
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    if (!SplineGotoNextOrPrev(sc, &pn, controlType)) {
+	/* the point exists: change its coordinates */
+	p = SplinePointPtr(sc, pn);
+	SWBFSetInt(&p->SPS_point.PWBF_x, c.P_x);
+	SWBFSetInt(&p->SPS_point.PWBF_y, c.P_y);
+	return SplineGotoAnchor(sc, pn);
+    }
+
+    /* doesn't exist: add it if different from the anchor */
+    p = SplinePointPtr(sc, pn);
+    if (c.P_x == p->SPS_point.PWBF_x.WBF_int &&
+	c.P_y == p->SPS_point.PWBF_y.WBF_int)
+	return pn;
+
+    if (controlType != SPT_PREV_CONTROL)
+	pn++;
+    (void) SplineInsertPoint(sc, pn, c.P_x, c.P_y, controlType, NULL);
+    return SplineGotoAnchor(sc, pn);
+}
+
+/***********************************************************************
+ *		SplineSubdivideCurveHigh	SOT_SUBDIVIDE_CURVE
+ ***********************************************************************
+ * Subdivide the curve from the anchor pointNum at SD_subdivideParam and
+ * insert the new points: the anchor's next control, the new anchor
+ * with its controls, the next anchor's prev control.
+ */
+void
+SplineSubdivideCurveHigh(SplineCtx *sc, word pointNum,
+			 SplineDrawFlags drawFlags,
+			 SplineOperateParam paramCX,
+			 SplineOperateParam paramDX)
+{
+    BezierPoints *bp;
+    word ax = pointNum, param;
+    byte n;
+
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+
+    ECSplineAnchorPoint(sc, pointNum);
+    ECSplineInstanceAndLMemBlock(sc);
+    ECSplineInstanceAndPoints(sc);
+
+    /* Is there a NEXT anchor point?  If not, no way to subdivide */
+    if (SplineGotoNextAnchor(sc, &ax))
+	return;
+    ax = pointNum;
+
+    param = SplineScratch(sc)->SD_subdivideParam;
+    (void) SplineGetBezierPoints(sc, ax, 0, &n);
+    if (n == 2) {
+	SplineSubdivideLineSegment(sc, ax, param);
+	return;
+    }
+
+    /* perform the subdivision */
+    bp = &SplineScratch(sc)->SD_bezierPoints;
+    SplineConvertPointsToWBFixed(bp, 4);
+    if (param == 0x8000)
+	SplineSubdivideMidpointLow(bp);
+    else
+	SplineSubdivideCurveLow(bp, param);
+    SplineConvertPointsFromWBFixed(bp, 7);	/* divided to 7 points */
+
+    /* First add "next control" */
+    ax = SplineAddControlSpecial(sc, ax, 1, SPT_NEXT_CONTROL);
+
+    /* Insert next point AFTER "next control" (works even if the next
+     * control doesn't exist) */
+    (void) SplineGotoNextControl(sc, &ax);
+    ax++;
+
+    /* Add next anchor */
+    {
+	Point p3 = CurvePoints(&SplineScratch(sc)->SD_bezierPoints)[3];
+
+	(void) SplineInsertPoint(sc, ax, p3.P_x, p3.P_y, SPT_ANCHOR_POINT,
+				 NULL);
+    }
+
+    /* Add next anchor's PREV and NEXT controls */
+    ax = SplineAddControlSpecial(sc, ax, 2, SPT_PREV_CONTROL);
+    ax = SplineAddControlSpecial(sc, ax, 4, SPT_NEXT_CONTROL);
+
+    /* Add LAST anchor's prev control */
+    (void) SplineGotoNextAnchor(sc, &ax);
+    (void) SplineAddControlSpecial(sc, ax, 5, SPT_PREV_CONTROL);
+}
+
+/***********************************************************************
+ *		SplineSubdivideOnParam
+ ***********************************************************************
+ * Subdivide the curve from anchorNum at param (with undo), make the
+ * new anchor auto smooth and the selection, copy the selection to the
+ * new list.  Returns the new anchor (anchorNum if there was no room).
+ */
+word
+SplineSubdivideOnParam(SplineCtx *sc, word anchorNum, word param)
+{
+    SplinePointStruct *p;
+
+    if (SplineCheckToAddPoints(sc, 3))
+	return anchorNum;
+
+    /* Tell UNDO what's up */
+    SplineInitUndo(sc, UT_SUBDIVIDE, param);
+
+    SplineScratch(sc)->SD_subdivideParam = param;
+
+    SplineUnselectAll(sc);
+
+    (void) SplineOperateOnCurrentPoint(sc, anchorNum, SOT_COPY_TO_UNDO, 0,
+				       SWPF_NEXT_CONTROL |
+				       SWPF_NEXT_FAR_CONTROL, param);
+
+    SplineSubdivideCurveHigh(sc, anchorNum, 0, 0, 0);
+    (void) SplineGotoNextAnchor(sc, &anchorNum);
+
+    /* Set the point to "auto-smooth" */
+    p = SplinePointPtr(sc, anchorNum);
+    p->SPS_info = (byte) ((p->SPS_info & ~APIF_SMOOTHNESS) |
+			  (ST_AUTO_SMOOTH << APIF_SMOOTHNESS_OFFSET));
+
+    /* Select the new point */
+    SplineUnselectAll(sc);
+    SplineSelectPointFar(sc, anchorNum);
+    SplineDrawSelectedPoints(sc);
+
+    /* Copy the SELECTED list to the NEW POINTS list */
+    SplineCopySelectedToNew(sc);
+    return anchorNum;
+}
+
+/***********************************************************************
+ *		SplineCalcCoefficients, CalcCoeffsLow
+ ***********************************************************************
+ * The coefficients of the Bezier polynomials (Horner's rule) from
+ * SD_bezierPoints into SD_coeffs:
+ *	a = -P0 + 3P1 - 3P2 + P3, b = 3P0 - 6P1 + 3P2,
+ *	c = -3P0 + 3P1, d = P0
+ * (P3 is added to a as an unsigned word, as the asm's adc dx, 0 did.)
+ */
+static void
+CalcCoeffsLow(sword p0, sword p1, sword p2, sword p3, DWordCoeffs *c)
+{
+    dword p0x3 = (dword) ((sdword) p0 * 3);
+    dword p1x3 = (dword) ((sdword) p1 * 3);
+    dword p1x6 = p1x3 << 1;
+    dword p2x3 = (dword) ((sdword) p2 * 3);
+    dword a;
+
+    a = (dword) (sdword) (sword) (word) (0 - (word) p0);
+    a = a + p1x3 - p2x3 + (word) p3;
+    c->DWC_A = (sdword) a;
+    c->DWC_B = (sdword) (p0x3 - p1x6 + p2x3);
+    c->DWC_C = (sdword) ((0 - p0x3) + p1x3);
+    c->DWC_D = p0;
+}
+
+static void
+SplineCalcCoefficients(ScratchData *sd)
+{
+    CurveStruct *cs = &sd->SD_bezierPoints.BP_curveStruct;
+
+    CalcCoeffsLow(cs->CS_P0.P_x, cs->CS_P1.P_x, cs->CS_P2.P_x,
+		  cs->CS_P3.P_x, &sd->SD_coeffs.CS_X);
+    CalcCoeffsLow(cs->CS_P0.P_y, cs->CS_P1.P_y, cs->CS_P2.P_y,
+		  cs->CS_P3.P_y, &sd->SD_coeffs.CS_Y);
+}
+
+/***********************************************************************
+ *		CalcPolynomial
+ ***********************************************************************
+ * The polynomial of degree with the dword integer coefficients c at
+ * the 16.16 value t (its integer part taken unsigned), Horner's rule
+ * with GrMulDWFixed, the fractions dropped.  Returns a dword integer.
+ */
+static dword
+CalcPolynomial(const sdword *c, word degree, word tInt, word tFrac)
+{
+    dword acc = (dword) c[0];
+    DWFixed a, t, r;
+    word k;
+
+    t.DWF_int = (sdword) tInt;
+    t.DWF_frac = tFrac;
+    for (k = 1; k <= degree; k++) {
+	a.DWF_int = (sdword) acc;
+	a.DWF_frac = 0;
+	GrMulDWFixed(&a, &t, &r);
+	acc = (dword) r.DWF_int + (dword) c[k];
+    }
+    return acc;
+}
+
+/***********************************************************************
+ *		ProducePointFromTValue
+ ***********************************************************************
+ * (*x, *y): the point of the curve (SD_coeffs) at t = tInt.tFrac.
+ * TRUE = t out of range (above 1), *x, *y untouched.
+ */
+static Boolean
+ProducePointFromTValue(ScratchData *sd, word tInt, word tFrac, sword *x,
+		       sword *y)
+{
+    CurveStruct *cs = &sd->SD_bezierPoints.BP_curveStruct;
+
+    if (tInt > 1)
+	return TRUE;
+    if (tInt == 1) {
+	if (tFrac)
+	    return TRUE;
+	*x = cs->CS_P3.P_x;
+	*y = cs->CS_P3.P_y;
+	return FALSE;
+    }
+    if (tFrac == 0) {
+	*x = cs->CS_P0.P_x;
+	*y = cs->CS_P0.P_y;
+	return FALSE;
+    }
+    /* the low words of the polynomials */
+    *x = (sword) LOW(CalcPolynomial(&sd->SD_coeffs.CS_X.DWC_A, 3, 0,
+				    tFrac));
+    *y = (sword) LOW(CalcPolynomial(&sd->SD_coeffs.CS_Y.DWC_A, 3, 0,
+				    tFrac));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CheckMouseAtCXDX
+ ***********************************************************************
+ * TRUE if SD_mouse is close enough to (x, y).
+ */
+static Boolean
+CheckMouseAtCXDX(ScratchData *sd, sword x, sword y)
+{
+    word d = (word) (Diff(sd->SD_mouse.P_x, x) + Diff(sd->SD_mouse.P_y, y));
+
+    return (Boolean) (d < SPLINE_POINT_MOUSE_TOLERANCE * 3);
+}
+
+/***********************************************************************
+ *		SplineCalcDistFormulaCoeffs
+ ***********************************************************************
+ * The coefficients A..F of the derivative of the squared distance
+ * between the curve and SD_mouse (X0, Y0):
+ *	A = 3(a_x^2 + a_y^2)
+ *	B = 5(a_x b_x + a_y b_y)
+ *	C = 4(a_x c_x + a_y c_y) + 2(b_x^2 + b_y^2)
+ *	D = 3(a_x d_x + a_y d_y + b_x c_x + b_y c_y - a_x X0 - a_y Y0)
+ *	E = c_x^2 + c_y^2 + 2(b_x d_x + b_y d_y - b_x X0 - b_y Y0)
+ *	F = c_x d_x + c_y d_y - c_x X0 - c_y Y0
+ * in dword arithmetic, the products as MulDWords/MulDWordByWord.
+ */
+static void
+SplineCalcDistFormulaCoeffs(ScratchData *sd)
+{
+    const DWordCoeffs *cx = &sd->SD_coeffs.CS_X, *cy = &sd->SD_coeffs.CS_Y;
+    dword ax = (dword) cx->DWC_A, bx = (dword) cx->DWC_B;
+    dword ccx = (dword) cx->DWC_C, dx = (dword) cx->DWC_D;
+    dword ay = (dword) cy->DWC_A, by = (dword) cy->DWC_B;
+    dword ccy = (dword) cy->DWC_C, dy = (dword) cy->DWC_D;
+    sword x0 = sd->SD_mouse.P_x, y0 = sd->SD_mouse.P_y;
+    DistCoeffStruct *d = &sd->SD_distCoeffs;
+    dword v;
+
+    v = MulDWords(ay, ay) + MulDWords(ax, ax);
+    d->distCoeffA = (sdword) MulDWordByWord(v, 3);
+
+    v = MulDWords(ay, by) + MulDWords(ax, bx);
+    d->distCoeffB = (sdword) MulDWordByWord(v, 5);
+
+    v = MulDWordByWord(MulDWords(ay, ccy) + MulDWords(ax, ccx), 4);
+    d->distCoeffC = (sdword) (MulDWordByWord(MulDWords(by, by) +
+					     MulDWords(bx, bx), 2) + v);
+
+    v = MulDWordByWord(0 - ay, y0) + MulDWordByWord(0 - ax, x0) +
+	MulDWords(by, ccy) + MulDWords(bx, ccx) + MulDWords(ay, dy) +
+	MulDWords(ax, dx);
+    d->distCoeffD = (sdword) MulDWordByWord(v, 3);
+
+    v = MulDWordByWord(0 - by, y0) + MulDWordByWord(0 - bx, x0) +
+	MulDWords(by, dy) + MulDWords(bx, dx);
+    v <<= 1;
+    d->distCoeffE = (sdword) (v + MulDWords(ccy, ccy) +
+			      MulDWords(ccx, ccx));
+
+    d->distCoeffF = (sdword) ((0 - MulDWordByWord(ccy, y0)) +
+			      (0 - MulDWordByWord(ccx, x0)) +
+			      MulDWords(ccy, dy) + MulDWords(ccx, dx));
+}
+
+/***********************************************************************
+ *		TakeDerivative
+ ***********************************************************************
+ * SD_derivDistCoeffs: the derivative of the 5th degree SD_distCoeffs
+ * (power rule; the last coefficient is not written).
+ */
+static void
+TakeDerivative(ScratchData *sd)
+{
+    const sdword *s = &sd->SD_distCoeffs.distCoeffA;
+    sdword *d = &sd->SD_derivDistCoeffs.distCoeffA;
+    int i;
+
+    for (i = 0; i < 5; i++)
+	d[i] = (sdword) MulDWordByWord((dword) s[i], (sword) (5 - i));
+}
+
+/***********************************************************************
+ *		NewtonianIteration
+ ***********************************************************************
+ * t = t - f(t)/f'(t), at most 6 times, from the fraction t0, until
+ * f(t) or f'(t) is zero.  Returns the fraction of t.
+ */
+static word
+NewtonianIteration(ScratchData *sd, word t0)
+{
+    dword t = t0, f, fp;
+    int i;
+
+    for (i = 0; i < 6; i++) {
+	f = CalcPolynomial(&sd->SD_distCoeffs.distCoeffA, 5, HIW(t),
+			   LOW(t));
+	if (f == 0)
+	    break;
+	fp = CalcPolynomial(&sd->SD_derivDistCoeffs.distCoeffA, 4, HIW(t),
+			    LOW(t));
+	if (fp == 0)
+	    break;
+	t -= SplineSDiv32(f, fp);
+    }
+    return LOW(t);
+}
+
+/***********************************************************************
+ *		SplineClosestPointOnLineSegment
+ ***********************************************************************
+ * The parameter of the point of the line CS_P0..CS_P3 nearest
+ * SD_mouse: dist(P0, mouse) / dist(P0, P3), 0ffffh if above 1.
+ */
+static word
+SplineClosestPointOnLineSegment(ScratchData *sd)
+{
+    CurveStruct *cs = &sd->SD_bezierPoints.BP_curveStruct;
+    WWFixedAsDWord d1, d2, q;
+
+    d1 = SplineCalcDistance((sword) (sd->SD_mouse.P_x - cs->CS_P0.P_x),
+			    (sword) (sd->SD_mouse.P_y - cs->CS_P0.P_y));
+    d2 = SplineCalcDistance((sword) (cs->CS_P0.P_x - cs->CS_P3.P_x),
+			    (sword) (cs->CS_P0.P_y - cs->CS_P3.P_y));
+    q = SplineSDiv32(d1, d2);
+    return HIW(q) ? 0xffff : LOW(q);
+}
+
+/***********************************************************************
+ *		SplineClosestPointOnCurve
+ ***********************************************************************
+ * The parameter of the point of the curve from anchorNum nearest
+ * SD_mouse.  Newton iteration finds only local minima, so it is tried
+ * from each InitValueList value until the point it gives is at the
+ * mouse; 0 if none is.
+ */
+word
+SplineClosestPointOnCurve(SplineCtx *sc, word anchorNum)
+{
+    ScratchData *sd;
+    byte n;
+    word i, t;
+    sword x = 0, y = 0;
+
+    ECSplineInstanceAndPoints(sc);
+
+    (void) SplineGetBezierPoints(sc, anchorNum, 0, &n);
+    sd = SplineScratch(sc);
+
+    /* only 2 source points: the (faster) line segment check */
+    if ((sbyte) n <= 2)
+	return SplineClosestPointOnLineSegment(sd);
+
+    SplineCalcCoefficients(sd);
+    SplineCalcDistFormulaCoeffs(sd);
+    TakeDerivative(sd);
+
+    for (i = 0; i < 5; i++) {
+	t = NewtonianIteration(sd, InitValueList[i]);
+	(void) ProducePointFromTValue(sd, 0, t, &x, &y);
+	if (CheckMouseAtCXDX(sd, x, y))
+	    return t;
+    }
+    return 0;				/* nothing works! */
+}
+
+/***********************************************************************
+ *		SplineArcTan
+ ***********************************************************************
+ * The angle of (deltaX, -deltaY) in whole degrees 0..359: the largest
+ * angle of the tangent table whose tangent is not above |y/x|, by
+ * binary search, then by quadrant.
+ */
+
+/*
+ * The asm's search could read one entry past SplineTangentTable (when
+ * |y/x| is above tan(89)): there the first bytes of the code after the
+ * table, SplineCalcCoefficients' "push ax, bx, cx, dx" (50 53 51 52h).
+ */
+#define SPLINE_TANGENT_PAST_END	0x52515350UL
+
+static word
+BinarySearchWWFixed(word upper, WWFixedAsDWord val)
+{
+    word lower = 0, bx = 0;
+    WWFixedAsDWord v;
+
+    for (;;) {
+	bx = (word) ((word) (bx + upper) >> 1);
+	bx &= (word) ~(sizeof(WWFixedAsDWord) - 1);
+	if (upper < lower)
+	    break;
+	v = (bx / 4 < 90) ? SplineTangentTable[bx / 4]
+			   : SPLINE_TANGENT_PAST_END;
+	if (v < val) {				/* truncate lower half */
+	    bx = (word) (bx + 4);
+	    lower = bx;
+	} else if (v == val)			/* BINGO */
+	    break;
+	else {					/* truncate upper half */
+	    bx = (word) (bx - 4);
+	    upper = bx;
+	    bx = lower;
+	}
+    }
+    return bx;
+}
+
+WWFixedAsDWord
+SplineArcTan(sword deltaX, sword deltaY)
+{
+    word x = (word) deltaX;
+    word y = (word) (0 - (word) deltaY);	/* bottom-origin */
+    word ax, cx, q, r, frac;
+    sword angle;
+
+    if (x == 0)
+	angle = 90;
+    else {
+	cx = ((sword) x < 0) ? (word) (0 - x) : x;
+	if (y == 0)
+	    angle = 0;
+	else {
+	    ax = ((sword) y < 0) ? (word) (0 - y) : y;
+	    /* Divide: ax / cx as WWFixed */
+	    q = (word) (ax / cx);
+	    r = (word) (ax % cx);
+	    frac = (word) (((dword) r << 16) / cx);
+	    angle = (sword) (BinarySearchWWFixed(
+				 90 * sizeof(WWFixedAsDWord),
+				 MKDW(q, frac)) >> 2);
+	}
+    }
+
+    /* adjust angle for quadrant */
+    if ((sword) y >= 0) {
+	if ((sword) x < 0)
+	    angle = (sword) (180 - angle);	/* quad 2 */
+    } else {
+	if ((sword) x < 0)
+	    angle = (sword) (angle + 180);	/* quad 3 */
+	else
+	    angle = (sword) (360 - angle);	/* quad 4 */
+    }
+    return MKDW(angle, 0);
+}
+
+/***********************************************************************
+ *		SplineGetLengthOfCurrentCurve
+ ***********************************************************************
+ * The length of the curve from anchorNum: the line, or 16 line
+ * segments along the curve (SD_mouse and SD_distance as temporaries).
+ */
+word
+SplineGetLengthOfCurrentCurve(SplineCtx *sc, word anchorNum)
+{
+    ScratchData *sd;
+    CurveStruct *cs;
+    byte n;
+    dword t, dist;
+    sword x = 0, y = 0, ox, oy;
+
+    if (SplineGetBezierPoints(sc, anchorNum, 0, &n))
+	return 0;
+
+    sd = SplineScratch(sc);
+    cs = &sd->SD_bezierPoints.BP_curveStruct;
+
+    if (n == 2)
+	return HIW(SplineCalcDistance(
+		       (sword) (cs->CS_P0.P_x - cs->CS_P3.P_x),
+		       (sword) (cs->CS_P0.P_y - cs->CS_P3.P_y)));
+
+    /* not a line segment: go thru the iterations */
+    sd->SD_distance.WWF_int = 0;
+    sd->SD_distance.WWF_frac = 0;
+    sd->SD_mouse = cs->CS_P0;
+
+    SplineCalcCoefficients(sd);
+    t = 0;
+    for (;;) {
+	t += 4096;			/* = 1/16 of 65536 */
+	if (ProducePointFromTValue(sd, HIW(t), LOW(t), &x, &y))
+	    break;
+	ox = sd->SD_mouse.P_x;
+	oy = sd->SD_mouse.P_y;
+	sd->SD_mouse.P_x = x;
+	sd->SD_mouse.P_y = y;
+	dist = MKDW(sd->SD_distance.WWF_int, sd->SD_distance.WWF_frac) +
+	       SplineCalcDistance((sword) (ox - x), (sword) (oy - y));
+	sd->SD_distance.WWF_int = (sword) HIW(dist);
+	sd->SD_distance.WWF_frac = LOW(dist);
+    }
+    return (word) sd->SD_distance.WWF_int;
+}

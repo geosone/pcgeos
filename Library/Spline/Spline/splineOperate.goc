@@ -1,0 +1,832 @@
+/*
+ * splineOperate.goc -- after splineOperate.asm: the operate engine.  An
+ * operation (SplineOperateType, the call table SplineOperateCalls) is
+ * run on the points that the SplineWhichPointFlags name around each
+ * anchor of all points, a range, the selected list, the new list or one
+ * point; and the operations defined here.
+ *
+ * Port32: the asm's two operation tables (SplinePtrCode and
+ * SplineOperateCode) are one table, so SplineOperateInOtherSegment is
+ * gone.  The enumerations use ChunkArrayEnum as the asm did, so that
+ * operations that insert or delete points or list entries keep the
+ * enumeration where the asm kept it.
+ */
+@include "splineInt.goh"
+
+/* every SplineWhichPointFlags bit (bits 0, 8 and 9 are not flags) */
+#define SWPF_ALL_FLAGS	(SWPF_2ND_NEXT_ANCHOR | SWPF_2ND_NEXT_FAR_CONTROL | \
+			 SWPF_2ND_NEXT_CONTROL | SWPF_2ND_PREV_CONTROL | \
+			 SWPF_2ND_PREV_FAR_CONTROL | SWPF_2ND_PREV_ANCHOR | \
+			 SWPF_NEXT_ANCHOR | SWPF_NEXT_FAR_CONTROL | \
+			 SWPF_NEXT_CONTROL | SWPF_ANCHOR_POINT | \
+			 SWPF_PREV_CONTROL | SWPF_PREV_FAR_CONTROL | \
+			 SWPF_PREV_ANCHOR)
+
+/*
+ * SplinePointOnSegment? (splineMath.goc): TRUE if (x, y) is close
+ * enough to the curve from anchorNum.  Not in splineProto.goh yet.
+ */
+Boolean SplinePointOnSegment(SplineCtx *sc, word anchorNum, sword x,
+			     sword y);
+
+/* what the asm kept in cl, ch, dx across ChunkArrayEnum */
+typedef struct {
+    SplineCtx			*OD_sc;
+    SplineOperateType		OD_op;
+    SplineDrawFlags		OD_drawFlags;
+    SplineWhichPointFlags	OD_which;
+} OperateData;
+
+static Boolean SplineOperateOnWhichPoints(SplineCtx *sc, word anchorNum,
+					  SplineOperateType op,
+					  SplineDrawFlags drawFlags,
+					  SplineWhichPointFlags which);
+
+/* the gotos, by bit number of the SplineWhichPointFlags */
+static SplineGotoFunc *const operateMoveTable[16] = {
+    ErrorStubSPC,
+    SplineGotoPrevAnchor,
+    SplineGotoPrevFarControl,
+    SplineGotoPrevControl,
+    StubCLC,				/* anchor */
+    SplineGotoNextControl,
+    SplineGotoNextFarControl,
+    SplineGotoNextAnchor,
+    ErrorStubSPC,
+    ErrorStubSPC,
+    SplineGoto2ndPrevAnchor,
+    SplineGoto2ndPrevFarControl,
+    SplineGoto2ndPrevControl,
+    SplineGoto2ndNextControl,
+    SplineGoto2ndNextFarControl,
+    SplineGoto2ndNextAnchor
+};
+
+/***********************************************************************
+ *		SplineOperateSetup
+ ***********************************************************************
+ * SYNOPSIS:	Clear SDF_STOP_ENUMERATION and call the operation's setup
+ *		routine.  TRUE = do not operate.
+ ***********************************************************************/
+static Boolean
+SplineOperateSetup(SplineCtx *sc, SplineOperateType op,
+		   SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    SplineScratch(sc)->SD_flags &= ~SDF_STOP_ENUMERATION;
+    EC_ERROR_IF(op >= SOT_LAST, ILLEGAL_CALL_TABLE_VALUE);
+    return SplineOperateSetupCalls[op / 2](sc, paramCX, paramDX);
+}
+
+/***********************************************************************
+ *		SplineOperateOnSelectedPoints, SplineOperateOnNewPoints
+ ***********************************************************************
+ * SYNOPSIS:	Operate around each anchor of the selected / new list.
+ * RETURN:	TRUE if the setup refused or an operation stopped the
+ *		enumeration (a mouse hit).
+ ***********************************************************************/
+static Boolean
+SplineOperateOnSelectedPointsCB(void *element, void *enumData)
+{
+    OperateData *od = enumData;
+    word anchorNum = ((SelectedListEntry *) element)->SLE_pointNum;
+
+    ECSplineInstanceAndLMemBlock(od->OD_sc);
+    return SplineOperateOnWhichPoints(od->OD_sc, anchorNum, od->OD_op,
+				      od->OD_drawFlags, od->OD_which);
+}
+
+static Boolean
+SplineOperateOnSelectedOrNew(SplineCtx *sc, ChunkHandle list,
+			     SplineOperateType op,
+			     SplineDrawFlags drawFlags,
+			     SplineWhichPointFlags which,
+			     SplineOperateParam paramCX,
+			     SplineOperateParam paramDX)
+{
+    OperateData od;
+
+    ECSplineInstanceAndLMemBlock(sc);
+
+    if (list == 0) {
+	return FALSE;
+    }
+    if (SplineOperateSetup(sc, op, paramCX, paramDX)) {
+	return TRUE;
+    }
+
+    /* store a "high" point number before starting */
+    SplineSaveAnchorSD(sc, SPLINE_MAX_POINT + 1);
+
+    od.OD_sc = sc;
+    od.OD_op = op;
+    od.OD_drawFlags = drawFlags;
+    od.OD_which = which;
+    return ChunkArrayEnum(SplineChunk(sc, list), &od,
+			  SplineOperateOnSelectedPointsCB);
+}
+
+Boolean
+SplineOperateOnSelectedPoints(SplineCtx *sc, SplineOperateType op,
+			      SplineDrawFlags drawFlags,
+			      SplineWhichPointFlags which,
+			      SplineOperateParam paramCX,
+			      SplineOperateParam paramDX)
+{
+    return SplineOperateOnSelectedOrNew(sc,
+					SplineInst(sc)->VSI_selectedPoints,
+					op, drawFlags, which, paramCX,
+					paramDX);
+}
+
+Boolean
+SplineOperateOnNewPoints(SplineCtx *sc, SplineOperateType op,
+			 SplineDrawFlags drawFlags,
+			 SplineWhichPointFlags which,
+			 SplineOperateParam paramCX,
+			 SplineOperateParam paramDX)
+{
+    return SplineOperateOnSelectedOrNew(sc, SplineInst(sc)->VSI_newPoints,
+					op, drawFlags, which, paramCX,
+					paramDX);
+}
+
+/***********************************************************************
+ *		SplineOperateOnAllPoints, SplineOperateOnRange
+ ***********************************************************************
+ * SYNOPSIS:	Operate around every anchor / every anchor from
+ *		SD_firstPoint to SD_lastPoint.
+ * RETURN:	TRUE as above; SplineOperateOnRange also when the range
+ *		ended before the last point.
+ ***********************************************************************/
+static Boolean
+OperateOnAllOrRange(SplineCtx *sc, SplineOperateType op,
+		    SplineDrawFlags drawFlags, SplineWhichPointFlags which,
+		    SplineOperateParam paramCX, SplineOperateParam paramDX,
+		    Boolean (*callback)(void *element, void *enumData))
+{
+    OperateData od;
+
+    ECSplineInstanceAndPoints(sc);
+
+    if (SplineOperateSetup(sc, op, paramCX, paramDX)) {
+	return TRUE;
+    }
+    od.OD_sc = sc;
+    od.OD_op = op;
+    od.OD_drawFlags = drawFlags;
+    od.OD_which = which;
+    return ChunkArrayEnum(SplinePoints(sc), &od, callback);
+}
+
+static Boolean
+SplineOperateOnAllPointsCB(void *element, void *enumData)
+{
+    OperateData *od = enumData;
+    word anchorNum;
+
+    if (((SplinePointStruct *) element)->SPS_info & PIF_CONTROL) {
+	return FALSE;				/* skip controls */
+    }
+    anchorNum = ChunkArrayPtrToElement(SplinePoints(od->OD_sc), element);
+    return SplineOperateOnWhichPoints(od->OD_sc, anchorNum, od->OD_op,
+				      od->OD_drawFlags, od->OD_which);
+}
+
+Boolean
+SplineOperateOnAllPoints(SplineCtx *sc, SplineOperateType op,
+			 SplineDrawFlags drawFlags,
+			 SplineWhichPointFlags which,
+			 SplineOperateParam paramCX,
+			 SplineOperateParam paramDX)
+{
+    return OperateOnAllOrRange(sc, op, drawFlags, which, paramCX, paramDX,
+			       SplineOperateOnAllPointsCB);
+}
+
+static Boolean
+SplineOperateOnRangeCB(void *element, void *enumData)
+{
+    OperateData *od = enumData;
+    SplineCtx *sc = od->OD_sc;
+    ScratchData *sd;
+    word anchorNum;
+
+    if (((SplinePointStruct *) element)->SPS_info & PIF_CONTROL) {
+	return FALSE;				/* skip controls */
+    }
+    anchorNum = ChunkArrayPtrToElement(SplinePoints(sc), element);
+
+    sd = SplineScratch(sc);
+    if ((sword) anchorNum < (sword) sd->SD_firstPoint) {
+	return FALSE;				/* not there yet */
+    }
+    if ((sword) anchorNum > (sword) sd->SD_lastPoint) {
+	return TRUE;				/* past the range */
+    }
+    return SplineOperateOnWhichPoints(sc, anchorNum, od->OD_op,
+				      od->OD_drawFlags, od->OD_which);
+}
+
+Boolean
+SplineOperateOnRange(SplineCtx *sc, SplineOperateType op,
+		     SplineDrawFlags drawFlags, SplineWhichPointFlags which,
+		     SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    return OperateOnAllOrRange(sc, op, drawFlags, which, paramCX, paramDX,
+			       SplineOperateOnRangeCB);
+}
+
+/***********************************************************************
+ *		SplineOperateOnCurrentPoint
+ ***********************************************************************
+ * SYNOPSIS:	Operate around the anchor of pointNum only.  Only one
+ *		parameter: the setup gets which as its paramDX (asm).
+ ***********************************************************************/
+Boolean
+SplineOperateOnCurrentPoint(SplineCtx *sc, word pointNum,
+			    SplineOperateType op, SplineDrawFlags drawFlags,
+			    SplineWhichPointFlags which,
+			    SplineOperateParam paramCX)
+{
+    ECSplineInstanceAndPoints(sc);
+    ECSplinePoint(sc, pointNum);
+
+    if (SplineOperateSetup(sc, op, paramCX, (SplineOperateParam) which)) {
+	return TRUE;
+    }
+    return SplineOperateOnWhichPoints(sc, SplineGotoAnchor(sc, pointNum),
+				      op, drawFlags, which);
+}
+
+/***********************************************************************
+ *		SplineOperateOnPointCommon
+ ***********************************************************************
+ * SYNOPSIS:	Call the operation on pointNum with the current
+ *		SD_paramCX, SD_paramDX.  TRUE = SDF_STOP_ENUMERATION.
+ ***********************************************************************/
+static Boolean
+SplineOperateOnPointCommon(SplineCtx *sc, word pointNum,
+			   SplineOperateType op, SplineDrawFlags drawFlags)
+{
+    ScratchData *sd;
+    SplineOperateParam paramCX, paramDX;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplinePoint(sc, pointNum);
+    EC_ERROR_IF(op >= SOT_LAST, ILLEGAL_CALL_TABLE_VALUE);
+
+    sd = SplineScratch(sc);
+    paramCX = sd->SD_paramCX;
+    paramDX = sd->SD_paramDX;
+    SplineOperateCalls[op / 2](sc, pointNum, drawFlags, paramCX, paramDX);
+
+    /* the scratch chunk may have moved */
+    return (SplineScratch(sc)->SD_flags & SDF_STOP_ENUMERATION) ? TRUE
+								 : FALSE;
+}
+
+/***********************************************************************
+ *		SplineOperateOnWhichPoints
+ ***********************************************************************
+ * SYNOPSIS:	Store the anchor in SD_anchor; for each set flag of which
+ *		(bit 0 up), go from SD_anchor to that point and operate
+ *		on it.  TRUE = an operation stopped the enumeration.
+ ***********************************************************************/
+static Boolean
+SplineOperateOnWhichPoints(SplineCtx *sc, word anchorNum,
+			   SplineOperateType op, SplineDrawFlags drawFlags,
+			   SplineWhichPointFlags which)
+{
+    word pointNum = anchorNum;
+    word bit = 0;
+    Boolean set;
+
+    EC_ERROR_IF(which & ~SWPF_ALL_FLAGS, ILLEGAL_FLAGS);
+    ECSplineAnchorPoint(sc, anchorNum);
+    ECSplineInstanceAndPoints(sc);
+
+    SplineSaveAnchorSD(sc, anchorNum);
+
+    for (;;) {
+	set = (which & 1) ? TRUE : FALSE;
+	which >>= 1;
+	if (set && !operateMoveTable[bit](sc, &pointNum)) {
+	    if (SplineOperateOnPointCommon(sc, pointNum, op, drawFlags)) {
+		return TRUE;
+	    }
+	}
+	if (which == 0) {
+	    return FALSE;
+	}
+	bit++;
+	pointNum = SplineGetAnchorSD(sc);
+    }
+}
+
+/***********************************************************************
+ *		SplineAddDeltas
+ ***********************************************************************
+ * SYNOPSIS:	SOT_ADD_DELTAS: add ((sword) paramCX, (sword) paramDX)
+ *		to the point.
+ ***********************************************************************/
+void
+SplineAddDeltas(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    SplinePointStruct *p;
+
+    (void) drawFlags;
+    ECSplinePoint(sc, pointNum);
+
+    p = SplinePointPtr(sc, pointNum);
+    p->SPS_point.PWBF_x.WBF_int = (sword) (p->SPS_point.PWBF_x.WBF_int +
+					   (sword) paramCX);
+    p->SPS_point.PWBF_y.WBF_int = (sword) (p->SPS_point.PWBF_y.WBF_int +
+					   (sword) paramDX);
+}
+
+/***********************************************************************
+ *		SplineCheckBeginnerAnchorMove
+ ***********************************************************************
+ * SYNOPSIS:	SOT_CHECK_BEGINNER_ANCHOR_MOVE: draw or erase
+ *		((byte) paramCX: SOT_DRAW or SOT_ERASE) the IM curve of
+ *		the 2nd prev anchor (if the prev anchor has a prev
+ *		control) and of the next anchor (if it has a next
+ *		control).
+ ***********************************************************************/
+static void
+SplineCheckBeginnerAnchorMoveDoIt(SplineCtx *sc, word anchorNum,
+				  SplineOperateParam paramCX)
+{
+    if ((byte) paramCX == SOT_DRAW) {
+	SplineDrawPointCommon(sc, anchorNum, SDF_IM_CURVE, paramCX, 0);
+    } else {
+	SplineErasePointCommon(sc, anchorNum, SDF_IM_CURVE, paramCX, 0);
+    }
+}
+
+void
+SplineCheckBeginnerAnchorMove(SplineCtx *sc, word pointNum,
+			      SplineDrawFlags drawFlags,
+			      SplineOperateParam paramCX,
+			      SplineOperateParam paramDX)
+{
+    word anchorNum, controlNum;
+
+    (void) drawFlags;
+    (void) paramDX;
+
+    anchorNum = pointNum;
+    if (!SplineGotoPrevAnchor(sc, &anchorNum)) {
+	controlNum = anchorNum;
+	if (!SplineGotoPrevControl(sc, &controlNum)) {
+	    /* Kept: a failure here leaves the prev anchor */
+	    (void) SplineGotoPrevAnchor(sc, &anchorNum);
+	    SplineCheckBeginnerAnchorMoveDoIt(sc, anchorNum, paramCX);
+	}
+    }
+
+    anchorNum = pointNum;
+    if (SplineGotoNextAnchor(sc, &anchorNum)) {
+	return;
+    }
+    controlNum = anchorNum;
+    if (SplineGotoNextControl(sc, &controlNum)) {
+	return;
+    }
+    SplineCheckBeginnerAnchorMoveDoIt(sc, anchorNum, paramCX);
+}
+
+/***********************************************************************
+ *		SplineModifyInfoFlags
+ ***********************************************************************
+ * SYNOPSIS:	SOT_MODIFY_INFO_FLAGS: clear the info bits (byte) paramCX,
+ *		then set (byte) (paramCX >> 8) (in that order: setting an
+ *		etype needs its bits cleared first).
+ ***********************************************************************/
+void
+SplineModifyInfoFlags(SplineCtx *sc, word pointNum,
+		      SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		      SplineOperateParam paramDX)
+{
+    SplinePointStruct *p;
+
+    (void) drawFlags;
+    (void) paramDX;
+    ECSplinePoint(sc, pointNum);
+    EC_ERROR_IF(pointNum >= SplineNumPoints(sc),
+		ILLEGAL_SPLINE_POINT_NUMBER);
+    EC_ERROR_IF((word) paramCX & ((PIF_CONTROL << 8) | PIF_CONTROL),
+		ILLEGAL_MODIFY_FLAGS);
+
+    p = SplinePointPtr(sc, pointNum);
+    p->SPS_info &= (byte) ~(byte) paramCX;
+    p->SPS_info |= (byte) (paramCX >> 8);
+
+    ECSplinePoint(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineTransformPoint
+ ***********************************************************************
+ * SYNOPSIS:	SOT_TRANSFORM_POINT: transform the point by the GState
+ *		(GStateHandle) paramCX, rounded to WBFixed.
+ ***********************************************************************/
+void
+SplineTransformPoint(SplineCtx *sc, word pointNum,
+		     SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		     SplineOperateParam paramDX)
+{
+    SplinePointStruct *p;
+    PointWWFixed result;
+    WWFixedAsDWord x, y;
+
+    (void) drawFlags;
+    (void) paramDX;
+
+    p = SplinePointPtr(sc, pointNum);
+    x = SWBFToWWF(&p->SPS_point.PWBF_x);
+    y = SWBFToWWF(&p->SPS_point.PWBF_y);
+
+    GrTransformWWFixed((GStateHandle) paramCX, x, y, &result);
+
+    x = ((dword) (word) result.PF_x.WWF_int << 16) | result.PF_x.WWF_frac;
+    y = ((dword) (word) result.PF_y.WWF_int << 16) | result.PF_y.WWF_frac;
+    p = SplinePointPtr(sc, pointNum);
+    SWBFFromWWF(&p->SPS_point.PWBF_x, x);
+    SWBFFromWWF(&p->SPS_point.PWBF_y, y);
+}
+
+/***********************************************************************
+ *		SplineAddToNew
+ ***********************************************************************
+ * SYNOPSIS:	SOT_ADD_TO_NEW: put the point into the new-points list.
+ ***********************************************************************/
+void
+SplineAddToNew(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+	       SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+    ECSplineInstanceAndLMemBlock(sc);
+
+    SplineInsertInList(sc, SplineInst(sc)->VSI_newPoints, pointNum);
+}
+
+/***********************************************************************
+ *		SplineSelectPoint
+ ***********************************************************************
+ * SYNOPSIS:	SOT_SELECT_POINT: set the anchor's selected bit, put it
+ *		into the selected list, SES_SELECT_STATE_CHANGED.
+ ***********************************************************************/
+void
+SplineSelectPointFar(SplineCtx *sc, word anchorNum)
+{
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    SplinePointPtr(sc, anchorNum)->SPS_info |= APIF_SELECTED;
+    SplineInsertInList(sc, SplineInst(sc)->VSI_selectedPoints, anchorNum);
+    SplineInst(sc)->VSI_editState |= SES_SELECT_STATE_CHANGED;
+}
+
+void
+SplineSelectPoint(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		  SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+    SplineSelectPointFar(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineStoreLengthOfCurve
+ ***********************************************************************
+ * SYNOPSIS:	SOT_STORE_LENGTH_IN_ARRAY: insert {pointNum, length of
+ *		its curve} at the start of the chunk array
+ *		^l(MemHandle) paramCX:(ChunkHandle) paramDX, unless the
+ *		length is zero.  The array's block is locked by the
+ *		caller; it may be the points block.
+ ***********************************************************************/
+void
+SplineStoreLengthOfCurve(SplineCtx *sc, word pointNum,
+			 SplineDrawFlags drawFlags,
+			 SplineOperateParam paramCX,
+			 SplineOperateParam paramDX)
+{
+    word length;
+    optr array;
+    LengthStruct *ls;
+
+    (void) drawFlags;
+    ECSplineInstanceAndLMemBlock(sc);
+
+    length = SplineGetLengthOfCurrentCurve(sc, pointNum);
+    if (length != 0) {
+	array = ConstructOptr((MemHandle) paramCX, (ChunkHandle) paramDX);
+	ls = ChunkArrayInsertAt(array, ChunkArrayElementToPtr(array, 0, NULL),
+				sizeof(LengthStruct));
+	ls->LS_pointNum = pointNum;
+	ls->LS_length = length;
+    }
+
+    ECSplineInstanceAndLMemBlock(sc);
+}
+
+/***********************************************************************
+ *		SplineCheckHitSegment, SplineCheckHitPoint
+ ***********************************************************************
+ * SYNOPSIS:	SOT_CHECK_MOUSE_HIT_SEGMENT / SOT_CHECK_MOUSE_HIT: if the
+ *		curve from the point / the point is at ((sword) paramCX,
+ *		(sword) paramDX), store the point in SD_pointNum and stop
+ *		the enumeration.
+ ***********************************************************************/
+static void
+SplineCheckHitCommon(SplineCtx *sc, word pointNum, Boolean hit)
+{
+    ScratchData *sd;
+
+    if (hit) {
+	sd = SplineScratch(sc);
+	sd->SD_pointNum = pointNum;
+	sd->SD_flags |= SDF_STOP_ENUMERATION;
+    }
+}
+
+void
+SplineCheckHitSegment(SplineCtx *sc, word pointNum,
+		      SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		      SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    SplineCheckHitCommon(sc, pointNum,
+			 SplinePointOnSegment(sc, pointNum, (sword) paramCX,
+					      (sword) paramDX));
+}
+
+void
+SplineCheckHitPoint(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		    SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    SplineCheckHitCommon(sc, pointNum,
+			 SplinePointAtCXDXFar(sc, pointNum, (sword) paramCX,
+					      (sword) paramDX));
+}
+
+/***********************************************************************
+ *		SplineRemoveExtraControls
+ ***********************************************************************
+ * SYNOPSIS:	SOT_REMOVE_EXTRA_CONTROLS: delete the control if
+ *		|dx| + |dy| to its anchor is below (word) paramCX (signed
+ *		16-bit compare, as the asm).
+ ***********************************************************************/
+void
+SplineRemoveExtraControls(SplineCtx *sc, word pointNum,
+			  SplineDrawFlags drawFlags,
+			  SplineOperateParam paramCX,
+			  SplineOperateParam paramDX)
+{
+    SplinePointStruct *p;
+    sword cx, cy, ax, ay;
+    word anchorNum;
+
+    (void) drawFlags;
+    (void) paramDX;
+    ECSplineControlPoint(sc, pointNum);
+
+    p = SplinePointPtr(sc, pointNum);
+    cx = SWBFRound(&p->SPS_point.PWBF_x);
+    cy = SWBFRound(&p->SPS_point.PWBF_y);
+
+    anchorNum = SplineGotoAnchor(sc, pointNum);
+    p = SplinePointPtr(sc, anchorNum);
+    ax = SWBFRound(&p->SPS_point.PWBF_x);
+    ay = SWBFRound(&p->SPS_point.PWBF_y);
+
+    /* absolute values of the deltas, 16-bit */
+    ax = (sword) (ax - cx);
+    if (ax < 0) {
+	ax = (sword) -ax;
+    }
+    ay = (sword) (ay - cy);
+    if (ay < 0) {
+	ay = (sword) -ay;
+    }
+    ay = (sword) (ay + ax);
+
+    if (ay >= (sword) paramCX) {
+	return;
+    }
+    SplineDeletePoint(sc, pointNum, 0, 0, 0);
+}
+
+/***********************************************************************
+ *		SplineInsertInArray
+ ***********************************************************************
+ * SYNOPSIS:	SOT_INSERT_IN_ARRAY: copy the point into the array
+ *		(ChunkHandle) paramCX of the points block, before element
+ *		(word) paramDX (appended if that is past the end).
+ ***********************************************************************/
+void
+SplineInsertInArray(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		    SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    optr dest;
+    word before = (word) paramDX;
+    SplinePointStruct *d;
+
+    (void) drawFlags;
+    ECSplineInstanceAndPoints(sc);
+
+    dest = SplineChunk(sc, (ChunkHandle) paramCX);
+    if (before < ChunkArrayGetCount(dest)) {
+	d = ChunkArrayInsertAt(dest,
+			       ChunkArrayElementToPtr(dest, before, NULL),
+			       sizeof(SplinePointStruct));
+    } else {
+	d = ChunkArrayAppend(dest, sizeof(SplinePointStruct));
+    }
+    /* the source only now: the insert may have moved the block */
+    memcpy(d, SplinePointPtr(sc, pointNum), sizeof(SplinePointStruct));
+}
+
+/***********************************************************************
+ *		SplineToggleInfoFlags
+ ***********************************************************************
+ * SYNOPSIS:	SOT_TOGGLE_INFO_FLAGS: toggle the info bits (byte)
+ *		paramCX.
+ ***********************************************************************/
+void
+SplineToggleInfoFlags(SplineCtx *sc, word pointNum,
+		      SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		      SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    (void) paramDX;
+    SplinePointPtr(sc, pointNum)->SPS_info ^= (byte) paramCX;
+}
+
+/***********************************************************************
+ *		SplineGetSmoothness, SplineGetNumControls
+ ***********************************************************************
+ * SYNOPSIS:	SOT_GET_SMOOTHNESS / SOT_GET_NUM_CONTROLS: combine the
+ *		anchor's smoothness / number of controls into SD_paramCX
+ *		((word) paramDX = 0: the first anchor).  A mismatch sets
+ *		SD_paramCX to (word) -1 and SD_flags to (only)
+ *		SDF_STOP_ENUMERATION.
+ ***********************************************************************/
+static void
+SplineCombineInParamCX(SplineCtx *sc, word value,
+		       SplineOperateParam paramCX,
+		       SplineOperateParam paramDX)
+{
+    ScratchData *sd = SplineScratch(sc);
+
+    if ((word) paramDX == 0) {
+	sd->SD_paramCX = value;
+	sd->SD_paramDX = TRUE;
+    } else if (value != (word) paramCX) {
+	sd->SD_paramCX = (word) -1;
+	/* Kept: all of SD_flags overwritten */
+	sd->SD_flags = SDF_STOP_ENUMERATION;
+    }
+}
+
+void
+SplineGetSmoothness(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		    SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    SplineCombineInParamCX(sc, (word) (SplinePointPtr(sc, pointNum)->SPS_info
+				       & APIF_SMOOTHNESS),
+			   paramCX, paramDX);
+}
+
+void
+SplineGetNumControls(SplineCtx *sc, word pointNum,
+		     SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		     SplineOperateParam paramDX)
+{
+    word count = 0;
+    word n;
+
+    (void) drawFlags;
+
+    n = pointNum;
+    if (!SplineGotoPrevControlFar(sc, &n)) {
+	count++;
+    }
+    n = pointNum;
+    if (!SplineGotoNextControlFar(sc, &n)) {
+	count++;
+    }
+    SplineCombineInParamCX(sc, count, paramCX, paramDX);
+}
+
+/***********************************************************************
+ *		SplineAddControlsConform
+ ***********************************************************************
+ * SYNOPSIS:	SOT_ADD_CONTROLS_CONFORM: add a prev and a next control a
+ *		quarter of the way from the anchor to the prev / next
+ *		anchor, (3 * anchor + neighbour) / 4.
+ *		Kept: the asm computed x and y as one dword (y low), so a
+ *		carry out of y goes into x, and shifted them unsigned;
+ *		with no next anchor the "next anchor" is the prev one
+ *		(the anchor only if there is no prev anchor either).
+ ***********************************************************************/
+static dword
+PointToDWord(sword x, sword y)		/* movdw cxdx */
+{
+    return ((dword) (word) x << 16) | (word) y;
+}
+
+void
+SplineAddControlsConform(SplineCtx *sc, word pointNum,
+			 SplineDrawFlags drawFlags,
+			 SplineOperateParam paramCX,
+			 SplineOperateParam paramDX)
+{
+    word anchorNum = pointNum, n;
+    sword x, y;
+    dword curAnchor, prevAnchor, nextAnchor, triple, v;
+    sword prevX, prevY, nextX, nextY;
+    SplinePointStruct *p;
+
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+
+    p = SplinePointPtr(sc, anchorNum);
+    x = SWBFRound(&p->SPS_point.PWBF_x);
+    y = SWBFRound(&p->SPS_point.PWBF_y);
+    curAnchor = PointToDWord(x, y);
+
+    n = anchorNum;
+    if (!SplineGotoPrevAnchorFar(sc, &n)) {
+	p = SplinePointPtr(sc, n);
+	x = SWBFRound(&p->SPS_point.PWBF_x);
+	y = SWBFRound(&p->SPS_point.PWBF_y);
+    }
+    prevAnchor = PointToDWord(x, y);
+
+    n = anchorNum;
+    if (!SplineGotoNextAnchorFar(sc, &n)) {
+	p = SplinePointPtr(sc, n);
+	x = SWBFRound(&p->SPS_point.PWBF_x);
+	y = SWBFRound(&p->SPS_point.PWBF_y);
+    }
+    nextAnchor = PointToDWord(x, y);
+
+    /* 3 * curAnchor: each word shifted, then the dword added */
+    triple = PointToDWord((sword) ((word) (curAnchor >> 16) << 1),
+			  (sword) ((word) curAnchor << 1)) + curAnchor;
+
+    v = triple + nextAnchor;
+    nextX = (sword) ((word) (v >> 16) >> 2);
+    nextY = (sword) ((word) v >> 2);
+
+    v = triple + prevAnchor;
+    prevX = (sword) ((word) (v >> 16) >> 2);
+    prevY = (sword) ((word) v >> 2);
+
+    /*
+     * Insert the PREV control.  Unless SRT_OK (it was there, or too
+     * many points), leave its coordinates alone.
+     */
+    if (SplineAddPrevControlFar(sc, &anchorNum) == SRT_OK) {
+	n = anchorNum;
+	if (!SplineGotoPrevControlFar(sc, &n)) {
+	    p = SplinePointPtr(sc, n);
+	    SWBFSetInt(&p->SPS_point.PWBF_x, prevX);
+	    SWBFSetInt(&p->SPS_point.PWBF_y, prevY);
+	}
+    }
+
+    /* now the NEXT control */
+    if (SplineAddNextControlFar(sc, &anchorNum) == SRT_OK) {
+	n = anchorNum;
+	if (!SplineGotoNextControlFar(sc, &n)) {
+	    p = SplinePointPtr(sc, n);
+	    SWBFSetInt(&p->SPS_point.PWBF_x, nextX);
+	    SWBFSetInt(&p->SPS_point.PWBF_y, nextY);
+	}
+    }
+}
+
+/***********************************************************************
+ *		SplineCheckCanDrawAndSaveCXDX
+ ***********************************************************************
+ * The setup of the drawing operations: nothing if the spline cannot be
+ * drawn (TRUE), else the parameters kept in the scratch chunk.
+ */
+Boolean
+SplineCheckCanDrawAndSaveCXDX(SplineCtx *sc, SplineOperateParam paramCX,
+			      SplineOperateParam paramDX)
+{
+    if (SplineCheckCanDraw(sc, paramCX, paramDX))
+	return TRUE;
+    return SplineSaveCXDXToSD(sc, paramCX, paramDX);
+}

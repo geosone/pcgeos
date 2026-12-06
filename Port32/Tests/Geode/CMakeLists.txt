@@ -49,6 +49,8 @@ geos_geode(uivis GP uivis.gp GOC uivis.goc)
 geos_geode(textobj GP textobj.gp GOC textobj.goc)
 # rulers drawn into bitmaps
 geos_geode(rulerobj GP rulerobj.gp GOC rulerobj.goc)
+# splines in a VM file, drawn into bitmaps
+geos_geode(splineobj GP splineobj.gp GOC splineobj.goc)
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the flow object between the input manager and two geodes

@@ -1,0 +1,213 @@
+/*
+ * splineMode.goc -- after splineMode.asm: the spline's modes
+ * (MSG_SPLINE_SET_MODE, MSG_SPLINE_GET_MODE,
+ * MSG_SPLINE_NOTIFY_CREATE_MODE_DONE) and the routines that enter and
+ * leave each mode (SplineSetModeCalls, SplineLeaveModeCalls).
+ */
+@include "splineInt.goh"
+
+/* the number of SplineMode values (the asm's "SplineMode" as a count) */
+#define SPLINE_MODE_COUNT	(SM_INACTIVE + 1)
+
+/***********************************************************************
+ *		SplineSetMode	MSG_SPLINE_SET_MODE
+ ***********************************************************************
+ * Leave the old mode, enter the new one.  Nothing if the mode does not
+ * change.
+ */
+@extern method VisSplineClass, MSG_SPLINE_SET_MODE
+{
+    SplineCtx sc;
+    SplineMode oldMode;
+
+    EC_ERROR_IF(splineMode >= SPLINE_MODE_COUNT, ILLEGAL_SPLINE_MODE);
+
+    oldMode = (SplineMode) (pself->VSI_state & SS_MODE);
+    if (oldMode == splineMode)
+	return;
+
+    /* a gstate, as we'll need to do some drawing */
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    SplineLeaveModeCalls[oldMode](&sc);
+    SplineSetMode(&sc, splineMode);
+    SplineSetModeCalls[splineMode](&sc);
+
+    SplineDestroyGState(&sc);
+    SplineUpdateUI(&sc, UPDATE_ALL);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineNotifyCreateModeDone
+ *		MSG_SPLINE_NOTIFY_CREATE_MODE_DONE
+ ***********************************************************************
+ * The default handler switches to inactive mode.
+ */
+@extern method VisSplineClass, MSG_SPLINE_NOTIFY_CREATE_MODE_DONE
+{
+    @call oself::MSG_SPLINE_SET_MODE(SM_INACTIVE);
+}
+
+/***********************************************************************
+ *		SplineGetMode	MSG_SPLINE_GET_MODE
+ ***********************************************************************/
+@extern method VisSplineClass, MSG_SPLINE_GET_MODE
+{
+    return (SplineMode) (pself->VSI_state & SS_MODE);
+}
+
+/***********************************************************************
+ *		SplineInactiveMode
+ ***********************************************************************
+ * Go into "inactive" mode, where the spline's points aren't drawn and
+ * nothing is selected.
+ */
+void
+SplineInactiveMode(SplineCtx *sc)
+{
+    SplineSetActionType(sc, AT_SELECT_NOTHING);
+    SplineUnselectAll(sc);
+    SplineEraseInvertModeStuff(sc);
+}
+
+/***********************************************************************
+ *		SplineCreateMode
+ ***********************************************************************
+ * Enter one of the create modes.  The scratch chunk persists all
+ * through create mode (it keeps the mouse position between events),
+ * and the spline grabs the mouse.
+ */
+void
+SplineCreateMode(SplineCtx *sc)
+{
+    SplineUnselectAll(sc);
+    SplineDrawInvertModeStuff(sc);
+
+    SplineScratch(sc)->SD_refCount++;
+    VisGrabMouse(sc->SC_obj);
+}
+
+/***********************************************************************
+ *		SplineEditModeCommon
+ ***********************************************************************
+ * Common code for entering one of the edit modes: the scratch chunk
+ * persists until the edit mode is left.
+ */
+static void
+SplineEditModeCommon(SplineCtx *sc)
+{
+    SplineScratch(sc)->SD_refCount++;
+    SplineDrawInvertModeStuff(sc);
+}
+
+/***********************************************************************
+ *		SplineAdvancedEditMode
+ ***********************************************************************
+ * Make all anchors SEMI_SMOOTH, then enter the edit mode.
+ */
+void
+SplineAdvancedEditMode(SplineCtx *sc)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    SplineOperateOnAllPoints(sc, SOT_MODIFY_INFO_FLAGS, 0,
+			     SWPF_ANCHOR_POINT,
+			     (ST_SEMI_SMOOTH << 8) | APIF_SMOOTHNESS, 0);
+    SplineEditModeCommon(sc);
+}
+
+/***********************************************************************
+ *		SplineBeginnerEditMode
+ ***********************************************************************
+ * Make all anchors AUTO_SMOOTH, turn a selected segment into a
+ * selected anchor, redraw the invert-mode stuff.
+ */
+void
+SplineBeginnerEditMode(SplineCtx *sc)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    SplineOperateOnAllPoints(sc, SOT_MODIFY_INFO_FLAGS, 0,
+			     SWPF_ANCHOR_POINT,
+			     (ST_AUTO_SMOOTH << 8) | APIF_SMOOTHNESS, 0);
+
+    /* from ADVANCED_EDIT with a selected segment: select the anchor */
+    if (SplineGetActionType(sc) == AT_SELECT_SEGMENT)
+	SplineSetActionType(sc, AT_SELECT_ANCHOR);
+
+    /* erase whatever was drawn before; the edit mode redraws it */
+    SplineEraseInvertModeStuff(sc);
+    SplineEditModeCommon(sc);
+}
+
+/***********************************************************************
+ *		SplineLeaveCreateMode
+ ***********************************************************************
+ * Leave the current create mode: stop following the mouse, no action,
+ * count the scratch chunk down (it goes at the end of the method),
+ * release the mouse.
+ */
+void
+SplineLeaveCreateMode(SplineCtx *sc)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    SplineDrawFromLastAnchorToMouse(sc);
+    SplineSetActionType(sc, AT_NONE);
+
+    SplineScratch(sc)->SD_refCount--;
+    VisReleaseMouse(sc->SC_obj);
+}
+
+/***********************************************************************
+ *		SplineLeaveBeginnerSplineCreateMode
+ ***********************************************************************
+ * Leave create mode, then replace the invert-mode curve to the last
+ * anchor by a normal one.
+ */
+void
+SplineLeaveBeginnerSplineCreateMode(SplineCtx *sc)
+{
+    word anchor;
+
+    SplineLeaveCreateMode(sc);
+    SplineSetInvertMode(sc);
+
+    if (SplineGotoLastAnchor(sc, &anchor))
+	return;
+
+    /* erase the IM curve */
+    SplineOperateOnCurrentPoint(sc, anchor, SOT_ERASE, SDF_IM_CURVE,
+				SWPF_PREV_ANCHOR, 0);
+
+    /* draw the normal curve */
+    SplineSetNormalAttributes(sc);
+    SplineOperateOnCurrentPoint(sc, anchor, SOT_DRAW, SDF_CURVE,
+				SWPF_PREV_ANCHOR, 0);
+}
+
+/***********************************************************************
+ *		SplineLeaveEditMode
+ ***********************************************************************
+ * Leave one of the edit modes: no action, count the scratch chunk
+ * down.
+ */
+void
+SplineLeaveEditMode(SplineCtx *sc)
+{
+    SplineSetActionType(sc, AT_NONE);
+    SplineScratch(sc)->SD_refCount--;
+}
+
+/***********************************************************************
+ *		StubSUC
+ ***********************************************************************
+ * Leaving the inactive mode: nothing.
+ */
+void
+StubSUC(SplineCtx *sc)
+{
+    (void) sc;
+}

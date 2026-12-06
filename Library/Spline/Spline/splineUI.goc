@@ -1,0 +1,285 @@
+/*
+ * splineUI.goc -- after splineUI.asm: the notifications of the spline
+ * controllers (marker shape, point, polyline, smoothness, open/close)
+ * and of the edit control, generated into blocks and sent to the
+ * application's GCN lists.  Several splines may add to the same blocks
+ * (SNSF_STRUCTURE_INITIALIZED): differing values become -1, differing
+ * state bits are collected.
+ */
+@include "splineInt.goh"
+@include <Objects/gEditCC.goh>
+
+/* the asm's BooleanByte */
+#define BB_FALSE	0
+#define BB_TRUE		0xff
+
+/* MSG_SPLINE_BEGIN_UPDATE_UI */
+@extern method VisSplineClass, MSG_SPLINE_BEGIN_UPDATE_UI
+{
+    SplineCtx sc;
+
+    SplineMethodCommonReadOnly(oself, &sc);
+    SplineUpdateUI(&sc, flags);
+    SplineEndmCommon(&sc);
+}
+
+/* SplineUpdateUI: MSG_SPLINE_GENERATE_NOTIFY to send after generation
+ * to the application's GCN lists, or, while suspended, later */
+void SplineUpdateUI(SplineCtx *sc, SplineGenerateNotifyFlags flags)
+{
+    SplineGenerateNotifyParams p;
+    VisSplineInstance *inst;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    EC_ERROR_IF(flags & ~UPDATE_ALL,
+		SPLINE_BAD_SPLINE_GENERATE_NOTIFY_FLAGS);
+    inst = SplineInst(sc);
+    if (inst->VSI_suspendCount) {
+	inst->VSI_unSuspendFlags |= SUSF_UPDATE_UI;
+	return;
+    }
+    /* (the asm left the blocks as stack garbage: not read without
+     * SNSF_STRUCTURE_INITIALIZED) */
+    memset(&p, 0, sizeof(p));
+    p.SGNP_notificationFlags = flags;
+    p.SGNP_sendFlags = SNSF_SEND_AFTER_GENERATION |
+		       SNSF_UPDATE_APP_TARGET_GCN_LISTS;
+    @call SplineSelf(sc)::MSG_SPLINE_GENERATE_NOTIFY(&p);
+}
+
+/***********************************************************************
+ *		Filling the blocks
+ ***********************************************************************/
+
+/* UpdateByteEtype, UpdateWordEtype: the value, or -1 if a previous
+ * spline gave another */
+static void UpdateByteEtype(byte *dest, byte val, SplineNotifySendFlags sf)
+{
+    if (!(sf & SNSF_STRUCTURE_INITIALIZED))
+	*dest = val;
+    else if (*dest != val)
+	*dest = 0xff;
+}
+
+static void UpdateWordEtype(word *dest, word val, SplineNotifySendFlags sf)
+{
+    if (!(sf & SNSF_STRUCTURE_INITIALIZED))
+	*dest = val;
+    else if (*dest != val)
+	*dest = 0xffff;
+}
+
+/* UpdateByteFlags: the flags, or the bits differing from the previous
+ * spline's into *diffs */
+static void UpdateByteFlags(byte *dest, byte *diffs, byte val,
+			    SplineNotifySendFlags sf)
+{
+    if (!(sf & SNSF_STRUCTURE_INITIALIZED))
+	*dest = val;
+    else
+	*diffs |= (byte) (val ^ *dest);
+}
+
+static void SplineUpdateMarkerShape(optr oself, void *block,
+				    SplineNotifySendFlags sf)
+{
+    MarkerNotificationBlock *nb = block;
+
+    UpdateByteEtype(&nb->MNB_markerShape,
+		    SplineInstOf(oself)->VSI_markerShape, sf);
+}
+
+/* FillInPointNotificationBlock: mode, action, number of selected
+ * anchors, number of controls around them (-1: mixed) */
+static void FillInPointNotificationBlock(optr oself,
+					 SplinePointNotificationBlock *nb,
+					 SplineNotifySendFlags sf)
+{
+    VisSplineInstance *p;
+    SplineCtx sc;
+    word count;
+    byte numControls;
+
+    ECCheckSplineDSSI(oself);
+    p = SplineInstOf(oself);
+    UpdateByteEtype(&nb->SPNB_mode, p->VSI_state & SS_MODE, sf);
+    UpdateByteEtype(&nb->SPNB_actionType, p->VSI_editState & SES_ACTION,
+		    sf);
+
+    SplineMethodCommonReadOnly(oself, &sc);
+    /* (cl -1, ch 0: the offset of SPNB_actionType left in the asm's ch) */
+    SplineOperateOnSelectedPoints(&sc, SOT_GET_NUM_CONTROLS, 0,
+				  SWPF_ANCHOR_POINT, 0x00ff, 0);
+    count = ChunkArrayGetCount(SplineChunk(&sc,
+				SplineInst(&sc)->VSI_selectedPoints));
+    numControls = (byte) SplineScratch(&sc)->SD_paramCX;
+    SplineEndmCommon(&sc);
+
+    UpdateWordEtype(&nb->SPNB_numSelected, count, sf);
+    UpdateByteEtype(&nb->SPNB_numControls, numControls, sf);
+}
+
+static void SplineUpdatePointOrPolyline(optr oself, void *block,
+					SplineNotifySendFlags sf)
+{
+    FillInPointNotificationBlock(oself, block, sf);
+}
+
+/* SplineUpdateSmoothness: also the smoothness of the selected anchors
+ * (-1: mixed or none) */
+static void SplineUpdateSmoothness(optr oself, void *block,
+				   SplineNotifySendFlags sf)
+{
+    SplinePointNotificationBlock *nb = block;
+    SplineCtx sc;
+    byte smooth;
+
+    FillInPointNotificationBlock(oself, nb, sf);
+    ECCheckSplineDSSI(oself);
+    SplineMethodCommonReadOnly(oself, &sc);
+    SplineOperateOnSelectedPoints(&sc, SOT_GET_SMOOTHNESS, 0,
+				  SWPF_ANCHOR_POINT, 0xffff, 0);
+    smooth = (byte) SplineScratch(&sc)->SD_paramCX;
+    SplineEndmCommon(&sc);
+    UpdateByteEtype(&nb->SPNB_smoothness, smooth, sf);
+}
+
+static void SplineUpdateOpenClose(optr oself, void *block,
+				  SplineNotifySendFlags sf)
+{
+    SplineOpenCloseNotificationBlock *nb = block;
+
+    UpdateByteFlags(&nb->SOCNB_state, &nb->SOCNB_stateDiffs,
+		    SplineInstOf(oself)->VSI_state, sf);
+}
+
+/* SplineUpdateEditControl: deletable; select all only in the edit
+ * modes; not clipboardable, nothing to paste */
+static void SplineUpdateEditControl(optr oself, void *block,
+				    SplineNotifySendFlags sf)
+{
+    NotifySelectStateChange *nb = block;
+    SplineMode m = SplineInstOf(oself)->VSI_state & SS_MODE;
+
+    (void) sf;
+    nb->NSSC_selectionType = SDT_GRAPHICS;
+    nb->NSSC_pasteable = BB_FALSE;
+    nb->NSSC_clipboardableSelection = BB_FALSE;
+    nb->NSSC_deleteableSelection = BB_TRUE;
+    nb->NSSC_selectAllAvailable = (m == SM_BEGINNER_EDIT ||
+				   m == SM_ADVANCED_EDIT) ? BB_TRUE
+							  : BB_FALSE;
+}
+
+typedef void SplineUpdateFunc(optr oself, void *block,
+			      SplineNotifySendFlags sf);
+
+typedef struct {
+    SplineUpdateFunc	*UTE_routine;
+    word		UTE_size;
+    word		UTE_gcnListType;
+    word		UTE_notificationType;
+} UpdateTableEntry;
+
+/* in the order of the SplineGenerateNotifyFlags, high bit first */
+static const UpdateTableEntry UpdateTable[] = {
+    {SplineUpdateMarkerShape, sizeof(MarkerNotificationBlock),
+     GAGCNLT_APP_TARGET_NOTIFY_SPLINE_MARKER_SHAPE,
+     GWNT_SPLINE_MARKER_SHAPE},
+    {SplineUpdatePointOrPolyline, sizeof(SplinePointNotificationBlock),
+     GAGCNLT_APP_TARGET_NOTIFY_SPLINE_POINT, GWNT_SPLINE_POINT},
+    {SplineUpdatePointOrPolyline, sizeof(SplinePointNotificationBlock),
+     GAGCNLT_APP_TARGET_NOTIFY_SPLINE_POLYLINE, GWNT_SPLINE_POLYLINE},
+    {SplineUpdateSmoothness, sizeof(SplinePointNotificationBlock),
+     GAGCNLT_APP_TARGET_NOTIFY_SPLINE_SMOOTHNESS, GWNT_SPLINE_SMOOTHNESS},
+    {SplineUpdateOpenClose, sizeof(SplineOpenCloseNotificationBlock),
+     GAGCNLT_APP_TARGET_NOTIFY_SPLINE_OPEN_CLOSE_CHANGE,
+     GWNT_SPLINE_OPEN_CLOSE_CHANGE},
+    /* (the asm allocated sizeof(SplineOpenCloseNotificationBlock)) */
+    {SplineUpdateEditControl, sizeof(NotifySelectStateChange),
+     GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE,
+     GWNT_SELECT_STATE_CHANGE}
+};
+
+#define UPDATE_TABLE_ENTRIES (sizeof(UpdateTable) / sizeof(UpdateTable[0]))
+
+/* SplineCallGenNotify: the block of entry e (made if block is 0: zeroed,
+ * sharable, one reference) filled in; nothing with SNSF_NULL_STATUS */
+static MemHandle SplineCallGenNotify(optr oself, word e, MemHandle block,
+				     SplineNotifySendFlags sf)
+{
+    ECCheckSplineDSSI(oself);
+    if (sf & SNSF_NULL_STATUS)
+	return block;
+    if (!block) {
+	block = MemAlloc(UpdateTable[e].UTE_size, HF_DYNAMIC | HF_SHARABLE,
+			 HAF_ZERO_INIT | HAF_NO_ERR);
+	MemInitRefCount(block, 1);
+    }
+    UpdateTable[e].UTE_routine(oself, MemLock(block), sf);
+    MemUnlock(block);
+    return block;
+}
+
+/* SplineUpdateAppGCNList: the status of entry e's list set to block
+ * (0: cleared, unless the status is transitioning) by the process */
+static void SplineUpdateAppGCNList(word e, MemHandle block)
+{
+    EventHandle ev;
+    GCNListSendFlags flags = GCNLSF_SET_STATUS;
+
+    MemIncRefCount(block);
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS,
+				UpdateTable[e].UTE_notificationType, block);
+    if (!block)
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(flags, ev, block,
+				UpdateTable[e].UTE_gcnListType,
+				MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * MSG_SPLINE_GENERATE_NOTIFY: for each type named in the flags (all with
+ * SNSF_NULL_STATUS) generate the block (unless SNSF_SEND_ONLY) and send
+ * it (SNSF_SEND_AFTER_GENERATION, SNSF_SEND_ONLY).  The blocks and
+ * SNSF_STRUCTURE_INITIALIZED go back in the parameters (a relayer, the
+ * GrObj body, passes them on to the next spline).
+ */
+@extern method VisSplineClass, MSG_SPLINE_GENERATE_NOTIFY
+{
+    SplineGenerateNotifyParams *gp = params;
+    SplineGenerateNotifyFlags notifFlags = gp->SGNP_notificationFlags;
+    SplineNotifySendFlags sendFlags = gp->SGNP_sendFlags;
+    MemHandle block;
+    word e;
+
+    EC_ERROR_IF(notifFlags & ~UPDATE_ALL,
+		SPLINE_BAD_SPLINE_GENERATE_NOTIFY_FLAGS);
+    gp->SGNP_sendFlags |= SNSF_STRUCTURE_INITIALIZED;
+
+    for (e = 0; e < UPDATE_TABLE_ENTRIES; e++) {
+	if (!(sendFlags & SNSF_NULL_STATUS)) {
+	    Boolean set = (notifFlags & 0x8000) != 0;
+
+	    notifFlags = (SplineGenerateNotifyFlags) (notifFlags << 1);
+	    if (!set)
+		continue;
+	}
+	block = (sendFlags & SNSF_STRUCTURE_INITIALIZED) ?
+		gp->SGNP_notificationBlocks[e] : NullHandle;
+	if (!(sendFlags & SNSF_SEND_ONLY))
+	    block = SplineCallGenNotify(oself, e, block, sendFlags);
+	gp->SGNP_notificationBlocks[e] = block;
+	if (!(sendFlags & (SNSF_SEND_AFTER_GENERATION | SNSF_SEND_ONLY)))
+	    continue;
+#if ERROR_CHECK
+	gp->SGNP_notificationBlocks[e] = (MemHandle) 0xcccc;
+#endif
+	if (sendFlags & SNSF_UPDATE_APP_TARGET_GCN_LISTS)
+	    SplineUpdateAppGCNList(e, block);
+	/* our reference (the one of the allocation) */
+	MemDecRefCount(block);
+    }
+}

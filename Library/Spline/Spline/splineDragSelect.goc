@@ -1,0 +1,249 @@
+/*
+ * splineDragSelect.goc -- after splineDragSelect.asm:
+ * MSG_META_DRAG_SELECT (in advanced create mode, add controls to the
+ * new anchor and move its next control; in the edit modes, turn the
+ * select action into the move action) and the begin of each kind of
+ * move.
+ */
+@include "splineInt.goh"
+
+/* the number of SplineMode values */
+#define SPLINE_MODE_COUNT	(SM_INACTIVE + 1)
+
+/***********************************************************************
+ *		SplineDragSelect	MSG_META_DRAG_SELECT
+ ***********************************************************************/
+@extern method VisSplineClass, MSG_META_DRAG_SELECT
+{
+    SplineCtx sc;
+    SplineMode mode;
+    sword x = xPosition, y = yPosition;
+
+    mode = SplineMouseMethodCommon(oself, &sc, &x, &y);
+    EC_ERROR_IF(mode >= SPLINE_MODE_COUNT, ILLEGAL_CALL_TABLE_VALUE);
+    SplineDragSelectCalls[mode](&sc, x, y, inputState);
+    SplineEndmCommon(&sc);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		SplineDSAdvancedCreate
+ ***********************************************************************
+ * Prepare a control move: very smooth controls around the action
+ * anchor, its next control the action point (AT_MOVE_CONTROL).
+ */
+Boolean
+SplineDSAdvancedCreate(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    word anchor = SplineInst(sc)->VSI_actionPoint;
+
+    (void) x;
+    (void) y;
+    (void) mouseFlags;
+
+    if (SplineAddVerySmoothControlPoints(sc, &anchor) ==
+	SRT_TOO_MANY_POINTS)
+	return FALSE;
+
+    /* to the NEXT control */
+    SplineMakeActionPoint(sc, (word) (anchor + 1), AT_MOVE_CONTROL);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineDSEditModes
+ ***********************************************************************
+ * Convert a "select" action into the "move" action of the same form,
+ * telling UNDO about the pending move.
+ */
+Boolean
+SplineDSEditModes(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    ActionType at;
+
+    (void) y;
+    (void) mouseFlags;
+
+    SplineSetInvertMode(sc);
+
+    at = SplineGetActionType(sc);
+    if (at == AT_NONE)
+	return FALSE;
+
+    EC_ERROR_IF(at > AT_SELECT_NOTHING, ILLEGAL_ACTION_TYPE);
+    if (at > AT_SELECT_NOTHING)
+	return FALSE;
+
+    /* tell UNDO about the pending move (the asm's cx: the mouse x) */
+    SplineInitUndo(sc, UT_MOVE, (word) x);
+
+    SplineBeginMoveCalls[at - AT_SELECT_ANCHOR](sc);
+
+    SplineSetActionType(sc, (ActionType) (at + (AT_MOVE_ANCHOR -
+						AT_SELECT_ANCHOR)));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineBeginMoveSegment
+ ***********************************************************************
+ * Begin a segment move: give the selected anchors a next control and
+ * their next anchors a prev control, copy those to UNDO, erase their
+ * filled handles, set their TEMP flags, make the anchors ST_NONE.
+ */
+void
+SplineBeginMoveSegment(SplineCtx *sc)
+{
+    const SplineWhichPointFlags controls = SWPF_NEXT_CONTROL |
+					   SWPF_NEXT_FAR_CONTROL;
+
+    SplineOperateOnSelectedPoints(sc, SOT_ADD_NEXT_CONTROL, 0,
+				  SWPF_ANCHOR_POINT, 0, 0);
+    SplineOperateOnSelectedPoints(sc, SOT_ADD_PREV_CONTROL, 0,
+				  SWPF_NEXT_ANCHOR, 0, 0);
+
+    /* copy the controls to UNDO */
+    SplineOperateOnSelectedPoints(sc, SOT_COPY_TO_UNDO, 0, controls, 0, 0);
+
+    /* erase the controls' filled handles */
+    SplineOperateOnSelectedPoints(sc, SOT_ERASE, SDF_FILLED_HANDLES,
+				  controls, 0, 0);
+
+    /* set the controls' TEMP flags */
+    SplineOperateOnSelectedPoints(sc, SOT_MODIFY_INFO_FLAGS,
+				  SDF_FILLED_HANDLES, controls,
+				  PIF_TEMP << 8, 0);
+
+    /* smoothness NONE */
+    SplineOperateOnSelectedPoints(sc, SOT_MODIFY_INFO_FLAGS,
+				  SDF_FILLED_HANDLES,
+				  SWPF_ANCHOR_POINT | SWPF_NEXT_ANCHOR,
+				  (ST_NONE << 8) | APIF_SMOOTHNESS, 0);
+}
+
+/***********************************************************************
+ *		SplineBeginMoveAnchor
+ ***********************************************************************
+ * Begin an anchor move: copy the anchors and controls to UNDO, erase
+ * the filled handles, set the TEMP flags.
+ */
+
+/* the points to copy to UNDO, by SplineMode */
+static const SplineWhichPointFlags copyToUndoTable[] = {
+    SWPF_ANCHOR_POINT,			/* SM_BEGINNER_POLYLINE_CREATE */
+    SWP_ANCHOR_ALL_CONTROLS_BEGINNER,	/* SM_BEGINNER_SPLINE_CREATE */
+    SWPF_ANCHOR_POINT,			/* SM_ADVANCED_CREATE */
+    SWP_ANCHOR_ALL_CONTROLS_BEGINNER,	/* SM_BEGINNER_EDIT */
+    SWP_ANCHOR_AND_CONTROLS,		/* SM_ADVANCED_EDIT */
+    0
+};
+
+/* the points to set the TEMP flag of, by SplineMode */
+static const SplineWhichPointFlags tempFlagsTable[] = {
+    SWPF_ANCHOR_POINT,			/* SM_BEGINNER_POLYLINE_CREATE */
+    SWP_ANCHOR_ALL_CONTROLS_BEGINNER,	/* SM_BEGINNER_SPLINE_CREATE */
+    SWPF_ANCHOR_POINT,			/* SM_ADVANCED_CREATE */
+    SWP_ANCHOR_ALL_CONTROLS_BEGINNER,	/* SM_BEGINNER_EDIT */
+    SWP_ANCHOR_AND_CONTROLS,		/* SM_ADVANCED_EDIT */
+    0
+};
+
+void
+SplineBeginMoveAnchor(SplineCtx *sc)
+{
+    /* copy the anchors and controls to UNDO */
+    SplineOperateOnSelectedPoints(sc, SOT_COPY_TO_UNDO, 0,
+				  copyToUndoTable[SplineGetMode(sc)], 0, 0);
+
+    /* erase the filled handles */
+    SplineOperateOnSelectedPoints(sc, SOT_ERASE, SDF_FILLED_HANDLES,
+				  SWP_ANCHOR_AND_CONTROLS, 0, 0);
+
+    /* set the TEMP flags */
+    SplineOperateOnSelectedPoints(sc, SOT_MODIFY_INFO_FLAGS,
+				  SDF_FILLED_HANDLES,
+				  tempFlagsTable[SplineGetMode(sc)],
+				  PIF_TEMP << 8, 0);
+}
+
+/***********************************************************************
+ *		SplineBeginMoveControl
+ ***********************************************************************
+ * Begin a control move: copy the controls to UNDO, keep the other
+ * control's distance (semi or auto smooth), erase the filled handles,
+ * set the controls' TEMP flags.
+ */
+void
+SplineBeginMoveControl(SplineCtx *sc)
+{
+    word control, other;
+    SmoothType smooth;
+    SplineWhichPointFlags which;
+
+    ECSplineInstanceAndLMemBlock(sc);
+
+    control = SplineInst(sc)->VSI_actionPoint;
+    ECSplineControlPoint(sc, control);
+
+    /* copy the controls to UNDO */
+    SplineOperateOnCurrentPoint(sc, control, SOT_COPY_TO_UNDO, 0,
+				SWPF_NEXT_CONTROL | SWPF_PREV_CONTROL, 0);
+
+    /*
+     * Semi or auto smooth: store the distance from the anchor to the
+     * OTHER control, as it must stay constant over all PTR events.
+     */
+    smooth = SplineDetermineSmoothness(sc, control);
+    if (smooth == ST_SEMI_SMOOTH || smooth == ST_AUTO_SMOOTH) {
+	other = control;
+	if (!SplineGotoOtherControlPoint(sc, &other))
+	    SplineStoreControlAnchorDistance(sc, other);
+    }
+
+    /* erase the filled handles */
+    which = SplineSetFlagsForControlMove(sc, control);
+    SplineOperateOnCurrentPoint(sc, control, SOT_ERASE, SDF_FILLED_HANDLES,
+				which, 0);
+
+    /* set the TEMP flags (controls only) */
+    which &= (SplineWhichPointFlags) ~(SWPF_ANCHOR_POINT |
+				       SWPF_PREV_ANCHOR);
+    SplineOperateOnCurrentPoint(sc, control, SOT_MODIFY_INFO_FLAGS,
+				SDF_FILLED_HANDLES, which, PIF_TEMP << 8);
+}
+
+/***********************************************************************
+ *		SplineStoreControlAnchorDistance
+ ***********************************************************************
+ * Store the distance from the control controlNum to its anchor in
+ * SD_distance.
+ */
+void
+SplineStoreControlAnchorDistance(SplineCtx *sc, word controlNum)
+{
+    SplinePointStruct *p;
+    sword cx, cy;
+    word anchor;
+    WWFixedAsDWord dist;
+    ScratchData *sd;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    ECSplineControlPoint(sc, controlNum);
+
+    /* the control's coordinates */
+    p = SplinePointPtr(sc, controlNum);
+    cx = SWBFRound(&p->SPS_point.PWBF_x);
+    cy = SWBFRound(&p->SPS_point.PWBF_y);
+
+    /* minus the anchor's */
+    anchor = SplineGotoAnchor(sc, controlNum);
+    p = SplinePointPtr(sc, anchor);
+    cx = (sword) (cx - SWBFRound(&p->SPS_point.PWBF_x));
+    cy = (sword) (cy - SWBFRound(&p->SPS_point.PWBF_y));
+
+    dist = SplineCalcDistance(cx, cy);
+
+    sd = SplineScratch(sc);
+    sd->SD_distance.WWF_int = (sword) (dist >> 16);
+    sd->SD_distance.WWF_frac = (word) dist;
+}

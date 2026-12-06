@@ -1,0 +1,481 @@
+/*
+ * splineInsertDelete.goc -- after splineInsertDelete.asm: inserting and
+ * deleting points (anchors, controls, ranges) with their undo, and the
+ * low-level insert/append/delete of one point that keeps the selected
+ * and new lists, the action point and the scratch chunk's point numbers
+ * up to date.
+ */
+@include "splineInt.goh"
+
+/***********************************************************************
+ *		SplineMetaDelete
+ ***********************************************************************
+ * MSG_META_DELETE: delete the selected anchors.
+ */
+@extern method VisSplineClass, MSG_META_DELETE
+{
+    (void) pself;
+    (void) @call oself::MSG_SPLINE_DELETE_ANCHORS();
+}
+
+/***********************************************************************
+ *		UpdateUIForInsertOrDelete
+ ***********************************************************************
+ * Update the UI after inserting or deleting points, unless inactive.
+ */
+static void
+UpdateUIForInsertOrDelete(SplineCtx *sc)
+{
+    if (SplineGetMode(sc) == SM_INACTIVE)
+	return;
+    SplineUpdateUI(sc, SGNF_SPLINE_POINT | SGNF_POLYLINE |
+		   SGNF_SMOOTHNESS | SGNF_EDIT);
+}
+
+/***********************************************************************
+ *		SplineDeleteRange
+ ***********************************************************************
+ * MSG_SPLINE_DELETE_RANGE: delete the anchors begin..end (controls
+ * first), recalc the size.
+ */
+@extern method VisSplineClass, MSG_SPLINE_DELETE_RANGE
+{
+    SplineCtx sc;
+    ScratchData *sd;
+
+    (void) pself;
+    SplineMethodCommon(oself, &sc);
+    sd = SplineScratch(&sc);
+    sd->SD_firstPoint = begin;
+    sd->SD_lastPoint = end;
+
+    /* controls first, then the anchors */
+    (void) SplineOperateOnRange(&sc, SOT_DELETE, 0, SWP_CONTROLS, begin,
+				end);
+    (void) SplineOperateOnRange(&sc, SOT_DELETE, 0, SWPF_ANCHOR_POINT,
+				begin, end);
+
+    /* recalc the size (if not suspended) */
+    (void) @call SplineSelf(&sc)::MSG_VIS_RECALC_SIZE(RSA_CHOOSE_OWN_SIZE,
+						      RSA_CHOOSE_OWN_SIZE);
+    UpdateUIForInsertOrDelete(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineInsertAnchors
+ ***********************************************************************
+ * MSG_SPLINE_INSERT_ANCHORS: put an anchor in the middle of every
+ * selected segment and select the new anchors.
+ */
+@extern method VisSplineClass, MSG_SPLINE_INSERT_ANCHORS
+{
+    SplineCtx sc;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    SplineInitUndo(&sc, UT_INSERT_ANCHORS, 0);
+    SplineEraseSelectedPoints(&sc);
+
+    /* the next and next-far controls of every selected anchor to the
+     * undo array, to restore them on an undo */
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_COPY_TO_UNDO, 0,
+					 SWPF_NEXT_CONTROL |
+					 SWPF_NEXT_FAR_CONTROL, 0, 0);
+
+    /* a midpoint subdivision */
+    SplineScratch(&sc)->SD_subdivideParam = 0x8000;
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_SUBDIVIDE_CURVE, 0,
+					 SWPF_ANCHOR_POINT, 0, 0);
+
+    /* the next anchor of every selected point to the new list */
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_ADD_TO_NEW, 0,
+					 SWPF_NEXT_ANCHOR, 0, 0);
+
+    SplineUnselectAll(&sc);
+    SplineSetActionType(&sc, AT_SELECT_ANCHOR);
+
+    /* select the new points */
+    (void) SplineOperateOnNewPoints(&sc, SOT_SELECT_POINT, 0,
+				    SWPF_ANCHOR_POINT, 0, 0);
+    SplineDrawSelectedPoints(&sc);
+    UpdateUIForInsertOrDelete(&sc);
+
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+    return SRT_OK;
+}
+
+/***********************************************************************
+ *		DeleteControlsLow
+ ***********************************************************************
+ * Delete the controls of the selected anchors (copied to the undo
+ * array first).
+ */
+static void
+DeleteControlsLow(SplineCtx *sc)
+{
+    (void) SplineOperateOnSelectedPoints(sc, SOT_INVALIDATE, 0,
+					 SWP_BOTH_CURVES, 0, 0);
+    (void) SplineOperateOnSelectedPoints(sc, SOT_COPY_TO_UNDO, 0,
+					 SWP_CONTROLS, 0, 0);
+    (void) SplineOperateOnSelectedPoints(sc, SOT_DELETE, 0, SWP_CONTROLS,
+					 0, 0);
+}
+
+/***********************************************************************
+ *		SplineDeleteAnchors
+ ***********************************************************************
+ * MSG_SPLINE_DELETE_ANCHORS: delete the selected anchors (undoable:
+ * they and their controls go to the undo array, their prev anchors to
+ * the new list, which becomes the selection).
+ */
+@extern method VisSplineClass, MSG_SPLINE_DELETE_ANCHORS
+{
+    SplineCtx sc;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    SplineEraseSelectedPoints(&sc);
+
+    /* in create mode, erase the mouse sprite */
+    SplineDrawFromLastAnchorToMouse(&sc);
+
+    SplineInitUndo(&sc, UT_DELETE_ANCHORS, 0);
+
+    /* the selected anchors to the undo array (DeleteControlsLow copies
+     * the controls) */
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_COPY_TO_UNDO, 0,
+					 SWPF_ANCHOR_POINT, 0, 0);
+
+    /* the prev anchor of every selected anchor to the new list: what to
+     * invalidate afterwards, and the points of an undo */
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_ADD_TO_NEW, 0,
+					 SWPF_PREV_ANCHOR, 0, 0);
+
+    DeleteControlsLow(&sc);
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_DELETE, 0,
+					 SWPF_ANCHOR_POINT, 0, 0);
+
+    /* the new list to the selected list (the deleted anchors left the
+     * selected list themselves) */
+    (void) SplineOperateOnNewPoints(&sc, SOT_SELECT_POINT, 0,
+				    SWPF_ANCHOR_POINT, 0, 0);
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_INVALIDATE, 0,
+					 SWPF_ANCHOR_POINT, 0, 0);
+
+    SplineDrawSelectedPoints(&sc);
+    SplineDrawFromLastAnchorToMouse(&sc);
+    SplineRecalcVisBounds(&sc);
+    UpdateUIForInsertOrDelete(&sc);
+    /* the asm did not give its GState reference back */
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+    return SRT_OK;
+}
+
+/***********************************************************************
+ *		SplineDeleteControls
+ ***********************************************************************
+ * MSG_SPLINE_DELETE_CONTROLS: delete the controls of the selected
+ * anchors.
+ */
+@extern method VisSplineClass, MSG_SPLINE_DELETE_CONTROLS
+{
+    SplineCtx sc;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    SplineInitUndo(&sc, UT_DELETE_CONTROLS, 0);
+    DeleteControlsLow(&sc);
+
+    SplineRecalcVisBounds(&sc);
+    UpdateUIForInsertOrDelete(&sc);
+    /* the asm did not give its GState reference back */
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+    return SRT_OK;
+}
+
+/***********************************************************************
+ *		SplineInsertControls
+ ***********************************************************************
+ * MSG_SPLINE_INSERT_CONTROLS: give the selected anchors controls,
+ * placed auto-smooth.
+ */
+@extern method VisSplineClass, MSG_SPLINE_INSERT_CONTROLS
+{
+    SplineCtx sc;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    /* invalidate both curves around the selected points */
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_INVALIDATE, 0,
+					 SWP_BOTH_CURVES, 0, 0);
+
+    /* add the controls, placed in a manner pleasing to the eye */
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_ADD_CONTROLS_CONFORM, 0,
+					 SWPF_ANCHOR_POINT, 0, 0);
+    (void) SplineOperateOnSelectedPoints(&sc,
+					 SOT_UPDATE_AUTO_SMOOTH_CONTROLS, 0,
+					 SWPF_ANCHOR_POINT, 0, 0);
+
+    SplineInitUndo(&sc, UT_INSERT_CONTROLS, 0);
+    SplineCopySelectedToNew(&sc);
+
+    /* invalidate again: the new curves may be outside the old ones */
+    (void) SplineOperateOnSelectedPoints(&sc, SOT_INVALIDATE, 0,
+					 SWP_BOTH_CURVES, 0, 0);
+
+    SplineDrawSelectedPoints(&sc);
+    SplineRecalcVisBounds(&sc);
+
+    UpdateUIForInsertOrDelete(&sc);
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+    return SRT_OK;
+}
+
+/***********************************************************************
+ *		SplineInsertAllControls
+ ***********************************************************************
+ * MSG_SPLINE_INSERT_ALL_CONTROLS: a prev and a next control at every
+ * anchor (at the anchor's position).
+ */
+@extern method VisSplineClass, MSG_SPLINE_INSERT_ALL_CONTROLS
+{
+    SplineCtx sc;
+
+    (void) pself;
+    SplineMethodCommon(oself, &sc);
+    (void) SplineOperateOnAllPoints(&sc, SOT_ADD_PREV_CONTROL, 0,
+				    SWPF_ANCHOR_POINT, 0, 0);
+    (void) SplineOperateOnAllPoints(&sc, SOT_ADD_NEXT_CONTROL, 0,
+				    SWPF_ANCHOR_POINT, 0, 0);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineRemoveExtraControlPoints
+ ***********************************************************************
+ * MSG_SPLINE_REMOVE_EXTRA_CONTROL_POINTS: delete the controls closer
+ * than tolerance to their anchors.
+ */
+@extern method VisSplineClass, MSG_SPLINE_REMOVE_EXTRA_CONTROL_POINTS
+{
+    SplineCtx sc;
+
+    (void) pself;
+    SplineMethodCommon(oself, &sc);
+    SplineInvalidate(&sc);
+    (void) SplineOperateOnAllPoints(&sc, SOT_REMOVE_EXTRA_CONTROLS, 0,
+				    SWPF_PREV_CONTROL | SWPF_NEXT_CONTROL,
+				    tolerance, 0);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineFixupReferences
+ ***********************************************************************
+ * After point pointNum was inserted (delta 1) or deleted (delta -1),
+ * fix up the point numbers in the selected and new lists, the action
+ * point, SD_anchor, SD_firstPoint and SD_lastPoint.  Must not allocate
+ * in the points block.
+ */
+typedef struct {
+    word	FC_pointNum;
+    sword	FC_delta;
+    optr	FC_list;
+} FixupCtx;
+
+/* SplineFixupListCB: both lists are decreasing (signed compares, as
+ * the asm): add delta to the entries >= pointNum, delete the entry
+ * == pointNum on a deletion (and stop), stop at the first one below */
+static Boolean
+SplineFixupListCB(void *element, void *enumData)
+{
+    FixupCtx *c = enumData;
+    SelectedListEntry *e = element;
+
+    if ((sword) e->SLE_pointNum < (sword) c->FC_pointNum)
+	return TRUE;
+    if (e->SLE_pointNum == c->FC_pointNum && c->FC_delta < 0) {
+	ChunkArrayDelete(c->FC_list, e);
+	return TRUE;
+    }
+    e->SLE_pointNum = (word) (e->SLE_pointNum + c->FC_delta);
+    return FALSE;
+}
+
+/* FixupPoint: for SD_firstPoint/SD_lastPoint, not real point numbers:
+ * add delta if *p > pointNum */
+static void
+FixupPoint(word *p, word pointNum, sword delta)
+{
+    if ((sword) *p > (sword) pointNum)
+	*p = (word) (*p + delta);
+}
+
+/* FixupPointCheckDelete: add delta if *p >= pointNum, but if the point
+ * itself was deleted, put an illegal point number there */
+static void
+FixupPointCheckDelete(word *p, word pointNum, sword delta)
+{
+    if ((sword) *p < (sword) pointNum)
+	return;
+    if (*p == pointNum && delta < 0) {
+	*p = SPLINE_MAX_POINT + 1;
+	return;
+    }
+    *p = (word) (*p + delta);
+}
+
+static void
+SplineFixupReferences(SplineCtx *sc, word pointNum, sword delta)
+{
+    FixupCtx c;
+    VisSplineInstance *p;
+    ScratchData *sd;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    c.FC_pointNum = pointNum;
+    c.FC_delta = delta;
+
+    /* the selected list */
+    c.FC_list = SplineChunk(sc, SplineInst(sc)->VSI_selectedPoints);
+    (void) ChunkArrayEnum(c.FC_list, &c, SplineFixupListCB);
+
+    /* the new points list */
+    if (SplineInst(sc)->VSI_newPoints) {
+	c.FC_list = SplineChunk(sc, SplineInst(sc)->VSI_newPoints);
+	(void) ChunkArrayEnum(c.FC_list, &c, SplineFixupListCB);
+    }
+
+    p = SplineInst(sc);
+    FixupPointCheckDelete(&p->VSI_actionPoint, pointNum, delta);
+
+    sd = SplineScratch(sc);
+    FixupPointCheckDelete(&sd->SD_anchor, pointNum, delta);
+    FixupPoint(&sd->SD_firstPoint, pointNum, delta);
+    FixupPoint(&sd->SD_lastPoint, pointNum, delta);
+}
+
+/***********************************************************************
+ *		SplineInsertPoint
+ ***********************************************************************
+ * Insert a point at (x, y) (integer coordinates) with the
+ * PointInfoFlags info before pointNum, or append it if pointNum is past
+ * the end; fix up the references.
+ */
+Boolean
+SplineInsertPoint(SplineCtx *sc, word pointNum, sword x, sword y,
+		  byte info, SplinePointStruct **newPoint)
+{
+    optr pts;
+    SplinePointStruct *p;
+
+    ECSplineInstanceAndPoints(sc);
+    if (SplineCheckToAddPoints(sc, 1))
+	return TRUE;
+
+    pts = SplinePoints(sc);
+    if (pointNum < ChunkArrayGetCount(pts)) {
+	p = SplinePointPtr(sc, pointNum);
+	p = ChunkArrayInsertAt(pts, p, sizeof(SplinePointStruct));
+    } else
+	p = ChunkArrayAppend(pts, sizeof(SplinePointStruct));
+
+    SWBFSetInt(&p->SPS_point.PWBF_x, x);
+    SWBFSetInt(&p->SPS_point.PWBF_y, y);
+    p->SPS_info = info;
+
+    /* fix up all the lists with the new point */
+    SplineFixupReferences(sc, pointNum, 1);
+    if (newPoint)
+	*newPoint = p;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineAddPoint
+ ***********************************************************************
+ * Append a point at (x, y) with the PointInfoFlags info.
+ */
+Boolean
+SplineAddPoint(SplineCtx *sc, sword x, sword y, byte info, word *pointNum)
+{
+    optr pts;
+    SplinePointStruct *p;
+
+    ECSplineInstanceAndPoints(sc);
+    if (SplineCheckToAddPoints(sc, 1))
+	return TRUE;
+
+    pts = SplinePoints(sc);
+    p = ChunkArrayAppend(pts, sizeof(SplinePointStruct));
+    SWBFSetInt(&p->SPS_point.PWBF_x, x);
+    SWBFSetInt(&p->SPS_point.PWBF_y, y);
+    p->SPS_info = info;
+    *pointNum = ChunkArrayPtrToElement(pts, p);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineAddAnchor
+ ***********************************************************************
+ * Append an anchor at (x, y) (auto smooth in SM_BEGINNER_SPLINE_CREATE,
+ * else very smooth), make it the action point, and grow the vis bounds
+ * if it lies outside them.
+ */
+Boolean
+SplineAddAnchor(SplineCtx *sc, sword x, sword y, word *pointNum)
+{
+    byte info;
+    word anchor;
+
+    ECSplineInstanceAndPoints(sc);
+    SplineMakeTempCopyOfVisBounds(sc);
+
+    info = SplineGetMode(sc) == SM_BEGINNER_SPLINE_CREATE ?
+	ST_AUTO_SMOOTH : ST_VERY_SMOOTH;
+    if (SplineAddPoint(sc, x, y, info, &anchor))
+	return TRUE;
+
+    SplineMakeActionPoint(sc, anchor, AT_SELECT_ANCHOR);
+    (void) SplineOperateOnCurrentPoint(sc, anchor, SOT_ADD_TO_BOUNDING_BOX,
+				       0, SWPF_ANCHOR_POINT,
+				       (byte) SplineInst(sc)->
+				       VSI_handleSize.BBF_int);
+    SplineDetermineIfTempVisBoundsChanged(sc);
+    *pointNum = anchor;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineDeletePoint
+ ***********************************************************************
+ * SOT_DELETE: delete the point pointNum and fix up the references.
+ */
+void
+SplineDeletePoint(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		  SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    optr pts;
+    word size;
+
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+    ECSplineInstanceAndPoints(sc);
+    pts = SplinePoints(sc);
+    ChunkArrayDelete(pts, ChunkArrayElementToPtr(pts, pointNum, &size));
+    SplineFixupReferences(sc, pointNum, -1);
+}

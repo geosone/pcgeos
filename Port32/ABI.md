@@ -10587,6 +10587,108 @@ Port32:
   the file reopened; the clipboard: no scrap, cut and paste, a header
   not registered).
 
+## 13bl. The spline library (`Library/Spline`)
+
+- **Where:** one `.goc` file per asm file: `Spline/spline*.goc`
+  (VisSplineClass; `splineManager.goc` has the `@classdecl`, the
+  `@extern method` lines of all the others and the `Strings` resource of
+  `splineVariables.def`), `Blend/blend.goc` (`Blend`, exported also as
+  `BLEND`), `UI/ui*.goc` (the five controllers; `uiManager.goc` has
+  their `@classdecl`s). `splineKeyboard.asm` and `splineSelect.asm` hold
+  no code; `splineMove.asm` was never assembled (its routines live in
+  `splineDragSelect`/`splineEndSelect`) and has no C file. The
+  controllers' objects, the marker monikers and their strings come from
+  `UI/uiMain.ui` through `uic -g` (`splineObjs`, with `-DGPC -DGPC_ONLY`
+  as `local.mk` and `MARKER_STD_SIZE=12` for the marker pictures; the
+  prolog `splineUIClasses.goh`). `spline32.gp` keeps the entry numbers
+  of `spline.gp`.
+- **The register model in C.** The asm worked with es:bp = the instance,
+  ds = the locked points block, *ds:si = the points array and the
+  scratch chunk in di. In C a `SplineCtx` (`splineInt.goh`) holds the
+  spline's optr and its points block; `SplineMethodCommon` locks the
+  block and makes the refcounted scratch chunk, `SplineEndmCommon` ends
+  that. Instance and points are dereferenced again after anything that
+  may move a block. The asm's near routines across files are the
+  contract of `splineProto.goh`; the call tables (operations, mouse
+  actions, modes, undo) are arrays of function pointers with one
+  signature per table (`splineData.goc`), the two operation tables of
+  the asm merged into one indexed by `SplineOperateType / 2`. The
+  operation parameters (`SD_paramCX/DX`) are dwords: on Port32 a GState
+  or a block handle goes through them.
+- **Data compatibility.** The points block is document data and stays
+  in the DOS16 layout: `SplinePointStruct` (7 bytes: `WBFixed` x, y,
+  the info byte), the undo element (9 bytes), the line attributes chunk
+  (`SplineLineAttr`, 13 bytes; `graphics.h`'s `LineAttr` has a pad byte
+  on Port32), `AreaAttr` (6 bytes). The transfer format
+  (`MSG_SPLINE_CREATE_TRANSFER_FORMAT`, `SplineVMChainHeader`) writes a
+  54-byte DOS16 image of the object (class and handles 0, no variable
+  data) and paste reads the state, marker shape and bounds at their
+  DOS16 offsets, so clipboard and scrapbook data stay DOS16 data.
+  `VSI_lmemBlock` is relocated by the class (`@reloc`), the reloc
+  handler clears the GState after a read as the asm.
+- **`splineC.goh` changes for Port32:** `GStateHandle` for the asm's
+  `GState` (bp) parameters and `VSI_gstate`; `LineStyle` (was
+  `LineStype`); `MSG_SPLINE_CREATE_TRANSFER_FORMAT` and
+  `..._REPLACE_WITH_TRANSFER_FORMAT` take `VMFileHandle`/`VMBlockHandle`;
+  `MSG_SPLINE_GET_ALL_LENGTHS` takes an optr (block:chunk, cx:dx);
+  `MSG_SPLINE_GENERATE_NOTIFY` takes a pointer (`ss:bp`), so the blocks
+  it fills reach the caller as in the asm; `MSG_SPLINE_INVERT_HOLLOW_
+  HANDLES` takes the GState (bp) as the asm; the parameter of
+  `MSG_OPEN_CLOSE_CONTROL_CHANGE` is `msgToSend` (`message` is the
+  method's own); `BP_vmFileHandle` is a `VMFileHandle`.
+- **Rounding** as the asm macros: `rndwbf` and `rndwwbf` round exactly
+  one half up only for a non-negative value (`SWBFRound`,
+  `SWBFFromWWF`); the fixed point divisions of `splineMath` keep the
+  asm's results on overflow; the square root keeps its rounding.
+- **Not kept** (slips of the asm, fixed minimally):
+  - `MSG_SPLINE_SPLIT` built the new spline's optr from the wrong
+    registers; `MSG_SPLINE_DELETE_ANCHORS`/`_CONTROLS` leaked a GState
+    reference; `SplineInsertUndoInPoints` wrote through a garbage
+    pointer when the insert failed; `MSG_SPLINE_REPLACE_POINTS` used a
+    pointer from before `LMemReAlloc`.
+  - `SplineInitUndoAreaAttr` returns `AUAF_NOTIFY_BEFORE_FREEING` as the
+    freeing handler expects (the asm preserved cx).
+  - The undo chain messages to the process are calls (as TextUndo).
+  - Registers the asm left unset are 0 or the documented value:
+    `MSG_VIS_RECALC_SIZE` gets `RSA_CHOOSE_OWN_SIZE`, the
+    `SplineReturnType` methods return `SRT_OK`, draw flags of some
+    operations are 0 (`SOT_DRAW_AS_DRAWN` draws the real points).
+  - `MSG_META_START_MOVE_COPY` read the mode before es:bp pointed at the
+    instance; table indices past the end of the mouse tables return in
+    the non-EC build.
+  - `SplineCopy` passed a VM block handle as the points block;
+    `MSG_SPLINE_INITIALIZE` with a given block allocated its chunks in
+    the object block; the edit-control notification block had the size
+    of another structure; splines without attribute chunks read through
+    chunk 0.
+  - Reading a GString (`MSG_SPLINE_READ_GSTRING`) took the point count
+    from the first offset (one point off per element); the square root
+    lost a carry above 0x1BD00000 (divide by zero).
+  - `CheckChunkHandle` of the controllers accepted the handle one past
+    the handle table.
+  - `MSG_SPLINE_REVERSE_POINTS` toggled prev/next of the controls in
+    the array it had just freed: the new array's controls are toggled.
+  - Blend placed each step by the bottom of the bounds (the asm takes
+    the top from `MSG_VIS_GET_BOUNDS`) and freed its two temporary VM
+    blocks with `MemFree` (`VMFree` now).
+- **Port32 differences:** `MSG_SPLINE_COPY` copies the object chunk
+  itself (as `visClass.goc`), the kernel has no
+  `MSG_PROCESS_COPY_CHUNK_IN`. The kernel's `MSG_PROCESS_FINAL_BLOCK_
+  FREE` now frees a block of a VM file with `VMFree`, as the asm.
+- **Kept quirks** (among others, in the files' comments): undoing an
+  attribute change only invalidates; the arc tangent search may read one
+  entry past its table (the asm's following code bytes stand in); signed
+  16-bit compares of point numbers; P3 added unsigned to the Bezier
+  coefficient; the smoothness controller's ini key is "polyline".
+
+ctest `library.spline` (`Port32/Tests/Geode/splineobj.goc`, 230
+checks): attributes; points and bounds; drawing into a bitmap (lines,
+fill, Bezier, markers); polygon, star, open/close, reverse, delete,
+controls, smoothness; the transfer format (header, DOS16 points,
+paste, protocol); copy, split, join, lengths; the mouse in beginner
+create and edit modes with undo and redo; Blend; the spline saved to
+its VM file and read back.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

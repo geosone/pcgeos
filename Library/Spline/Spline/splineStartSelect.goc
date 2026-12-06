@@ -1,0 +1,904 @@
+/*
+ * splineStartSelect.goc -- after splineStartSelect.asm: MSG_META_START_SELECT
+ * (add anchors in the create modes, hit-detect and select in the edit
+ * modes), the selection (select, unselect, the selected list), hit
+ * detection, MSG_META_START_MOVE_COPY and MSG_META_SELECT_ALL.
+ */
+@include "splineInt.goh"
+
+/* the number of SplineMode values, of SplineSelectType values and of
+ * ActionType values */
+#define SPLINE_MODE_COUNT	(SM_INACTIVE + 1)
+#define SPLINE_SELECT_TYPE_COUNT (SST_INSIDE_VIS_BOUNDS + 1)
+#define ACTION_TYPE_COUNT	(AT_CREATE_MODE_MOUSE_UP + 1)
+
+static void SplineCalcHandleDimensions(optr oself);
+static void SplineUnselectPoint(SplineCtx *sc, word anchorNum);
+static void SplineModifySelection(SplineCtx *sc, word anchorNum);
+
+/***********************************************************************
+ *		SplineStartSelect	MSG_META_START_SELECT
+ ***********************************************************************
+ * Grab target, focus and mouse, store the mouse position and flags in
+ * the scratch chunk, and do what the mode does with a button press.
+ */
+@extern method VisSplineClass, MSG_META_START_SELECT
+{
+    SplineCtx sc;
+    SplineMode mode;
+    ScratchData *sd;
+    sword x = xPosition, y = yPosition;
+
+    MetaGrabTargetExclLow(oself);	/* gives us a GSTATE */
+    MetaGrabFocusExclLow(oself);
+    VisGrabMouse(oself);
+
+    SplineCalcHandleDimensions(oself);
+
+    mode = SplineMouseMethodCommon(oself, &sc, &x, &y);
+
+    sd = SplineScratch(&sc);
+    sd->SD_mouse.P_x = x;
+    sd->SD_mouse.P_y = y;
+    sd->SD_mouseFlags = inputState;
+
+    EC_ERROR_IF(mode >= SPLINE_MODE_COUNT, ILLEGAL_CALL_TABLE_VALUE);
+    SplineStartSelectCalls[mode](&sc, x, y, inputState);
+
+    SplineEndmCommon(&sc);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		SplineAreWeInCreateMode
+ ***********************************************************************
+ * TRUE = the spline is in one of the create modes (the asm's
+ * SplineAreWeInCreateMode?; also used by splineEndSelect.goc).
+ */
+Boolean
+SplineAreWeInCreateMode(SplineCtx *sc)
+{
+    SplineMode mode = SplineGetMode(sc);
+
+    return (mode == SM_BEGINNER_POLYLINE_CREATE ||
+	    mode == SM_BEGINNER_SPLINE_CREATE ||
+	    mode == SM_ADVANCED_CREATE);
+}
+
+/***********************************************************************
+ *		SplineSSCreateModeCommon
+ ***********************************************************************
+ * Start select in all create modes.  Erase the curve from the last
+ * anchor to the mouse.  A click on the first anchor closes the curve
+ * and ends create mode, a click on the last anchor ends it; otherwise
+ * add an anchor at (x, y).  TRUE = no anchor added: create mode was
+ * left.
+ */
+Boolean
+SplineSSCreateModeCommon(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    word anchor, prev;
+
+    (void) mouseFlags;
+
+    /*
+     * Erase the curve from the last anchor to the mouse, and set the
+     * action type to AT_NONE, so that other procedures will know the
+     * sprite isn't on-screen.
+     */
+    if (SplineGetActionType(sc) == AT_CREATE_MODE_MOUSE_UP) {
+	SplineDrawFromLastAnchorToMouse(sc);
+	SplineSetActionType(sc, AT_NONE);
+    }
+
+    /* the mouse on the first anchor?  (no first anchor: no points) */
+    if (!SplineGotoFirstAnchor(sc, &anchor)) {
+	if (SplinePointAtCXDXFar(sc, anchor, x, y))
+	    goto terminateAndClose;
+
+	/* the mouse on the last anchor? */
+	if (!SplineGotoLastAnchor(sc, &anchor) &&
+	    SplinePointAtCXDXFar(sc, anchor, x, y))
+	    goto terminate;
+    }
+
+    /* add a new anchor at the click; at the maximum leave create mode */
+    if (SplineAddAnchor(sc, x, y, &anchor))
+	goto terminate;
+
+    /*
+     * Hollow handles stay on the first anchor and on the most recent
+     * one, so that the user knows where to click to end the spline.
+     * Select this point.
+     */
+    SplineSelectPointFar(sc, anchor);
+    SplineDrawSelectedPoints(sc);
+
+    /* unselect the previous anchor, if any */
+    prev = anchor;
+    if (!SplineGotoPrevAnchor(sc, &prev))
+	SplineUnselectPoint(sc, prev);
+
+    /* the asm passed the mouse x (cx) as the undo data */
+    SplineInitUndo(sc, UT_ADD_POINT, (word) x);
+
+    SplineSetActionType(sc, AT_SELECT_ANCHOR);
+    ECSplineInstanceAndPoints(sc);
+    return FALSE;			/* a new anchor */
+
+terminateAndClose:
+    /*
+     * We are going to close the curve: erase all the line segments
+     * (still in invert mode).  This fixes parts of the curve being
+     * temporarily outside the bounding box, also when there are only
+     * two distinct anchors (the last and the first overlap).
+     */
+    SplineOperateOnAllPoints(sc, SOT_DRAW, SDF_CURVE, SWPF_PREV_ANCHOR,
+			     (word) x, (word) y);
+    @call SplineSelf(sc)::MSG_SPLINE_CLOSE_CURVE();
+
+terminate:
+    /* unselect the last anchor */
+    if (!SplineGotoLastAnchor(sc, &anchor))
+	SplineUnselectPoint(sc, anchor);
+
+    @call SplineSelf(sc)::MSG_SPLINE_NOTIFY_CREATE_MODE_DONE();
+
+    /*
+     * Nuke the undo stuff: this prevents a crash if the grobj decides
+     * this spline needs to be deleted, and the undo type isn't really
+     * relevant here anyway.
+     */
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+				MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
+
+    ECSplineInstanceAndPoints(sc);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SplineSSBeginnerCreate
+ ***********************************************************************
+ * Start select in beginner (polyline) create mode: draw the anchor,
+ * since the user can't change the shape until the next END SELECT.
+ * If no anchor was added (e.g. a double click on the first point),
+ * don't complete the anchor placement.
+ */
+Boolean
+SplineSSBeginnerCreate(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    if (!SplineSSCreateModeCommon(sc, x, y, mouseFlags))
+	SplineCompleteAnchorPlacement(sc);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineSSBeginnerSplineCreate
+ ***********************************************************************
+ * Start select in beginner spline create mode: add an anchor, then
+ * give it auto-smooth controls.
+ */
+Boolean
+SplineSSBeginnerSplineCreate(SplineCtx *sc, sword x, sword y,
+			     word mouseFlags)
+{
+    word anchor;
+    Boolean none;
+
+    if (SplineSSCreateModeCommon(sc, x, y, mouseFlags))
+	return FALSE;
+
+    /* there is a last anchor: it was just created */
+    none = SplineGotoLastAnchor(sc, &anchor);
+    EC_ERROR_IF(none, ILLEGAL_SPLINE_POINT_NUMBER);
+    (void) none;
+    (void) SplineAddNextControlFar(sc, &anchor);
+    (void) SplineAddPrevControlFar(sc, &anchor);
+
+    SplineCompleteAnchorPlacementBeginnerSplineCreate(sc, anchor);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineHitDetectLow
+ ***********************************************************************
+ * What is at the mouse (x, y), in spline coordinates?  Returns the
+ * SplineSelectType; *pointNum: the point hit, (word) -1 inside the
+ * closed curve or the vis bounds, else what the asm left in cx (x, or
+ * the width once the vis size was asked for).
+ */
+static SplineSelectType
+SplineHitDetectLow(SplineCtx *sc, sword x, sword y, word *pointNum)
+{
+    SplineMode mode;
+    SplineSelectType type;
+    SizeAsDWord size;
+    sword width, height;
+
+    ECSplineInstanceAndPoints(sc);
+    *pointNum = (word) x;
+
+    /* the asm's ah, the draw flags of these operations, held the mode */
+    mode = SplineGetMode(sc);
+
+    /* in BEGINNER EDIT mode, skip the control-point test */
+    if (mode != SM_BEGINNER_EDIT &&
+	SplineOperateOnSelectedPoints(sc, SOT_CHECK_MOUSE_HIT,
+				      (SplineDrawFlags) mode,
+				      SWP_ALL_CONTROLS, (word) x,
+				      (word) y)) {
+	type = SST_CONTROL_POINT;
+	goto found;
+    }
+
+    /* no control points found: look for anchors */
+    if (SplineOperateOnAllPoints(sc, SOT_CHECK_MOUSE_HIT,
+				 (SplineDrawFlags) mode, SWPF_ANCHOR_POINT,
+				 (word) x, (word) y)) {
+	type = SST_ANCHOR_POINT;
+	goto found;
+    }
+
+    if (SplineOperateOnAllPoints(sc, SOT_CHECK_MOUSE_HIT_SEGMENT,
+				 (SplineDrawFlags) mode, SWPF_ANCHOR_POINT,
+				 (word) x, (word) y)) {
+	type = SST_SEGMENT;
+	goto found;
+    }
+
+    if (SplineInst(sc)->VSI_state & SS_FILLED) {
+	/* draw the spline to a path to see if the point is inside it */
+	GStateHandle gstate = SplineDrawToPath(sc);
+
+	if (GrTestPointInPath(gstate, (word) x, (word) y, ODD_EVEN)) {
+	    *pointNum = (word) -1;		/* no point */
+	    type = SST_INSIDE_CLOSED_CURVE;
+	    goto done;
+	}
+    }
+
+    ECSplineInstanceAndPoints(sc);
+
+    /*
+     * Final check: inside the vis bounds?  The point is in the
+     * spline's coordinates already: check that x, y are positive and
+     * not more than the spline's width, height.
+     */
+    if (x < 0 || y < 0)
+	goto notFound;
+
+    size = @call SplineSelf(sc)::MSG_VIS_GET_SIZE();
+    width = (sword) (word) size;
+    height = (sword) (word) (size >> 16);
+    *pointNum = (word) width;
+
+    if (x > width || y > height)
+	goto notFound;
+    *pointNum = (word) -1;		/* no point */
+    type = SST_INSIDE_VIS_BOUNDS;
+    goto done;
+
+notFound:
+    type = SST_NONE;
+    goto done;
+
+found:
+    /* a point was found: its number is in the scratch chunk */
+    *pointNum = SplineScratch(sc)->SD_pointNum;
+
+done:
+    ECSplineInstanceAndPoints(sc);
+    return type;
+}
+
+/***********************************************************************
+ *		SplineSSEditMode
+ ***********************************************************************
+ * Start select in the edit modes: select what the mouse is over.  A
+ * double press on the selected anchor (or control) gives it two
+ * controls if it has none, or deletes its controls.
+ */
+Boolean
+SplineSSEditMode(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    ActionType at;
+    word anchor, ctrl, pointNum;
+    SplineSelectType type;
+
+    if (!(mouseFlags & BI_DOUBLE_PRESS)) {
+	type = SplineHitDetectLow(sc, x, y, &pointNum);
+	EC_ERROR_IF(type >= SPLINE_SELECT_TYPE_COUNT,
+		    ILLEGAL_CALL_TABLE_VALUE);
+	(void) SplineSelectInternalCalls[type](sc, pointNum, mouseFlags);
+	return FALSE;
+    }
+
+    at = SplineGetActionType(sc);
+    if (at != AT_SELECT_ANCHOR && at != AT_SELECT_CONTROL)
+	return FALSE;
+
+    /* to an anchor, and make it the only selected point */
+    anchor = SplineGotoAnchor(sc, SplineInst(sc)->VSI_actionPoint);
+    SplineUnselectAll(sc);
+    SplineSelectPointFar(sc, anchor);
+    SplineDrawSelectedPoints(sc);
+
+    /* no controls: add 2; otherwise delete the controls */
+    ctrl = anchor;
+    if (SplineGotoPrevControl(sc, &ctrl)) {
+	ctrl = anchor;
+	if (SplineGotoNextControl(sc, &ctrl)) {
+	    (void) @call SplineSelf(sc)::MSG_SPLINE_INSERT_CONTROLS();
+	    return FALSE;
+	}
+    }
+    (void) @call SplineSelf(sc)::MSG_SPLINE_DELETE_CONTROLS();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineSelectNothingInternal
+ ***********************************************************************
+ * The mouse hit nothing: prepare a drag rectangle.  (byte)
+ * (mouseFlags >> 8) is the UIFunctionsActive.
+ */
+ActionType
+SplineSelectNothingInternal(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    byte uifa = (byte) (mouseFlags >> 8);
+    ScratchData *sd;
+
+    (void) pointNum;
+
+    SplineSetActionType(sc, AT_SELECT_NOTHING);
+
+    /* with UIFA_EXTEND, leave the start of the rectangle where it is */
+    if (!(uifa & UIFA_EXTEND)) {
+	sd = SplineScratch(sc);
+	sd->SD_startRect = sd->SD_mouse;
+    }
+
+    /* neither EXTEND nor ADJUST: unselect all points */
+    if (!(uifa & (UIFA_EXTEND | UIFA_ADJUST)))
+	SplineUnselectAll(sc);
+
+    return SplineGetActionType(sc);
+}
+
+/***********************************************************************
+ *		SplineSelectAnchorOrControlInternal
+ ***********************************************************************
+ * Make pointNum the action point with the action at and modify the
+ * selection of its anchor by the mouse flags.  From AT_SELECT_SEGMENT,
+ * unselect everything first.
+ */
+static ActionType
+SplineSelectAnchorOrControlInternal(SplineCtx *sc, word pointNum,
+				    ActionType at)
+{
+    if (SplineGetActionType(sc) == AT_SELECT_SEGMENT)
+	SplineUnselectAll(sc);
+
+    SplineMakeActionPoint(sc, pointNum, at);
+    SplineModifySelection(sc, SplineGotoAnchor(sc, pointNum));
+    return SplineGetActionType(sc);
+}
+
+/***********************************************************************
+ *		SplineSelectAnchorInternal, SplineSelectControlInternal
+ ***********************************************************************
+ * Select the anchor / the control (and, by the mouse flags, its
+ * anchor) and make it the action point.
+ */
+ActionType
+SplineSelectAnchorInternal(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    (void) mouseFlags;
+    return SplineSelectAnchorOrControlInternal(sc, pointNum,
+					       AT_SELECT_ANCHOR);
+}
+
+ActionType
+SplineSelectControlInternal(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    (void) mouseFlags;
+    return SplineSelectAnchorOrControlInternal(sc, pointNum,
+					       AT_SELECT_CONTROL);
+}
+
+/***********************************************************************
+ *		SplineSelectSegmentInternal
+ ***********************************************************************
+ * Select a segment of the spline, as the mode does it.
+ */
+ActionType
+SplineSelectSegmentInternal(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    SplineMode mode = SplineGetMode(sc);
+
+    EC_ERROR_IF(mode >= SPLINE_MODE_COUNT, ILLEGAL_CALL_TABLE_VALUE);
+    (void) SplineSelectSegmentCalls[mode](sc, pointNum, mouseFlags);
+    return SplineGetActionType(sc);
+}
+
+/***********************************************************************
+ *		SplineCalcHandleDimensions
+ ***********************************************************************
+ * Set the handle size so that the handles have a constant size in
+ * device coordinates: the untransformed length of INIT_HANDLE_SIZE in
+ * x and in y, as BBFixed.
+ */
+
+/* UntransformAndCalcDistance: the distance of the untransformed (x, y)
+ * from origin */
+static WWFixedAsDWord
+UntransformAndCalcDistance(GStateHandle gstate, WWFixedAsDWord x,
+			   WWFixedAsDWord y, const PointWWFixed *origin)
+{
+    PointWWFixed p;
+    WWFixedAsDWord dx, dy;
+
+    GrUntransformWWFixed(gstate, x, y, &p);
+    dx = (((dword) (word) p.PF_x.WWF_int << 16) | p.PF_x.WWF_frac) -
+	 (((dword) (word) origin->PF_x.WWF_int << 16) |
+	  origin->PF_x.WWF_frac);
+    dy = (((dword) (word) p.PF_y.WWF_int << 16) | p.PF_y.WWF_frac) -
+	 (((dword) (word) origin->PF_y.WWF_int << 16) |
+	  origin->PF_y.WWF_frac);
+    return GrSqrRootWWFixed((WWFixedAsDWord) (GrMulWWFixed(dx, dx) +
+					      GrMulWWFixed(dy, dy)));
+}
+
+/* the WWFixedAsDWord as a BBFixed: the int's low byte, the frac's
+ * high byte */
+static void
+SplineDistToBBFixed(BBFixed *dest, WWFixedAsDWord dist)
+{
+    dest->BBF_int = (sbyte) (byte) (dist >> 16);
+    dest->BBF_frac = (byte) (dist >> 8);
+}
+
+static void
+SplineCalcHandleDimensions(optr oself)
+{
+    PointWWFixed untransformedOrigin;
+    GStateHandle gstate;
+    WWFixedAsDWord dist;
+    SplineCtx sc;
+
+    SplineCreateGState(oself);
+    gstate = SplineInstOf(oself)->VSI_gstate;
+
+    /* untransform 0, 0 */
+    GrUntransformWWFixed(gstate, 0, 0, &untransformedOrigin);
+
+    /* untransform INIT_HANDLE_SIZE, 0 */
+    dist = UntransformAndCalcDistance(gstate,
+				      (dword) (INIT_HANDLE_SIZE >> 8) << 16,
+				      0, &untransformedOrigin);
+    SplineDistToBBFixed(&SplineInstOf(oself)->VSI_handleSize, dist);
+
+    /* untransform 0, INIT_HANDLE_SIZE */
+    dist = UntransformAndCalcDistance(gstate, 0,
+				      (dword) (INIT_HANDLE_SIZE >> 8) << 16,
+				      &untransformedOrigin);
+    SplineDistToBBFixed(&SplineInstOf(oself)->VSI_handleHeight, dist);
+
+    sc.SC_obj = oself;
+    sc.SC_block = NullHandle;
+    SplineDestroyGState(&sc);
+}
+
+/***********************************************************************
+ *		SplineHitDetect	MSG_SPLINE_HIT_DETECT
+ ***********************************************************************
+ * Does the mouse (xcoord, ycoord) hit a point (external)?
+ */
+@extern method VisSplineClass, MSG_SPLINE_HIT_DETECT
+{
+    SplineCtx sc;
+    sword x = (sword) xcoord, y = (sword) ycoord;
+    word pointNum;
+
+    SplineCreateGState(oself);		/* for the path test */
+    SplineCalcHandleDimensions(oself);
+    (void) SplineMouseMethodCommonReadOnly(oself, &sc, &x, &y);
+    retValue->SHDP_selectType = SplineHitDetectLow(&sc, x, y, &pointNum);
+    retValue->SHDP_pointNumber = pointNum;
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineInactiveToEditMode
+ ***********************************************************************
+ * Go from "inactive" mode to (advanced) edit mode.
+ */
+static void
+SplineInactiveToEditMode(SplineCtx *sc)
+{
+    @call SplineSelf(sc)::MSG_SPLINE_SET_MODE(SM_ADVANCED_EDIT);
+}
+
+/***********************************************************************
+ *		SplineSelectLow
+ ***********************************************************************
+ * Select the point pointNum as type says (leaving inactive mode
+ * first).
+ */
+static void
+SplineSelectLow(SplineCtx *sc, word pointNum, SplineSelectType type)
+{
+    ActionType at;
+
+    if (SplineGetMode(sc) == SM_INACTIVE)
+	SplineInactiveToEditMode(sc);
+
+    EC_ERROR_IF(type >= SPLINE_SELECT_TYPE_COUNT, ILLEGAL_CALL_TABLE_VALUE);
+    at = SplineSelectCalls[type](sc, pointNum, 0);
+    EC_ERROR_IF(at >= ACTION_TYPE_COUNT, ILLEGAL_ACTION_TYPE);
+    SplineSetActionType(sc, at);
+    SplineDrawSelectedPoints(sc);
+}
+
+/***********************************************************************
+ *		SplineSelect	MSG_SPLINE_SELECT
+ ***********************************************************************
+ * Select the passed point.
+ */
+@extern method VisSplineClass, MSG_SPLINE_SELECT
+{
+    SplineCtx sc;
+
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+    SplineSelectLow(&sc, pointNumber, splineSelectType);
+    SplineUpdateUI(&sc, UPDATE_ALL);
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineSelectAtCoords	MSG_SPLINE_SELECT_AT_COORDS
+ ***********************************************************************
+ * Select whatever is at the passed coordinates.  As in the asm, they
+ * are not made relative to the vis bounds.
+ */
+@extern method VisSplineClass, MSG_SPLINE_SELECT_AT_COORDS
+{
+    SplineCtx sc;
+    word pointNum;
+    SplineSelectType type;
+
+    SplineCreateGState(oself);
+    SplineCalcHandleDimensions(oself);
+    SplineMethodCommon(oself, &sc);
+    type = SplineHitDetectLow(&sc, (sword) xcoord, (sword) ycoord,
+			      &pointNum);
+    SplineSelectLow(&sc, pointNum, type);
+    SplineEndmCommon(&sc);
+    SplineDestroyGState(&sc);
+}
+
+/***********************************************************************
+ *		SplineSelectControl, SplineSelectAnchor,
+ *		SplineSelectSegment, SplineSelectNothing
+ ***********************************************************************
+ * The SplineSelectCalls entries.  SplineSelectControl makes the
+ * control the action point and selects its anchor.
+ */
+ActionType
+SplineSelectControl(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    (void) mouseFlags;
+    SplineInst(sc)->VSI_actionPoint = pointNum;
+    SplineSelectPointFar(sc, SplineGotoAnchor(sc, pointNum));
+    return AT_SELECT_CONTROL;
+}
+
+ActionType
+SplineSelectAnchor(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    (void) mouseFlags;
+    SplineSelectPointFar(sc, pointNum);
+    return AT_SELECT_ANCHOR;
+}
+
+ActionType
+SplineSelectSegment(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    (void) mouseFlags;
+    SplineSelectPointFar(sc, pointNum);
+    return AT_SELECT_SEGMENT;
+}
+
+ActionType
+SplineSelectNothing(SplineCtx *sc, word pointNum, word mouseFlags)
+{
+    (void) sc;
+    (void) pointNum;
+    (void) mouseFlags;
+    return AT_SELECT_NOTHING;
+}
+
+/***********************************************************************
+ *		SplineSelectSegmentAdvancedEdit
+ ***********************************************************************
+ * Select the segment from the anchor pointNum.
+ */
+ActionType
+SplineSelectSegmentAdvancedEdit(SplineCtx *sc, word pointNum,
+				word mouseFlags)
+{
+    (void) mouseFlags;
+    ECSplineInstanceAndPoints(sc);
+
+    /* not selecting segments already: unselect all current points */
+    if (SplineGetActionType(sc) != AT_SELECT_SEGMENT)
+	SplineUnselectAll(sc);
+
+    /* set the action type BEFORE SplineModifySelection, so that its
+     * SplineDrawSelectedPoints draws in "segment" mode */
+    SplineMakeActionPoint(sc, pointNum, AT_SELECT_SEGMENT);
+    SplineModifySelection(sc, pointNum);
+    return SplineGetActionType(sc);
+}
+
+/***********************************************************************
+ *		SplineSelectSegmentBeginnerEdit
+ ***********************************************************************
+ * Subdivide the curve from the anchor pointNum at the mouse, select
+ * the new anchor and make it the action point.  Near either end,
+ * select that end's anchor instead.
+ */
+ActionType
+SplineSelectSegmentBeginnerEdit(SplineCtx *sc, word pointNum,
+				word mouseFlags)
+{
+    word param = SplineClosestPointOnCurve(sc, pointNum);
+
+    if (param == 0) {
+	(void) SplineSelectAnchorInternal(sc, pointNum, mouseFlags);
+    } else if (param > 0xffa0) {
+	(void) SplineGotoNextAnchor(sc, &pointNum);
+	(void) SplineSelectAnchorInternal(sc, pointNum, mouseFlags);
+    } else {
+	/* as the asm: from the NEW anchor on to the next one */
+	pointNum = SplineSubdivideOnParam(sc, pointNum, param);
+	(void) SplineGotoNextAnchor(sc, &pointNum);
+	SplineMakeActionPoint(sc, pointNum, AT_SELECT_ANCHOR);
+    }
+    return SplineGetActionType(sc);
+}
+
+/***********************************************************************
+ *		SplineMakeActionPoint
+ ***********************************************************************/
+void
+SplineMakeActionPoint(SplineCtx *sc, word pointNum, ActionType action)
+{
+    EC_ERROR_IF(action >= ACTION_TYPE_COUNT, ILLEGAL_ACTION_TYPE);
+    SplineSetActionType(sc, action);
+    SplineInst(sc)->VSI_actionPoint = pointNum;
+}
+
+/***********************************************************************
+ *		SplineModifySelection
+ ***********************************************************************
+ * Modify the selection of the anchor anchorNum by the mouse flags in
+ * SD_mouseFlags: UIFA_ADJUST toggles it, UIFA_EXTEND adds it, else it
+ * becomes the only selected point (if it was not selected yet).
+ */
+static void
+SplineModifySelection(SplineCtx *sc, word anchorNum)
+{
+    byte uifa;
+    Boolean selected;
+
+    ECSplineAnchorPoint(sc, anchorNum);
+    ECSplineInstanceAndPoints(sc);
+
+    uifa = (byte) (SplineScratch(sc)->SD_mouseFlags >> 8);
+    selected = (SplinePointPtr(sc, anchorNum)->SPS_info & APIF_SELECTED)
+	       != 0;
+
+    if (uifa & UIFA_ADJUST) {
+	/* selected: unselect it; otherwise add it to the selection */
+	if (selected) {
+	    SplineUnselectPoint(sc, anchorNum);
+	    SplineDrawSelectedPoints(sc);
+	    return;
+	}
+    } else if (!(uifa & UIFA_EXTEND)) {
+	/* already selected: nothing; else the exclusive selection */
+	if (selected)
+	    return;
+	SplineUnselectAll(sc);
+    }
+
+    SplineSelectPointFar(sc, anchorNum);
+    SplineDrawSelectedPoints(sc);
+}
+
+/***********************************************************************
+ *		SplineUnselectPoint
+ ***********************************************************************
+ * Clear the anchor's selected bit, redraw its handle, delete it from
+ * the selected list.  It is an error to call this with a point that is
+ * not selected.
+ */
+static void
+SplineUnselectPoint(SplineCtx *sc, word anchorNum)
+{
+    optr list;
+    word i, count, size;
+    SelectedListEntry *e;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    SplinePointPtr(sc, anchorNum)->SPS_info &= (byte) ~APIF_SELECTED;
+
+    SplineSetInvertMode(sc);
+
+    if (SplineGetMode(sc) <= SM_ADVANCED_CREATE) {
+	/*
+	 * In create mode, erase the anchor's hollow handle, unless it
+	 * is the first anchor, which always keeps its handle drawn.
+	 */
+	word first = anchorNum;
+
+	(void) SplineGotoFirstAnchor(sc, &first);
+	if (first != anchorNum)
+	    SplineOperateOnCurrentPoint(sc, anchorNum, SOT_ERASE,
+					SDF_HOLLOW_HANDLES,
+					SWPF_ANCHOR_POINT, 0);
+    } else {
+	/* erase the filled handle (and neighbouring controls) ... */
+	SplineOperateOnCurrentPoint(sc, anchorNum, SOT_ERASE,
+				    SDF_FILLED_HANDLES | SDF_CONTROL_LINES,
+				    SWP_ALL, 0);
+	/* ... and draw a hollow anchor handle */
+	SplineOperateOnCurrentPoint(sc, anchorNum, SOT_DRAW,
+				    SDF_HOLLOW_HANDLES, SWPF_ANCHOR_POINT,
+				    0);
+    }
+
+    /* delete the point from the selected list (decreasing order) */
+    list = SplineChunk(sc, SplineInst(sc)->VSI_selectedPoints);
+    count = ChunkArrayGetCount(list);
+    for (i = 0; ; i++) {
+	/* dying here probably means the point wasn't selected */
+	EC_ERROR_IF(i >= count, CORRUPT_SELECTED_POINTS_LIST);
+	if (i >= count)
+	    return;
+	e = ChunkArrayElementToPtr(list, i, &size);
+	EC_ERROR_IF((sword) e->SLE_pointNum < (sword) anchorNum,
+		    CORRUPT_SELECTED_POINTS_LIST);
+	if ((sword) e->SLE_pointNum <= (sword) anchorNum)
+	    break;
+    }
+    ChunkArrayDelete(list, e);
+}
+
+/***********************************************************************
+ *		SplineInsertInList
+ ***********************************************************************
+ * Insert pointNum in the list (selected or new points), kept in
+ * decreasing order; nothing if it is there.
+ */
+void
+SplineInsertInList(SplineCtx *sc, ChunkHandle list, word pointNum)
+{
+    optr arr = SplineChunk(sc, list);
+    word i, count, size;
+    SelectedListEntry *e;
+
+    count = ChunkArrayGetCount(arr);
+    for (i = 0; ; i++) {
+	if (i >= count) {			/* not found: append */
+	    e = ChunkArrayAppend(arr, 0);
+	    break;
+	}
+	e = ChunkArrayElementToPtr(arr, i, &size);
+	if (e->SLE_pointNum == pointNum)	/* already in the list */
+	    return;
+	if ((sword) e->SLE_pointNum < (sword) pointNum) {
+	    e = ChunkArrayInsertAt(arr, e, 0);
+	    break;
+	}
+    }
+    e->SLE_pointNum = pointNum;
+}
+
+/***********************************************************************
+ *		SplineUnselectAll
+ ***********************************************************************
+ * Unselect all selected anchors: erase control lines and filled
+ * handles, draw hollow handles, clear the selected bits and the
+ * selected list.
+ */
+void
+SplineUnselectAll(SplineCtx *sc)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    /* erase all control lines and filled handles */
+    SplineEraseSelectedPoints(sc);
+
+    /* hollow anchor handles around the previously selected anchors */
+    SplineOperateOnSelectedPoints(sc, SOT_DRAW, SDF_HOLLOW_HANDLES,
+				  SWPF_ANCHOR_POINT, 0, 0);
+
+    /* clear the "selected" flags */
+    SplineOperateOnSelectedPoints(sc, SOT_MODIFY_INFO_FLAGS,
+				  SDF_HOLLOW_HANDLES, SWPF_ANCHOR_POINT,
+				  APIF_SELECTED, 0);
+
+    ChunkArrayZero(SplineChunk(sc, SplineInst(sc)->VSI_selectedPoints));
+
+    /* notify UI, etc. */
+    SplineInst(sc)->VSI_editState |= SES_SELECT_STATE_CHANGED;
+}
+
+/***********************************************************************
+ *		SplineStartMoveCopy	MSG_META_START_MOVE_COPY
+ ***********************************************************************
+ * In the create modes: leave create mode (inactive); with the mouse
+ * over the first anchor, close the curve.
+ */
+@extern method VisSplineClass, MSG_META_START_MOVE_COPY
+{
+    SplineCtx sc;
+    sword x = xPosition, y = yPosition;
+    SplineMode mode = (SplineMode) (pself->VSI_state & SS_MODE);
+    word anchor;
+
+    (void) inputState;
+    retVal->flags = MRF_PROCESSED;
+
+    if (mode != SM_BEGINNER_POLYLINE_CREATE &&
+	mode != SM_BEGINNER_SPLINE_CREATE && mode != SM_ADVANCED_CREATE)
+	return;
+
+    SplineCreateGState(oself);
+    (void) SplineMouseMethodCommon(oself, &sc, &x, &y);
+    @call oself::MSG_SPLINE_SET_MODE(SM_INACTIVE);
+
+    if (!SplineGotoFirstAnchor(&sc, &anchor) &&
+	SplinePointAtCXDXFar(&sc, anchor, x, y))
+	@call oself::MSG_SPLINE_CLOSE_CURVE();
+
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineBogusMouseMethod	MSG_META_END_MOVE_COPY
+ ***********************************************************************
+ * MRF_PROCESSED, to keep the system from crashing.
+ */
+@extern method VisSplineClass, MSG_META_END_MOVE_COPY
+{
+    (void) xPosition;
+    (void) yPosition;
+    (void) inputState;
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		SplineSelectAll	MSG_META_SELECT_ALL
+ ***********************************************************************
+ * Select all anchors.
+ */
+@extern method VisSplineClass, MSG_META_SELECT_ALL
+{
+    SplineCtx sc;
+
+    SplineMethodCommon(oself, &sc);
+    SplineUnselectAll(&sc);
+    SplineOperateOnAllPoints(&sc, SOT_SELECT_POINT, 0, SWPF_ANCHOR_POINT,
+			     0, 0);
+    SplineDrawSelectedPoints(&sc);
+    SplineEndmCommon(&sc);
+}

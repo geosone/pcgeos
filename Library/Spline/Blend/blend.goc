@@ -1,0 +1,735 @@
+/*
+ * blend.goc -- after blend.asm: Blend, which makes a series of splines
+ * between two splines.  Both are copied into a temporary object block
+ * (their points into a temporary lmem block), points are inserted into
+ * the copies until both have their anchors at the same fractions of
+ * their lengths, and then the points, colors, line width and position
+ * of the first copy are stepped from the first spline towards the
+ * second; after each step the output gets the copy to duplicate.
+ *
+ * The asm kept its variables (BlendData) in the header of the temporary
+ * object block; here they are a C structure on the stack and the block
+ * has a plain ObjLMemBlockHeader.  BLEND, the asm's C entry that copied
+ * the BlendParams to the stack for the register entry, is Blend itself
+ * (spline32.gp exports it under both names).
+ */
+@include "splineInt.goh"
+#include <vm.h>
+#include <heap.h>
+#include <thread.h>
+
+/***********************************************************************
+ *		Data (blendData.def)
+ ***********************************************************************/
+
+/* information about one of the two splines (copies) */
+typedef struct {
+    ChunkHandle	SI_chunkHandle;	/* the copy in the blend block */
+    ChunkHandle	SI_lengthArray;	/* LengthStructs in the points block */
+    word	SI_curElt;	/* current element of the length array */
+    word	SI_curAnchor;
+    optr	SI_points;	/* the copy's points array */
+    word	SI_totLength;
+    word	SI_curLength;
+    word	SI_sizeLengthArray;
+} SplineInfo;
+
+/* a value stepped from the first spline's to the second's */
+typedef struct {
+    WWFixedAsDWord	BS_current;
+    WWFixedAsDWord	BS_inc;
+} BlendStruct;
+
+typedef struct {
+    BlendStruct	PBS_x;
+    BlendStruct	PBS_y;
+} PointBlendStruct;
+
+typedef struct {
+    BlendStruct	CBS_red;
+    BlendStruct	CBS_green;
+    BlendStruct	CBS_blue;
+} ColorBlendStruct;
+
+typedef struct {
+    BlendParams		BD_params;	/* from the caller */
+    word		BD_inc;		/* fraction added on each step */
+    SplineInfo		BD_spline1;
+    SplineInfo		BD_spline2;
+    PointBlendStruct	BD_visIncs;	/* left, top */
+    ColorBlendStruct	BD_lineColor;
+    ColorBlendStruct	BD_areaColor;
+    BlendStruct		BD_lineWidth;
+    MemHandle		BD_handle;	/* the object block: BlendHandle */
+    MemHandle		BD_pointsBlock;	/* the copies' points */
+    ChunkHandle		BD_blendPoints;	/* PointBlendStructs (obj block) */
+} BlendData;
+
+/***********************************************************************
+ *		Helpers
+ ***********************************************************************/
+
+/* WWFixedAsDWord parts */
+#define WWF_INT(v)	((sword) ((v) >> 16))
+#define WWF_FRAC(v)	((word) (v))
+#define MAKE_WWF(i, f)	(((dword) (word) (i) << 16) | (word) (f))
+
+/* rndwbf: a WBFixed rounded to an integer (half up, but not for a
+ * negative integer part) */
+static sword
+Rndwbf(const SWBFixed *f)
+{
+    sword i = f->WBF_int;
+
+    if (f->WBF_frac < 0x80)
+	return i;
+    if (f->WBF_frac == 0x80 && i < 0)
+	return i;
+    return (sword) (i + 1);
+}
+
+/* rndwwbf and movwbf: a WWFixed rounded to a WBFixed (the same rule on
+ * the low byte of the fraction) and stored */
+static void
+StoreWWFAsWBF(SWBFixed *dest, WWFixedAsDWord v)
+{
+    byte lo = (byte) v;
+
+    if (lo > 0x80 || (lo == 0x80 && WWF_INT(v) >= 0))
+	v += 0x100;
+    dest->WBF_int = WWF_INT(v);
+    dest->WBF_frac = (byte) (WWF_FRAC(v) >> 8);
+}
+
+/* RoundDW: a WWFixed rounded to its integer */
+static sword
+RoundDW(WWFixedAsDWord v)
+{
+    sword i = WWF_INT(v);
+
+    if (WWF_FRAC(v) & 0x8000)
+	i++;
+    return i;
+}
+
+static optr
+BlendSpline(BlendData *bd, const SplineInfo *si)
+{
+    return ConstructOptr(bd->BD_handle, si->SI_chunkHandle);
+}
+
+static LengthStruct *
+BlendLengthElt(BlendData *bd, const SplineInfo *si, word elt)
+{
+    word size;
+
+#if ERROR_CHECK
+    if (elt >= ChunkArrayGetCountHandles(bd->BD_pointsBlock,
+					 si->SI_lengthArray))
+	FatalError(ILLEGAL_ELEMENT_NUMBER);
+#endif
+    return ChunkArrayElementToPtrHandles(bd->BD_pointsBlock,
+					 si->SI_lengthArray, elt, &size);
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECBlendDataBlocks
+ ***********************************************************************
+ * Validate the blend block, its points array and the points block.
+ */
+static void
+ECBlendDataBlocks(BlendData *bd)
+{
+    ECLMemValidateHeap(bd->BD_handle);
+    ECCheckChunkArrayHandles(bd->BD_handle, bd->BD_blendPoints);
+    ECLMemValidateHeap(bd->BD_pointsBlock);
+}
+#define EC_BLEND(bd)	ECBlendDataBlocks(bd)
+#else
+#define EC_BLEND(bd)
+#endif
+
+/***********************************************************************
+ *		BlendInitArrays
+ ***********************************************************************
+ * Create a spline's length array in the points block.
+ */
+static void
+BlendInitArrays(BlendData *bd, SplineInfo *si)
+{
+    si->SI_lengthArray = ChunkArrayCreate(bd->BD_pointsBlock,
+					  sizeof(LengthStruct), 0, 0);
+}
+
+/***********************************************************************
+ *		BlendCreateMemBlocks
+ ***********************************************************************
+ * Create the temporary object block (in the splines' VM file, run by
+ * this thread, locked the whole time) with the array of point blend
+ * values, and the temporary lmem block for the copies' points and the
+ * length arrays.
+ */
+static void
+BlendCreateMemBlocks(BlendData *bd, const BlendParams *params)
+{
+    VMBlockHandle vb;
+    MemHandle mh;
+
+    bd->BD_params = *params;
+    vb = VMAllocLMem(params->BP_vmFileHandle, LMEM_TYPE_OBJ_BLOCK,
+		     sizeof(ObjLMemBlockHeader));
+    mh = VMVMBlockToMemBlock(params->BP_vmFileHandle, vb);
+    MemModifyOtherInfo(mh, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    (void) ObjLockObjBlock(mh);
+    bd->BD_handle = mh;
+
+    bd->BD_blendPoints = ChunkArrayCreate(mh, sizeof(PointBlendStruct),
+					  0, 0);
+
+    vb = VMAllocLMem(bd->BD_params.BP_vmFileHandle, LMEM_TYPE_GENERAL, 0);
+    (void) VMLock(bd->BD_params.BP_vmFileHandle, vb, &bd->BD_pointsBlock);
+
+    BlendInitArrays(bd, &bd->BD_spline1);
+    BlendInitArrays(bd, &bd->BD_spline2);
+}
+
+/***********************************************************************
+ *		BlendCopySourceSplines
+ ***********************************************************************
+ * Copy both splines into the blend block (points into the points
+ * block).
+ */
+static void
+BlendCopySourceSplines(BlendData *bd)
+{
+    optr o;
+
+    EC_BLEND(bd);
+    o = bd->BD_params.BP_firstOD;
+    bd->BD_spline1.SI_chunkHandle =
+	@call o::MSG_SPLINE_COPY(bd->BD_handle, bd->BD_pointsBlock);
+    o = bd->BD_params.BP_secondOD;
+    bd->BD_spline2.SI_chunkHandle =
+	@call o::MSG_SPLINE_COPY(bd->BD_handle, bd->BD_pointsBlock);
+    EC_BLEND(bd);
+}
+
+/***********************************************************************
+ *		BlendNormalizeLengthCB
+ ***********************************************************************
+ * The array runs from the high point numbers to the low ones; the
+ * length of each element becomes the difference of the previous
+ * element's percent (enumData, 0xffff at first) and its own.  As the
+ * asm (carry from the subtraction) the enumeration stops where the
+ * percent grows.
+ */
+static Boolean _pascal
+BlendNormalizeLengthCB(void *element, void *enumData)
+{
+    LengthStruct *ls = element;
+    word *prev = enumData;
+    word next = *prev;
+    word cur = ls->LS_percent;
+
+    ls->LS_length = (word) (next - cur);
+    *prev = cur;
+    return next < cur;
+}
+
+/***********************************************************************
+ *		BlendGetLength
+ ***********************************************************************
+ * Have the copy fill its length array, keep the array's size and make
+ * the lengths fractions that add up to 1.
+ */
+static void
+BlendGetLength(BlendData *bd, SplineInfo *si)
+{
+    optr o = BlendSpline(bd, si);
+    optr arr;
+    word prev = 0xffff;
+
+    EC_BLEND(bd);
+    arr = ConstructOptr(bd->BD_pointsBlock, si->SI_lengthArray);
+    @call o::MSG_SPLINE_GET_ALL_LENGTHS(arr);
+    si->SI_sizeLengthArray = ChunkArrayGetCount(arr);
+    ChunkArrayEnum(arr, &prev, BlendNormalizeLengthCB);
+    EC_BLEND(bd);
+}
+
+static void
+BlendGetLengths(BlendData *bd)
+{
+    EC_BLEND(bd);
+    BlendGetLength(bd, &bd->BD_spline1);
+    BlendGetLength(bd, &bd->BD_spline2);
+}
+
+/***********************************************************************
+ *		BlendIncCounter
+ ***********************************************************************
+ * Step to the next element of the length array; at its end stay and
+ * count *counter down.
+ */
+static void
+BlendIncCounter(SplineInfo *si, byte *counter)
+{
+    word n = (word) (si->SI_curElt + 1);
+
+    if ((sword) n < (sword) si->SI_sizeLengthArray)
+	si->SI_curElt = n;
+    else
+	(*counter)--;
+}
+
+/***********************************************************************
+ *		BlendInsertPoint
+ ***********************************************************************
+ * Insert a point into the curve "this" at the fraction of its length
+ * that the current curve of "other" has: param = 1 - (other / this),
+ * this curve's length *= param, and the curve is subdivided at param.
+ * The other array steps to its next element.
+ */
+static void
+BlendInsertPoint(BlendData *bd, SplineInfo *thisSI, SplineInfo *otherSI)
+{
+    LengthStruct *other, *cur;
+    word num, denom, frac, param, pointNum;
+    optr o;
+
+    other = BlendLengthElt(bd, otherSI, otherSI->SI_curElt);
+    {
+	byte dummy = 0;
+	BlendIncCounter(otherSI, &dummy);
+    }
+    cur = BlendLengthElt(bd, thisSI, thisSI->SI_curElt);
+
+    /* Divide: other / this as WWFixed, the integer part must be 0 */
+    num = other->LS_length;
+    denom = cur->LS_length;
+#if ERROR_CHECK
+    EC_ERROR_IF(num / denom != 0, EXPECTED_ZERO_VALUE);
+#endif
+    frac = (word) (((dword) (word) (num % denom) << 16) / denom);
+    param = (word) -frac;
+
+    cur->LS_length = (word) (((dword) cur->LS_length * param) >> 16);
+    pointNum = cur->LS_pointNum;
+
+    o = BlendSpline(bd, thisSI);
+    @call o::MSG_SPLINE_SUBDIVIDE_CURVE(pointNum, param);
+}
+
+/***********************************************************************
+ *		BlendInsertPointsInCopies
+ ***********************************************************************
+ * Walk both length arrays, inserting points into one copy or the
+ * other until their anchors sit at the same fractions.
+ */
+static void
+BlendInsertPointsInCopies(BlendData *bd)
+{
+    word p1, p2;
+    byte counter;
+
+    EC_BLEND(bd);
+    bd->BD_spline1.SI_curElt = 0;
+    bd->BD_spline2.SI_curElt = 0;
+
+    for (;;) {
+	p1 = BlendLengthElt(bd, &bd->BD_spline1,
+			    bd->BD_spline1.SI_curElt)->LS_percent;
+	p2 = BlendLengthElt(bd, &bd->BD_spline2,
+			    bd->BD_spline2.SI_curElt)->LS_percent;
+	if (p1 < p2) {
+	    BlendInsertPoint(bd, &bd->BD_spline1, &bd->BD_spline2);
+	} else if (p1 > p2) {
+	    BlendInsertPoint(bd, &bd->BD_spline2, &bd->BD_spline1);
+	} else {
+	    /* equal: step both, done when both are at their ends */
+	    counter = 2;
+	    BlendIncCounter(&bd->BD_spline1, &counter);
+	    BlendIncCounter(&bd->BD_spline2, &counter);
+	    if (counter == 0)
+		break;
+	}
+    }
+}
+
+/***********************************************************************
+ *		BlendInsertControls
+ ***********************************************************************
+ * Give every anchor of both copies its control points.
+ */
+static void
+BlendInsertControls(BlendData *bd)
+{
+    optr o;
+
+    o = BlendSpline(bd, &bd->BD_spline1);
+    @call o::MSG_SPLINE_INSERT_ALL_CONTROLS();
+    o = BlendSpline(bd, &bd->BD_spline2);
+    @call o::MSG_SPLINE_INSERT_ALL_CONTROLS();
+}
+
+/***********************************************************************
+ *		BlendCalcIncrement
+ ***********************************************************************
+ * BD_inc = (last - first) / (numSteps - 1), 0 for a single step.
+ */
+static void
+BlendCalcIncrement(BlendData *bd)
+{
+    word diff, steps;
+
+    EC_BLEND(bd);
+    diff = (word) (bd->BD_params.BP_lastPct - bd->BD_params.BP_firstPct);
+    steps = (word) (bd->BD_params.BP_numSteps - 1);
+    if (steps == 0)
+	bd->BD_inc = 0;
+    else
+	bd->BD_inc = (word) (diff / steps);
+}
+
+/***********************************************************************
+ *		BlendSetupBlendStruct
+ ***********************************************************************
+ * current = initial + distance * firstPct, inc = distance * BD_inc
+ * (distance = final - initial, the percents as fractions).
+ */
+static void
+BlendSetupBlendStruct(BlendData *bd, BlendStruct *bs, word initial,
+		      word final)
+{
+    word dist = (word) (final - initial);
+    WWFixedAsDWord r;
+
+    r = GrMulWWFixed(MAKE_WWF(dist, 0), bd->BD_params.BP_firstPct);
+    bs->BS_current = MAKE_WWF(initial + WWF_INT(r), WWF_FRAC(r));
+    bs->BS_inc = GrMulWWFixed(MAKE_WWF(dist, 0), bd->BD_inc);
+}
+
+/***********************************************************************
+ *		BlendGetPoints
+ ***********************************************************************
+ * Take the copy's points array from its instance data.
+ */
+static void
+BlendGetPoints(BlendData *bd, SplineInfo *si)
+{
+    VisSplineInstance *p = SplineInstOf(BlendSpline(bd, si));
+
+    si->SI_points = ConstructOptr(p->VSI_lmemBlock, p->VSI_points);
+    EC_ERROR_IF(p->VSI_lmemBlock != bd->BD_pointsBlock, WRONG_MEM_HANDLE);
+}
+
+/***********************************************************************
+ *		BlendGetCurrentPoint
+ ***********************************************************************
+ * The point's coordinates, rounded; TRUE (x, y untouched) if there is
+ * no such point.
+ */
+static Boolean
+BlendGetCurrentPoint(SplineInfo *si, word pointNum, word *x, word *y)
+{
+    SplinePointStruct *sp;
+    word size;
+
+    if (pointNum >= ChunkArrayGetCount(si->SI_points))
+	return TRUE;
+    sp = ChunkArrayElementToPtr(si->SI_points, pointNum, &size);
+    *x = (word) Rndwbf(&sp->SPS_point.PWBF_x);
+    *y = (word) Rndwbf(&sp->SPS_point.PWBF_y);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		BlendSetupBlendArrays
+ ***********************************************************************
+ * One PointBlendStruct for each point of the first copy, towards the
+ * same point of the second (the first's coordinates where the second
+ * has no such point, as the asm, which ignored that carry).
+ */
+static void
+BlendSetupBlendArrays(BlendData *bd)
+{
+    word n, x1, y1, x2, y2;
+    PointBlendStruct *pbs;
+
+    EC_BLEND(bd);
+    BlendGetPoints(bd, &bd->BD_spline1);
+    BlendGetPoints(bd, &bd->BD_spline2);
+
+    for (n = 0; ; n++) {
+	if (BlendGetCurrentPoint(&bd->BD_spline1, n, &x1, &y1))
+	    break;
+	x2 = x1;
+	y2 = y1;
+	(void) BlendGetCurrentPoint(&bd->BD_spline2, n, &x2, &y2);
+	pbs = ChunkArrayAppendHandles(bd->BD_handle, bd->BD_blendPoints, 0);
+	BlendSetupBlendStruct(bd, &pbs->PBS_x, x1, x2);
+	BlendSetupBlendStruct(bd, &pbs->PBS_y, y1, y2);
+    }
+    EC_BLEND(bd);
+}
+
+/***********************************************************************
+ *		BlendSetupColorBlend
+ ***********************************************************************
+ * Red, green and blue of a color (line or area) of both copies into a
+ * ColorBlendStruct.
+ */
+static void
+BlendSetupColorBlend(BlendData *bd, ColorBlendStruct *cbs,
+		     Boolean area)
+{
+    RGBQuad c1, c2;
+    optr o;
+
+    o = BlendSpline(bd, &bd->BD_spline1);
+    if (area)
+	@call o::MSG_SPLINE_GET_AREA_COLOR(&c1);
+    else
+	@call o::MSG_SPLINE_GET_LINE_COLOR(&c1);
+    o = BlendSpline(bd, &bd->BD_spline2);
+    if (area)
+	@call o::MSG_SPLINE_GET_AREA_COLOR(&c2);
+    else
+	@call o::MSG_SPLINE_GET_LINE_COLOR(&c2);
+
+    BlendSetupBlendStruct(bd, &cbs->CBS_red, c1.RGBQ_red, c2.RGBQ_red);
+    BlendSetupBlendStruct(bd, &cbs->CBS_green, c1.RGBQ_green,
+			  c2.RGBQ_green);
+    BlendSetupBlendStruct(bd, &cbs->CBS_blue, c1.RGBQ_blue, c2.RGBQ_blue);
+}
+
+/***********************************************************************
+ *		BlendCalcDifferences
+ ***********************************************************************
+ * The increment, the point blend array, and the blends of the
+ * position (left and top: ax and bp of MSG_VIS_GET_BOUNDS, later passed
+ * to MSG_VIS_SET_POSITION), colors and line width.
+ */
+static void
+BlendCalcDifferences(BlendData *bd)
+{
+    Rectangle r1, r2;
+    WWFixedAsDWord w1, w2;
+    optr o;
+
+    EC_BLEND(bd);
+    BlendCalcIncrement(bd);
+    BlendSetupBlendArrays(bd);
+
+    o = BlendSpline(bd, &bd->BD_spline1);
+    @call o::MSG_VIS_GET_BOUNDS(&r1);
+    o = BlendSpline(bd, &bd->BD_spline2);
+    @call o::MSG_VIS_GET_BOUNDS(&r2);
+    BlendSetupBlendStruct(bd, &bd->BD_visIncs.PBS_x, r1.R_left,
+			  r2.R_left);
+    BlendSetupBlendStruct(bd, &bd->BD_visIncs.PBS_y, r1.R_top,
+			  r2.R_top);
+
+    BlendSetupColorBlend(bd, &bd->BD_lineColor, FALSE);
+    BlendSetupColorBlend(bd, &bd->BD_areaColor, TRUE);
+
+    /* line width: just the integer parts */
+    o = BlendSpline(bd, &bd->BD_spline1);
+    w1 = @call o::MSG_SPLINE_GET_LINE_WIDTH();
+    o = BlendSpline(bd, &bd->BD_spline2);
+    w2 = @call o::MSG_SPLINE_GET_LINE_WIDTH();
+    BlendSetupBlendStruct(bd, &bd->BD_lineWidth, WWF_INT(w1),
+			  WWF_INT(w2));
+}
+
+/***********************************************************************
+ *		UpdatePointBlendStruct, UpdateBlendStruct
+ ***********************************************************************/
+static void
+UpdateBlendStruct(BlendStruct *bs)
+{
+    bs->BS_current += bs->BS_inc;
+}
+
+static void
+UpdatePointBlendStruct(PointBlendStruct *pbs)
+{
+    UpdateBlendStruct(&pbs->PBS_x);
+    UpdateBlendStruct(&pbs->PBS_y);
+}
+
+/***********************************************************************
+ *		BlendUpdatePointsForNextSpline
+ ***********************************************************************
+ * Store the current blend values in the first copy's points and step
+ * them.
+ */
+static void
+BlendUpdatePointsForNextSpline(BlendData *bd)
+{
+    word n, size, count;
+    PointBlendStruct *pbs;
+    SplinePointStruct *sp;
+
+    EC_BLEND(bd);
+    count = ChunkArrayGetCountHandles(bd->BD_handle, bd->BD_blendPoints);
+    for (n = 0; n < count; n++) {
+	pbs = ChunkArrayElementToPtrHandles(bd->BD_handle,
+					    bd->BD_blendPoints, n, &size);
+#if ERROR_CHECK
+	if (n >= ChunkArrayGetCount(bd->BD_spline1.SI_points))
+	    FatalError(ILLEGAL_ELEMENT_NUMBER);
+#endif
+	sp = ChunkArrayElementToPtr(bd->BD_spline1.SI_points, n, &size);
+	StoreWWFAsWBF(&sp->SPS_point.PWBF_x, pbs->PBS_x.BS_current);
+	StoreWWFAsWBF(&sp->SPS_point.PWBF_y, pbs->PBS_y.BS_current);
+	UpdatePointBlendStruct(pbs);
+    }
+}
+
+/***********************************************************************
+ *		UpdateColorValues
+ ***********************************************************************
+ * The current red, green and blue (integer parts), each stepped.
+ */
+static void
+UpdateColorValues(ColorBlendStruct *cbs, byte *r, byte *g, byte *b)
+{
+    sword v;
+
+    v = WWF_INT(cbs->CBS_red.BS_current);
+    UpdateBlendStruct(&cbs->CBS_red);
+    EC_ERROR_IF((v >> 8) & 0xff, EXPECTED_ZERO_VALUE);
+    *r = (byte) v;
+    v = WWF_INT(cbs->CBS_green.BS_current);
+    UpdateBlendStruct(&cbs->CBS_green);
+    EC_ERROR_IF((v >> 8) & 0xff, EXPECTED_ZERO_VALUE);
+    *g = (byte) v;
+    v = WWF_INT(cbs->CBS_blue.BS_current);
+    UpdateBlendStruct(&cbs->CBS_blue);
+    EC_ERROR_IF((v >> 8) & 0xff, EXPECTED_ZERO_VALUE);
+    *b = (byte) v;
+}
+
+/***********************************************************************
+ *		BlendUpdateAttrsForNextSpline
+ ***********************************************************************
+ * Line color, area color and line width (integer) of the first copy.
+ */
+static void
+BlendUpdateAttrsForNextSpline(BlendData *bd)
+{
+    byte r, g, b;
+    sword w;
+    optr o = BlendSpline(bd, &bd->BD_spline1);
+
+    UpdateColorValues(&bd->BD_lineColor, &r, &g, &b);
+    @call o::MSG_SPLINE_SET_LINE_COLOR(r, g, b);
+    UpdateColorValues(&bd->BD_areaColor, &r, &g, &b);
+    @call o::MSG_SPLINE_SET_AREA_COLOR(r, g, b);
+
+    w = WWF_INT(bd->BD_lineWidth.BS_current);
+    UpdateBlendStruct(&bd->BD_lineWidth);
+    @call o::MSG_SPLINE_SET_LINE_WIDTH(MAKE_WWF(w, 0));
+    EC_BLEND(bd);
+}
+
+/***********************************************************************
+ *		BlendUpdateVisBoundsForNextSpline
+ ***********************************************************************
+ * Move the first copy to the current (rounded) position, step it, and
+ * have the copy recalculate its size.
+ */
+static void
+BlendUpdateVisBoundsForNextSpline(BlendData *bd)
+{
+    WWFixedAsDWord x = bd->BD_visIncs.PBS_x.BS_current;
+    WWFixedAsDWord y = bd->BD_visIncs.PBS_y.BS_current;
+    sword ix, iy;
+    optr o = BlendSpline(bd, &bd->BD_spline1);
+
+    UpdatePointBlendStruct(&bd->BD_visIncs);
+    ix = RoundDW(x);
+    iy = RoundDW(y);
+    @call o::MSG_VIS_SET_POSITION(ix, iy);
+    (void) @call o::MSG_VIS_RECALC_SIZE((word) ix, (word) iy);
+}
+
+/***********************************************************************
+ *		BlendCreateNextSpline
+ ***********************************************************************
+ * Make the first copy the next step and hand it (^lcx:dx) to the
+ * output with the output message.
+ */
+static void
+BlendCreateNextSpline(BlendData *bd)
+{
+    optr spline;
+
+    EC_BLEND(bd);
+    BlendUpdatePointsForNextSpline(bd);
+    BlendUpdateAttrsForNextSpline(bd);
+    BlendUpdateVisBoundsForNextSpline(bd);
+
+    spline = BlendSpline(bd, &bd->BD_spline1);
+    (void) CObjMessageP(MF_CALL, bd->BD_params.BP_outputOD,
+			bd->BD_params.BP_outputMessage, &spline,
+			sizeof(spline), NULL, 0);
+    EC_BLEND(bd);
+}
+
+/***********************************************************************
+ *		BlendBlend
+ ***********************************************************************
+ * Make the steps (at least one, as the asm).
+ */
+static void
+BlendBlend(BlendData *bd)
+{
+    word n = 0;
+
+    EC_BLEND(bd);
+    do {
+	BlendCreateNextSpline(bd);
+	n++;
+    } while ((sword) n < (sword) bd->BD_params.BP_numSteps);
+}
+
+/***********************************************************************
+ *		BlendCleanUp
+ ***********************************************************************
+ * Free the two blocks.  They are VM blocks of the splines' file: the
+ * asm's MemFree left their VM blocks pointing at freed handles (the EC
+ * kernel stops at MEM_FREE_PASSED_A_BLOCK_IN_A_VM_FILE), so they go
+ * with VMFree.
+ */
+static void
+BlendCleanUp(BlendData *bd)
+{
+    VMFileHandle file = bd->BD_params.BP_vmFileHandle;
+
+    VMUnlock(bd->BD_pointsBlock);
+    VMFree(file, VMMemBlockToVMBlock(bd->BD_pointsBlock, NULL));
+    MemUnlock(bd->BD_handle);
+    VMFree(file, VMMemBlockToVMBlock(bd->BD_handle, NULL));
+}
+
+/***********************************************************************
+ *		Blend
+ ***********************************************************************/
+void _pascal
+Blend(BlendParams *params)
+{
+    BlendData bd;
+
+    memset(&bd, 0, sizeof(bd));
+    BlendCreateMemBlocks(&bd, params);
+    BlendCopySourceSplines(&bd);
+    BlendGetLengths(&bd);
+    BlendInsertPointsInCopies(&bd);
+    BlendInsertControls(&bd);
+    BlendCalcDifferences(&bd);
+    BlendBlend(&bd);
+    BlendCleanUp(&bd);
+}

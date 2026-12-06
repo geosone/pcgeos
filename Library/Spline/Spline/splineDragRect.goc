@@ -1,0 +1,243 @@
+/*
+ * splineDragRect.goc -- after splineDragRect.asm: drag-selection, the
+ * dotted rectangle dragged open in the edit modes and the anchors it
+ * selects.
+ */
+@include "splineInt.goh"
+
+/***********************************************************************
+ *		SplineDSDragRectangle
+ ***********************************************************************
+ * Start a drag rectangle: unselect the segments if the user was
+ * selecting segments, then draw the rectangle at its first size.
+ */
+void
+SplineDSDragRectangle(SplineCtx *sc)
+{
+    ScratchData *sd;
+
+    if (SplineGetActionType(sc) == AT_SELECT_SEGMENT)
+	SplineUnselectAll(sc);
+
+    sd = SplineScratch(sc);
+    SplineDrawDragRect(sc, sd->SD_mouse.P_x, sd->SD_mouse.P_y);
+}
+
+/***********************************************************************
+ *		SplineESDragRectangle
+ ***********************************************************************
+ * Erase the drag rectangle and select (and draw) what is in it.
+ */
+void
+SplineESDragRectangle(SplineCtx *sc)
+{
+    ScratchData *sd;
+
+    ECSplineInstanceAndPoints(sc);
+
+    sd = SplineScratch(sc);
+    SplineDrawDragRect(sc, sd->SD_mouse.P_x, sd->SD_mouse.P_y);
+    SplineEndDragRectCommon(sc);
+}
+
+/***********************************************************************
+ *		SplineEndDragRectCommon
+ ***********************************************************************
+ * End a drag-rectangle operation: erase the control lines and handles
+ * of the old selection, empty the selected list, select the anchors
+ * with filled handles and draw the new selection.
+ */
+void
+SplineEndDragRectCommon(SplineCtx *sc)
+{
+    SplineSetInvertModeFar(sc);
+    SplineOperateOnSelectedPointsFar(sc, SOT_ERASE,
+				     SDF_CONTROL_LINES | SDF_FILLED_HANDLES,
+				     SWP_ALL_CONTROLS, 0, 0);
+
+    ChunkArrayZero(SplineChunk(sc, SplineInst(sc)->VSI_selectedPoints));
+
+    /* the asm left ah (the draw flags) from the erase above */
+    SplineOperateOnAllPoints(sc, SOT_SELECT_ANCHORS_WITH_FILLED_HANDLES,
+			     SDF_CONTROL_LINES | SDF_FILLED_HANDLES,
+			     SWPF_ANCHOR_POINT, 0, 0);
+
+    SplineDrawSelectedPoints(sc);
+}
+
+/***********************************************************************
+ *		SplineRedrawDragRect
+ ***********************************************************************
+ * Erase the old drag rectangle (to SD_lastMouse) and draw the new one
+ * (to SD_mouse).
+ */
+static void
+SplineRedrawDragRect(SplineCtx *sc)
+{
+    ScratchData *sd;
+    sword x, y;
+
+    ECSplineInstanceAndLMemBlock(sc);
+
+    sd = SplineScratch(sc);
+    x = sd->SD_lastMouse.P_x;
+    y = sd->SD_lastMouse.P_y;
+    SplineDrawDragRect(sc, x, y);
+
+    sd = SplineScratch(sc);
+    x = sd->SD_mouse.P_x;
+    y = sd->SD_mouse.P_y;
+    SplineDrawDragRect(sc, x, y);
+}
+
+/***********************************************************************
+ *		SplinePtrMoveRectangle
+ ***********************************************************************
+ * Move the drag rectangle on a ptr event and redraw the anchors'
+ * handles by whether they are in it.  (x, y) are the mouse deltas;
+ * mouseFlags goes to the operation as paramCX (its high byte the
+ * UIFunctionsActive).
+ */
+Boolean
+SplinePtrMoveRectangle(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    SplineRedrawDragRect(sc);
+
+    SplineOperateOnAllPoints(sc, SOT_DRAW_FOR_SELECTION_RECTANGLE, 0,
+			     SWPF_ANCHOR_POINT, mouseFlags, (word) y);
+    (void) x;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplinePointInRectangleLow?
+ ***********************************************************************
+ * TRUE if (x, y) is in the rectangle (left, top, right, bottom),
+ * the edges included.  (splineMath.asm has the asm; it has no other
+ * C caller.)
+ */
+static Boolean
+SplinePointInRectangleLow(sword x, sword y, sword left, sword top,
+			  sword right, sword bottom)
+{
+    if (x < left || x > right || y < top || y > bottom)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SplinePointInDragRectangle?
+ ***********************************************************************
+ * TRUE if the point pointNum is inside the drag rectangle; *point is
+ * the point (the asm's ds:di).
+ */
+static Boolean
+SplinePointInDragRectangle(SplineCtx *sc, word pointNum,
+			   SplinePointStruct **point)
+{
+    SplinePointStruct *p = SplinePointPtr(sc, pointNum);
+    ScratchData *sd = SplineScratch(sc);
+    sword x, y, left, top, right, bottom, t;
+
+    *point = p;
+    x = SWBFRound(&p->SPS_point.PWBF_x);
+    y = SWBFRound(&p->SPS_point.PWBF_y);
+
+    right = sd->SD_startRect.P_x;
+    bottom = sd->SD_startRect.P_y;
+    left = sd->SD_mouse.P_x;
+    top = sd->SD_mouse.P_y;
+
+    if (left > right) {
+	t = left;
+	left = right;
+	right = t;
+    }
+    if (top > bottom) {
+	t = top;
+	top = bottom;
+	bottom = t;
+    }
+    return SplinePointInRectangleLow(x, y, left, top, right, bottom);
+}
+
+/***********************************************************************
+ *		SplineDrawPointForDragRect
+ ***********************************************************************
+ * Draw the anchor's handle by whether it is in the drag rectangle:
+ *	outside:		filled = selected
+ *	inside, UIFA_ADJUST:	filled = not selected (toggle)
+ *	inside, otherwise:	filled (UIFA_EXTEND or nothing)
+ */
+void
+SplineDrawPointForDragRect(SplineCtx *sc, word pointNum,
+			   SplineDrawFlags drawFlags,
+			   SplineOperateParam paramCX,
+			   SplineOperateParam paramDX)
+{
+    SplinePointStruct *p;
+    byte uiFunctions = (byte) (paramCX >> 8);
+
+    (void) drawFlags;
+    (void) paramDX;
+
+    ECSplineAnchorPoint(sc, pointNum);
+
+    if (SplinePointInDragRectangle(sc, pointNum, &p)) {
+	if ((uiFunctions & UIFA_ADJUST) &&
+	    (p->SPS_info & APIF_SELECTED)) {
+	    SplineDrawHollowHandle(sc, p);
+	    return;
+	}
+    } else if (!(p->SPS_info & APIF_SELECTED)) {
+	SplineDrawHollowHandle(sc, p);
+	return;
+    }
+    SplineDrawFilledHandle(sc, p);
+}
+
+/***********************************************************************
+ *		SplineDrawDragRect
+ ***********************************************************************
+ * Draw (invert) the dotted rectangle from SD_startRect to (x, y).
+ */
+void
+SplineDrawDragRect(SplineCtx *sc, sword x, sword y)
+{
+    GStateHandle gstate;
+    ScratchData *sd;
+
+    ECSplineInstanceAndLMemBlock(sc);
+
+    gstate = SplineInst(sc)->VSI_gstate;
+    GrSetLineWidth(gstate, 0);
+    GrSetMixMode(gstate, MM_INVERT);
+    GrSetLineStyle(gstate, LS_DOTTED, 0, NULL, 0);
+
+    sd = SplineScratch(sc);
+    GrDrawRect(gstate, sd->SD_startRect.P_x, sd->SD_startRect.P_y, x, y);
+}
+
+/***********************************************************************
+ *		SplineSelectAnchorIfHandleFilled
+ ***********************************************************************
+ * Select the anchor if its filled-handle bit is set, else clear its
+ * selected bit.  Draws nothing.
+ */
+void
+SplineSelectAnchorIfHandleFilled(SplineCtx *sc, word pointNum,
+				 SplineDrawFlags drawFlags,
+				 SplineOperateParam paramCX,
+				 SplineOperateParam paramDX)
+{
+    SplinePointStruct *p;
+
+    ECSplineAnchorPoint(sc, pointNum);
+
+    p = SplinePointPtr(sc, pointNum);
+    if (p->SPS_info & PIF_FILLED_HANDLE) {
+	SplineSelectPoint(sc, pointNum, drawFlags, paramCX, paramDX);
+	return;
+    }
+    p->SPS_info &= ~APIF_SELECTED;
+}

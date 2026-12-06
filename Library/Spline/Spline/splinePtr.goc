@@ -1,0 +1,334 @@
+/*
+ * splinePtr.goc -- after splinePtr.asm: MSG_META_PTR (follow the mouse
+ * in the create modes, move anchors, segments and controls in the edit
+ * modes).
+ */
+@include "splineInt.goh"
+
+/* the number of SplineMode values */
+#define SPLINE_MODE_COUNT	(SM_INACTIVE + 1)
+
+/***********************************************************************
+ *		SplineDeltaMousePosition
+ ***********************************************************************
+ * Store the mouse (*x, *y) in SD_mouse (the old one in SD_lastMouse)
+ * and its movement in SD_deltas; *x, *y: the deltas.
+ */
+static void
+SplineDeltaMousePosition(SplineCtx *sc, sword *x, sword *y)
+{
+    ScratchData *sd;
+
+    ECSplineInstanceAndLMemBlock(sc);
+
+    sd = SplineScratch(sc);
+    sd->SD_lastMouse.P_x = sd->SD_mouse.P_x;
+    sd->SD_mouse.P_x = *x;
+    *x = (sword) (*x - sd->SD_lastMouse.P_x);
+    sd->SD_deltas.P_x = *x;
+
+    sd->SD_lastMouse.P_y = sd->SD_mouse.P_y;
+    sd->SD_mouse.P_y = *y;
+    *y = (sword) (*y - sd->SD_lastMouse.P_y);
+    sd->SD_deltas.P_y = *y;
+}
+
+/***********************************************************************
+ *		SplinePtr	MSG_META_PTR
+ ***********************************************************************
+ * A mouse movement: do what the mode does with it, given the mouse
+ * deltas.
+ */
+@extern method VisSplineClass, MSG_META_PTR
+{
+    SplineCtx sc;
+    SplineMode mode;
+    sword x = xPosition, y = yPosition;
+
+    SplineCreateGState(oself);
+    mode = SplineMouseMethodCommon(oself, &sc, &x, &y);
+    SplineDeltaMousePosition(&sc, &x, &y);
+    EC_ERROR_IF(mode >= SPLINE_MODE_COUNT, ILLEGAL_CALL_TABLE_VALUE);
+    SplinePtrCalls[mode](&sc, x, y, inputState);
+    SplineEndmCommon(&sc);
+    SplineDestroyGState(&sc);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		SplinePtrMouseUp
+ ***********************************************************************
+ * The mouse is up: erase the curve from the last anchor to the
+ * previous mouse position and draw one to the new position.
+ */
+static void
+SplinePtrMouseUp(SplineCtx *sc)
+{
+    Point m;
+
+    SplineSetInvertMode(sc);
+
+    m = SplineScratch(sc)->SD_lastMouse;
+    SplineDrawFromLastAnchor(sc, m.P_x, m.P_y);
+
+    m = SplineScratch(sc)->SD_mouse;
+    SplineDrawFromLastAnchor(sc, m.P_x, m.P_y);
+}
+
+/***********************************************************************
+ *		SplinePtrCreateCommon
+ ***********************************************************************
+ * In the create modes: move the action control, or follow the mouse
+ * with the curve from the last anchor.
+ */
+Boolean
+SplinePtrCreateCommon(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    ActionType at = SplineGetActionType(sc);
+
+    if (at == AT_MOVE_CONTROL) {
+	SplineMakeTempCopyOfVisBounds(sc);
+	(void) SplineMoveControl(sc, x, y, mouseFlags);
+    } else if (at == AT_CREATE_MODE_MOUSE_UP) {
+	SplinePtrMouseUp(sc);
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplinePtrBeginnerSplineCreate
+ ***********************************************************************
+ * In beginner spline create mode, while following the mouse: update
+ * the controls of the last anchor (auto smooth towards the mouse) and
+ * redraw its curves.
+ */
+Boolean
+SplinePtrBeginnerSplineCreate(SplineCtx *sc, sword x, sword y,
+			      word mouseFlags)
+{
+    word anchor;
+    Point m;
+
+    (void) y;
+    (void) mouseFlags;
+
+    if (SplineGetActionType(sc) != AT_CREATE_MODE_MOUSE_UP)
+	return FALSE;
+
+    /* to the last anchor, unless there is none */
+    if (SplineGotoLastAnchor(sc, &anchor))
+	return FALSE;
+
+    SplineSetInvertMode(sc);
+
+    /* erase the old curves */
+    SplineOperateOnCurrentPoint(sc, anchor, SOT_ERASE, SDF_IM_CURVE,
+				SWPF_PREV_ANCHOR, (word) x);
+    m = SplineScratch(sc)->SD_lastMouse;
+    SplineDrawFromLastAnchor(sc, m.P_x, m.P_y);
+
+    /* update the controls */
+    m = SplineScratch(sc)->SD_mouse;
+    SplineUpdateAutoSmoothControlsCXDX(sc, anchor, m.P_x, m.P_y);
+
+    /* redraw the curves */
+    SplineDrawFromLastAnchor(sc, m.P_x, m.P_y);
+    SplineOperateOnCurrentPoint(sc, anchor, SOT_DRAW, SDF_IM_CURVE,
+				SWPF_PREV_ANCHOR, (word) m.P_x);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineMoveCommon
+ ***********************************************************************
+ * In the edit modes: the move of the current action by the mouse
+ * deltas (x, y); nothing for the other actions.
+ */
+Boolean
+SplineMoveCommon(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    ActionType at = SplineGetActionType(sc);
+
+    /* nothing on AT_NONE and the select actions */
+    if (at < AT_MOVE_ANCHOR || at > AT_MOVE_RECTANGLE)
+	return FALSE;
+
+    /* copy the vis bounds to the scratch chunk to see if the move
+     * affects them */
+    SplineMakeTempCopyOfVisBounds(sc);
+    SplineSetInvertMode(sc);
+    (void) SplineMoveCalls[at - AT_MOVE_ANCHOR](sc, x, y, mouseFlags);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineMoveAnchor
+ ***********************************************************************
+ * Move the selected anchors by (x, y): erase, move, update the
+ * controls, see if the vis bounds changed, redraw.
+ */
+
+/* the points whose controls follow the anchors, by SplineMode */
+static const SplineWhichPointFlags updateControlTable[] = {
+    (SplineWhichPointFlags) -1,		/* SM_BEGINNER_POLYLINE_CREATE */
+    (SplineWhichPointFlags) -1,		/* SM_BEGINNER_SPLINE_CREATE */
+    (SplineWhichPointFlags) -1,		/* SM_ADVANCED_CREATE */
+    SWPF_PREV_ANCHOR | SWPF_ANCHOR_POINT | SWPF_NEXT_ANCHOR,
+					/* SM_BEGINNER_EDIT */
+    SWPF_ANCHOR_POINT,			/* SM_ADVANCED_EDIT */
+    0
+};
+
+/* the points to add to the bounding box, by SplineMode */
+static const SplineWhichPointFlags boundingBoxTable[] = {
+    (SplineWhichPointFlags) -1,		/* SM_BEGINNER_POLYLINE_CREATE */
+    (SplineWhichPointFlags) -1,		/* SM_BEGINNER_SPLINE_CREATE */
+    (SplineWhichPointFlags) -1,		/* SM_ADVANCED_CREATE */
+    SWP_ANCHOR_ALL_CONTROLS_BEGINNER,	/* SM_BEGINNER_EDIT */
+    SWP_ANCHOR_AND_CONTROLS,		/* SM_ADVANCED_EDIT */
+    0
+};
+
+/* checkBeginnerMode: in beginner edit, draw or erase (op: SOT_DRAW,
+ * SOT_ERASE) the outer curves too.  paramCX is the asm's cx, the op in
+ * cl over whatever ch held; drawFlags its ah. */
+static void
+SplineMoveAnchorCheckBeginnerMode(SplineCtx *sc, SplineDrawFlags drawFlags,
+				  SplineOperateParam paramCX, sword y)
+{
+    if (SplineGetMode(sc) != SM_BEGINNER_EDIT)
+	return;
+    SplineOperateOnSelectedPoints(sc, SOT_CHECK_BEGINNER_ANCHOR_MOVE,
+				  drawFlags, SWPF_ANCHOR_POINT, paramCX,
+				  (word) y);
+}
+
+Boolean
+SplineMoveAnchor(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    SplineMode mode;
+    word handle;
+
+    (void) mouseFlags;
+
+    /* erase curves and control lines (there are no control lines in
+     * beginner mode, but who cares?) */
+    SplineOperateOnSelectedPoints(sc, SOT_ERASE,
+				  SDF_IM_CURVE | SDF_CONTROL_LINES,
+				  SWP_ANCHOR_CONTROLS_AND_CURVES, (word) x,
+				  (word) y);
+    SplineMoveAnchorCheckBeginnerMode(sc, SDF_IM_CURVE | SDF_CONTROL_LINES,
+				      ((word) x & 0xff00) | SOT_ERASE, y);
+
+    /* add the deltas to the anchors (controls follow by smoothness) */
+    SplineOperateOnSelectedPoints(sc, SOT_ADD_DELTAS,
+				  SDF_IM_CURVE | SDF_CONTROL_LINES,
+				  SWPF_ANCHOR_POINT, (word) x, (word) y);
+
+    /* update the controls now that all the anchors have moved */
+    mode = SplineGetMode(sc);
+    SplineOperateOnSelectedPoints(sc, SOT_UPDATE_CONTROLS_FROM_ANCHOR,
+				  SDF_IM_CURVE | SDF_CONTROL_LINES,
+				  updateControlTable[mode], (word) x,
+				  (word) y);
+
+    handle = (byte) SplineInst(sc)->VSI_handleSize.BBF_int;
+    SplineOperateOnSelectedPoints(sc, SOT_ADD_TO_BOUNDING_BOX, 0,
+				  boundingBoxTable[mode], handle, (word) y);
+
+    /* check to change the spline's size */
+    SplineDetermineIfTempVisBoundsChanged(sc);
+
+    /* redraw the IM curves */
+    SplineOperateOnSelectedPoints(sc, SOT_DRAW, SDF_IM_CURVE,
+				  SWP_ANCHOR_CONTROLS_AND_CURVES, handle,
+				  (word) y);
+
+    /* redraw the outer curves in beginner mode */
+    SplineMoveAnchorCheckBeginnerMode(sc, SDF_IM_CURVE, SOT_DRAW, y);
+
+    /* redraw the control lines (in the advanced modes) */
+    mode = SplineGetMode(sc);
+    if (mode == SM_ADVANCED_CREATE || mode == SM_ADVANCED_EDIT)
+	SplineOperateOnSelectedPoints(sc, SOT_DRAW, SDF_CONTROL_LINES,
+				      SWPF_NEXT_CONTROL | SWPF_PREV_CONTROL,
+				      SOT_DRAW, (word) y);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineMoveSegment
+ ***********************************************************************
+ * Move the selected segments in advanced edit mode: the next controls
+ * (and the next anchors' prev controls) move by the mouse deltas.
+ */
+Boolean
+SplineMoveSegment(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    word handle;
+
+    (void) mouseFlags;
+
+    /* erase */
+    SplineOperateOnSelectedPoints(sc, SOT_ERASE,
+				  SDF_IM_CURVE | SDF_CONTROL_LINES,
+				  SWP_SEGMENT, (word) x, (word) y);
+
+    /* update */
+    SplineOperateOnSelectedPoints(sc, SOT_ADD_DELTAS,
+				  SDF_IM_CURVE | SDF_CONTROL_LINES,
+				  SWPF_NEXT_CONTROL | SWPF_NEXT_FAR_CONTROL,
+				  (word) x, (word) y);
+
+    /* the same points to the bounding box (the asm kept bx) */
+    handle = (byte) SplineInst(sc)->VSI_handleSize.BBF_int;
+    SplineOperateOnSelectedPoints(sc, SOT_ADD_TO_BOUNDING_BOX, 0,
+				  SWPF_NEXT_CONTROL | SWPF_NEXT_FAR_CONTROL,
+				  handle, (word) y);
+
+    SplineDetermineIfTempVisBoundsChanged(sc);
+
+    /* redraw */
+    SplineOperateOnSelectedPoints(sc, SOT_DRAW,
+				  SDF_IM_CURVE | SDF_CONTROL_LINES,
+				  SWP_SEGMENT, handle, (word) y);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineMoveControl
+ ***********************************************************************
+ * Move the action control by the mouse deltas (x, y) in advanced
+ * create / advanced edit; the other control follows.
+ */
+Boolean
+SplineMoveControl(SplineCtx *sc, sword x, sword y, word mouseFlags)
+{
+    word control = SplineInst(sc)->VSI_actionPoint;
+    SplineWhichPointFlags which;
+    word handle;
+
+    (void) mouseFlags;
+    ECSplineControlPoint(sc, control);
+
+    /* erase */
+    which = SplineSetFlagsForControlMove(sc, control);
+    SplineOperateOnCurrentPoint(sc, control, SOT_ERASE, SDT_MOVE_CONTROL,
+				which, (word) x);
+
+    /* update: the control, then the other control */
+    SplineUserChangeControlPoint(sc, control, x, y);
+    SplineChangeOtherControlPoint(sc, control);
+
+    handle = (byte) SplineInst(sc)->VSI_handleSize.BBF_int;
+    SplineOperateOnCurrentPoint(sc, control, SOT_ADD_TO_BOUNDING_BOX, 0,
+				SWPF_NEXT_CONTROL | SWPF_PREV_CONTROL,
+				handle);
+
+    SplineDetermineIfTempVisBoundsChanged(sc);
+
+    /* redraw */
+    SplineOperateOnCurrentPoint(sc, control, SOT_DRAW, SDT_MOVE_CONTROL,
+				which, handle);
+    return FALSE;
+}

@@ -1,0 +1,770 @@
+/*
+ * splineUndo.goc -- after splineUndo.asm: undo and redo of the spline's
+ * actions.  The undo array (VSI_undoPoints, UndoArrayElement, sorted by
+ * point number) keeps copies of the points an action changes; the new
+ * array (VSI_newPoints) the points it added or touched.  Every action
+ * is one undo chain of one action at the process (UADT_FLAGS: the data
+ * word in the low word of UADF_flags, the UndoType in the high one);
+ * MSG_META_UNDO runs the SplineUndoCalls entry and starts the redo
+ * action.
+ */
+@include "splineInt.goh"
+
+/***********************************************************************
+ *		SplineLookupUndoPoint
+ ***********************************************************************
+ * Look up the point pointNum in the undo array undo (increasing order,
+ * compared signed as the asm).  FALSE: found, *elem is the element.
+ * TRUE: not found.
+ */
+static Boolean
+SplineLookupUndoPoint(SplineCtx *sc, ChunkHandle undo, word pointNum,
+		      UndoArrayElement **elem)
+{
+    optr arr = SplineChunk(sc, undo);
+    word i, n = ChunkArrayGetCount(arr), size;
+    UndoArrayElement *e;
+
+    for (i = 0; i < n; i++) {
+	e = ChunkArrayElementToPtr(arr, i, &size);
+	if (e->UAE_pointNum == pointNum) {
+	    *elem = e;
+	    return FALSE;
+	}
+	if ((sword) e->UAE_pointNum > (sword) pointNum)
+	    break;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SplineGetPointData
+ ***********************************************************************
+ * The point pointNum, or its undo copy if drawFlags has
+ * SDF_USE_UNDO_INSTEAD_OF_TEMP and the point is PIF_TEMP.  As the asm,
+ * a temp point without an undo copy (while there is an undo array)
+ * returns TRUE; *point is then the point itself.
+ */
+Boolean
+SplineGetPointData(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		   SplinePointStruct **point)
+{
+    SplinePointStruct *p;
+    UndoArrayElement *u;
+    ChunkHandle undo;
+
+    ECSplineInstanceAndPoints(sc);
+    if (pointNum >= SplineNumPoints(sc))
+	return TRUE;
+    p = SplinePointPtr(sc, pointNum);
+    *point = p;
+    if (!(p->SPS_info & PIF_TEMP))
+	return FALSE;
+    if (!(drawFlags & SDF_USE_UNDO_INSTEAD_OF_TEMP))
+	return FALSE;
+    undo = SplineInst(sc)->VSI_undoPoints;
+    if (!undo)
+	return FALSE;
+    if (SplineLookupUndoPoint(sc, undo, pointNum, &u))
+	return TRUE;
+    *point = &u->UAE_data;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineCopyPointToUndo
+ ***********************************************************************
+ * SOT_COPY_TO_UNDO: copy pointNum into the undo array, in increasing
+ * order; nothing if it is there already (two adjacent selected anchors
+ * both add their neighbouring controls, for example).
+ */
+void
+SplineCopyPointToUndo(SplineCtx *sc, word pointNum,
+		      SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		      SplineOperateParam paramDX)
+{
+    optr undo;
+    word i, n, size;
+    UndoArrayElement *e = NULL;
+
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+    ECSplineInstanceAndPoints(sc);
+    ECSplinePoint(sc, pointNum);
+
+    undo = SplineChunk(sc, SplineInst(sc)->VSI_undoPoints);
+    n = ChunkArrayGetCount(undo);
+    for (i = 0; i < n; i++) {
+	e = ChunkArrayElementToPtr(undo, i, &size);
+	if (e->UAE_pointNum == pointNum)
+	    return;
+	if ((sword) e->UAE_pointNum > (sword) pointNum)
+	    break;
+    }
+    if (i < n)
+	e = ChunkArrayInsertAt(undo, e, sizeof(UndoArrayElement));
+    else
+	e = ChunkArrayAppend(undo, sizeof(UndoArrayElement));
+    e->UAE_pointNum = pointNum;
+    memcpy(&e->UAE_data, SplinePointPtr(sc, pointNum),
+	   sizeof(SplinePointStruct));
+}
+
+/***********************************************************************
+ *		UndoError
+ ***********************************************************************
+ * SplineInitUndoCalls[UT_NONE]: a fatal error (EC and NEC, as the
+ * asm's ERROR).
+ */
+word
+UndoError(SplineCtx *sc, word undoData, AddUndoActionFlags *undoFlags)
+{
+    (void) sc;
+    (void) undoData;
+    *undoFlags = 0;
+    FatalError(ILLEGAL_UNDO);
+    return 0;
+}
+
+/***********************************************************************
+ *		SplineUndo
+ ***********************************************************************
+ * MSG_META_UNDO: undo the action, select what it names, start the redo
+ * action, recalc the vis bounds.
+ */
+@extern method VisSplineClass, MSG_META_UNDO
+{
+    SplineCtx sc;
+    dword flags = undoData->UAS_data.UADU_flags.UADF_flags;
+    word data = (word) flags;
+    UndoType type = (UndoType) (flags >> 16);
+    UndoType redo;
+    word redoData;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    /* unselect all (the undo or new list becomes the selection) */
+    SplineUnselectAll(&sc);
+
+#if ERROR_CHECK
+    /* the asm compared with the etype's size, so 34 passes */
+    EC_ERROR_IF(type > UT_CLOSE_CURVE + 2, ILLEGAL_CALL_TABLE_VALUE);
+#endif
+    redoData = SplineUndoCalls[type / 2](&sc, data);
+
+    SplineDrawSelectedPoints(&sc);
+
+    /* the redo action; none if the chain was dealt with */
+    redo = SplineRedoValues[type / 2];
+    if (redo)
+	SplineInitUndo(&sc, redo, redoData);
+
+    SplineRecalcVisBounds(&sc);
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineUndoFreeingAction
+ ***********************************************************************
+ * MSG_META_UNDO_FREEING_ACTION: free the attribute chunk of a
+ * UT_LINE_ATTR / UT_AREA_ATTR action.
+ */
+@extern method VisSplineClass, MSG_META_UNDO_FREEING_ACTION
+{
+    SplineCtx sc;
+    dword flags = data->AUAS_data.UAS_data.UADU_flags.UADF_flags;
+    ChunkHandle chunk = (ChunkHandle) (word) flags;
+#if ERROR_CHECK
+    UndoType type = (UndoType) (flags >> 16);
+#endif
+
+    (void) pself;
+    SplineMethodCommon(oself, &sc);
+#if ERROR_CHECK
+    EC_ERROR_IF(type != UT_LINE_ATTR && type != UT_AREA_ATTR,
+		ILLEGAL_UNDO);
+#endif
+    LMemFree(SplineChunk(&sc, chunk));
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineUndoInsertAnchors
+ ***********************************************************************
+ * Undo an insert-anchors or a subdivision: select the prev anchor of
+ * every new point, delete the new anchors and their controls, put the
+ * undo controls back.  Returns undoData (the subdivision parameter).
+ */
+word
+SplineUndoInsertAnchors(SplineCtx *sc, word undoData)
+{
+    /* the PREV of every NEW point to the selected list */
+    SplineOperateOnNewPoints(sc, SOT_SELECT_POINT, 0, SWPF_PREV_ANCHOR,
+			     0, 0);
+
+    /* delete the anchors and controls of the new list */
+    SplineOperateOnNewPoints(sc, SOT_DELETE, 0, SWP_CONTROLS, 0, 0);
+    SplineOperateOnNewPoints(sc, SOT_DELETE, 0, SWPF_ANCHOR_POINT, 0, 0);
+
+    /* the controls back to their old positions */
+    SplineOperateOnUndoPoints(sc, SOUT_COPY_TO_POINTS);
+
+    /* the selected list to the new one (for a redo) */
+    SplineCopySelectedToNew(sc);
+    SplineInvalidate(sc);
+    return undoData;
+}
+
+/***********************************************************************
+ *		SplineRedoCommon
+ ***********************************************************************
+ * Select the new list and send msg (one of the three below) to the
+ * spline, which works on the selection.
+ */
+static void
+SplineRedoCommon(SplineCtx *sc, Message msg)
+{
+    SplineOperateOnNewPoints(sc, SOT_SELECT_POINT, 0, SWPF_ANCHOR_POINT,
+			     0, 0);
+    if (msg == MSG_SPLINE_INSERT_ANCHORS)
+	(void) @call SplineSelf(sc)::MSG_SPLINE_INSERT_ANCHORS();
+    else if (msg == MSG_SPLINE_DELETE_ANCHORS)
+	(void) @call SplineSelf(sc)::MSG_SPLINE_DELETE_ANCHORS();
+    else
+	(void) @call SplineSelf(sc)::MSG_SPLINE_DELETE_CONTROLS();
+}
+
+/* SplineRedoInsertAnchors: redo an undone insert-anchors */
+word
+SplineRedoInsertAnchors(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    SplineRedoCommon(sc, MSG_SPLINE_INSERT_ANCHORS);
+    return 0;
+}
+
+/***********************************************************************
+ *		SplineRedoSubdivide
+ ***********************************************************************
+ * Redo a beginner-edit subdivision: subdivide again from the first
+ * point of the new list at undoData.
+ */
+word
+SplineRedoSubdivide(SplineCtx *sc, word undoData)
+{
+    word size;
+    SelectedListEntry *e;
+    word anchor;
+
+    e = ChunkArrayElementToPtr(
+	    SplineChunk(sc, SplineInst(sc)->VSI_newPoints), 0, &size);
+    anchor = e->SLE_pointNum;
+    (void) SplineSubdivideOnParam(sc, anchor, undoData);
+    return 0;
+}
+
+/***********************************************************************
+ *		SplineUndoDeleteAnchors
+ ***********************************************************************
+ * Undo a delete-anchors: put the undo points back and select them.
+ */
+word
+SplineUndoDeleteAnchors(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+
+    /* erase the mouse sprite */
+    SplineDrawFromLastAnchorToMouse(sc);
+
+    /* invalidate the points of the new list */
+    SplineOperateOnNewPoints(sc, SOT_INVALIDATE, 0, SWPF_ANCHOR_POINT,
+			     0, 0);
+
+    /* the undo points into the points array, selected */
+    SplineOperateOnUndoPoints(sc, SOUT_INSERT_IN_POINTS);
+    SplineOperateOnUndoPoints(sc, SOUT_MAKE_SELECTED);
+
+    SplineOperateOnSelectedPoints(sc, SOT_INVALIDATE, 0, SWP_BOTH_CURVES,
+				  0, 0);
+
+    /* draw the mouse sprite again */
+    SplineDrawFromLastAnchorToMouse(sc);
+    SplineCopySelectedToNew(sc);
+    return 0;
+}
+
+/* SplineRedoDeleteAnchors: redo an undone delete-anchors */
+word
+SplineRedoDeleteAnchors(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    SplineRedoCommon(sc, MSG_SPLINE_DELETE_ANCHORS);
+    return 0;
+}
+
+/* SplineUndoInsertControls: undo an insert-controls (delete them) */
+word
+SplineUndoInsertControls(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    SplineRedoCommon(sc, MSG_SPLINE_DELETE_CONTROLS);
+    return 0;
+}
+
+/***********************************************************************
+ *		SplineUndoDeleteControls
+ ***********************************************************************
+ * Undo a delete-controls: put the undo points back, select their
+ * anchors, and copy the selection to the new list for a redo.
+ */
+word
+SplineUndoDeleteControls(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    SplineOperateOnUndoPoints(sc, SOUT_INSERT_IN_POINTS);
+    SplineOperateOnUndoPoints(sc, SOUT_MAKE_SELECTED);
+    SplineOperateOnSelectedPoints(sc, SOT_INVALIDATE, 0, SWP_BOTH_CURVES,
+				  0, 0);
+    SplineCopySelectedToNew(sc);
+    return 0;
+}
+
+/* SplineRedoDeleteControls: redo an undone delete-controls */
+word
+SplineRedoDeleteControls(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    SplineRedoCommon(sc, MSG_SPLINE_DELETE_CONTROLS);
+    return 0;
+}
+
+/***********************************************************************
+ *		SplineOperateOnUndoPoints
+ ***********************************************************************
+ * Run the SplineOperateOnUndoCalls entry for type on every element of
+ * the undo array.  ChunkArrayEnum dereferences the array again for
+ * every element, so the entries may allocate in the points block.
+ */
+typedef struct {
+    SplineCtx			*OUC_sc;
+    SplineOperateOnUndoType	OUC_type;
+} OperateOnUndoCtx;
+
+static Boolean
+SplineOperateOnUndoPointsCB(void *element, void *enumData)
+{
+    OperateOnUndoCtx *c = enumData;
+    UndoArrayElement *e = element;
+
+    SplineOperateOnUndoCalls[c->OUC_type](c->OUC_sc, e->UAE_pointNum, e);
+    return FALSE;
+}
+
+void
+SplineOperateOnUndoPoints(SplineCtx *sc, SplineOperateOnUndoType type)
+{
+    OperateOnUndoCtx c;
+    ChunkHandle undo;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    undo = SplineInst(sc)->VSI_undoPoints;
+    if (!undo)
+	return;
+    c.OUC_sc = sc;
+    c.OUC_type = type;
+    (void) ChunkArrayEnum(SplineChunk(sc, undo), &c,
+			  SplineOperateOnUndoPointsCB);
+}
+
+/***********************************************************************
+ *		SplineOperateOnUndoCalls entries
+ ***********************************************************************/
+
+/* SOUT_MAKE_SELECTED: select the anchor of the undo point */
+void
+SplineSelectUndoPoint(SplineCtx *sc, word pointNum,
+		      UndoArrayElement *undoPoint)
+{
+    (void) pointNum;
+    SplineSelectPointFar(sc, SplineGotoAnchor(sc, undoPoint->UAE_pointNum));
+}
+
+/* SOUT_COPY_TO_POINTS: copy the undo point over its real point */
+void
+SplineCopyUndoToPoint(SplineCtx *sc, word pointNum,
+		      UndoArrayElement *undoPoint)
+{
+#if ERROR_CHECK
+    EC_ERROR_IF(pointNum >= SplineNumPoints(sc),
+		ILLEGAL_SPLINE_POINT_NUMBER);
+#endif
+    memcpy(SplinePointPtr(sc, pointNum), &undoPoint->UAE_data,
+	   sizeof(SplinePointStruct));
+}
+
+/* SOUT_EXCHANGE_WITH_POINTS: exchange the undo point and its real
+ * point */
+void
+SplineExchangeUndoWithPoint(SplineCtx *sc, word pointNum,
+			    UndoArrayElement *undoPoint)
+{
+    byte *u = (byte *) &undoPoint->UAE_data;
+    byte *p, t;
+    word i;
+
+    ECSplineInstanceAndPoints(sc);
+#if ERROR_CHECK
+    EC_ERROR_IF(pointNum >= SplineNumPoints(sc),
+		ILLEGAL_SPLINE_POINT_NUMBER);
+#endif
+    p = (byte *) SplinePointPtr(sc, pointNum);
+    for (i = 0; i < sizeof(SplinePointStruct); i++) {
+	t = p[i];
+	p[i] = u[i];
+	u[i] = t;
+    }
+}
+
+/* SOUT_INSERT_IN_POINTS: insert the undo point as point pointNum (a
+ * copy of it first: the block may move) */
+void
+SplineInsertUndoInPoints(SplineCtx *sc, word pointNum,
+			 UndoArrayElement *undoPoint)
+{
+    SplinePointStruct temp;
+    SplinePointStruct *p;
+
+    temp = undoPoint->UAE_data;
+    if (SplineInsertPoint(sc, pointNum, 0, 0, 0, &p))
+	return;
+    *p = temp;
+}
+
+/* SOUT_ADD_DELTAS: add SD_deltas to the undo point (integer parts) */
+void
+SplineAddDeltasToUndoPoint(SplineCtx *sc, word pointNum,
+			   UndoArrayElement *undoPoint)
+{
+    ScratchData *sd;
+
+    (void) pointNum;
+    ECSplineInstanceAndLMemBlock(sc);
+    sd = SplineScratch(sc);
+    undoPoint->UAE_data.SPS_point.PWBF_x.WBF_int =
+	(sword) (undoPoint->UAE_data.SPS_point.PWBF_x.WBF_int +
+		 sd->SD_deltas.P_x);
+    undoPoint->UAE_data.SPS_point.PWBF_y.WBF_int =
+	(sword) (undoPoint->UAE_data.SPS_point.PWBF_y.WBF_int +
+		 sd->SD_deltas.P_y);
+}
+
+/* SOUT_ADD_TO_NEW: the undo point into the new list */
+void
+SplineAddUndoToNew(SplineCtx *sc, word pointNum,
+		   UndoArrayElement *undoPoint)
+{
+    (void) pointNum;
+    ECSplineInstanceAndLMemBlock(sc);
+    SplineInsertInList(sc, SplineInst(sc)->VSI_newPoints,
+		       undoPoint->UAE_pointNum);
+}
+
+/***********************************************************************
+ *		The undo chain
+ ***********************************************************************/
+
+/* CheckIfIgnoring: TRUE if the process ignores undo actions */
+static Boolean
+CheckIfIgnoring(void)
+{
+    return GenProcessUndoCheckIfIgnoring() ? TRUE : FALSE;
+}
+
+/* undoStrings: the chain's title for the UndoType (0: none) */
+static optr
+SplineUndoTitle(UndoType type)
+{
+    switch (type) {
+    case UT_LINE_ATTR:		return @lineAttrStr;
+    case UT_AREA_ATTR:		return @areaAttrStr;
+    case UT_MOVE:		return @moveStr;
+    case UT_SUBDIVIDE:		return @insertStr;
+    case UT_INSERT_ANCHORS:	return @insertStr;
+    case UT_DELETE_ANCHORS:	return @deleteStr;
+    case UT_INSERT_CONTROLS:	return @curvyStr;
+    case UT_DELETE_CONTROLS:	return @straightStr;
+    case UT_ADD_POINT:		return @addStr;
+    case UT_OPEN_CURVE:		return @openStr;
+    case UT_CLOSE_CURVE:	return @closeStr;
+    default:			return NullOptr;
+    }
+}
+
+/* SplineUndoStartChain: begin a chain titled for the UndoType */
+static void
+SplineUndoStartChain(SplineCtx *sc, UndoType type)
+{
+    if (CheckIfIgnoring())
+	return;
+    @call process::MSG_GEN_PROCESS_UNDO_START_CHAIN(SplineUndoTitle(type),
+						    SplineSelf(sc));
+}
+
+/* SplineUndoAddAction: set up the action's data (whether or not undo
+ * is ignored) and add the action to the chain */
+static void
+SplineUndoAddAction(SplineCtx *sc, UndoType type, word undoData)
+{
+    AddUndoActionStruct a;
+    AddUndoActionFlags flags = 0;
+    word data;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    data = SplineInitUndoCalls[type / 2](sc, undoData, &flags);
+    if (CheckIfIgnoring())
+	return;
+
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_dataType = UADT_FLAGS;
+    a.AUAS_data.UAS_data.UADU_flags.UADF_flags =
+	((dword) type << 16) | data;
+    a.AUAS_flags = flags;
+    a.AUAS_output = SplineSelf(sc);
+    (void) @call process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(&a);
+}
+
+/* SplineUndoEndChain: finish the chain */
+static void
+SplineUndoEndChain(void)
+{
+    if (CheckIfIgnoring())
+	return;
+    @call process::MSG_GEN_PROCESS_UNDO_END_CHAIN(TRUE);
+}
+
+/***********************************************************************
+ *		SplineInitUndo
+ ***********************************************************************
+ * Most spline actions are atomic: begin a chain, add the action, end
+ * the chain.
+ */
+void
+SplineInitUndo(SplineCtx *sc, UndoType type, word undoData)
+{
+    ECSplineInstanceAndLMemBlock(sc);
+    SplineUndoStartChain(sc, type);
+    SplineUndoAddAction(sc, type, undoData);
+    SplineUndoEndChain();
+}
+
+/***********************************************************************
+ *		SplineInitUndoCalls entries
+ ***********************************************************************/
+
+/* SplineCopyChunk: copy the chunk src over dst (the size of src) */
+static void
+SplineCopyChunk(SplineCtx *sc, ChunkHandle src, ChunkHandle dst)
+{
+    optr s = SplineChunk(sc, src);
+
+    memcpy(LMemDeref(SplineChunk(sc, dst)), LMemDeref(s),
+	   LMemGetChunkSize(s));
+}
+
+/* SplineInitUndoAttrsCommon: a copy of the attribute chunk src;
+ * returns its handle, AUAF_NOTIFY_BEFORE_FREEING */
+static word
+SplineInitUndoAttrsCommon(SplineCtx *sc, ChunkHandle src,
+			  AddUndoActionFlags *undoFlags)
+{
+    word size = LMemGetChunkSize(SplineChunk(sc, src));
+    ChunkHandle copy = LMemAlloc(sc->SC_block, size);
+
+    SplineCopyChunk(sc, src, copy);
+    *undoFlags = AUAF_NOTIFY_BEFORE_FREEING;
+    return copy;
+}
+
+/* UT_SUBDIVIDE: the undo and new arrays; the data is the subdivision
+ * parameter */
+word
+SplineInitUndoSubdivide(SplineCtx *sc, word undoData,
+			AddUndoActionFlags *undoFlags)
+{
+    (void) SplineInitUndoAndNew(sc, undoData, undoFlags);
+    return undoData;
+}
+
+/* UT_UNDO_SUBDIVIDE: the data is the subdivision parameter */
+word
+SplineInitRedoSubdivide(SplineCtx *sc, word undoData,
+			AddUndoActionFlags *undoFlags)
+{
+    (void) sc;
+    *undoFlags = 0;
+    return undoData;
+}
+
+/* UT_LINE_ATTR: a copy of the line attributes */
+word
+SplineInitUndoLineAttr(SplineCtx *sc, word undoData,
+		       AddUndoActionFlags *undoFlags)
+{
+    (void) undoData;
+    return SplineInitUndoAttrsCommon(sc, SplineInst(sc)->VSI_lineAttr,
+				     undoFlags);
+}
+
+/* UT_AREA_ATTR: a copy of the area attributes */
+word
+SplineInitUndoAreaAttr(SplineCtx *sc, word undoData,
+		       AddUndoActionFlags *undoFlags)
+{
+    (void) undoData;
+    return SplineInitUndoAttrsCommon(sc, SplineInst(sc)->VSI_areaAttr,
+				     undoFlags);
+}
+
+/* SplineInitUndoArrayCommon: make the undo array (newList FALSE) or
+ * the new array (TRUE) of elements of size, or empty it if it
+ * exists.  No AddUndoActionFlags: the arrays stay after the action is
+ * freed (they are used for drawing). */
+static void
+SplineInitUndoArrayCommon(SplineCtx *sc, Boolean newList, word size)
+{
+    VisSplineInstance *p = SplineInst(sc);
+    ChunkHandle ch = newList ? p->VSI_newPoints : p->VSI_undoPoints;
+
+    if (ch) {
+	ChunkArrayZero(SplineChunk(sc, ch));
+	return;
+    }
+    ch = ChunkArrayCreate(sc->SC_block, size, 0, 0);
+    p = SplineInst(sc);
+    if (newList)
+	p->VSI_newPoints = ch;
+    else
+	p->VSI_undoPoints = ch;
+}
+
+/* UT_MOVE, UT_DELETE_CONTROLS, UT_ADD_POINT: the undo array */
+word
+SplineInitUndoArray(SplineCtx *sc, word undoData,
+		    AddUndoActionFlags *undoFlags)
+{
+    (void) undoData;
+    ECSplineInstanceAndLMemBlock(sc);
+    SplineInitUndoArrayCommon(sc, FALSE, sizeof(UndoArrayElement));
+    *undoFlags = 0;
+    return 0;
+}
+
+/* UT_INSERT_ANCHORS, UT_DELETE_ANCHORS: the undo and new arrays */
+word
+SplineInitUndoAndNew(SplineCtx *sc, word undoData,
+		     AddUndoActionFlags *undoFlags)
+{
+    (void) SplineInitUndoArray(sc, undoData, undoFlags);
+    /* SplineInitializeNewArray */
+    SplineInitUndoArrayCommon(sc, TRUE, sizeof(SelectedListEntry));
+    *undoFlags = 0;
+    return 0;
+}
+
+/***********************************************************************
+ *		SplineUndoCalls entries
+ ***********************************************************************/
+
+/* UT_LINE_ATTR / UT_AREA_ATTR: the asm only invalidates (the attributes
+ * are not exchanged) */
+word
+SplineUndoLineAttr(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    SplineInvalidate(sc);
+    return 0;
+}
+
+word
+SplineUndoAreaAttr(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    SplineInvalidate(sc);
+    return 0;
+}
+
+/* UT_MOVE, UT_UNDO_MOVE: select the undo points, exchange them with
+ * the points, invalidating before and after */
+word
+SplineUndoMove(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    ECSplineInstanceAndPoints(sc);
+    SplineOperateOnUndoPoints(sc, SOUT_MAKE_SELECTED);
+    SplineOperateOnSelectedPoints(sc, SOT_INVALIDATE, 0, SWP_BOTH_CURVES,
+				  0, 0);
+    SplineOperateOnUndoPoints(sc, SOUT_EXCHANGE_WITH_POINTS);
+    SplineOperateOnSelectedPoints(sc, SOT_INVALIDATE, 0, SWP_BOTH_CURVES,
+				  0, 0);
+    return 0;
+}
+
+/***********************************************************************
+ *		SplineCopySelectedToNew
+ ***********************************************************************
+ * Copy the selected list over the new list (made if there is none).
+ */
+void
+SplineCopySelectedToNew(SplineCtx *sc)
+{
+    ChunkHandle sel, nw;
+    word size;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    sel = SplineInst(sc)->VSI_selectedPoints;
+    size = LMemGetChunkSize(SplineChunk(sc, sel));
+    nw = SplineInst(sc)->VSI_newPoints;
+    if (!nw) {
+	nw = LMemAlloc(sc->SC_block, size);
+	SplineInst(sc)->VSI_newPoints = nw;
+    } else
+	(void) LMemReAlloc(SplineChunk(sc, nw), size);
+    SplineCopyChunk(sc, sel, nw);
+}
+
+/* UT_ADD_POINT: select the last anchor (SplineUndo unselected it) and
+ * delete it */
+word
+SplineUndoAddPoint(SplineCtx *sc, word undoData)
+{
+    word anchor;
+
+    (void) undoData;
+    if (SplineGotoLastAnchor(sc, &anchor))
+	return 0;
+    SplineSelectPointFar(sc, anchor);
+    (void) @call SplineSelf(sc)::MSG_SPLINE_DELETE_ANCHORS();
+    return 0;
+}
+
+/* UT_CLOSE_CURVE: open the curve */
+word
+SplineUndoCloseCurve(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    @call SplineSelf(sc)::MSG_SPLINE_OPEN_CURVE();
+    return 0;
+}
+
+/* UT_OPEN_CURVE: close the curve */
+word
+SplineUndoOpenCurve(SplineCtx *sc, word undoData)
+{
+    (void) undoData;
+    @call SplineSelf(sc)::MSG_SPLINE_CLOSE_CURVE();
+    return 0;
+}

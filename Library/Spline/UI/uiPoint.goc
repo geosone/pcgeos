@@ -1,0 +1,217 @@
+/*
+ * uiPoint.goc -- after uiPoint.asm: SplinePointControlClass, the
+ * triggers and tools that insert and delete anchors and controls
+ * (enabled by the selection of the target spline), and the
+ * enable/disable helpers the polyline and smoothness controllers share.
+ */
+@include "splineInt.goh"
+@include "splineUIClasses.goh"
+@include "splineObjs.goh"
+
+static const GCNListType SPC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SPLINE_POINT }
+};
+
+static const NotificationType SPC_notifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPLINE_POINT }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo SPC_childList[4];
+/* Careful, this table is in the *opposite* order as the record which
+ * it corresponds to. */
+static GenControlFeaturesInfo SPC_featuresList[4];
+static GenControlChildInfo SPC_toolList[4];
+static GenControlFeaturesInfo SPC_toolFeaturesList[4];
+static GenControlBuildInfo SPC_dupInfo;
+
+/* EnableDisableFlags: bit 7 for PointTable[0], ... */
+#define EDF_INSERT_ANCHOR	0x80
+#define EDF_INSERT_CONTROL	0x40
+#define EDF_DELETE_ANCHOR	0x20
+#define EDF_DELETE_CONTROL	0x10
+
+static EnableDisableEntry PointTable[4];
+
+static void
+SetChild(GenControlChildInfo *c, optr o, WordFlags mask)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+SetEntry(EnableDisableEntry *e, optr child, optr tool)
+{
+    e->EDE_child = OptrToChunk(child);
+    e->EDE_tool = OptrToChunk(tool);
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &SPC_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&SPC_childList[0], @DeleteControlTrigger,
+	     SPCF_DELETE_CONTROLS);
+    SetChild(&SPC_childList[1], @InsertControlTrigger,
+	     SPCF_INSERT_CONTROLS);
+    SetChild(&SPC_childList[2], @DeleteAnchorTrigger, SPCF_DELETE_ANCHORS);
+    SetChild(&SPC_childList[3], @InsertAnchorTrigger, SPCF_INSERT_ANCHORS);
+    SetFeature(&SPC_featuresList[0], @DeleteControlTrigger,
+	       @DeleteControlName);
+    SetFeature(&SPC_featuresList[1], @InsertControlTrigger,
+	       @InsertControlName);
+    SetFeature(&SPC_featuresList[2], @DeleteAnchorTrigger,
+	       @DeleteAnchorName);
+    SetFeature(&SPC_featuresList[3], @InsertAnchorTrigger,
+	       @InsertAnchorName);
+    SetChild(&SPC_toolList[0], @DeleteControlTool, SPCF_DELETE_CONTROLS);
+    SetChild(&SPC_toolList[1], @InsertControlTool, SPCF_INSERT_CONTROLS);
+    SetChild(&SPC_toolList[2], @DeleteAnchorTool, SPCF_DELETE_ANCHORS);
+    SetChild(&SPC_toolList[3], @InsertAnchorTool, SPCF_INSERT_ANCHORS);
+    SetFeature(&SPC_toolFeaturesList[0], @DeleteControlTool,
+	       @DeleteControlName);
+    SetFeature(&SPC_toolFeaturesList[1], @InsertControlTool,
+	       @InsertControlName);
+    SetFeature(&SPC_toolFeaturesList[2], @DeleteAnchorTool,
+	       @DeleteAnchorName);
+    SetFeature(&SPC_toolFeaturesList[3], @InsertAnchorTool,
+	       @InsertAnchorName);
+
+    SetEntry(&PointTable[0], @InsertAnchorTrigger, @InsertAnchorTool);
+    SetEntry(&PointTable[1], @InsertControlTrigger, @InsertControlTool);
+    SetEntry(&PointTable[2], @DeleteAnchorTrigger, @DeleteAnchorTool);
+    SetEntry(&PointTable[3], @DeleteControlTrigger, @DeleteControlTool);
+
+    d->GCBI_flags = 0;
+    d->GCBI_initFileKey = "point";
+    d->GCBI_gcnList = SPC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(SPC_gcnList, GCNListType);
+    d->GCBI_notificationList = SPC_notifyTypeList;
+    d->GCBI_notificationCount = ARRAY_LEN(SPC_notifyTypeList,
+					  NotificationType);
+    d->GCBI_controllerName = @PointName;
+    d->GCBI_dupBlock = OptrToHandle(@DeleteControlTrigger);
+    d->GCBI_childList = SPC_childList;
+    d->GCBI_childCount = ARRAY_LEN(SPC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = SPC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(SPC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = SPC_DEFAULT_FEATURES;
+    d->GCBI_toolBlock = OptrToHandle(@DeleteControlTool);
+    d->GCBI_toolList = SPC_toolList;
+    d->GCBI_toolCount = ARRAY_LEN(SPC_toolList, GenControlChildInfo);
+    d->GCBI_toolFeaturesList = SPC_toolFeaturesList;
+    d->GCBI_toolFeaturesCount = ARRAY_LEN(SPC_toolFeaturesList,
+					  GenControlFeaturesInfo);
+    d->GCBI_toolFeatures = SPC_DEFAULT_TOOLBOX_FEATURES;
+    d->GCBI_helpContext = NULL;
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method SplinePointControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    CopyDupInfoCommon(info, &SPC_dupInfo);
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * Nothing selected, or not an edit mode (nor indeterminate): all
+ * disabled.  A selected segment: only "insert anchor".  Else "delete
+ * anchors" and by the number of controls: 0 insert controls, 1 both,
+ * 2 delete controls, more (several splines) both.
+ */
+@extern method SplinePointControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    SplinePointNotificationBlock *nb;
+    byte action, numControls, mode, flags;
+    word numSelected;
+
+    (void) pself; (void) toolboxFeatures; (void) features;
+    (void) changeID; (void) manufID;
+    InitTables();
+    nb = MemLock(data);
+    action = (byte) nb->SPNB_actionType;
+    numControls = nb->SPNB_numControls;
+    mode = (byte) nb->SPNB_mode;
+    numSelected = nb->SPNB_numSelected;
+    MemUnlock(data);
+
+    flags = 0;
+    if (numSelected != 0 &&
+	(mode == SM_ADVANCED_EDIT || mode == SM_BEGINNER_EDIT ||
+	 mode == 0xff)) {
+	if (action == AT_SELECT_SEGMENT) {
+	    flags = EDF_INSERT_ANCHOR;
+	} else {
+	    flags = EDF_DELETE_ANCHOR;
+	    if (numControls == 0)
+		flags |= EDF_INSERT_CONTROL;
+	    else if (numControls == 1)
+		flags |= EDF_INSERT_CONTROL | EDF_DELETE_CONTROL;
+	    else if (numControls == 2)
+		flags |= EDF_DELETE_CONTROL;
+	    else
+		flags |= EDF_DELETE_CONTROL | EDF_INSERT_CONTROL;
+	}
+    }
+    ProcessEnableDisableFlags(childBlock, toolBlock, flags, PointTable,
+			      ARRAY_LEN(PointTable, EnableDisableEntry));
+}
+
+/***********************************************************************
+ *		ProcessEnableDisableFlags
+ ***********************************************************************
+ * Each bit of flags, from bit 7, enables (set) or disables the child
+ * and the tool of the next table entry.
+ */
+void
+ProcessEnableDisableFlags(MemHandle childBlock, MemHandle toolBlock,
+			  byte flags, const EnableDisableEntry *table,
+			  word numEntries)
+{
+    word i;
+    Message msg;
+
+    for (i = 0; i < numEntries; i++) {
+	msg = (flags & 0x80) ? MSG_GEN_SET_ENABLED : MSG_GEN_SET_NOT_ENABLED;
+	flags = (byte) (flags << 1);
+	SendToChildAndTool(childBlock, toolBlock, table[i].EDE_child,
+			   table[i].EDE_tool, msg, 0,
+			   VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}
+
+/***********************************************************************
+ *		SendToChildAndTool
+ ***********************************************************************
+ * The message to the child (in the child block) and to the tool (in
+ * the tool block), either of which may not exist.
+ */
+void
+SendToChildAndTool(MemHandle childBlock, MemHandle toolBlock,
+		   ChunkHandle child, ChunkHandle tool, Message msg,
+		   word cx, word dx)
+{
+    ObjMessageCheck(ConstructOptr(childBlock, child), msg, cx, dx);
+    ObjMessageCheck(ConstructOptr(toolBlock, tool), msg, cx, dx);
+}

@@ -1,0 +1,215 @@
+/*
+ * splineEC.goc -- after splineEC.asm: the error checks of the spline
+ * code (points, the points block, the scratch chunk, the object).
+ * Only in the error-checking build.
+ */
+@include "splineInt.goh"
+
+#if ERROR_CHECK
+
+/***********************************************************************
+ *		ECSplineTempAndFilledHandleFlags
+ ***********************************************************************
+ * Not both PIF_TEMP and PIF_FILLED_HANDLE.
+ */
+static void
+ECSplineTempAndFilledHandleFlags(const SplinePointStruct *point)
+{
+    EC_ERROR_IF((point->SPS_info & (PIF_TEMP | PIF_FILLED_HANDLE)) ==
+		(PIF_TEMP | PIF_FILLED_HANDLE), ILLEGAL_POINT_INFO_RECORD);
+}
+
+/* ChunkArrayElementToPtr with the asm's carry check */
+static SplinePointStruct *
+ECSplineElementToPtr(SplineCtx *sc, word pointNum)
+{
+    word size;
+
+    EC_ERROR_IF(pointNum >= ChunkArrayGetCount(SplinePoints(sc)),
+		ILLEGAL_SPLINE_POINT_NUMBER);
+    return ChunkArrayElementToPtr(SplinePoints(sc), pointNum, &size);
+}
+
+/***********************************************************************
+ *		ECSplineControlPoint
+ ***********************************************************************
+ * pointNum exists, is a control point, has none of the low 3 info bits
+ * (no smoothness, not selected) and not both temp and filled handle.
+ */
+void
+ECSplineControlPoint(SplineCtx *sc, word pointNum)
+{
+    SplinePointStruct *point = ECSplineElementToPtr(sc, pointNum);
+    byte info = point->SPS_info;
+
+    EC_ERROR_IF(!(info & PIF_CONTROL), EXPECTED_A_CONTROL_POINT);
+    /* the low 3 bits of a control point's info are always zero */
+    EC_ERROR_IF(info & 7, ILLEGAL_POINT_INFO_RECORD);
+    ECSplineTempAndFilledHandleFlags(point);
+}
+
+/***********************************************************************
+ *		ECSplineAnchorPoint
+ ***********************************************************************
+ * pointNum exists, is an anchor, has not both the filled and the
+ * hollow handle bits and not both temp and filled handle.
+ */
+void
+ECSplineAnchorPoint(SplineCtx *sc, word pointNum)
+{
+    SplinePointStruct *point = ECSplineElementToPtr(sc, pointNum);
+    byte info = point->SPS_info;
+
+    EC_ERROR_IF(info & PIF_CONTROL, EXPECTED_AN_ANCHOR_POINT);
+    EC_ERROR_IF((info & (PIF_FILLED_HANDLE | APIF_HOLLOW_HANDLE)) ==
+		(PIF_FILLED_HANDLE | APIF_HOLLOW_HANDLE),
+		ILLEGAL_POINT_INFO_RECORD);
+    ECSplineTempAndFilledHandleFlags(point);
+}
+
+/***********************************************************************
+ *		ECSplinePointCommon, ECSplinePoint, ECSplinePointDSDI
+ ***********************************************************************
+ * Check the point pointNum (at point) as an anchor or a control, by
+ * its PIF_CONTROL bit.
+ */
+static void
+ECSplinePointCommon(SplineCtx *sc, word pointNum,
+		    const SplinePointStruct *point)
+{
+    if (point->SPS_info & PIF_CONTROL) {
+	ECSplineControlPoint(sc, pointNum);
+    } else {
+	ECSplineAnchorPoint(sc, pointNum);
+    }
+}
+
+void
+ECSplinePoint(SplineCtx *sc, word pointNum)
+{
+    ECSplinePointCommon(sc, pointNum, ECSplineElementToPtr(sc, pointNum));
+}
+
+void
+ECSplinePointDSDI(SplineCtx *sc, const SplinePointStruct *point)
+{
+    word pointNum = ChunkArrayPtrToElement(SplinePoints(sc),
+					   (void *) point);
+
+    ECSplinePointCommon(sc, pointNum, point);
+}
+
+/***********************************************************************
+ *		ECSplinePointsDSSI
+ ***********************************************************************
+ * Not too many points; with ECF_APP, check every point.
+ */
+static Boolean
+ECSplinePointsCallback(void *element, void *enumData)
+{
+    ECSplinePointDSDI((SplineCtx *) enumData,
+		      (const SplinePointStruct *) element);
+    return FALSE;
+}
+
+static void
+ECSplinePointsDSSI(SplineCtx *sc)
+{
+    MemHandle checksumBlock;
+
+    EC_ERROR_IF((sword) ChunkArrayGetCount(SplinePoints(sc)) >
+		SPLINE_MAX_POINT, TOO_MANY_SPLINE_POINTS);
+    if (SysGetECLevel(&checksumBlock) & ECF_APP) {
+	(void) ChunkArrayEnum(SplinePoints(sc), sc, ECSplinePointsCallback);
+    }
+}
+
+/***********************************************************************
+ *		ECSplineScratchChunk
+ ***********************************************************************
+ * The scratch chunk exists and names the spline object's chunk.
+ */
+static void
+ECSplineScratchChunk(SplineCtx *sc)
+{
+    ChunkHandle ch = SplineInst(sc)->VSI_scratch;
+    ScratchData *sd;
+
+    EC_ERROR_IF(ch == 0, SCRATCH_CHUNK_NOT_ALLOCATED);
+    sd = LMemDeref(SplineChunk(sc, ch));
+    EC_ERROR_IF(sd->SD_splineChunkHandle != OptrToChunk(sc->SC_obj),
+		SPLINE_POINTER_AND_CHUNK_HANDLE_DONT_MATCH);
+}
+
+/***********************************************************************
+ *		ECSplineInstanceAndLMemBlock
+ ***********************************************************************
+ * The object block's heap is sane, the points block is the locked
+ * VSI_lmemBlock (the asm compared its address with ds) and its heap is
+ * sane, the scratch chunk is right.
+ */
+void
+ECSplineInstanceAndLMemBlock(SplineCtx *sc)
+{
+    MemHandle block;
+
+    ECLMemValidateHeap(OptrToHandle(sc->SC_obj));
+
+    block = SplineInst(sc)->VSI_lmemBlock;
+    EC_ERROR_IF(block != sc->SC_block, LMEM_BLOCK_AT_INCORRECT_ADDRESS);
+    EC_ERROR_IF(MGI_LOCK_COUNT(MemGetInfo(block,
+					  MGIT_FLAGS_AND_LOCK_COUNT)) == 0,
+		LMEM_BLOCK_AT_INCORRECT_ADDRESS);
+
+    ECLMemValidateHeap(sc->SC_block);
+    ECSplineScratchChunk(sc);
+}
+
+/***********************************************************************
+ *		ECSplineInstanceAndPoints
+ ***********************************************************************
+ * The above, and the points array is sane.  (The asm also checked that
+ * si was VSI_points; SplinePoints(sc) always is.)
+ */
+void
+ECSplineInstanceAndPoints(SplineCtx *sc)
+{
+    ECSplineInstanceAndLMemBlock(sc);
+    ECSplinePointsDSSI(sc);
+}
+
+/***********************************************************************
+ *		ECSplineInstanceAndScratch
+ ***********************************************************************
+ * The asm also compared ds:di with the scratch chunk; there is no ds:di
+ * here (SplineScratch(sc) is always the scratch chunk).
+ */
+void
+ECSplineInstanceAndScratch(SplineCtx *sc)
+{
+    ECSplineInstanceAndLMemBlock(sc);
+}
+
+/***********************************************************************
+ *		ECSplineAttrChunks
+ ***********************************************************************/
+void
+ECSplineAttrChunks(SplineCtx *sc)
+{
+    EC_ERROR_IF(!(SplineInst(sc)->VSI_state & SS_HAS_ATTR_CHUNKS),
+		SPLINE_HAS_NO_ATTR_CHUNKS);
+}
+
+/***********************************************************************
+ *		ECCheckSplineDSSI
+ ***********************************************************************
+ * obj is a VisSplineClass object.
+ */
+void
+ECCheckSplineDSSI(optr obj)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(obj, &VisSplineClass),
+		DS_SI_WRONG_CLASS);
+}
+
+#endif /* ERROR_CHECK */

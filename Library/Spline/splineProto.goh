@@ -1,0 +1,1091 @@
+/*
+ * splineProto.goh -- the prototypes of the spline library's routines
+ * that are called across its files (Port32).  @included at the end of
+ * splineInt.goh; plain C.
+ *
+ * Every routine keeps its asm name.  The asm's registers map as follows:
+ *   es:bp, ds, *ds:si (points)  ->  SplineCtx *sc, the first parameter
+ *   *ds:di (scratch chunk)      ->  SplineScratch(sc), never passed
+ *   ax (point number)           ->  word pointNum / anchorNum
+ *   carry                       ->  Boolean result, TRUE = carry set
+ * A routine that took *ds:si as some other chunk array (a list, the
+ * undo array) gets a ChunkHandle parameter for it.  Routines that are
+ * entries of a call table have the table's signature (the typedefs
+ * below), even where they ignore a parameter.
+ *
+ * See "Interface notes" at the end of this file.
+ */
+
+/***********************************************************************
+ *		Common types
+ ***********************************************************************/
+
+/*
+ * A parameter of the operate engine: the asm's cx and dx, saved in
+ * SD_paramCX/SD_paramDX and handed to every operation.  Usually a word
+ * (deltas, flags in the low/high byte, a point number, a chunk handle),
+ * but SOT_TRANSFORM_POINT passes a GStateHandle and
+ * SOT_STORE_LENGTH_IN_ARRAY a MemHandle, which are 32 bits on Port32:
+ * hence a dword.  Narrow it with (word), (sword), (byte) or (byte) (p >> 8)
+ * as the asm read cx, cl or ch.
+ */
+typedef dword SplineOperateParam;
+
+/*
+ * An operation of the operate engine (SplineOperateCalls, indexed by
+ * SplineOperateType / 2).  pointNum is the point the
+ * SplineWhichPointFlags led to (anchor or control), drawFlags the
+ * SplineDrawFlags passed to SplineOperateOn...() (the asm's bl),
+ * paramCX/paramDX the current SD_paramCX/SD_paramDX.  The engine ignores
+ * any result; an operation stops the enumeration by setting
+ * SDF_STOP_ENUMERATION in SD_flags.
+ */
+typedef void SplineOperateFunc(SplineCtx *sc, word pointNum,
+			       SplineDrawFlags drawFlags,
+			       SplineOperateParam paramCX,
+			       SplineOperateParam paramDX);
+
+/*
+ * The setup of an operation (SplineOperateSetupCalls, indexed by
+ * SplineOperateType / 2), called once before the points are visited,
+ * with the paramCX/paramDX passed to SplineOperateOn...().
+ * TRUE = do not operate at all (the asm's carry set).
+ */
+typedef Boolean SplineOperateSetupFunc(SplineCtx *sc,
+				       SplineOperateParam paramCX,
+				       SplineOperateParam paramDX);
+
+/*
+ * A "goto" routine (splineGoto.goc; the operate engine's
+ * operateMoveTable, indexed by the bit number of the
+ * SplineWhichPointFlags): move from *pointNum to a related point.
+ * FALSE: found, *pointNum is the new point.  TRUE: there is no such
+ * point; *pointNum is then what the asm left in ax (see the notes).
+ */
+typedef Boolean SplineGotoFunc(SplineCtx *sc, word *pointNum);
+
+/*
+ * A mouse-event handler (SplineStartSelectCalls, SplineDragSelectCalls,
+ * SplineEndSelectCalls, SplinePtrCalls: indexed by SplineMode;
+ * SplineMoveCalls: indexed by ActionType - AT_MOVE_ANCHOR).
+ * (x, y) is the mouse position in spline (vis) coordinates for the
+ * select tables, the mouse deltas (SD_deltas) for SplinePtrCalls and
+ * SplineMoveCalls; mouseFlags is the message's ButtonInfo (low byte) and
+ * UIFunctionsActive (high byte).  The table callers ignore the result;
+ * an entry returns FALSE unless its prototype says otherwise.
+ */
+typedef Boolean SplineMouseFunc(SplineCtx *sc, sword x, sword y,
+				word mouseFlags);
+
+/*
+ * A selection routine (SplineSelectCalls and SplineSelectInternalCalls,
+ * indexed by SplineSelectType; SplineSelectSegmentCalls, indexed by
+ * SplineMode).  The result is the ActionType to set: SplineSelectLow
+ * stores the result of a SplineSelectCalls entry with
+ * SplineSetActionType.  The ...Internal routines and the
+ * SplineSelectSegmentCalls entries set the action type themselves; their
+ * result is ignored and they return SplineGetActionType(sc) after their
+ * work.  mouseFlags as for SplineMouseFunc; only
+ * SplineSelectNothingInternal reads it (the asm's cx), the others take
+ * the mouse flags from SD_mouseFlags.
+ */
+typedef ActionType SplineSelectFunc(SplineCtx *sc, word pointNum,
+				    word mouseFlags);
+
+/*
+ * A routine of the plain mode/action tables: SplineSetModeCalls,
+ * SplineLeaveModeCalls, SplineEndMoveControlTable (indexed by
+ * SplineMode), SplineBeginMoveCalls (ActionType - AT_SELECT_ANCHOR),
+ * SplineEndMoveCalls (ActionType - AT_MOVE_ANCHOR).
+ */
+typedef void SplineCtxFunc(SplineCtx *sc);
+
+/*
+ * Undo an action (SplineUndoCalls, indexed by UndoType / 2).
+ * undoData is the action's data word (UADF_flags.low, the value the
+ * SplineInitUndoCalls entry returned).  The result is the undoData to
+ * pass to SplineInitUndo for the redo action (the asm's cx); only
+ * SplineUndoInsertAnchors returns a meaningful one (the subdivision
+ * parameter), the others return 0.
+ */
+typedef word SplineUndoFunc(SplineCtx *sc, word undoData);
+
+/*
+ * Set up the data of a new undo action (SplineInitUndoCalls, indexed by
+ * UndoType / 2).  undoData is the word passed to SplineInitUndo (the
+ * asm's cx).  The result is the data word stored in the action
+ * (UADF_flags.low, the asm's ax); *undoFlags receives its
+ * AddUndoActionFlags (the asm's cx).
+ */
+typedef word SplineInitUndoFunc(SplineCtx *sc, word undoData,
+				AddUndoActionFlags *undoFlags);
+
+/*
+ * An operation on one element of the undo array (SplineOperateOnUndoCalls,
+ * indexed by SplineOperateOnUndoType), called by SplineOperateOnUndoPoints
+ * for every element.  pointNum = undoPoint->UAE_pointNum.  undoPoint
+ * points into the points block: it is stale once the routine allocates
+ * in that block (copy the element first, as SplineInsertUndoInPoints
+ * does).
+ */
+typedef void SplineOperateOnUndoFunc(SplineCtx *sc, word pointNum,
+				     UndoArrayElement *undoPoint);
+
+/***********************************************************************
+ *		splineControls.goc
+ ***********************************************************************/
+
+/* Add a prev and a next control to the anchor and make it
+ * ST_VERY_SMOOTH.  *anchorNum: in the anchor, out its new number (it
+ * moves up when the prev control is inserted).  Returns the
+ * SplineReturnType of adding the NEXT control. */
+SplineReturnType SplineAddVerySmoothControlPoints(SplineCtx *sc,
+						  word *anchorNum);
+
+/* SOT_ADD_NEXT_CONTROL / SOT_ADD_PREV_CONTROL operations: give the
+ * anchor pointNum a next / prev control at its own position, unless it
+ * has one.  The operation ignores the results; direct callers use the
+ * Far versions. */
+SplineOperateFunc SplineAddNextControl;
+SplineOperateFunc SplineAddPrevControl;
+
+/* SplineAddNextControl / SplineAddPrevControl for direct callers.
+ * *anchorNum: in the anchor, out its number afterwards (unchanged for a
+ * next control, one up when a prev control was inserted).  Returns
+ * SRT_OK, SRT_NULL_OPERATION (the control was there) or
+ * SRT_TOO_MANY_POINTS. */
+SplineReturnType SplineAddNextControlFar(SplineCtx *sc, word *anchorNum);
+SplineReturnType SplineAddPrevControlFar(SplineCtx *sc, word *anchorNum);
+
+/* Move the OTHER control of controlNum's anchor to match controlNum,
+ * by the anchor's smoothness (semi/auto smooth: keep the distance in
+ * SD_distance; very smooth: mirror).  The asm's cx, dx (deltas) were
+ * not used. */
+void SplineChangeOtherControlPoint(SplineCtx *sc, word controlNum);
+
+/* The SmoothType of the anchor owning pointNum (anchor or control). */
+SmoothType SplineDetermineSmoothness(SplineCtx *sc, word pointNum);
+
+/* The SplineWhichPointFlags to draw while the control controlNum is
+ * moved (the asm returned them in dx, not dl). */
+SplineWhichPointFlags SplineSetFlagsForControlMove(SplineCtx *sc,
+						   word controlNum);
+
+/* SOT_UPDATE_AUTO_SMOOTH_CONTROLS: place the anchor pointNum's controls
+ * auto-smooth, from its prev and next anchors. */
+SplineOperateFunc SplineUpdateAutoSmoothControls;
+
+/* The same for direct callers. */
+void SplineUpdateAutoSmoothControlsFar(SplineCtx *sc, word anchorNum);
+
+/* The same, with (nextX, nextY) standing for the next anchor. */
+void SplineUpdateAutoSmoothControlsCXDX(SplineCtx *sc, word anchorNum,
+					sword nextX, sword nextY);
+
+/* SOT_UPDATE_CONTROLS_FROM_ANCHOR: move the anchor pointNum's controls
+ * by (paramCX, paramDX) as sword deltas, or auto-smooth them. */
+SplineOperateFunc SplineUpdateControlsFromAnchor;
+
+/* Add (deltaX, deltaY) to the control controlNum. */
+void SplineUserChangeControlPoint(SplineCtx *sc, word controlNum,
+				  sword deltaX, sword deltaY);
+
+/***********************************************************************
+ *		splineData.goc (the tables)
+ ***********************************************************************/
+
+/* Stubs that are entries of operateMoveTable (splineOperate.goc):
+ * StubCLC returns FALSE and leaves *pointNum (the "anchor" slot);
+ * ErrorStubSPC is a fatal error ILLEGAL_CALL_TABLE_VALUE in EC and
+ * returns TRUE in NEC.  The tables in splineData.goc use file-local
+ * stubs of their own signatures (see the notes). */
+SplineGotoFunc StubCLC;
+SplineGotoFunc ErrorStubSPC;
+
+extern SplineMouseFunc *const SplinePtrCalls[];	     /* [SplineMode] */
+extern SplineMouseFunc *const SplineMoveCalls[];   /* [at - AT_MOVE_ANCHOR] */
+extern SplineOperateSetupFunc *const SplineOperateSetupCalls[]; /* [op/2] */
+extern SplineOperateFunc *const SplineOperateCalls[];	   /* [op / 2] */
+extern SplineCtxFunc *const SplineEndMoveControlTable[];   /* [SplineMode] */
+extern SplineSelectFunc *const SplineSelectCalls[];  /* [SplineSelectType] */
+extern SplineMouseFunc *const SplineDragSelectCalls[];	   /* [SplineMode] */
+extern SplineCtxFunc *const SplineBeginMoveCalls[]; /* [at-AT_SELECT_ANCHOR] */
+extern SplineCtxFunc *const SplineEndMoveCalls[];  /* [at - AT_MOVE_ANCHOR] */
+extern SplineMouseFunc *const SplineStartSelectCalls[];	   /* [SplineMode] */
+extern SplineMouseFunc *const SplineEndSelectCalls[];	   /* [SplineMode] */
+extern SplineSelectFunc *const SplineSelectInternalCalls[]; /* [SST_...] */
+extern SplineSelectFunc *const SplineSelectSegmentCalls[]; /* [SplineMode] */
+extern SplineCtxFunc *const SplineSetModeCalls[];	   /* [SplineMode] */
+extern SplineCtxFunc *const SplineLeaveModeCalls[];	   /* [SplineMode] */
+extern const UndoType SplineRedoValues[];		   /* [UndoType/2] */
+extern SplineUndoFunc *const SplineUndoCalls[];		   /* [UndoType/2] */
+extern SplineInitUndoFunc *const SplineInitUndoCalls[];	   /* [UndoType/2] */
+extern SplineOperateOnUndoFunc *const SplineOperateOnUndoCalls[];
+							   /* [SOUT_...] */
+/* splineMath.goc's data: start values of the point-to-curve search
+ * (0, 1, 1/3, 2/3, 1/2 as word fractions; 5 entries) and tan(0..89
+ * degrees) (90 entries). */
+extern const word InitValueList[];
+extern const WWFixedAsDWord SplineTangentTable[];
+
+/***********************************************************************
+ *		splineDragRect.goc
+ ***********************************************************************/
+
+/* SplineBeginMoveCalls[AT_SELECT_NOTHING]: start a drag rectangle at
+ * SD_mouse (unselect segments first).  The asm header's al/ah (mouse
+ * flags) are not used. */
+SplineCtxFunc SplineDSDragRectangle;
+
+/* Draw (invert) the drag rectangle from SD_startRect to (x, y). */
+void SplineDrawDragRect(SplineCtx *sc, sword x, sword y);
+
+/* SOT_DRAW_FOR_SELECTION_RECTANGLE: draw the anchor pointNum filled or
+ * hollow by whether it is in the drag rectangle; (byte) (paramCX >> 8)
+ * is the UIFunctionsActive. */
+SplineOperateFunc SplineDrawPointForDragRect;
+
+/* SplineEndMoveCalls[AT_MOVE_RECTANGLE]: erase the drag rectangle and
+ * select what is in it. */
+SplineCtxFunc SplineESDragRectangle;
+
+/* Select the anchors with filled handles as the new selection. */
+void SplineEndDragRectCommon(SplineCtx *sc);
+
+/* SplineMoveCalls[AT_MOVE_RECTANGLE]: redraw the drag rectangle and the
+ * handles in it; (x, y) deltas unused, mouseFlags used. */
+SplineMouseFunc SplinePtrMoveRectangle;
+
+/* SOT_SELECT_ANCHORS_WITH_FILLED_HANDLES: select the anchor pointNum if
+ * its filled-handle bit is set, else clear its APIF_SELECTED. */
+SplineOperateFunc SplineSelectAnchorIfHandleFilled;
+
+/***********************************************************************
+ *		splineDragSelect.goc
+ ***********************************************************************/
+
+/* SplineBeginMoveCalls entries: prepare moving the selected anchors /
+ * the selected segments / the action control (copy to undo, set temp
+ * flags, ...). */
+SplineCtxFunc SplineBeginMoveAnchor;
+SplineCtxFunc SplineBeginMoveControl;
+SplineCtxFunc SplineBeginMoveSegment;
+
+/* SplineDragSelectCalls entries: advanced create (add very smooth
+ * controls to the action point and move its next control), edit modes
+ * (turn the select action into the move action). */
+SplineMouseFunc SplineDSAdvancedCreate;
+SplineMouseFunc SplineDSEditModes;
+
+/* Store the distance from the control controlNum to its anchor in
+ * SD_distance. */
+void SplineStoreControlAnchorDistance(SplineCtx *sc, word controlNum);
+
+/***********************************************************************
+ *		splineDraw.goc
+ ***********************************************************************/
+
+/* SOT_DRAW, SOT_ERASE, SOT_DRAW_AS_DRAWN setup, and the drawability
+ * test: TRUE = the spline cannot be drawn (not VA_DRAWABLE or not
+ * VA_REALIZED).  The parameters are ignored; direct callers pass 0. */
+SplineOperateSetupFunc SplineCheckCanDraw;
+
+/* Draw the whole spline, erasing and redrawing the invert-mode stuff
+ * around it. */
+void SplineDrawEverythingProtectHandles(SplineCtx *sc);
+
+/* Draw a filled / hollow handle around the point at *point (an element
+ * of the points array: the asm's ds:di), erasing the other kind first.
+ * Do not allocate in the points block while holding point. */
+void SplineDrawFilledHandle(SplineCtx *sc, SplinePointStruct *point);
+void SplineDrawHollowHandle(SplineCtx *sc, SplinePointStruct *point);
+
+/* Draw a curve or line from the last anchor to (x, y) in the current
+ * GState mode. */
+void SplineDrawFromLastAnchor(SplineCtx *sc, sword x, sword y);
+
+/* In AT_CREATE_MODE_MOUSE_UP, draw (invert) the curve from the last
+ * anchor to SD_mouse. */
+void SplineDrawFromLastAnchorToMouse(SplineCtx *sc);
+
+/* Draw / erase the hollow handles and the selected stuff (invert
+ * mode). */
+void SplineDrawInvertModeStuff(SplineCtx *sc);
+void SplineEraseInvertModeStuff(SplineCtx *sc);
+
+/* SOT_DRAW_AS_DRAWN: draw the point pointNum as its drawn bits say. */
+SplineOperateFunc SplineDrawPointAsItThinksItsDrawn;
+
+/* SOT_DRAW / SOT_ERASE: draw / erase the parts of pointNum that
+ * drawFlags name.  Direct callers pass the flags and 0 parameters. */
+SplineOperateFunc SplineDrawPointCommon;
+SplineOperateFunc SplineErasePointCommon;
+
+/* Draw / erase the selection's handles and control lines. */
+void SplineDrawSelectedPoints(SplineCtx *sc);
+void SplineEraseSelectedPoints(SplineCtx *sc);
+
+/* Draw the whole spline into a path of its GState; returns that GState
+ * (VSI_gstate). */
+GStateHandle SplineDrawToPath(SplineCtx *sc);
+#define SplineDrawToPathFar SplineDrawToPath
+
+/* SOT_INVALIDATE: invalidate the curve from the anchor pointNum;
+ * drawFlags: SDF_USE_UNDO_INSTEAD_OF_TEMP. */
+SplineOperateFunc SplineInvalCurve;
+
+/* Invalidate the whole object (MSG_VIS_INVALIDATE), if drawable. */
+void SplineInvalidate(SplineCtx *sc);
+
+/* Set VSI_gstate to invert mode.  The asm header's al
+ * (SplineGStateMode) is not used. */
+void SplineSetInvertMode(SplineCtx *sc);
+#define SplineSetInvertModeFar SplineSetInvertMode
+
+/* Apply the line/area attributes to VSI_gstate
+ * (MSG_SPLINE_APPLY_ATTRIBUTES_TO_GSTATE), if drawable. */
+void SplineSetNormalAttributes(SplineCtx *sc);
+
+/***********************************************************************
+ *		splineEC.goc
+ ***********************************************************************/
+
+#if ERROR_CHECK
+/* obj is a VisSplineClass object (the asm's *ds:si). */
+void ECCheckSplineDSSI(optr obj);
+/* pointNum is a valid anchor / control / point of the points array. */
+void ECSplineAnchorPoint(SplineCtx *sc, word pointNum);
+void ECSplineControlPoint(SplineCtx *sc, word pointNum);
+void ECSplinePoint(SplineCtx *sc, word pointNum);
+/* point (an element of the points array) is a valid point. */
+void ECSplinePointDSDI(SplineCtx *sc, const SplinePointStruct *point);
+/* SS_HAS_ATTR_CHUNKS is set. */
+void ECSplineAttrChunks(SplineCtx *sc);
+/* The object, the points block and the scratch chunk are sane. */
+void ECSplineInstanceAndLMemBlock(SplineCtx *sc);
+/* ... and the points array too. */
+void ECSplineInstanceAndPoints(SplineCtx *sc);
+/* ... the same as ECSplineInstanceAndLMemBlock (the asm compared ds:di
+ * with the scratch chunk). */
+void ECSplineInstanceAndScratch(SplineCtx *sc);
+#else
+#define ECCheckSplineDSSI(obj)			((void) 0)
+#define ECSplineAnchorPoint(sc, n)		((void) 0)
+#define ECSplineControlPoint(sc, n)		((void) 0)
+#define ECSplinePoint(sc, n)			((void) 0)
+#define ECSplinePointDSDI(sc, p)		((void) 0)
+#define ECSplineAttrChunks(sc)			((void) 0)
+#define ECSplineInstanceAndLMemBlock(sc)	((void) 0)
+#define ECSplineInstanceAndPoints(sc)		((void) 0)
+#define ECSplineInstanceAndScratch(sc)		((void) 0)
+#endif
+
+/***********************************************************************
+ *		splineEndSelect.goc
+ ***********************************************************************/
+
+/* Draw the curves of the action point after an anchor was placed
+ * (normal curve, then the mouse-up sprite in create modes). */
+void SplineCompleteAnchorPlacement(SplineCtx *sc);
+
+/* The same in SM_BEGINNER_SPLINE_CREATE; anchorNum is the anchor just
+ * placed (the asm's ax). */
+void SplineCompleteAnchorPlacementBeginnerSplineCreate(SplineCtx *sc,
+							word anchorNum);
+
+/* SplineEndSelectCalls entries: advanced create (store (x, y) in
+ * SD_mouse, finish the control move and the anchor); edit modes (end
+ * the move, release the mouse). */
+SplineMouseFunc SplineESAdvancedCreateMode;
+SplineMouseFunc SplineESEditModes;
+
+/* SplineEndMoveCalls entries. */
+SplineCtxFunc SplineEndMoveAnchor;
+SplineCtxFunc SplineEndMoveSegment;
+SplineCtxFunc SplineEndMoveControl;
+
+/* End a move: call the SplineEndMoveCalls entry, turn the move action
+ * back into the select action, recalc the vis bounds. */
+void SplineEndMoveCommon(SplineCtx *sc);
+
+/* SplineEndMoveControlTable entries (SM_ADVANCED_CREATE,
+ * SM_ADVANCED_EDIT). */
+SplineCtxFunc SplineEndMoveControlCreate;
+SplineCtxFunc SplineEndMoveControlEdit;
+
+/***********************************************************************
+ *		splineGState.goc
+ ***********************************************************************/
+
+/* Give the object a GState in VSI_gstate (create it, or count up its
+ * reference count).  Called before SplineMethodCommon: takes the
+ * object. */
+void SplineCreateGState(optr oself);
+
+/* Count the GState's reference down, destroy it at zero.  Uses only
+ * sc->SC_obj, so it may follow SplineEndmCommon. */
+void SplineDestroyGState(SplineCtx *sc);
+
+/* Make the passed gstate the object's VSI_gstate (GrSaveState,
+ * translated by the vis bounds), the old one kept in SD_oldGState, and
+ * set up sc like SplineMethodCommonReadOnly. */
+void SplineSetupPassedGState(optr oself, SplineCtx *sc,
+			     GStateHandle gstate);
+
+/* Undo SplineSetupPassedGState (before SplineEndmCommon). */
+void SplineRestorePassedGState(SplineCtx *sc);
+
+/* Translate gstate by the object's vis bounds (left, top). */
+void SplineTranslateGStateByVisBounds(optr oself, GStateHandle gstate);
+
+/***********************************************************************
+ *		splineGoto.goc
+ ***********************************************************************/
+
+/* The anchor owning pointNum (pointNum itself if it is an anchor). */
+word SplineGotoAnchor(SplineCtx *sc, word pointNum);
+
+/* First / last anchor of the array.  TRUE = no points. */
+Boolean SplineGotoFirstAnchor(SplineCtx *sc, word *anchorNum);
+Boolean SplineGotoLastAnchor(SplineCtx *sc, word *anchorNum);
+
+/* From the anchor *pointNum: the next / prev anchor (wrapping round on
+ * a closed curve outside the create modes), its next / prev control,
+ * the prev control of the next anchor (NextFar), the next control of
+ * the prev anchor (PrevFar), and the same seen from the next / prev
+ * anchor (2nd...). */
+SplineGotoFunc SplineGotoNextAnchor;
+SplineGotoFunc SplineGotoPrevAnchor;
+SplineGotoFunc SplineGotoNextControl;
+SplineGotoFunc SplineGotoPrevControl;
+SplineGotoFunc SplineGotoNextFarControl;
+SplineGotoFunc SplineGotoPrevFarControl;
+SplineGotoFunc SplineGoto2ndNextAnchor;
+SplineGotoFunc SplineGoto2ndPrevAnchor;
+SplineGotoFunc SplineGoto2ndNextControl;
+SplineGotoFunc SplineGoto2ndPrevControl;
+SplineGotoFunc SplineGoto2ndNextFarControl;
+SplineGotoFunc SplineGoto2ndPrevFarControl;
+#define SplineGotoNextAnchorFar		SplineGotoNextAnchor
+#define SplineGotoPrevAnchorFar		SplineGotoPrevAnchor
+#define SplineGotoNextControlFar	SplineGotoNextControl
+#define SplineGotoPrevControlFar	SplineGotoPrevControl
+
+/* From the anchor *pointNum to its next control (controlType
+ * SPT_NEXT_CONTROL) or prev control (SPT_PREV_CONTROL; only the
+ * CPIF_PREV bit is tested).  TRUE = none, *pointNum unchanged. */
+Boolean SplineGotoNextOrPrev(SplineCtx *sc, word *pointNum,
+			     byte controlType);
+
+/* From the control *pointNum to the other control of its anchor.
+ * TRUE = none; *pointNum is then the ANCHOR, not the control. */
+Boolean SplineGotoOtherControlPoint(SplineCtx *sc, word *pointNum);
+
+/***********************************************************************
+ *		splineInsertDelete.goc
+ ***********************************************************************/
+
+/* Append an anchor at (x, y) in a create mode (very smooth, auto smooth
+ * in SM_BEGINNER_SPLINE_CREATE), make it the action point
+ * (AT_SELECT_ANCHOR), grow the vis bounds.  TRUE = too many points,
+ * nothing added, *pointNum untouched; FALSE: *pointNum is the anchor. */
+Boolean SplineAddAnchor(SplineCtx *sc, sword x, sword y, word *pointNum);
+
+/* Append a point at (x, y) with the PointInfoFlags info.  TRUE = too
+ * many points (nothing added, *pointNum untouched); FALSE: *pointNum is
+ * the new point. */
+Boolean SplineAddPoint(SplineCtx *sc, sword x, sword y, byte info,
+		       word *pointNum);
+#define SplineAddPointFar SplineAddPoint
+
+/* SOT_DELETE: delete the point pointNum, fix up the selected and new
+ * lists, the action point and SD_anchor.  Direct callers pass 0, 0, 0. */
+SplineOperateFunc SplineDeletePoint;
+
+/* Insert a point at (x, y) with the PointInfoFlags info before
+ * pointNum (appended if pointNum is past the end), fix up the lists, the
+ * action point and SD_anchor.  TRUE = too many points, nothing
+ * inserted.  FALSE: *newPoint (if newPoint is not NULL) is the new
+ * element, valid until the next allocation in the points block. */
+Boolean SplineInsertPoint(SplineCtx *sc, word pointNum, sword x, sword y,
+			  byte info, SplinePointStruct **newPoint);
+#define SplineInsertPointFar SplineInsertPoint
+
+/***********************************************************************
+ *		splineMarker.goc
+ ***********************************************************************/
+
+/* Draw the markers of all anchors (SM_INACTIVE only). */
+void SplineDrawMarkers(SplineCtx *sc);
+
+/***********************************************************************
+ *		splineMath.goc
+ ***********************************************************************/
+
+/* TRUE if (x, y) is close enough to the curve from anchorNum (the
+ * asm's SplinePointOnSegment?, used by splineOperate.goc). */
+Boolean SplinePointOnSegment(SplineCtx *sc, word anchorNum, sword x,
+			     sword y);
+
+/* The angle of (deltaX, deltaY) in whole degrees 0..359 as a
+ * WWFixedAsDWord (fraction 0).  deltaY is in screen coordinates (y
+ * down); the routine negates it to get a bottom-up angle (the asm
+ * header's "dx = -y"). */
+WWFixedAsDWord SplineArcTan(sword deltaX, sword deltaY);
+
+/* The length of (deltaX, deltaY). */
+WWFixedAsDWord SplineCalcDistance(sword deltaX, sword deltaY);
+
+/* The parameter t (0..0xffff) of the point of the curve from anchorNum
+ * nearest to SD_mouse; 0 if the search failed. */
+word SplineClosestPointOnCurve(SplineCtx *sc, word anchorNum);
+
+/* Fill SD_bezierPoints.BP_curveStruct (CS_P0..CS_P3, whole
+ * coordinates) with the 4 points of the curve from anchorNum, missing
+ * controls doubled from their anchors; drawFlags:
+ * SDF_USE_UNDO_INSTEAD_OF_TEMP.  *numPoints (may be NULL): how many
+ * source points there were (2..4).  TRUE = no curve (no such point or no
+ * next anchor; then P2 = P3 = P0). */
+Boolean SplineGetBezierPoints(SplineCtx *sc, word anchorNum,
+			      SplineDrawFlags drawFlags, byte *numPoints);
+
+/* *rect: the bounding rectangle of the curve from anchorNum, grown by
+ * SplineGetBoundingBoxIncrement; drawFlags as above. */
+void SplineGetBoundingRectangle(SplineCtx *sc, word anchorNum,
+				SplineDrawFlags drawFlags, Rectangle *rect);
+
+/* The length of the curve from anchorNum (0 if none).  Uses SD_mouse
+ * and SD_distance as temporaries. */
+word SplineGetLengthOfCurrentCurve(SplineCtx *sc, word anchorNum);
+
+/* angle brought into 0..359. */
+sword SplineNormalizeAngle(sword angle);
+
+/* TRUE = (x, y) is within the handle size of the point pointNum (the
+ * asm's SplinePointAtCXDX?). */
+Boolean SplinePointAtCXDXFar(SplineCtx *sc, word pointNum, sword x,
+			     sword y);
+
+/* (*x, *y): the screen offset (y down) of the polar point (distance,
+ * angle in degrees), integer parts. */
+void SplinePolarToCartesian(WWFixedAsDWord angle, WWFixedAsDWord distance,
+			    sword *x, sword *y);
+
+/* SOT_SUBDIVIDE_CURVE: subdivide the curve from the anchor pointNum at
+ * SD_subdivideParam, inserting the new anchor and controls. */
+SplineOperateFunc SplineSubdivideCurveHigh;
+
+/* Subdivide the curve from anchorNum at param (with undo), select the
+ * new anchor, copy the selection to the new list.  Returns the new
+ * anchor, or anchorNum if there was no room for 3 points. */
+word SplineSubdivideOnParam(SplineCtx *sc, word anchorNum, word param);
+
+/***********************************************************************
+ *		splineMode.goc
+ ***********************************************************************/
+
+/* SplineSetModeCalls entries: enter the create modes / beginner edit /
+ * advanced edit / inactive mode. */
+SplineCtxFunc SplineCreateMode;
+SplineCtxFunc SplineBeginnerEditMode;
+SplineCtxFunc SplineAdvancedEditMode;
+SplineCtxFunc SplineInactiveMode;
+
+/* SplineLeaveModeCalls entries; StubSUC does nothing (inactive). */
+SplineCtxFunc SplineLeaveCreateMode;
+SplineCtxFunc SplineLeaveBeginnerSplineCreateMode;
+SplineCtxFunc SplineLeaveEditMode;
+SplineCtxFunc StubSUC;
+
+/***********************************************************************
+ *		splineOperate.goc
+ ***********************************************************************/
+
+/* SOT_ADD_CONTROLS_CONFORM: give the anchor pointNum controls a quarter
+ * of the way to its neighbours. */
+SplineOperateFunc SplineAddControlsConform;
+
+/* SOT_ADD_DELTAS: add (sword) paramCX, (sword) paramDX to pointNum. */
+SplineOperateFunc SplineAddDeltas;
+
+/* SOT_ADD_TO_NEW: put pointNum into the new-points list. */
+SplineOperateFunc SplineAddToNew;
+
+/* SOT_CHECK_BEGINNER_ANCHOR_MOVE: draw or erase ((byte) paramCX is
+ * SOT_DRAW or SOT_ERASE) the outer IM curves of the moved anchor
+ * pointNum. */
+SplineOperateFunc SplineCheckBeginnerAnchorMove;
+
+/* Setup: SplineCheckCanDraw, then SplineSaveCXDXToSD.  TRUE = cannot
+ * draw. */
+SplineOperateSetupFunc SplineCheckCanDrawAndSaveCXDX;
+
+/* SOT_CHECK_MOUSE_HIT / SOT_CHECK_MOUSE_HIT_SEGMENT: if the point
+ * pointNum / the curve from it is at ((sword) paramCX, (sword) paramDX),
+ * store pointNum in SD_pointNum and stop the enumeration. */
+SplineOperateFunc SplineCheckHitPoint;
+SplineOperateFunc SplineCheckHitSegment;
+
+/* SOT_GET_NUM_CONTROLS / SOT_GET_SMOOTHNESS: combine the anchor's number
+ * of controls / smoothness into SD_paramCX (SD_paramDX FALSE = first
+ * anchor); a mismatch sets SD_paramCX to (word) -1 and stops. */
+SplineOperateFunc SplineGetNumControls;
+SplineOperateFunc SplineGetSmoothness;
+
+/* SOT_INSERT_IN_ARRAY: copy pointNum into the array (ChunkHandle)
+ * paramCX before element (word) paramDX (appended if past the end). */
+SplineOperateFunc SplineInsertInArray;
+
+/* SOT_MODIFY_INFO_FLAGS: clear the info bits (byte) paramCX, then set
+ * (byte) (paramCX >> 8). */
+SplineOperateFunc SplineModifyInfoFlags;
+
+/* The operate engine.  Run the operation op (with the SplineDrawFlags
+ * drawFlags) on the points that the SplineWhichPointFlags which name
+ * around each anchor of: all anchors / the anchors SD_firstPoint ..
+ * SD_lastPoint / the selected list / the new list / the one point
+ * pointNum (the anchor of it).  paramCX, paramDX go through the setup
+ * routine to the operation.  TRUE = the setup refused, or an operation
+ * stopped the enumeration (SOT_CHECK_MOUSE_HIT...: a hit, see
+ * SD_pointNum); SplineOperateOnRange also returns TRUE when the range
+ * ended before the last anchor. */
+Boolean SplineOperateOnAllPoints(SplineCtx *sc, SplineOperateType op,
+				 SplineDrawFlags drawFlags,
+				 SplineWhichPointFlags which,
+				 SplineOperateParam paramCX,
+				 SplineOperateParam paramDX);
+Boolean SplineOperateOnRange(SplineCtx *sc, SplineOperateType op,
+			     SplineDrawFlags drawFlags,
+			     SplineWhichPointFlags which,
+			     SplineOperateParam paramCX,
+			     SplineOperateParam paramDX);
+Boolean SplineOperateOnSelectedPoints(SplineCtx *sc, SplineOperateType op,
+				      SplineDrawFlags drawFlags,
+				      SplineWhichPointFlags which,
+				      SplineOperateParam paramCX,
+				      SplineOperateParam paramDX);
+#define SplineOperateOnSelectedPointsFar SplineOperateOnSelectedPoints
+Boolean SplineOperateOnNewPoints(SplineCtx *sc, SplineOperateType op,
+				 SplineDrawFlags drawFlags,
+				 SplineWhichPointFlags which,
+				 SplineOperateParam paramCX,
+				 SplineOperateParam paramDX);
+/* Only one parameter here: the setup gets paramDX = which (asm). */
+Boolean SplineOperateOnCurrentPoint(SplineCtx *sc, word pointNum,
+				    SplineOperateType op,
+				    SplineDrawFlags drawFlags,
+				    SplineWhichPointFlags which,
+				    SplineOperateParam paramCX);
+#define SplineOperateOnCurrentPointFar SplineOperateOnCurrentPoint
+
+/* SOT_REMOVE_EXTRA_CONTROLS: delete the control pointNum if it is
+ * closer than (word) paramCX (|dx| + |dy|) to its anchor. */
+SplineOperateFunc SplineRemoveExtraControls;
+
+/* SOT_SELECT_POINT: select the anchor pointNum (selected bit, selected
+ * list, SES_SELECT_STATE_CHANGED). */
+SplineOperateFunc SplineSelectPoint;
+
+/* The same for direct callers. */
+void SplineSelectPointFar(SplineCtx *sc, word anchorNum);
+
+/* SOT_STORE_LENGTH_IN_ARRAY: insert a LengthStruct {pointNum, length of
+ * the curve from pointNum} at the start of the chunk array
+ * ConstructOptr((MemHandle) paramCX, (ChunkHandle) paramDX) (not
+ * inserted for a zero length). */
+SplineOperateFunc SplineStoreLengthOfCurve;
+
+/* SOT_TOGGLE_INFO_FLAGS: toggle the info bits (byte) paramCX. */
+SplineOperateFunc SplineToggleInfoFlags;
+
+/* SOT_TRANSFORM_POINT: transform pointNum by the GState
+ * (GStateHandle) paramCX. */
+SplineOperateFunc SplineTransformPoint;
+
+/***********************************************************************
+ *		splinePtr.goc
+ ***********************************************************************/
+
+/* SplineMoveCalls entries: move the selected anchors / the action
+ * control / the selected segments by (x, y) (deltas). */
+SplineMouseFunc SplineMoveAnchor;
+SplineMouseFunc SplineMoveControl;
+SplineMouseFunc SplineMoveSegment;
+
+/* SplinePtrCalls entries: in the edit modes, the move of the current
+ * action; in the create modes, the control move or the mouse-up sprite;
+ * in SM_BEGINNER_SPLINE_CREATE, also the prev anchor's controls. */
+SplineMouseFunc SplineMoveCommon;
+SplineMouseFunc SplinePtrCreateCommon;
+SplineMouseFunc SplinePtrBeginnerSplineCreate;
+
+/***********************************************************************
+ *		splineScratch.goc
+ ***********************************************************************/
+
+/* Make the scratch chunk (or count up its SD_refCount); needs only
+ * sc->SC_obj and sc->SC_block (called by SplineMethodCommon). */
+void SplineCreateScratchChunk(SplineCtx *sc);
+
+/* Count SD_refCount down, free the chunk (VSI_scratch = 0) at zero. */
+void SplineFreeScratchChunk(SplineCtx *sc);
+
+/* SD_anchor: read / write. */
+word SplineGetAnchorSD(SplineCtx *sc);
+void SplineSaveAnchorSD(SplineCtx *sc, word anchorNum);
+
+/* Setup: store paramCX, paramDX in SD_paramCX, SD_paramDX; returns
+ * FALSE. */
+SplineOperateSetupFunc SplineSaveCXDXToSD;
+
+/***********************************************************************
+ *		splineSplitJoin.goc
+ ***********************************************************************/
+
+/* TRUE = count more points would exceed SPLINE_MAX_POINT. */
+Boolean SplineCheckToAddPoints(SplineCtx *sc, word count);
+
+/***********************************************************************
+ *		splineStartSelect.goc
+ ***********************************************************************/
+
+/* TRUE = one of the create modes (the asm's SplineAreWeInCreateMode?). */
+Boolean SplineAreWeInCreateMode(SplineCtx *sc);
+
+/* Insert pointNum into the list (a chunk array of SelectedListEntry:
+ * VSI_selectedPoints or VSI_newPoints), kept in decreasing order; no
+ * duplicates. */
+void SplineInsertInList(SplineCtx *sc, ChunkHandle list, word pointNum);
+
+/* Set the action type and VSI_actionPoint. */
+void SplineMakeActionPoint(SplineCtx *sc, word pointNum,
+			   ActionType action);
+
+/* SplineStartSelectCalls entries, (x, y) the mouse position.
+ * SplineSSCreateModeCommon (advanced create, and called by the two
+ * beginner ones) adds an anchor at (x, y) or ends create mode on the
+ * first/last anchor: TRUE = no anchor added (create mode left). */
+SplineMouseFunc SplineSSBeginnerCreate;
+SplineMouseFunc SplineSSBeginnerSplineCreate;
+SplineMouseFunc SplineSSCreateModeCommon;
+SplineMouseFunc SplineSSEditMode;
+
+/* SplineSelectCalls entries: select pointNum (its anchor), return
+ * AT_SELECT_ANCHOR / AT_SELECT_SEGMENT / AT_SELECT_CONTROL (also making
+ * the control the action point) / AT_SELECT_NOTHING. */
+SplineSelectFunc SplineSelectAnchor;
+SplineSelectFunc SplineSelectSegment;
+SplineSelectFunc SplineSelectControl;
+SplineSelectFunc SplineSelectNothing;
+
+/* SplineSelectInternalCalls entries (from a mouse hit): make pointNum
+ * the action point and modify the selection by SD_mouseFlags; nothing
+ * hit: prepare a drag rectangle (mouseFlags' UIFA_EXTEND/ADJUST). */
+SplineSelectFunc SplineSelectAnchorInternal;
+SplineSelectFunc SplineSelectControlInternal;
+SplineSelectFunc SplineSelectSegmentInternal;
+SplineSelectFunc SplineSelectNothingInternal;
+
+/* SplineSelectSegmentCalls entries: select the segment from the anchor
+ * pointNum (advanced edit), or subdivide it at SD_mouse and select the
+ * new anchor (beginner edit). */
+SplineSelectFunc SplineSelectSegmentAdvancedEdit;
+SplineSelectFunc SplineSelectSegmentBeginnerEdit;
+
+/* Unselect all points (erase their handles, clear the selected list,
+ * SES_SELECT_STATE_CHANGED). */
+void SplineUnselectAll(SplineCtx *sc);
+
+/***********************************************************************
+ *		splineUI.goc
+ ***********************************************************************/
+
+/* Send MSG_SPLINE_GENERATE_NOTIFY for flags, or, while suspended,
+ * remember SUSF_UPDATE_UI. */
+void SplineUpdateUI(SplineCtx *sc, SplineGenerateNotifyFlags flags);
+
+/***********************************************************************
+ *		splineUndo.goc
+ ***********************************************************************/
+
+/* SplineOperateOnUndoCalls entries: SOUT_ADD_DELTAS (add SD_deltas to
+ * the undo copy), SOUT_ADD_TO_NEW, SOUT_COPY_TO_POINTS,
+ * SOUT_EXCHANGE_WITH_POINTS, SOUT_INSERT_IN_POINTS (insert the undo copy
+ * as point pointNum), SOUT_MAKE_SELECTED (select the anchor of
+ * pointNum). */
+SplineOperateOnUndoFunc SplineAddDeltasToUndoPoint;
+SplineOperateOnUndoFunc SplineAddUndoToNew;
+SplineOperateOnUndoFunc SplineCopyUndoToPoint;
+SplineOperateOnUndoFunc SplineExchangeUndoWithPoint;
+SplineOperateOnUndoFunc SplineInsertUndoInPoints;
+SplineOperateOnUndoFunc SplineSelectUndoPoint;
+
+/* SOT_COPY_TO_UNDO: copy pointNum into the undo array (sorted, no
+ * duplicates). */
+SplineOperateFunc SplineCopyPointToUndo;
+
+/* Copy the selected list to the new list (VSI_newPoints made if
+ * needed). */
+void SplineCopySelectedToNew(SplineCtx *sc);
+
+/* *point: the point pointNum, or its undo copy's UAE_data if drawFlags
+ * has SDF_USE_UNDO_INSTEAD_OF_TEMP, the point is PIF_TEMP and a copy
+ * exists.  TRUE = no such point. */
+Boolean SplineGetPointData(SplineCtx *sc, word pointNum,
+			   SplineDrawFlags drawFlags,
+			   SplinePointStruct **point);
+
+/* Start, fill and end an undo chain for the UndoType type with the
+ * data undoData (see SplineInitUndoFunc). */
+void SplineInitUndo(SplineCtx *sc, UndoType type, word undoData);
+
+/* SplineInitUndoCalls entries.  UndoError: fatal error ILLEGAL_UNDO
+ * (UT_NONE).  The ...Attr ones copy the attribute chunk and return its
+ * chunk handle with AUAF_NOTIFY_BEFORE_FREEING; the ...Subdivide ones
+ * return undoData (the subdivision parameter); the others make the undo
+ * (and new) arrays and return 0 with no flags. */
+SplineInitUndoFunc SplineInitRedoSubdivide;
+SplineInitUndoFunc SplineInitUndoAndNew;
+SplineInitUndoFunc SplineInitUndoAreaAttr;
+SplineInitUndoFunc SplineInitUndoArray;
+SplineInitUndoFunc SplineInitUndoLineAttr;
+SplineInitUndoFunc SplineInitUndoSubdivide;
+SplineInitUndoFunc UndoError;
+
+/* Run the SplineOperateOnUndoCalls entry for type on every element of
+ * the undo array (nothing if there is none). */
+void SplineOperateOnUndoPoints(SplineCtx *sc, SplineOperateOnUndoType type);
+
+/* SplineUndoCalls entries (undoData: see SplineUndoFunc). */
+SplineUndoFunc SplineRedoDeleteAnchors;
+SplineUndoFunc SplineRedoDeleteControls;
+SplineUndoFunc SplineRedoInsertAnchors;
+SplineUndoFunc SplineRedoSubdivide;
+SplineUndoFunc SplineUndoAddPoint;
+SplineUndoFunc SplineUndoAreaAttr;
+SplineUndoFunc SplineUndoCloseCurve;
+SplineUndoFunc SplineUndoDeleteAnchors;
+SplineUndoFunc SplineUndoDeleteControls;
+SplineUndoFunc SplineUndoInsertAnchors;
+SplineUndoFunc SplineUndoInsertControls;
+SplineUndoFunc SplineUndoLineAttr;
+SplineUndoFunc SplineUndoMove;
+SplineUndoFunc SplineUndoOpenCurve;
+
+/***********************************************************************
+ *		splineUtils.goc
+ *	(SplineMethodCommon, SplineMethodCommonReadOnly and
+ *	SplineEndmCommon are declared in splineInt.goh.)
+ ***********************************************************************/
+
+/* The VM file of the block block (a block of the spline's file). */
+VMFileHandle SplineGetVMFile(MemHandle block);
+
+/* SplineMethodCommon(ReadOnly) for mouse messages: *x, *y in: the
+ * mouse position from the message, out: in spline (vis) coordinates.
+ * Returns the SplineMode. */
+SplineMode SplineMouseMethodCommon(optr oself, SplineCtx *sc, sword *x,
+				   sword *y);
+SplineMode SplineMouseMethodCommonReadOnly(optr oself, SplineCtx *sc,
+					   sword *x, sword *y);
+
+/*
+ * SplineSendMyselfAMessage has no C routine: send the message with
+ *	@call SplineSelf(sc)::MSG_XXX(...);
+ * Nothing needs fixing up afterwards (SplineInst(sc), SplinePoints(sc)
+ * and SplineScratch(sc) dereference on every use), but pointers taken
+ * into either block before the call must be taken again.
+ */
+#define SplineSelf(sc)	((sc)->SC_obj)
+
+/***********************************************************************
+ *		splineVisBounds.goc
+ ***********************************************************************/
+
+/* SOT_ADD_TO_BOUNDING_BOX: grow SD_boundingBox by the point pointNum
+ * +- (word) paramCX (setting SDF_BOUNDING_BOX_CHANGED), or start it
+ * there if not SDF_BOUNDING_BOX_INITIALIZED; drawFlags:
+ * SDF_USE_UNDO_INSTEAD_OF_TEMP. */
+SplineOperateFunc SplineAddPointToBoundingBox;
+
+/* If SDF_BOUNDING_BOX_CHANGED, ask for vis bounds of SD_boundingBox. */
+void SplineDetermineIfTempVisBoundsChanged(SplineCtx *sc);
+
+/* Draw (invert) the vis boundary if SS_VIS_BOUNDARY_DRAWN. */
+void SplineDrawVisBoundaryLow(SplineCtx *sc);
+
+/* What to add around a point for the handles, half the line width and
+ * the markers. */
+sword SplineGetBoundingBoxIncrement(SplineCtx *sc);
+#define SplineGetBoundingBoxIncrementFar SplineGetBoundingBoxIncrement
+
+/* SD_boundingBox = (0, 0, width, height),
+ * SDF_BOUNDING_BOX_INITIALIZED, not SDF_BOUNDING_BOX_CHANGED. */
+void SplineMakeTempCopyOfVisBounds(SplineCtx *sc);
+
+/* Recompute the minimal bounds of all points and ask for them if they
+ * differ from the vis bounds. */
+void SplineRecalcVisBounds(SplineCtx *sc);
+
+/***********************************************************************
+ *		UI/uiControl.goc, UI/uiPoint.goc (controller helpers;
+ *		no SplineCtx)
+ ***********************************************************************/
+
+/* An entry of the enable/disable tables of uiPoint, uiPolyline: the
+ * trigger in the child block and the tool in the tool block. */
+typedef struct {
+    ChunkHandle	EDE_child;
+    ChunkHandle	EDE_tool;
+} EnableDisableEntry;
+
+/* Copy a controller's GenControlBuildInfo (MSG_GEN_CONTROL_GET_INFO). */
+void CopyDupInfoCommon(GenControlBuildInfo *dest,
+		       const GenControlBuildInfo *src);
+
+/* Call dest (which may be a null optr or a freed chunk: then nothing)
+ * with msg.  Supported messages: MSG_GEN_SET_ENABLED and
+ * MSG_GEN_SET_NOT_ENABLED ((VisUpdateMode) dx), and
+ * MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION (selection cx, indeterminate
+ * dx).  The asm's bp was not used by any caller. */
+void ObjMessageCheck(optr dest, Message msg, word cx, word dx);
+
+/* MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(selection, not indeterminate)
+ * to the list (sent, not called). */
+void SendListSetExcl(optr list, word selection);
+
+/* Enable or disable each table entry's child and tool by a bit of
+ * flags: bit 7 for table[0], bit 6 for table[1], ...; numEntries <= 8.
+ * MSG_GEN_SET_(NOT_)ENABLED with VUM_DELAYED_VIA_UI_QUEUE. */
+void ProcessEnableDisableFlags(MemHandle childBlock, MemHandle toolBlock,
+			       byte flags, const EnableDisableEntry *table,
+			       word numEntries);
+
+/* ObjMessageCheck(msg, cx, dx) to the child chunk in childBlock and to
+ * the tool chunk in toolBlock (from MSG_GEN_CONTROL_UPDATE_UI). */
+void SendToChildAndTool(MemHandle childBlock, MemHandle toolBlock,
+			ChunkHandle child, ChunkHandle tool, Message msg,
+			word cx, word dx);
+
+/***********************************************************************
+ *		Interface notes
+ ***********************************************************************
+ *
+ * 1. Tables.  The call tables live in splineData.goc and are indexed
+ *    with plain C indices: SplineOperateType and UndoType values are
+ *    the asm's word offsets (0, 2, 4, ...), so index with op / 2 and
+ *    type / 2; SplineMode, SplineSelectType and SplineOperateOnUndoType
+ *    index directly; the ActionType tables subtract their first action
+ *    (see the extern declarations).  The asm's two operation tables
+ *    (SplineOperateCalls for SplinePtrCode, SplineOperateCodeCalls for
+ *    SplineOperateCode, split at PTR_CODE_OPERATE_TYPES) are ONE table
+ *    SplineOperateCalls[SOT_LAST / 2] here; there is no
+ *    SplineOperateCodeCalls.  operateMoveTable stays local to
+ *    splineOperate.goc (SplineGotoFunc entries, bit 0 = ErrorStubSPC,
+ *    bit 4 = StubCLC).
+ *
+ * 2. Stubs.  In the asm StubCLC is an entry of three tables, StubSSC
+ *    and ErrorStubSSC of several; C needs one per signature.  StubCLC
+ *    and ErrorStubSPC (declared above) are the SplineGotoFunc ones for
+ *    operateMoveTable.  splineData.goc defines static stubs for its own
+ *    tables: a setup stub returning FALSE (SplineOperateSetupCalls), a
+ *    SplineMouseFunc stub returning FALSE (StubCLC in SplinePtrCalls,
+ *    StubSSC in the select tables), a SplineSelectFunc stub returning
+ *    AT_NONE (StubSSC in SplineSelectCalls: the asm left bl =
+ *    SST_NONE = 0), ErrorStubSSC (EC: ILLEGAL_SPLINE_MODE) as a
+ *    SplineCtxFunc and as a SplineSelectFunc, UndoStub (SplineUndoFunc,
+ *    returns 0) and SplineInitUndoStub (SplineInitUndoFunc, returns 0
+ *    with no flags).
+ *
+ * 3. The scratch chunk must change in splineInt.goh: SD_paramCX and
+ *    SD_paramDX must be dword (SplineOperateParam), since operations
+ *    get a GStateHandle (SOT_TRANSFORM_POINT) or a MemHandle
+ *    (SOT_STORE_LENGTH_IN_ARRAY) there, 32 bits on Port32.  Readers of
+ *    the SOT_GET_SMOOTHNESS / SOT_GET_NUM_CONTROLS results take
+ *    (sword) SD_paramCX (-1 = mixed).
+ *
+ * 4. The operate engine (splineOperate.goc) works as the asm: it
+ *    clears SDF_STOP_ENUMERATION, calls the setup with (paramCX,
+ *    paramDX) and stops on TRUE; SplineOperateOnSelectedPoints and
+ *    ...OnNewPoints first store SPLINE_MAX_POINT + 1 in SD_anchor; for
+ *    each anchor it stores the anchor in SD_anchor, and for each set
+ *    SplineWhichPointFlags bit (bit 1 to bit 15) restarts from
+ *    SplineGetAnchorSD, calls the goto, and on FALSE calls the
+ *    operation with SD_paramCX, SD_paramDX read again for EVERY call
+ *    (SOT_GET_SMOOTHNESS and SOT_GET_NUM_CONTROLS feed their results to
+ *    the next call through them).  Operations whose setup does not save
+ *    the parameters (StubCLC, SplineCheckCanDraw) get stale
+ *    SD_paramCX/DX and must not use them.  SplineOperateOnCurrentPoint
+ *    passes which as paramDX.  Operations may insert or delete points
+ *    (SOT_ADD_..._CONTROL, SOT_DELETE, SOT_SUBDIVIDE_CURVE,
+ *    SOT_REMOVE_EXTRA_CONTROLS): the engine never keeps a point pointer
+ *    or count across a call.  Over the selected/new list, iterate by
+ *    element number, not with a pointer.
+ *
+ * 5. Results in the scratch chunk: SplineGetBezierPoints
+ *    (SD_bezierPoints); SOT_CHECK_MOUSE_HIT(_SEGMENT) (SD_pointNum);
+ *    SOT_GET_SMOOTHNESS / SOT_GET_NUM_CONTROLS (SD_paramCX);
+ *    SOT_ADD_TO_BOUNDING_BOX, SplineMakeTempCopyOfVisBounds,
+ *    SplineRecalcVisBounds (SD_boundingBox, SD_flags);
+ *    SplineStoreControlAnchorDistance (SD_distance, read by
+ *    SplineChangeOtherControlPoint).  Inputs in it: SD_mouse
+ *    (SplineClosestPointOnCurve, SplineDrawFromLastAnchorToMouse, the
+ *    drag rectangle with SD_startRect, SD_lastMouse), SD_mouseFlags
+ *    (the selection routines), SD_subdivideParam
+ *    (SplineSubdivideCurveHigh), SD_firstPoint/SD_lastPoint
+ *    (SplineOperateOnRange), SD_deltas (SplineAddDeltasToUndoPoint).
+ *    SplineGetLengthOfCurrentCurve overwrites SD_mouse and SD_distance.
+ *
+ * 6. Moving blocks.  Assume every routine here may move the points
+ *    block and the object block (allocation in the points block, or a
+ *    message to the object) and take pointers again afterwards, except:
+ *    the Goto routines, the EC routines, SplineArcTan,
+ *    SplineCalcDistance, SplineNormalizeAngle, SplinePolarToCartesian,
+ *    SplineCheckCanDraw, SplineCheckToAddPoints, SplineDetermineSmoothness,
+ *    SplineSetFlagsForControlMove, SplineUserChangeControlPoint,
+ *    SplineMakeActionPoint, SplinePointAtCXDXFar, SplineGetPointData,
+ *    SplineGetBezierPoints, SplineGetAnchorSD, SplineSaveAnchorSD,
+ *    SplineSaveCXDXToSD.  SplineStoreLengthOfCurve allocates in the
+ *    length array's block, which may be the points block.
+ *
+ * 7. Goto failures (TRUE): the single-step routines leave *pointNum
+ *    unchanged; SplineGotoOtherControlPoint leaves the anchor; the
+ *    NextFar/PrevFar/2nd... routines leave the intermediate anchor if
+ *    the first step succeeded and the second failed (the operate engine
+ *    does not care: it restarts from SD_anchor).  SplineGotoAnchor
+ *    cannot fail.
+ *
+ * 8. Asm headers that disagree with the code (the prototypes follow the
+ *    code): SplineAddNextControl/SplineAddPrevControl also return the
+ *    anchor; SplineAddVerySmoothControlPoints returns only the next
+ *    control's SplineReturnType; SplineSetFlagsForControlMove returns
+ *    the whole word; SplineSetInvertMode and SplineDSDragRectangle
+ *    ignore al; SplineChangeOtherControlPoint ignores cx, dx;
+ *    SplineSSEditMode returns nothing (header: cx, dl);
+ *    SplineSubdivideOnParam returns the NEW anchor (SplineSelectSegment-
+ *    BeginnerEdit then goes to the next anchor again: keep that);
+ *    SplineArcTan negates the dy it is given.
+ *    SplineInitUndoAreaAttr: the asm saves cx ("uses cx, dx"), so it
+ *    returned the caller's cx as flags instead of
+ *    AUAF_NOTIFY_BEFORE_FREEING as its header and SplineInitUndoLineAttr
+ *    do; return AUAF_NOTIFY_BEFORE_FREEING (SplineUndoFreeingAction
+ *    expects a notification for UT_AREA_ATTR).
+ *
+ * 9. Dead files: splineMove.asm and splineSelect.asm are not included
+ *    by splineManager.asm.  splineMove.asm repeats SplineBeginMove*,
+ *    SplineEndMove*, SplineStoreControlAnchorDistance and
+ *    SplineEndMoveCommon, defined above for splineDragSelect.goc and
+ *    splineEndSelect.goc; its .goc must not define those names (or must
+ *    not be built).
+ *
+ * 10. The far twins: a "#define XxxFar Xxx" where the asm interface was
+ *    the same.  SplineSelectPointFar, SplineAddNextControlFar,
+ *    SplineAddPrevControlFar and SplineUpdateAutoSmoothControlsFar are
+ *    real routines because the near ones are operations with the
+ *    SplineOperateFunc signature; direct callers in any file use them.
+ *    SplinePointAtCXDXFar is real because the near asm name ends in '?'.
+ *
+ * 11. UI helpers: C handlers of MSG_GEN_CONTROL_UPDATE_UI get the child
+ *    and tool blocks as parameters, so the helpers take them instead of
+ *    the asm's GenControlUpdateUIParams frame.
+ */

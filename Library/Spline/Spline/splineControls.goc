@@ -1,0 +1,504 @@
+/*
+ * splineControls.goc -- after splineControls.asm: the control points
+ * (adding them to an anchor, moving them by the user, keeping the other
+ * control of a smooth anchor in line, auto-smooth placement).
+ */
+@include "splineInt.goh"
+
+/* a point of the array, rounded to integers (LoadPointAsInt) */
+static void
+SplineLoadPointAsInt(SplineCtx *sc, word pointNum, sword *x, sword *y)
+{
+    SplinePointStruct *p = SplinePointPtr(sc, pointNum);
+
+    *x = SWBFRound(&p->SPS_point.PWBF_x);
+    *y = SWBFRound(&p->SPS_point.PWBF_y);
+}
+
+/* integer coordinates into a point of the array (StorePointAsInt) */
+static void
+SplineStorePointAsInt(SplineCtx *sc, word pointNum, sword x, sword y)
+{
+    SplinePointStruct *p = SplinePointPtr(sc, pointNum);
+
+    SWBFSetInt(&p->SPS_point.PWBF_x, x);
+    SWBFSetInt(&p->SPS_point.PWBF_y, y);
+}
+
+/***********************************************************************
+ *		SplineAddVerySmoothControlPoints
+ ***********************************************************************
+ * SYNOPSIS:	Add a prev and a next control to the anchor *anchorNum
+ *		(if it lacks them) and make it very smooth.
+ * RETURN:	*anchorNum: the anchor's new number.  The SplineReturnType
+ *		of adding the next control.
+ ***********************************************************************/
+SplineReturnType
+SplineAddVerySmoothControlPoints(SplineCtx *sc, word *anchorNum)
+{
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, *anchorNum);
+
+    /* Kept: ORed in, not set, as the asm did */
+    SplinePointPtr(sc, *anchorNum)->SPS_info |= ST_VERY_SMOOTH;
+
+    (void) SplineAddPrevControlFar(sc, anchorNum);
+    return SplineAddNextControlFar(sc, anchorNum);
+}
+
+/***********************************************************************
+ *		AddNextOrPrev
+ ***********************************************************************
+ * SYNOPSIS:	Add a next or prev control (info SPT_NEXT_CONTROL or
+ *		SPT_PREV_CONTROL) at the anchor's position.
+ * PASS:	*pointNum: what the goto to that control left: the anchor
+ *		if there is none (add = TRUE), else the control.
+ * RETURN:	*pointNum: the anchor (its new number).
+ *		SRT_OK, SRT_NULL_OPERATION or SRT_TOO_MANY_POINTS.
+ ***********************************************************************/
+static SplineReturnType
+AddNextOrPrev(SplineCtx *sc, word *pointNum, Boolean add, byte info)
+{
+    word n = *pointNum;
+    SPointWBFixed pos;
+    SplinePointStruct *newPoint;
+    SplineReturnType result;
+
+    if (!add) {
+	result = SRT_NULL_OPERATION;		/* already there */
+    } else {
+	/* the anchor's coordinates, fractions and all */
+	pos = SplinePointPtr(sc, n)->SPS_point;
+
+	/* a next control goes after the anchor, a prev one before */
+	if (info != SPT_PREV_CONTROL) {
+	    n++;
+	}
+	if (SplineInsertPoint(sc, n, 0, 0, info, &newPoint)) {
+	    /* back to the anchor: a prev control's slot is the anchor */
+	    if (info == SPT_NEXT_CONTROL) {
+		n--;
+	    }
+	    ECSplineAnchorPoint(sc, n);
+	    *pointNum = n;
+	    return SRT_TOO_MANY_POINTS;
+	}
+	newPoint->SPS_point = pos;
+	result = SRT_OK;
+    }
+
+    n = SplineGotoAnchor(sc, n);
+    ECSplineAnchorPoint(sc, n);
+    *pointNum = n;
+    return result;
+}
+
+/***********************************************************************
+ *		SplineAddNextControl, SplineAddPrevControl
+ ***********************************************************************
+ * SYNOPSIS:	Give the anchor a next / prev control at its own
+ *		position unless it has one.  The operations ignore the
+ *		result; direct callers use the Far versions.
+ ***********************************************************************/
+SplineReturnType
+SplineAddNextControlFar(SplineCtx *sc, word *anchorNum)
+{
+    Boolean add;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, *anchorNum);
+
+    add = SplineGotoNextControl(sc, anchorNum);	/* TRUE = none */
+    return AddNextOrPrev(sc, anchorNum, add, SPT_NEXT_CONTROL);
+}
+
+SplineReturnType
+SplineAddPrevControlFar(SplineCtx *sc, word *anchorNum)
+{
+    Boolean add;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, *anchorNum);
+
+    add = SplineGotoPrevControl(sc, anchorNum);	/* TRUE = none */
+    return AddNextOrPrev(sc, anchorNum, add, SPT_PREV_CONTROL);
+}
+
+void
+SplineAddNextControl(SplineCtx *sc, word pointNum,
+		     SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		     SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+    (void) SplineAddNextControlFar(sc, &pointNum);
+}
+
+void
+SplineAddPrevControl(SplineCtx *sc, word pointNum,
+		     SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		     SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+    (void) SplineAddPrevControlFar(sc, &pointNum);
+}
+
+/***********************************************************************
+ *		SplineUserChangeControlPoint
+ ***********************************************************************
+ * SYNOPSIS:	Add (deltaX, deltaY) to the control controlNum.
+ ***********************************************************************/
+void
+SplineUserChangeControlPoint(SplineCtx *sc, word controlNum, sword deltaX,
+			     sword deltaY)
+{
+    SplinePointStruct *p;
+
+    ECSplineControlPoint(sc, controlNum);
+
+    p = SplinePointPtr(sc, controlNum);
+    p->SPS_point.PWBF_x.WBF_int = (sword) (p->SPS_point.PWBF_x.WBF_int +
+					   deltaX);
+    p->SPS_point.PWBF_y.WBF_int = (sword) (p->SPS_point.PWBF_y.WBF_int +
+					   deltaY);
+}
+
+/***********************************************************************
+ *		SplineChangeSemiSmoothControlPoint
+ ***********************************************************************
+ * SYNOPSIS:	Put the OTHER control (otherNum) of controlNum's anchor
+ *		opposite controlNum, at the distance SD_distance from the
+ *		anchor (semi and auto smooth).
+ ***********************************************************************/
+static void
+SplineChangeSemiSmoothControlPoint(SplineCtx *sc, word controlNum,
+				   word otherNum)
+{
+    sword cx, cy, ax, ay, ox, oy;
+    word anchorNum;
+    WWFixedAsDWord angle, distance;
+    ScratchData *sd;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineControlPoint(sc, controlNum);
+
+    /* THIS control's coordinates relative to the anchor */
+    SplineLoadPointAsInt(sc, controlNum, &cx, &cy);
+    anchorNum = SplineGotoAnchor(sc, controlNum);
+    SplineLoadPointAsInt(sc, anchorNum, &ax, &ay);
+
+    angle = SplineArcTan((sword) (cx - ax), (sword) (cy - ay));
+
+    /* the distance from the anchor to the OTHER control */
+    sd = SplineScratch(sc);
+    distance = ((dword) (word) sd->SD_distance.WWF_int << 16) |
+	sd->SD_distance.WWF_frac;
+
+    SplinePolarToCartesian(angle, distance, &ox, &oy);
+
+    SplineStorePointAsInt(sc, otherNum, (sword) (ax - ox),
+			  (sword) (ay - oy));
+}
+
+/***********************************************************************
+ *		SplineChangeVerySmoothControlPoint
+ ***********************************************************************
+ * SYNOPSIS:	Put the OTHER control (otherNum) at 2 * anchor -
+ *		controlNum.
+ ***********************************************************************/
+static void
+SplineChangeVerySmoothControlPoint(SplineCtx *sc, word controlNum,
+				   word otherNum)
+{
+    sword cx, cy, ax, ay;
+    word anchorNum;
+
+    SplineLoadPointAsInt(sc, controlNum, &cx, &cy);
+    anchorNum = SplineGotoAnchor(sc, controlNum);
+    SplineLoadPointAsInt(sc, anchorNum, &ax, &ay);
+
+    ax = (sword) ((word) ax << 1);
+    ay = (sword) ((word) ay << 1);
+    SplineStorePointAsInt(sc, otherNum, (sword) (ax - cx),
+			  (sword) (ay - cy));
+}
+
+/***********************************************************************
+ *		SplineChangeOtherControlPoint
+ ***********************************************************************
+ * SYNOPSIS:	Move the other control of controlNum's anchor by the
+ *		anchor's smoothness.
+ ***********************************************************************/
+void
+SplineChangeOtherControlPoint(SplineCtx *sc, word controlNum)
+{
+    word otherNum = controlNum;
+    SmoothType smooth;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineControlPoint(sc, controlNum);
+
+    if (SplineGotoOtherControlPoint(sc, &otherNum)) {
+	return;				/* no control point to change */
+    }
+
+    smooth = SplineDetermineSmoothness(sc, controlNum);
+    if (smooth == ST_NONE) {
+	return;
+    }
+    if (smooth == ST_VERY_SMOOTH) {
+	SplineChangeVerySmoothControlPoint(sc, controlNum, otherNum);
+    } else {
+	/* semi smooth and auto smooth */
+	SplineChangeSemiSmoothControlPoint(sc, controlNum, otherNum);
+    }
+}
+
+/***********************************************************************
+ *		SplineUpdateAutoSmoothControls
+ ***********************************************************************
+ * SYNOPSIS:	Place the anchor's controls auto-smooth, from its prev and
+ *		next anchors (the anchor itself if there is no next one).
+ ***********************************************************************/
+void
+SplineUpdateAutoSmoothControlsFar(SplineCtx *sc, word anchorNum)
+{
+    word n = anchorNum;
+    sword x, y;
+
+    if (SplineGotoNextAnchor(sc, &n)) {
+	n = anchorNum;
+    }
+    SplineLoadPointAsInt(sc, n, &x, &y);
+    SplineUpdateAutoSmoothControlsCXDX(sc, anchorNum, x, y);
+}
+
+void
+SplineUpdateAutoSmoothControls(SplineCtx *sc, word pointNum,
+			       SplineDrawFlags drawFlags,
+			       SplineOperateParam paramCX,
+			       SplineOperateParam paramDX)
+{
+    (void) drawFlags;
+    (void) paramCX;
+    (void) paramDX;
+    SplineUpdateAutoSmoothControlsFar(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineUpdateAutoSmoothControlsCXDX
+ ***********************************************************************
+ * SYNOPSIS:	Place the controls of anchorNum (P2) from the prev anchor
+ *		(P0, or P2 if none) and (nextX, nextY) (P4):
+ *		angleA = arctan(P0 - P2), angleB = arctan(P4 - P2),
+ *		angleD = their average (+180 if more than 180 apart),
+ *		angleE = angleA - arctan(P4 - P0) + 180,
+ *		neighborDistance = min(|P0 - P2|, |P4 - P2|) * 3/4,
+ *		R = neighborDistance * sin(angleE) / 2, clamped; the
+ *		controls at P2 +- polar(R, angleD - 90).
+ ***********************************************************************/
+#define FUDGE_FACTOR 10		/* unused, as in the asm */
+
+void
+SplineUpdateAutoSmoothControlsCXDX(SplineCtx *sc, word anchorNum,
+				   sword nextX, sword nextY)
+{
+    sword p0x, p0y, p2x, p2y, vx, vy;
+    sword angleA, angleB, angleC, angleD, angleE, diff, d;
+    word minControlLength, n, rInt, rFrac;
+    WWFixedAsDWord lengthVectorA, lengthVectorB, neighborDistance, r;
+    WWFixedAsDWord sine;
+    dword v;
+    sword ox, oy;
+
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    /* the anchor's position */
+    SplineLoadPointAsInt(sc, anchorNum, &p2x, &p2y);
+
+    /* the prev anchor, or the anchor itself if there is none */
+    n = anchorNum;
+    if (SplineGotoPrevAnchor(sc, &n)) {
+	p0x = p2x;
+	p0y = p2y;
+    } else {
+	SplineLoadPointAsInt(sc, n, &p0x, &p0y);
+    }
+
+    /* vectorA = P2 --> P0: angleA and its length */
+    vx = (sword) (p0x - p2x);
+    vy = (sword) (p0y - p2y);
+    angleA = (sword) (SplineArcTan(vx, vy) >> 16);
+    lengthVectorA = SplineCalcDistance(vx, vy);
+
+    /* vectorB = P2 --> P4: its length */
+    vx = (sword) (nextX - p2x);
+    vy = (sword) (nextY - p2y);
+    lengthVectorB = SplineCalcDistance(vx, vy);
+
+    /*
+     * neighborDistance = min(lengthVectorA, lengthVectorB) * 3/4
+     * (integer parts), minControlLength = neighborDistance / 2
+     */
+    d = (sword) (lengthVectorB >> 16);
+    if (!(d < (sword) (lengthVectorA >> 16))) {
+	d = (sword) (lengthVectorA >> 16);
+    }
+    d = (sword) (d - (sword) (((word) d >> 1) >> 1));
+    neighborDistance = (dword) (word) d << 16;
+    minControlLength = (word) ((word) d >> 1);
+
+    /* angleB = arctan(vectorB) */
+    angleB = (sword) (SplineArcTan(vx, vy) >> 16);
+
+    /*
+     * angleD = average of angleA and angleB, +180 if they are more
+     * than 180 degrees apart (all three in the same half circle)
+     */
+    d = (sword) ((word) (angleB + angleA) >> 1);
+    diff = (sword) (angleB - angleA);
+    if (!(angleB >= angleA)) {
+	diff = (sword) -diff;
+    }
+    if (diff > 180) {
+	d = (sword) (d + 180);
+    }
+    angleD = SplineNormalizeAngle(d);
+
+    /* angleC = arctan(P0 --> P4), angleE = angleA - angleC + 180 */
+    angleC = (sword) (SplineArcTan((sword) (nextX - p0x),
+				   (sword) (nextY - p0y)) >> 16);
+    angleE = SplineNormalizeAngle((sword) (-angleC + angleA + 180));
+
+    /* R = neighborDistance * sin(angleE) */
+    sine = GrQuickSine((dword) (word) angleE << 16);
+    r = GrMulWWFixed(sine, neighborDistance);
+    rInt = (word) (r >> 16);
+    rFrac = (word) r;
+
+    /* the prev control at P2 + polar(R, angleD - 90) */
+    d = (sword) (angleD - 90);
+
+    /* make R positive (Kept: only its integer part is negated) */
+    if ((sword) rInt < 0) {
+	rInt = (word) -rInt;
+	d = (sword) (d + 180);
+    }
+
+    /* R / 2 (sar, rcr) */
+    v = ((dword) rInt << 16) | rFrac;
+    v = (v >> 1) | (v & 0x80000000UL);
+    rInt = (word) (v >> 16);
+    rFrac = (word) v;
+
+    /* between MAX_AUTO_SMOOTH_CONTROL_DISTANCE and minControlLength */
+    if (!((sword) rInt < MAX_AUTO_SMOOTH_CONTROL_DISTANCE)) {
+	rInt = MAX_AUTO_SMOOTH_CONTROL_DISTANCE;
+    }
+    if (!((sword) rInt > (sword) minControlLength)) {
+	rInt = minControlLength;
+    }
+    r = ((dword) rInt << 16) | rFrac;
+
+    SplinePolarToCartesian((dword) (word) d << 16, r, &ox, &oy);
+
+    n = anchorNum;
+    if (!SplineGotoPrevControl(sc, &n)) {
+	SplineStorePointAsInt(sc, n, (sword) (ox + p2x),
+			      (sword) (oy + p2y));
+    }
+
+    /* the next control opposite */
+    n = anchorNum;
+    if (!SplineGotoNextControl(sc, &n)) {
+	SplineStorePointAsInt(sc, n, (sword) (-ox + p2x),
+			      (sword) (-oy + p2y));
+    }
+}
+
+/***********************************************************************
+ *		SplineUpdateControlsFromAnchor
+ ***********************************************************************
+ * SYNOPSIS:	SOT_UPDATE_CONTROLS_FROM_ANCHOR: move the anchor's
+ *		controls by ((sword) paramCX, (sword) paramDX), or place
+ *		them auto-smooth for an auto-smooth anchor.
+ ***********************************************************************/
+void
+SplineUpdateControlsFromAnchor(SplineCtx *sc, word pointNum,
+			       SplineDrawFlags drawFlags,
+			       SplineOperateParam paramCX,
+			       SplineOperateParam paramDX)
+{
+    word n;
+
+    (void) drawFlags;
+    ECSplineAnchorPoint(sc, pointNum);
+
+    if (SplineDetermineSmoothness(sc, pointNum) == ST_AUTO_SMOOTH) {
+	SplineUpdateAutoSmoothControlsFar(sc, pointNum);
+	return;
+    }
+
+    /* otherwise just add the deltas */
+    n = pointNum;
+    if (!SplineGotoPrevControl(sc, &n)) {
+	SplineUserChangeControlPoint(sc, n, (sword) paramCX,
+				     (sword) paramDX);
+    }
+    n = pointNum;
+    if (!SplineGotoNextControl(sc, &n)) {
+	SplineUserChangeControlPoint(sc, n, (sword) paramCX,
+				     (sword) paramDX);
+    }
+}
+
+/***********************************************************************
+ *		SplineSetFlagsForControlMove
+ ***********************************************************************
+ * SYNOPSIS:	The SplineWhichPointFlags to draw while the control
+ *		controlNum moves: both curves of a smooth anchor, else
+ *		only the curve of that control.
+ ***********************************************************************/
+SplineWhichPointFlags
+SplineSetFlagsForControlMove(SplineCtx *sc, word controlNum)
+{
+    SplineWhichPointFlags flags = SWPF_ANCHOR_POINT;
+    byte controlInfo;
+    word anchorNum;
+
+    ECSplineControlPoint(sc, controlNum);
+
+    controlInfo = SplinePointPtr(sc, controlNum)->SPS_info;
+    anchorNum = SplineGotoAnchor(sc, controlNum);
+
+    if ((SplinePointPtr(sc, anchorNum)->SPS_info & APIF_SMOOTHNESS) !=
+	ST_NONE) {
+	flags |= SWPF_PREV_ANCHOR | SWPF_ANCHOR_POINT | SWPF_PREV_CONTROL |
+	    SWPF_NEXT_CONTROL;
+    } else if (controlInfo & CPIF_PREV) {
+	flags |= SWPF_PREV_ANCHOR | SWPF_PREV_CONTROL;
+    } else {
+	flags |= SWPF_ANCHOR_POINT | SWPF_NEXT_CONTROL;
+    }
+    return flags;
+}
+
+/***********************************************************************
+ *		SplineDetermineSmoothness
+ ***********************************************************************
+ * SYNOPSIS:	The SmoothType of the anchor owning pointNum.
+ ***********************************************************************/
+SmoothType
+SplineDetermineSmoothness(SplineCtx *sc, word pointNum)
+{
+    word anchorNum;
+
+    ECSplinePoint(sc, pointNum);
+
+    anchorNum = SplineGotoAnchor(sc, pointNum);
+    return (SmoothType) (SplinePointPtr(sc, anchorNum)->SPS_info &
+			 APIF_SMOOTHNESS);
+}

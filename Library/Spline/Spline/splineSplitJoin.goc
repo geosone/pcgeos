@@ -1,0 +1,389 @@
+/*
+ * splineSplitJoin.goc -- after splineSplitJoin.asm: splitting a spline
+ * at its first selected anchor, joining another spline to it, opening
+ * and closing the curve, rotating and reversing the points, and getting
+ * and replacing the points array.
+ */
+@include "splineInt.goh"
+
+/***********************************************************************
+ *		SplineGetFirstSelectedPoint
+ ***********************************************************************
+ * The first selected point (the LAST element of the selected list,
+ * which is in decreasing order).  TRUE = none selected, *pointNum
+ * unchanged.
+ */
+static Boolean
+SplineGetFirstSelectedPoint(SplineCtx *sc, word *pointNum)
+{
+    optr sel;
+    word n, size;
+    SelectedListEntry *e;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    sel = SplineChunk(sc, SplineInst(sc)->VSI_selectedPoints);
+    n = ChunkArrayGetCount(sel);
+    if (!n)
+	return TRUE;
+    e = ChunkArrayElementToPtr(sel, (word) (n - 1), &size);
+    *pointNum = e->SLE_pointNum;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineSplit
+ ***********************************************************************
+ * MSG_SPLINE_SPLIT: copy the spline into splineBlock (points into
+ * pointsBlock), keep the points up to the first selected anchor here
+ * and from it on in the copy.  Returns the copy, or a null optr if
+ * nothing was selected.  A closed spline is only opened.
+ */
+@extern method VisSplineClass, MSG_SPLINE_SPLIT
+{
+    SplineCtx sc;
+    word first;
+    ChunkHandle copy;
+    optr result = NullOptr;
+
+    if (pself->VSI_state & SS_CLOSED) {
+	@call oself::MSG_SPLINE_OPEN_CURVE();
+	return NullOptr;		/* no new object created */
+    }
+
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    if (!SplineGetFirstSelectedPoint(&sc, &first)) {
+	SplineUnselectAll(&sc);
+
+	copy = @call SplineSelf(&sc)::MSG_SPLINE_COPY(splineBlock,
+						      pointsBlock);
+
+	/* here: delete everything before the first selected point */
+	@call SplineSelf(&sc)::MSG_SPLINE_DELETE_RANGE((word) -1,
+						       (word) (first - 1));
+
+	/* the copy: delete everything after it */
+	result = ConstructOptr(splineBlock, copy);
+	@send result::MSG_SPLINE_DELETE_RANGE((word) (first + 1),
+					      SPLINE_MAX_POINT + 1);
+    }
+
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+    return result;
+}
+
+/***********************************************************************
+ *		SplineCloseCurve
+ ***********************************************************************
+ * MSG_SPLINE_CLOSE_CURVE: set SS_CLOSED and SS_FILLED; update the
+ * controls of auto-smooth end anchors.
+ */
+@extern method VisSplineClass, MSG_SPLINE_CLOSE_CURVE
+{
+    SplineCtx sc;
+    word anchor;
+
+    pself->VSI_state |= SS_CLOSED | SS_FILLED;
+
+    @call oself::MSG_VIS_INVALIDATE();
+
+    /* maybe only the open/close UI needs it, but everything is
+     * updated (as the asm) */
+    @call oself::MSG_SPLINE_BEGIN_UPDATE_UI(UPDATE_ALL);
+
+    SplineMethodCommon(oself, &sc);
+    SplineInitUndo(&sc, UT_CLOSE_CURVE, 0);
+
+    /* an auto-smooth first anchor gets its controls updated */
+    if (!SplineGotoFirstAnchor(&sc, &anchor)) {
+	if ((SplinePointPtr(&sc, anchor)->SPS_info & APIF_SMOOTHNESS) ==
+	    ST_AUTO_SMOOTH)
+	    SplineUpdateAutoSmoothControlsFar(&sc, anchor);
+
+	/* the same for the last anchor */
+	(void) SplineGotoLastAnchor(&sc, &anchor);
+	if ((SplinePointPtr(&sc, anchor)->SPS_info & APIF_SMOOTHNESS) ==
+	    ST_AUTO_SMOOTH) {
+	    SplineUpdateAutoSmoothControlsFar(&sc, anchor);
+
+	    /* controls may have moved: recalc the size, invalidate
+	     * again */
+	    (void) @call SplineSelf(&sc)::MSG_VIS_RECALC_SIZE(
+		RSA_CHOOSE_OWN_SIZE, RSA_CHOOSE_OWN_SIZE);
+	    @call SplineSelf(&sc)::MSG_VIS_INVALIDATE();
+	}
+    }
+
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineGetClosedState
+ ***********************************************************************
+ * MSG_SPLINE_GET_CLOSED_STATE: SS_CLOSED (non-zero = closed).
+ */
+@extern method VisSplineClass, MSG_SPLINE_GET_CLOSED_STATE
+{
+    return (byte) (pself->VSI_state & SS_CLOSED);
+}
+
+/***********************************************************************
+ *		SplineOpenCurve
+ ***********************************************************************
+ * MSG_SPLINE_OPEN_CURVE: clear SS_CLOSED and SS_FILLED and make the
+ * first selected point the first point.
+ */
+@extern method VisSplineClass, MSG_SPLINE_OPEN_CURVE
+{
+    SplineCtx sc;
+    word first;
+
+    if (!(pself->VSI_state & SS_CLOSED))
+	return;				/* who you trying to fool? */
+    pself->VSI_state &= ~(SS_CLOSED | SS_FILLED);
+
+    SplineMethodCommon(oself, &sc);
+    SplineInitUndo(&sc, UT_OPEN_CURVE, 0);
+    SplineInvalidate(&sc);
+
+    /* the first selected point to the front of the array (a new
+     * points chunk afterwards) */
+    if (!SplineGetFirstSelectedPoint(&sc, &first))
+	@call SplineSelf(&sc)::MSG_SPLINE_SET_FIRST_POINT(first);
+
+    /* maybe only the open/close UI needs it, but everything is
+     * updated (as the asm) */
+    SplineUpdateUI(&sc, UPDATE_ALL);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineSetFirstPoint
+ ***********************************************************************
+ * MSG_SPLINE_SET_FIRST_POINT: rotate the points so that anchor is the
+ * first one (into a new points chunk).
+ */
+@extern method VisSplineClass, MSG_SPLINE_SET_FIRST_POINT
+{
+    SplineCtx sc;
+    ScratchData *sd;
+    ChunkHandle arr;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    SplineUnselectAll(&sc);
+
+    sd = SplineScratch(&sc);
+    sd->SD_firstPoint = anchor;
+    sd->SD_lastPoint = SPLINE_MAX_POINT + 1;
+
+    /* a new array */
+    arr = ChunkArrayCreate(sc.SC_block, sizeof(SplinePointStruct), 0, 0);
+
+    /* the points from anchor to the end, appended */
+    (void) SplineOperateOnRange(&sc, SOT_INSERT_IN_ARRAY, 0,
+				SWP_ANCHOR_AND_CONTROLS, arr,
+				SPLINE_MAX_POINT + 1);
+
+    /* then the points 0 .. anchor-1 */
+    sd = SplineScratch(&sc);
+    sd->SD_firstPoint = 0;
+    sd->SD_lastPoint = (word) (anchor - 1);
+    (void) SplineOperateOnRange(&sc, SOT_INSERT_IN_ARRAY, 0,
+				SWP_ANCHOR_AND_CONTROLS, arr,
+				SPLINE_MAX_POINT + 1);
+
+    /* nuke the old points array, keep the new one */
+    LMemFree(SplinePoints(&sc));
+    SplineInst(&sc)->VSI_points = arr;
+
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/* SplineToggleControlCB: a control's CPIF_PREV toggled */
+static Boolean
+SplineToggleControlCB(void *element, void *enumData)
+{
+    SplinePointStruct *p = element;
+
+    (void) enumData;
+    if (p->SPS_info & PIF_CONTROL)
+	p->SPS_info ^= CPIF_PREV;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineReversePoints
+ ***********************************************************************
+ * MSG_SPLINE_REVERSE_POINTS: reverse the order of the points (into a
+ * new points chunk) and swap prev and next controls.
+ *
+ * The asm toggled CPIF_PREV with SOT_TOGGLE_INFO_FLAGS on the prev and
+ * next controls of every anchor, but through *ds:si, the old array it
+ * had just freed; on the new array that cannot work either: its
+ * controls are still marked for the other side of their anchors, where
+ * SplineGotoNextControl / SplineGotoPrevControl look for them, so none
+ * is found and the reversed curve keeps controls on the wrong side.
+ * Here every control of the new array is toggled directly.
+ */
+@extern method VisSplineClass, MSG_SPLINE_REVERSE_POINTS
+{
+    SplineCtx sc;
+    ChunkHandle arr;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+
+    SplineUnselectAll(&sc);
+
+    /* a new array, every point inserted at its beginning */
+    arr = ChunkArrayCreate(sc.SC_block, sizeof(SplinePointStruct), 0, 0);
+    (void) SplineOperateOnAllPoints(&sc, SOT_INSERT_IN_ARRAY, 0,
+				    SWP_ANCHOR_AND_CONTROLS, arr, 0);
+
+    /* nuke the old points array, keep the new one */
+    LMemFree(SplinePoints(&sc));
+    SplineInst(&sc)->VSI_points = arr;
+
+    ChunkArrayEnum(SplinePoints(&sc), NULL, SplineToggleControlCB);
+
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineJoin
+ ***********************************************************************
+ * MSG_SPLINE_JOIN: append the points of params.SJP_otherSpline, moved
+ * by the deltas, to this spline's, and destroy the other spline.
+ * SRT_TOO_MANY_POINTS (nothing done) if they would be too many.
+ */
+@extern method VisSplineClass, MSG_SPLINE_JOIN
+{
+    SplineCtx sc;
+    optr other = params.SJP_otherSpline;
+    word count;
+    optr points;
+    ChunkHandle orig, tmp;
+    SplineReturnType ret;
+
+    (void) pself;
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+    SplineUnselectAll(&sc);
+
+    count = @call other::MSG_SPLINE_GET_NUMBER_OF_POINTS();
+    if (SplineCheckToAddPoints(&sc, count)) {
+	ret = SRT_TOO_MANY_POINTS;
+    } else {
+	points = @call other::MSG_SPLINE_GET_POINTS();
+
+	/* a new points chunk here, the other spline's points copied
+	 * into it */
+	orig = SplineInst(&sc)->VSI_points;
+	tmp = LMemAlloc(sc.SC_block, 0);
+	SplineInst(&sc)->VSI_points = tmp;
+	@call SplineSelf(&sc)::MSG_SPLINE_REPLACE_POINTS(points);
+
+	/* add the deltas */
+	(void) SplineOperateOnAllPoints(&sc, SOT_ADD_DELTAS, 0,
+					SWP_ANCHOR_AND_CONTROLS,
+					(word) params.SJP_deltaX,
+					(word) params.SJP_deltaY);
+
+	/* append them to the original array */
+	(void) SplineOperateOnAllPoints(&sc, SOT_INSERT_IN_ARRAY, 0,
+					SWP_ANCHOR_AND_CONTROLS, orig,
+					SPLINE_MAX_POINT + 1);
+
+	/* free the copy, the original array back */
+	LMemFree(SplineChunk(&sc, tmp));
+	SplineInst(&sc)->VSI_points = orig;
+
+	/* nuke the other spline */
+	@call other::MSG_VIS_DESTROY(VUM_DELAYED_VIA_APP_QUEUE);
+
+	(void) @call SplineSelf(&sc)::MSG_VIS_RECALC_SIZE(
+	    RSA_CHOOSE_OWN_SIZE, RSA_CHOOSE_OWN_SIZE);
+	ret = SRT_OK;
+    }
+
+    SplineDestroyGState(&sc);
+    SplineEndmCommon(&sc);
+    return ret;
+}
+
+/***********************************************************************
+ *		SplineGetPoints
+ ***********************************************************************
+ * MSG_SPLINE_GET_POINTS: the points chunk array.
+ */
+@extern method VisSplineClass, MSG_SPLINE_GET_POINTS
+{
+    return ConstructOptr(pself->VSI_lmemBlock, pself->VSI_points);
+}
+
+/***********************************************************************
+ *		SplineReplacePoints
+ ***********************************************************************
+ * MSG_SPLINE_REPLACE_POINTS: copy the chunk array chunkArray (a block
+ * of the spline's VM file) over the spline's points chunk.
+ */
+@extern method VisSplineClass, MSG_SPLINE_REPLACE_POINTS
+{
+    SplineCtx sc;
+    MemHandle src = OptrToHandle(chunkArray);
+    word size;
+
+    (void) pself;
+    SplineMethodCommon(oself, &sc);
+
+    /* lock the passed points block, get the size of its chunk */
+    (void) ObjLockObjBlock(src);
+    size = LMemGetChunkSize(chunkArray);
+
+    /* our points chunk big enough, then the points copied in (both
+     * dereferenced after the ReAlloc: the blocks may be the same) */
+    (void) LMemReAlloc(SplinePoints(&sc), size);
+    memcpy(LMemDeref(SplinePoints(&sc)), LMemDeref(chunkArray), size);
+
+    /* unlock the source block (SplineEndmCommon unlocks ours) */
+    MemUnlock(src);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineCheckToAddPoints
+ ***********************************************************************
+ * TRUE if count more points would make more than SPLINE_MAX_POINT
+ * (signed compare, as the asm).
+ */
+Boolean
+SplineCheckToAddPoints(SplineCtx *sc, word count)
+{
+    ECSplineInstanceAndLMemBlock(sc);
+    return (sword) (word) (SplineNumPoints(sc) + count) > SPLINE_MAX_POINT;
+}
+
+/***********************************************************************
+ *		SplineGetNumberOfPoints
+ ***********************************************************************
+ * MSG_SPLINE_GET_NUMBER_OF_POINTS: how many points there are.
+ */
+@extern method VisSplineClass, MSG_SPLINE_GET_NUMBER_OF_POINTS
+{
+    SplineCtx sc;
+    word n;
+
+    (void) pself;
+    SplineMethodCommon(oself, &sc);
+    n = SplineNumPoints(&sc);
+    SplineEndmCommon(&sc);
+    return n;
+}

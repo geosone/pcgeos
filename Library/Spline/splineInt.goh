@@ -1,0 +1,553 @@
+/*
+ * splineInt.goh -- the spline library in C (Port32): what its files share
+ * (splineConstant.def, splineMacros.def, the near routines).
+ *
+ * The asm's register model and its C counterpart:
+ *   es:bp   the VisSpline instance      SplineInst(sc)
+ *   ds      the points' lmem block      sc->SC_block (locked)
+ *   *ds:si  the points chunk array      SplinePoints(sc)
+ *   *ds:di  the scratch chunk           SplineScratch(sc)
+ * A SplineCtx is set up by SplineMethodCommon (the block locked, the
+ * scratch chunk made) and ended by SplineEndmCommon.  Pointers into the
+ * points block or the object block are dereferenced again after anything
+ * that may allocate in or resize a chunk of them (chunk array appends and
+ * inserts, LMemAlloc, messages to the object): the blocks may move.
+ *
+ * A routine that returned a flag in the carry returns a Boolean here,
+ * TRUE for carry set, unless its prototype says otherwise.
+ */
+@include <stdapp.goh>
+@include <Objects/splineC.goh>
+#include <graphics.h>
+#include <gstring.h>
+#include <chunkarr.h>
+#include <lmem.h>
+#include <ec.h>
+#include <string.h>
+
+/* data in the points block (chunk arrays): the DOS16 layout, packed */
+#if defined(GEOS_PORT32) && defined(__GNUC__)
+#define SPLINE_PACKED	__attribute__((packed))
+#else
+#define SPLINE_PACKED
+#endif
+
+/***********************************************************************
+ *		Constants (splineConstant.def)
+ ***********************************************************************/
+
+#define UPDATE_ALL	(SGNF_MARKER_SHAPE | SGNF_SPLINE_POINT | \
+			 SGNF_POLYLINE | SGNF_SMOOTHNESS | SGNF_OPEN_CLOSE | \
+			 SGNF_EDIT)
+#define MAX_AUTO_SMOOTH_CONTROL_DISTANCE 100
+#define SRT_OUTSIDE		3
+#define SRT_INSIDE		0
+#define INIT_HANDLE_SIZE	(4 << 8)	/* BBFixed 4.0 */
+#define LARGE_HANDLE_SIZE	(8 << 8)
+#define MOVE_FORWARD		1
+#define MOVE_BACK		(-1)
+#define SPLINE_MAX_POINT	0x0cdb
+#define SPLINE_POINT_MOUSE_TOLERANCE 4
+#define SPLINE_LOOP_COUNT	16
+#define DELTA_T			(65536 / SPLINE_LOOP_COUNT)
+#define ALMOST_ONE		0xffff
+#define SPLINE_GSTRING_BUFFER_SIZE 100
+#define SPLINE_COPY_FLAGS	SIF_RESET_LINKAGES
+#define MARKER_STD_SIZE		12
+#define MAX_SUSPEND_COUNT	128
+#define INIT_FLAGS		SIF_INTERNAL
+
+/* the fatal errors (enum FatalErrors from 0, in the asm's order) */
+enum {
+    EXPECTED_CARRY_SET_HERE,
+    SPLINE_HAS_NO_ATTR_CHUNKS,
+    SPLINE_OBJ_BLOCK_AND_POINT_BLOCK_IDENTICAL,
+    BAD_SQUARE_ROOT_ARG,
+    ILLEGAL_MODIFY_FLAGS,
+    CANNOT_EXCHANGE_DIFFERENT_SIZED_CHUNKS,
+    DS_SI_NOT_SPLINE_POINTS,
+    CORRUPT_SELECTED_POINTS_LIST,
+    DI_NOT_POINTING_TO_SCRATCH_CHUNK,
+    ES_BP_NOT_POINTING_TO_VIS_SPLINE_CLASS_OBJECT,
+    EXPECTED_AN_ANCHOR_POINT,
+    EXPECTED_A_CONTROL_POINT,
+    EXPECTED_ZERO_VALUE,
+    ILLEGAL_CALL_TABLE_VALUE,
+    ILLEGAL_SPLINE_POINT_NUMBER,
+    ILLEGAL_UNDO,
+    ILLEGAL_FLAGS,
+    ILLEGAL_ACTION_TYPE,
+    ILLEGAL_POINT_INFO_RECORD,
+    ILLEGAL_ADVANCED_EDIT_STATE,
+    ILLEGAL_SPLINE_MODE,
+    LMEM_BLOCK_AT_INCORRECT_ADDRESS,
+    LMEM_BLOCK_NOT_LOCKED,
+    POINT_IS_ALREADY_IN_UNDO_ARRAY,
+    SCRATCH_CHUNK_NOT_ALLOCATED,
+    SPLINE_POINTER_AND_CHUNK_HANDLE_DONT_MATCH,
+    TOO_MANY_CREATE_GSTATE_CALLS,
+    TOO_MANY_SPLINE_POINTS,
+    UNDO_POINTS_ARRAY_NOT_INITIALIZED,
+    BAD_SCRATCH_CHUNK_REF_COUNT,
+    OBJECT_BLOCK_AND_LENGTH_BLOCK_IDENTICAL,
+    WRONG_MEM_HANDLE,
+    ILLEGAL_ELEMENT_NUMBER,
+    DS_SI_WRONG_CLASS,
+    ILLEGAL_VALUE,
+    ILLEGAL_SUSPEND_COUNT,
+    SPLINE_BAD_SPLINE_GENERATE_NOTIFY_FLAGS
+};
+
+/***********************************************************************
+ *		Points
+ ***********************************************************************/
+
+/* PointInfoFlags (all points) */
+#define PIF_CONTROL		0x80
+#define PIF_FILLED_HANDLE	0x40
+#define PIF_TEMP		0x20
+/* ControlPointInfoFlags */
+#define CPIF_PREV		0x10
+#define CPIF_CONTROL_LINE	0x08
+/* AnchorPointInfoFlags */
+#define APIF_HOLLOW_HANDLE	0x10
+#define APIF_IM_CURVE		0x08
+#define APIF_SELECTED		0x04
+#define APIF_SMOOTHNESS		0x03	/* SmoothType */
+#define APIF_SMOOTHNESS_OFFSET	0
+
+#define SPT_PREV_CONTROL	(PIF_CONTROL | CPIF_PREV)
+#define SPT_NEXT_CONTROL	PIF_CONTROL
+#define SPT_ANCHOR_POINT	0
+
+/* SplinePointTypeEnum */
+#define SPTE_ANCHOR_POINT	0
+#define SPTE_NEXT_CONTROL	1
+#define SPTE_PREV_CONTROL	2
+
+/* the asm's "find" words: the mask in the high byte, the value in the
+ * low one (info & high == low) */
+#define FIND_CONTROL	((PIF_CONTROL << 8) | PIF_CONTROL)
+#define FIND_NEXT_CONTROL (((PIF_CONTROL | CPIF_PREV) << 8) | PIF_CONTROL)
+#define FIND_PREV_CONTROL (((PIF_CONTROL | CPIF_PREV) << 8) | PIF_CONTROL | \
+			   CPIF_PREV)
+#define FIND_ANCHOR	((PIF_CONTROL << 8) | 0)
+
+/* WBFixed and PointWBFixed in the DOS16 layout (graphics.h's are not
+ * packed on Port32): 3 and 6 bytes */
+typedef struct SPLINE_PACKED {
+    byte	WBF_frac;
+    sword	WBF_int;
+} SWBFixed;
+
+typedef struct SPLINE_PACKED {
+    SWBFixed	PWBF_x;
+    SWBFixed	PWBF_y;
+} SPointWBFixed;
+
+/* an element of the points array: 7 bytes */
+typedef struct SPLINE_PACKED {
+    SPointWBFixed	SPS_point;
+    byte		SPS_info;	/* PointInfo */
+} SplinePointStruct;
+
+typedef struct SPLINE_PACKED {
+    byte	GSPE_xOffset;
+    byte	GSPE_yOffset;
+    byte	GSPE_info;
+} GStringParseElement;
+
+/* the line attributes chunk (VSI_lineAttr): LineAttr in the DOS16
+ * layout, 13 bytes (graphics.h's has a pad byte before LA_width on
+ * Port32); the area attributes chunk is an AreaAttr, 6 bytes on both */
+#define SPLINE_LINE_ATTR_SIZE	13
+typedef struct SPLINE_PACKED {
+    byte		LA_colorFlag;
+    RGBValue		LA_color;
+    SystemDrawMask	LA_mask;
+    ColorMapMode	LA_mapMode;
+    LineEnd		LA_end;
+    LineJoin		LA_join;
+    LineStyle		LA_style;
+    WWFixed		LA_width;
+} SplineLineAttr;
+
+/* an element of the selected list */
+typedef struct SPLINE_PACKED {
+    word	SLE_pointNum;
+} SelectedListEntry;
+
+/* an element of the undo (and new) array: 9 bytes */
+typedef struct SPLINE_PACKED {
+    word		UAE_pointNum;
+    SplinePointStruct	UAE_data;
+} UndoArrayElement;
+
+/***********************************************************************
+ *		Curves (memory only)
+ ***********************************************************************/
+
+typedef struct {
+    Point	CS_P0, CS_P1, CS_P2, CS_P3, CS_P4, CS_P5, CS_P6;
+} CurveStruct;
+
+typedef struct {
+    sdword	DWC_A, DWC_B, DWC_C, DWC_D;
+} DWordCoeffs;
+
+typedef struct {
+    DWordCoeffs	CS_X;
+    DWordCoeffs	CS_Y;
+} CoeffStruct;
+
+typedef struct {
+    SPointWBFixed	WBCS_P0, WBCS_P1, WBCS_P2, WBCS_P3;
+} WBCurveStruct;
+
+typedef struct {
+    SPointWBFixed	SS_V0, SS_V01, SS_V02, SS_V03, SS_V12, SS_V21,
+			SS_V3, SS_V1, SS_V11, SS_V2;
+} SubdivideStruct;
+
+typedef struct {
+    SPointWBFixed	MSS_S0, MSS_S1, MSS_S2, MSS_S3, MSS_T1, MSS_T2,
+			MSS_T3;
+} MidpointSubdivideStruct;
+
+typedef union {
+    CurveStruct			BP_curveStruct;
+    WBCurveStruct		BP_wbCurveStruct;
+    SubdivideStruct		BP_subdivideStruct;
+    MidpointSubdivideStruct	BP_midpointSubdivideStruct;
+} BezierPoints;
+
+typedef struct {
+    sdword	distCoeffA, distCoeffB, distCoeffC, distCoeffD, distCoeffE,
+		distCoeffF;
+} DistCoeffStruct;
+
+/***********************************************************************
+ *		Drawing, which points, operations
+ ***********************************************************************/
+
+/* SplineDrawFlags */
+typedef ByteFlags SplineDrawFlags;
+#define SDF_CONTROL_LINES		0x80
+#define SDF_FILLED_HANDLES		0x40
+#define SDF_HOLLOW_HANDLES		0x20
+#define SDF_USE_UNDO_INSTEAD_OF_TEMP	0x10
+#define SDF_CURVE			0x08
+#define SDF_IM_CURVE			0x04
+#define SDF_MARKER			0x02
+#define SDT_MOVE_CONTROL	(SDF_IM_CURVE | SDF_CONTROL_LINES)
+#define SDT_NORMAL_SELECTED_STUFF (SDF_FILLED_HANDLES | SDF_CONTROL_LINES)
+
+/* SplineWhichPointFlags */
+typedef WordFlags SplineWhichPointFlags;
+#define SWPF_2ND_NEXT_ANCHOR		0x8000
+#define SWPF_2ND_NEXT_FAR_CONTROL	0x4000
+#define SWPF_2ND_NEXT_CONTROL		0x2000
+#define SWPF_2ND_PREV_CONTROL		0x1000
+#define SWPF_2ND_PREV_FAR_CONTROL	0x0800
+#define SWPF_2ND_PREV_ANCHOR		0x0400
+#define SWPF_NEXT_ANCHOR		0x0080
+#define SWPF_NEXT_FAR_CONTROL		0x0040
+#define SWPF_NEXT_CONTROL		0x0020
+#define SWPF_ANCHOR_POINT		0x0010
+#define SWPF_PREV_CONTROL		0x0008
+#define SWPF_PREV_FAR_CONTROL		0x0004
+#define SWPF_PREV_ANCHOR		0x0002
+
+#define SWP_CONTROLS	(SWPF_NEXT_CONTROL | SWPF_PREV_CONTROL)
+#define SWP_ALL_CONTROLS (SWPF_NEXT_CONTROL | SWPF_PREV_CONTROL | \
+			  SWPF_NEXT_FAR_CONTROL | SWPF_PREV_FAR_CONTROL)
+#define SWP_ANCHOR_AND_CONTROLS	(SWPF_PREV_CONTROL | SWPF_NEXT_CONTROL | \
+				 SWPF_ANCHOR_POINT)
+#define SWP_ANCHOR_CONTROLS_AND_CURVES (SWP_ANCHOR_AND_CONTROLS | \
+					SWPF_PREV_ANCHOR)
+#define SWP_ANCHOR_ALL_CONTROLS_AND_CURVES (SWP_ANCHOR_CONTROLS_AND_CURVES | \
+					    SWPF_NEXT_FAR_CONTROL | \
+					    SWPF_PREV_FAR_CONTROL)
+#define SWP_ALL		(SWP_ANCHOR_AND_CONTROLS | SWPF_NEXT_FAR_CONTROL | \
+			 SWPF_PREV_FAR_CONTROL)
+#define SWP_SEGMENT	(SWPF_NEXT_CONTROL | SWPF_NEXT_FAR_CONTROL | \
+			 SWPF_ANCHOR_POINT)
+#define SWP_BOTH_CURVES	(SWPF_ANCHOR_POINT | SWPF_PREV_ANCHOR)
+#define SWP_OUTER_POINTS (SWPF_2ND_NEXT_FAR_CONTROL | SWPF_2ND_NEXT_CONTROL | \
+			  SWPF_2ND_PREV_CONTROL | SWPF_2ND_PREV_FAR_CONTROL | \
+			  SWPF_2ND_PREV_ANCHOR)
+#define SWP_ANCHOR_ALL_CONTROLS_BEGINNER (SWP_ANCHOR_AND_CONTROLS | \
+					  SWPF_NEXT_FAR_CONTROL | \
+					  SWPF_PREV_FAR_CONTROL | \
+					  SWPF_2ND_NEXT_CONTROL | \
+					  SWPF_2ND_PREV_CONTROL)
+#define SWP_ALL_ANCHORS_BEGINNER (SWPF_ANCHOR_POINT | SWPF_NEXT_ANCHOR | \
+				  SWPF_PREV_ANCHOR | SWPF_2ND_NEXT_ANCHOR | \
+				  SWPF_2ND_PREV_ANCHOR)
+#define SWP_ALL_BEGINNER (SWP_ANCHOR_ALL_CONTROLS_BEGINNER | \
+			  SWP_ALL_ANCHORS_BEGINNER)
+
+/* SplineOperateType: the asm's values (etype byte, 0, 2) */
+typedef ByteEnum SplineOperateType;
+#define SOT_ADD_DELTAS				0
+#define SOT_UPDATE_CONTROLS_FROM_ANCHOR		2
+#define SOT_UPDATE_AUTO_SMOOTH_CONTROLS		4
+#define SOT_DRAW_FOR_SELECTION_RECTANGLE	6
+#define SOT_ADD_TO_BOUNDING_BOX			8
+#define SOT_DRAW				10
+#define SOT_ERASE				12
+#define SOT_INVALIDATE				14
+#define SOT_DRAW_AS_DRAWN			16
+#define SOT_CHECK_BEGINNER_ANCHOR_MOVE		18
+#define PTR_CODE_OPERATE_TYPES			20
+#define SOT_OPERATE_CODE_TYPES			PTR_CODE_OPERATE_TYPES
+#define SOT_MODIFY_INFO_FLAGS			20
+#define SOT_DELETE				22
+#define SOT_COPY_TO_UNDO			24
+#define SOT_SUBDIVIDE_CURVE			26
+#define SOT_SELECT_ANCHORS_WITH_FILLED_HANDLES	28
+#define SOT_ADD_NEXT_CONTROL			30
+#define SOT_ADD_PREV_CONTROL			32
+#define SOT_CHECK_MOUSE_HIT_SEGMENT		34
+#define SOT_CHECK_MOUSE_HIT			36
+#define SOT_SELECT_POINT			38
+#define SOT_TRANSFORM_POINT			40
+#define SOT_ADD_TO_NEW				42
+#define SOT_STORE_LENGTH_IN_ARRAY		44
+#define SOT_REMOVE_EXTRA_CONTROLS		46
+#define SOT_INSERT_IN_ARRAY			48
+#define SOT_TOGGLE_INFO_FLAGS			50
+#define SOT_GET_SMOOTHNESS			52
+#define SOT_GET_NUM_CONTROLS			54
+#define SOT_ADD_CONTROLS_CONFORM		56
+#define SOT_LAST				58
+
+/* UndoType: the asm's values (etype word, 0, 2) */
+typedef word UndoType;
+#define UT_NONE			0
+#define UT_LINE_ATTR		2
+#define UT_AREA_ATTR		4
+#define UT_MOVE			6
+#define UT_UNDO_MOVE		8
+#define UT_SUBDIVIDE		10
+#define UT_UNDO_SUBDIVIDE	12
+#define UT_INSERT_ANCHORS	14
+#define UT_UNDO_INSERT_ANCHORS	16
+#define UT_DELETE_ANCHORS	18
+#define UT_UNDO_DELETE_ANCHORS	20
+#define UT_INSERT_CONTROLS	22
+#define UT_DELETE_CONTROLS	24
+#define UT_UNDO_DELETE_CONTROLS	26
+#define UT_ADD_POINT		28
+#define UT_OPEN_CURVE		30
+#define UT_CLOSE_CURVE		32
+
+/* SplineOperateOnUndoType */
+typedef word SplineOperateOnUndoType;
+#define SOUT_COPY_TO_POINTS		0
+#define SOUT_INSERT_IN_POINTS		1
+#define SOUT_ADD_DELTAS			2
+#define SOUT_MAKE_SELECTED		3
+#define SOUT_EXCHANGE_WITH_POINTS	4
+#define SOUT_ADD_TO_NEW			5
+
+/***********************************************************************
+ *		The scratch chunk (memory only, the host layout)
+ ***********************************************************************/
+
+typedef ByteFlags ScratchDataFlags;
+#define SDF_DRAW_CONTINUOUS		0x80
+#define SDF_BOUNDING_BOX_INITIALIZED	0x40
+#define SDF_BOUNDING_BOX_CHANGED	0x20
+#define SDF_STOP_ENUMERATION		0x10
+
+typedef struct {
+    byte		SD_refCount;
+    ChunkHandle		SD_splineChunkHandle;
+    Point		SD_startRect;
+    Point		SD_mouse;
+    Point		SD_lastMouse;
+    word		SD_mouseFlags;
+    Point		SD_deltas;
+    WWFixed		SD_distance;
+    Rectangle		SD_boundingBox;
+    ScratchDataFlags	SD_flags;
+    CoeffStruct		SD_coeffs;
+    DistCoeffStruct	SD_distCoeffs;
+    DistCoeffStruct	SD_derivDistCoeffs;
+    word		SD_anchor;
+    word		SD_pointNum;
+    dword		SD_paramCX;	/* SplineOperateParam: a GState or block on Port32 */
+    dword		SD_paramDX;
+    word		SD_subdivideParam;
+    BezierPoints	SD_bezierPoints;
+    byte		SD_gstringBuffer[SPLINE_GSTRING_BUFFER_SIZE];
+    GStateHandle	SD_oldGState;
+    word		SD_firstPoint;
+    word		SD_lastPoint;
+    Point		SD_lastDrawPoint;
+} ScratchData;
+
+/***********************************************************************
+ *		Notification blocks, transfer format
+ ***********************************************************************/
+
+typedef ByteFlags SplineCombineFlags;
+#define SCF_MULTIPLE_POINTS	0x02
+#define SCF_FOUND		0x01
+
+typedef struct {
+    SplineCombineFlags	SNBH_flags;
+} SplineNotifyBlockHeader;
+
+typedef struct {
+    SplineNotifyBlockHeader	MNB_header;
+    MarkerShape			MNB_markerShape;
+} MarkerNotificationBlock;
+
+typedef struct {
+    SplineNotifyBlockHeader	SPNB_header;
+    SplineMode			SPNB_mode;
+    ActionType			SPNB_actionType;
+    SmoothType			SPNB_smoothness;
+    word			SPNB_numSelected;
+    byte			SPNB_numControls;
+} SplinePointNotificationBlock;
+
+typedef struct {
+    SplineState		SOCNB_state;
+    SplineState		SOCNB_stateDiffs;
+} SplineOpenCloseNotificationBlock;
+
+/* the header of the transfer format's VM block (offsets in the block) */
+typedef struct SPLINE_PACKED {
+    word	SVMCH_header;		/* VMChainLink */
+    word	SVMCH_protocol;
+    word	SVMCH_spline;
+    word	SVMCH_points;
+    word	SVMCH_lineAttr;
+    word	SVMCH_areaAttr;
+    word	SVMCH_endOfData;
+} SplineVMChainHeader;
+#define SPLINE_VM_CHAIN_PROTOCOL 1
+
+/***********************************************************************
+ *		The context (es:bp, ds)
+ ***********************************************************************/
+
+typedef struct {
+    optr	SC_obj;		/* the spline object */
+    MemHandle	SC_block;	/* its points block, locked (ds) */
+} SplineCtx;
+
+#define SplineInstOf(o)	((VisSplineInstance *) ObjDerefVis(o))
+#define SplineInst(sc)	SplineInstOf((sc)->SC_obj)
+
+/* *ds:si: the points array */
+#define SplinePoints(sc) \
+    ConstructOptr((sc)->SC_block, SplineInst(sc)->VSI_points)
+/* a chunk of the points block */
+#define SplineChunk(sc, ch)	ConstructOptr((sc)->SC_block, (ch))
+
+static inline ScratchData *SplineScratch(SplineCtx *sc)
+{
+    return LMemDeref(SplineChunk(sc, SplineInst(sc)->VSI_scratch));
+}
+
+static inline word SplineNumPoints(SplineCtx *sc)
+{
+    return ChunkArrayGetCount(SplinePoints(sc));
+}
+
+static inline SplinePointStruct *SplinePointPtr(SplineCtx *sc, word n)
+{
+    word size;
+
+    return ChunkArrayElementToPtr(SplinePoints(sc), n, &size);
+}
+
+/* GetMode, SetMode, GetActionType, SetActionType */
+static inline SplineMode SplineGetMode(SplineCtx *sc)
+{
+    return (SplineMode) (SplineInst(sc)->VSI_state & SS_MODE);
+}
+
+static inline void SplineSetMode(SplineCtx *sc, SplineMode m)
+{
+    VisSplineInstance *p = SplineInst(sc);
+
+    p->VSI_state = (SplineState) ((p->VSI_state & ~SS_MODE) | m);
+}
+
+static inline ActionType SplineGetActionType(SplineCtx *sc)
+{
+    return (ActionType) (SplineInst(sc)->VSI_editState & SES_ACTION);
+}
+
+static inline void SplineSetActionType(SplineCtx *sc, ActionType a)
+{
+    VisSplineInstance *p = SplineInst(sc);
+
+    p->VSI_editState = (SplineEditState) ((p->VSI_editState & ~SES_ACTION)
+					  | a);
+}
+
+/* WBFixed helpers (splineMacros.def) */
+/* rndwbf: exactly .5 rounds up only for a non-negative integer part */
+static inline sword SWBFRound(const SWBFixed *f)
+{
+    return (sword) (f->WBF_int + (f->WBF_frac > 0x80 ||
+				  (f->WBF_frac == 0x80 && f->WBF_int >= 0)));
+}
+
+static inline void SWBFSetInt(SWBFixed *f, sword v)
+{
+    f->WBF_int = v;
+    f->WBF_frac = 0;
+}
+
+/* a WBFixed as a WWFixedAsDWord (the frac in the high byte of the
+ * fraction) and back, rounded as rndwwbf (exactly .5 of the dropped
+ * byte rounds up only for a non-negative value) */
+static inline WWFixedAsDWord SWBFToWWF(const SWBFixed *f)
+{
+    return ((dword) (word) f->WBF_int << 16) | ((word) f->WBF_frac << 8);
+}
+
+static inline void SWBFFromWWF(SWBFixed *f, WWFixedAsDWord v)
+{
+    byte lo = (byte) v;
+
+    if (lo > 0x80 || (lo == 0x80 && (sdword) v >= 0))
+	v += 0x100;
+    f->WBF_int = (sword) (v >> 16);
+    f->WBF_frac = (byte) (v >> 8);
+}
+
+/***********************************************************************
+ *		Routines every file uses (splineUtils.goc,
+ *		splineScratch.goc)
+ ***********************************************************************/
+
+/* SplineMethodCommon: the object and its points block marked dirty, the
+ * block locked, the scratch chunk made; ReadOnly marks nothing */
+void SplineMethodCommon(optr oself, SplineCtx *sc);
+void SplineMethodCommonReadOnly(optr oself, SplineCtx *sc);
+/* SplineEndmCommon: the scratch chunk released, the block unlocked */
+void SplineEndmCommon(SplineCtx *sc);
+
+/* the Strings resource (splineVariables.def, in splineManager.goc) */
+@ifndef SPLINE_MANAGER
+@extern chunk lineAttrStr;
+@extern chunk areaAttrStr;
+@extern chunk moveStr;
+@extern chunk insertStr;
+@extern chunk deleteStr;
+@extern chunk openStr;
+@extern chunk closeStr;
+@extern chunk addStr;
+@extern chunk curvyStr;
+@extern chunk straightStr;
+@endif
+
+@include "splineProto.goh"

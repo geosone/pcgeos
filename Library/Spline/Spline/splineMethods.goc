@@ -1,0 +1,384 @@
+/*
+ * splineMethods.goc -- after splineMethods.asm: the general VisSpline
+ * methods: draw, initialize (the points block, the arrays and the
+ * attribute chunks), smoothness, transform, curve lengths, subdivide,
+ * copy, the selection rectangle, unselect, free, handle size, geometry
+ * valid.
+ */
+@include "splineInt.goh"
+
+@extern method VisSplineClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    @call oself::MSG_SPLINE_DRAW_BASE_OBJECT(gstate);
+    @call oself::MSG_SPLINE_DRAW_EVERYTHING_ELSE(gstate);
+}
+
+/*
+ * MSG_SPLINE_SET_SMOOTHNESS: of the selected anchors.  The info flags
+ * operation clears APIF_SMOOTHNESS, then sets the SmoothType (offset
+ * 0 in the record).
+ */
+@extern method VisSplineClass, MSG_SPLINE_SET_SMOOTHNESS
+{
+    SplineCtx sc;
+
+    SplineMethodCommon(oself, &sc);
+    SplineOperateOnSelectedPoints(&sc, SOT_MODIFY_INFO_FLAGS, 0,
+				  SWPF_ANCHOR_POINT,
+				  ((word) smoothType << 8) | APIF_SMOOTHNESS,
+				  0);
+    SplineUpdateUI(&sc, SGNF_SMOOTHNESS);
+    SplineEndmCommon(&sc);
+}
+
+/*
+ * SplineInitializePoints: no anchor selected, no handles drawn, no temp
+ * bits.  The asm set the flags in its ch (left over, the points array
+ * just made empty anyway); nothing is set here.
+ */
+static void SplineInitializePoints(optr oself)
+{
+    SplineCtx sc;
+
+    SplineMethodCommon(oself, &sc);
+    SplineOperateOnAllPoints(&sc, SOT_MODIFY_INFO_FLAGS, 0,
+			     SWPF_ANCHOR_POINT,
+			     APIF_SELECTED | APIF_HOLLOW_HANDLE |
+			     APIF_IM_CURVE | PIF_FILLED_HANDLE | PIF_TEMP,
+			     0);
+    SplineOperateOnAllPoints(&sc, SOT_MODIFY_INFO_FLAGS, 0,
+			     SWPF_NEXT_CONTROL | SWPF_PREV_CONTROL,
+			     PIF_FILLED_HANDLE | CPIF_CONTROL_LINE | PIF_TEMP,
+			     0);
+    SplineEndmCommon(&sc);
+}
+
+/*
+ * MSG_SPLINE_INITIALIZE (not MSG_META_INITIALIZE).  The asm's call
+ * without parameters (dx = 0) made {0, SIF_INTERNAL}: C senders pass
+ * that.  SIP_lmemBlock 0: the spline makes its own points block (an
+ * object block attached to the spline's VM file) and frees it with
+ * itself; else it uses that (locked) block for its chunks.
+ */
+@extern method VisSplineClass, MSG_SPLINE_INITIALIZE
+{
+    VMFileHandle file;
+    MemHandle block = params.SIP_lmemBlock;
+    VMBlockHandle vmb;
+    ChunkHandle ch;
+
+    ObjMarkDirty(oself);
+    file = SplineGetVMFile(OptrToHandle(oself));
+    if (params.SIP_flags & SIF_RESET_LINKAGES)
+	pself->VI_link.LP_next = NullOptr;
+    if (!block) {
+	pself->VSI_state |= SS_CREATED_BLOCK;
+	block = UserAllocObjBlock(0);
+	ObjLockObjBlock(block);
+	vmb = VMAttach(file, 0, block);
+	VMPreserveBlocksHandle(file, vmb);
+    } else {
+	ObjLockObjBlock(block);
+    }
+    pself = SplineInstOf(oself);
+    pself->VSI_lmemBlock = block;
+    if (params.SIP_flags & SIF_MANAGE_ATTRIBUTES) {
+	pself->VSI_state |= SS_HAS_ATTR_CHUNKS;
+	ch = LMemAlloc(block, SPLINE_LINE_ATTR_SIZE);
+	pself = SplineInstOf(oself);
+	pself->VSI_lineAttr = ch;
+	ch = LMemAlloc(block, sizeof(AreaAttr));
+	pself = SplineInstOf(oself);
+	pself->VSI_areaAttr = ch;
+    }
+    ch = ChunkArrayCreate(block, sizeof(SelectedListEntry), 0, 0);
+    pself = SplineInstOf(oself);
+    pself->VSI_selectedPoints = ch;
+    ch = ChunkArrayCreate(block, sizeof(SplinePointStruct), 0, 0);
+    pself = SplineInstOf(oself);
+    pself->VSI_points = ch;
+    VMDirty(block);
+    MemUnlock(block);
+
+    pself->VSI_undoPoints = 0;
+    pself->VSI_newPoints = 0;
+    pself->VSI_scratch = 0;
+    pself->VSI_gstate = NullHandle;
+    pself->VSI_gstateRefCount = 0;
+    pself->VSI_editState = 0;
+    pself->VSI_actionPoint = 0;
+    pself->VSI_handleSize.BBF_frac = (byte) INIT_HANDLE_SIZE;
+    pself->VSI_handleSize.BBF_int = (sbyte) (INIT_HANDLE_SIZE >> 8);
+    pself->VSI_state = (SplineState) ((pself->VSI_state & ~SS_MODE) |
+				      SM_INACTIVE);
+
+    /* not drawable */
+    @call oself::MSG_VIS_SET_ATTRS(0, VA_DRAWABLE, VUM_MANUAL);
+    @call oself::MSG_SPLINE_SET_DEFAULT_LINE_ATTRS();
+    @call oself::MSG_SPLINE_SET_DEFAULT_AREA_ATTRS();
+    SplineInitializePoints(oself);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_ABORT_CURRENT_OPERATION
+{
+    VisReleaseMouse(oself);
+}
+
+/*
+ * MSG_SPLINE_TRANSFORM_POINTS: the points (anchors and controls)
+ * through the gstate translated by the vis bounds, then back to spline
+ * coordinates.  The undo points get SD_deltas (not the vis bounds: the
+ * asm's SOUT_ADD_DELTAS reads the scratch chunk), as in the asm.
+ */
+@extern method VisSplineClass, MSG_SPLINE_TRANSFORM_POINTS
+{
+    SplineCtx sc;
+    VisSplineInstance *p;
+    sword left, top;
+
+    GrSaveState(gstate);
+    SplineTranslateGStateByVisBounds(oself, gstate);
+    @call oself::MSG_VIS_INVALIDATE();
+
+    SplineMethodCommon(oself, &sc);
+    SplineOperateOnAllPoints(&sc, SOT_TRANSFORM_POINT, 0,
+			     SWP_ANCHOR_AND_CONTROLS,
+			     (SplineOperateParam) gstate, 0);
+    p = SplineInst(&sc);
+    left = (sword) -p->VI_bounds.R_left;
+    top = (sword) -p->VI_bounds.R_top;
+    SplineOperateOnAllPoints(&sc, SOT_ADD_DELTAS, 0, SWP_ANCHOR_AND_CONTROLS,
+			     (word) left, (word) top);
+    SplineOperateOnUndoPoints(&sc, SOUT_ADD_DELTAS);
+    GrRestoreState(gstate);
+
+    @call SplineSelf(&sc)::MSG_SPLINE_SET_MINIMAL_VIS_BOUNDS();
+    SplineInvalidate(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/* the sum of the lengths (a word, wrapping) */
+static Boolean SplineSumLengthCB(void *element, void *enumData)
+{
+    *(word *) enumData += ((LengthStruct *) element)->LS_length;
+    return FALSE;
+}
+
+typedef struct {
+    word	total;		/* cx */
+    word	rest;		/* dx: the length up to the next curve */
+} SplineLengthEnumData;
+
+/* LS_percent: the length before this curve / the total length, the
+ * fraction of the asm's Divide (16-bit div) */
+static Boolean SplineConvertToPercentCB(void *element, void *enumData)
+{
+    LengthStruct *ls = element;
+    SplineLengthEnumData *d = enumData;
+
+    d->rest = (word) (d->rest - ls->LS_length);
+    ls->LS_percent = (word) ((((dword) (word) (d->rest % d->total)) << 16)
+			     / d->total);
+    return FALSE;
+}
+
+/*
+ * MSG_SPLINE_GET_ALL_LENGTHS: a LengthStruct (anchor, length) per
+ * curve, inserted at the front (high anchors first) of the chunk array
+ * (locked, not in the object block), then the percentages.
+ */
+@extern method VisSplineClass, MSG_SPLINE_GET_ALL_LENGTHS
+{
+    SplineCtx sc;
+    SplineLengthEnumData d;
+
+    EC_ERROR_IF(OptrToHandle(chunkArray) == OptrToHandle(oself),
+		OBJECT_BLOCK_AND_LENGTH_BLOCK_IDENTICAL);
+    SplineMethodCommon(oself, &sc);
+    SplineOperateOnAllPoints(&sc, SOT_STORE_LENGTH_IN_ARRAY, 0,
+			     SWPF_ANCHOR_POINT,
+			     (SplineOperateParam) OptrToHandle(chunkArray),
+			     OptrToChunk(chunkArray));
+    d.total = 0;
+    ChunkArrayEnum(chunkArray, &d.total, SplineSumLengthCB);
+    d.rest = d.total;
+    ChunkArrayEnum(chunkArray, &d, SplineConvertToPercentCB);
+    SplineEndmCommon(&sc);
+}
+
+/* MSG_SPLINE_SUBDIVIDE_CURVE (the asm returned the new anchor in ax;
+ * the message returns nothing) */
+@extern method VisSplineClass, MSG_SPLINE_SUBDIVIDE_CURVE
+{
+    SplineCtx sc;
+
+    SplineMethodCommon(oself, &sc);
+    (void) SplineSubdivideOnParam(&sc, anchorPoint, subdivision);
+    SplineEndmCommon(&sc);
+}
+
+/*
+ * SplineCopyChunkIn: the object chunk copied into a new chunk of
+ * objBlock as MSG_PROCESS_COPY_CHUNK_IN (CCM_OPTR, not CCF_DIRTY) did:
+ * the object flag kept, not dirty but OCF_IGNORE_DIRTY.  Port32: copied
+ * directly (Port32 has no handler of the copy-chunk messages yet; the
+ * blocks are all in one address space).
+ */
+static ChunkHandle
+SplineCopyChunkIn(MemHandle objBlock, optr source)
+{
+    ChunkHandle ch;
+    word size;
+    ObjChunkFlags flags;
+
+    flags = (ObjChunkFlags) ((ObjGetFlags(source) & OCF_IS_OBJECT) |
+			     OCF_IGNORE_DIRTY);
+    ObjLockObjBlock(objBlock);
+    size = LMemGetChunkSize(source);
+    ch = LMemAlloc(objBlock, size);
+    /* the source only now: the alloc may have moved it */
+    memcpy(LMemDeref(ConstructOptr(objBlock, ch)), LMemDeref(source),
+	   size);
+    ObjSetFlags(ConstructOptr(objBlock, ch), flags, 0);
+    MemUnlock(objBlock);
+    return ch;
+}
+
+/*
+ * MSG_SPLINE_COPY: the object copied into objBlock (by its process in
+ * the asm), initialized with the points block lmemBlock (0: its own)
+ * and attribute chunks if this one has them, then this one's points and
+ * attributes.  The asm sent the messages to the copy (handled at once:
+ * the same thread; it passed pointers to its stack); they are calls
+ * here.
+ */
+@extern method VisSplineClass, MSG_SPLINE_COPY
+{
+    optr dest;
+    ChunkHandle ch;
+    SplineInitParams sip;
+    LineAttr lineAttrs;
+    AreaAttr areaAttrs;
+    optr points;
+
+    ch = SplineCopyChunkIn(objBlock, oself);
+    dest = ConstructOptr(objBlock, ch);
+
+    pself = SplineInstOf(oself);
+    sip.SIP_lmemBlock = lmemBlock;
+    /* SS_HAS_ATTR_CHUNKS is where SIF_MANAGE_ATTRIBUTES is */
+    sip.SIP_flags = (SplineInitFlags) ((pself->VSI_state &
+					SS_HAS_ATTR_CHUNKS) |
+				       SPLINE_COPY_FLAGS);
+    @call dest::MSG_SPLINE_INITIALIZE(sip);
+
+    pself = SplineInstOf(oself);
+    points = ConstructOptr(pself->VSI_lmemBlock, pself->VSI_points);
+    @call dest::MSG_SPLINE_REPLACE_POINTS(points);
+
+    memset(&lineAttrs, 0, sizeof(lineAttrs));
+    @call oself::MSG_SPLINE_GET_LINE_ATTRS(&lineAttrs);
+    @call dest::MSG_SPLINE_SET_LINE_ATTRS(&lineAttrs);
+
+    memset(&areaAttrs, 0, sizeof(areaAttrs));
+    @call oself::MSG_SPLINE_GET_AREA_ATTRS(&areaAttrs);
+    @call dest::MSG_SPLINE_SET_AREA_ATTRS(&areaAttrs);
+
+    return ch;
+}
+
+/*
+ * MSG_SPLINE_SELECT_RECTANGLE: the rectangle into SD_startRect and
+ * SD_mouse, the anchors drawn filled or hollow by it (invert mode).
+ * The operation gets the UIFunctionsActive in both bytes (asm: ch = cl).
+ */
+@extern method VisSplineClass, MSG_SPLINE_SELECT_RECTANGLE
+{
+    SplineCtx sc;
+    ScratchData *sd;
+    word f = params.SSRP_flags;
+
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+    sd = SplineScratch(&sc);
+    sd->SD_startRect.P_x = params.SSRP_rect.R_left;
+    sd->SD_startRect.P_y = params.SSRP_rect.R_top;
+    sd->SD_mouse.P_x = params.SSRP_rect.R_right;
+    sd->SD_mouse.P_y = params.SSRP_rect.R_bottom;
+    SplineSetInvertMode(&sc);
+    SplineOperateOnAllPoints(&sc, SOT_DRAW_FOR_SELECTION_RECTANGLE, 0,
+			     SWPF_ANCHOR_POINT, (word) ((f << 8) | f), 0);
+    SplineEndmCommon(&sc);
+    SplineDestroyGState(&sc);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_END_SELECT_RECTANGLE
+{
+    SplineCtx sc;
+
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+    SplineEndDragRectCommon(&sc);
+    SplineEndmCommon(&sc);
+    SplineDestroyGState(&sc);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_UNSELECT_ALL_POINTS
+{
+    SplineCtx sc;
+
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+    SplineUnselectAll(&sc);
+    SplineEndmCommon(&sc);
+    SplineDestroyGState(&sc);
+}
+
+/* MSG_META_FINAL_OBJ_FREE: a points block of its own freed by the
+ * process (MSG_PROCESS_FINAL_BLOCK_FREE), then the superclass */
+@extern method VisSplineClass, MSG_META_FINAL_OBJ_FREE
+{
+    MemHandle block;
+
+    if (pself->VSI_state & SS_CREATED_BLOCK) {
+	block = pself->VSI_lmemBlock;
+	pself->VSI_lmemBlock = NullHandle;
+	@send ConstructOptr(GeodeGetProcessHandle(), 0)::
+		MSG_PROCESS_FINAL_BLOCK_FREE(block);
+    }
+    @callsuper();
+}
+
+/* MSG_SPLINE_SET_HANDLE_SIZE: half of it kept (a word shifted) */
+@extern method VisSplineClass, MSG_SPLINE_SET_HANDLE_SIZE
+{
+    SplineCtx sc;
+    word w = (word) (((word) (byte) handleSize.BBF_int << 8) |
+		     handleSize.BBF_frac) >> 1;
+
+    pself->VSI_handleSize.BBF_frac = (byte) w;
+    pself->VSI_handleSize.BBF_int = (sbyte) (w >> 8);
+    SplineCreateGState(oself);
+    SplineMethodCommon(oself, &sc);
+    SplineDrawEverythingProtectHandles(&sc);
+    SplineEndmCommon(&sc);
+    SplineDestroyGState(&sc);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_HANDLE_SIZE
+{
+    BBFixed r;
+    word w = (word) (((word) (byte) pself->VSI_handleSize.BBF_int << 8) |
+		     pself->VSI_handleSize.BBF_frac) << 1;
+
+    r.BBF_frac = (byte) w;
+    r.BBF_int = (sbyte) (w >> 8);
+    return r;
+}
+
+/* MSG_VIS_NOTIFY_GEOMETRY_VALID: only the flag cleared (no superclass) */
+@extern method VisSplineClass, MSG_VIS_NOTIFY_GEOMETRY_VALID
+{
+    pself->VI_optFlags &= ~VOF_GEOMETRY_INVALID;
+}

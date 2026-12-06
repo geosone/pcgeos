@@ -36,6 +36,11 @@ geos_test_program(test_ruler EMBED ui ruler styles color text rulerobj berkeley
                   vidmem)
 geos_add_test(library.ruler test_ruler)
 
+# the spline library (Library/Spline): splines in a VM file, their points,
+# bounds and attributes, drawn into bitmaps, the mouse, Blend, saved
+geos_test_program(test_spline EMBED ui spline splineobj berkeley vidmem)
+geos_add_test(library.spline test_spline)
+
 # the ink database of the pen library (Library/Pen/File): folders, notes,
 # titles, keywords, pages of ink and text, searches, monikers, deletes
 geos_test_program(test_inkdb EMBED ui ruler styles color text pen inkdbobj

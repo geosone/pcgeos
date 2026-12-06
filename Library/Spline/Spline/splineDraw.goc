@@ -1,0 +1,991 @@
+/*
+ * splineDraw.goc -- after splineDraw.asm: drawing the spline: the
+ * drawing messages (with passed gstates), the path, the curves, and
+ * the invert-mode stuff (handles, control lines, the curves drawn
+ * while moving, markers) that the points' info bits keep track of.
+ */
+@include "splineInt.goh"
+@include "splineObjs.goh"
+
+static void SplineDrawLineCommon(SplineCtx *sc);
+static void SplineDrawCurve(SplineCtx *sc, word anchorNum,
+			    SplineDrawFlags drawFlags);
+static void SplineDrawControlLineLow(SplineCtx *sc, word controlNum,
+				     SplinePointStruct *point);
+static void SplineEraseFilledHandle(SplineCtx *sc,
+				    SplinePointStruct *point);
+static void SplineEraseHollowHandle(SplineCtx *sc,
+				    SplinePointStruct *point);
+static void SplineDrawFilledHandleLow(SplineCtx *sc,
+				      const SplinePointStruct *point);
+static void SplineDrawHollowHandleLow(SplineCtx *sc,
+				      const SplinePointStruct *point);
+static void SplineInvalBeforeFirstAnchor(SplineCtx *sc, word anchorNum);
+
+/***********************************************************************
+ *		MSG_SPLINE_DRAW_LINE_ONLY
+ ***********************************************************************
+ * Draw the line part (and the markers) with the passed gstate's
+ * attributes.
+ */
+@extern method VisSplineClass, MSG_SPLINE_DRAW_LINE_ONLY
+{
+    SplineCtx sc;
+    VisInstance *v;
+    VisAttrs attrs;
+    VisOptFlags optFlags;
+
+    SplineSetupPassedGState(oself, &sc, gstate);
+
+    /*
+     * HACK!  Make sure VA_DRAWABLE is set, so that the low-level
+     * routine doesn't abort: the grobj gets confused otherwise when
+     * ungrouping groups containing splines.  (The asm saved and
+     * restored the word VI_attrs, VI_optFlags.)
+     */
+    v = ObjDerefVis(oself);
+    attrs = v->VI_attrs;
+    optFlags = v->VI_optFlags;
+    v->VI_attrs |= VA_DRAWABLE;
+    SplineDrawLineCommon(&sc);
+    v = ObjDerefVis(oself);
+    v->VI_attrs = attrs;
+    v->VI_optFlags = optFlags;
+
+    SplineDrawMarkers(&sc);
+    SplineRestorePassedGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineDrawLineCommon
+ ***********************************************************************
+ * Draw all (undo) curves continuously.  In SM_BEGINNER_SPLINE_CREATE
+ * the last curve is left out.
+ */
+static void
+SplineDrawLineCommon(SplineCtx *sc)
+{
+    ScratchData *sd;
+    word anchorNum;
+
+    sd = SplineScratch(sc);
+    sd->SD_flags |= SDF_DRAW_CONTINUOUS;
+    sd->SD_lastDrawPoint.P_x = MAX_COORD;
+    sd->SD_lastDrawPoint.P_y = MAX_COORD;
+
+    if (SplineGetMode(sc) == SM_BEGINNER_SPLINE_CREATE) {
+	/* If the last anchor has no prev anchor, then done */
+	if (!SplineGotoLastAnchor(sc, &anchorNum) &&
+	    !SplineGotoPrevAnchorFar(sc, &anchorNum)) {
+	    sd = SplineScratch(sc);
+	    sd->SD_firstPoint = 0;
+	    sd->SD_lastPoint = anchorNum;
+	    SplineOperateOnRange(sc, SOT_DRAW,
+				 SDF_CURVE | SDF_USE_UNDO_INSTEAD_OF_TEMP,
+				 SWPF_ANCHOR_POINT, 0, 0);
+	}
+    } else {
+	SplineOperateOnAllPoints(sc, SOT_DRAW,
+				 SDF_CURVE | SDF_USE_UNDO_INSTEAD_OF_TEMP,
+				 SWPF_ANCHOR_POINT, 0, 0);
+    }
+
+    sd = SplineScratch(sc);
+    sd->SD_flags &= ~SDF_DRAW_CONTINUOUS;
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_DRAW_AREA_ONLY
+ ***********************************************************************
+ * Draw the area part with the passed gstate's attributes.
+ */
+static void SplineDrawAreaCommon(SplineCtx *sc);
+
+@extern method VisSplineClass, MSG_SPLINE_DRAW_AREA_ONLY
+{
+    SplineCtx sc;
+
+    SplineSetupPassedGState(oself, &sc, gstate);
+    SplineDrawAreaCommon(&sc);
+    SplineRestorePassedGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineDrawAreaCommon
+ ***********************************************************************
+ * Draw the spline to the path, and fill it if SS_FILLED.
+ */
+static void
+SplineDrawAreaCommon(SplineCtx *sc)
+{
+    GStateHandle gstate = SplineDrawToPath(sc);
+
+    if (SplineInst(sc)->VSI_state & SS_FILLED)
+	GrFillPath(gstate, ODD_EVEN);
+}
+
+/***********************************************************************
+ *		SplineDrawBaseObjectLow
+ ***********************************************************************
+ * Draw the area (if filled) and the line, if there are any points.
+ */
+static void
+SplineDrawBaseObjectLow(SplineCtx *sc)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    if (SplineNumPoints(sc) == 0)
+	return;
+    SplineDrawAreaCommon(sc);
+    GrDrawPath(SplineInst(sc)->VSI_gstate);
+}
+
+/***********************************************************************
+ *		SplineDrawToPath
+ ***********************************************************************
+ * Draw the whole spline into the path of VSI_gstate; returns it.
+ */
+GStateHandle
+SplineDrawToPath(SplineCtx *sc)
+{
+    GStateHandle gstate;
+
+    ECSplineInstanceAndPoints(sc);
+
+    gstate = SplineInst(sc)->VSI_gstate;
+    GrBeginPath(gstate, PCT_REPLACE);
+    SplineDrawLineCommon(sc);
+    GrEndPath(gstate);
+    return gstate;
+}
+
+/***********************************************************************
+ *		SplineDrawInvertModeStuffAsDrawn
+ ***********************************************************************
+ * Draw the invert-mode stuff as the points' bits say it is drawn: the
+ * vis boundary, the handles, control lines and curves, the sprite
+ * following the mouse and the drag rectangle.  Drawing twice erases.
+ */
+static void
+SplineDrawInvertModeStuffAsDrawn(SplineCtx *sc)
+{
+    ScratchData *sd;
+
+    ECSplineInstanceAndPoints(sc);
+
+    SplineDrawVisBoundaryLow(sc);
+
+    SplineSetInvertModeFar(sc);
+    SplineOperateOnAllPoints(sc, SOT_DRAW_AS_DRAWN, 0,
+			     SWP_ANCHOR_AND_CONTROLS, 0, 0);
+
+    SplineDrawFromLastAnchorToMouse(sc);
+
+    if (SplineGetActionType(sc) == AT_MOVE_RECTANGLE) {
+	sd = SplineScratch(sc);
+	SplineDrawDragRect(sc, sd->SD_mouse.P_x, sd->SD_mouse.P_y);
+    }
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_DRAW_BASE_OBJECT
+ ***********************************************************************
+ * Draw the spline with its own attributes to the passed gstate.
+ */
+@extern method VisSplineClass, MSG_SPLINE_DRAW_BASE_OBJECT
+{
+    SplineCtx sc;
+
+    SplineSetupPassedGState(oself, &sc, gstate);
+    SplineSetNormalAttributes(&sc);
+    SplineDrawBaseObjectLow(&sc);
+    SplineRestorePassedGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_DRAW_USING_PASSED_GSTATE_ATTRIBUTES
+ ***********************************************************************
+ * Draw the spline with the passed gstate's attributes.
+ */
+@extern method VisSplineClass, MSG_SPLINE_DRAW_USING_PASSED_GSTATE_ATTRIBUTES
+{
+    SplineCtx sc;
+
+    SplineSetupPassedGState(oself, &sc, gstate);
+    SplineDrawBaseObjectLow(&sc);
+    SplineRestorePassedGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		MSG_SPLINE_DRAW_EVERYTHING_ELSE
+ ***********************************************************************
+ * Draw the invert-mode stuff to the passed gstate.
+ */
+@extern method VisSplineClass, MSG_SPLINE_DRAW_EVERYTHING_ELSE
+{
+    SplineCtx sc;
+
+    SplineSetupPassedGState(oself, &sc, gstate);
+    SplineDrawInvertModeStuffAsDrawn(&sc);
+    SplineRestorePassedGState(&sc);
+    SplineEndmCommon(&sc);
+}
+
+/***********************************************************************
+ *		SplineInvalidate
+ ***********************************************************************
+ * Invalidate the vis bounds, if the spline can be drawn.
+ */
+void
+SplineInvalidate(SplineCtx *sc)
+{
+    if (SplineCheckCanDraw(sc, 0, 0))
+	return;
+    @call SplineSelf(sc)::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		SplineDrawEverythingProtectHandles
+ ***********************************************************************
+ * Draw the whole spline, erasing the invert-mode stuff first and
+ * drawing it again afterwards.
+ */
+void
+SplineDrawEverythingProtectHandles(SplineCtx *sc)
+{
+    if (SplineCheckCanDraw(sc, 0, 0))
+	return;
+    SplineDrawInvertModeStuffAsDrawn(sc);	/* erases */
+    @call SplineSelf(sc)::MSG_SPLINE_DRAW_BASE_OBJECT(
+					SplineInst(sc)->VSI_gstate);
+    SplineDrawInvertModeStuffAsDrawn(sc);
+}
+
+/***********************************************************************
+ *		SplineDrawFromLastAnchor
+ ***********************************************************************
+ * Draw a curve (if the last anchor has a next control) or a line from
+ * the last anchor to (x, y) in the gstate's current mode.
+ */
+void
+SplineDrawFromLastAnchor(SplineCtx *sc, sword x, sword y)
+{
+    word anchorNum, controlNum;
+    GStateHandle gstate;
+
+    ECSplineInstanceAndPoints(sc);
+
+    if (SplineGotoLastAnchor(sc, &anchorNum))
+	return;				/* anything's possible */
+
+    controlNum = anchorNum;
+    if (!SplineGotoNextControl(sc, &controlNum)) {
+	/* a full curve, (x, y) as its last two points */
+	CurveStruct *cs;
+	Point pts[4];
+
+	(void) SplineGetBezierPoints(sc, anchorNum, 0, NULL);
+	cs = &SplineScratch(sc)->SD_bezierPoints.BP_curveStruct;
+	cs->CS_P3.P_x = x;
+	cs->CS_P3.P_y = y;
+	cs->CS_P2.P_x = x;
+	cs->CS_P2.P_y = y;
+	pts[0] = cs->CS_P0;
+	pts[1] = cs->CS_P1;
+	pts[2] = cs->CS_P2;
+	pts[3] = cs->CS_P3;
+	gstate = SplineInst(sc)->VSI_gstate;
+	GrDrawSpline(gstate, pts, 4);
+    } else {
+	/* a line segment from the anchor */
+	SplinePointStruct *p = SplinePointPtr(sc, anchorNum);
+	sword ax = SWBFRound(&p->SPS_point.PWBF_x);
+	sword bx = SWBFRound(&p->SPS_point.PWBF_y);
+
+	gstate = SplineInst(sc)->VSI_gstate;
+	GrDrawLine(gstate, ax, bx, x, y);
+    }
+}
+
+/***********************************************************************
+ *		SplineDrawFromLastAnchorToMouse
+ ***********************************************************************
+ * In AT_CREATE_MODE_MOUSE_UP, draw (invert) the curve from the last
+ * anchor to the mouse.
+ */
+void
+SplineDrawFromLastAnchorToMouse(SplineCtx *sc)
+{
+    ScratchData *sd;
+
+    if (SplineCheckCanDraw(sc, 0, 0))
+	return;
+    if (SplineGetActionType(sc) != AT_CREATE_MODE_MOUSE_UP)
+	return;
+    SplineSetInvertMode(sc);
+    sd = SplineScratch(sc);
+    SplineDrawFromLastAnchor(sc, sd->SD_mouse.P_x, sd->SD_mouse.P_y);
+}
+
+/***********************************************************************
+ *		SplineCheckCanDraw
+ ***********************************************************************
+ * TRUE (cannot draw) if the spline is neither drawable nor realized.
+ */
+Boolean
+SplineCheckCanDraw(SplineCtx *sc, SplineOperateParam paramCX,
+		   SplineOperateParam paramDX)
+{
+    VisInstance *v = ObjDerefVis(SplineSelf(sc));
+
+    (void) paramCX;
+    (void) paramDX;
+    return (v->VI_attrs & (VA_DRAWABLE | VA_REALIZED)) == 0;
+}
+
+/***********************************************************************
+ *		SplineEraseSelectedPoints
+ ***********************************************************************
+ * Erase the handles and control lines of the selected points.
+ */
+void
+SplineEraseSelectedPoints(SplineCtx *sc)
+{
+    if (SplineCheckCanDraw(sc, 0, 0))
+	return;
+    SplineSetInvertModeFar(sc);
+    SplineOperateOnSelectedPointsFar(sc, SOT_ERASE,
+				     SDT_NORMAL_SELECTED_STUFF, SWP_ALL,
+				     0, 0);
+}
+
+/***********************************************************************
+ *		SplineDrawSelectedPoints
+ ***********************************************************************
+ * Draw the selected points (not in SM_INACTIVE, only with the target):
+ * the next controls of a selected segment; hollow anchor handles in
+ * the create modes; everything in advanced edit; the anchor handles in
+ * beginner edit.
+ */
+void
+SplineDrawSelectedPoints(SplineCtx *sc)
+{
+    SplineMode mode;
+    SplineWhichPointFlags which;
+    SplineDrawFlags flags;
+
+    ECSplineInstanceAndLMemBlock(sc);
+
+    if (SplineCheckCanDraw(sc, 0, 0))
+	return;
+    mode = SplineGetMode(sc);
+    if (mode == SM_INACTIVE)
+	return;
+    if (!(SplineInst(sc)->VSI_editState & SES_TARGET))
+	return;
+
+    SplineSetInvertModeFar(sc);
+
+    flags = SDT_NORMAL_SELECTED_STUFF;
+    if (SplineGetActionType(sc) == AT_SELECT_SEGMENT) {
+	which = SWPF_NEXT_CONTROL | SWPF_NEXT_FAR_CONTROL;
+    } else if (mode <= SM_ADVANCED_CREATE) {
+	which = SWPF_ANCHOR_POINT;
+	flags = SDF_HOLLOW_HANDLES;
+    } else if (mode == SM_ADVANCED_EDIT || mode == SM_ADVANCED_CREATE) {
+	which = SWP_ALL;
+    } else {
+	which = SWPF_ANCHOR_POINT;
+    }
+    SplineOperateOnSelectedPointsFar(sc, SOT_DRAW, flags, which, 0, 0);
+}
+
+/***********************************************************************
+ *		SplineDrawInvertModeStuff
+ ***********************************************************************
+ * Draw the hollow handles of all anchors and the selected points
+ * (nothing in SM_INACTIVE).
+ */
+void
+SplineDrawInvertModeStuff(SplineCtx *sc)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    if (SplineGetMode(sc) == SM_INACTIVE)
+	return;
+    SplineSetInvertModeFar(sc);
+    SplineOperateOnAllPoints(sc, SOT_DRAW, SDF_HOLLOW_HANDLES,
+			     SWPF_ANCHOR_POINT, 0, 0);
+    SplineDrawSelectedPoints(sc);
+}
+
+/***********************************************************************
+ *		SplineEraseInvertModeStuff
+ ***********************************************************************
+ * Erase all handles and control lines.
+ */
+void
+SplineEraseInvertModeStuff(SplineCtx *sc)
+{
+    ECSplineInstanceAndPoints(sc);
+
+    SplineSetInvertModeFar(sc);
+    SplineOperateOnAllPoints(sc, SOT_ERASE,
+			     SDF_HOLLOW_HANDLES | SDF_FILLED_HANDLES |
+			     SDF_CONTROL_LINES,
+			     SWP_ANCHOR_AND_CONTROLS, 0, 0);
+}
+
+/***********************************************************************
+ *		SplineSetNormalAttributes
+ ***********************************************************************
+ * Apply the line and area attributes to VSI_gstate, if drawable.
+ */
+void
+SplineSetNormalAttributes(SplineCtx *sc)
+{
+    if (SplineCheckCanDraw(sc, 0, 0))
+	return;
+    @call SplineSelf(sc)::MSG_SPLINE_APPLY_ATTRIBUTES_TO_GSTATE(
+					SplineInst(sc)->VSI_gstate);
+}
+
+/***********************************************************************
+ *		SplineDrawCurve
+ ***********************************************************************
+ * Draw the curve from the anchor anchorNum.  While drawing
+ * continuously (a path), a curve starting where the last one ended
+ * continues it (GrDrawCurveTo).
+ */
+static void
+SplineDrawCurve(SplineCtx *sc, word anchorNum, SplineDrawFlags drawFlags)
+{
+    GStateHandle gstate;
+    ScratchData *sd;
+    CurveStruct *cs;
+    Point pts[4];
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    if (SplineGetBezierPoints(sc, anchorNum, drawFlags, NULL))
+	return;
+
+    gstate = SplineInst(sc)->VSI_gstate;
+
+    /*
+     * Added by Jim 3/22/93 to soften the harshness of line joins: the
+     * spline library does not join its lines, nor do GrDrawSpline and
+     * GrDrawPath in the kernel.  A hack.  (Checked first so that it is
+     * not set 100 times.)
+     */
+    if (GrGetLineEnd(gstate) != LE_ROUNDCAP)
+	GrSetLineEnd(gstate, LE_ROUNDCAP);
+
+    sd = SplineScratch(sc);
+    cs = &sd->SD_bezierPoints.BP_curveStruct;
+    pts[0] = cs->CS_P0;
+    pts[1] = cs->CS_P1;
+    pts[2] = cs->CS_P2;
+    pts[3] = cs->CS_P3;
+
+    /* drawing a continuous (filled) shape: maybe GrDrawCurveTo */
+    if ((sd->SD_flags & SDF_DRAW_CONTINUOUS) &&
+	pts[0].P_x == sd->SD_lastDrawPoint.P_x &&
+	pts[0].P_y == sd->SD_lastDrawPoint.P_y)
+	GrDrawCurveTo(gstate, &pts[1]);
+    else
+	GrDrawCurve(gstate, pts);
+
+    sd = SplineScratch(sc);
+    sd->SD_lastDrawPoint = pts[3];
+}
+
+/***********************************************************************
+ *		SplineSetInvertMode
+ ***********************************************************************
+ * Set VSI_gstate up for drawing in invert mode.
+ */
+static const LineAttr InvertModeLineAttrs = {
+    CF_INDEX,				/* LA_colorFlag */
+    {C_BLACK, 0, 0},			/* LA_color */
+    SDM_100,				/* LA_mask */
+    CMT_CLOSEST,			/* LA_mapMode */
+    LE_SQUARECAP,			/* LA_end */
+    LJ_BEVELED,				/* LA_join */
+    LS_SOLID,				/* LA_style */
+    {0, 0}				/* LA_width */
+};
+
+void
+SplineSetInvertMode(SplineCtx *sc)
+{
+    GStateHandle gstate;
+
+    if (SplineCheckCanDraw(sc, 0, 0))
+	return;
+    gstate = SplineInst(sc)->VSI_gstate;
+    GrSetAreaMaskSys(gstate, SDM_100);
+    GrSetMixMode(gstate, MM_INVERT);
+    GrSetLineAttr(gstate, &InvertModeLineAttrs);
+}
+
+/***********************************************************************
+ *		SplineDrawMarker
+ ***********************************************************************
+ * Draw the marker (VSI_markerShape) centered on the point.
+ */
+static optr
+SplineMarkerMoniker(MarkerShape shape)
+{
+    switch (shape) {
+    case MS_SQUARE:	return @SquareMoniker;
+    case MS_CROSS1:	return @Cross1Moniker;
+    case MS_DIAMOND:	return @DiamondMoniker;
+    case MS_CROSS2:	return @Cross2Moniker;
+    case MS_TRIANGLE:	return @TriangleMoniker;
+    case MS_BAR1:	return @Bar1Moniker;
+    case MS_BAR2:	return @Bar2Moniker;
+    case MS_CIRCLE:	return @CircleMoniker;
+    default:		return NullOptr;
+    }
+}
+
+static void
+SplineDrawMarker(SplineCtx *sc, const SplinePointStruct *point)
+{
+    sword x = SWBFRound(&point->SPS_point.PWBF_x);
+    sword y = SWBFRound(&point->SPS_point.PWBF_y);
+    MarkerShape shape = SplineInst(sc)->VSI_markerShape;
+    GStateHandle gstate, gstring;
+    VisMoniker *m;
+    optr mon;
+    word lastElement;
+
+    if (shape == MS_NONE)
+	return;
+#if ERROR_CHECK
+    EC_ERROR_IF(shape > MS_CIRCLE || (shape & 1), ILLEGAL_VALUE);
+#endif
+    mon = SplineMarkerMoniker(shape);
+    if (MemLock(OptrToHandle(mon)) == NULL)
+	return;				/* what can I do??? */
+    m = LMemDeref(mon);
+
+    /* centered: subtract half the size */
+    gstate = SplineInst(sc)->VSI_gstate;
+    gstring = GrLoadGStringPtr((byte *) m + VMWGS_gString);
+    GrSaveState(gstate);
+    GrDrawGString(gstate, gstring, (sword) (x - MARKER_STD_SIZE / 2),
+		  (sword) (y - MARKER_STD_SIZE / 2), 0, &lastElement);
+    GrRestoreState(gstate);
+    GrDestroyGString(gstring, 0, GSKT_LEAVE_DATA);
+
+    MemUnlock(OptrToHandle(mon));
+}
+
+/***********************************************************************
+ *		SplineDrawIMCurve, SplineEraseIMCurve
+ ***********************************************************************
+ * Draw / erase the invert-mode curve from the anchor, unless its
+ * APIF_IM_CURVE bit says it is already drawn / not drawn.
+ */
+static void
+SplineDrawIMCurve(SplineCtx *sc, word anchorNum, SplinePointStruct *point,
+		  SplineDrawFlags drawFlags)
+{
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    if (point->SPS_info & APIF_IM_CURVE)
+	return;
+    point->SPS_info |= APIF_IM_CURVE;
+    SplineDrawCurve(sc, anchorNum, drawFlags);
+}
+
+static void
+SplineEraseIMCurve(SplineCtx *sc, word anchorNum, SplinePointStruct *point,
+		   SplineDrawFlags drawFlags)
+{
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    if (!(point->SPS_info & APIF_IM_CURVE))
+	return;
+    point->SPS_info &= ~APIF_IM_CURVE;
+    SplineDrawCurve(sc, anchorNum, drawFlags);
+}
+
+/***********************************************************************
+ *		SplineDrawControlLine, SplineEraseControlLine
+ ***********************************************************************
+ * Draw / erase the line from the control to its anchor, by its
+ * CPIF_CONTROL_LINE bit.
+ */
+static void
+SplineDrawControlLine(SplineCtx *sc, word controlNum,
+		      SplinePointStruct *point)
+{
+    if (point->SPS_info & CPIF_CONTROL_LINE)
+	return;
+    point->SPS_info |= CPIF_CONTROL_LINE;
+    SplineDrawControlLineLow(sc, controlNum, point);
+}
+
+static void
+SplineEraseControlLine(SplineCtx *sc, word controlNum,
+		       SplinePointStruct *point)
+{
+    ECSplineControlPoint(sc, controlNum);
+
+    if (!(point->SPS_info & CPIF_CONTROL_LINE))
+	return;
+    point->SPS_info &= ~CPIF_CONTROL_LINE;
+    SplineDrawControlLineLow(sc, controlNum, point);
+}
+
+/***********************************************************************
+ *		SplineDrawControlLineLow
+ ***********************************************************************
+ * Draw the line from the control to its anchor, dotted to tell it
+ * from the inverted spline line.
+ */
+static void
+SplineDrawControlLineLow(SplineCtx *sc, word controlNum,
+			 SplinePointStruct *point)
+{
+    GStateHandle gstate;
+    SplinePointStruct *anchor;
+    sword cx, cy, ax, ay;
+
+    ECSplineInstanceAndPoints(sc);
+
+    cx = SWBFRound(&point->SPS_point.PWBF_x);
+    cy = SWBFRound(&point->SPS_point.PWBF_y);
+    anchor = SplinePointPtr(sc, SplineGotoAnchor(sc, controlNum));
+    ax = SWBFRound(&anchor->SPS_point.PWBF_x);
+    ay = SWBFRound(&anchor->SPS_point.PWBF_y);
+
+    gstate = SplineInst(sc)->VSI_gstate;
+    GrSetLineStyle(gstate, LS_DOTTED, 0, NULL, 0);
+    GrDrawLine(gstate, ax, ay, cx, cy);
+    /* back to LS_SOLID (as in InvertModeLineAttrs) */
+    GrSetLineStyle(gstate, LS_SOLID, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *		SplineDrawPointCommon
+ ***********************************************************************
+ * Draw the parts of the point that drawFlags name: the filled handle
+ * (anchor or control), the control line (controls), the invert-mode
+ * curve, the curve, the hollow handle and the marker (anchors).
+ */
+void
+SplineDrawPointCommon(SplineCtx *sc, word pointNum,
+		      SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		      SplineOperateParam paramDX)
+{
+    SplinePointStruct *p = SplinePointPtr(sc, pointNum);
+
+    (void) paramCX;
+    (void) paramDX;
+
+    if (drawFlags & SDF_FILLED_HANDLES)
+	SplineDrawFilledHandle(sc, p);
+
+    if (p->SPS_info & PIF_CONTROL) {
+	if (drawFlags & SDF_CONTROL_LINES)
+	    SplineDrawControlLine(sc, pointNum, p);
+    } else {
+	/* anchors only */
+	if (drawFlags & SDF_IM_CURVE)
+	    SplineDrawIMCurve(sc, pointNum, p, drawFlags);
+	if (drawFlags & SDF_CURVE)
+	    SplineDrawCurve(sc, pointNum, drawFlags);
+	p = SplinePointPtr(sc, pointNum);
+	if (drawFlags & SDF_HOLLOW_HANDLES)
+	    SplineDrawHollowHandle(sc, p);
+	if (drawFlags & SDF_MARKER)
+	    SplineDrawMarker(sc, p);
+    }
+    ECSplinePoint(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineErasePointCommon
+ ***********************************************************************
+ * Erase the parts of the point that drawFlags name (filled handle,
+ * control line, invert-mode curve, hollow handle).
+ */
+void
+SplineErasePointCommon(SplineCtx *sc, word pointNum,
+		       SplineDrawFlags drawFlags, SplineOperateParam paramCX,
+		       SplineOperateParam paramDX)
+{
+    SplinePointStruct *p = SplinePointPtr(sc, pointNum);
+
+    (void) paramCX;
+    (void) paramDX;
+
+    if (drawFlags & SDF_FILLED_HANDLES)
+	SplineEraseFilledHandle(sc, p);
+
+    if (p->SPS_info & PIF_CONTROL) {
+	if (drawFlags & SDF_CONTROL_LINES)
+	    SplineEraseControlLine(sc, pointNum, p);
+    } else {
+	/* anchors only */
+	if (drawFlags & SDF_IM_CURVE)
+	    SplineEraseIMCurve(sc, pointNum, p, drawFlags);
+	p = SplinePointPtr(sc, pointNum);
+	if (drawFlags & SDF_HOLLOW_HANDLES)
+	    SplineEraseHollowHandle(sc, p);
+    }
+    ECSplinePoint(sc, pointNum);
+}
+
+/***********************************************************************
+ *		SplineDrawPointAsItThinksItsDrawn
+ ***********************************************************************
+ * Draw the point as its "drawn" bits say (to erase or redraw it):
+ * filled handle; control line (controls); hollow handle and
+ * invert-mode curve (anchors).
+ */
+void
+SplineDrawPointAsItThinksItsDrawn(SplineCtx *sc, word pointNum,
+				  SplineDrawFlags drawFlags,
+				  SplineOperateParam paramCX,
+				  SplineOperateParam paramDX)
+{
+    SplinePointStruct *p;
+
+    (void) paramCX;
+    (void) paramDX;
+
+    ECSplinePoint(sc, pointNum);
+
+    p = SplinePointPtr(sc, pointNum);
+    if (p->SPS_info & PIF_FILLED_HANDLE)
+	SplineDrawFilledHandleLow(sc, p);
+
+    if (p->SPS_info & PIF_CONTROL) {
+	if (p->SPS_info & CPIF_CONTROL_LINE)
+	    SplineDrawControlLineLow(sc, pointNum, p);
+	return;
+    }
+    if (p->SPS_info & APIF_HOLLOW_HANDLE)
+	SplineDrawHollowHandleLow(sc, p);
+    if (p->SPS_info & APIF_IM_CURVE)
+	SplineDrawCurve(sc, pointNum, drawFlags);
+}
+
+/***********************************************************************
+ *		SplineDrawFilledHandle
+ ***********************************************************************
+ * Draw a filled handle around the point, erasing its hollow handle
+ * first (anchors), unless it is drawn already.
+ */
+void
+SplineDrawFilledHandle(SplineCtx *sc, SplinePointStruct *point)
+{
+    ECSplinePointDSDI(sc, point);
+
+    if (!(point->SPS_info & PIF_CONTROL))
+	SplineEraseHollowHandle(sc, point);
+
+    if (point->SPS_info & PIF_FILLED_HANDLE)
+	return;
+    point->SPS_info |= PIF_FILLED_HANDLE;
+    SplineDrawFilledHandleLow(sc, point);
+}
+
+/***********************************************************************
+ *		SplineEraseFilledHandle, SplineEraseHollowHandle
+ ***********************************************************************
+ * Erase the handle if its bit says it is drawn.
+ */
+static void
+SplineEraseFilledHandle(SplineCtx *sc, SplinePointStruct *point)
+{
+    if (!(point->SPS_info & PIF_FILLED_HANDLE))
+	return;
+    point->SPS_info &= ~PIF_FILLED_HANDLE;
+    SplineDrawFilledHandleLow(sc, point);
+}
+
+static void
+SplineEraseHollowHandle(SplineCtx *sc, SplinePointStruct *point)
+{
+    if (!(point->SPS_info & APIF_HOLLOW_HANDLE))
+	return;
+    point->SPS_info &= ~APIF_HOLLOW_HANDLE;
+    SplineDrawHollowHandleLow(sc, point);
+}
+
+/***********************************************************************
+ *		The handle regions
+ ***********************************************************************
+ * If you make these regions any bigger or smaller, you might want to
+ * consider changing SPLINE_POINT_MOUSE_TOLERANCE as well...
+ */
+#define RV(v)	((Region) (v))
+
+static const Region FilledAnchorRegion[] = {
+    RV(-4), RV(-4), 4, 4,			/* the "vis" bounds */
+    RV(-5), EOREGREC,
+    RV(-4), RV(-1), 1, EOREGREC,
+    RV(-2), RV(-3), 3, EOREGREC,
+    1, RV(-4), 4, EOREGREC,
+    3, RV(-3), 3, EOREGREC,
+    4, RV(-1), 1, EOREGREC,
+    EOREGREC
+};
+
+static const Region HollowAnchorRegion[] = {
+    RV(-4), RV(-4), 4, 4,			/* the "vis" bounds */
+    RV(-5), EOREGREC,
+    RV(-4), RV(-1), 1, EOREGREC,
+    RV(-3), RV(-3), RV(-2), 2, 3, EOREGREC,
+    RV(-2), RV(-3), RV(-3), 3, 3, EOREGREC,
+    1, RV(-4), RV(-4), 4, 4, EOREGREC,
+    2, RV(-3), RV(-3), 3, 3, EOREGREC,
+    3, RV(-3), RV(-2), 2, 3, EOREGREC,
+    4, RV(-1), 1, EOREGREC,
+    EOREGREC
+};
+
+static const Region ControlRegion[] = {
+    RV(-3), RV(-3), 3, 3,			/* the "vis" bounds */
+    RV(-4), EOREGREC,
+    RV(-3), RV(-1), 1, EOREGREC,
+    RV(-2), RV(-2), 2, EOREGREC,
+    1, RV(-3), 3, EOREGREC,
+    2, RV(-2), 2, EOREGREC,
+    3, RV(-1), 1, EOREGREC,
+    EOREGREC
+};
+
+/***********************************************************************
+ *		SplineDrawFilledHandleLow, SplineDrawHollowHandleLow
+ ***********************************************************************
+ * Draw (invert) the handle region at the point.
+ */
+static void
+SplineDrawFilledHandleLow(SplineCtx *sc, const SplinePointStruct *point)
+{
+    sword x = SWBFRound(&point->SPS_point.PWBF_x);
+    sword y = SWBFRound(&point->SPS_point.PWBF_y);
+    const Region *reg;
+
+    reg = (point->SPS_info & PIF_CONTROL) ? ControlRegion
+					   : FilledAnchorRegion;
+    GrDrawRegion(SplineInst(sc)->VSI_gstate, x, y, reg, 0, 0);
+}
+
+/***********************************************************************
+ *		SplineDrawHollowHandle
+ ***********************************************************************
+ * Draw a hollow handle around the anchor, erasing its filled handle
+ * first, unless it is drawn already.
+ */
+void
+SplineDrawHollowHandle(SplineCtx *sc, SplinePointStruct *point)
+{
+    ECSplinePointDSDI(sc, point);
+
+    SplineEraseFilledHandle(sc, point);
+
+    if (point->SPS_info & APIF_HOLLOW_HANDLE)
+	return;
+    point->SPS_info |= APIF_HOLLOW_HANDLE;
+    SplineDrawHollowHandleLow(sc, point);
+}
+
+static void
+SplineDrawHollowHandleLow(SplineCtx *sc, const SplinePointStruct *point)
+{
+    sword x, y;
+
+    ECSplineInstanceAndLMemBlock(sc);
+    ECSplinePointDSDI(sc, point);
+
+    x = SWBFRound(&point->SPS_point.PWBF_x);
+    y = SWBFRound(&point->SPS_point.PWBF_y);
+    GrDrawRegion(SplineInst(sc)->VSI_gstate, x, y, HollowAnchorRegion,
+		 0, 0);
+}
+
+/***********************************************************************
+ *		SplineInvalCurve
+ ***********************************************************************
+ * Invalidate the curve from the anchor (at the first anchor also the
+ * area before it: maybe more than needed, but that's OK).
+ */
+void
+SplineInvalCurve(SplineCtx *sc, word pointNum, SplineDrawFlags drawFlags,
+		 SplineOperateParam paramCX, SplineOperateParam paramDX)
+{
+    Rectangle r;
+
+    (void) paramCX;
+    (void) paramDX;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, pointNum);
+
+    if ((sword) pointNum <= 1)
+	SplineInvalBeforeFirstAnchor(sc, pointNum);
+
+    SplineGetBoundingRectangle(sc, pointNum, drawFlags, &r);
+    GrInvalRect(SplineInst(sc)->VSI_gstate, r.R_left, r.R_top, r.R_right,
+		r.R_bottom);
+
+    ECSplineInstanceAndPoints(sc);
+}
+
+/***********************************************************************
+ *		SplineInvalBeforeFirstAnchor
+ ***********************************************************************
+ * Invalidate the rectangle between the anchor and its prev control,
+ * grown by the handle size.
+ */
+static void
+SplineInvalBeforeFirstAnchor(SplineCtx *sc, word anchorNum)
+{
+    SplinePointStruct *p;
+    word controlNum = anchorNum;
+    sword left, top, right, bottom, t, size;
+
+    ECSplineInstanceAndPoints(sc);
+    ECSplineAnchorPoint(sc, anchorNum);
+
+    p = SplinePointPtr(sc, anchorNum);
+    right = SWBFRound(&p->SPS_point.PWBF_x);
+    bottom = SWBFRound(&p->SPS_point.PWBF_y);
+    if (SplineGotoPrevControl(sc, &controlNum))
+	return;
+    p = SplinePointPtr(sc, controlNum);
+    left = SWBFRound(&p->SPS_point.PWBF_x);
+    top = SWBFRound(&p->SPS_point.PWBF_y);
+
+    if (left > right) {
+	t = left;
+	left = right;
+	right = t;
+    }
+    if (top > bottom) {
+	t = top;
+	top = bottom;
+	bottom = t;
+    }
+
+    /* enlarge to include the handles */
+    size = SplineInst(sc)->VSI_handleSize.BBF_int;
+    left = (sword) (left - size);
+    top = (sword) (top - size);
+    right = (sword) (right + size);
+    bottom = (sword) (bottom + size);
+    GrInvalRect(SplineInst(sc)->VSI_gstate, left, top, right, bottom);
+}

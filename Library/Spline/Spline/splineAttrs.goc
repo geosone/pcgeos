@@ -1,0 +1,339 @@
+/*
+ * splineAttrs.goc -- after splineAttrs.asm: the line and area
+ * attributes of a spline that manages them itself (SS_HAS_ATTR_CHUNKS):
+ * the defaults, set and get them whole or by field, apply them to a
+ * gstate.
+ *
+ * The attribute chunks are document data in the DOS16 layout.  The
+ * area attributes (AreaAttr, 6 bytes, all bytes) have it on every
+ * host; graphics.h's LineAttr has a pad byte before LA_width on Port32
+ * (14 bytes), so the line chunk is a SplineLineAttr (13 bytes) and the
+ * messages that pass a LineAttr convert.
+ */
+@include "splineInt.goh"
+#include <stddef.h>
+
+/* the attribute chunks must be what the DOS16 documents hold */
+typedef char SplineLineAttrSizeCheck
+	[sizeof(SplineLineAttr) == SPLINE_LINE_ATTR_SIZE ? 1 : -1];
+typedef char SplineAreaAttrSizeCheck[sizeof(AreaAttr) == 6 ? 1 : -1];
+
+static const LineAttr DefaultSplineLineAttrs = {
+    CF_INDEX,
+    {C_BLACK, 0, 0},
+    SDM_100,
+    CMT_DITHER,		/* CMT_DITHER shl offset CMM_MAP_TYPE */
+    LE_BUTTCAP,
+    LJ_BEVELED,
+    LS_SOLID,
+    {0, 1}
+};
+
+static const AreaAttr DefaultSplineAreaAttrs = {
+    CF_INDEX,
+    {C_BLACK, 0, 0},
+    SDM_100,
+    CMT_DITHER
+};
+
+/* the line chunk (DOS16) from / to a LineAttr */
+static void SplineLineAttrFromHost(SplineLineAttr *d, const LineAttr *s)
+{
+    d->LA_colorFlag = s->LA_colorFlag;
+    d->LA_color = s->LA_color;
+    d->LA_mask = s->LA_mask;
+    d->LA_mapMode = s->LA_mapMode;
+    d->LA_end = s->LA_end;
+    d->LA_join = s->LA_join;
+    d->LA_style = s->LA_style;
+    d->LA_width = s->LA_width;
+}
+
+static void SplineLineAttrToHost(LineAttr *d, const SplineLineAttr *s)
+{
+    memset(d, 0, sizeof(*d));
+    d->LA_colorFlag = s->LA_colorFlag;
+    d->LA_color = s->LA_color;
+    d->LA_mask = s->LA_mask;
+    d->LA_mapMode = s->LA_mapMode;
+    d->LA_end = s->LA_end;
+    d->LA_join = s->LA_join;
+    d->LA_style = s->LA_style;
+    d->LA_width = s->LA_width;
+}
+
+/*
+ * MSG_SPLINE_APPLY_ATTRIBUTES_TO_GSTATE: copy mode and the attributes
+ * of the chunks.  (A spline without attribute chunks read whatever
+ * *ds:0 pointed to; it sets nothing now.)
+ */
+@extern method VisSplineClass, MSG_SPLINE_APPLY_ATTRIBUTES_TO_GSTATE
+{
+    SplineCtx sc;
+    VisSplineInstance *p;
+    LineAttr la;
+
+    SplineMethodCommonReadOnly(oself, &sc);
+    GrSetMixMode(gstate, MM_COPY);
+    p = SplineInst(&sc);
+    if (p->VSI_lineAttr) {
+	SplineLineAttrToHost(&la,
+		    LMemDeref(SplineChunk(&sc, p->VSI_lineAttr)));
+	GrSetLineAttr(gstate, &la);
+    }
+    p = SplineInst(&sc);
+    if (p->VSI_areaAttr)
+	GrSetAreaAttr(gstate, LMemDeref(SplineChunk(&sc, p->VSI_areaAttr)));
+    SplineEndmCommon(&sc);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_DEFAULT_LINE_ATTRS
+{
+    LineAttr la = DefaultSplineLineAttrs;
+
+    @call oself::MSG_SPLINE_SET_LINE_ATTRS(&la);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_DEFAULT_AREA_ATTRS
+{
+    AreaAttr aa = DefaultSplineAreaAttrs;
+
+    @call oself::MSG_SPLINE_SET_AREA_ATTRS(&aa);
+}
+
+/* MSG_SPLINE_SET_LINE_ATTRS: the whole line chunk (no undo, no
+ * invalidation) */
+@extern method VisSplineClass, MSG_SPLINE_SET_LINE_ATTRS
+{
+    SplineCtx sc;
+
+    if (!(pself->VSI_state & SS_HAS_ATTR_CHUNKS))
+	return;
+    SplineMethodCommon(oself, &sc);
+    SplineLineAttrFromHost(LMemDeref(SplineChunk(&sc,
+				SplineInst(&sc)->VSI_lineAttr)), lineAttr);
+    SplineEndmCommon(&sc);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_AREA_ATTRS
+{
+    SplineCtx sc;
+
+    if (!(pself->VSI_state & SS_HAS_ATTR_CHUNKS))
+	return;
+    SplineMethodCommon(oself, &sc);
+    memcpy(LMemDeref(SplineChunk(&sc, SplineInst(&sc)->VSI_areaAttr)),
+	   areaAttr, sizeof(AreaAttr));
+    SplineEndmCommon(&sc);
+}
+
+/*
+ * MSG_SPLINE_SET_LINE_WIDTH: with undo; the bounds recalculated before
+ * the invalidation if the line grew, after it if not.  As the asm's
+ * cmpdw/jg: the high words compared signed, equal high words by their
+ * low words compared SIGNED too.  (The asm did not check for the
+ * attribute chunks and wrote through *ds:0 without them; the width is
+ * not stored then.)
+ */
+@extern method VisSplineClass, MSG_SPLINE_SET_LINE_WIDTH
+{
+    SplineCtx sc;
+    ChunkHandle ch;
+    dword old = lineWidth;
+    Boolean grew;
+
+    SplineMethodCommon(oself, &sc);
+    SplineInitUndo(&sc, UT_LINE_ATTR, (word) lineWidth);
+    ch = SplineInst(&sc)->VSI_lineAttr;
+    if (ch) {
+	SplineLineAttr *la = LMemDeref(SplineChunk(&sc, ch));
+
+	old = ((dword) (word) la->LA_width.WWF_int << 16) |
+	      la->LA_width.WWF_frac;
+	la->LA_width.WWF_frac = (word) lineWidth;
+	la->LA_width.WWF_int = (sword) (lineWidth >> 16);
+    }
+    if ((word) (lineWidth >> 16) != (word) (old >> 16))
+	grew = (sword) (lineWidth >> 16) > (sword) (old >> 16);
+    else
+	grew = (sword) lineWidth > (sword) old;
+    if (grew) {
+	SplineRecalcVisBounds(&sc);
+	SplineInvalidate(&sc);
+    } else {
+	SplineInvalidate(&sc);
+	SplineRecalcVisBounds(&sc);
+    }
+    SplineEndmCommon(&sc);
+}
+
+/*
+ * SplineGetAttrCommon: size bytes (1, else 4: a dword even for a
+ * smaller field) at offset of the line or area chunk; 0 without
+ * attribute chunks.
+ */
+static dword SplineGetAttrCommon(optr oself, Boolean area, word offset,
+				 word size)
+{
+    SplineCtx sc;
+    VisSplineInstance *p = SplineInstOf(oself);
+    const byte *a;
+    dword v;
+
+    if (!(p->VSI_state & SS_HAS_ATTR_CHUNKS))
+	return 0;
+    SplineMethodCommonReadOnly(oself, &sc);
+    p = SplineInst(&sc);
+    a = (const byte *) LMemDeref(SplineChunk(&sc, area ? p->VSI_areaAttr
+						      : p->VSI_lineAttr))
+	+ offset;
+    if (size == 1)
+	v = a[0];
+    else
+	v = (dword) a[0] | ((dword) a[1] << 8) | ((dword) a[2] << 16) |
+	    ((dword) a[3] << 24);
+    SplineEndmCommon(&sc);
+    return v;
+}
+
+/* an RGBQuad from the dword dx:cx: cl red, ch green, dl blue, dh the
+ * byte after the color (the mask) */
+static void SplineDWordToRGBQuad(RGBQuad *q, dword v)
+{
+    q->RGBQ_red = (byte) v;
+    q->RGBQ_green = (byte) (v >> 8);
+    q->RGBQ_blue = (byte) (v >> 16);
+    q->RGBQ_blank = (byte) (v >> 24);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_LINE_WIDTH
+{
+    return SplineGetAttrCommon(oself, FALSE,
+			       offsetof(SplineLineAttr, LA_width), 4);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_LINE_ATTRS
+{
+    SplineCtx sc;
+    ChunkHandle ch;
+
+    SplineMethodCommonReadOnly(oself, &sc);
+    ch = SplineInst(&sc)->VSI_lineAttr;
+    if (ch)
+	SplineLineAttrToHost(lineAttr, LMemDeref(SplineChunk(&sc, ch)));
+    SplineEndmCommon(&sc);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_AREA_ATTRS
+{
+    SplineCtx sc;
+    ChunkHandle ch;
+
+    SplineMethodCommonReadOnly(oself, &sc);
+    ch = SplineInst(&sc)->VSI_areaAttr;
+    if (ch)
+	memcpy(areaAttr, LMemDeref(SplineChunk(&sc, ch)), sizeof(AreaAttr));
+    SplineEndmCommon(&sc);
+}
+
+/*
+ * SplineSetAttrCommon: size bytes (1 to 4) at offset of the line or
+ * area chunk from dataCX (low byte first), then dataDX; with undo of
+ * type (the asm passed the size as the undo data), invalidated.
+ */
+static void SplineSetAttrCommon(optr oself, UndoType type, Boolean area,
+				word size, word offset, word dataCX,
+				word dataDX)
+{
+    SplineCtx sc;
+    VisSplineInstance *p = SplineInstOf(oself);
+    ChunkHandle ch;
+    byte *a;
+
+    if (!(p->VSI_state & SS_HAS_ATTR_CHUNKS))
+	return;
+    SplineMethodCommon(oself, &sc);
+    SplineInitUndo(&sc, type, size);
+    ECSplineAttrChunks(&sc);
+    p = SplineInst(&sc);
+    ch = area ? p->VSI_areaAttr : p->VSI_lineAttr;
+    EC_ERROR_IF(!ch, SPLINE_HAS_NO_ATTR_CHUNKS);
+    a = (byte *) LMemDeref(SplineChunk(&sc, ch)) + offset;
+    a[0] = (byte) dataCX;
+    if (size > 1) {
+	a[1] = (byte) (dataCX >> 8);
+	if (size > 2) {
+	    a[2] = (byte) dataDX;
+	    if (size > 3)
+		a[3] = (byte) (dataDX >> 8);
+	}
+    }
+    SplineInvalidate(&sc);
+    SplineEndmCommon(&sc);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_LINE_STYLE
+{
+    SplineSetAttrCommon(oself, UT_LINE_ATTR, FALSE, sizeof(LineStyle),
+			offsetof(SplineLineAttr, LA_style), lineStyle, 0);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_LINE_MASK
+{
+    SplineSetAttrCommon(oself, UT_LINE_ATTR, FALSE, sizeof(SystemDrawMask),
+			offsetof(SplineLineAttr, LA_mask), sysDrawMask, 0);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_LINE_MASK
+{
+    return (SystemDrawMask) SplineGetAttrCommon(oself, FALSE,
+				offsetof(SplineLineAttr, LA_mask), 1);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_LINE_STYLE
+{
+    return (LineStyle) SplineGetAttrCommon(oself, FALSE,
+				offsetof(SplineLineAttr, LA_style), 1);
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_LINE_COLOR
+{
+    SplineSetAttrCommon(oself, UT_LINE_ATTR, FALSE, 1 + sizeof(RGBValue),
+			offsetof(SplineLineAttr, LA_colorFlag),
+			(word) (CF_RGB | (red << 8)),
+			(word) (green | (blue << 8)));
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_LINE_COLOR
+{
+    SplineDWordToRGBQuad(retVal, SplineGetAttrCommon(oself, FALSE,
+			 offsetof(SplineLineAttr, LA_color),
+			 sizeof(RGBValue)));
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_AREA_COLOR
+{
+    SplineSetAttrCommon(oself, UT_AREA_ATTR, TRUE, 1 + sizeof(RGBValue),
+			offsetof(AreaAttr, AA_colorFlag),
+			(word) (CF_RGB | (red << 8)),
+			(word) (green | (blue << 8)));
+}
+
+@extern method VisSplineClass, MSG_SPLINE_GET_AREA_COLOR
+{
+    SplineDWordToRGBQuad(retVal, SplineGetAttrCommon(oself, TRUE,
+			 offsetof(AreaAttr, AA_color), sizeof(RGBValue)));
+}
+
+@extern method VisSplineClass, MSG_SPLINE_SET_AREA_MASK
+{
+    SplineSetAttrCommon(oself, UT_AREA_ATTR, TRUE, sizeof(SystemDrawMask),
+			offsetof(AreaAttr, AA_mask), areaMask, 0);
+}
+
+/* (cl the mask; ch was the offset's high byte, 0) */
+@extern method VisSplineClass, MSG_SPLINE_GET_AREA_MASK
+{
+    return (word) SplineGetAttrCommon(oself, TRUE,
+				      offsetof(AreaAttr, AA_mask), 1);
+}
