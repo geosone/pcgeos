@@ -249,3 +249,10 @@ geos_add_test(library.parse test_parse)
 # (GEOS's math.h declares its own cabs, which gcc knows as a builtin)
 set_source_files_properties(test_parse.c PROPERTIES
                             COMPILE_OPTIONS -fno-builtin)
+
+# The spreadsheet meta library (ssmeta.geo): a scrap's header block and
+# data arrays in a VM file and on the clipboard, read as data records.
+geos_test_program(test_ssmeta EMBED ssmeta math ui)
+geos_add_test(library.ssmeta test_ssmeta)
+set_source_files_properties(test_ssmeta.c PROPERTIES
+                            COMPILE_OPTIONS -fno-builtin)

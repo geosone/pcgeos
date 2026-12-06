@@ -1,0 +1,439 @@
+/*
+ * ssmetaMain.goc -- after ssmetaMain.asm: the scrap's size and its data
+ * arrays (entries added in token or row order, found, walked).  The
+ * comparisons of tokens, rows and columns are signed, as the asm's.
+ *
+ * An entry found is left locked (its huge array block); the struc
+ * remembers it per data array (SSMDAS_cellEntry, ...) until
+ * SSMetaDataArrayUnlock.  The exported routines are in ssmetaC.goc.
+ */
+@include <stdapp.goh>
+#include <string.h>
+#include "ssmetaInt.h"
+
+/* GetDataArrayEntryPtrOffset: the entry descriptor of the current array */
+SSMetaEntryDescriptor *SSMetaGetEntryDescriptor(SSMetaStruc *ssm)
+{
+    ECCheckSSMetaStruc(ssm);
+    return &ssm->SSMDAS_cellEntry + ssm->SSMDAS_dataArraySpecifier;
+}
+
+/* SSMetaStrucInitEntryDataFields: entry remembered as the last one found */
+static void InitEntryDataFields(SSMetaStruc *ssm, SSMetaEntry *entry,
+				word size)
+{
+    SSMetaEntryDescriptor *d = SSMetaGetEntryDescriptor(ssm);
+
+    d->SSMED_ptr = entry;
+    d->SSMED_size = size;
+}
+
+/*
+ * UnlockIfEntryNotFound: the last entry's block unlocked.  The asm left
+ * SSMED_ptr set, so that SSMetaDataArrayUnlock after a failed search
+ * unlocked the block again; here it is cleared.
+ */
+static void UnlockIfEntryNotFound(SSMetaStruc *ssm)
+{
+    SSMetaEntryDescriptor *d = SSMetaGetEntryDescriptor(ssm);
+
+    if (d->SSMED_ptr) {
+	HugeArrayUnlock(d->SSMED_ptr);
+	d->SSMED_ptr = NULL;
+	d->SSMED_size = 0;
+    }
+}
+
+void _pascal SSMetaSetScrapSize(SSMetaStruc *ssm, word numRows, word numCols)
+{
+    SSMetaHeaderBlock *hdr;
+    MemHandle mh;
+
+    ECCheckSSMetaStruc(ssm);
+    ssm->SSMDAS_scrapRows = numRows;
+    ssm->SSMDAS_scrapCols = numCols;
+    hdr = SSMetaLockHeaderBlk(ssm, &mh);
+    hdr->SSMHB_scrapRows = numRows;
+    hdr->SSMHB_scrapCols = numCols;
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/* the size is in SSMDAS_scrapRows and SSMDAS_scrapCols (the C stub) */
+void _pascal SSMetaGetScrapSize(SSMetaStruc *ssm)
+{
+    ECCheckSSMetaStruc(ssm);
+}
+
+/*
+ * InitEntry: the SSMetaEntry with the struc's token, row, column and
+ * data, in a block of its own (SSMDAS_entryMemHan); its size
+ */
+static word InitEntry(SSMetaStruc *ssm)
+{
+    word size = (word) (ssm->SSMDAS_entryDataSize + sizeof(SSMetaEntry));
+    SSMetaEntry *e;
+
+    ECCheckSSMetaStruc(ssm);
+    ssm->SSMDAS_entryMemHan = MemAlloc(size, HF_SWAPABLE,
+				       HAF_LOCK | HAF_NO_ERR | HAF_ZERO_INIT);
+    e = MemDeref(ssm->SSMDAS_entryMemHan);
+    ssm->SSMDAS_newEntrySeg = e;
+    e->SSME_signature = SSMETA_DATA_ENTRY_SIG;
+    e->SSME_entryDataSize = ssm->SSMDAS_entryDataSize;
+    e->SSME_token = ssm->SSMDAS_token;
+    e->SSME_coordRow = ssm->SSMDAS_row;
+    e->SSME_coordCol = ssm->SSMDAS_col;
+    memcpy(e + 1, ssm->SSMDAS_entryDataAddr, ssm->SSMDAS_entryDataSize);
+    return size;
+}
+
+/*
+ * AddEntryCheckInsertionPoint: FALSE if the new entry goes before e
+ * (by token, or by row and column)
+ */
+static Boolean CheckInsertionPoint(SSMetaStruc *ssm, const SSMetaEntry *e)
+{
+    ECCheckSSMetaStruc(ssm);
+    ECCheckSSMetaEntry(e);
+    EC_ERROR_IF(ssm->SSMDAS_flag != SSMAEF_ADD_IN_TOKEN_ORDER &&
+		ssm->SSMDAS_flag != SSMAEF_ENTRY_POS_PASSED &&
+		ssm->SSMDAS_flag != SSMAEF_ADD_IN_ROW_ORDER,
+		SSMETA_ASSERTION_FAILED);
+    if (ssm->SSMDAS_flag == SSMAEF_ADD_IN_TOKEN_ORDER)
+	return !((sword) ssm->SSMDAS_token < (sword) e->SSME_token);
+    if ((sword) ssm->SSMDAS_row < (sword) e->SSME_coordRow)
+	return FALSE;
+    if ((sword) ssm->SSMDAS_row > (sword) e->SSME_coordRow)
+	return TRUE;
+    return !((sword) ssm->SSMDAS_col < (sword) e->SSME_coordCol);
+}
+
+/*
+ * AddEntryBinarySearchCheckIndex: the struc's token (or row and column)
+ * against e's: < 0, 0, > 0
+ */
+static int CheckIndex(SSMetaStruc *ssm, const SSMetaEntry *e)
+{
+    sword a, b;
+
+    ECCheckSSMetaStruc(ssm);
+    ECCheckSSMetaEntry(e);
+    EC_ERROR_IF(ssm->SSMDAS_flag != SSMAEF_ADD_IN_TOKEN_ORDER &&
+		ssm->SSMDAS_flag != SSMAEF_ADD_IN_ROW_ORDER,
+		SSMETA_ASSERTION_FAILED);
+    if (ssm->SSMDAS_flag == SSMAEF_ADD_IN_TOKEN_ORDER) {
+	a = (sword) ssm->SSMDAS_token;
+	b = (sword) e->SSME_token;
+    } else {
+	a = (sword) ssm->SSMDAS_row;
+	b = (sword) e->SSME_coordRow;
+	if (a == b) {
+	    a = (sword) ssm->SSMDAS_col;
+	    b = (sword) e->SSME_coordCol;
+	}
+    }
+    return a < b ? -1 : a > b;
+}
+
+/*
+ * AddEntryBinarySearch: where the new entry goes in the current data
+ * array (of SSMDAS_numEntries entries); TRUE: at the end, else before
+ * *pos
+ */
+static Boolean BinarySearch(SSMetaStruc *ssm, dword *pos)
+{
+    word ax, last = 0;
+    dword found;
+    void *p;
+    int c;
+
+    ECCheckSSMetaStruc(ssm);
+    ssm->SSMDAS_entryPos = 0;
+    ssm->SSMDAS_startIndex = 0;
+    ssm->SSMDAS_checkIndex = 0;
+    if (!ssm->SSMDAS_numEntries)
+	return TRUE;
+    ssm->SSMDAS_endIndex = (word) (ssm->SSMDAS_numEntries - 1);
+    for (;;) {
+	if ((sword) ssm->SSMDAS_endIndex < (sword) ssm->SSMDAS_startIndex) {
+	    ax = last;
+	    break;
+	}
+	ax = (word) (ssm->SSMDAS_endIndex + ssm->SSMDAS_startIndex) >> 1;
+	ssm->SSMDAS_checkIndex = ax;
+	ssm->SSMDAS_entryPos = ax;
+	EC_ERROR_IF(ax < ssm->SSMDAS_startIndex || ax > ssm->SSMDAS_endIndex,
+		    SSMETA_ASSERTION_FAILED);
+	found = HugeArrayLock(ssm->SSMDAS_vmFileHan,
+			      ssm->SSMDAS_dataArrayBlkHan, ax, &p, NULL);
+	EC_ERROR_IF(!found, SSMETA_ASSERTION_FAILED);
+	(void) found;
+	c = CheckIndex(ssm, p);
+	HugeArrayUnlock(p);
+	if (c > 0) {
+	    ssm->SSMDAS_compFlag = CHECK_INDEX_TOO_SMALL;
+	    last = ax;
+	    ssm->SSMDAS_startIndex = (word) (ax + 1);
+	} else if (c < 0) {
+	    ssm->SSMDAS_compFlag = CHECK_INDEX_TOO_LARGE;
+	    last = ax;
+	    ssm->SSMDAS_endIndex = (word) (ax - 1);
+	} else {
+	    ssm->SSMDAS_compFlag = CHECK_INDEX_EQUAL;
+	    break;
+	}
+    }
+    if (ssm->SSMDAS_compFlag == CHECK_INDEX_TOO_SMALL) {
+	ax++;
+	if (ax == ssm->SSMDAS_numEntries)
+	    return TRUE;
+    }
+    *pos = ax;
+    return FALSE;
+}
+
+/*
+ * AddEntryLocatePosition: where the new entry goes; TRUE: at the end.
+ * With SSMAEF_ENTRY_POS_PASSED the entries from SSMDAS_entryPos on are
+ * walked (in row order).
+ */
+static Boolean LocatePosition(SSMetaStruc *ssm, dword *pos)
+{
+    void *p;
+    Boolean append = FALSE;
+
+    ECCheckSSMetaStruc(ssm);
+    if (ssm->SSMDAS_flag != SSMAEF_ENTRY_POS_PASSED)
+	return BinarySearch(ssm, pos);
+    if (!HugeArrayLock(ssm->SSMDAS_vmFileHan, ssm->SSMDAS_dataArrayBlkHan,
+		       ssm->SSMDAS_entryPos, &p, NULL)) {
+	EC_ERROR_IF(TRUE, SSMETA_ASSERTION_FAILED);
+	return TRUE;	/* (the asm went on with no element) */
+    }
+    while (CheckInsertionPoint(ssm, p)) {
+	if (!HugeArrayNext(&p, NULL)) {
+	    append = TRUE;
+	    break;
+	}
+	ssm->SSMDAS_entryPos++;
+    }
+    *pos = ssm->SSMDAS_entryPos;
+    HugeArrayUnlock(p);
+    return append;
+}
+
+/*
+ * An entry of entryData added to the current data array: in token order,
+ * row order, from SSMDAS_entryPos on or at the end (flag).  Its token,
+ * row and column are the struc's.
+ */
+void _pascal SSMetaDataArrayAddEntry(SSMetaStruc *ssm,
+				     SSMetaAddEntryFlags flag,
+				     word entryDataSize, const void *entryData)
+{
+    SSMetaDataArrayRecord *rec;
+    MemHandle mh;
+    word size;
+    dword pos;
+
+    ECCheckSSMetaStruc(ssm);
+    ssm->SSMDAS_flag = flag;
+    ssm->SSMDAS_entryDataAddr = entryData;
+    ssm->SSMDAS_entryDataSize = entryDataSize;
+    rec = SSMetaGetDataArrayRecord(ssm, &mh);
+    ECCheckDataArrayRecord(rec);
+    size = InitEntry(ssm);
+    ssm->SSMDAS_numEntries = rec->SSMDAR_numEntries;
+    if (!ssm->SSMDAS_numEntries || flag == SSMETA_ADD_TO_END ||
+	LocatePosition(ssm, &pos))
+	HugeArrayAppend(ssm->SSMDAS_vmFileHan, ssm->SSMDAS_dataArrayBlkHan,
+			size, ssm->SSMDAS_newEntrySeg);
+    else
+	HugeArrayInsert(ssm->SSMDAS_vmFileHan, ssm->SSMDAS_dataArrayBlkHan,
+			size, pos, ssm->SSMDAS_newEntrySeg);
+    rec->SSMDAR_numEntries++;
+    VMDirty(mh);
+    MemFree(ssm->SSMDAS_entryMemHan);
+    VMUnlock(mh);
+}
+
+/*
+ * The entry of token in the current data array (in token order), added
+ * (with the struc's token, row and column) if there is none: TRUE if it
+ * was added.  A found entry is left locked.
+ */
+Boolean SSMetaLocateOrAddEntryLow(SSMetaStruc *ssm, word token,
+				  word entryDataSize, const void *entryData)
+{
+    SSMetaEntry *e;
+    word size;
+
+    ECCheckSSMetaStruc(ssm);
+    ssm->SSMDAS_entryDataAddr = entryData;
+    ssm->SSMDAS_entryDataSize = entryDataSize;
+    if (!SSMetaGetEntryByTokenLow(ssm, token, &e, &size)) {
+	SSMetaDataArrayUnlock(ssm);
+	return FALSE;
+    }
+    SSMetaDataArrayAddEntry(ssm, SSMAEF_ADD_IN_TOKEN_ORDER,
+			    ssm->SSMDAS_entryDataSize,
+			    ssm->SSMDAS_entryDataAddr);
+    return TRUE;
+}
+
+word _pascal SSMetaDataArrayGetNumEntries(SSMetaStruc *ssm)
+{
+    SSMetaDataArrayRecord *rec;
+    MemHandle mh;
+    word n;
+
+    ECCheckSSMetaStruc(ssm);
+    rec = SSMetaGetDataArrayRecord(ssm, &mh);
+    ECCheckDataArrayRecord(rec);
+    n = rec->SSMDAR_numEntries;
+    VMUnlock(mh);
+    return n;
+}
+
+/* the next SSMetaDataArrayGetNextEntry gets the first entry */
+void _pascal SSMetaDataArrayResetEntryPointer(SSMetaStruc *ssm)
+{
+    SSMetaEntryDescriptor *d = SSMetaGetEntryDescriptor(ssm);
+
+    d->SSMED_ptr = NULL;
+    d->SSMED_size = 0;
+}
+
+/*
+ * The entry after the last one found (the first after a reset), locked;
+ * TRUE if there is none (the last one found stays locked then).
+ */
+Boolean SSMetaGetNextEntryLow(SSMetaStruc *ssm, SSMetaEntry **entry,
+			      word *size)
+{
+    SSMetaEntryDescriptor *d = SSMetaGetEntryDescriptor(ssm);
+    SSMetaDataArrayRecord *rec;
+    MemHandle mh;
+    Boolean none;
+    void *p;
+
+    if (!d->SSMED_ptr) {
+	rec = SSMetaGetDataArrayRecord(ssm, &mh);
+	ECCheckDataArrayRecord(rec);
+	(void) rec;
+	none = SSMetaLockDataArrayEntry(ssm, 0, entry, size);
+	VMUnlock(mh);
+    } else {
+	p = d->SSMED_ptr;
+	none = !HugeArrayNext(&p, size);
+	if (!none)
+	    *entry = p;
+    }
+    if (!none)
+	InitEntryDataFields(ssm, *entry, *size);
+    return none;
+}
+
+/* the entry of token (entries in token order); TRUE if there is none */
+Boolean SSMetaGetEntryByTokenLow(SSMetaStruc *ssm, word token,
+				 SSMetaEntry **entry, word *size)
+{
+    Boolean none;
+
+    ECCheckSSMetaStruc(ssm);
+    SSMetaDataArrayResetEntryPointer(ssm);
+    for (none = SSMetaGetNextEntryLow(ssm, entry, size); !none;
+	 none = SSMetaGetNextEntryLow(ssm, entry, size)) {
+	if ((sword) token < (sword) (*entry)->SSME_token) {
+	    none = TRUE;
+	    break;
+	}
+	if (token == (*entry)->SSME_token)
+	    break;
+    }
+    if (none)
+	UnlockIfEntryNotFound(ssm);
+    return none;
+}
+
+/* the entry of SSMDAS_row, SSMDAS_col (entries in row order) */
+Boolean SSMetaGetEntryByCoordLow(SSMetaStruc *ssm, SSMetaEntry **entry,
+				 word *size)
+{
+    sword row = (sword) ssm->SSMDAS_row, col = (sword) ssm->SSMDAS_col;
+    Boolean none;
+
+    ECCheckSSMetaStruc(ssm);
+    SSMetaDataArrayResetEntryPointer(ssm);
+    for (none = SSMetaGetNextEntryLow(ssm, entry, size); !none;
+	 none = SSMetaGetNextEntryLow(ssm, entry, size)) {
+	if (row < (sword) (*entry)->SSME_coordRow) {
+	    none = TRUE;
+	    break;
+	}
+	if (row > (sword) (*entry)->SSME_coordRow)
+	    continue;
+	if (col < (sword) (*entry)->SSME_coordCol) {
+	    none = TRUE;
+	    break;
+	}
+	if (col == (sword) (*entry)->SSME_coordCol)
+	    break;
+    }
+    if (none)
+	UnlockIfEntryNotFound(ssm);
+    return none;
+}
+
+/* entry n of the current data array, locked; TRUE if there is none */
+Boolean SSMetaGetNthEntryLow(SSMetaStruc *ssm, word n, SSMetaEntry **entry,
+			     word *size)
+{
+    SSMetaDataArrayRecord *rec;
+    MemHandle mh;
+    Boolean none;
+
+    ECCheckSSMetaStruc(ssm);
+    rec = SSMetaGetDataArrayRecord(ssm, &mh);
+    ECCheckDataArrayRecord(rec);
+    (void) rec;
+    none = SSMetaLockDataArrayEntry(ssm, n, entry, size);
+    VMUnlock(mh);
+    if (!none)
+	InitEntryDataFields(ssm, *entry, *size);
+    return none;
+}
+
+/* the last entry found in the current data array unlocked */
+void _pascal SSMetaDataArrayUnlock(SSMetaStruc *ssm)
+{
+    SSMetaEntryDescriptor *d = SSMetaGetEntryDescriptor(ssm);
+
+    if (d->SSMED_ptr)
+	HugeArrayUnlock(d->SSMED_ptr);
+    d->SSMED_ptr = NULL;
+    d->SSMED_size = 0;
+}
+
+#if ERROR_CHECK
+
+void ECCheckDataArrayRecord(const SSMetaDataArrayRecord *rec)
+{
+    EC_ERROR_IF(rec->SSMDAR_signature != SSMETA_DATA_ARRAY_RECORD_SIG,
+		SSMETA_BAD_DATA_ARRAY_RECORD);
+}
+
+void ECCheckSSMetaEntry(const SSMetaEntry *entry)
+{
+    EC_ERROR_IF(entry->SSME_signature != SSMETA_DATA_ENTRY_SIG,
+		SSMETA_BAD_ENTRY);
+}
+
+void ECCheckSSMetaStruc(const SSMetaStruc *ssm)
+{
+    EC_ERROR_IF(ssm->SSMDAS_signature != SSMETA_STRUC_SIG,
+		SSMETA_BAD_SSMETA_STRUC);
+}
+
+#endif

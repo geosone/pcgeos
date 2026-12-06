@@ -82,7 +82,17 @@ typedef ByteEnum SSMetaAddEntryFlags;
  * SSMetaDataArrayRecord:
  * used to track a data array
  */
-typedef struct {
+/*
+ * Port32 (Port32/ABI.md 13bk): the header block and the entries are in
+ * a VM file (the clipboard's or a document's), in the byte layout of
+ * DOS16: packed.
+ */
+#if defined(GEOS_PORT32) && defined(__GNUC__)
+#define SSMETA_PACKED	__attribute__((packed))
+#else
+#define SSMETA_PACKED
+#endif
+typedef struct SSMETA_PACKED {
     word	SSMDAR_signature;
     word	SSMDAR_numEntries;	/* num entries in the data array */
     word	SSMDAR_dataArrayLinkOffset;
@@ -91,7 +101,7 @@ typedef struct {
 /*
  *    	SSMetaHeaderBlock;
  */
-typedef	struct {
+typedef	struct SSMETA_PACKED {
     VMChainTree			SSMHB_vmChainTree;
     dword			SSMHB_cellLink;
     dword			SSMHB_styleLink;
@@ -110,7 +120,7 @@ typedef	struct {
 /*
  * SSMetaEntry
  */
-typedef struct {
+typedef struct SSMETA_PACKED {
     word	SSME_signature;		/* sig for error checking */
     word	SSME_entryDataSize;	/* size of entry data */
     word	SSME_token;		/* token (if there is one) */
@@ -119,6 +129,55 @@ typedef struct {
     word	SSME_newToken;		/* for use when pasting */
 } SSMetaEntry;
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: the SSMetaStruc is in memory only (no document data), so its
+ * pointers and handles have the host's size: SSMED_ptr and the other
+ * far pointers are pointers, the memory and file handles 32 bits, the
+ * source an optr.  SSMDAS_numEntries, which the asm had and this
+ * header lacked, is here.
+ */
+typedef struct {
+    void	*SSMED_ptr;
+    word	SSMED_size;
+} SSMetaEntryDescriptor;
+
+typedef struct {
+    ClipboardItemFlags	SSMDAS_transferItemFlags;
+    DataArraySpecifier	SSMDAS_dataArraySpecifier;
+    word	SSMDAS_row;
+    word	SSMDAS_col;
+    word	SSMDAS_token;
+    MemHandle	SSMDAS_handle;
+    void	*SSMDAS_newEntrySeg;	/* the new entry (the asm: segment) */
+    VMFileHandle	SSMDAS_vmFileHan;
+    VMBlockHandle	SSMDAS_hdrBlkVMHan;
+    VMBlockHandle	SSMDAS_tferItemHdrVMHan;
+    MemHandle	SSMDAS_tferItemMemHan;
+    MemHandle	SSMDAS_hdrBlkMemHan;
+    optr	SSMDAS_sourceID;
+    word	SSMDAS_scrapRows;
+    word	SSMDAS_scrapCols;
+    word	SSMDAS_signature;
+    SSMetaDataArrayRecord	*SSMDAS_dataArrayRecordPtr;
+    VMBlockHandle	SSMDAS_dataArrayBlkHan;
+    word	SSMDAS_numEntries;
+    SSMetaEntryDescriptor	SSMDAS_cellEntry;
+    SSMetaEntryDescriptor	SSMDAS_styleEntry;
+    SSMetaEntryDescriptor	SSMDAS_formatEntry;
+    SSMetaEntryDescriptor	SSMDAS_nameEntry;
+    SSMetaEntryDescriptor	SSMDAS_fieldEntry;
+    const void	*SSMDAS_entryDataAddr;
+    word	SSMDAS_entryDataSize;
+    MemHandle	SSMDAS_entryMemHan;
+    byte	SSMDAS_flag;
+    dword	SSMDAS_entryPos;
+    word	SSMDAS_startIndex;
+    word	SSMDAS_endIndex;
+    word	SSMDAS_checkIndex;
+    byte	SSMDAS_compFlag;
+} SSMetaStruc;
+#else
 typedef struct {
     dword	SSMED_ptr;
     word	SSMED_size;
@@ -190,7 +249,73 @@ typedef struct {
     byte    	SSMDAS_compFlag;	/* SSMetaBinSearchConditionType */
 
 } SSMetaStruc;
+#endif /* GEOS_PORT32 */
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: one routine for the asm's far routine and its C stub, with the
+ * stub's interface; the handles and the source are those of Port32.
+ * What the stubs did not pass is passed (SSMetaDataArrayGetNthEntry's N,
+ * SSMetaFormatCellText's entry); SSMetaSeeIfScrapPresent returns TRUE
+ * when there is NO scrap, as the stub did (the asm's carry).
+ */
+extern void _pascal SSMetaInitForStorage(SSMetaStruc *ssmStruc,
+					 VMFileHandle vmFileHan,
+					 optr sourceID);
+extern void _pascal SSMetaInitForRetrieval(SSMetaStruc *ssmStruc,
+					   VMFileHandle vmFileHan,
+					   VMBlockHandle ssmHdr);
+extern void _pascal SSMetaInitForCutCopy(SSMetaStruc *ssmStruc,
+					 ClipboardItemFlags flags,
+					 optr sourceID);
+extern void _pascal SSMetaDoneWithCutCopy(SSMetaStruc *ssmStruc);
+extern void _pascal SSMetaDoneWithCutCopyNoRegister(SSMetaStruc *ssmStruc);
+extern Boolean _pascal SSMetaInitForPaste(SSMetaStruc *ssmStruc,
+					  ClipboardItemFlags flags);
+extern void _pascal SSMetaDoneWithPaste(SSMetaStruc *ssmStruc);
+
+extern void _pascal SSMetaSetScrapSize(SSMetaStruc *ssmStruc,
+				       word numRows, word numCols);
+extern Boolean _pascal SSMetaDataArrayLocateOrAddEntry(SSMetaStruc *ssmStruc,
+						       word token,
+						       word entryDataSize,
+						       const void *entryData);
+extern void _pascal SSMetaDataArrayAddEntry(SSMetaStruc *ssmStruc,
+					    SSMetaAddEntryFlags flag,
+					    word entryDataSize,
+					    const void *entryData);
+
+extern Boolean _pascal SSMetaSeeIfScrapPresent(ClipboardItemFlags flags);
+extern void _pascal SSMetaGetScrapSize(SSMetaStruc *ssmStruc);
+extern word _pascal SSMetaDataArrayGetNumEntries(SSMetaStruc *ssmStruc);
+extern void _pascal SSMetaDataArrayResetEntryPointer(SSMetaStruc *ssmStruc);
+extern SSMetaEntry *_pascal SSMetaDataArrayGetFirstEntry(SSMetaStruc *ssmStruc);
+extern SSMetaEntry *_pascal SSMetaDataArrayGetNextEntry(SSMetaStruc *ssmStruc);
+extern SSMetaEntry *_pascal SSMetaDataArrayGetEntryByToken(SSMetaStruc *ssmStruc,
+							   word token);
+extern SSMetaEntry *_pascal SSMetaDataArrayGetEntryByCoord(SSMetaStruc *ssmStruc);
+extern SSMetaEntry *_pascal SSMetaDataArrayGetNthEntry(SSMetaStruc *ssmStruc,
+						       word N);
+extern void _pascal SSMetaDataArrayUnlock(SSMetaStruc *ssmStruc);
+extern word _pascal SSMetaGetNumberOfDataRecords(SSMetaStruc *ssmStruc);
+extern void _pascal SSMetaResetForDataRecords(SSMetaStruc *ssmStruc);
+extern char *_pascal SSMetaFieldNameLock(SSMetaStruc *ssmStruc,
+					 MemHandle *mHandle,
+					 word *dataLength);
+extern char *_pascal SSMetaDataRecordFieldLock(SSMetaStruc *ssmStruc,
+					       MemHandle *mHandle,
+					       word *dataLength);
+extern void _pascal SSMetaFieldNameUnlock(SSMetaStruc *ssmStruc,
+					  MemHandle mHandle);
+extern void _pascal SSMetaDataRecordFieldUnlock(SSMetaStruc *ssmStruc,
+						MemHandle mHandle);
+/* the text of the cell in entry (entrySize bytes with the SSMetaEntry) */
+extern char *_pascal SSMetaFormatCellText(SSMetaStruc *ssmStruc,
+					  SSMetaEntry *entry,
+					  word entrySize,
+					  MemHandle *mHandle,
+					  word *dataLength);
+#else
 /*
  * initialization routines
  */
@@ -275,6 +400,8 @@ extern char *_pascal 		SSMetaFormatCellText(SSMetaStruc *ssmStruc,
 					 word *dataLength);	/* XXX 1/25/05 jfh - This prototype is incomplete.
 													Needs pointer to an entry structure &
 													size.  Won't fix since not needed in GOC */
+#endif /* GEOS_PORT32 */
+
 #ifdef __HIGHC__
 
 pragma Alias(SSMetaInitForStorage, "SSMETAINITFORSTORAGE");

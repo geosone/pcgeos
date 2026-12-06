@@ -16,6 +16,7 @@ add_subdirectory(Compress)
 add_subdirectory(AnsiC)
 add_subdirectory(Cell)
 add_subdirectory(Parse)
+add_subdirectory(SSMeta)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in
 # C yet; those in C add their own.

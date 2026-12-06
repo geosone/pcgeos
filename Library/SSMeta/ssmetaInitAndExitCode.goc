@@ -1,0 +1,214 @@
+/*
+ * ssmetaInitAndExitCode.goc -- after ssmetaInitAndExitCode.asm: the
+ * SSMetaStruc set up for storing a scrap (in a VM file or on the
+ * clipboard) or for reading one, and the clipboard item made or given
+ * back.
+ */
+@include <stdapp.goh>
+#include <geoworks.h>
+#include <string.h>
+#include <stddef.h>
+#include "ssmetaInt.h"
+
+/* the name of the clipboard item (ssmetaStrings.ui, "localize not") */
+#if DBCS_GEOS
+static const TCHAR ssmetaScrapName[] = "SSheet V1.0/DB";
+#else
+static const char ssmetaScrapName[] = "Spreadsheet Scrap V1.0";
+#endif
+
+#define SSM_FORMAT_ID \
+    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_SPREADSHEET)
+
+/* InitSSMetaStruc: zeroed but for the signature */
+void SSMetaInitStruc(SSMetaStruc *ssm)
+{
+    memset(ssm, 0, sizeof *ssm);
+    ssm->SSMDAS_signature = SSMETA_STRUC_SIG;
+}
+
+/*
+ * InitSSMetaDataArrayRecord: a data array (an empty huge array of
+ * variable sized elements) for the record of spec, its link at
+ * linkOffset in the header block (locked at hdr).
+ */
+static void InitDataArrayRecord(SSMetaStruc *ssm, SSMetaHeaderBlock *hdr,
+				DataArraySpecifier spec, word linkOffset)
+{
+    SSMetaDataArrayRecord *rec = &hdr->SSMHB_cellData + spec;
+    byte *link = (byte *) hdr + linkOffset;
+    VMBlockHandle ha;
+
+    ssm->SSMDAS_dataArraySpecifier = spec;
+    rec->SSMDAR_signature = SSMETA_DATA_ARRAY_RECORD_SIG;
+    rec->SSMDAR_numEntries = 0;
+    ha = HugeArrayCreate(ssm->SSMDAS_vmFileHan, 0, 0);
+    rec->SSMDAR_dataArrayLinkOffset = linkOffset;
+    link[0] = link[1] = 0;
+    link[2] = (byte) ha;
+    link[3] = (byte) (ha >> 8);
+}
+
+/*
+ * InitSSMetaHeaderBlock: the header block (a VM chain tree of the five
+ * data arrays) in the struc's VM file
+ */
+void SSMetaInitHeaderBlock(SSMetaStruc *ssm)
+{
+    SSMetaHeaderBlock *hdr;
+    MemHandle mh;
+    DataArraySpecifier spec;
+
+    ECCheckSSMetaStruc(ssm);
+    ssm->SSMDAS_hdrBlkVMHan = VMAlloc(ssm->SSMDAS_vmFileHan,
+				      sizeof(SSMetaHeaderBlock), 0);
+    hdr = VMLock(ssm->SSMDAS_vmFileHan, ssm->SSMDAS_hdrBlkVMHan, &mh);
+    hdr->SSMHB_vmChainTree.VMCT_meta.VMC_next = VM_CHAIN_TREE;
+    hdr->SSMHB_vmChainTree.VMCT_offset = offsetof(SSMetaHeaderBlock,
+						  SSMHB_cellLink);
+    hdr->SSMHB_vmChainTree.VMCT_count = SSMETA_NUM_SPECIFIERS;
+    for (spec = DAS_CELL; spec < SSMETA_NUM_SPECIFIERS; spec++)
+	InitDataArrayRecord(ssm, hdr, spec,
+			    (word) (offsetof(SSMetaHeaderBlock, SSMHB_cellLink)
+				    + spec * sizeof(dword)));
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+void _pascal SSMetaInitForStorage(SSMetaStruc *ssm, VMFileHandle vmFileHan,
+				  optr sourceID)
+{
+    SSMetaInitStruc(ssm);
+    ssm->SSMDAS_vmFileHan = vmFileHan;
+    ssm->SSMDAS_sourceID = sourceID;
+    SSMetaInitHeaderBlock(ssm);
+}
+
+/* the scrap of the header block ssmHdr of vmFileHan, without the clipboard */
+void _pascal SSMetaInitForRetrieval(SSMetaStruc *ssm, VMFileHandle vmFileHan,
+				    VMBlockHandle ssmHdr)
+{
+    SSMetaHeaderBlock *hdr;
+    MemHandle mh;
+
+    SSMetaInitStruc(ssm);
+    ssm->SSMDAS_vmFileHan = vmFileHan;
+    ssm->SSMDAS_hdrBlkVMHan = ssmHdr;
+    hdr = SSMetaLockHeaderBlk(ssm, &mh);
+    ssm->SSMDAS_scrapRows = hdr->SSMHB_scrapRows;
+    ssm->SSMDAS_scrapCols = hdr->SSMHB_scrapCols;
+    VMUnlock(mh);
+}
+
+/* a scrap in the clipboard file; SSMetaDoneWithCutCopy makes it the item */
+void _pascal SSMetaInitForCutCopy(SSMetaStruc *ssm, ClipboardItemFlags flags,
+				  optr sourceID)
+{
+    SSMetaInitStruc(ssm);
+    ssm->SSMDAS_transferItemFlags = flags;
+    ssm->SSMDAS_sourceID = sourceID;
+    ssm->SSMDAS_vmFileHan = ClipboardGetClipboardFile();
+    SSMetaInitHeaderBlock(ssm);
+}
+
+/*
+ * The clipboard's item (flags: normal or quick) if it has a spreadsheet
+ * scrap: TRUE then.  The item is held until SSMetaDoneWithPaste, also
+ * when it has no scrap; the asm set SSMDAS_tferItemHdrVMHan only for a
+ * scrap, so that SSMetaDoneWithPaste did not give such an item back.
+ */
+Boolean _pascal SSMetaInitForPaste(SSMetaStruc *ssm, ClipboardItemFlags flags)
+{
+    ClipboardQueryArgs qa;
+    ClipboardRequestArgs ra;
+    SSMetaHeaderBlock *hdr;
+    MemHandle mh;
+    VMBlockHandle hb;
+    optr source;
+
+    ClipboardQueryItem(flags, &qa);
+    SSMetaInitStruc(ssm);
+    ssm->SSMDAS_vmFileHan = FileFromTransferBlockID(qa.CQA_header);
+    ssm->SSMDAS_tferItemHdrVMHan = BlockFromTransferBlockID(qa.CQA_header);
+    source = ClipboardGetItemInfo(qa.CQA_header);
+    if (!qa.CQA_numFormats)
+	return FALSE;
+    ClipboardRequestItemFormat(SSM_FORMAT_ID, qa.CQA_header, &ra);
+    hb = (VMBlockHandle) (ra.CRA_data >> 16);
+    if (!hb)
+	return FALSE;
+    ssm->SSMDAS_hdrBlkVMHan = hb;
+    ssm->SSMDAS_sourceID = source;
+    hdr = SSMetaLockHeaderBlk(ssm, &mh);
+    ssm->SSMDAS_scrapRows = hdr->SSMHB_scrapRows;
+    ssm->SSMDAS_scrapCols = hdr->SSMHB_scrapCols;
+    VMUnlock(mh);
+    return TRUE;
+}
+
+/* the ClipboardItemHeader of the scrap, not registered */
+void _pascal SSMetaDoneWithCutCopyNoRegister(SSMetaStruc *ssm)
+{
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+
+    ECCheckSSMetaStruc(ssm);
+    ssm->SSMDAS_tferItemHdrVMHan = VMAlloc(ssm->SSMDAS_vmFileHan,
+					   sizeof(ClipboardItemHeader), 0);
+    cih = VMLock(ssm->SSMDAS_vmFileHan, ssm->SSMDAS_tferItemHdrVMHan, &mh);
+    ssm->SSMDAS_tferItemMemHan = mh;
+    memset(cih, 0, sizeof *cih);
+    cih->CIH_owner = ConstructOptr(OptrToHandle(ssm->SSMDAS_sourceID), 0);
+    cih->CIH_sourceID = ssm->SSMDAS_sourceID;
+    cih->CIH_flags = 0;
+    cih->CIH_reserved = 0;
+    cih->CIH_formatCount = 1;
+    cih->CIH_formats[0].CIFI_format = SSM_FORMAT_ID;
+    cih->CIH_formats[0].CIFI_vmChain = (VMChain) ssm->SSMDAS_hdrBlkVMHan << 16;
+    EC_ERROR_IF(sizeof ssmetaScrapName > sizeof cih->CIH_name,
+		SSMETA_CLIPNAME_TOO_LONG);
+    memcpy(cih->CIH_name, ssmetaScrapName, sizeof ssmetaScrapName);
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/* the scrap made the clipboard's item */
+void _pascal SSMetaDoneWithCutCopy(SSMetaStruc *ssm)
+{
+    SSMetaDoneWithCutCopyNoRegister(ssm);
+    ClipboardRegisterItem(BlockIDFromFileAndBlock(ssm->SSMDAS_vmFileHan,
+						  ssm->SSMDAS_tferItemHdrVMHan),
+			  ssm->SSMDAS_transferItemFlags);
+}
+
+/*
+ * The item of SSMetaInitForPaste given back.  The asm's C stub called
+ * SSMetaInitForCutCopy instead (a slip); this is the asm's routine.
+ */
+void _pascal SSMetaDoneWithPaste(SSMetaStruc *ssm)
+{
+    ECCheckSSMetaStruc(ssm);
+    ClipboardDoneWithItem(BlockIDFromFileAndBlock(ssm->SSMDAS_vmFileHan,
+						  ssm->SSMDAS_tferItemHdrVMHan));
+#if ERROR_CHECK
+    ssm->SSMDAS_vmFileHan = 0;
+    ssm->SSMDAS_tferItemHdrVMHan = 0;
+    ssm->SSMDAS_hdrBlkVMHan = 0;
+#endif
+}
+
+/*
+ * Whether there is NO spreadsheet scrap on the clipboard: TRUE then, as
+ * the C stub returned the asm's carry.
+ */
+Boolean _pascal SSMetaSeeIfScrapPresent(ClipboardItemFlags flags)
+{
+    ClipboardQueryArgs qa;
+    Boolean none = TRUE;
+
+    ClipboardQueryItem(flags, &qa);
+    if (qa.CQA_numFormats)
+	none = ClipboardTestItemFormat(qa.CQA_header, SSM_FORMAT_ID);
+    ClipboardDoneWithItem(qa.CQA_header);
+    return none;
+}

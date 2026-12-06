@@ -1,0 +1,77 @@
+#
+# The spreadsheet meta library (ssmeta.lib) in C, beside the asm
+# (ssmeta.gp for the 16-bit build).  The entries keep the numbers of
+# ssmeta.gp: the asm had a far routine (SSMetaInitForStorage, ...) and a
+# C stub (SSMETAINITFORSTORAGE, ...); on Port32 both are the C routine of
+# CInclude/ssmeta.h, exported under the asm's names ("as").
+#
+name ssmeta.lib
+
+library geos
+library ui
+library math
+
+type	library, single
+
+longname	"SSheet Meta Library"
+tokenchars	"SSMT"
+tokenid		0
+
+entry SSMetaEntryRoutine
+
+export	SSMetaInitForStorage
+export	SSMetaInitForRetrieval
+export	SSMetaInitForCutCopy
+export	SSMetaDoneWithCutCopy
+export	SSMetaInitForPaste
+export	SSMetaDoneWithPaste
+export	SSMetaSetScrapSize
+export	SSMetaDataArrayLocateOrAddEntry
+export	SSMetaDataArrayAddEntry
+export	SSMetaSeeIfScrapPresent
+export	SSMetaGetScrapSize
+export	SSMetaDataArrayGetNumEntries
+export	SSMetaDataArrayResetEntryPointer
+export	SSMetaDataArrayGetFirstEntry
+export	SSMetaDataArrayGetNextEntry
+export	SSMetaDataArrayGetEntryByToken
+export	SSMetaDataArrayGetEntryByCoord
+export	SSMetaDataArrayGetNthEntry
+export	SSMetaDataArrayUnlock
+export	SSMetaInitForStorage as SSMETAINITFORSTORAGE
+export	SSMetaInitForRetrieval as SSMETAINITFORRETRIEVAL
+export	SSMetaInitForCutCopy as SSMETAINITFORCUTCOPY
+export	SSMetaDoneWithCutCopy as SSMETADONEWITHCUTCOPY
+export	SSMetaInitForPaste as SSMETAINITFORPASTE
+export	SSMetaDoneWithPaste as SSMETADONEWITHPASTE
+export	SSMetaSetScrapSize as SSMETASETSCRAPSIZE
+export	SSMetaDataArrayLocateOrAddEntry as SSMETADATAARRAYLOCATEORADDENTRY
+export	SSMetaDataArrayAddEntry as SSMETADATAARRAYADDENTRY
+export	SSMetaSeeIfScrapPresent as SSMETASEEIFSCRAPPRESENT
+export	SSMetaGetScrapSize as SSMETAGETSCRAPSIZE
+export	SSMetaDataArrayGetNumEntries as SSMETADATAARRAYGETNUMENTRIES
+export	SSMetaDataArrayResetEntryPointer as SSMETADATAARRAYRESETENTRYPOINTER
+export	SSMetaDataArrayGetFirstEntry as SSMETADATAARRAYGETFIRSTENTRY
+export	SSMetaDataArrayGetNextEntry as SSMETADATAARRAYGETNEXTENTRY
+export	SSMetaDataArrayGetEntryByToken as SSMETADATAARRAYGETENTRYBYTOKEN
+export	SSMetaDataArrayGetEntryByCoord as SSMETADATAARRAYGETENTRYBYCOORD
+export	SSMetaDataArrayGetNthEntry as SSMETADATAARRAYGETNTHENTRY
+export	SSMetaDataArrayUnlock as SSMETADATAARRAYUNLOCK
+export	SSMetaGetNumberOfDataRecords as SSMETAGETNUMBEROFDATARECORDS
+export	SSMetaResetForDataRecords as SSMETARESETFORDATARECORDS
+export	SSMetaFieldNameLock as SSMETAFIELDNAMELOCK
+export	SSMetaFieldNameUnlock as SSMETAFIELDNAMEUNLOCK
+export	SSMetaDataRecordFieldLock as SSMETADATARECORDFIELDLOCK
+export	SSMetaDataRecordFieldUnlock as SSMETADATARECORDFIELDUNLOCK
+export	SSMetaFormatCellText as SSMETAFORMATCELLTEXT
+
+export	SSMetaGetNumberOfDataRecords
+export	SSMetaResetForDataRecords
+export	SSMetaFieldNameLock
+export	SSMetaFieldNameUnlock
+export	SSMetaDataRecordFieldLock
+export	SSMetaDataRecordFieldUnlock
+export	SSMetaFormatCellText
+
+export	SSMetaDoneWithCutCopyNoRegister
+export	SSMetaDoneWithCutCopyNoRegister as SSMETADONEWITHCUTCOPYNOREGISTER

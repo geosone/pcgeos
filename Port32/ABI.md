@@ -10516,6 +10516,61 @@ Port32:
   (`CT_CREATE_CELL`, `CT_EMPTY_CELL`), a list of 1100 entries over two
   DB items, `ParserForeachToken`/`Reference`.
 
+## 13bk. The spreadsheet meta library (`Library/SSMeta`)
+
+- **Where:** one `.goc` file per asm file (`.goc` for the clipboard's
+  types): `ssmetaManager.goc` (the entry), `ssmetaInitAndExitCode.goc`
+  (the struc and header block set up, the clipboard item made, held and
+  given back), `ssmetaMain.goc` (the data arrays: entries added, found,
+  walked; the error checks), `ssmetaUtils.goc` (the header block and the
+  current data array), `ssmetaDataRecord.goc` (the scrap as data
+  records), `ssmetaC.goc` (what the C stubs did beyond calling the asm),
+  `ssmetaInt.h`; `ssmeta32.gp` keeps the entry numbers of `ssmeta.gp`,
+  the asm's far routine and C stub are one C routine, exported under
+  both names ("as").
+- **Data compatibility.** A scrap is DOS16 data in a VM file: the header
+  block (`SSMetaHeaderBlock`, 60 bytes: the VM chain tree, five links to
+  the huge arrays at 6 + 4n, the five `SSMetaDataArrayRecord`s at
+  26 + 6n, the size at 56) and the 12-byte `SSMetaEntry` of each element
+  are packed under `GEOS_PORT32` (`SSMETA_PACKED`, `ssmeta.h`). The cell
+  data of the entries is the spreadsheet's: the data record routines
+  read the `CellCommon`, `CellFormula`, `CellAttrs` (`CA_format` at 25)
+  and `FieldInfoBlock` fields by their DOS16 byte offsets
+  (`ssmetaInt.h`); a user's format entry is a `FormatParams` (13bh).
+- **`SSMetaStruc` is no document data:** under `GEOS_PORT32` its far
+  pointers are pointers, its handles 32 bits, `SSMDAS_sourceID` an optr;
+  it has `SSMDAS_numEntries`, which the asm had and the C header lacked.
+- **Interfaces (`ssmeta.h` under `GEOS_PORT32`):** the stubs' (NULL or
+  a Boolean for the asm's carry), with Port32's handles;
+  `SSMetaInitForRetrieval` takes a `VMBlockHandle`;
+  `SSMetaDataArrayGetNthEntry` takes N (the stub did not pass it on);
+  `SSMetaFormatCellText(ssm, entry, entrySize, MemHandle *, word *)`
+  takes the entry (the stub passed none, "won't fix");
+  `SSMetaFieldNameUnlock`/`SSMetaDataRecordFieldUnlock` take a
+  `MemHandle`. `SSMetaSeeIfScrapPresent` returns TRUE when there is NO
+  scrap, as the stub did (GeoDex/CDex relies on it);
+  `SSMetaDataArrayLocateOrAddEntry` TRUE if the entry was there.
+- **Kept quirks:** the comparisons of tokens, rows and columns are
+  signed; LocateOrAddEntry searches with the token passed but adds with
+  `SSMDAS_token`; a number that formats to nothing (a NaN) leaves its
+  cell entry locked.
+- **Not kept:** the stub of `SSMetaDoneWithPaste` called
+  `SSMetaInitForCutCopy`, that of `SSMetaDataRecordFieldUnlock` did not
+  free the block: the asm's routines are used. A search that found
+  nothing left `SSMED_ptr` set to the block it had unlocked (a later
+  `SSMetaDataArrayUnlock` unlocked it again): it is cleared.
+  `SSMetaInitForPaste` remembers the item's header also when it has no
+  scrap, so that `SSMetaDoneWithPaste` gives it back (the asm kept it
+  held). The data array record's count is dirtied with its block; a new
+  entry's `SSME_newToken` is 0 (the asm left it as the block had it).
+- **Tests:** `library.ssmeta` (the header block's bytes; entries in row
+  order, token order by the binary search over several huge array
+  blocks, at the end, from a passed position; found and not found; the
+  data records with field names from the first row and from DAS_FIELD,
+  text, constant and formula cells formatted as math.geo formats them;
+  the file reopened; the clipboard: no scrap, cut and paste, a header
+  not registered).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

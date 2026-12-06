@@ -1,0 +1,248 @@
+/*
+ * ssmetaDataRecord.goc -- after ssmetaDataRecord.asm: a scrap read as
+ * data records (rows of cells, the fields its columns), as a database
+ * does.  The field names are the DAS_FIELD entries (FieldInfoBlocks) or
+ * else the first row of cells.  A field's text is in its entry, or in a
+ * block of its own for a number (formatted with the cell's format).
+ *
+ * Kept from the asm: a number that formats to nothing (a NaN) leaves
+ * its cell entry locked, with no text.
+ */
+@include <stdapp.goh>
+#include <math.h>
+#include <localize.h>
+#include <string.h>
+#include "ssmetaInt.h"
+
+/* CheckHasFieldNames: whether there are DAS_FIELD entries */
+static Boolean HasFieldNames(SSMetaStruc *ssm)
+{
+    DataArraySpecifier spec = ssm->SSMDAS_dataArraySpecifier;
+    word n;
+
+    ssm->SSMDAS_dataArraySpecifier = DAS_FIELD;
+    n = SSMetaDataArrayGetNumEntries(ssm);
+    ssm->SSMDAS_dataArraySpecifier = spec;
+    return n != 0;
+}
+
+/*
+ * The number of data records: the rows, without the first if it holds
+ * the field names; 0 for an empty scrap (the asm's carry)
+ */
+word _pascal SSMetaGetNumberOfDataRecords(SSMetaStruc *ssm)
+{
+    word n = ssm->SSMDAS_scrapRows;
+
+    if (n && !HasFieldNames(ssm))
+	n--;
+    return n;
+}
+
+/* SSMDAS_row, SSMDAS_col at the first field of the first data record */
+void _pascal SSMetaResetForDataRecords(SSMetaStruc *ssm)
+{
+    ssm->SSMDAS_row = 0;
+    ssm->SSMDAS_col = 0;
+    if (!HasFieldNames(ssm))
+	ssm->SSMDAS_row++;
+}
+
+/* GetFormatToken: the format of the style (attribute) token attrs */
+static Boolean GetFormatToken(SSMetaStruc *ssm, word attrs, word *format)
+{
+    DataArraySpecifier spec = ssm->SSMDAS_dataArraySpecifier;
+    SSMetaEntry *e;
+    word size;
+    Boolean none;
+
+    ssm->SSMDAS_dataArraySpecifier = DAS_STYLE;
+    none = SSMetaGetEntryByTokenLow(ssm, attrs, &e, &size);
+    if (!none) {
+	*format = SSM_GET_WORD((byte *) (e + 1) + SSM_CA_FORMAT);
+	SSMetaDataArrayUnlock(ssm);
+    }
+    ssm->SSMDAS_dataArraySpecifier = spec;
+    return none;
+}
+
+/*
+ * GetUserFormat: the FloatFloatToAsciiParams of the user's format token
+ * (a DAS_FORMAT entry, its FormatParams) into ffa; left as it is if
+ * there is none
+ */
+static void GetUserFormat(SSMetaStruc *ssm, word format, FFA_stackFrame *ffa)
+{
+    DataArraySpecifier spec = ssm->SSMDAS_dataArraySpecifier;
+    SSMetaEntry *e;
+    word size;
+
+    ssm->SSMDAS_dataArraySpecifier = DAS_FORMAT;
+    if (!SSMetaGetEntryByTokenLow(ssm, format, &e, &size)) {
+	memcpy(&ffa->FFA_float.FFA_params, e + 1,
+	       sizeof(FloatFloatToAsciiParams));
+	SSMetaDataArrayUnlock(ssm);
+    }
+    ssm->SSMDAS_dataArraySpecifier = spec;
+}
+
+/* AllocNumberBlock: a locked block for a formatted number */
+static MemHandle AllocNumberBlock(TCHAR **buf)
+{
+    MemHandle mh = MemAlloc(FLOAT_TO_ASCII_HUGE_BUF_LEN * sizeof(TCHAR),
+			    HF_SWAPABLE, HAF_STANDARD_NO_ERR_LOCK);
+
+    *buf = MemDeref(mh);
+    return mh;
+}
+
+/*
+ * FormatNumberIntoBlock: the number at num (of a cell with the
+ * attributes attrs) formatted into a block of its own; TRUE if it
+ * formats to nothing (no block then)
+ */
+static Boolean FormatNumberIntoBlock(SSMetaStruc *ssm, word attrs,
+				     const byte *num, char **text,
+				     word *len, MemHandle *mh)
+{
+    FloatNum n;
+    FFA_stackFrame ffa;
+    word format, chars;
+    TCHAR *buf;
+
+    memcpy(&n, num, sizeof n);
+    if (GetFormatToken(ssm, attrs, &format))
+	format = FORMAT_ID_GENERAL;
+    if (format >= FORMAT_ID_PREDEF) {
+	*mh = AllocNumberBlock(&buf);
+	chars = FloatFormatNumber(format, 0, 0, &n, buf);
+    } else {
+	/* UserFormatNumber */
+	memset(&ffa, 0, sizeof ffa);
+	GetUserFormat(ssm, format, &ffa);
+	*mh = AllocNumberBlock(&buf);
+	ffa.FFA_float.FFA_params.formatFlags |= FFAF_FROM_ADDR;
+	chars = FloatFloatToAscii(&ffa, buf, &n);
+    }
+    if (!chars) {
+	MemFree(*mh);
+	*mh = 0;
+	*len = 0;
+	return TRUE;
+    }
+    *len = (word) (chars * sizeof(TCHAR));
+    *text = (char *) buf;
+    return FALSE;
+}
+
+/*
+ * The text of the cell in entry (entrySize bytes): in the entry (text,
+ * a formula's text result) or in a block (*mh, a number); not null
+ * terminated, *size bytes.  TRUE if it has none (an empty cell, an
+ * error: the entry is unlocked then).
+ */
+Boolean SSMetaFormatCellTextLow(SSMetaStruc *ssm, SSMetaEntry *entry,
+				word entrySize, char **text, word *size,
+				MemHandle *mh)
+{
+    byte *cell = (byte *) (entry + 1);
+    byte type = cell[SSM_CC_TYPE];
+
+    (void) entrySize;
+    EC_ERROR_IF(type >= SSM_CT_LAST, SSMETA_BAD_CELL_TYPE);
+    *mh = 0;
+    switch (type) {
+    case SSM_CT_TEXT:
+	*text = (char *) cell + SSM_CELL_COMMON_SIZE;
+	*size = LocalStringSize(*text);
+	return FALSE;
+    case SSM_CT_CONSTANT:
+	return FormatNumberIntoBlock(ssm, SSM_GET_WORD(cell + SSM_CC_ATTRS),
+				     cell + SSM_CELL_COMMON_SIZE, text, size,
+				     mh);
+    case SSM_CT_FORMULA:
+	if (cell[SSM_CF_RETURN] == SSM_RT_VALUE)
+	    return FormatNumberIntoBlock(ssm,
+					 SSM_GET_WORD(cell + SSM_CC_ATTRS),
+					 cell + SSM_CF_CURRENT, text, size,
+					 mh);
+	if (cell[SSM_CF_RETURN] == SSM_RT_TEXT) {
+	    *text = (char *) cell + SSM_CF_FORMULA +
+		SSM_GET_WORD(cell + SSM_CF_FORMULA_SIZE);
+	    *size = SSM_GET_WORD(cell + SSM_CF_CURRENT);
+	    return FALSE;
+	}
+	break;
+    }
+    /* FormatEmptyCell */
+    SSMetaDataArrayUnlock(ssm);
+    return TRUE;
+}
+
+/*
+ * The field SSMDAS_col of the data record SSMDAS_row (the cell there);
+ * TRUE if it has none
+ */
+Boolean SSMetaDataRecordFieldLockLow(SSMetaStruc *ssm, char **text,
+				     word *size, MemHandle *mh)
+{
+    SSMetaEntry *e;
+    word esize;
+
+    *mh = 0;
+    if (SSMetaGetEntryByCoordLow(ssm, &e, &esize))
+	return TRUE;
+    return SSMetaFormatCellTextLow(ssm, e, esize, text, size, mh);
+}
+
+/* the name of the field SSMDAS_col; TRUE if it has none */
+Boolean SSMetaFieldNameLockLow(SSMetaStruc *ssm, char **text, word *size,
+			       MemHandle *mh)
+{
+    DataArraySpecifier spec;
+    SSMetaEntry *e;
+    word esize, row;
+    Boolean none;
+
+    if (!HasFieldNames(ssm)) {
+	row = ssm->SSMDAS_row;
+	ssm->SSMDAS_row = 0;
+	none = SSMetaDataRecordFieldLockLow(ssm, text, size, mh);
+	ssm->SSMDAS_row = row;
+	return none;
+    }
+    spec = ssm->SSMDAS_dataArraySpecifier;
+    ssm->SSMDAS_dataArraySpecifier = DAS_FIELD;
+    *mh = 0;
+    none = SSMetaGetNthEntryLow(ssm, ssm->SSMDAS_col, &e, &esize);
+    if (!none) {
+	*text = (char *) (e + 1) + SSM_FIB_FIELD_NAME;
+	*size = LocalStringSize(*text);
+    }
+    ssm->SSMDAS_dataArraySpecifier = spec;
+    return none;
+}
+
+/* a field name of SSMetaFieldNameLock released (and its block freed) */
+void _pascal SSMetaFieldNameUnlock(SSMetaStruc *ssm, MemHandle mHandle)
+{
+    DataArraySpecifier spec = ssm->SSMDAS_dataArraySpecifier;
+
+    if (HasFieldNames(ssm))
+	ssm->SSMDAS_dataArraySpecifier = DAS_FIELD;
+    SSMetaDataArrayUnlock(ssm);
+    ssm->SSMDAS_dataArraySpecifier = spec;
+    if (mHandle)
+	MemFree(mHandle);
+}
+
+/*
+ * A field of SSMetaDataRecordFieldLock released and its block freed (the
+ * asm's routine; its C stub did not free the block)
+ */
+void _pascal SSMetaDataRecordFieldUnlock(SSMetaStruc *ssm, MemHandle mHandle)
+{
+    SSMetaDataArrayUnlock(ssm);
+    if (mHandle)
+	MemFree(mHandle);
+}
