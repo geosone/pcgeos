@@ -90,6 +90,7 @@ typedef ByteFlags SysDrawMask;
 /* Record for ImageFlags */
 
 typedef ByteFlags ImageFlags;
+#define IF_IGNORE_MASK 0x10	/* all pixels, regardless of the mask */
 #define	IF_BORDER   0x08
 #define IF_BITSIZE  0x07
 
@@ -2003,6 +2004,13 @@ extern Handle 	/*XXX*/
 
 extern void 	/*XXX*/
     _pascal GrSetVMFile(GStateHandle gstate, VMFileHandle vmFile);
+
+#ifdef GEOS_PORT32
+/* the gstate made the update gstate of its window; returns the one
+ * there before (the passed one if the gstate has no window) */
+extern GStateHandle
+    _pascal GrSetUpdateGState(GStateHandle gstate);
+#endif
 
 extern Boolean 	    	/*XXX*/
     _pascal GrTestPointInPath(GStateHandle gstate, word xPos, word yPos,

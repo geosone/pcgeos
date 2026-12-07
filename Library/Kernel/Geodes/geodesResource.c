@@ -140,3 +140,21 @@ Boolean GeodeReloadResource(MemHandle mh)
 	ObjRelocateObjBlock(mh, VMRT_RELOCATE_FROM_RESOURCE);
     return TRUE;
 }
+
+/* Port32: the exported entry of a library by its name (.gp export or
+ * "as" name), NULL if it has none.  The asm read such data (the header
+ * of a translation library, say) from the geode file, which on Port32
+ * is a host module. */
+const void *LibrarySymbol(GeodeHandle lib, const char *name);
+
+void *GeodeFindExport(GeodeHandle gh, const char *name)
+{
+    const void *a;
+
+    GeodeLock();
+    if (!GeodeCoreOf(gh))
+	KernelFatal(GEODE_NOT_LOADED);
+    a = LibrarySymbol(gh, name);
+    GeodeUnlock();
+    return (void *) a;
+}

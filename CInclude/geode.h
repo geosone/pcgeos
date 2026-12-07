@@ -130,6 +130,12 @@ typedef enum /* word */ {
 extern word	/*XXX*/
     _pascal GeodeGetInfo(GeodeHandle gh, GeodeGetInfoType info, void *buf);
 
+#ifdef GEOS_PORT32
+/* the exported entry of a loaded geode by its name, NULL if none */
+extern void *
+    _pascal GeodeFindExport(GeodeHandle gh, const char *name);
+#endif
+
 /***/
 
 extern GeodeHandle	/*XXX*/

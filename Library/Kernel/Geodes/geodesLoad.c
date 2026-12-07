@@ -253,7 +253,7 @@ static const KernelExport hostExports[] = {
 
 /* what library `lib' exports by that name: an export "as" the name, or
  * a symbol of the module that is one of its exported entries */
-static const void *LibrarySymbol(GeodeHandle lib, const char *name)
+const void *LibrarySymbol(GeodeHandle lib, const char *name)
 {
     const GeosModuleInfo *info = INFO(CORE(lib));
     const void *a;

@@ -2600,3 +2600,10 @@ export FONTDRCHARDATASIZE
 #
 incminor GreyTextDriver
 export GrSetGreyTextDriver
+
+#
+# A library's export by name (Port32; the data a 16-bit library kept in
+# its geode file, e.g. a translation library's header).
+#
+incminor GeodeFindExport
+export GeodeFindExport

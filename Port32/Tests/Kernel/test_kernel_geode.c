@@ -11,7 +11,7 @@
  *   - load errors: no such geode, attributes, protocol, a library that
  *     is not there, a second launch of a single-launchable process;
  *   - GeodeUseLibrary: LCT_ATTACH and LCT_NEW_CLIENT, GeodeGetInfo,
- *     GeodeFind, ProcGetLibraryEntry;
+ *     GeodeFind, ProcGetLibraryEntry, GeodeFindExport;
  *   - geode private data (GeodePrivAlloc/Read/Write/Free), freed with
  *     the process; the window variables of a geode (winGeode.c) in it;
  *   - GeodeLoad of the process: its imports from the kernel and from
@@ -191,6 +191,11 @@ int main(int argc, char **argv)
     Check(GeodeGetInfo(lib, GGIT_GEODE_REF_COUNT, NULL) == 1, "ref count 1");
     add = (int (*)(int, int)) ProcGetLibraryEntry(lib, 0);
     Check(add && add(2, 3) == 5, "exported routine");
+    Check(GeodeFindExport(lib, "KGLibAdd") == (void *) add,
+	  "export by name");
+    Check(GeodeFindExport(lib, "KGLibCalls") == ProcGetLibraryEntry(lib, 1),
+	  "export by its \"as\" name");
+    Check(!GeodeFindExport(lib, "KGLibNone"), "no such export");
     calls = ((KGLibCallCounts *(*)(void)) ProcGetLibraryEntry(lib, 1))();
     Check(calls->KGLC_calls[LCT_ATTACH] == 1, "LCT_ATTACH");
     Check(calls->KGLC_calls[LCT_NEW_CLIENT] == 1 &&

@@ -399,3 +399,25 @@ void GrShiftMask(GState *gs, DrawMask m, byte xShift, byte yShift)
 	m[y] = (byte) (dx ? (b >> dx) | (b << (8 - dx)) : b);
     }
 }
+
+/* GrSetUpdateGState: the gstate into its window's W_updateState; the
+ * one there before returned.  Without a window (the asm's carry) the
+ * passed gstate comes back, as di stayed. */
+GStateHandle GrSetUpdateGState(GStateHandle gstate)
+{
+    WindowHandle wh;
+    Window *w;
+    GStateHandle old;
+
+    WinTreeP();
+    w = WinLockFromHandle(gstate, &wh);
+    if (!w) {
+	WinTreeV();
+	return gstate;
+    }
+    old = w->W_updateState;
+    w->W_updateState = gstate;
+    MemUnlock(wh);
+    WinTreeV();
+    return old;
+}

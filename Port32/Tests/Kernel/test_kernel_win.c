@@ -7,7 +7,8 @@
  * washes) and windows on it:
  *   - opening: the regions (universe, visible, invalid), the wash with
  *     the background, MSG_META_EXPOSED to the exposure object;
- *   - updates: GrBeginUpdate/GrEndUpdate, WinAckUpdate, suspending;
+ *   - updates: GrBeginUpdate/GrEndUpdate, GrSetUpdateGState, WinAckUpdate,
+ *     suspending;
  *   - the mask for a GState (WinValWinStruct): visible without
  *     invalid, within the update region;
  *   - overlapping windows, priority, moving, resizing, closing;
@@ -478,6 +479,19 @@ int main(void)
     MemUnlock(a);
     WinTreeV();
     MemUnlock(g);
+    /* GrSetUpdateGState: another gstate the update one and back */
+    {
+	GStateHandle g2 = GrCreateState(a), gn = GrCreateState(0);
+
+	CHECK(GrSetUpdateGState(g2) == g);
+	w = MemLock(a);
+	CHECK(w->W_updateState == g2);
+	MemUnlock(a);
+	CHECK(GrSetUpdateGState(g) == g2);
+	CHECK(GrSetUpdateGState(gn) == gn);	/* no window */
+	GrDestroyState(g2);
+	GrDestroyState(gn);
+    }
     GrEndUpdate(g);
     CHECK(Exposed(a) == 0);		/* nothing new */
 
