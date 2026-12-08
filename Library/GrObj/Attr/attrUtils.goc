@@ -1,0 +1,681 @@
+/*
+ * attrUtils.goc -- after attrUtils.asm: the attribute utilities of a
+ * grobject: the undo chains and notifications of attribute changes,
+ * adding, referencing and dereferencing the elements of the attribute
+ * manager's area and line arrays, changing one field of an element,
+ * applying elements to a gstate and reading single values of them.
+ *
+ * The elements are passed to the attribute manager through
+ * GrObjMessageToGOAM (the asm's MF_STACK frames on ss:bp): a message
+ * whose only parameter is the element at ss:bp has the element itself
+ * as its parameter structure, the others the goc -cg structure of
+ * their parameters (Port32/ABI.md section 5).
+ */
+@include "grobjInt.goh"
+@include <Objects/gProcC.goh>
+
+/* routines of grobjGlobal.def no file calls (kept, not static) */
+void GrObjGetAreaColor(optr oself, RGBValue *rgb);
+void GrObjGetLineColor(optr oself, RGBValue *rgb);
+GrObjAreaAttrElementType GrObjGetAreaAttrElementType(optr oself);
+GrObjLineAttrElementType GrObjGetLineAttrElementType(optr oself);
+
+/* the goc -cg parameter structures of the attribute manager's messages
+ * (MSG_GOAM_*_ATTR_ELEMENT_TOKEN, MSG_GOAM_GET_FULL_*_ATTR_ELEMENT) */
+typedef struct {
+    word	_p0;
+} AttrTokenParams;
+
+typedef struct {
+    GrObjFullAreaAttrElement	*_p0;
+    word			_p1;
+} AttrGetFullAreaParams;
+
+typedef struct {
+    GrObjFullLineAttrElement	*_p0;
+    word			_p1;
+} AttrGetFullLineParams;
+
+/***********************************************************************
+ *		The undo chains
+ ***********************************************************************/
+
+/*
+ * GrObjAttrGenerateUndoAreaAttrChangeChain: one more reference to the
+ * current area token so it stays; the undo action sets it back
+ * (MSG_GO_SET_GROBJ_AREA_TOKEN), freeing the action drops the reference
+ * (MSG_GO_DEREF_A_GROBJ_AREA_TOKEN).  Nothing for the attribute
+ * manager, a null token or while undo actions are ignored.
+ */
+void GrObjAttrGenerateUndoAreaAttrChangeChain(optr oself)
+{
+    GrObjInstance *pself;
+    word token;
+
+    ECGrObjCheckLMemObject(oself);
+    pself = GrObjInstOf(oself);
+    if (pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return;
+    token = pself->GOI_areaAttrToken;
+    if (token == CA_NULL_ELEMENT)
+	return;
+    if (GenProcessUndoCheckIfIgnoring())
+	return;
+    GrObjAddRefGrObjAreaToken(oself, token);
+    GrObjGlobalStartUndoChain(oself, @areaAttrString);
+    GrObjGlobalAddFlagsUndoAction(oself, MSG_GO_SET_GROBJ_AREA_TOKEN,
+				  MSG_GO_DEREF_A_GROBJ_AREA_TOKEN,
+				  (dword) token, 0,
+				  AUAF_NOTIFY_BEFORE_FREEING);
+    GrObjGlobalEndUndoChain();
+}
+
+/* GrObjAttrGenerateUndoLineAttrChangeChain: the same for the line */
+void GrObjAttrGenerateUndoLineAttrChangeChain(optr oself)
+{
+    GrObjInstance *pself;
+    word token;
+
+    ECGrObjCheckLMemObject(oself);
+    pself = GrObjInstOf(oself);
+    if (pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return;
+    token = pself->GOI_lineAttrToken;
+    if (token == CA_NULL_ELEMENT)
+	return;
+    if (GenProcessUndoCheckIfIgnoring())
+	return;
+    GrObjAddRefGrObjLineToken(oself, token);
+    GrObjGlobalStartUndoChain(oself, @lineAttrString);
+    GrObjGlobalAddFlagsUndoAction(oself, MSG_GO_SET_GROBJ_LINE_TOKEN,
+				  MSG_GO_DEREF_A_GROBJ_LINE_TOKEN,
+				  (dword) token, 0,
+				  AUAF_NOTIFY_BEFORE_FREEING);
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		Invalidation and notification
+ ***********************************************************************/
+
+/*
+ * GrObjOptInvalidateArea / ...Line: MSG_GO_INVALIDATE_AREA / _LINE if
+ * GOMOF_INVALIDATE_AREA / _LINE is set in GOI_msgOptFlags (a subclass
+ * wants it), else GrObjInvalidate directly.
+ */
+static void GrObjOptInvalidateArea(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_INVALIDATE_AREA)
+	@call oself::MSG_GO_INVALIDATE_AREA();
+    else
+	GrObjInvalidate(oself);
+}
+
+static void GrObjOptInvalidateLine(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_INVALIDATE_LINE)
+	@call oself::MSG_GO_INVALIDATE_LINE();
+    else
+	GrObjInvalidate(oself);
+}
+
+/* the UI notification of types and the GOANT_ATTRED action */
+static void GrObjAttrInvalidateAndSendUINotification(optr oself,
+					GrObjUINotificationTypes types)
+{
+    GrObjOptSendUINotification(oself, types);
+    GrObjOptNotifyAction(oself, GOANT_ATTRED);
+}
+
+void GrObjAttrInvalidateAndSendAreaUINotification(optr oself)
+{
+    GrObjOptInvalidateArea(oself);
+    GrObjAttrInvalidateAndSendUINotification(oself, GOUINT_AREA);
+}
+
+void GrObjAttrInvalidateAndSendLineUINotification(optr oself)
+{
+    GrObjOptInvalidateLine(oself);
+    GrObjAttrInvalidateAndSendUINotification(oself, GOUINT_LINE);
+}
+
+/***********************************************************************
+ *		Changing one field of an element
+ ***********************************************************************/
+
+/* the low fieldSize bytes of data (al, ah, dl, dh) to field */
+static void AttrStoreFieldBytes(byte *field, dword data, word fieldSize)
+{
+    word i;
+
+    for (i = 0; i < fieldSize; i++)
+	field[i] = (byte) (data >> (8 * i));
+}
+
+/*
+ * GrObjChangeGrObjBaseAreaAttrElementField: the element of token with
+ * the field changed (one reference less to token, one more to the new
+ * one); token unchanged if its element cannot be had.
+ */
+word GrObjChangeGrObjBaseAreaAttrElementField(optr oself, word token,
+					      dword data, word fieldOffset,
+					      word fieldSize)
+{
+    GrObjFullAreaAttrElement e;
+
+    if (!GrObjGetGrObjFullAreaAttrElement(oself, token, &e))
+	return token;
+    GrObjDerefGrObjAreaToken(oself, token);
+    AttrStoreFieldBytes((byte *) &e + fieldOffset, data, fieldSize);
+    return GrObjAddGrObjFullAreaAttrElement(oself, &e, NULL);
+}
+
+word GrObjChangeGrObjBaseAreaAttrElementByteRecord(optr oself, word token,
+						   byte setBits,
+						   byte resetBits,
+						   word fieldOffset)
+{
+    GrObjFullAreaAttrElement e;
+    byte *b;
+
+    if (!GrObjGetGrObjFullAreaAttrElement(oself, token, &e))
+	return token;
+    GrObjDerefGrObjAreaToken(oself, token);
+    b = (byte *) &e + fieldOffset;
+    *b = (byte) ((*b & ~resetBits) | setBits);
+    return GrObjAddGrObjFullAreaAttrElement(oself, &e, NULL);
+}
+
+/*
+ * GrObjChangeGrObjBaseLineAttrElementField: as the area one, but it
+ * sends MSG_GO_INVALIDATE_LINE to oself first (the asm did, the area
+ * one not).
+ */
+word GrObjChangeGrObjBaseLineAttrElementField(optr oself, word token,
+					      dword data, word fieldOffset,
+					      word fieldSize)
+{
+    GrObjFullLineAttrElement e;
+
+    @call oself::MSG_GO_INVALIDATE_LINE();
+    if (!GrObjGetGrObjFullLineAttrElement(oself, token, &e))
+	return token;
+    GrObjDerefGrObjLineToken(oself, token);
+    AttrStoreFieldBytes((byte *) &e + fieldOffset, data, fieldSize);
+    return GrObjAddGrObjFullLineAttrElement(oself, &e, NULL);
+}
+
+word GrObjChangeGrObjBaseLineAttrElementByteRecord(optr oself, word token,
+						   byte setBits,
+						   byte resetBits,
+						   word fieldOffset)
+{
+    GrObjFullLineAttrElement e;
+    byte *b;
+
+    if (!GrObjGetGrObjFullLineAttrElement(oself, token, &e))
+	return token;
+    GrObjDerefGrObjLineToken(oself, token);
+    b = (byte *) &e + fieldOffset;
+    *b = (byte) ((*b & ~resetBits) | setBits);
+    return GrObjAddGrObjFullLineAttrElement(oself, &e, NULL);
+}
+
+/***********************************************************************
+ *		Adding and referencing elements
+ ***********************************************************************/
+
+/*
+ * GrObjAddGrObjFullAreaAttrElement: MSG_GOAM_ADD_AREA_ATTR_ELEMENT with
+ * the element (GrObjDetermineAreaAttributeDataSize bytes of it).  The
+ * message returns only the token on Port32: *newlyAdded is FALSE (no
+ * caller looked at the asm's carry).
+ */
+word GrObjAddGrObjFullAreaAttrElement(optr oself,
+				      const GrObjFullAreaAttrElement *element,
+				      Boolean *newlyAdded)
+{
+    GrObjMessage m;
+    word token = 0;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjCheckGrObjBaseAreaAttrElement(&element->GOFAAE_base);
+    m.GOMD_message = MSG_GOAM_ADD_AREA_ATTR_ELEMENT;
+    m.GOMD_params = element;
+    m.GOMD_paramSize =
+	GrObjDetermineAreaAttributeDataSize(&element->GOFAAE_base);
+    m.GOMD_reply = &token;
+    m.GOMD_replySize = sizeof(token);
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL | MF_STACK, &m);
+    if (newlyAdded)
+	*newlyAdded = FALSE;
+    return token;
+}
+
+word GrObjAddGrObjFullLineAttrElement(optr oself,
+				      const GrObjFullLineAttrElement *element,
+				      Boolean *newlyAdded)
+{
+    GrObjMessage m;
+    word token = 0;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjCheckGrObjBaseLineAttrElement(&element->GOFLAE_base);
+    m.GOMD_message = MSG_GOAM_ADD_LINE_ATTR_ELEMENT;
+    m.GOMD_params = element;
+    m.GOMD_paramSize =
+	GrObjDetermineLineAttributeDataSize(&element->GOFLAE_base);
+    m.GOMD_reply = &token;
+    m.GOMD_replySize = sizeof(token);
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_STACK | MF_CALL, &m);
+    if (newlyAdded)
+	*newlyAdded = FALSE;
+    return token;
+}
+
+/* GrObjDerefGrObjAreaToken: one reference less (nothing for a null
+ * token: FALSE); TRUE if the element was removed */
+Boolean GrObjDerefGrObjAreaToken(optr oself, word token)
+{
+    AttrTokenParams p;
+    Boolean removed = FALSE;
+
+    ECGrObjCheckLMemObject(oself);
+    if (token == CA_NULL_ELEMENT)
+	return FALSE;
+    p._p0 = token;
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL,
+		       &GROBJ_MESSAGE(MSG_GOAM_DEREF_AREA_ATTR_ELEMENT_TOKEN,
+				      &p, &removed));
+    return removed;
+}
+
+Boolean GrObjDerefGrObjLineToken(optr oself, word token)
+{
+    AttrTokenParams p;
+    Boolean removed = FALSE;
+
+    ECGrObjCheckLMemObject(oself);
+    if (token == CA_NULL_ELEMENT)
+	return FALSE;
+    p._p0 = token;
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL,
+		       &GROBJ_MESSAGE(MSG_GOAM_DEREF_LINE_ATTR_ELEMENT_TOKEN,
+				      &p, &removed));
+    return removed;
+}
+
+/* GrObjAddRefGrObjAreaToken / ...Line...: one more reference (the asm
+ * passed even a null token on) */
+void GrObjAddRefGrObjAreaToken(optr oself, word token)
+{
+    AttrTokenParams p;
+
+    ECGrObjCheckLMemObject(oself);
+    p._p0 = token;
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL,
+		       &GROBJ_MESSAGE_NO_REPLY(
+			   MSG_GOAM_ADD_REF_AREA_ATTR_ELEMENT_TOKEN, &p));
+}
+
+void GrObjAddRefGrObjLineToken(optr oself, word token)
+{
+    AttrTokenParams p;
+
+    p._p0 = token;
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL,
+		       &GROBJ_MESSAGE_NO_REPLY(
+			   MSG_GOAM_ADD_REF_LINE_ATTR_ELEMENT_TOKEN, &p));
+}
+
+/* the size of the element's data after its type */
+word GrObjDetermineAreaAttributeDataSize(const GrObjBaseAreaAttrElement *e)
+{
+    if (e->GOBAEE_aaeType == GOAAET_BASE)
+	return sizeof(GrObjBaseAreaAttrElement);
+    EC_ERROR_IF(e->GOBAEE_aaeType != GOAAET_GRADIENT,
+		GROBJ_BAD_AREA_ATTR_ELEMENT_TYPE);
+    return sizeof(GrObjGradientAreaAttrElement);
+}
+
+word GrObjDetermineLineAttributeDataSize(const GrObjBaseLineAttrElement *e)
+{
+    EC_ERROR_IF(e->GOBLAE_laeType != GOLAET_BASE,
+		GROBJ_BAD_LINE_ATTR_ELEMENT_TYPE);
+    (void) e;
+    return sizeof(GrObjBaseLineAttrElement);
+}
+
+/***********************************************************************
+ *		Reading elements
+ ***********************************************************************/
+
+/* GrObjGetAreaColor / GrObjGetLineColor: the element's colour, 0, 0, 0
+ * if there is none */
+void GrObjGetAreaColor(optr oself, RGBValue *rgb)
+{
+    GrObjFullAreaAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullAreaAttrElement(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken, &e)) {
+	rgb->RGB_red = e.GOFAAE_base.GOBAAE_r;
+	rgb->RGB_green = e.GOFAAE_base.GOBAAE_g;
+	rgb->RGB_blue = e.GOFAAE_base.GOBAAE_b;
+    } else {
+	rgb->RGB_red = rgb->RGB_green = rgb->RGB_blue = 0;
+    }
+}
+
+void GrObjGetLineColor(optr oself, RGBValue *rgb)
+{
+    GrObjFullLineAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullLineAttrElement(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken, &e)) {
+	rgb->RGB_red = e.GOFLAE_base.GOBLAE_r;
+	rgb->RGB_green = e.GOFLAE_base.GOBLAE_g;
+	rgb->RGB_blue = e.GOFLAE_base.GOBLAE_b;
+    } else {
+	rgb->RGB_red = rgb->RGB_green = rgb->RGB_blue = 0;
+    }
+}
+
+/*
+ * GrObjGetGrObjFullAreaAttrElement: MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT
+ * (the element size, 0 if the token is not valid or there is no
+ * attribute manager).
+ */
+Boolean GrObjGetGrObjFullAreaAttrElement(optr oself, word token,
+					 GrObjFullAreaAttrElement *element)
+{
+    AttrGetFullAreaParams p;
+    word size = 0;
+
+    ECGrObjCheckLMemObject(oself);
+    p._p0 = element;
+    p._p1 = token;
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL | MF_STACK,
+		       &GROBJ_MESSAGE(MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT,
+				      &p, &size));
+    if (!size)
+	return FALSE;
+    GrObjCheckGrObjBaseAreaAttrElement(&element->GOFAAE_base);
+    return TRUE;
+}
+
+Boolean GrObjGetGrObjFullLineAttrElement(optr oself, word token,
+					 GrObjFullLineAttrElement *element)
+{
+    AttrGetFullLineParams p;
+    word size = 0;
+
+    ECGrObjCheckLMemObject(oself);
+    p._p0 = element;
+    p._p1 = token;
+    GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL | MF_STACK,
+		       &GROBJ_MESSAGE(MSG_GOAM_GET_FULL_LINE_ATTR_ELEMENT,
+				      &p, &size));
+    if (!size)
+	return FALSE;
+    GrObjCheckGrObjBaseLineAttrElement(&element->GOFLAE_base);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		Applying elements to a gstate
+ ***********************************************************************/
+
+/* the element of token to gstate (nothing if it cannot be had) */
+void GrObjApplyGrObjAreaToken(optr oself, word token, GStateHandle gstate)
+{
+    GrObjFullAreaAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullAreaAttrElement(oself, token, &e))
+	GrObjApplyGrObjFullAreaAttrElement(&e, gstate);
+}
+
+void GrObjApplyGrObjLineToken(optr oself, word token, GStateHandle gstate)
+{
+    GrObjFullLineAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullLineAttrElement(oself, token, &e))
+	GrObjApplyGrObjFullLineAttrElement(&e, gstate);
+}
+
+/* the colour, mask (dithered), mix mode and pattern of the element */
+void GrObjApplyGrObjFullAreaAttrElement(const GrObjFullAreaAttrElement *e,
+					GStateHandle gstate)
+{
+    const GrObjBaseAreaAttrElement *b = &e->GOFAAE_base;
+    AreaAttr aa;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    aa.AA_colorFlag = CF_RGB;
+    aa.AA_color.RGB_red = b->GOBAAE_r;
+    aa.AA_color.RGB_green = b->GOBAAE_g;
+    aa.AA_color.RGB_blue = b->GOBAAE_b;
+    aa.AA_mapMode = CMT_DITHER;		/* CMT_DITHER shl CMM_MAP_TYPE */
+    aa.AA_mask = b->GOBAAE_mask;
+    GrSetAreaAttr(gstate, &aa);
+    GrSetMixMode(gstate, b->GOBAAE_drawMode);
+    GrSetAreaPattern(gstate, b->GOBAEE_pattern);
+}
+
+/*
+ * The colour, end, join, width, mask (dithered), style and miter limit
+ * of the element.  A negative width's int part becomes 1 (the frac
+ * stays), as the asm.
+ */
+void GrObjApplyGrObjFullLineAttrElement(const GrObjFullLineAttrElement *e,
+					GStateHandle gstate)
+{
+    const GrObjBaseLineAttrElement *b = &e->GOFLAE_base;
+    LineAttr la;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    la.LA_colorFlag = CF_RGB;
+    la.LA_color.RGB_red = b->GOBLAE_r;
+    la.LA_color.RGB_green = b->GOBLAE_g;
+    la.LA_color.RGB_blue = b->GOBLAE_b;
+    la.LA_end = b->GOBLAE_end;
+    la.LA_join = b->GOBLAE_join;
+    la.LA_width.WWF_int = b->GOBLAE_width.WWF_int;
+    if (la.LA_width.WWF_int < 0)
+	la.LA_width.WWF_int = 1;
+    la.LA_width.WWF_frac = b->GOBLAE_width.WWF_frac;
+    la.LA_mapMode = CMT_DITHER;
+    la.LA_mask = b->GOBLAE_mask;
+    la.LA_style = b->GOBLAE_style;
+    GrSetLineAttr(gstate, &la);
+    GrSetMiterLimit(gstate, GrObjWWFAsDWord(b->GOBLAE_miterLimit));
+}
+
+/*
+ * GrObjApplyBackgroundAttrs: oself's line attributes, then the
+ * background colour of its area element for area and line, SDM_100,
+ * dithered, MM_COPY, a solid pattern.
+ */
+void GrObjApplyBackgroundAttrs(optr oself, GStateHandle gstate)
+{
+    GrObjFullAreaAttrElement e;
+    GraphicPattern solid;
+    word r = 255, g = 255, b = 255;	/* white without an element */
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjApplyGrObjLineToken(oself, GrObjInstOf(oself)->GOI_lineAttrToken,
+			     gstate);
+    if (GrObjGetGrObjFullAreaAttrElement(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken, &e)) {
+	r = e.GOFAAE_base.GOBAEE_backR;
+	g = e.GOFAAE_base.GOBAEE_backG;
+	b = e.GOFAAE_base.GOBAEE_backB;
+    }
+    GrSetAreaColor(gstate, CF_RGB, r, g, b);
+    GrSetLineColor(gstate, CF_RGB, r, g, b);
+    GrSetAreaMaskSys(gstate, SDM_100);
+    GrSetLineMaskSys(gstate, SDM_100);
+    GrSetAreaColorMap(gstate, CMT_DITHER);
+    GrSetLineColorMap(gstate, CMT_DITHER);
+    GrSetMixMode(gstate, MM_COPY);
+    solid.HP_type = PT_SOLID;
+    solid.HP_data = 0;
+    GrSetAreaPattern(gstate, solid);
+}
+
+/***********************************************************************
+ *		Single values of the elements
+ ***********************************************************************/
+
+/* the area info and (in *mask) the mask; 0 and SDM_100 without an
+ * element */
+GrObjAreaAttrInfoRecord GrObjGetAreaInfoAndMask(optr oself,
+						SystemDrawMask *mask)
+{
+    GrObjFullAreaAttrElement e;
+    GrObjAreaAttrInfoRecord info = 0;
+    SystemDrawMask m = SDM_100;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullAreaAttrElement(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken, &e)) {
+	info = e.GOFAAE_base.GOBAAE_areaInfo;
+	m = e.GOFAAE_base.GOBAAE_mask;
+    }
+    if (mask)
+	*mask = m;
+    return info;
+}
+
+GrObjAreaAttrElementType GrObjGetAreaAttrElementType(optr oself)
+{
+    GrObjFullAreaAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullAreaAttrElement(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken, &e))
+	return e.GOFAAE_base.GOBAEE_aaeType;
+    return 0;
+}
+
+GrObjLineAttrElementType GrObjGetLineAttrElementType(optr oself)
+{
+    GrObjFullLineAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullLineAttrElement(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken, &e))
+	return e.GOFLAE_base.GOBLAE_laeType;
+    return 0;
+}
+
+GrObjLineAttrInfoRecord GrObjGetLineInfo(optr oself)
+{
+    GrObjFullLineAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullLineAttrElement(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken, &e))
+	return e.GOFLAE_base.GOBLAE_lineInfo;
+    return 0;
+}
+
+GrObjLineAttrInfoRecord GrObjGetArrowheadInfo(optr oself, byte *length,
+					      byte *angle)
+{
+    GrObjFullLineAttrElement e;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullLineAttrElement(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken, &e)) {
+	*length = e.GOFLAE_base.GOBLAE_arrowheadLength;
+	*angle = e.GOFLAE_base.GOBLAE_arrowheadAngle;
+	return e.GOFLAE_base.GOBLAE_lineInfo;
+    }
+    *length = 0;
+    *angle = 0;
+    return 0;
+}
+
+/* the line width; 0 without an element or with the mask SDM_0 */
+WWFixed GrObjGetLineWidth(optr oself)
+{
+    GrObjFullLineAttrElement e;
+    WWFixed w;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjGetGrObjFullLineAttrElement(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken, &e) &&
+	e.GOFLAE_base.GOBLAE_mask != SDM_0)
+	return e.GOFLAE_base.GOBLAE_width;
+    w.WWF_int = 0;
+    w.WWF_frac = 0;
+    return w;
+}
+
+/* the gradient values; 0 (GOGT_LEFT_TO_RIGHT for the type) unless the
+ * element is a GOAAET_GRADIENT one */
+static Boolean AttrGetGradientElement(optr oself,
+				      GrObjFullAreaAttrElement *e)
+{
+    ECGrObjCheckLMemObject(oself);
+    return GrObjGetGrObjFullAreaAttrElement(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken, e) &&
+	   e->GOFAAE_base.GOBAEE_aaeType == GOAAET_GRADIENT;
+}
+
+void GrObjGetStartingGradientColor(optr oself, RGBValue *rgb)
+{
+    GrObjFullAreaAttrElement e;
+
+    if (AttrGetGradientElement(oself, &e)) {
+	rgb->RGB_red = e.GOFAAE_base.GOBAAE_r;
+	rgb->RGB_green = e.GOFAAE_base.GOBAAE_g;
+	rgb->RGB_blue = e.GOFAAE_base.GOBAAE_b;
+    } else {
+	rgb->RGB_red = rgb->RGB_green = rgb->RGB_blue = 0;
+    }
+}
+
+void GrObjGetEndingGradientColor(optr oself, RGBValue *rgb)
+{
+    GrObjFullAreaAttrElement e;
+    const GrObjGradientAreaAttrElement *g =
+	(const GrObjGradientAreaAttrElement *) &e;
+
+    if (AttrGetGradientElement(oself, &e)) {
+	rgb->RGB_red = g->GOGAAE_endR;
+	rgb->RGB_green = g->GOGAAE_endG;
+	rgb->RGB_blue = g->GOGAAE_endB;
+    } else {
+	rgb->RGB_red = rgb->RGB_green = rgb->RGB_blue = 0;
+    }
+}
+
+word GrObjGetNumberOfGradientIntervals(optr oself)
+{
+    GrObjFullAreaAttrElement e;
+
+    if (AttrGetGradientElement(oself, &e))
+	return ((const GrObjGradientAreaAttrElement *) &e)->
+	    GOGAAE_numIntervals;
+    return 0;
+}
+
+GrObjGradientType GrObjGetGradientType(optr oself)
+{
+    GrObjFullAreaAttrElement e;
+
+    if (AttrGetGradientElement(oself, &e))
+	return ((const GrObjGradientAreaAttrElement *) &e)->GOGAAE_type;
+    return GOGT_LEFT_TO_RIGHT;
+}

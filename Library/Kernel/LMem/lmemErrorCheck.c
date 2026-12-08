@@ -34,7 +34,19 @@
  *     here (LMCheckClass) with the limits of the asm.  The flags of
  *     handles beyond the size of the flags chunk are not read.
  *
- * Without ERROR_CHECK ECLMemValidateHeap does nothing, as the asm.
+ * Also here, beside them, from objectErrorCheck.asm and
+ * lmemErrorCheck.asm: ECCheckClass, ECLMemValidateHandle and
+ * ECCheckLMemObject (CheckLMemObject: an object in a locked object
+ * block, ECF_NORMAL for the chunk handle, ECF_HIGH for the rest).  The
+ * asm checked that ds:[0] named the block and then that the block was
+ * no process; given an optr, Port32 checks the handle (a memory handle,
+ * no core block, HF_LMEM) before it reads the block's header.
+ * ECCheckObject (CheckObject: with ECF_HIGH, an object of an LMem block
+ * is checked as ECCheckLMemObject; a process passes) and ECCheckLMemOD
+ * (a null optr passes; no process; an object of a block run by this
+ * thread is checked with the block locked, else the handle only).
+ *
+ * Without ERROR_CHECK they do nothing, as the asm.
  */
 #include "kernelC.h"
 #include "lmemMacros.h"
@@ -322,5 +334,111 @@ void ECCheckClass(ClassStruct *class)
     LMCheckClass(class);
 #else
     (void) class;
+#endif
+}
+
+/* ECLMemValidateHandle (lmemErrorCheck.asm): with ECF_HIGH, the chunk
+ * handle of `o' lies in the handle table, and a used chunk in the heap */
+void ECLMemValidateHandle(optr o)
+{
+#if ERROR_CHECK
+    if (!(SysGetECLevel(NULL) & ECF_HIGH))
+	return;
+    LMValidateHandle(LMemBlockOf(OptrToHandle(o)), OptrToChunk(o));
+#else
+    (void) o;
+#endif
+}
+
+/* ECCheckLMemObject (CheckLMemObject of objectErrorCheck.asm): `obj' is
+ * an object of a locked object block, not a process; with ECF_HIGH the
+ * whole heap is validated too */
+void ECCheckLMemObject(optr obj)
+{
+#if ERROR_CHECK
+    ErrorCheckingFlags ec = SysGetECLevel(NULL);
+    MemHandle mh = OptrToHandle(obj);
+    ChunkHandle ch = OptrToChunk(obj);
+    const HandleEntry *he;
+    const byte *b;
+    word v;
+
+    if (!(ec & ECF_NORMAL))			/* CheckNormalECEnabled */
+	return;
+    if (ch & 1)
+	KernelFatal(LMEM_CHUNK_HANDLE_AT_ODD_ADDRESS);
+    if (!(ec & ECF_HIGH))
+	return;
+    ECCheckHandleType(mh, HT_MEM, FALSE);	/* CheckNotProcess */
+    he = HandleEntryOf(mh);
+    if (he->HE_owner == mh)
+	KernelFatal(PROCESS_HANDLE_NOT_ALLOWED);
+    if (!(he->HE_flags & HF_LMEM))
+	KernelFatal(OBJECT_NOT_IN_LMEM_BLOCK);
+    b = he->HE_addr;				/* CheckSelfReferencedMemSeg */
+    if (!b || LMEM_HDR(b)->LMBH_handle != mh)
+	KernelFatal(HANDLE_OF_BLOCK_NOT_STORED_IN_DS_0);
+    if (LMEM_HDR(b)->LMBH_lmemType != LMEM_TYPE_OBJ_BLOCK)
+	KernelFatal(OBJECT_NOT_IN_OBJECT_BLOCK);
+    LMValidateHandle(b, ch);			/* ECLMemValidateHandle */
+    v = LMEM_WORD(b, ch);
+    if (v == LMEM_NOMEM_HANDLE)
+	KernelFatal(OBJECT_CHUNK_EMPTY);
+    if (v == 0)
+	KernelFatal(OBJECT_CHUNK_HANDLE_FREE);
+    if (LMEM_WORD(b, v - 2) - 2u < sizeof(ClassStruct *))
+	KernelFatal(BAD_CLASS);			/* no room for the class */
+    LMCheckClass(*(ClassStruct * const *) (b + v));
+    ECLMemValidateHeap(mh);
+#else
+    (void) obj;
+#endif
+}
+
+/* ECCheckObject (CheckObject of objectErrorCheck.asm): `obj' is an
+ * object; with ECF_HIGH one in an LMem block is checked as
+ * ECCheckLMemObject (the asm let a process through: its dgroup is no
+ * LMem block; here its core block or thread handle) */
+void ECCheckObject(optr obj)
+{
+#if ERROR_CHECK
+    MemHandle mh = OptrToHandle(obj);
+    const HandleEntry *he;
+
+    if (!(SysGetECLevel(NULL) & ECF_HIGH))
+	return;
+    he = HandleEntryOf(mh);
+    if (he->HE_type != HT_MEM || he->HE_owner == mh ||
+	!(he->HE_flags & HF_LMEM))
+	return;
+    ECCheckLMemObject(obj);
+#else
+    (void) obj;
+#endif
+}
+
+/* ECCheckLMemOD (objectErrorCheck.asm): `o' is null or an object of an
+ * LMem block, no process.  Run by another thread the block may not be
+ * locked here: then only the handle is checked. */
+void ECCheckLMemOD(optr o)
+{
+#if ERROR_CHECK
+    MemHandle mh = OptrToHandle(o);
+
+    if (!(SysGetECLevel(NULL) & ECF_NORMAL))	/* CheckNormalECEnabled */
+	return;
+    if (mh == NullHandle)
+	return;
+    ECCheckHandleType(mh, HT_MEM, FALSE);	/* CheckNotProcess */
+    if (HandleEntryOf(mh)->HE_owner == mh)
+	KernelFatal(PROCESS_HANDLE_NOT_ALLOWED);
+    if (ObjTestIfObjBlockRunByCurThread(mh)) {
+	(void) ObjLockObjBlock(mh);
+	ECCheckLMemObject(o);
+	MemUnlock(mh);
+    }
+    ECCheckLMemHandleNS(mh);
+#else
+    (void) o;
 #endif
 }

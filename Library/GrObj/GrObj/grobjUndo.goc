@@ -1,0 +1,233 @@
+/*
+ * grobjUndo.goc -- after grobjUndo.asm: playing back and freeing the
+ * undo actions of grobjects, the undo of the geometry (a copy of the
+ * instance data in a DB item of the undo file) and the undo chains of
+ * clearing an object.
+ */
+@include "grobjInt.goh"
+
+/*
+ * The messages of a GrObj undo action (the UAS_appType as two words,
+ * proto note 25: GOUAT_freeMessage the low, GOUAT_undoMessage the high
+ * word).
+ */
+#define GROBJ_UNDO_MESSAGE(appType)	((Message) (word) ((appType) >> 16))
+#define GROBJ_FREE_MESSAGE(appType)	((Message) (word) (appType))
+
+/*
+ * The parameters of the VM chain undo messages (MSG_GO_UNDO_REPLACE_
+ * GEOMETRY_INSTANCE_DATA, MSG_ARC_UNDO_REPLACE_ARC_GEOMETRY_INSTANCE_
+ * DATA): group = dx, item = cx, file = bp, in declaration order.
+ */
+typedef struct {
+    DBGroup		GUVCP_group;
+    DBItem		GUVCP_item;
+    VMFileHandle	GUVCP_file;
+} GrObjUndoVMChainParams;
+
+/***********************************************************************
+ *		GrObjGlobalUndoCallWithData
+ ***********************************************************************
+ * msg to oself with the action's data as its parameters (proto).
+ */
+void
+GrObjGlobalUndoCallWithData(optr oself, Message msg,
+			    const UndoActionStruct *uas)
+{
+    GrObjUndoVMChainParams vm;
+    VMChain chain;
+    optr ref;
+
+    switch ((word) uas->UAS_dataType) {
+    case UADT_VM_CHAIN:
+	chain = uas->UAS_data.UADU_vmChain.UADVMC_vmChain;
+	vm.GUVCP_group = (DBGroup) (word) (chain >> 16);
+	vm.GUVCP_item = (DBItem) (word) chain;
+	vm.GUVCP_file = uas->UAS_data.UADU_vmChain.UADVMC_file;
+	CObjMessageP(MF_CALL, oself, msg, &vm, sizeof(vm), NULL, 0);
+	break;
+    case UADT_OPTR:
+	ref = uas->UAS_data.UADU_optr.UADO_optr;
+	CObjMessageP(MF_CALL, oself, msg, LMemDeref(ref),
+		     LMemGetChunkSize(ref), NULL, 0);
+	break;
+    default:
+	CObjMessageP(MF_CALL, oself, msg, &uas->UAS_data.UADU_flags,
+		     sizeof(uas->UAS_data.UADU_flags), NULL, 0);
+	break;
+    }
+}
+
+/***********************************************************************
+ *		GrObjUndo
+ ***********************************************************************
+ * MSG_META_UNDO: the GOUAT_undoMessage with the action's data.
+ */
+@extern method GrObjClass, MSG_META_UNDO
+{
+    (void) pself;
+    GrObjGlobalUndoCallWithData(oself,
+				GROBJ_UNDO_MESSAGE(undoData->UAS_appType),
+				undoData);
+}
+
+/***********************************************************************
+ *		GrObjUndoFreeingAction
+ ***********************************************************************
+ * MSG_META_UNDO_FREEING_ACTION: the GOUAT_freeMessage with the action's
+ * data.
+ */
+@extern method GrObjClass, MSG_META_UNDO_FREEING_ACTION
+{
+    (void) pself;
+    GrObjGlobalUndoCallWithData(oself,
+			GROBJ_FREE_MESSAGE(data->AUAS_data.UAS_appType),
+			&data->AUAS_data);
+}
+
+/***********************************************************************
+ *		GrObjUndoReplaceGeometryInstanceData
+ ***********************************************************************
+ * MSG_GO_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA: the undo of this undo
+ * first (no title: the chain keeps the previous one), then the
+ * geometry from the DB item (a BasicInit) with MSG_GO_REPLACE_GEOMETRY_
+ * INSTANCE_DATA, between the geometry begin and end, then the action
+ * notification GOANT_UNDO_GEOMETRY.
+ */
+@extern method GrObjClass, MSG_GO_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA
+{
+    BasicInit init;
+    BasicInit *src;
+
+    (void) pself;
+    GrObjBeginGeometryCommon(oself);
+
+    /* make the undo undoable */
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+								NullOptr);
+
+    src = DBLock(file, group, item);
+    init = *src;
+    DBUnlock(src);
+
+    @call oself::MSG_GO_REPLACE_GEOMETRY_INSTANCE_DATA(&init);
+    GrObjEndGeometryCommon(oself);
+    GrObjOptNotifyAction(oself, GOANT_UNDO_GEOMETRY);
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoReplaceGeometryInstanceDataAction
+ ***********************************************************************
+ * MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_ACTION: center,
+ * width, height and transform of the normal transform into a BasicInit
+ * DB item of the undo file; the VM chain action MSG_GO_UNDO_REPLACE_
+ * GEOMETRY_INSTANCE_DATA (freed with MSG_META_DUMMY).
+ */
+@extern method GrObjClass,
+	MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_ACTION
+{
+    DBGroup group;
+    DBItem item;
+    VMFileHandle file;
+    BasicInit *dst;
+    ObjectTransform *ot;
+
+    (void) pself;
+    file = GrObjGlobalAllocUndoDBItem(sizeof(BasicInit), &group, &item);
+    dst = DBLock(file, group, item);
+    ot = GrObjNormalTransformOf(oself);
+    dst->BI_center = ot->OT_center;
+    dst->BI_width = ot->OT_width;
+    dst->BI_height = ot->OT_height;
+    dst->BI_transform = ot->OT_transform;
+    DBDirty(dst);
+    DBUnlock(dst);
+    GrObjGlobalAddVMChainUndoAction(oself,
+		MSG_GO_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA, MSG_META_DUMMY,
+		((VMChain) (word) group << 16) | (word) item, file, 0);
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoReplaceGeometryInstanceDataChain
+ ***********************************************************************
+ * MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN: a chain
+ * titled undoTextOD (null: the previous title) with the action above.
+ */
+@extern method GrObjClass,
+	MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN
+{
+    (void) pself;
+    if (!GrObjGlobalStartUndoChain(oself, undoTextOD))
+	@call oself::
+	    MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_ACTION();
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoClearChain
+ ***********************************************************************
+ * MSG_GO_GENERATE_UNDO_CLEAR_CHAIN: an untitled chain whose action
+ * brings the object back (MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN_WITH_
+ * ACTION_NOTIFICATION) and frees it if the action goes unplayed
+ * (MSG_GO_OBJ_FREE_GUARANTEED_NO_QUEUED_MESSAGES).  As the asm, the
+ * flags are whatever the caller had in cx, dx and bp: here 0.
+ */
+@extern method GrObjClass, MSG_GO_GENERATE_UNDO_CLEAR_CHAIN
+{
+    (void) pself;
+    if (!GrObjGlobalStartUndoChainNoText(oself))
+	GrObjGlobalAddFlagsUndoAction(oself,
+		MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN_WITH_ACTION_NOTIFICATION,
+		MSG_GO_OBJ_FREE_GUARANTEED_NO_QUEUED_MESSAGES, 0, 0,
+		AUAF_NOTIFY_IF_FREED_WITHOUT_BEING_PLAYED_BACK);
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoClearChainWithActionNotification
+ ***********************************************************************
+ * MSG_GO_GENERATE_UNDO_CLEAR_CHAIN_WITH_ACTION_NOTIFICATION: the chain
+ * above and GOANT_REDO_DELETE.
+ */
+@extern method GrObjClass,
+	MSG_GO_GENERATE_UNDO_CLEAR_CHAIN_WITH_ACTION_NOTIFICATION
+{
+    (void) pself;
+    @call oself::MSG_GO_GENERATE_UNDO_CLEAR_CHAIN();
+    GrObjOptNotifyAction(oself, GOANT_REDO_DELETE);
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoUndoClearChain
+ ***********************************************************************
+ * MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN: an untitled chain whose action
+ * clears the object again (MSG_GO_GENERATE_UNDO_CLEAR_CHAIN_WITH_ACTION_
+ * NOTIFICATION; no AddUndoActionFlags, so the freeing message, which
+ * the asm left unset, is never sent: 0).
+ */
+@extern method GrObjClass, MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN
+{
+    (void) pself;
+    if (!GrObjGlobalStartUndoChainNoText(oself))
+	GrObjGlobalAddFlagsUndoAction(oself,
+		MSG_GO_GENERATE_UNDO_CLEAR_CHAIN_WITH_ACTION_NOTIFICATION,
+		0, 0, 0, 0);
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoUndoClearChainWithActionNotification
+ ***********************************************************************
+ * MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN_WITH_ACTION_NOTIFICATION:
+ * unless undo actions are ignored, the chain above and
+ * GOANT_UNDO_DELETE.
+ */
+@extern method GrObjClass,
+	MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN_WITH_ACTION_NOTIFICATION
+{
+    (void) pself;
+    if (GenProcessUndoCheckIfIgnoring())
+	return;
+    @call oself::MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN();
+    GrObjOptNotifyAction(oself, GOANT_UNDO_DELETE);
+}

@@ -1,0 +1,1393 @@
+/*
+ * grobjTransformUtils.goc -- after grobjTransformUtils.asm: the
+ * geometry of a grobject on its ObjectTransform chunks (the normal and
+ * the sprite transform): moving, resizing (additive and
+ * multiplicative), rotating, scaling, skewing and transforming one
+ * ObjectTransform into another, applying them to gstates, converting
+ * points between the OBJECT and PARENT coordinate systems.
+ *
+ * The GrObjOT*() routines take pointers into the object block (the
+ * asm's ds:si source and ds:di destination ObjectTransform; they may
+ * be the same).  Nothing in here allocates in that block: the scratch
+ * gstates (GrCreateState) are handles of their own.
+ */
+@include "grobjInt.goh"
+
+static void GrObjOTMoveRelative(const ObjectTransform *src,
+				ObjectTransform *dst,
+				const PointDWFixed *deltas);
+static void GrObjOTInteractiveAdditiveResizeRelative(
+				const ObjectTransform *src,
+				ObjectTransform *dst,
+				const PointDWFixed *deltas,
+				GrObjHandleSpecification anchor,
+				GrObjHandleSpecification grabbed);
+static void GrObjOTAdditiveResizeRelative(const ObjectTransform *src,
+					  ObjectTransform *dst,
+					  PointDWFixed *deltas,
+					  GrObjHandleSpecification anchor);
+static void GrObjOTInteractiveMultiplicativeResizeRelative(
+				const ObjectTransform *src,
+				ObjectTransform *dst,
+				const PointDWFixed *deltas,
+				GrObjHandleSpecification anchor,
+				GrObjHandleSpecification grabbed);
+static void GrObjOTMultiplicativeResizeRelative(
+				const ObjectTransform *src,
+				ObjectTransform *dst,
+				const PointDWFixed *deltas,
+				GrObjHandleSpecification anchor);
+static void GrObjOTCalcInteractiveSizeChange(const ObjectTransform *src,
+					     const PointDWFixed *deltas,
+					     GrObjHandleSpecification anchor,
+					     GrObjHandleSpecification grabbed,
+					     PointDWFixed *objDeltas);
+static void GrObjOTRotateRelative(const ObjectTransform *src,
+				  ObjectTransform *dst,
+				  const WWFixed *degrees,
+				  GrObjHandleSpecification anchor);
+static void GrObjOTScaleRelativeOBJECT(const ObjectTransform *src,
+				       ObjectTransform *dst,
+				       const GrObjScaleData *scale,
+				       GrObjHandleSpecification anchor);
+static void GrObjOTScaleRelative(const ObjectTransform *src,
+				 ObjectTransform *dst,
+				 const GrObjScaleData *scale);
+static void GrObjOTMoveBackToAnchor(ObjectTransform *ot,
+				    SrcDestPointDWFixeds *sdp);
+static void GrObjSetGStateFromGrObjTransMatrix(const GrObjTransMatrix *m,
+					       GStateHandle gstate);
+static void GrObjOTSetGrObjTransMatrixFromGState(ObjectTransform *ot,
+						 GStateHandle gstate);
+static void GrObjSetGrObjTransMatrixFromGState(GrObjTransMatrix *m,
+					       GStateHandle gstate);
+static void GrObjOTApplyScaleRelativeOBJECT(const ObjectTransform *src,
+					    ObjectTransform *dst,
+					    WWFixed xScale, WWFixed yScale);
+static void GrObjOTRemoveCruftFromGrObjTransMatrix(ObjectTransform *ot);
+static void GrObjOTApplyScaleRelative(const ObjectTransform *src,
+				      ObjectTransform *dst,
+				      WWFixed xScale, WWFixed yScale);
+static void GrObjOTApplyRotateRelative(const ObjectTransform *src,
+				       ObjectTransform *dst,
+				       WWFixed degrees);
+static void GrObjOTApplySkewRelative(const ObjectTransform *src,
+				     ObjectTransform *dst,
+				     WWFixed xDegrees, WWFixed yDegrees);
+static void GrObjOTSetOBJECTDimensions(ObjectTransform *ot, WWFixed width,
+				       WWFixed height);
+static void GrObjOTSetCenter(ObjectTransform *ot,
+			     const PointDWFixed *center);
+static void GrObjOTConvertWWFVectorPARENTToOBJECT(const ObjectTransform *ot,
+						  PointWWFixed *v);
+static Boolean GrObjOTApplyGrObjTransMatrix(const ObjectTransform *ot,
+					    GStateHandle gstate);
+static Boolean GrObjApplyGrObjTransMatrix(const GrObjTransMatrix *m,
+					  GStateHandle gstate);
+static void GrObjApplyGrObjTransMatrixToGState(const GrObjTransMatrix *m,
+					       GStateHandle gstate);
+static void GrObjApplyGrObjTransMatrixToGString(const GrObjTransMatrix *m,
+						GStateHandle gstate);
+static void GrObjOTApplyTranslationToCenter(const ObjectTransform *ot,
+					    GStateHandle gstate);
+static void GrObjConvertNormalPARENTToOBJECT(optr oself,
+					     PointDWFixed *point);
+static void GrObjOTConvertPARENTToOBJECT(const ObjectTransform *ot,
+					 PointDWFixed *point);
+static void GrObjOTTransformRelative(const ObjectTransform *src,
+				     ObjectTransform *dst,
+				     const TransMatrix *tm);
+static void GrObjOTGStateTransformCenterRelative(const ObjectTransform *src,
+						 ObjectTransform *dst,
+						 GStateHandle gstate);
+static void GrObjOTSkewRelative(const ObjectTransform *src,
+				ObjectTransform *dst,
+				const GrObjSkewData *skew);
+static void GrObjOTGetAbsOBJECTDimensions(const ObjectTransform *ot,
+					  WWFixed *width, WWFixed *height);
+
+/*
+ * The asm's routines without a caller in the library: kept as they
+ * were (not static, so they need no caller).
+ */
+void GrObjResizeSpriteRelative(optr oself, PointDWFixed *deltas,
+			       GrObjHandleSpecification anchor);
+void GrObjScaleSpriteRelativeOBJECT(optr oself, const GrObjScaleData *scale,
+				    GrObjHandleSpecification anchor);
+void GrObjScaleSpriteRelativeToSpriteOBJECT(optr oself,
+					    const GrObjScaleData *scale,
+					    GrObjHandleSpecification anchor);
+void GrObjScaleSpriteRelative(optr oself, const GrObjScaleData *scale);
+void GrObjApplyTranslationToSpriteCenter(optr oself, GStateHandle gstate);
+void GrObjSetSpriteOBJECTDimensions(optr oself, WWFixed width,
+				    WWFixed height);
+void GrObjSetSpriteCenter(optr oself, const PointDWFixed *center);
+void GrObjConvertSpriteOBJECTToPARENT(optr oself, PointDWFixed *point);
+void GrObjTransformSpriteRelative(optr oself, const TransMatrix *tm);
+void GrObjSkewSpriteRelative(optr oself, const GrObjSkewData *skew);
+
+/*
+ * AccessNormalTransformChunk, AccessSpriteTransformChunk (with the
+ * asm's EC checks; the errors differ in some routines of the asm, as
+ * passed).
+ */
+static ObjectTransform *
+OTOf(optr o, ChunkHandle ch, word ecError)
+{
+    (void) ecError;
+    EC_ERROR_IF(!ch, ecError);
+    return (ObjectTransform *) LMemDerefHandles(OptrToHandle(o), ch);
+}
+
+#define NormalOT(o) \
+	OTOf((o), GrObjInstOf(o)->GOI_normalTransform, \
+	     NORMAL_TRANSFORM_DOESNT_EXIST)
+#define SpriteOT(o) \
+	OTOf((o), GrObjInstOf(o)->GOI_spriteTransform, \
+	     SPRITE_TRANSFORM_DOESNT_EXIST)
+#define SpriteOTMissing(o) \
+	OTOf((o), GrObjInstOf(o)->GOI_spriteTransform, \
+	     MISSING_SPRITE_TRANSFORM_CHUNK)
+/* the asm read these without a check */
+#define NormalOTNoEC(o) \
+	((ObjectTransform *) LMemDerefHandles(OptrToHandle(o), \
+				GrObjInstOf(o)->GOI_normalTransform))
+
+/* the dest's center = the source's (unless they are the same) */
+static void
+CopyCenter(const ObjectTransform *src, ObjectTransform *dst)
+{
+    if (src != dst)
+	dst->OT_center = src->OT_center;
+}
+
+/***********************************************************************
+ *		Moving
+ ***********************************************************************/
+
+/* GrObjMoveSpriteRelative: sprite center = normal center + *deltas */
+void
+GrObjMoveSpriteRelative(optr oself, const PointDWFixed *deltas)
+{
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    GrObjOTMoveRelative(NormalOTNoEC(oself), SpriteOTMissing(oself), deltas);
+}
+
+/* GrObjMoveSpriteRelativeToSprite: the sprite center moved by *deltas */
+void
+GrObjMoveSpriteRelativeToSprite(optr oself, const PointDWFixed *deltas)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ot = SpriteOT(oself);
+    GrObjOTMoveRelative(ot, ot, deltas);
+}
+
+/* GrObjMoveNormalRelative: the normal center moved by *deltas */
+void
+GrObjMoveNormalRelative(optr oself, const PointDWFixed *deltas)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = NormalOT(oself);
+    GrObjOTMoveRelative(ot, ot, deltas);
+}
+
+/* GrObjMoveNormalAbsolute: the normal center = *center */
+void
+GrObjMoveNormalAbsolute(optr oself, const PointDWFixed *center)
+{
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    NormalOT(oself)->OT_center = *center;
+}
+
+/* GrObjOTMoveRelative: dst center = src center + *deltas (48 bits) */
+static void
+GrObjOTMoveRelative(const ObjectTransform *src, ObjectTransform *dst,
+		    const PointDWFixed *deltas)
+{
+    PointDWFixed c = src->OT_center;
+
+    GrObjPDFAdd(&c, deltas);
+    dst->OT_center = c;
+}
+
+/***********************************************************************
+ *		Interactive resizing
+ ***********************************************************************
+ * The deltas are PARENT (DOCUMENT) ones; anchor stays in place, the
+ * grabbed handle tells which deltas count.  GOAF_MULTIPLICATIVE_RESIZE
+ * resizes by scaling the matrix, else the width and height change.
+ */
+
+static void
+InteractiveResize(optr oself, const ObjectTransform *src,
+		  ObjectTransform *dst, GrObjAttrFlags attrFlags,
+		  const PointDWFixed *deltas, GrObjHandleSpecification anchor,
+		  GrObjHandleSpecification grabbed)
+{
+    if (attrFlags & GOAF_MULTIPLICATIVE_RESIZE)
+	GrObjOTInteractiveMultiplicativeResizeRelative(src, dst, deltas,
+						       anchor, grabbed);
+    else
+	GrObjOTInteractiveAdditiveResizeRelative(src, dst, deltas, anchor,
+						 grabbed);
+    (void) oself;
+}
+
+/* normal -> sprite */
+void
+GrObjInteractiveResizeSpriteRelative(optr oself, const PointDWFixed *deltas,
+				     GrObjHandleSpecification anchor,
+				     GrObjHandleSpecification grabbed)
+{
+    GrObjAttrFlags attrFlags;
+    ObjectTransform *dst;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    attrFlags = GrObjInstOf(oself)->GOI_attrFlags;
+    dst = SpriteOT(oself);
+    InteractiveResize(oself, NormalOT(oself), dst, attrFlags, deltas,
+		      anchor, grabbed);
+}
+
+/* normal -> normal */
+void
+GrObjInteractiveResizeNormalRelative(optr oself, const PointDWFixed *deltas,
+				     GrObjHandleSpecification anchor,
+				     GrObjHandleSpecification grabbed)
+{
+    GrObjAttrFlags attrFlags;
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    attrFlags = GrObjInstOf(oself)->GOI_attrFlags;
+    ot = NormalOT(oself);
+    InteractiveResize(oself, ot, ot, attrFlags, deltas, anchor, grabbed);
+}
+
+/* sprite -> sprite (no ObjMarkDirty, as the asm) */
+void
+GrObjInteractiveResizeSpriteRelativeToSprite(optr oself,
+					     const PointDWFixed *deltas,
+					     GrObjHandleSpecification anchor,
+					     GrObjHandleSpecification grabbed)
+{
+    GrObjAttrFlags attrFlags;
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    attrFlags = GrObjInstOf(oself)->GOI_attrFlags;
+    ot = SpriteOT(oself);
+    InteractiveResize(oself, ot, ot, attrFlags, deltas, anchor, grabbed);
+}
+
+/***********************************************************************
+ *		Resizing with OBJECT deltas
+ ***********************************************************************
+ * The additive resize negates the deltas of a flipped dimension in
+ * the caller's structure (the asm did so in the caller's frame).
+ */
+
+static void
+ResizeRelative(const ObjectTransform *src, ObjectTransform *dst,
+	       GrObjAttrFlags attrFlags, PointDWFixed *deltas,
+	       GrObjHandleSpecification anchor)
+{
+    if (attrFlags & GOAF_MULTIPLICATIVE_RESIZE)
+	GrObjOTMultiplicativeResizeRelative(src, dst, deltas, anchor);
+    else
+	GrObjOTAdditiveResizeRelative(src, dst, deltas, anchor);
+}
+
+/* GrObjResizeSpriteRelative: normal -> sprite (no caller in the asm) */
+void
+GrObjResizeSpriteRelative(optr oself, PointDWFixed *deltas,
+			  GrObjHandleSpecification anchor)
+{
+    GrObjAttrFlags attrFlags;
+    ObjectTransform *dst;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    attrFlags = GrObjInstOf(oself)->GOI_attrFlags;
+    dst = SpriteOTMissing(oself);
+    ResizeRelative(NormalOTNoEC(oself), dst, attrFlags, deltas, anchor);
+}
+
+/* GrObjResizeSpriteRelativeToSprite: sprite -> sprite (public; no
+ * ObjMarkDirty, as the asm) */
+void _pascal
+GrObjResizeSpriteRelativeToSprite(optr spriteObject, word grObjHandleSpec,
+				  PointDWFixed *objectDeltaResize)
+{
+    GrObjAttrFlags attrFlags;
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(spriteObject);
+    attrFlags = GrObjInstOf(spriteObject)->GOI_attrFlags;
+    ot = SpriteOT(spriteObject);
+    ResizeRelative(ot, ot, attrFlags, objectDeltaResize,
+		   (GrObjHandleSpecification) grObjHandleSpec);
+}
+
+/* GrObjResizeNormalRelative: normal -> normal.  The contract's deltas
+ * are const: the flips are negated in a copy. */
+void
+GrObjResizeNormalRelative(optr oself, const PointDWFixed *deltas,
+			  GrObjHandleSpecification anchor)
+{
+    GrObjAttrFlags attrFlags;
+    ObjectTransform *ot;
+    PointDWFixed d = *deltas;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    attrFlags = GrObjInstOf(oself)->GOI_attrFlags;
+    ot = NormalOT(oself);
+    ResizeRelative(ot, ot, attrFlags, &d, anchor);
+}
+
+/*
+ * GrObjOTInteractiveAdditiveResizeRelative: the PARENT deltas made
+ * OBJECT width/height changes, then added.
+ */
+static void
+GrObjOTInteractiveAdditiveResizeRelative(const ObjectTransform *src,
+					 ObjectTransform *dst,
+					 const PointDWFixed *deltas,
+					 GrObjHandleSpecification anchor,
+					 GrObjHandleSpecification grabbed)
+{
+    PointDWFixed objDeltas;
+
+    GrObjOTCalcInteractiveSizeChange(src, deltas, anchor, grabbed,
+				     &objDeltas);
+    GrObjOTAdditiveResizeRelative(src, dst, &objDeltas, anchor);
+}
+
+/*
+ * GrObjOTAdditiveResizeRelative: the OBJECT width/height changes
+ * *deltas (changes of the absolute size: negated in place for a
+ * negative dimension) added to src's width/height into dst, dst's
+ * center moved so that the anchor stays where it was.
+ */
+static void
+GrObjOTAdditiveResizeRelative(const ObjectTransform *src,
+			      ObjectTransform *dst, PointDWFixed *deltas,
+			      GrObjHandleSpecification anchor)
+{
+    SrcDestPointDWFixeds anchorPoints;
+    WWFixed d;
+
+    if (src->OT_width.WWF_int < 0)
+	GrObjDWFNeg(&deltas->PDF_x);
+    if (src->OT_height.WWF_int < 0)
+	GrObjDWFNeg(&deltas->PDF_y);
+
+    CopyCenter(src, dst);
+    GrObjOTGetPARENTHandleCoords(src, anchor, &anchorPoints.SDPDWF_source);
+
+    /* the width and height plus the low 32 bits of the deltas */
+    d.WWF_int = (sword) (word) deltas->PDF_x.DWF_int;
+    d.WWF_frac = deltas->PDF_x.DWF_frac;
+    dst->OT_width = GrObjWWFAdd(src->OT_width, d);
+    d.WWF_int = (sword) (word) deltas->PDF_y.DWF_int;
+    d.WWF_frac = deltas->PDF_y.DWF_frac;
+    dst->OT_height = GrObjWWFAdd(src->OT_height, d);
+
+    GrObjOTGetPARENTHandleCoords(dst, anchor, &anchorPoints.SDPDWF_dest);
+    GrObjOTMoveBackToAnchor(dst, &anchorPoints);
+}
+
+/*
+ * GrObjOTInteractiveMultiplicativeResizeRelative: the PARENT deltas
+ * made OBJECT width/height changes, then applied as a scale.
+ */
+static void
+GrObjOTInteractiveMultiplicativeResizeRelative(const ObjectTransform *src,
+				ObjectTransform *dst,
+				const PointDWFixed *deltas,
+				GrObjHandleSpecification anchor,
+				GrObjHandleSpecification grabbed)
+{
+    PointDWFixed objDeltas;
+
+    GrObjOTCalcInteractiveSizeChange(src, deltas, anchor, grabbed,
+				     &objDeltas);
+    GrObjOTMultiplicativeResizeRelative(src, dst, &objDeltas, anchor);
+}
+
+/* (dimension + change) / dimension, the low int word and the frac of
+ * the DWFixed quotient */
+static WWFixed
+ResizeScale(WWFixed dimension, const DWFixed *change)
+{
+    DWFixed n, q;
+    WWFixed s;
+
+    n.DWF_int = dimension.WWF_int;		/* cwd */
+    n.DWF_frac = dimension.WWF_frac;
+    GrObjDWFAdd(&n, change);
+    GrSDivDWFbyWWF(&n, &dimension, &q);
+    s.WWF_int = (sword) (word) q.DWF_int;
+    s.WWF_frac = q.DWF_frac;
+    return s;
+}
+
+/*
+ * GrObjOTMultiplicativeResizeRelative: the scale (OBJECT width/height
+ * + changes) / (width/height) applied to src in the OBJECT system into
+ * dst, the anchor kept in place.
+ */
+static void
+GrObjOTMultiplicativeResizeRelative(const ObjectTransform *src,
+				    ObjectTransform *dst,
+				    const PointDWFixed *deltas,
+				    GrObjHandleSpecification anchor)
+{
+    GrObjScaleData scale;
+
+    scale.GOSD_xScale = ResizeScale(src->OT_width, &deltas->PDF_x);
+    scale.GOSD_yScale = ResizeScale(src->OT_height, &deltas->PDF_y);
+    GrObjOTScaleRelativeOBJECT(src, dst, &scale, anchor);
+}
+
+/* ShlDWF: times two in 48 bits */
+static void
+ShlDWF(DWFixed *d)
+{
+    GrObjDWFFromI(d, (int64_t) ((uint64_t) GrObjDWFToI(d) << 1));
+}
+
+/*
+ * GrObjOTCalcInteractiveSizeChange: the width and height changes in
+ * OBJECT coordinates (*objDeltas) for the PARENT deltas, the grabbed
+ * handle and the anchor.  Resizing about the center doubles the deltas
+ * (the corner stays on the mouse); middle handles drop the other
+ * delta; flipped dimensions and left/top handles negate.  (The object
+ * is not in a group: its PARENT is the DOCUMENT.)
+ */
+static void
+GrObjOTCalcInteractiveSizeChange(const ObjectTransform *src,
+				 const PointDWFixed *deltas,
+				 GrObjHandleSpecification anchor,
+				 GrObjHandleSpecification grabbed,
+				 PointDWFixed *objDeltas)
+{
+    *objDeltas = *deltas;
+    if (!anchor || anchor == (GOHS_HANDLE_LEFT | GOHS_HANDLE_TOP |
+			      GOHS_HANDLE_RIGHT | GOHS_HANDLE_BOTTOM)) {
+	ShlDWF(&objDeltas->PDF_x);
+	ShlDWF(&objDeltas->PDF_y);
+    }
+    GrObjOTConvertVectorPARENTToOBJECT(src, objDeltas);
+
+    if (!(grabbed & (GOHS_HANDLE_RIGHT | GOHS_HANDLE_LEFT)))
+	objDeltas->PDF_x.DWF_int = 0, objDeltas->PDF_x.DWF_frac = 0;
+    if (!(grabbed & (GOHS_HANDLE_BOTTOM | GOHS_HANDLE_TOP)))
+	objDeltas->PDF_y.DWF_int = 0, objDeltas->PDF_y.DWF_frac = 0;
+
+    if (src->OT_width.WWF_int < 0)
+	GrObjDWFNeg(&objDeltas->PDF_x);
+    if (src->OT_height.WWF_int < 0)
+	GrObjDWFNeg(&objDeltas->PDF_y);
+
+    if (grabbed & GOHS_HANDLE_LEFT)
+	GrObjDWFNeg(&objDeltas->PDF_x);
+    if (grabbed & GOHS_HANDLE_TOP)
+	GrObjDWFNeg(&objDeltas->PDF_y);
+}
+
+/***********************************************************************
+ *		Rotating ([current matrix][rotate], DOCUMENT axes)
+ ***********************************************************************/
+
+/* normal -> sprite */
+void
+GrObjRotateSpriteRelative(optr oself, const WWFixed *degrees,
+			  GrObjHandleSpecification anchor)
+{
+    ObjectTransform *src;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    src = NormalOT(oself);
+    GrObjOTRotateRelative(src, SpriteOT(oself), degrees, anchor);
+}
+
+/* normal -> normal */
+void
+GrObjRotateNormalRelative(optr oself, const WWFixed *degrees,
+			  GrObjHandleSpecification anchor)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = NormalOT(oself);
+    GrObjOTRotateRelative(ot, ot, degrees, anchor);
+}
+
+/*
+ * GrObjOTRotateRelative: the rotation *degrees applied to src's matrix
+ * into dst, dst's center moved so that the anchor stays in place.
+ */
+static void
+GrObjOTRotateRelative(const ObjectTransform *src, ObjectTransform *dst,
+		      const WWFixed *degrees, GrObjHandleSpecification anchor)
+{
+    SrcDestPointDWFixeds anchorPoints;
+
+    CopyCenter(src, dst);
+    GrObjOTGetPARENTHandleCoords(src, anchor, &anchorPoints.SDPDWF_source);
+    GrObjOTApplyRotateRelative(src, dst, *degrees);
+    GrObjOTGetPARENTHandleCoords(dst, anchor, &anchorPoints.SDPDWF_dest);
+    GrObjOTMoveBackToAnchor(dst, &anchorPoints);
+}
+
+/***********************************************************************
+ *		Scaling in the OBJECT system ([scale][current matrix])
+ ***********************************************************************/
+
+/* normal -> sprite (no caller in the asm) */
+void
+GrObjScaleSpriteRelativeOBJECT(optr oself, const GrObjScaleData *scale,
+			       GrObjHandleSpecification anchor)
+{
+    ObjectTransform *src;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    src = NormalOT(oself);
+    GrObjOTScaleRelativeOBJECT(src, SpriteOT(oself), scale, anchor);
+}
+
+/* normal -> normal */
+void
+GrObjScaleNormalRelativeOBJECT(optr oself, const GrObjScaleData *scale,
+			       GrObjHandleSpecification anchor)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = NormalOT(oself);
+    GrObjOTScaleRelativeOBJECT(ot, ot, scale, anchor);
+}
+
+/* sprite -> sprite (no caller in the asm) */
+void
+GrObjScaleSpriteRelativeToSpriteOBJECT(optr oself,
+				       const GrObjScaleData *scale,
+				       GrObjHandleSpecification anchor)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = SpriteOT(oself);
+    GrObjOTScaleRelativeOBJECT(ot, ot, scale, anchor);
+}
+
+/*
+ * GrObjOTScaleRelativeOBJECT: *scale applied to src in its OBJECT
+ * system into dst (no skewing), dst's center moved so that the anchor
+ * stays in place.
+ */
+static void
+GrObjOTScaleRelativeOBJECT(const ObjectTransform *src, ObjectTransform *dst,
+			   const GrObjScaleData *scale,
+			   GrObjHandleSpecification anchor)
+{
+    SrcDestPointDWFixeds anchorPoints;
+
+    CopyCenter(src, dst);
+    GrObjOTGetPARENTHandleCoords(src, anchor, &anchorPoints.SDPDWF_source);
+    GrObjOTApplyScaleRelativeOBJECT(src, dst, scale->GOSD_xScale,
+				    scale->GOSD_yScale);
+    GrObjOTGetPARENTHandleCoords(dst, anchor, &anchorPoints.SDPDWF_dest);
+    GrObjOTMoveBackToAnchor(dst, &anchorPoints);
+}
+
+/***********************************************************************
+ *		Scaling along the DOCUMENT axes ([current matrix][scale])
+ ***********************************************************************/
+
+/* normal -> sprite (no caller in the asm) */
+void
+GrObjScaleSpriteRelative(optr oself, const GrObjScaleData *scale)
+{
+    ObjectTransform *src;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    src = NormalOT(oself);
+    GrObjOTScaleRelative(src, SpriteOT(oself), scale);
+}
+
+/* normal -> normal */
+void
+GrObjScaleNormalRelative(optr oself, const GrObjScaleData *scale)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = NormalOT(oself);
+    GrObjOTScaleRelative(ot, ot, scale);
+}
+
+/* GrObjOTScaleRelative: the matrix only (the center is not copied) */
+static void
+GrObjOTScaleRelative(const ObjectTransform *src, ObjectTransform *dst,
+		     const GrObjScaleData *scale)
+{
+    GrObjOTApplyScaleRelative(src, dst, scale->GOSD_xScale,
+			      scale->GOSD_yScale);
+}
+
+/***********************************************************************
+ *		Moving back to an anchor
+ ***********************************************************************/
+
+/* GrObjMoveNormalBackToAnchor: SDPDWF_source becomes the deltas moved */
+void
+GrObjMoveNormalBackToAnchor(optr oself, SrcDestPointDWFixeds *sdp)
+{
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    GrObjOTMoveBackToAnchor(NormalOT(oself), sdp);
+}
+
+/*
+ * GrObjOTMoveBackToAnchor: source - dest, the fraction's low byte
+ * rounded away (RoundDWFtoDWBF), and ot's center moved by that.
+ */
+static void
+GrObjOTMoveBackToAnchor(ObjectTransform *ot, SrcDestPointDWFixeds *sdp)
+{
+    GrObjPDFSub(&sdp->SDPDWF_source, &sdp->SDPDWF_dest);
+    GrObjRoundDWFToDWBF(&sdp->SDPDWF_source.PDF_x);
+    GrObjRoundDWFToDWBF(&sdp->SDPDWF_source.PDF_y);
+    GrObjOTMoveRelative(ot, ot, &sdp->SDPDWF_source);
+}
+
+/***********************************************************************
+ *		Transforms and gstates
+ ***********************************************************************/
+
+/* GrObjApplySpriteTransform: TRUE if the sprite's matrix is I */
+Boolean
+GrObjApplySpriteTransform(optr oself, GStateHandle gstate)
+{
+    ECGrObjCheckLMemObject(oself);
+    return GrObjOTApplyObjectTransform(SpriteOT(oself), gstate);
+}
+
+/* a TransMatrix of the GrObjTransMatrix, no translation */
+static void
+TransMatrixOfGTM(const GrObjTransMatrix *m, TransMatrix *tm)
+{
+    tm->TM_e11 = m->GTM_e11;
+    tm->TM_e12 = m->GTM_e12;
+    tm->TM_e21 = m->GTM_e21;
+    tm->TM_e22 = m->GTM_e22;
+    tm->TM_e31.DWF_int = 0;
+    tm->TM_e31.DWF_frac = 0;
+    tm->TM_e32.DWF_int = 0;
+    tm->TM_e32.DWF_frac = 0;
+}
+
+/* GrObjSetGStateFromGrObjTransMatrix: the gstate's transform set to
+ * the matrix (GrSetTransform) */
+static void
+GrObjSetGStateFromGrObjTransMatrix(const GrObjTransMatrix *m,
+				   GStateHandle gstate)
+{
+    TransMatrix tm;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    TransMatrixOfGTM(m, &tm);
+    GrSetTransform(gstate, &tm);
+}
+
+/* GrObjOTSetGrObjTransMatrixFromGState: ot's matrix from the gstate */
+static void
+GrObjOTSetGrObjTransMatrixFromGState(ObjectTransform *ot,
+				     GStateHandle gstate)
+{
+    GrObjSetGrObjTransMatrixFromGState(&ot->OT_transform, gstate);
+}
+
+/* GrObjSetGrObjTransMatrixFromGState: the upper 2x2 of the gstate's
+ * transform */
+static void
+GrObjSetGrObjTransMatrixFromGState(GrObjTransMatrix *m, GStateHandle gstate)
+{
+    TransMatrix tm;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrGetTransform(gstate, &tm);
+    m->GTM_e11 = tm.TM_e11;
+    m->GTM_e12 = tm.TM_e12;
+    m->GTM_e21 = tm.TM_e21;
+    m->GTM_e22 = tm.TM_e22;
+}
+
+/*
+ * GrObjOTApplyScaleRelativeOBJECT: [scale][src matrix] into dst's
+ * matrix (a scratch gstate set to src's matrix, the scale applied).
+ */
+static void
+GrObjOTApplyScaleRelativeOBJECT(const ObjectTransform *src,
+				ObjectTransform *dst, WWFixed xScale,
+				WWFixed yScale)
+{
+    GStateHandle gs = GrCreateState(0);
+
+    GrObjSetGStateFromGrObjTransMatrix(&src->OT_transform, gs);
+    GrApplyScale(gs, GrObjWWFAsDWord(xScale), GrObjWWFAsDWord(yScale));
+    GrObjOTSetGrObjTransMatrixFromGState(dst, gs);
+    GrObjOTRemoveCruftFromGrObjTransMatrix(dst);
+    GrDestroyState(gs);
+}
+
+/*
+ * GrObjOTRemoveCruftFromGrObjTransMatrix: elements within 16/65536 of
+ * an integer made that integer (the errors of many small rotations
+ * add up otherwise).
+ */
+#define MIN_REQUIRED_FRAC	16		/* empirically determined */
+
+static void
+RemoveCruft(WWFixed *e)
+{
+    if (!e->WWF_frac)
+	return;
+    if (e->WWF_frac < MIN_REQUIRED_FRAC) {
+	e->WWF_frac = 0;
+    } else if (e->WWF_frac > (word) -MIN_REQUIRED_FRAC) {
+	e->WWF_int = (sword) (word) ((word) e->WWF_int + 1);
+	e->WWF_frac = 0;
+    }
+}
+
+static void
+GrObjOTRemoveCruftFromGrObjTransMatrix(ObjectTransform *ot)
+{
+    RemoveCruft(&ot->OT_transform.GTM_e11);
+    RemoveCruft(&ot->OT_transform.GTM_e12);
+    RemoveCruft(&ot->OT_transform.GTM_e21);
+    RemoveCruft(&ot->OT_transform.GTM_e22);
+}
+
+/* GrObjOTApplyScaleRelative: [src matrix][scale] into dst's matrix */
+static void
+GrObjOTApplyScaleRelative(const ObjectTransform *src, ObjectTransform *dst,
+			  WWFixed xScale, WWFixed yScale)
+{
+    GStateHandle gs = GrCreateState(0);
+
+    GrApplyScale(gs, GrObjWWFAsDWord(xScale), GrObjWWFAsDWord(yScale));
+    GrObjOTApplyGrObjTransMatrix(src, gs);
+    GrObjOTSetGrObjTransMatrixFromGState(dst, gs);
+    GrObjOTRemoveCruftFromGrObjTransMatrix(dst);
+    GrDestroyState(gs);
+}
+
+/* GrObjOTApplyRotateRelative: the rotation before src's matrix, into
+ * dst's matrix */
+static void
+GrObjOTApplyRotateRelative(const ObjectTransform *src, ObjectTransform *dst,
+			   WWFixed degrees)
+{
+    GStateHandle gs = GrCreateState(0);
+
+    GrApplyRotation(gs, GrObjWWFAsDWord(degrees));
+    GrObjOTApplyGrObjTransMatrix(src, gs);
+    GrObjOTSetGrObjTransMatrixFromGState(dst, gs);
+    GrObjOTRemoveCruftFromGrObjTransMatrix(dst);
+    GrDestroyState(gs);
+}
+
+/*
+ * GrObjOTApplySkewRelative: the skew (TM_e21 = tan x degrees, TM_e12 =
+ * -tan y degrees: our coordinate system is upside down) before src's
+ * matrix, into dst's matrix.
+ */
+static void
+GrObjOTApplySkewRelative(const ObjectTransform *src, ObjectTransform *dst,
+			 WWFixed xDegrees, WWFixed yDegrees)
+{
+    GStateHandle gs = GrCreateState(0);
+    TransMatrix tm;
+
+    GrObjGlobalInitTransMatrix(&tm);
+    tm.TM_e21 = GrObjWWFFromDWord(GrQuickTangent(GrObjWWFAsDWord(xDegrees)));
+    tm.TM_e12 = GrObjWWFNeg(GrObjWWFFromDWord(
+			GrQuickTangent(GrObjWWFAsDWord(yDegrees))));
+    GrApplyTransform(gs, &tm);
+    GrObjOTApplyGrObjTransMatrix(src, gs);
+    GrObjOTSetGrObjTransMatrixFromGState(dst, gs);
+    GrObjOTRemoveCruftFromGrObjTransMatrix(dst);
+    GrDestroyState(gs);
+}
+
+/* GrObjApplyNormalTransformSansCenterTranslation: the matrix only */
+void
+GrObjApplyNormalTransformSansCenterTranslation(optr oself,
+					       GStateHandle gstate)
+{
+    ECGrObjCheckLMemObject(oself);
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjOTApplyGrObjTransMatrix(NormalOT(oself), gstate);
+}
+
+/* GrObjApplyTranslationToNormalCenter / ...SpriteCenter: the
+ * translation to the center only */
+void
+GrObjApplyTranslationToNormalCenter(optr oself, GStateHandle gstate)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTApplyTranslationToCenter(NormalOT(oself), gstate);
+}
+
+/* (no caller in the asm) */
+void
+GrObjApplyTranslationToSpriteCenter(optr oself, GStateHandle gstate)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTApplyTranslationToCenter(SpriteOT(oself), gstate);
+}
+
+/***********************************************************************
+ *		Dimensions and centers
+ ***********************************************************************/
+
+/* GrObjGetSpriteOBJECTDimensions (public) */
+void _pascal
+GrObjGetSpriteOBJECTDimensions(optr spriteObject, WWFixed *spriteWidth,
+			       WWFixed *spriteHeight)
+{
+    GrObjOTGetOBJECTDimensions(SpriteOT(spriteObject), spriteWidth,
+			       spriteHeight);
+}
+
+/* GrObjSetNormalOBJECTDimensions: width, height of the unflipped
+ * OBJECT system */
+void
+GrObjSetNormalOBJECTDimensions(optr oself, WWFixed width, WWFixed height)
+{
+    ObjMarkDirty(oself);
+    GrObjOTSetOBJECTDimensions(NormalOT(oself), width, height);
+}
+
+/* (no caller in the asm) */
+void
+GrObjSetSpriteOBJECTDimensions(optr oself, WWFixed width, WWFixed height)
+{
+    ObjMarkDirty(oself);
+    GrObjOTSetOBJECTDimensions(SpriteOT(oself), width, height);
+}
+
+static void
+GrObjOTSetOBJECTDimensions(ObjectTransform *ot, WWFixed width,
+			   WWFixed height)
+{
+    ot->OT_width = width;
+    ot->OT_height = height;
+}
+
+/* GrObjSetNormalCenter (no ObjMarkDirty, as the asm) */
+void
+GrObjSetNormalCenter(optr oself, const PointDWFixed *center)
+{
+    GrObjOTSetCenter(NormalOT(oself), center);
+}
+
+/* (no caller in the asm) */
+void
+GrObjSetSpriteCenter(optr oself, const PointDWFixed *center)
+{
+    GrObjOTSetCenter(SpriteOT(oself), center);
+}
+
+static void
+GrObjOTSetCenter(ObjectTransform *ot, const PointDWFixed *center)
+{
+    ot->OT_center = *center;
+}
+
+/***********************************************************************
+ *		Converting points and vectors
+ ***********************************************************************/
+
+/* the DWFixed's int fits in a sword (its high word is the low word's
+ * sign extension) */
+static Boolean
+FitsWWF(const DWFixed *d)
+{
+    return (word) ((dword) d->DWF_int >> 16) ==
+	   (word) ((sword) (word) d->DWF_int < 0 ? 0xffff : 0);
+}
+
+/*
+ * GrObjConvertNormalPARENTToWWFCENTERRELATIVE: *parentPt - the normal
+ * center, if both fit in WWFixed (TRUE).
+ */
+Boolean
+GrObjConvertNormalPARENTToWWFCENTERRELATIVE(optr oself,
+					    const PointDWFixed *parentPt,
+					    PointWWFixed *result)
+{
+    const ObjectTransform *ot;
+    DWFixed dx, dy;
+
+    ECGrObjCheckLMemObject(oself);
+    ot = NormalOT(oself);
+    dx = parentPt->PDF_x;
+    GrObjDWFSub(&dx, &ot->OT_center.PDF_x);
+    if (!FitsWWF(&dx))
+	return FALSE;
+    dy = parentPt->PDF_y;
+    GrObjDWFSub(&dy, &ot->OT_center.PDF_y);
+    if (!FitsWWF(&dy))
+	return FALSE;
+    result->PF_x.WWF_int = (sword) (word) dx.DWF_int;
+    result->PF_x.WWF_frac = dx.DWF_frac;
+    result->PF_y.WWF_int = (sword) (word) dy.DWF_int;
+    result->PF_y.WWF_frac = dy.DWF_frac;
+    return TRUE;
+}
+
+/* GrObjOTConvertVectorPARENTToOBJECT: through ot's matrix only */
+void
+GrObjOTConvertVectorPARENTToOBJECT(const ObjectTransform *ot,
+				   PointDWFixed *point)
+{
+    GStateHandle gs = GrCreateState(0);
+
+    GrObjOTApplyGrObjTransMatrix(ot, gs);
+    GrUntransformDWFixed(gs, point);
+    GrDestroyState(gs);
+}
+
+/* GrObjConvertNormalWWFVectorPARENTToOBJECT: through the normal matrix */
+void
+GrObjConvertNormalWWFVectorPARENTToOBJECT(optr oself, PointWWFixed *v)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTConvertWWFVectorPARENTToOBJECT(NormalOT(oself), v);
+}
+
+static void
+GrObjOTConvertWWFVectorPARENTToOBJECT(const ObjectTransform *ot,
+				      PointWWFixed *v)
+{
+    GStateHandle gs = GrCreateState(0);
+    PointWWFixed r;
+
+    GrObjOTApplyGrObjTransMatrix(ot, gs);
+    GrUntransformWWFixed(gs, GrObjWWFAsDWord(v->PF_x),
+			 GrObjWWFAsDWord(v->PF_y), &r);
+    *v = r;
+    GrDestroyState(gs);
+}
+
+/*
+ * GrObjRulePoint: the point snapped by the body's ruler
+ * (MSG_VIS_RULER_RULE_LARGE_PTR; the asm sent it without MF_CALL, the
+ * ruler runs in this thread: a call, so the point comes back).  TRUE if
+ * the strategy has any of the mouse tweaking flags.
+ */
+Boolean
+GrObjRulePoint(optr oself, PointDWFixed *point,
+	       VisRulerConstrainStrategy strategy)
+{
+    optr ruler = GrObjGetRulerOD(OptrToHandle(oself));
+
+    if (ruler)
+	@call ruler::MSG_VIS_RULER_RULE_LARGE_PTR(point, strategy);
+    return (strategy & VRCS_MOUSE_TWEAKING_FLAGS) != 0;
+}
+
+/* GrObjConvertNormalOBJECTToPARENT / ...Sprite...: through the whole
+ * transform */
+void
+GrObjConvertNormalOBJECTToPARENT(optr oself, PointDWFixed *point)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTConvertOBJECTToPARENT(NormalOT(oself), point);
+}
+
+/* (no caller in the asm) */
+void
+GrObjConvertSpriteOBJECTToPARENT(optr oself, PointDWFixed *point)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTConvertOBJECTToPARENT(SpriteOT(oself), point);
+}
+
+void
+GrObjOTConvertOBJECTToPARENT(const ObjectTransform *ot, PointDWFixed *point)
+{
+    GStateHandle gs = GrCreateState(0);
+
+    GrObjOTApplyObjectTransform(ot, gs);
+    GrTransformDWFixed(gs, point);
+    GrDestroyState(gs);
+}
+
+/*
+ * GrObjSetOBJECTDimensionsAndIdentityMatrix: width and height (a zero
+ * one becomes 1: the resize code does not like zero) and the identity
+ * matrix (no ObjMarkDirty, as the asm).
+ */
+void
+GrObjSetOBJECTDimensionsAndIdentityMatrix(optr oself, WWFixed width,
+					  WWFixed height)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ot = NormalOT(oself);
+    if (!width.WWF_int && !width.WWF_frac)
+	width.WWF_int = 1;
+    ot->OT_width = width;
+    if (!height.WWF_int && !height.WWF_frac)
+	height.WWF_int = 1;
+    ot->OT_height = height;
+    GrObjGlobalInitGrObjTransMatrix(&ot->OT_transform);
+}
+
+/* GrObjGetNormalOBJECTDimensions (public) */
+void _pascal
+GrObjGetNormalOBJECTDimensions(optr normalObject, WWFixed *normalWidth,
+			       WWFixed *normalHeight)
+{
+    GrObjOTGetOBJECTDimensions(NormalOT(normalObject), normalWidth,
+			       normalHeight);
+}
+
+void
+GrObjOTGetOBJECTDimensions(const ObjectTransform *ot, WWFixed *width,
+			   WWFixed *height)
+{
+    *width = ot->OT_width;
+    *height = ot->OT_height;
+}
+
+/* GrObjApplyNormalTransform (public): TRUE if the matrix is I */
+Boolean _pascal
+GrObjApplyNormalTransform(optr grobjOD, GStateHandle gstate)
+{
+    ECGrObjCheckLMemObject(grobjOD);
+    return GrObjOTApplyObjectTransform(NormalOT(grobjOD), gstate);
+}
+
+/* GrObjOTApplyObjectTransform: the translation to the center, then the
+ * matrix; TRUE if the matrix is I */
+Boolean
+GrObjOTApplyObjectTransform(const ObjectTransform *ot, GStateHandle gstate)
+{
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjOTApplyTranslationToCenter(ot, gstate);
+    return GrObjOTApplyGrObjTransMatrix(ot, gstate);
+}
+
+static Boolean
+GrObjOTApplyGrObjTransMatrix(const ObjectTransform *ot, GStateHandle gstate)
+{
+    return GrObjApplyGrObjTransMatrix(&ot->OT_transform, gstate);
+}
+
+/*
+ * GrObjApplyGrObjTransMatrix: nothing for the identity (TRUE); a
+ * gstring gets GrApplyTransform, other gstates the product set at once
+ * (GrSetTransform is bad for gstrings).
+ */
+static Boolean
+GrObjApplyGrObjTransMatrix(const GrObjTransMatrix *m, GStateHandle gstate)
+{
+    if (GrObjCheckGrObjTransMatrixForIdentity(m))
+	return TRUE;
+    if (GrGetGStringHandle(gstate))
+	GrObjApplyGrObjTransMatrixToGString(m, gstate);
+    else
+	GrObjApplyGrObjTransMatrixToGState(m, gstate);
+    return FALSE;
+}
+
+/* GrMulWWFixedPtr */
+static sdword
+MulWWF(WWFixed a, WWFixed b)
+{
+    return (sdword) GrMulWWFixed(GrObjWWFAsDWord(a), GrObjWWFAsDWord(b));
+}
+
+/* the 32-bit sum of two products (add, adc) */
+static WWFixed
+MulAddWWF(WWFixed a, WWFixed b, WWFixed c, WWFixed d)
+{
+    return GrObjWWFFromI((sdword) ((dword) MulWWF(a, b) +
+				   (dword) MulWWF(c, d)));
+}
+
+/*
+ * GrObjApplyGrObjTransMatrixToGState: the gstate's transform T becomes
+ * [m][T] (its 2x2 part; the translation kept); if T's 2x2 part is the
+ * identity, m is copied in.
+ */
+static void
+GrObjApplyGrObjTransMatrixToGState(const GrObjTransMatrix *m,
+				   GStateHandle gstate)
+{
+    TransMatrix t, n;
+
+    GrGetTransform(gstate, &t);
+    if (GrObjCheckGrObjTransMatrixForIdentity((const GrObjTransMatrix *)
+					      (const void *) &t)) {
+	t.TM_e11 = m->GTM_e11;
+	t.TM_e12 = m->GTM_e12;
+	t.TM_e21 = m->GTM_e21;
+	t.TM_e22 = m->GTM_e22;
+	GrSetTransform(gstate, &t);
+	return;
+    }
+    n.TM_e11 = MulAddWWF(m->GTM_e11, t.TM_e11, m->GTM_e12, t.TM_e21);
+    n.TM_e21 = MulAddWWF(m->GTM_e21, t.TM_e11, m->GTM_e22, t.TM_e21);
+    n.TM_e22 = MulAddWWF(m->GTM_e21, t.TM_e12, m->GTM_e22, t.TM_e22);
+    n.TM_e12 = MulAddWWF(m->GTM_e11, t.TM_e12, m->GTM_e12, t.TM_e22);
+    n.TM_e31 = t.TM_e31;
+    n.TM_e32 = t.TM_e32;
+    GrSetTransform(gstate, &n);
+}
+
+/* GrObjApplyGrObjTransMatrixToGString: GrApplyTransform of the matrix
+ * (no translation) */
+static void
+GrObjApplyGrObjTransMatrixToGString(const GrObjTransMatrix *m,
+				    GStateHandle gstate)
+{
+    TransMatrix tm;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    TransMatrixOfGTM(m, &tm);
+    GrApplyTransform(gstate, &tm);
+}
+
+/* GrObjCheckGrObjTransMatrixForIdentity: exactly 1.0, 0, 0, 1.0 */
+Boolean
+GrObjCheckGrObjTransMatrixForIdentity(const GrObjTransMatrix *m)
+{
+    return !m->GTM_e11.WWF_frac && !m->GTM_e12.WWF_int &&
+	   !m->GTM_e12.WWF_frac && !m->GTM_e21.WWF_int &&
+	   !m->GTM_e21.WWF_frac && !m->GTM_e22.WWF_frac &&
+	   m->GTM_e11.WWF_int == 1 && m->GTM_e22.WWF_int == 1;
+}
+
+/*
+ * GrObjOTApplyTranslationToCenter: the translation to ot's center: one
+ * GrApplyTranslation if both int parts fit in a word, else the 32-bit
+ * int parts first (GrApplyTranslationDWord) and the fractions after.
+ */
+static void
+GrObjOTApplyTranslationToCenter(const ObjectTransform *ot,
+				GStateHandle gstate)
+{
+    const DWFixed *x = &ot->OT_center.PDF_x, *y = &ot->OT_center.PDF_y;
+
+    if (FitsWWF(y) && FitsWWF(x)) {
+	GrApplyTranslation(gstate,
+			   ((dword) (word) x->DWF_int << 16) | x->DWF_frac,
+			   ((dword) (word) y->DWF_int << 16) | y->DWF_frac);
+	return;
+    }
+    GrApplyTranslationDWord(gstate, x->DWF_int, y->DWF_int);
+    GrApplyTranslation(gstate, (WWFixedAsDWord) x->DWF_frac,
+		       (WWFixedAsDWord) y->DWF_frac);
+}
+
+/*
+ * GrObjConvertNormalPARENTToWWFOBJECT: *parentPt (unchanged) to OBJECT
+ * through the normal transform; TRUE if it fits in WWFixed.  As the
+ * asm, x is stored before y is checked.
+ */
+Boolean
+GrObjConvertNormalPARENTToWWFOBJECT(optr oself, const PointDWFixed *parentPt,
+				    PointWWFixed *objectPt)
+{
+    PointDWFixed point = *parentPt;
+
+    GrObjConvertNormalPARENTToOBJECT(oself, &point);
+    if (!FitsWWF(&point.PDF_x))
+	return FALSE;
+    objectPt->PF_x.WWF_int = (sword) (word) point.PDF_x.DWF_int;
+    objectPt->PF_x.WWF_frac = point.PDF_x.DWF_frac;
+    if (!FitsWWF(&point.PDF_y))
+	return FALSE;
+    objectPt->PF_y.WWF_int = (sword) (word) point.PDF_y.DWF_int;
+    objectPt->PF_y.WWF_frac = point.PDF_y.DWF_frac;
+    return TRUE;
+}
+
+/* GrObjConvertNormalPARENTToOBJECT: through the normal transform */
+static void
+GrObjConvertNormalPARENTToOBJECT(optr oself, PointDWFixed *point)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTConvertPARENTToOBJECT(NormalOT(oself), point);
+}
+
+static void
+GrObjOTConvertPARENTToOBJECT(const ObjectTransform *ot, PointDWFixed *point)
+{
+    GStateHandle gs = GrCreateState(0);
+
+    GrObjOTApplyObjectTransform(ot, gs);
+    GrUntransformDWFixed(gs, point);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		Transforming (the transform before the object's)
+ ***********************************************************************/
+
+/* normal -> sprite (no caller in the asm) */
+void
+GrObjTransformSpriteRelative(optr oself, const TransMatrix *tm)
+{
+    ObjectTransform *dst;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    dst = SpriteOTMissing(oself);
+    GrObjOTTransformRelative(NormalOTNoEC(oself), dst, tm);
+}
+
+/* normal -> normal */
+void
+GrObjTransformNormalRelative(optr oself, const TransMatrix *tm)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = NormalOT(oself);
+    GrObjOTTransformRelative(ot, ot, tm);
+}
+
+/*
+ * GrObjOTTransformRelative: src's center transformed by *tm into dst's
+ * center, [src matrix][tm] into dst's matrix.
+ */
+static void
+GrObjOTTransformRelative(const ObjectTransform *src, ObjectTransform *dst,
+			 const TransMatrix *tm)
+{
+    GStateHandle gs = GrCreateState(0);
+
+    GrApplyTransform(gs, tm);
+    GrObjOTGStateTransformCenterRelative(src, dst, gs);
+    GrObjOTApplyGrObjTransMatrix(src, gs);
+    GrObjOTSetGrObjTransMatrixFromGState(dst, gs);
+    GrDestroyState(gs);
+}
+
+/* dst's center = src's center through the gstate */
+static void
+GrObjOTGStateTransformCenterRelative(const ObjectTransform *src,
+				     ObjectTransform *dst,
+				     GStateHandle gstate)
+{
+    dst->OT_center = src->OT_center;
+    GrTransformDWFixed(gstate, &dst->OT_center);
+}
+
+/***********************************************************************
+ *		Skewing ([current matrix][skew])
+ ***********************************************************************/
+
+/* normal -> sprite (no caller in the asm) */
+void
+GrObjSkewSpriteRelative(optr oself, const GrObjSkewData *skew)
+{
+    ObjectTransform *src;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    src = NormalOT(oself);
+    GrObjOTSkewRelative(src, SpriteOT(oself), skew);
+}
+
+/* normal -> normal */
+void
+GrObjSkewNormalRelative(optr oself, const GrObjSkewData *skew)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = NormalOT(oself);
+    GrObjOTSkewRelative(ot, ot, skew);
+}
+
+static void
+GrObjOTSkewRelative(const ObjectTransform *src, ObjectTransform *dst,
+		    const GrObjSkewData *skew)
+{
+    CopyCenter(src, dst);
+    GrObjOTApplySkewRelative(src, dst, skew->GOSD_xDegrees,
+			     skew->GOSD_yDegrees);
+}
+
+/***********************************************************************
+ *		Absolute dimensions
+ ***********************************************************************/
+
+void
+GrObjGetAbsNormalOBJECTDimensions(optr oself, WWFixed *width,
+				  WWFixed *height)
+{
+    GrObjOTGetAbsOBJECTDimensions(NormalOT(oself), width, height);
+}
+
+/* GrObjGetAbsSpriteOBJECTDimensions (public) */
+void _pascal
+GrObjGetAbsSpriteOBJECTDimensions(optr spriteObject, WWFixed *spriteWidth,
+				  WWFixed *spriteHeight)
+{
+    GrObjOTGetAbsOBJECTDimensions(SpriteOT(spriteObject), spriteWidth,
+				  spriteHeight);
+}
+
+/* |OT_width|, |OT_height| (negwwf: 0x8000.0000 stays itself) */
+static void
+GrObjOTGetAbsOBJECTDimensions(const ObjectTransform *ot, WWFixed *width,
+			      WWFixed *height)
+{
+    *width = ot->OT_width;
+    if (width->WWF_int < 0)
+	*width = GrObjWWFNeg(*width);
+    *height = ot->OT_height;
+    if (height->WWF_int < 0)
+	*height = GrObjWWFNeg(*height);
+}

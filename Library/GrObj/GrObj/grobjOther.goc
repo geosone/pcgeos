@@ -1,0 +1,418 @@
+/*
+ * grobjOther.goc -- after grobjOther.asm: the action notification
+ * output, the center, adding to and removing from the body, the hit
+ * evaluation of rectangular objects, the anchor, instructions, the wrap
+ * type, the paste inside and insert/delete flags and GOI_attrFlags with
+ * their undo.
+ */
+@include "grobjInt.goh"
+
+static void GrObjGenerateUndoChangeGrObjFlagsChain(optr oself);
+static void GrObjGenerateAttributeFlagsChangeUndo(optr oself,
+						  Message undoMsg,
+						  word setFlags,
+						  word resetFlags);
+
+/***********************************************************************
+ *		GrObjSetActionNotificationOutput
+ ***********************************************************************
+ * MSG_GO_SET_ACTION_NOTIFICATION_OUTPUT: the output of the action
+ * notification (ATTR_GO_ACTION_NOTIFICATION; a null handle clears it
+ * and GOOF_HAS_ACTION_NOTIFICATION).  Not for the attribute manager.
+ * The asm returned bp unchanged: messageNumber.
+ */
+@extern method GrObjClass, MSG_GO_SET_ACTION_NOTIFICATION_OUTPUT
+{
+    if (pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return (word) messageNumber;
+    if (OptrToHandle(object) != NullHandle)
+	pself->GOI_optFlags |= GOOF_HAS_ACTION_NOTIFICATION;
+    else
+	pself->GOI_optFlags &= ~GOOF_HAS_ACTION_NOTIFICATION;
+    ObjMarkDirty(oself);
+    GrObjGlobalSetActionNotificationOutput(oself,
+					   ATTR_GO_ACTION_NOTIFICATION,
+					   object);
+    return (word) messageNumber;
+}
+
+/***********************************************************************
+ *		GrObjSuspendActionNotification / ...Unsuspend...
+ ***********************************************************************
+ * MSG_GO_SUSPEND_ACTION_NOTIFICATION, MSG_GO_UNSUSPEND_...: the count
+ * of ATTR_GO_ACTION_NOTIFICATION (not in the attribute manager: it
+ * sends no notifications).
+ */
+@extern method GrObjClass, MSG_GO_SUSPEND_ACTION_NOTIFICATION
+{
+    if (pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return;
+    GrObjGlobalSuspendActionNotification(oself,
+					 ATTR_GO_ACTION_NOTIFICATION);
+}
+
+@extern method GrObjClass, MSG_GO_UNSUSPEND_ACTION_NOTIFICATION
+{
+    if (pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return;
+    GrObjGlobalUnsuspendActionNotification(oself,
+					   ATTR_GO_ACTION_NOTIFICATION);
+}
+
+/***********************************************************************
+ *		GrObjGetCenter
+ ***********************************************************************
+ * MSG_GO_GET_CENTER: OT_center of the normal transform.
+ */
+@extern method GrObjClass, MSG_GO_GET_CENTER
+{
+    (void) pself;
+    *center = GrObjNormalTransformOf(oself)->OT_center;
+}
+
+/***********************************************************************
+ *		GrObjAfterAddedToBody / GrObjBeforeRemovedFromBody
+ ***********************************************************************
+ * GOOF_ADDED_TO_BODY set / cleared (the floater is never in the
+ * document: EC error).
+ */
+@extern method GrObjClass, MSG_GO_AFTER_ADDED_TO_BODY
+{
+    EC_ERROR_IF(pself->GOI_optFlags & GOOF_FLOATER, FLOATER_IN_DOCUMENT);
+    ObjMarkDirty(oself);
+    pself->GOI_optFlags |= GOOF_ADDED_TO_BODY;
+}
+
+@extern method GrObjClass, MSG_GO_BEFORE_REMOVED_FROM_BODY
+{
+    ObjMarkDirty(oself);
+    pself->GOI_optFlags &= ~GOOF_ADDED_TO_BODY;
+}
+
+/***********************************************************************
+ *		GrObjEvaluatePARENTPointForEdit
+ ***********************************************************************
+ * MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT: the notes of the selection
+ * evaluation, the rating EVALUATE_NONE (the default).
+ */
+@extern method GrObjClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT
+{
+    (void) pself;
+    @call oself::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(retVal, point);
+    retVal->EPRAN_rating = EVALUATE_NONE;
+}
+
+/***********************************************************************
+ *		GrObjEvaluatePARENTPointForSelection
+ ***********************************************************************
+ * MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION: EVALUATE_HIGH and
+ * EPN_BLOCKS_LOWER_OBJECTS if the point (OBJECT coordinates) is within
+ * the OBJECT bounds grown by MINIMUM_SELECT_DELTA, else EVALUATE_NONE;
+ * EPN_SELECTION_LOCK_SET with the select lock.  Not kept: the asm grew
+ * the bounds by dx = MINIMUM_SELECT_DELTA with whatever cx held as the
+ * fraction; here the fraction is 0.
+ */
+@extern method GrObjClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION
+{
+    RectWWFixed bounds;
+    PointWWFixed pt;
+    WWFixed delta;
+    EvaluatePositionRating rating = EVALUATE_NONE;
+    EvaluatePositionNotes notes = 0;
+
+    (void) pself;
+    if (GrObjConvertNormalPARENTToWWFOBJECT(oself, point, &pt)) {
+	GrObjGetWWFOBJECTBounds(oself, &bounds);
+	delta.WWF_int = MINIMUM_SELECT_DELTA;
+	delta.WWF_frac = 0;
+	GrObjGlobalExpandRectWWFixedByWWFixed(&bounds, delta);
+	if (GrObjGlobalIsPointWWFixedInsideRectWWFixed(&bounds, &pt)) {
+	    /* blots out the objects beneath it */
+	    rating = EVALUATE_HIGH;
+	    notes = EPN_BLOCKS_LOWER_OBJECTS;
+	}
+    }
+    if (GrObjInstOf(oself)->GOI_locks & GOL_SELECT)
+	notes |= EPN_SELECTION_LOCK_SET;
+    retVal->EPRAN_rating = rating;
+    retVal->EPRAN_notes = notes;
+}
+
+/***********************************************************************
+ *		GrObjEvaluatePARENTPointForSelectionWithLineWidth
+ ***********************************************************************
+ * The hit evaluation of rectangular objects with the line width: the
+ * OBJECT bounds grown by the line width plus slop; outside: none;
+ * inside, the inner rectangle (shrunk by twice the adjust) decides with
+ * the area attributes (GrObjGlobalCompleteHitDetectionWithAreaAttrCheck).
+ */
+EvaluatePositionRating
+GrObjEvaluatePARENTPointForSelectionWithLineWidth(optr oself,
+						  const PointDWFixed *point,
+						  EvaluatePositionNotes *notes)
+{
+    RectWWFixed bounds;
+    PointWWFixed pt;
+    WWFixed xAdjust, yAdjust;
+    EvaluatePositionRating rating = EVALUATE_NONE;
+    Boolean inner;
+
+    ECGrObjCheckLMemObject(oself);
+    *notes = 0;
+    if (GrObjConvertNormalPARENTToWWFOBJECT(oself, point, &pt)) {
+	GrObjGetWWFOBJECTBounds(oself, &bounds);
+	GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjust(oself, &xAdjust,
+							  &yAdjust);
+	GrObjGlobalAsymetricExpandRectWWFixedByWWFixed(&bounds, xAdjust,
+						       yAdjust);
+	if (GrObjGlobalIsPointWWFixedInsideRectWWFixed(&bounds, &pt)) {
+	    /* collapse by twice the adjust to the inner rectangle */
+	    GrObjGlobalAsymetricExpandRectWWFixedByWWFixed(&bounds,
+		GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(
+			GrObjWWFNeg(xAdjust)) << 1)),
+		GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(
+			GrObjWWFNeg(yAdjust)) << 1)));
+	    inner = GrObjGlobalIsPointWWFixedInsideRectWWFixed(&bounds, &pt);
+	    rating = GrObjGlobalCompleteHitDetectionWithAreaAttrCheck(oself,
+							inner, notes);
+	}
+    }
+    if (GrObjInstOf(oself)->GOI_locks & GOL_SELECT)
+	*notes |= EPN_SELECTION_LOCK_SET;
+    return rating;
+}
+
+/***********************************************************************
+ *		GrObjGetAnchorDOCUMENT
+ ***********************************************************************
+ * MSG_GO_GET_ANCHOR_DOCUMENT: GOHAD_anchor = the DOCUMENT coords of the
+ * handle GOHAD_handle (not for objects in groups: EC error).
+ */
+@extern method GrObjClass, MSG_GO_GET_ANCHOR_DOCUMENT
+{
+    EC_ERROR_IF(pself->GOI_optFlags & GOOF_IN_GROUP,
+		OBJECT_CANNOT_BE_IN_A_GROUP);
+    GrObjGetNormalDOCUMENTHandleCoords(oself, data->GOHAD_handle,
+				       &data->GOHAD_anchor);
+}
+
+/***********************************************************************
+ *		GrObjMakeInstruction
+ ***********************************************************************
+ * MSG_GO_MAKE_INSTRUCTION: GOAF_INSTRUCTION set (undo: MSG_GO_MAKE_NOT_
+ * INSTRUCTION).  While instructions are not drawn the object is
+ * unselected first (it could not draw its handles any more) and
+ * invalidated (MSG_VIS_INVALIDATE, as the asm sent it) after; not for
+ * the attribute manager.
+ */
+@extern method GrObjClass, MSG_GO_MAKE_INSTRUCTION
+{
+    Boolean invalidate = FALSE;
+
+    GrObjGenerateAttributeFlagsChangeUndo(oself, MSG_GO_MAKE_NOT_INSTRUCTION,
+					  0, 0);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    if (!(pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER) &&
+	!(GrObjGetDrawFlagsFromBody(OptrToHandle(oself)) &
+	  GODF_DRAW_INSTRUCTIONS)) {
+	invalidate = TRUE;
+	@call oself::MSG_GO_BECOME_UNSELECTED();
+    }
+    pself = GrObjInstOf(oself);
+    pself->GOI_attrFlags |= GOAF_INSTRUCTION;
+    GrObjOptSendUINotification(oself, GOUINT_GROBJ_SELECT);
+    if (invalidate)
+	@call oself::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		GrObjMakeNotInstruction
+ ***********************************************************************
+ * MSG_GO_MAKE_NOT_INSTRUCTION: GOAF_INSTRUCTION cleared (undo:
+ * MSG_GO_MAKE_INSTRUCTION); invalidated if instructions were not drawn
+ * (not for the attribute manager).
+ */
+@extern method GrObjClass, MSG_GO_MAKE_NOT_INSTRUCTION
+{
+    GrObjGenerateAttributeFlagsChangeUndo(oself, MSG_GO_MAKE_INSTRUCTION,
+					  0, 0);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_attrFlags &= ~GOAF_INSTRUCTION;
+    GrObjOptSendUINotification(oself, GOUINT_GROBJ_SELECT);
+    if (GrObjGetDrawFlagsFromBody(OptrToHandle(oself)) &
+	GODF_DRAW_INSTRUCTIONS)
+	return;
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return;
+    @call oself::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		GrObjSetWrapTextType
+ ***********************************************************************
+ * MSG_GO_SET_WRAP_TEXT_TYPE (not with the wrap lock).  Wrap inside also
+ * makes the area unfilled (SDM_0, without undo).  If the type changes:
+ * GOAF_WRAP, the action notification GOANT_WRAP_CHANGED and the UI.
+ * As the asm, the undo chain is made even when the type stays.
+ */
+@extern method GrObjClass, MSG_GO_SET_WRAP_TEXT_TYPE
+{
+    word newWrap, flags;
+
+    EC_ERROR_IF((word) type > GOWTT_WRAP_INSIDE,
+		GROBJ_BAD_GROBJ_WRAP_TEXT_TYPE);
+    if (pself->GOI_locks & GOL_WRAP)
+	return;
+
+    /* wrap inside: unfilled, or the text could not be seen */
+    if ((word) type == GOWTT_WRAP_INSIDE) {
+	GrObjGlobalUndoIgnoreActions();
+	@call oself::MSG_GO_SET_AREA_MASK(SDM_0);
+	GrObjGlobalUndoAcceptActions();
+    }
+
+    GrObjGenerateUndoChangeGrObjFlagsChain(oself);
+    newWrap = (word) ((word) (byte) type << GOAF_WRAP_OFFSET);
+    pself = GrObjInstOf(oself);
+    flags = pself->GOI_attrFlags;
+    if (newWrap == (flags & GOAF_WRAP))
+	return;
+    pself->GOI_attrFlags = (flags & ~GOAF_WRAP) | newWrap;
+    ObjMarkDirty(oself);
+    GrObjOptNotifyAction(oself, GOANT_WRAP_CHANGED);
+    GrObjOptSendUINotification(oself, GOUINT_GROBJ_SELECT);
+}
+
+/***********************************************************************
+ *		GrObjCheckActionModes
+ ***********************************************************************
+ * MSG_GO_CHECK_ACTION_MODES: the asm set the carry if any action mode
+ * was set and left cx alone; the C message returns the modes (non-zero
+ * for the asm's carry).
+ */
+@extern method GrObjClass, MSG_GO_CHECK_ACTION_MODES
+{
+    (void) oself;
+    return pself->GOI_actionModes;
+}
+
+/***********************************************************************
+ *		GrObjSetPasteInside
+ ***********************************************************************
+ * MSG_GO_SET_PASTE_INSIDE: GOAF_PASTE_INSIDE (not in the attribute
+ * manager), with undo.
+ */
+@extern method GrObjClass, MSG_GO_SET_PASTE_INSIDE
+{
+    if (pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return;
+    GrObjGenerateUndoChangeGrObjFlagsChain(oself);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_attrFlags &= ~GOAF_PASTE_INSIDE;
+    if ((byte) setPaste)
+	pself->GOI_attrFlags |= GOAF_PASTE_INSIDE;
+}
+
+/*
+ * The three insert/delete flags: with undo and the UI notification.
+ */
+static void
+GrObjSetInsertDeleteFlag(optr oself, GrObjAttrFlags flag, Boolean allowed)
+{
+    GrObjInstance *g;
+
+    GrObjGenerateUndoChangeGrObjFlagsChain(oself);
+    ObjMarkDirty(oself);
+    g = GrObjInstOf(oself);
+    g->GOI_attrFlags &= ~flag;
+    if ((byte) allowed)
+	g->GOI_attrFlags |= flag;
+    GrObjOptSendUINotification(oself, GOUINT_GROBJ_SELECT);
+}
+
+@extern method GrObjClass, MSG_GO_SET_INSERT_DELETE_MOVE_ALLOWED
+{
+    (void) pself;
+    GrObjSetInsertDeleteFlag(oself, GOAF_INSERT_DELETE_MOVE_ALLOWED,
+			     allowed);
+}
+
+@extern method GrObjClass, MSG_GO_SET_INSERT_DELETE_RESIZE_ALLOWED
+{
+    (void) pself;
+    GrObjSetInsertDeleteFlag(oself, GOAF_INSERT_DELETE_RESIZE_ALLOWED,
+			     allowed);
+}
+
+@extern method GrObjClass, MSG_GO_SET_INSERT_DELETE_DELETE_ALLOWED
+{
+    (void) pself;
+    GrObjSetInsertDeleteFlag(oself, GOAF_INSERT_DELETE_DELETE_ALLOWED,
+			     allowed);
+}
+
+/***********************************************************************
+ *		GrObjSetGrObjAttrFlags
+ ***********************************************************************
+ * MSG_GO_SET_GROBJ_ATTR_FLAGS: bits reset then set (the attribute
+ * manager may not set NO_DEFAULT_GROBJ_ATTR_FLAGS), with undo; a
+ * changed wrap type sends GOANT_WRAP_CHANGED; the UI notification.
+ */
+@extern method GrObjClass, MSG_GO_SET_GROBJ_ATTR_FLAGS
+{
+    GrObjAttrFlags orig, flags;
+
+    if (pself->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	bitsToSet &= ~NO_DEFAULT_GROBJ_ATTR_FLAGS;
+    GrObjGenerateUndoChangeGrObjFlagsChain(oself);
+    pself = GrObjInstOf(oself);
+    orig = pself->GOI_attrFlags;
+    flags = (orig & ~bitsToReset) | bitsToSet;
+    pself->GOI_attrFlags = flags;
+    ObjMarkDirty(oself);
+    if ((orig ^ flags) & GOAF_WRAP)
+	GrObjOptNotifyAction(oself, GOANT_WRAP_CHANGED);
+    GrObjOptSendUINotification(oself, GOUINT_GROBJ_SELECT);
+}
+
+@extern method GrObjClass, MSG_GO_GET_GROBJ_ATTR_FLAGS
+{
+    (void) oself;
+    return pself->GOI_attrFlags;
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoChangeGrObjFlagsChain
+ ***********************************************************************
+ * The undo of a change of GOI_attrFlags: MSG_GO_SET_GROBJ_ATTR_FLAGS
+ * with the current flags to set and all to reset.
+ */
+static void
+GrObjGenerateUndoChangeGrObjFlagsChain(optr oself)
+{
+    GrObjGenerateAttributeFlagsChangeUndo(oself,
+		MSG_GO_SET_GROBJ_ATTR_FLAGS,
+		GrObjInstOf(oself)->GOI_attrFlags, (GrObjAttrFlags) 0xffff);
+}
+
+/***********************************************************************
+ *		GrObjGenerateAttributeFlagsChangeUndo
+ ***********************************************************************
+ * An undo chain titled attrFlagsString with the flags action undoMsg
+ * (the asm's cx = setFlags, dx = resetFlags; the extra word was the
+ * caller's bp, here 0; no freeing message).
+ */
+static void
+GrObjGenerateAttributeFlagsChangeUndo(optr oself, Message undoMsg,
+				      word setFlags, word resetFlags)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGlobalStartUndoChain(oself, @attrFlagsString))
+	GrObjGlobalAddFlagsUndoAction(oself, undoMsg, 0,
+				      ((dword) resetFlags << 16) | setFlags,
+				      0, 0);
+    GrObjGlobalEndUndoChain();
+}

@@ -30,6 +30,14 @@
  * of every object, variant superclasses, RELOC_RELOC_ENTRY_POINT -- to
  * exported entries of the owner, its libraries or the kernel
  * (kernelC.h, ABI.md section 13d).
+ *
+ * ObjRelocateEntryPoint and ObjUnRelocateEntryPoint convert an entry
+ * point (a class, a routine) to and from the EntryPointRelocation a
+ * document stores (the permanent name of its geode and its entry
+ * number, the DOS16 layout).  As in the asm the geode must be the
+ * current process or one of its libraries; the kernel is "geos" with
+ * its entry numbers in geos.gp (KUR_ENTRY_KERNEL).  In memory the entry
+ * point is the address (ProcGetLibraryEntry), not a far pointer.
  */
 #include "kernelC.h"
 #include <vm.h>
@@ -419,4 +427,94 @@ void ObjRelocateResourceChunks(MemHandle mh, const GocResource *r)
 		       c->GC_size2);
     }
     MemUnlock(mh);
+}
+
+/* ---------------------------------------------------------------------
+ * Entry points as documents store them (objectReloc.asm, ObjectFile)
+ * ------------------------------------------------------------------- */
+
+/* the permanent name of the kernel (geos.gp: "name geos.kern") */
+static const char kernelName[GEODE_NAME_SIZE] = { 'g', 'e', 'o', 's',
+						   ' ', ' ', ' ', ' ' };
+
+/* the index of `gh' in the library table of `proc', or -1 */
+static int LibraryIndex(GeodeHandle proc, GeodeHandle gh)
+{
+    GeodeCore *c;
+    int i, found = -1;
+
+    GeodeLock();
+    c = GeodeCoreOf(proc);
+    for (i = 0; c && i < c->GC_libraryCount && found < 0; i++)
+	if (c->GC_libraries[i] == gh)
+	    found = i;
+    GeodeUnlock();
+    return found;
+}
+
+/* the entry point a document stored, or NULL if its geode is not the
+ * current process, one of its libraries or the kernel, or it has no
+ * such entry */
+void *ObjRelocateEntryPoint(EntryPointRelocation *relocData)
+{
+    GeodeHandle proc = GeodeGetProcessHandle(), gh;
+    word entry = relocData->EPR_entryNumber;
+    dword code;
+    int lib;
+
+    if (memcmp(relocData->EPR_geodeName, kernelName, GEODE_NAME_SIZE) == 0)
+	code = KUR_MAKE(KUR_ENTRY_KERNEL, entry);
+    else {
+	gh = GeodeFind(relocData->EPR_geodeName, GEODE_NAME_SIZE, 0, 0);
+	if (!gh)
+	    return NULL;
+	if (gh == proc)
+	    code = KUR_MAKE(KUR_ENTRY_OWNER, entry);
+	else if ((lib = LibraryIndex(proc, gh)) >= 0)
+	    code = KUR_MAKE(KUR_ENTRY_LIBRARY, ((dword) lib << 16) | entry);
+	else
+	    return NULL;
+    }
+    return (void *) GeodeRelocToEntry(proc, code);
+}
+
+/* the geode and entry number of `entryPoint', an export of the current
+ * process, one of its libraries or the kernel (EC: fatal if it is none;
+ * else the structure is zeroed, which relocates to NULL) */
+void ObjUnRelocateEntryPoint(EntryPointRelocation *relocData,
+			     void *entryPoint)
+{
+    GeodeHandle proc = GeodeGetProcessHandle(), gh = 0;
+    GeodeCore *c;
+    dword code, idx;
+
+    memset(relocData, 0, sizeof(*relocData));
+    if (!GeodeEntryToReloc(proc, entryPoint, &code)) {
+#if ERROR_CHECK
+	KernelFatal(ILLEGAL_SEGMENT_VALUE);
+#endif
+	return;
+    }
+    idx = KUR_INDEX(code);
+    switch (KUR_SOURCE(code)) {
+    case KUR_ENTRY_KERNEL:
+	memcpy(relocData->EPR_geodeName, kernelName, GEODE_NAME_SIZE);
+	relocData->EPR_entryNumber = (word) idx;
+	return;
+    case KUR_ENTRY_LIBRARY:
+	GeodeLock();
+	c = GeodeCoreOf(proc);
+	gh = c && (idx >> 16) < c->GC_libraryCount ?
+	     c->GC_libraries[idx >> 16] : 0;
+	GeodeUnlock();
+	idx &= 0xffff;
+	break;
+    default:					/* KUR_ENTRY_OWNER */
+	gh = proc;
+	break;
+    }
+    if (!gh || idx > 0xffff)
+	return;
+    relocData->EPR_entryNumber = (word) idx;
+    GeodeGetInfo(gh, GGIT_PERM_NAME_ONLY, relocData->EPR_geodeName);
 }

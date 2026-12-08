@@ -1,0 +1,1605 @@
+/*
+ * grobjVisGuardian.goc -- after grobjVisGuardian.asm:
+ * GrObjVisGuardianClass, the grobject that holds a vis object (its
+ * ward: a GrObjVis subclass) and keeps the ward's vis bounds in step
+ * with its own OBJECT dimensions: creating the ward, the OBJECT to VIS
+ * transform, mouse events and edits handed to the ward, the target and
+ * focus, freeing.
+ */
+@include "grobjInt.goh"
+
+/* GrObjAttemptEditOtherResults (the asm's bl) */
+typedef byte GrObjAttemptEditOtherResults;
+#define GOAEOR_EDIT_GRAB_SET	0
+#define GOAEOR_NOTHING_TO_EDIT	1
+#define GOAEOR_EAT_START_SELECT	2
+
+#if ERROR_CHECK
+static void ECGrObjVisGuardianCheckLMemObject(optr oself);
+#else
+#define ECGrObjVisGuardianCheckLMemObject(o)
+#endif
+
+static void GrObjVisGuardianSetVisBoundsToOBJECTDimensions(optr oself);
+static void GrObjVisGuardianSendGrObjMouseMessageToVisWard(optr oself,
+		Message grobjMsg, GrObjMouseData *mouseData,
+		MouseReturnParams *retVal);
+static void GrObjVisGuardianApplyOBJECTToVISTransform(optr oself,
+						      GStateHandle gstate);
+static Boolean GrObjVisGuardianCalcScaleFactorVISToSPRITEOBJECT(
+				optr oself, WWFixed *xScale,
+				WWFixed *yScale);
+static Boolean GrObjVisGuardianCalcScaleFactorVISToDimensions(optr oself,
+				WWFixed objectWidth, WWFixed objectHeight,
+				WWFixed *xScale, WWFixed *yScale);
+
+/***********************************************************************
+ *		Local helpers
+ ***********************************************************************/
+
+/* the ward, NullOptr if none */
+static optr
+GrObjVisGuardianWard(optr oself)
+{
+    return GrObjVisGuardianGetWardOD(oself);
+}
+
+/* a message without parameters to the ward, sent (the asm's
+ * MF_FIXUP_DS); nothing without a ward */
+static void
+GrObjVisGuardianSendToWard(optr oself, Message msg)
+{
+    (void) GrObjVisGuardianMessageToVisWard(oself, MF_FIXUP_DS,
+					    &GROBJ_MESSAGE_NO_PARAMS(msg));
+}
+
+/* the body of the guardian's block (NullOptr if none) */
+static optr
+GrObjVisGuardianBody(optr oself)
+{
+    return GrObjGetBodyOD(OptrToHandle(oself));
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianMetaInitialize
+ ***********************************************************************/
+@extern method GrObjVisGuardianClass, MSG_META_INITIALIZE
+{
+    pself->GOVGI_flags = 0;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianInitialize
+ ***********************************************************************
+ * MSG_GO_INITIALIZE: the ward created in a block the body chooses, the
+ * superclass, then the ward's vis bounds to the OBJECT dimensions.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_INITIALIZE
+{
+    optr body = GrObjVisGuardianBody(oself);
+    MemHandle block = NullHandle;
+
+    (void) pself;
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) != NullHandle)
+	block = @call body::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    (void) @call oself::MSG_GOVG_CREATE_VIS_WARD(block);
+    @callsuper();
+    GrObjVisGuardianSetVisBoundsToOBJECTDimensions(oself);
+}
+
+/***********************************************************************
+ *		GrobjVisGuardianSetVisWardClass
+ ***********************************************************************/
+@extern method GrObjVisGuardianClass, MSG_GOVG_SET_VIS_WARD_CLASS
+{
+    (void) oself;
+    EC_ERROR_IF(OptrToHandle(pself->GOVGI_ward) != NullHandle,
+		GROBJ_CANT_SET_VIS_WARD_CLASS_AFTER_WARD_CREATED);
+    pself->GOVGI_class = wardClass;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianCreateVisWard
+ ***********************************************************************
+ * MSG_GOVG_CREATE_VIS_WARD: a GOVGI_class object in wardBlock, added as
+ * the ward; the body's potential expansion of that block goes up by
+ * the ward's potential size.  Returns the ward.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_CREATE_VIS_WARD
+{
+    ClassStruct *cls = pself->GOVGI_class;
+    optr ward;
+    optr body;
+    word size = 0;
+
+    EC_ERROR_IF(cls == NULL, OBJECT_VIS_PARENT_HAS_NO_CHILD_CLASS);
+    ward = ObjInstantiate(wardBlock, cls);
+    @call oself::MSG_GOVG_ADD_VIS_WARD(ward);
+    (void) GrObjVisGuardianMessageToVisWard(oself, MF_FIXUP_DS | MF_CALL,
+		&GROBJ_MESSAGE(MSG_GV_GET_POTENTIAL_WARD_SIZE,
+			       (struct { byte _none; } *) NULL, &size));
+    body = GrObjVisGuardianBody(oself);
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_INCREASE_POTENTIAL_EXPANSION(size,
+							OptrToHandle(ward));
+    return ward;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianAddVisWard
+ ***********************************************************************
+ * MSG_GOVG_ADD_VIS_WARD: GOVGI_ward = wardOD and the ward's link back.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_ADD_VIS_WARD
+{
+    EC_ERROR_IF(OptrToHandle(pself->GOVGI_ward) != NullHandle,
+		OBJECT_VIS_PARENT_ALREADY_HAS_CHILD);
+    ObjMarkDirty(oself);
+    pself = GrObjVisGuardianInstOf(oself);
+    pself->GOVGI_ward = wardOD;
+    if (OptrToHandle(wardOD) != NullHandle)
+	@send wardOD::MSG_GV_SET_GUARDIAN_LINK(oself);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianPassToWard
+ ***********************************************************************
+ * MSG_META_SUSPEND, MSG_META_UNSUSPEND: the superclass, then the ward.
+ */
+@extern method GrObjVisGuardianClass, MSG_META_SUSPEND, MSG_META_UNSUSPEND
+{
+    (void) pself;
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, message);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianKbdChar
+ ***********************************************************************/
+@extern method GrObjVisGuardianClass, MSG_META_KBD_CHAR
+{
+    optr ward = GrObjVisGuardianWard(oself);
+
+    (void) pself;
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_META_KBD_CHAR(character, flags, state);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianSendAnotherToolActivated
+ ***********************************************************************
+ * MSG_GO_SEND_ANOTHER_TOOL_ACTIVATED: MSG_GO_ANOTHER_TOOL_ACTIVATED
+ * (this object, ATAF_GUARDIAN) to the selection, the edit and the
+ * mouse grab.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_SEND_ANOTHER_TOOL_ACTIVATED
+{
+    struct {
+	optr				callerOD;
+	AnotherToolActivatedFlags	flags;
+    } p;
+
+    (void) pself;
+    p.callerOD = oself;
+    p.flags = ATAF_GUARDIAN;
+    GrObjSendToSelectedGrObjsAndEditAndMouseGrabSuspended(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_ANOTHER_TOOL_ACTIVATED, &p));
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianGetEditClass
+ ***********************************************************************
+ * MSG_GOVG_GET_EDIT_CLASS: the object's own class.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_GET_EDIT_CLASS
+{
+    (void) pself;
+    return ((MetaBase *) LMemDeref(oself))->MB_class;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianDuplicateFloater
+ ***********************************************************************
+ * MSG_GO_DUPLICATE_FLOATER: the superclass's copy gets a ward of its
+ * own in a block the body chooses.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_DUPLICATE_FLOATER
+{
+    optr newGuardian;
+    MemHandle block;
+
+    EC_ERROR_IF(!(pself->GOI_optFlags & GOOF_FLOATER),
+		OBJECT_BEING_DUPLICATED_IS_NOT_THE_FLOATER);
+    newGuardian = @callsuper();
+    block = @call bodyOD::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    @send newGuardian::MSG_GOVG_CREATE_VIS_WARD(block);
+    return newGuardian;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianHaveBodyGrabTargetAndFocus
+ ***********************************************************************/
+static void
+GrObjVisGuardianHaveBodyGrabTargetAndFocus(optr oself)
+{
+    optr body;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    body = GrObjVisGuardianBody(oself);
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_GRAB_TARGET_FOCUS();
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianInitAndFillPriorityList
+ ***********************************************************************
+ * The body's priority list filled with msg for *point, the class of
+ * the objects this guardian can edit (MSG_GOVG_GET_EDIT_CLASS).
+ */
+static void
+GrObjVisGuardianInitAndFillPriorityList(optr oself,
+					const PointDWFixed *point,
+					Message msg, word maxElements,
+					PriorityListInstructions instr)
+{
+    ClassStruct *cls;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    cls = @call oself::MSG_GOVG_GET_EDIT_CLASS();
+    GrObjGlobalInitAndFillPriorityList(oself, point, msg, maxElements,
+				       instr, cls);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianGetObjectUnderPointToEdit
+ ***********************************************************************
+ * See grobjProto.goh.  *notes gets the first element's priority (the
+ * asm's al: its EvaluatePositionRating).
+ */
+optr
+GrObjVisGuardianGetObjectUnderPointToEdit(optr oself,
+					  GrObjMouseData *mouseData,
+					  EvaluatePositionNotes *notes)
+{
+    optr body;
+    PriorityElement pe;
+
+    GrObjVisGuardianInitAndFillPriorityList(oself, &mouseData->GOMD_point,
+				MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT, 1,
+				PLI_ONLY_INSERT_CLASS | PLI_ONLY_INSERT_HIGH);
+    body = GrObjVisGuardianBody(oself);
+    if (OptrToHandle(body) == NullHandle)
+	return NullOptr;
+    if (@call body::MSG_GB_PRIORITY_LIST_GET_ELEMENT(&pe, 0))
+	return NullOptr;
+    *notes = pe.PE_priority;
+    return pe.PE_optr;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianEvaluateEditGrabForEdit
+ ***********************************************************************
+ * The rating of the edit grab for the start select, if it is of a
+ * class this guardian can edit; EVALUATE_NONE if not or none.
+ */
+static EvaluatePositionRating
+GrObjVisGuardianEvaluateEditGrabForEdit(optr oself,
+					GrObjMouseData *mouseData)
+{
+    ClassStruct *cls;
+    optr edit;
+    EvaluatePositionRatingAndNotes r;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    cls = @call oself::MSG_GOVG_GET_EDIT_CLASS();
+    edit = GrObjGetEditOD(OptrToHandle(oself));
+    if (OptrToHandle(edit) == NullHandle)
+	return EVALUATE_NONE;
+    if (!@call edit::MSG_META_IS_OBJECT_IN_CLASS(cls))
+	return EVALUATE_NONE;
+    @call edit::MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT(&r,
+						&mouseData->GOMD_point);
+    return r.EPRAN_rating;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianAttemptToEditOther
+ ***********************************************************************
+ * Whether another object under the point is more interested in it than
+ * the edit grab (rated editRating): that one becomes editable.  The
+ * ratings compare as signed bytes (jle).
+ */
+static GrObjAttemptEditOtherResults
+GrObjVisGuardianAttemptToEditOther(optr oself, GrObjMouseData *mouseData,
+				   EvaluatePositionRating editRating)
+{
+    optr other;
+    EvaluatePositionNotes otherRating = 0;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    if (editRating == EVALUATE_HIGH)
+	return GOAEOR_EDIT_GRAB_SET;
+    other = GrObjVisGuardianGetObjectUnderPointToEdit(oself, mouseData,
+						      &otherRating);
+    if (OptrToHandle(other) == NullHandle) {
+	if (editRating != EVALUATE_NONE)
+	    return GOAEOR_EDIT_GRAB_SET;
+	return GOAEOR_NOTHING_TO_EDIT;
+    }
+    if ((sbyte) otherRating <= (sbyte) editRating)
+	return GOAEOR_EDIT_GRAB_SET;
+    @send other::MSG_GO_BECOME_EDITABLE();
+    if (!@call oself::MSG_GOVG_CHECK_FOR_EDIT_WITH_FIRST_START_SELECT())
+	return GOAEOR_EAT_START_SELECT;
+    return GOAEOR_EDIT_GRAB_SET;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianStartSelectToEditGrab
+ ***********************************************************************
+ * The body takes the target and focus, the edit grab gets the stored
+ * data and the start select.  (Flags 0 without an edit grab.)
+ */
+static void
+GrObjVisGuardianStartSelectToEditGrab(optr oself, GrObjMouseData *mouseData,
+				      MouseReturnParams *retVal)
+{
+    optr edit;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    GrObjVisGuardianHaveBodyGrabTargetAndFocus(oself);
+    @call oself::MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA();
+    edit = GrObjGetEditOD(OptrToHandle(oself));
+    if (OptrToHandle(edit) == NullHandle) {
+	retVal->flags = 0;
+	return;
+    }
+    @call edit::MSG_GO_LARGE_START_SELECT(retVal, mouseData);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianLargeStartSelect
+ ***********************************************************************
+ * The floater: edit the object under the point (the edit grab or
+ * another) if it may edit existing objects, else create unless it has
+ * no create mode.  In the document: a start select of a guardian being
+ * created by its ward, or edited with the system target, goes to the
+ * ward (ruled first); a guardian creating itself uses the superclass.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_LARGE_START_SELECT
+{
+    GrObjAttemptEditOtherResults res;
+    EvaluatePositionRating rating;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	if (pself->GOVGI_flags & GOVGF_CAN_EDIT_EXISTING_OBJECTS) {
+	    rating = GrObjVisGuardianEvaluateEditGrabForEdit(oself,
+							     mouseData);
+	    res = GrObjVisGuardianAttemptToEditOther(oself, mouseData,
+						     rating);
+	    if (res == GOAEOR_EAT_START_SELECT) {
+		retVal->flags = 0;
+		return;
+	    }
+	    if (res != GOAEOR_NOTHING_TO_EDIT) {
+		GrObjVisGuardianStartSelectToEditGrab(oself, mouseData,
+						      retVal);
+		return;
+	    }
+	}
+	pself = GrObjVisGuardianInstOf(oself);
+	if ((pself->GOVGI_flags & GOVGF_CREATE_MODE) == GOVGCM_NO_CREATE) {
+	    retVal->flags = 0;
+	    return;
+	}
+	@callsuper();
+	return;
+    }
+    if (pself->GOI_actionModes & GOAM_CREATE) {
+	if ((pself->GOVGI_flags & GOVGF_CREATE_MODE) ==
+	    GOVGCM_GUARDIAN_CREATE) {
+	    @callsuper();
+	    return;
+	}
+	if (!(pself->GOI_actionModes & GOAM_ACTION_ACTIVATED)) {
+	    retVal->flags = 0;
+	    return;
+	}
+	pself->GOI_actionModes ^= GOAM_ACTION_ACTIVATED |
+				  GOAM_ACTION_HAPPENING;
+    } else {
+	if (!(pself->GOI_tempState & GOTM_EDITED)) {
+	    retVal->flags = 0;
+	    return;
+	}
+	if (!(pself->GOI_tempState & GOTM_SYS_TARGET)) {
+	    retVal->flags = 0;
+	    return;
+	}
+    }
+    @call oself::MSG_GOVG_RULE_LARGE_START_SELECT_FOR_WARD(mouseData);
+    GrObjVisGuardianHaveBodyGrabTargetAndFocus(oself);
+    GrObjVisGuardianSendGrObjMouseMessageToVisWard(oself, message,
+						   mouseData, retVal);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianLargeStartMoveCopy
+ ***********************************************************************
+ * MSG_GO_LARGE_START_MOVE_COPY, MSG_GO_LARGE_END_MOVE_COPY: to the ward
+ * of an edited guardian with the system target; else not processed.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_LARGE_START_MOVE_COPY,
+	MSG_GO_LARGE_END_MOVE_COPY
+{
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	retVal->flags = 0;
+	return;
+    }
+    if (!(pself->GOI_tempState & GOTM_EDITED)) {
+	retVal->flags = 0;
+	return;
+    }
+    if (!(pself->GOI_tempState & GOTM_SYS_TARGET)) {
+	retVal->flags = 0;
+	return;
+    }
+    GrObjVisGuardianSendGrObjMouseMessageToVisWard(oself, message,
+						   mouseData, retVal);
+}
+
+@extern method GrObjVisGuardianClass,
+	MSG_GOVG_CHECK_FOR_EDIT_WITH_FIRST_START_SELECT
+{
+    (void) pself;
+    (void) oself;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianLargePtr
+ ***********************************************************************
+ * MSG_GO_LARGE_DRAG_SELECT, MSG_GO_LARGE_PTR: the floater sets its
+ * pointer image (with MRF_PROCESSED).  Else to the
+ * ward (ruled first) when edited with the system target or being
+ * created by the ward; else the superclass.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_LARGE_DRAG_SELECT,
+	MSG_GO_LARGE_PTR
+{
+    MouseReturnFlagsAndMouseImage mi;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	@call oself::MSG_GO_GET_POINTER_IMAGE(&mi, &mouseData->GOMD_point);
+	retVal->flags = mi.MRFAMI_flags | MRF_PROCESSED;
+	retVal->ptrImage = mi.MRFAMI_image;
+	return;
+    }
+    if (!((pself->GOI_tempState & GOTM_EDITED) &&
+	  (pself->GOI_tempState & GOTM_SYS_TARGET))) {
+	if (!(pself->GOI_actionModes & GOAM_CREATE) ||
+	    (pself->GOVGI_flags & GOVGF_CREATE_MODE) !=
+	    GOVGCM_VIS_WARD_CREATE) {
+	    @callsuper();
+	    return;
+	}
+    }
+    @call oself::MSG_GOVG_RULE_LARGE_PTR_FOR_WARD(mouseData);
+    GrObjVisGuardianSendGrObjMouseMessageToVisWard(oself, message,
+						   mouseData, retVal);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianLargeEndSelect
+ ***********************************************************************
+ * As the ptr; the floater also releases the mouse.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_LARGE_END_SELECT
+{
+    MouseReturnFlagsAndMouseImage mi;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	@call oself::MSG_GO_GET_POINTER_IMAGE(&mi, &mouseData->GOMD_point);
+	retVal->flags = mi.MRFAMI_flags | MRF_PROCESSED;
+	retVal->ptrImage = mi.MRFAMI_image;
+	@call oself::MSG_GO_RELEASE_MOUSE();
+	return;
+    }
+    if (!((pself->GOI_tempState & GOTM_EDITED) &&
+	  (pself->GOI_tempState & GOTM_SYS_TARGET))) {
+	if (!(pself->GOI_actionModes & GOAM_CREATE) ||
+	    (pself->GOVGI_flags & GOVGF_CREATE_MODE) !=
+	    GOVGCM_VIS_WARD_CREATE) {
+	    @callsuper();
+	    return;
+	}
+    }
+    @call oself::MSG_GOVG_RULE_LARGE_END_SELECT_FOR_WARD(mouseData);
+    GrObjVisGuardianSendGrObjMouseMessageToVisWard(oself, message,
+						   mouseData, retVal);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianRuleCommon
+ ***********************************************************************
+ * The point ruled by the ruler with the strategy strat plus
+ * VRCS_OVERRIDE and the snap (grid and guides) and constrain (axes and
+ * diagonals) of the GrObjFunctionsActive.  (The asm sent the message;
+ * the ruler runs in this thread: a call.)
+ */
+static void
+GrObjVisGuardianRuleCommon(optr oself, GrObjMouseData *mouseData,
+			   VisRulerConstrainStrategy strat)
+{
+    GrObjFunctionsActive fa = mouseData->GOMD_goFA;
+    optr ruler;
+
+    if (fa & (GOFA_SNAP_TO | GOFA_CONSTRAIN)) {
+	if (fa & GOFA_SNAP_TO)
+	    strat |= VRCS_SNAP_TO_GRID_ABSOLUTE | VRCS_SNAP_TO_GUIDES;
+	if (!(fa & GOFA_SNAP_TO) || (fa & GOFA_CONSTRAIN))
+	    strat |= VRCS_CONSTRAIN_TO_HV_AXES | VRCS_CONSTRAIN_TO_DIAGONALS;
+    }
+    strat |= VRCS_OVERRIDE;
+    ruler = GrObjGetRulerOD(OptrToHandle(oself));
+    if (OptrToHandle(ruler) != NullHandle)
+	@call ruler::MSG_VIS_RULER_RULE_LARGE_PTR(&mouseData->GOMD_point,
+						  strat);
+}
+
+@extern method GrObjVisGuardianClass,
+	MSG_GOVG_RULE_LARGE_START_SELECT_FOR_WARD
+{
+    (void) pself;
+    GrObjVisGuardianRuleCommon(oself, data, VRCS_SET_REFERENCE);
+}
+
+@extern method GrObjVisGuardianClass, MSG_GOVG_RULE_LARGE_END_SELECT_FOR_WARD,
+	MSG_GOVG_RULE_LARGE_PTR_FOR_WARD
+{
+    (void) pself;
+    (void) message;
+    GrObjVisGuardianRuleCommon(oself, data, 0);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianSendGrObjMouseMessageToVisWard
+ ***********************************************************************
+ * The GrObj mouse message grobjMsg made the ward's: the mouse data
+ * converted to the ward's VIS coordinates
+ * (MSG_GOVG_CONVERT_LARGE_MOUSE_DATA), then the large system message,
+ * or the small one with the point rounded and ButtonInfo /
+ * UIFunctionsActive in inputState, as the ward asked
+ * (GOVGF_LARGE).  The ward's MouseReturnParams into *retVal (flags 0
+ * without a ward).
+ */
+static void
+GrObjVisGuardianSendGrObjMouseMessageToVisWard(optr oself, Message grobjMsg,
+					       GrObjMouseData *mouseData,
+					       MouseReturnParams *retVal)
+{
+    LargeMouseData lmd;
+    MouseReturnParams mrp;
+    optr ward;
+    Message msg;
+    WWFixed x, y;
+
+    @call oself::MSG_GOVG_CONVERT_LARGE_MOUSE_DATA(mouseData, &lmd);
+    ward = GrObjVisGuardianWard(oself);
+    memset(&mrp, 0, sizeof(mrp));
+    if (GrObjVisGuardianInstOf(oself)->GOVGI_flags & GOVGF_LARGE) {
+	msg = GrObjConvertGrObjMouseMessageToLarge(grobjMsg);
+	if (OptrToHandle(ward) != NullHandle)
+	    @call ward::{MSG_UI_LARGE_BUTTON}(msg)(&mrp, &lmd);
+	*retVal = mrp;
+	return;
+    }
+    msg = GrObjConvertGrObjMouseMessageToSmall(grobjMsg);
+    x.WWF_int = (sword) lmd.LMD_location.PDF_x.DWF_int;
+    x.WWF_frac = lmd.LMD_location.PDF_x.DWF_frac;
+    y.WWF_int = (sword) lmd.LMD_location.PDF_y.DWF_int;
+    y.WWF_frac = lmd.LMD_location.PDF_y.DWF_frac;
+    if (OptrToHandle(ward) != NullHandle)
+	@call ward::{MSG_UI_BUTTON}(msg)(&mrp, GrObjRoundWWF(x),
+			GrObjRoundWWF(y),
+			(word) (((word) lmd.LMD_uiFunctionsActive << 8) |
+				lmd.LMD_buttonInfo));
+    *retVal = mrp;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianConvertLargeMouseData
+ ***********************************************************************
+ * MSG_GOVG_CONVERT_LARGE_MOUSE_DATA: the PARENT point untransformed
+ * through the normal and the OBJECT to VIS transforms; the button info
+ * and the UIFunctionsActive with UIFA_IN.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_CONVERT_LARGE_MOUSE_DATA
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    largeData->LMD_location = mouseData->GOMD_point;
+    gstate = GrCreateState(0);
+    (void) GrObjApplyNormalTransform(oself, gstate);
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+    GrUntransformDWFixed(gstate, &largeData->LMD_location);
+    GrDestroyState(gstate);
+    largeData->LMD_uiFunctionsActive = mouseData->GOMD_uiFA | UIFA_IN;
+    largeData->LMD_buttonInfo = mouseData->GOMD_buttonInfo;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianGainedTargetExcl
+ ***********************************************************************
+ * The ward interactible, the guardian unsuspended (it was suspended
+ * when it lost the target), the superclass, the ward told; undo
+ * ignored around it.
+ */
+@extern method GrObjVisGuardianClass, MSG_META_GAINED_TARGET_EXCL
+{
+    optr body;
+
+    (void) pself;
+    GrObjVisGuardianIncVisWardsInteractibleCount(oself);
+    body = GrObjVisGuardianBody(oself);
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND();
+    @call oself::MSG_META_UNSUSPEND();
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, MSG_META_GAINED_TARGET_EXCL);
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS();
+    GrObjVisGuardianInstOf(oself)->GOVGI_flags &=
+					~GOVGF_VIS_BOUNDS_HAVE_CHANGED;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianSendResizeActionNotificationIfBoundsChanged
+ ***********************************************************************/
+static void
+GrObjVisGuardianSendResizeActionNotificationIfBoundsChanged(optr oself)
+{
+    GrObjVisGuardianInstance *g;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    g = GrObjVisGuardianInstOf(oself);
+    if (!(g->GOVGI_flags & GOVGF_VIS_BOUNDS_HAVE_CHANGED))
+	return;
+    g->GOVGI_flags &= ~GOVGF_VIS_BOUNDS_HAVE_CHANGED;
+    (void) GrObjOptNotifyAction(oself, GOANT_RESIZED);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianLostTargetExcl
+ ***********************************************************************
+ * Only an edited guardian: suspended, the superclass, the ward told,
+ * the ward no longer interactible; undo ignored around it; then the
+ * resize notification if the ward's bounds changed.  (An unedited one
+ * does not call the superclass, as the asm.)
+ */
+@extern method GrObjVisGuardianClass, MSG_META_LOST_TARGET_EXCL
+{
+    optr body;
+
+    if (!(pself->GOI_tempState & GOTM_EDITED))
+	return;
+    body = GrObjVisGuardianBody(oself);
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND();
+    @call oself::MSG_META_SUSPEND();
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, MSG_META_LOST_TARGET_EXCL);
+    GrObjVisGuardianDecVisWardsInteractibleCount(oself);
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS();
+    GrObjVisGuardianSendResizeActionNotificationIfBoundsChanged(oself);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianReleaseExcls
+ ***********************************************************************
+ * The body releases the ward's gadget exclusive first.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_RELEASE_EXCLS
+{
+    optr body = GrObjVisGuardianBody(oself);
+
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_VIS_RELEASE_GADGET_EXCL(pself->GOVGI_ward);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianInc/DecVisWardsInteractibleCount
+ ***********************************************************************
+ * See grobjProto.goh.
+ */
+void
+GrObjVisGuardianIncVisWardsInteractibleCount(optr oself)
+{
+    MemHandle wb;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    wb = OptrToHandle(GrObjVisGuardianInstOf(oself)->GOVGI_ward);
+    if (wb == NullHandle)
+	return;
+    if (wb == OptrToHandle(oself)) {
+	ObjIncInteractibleCount(wb);
+	return;
+    }
+    (void) ObjLockObjBlock(wb);
+    ObjIncInteractibleCount(wb);
+    MemUnlock(wb);
+}
+
+void
+GrObjVisGuardianDecVisWardsInteractibleCount(optr oself)
+{
+    MemHandle wb;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    wb = OptrToHandle(GrObjVisGuardianInstOf(oself)->GOVGI_ward);
+    if (wb == NullHandle)
+	return;
+    if (wb == OptrToHandle(oself)) {
+	ObjDecInteractibleCount(wb);
+	return;
+    }
+    (void) ObjLockObjBlock(wb);
+    ObjDecInteractibleCount(wb);
+    MemUnlock(wb);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianUpdateSysExcl
+ ***********************************************************************
+ * The system target and focus: the superclass, then the ward.
+ */
+@extern method GrObjVisGuardianClass, MSG_META_GAINED_SYS_TARGET_EXCL,
+	MSG_META_LOST_SYS_TARGET_EXCL, MSG_META_GAINED_SYS_FOCUS_EXCL,
+	MSG_META_LOST_SYS_FOCUS_EXCL
+{
+    (void) pself;
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, message);
+}
+
+/* the focus: the same, the ward interactible while it has it */
+@extern method GrObjVisGuardianClass, MSG_META_GAINED_FOCUS_EXCL
+{
+    (void) pself;
+    GrObjVisGuardianIncVisWardsInteractibleCount(oself);
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, message);
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_LOST_FOCUS_EXCL
+{
+    (void) pself;
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, message);
+    GrObjVisGuardianDecVisWardsInteractibleCount(oself);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianAlterFTVMCExcl
+ ***********************************************************************
+ * MSG_META_MUP_ALTER_FTVMC_EXCL (not MAEF_NOT_HERE): the target is
+ * editing (MSG_GO_BECOME_EDITABLE / _UNEDITABLE, select after edit);
+ * the focus is grabbed only if the object may be edited.  Other
+ * hierarchies to the superclass.
+ */
+@extern method GrObjVisGuardianClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    (void) pself;
+    if (!(flags & MAEF_NOT_HERE)) {
+	if (flags & MAEF_TARGET) {
+	    if (flags & MAEF_GRAB)
+		(void) @call oself::MSG_GO_BECOME_EDITABLE();
+	    else
+		@call oself::MSG_GO_BECOME_UNEDITABLE(SELECT_AFTER_EDIT);
+	    flags &= ~MAEF_TARGET;
+	}
+	if (flags & MAEF_FOCUS) {
+	    flags &= ~MAEF_FOCUS;
+	    if (flags & MAEF_GRAB) {
+		if (GrObjCanEdit(oself))
+		    MetaGrabFocusExclLow(oself);
+	    } else
+		MetaReleaseFocusExclLow(oself);
+	}
+    }
+    if (flags & MAEF_MASK_OF_ALL_HIERARCHIES)
+	@callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianSendClassedEvent
+ ***********************************************************************
+ * TO_SELF, TO_TARGET, TO_FOCUS: an event without a class, or of a class
+ * the ward is in, goes to the ward (MF_CALL); anything else to the
+ * superclass.
+ */
+@extern method GrObjVisGuardianClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+    ClassStruct *cls;
+    Boolean in = FALSE;
+    struct {
+	EventHandle	event;
+	TravelOption	whereTo;
+    } p;
+
+    (void) pself;
+    if ((word) whereTo != TO_SELF && (word) whereTo != TO_TARGET &&
+	(word) whereTo != TO_FOCUS) {
+	@callsuper();
+	return;
+    }
+    (void) ObjGetMessageInfo(event, &dest);
+    cls = (ClassStruct *) (uintptr_t) dest;
+    if (cls != NULL) {
+	if (!GrObjVisGuardianMessageToVisWard(oself, MF_CALL | MF_FIXUP_DS,
+		&GROBJ_MESSAGE(MSG_META_IS_OBJECT_IN_CLASS, &cls, &in)) ||
+	    !in) {
+	    @callsuper();
+	    return;
+	}
+    }
+    p.event = event;
+    p.whereTo = whereTo;
+    (void) GrObjVisGuardianMessageToVisWard(oself, MF_CALL | MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p));
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianNotifyGrObjValid / ...Invalid
+ ***********************************************************************
+ * The ward's geometry valid or invalid with the guardian's.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_NOTIFY_GROBJ_VALID
+{
+    if (!(pself->GOI_optFlags & GOOF_GROBJ_INVALID))
+	return;
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, MSG_VIS_NOTIFY_GEOMETRY_VALID);
+}
+
+static void
+GrObjVisGuardianMarkVisWardGeometryInvalid(optr oself)
+{
+    optr ward;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    ward = GrObjVisGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID, VUM_MANUAL);
+}
+
+@extern method GrObjVisGuardianClass, MSG_GO_NOTIFY_GROBJ_INVALID
+{
+    if (pself->GOI_optFlags & GOOF_GROBJ_INVALID)
+	return;
+    @callsuper();
+    GrObjVisGuardianMarkVisWardGeometryInvalid(oself);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianHaveWardDestroyCachedGStates
+ ***********************************************************************
+ * MSG_GO_COMPLETE_TRANSFORM, MSG_GO_COMPLETE_TRANSLATE: after the
+ * superclass the ward's cached gstates are made again.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_COMPLETE_TRANSFORM,
+	MSG_GO_COMPLETE_TRANSLATE
+{
+    (void) pself;
+    @callsuper();
+    GrObjVisGuardianSendToWard(oself, MSG_VIS_RECREATE_CACHED_GSTATES);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianVisBoundsSetup
+ ***********************************************************************
+ * MSG_GOVG_VIS_BOUNDS_SETUP: the ward's size from the OBJECT
+ * dimensions, then (a valid guardian) its geometry valid.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_VIS_BOUNDS_SETUP
+{
+    (void) pself;
+    GrObjVisGuardianSetVisBoundsToOBJECTDimensions(oself);
+    if (GrObjVisGuardianInstOf(oself)->GOI_optFlags & GOOF_GROBJ_INVALID)
+	return;
+    GrObjVisGuardianSendToWard(oself, MSG_VIS_NOTIFY_GEOMETRY_VALID);
+}
+
+/* the ward's vis size = the absolute OBJECT dimensions, rounded */
+static void
+GrObjVisGuardianSetVisBoundsToOBJECTDimensions(optr oself)
+{
+    WWFixed w, h;
+    optr ward;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    ward = GrObjVisGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_SET_SIZE(GrObjRoundWWF(w), GrObjRoundWWF(h));
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianCreateGState
+ ***********************************************************************
+ * MSG_GOVG_CREATE_GSTATE: an OBJECT gstate with the OBJECT to VIS
+ * transform.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_CREATE_GSTATE
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    gstate = GrObjCreateGState(oself, OBJECT_GSTATE);
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+    return gstate;
+}
+
+@extern method GrObjVisGuardianClass, MSG_GOVG_SET_VIS_WARD_MOUSE_EVENT_TYPE
+{
+    (void) oself;
+    pself->GOVGI_flags &= ~GOVGF_LARGE;
+    if (type != VWMET_SMALL)
+	pself->GOVGI_flags |= GOVGF_LARGE;
+}
+
+/***********************************************************************
+ *		Freeing
+ ***********************************************************************/
+
+/* the ward's in-use count up (its block locked if not ours) */
+static void
+GrObjVisGuardianIncVisWardsInUseCount(optr oself)
+{
+    MemHandle wb;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    wb = OptrToHandle(GrObjVisGuardianInstOf(oself)->GOVGI_ward);
+    if (wb == NullHandle)
+	return;
+    if (wb == OptrToHandle(oself)) {
+	ObjIncInUseCount(wb);
+	return;
+    }
+    (void) ObjLockObjBlock(wb);
+    ObjIncInUseCount(wb);
+    MemUnlock(wb);
+}
+
+/* MSG_GO_QUICK_TOTAL_BODY_CLEAR: the ward freed at once */
+@extern method GrObjVisGuardianClass, MSG_GO_QUICK_TOTAL_BODY_CLEAR
+{
+    (void) pself;
+    GrObjVisGuardianIncVisWardsInUseCount(oself);
+    GrObjVisGuardianSendToWard(oself, MSG_META_FINAL_OBJ_FREE);
+    @callsuper();
+}
+
+/* MSG_META_FINAL_OBJ_FREE: the ward forgets its guardian */
+@extern method GrObjVisGuardianClass, MSG_META_FINAL_OBJ_FREE
+{
+    optr ward = GrObjVisGuardianWard(oself);
+
+    (void) pself;
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_GV_SET_GUARDIAN_LINK(NullOptr);
+    @callsuper();
+}
+
+@extern method GrObjVisGuardianClass, MSG_GOVG_CLEAR_VIS_WARD_OD
+{
+    (void) oself;
+    pself->GOVGI_ward = NullOptr;
+}
+
+/* MSG_META_OBJ_FREE, MSG_GO_OBJ_FREE: the ward gets MSG_META_OBJ_FREE */
+@extern method GrObjVisGuardianClass, MSG_META_OBJ_FREE
+{
+    (void) pself;
+    GrObjVisGuardianSendToWard(oself, MSG_META_OBJ_FREE);
+    @callsuper();
+}
+
+@extern method GrObjVisGuardianClass, MSG_GO_OBJ_FREE
+{
+    (void) pself;
+    GrObjVisGuardianSendToWard(oself, MSG_META_OBJ_FREE);
+    @callsuper();
+}
+
+@extern method GrObjVisGuardianClass,
+	MSG_GO_OBJ_FREE_GUARANTEED_NO_QUEUED_MESSAGES
+{
+    (void) pself;
+    GrObjVisGuardianIncVisWardsInUseCount(oself);
+    GrObjVisGuardianSendToWard(oself, MSG_META_FINAL_OBJ_FREE);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianNormalize
+ ***********************************************************************
+ * MSG_GOVG_NORMALIZE: OBJECT dimensions = the PARENT bounds' size,
+ * rounded, and the identity matrix.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_NORMALIZE
+{
+    BoundingRectData brd;
+    WWFixed w, h;
+    Boolean ok;
+
+    (void) pself;
+    memset(&brd, 0, sizeof(brd));
+    brd.BRD_parentGState = GrObjCreateGStateForBoundsCalc(oself,
+							  PARENT_GSTATE);
+    brd.BRD_destGState = GrObjCreateGStateForBoundsCalc(oself,
+							PARENT_GSTATE);
+    @call oself::MSG_GO_GET_BOUNDING_RECTDWFIXED(&brd);
+    ok = GrObjGlobalGetWWFixedDimensionsFromRectDWFixed(&brd.BRD_rect,
+							&w, &h);
+    EC_ERROR_IF(!ok, BUG_IN_DIMENSIONS_CALC);
+    (void) ok;
+    GrDestroyState(brd.BRD_parentGState);
+    GrDestroyState(brd.BRD_destGState);
+    w.WWF_int = GrObjRoundWWF(w);
+    w.WWF_frac = 0;
+    h.WWF_int = GrObjRoundWWF(h);
+    h.WWF_frac = 0;
+    GrObjSetOBJECTDimensionsAndIdentityMatrix(oself, w, h);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianNotifyVisWardChangeBounds
+ ***********************************************************************
+ * MSG_GOVG_NOTIFY_VIS_WARD_CHANGE_BOUNDS: the OBJECT dimensions become
+ * the desired size; the object moves by the move of the bounds' center
+ * (transformed by the matrix); then the ward gets the bounds.
+ */
+@extern method GrObjVisGuardianClass, MSG_GOVG_NOTIFY_VIS_WARD_CHANGE_BOUNDS
+{
+    PointDWFixed moveDeltas;
+    PointWWFixed center;
+    WWFixed w, h, mx, my;
+    GStateHandle gstate;
+    optr ward;
+
+    GrObjVisGuardianBeginEditGeometryCommon(oself);
+    pself = GrObjVisGuardianInstOf(oself);
+    pself->GOVGI_flags |= GOVGF_VIS_BOUNDS_HAVE_CHANGED;
+    w.WWF_int = (sword) (desiredBounds->R_right - desiredBounds->R_left);
+    w.WWF_frac = 0;
+    h.WWF_int = (sword) (desiredBounds->R_bottom - desiredBounds->R_top);
+    h.WWF_frac = 0;
+    GrObjSetNormalOBJECTDimensions(oself, w, h);
+
+    /* (right + left) / 2 and (bottom + top) / 2 (16-bit sums, sarwwf)
+     * minus the ward's present center */
+    mx = GrObjWWFFromI((sdword) (sword) (desiredBounds->R_right +
+					 desiredBounds->R_left) * 32768);
+    my = GrObjWWFFromI((sdword) (sword) (desiredBounds->R_bottom +
+					 desiredBounds->R_top) * 32768);
+    GrObjVisGuardianGetWardWWFixedCenter(oself, &center);
+    mx = GrObjWWFSub(mx, center.PF_x);
+    my = GrObjWWFSub(my, center.PF_y);
+    moveDeltas.PDF_x.DWF_int = mx.WWF_int;
+    moveDeltas.PDF_x.DWF_frac = mx.WWF_frac;
+    moveDeltas.PDF_y.DWF_int = my.WWF_int;
+    moveDeltas.PDF_y.DWF_frac = my.WWF_frac;
+
+    gstate = GrCreateState(0);
+    GrObjApplyNormalTransformSansCenterTranslation(oself, gstate);
+    GrTransformDWFixed(gstate, &moveDeltas);
+    GrDestroyState(gstate);
+    GrObjMoveNormalRelative(oself, &moveDeltas);
+
+    ward = GrObjVisGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_GV_SET_VIS_BOUNDS(desiredBounds);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjVisGuardianEndEditGeometryCommon(oself);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianBegin/EndEditGeometryCommon
+ ***********************************************************************
+ * See grobjProto.goh.  An object that is not edited is invalidated
+ * (GrObjOptInvalidate).
+ */
+void
+GrObjVisGuardianBeginEditGeometryCommon(optr oself)
+{
+    GStateHandle gstate;
+
+    ECGrObjCheckLMemObject(oself);
+    gstate = GrObjCreateGState(oself, BODY_GSTATE);
+    @call oself::MSG_GO_UNDRAW_HANDLES(gstate);
+    @call oself::MSG_GO_UNDRAW_EDIT_INDICATOR(gstate);
+    if (!(GrObjInstOf(oself)->GOI_tempState & GOTM_EDITED))
+	GrObjOptInvalidate(oself);
+    GrDestroyState(gstate);
+}
+
+void
+GrObjVisGuardianEndEditGeometryCommon(optr oself)
+{
+    GStateHandle gstate;
+
+    ECGrObjCheckLMemObject(oself);
+    gstate = GrObjCreateGState(oself, BODY_GSTATE);
+    @call oself::MSG_GO_DRAW_HANDLES(gstate);
+    @call oself::MSG_GO_DRAW_EDIT_INDICATOR(gstate);
+    if (!(GrObjInstOf(oself)->GOI_tempState & GOTM_EDITED))
+	GrObjOptInvalidate(oself);
+    GrDestroyState(gstate);
+}
+
+@extern method GrObjVisGuardianClass, MSG_GOVG_GET_VIS_WARD_OD
+{
+    (void) oself;
+    return pself->GOVGI_ward;
+}
+
+@extern method GrObjVisGuardianClass, MSG_GO_RECREATE_CACHED_GSTATES
+{
+    (void) pself;
+    GrObjVisGuardianSendToWard(oself, MSG_VIS_RECREATE_CACHED_GSTATES);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianRoundOBJECTDimensions
+ ***********************************************************************
+ * See grobjProto.goh.
+ */
+void
+GrObjVisGuardianRoundOBJECTDimensions(optr oself)
+{
+    WWFixed w, h;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    w.WWF_int = GrObjRoundWWF(w);
+    w.WWF_frac = 0;
+    h.WWF_int = GrObjRoundWWF(h);
+    h.WWF_frac = 0;
+    GrObjSetNormalOBJECTDimensions(oself, w, h);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianQuickTransferTakeMouseGrabIfPossible
+ ***********************************************************************
+ * The ward owns the quick transfer item and the point is inside: grab
+ * the mouse (TRUE).
+ */
+@extern method GrObjVisGuardianClass,
+	MSG_GO_QUICK_TRANSFER_TAKE_MOUSE_GRAB_IF_POSSIBLE
+{
+    if (pself->GOVGI_ward != transferOwner)
+	return FALSE;
+    if (!@call oself::MSG_GO_IS_POINT_INSIDE_OBJECT_BOUNDS(
+					&largeMouseData->LMD_location))
+	return FALSE;
+    @call oself::MSG_GO_GRAB_MOUSE();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianStyleCommon
+ ***********************************************************************
+ * The style sheet messages (one asm handler): the guardian's own if it
+ * is of the styled class (every parameter structure starts with it),
+ * else to the ward if the ward is.  The structures differ per message
+ * (one method each, so each has its prototype); the stack structure is
+ * passed with its size.
+ */
+static void
+GrObjVisGuardianStyleCommon(optr oself, Message message, void *params,
+			    word size)
+{
+    ClassStruct *cls = *(ClassStruct **) params;
+    Boolean in = FALSE;
+
+    if (@call oself::MSG_META_IS_OBJECT_IN_CLASS(cls)) {
+	CObjCallSuperP((ClassStruct *) &GrObjVisGuardianClass, oself,
+		       message, params, size, NULL, 0);
+	return;
+    }
+    if (!GrObjVisGuardianMessageToVisWard(oself, MF_CALL,
+		&GROBJ_MESSAGE(MSG_META_IS_OBJECT_IN_CLASS, &cls, &in)) ||
+	!in)
+	return;
+    {
+	GrObjMessage m = { message, params, size, NULL, 0 };
+
+	(void) GrObjVisGuardianMessageToVisWard(oself, 0, &m);
+    }
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_REQUEST_ENTRY_MONIKER
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCListInteractionParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_UPDATE_MODIFY_BOX
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCUpdateModifyParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_MODIFY_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCUpdateModifyParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_DEFINE_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCDefineStyleParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_REDEFINE_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCDefineStyleParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_SAVE_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCSaveStyleParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_LOAD_STYLE_SHEET
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCLoadStyleSheetParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_DESCRIBE_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCDescribeStyleParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_DESCRIBE_ATTRS
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCDescribeAttrsParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_APPLY_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCApplyDeleteStyleParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_RETURN_TO_BASE_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCReturnToBaseStyleParams));
+}
+
+@extern method GrObjVisGuardianClass, MSG_META_STYLED_OBJECT_DELETE_STYLE
+{
+    (void) pself;
+    GrObjVisGuardianStyleCommon(oself, message, params, sizeof(SSCApplyDeleteStyleParams));
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianMessageToVisWard / GetWardOD
+ ***********************************************************************
+ * See grobjProto.goh.
+ */
+Boolean
+GrObjVisGuardianMessageToVisWard(optr oself, MessageFlags mf,
+				 const GrObjMessage *m)
+{
+    optr ward;
+    void *reply = m->GOMD_reply;
+    word replySize = m->GOMD_replySize;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    ward = GrObjVisGuardianInstOf(oself)->GOVGI_ward;
+    if (OptrToHandle(ward) == NullHandle)
+	return FALSE;
+    mf &= ~(MF_FIXUP_DS | MF_FIXUP_ES | MF_STACK);
+    if (!(mf & MF_CALL)) {
+	reply = NULL;
+	replySize = 0;
+    }
+    CObjMessageP(mf, ward, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, reply, replySize);
+    return TRUE;
+}
+
+optr
+GrObjVisGuardianGetWardOD(optr oself)
+{
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    return GrObjVisGuardianInstOf(oself)->GOVGI_ward;
+}
+
+/***********************************************************************
+ *		The OBJECT to VIS transform
+ ***********************************************************************
+ * GrObjVisGuardianOptApplyOBJECTToVISTransform: see grobjProto.goh.
+ */
+void
+GrObjVisGuardianOptApplyOBJECTToVISTransform(optr oself, GStateHandle gstate)
+{
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    if (GrObjVisGuardianInstOf(oself)->GOVGI_flags &
+	GOVGF_APPLY_OBJECT_TO_VIS_TRANSFORM)
+	@call oself::MSG_GOVG_APPLY_OBJECT_TO_VIS_TRANSFORM(gstate);
+    else
+	GrObjVisGuardianApplyOBJECTToVISTransform(oself, gstate);
+}
+
+/*
+ * MSG_GOVG_APPLY_OBJECT_TO_VIS_TRANSFORM: the scale from the ward's vis
+ * size to the OBJECT dimensions (unless 1.0), then the translation by
+ * minus the ward's center.
+ */
+static void
+GrObjVisGuardianApplyOBJECTToVISTransform(optr oself, GStateHandle gstate)
+{
+    WWFixed xs, ys;
+    PointWWFixed c;
+
+    if (!GrObjVisGuardianCalcScaleFactorVISToOBJECT(oself, &xs, &ys))
+	GrApplyScale(gstate, GrObjWWFAsDWord(xs), GrObjWWFAsDWord(ys));
+    GrObjVisGuardianGetWardWWFixedCenter(oself, &c);
+    GrApplyTranslation(gstate, GrObjWWFAsDWord(GrObjWWFNeg(c.PF_x)),
+		       GrObjWWFAsDWord(GrObjWWFNeg(c.PF_y)));
+}
+
+@extern method GrObjVisGuardianClass, MSG_GOVG_APPLY_OBJECT_TO_VIS_TRANSFORM
+{
+    (void) pself;
+    GrObjVisGuardianApplyOBJECTToVISTransform(oself, gstate);
+}
+
+/* the same with the sprite transform's dimensions */
+@extern method GrObjVisGuardianClass,
+	MSG_GOVG_APPLY_SPRITE_OBJECT_TO_VIS_TRANSFORM
+{
+    WWFixed xs, ys;
+    PointWWFixed c;
+
+    (void) pself;
+    if (!GrObjVisGuardianCalcScaleFactorVISToSPRITEOBJECT(oself, &xs, &ys))
+	GrApplyScale(gstate, GrObjWWFAsDWord(xs), GrObjWWFAsDWord(ys));
+    GrObjVisGuardianGetWardWWFixedCenter(oself, &c);
+    GrApplyTranslation(gstate, GrObjWWFAsDWord(GrObjWWFNeg(c.PF_x)),
+		       GrObjWWFAsDWord(GrObjWWFNeg(c.PF_y)));
+    return gstate;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianCalcScaleFactorVISToOBJECT
+ ***********************************************************************
+ * See grobjProto.goh.  Without a normal transform both scales are 0
+ * and the result is TRUE (the asm cleared the registers, then set the
+ * carry: callers apply no scale).
+ */
+Boolean
+GrObjVisGuardianCalcScaleFactorVISToOBJECT(optr oself, WWFixed *xScale,
+					   WWFixed *yScale)
+{
+    WWFixed w, h;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_normalTransform == 0) {
+	xScale->WWF_int = 0;
+	xScale->WWF_frac = 0;
+	*yScale = *xScale;
+	return TRUE;
+    }
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    return GrObjVisGuardianCalcScaleFactorVISToDimensions(oself, w, h,
+							  xScale, yScale);
+}
+
+static Boolean
+GrObjVisGuardianCalcScaleFactorVISToSPRITEOBJECT(optr oself, WWFixed *xScale,
+						 WWFixed *yScale)
+{
+    WWFixed w, h;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_spriteTransform == 0) {
+	xScale->WWF_int = 0;
+	xScale->WWF_frac = 0;
+	*yScale = *xScale;
+	return TRUE;
+    }
+    GrObjGetSpriteOBJECTDimensions(oself, &w, &h);
+    return GrObjVisGuardianCalcScaleFactorVISToDimensions(oself, w, h,
+							  xScale, yScale);
+}
+
+/*
+ * The scale from the ward's vis size to (objectWidth, objectHeight):
+ * TRUE (both 1.0) if the vis size is the dimensions with zero
+ * fractions.  A zero vis width takes the OBJECT height's integer, a
+ * zero vis height the OBJECT width's (as the asm; it avoids dividing
+ * by 0).
+ */
+static Boolean
+GrObjVisGuardianCalcScaleFactorVISToDimensions(optr oself,
+					       WWFixed objectWidth,
+					       WWFixed objectHeight,
+					       WWFixed *xScale,
+					       WWFixed *yScale)
+{
+    sword visW, visH;
+    WWFixed d;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    GrObjVisGuardianGetWardSize(oself, &visW, &visH);
+    if (visW == 0)
+	visW = objectHeight.WWF_int;
+    if (visH == 0)
+	visH = objectWidth.WWF_int;
+    if (objectHeight.WWF_int == visH && objectWidth.WWF_int == visW &&
+	objectHeight.WWF_frac == 0 && objectWidth.WWF_frac == 0) {
+	xScale->WWF_int = 1;
+	xScale->WWF_frac = 0;
+	*yScale = *xScale;
+	return TRUE;
+    }
+    d.WWF_int = visH;
+    d.WWF_frac = 0;
+    *yScale = GrObjWWFFromDWord(GrSDivWWFixed(GrObjWWFAsDWord(objectHeight),
+					      GrObjWWFAsDWord(d)));
+    d.WWF_int = visW;
+    *xScale = GrObjWWFFromDWord(GrSDivWWFixed(GrObjWWFAsDWord(objectWidth),
+					      GrObjWWFAsDWord(d)));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianDrawFGArea
+ ***********************************************************************
+ * MSG_GO_DRAW_FG_AREA, ..._HI_RES, MSG_GO_DRAW_CLIP_AREA, ..._HI_RES:
+ * the ward draws itself (MSG_VIS_DRAW) through the OBJECT to VIS
+ * transform; GODF_DRAW_OBJECTS_ONLY makes it draw as for printing
+ * (DF_PRINT: no selection etc.).
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_DRAW_FG_AREA,
+	MSG_GO_DRAW_FG_AREA_HI_RES, MSG_GO_DRAW_CLIP_AREA,
+	MSG_GO_DRAW_CLIP_AREA_HI_RES
+{
+    optr ward;
+
+    (void) pself;
+    (void) message;
+    GrSaveTransform(gstate);
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+    if (grobjDrawFlags & GODF_DRAW_OBJECTS_ONLY)
+	drawFlags |= DF_PRINT;
+    ward = GrObjVisGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_DRAW(drawFlags, gstate);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianGetWardWWFixedCenter / GetWardSize
+ ***********************************************************************
+ * See grobjProto.goh.  The ward's block is locked around the read.
+ * Without a ward: the center 10.0, 10.0, the size 10 by 10.
+ */
+void
+GrObjVisGuardianGetWardWWFixedCenter(optr oself, PointWWFixed *center)
+{
+    optr ward;
+    VisInstance *v;
+    sword w;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    ward = GrObjVisGuardianInstOf(oself)->GOVGI_ward;
+    if (OptrToHandle(ward) == NullHandle) {
+	center->PF_x.WWF_int = 10;
+	center->PF_x.WWF_frac = 0;
+	center->PF_y.WWF_int = 10;
+	center->PF_y.WWF_frac = 0;
+	return;
+    }
+    (void) ObjLockObjBlock(OptrToHandle(ward));
+    v = ObjDerefVis(ward);
+    w = (sword) (v->VI_bounds.R_right - v->VI_bounds.R_left);
+    center->PF_x.WWF_frac = (w & 1) ? 0x8000 : 0;
+    center->PF_x.WWF_int = (sword) ((w >> 1) + v->VI_bounds.R_left);
+    w = (sword) (v->VI_bounds.R_bottom - v->VI_bounds.R_top);
+    center->PF_y.WWF_frac = (w & 1) ? 0x8000 : 0;
+    center->PF_y.WWF_int = (sword) ((w >> 1) + v->VI_bounds.R_top);
+    MemUnlock(OptrToHandle(ward));
+}
+
+void
+GrObjVisGuardianGetWardSize(optr oself, sword *width, sword *height)
+{
+    optr ward;
+    SizeAsDWord s;
+
+    ECGrObjVisGuardianCheckLMemObject(oself);
+    ward = GrObjVisGuardianInstOf(oself)->GOVGI_ward;
+    if (OptrToHandle(ward) == NullHandle) {
+	*width = 10;
+	*height = 10;
+	return;
+    }
+    (void) ObjLockObjBlock(OptrToHandle(ward));
+    s = VisGetSize(ward);
+    MemUnlock(OptrToHandle(ward));
+    *width = (sword) DWORD_WIDTH(s);
+    *height = (sword) DWORD_HEIGHT(s);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianAfterAddedToBody / BeforeRemovedFromBody
+ ***********************************************************************
+ * The ward realized with an upward link to the body, and back.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_AFTER_ADDED_TO_BODY
+{
+    optr body;
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    body = GrObjVisGuardianBody(oself);
+    ward = GrObjVisGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_GV_SET_REALIZED_AND_UPWARD_LINK(body);
+}
+
+@extern method GrObjVisGuardianClass, MSG_GO_BEFORE_REMOVED_FROM_BODY
+{
+    (void) pself;
+    GrObjVisGuardianSendToWard(oself, MSG_GV_CLEAR_REALIZED_AND_UPWARD_LINK);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianPARENTPointForEdit
+ ***********************************************************************
+ * MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT: the selection rating, or
+ * EVALUATE_NONE if the object may not be edited (the notes kept).
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT
+{
+    (void) pself;
+    @call oself::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(retVal, point);
+    if (!GrObjCanEdit(oself))
+	retVal->EPRAN_rating = EVALUATE_NONE;
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECGrObjVisGuardianCheckLMemObject
+ ***********************************************************************/
+static void
+ECGrObjVisGuardianCheckLMemObject(optr oself)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(oself,
+				    (ClassStruct *) &GrObjVisGuardianClass),
+		OBJECT_NOT_OF_CORRECT_CLASS);
+}
+#endif

@@ -1,0 +1,590 @@
+/*
+ * bodyImpex.goc -- after bodyImpex.asm: import and export through impex
+ * (MSG_GB_IMPORT, MSG_GB_EXPORT, MSG_GB_EXPORT_SELECTED_GROBJS), the
+ * conversion of the selected objects to a bitmap or a graphic, the
+ * creation of polygons, stars and other objects at the center of the
+ * window, and the paste of a huge bitmap (GrObjBodyImportHugeBitmap) or
+ * a gstring (GrObjBodyParseGString: one GString object).
+ *
+ * The asm's code under "ifdef DONT_DELETE" (never defined: the older
+ * gstring parser that made an object of each output element) and under
+ * "if 0" (the bitmap fitting into the margins) was never assembled and
+ * is not ported.
+ */
+@include "grobjInt.goh"
+@include "grobjObjs.goh"
+
+/* ImpexImportExportCompleted (impex.goh), entry 11 of impex: its
+ * twelfth export in impex32.gp as in impex.gp.  impex is a noload
+ * library of grobj (grobj.gp, grobj32.gp): it is found by name and the
+ * entry looked up, as the asm did (GeodeFind, ProcGetLibraryEntry). */
+#define IMPEX_IMPORT_EXPORT_COMPLETED_ENTRY	11
+typedef void _pascal ImpexImportExportCompletedRoutine(
+				ImpexTranslationParams *itParams);
+
+/* the widest bitmap made at 72 dpi: an 871 pixel row (with its mask,
+ * at 24 bits) fits in a small HugeArray element; more width or other
+ * resolutions need checks of the row size */
+#define CONVERT_TO_BITMAP_MAX_WIDTH_LOW		870
+
+/* half of a WWFixed (sarwwf), sign extended, as an int64 DWFixed */
+static int64_t
+BodyHalfWWF(sdword v)
+{
+    return ((int64_t) v - (int64_t) (v & 1)) / 2;
+}
+
+/***********************************************************************
+ *		GrObjImpexImportExportCompleted
+ ***********************************************************************/
+static void
+GrObjImpexImportExportCompleted(ImpexTranslationParams *itp)
+{
+    GeodeHandle lib;
+    ImpexImportExportCompletedRoutine *routine;
+
+    lib = GeodeFind("impex   ", GEODE_NAME_SIZE, 0, 0);
+    EC_ERROR_IF(!lib, -1);
+    if (!lib)
+	return;
+    routine = (ImpexImportExportCompletedRoutine *)
+	ProcGetLibraryEntry(lib, IMPEX_IMPORT_EXPORT_COMPLETED_ENTRY);
+    routine(itp);
+}
+
+/***********************************************************************
+ *		GrObjBodyImport
+ ***********************************************************************
+ * A graphics item of the transfer file pasted at the center of the
+ * window: a huge bitmap or a gstring; the new objects' handles drawn.
+ */
+@extern method GrObjBodyClass, MSG_GB_IMPORT
+{
+    PointDWFixed center;
+    VMFileHandle file;
+    VMBlockHandle block;
+    struct { GStateHandle gstate; } dh;
+
+    (void) pself;
+    if (!(params->ITP_dataClass & IDC_GRAPHICS))
+	return;
+
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+    GrObjBodyClearPasteCallBack(oself);
+
+    file = params->ITP_transferVMFile;
+    block = VMCHAIN_GET_VM_BLOCK(params->ITP_transferVMChain);
+    memset(&center, 0, sizeof(center));
+    (void) GrObjBodyGetWinCenter(oself, &center);
+    if (params->ITP_clipboardFormat == CIF_BITMAP)
+	GrObjBodyImportHugeBitmap(oself, file, block, &center);
+    else
+	GrObjBodyParseGString(oself, file, block, &center);
+
+    /* selected as they were imported, but without their handles */
+    dh.gstate = 0;
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES, &dh));
+
+    GrObjImpexImportExportCompleted(params);
+}
+
+/***********************************************************************
+ *		GrObjBodyExport
+ ***********************************************************************
+ * The whole document as a gstring in the transfer file (drawn as
+ * printed, so that texts draw no selection).  Kept quirk: the gstring
+ * is ended but its handle not destroyed (as the asm).
+ */
+@extern method GrObjBodyClass, MSG_GB_EXPORT
+{
+    GStateHandle gs;
+    word block = 0;
+    word drawFlags;
+    GrObjBodyInstance *bi;
+
+    (void) pself;
+    gs = GrCreateGString(params->ITP_transferVMFile, GST_VMEM, &block);
+    params->ITP_transferVMChain = VMCHAIN_MAKE_FROM_VM_BLOCK(block);
+    params->ITP_clipboardFormat = CIF_GRAPHICS_STRING;
+    params->ITP_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+
+    /* GrObjBodySetGStringBoundsToDocumentBounds */
+    ECGrObjBodyCheckLMemObject(oself);
+    bi = BodyInstOf(oself);
+    GrSetGStringBounds(gs, (sword) bi->GBI_bounds.RD_left,
+		       (sword) bi->GBI_bounds.RD_top,
+		       (sword) bi->GBI_bounds.RD_right,
+		       (sword) bi->GBI_bounds.RD_bottom);
+
+    drawFlags = GrObjBodySetGrObjDrawFlagsForDraw(oself, DF_PRINT);
+    drawFlags |= GODF_DRAW_OBJECTS_ONLY | GODF_DRAW_WITH_INCREASED_RESOLUTION;
+    @call oself::MSG_GB_DRAW(gs, DF_PRINT, drawFlags);
+    (void) GrEndGString(gs);
+
+    GrObjImpexImportExportCompleted(params);
+}
+
+/***********************************************************************
+ *		GrObjBodyExportSelectedGrObjs
+ ***********************************************************************
+ * The selected objects as a gstring in the transfer file, moved to 0,0.
+ * The gstring is made (and ended) even when nothing is drawn, so that
+ * the translation library has one; no selection, or one too big for
+ * the coordinate space, is not reported.
+ */
+@extern method GrObjBodyClass, MSG_GB_EXPORT_SELECTED_GROBJS
+{
+    GStateHandle gs;
+    word block = 0;
+    word drawFlags;
+    RectDWord r;
+    sword left, top;
+    GrObjBodyInstance *bi;
+
+    (void) pself;
+    gs = GrCreateGString(params->ITP_transferVMFile, GST_VMEM, &block);
+    params->ITP_transferVMChain = VMCHAIN_MAKE_FROM_VM_BLOCK(block);
+    params->ITP_clipboardFormat = CIF_GRAPHICS_STRING;
+    params->ITP_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+
+    if (GrObjBodyGetNumSelectedGrObjs(oself) &&
+	GrObjBodyCheckBoundsOfSelectedGrObjs(oself, MAX_COORD * 2))
+    {
+	/* GrObjBodySetGStringBoundsToSelectedBounds: (0, 0, width,
+	 * height) in 16 bits; the left and top kept */
+	ECGrObjBodyCheckLMemObject(oself);
+	GrObjBodyGetBoundsOfSelectedGrObjs(oself, &r);
+	left = (sword) r.RD_left;
+	top = (sword) r.RD_top;
+	GrSetGStringBounds(gs, 0, 0, (sword) ((word) r.RD_right - left),
+			   (sword) ((word) r.RD_bottom - top));
+
+	/* GrObjBodyTranslateBackToZeroZero: by -(left + the document's
+	 * left), -(top + the document's top) */
+	bi = BodyInstOf(oself);
+	GrApplyTranslationDWord(gs,
+		(sdword) (0u - ((dword) (sdword) left +
+				(dword) bi->GBI_bounds.RD_left)),
+		(sdword) (0u - ((dword) (sdword) top +
+				(dword) bi->GBI_bounds.RD_top)));
+
+	drawFlags = GrObjBodySetGrObjDrawFlagsForDraw(oself, DF_PRINT);
+	drawFlags |= GODF_DRAW_SELECTED_OBJECTS_ONLY |
+		     GODF_DRAW_OBJECTS_ONLY |
+		     GODF_DRAW_WITH_INCREASED_RESOLUTION;
+	@call oself::MSG_GB_DRAW(gs, DF_PRINT, drawFlags);
+    }
+
+    (void) GrEndGString(gs);
+    GrObjImpexImportExportCompleted(params);
+}
+
+/***********************************************************************
+ *		GrObjBodyConvertSelectedGrObjsToBitmap
+ ***********************************************************************
+ * The selected objects replaced by a bitmap of them at 72 dpi in the
+ * format the user picks (a modal dialog; Cancel changes nothing).  Too
+ * wide a selection is reported.  The originals are deleted only once
+ * the bitmap exists.
+ */
+
+/* rndwwf: up if the frac is over a half, or a half and the int part is
+ * not negative */
+static sword
+BodyRndWWF(sword i, word f)
+{
+    if (f > 0x8000 || (f == 0x8000 && i >= 0))
+	return (sword) (i + 1);
+    return i;
+}
+
+@extern method GrObjBodyClass, MSG_GB_CONVERT_SELECTED_GROBJS_TO_BITMAP
+{
+    RectDWord bounds;
+    RectDWFixed geometry;
+    GrObjInitializeData init;
+    PointDWFixed origin;
+    optr dlg, ctrl, bitmap, ward;
+    word ic, format = 0, block, w, h, f, gsWidth, gsHeight;
+    VMFileHandle file;
+    GStateHandle gstringH;
+    VMBitmap vb;
+
+    (void) pself;
+    GrObjBodyGetBoundsOfSelectedGrObjs(oself, &bounds);
+    if ((dword) bounds.RD_right - (dword) bounds.RD_left >
+					CONVERT_TO_BITMAP_MAX_WIDTH_LOW) {
+	GrObjBodyStandardError(@convertToBitmapTooBigErrorString);
+	return;
+    }
+
+    /* the format: the modal picker changes no objects */
+    dlg = UserCreateDialog(@GrObjBitmapFormatDialog);
+    if (!dlg)
+	ic = IC_NULL;
+    else {
+	ic = UserDoDialog(dlg);
+	ctrl = ConstructOptr(OptrToHandle(dlg),
+			     OptrToChunk(@GrObjBitmapColorControl));
+	if (ic == IC_OK)
+	    format = @call ctrl::MSG_VBFC_GET_FORMAT();
+	@call ctrl::MSG_GEN_CONTROL_DESTROY_UI();
+	UserDestroyDialog(dlg);
+    }
+    if (ic != IC_OK || format > BMF_24BIT)
+	return;
+
+    GBMarkBusy(oself);
+
+    /* the selection taken before its replacement is made */
+    memset(&origin, 0, sizeof(origin));
+    file = GrObjGlobalGetVMFile(OptrToHandle(oself));
+    block = @call oself::MSG_GB_CREATE_GSTRING_TRANSFER_FORMAT(&origin,
+								file,
+								&gsWidth,
+								&gsHeight);
+    if (!block) {
+	/* not captured: the selection stays */
+	GBMarkNotBusy(oself);
+	return;
+    }
+    gstringH = GrLoadGString(file, GST_VMEM, block);
+
+    @call oself::MSG_GB_GET_DWF_BOUNDS_OF_SELECTED_GROBJS(&geometry);
+    f = (word) (geometry.RDWF_right.DWF_frac - geometry.RDWF_left.DWF_frac);
+    w = (word) ((word) geometry.RDWF_right.DWF_int -
+		(word) geometry.RDWF_left.DWF_int -
+		(geometry.RDWF_right.DWF_frac < geometry.RDWF_left.DWF_frac));
+    w = (word) (BodyRndWWF((sword) w, f) + 1);
+    f = (word) (geometry.RDWF_bottom.DWF_frac - geometry.RDWF_top.DWF_frac);
+    h = (word) ((word) geometry.RDWF_bottom.DWF_int -
+		(word) geometry.RDWF_top.DWF_int -
+		(geometry.RDWF_bottom.DWF_frac < geometry.RDWF_top.DWF_frac));
+    h = (word) (BodyRndWWF((sword) h, f) + 1);
+
+    init.GOID_position.PDF_x = geometry.RDWF_left;
+    init.GOID_position.PDF_y = geometry.RDWF_top;
+    init.GOID_width.WWF_int = (sword) w;
+    init.GOID_width.WWF_frac = 0;
+    init.GOID_height.WWF_int = (sword) h;
+    init.GOID_height.WWF_frac = 0;
+
+    /* no undo references to an object that may have to go */
+    GrObjGlobalUndoIgnoreActions();
+    bitmap = @call oself::MSG_GB_INSTANTIATE_GROBJ(&BitmapGuardianClass);
+    @call bitmap::MSG_GO_INITIALIZE(&init);
+
+    ward = @call bitmap::MSG_GOVG_GET_VIS_WARD_OD();
+    @call ward::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION((BMFormat) format,
+							 72, 72);
+
+    @call bitmap::MSG_BG_CREATE_VIS_BITMAP(w, h, gstringH);
+    ward = @call bitmap::MSG_GOVG_GET_VIS_WARD_OD();
+    memset(&vb, 0, sizeof(vb));
+    @call ward::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    GrObjGlobalUndoAcceptActions();
+
+    if (vb.VMB_vmBlock) {
+	/* only a bitmap that was made replaces the originals */
+	@call oself::MSG_META_DELETE();
+	@call bitmap::MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN();
+	@call bitmap::MSG_GO_NOTIFY_GROBJ_VALID();
+	@call oself::MSG_GB_ADD_GROBJ_THEN_DRAW(bitmap,
+		GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+	GrObjBodySendBecomeSelectedToChild(oself, bitmap, HUM_NOW);
+    } else
+	@call bitmap::MSG_META_OBJ_FREE();
+
+    GrDestroyGString(gstringH, 0, GSKT_KILL_DATA);
+    GBMarkNotBusy(oself);
+}
+
+/***********************************************************************
+ *		GrObjBodyConvertSelectedGrObjsToGraphic
+ ***********************************************************************
+ * The selected objects replaced by one GString object of them.  (The
+ * paste call back is used as it is set.)
+ */
+@extern method GrObjBodyClass, MSG_GB_CONVERT_SELECTED_GROBJS_TO_GRAPHIC
+{
+    PointDWFixed origin;
+    VMFileHandle file;
+    VMBlockHandle block;
+    word w, h;
+
+    (void) pself;
+    GBMarkBusy(oself);
+
+    memset(&origin, 0, sizeof(origin));
+    file = GrObjGlobalGetVMFile(OptrToHandle(oself));
+    block = @call oself::MSG_GB_CREATE_GSTRING_TRANSFER_FORMAT(&origin, file,
+								&w, &h);
+
+    @call oself::MSG_META_DELETE();
+
+    if (block)
+	GrObjBodyParseGString(oself, file, block, &origin);
+
+    GBMarkNotBusy(oself);
+}
+
+/***********************************************************************
+ *		Creating objects
+ ***********************************************************************/
+
+static void
+GrObjBodyStartCreateCommon(optr body)
+{
+    (void) GrObjGlobalStartUndoChain(body, @createString);
+    GBMarkBusy(body);
+}
+
+static void
+GrObjBodyEndCreateCommon(optr body)
+{
+    GBMarkNotBusy(body);
+    GrObjGlobalEndUndoChain();
+}
+
+/* a spline guardian of width x height at the center of the window,
+ * valid; returns it */
+static optr
+GrObjBodyCreateSplineGuardian(optr body, word width, word height)
+{
+    GrObjInitializeData init;
+    optr guardian;
+
+    memset(&init, 0, sizeof(init));
+    (void) GrObjBodyGetWinCenter(body, &init.GOID_position);
+    init.GOID_width.WWF_int = (sword) width;
+    init.GOID_height.WWF_int = (sword) height;
+    init.GOID_width.WWF_frac = 0;
+    init.GOID_height.WWF_frac = 0;
+
+    guardian = @call body::MSG_GB_INSTANTIATE_GROBJ(&SplineGuardianClass);
+
+    /* the guardian makes its ward of that size */
+    @call guardian::MSG_GO_INITIALIZE(&init);
+    @send guardian::MSG_GO_NOTIFY_GROBJ_VALID();
+    return guardian;
+}
+
+/* added, drawn, selected */
+static void
+GrObjBodyAddNewSplineGuardian(optr body, optr guardian)
+{
+    @call body::MSG_GB_ADD_GROBJ_THEN_DRAW(guardian,
+		GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    GrObjBodySendBecomeSelectedToChild(body, guardian, HUM_NOW);
+}
+
+/*
+ * A polygon of polyPoints points, polyWidth x polyHeight, at the center
+ * of the window.  The points are made with undo ignored: undoing the
+ * create and flushing would free the spline before the action of its
+ * MSG_SPLINE_CLOSE_CURVE.
+ */
+@extern method GrObjBodyClass, MSG_GB_CREATE_POLYGON
+{
+    optr guardian, ward;
+
+    (void) pself;
+    GrObjBodyStartCreateCommon(oself);
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+
+    guardian = GrObjBodyCreateSplineGuardian(oself, polyWidth, polyHeight);
+    ward = @call guardian::MSG_GOVG_GET_VIS_WARD_OD();
+
+    GrObjGlobalUndoIgnoreActions();
+    @send ward::MSG_SPLINE_MAKE_POLYGON((word) (polyWidth >> 1),
+					(word) (polyHeight >> 1), polyPoints);
+    GrObjGlobalUndoAcceptActions();
+
+    GrObjBodyAddNewSplineGuardian(oself, guardian);
+    GrObjBodyEndCreateCommon(oself);
+    return guardian;
+}
+
+/* a star (params) of twice the outer radius at the center of the
+ * window, as the polygon */
+@extern method GrObjBodyClass, MSG_GB_CREATE_STAR
+{
+    optr guardian, ward;
+
+    (void) pself;
+    GrObjBodyStartCreateCommon(oself);
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+
+    guardian = GrObjBodyCreateSplineGuardian(oself,
+		(word) ((word) params->SMSP_outerRadius.P_x << 1),
+		(word) ((word) params->SMSP_outerRadius.P_y << 1));
+    ward = @call guardian::MSG_GOVG_GET_VIS_WARD_OD();
+
+    GrObjGlobalUndoIgnoreActions();
+    @send ward::MSG_SPLINE_MAKE_STAR(*params);
+    GrObjGlobalUndoAcceptActions();
+
+    GrObjBodyAddNewSplineGuardian(oself, guardian);
+    GrObjBodyEndCreateCommon(oself);
+    return guardian;
+}
+
+/* an object of the class and size (params) centered in the window,
+ * added to the selection */
+@extern method GrObjBodyClass, MSG_GB_CREATE_GROBJ
+{
+    GrObjInitializeData init;
+    optr guardian;
+    int64_t half;
+
+    (void) pself;
+    GrObjBodyStartCreateCommon(oself);
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+
+    /* the window's center made the upper left */
+    memset(&init, 0, sizeof(init));
+    (void) GrObjBodyGetWinCenter(oself, &init.GOID_position);
+    init.GOID_width = params->GBCGP_width;
+    init.GOID_height = params->GBCGP_height;
+    half = BodyHalfWWF(GrObjWWFToI(params->GBCGP_width));
+    GrObjDWFFromI(&init.GOID_position.PDF_x,
+		  GrObjDWFToI(&init.GOID_position.PDF_x) - half);
+    half = BodyHalfWWF(GrObjWWFToI(params->GBCGP_height));
+    GrObjDWFFromI(&init.GOID_position.PDF_y,
+		  GrObjDWFToI(&init.GOID_position.PDF_y) - half);
+
+    guardian = @call oself::MSG_GB_INSTANTIATE_GROBJ(params->GBCGP_class);
+    @call guardian::MSG_GO_INITIALIZE(&init);
+    @send guardian::MSG_GO_NOTIFY_GROBJ_VALID();
+
+    @call oself::MSG_GB_ADD_GROBJ_THEN_DRAW(guardian,
+		GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    @call oself::MSG_GB_ADD_GROBJ_TO_SELECTION_LIST(guardian, HUM_NOW);
+
+    GrObjBodyEndCreateCommon(oself);
+    return guardian;
+}
+
+/***********************************************************************
+ *		GrObjBodyImportHugeBitmap
+ ***********************************************************************/
+
+/*
+ * GrObjBodyInitBitmapGuardianGeometryFromHugeBitmap: the guardian
+ * initialized to the bitmap's size centered on *center, with the
+ * default attributes, its parent dimensions and its ward's bounds.
+ */
+static void
+GrObjBodyInitBitmapGuardianGeometryFromHugeBitmap(optr guardian,
+		VMFileHandle file, VMBlockHandle block,
+		const PointDWFixed *center)
+{
+    GrObjInitializeData init;
+    XYValueAsDWord size;
+    sword w, h;
+
+    init.GOID_position = *center;
+    size = GrGetHugeBitmapSize(file, block);
+    w = DWORD_X(size);
+    h = DWORD_Y(size);
+    init.GOID_width.WWF_int = w;
+    init.GOID_width.WWF_frac = 0;
+    GrObjDWFFromI(&init.GOID_position.PDF_x,
+		  GrObjDWFToI(&init.GOID_position.PDF_x) -
+		  BodyHalfWWF((sdword) w * 65536));
+    init.GOID_height.WWF_int = h;
+    init.GOID_height.WWF_frac = 0;
+    GrObjDWFFromI(&init.GOID_position.PDF_y,
+		  GrObjDWFToI(&init.GOID_position.PDF_y) -
+		  BodyHalfWWF((sdword) h * 65536));
+
+    @call guardian::MSG_GO_INITIALIZE(&init);
+    @send guardian::MSG_GO_INIT_TO_DEFAULT_ATTRS();
+    /* with the geometry and the attributes set */
+    @send guardian::MSG_GO_CALC_PARENT_DIMENSIONS();
+    @send guardian::MSG_GOVG_VIS_BOUNDS_SETUP();
+}
+
+void
+GrObjBodyImportHugeBitmap(optr body, VMFileHandle file, VMBlockHandle block,
+			  const PointDWFixed *center)
+{
+    optr guardian, ward;
+
+    GBMarkBusy(body);
+
+    guardian = @call body::MSG_GB_INSTANTIATE_GROBJ(&BitmapGuardianClass);
+    GrObjBodyInitBitmapGuardianGeometryFromHugeBitmap(guardian, file,
+						      block, center);
+
+    /* GrObjBodyInitVisBitmapFromHugeBitmap */
+    ward = @call guardian::MSG_GOVG_GET_VIS_WARD_OD();
+    @send ward::MSG_VIS_BITMAP_REPLACE_WITH_TRANSFER_FORMAT(file, block);
+
+    @send guardian::MSG_GO_NOTIFY_GROBJ_VALID();
+    GrObjBodyCallPasteCallBack(body, guardian);
+
+    GBMarkNotBusy(body);
+}
+
+/***********************************************************************
+ *		GrObjBodyParseGString
+ ***********************************************************************
+ * The whole gstring in one GString object of its size centered on
+ * *origin, handed to the paste call back (which the caller must have
+ * set or cleared).  A gstring whose bounds cannot be had is ignored.
+ */
+
+/* GrObjBodyParseGStringSetGOID: TRUE (the asm's carry) if no bounds */
+static Boolean
+GrObjBodyParseGStringSetGOID(GrObjInitializeData *init,
+			     VMFileHandle file, VMBlockHandle block,
+			     const PointDWFixed *center)
+{
+    GStateHandle gs;
+    Rectangle r;
+    Boolean error;
+    sword w, h;
+
+    init->GOID_position = *center;
+    gs = GrLoadGString(file, GST_VMEM, block);
+    error = GrGetGStringBounds(gs, 0, 0, &r);
+    if (!error) {
+	w = (sword) ((word) r.R_right - (word) r.R_left);
+	init->GOID_width.WWF_int = w;
+	init->GOID_width.WWF_frac = 0;
+	GrObjDWFFromI(&init->GOID_position.PDF_x,
+		      GrObjDWFToI(&init->GOID_position.PDF_x) -
+		      BodyHalfWWF((sdword) w * 65536));
+	h = (sword) ((word) r.R_bottom - (word) r.R_top);
+	init->GOID_height.WWF_int = h;
+	init->GOID_height.WWF_frac = 0;
+	GrObjDWFFromI(&init->GOID_position.PDF_y,
+		      GrObjDWFToI(&init->GOID_position.PDF_y) -
+		      BodyHalfWWF((sdword) h * 65536));
+    }
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    return error;
+}
+
+void _pascal
+GrObjBodyParseGString(optr bodyOD, VMFileHandle gstringFile,
+		      VMBlockHandle gstringBlock, PointDWFixed *origin)
+{
+    GrObjInitializeData init;
+    optr obj;
+
+    GBMarkBusy(bodyOD);
+
+    if (!GrObjBodyParseGStringSetGOID(&init, gstringFile, gstringBlock,
+				      origin)) {
+	obj = @call bodyOD::MSG_GB_INSTANTIATE_GROBJ(&GStringClass);
+	@call obj::MSG_GO_INITIALIZE(&init);
+	@send obj::MSG_GSO_SET_GSTRING(gstringFile, gstringBlock);
+	@send obj::MSG_GO_NOTIFY_GROBJ_VALID();
+	GrObjBodyCallPasteCallBack(bodyOD, obj);
+    }
+
+    GBMarkNotBusy(bodyOD);
+}

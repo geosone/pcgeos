@@ -1,0 +1,375 @@
+/*
+ * gstring.goc -- after gstring.asm: GStringClass, a graphics string
+ * kept in the VM file of the object's block: setting it (a copy) and
+ * sizing the object to its bounds, drawing it, and its transfer item
+ * (a VM chain tree with the copied gstring as its branch).
+ */
+@include "grobjInt.goh"
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECGStringCheckLMemObject
+ ***********************************************************************/
+static void
+ECGStringCheckLMemObject(optr oself)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, &GStringClass),
+		OBJECT_NOT_A_DRAW_OBJECT);
+}
+#else
+#define ECGStringCheckLMemObject(o)
+#endif
+
+/***********************************************************************
+ *		GStringMetaInitialize
+ ***********************************************************************
+ * MSG_META_INITIALIZE: a gstring resizes multiplicatively.
+ */
+@extern method GStringClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = GStringInstOf(oself);
+    pself->GOI_attrFlags |= GOAF_MULTIPLICATIVE_RESIZE;
+}
+
+/***********************************************************************
+ *		GStringGetBoundingRectDWFixed
+ ***********************************************************************
+ * MSG_GO_GET_BOUNDING_RECTDWFIXED: the superclass's bounds grown by
+ * the line width.
+ */
+@extern method GStringClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    (void) pself;
+    @callsuper();
+    GrObjAdjustRectDWFixedByLineWidth(oself, &retValue->BRD_rect);
+}
+
+/***********************************************************************
+ *		GStringDestroyGString
+ ***********************************************************************
+ * The object's gstring and its data freed, if it has one (the asm
+ * passed the gstring's own handle as the gstate: nothing to restore).
+ * GSI_vmemBlockHandle is left as it is.
+ */
+static void
+GStringDestroyGString(optr oself)
+{
+    VMBlockHandle block;
+    GStateHandle gs;
+
+    ECGStringCheckLMemObject(oself);
+    block = GStringInstOf(oself)->GSI_vmemBlockHandle;
+    if (!block)
+	return;
+    gs = GrLoadGString(GrObjGlobalGetVMFile(OptrToHandle(oself)),
+		       GST_VMEM, block);
+    GrDestroyGString(gs, gs, GSKT_KILL_DATA);
+}
+
+/***********************************************************************
+ *		GStringCopyGString
+ ***********************************************************************
+ * The gstring block of file a copy in the object's VM file; returns
+ * the new block.
+ */
+static VMBlockHandle
+GStringCopyGString(optr oself, VMFileHandle file, VMBlockHandle block)
+{
+    GStateHandle src, dest;
+    word newBlock;
+
+    src = GrLoadGString(file, GST_VMEM, block);
+    dest = GrCreateGString(GrObjGlobalGetVMFile(OptrToHandle(oself)),
+			   GST_VMEM, &newBlock);
+    GrCopyGString(src, dest, 0);
+    GrEndGString(dest);
+    GrDestroyGString(dest, NullHandle, GSKT_LEAVE_DATA);
+    /* the transfer gstring GrLoadGString allocated */
+    GrDestroyGString(src, NullHandle, GSKT_LEAVE_DATA);
+    return newBlock;
+}
+
+/***********************************************************************
+ *		GStringSetNormalTransformForNewGString
+ ***********************************************************************
+ * The object sized to the bounds of its gstring with its left top
+ * corner kept in place, and the gstring's translation to the object's
+ * center: -(left + width/2), -(top + height/2) (an odd size gives a
+ * half).
+ */
+static void
+GStringSetNormalTransformForNewGString(optr oself)
+{
+    GStateHandle gs;
+    Rectangle bounds;
+    SrcDestPointDWFixeds sdp;
+    WWFixed w, h;
+    word width, height;
+    GStringInstance *gi;
+
+    gs = GrLoadGString(GrObjGlobalGetVMFile(OptrToHandle(oself)),
+		       GST_VMEM, GStringInstOf(oself)->GSI_vmemBlockHandle);
+    (void) GrGetGStringBounds(gs, NullHandle, 0, &bounds);
+    GrDestroyGString(gs, NullHandle, GSKT_LEAVE_DATA);
+
+    GrObjGetNormalPARENTHandleCoords(oself, HANDLE_LEFT_TOP,
+				     &sdp.SDPDWF_source);
+    width = (word) (bounds.R_right - bounds.R_left);
+    height = (word) (bounds.R_bottom - bounds.R_top);
+    w.WWF_int = (sword) width;
+    w.WWF_frac = 0;
+    h.WWF_int = (sword) height;
+    h.WWF_frac = 0;
+    GrObjSetNormalOBJECTDimensions(oself, w, h);
+    GrObjGetNormalPARENTHandleCoords(oself, HANDLE_LEFT_TOP,
+				     &sdp.SDPDWF_dest);
+    GrObjMoveNormalBackToAnchor(oself, &sdp);
+
+    gi = GStringInstOf(oself);
+    w.WWF_frac = (width & 1) ? 0x8000 : 0;
+    w.WWF_int = (sword) (bounds.R_left + (width >> 1));
+    gi->GSI_gstringCenterTrans.PF_x = GrObjWWFNeg(w);
+    h.WWF_frac = (height & 1) ? 0x8000 : 0;
+    h.WWF_int = (sword) (bounds.R_top + (height >> 1));
+    gi->GSI_gstringCenterTrans.PF_y = GrObjWWFNeg(h);
+}
+
+/***********************************************************************
+ *		GStringSetGString
+ ***********************************************************************
+ * MSG_GSO_SET_GSTRING: the old gstring invalidated and freed; a copy of
+ * the gstring block in file (none if file is 0), the object sized to
+ * it, then the parent dimensions and the invalidation.
+ */
+@extern method GStringClass, MSG_GSO_SET_GSTRING
+{
+    VMBlockHandle newBlock;
+
+    if (pself->GSI_vmemBlockHandle)
+	GrObjOptInvalidate(oself);
+    GStringDestroyGString(oself);
+    newBlock = block;
+    if (file)
+	newBlock = GStringCopyGString(oself, file, block);
+    GStringInstOf(oself)->GSI_vmemBlockHandle = newBlock;
+    GStringSetNormalTransformForNewGString(oself);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    @call oself::MSG_GO_INVALIDATE();
+}
+
+/***********************************************************************
+ *		GStringSetGStringFor1XConvert
+ ***********************************************************************
+ * MSG_GSO_SET_GSTRING_FOR_1X_CONVERT: as MSG_GSO_SET_GSTRING, but the
+ * object keeps its size; the gstring's translation is minus half of it
+ * (shrwwf: unsigned).
+ */
+@extern method GStringClass, MSG_GSO_SET_GSTRING_FOR_1X_CONVERT
+{
+    VMBlockHandle newBlock;
+    WWFixed w, h;
+    GStringInstance *gi;
+
+    if (pself->GSI_vmemBlockHandle)
+	GrObjOptInvalidate(oself);
+    GStringDestroyGString(oself);
+    newBlock = block;
+    if (file)
+	newBlock = GStringCopyGString(oself, file, block);
+    GStringInstOf(oself)->GSI_vmemBlockHandle = newBlock;
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    w = GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(w) >> 1));
+    h = GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(h) >> 1));
+    gi = GStringInstOf(oself);
+    gi->GSI_gstringCenterTrans.PF_x = GrObjWWFNeg(w);
+    gi->GSI_gstringCenterTrans.PF_y = GrObjWWFNeg(h);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    @call oself::MSG_GO_INVALIDATE();
+}
+
+/***********************************************************************
+ *		GStringNukeDataInOtherBlocks
+ ***********************************************************************
+ * MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS: the gstring freed.
+ */
+@extern method GStringClass, MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS
+{
+    (void) pself;
+    GStringDestroyGString(oself);
+}
+
+/***********************************************************************
+ *		GStringDrawGString
+ ***********************************************************************
+ * The gstring drawn at its translation to the center, with the
+ * object's area and line attributes applied first (a gstring may use
+ * them instead of its own).
+ */
+static void
+GStringDrawGString(optr oself, GStateHandle gstate)
+{
+    GStringInstance *gi;
+    sword x, y;
+    VMBlockHandle block;
+    GStateHandle gs;
+    word last;
+
+    ECGStringCheckLMemObject(oself);
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjApplyGrObjAreaToken(oself, GrObjInstOf(oself)->GOI_areaAttrToken,
+			     gstate);
+    GrObjApplyGrObjLineToken(oself, GrObjInstOf(oself)->GOI_lineAttrToken,
+			     gstate);
+    GrSaveTransform(gstate);
+    gi = GStringInstOf(oself);
+    x = GrObjRoundWWF(gi->GSI_gstringCenterTrans.PF_x);
+    y = GrObjRoundWWF(gi->GSI_gstringCenterTrans.PF_y);
+    block = gi->GSI_vmemBlockHandle;
+    gs = GrLoadGString(GrObjGlobalGetVMFile(OptrToHandle(oself)),
+		       GST_VMEM, block);
+    GrDrawGString(gstate, gs, x, y, 0, &last);
+    GrDestroyGString(gs, gstate, GSKT_LEAVE_DATA);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		GStringDraw
+ ***********************************************************************
+ * MSG_GO_DRAW: the gstring with the normal transform; the quick view
+ * and the wrap modes go to the superclass (they need no separate area
+ * and line drawing).
+ */
+@extern method GStringClass, MSG_GO_DRAW
+{
+    (void) pself;
+    if (!GrObjCanDraw(oself, drawFlags, grObjDrawFlags))
+	return;
+    if (grObjDrawFlags & (GODF_DRAW_QUICK_VIEW |
+			  GODF_DRAW_WRAP_TEXT_INSIDE_ONLY |
+			  GODF_DRAW_WRAP_TEXT_AROUND_ONLY)) {
+	@callsuper();
+	return;
+    }
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+    GStringDrawGString(oself, gstate);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		GStringDrawBG
+ ***********************************************************************
+ * The area and line messages: the gstring has its own.
+ */
+@extern method GStringClass, MSG_GO_DRAW_BG_AREA, MSG_GO_DRAW_BG_AREA_HI_RES,
+		MSG_GO_DRAW_FG_AREA, MSG_GO_DRAW_FG_AREA_HI_RES,
+		MSG_GO_DRAW_FG_LINE, MSG_GO_DRAW_FG_LINE_HI_RES
+{
+    (void) oself;
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    (void) gstate;
+}
+
+/***********************************************************************
+ *		GStringDrawClipArea
+ ***********************************************************************
+ * MSG_GO_DRAW_CLIP_AREA(_HI_RES): the gstring.
+ */
+@extern method GStringClass, MSG_GO_DRAW_CLIP_AREA,
+		MSG_GO_DRAW_CLIP_AREA_HI_RES
+{
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    GStringDrawGString(oself, gstate);
+}
+
+/***********************************************************************
+ *		GStringCreateTransfer
+ ***********************************************************************
+ * MSG_GO_CREATE_TRANSFER: a VM block in the transfer file: the
+ * VMChainTree, the GrObjEntryPointRelocation, the instance data
+ * (MSG_GO_WRITE_INSTANCE_TO_TRANSFER) and the one branch, the chain of
+ * the copied gstring (a dword, DOS16 layout).  Its id (block << 16)
+ * goes into the next slot of the tree block.  Not kept: the asm added
+ * its cx (not a parameter of the message) to the size.
+ */
+@extern method GStringClass, MSG_GO_CREATE_TRANSFER
+{
+    VMBlockHandle block, tree;
+    MemHandle mh;
+    byte *base;
+    VMChainTree *vct;
+    VMChain chain;
+    word pos;
+    ClassStruct *objClass, *leafClass;
+    dword id;
+
+    (void) pself;
+    params->GTP_curSize = sizeof(VMChainTree) +
+			  sizeof(GrObjEntryPointRelocation) + sizeof(dword);
+    block = VMAlloc(params->GTP_vmFile, params->GTP_curSize, 0);
+    params->GTP_id = (dword) block << 16;
+    params->GTP_curPos = sizeof(VMChainTree) +
+			 sizeof(GrObjEntryPointRelocation);
+    @call oself::MSG_GO_WRITE_INSTANCE_TO_TRANSFER(params);
+
+    /* a tree with one branch: the copied gstring, its chain right
+     * after the instance data */
+    pos = params->GTP_curPos;
+    base = VMLock(params->GTP_vmFile, block, &mh);
+    VMDirty(mh);
+    vct = (VMChainTree *) base;
+    vct->VMCT_meta.VMC_next = VM_CHAIN_TREE;
+    vct->VMCT_count = 1;
+    vct->VMCT_offset = pos;
+    chain = VMCopyVMChain(GrObjGlobalGetVMFile(OptrToHandle(oself)),
+		(VMChain) GStringInstOf(oself)->GSI_vmemBlockHandle << 16,
+		params->GTP_vmFile);
+    memcpy(base + pos, &chain, sizeof(dword));
+
+    objClass = @call oself::MSG_META_GET_CLASS();
+    leafClass = @call oself::MSG_GO_GET_GROBJ_CLASS();
+    GrObjWriteEntryPointRelocation((GrObjEntryPointRelocation *)
+				   (base + sizeof(VMChainTree)),
+				   objClass, leafClass);
+    VMUnlock(mh);
+
+    /* our identifier in the tree block's slot */
+    tree = params->GTP_textSSP.VTSSSP_treeBlock;
+    base = VMLock(params->GTP_vmFile, tree, &mh);
+    id = params->GTP_id & 0xffff0000;
+    memcpy(base + params->GTP_curSlot, &id, sizeof(dword));
+    VMDirty(mh);
+    VMUnlock(mh);
+    params->GTP_curSlot += sizeof(dword);
+}
+
+/***********************************************************************
+ *		GStringReplaceWithTransfer
+ ***********************************************************************
+ * MSG_GO_REPLACE_WITH_TRANSFER: the superclass, then the gstring of
+ * the branch of the record (block = the high word of its chain) set
+ * with MSG_GSO_SET_GSTRING (a copy).
+ */
+@extern method GStringClass, MSG_GO_REPLACE_WITH_TRANSFER
+{
+    MemHandle mh;
+    byte *base;
+    dword chain;
+    VMFileHandle file;
+
+    (void) pself;
+    @callsuper();
+    file = params->GTP_vmFile;
+    base = VMLock(file, (VMBlockHandle) (params->GTP_id >> 16), &mh);
+    memcpy(&chain, base + ((VMChainTree *) base)->VMCT_offset,
+	   sizeof(dword));
+    VMUnlock(mh);
+    @call oself::MSG_GSO_SET_GSTRING(file, (VMBlockHandle) (chain >> 16));
+}

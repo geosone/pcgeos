@@ -1,0 +1,1274 @@
+/*
+ * grobjInteractive.goc -- after grobjInteractive.asm: the interactive
+ * move, resize, rotate and create of a grobject (activate, jump start,
+ * ptr, end), the sprite transform and the sprite, the mouse events of
+ * the floater and of an object being created, the pointer images,
+ * MSG_GO_ACTIVATE_CREATE and the completion of translations and
+ * transformations.
+ */
+@include "grobjInt.goh"
+
+static void GrObjStartCreateSetupRuler(optr oself,
+				       GrObjMouseData *mouseData);
+static void GrObjDragActionCommon(optr oself, GStateHandle gstate);
+static void GrObjPtrRuleMove(optr oself, GrObjMouseData *mouseData);
+static void GrObjConvertPointToDelta(optr oself,
+				     const GrObjMouseData *mouseData,
+				     GrObjResizeMouseData *rmd);
+static void GrObjPtrResizeCommon(optr oself, const PointDWFixed *deltas,
+				 GrObjHandleSpecification anchor,
+				 GrObjHandleSpecification grabbed,
+				 GStateHandle gstate,
+				 GrObjFunctionsActive goFA);
+static void GrObjPtrRuleResize(optr oself, GrObjHandleSpecification anchor,
+			       GrObjHandleSpecification grabbed,
+			       GrObjFunctionsActive goFA);
+static void GrObjPtrRuleRotate(GrObjRotateMouseData *rmd);
+static void GrObjGenerateUndoResizeChain(optr oself);
+static void GrObjFloaterStartSelect(optr oself, GrObjMouseData *mouseData,
+				    MouseReturnParams *retVal);
+static void GrObjStartSelectCreate(optr oself, GrObjMouseData *mouseData,
+				   MouseReturnParams *retVal);
+static void GrObjFloaterPtr(optr oself, GrObjMouseData *mouseData);
+static void GrObjPtrCreate(optr oself, GrObjMouseData *mouseData,
+			   MouseReturnParams *retVal);
+static void GrObjMessageToChildUnderPoint(optr oself,
+					  const PointDWFixed *point,
+					  Message msg, HandleUpdateMode hum);
+static void GrObjFloaterEndSelect(optr oself, GrObjMouseData *mouseData);
+static Boolean GrObjCheckForTinySprite(optr oself);
+static void GrObjGenerateUndoCreateChain(optr oself);
+static GrObjPointerImageSituation
+	GrObjGetPointOverAHandlePointerImageSituation(optr oself,
+						const PointDWFixed *point);
+static MouseReturnFlagsAndMouseImage GrObjPointerImage(optr oself,
+						const PointDWFixed *point);
+
+/* the ruler's reference point (MSG_VIS_RULER_SET_REFERENCE; nothing
+ * without a ruler) */
+static void
+SetRulerReference(optr oself, const PointDWFixed *p, Boolean call)
+{
+    optr ruler = GrObjGetRulerOD(OptrToHandle(oself));
+
+    if (OptrToHandle(ruler) == NullHandle)
+	return;
+    if (call)
+	@call ruler::MSG_VIS_RULER_SET_REFERENCE(p->PDF_y.DWF_int,
+						 p->PDF_y.DWF_frac,
+						 p->PDF_x.DWF_int,
+						 p->PDF_x.DWF_frac);
+    else
+	@send ruler::MSG_VIS_RULER_SET_REFERENCE(p->PDF_y.DWF_int,
+						 p->PDF_y.DWF_frac,
+						 p->PDF_x.DWF_int,
+						 p->PDF_x.DWF_frac);
+}
+
+/* a message without parameters to the body (sent: the asm's di 0 or
+ * MF_FIXUP_DS) */
+static void
+SendToBody(optr oself, Message msg)
+{
+    Boolean ok;
+
+    ok = GrObjMessageToBody(OptrToHandle(oself), MF_FIXUP_DS, msg,
+			    NULL, 0, NULL, 0);
+    (void) ok;
+}
+
+/***********************************************************************
+ *		GrObjCreateSpriteTransform / GrObjDestroySpriteTransform
+ ***********************************************************************
+ * The sprite transform chunk allocated as a copy of the normal
+ * transform / freed.
+ */
+void
+GrObjCreateSpriteTransform(optr oself)
+{
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle ch;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ch = LMemAlloc(block, sizeof(ObjectTransform));
+    ObjSetFlagsHandles(block, ch, OCF_DIRTY, 0);
+    GrObjInstOf(oself)->GOI_spriteTransform = ch;
+    GrObjCopyNormalToSprite(oself);
+}
+
+void
+GrObjDestroySpriteTransform(optr oself)
+{
+    GrObjInstance *gi;
+    ChunkHandle ch;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    gi = GrObjInstOf(oself);
+    ch = gi->GOI_spriteTransform;
+    gi->GOI_spriteTransform = NullChunk;
+    EC_ERROR_IF(ch == NullChunk, SPRITE_TRANSFORM_DOESNT_EXIST);
+    LMemFreeHandles(OptrToHandle(oself), ch);
+}
+
+/***********************************************************************
+ *		GrObjCopyNormalToSprite / GrObjCopySpriteToNormal
+ ***********************************************************************/
+void
+GrObjCopyNormalToSprite(optr oself)
+{
+    GrObjInstance *gi;
+
+    ECGrObjCheckLMemObject(oself);
+    gi = GrObjInstOf(oself);
+    EC_ERROR_IF(!gi->GOI_normalTransform, NORMAL_TRANSFORM_DOESNT_EXIST);
+    EC_ERROR_IF(!gi->GOI_spriteTransform, SPRITE_TRANSFORM_DOESNT_EXIST);
+    memcpy(GrObjSpriteTransformOf(oself), GrObjNormalTransformOf(oself),
+	   sizeof(ObjectTransform));
+}
+
+void
+GrObjCopySpriteToNormal(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    EC_ERROR_IF(!GrObjInstOf(oself)->GOI_spriteTransform,
+		SPRITE_TRANSFORM_DOESNT_EXIST);
+    memcpy(GrObjNormalTransformOf(oself), GrObjSpriteTransformOf(oself),
+	   sizeof(ObjectTransform));
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW_SPRITE / MSG_GO_UNDRAW_SPRITE
+ ***********************************************************************
+ * Static handlers: draw the sprite (while an action happens, unless it
+ * is drawn; GOTM_SPRITE_DRAWN_HI_RES when the view is zoomed) / erase
+ * it if it is drawn.
+ */
+void
+GrObjDrawSprite(optr oself, GStateHandle gstate, GrObjFunctionsActive goFA)
+{
+    GrObjInstance *gi;
+    GrObjTempModes set, reset;
+
+    ECGrObjCheckLMemObject(oself);
+    gi = GrObjInstOf(oself);
+    if (!(gi->GOI_actionModes & GOAM_ACTION_HAPPENING))
+	return;
+    if (gi->GOI_tempState & GOTM_SPRITE_DRAWN)
+	return;
+    set = GOTM_SPRITE_DRAWN;
+    reset = GOTM_SPRITE_DRAWN_HI_RES;
+    if (goFA & GOFA_VIEW_ZOOMED) {
+	set |= GOTM_SPRITE_DRAWN_HI_RES;
+	reset &= ~GOTM_SPRITE_DRAWN_HI_RES;
+    }
+    GrObjChangeTempStateBits(oself, set, reset);
+    @call oself::MSG_GO_INVERT_GROBJ_SPRITE(gstate);
+}
+
+@extern method GrObjClass, MSG_GO_DRAW_SPRITE
+{
+    (void) pself;
+    GrObjDrawSprite(oself, gstate, funcs);
+}
+
+void
+GrObjUnDrawSprite(optr oself, GStateHandle gstate)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (!(GrObjInstOf(oself)->GOI_tempState & GOTM_SPRITE_DRAWN))
+	return;
+    @call oself::MSG_GO_INVERT_GROBJ_SPRITE(gstate);
+    GrObjChangeTempStateBits(oself, 0,
+			     GOTM_SPRITE_DRAWN | GOTM_SPRITE_DRAWN_HI_RES);
+}
+
+@extern method GrObjClass, MSG_GO_UNDRAW_SPRITE
+{
+    (void) pself;
+    GrObjUnDrawSprite(oself, gstate);
+}
+
+/***********************************************************************
+ *		MSG_GO_ACTIVATE_MOVE, _RESIZE, _ROTATE
+ ***********************************************************************
+ * Set up for the action (it starts with a drag), if the locks allow.
+ */
+@extern method GrObjClass, MSG_GO_ACTIVATE_MOVE
+{
+    if (!GrObjCanMove(oself))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_MOVE);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes |= GOAM_MOVE | GOAM_ACTION_ACTIVATED;
+}
+
+@extern method GrObjClass, MSG_GO_ACTIVATE_RESIZE
+{
+    if (!GrObjCanResize(oself))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_RESIZE);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes |= GOAM_RESIZE | GOAM_ACTION_ACTIVATED;
+}
+
+@extern method GrObjClass, MSG_GO_ACTIVATE_ROTATE
+{
+    if (!GrObjCanRotate(oself))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_ROTATE);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes |= GOAM_ROTATE | GOAM_ACTION_ACTIVATED;
+}
+
+/***********************************************************************
+ *		MSG_GO_REACTIVATE_CREATE
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_REACTIVATE_CREATE
+{
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes = 0;
+}
+
+/* activated -> pending (a start select pretended) */
+static Boolean
+ActivatedToPending(optr oself)
+{
+    GrObjInstance *gi = GrObjInstOf(oself);
+
+    if (!(gi->GOI_actionModes & GOAM_ACTION_ACTIVATED))
+	return FALSE;
+    gi->GOI_actionModes &= ~GOAM_ACTION_ACTIVATED;
+    gi->GOI_actionModes |= GOAM_ACTION_PENDING;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_GO_JUMP_START_MOVE, _RESIZE, _ROTATE
+ ***********************************************************************
+ * Activate, pretend a start select and a drag, draw the sprite.  The
+ * move sets the ruler's reference to the center first unless the
+ * ruler has seen the event.
+ */
+@extern method GrObjClass, MSG_GO_JUMP_START_MOVE
+{
+    PointDWFixed center;
+
+    (void) pself;
+    @call oself::MSG_GO_ACTIVATE_MOVE();
+    if (!ActivatedToPending(oself))
+	return 0;
+    if (!(funcs & GOFA_RULER_HAS_SEEN_EVENT)) {
+	@call oself::MSG_GO_GET_CENTER(&center);
+	SetRulerReference(oself, &center, FALSE);
+	funcs |= GOFA_RULER_HAS_SEEN_EVENT;
+    }
+    GrObjDragActionCommon(oself, gstate);
+    GrObjDrawSprite(oself, gstate, funcs);
+    return MRF_PROCESSED;
+}
+
+@extern method GrObjClass, MSG_GO_JUMP_START_RESIZE
+{
+    (void) pself;
+    @call oself::MSG_GO_ACTIVATE_RESIZE();
+    if (!ActivatedToPending(oself))
+	return 0;
+    GrObjDragActionCommon(oself, gstate);
+    GrObjDrawSprite(oself, gstate, funcs);
+    return MRF_PROCESSED;
+}
+
+@extern method GrObjClass, MSG_GO_JUMP_START_ROTATE
+{
+    (void) pself;
+    @call oself::MSG_GO_ACTIVATE_ROTATE();
+    if (!ActivatedToPending(oself))
+	return 0;
+    GrObjDragActionCommon(oself, gstate);
+    GrObjDrawSprite(oself, gstate, funcs);
+    return MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_GO_BEGIN_CREATE
+ ***********************************************************************
+ * Create mode: the mouse grabbed, the edited object made uneditable,
+ * undo ignored until MSG_GO_END_CREATE (the create is undone by
+ * deleting), the instance data initialised at the mouse point.
+ */
+@extern method GrObjClass, MSG_GO_BEGIN_CREATE
+{
+    optr edit;
+
+    ObjMarkDirty(oself);
+    pself->GOI_actionModes |= GOAM_ACTION_ACTIVATED | GOAM_CREATE;
+    @call oself::MSG_GO_GRAB_MOUSE();
+    edit = GrObjGetEditOD(OptrToHandle(oself));
+    if (OptrToHandle(edit) != NullHandle)
+	@send edit::MSG_GO_BECOME_UNEDITABLE(DONT_SELECT_AFTER_EDIT);
+    GrObjGlobalUndoIgnoreActions();
+    @call oself::MSG_GO_INIT_CREATE(&mouseData->GOMD_point);
+}
+
+/* the ruler for a create: the point snapped (and the reference set) if
+ * snapping, else the reference set to it */
+static void
+GrObjStartCreateSetupRuler(optr oself, GrObjMouseData *mouseData)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (mouseData->GOMD_goFA & GOFA_SNAP_TO)
+	(void) GrObjRulePoint(oself, &mouseData->GOMD_point,
+			      VRCS_OVERRIDE | VRCS_SET_REFERENCE |
+			      VRCS_SNAP_TO_GRID_ABSOLUTE |
+			      VRCS_SNAP_TO_GUIDES);
+    else
+	/* (the asm sent it without MF_STACK: the point is passed) */
+	SetRulerReference(oself, &mouseData->GOMD_point, TRUE);
+}
+
+/*
+ * GrObjDragMoveCommon, GrObjDragResizeCommon, GrObjDragRotateCommon
+ * (three identical routines in the asm): the sprite transform made,
+ * the handles undrawn, pending -> happening.
+ */
+static void
+GrObjDragActionCommon(optr oself, GStateHandle gstate)
+{
+    GrObjInstance *gi;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    GrObjCreateSpriteTransform(oself);
+    @call oself::MSG_GO_UNDRAW_HANDLES(gstate);
+    gi = GrObjInstOf(oself);
+    gi->GOI_actionModes &= ~GOAM_ACTION_PENDING;
+    gi->GOI_actionModes |= GOAM_ACTION_HAPPENING;
+}
+
+/***********************************************************************
+ *		MSG_GO_INIT_CREATE
+ ***********************************************************************
+ * The default attributes, then an object of size 0 x 0 (1 x 1 for a
+ * multiplicative resize) without rotation at origin.
+ */
+@extern method GrObjClass, MSG_GO_INIT_CREATE
+{
+    BasicInit bi;
+    sword size;
+
+    /* the attributes first: the line width affects the bounds */
+    @call oself::MSG_GO_INIT_TO_DEFAULT_ATTRS();
+    bi.BI_center = *origin;
+    pself = GrObjInstOf(oself);
+    size = (pself->GOI_attrFlags & GOAF_MULTIPLICATIVE_RESIZE) ? 1 : 0;
+    bi.BI_width.WWF_frac = 0;
+    bi.BI_height.WWF_frac = 0;
+    bi.BI_width.WWF_int = size;
+    bi.BI_height.WWF_int = size;
+    GrObjGlobalInitGrObjTransMatrix(&bi.BI_transform);
+    @call oself::MSG_GO_INIT_BASIC_DATA(&bi);
+}
+
+/***********************************************************************
+ *		MSG_GO_PTR_MOVE
+ ***********************************************************************
+ * The sprite moved by the deltas (and ruled).
+ */
+@extern method GrObjClass, MSG_GO_PTR_MOVE
+{
+    if (!(pself->GOI_actionModes & GOAM_MOVE) ||
+	!(pself->GOI_actionModes & GOAM_ACTION_HAPPENING))
+	return 0;
+    GrObjUnDrawSprite(oself, mouseData->GOMD_gstate);
+    GrObjMoveSpriteRelative(oself, &mouseData->GOMD_point);
+    GrObjPtrRuleMove(oself, mouseData);
+    GrObjDrawSprite(oself, mouseData->GOMD_gstate, mouseData->GOMD_goFA);
+    return MRF_PROCESSED;
+}
+
+/*
+ * The extra move of a ruled move (unless the ruler has seen the
+ * event): the sprite center snapped, the difference added to the
+ * deltas (so all objects keep their relative positions) and to the
+ * sprite.
+ */
+static void
+GrObjPtrRuleMove(optr oself, GrObjMouseData *mouseData)
+{
+    VisRulerConstrainStrategy vrcs;
+    PointDWFixed p;
+
+    ECGrObjCheckLMemObject(oself);
+    if (mouseData->GOMD_goFA & GOFA_RULER_HAS_SEEN_EVENT)
+	return;
+    vrcs = VRCS_OVERRIDE;
+    if (mouseData->GOMD_goFA & GOFA_SNAP_TO)
+	vrcs |= VRCS_SNAP_TO_GRID_RELATIVE;
+    if (mouseData->GOMD_goFA & GOFA_CONSTRAIN)
+	vrcs |= VRCS_CONSTRAIN_TO_HV_AXES;
+    p = GrObjSpriteTransformOf(oself)->OT_center;
+    (void) GrObjRulePoint(oself, &p, vrcs);
+    GrObjPDFSub(&p, &GrObjSpriteTransformOf(oself)->OT_center);
+    GrObjPDFAdd(&mouseData->GOMD_point, &p);
+    mouseData->GOMD_goFA |= GOFA_RULER_HAS_SEEN_EVENT;
+    GrObjMoveSpriteRelativeToSprite(oself, &p);
+}
+
+/***********************************************************************
+ *		MSG_GO_PTR_RESIZE
+ ***********************************************************************
+ * The sprite resized (resize and create mode alike; the action must be
+ * happening).
+ */
+@extern method GrObjClass, MSG_GO_PTR_RESIZE
+{
+    if (!(pself->GOI_actionModes & GOAM_ACTION_HAPPENING))
+	return 0;
+    GrObjPtrResizeCommon(oself, &resizeMouseData->GORSMD_point,
+			 resizeMouseData->GORSMD_anchor,
+			 resizeMouseData->GORSMD_grabbed,
+			 resizeMouseData->GORSMD_gstate,
+			 resizeMouseData->GORSMD_goFA);
+    GrObjDrawSprite(oself, resizeMouseData->GORSMD_gstate,
+		    resizeMouseData->GORSMD_goFA);
+    return MRF_PROCESSED;
+}
+
+/* the deltas of the mouse point from the normal center, for the resize
+ * of a create (anchor: the left top, or the center with
+ * GOFA_FROM_CENTER; grabbed: the right bottom) */
+static void
+GrObjConvertPointToDelta(optr oself, const GrObjMouseData *mouseData,
+			 GrObjResizeMouseData *rmd)
+{
+    rmd->GORSMD_point = mouseData->GOMD_point;
+    GrObjPDFSub(&rmd->GORSMD_point,
+		&GrObjNormalTransformOf(oself)->OT_center);
+    rmd->GORSMD_gstate = mouseData->GOMD_gstate;
+    rmd->GORSMD_goFA = mouseData->GOMD_goFA;
+    rmd->GORSMD_anchor = (mouseData->GOMD_goFA & GOFA_FROM_CENTER) ?
+				HANDLE_MOVE : HANDLE_LEFT_TOP;
+    rmd->GORSMD_grabbed = HANDLE_RIGHT_BOTTOM;
+}
+
+/* of MSG_GO_PTR_RESIZE and MSG_GO_END_RESIZE: the old sprite erased,
+ * the deltas applied to the sprite, ruled, constrained */
+static void
+GrObjPtrResizeCommon(optr oself, const PointDWFixed *deltas,
+		     GrObjHandleSpecification anchor,
+		     GrObjHandleSpecification grabbed, GStateHandle gstate,
+		     GrObjFunctionsActive goFA)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjUnDrawSprite(oself, gstate);
+    GrObjInteractiveResizeSpriteRelative(oself, deltas, anchor, grabbed);
+    GrObjPtrRuleResize(oself, anchor, grabbed, goFA);
+    if (GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_SPECIAL_RESIZE_CONSTRAIN)
+	@call oself::MSG_GO_SPECIAL_RESIZE_CONSTRAIN(anchor);
+}
+
+/*
+ * The ruler's part of a resize: when constraining, the reference is the
+ * anchor (and for a resize the vector the grabbed handle, the
+ * constrain transform the sprite's matrix).  The grabbed handle of the
+ * sprite is ruled; if the ruler may have moved it, the sprite is
+ * resized again by the difference.
+ */
+static void
+GrObjPtrRuleResize(optr oself, GrObjHandleSpecification anchor,
+		   GrObjHandleSpecification grabbed,
+		   GrObjFunctionsActive goFA)
+{
+    PointDWFixed ruledPoint, unruledPoint;
+    VisRulerConstrainStrategy vrcs;
+    TransMatrix tm;
+    const GrObjTransMatrix *gtm;
+    optr ruler;
+
+    ECGrObjCheckLMemObject(oself);
+    if (goFA & GOFA_CONSTRAIN) {
+	ruler = GrObjGetRulerOD(OptrToHandle(oself));
+	GrObjGetNormalDOCUMENTHandleCoords(oself, anchor, &ruledPoint);
+	SetRulerReference(oself, &ruledPoint, TRUE);
+	if (GrObjInstOf(oself)->GOI_actionModes & GOAM_RESIZE) {
+	    GrObjGetNormalDOCUMENTHandleCoords(oself, grabbed, &ruledPoint);
+	    if (OptrToHandle(ruler) != NullHandle)
+		@call ruler::MSG_VIS_RULER_SET_VECTOR(
+					ruledPoint.PDF_y.DWF_int,
+					ruledPoint.PDF_y.DWF_frac,
+					ruledPoint.PDF_x.DWF_int,
+					ruledPoint.PDF_x.DWF_frac);
+	    /* the GrObj part of the TransMatrix, no translation */
+	    memset(&tm, 0, sizeof(tm));
+	    gtm = &GrObjSpriteTransformOf(oself)->OT_transform;
+	    tm.TM_e11 = gtm->GTM_e11;
+	    tm.TM_e12 = gtm->GTM_e12;
+	    tm.TM_e21 = gtm->GTM_e21;
+	    tm.TM_e22 = gtm->GTM_e22;
+	    if (OptrToHandle(ruler) != NullHandle)
+		@call ruler::MSG_VIS_RULER_SET_CONSTRAIN_TRANSFORM(&tm);
+	}
+    }
+
+    /* the grabbed handle after the first resize */
+    GrObjGetSpriteDOCUMENTHandleCoords(oself, grabbed, &ruledPoint);
+    unruledPoint = ruledPoint;
+
+    vrcs = VRCS_OVERRIDE;
+    if (goFA & GOFA_SNAP_TO)
+	vrcs |= VRCS_SNAP_TO_GRID_ABSOLUTE | VRCS_SNAP_TO_GUIDES;
+    if (goFA & GOFA_CONSTRAIN) {
+	/* a resize keeps the aspect ratio, a create constrains to the
+	 * diagonals */
+	if (GrObjInstOf(oself)->GOI_actionModes & GOAM_RESIZE)
+	    vrcs |= VRCS_VECTOR_CONSTRAIN;
+	else
+	    vrcs |= VRCS_CONSTRAIN_TO_DIAGONALS | VRCS_CONSTRAIN_TO_HV_AXES;
+    }
+    if (!GrObjRulePoint(oself, &ruledPoint, vrcs))
+	return;
+
+    /* the second (ruled) resize by what the ruler moved the point */
+    GrObjPDFSub(&ruledPoint, &unruledPoint);
+    GrObjInteractiveResizeSpriteRelativeToSprite(oself, &ruledPoint,
+						 anchor, grabbed);
+}
+
+/***********************************************************************
+ *		MSG_GO_PTR_ROTATE
+ ***********************************************************************
+ * The sprite rotated by the degrees about the anchor (constrained).
+ */
+@extern method GrObjClass, MSG_GO_PTR_ROTATE
+{
+    if (!(pself->GOI_actionModes & GOAM_ROTATE) ||
+	!(pself->GOI_actionModes & GOAM_ACTION_HAPPENING))
+	return 0;
+    GrObjUnDrawSprite(oself, rotateMouseData->GORMD_gstate);
+    GrObjPtrRuleRotate(rotateMouseData);
+    GrObjRotateSpriteRelative(oself, &rotateMouseData->GORMD_degrees,
+			      rotateMouseData->GORMD_anchor);
+    GrObjDrawSprite(oself, rotateMouseData->GORMD_gstate,
+		    rotateMouseData->GORMD_goFA);
+    return MRF_PROCESSED;
+}
+
+/*
+ * Constrained: the degrees rounded to a multiple of
+ * ROTATE_CONSTRAIN_ANGLE.  The asm multiplied unsigned (mul) and stored
+ * the high word of the product as the frac: 0 for positive multiples,
+ * not for negative ones (kept).
+ */
+static void
+GrObjPtrRuleRotate(GrObjRotateMouseData *rmd)
+{
+    WWFixed q;
+    dword prod;
+
+    if (!(rmd->GORMD_goFA & GOFA_CONSTRAIN))
+	return;
+    q = GrObjWWFFromDWord(GrSDivWWFixed(
+		GrObjWWFAsDWord(rmd->GORMD_degrees),
+		(dword) ROTATE_CONSTRAIN_ANGLE << 16));
+    prod = (dword) (word) GrObjRoundWWF(q) * ROTATE_CONSTRAIN_ANGLE;
+    rmd->GORMD_degrees.WWF_int = (sword) (word) prod;
+    rmd->GORMD_degrees.WWF_frac = (word) (prod >> 16);
+}
+
+/***********************************************************************
+ *		MSG_GO_END_MOVE
+ ***********************************************************************
+ * The move done as a last ptr event (ruled), the sprite made the
+ * normal transform; the mode reset (also when no drag happened).
+ */
+@extern method GrObjClass, MSG_GO_END_MOVE
+{
+    if (!(pself->GOI_actionModes & GOAM_MOVE))
+	return 0;
+    if (pself->GOI_actionModes & GOAM_ACTION_HAPPENING) {
+	/* the object invalidated at its original position */
+	GrObjOptInvalidate(oself);
+	(void) @call oself::MSG_GO_PTR_MOVE(mouseData);
+	GrObjUnDrawSprite(oself, mouseData->GOMD_gstate);
+	GrObjGenerateUndoMoveChain(oself);
+	GrObjCopySpriteToNormal(oself);
+	GrObjDestroySpriteTransform(oself);
+	@call oself::MSG_GO_COMPLETE_TRANSLATE(GOANT_MOVED);
+    }
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes &= ~(GOAM_MOVE | GOAM_ACTION_ACTIVATED |
+				GOAM_ACTION_PENDING | GOAM_ACTION_HAPPENING);
+    return MRF_PROCESSED;
+}
+
+/* MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN titled
+ * resizeString */
+static void
+GrObjGenerateUndoResizeChain(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@resizeString);
+}
+
+/***********************************************************************
+ *		MSG_GO_END_RESIZE
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_END_RESIZE
+{
+    if (!(pself->GOI_actionModes & GOAM_RESIZE))
+	return 0;
+    if (pself->GOI_actionModes & GOAM_ACTION_HAPPENING) {
+	GrObjOptInvalidate(oself);
+	GrObjPtrResizeCommon(oself, &resizeMouseData->GORSMD_point,
+			     resizeMouseData->GORSMD_anchor,
+			     resizeMouseData->GORSMD_grabbed,
+			     resizeMouseData->GORSMD_gstate,
+			     resizeMouseData->GORSMD_goFA);
+	GrObjGenerateUndoResizeChain(oself);
+	GrObjCopySpriteToNormal(oself);
+	GrObjDestroySpriteTransform(oself);
+	@call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_RESIZED);
+    }
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes &= ~(GOAM_RESIZE | GOAM_ACTION_ACTIVATED |
+				GOAM_ACTION_PENDING | GOAM_ACTION_HAPPENING);
+    return MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_GO_SUSPEND_COMPLETE_CREATE
+ ***********************************************************************
+ * MSG_GO_COMPLETE_CREATE with the body suspended (undo ignored).
+ */
+@extern method GrObjClass, MSG_GO_SUSPEND_COMPLETE_CREATE
+{
+    (void) pself;
+    SendToBody(oself, MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND);
+    @call oself::MSG_GO_COMPLETE_CREATE();
+    SendToBody(oself, MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS);
+}
+
+/***********************************************************************
+ *		MSG_GO_COMPLETE_CREATE
+ ***********************************************************************
+ * The PARENT dimensions, valid, out of create mode, drawn, the head
+ * notified, GOANT_CREATED.  (Becoming selected or editable is up to
+ * the subclasses.)
+ */
+@extern method GrObjClass, MSG_GO_COMPLETE_CREATE
+{
+    struct {
+	optr	_p0;
+    } p;
+
+    /* the objects made before with the same tool are deselected */
+    GrObjRemoveGrObjsFromSelectionList(oself);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    @call oself::MSG_GO_NOTIFY_GROBJ_VALID();
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes &= ~GOAM_CREATE;
+    p._p0 = oself;
+    (void) GrObjMessageToBody(OptrToHandle(oself), MF_FIXUP_DS,
+			      MSG_GB_DRAW_GROBJ, &p, sizeof(p), NULL, 0);
+    (void) GrObjMessageToHead(OptrToHandle(oself), MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GH_FLOATER_FINISHED_CREATE));
+    GrObjOptNotifyAction(oself, GOANT_CREATED);
+}
+
+/***********************************************************************
+ *		MSG_GO_END_ROTATE
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_END_ROTATE
+{
+    if (!(pself->GOI_actionModes & GOAM_ROTATE))
+	return 0;
+    if (pself->GOI_actionModes & GOAM_ACTION_HAPPENING) {
+	GrObjOptInvalidate(oself);
+	(void) @call oself::MSG_GO_PTR_ROTATE(rotateMouseData);
+	GrObjUnDrawSprite(oself, rotateMouseData->GORMD_gstate);
+	GrObjGenerateUndoRotateChain(oself);
+	GrObjCopySpriteToNormal(oself);
+	GrObjDestroySpriteTransform(oself);
+	@call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_ROTATED);
+    }
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes &= ~(GOAM_ROTATE | GOAM_ACTION_ACTIVATED |
+				GOAM_ACTION_PENDING | GOAM_ACTION_HAPPENING);
+    return MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_GO_COMPLETE_TRANSLATE
+ ***********************************************************************
+ * After a move: invalidate, handles, the action notification.
+ */
+@extern method GrObjClass, MSG_GO_COMPLETE_TRANSLATE
+{
+    (void) pself;
+    GrObjEndGeometryCommon(oself);
+    GrObjOptNotifyAction(oself, type);
+}
+
+/***********************************************************************
+ *		MSG_GO_LARGE_START_SELECT
+ ***********************************************************************
+ * The body takes the target and focus; the floater checks for a handle
+ * hit or duplicates itself into the document, an object in create mode
+ * starts its create.  The pointer image (the asm's cx:dx) comes back
+ * in *retVal with the flags.
+ */
+@extern method GrObjClass, MSG_GO_LARGE_START_SELECT
+{
+    Boolean ok;
+
+    ok = GrObjMessageToBody(OptrToHandle(oself), MF_FIXUP_DS,
+			    MSG_GB_GRAB_TARGET_FOCUS, NULL, 0, NULL, 0);
+    EC_ERROR_IF(!ok, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) ok;
+    pself = GrObjInstOf(oself);
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	GrObjFloaterStartSelect(oself, mouseData, retVal);
+	return;
+    }
+    /* an object in the document: the default only creates */
+    if (!(pself->GOI_actionModes & GOAM_CREATE)) {
+	retVal->flags = 0;
+	return;
+    }
+    GrObjStartSelectCreate(oself, mouseData, retVal);
+}
+
+/* the floater: a handle hit, else a duplicate of the floater added to
+ * the body and started creating */
+static void
+GrObjFloaterStartSelect(optr oself, GrObjMouseData *mouseData,
+			MouseReturnParams *retVal)
+{
+    optr body, newObj;
+
+    ECGrObjCheckLMemObject(oself);
+    if (PointerTryHandleHit(oself, mouseData, PM_HANDLES_RESIZE)) {
+	retVal->flags = MRF_PROCESSED;
+	return;
+    }
+
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) == NullHandle) {
+	retVal->flags = 0;
+	return;
+    }
+    newObj = @call body::MSG_GB_ADD_DUPLICATE_FLOATER(oself);
+    GrObjStartCreateSetupRuler(oself, mouseData);
+    /* (sent in the asm: the new object is run by this thread, so it
+     * was handled at once with ss:bp the mouse data) */
+    @call newObj::MSG_GO_BEGIN_CREATE(mouseData);
+    @call newObj::MSG_GO_LARGE_START_SELECT(retVal, mouseData);
+}
+
+/* a start select in create mode (after MSG_GO_BEGIN_CREATE): pending,
+ * a sprite transform for the ptr events */
+static void
+GrObjStartSelectCreate(optr oself, GrObjMouseData *mouseData,
+		       MouseReturnParams *retVal)
+{
+    GrObjInstance *gi;
+    MouseReturnFlagsAndMouseImage img;
+
+    ECGrObjCheckLMemObject(oself);
+    gi = GrObjInstOf(oself);
+    if (!(gi->GOI_actionModes & GOAM_ACTION_ACTIVATED)) {
+	retVal->flags = 0;
+	return;
+    }
+    gi->GOI_actionModes &= ~GOAM_ACTION_ACTIVATED;
+    gi->GOI_actionModes |= GOAM_ACTION_PENDING;
+    GrObjCreateSpriteTransform(oself);
+    img = GrObjPointerImage(oself, &mouseData->GOMD_point);
+    retVal->flags = img.MRFAMI_flags | MRF_PROCESSED;
+    retVal->ptrImage = img.MRFAMI_image;
+}
+
+/***********************************************************************
+ *		MSG_GO_LARGE_PTR, MSG_GO_LARGE_DRAG_SELECT
+ ***********************************************************************
+ * The floater passes the deltas on to the objects it moves, resizes or
+ * rotates; an object in create mode resizes itself (a drag starts the
+ * action).
+ */
+@extern method GrObjClass, MSG_GO_LARGE_PTR, MSG_GO_LARGE_DRAG_SELECT
+{
+    MouseReturnFlagsAndMouseImage img;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	GrObjFloaterPtr(oself, mouseData);
+	img = GrObjPointerImage(oself, &mouseData->GOMD_point);
+	retVal->flags = img.MRFAMI_flags | MRF_PROCESSED;
+	retVal->ptrImage = img.MRFAMI_image;
+	return;
+    }
+    if (!(pself->GOI_actionModes & GOAM_CREATE)) {
+	retVal->flags = 0;
+	return;
+    }
+    if (message == MSG_GO_LARGE_DRAG_SELECT) {
+	pself->GOI_actionModes &= ~GOAM_ACTION_PENDING;
+	pself->GOI_actionModes |= GOAM_ACTION_HAPPENING;
+    }
+    GrObjPtrCreate(oself, mouseData, retVal);
+}
+
+/* the floater's ptr: pending -> happening (an accidental click moves
+ * nothing), the deltas to the action object or the selection */
+static void
+GrObjFloaterPtr(optr oself, GrObjMouseData *mouseData)
+{
+    GrObjInstance *gi = GrObjInstOf(oself);
+
+    if (gi->GOI_actionModes & GOAM_CREATE)
+	return;
+    gi->GOI_actionModes &= ~GOAM_ACTION_PENDING;
+    gi->GOI_actionModes |= GOAM_ACTION_HAPPENING;
+    if (gi->GOI_actionModes & GOAM_MOVE)
+	PointerSendMouseDelta(oself, MSG_GO_PTR_MOVE, mouseData);
+    else if (gi->GOI_actionModes & GOAM_RESIZE)
+	PointerSendResizeDelta(oself, MSG_GO_PTR_RESIZE, mouseData);
+    else if (gi->GOI_actionModes & GOAM_ROTATE)
+	PointerSendRotateDelta(oself, MSG_GO_PTR_ROTATE, mouseData);
+}
+
+/*
+ * A ptr in create mode: a resize by the deltas of the mouse from the
+ * center.  (The asm asked for the pointer image with ss:bp still at the
+ * freed resize frame, whose first field is the deltas: kept.)
+ */
+static void
+GrObjPtrCreate(optr oself, GrObjMouseData *mouseData,
+	       MouseReturnParams *retVal)
+{
+    GrObjResizeMouseData rmd;
+    MouseReturnFlagsAndMouseImage img;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!(GrObjInstOf(oself)->GOI_actionModes & GOAM_ACTION_HAPPENING)) {
+	retVal->flags = 0;
+	return;
+    }
+    memset(&rmd, 0, sizeof(rmd));
+    GrObjConvertPointToDelta(oself, mouseData, &rmd);
+    (void) @call oself::MSG_GO_PTR_RESIZE(&rmd);
+    img = GrObjPointerImage(oself, &rmd.GORSMD_point);
+    retVal->flags = img.MRFAMI_flags | MRF_PROCESSED;
+    retVal->ptrImage = img.MRFAMI_image;
+}
+
+/***********************************************************************
+ *		MSG_GO_LARGE_END_SELECT
+ ***********************************************************************
+ * The floater completes its action; an object in create mode ends the
+ * create (if that destroyed it, the click selects the object under
+ * it).  The mouse is released in every case.
+ */
+@extern method GrObjClass, MSG_GO_LARGE_END_SELECT
+{
+    MouseReturnParams create;
+    MouseReturnFlagsAndMouseImage img;
+    EndCreatePassFlags ecpf;
+    EndCreateReturnFlags ecrf;
+    Boolean ok;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	GrObjFloaterEndSelect(oself, mouseData);
+	goto mouseImage;
+    }
+    if (!(pself->GOI_actionModes & GOAM_CREATE)) {
+	retVal->flags = 0;
+	goto release;
+    }
+    GrObjPtrCreate(oself, mouseData, &create);
+    ecpf = (mouseData->GOMD_uiFA & UIFA_ADJUST) ? ECPF_ADJUSTED_CREATE : 0;
+    ecrf = @call oself::MSG_GO_END_CREATE(ecpf);
+    if (ecrf & ECRF_DESTROYED) {
+	/* the body suspended: the objects becoming selected and
+	 * unselected do not update the controllers each */
+	ok = GrObjMessageToBody(OptrToHandle(oself), MF_FIXUP_DS,
+				MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND,
+				NULL, 0, NULL, 0);
+	EC_ERROR_IF(!ok, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+	if (mouseData->GOMD_goFA & GOFA_ADJUST)
+	    GrObjMessageToChildUnderPoint(oself, &mouseData->GOMD_point,
+					  MSG_GO_TOGGLE_SELECTION, HUM_NOW);
+	else {
+	    GrObjRemoveGrObjsFromSelectionList(oself);
+	    GrObjMessageToChildUnderPoint(oself, &mouseData->GOMD_point,
+					  MSG_GO_BECOME_SELECTED, HUM_NOW);
+	}
+	ok = GrObjMessageToBody(OptrToHandle(oself), MF_FIXUP_DS,
+				MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS,
+				NULL, 0, NULL, 0);
+	EC_ERROR_IF(!ok, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+	(void) ok;
+    }
+mouseImage:
+    img = GrObjPointerImage(oself, &mouseData->GOMD_point);
+    retVal->flags = img.MRFAMI_flags;
+    retVal->ptrImage = img.MRFAMI_image;
+release:
+    @call oself::MSG_GO_RELEASE_MOUSE();
+}
+
+/*
+ * msg (MSG_GO_BECOME_SELECTED with hum, or MSG_GO_TOGGLE_SELECTION)
+ * sent to the first object of the priority list filled for point
+ * (selectable, high rating only); nothing if there is none.
+ */
+static void
+GrObjMessageToChildUnderPoint(optr oself, const PointDWFixed *point,
+			      Message msg, HandleUpdateMode hum)
+{
+    optr body, child;
+    word n;
+    PriorityElement pe;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGlobalInitAndFillPriorityList(oself, point,
+			MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION,
+			MAX_PRIORITY_LIST_ELEMENTS,
+			PLI_DONT_INSERT_OBJECTS_WITH_SELECTION_LOCK |
+			PLI_ONLY_INSERT_HIGH, NULL);
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) == NullHandle)
+	return;
+    n = @call body::MSG_GB_PRIORITY_LIST_GET_NUM_ELEMENTS();
+    if (!n)
+	return;
+    memset(&pe, 0, sizeof(pe));
+    (void) @call body::MSG_GB_PRIORITY_LIST_GET_ELEMENT(&pe, 0);
+    child = pe.PE_optr;
+    if (msg == MSG_GO_BECOME_SELECTED)
+	@send child::MSG_GO_BECOME_SELECTED(hum);
+    else
+	@send child::MSG_GO_TOGGLE_SELECTION();
+}
+
+/* the floater's end select: the action of its move (the body suspended
+ * around it: one undo chain, and many flow regions in GeoWrite),
+ * resize or rotate completed, then cleaned up */
+static void
+GrObjFloaterEndSelect(optr oself, GrObjMouseData *mouseData)
+{
+    GrObjInstance *gi;
+
+    ECGrObjCheckLMemObject(oself);
+    gi = GrObjInstOf(oself);
+    if (gi->GOI_actionModes & GOAM_CREATE)
+	return;
+    if (!(gi->GOI_actionModes & GOAM_ACTION_HAPPENING))
+	return;
+    if (gi->GOI_actionModes & GOAM_MOVE) {
+	SendToBody(oself, MSG_META_SUSPEND);
+	PointerSendMouseDelta(oself, MSG_GO_END_MOVE, mouseData);
+	SendToBody(oself, MSG_META_UNSUSPEND);
+    } else if (gi->GOI_actionModes & GOAM_RESIZE)
+	PointerSendResizeDelta(oself, MSG_GO_END_RESIZE, mouseData);
+    else if (gi->GOI_actionModes & GOAM_ROTATE)
+	PointerSendRotateDelta(oself, MSG_GO_END_ROTATE, mouseData);
+    else
+	return;
+    PointerEndCleanUp(oself);
+}
+
+/***********************************************************************
+ *		MSG_GO_ADJUST_CREATE
+ ***********************************************************************
+ * An adjusted create: no area (mask SDM_0).
+ */
+@extern method GrObjClass, MSG_GO_ADJUST_CREATE
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_AREA_MASK(SDM_0);
+}
+
+/***********************************************************************
+ *		MSG_GO_END_CREATE
+ ***********************************************************************
+ * The sprite becomes the object (a tiny or never dragged one is
+ * cleared instead); MSG_GO_SUSPEND_COMPLETE_CREATE, the mouse released,
+ * undo accepted again and the create made undoable.
+ */
+@extern method GrObjClass, MSG_GO_END_CREATE
+{
+    EndCreateReturnFlags ret;
+
+    if ((pself->GOI_optFlags & GOOF_FLOATER) ||
+	!(pself->GOI_actionModes & GOAM_CREATE))
+	return ECRF_NOT_CREATING;
+    if (!(pself->GOI_actionModes & GOAM_ACTION_HAPPENING))
+	goto dontCreate;
+    GrObjUnDrawSprite(oself, NullHandle);
+    /* a really small object was an accident */
+    if (GrObjCheckForTinySprite(oself))
+	goto dontCreate;
+    GrObjCopySpriteToNormal(oself);
+    GrObjDestroySpriteTransform(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_actionModes &= ~(GOAM_ACTION_PENDING | GOAM_ACTION_HAPPENING |
+				GOAM_ACTION_ACTIVATED);
+    if (flags & ECPF_ADJUSTED_CREATE)
+	@call oself::MSG_GO_ADJUST_CREATE();
+    @call oself::MSG_GO_SUSPEND_COMPLETE_CREATE();
+    /* here, not in MSG_GO_COMPLETE_CREATE: splines keep the mouse */
+    @call oself::MSG_GO_RELEASE_MOUSE();
+    ret = 0;
+    goto unignoreUndo;
+
+dontCreate:
+    @call oself::MSG_GO_CLEAR_SANS_UNDO();
+    ret = ECRF_DESTROYED;
+unignoreUndo:
+    /* undo was ignored from MSG_GO_BEGIN_CREATE on */
+    GrObjGlobalUndoAcceptActions();
+    if (!(ret & ECRF_DESTROYED))
+	GrObjGenerateUndoCreateChain(oself);
+    return ret;
+}
+
+/* TRUE (carry): the sprite is less than MIN_ACCEPTABLE_SPRITE_DIMENSION
+ * nudge units (screen pixels) both wide and high */
+#define MIN_ACCEPTABLE_SPRITE_DIMENSION	8
+
+static Boolean
+GrObjCheckForTinySprite(optr oself)
+{
+    WWFixed nx, ny, d;
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetCurrentNudgeUnitsWWFixed(OptrToHandle(oself), &nx, &ny);
+    ot = GrObjSpriteTransformOf(oself);
+    d = ot->OT_height;
+    if (d.WWF_int < 0)
+	d = GrObjWWFNeg(d);
+    d = GrObjWWFFromDWord(GrUDivWWFixed(GrObjWWFAsDWord(d),
+					GrObjWWFAsDWord(ny)));
+    if (d.WWF_int >= MIN_ACCEPTABLE_SPRITE_DIMENSION)
+	return FALSE;
+    d = ot->OT_width;
+    if (d.WWF_int < 0)
+	d = GrObjWWFNeg(d);
+    d = GrObjWWFFromDWord(GrUDivWWFixed(GrObjWWFAsDWord(d),
+					GrObjWWFAsDWord(nx)));
+    return d.WWF_int < MIN_ACCEPTABLE_SPRITE_DIMENSION;
+}
+
+/* the create undone by MSG_GO_CLEAR (createString; the flags were
+ * createString's optr in cx:dx, the free message whatever di held:
+ * both 0, no AddUndoActionFlags, so the free message is never sent) */
+static void
+GrObjGenerateUndoCreateChain(optr oself)
+{
+    if (!GrObjGlobalStartUndoChain(oself, @createString))
+	GrObjGlobalAddFlagsUndoAction(oself, MSG_GO_CLEAR, 0, 0, 0, 0);
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_POINTER_IMAGE
+ ***********************************************************************
+ * The image of the mode (create, move, resize/rotate) or of what is
+ * under point (a handle?); MRF_PROCESSED with the high byte of the
+ * situational image's flags.
+ */
+static MouseReturnFlagsAndMouseImage
+GrObjPointerImage(optr oself, const PointDWFixed *point)
+{
+    MouseReturnFlagsAndMouseImage img;
+
+    memset(&img, 0, sizeof(img));
+    @call oself::MSG_GO_GET_POINTER_IMAGE(&img, (PointDWFixed *) point);
+    return img;
+}
+
+@extern method GrObjClass, MSG_GO_GET_POINTER_IMAGE
+{
+    GrObjActionModes modes = pself->GOI_actionModes;
+    GrObjPointerImageSituation sit;
+    MouseReturnFlagsAndMouseImage img;
+
+    if (modes & GOAM_CREATE)
+	sit = GOPIS_CREATE;
+    else if (modes & GOAM_MOVE)
+	sit = GOPIS_MOVE;
+    else if (modes & (GOAM_RESIZE | GOAM_ROTATE))
+	sit = GOPIS_RESIZE_ROTATE;
+    else
+	sit = GrObjGetPointOverAHandlePointerImageSituation(oself, point);
+    memset(&img, 0, sizeof(img));
+    @call oself::MSG_GO_GET_SITUATIONAL_POINTER_IMAGE(&img, sit);
+    retVal->MRFAMI_flags = (MouseReturnFlags) ((img.MRFAMI_flags & 0xff00) |
+					       MRF_PROCESSED);
+    retVal->MRFAMI_image = img.MRFAMI_image;
+}
+
+/* GOPIS_MOVE over a move handle, GOPIS_RESIZE_ROTATE over another
+ * handle, else GOPIS_NORMAL (the object hit is the first of the
+ * priority list) */
+static GrObjPointerImageSituation
+GrObjGetPointOverAHandlePointerImageSituation(optr oself,
+					      const PointDWFixed *point)
+{
+    GrObjHandleSpecification handle;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGlobalCheckForPointOverAHandle(oself, point,
+			MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_RESIZE,
+			&handle))
+	return GOPIS_NORMAL;
+    return handle == HANDLE_MOVE ? GOPIS_MOVE : GOPIS_RESIZE_ROTATE;
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_SITUATIONAL_POINTER_IMAGE
+ ***********************************************************************
+ * The default images of the situations (GrObjPointerImageTable).  (A
+ * situation beyond the table read past it in the asm: ptrCreate.)
+ */
+@extern method GrObjClass, MSG_GO_GET_SITUATIONAL_POINTER_IMAGE
+{
+    (void) pself;
+    switch (situation) {
+    case GOPIS_MOVE:
+	retVal->MRFAMI_image = @ptrMove;
+	break;
+    case GOPIS_RESIZE_ROTATE:
+	retVal->MRFAMI_image = @ptrResize;
+	break;
+    default:	/* GOPIS_NORMAL, GOPIS_CREATE, GOPIS_EDIT */
+	retVal->MRFAMI_image = @ptrCreate;
+	break;
+    }
+    retVal->MRFAMI_flags = MRF_SET_POINTER_IMAGE;
+}
+
+/***********************************************************************
+ *		GrObjGetLocksOfFirstPriorityListChild
+ ***********************************************************************
+ * The GrObjLocks of the first object of the priority list (0 if none).
+ */
+GrObjLocks
+GrObjGetLocksOfFirstPriorityListChild(optr oself)
+{
+    optr body;
+    PriorityElement pe;
+
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) == NullHandle)
+	return 0;
+    memset(&pe, 0, sizeof(pe));
+    (void) @call body::MSG_GB_PRIORITY_LIST_GET_ELEMENT(&pe, 0);
+    if (OptrToHandle(pe.PE_optr) == NullHandle)
+	return 0;
+    return @call pe.PE_optr::MSG_GO_GET_LOCKS();
+}
+
+/***********************************************************************
+ *		MSG_META_PTR, MSG_META_LARGE_PTR
+ ***********************************************************************
+ * Only the floater gets them, over a body that is not the target: the
+ * pointer image.  (The asm passed ss:bp on as the point; for
+ * MSG_META_PTR bp was the input state, not a frame: here the point is
+ * made from the position.)
+ */
+@extern method GrObjClass, MSG_META_PTR
+{
+    PointDWFixed p;
+    MouseReturnFlagsAndMouseImage img;
+
+    (void) pself;
+    (void) inputState;
+    p.PDF_x.DWF_int = xPosition;
+    p.PDF_x.DWF_frac = 0;
+    p.PDF_y.DWF_int = yPosition;
+    p.PDF_y.DWF_frac = 0;
+    img = GrObjPointerImage(oself, &p);
+    retVal->flags = img.MRFAMI_flags | MRF_PROCESSED;
+    retVal->ptrImage = img.MRFAMI_image;
+}
+
+@extern method GrObjClass, MSG_META_LARGE_PTR
+{
+    MouseReturnFlagsAndMouseImage img;
+
+    (void) pself;
+    img = GrObjPointerImage(oself, &largeMouseDataStruct->LMD_location);
+    retVal->flags = img.MRFAMI_flags | MRF_PROCESSED;
+    retVal->ptrImage = img.MRFAMI_image;
+}
+
+/***********************************************************************
+ *		MSG_GO_ACTIVATE_CREATE
+ ***********************************************************************
+ * Selected as a tool: the floater, no action; with ACF_NOTIFY the
+ * selected and edited objects are told another tool was activated.
+ */
+@extern method GrObjClass, MSG_GO_ACTIVATE_CREATE
+{
+    EC_ERROR_IF(flags & ~ACF_NOTIFY, BAD_ACTIVATE_CREATE_FLAGS);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    pself->GOI_optFlags |= GOOF_FLOATER;
+    pself->GOI_actionModes = 0;
+    if (flags & ACF_NOTIFY)
+	@call oself::MSG_GO_SEND_ANOTHER_TOOL_ACTIVATED();
+}
+
+/***********************************************************************
+ *		MSG_GO_SEND_ANOTHER_TOOL_ACTIVATED
+ ***********************************************************************
+ * MSG_GO_ANOTHER_TOOL_ACTIVATED (caller oself, ATAF_SHAPE) to the
+ * selected, edited and mouse grabbing objects, the body suspended.
+ */
+@extern method GrObjClass, MSG_GO_SEND_ANOTHER_TOOL_ACTIVATED
+{
+    struct {
+	optr				_p0;
+	AnotherToolActivatedFlags	_p1;
+    } p;
+
+    (void) pself;
+    p._p0 = oself;
+    p._p1 = ATAF_SHAPE;
+    GrObjSendToSelectedGrObjsAndEditAndMouseGrabSuspended(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_ANOTHER_TOOL_ACTIVATED, &p));
+}
+
+/***********************************************************************
+ *		MSG_GO_COMPLETE_TRANSFORM
+ ***********************************************************************
+ * After a resize, rotate, skew ...: the PARENT dimensions, invalidate,
+ * handles, the action notification.  (No stack borrowing: ABI section
+ * 5.)
+ */
+@extern method GrObjClass, MSG_GO_COMPLETE_TRANSFORM
+{
+    (void) pself;
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjEndGeometryCommon(oself);
+    GrObjOptNotifyAction(oself, type);
+}

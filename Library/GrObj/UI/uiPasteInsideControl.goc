@@ -1,0 +1,208 @@
+/*
+ * uiPasteInsideControl.goc -- after uiPasteInsideControl.asm:
+ * GrObjPasteInsideControlClass, the triggers and tools that paste the
+ * clipboard inside the selected grobjects and break such paste inside
+ * groups up again.  Paste inside needs a selection and something on
+ * the clipboard the body can paste; the number selected is kept for
+ * the clipboard's (select state) notifications.
+ */
+@include "grobjInt.goh"
+@include "grobjObjs.goh"
+
+static const GCNListType GOPIC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_GROBJ_BODY_SELECTION_STATE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE }
+};
+
+static const NotificationType GOPIC_notifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_GROBJ_BODY_SELECTION_STATE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SELECT_STATE_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo GOPIC_childList[2];
+static GenControlFeaturesInfo GOPIC_featuresList[2];	/* bit 0 first */
+static GenControlChildInfo GOPIC_toolList[2];
+static GenControlFeaturesInfo GOPIC_toolFeaturesList[2];
+static GenControlBuildInfo GOPIC_dupInfo;
+
+static void
+SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+	 GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &GOPIC_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&GOPIC_childList[0], @GrObjPasteInsideTrigger,
+	     GOPICF_PASTE_INSIDE, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&GOPIC_childList[1], @GrObjBreakoutPasteInsideTrigger,
+	     GOPICF_BREAKOUT_PASTE_INSIDE, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetFeature(&GOPIC_featuresList[0], @GrObjBreakoutPasteInsideTrigger,
+	       @BreakoutPasteInsideName);
+    SetFeature(&GOPIC_featuresList[1], @GrObjPasteInsideTrigger,
+	       @PasteInsideName);
+    SetChild(&GOPIC_toolList[0], @GrObjPasteInsideTool,
+	     GOPICTF_PASTE_INSIDE, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&GOPIC_toolList[1], @GrObjBreakoutPasteInsideTool,
+	     GOPICTF_BREAKOUT_PASTE_INSIDE, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetFeature(&GOPIC_toolFeaturesList[0], @GrObjBreakoutPasteInsideTool,
+	       @BreakoutPasteInsideName);
+    SetFeature(&GOPIC_toolFeaturesList[1], @GrObjPasteInsideTool,
+	       @PasteInsideName);
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    d->GCBI_initFileKey = "GrObjPasteInside";
+    d->GCBI_gcnList = GOPIC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(GOPIC_gcnList, GCNListType);
+    d->GCBI_notificationList = GOPIC_notifyList;
+    d->GCBI_notificationCount = ARRAY_LEN(GOPIC_notifyList,
+					  NotificationType);
+    d->GCBI_controllerName = @GOPICName;
+    d->GCBI_dupBlock = OptrToHandle(@GrObjPasteInsideTrigger);
+    d->GCBI_childList = GOPIC_childList;
+    d->GCBI_childCount = ARRAY_LEN(GOPIC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = GOPIC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(GOPIC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = GOPIC_DEFAULT_FEATURES;
+    d->GCBI_toolBlock = OptrToHandle(@GrObjPasteInsideTool);
+    d->GCBI_toolList = GOPIC_toolList;
+    d->GCBI_toolCount = ARRAY_LEN(GOPIC_toolList, GenControlChildInfo);
+    d->GCBI_toolFeaturesList = GOPIC_toolFeaturesList;
+    d->GCBI_toolFeaturesCount = ARRAY_LEN(GOPIC_toolFeaturesList,
+					  GenControlFeaturesInfo);
+    d->GCBI_toolFeatures = GOPIC_DEFAULT_TOOLBOX_FEATURES;
+    d->GCBI_helpContext = "dbGrObjEdSpc";
+}
+
+/***********************************************************************
+ *		GrObjPasteInsideControlGetInfo	MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method GrObjPasteInsideControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    CopyDupInfoCommon(&GOPIC_dupInfo, info);
+}
+
+/***********************************************************************
+ *		SetEnabled
+ ***********************************************************************
+ * MSG_GEN_SET_ENABLED / _NOT_ENABLED (VUM_NOW) to the child of the
+ * block (the asm's ObjMessage).
+ */
+static void
+SetEnabled(MemHandle block, optr child, Boolean enable)
+{
+    optr o = ConstructOptr(block, OptrToChunk(child));
+
+    if (enable)
+	@call o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		GrObjPasteInsideControlUpdateUI	MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * A clipboard (select state) change: paste inside enabled if grobjects
+ * were selected at the last selection change and the clipboard has a
+ * pasteable format.  A selection change: the number selected kept;
+ * paste inside enabled with a selection and a pasteable clipboard,
+ * break out with a paste inside group selected.
+ */
+@extern method GrObjPasteInsideControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    GrObjControlUpdateUIParams p = { toolBlock, childBlock,
+				     toolboxFeatures, features, data,
+				     changeID, manufID };
+    GrObjNotifySelectionStateChange *n;
+    Boolean enable;
+    word numSelected, need;
+
+    if (changeID == GWNT_SELECT_STATE_CHANGE) {
+	enable = FALSE;
+	if (pself->GPICI_lastNumSelected != 0 &&
+	    GrObjTestSupportedTransferFormats(0) != NullOptr)
+	    enable = TRUE;
+	if (features & GOPICF_PASTE_INSIDE)
+	    SetEnabled(childBlock, @GrObjPasteInsideTrigger, enable);
+	/* (the asm tested the normal features for the tool as well) */
+	if (features & GOPICTF_PASTE_INSIDE)
+	    SetEnabled(toolBlock, @GrObjPasteInsideTool, enable);
+	return;
+    }
+
+    n = MemLock(data);
+    if (n == NULL)
+	return;
+    numSelected = n->GONSSC_selectionState.GSS_numSelected;
+    MemUnlock(data);
+
+    /* the number for next time */
+    pself = ObjDerefGen(oself);
+    pself->GPICI_lastNumSelected = numSelected;
+
+    /* no pasteable clipboard item: an impossible number of grobjects
+     * needed, so that the helpers disable paste inside */
+    need = 1;
+    if (numSelected != 0 && GrObjTestSupportedTransferFormats(0) == NullOptr)
+	need = 0x7fff;
+
+    GrObjControlUpdateUIBasedOnNumSelectedAndFeatureSet(&p,
+		OptrToChunk(@GrObjPasteInsideTrigger), need,
+		GOPICF_PASTE_INSIDE);
+    GrObjControlUpdateToolBasedOnNumSelectedAndToolboxFeatureSet(&p,
+		OptrToChunk(@GrObjPasteInsideTool), need,
+		GOPICTF_PASTE_INSIDE);
+    GrObjControlUpdateUIBasedOnPasteInsideSelectedAndFeatureSet(&p,
+		OptrToChunk(@GrObjBreakoutPasteInsideTrigger),
+		GOPICF_BREAKOUT_PASTE_INSIDE);
+    GrObjControlUpdateToolBasedOnPasteInsideSelectedAndFeatureSet(&p,
+		OptrToChunk(@GrObjBreakoutPasteInsideTool),
+		GOPICTF_BREAKOUT_PASTE_INSIDE);
+}
+
+/***********************************************************************
+ *	GrObjPasteInsideControlPasteInside	MSG_GOPIC_PASTE_INSIDE
+ ***********************************************************************/
+@extern method GrObjPasteInsideControlClass, MSG_GOPIC_PASTE_INSIDE
+{
+    (void) pself;
+    GrObjControlOutputActionRegsToBody(oself, MSG_GB_PASTE_INSIDE, NULL, 0);
+}
+
+/***********************************************************************
+ *	GrObjPasteInsideControlBreakoutPasteInside
+ *				MSG_GOPIC_BREAKOUT_PASTE_INSIDE
+ ***********************************************************************
+ * A paste inside group is broken out by ungrouping it.
+ */
+@extern method GrObjPasteInsideControlClass, MSG_GOPIC_BREAKOUT_PASTE_INSIDE
+{
+    (void) pself;
+    GrObjControlOutputActionRegsToBody(oself, MSG_GB_UNGROUP_SELECTED_GROUPS,
+				       NULL, 0);
+}

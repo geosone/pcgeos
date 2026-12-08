@@ -3,7 +3,7 @@
  * (Library/Kernel/LMem/lmemChunkArray.c, lmemElementArray.c,
  * lmemNameArray.c; CInclude/chunkarr.h), and the EC checks of heaps
  * and chunk arrays (ECLMemValidateHeap, lmemErrorCheck.c;
- * ECCheckChunkArray).
+ * ECCheckChunkArray) and of objects (ECCheckLMemObject).
  */
 #include "kernelC.h"
 
@@ -136,7 +136,8 @@ static ClassStruct FakeClass = {
 #define LMEM_WORD(b, off)	(*(word *) ((byte *) (b) + (off)))
 
 #if ERROR_CHECK
-static void TestObjBlock(void);
+static void TestObjBlock(MemHandle mh);
+static void TestLMemObject(MemHandle ob, optr o, MemHandle general);
 static void TestCorrupt(MemHandle mh, optr arr, optr va);
 #endif
 
@@ -347,7 +348,7 @@ int main(void)
 
     /* --- EC checks: an object block, then broken heaps and arrays ----- */
 #if ERROR_CHECK				/* without it they check nothing */
-    TestObjBlock();
+    TestObjBlock(mh);
     TestCorrupt(mh, arr, va);
 #endif
 
@@ -377,7 +378,7 @@ int main(void)
 /* An object block (flags chunk, LMF_RELOCATED): objects with a class,
  * plain chunks and a chunk array, allocated, resized and freed with the
  * heap checked after each step. */
-static void TestObjBlock(void)
+static void TestObjBlock(MemHandle mh)
 {
     MemHandle ob = MemAllocLMem(LMEM_TYPE_OBJ_BLOCK, 0);
     ChunkHandle ch[60];
@@ -443,10 +444,61 @@ static void TestObjBlock(void)
 	SysSetECLevel(EC_ALL, 0);
 	*(ClassStruct **) LMemDeref(o) = &FakeClass;
 	Valid(ob);
+	TestLMemObject(ob, o, mh);
     } else {
 	CHECK(!"no object left");
     }
     MemFree(ob);
+}
+
+/* ECCheckLMemObject: an object of the block, then what is none */
+static void TestLMemObject(MemHandle ob, optr o, MemHandle general)
+{
+    ClassStruct bad = FakeClass;
+    MemHandle plainBlock = MemAlloc(64, HF_SWAPABLE, HAF_ZERO_INIT);
+    HandleEntry *he = HandleEntryOf(ob);
+    GeodeHandle owner = he->HE_owner;
+    ChunkHandle ch = OptrToChunk(o), freed, empty, gc;
+
+    EXPECT_FATAL(KFE_NONE, ECCheckLMemObject(o));
+    EXPECT_FATAL(KFE_NONE, ECLMemValidateHandle(o));
+    EXPECT_FATAL(LMEM_CHUNK_HANDLE_AT_ODD_ADDRESS,
+		 ECCheckLMemObject(ConstructOptr(ob, ch + 1)));
+    EXPECT_FATAL(LMEM_HANDLE_BEYOND_HANDLE_TABLE,
+		 ECCheckLMemObject(ConstructOptr(ob, 0xfff0)));
+    gc = LMemAlloc(general, 16);
+    EXPECT_FATAL(OBJECT_NOT_IN_OBJECT_BLOCK,
+		 ECCheckLMemObject(ConstructOptr(general, gc)));
+    LMemFree(ConstructOptr(general, gc));
+    EXPECT_FATAL(OBJECT_NOT_IN_LMEM_BLOCK,
+		 ECCheckLMemObject(ConstructOptr(plainBlock, 0x10)));
+    EXPECT_FATAL(EC_BAD_HANDLE, ECCheckLMemObject(ConstructOptr(0, ch)));
+    he->HE_owner = ob;				/* a core block owns itself */
+    EXPECT_FATAL(PROCESS_HANDLE_NOT_ALLOWED, ECCheckLMemObject(o));
+    he->HE_owner = owner;
+    freed = LMemAlloc(ob, 16);
+    LMemFree(ConstructOptr(ob, freed));
+    EXPECT_FATAL(OBJECT_CHUNK_HANDLE_FREE,
+		 ECCheckLMemObject(ConstructOptr(ob, freed)));
+    empty = LMemAlloc(ob, 0);
+    EXPECT_FATAL(OBJECT_CHUNK_EMPTY,
+		 ECCheckLMemObject(ConstructOptr(ob, empty)));
+    LMemFree(ConstructOptr(ob, empty));
+    bad.Class_methodCount = 5000;
+    *(ClassStruct **) LMemDeref(o) = &bad;
+    EXPECT_FATAL(BAD_CLASS, ECCheckLMemObject(o));
+    *(ClassStruct **) LMemDeref(o) = &FakeClass;
+    /* the levels: without ECF_HIGH only the chunk handle, without
+     * ECF_NORMAL nothing */
+    SysSetECLevel(ECF_NORMAL, 0);
+    EXPECT_FATAL(KFE_NONE, ECCheckLMemObject(ConstructOptr(plainBlock, 0x10)));
+    EXPECT_FATAL(LMEM_CHUNK_HANDLE_AT_ODD_ADDRESS,
+		 ECCheckLMemObject(ConstructOptr(plainBlock, 0x11)));
+    SysSetECLevel(0, 0);
+    EXPECT_FATAL(KFE_NONE, ECCheckLMemObject(ConstructOptr(plainBlock, 0x11)));
+    SysSetECLevel(EC_ALL, 0);
+    MemFree(plainBlock);
+    Valid(ob);
 }
 
 /* broken heaps and arrays: each check fires, and is quiet again once

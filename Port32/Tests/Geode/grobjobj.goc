@@ -1,0 +1,1890 @@
+/*
+ * grobjobj.goc -- a process geode for the library.grobj test
+ * (Port32/Tests/Library/test_grobj.c): the graphic object library
+ * (Library/GrObj) as a drawing document uses it.  A GrObjBody and its
+ * GrObjAttributeManager are duplicated from a template resource into a
+ * VM file (as Appl/SDK_C/GrObj/DupGrObj does), the attribute arrays
+ * created, the body added below a visual parent (TParentClass, which
+ * stands in for the document: its gstates draw into a "screen" bitmap
+ * and it hands the target and focus on) and attached to a GrObjHead.
+ * A notes object (TNoteClass) on the application's GCN lists keeps the
+ * controller notifications.  The expected values come from the asm
+ * (Library/GrObj/ *.asm).
+ *
+ * The steps:
+ *   1. setup: the VM file, the attribute manager's arrays and their
+ *      default elements, the body attached, the head;
+ *   2. shapes: rect, ellipse, rounded rect, line, arc, polygon and star
+ *      created; their geometry; drawn into bitmaps;
+ *   3. attributes: area and line color, mask, pattern, gradient; the
+ *      elements shared and counted in the arrays;
+ *   4. geometry: move, resize, rotate, skew, flip, scale, nudge, align;
+ *   5. selection: select, deselect, select all, the priority list,
+ *      objects in a rectangle, hit detection;
+ *   6. the mouse: a rect created by a drag through the body, an object
+ *      moved by a drag;
+ *   7. groups: group, ungroup, bounds, drawn;
+ *   8. undo and redo: move, color, delete, group; ignoring actions;
+ *   9. transfer: copy (the grobj and gstring formats), paste, cut,
+ *      duplicate;
+ *  10. guardians: bitmap (painted, drawn) and text (its text, drawn,
+ *      point evaluation), both copied and pasted (spline: step 2);
+ *  11. the VM file closed and opened again: the objects, their bounds
+ *      and the drawing the same;
+ *  12. styles: the default style, return to base style, apply style;
+ *  13. the controller notifications; the document closed.
+ * The test runs the steps through GOTStep on the process thread (which
+ * runs the objects); the checks made here count in gotState.
+ */
+@include <stdapp.goh>
+@include <grobj.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/bitmapC.goh>
+#include <hugearr.h>
+#include <gstring.h>
+#include <lmem.h>
+#include <vm.h>
+#include <chunkarr.h>
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	GOTS_process;
+    word	GOTS_attached;
+    word	GOTS_checks, GOTS_fails, GOTS_failLine;
+    word	GOTS_failLines[32];
+    word	GOTS_vals[8];		/* of the last step, to print */
+} GOTState;
+
+GOTState gotState;
+
+#define CHECK(c) \
+    do { gotState.GOTS_checks++; if (!(c)) { \
+	if (gotState.GOTS_fails < 32) \
+	    gotState.GOTS_failLines[gotState.GOTS_fails] = __LINE__; \
+	gotState.GOTS_fails++; \
+	if (!gotState.GOTS_failLine) gotState.GOTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(gotState.GOTS_vals[i] = (word) (v))
+
+@class GOTProcessClass, GenProcessClass;
+    @message void MSG_GOT_STEP(word step);
+@endc
+@classdecl GOTProcessClass, neverSaved;
+
+/* the body's visual parent: the "document" */
+@class TParentClass, VisCompClass;
+@endc
+@classdecl TParentClass;
+
+/* the application object (GeodeGetAppObject, where the library sends
+ * its notifications): only its GCN lists (MetaClass), no specific UI */
+@class TAppClass, MetaClass;
+@endc
+@classdecl TAppClass;
+
+/* the notes of the GCN lists */
+@class TNoteClass, MetaClass;
+@endc
+@classdecl TNoteClass;
+
+/* ---------------------------------------------------------------------
+ * The objects
+ * ------------------------------------------------------------------- */
+
+@start GOTObjects;
+
+@object TAppClass GOTApp = {
+}
+
+@object TParentClass GOTParent = {
+    VI_bounds = { 0, 0, 300, 200 };
+    /* the node the body asks for the target and focus */
+    VI_typeFlags = VTF_IS_COMPOSITE | VTF_IS_INPUT_NODE;
+}
+
+@object GrObjHeadClass GOTHead = {
+}
+
+@object TNoteClass GOTNote = {
+}
+
+@end GOTObjects;
+
+/* the template of the document's body and attribute manager */
+@start GOTBodyGOAM, notDetachable;	/* as DupGrObj: not saved to state */
+
+@object GrObjBodyClass GOTBody = {
+    GBI_bounds = { 0, 0, 300, 200 };
+    GBI_flags = 0;
+    GBI_goam = @GOTGOAM;
+}
+
+@object GrObjAttributeManagerClass GOTGOAM = {
+    GOAMI_bodyList = GOTBodyList;
+}
+
+@chunkArray optr GOTBodyList = { @GOTBody };
+
+@end GOTBodyGOAM;
+
+/* ---------------------------------------------------------------------
+ * The surroundings
+ * ------------------------------------------------------------------- */
+
+static GStateHandle screen;		/* the "screen" bitmap's gstate */
+static VMFileHandle vm, bmvm;
+static VMBlockHandle bodyVM;
+static optr body, goam;
+
+/* what the parent was asked for */
+static struct {
+    word	TP_gstates;
+    word	TP_targetGrabs, TP_focusGrabs, TP_releases;
+    word	TP_mouseGrabs, TP_mouseReleases;
+} tpNotes;
+
+@method TParentClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    (void) pself;
+    (void) oself;
+    tpNotes.TP_gstates++;
+    return GrCreateState(screen ? GrGetWinHandle(screen) : 0);
+}
+
+/* the exclusives granted at once, as the document's content would in
+ * the application that has the system target and focus */
+@method TParentClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    (void) pself;
+    (void) oself;
+    if (flags & MAEF_GRAB) {
+	if (flags & MAEF_TARGET) {
+	    tpNotes.TP_targetGrabs++;
+	    @call objectWantingControl::MSG_META_GAINED_TARGET_EXCL();
+	    @call objectWantingControl::MSG_META_GAINED_SYS_TARGET_EXCL();
+	}
+	if (flags & MAEF_FOCUS) {
+	    tpNotes.TP_focusGrabs++;
+	    @call objectWantingControl::MSG_META_GAINED_FOCUS_EXCL();
+	    @call objectWantingControl::MSG_META_GAINED_SYS_FOCUS_EXCL();
+	}
+    } else
+	tpNotes.TP_releases++;
+}
+
+@method TParentClass, MSG_VIS_VUP_ALTER_INPUT_FLOW
+{
+    (void) pself;
+    (void) oself;
+    (void) translation;
+    (void) window;
+    (void) object;
+    (void) grabType;
+    if (grabFlags & VIFGF_GRAB)
+	tpNotes.TP_mouseGrabs++;
+    else
+	tpNotes.TP_mouseReleases++;
+}
+
+/* the notifications (the last block of each list type, copied) */
+#define NOTE_SIZE	96
+typedef struct {
+    word	N_type;			/* GeoWorksNotificationType */
+    word	N_count;
+    word	N_null;			/* without a block */
+    word	N_size;
+    byte	N_data[NOTE_SIZE];
+} GOTNotif;
+
+#define MAX_NOTES	16
+static GOTNotif notes[MAX_NOTES];
+
+static GOTNotif *Note(word type)
+{
+    word i;
+
+    for (i = 0; i < MAX_NOTES; i++)
+	if (notes[i].N_type == type || !notes[i].N_type) {
+	    notes[i].N_type = type;
+	    return &notes[i];
+	}
+    return &notes[MAX_NOTES - 1];
+}
+
+@method TNoteClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    GOTNotif *n;
+
+    (void) pself;
+    (void) oself;
+    if (manufID != MANUFACTURER_ID_GEOWORKS)
+	return;
+    n = Note(notificationType);
+    n->N_count++;
+    n->N_null = !data;
+    memset(n->N_data, 0, sizeof(n->N_data));
+    n->N_size = 0;
+    if (data) {
+	word size = (word) MemGetInfo(data, MGIT_SIZE);
+
+	n->N_size = size;
+	memcpy(n->N_data, MemLock(data),
+	       size < sizeof(n->N_data) ? size : sizeof(n->N_data));
+	MemUnlock(data);
+    }
+}
+
+@method GOTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    gotState.GOTS_process = GeodeGetProcessHandle();
+    gotState.GOTS_attached++;
+}
+
+@method GOTProcessClass, MSG_META_DETACH
+{
+    struct { word id; optr caller; } p;
+
+    p.id = callerID;
+    p.caller = caller;
+    CObjCallSuperP((ClassStruct *) &GenProcessClass, oself, MSG_META_DETACH,
+		   &p, sizeof(p), NULL, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+#define BLACK	0x000000UL
+#define WHITE	0xffffffUL
+#define BG	0x00ff00UL		/* the canvas: RGB green */
+#define RED	0x0000ffUL		/* RGB (255, 0, 0): red in the low
+					 * byte */
+#define BLUE	0xff0000UL		/* RGB (0, 0, 255) */
+
+static optr Process(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+static GrObjInstance *GInst(optr o)
+{
+    (void) ObjLockObjBlock(OptrToHandle(o));
+    return (GrObjInstance *) ObjDerefGrObj(o);
+}
+
+static void Unlock(optr o)
+{
+    MemUnlock(OptrToHandle(o));
+}
+
+static GrObjBodyInstance *BInst(void)
+{
+    (void) ObjLockObjBlock(OptrToHandle(body));
+    return (GrObjBodyInstance *) ObjDerefVis(body);
+}
+
+/* the normal transform of a grobject, copied */
+static void Transform(optr o, ObjectTransform *ot)
+{
+    GrObjInstance *g = GInst(o);
+
+    memset(ot, 0, sizeof(*ot));
+    if (g->GOI_normalTransform)
+	memcpy(ot, LMemDerefHandles(OptrToHandle(o), g->GOI_normalTransform),
+	       sizeof(*ot));
+    Unlock(o);
+}
+
+static sdword DWFInt(const DWFixed *d)
+{
+    return d->DWF_int;
+}
+
+static void SetDWF(DWFixed *d, sdword v)
+{
+    d->DWF_frac = 0;
+    d->DWF_int = v;
+}
+
+static sdword WWFInt(WWFixed w)
+{
+    return (sword) w.WWF_int;
+}
+
+static WWFixed WWF(sword i)
+{
+    WWFixed w;
+
+    w.WWF_int = i;
+    w.WWF_frac = 0;
+    return w;
+}
+
+/* a new grobject of the class: upper left (x, y), w x h, initialized,
+ * valid and added (MSG_GB_ADD_GROBJ, last in the draw order) */
+static optr NewGrObj(ClassStruct *cls, sword x, sword y, sword w, sword h)
+{
+    GrObjInitializeData init;
+    optr o;
+
+    o = @call body::MSG_GB_INSTANTIATE_GROBJ(cls);
+    memset(&init, 0, sizeof(init));
+    SetDWF(&init.GOID_position.PDF_x, x);
+    SetDWF(&init.GOID_position.PDF_y, y);
+    init.GOID_width = WWF(w);
+    init.GOID_height = WWF(h);
+    @call o::MSG_GO_INITIALIZE(&init);
+    @call o::MSG_GO_NOTIFY_GROBJ_VALID();
+    @call body::MSG_GB_ADD_GROBJ(o, GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    return o;
+}
+
+/* the object's parent bounds, rounded to integers */
+static void Bounds(optr o, sdword *l, sdword *t, sdword *r, sdword *b)
+{
+    RectDWord rd;
+
+    @call o::MSG_GO_GET_DW_PARENT_BOUNDS(&rd);
+    *l = rd.RD_left;
+    *t = rd.RD_top;
+    *r = rd.RD_right;
+    *b = rd.RD_bottom;
+}
+
+static Boolean BoundsAre(optr o, sdword l, sdword t, sdword r, sdword b)
+{
+    sdword bl, bt, br, bb;
+
+    Bounds(o, &bl, &bt, &br, &bb);
+    return bl == l && bt == t && br == r && bb == b;
+}
+
+static dword Px(GStateHandle g, sword x, sword y)
+{
+    return GrGetPoint(g, x, y) & 0xffffffUL;
+}
+
+/* the body drawn (objects only) into a new 300 x 200 bitmap of green */
+static GStateHandle Canvas(void)
+{
+    GStateHandle g;
+
+    (void) GrCreateBitmap(BMF_24BIT, 300, 200, bmvm, 0, &g);
+    GrSetAreaColor(g, CF_RGB, 0, 255, 0);
+    GrFillRect(g, 0, 0, 300, 200);
+    @call body::MSG_GB_DRAW(g, DF_PRINT, GODF_DRAW_OBJECTS_ONLY);
+    return g;
+}
+
+static void Done(GStateHandle g)
+{
+    GrDestroyBitmap(g, BMD_KILL_DATA);
+}
+
+/* pixels of the color in the rectangle (inclusive) */
+static word Count(GStateHandle g, sword l, sword t, sword r, sword b,
+		  dword color)
+{
+    sword x, y;
+    word n = 0;
+
+    for (y = t; y <= b; y++)
+	for (x = l; x <= r; x++)
+	    if (Px(g, x, y) == color)
+		n++;
+    return n;
+}
+
+static word NumChildren(void)
+{
+    word n = BInst()->GBI_childCount;
+
+    Unlock(body);
+    return n;
+}
+
+
+static void Select(optr o)
+{
+    @call o::MSG_GO_BECOME_SELECTED(HUM_NOW);
+}
+
+static void DeselectAll(void)
+{
+    @call body::MSG_GB_REMOVE_ALL_GROBJS_FROM_SELECTION_LIST();
+}
+
+static word NumSelected(void)
+{
+    return @call body::MSG_GB_GET_NUM_SELECTED_GROBJS();
+}
+
+/* the n-th selected object */
+static optr SelectedAt(word n)
+{
+    GrObjBodyInstance *b = BInst();
+    optr arr = b->GBI_selectionArray, o = NullOptr;
+
+    Unlock(body);
+    (void) MemLock(OptrToHandle(arr));
+    if (n < ChunkArrayGetCount(arr))
+	memcpy(&o, ChunkArrayElementToPtr(arr, n, NULL), sizeof(o));
+    MemUnlock(OptrToHandle(arr));
+    return o;
+}
+
+/* the n-th child in draw order (the draw links of the master parts) */
+static optr ChildAt(word n)
+{
+    optr o;
+    GrObjBodyInstance *b = BInst();
+
+    o = b->GBI_drawComp.CP_firstChild;
+    Unlock(body);
+    while (n-- && OptrToHandle(o)) {
+	GrObjInstance *g = GInst(o);
+	optr next = g->GOI_drawLink.LP_next;
+
+	Unlock(o);
+	if (OptrToChunk(next) & LP_IS_PARENT)
+	    return NullOptr;
+	o = next;
+    }
+    return o;
+}
+
+/* the area (line) attribute array of the attribute manager */
+static VMBlockHandle AttrArray(Boolean line)
+{
+    GrObjAttributeManagerInstance *am;
+    VMBlockHandle a;
+
+    (void) ObjLockObjBlock(OptrToHandle(goam));
+    am = (GrObjAttributeManagerInstance *) ObjDerefGrObj(goam);
+    a = line ? am->GOAMI_lineAttrArrayHandle : am->GOAMI_areaAttrArrayHandle;
+    MemUnlock(OptrToHandle(goam));
+    return a;
+}
+
+/* the reference count of an element (0 if free), the number of
+ * elements in *count */
+static word RefCount(Boolean line, word token, word *count)
+{
+    MemHandle mh;
+    optr arr;
+    RefElementHeader *h;
+    word size, n;
+
+    (void) VMLock(vm, AttrArray(line), &mh);
+    arr = ConstructOptr(mh, GROBJ_VM_ELEMENT_ARRAY_CHUNK);
+    if (count)
+	*count = (word) ChunkArrayGetCount(arr);
+    n = 0;
+    if (token < ChunkArrayGetCount(arr)) {
+	h = ChunkArrayElementToPtr(arr, token, &size);
+	if ((byte) h->REH_refCount.WAAH_high != 0xff)	/* not free */
+	    n = (word) h->REH_refCount.WAAH_low;
+    }
+    VMUnlock(mh);
+    return n;
+}
+
+static void AreaElem(word token, GrObjFullAreaAttrElement *e)
+{
+    memset(e, 0, sizeof(*e));
+    (void) @call goam::MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT(e, token);
+}
+
+static void LineElem(word token, GrObjFullLineAttrElement *e)
+{
+    memset(e, 0, sizeof(*e));
+    (void) @call goam::MSG_GOAM_GET_FULL_LINE_ATTR_ELEMENT(e, token);
+}
+
+static word AreaToken(optr o)
+{
+    return @call o::MSG_GO_GET_GROBJ_AREA_TOKEN();
+}
+
+static word LineToken(optr o)
+{
+    return @call o::MSG_GO_GET_GROBJ_LINE_TOKEN();
+}
+
+static Boolean IsWWF(WWFixed w, sword i, word f)
+{
+    return w.WWF_int == i && w.WWF_frac == f;
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+static optr rect, ellipse, rrect, line, arc, poly, star;
+static sdword bl, bt, br, bb;
+static word n4;
+
+/* 1. the VM file, the arrays, the body attached */
+static void Step1(void)
+{
+    MemHandle dup, mh;
+    VMBlockHandle map;
+    VMBlockHandle *mp;
+    GrObjAttributeManagerInstance *am;
+    GrObjBodyInstance *b;
+    GrObjFullAreaAttrElement fa;
+    GrObjFullLineAttrElement fl;
+    word i;
+
+    vm = VMOpen("GROBJ.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    CHECK(vm != 0);
+    /* as a GenDocument's file (the body checks them) */
+    VMSetAttributes(vm, VMA_OBJECT_RELOC | VMA_SYNC_UPDATE |
+		    VMA_NO_DISCARD_IF_IN_USE, 0);
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    (void) ClipboardOpenClipboardFile();
+    (void) @call Process()::MSG_GEN_PROCESS_UNDO_SET_CONTEXT(1);
+
+    /* the body and the attribute manager into the file */
+    dup = ObjDuplicateResource(OptrToHandle(@GOTBody), 0, 0);
+    CHECK(dup != 0);
+    bodyVM = VMAttach(vm, 0, dup);
+    CHECK(bodyVM != 0);
+    VMPreserveBlocksHandle(vm, bodyVM);
+    body = ConstructOptr(dup, OptrToChunk(@GOTBody));
+    goam = ConstructOptr(dup, OptrToChunk(@GOTGOAM));
+    map = VMAlloc(vm, sizeof(VMBlockHandle), 0);
+    mp = VMLock(vm, map, &mh);
+    *mp = bodyVM;
+    VMDirty(mh);
+    VMUnlock(mh);
+    VMSetMapBlock(vm, map);
+
+    /* the arrays: area, line, style and the text's */
+    @call goam::MSG_GOAM_CREATE_ALL_ARRAYS();
+    (void) ObjLockObjBlock(dup);
+    am = (GrObjAttributeManagerInstance *) ObjDerefGrObj(goam);
+    CHECK(am->GOAMI_areaAttrArrayHandle && am->GOAMI_lineAttrArrayHandle &&
+	  am->GOAMI_grObjStyleArrayHandle && am->GOAMI_charAttrArrayHandle &&
+	  am->GOAMI_paraAttrArrayHandle && am->GOAMI_typeArrayHandle &&
+	  am->GOAMI_graphicArrayHandle && am->GOAMI_textStyleArrayHandle);
+    CHECK(am->GOAMI_bodyList != 0);
+    CHECK(am->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER);
+    VAL(0, am->GOAMI_areaAttrArrayHandle);
+    VAL(1, am->GOAMI_lineAttrArrayHandle);
+    MemUnlock(dup);
+    CHECK(@call goam::MSG_GOAM_GET_AREA_ATTR_ARRAY() != 0);
+    CHECK(@call goam::MSG_GOAM_GET_LINE_ATTR_ARRAY() != 0);
+    CHECK(@call goam::MSG_GOAM_GET_STYLE_ARRAY() != 0);
+
+    /* the default elements (attrArrays.asm) */
+    memset(&fa, 0xcc, sizeof(fa));
+    i = @call goam::MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT(&fa, 0);
+    CHECK(i == sizeof(GrObjBaseAreaAttrElement));
+    CHECK(fa.GOFAAE_base.GOBAAE_r == 0 && fa.GOFAAE_base.GOBAAE_g == 0 &&
+	  fa.GOFAAE_base.GOBAAE_b == 0 &&
+	  fa.GOFAAE_base.GOBAAE_mask == SDM_100 &&
+	  fa.GOFAAE_base.GOBAAE_drawMode == MM_COPY);
+    CHECK(fa.GOFAAE_base.GOBAEE_pattern.HP_type == PT_SOLID &&
+	  fa.GOFAAE_base.GOBAEE_backR == 255 &&
+	  fa.GOFAAE_base.GOBAEE_backB == 255 &&
+	  fa.GOFAAE_base.GOBAEE_aaeType == GOAAET_BASE &&
+	  fa.GOFAAE_base.GOBAAE_areaInfo == GOAAIR_TRANSPARENT);
+    memset(&fl, 0xcc, sizeof(fl));
+    i = @call goam::MSG_GOAM_GET_FULL_LINE_ATTR_ELEMENT(&fl, 0);
+    CHECK(i == sizeof(GrObjBaseLineAttrElement));
+    CHECK(fl.GOFLAE_base.GOBLAE_width.WWF_int == 1 &&
+	  fl.GOFLAE_base.GOBLAE_width.WWF_frac == 0 &&
+	  fl.GOFLAE_base.GOBLAE_end == LE_BUTTCAP &&
+	  fl.GOFLAE_base.GOBLAE_join == LJ_MITERED &&
+	  fl.GOFLAE_base.GOBLAE_style == LS_SOLID &&
+	  fl.GOFLAE_base.GOBLAE_mask == SDM_100);
+    CHECK(fl.GOFLAE_base.GOBLAE_miterLimit.WWF_int == 1 &&
+	  fl.GOFLAE_base.GOBLAE_miterLimit.WWF_frac == 0xb000 &&
+	  fl.GOFLAE_base.GOBLAE_arrowheadAngle == 45 &&
+	  fl.GOFLAE_base.GOBLAE_arrowheadLength == 9);
+    /* the null token: nothing (the asm does not check other tokens) */
+    CHECK(@call goam::MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT(&fa,
+						CA_NULL_ELEMENT) == 0);
+
+    /* the notes of the controllers' lists */
+    for (i = 0; i < 9; i++) {
+	static const word lists[] = {
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_AREA_ATTR_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_LINE_ATTR_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_BODY_SELECTION_STATE_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_CURRENT_TOOL_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_GRADIENT_ATTR_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_BODY_INSTRUCTION_FLAGS_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_STYLE_GROBJ_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_STYLE_SHEET_GROBJ_CHANGE
+	};
+
+	(void) @call GOTApp::MSG_META_GCN_LIST_ADD(@GOTNote, lists[i],
+					     MANUFACTURER_ID_GEOWORKS);
+    }
+
+    /* the body below the "document", attached to the head */
+    @call GOTParent::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_FIRST);
+    @call body::MSG_GB_ATTACH_UI(@GOTHead);
+    b = BInst();
+    CHECK(b->GBI_head == @GOTHead && b->GBI_goam == goam);
+    CHECK(b->GBI_selectionArray != 0);
+    CHECK(b->GBI_childCount == 0);
+    CHECK(b->GBI_bounds.RD_right == 300 && b->GBI_bounds.RD_bottom == 200);
+    Unlock(body);
+    @call body::MSG_VIS_OPEN(GrGetWinHandle(screen));
+    b = BInst();
+    CHECK(b->VI_attrs & VA_REALIZED);
+    CHECK(b->GBI_graphicsState != 0);
+    Unlock(body);
+    VAL(2, tpNotes.TP_gstates);
+    /* the target and focus */
+    @call body::MSG_GB_GRAB_TARGET_FOCUS();
+    b = BInst();
+    VAL(3, b->GBI_fileStatus);
+    CHECK(b->GBI_fileStatus & GOFS_TARGETED);
+    CHECK(b->GBI_fileStatus & GOFS_SYS_TARGETED);
+    Unlock(body);
+    VAL(4, tpNotes.TP_targetGrabs);
+    /* the pointer tool: a floater for the body */
+    @call GOTHead::MSG_GH_SET_CURRENT_TOOL(&PointerClass, 0);
+    @call GOTHead::MSG_GH_SET_CURRENT_BODY(body);
+    (void) ObjLockObjBlock(OptrToHandle(@GOTHead));
+    {
+	GrObjHeadInstance *h = LMemDeref(@GOTHead);
+
+	CHECK(h->GH_currentTool == (ClassStruct *) &PointerClass);
+	CHECK(h->GH_currentBody == body);
+	CHECK(OptrToHandle(h->GH_floater) != 0);
+    }
+    MemUnlock(OptrToHandle(@GOTHead));
+    CHECK(Note(GWNT_GROBJ_CURRENT_TOOL_CHANGE)->N_count >= 1);
+}
+
+/* 2. the shapes */
+static void Step2(void)
+{
+    GStateHandle g;
+    ObjectTransform ot;
+    PointDWFixed pos;
+    GOGetSizeParams sz;
+    SplineMakeStarParams smsp;
+    optr ward;
+
+    rect = NewGrObj((ClassStruct *) &RectClass, 20, 20, 40, 30);
+    CHECK(OptrToHandle(rect) != 0);
+    CHECK(NumChildren() == 1);
+    Transform(rect, &ot);
+    CHECK(DWFInt(&ot.OT_center.PDF_x) == 40 &&
+	  DWFInt(&ot.OT_center.PDF_y) == 35);
+    CHECK(WWFInt(ot.OT_width) == 40 && WWFInt(ot.OT_height) == 30);
+    CHECK(ot.OT_transform.GTM_e11.WWF_int == 1 &&
+	  ot.OT_transform.GTM_e12.WWF_int == 0 &&
+	  ot.OT_transform.GTM_e21.WWF_int == 0 &&
+	  ot.OT_transform.GTM_e22.WWF_int == 1);
+    /* the PARENT dimensions with the line width (1) */
+    CHECK(WWFInt(ot.OT_parentWidth) == 41 &&
+	  WWFInt(ot.OT_parentHeight) == 31);
+    @call rect::MSG_GO_GET_POSITION(&pos);
+    CHECK(DWFInt(&pos.PDF_x) == 20 && DWFInt(&pos.PDF_y) == 20);
+    @call rect::MSG_GO_GET_SIZE(&sz);
+    CHECK(WWFInt(sz.GOGSP_width) == 40 && WWFInt(sz.GOGSP_height) == 30);
+    /* 40 -+ 20.5, 35 -+ 15.5, rounded out */
+    CHECK(BoundsAre(rect, 19, 19, 61, 51));
+    /* the default attributes: the default elements */
+    CHECK(@call rect::MSG_GO_GET_GROBJ_AREA_TOKEN() == 0);
+    CHECK(@call rect::MSG_GO_GET_GROBJ_LINE_TOKEN() == 0);
+    CHECK(!(GInst(rect)->GOI_optFlags & GOOF_GROBJ_INVALID));
+    Unlock(rect);
+
+    ellipse = NewGrObj((ClassStruct *) &EllipseClass, 80, 20, 40, 30);
+    rrect = NewGrObj((ClassStruct *) &RoundedRectClass, 140, 20, 40, 30);
+    @call rrect::MSG_RR_SET_RADIUS(10);
+    CHECK(@call rrect::MSG_RR_GET_RADIUS() == 10);
+    line = NewGrObj((ClassStruct *) &LineClass, 200, 20, 60, 30);
+    arc = NewGrObj((ClassStruct *) &ArcClass, 20, 70, 40, 40);
+    @call arc::MSG_ARC_SET_START_ANGLE((WWFixedAsDWord) 0);
+    @call arc::MSG_ARC_SET_END_ANGLE((WWFixedAsDWord) 90 << 16);
+    @call arc::MSG_ARC_SET_ARC_CLOSE_TYPE(ACT_PIE);
+    CHECK(NumChildren() == 5);
+    CHECK(BoundsAre(ellipse, 79, 19, 121, 51));
+    CHECK(BoundsAre(line, 199, 19, 261, 51) ||
+	  BoundsAre(line, 200, 20, 260, 50));
+    {
+	sdword l, t, r, b;
+
+	Bounds(line, &l, &t, &r, &b);
+	VAL(0, l);
+	VAL(1, t);
+	VAL(2, r);
+	VAL(3, b);
+    }
+
+    /* a polygon and a star (spline guardians, at the window's center
+     * (149, 99), selected) */
+    poly = @call body::MSG_GB_CREATE_POLYGON(5, 40, 40);
+    CHECK(OptrToHandle(poly) != 0);
+    CHECK(@call poly::MSG_META_IS_OBJECT_IN_CLASS(&SplineGuardianClass));
+    ward = @call poly::MSG_GOVG_GET_VIS_WARD_OD();
+    CHECK(OptrToHandle(ward) != 0);
+    CHECK(@call ward::MSG_SPLINE_GET_NUMBER_OF_POINTS() == 5);
+    smsp.SMSP_starPoints = 5;
+    smsp.SMSP_innerRadius.P_x = 8;
+    smsp.SMSP_innerRadius.P_y = 8;
+    smsp.SMSP_outerRadius.P_x = 20;
+    smsp.SMSP_outerRadius.P_y = 20;
+    star = @call body::MSG_GB_CREATE_STAR(&smsp);
+    CHECK(OptrToHandle(star) != 0);
+    ward = @call star::MSG_GOVG_GET_VIS_WARD_OD();
+    CHECK(@call ward::MSG_SPLINE_GET_NUMBER_OF_POINTS() == 10);
+    CHECK(NumChildren() == 7);
+    /* both selected in turn: the star is */
+    CHECK(@call body::MSG_GB_GET_NUM_SELECTED_GROBJS() == 1);
+    Bounds(star, &bl, &bt, &br, &bb);
+    VAL(4, bl);
+    VAL(5, bt);
+    VAL(6, br);
+    VAL(7, bb);
+    CHECK(bl < 149 && br > 149 && bt < 99 && bb > 99);
+    {
+	Rectangle vb;
+
+	/* the guardian's bounds: the ward's (vis bounds) and the line
+	 * width, about the center */
+	@call ward::MSG_VIS_GET_BOUNDS(&vb);
+	VAL(0, vb.R_right - vb.R_left);
+	VAL(1, vb.R_bottom - vb.R_top);
+	CHECK(br - bl == vb.R_right - vb.R_left + 2 &&
+	      bb - bt == vb.R_bottom - vb.R_top + 2);
+	CHECK(vb.R_right - vb.R_left >= 40 && vb.R_right - vb.R_left <= 48);
+    }
+
+    /* drawn: the default area is solid black (attrArrays.asm: black,
+     * SDM_100, only the pattern's background transparent), the line
+     * black and 1 wide */
+    g = Canvas();
+    /* the rect: 20..60 x 20..50 */
+    CHECK(Px(g, 20, 35) == BLACK && Px(g, 60, 35) == BLACK);
+    CHECK(Px(g, 40, 20) == BLACK && Px(g, 40, 50) == BLACK);
+    CHECK(Px(g, 40, 35) == BLACK && Px(g, 19, 35) == BG &&
+	  Px(g, 61, 35) == BG && Px(g, 40, 19) == BG && Px(g, 40, 51) == BG);
+    CHECK(Count(g, 15, 15, 65, 55, BLACK) == 41 * 31);
+    /* the ellipse: its sides, not its bounding corners */
+    CHECK(Px(g, 80, 35) == BLACK && Px(g, 120, 35) == BLACK &&
+	  Px(g, 100, 20) == BLACK && Px(g, 100, 35) == BLACK);
+    CHECK(Px(g, 81, 21) == BG && Px(g, 119, 49) == BG);
+    /* the rounded rect: sides, rounded corners (radius 10) */
+    CHECK(Px(g, 140, 35) == BLACK && Px(g, 160, 20) == BLACK &&
+	  Px(g, 142, 22) == BG && Px(g, 150, 30) == BLACK);
+    /* the line from (200, 20) to (260, 50) */
+    CHECK(Px(g, 230, 35) == BLACK && Px(g, 200, 20) == BLACK &&
+	  Px(g, 259, 50) == BLACK);
+    CHECK(Px(g, 230, 25) == BG && Px(g, 230, 45) == BG);
+    /* the arc: a pie of 0..90 degrees about (40, 90) */
+    CHECK(Px(g, 50, 85) == BLACK && Px(g, 41, 72) == BLACK);
+    CHECK(Px(g, 30, 100) == BG && Px(g, 30, 80) == BG &&
+	  Px(g, 50, 100) == BG);
+    /* the polygon and the star at (149, 99) */
+    CHECK(Px(g, 149, 99) == BLACK && Count(g, 125, 75, 175, 125, BLACK) >
+	  900);
+    Done(g);
+}
+
+/* 3. attributes */
+static void Step3(void)
+{
+    GStateHandle g;
+    GrObjFullAreaAttrElement ae;
+    GrObjFullLineAttrElement le;
+    GrObjGradientAreaAttrElement *ge;
+    GraphicPattern pat;
+    word red, n, n0, blueLine, wide;
+
+    /* no undo here: an undo action keeps a reference to the element it
+     * would restore (step 8) */
+    @call Process()::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(TRUE);
+    (void) RefCount(FALSE, 0, &n0);
+    VAL(0, n0);
+    /* red inside the rect: a new element, the default's count down */
+    n = RefCount(FALSE, 0, NULL);
+    @call rect::MSG_GO_SET_AREA_COLOR(255, 0, 0);
+    red = AreaToken(rect);
+    VAL(1, red);
+    CHECK(red != 0 && red != CA_NULL_ELEMENT);
+    CHECK(RefCount(FALSE, red, NULL) == 1);
+    CHECK(RefCount(FALSE, 0, NULL) == n - 1);
+    AreaElem(red, &ae);
+    CHECK(ae.GOFAAE_base.GOBAAE_r == 255 && ae.GOFAAE_base.GOBAAE_g == 0 &&
+	  ae.GOFAAE_base.GOBAAE_b == 0 &&
+	  ae.GOFAAE_base.GOBAAE_mask == SDM_100 &&
+	  ae.GOFAAE_base.GOBAAE_areaInfo == GOAAIR_TRANSPARENT &&
+	  ae.GOFAAE_base.GOBAAE_styleElement.SSEH_style == 0);
+    /* the same on the ellipse: shared */
+    @call ellipse::MSG_GO_SET_AREA_COLOR(255, 0, 0);
+    CHECK(AreaToken(ellipse) == red);
+    CHECK(RefCount(FALSE, red, NULL) == 2);
+    CHECK(RefCount(FALSE, 0, NULL) == n - 2);
+    /* the line of the rect blue and 3 wide */
+    @call rect::MSG_GO_SET_LINE_COLOR(0, 0, 255);
+    blueLine = LineToken(rect);
+    CHECK(blueLine != 0 && RefCount(TRUE, blueLine, NULL) == 1);
+    @call rect::MSG_GO_SET_LINE_WIDTH(WWF(3));
+    wide = LineToken(rect);
+    /* the blue element went (its only reference), the new one has the
+     * blue and the width */
+    CHECK(RefCount(TRUE, wide, NULL) == 1);
+    LineElem(wide, &le);
+    CHECK(le.GOFLAE_base.GOBLAE_b == 255 && le.GOFLAE_base.GOBLAE_r == 0 &&
+	  IsWWF(le.GOFLAE_base.GOBLAE_width, 3, 0));
+    CHECK(wide == blueLine || RefCount(TRUE, blueLine, NULL) == 0);
+    /* the bounds grow with the line: 40 -+ 21.5, 35 -+ 16.5 */
+    CHECK(BoundsAre(rect, 18, 18, 62, 52));
+
+    g = Canvas();
+    CHECK(Px(g, 40, 35) == RED && Px(g, 22, 35) == RED);
+    CHECK(Px(g, 20, 35) == BLUE && Px(g, 19, 35) == BLUE &&
+	  Px(g, 21, 35) == BLUE && Px(g, 40, 20) == BLUE);
+    CHECK(Px(g, 17, 35) == BG && Px(g, 63, 35) == BG);
+    CHECK(Px(g, 100, 35) == RED && Px(g, 80, 35) == BLACK);
+    Done(g);
+
+    /* the ellipse's mask 0: nothing inside; the red count down */
+    @call ellipse::MSG_GO_SET_AREA_MASK(SDM_0);
+    CHECK(AreaToken(ellipse) != red);
+    CHECK(RefCount(FALSE, red, NULL) == 1);
+    AreaElem(AreaToken(ellipse), &ae);
+    CHECK(ae.GOFAAE_base.GOBAAE_r == 255 &&
+	  ae.GOFAAE_base.GOBAAE_mask == SDM_0);
+    /* not transparent: the background (white) drawn under the mask */
+    @call ellipse::MSG_GO_SET_TRANSPARENCY(FALSE);
+    AreaElem(AreaToken(ellipse), &ae);
+    CHECK(!(ae.GOFAAE_base.GOBAAE_areaInfo & GOAAIR_TRANSPARENT));
+    g = Canvas();
+    CHECK(Px(g, 100, 35) == WHITE && Px(g, 80, 35) == BLACK);
+    Done(g);
+    /* back: mask 100, transparent: the red element again */
+    @call ellipse::MSG_GO_SET_TRANSPARENCY(TRUE);
+    @call ellipse::MSG_GO_SET_AREA_MASK(SDM_100);
+    CHECK(AreaToken(ellipse) == red && RefCount(FALSE, red, NULL) == 2);
+
+    /* a pattern on the rounded rect */
+    pat.HP_type = PT_SYSTEM_HATCH;
+    pat.HP_data = SH_VERTICAL;
+    @call rrect::MSG_GO_SET_AREA_PATTERN(pat);
+    AreaElem(AreaToken(rrect), &ae);
+    CHECK(ae.GOFAAE_base.GOBAEE_pattern.HP_type == PT_SYSTEM_HATCH &&
+	  ae.GOFAAE_base.GOBAEE_pattern.HP_data == SH_VERTICAL);
+    pat.HP_type = PT_SOLID;
+    pat.HP_data = 0;
+    @call rrect::MSG_GO_SET_AREA_PATTERN(pat);
+    CHECK(AreaToken(rrect) == 0);
+
+    /* a gradient from red to blue, left to right, 4 intervals */
+    @call rrect::MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE(GOAAET_GRADIENT);
+    @call rrect::MSG_GO_SET_STARTING_GRADIENT_COLOR(255, 0, 0);
+    @call rrect::MSG_GO_SET_ENDING_GRADIENT_COLOR(0, 0, 255);
+    @call rrect::MSG_GO_SET_GRADIENT_TYPE(GOGT_LEFT_TO_RIGHT);
+    @call rrect::MSG_GO_SET_NUMBER_OF_GRADIENT_INTERVALS(4);
+    AreaElem(AreaToken(rrect), &ae);
+    ge = (GrObjGradientAreaAttrElement *) &ae;
+    CHECK(ae.GOFAAE_base.GOBAEE_aaeType == GOAAET_GRADIENT);
+    CHECK(ae.GOFAAE_base.GOBAAE_r == 255 && ge->GOGAAE_endB == 255 &&
+	  ge->GOGAAE_endR == 0 && ge->GOGAAE_type == GOGT_LEFT_TO_RIGHT &&
+	  ge->GOGAAE_numIntervals == 4);
+    g = Canvas();
+    /* 4 bands: red at the left, blue at the right */
+    VAL(2, Px(g, 145, 35));
+    VAL(3, Px(g, 175, 35) >> 16);
+    CHECK(Px(g, 145, 35) == RED);
+    CHECK(Px(g, 176, 35) == BLUE);
+    CHECK(Px(g, 155, 35) != RED && Px(g, 155, 35) != BLUE &&
+	  Px(g, 155, 35) != BLACK);
+    Done(g);
+
+    /* an arrowhead at the line's end */
+    g = Canvas();
+    n = Count(g, 240, 35, 265, 55, BLACK);
+    Done(g);
+    @call line::MSG_GO_SET_ARROWHEAD_ON_END(TRUE);
+    @call line::MSG_GO_SET_ARROWHEAD_FILLED(TRUE, FALSE);
+    LineElem(LineToken(line), &le);
+    CHECK((le.GOFLAE_base.GOBLAE_lineInfo &
+	   (GOLAIR_ARROWHEAD_ON_END | GOLAIR_ARROWHEAD_FILLED)) ==
+	  (GOLAIR_ARROWHEAD_ON_END | GOLAIR_ARROWHEAD_FILLED));
+    CHECK(!(le.GOFLAE_base.GOBLAE_lineInfo & GOLAIR_ARROWHEAD_ON_START));
+    g = Canvas();
+    VAL(4, n);
+    VAL(5, Count(g, 240, 35, 265, 55, BLACK));
+    CHECK(Count(g, 240, 35, 265, 55, BLACK) > n + 15);
+    /* nothing more at the start */
+    CHECK(Count(g, 195, 15, 205, 25, BLACK) <= 8);
+    Done(g);
+    @call Process()::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
+}
+
+/* 4. geometry */
+static optr geo;
+
+static void Step4(void)
+{
+    ObjectTransform ot;
+    PointDWFixed d, pos;
+    GOGetSizeParams sz;
+    GrObjAnchoredScaleData sc;
+    GrObjAnchoredSkewData sk;
+    PointWWFixed size;
+    GStateHandle g;
+    optr other;
+    sdword l, t, r, b, l2, t2, r2, b2;
+
+    geo = NewGrObj((ClassStruct *) &RectClass, 200, 100, 40, 20);
+    Transform(geo, &ot);
+    CHECK(DWFInt(&ot.OT_center.PDF_x) == 220 &&
+	  DWFInt(&ot.OT_center.PDF_y) == 110);
+    /* moved by (10, 5) */
+    memset(&d, 0, sizeof(d));
+    SetDWF(&d.PDF_x, 10);
+    SetDWF(&d.PDF_y, 5);
+    @call geo::MSG_GO_MOVE(&d);
+    Transform(geo, &ot);
+    CHECK(DWFInt(&ot.OT_center.PDF_x) == 230 &&
+	  DWFInt(&ot.OT_center.PDF_y) == 115);
+    @call geo::MSG_GO_GET_POSITION(&pos);
+    CHECK(DWFInt(&pos.PDF_x) == 210 && DWFInt(&pos.PDF_y) == 105);
+    /* nudged by (2, -3) at a nudge unit of 1 (the scale 1.0) */
+    @call geo::MSG_GO_NUDGE(2, -3);
+    Transform(geo, &ot);
+    CHECK(DWFInt(&ot.OT_center.PDF_x) == 232 &&
+	  DWFInt(&ot.OT_center.PDF_y) == 112 &&
+	  !ot.OT_center.PDF_x.DWF_frac && !ot.OT_center.PDF_y.DWF_frac);
+    /* scaled 2 x 1.5: the matrix (GrObjScaleNormalRelative), about
+     * the center (the asm does not use the anchor here) */
+    sc.GOASD_scale.GOSD_xScale = WWF(2);
+    sc.GOASD_scale.GOSD_yScale.WWF_int = 1;
+    sc.GOASD_scale.GOSD_yScale.WWF_frac = 0x8000;
+    sc.GOASD_scaleAnchor = HANDLE_LEFT_TOP;
+    @call geo::MSG_GO_SCALE(&sc);
+    Transform(geo, &ot);
+    CHECK(DWFInt(&ot.OT_center.PDF_x) == 232 &&
+	  DWFInt(&ot.OT_center.PDF_y) == 112);
+    CHECK(IsWWF(ot.OT_width, 40, 0) && IsWWF(ot.OT_height, 20, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e11, 2, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e22, 1, 0x8000) &&
+	  IsWWF(ot.OT_transform.GTM_e12, 0, 0));
+    /* the size: the OBJECT dimensions (GrObjGetAbsNormalOBJECT-
+     * Dimensions), not scaled; the position: the left top corner in
+     * the document */
+    @call geo::MSG_GO_GET_SIZE(&sz);
+    CHECK(IsWWF(sz.GOGSP_width, 40, 0) && IsWWF(sz.GOGSP_height, 20, 0));
+    @call geo::MSG_GO_GET_POSITION(&pos);
+    CHECK(DWFInt(&pos.PDF_x) == 192 && DWFInt(&pos.PDF_y) == 97);
+    /* the PARENT bounds: 80 + 2 x 1 (the line, scaled by 2) */
+    Bounds(geo, &l, &t, &r, &b);
+    VAL(2, l);
+    VAL(3, r);
+    @call geo::MSG_GO_UNTRANSFORM();
+    /* resized to 50 x 10 (MSG_GO_SET_SIZE) */
+    size.PF_x = WWF(50);
+    size.PF_y = WWF(10);
+    @call geo::MSG_GO_SET_SIZE(&size);
+    @call geo::MSG_GO_GET_SIZE(&sz);
+    CHECK(IsWWF(sz.GOGSP_width, 50, 0) && IsWWF(sz.GOGSP_height, 10, 0));
+    Transform(geo, &ot);
+    CHECK(IsWWF(ot.OT_width, 50, 0) && IsWWF(ot.OT_height, 10, 0));
+    VAL(4, DWFInt(&ot.OT_center.PDF_x));
+    VAL(5, DWFInt(&ot.OT_center.PDF_y));
+    size.PF_x = WWF(40);
+    size.PF_y = WWF(20);
+    @call geo::MSG_GO_SET_SIZE(&size);
+    /* moved to (220, 120) (the position: the left top) */
+    SetDWF(&pos.PDF_x, 220);
+    SetDWF(&pos.PDF_y, 120);
+    @call geo::MSG_GO_SET_POSITION(&pos);
+    Transform(geo, &ot);
+    CHECK(DWFInt(&ot.OT_center.PDF_x) == 240 &&
+	  DWFInt(&ot.OT_center.PDF_y) == 130);
+    CHECK(BoundsAre(geo, 219, 119, 261, 141));
+
+    /* rotated 90 degrees (counter-clockwise) about the center: the
+     * matrix (cos, -sin; sin, cos) as GrObjRotate builds it, the
+     * bounds turned */
+    @call geo::MSG_GO_ROTATE((WWFixedAsDWord) 90 << 16, HANDLE_MOVE);
+    Transform(geo, &ot);
+    VAL(6, ot.OT_transform.GTM_e12.WWF_int);
+    VAL(7, ot.OT_transform.GTM_e12.WWF_frac);
+    CHECK(IsWWF(ot.OT_transform.GTM_e11, 0, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e22, 0, 0));
+    CHECK((IsWWF(ot.OT_transform.GTM_e12, -1, 0) &&
+	   IsWWF(ot.OT_transform.GTM_e21, 1, 0)) ||
+	  (IsWWF(ot.OT_transform.GTM_e12, 1, 0) &&
+	   IsWWF(ot.OT_transform.GTM_e21, -1, 0)));
+    CHECK(DWFInt(&ot.OT_center.PDF_x) == 240 &&
+	  DWFInt(&ot.OT_center.PDF_y) == 130);
+    CHECK(IsWWF(ot.OT_width, 40, 0) && IsWWF(ot.OT_height, 20, 0));
+    CHECK(BoundsAre(geo, 229, 109, 251, 151));
+    g = Canvas();
+    CHECK(Px(g, 240, 112) == BLACK && Px(g, 240, 148) == BLACK &&
+	  Px(g, 225, 130) == BG && Px(g, 255, 130) == BG);
+    Done(g);
+    /* back to the identity */
+    @call geo::MSG_GO_UNTRANSFORM();
+    Transform(geo, &ot);
+    CHECK(IsWWF(ot.OT_transform.GTM_e11, 1, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e12, 0, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e21, 0, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e22, 1, 0));
+    CHECK(BoundsAre(geo, 219, 119, 261, 141));
+
+    /* flipped: e11 -1, the bounds the same */
+    @call geo::MSG_GO_FLIP_HORIZ();
+    Transform(geo, &ot);
+    CHECK(IsWWF(ot.OT_transform.GTM_e11, -1, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e22, 1, 0));
+    CHECK(BoundsAre(geo, 219, 119, 261, 141));
+    @call geo::MSG_GO_FLIP_VERT();
+    Transform(geo, &ot);
+    CHECK(IsWWF(ot.OT_transform.GTM_e11, -1, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e22, -1, 0));
+    @call geo::MSG_GO_UNTRANSFORM();
+
+    /* skewed 45 degrees in x: tan 45 = 1 in the matrix, the bounds
+     * wider by the height */
+    memset(&sk, 0, sizeof(sk));
+    sk.GOASD_degrees.GOSD_xDegrees = WWF(45);
+    sk.GOASD_skewAnchor = HANDLE_MOVE;
+    @call geo::MSG_GO_SKEW(&sk);
+    Transform(geo, &ot);
+    CHECK(IsWWF(ot.OT_transform.GTM_e11, 1, 0) &&
+	  IsWWF(ot.OT_transform.GTM_e22, 1, 0));
+    CHECK((ot.OT_transform.GTM_e21.WWF_int == 1 &&
+	   ot.OT_transform.GTM_e21.WWF_frac == 0) ||
+	  (ot.OT_transform.GTM_e12.WWF_int == 1 &&
+	   ot.OT_transform.GTM_e12.WWF_frac == 0) ||
+	  (ot.OT_transform.GTM_e21.WWF_int == -1 &&
+	   ot.OT_transform.GTM_e21.WWF_frac == 0) ||
+	  (ot.OT_transform.GTM_e12.WWF_int == -1 &&
+	   ot.OT_transform.GTM_e12.WWF_frac == 0));
+    Bounds(geo, &l, &t, &r, &b);
+    CHECK(t == 119 && b == 141 && r - l == 42 + 20);
+    @call geo::MSG_GO_UNTRANSFORM();
+    CHECK(BoundsAre(geo, 219, 119, 261, 141));
+
+    /* aligned: two selected, their lefts to the left of both */
+    other = NewGrObj((ClassStruct *) &RectClass, 250, 150, 30, 20);
+    DeselectAll();
+    Select(geo);
+    Select(other);
+    CHECK(NumSelected() == 2);
+    @call body::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_X |
+					     (CLRW_LEFT << AT_CLRW_OFFSET));
+    Bounds(geo, &l, &t, &r, &b);
+    Bounds(other, &l2, &t2, &r2, &b2);
+    CHECK(l == 219 && l2 == 219 && t2 == 149);
+    /* the tops aligned to the top (y) */
+    @call body::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_Y |
+					     (CTBH_TOP << AT_CTBH_OFFSET));
+    Bounds(other, &l2, &t2, &r2, &b2);
+    CHECK(t2 == 119 && l2 == 219);
+    /* the right edges */
+    @call body::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_X |
+					     (CLRW_RIGHT << AT_CLRW_OFFSET));
+    Bounds(geo, &l, &t, &r, &b);
+    Bounds(other, &l2, &t2, &r2, &b2);
+    CHECK(r == 261 && r2 == 261 && l2 == 261 - 32);
+    /* the bounds of the selection */
+    {
+	RectDWord sb;
+
+	@call body::MSG_GB_GET_BOUNDS_OF_SELECTED_GROBJS(&sb);
+	CHECK(sb.RD_left == 219 && sb.RD_top == 119 && sb.RD_right == 261 &&
+	      sb.RD_bottom == 141);
+    }
+    /* the other one goes (selected: deleted) */
+    DeselectAll();
+    Select(other);
+    n4 = NumChildren();
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+    CHECK(NumChildren() == n4 - 1 && NumSelected() == 0);
+}
+
+
+/* 5. selection, the priority list, hit detection */
+static void Step5(void)
+{
+    PLInit pli;
+    PriorityElement pe;
+    EvaluatePositionRatingAndNotes epr;
+    PositEvalAndHitHandle peh;
+    PointDWFixed pt;
+    GrObjsInRectData gird;
+    word n;
+
+    DeselectAll();
+    CHECK(NumSelected() == 0);
+    Select(rect);
+    CHECK(NumSelected() == 1 && SelectedAt(0) == rect);
+    CHECK(GInst(rect)->GOI_tempState & GOTM_SELECTED);
+    Unlock(rect);
+    @call ellipse::MSG_GO_TOGGLE_SELECTION();
+    CHECK(NumSelected() == 2 && SelectedAt(1) == ellipse);
+    @call rect::MSG_GO_TOGGLE_SELECTION();
+    CHECK(NumSelected() == 1 && SelectedAt(0) == ellipse);
+    CHECK(!(GInst(rect)->GOI_tempState & GOTM_SELECTED));
+    Unlock(rect);
+    @call ellipse::MSG_GO_BECOME_UNSELECTED();
+    CHECK(NumSelected() == 0);
+    /* all */
+    @call body::MSG_META_SELECT_ALL();
+    n = NumChildren();
+    CHECK(NumSelected() == n);
+    VAL(0, n);
+    DeselectAll();
+    CHECK(NumSelected() == 0);
+
+    /* the objects in (10, 10)-(130, 60): the rect and the ellipse */
+    memset(&gird, 0, sizeof(gird));
+    gird.GOIRD_inRectMessage = MSG_GO_BECOME_SELECTED;
+    gird.GOIRD_inRectMessageDX = HUM_NOW;
+    gird.GOIRD_rect.RD_left = 10;
+    gird.GOIRD_rect.RD_top = 10;
+    gird.GOIRD_rect.RD_right = 130;
+    gird.GOIRD_rect.RD_bottom = 60;
+    gird.GOIRD_special = GOIRS_IGNORE_TEMP;
+    @call body::MSG_GB_PROCESS_ALL_GROBJS_IN_RECT(&gird);
+    CHECK(NumSelected() == 2);
+    CHECK((SelectedAt(0) == rect && SelectedAt(1) == ellipse) ||
+	  (SelectedAt(0) == ellipse && SelectedAt(1) == rect));
+    DeselectAll();
+
+    /* hit detection: inside the rect's area, on its line, outside */
+    memset(&pt, 0, sizeof(pt));
+    SetDWF(&pt.PDF_x, 40);
+    SetDWF(&pt.PDF_y, 35);
+    @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(&epr, &pt);
+    VAL(1, epr.EPRAN_rating);
+    CHECK(epr.EPRAN_rating >= EVALUATE_MEDIUM);
+    SetDWF(&pt.PDF_x, 20);
+    @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(&epr, &pt);
+    VAL(2, epr.EPRAN_rating);
+    CHECK(epr.EPRAN_rating == EVALUATE_HIGH);
+    SetDWF(&pt.PDF_x, 5);
+    @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(&epr, &pt);
+    CHECK(epr.EPRAN_rating == EVALUATE_NONE);
+    /* the handles of the selected rect: the left top one at (20, 20) */
+    Select(rect);
+    SetDWF(&pt.PDF_x, 20);
+    SetDWF(&pt.PDF_y, 20);
+    peh = @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE(&pt);
+    VAL(3, peh.evaluation);
+    VAL(4, peh.hitHandle);
+    CHECK(peh.evaluation == EVALUATE_HIGH &&
+	  peh.hitHandle == HANDLE_LEFT_TOP);
+    SetDWF(&pt.PDF_x, 60);
+    SetDWF(&pt.PDF_y, 35);
+    peh = @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE(&pt);
+    CHECK(peh.evaluation == EVALUATE_HIGH &&
+	  peh.hitHandle == HANDLE_RIGHT_MIDDLE);
+    /* the move handle in the center */
+    SetDWF(&pt.PDF_x, 40);
+    peh = @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE(&pt);
+    CHECK(peh.evaluation == EVALUATE_HIGH && peh.hitHandle == HANDLE_MOVE);
+    SetDWF(&pt.PDF_x, 30);
+    peh = @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE(&pt);
+    CHECK(peh.evaluation == EVALUATE_NONE);
+    /* no handles when not selected */
+    @call rect::MSG_GO_BECOME_UNSELECTED();
+    SetDWF(&pt.PDF_x, 20);
+    SetDWF(&pt.PDF_y, 20);
+    peh = @call rect::MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE(&pt);
+    CHECK(peh.evaluation == EVALUATE_NONE);
+    DeselectAll();
+
+    /* the priority list at (40, 35): the rect */
+    memset(&pli, 0, sizeof(pli));
+    pli.PLI_message = MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION;
+    SetDWF(&pli.PLI_point.PDF_x, 40);
+    SetDWF(&pli.PLI_point.PDF_y, 35);
+    pli.PLI_maxElements = 8;
+    @call body::MSG_GB_PRIORITY_LIST_INIT(&pli);
+    @call body::MSG_GB_FILL_PRIORITY_LIST();
+    n = @call body::MSG_GB_PRIORITY_LIST_GET_NUM_ELEMENTS();
+    VAL(5, n);
+    CHECK(n == 1);
+    memset(&pe, 0, sizeof(pe));
+    /* carry (TRUE): no such element */
+    CHECK(!@call body::MSG_GB_PRIORITY_LIST_GET_ELEMENT(&pe, 0));
+    CHECK(pe.PE_optr == rect && pe.PE_priority >= EVALUATE_MEDIUM);
+    /* at (149, 99) the star above the polygon: the filled star blocks
+     * the lower objects (EPN_BLOCKS_LOWER_OBJECTS), so only the star */
+    SetDWF(&pli.PLI_point.PDF_x, 149);
+    SetDWF(&pli.PLI_point.PDF_y, 99);
+    @call body::MSG_GB_PRIORITY_LIST_INIT(&pli);
+    @call body::MSG_GB_FILL_PRIORITY_LIST();
+    n = @call body::MSG_GB_PRIORITY_LIST_GET_NUM_ELEMENTS();
+    VAL(6, n);
+    CHECK(n == 1);
+    memset(&pe, 0, sizeof(pe));
+    CHECK(!@call body::MSG_GB_PRIORITY_LIST_GET_ELEMENT(&pe, 0));
+    CHECK(pe.PE_optr == star);
+    CHECK(@call body::MSG_GB_PRIORITY_LIST_GET_ELEMENT(&pe, 1));
+    /* nothing at (290, 190) */
+    SetDWF(&pli.PLI_point.PDF_x, 290);
+    SetDWF(&pli.PLI_point.PDF_y, 190);
+    @call body::MSG_GB_PRIORITY_LIST_INIT(&pli);
+    @call body::MSG_GB_FILL_PRIORITY_LIST();
+    CHECK(@call body::MSG_GB_PRIORITY_LIST_GET_NUM_ELEMENTS() == 0);
+    @call body::MSG_GB_PRIORITY_LIST_RESET();
+}
+
+/* 6. the mouse: the large mouse events through the body */
+static void Mouse(Message msg, sword x, sword y, byte bi)
+{
+    LargeMouseData lmd;
+    MouseReturnParams mrp;
+
+    memset(&lmd, 0, sizeof(lmd));
+    memset(&mrp, 0, sizeof(mrp));
+    SetDWF(&lmd.LMD_location.PDF_x, x);
+    SetDWF(&lmd.LMD_location.PDF_y, y);
+    lmd.LMD_buttonInfo = bi;
+    lmd.LMD_uiFunctionsActive = (bi & BI_B0_DOWN) ? UIFA_SELECT : 0;
+    @call {MSG_UI_LARGE_BUTTON} body::msg(&mrp, &lmd);
+}
+
+/* a drag with the current tool from (x0, y0) to (x1, y1) */
+static void Drag(sword x0, sword y0, sword x1, sword y1)
+{
+    Mouse(MSG_META_LARGE_START_SELECT, x0, y0, BI_PRESS | BI_B0_DOWN);
+    Mouse(MSG_META_LARGE_DRAG_SELECT, x0, y0, BI_B0_DOWN);
+    Mouse(MSG_META_LARGE_PTR, (x0 + x1) / 2, (y0 + y1) / 2, BI_B0_DOWN);
+    Mouse(MSG_META_LARGE_PTR, x1, y1, BI_B0_DOWN);
+    Mouse(MSG_META_LARGE_END_SELECT, x1, y1, 0);
+}
+
+/* the strings equal (the geodes have no strcmp) */
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* all objects deleted */
+static void Clear(void)
+{
+    @call body::MSG_META_SELECT_ALL();
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+}
+
+static optr mrect;
+
+static void Step6(void)
+{
+    sdword l, t, r, b;
+    word n;
+    GStateHandle g;
+
+    Clear();
+    CHECK(NumChildren() == 0);
+    /* a rect drawn from (30, 40) to (90, 80) */
+    @call GOTHead::MSG_GH_SET_CURRENT_TOOL(&RectClass, 0);
+    Drag(30, 40, 90, 80);
+    n = NumChildren();
+    VAL(0, n);
+    CHECK(n == 1);
+    mrect = ChildAt(0);
+    CHECK(OptrToHandle(mrect) && ObjIsObjectInClass(mrect, &RectClass));
+    Bounds(mrect, &l, &t, &r, &b);
+    VAL(1, l);
+    VAL(2, t);
+    VAL(3, r);
+    VAL(4, b);
+    CHECK(l == 29 && t == 39 && r == 91 && b == 81);
+    g = Canvas();
+    CHECK(Px(g, 60, 60) == BLACK && Px(g, 31, 41) == BLACK);
+    CHECK(Px(g, 95, 60) == BG && Px(g, 60, 85) == BG);
+    Done(g);
+    /* the pointer tool: a click on it selects it */
+    @call GOTHead::MSG_GH_SET_CURRENT_TOOL(&PointerClass, 0);
+    DeselectAll();
+    Mouse(MSG_META_LARGE_START_SELECT, 60, 60, BI_PRESS | BI_B0_DOWN);
+    Mouse(MSG_META_LARGE_END_SELECT, 60, 60, 0);
+    CHECK(NumSelected() == 1 && SelectedAt(0) == mrect);
+    /* moved by 20, 10: a drag of its move handle (the center) */
+    Drag(60, 60, 80, 70);
+    Bounds(mrect, &l, &t, &r, &b);
+    VAL(5, l);
+    VAL(6, t);
+    CHECK(l == 49 && t == 49 && r == 111 && b == 91);
+    CHECK(NumSelected() == 1 && SelectedAt(0) == mrect);
+    /* a drag elsewhere on it: a marquee that holds nothing, so the
+     * selection goes and nothing moves */
+    Drag(55, 55, 75, 65);
+    CHECK(BoundsAre(mrect, 49, 49, 111, 91));
+    CHECK(NumSelected() == 0);
+    Select(mrect);
+    /* a click beside it deselects */
+    Mouse(MSG_META_LARGE_START_SELECT, 200, 150, BI_PRESS | BI_B0_DOWN);
+    Mouse(MSG_META_LARGE_END_SELECT, 200, 150, 0);
+    VAL(7, NumSelected());
+    CHECK(NumSelected() == 0);
+    /* a rubber band around it selects */
+    Drag(40, 40, 130, 100);
+    CHECK(NumSelected() == 1 && SelectedAt(0) == mrect);
+    DeselectAll();
+}
+
+/* 7. groups */
+static optr g1, g2;
+
+static void Step7(void)
+{
+    optr grp;
+    sdword l, t, r, b;
+    PointDWFixed d;
+    GStateHandle g;
+    word n0;
+
+    g1 = NewGrObj((ClassStruct *) &RectClass, 150, 20, 30, 20);
+    g2 = NewGrObj((ClassStruct *) &EllipseClass, 200, 60, 40, 30);
+    n0 = NumChildren();
+    CHECK(n0 == 3);
+    Select(g1);
+    Select(g2);
+    CHECK(NumSelected() == 2);
+    @call body::MSG_GB_GROUP_SELECTED_GROBJS();
+    VAL(0, NumChildren());
+    CHECK(NumChildren() == n0 - 1);
+    CHECK(NumSelected() == 1);
+    grp = SelectedAt(0);
+    CHECK(OptrToHandle(grp) && ObjIsObjectInClass(grp, &GroupClass));
+    /* the group: the union of the children's bounds */
+    Bounds(grp, &l, &t, &r, &b);
+    VAL(1, l);
+    VAL(2, t);
+    VAL(3, r);
+    VAL(4, b);
+    CHECK(l == 149 && t == 19 && r == 241 && b == 91);
+    g = Canvas();
+    CHECK(Px(g, 165, 30) == BLACK && Px(g, 220, 75) == BLACK);
+    CHECK(Px(g, 190, 40) == BG);
+    Done(g);
+    /* the group moved: its children with it */
+    SetDWF(&d.PDF_x, 10);
+    SetDWF(&d.PDF_y, 20);
+    @call grp::MSG_GO_MOVE(&d);
+    Bounds(grp, &l, &t, &r, &b);
+    CHECK(l == 159 && t == 39 && r == 251 && b == 111);
+    g = Canvas();
+    CHECK(Px(g, 175, 50) == BLACK && Px(g, 230, 95) == BLACK);
+    CHECK(Px(g, 165, 30) == BG);
+    Done(g);
+    /* a click in the group selects the group, not a child */
+    DeselectAll();
+    Mouse(MSG_META_LARGE_START_SELECT, 175, 50, BI_PRESS | BI_B0_DOWN);
+    Mouse(MSG_META_LARGE_END_SELECT, 175, 50, 0);
+    CHECK(NumSelected() == 1 && SelectedAt(0) == grp);
+    /* ungrouped: the two children again, both selected, moved */
+    @call body::MSG_GB_UNGROUP_SELECTED_GROUPS();
+    VAL(5, NumChildren());
+    CHECK(NumChildren() == n0);
+    CHECK(NumSelected() == 2);
+    CHECK(BoundsAre(g1, 159, 39, 191, 61));
+    CHECK(BoundsAre(g2, 209, 79, 251, 111));
+    Bounds(g2, &l, &t, &r, &b);
+    VAL(6, l);
+    VAL(7, t);
+    DeselectAll();
+}
+
+/* 8. undo and redo (the process's undo, context 1 from step 1) */
+static void Undo(void)
+{
+    @call Process()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+}
+
+static void Step8(void)
+{
+    PointDWFixed d;
+    word n0, tok;
+    GrObjFullAreaAttrElement fa;
+
+    @call Process()::MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
+    /* a move undone and redone (the undo of the undo) */
+    SetDWF(&d.PDF_x, 5);
+    SetDWF(&d.PDF_y, 5);
+    @call g1::MSG_GO_MOVE(&d);
+    CHECK(BoundsAre(g1, 164, 44, 196, 66));
+    Undo();
+    VAL(0, 1);
+    CHECK(BoundsAre(g1, 159, 39, 191, 61));
+    Undo();
+    CHECK(BoundsAre(g1, 164, 44, 196, 66));
+    Undo();
+    CHECK(BoundsAre(g1, 159, 39, 191, 61));
+    /* a color change undone: the old token back */
+    tok = AreaToken(g1);
+    @call g1::MSG_GO_SET_AREA_COLOR(255, 0, 0);
+    CHECK(AreaToken(g1) != tok);
+    AreaElem(AreaToken(g1), &fa);
+    CHECK(fa.GOFAAE_base.GOBAAE_r == 255);
+    Undo();
+    VAL(1, AreaToken(g1));
+    CHECK(AreaToken(g1) == tok);
+    /* a delete undone: the object back in the body */
+    n0 = NumChildren();
+    Select(g2);
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+    VAL(2, NumChildren());
+    CHECK(NumChildren() == n0 - 1);
+    Undo();
+    VAL(3, NumChildren());
+    CHECK(NumChildren() == n0);
+    g2 = ChildAt(n0 - 1);
+    CHECK(OptrToHandle(g2) && ObjIsObjectInClass(g2, &EllipseClass));
+    CHECK(BoundsAre(g2, 209, 79, 251, 111));
+    /* a group undone */
+    DeselectAll();
+    Select(g1);
+    Select(g2);
+    @call body::MSG_GB_GROUP_SELECTED_GROBJS();
+    CHECK(NumChildren() == n0 - 1);
+    Undo();
+    VAL(4, NumChildren());
+    CHECK(NumChildren() == n0);
+    g1 = ChildAt(n0 - 2);
+    g2 = ChildAt(n0 - 1);
+    CHECK(ObjIsObjectInClass(g1, &RectClass) &&
+	  ObjIsObjectInClass(g2, &EllipseClass));
+    DeselectAll();
+    /* no more actions while ignoring */
+    @call Process()::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(TRUE);
+    CHECK(@call Process()::MSG_GEN_PROCESS_UNDO_CHECK_IF_IGNORING());
+    @call g1::MSG_GO_MOVE(&d);
+    Undo();
+    CHECK(BoundsAre(g1, 164, 44, 196, 66));
+    SetDWF(&d.PDF_x, -5);
+    SetDWF(&d.PDF_y, -5);
+    @call g1::MSG_GO_MOVE(&d);
+    @call Process()::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
+}
+
+/* 9. transfer: the clipboard, duplicate */
+static void Step9(void)
+{
+    ClipboardQueryArgs qa;
+    word n0;
+    optr o;
+    sdword l, t, r, b;
+
+    n0 = NumChildren();
+    Select(g1);
+    @call body::MSG_META_CLIPBOARD_COPY();
+    ClipboardQueryItem(TIF_NORMAL, &qa);
+    VAL(0, qa.CQA_numFormats);
+    /* the grobj and the gstring formats (FALSE: the item has it) */
+    CHECK(qa.CQA_numFormats == 2);
+    CHECK(!ClipboardTestItemFormat(qa.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_GROBJ)));
+    CHECK(!ClipboardTestItemFormat(qa.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_GRAPHICS_STRING)));
+    CHECK(ClipboardTestItemFormat(qa.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT)));
+    ClipboardDoneWithItem(qa.CQA_header);
+    /* pasted: a new rect of the same size, selected */
+    DeselectAll();
+    @call body::MSG_META_CLIPBOARD_PASTE();
+    VAL(1, NumChildren());
+    CHECK(NumChildren() == n0 + 1);
+    CHECK(NumSelected() == 1);
+    o = SelectedAt(0);
+    CHECK(o != g1 && ObjIsObjectInClass(o, &RectClass));
+    Bounds(o, &l, &t, &r, &b);
+    VAL(2, l);
+    VAL(3, t);
+    CHECK(r - l == 32 && b - t == 22);
+    CHECK(AreaToken(o) == AreaToken(g1) && LineToken(o) == LineToken(g1));
+    /* cut: gone from the body, on the clipboard */
+    @call body::MSG_META_CLIPBOARD_CUT();
+    CHECK(NumChildren() == n0 && NumSelected() == 0);
+    /* duplicated: offset copies */
+    Select(g2);
+    @call body::MSG_GB_DUPLICATE_SELECTED_GROBJS();
+    VAL(4, NumChildren());
+    CHECK(NumChildren() == n0 + 1);
+    CHECK(NumSelected() == 1);
+    o = SelectedAt(0);
+    CHECK(o != g2 && ObjIsObjectInClass(o, &EllipseClass));
+    Bounds(o, &l, &t, &r, &b);
+    VAL(5, l);
+    VAL(6, t);
+    CHECK(r - l == 42 && b - t == 32);
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+    CHECK(NumChildren() == n0);
+    VAL(7, NumChildren());
+}
+
+/* 10. the guardians: bitmap and text (spline: step 2) */
+static optr bmg, txg;
+
+static void Step10(void)
+{
+    optr ward;
+    VMBitmap vb;
+    GStateHandle g;
+    sdword l, t, r, b;
+    EvaluatePositionRatingAndNotes epr;
+    PointDWFixed pt;
+    char buf[32];
+    word n;
+
+    /* a bitmap guardian: its VisBitmap ward with a main bitmap */
+    bmg = NewGrObj((ClassStruct *) &BitmapGuardianClass, 20, 120, 40, 30);
+    ward = @call bmg::MSG_GOVG_GET_VIS_WARD_OD();
+    CHECK(OptrToHandle(ward) && ObjIsObjectInClass(ward, &GrObjBitmapClass));
+    @call bmg::MSG_BG_CREATE_VIS_BITMAP(40, 30, 0);
+    ward = @call bmg::MSG_GOVG_GET_VIS_WARD_OD();
+    memset(&vb, 0, sizeof(vb));
+    @call ward::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    CHECK(vb.VMB_vmBlock != 0);
+    Bounds(bmg, &l, &t, &r, &b);
+    VAL(0, l);
+    VAL(1, t);
+    VAL(2, r);
+    VAL(3, b);
+    CHECK(l <= 20 && t <= 120 && r >= 60 && b >= 150 && r <= 62);
+    /* a new bitmap is transparent (VBUF_TRANSPARENT: its mask clear):
+     * nothing drawn */
+    g = Canvas();
+    CHECK(Count(g, 15, 115, 65, 155, BG) == 51 * 41);
+    Done(g);
+    /* painted: the mask set, then red in its left half */
+    {
+	GStateHandle bg = @call ward::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+
+	CHECK(bg != 0);
+	GrSetBitmapMode(bg, BM_EDIT_MASK, 0);
+	GrFillRect(bg, 0, 0, 40, 30);
+	GrSetBitmapMode(bg, 0, 0);
+	GrSetAreaColor(bg, CF_RGB, 255, 0, 0);
+	GrFillRect(bg, 0, 0, 20, 30);
+	GrSetAreaColor(bg, CF_RGB, 255, 255, 255);
+	GrFillRect(bg, 20, 0, 40, 30);
+    }
+    g = Canvas();
+    /* a 4-bit bitmap (the VisBitmap default): red is C_RED of the
+     * palette, RGB (170, 0, 0) */
+    CHECK(Px(g, 30, 135) == 0x0000aaUL && Px(g, 50, 135) == WHITE);
+    CHECK(Px(g, 70, 135) == BG && Px(g, 40, 110) == BG);
+    Done(g);
+
+    /* a text guardian: its GrObjText ward with the text */
+    txg = NewGrObj((ClassStruct *) &TextGuardianClass, 100, 120, 120, 30);
+    ward = @call txg::MSG_GOVG_GET_VIS_WARD_OD();
+    CHECK(OptrToHandle(ward) && ObjIsObjectInClass(ward, &GrObjTextClass));
+    @call ward::MSG_VIS_TEXT_REPLACE_ALL_PTR("Hello GEOS", 0);
+    CHECK(@call ward::MSG_VIS_TEXT_GET_TEXT_SIZE() == 10);
+    n = (word) @call ward::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    CHECK(n == 10 && StrIs(buf, "Hello GEOS"));
+    g = Canvas();
+    n = Count(g, 100, 120, 220, 150, BLACK);
+    VAL(4, n);
+    CHECK(n > 20);
+    CHECK(Count(g, 100, 160, 220, 190, BLACK) == 0);
+    Done(g);
+    /* a point on the text: in it; far beside it: not */
+    SetDWF(&pt.PDF_x, 110);
+    SetDWF(&pt.PDF_y, 128);
+    @call txg::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(&epr, &pt);
+    VAL(5, epr.EPRAN_rating);
+    CHECK(epr.EPRAN_rating != EVALUATE_NONE);
+    SetDWF(&pt.PDF_x, 290);
+    SetDWF(&pt.PDF_y, 190);
+    @call txg::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(&epr, &pt);
+    CHECK(epr.EPRAN_rating == EVALUATE_NONE);
+
+    /* the text guardian copied and pasted: the text with it */
+    DeselectAll();
+    Select(txg);
+    @call body::MSG_META_CLIPBOARD_COPY();
+    DeselectAll();
+    n = NumChildren();
+    @call body::MSG_META_CLIPBOARD_PASTE();
+    CHECK(NumChildren() == n + 1 && NumSelected() == 1);
+    {
+	optr o = SelectedAt(0);
+
+	CHECK(o != txg && ObjIsObjectInClass(o, &TextGuardianClass));
+	ward = @call o::MSG_GOVG_GET_VIS_WARD_OD();
+	memset(buf, 0, sizeof(buf));
+	n = (word) @call ward::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+	VAL(6, n);
+	CHECK(n == 10 && StrIs(buf, "Hello GEOS"));
+	@call body::MSG_GB_DELETE_SELECTED_GROBJS();
+    }
+    /* the bitmap guardian copied and pasted */
+    Select(bmg);
+    @call body::MSG_META_CLIPBOARD_COPY();
+    DeselectAll();
+    n = NumChildren();
+    @call body::MSG_META_CLIPBOARD_PASTE();
+    VAL(7, NumChildren());
+    CHECK(NumChildren() == n + 1 && NumSelected() == 1);
+    CHECK(ObjIsObjectInClass(SelectedAt(0), &BitmapGuardianClass));
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+    DeselectAll();
+}
+
+/* 11. the file closed and opened again */
+#define MAX_KEEP	8
+
+/* the object's class among those made here */
+static ClassStruct *ObjGetClass(optr o)
+{
+    static ClassStruct * const classes[] = {
+	(ClassStruct *) &GroupClass, (ClassStruct *) &TextGuardianClass,
+	(ClassStruct *) &BitmapGuardianClass,
+	(ClassStruct *) &SplineGuardianClass, (ClassStruct *) &RectClass,
+	(ClassStruct *) &EllipseClass, (ClassStruct *) &GrObjClass
+    };
+    word i;
+
+    for (i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
+	if (ObjIsObjectInClass(o, classes[i]))
+	    return classes[i];
+    return NULL;
+}
+
+static void Attach(void)
+{
+    @call GOTParent::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_FIRST);
+    @call body::MSG_GB_ATTACH_UI(@GOTHead);
+    @call body::MSG_VIS_OPEN(GrGetWinHandle(screen));
+    @call body::MSG_GB_GRAB_TARGET_FOCUS();
+    @call GOTHead::MSG_GH_SET_CURRENT_BODY(body);
+}
+
+/* the body detached and the file saved and closed, as a document's */
+static void Close(void)
+{
+    @call Process()::MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
+    DeselectAll();
+    @call body::MSG_META_LOST_SYS_TARGET_EXCL();
+    @call body::MSG_META_LOST_TARGET_EXCL();
+    @call body::MSG_META_LOST_SYS_FOCUS_EXCL();
+    @call body::MSG_META_LOST_FOCUS_EXCL();
+    @call body::MSG_VIS_CLOSE();
+    @call body::MSG_GB_DETACH_UI();
+    @call body::MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_NOW);
+    CHECK(VMSave(vm) == 0);
+    VMClose(vm, FALSE);
+    body = goam = NullOptr;
+}
+
+static void Step11(void)
+{
+    struct { sdword l, t, r, b; ClassStruct *c; } keep[MAX_KEEP];
+    word n, i;
+    VMBlockHandle map;
+    VMBlockHandle *mp;
+    MemHandle mh;
+    GStateHandle g;
+    word black;
+
+    n = NumChildren();
+    CHECK(n >= 4 && n <= MAX_KEEP);
+    if (n > MAX_KEEP)
+	n = MAX_KEEP;
+    for (i = 0; i < n; i++) {
+	optr o = ChildAt(i);
+
+	Bounds(o, &keep[i].l, &keep[i].t, &keep[i].r, &keep[i].b);
+	keep[i].c = ObjGetClass(o);
+    }
+    g = Canvas();
+    black = Count(g, 0, 0, 299, 199, BLACK);
+    Done(g);
+    VAL(0, n);
+    VAL(1, black);
+    /* closed as a document's file is */
+    Close();
+
+    /* opened again: the body from the map block */
+    vm = VMOpen("GROBJ.VM", 0, VMO_OPEN, 0);
+    CHECK(vm != 0);
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    map = VMGetMapBlock(vm);
+    CHECK(map != 0);
+    mp = VMLock(vm, map, &mh);
+    CHECK(*mp == bodyVM);
+    VMUnlock(mh);
+    mh = VMVMBlockToMemBlock(vm, bodyVM);
+    body = ConstructOptr(mh, OptrToChunk(@GOTBody));
+    goam = ConstructOptr(mh, OptrToChunk(@GOTGOAM));
+    Attach();
+    VAL(2, NumChildren());
+    CHECK(NumChildren() == n);
+    for (i = 0; i < n; i++) {
+	optr o = ChildAt(i);
+
+	CHECK(ObjGetClass(o) == keep[i].c &&
+	      BoundsAre(o, keep[i].l, keep[i].t, keep[i].r, keep[i].b));
+    }
+    g = Canvas();
+    i = Count(g, 0, 0, 299, 199, BLACK);
+    VAL(3, i);
+    CHECK(i == black);
+    Done(g);
+    /* the objects again: in the order they were created */
+    mrect = ChildAt(0);
+    g1 = ChildAt(1);
+    g2 = ChildAt(2);
+    bmg = ChildAt(3);
+    txg = ChildAt(4);
+    CHECK(ObjIsObjectInClass(txg, &TextGuardianClass));
+    {
+	optr ward = @call txg::MSG_GOVG_GET_VIS_WARD_OD();
+	char buf[32];
+
+	memset(buf, 0, sizeof(buf));
+	(void) @call ward::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+	CHECK(StrIs(buf, "Hello GEOS"));
+    }
+    CHECK(BInst()->GBI_goam == goam);
+    Unlock(body);
+}
+
+/* 12. styles: the default style and returning to it */
+static void Step12(void)
+{
+    AreaAndLineToken al;
+    GrObjFullAreaAttrElement fa;
+    SSCApplyDeleteStyleParams ap;
+    SSCReturnToBaseStyleParams rp;
+    word red;
+
+    CHECK(@call goam::MSG_GOAM_GET_STYLE_ARRAY() != 0);
+    /* style 0: the default elements */
+    memset(&al, 0xcc, sizeof(al));
+    CHECK(!@call goam::MSG_GOAM_GET_AREA_AND_LINE_TOKENS_FROM_STYLE(&al, 0));
+    VAL(0, al.AALT_areaToken);
+    VAL(1, al.AALT_lineToken);
+    CHECK(al.AALT_areaToken == 0 && al.AALT_lineToken == 0);
+    AreaElem(0, &fa);
+    CHECK(fa.GOFAAE_base.GOBAAE_styleElement.SSEH_style == 0);
+    /* red: a new element of style 0; the null token: back to base */
+    @call g1::MSG_GO_SET_AREA_COLOR(255, 0, 0);
+    red = AreaToken(g1);
+    CHECK(red != 0);
+    AreaElem(red, &fa);
+    CHECK(fa.GOFAAE_base.GOBAAE_styleElement.SSEH_style == 0);
+    @call g1::MSG_GO_SET_GROBJ_AREA_TOKEN(CA_NULL_ELEMENT);
+    VAL(2, AreaToken(g1));
+    CHECK(AreaToken(g1) == 0);
+    /* the body's return to base style: the selected ones */
+    @call g1::MSG_GO_SET_AREA_COLOR(255, 0, 0);
+    @call g2::MSG_GO_SET_LINE_COLOR(0, 0, 255);
+    CHECK(AreaToken(g1) != 0 && LineToken(g2) != 0);
+    Select(g1);
+    Select(g2);
+    memset(&rp, 0, sizeof(rp));
+    rp.SSCRTBSP_styledClass = (ClassStruct *) &GrObjClass;
+    @call body::MSG_META_STYLED_OBJECT_RETURN_TO_BASE_STYLE(&rp);
+    VAL(3, AreaToken(g1));
+    VAL(4, LineToken(g2));
+    CHECK(AreaToken(g1) == 0 && LineToken(g2) == 0);
+    /* style 0 applied: the default attributes */
+    @call g1::MSG_GO_SET_AREA_COLOR(0, 0, 255);
+    memset(&ap, 0, sizeof(ap));
+    ap.SSCADSP_token = 0;
+    ap.SSCADSP_deleteStyledClass = (ClassStruct *) &GrObjClass;
+    @call body::MSG_META_STYLED_OBJECT_APPLY_STYLE(&ap);
+    VAL(5, AreaToken(g1));
+    CHECK(AreaToken(g1) == 0);
+    /* the selection's attributes for the controllers (step 13) */
+    @call g2::MSG_GO_BECOME_UNSELECTED();
+    @call g1::MSG_GO_SET_AREA_COLOR(255, 0, 0);
+    @call g1::MSG_GO_SET_LINE_WIDTH(WWF(3));
+}
+
+/* 13. the controller notifications (sent to GOTNote while the steps
+ * ran: the last block of each list) */
+static void Step13(void)
+{
+    GOTNotif *n;
+    GrObjNotifyAreaAttrChange *aa;
+    GrObjNotifyLineAttrChange *la;
+    GrObjNotifySelectionStateChange *ss;
+
+    n = Note(GWNT_GROBJ_AREA_ATTR_CHANGE);
+    VAL(0, n->N_count);
+    CHECK(n->N_count >= 1 && !n->N_null);
+    aa = (GrObjNotifyAreaAttrChange *) n->N_data;
+    VAL(1, aa->GNAAC_areaAttr.GOBAAE_r);
+    CHECK(aa->GNAAC_areaAttr.GOBAAE_r == 255 &&
+	  aa->GNAAC_areaAttr.GOBAAE_g == 0 &&
+	  aa->GNAAC_areaAttr.GOBAAE_b == 0);
+    CHECK(aa->GNAAC_areaAttrDiffs == 0);
+    n = Note(GWNT_GROBJ_LINE_ATTR_CHANGE);
+    CHECK(n->N_count >= 1 && !n->N_null);
+    la = (GrObjNotifyLineAttrChange *) n->N_data;
+    VAL(2, la->GNLAC_lineAttr.GOBLAE_width.WWF_int);
+    CHECK(IsWWF(la->GNLAC_lineAttr.GOBLAE_width, 3, 0));
+    n = Note(GWNT_GROBJ_BODY_SELECTION_STATE_CHANGE);
+    VAL(3, n->N_count);
+    CHECK(n->N_count >= 1 && !n->N_null);
+    ss = (GrObjNotifySelectionStateChange *) n->N_data;
+    VAL(4, ss->GONSSC_selectionState.GSS_numSelected);
+    CHECK(ss->GONSSC_selectionState.GSS_numSelected == 1);
+    CHECK(ss->GONSSC_selectionState.GSS_classSelected ==
+	  (ClassStruct *) &RectClass);
+    n = Note(GWNT_GROBJ_CURRENT_TOOL_CHANGE);
+    CHECK(n->N_count >= 3);
+    n = Note(GWNT_SELECT_STATE_CHANGE);
+    VAL(5, n->N_count);
+    CHECK(n->N_count >= 1);
+    /* deselected: no selection any more */
+    DeselectAll();
+    CHECK(NumSelected() == 0);
+    /* the document closed; the clipboard file of step 1 too (no system
+     * UI here to close it) */
+    Close();
+    ClipboardCloseClipboardFile();
+}
+
+@method GOTProcessClass, MSG_GOT_STEP
+{
+    if (!bmvm) {
+	bmvm = VMOpen("GOTBITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+	(void) GrCreateBitmap(BMF_24BIT, 300, 200, bmvm, 0, &screen);
+    }
+    memset(gotState.GOTS_vals, 0, sizeof(gotState.GOTS_vals));
+    switch (step) {
+    case 1: Step1(); break;
+    case 2: Step2(); break;
+    case 3: Step3(); break;
+    case 4: Step4(); break;
+    case 5: Step5(); break;
+    case 6: Step6(); break;
+    case 7: Step7(); break;
+    case 8: Step8(); break;
+    case 9: Step9(); break;
+    case 10: Step10(); break;
+    case 11: Step11(); break;
+    case 12: Step12(); break;
+    case 13: Step13(); break;
+    }
+}
+
+void GOTStep(word step)
+{
+    @call ConstructOptr(gotState.GOTS_process, 0)::MSG_GOT_STEP(step);
+}

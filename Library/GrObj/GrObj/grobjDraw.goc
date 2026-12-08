@@ -1,0 +1,982 @@
+/*
+ * grobjDraw.goc -- after grobjDraw.asm: drawing a grobject
+ * (MSG_GO_DRAW: background, foreground area and line, clip area, wrap
+ * area, quick view), the default rectangle handlers, the higher
+ * resolution helpers, GrObjCalcCorners, the gradient fills and the
+ * arrowheads.
+ */
+@include "grobjInt.goh"
+
+static void GrObjDrawDrawForegroundArea(optr oself, GStateHandle gstate,
+					DrawFlags df, GrObjDrawFlags gdf);
+static void GrObjDrawDrawForegroundLine(optr oself, GStateHandle gstate,
+					DrawFlags df, GrObjDrawFlags gdf);
+static void GrObjDrawDrawWrapAround(optr oself, GStateHandle gstate,
+				    DrawFlags df, GrObjDrawFlags gdf);
+static void GrObjDrawDrawClip(optr oself, GStateHandle gstate,
+			      DrawFlags df, GrObjDrawFlags gdf);
+static Boolean GrObjDrawDrawQuickView(optr oself, GStateHandle gstate,
+				      DrawFlags df, GrObjDrawFlags gdf);
+static void GrObjDrawDrawBackground(optr oself, GStateHandle gstate,
+				    DrawFlags df, GrObjDrawFlags gdf);
+static void GrObjDrawGradientClipToShape(optr oself, GStateHandle gstate,
+					 DrawFlags df, GrObjDrawFlags gdf);
+static void GrObjDrawGradient(optr oself, GStateHandle gstate,
+			      GrObjDrawFlags gdf, GrObjGradientType type);
+static void GrObjDrawLinearGradient(optr oself, GStateHandle gstate,
+				    GrObjDrawFlags gdf,
+				    GrObjGradientType type);
+static void GrObjDrawRadialGradient(optr oself, GStateHandle gstate,
+				    GrObjDrawFlags gdf,
+				    GrObjGradientType type);
+
+/* the wrap type of GOI_attrFlags (GOAF_WRAP) */
+static word
+WrapType(const GrObjInstance *gi)
+{
+    return (word) ((gi->GOI_attrFlags & GOAF_WRAP) >> GOAF_WRAP_OFFSET);
+}
+
+/***********************************************************************
+ *		GrObjCanDraw
+ ***********************************************************************
+ * TRUE (the asm's carry) if the object draws with these DrawFlags and
+ * GrObjDrawFlags (Shape/group.goc and Shape/gstring.goc call it).
+ */
+Boolean
+GrObjCanDraw(optr oself, DrawFlags df, GrObjDrawFlags gdf)
+{
+    GrObjInstance *gi;
+    word wrap;
+
+    ECGrObjCheckLMemObject(oself);
+    gi = GrObjInstOf(oself);
+    if (gi->GOI_optFlags & (GOOF_ATTRIBUTE_MANAGER | GOOF_GROBJ_INVALID))
+	return FALSE;
+    if (!gi->GOI_normalTransform)
+	return FALSE;
+    if (gi->GOI_locks & (GOL_DRAW | GOL_SHOW))
+	return FALSE;
+    if (!(gdf & GODF_DRAW_INSTRUCTIONS) &&
+	(gi->GOI_attrFlags & GOAF_INSTRUCTION))
+	return FALSE;
+    if (gdf & GODF_DRAW_WRAP_TEXT_INSIDE_ONLY)
+	return WrapType(gi) == GOWTT_WRAP_INSIDE;
+    if (gdf & GODF_DRAW_WRAP_TEXT_AROUND_ONLY) {
+	wrap = WrapType(gi);
+	return wrap == GOWTT_WRAP_AROUND_RECT ||
+	       wrap == GOWTT_WRAP_AROUND_TIGHTLY;
+    }
+    if (gdf & GODF_DRAW_SELECTED_OBJECTS_ONLY)
+	/* objects in groups have no selected bit: the group was
+	 * selected */
+	return (gi->GOI_optFlags & GOOF_IN_GROUP) ||
+	       (gi->GOI_tempState & GOTM_SELECTED);
+    if (df & DF_PRINT) {
+	if (gi->GOI_locks & GOL_PRINT)
+	    return FALSE;
+	if (gdf & GODF_PRINT_INSTRUCTIONS)
+	    return TRUE;
+	return !(gi->GOI_attrFlags & GOAF_INSTRUCTION);
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW
+ ***********************************************************************
+ * Background, foreground area and line through the normal transform;
+ * or only the clip area, the wrap area or the quick view as the
+ * GrObjDrawFlags say.  gstate: with the PARENT transformation.
+ */
+@extern method GrObjClass, MSG_GO_DRAW
+{
+    (void) pself;
+    if (!GrObjCanDraw(oself, drawFlags, grObjDrawFlags))
+	return;
+    if (grObjDrawFlags & GODF_DRAW_CLIP_ONLY) {
+	GrObjDrawDrawClip(oself, gstate, drawFlags, grObjDrawFlags);
+	return;
+    }
+    if (grObjDrawFlags & GODF_DRAW_WRAP_TEXT_AROUND_ONLY) {
+	GrObjDrawDrawWrapAround(oself, gstate, drawFlags, grObjDrawFlags);
+	return;
+    }
+    if (grObjDrawFlags & GODF_DRAW_WRAP_TEXT_INSIDE_ONLY) {
+	GrObjDrawDrawClip(oself, gstate, drawFlags, grObjDrawFlags);
+	return;
+    }
+    if ((grObjDrawFlags & GODF_DRAW_QUICK_VIEW) &&
+	GrObjDrawDrawQuickView(oself, gstate, drawFlags, grObjDrawFlags))
+	return;
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+    GrObjDrawDrawBackground(oself, gstate, drawFlags, grObjDrawFlags);
+    GrObjDrawDrawForegroundArea(oself, gstate, drawFlags, grObjDrawFlags);
+    GrObjDrawDrawForegroundLine(oself, gstate, drawFlags, grObjDrawFlags);
+    GrRestoreTransform(gstate);
+}
+
+/*
+ * The foreground area: the area attributes applied, then
+ * MSG_GO_DRAW_FG_AREA(_HI_RES) or, for a gradient element with a
+ * gradient type, MSG_GO_DRAW_FG_GRADIENT_AREA(_HI_RES).  A null mask
+ * draws nothing unless GOMOF_DRAW_FG_AREA.
+ */
+static void
+GrObjDrawDrawForegroundArea(optr oself, GStateHandle gstate, DrawFlags df,
+			    GrObjDrawFlags gdf)
+{
+    GrObjFullAreaAttrElement e;
+    byte type, gradType;
+    SysDrawMask mask;
+    Message msg;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGetGrObjFullAreaAttrElement(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken, &e))
+	return;
+    type = e.GOFAAE_base.GOBAEE_aaeType;
+    gradType = ((GrObjGradientAreaAttrElement *) (void *) &e)->GOGAAE_type;
+    mask = e.GOFAAE_base.GOBAAE_mask;
+    GrObjApplyGrObjFullAreaAttrElement(&e, gstate);
+
+    if (!(GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_DRAW_FG_AREA) &&
+	mask == SDM_0)
+	return;
+    if (type == GOAAET_GRADIENT && gradType != GOGT_NONE)
+	msg = (gdf & GODF_DRAW_WITH_INCREASED_RESOLUTION) ?
+		MSG_GO_DRAW_FG_GRADIENT_AREA_HI_RES :
+		MSG_GO_DRAW_FG_GRADIENT_AREA;
+    else
+	msg = (gdf & GODF_DRAW_WITH_INCREASED_RESOLUTION) ?
+		MSG_GO_DRAW_FG_AREA_HI_RES : MSG_GO_DRAW_FG_AREA;
+    GrSaveTransform(gstate);
+    @call oself::{MSG_GO_DRAW_FG_AREA}(msg)(df, gdf, gstate);
+    GrRestoreTransform(gstate);
+}
+
+/*
+ * The foreground line: the line attributes applied (the mix mode of
+ * the area stays), then MSG_GO_DRAW_FG_LINE(_HI_RES).  A null mask
+ * draws nothing unless GOMOF_DRAW_FG_LINE.
+ */
+static void
+GrObjDrawDrawForegroundLine(optr oself, GStateHandle gstate, DrawFlags df,
+			    GrObjDrawFlags gdf)
+{
+    GrObjFullLineAttrElement e;
+    SystemDrawMask mask;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGetGrObjFullLineAttrElement(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken, &e))
+	return;
+    mask = e.GOFLAE_base.GOBLAE_mask;
+    GrObjApplyGrObjFullLineAttrElement(&e, gstate);
+
+    if (!(GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_DRAW_FG_LINE) &&
+	mask == SDM_0)
+	return;
+    GrSaveTransform(gstate);
+    if (gdf & GODF_DRAW_WITH_INCREASED_RESOLUTION)
+	@call oself::MSG_GO_DRAW_FG_LINE_HI_RES(df, gdf, gstate);
+    else
+	@call oself::MSG_GO_DRAW_FG_LINE(df, gdf, gstate);
+    GrRestoreTransform(gstate);
+}
+
+/* the wrap area: the PARENT rect for GOWTT_WRAP_AROUND_RECT, else the
+ * clip area (GOWTT_WRAP_AROUND_TIGHTLY) */
+static void
+GrObjDrawDrawWrapAround(optr oself, GStateHandle gstate, DrawFlags df,
+			GrObjDrawFlags gdf)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (WrapType(GrObjInstOf(oself)) == GOWTT_WRAP_AROUND_RECT)
+	@call oself::MSG_GO_DRAW_PARENT_RECT(gstate, TRUE);
+    else
+	GrObjDrawDrawClip(oself, gstate, df, gdf);
+}
+
+/* the clip area through the normal transform (DF_PRINT set) */
+static void
+GrObjDrawDrawClip(optr oself, GStateHandle gstate, DrawFlags df,
+		  GrObjDrawFlags gdf)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+    df |= DF_PRINT;
+    if (gdf & GODF_DRAW_WITH_INCREASED_RESOLUTION)
+	@call oself::MSG_GO_DRAW_CLIP_AREA_HI_RES(df, gdf, gstate);
+    else
+	@call oself::MSG_GO_DRAW_CLIP_AREA(df, gdf, gstate);
+    GrRestoreTransform(gstate);
+}
+
+/*
+ * The quick view (a thin black outline, MSG_GO_DRAW_QUICK_VIEW); FALSE
+ * if the object is edited (it must be seen as it is).  (The asm tested
+ * the chunk handle, not the matrix, for the identity before applying
+ * the normal transform; it is always applied here.)
+ */
+static Boolean
+GrObjDrawDrawQuickView(optr oself, GStateHandle gstate, DrawFlags df,
+		       GrObjDrawFlags gdf)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_tempState & GOTM_EDITED)
+	return FALSE;
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+    GrSetLineWidth(gstate, 0);
+    GrSetLineColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrSetLineMaskSys(gstate, SDM_100);
+    @call oself::MSG_GO_DRAW_QUICK_VIEW(df, gdf, gstate);
+    GrRestoreTransform(gstate);
+    return TRUE;
+}
+
+/*
+ * The background, MSG_GO_DRAW_BG_AREA(_HI_RES) with the background
+ * attributes, unless the area is transparent or (without
+ * GOMOF_DRAW_BG) a solid pattern with a solid mask hides it.
+ */
+static void
+GrObjDrawDrawBackground(optr oself, GStateHandle gstate, DrawFlags df,
+			GrObjDrawFlags gdf)
+{
+    GrObjFullAreaAttrElement e;
+    GrObjAreaAttrInfoRecord info;
+    SysDrawMask mask;
+    PatternType pattern;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGetGrObjFullAreaAttrElement(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken, &e))
+	return;
+    info = e.GOFAAE_base.GOBAAE_areaInfo;
+    mask = e.GOFAAE_base.GOBAAE_mask;
+    pattern = e.GOFAAE_base.GOBAEE_pattern.HP_type;
+
+    if (info & GOAAIR_TRANSPARENT)
+	return;
+    if (!(GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_DRAW_BG) &&
+	pattern == PT_SOLID && mask == SDM_100)
+	return;
+    GrObjApplyBackgroundAttrs(oself, gstate);
+    GrSaveTransform(gstate);
+    if (gdf & GODF_DRAW_WITH_INCREASED_RESOLUTION)
+	@call oself::MSG_GO_DRAW_BG_AREA_HI_RES(df, gdf, gstate);
+    else
+	@call oself::MSG_GO_DRAW_BG_AREA(df, gdf, gstate);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW_BG_AREA, _HI_RES, MSG_GO_DRAW_QUICK_VIEW
+ ***********************************************************************
+ * The defaults: the object's rectangle filled (framed).
+ */
+@extern method GrObjClass, MSG_GO_DRAW_BG_AREA
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrFillRect(gstate, l, t, r, b);
+}
+
+@extern method GrObjClass, MSG_GO_DRAW_BG_AREA_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcIncreasedResolutionCorners(w, h, gstate, &l, &t, &r, &b);
+    GrFillRect(gstate, l, t, r, b);
+}
+
+@extern method GrObjClass, MSG_GO_DRAW_QUICK_VIEW
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrDrawRect(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		GrObjApplyIncreaseResolutionScaleFactor / Decrease...
+ ***********************************************************************/
+void
+GrObjApplyIncreaseResolutionScaleFactor(GStateHandle gstate)
+{
+    WWFixedAsDWord s = ((dword) INCREASE_RESOLUTION_SCALE_FACTOR_INT << 16) |
+		       INCREASE_RESOLUTION_SCALE_FACTOR_FRAC;
+
+    GrApplyScale(gstate, s, s);
+}
+
+void
+GrObjApplyDecreaseResolutionScaleFactor(GStateHandle gstate)
+{
+    WWFixedAsDWord s = (dword) INCREASE_RESOLUTION_FACTOR << 16;
+
+    GrApplyScale(gstate, s, s);
+}
+
+/***********************************************************************
+ *		GrObjCalcIncreasedResolutionCorners / GrObjCalcCorners
+ ***********************************************************************
+ * The gstate translated by (-width/2, -height/2); the rectangle
+ * 0, 0, round(width), round(height) returned (the increased form with
+ * width and height times INCREASE_RESOLUTION_FACTOR first).
+ */
+void
+GrObjCalcIncreasedResolutionCorners(WWFixed width, WWFixed height,
+				    GStateHandle gstate, sword *left,
+				    sword *top, sword *right, sword *bottom)
+{
+    GrObjCalcCorners(GrObjIncreaseResolutionShift(width),
+		     GrObjIncreaseResolutionShift(height),
+		     left, top, right, bottom, gstate);
+}
+
+void _pascal
+GrObjCalcCorners(WWFixed objectWidth, WWFixed objectHeight,
+		 sword *negWidthOver2, sword *negHeightOver2,
+		 sword *posWidthOver2, sword *posHeightOver2,
+		 GStateHandle gstate)
+{
+    WWFixed x, y;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    x = GrObjWWFNeg(GrObjWWFFromI(GrObjWWFToI(objectWidth) >> 1));
+    y = GrObjWWFNeg(GrObjWWFFromI(GrObjWWFToI(objectHeight) >> 1));
+    GrApplyTranslation(gstate, GrObjWWFAsDWord(x), GrObjWWFAsDWord(y));
+    *posWidthOver2 = GrObjRoundWWF(objectWidth);
+    *posHeightOver2 = GrObjRoundWWF(objectHeight);
+    *negWidthOver2 = 0;
+    *negHeightOver2 = 0;
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW_PARENT_RECT
+ ***********************************************************************
+ * The rectangle of the PARENT dimensions about the center, bumped out
+ * by 1 left/right and 2 top/bottom when allowForWrap.
+ */
+@extern method GrObjClass, MSG_GO_DRAW_PARENT_RECT
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    GrSaveTransform(gstate);
+    GrObjApplyTranslationToNormalCenter(oself, gstate);
+    GrObjGetNormalPARENTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    if (allowForWrap) {
+	l = (sword) (l - 1);
+	t = (sword) (t - 2);
+	r = (sword) (r + 1);
+	b = (sword) (b + 2);
+    }
+    GrFillRect(gstate, l, t, r, b);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW_FG_GRADIENT_AREA(_HI_RES)
+ ***********************************************************************
+ * The gradient clipped to the object's clip area.
+ */
+@extern method GrObjClass, MSG_GO_DRAW_FG_GRADIENT_AREA,
+		MSG_GO_DRAW_FG_GRADIENT_AREA_HI_RES
+{
+    GrObjGradientType type;
+
+    (void) pself;
+    (void) message;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    type = GrObjGetGradientType(oself);
+    if (type == GOGT_NONE || type > GOGT_RADIAL_ELLIPSE)
+	return;
+    GrSaveState(gstate);
+    GrObjDrawGradientClipToShape(oself, gstate, drawFlags, grobjDrawFlags);
+    if (grobjDrawFlags & GODF_DRAW_WITH_INCREASED_RESOLUTION)
+	GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjDrawGradient(oself, gstate, grobjDrawFlags, type);
+    GrRestoreState(gstate);
+}
+
+/* the clip path set to the object's clip area (drawn with DF_PRINT so
+ * that no selection is highlighted) */
+static void
+GrObjDrawGradientClipToShape(optr oself, GStateHandle gstate, DrawFlags df,
+			     GrObjDrawFlags gdf)
+{
+    GrBeginPath(gstate, PCT_REPLACE);
+    if (gdf & GODF_DRAW_WITH_INCREASED_RESOLUTION)
+	@call oself::MSG_GO_DRAW_CLIP_AREA_HI_RES(df | DF_PRINT, gdf,
+						  gstate);
+    else
+	@call oself::MSG_GO_DRAW_CLIP_AREA(df | DF_PRINT, gdf, gstate);
+    GrEndPath(gstate);
+    GrSetWinClipPath(gstate, PCT_INTERSECTION, ODD_EVEN);
+}
+
+/* the gradient routine of the type */
+static void
+GrObjDrawGradient(optr oself, GStateHandle gstate, GrObjDrawFlags gdf,
+		  GrObjGradientType type)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (type == GOGT_NONE)
+	return;
+    if (type == GOGT_RADIAL_RECT || type == GOGT_RADIAL_ELLIPSE)
+	GrObjDrawRadialGradient(oself, gstate, gdf, type);
+    else
+	GrObjDrawLinearGradient(oself, gstate, gdf, type);
+}
+
+/*
+ * The state of a gradient fill (the asm's GradientData stack frame).
+ * A BBFixed colour (BBFixedColor) is kept as the word the asm added:
+ * int in the high byte, frac in the low.
+ */
+typedef struct {
+    byte	r, g, b;
+} GradientRGB;
+
+typedef struct {
+    RectWWFixed		GD_boundingRect;
+    RectWWFixed		GD_intervalRect;
+    GradientRGB		GD_startColor;
+    GradientRGB		GD_endColor;
+    GrObjGradientType	GD_type;
+    GrObjDrawFlags	GD_grobjDrawFlags;
+    word		GD_requestedIntervals;
+    word		GD_actualIntervals;
+    WWFixed		GD_intervalWidth;
+    WWFixed		GD_intervalHeight;
+    WWFixed		GD_intervalDeltaWidth;
+    WWFixed		GD_intervalDeltaHeight;
+    word		GD_colorDeltas[3];	/* red, green, blue */
+    word		GD_currentColor[3];
+} GradientData;
+
+static void GrObjCalcGradientBoundingRect(optr oself, GradientData *gd);
+static void GrObjGetGradientColors(optr oself, GradientData *gd);
+static void GrObjCalcActualIntervals(GradientData *gd);
+static void GrObjCalcColorDeltas(GradientData *gd);
+
+/* (x - y).0 / d.0 with the kernel's division (0 on an overflow) */
+static WWFixed
+DivWWF(WWFixed dividend, word divisor)
+{
+    return GrObjWWFFromDWord(GrSDivWWFixed(GrObjWWFAsDWord(dividend),
+					   (dword) divisor << 16));
+}
+
+/* GrFillRect / GrFillEllipse of the rounded interval rect */
+static void
+GrObjDrawIntervalRect(GStateHandle gstate, const GradientData *gd)
+{
+    GrFillRect(gstate, GrObjRoundWWF(gd->GD_intervalRect.RWWF_left),
+	       GrObjRoundWWF(gd->GD_intervalRect.RWWF_top),
+	       GrObjRoundWWF(gd->GD_intervalRect.RWWF_right),
+	       GrObjRoundWWF(gd->GD_intervalRect.RWWF_bottom));
+}
+
+static void
+GrObjDrawRadialIntervalEllipse(GStateHandle gstate, const GradientData *gd)
+{
+    GrFillEllipse(gstate, GrObjRoundWWF(gd->GD_intervalRect.RWWF_left),
+		  GrObjRoundWWF(gd->GD_intervalRect.RWWF_top),
+		  GrObjRoundWWF(gd->GD_intervalRect.RWWF_right),
+		  GrObjRoundWWF(gd->GD_intervalRect.RWWF_bottom));
+}
+
+/* the next interval colour: the deltas added; at the last interval
+ * the asm stored the end blue (with frac 0) into all three (each
+ * "mov ah" overwrote the last), kept: GrObjApplyIntervalColor takes
+ * the end colour itself then */
+static void
+GrObjAdvanceIntervalColor(GradientData *gd)
+{
+    word i, v;
+
+    if (gd->GD_actualIntervals == 1) {
+	v = (word) gd->GD_endColor.b << 8;
+	for (i = 0; i < 3; i++)
+	    gd->GD_currentColor[i] = v;
+	return;
+    }
+    for (i = 0; i < 3; i++)
+	gd->GD_currentColor[i] =
+		(word) (gd->GD_currentColor[i] + gd->GD_colorDeltas[i]);
+}
+
+/* the current colour (rounded on the frac's top bit) as the area
+ * colour; the end colour at the last interval */
+static void
+GrObjApplyIntervalColor(GStateHandle gstate, const GradientData *gd)
+{
+    byte c[3];
+    word i, v;
+
+    if (gd->GD_actualIntervals == 1) {
+	c[0] = gd->GD_endColor.r;
+	c[1] = gd->GD_endColor.g;
+	c[2] = gd->GD_endColor.b;
+    } else {
+	for (i = 0; i < 3; i++) {
+	    v = gd->GD_currentColor[i];
+	    c[i] = (byte) ((v >> 8) + ((v & 0x80) ? 1 : 0));
+	}
+    }
+    GrSetAreaColor(gstate, CF_RGB, c[0], c[1], c[2]);
+}
+
+/* the interval rect moved by the interval deltas */
+static void
+GrObjAdvanceIntervalRect(GradientData *gd)
+{
+    RectWWFixed *r = &gd->GD_intervalRect;
+
+    r->RWWF_left = GrObjWWFAdd(r->RWWF_left, gd->GD_intervalDeltaWidth);
+    r->RWWF_right = GrObjWWFAdd(r->RWWF_right, gd->GD_intervalDeltaWidth);
+    r->RWWF_top = GrObjWWFAdd(r->RWWF_top, gd->GD_intervalDeltaHeight);
+    r->RWWF_bottom = GrObjWWFAdd(r->RWWF_bottom, gd->GD_intervalDeltaHeight);
+}
+
+/* at the last interval: right and bottom not beyond the bounding rect */
+static void
+GrObjTrimIntervalRect(GradientData *gd)
+{
+    if (gd->GD_actualIntervals != 1)
+	return;
+    gd->GD_intervalRect.RWWF_right = gd->GD_boundingRect.RWWF_right;
+    gd->GD_intervalRect.RWWF_bottom = gd->GD_boundingRect.RWWF_bottom;
+}
+
+/***********************************************************************
+ *		GrObjDrawLinearGradient
+ ***********************************************************************
+ * GOGT_LEFT_TO_RIGHT, GOGT_TOP_TO_BOTTOM: a series of rectangles.
+ */
+static void
+GrObjDrawLinearGradient(optr oself, GStateHandle gstate,
+			GrObjDrawFlags gdf, GrObjGradientType type)
+{
+    GradientData gd;
+    RectWWFixed *br = &gd.GD_boundingRect;
+
+    if (type != GOGT_LEFT_TO_RIGHT && type != GOGT_TOP_TO_BOTTOM)
+	return;
+
+    /* GrObjInitGradientData */
+    ECGrObjCheckLMemObject(oself);
+    memset(&gd, 0, sizeof(gd));
+    gd.GD_grobjDrawFlags = gdf;
+    gd.GD_type = type;
+    GrObjCalcGradientBoundingRect(oself, &gd);
+    /* GrObjCalcIntervalDimensions */
+    if (gd.GD_type == GOGT_LEFT_TO_RIGHT) {
+	gd.GD_intervalHeight = GrObjWWFSub(br->RWWF_bottom, br->RWWF_top);
+	gd.GD_intervalWidth.WWF_int = 0;
+	gd.GD_intervalWidth.WWF_frac = 0;
+    } else {
+	gd.GD_intervalWidth = GrObjWWFSub(br->RWWF_right, br->RWWF_left);
+	gd.GD_intervalHeight.WWF_int = 0;
+	gd.GD_intervalHeight.WWF_frac = 0;
+    }
+    gd.GD_requestedIntervals = GrObjGetNumberOfGradientIntervals(oself);
+    GrObjGetGradientColors(oself, &gd);
+    GrObjCalcActualIntervals(&gd);
+    GrObjCalcColorDeltas(&gd);
+    /* GrObjCalcIntervalDeltas */
+    if (gd.GD_type == GOGT_LEFT_TO_RIGHT) {
+	gd.GD_intervalDeltaWidth = DivWWF(GrObjWWFSub(br->RWWF_right,
+						      br->RWWF_left),
+					  gd.GD_actualIntervals);
+	gd.GD_intervalDeltaHeight.WWF_int = 0;
+	gd.GD_intervalDeltaHeight.WWF_frac = 0;
+    } else {
+	gd.GD_intervalDeltaHeight = DivWWF(GrObjWWFSub(br->RWWF_bottom,
+						       br->RWWF_top),
+					   gd.GD_actualIntervals);
+	gd.GD_intervalDeltaWidth.WWF_int = 0;
+	gd.GD_intervalDeltaWidth.WWF_frac = 0;
+    }
+    /* GrObjInitIntervalRect */
+    gd.GD_intervalRect.RWWF_left = br->RWWF_left;
+    gd.GD_intervalRect.RWWF_right =
+	GrObjWWFAdd(GrObjWWFAdd(br->RWWF_left, gd.GD_intervalWidth),
+		    gd.GD_intervalDeltaWidth);
+    gd.GD_intervalRect.RWWF_top = br->RWWF_top;
+    gd.GD_intervalRect.RWWF_bottom =
+	GrObjWWFAdd(GrObjWWFAdd(br->RWWF_top, gd.GD_intervalHeight),
+		    gd.GD_intervalDeltaHeight);
+
+    /* an object of no width or height has 0 intervals (0xffff rects
+     * otherwise) */
+    if (!gd.GD_actualIntervals)
+	return;
+    GrObjApplyIntervalColor(gstate, &gd);
+    for (;;) {
+	GrObjDrawIntervalRect(gstate, &gd);
+	if (!--gd.GD_actualIntervals)
+	    break;
+	GrObjAdvanceIntervalRect(&gd);
+	GrObjTrimIntervalRect(&gd);
+	GrObjAdvanceIntervalColor(&gd);
+	GrObjApplyIntervalColor(gstate, &gd);
+    }
+}
+
+/*
+ * GD_boundingRect: -w/2, -h/2, w/2, h/2 of the normal OBJECT
+ * dimensions, times INCREASE_RESOLUTION_FACTOR for high resolution.
+ */
+static void
+GrObjCalcGradientBoundingRect(optr oself, GradientData *gd)
+{
+    WWFixed w, h;
+
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    if (gd->GD_grobjDrawFlags & GODF_DRAW_WITH_INCREASED_RESOLUTION) {
+	w = GrObjIncreaseResolutionShift(w);
+	h = GrObjIncreaseResolutionShift(h);
+    }
+    w = GrObjWWFFromI(GrObjWWFToI(w) >> 1);
+    gd->GD_boundingRect.RWWF_right = w;
+    gd->GD_boundingRect.RWWF_left = GrObjWWFNeg(w);
+    h = GrObjWWFFromI(GrObjWWFToI(h) >> 1);
+    gd->GD_boundingRect.RWWF_bottom = h;
+    gd->GD_boundingRect.RWWF_top = GrObjWWFNeg(h);
+}
+
+/* the start and end colours; the current colour = the start */
+static void
+GrObjGetGradientColors(optr oself, GradientData *gd)
+{
+    RGBValue c;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetStartingGradientColor(oself, &c);
+    gd->GD_startColor.r = c.RGB_red;
+    gd->GD_startColor.g = c.RGB_green;
+    gd->GD_startColor.b = c.RGB_blue;
+    gd->GD_currentColor[0] = (word) c.RGB_red << 8;
+    gd->GD_currentColor[1] = (word) c.RGB_green << 8;
+    gd->GD_currentColor[2] = (word) c.RGB_blue << 8;
+    GrObjGetEndingGradientColor(oself, &c);
+    gd->GD_endColor.r = c.RGB_red;
+    gd->GD_endColor.g = c.RGB_green;
+    gd->GD_endColor.b = c.RGB_blue;
+}
+
+/*
+ * GD_actualIntervals: the requested ones, at most the largest change
+ * of a colour byte + 1 and, for the linear types, the width (height)
+ * in pixels of the bounding rect.
+ */
+static void
+GrObjCalcActualIntervals(GradientData *gd)
+{
+    word cx, dx, bx;
+    WWFixed d;
+
+    cx = (word) (gd->GD_endColor.r - gd->GD_startColor.r);
+    if (gd->GD_endColor.r < gd->GD_startColor.r)
+	cx = (word) -cx;
+    dx = (word) (gd->GD_endColor.g - gd->GD_startColor.g);
+    if (gd->GD_endColor.g < gd->GD_startColor.g)
+	dx = (word) -dx;
+    if (cx <= dx)
+	cx = dx;
+    dx = (word) (gd->GD_endColor.b - gd->GD_startColor.b);
+    if (gd->GD_endColor.b < gd->GD_startColor.b)
+	dx = (word) -dx;
+    if (cx <= dx)
+	cx = dx;
+
+    cx++;
+    dx = gd->GD_requestedIntervals;
+    if (cx <= dx)
+	dx = cx;
+
+    if (gd->GD_type != GOGT_RADIAL_RECT &&
+	gd->GD_type != GOGT_RADIAL_ELLIPSE) {
+	if (gd->GD_type == GOGT_LEFT_TO_RIGHT)
+	    d = GrObjWWFSub(gd->GD_boundingRect.RWWF_right,
+			    gd->GD_boundingRect.RWWF_left);
+	else
+	    d = GrObjWWFSub(gd->GD_boundingRect.RWWF_bottom,
+			    gd->GD_boundingRect.RWWF_top);
+	bx = (word) d.WWF_int;
+	if ((sword) bx < 0)
+	    bx = (word) -bx;
+	if (gd->GD_grobjDrawFlags & GODF_DRAW_WITH_INCREASED_RESOLUTION)
+	    bx >>= INCREASE_RESOLUTION_SHIFT;
+	if (bx < dx)
+	    dx = bx;
+    }
+    gd->GD_actualIntervals = dx;
+}
+
+/* the colour deltas: (end - start) / (actual - 1), as BBFixed (the int
+ * byte from the low int byte, the frac from the high frac byte) */
+static void
+GrObjCalcColorDeltas(GradientData *gd)
+{
+    word n = (word) (gd->GD_actualIntervals - 1);
+    const byte s[3] = {gd->GD_startColor.r, gd->GD_startColor.g,
+		       gd->GD_startColor.b};
+    const byte e[3] = {gd->GD_endColor.r, gd->GD_endColor.g,
+		       gd->GD_endColor.b};
+    WWFixed q, d;
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	d.WWF_int = (sword) (word) (e[i] - s[i]);
+	d.WWF_frac = 0;
+	q = DivWWF(d, n);
+	gd->GD_colorDeltas[i] = (word) (((word) (byte) q.WWF_int << 8) |
+					(q.WWF_frac >> 8));
+    }
+}
+
+/***********************************************************************
+ *		GrObjDrawArrowhead / GrObjGetArrowheadPoints
+ ***********************************************************************/
+
+/* the asm's ArrowheadData */
+typedef struct {
+    Point			AD_startLinePoint;
+    Point			AD_endLinePoint;
+    GrObjLineAttrInfoRecord	AD_lineInfo;
+    byte			AD_deflectionAngle;
+    byte			AD_length;
+    Point			AD_startArrowheadPoint;
+    Point			AD_endArrowheadPoint;
+} ArrowheadData;
+
+/* the line attributes' arrowhead info, length and angle */
+static void
+GrObjInitArrowheadDataCommon(optr oself, ArrowheadData *ad)
+{
+    ECGrObjCheckLMemObject(oself);
+    ad->AD_lineInfo = GrObjGetArrowheadInfo(oself, &ad->AD_length,
+					    &ad->AD_deflectionAngle);
+}
+
+/* one branch end: length at angle (degrees), y up */
+static void
+GrObjCalcArrowheadPoint(sword angle, word length, sword *x, sword *y)
+{
+    WWFixedAsDWord len = (dword) length << 16, a = (dword) (word) angle << 16;
+    WWFixedAsDWord c, s;
+
+    c = GrQuickCosine(a);
+    *x = GrObjRoundWWF(GrObjWWFFromDWord(GrMulWWFixed(c, len)));
+    s = GrQuickSine(a);
+    s = GrObjWWFAsDWord(GrObjWWFNeg(GrObjWWFFromDWord(s)));
+    *y = GrObjRoundWWF(GrObjWWFFromDWord(GrMulWWFixed(s, len)));
+}
+
+/*
+ * The two branch ends: the line angle (when GrObjCalcLineAngle fails
+ * the asm went on with what was in dx:cx, the end point's y.x, kept)
+ * plus and minus the deflection, from the start point.
+ */
+static void
+GrObjCalcArrowheadPoints(ArrowheadData *ad)
+{
+    WWFixed angle;
+    sword lineAngle, defl, x, y;
+    word length;
+
+    angle.WWF_int = ad->AD_endLinePoint.P_y;
+    angle.WWF_frac = (word) ad->AD_endLinePoint.P_x;
+    GrObjCalcLineAngle(ad->AD_startLinePoint.P_x, ad->AD_startLinePoint.P_y,
+		       ad->AD_endLinePoint.P_x, ad->AD_endLinePoint.P_y,
+		       &angle);
+    lineAngle = GrObjRoundWWF(angle);
+    defl = (sbyte) ad->AD_deflectionAngle;
+    length = ad->AD_length;
+
+    GrObjCalcArrowheadPoint((sword) (lineAngle + defl), length, &x, &y);
+    ad->AD_startArrowheadPoint.P_x = (sword) (x + ad->AD_startLinePoint.P_x);
+    ad->AD_startArrowheadPoint.P_y = (sword) (y + ad->AD_startLinePoint.P_y);
+    GrObjCalcArrowheadPoint((sword) (lineAngle - defl), length, &x, &y);
+    ad->AD_endArrowheadPoint.P_x = (sword) (x + ad->AD_startLinePoint.P_x);
+    ad->AD_endArrowheadPoint.P_y = (sword) (y + ad->AD_startLinePoint.P_y);
+}
+
+/* the arrowhead: a polyline, or (filled) a filled and framed polygon
+ * with the area attributes or the line's colour and mask */
+static void
+GrObjDrawOneArrowhead(GStateHandle gstate, const ArrowheadData *ad)
+{
+    Point pts[3];
+    RGBColorAsDWord rgb;
+    DrawMask dm;
+    GraphicPattern gp;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    /* a small miter limit: most arrowheads get a point that does not
+     * stick out far */
+    GrSetMiterLimit(gstate, (dword) 10 << 16);
+    GrSetLineStyle(gstate, LS_SOLID, 0, NULL, 0);
+
+    pts[0] = ad->AD_endArrowheadPoint;
+    pts[1] = ad->AD_startLinePoint;
+    pts[2] = ad->AD_startArrowheadPoint;
+    if (!(ad->AD_lineInfo & GOLAIR_ARROWHEAD_FILLED)) {
+	GrDrawPolyline(gstate, pts, 3);
+	return;
+    }
+    if (!(ad->AD_lineInfo & GOLAIR_ARROWHEAD_FILL_WITH_AREA_ATTRIBUTES)) {
+	/* the fill follows the line attributes */
+	rgb = GrGetLineColor(gstate);
+	GrSetAreaColor(gstate, CF_RGB, RGB_RED(rgb), RGB_GREEN(rgb),
+		       RGB_BLUE(rgb));
+	GrSetAreaMaskSys(gstate, GrGetLineMask(gstate, &dm));
+	gp.HP_type = PT_SOLID;
+	gp.HP_data = 0;
+	GrSetAreaPattern(gstate, gp);
+    }
+    GrFillPolygon(gstate, ODD_EVEN, pts, 3);
+    GrDrawPolygon(gstate, pts, 3);
+}
+
+void
+GrObjDrawArrowhead(optr oself, GStateHandle gstate, sword x1, sword y1,
+		   sword x2, sword y2)
+{
+    ArrowheadData ad;
+
+    ECGrObjCheckLMemObject(oself);
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    ad.AD_startLinePoint.P_x = x1;
+    ad.AD_startLinePoint.P_y = y1;
+    ad.AD_endLinePoint.P_x = x2;
+    ad.AD_endLinePoint.P_y = y2;
+    GrObjInitArrowheadDataCommon(oself, &ad);
+    GrObjCalcArrowheadPoints(&ad);
+    GrObjDrawOneArrowhead(gstate, &ad);
+}
+
+void
+GrObjGetArrowheadPoints(optr oself, sword x1, sword y1, sword x2, sword y2,
+			Point *p1, Point *p2)
+{
+    ArrowheadData ad;
+
+    ECGrObjCheckLMemObject(oself);
+    ad.AD_startLinePoint.P_x = x1;
+    ad.AD_startLinePoint.P_y = y1;
+    ad.AD_endLinePoint.P_x = x2;
+    ad.AD_endLinePoint.P_y = y2;
+    GrObjInitArrowheadDataCommon(oself, &ad);
+    GrObjCalcArrowheadPoints(&ad);
+    *p1 = ad.AD_startArrowheadPoint;
+    *p2 = ad.AD_endArrowheadPoint;
+}
+
+/***********************************************************************
+ *		GrObjDrawRadialGradient
+ ***********************************************************************
+ * GOGT_RADIAL_RECT, GOGT_RADIAL_ELLIPSE: a rectangle for the corners,
+ * then shrinking rectangles or ellipses.  (No test for 0 intervals, as
+ * the asm: the counter wraps.)
+ */
+static void
+GrObjDrawRadialGradient(optr oself, GStateHandle gstate,
+			GrObjDrawFlags gdf, GrObjGradientType type)
+{
+    GradientData gd;
+    RectWWFixed *br = &gd.GD_boundingRect;
+    word n2;
+
+    if (type != GOGT_RADIAL_RECT && type != GOGT_RADIAL_ELLIPSE)
+	return;
+
+    /* GrObjInitRadialGradientData */
+    ECGrObjCheckLMemObject(oself);
+    memset(&gd, 0, sizeof(gd));
+    gd.GD_grobjDrawFlags = gdf;
+    gd.GD_type = type;
+    GrObjCalcGradientBoundingRect(oself, &gd);
+    gd.GD_requestedIntervals = GrObjGetNumberOfGradientIntervals(oself);
+    GrObjGetGradientColors(oself, &gd);
+    GrObjCalcActualIntervals(&gd);
+    GrObjCalcColorDeltas(&gd);
+    /* GrObjCalcRadialIntervalDeltas */
+    n2 = (word) (gd.GD_actualIntervals << 1);
+    gd.GD_intervalDeltaWidth = DivWWF(GrObjWWFSub(br->RWWF_right,
+						  br->RWWF_left), n2);
+    gd.GD_intervalDeltaHeight = DivWWF(GrObjWWFSub(br->RWWF_bottom,
+						   br->RWWF_top), n2);
+    /* GrObjInitRadialIntervalRect */
+    gd.GD_intervalRect = *br;
+
+    /* the first: a rectangle to fill in the corners */
+    GrObjApplyIntervalColor(gstate, &gd);
+    GrObjDrawIntervalRect(gstate, &gd);
+    while (--gd.GD_actualIntervals) {
+	/* GrObjAdvanceRadialIntervalRect */
+	gd.GD_intervalRect.RWWF_left =
+	    GrObjWWFAdd(gd.GD_intervalRect.RWWF_left,
+			gd.GD_intervalDeltaWidth);
+	gd.GD_intervalRect.RWWF_right =
+	    GrObjWWFSub(gd.GD_intervalRect.RWWF_right,
+			gd.GD_intervalDeltaWidth);
+	gd.GD_intervalRect.RWWF_top =
+	    GrObjWWFAdd(gd.GD_intervalRect.RWWF_top,
+			gd.GD_intervalDeltaHeight);
+	gd.GD_intervalRect.RWWF_bottom =
+	    GrObjWWFSub(gd.GD_intervalRect.RWWF_bottom,
+			gd.GD_intervalDeltaHeight);
+	GrObjAdvanceIntervalColor(&gd);
+	GrObjApplyIntervalColor(gstate, &gd);
+	if (type == GOGT_RADIAL_RECT)
+	    GrObjDrawIntervalRect(gstate, &gd);
+	else
+	    GrObjDrawRadialIntervalEllipse(gstate, &gd);
+    }
+}

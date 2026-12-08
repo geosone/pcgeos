@@ -1,0 +1,759 @@
+/*
+ * arc.goc -- after arc.asm: ArcClass, an arc of a circle of AI_radius
+ * centered on 0,0 from AI_startAngle to AI_endAngle (counter-clockwise
+ * degrees), drawn through its three points and scaled to the object;
+ * its bounds, angle and close type changes with undo, flips and the
+ * transfer of its data.
+ */
+@include "grobjInt.goh"
+
+/* 50.0 */
+#define DEFAULT_ARC_RADIUS_INT	50
+
+/* ArcBasicInit as DOS16 stores it in the transfer item (38 bytes; the
+ * C ArcCloseType is an enum) */
+typedef struct GROBJ_PACKED {
+    word		ABI_arcCloseType;
+    WWFixed		ABI_startAngle;
+    WWFixed		ABI_endAngle;
+    PointWWFixed	ABI_startPoint;
+    PointWWFixed	ABI_endPoint;
+    PointWWFixed	ABI_midPoint;
+    WWFixed		ABI_radius;
+} ArcBasicInitDOS16;
+
+static void ArcCalcThreePoints(optr oself);
+static void ArcCalcBounds(optr oself, RectWWFixed *rect);
+static void ArcCompensateAnglesForFlips(optr oself);
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECArcCheckLMemObject
+ ***********************************************************************/
+static void
+ECArcCheckLMemObject(optr oself)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, &ArcClass),
+		OBJECT_NOT_A_DRAW_OBJECT);
+}
+#else
+#define ECArcCheckLMemObject(o)
+#endif
+
+/***********************************************************************
+ *		ArcMetaInitialize
+ ***********************************************************************
+ * MSG_META_INITIALIZE: a pie from 270 to 360 degrees of radius 50,
+ * resized multiplicatively; no handle bounds for the trivial reject.
+ */
+@extern method ArcClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = ArcInstOf(oself);
+    pself->GOI_msgOptFlags |= GOMOF_GET_DWF_SELECTION_HANDLE_BOUNDS;
+    pself->AI_startAngle.WWF_int = 270;
+    pself->AI_startAngle.WWF_frac = 0;
+    pself->AI_endAngle.WWF_int = 360;
+    pself->AI_endAngle.WWF_frac = 0;
+    pself->AI_arcCloseType = ACT_PIE;
+    pself->AI_radius.WWF_int = DEFAULT_ARC_RADIUS_INT;
+    pself->AI_radius.WWF_frac = 0;
+    pself->GOI_attrFlags |= GOAF_MULTIPLICATIVE_RESIZE;
+    ArcCalcThreePoints(oself);
+}
+
+/***********************************************************************
+ *		ArcGetBoundingRectDWFixed
+ ***********************************************************************
+ * MSG_GO_GET_BOUNDING_RECTDWFIXED: the bounds of the path plus the line
+ * width.
+ */
+@extern method ArcClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    (void) pself;
+    GrObjGetBoundingRectDWFixedFromPath(oself, retValue);
+    GrObjAdjustRectDWFixedByLineWidth(oself, &retValue->BRD_rect);
+}
+
+/***********************************************************************
+ *		ArcCalcBoundsCenter / ArcCalcTranslationToArcCenter
+ ***********************************************************************
+ * The center of the arc's bounds ((right - left) / 2 + left, the half
+ * an unsigned shift), and its negation.
+ */
+static void
+ArcCalcBoundsCenter(optr oself, PointWWFixed *center)
+{
+    RectWWFixed r;
+
+    ECArcCheckLMemObject(oself);
+    ArcCalcBounds(oself, &r);
+    center->PF_x = GrObjWWFAdd(GrObjWWFFromI((sdword) ((dword)
+			GrObjWWFToI(GrObjWWFSub(r.RWWF_right,
+						r.RWWF_left)) >> 1)),
+			r.RWWF_left);
+    center->PF_y = GrObjWWFAdd(GrObjWWFFromI((sdword) ((dword)
+			GrObjWWFToI(GrObjWWFSub(r.RWWF_bottom,
+						r.RWWF_top)) >> 1)),
+			r.RWWF_top);
+}
+
+static void
+ArcCalcTranslationToArcCenter(optr oself, PointWWFixed *trans)
+{
+    ECArcCheckLMemObject(oself);
+    ArcCalcBoundsCenter(oself, trans);
+    trans->PF_x = GrObjWWFNeg(trans->PF_x);
+    trans->PF_y = GrObjWWFNeg(trans->PF_y);
+}
+
+/***********************************************************************
+ *		ArcGetArcCenterInPARENT
+ ***********************************************************************
+ * The center of the arc's bounds (OBJECT, sign extended) in PARENT
+ * coords.
+ */
+static void
+ArcGetArcCenterInPARENT(optr oself, PointDWFixed *point)
+{
+    PointWWFixed c;
+
+    ArcCalcBoundsCenter(oself, &c);
+    point->PDF_x.DWF_int = c.PF_x.WWF_int;
+    point->PDF_x.DWF_frac = c.PF_x.WWF_frac;
+    point->PDF_y.DWF_int = c.PF_y.WWF_int;
+    point->PDF_y.DWF_frac = c.PF_y.WWF_frac;
+    GrObjConvertNormalOBJECTToPARENT(oself, point);
+}
+
+/***********************************************************************
+ *		ArcSetOBJECTDimensionsFromArcBounds
+ ***********************************************************************
+ * The OBJECT dimensions are those of the arc's bounds.
+ */
+static void
+ArcSetOBJECTDimensionsFromArcBounds(optr oself)
+{
+    RectWWFixed r;
+
+    ECArcCheckLMemObject(oself);
+    ArcCalcBounds(oself, &r);
+    GrObjSetNormalOBJECTDimensions(oself,
+				   GrObjWWFSub(r.RWWF_right, r.RWWF_left),
+				   GrObjWWFSub(r.RWWF_bottom, r.RWWF_top));
+}
+
+/***********************************************************************
+ *		ArcInitBasicData
+ ***********************************************************************
+ * MSG_GO_INIT_BASIC_DATA: the superclass, then the transform scaled
+ * from the arc's circle to the passed ellipse (both centered on 0,0)
+ * and centered on the center of the arc's bounds; the dimensions from
+ * those bounds.
+ */
+@extern method ArcClass, MSG_GO_INIT_BASIC_DATA
+{
+    GrObjScaleData scale;
+    ObjectTransform *ot;
+    WWFixedAsDWord diameter;
+    PointDWFixed center;
+
+    @callsuper();
+    pself = ArcInstOf(oself);
+    EC_ERROR_IF(!pself->GOI_normalTransform,
+		NORMAL_TRANSFORM_DOESNT_EXIST);
+    ot = GrObjNormalTransformOf(oself);
+    diameter = (dword) GrObjWWFToI(pself->AI_radius) << 1;
+    scale.GOSD_xScale = GrObjWWFFromDWord(GrSDivWWFixed(
+			GrObjWWFAsDWord(ot->OT_width), diameter));
+    scale.GOSD_yScale = GrObjWWFFromDWord(GrSDivWWFixed(
+			GrObjWWFAsDWord(ot->OT_height), diameter));
+    GrObjScaleNormalRelativeOBJECT(oself, &scale, HANDLE_CENTER);
+
+    ArcGetArcCenterInPARENT(oself, &center);
+    GrObjSetNormalCenter(oself, &center);
+    ArcSetOBJECTDimensionsFromArcBounds(oself);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+}
+
+/***********************************************************************
+ *		ArcCalcPointFromAngle
+ ***********************************************************************
+ * The point of the circle at angle: (cos * r, -(sin * r)) (the y
+ * negated for the graphics system).
+ */
+static void
+ArcCalcPointFromAngle(optr oself, WWFixed angle, PointWWFixed *point)
+{
+    WWFixedAsDWord r;
+
+    ECArcCheckLMemObject(oself);
+    r = GrObjWWFAsDWord(ArcInstOf(oself)->AI_radius);
+    point->PF_x = GrObjWWFFromDWord(GrMulWWFixed(
+			GrQuickCosine(GrObjWWFAsDWord(angle)), r));
+    point->PF_y = GrObjWWFNeg(GrObjWWFFromDWord(GrMulWWFixed(
+			GrQuickSine(GrObjWWFAsDWord(angle)), r)));
+}
+
+/***********************************************************************
+ *		ArcCalcMidAngle
+ ***********************************************************************
+ * The angle half way from start to end counter-clockwise: both
+ * normalized, end + 360 if it is not above start, then
+ * (end - start) / 2 (unsigned shift) + start.
+ */
+static WWFixed
+ArcCalcMidAngle(WWFixed start, WWFixed end)
+{
+    WWFixed d;
+
+    start = GrObjNormalizeDegrees(start);
+    end = GrObjNormalizeDegrees(end);
+    if (GrObjWWFToI(end) <= GrObjWWFToI(start))
+	end.WWF_int = (sword) (end.WWF_int + 360);
+    d = GrObjWWFSub(end, start);
+    d = GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(d) >> 1));
+    return GrObjWWFAdd(d, start);
+}
+
+/***********************************************************************
+ *		ArcCalcThreePoints
+ ***********************************************************************
+ * AI_startPoint, AI_endPoint and AI_midPoint from the angles.
+ */
+static void
+ArcCalcThreePoints(optr oself)
+{
+    PointWWFixed p;
+    WWFixed mid;
+    ArcInstance *ai;
+
+    ECArcCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ArcCalcPointFromAngle(oself, ArcInstOf(oself)->AI_startAngle, &p);
+    ArcInstOf(oself)->AI_startPoint = p;
+    ArcCalcPointFromAngle(oself, ArcInstOf(oself)->AI_endAngle, &p);
+    ArcInstOf(oself)->AI_endPoint = p;
+    ai = ArcInstOf(oself);
+    mid = ArcCalcMidAngle(ai->AI_startAngle, ai->AI_endAngle);
+    ArcCalcPointFromAngle(oself, mid, &p);
+    ArcInstOf(oself)->AI_midPoint = p;
+}
+
+/***********************************************************************
+ *		ArcSetupThreePointArcParams
+ ***********************************************************************/
+static void
+ArcSetupThreePointArcParams(optr oself, ThreePointArcParams *tpap)
+{
+    ArcInstance *ai = ArcInstOf(oself);
+
+    tpap->TPAP_point1 = ai->AI_startPoint;
+    tpap->TPAP_point2 = ai->AI_midPoint;
+    tpap->TPAP_point3 = ai->AI_endPoint;
+    tpap->TPAP_close = (ArcCloseType) ai->AI_arcCloseType;
+}
+
+/* the gstate translated to the arc's center and the arc's parameters */
+static void
+ArcPrepareDraw(optr oself, GStateHandle gstate, ThreePointArcParams *tpap)
+{
+    PointWWFixed t;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    ArcCalcTranslationToArcCenter(oself, &t);
+    GrApplyTranslation(gstate, GrObjWWFAsDWord(t.PF_x),
+		       GrObjWWFAsDWord(t.PF_y));
+    ArcSetupThreePointArcParams(oself, tpap);
+}
+
+/***********************************************************************
+ *		ArcDrawSpriteLine
+ ***********************************************************************
+ * MSG_GO_DRAW_SPRITE_LINE(_HI_RES): the arc (no increased resolution).
+ */
+@extern method ArcClass, MSG_GO_DRAW_SPRITE_LINE,
+		MSG_GO_DRAW_SPRITE_LINE_HI_RES
+{
+    ThreePointArcParams tpap;
+
+    (void) pself;
+    ArcPrepareDraw(oself, gstate, &tpap);
+    GrDrawArc3Point(gstate, &tpap);
+}
+
+/***********************************************************************
+ *		ArcGenerateUndoReplaceArcGeometryInstanceDataAction
+ ***********************************************************************
+ * The ArcBasicInit part of the instance data into a DB item of the
+ * undo file; the VM chain action MSG_ARC_UNDO_REPLACE_ARC_GEOMETRY_
+ * INSTANCE_DATA.  Not kept: the asm's free message (di) was what the
+ * copy left there; no free notification is asked for, MSG_META_DUMMY
+ * here.
+ */
+static void
+ArcGenerateUndoReplaceArcGeometryInstanceDataAction(optr oself)
+{
+    DBGroup group;
+    DBItem item;
+    VMFileHandle file;
+    ArcBasicInit *dst;
+    ArcInstance *ai;
+
+    ECArcCheckLMemObject(oself);
+    file = GrObjGlobalAllocUndoDBItem(sizeof(ArcBasicInit), &group, &item);
+    dst = DBLock(file, group, item);
+    ai = ArcInstOf(oself);
+    dst->ABI_arcCloseType = (ArcCloseType) ai->AI_arcCloseType;
+    dst->ABI_startAngle = ai->AI_startAngle;
+    dst->ABI_endAngle = ai->AI_endAngle;
+    dst->ABI_startPoint = ai->AI_startPoint;
+    dst->ABI_endPoint = ai->AI_endPoint;
+    dst->ABI_midPoint = ai->AI_midPoint;
+    dst->ABI_radius = ai->AI_radius;
+    DBDirty(dst);
+    DBUnlock(dst);
+    GrObjGlobalAddVMChainUndoAction(oself,
+		MSG_ARC_UNDO_REPLACE_ARC_GEOMETRY_INSTANCE_DATA,
+		MSG_META_DUMMY,
+		((VMChain) (word) group << 16) | (word) item, file, 0);
+}
+
+/***********************************************************************
+ *		ArcGenerateUndoReplaceGeometryInstanceDataAction
+ ***********************************************************************
+ * MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_ACTION: the arc's
+ * data first (else the undo would make an arc action with the already
+ * undone data), then the superclass's.
+ */
+@extern method ArcClass,
+	MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_ACTION
+{
+    (void) pself;
+    ArcGenerateUndoReplaceArcGeometryInstanceDataAction(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ArcCompleteAngleOrCloseChange
+ ***********************************************************************
+ * Unless the object is edit locked: an undo chain ("Arc Changes"), the
+ * new start angle, end angle or close type (setField) with the arc's
+ * center kept in place, new dimensions, between the action
+ * notifications.
+ */
+typedef enum {
+    ARC_SET_START_ANGLE,
+    ARC_SET_END_ANGLE,
+    ARC_SET_CLOSE_TYPE
+} ArcSetField;
+
+static void
+ArcCompleteAngleOrCloseChange(optr oself, ArcSetField setField,
+			      WWFixed angle, word closeType)
+{
+    SrcDestPointDWFixeds sdp;
+    ArcInstance *ai;
+
+    ECArcCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_locks & GOL_EDIT)
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_SPEC_MODIFY);
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@arcChangesString);
+    GrObjBeginGeometryCommon(oself);
+
+    /* the destination depends on the original data */
+    ArcGetArcCenterInPARENT(oself, &sdp.SDPDWF_dest);
+    ObjMarkDirty(oself);
+    ai = ArcInstOf(oself);
+    switch (setField) {
+    case ARC_SET_START_ANGLE:
+	ai->AI_startAngle = angle;
+	break;
+    case ARC_SET_END_ANGLE:
+	ai->AI_endAngle = angle;
+	break;
+    default:
+	ai->AI_arcCloseType = closeType;
+	break;
+    }
+    ArcCalcThreePoints(oself);
+    ArcGetArcCenterInPARENT(oself, &sdp.SDPDWF_source);
+    GrObjMoveNormalBackToAnchor(oself, &sdp);
+    ArcSetOBJECTDimensionsFromArcBounds(oself);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjEndGeometryCommon(oself);
+    GrObjOptNotifyAction(oself, GOANT_SPEC_MODIFIED);
+}
+
+/***********************************************************************
+ *		ArcSetStartAngle / ArcSetEndAngle / ArcSetArcCloseType
+ ***********************************************************************/
+@extern method ArcClass, MSG_ARC_SET_START_ANGLE
+{
+    (void) pself;
+    ArcCompleteAngleOrCloseChange(oself, ARC_SET_START_ANGLE,
+				  GrObjWWFFromDWord(angle), 0);
+}
+
+@extern method ArcClass, MSG_ARC_SET_END_ANGLE
+{
+    (void) pself;
+    ArcCompleteAngleOrCloseChange(oself, ARC_SET_END_ANGLE,
+				  GrObjWWFFromDWord(angle), 0);
+}
+
+@extern method ArcClass, MSG_ARC_SET_ARC_CLOSE_TYPE
+{
+    WWFixed none = {0, 0};
+
+    (void) pself;
+    ArcCompleteAngleOrCloseChange(oself, ARC_SET_CLOSE_TYPE, none,
+				  (word) type);
+}
+
+/***********************************************************************
+ *		ArcCompleteCreate
+ ***********************************************************************
+ * MSG_GO_COMPLETE_CREATE: the angles corrected for a drag up or left,
+ * the superclass, then selected at once.
+ */
+@extern method ArcClass, MSG_GO_COMPLETE_CREATE
+{
+    (void) pself;
+    ArcCompensateAnglesForFlips(oself);
+    @callsuper();
+    @call oself::MSG_GO_BECOME_SELECTED(HUM_NOW);
+}
+
+/***********************************************************************
+ *		ArcReplaceArcGeometryInstanceData
+ ***********************************************************************
+ * MSG_ARC_REPLACE_ARC_GEOMETRY_INSTANCE_DATA: the arc's data, then the
+ * parent dimensions.
+ */
+@extern method ArcClass, MSG_ARC_REPLACE_ARC_GEOMETRY_INSTANCE_DATA
+{
+    pself->AI_arcCloseType = (word) initData->ABI_arcCloseType;
+    pself->AI_startAngle = initData->ABI_startAngle;
+    pself->AI_endAngle = initData->ABI_endAngle;
+    pself->AI_startPoint = initData->ABI_startPoint;
+    pself->AI_endPoint = initData->ABI_endPoint;
+    pself->AI_midPoint = initData->ABI_midPoint;
+    pself->AI_radius = initData->ABI_radius;
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+}
+
+/***********************************************************************
+ *		ArcUndoReplaceArcGeometryInstanceData
+ ***********************************************************************
+ * MSG_ARC_UNDO_REPLACE_ARC_GEOMETRY_INSTANCE_DATA: the arc's data from
+ * the DB item, between the geometry begin and end, then the action
+ * notification GOANT_UNDO_GEOMETRY.
+ */
+@extern method ArcClass, MSG_ARC_UNDO_REPLACE_ARC_GEOMETRY_INSTANCE_DATA
+{
+    ArcBasicInit init;
+    ArcBasicInit *src;
+
+    (void) pself;
+    GrObjBeginGeometryCommon(oself);
+    src = DBLock(file, group, item);
+    init = *src;
+    DBUnlock(src);
+    @call oself::MSG_ARC_REPLACE_ARC_GEOMETRY_INSTANCE_DATA(&init);
+    GrObjEndGeometryCommon(oself);
+    GrObjOptNotifyAction(oself, GOANT_UNDO_GEOMETRY);
+}
+
+/***********************************************************************
+ *		ArcCalcBounds
+ ***********************************************************************
+ * The bounds of the arc (OBJECT): its three points, the center for a
+ * pie, and the points at the multiples of 90 degrees between the start
+ * and end angles.
+ */
+static void ArcExpandBoundsFor90s(optr oself, RectWWFixed *rect);
+
+static void
+ArcCalcBounds(optr oself, RectWWFixed *rect)
+{
+    ArcInstance *ai = ArcInstOf(oself);
+    PointWWFixed zero;
+
+    GrObjGlobalInitRectWWFixedWithPointWWFixed(rect, &ai->AI_startPoint);
+    GrObjGlobalCombineRectWWFixedWithPointWWFixed(rect, &ai->AI_endPoint);
+    GrObjGlobalCombineRectWWFixedWithPointWWFixed(rect, &ai->AI_midPoint);
+    if (ai->AI_arcCloseType == ACT_PIE) {
+	zero.PF_x.WWF_int = 0;
+	zero.PF_x.WWF_frac = 0;
+	zero.PF_y = zero.PF_x;
+	GrObjGlobalCombineRectWWFixedWithPointWWFixed(rect, &zero);
+    }
+    ArcExpandBoundsFor90s(oself, rect);
+}
+
+/***********************************************************************
+ *		ArcExpandBoundsForAngleIfNecessary
+ ***********************************************************************
+ * The rectangle grown by the point at angle if angle lies between the
+ * start and end angles (the int parts, word arithmetic).
+ */
+static void
+ArcExpandBoundsForAngleIfNecessary(optr oself, RectWWFixed *rect,
+				   sword angle)
+{
+    ArcInstance *ai = ArcInstOf(oself);
+    sword toStart, toEnd;
+    WWFixed a;
+    PointWWFixed p;
+
+    toStart = (sword) (ai->AI_startAngle.WWF_int - angle);
+    toEnd = (sword) (ai->AI_endAngle.WWF_int - angle);
+    if (toStart >= 0) {
+	/* start counter-clockwise from angle: the end clockwise means
+	 * the angle is not between them */
+	if (toEnd < 0)
+	    return;
+    } else if (toEnd >= 0) {
+	/* start clockwise, end counter-clockwise: between */
+	goto expand;
+    }
+    /* both on the same side: the start must be the farther one */
+    if (toStart < toEnd)
+	return;
+expand:
+    ECArcCheckLMemObject(oself);
+    a.WWF_int = angle;
+    a.WWF_frac = 0;
+    ArcCalcPointFromAngle(oself, a, &p);
+    GrObjGlobalCombineRectWWFixedWithPointWWFixed(rect, &p);
+}
+
+/* ArcExpandBoundsFor90s: for 0, 90, 180 and 270 degrees */
+static void
+ArcExpandBoundsFor90s(optr oself, RectWWFixed *rect)
+{
+    sword angle;
+
+    ECArcCheckLMemObject(oself);
+    for (angle = 0; angle < 360; angle += 90)
+	ArcExpandBoundsForAngleIfNecessary(oself, rect, angle);
+}
+
+/***********************************************************************
+ *		ArcDrawFGArea
+ ***********************************************************************
+ * The area messages: the arc filled.
+ */
+@extern method ArcClass, MSG_GO_DRAW_FG_AREA, MSG_GO_DRAW_BG_AREA,
+		MSG_GO_DRAW_FG_AREA_HI_RES, MSG_GO_DRAW_BG_AREA_HI_RES,
+		MSG_GO_DRAW_CLIP_AREA, MSG_GO_DRAW_CLIP_AREA_HI_RES
+{
+    ThreePointArcParams tpap;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    ArcPrepareDraw(oself, gstate, &tpap);
+    GrFillArc3Point(gstate, &tpap);
+}
+
+/***********************************************************************
+ *		ArcGrDrawArc3Point
+ ***********************************************************************
+ * GrDrawArc3Point with beveled joins (the gstate's join restored).
+ */
+static void
+ArcGrDrawArc3Point(GStateHandle gstate, const ThreePointArcParams *tpap)
+{
+    LineJoin join;
+
+    join = GrGetLineJoin(gstate);
+    GrSetLineJoin(gstate, LJ_BEVELED);
+    GrDrawArc3Point(gstate, tpap);
+    GrSetLineJoin(gstate, join);
+}
+
+/***********************************************************************
+ *		ArcDrawFG
+ ***********************************************************************
+ * MSG_GO_DRAW_FG_LINE(_HI_RES), MSG_GO_DRAW_QUICK_VIEW: the arc's line.
+ */
+@extern method ArcClass, MSG_GO_DRAW_FG_LINE, MSG_GO_DRAW_FG_LINE_HI_RES,
+		MSG_GO_DRAW_QUICK_VIEW
+{
+    ThreePointArcParams tpap;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    ArcPrepareDraw(oself, gstate, &tpap);
+    ArcGrDrawArc3Point(gstate, &tpap);
+}
+
+/***********************************************************************
+ *		ArcGetDWFSelectionHandleBoundsForTrivialReject
+ ***********************************************************************
+ * MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT: a large
+ * rectangle (no trivial reject).
+ */
+@extern method ArcClass,
+	MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT
+{
+    (void) pself;
+    (void) oself;
+    GrObjReturnLargeRectDWFixed(retValue);
+}
+
+/***********************************************************************
+ *		ArcCombineSelectionStateNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA: the superclass,
+ * then the arc's close type and angles: set by the first arc, else
+ * the GSSD_MULTIPLE_ARC_* bits where they differ.  Returns the
+ * superclass's answer.
+ */
+@extern method ArcClass, MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+{
+    Boolean ret;
+    GrObjNotifySelectionStateChange *n;
+    ArcInstance *ai;
+
+    ret = @callsuper();
+    n = MemLock(change);
+    if (n == NULL)
+	return ret;
+    ai = ArcInstOf(oself);
+    if (!(n->GONSSC_selectionState.GSS_flags & GSSF_ARC_SELECTED)) {
+	n->GONSSC_selectionState.GSS_flags |= GSSF_ARC_SELECTED;
+	n->GONSSC_arcCloseType = (ArcCloseType) ai->AI_arcCloseType;
+	n->GONSSC_arcStartAngle = ai->AI_startAngle;
+	n->GONSSC_arcEndAngle = ai->AI_endAngle;
+    } else {
+	if ((word) n->GONSSC_arcCloseType != ai->AI_arcCloseType)
+	    n->GONSSC_selectionStateDiffs |= GSSD_MULTIPLE_ARC_CLOSE_TYPES;
+	if (GrObjWWFToI(n->GONSSC_arcStartAngle) !=
+	    GrObjWWFToI(ai->AI_startAngle))
+	    n->GONSSC_selectionStateDiffs |= GSSD_MULTIPLE_ARC_START_ANGLES;
+	if (GrObjWWFToI(n->GONSSC_arcEndAngle) !=
+	    GrObjWWFToI(ai->AI_endAngle))
+	    n->GONSSC_selectionStateDiffs |= GSSD_MULTIPLE_ARC_END_ANGLES;
+    }
+    MemUnlock(change);
+    (void) pself;
+    return ret;
+}
+
+/***********************************************************************
+ *		ArcCompleteTransform
+ ***********************************************************************
+ * MSG_GO_COMPLETE_TRANSFORM: the angles corrected for flips, then the
+ * superclass.
+ */
+@extern method ArcClass, MSG_GO_COMPLETE_TRANSFORM
+{
+    (void) pself;
+    ArcCompensateAnglesForFlips(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ArcCompensateAnglesForFlips
+ ***********************************************************************
+ * The decomposed scale is always positive: a flip shows in the matrix.
+ * A flip in x is undone by a scale of -1 in x with the angles swapped
+ * and subtracted from 180, one in y by -1 in y with the angles swapped
+ * and negated; then the points again and the UI told.  Nothing if the
+ * transform does not decompose.
+ */
+static void
+ArcCompensateAnglesForFlips(optr oself)
+{
+    GrObjTransMatrix matrix;
+    WWFixed scaleX, scaleY, skewXY;
+    GrObjScaleData scale;
+    ArcInstance *ai;
+    WWFixed start, end, t;
+
+    ECArcCheckLMemObject(oself);
+    if (GrObjDecomposeTransform(oself, &matrix, &scaleX, &scaleY, &skewXY))
+	return;
+    scale.GOSD_xScale.WWF_int = 1;
+    scale.GOSD_xScale.WWF_frac = 0;
+    scale.GOSD_yScale = scale.GOSD_xScale;
+
+    ai = ArcInstOf(oself);
+    if (matrix.GTM_e11.WWF_int < 0) {
+	scale.GOSD_xScale = GrObjWWFNeg(scale.GOSD_xScale);
+	start = ai->AI_startAngle;
+	end = ai->AI_endAngle;
+	t.WWF_int = 180;
+	t.WWF_frac = 0;
+	ai->AI_endAngle = GrObjNormalizeDegrees(GrObjWWFSub(t, start));
+	ai->AI_startAngle = GrObjNormalizeDegrees(GrObjWWFSub(t, end));
+    }
+    if (matrix.GTM_e22.WWF_int < 0) {
+	scale.GOSD_yScale = GrObjWWFNeg(scale.GOSD_yScale);
+	start = ai->AI_startAngle;
+	end = ai->AI_endAngle;
+	ai->AI_endAngle = GrObjNormalizeDegrees(GrObjWWFNeg(start));
+	ai->AI_startAngle = GrObjNormalizeDegrees(GrObjWWFNeg(end));
+    }
+    GrObjScaleNormalRelativeOBJECT(oself, &scale, HANDLE_CENTER);
+    ArcCalcThreePoints(oself);
+    ObjMarkDirty(oself);
+    /* the start and end angles may have changed */
+    @call oself::MSG_GO_SEND_UI_NOTIFICATION(GOUINT_GROBJ_SELECT);
+}
+
+/***********************************************************************
+ *		ArcWriteInstanceToTransfer
+ ***********************************************************************
+ * MSG_GO_WRITE_INSTANCE_TO_TRANSFER: the superclass, then the arc's
+ * data (ArcBasicInit, DOS16 layout).
+ */
+@extern method ArcClass, MSG_GO_WRITE_INSTANCE_TO_TRANSFER
+{
+    ArcBasicInitDOS16 d;
+    ArcInstance *ai;
+
+    (void) pself;
+    @callsuper();
+    ai = ArcInstOf(oself);
+    d.ABI_arcCloseType = ai->AI_arcCloseType;
+    d.ABI_startAngle = ai->AI_startAngle;
+    d.ABI_endAngle = ai->AI_endAngle;
+    d.ABI_startPoint = ai->AI_startPoint;
+    d.ABI_endPoint = ai->AI_endPoint;
+    d.ABI_midPoint = ai->AI_midPoint;
+    d.ABI_radius = ai->AI_radius;
+    GrObjWriteDataToTransfer(params, &d, sizeof(d));
+}
+
+/***********************************************************************
+ *		ArcReadInstanceFromTransfer
+ ***********************************************************************
+ * MSG_GO_READ_INSTANCE_FROM_TRANSFER: the superclass, then the arc's
+ * data.
+ */
+@extern method ArcClass, MSG_GO_READ_INSTANCE_FROM_TRANSFER
+{
+    ArcBasicInitDOS16 d;
+    ArcInstance *ai;
+
+    (void) pself;
+    @callsuper();
+    GrObjReadDataFromTransfer(params, &d, sizeof(d));
+    ai = ArcInstOf(oself);
+    ai->AI_arcCloseType = d.ABI_arcCloseType;
+    ai->AI_startAngle = d.ABI_startAngle;
+    ai->AI_endAngle = d.ABI_endAngle;
+    ai->AI_startPoint = d.ABI_startPoint;
+    ai->AI_endPoint = d.ABI_endPoint;
+    ai->AI_midPoint = d.ABI_midPoint;
+    ai->AI_radius = d.ABI_radius;
+}

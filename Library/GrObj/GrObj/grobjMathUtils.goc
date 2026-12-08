@@ -1,0 +1,194 @@
+/*
+ * grobjMathUtils.goc -- after grobjMathUtils.asm: the angle of a line,
+ * the distance between two points, square roots of DWFixed numbers and
+ * degrees brought to 0 <= degrees < 360, in the asm's 16-bit integer
+ * arithmetic.
+ */
+@include "grobjInt.goh"
+
+static Boolean GrObjCalcDistance(sword x1, sword y1, sword x2, sword y2,
+				 WWFixed *distance);
+static WWFixed GrObjCalcFracSquareRoot(word approx, const DWFixed *n);
+
+/***********************************************************************
+ *		GrObjCalcLineAngle
+ ***********************************************************************
+ * The angle of the line from (x1, y1) to (x2, y2): the arc sine of
+ * -(delta y / distance), the delta x telling the quadrant.  TRUE: the
+ * distance could not be calculated (*angle unchanged).
+ */
+Boolean
+GrObjCalcLineAngle(sword x1, sword y1, sword x2, sword y2, WWFixed *angle)
+{
+    WWFixed radius;
+    word deltaX, deltaY;
+    WWFixedAsDWord q;
+
+    if (GrObjCalcDistance(x1, y1, x2, y2, &radius))
+	return TRUE;
+    deltaX = (word) (x2 - x1);
+    deltaY = (word) (y2 - y1);
+    q = GrSDivWWFixed((WWFixedAsDWord) deltaY << 16,
+		      GrObjWWFAsDWord(radius));
+    q = 0u - q;				/* negdw */
+    *angle = GrObjWWFFromDWord(GrQuickArcSine(q, deltaX));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjCalcDistance
+ ***********************************************************************
+ * The distance between (x1, y1) and (x2, y2) as a WWFixed.  The deltas
+ * are 16-bit (they wrap as in the asm), their squares summed in 32
+ * bits.  TRUE: too far to calculate (*distance unchanged).
+ */
+static Boolean
+GrObjCalcDistance(sword x1, sword y1, sword x2, sword y2, WWFixed *distance)
+{
+    word dx, dy;
+    dword sum;
+    DWFixed n;
+    WWFixed root;
+
+    dx = (word) (x2 - x1);
+    if ((sword) dx < 0)
+	dx = (word) (0u - dx);
+    dy = (word) (y2 - y1);
+    if ((sword) dy < 0)
+	dy = (word) (0u - dy);
+
+    if (!dx) {				/* vertical */
+	distance->WWF_int = (sword) dy;
+	distance->WWF_frac = 0;
+	return FALSE;
+    }
+    if (!dy) {				/* horizontal */
+	distance->WWF_int = (sword) dx;
+	distance->WWF_frac = 0;
+	return FALSE;
+    }
+    sum = (dword) dy * dy + (dword) dx * dx;	/* the carry is lost */
+    n.DWF_int = (sdword) sum;
+    n.DWF_frac = 0;
+    if (GrObjCalcSquareRoot(&n, &root))
+	return TRUE;
+    *distance = root;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjCalcSquareRoot
+ ***********************************************************************
+ * The square root of *n: first the integer part by A = (N/A + A) / 2
+ * from an arbitrary approximation, then up to eight rounds with the
+ * fraction (GrObjCalcFracSquareRoot).  TRUE: the high word of the int
+ * part is 0x1fff or more (too large, or negative).
+ */
+Boolean
+GrObjCalcSquareRoot(const DWFixed *n, WWFixed *root)
+{
+    word high = (word) ((dword) n->DWF_int >> 16);
+    word low = (word) n->DWF_int;
+    dword num = (dword) n->DWF_int;
+    word ax, bx;
+
+    if (high >= 0x1fff)
+	return TRUE;
+
+    if (!low && !high) {
+	/* a fraction only: start from 0 */
+	*root = GrObjCalcFracSquareRoot(0, n);
+	return FALSE;
+    }
+
+    /*
+     * The initial approximation: N/300 + 2 if N < 0x1000000, else
+     * N/16384 + 2 (the quotient stays below 65536).
+     */
+    bx = (high >> 8) ? 16384 : 300;
+    ax = (word) ((word) (num / bx) + 2);
+
+    for (;;) {
+	bx = ax;			/* the current approximation */
+	ax = (word) (num / bx);
+	ax = (word) ((word) (ax + bx) >> 1);	/* 16-bit add, shr */
+	if (ax == bx)
+	    break;
+	bx = (word) (bx - ax);
+	if (bx == 1 || bx == 0xffff)
+	    break;
+    }
+    *root = GrObjCalcFracSquareRoot(ax, n);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjCalcFracSquareRoot
+ ***********************************************************************
+ * The square root of *n from the integer approximation approx: at most
+ * eight rounds of A = (N/A + A) / 2 in DWFixed, until A changes by no
+ * more than 1/65536.  An approximation of 0 starts at 0.5 instead
+ * (GrSDivDWFbyWWF does not divide by zero well).
+ */
+static WWFixed
+GrObjCalcFracSquareRoot(word approx, const DWFixed *n)
+{
+    word loops = 8;
+    word aInt = approx, aFrac = 0;
+    word prevInt, prevFrac;
+    WWFixed a, r;
+    DWFixed q, s, add;
+
+    if (!aInt)
+	aFrac = 0x8000;
+    for (;;) {
+	prevInt = aInt;
+	prevFrac = aFrac;
+	a.WWF_int = (sword) aInt;
+	a.WWF_frac = aFrac;
+	GrSDivDWFbyWWF(n, &a, &q);			/* N/A */
+	add.DWF_int = (sword) aInt;			/* cwd */
+	add.DWF_frac = aFrac;
+	s = q;
+	GrObjDWFAdd(&s, &add);				/* N/A + A */
+	/* (N/A + A) / 2: only the low int word and the frac are kept */
+	aFrac = (word) (((dword) (word) s.DWF_int << 15) |
+			(s.DWF_frac >> 1));
+	aInt = (word) ((dword) s.DWF_int >> 1);
+	if (!--loops)
+	    break;
+	if (prevInt != aInt)
+	    continue;
+	if (prevFrac == aFrac)
+	    break;
+	prevFrac = (word) (prevFrac - aFrac);
+	if (prevFrac == 1 || prevFrac == 0xffff)
+	    break;
+    }
+    r.WWF_int = (sword) aInt;
+    r.WWF_frac = aFrac;
+    return r;
+}
+
+/***********************************************************************
+ *		GrObjNormalizeDegrees
+ ***********************************************************************
+ * 0 <= degrees < 360: the int part brought into range in 16-bit signed
+ * arithmetic, the fraction kept.
+ */
+WWFixed
+GrObjNormalizeDegrees(WWFixed degrees)
+{
+    sword d = degrees.WWF_int;	/* the asm's add 360, sub 360 */
+
+    for (;;) {
+	if (d >= 360)
+	    d = (sword) (word) ((word) d - 360);
+	else if (d < 0)
+	    d = (sword) (word) ((word) d + 360);
+	else
+	    break;
+    }
+    degrees.WWF_int = d;
+    return degrees;
+}

@@ -1,0 +1,309 @@
+/*
+ * grobjTransfer.goc -- after grobjTransfer.asm: a grobject's part of the
+ * transfer format (MSG_GO_CREATE_TRANSFER, MSG_GO_WRITE_INSTANCE_TO_
+ * TRANSFER, MSG_GO_READ_INSTANCE_FROM_TRANSFER, MSG_GO_REPLACE_WITH_
+ * TRANSFER), the records' helpers (GrObjWriteEntryPointRelocation,
+ * GrObjWriteDataToTransfer, GrObjReadDataFromTransfer) and the small
+ * transfer methods (copy lock, quick transfer).
+ *
+ * The records are written and read in the DOS16 byte layout
+ * (grobjInt.goh, "Data compatibility"): a GrObjEntryPointRelocation (12
+ * bytes on every host), then the GrObjTransferDataDirectory and the
+ * GrObjDefiningDataDOS16 (packed, the ObjectTransform as 44 bytes).
+ */
+@include "grobjInt.goh"
+
+/***********************************************************************
+ *		GrObjCreateTransfer
+ ***********************************************************************
+ * A DB item with the unrelocated class, the rest written by
+ * MSG_GO_WRITE_INSTANCE_TO_TRANSFER; its identifier (group:item) into
+ * the next slot of the tree block (VTSSSP_treeBlock, GTP_curSlot).
+ * Nothing for an object with the copy lock.
+ */
+@extern method GrObjClass, MSG_GO_CREATE_TRANSFER
+{
+    GrObjEntryPointRelocation epr;
+    ClassStruct *cls, *leaf;
+    DBGroupAndItem id;
+    MemHandle mh;
+    byte *p;
+
+    if (pself->GOI_locks & GOL_COPY)
+	return;
+
+    params->GTP_curSize = sizeof(GrObjEntryPointRelocation);
+    id = DBAllocUngrouped(params->GTP_vmFile,
+			  sizeof(GrObjEntryPointRelocation));
+    params->GTP_id = id;
+
+    /* the class and the leaf grobj class (the asm asked the class with
+     * ObjCallClassNoLock; here the object) */
+    cls = @call oself::MSG_META_GET_CLASS();
+    leaf = @call oself::MSG_GO_GET_GROBJ_CLASS();
+    GrObjWriteEntryPointRelocation(&epr, cls, leaf);
+    p = DBLockUngrouped(params->GTP_vmFile, id);
+    memcpy(p, &epr, sizeof(epr));
+    DBDirty(p);
+    DBUnlock(p);
+
+    params->GTP_curPos = sizeof(GrObjEntryPointRelocation);
+
+    @call oself::MSG_GO_WRITE_INSTANCE_TO_TRANSFER(params);
+
+    /* our identifier into the tree block (the DOS16 dword: item, then
+     * group) */
+    p = VMLock(params->GTP_vmFile, params->GTP_textSSP.VTSSSP_treeBlock,
+	       &mh);
+    memcpy(p + params->GTP_curSlot, &params->GTP_id, sizeof(dword));
+    VMDirty(mh);
+    VMUnlock(mh);
+    params->GTP_curSlot += sizeof(dword);
+}
+
+/***********************************************************************
+ *		GrObjIncCXIfCopyable
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_INC_CX_IF_COPYABLE
+{
+    if (pself->GOI_locks & GOL_COPY)
+	return iDunno;
+    return (word) (iDunno + 1);
+}
+
+/***********************************************************************
+ *		GrObjDeselectIfCopyLockSet
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_DESELECT_IF_COPY_LOCK_SET
+{
+    if (pself->GOI_locks & GOL_COPY)
+	@call oself::MSG_GO_BECOME_UNSELECTED();
+}
+
+/***********************************************************************
+ *		GrObjWriteEntryPointRelocation
+ ***********************************************************************
+ * The asm unrelocated the leaf class into the buffer moved down by a
+ * word (so its entry number fell on GOEPR_grObjEntryPoint), then the
+ * class itself into the start: the same bytes.
+ */
+void
+GrObjWriteEntryPointRelocation(GrObjEntryPointRelocation *epr,
+			       ClassStruct *objClass, ClassStruct *leafClass)
+{
+    EntryPointRelocation leaf;
+
+    ObjUnRelocateEntryPoint(&leaf, leafClass);
+    epr->GOEPR_grObjEntryPoint = leaf.EPR_entryNumber;
+    ObjUnRelocateEntryPoint(&epr->GOEPR_fullRelocation, objClass);
+}
+
+/***********************************************************************
+ *		GrObjWriteInstanceToTransfer
+ ***********************************************************************
+ * The GrObjTransferDataDirectory (no variable data) and the
+ * GrObjDefiningData: the attribute flags, the locks (none with
+ * GOAF_DONT_COPY_LOCKS), the area and line tokens copied to the transfer
+ * arrays, the normal transform with the selection center as the origin
+ * and the parent dimensions grown by twice the absolute
+ * ATTR_GO_PARENT_DIMENSIONS_OFFSET (the center stays).
+ */
+typedef struct GROBJ_PACKED {
+    GrObjTransferDataDirectory	GTDAD_directory;
+    GrObjDefiningDataDOS16	GTDAD_data;
+} GrObjTransferDirAndDataDOS16;
+
+/* the offset doubled and made absolute (negwwf, shlwwf) */
+static sdword
+GrObjTransferGoofOffset(WWFixed off)
+{
+    dword v = (dword) GrObjWWFToI(off);
+
+    if (!v)
+	return 0;
+    if ((sdword) v < 0)
+	v = 0u - v;
+    return (sdword) (v << 1);
+}
+
+@extern method GrObjClass, MSG_GO_WRITE_INSTANCE_TO_TRANSFER
+{
+    GrObjTransferDirAndDataDOS16 buf;
+    ObjectTransform ot;
+    PointWWFixed *goof;
+    word areaToken, lineToken;
+    GrObjAttrFlags attrFlags;
+
+    memset(&buf, 0, sizeof(buf));	/* no tiled data flags (var data) */
+
+    attrFlags = pself->GOI_attrFlags;
+    buf.GTDAD_data.GODD_attrFlags = attrFlags;
+    buf.GTDAD_data.GODD_locks = (attrFlags & GOAF_DONT_COPY_LOCKS) ? 0 :
+				pself->GOI_locks;
+
+    /* the tokens unrelocated: document -> transfer */
+    areaToken = pself->GOI_areaAttrToken;
+    if (areaToken != CA_NULL_ELEMENT)
+	areaToken = StyleSheetCopyElement(oself, &params->GTP_ssp,
+					  areaToken, 0, FALSE,
+					  CA_NULL_ELEMENT,
+					  &params->GTP_optBlock);
+    lineToken = GrObjInstOf(oself)->GOI_lineAttrToken;
+    if (lineToken != CA_NULL_ELEMENT)
+	lineToken = StyleSheetCopyElement(oself, &params->GTP_ssp,
+					  lineToken, 1, FALSE,
+					  CA_NULL_ELEMENT,
+					  &params->GTP_optBlock);
+    buf.GTDAD_data.GODD_lineToken = lineToken;
+    buf.GTDAD_data.GODD_areaToken = areaToken;
+
+    /* the normal transform, the selection center as the origin */
+    ot = *GrObjNormalTransformOf(oself);
+    GrObjDWFSub(&ot.OT_center.PDF_x,
+		&params->GTP_selectionCenterDOCUMENT.PDF_x);
+    GrObjDWFSub(&ot.OT_center.PDF_y,
+		&params->GTP_selectionCenterDOCUMENT.PDF_y);
+
+    /* ATTR_GO_PARENT_DIMENSIONS_OFFSET/GOOF_HAS_UNBALANCED_PARENT_
+     * DIMENSIONS: the offset on each side of the center */
+    goof = ObjVarFindData(oself, ATTR_GO_PARENT_DIMENSIONS_OFFSET);
+    if (goof) {
+	ot.OT_parentWidth = GrObjWWFFromI((sdword) (
+		(dword) GrObjWWFToI(ot.OT_parentWidth) +
+		(dword) GrObjTransferGoofOffset(goof->PF_x)));
+	ot.OT_parentHeight = GrObjWWFFromI((sdword) (
+		(dword) GrObjWWFToI(ot.OT_parentHeight) +
+		(dword) GrObjTransferGoofOffset(goof->PF_y)));
+    }
+    GrObjObjectTransformToDOS16(&buf.GTDAD_data.GODD_normalTransform, &ot);
+
+    GrObjWriteDataToTransfer(params, &buf, sizeof(buf));
+}
+
+/***********************************************************************
+ *		GrObjWriteDataToTransfer
+ ***********************************************************************/
+void
+GrObjWriteDataToTransfer(GrObjTransferParams *gtp, const void *data,
+			 word size)
+{
+    VMFileHandle file = gtp->GTP_vmFile;
+    MemHandle mh = 0;
+    byte *p;
+
+    gtp->GTP_curSize += size;
+    if (!(word) gtp->GTP_id) {
+	/* a VM block: grown to the new size */
+	(void) VMLock(file, (VMBlockHandle) (gtp->GTP_id >> 16), &mh);
+	VMDirty(mh);
+	(void) MemReAlloc(mh, gtp->GTP_curSize, HAF_NO_ERR);
+	p = MemDeref(mh);
+    } else {
+	/* a DB item */
+	DBReAllocUngrouped(file, gtp->GTP_id, gtp->GTP_curSize);
+	p = DBLockUngrouped(file, gtp->GTP_id);
+	DBDirty(p);
+    }
+    memcpy(p + gtp->GTP_curPos, data, size);
+    gtp->GTP_curPos += size;
+    if (mh)
+	VMUnlock(mh);
+    else
+	DBUnlock(p);
+}
+
+/***********************************************************************
+ *		GrObjReadInstanceFromTransfer
+ ***********************************************************************
+ * The attribute flags (without the wrap type: GeoWrite would recalculate
+ * its path for every object pasted) and locks, the line and area tokens
+ * copied from the transfer arrays (line first, as the asm), a normal
+ * transform from the record moved by the selection center; the object
+ * is valid then.  (The asm borrowed stack space first: Port32 threads
+ * have big stacks.)
+ */
+@extern method GrObjClass, MSG_GO_READ_INSTANCE_FROM_TRANSFER
+{
+    GrObjTransferDirAndDataDOS16 buf;
+    GrObjDefiningDataDOS16 *dd = &buf.GTDAD_data;
+    ObjectTransform *ot;
+    word token;
+
+    GrObjReadDataFromTransfer(params, &buf, sizeof(buf));
+
+    pself->GOI_attrFlags = dd->GODD_attrFlags & ~GOAF_WRAP;
+    pself->GOI_locks = dd->GODD_locks;
+
+    token = dd->GODD_lineToken;
+    if (token == CA_NULL_ELEMENT)
+	GrObjInstOf(oself)->GOI_lineAttrToken = token;
+    else {
+	token = StyleSheetCopyElement(oself, &params->GTP_ssp, token, 1,
+				      TRUE, CA_NULL_ELEMENT,
+				      &params->GTP_optBlock);
+	@call oself::MSG_GO_SET_GROBJ_LINE_TOKEN(token);
+    }
+
+    token = dd->GODD_areaToken;
+    if (token == CA_NULL_ELEMENT)
+	GrObjInstOf(oself)->GOI_areaAttrToken = token;
+    else {
+	token = StyleSheetCopyElement(oself, &params->GTP_ssp, token, 0,
+				      TRUE, CA_NULL_ELEMENT,
+				      &params->GTP_optBlock);
+	@call oself::MSG_GO_SET_GROBJ_AREA_TOKEN(token);
+    }
+
+    GrObjCreateNormalTransform(oself);
+    ot = GrObjNormalTransformOf(oself);
+    GrObjObjectTransformFromDOS16(ot, &dd->GODD_normalTransform);
+    GrObjPDFAdd(&ot->OT_center, &params->GTP_selectionCenterDOCUMENT);
+
+    GrObjInstOf(oself)->GOI_optFlags &= ~GOOF_GROBJ_INVALID;
+}
+
+/***********************************************************************
+ *		GrObjReadDataFromTransfer
+ ***********************************************************************/
+void
+GrObjReadDataFromTransfer(GrObjTransferParams *gtp, void *data, word size)
+{
+    VMFileHandle file = gtp->GTP_vmFile;
+    MemHandle mh = 0;
+    const byte *p;
+
+    if (!(word) gtp->GTP_id)
+	p = VMLock(file, (VMBlockHandle) (gtp->GTP_id >> 16), &mh);
+    else
+	p = DBLockUngrouped(file, gtp->GTP_id);
+    memcpy(data, p + gtp->GTP_curPos, size);
+    gtp->GTP_curPos += size;
+    if (mh)
+	VMUnlock(mh);
+    else
+	DBUnlock((void *) p);
+}
+
+/***********************************************************************
+ *		GrObjReplaceWithTransfer
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_REPLACE_WITH_TRANSFER
+{
+    (void) pself;
+    @call oself::MSG_GO_READ_INSTANCE_FROM_TRANSFER(params);
+    (void) GrObjOptNotifyAction(oself, GOANT_PASTED);
+}
+
+/***********************************************************************
+ *		GrObjQuickTransferTakeMouseGrabIfPossible
+ ***********************************************************************
+ * The default: not eligible, the mouse grab unchanged.
+ */
+@extern method GrObjClass, MSG_GO_QUICK_TRANSFER_TAKE_MOUSE_GRAB_IF_POSSIBLE
+{
+    (void) pself;
+    (void) oself;
+    (void) largeMouseData;
+    (void) transferOwner;
+    return FALSE;
+}

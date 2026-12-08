@@ -2607,3 +2607,10 @@ export GrSetGreyTextDriver
 #
 incminor GeodeFindExport
 export GeodeFindExport
+
+#
+# A message handled by a given class for an object, whatever the
+# object's own class (Port32: the C form of the asm's ObjCallClassNoLock).
+#
+incminor ObjCallClass
+export CObjCallClassP

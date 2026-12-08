@@ -1,0 +1,163 @@
+/*
+ * grobjVisGuardianTransfer.goc -- after grobjVisGuardianTransfer.asm:
+ * the transfer format of a vis guardian: a VM block (VMChainTree head,
+ * the guardian's GrObjEntryPointRelocation, its instance data with the
+ * ward's class, the 32-bit identifier of the ward's own transfer data)
+ * and pasting it back.  The records keep the DOS16 byte layout.
+ */
+@include "grobjInt.goh"
+
+_Static_assert(sizeof(VMChainTree) == 6, "VMChainTree is DOS16's");
+_Static_assert(sizeof(GrObjEntryPointRelocation) == 12,
+	       "GrObjEntryPointRelocation is DOS16's");
+
+/***********************************************************************
+ *		GrObjVisGuardianAfterQuickPaste
+ ***********************************************************************
+ * MSG_GO_AFTER_QUICK_PASTE: editable and selected.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_AFTER_QUICK_PASTE
+{
+    (void) pself;
+    (void) @call oself::MSG_GO_BECOME_EDITABLE();
+    @call oself::MSG_GO_BECOME_SELECTED(HUM_MANUAL);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianLeafVisClass
+ ***********************************************************************
+ * The "leaf" GrObjVis class of the ward class cls (the asm asked the
+ * class itself, MSG_GV_GET_GROBJ_VIS_CLASS by ObjCallClassNoLock): the
+ * first of GrObjTextClass, GrObjSplineClass, GrObjBitmapClass and
+ * GrObjVisClass found going up from cls; cls if none.
+ */
+static ClassStruct *
+GrObjVisGuardianLeafVisClass(ClassStruct *cls)
+{
+    ClassStruct *c;
+
+    for (c = cls; c != NULL; c = c->Class_superClass) {
+	if (c == (ClassStruct *) &GrObjTextClass ||
+	    c == (ClassStruct *) &GrObjSplineClass ||
+	    c == (ClassStruct *) &GrObjBitmapClass ||
+	    c == (ClassStruct *) &GrObjVisClass)
+	    return c;
+    }
+    return cls;
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianCreateTransfer
+ ***********************************************************************
+ * MSG_GO_CREATE_TRANSFER (no superclass): a VM block with room for the
+ * VMChainTree, the relocation and the ward's identifier; the instance
+ * data written after the relocation; the ward's transfer identifier
+ * (MSG_GOVG_GET_TRANSFER_BLOCK_FROM_VIS_WARD) at the end, which the
+ * tree head points at; the block's identifier (block:0) into the next
+ * slot of the tree block.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_CREATE_TRANSFER
+{
+    VMBlockHandle block;
+    VMChain wardId;
+    VMChainTree *head;
+    GrObjEntryPointRelocation epr;
+    ClassStruct *cls, *leaf;
+    MemHandle mh;
+    byte *p;
+
+    (void) pself;
+    params->GTP_curSize = sizeof(VMChainTree) +
+			  sizeof(GrObjEntryPointRelocation) + sizeof(dword);
+    block = VMAlloc(params->GTP_vmFile, params->GTP_curSize, 0);
+    params->GTP_id = (dword) block << 16;
+    params->GTP_curPos = sizeof(VMChainTree) +
+			 sizeof(GrObjEntryPointRelocation);
+    @call oself::MSG_GO_WRITE_INSTANCE_TO_TRANSFER(params);
+    wardId = @call oself::MSG_GOVG_GET_TRANSFER_BLOCK_FROM_VIS_WARD(params);
+
+    cls = @call oself::MSG_META_GET_CLASS();
+    leaf = @call oself::MSG_GO_GET_GROBJ_CLASS();
+    GrObjWriteEntryPointRelocation(&epr, cls, leaf);
+
+    p = VMLock(params->GTP_vmFile, (VMBlockHandle) (params->GTP_id >> 16),
+	       &mh);
+    head = (VMChainTree *) (void *) p;
+    head->VMCT_meta.VMC_next = VM_CHAIN_TREE;
+    head->VMCT_offset = params->GTP_curPos;
+    head->VMCT_count = 1;
+    VMDirty(mh);
+    memcpy(p + sizeof(VMChainTree), &epr, sizeof(epr));
+    memcpy(p + params->GTP_curPos, &wardId, sizeof(dword));
+    VMUnlock(mh);
+
+    /* our identifier (the DOS16 dword: 0, then the block) */
+    p = VMLock(params->GTP_vmFile, params->GTP_textSSP.VTSSSP_treeBlock,
+	       &mh);
+    memcpy(p + params->GTP_curSlot, &params->GTP_id, sizeof(dword));
+    VMDirty(mh);
+    VMUnlock(mh);
+    params->GTP_curSlot += sizeof(dword);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianReplaceWithTransfer
+ ***********************************************************************
+ * MSG_GO_REPLACE_WITH_TRANSFER: the superclass reads the instance
+ * data; invalid until the ward is made from the identifier the tree
+ * head points at (MSG_GOVG_CREATE_WARD_WITH_TRANSFER); then valid.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_REPLACE_WITH_TRANSFER
+{
+    const VMChainTree *head;
+    VMChain wardId;
+    MemHandle mh;
+    byte *p;
+
+    @callsuper();
+    pself = GrObjVisGuardianInstOf(oself);
+    pself->GOI_optFlags |= GOOF_GROBJ_INVALID;
+    p = VMLock(params->GTP_vmFile, (VMBlockHandle) (params->GTP_id >> 16),
+	       &mh);
+    head = (const VMChainTree *) (void *) p;
+    memcpy(&wardId, p + head->VMCT_offset, sizeof(dword));
+    (void) @call oself::MSG_GOVG_CREATE_WARD_WITH_TRANSFER(wardId, params);
+    @call oself::MSG_GO_NOTIFY_GROBJ_VALID();
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianWriteInstanceToTransfer
+ ***********************************************************************
+ * After the superclass: the ward's class as a
+ * GrObjEntryPointRelocation.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_WRITE_INSTANCE_TO_TRANSFER
+{
+    GrObjEntryPointRelocation epr;
+    ClassStruct *cls;
+
+    @callsuper();
+    pself = GrObjVisGuardianInstOf(oself);
+    cls = pself->GOVGI_class;
+    GrObjWriteEntryPointRelocation(&epr, cls,
+				   GrObjVisGuardianLeafVisClass(cls));
+    GrObjWriteDataToTransfer(params, &epr, sizeof(epr));
+}
+
+/***********************************************************************
+ *		GrObjVisGuardianReadInstanceFromTransfer
+ ***********************************************************************
+ * After the superclass: the ward's class back.
+ */
+@extern method GrObjVisGuardianClass, MSG_GO_READ_INSTANCE_FROM_TRANSFER
+{
+    GrObjEntryPointRelocation epr;
+    ClassStruct *cls;
+
+    @callsuper();
+    GrObjReadDataFromTransfer(params, &epr, sizeof(epr));
+    cls = GrObjReadEntryPointRelocation(&epr);
+    pself = GrObjVisGuardianInstOf(oself);
+    pself->GOVGI_class = cls;
+}

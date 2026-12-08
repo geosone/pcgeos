@@ -1,0 +1,1677 @@
+/*
+ * body.goc -- after body.asm: the graphic body: initialisation, the
+ * links to the head, the attribute manager and the ruler, opening and
+ * closing, the bounds and the handle sizes, the focus and target
+ * hierarchies, relocation, the children (adding, removing, finding,
+ * changing their depth), the object blocks the children live in, the
+ * cached gstate, suspension, undo and the classed events.
+ *
+ * Port32: an optr no longer fits the flags of an undo action, so the
+ * undo of a removal (MSG_GB_ADD_GROBJ_THEN_DRAW with the child and its
+ * position) is a GrObjGlobalAddPtrUndoAction (grobjProto.goh): its
+ * parameters in a DB item, played back by GrObjGlobalUndoCallWithData.
+ */
+@include "grobjInt.goh"
+@include <Internal/im.h>
+
+/* the parts the body's lists live in (the asm: bx = GrObj_offset, which
+ * is Vis_offset for the body, CheckHack in the asm) */
+#define BODY_MASTER_OFFSET	word_offsetof(GrObjBase, GrObj_offset)
+#define BODY_DRAW_COMP		word_offsetof(GrObjBodyInstance, GBI_drawComp)
+#define BODY_REVERSE_COMP	word_offsetof(GrObjBodyInstance, \
+					      GBI_reverseComp)
+#define GROBJ_DRAW_LINK		word_offsetof(GrObjInstance, GOI_drawLink)
+#define GROBJ_REVERSE_LINK	word_offsetof(GrObjInstance, GOI_reverseLink)
+
+/* the body's master part (Vis) and its hierarchical grabs */
+#define BODY_VIS_MASTER		word_offsetof(VisBase, Vis_offset)
+#define BODY_GRAB(f)		word_offsetof(GrObjBodyInstance, f)
+
+/* grobj.def's option masks (not in the C headers) */
+#ifndef GOFA_TOGGLE_BITS
+#define GOFA_TOGGLE_BITS	(GOFA_SNAP_TO | GOFA_FROM_CENTER | \
+				 GOFA_ABOUT_OPPOSITE | GOFA_CONSTRAIN | \
+				 GOFA_ADJUST | GOFA_EXTEND)
+#define GOFA_OR_BITS		GOFA_VIEW_ZOOMED
+#define GOFA_KEYBOARD_SPECIFIC	(GOFA_SNAP_TO | GOFA_FROM_CENTER | \
+				 GOFA_ABOUT_OPPOSITE | GOFA_CONSTRAIN)
+#endif
+
+/* vm.def's VMA_TEMP_ASYNC (not in vm.h) */
+#ifndef VMA_TEMP_ASYNC
+#define VMA_TEMP_ASYNC		0x10
+#endif
+
+/* all GrObjUINotificationTypes (the asm's mask GrObjUINotificationTypes) */
+#define BODY_ALL_UI_NOTIFICATIONS (GOUINT_STYLE | GOUINT_AREA | \
+				   GOUINT_LINE | GOUINT_GROBJ_SELECT | \
+				   GOUINT_STYLE_SHEET | GOUINT_SELECT)
+
+/* an element of GBI_objBlockArray (grobj.def's GrObjBlockHandleElement:
+ * a block of children and how much its objects may still grow) */
+typedef struct {
+    MemHandle	GOBHE_blockHandle;
+    word	GOBHE_potentialSize;
+} GrObjBlockHandleElement;
+
+/* the goc parameters of MSG_GB_ADD_GROBJ_THEN_DRAW, kept in the DB item
+ * of the undo action of a removal */
+typedef struct {
+    optr			GBAGP_object;
+    GrObjBodyAddGrObjFlags	GBAGP_flags;
+} GrObjBodyAddGrObjParams;
+
+/* the parameters of MSG_META_SEND_CLASSED_EVENT */
+typedef struct {
+    EventHandle		GBSCE_event;
+    TravelOption	GBSCE_travel;
+} GrObjBodyClassedEventParams;
+
+
+static void GrObjBodySetBoundsLow(optr oself, const RectDWord *bounds);
+static void GrObjBodyCalcHandleSizesFromScaleFactor(optr oself,
+				WWFixedAsDWord xScale, WWFixedAsDWord yScale);
+
+/***********************************************************************
+ *		Initialisation, the links to the other objects
+ ***********************************************************************/
+
+/*
+ * GrObjBodyInitialize: the defaults of grobj.uih: an input node (so it
+ * gets MSG_META_MUP_ALTER_FTVMC_EXCL), no geometry, not managed, fully
+ * enabled; the default handle size, target and focus, instructions
+ * drawn; every word of the interesting point -30000, so the first paste
+ * ends up in the middle of the screen.
+ */
+@extern method GrObjBodyClass, MSG_META_INITIALIZE
+{
+    GrObjBodyInstance *b;
+
+    @callsuper();
+    b = BodyInstOf(oself);
+    b->VI_typeFlags |= VTF_IS_INPUT_NODE;
+    b->VI_optFlags &= ~(VOF_GEO_UPDATE_PATH | VOF_GEOMETRY_INVALID |
+			VOF_IMAGE_INVALID | VOF_IMAGE_UPDATE_PATH);
+    b->VI_attrs &= ~VA_MANAGED;
+    b->VI_attrs |= VA_FULLY_ENABLED;
+    b->GBI_desiredHandleSize = DEFAULT_DESIRED_HANDLE_SIZE;
+    b->GBI_flags |= GBF_DEFAULT_TARGET | GBF_DEFAULT_FOCUS;
+    b->GBI_drawFlags |= GODF_DRAW_INSTRUCTIONS;
+    b->GBI_interestingPoint.PDF_x.DWF_frac = (word) -30000;
+    b->GBI_interestingPoint.PDF_x.DWF_int =
+	(sdword) (((dword) (word) -30000 << 16) | (word) -30000);
+    b->GBI_interestingPoint.PDF_y = b->GBI_interestingPoint.PDF_x;
+}
+
+@extern method GrObjBodyClass, MSG_GB_ATTACH_HEAD
+{
+    pself->GBI_head = headOD;
+}
+
+/* GrObjBodyAttachGOAM: stored, and the body joins the GOAM's body list */
+@extern method GrObjBodyClass, MSG_GB_ATTACH_GOAM
+{
+    pself->GBI_goam = GrObjAttrManager;
+    GrObjBodyMessageToGOAM(oself, 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GOAM_ATTACH_BODY, &oself));
+}
+
+/*
+ * GrObjBodyDetachGOAM: the handle cleared and the body leaves the
+ * GOAM's body list.  Not kept: the asm cleared the handle first and then
+ * sent to the GOAM through it (an EC error, nothing sent otherwise); the
+ * message goes to the GOAM the body had.
+ */
+@extern method GrObjBodyClass, MSG_GB_DETACH_GOAM
+{
+    optr goam = pself->GBI_goam;
+
+    pself->GBI_goam = ConstructOptr(0, OptrToChunk(goam));
+    EC_ERROR_IF(!OptrToHandle(goam), GROBJ_BODY_HAS_NO_ATTRIBUTE_MANAGER);
+    if (OptrToHandle(goam))
+	@send goam::MSG_GOAM_DETACH_BODY(oself);
+}
+
+@extern method GrObjBodyClass, MSG_GB_ATTACH_RULER
+{
+    pself->GBI_ruler = rulerOD;
+}
+
+/***********************************************************************
+ *		Opening and closing
+ ***********************************************************************/
+
+/*
+ * GrObjBodyVisOpen: the superclass is not called (it would change the
+ * vis bits and open the children, which get no MSG_VIS_OPEN).  The
+ * window (the parent's if none is passed) is stored, the cached gstate
+ * made or remade; if the body is the target already, the handles of the
+ * selected objects are drawn with it and the controllers updated.
+ */
+@extern method GrObjBodyClass, MSG_VIS_OPEN
+{
+    GrObjBodyInstance *b = BodyInstOf(oself);
+    GStateHandle gstate;
+
+    EC_ERROR_IF(b->VI_attrs & VA_REALIZED, GRAPHIC_OBJECT_ALREADY_OPENED);
+    if (!window) {
+	window = VisQueryParentWin(oself);
+	EC_ERROR_IF(!window, GRAPHIC_NO_PARENT_WIN_FOUND);
+    }
+    /* the other half is in MSG_VIS_CLOSE */
+    ObjIncInteractibleCount(OptrToHandle(oself));
+    b = BodyInstOf(oself);
+    b->VI_attrs |= VA_REALIZED;
+    if (!(b->VI_typeFlags & VTF_IS_COMPOSITE))
+	return;
+    EC_ERROR_IF(b->VCI_window != 0,
+		GRAPHIC_OBJECT_NOT_REALIZED_YET_HAS_GWIN);
+#if ERROR_CHECK
+    ECCheckWindowHandle(window);
+    b = BodyInstOf(oself);
+#endif
+    b->VCI_window = window;
+
+    /* a gstate made without a window is remade, else one is made */
+    if (b->GBI_graphicsState) {
+	@call oself::MSG_VIS_RECREATE_CACHED_GSTATES();
+    } else {
+	gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	BodyInstOf(oself)->GBI_graphicsState = gstate;
+    }
+
+    b = BodyInstOf(oself);
+    if (b->GBI_fileStatus & GOFS_TARGETED) {
+	gstate = b->GBI_graphicsState;
+	GrObjBodySendToSelectedGrObjsAndEditGrab(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES_RAW, &gstate));
+	@call oself::MSG_GB_UPDATE_UI_CONTROLLERS(BODY_ALL_UI_NOTIFICATIONS);
+    }
+}
+
+/* GrObjBodyVisClose: the cached gstate destroyed (there may be none if
+ * the user reverted to an empty document) */
+@extern method GrObjBodyClass, MSG_VIS_CLOSE
+{
+    GrObjBodyInstance *b;
+    GStateHandle gstate;
+
+    @callsuper();
+    b = BodyInstOf(oself);
+    gstate = b->GBI_graphicsState;
+    b->GBI_graphicsState = 0;
+    if (gstate)
+	GrDestroyState(gstate);
+}
+
+/*
+ * GrObjBodyAttachUI: after the body was added to the document: it
+ * cannot be discarded (in use count up: in some files the body is not
+ * added to the document each time it is opened), the head attached,
+ * open, the selection array made, then the default grabs (after the
+ * array: the GAINED messages may use the selection).
+ */
+@extern method GrObjBodyClass, MSG_GB_ATTACH_UI
+{
+    GrObjBodyInstance *b;
+
+#if ERROR_CHECK
+    {
+	MemHandle mh = OptrToHandle(oself);
+	LMemBlockHeader *h = MemDeref(mh);
+	VMFileHandle file;
+	word attrs;
+
+	EC_ERROR_IF(!(h->LMBH_flags & LMF_IS_VM),
+		    GROBJ_BODY_MUST_BE_ATTACHED_TO_VM);
+	file = (VMFileHandle) MemGetInfo(mh, MGIT_OWNER_OR_VM_FILE_HANDLE);
+	attrs = VMGetAttributes(file);
+	EC_ERROR_IF(!(attrs & VMA_OBJECT_RELOC), GROBJ_BAD_VM_ATTRIBUTES);
+	EC_ERROR_IF(!(attrs & (VMA_SYNC_UPDATE | VMA_TEMP_ASYNC)),
+		    GROBJ_BAD_VM_ATTRIBUTES);
+	EC_ERROR_IF(!(attrs & VMA_NO_DISCARD_IF_IN_USE),
+		    GROBJ_BAD_VM_ATTRIBUTES);
+    }
+#endif
+    (void) pself;
+    ObjIncInUseCount(OptrToHandle(oself));
+    @call oself::MSG_GB_ATTACH_HEAD(GrObjHead);
+    BodyInstOf(oself)->GBI_fileStatus |= GOFS_OPEN;
+    GrObjBodyCreateSelectionArray(oself);
+
+    b = BodyInstOf(oself);
+    if (b->GBI_flags & GBF_DEFAULT_TARGET) {
+	MetaGrabTargetExclLow(oself);
+	b = BodyInstOf(oself);
+    }
+    if (b->GBI_flags & GBF_DEFAULT_FOCUS)
+	MetaGrabFocusExclLow(oself);
+}
+
+/*
+ * GrObjBodyDetachUI: before the body is removed: undo actions ignored
+ * (there may be no undo context), closed (before the target goes, so
+ * the children know the document is closing), the grabs released
+ * (before the selection array goes: the LOST messages use it), no
+ * longer the head's current body (it may have become one without the
+ * target), nothing selected, the selection array freed.
+ */
+@extern method GrObjBodyClass, MSG_GB_DETACH_UI
+{
+    (void) pself;
+    GrObjGlobalUndoIgnoreActions();
+    BodyInstOf(oself)->GBI_fileStatus &= ~GOFS_OPEN;
+    MetaReleaseFocusExclLow(oself);
+    MetaReleaseTargetExclLow(oself);
+    GrObjBodyMessageToHead(oself, 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GH_CLEAR_CURRENT_BODY, &oself));
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+    GrObjBodyDestroySelectionArray(oself);
+    GrObjGlobalUndoAcceptActions();
+}
+
+/***********************************************************************
+ *		Bounds
+ ***********************************************************************/
+
+@extern method GrObjBodyClass, MSG_GB_SET_BOUNDS_WITHOUT_MARKING_DIRTY
+{
+    (void) pself;
+    GrObjBodySetBoundsLow(oself, bounds);
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_BOUNDS
+{
+    *bounds = pself->GBI_bounds;
+}
+
+/* GrObjBodyVisLayerSetDocBounds: dirty and set only if they change */
+@extern method GrObjBodyClass, MSG_VIS_LAYER_SET_DOC_BOUNDS
+{
+    RectDWord r;
+
+    r.RD_left = left;
+    r.RD_top = top;
+    r.RD_right = right;
+    r.RD_bottom = bottom;
+    if (!memcmp(&pself->GBI_bounds, &r, sizeof(r)))
+	return;
+    ObjMarkDirty(oself);
+    GrObjBodySetBoundsLow(oself, &r);
+}
+
+@extern method GrObjBodyClass, MSG_GB_SET_BOUNDS
+{
+    if (!memcmp(&pself->GBI_bounds, bounds, sizeof(RectDWord)))
+	return;
+    ObjMarkDirty(oself);
+    GrObjBodySetBoundsLow(oself, bounds);
+}
+
+/*
+ * GrObjBodySetBoundsLow: the bounds stored; if the upper left moved,
+ * the translation of the cached gstates changes (remade) and so does
+ * that of the mouse events (the mouse grabbed again if the body has it).
+ */
+static void
+GrObjBodySetBoundsLow(optr oself, const RectDWord *bounds)
+{
+    GrObjBodyInstance *b;
+    word recalc = 0;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    b = BodyInstOf(oself);
+    if (bounds->RD_left != b->GBI_bounds.RD_left) {
+	recalc++;
+	b->GBI_bounds.RD_left = bounds->RD_left;
+    }
+    if (bounds->RD_top != b->GBI_bounds.RD_top) {
+	recalc++;
+	b->GBI_bounds.RD_top = bounds->RD_top;
+    }
+    b->GBI_bounds.RD_right = bounds->RD_right;
+    b->GBI_bounds.RD_bottom = bounds->RD_bottom;
+    if (!recalc)
+	return;
+    @call oself::MSG_VIS_RECREATE_CACHED_GSTATES();
+    if (BodyInstOf(oself)->GBI_fileStatus & GOFS_MOUSE_GRAB)
+	VisGrabMouse(oself);
+}
+
+/***********************************************************************
+ *		Handle sizes and the scale factor
+ ***********************************************************************/
+
+/* rndwwf: the int part, up from a frac above one half, and from one half
+ * if the int part is not negative */
+static word
+GrObjBodyRoundWWFixed(WWFixedAsDWord v)
+{
+    word i = IntegerOf(v);
+    word f = FractionOf(v);
+
+    if (f > 0x8000 || (f == 0x8000 && !(i & 0x8000)))
+	i++;
+    return i;
+}
+
+/* the magnitude of the desired handle size (neg on a byte: -128 stays
+ * 0x80) as a word */
+static word
+GrObjBodyDesiredMagnitude(byte desired)
+{
+    if (desired & 0x80)
+	desired = (byte) -desired;
+    return desired;
+}
+
+@extern method GrObjBodyClass, MSG_META_CONTENT_VIEW_SCALE_FACTOR_CHANGED
+{
+    (void) pself;
+    (void) viewWindow;
+    GrObjBodyCalcHandleSizesFromScaleFactor(oself, xScaleFactor,
+					    yScaleFactor);
+}
+
+/*
+ * GrObjBodySetCurrentOptionsOnViewScaleFactorChanged: GOFA_VIEW_ZOOMED
+ * in the current modifiers if either scale factor is above 1.0 (the int
+ * part compared unsigned, as the asm).
+ */
+static void
+GrObjBodySetCurrentOptionsOnViewScaleFactorChanged(optr oself)
+{
+    GrObjBodyInstance *b;
+    PointWWFixed *s;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    b = BodyInstOf(oself);
+    s = &b->GBI_curScaleFactor;
+    b->GBI_currentModifiers &= ~GOFA_VIEW_ZOOMED;
+    if ((word) s->PF_x.WWF_int > 1 ||
+	((word) s->PF_x.WWF_int == 1 && s->PF_x.WWF_frac) ||
+	(word) s->PF_y.WWF_int > 1 ||
+	((word) s->PF_y.WWF_int == 1 && s->PF_y.WWF_frac))
+	b->GBI_currentModifiers |= GOFA_VIEW_ZOOMED;
+}
+
+/*
+ * GrObjBodyCalcHandleSizesFromScaleFactor: the scale factor stored, the
+ * document sizes of the handles that give the desired pixel size
+ * (rounded, the low byte kept) and of a one pixel nudge (the int part's
+ * low byte and the frac's high byte), then the zoomed option.
+ */
+static void
+GrObjBodyCalcHandleSizesFromScaleFactor(optr oself, WWFixedAsDWord xScale,
+					WWFixedAsDWord yScale)
+{
+    GrObjBodyInstance *b = BodyInstOf(oself);
+    WWFixedAsDWord desired, q;
+
+    b->GBI_curScaleFactor.PF_x = GrObjWWFFromDWord(xScale);
+    b->GBI_curScaleFactor.PF_y = GrObjWWFFromDWord(yScale);
+    desired = (WWFixedAsDWord) GrObjBodyDesiredMagnitude(
+				b->GBI_desiredHandleSize) << 16;
+
+    q = GrUDivWWFixed(desired, xScale);
+    b->GBI_curHandleWidth = (byte) GrObjBodyRoundWWFixed(q);
+    q = GrUDivWWFixed((WWFixedAsDWord) 1 << 16, xScale);
+    b->GBI_curNudgeX.BBF_int = (sbyte) (byte) IntegerOf(q);
+    b->GBI_curNudgeX.BBF_frac = (byte) (FractionOf(q) >> 8);
+
+    q = GrUDivWWFixed(desired, yScale);
+    b->GBI_curHandleHeight = (byte) GrObjBodyRoundWWFixed(q);
+    q = GrUDivWWFixed((WWFixedAsDWord) 1 << 16, yScale);
+    b->GBI_curNudgeY.BBF_int = (sbyte) (byte) IntegerOf(q);
+    b->GBI_curNudgeY.BBF_frac = (byte) (FractionOf(q) >> 8);
+
+    GrObjBodySetCurrentOptionsOnViewScaleFactorChanged(oself);
+}
+
+/*
+ * GrObjBodySetDesiredHandleSize: the handles of the selected objects
+ * undrawn, the size stored and the handle sizes computed from the
+ * current scale factor (the nudges stay), the handles drawn again.
+ */
+@extern method GrObjBodyClass, MSG_GB_SET_DESIRED_HANDLE_SIZE
+{
+    GrObjBodyInstance *b;
+    GStateHandle gstate;
+    WWFixedAsDWord desired, q;
+
+    (void) pself;
+    gstate = @call oself::MSG_GB_CREATE_GSTATE();
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_UNDRAW_HANDLES, &gstate));
+
+    b = BodyInstOf(oself);
+    b->GBI_desiredHandleSize = handleSize;
+    desired = (WWFixedAsDWord) GrObjBodyDesiredMagnitude(handleSize) << 16;
+    q = GrUDivWWFixed(desired, GrObjWWFAsDWord(b->GBI_curScaleFactor.PF_x));
+    b->GBI_curHandleWidth = (byte) GrObjBodyRoundWWFixed(q);
+    q = GrUDivWWFixed(desired, GrObjWWFAsDWord(b->GBI_curScaleFactor.PF_y));
+    b->GBI_curHandleHeight = (byte) GrObjBodyRoundWWFixed(q);
+
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES, &gstate));
+    GrDestroyState(gstate);
+    @call oself::MSG_GB_UPDATE_INSTRUCTION_CONTROLLERS();
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_DESIRED_HANDLE_SIZE
+{
+    return pself->GBI_desiredHandleSize;
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_WINDOW
+{
+    return pself->VCI_window;
+}
+
+/***********************************************************************
+ *		Focus and target
+ ***********************************************************************/
+
+/* GrObjBodyUpdateFocusExcl: the default focus node behaviour */
+static void
+GrObjBodyUpdateFocusExcl(optr oself, Message message)
+{
+    FlowUpdateHierarchicalGrab(oself, MSG_META_GAINED_FOCUS_EXCL,
+			       BODY_VIS_MASTER, BODY_GRAB(GBI_focusExcl),
+			       message);
+}
+
+@extern method GrObjBodyClass, MSG_META_GAINED_FOCUS_EXCL,
+			       MSG_META_LOST_FOCUS_EXCL,
+			       MSG_META_GAINED_SYS_FOCUS_EXCL
+{
+    (void) pself;
+    GrObjBodyUpdateFocusExcl(oself, message);
+}
+
+/* GrObjBodyLostSystemFocusExcl: passed on; the keys down are no longer
+ * known, so the keyboard specific modifiers go */
+@extern method GrObjBodyClass, MSG_META_LOST_SYS_FOCUS_EXCL
+{
+    (void) pself;
+    GrObjBodyUpdateFocusExcl(oself, message);
+    BodyInstOf(oself)->GBI_currentModifiers &= ~GOFA_KEYBOARD_SPECIFIC;
+    GrObjBodySetOptions(oself);
+}
+
+@extern method GrObjBodyClass, MSG_META_GET_FOCUS_EXCL
+{
+    *focusObject = pself->GBI_focusExcl.HG_OD;
+    return TRUE;
+}
+
+@extern method GrObjBodyClass, MSG_META_GET_TARGET_EXCL
+{
+    *targetObject = pself->GBI_targetExcl.HG_OD;
+    return TRUE;
+}
+
+/*
+ * GrObjBodyAlterFTVMCExcl: the body is a target and focus node: those
+ * requests (unless MAEF_NOT_HERE) are handled here, the rest goes to
+ * the superclass.
+ */
+@extern method GrObjBodyClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    (void) pself;
+    if (!(flags & MAEF_NOT_HERE)) {
+	if (flags & MAEF_TARGET) {
+	    FlowAlterHierarchicalGrab(oself, MSG_META_GAINED_TARGET_EXCL,
+				      BODY_VIS_MASTER,
+				      BODY_GRAB(GBI_targetExcl),
+				      objectWantingControl,
+				      (flags & MAEF_GRAB) | MAEF_TARGET);
+	    flags &= ~MAEF_TARGET;
+	}
+	if (flags & MAEF_FOCUS) {
+	    FlowAlterHierarchicalGrab(oself, MSG_META_GAINED_FOCUS_EXCL,
+				      BODY_VIS_MASTER,
+				      BODY_GRAB(GBI_focusExcl),
+				      objectWantingControl,
+				      (flags & MAEF_GRAB) | MAEF_FOCUS);
+	    flags &= ~MAEF_FOCUS;
+	}
+    }
+    if (flags & MAEF_MASK_OF_ALL_HIERARCHIES) {
+	struct { optr o; MetaAlterFTVMCExclFlags f; } p;
+
+	p.o = objectWantingControl;
+	p.f = flags;
+	CObjCallSuperP(&GrObjBodyClass, oself, message, &p, sizeof(p),
+		       NULL, 0);
+    }
+}
+
+@extern method GrObjBodyClass, MSG_GB_GRAB_TARGET_FOCUS
+{
+    (void) pself;
+    MetaGrabTargetExclLow(oself);
+    MetaGrabFocusExclLow(oself);
+}
+
+/*
+ * GrObjBodyUpdateTargetExcl: the default target node behaviour; on the
+ * system target messages GOFS_SYS_TARGETED follows and the selected
+ * objects are told (GOTM_SYS_TARGET).
+ */
+static void
+GrObjBodyUpdateTargetExcl(optr oself, Message message)
+{
+    GrObjBodyInstance *b;
+    Boolean setTarget;
+
+    FlowUpdateHierarchicalGrab(oself, MSG_META_GAINED_TARGET_EXCL,
+			       BODY_VIS_MASTER, BODY_GRAB(GBI_targetExcl),
+			       message);
+    b = BodyInstOf(oself);
+    if (message == MSG_META_GAINED_SYS_TARGET_EXCL) {
+	b->GBI_fileStatus |= GOFS_SYS_TARGETED;
+	setTarget = TRUE;
+    } else if (message == MSG_META_LOST_SYS_TARGET_EXCL) {
+	b->GBI_fileStatus &= ~GOFS_SYS_TARGETED;
+	setTarget = FALSE;
+    } else
+	return;
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_SET_SYS_TARGET, &setTarget));
+}
+
+@extern method GrObjBodyClass, MSG_META_GAINED_SYS_TARGET_EXCL,
+			       MSG_META_LOST_SYS_TARGET_EXCL
+{
+    (void) pself;
+    GrObjBodyUpdateTargetExcl(oself, message);
+}
+
+/*
+ * GrObjBodyGainedTargetExcl: targeted; the head's current body (the
+ * floater tells the selected and edited objects, which may change the
+ * selection), clipboard notifications, all controllers (the text ones
+ * without the select state), and the handle sizes from the view's scale
+ * factor.  Not kept: without a view the asm used what was in its
+ * registers as the scale; here it is 1.0.
+ */
+@extern method GrObjBodyClass, MSG_META_GAINED_TARGET_EXCL
+{
+    VisTextGenerateNotifyParams p;
+    GetScaleParams scale;
+    EventHandle ev;
+    Boolean sent;
+
+    pself->GBI_fileStatus |= GOFS_TARGETED;
+    GrObjBodyUpdateTargetExcl(oself, MSG_META_GAINED_TARGET_EXCL);
+    sent = GrObjBodyMessageToHead(oself, 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GH_SET_CURRENT_BODY, &oself));
+    EC_ERROR_IF(!sent, GROBJ_BODY_NOT_ATTACHED_TO_HEAD);
+    (void) sent;
+    ClipboardAddToNotificationList(oself);
+
+    @call oself::MSG_GB_UPDATE_UI_CONTROLLERS(BODY_ALL_UI_NOTIFICATIONS);
+    @call oself::MSG_GB_UPDATE_INSTRUCTION_CONTROLLERS();
+    memset(&p, 0, sizeof(p));
+    p.VTGNP_notificationTypes =
+	VIS_TEXT_GAINED_TARGET_NOTIFICATION_FLAGS & ~VTNF_SELECT_STATE;
+    p.VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS;
+    @call oself::MSG_GB_GENERATE_TEXT_NOTIFY(&p);
+
+    scale.GSP_xScaleFactor = (WWFixedAsDWord) 1 << 16;
+    scale.GSP_yScaleFactor = (WWFixedAsDWord) 1 << 16;
+    ev = @record GenViewClass::MSG_GEN_VIEW_GET_SCALE_FACTOR(&scale);
+    @call oself::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+    GrObjBodyCalcHandleSizesFromScaleFactor(oself, scale.GSP_xScaleFactor,
+					    scale.GSP_yScaleFactor);
+}
+
+/* GrObjBodyLostTargetExcl: no longer the current body, no mouse grab,
+ * no clipboard notifications; then passed on */
+@extern method GrObjBodyClass, MSG_META_LOST_TARGET_EXCL
+{
+    (void) pself;
+    GrObjBodyMessageToHead(oself, 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GH_CLEAR_CURRENT_BODY, &oself));
+    GrObjBodyClearMouseGrab(oself);
+    VisReleaseMouse(oself);
+    BodyInstOf(oself)->GBI_fileStatus &= ~GOFS_TARGETED;
+    ClipboardRemoveFromNotificationList(oself);
+    @call oself::MSG_GB_UPDATE_INSTRUCTION_CONTROLLERS();
+    GrObjBodyUpdateTargetExcl(oself, message);
+}
+
+/*
+ * GrObjBodySetOptions: the current options are the default ones with
+ * the GOFA_TOGGLE_BITS of the current modifiers toggled and the
+ * GOFA_OR_BITS of both or'ed; when they change a pointer event is
+ * forced so the objects switch to them at once.
+ */
+void
+GrObjBodySetOptions(optr body)
+{
+    GrObjBodyInstance *b;
+    GrObjFunctionsActive opts;
+
+    ECGrObjBodyCheckLMemObject(body);
+    b = BodyInstOf(body);
+    opts = (GrObjFunctionsActive)
+	(((b->GBI_currentModifiers & GOFA_TOGGLE_BITS) ^
+	  (b->GBI_defaultOptions & GOFA_TOGGLE_BITS)) |
+	 (b->GBI_currentModifiers & GOFA_OR_BITS) |
+	 (b->GBI_defaultOptions & GOFA_OR_BITS));
+    if (b->GBI_currentOptions == opts)
+	return;
+    b->GBI_currentOptions = opts;
+    ImForcePtrMethod();
+}
+
+/***********************************************************************
+ *		Relocation
+ ***********************************************************************/
+
+typedef struct {
+    MemHandle	GBRD_block;	/* the body's block */
+    Boolean	GBRD_relocate;	/* FALSE: unrelocate */
+} GrObjBodyRelocData;
+
+static Boolean _pascal
+GrObjBodyRelocCB(void *element, void *enumData)
+{
+    GrObjBlockHandleElement *e = element;
+    const GrObjBodyRelocData *d = enumData;
+    MemHandle h = e->GOBHE_blockHandle;
+
+    if (d->GBRD_relocate)
+	(void) ObjDoRelocation(RELOC_RELOC_HANDLE, d->GBRD_block, &h, &h);
+    else
+	(void) ObjDoUnRelocation(RELOC_RELOC_HANDLE, d->GBRD_block, &h, &h);
+    e->GOBHE_blockHandle = h;
+    return FALSE;
+}
+
+/*
+ * GrObjBodyReloc: the handles of the object block array relocated or
+ * unrelocated.  After a read the body has no parent, window or grabs,
+ * is not realized nor the target, and no suspension is left (from a
+ * crash it would never be cleared).
+ */
+@extern method GrObjBodyClass, _reloc
+{
+    GrObjBodyInstance *b = BodyInstOf(oself);
+    GrObjActionNotificationStruct *ans;
+    GrObjBodyRelocData d;
+
+    if (b->GBI_objBlockArray) {
+	d.GBRD_block = OptrToHandle(oself);
+	d.GBRD_relocate = (message == MSG_META_RELOCATE);
+	(void) ChunkArrayEnum(ConstructOptr(OptrToHandle(oself),
+					    b->GBI_objBlockArray),
+			      &d, GrObjBodyRelocCB);
+    }
+    if (message == MSG_META_RELOCATE &&
+	vmRelocType == VMRT_RELOCATE_AFTER_READ) {
+	b = BodyInstOf(oself);
+	b->GBI_fileStatus &= ~(GOFS_TARGETED | GOFS_OPEN);
+	ans = ObjVarFindData(oself, ATTR_GB_ACTION_NOTIFICATION);
+	if (ans != NULL)
+	    ans->GOANS_suspendCount = 0;
+	b = BodyInstOf(oself);
+	b->GBI_unsuspendOps = 0;
+	b->GBI_suspendCount = 0;
+	b->GBI_mouseGrab = NullOptr;
+	b->GBI_targetExcl.HG_OD = NullOptr;
+	b->GBI_focusExcl.HG_OD = NullOptr;
+	b->GBI_targetExcl.HG_flags = 0;
+	b->GBI_focusExcl.HG_flags = 0;
+	b->GBI_head = NullOptr;
+	b->GBI_graphicsState = 0;
+	b->GBI_currentModifiers = 0;
+	b->GBI_selectionArray = NullOptr;
+	b->VCI_window = 0;
+	b->VCI_gadgetExcl = NullOptr;
+	b->VI_typeFlags |= VTF_IS_INPUT_NODE;
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		Invalidation, the handle size, clearing, freeing
+ ***********************************************************************/
+
+@extern method GrObjBodyClass, MSG_VIS_INVALIDATE
+{
+    GStateHandle gstate;
+    RectDWord bounds;
+
+    (void) pself;
+    gstate = @call oself::MSG_GB_CREATE_GSTATE();
+    bounds = BodyInstOf(oself)->GBI_bounds;
+    GrInvalRectDWord(gstate, &bounds);
+    GrDestroyState(gstate);
+}
+
+@extern method GrObjBodyClass, MSG_GB_INVALIDATE
+{
+    (void) pself;
+    GrObjBodySendToChildren(oself,
+			    &GROBJ_MESSAGE_NO_PARAMS(MSG_GO_INVALIDATE));
+}
+
+/*
+ * GrObjBodyClear: the body and all its children destroyed, the blocks
+ * of the children freed (MSG_META_FINAL_OBJ_FREE), not the body's.
+ * Not kept: the asm left the body's chunk handle in dx, so its low byte
+ * was the VisUpdateMode of MSG_VIS_DESTROY; VUM_NOW here.
+ */
+@extern method GrObjBodyClass, MSG_GB_CLEAR
+{
+    (void) pself;
+    GrObjBodyMessageToHead(oself, 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GH_CLEAR_CURRENT_BODY, &oself));
+    GrObjBodyMessageToGOAM(oself, 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GOAM_DETACH_BODY, &oself));
+    @call oself::MSG_VIS_DESTROY(VUM_NOW);
+}
+
+static Boolean _pascal
+GrObjBodyFreeBlocksCB(void *element, void *enumData)
+{
+    (void) enumData;
+    ObjFreeObjBlock(((GrObjBlockHandleElement *) element)->GOBHE_blockHandle);
+    return FALSE;
+}
+
+/* GrObjBodyFreeObjBlocks: every block of the array freed, the array
+ * emptied */
+static void
+GrObjBodyFreeObjBlocks(optr oself)
+{
+    ChunkHandle arr = BodyInstOf(oself)->GBI_objBlockArray;
+    optr a;
+
+    if (!arr)
+	return;
+    a = ConstructOptr(OptrToHandle(oself), arr);
+    (void) ChunkArrayEnum(a, NULL, GrObjBodyFreeBlocksCB);
+    ChunkArrayZero(a);
+}
+
+/* GrObjBodyFinalObjFree: the children told, the gstate, the selection
+ * array, the priority list and the children's blocks freed */
+@extern method GrObjBodyClass, MSG_META_FINAL_OBJ_FREE
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    GrObjBodySendToChildren(oself,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_QUICK_TOTAL_BODY_CLEAR));
+    gstate = BodyInstOf(oself)->GBI_graphicsState;
+    if (gstate)
+	GrDestroyState(gstate);
+    GrObjBodyDestroySelectionArray(oself);
+    GrObjBodyPriorityListDestroy(oself);
+    GrObjBodyFreeObjBlocks(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		Instantiating, adding and removing children
+ ***********************************************************************/
+
+/*
+ * GrObjBodyInstantiateGrObj: an object of the class in a block managed
+ * by the body; it gets an undo chain that frees it completely if its
+ * creation is undone and a new chain started, and its potential size is
+ * added to its block.
+ */
+@extern method GrObjBodyClass, MSG_GB_INSTANTIATE_GROBJ
+{
+    MemHandle block;
+    optr obj;
+
+    (void) pself;
+    block = @call oself::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    obj = ObjInstantiate(block, class);
+    @send obj::MSG_GO_GENERATE_UNDO_UNDO_CLEAR_CHAIN();
+    @send obj::MSG_GO_ADD_POTENTIAL_SIZE_TO_BLOCK();
+    return obj;
+}
+
+@extern method GrObjBodyClass, MSG_GB_ADD_GROBJ_THEN_DRAW
+{
+    (void) pself;
+    @call oself::MSG_GB_ADD_GROBJ(object, flags);
+    @call oself::MSG_GB_DRAW_GROBJ(object);
+}
+
+/*
+ * GrObjBodyDrawGrObj: the object drawn if it is the top one (its draw
+ * link is the parent link), else invalidated.
+ */
+@extern method GrObjBodyClass, MSG_GB_DRAW_GROBJ
+{
+    MemHandle mh = OptrToHandle(grobjOD);
+    GStateHandle gstate;
+    GrObjDrawFlags drawFlags;
+
+    (void) pself;
+    (void) ObjLockObjBlock(mh);
+    if (OptrToChunk(GrObjInstOf(grobjOD)->GOI_drawLink.LP_next) &
+	LP_IS_PARENT) {
+	gstate = @call oself::MSG_GB_CREATE_GSTATE();
+	if (gstate) {
+	    drawFlags = GrObjBodySetGrObjDrawFlagsForDraw(oself, 0);
+	    @call grobjOD::MSG_GO_DRAW(gstate, 0, drawFlags);
+	    GrDestroyState(gstate);
+	}
+    } else
+	@call grobjOD::MSG_GO_INVALIDATE();
+    MemUnlock(mh);
+}
+
+/* GrObjBodySendWrapNotificationForAddAndRemove: GOANT_WRAP_CHANGED for
+ * an object with a wrap flag */
+static void
+GrObjBodySendWrapNotificationForAddAndRemove(optr child)
+{
+    GrObjAttrFlags flags = @call child::MSG_GO_GET_GROBJ_ATTR_FLAGS();
+
+    if (flags & GOAF_WRAP)
+	@send child::MSG_GO_NOTIFY_ACTION(GOANT_WRAP_CHANGED);
+}
+
+/*
+ * GrObjBodyConvertListPosition: a draw list position to a reverse list
+ * one and back: the child count minus the position (0 if negative), the
+ * GOBAGOF_DRAW_LIST_POSITION bit flipped.
+ */
+static GrObjBodyAddGrObjFlags
+GrObjBodyConvertListPosition(optr oself, GrObjBodyAddGrObjFlags flags)
+{
+    word other = (word) (~flags & GOBAGOF_DRAW_LIST_POSITION);
+    word pos = (word) (flags & ~GOBAGOF_DRAW_LIST_POSITION);
+    sword r;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    r = (sword) (word) (BodyInstOf(oself)->GBI_childCount - pos);
+    if (r < 0)
+	r = 0;
+    return (GrObjBodyAddGrObjFlags) ((word) r | other);
+}
+
+/*
+ * GrObjBodyAddGrObjLow: the child into both lists without telling it.
+ * GOBAGOF_DRAW_LIST_POSITION is where CCF_MARK_DIRTY is, so the draw
+ * list add marks dirty; the reverse list position does not have it, so
+ * it is set.
+ */
+static void
+GrObjBodyAddGrObjLow(optr oself, optr child, GrObjBodyAddGrObjFlags flags)
+{
+    ECGrObjBodyCheckLMemObject(oself);
+    if (!(flags & GOBAGOF_DRAW_LIST_POSITION))
+	flags = GrObjBodyConvertListPosition(oself, flags);
+    ObjCompAddChild(oself, child, flags, BODY_MASTER_OFFSET,
+		    BODY_DRAW_COMP, GROBJ_DRAW_LINK);
+    flags = GrObjBodyConvertListPosition(oself, flags);
+    flags |= CCF_MARK_DIRTY;
+    ObjCompAddChild(oself, child, flags, BODY_MASTER_OFFSET,
+		    BODY_REVERSE_COMP, GROBJ_REVERSE_LINK);
+    BodyInstOf(oself)->GBI_childCount++;
+}
+
+/* GrObjBodyGenerateUndoAddToBodyChain: the undo of an add is the
+ * child's MSG_GO_REMOVE_FROM_BODY */
+static void
+GrObjBodyGenerateUndoAddToBodyChain(optr oself, optr child)
+{
+    AddUndoActionStruct a;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    if (!GrObjGlobalStartUndoChainNoText(oself)) {
+	memset(&a, 0, sizeof(a));
+	a.AUAS_data.UAS_dataType = UADT_FLAGS;
+	a.AUAS_data.UAS_appType =
+	    (dword) (word) MSG_GO_REMOVE_FROM_BODY << 16;
+	a.AUAS_flags = 0;
+	a.AUAS_output = child;
+	@send process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(&a);
+    }
+    GrObjGlobalEndUndoChain();
+}
+
+/*
+ * GrObjBodyAddGrObj: the undo chain, the child into the lists, told;
+ * the wrap notification after it is in (it may be used for the wrap
+ * areas).
+ */
+@extern method GrObjBodyClass, MSG_GB_ADD_GROBJ
+{
+    (void) pself;
+    GrObjBodyGenerateUndoAddToBodyChain(oself, object);
+    GrObjBodyAddGrObjLow(oself, object, flags);
+    @send object::MSG_GO_AFTER_ADDED_TO_BODY();
+    GrObjBodySendWrapNotificationForAddAndRemove(object);
+}
+
+/* GrObjBodyRemoveGrObjLow: the child out of both lists without telling
+ * it */
+static void
+GrObjBodyRemoveGrObjLow(optr oself, optr child)
+{
+    ECGrObjBodyCheckLMemObject(oself);
+    BodyInstOf(oself)->GBI_childCount--;
+    ObjCompRemoveChild(oself, child, CCF_MARK_DIRTY, BODY_MASTER_OFFSET,
+		       BODY_DRAW_COMP, GROBJ_DRAW_LINK);
+    ObjCompRemoveChild(oself, child, CCF_MARK_DIRTY, BODY_MASTER_OFFSET,
+		       BODY_REVERSE_COMP, GROBJ_REVERSE_LINK);
+}
+
+/*
+ * GrObjBodyGenerateUndoRemoveFromBodyChain: the undo of a removal adds
+ * the child again at its place in the reverse list and draws it.  The
+ * child and the position are the parameters of the undo message (the
+ * asm's cx:dx and bp): GrObjGlobalAddPtrUndoAction.
+ */
+static void
+GrObjBodyGenerateUndoRemoveFromBodyChain(optr oself, optr child)
+{
+    DrawOrderAndReverseDrawOrder pos;
+    GrObjBodyAddGrObjParams p;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    if (!GrObjGlobalStartUndoChainNoText(oself)) {
+	/* (the asm used the position whether found or not) */
+	memset(&pos, 0, sizeof(pos));
+	(void) @call oself::MSG_GB_FIND_GROBJ(&pos, child);
+	memset(&p, 0, sizeof(p));
+	p.GBAGP_object = child;
+	p.GBAGP_flags = pos.DOARDO_reverseDrawOrder;
+	GrObjGlobalAddPtrUndoAction(oself, MSG_GB_ADD_GROBJ_THEN_DRAW, 0,
+				    &p, sizeof(p), 0);
+    }
+    GrObjGlobalEndUndoChain();
+}
+
+/*
+ * GrObjBodyRemoveGrObj: the undo chain, the child told before it goes,
+ * out of the lists; the wrap notification after (it must not be used for
+ * the wrap areas any more).
+ */
+@extern method GrObjBodyClass, MSG_GB_REMOVE_GROBJ
+{
+    (void) pself;
+    GrObjBodyGenerateUndoRemoveFromBodyChain(oself, childOD);
+    @send childOD::MSG_GO_BEFORE_REMOVED_FROM_BODY();
+    GrObjBodyRemoveGrObjLow(oself, childOD);
+    GrObjBodySendWrapNotificationForAddAndRemove(childOD);
+}
+
+/***********************************************************************
+ *		GStates
+ ***********************************************************************/
+
+/* GrObjBodyVupCreateGState: the parent's gstate with the body's
+ * translation */
+@extern method GrObjBodyClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    GStateHandle gstate;
+    GrObjBodyInstance *b;
+
+    (void) pself;
+    gstate = @callsuper();
+    b = BodyInstOf(oself);
+    GrApplyTranslationDWord(gstate, b->GBI_bounds.RD_left,
+			    b->GBI_bounds.RD_top);
+    return gstate;
+}
+
+/*
+ * GrObjBodyCreateGState: a new gstate on the body's window with the
+ * transform, the color map mode of the text and two text mode bits
+ * (control characters, optional hyphens) of the cached one, so the
+ * caller can destroy it as one of GrCreateState and nothing vups.
+ * Without a cached gstate it vups for one.
+ */
+GStateHandle
+GrObjBodyCreateGState(optr body)
+{
+    GrObjBodyInstance *b = BodyInstOf(body);
+    GStateHandle cached = b->GBI_graphicsState;
+    GStateHandle gstate;
+    WindowHandle window;
+    TransMatrix tm;
+    word colorMap, mode;
+
+    if (!cached)
+	return @call body::MSG_VIS_VUP_CREATE_GSTATE();
+    window = b->VCI_window;
+    GrGetTransform(cached, &tm);
+    colorMap = GrGetTextColorMap(cached);
+    mode = GrGetTextMode(cached);
+    gstate = GrCreateState(window);
+    GrSetTextMode(gstate,
+		  (TextMode) (mode & (TM_DRAW_CONTROL_CHARS |
+				      TM_DRAW_OPTIONAL_HYPHENS)),
+		  TM_DRAW_CONTROL_CHARS | TM_DRAW_OPTIONAL_HYPHENS);
+    GrSetTextColorMap(gstate, colorMap);
+    GrSetTransform(gstate, &tm);
+    return gstate;
+}
+
+@extern method GrObjBodyClass, MSG_GB_CREATE_GSTATE
+{
+    (void) pself;
+    return GrObjBodyCreateGState(oself);
+}
+
+/* GrObjBodyRecreateCachedGStates: the cached gstate remade (if there is
+ * one), and the edited object's (it may have one) */
+@extern method GrObjBodyClass, MSG_VIS_RECREATE_CACHED_GSTATES
+{
+    GStateHandle gstate = pself->GBI_graphicsState;
+
+    if (gstate) {
+	GrDestroyState(gstate);
+	gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	BodyInstOf(oself)->GBI_graphicsState = gstate;
+    }
+    GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_RECREATE_CACHED_GSTATES));
+}
+
+/***********************************************************************
+ *		The object blocks
+ ***********************************************************************/
+
+typedef struct {
+    MemHandle	GBPS_block;
+    word	GBPS_delta;
+} GrObjBodyPotentialSizeData;
+
+static Boolean _pascal
+GrObjBlockHandleElementUpdatePotentialSizeCB(void *element, void *enumData)
+{
+    GrObjBlockHandleElement *e = element;
+    const GrObjBodyPotentialSizeData *d = enumData;
+
+    if (e->GOBHE_blockHandle != d->GBPS_block)
+	return FALSE;
+    e->GOBHE_potentialSize = (word) (e->GOBHE_potentialSize + d->GBPS_delta);
+    return TRUE;
+}
+
+/*
+ * GrObjBodyChangePotentialExpansion: the potential size of the block's
+ * element changed by delta.  Kept quirk: the asm marked the array chunk
+ * dirty (*ds:si was the array by then), not the body.
+ */
+static void
+GrObjBodyChangePotentialExpansion(optr oself, MemHandle block, word delta)
+{
+    ChunkHandle arr = BodyInstOf(oself)->GBI_objBlockArray;
+    GrObjBodyPotentialSizeData d;
+    optr a;
+
+    if (!arr)
+	return;
+    a = ConstructOptr(OptrToHandle(oself), arr);
+    ObjMarkDirty(a);
+    d.GBPS_block = block;
+    d.GBPS_delta = delta;
+    (void) ChunkArrayEnum(a, &d, GrObjBlockHandleElementUpdatePotentialSizeCB);
+}
+
+@extern method GrObjBodyClass, MSG_GB_INCREASE_POTENTIAL_EXPANSION
+{
+    (void) pself;
+    GrObjBodyChangePotentialExpansion(oself, block, potentialExpansion);
+}
+
+@extern method GrObjBodyClass, MSG_GB_DECREASE_POTENTIAL_EXPANSION
+{
+    (void) pself;
+    GrObjBodyChangePotentialExpansion(oself, block,
+				      (word) -potentialExpansion);
+}
+
+/* a block that may take one more object: its potential size leaves room
+ * for the largest object and it is not too big yet */
+static Boolean _pascal
+GrObjBlockHandleElementGetUnfullBlockCB(void *element, void *enumData)
+{
+    GrObjBlockHandleElement *e = element;
+
+    if (e->GOBHE_potentialSize >= MAX_ALLOWED_POTENTIAL_BLOCK_SIZE -
+				   MAX_ALLOWED_POTENTIAL_GROBJ_SIZE)
+	return FALSE;
+    if (MemGetInfo(e->GOBHE_blockHandle, MGIT_SIZE) >=
+	MAX_DESIRED_BLOCK_SIZE + 1)
+	return FALSE;
+    *(MemHandle *) enumData = e->GOBHE_blockHandle;
+    return TRUE;
+}
+
+/*
+ * GrObjBodyAlloc: an object block for the process's first thread,
+ * attached to the body's VM file (its handle preserved).
+ */
+static MemHandle
+GrObjBodyAlloc(optr oself)
+{
+    MemHandle mh;
+    VMFileHandle file;
+    VMBlockHandle vmBlock;
+
+    mh = UserAllocObjBlock(ProcInfo(GeodeGetProcessHandle()));
+    file = GrObjGlobalGetVMFile(OptrToHandle(oself));
+    vmBlock = VMAttach(file, 0, mh);
+    VMPreserveBlocksHandle(file, vmBlock);
+    return mh;
+}
+
+/* GrObjBodyAddObjBlock: the block's output is the body; it becomes the
+ * first element of the array */
+static void
+GrObjBodyAddObjBlock(optr oself, MemHandle mh)
+{
+    ObjLMemBlockHeader *h;
+    GrObjBlockHandleElement *e;
+    optr a;
+
+    h = ObjLockObjBlock(mh);
+    h->OLMBH_output = oself;
+    MemUnlock(mh);
+    a = ConstructOptr(OptrToHandle(oself),
+		      BodyInstOf(oself)->GBI_objBlockArray);
+    e = ChunkArrayInsertAt(a, ChunkArrayElementToPtr(a, 0, NULL), 0);
+    e->GOBHE_blockHandle = mh;
+    e->GOBHE_potentialSize = 0;
+}
+
+static MemHandle
+GrObjBodyAllocGrObjBlock(optr oself)
+{
+    MemHandle mh;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    mh = GrObjBodyAlloc(oself);
+    GrObjBodyAddObjBlock(oself, mh);
+    return mh;
+}
+
+/*
+ * GrObjBodyGetBlockForOneGrObj: a block of the array with room, else a
+ * new one (the array made first if there is none).  Kept quirk: the
+ * body is not marked dirty when it gets the array.
+ */
+@extern method GrObjBodyClass, MSG_GB_GET_BLOCK_FOR_ONE_GROBJ
+{
+    MemHandle block = 0;
+    ChunkHandle arr = pself->GBI_objBlockArray;
+
+    if (arr) {
+	(void) ChunkArrayEnum(ConstructOptr(OptrToHandle(oself), arr),
+			      &block, GrObjBlockHandleElementGetUnfullBlockCB);
+	if (block)
+	    return block;
+    } else {
+	arr = ChunkArrayCreate(OptrToHandle(oself),
+			       sizeof(GrObjBlockHandleElement), 0, OCF_DIRTY);
+	BodyInstOf(oself)->GBI_objBlockArray = arr;
+    }
+    return GrObjBodyAllocGrObjBlock(oself);
+}
+
+/***********************************************************************
+ *		Action notification
+ ***********************************************************************/
+
+/*
+ * GrObjBodySetActionNotificationOutput: the output for grobjects without
+ * one of their own (none: cleared).  Kept quirk: the message is not
+ * stored (GrObjGlobalSetActionNotificationOutput takes none, as the
+ * asm).
+ */
+@extern method GrObjBodyClass, MSG_GB_SET_ACTION_NOTIFICATION_OUTPUT
+{
+    (void) messageNumber;
+    if (OptrToHandle(object))
+	pself->GBI_flags |= GBF_HAS_ACTION_NOTIFICATION;
+    else
+	pself->GBI_flags &= ~GBF_HAS_ACTION_NOTIFICATION;
+    ObjMarkDirty(oself);
+    GrObjGlobalSetActionNotificationOutput(oself,
+				ATTR_GB_ACTION_NOTIFICATION, object);
+}
+
+@extern method GrObjBodyClass, MSG_GB_SUSPEND_ACTION_NOTIFICATION
+{
+    (void) pself;
+    GrObjGlobalSuspendActionNotification(oself, ATTR_GB_ACTION_NOTIFICATION);
+}
+
+@extern method GrObjBodyClass, MSG_GB_UNSUSPEND_ACTION_NOTIFICATION
+{
+    (void) pself;
+    GrObjGlobalUnsuspendActionNotification(oself,
+					   ATTR_GB_ACTION_NOTIFICATION);
+}
+
+/***********************************************************************
+ *		Suspension
+ ***********************************************************************/
+
+/* GrObjBodyIgnoreUndoActionsAndSuspend: a suspend without a new undo
+ * chain (selecting objects must not toss out the previous undo) */
+@extern method GrObjBodyClass, MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND
+{
+    (void) pself;
+    GrObjGlobalUndoIgnoreActions();
+    @call oself::MSG_META_SUSPEND();
+}
+
+@extern method GrObjBodyClass, MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS
+{
+    (void) pself;
+    @call oself::MSG_META_UNSUSPEND();
+    GrObjGlobalUndoAcceptActions();
+}
+
+/*
+ * GrObjBodySuspend: no invalidations or UI notifications while the count
+ * is not zero (action notifications still go out).  The first suspend
+ * starts an undo chain with an unsuspend in it (so undoing is suspended
+ * too).  The window and the selected objects are suspended, the edited
+ * object only if the body is the target (an object added to a body
+ * without the target gets no GAINED_TARGET_EXCL, so its count would not
+ * match the body's).
+ */
+@extern method GrObjBodyClass, MSG_META_SUSPEND
+{
+    GStateHandle gstate;
+
+    if (pself->GBI_suspendCount == 0) {
+	(void) GrObjGlobalStartUndoChainNoText(oself);
+	GrObjGlobalAddFlagsUndoAction(oself, MSG_META_UNSUSPEND, 0, 0, 0,
+				      0);
+	pself = BodyInstOf(oself);
+    }
+    pself->GBI_suspendCount++;
+    gstate = pself->GBI_graphicsState;
+    if (gstate)
+	WinSuspendUpdate(gstate);
+    GrObjBodySendToSelectedGrObjs(oself,
+				  &GROBJ_MESSAGE_NO_PARAMS(MSG_META_SUSPEND));
+    if (BodyInstOf(oself)->GBI_fileStatus & GOFS_TARGETED)
+	GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+			       &GROBJ_MESSAGE_NO_PARAMS(MSG_META_SUSPEND));
+}
+
+/*
+ * GrObjBodyUnsuspend: the window, the selected objects and (if the
+ * target) the edited object unsuspended; when the count reaches zero the
+ * undo chain of the first suspend ends (with a suspend in it, so undoing
+ * is suspended too) and the UI and text notifications held back go out.
+ */
+@extern method GrObjBodyClass, MSG_META_UNSUSPEND
+{
+    GrObjBodyInstance *b;
+    VisTextGenerateNotifyParams p;
+    GStateHandle gstate;
+    word count = pself->GBI_suspendCount;
+    word ops;
+
+    EC_ERROR_IF(count == 0,
+		GROBJ_BODY_UNSUSPENDED_WHEN_NOT_ALREADY_SUSPENDED);
+    if (count == 0)
+	return;
+    gstate = pself->GBI_graphicsState;
+    if (gstate)
+	WinUnSuspendUpdate(gstate);
+    GrObjBodySendToSelectedGrObjs(oself,
+			&GROBJ_MESSAGE_NO_PARAMS(MSG_META_UNSUSPEND));
+    if (BodyInstOf(oself)->GBI_fileStatus & GOFS_TARGETED)
+	GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+			       &GROBJ_MESSAGE_NO_PARAMS(MSG_META_UNSUSPEND));
+
+    b = BodyInstOf(oself);
+    count--;
+    b->GBI_suspendCount = count;
+    if (count)
+	return;
+
+    GrObjGlobalAddFlagsUndoAction(oself, MSG_META_SUSPEND, 0, 0, 0, 0);
+    GrObjGlobalEndUndoChain();
+    b = BodyInstOf(oself);
+    ops = b->GBI_unsuspendOps;
+    b->GBI_unsuspendOps = 0;
+    if (ops) {
+	@call oself::MSG_GB_UPDATE_UI_CONTROLLERS(ops);
+	b = BodyInstOf(oself);
+    }
+    ops = b->GBI_textUnsuspendOps;
+    b->GBI_textUnsuspendOps = 0;
+    if (ops) {
+	memset(&p, 0, sizeof(p));
+	p.VTGNP_notificationTypes = ops;
+	p.VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS;
+	@call oself::MSG_GB_GENERATE_TEXT_NOTIFY(&p);
+    }
+}
+
+/***********************************************************************
+ *		Undo
+ ***********************************************************************/
+
+/* GrObjBodyUndo: the GOUAT_undoMessage (high word of the app type) */
+@extern method GrObjBodyClass, MSG_META_UNDO
+{
+    (void) pself;
+    GrObjGlobalUndoCallWithData(oself,
+			(Message) (word) (undoData->UAS_appType >> 16),
+			undoData);
+}
+
+/* GrObjBodyUndoFreeingAction: the GOUAT_freeMessage (low word) */
+@extern method GrObjBodyClass, MSG_META_UNDO_FREEING_ACTION
+{
+    (void) pself;
+    GrObjGlobalUndoCallWithData(oself,
+			(Message) (word) data->AUAS_data.UAS_appType,
+			&data->AUAS_data);
+}
+
+/***********************************************************************
+ *		Classed events
+ ***********************************************************************/
+
+/*
+ * GrObjBodySendClassedEventToEditSelection: the event to the edit grab
+ * (a copy) and to the selected objects (the original, freed by them);
+ * there is never both, so the right one acts.
+ */
+static void
+GrObjBodySendClassedEventToEditSelection(optr oself, EventHandle event,
+					 TravelOption travel)
+{
+    GrObjBodyClassedEventParams p;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    p.GBSCE_event = ObjDuplicateMessage(event);
+    p.GBSCE_travel = travel;
+    if (!GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p)))
+	ObjFreeMessage(p.GBSCE_event);
+    GrObjBodySendClassedEventToSelectedGrObjs(oself, event, travel);
+}
+
+/* GrObjBodyIsInClass: MSG_META_IS_OBJECT_IN_CLASS to an object of the
+ * body through send (FALSE if there is none or it is not) */
+static Boolean
+GrObjBodyIsInClass(optr oself, ClassStruct *cls,
+		   Boolean (*send)(optr, MessageFlags, const GrObjMessage *),
+		   Boolean *found)
+{
+    Boolean in = FALSE;
+
+    *found = send(oself, MF_FIXUP_DS | MF_CALL,
+		  &GROBJ_MESSAGE(MSG_META_IS_OBJECT_IN_CLASS, &cls, &in));
+    return in;
+}
+
+/*
+ * GrObjBodySendClassedEvent: to the focus if there is one (else here);
+ * to the target: default attributes first, then a message without a
+ * class goes to the leaf (search and spell, suspend and unsuspend are
+ * the body's; the edit object; text messages to the edit object and
+ * the selection under one suspension; else here); one with a class
+ * here, to the head or the ruler if they are of it, VisClass messages
+ * and the rest to the edit object and the selection under one undo
+ * chain.
+ */
+@extern method GrObjBodyClass, MSG_META_SEND_CLASSED_EVENT
+{
+    GrObjBodyClassedEventParams p;
+    ClassStruct *cls;
+    optr dest;
+    Message msg;
+    Boolean found, inHead;
+
+    p.GBSCE_event = event;
+    p.GBSCE_travel = whereTo;
+    if ((word) whereTo == (word) TO_FOCUS) {
+	if (!OptrToHandle(pself->GBI_focusExcl.HG_OD)) {
+	    @callsuper();
+	    return;
+	}
+	GrObjBodyMessageToFocus(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p));
+	return;
+    }
+    if ((word) whereTo != (word) TO_TARGET) {
+	@callsuper();
+	return;
+    }
+
+    @call oself::MSG_GB_SEND_CLASSED_EVENT_SET_DEFAULT_ATTRS(event,
+							    whereTo);
+    msg = ObjGetMessageInfo(event, &dest);
+    cls = (ClassStruct *) (uintptr_t) dest;
+
+    if (!cls) {
+	if (GrObjGlobalCheckForMetaSearchSpellMessages(msg) ||
+	    GrObjGlobalCheckForMetaSuspendUnsuspendMessages(msg)) {
+	    @callsuper();
+	    return;
+	}
+	if (OptrToHandle(BodyInstOf(oself)->GBI_targetExcl.HG_OD)) {
+	    GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p));
+	    return;
+	}
+	if (!GrObjGlobalCheckForMetaTextMessages(msg)) {
+	    @callsuper();
+	    return;
+	}
+	/* one undo chain for the whole operation; fixes multiple
+	 * updates of text menus that send no suspend/unsuspend */
+	@call oself::MSG_META_SUSPEND();
+	GrObjBodySendClassedEventToEditSelection(oself, event, whereTo);
+	@call oself::MSG_META_UNSUSPEND();
+	return;
+    }
+
+    if (@call oself::MSG_META_IS_OBJECT_IN_CLASS(cls)) {
+	@callsuper();
+	return;
+    }
+    inHead = GrObjBodyIsInClass(oself, cls, GrObjBodyMessageToHead,
+				&found);
+    EC_ERROR_IF(!found, GROBJ_BODY_NOT_ATTACHED_TO_HEAD);
+    if (inHead) {
+	found = GrObjBodyMessageToHead(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p));
+	EC_ERROR_IF(!found, GROBJ_BODY_NOT_ATTACHED_TO_HEAD);
+	return;
+    }
+    /* VisRuler messages go to the ruler, but Vis messages meant for the
+     * wards must not be eaten by it */
+    if (cls != &VisClass &&
+	GrObjBodyIsInClass(oself, cls, GrObjBodyMessageToRuler, &found)) {
+	GrObjBodyMessageToRuler(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p));
+	return;
+    }
+    (void) GrObjGlobalStartUndoChainNoText(oself);
+    GrObjBodySendClassedEventToEditSelection(oself, event, whereTo);
+    GrObjGlobalEndUndoChain();
+}
+
+/* messages never used for the default attributes: of VisTextClass, and
+ * of any other class (or none) */
+static const Message visTextMessageIgnoreList[] = {
+    MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC,
+    MSG_VIS_TEXT_REPLACE_TEXT,
+    MSG_META_DISPATCH_EVENT
+};
+
+static const Message normalMessageIgnoreList[] = {
+    MSG_META_STYLED_OBJECT_DEFINE_STYLE,
+    MSG_META_STYLED_OBJECT_REDEFINE_STYLE,
+    MSG_META_STYLED_OBJECT_SAVE_STYLE,
+    MSG_META_STYLED_OBJECT_REQUEST_ENTRY_MONIKER,
+    MSG_META_STYLED_OBJECT_UPDATE_MODIFY_BOX,
+    MSG_META_STYLED_OBJECT_MODIFY_STYLE,
+    MSG_META_STYLED_OBJECT_LOAD_STYLE_SHEET,
+    MSG_META_STYLED_OBJECT_DESCRIBE_STYLE,
+    MSG_META_STYLED_OBJECT_DESCRIBE_ATTRS,
+    MSG_META_STYLED_OBJECT_DELETE_STYLE,
+    MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC,
+    MSG_VIS_TEXT_REPLACE_TEXT,
+    MSG_META_DISPATCH_EVENT
+};
+
+/*
+ * GrObjBodySetDefaultAttrs: a copy of the event to the attribute
+ * manager unless the message is in the ignore list; a text message also
+ * updates the text controllers (the GOAM's text object is not the
+ * target, so it would not).
+ */
+static void
+GrObjBodySetDefaultAttrs(optr oself, EventHandle event, TravelOption travel)
+{
+    const Message *list;
+    word n, i;
+    optr dest;
+    Message msg;
+    GrObjBodyClassedEventParams p;
+    VisTextGenerateNotifyParams tp;
+
+    msg = ObjGetMessageInfo(event, &dest);
+    if ((ClassStruct *) (uintptr_t) dest == &VisTextClass) {
+	list = visTextMessageIgnoreList;
+	n = sizeof(visTextMessageIgnoreList) / sizeof(Message);
+    } else {
+	list = normalMessageIgnoreList;
+	n = sizeof(normalMessageIgnoreList) / sizeof(Message);
+    }
+    for (i = 0; i < n; i++)
+	if (list[i] == msg)
+	    return;
+    p.GBSCE_event = ObjDuplicateMessage(event);
+    p.GBSCE_travel = travel;
+    GrObjBodyMessageToGOAM(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p));
+    if (!GrObjGlobalCheckForClassedMetaTextMessages(event))
+	return;
+    memset(&tp, 0, sizeof(tp));
+    tp.VTGNP_notificationTypes =
+	VIS_TEXT_STANDARD_NOTIFICATION_FLAGS & ~VTNF_SELECT_STATE;
+    tp.VTGNP_sendFlags = 0;
+    @call oself::MSG_GB_GENERATE_TEXT_NOTIFY(&tp);
+}
+
+/*
+ * GrObjBodySendClassedEventSetDefaultAttrs: the event (not damaged:
+ * copies are used) sets the default attributes if nothing is selected
+ * or edited.  Because the attribute manager keeps the text attributes,
+ * text and style messages set them too when no text object is selected
+ * or edited (else the text controllers would not update); only then,
+ * else they would be handled twice.
+ */
+@extern method GrObjBodyClass, MSG_GB_SEND_CLASSED_EVENT_SET_DEFAULT_ATTRS
+{
+    Boolean found;
+
+    if (OptrToHandle(pself->GBI_targetExcl.HG_OD)) {
+	if (GrObjBodyIsInClass(oself, &TextGuardianClass,
+			       GrObjBodyMessageToEdit, &found))
+	    return;
+    } else if (GrObjBodyGetNumSelectedGrObjs(oself) == 0) {
+	GrObjBodySetDefaultAttrs(oself, event, travelOption);
+	return;
+    } else if (GrObjBodyCheckForSelectedGrObjTexts(oself))
+	return;
+    if (GrObjGlobalCheckForClassedMetaTextMessages(event) ||
+	GrObjGlobalCheckForClassedMetaStylesMessages(event))
+	GrObjBodySetDefaultAttrs(oself, event, travelOption);
+}
+
+/***********************************************************************
+ *		Duplicates, depth, finding children
+ ***********************************************************************/
+
+/* GrObjBodyAddDuplicateFloater: a copy of the object (in a block of the
+ * body) added on top */
+@extern method GrObjBodyClass, MSG_GB_ADD_DUPLICATE_FLOATER
+{
+    optr dup;
+
+    (void) pself;
+    dup = @call dupOD::MSG_GO_DUPLICATE_FLOATER(oself);
+    @call oself::MSG_GB_ADD_GROBJ(dup,
+				  GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    return dup;
+}
+
+/*
+ * GrObjBodyChangeGrObjDepth: the object moved to another place in both
+ * lists (the selection array may then be out of draw order).  The
+ * passed position may be GOBAGOR_LAST, so the lesser of it and the
+ * position in the other list is taken; all is done with reverse list
+ * positions; a null move does nothing; moving up accounts for the
+ * object having been removed first.
+ */
+@extern method GrObjBodyClass, MSG_GB_CHANGE_GROBJ_DEPTH
+{
+    DrawOrderAndReverseDrawOrder pos;
+    GrObjBodyAddGrObjFlags other, dest;
+    word cur;
+    Boolean found;
+
+    (void) pself;
+    other = GrObjBodyConvertListPosition(oself, flags);
+    dest = ((word) (flags & ~GOBAGOF_DRAW_LIST_POSITION) <
+	    (word) (other & ~GOBAGOF_DRAW_LIST_POSITION)) ? flags : other;
+    if (dest & GOBAGOF_DRAW_LIST_POSITION)
+	dest = GrObjBodyConvertListPosition(oself, dest);
+
+    memset(&pos, 0, sizeof(pos));
+    found = @call oself::MSG_GB_FIND_GROBJ(&pos, grobjOD);
+    EC_ERROR_IF(!found, GROBJ_BODY_CHANGE_GROBJ_DEPTH_BAD_OD);
+    (void) found;
+    cur = pos.DOARDO_reverseDrawOrder;
+    if (cur == dest)
+	return;
+    if (cur < dest)
+	dest--;
+
+    (void) GrObjGlobalStartUndoChain(oself, @depthString);
+    @call oself::MSG_GB_REMOVE_GROBJ(grobjOD);
+    @call oself::MSG_GB_ADD_GROBJ(grobjOD, dest);
+    @send grobjOD::MSG_GO_INVALIDATE();
+    GrObjGlobalEndUndoChain();
+}
+
+/*
+ * GrObjBodyFindGrObj (Port32 form): the child's position in the draw
+ * list and in the reverse list (child count - draw position - 1); TRUE
+ * if found (the asm's carry), else *retVal is unchanged.
+ */
+@extern method GrObjBodyClass, MSG_GB_FIND_GROBJ
+{
+    word pos;
+
+    pos = ObjCompFindChildByOptr(oself, childOD, BODY_MASTER_OFFSET,
+				 BODY_DRAW_COMP, GROBJ_DRAW_LINK);
+    if (pos == (word) -1)
+	return FALSE;
+    pself = BodyInstOf(oself);
+    retVal->DOARDO_drawOrder = pos;
+    retVal->DOARDO_reverseDrawOrder =
+	(word) (pself->GBI_childCount - pos - 1);
+    return TRUE;
+}

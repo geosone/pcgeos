@@ -1,0 +1,1219 @@
+/*
+ * grobj.goc -- after grobj.asm: the basic methods of GrObjClass:
+ * initializing, the normal transform, validity, the potential size in
+ * the block, the locks, invalidating, editing and the target, focus and
+ * system target exclusives, the edit indicator and the sprite, freeing
+ * and clearing, the relocation, the action notification, duplicating
+ * the floater and joining and leaving groups.
+ */
+@include "grobjInt.goh"
+
+/* the asm's "mask GrObjUINotificationTypes": every notification */
+#define GROBJ_ALL_UI_NOTIFICATIONS \
+	(GOUINT_STYLE | GOUINT_AREA | GOUINT_LINE | GOUINT_GROBJ_SELECT | \
+	 GOUINT_STYLE_SHEET | GOUINT_SELECT)
+
+/* the asm's "mask GrObjTempModes" and "mask GrObjLocks" */
+#define GROBJ_ALL_TEMP_MODES	((GrObjTempModes) 0xff)
+#define GROBJ_ALL_LOCKS		((GrObjLocks) 0xffff)
+
+static word GrObjNotifyActionLow(optr oself, word type);
+static void GrObjSendWrapChangeNotification(optr oself, word type);
+static Boolean GrObjCanSendActionNotification(optr oself);
+static void GrObjGenerateUndoChangeLocksChain(optr oself);
+
+/***********************************************************************
+ *		GrObjMetaInitialize
+ ***********************************************************************
+ * MSG_META_INITIALIZE: invalid until set up, no attribute tokens.
+ */
+@extern method GrObjClass, MSG_META_INITIALIZE
+{
+    (void) oself;
+    pself->GOI_optFlags = GOOF_GROBJ_INVALID;
+    pself->GOI_areaAttrToken = CA_NULL_ELEMENT;
+    pself->GOI_lineAttrToken = CA_NULL_ELEMENT;
+}
+
+/***********************************************************************
+ *		GrObjInitialize
+ ***********************************************************************
+ * MSG_GO_INITIALIZE: the basic data from the position and size (center
+ * = position + size / 2, identity matrix), then the default attributes.
+ */
+@extern method GrObjClass, MSG_GO_INITIALIZE
+{
+    BasicInit init;
+    sdword half;
+
+    (void) pself;
+    GrObjGlobalInitGrObjTransMatrix(&init.BI_transform);
+    init.BI_width = data->GOID_width;
+    init.BI_height = data->GOID_height;
+
+    /* center = left + width / 2 (sarwwf, then sign extended) */
+    half = GrObjWWFToI(data->GOID_width) >> 1;
+    GrObjDWFFromI(&init.BI_center.PDF_x,
+		  GrObjDWFToI(&data->GOID_position.PDF_x) + half);
+    half = GrObjWWFToI(data->GOID_height) >> 1;
+    GrObjDWFFromI(&init.BI_center.PDF_y,
+		  GrObjDWFToI(&data->GOID_position.PDF_y) + half);
+
+    @call oself::MSG_GO_INIT_BASIC_DATA(&init);
+    @call oself::MSG_GO_INIT_TO_DEFAULT_ATTRS();
+}
+
+/***********************************************************************
+ *		GrObjInitBasicData
+ ***********************************************************************
+ * MSG_GO_INIT_BASIC_DATA, MSG_GO_REPLACE_GEOMETRY_INSTANCE_DATA: the
+ * normal transform (made if missing) from the BasicInit, then the
+ * PARENT dimensions.
+ */
+@extern method GrObjClass, MSG_GO_INIT_BASIC_DATA,
+	MSG_GO_REPLACE_GEOMETRY_INSTANCE_DATA
+{
+    ObjectTransform *ot;
+
+    (void) pself;
+    (void) message;
+    GrObjCreateNormalTransform(oself);
+    ot = GrObjNormalTransformOf(oself);
+    ot->OT_center = initData->BI_center;
+    ot->OT_width = initData->BI_width;
+    ot->OT_height = initData->BI_height;
+    ot->OT_transform = initData->BI_transform;
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+}
+
+/***********************************************************************
+ *		GrObjCreateNormalTransform
+ ***********************************************************************
+ * A dirty GOI_normalTransform chunk if the object has none.
+ */
+void
+GrObjCreateNormalTransform(optr oself)
+{
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle ch;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_normalTransform != NullChunk)
+	return;
+    ch = LMemAlloc(block, sizeof(ObjectTransform));
+    ObjSetFlagsHandles(block, ch, OCF_DIRTY, 0);
+    GrObjInstOf(oself)->GOI_normalTransform = ch;
+}
+
+/***********************************************************************
+ *		GrObjNotifyGrObjValid / GrObjNotifyGrObjInvalid
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_NOTIFY_GROBJ_VALID
+{
+    ObjMarkDirty(oself);
+    pself->GOI_optFlags &= ~GOOF_GROBJ_INVALID;
+}
+
+@extern method GrObjClass, MSG_GO_NOTIFY_GROBJ_INVALID
+{
+    ObjMarkDirty(oself);
+    pself->GOI_optFlags |= GOOF_GROBJ_INVALID;
+}
+
+/***********************************************************************
+ *		GrObjGetPotentialGrObjectSize
+ ***********************************************************************
+ * MSG_GO_GET_POTENTIAL_GROBJECT_SIZE: the instance size of the
+ * object's class plus POTENTIAL_BASE_GROBJ_SIZE (subclasses with chunks
+ * or vardata of their own add theirs).
+ */
+@extern method GrObjClass, MSG_GO_GET_POTENTIAL_GROBJECT_SIZE
+{
+    ClassStruct *cls = *(ClassStruct **) LMemDeref(oself);
+
+    (void) pself;
+    return (word) (cls->Class_instanceSize + POTENTIAL_BASE_GROBJ_SIZE);
+}
+
+/*
+ * MSG_GO_ADD_POTENTIAL_SIZE_TO_BLOCK, MSG_GO_SUBTRACT_...: the potential
+ * size of the object to (from) the body's potential expansion of the
+ * block (not for the floater, which is not in the document).
+ */
+static void
+GrObjChangePotentialSize(optr oself, Message msg)
+{
+    struct {
+	word potentialExpansion;
+	MemHandle block;
+    } p;
+
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_FLOATER)
+	return;
+    p.potentialExpansion = @call oself::MSG_GO_GET_POTENTIAL_GROBJECT_SIZE();
+    p.block = OptrToHandle(oself);
+    GrObjMessageToBody(OptrToHandle(oself), 0, msg, &p, sizeof(p),
+		       NULL, 0);
+}
+
+@extern method GrObjClass, MSG_GO_ADD_POTENTIAL_SIZE_TO_BLOCK
+{
+    (void) pself;
+    GrObjChangePotentialSize(oself, MSG_GB_INCREASE_POTENTIAL_EXPANSION);
+}
+
+@extern method GrObjClass, MSG_GO_SUBTRACT_POTENTIAL_SIZE_FROM_BLOCK
+{
+    (void) pself;
+    GrObjChangePotentialSize(oself, MSG_GB_DECREASE_POTENTIAL_EXPANSION);
+}
+
+/***********************************************************************
+ *		GrObjChangeLocks
+ ***********************************************************************
+ * MSG_GO_CHANGE_LOCKS: unless GOL_LOCK is set and stays set, the locks
+ * are changed (with undo); a select lock unselects, an edit lock ends
+ * editing first.  The UI is notified (the edit menu too for the delete
+ * and copy locks) and a changed draw lock invalidates.  Returns
+ * (original << 16) | new (the asm's cx, dx); both the current locks
+ * when locked out.
+ */
+@extern method GrObjClass, MSG_GO_CHANGE_LOCKS
+{
+    GrObjLocks orig, locks, changed;
+    GrObjUINotificationTypes notify;
+
+    if ((pself->GOI_locks & GOL_LOCK) && !(clearBits & GOL_LOCK)) {
+	locks = pself->GOI_locks;
+	return ((dword) locks << 16) | locks;
+    }
+
+    GrObjGenerateUndoChangeLocksChain(oself);
+    if (setBits & GOL_SELECT)
+	@call oself::MSG_GO_BECOME_UNSELECTED();
+    if (setBits & GOL_EDIT)
+	@call oself::MSG_GO_BECOME_UNEDITABLE(DONT_SELECT_AFTER_EDIT);
+
+    changed = setBits | clearBits;
+    pself = GrObjInstOf(oself);
+    orig = pself->GOI_locks;
+    locks = (GrObjLocks) ((orig & ~clearBits) | setBits);
+    pself->GOI_locks = locks;
+    ObjMarkDirty(oself);
+
+    /* the delete and copy locks matter to the edit controller */
+    notify = GOUINT_GROBJ_SELECT;
+    if (changed & (GOL_DELETE | GOL_COPY))
+	notify = GOUINT_GROBJ_SELECT | GOUINT_SELECT;
+    GrObjOptSendUINotification(oself, notify);
+
+    if ((GrObjInstOf(oself)->GOI_locks ^ orig) & GOL_DRAW)
+	@call oself::MSG_GO_INVALIDATE();
+    return ((dword) orig << 16) | locks;
+}
+
+/***********************************************************************
+ *		GrObjGenerateUndoChangeLocksChain
+ ***********************************************************************
+ * The undo of a lock change: MSG_GO_CHANGE_LOCKS with the current locks
+ * to set and all to clear, in a chain titled lockString.
+ */
+static void
+GrObjGenerateUndoChangeLocksChain(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGlobalStartUndoChain(oself, @lockString))
+	GrObjGlobalAddFlagsUndoAction(oself, MSG_GO_CHANGE_LOCKS, 0,
+		((dword) GROBJ_ALL_LOCKS << 16) |
+		(word) GrObjInstOf(oself)->GOI_locks, 0, 0);
+    GrObjGlobalEndUndoChain();
+}
+
+@extern method GrObjClass, MSG_GO_GET_LOCKS
+{
+    (void) oself;
+    return pself->GOI_locks;
+}
+
+/***********************************************************************
+ *		GrObjCombineLocks
+ ***********************************************************************
+ * MSG_GO_COMBINE_LOCKS: the locks set in any object (setSoFar | locks)
+ * and clear in any (clearSoFar | ~locks).
+ */
+@extern method GrObjClass, MSG_GO_COMBINE_LOCKS
+{
+    GrObjLocks locks = pself->GOI_locks;
+
+    (void) oself;
+    retVal->CLS_locksSetSoFar = (word) (setSoFar | locks);
+    retVal->CLS_locksClearSoFar = (word) ~(~clearSoFar & locks);
+}
+
+@extern method GrObjClass, MSG_GO_GET_TEMP_STATE_AND_OPT_FLAGS
+{
+    GrObjTempStateAndOptFlags r;
+
+    (void) oself;
+    r.TSAOF_tempModes = pself->GOI_tempState;
+    r.TSAOF_optFlags = pself->GOI_optFlags;
+    return r;
+}
+
+/***********************************************************************
+ *		GrObjInvalidate
+ ***********************************************************************
+ * The object's PARENT bounds, grown by 1 against greebles, invalidated
+ * through a PARENT gstate (only if added to the body and valid).  An
+ * object in a group invalidates the group (one invalidate, not many);
+ * the asm borrowed stack space for that.
+ */
+void
+GrObjInvalidate(optr oself)
+{
+    GrObjInstance *g = GrObjInstOf(oself);
+    GStateHandle gstate;
+    RectDWord r;
+    GrObjMessage m = GROBJ_MESSAGE_NO_PARAMS(MSG_GO_INVALIDATE);
+
+    if (!(g->GOI_optFlags & GOOF_ADDED_TO_BODY))
+	return;
+    if (g->GOI_optFlags & GOOF_GROBJ_INVALID)
+	return;
+    if (g->GOI_optFlags & GOOF_IN_GROUP) {
+	GrObjMessageToGroup(oself, 0, &m);
+	return;
+    }
+    gstate = GrObjCreateGState(oself, PARENT_GSTATE);
+    GrObjGetDWPARENTBounds(oself, &r);
+    r.RD_right = (sdword) ((dword) r.RD_right + 1);
+    r.RD_bottom = (sdword) ((dword) r.RD_bottom + 1);
+    r.RD_left = (sdword) ((dword) r.RD_left - 1);
+    r.RD_top = (sdword) ((dword) r.RD_top - 1);
+    GrInvalRectDWord(gstate, &r);
+    GrDestroyState(gstate);
+}
+
+@extern method GrObjClass, MSG_GO_INVALIDATE, MSG_GO_INVALIDATE_AREA,
+	MSG_GO_INVALIDATE_LINE
+{
+    (void) pself;
+    (void) message;
+    GrObjInvalidate(oself);
+}
+
+/***********************************************************************
+ *		GrObjInvalidateWithUndo
+ ***********************************************************************
+ * MSG_GO_INVALIDATE_WITH_UNDO: invalidate, and again on undo (the
+ * flags, the asm's leftover cx, dx, bp, are 0).
+ */
+@extern method GrObjClass, MSG_GO_INVALIDATE_WITH_UNDO
+{
+    (void) pself;
+    @call oself::MSG_GO_INVALIDATE();
+    GrObjGlobalAddFlagsUndoAction(oself, MSG_GO_INVALIDATE_WITH_UNDO, 0,
+				  0, 0, 0);
+}
+
+/***********************************************************************
+ *		GrObjOptInvalidate
+ ***********************************************************************/
+void
+GrObjOptInvalidate(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_INVALIDATE)
+	@call oself::MSG_GO_INVALIDATE();
+    else
+	GrObjInvalidate(oself);
+}
+
+/***********************************************************************
+ *		GrObjBecomeEditable / GrObjBecomeUneditable
+ ***********************************************************************
+ * MSG_GO_BECOME_EDITABLE: TRUE (the asm's carry) if the object may be
+ * edited and was not: it grabs the target and the focus.
+ * MSG_GO_BECOME_UNEDITABLE: both released; an object that was edited
+ * becomes selected with SELECT_AFTER_EDIT.
+ */
+@extern method GrObjClass, MSG_GO_BECOME_EDITABLE
+{
+    if (!GrObjCanEdit(oself))
+	return FALSE;
+    if (GrObjInstOf(oself)->GOI_tempState & GOTM_EDITED)
+	return FALSE;
+    (void) pself;
+    MetaGrabTargetExclLow(oself);
+    MetaGrabFocusExclLow(oself);
+    return TRUE;
+}
+
+@extern method GrObjClass, MSG_GO_BECOME_UNEDITABLE
+{
+    GrObjTempModes temp;
+
+    EC_ERROR_IF((byte) afterEditAction > SELECT_AFTER_EDIT,
+		BAD_AFTER_EDIT_ACTIONS);
+    temp = pself->GOI_tempState;
+    MetaReleaseTargetExclLow(oself);
+    MetaReleaseFocusExclLow(oself);
+    if (!(temp & GOTM_EDITED))
+	return;
+    if ((byte) afterEditAction != SELECT_AFTER_EDIT)
+	return;
+    @call oself::MSG_GO_BECOME_SELECTED(HUM_NOW);
+}
+
+/***********************************************************************
+ *		GrObjAlterFTVMCExcl
+ ***********************************************************************
+ * MSG_META_MUP_ALTER_FTVMC_EXCL: to the body (MAEF_NOT_HERE cleared).
+ */
+@extern method GrObjClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    struct {
+	optr objectWantingControl;
+	MetaAlterFTVMCExclFlags flags;
+    } p;
+
+    (void) pself;
+    p.objectWantingControl = objectWantingControl;
+    p.flags = (MetaAlterFTVMCExclFlags) (flags & ~MAEF_NOT_HERE);
+    GrObjMessageToBody(OptrToHandle(oself), 0,
+		       MSG_META_MUP_ALTER_FTVMC_EXCL, &p, sizeof(p),
+		       NULL, 0);
+}
+
+/***********************************************************************
+ *		GrObjGainedTargetExcl
+ ***********************************************************************
+ * MSG_META_GAINED_TARGET_EXCL: match the body's suspend count (the body
+ * passes suspends on to the target), clear stale action modes, empty
+ * the selection list (search/replace and spell give the target without
+ * the pointer), set GOTM_EDITED, draw the edit indicator, notify the
+ * UI.
+ */
+@extern method GrObjClass, MSG_META_GAINED_TARGET_EXCL
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    GrObjMatchSuspend(oself, MSG_META_SUSPEND);
+    GrObjInstOf(oself)->GOI_actionModes &= (GrObjActionModes)
+	~(GOAM_MOVE | GOAM_RESIZE | GOAM_ROTATE | GOAM_ACTION_PENDING |
+	  GOAM_ACTION_HAPPENING | GOAM_ACTION_ACTIVATED);
+    GrObjRemoveGrObjsFromSelectionList(oself);
+    GrObjChangeTempStateBits(oself, GOTM_EDITED, 0);
+    gstate = GrObjCreateGState(oself, BODY_GSTATE);
+    @call oself::MSG_GO_DRAW_EDIT_INDICATOR(gstate);
+    GrDestroyState(gstate);
+    GrObjOptSendUINotification(oself, GROBJ_ALL_UI_NOTIFICATIONS);
+}
+
+/***********************************************************************
+ *		GrObjLostTargetExcl
+ ***********************************************************************
+ * MSG_META_LOST_TARGET_EXCL: the edit indicator undrawn, the UI
+ * notified while still edited (a text object losing the target lets
+ * the body show the default attributes), GOTM_EDITED cleared, the
+ * body's suspend count undone.
+ */
+@extern method GrObjClass, MSG_META_LOST_TARGET_EXCL
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    gstate = GrObjCreateGState(oself, BODY_GSTATE);
+    @call oself::MSG_GO_UNDRAW_EDIT_INDICATOR(gstate);
+    GrDestroyState(gstate);
+    GrObjOptSendUINotification(oself, GROBJ_ALL_UI_NOTIFICATIONS);
+    GrObjChangeTempStateBits(oself, 0, GOTM_EDITED);
+    GrObjMatchSuspend(oself, MSG_META_UNSUSPEND);
+}
+
+/***********************************************************************
+ *		GrObjLostFocusExcl
+ ***********************************************************************
+ * MSG_META_LOST_FOCUS_EXCL: an object being created (not the floater)
+ * ends the create, through the queue (END_CREATE may have released the
+ * focus).
+ */
+@extern method GrObjClass, MSG_META_LOST_FOCUS_EXCL
+{
+    EndCreatePassFlags flags = 0;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER)
+	return;
+    if (!(pself->GOI_actionModes & GOAM_CREATE))
+	return;
+    CObjMessageP(MF_FORCE_QUEUE, oself, MSG_GO_END_CREATE, &flags,
+		 sizeof(flags), NULL, 0);
+}
+
+@extern method GrObjClass, MSG_META_GAINED_SYS_TARGET_EXCL
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_SYS_TARGET(TRUE);
+}
+
+@extern method GrObjClass, MSG_META_LOST_SYS_TARGET_EXCL
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_SYS_TARGET(FALSE);
+}
+
+/***********************************************************************
+ *		GrObjSetSysTarget
+ ***********************************************************************
+ * MSG_GO_SET_SYS_TARGET: GOTM_SYS_TARGET set (handles and edit
+ * indicator drawn) or cleared (both undrawn), through a body gstate.
+ */
+@extern method GrObjClass, MSG_GO_SET_SYS_TARGET
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    gstate = GrObjCreateGState(oself, BODY_GSTATE);
+    if ((byte) setTarget != FALSE) {
+	GrObjChangeTempStateBits(oself, GOTM_SYS_TARGET, 0);
+	@call oself::MSG_GO_DRAW_HANDLES(gstate);
+	@call oself::MSG_GO_DRAW_EDIT_INDICATOR(gstate);
+    } else {
+	GrObjChangeTempStateBits(oself, 0, GOTM_SYS_TARGET);
+	@call oself::MSG_GO_UNDRAW_HANDLES(gstate);
+	@call oself::MSG_GO_UNDRAW_EDIT_INDICATOR(gstate);
+    }
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		GrObjDrawEditIndicator / ...UnDraw... / ...Raw
+ ***********************************************************************
+ * MSG_GO_DRAW_EDIT_INDICATOR: if edited with the system target and not
+ * drawn yet, mark it drawn and invert it.  MSG_GO_UNDRAW_EDIT_INDICATOR:
+ * if drawn, mark it undrawn and invert it.  MSG_GO_DRAW_EDIT_INDICATOR_
+ * RAW: invert it if marked drawn (redraw after an expose).
+ */
+@extern method GrObjClass, MSG_GO_DRAW_EDIT_INDICATOR
+{
+    GrObjTempModes temp = pself->GOI_tempState;
+
+    if (!(temp & GOTM_EDITED) || !(temp & GOTM_SYS_TARGET))
+	return;
+    if (temp & GOTM_EDIT_INDICATOR_DRAWN)
+	return;
+    GrObjChangeTempStateBits(oself, GOTM_EDIT_INDICATOR_DRAWN, 0);
+    @call oself::MSG_GO_INVERT_EDIT_INDICATOR(gstate);
+}
+
+@extern method GrObjClass, MSG_GO_UNDRAW_EDIT_INDICATOR
+{
+    if (!(pself->GOI_tempState & GOTM_EDIT_INDICATOR_DRAWN))
+	return;
+    GrObjChangeTempStateBits(oself, 0, GOTM_EDIT_INDICATOR_DRAWN);
+    @call oself::MSG_GO_INVERT_EDIT_INDICATOR(gstate);
+}
+
+@extern method GrObjClass, MSG_GO_DRAW_EDIT_INDICATOR_RAW
+{
+    if (!(pself->GOI_tempState & GOTM_EDIT_INDICATOR_DRAWN))
+	return;
+    @call oself::MSG_GO_INVERT_EDIT_INDICATOR(gstate);
+}
+
+/***********************************************************************
+ *		GrObjInvertEditIndicator
+ ***********************************************************************
+ * MSG_GO_INVERT_EDIT_INDICATOR: a sprite rectangle around the object,
+ * in OBJECT coordinates at the increased resolution, grown by the
+ * PARENT vector (2, 2) in OBJECT coordinates so it does not overlap the
+ * object's data.  Kept: as the asm, the height is grown by the x part
+ * of that vector too.
+ */
+@extern method GrObjClass, MSG_GO_INVERT_EDIT_INDICATOR
+{
+    WWFixed width, height, adjust;
+    PointDWFixed v;
+    sword left, top, right, bottom;
+
+    (void) pself;
+    ECCheckGStateHandle(gstate);
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+    GrObjApplySpriteAttrs(gstate);
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &width, &height);
+
+    memset(&v, 0, sizeof(v));
+    GrObjDWFFromI(&v.PDF_x, (int64_t) 2 << 16);
+    GrObjDWFFromI(&v.PDF_y, (int64_t) 2 << 16);
+    GrObjOTConvertVectorPARENTToOBJECT(GrObjNormalTransformOf(oself), &v);
+
+    /* the x part (low int word and fraction) as a positive WWFixed */
+    adjust.WWF_int = (sword) v.PDF_x.DWF_int;
+    adjust.WWF_frac = v.PDF_x.DWF_frac;
+    if (adjust.WWF_int < 0)
+	adjust = GrObjWWFNeg(adjust);
+    width = GrObjWWFAdd(width, adjust);
+    height = GrObjWWFAdd(height, adjust);
+
+    GrObjCalcIncreasedResolutionCorners(width, height, gstate, &left, &top,
+					&right, &bottom);
+    GrDrawRect(gstate, left, top, right, bottom);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		GrObjKbdChar
+ ***********************************************************************
+ * MSG_META_KBD_CHAR: up to the body as MSG_META_FUP_KBD_CHAR.
+ */
+@extern method GrObjClass, MSG_META_KBD_CHAR
+{
+    struct {
+	word character;
+	word flags;
+	word state;
+    } p;
+    Boolean sent;
+
+    (void) pself;
+    p.character = character;
+    p.flags = flags;
+    p.state = state;
+    sent = GrObjMessageToBody(OptrToHandle(oself), 0,
+			      MSG_META_FUP_KBD_CHAR, &p, sizeof(p), NULL, 0);
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+}
+
+/***********************************************************************
+ *		GrObjFinalObjFree
+ ***********************************************************************
+ * MSG_META_FINAL_OBJ_FREE: the potential size off the block, the data
+ * in other blocks released, both transforms freed, then the superclass.
+ */
+@extern method GrObjClass, MSG_META_FINAL_OBJ_FREE
+{
+    ChunkHandle ch;
+
+    @call oself::MSG_GO_SUBTRACT_POTENTIAL_SIZE_FROM_BLOCK();
+    @call oself::MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS();
+
+    pself = GrObjInstOf(oself);
+    ch = pself->GOI_normalTransform;
+    pself->GOI_normalTransform = NullChunk;
+    if (ch != NullChunk)
+	LMemFreeHandles(OptrToHandle(oself), ch);
+    pself = GrObjInstOf(oself);
+    ch = pself->GOI_spriteTransform;
+    pself->GOI_spriteTransform = NullChunk;
+    if (ch != NullChunk)
+	LMemFreeHandles(OptrToHandle(oself), ch);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjObjFree
+ ***********************************************************************
+ * MSG_GO_OBJ_FREE, MSG_GO_OBJ_FREE_GUARANTEED_NO_QUEUED_MESSAGES: the
+ * in-use count up (ObjIncInUseCount), then MSG_META_FINAL_OBJ_FREE.
+ */
+@extern method GrObjClass, MSG_GO_OBJ_FREE,
+	MSG_GO_OBJ_FREE_GUARANTEED_NO_QUEUED_MESSAGES
+{
+    (void) pself;
+    (void) message;
+    ObjIncInUseCount(OptrToHandle(oself));
+    @call oself::MSG_META_FINAL_OBJ_FREE();
+}
+
+@extern method GrObjClass, MSG_GO_QUICK_TOTAL_BODY_CLEAR
+{
+    (void) pself;
+    @call oself::MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS();
+}
+
+/***********************************************************************
+ *		GrObjNukeDataInOtherBlocks
+ ***********************************************************************
+ * MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS: all temporary state bits cleared
+ * (else the in-use count stays up), both attribute tokens released.
+ */
+@extern method GrObjClass, MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS
+{
+    word token;
+
+    (void) pself;
+    GrObjChangeTempStateBits(oself, 0, GROBJ_ALL_TEMP_MODES);
+    pself = GrObjInstOf(oself);
+    token = pself->GOI_areaAttrToken;
+    pself->GOI_areaAttrToken = CA_NULL_ELEMENT;
+    GrObjDerefGrObjAreaToken(oself, token);
+    pself = GrObjInstOf(oself);
+    token = pself->GOI_lineAttrToken;
+    pself->GOI_lineAttrToken = CA_NULL_ELEMENT;
+    GrObjDerefGrObjLineToken(oself, token);
+}
+
+/***********************************************************************
+ *		GrObjClearSansUndo
+ ***********************************************************************
+ * MSG_GO_CLEAR_SANS_UNDO: with undo actions ignored, the query delete
+ * notification (its answer counts only outside groups); the floater
+ * releases the mouse, others leave the group and the body; then
+ * GOANT_DELETED and MSG_META_OBJ_FREE (queue flushing).  As the asm, a
+ * refused delete leaves the undo actions ignored.
+ */
+@extern method GrObjClass, MSG_GO_CLEAR_SANS_UNDO
+{
+    word answer;
+
+    (void) pself;
+    GrObjGlobalUndoIgnoreActions();
+    answer = GrObjOptNotifyAction(oself, GOANT_QUERY_DELETE);
+    pself = GrObjInstOf(oself);
+    if (!(pself->GOI_optFlags & GOOF_IN_GROUP) && answer == 0)
+	return;
+    if (pself->GOI_optFlags & GOOF_FLOATER) {
+	@call oself::MSG_GO_RELEASE_MOUSE();
+    } else {
+	@call oself::MSG_GO_REMOVE_FROM_GROUP();
+	@call oself::MSG_GO_REMOVE_FROM_BODY();
+    }
+    GrObjGlobalUndoAcceptActions();
+    GrObjOptNotifyAction(oself, GOANT_DELETED);
+    @call oself::MSG_META_OBJ_FREE();
+}
+
+/***********************************************************************
+ *		GrObjClearIfNotWithinBodyBounds
+ ***********************************************************************
+ * MSG_GO_CLEAR_IF_NOT_WITHIN_BODY_BOUNDS: cleared (without undo) if the
+ * object's PARENT bounds do not overlap the body's; TRUE (the asm's
+ * carry) if it was.
+ */
+@extern method GrObjClass, MSG_GO_CLEAR_IF_NOT_WITHIN_BODY_BOUNDS
+{
+    RectDWord objBounds, bodyBounds;
+    RectDWord *bp = &bodyBounds;
+
+    (void) pself;
+    memset(&objBounds, 0, sizeof(objBounds));
+    @call oself::MSG_GO_GET_DW_PARENT_BOUNDS(&objBounds);
+    memset(&bodyBounds, 0, sizeof(bodyBounds));
+    GrObjMessageToBody(OptrToHandle(oself), MF_CALL, MSG_GB_GET_BOUNDS,
+		       &bp, sizeof(bp), NULL, 0);
+    if (GrObjIsRectDWordOverlappingRectDWord(&bodyBounds, &objBounds))
+	return FALSE;
+    @call oself::MSG_GO_CLEAR_SANS_UNDO();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjRemoveFromBody
+ ***********************************************************************
+ * MSG_GO_REMOVE_FROM_BODY: an object added to the body (not in a group:
+ * those keep the flag of their group) releases its exclusives,
+ * invalidates (so undoing an add redraws the vacated area) and is
+ * removed with MSG_GB_REMOVE_GROBJ.
+ */
+@extern method GrObjClass, MSG_GO_REMOVE_FROM_BODY
+{
+    Boolean sent;
+
+    if (pself->GOI_optFlags & GOOF_IN_GROUP)
+	return;
+    if (!(pself->GOI_optFlags & GOOF_ADDED_TO_BODY))
+	return;
+    @call oself::MSG_GO_RELEASE_EXCLS();
+    GrObjOptInvalidate(oself);
+    sent = GrObjMessageToBody(OptrToHandle(oself), 0, MSG_GB_REMOVE_GROBJ,
+			      &oself, sizeof(oself), NULL, 0);
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+}
+
+@extern method GrObjClass, MSG_GO_UNGROUPABLE
+{
+    (void) oself;
+    (void) pself;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjAnotherToolActivated
+ ***********************************************************************
+ * MSG_GO_ANOTHER_TOOL_ACTIVATED: a create ends; editing ends (selected
+ * after it for the standard pointer); unselected unless the new tool
+ * is the standard pointer or a shape (both work with the handles).
+ */
+@extern method GrObjClass, MSG_GO_ANOTHER_TOOL_ACTIVATED
+{
+    (void) callerOD;
+    if (pself->GOI_actionModes & GOAM_CREATE)
+	(void) @call oself::MSG_GO_END_CREATE(0);
+    @call oself::MSG_GO_BECOME_UNEDITABLE((flags & ATAF_STANDARD_POINTER) ?
+					  SELECT_AFTER_EDIT :
+					  DONT_SELECT_AFTER_EDIT);
+    if (flags & (ATAF_STANDARD_POINTER | ATAF_SHAPE))
+	return;
+    @call oself::MSG_GO_BECOME_UNSELECTED();
+}
+
+/***********************************************************************
+ *		GrObjRelocation
+ ***********************************************************************
+ * After being read from the file the action notification is not
+ * suspended (a crash could have left it so) and no temporary state is
+ * set; EC: no create or other action may have been saved.
+ */
+@extern method GrObjClass, _reloc
+{
+    GrObjActionNotificationStruct *ans;
+    GrObjInstance *g;
+
+    if (message == MSG_META_RELOCATE &&
+	vmRelocType == VMRT_RELOCATE_AFTER_READ) {
+	ans = ObjVarFindData(oself, ATTR_GO_ACTION_NOTIFICATION);
+	if (ans != NULL)
+	    ans->GOANS_suspendCount = 0;
+	g = GrObjInstOf(oself);
+	EC_ERROR_IF(g->GOI_actionModes & GOAM_CREATE,
+		    GROBJ_GROBJECT_BEING_CREATED_SAVED_TO_FILE);
+	EC_ERROR_IF(g->GOI_actionModes != 0,
+		    GROBJ_GROBJECT_BEING_MODIFIED_SAVED_TO_FILE);
+	g->GOI_tempState = 0;
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjOptNotifyAction
+ ***********************************************************************/
+word
+GrObjOptNotifyAction(optr oself, word type)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_NOTIFY_ACTION)
+	return @call oself::MSG_GO_NOTIFY_ACTION(
+					(GrObjActionNotificationType) type);
+    return GrObjNotifyActionLow(oself, type);
+}
+
+/***********************************************************************
+ *		GrObjNotifyActionLow
+ ***********************************************************************
+ * The default MSG_GO_NOTIFY_ACTION: unless the object may not send
+ * (attribute manager, invalid) or the body's notification is
+ * suspended, the wrap notification first, then MSG_GROBJ_ACTION_
+ * NOTIFICATION to the object's own output (ATTR_GO_ACTION_NOTIFICATION,
+ * unless suspended) or the body's.  Returns the answer (the asm's bp:
+ * type unless the output wrote one).
+ */
+static word
+GrObjNotifyActionLow(optr oself, word type)
+{
+    GrObjActionNotificationStruct *ans;
+    struct {
+	optr				grobjOD;
+	GrObjActionNotificationType	type;
+    } p;
+    word reply = type;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjCanSendActionNotification(oself))
+	return type;
+    if (GrObjActionNotificationSuspendedInBody(oself))
+	return type;
+    GrObjSendWrapChangeNotification(oself, type);
+    if (!(GrObjInstOf(oself)->GOI_optFlags & GOOF_HAS_ACTION_NOTIFICATION))
+	return GrObjSendActionNotificationViaBody(oself, type);
+
+    ans = ObjVarFindData(oself, ATTR_GO_ACTION_NOTIFICATION);
+    if (ans->GOANS_suspendCount != 0)
+	return type;
+    p.grobjOD = oself;
+    p.type = (GrObjActionNotificationType) type;
+    CObjMessageP(MF_CALL, ans->GOANS_optr, MSG_GROBJ_ACTION_NOTIFICATION,
+		 &p, sizeof(p), &reply, sizeof(reply));
+    return reply;
+}
+
+@extern method GrObjClass, MSG_GO_NOTIFY_ACTION
+{
+    (void) pself;
+    return GrObjNotifyActionLow(oself, (word) action);
+}
+
+/***********************************************************************
+ *		GrObjSendWrapChangeNotification
+ ***********************************************************************
+ * For a wrapping object: GOANT_PRE_WRAP_CHANGE before a geometry change
+ * or delete (PreActionTable), GOANT_WRAP_CHANGED after a geometry
+ * change, paste, undo or create (ActionTable).
+ */
+static const word PreActionTable[] = {
+    GOANT_PRE_MOVE,
+    GOANT_PRE_RESIZE,
+    GOANT_PRE_ROTATE,
+    GOANT_PRE_SKEW,
+    GOANT_PRE_TRANSFORM,
+    GOANT_PRE_SPEC_MODIFY,
+    GOANT_QUERY_DELETE
+};
+
+static const word ActionTable[] = {
+    GOANT_MOVED,
+    GOANT_RESIZED,
+    GOANT_ROTATED,
+    GOANT_SKEWED,
+    GOANT_TRANSFORMED,
+    GOANT_SPEC_MODIFIED,
+    GOANT_PASTED,
+    GOANT_UNDO_GEOMETRY,
+    GOANT_CREATED
+};
+
+static void
+GrObjSendWrapChangeNotification(optr oself, word type)
+{
+    word i;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!(GrObjInstOf(oself)->GOI_attrFlags & GOAF_WRAP))
+	return;
+    for (i = 0; i < sizeof(PreActionTable) / sizeof(PreActionTable[0]);
+	 i++) {
+	if (PreActionTable[i] == type) {
+	    GrObjOptNotifyAction(oself, GOANT_PRE_WRAP_CHANGE);
+	    return;
+	}
+    }
+    for (i = 0; i < sizeof(ActionTable) / sizeof(ActionTable[0]); i++) {
+	if (ActionTable[i] == type) {
+	    GrObjOptNotifyAction(oself, GOANT_WRAP_CHANGED);
+	    return;
+	}
+    }
+}
+
+/***********************************************************************
+ *		GrObjCanSendActionNotification
+ ***********************************************************************
+ * TRUE (the asm's carry) unless the attribute manager or invalid.
+ */
+static Boolean
+GrObjCanSendActionNotification(optr oself)
+{
+    GrObjInstance *g;
+
+    ECGrObjCheckLMemObject(oself);
+    g = GrObjInstOf(oself);
+    if (g->GOI_optFlags & (GOOF_ATTRIBUTE_MANAGER | GOOF_GROBJ_INVALID))
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjDuplicateFloater
+ ***********************************************************************
+ * MSG_GO_DUPLICATE_FLOATER: a copy of the floater (instance data and
+ * normal transform) in the block the body gives for one grobject, with
+ * no sprite transform, links, action modes or temporary state, not
+ * added, in a group or the floater, invalid (no attributes yet) and
+ * without vardata; its potential size added to the block.
+ */
+@extern method GrObjClass, MSG_GO_DUPLICATE_FLOATER
+{
+    MemHandle src = OptrToHandle(oself);
+    MemHandle dest;
+    ChunkHandle objChunk, otChunk;
+    optr newObj;
+    GrObjInstance *g;
+
+    EC_ERROR_IF(!(pself->GOI_optFlags & GOOF_FLOATER),
+		OBJECT_BEING_DUPLICATED_IS_NOT_THE_FLOATER);
+    dest = @call bodyOD::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    ObjLockObjBlock(dest);
+
+    objChunk = GrObjCopyChunk(src, OptrToChunk(oself), dest);
+    otChunk = GrObjCopyChunk(src, GrObjInstOf(oself)->GOI_normalTransform,
+			     dest);
+    newObj = ConstructOptr(dest, objChunk);
+    g = GrObjInstOf(newObj);
+    g->GOI_normalTransform = otChunk;
+    g->GOI_spriteTransform = NullChunk;
+    g->GOI_drawLink.LP_next = NullOptr;
+    g->GOI_reverseLink.LP_next = NullOptr;
+    g->GOI_optFlags &= ~(GOOF_ADDED_TO_BODY | GOOF_IN_GROUP | GOOF_FLOATER);
+    g->GOI_actionModes = 0;
+    g->GOI_tempState = 0;
+    g->GOI_optFlags |= GOOF_GROBJ_INVALID;
+
+    @call newObj::MSG_GO_ADD_POTENTIAL_SIZE_TO_BLOCK();
+    ObjVarDeleteDataRange(newObj, 0, 0xffff, FALSE);
+    MemUnlock(dest);
+    return newObj;
+}
+
+/***********************************************************************
+ *		GrObjInvertGrObjSprite
+ ***********************************************************************
+ * MSG_GO_INVERT_GROBJ_SPRITE: through a PARENT gstate with the sprite
+ * transform: the simple sprite attributes if its matrix is the
+ * identity, else the sprite ones; the sprite line drawn at the
+ * resolution it was drawn with.
+ */
+@extern method GrObjClass, MSG_GO_INVERT_GROBJ_SPRITE
+{
+    GrObjGStateSave save;
+    GStateHandle g;
+
+    (void) pself;
+    g = GrObjGetParentGStateStart(oself, gstate, &save);
+    ECCheckGStateHandle(g);
+    if (GrObjApplySpriteTransform(oself, g))
+	GrObjApplySimpleSpriteAttrs(g);
+    else
+	GrObjApplySpriteAttrs(g);
+    if (GrObjInstOf(oself)->GOI_tempState & GOTM_SPRITE_DRAWN_HI_RES)
+	@call oself::MSG_GO_DRAW_SPRITE_LINE_HI_RES(g);
+    else
+	@call oself::MSG_GO_DRAW_SPRITE_LINE(g);
+    GrObjGetGStateEnd(&save);
+}
+
+/***********************************************************************
+ *		GrObjDrawSpriteLine / ...HiRes
+ ***********************************************************************
+ * MSG_GO_DRAW_SPRITE_LINE: the sprite's OBJECT rectangle;
+ * MSG_GO_DRAW_SPRITE_LINE_HI_RES: the same at the increased resolution.
+ */
+@extern method GrObjClass, MSG_GO_DRAW_SPRITE_LINE
+{
+    WWFixed width, height;
+    sword left, top, right, bottom;
+
+    (void) pself;
+    ECCheckGStateHandle(gstate);
+    GrObjGetSpriteOBJECTDimensions(oself, &width, &height);
+    GrObjCalcCorners(width, height, &left, &top, &right, &bottom, gstate);
+    GrDrawRect(gstate, left, top, right, bottom);
+}
+
+@extern method GrObjClass, MSG_GO_DRAW_SPRITE_LINE_HI_RES
+{
+    WWFixed width, height;
+    sword left, top, right, bottom;
+
+    (void) pself;
+    ECCheckGStateHandle(gstate);
+    GrSaveTransform(gstate);
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetSpriteOBJECTDimensions(oself, &width, &height);
+    GrObjCalcIncreasedResolutionCorners(width, height, gstate, &left, &top,
+					&right, &bottom);
+    GrDrawRect(gstate, left, top, right, bottom);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		GrObjDestroyNormalTransform
+ ***********************************************************************
+ * The normal transform chunk freed (EC: there must be one).  (No
+ * caller in the library; grobjGlobal.def.)
+ */
+void
+GrObjDestroyNormalTransform(optr oself)
+{
+    GrObjInstance *g;
+    ChunkHandle ch;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    g = GrObjInstOf(oself);
+    ch = g->GOI_normalTransform;
+    g->GOI_normalTransform = NullChunk;
+    EC_ERROR_IF(ch == NullChunk, NORMAL_TRANSFORM_DOESNT_EXIST);
+    LMemFreeHandles(OptrToHandle(oself), ch);
+}
+
+/***********************************************************************
+ *		GrObjDrawSpriteRaw
+ ***********************************************************************
+ * MSG_GO_DRAW_SPRITE_RAW: redraw a drawn sprite during an action.  The
+ * floater moving, resizing or rotating passes it on to the action
+ * object, or else to the selected grobjects.
+ */
+@extern method GrObjClass, MSG_GO_DRAW_SPRITE_RAW
+{
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_SPRITE_RAW, &gstate);
+
+    ECCheckGStateHandle(gstate);
+    if ((pself->GOI_optFlags & GOOF_FLOATER) &&
+	(pself->GOI_actionModes & (GOAM_RESIZE | GOAM_MOVE | GOAM_ROTATE))) {
+	if (!PointerSendToActionGrObj(oself, &m))
+	    GrObjSendToSelectedGrObjs(oself, &m);
+	return;
+    }
+    if (!(pself->GOI_actionModes & GOAM_ACTION_HAPPENING))
+	return;
+    if (!(pself->GOI_tempState & GOTM_SPRITE_DRAWN))
+	return;
+    @call oself::MSG_GO_INVERT_GROBJ_SPRITE(gstate);
+}
+
+/***********************************************************************
+ *		GrObjCanClear
+ ***********************************************************************
+ * TRUE (the asm's carry) if the object may be deleted: objects in
+ * groups always (the query delete notification is still sent), others
+ * without the delete lock and if the notification does not answer 0.
+ */
+Boolean
+GrObjCanClear(optr oself)
+{
+    word answer;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!(GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP) &&
+	(GrObjInstOf(oself)->GOI_locks & GOL_DELETE))
+	return FALSE;
+    answer = GrObjOptNotifyAction(oself, GOANT_QUERY_DELETE);
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP)
+	return TRUE;
+    return answer != 0;
+}
+
+/***********************************************************************
+ *		GrObjClear
+ ***********************************************************************
+ * MSG_GO_CLEAR: if it may be cleared, in one undo chain (deleteString):
+ * out of the group and the body, GOANT_DELETED, then the undo chain of
+ * the clear (which frees the object if undo gets aborted: nothing after
+ * it may use the object), or, while undo actions are ignored, the
+ * object freed here (no undo action would do it).
+ */
+@extern method GrObjClass, MSG_GO_CLEAR
+{
+    EC_ERROR_IF(pself->GOI_optFlags & GOOF_FLOATER,
+		GROBJ_CANT_CLEAR_FLOATER_WITH_UNDO);
+    if (!GrObjCanClear(oself))
+	return;
+    (void) GrObjGlobalStartUndoChain(oself, @deleteString);
+    @call oself::MSG_GO_REMOVE_FROM_GROUP();
+    @call oself::MSG_GO_REMOVE_FROM_BODY();
+    GrObjOptNotifyAction(oself, GOANT_DELETED);
+    if (GenProcessUndoCheckIfIgnoring())
+	GrObjFreeObjectAppropriately(oself);
+    else
+	@call oself::MSG_GO_GENERATE_UNDO_CLEAR_CHAIN();
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		GrObjReleaseExcls
+ ***********************************************************************
+ * MSG_GO_RELEASE_EXCLS: the mouse; not the floater: editing ends and
+ * the object is unselected.
+ */
+@extern method GrObjClass, MSG_GO_RELEASE_EXCLS
+{
+    (void) pself;
+    @call oself::MSG_GO_RELEASE_MOUSE();
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_FLOATER)
+	return;
+    @call oself::MSG_GO_BECOME_UNEDITABLE(DONT_SELECT_AFTER_EDIT);
+    @call oself::MSG_GO_BECOME_UNSELECTED();
+}
+
+@extern method GrObjClass, MSG_GO_DESELECT_IF_GROUP_LOCK_SET
+{
+    if (pself->GOI_locks & GOL_GROUP)
+	@call oself::MSG_GO_BECOME_UNSELECTED();
+}
+
+/***********************************************************************
+ *		GrObjAfterAddedToGroup / GrObjBeforeRemovedFromGroup
+ ***********************************************************************
+ * The group in the reverse link and GOOF_IN_GROUP; the center moved by
+ * the group's center adjust.  Removed: both cleared.
+ */
+@extern method GrObjClass, MSG_GO_AFTER_ADDED_TO_GROUP
+{
+    pself->GOI_reverseLink.LP_next = data->AATGD_group;
+    pself->GOI_optFlags |= GOOF_IN_GROUP;
+    GrObjMoveNormalRelative(oself, &data->AATGD_centerAdjust);
+    ObjMarkDirty(oself);
+}
+
+@extern method GrObjClass, MSG_GO_BEFORE_REMOVED_FROM_GROUP
+{
+    ObjMarkDirty(oself);
+    pself->GOI_optFlags &= ~GOOF_IN_GROUP;
+    pself->GOI_reverseLink.LP_next = NullOptr;
+}
+
+/***********************************************************************
+ *		GrObjRemoveFromGroup
+ ***********************************************************************
+ * MSG_GO_REMOVE_FROM_GROUP: MSG_GROUP_REMOVE_GROBJ to the group.  (The
+ * asm also passed bp = GAGOF_RELATIVE, which GroupRemoveGrObj never
+ * read: its stack frame replaces bp at once.)
+ */
+@extern method GrObjClass, MSG_GO_REMOVE_FROM_GROUP
+{
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_GROUP_REMOVE_GROBJ, &oself);
+
+    if (!(pself->GOI_optFlags & GOOF_IN_GROUP))
+	return;
+    GrObjMessageToGroup(oself, 0, &m);
+}
+
+/***********************************************************************
+ *		GrObjInvertGrObjNormalSprite / GrObjDrawNormalSpriteLine
+ ***********************************************************************
+ * MSG_GO_INVERT_GROBJ_NORMAL_SPRITE: the sprite of the normal transform
+ * through a PARENT gstate (sprite attributes, normal transform).
+ * MSG_GO_DRAW_NORMAL_SPRITE_LINE: its OBJECT rectangle.
+ */
+@extern method GrObjClass, MSG_GO_INVERT_GROBJ_NORMAL_SPRITE
+{
+    GrObjGStateSave save;
+    GStateHandle g;
+
+    (void) pself;
+    g = GrObjGetParentGStateStart(oself, gstate, &save);
+    ECCheckGStateHandle(g);
+    GrObjApplySpriteAttrs(g);
+    GrObjApplyNormalTransform(oself, g);
+    @call oself::MSG_GO_DRAW_NORMAL_SPRITE_LINE(g);
+    GrObjGetGStateEnd(&save);
+}
+
+@extern method GrObjClass, MSG_GO_DRAW_NORMAL_SPRITE_LINE
+{
+    WWFixed width, height;
+    sword left, top, right, bottom;
+
+    (void) pself;
+    ECCheckGStateHandle(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &width, &height);
+    GrObjCalcCorners(width, height, &left, &top, &right, &bottom, gstate);
+    GrDrawRect(gstate, left, top, right, bottom);
+}
+
+@extern method GrObjClass, MSG_GO_AFTER_QUICK_PASTE
+{
+    (void) pself;
+    @call oself::MSG_GO_BECOME_SELECTED(HUM_NOW);
+}
+
+@extern method GrObjClass, MSG_GO_GET_GROBJ_CLASS
+{
+    (void) oself;
+    (void) pself;
+    return (ClassStruct *) &GrObjClass;
+}

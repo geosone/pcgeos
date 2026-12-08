@@ -1,0 +1,193 @@
+/*
+ * uiCustomDuplicateControl.goc -- after uiCustomDuplicateControl.asm:
+ * GrObjCustomDuplicateControlClass, the custom duplicate dialog: the
+ * selected grobjects duplicated a number of times, each copy moved,
+ * rotated, scaled and skewed by the dialog's values.
+ */
+@include "grobjInt.goh"
+@include "grobjObjs.goh"
+
+/* mask GOCDCFeatures */
+#define GOCDC_ALL_FEATURES	(GOCDCF_REPETITIONS | GOCDCF_MOVE | \
+				 GOCDCF_SCALE | GOCDCF_ROTATE | GOCDCF_SKEW)
+
+static const GCNListType GOCDC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_GROBJ_BODY_SELECTION_STATE_CHANGE }
+};
+
+static const NotificationType GOCDC_notifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_GROBJ_BODY_SELECTION_STATE_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo GOCDC_childList[1];
+static GenControlFeaturesInfo GOCDC_featuresList[5];	/* bit 0 first */
+static GenControlBuildInfo GOCDC_dupInfo;
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &GOCDC_dupInfo;
+    GenControlFeaturesInfo *f = GOCDC_featuresList;
+
+    if (done)
+	return;
+    done = TRUE;
+    GOCDC_childList[0].GCCI_object =
+	OptrToChunk(@GrObjCustomDuplicateInteraction);
+    GOCDC_childList[0].GCCI_featureMask = GOCDC_ALL_FEATURES;
+    GOCDC_childList[0].GCCI_flags = 0;
+    SetFeature(&f[0], @GrObjCustomDuplicateSkewGroup, @CDSkewName);
+    SetFeature(&f[1], @GrObjCustomDuplicateRotationGroup, @CDRotationName);
+    SetFeature(&f[2], @GrObjCustomDuplicateScaleGroup, @CDScaleName);
+    SetFeature(&f[3], @GrObjCustomDuplicateMoveGroup, @CDMoveName);
+    SetFeature(&f[4], @GrObjCustomDuplicateRepetitionValue,
+	       @CDRepetitionsName);
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    d->GCBI_initFileKey = "GrObjCustomDuplicate";
+    d->GCBI_gcnList = GOCDC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(GOCDC_gcnList, GCNListType);
+    d->GCBI_notificationList = GOCDC_notifyList;
+    d->GCBI_notificationCount = ARRAY_LEN(GOCDC_notifyList,
+					  NotificationType);
+    d->GCBI_controllerName = @GOCDCName;
+    d->GCBI_dupBlock = OptrToHandle(@GrObjCustomDuplicateInteraction);
+    d->GCBI_childList = GOCDC_childList;
+    d->GCBI_childCount = ARRAY_LEN(GOCDC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = GOCDC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(GOCDC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = GOCDC_DEFAULT_FEATURES;
+    d->GCBI_helpContext = "dbCustomDup";
+}
+
+/***********************************************************************
+ *	GrObjCustomDuplicateControlGetInfo	MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method GrObjCustomDuplicateControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    CopyDupInfoCommon(&GOCDC_dupInfo, info);
+}
+
+/***********************************************************************
+ *	GrObjCustomDuplicateControlUpdateUI	MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * The apply trigger enabled if a grobject is selected (any feature).
+ */
+@extern method GrObjCustomDuplicateControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    GrObjControlUpdateUIParams p = { toolBlock, childBlock,
+				     toolboxFeatures, features, data,
+				     changeID, manufID };
+
+    (void) pself;
+    GrObjControlUpdateUIBasedOnNumSelectedAndFeatureSet(&p,
+		OptrToChunk(@GrObjCustomDuplicateReplyApply), 1,
+		GOCDC_ALL_FEATURES);
+}
+
+/***********************************************************************
+ *		GetValue
+ ***********************************************************************
+ * The value of a GenValue of the child block (the asm's ObjMessage
+ * MSG_GEN_VALUE_GET_VALUE with MF_CALL).
+ */
+static WWFixed
+GetValue(MemHandle childBlock, optr value)
+{
+    optr o = ConstructOptr(childBlock, OptrToChunk(value));
+
+    return GrObjWWFFromDWord(@call o::MSG_GEN_VALUE_GET_VALUE());
+}
+
+/* a percentage as a scale factor (GrSDivWWFixed by 100.0) */
+static WWFixed
+PercentToScale(WWFixed percent)
+{
+    return GrObjWWFFromDWord(GrSDivWWFixed(GrObjWWFAsDWord(percent),
+					   (WWFixedAsDWord) 100 << 16));
+}
+
+/***********************************************************************
+ *	GrObjCustomDuplicateControlCustomDuplicate  MSG_GOCDC_CUSTOM_DUPLICATE
+ ***********************************************************************
+ * The superclass first (as the asm); then the dialog's values (those
+ * of missing features: 1 repetition, no move, rotation or skew, scale
+ * 1) with MSG_GB_CUSTOM_DUPLICATE_SELECTED_GROBJS to the body.  The
+ * anchors are cleared (HANDLE_MOVE, the center).
+ */
+@extern method GrObjCustomDuplicateControlClass, MSG_GOCDC_CUSTOM_DUPLICATE
+{
+    GrObjBodyCustomDuplicateParams cd;
+    WordFlags f;
+    MemHandle childBlock;
+    WWFixed v;
+
+    (void) pself;
+    @callsuper();
+    childBlock = GetChildBlockAndFeatures(oself, &f);
+    memset(&cd, 0, sizeof(cd));
+
+    /* the number of repetitions (the value's integer) */
+    cd.GBCDP_repetitions = 1;
+    if (f & GOCDCF_REPETITIONS)
+	cd.GBCDP_repetitions = (word) GetValue(childBlock,
+			@GrObjCustomDuplicateRepetitionValue).WWF_int;
+
+    /* the offset: the WWFixeds sign extended */
+    if (f & GOCDCF_MOVE) {
+	v = GetValue(childBlock, @GrObjCustomDuplicateMoveHValue);
+	cd.GBCDP_move.PDF_x.DWF_int = (sdword) v.WWF_int;
+	cd.GBCDP_move.PDF_x.DWF_frac = v.WWF_frac;
+	v = GetValue(childBlock, @GrObjCustomDuplicateMoveVValue);
+	cd.GBCDP_move.PDF_y.DWF_int = (sdword) v.WWF_int;
+	cd.GBCDP_move.PDF_y.DWF_frac = v.WWF_frac;
+    }
+
+    /* the rotation */
+    if (f & GOCDCF_ROTATE)
+	cd.GBCDP_rotation = GetValue(childBlock,
+				     @GrObjCustomDuplicateRotationValue);
+    cd.GBCDP_rotateAnchor = 0;
+
+    /* the scale, from percent */
+    cd.GBCDP_scale.GOASD_scale.GOSD_xScale.WWF_frac = 0;
+    cd.GBCDP_scale.GOASD_scale.GOSD_yScale.WWF_frac = 0;
+    cd.GBCDP_scale.GOASD_scale.GOSD_xScale.WWF_int = 1;
+    cd.GBCDP_scale.GOASD_scale.GOSD_yScale.WWF_int = 1;
+    if (f & GOCDCF_SCALE) {
+	cd.GBCDP_scale.GOASD_scale.GOSD_xScale = PercentToScale(
+		GetValue(childBlock, @GrObjCustomDuplicateScaleHValue));
+	cd.GBCDP_scale.GOASD_scale.GOSD_yScale = PercentToScale(
+		GetValue(childBlock, @GrObjCustomDuplicateScaleVValue));
+    }
+    cd.GBCDP_scale.GOASD_scaleAnchor = 0;
+
+    /* the skew */
+    if (f & GOCDCF_SKEW) {
+	cd.GBCDP_skew.GOASD_degrees.GOSD_xDegrees =
+		GetValue(childBlock, @GrObjCustomDuplicateSkewHValue);
+	cd.GBCDP_skew.GOASD_degrees.GOSD_yDegrees =
+		GetValue(childBlock, @GrObjCustomDuplicateSkewVValue);
+    }
+    cd.GBCDP_skew.GOASD_skewAnchor = 0;
+
+    /* the structure itself as the parameters (MF_STACK: the message's
+     * parameter is at ss:bp) */
+    GrObjControlOutputActionStackToBody(oself,
+		MSG_GB_CUSTOM_DUPLICATE_SELECTED_GROBJS, &cd, sizeof(cd));
+}

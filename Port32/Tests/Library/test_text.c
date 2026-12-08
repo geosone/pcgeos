@@ -56,6 +56,14 @@
  *  53. the extended styles drawn: a background color, boxed and
  *      button text; a column break drawn in a large object.
  *  54. control characters drawn (TM_DRAW_CONTROL_CHARS).
+ *  (55-60 are test_spell.c's.)
+ *  61. the region at a point (MSG_VIS_TEXT_REGION_FROM_POINT,
+ *      MSG_VIS_LARGE_TEXT_REGION_FROM_POINT): a small object, a large
+ *      one with stacked draft regions; the position relative to it.
+ *  62. saved to a DB item with styles and loaded into another object
+ *      (MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES,
+ *      MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES): the style, the
+ *      fonts, a graphic; the item's DOS16 bytes.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -109,6 +117,8 @@ typedef struct {
     word	TOS_notFound;
     word	TOS_ext[8];
     word	TOS_ctrl[4];
+    word	TOS_rfp[8];
+    word	TOS_dbs[8];
 } TOState;
 
 static int fails;
@@ -245,6 +255,19 @@ int main(int argc, char **argv)
 	    printf("step %d: \"%s\"\n", i, st->TOS_text);
 	CHECK(!strcmp(st->TOS_text, text[i - 1]));
     }
+    for (i = 61; i <= 62; i++) {
+	step((word) i);
+	CHECK(!strcmp(st->TOS_text, text[53]));
+    }
+    printf("region from point: small %u; large %u regions, %u of %u "
+	   "points, right edge %u, large message %u\n", st->TOS_rfp[0],
+	   st->TOS_rfp[1], st->TOS_rfp[2], 3 * st->TOS_rfp[1] - 2,
+	   st->TOS_rfp[3], st->TOS_rfp[4]);
+    printf("db with styles: %u transfer style, flags %x, %u graphic "
+	   "branch; loaded text %u, %u style, style %u, graphic %u high; "
+	   "DOS16 bytes %u\n", st->TOS_dbs[0], st->TOS_dbs[1],
+	   st->TOS_dbs[2], st->TOS_dbs[3], st->TOS_dbs[4], st->TOS_dbs[5],
+	   st->TOS_dbs[6], st->TOS_dbs[7]);
     printf("lines:");
     for (i = 0; i < 16; i++)
 	printf(" %u", st->TOS_line[i]);

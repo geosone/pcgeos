@@ -1,0 +1,324 @@
+/*
+ * bodyPriorityList.goc -- after bodyPriorityList.asm: the body's priority
+ * list (GBI_priorityList: a PriorityList chunk in the body's block whose
+ * PL_list is a chunk array of PriorityListElement, highest priority
+ * first): its messages, creating, initializing, resetting, reading and
+ * inserting.  Memory only: the Port32 layout (grobjProto.goh).
+ *
+ * The routines on a list take its optr and lock its block themselves
+ * (the asm's ^lbx:di with ObjLockObjBlock/MemUnlock).
+ */
+@include "grobjInt.goh"
+
+/***********************************************************************
+ *		The list
+ ***********************************************************************/
+
+#define PLOf(list)	((PriorityList *) LMemDeref(list))
+#define PLArrayOf(list) \
+	ConstructOptr(OptrToHandle(list), PLOf(list)->PL_list)
+
+/* PriorityListCreate: the list and its array in block (OCF_IGNORE_DIRTY)
+ * -> the list's chunk */
+static ChunkHandle
+PriorityListCreate(MemHandle block)
+{
+    ChunkHandle pl, array;
+
+    ObjLockObjBlock(block);
+    pl = LMemAlloc(block, sizeof(PriorityList));
+    ObjSetFlagsHandles(block, pl, OCF_IGNORE_DIRTY, 0);
+    array = ChunkArrayCreate(block, sizeof(PriorityListElement), 0,
+			     OCF_IGNORE_DIRTY);
+    ((PriorityList *) LMemDerefHandles(block, pl))->PL_list = array;
+    MemUnlock(block);
+    return pl;
+}
+
+/* PriorityListDestroy.  Not kept: the asm tested the flags of an
+ * earlier instruction before freeing PL_list; here the array is freed
+ * if there is one. */
+static void
+PriorityListDestroy(optr list)
+{
+    MemHandle block = OptrToHandle(list);
+    ChunkHandle array;
+
+    ObjLockObjBlock(block);
+    array = PLOf(list)->PL_list;
+    if (array)
+	LMemFreeHandles(block, array);
+    LMemFree(list);
+    MemUnlock(block);
+}
+
+/* PriorityListInit: the list's parameters from init, empty */
+static void
+PriorityListInit(optr list, const PLInit *init)
+{
+    MemHandle block = OptrToHandle(list);
+    PriorityList *pl;
+
+    ObjLockObjBlock(block);
+    pl = PLOf(list);
+    pl->PL_message = init->PLI_message;
+    pl->PL_maxElements = init->PLI_maxElements;
+    pl->PL_instructions = init->PLI_instructions;
+    pl->PL_class = init->PLI_class;
+    pl->PL_numElements = 0;
+    ChunkArrayZero(PLArrayOf(list));
+    PLOf(list)->PL_point = init->PLI_point;
+    MemUnlock(block);
+}
+
+static void
+PriorityListReset(optr list)
+{
+    MemHandle block = OptrToHandle(list);
+
+    ObjLockObjBlock(block);
+    PLOf(list)->PL_numElements = 0;
+    ChunkArrayZero(PLArrayOf(list));
+    MemUnlock(block);
+}
+
+void
+PriorityListGetPLPoint(optr list, PointDWFixed *point)
+{
+    MemHandle block = OptrToHandle(list);
+
+    ObjLockObjBlock(block);
+    *point = PLOf(list)->PL_point;
+    MemUnlock(block);
+}
+
+Message
+PriorityListGetMethod(optr list)
+{
+    MemHandle block = OptrToHandle(list);
+    Message m;
+
+    ObjLockObjBlock(block);
+    m = PLOf(list)->PL_message;
+    MemUnlock(block);
+    return m;
+}
+
+static word
+PriorityListGetNumElements(optr list)
+{
+    MemHandle block = OptrToHandle(list);
+    word n;
+
+    ObjLockObjBlock(block);
+    n = PLOf(list)->PL_numElements;
+    MemUnlock(block);
+    return n;
+}
+
+PriorityListInstructions
+PriorityListGetInstructions(optr list)
+{
+    MemHandle block = OptrToHandle(list);
+    PriorityListInstructions i;
+
+    ObjLockObjBlock(block);
+    i = PLOf(list)->PL_instructions;
+    MemUnlock(block);
+    return i;
+}
+
+ClassStruct *
+PriorityListGetClass(optr list)
+{
+    MemHandle block = OptrToHandle(list);
+    ClassStruct *c;
+
+    ObjLockObjBlock(block);
+    c = PLOf(list)->PL_class;
+    MemUnlock(block);
+    return c;
+}
+
+/* PriorityListGetElement: element n into *elem; TRUE (the asm's carry)
+ * if there is no such element */
+static Boolean
+PriorityListGetElement(optr list, word n, PriorityElement *elem)
+{
+    MemHandle block = OptrToHandle(list);
+    optr array;
+    PriorityListElement *e;
+    Boolean none = TRUE;
+
+    ObjLockObjBlock(block);
+    array = PLArrayOf(list);
+    if (n < ChunkArrayGetCount(array)) {
+	e = ChunkArrayElementToPtr(array, n, NULL);
+	elem->PE_optr = e->PLE_od;
+	elem->PE_priority = e->PLE_priority;
+	elem->PE_otherData = e->PLE_other;
+	none = FALSE;
+    }
+    MemUnlock(block);
+    return none;
+}
+
+/* PriorityListFindPriorityCallBack: the first element of a lower
+ * priority (unsigned compare) */
+static Boolean
+PriorityListFindPriorityCallBack(void *element, void *enumData)
+{
+    PriorityListElement *e = element;
+    byte *priority = enumData;
+
+    return *priority > e->PLE_priority;
+}
+
+typedef struct {
+    byte	PLF_priority;
+    void	*PLF_found;
+} PriorityListFindData;
+
+static Boolean
+PriorityListFindLocCB(void *element, void *enumData)
+{
+    PriorityListFindData *d = enumData;
+
+    if (!PriorityListFindPriorityCallBack(element, &d->PLF_priority))
+	return FALSE;
+    d->PLF_found = element;
+    return TRUE;
+}
+
+/* PriorityListFindLoc: the index where priority goes; FALSE: at the end */
+static Boolean
+PriorityListFindLoc(optr list, byte priority, word *index)
+{
+    optr array = PLArrayOf(list);
+    PriorityListFindData d;
+
+    d.PLF_priority = priority;
+    d.PLF_found = NULL;
+    if (!ChunkArrayEnum(array, &d, PriorityListFindLocCB))
+	return FALSE;
+    *index = ChunkArrayPtrToElement(array, d.PLF_found);
+    return TRUE;
+}
+
+static void
+PriorityListSetElement(PriorityListElement *e, optr obj, byte priority,
+		       byte other)
+{
+    e->PLE_priority = priority;
+    e->PLE_other = other;
+    e->PLE_od = obj;
+}
+
+/* PriorityListTrim: past PL_maxElements the last element goes */
+static void
+PriorityListTrim(optr list)
+{
+    PriorityList *pl = PLOf(list);
+    optr array;
+    word n = pl->PL_numElements;
+
+    if (n <= pl->PL_maxElements)
+	return;
+    pl->PL_numElements--;
+    array = PLArrayOf(list);
+    ChunkArrayDelete(array, ChunkArrayElementToPtr(array, n - 1, NULL));
+}
+
+Boolean
+PriorityListInsert(optr list, optr obj, byte priority, byte other)
+{
+    MemHandle block = OptrToHandle(list);
+    PriorityListElement *e;
+    optr array;
+    word index;
+    Boolean inserted = FALSE;
+
+    ObjLockObjBlock(block);
+    if (PriorityListFindLoc(list, priority, &index)) {
+	/* PriorityListInsertAtIndex */
+	array = PLArrayOf(list);
+	EC_ERROR_IF(index >= ChunkArrayGetCount(array),
+		    INVALID_PRIORITY_LIST_INDEX);
+	e = ChunkArrayInsertAt(array,
+			       ChunkArrayElementToPtr(array, index, NULL),
+			       0);
+	PriorityListSetElement(e, obj, priority, other);
+	PLOf(list)->PL_numElements++;
+	PriorityListTrim(list);
+	inserted = TRUE;
+    } else if (PLOf(list)->PL_numElements < PLOf(list)->PL_maxElements) {
+	/* PriorityListAppend */
+	e = ChunkArrayAppend(PLArrayOf(list), 0);
+	PriorityListSetElement(e, obj, priority, other);
+	PLOf(list)->PL_numElements++;
+	inserted = TRUE;
+    }
+    MemUnlock(block);
+    return inserted;
+}
+
+/***********************************************************************
+ *		The body's list
+ ***********************************************************************/
+
+static void
+GrObjBodyPriorityListCreate(optr body)
+{
+    ChunkHandle pl;
+
+    ECGrObjBodyCheckLMemObject(body);
+    pl = PriorityListCreate(OptrToHandle(body));
+    BodyInstOf(body)->GBI_priorityList = pl;
+}
+
+void
+GrObjBodyPriorityListDestroy(optr body)
+{
+    ChunkHandle pl;
+
+    ECGrObjBodyCheckLMemObject(body);
+    pl = BodyInstOf(body)->GBI_priorityList;
+    if (pl)
+	PriorityListDestroy(ConstructOptr(OptrToHandle(body), pl));
+}
+
+/* GrObjBodyGetPriorityListOD: the list's optr, made if there is none */
+static optr
+GrObjBodyGetPriorityListOD(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    if (!BodyInstOf(body)->GBI_priorityList)
+	GrObjBodyPriorityListCreate(body);
+    return ConstructOptr(OptrToHandle(body),
+			 BodyInstOf(body)->GBI_priorityList);
+}
+
+@extern method GrObjBodyClass, MSG_GB_PRIORITY_LIST_RESET
+{
+    (void) pself;
+    PriorityListReset(GrObjBodyGetPriorityListOD(oself));
+}
+
+@extern method GrObjBodyClass, MSG_GB_PRIORITY_LIST_GET_NUM_ELEMENTS
+{
+    (void) pself;
+    return PriorityListGetNumElements(GrObjBodyGetPriorityListOD(oself));
+}
+
+@extern method GrObjBodyClass, MSG_GB_PRIORITY_LIST_GET_ELEMENT
+{
+    (void) pself;
+    return PriorityListGetElement(GrObjBodyGetPriorityListOD(oself),
+				  elemNum, retVal);
+}
+
+@extern method GrObjBodyClass, MSG_GB_PRIORITY_LIST_INIT
+{
+    (void) pself;
+    PriorityListInit(GrObjBodyGetPriorityListOD(oself), init);
+}

@@ -1,0 +1,1392 @@
+/*
+ * textGuardian.goc -- after textGuardian.asm: TextGuardianClass, the
+ * guardian of a VisText ward (GrObjTextClass): click and drag create,
+ * the heights it wants (min/max, the height the text needs), the
+ * transparency and wash colour and margins it hands its ward, the
+ * target, selection and transfer handling of the text.
+ */
+@include "grobjInt.goh"
+
+#define TG_UNDEFINED	TEXT_GUARDIAN_DESIRED_HEIGHT_UNDEFINED
+
+/* a narrower drag counts as a click */
+#define TEXT_GUARDIAN_MAX_DIMENSION_FOR_CLICK_CREATE	8
+/* the width of a click created text */
+#define TEXT_GUARDIAN_DEFAULT_WIDTH			(6 * 72)
+
+#if ERROR_CHECK
+static void ECTextGuardianCheckLMemObject(optr oself);
+#else
+#define ECTextGuardianCheckLMemObject(o)
+#endif
+
+static void TextGuardianOrderOBJECTDimensions(optr oself);
+static Boolean TextGuardianCheckCanClickCreate(optr oself);
+static void TextGuardianClickCreate(optr oself);
+static sword TextGuardianCalcEmptyNormalizedHeight(optr oself);
+static sword TextGuardianCalcNormalizedHeight(optr oself, word width);
+static word TextGuardianCalcClickCreateWidth(optr oself);
+static Boolean TextGuardianCalcGuaranteedDisplayHeightIncrease(
+		optr oself, WWFixed width, WWFixed height,
+		PointDWFixed *increase);
+static void TextGuardianHeightNotifyText(optr oself, sword newHeight);
+static sword TextGuardianGetVisWardHeight(optr oself);
+static void TextGuardianHeightNotifyInvalidate(optr oself, sword newHeight);
+static void TextGuardianExpandHeightIfNecessary(optr oself);
+static Boolean TextGuardianShrinkWidthAfterClickCreate(optr oself);
+static void TextGuardianShrinkHeightIfNecessary(optr oself);
+static void TextGuardianSetTransparentBit(optr oself);
+static void TextGuardianSetWashColor(optr oself);
+static void TextGuardianAdjustMarginsForLineWidth(optr oself);
+
+/* the ward (NullOptr: none) */
+#define TGWard(o)	GrObjVisGuardianGetWardOD(o)
+
+/* rndwwf: the int part, plus one if the fraction is half or more */
+static sword
+TextGuardianRound(WWFixed w)
+{
+    return (sword) (w.WWF_int + ((w.WWF_frac & 0x8000) ? 1 : 0));
+}
+
+/* a PointDWFixed of (0, dy) with dy a sign-extended word */
+static void
+TextGuardianSetYDelta(PointDWFixed *p, sword dy)
+{
+    memset(p, 0, sizeof(*p));
+    p->PDF_y.DWF_int = dy;
+}
+
+/***********************************************************************
+ *		MSG_META_INITIALIZE
+ ***********************************************************************
+ * The ward is a GrObjText; the min display size and desired min height
+ * enforced; the optimisation flags (GOMOF_DRAW_FG_AREA: a null area
+ * mask must not stop the text from drawing); no desired heights yet;
+ * the guardian creates, and existing texts can be edited.
+ */
+@extern method TextGuardianClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = TextGuardianInstOf(oself);
+    pself->GOVGI_class = &GrObjTextClass;
+    pself->TGI_flags |= TGF_ENFORCE_MIN_DISPLAY_SIZE |
+			TGF_ENFORCE_DESIRED_MIN_HEIGHT;
+    pself->GOI_msgOptFlags |= GOMOF_SPECIAL_RESIZE_CONSTRAIN |
+			      GOMOF_SEND_UI_NOTIFICATION | GOMOF_DRAW_BG |
+			      GOMOF_DRAW_FG_AREA;
+    pself->TGI_desiredMinHeight = TEXT_GUARDIAN_DESIRED_HEIGHT_UNDEFINED;
+    pself->TGI_desiredMaxHeight = TEXT_GUARDIAN_DESIRED_HEIGHT_UNDEFINED;
+    pself->GOVGI_flags &= ~GOVGF_CREATE_MODE;
+    pself->GOVGI_flags |= GOVGCM_GUARDIAN_CREATE |
+			  GOVGF_CAN_EDIT_EXISTING_OBJECTS;
+}
+
+/***********************************************************************
+ *		MSG_GOVG_GET_EDIT_CLASS
+ ***********************************************************************
+ * Text guardians edit TextGuardianClass objects.
+ */
+@extern method TextGuardianClass, MSG_GOVG_GET_EDIT_CLASS
+{
+    (void) pself;
+    (void) oself;
+    return &TextGuardianClass;
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_POINTER_IMAGE
+ ***********************************************************************
+ * The edit image over a text this tool can edit, else the create one.
+ */
+@extern method TextGuardianClass, MSG_GO_GET_POINTER_IMAGE
+{
+    GrObjMouseData md;
+    EvaluatePositionNotes notes;
+    optr obj;
+    GrObjPointerImageSituation situation;
+
+    (void) pself;
+    /* the asm passed the PointDWFixed as the GrObjMouseData (whose
+     * first field it is); only the point is read */
+    memset(&md, 0, sizeof(md));
+    md.GOMD_point = *point;
+    obj = GrObjVisGuardianGetObjectUnderPointToEdit(oself, &md, &notes);
+    situation = (OptrToHandle(obj) != NullHandle) ? GOPIS_EDIT
+						   : GOPIS_CREATE;
+    @call oself::MSG_GO_GET_SITUATIONAL_POINTER_IMAGE(retVal, situation);
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_SITUATIONAL_POINTER_IMAGE
+ ***********************************************************************/
+@extern method TextGuardianClass, MSG_GO_GET_SITUATIONAL_POINTER_IMAGE
+{
+    (void) pself;
+    (void) oself;
+    switch (situation) {
+    case GOPIS_CREATE:
+    case GOPIS_NORMAL:
+	retVal->MRFAMI_flags = MRF_SET_POINTER_IMAGE;
+	retVal->MRFAMI_image = @ptrTextCreate;
+	break;
+    case GOPIS_EDIT:
+	retVal->MRFAMI_flags = MRF_SET_POINTER_IMAGE;
+	retVal->MRFAMI_image = @ptrTextEdit;
+	break;
+    default:
+	retVal->MRFAMI_flags = MRF_CLEAR_POINTER_IMAGE;
+	break;
+    }
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_BOUNDING_RECTDWFIXED
+ ***********************************************************************
+ * The superclass's rectangle grown by the line width.
+ */
+@extern method TextGuardianClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    (void) pself;
+    @callsuper();
+    GrObjAdjustRectDWFixedByLineWidth(oself, &retValue->BRD_rect);
+}
+
+/***********************************************************************
+ *		MSG_GO_ANOTHER_TOOL_ACTIVATED
+ ***********************************************************************
+ * Not creating, and not a shape or the standard pointer: the text
+ * cannot stay selected.  If the activating tool is of the edit class
+ * (all text tools are TextGuardians), it updates the edit grab with its
+ * data and the edit stays; else the superclass.  (The temp modes cannot
+ * be trusted here: a tool may activate while this is not the target.)
+ */
+@extern method TextGuardianClass, MSG_GO_ANOTHER_TOOL_ACTIVATED
+{
+    ClassStruct *cls;
+
+    if ((pself->GOI_actionModes & GOAM_CREATE) ||
+	(flags & (ATAF_SHAPE | ATAF_STANDARD_POINTER)))
+    {
+	@callsuper();
+	return;
+    }
+    @call oself::MSG_GO_BECOME_UNSELECTED();
+    cls = @call oself::MSG_GOVG_GET_EDIT_CLASS();
+    if (!@call callerOD::MSG_META_IS_OBJECT_IN_CLASS(cls)) {
+	@callsuper();
+	return;
+    }
+    @send callerOD::MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA();
+}
+
+/***********************************************************************
+ *		MSG_GO_END_CREATE
+ ***********************************************************************
+ * Own handling, so tiny texts are not rejected: the sprite becomes the
+ * normal transform, the dimensions rounded and made positive; a click
+ * (narrow drag) gets the default width and a line's height; the
+ * desired heights from the size made (so the first height notify does
+ * not shrink it to one line); the vis bounds; the create completed
+ * later (suspended); the mouse released.
+ */
+@extern method TextGuardianClass, MSG_GO_END_CREATE
+{
+    struct {
+	GStateHandle	gstate;
+    } u;
+
+    if ((pself->GOI_optFlags & GOOF_FLOATER) ||
+	!(pself->GOI_actionModes & GOAM_CREATE))
+	return ECRF_NOT_CREATING;
+
+    /* the sprite erased (GrObjClass's handler) */
+    u.gstate = 0;
+    CObjCallSuperP(&GrObjVisGuardianClass, oself, MSG_GO_UNDRAW_SPRITE,
+		   &u, sizeof(u), NULL, 0);
+    GrObjCopySpriteToNormal(oself);
+    GrObjDestroySpriteTransform(oself);
+    TextGuardianInstOf(oself)->GOI_actionModes &=
+	~(GOAM_ACTION_PENDING | GOAM_ACTION_HAPPENING |
+	  GOAM_ACTION_ACTIVATED);
+    GrObjVisGuardianRoundOBJECTDimensions(oself);
+    TextGuardianOrderOBJECTDimensions(oself);
+
+    if (TextGuardianCheckCanClickCreate(oself))
+	TextGuardianClickCreate(oself);
+    else if (flags & ECPF_ADJUSTED_CREATE)
+	@call oself::MSG_GO_ADJUST_CREATE();
+
+    @call oself::MSG_TG_CALC_DESIRED_MIN_HEIGHT();
+    @call oself::MSG_TG_CALC_DESIRED_MAX_HEIGHT();
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    @call oself::MSG_GO_SUSPEND_COMPLETE_CREATE();
+    @call oself::MSG_GO_RELEASE_MOUSE();
+    /* balances the ignore of MSG_GO_BEGIN_CREATE */
+    GrObjGlobalUndoAcceptActions();
+    return 0;
+}
+
+/***********************************************************************
+ *		MSG_GO_COMPLETE_CREATE
+ ***********************************************************************
+ * The superclass, then editable.
+ */
+@extern method TextGuardianClass, MSG_GO_COMPLETE_CREATE
+{
+    (void) pself;
+    @callsuper();
+    (void) @call oself::MSG_GO_BECOME_EDITABLE();
+}
+
+/***********************************************************************
+ *		MSG_GO_ADJUST_CREATE
+ ***********************************************************************
+ * The point size of all the text is the object's height.
+ */
+@extern method TextGuardianClass, MSG_GO_ADJUST_CREATE
+{
+    GOGetSizeParams size;
+    optr ward;
+
+    (void) pself;
+    memset(&size, 0, sizeof(size));
+    @call oself::MSG_GO_GET_SIZE(&size);
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SET_POINT_SIZE(size.GOGSP_height,
+					    TEXT_ADDRESS_PAST_END, 0);
+}
+
+/***********************************************************************
+ *		TextGuardianOrderOBJECTDimensions
+ ***********************************************************************
+ * Width and height made positive: no flip, however it was dragged.
+ */
+static void
+TextGuardianOrderOBJECTDimensions(optr oself)
+{
+    WWFixed w, h;
+
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    if (w.WWF_int < 0)
+	w = GrObjWWFNeg(w);
+    if (h.WWF_int < 0)
+	h = GrObjWWFNeg(h);
+    GrObjSetNormalOBJECTDimensions(oself, w, h);
+}
+
+/***********************************************************************
+ *		TextGuardianCheckCanClickCreate
+ ***********************************************************************
+ * TRUE if the object is narrow enough (the integer width compared
+ * unsigned, as the asm's ja) to count as a click.
+ */
+static Boolean
+TextGuardianCheckCanClickCreate(optr oself)
+{
+    WWFixed w, h;
+
+    ECTextGuardianCheckLMemObject(oself);
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    return (word) w.WWF_int <= TEXT_GUARDIAN_MAX_DIMENSION_FOR_CLICK_CREATE;
+}
+
+/***********************************************************************
+ *		TextGuardianClickCreate
+ ***********************************************************************
+ * The click created size: the upper left anchored, the default width
+ * and the height of one empty line (the fractions are zero, ignored).
+ * The width shrinks to the text after the first edit.
+ */
+static void
+TextGuardianClickCreate(optr oself)
+{
+    PointDWFixed d;
+    WWFixed w, h;
+
+    memset(&d, 0, sizeof(d));
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    d.PDF_x.DWF_int = (sword) (TextGuardianCalcClickCreateWidth(oself) -
+			       (word) w.WWF_int);
+    d.PDF_y.DWF_int = (sword) (TextGuardianCalcEmptyNormalizedHeight(oself) -
+			       h.WWF_int);
+    GrObjInteractiveResizeNormalRelative(oself, &d, HANDLE_LEFT_TOP,
+					 HANDLE_RIGHT_BOTTOM);
+    TextGuardianInstOf(oself)->TGI_flags |=
+				TGF_SHRINK_WIDTH_TO_MIN_AFTER_EDIT;
+    GrObjVisGuardianRoundOBJECTDimensions(oself);
+}
+
+/***********************************************************************
+ *		TextGuardianCalcEmptyNormalizedHeight
+ ***********************************************************************
+ * The height MSG_GOVG_NORMALIZE gives an empty text: any non-zero width
+ * yields one line in the current font and size.
+ */
+static sword
+TextGuardianCalcEmptyNormalizedHeight(optr oself)
+{
+    return TextGuardianCalcNormalizedHeight(oself,
+			TEXT_GUARDIAN_MAX_DIMENSION_FOR_CLICK_CREATE);
+}
+
+/***********************************************************************
+ *		TextGuardianCalcNormalizedHeight
+ ***********************************************************************
+ * The height MSG_GOVG_NORMALIZE gives at width: the text's height plus
+ * half the line width, rounded.
+ */
+static sword
+TextGuardianCalcNormalizedHeight(optr oself, word width)
+{
+    optr ward = TGWard(oself);
+    word height;
+    sdword half;
+    WWFixed lw;
+
+    height = @call ward::MSG_VIS_TEXT_CALC_HEIGHT(width, FALSE);
+    half = GrObjWWFToI(GrObjGetLineWidth(oself)) >> 1;
+    lw = GrObjWWFFromI(half);
+    lw.WWF_int = (sword) (height + lw.WWF_int);
+    return TextGuardianRound(lw);
+}
+
+/***********************************************************************
+ *		TextGuardianCalcClickCreateWidth
+ ***********************************************************************
+ * The default width (one day perhaps limited by the window).
+ */
+static word
+TextGuardianCalcClickCreateWidth(optr oself)
+{
+    ECTextGuardianCheckLMemObject(oself);
+    (void) oself;
+    return TEXT_GUARDIAN_DEFAULT_WIDTH;
+}
+
+/***********************************************************************
+ *		MSG_GO_COMPLETE_TRANSFORM
+ ***********************************************************************
+ * Integer dimensions, the desired heights, the ward's vis bounds; then
+ * the superclass.
+ */
+@extern method TextGuardianClass, MSG_GO_COMPLETE_TRANSFORM
+{
+    (void) pself;
+    (void) type;
+    GrObjVisGuardianRoundOBJECTDimensions(oself);
+    @call oself::MSG_TG_CALC_DESIRED_MIN_HEIGHT();
+    @call oself::MSG_TG_CALC_DESIRED_MAX_HEIGHT();
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_GO_JUMP_START_RESIZE
+ ***********************************************************************
+ * Cached gstates in the text for the resize (MSG_VIS_TEXT_CALC_HEIGHT
+ * on each pointer event would make one each time).
+ */
+@extern method TextGuardianClass, MSG_GO_JUMP_START_RESIZE
+{
+    MouseReturnFlags mrf;
+    optr ward;
+
+    (void) pself;
+    mrf = @callsuper();
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_CREATE_CACHED_GSTATES();
+    return mrf;
+}
+
+/***********************************************************************
+ *		MSG_GO_END_RESIZE
+ ***********************************************************************
+ * The cached gstates of the jump start freed.
+ */
+@extern method TextGuardianClass, MSG_GO_END_RESIZE
+{
+    MouseReturnFlags mrf;
+    optr ward;
+
+    (void) pself;
+    mrf = @callsuper();
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_DESTROY_CACHED_GSTATES();
+    return mrf;
+}
+
+/***********************************************************************
+ *		MSG_GO_SPECIAL_RESIZE_CONSTRAIN
+ ***********************************************************************
+ * Not while creating (there is no text yet): the sprite made tall
+ * enough to show all the text at its width.
+ */
+@extern method TextGuardianClass, MSG_GO_SPECIAL_RESIZE_CONSTRAIN
+{
+    WWFixed w, h;
+    PointDWFixed inc;
+
+    if (pself->GOI_actionModes & GOAM_CREATE)
+	return;
+    GrObjGetAbsSpriteOBJECTDimensions(oself, &w, &h);
+    if (TextGuardianCalcGuaranteedDisplayHeightIncrease(oself, w, h, &inc))
+	GrObjResizeSpriteRelativeToSprite(oself, grObjHandleSpec, &inc);
+}
+
+/***********************************************************************
+ *		TextGuardianCalcGuaranteedDisplayHeightIncrease
+ ***********************************************************************
+ * With TGF_ENFORCE_MIN_DISPLAY_SIZE: TRUE if the object (width, height)
+ * is not tall enough for all its text at that width; *increase is then
+ * (0, needed - height).  Kept: a needed height equal to the integer
+ * height with a fraction left counts as too small (the increase is
+ * then minus the fraction).
+ */
+static Boolean
+TextGuardianCalcGuaranteedDisplayHeightIncrease(optr oself, WWFixed width,
+						WWFixed height,
+						PointDWFixed *increase)
+{
+    optr ward;
+    sword needed;
+    WWFixed n;
+
+    ECTextGuardianCheckLMemObject(oself);
+    if (!(TextGuardianInstOf(oself)->TGI_flags &
+	  TGF_ENFORCE_MIN_DISPLAY_SIZE))
+	return FALSE;
+    ward = TGWard(oself);
+    needed = (sword) @call ward::MSG_VIS_TEXT_CALC_HEIGHT(
+				(word) TextGuardianRound(width), FALSE);
+    if (needed < height.WWF_int)
+	return FALSE;
+    if (needed == height.WWF_int && height.WWF_frac == 0)
+	return FALSE;
+    n.WWF_int = needed;
+    n.WWF_frac = 0;
+    n = GrObjWWFSub(n, height);
+    memset(increase, 0, sizeof(*increase));
+    increase->PDF_y.DWF_int = n.WWF_int;
+    increase->PDF_y.DWF_frac = n.WWF_frac;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_TG_CALC_DESIRED_MIN_HEIGHT
+ ***********************************************************************
+ * The current (rounded) height is the desired minimum.
+ */
+@extern method TextGuardianClass, MSG_TG_CALC_DESIRED_MIN_HEIGHT
+{
+    WWFixed w, h;
+
+    (void) pself;
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    @call oself::MSG_TG_SET_DESIRED_MIN_HEIGHT(
+				(word) TextGuardianRound(h));
+}
+
+/***********************************************************************
+ *		MSG_TG_SET_DESIRED_MIN_HEIGHT
+ ***********************************************************************/
+@extern method TextGuardianClass, MSG_TG_SET_DESIRED_MIN_HEIGHT
+{
+    (void) oself;
+    pself->TGI_desiredMinHeight = height;
+}
+
+/***********************************************************************
+ *		MSG_TG_CALC_DESIRED_MAX_HEIGHT
+ ***********************************************************************
+ * The current (rounded) height is the desired maximum.
+ */
+@extern method TextGuardianClass, MSG_TG_CALC_DESIRED_MAX_HEIGHT
+{
+    WWFixed w, h;
+
+    (void) pself;
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    @call oself::MSG_TG_SET_DESIRED_MAX_HEIGHT(
+				(word) TextGuardianRound(h));
+}
+
+/***********************************************************************
+ *		MSG_TG_SET_DESIRED_MAX_HEIGHT
+ ***********************************************************************/
+@extern method TextGuardianClass, MSG_TG_SET_DESIRED_MAX_HEIGHT
+{
+    (void) oself;
+    pself->TGI_desiredMaxHeight = desiredHeight;
+}
+
+/***********************************************************************
+ *		MSG_TG_HEIGHT_NOTIFY
+ ***********************************************************************
+ * The text wants to be desiredHeight high.  Edited, it always follows
+ * (editing is lame if the object cannot grow or shrink with the text),
+ * within the desired min and max (the max not while editing if
+ * TGF_DISABLE_ENFORCED_DESIRED_MAX_HEIGHT_WHILE_EDITING); not edited,
+ * only if something is enforced.  Heights compare signed.
+ */
+@extern method TextGuardianClass, MSG_TG_HEIGHT_NOTIFY
+{
+    sword h = (sword) desiredHeight;
+
+    if (!(pself->GOI_tempState & GOTM_EDITED) &&
+	!(pself->TGI_flags & (TGF_ENFORCE_MIN_DISPLAY_SIZE |
+			      TGF_ENFORCE_DESIRED_MIN_HEIGHT |
+			      TGF_ENFORCE_DESIRED_MAX_HEIGHT)))
+	return;
+    if ((pself->TGI_flags & TGF_ENFORCE_DESIRED_MIN_HEIGHT) &&
+	pself->TGI_desiredMinHeight != TG_UNDEFINED &&
+	h < (sword) pself->TGI_desiredMinHeight)
+	h = (sword) pself->TGI_desiredMinHeight;
+    if (!((pself->GOI_tempState & GOTM_EDITED) &&
+	  (pself->TGI_flags &
+	   TGF_DISABLE_ENFORCED_DESIRED_MAX_HEIGHT_WHILE_EDITING)) &&
+	(pself->TGI_flags & TGF_ENFORCE_DESIRED_MAX_HEIGHT) &&
+	pself->TGI_desiredMaxHeight != TG_UNDEFINED &&
+	h > (sword) pself->TGI_desiredMaxHeight)
+	h = (sword) pself->TGI_desiredMaxHeight;
+    TextGuardianHeightNotifyInvalidate(oself, h);
+    TextGuardianHeightNotifyText(oself, h);
+}
+
+/***********************************************************************
+ *		TextGuardianHeightNotifyText
+ ***********************************************************************
+ * The object's height changed to newHeight (the top kept), the ward's
+ * vis bounds with it.
+ */
+static void
+TextGuardianHeightNotifyText(optr oself, sword newHeight)
+{
+    sword cur;
+    PointDWFixed d;
+
+    ECTextGuardianCheckLMemObject(oself);
+    cur = TextGuardianGetVisWardHeight(oself);
+    if (newHeight == cur)
+	return;
+    (void) GrObjOptNotifyAction(oself, GOANT_PRE_RESIZE);
+    GrObjVisGuardianBeginEditGeometryCommon(oself);
+    TextGuardianSetYDelta(&d, (sword) (newHeight - cur));
+    GrObjResizeNormalRelative(oself, &d, HANDLE_MIDDLE_TOP);
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjVisGuardianEndEditGeometryCommon(oself);
+    TextGuardianInstOf(oself)->GOVGI_flags |= GOVGF_VIS_BOUNDS_HAVE_CHANGED;
+    (void) GrObjOptNotifyAction(oself, GOANT_RESIZED);
+}
+
+/***********************************************************************
+ *		TextGuardianGetVisWardHeight
+ ***********************************************************************/
+static sword
+TextGuardianGetVisWardHeight(optr oself)
+{
+    Rectangle r;
+    optr ward = TGWard(oself);
+
+    memset(&r, 0, sizeof(r));
+    @call ward::MSG_VIS_GET_BOUNDS(&r);
+    return (sword) (r.R_bottom - r.R_top);
+}
+
+/***********************************************************************
+ *		TextGuardianHeightNotifyInvalidate
+ ***********************************************************************
+ * Edited only (expected between the begin and end edit geometry): the
+ * strip between the old and the new bottom invalidated, one pixel more
+ * all round (greebles).
+ */
+static void
+TextGuardianHeightNotifyInvalidate(optr oself, sword newHeight)
+{
+    Rectangle r;
+    optr ward;
+    sword cur, newBottom, curBottom, t;
+    GStateHandle gs;
+
+    ECTextGuardianCheckLMemObject(oself);
+    if (!(TextGuardianInstOf(oself)->GOI_tempState & GOTM_EDITED))
+	return;
+    ward = TGWard(oself);
+    memset(&r, 0, sizeof(r));
+    @call ward::MSG_VIS_GET_BOUNDS(&r);
+    cur = (sword) (r.R_bottom - r.R_top);
+    if (newHeight == cur)
+	return;
+    gs = GrObjCreateGState(oself, OBJECT_GSTATE);
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gs);
+    newBottom = (sword) (newHeight + r.R_top);
+    curBottom = (sword) (cur + r.R_top);
+    if (newBottom > curBottom) {
+	t = newBottom;
+	newBottom = curBottom;
+	curBottom = t;
+    }
+    GrInvalRect(gs, (sword) (r.R_left - 1), (sword) (newBottom - 1),
+		(sword) (r.R_right + 1), (sword) (curBottom + 1));
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		MSG_GO_GAINED_SELECTION_LIST
+ ***********************************************************************
+ * All the text selected, so attribute changes hit all of it (after the
+ * superclass, else the text would invert the selection).
+ */
+@extern method TextGuardianClass, MSG_GO_GAINED_SELECTION_LIST
+{
+    optr ward;
+
+    (void) pself;
+    (void) hum;
+    @callsuper();
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SELECT_ALL();
+}
+
+/***********************************************************************
+ *		MSG_GO_LOST_SELECTION_LIST
+ ***********************************************************************
+ * The selection of the gained message undone.
+ */
+@extern method TextGuardianClass, MSG_GO_LOST_SELECTION_LIST
+{
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0, 0);
+}
+
+/***********************************************************************
+ *		MSG_META_GAINED_TARGET_EXCL
+ ***********************************************************************
+ * Grown if the max height was set aside for editing; the superclass
+ * (before drawing: the handles would be drawn over); a transparent
+ * text is made opaque and drawn, so its blitting while edited does not
+ * smear the objects behind it.  (The text has no hi res mode: no
+ * GrObjDrawFlags.)
+ */
+@extern method TextGuardianClass, MSG_META_GAINED_TARGET_EXCL
+{
+    optr ward;
+    GStateHandle gs;
+
+    (void) pself;
+    TextGuardianExpandHeightIfNecessary(oself);
+    @callsuper();
+    if (!(GrObjGetAreaInfoAndMask(oself, NULL) & GOAAIR_TRANSPARENT))
+	return;
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SET_FEATURES(0, VTF_TRANSPARENT);
+    gs = GrObjCreateGState(oself, PARENT_GSTATE);
+    @call oself::MSG_GO_DRAW(gs, 0, 0);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		MSG_META_LOST_TARGET_EXCL
+ ***********************************************************************
+ * The superclass; a click created text shrinks to its text (or goes,
+ * if empty); the height back within the max; a transparent text
+ * transparent again and redrawn so others show through.
+ */
+@extern method TextGuardianClass, MSG_META_LOST_TARGET_EXCL
+{
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    if (TextGuardianShrinkWidthAfterClickCreate(oself))
+	return;
+    TextGuardianShrinkHeightIfNecessary(oself);
+    if (!(GrObjGetAreaInfoAndMask(oself, NULL) & GOAAIR_TRANSPARENT))
+	return;
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SET_FEATURES(VTF_TRANSPARENT, 0);
+    GrObjOptInvalidate(oself);
+}
+
+/***********************************************************************
+ *		TextGuardianExpandHeightIfNecessary
+ ***********************************************************************
+ * With TGF_ENFORCE_DESIRED_MAX_HEIGHT and
+ * TGF_DISABLE_ENFORCED_DESIRED_MAX_HEIGHT_WHILE_EDITING: grown (top
+ * kept) to show all the text.  Kept: with no growth needed the begin
+ * geometry is not followed by the end (the handles stay undrawn until
+ * the superclass draws them).
+ */
+static void
+TextGuardianExpandHeightIfNecessary(optr oself)
+{
+    WWFixed w, h;
+    sword needed, cur;
+    PointDWFixed d;
+    TextGuardianFlags f;
+
+    ECTextGuardianCheckLMemObject(oself);
+    f = TextGuardianInstOf(oself)->TGI_flags;
+    if (!(f & TGF_ENFORCE_DESIRED_MAX_HEIGHT) ||
+	!(f & TGF_DISABLE_ENFORCED_DESIRED_MAX_HEIGHT_WHILE_EDITING))
+	return;
+    GrObjBeginGeometryCommon(oself);
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    needed = TextGuardianCalcNormalizedHeight(oself,
+					(word) TextGuardianRound(w));
+    cur = TextGuardianRound(h);
+    if (cur >= needed)
+	return;
+    TextGuardianSetYDelta(&d, (sword) (needed - cur));
+    GrObjResizeNormalRelative(oself, &d, HANDLE_MIDDLE_TOP);
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjEndGeometryCommon(oself);
+}
+
+/***********************************************************************
+ *		TextGuardianShrinkWidthAfterClickCreate
+ ***********************************************************************
+ * With TGF_SHRINK_WIDTH_TO_MIN_AFTER_EDIT: the width shrunk (left kept)
+ * to the text's minimum width (rounded up).  An empty text is destroyed
+ * instead (TRUE), not while the document closes (a hack: that would
+ * crash).  Its select and edit locks are set first so it neither
+ * flashes its handles nor takes the target again; the clear goes
+ * through the queue (it releases the target, and this is the lost
+ * target).  The text size's high word is not looked at.
+ */
+static Boolean
+TextGuardianShrinkWidthAfterClickCreate(optr oself)
+{
+    optr ward, body;
+    dword size;
+    Boolean open;
+    VisTextMinimumDimensionsParameters min;
+    WWFixed w, h;
+    sword nw;
+    PointDWFixed d;
+
+    ECTextGuardianCheckLMemObject(oself);
+    if (!(TextGuardianInstOf(oself)->TGI_flags &
+	  TGF_SHRINK_WIDTH_TO_MIN_AFTER_EDIT))
+	return FALSE;
+    ward = TGWard(oself);
+    size = @call ward::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if ((word) size == 0) {
+	body = ObjBlockGetOutput(OptrToHandle(oself));
+	ObjLockObjBlock(OptrToHandle(body));
+	open = (BodyInstOf(body)->GBI_fileStatus & GOFS_OPEN) != 0;
+	MemUnlock(OptrToHandle(body));
+	if (!open)
+	    return FALSE;
+	TextGuardianInstOf(oself)->GOI_locks |= GOL_SELECT | GOL_EDIT;
+	CObjMessageP(MF_FORCE_QUEUE, oself, MSG_GO_CLEAR_SANS_UNDO,
+		     NULL, 0, NULL, 0);
+	return TRUE;
+    }
+
+    GrObjBeginGeometryCommon(oself);
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    memset(&min, 0, sizeof(min));
+    ward = TGWard(oself);
+    @call ward::MSG_VIS_TEXT_GET_MINIMUM_DIMENSIONS(&min);
+    nw = min.VTMDP_width.WBF_int;
+    if (min.VTMDP_width.WBF_frac)
+	nw++;
+    memset(&d, 0, sizeof(d));
+    d.PDF_x.DWF_int = (sword) (nw - (sword) w.WWF_int);
+    GrObjResizeNormalRelative(oself, &d, HANDLE_LEFT_MIDDLE);
+    TextGuardianInstOf(oself)->TGI_flags &=
+				~TGF_SHRINK_WIDTH_TO_MIN_AFTER_EDIT;
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjEndGeometryCommon(oself);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TextGuardianShrinkHeightIfNecessary
+ ***********************************************************************
+ * With TGF_ENFORCE_DESIRED_MAX_HEIGHT and
+ * TGF_DISABLE_ENFORCED_DESIRED_MAX_HEIGHT_WHILE_EDITING: shrunk (top
+ * kept) back to the desired max height (compared signed).  Kept: below
+ * it, the begin geometry is not followed by the end.
+ */
+static void
+TextGuardianShrinkHeightIfNecessary(optr oself)
+{
+    WWFixed w, h;
+    sword cur, max;
+    PointDWFixed d;
+    TextGuardianInstance *tg;
+
+    ECTextGuardianCheckLMemObject(oself);
+    tg = TextGuardianInstOf(oself);
+    if (!(tg->TGI_flags & TGF_ENFORCE_DESIRED_MAX_HEIGHT) ||
+	!(tg->TGI_flags &
+	  TGF_DISABLE_ENFORCED_DESIRED_MAX_HEIGHT_WHILE_EDITING))
+	return;
+    GrObjBeginGeometryCommon(oself);
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    cur = TextGuardianRound(h);
+    max = (sword) TextGuardianInstOf(oself)->TGI_desiredMaxHeight;
+    if (cur < max)
+	return;
+    TextGuardianSetYDelta(&d, (sword) (max - cur));
+    GrObjResizeNormalRelative(oself, &d, HANDLE_MIDDLE_TOP);
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjEndGeometryCommon(oself);
+}
+
+/***********************************************************************
+ *		MSG_TG_SET_TEXT_GUARDIAN_FLAGS
+ ***********************************************************************/
+@extern method TextGuardianClass, MSG_TG_SET_TEXT_GUARDIAN_FLAGS
+{
+    (void) oself;
+    pself->TGI_flags &= ~flagsToReset;
+    pself->TGI_flags |= flagsToSet;
+}
+
+/***********************************************************************
+ *		MSG_GO_INIT_TO_DEFAULT_ATTRS
+ ***********************************************************************
+ * The superclass; no line (texts are lineless by default); the para
+ * and char attributes of the attribute manager's text (at its
+ * selection) into the ward; margins, transparency and wash colour.
+ * (The asm borrowed stack space for the big frames.)  Not kept: the
+ * asm left the ranges' ends as the stack had them; they are 0 here.
+ */
+@extern method TextGuardianClass, MSG_GO_INIT_TO_DEFAULT_ATTRS
+{
+    VisTextMaxParaAttr para;
+    VisTextParaAttrDiffs paraDiffs;
+    VisTextCharAttr chr;
+    VisTextCharAttrDiffs charDiffs;
+    optr text, ward;
+
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_GO_SET_LINE_MASK(SDM_0);
+
+    memset(&para, 0, sizeof(para));
+    memset(&paraDiffs, 0, sizeof(paraDiffs));
+    text = GrObjGetGOAMTextOD(oself);
+    (void) @call text::MSG_VIS_TEXT_GET_PARA_ATTR(0, &paraDiffs, &para, 0,
+					     VIS_TEXT_RANGE_SELECTION);
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SET_PARA_ATTR((VisTextParaAttr *) &para, 0,
+					   VIS_TEXT_RANGE_SELECTION);
+
+    memset(&chr, 0, sizeof(chr));
+    memset(&charDiffs, 0, sizeof(charDiffs));
+    text = GrObjGetGOAMTextOD(oself);
+    (void) @call text::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &charDiffs, &chr, 0,
+					     VIS_TEXT_RANGE_SELECTION);
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SET_CHAR_ATTR(&chr, 0,
+					   VIS_TEXT_RANGE_SELECTION);
+
+    TextGuardianAdjustMarginsForLineWidth(oself);
+    TextGuardianSetTransparentBit(oself);
+    TextGuardianSetWashColor(oself);
+}
+
+/***********************************************************************
+ *		TextGuardianSetTransparentBit
+ ***********************************************************************
+ * The ward's VTF_TRANSPARENT as the grobject's GOAAIR_TRANSPARENT.
+ */
+static void
+TextGuardianSetTransparentBit(optr oself)
+{
+    VisTextFeatures set = VTF_TRANSPARENT, clear = 0;
+    optr ward;
+
+    if (!(GrObjGetAreaInfoAndMask(oself, NULL) & GOAAIR_TRANSPARENT)) {
+	clear = set;
+	set = 0;
+    }
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SET_FEATURES(set, clear);
+}
+
+/***********************************************************************
+ *		TextGuardianSetWashColor
+ ***********************************************************************
+ * The ward's wash colour: the grobject's background colour (RGB).
+ */
+static void
+TextGuardianSetWashColor(optr oself)
+{
+    GrObjFullAreaAttrElement e;
+    VisTextWashColorModeRed mr;
+    VisTextWashColorBlueGreen bg;
+    optr ward;
+
+    if (!GrObjGetGrObjFullAreaAttrElement(oself,
+		TextGuardianInstOf(oself)->GOI_areaAttrToken, &e))
+	return;
+    mr.VTWCMR_redOrIndex = e.GOFAAE_base.GOBAEE_backR;
+    mr.VTWCMR_mapMode = CF_RGB;
+    bg.VTWCBG_green = e.GOFAAE_base.GOBAEE_backG;
+    bg.VTWCBG_blue = e.GOFAAE_base.GOBAEE_backB;
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SET_WASH_COLOR(mr, bg);
+}
+
+/***********************************************************************
+ *		TextGuardianAdjustMarginsForLineWidth
+ ***********************************************************************
+ * The ward's margins for the line width (if a line is drawn), then
+ * recalculated and drawn.
+ */
+static void
+TextGuardianAdjustMarginsForLineWidth(optr oself)
+{
+    GrObjFullLineAttrElement e;
+    optr ward;
+
+    ECTextGuardianCheckLMemObject(oself);
+    if (!GrObjGetGrObjFullLineAttrElement(oself,
+		TextGuardianInstOf(oself)->GOI_lineAttrToken, &e))
+	return;
+    if (e.GOFLAE_base.GOBLAE_mask == SDM_0)
+	return;
+    ward = TGWard(oself);
+    @send ward::MSG_GT_ADJUST_MARGINS_FOR_LINE_WIDTH(
+					e.GOFLAE_base.GOBLAE_width);
+    @send ward::MSG_VIS_TEXT_RECALC_AND_DRAW();
+}
+
+/***********************************************************************
+ *		MSG_GO_SET_LINE_WIDTH, MSG_GO_SET_LINE_ATTR,
+ *		MSG_GO_SET_GROBJ_LINE_TOKEN, MSG_GO_SET_LINE_MASK
+ ***********************************************************************
+ * The superclass, then the margins (the mask counts too: from zero to
+ * non-zero the thickness suddenly matters).
+ */
+@extern method TextGuardianClass, MSG_GO_SET_LINE_WIDTH
+{
+    (void) pself;
+    (void) width;
+    @callsuper();
+    TextGuardianAdjustMarginsForLineWidth(oself);
+}
+
+@extern method TextGuardianClass, MSG_GO_SET_LINE_ATTR
+{
+    (void) pself;
+    (void) attr;
+    @callsuper();
+    TextGuardianAdjustMarginsForLineWidth(oself);
+}
+
+@extern method TextGuardianClass, MSG_GO_SET_GROBJ_LINE_TOKEN
+{
+    (void) pself;
+    (void) token;
+    @callsuper();
+    TextGuardianAdjustMarginsForLineWidth(oself);
+}
+
+@extern method TextGuardianClass, MSG_GO_SET_LINE_MASK
+{
+    (void) pself;
+    (void) drawMask;
+    @callsuper();
+    TextGuardianAdjustMarginsForLineWidth(oself);
+}
+
+/***********************************************************************
+ *		MSG_GO_SET_AREA_ATTR, MSG_GO_SET_TRANSPARENCY,
+ *		MSG_GO_SET_GROBJ_AREA_TOKEN, MSG_GO_SET_BG_COLOR
+ ***********************************************************************
+ * The superclass, then the ward's transparency and wash colour.
+ */
+@extern method TextGuardianClass, MSG_GO_SET_AREA_ATTR
+{
+    (void) pself;
+    (void) attr;
+    @callsuper();
+    TextGuardianSetTransparentBit(oself);
+    TextGuardianSetWashColor(oself);
+}
+
+@extern method TextGuardianClass, MSG_GO_SET_TRANSPARENCY
+{
+    (void) pself;
+    (void) transparent;
+    @callsuper();
+    TextGuardianSetTransparentBit(oself);
+    TextGuardianSetWashColor(oself);
+}
+
+@extern method TextGuardianClass, MSG_GO_SET_GROBJ_AREA_TOKEN
+{
+    (void) pself;
+    (void) token;
+    @callsuper();
+    TextGuardianSetTransparentBit(oself);
+    TextGuardianSetWashColor(oself);
+}
+
+@extern method TextGuardianClass, MSG_GO_SET_BG_COLOR
+{
+    (void) pself;
+    (void) red;
+    (void) green;
+    (void) blue;
+    @callsuper();
+    TextGuardianSetTransparentBit(oself);
+    TextGuardianSetWashColor(oself);
+}
+
+/***********************************************************************
+ *		MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+ ***********************************************************************
+ * The superclass, then GSSF_TEXT_SELECTED.  (Kept: the superclass's
+ * answer is dropped; the asm's carry after its "or" was clear, set only
+ * if the block could not be locked.)
+ */
+@extern method TextGuardianClass,
+		MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+{
+    GrObjNotifySelectionStateChange *n;
+
+    (void) pself;
+    (void) @callsuper();
+    n = MemLock(change);
+    if (n == NULL)
+	return TRUE;
+    n->GONSSC_selectionState.GSS_flags |= GSSF_TEXT_SELECTED;
+    MemUnlock(change);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_TG_GENERATE_TEXT_NOTIFY
+ ***********************************************************************
+ * To the body (which combines the attributes of all texts), or, once
+ * relayed to the like text objects, to the ward.
+ */
+@extern method TextGuardianClass, MSG_TG_GENERATE_TEXT_NOTIFY
+{
+    optr ward;
+    Boolean sent;
+
+    (void) pself;
+    if (params->VTGNP_sendFlags & VTNSF_RELAYED_TO_LIKE_TEXT_OBJECTS) {
+	ward = TGWard(oself);
+	@send ward::MSG_VIS_TEXT_GENERATE_NOTIFY(params);
+	return;
+    }
+    sent = GrObjMessageToBody(OptrToHandle(oself), 0,
+			      MSG_GB_GENERATE_TEXT_NOTIFY, params,
+			      sizeof(*params), NULL, 0);
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+}
+
+/***********************************************************************
+ *		MSG_GO_SEND_UI_NOTIFICATION
+ ***********************************************************************
+ * The superclass; when selected the ward updates its controllers too
+ * (all but the select state, which stays the grobject's).
+ */
+@extern method TextGuardianClass, MSG_GO_SEND_UI_NOTIFICATION
+{
+    VisTextGenerateNotifyParams p;
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    if (!(notifications & GOUINT_SELECT))
+	return;
+    memset(&p, 0, sizeof(p));
+    p.VTGNP_notificationTypes = VIS_TEXT_STANDARD_NOTIFICATION_FLAGS &
+				~VTNF_SELECT_STATE;
+    p.VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS;
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_GENERATE_NOTIFY(&p);
+}
+
+/***********************************************************************
+ *		MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION
+ ***********************************************************************
+ * The rectangle with the line width.
+ */
+@extern method TextGuardianClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION
+{
+    EvaluatePositionNotes notes = 0;
+
+    (void) pself;
+    retVal->EPRAN_rating =
+	GrObjEvaluatePARENTPointForSelectionWithLineWidth(oself, point,
+							  &notes);
+    retVal->EPRAN_notes = notes;
+}
+
+/***********************************************************************
+ *		MSG_GO_REPLACE_GEOMETRY_INSTANCE_DATA
+ ***********************************************************************
+ * The ward's vis bounds follow the new dimensions.
+ */
+@extern method TextGuardianClass, MSG_GO_REPLACE_GEOMETRY_INSTANCE_DATA
+{
+    (void) pself;
+    (void) initData;
+    @callsuper();
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+}
+
+/***********************************************************************
+ *		MSG_GOVG_RULE_LARGE_START_SELECT_FOR_WARD, ..._PTR_...,
+ *		..._END_SELECT_...
+ ***********************************************************************
+ * Text mouse events are not ruled.
+ */
+@extern method TextGuardianClass, MSG_GOVG_RULE_LARGE_START_SELECT_FOR_WARD,
+				  MSG_GOVG_RULE_LARGE_PTR_FOR_WARD,
+				  MSG_GOVG_RULE_LARGE_END_SELECT_FOR_WARD
+{
+    (void) pself;
+    (void) oself;
+    (void) message;
+    (void) data;
+}
+
+/***********************************************************************
+ *		MSG_GO_IS_POINT_INSIDE_OBJECT_BOUNDS
+ ***********************************************************************
+ * Inside the bounds and inside one of the text's regions (the floater:
+ * never).  The point is made relative to the bounds' upper left for
+ * MSG_VIS_TEXT_REGION_FROM_POINT.
+ */
+@extern method TextGuardianClass, MSG_GO_IS_POINT_INSIDE_OBJECT_BOUNDS
+{
+    RectDWFixed r;
+    PointDWFixed rel;
+    VisLargeTextRegionFromPointParams rfp;
+    optr ward;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER)
+	return FALSE;
+    memset(&r, 0, sizeof(r));
+    @call oself::MSG_GO_GET_DWF_PARENT_BOUNDS(&r);
+    if (!GrObjGlobalIsPointDWFixedInsideRectDWFixed(&r, coord))
+	return FALSE;
+    rel = *coord;
+    GrObjDWFSub(&rel.PDF_x, &r.RDWF_left);
+    GrObjDWFSub(&rel.PDF_y, &r.RDWF_top);
+    ward = TGWard(oself);
+    EC_ERROR_IF(OptrToHandle(ward) == NullHandle,
+		GROBJ_VIS_GUARDIAN_SHOULD_HAVE_VIS_WARD);
+    rfp.VLTRFPP_region = CA_NULL_ELEMENT;
+    rfp.VLTRFPP_xPosition = 0;
+    rfp.VLTRFPP_yPosition = 0;
+    @call ward::MSG_VIS_TEXT_REGION_FROM_POINT(&rfp, &rel);
+    return rfp.VLTRFPP_region != CA_NULL_ELEMENT;
+}
+
+/***********************************************************************
+ *		MSG_GOVG_GET_TRANSFER_BLOCK_FROM_VIS_WARD
+ ***********************************************************************
+ * The ward saves itself to a DB item (text, runs of the attributes and
+ * graphics, no types) with its styles; the transfer arrays are made in
+ * the transfer file only if not made yet.  The DB item is the 32-bit
+ * identifier.
+ */
+@extern method TextGuardianClass, MSG_GOVG_GET_TRANSFER_BLOCK_FROM_VIS_WARD
+{
+    FileHandle xferFile = 0;
+    VisTextSaveDBFlags flags;
+    DBGroupAndItem item;
+    optr ward;
+
+    (void) pself;
+    if (!params->GTP_textSSP.VTSSSP_common.SSP_xferStyleArray.
+	SCD_vmBlockOrMemHandle)
+	xferFile = params->GTP_vmFile;
+    flags = VTSDBF_TEXT |
+	    (VTST_RUNS_ONLY << VTSDBF_CHAR_ATTR_OFFSET) |
+	    (VTST_RUNS_ONLY << VTSDBF_PARA_ATTR_OFFSET) |
+	    (VTST_NONE << VTSDBF_TYPE_OFFSET) |
+	    (VTST_RUNS_ONLY << VTSDBF_GRAPHIC_OFFSET);
+    ward = TGWard(oself);
+    item = @call ward::MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES(xferFile,
+					flags, 0, &params->GTP_textSSP);
+    return (VMChain) item;
+}
+
+/***********************************************************************
+ *		MSG_GOVG_CREATE_WARD_WITH_TRANSFER
+ ***********************************************************************
+ * A ward in the block the body gives for one grobject, loaded from the
+ * DB item id with the styles; it uses no VM file; its vis bounds set
+ * (they are not copied: a height notify with zero bounds would add
+ * height); margins, wash colour and transparency rebuilt (the VisText
+ * does not copy its vis instance data); all its text selected.
+ */
+@extern method TextGuardianClass, MSG_GOVG_CREATE_WARD_WITH_TRANSFER
+{
+    MemHandle block = 0;
+    optr body, ward, newWard;
+
+    (void) pself;
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) != NullHandle)
+	block = @call body::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    newWard = @call oself::MSG_GOVG_CREATE_VIS_WARD(block);
+    ward = TGWard(oself);
+    /* a call: the parameters point at the caller's GrObjTransferParams
+     * (the asm's send was handled before they went away) */
+    @call ward::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES(
+		params->GTP_vmFile, (DBGroupAndItem) id,
+		&params->GTP_textSSP.VTSSSP_common);
+    @send ward::MSG_VIS_TEXT_SET_VM_FILE(0);
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    TextGuardianAdjustMarginsForLineWidth(oself);
+    TextGuardianSetWashColor(oself);
+    TextGuardianSetTransparentBit(oself);
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SELECT_ALL();
+    return newWard;
+}
+
+/***********************************************************************
+ *		MSG_GO_CLEAR_SANS_UNDO
+ ***********************************************************************
+ * The undo may hold data of this object: flushed by suspending and
+ * unsuspending the body, then the superclass.
+ */
+@extern method TextGuardianClass, MSG_GO_CLEAR_SANS_UNDO
+{
+    (void) pself;
+    (void) GrObjMessageToBody(OptrToHandle(oself), 0, MSG_META_SUSPEND,
+			      NULL, 0, NULL, 0);
+    (void) GrObjMessageToBody(OptrToHandle(oself), 0, MSG_META_UNSUSPEND,
+			      NULL, 0, NULL, 0);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW_FG_LINE, MSG_GO_DRAW_FG_LINE_HI_RES
+ ***********************************************************************
+ * The rectangle, in low res both times (the true hi res line was off
+ * by a pixel from the low res one drawn on gained target).
+ */
+@extern method TextGuardianClass, MSG_GO_DRAW_FG_LINE,
+				  MSG_GO_DRAW_FG_LINE_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) message;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrDrawRect(gstate, l, t, r, b);
+}
+
+/*
+ * The transfer image of TGI_flags, TGI_desiredMinHeight and
+ * TGI_desiredMaxHeight: a byte and two little-endian words, as the
+ * DOS16 instance data had them in a row.
+ */
+#define TG_TRANSFER_SIZE	5
+
+/***********************************************************************
+ *		MSG_GO_WRITE_INSTANCE_TO_TRANSFER
+ ***********************************************************************/
+@extern method TextGuardianClass, MSG_GO_WRITE_INSTANCE_TO_TRANSFER
+{
+    byte buf[TG_TRANSFER_SIZE];
+    TextGuardianInstance *tg;
+
+    (void) pself;
+    @callsuper();
+    tg = TextGuardianInstOf(oself);
+    buf[0] = tg->TGI_flags;
+    buf[1] = (byte) tg->TGI_desiredMinHeight;
+    buf[2] = (byte) (tg->TGI_desiredMinHeight >> 8);
+    buf[3] = (byte) tg->TGI_desiredMaxHeight;
+    buf[4] = (byte) (tg->TGI_desiredMaxHeight >> 8);
+    GrObjWriteDataToTransfer(params, buf, TG_TRANSFER_SIZE);
+}
+
+/***********************************************************************
+ *		MSG_GO_READ_INSTANCE_FROM_TRANSFER
+ ***********************************************************************/
+@extern method TextGuardianClass, MSG_GO_READ_INSTANCE_FROM_TRANSFER
+{
+    byte buf[TG_TRANSFER_SIZE];
+    TextGuardianInstance *tg;
+
+    (void) pself;
+    @callsuper();
+    GrObjReadDataFromTransfer(params, buf, TG_TRANSFER_SIZE);
+    tg = TextGuardianInstOf(oself);
+    tg->TGI_flags = buf[0];
+    tg->TGI_desiredMinHeight = (word) (buf[1] | (buf[2] << 8));
+    tg->TGI_desiredMaxHeight = (word) (buf[3] | (buf[4] << 8));
+}
+
+/***********************************************************************
+ *		MSG_GO_GROUP_GAINED_SELECTION_LIST
+ ***********************************************************************
+ * All the text selected; the ward kept from being discarded (it would
+ * lose the selection).
+ */
+@extern method TextGuardianClass, MSG_GO_GROUP_GAINED_SELECTION_LIST
+{
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SELECT_ALL();
+    GrObjVisGuardianIncVisWardsInteractibleCount(oself);
+}
+
+/***********************************************************************
+ *		MSG_GO_GROUP_LOST_SELECTION_LIST
+ ***********************************************************************
+ * The selection and the interactible count of the gained message
+ * undone.
+ */
+@extern method TextGuardianClass, MSG_GO_GROUP_LOST_SELECTION_LIST
+{
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    ward = TGWard(oself);
+    @send ward::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0, 0);
+    GrObjVisGuardianDecVisWardsInteractibleCount(oself);
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECTextGuardianCheckLMemObject
+ ***********************************************************************/
+static void
+ECTextGuardianCheckLMemObject(optr oself)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, &TextGuardianClass),
+		OBJECT_NOT_OF_CORRECT_CLASS);
+}
+#endif

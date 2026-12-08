@@ -67,6 +67,8 @@ typedef struct {
     word	TOS_notFound;		/* (steps 51, 52) the reply message */
     word	TOS_ext[8];		/* of step 53 */
     word	TOS_ctrl[4];		/* of step 54 */
+    word	TOS_rfp[8];		/* of step 61 */
+    word	TOS_dbs[8];		/* of step 62 */
 } TOState;
 
 /* (steps 55 to 60, from test_spell.c) the spell check: the unknown
@@ -1954,6 +1956,340 @@ static void *SpellEntry(word n)
     return spl ? ProcGetLibraryEntry(spl, n) : NULL;
 }
 
+
+/* the region at a point (MSG_VIS_TEXT_REGION_FROM_POINT): the region
+ * and the position relative to it */
+static word RegionAt(optr o, sdword x, sdword y, sword *rx, sword *ry)
+{
+    VisLargeTextRegionFromPointParams r;
+    PointDWFixed p;
+
+    memset(&p, 0, sizeof(p));
+    p.PDF_x.DWF_int = x;
+    p.PDF_y.DWF_int = y;
+    r.VLTRFPP_region = 0x5555;
+    r.VLTRFPP_xPosition = r.VLTRFPP_yPosition = 0x5555;
+    @call o::MSG_VIS_TEXT_REGION_FROM_POINT(&r, &p);
+    *rx = r.VLTRFPP_xPosition;
+    *ry = r.VLTRFPP_yPosition;
+    return r.VLTRFPP_region;
+}
+
+/*
+ * RegionFromPointStep (step 61): MSG_VIS_TEXT_REGION_FROM_POINT on a
+ * small object (its bounds and margins) and on a large one in draft
+ * mode with stacked regions (each region's top from
+ * MSG_VIS_LARGE_TEXT_GET_REGION_POS, the spacing below a region its
+ * own, the width of the draft size), and
+ * MSG_VIS_LARGE_TEXT_REGION_FROM_POINT the same
+ */
+static void RegionFromPointStep(void)
+{
+    MemHandle mh;
+    optr s, lt;
+    VisTextInstance *vt;
+    VisLargeTextInstance *vl;
+    VisLargeTextGetRegionPosReturnStruct pos;
+    VisLargeTextRegionFromPointParams r;
+    PointDWFixed pt;
+    ChunkHandle ra;
+    sword rx, ry;
+    word n, i, ok = 0;
+
+    /* small: bounds (100,50)-(300,80), margins 2 and 1 */
+    s = ObjInstantiate(OptrToHandle(@TOText), (ClassStruct *) &VisTextClass);
+    @call s::MSG_VIS_TEXT_REPLACE_ALL_PTR("small", 0);
+    ObjLockObjBlock(OptrToHandle(s));
+    vt = (VisTextInstance *) ObjDerefVis(s);
+    vt->VI_bounds.R_left = 100;
+    vt->VI_bounds.R_top = 50;
+    vt->VI_bounds.R_right = 300;
+    vt->VI_bounds.R_bottom = 80;
+    vt->VTI_lrMargin = 2;
+    vt->VTI_tbMargin = 1;
+    MemUnlock(OptrToHandle(s));
+    toState.TOS_rfp[0] = RegionAt(s, 112, 61, &rx, &ry);
+    TOCHECK(toState.TOS_rfp[0] == 0 && rx == 10 && ry == 10);
+    TOCHECK(RegionAt(s, 101, 61, &rx, &ry) == CA_NULL_ELEMENT && rx == -1);
+    TOCHECK(RegionAt(s, 112, 49, &rx, &ry) == CA_NULL_ELEMENT);
+    TOCHECK(RegionAt(s, 302, 61, &rx, &ry) == 0 && rx == 200);
+    TOCHECK(RegionAt(s, 303, 61, &rx, &ry) == CA_NULL_ELEMENT);
+    @call s::MSG_META_OBJ_FREE();
+
+    /* large: draft regions 200 by 40, 3 pixels between them */
+    TOCHECK(ClipboardOpenClipboardFile() == 0);
+    mh = UserAllocObjBlock(ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    lt = ObjInstantiate(mh, (ClassStruct *) &VisLargeTextClass);
+    @call lt::MSG_VIS_TEXT_SET_VM_FILE(ClipboardGetClipboardFile());
+    ObjLockObjBlock(mh);
+    ra = ChunkArrayCreate(mh, sizeof(VisLargeTextRegionArrayElement), 0, 0);
+    vl = (VisLargeTextInstance *) ObjDerefVis(lt);
+    vl->VLTI_regionArray = ra;
+    vl->VLTI_displayMode = VLTDM_DRAFT_WITH_STYLES;
+    vl->VLTI_attrs = VLTA_EXACT_HEIGHT;
+    vl->VLTI_draftRegionSize.XYS_width = 200;
+    vl->VLTI_draftRegionSize.XYS_height = 40;
+    vl->VLTI_regionSpacing = 3;
+    MemUnlock(mh);
+    @call lt::MSG_VIS_LARGE_TEXT_CREATE_DATA_STRUCTURES();
+    @call lt::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    for (i = 0; i < 20; i++)
+	@call lt::MSG_VIS_TEXT_APPEND_PTR("Here is some text.\r", 0);
+    n = @call lt::MSG_VIS_LARGE_TEXT_GET_REGION_COUNT();
+    toState.TOS_rfp[1] = n;
+    TOCHECK(n >= 4);
+    /* (the top of each region, 5 pixels in; the last line of each
+     * region and the spacing below it still the region's) */
+    for (i = 0; i < n; i++) {
+	@call lt::MSG_VIS_LARGE_TEXT_GET_REGION_POS(&pos, i);
+	if (RegionAt(lt, 7, pos.VLTGRPRS_yPosition + 5, &rx, &ry) == i &&
+	    rx == 7 && ry == 5)
+	    ok++;
+	if (i + 1 < n &&
+	    RegionAt(lt, 7, pos.VLTGRPRS_yPosition + pos.VLTGRPRS_height + 2,
+		     &rx, &ry) == i &&
+	    ry == (sword) (pos.VLTGRPRS_height + 2))
+	    ok++;
+	if (i + 1 < n &&
+	    RegionAt(lt, 7, pos.VLTGRPRS_yPosition + pos.VLTGRPRS_height + 3,
+		     &rx, &ry) == i + 1 && ry == 0)
+	    ok++;
+    }
+    toState.TOS_rfp[2] = ok;
+    TOCHECK(ok == 3 * n - 2);
+    @call lt::MSG_VIS_LARGE_TEXT_GET_REGION_POS(&pos, 1);
+    toState.TOS_rfp[3] = RegionAt(lt, 200, pos.VLTGRPRS_yPosition, &rx, &ry);
+    TOCHECK(toState.TOS_rfp[3] == 1 && rx == 200 && ry == 0);
+    TOCHECK(RegionAt(lt, 201, pos.VLTGRPRS_yPosition, &rx, &ry) ==
+	    CA_NULL_ELEMENT);
+    TOCHECK(RegionAt(lt, -1, 5, &rx, &ry) == CA_NULL_ELEMENT);
+    TOCHECK(RegionAt(lt, 5, -1, &rx, &ry) == CA_NULL_ELEMENT);
+    /* (below the last region) */
+    @call lt::MSG_VIS_LARGE_TEXT_GET_REGION_POS(&pos, n - 1);
+    TOCHECK(RegionAt(lt, 5, pos.VLTGRPRS_yPosition + 100, &rx, &ry) ==
+	    CA_NULL_ELEMENT);
+    /* (the large message) */
+    memset(&pt, 0, sizeof(pt));
+    pt.PDF_x.DWF_int = 9;
+    @call lt::MSG_VIS_LARGE_TEXT_GET_REGION_POS(&pos, 2);
+    pt.PDF_y.DWF_int = pos.VLTGRPRS_yPosition + 4;
+    r.VLTRFPP_region = 0;
+    @call lt::MSG_VIS_LARGE_TEXT_REGION_FROM_POINT(&r, &pt);
+    toState.TOS_rfp[4] = r.VLTRFPP_region;
+    TOCHECK(r.VLTRFPP_region == 2 && r.VLTRFPP_xPosition == 9 &&
+	    r.VLTRFPP_yPosition == 4);
+    @call lt::MSG_META_OBJ_FREE();
+    ClipboardCloseClipboardFile();
+}
+
+/* the style of the character attribute at a position */
+static word StyleAt(optr o, dword pos, FontID *font)
+{
+    VisTextCharAttrDiffs d;
+    VisTextCharAttr ca;
+
+    (void) @call o::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &d, &ca, pos + 1, pos);
+    *font = ca.VTCA_fontID;
+    return ca.VTCA_meta.SSEH_style;
+}
+
+/* the number of styles of an object */
+static word StyleCount(optr o)
+{
+    StyleSheetParams p;
+    word tools;
+
+    @call o::MSG_VIS_TEXT_LOAD_STYLE_SHEET_PARAMS(&p, FALSE);
+    return p.SSP_styleArray.SCD_chunk ?
+	   StyleSheetGetStyleCounts(&p.SSP_styleArray, &tools) : 0;
+}
+
+/*
+ * DBStylesStep (step 62): MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES and
+ * MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES, as the grobj library's
+ * text objects use them: a text with a style on its first paragraph,
+ * another font on the second and a graphic with a VM chain saved into a
+ * DB item of a transfer file whose arrays it makes (the style, the
+ * attributes, the graphics; the graphic's chain a branch of the
+ * graphic tree), loaded into another object: the text, the fonts, the
+ * style (its own style array has it), the graphic with a copy of its
+ * chain.  The item's flags, size and text are DOS16's bytes; an object
+ * without runs is saved without styles (the whole item DOS16's bytes).
+ */
+static void DBStylesStep(void)
+{
+    VMFileHandle f = VMOpen("TODBSTYL.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    MemHandle mh = OptrToHandle(@TOText), th;
+    optr n, m, pl, name, list;
+    VisTextSaveStyleSheetParams sp, sp2;
+    SSCDefineStyleParams dp;
+    VisTextCharAttrDiffs d;
+    VisTextMaxParaAttr pa;
+    VisTextParaAttrDiffs pd;
+    VisTextGraphic g, gm;
+    GStateHandle gs;
+    VMBlockHandle blk, tb;
+    VisTextSaveDBFlags flags;
+    DBGroupAndItem item, item2;
+    FontID font;
+    word tk, ptk, tools;
+    byte *b;
+    dword slot;
+    VMChain branch = 0;
+    static const byte hi[] = { 0x00, 0x80, 0x03, 0x00, 'H', 'i', 0x00 };
+    static const char text[] = "Head\rBody\032\r";
+
+    TOCHECK(f != 0);
+    n = ObjInstantiate(mh, (ClassStruct *) &VisTextClass);
+    m = ObjInstantiate(mh, (ClassStruct *) &VisTextClass);
+    pl = ObjInstantiate(mh, (ClassStruct *) &VisTextClass);
+    name = ObjInstantiate(mh, (ClassStruct *) &VisTextClass);
+    list = ObjInstantiate(mh, (ClassStruct *) &GenBooleanGroupClass);
+    @call n::MSG_VIS_TEXT_SET_VM_FILE(f);
+    @call m::MSG_VIS_TEXT_SET_VM_FILE(f);
+    @call n::MSG_VIS_TEXT_REPLACE_ALL_PTR("Head\rBody\r", 0);
+    @call n::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS |
+					 VTSF_MULTIPLE_PARA_ATTRS |
+					 VTSF_STYLES | VTSF_GRAPHICS, 0);
+    @call m::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS |
+					 VTSF_MULTIPLE_PARA_ATTRS |
+					 VTSF_STYLES | VTSF_GRAPHICS, 0);
+    /* (the style: Roma and a left margin, from the first paragraph) */
+    @call name::MSG_VIS_TEXT_REPLACE_ALL_PTR("Heading", 0);
+    @call n::MSG_VIS_TEXT_SET_FONT_ID(FID_ROMA, 5, 0);
+    @call n::MSG_VIS_TEXT_SET_LEFT_MARGIN(72 * 8, 0, 0);
+    (void) FontOf(n, 2, 2, &tk, &d);
+    ptk = ParaOf(n, 2, 2, &pa, &pd);
+    memset(&dp, 0, sizeof(dp));
+    dp.SSCDSP_defineStyledClasss = (ClassStruct *) &VisTextClass;
+    dp.SSCDSP_attrTokens[0] = tk;
+    dp.SSCDSP_attrTokens[1] = ptk;
+    dp.SSCDSP_baseStyle = CA_NULL_ELEMENT;
+    dp.SSCDSP_attrList = list;
+    dp.SSCDSP_textObject = name;
+    dp.SSCDSP_extraUI = list;
+    @call n::MSG_VIS_TEXT_SELECT_RANGE(2, 2);
+    @call n::MSG_META_STYLED_OBJECT_DEFINE_STYLE(&dp);
+    @call n::MSG_VIS_TEXT_SET_FONT_ID(FID_DTC_URW_SANS, 10, 5);
+    /* (a graphic before the last carriage return) */
+    gs = GrCreateGString(f, GST_VMEM, &blk);
+    GrFillRect(gs, 0, 0, 6, 20);
+    (void) GrEndGString(gs);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    memset(&g, 0, sizeof(g));
+    g.VTG_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(blk);
+    g.VTG_size.XYS_width = 6;
+    g.VTG_size.XYS_height = 20;
+    g.VTG_type = VTGT_GSTRING;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e11.WWF_int = 1;
+    g.VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e22.WWF_int = 1;
+    @call n::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(g, f, 0, 9, 9);
+    VMFreeVMChain(f, g.VTG_vmChain);
+    TOCHECK(Is(n, text) && StyleCount(n) == 1);
+    TOCHECK(StyleAt(n, 1, &font) == 0 && font == FID_ROMA);
+    TOCHECK(StyleAt(n, 6, &font) == CA_NULL_ELEMENT &&
+	    font == FID_DTC_URW_SANS);
+
+    /* saved: the transfer's arrays made in f, the graphic tree in the
+     * dword at 4 of a block */
+    tb = VMAlloc(f, 8, 0);
+    b = VMLock(f, tb, &th);
+    memset(b, 0, 8);
+    VMDirty(th);
+    VMUnlock(th);
+    memset(&sp, 0, sizeof(sp));
+    sp.VTSSSP_treeBlock = tb;
+    sp.VTSSSP_graphicTreeOffset = 4;
+    flags = VTSDBF_TEXT | (VTST_RUNS_ONLY << VTSDBF_CHAR_ATTR_OFFSET) |
+	    (VTST_RUNS_ONLY << VTSDBF_PARA_ATTR_OFFSET) |
+	    (VTST_NONE << VTSDBF_TYPE_OFFSET) |
+	    (VTST_RUNS_ONLY << VTSDBF_GRAPHIC_OFFSET);
+    item = @call n::MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES(f, flags, 0,
+							     &sp);
+    TOCHECK(item != 0);
+    TOCHECK(sp.VTSSSP_common.SSP_xferStyleArray.SCD_vmFile == f &&
+	    sp.VTSSSP_common.SSP_xferStyleArray.SCD_vmBlockOrMemHandle &&
+	    sp.VTSSSP_common.SSP_xferAttrArrays[0].SCD_vmBlockOrMemHandle &&
+	    sp.VTSSSP_common.SSP_xferAttrArrays[1].SCD_vmBlockOrMemHandle &&
+	    sp.VTSSSP_graphicsElements);
+    toState.TOS_dbs[0] = StyleSheetGetStyleCounts(
+			    &sp.VTSSSP_common.SSP_xferStyleArray, &tools);
+    TOCHECK(toState.TOS_dbs[0] == 1);
+    /* (the item's head: DOS16's bytes) */
+    b = DBLockUngrouped(f, item);
+    toState.TOS_dbs[1] = (word) (b[0] | (b[1] << 8));
+    TOCHECK(b[0] == 0x00 && b[1] == 0xd1 && b[2] == sizeof(text) &&
+	    b[3] == 0 && !memcmp(b + 4, text, sizeof(text)));
+    DBUnlock(b);
+    /* (the graphic tree: one branch, the graphic's data) */
+    b = VMLock(f, tb, &th);
+    memcpy(&slot, b + 4, sizeof(slot));
+    VMUnlock(th);
+    TOCHECK(VMCHAIN_GET_VM_BLOCK(slot) != 0);
+    if (VMCHAIN_GET_VM_BLOCK(slot)) {
+	VMChainTree *t = VMLock(f, VMCHAIN_GET_VM_BLOCK(slot), &th);
+
+	toState.TOS_dbs[2] = t->VMCT_count;
+	TOCHECK(t->VMCT_meta.VMC_next == VM_CHAIN_TREE &&
+		t->VMCT_count == 1);
+	memcpy(&branch, (byte *) t + t->VMCT_offset, sizeof(branch));
+	VMUnlock(th);
+    }
+    memset(&g, 0, sizeof(g));
+    @call n::MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION(&g, 9);
+    TOCHECK(branch && branch != g.VTG_vmChain &&
+	    VMCompareVMChains(f, branch, f, g.VTG_vmChain));
+
+    /* loaded into the other object */
+    @call m::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES(f, item,
+							&sp.VTSSSP_common);
+    toState.TOS_dbs[3] = Is(m, text);
+    TOCHECK(toState.TOS_dbs[3]);
+    TOCHECK(sp.VTSSSP_treeBlock == 0);
+    toState.TOS_dbs[4] = StyleCount(m);
+    TOCHECK(toState.TOS_dbs[4] == 1);
+    toState.TOS_dbs[5] = StyleAt(m, 1, &font);
+    TOCHECK(toState.TOS_dbs[5] == 0 && font == FID_ROMA);
+    TOCHECK(StyleAt(m, 6, &font) == CA_NULL_ELEMENT &&
+	    font == FID_DTC_URW_SANS);
+    (void) ParaOf(m, 0, 0, &pa, &pd);
+    TOCHECK(pa.VTMPA_paraAttr.VTPA_meta.SSEH_style == 0 &&
+	    pa.VTMPA_paraAttr.VTPA_leftMargin == 72 * 8);
+    (void) ParaOf(m, 7, 7, &pa, &pd);
+    TOCHECK(pa.VTMPA_paraAttr.VTPA_meta.SSEH_style == CA_NULL_ELEMENT);
+    memset(&gm, 0, sizeof(gm));
+    @call m::MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION(&gm, 9);
+    toState.TOS_dbs[6] = gm.VTG_size.XYS_height;
+    TOCHECK(gm.VTG_size.XYS_width == 6 && gm.VTG_size.XYS_height == 20 &&
+	    (gm.VTG_vmChain >> 16) && gm.VTG_vmChain != branch &&
+	    gm.VTG_vmChain != g.VTG_vmChain &&
+	    VMCompareVMChains(f, gm.VTG_vmChain, f, g.VTG_vmChain));
+
+    /* an object without runs: saved without styles into the transfer's
+     * file, DOS16's bytes */
+    @call pl::MSG_VIS_TEXT_REPLACE_ALL_PTR("Hi", 0);
+    memset(&sp2, 0, sizeof(sp2));
+    item2 = @call pl::MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES(f, flags, 0,
+							       &sp2);
+    TOCHECK(item2 != 0 &&
+	    !sp2.VTSSSP_common.SSP_xferStyleArray.SCD_vmBlockOrMemHandle);
+    b = DBLockUngrouped(f, item2);
+    toState.TOS_dbs[7] = !memcmp(b, hi, sizeof(hi));
+    TOCHECK(toState.TOS_dbs[7]);
+    DBUnlock(b);
+    @call pl::MSG_VIS_TEXT_DELETE_ALL();
+    @call pl::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES(f, item2,
+							 &sp2.VTSSSP_common);
+    TOCHECK(Is(pl, "Hi"));
+
+    @call n::MSG_META_OBJ_FREE();
+    @call m::MSG_META_OBJ_FREE();
+    @call pl::MSG_META_OBJ_FREE();
+    @call name::MSG_META_OBJ_FREE();
+    @call list::MSG_META_OBJ_FREE();
+    VMClose(f, FALSE);
+}
+
 /* step 55: ICInit, then the spell check of TOText from its start: the
  * first unknown word; 56: on from the end of the selection: a word
  * twice; 57: on to the end; 58: the selection only (one word), then
@@ -3675,6 +4011,12 @@ static void HyphenStep(void)
 	break;
     case 60:
 	HyphenStep();
+	break;
+    case 61:
+	RegionFromPointStep();
+	break;
+    case 62:
+	DBStylesStep();
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);

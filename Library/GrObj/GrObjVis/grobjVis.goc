@@ -1,0 +1,358 @@
+/*
+ * grobjVis.goc -- after grobjVis.asm: GrObjVisClass, the master of the
+ * wards of the vis guardians: the link to the guardian, the vis part's
+ * defaults, the gstate, the invalidation and the mouse and focus grabs
+ * passed up to the guardian, and GrObjVisMessageToGuardian.
+ */
+@include "grobjInt.goh"
+
+#if ERROR_CHECK
+static void ECGrObjGrObjVisCheckLMemObject(optr oself);
+#else
+#define ECGrObjGrObjVisCheckLMemObject(o)
+#endif
+
+/***********************************************************************
+ *		GrObjVisInitialize
+ ***********************************************************************
+ * MSG_META_INITIALIZE: the vis part built, not managed, geometry and
+ * image valid, fully enabled, an input node.  (No superclass: the asm
+ * did not call it.)
+ */
+@extern method GrObjVisClass, MSG_META_INITIALIZE
+{
+    VisInstance *v;
+
+    (void) pself;
+    ObjInitializePart(oself, word_offsetof(VisBase, Vis_offset));
+    v = ObjDerefVis(oself);
+    v->VI_optFlags &= ~(VOF_GEO_UPDATE_PATH | VOF_GEOMETRY_INVALID |
+			VOF_IMAGE_INVALID | VOF_IMAGE_UPDATE_PATH);
+    v->VI_attrs &= ~VA_MANAGED;
+    v->VI_attrs |= VA_FULLY_ENABLED;
+    v->VI_typeFlags |= VTF_IS_INPUT_NODE;
+}
+
+/***********************************************************************
+ *		GrObjVisGetPotentialWardSize
+ ***********************************************************************
+ * MSG_GV_GET_POTENTIAL_WARD_SIZE: the instance size of the object's
+ * class (the GrObjVis master part) plus POTENTIAL_BASE_WARD_SIZE plus
+ * the instance size of the class stored at the start of that master
+ * part (the resolved variant superclass: the vis part).
+ */
+@extern method GrObjVisClass, MSG_GV_GET_POTENTIAL_WARD_SIZE
+{
+    byte *chunk = LMemDeref(oself);
+    ClassStruct *cls = ((MetaBase *) chunk)->MB_class;
+    ClassStruct *variant;
+    word size;
+
+    (void) pself;
+    size = (word) (cls->Class_instanceSize + POTENTIAL_BASE_WARD_SIZE);
+    variant = *(ClassStruct **) (chunk +
+			*(word *) (chunk + cls->Class_masterOffset));
+    return (word) (size + variant->Class_instanceSize);
+}
+
+/***********************************************************************
+ *		GrObjVisFinalObjFree
+ ***********************************************************************
+ * MSG_META_FINAL_OBJ_FREE: the body's potential expansion of this
+ * block goes down by the ward's size, the guardian forgets the ward.
+ */
+@extern method GrObjVisClass, MSG_META_FINAL_OBJ_FREE
+{
+    word size;
+    optr body;
+    optr guardian;
+
+    (void) pself;
+    size = @call oself::MSG_GV_GET_POTENTIAL_WARD_SIZE();
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_DECREASE_POTENTIAL_EXPANSION(size,
+							OptrToHandle(oself));
+    guardian = GrObjVisGetGuardianOD(oself);
+    if (OptrToHandle(guardian) != NullHandle)
+	@send guardian::MSG_GOVG_CLEAR_VIS_WARD_OD();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisAlterFTVMCExcl
+ ***********************************************************************
+ * MSG_META_MUP_ALTER_FTVMC_EXCL: target and focus requests go to the
+ * guardian (with only the grab, target and focus bits); the rest of
+ * the hierarchies to the superclass.
+ */
+@extern method GrObjVisClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    optr guardian;
+
+    (void) pself;
+    if (flags & (MAEF_TARGET | MAEF_FOCUS)) {
+	guardian = GrObjVisGetGuardianOD(oself);
+	EC_ERROR_IF(OptrToHandle(guardian) == NullHandle,
+		    VIS_WARD_HAS_NO_GUARDIAN);
+	if (OptrToHandle(guardian) != NullHandle)
+	    @send guardian::MSG_META_MUP_ALTER_FTVMC_EXCL(
+			objectWantingControl,
+			flags & (MAEF_GRAB | MAEF_TARGET | MAEF_FOCUS));
+	flags &= ~(MAEF_TARGET | MAEF_FOCUS);
+	if (!(flags & MAEF_MASK_OF_ALL_HIERARCHIES))
+	    return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisSetGuardianLink
+ ***********************************************************************/
+@extern method GrObjVisClass, MSG_GV_SET_GUARDIAN_LINK
+{
+    ObjMarkDirty(oself);
+    pself = GrObjVisInstOf(oself);
+    pself->GVI_guardian = guardianOD;
+}
+
+/***********************************************************************
+ *		GrObjVisVupCreateGState
+ ***********************************************************************
+ * MSG_VIS_VUP_CREATE_GSTATE: the guardian makes it
+ * (MSG_GOVG_CREATE_GSTATE); without a guardian a gstate without window.
+ */
+@extern method GrObjVisClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    optr guardian;
+
+    (void) pself;
+    guardian = GrObjVisGetGuardianOD(oself);
+    if (OptrToHandle(guardian) == NullHandle)
+	return GrCreateState(0);
+    return @call guardian::MSG_GOVG_CREATE_GSTATE();
+}
+
+/***********************************************************************
+ *		GrObjVisVisInvalidate
+ ***********************************************************************
+ * MSG_VIS_INVALIDATE: the guardian invalidates (MSG_GO_INVALIDATE).
+ */
+@extern method GrObjVisClass, MSG_VIS_INVALIDATE
+{
+    optr guardian;
+
+    (void) pself;
+    guardian = GrObjVisGetGuardianOD(oself);
+    EC_ERROR_IF(OptrToHandle(guardian) == NullHandle,
+		VIS_WARD_HAS_NO_GUARDIAN);
+    if (OptrToHandle(guardian) != NullHandle)
+	@send guardian::MSG_GO_INVALIDATE();
+}
+
+/***********************************************************************
+ *		GrObjVisVupAlterInputFlow
+ ***********************************************************************
+ * MSG_VIS_VUP_ALTER_INPUT_FLOW: a mouse grab of the ward is the
+ * guardian's (which learns whether the ward wants small or large
+ * events); a mouse release is the guardian's and then goes on, like
+ * anything else, to the vis parent (VIFGF_NOT_HERE cleared).
+ */
+@extern method GrObjVisClass, MSG_VIS_VUP_ALTER_INPUT_FLOW
+{
+    optr guardian;
+    optr parent;
+
+    (void) pself;
+    if (grabFlags & VIFGF_MOUSE) {
+	guardian = GrObjVisGetGuardianOD(oself);
+	EC_ERROR_IF(OptrToHandle(guardian) == NullHandle,
+		    VIS_WARD_HAS_NO_GUARDIAN);
+	if (grabFlags & VIFGF_GRAB) {
+	    if (OptrToHandle(guardian) != NullHandle) {
+		@send guardian::MSG_GO_GRAB_MOUSE();
+		@send guardian::MSG_GOVG_SET_VIS_WARD_MOUSE_EVENT_TYPE(
+			(grabFlags & VIFGF_LARGE) ? VWMET_LARGE :
+						    VWMET_SMALL);
+	    }
+	    return;
+	}
+	if (OptrToHandle(guardian) != NullHandle)
+	    @send guardian::MSG_GO_RELEASE_MOUSE();
+    }
+    parent = VisFindParent(oself);
+    if (parent)
+	@call parent::MSG_VIS_VUP_ALTER_INPUT_FLOW(translation, window,
+					object, grabType,
+					grabFlags & ~VIFGF_NOT_HERE);
+}
+
+/***********************************************************************
+ *		GrObjVisSetVisBounds
+ ***********************************************************************
+ * MSG_GV_SET_VIS_BOUNDS: position and size from the rectangle.
+ */
+@extern method GrObjVisClass, MSG_GV_SET_VIS_BOUNDS
+{
+    (void) pself;
+    @call oself::MSG_VIS_SET_POSITION(bounds->R_left, bounds->R_top);
+    @call oself::MSG_VIS_SET_SIZE((sword) (bounds->R_right -
+					   bounds->R_left),
+				  (sword) (bounds->R_bottom -
+					   bounds->R_top));
+}
+
+/***********************************************************************
+ *		GrObjVisGetGrObjVisClass
+ ***********************************************************************/
+@extern method GrObjVisClass, MSG_GV_GET_GROBJ_VIS_CLASS
+{
+    (void) pself;
+    (void) oself;
+    return (ClassStruct *) &GrObjVisClass;
+}
+
+/***********************************************************************
+ *		GrObjVisGetGuardian
+ ***********************************************************************/
+@extern method GrObjVisClass, MSG_GV_GET_GUARDIAN
+{
+    (void) oself;
+    return pself->GVI_guardian;
+}
+
+/***********************************************************************
+ *		GrObjVisNotifyGeometryValid
+ ***********************************************************************
+ * MSG_VIS_NOTIFY_GEOMETRY_VALID: VOF_GEOMETRY_INVALID cleared first.
+ */
+@extern method GrObjVisClass, MSG_VIS_NOTIFY_GEOMETRY_VALID
+{
+    (void) pself;
+    ((VisInstance *) ObjDerefVis(oself))->VI_optFlags &=
+						~VOF_GEOMETRY_INVALID;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GrObjVisReloc
+ ***********************************************************************
+ * After the superclass: a ward with a vis part and a parent link (the
+ * body) is realized again.  (Relocation and unrelocation both, as the
+ * asm.)
+ */
+@extern method GrObjVisClass, _reloc
+{
+    VisInstance *v;
+
+    (void) pself;
+    (void) vmRelocType;
+    if (@callsuper())
+	return TRUE;
+    if (((VisBase *) LMemDeref(oself))->Vis_offset == 0)
+	return FALSE;
+    v = ObjDerefVis(oself);
+    if (OptrToHandle(v->VI_link.LP_next) != NullHandle)
+	v->VI_attrs |= VA_REALIZED;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjVisMessageToGuardian
+ ***********************************************************************
+ * See grobjProto.goh.
+ */
+Boolean
+GrObjVisMessageToGuardian(optr oself, MessageFlags mf, const GrObjMessage *m)
+{
+    optr guardian;
+    void *reply = m->GOMD_reply;
+    word replySize = m->GOMD_replySize;
+
+    ECGrObjGrObjVisCheckLMemObject(oself);
+    guardian = GrObjVisInstOf(oself)->GVI_guardian;
+    if (OptrToHandle(guardian) == NullHandle)
+	return FALSE;
+    mf &= ~(MF_FIXUP_DS | MF_FIXUP_ES | MF_STACK);
+    if (!(mf & MF_CALL)) {
+	reply = NULL;
+	replySize = 0;
+    }
+    CObjMessageP(mf, guardian, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, reply, replySize);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjVisGetGuardianOD
+ ***********************************************************************/
+optr
+GrObjVisGetGuardianOD(optr oself)
+{
+    ECGrObjGrObjVisCheckLMemObject(oself);
+    return GrObjVisInstOf(oself)->GVI_guardian;
+}
+
+/***********************************************************************
+ *		GrObjVisGetWWFixedCenter
+ ***********************************************************************
+ * MSG_GV_GET_WWFIXED_CENTER: the center of the vis bounds, (right -
+ * left) / 2 + left and (bottom - top) / 2 + top, the halves exact
+ * (sar, rcr) and the sums 16-bit, into *retVal (the asm's dx:cx x,
+ * bp:ax y).  (No sender in the library.)
+ */
+@extern method GrObjVisClass, MSG_GV_GET_WWFIXED_CENTER
+{
+    WWFixedCenter *c = retVal;
+    VisInstance *v;
+    sword w;
+
+    (void) pself;
+    v = ObjDerefVis(oself);
+    w = (sword) (v->VI_bounds.R_right - v->VI_bounds.R_left);
+    c->WWFC_x.WWF_frac = (w & 1) ? 0x8000 : 0;
+    c->WWFC_x.WWF_int = (sword) ((w >> 1) + v->VI_bounds.R_left);
+    w = (sword) (v->VI_bounds.R_bottom - v->VI_bounds.R_top);
+    c->WWFC_y.WWF_frac = (w & 1) ? 0x8000 : 0;
+    c->WWFC_y.WWF_int = (sword) ((w >> 1) + v->VI_bounds.R_top);
+}
+
+/***********************************************************************
+ *		GrObjVisSetRealizedAndUpwardLink
+ ***********************************************************************
+ * MSG_GV_SET_REALIZED_AND_UPWARD_LINK: realized, the parent link to the
+ * body (LP_IS_PARENT).
+ */
+@extern method GrObjVisClass, MSG_GV_SET_REALIZED_AND_UPWARD_LINK
+{
+    VisInstance *v;
+
+    (void) pself;
+    ObjMarkDirty(oself);
+    v = ObjDerefVis(oself);
+    v->VI_attrs |= VA_REALIZED;
+    v->VI_link.LP_next = bodyOD | LP_IS_PARENT;
+}
+
+@extern method GrObjVisClass, MSG_GV_CLEAR_REALIZED_AND_UPWARD_LINK
+{
+    VisInstance *v;
+
+    (void) pself;
+    ObjMarkDirty(oself);
+    v = ObjDerefVis(oself);
+    v->VI_attrs &= ~VA_REALIZED;
+    v->VI_link.LP_next = NullOptr;
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECGrObjGrObjVisCheckLMemObject
+ ***********************************************************************/
+static void
+ECGrObjGrObjVisCheckLMemObject(optr oself)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, (ClassStruct *) &GrObjVisClass),
+		OBJECT_NOT_OF_CORRECT_CLASS);
+}
+#endif

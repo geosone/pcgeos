@@ -1,0 +1,734 @@
+/*
+ * grobjBounds.goc -- after grobjBounds.asm: the bounds of a grobject:
+ * the bounding rectangle in another coordinate system, the PARENT
+ * dimensions and their unbalanced offset, the DWFixed/DWord/WWFixed
+ * PARENT and OBJECT bounds, the handle bounds for trivial reject and
+ * the gstates for the bounds calculations.
+ */
+@include "grobjInt.goh"
+
+static void GrObjExpandParentGroup(optr oself);
+static void GrObjStoreUnbalancedPARENTDimensionsOffsetPiece(optr oself,
+							    WWFixed offset,
+							    Boolean y);
+static void GrObjOTCalcDWFixedMappedCorners(const ObjectTransform *ot,
+					    FourPointDWFixeds *corners,
+					    GStateHandle parentGState,
+					    GStateHandle destGState);
+static void GrObjGenerateNormalFourPointDWFixeds(optr oself,
+						 FourPointDWFixeds *fp);
+static void GrObjOTGenerateFourPointDWFixeds(const ObjectTransform *ot,
+					     FourPointDWFixeds *fp);
+static void GrObjGetDWFSelectionHandleBoundsForTrivialReject(optr oself,
+							RectDWFixed *bounds);
+
+/* sar int, rcr frac: a WWFixed halved */
+static WWFixed
+HalfWWF(WWFixed w)
+{
+    return GrObjWWFFromI(GrObjWWFToI(w) >> 1);
+}
+
+/* a WWFixed sign-extended to a DWFixed (cwd) */
+static void
+WWFToDWF(DWFixed *d, WWFixed w)
+{
+    d->DWF_int = (sdword) w.WWF_int;
+    d->DWF_frac = w.WWF_frac;
+}
+
+/* a WWFixed point sign-extended to a PointDWFixed */
+static void
+PointWWFToDWF(PointDWFixed *d, const PointWWFixed *p)
+{
+    WWFToDWF(&d->PDF_x, p->PF_x);
+    WWFToDWF(&d->PDF_y, p->PF_y);
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_BOUNDING_RECTDWFIXED
+ ***********************************************************************
+ * BRD_rect: the bounds of the object (a rectangle without line width)
+ * in BRD_destGState's coordinate system.
+ */
+@extern method GrObjClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    FourPointDWFixeds fp;
+
+    (void) pself;
+    GrObjGenerateNormalFourPointDWFixeds(oself, &fp);
+    GrObjCalcNormalDWFixedMappedCorners(oself, &fp,
+					retValue->BRD_parentGState,
+					retValue->BRD_destGState);
+    GrObjGlobalSetRectDWFixedFromFourPointDWFixeds(&retValue->BRD_rect,
+						   &fp);
+}
+
+/***********************************************************************
+ *		MSG_GO_CALC_PARENT_DIMENSIONS
+ ***********************************************************************
+ * The PARENT dimensions (from MSG_GO_GET_BOUNDING_RECTDWFIXED) stored
+ * in the normal transform; the parent group expanded.
+ */
+@extern method GrObjClass, MSG_GO_CALC_PARENT_DIMENSIONS
+{
+    BoundingRectData brd;
+    WWFixed width, height;
+    Boolean ok;
+
+    (void) pself;
+    if (!GrObjCanGeometry(oself))
+	return;
+    memset(&brd, 0, sizeof(brd));
+    brd.BRD_parentGState = GrObjCreateGStateForBoundsCalc(oself,
+							  PARENT_GSTATE);
+    brd.BRD_destGState = GrObjCreateGStateForBoundsCalc(oself,
+							PARENT_GSTATE);
+    @call oself::MSG_GO_GET_BOUNDING_RECTDWFIXED(&brd);
+    GrObjCheckForUnbalancedPARENTDimensions(oself, &brd);
+    width.WWF_int = 0;
+    width.WWF_frac = 0;
+    height = width;
+    ok = GrObjGlobalGetWWFixedDimensionsFromRectDWFixed(&brd.BRD_rect,
+							&width, &height);
+    EC_ERROR_IF(!ok, BUG_IN_DIMENSIONS_CALC);
+    (void) ok;
+    GrDestroyState(brd.BRD_parentGState);
+    GrDestroyState(brd.BRD_destGState);
+    GrObjSetNormalPARENTDimensions(oself, width, height);
+    GrObjExpandParentGroup(oself);
+}
+
+/***********************************************************************
+ *		GrObjCheckForOptimizedBoundsCalc
+ ***********************************************************************/
+Boolean
+GrObjCheckForOptimizedBoundsCalc(optr oself, const BoundingRectData *brd)
+{
+    ObjectTransform *ot;
+    TransMatrix tm;
+
+    ECGrObjCheckLMemObject(oself);
+    ot = GrObjNormalTransformOf(oself);
+    if (ot->OT_transform.GTM_e12.WWF_int ||
+	ot->OT_transform.GTM_e12.WWF_frac ||
+	ot->OT_transform.GTM_e21.WWF_int ||
+	ot->OT_transform.GTM_e21.WWF_frac)
+	return FALSE;
+    GrGetTransform(brd->BRD_parentGState, &tm);
+    if (tm.TM_e12.WWF_int || tm.TM_e12.WWF_frac ||
+	tm.TM_e21.WWF_int || tm.TM_e21.WWF_frac)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGetDWFSelectionHandleBoundsForTrivialRejectProblems
+ ***********************************************************************
+ * Rotated or skewed: the very large rectangle (TRUE); else FALSE and
+ * the caller calls its superclass (proto note 4).
+ */
+Boolean
+GrObjGetDWFSelectionHandleBoundsForTrivialRejectProblems(optr oself,
+							 RectDWFixed *bounds)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ot = GrObjNormalTransformOf(oself);
+    if (ot->OT_transform.GTM_e12.WWF_int ||
+	ot->OT_transform.GTM_e12.WWF_frac ||
+	ot->OT_transform.GTM_e21.WWF_int ||
+	ot->OT_transform.GTM_e21.WWF_frac) {
+	GrObjReturnLargeRectDWFixed(bounds);
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjReturnLargeRectDWFixed
+ ***********************************************************************/
+void
+GrObjReturnLargeRectDWFixed(RectDWFixed *rect)
+{
+    rect->RDWF_left.DWF_int = (sdword) 0x80000000UL;
+    rect->RDWF_top.DWF_int = (sdword) 0x80000000UL;
+    rect->RDWF_right.DWF_int = 0x7fffffffL;
+    rect->RDWF_bottom.DWF_int = 0x7fffffffL;
+    rect->RDWF_right.DWF_frac = 0xffff;
+    rect->RDWF_bottom.DWF_frac = 0xffff;
+    rect->RDWF_left.DWF_frac = 0;
+    rect->RDWF_top.DWF_frac = 0;
+}
+
+/***********************************************************************
+ *		GrObjGetBoundingRectDWFixedFromPath
+ ***********************************************************************
+ * BRD_rect from the path bounds of MSG_GO_DRAW_FG_LINE drawn into
+ * BRD_parentGState with the normal transform, taken in
+ * BRD_destGState's system.  Nothing drawn (left 8000h) or too large
+ * (over 7000h): a rectangle of no size at the center.
+ */
+void
+GrObjGetBoundingRectDWFixedFromPath(optr oself, BoundingRectData *brd)
+{
+    TransMatrix tm;
+    RectDWord rd;
+    WWFixed max;
+    PointDWFixed center;
+    Boolean err;
+
+    ECGrObjCheckLMemObject(oself);
+    GrSaveTransform(brd->BRD_parentGState);
+
+    /* the object drawn into the parent gstate's path */
+    GrObjApplyNormalTransform(oself, brd->BRD_parentGState);
+    GrBeginPath(brd->BRD_parentGState, PCT_REPLACE);
+    /* (cl was PCT_REPLACE, bp the frame: passed on as the asm did) */
+    @call oself::MSG_GO_DRAW_FG_LINE((DrawFlags) PCT_REPLACE, 0,
+				     brd->BRD_parentGState);
+    GrEndPath(brd->BRD_parentGState);
+
+    /* the path is in parentGState: its transformation becomes the
+     * dest gstate's to get the bounds in the dest system */
+    GrGetTransform(brd->BRD_destGState, &tm);
+    GrSetTransform(brd->BRD_parentGState, &tm);
+
+    err = GrGetPathBoundsDWord(brd->BRD_parentGState, GPT_CURRENT, &rd);
+    EC_ERROR_IF(err, BUG_IN_DIMENSIONS_CALC);
+    if (err) {
+	GrRestoreTransform(brd->BRD_parentGState);
+	goto hackBounds;
+    }
+    brd->BRD_rect.RDWF_left.DWF_int = rd.RD_left;
+    brd->BRD_rect.RDWF_top.DWF_int = rd.RD_top;
+    brd->BRD_rect.RDWF_right.DWF_int = rd.RD_right;
+    brd->BRD_rect.RDWF_bottom.DWF_int = rd.RD_bottom;
+    brd->BRD_rect.RDWF_left.DWF_frac = 0;
+    brd->BRD_rect.RDWF_top.DWF_frac = 0;
+    brd->BRD_rect.RDWF_right.DWF_frac = 0;
+    brd->BRD_rect.RDWF_bottom.DWF_frac = 0;
+    GrRestoreTransform(brd->BRD_parentGState);
+
+    /* GrGetPathBounds returns 8000h everywhere if nothing was drawn
+     * (only the low word of the left is looked at, as the asm) */
+    if ((word) brd->BRD_rect.RDWF_left.DWF_int == 0x8000)
+	goto hackBounds;
+    /* an object of no size may give very large bounds */
+    max.WWF_int = 0x7000;
+    max.WWF_frac = 0;
+    if (!GrObjGlobalCheckWWFixedDimensionsOfRectDWFixed(&brd->BRD_rect,
+							max))
+	goto hackBounds;
+    return;
+
+hackBounds:
+    center = GrObjNormalTransformOf(oself)->OT_center;
+    GrObjGlobalInitRectDWFixedWithPointDWFixed(&brd->BRD_rect, &center);
+}
+
+/***********************************************************************
+ *		GrObjCreateGStateForBoundsCalc
+ ***********************************************************************
+ * A gstate without window and body translation; in a group the group
+ * makes it (with its transformations).  OBJECT_GSTATE: with the
+ * normal transform applied.
+ */
+GStateHandle
+GrObjCreateGStateForBoundsCalc(optr oself, GrObjCreateGStateType type)
+{
+    GStateHandle gs;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP)
+	gs = @call GrObjGetGroupOD(oself)::
+		MSG_GROUP_CREATE_GSTATE_FOR_BOUNDS_CALC();
+    else
+	gs = GrCreateState(0);
+    if (type != PARENT_GSTATE)
+	GrObjApplyNormalTransform(oself, gs);
+    return gs;
+}
+
+/* MSG_GROUP_EXPAND to the parent group (not while the object is
+ * invalid: it is being ungrouped) */
+static void
+GrObjExpandParentGroup(optr oself)
+{
+    GrObjInstance *gi;
+
+    ECGrObjCheckLMemObject(oself);
+    gi = GrObjInstOf(oself);
+    if (gi->GOI_optFlags & GOOF_GROBJ_INVALID)
+	return;
+    if (gi->GOI_optFlags & GOOF_IN_GROUP)
+	@send GrObjGetGroupOD(oself)::MSG_GROUP_EXPAND();
+}
+
+/***********************************************************************
+ *		GrObjCheckForUnbalancedPARENTDimensions
+ ***********************************************************************
+ * The offset of the center of BRD_rect from OT_center stored in
+ * ATTR_GO_PARENT_DIMENSIONS_OFFSET (with
+ * GOOF_HAS_UNBALANCED_PARENT_DIMENSIONS) where it is beyond +-1.
+ */
+void
+GrObjCheckForUnbalancedPARENTDimensions(optr oself,
+					const BoundingRectData *brd)
+{
+    DWFixed cx, cy, d;
+    sword i;
+    WWFixed off;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjInstOf(oself)->GOI_optFlags &=
+				~GOOF_HAS_UNBALANCED_PARENT_DIMENSIONS;
+    ObjVarDeleteData(oself, ATTR_GO_PARENT_DIMENSIONS_OFFSET);
+
+    /* the centers of the bounding rect */
+    GrObjDWFFromI(&cx, ((GrObjDWFToI(&brd->BRD_rect.RDWF_right) -
+			 GrObjDWFToI(&brd->BRD_rect.RDWF_left)) >> 1) +
+		       GrObjDWFToI(&brd->BRD_rect.RDWF_left));
+    GrObjDWFFromI(&cy, ((GrObjDWFToI(&brd->BRD_rect.RDWF_bottom) -
+			 GrObjDWFToI(&brd->BRD_rect.RDWF_top)) >> 1) +
+		       GrObjDWFToI(&brd->BRD_rect.RDWF_top));
+
+    /* y: beyond +-1 -> store the offset */
+    d = cy;
+    GrObjDWFSub(&d, &GrObjNormalTransformOf(oself)->OT_center.PDF_y);
+    i = (sword) d.DWF_int;
+    EC_ERROR_IF(d.DWF_int != (sdword) i,
+		GROBJ_VERY_UNBALANCED_PARENT_BOUNDS);
+    if (i > 1 || (i == 1 && d.DWF_frac) || i < -1) {
+	off.WWF_int = i;
+	off.WWF_frac = d.DWF_frac;
+	GrObjStoreUnbalancedPARENTDimensionsOffsetPiece(oself, off, TRUE);
+    }
+
+    /* x */
+    d = cx;
+    GrObjDWFSub(&d, &GrObjNormalTransformOf(oself)->OT_center.PDF_x);
+    i = (sword) d.DWF_int;
+    EC_ERROR_IF(d.DWF_int != (sdword) i,
+		GROBJ_VERY_UNBALANCED_PARENT_BOUNDS);
+    if (i > 1 || (i == 1 && d.DWF_frac) || i < -1) {
+	off.WWF_int = i;
+	off.WWF_frac = d.DWF_frac;
+	GrObjStoreUnbalancedPARENTDimensionsOffsetPiece(oself, off, FALSE);
+    }
+}
+
+/* the x or y of ATTR_GO_PARENT_DIMENSIONS_OFFSET (added if missing)
+ * set, GOOF_HAS_UNBALANCED_PARENT_DIMENSIONS set */
+static void
+GrObjStoreUnbalancedPARENTDimensionsOffsetPiece(optr oself, WWFixed offset,
+						Boolean y)
+{
+    PointWWFixed *p;
+
+    ECGrObjCheckLMemObject(oself);
+    p = ObjVarFindData(oself, ATTR_GO_PARENT_DIMENSIONS_OFFSET);
+    if (!p)
+	p = ObjVarAddData(oself, ATTR_GO_PARENT_DIMENSIONS_OFFSET,
+			  sizeof(PointWWFixed));
+    if (y)
+	p->PF_y = offset;
+    else
+	p->PF_x = offset;
+    GrObjInstOf(oself)->GOI_optFlags |= GOOF_HAS_UNBALANCED_PARENT_DIMENSIONS;
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		GrObjCalcNormalDWFixedMappedCorners
+ ***********************************************************************
+ * The four OBJECT corners through the normal transform and
+ * parentGState into destGState's system.
+ */
+void
+GrObjCalcNormalDWFixedMappedCorners(optr oself, FourPointDWFixeds *corners,
+				    GStateHandle parentGState,
+				    GStateHandle destGState)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTCalcDWFixedMappedCorners(GrObjNormalTransformOf(oself), corners,
+				    parentGState, destGState);
+}
+
+/* the same for an ObjectTransform (the asm tested the ObjectTransform
+ * itself, not its OT_transform, for the identity and skipped applying
+ * it then: the transform is always applied here) */
+static void
+GrObjOTCalcDWFixedMappedCorners(const ObjectTransform *ot,
+				FourPointDWFixeds *corners,
+				GStateHandle parentGState,
+				GStateHandle destGState)
+{
+    GrSaveTransform(parentGState);
+    GrObjOTApplyObjectTransform(ot, parentGState);
+    GrObjConvertCoordDWFixed(&corners->FPDF_TL, parentGState, destGState);
+    GrObjConvertCoordDWFixed(&corners->FPDF_TR, parentGState, destGState);
+    GrObjConvertCoordDWFixed(&corners->FPDF_BL, parentGState, destGState);
+    GrObjConvertCoordDWFixed(&corners->FPDF_BR, parentGState, destGState);
+    GrRestoreTransform(parentGState);
+}
+
+/***********************************************************************
+ *		GrObjGenerateNormalFourPointDWFixeds
+ ***********************************************************************
+ * The corners -w/2, -h/2, w/2, h/2 of the normal transform.
+ */
+static void
+GrObjGenerateNormalFourPointDWFixeds(optr oself, FourPointDWFixeds *fp)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTGenerateFourPointDWFixeds(GrObjNormalTransformOf(oself), fp);
+}
+
+static void
+GrObjOTGenerateFourPointDWFixeds(const ObjectTransform *ot,
+				 FourPointDWFixeds *fp)
+{
+    WWFixed w, h;
+    DWFixed d;
+
+    GrObjOTGetOBJECTDimensions(ot, &w, &h);
+    w = HalfWWF(w);
+    h = HalfWWF(h);
+
+    WWFToDWF(&d, h);
+    fp->FPDF_BR.PDF_y = d;
+    fp->FPDF_BL.PDF_y = d;
+    GrObjDWFNeg(&d);
+    fp->FPDF_TR.PDF_y = d;
+    fp->FPDF_TL.PDF_y = d;
+
+    WWFToDWF(&d, w);
+    fp->FPDF_BR.PDF_x = d;
+    fp->FPDF_TR.PDF_x = d;
+    GrObjDWFNeg(&d);
+    fp->FPDF_BL.PDF_x = d;
+    fp->FPDF_TL.PDF_x = d;
+}
+
+/***********************************************************************
+ *		GrObjConvertCoordDWFixed
+ ***********************************************************************
+ * Through srcGState to device coords, back through destGState.
+ */
+void
+GrObjConvertCoordDWFixed(PointDWFixed *point, GStateHandle srcGState,
+			 GStateHandle destGState)
+{
+#if ERROR_CHECK
+    ECCheckGStateHandle(srcGState);
+#endif
+    GrTransformDWFixed(srcGState, point);
+#if ERROR_CHECK
+    ECCheckGStateHandle(destGState);
+#endif
+    GrUntransformDWFixed(destGState, point);
+}
+
+/***********************************************************************
+ *		GrObjAdjustRectDWFixedByLineWidth
+ ***********************************************************************
+ * The rect grown by half the line width on every side.
+ */
+void
+GrObjAdjustRectDWFixedByLineWidth(optr oself, RectDWFixed *rect)
+{
+    WWFixed lw;
+    DWFixed delta;
+
+    lw = HalfWWF(GrObjGetLineWidth(oself));
+    /* (the high int word is 0, not the sign: clr di) */
+    delta.DWF_int = (sdword) (dword) (word) lw.WWF_int;
+    delta.DWF_frac = lw.WWF_frac;
+    GrObjGlobalExpandRectDWFixedByDWFixed(rect, &delta);
+}
+
+/***********************************************************************
+ *		GrObjSetNormalPARENTDimensions / Get...
+ ***********************************************************************/
+void
+GrObjSetNormalPARENTDimensions(optr oself, WWFixed width, WWFixed height)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    ot = GrObjNormalTransformOf(oself);
+    ot->OT_parentWidth = width;
+    ot->OT_parentHeight = height;
+}
+
+void
+GrObjGetNormalPARENTDimensions(optr oself, WWFixed *width, WWFixed *height)
+{
+    ObjectTransform *ot;
+
+    ECGrObjCheckLMemObject(oself);
+    ot = GrObjNormalTransformOf(oself);
+    *width = ot->OT_parentWidth;
+    *height = ot->OT_parentHeight;
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_WWF_OBJECT_BOUNDS
+ ***********************************************************************
+ * -|w|/2, -|h|/2, |w|/2, |h|/2.
+ */
+void
+GrObjGetWWFOBJECTBounds(optr oself, RectWWFixed *bounds)
+{
+    WWFixed w, h;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    w = HalfWWF(w);
+    bounds->RWWF_right = w;
+    bounds->RWWF_left = GrObjWWFNeg(w);
+    h = HalfWWF(h);
+    bounds->RWWF_bottom = h;
+    bounds->RWWF_top = GrObjWWFNeg(h);
+}
+
+@extern method GrObjClass, MSG_GO_GET_WWF_OBJECT_BOUNDS
+{
+    (void) pself;
+    GrObjGetWWFOBJECTBounds(oself, retValue);
+}
+
+/***********************************************************************
+ *		GrObjInitBoundingRectDataByPointWWFixed / Expand...
+ ***********************************************************************/
+void
+GrObjInitBoundingRectDataByPointWWFixed(BoundingRectData *brd,
+					const PointWWFixed *point)
+{
+    PointDWFixed p;
+
+    PointWWFToDWF(&p, point);
+    GrObjConvertCoordDWFixed(&p, brd->BRD_parentGState,
+			     brd->BRD_destGState);
+    GrObjGlobalInitRectDWFixedWithPointDWFixed(&brd->BRD_rect, &p);
+}
+
+void
+GrObjExpandBoundingRectDataByPointWWFixed(BoundingRectData *brd,
+					  const PointWWFixed *point)
+{
+    PointDWFixed p;
+
+    PointWWFToDWF(&p, point);
+    GrObjConvertCoordDWFixed(&p, brd->BRD_parentGState,
+			     brd->BRD_destGState);
+    GrObjGlobalCombineRectDWFixedWithPointDWFixed(&brd->BRD_rect, &p);
+}
+
+/***********************************************************************
+ *		MSG_GO_IS_POINT_INSIDE_OBJECT_BOUNDS
+ ***********************************************************************
+ * TRUE if the point is inside the PARENT bounds (never for the
+ * floater).
+ */
+@extern method GrObjClass, MSG_GO_IS_POINT_INSIDE_OBJECT_BOUNDS
+{
+    RectDWFixed r;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER)
+	return FALSE;
+    memset(&r, 0, sizeof(r));
+    @call oself::MSG_GO_GET_DWF_PARENT_BOUNDS(&r);
+    return GrObjGlobalIsPointDWFixedInsideRectDWFixed(&r, coord);
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_DW_PARENT_BOUNDS
+ ***********************************************************************
+ * The DWF PARENT bounds: floor of left and top, ceiling of right and
+ * bottom.
+ */
+void
+GrObjGetDWPARENTBounds(optr oself, RectDWord *bounds)
+{
+    RectDWFixed r;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetDWFPARENTBounds(oself, &r);
+    bounds->RD_left = r.RDWF_left.DWF_int;
+    bounds->RD_top = r.RDWF_top.DWF_int;
+    bounds->RD_right = r.RDWF_right.DWF_frac ?
+		(sdword) ((dword) r.RDWF_right.DWF_int + 1) :
+		r.RDWF_right.DWF_int;
+    bounds->RD_bottom = r.RDWF_bottom.DWF_frac ?
+		(sdword) ((dword) r.RDWF_bottom.DWF_int + 1) :
+		r.RDWF_bottom.DWF_int;
+}
+
+@extern method GrObjClass, MSG_GO_GET_DW_PARENT_BOUNDS
+{
+    (void) pself;
+    GrObjGetDWPARENTBounds(oself, bounds);
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_DWF_PARENT_BOUNDS
+ ***********************************************************************
+ * The center -+ half the PARENT dimensions, moved by the unbalanced
+ * offset if there is one.
+ */
+void
+GrObjGetDWFPARENTBounds(optr oself, RectDWFixed *bounds)
+{
+    WWFixed w, h;
+    ObjectTransform *ot;
+    PointWWFixed *off;
+    DWFixed d;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetNormalPARENTDimensions(oself, &w, &h);
+
+    WWFToDWF(&d, HalfWWF(w));
+    bounds->RDWF_right = d;
+    GrObjDWFNeg(&d);
+    bounds->RDWF_left = d;
+    WWFToDWF(&d, HalfWWF(h));
+    bounds->RDWF_bottom = d;
+    GrObjDWFNeg(&d);
+    bounds->RDWF_top = d;
+
+    ot = GrObjNormalTransformOf(oself);
+    GrObjDWFAdd(&bounds->RDWF_left, &ot->OT_center.PDF_x);
+    GrObjDWFAdd(&bounds->RDWF_right, &ot->OT_center.PDF_x);
+    GrObjDWFAdd(&bounds->RDWF_top, &ot->OT_center.PDF_y);
+    GrObjDWFAdd(&bounds->RDWF_bottom, &ot->OT_center.PDF_y);
+
+    if (!(GrObjInstOf(oself)->GOI_optFlags &
+	  GOOF_HAS_UNBALANCED_PARENT_DIMENSIONS))
+	return;
+    off = ObjVarFindData(oself, ATTR_GO_PARENT_DIMENSIONS_OFFSET);
+    EC_ERROR_IF(!off, GROBJ_MISSING_PARENT_DIMENSIONS_OFFSET);
+    if (!off)
+	return;
+    WWFToDWF(&d, off->PF_x);
+    GrObjDWFAdd(&bounds->RDWF_left, &d);
+    GrObjDWFAdd(&bounds->RDWF_right, &d);
+    WWFToDWF(&d, off->PF_y);
+    GrObjDWFAdd(&bounds->RDWF_top, &d);
+    GrObjDWFAdd(&bounds->RDWF_bottom, &d);
+}
+
+@extern method GrObjClass, MSG_GO_GET_DWF_PARENT_BOUNDS
+{
+    (void) pself;
+    GrObjGetDWFPARENTBounds(oself, bounds);
+}
+
+/***********************************************************************
+ *		GrObjOptGetDWFSelectionHandleBoundsForTrivialReject
+ ***********************************************************************/
+void
+GrObjOptGetDWFSelectionHandleBoundsForTrivialReject(optr oself,
+						    RectDWFixed *bounds)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_msgOptFlags &
+	GOMOF_GET_DWF_SELECTION_HANDLE_BOUNDS)
+	@call oself::MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT(
+								bounds);
+    else
+	GrObjGetDWFSelectionHandleBoundsForTrivialReject(oself, bounds);
+}
+
+/***********************************************************************
+ *	MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT
+ ***********************************************************************
+ * The PARENT bounds grown by half the handle size (objects not in
+ * groups only).
+ */
+static void
+GrObjGetDWFSelectionHandleBoundsForTrivialReject(optr oself,
+						 RectDWFixed *bounds)
+{
+    LineWidthAndHandleDims hd;
+    dword hw, hh;
+
+    ECGrObjCheckLMemObject(oself);
+    EC_ERROR_IF(GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP,
+		OBJECT_CANNOT_BE_IN_A_GROUP);
+    GrObjGetDWFPARENTBounds(oself, bounds);
+    hd = GrObjGetCurrentHandleSize(OptrToHandle(oself));
+    hw = (byte) (hd.LWAHD_handleWidth >> 1);
+    hh = (byte) (hd.LWAHD_handleHeight >> 1);
+    bounds->RDWF_left.DWF_int =
+		(sdword) ((dword) bounds->RDWF_left.DWF_int - hw);
+    bounds->RDWF_right.DWF_int =
+		(sdword) ((dword) bounds->RDWF_right.DWF_int + hw);
+    bounds->RDWF_top.DWF_int =
+		(sdword) ((dword) bounds->RDWF_top.DWF_int - hh);
+    bounds->RDWF_bottom.DWF_int =
+		(sdword) ((dword) bounds->RDWF_bottom.DWF_int + hh);
+}
+
+@extern method GrObjClass,
+		MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT
+{
+    (void) pself;
+    GrObjGetDWFSelectionHandleBoundsForTrivialReject(oself, retValue);
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_WWF_PARENT_BOUNDS
+ ***********************************************************************
+ * The DWF PARENT bounds truncated to WWFixed (objects in groups only).
+ */
+void
+GrObjGetWWFPARENTBounds(optr oself, RectWWFixed *bounds)
+{
+    RectDWFixed r;
+
+    ECGrObjCheckLMemObject(oself);
+    EC_ERROR_IF(!(GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP),
+		OBJECT_NOT_IN_A_GROUP);
+    GrObjGetDWFPARENTBounds(oself, &r);
+    bounds->RWWF_left.WWF_frac = r.RDWF_left.DWF_frac;
+    bounds->RWWF_left.WWF_int = (sword) r.RDWF_left.DWF_int;
+    bounds->RWWF_top.WWF_frac = r.RDWF_top.DWF_frac;
+    bounds->RWWF_top.WWF_int = (sword) r.RDWF_top.DWF_int;
+    bounds->RWWF_right.WWF_frac = r.RDWF_right.DWF_frac;
+    bounds->RWWF_right.WWF_int = (sword) r.RDWF_right.DWF_int;
+    bounds->RWWF_bottom.WWF_frac = r.RDWF_bottom.DWF_frac;
+    bounds->RWWF_bottom.WWF_int = (sword) r.RDWF_bottom.DWF_int;
+}
+
+@extern method GrObjClass, MSG_GO_GET_WWF_PARENT_BOUNDS
+{
+    (void) pself;
+    GrObjGetWWFPARENTBounds(oself, retValue);
+}
+
+/***********************************************************************
+ *		GrObjGetDWFPARENTBoundsUpperLeft
+ ***********************************************************************
+ * The center minus half the PARENT dimensions.
+ */
+void
+GrObjGetDWFPARENTBoundsUpperLeft(optr oself, PointDWFixed *point)
+{
+    WWFixed w, h;
+    ObjectTransform *ot;
+    DWFixed d;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetNormalPARENTDimensions(oself, &w, &h);
+    ot = GrObjNormalTransformOf(oself);
+    point->PDF_x = ot->OT_center.PDF_x;
+    WWFToDWF(&d, HalfWWF(w));
+    GrObjDWFSub(&point->PDF_x, &d);
+    point->PDF_y = ot->OT_center.PDF_y;
+    WWFToDWF(&d, HalfWWF(h));
+    GrObjDWFSub(&point->PDF_y, &d);
+}

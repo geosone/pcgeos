@@ -1,0 +1,1094 @@
+/*
+ * globalUtils.goc -- after globalUtils.asm: the library's utilities:
+ * rectangles and points in DWord, DWFixed and WWFixed, the hit
+ * detection helpers, the message classifiers, the undo chain and
+ * actions, the action notification vardata, the controller
+ * notification blocks, the mouse message conversions and the priority
+ * list helpers.
+ *
+ * Not in C: GrObjBorrowStackSpaceWithData and
+ * GrObjReturnStackSpaceWithData (and so the variables of
+ * mainVariable.def, grobjStackSem & co.): Port32 threads have big
+ * stacks, the callers call on directly (grobjProto.goh).
+ */
+@include "grobjInt.goh"
+
+/*
+ * The exported message ranges of MetaClass the asm compared with
+ * (metaC.goh: @DEFAULT_EXPORTED_MESSAGES each, in this order:
+ * MetaSearchSpellMessages, MetaGCNMessages, MetaTextMessages,
+ * MetaStylesMessages).  goc has no C name for a range; the first
+ * MetaTextMessage is MSG_VIS_TEXT_SET_FONT_ID (vTextC.goh, vTextC.def).
+ */
+#define GROBJ_EXPORTED_MESSAGES		48
+#define GROBJ_FIRST_META_TEXT_MESSAGE	((Message) MSG_VIS_TEXT_SET_FONT_ID)
+#define GROBJ_FIRST_META_SEARCH_SPELL_MESSAGE \
+	(GROBJ_FIRST_META_TEXT_MESSAGE - 2 * GROBJ_EXPORTED_MESSAGES)
+#define GROBJ_FIRST_META_STYLES_MESSAGE \
+	(GROBJ_FIRST_META_TEXT_MESSAGE + GROBJ_EXPORTED_MESSAGES)
+
+/* msg in [first, first + GROBJ_EXPORTED_MESSAGES) (word compares) */
+static Boolean
+GrObjGlobalMessageInRange(Message msg, Message first)
+{
+    return (word) msg >= (word) first &&
+	(word) msg < (word) (first + GROBJ_EXPORTED_MESSAGES);
+}
+
+/***********************************************************************
+ *		GrObjGlobalInitTransMatrix
+ ***********************************************************************/
+void
+GrObjGlobalInitTransMatrix(TransMatrix *m)
+{
+    memset(m, 0, sizeof(TransMatrix));
+    m->TM_e11.WWF_int = 1;
+    m->TM_e22.WWF_int = 1;
+}
+
+/***********************************************************************
+ *		GrObjCombineRectDWords
+ ***********************************************************************
+ * Not kept: the asm read the high word of the secondary left from
+ * ds:[di] (the primary's segment) instead of es:[di].
+ */
+void
+GrObjCombineRectDWords(RectDWord *primary, const RectDWord *secondary)
+{
+    if (secondary->RD_left < primary->RD_left)
+	primary->RD_left = secondary->RD_left;
+    if (secondary->RD_right > primary->RD_right)
+	primary->RD_right = secondary->RD_right;
+    if (secondary->RD_top < primary->RD_top)
+	primary->RD_top = secondary->RD_top;
+    if (secondary->RD_bottom > primary->RD_bottom)
+	primary->RD_bottom = secondary->RD_bottom;
+}
+
+/* GrObjGlobalCopyDWF: *dest = *src */
+static void
+GrObjGlobalCopyDWF(DWFixed *dest, const DWFixed *src)
+{
+    dest->DWF_frac = src->DWF_frac;
+    dest->DWF_int = src->DWF_int;
+}
+
+/* GrObjGlobalMinDWF / ...MaxDWF: *old = *new if new is smaller /
+ * larger (signed) */
+static void
+GrObjGlobalMinDWF(DWFixed *old, const DWFixed *new)
+{
+    if (GrObjDWFCmp(new, old) < 0)
+	GrObjGlobalCopyDWF(old, new);
+}
+
+static void
+GrObjGlobalMaxDWF(DWFixed *old, const DWFixed *new)
+{
+    if (GrObjDWFCmp(new, old) > 0)
+	GrObjGlobalCopyDWF(old, new);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCombineRectDWFixeds
+ ***********************************************************************/
+void
+GrObjGlobalCombineRectDWFixeds(RectDWFixed *primary,
+			       const RectDWFixed *secondary)
+{
+    GrObjGlobalMinDWF(&primary->RDWF_left, &secondary->RDWF_left);
+    GrObjGlobalMinDWF(&primary->RDWF_top, &secondary->RDWF_top);
+    GrObjGlobalMaxDWF(&primary->RDWF_right, &secondary->RDWF_right);
+    GrObjGlobalMaxDWF(&primary->RDWF_bottom, &secondary->RDWF_bottom);
+}
+
+/***********************************************************************
+ *		GrObjIsRectDWordInsideRectDWord?
+ ***********************************************************************
+ * TRUE if secondary is inside primary (matching edges are inside).
+ */
+Boolean
+GrObjIsRectDWordInsideRectDWord(const RectDWord *primary,
+				const RectDWord *secondary)
+{
+    if (secondary->RD_left < primary->RD_left)
+	return FALSE;
+    if (secondary->RD_right > primary->RD_right)
+	return FALSE;
+    if (secondary->RD_top < primary->RD_top)
+	return FALSE;
+    if (secondary->RD_bottom > primary->RD_bottom)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalExpandRectWWFixedByWWFixed
+ ***********************************************************************/
+void
+GrObjGlobalExpandRectWWFixedByWWFixed(RectWWFixed *rect, WWFixed delta)
+{
+    rect->RWWF_left = GrObjWWFSub(rect->RWWF_left, delta);
+    rect->RWWF_top = GrObjWWFSub(rect->RWWF_top, delta);
+    rect->RWWF_right = GrObjWWFAdd(rect->RWWF_right, delta);
+    rect->RWWF_bottom = GrObjWWFAdd(rect->RWWF_bottom, delta);
+}
+
+/***********************************************************************
+ *		GrObjGlobalAsymetricExpandRectWWFixedByWWFixed
+ ***********************************************************************/
+void
+GrObjGlobalAsymetricExpandRectWWFixedByWWFixed(RectWWFixed *rect,
+					       WWFixed x, WWFixed y)
+{
+    rect->RWWF_left = GrObjWWFSub(rect->RWWF_left, x);
+    rect->RWWF_top = GrObjWWFSub(rect->RWWF_top, y);
+    rect->RWWF_right = GrObjWWFAdd(rect->RWWF_right, x);
+    rect->RWWF_bottom = GrObjWWFAdd(rect->RWWF_bottom, y);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCompleteHitDetectionWithAreaAttrCheck
+ ***********************************************************************
+ * On the line: high.  Inside: medium (blocking nothing) if the object
+ * is hollow (an SDM_0 mask and no GOMOF_DRAW_FG_AREA, whose objects
+ * draw non-area things on the area messages); else high and blocking
+ * the objects below.  (The asm's three high cases, transparent or not,
+ * end the same: there is no cycling through the priority list.)
+ */
+EvaluatePositionRating
+GrObjGlobalCompleteHitDetectionWithAreaAttrCheck(optr oself,
+						 Boolean inInnerRect,
+						 EvaluatePositionNotes *notes)
+{
+    GrObjAreaAttrInfoRecord info;
+    SystemDrawMask mask;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!inInnerRect)
+	goto highNothing;
+
+    /* inside the object: the attributes decide */
+    info = GrObjGetAreaInfoAndMask(oself, &mask);
+    if (!(GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_DRAW_FG_AREA) &&
+	mask == SDM_0) {
+	/* clicked in the middle of a hollow object */
+	*notes = 0;
+	return EVALUATE_MEDIUM;
+    }
+    /* filled; transparent and not 100%: a filled transparent pattern */
+    if ((info & GOAAIR_TRANSPARENT) && mask != SDM_100)
+	goto highNothing;
+    /* checkDrawMode: high and blots out what is beneath */
+    *notes = EPN_BLOCKS_LOWER_OBJECTS;
+    return EVALUATE_HIGH;
+
+highNothing:
+    /* high; the processing stops at all high objects anyway */
+    *notes = EPN_BLOCKS_LOWER_OBJECTS;
+    return EVALUATE_HIGH;
+}
+
+/* |v| (tst int; jns; negwwf) */
+static WWFixed
+GrObjGlobalAbsWWF(WWFixed v)
+{
+    return v.WWF_int < 0 ? GrObjWWFNeg(v) : v;
+}
+
+/*
+ * (width + 2) / 2 of oself's line width: the int part plus 2 (16 bits),
+ * then shrwwf (a logical shift of the 32 bits).  Half the width would be
+ * right, but one thick lines draw half a pixel off and zoomed out
+ * lines draw thicker than they are.
+ */
+static WWFixed
+GrObjGlobalLineWidthAdjust(optr oself)
+{
+    WWFixed w = GrObjGetLineWidth(oself);
+
+    w.WWF_int = (sword) (word) (w.WWF_int + 2);
+    return GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(w) >> 1));
+}
+
+/***********************************************************************
+ *		GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjust
+ ***********************************************************************
+ * The device unit vectors (1, 0) and (0, 1) converted to OBJECT, their
+ * absolute values, the larger x and the larger y, plus the line width
+ * adjustment.
+ */
+void
+GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjust(optr oself,
+						  WWFixed *x, WWFixed *y)
+{
+    PointWWFixed xOBJDevice, yOBJDevice, v;
+    WWFixed nudgeX, nudgeY, adjust, mx, my;
+
+    ECGrObjCheckLMemObject(oself);
+    /* the device units in WWFixed */
+    GrObjGetCurrentNudgeUnitsWWFixed(OptrToHandle(oself), &nudgeX, &nudgeY);
+
+    /* the x device unit vector to OBJECT */
+    v.PF_x = nudgeX;
+    v.PF_y.WWF_int = 0;
+    v.PF_y.WWF_frac = 0;
+    GrObjConvertNormalWWFVectorPARENTToOBJECT(oself, &v);
+    xOBJDevice.PF_x = GrObjGlobalAbsWWF(v.PF_x);
+    xOBJDevice.PF_y = GrObjGlobalAbsWWF(v.PF_y);
+
+    /* the y device unit vector to OBJECT */
+    v.PF_x.WWF_int = 0;
+    v.PF_x.WWF_frac = 0;
+    v.PF_y = nudgeY;
+    GrObjConvertNormalWWFVectorPARENTToOBJECT(oself, &v);
+    yOBJDevice.PF_x = GrObjGlobalAbsWWF(v.PF_x);
+    yOBJDevice.PF_y = GrObjGlobalAbsWWF(v.PF_y);
+
+    adjust = GrObjGlobalLineWidthAdjust(oself);
+
+    /* the max x and max y of the vectors (jgeWWF: signed) */
+    mx = xOBJDevice.PF_x;
+    if (!(GrObjWWFToI(mx) >= GrObjWWFToI(yOBJDevice.PF_x)))
+	mx = yOBJDevice.PF_x;
+    my = xOBJDevice.PF_y;
+    if (!(GrObjWWFToI(my) >= GrObjWWFToI(yOBJDevice.PF_y)))
+	my = yOBJDevice.PF_y;
+
+    *x = GrObjWWFAdd(mx, adjust);
+    *y = GrObjWWFAdd(my, adjust);
+}
+
+/***********************************************************************
+ *		GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjustInPARENT
+ ***********************************************************************
+ * The device units (PARENT) plus the line width adjustment.
+ */
+void
+GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjustInPARENT(optr oself,
+						WWFixed *x, WWFixed *y)
+{
+    WWFixed nudgeX, nudgeY, adjust;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetCurrentNudgeUnitsWWFixed(OptrToHandle(oself), &nudgeX, &nudgeY);
+    adjust = GrObjGlobalLineWidthAdjust(oself);
+    *x = GrObjWWFAdd(nudgeX, adjust);
+    *y = GrObjWWFAdd(nudgeY, adjust);
+}
+
+/***********************************************************************
+ *		GrObjGlobalIsPointWWFixedInsideRectWWFixed?
+ ***********************************************************************
+ * Matching edges are inside.
+ */
+Boolean
+GrObjGlobalIsPointWWFixedInsideRectWWFixed(const RectWWFixed *rect,
+					   const PointWWFixed *point)
+{
+    sdword x = GrObjWWFToI(point->PF_x), y = GrObjWWFToI(point->PF_y);
+
+    if (x < GrObjWWFToI(rect->RWWF_left))
+	return FALSE;
+    if (x > GrObjWWFToI(rect->RWWF_right))
+	return FALSE;
+    if (y < GrObjWWFToI(rect->RWWF_top))
+	return FALSE;
+    if (y > GrObjWWFToI(rect->RWWF_bottom))
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalIsPointDWFixedInsideRectDWFixed?
+ ***********************************************************************
+ * Matching edges are inside.
+ */
+Boolean
+GrObjGlobalIsPointDWFixedInsideRectDWFixed(const RectDWFixed *rect,
+					   const PointDWFixed *point)
+{
+    if (GrObjDWFCmp(&point->PDF_x, &rect->RDWF_left) < 0)
+	return FALSE;
+    if (GrObjDWFCmp(&point->PDF_x, &rect->RDWF_right) > 0)
+	return FALSE;
+    if (GrObjDWFCmp(&point->PDF_y, &rect->RDWF_top) < 0)
+	return FALSE;
+    if (GrObjDWFCmp(&point->PDF_y, &rect->RDWF_bottom) > 0)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckWWFixedDimensionsOfRectDWFixed
+ ***********************************************************************
+ * FALSE if the dimensions do not fit in WWFixeds or one is above max
+ * (jaWWF: an unsigned compare).
+ */
+Boolean
+GrObjGlobalCheckWWFixedDimensionsOfRectDWFixed(const RectDWFixed *rect,
+					       WWFixed max)
+{
+    WWFixed width, height;
+
+    if (!GrObjGlobalGetWWFixedDimensionsFromRectDWFixed(rect, &width,
+							 &height))
+	return FALSE;
+    if ((dword) GrObjWWFToI(width) > (dword) GrObjWWFToI(max))
+	return FALSE;
+    if ((dword) GrObjWWFToI(height) > (dword) GrObjWWFToI(max))
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalCopyRectDWFixed
+ ***********************************************************************/
+void
+GrObjGlobalCopyRectDWFixed(RectDWFixed *dest, const RectDWFixed *src)
+{
+    *dest = *src;
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckForMetaTextMessages
+ ***********************************************************************/
+Boolean
+GrObjGlobalCheckForMetaTextMessages(Message msg)
+{
+    return GrObjGlobalMessageInRange(msg, GROBJ_FIRST_META_TEXT_MESSAGE);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckForClassedMetaTextMessages
+ ***********************************************************************/
+Boolean
+GrObjGlobalCheckForClassedMetaTextMessages(EventHandle event)
+{
+    optr dest;
+
+    return GrObjGlobalMessageInRange(ObjGetMessageInfo(event, &dest),
+				     GROBJ_FIRST_META_TEXT_MESSAGE);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckForClassedMetaStylesMessages
+ ***********************************************************************/
+Boolean
+GrObjGlobalCheckForClassedMetaStylesMessages(EventHandle event)
+{
+    optr dest;
+
+    return GrObjGlobalMessageInRange(ObjGetMessageInfo(event, &dest),
+				     GROBJ_FIRST_META_STYLES_MESSAGE);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckForMetaSearchSpellMessages
+ ***********************************************************************/
+Boolean
+GrObjGlobalCheckForMetaSearchSpellMessages(Message msg)
+{
+    return GrObjGlobalMessageInRange(msg,
+				     GROBJ_FIRST_META_SEARCH_SPELL_MESSAGE);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckForMetaSuspendUnsuspendMessages
+ ***********************************************************************/
+Boolean
+GrObjGlobalCheckForMetaSuspendUnsuspendMessages(Message msg)
+{
+    return msg == MSG_META_SUSPEND || msg == MSG_META_UNSUSPEND;
+}
+
+/*
+ * The UAS_appType of a GrObj undo action: the GrObjUndoAppType as two
+ * words in the DOS16 order (GOUAT_freeMessage the low word,
+ * GOUAT_undoMessage the high word; proto note 25).
+ */
+static dword
+GrObjGlobalUndoAppType(Message undoMsg, Message freeMsg)
+{
+    return ((dword) (word) undoMsg << 16) | (word) freeMsg;
+}
+
+/***********************************************************************
+ *		GrObjGlobalAddVMChainUndoAction
+ ***********************************************************************/
+void
+GrObjGlobalAddVMChainUndoAction(optr oself, Message undoMsg,
+				Message freeMsg, VMChain chain,
+				VMFileHandle file, AddUndoActionFlags auaFlags)
+{
+    AddUndoActionStruct a;
+
+    ECGrObjCheckLMemObject(oself);
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_data.UADU_vmChain.UADVMC_file = file;
+    a.AUAS_data.UAS_appType = GrObjGlobalUndoAppType(undoMsg, freeMsg);
+    a.AUAS_data.UAS_dataType = UADT_VM_CHAIN;
+    a.AUAS_data.UAS_data.UADU_vmChain.UADVMC_vmChain = chain;
+    a.AUAS_flags = auaFlags;
+    a.AUAS_output = oself;
+    @send process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(&a);
+}
+
+/***********************************************************************
+ *		GrObjGlobalAddPtrUndoAction
+ ***********************************************************************
+ * Port32 (proto): params copied into a DB item by the process (a call:
+ * params may be the caller's stack).
+ */
+void
+GrObjGlobalAddPtrUndoAction(optr oself, Message undoMsg, Message freeMsg,
+			    const void *params, word size,
+			    AddUndoActionFlags auaFlags)
+{
+    AddUndoActionStruct a;
+
+#if ERROR_CHECK
+    ECCheckObject(oself);
+#endif
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_dataType = UADT_PTR;
+    a.AUAS_data.UAS_data.UADU_ptr.UADP_ptr = (void *) params;
+    a.AUAS_data.UAS_data.UADU_ptr.UADP_size = size;
+    a.AUAS_data.UAS_appType = GrObjGlobalUndoAppType(undoMsg, freeMsg);
+    a.AUAS_flags = auaFlags;
+    a.AUAS_output = oself;
+    (void) @call process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(&a);
+}
+
+/***********************************************************************
+ *		GrObjGlobalAddFlagsUndoAction
+ ***********************************************************************/
+void
+GrObjGlobalAddFlagsUndoAction(optr oself, Message undoMsg, Message freeMsg,
+			      dword flags, word extraFlags,
+			      AddUndoActionFlags auaFlags)
+{
+    AddUndoActionStruct a;
+
+#if ERROR_CHECK
+    ECCheckObject(oself);
+#endif
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_data.UADU_flags.UADF_extraflags = extraFlags;
+    a.AUAS_data.UAS_dataType = UADT_FLAGS;
+    a.AUAS_data.UAS_appType = GrObjGlobalUndoAppType(undoMsg, freeMsg);
+    a.AUAS_data.UAS_data.UADU_flags.UADF_flags = flags;
+    a.AUAS_flags = auaFlags;
+    a.AUAS_output = oself;
+    @send process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(&a);
+}
+
+/***********************************************************************
+ *		GrObjGlobalStartUndoChainNoText
+ ***********************************************************************/
+Boolean
+GrObjGlobalStartUndoChainNoText(optr oself)
+{
+    return GrObjGlobalStartUndoChain(oself, NullOptr);
+}
+
+/***********************************************************************
+ *		GrObjGlobalStartUndoChain
+ ***********************************************************************
+ * The chain is started even when actions are ignored, so that starts
+ * and ends balance; TRUE if ignoring.
+ */
+Boolean
+GrObjGlobalStartUndoChain(optr oself, optr undoTitle)
+{
+#if ERROR_CHECK
+    ECCheckObject(oself);
+#endif
+    @send process::MSG_GEN_PROCESS_UNDO_START_CHAIN(undoTitle, oself);
+    return GenProcessUndoCheckIfIgnoring() ? TRUE : FALSE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalEndUndoChain
+ ***********************************************************************
+ * Flushed if empty (the asm's cx = sp, non-zero).
+ */
+void
+GrObjGlobalEndUndoChain(void)
+{
+    @send process::MSG_GEN_PROCESS_UNDO_END_CHAIN(TRUE);
+}
+
+/***********************************************************************
+ *		GrObjGlobalAllocUndoDBItem
+ ***********************************************************************/
+VMFileHandle
+GrObjGlobalAllocUndoDBItem(word size, DBGroup *group, DBItem *item)
+{
+    VMFileHandle file;
+    DBGroupAndItem gi;
+
+    file = @call process::MSG_GEN_PROCESS_UNDO_GET_FILE();
+    gi = DBRawAlloc(file, DB_UNGROUPED, size);
+    *group = DBGroupFromGroupAndItem(gi);
+    *item = DBItemFromGroupAndItem(gi);
+    return file;
+}
+
+/***********************************************************************
+ *		GrObjGlobalUndoIgnoreActions
+ ***********************************************************************/
+void
+GrObjGlobalUndoIgnoreActions(void)
+{
+    /* don't flush */
+    @send process::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(FALSE);
+}
+
+/***********************************************************************
+ *		GrObjGlobalUndoAcceptActions
+ ***********************************************************************/
+void
+GrObjGlobalUndoAcceptActions(void)
+{
+    @send process::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
+}
+
+/***********************************************************************
+ *		GrObjGlobalGetVMFile
+ ***********************************************************************/
+VMFileHandle
+GrObjGlobalGetVMFile(MemHandle grobjBlock)
+{
+    return (VMFileHandle) MemGetInfo(grobjBlock,
+				     MGIT_OWNER_OR_VM_FILE_HANDLE);
+}
+
+/***********************************************************************
+ *		GrObjIsRectDWordOverlappingRectDWord?
+ ***********************************************************************
+ * Not overlapping if a left is >= the other right or a top >= the
+ * other bottom.
+ */
+Boolean
+GrObjIsRectDWordOverlappingRectDWord(const RectDWord *a, const RectDWord *b)
+{
+    if (a->RD_left >= b->RD_right)
+	return FALSE;
+    if (b->RD_left >= a->RD_right)
+	return FALSE;
+    if (a->RD_top >= b->RD_bottom)
+	return FALSE;
+    if (b->RD_top >= a->RD_bottom)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalCombineRectWWFixedWithPointWWFixed
+ ***********************************************************************
+ * Kept quirk: a new left skips the right check and a new top the
+ * bottom check (no matter for an ordered rect).
+ */
+void
+GrObjGlobalCombineRectWWFixedWithPointWWFixed(RectWWFixed *rect,
+					      const PointWWFixed *point)
+{
+    sdword v = GrObjWWFToI(point->PF_x);
+
+    if (v < GrObjWWFToI(rect->RWWF_left))
+	rect->RWWF_left = point->PF_x;
+    else if (v > GrObjWWFToI(rect->RWWF_right))
+	rect->RWWF_right = point->PF_x;
+
+    v = GrObjWWFToI(point->PF_y);
+    if (v < GrObjWWFToI(rect->RWWF_top))
+	rect->RWWF_top = point->PF_y;
+    else if (v > GrObjWWFToI(rect->RWWF_bottom))
+	rect->RWWF_bottom = point->PF_y;
+}
+
+/***********************************************************************
+ *		GrObjGlobalInitRectWWFixedWithPointWWFixed
+ ***********************************************************************/
+void
+GrObjGlobalInitRectWWFixedWithPointWWFixed(RectWWFixed *rect,
+					   const PointWWFixed *point)
+{
+    rect->RWWF_left = point->PF_x;
+    rect->RWWF_top = point->PF_y;
+    rect->RWWF_right = point->PF_x;
+    rect->RWWF_bottom = point->PF_y;
+}
+
+/***********************************************************************
+ *		GrObjGlobalExpandRectDWFixedByDWFixed
+ ***********************************************************************/
+void
+GrObjGlobalExpandRectDWFixedByDWFixed(RectDWFixed *rect,
+				      const DWFixed *delta)
+{
+    GrObjDWFSub(&rect->RDWF_left, delta);
+    GrObjDWFSub(&rect->RDWF_top, delta);
+    GrObjDWFAdd(&rect->RDWF_right, delta);
+    GrObjDWFAdd(&rect->RDWF_bottom, delta);
+}
+
+/*
+ * The difference b - a as a WWFixed: FALSE if the high word of its
+ * 32-bit int part is not zero (so a negative difference fails, and one
+ * of 8000h..FFFFh comes out with a negative int).
+ */
+static Boolean
+GrObjGlobalDWFDiffToWWF(const DWFixed *b, const DWFixed *a, WWFixed *w)
+{
+    DWFixed d = *b;
+
+    GrObjDWFSub(&d, a);
+    if ((word) ((dword) d.DWF_int >> 16))
+	return FALSE;
+    w->WWF_int = (sword) (word) d.DWF_int;
+    w->WWF_frac = d.DWF_frac;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalGetWWFixedDimensionsFromRectDWFixed
+ ***********************************************************************/
+Boolean
+GrObjGlobalGetWWFixedDimensionsFromRectDWFixed(const RectDWFixed *rect,
+					       WWFixed *width,
+					       WWFixed *height)
+{
+    WWFixed w;
+
+    if (!GrObjGlobalDWFDiffToWWF(&rect->RDWF_right, &rect->RDWF_left, &w))
+	return FALSE;
+    if (!GrObjGlobalDWFDiffToWWF(&rect->RDWF_bottom, &rect->RDWF_top,
+				 height))
+	return FALSE;
+    *width = w;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalSetActionNotificationOutput
+ ***********************************************************************
+ * The vardata is (re)added zeroed, which clears any suspension; a null
+ * output deletes it again.  The output is relocated with the object
+ * (OCF_VARDATA_RELOC): it must be in the file or in a resource.
+ */
+void
+GrObjGlobalSetActionNotificationOutput(optr oself, VardataKey vardataType,
+				       optr output)
+{
+    GrObjActionNotificationStruct *p;
+
+    p = ObjVarAddData(oself, vardataType,
+		      sizeof(GrObjActionNotificationStruct));
+    if (!OptrToHandle(output)) {
+	/* free the data */
+	ObjVarDeleteData(oself, vardataType);
+	return;
+    }
+    p->GOANS_optr = output;
+    ObjSetFlags(oself, OCF_VARDATA_RELOC, 0);
+}
+
+/***********************************************************************
+ *		GrObjGlobalSuspendActionNotification
+ ***********************************************************************/
+void
+GrObjGlobalSuspendActionNotification(optr oself, VardataKey vardataType)
+{
+    GrObjActionNotificationStruct *p = ObjVarFindData(oself, vardataType);
+
+    if (p)
+	p->GOANS_suspendCount++;
+}
+
+/***********************************************************************
+ *		GrObjGlobalUnsuspendActionNotification
+ ***********************************************************************
+ * Back at zero without an output (suspended and unsuspended before any
+ * output was set) the vardata goes.
+ */
+void
+GrObjGlobalUnsuspendActionNotification(optr oself, VardataKey vardataType)
+{
+    GrObjActionNotificationStruct *p = ObjVarFindData(oself, vardataType);
+
+    if (!p || !p->GOANS_suspendCount)
+	return;
+    if (--p->GOANS_suspendCount)
+	return;
+    if (OptrToHandle(p->GOANS_optr))
+	return;
+    ObjVarDeleteData(oself, vardataType);
+}
+
+/***********************************************************************
+ *		GrObjGlobalUpdateControllerLow
+ ***********************************************************************
+ * Not kept: the asm took and dropped a reference to a null block too
+ * (MemIncRefCount/MemDecRefCount with bx = 0).
+ */
+void
+GrObjGlobalUpdateControllerLow(MemHandle data,
+			       GeoWorksGenAppGCNListType listType,
+			       GeoWorksNotificationType notificationType)
+{
+    EventHandle event;
+    GCNListSendFlags flags;
+
+    /* one more reference while sending */
+    if (data)
+	MemIncRefCount(data);
+    event = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, notificationType, data);
+
+    /* null data: ignore it while the status is transitioning */
+    flags = GCNLSF_SET_STATUS;
+    if (!data)
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send GeodeGetAppObject(0)::MSG_META_GCN_LIST_SEND(flags, event, data,
+		listType, MANUFACTURER_ID_GEOWORKS);
+
+    /* we're done with it */
+    if (data)
+	MemDecRefCount(data);
+}
+
+/***********************************************************************
+ *		GrObjGlobalAllocNotifyBlock
+ ***********************************************************************/
+MemHandle
+GrObjGlobalAllocNotifyBlock(word size)
+{
+    MemHandle block;
+
+    block = MemAlloc(size, HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+    if (!block)
+	return 0;
+    MemInitRefCount(block, 1);
+    return block;
+}
+
+/***********************************************************************
+ *		GrObjGlobalCombineRectDWFixedWithPointDWFixed
+ ***********************************************************************
+ * Kept quirk: a new left skips the right check and a new top the
+ * bottom check (no matter for an ordered rect).
+ */
+void
+GrObjGlobalCombineRectDWFixedWithPointDWFixed(RectDWFixed *rect,
+					      const PointDWFixed *point)
+{
+    if (GrObjDWFCmp(&point->PDF_x, &rect->RDWF_left) < 0)
+	rect->RDWF_left = point->PDF_x;
+    else if (GrObjDWFCmp(&point->PDF_x, &rect->RDWF_right) > 0)
+	rect->RDWF_right = point->PDF_x;
+
+    if (GrObjDWFCmp(&point->PDF_y, &rect->RDWF_top) < 0)
+	rect->RDWF_top = point->PDF_y;
+    else if (GrObjDWFCmp(&point->PDF_y, &rect->RDWF_bottom) > 0)
+	rect->RDWF_bottom = point->PDF_y;
+}
+
+/***********************************************************************
+ *		GrObjGlobalSetRectDWFixedFromFourPointDWFixeds
+ ***********************************************************************/
+void
+GrObjGlobalSetRectDWFixedFromFourPointDWFixeds(RectDWFixed *rect,
+					const FourPointDWFixeds *points)
+{
+    GrObjGlobalInitRectDWFixedWithPointDWFixed(rect, &points->FPDF_TL);
+    GrObjGlobalCombineRectDWFixedWithPointDWFixed(rect, &points->FPDF_TR);
+    GrObjGlobalCombineRectDWFixedWithPointDWFixed(rect, &points->FPDF_BL);
+    GrObjGlobalCombineRectDWFixedWithPointDWFixed(rect, &points->FPDF_BR);
+}
+
+/***********************************************************************
+ *		GrObjGlobalInitRectDWFixedWithPointDWFixed
+ ***********************************************************************/
+void
+GrObjGlobalInitRectDWFixedWithPointDWFixed(RectDWFixed *rect,
+					   const PointDWFixed *point)
+{
+    rect->RDWF_left = point->PDF_x;
+    rect->RDWF_top = point->PDF_y;
+    rect->RDWF_right = point->PDF_x;
+    rect->RDWF_bottom = point->PDF_y;
+}
+
+/***********************************************************************
+ *		GrObjGlobalInitGrObjTransMatrix
+ ***********************************************************************/
+void
+GrObjGlobalInitGrObjTransMatrix(GrObjTransMatrix *m)
+{
+    m->GTM_e11.WWF_int = 1;
+    m->GTM_e22.WWF_int = 1;
+    m->GTM_e12.WWF_int = 0;
+    m->GTM_e21.WWF_int = 0;
+    m->GTM_e11.WWF_frac = 0;
+    m->GTM_e12.WWF_frac = 0;
+    m->GTM_e21.WWF_frac = 0;
+    m->GTM_e22.WWF_frac = 0;
+}
+
+/*
+ * The mouse messages, in the same order in each list.
+ */
+#define GROBJ_NUM_MOUSE_MESSAGES	7
+
+static const Message GrObjGlobalMouseMessageList[GROBJ_NUM_MOUSE_MESSAGES] = {
+    MSG_GO_LARGE_PTR,
+    MSG_GO_LARGE_START_SELECT,
+    MSG_GO_LARGE_DRAG_SELECT,
+    MSG_GO_LARGE_END_SELECT,
+    MSG_GO_LARGE_START_MOVE_COPY,
+    MSG_GO_LARGE_DRAG_MOVE_COPY,
+    MSG_GO_LARGE_END_MOVE_COPY
+};
+
+static const Message SystemLargeMouseMessageList[GROBJ_NUM_MOUSE_MESSAGES] = {
+    MSG_META_LARGE_PTR,
+    MSG_META_LARGE_START_SELECT,
+    MSG_META_LARGE_DRAG_SELECT,
+    MSG_META_LARGE_END_SELECT,
+    MSG_META_LARGE_START_MOVE_COPY,
+    MSG_META_LARGE_DRAG_MOVE_COPY,
+    MSG_META_LARGE_END_MOVE_COPY
+};
+
+static const Message SystemSmallMouseMessageList[GROBJ_NUM_MOUSE_MESSAGES] = {
+    MSG_META_PTR,
+    MSG_META_START_SELECT,
+    MSG_META_DRAG_SELECT,
+    MSG_META_END_SELECT,
+    MSG_META_START_MOVE_COPY,
+    MSG_META_DRAG_MOVE_COPY,
+    MSG_META_END_MOVE_COPY
+};
+
+/*
+ * The index of msg in list (repne scasw).  Kept quirk: not found, the
+ * asm's di ended past the list and pointed at the last entry of the
+ * other list: the last index (the EC version dies first).
+ */
+static int
+GrObjGlobalFindMouseMessage(const Message *list, Message msg, Boolean *found)
+{
+    int i;
+
+    for (i = 0; i < GROBJ_NUM_MOUSE_MESSAGES; i++)
+	if ((word) list[i] == (word) msg) {
+	    *found = TRUE;
+	    return i;
+	}
+    *found = FALSE;
+    return GROBJ_NUM_MOUSE_MESSAGES - 1;
+}
+
+/***********************************************************************
+ *		GrObjGlobalConvertSystemMouseMessage
+ ***********************************************************************
+ * A large or small system mouse message to the GrObj one.
+ */
+Message
+GrObjGlobalConvertSystemMouseMessage(Message systemMsg)
+{
+    Boolean found;
+    int i;
+
+    i = GrObjGlobalFindMouseMessage(SystemLargeMouseMessageList, systemMsg,
+				    &found);
+    if (!found) {
+	i = GrObjGlobalFindMouseMessage(SystemSmallMouseMessageList,
+					systemMsg, &found);
+	EC_ERROR_IF(!found, NOT_A_SYSTEM_MOUSE_MESSAGE);
+    }
+    return GrObjGlobalMouseMessageList[i];
+}
+
+/***********************************************************************
+ *		GrObjConvertGrObjMouseMessageToLarge
+ ***********************************************************************/
+Message
+GrObjConvertGrObjMouseMessageToLarge(Message grobjMsg)
+{
+    Boolean found;
+    int i;
+
+    i = GrObjGlobalFindMouseMessage(GrObjGlobalMouseMessageList, grobjMsg,
+				    &found);
+    EC_ERROR_IF(!found, NOT_A_GROBJ_MOUSE_MESSAGE);
+    return SystemLargeMouseMessageList[i];
+}
+
+/***********************************************************************
+ *		GrObjConvertGrObjMouseMessageToSmall
+ ***********************************************************************/
+Message
+GrObjConvertGrObjMouseMessageToSmall(Message grobjMsg)
+{
+    Boolean found;
+    int i;
+
+    i = GrObjGlobalFindMouseMessage(GrObjGlobalMouseMessageList, grobjMsg,
+				    &found);
+    EC_ERROR_IF(!found, NOT_A_GROBJ_MOUSE_MESSAGE);
+    return SystemSmallMouseMessageList[i];
+}
+
+/***********************************************************************
+ *		GrObjGlobalMessageToBody
+ ***********************************************************************
+ * Where the asm's GrObjGlobalMessageToBody sent: oself itself if it is
+ * a body, else the body of its block (GrObjMessageToBody); NullOptr if
+ * there is none (the asm's zero flag set, nothing sent).  The callers
+ * @call it.
+ */
+static optr
+GrObjGlobalMessageToBody(optr oself)
+{
+#if ERROR_CHECK
+    ECCheckLMemObject(oself);
+#endif
+    if (ObjIsObjectInClass(oself, &GrObjBodyClass))
+	return oself;
+    return GrObjGetBodyOD(OptrToHandle(oself));
+}
+
+/***********************************************************************
+ *		GrObjGlobalInitAndFillPriorityList
+ ***********************************************************************
+ * MSG_GB_PRIORITY_LIST_INIT with a PLInit, then MSG_GB_FILL_PRIORITY_LIST
+ * to the body.
+ */
+void
+GrObjGlobalInitAndFillPriorityList(optr oself, const PointDWFixed *point,
+				   Message msg, word maxElements,
+				   PriorityListInstructions instructions,
+				   ClassStruct *cls)
+{
+    PLInit init;
+    optr body;
+
+#if ERROR_CHECK
+    ECCheckLMemObject(oself);
+#endif
+    memset(&init, 0, sizeof(init));
+    init.PLI_message = msg;
+    init.PLI_maxElements = maxElements;
+    init.PLI_instructions = instructions;
+    init.PLI_point = *point;
+    init.PLI_class = cls;
+
+    body = GrObjGlobalMessageToBody(oself);
+    if (!OptrToHandle(body))
+	return;
+    @call body::MSG_GB_PRIORITY_LIST_INIT(&init);
+    body = GrObjGlobalMessageToBody(oself);
+    if (!OptrToHandle(body))
+	return;
+    @call body::MSG_GB_FILL_PRIORITY_LIST();
+}
+
+/***********************************************************************
+ *		GrObjGlobalInitAndFillPriorityListNoClass
+ ***********************************************************************/
+static void
+GrObjGlobalInitAndFillPriorityListNoClass(optr oself,
+					  const PointDWFixed *point,
+					  Message msg, word maxElements,
+					  PriorityListInstructions instructions)
+{
+#if ERROR_CHECK
+    ECCheckLMemObject(oself);
+#endif
+    GrObjGlobalInitAndFillPriorityList(oself, point, msg, maxElements,
+				       instructions, NULL);
+}
+
+/***********************************************************************
+ *		GrObjGlobalGetChildrenWithHandleHit
+ ***********************************************************************
+ * The first selected object whose handle is hit (only high ones).
+ */
+void
+GrObjGlobalGetChildrenWithHandleHit(optr oself, const PointDWFixed *point,
+				    Message msg)
+{
+#if ERROR_CHECK
+    ECCheckLMemObject(oself);
+#endif
+    GrObjGlobalInitAndFillPriorityListNoClass(oself, point, msg, 1,
+		PLI_ONLY_PROCESS_SELECTED | PLI_STOP_AT_FIRST_HIGH |
+		PLI_ONLY_INSERT_HIGH | PLI_CHECK_SELECTION_HANDLE_BOUNDS);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckForPointOverAHandle
+ ***********************************************************************
+ * Kept quirk: the handle is the "other data" of the first element even
+ * if MSG_GB_PRIORITY_LIST_GET_ELEMENT says there is none (the asm did
+ * not look at its carry; 0 here then).
+ */
+Boolean
+GrObjGlobalCheckForPointOverAHandle(optr oself, const PointDWFixed *point,
+				    Message msg,
+				    GrObjHandleSpecification *handle)
+{
+    PriorityElement e;
+    optr body;
+
+    GrObjGlobalGetChildrenWithHandleHit(oself, point, msg);
+    body = GrObjGlobalMessageToBody(oself);
+    if (!OptrToHandle(body))
+	return FALSE;
+    if (!@call body::MSG_GB_PRIORITY_LIST_GET_NUM_ELEMENTS())
+	return FALSE;
+
+    /* the handle hit, from the data in the priority list */
+    body = GrObjGlobalMessageToBody(oself);
+    if (!OptrToHandle(body))
+	return FALSE;
+    memset(&e, 0, sizeof(e));
+    (void) @call body::MSG_GB_PRIORITY_LIST_GET_ELEMENT(&e, 0);
+    *handle = (GrObjHandleSpecification) e.PE_otherData;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGlobalGetChildrenBoundingPoint
+ ***********************************************************************
+ * The first object whose bounds hold the point.
+ */
+static void
+GrObjGlobalGetChildrenBoundingPoint(optr oself, const PointDWFixed *point)
+{
+#if ERROR_CHECK
+    ECCheckLMemObject(oself);
+#endif
+    GrObjGlobalInitAndFillPriorityListNoClass(oself, point,
+		PRIORITY_LIST_EVALUATE_PARENT_POINT_FOR_BOUNDS, 1,
+		PLI_STOP_AT_FIRST_HIGH);
+}
+
+/***********************************************************************
+ *		GrObjGlobalCheckForPointOverBounds
+ ***********************************************************************/
+Boolean
+GrObjGlobalCheckForPointOverBounds(optr oself, const PointDWFixed *point)
+{
+    optr body;
+
+    GrObjGlobalGetChildrenBoundingPoint(oself, point);
+    body = GrObjGlobalMessageToBody(oself);
+    if (!OptrToHandle(body))
+	return FALSE;
+    return @call body::MSG_GB_PRIORITY_LIST_GET_NUM_ELEMENTS() ? TRUE
+							       : FALSE;
+}

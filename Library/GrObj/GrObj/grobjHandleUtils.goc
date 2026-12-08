@@ -1,0 +1,573 @@
+/*
+ * grobjHandleUtils.goc -- after grobjHandleUtils.asm: the selection
+ * handles of a grobject: where they are (OBJECT, PARENT and DOCUMENT
+ * coordinates), hit detection on them and drawing them (the handle
+ * regions).
+ */
+@include "grobjInt.goh"
+
+static Boolean GrObjHitDetectOneSquareHandle(PointDWFixed *handle,
+					     const PointDWFixed *click,
+					     byte handleWidth,
+					     byte handleHeight);
+static void GrObjDrawOneHandleConvertGState(optr oself,
+					    GrObjHandleSpecification spec,
+					    GStateHandle gstate,
+					    byte handleSize,
+					    GStateHandle convertGState);
+static void GrObjDrawOneSquareHandle(GStateHandle gstate,
+				     const PointDWFixed *center,
+				     byte handleSize);
+static void GrObjDrawHandleCommon(GStateHandle gstate,
+				  const PointDWFixed *center, word index);
+static void GrObjDrawOneMoveHandle(GStateHandle gstate,
+				   const PointDWFixed *center,
+				   byte handleSize);
+static void GrObjOTGetDOCUMENTHandleCoords(const ObjectTransform *ot,
+					   GrObjHandleSpecification spec,
+					   PointDWFixed *point);
+static void GrObjGetNormalPARENTHandleCoordsConvertGState(optr oself,
+					GrObjHandleSpecification spec,
+					PointDWFixed *point,
+					GStateHandle convertGState);
+static void GrObjOTGetOBJECTHandleCoords(const ObjectTransform *ot,
+					 GrObjHandleSpecification spec,
+					 WWFixed *x, WWFixed *y);
+
+/* routines the asm had without a caller (kept, not static) */
+Boolean GrObjHitDetectOneHandle(optr oself, GrObjHandleSpecification spec,
+				const PointDWFixed *point, byte handleWidth,
+				byte handleHeight);
+void GrObjGetSpritePARENTHandleCoords(optr oself,
+				      GrObjHandleSpecification spec,
+				      PointDWFixed *point);
+
+/* AccessNormalTransformChunk, AccessSpriteTransformChunk (with the
+ * asm's EC checks) */
+static ObjectTransform *
+NormalOT(optr o)
+{
+    ChunkHandle ch = GrObjInstOf(o)->GOI_normalTransform;
+
+    EC_ERROR_IF(!ch, NORMAL_TRANSFORM_DOESNT_EXIST);
+    return (ObjectTransform *) LMemDerefHandles(OptrToHandle(o), ch);
+}
+
+static ObjectTransform *
+SpriteOT(optr o)
+{
+    ChunkHandle ch = GrObjInstOf(o)->GOI_spriteTransform;
+
+    EC_ERROR_IF(!ch, SPRITE_TRANSFORM_DOESNT_EXIST);
+    return (ObjectTransform *) LMemDerefHandles(OptrToHandle(o), ch);
+}
+
+/***********************************************************************
+ *		GrObjDoHitDetectionOnAllHandles
+ ***********************************************************************
+ * Is point (PARENT) on one of the selection handles?  The move handle
+ * is skipped if locks has GOL_MOVE and the object has the move lock;
+ * the resize/rotate handles if locks has GOL_RESIZE or GOL_ROTATE and
+ * the object has that lock.  The handles are placed through a
+ * window-less gstate with the normal transform.
+ */
+Boolean
+GrObjDoHitDetectionOnAllHandles(optr oself, const PointDWFixed *point,
+				GrObjLocks locks,
+				GrObjHandleSpecification *hit)
+{
+    static const GrObjHandleSpecification transformHandles[] = {
+	HANDLE_LEFT_TOP, HANDLE_RIGHT_TOP, HANDLE_RIGHT_BOTTOM,
+	HANDLE_LEFT_BOTTOM, HANDLE_MIDDLE_TOP, HANDLE_MIDDLE_BOTTOM,
+	HANDLE_RIGHT_MIDDLE, HANDLE_LEFT_MIDDLE
+    };
+    LineWidthAndHandleDims dims;
+    GStateHandle convert;
+    GrObjLocks set;
+    Boolean found = FALSE;
+    word i;
+
+    ECGrObjCheckLMemObject(oself);
+    dims = GrObjGetCurrentHandleSize(OptrToHandle(oself));
+
+    convert = GrCreateState(0);
+    GrObjApplyNormalTransform(oself, convert);
+
+    set = GrObjInstOf(oself)->GOI_locks & locks;
+    if (!(set & GOL_MOVE) &&
+	GrObjHitDetectOneHandleConvertGState(oself, HANDLE_MOVE, point,
+					     dims.LWAHD_handleWidth,
+					     dims.LWAHD_handleHeight,
+					     convert)) {
+	*hit = HANDLE_MOVE;
+	found = TRUE;
+    } else if (!(set & (GOL_RESIZE | GOL_ROTATE))) {
+	for (i = 0; i < sizeof(transformHandles) /
+		 sizeof(transformHandles[0]); i++) {
+	    if (GrObjHitDetectOneHandleConvertGState(oself,
+						transformHandles[i], point,
+						dims.LWAHD_handleWidth,
+						dims.LWAHD_handleHeight,
+						convert)) {
+		*hit = transformHandles[i];
+		found = TRUE;
+		break;
+	    }
+	}
+    }
+    GrDestroyState(convert);
+    return found;
+}
+
+/***********************************************************************
+ *		GrObjHitDetectOneHandleConvertGState
+ ***********************************************************************
+ * Is point (PARENT) on the handle spec?  The handle's location goes
+ * from OBJECT to PARENT through convertGState.
+ */
+Boolean
+GrObjHitDetectOneHandleConvertGState(optr oself,
+				     GrObjHandleSpecification spec,
+				     const PointDWFixed *point,
+				     byte handleWidth, byte handleHeight,
+				     GStateHandle convertGState)
+{
+    PointDWFixed handle;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetNormalPARENTHandleCoordsConvertGState(oself, spec, &handle,
+						  convertGState);
+    return GrObjHitDetectOneSquareHandle(&handle, point, handleWidth,
+					 handleHeight);
+}
+
+/***********************************************************************
+ *		GrObjHitDetectOneHandle
+ ***********************************************************************
+ * Is point (PARENT) on the handle spec?  (No caller in the asm.)
+ */
+Boolean
+GrObjHitDetectOneHandle(optr oself, GrObjHandleSpecification spec,
+			const PointDWFixed *point, byte handleWidth,
+			byte handleHeight)
+{
+    PointDWFixed handle;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetNormalPARENTHandleCoords(oself, spec, &handle);
+    return GrObjHitDetectOneSquareHandle(&handle, point, handleWidth,
+					 handleHeight);
+}
+
+/*
+ * The compare of the asm (cmp int.high / jg, jl; cmp int.low / jg, jl;
+ * cmp frac / ja, jb): the high int word and also the low int word
+ * signed, the fraction unsigned.  -1, 0, 1.
+ */
+static int
+HandleCmp(const DWFixed *a, const DWFixed *b)
+{
+    sword ah = (sword) (word) ((dword) a->DWF_int >> 16);
+    sword bh = (sword) (word) ((dword) b->DWF_int >> 16);
+    sword al = (sword) (word) a->DWF_int;
+    sword bl = (sword) (word) b->DWF_int;
+
+    if (ah != bh)
+	return ah < bh ? -1 : 1;
+    if (al != bl)
+	return al < bl ? -1 : 1;
+    if (a->DWF_frac != b->DWF_frac)
+	return a->DWF_frac < b->DWF_frac ? -1 : 1;
+    return 0;
+}
+
+/* half the handle size as a DWFixed (an odd size gets 1/2) */
+static void
+HalfHandleSize(byte size, DWFixed *half)
+{
+    half->DWF_int = size >> 1;
+    half->DWF_frac = (size & 1) ? 0x8000 : 0;
+}
+
+/***********************************************************************
+ *		GrObjHitDetectOneSquareHandle
+ ***********************************************************************
+ * Is the click on the square handle at *handle (both PARENT)?
+ * *handle becomes the deltas handle - click.  A click exactly half a
+ * handle to the right or below is not on it.
+ */
+static Boolean
+GrObjHitDetectOneSquareHandle(PointDWFixed *handle,
+			      const PointDWFixed *click, byte handleWidth,
+			      byte handleHeight)
+{
+    DWFixed half;
+
+    GrObjPDFSub(handle, click);
+
+    /* to the left, to the right */
+    HalfHandleSize(handleWidth, &half);
+    if (HandleCmp(&handle->PDF_x, &half) > 0)
+	return FALSE;
+    GrObjDWFNeg(&half);
+    if (HandleCmp(&handle->PDF_x, &half) <= 0)
+	return FALSE;
+
+    /* above, below */
+    HalfHandleSize(handleHeight, &half);
+    if (HandleCmp(&handle->PDF_y, &half) > 0)
+	return FALSE;
+    GrObjDWFNeg(&half);
+    return HandleCmp(&handle->PDF_y, &half) > 0;
+}
+
+/***********************************************************************
+ *		GrObjDrawSelectedHandles
+ ***********************************************************************
+ * Draw the nine selection handles of the object (corners, move handle,
+ * middles) in the desired handle size.
+ */
+void
+GrObjDrawSelectedHandles(optr oself, GStateHandle gstate)
+{
+    static const GrObjHandleSpecification handles[] = {
+	HANDLE_LEFT_TOP, HANDLE_RIGHT_TOP, HANDLE_RIGHT_BOTTOM,
+	HANDLE_LEFT_BOTTOM, HANDLE_MOVE, HANDLE_MIDDLE_TOP,
+	HANDLE_MIDDLE_BOTTOM, HANDLE_RIGHT_MIDDLE, HANDLE_LEFT_MIDDLE
+    };
+    byte size;
+    GStateHandle convert;
+    word i;
+
+    ECGrObjCheckLMemObject(oself);
+    size = GrObjGetDesiredHandleSize(OptrToHandle(oself));
+
+    convert = GrCreateState(0);
+    GrObjApplyNormalTransform(oself, convert);
+    for (i = 0; i < sizeof(handles) / sizeof(handles[0]); i++)
+	GrObjDrawOneHandleConvertGState(oself, handles[i], gstate, size,
+					convert);
+    GrDestroyState(convert);
+}
+
+/***********************************************************************
+ *		GrObjDrawOneHandle
+ ***********************************************************************
+ * Draw one selection handle (public; the C stub passed handleWidth and
+ * handleHeight as the asm's bl, bh: only the width, the desired handle
+ * size, picks the region).
+ */
+void _pascal
+GrObjDrawOneHandle(optr grobjOD, GrObjHandleSpecification handleSpec,
+		   GStateHandle gstate, word handleWidth, word handleHeight)
+{
+    PointDWFixed center;
+
+    (void) handleHeight;
+    ECGrObjCheckLMemObject(grobjOD);
+    GrObjGetNormalPARENTHandleCoords(grobjOD, handleSpec, &center);
+    if (!handleSpec || handleSpec == (GOHS_HANDLE_LEFT | GOHS_HANDLE_TOP |
+				      GOHS_HANDLE_RIGHT |
+				      GOHS_HANDLE_BOTTOM))
+	GrObjDrawOneMoveHandle(gstate, &center, (byte) handleWidth);
+    else
+	GrObjDrawOneSquareHandle(gstate, &center, (byte) handleWidth);
+}
+
+/***********************************************************************
+ *		GrObjDrawOneHandleConvertGState
+ ***********************************************************************
+ * The same with the handle placed through convertGState.
+ */
+static void
+GrObjDrawOneHandleConvertGState(optr oself, GrObjHandleSpecification spec,
+				GStateHandle gstate, byte handleSize,
+				GStateHandle convertGState)
+{
+    PointDWFixed center;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjGetNormalPARENTHandleCoordsConvertGState(oself, spec, &center,
+						  convertGState);
+    if (!spec || spec == (GOHS_HANDLE_LEFT | GOHS_HANDLE_TOP |
+			  GOHS_HANDLE_RIGHT | GOHS_HANDLE_BOTTOM))
+	GrObjDrawOneMoveHandle(gstate, &center, handleSize);
+    else
+	GrObjDrawOneSquareHandle(gstate, &center, handleSize);
+}
+
+/***********************************************************************
+ *		The handle regions
+ ***********************************************************************/
+#define RV(v)	((Region) (v))
+
+static const Region SmallSquareHandleRegion[] = {
+    RV(-2), RV(-2), 2, 2,			/* the "vis" bounds */
+    RV(-3), EOREGREC,
+    2, RV(-2), 2, EOREGREC,
+    EOREGREC
+};
+
+static const Region MediumSquareHandleRegion[] = {
+    RV(-4), RV(-4), 4, 4,
+    RV(-5), EOREGREC,
+    4, RV(-4), 4, EOREGREC,
+    EOREGREC
+};
+
+static const Region LargeSquareHandleRegion[] = {
+    RV(-6), RV(-6), 6, 6,
+    RV(-7), EOREGREC,
+    6, RV(-6), 6, EOREGREC,
+    EOREGREC
+};
+
+static const Region SmallMoveHandleRegion[] = {
+    RV(-4), RV(-4), 4, 4,
+    RV(-3), EOREGREC,
+    RV(-2), 0, 0, EOREGREC,
+    RV(-1), RV(-1), 1, EOREGREC,
+    0, RV(-2), 2, EOREGREC,
+    1, RV(-1), 1, EOREGREC,
+    2, 0, 0, EOREGREC,
+    EOREGREC
+};
+
+static const Region MediumMoveHandleRegion[] = {
+    RV(-4), RV(-4), 4, 4,
+    RV(-5), EOREGREC,
+    RV(-4), 0, 0, EOREGREC,
+    RV(-3), RV(-1), 1, EOREGREC,
+    RV(-2), RV(-2), 2, EOREGREC,
+    RV(-1), RV(-3), 3, EOREGREC,
+    0, RV(-4), 4, EOREGREC,
+    1, RV(-3), 3, EOREGREC,
+    2, RV(-2), 2, EOREGREC,
+    3, RV(-1), 1, EOREGREC,
+    4, 0, 0, EOREGREC,
+    EOREGREC
+};
+
+static const Region LargeMoveHandleRegion[] = {
+    RV(-6), RV(-6), 6, 6,
+    RV(-7), EOREGREC,
+    RV(-6), 0, 0, EOREGREC,
+    RV(-5), RV(-1), 1, EOREGREC,
+    RV(-4), RV(-2), 2, EOREGREC,
+    RV(-3), RV(-3), 3, EOREGREC,
+    RV(-2), RV(-4), 4, EOREGREC,
+    RV(-1), RV(-5), 5, EOREGREC,
+    0, RV(-6), 6, EOREGREC,
+    1, RV(-5), 5, EOREGREC,
+    2, RV(-4), 4, EOREGREC,
+    3, RV(-3), 3, EOREGREC,
+    4, RV(-2), 2, EOREGREC,
+    5, RV(-1), 1, EOREGREC,
+    6, 0, 0, EOREGREC,
+    EOREGREC
+};
+
+/* handleRegionTable: medium, small, large square, then the move ones */
+static const Region * const handleRegionTable[] = {
+    MediumSquareHandleRegion,
+    SmallSquareHandleRegion,
+    LargeSquareHandleRegion,
+    MediumMoveHandleRegion,		/* firstMoveHandle */
+    SmallMoveHandleRegion,
+    LargeMoveHandleRegion
+};
+#define FIRST_MOVE_HANDLE	3
+
+/* the table index for a desired handle size: medium, small, else
+ * large */
+static word
+HandleSizeIndex(byte handleSize)
+{
+    if (handleSize == MEDIUM_DESIRED_HANDLE_SIZE)
+	return 0;
+    if (handleSize == SMALL_DESIRED_HANDLE_SIZE)
+	return 1;
+    return 2;
+}
+
+/***********************************************************************
+ *		GrObjDrawOneSquareHandle
+ ***********************************************************************/
+static void
+GrObjDrawOneSquareHandle(GStateHandle gstate, const PointDWFixed *center,
+			 byte handleSize)
+{
+    GrObjDrawHandleCommon(gstate, center, HandleSizeIndex(handleSize));
+}
+
+/***********************************************************************
+ *		GrObjDrawOneMoveHandle
+ ***********************************************************************/
+static void
+GrObjDrawOneMoveHandle(GStateHandle gstate, const PointDWFixed *center,
+		       byte handleSize)
+{
+    GrObjDrawHandleCommon(gstate, center,
+			  FIRST_MOVE_HANDLE + HandleSizeIndex(handleSize));
+}
+
+/***********************************************************************
+ *		GrObjDrawHandleCommon
+ ***********************************************************************
+ * Draw region index of handleRegionTable centered on *center: the
+ * gstate translated there (the 32-bit int part, then the fraction),
+ * the region drawn at 0, 0, the translations undone.
+ */
+static void
+GrObjDrawHandleCommon(GStateHandle gstate, const PointDWFixed *center,
+		      word index)
+{
+    sdword xInt = center->PDF_x.DWF_int, yInt = center->PDF_y.DWF_int;
+    word xFrac = center->PDF_x.DWF_frac, yFrac = center->PDF_y.DWF_frac;
+
+    GrApplyTranslationDWord(gstate, xInt, yInt);
+    GrApplyTranslation(gstate, (WWFixedAsDWord) xFrac,
+		       (WWFixedAsDWord) yFrac);
+    GrDrawRegion(gstate, 0, 0, handleRegionTable[index], 0, 0);
+    GrApplyTranslation(gstate, 0u - (WWFixedAsDWord) xFrac,
+		       0u - (WWFixedAsDWord) yFrac);
+    GrApplyTranslationDWord(gstate, (sdword) (0u - (dword) xInt),
+			    (sdword) (0u - (dword) yInt));
+}
+
+/***********************************************************************
+ *		GrObjGetNormalDOCUMENTHandleCoords
+ *		GrObjGetSpriteDOCUMENTHandleCoords
+ ***********************************************************************
+ * The handle spec in DOCUMENT coordinates through the normal / sprite
+ * transform: the object must not be in a group (then its PARENT is
+ * the DOCUMENT).
+ */
+void
+GrObjGetNormalDOCUMENTHandleCoords(optr oself, GrObjHandleSpecification spec,
+				   PointDWFixed *point)
+{
+    ECGrObjCheckLMemObject(oself);
+    EC_ERROR_IF(GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP,
+		OBJECT_CANNOT_BE_IN_A_GROUP);
+    GrObjOTGetDOCUMENTHandleCoords(NormalOT(oself), spec,
+				   point);
+}
+
+void
+GrObjGetSpriteDOCUMENTHandleCoords(optr oself, GrObjHandleSpecification spec,
+				   PointDWFixed *point)
+{
+    ECGrObjCheckLMemObject(oself);
+    EC_ERROR_IF(GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP,
+		OBJECT_CANNOT_BE_IN_A_GROUP);
+    GrObjOTGetDOCUMENTHandleCoords(SpriteOT(oself), spec,
+				   point);
+}
+
+static void
+GrObjOTGetDOCUMENTHandleCoords(const ObjectTransform *ot,
+			       GrObjHandleSpecification spec,
+			       PointDWFixed *point)
+{
+    GrObjOTGetPARENTHandleCoords(ot, spec, point);
+}
+
+/* the OBJECT handle coordinates sign-extended into a PointDWFixed */
+static void
+HandleOBJECTToDWF(WWFixed x, WWFixed y, PointDWFixed *point)
+{
+    point->PDF_x.DWF_int = x.WWF_int;
+    point->PDF_x.DWF_frac = x.WWF_frac;
+    point->PDF_y.DWF_int = y.WWF_int;
+    point->PDF_y.DWF_frac = y.WWF_frac;
+}
+
+/***********************************************************************
+ *		GrObjGetNormalPARENTHandleCoordsConvertGState
+ ***********************************************************************
+ * The handle spec in PARENT coordinates, from OBJECT through
+ * convertGState.
+ */
+static void
+GrObjGetNormalPARENTHandleCoordsConvertGState(optr oself,
+					      GrObjHandleSpecification spec,
+					      PointDWFixed *point,
+					      GStateHandle convertGState)
+{
+    WWFixed x, y;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTGetOBJECTHandleCoords(NormalOT(oself), spec, &x,
+				 &y);
+    HandleOBJECTToDWF(x, y, point);
+    GrTransformDWFixed(convertGState, point);
+}
+
+/***********************************************************************
+ *		GrObjGetNormalPARENTHandleCoords
+ *		GrObjGetSpritePARENTHandleCoords
+ ***********************************************************************/
+void
+GrObjGetNormalPARENTHandleCoords(optr oself, GrObjHandleSpecification spec,
+				 PointDWFixed *point)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTGetPARENTHandleCoords(NormalOT(oself), spec,
+				 point);
+}
+
+/* (no caller in the asm) */
+void
+GrObjGetSpritePARENTHandleCoords(optr oself, GrObjHandleSpecification spec,
+				 PointDWFixed *point)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjOTGetPARENTHandleCoords(SpriteOT(oself), spec,
+				 point);
+}
+
+/***********************************************************************
+ *		GrObjOTGetPARENTHandleCoords
+ ***********************************************************************
+ * The handle spec of ot in PARENT coordinates (OBJECT through ot).
+ */
+void
+GrObjOTGetPARENTHandleCoords(const ObjectTransform *ot,
+			     GrObjHandleSpecification spec,
+			     PointDWFixed *point)
+{
+    WWFixed x, y;
+
+    GrObjOTGetOBJECTHandleCoords(ot, spec, &x, &y);
+    HandleOBJECTToDWF(x, y, point);
+    GrObjOTConvertOBJECTToPARENT(ot, point);
+}
+
+/***********************************************************************
+ *		GrObjOTGetOBJECTHandleCoords
+ ***********************************************************************
+ * The handle spec of ot in OBJECT coordinates: from the center (0, 0)
+ * half the width (sar) to the left and/or right, half the height up
+ * and/or down, in 32-bit WWFixed arithmetic.
+ */
+static void
+GrObjOTGetOBJECTHandleCoords(const ObjectTransform *ot,
+			     GrObjHandleSpecification spec, WWFixed *x,
+			     WWFixed *y)
+{
+    sdword vx = 0, vy = 0;
+    sdword halfW = GrObjWWFToI(ot->OT_width) >> 1;
+    sdword halfH = GrObjWWFToI(ot->OT_height) >> 1;
+
+    if (spec & GOHS_HANDLE_LEFT)
+	vx = (sdword) ((dword) vx - (dword) halfW);
+    if (spec & GOHS_HANDLE_RIGHT)
+	vx = (sdword) ((dword) vx + (dword) halfW);
+    if (spec & GOHS_HANDLE_TOP)
+	vy = (sdword) ((dword) vy - (dword) halfH);
+    if (spec & GOHS_HANDLE_BOTTOM)
+	vy = (sdword) ((dword) vy + (dword) halfH);
+    *x = GrObjWWFFromI(vx);
+    *y = GrObjWWFFromI(vy);
+}

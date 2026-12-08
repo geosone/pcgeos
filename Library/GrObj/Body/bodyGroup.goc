@@ -1,0 +1,603 @@
+/*
+ * bodyGroup.goc -- after bodyGroup.asm: grouping and ungrouping the
+ * selected objects, paste inside (each selected object made a group the
+ * clipboard is pasted into), the check that the paste and the selection
+ * overlap, and the transfer item format table the body pastes from
+ * (BigFourTransferItemFormatTable, GrObjBodyCallTransferItemFormatRoutine;
+ * bodyTransfer.goc uses them too).
+ */
+@include "grobjInt.goh"
+
+/***********************************************************************
+ *		Ungrouping
+ ***********************************************************************/
+
+/*
+ * GrObjBodyUnGroupAGroup: every child of the group handed back to the
+ * body (MSG_GB_TRANSFER_GROBJ_FROM_GROUP through the group's call back
+ * message, at the group's place in the draw list), then the group
+ * destroyed.
+ */
+static void
+GrObjBodyUnGroupAGroup(optr body, optr group)
+{
+    CallBackMessageData d;
+    DrawOrderAndReverseDrawOrder pos = {0, 0};
+
+    ECGrObjBodyCheckLMemObject(body);
+    ECGroupCheckLMemOD(group);
+
+    memset(&d, 0, sizeof(d));
+    d.CBMD_callBackOD = body;
+    d.CBMD_callBackMessage = MSG_GB_TRANSFER_GROBJ_FROM_GROUP;
+    (void) @call body::MSG_GB_FIND_GROBJ(&pos, group);
+    d.CBMD_extraData1 = pos.DOARDO_drawOrder | GOBAGOF_DRAW_LIST_POSITION;
+    (void) @call group::MSG_GROUP_PROCESS_ALL_GROBJS_SEND_CALL_BACK_MESSAGE(
+		&d);
+
+    @send group::MSG_GO_CLEAR();
+}
+
+/*
+ * The call back of the group for each child: the child removed from the
+ * group (converted to the group's PARENT system), added to the body at
+ * the group's place (before the group, so this selection walk does not
+ * reach it), a paste inside child freed of its flag and invalidated (it
+ * was clipped), selected without handles; the place moves up one.
+ */
+@extern method GrObjBodyClass, MSG_GB_TRANSFER_GROBJ_FROM_GROUP
+{
+    optr child = callbackData->CBMD_childOD;
+    GrObjAttrFlags attrFlags;
+
+    (void) pself;
+    @send callbackData->CBMD_groupOD::MSG_GROUP_REMOVE_GROBJ(child);
+
+    attrFlags = @call child::MSG_GO_GET_GROBJ_ATTR_FLAGS();
+
+    @call oself::MSG_GB_ADD_GROBJ(child, callbackData->CBMD_extraData1);
+
+    if (attrFlags & GOAF_PASTE_INSIDE) {
+	@send child::MSG_GO_SET_PASTE_INSIDE(FALSE);
+	@send child::MSG_GO_INVALIDATE();
+    }
+
+    @send child::MSG_GO_BECOME_SELECTED(HUM_MANUAL);
+
+    callbackData->CBMD_extraData1++;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GBMarkBusyNoSuspend, GBMarkNotBusyNoUnsuspend
+ ***********************************************************************
+ * MSG_GEN_APPLICATION_MARK_BUSY / _NOT_BUSY only (GenCallApplication:
+ * nothing without an application object).
+ */
+static void
+GBMarkBusyNoSuspend(optr body)
+{
+    optr app = GeodeGetAppObject(0);
+
+    ECGrObjBodyCheckLMemObject(body);
+    (void) body;
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_BUSY();
+}
+
+static void
+GBMarkNotBusyNoUnsuspend(optr body)
+{
+    optr app = GeodeGetAppObject(0);
+
+    ECGrObjBodyCheckLMemObject(body);
+    (void) body;
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/***********************************************************************
+ *		Grouping
+ ***********************************************************************/
+
+/*
+ * GrObjBodyAddSelectedGrObjsToGroupCB: the child (not group locked)
+ * released, removed from the body (MSG_GB_REMOVE_GROBJ: not invalidated)
+ * and added last to the group (cbData: its optr) with its center taken
+ * as relative (the group's center is 0,0).
+ */
+static Boolean
+GrObjBodyAddSelectedGrObjsToGroupCB(optr body, optr child, void *cbData)
+{
+    optr group = *(optr *) cbData;
+
+    if (GrObjInstOf(child)->GOI_locks & GOL_GROUP)
+	return FALSE;
+
+    @call child::MSG_GO_RELEASE_EXCLS();
+    @call body::MSG_GB_REMOVE_GROBJ(child);
+    @send group::MSG_GROUP_ADD_GROBJ(child, GAGOF_LAST | GAGOF_RELATIVE);
+    return FALSE;
+}
+
+static void
+GrObjBodyAddSelectedGrObjsToGroup(optr body, optr group)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodyAddSelectedGrObjsToGroupCB, &group);
+}
+
+/*
+ * GrObjBodyGroupObjectWithItselfCB: a group made for the selected child
+ * at its place, added and selected before it (so the selection walk does
+ * not reach the group: it is valid, or it would not join the selection
+ * list), the child moved into it, the group expanded to it.
+ */
+static Boolean
+GrObjBodyGroupObjectWithItselfCB(optr body, optr child, void *cbData)
+{
+    DrawOrderAndReverseDrawOrder pos = {0, 0};
+    optr group;
+
+    (void) cbData;
+    (void) @call body::MSG_GB_FIND_GROBJ(&pos, child);
+
+    group = @call body::MSG_GB_INSTANTIATE_GROBJ(&GroupClass);
+    @send group::MSG_GROUP_INITIALIZE();
+
+    @call body::MSG_GB_ADD_GROBJ(group,
+		pos.DOARDO_drawOrder | GOBAGOF_DRAW_LIST_POSITION);
+
+    @send group::MSG_GO_NOTIFY_GROBJ_VALID();
+    @send group::MSG_GO_BECOME_SELECTED(HUM_MANUAL);
+
+    (void) GrObjBodyAddSelectedGrObjsToGroupCB(body, child, &group);
+
+    @send group::MSG_GROUP_EXPAND();
+    return FALSE;
+}
+
+static void
+GrObjBodyGroupSelectedObjectsWithThemselves(optr body)
+{
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodyGroupObjectWithItselfCB, NULL);
+}
+
+/*
+ * GrObjBodyPasteInsideSelectedGroupCB: the paste call back made the
+ * group (so that it takes each pasted object as a paste inside child),
+ * then MSG_GB_PASTE.  Objects that are not groups (group locked ones)
+ * are skipped.
+ */
+static Boolean
+GrObjBodyPasteInsideSelectedGroupCB(optr body, optr child, void *cbData)
+{
+    (void) cbData;
+    if (!ObjIsObjectInClass(child, &GroupClass))
+	return FALSE;
+    GrObjBodySetPasteCallBack(body, child,
+			      MSG_GROUP_PASTE_CALL_BACK_FOR_PASTE_INSIDE);
+    @call body::MSG_GB_PASTE();
+    return FALSE;
+}
+
+static void
+GrObjBodyPasteInsideSelectedGroups(optr body)
+{
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodyPasteInsideSelectedGroupCB, NULL);
+}
+
+/***********************************************************************
+ *		GrObjBodyPasteInside
+ ***********************************************************************/
+
+static Boolean GrObjBodyCheckForPasteInsideOverlapError(optr body);
+
+@extern method GrObjBodyClass, MSG_GB_PASTE_INSIDE
+{
+    struct { GStateHandle gstate; } dh;
+
+    (void) pself;
+
+    /* no groups with group locked objects (nor trouble when all the
+     * selected objects are group locked) */
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_DESELECT_IF_GROUP_LOCK_SET));
+
+    if (!GrObjBodyGetNumSelectedGrObjs(oself))
+	return;
+
+    if (GrObjBodyCheckForPasteInsideOverlapError(oself)) {
+	GrObjBodyStandardError(@pasteInsideOverlapErrorString);
+	return;
+    }
+
+    GBMarkBusyNoSuspend(oself);
+    GrObjGlobalStartUndoChain(oself, @pasteInsideString);
+    @call oself::MSG_META_SUSPEND();
+
+    GrObjBodyGroupSelectedObjectsWithThemselves(oself);
+    GrObjBodyPasteInsideSelectedGroups(oself);
+
+    /* unsuspended before the invalidation, so that the new groups have
+     * their size by then; WITH_UNDO so that undoing redraws */
+    @call oself::MSG_META_UNSUSPEND();
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_INVALIDATE_WITH_UNDO));
+
+    /* the handles of the groups now (not when they were selected: the
+     * pasted objects would have drawn over them) */
+    dh.gstate = 0;
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES, &dh));
+
+    GrObjGlobalEndUndoChain();
+    GBMarkNotBusyNoUnsuspend(oself);
+}
+
+/***********************************************************************
+ *		GrObjBodyGroupSelectedGrObjs
+ ***********************************************************************/
+
+/* GrObjBodyGroupSelectedGrObjsLow: a group at the place of the highest
+ * selected child with the selected objects in it; returns it */
+static optr
+GrObjBodyGroupSelectedGrObjsLow(optr body)
+{
+    optr group;
+    word drawPos = 0, reversePos = 0;
+
+    ECGrObjBodyCheckLMemObject(body);
+
+    group = @call body::MSG_GB_INSTANTIATE_GROBJ(&GroupClass);
+    @send group::MSG_GROUP_INITIALIZE();
+
+    (void) GrObjBodyGetHighestSelectedChildPosition(body, &drawPos,
+						    &reversePos);
+    @call body::MSG_GB_ADD_GROBJ(group,
+		drawPos | GOBAGOF_DRAW_LIST_POSITION);
+
+    GrObjBodyAddSelectedGrObjsToGroup(body, group);
+
+    @send group::MSG_GROUP_EXPAND();
+    return group;
+}
+
+@extern method GrObjBodyClass, MSG_GB_GROUP_SELECTED_GROBJS
+{
+    optr group;
+
+    (void) pself;
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_DESELECT_IF_GROUP_LOCK_SET));
+
+    if (!GrObjBodyGetNumSelectedGrObjs(oself))
+	return;
+
+    /* all of them must fit in a group (not reported) */
+    if (!GrObjBodyCheckBoundsOfSelectedGrObjs(oself, MAX_OBJECT_DIMENSION))
+	return;
+
+    GBMarkBusy(oself);
+    GrObjGlobalStartUndoChain(oself, @groupString);
+    @call oself::MSG_META_SUSPEND();
+
+    group = GrObjBodyGroupSelectedGrObjsLow(oself);
+
+    @send group::MSG_GO_NOTIFY_GROBJ_VALID();
+    @send group::MSG_GO_BECOME_SELECTED(HUM_NOW);
+
+    @call oself::MSG_META_UNSUSPEND();
+    GrObjGlobalEndUndoChain();
+    GBMarkNotBusy(oself);
+}
+
+/***********************************************************************
+ *		GrObjBodyCheckBoundsOfSelectedGrObjs
+ ***********************************************************************/
+Boolean
+GrObjBodyCheckBoundsOfSelectedGrObjs(optr body, word maxDim)
+{
+    RectDWFixed r;
+
+    GrObjBodyGetDWFBoundsOfSelectedGrObjs(body, &r);
+    return GrObjGlobalCheckWWFixedDimensionsOfRectDWFixed(&r,
+		GrObjWWFFromI((sdword) ((dword) maxDim << 16)));
+}
+
+/***********************************************************************
+ *		GrObjBodyUnGroupSelectedGroups
+ ***********************************************************************/
+
+static Boolean
+GrObjBodyUnGroupSelectedGroupsCB(optr body, optr child, void *cbData)
+{
+    (void) cbData;
+    if (!@call child::MSG_GO_UNGROUPABLE())
+	return FALSE;
+    GrObjBodyUnGroupAGroup(body, child);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_UNGROUP_SELECTED_GROUPS
+{
+    struct { GStateHandle gstate; } dh;
+
+    (void) pself;
+    GBMarkBusy(oself);
+    GrObjGlobalStartUndoChain(oself, @ungroupString);
+    @call oself::MSG_META_SUSPEND();
+
+    GrObjBodyProcessSelectedGrObjsCommonCB(oself,
+		GrObjBodyUnGroupSelectedGroupsCB, NULL);
+
+    /* the handles of the children that just joined the selection */
+    dh.gstate = BodyInstOf(oself)->GBI_graphicsState;
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES, &dh));
+
+    @call oself::MSG_META_UNSUSPEND();
+    GrObjGlobalEndUndoChain();
+    GBMarkNotBusy(oself);
+}
+
+/***********************************************************************
+ *		The transfer item formats
+ ***********************************************************************/
+
+const GrObjTransferFormat BigFourTransferItemFormatTable[
+						GROBJ_BIG_FOUR_FORMATS] = {
+    {MANUFACTURER_ID_GEOWORKS, CIF_GROBJ},
+    {MANUFACTURER_ID_GEOWORKS, CIF_BITMAP},
+    {MANUFACTURER_ID_GEOWORKS, CIF_TEXT},
+    {MANUFACTURER_ID_GEOWORKS, CIF_GRAPHICS_STRING}
+};
+
+Boolean
+GrObjBodyCallTransferItemFormatRoutine(optr body, VMFileHandle file,
+		VMBlockHandle header, const GrObjTransferFormat *formats,
+		word numFormats, GrObjTransferFormatFunc *const *routines,
+		void *data, word *result)
+{
+    ClipboardRequestArgs a;
+    word i;
+
+    for (i = 0; i < numFormats; i++) {
+	memset(&a, 0, sizeof(a));
+	ClipboardRequestItemFormat(
+		FormatIDFromManufacturerAndType(formats[i].GOTF_manufacturer,
+						formats[i].GOTF_format),
+		BlockIDFromFileAndBlock(file, header), &a);
+	if (VMCHAIN_GET_VM_BLOCK(a.CRA_data)) {
+	    *result = routines[i](body, a.CRA_file,
+				  VMCHAIN_GET_VM_BLOCK(a.CRA_data),
+				  a.CRA_extra1, a.CRA_extra2, data);
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		The paste inside overlap check
+ ***********************************************************************/
+
+/* GrObjBodyAddPastePointToRectDWord: the paste point's integer parts
+ * added to the sides of *rect */
+static void
+GrObjBodyAddPastePointToRectDWord(optr body, RectDWord *rect)
+{
+    PointDWFixed p;
+
+    (void) GrObjBodyGetPastePoint(body, &p);
+    rect->RD_left = (sdword) ((dword) rect->RD_left +
+			      (dword) p.PDF_x.DWF_int);
+    rect->RD_right = (sdword) ((dword) rect->RD_right +
+			       (dword) p.PDF_x.DWF_int);
+    rect->RD_top = (sdword) ((dword) rect->RD_top +
+			     (dword) p.PDF_y.DWF_int);
+    rect->RD_bottom = (sdword) ((dword) rect->RD_bottom +
+				(dword) p.PDF_y.DWF_int);
+}
+
+/* the dword halved (sardw) */
+static sdword
+BodySarDW(sdword v)
+{
+    return (sdword) (v < 0 ? ~(~(dword) v >> 1) : (dword) v >> 1);
+}
+
+/* the paste of the GrObj format: its size (GOTBH_size of the DOS16
+ * header) centered on 0,0, at the paste point */
+static void
+GrObjBodyGetRectDWordBoundsOfGrObjPaste(optr body, VMFileHandle file,
+					VMBlockHandle block, RectDWord *rect)
+{
+    MemHandle mh;
+    const GrObjTransferBlockHeaderDOS16 *h;
+    sdword half;
+
+    ECGrObjBodyCheckLMemObject(body);
+    h = VMLock(file, block, &mh);
+    half = BodySarDW(h->GOTBH_sizeX);
+    rect->RD_right = half;
+    rect->RD_left = (sdword) (0u - (dword) half);
+    half = BodySarDW(h->GOTBH_sizeY);
+    rect->RD_bottom = half;
+    rect->RD_top = (sdword) (0u - (dword) half);
+    GrObjBodyAddPastePointToRectDWord(body, rect);
+    VMUnlock(mh);
+}
+
+/* the gstring's bounds centered on 0,0, at the paste point */
+static void
+GrObjBodyGetRectDWordBoundsOfGStringPaste(optr body, VMFileHandle file,
+					  VMBlockHandle block,
+					  RectDWord *rect)
+{
+    GStateHandle gs;
+    sdword c;
+
+    ECGrObjBodyCheckLMemObject(body);
+    gs = GrLoadGString(file, GST_VMEM, block);
+    (void) GrGetGStringBoundsDWord(gs, 0, 0, rect);
+
+    c = BodySarDW((sdword) ((dword) rect->RD_right +
+			    (dword) rect->RD_left));
+    rect->RD_right = (sdword) ((dword) rect->RD_right - (dword) c);
+    rect->RD_left = (sdword) ((dword) rect->RD_left - (dword) c);
+    c = BodySarDW((sdword) ((dword) rect->RD_bottom +
+			    (dword) rect->RD_top));
+    rect->RD_bottom = (sdword) ((dword) rect->RD_bottom - (dword) c);
+    rect->RD_top = (sdword) ((dword) rect->RD_top - (dword) c);
+
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    GrObjBodyAddPastePointToRectDWord(body, rect);
+}
+
+/*
+ * The bitmap's size centered on 0,0, at the paste point.  Kept quirk:
+ * the halves are 16 bits (sar of the word) with the high words 0 and
+ * ffffh written as constants (a half of 0 gives left/top -65536).
+ */
+static void
+GrObjBodyGetRectDWordBoundsOfBitmapPaste(optr body, VMFileHandle file,
+					 VMBlockHandle block,
+					 RectDWord *rect)
+{
+    XYValueAsDWord size;
+    word w, h;
+
+    ECGrObjBodyCheckLMemObject(body);
+    size = GrGetHugeBitmapSize(file, block);
+    w = (word) ((sword) DWORD_X(size) >> 1);
+    h = (word) ((sword) DWORD_Y(size) >> 1);
+    rect->RD_right = (sdword) (dword) w;
+    rect->RD_left = (sdword) (0xffff0000u | (word) (0u - w));
+    rect->RD_bottom = (sdword) (dword) h;
+    rect->RD_top = (sdword) (0xffff0000u | (word) (0u - h));
+    GrObjBodyAddPastePointToRectDWord(body, rect);
+}
+
+/* 0 if the rectangle of the paste overlaps the selected objects' bounds
+ * (the asm's bp), 1 if not */
+static word
+GrObjBodyCheckOverlapCommon(optr body, const RectDWord *paste)
+{
+    RectDWord sel;
+
+    GrObjBodyGetBoundsOfSelectedGrObjs(body, &sel);
+    return GrObjIsRectDWordOverlappingRectDWord(paste, &sel) ? 0 : 1;
+}
+
+static word
+GrObjBodyCheckForSelectionAndGrObjPasteBoundsOverlap(optr body,
+		VMFileHandle file, VMBlockHandle chain, word extra1,
+		word extra2, void *data)
+{
+    RectDWord r;
+
+    (void) extra1;
+    (void) extra2;
+    (void) data;
+    GrObjBodyGetRectDWordBoundsOfGrObjPaste(body, file, chain, &r);
+    return GrObjBodyCheckOverlapCommon(body, &r);
+}
+
+static word
+GrObjBodyCheckForSelectionAndGStringPasteBoundsOverlap(optr body,
+		VMFileHandle file, VMBlockHandle chain, word extra1,
+		word extra2, void *data)
+{
+    RectDWord r;
+
+    (void) extra1;
+    (void) extra2;
+    (void) data;
+    GrObjBodyGetRectDWordBoundsOfGStringPaste(body, file, chain, &r);
+    return GrObjBodyCheckOverlapCommon(body, &r);
+}
+
+static word
+GrObjBodyCheckForSelectionAndBitmapPasteBoundsOverlap(optr body,
+		VMFileHandle file, VMBlockHandle chain, word extra1,
+		word extra2, void *data)
+{
+    RectDWord r;
+
+    (void) extra1;
+    (void) extra2;
+    (void) data;
+    GrObjBodyGetRectDWordBoundsOfBitmapPaste(body, file, chain, &r);
+    return GrObjBodyCheckOverlapCommon(body, &r);
+}
+
+/*
+ * The text format's extra words are its width (extra1) and height
+ * (extra2); no error if either is 0.  Kept quirk: the asm put the
+ * height across (left, right) and the width down (top, bottom).
+ */
+static word
+GrObjBodyCheckForSelectionAndTextPasteBoundsOverlap(optr body,
+		VMFileHandle file, VMBlockHandle chain, word extra1,
+		word extra2, void *data)
+{
+    RectDWord r;
+    sdword half;
+
+    (void) file;
+    (void) chain;
+    (void) data;
+    ECGrObjBodyCheckLMemObject(body);
+    if (!extra1 || !extra2)
+	return 0;
+
+    half = BodySarDW((sdword) (sword) extra2);
+    r.RD_right = half;
+    r.RD_left = (sdword) (0u - (dword) half);
+    half = BodySarDW((sdword) (sword) extra1);
+    r.RD_bottom = half;
+    r.RD_top = (sdword) (0u - (dword) half);
+    GrObjBodyAddPastePointToRectDWord(body, &r);
+    return GrObjBodyCheckOverlapCommon(body, &r);
+}
+
+static GrObjTransferFormatFunc *const
+PasteInsideOverlapErrorTransferItemFormatRoutineTable[
+						GROBJ_BIG_FOUR_FORMATS] = {
+    GrObjBodyCheckForSelectionAndGrObjPasteBoundsOverlap,
+    GrObjBodyCheckForSelectionAndBitmapPasteBoundsOverlap,
+    GrObjBodyCheckForSelectionAndTextPasteBoundsOverlap,
+    GrObjBodyCheckForSelectionAndGStringPasteBoundsOverlap
+};
+
+/*
+ * GrObjBodyCheckForPasteInsideOverlapError: TRUE (the asm's carry) if
+ * the clipboard is empty, has none of the formats, or its paste would
+ * not overlap the selected objects.
+ */
+static Boolean
+GrObjBodyCheckForPasteInsideOverlapError(optr body)
+{
+    ClipboardQueryArgs q;
+    Boolean error;
+    word result = 0;
+
+    ClipboardQueryItem(TIF_NORMAL, &q);
+    if (!q.CQA_numFormats)
+	error = TRUE;
+    else if (GrObjBodyCallTransferItemFormatRoutine(body,
+		FileFromTransferBlockID(q.CQA_header),
+		BlockFromTransferBlockID(q.CQA_header),
+		BigFourTransferItemFormatTable, GROBJ_BIG_FOUR_FORMATS,
+		PasteInsideOverlapErrorTransferItemFormatRoutineTable,
+		NULL, &result))
+	error = TRUE;
+    else
+	error = result ? TRUE : FALSE;
+    ClipboardDoneWithItem(q.CQA_header);
+    return error;
+}

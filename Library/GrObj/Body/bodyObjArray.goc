@@ -1,0 +1,214 @@
+/*
+ * bodyObjArray.goc -- after bodyObjArray.asm: ObjArrayProcessChildren and
+ * ObjArrayProcessChildrenRV, the objects of a chunk array of optrs (the
+ * selection array, the body list of the attribute manager) handled one
+ * after the other as ObjCompProcessChildren does for a composite, with a
+ * callback or with a message (the asm's OCCC_callBackTable).
+ *
+ * The asm kept the block of the last child locked until the next child
+ * lived elsewhere (lastLockedBlock); here each child's block is locked
+ * around its callback, which comes to the same.  ChunkArrayEnumRV (the
+ * asm's own backwards enumeration) is the loop of the RV form.
+ */
+@include "grobjInt.goh"
+
+/* the asm's ArrayProcessParams: the stack frame of the two routines */
+typedef struct {
+    optr		APP_composite;
+    optr		APP_initialChild;
+    GrObjChildCallback	*APP_callBack;
+    void		*APP_cbData;
+} ArrayProcessParams;
+
+/***********************************************************************
+ *		GrObjChildMessageCB
+ ***********************************************************************
+ * The asm's OCCC_callBackTable (OCCC_save_test ... OCCC_no_save_abort_
+ * after_first): the message called on the child (ObjCallInstanceNoLockES).
+ * *_TEST_ABORT: the reply is the Boolean the asm had in the carry;
+ * OCCT_ABORT_AFTER_FIRST stops after the first child.  The *_DONT_SAVE_
+ * PARAMS types pass the same parameters on (grobjInt.goh, GrObjMessage).
+ * Shared by the body's process-children routines (grobjProto.goh).
+ */
+Boolean
+GrObjChildMessageCB(optr parent, optr child, void *cbData)
+{
+    GrObjChildMessage *d = cbData;
+    const GrObjMessage *m = d->GOCM_message;
+    Boolean abort = FALSE;
+    void *reply = m->GOMD_reply;
+    word replySize = m->GOMD_replySize;
+
+    (void) parent;
+    if ((d->GOCM_callType == OCCT_SAVE_PARAMS_TEST_ABORT ||
+	 d->GOCM_callType == OCCT_DONT_SAVE_PARAMS_TEST_ABORT) && !reply)
+    {
+	reply = &abort;
+	replySize = sizeof(abort);
+    }
+    CObjMessageP(MF_CALL, child, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, reply, replySize);
+    switch (d->GOCM_callType) {
+    case OCCT_SAVE_PARAMS_TEST_ABORT:
+    case OCCT_DONT_SAVE_PARAMS_TEST_ABORT:
+	return *(Boolean *) reply ? TRUE : FALSE;
+    case OCCT_ABORT_AFTER_FIRST:
+	return TRUE;
+    default:
+	return FALSE;
+    }
+}
+
+/***********************************************************************
+ *		GrObjLockedChildCB
+ ***********************************************************************
+ * The callback with the child's block locked (the asm kernel's *ds:si;
+ * the Port32 kernel's ObjCompProcessChildren does not lock it).
+ */
+Boolean
+GrObjLockedChildCB(optr parent, optr child, void *cbData)
+{
+    GrObjLockedChild *c = cbData;
+    MemHandle block = OptrToHandle(child);
+    Boolean stop;
+
+    ObjLockObjBlock(block);
+    stop = c->GOLC_callBack(parent, child, c->GOLC_cbData);
+    MemUnlock(block);
+    return stop;
+}
+
+/***********************************************************************
+ *		ObjArrayProcessChildrenOne
+ ***********************************************************************
+ * ObjArrayProcessChildrenCB for one element: skip the elements before the
+ * initial child (APP_initialChild: an optr to wait for, or with a null
+ * handle the number of elements still to skip in its chunk part), else
+ * call the callback with the child's block locked (the asm's *ds:si).
+ */
+static Boolean
+ObjArrayProcessChildrenOne(ArrayProcessParams *app, optr child)
+{
+    MemHandle block = OptrToHandle(child);
+    Boolean stop;
+
+    if (OptrToChunk(app->APP_initialChild)) {
+	if (!OptrToHandle(app->APP_initialChild)) {
+	    app->APP_initialChild =
+		ConstructOptr(0, OptrToChunk(app->APP_initialChild) - 1);
+	    return FALSE;			/* skipAndDecrement */
+	}
+	if (child != app->APP_initialChild)
+	    return FALSE;			/* skipThisOne */
+	app->APP_initialChild =
+	    ConstructOptr(OptrToHandle(app->APP_initialChild), 0);
+    }
+    ObjLockObjBlock(block);
+    stop = app->APP_callBack(app->APP_composite, child, app->APP_cbData);
+    MemUnlock(block);
+    return stop;
+}
+
+/* ChunkArrayEnum's callback: the element is an optr */
+static Boolean
+ObjArrayProcessChildrenCB(void *element, void *enumData)
+{
+    optr child;
+
+    memcpy(&child, element, sizeof(child));
+    return ObjArrayProcessChildrenOne(enumData, child);
+}
+
+/***********************************************************************
+ *		ObjArrayProcessChildren
+ ***********************************************************************/
+Boolean
+ObjArrayProcessChildren(optr array, optr composite, optr initialChild,
+			GrObjChildCallback *cb, void *cbData)
+{
+    ArrayProcessParams app;
+
+    app.APP_composite = composite;
+    app.APP_initialChild = initialChild;
+    app.APP_callBack = cb;
+    app.APP_cbData = cbData;
+    return ChunkArrayEnum(array, &app, ObjArrayProcessChildrenCB);
+}
+
+/***********************************************************************
+ *		ObjArrayProcessChildrenRV
+ ***********************************************************************
+ * ChunkArrayEnumRV: from the last element to the first; the element is
+ * found again after each callback (it may move the array).  Elements
+ * must have a fixed size (EC error GROBJ_CHUNK_ARRAY_ENUM_RV_CANT_HANDLE_
+ * VARIABLE_SIZED_ELEMENTS).
+ */
+Boolean
+ObjArrayProcessChildrenRV(optr array, optr composite, optr initialChild,
+			  GrObjChildCallback *cb, void *cbData)
+{
+    ArrayProcessParams app;
+    word count, i, size;
+    optr child;
+
+    app.APP_composite = composite;
+    app.APP_initialChild = initialChild;
+    app.APP_callBack = cb;
+    app.APP_cbData = cbData;
+
+#if ERROR_CHECK
+    ECCheckChunkArray(array);
+#endif
+    count = ChunkArrayGetCount(array);
+    if (!count)
+	return FALSE;
+#if ERROR_CHECK
+    EC_ERROR_IF(!((ChunkArrayHeader *) LMemDeref(array))->CAH_elementSize,
+	GROBJ_CHUNK_ARRAY_ENUM_RV_CANT_HANDLE_VARIABLE_SIZED_ELEMENTS);
+#endif
+    i = count;
+    while (i--) {
+	memcpy(&child, ChunkArrayElementToPtr(array, i, &size),
+	       sizeof(child));
+	if (ObjArrayProcessChildrenOne(&app, child)) {
+#if ERROR_CHECK
+	    ECCheckChunkArray(array);
+#endif
+	    return TRUE;
+	}
+    }
+#if ERROR_CHECK
+    ECCheckChunkArray(array);
+#endif
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ObjArrayProcessChildrenMsg, ObjArrayProcessChildrenRVMsg
+ ***********************************************************************
+ * The asm's callback segment 0: callType picks the routine of
+ * OCCC_callBackTable.
+ */
+Boolean
+ObjArrayProcessChildrenMsg(optr array, optr composite, optr initialChild,
+			   ObjCompCallType callType, const GrObjMessage *m)
+{
+    GrObjChildMessage d;
+
+    d.GOCM_callType = callType;
+    d.GOCM_message = m;
+    return ObjArrayProcessChildren(array, composite, initialChild,
+				   GrObjChildMessageCB, &d);
+}
+
+Boolean
+ObjArrayProcessChildrenRVMsg(optr array, optr composite, optr initialChild,
+			     ObjCompCallType callType, const GrObjMessage *m)
+{
+    GrObjChildMessage d;
+
+    d.GOCM_callType = callType;
+    d.GOCM_message = m;
+    return ObjArrayProcessChildrenRV(array, composite, initialChild,
+				     GrObjChildMessageCB, &d);
+}

@@ -1,0 +1,873 @@
+/*
+ * bodySelectionList.goc -- after bodySelectionList.asm: the selection
+ * array (GBI_selectionArray: a chunk array of optrs in a memory block of
+ * its own, kept in draw order): adding and removing objects, passing
+ * messages and callbacks to the selected objects, their bounds, centers
+ * and dimensions, deleting them and changing their depth.
+ *
+ * The selected objects are processed with ObjArrayProcessChildren
+ * (bodyObjArray.goc) with the array's block locked; the callbacks get
+ * the body as their parent (grobjProto.goh, notes 13 and 14).
+ */
+@include "grobjInt.goh"
+
+/***********************************************************************
+ *		The array
+ ***********************************************************************/
+
+Boolean
+GrObjBodySelectionArrayLock(optr body, optr *array)
+{
+    optr sel;
+
+    ECGrObjBodyCheckLMemObject(body);
+    sel = BodyInstOf(body)->GBI_selectionArray;
+    if (!OptrToHandle(sel))
+	return TRUE;
+    if (!MemLock(OptrToHandle(sel)))
+	return TRUE;
+    *array = sel;
+    return FALSE;
+}
+
+void
+GrObjBodyCreateSelectionArray(optr body)
+{
+    MemHandle mh;
+    ChunkHandle ch;
+
+    ECGrObjBodyCheckLMemObject(body);
+    mh = MemAlloc(sizeof(ChunkArrayHeader), HF_DYNAMIC,
+		  HAF_NO_ERR | HAF_LOCK);
+    LMemInitHeap(mh, LMEM_TYPE_GENERAL, 0, sizeof(LMemBlockHeader), 4,
+		 sizeof(ChunkArrayHeader));
+    ch = ChunkArrayCreate(mh, sizeof(optr), 0, OCF_IGNORE_DIRTY);
+    BodyInstOf(body)->GBI_selectionArray = ConstructOptr(mh, ch);
+    MemUnlock(mh);
+}
+
+void
+GrObjBodyDestroySelectionArray(optr body)
+{
+    GrObjBodyInstance *b;
+    MemHandle mh;
+
+    ECGrObjBodyCheckLMemObject(body);
+    b = BodyInstOf(body);
+    mh = OptrToHandle(b->GBI_selectionArray);
+    b->GBI_selectionArray = ConstructOptr(0, OptrToChunk(b->
+							 GBI_selectionArray));
+    if (mh)
+	MemFree(mh);
+}
+
+/* SelectionArrayFindOD: the element holding od, NULL if none */
+static Boolean
+SelectionArrayFindODCB(void *element, void *enumData)
+{
+    void **d = enumData;
+    optr od;
+
+    memcpy(&od, element, sizeof(od));
+    if (od != *(optr *) d[0])
+	return FALSE;
+    d[1] = element;
+    return TRUE;
+}
+
+static void *
+SelectionArrayFindOD(optr array, optr od)
+{
+    void *d[2];
+
+    d[0] = &od;
+    d[1] = NULL;
+    if (!ChunkArrayEnum(array, d, SelectionArrayFindODCB))
+	return NULL;
+    return d[1];
+}
+
+/* GrObjBodyIsGrObjSelected: GOTM_SELECTED of grobj (any block) */
+static Boolean
+GrObjBodyIsGrObjSelected(optr body, optr grobj)
+{
+    MemHandle block = OptrToHandle(grobj);
+    Boolean sel;
+
+    ECGrObjBodyCheckLMemObject(body);
+    (void) body;
+    ObjLockObjBlock(block);
+    sel = (GrObjInstOf(grobj)->GOI_tempState & GOTM_SELECTED) != 0;
+    MemUnlock(block);
+    return sel;
+}
+
+/***********************************************************************
+ *		The process routines
+ ***********************************************************************/
+
+Boolean
+GrObjBodyProcessSelectedGrObjsCommonCB(optr body, GrObjChildCallback *cb,
+				       void *cbData)
+{
+    optr array;
+    Boolean stopped;
+
+    ECGrObjBodyCheckLMemObject(body);
+    if (GrObjBodySelectionArrayLock(body, &array))
+	return FALSE;
+    stopped = ObjArrayProcessChildren(array, body, NullOptr, cb, cbData);
+    MemUnlock(OptrToHandle(array));
+    return stopped;
+}
+
+/* the message form with an ObjCompCallType */
+static Boolean
+GrObjBodyProcessSelectedGrObjsCommonMsg(optr body, ObjCompCallType type,
+					const GrObjMessage *m)
+{
+    optr array;
+    Boolean stopped;
+
+    ECGrObjBodyCheckLMemObject(body);
+    if (GrObjBodySelectionArrayLock(body, &array))
+	return FALSE;
+    stopped = ObjArrayProcessChildrenMsg(array, body, NullOptr, type, m);
+    MemUnlock(OptrToHandle(array));
+    return stopped;
+}
+
+/* GrObjBodyProcessSelectedGrObjsCommonRV: from the last one back */
+static Boolean
+GrObjBodyProcessSelectedGrObjsCommonRV(optr body, GrObjChildCallback *cb,
+				       void *cbData)
+{
+    optr array;
+    Boolean stopped;
+
+    if (GrObjBodySelectionArrayLock(body, &array))
+	return FALSE;
+    stopped = ObjArrayProcessChildrenRV(array, body, NullOptr, cb, cbData);
+    MemUnlock(OptrToHandle(array));
+    return stopped;
+}
+
+Boolean _pascal
+GrObjBodyProcessSelectedGrObjsCommonPassFlag(optr grobjBody,
+					     Message message,
+					     const void *params,
+					     word paramSize,
+					     ObjCompCallType flag,
+					     void *reply,
+					     word replySize)
+{
+    GrObjMessage m;
+
+    m.GOMD_message = message;
+    m.GOMD_params = params;
+    m.GOMD_paramSize = paramSize;
+    m.GOMD_reply = reply;
+    m.GOMD_replySize = replySize;
+    return GrObjBodyProcessSelectedGrObjsCommonMsg(grobjBody, flag, &m);
+}
+
+Boolean _pascal
+GrObjBodyProcessSelectedGrObjsCommon(optr grobjBody, Message message,
+				     const void *params, word paramSize,
+				     void *reply, word replySize)
+{
+    return GrObjBodyProcessSelectedGrObjsCommonPassFlag(grobjBody, message,
+		params, paramSize, OCCT_SAVE_PARAMS_DONT_TEST_ABORT, reply,
+		replySize);
+}
+
+Boolean
+GrObjBodySendToSelectedGrObjsTestAbort(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return GrObjBodyProcessSelectedGrObjsCommonMsg(body,
+				OCCT_SAVE_PARAMS_TEST_ABORT, m);
+}
+
+void
+GrObjBodySendToSelectedGrObjs(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessSelectedGrObjsCommonMsg(body,
+				OCCT_SAVE_PARAMS_DONT_TEST_ABORT, m);
+}
+
+void
+GrObjBodySendToFirstSelectedGrObj(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessSelectedGrObjsCommonMsg(body, OCCT_ABORT_AFTER_FIRST, m);
+}
+
+/* m to the selected objects, then sent to the edit grab */
+void
+GrObjBodySendToSelectedGrObjsAndEditGrab(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodySendToSelectedGrObjs(body, m);
+    GrObjBodyMessageToEdit(body, MF_FIXUP_DS, m);
+}
+
+/* the asm's OCCT_DONT_SAVE_PARAMS_DONT_TEST_ABORT: shared data goes
+ * through a pointer in the parameters (grobjProto.goh, note 3) */
+@extern method GrObjBodyClass, MSG_GB_SEND_TO_SELECTED_GROBJS_SHARE_DATA
+{
+    GrObjMessage m;
+
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    m.GOMD_message = grobjMessage;
+    m.GOMD_params = params;
+    m.GOMD_paramSize = paramSize;
+    m.GOMD_reply = NULL;
+    m.GOMD_replySize = 0;
+    GrObjBodyProcessSelectedGrObjsCommonMsg(oself,
+				OCCT_DONT_SAVE_PARAMS_DONT_TEST_ABORT, &m);
+}
+
+/***********************************************************************
+ *		Splines and texts among the selected objects
+ ***********************************************************************/
+
+static Boolean
+GrObjBodySendToSelectedGrObjSplinesCB(optr parent, optr child,
+				      void *cbData)
+{
+    (void) parent;
+    if (!@call child::MSG_META_IS_OBJECT_IN_CLASS(&SplineGuardianClass))
+	return FALSE;
+    GrObjVisGuardianMessageToVisWard(child, MF_FIXUP_DS, cbData);
+    return FALSE;
+}
+
+void
+GrObjBodySendToSelectedGrObjSplines(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodySendToSelectedGrObjSplinesCB, (void *) m);
+}
+
+static Boolean
+GrObjBodySendToFirstSelectedGrObjSplineCB(optr parent, optr child,
+					  void *cbData)
+{
+    (void) parent;
+    if (!@call child::MSG_META_IS_OBJECT_IN_CLASS(&SplineGuardianClass))
+	return FALSE;
+    GrObjVisGuardianMessageToVisWard(child, MF_FIXUP_DS, cbData);
+    return TRUE;
+}
+
+void
+GrObjBodySendToFirstSelectedGrObjSpline(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodySendToFirstSelectedGrObjSplineCB, (void *) m);
+}
+
+static Boolean
+GrObjBodySendGenerateNotifyToSelectedGrObjTextsCB(optr parent, optr child,
+						  void *cbData)
+{
+    VisTextGenerateNotifyParams *params = cbData;
+
+    (void) parent;
+    if (@call child::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass)) {
+	GrObjVisGuardianMessageToVisWard(child,
+		MF_FIXUP_DS | MF_STACK | MF_CALL,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_VIS_TEXT_GENERATE_NOTIFY,
+					params));
+    } else if (@call child::MSG_META_IS_OBJECT_IN_CLASS(&GroupClass)) {
+	@call child::MSG_GROUP_VIS_TEXT_GENERATE_NOTIFY(params);
+    }
+    return FALSE;
+}
+
+void
+GrObjBodySendGenerateNotifyToSelectedGrObjTexts(optr body,
+				VisTextGenerateNotifyParams *params)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodySendGenerateNotifyToSelectedGrObjTextsCB, params);
+}
+
+static Boolean
+GrObjBodyCheckForSelectedGrObjTextsCB(optr parent, optr child,
+				      void *cbData)
+{
+    (void) parent;
+    (void) cbData;
+    if (@call child::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass))
+	return TRUE;
+    if (!@call child::MSG_META_IS_OBJECT_IN_CLASS(&GroupClass))
+	return FALSE;
+    return @call child::MSG_GROUP_CHECK_FOR_GROBJ_TEXTS() ? TRUE : FALSE;
+}
+
+/* Kept quirk: without a selection array the asm returned the carry of
+ * the failed lock, TRUE */
+Boolean
+GrObjBodyCheckForSelectedGrObjTexts(optr body)
+{
+    optr array;
+    Boolean found;
+
+    ECGrObjBodyCheckLMemObject(body);
+    if (GrObjBodySelectionArrayLock(body, &array))
+	return TRUE;
+    found = ObjArrayProcessChildren(array, body, NullOptr,
+				    GrObjBodyCheckForSelectedGrObjTextsCB,
+				    NULL);
+    MemUnlock(OptrToHandle(array));
+    return found;
+}
+
+/***********************************************************************
+ *		Adding and removing
+ ***********************************************************************/
+
+/* the child out of the array; it gets MSG_GO_LOST_SELECTION_LIST (sent)
+ * unless there is no selection array */
+@extern method GrObjBodyClass, MSG_GB_REMOVE_GROBJ_FROM_SELECTION_LIST
+{
+    optr array;
+    void *e;
+
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    if (GrObjBodySelectionArrayLock(oself, &array))
+	return;
+    e = SelectionArrayFindOD(array, grobjOD);
+    if (e)
+	ChunkArrayDelete(array, e);
+    MemUnlock(OptrToHandle(array));
+    @send grobjOD::MSG_GO_LOST_SELECTION_LIST();
+}
+
+/* GrObjBodyAddGrObjToSelectionListLow: before the next selected object
+ * in draw order, else at the end (the array stays in draw order) */
+static void
+GrObjBodyAddGrObjToSelectionListLow(optr body, optr grobj)
+{
+    optr array, next;
+    optr *e = NULL;
+    void *at;
+
+    ECGrObjBodyCheckLMemObject(body);
+    if (GrObjBodySelectionArrayLock(body, &array)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	return;
+    }
+    if (ChunkArrayGetCount(array)) {
+	next = grobj;
+	if (GrObjBodyFindNextSelectedChildInDrawOrder(body, &next)) {
+	    at = SelectionArrayFindOD(array, next);
+	    EC_ERROR_IF(!at,
+		OBJECT_HAS_SELECTED_BIT_SET_BUT_IS_NOT_IN_SELECTED_ARRAY);
+	    if (at)
+		e = ChunkArrayInsertAt(array, at, 0);
+	}
+    }
+    if (!e)
+	e = ChunkArrayAppend(array, 0);
+    memcpy(e, &grobj, sizeof(grobj));
+    MemUnlock(OptrToHandle(array));
+}
+
+/*
+ * The edit grab is made uneditable; an object not yet selected goes
+ * into the array and gets MSG_GO_SET_SYS_TARGET (the body's system
+ * target state) and MSG_GO_GAINED_SELECTION_LIST(mode), both sent.
+ */
+@extern method GrObjBodyClass, MSG_GB_ADD_GROBJ_TO_SELECTION_LIST
+{
+    struct { AfterEditAction a; } p;
+    Boolean sys;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    EC_ERROR_IF(mode >= 2, BAD_HANDLE_UPDATE_MODE);
+
+    p.a = DONT_SELECT_AFTER_EDIT;
+    GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_BECOME_UNEDITABLE, &p));
+
+    if (GrObjBodyIsGrObjSelected(oself, grobjOD))
+	return;
+    pself = BodyInstOf(oself);
+    if (!OptrToHandle(pself->GBI_selectionArray))
+	return;
+    GrObjBodyAddGrObjToSelectionListLow(oself, grobjOD);
+
+    sys = (BodyInstOf(oself)->GBI_fileStatus & GOFS_SYS_TARGETED) ?
+	TRUE : FALSE;
+    @send grobjOD::MSG_GO_SET_SYS_TARGET(sys);
+    @send grobjOD::MSG_GO_GAINED_SELECTION_LIST(mode);
+}
+
+static Boolean
+GrObjBodyRemoveLMemChildFromSelectionListCB(optr parent, optr child,
+					    void *cbData)
+{
+    (void) cbData;
+    ECGrObjCheckLMemObject(child);
+    ECGrObjBodyCheckLMemObject(parent);
+    @call parent::MSG_GB_REMOVE_GROBJ_FROM_SELECTION_LIST(child);
+    return FALSE;
+}
+
+void
+GrObjBodyRemoveAllGrObjsFromSelectionList(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    @call body::MSG_META_SUSPEND();
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodyRemoveLMemChildFromSelectionListCB, NULL);
+    @call body::MSG_META_UNSUSPEND();
+}
+
+@extern method GrObjBodyClass, MSG_GB_REMOVE_ALL_GROBJS_FROM_SELECTION_LIST
+{
+    (void) pself;
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+}
+
+/***********************************************************************
+ *		Bounds, centers, dimensions
+ ***********************************************************************/
+
+static Boolean
+GrObjBodyGetBoundsOfSelectedGrObjsCB(optr parent, optr child, void *cbData)
+{
+    RectDWord r;
+
+    (void) parent;
+    GrObjGetDWPARENTBounds(child, &r);
+    GrObjCombineRectDWords(cbData, &r);
+    return FALSE;
+}
+
+/* the RectDWord inverted (7fffffff.. left/top, 80000000.. right/bottom)
+ * before the objects are combined into it */
+static void
+BodyInitInvertedRectDWord(RectDWord *r)
+{
+    r->RD_left = r->RD_top = 0x7fffffff;
+    r->RD_right = r->RD_bottom = (sdword) 0x80000000u;
+}
+
+void
+GrObjBodyGetBoundsOfSelectedGrObjs(optr body, RectDWord *bounds)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    BodyInitInvertedRectDWord(bounds);
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodyGetBoundsOfSelectedGrObjsCB, bounds);
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_BOUNDS_OF_SELECTED_GROBJS
+{
+    (void) pself;
+    GrObjBodyGetBoundsOfSelectedGrObjs(oself, bounds);
+}
+
+/* the same for all objects in draw order */
+@extern method GrObjBodyClass, MSG_GB_GET_BOUNDS_OF_GROBJS
+{
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    BodyInitInvertedRectDWord(retValue);
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyGetBoundsOfSelectedGrObjsCB, retValue);
+}
+
+static Boolean
+GrObjBodyGetDWFBoundsOfSelectedGrObjsCB(optr parent, optr child,
+					void *cbData)
+{
+    RectDWFixed r;
+
+    (void) parent;
+    GrObjGetDWFPARENTBounds(child, &r);
+    GrObjGlobalCombineRectDWFixeds(cbData, &r);
+    return FALSE;
+}
+
+void
+GrObjBodyGetDWFBoundsOfSelectedGrObjs(optr body, RectDWFixed *bounds)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    bounds->RDWF_left.DWF_int = bounds->RDWF_top.DWF_int = 0x7fffffff;
+    bounds->RDWF_left.DWF_frac = bounds->RDWF_top.DWF_frac = 0xffff;
+    bounds->RDWF_right.DWF_int = bounds->RDWF_bottom.DWF_int =
+	(sdword) 0x80000000u;
+    bounds->RDWF_right.DWF_frac = bounds->RDWF_bottom.DWF_frac = 0;
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodyGetDWFBoundsOfSelectedGrObjsCB, bounds);
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_DWF_BOUNDS_OF_SELECTED_GROBJS
+{
+    (void) pself;
+    GrObjBodyGetDWFBoundsOfSelectedGrObjs(oself, bounds);
+}
+
+/*
+ * The widths and heights of the selected objects summed into a
+ * PointDWFixed (the message's parameter is declared a RectDWFixed; the
+ * asm wrote a PointDWFixed at its start).  Kept quirk: an overflow of
+ * the 48-bit sum (EC: OBJECT_DIMENSION_SUM_OVERFLOW) stops the walk,
+ * the callback returned the carry of the add.
+ */
+static Boolean
+GrObjBodyGetSummedDWFDimensionsOfSelectedGrObjsCB(optr parent, optr child,
+						  void *cbData)
+{
+    PointDWFixed *sum = cbData;
+    RectDWFixed r;
+    const uint64_t mask = 0xffffffffffffULL;
+    uint64_t w, h, sx, sy;
+
+    (void) parent;
+    @call child::MSG_GO_GET_DWF_PARENT_BOUNDS(&r);
+    w = (uint64_t) (GrObjDWFToI(&r.RDWF_right) -
+		    GrObjDWFToI(&r.RDWF_left)) & mask;
+    h = (uint64_t) (GrObjDWFToI(&r.RDWF_bottom) -
+		    GrObjDWFToI(&r.RDWF_top)) & mask;
+    sx = ((uint64_t) GrObjDWFToI(&sum->PDF_x) & mask) + w;
+    GrObjDWFFromI(&sum->PDF_x, (int64_t) (sx << 16) >> 16);
+    EC_ERROR_IF(sx > mask, OBJECT_DIMENSION_SUM_OVERFLOW);
+    sy = ((uint64_t) GrObjDWFToI(&sum->PDF_y) & mask) + h;
+    GrObjDWFFromI(&sum->PDF_y, (int64_t) (sy << 16) >> 16);
+    EC_ERROR_IF(sy > mask, OBJECT_DIMENSION_SUM_OVERFLOW);
+    return sy > mask;
+}
+
+@extern method GrObjBodyClass,
+		MSG_GB_GET_SUMMED_DWF_DIMENSIONS_OF_SELECTED_GROBJS
+{
+    PointDWFixed *sum = (PointDWFixed *) bounds;
+
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    memset(sum, 0, sizeof(*sum));
+    GrObjBodyProcessSelectedGrObjsCommonCB(oself,
+		GrObjBodyGetSummedDWFDimensionsOfSelectedGrObjsCB, sum);
+}
+
+/*
+ * The first or last selected object.  Not kept: the asm left the
+ * selection array locked after these four methods and read an element
+ * of an empty array; here it is unlocked and nothing is asked when the
+ * array is empty (or missing).
+ */
+static optr
+BodyGetSelectedEnd(optr body, Boolean last)
+{
+    optr array, od = NullOptr;
+    word n;
+
+    if (GrObjBodySelectionArrayLock(body, &array)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	return NullOptr;
+    }
+    n = ChunkArrayGetCount(array);
+    if (n)
+	memcpy(&od, ChunkArrayElementToPtr(array, last ? n - 1 : 0, NULL),
+	       sizeof(od));
+    MemUnlock(OptrToHandle(array));
+    return od;
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_DWF_BOUNDS_OF_LAST_SELECTED_GROBJ
+{
+    optr od;
+
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    od = BodyGetSelectedEnd(oself, TRUE);
+    if (OptrToHandle(od))
+	@call od::MSG_GO_GET_DWF_PARENT_BOUNDS(bounds);
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_DWF_BOUNDS_OF_FIRST_SELECTED_GROBJ
+{
+    optr od;
+
+    (void) pself;
+    od = BodyGetSelectedEnd(oself, FALSE);
+    if (OptrToHandle(od))
+	@call od::MSG_GO_GET_DWF_PARENT_BOUNDS(bounds);
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_CENTER_OF_LAST_SELECTED_GROBJ
+{
+    optr od;
+
+    (void) pself;
+    od = BodyGetSelectedEnd(oself, TRUE);
+    if (OptrToHandle(od))
+	@call od::MSG_GO_GET_CENTER(center);
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_CENTER_OF_FIRST_SELECTED_GROBJ
+{
+    optr od;
+
+    (void) pself;
+    od = BodyGetSelectedEnd(oself, FALSE);
+    if (OptrToHandle(od))
+	@call od::MSG_GO_GET_CENTER(center);
+}
+
+/* the middle of the selection's DWFixed bounds (sardwf: arithmetic
+ * shift of the 48-bit sum) */
+@extern method GrObjBodyClass, MSG_GB_GET_CENTER_OF_SELECTED_GROBJS
+{
+    RectDWFixed r;
+
+    (void) pself;
+    memset(&r, 0, sizeof(r));		/* (filled by the call) */
+    @call oself::MSG_GB_GET_DWF_BOUNDS_OF_SELECTED_GROBJS(&r);
+    GrObjDWFFromI(&center->PDF_x, GrObjDWFToI(&r.RDWF_right) +
+		  GrObjDWFToI(&r.RDWF_left));
+    GrObjDWFFromI(&center->PDF_x, GrObjDWFToI(&center->PDF_x) >> 1);
+    GrObjDWFFromI(&center->PDF_y, GrObjDWFToI(&r.RDWF_bottom) +
+		  GrObjDWFToI(&r.RDWF_top));
+    GrObjDWFFromI(&center->PDF_y, GrObjDWFToI(&center->PDF_y) >> 1);
+}
+
+/***********************************************************************
+ *		Deleting, depth
+ ***********************************************************************/
+
+@extern method GrObjBodyClass, MSG_GB_DELETE_SELECTED_GROBJS
+{
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    GrObjGlobalStartUndoChainNoText(oself);
+    GrObjBodyProcessSelectedGrObjsCommonMsg(oself,
+		OCCT_SAVE_PARAMS_DONT_TEST_ABORT,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_CLEAR));
+    GrObjGlobalEndUndoChain();
+}
+
+static Boolean
+GrObjBodyPullSelectedGrObjsToFrontCB(optr parent, optr child, void *cbData)
+{
+    (void) cbData;
+    @call parent::MSG_GB_CHANGE_GROBJ_DEPTH(child,
+		GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_PULL_SELECTED_GROBJS_TO_FRONT
+{
+    (void) pself;
+    GrObjGlobalStartUndoChain(oself, @bringToFrontString);
+    GrObjBodyProcessSelectedGrObjsCommonCB(oself,
+		GrObjBodyPullSelectedGrObjsToFrontCB, NULL);
+    GrObjGlobalEndUndoChain();
+}
+
+static Boolean
+GrObjBodyPushSelectedGrObjsToBackCB(optr parent, optr child, void *cbData)
+{
+    (void) cbData;
+    @call parent::MSG_GB_CHANGE_GROBJ_DEPTH(child,
+		GOBAGOR_FIRST | GOBAGOF_DRAW_LIST_POSITION);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_PUSH_SELECTED_GROBJS_TO_BACK
+{
+    (void) pself;
+    GrObjGlobalStartUndoChain(oself, @sendToBackString);
+    GrObjBodyProcessSelectedGrObjsCommonRV(oself,
+		GrObjBodyPushSelectedGrObjsToBackCB, NULL);
+    GrObjGlobalEndUndoChain();
+}
+
+/*
+ * One selected object past the next (previous) unselected object that
+ * overlaps it: to that object's position in the reverse (draw) list.
+ * Kept quirk: the asm used the positions of MSG_GB_FIND_GROBJ without
+ * looking at its carry; the overlapping object is a child, so it is
+ * always found.
+ */
+static Boolean
+GrObjBodyShuffleSelectedGrObjsUpCB(optr parent, optr child, void *cbData)
+{
+    optr over;
+    DrawOrderAndReverseDrawOrder pos = {0, 0};
+
+    (void) cbData;
+    over = @call parent::MSG_GB_FIND_NEXT_GROBJ_THAT_OVERLAPS(child);
+    if (!OptrToHandle(over))
+	return FALSE;
+    if (GrObjBodyIsGrObjSelected(parent, over))
+	return FALSE;
+    (void) @call parent::MSG_GB_FIND_GROBJ(&pos, over);
+    @call parent::MSG_GB_CHANGE_GROBJ_DEPTH(child,
+		pos.DOARDO_reverseDrawOrder);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_SHUFFLE_SELECTED_GROBJS_UP
+{
+    (void) pself;
+    GrObjGlobalStartUndoChain(oself, @shuffleUpString);
+    @call oself::MSG_GB_REORDER_SELECTION_ARRAY();
+    GrObjBodyProcessSelectedGrObjsCommonRV(oself,
+		GrObjBodyShuffleSelectedGrObjsUpCB, NULL);
+    @call oself::MSG_GB_REORDER_SELECTION_ARRAY();
+    GrObjGlobalEndUndoChain();
+}
+
+static Boolean
+GrObjBodyShuffleSelectedGrObjsDownCB(optr parent, optr child, void *cbData)
+{
+    optr over;
+    DrawOrderAndReverseDrawOrder pos = {0, 0};
+
+    (void) cbData;
+    over = @call parent::MSG_GB_FIND_PREV_GROBJ_THAT_OVERLAPS(child);
+    if (!OptrToHandle(over))
+	return FALSE;
+    if (GrObjBodyIsGrObjSelected(parent, over))
+	return FALSE;
+    (void) @call parent::MSG_GB_FIND_GROBJ(&pos, over);
+    @call parent::MSG_GB_CHANGE_GROBJ_DEPTH(child,
+		pos.DOARDO_drawOrder | GOBAGOF_DRAW_LIST_POSITION);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_SHUFFLE_SELECTED_GROBJS_DOWN
+{
+    (void) pself;
+    GrObjGlobalStartUndoChain(oself, @shuffleDownString);
+    @call oself::MSG_GB_REORDER_SELECTION_ARRAY();
+    GrObjBodyProcessSelectedGrObjsCommonCB(oself,
+		GrObjBodyShuffleSelectedGrObjsDownCB, NULL);
+    @call oself::MSG_GB_REORDER_SELECTION_ARRAY();
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		MSG_GB_REORDER_SELECTION_ARRAY
+ ***********************************************************************
+ * The array emptied and filled again with the selected children in draw
+ * order; undoable by itself (the undo message is this one).
+ */
+static Boolean
+GrObjBodyAppendSelectedGrObjsToSelectionArrayCB(optr parent, optr child,
+						void *cbData)
+{
+    optr array;
+    optr *e;
+
+    (void) cbData;
+    if (!(GrObjInstOf(child)->GOI_tempState & GOTM_SELECTED))
+	return FALSE;
+    if (GrObjBodySelectionArrayLock(parent, &array)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	return FALSE;
+    }
+    e = ChunkArrayAppend(array, 0);
+    memcpy(e, &child, sizeof(child));
+    MemUnlock(OptrToHandle(array));
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_REORDER_SELECTION_ARRAY
+{
+    optr array;
+
+    (void) pself;
+    GrObjGlobalStartUndoChainNoText(oself);
+    GrObjGlobalAddFlagsUndoAction(oself, MSG_GB_REORDER_SELECTION_ARRAY,
+				  0, 0, 0, 0);
+    if (GrObjBodySelectionArrayLock(oself, &array)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+    } else {
+	ChunkArrayZero(array);
+	MemUnlock(OptrToHandle(array));
+    }
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyAppendSelectedGrObjsToSelectionArrayCB, NULL);
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		The count, classed events
+ ***********************************************************************/
+
+word
+GrObjBodyGetNumSelectedGrObjs(optr body)
+{
+    optr array;
+    word n;
+
+    ECGrObjBodyCheckLMemObject(body);
+    if (GrObjBodySelectionArrayLock(body, &array))
+	return 0;
+    n = ChunkArrayGetCount(array);
+    MemUnlock(OptrToHandle(array));
+    return n;
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_NUM_SELECTED_GROBJS
+{
+    (void) pself;
+    return GrObjBodyGetNumSelectedGrObjs(oself);
+}
+
+/* a copy of the event to each selected object (MSG_META_SEND_CLASSED_
+ * EVENT, travel as passed); the asm's callback returned the handler's
+ * carry, which a C method does not have: every object gets it */
+typedef struct {
+    EventHandle		SCE_event;
+    TravelOption	SCE_travel;
+} SendClassedEventData;
+
+static Boolean
+GrObjBodySendClassedEventToSelectedGrObjsCB(optr parent, optr child,
+					    void *cbData)
+{
+    SendClassedEventData *d = cbData;
+
+    (void) parent;
+    @call child::MSG_META_SEND_CLASSED_EVENT(
+		ObjDuplicateMessage(d->SCE_event), d->SCE_travel);
+    return FALSE;
+}
+
+void
+GrObjBodySendClassedEventToSelectedGrObjs(optr body, EventHandle event,
+					  TravelOption travel)
+{
+    SendClassedEventData d;
+
+    ECGrObjBodyCheckLMemObject(body);
+    d.SCE_event = event;
+    d.SCE_travel = travel;
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodySendClassedEventToSelectedGrObjsCB, &d);
+    ObjFreeMessage(event);
+}
+
+/* the asm passed dx on as the TravelOption; the message declares only
+ * the event, and its one sender (GrObjSendToSelectedGrObjs) passed
+ * TO_SELF */
+@extern method GrObjBodyClass, MSG_GB_SEND_CLASSED_EVENT_TO_SELECTED_GROBJS
+{
+    (void) pself;
+    GrObjBodySendClassedEventToSelectedGrObjs(oself, event, TO_SELF);
+}

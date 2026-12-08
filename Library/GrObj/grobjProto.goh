@@ -1,0 +1,2413 @@
+/*
+ * grobjProto.goh -- the prototypes of the graphic object library's
+ * routines that are called across its files (Port32).  @included at the
+ * end of grobjInt.goh; plain C.
+ *
+ * Every routine keeps its asm name; a '?' at the end of an asm name is
+ * dropped (GrObjCanEdit? -> GrObjCanEdit).  The asm's registers map as
+ * grobjInt.goh describes:
+ *   *ds:si = object       ->  optr oself (or optr body, optr goam ...)
+ *   ds = block of objects ->  MemHandle grobjBlock (OptrToHandle(oself))
+ *   ss:bp = frame         ->  a pointer to the structure
+ *   di = gstate           ->  GStateHandle gstate
+ *   carry                 ->  Boolean result, TRUE = carry set
+ * Registers a routine returned besides its result come back through
+ * pointers (NULL is not allowed unless the prototype says so).
+ *
+ * The routines that sent "the message in ax with cx, dx, bp" on take a
+ * GrObjMessage (grobjInt.goh) or a GrObjChildCallback with its data.
+ * GrObjMessageTo*() take the asm's MessageFlags (di) and a GrObjMessage:
+ * MF_CALL calls (GOMD_reply may be NULL when the caller only waits),
+ * without it they send; FALSE = there is no such object.  The usual way
+ * is the matching OD routine (GrObjGetBodyOD, GrObjGetHeadOD, ...) and
+ * @call/@send to it.
+ *
+ * Method handlers that other files called directly as routines (the
+ * asm's "call GrObjBodyGetNumSelectedGrObjs" on a method) are plain C
+ * routines here, written in the file of the method; the @extern method
+ * calls the routine.  So a direct call keeps the asm's behaviour (no
+ * dispatch to a subclass).
+ *
+ * Not in C: GrObjBorrowStackSpaceWithData / GrObjReturnStackSpaceWithData
+ * (the callers call on directly; Port32 threads have big stacks, ABI
+ * section 5 "No stack borrowing"), and the macros of grobjMacro.def that
+ * grobjInt.goh has as inline functions or macros.
+ *
+ * The public routines (grobj.goh, exported by grobj32.gp) are not
+ * declared again here; their sections name them.
+ *
+ * See "Interface notes" at the end of this file.
+ */
+
+#ifndef __GROBJPROTO_GOH
+#define __GROBJPROTO_GOH
+
+/***********************************************************************
+ *		GrObj/grobjErrorUtils.goc
+ ***********************************************************************/
+
+#if ERROR_CHECK
+/* fatal OBJECT_NOT_A_DRAW_OBJECT unless obj (the asm's *ds:si) is a
+ * GrObjClass object */
+void ECGrObjCheckLMemObject(optr obj);
+/* the same for an OD that may be in another block (the asm's bx:si; it
+ * asks with MSG_META_IS_OBJECT_IN_CLASS) */
+void ECGrObjCheckLMemOD(optr obj);
+#else
+#define ECGrObjCheckLMemObject(obj)
+#define ECGrObjCheckLMemOD(obj)
+#endif
+
+/***********************************************************************
+ *		GrObj/grobjAccessBody.goc
+ ***********************************************************************/
+
+/* (GrObjCreateGStateType: BODY_GSTATE, PARENT_GSTATE, OBJECT_GSTATE
+ * of grobj.goh) */
+
+/*
+ * GrObjCreateGState: a gstate with the body's (and, for PARENT_GSTATE
+ * and OBJECT_GSTATE, the groups') transformations in it; OBJECT_GSTATE
+ * also applies the object's normal transform (if it has one).  An
+ * object in a group asks the group (MSG_GROUP_CREATE_GSTATE).  The
+ * caller destroys it (GrDestroyState).  (asm: di in and out)
+ */
+GStateHandle GrObjCreateGState(optr oself, GrObjCreateGStateType type);
+
+/* MSG_GO_OBJ_FREE to the object, MSG_META_OBJ_FREE if it is the floater
+ * (GOOF_FLOATER) */
+void GrObjFreeObjectAppropriately(optr oself);
+
+/*
+ * The "far call" pair of the asm (GrObjGetParentGStateStart,
+ * GrObjGetBodyGStateStart, then GrObjGetGStateEnd) hid two words on the
+ * caller's stack above its return address.  In C the caller keeps them
+ * in a GrObjGStateSave of its own:
+ *	GrObjGStateSave gss;
+ *	gstate = GrObjGetParentGStateStart(oself, gstate, &gss);
+ *	... draw ...
+ *	GrObjGetGStateEnd(&gss);
+ * Start: gstate non-zero -> GrSaveTransform on it, returned as is
+ * (GOGSS_pushedGState); 0 -> a new PARENT_GSTATE (BODY_GSTATE) gstate
+ * is made and returned (GOGSS_createdGState).  End restores the
+ * transform or destroys the made gstate.
+ */
+typedef struct {
+    GStateHandle	GOGSS_pushedGState;	/* 0 or the passed gstate */
+    GStateHandle	GOGSS_createdGState;	/* 0 or the made gstate */
+} GrObjGStateSave;
+
+GStateHandle GrObjGetParentGStateStart(optr oself, GStateHandle gstate,
+				       GrObjGStateSave *save);
+GStateHandle GrObjGetBodyGStateStart(optr oself, GStateHandle gstate,
+				     GrObjGStateSave *save);
+void GrObjGetGStateEnd(const GrObjGStateSave *save);
+
+/*
+ * Values of the body of the block's objects (OLMBH_output of
+ * grobjBlock): (public: grobj.goh) GrObjGetCurrentHandleSize(MemHandle)
+ * -> LineWidthAndHandleDims (the asm's ax = max line width, bl/bh =
+ * handle width/height) and GrObjGetCurrentNudgeUnits(MemHandle) ->
+ * NudgeUnits (the asm's ax, bx: BBFixed x, y).
+ */
+
+/* the nudge units as WWFixeds (asm: dx:cx = x, bx:ax = y), the
+ * BBFixed's int byte sign-extended */
+void GrObjGetCurrentNudgeUnitsWWFixed(MemHandle grobjBlock, WWFixed *x,
+				      WWFixed *y);
+
+/* GBI_desiredHandleSize (asm: bl) */
+byte GrObjGetDesiredHandleSize(MemHandle grobjBlock);
+
+/* GBI_drawFlags (asm: ax) */
+GrObjDrawFlags GrObjGetDrawFlagsFromBody(MemHandle grobjBlock);
+
+/* GBI_suspendCount (asm: cx) */
+word GrObjGetSuspendCountFromBody(MemHandle grobjBlock);
+
+/*
+ * The ODs of the body's partners (asm: ^lbx:si).  NullOptr when there
+ * is none (GrObjGetEditOD: no target exclusive with HGF_SYS_EXCL and
+ * HGF_APP_EXCL both set; GrObjGetMouseGrabOD: no body).
+ * (public: grobj.goh) GrObjGetBodyOD(MemHandle grobjBlock): the body.
+ * GrObjGetHeadOD, GrObjGetMouseGrabOD, GrObjGetRulerOD were near in the
+ * asm; GrObjGetGOAMTextOD and GrObjGetGroupOD are new (the asm asked
+ * inline: MSG_GOAM_GET_TEXT_OD to the GOAM; GOI_reverseLink).
+ */
+optr GrObjGetGOAMOD(MemHandle grobjBlock);	/* GBI_goam */
+optr GrObjGetEditOD(MemHandle grobjBlock);	/* GBI_targetExcl */
+optr GrObjGetHeadOD(MemHandle grobjBlock);	/* GBI_head */
+optr GrObjGetMouseGrabOD(MemHandle grobjBlock);	/* GBI_mouseGrab */
+optr GrObjGetRulerOD(MemHandle grobjBlock);	/* GBI_ruler */
+/* the GOAM's text object (MSG_GOAM_GET_TEXT_OD through
+ * GrObjMessageToGOAM: works from the GOAM itself too) */
+optr GrObjGetGOAMTextOD(optr oself);
+/* the group of an object in a group (GOOF_IN_GROUP: the parent link of
+ * GOI_reverseLink), else NullOptr */
+optr GrObjGetGroupOD(optr oself);
+
+/*
+ * Messages to the partners: mf is the asm's di (MessageFlags): MF_CALL
+ * calls (m->GOMD_reply may be NULL when the caller only waits), without
+ * it they send.  FALSE: there is no such object (the asm's zero flag
+ * set; Head, GOAM, GOAMText, Group returned nothing in the asm).
+ * (public: grobj.goh) GrObjMessageToBody(MemHandle grobjBlock,
+ * MessageFlags flags, Message message, const void *params,
+ * word paramSize, void *reply, word replySize): FALSE if the block has
+ * no body.
+ */
+Boolean GrObjMessageToEdit(MemHandle grobjBlock, MessageFlags mf,
+			   const GrObjMessage *m);
+Boolean GrObjMessageToMouseGrab(MemHandle grobjBlock, MessageFlags mf,
+				const GrObjMessage *m);
+Boolean GrObjMessageToRuler(MemHandle grobjBlock, MessageFlags mf,
+			    const GrObjMessage *m);
+Boolean GrObjMessageToHead(MemHandle grobjBlock, MessageFlags mf,
+			   const GrObjMessage *m);
+/* to the attribute manager; if oself is the GOAM itself
+ * (GOOF_ATTRIBUTE_MANAGER), called on oself directly */
+Boolean GrObjMessageToGOAM(optr oself, MessageFlags mf,
+			   const GrObjMessage *m);
+/* to the GOAM's text object */
+Boolean GrObjMessageToGOAMText(optr oself, MessageFlags mf,
+			       const GrObjMessage *m);
+/* to the group of oself (EC: OBJECT_NOT_IN_A_GROUP) */
+Boolean GrObjMessageToGroup(optr oself, MessageFlags mf,
+			    const GrObjMessage *m);
+
+/*
+ * GrObjSendActionNotificationViaBody: the action notification through
+ * the ATTR_GB_ACTION_NOTIFICATION of the body (nothing if the body has
+ * none or oself is the GOAM).  type is a GrObjActionNotificationType
+ * (asm: bp in and out); returns the bp the notification left (for
+ * GOANT_QUERY_DELETE: 0 = abort the deletion), type unchanged when
+ * nothing was sent.  Instance pointers of oself's block are stale
+ * afterwards.
+ */
+word GrObjSendActionNotificationViaBody(optr oself, word type);
+
+/* TRUE (the asm's carry) if the body's action notification is
+ * suspended, and always for the attribute manager; FALSE if the body
+ * has no action notification */
+Boolean GrObjActionNotificationSuspendedInBody(optr oself);
+
+/***********************************************************************
+ *		GrObj/grobjUtils.goc
+ ***********************************************************************/
+
+/*
+ * GrObjChangeTempStateBits: GOI_tempState |= set, &= ~reset
+ * (GrObjTempModes; asm cl, ch); the object's interactible count goes
+ * up when the first bit is set and down when the last is cleared.
+ */
+void GrObjChangeTempStateBits(optr oself, GrObjTempModes set,
+			      GrObjTempModes reset);
+
+/*
+ * GrObjCopyChunk: a copy of chunk (in srcBlock; asm *ds:ax) as a new
+ * dirty chunk in destBlock (asm es); 0 for chunk 0.  Both blocks may
+ * move (destBlock may be srcBlock).
+ */
+ChunkHandle GrObjCopyChunk(MemHandle srcBlock, ChunkHandle chunk,
+			   MemHandle destBlock);
+
+/*
+ * GrObjCreateGrObjClassedEvent: m recorded as a classed event for
+ * GrObjClass (asm: ax, cx, dx, bp, di = MF_STACK; returned in cx).  The
+ * reply part of m is ignored.  (CObjMessageP(MF_RECORD,
+ * GOCR_CLASS_OPTR(GrObjClass), ...); code with a known message writes
+ * @record GrObjClass::MSG_...() itself.)
+ */
+EventHandle GrObjCreateGrObjClassedEvent(const GrObjMessage *m);
+
+/*
+ * The asm's GrObjCan...? tests (TRUE = the asm's carry set):
+ * GrObjCanDrawHandles: the selection handles may be drawn (not the
+ * attribute manager, valid, a normal transform, no select lock, an
+ * instruction only while the body draws instructions).  GrObjCanEdit:
+ * may be edited.  GrObjCanGeometry: any geometry change (not the
+ * attribute manager, a normal transform); GrObjCanGeometryAndValid the
+ * same for a valid object only.  GrObjCanMove/Resize/Rotate/Skew/
+ * Transform: the lock of that change is not set (GrObjCanResize: and
+ * not in a group), and GrObjCanGeometry.
+ */
+Boolean GrObjCanDrawHandles(optr oself);
+Boolean GrObjCanEdit(optr oself);
+Boolean GrObjCanGeometry(optr oself);
+Boolean GrObjCanGeometryAndValid(optr oself);
+Boolean GrObjCanMove(optr oself);
+Boolean GrObjCanResize(optr oself);
+Boolean GrObjCanRotate(optr oself);
+Boolean GrObjCanSkew(optr oself);
+Boolean GrObjCanTransform(optr oself);
+
+/***********************************************************************
+ *		GrObj/grobjMathUtils.goc
+ ***********************************************************************/
+
+/*
+ * GrObjCalcLineAngle: the angle (WWFixed degrees, *angle) of the line
+ * from (x1, y1) to (x2, y2) (asm: ax, bx and cx, dx; result dx:cx).
+ * TRUE (carry): no angle (*angle unchanged).
+ */
+Boolean GrObjCalcLineAngle(sword x1, sword y1, sword x2, sword y2,
+			   WWFixed *angle);
+
+/*
+ * GrObjCalcSquareRoot: the square root of the DWFixed *n (asm dx:cx:bp)
+ * as a WWFixed (*root; asm dx.cx).  TRUE (carry): too large (int part
+ * >= 0x1fff0000) or negative, *root unchanged.
+ */
+Boolean GrObjCalcSquareRoot(const DWFixed *n, WWFixed *root);
+
+/* degrees brought to 0 <= degrees < 360 (asm dx:cx in and out) */
+WWFixed GrObjNormalizeDegrees(WWFixed degrees);
+
+/***********************************************************************
+ *		GrObj/grobj.goc
+ ***********************************************************************/
+
+/* allocate the GOI_normalTransform chunk if the object has none (the
+ * block may move) */
+void GrObjCreateNormalTransform(optr oself);
+
+/*
+ * GrObjInvalidate: invalidate the object's bounds in the body's
+ * window(s) (nothing unless GOOF_ADDED_TO_BODY and not
+ * GOOF_GROBJ_INVALID; in a group through the group).  The routine of
+ * the method of MSG_GO_INVALIDATE, _INVALIDATE_AREA and
+ * _INVALIDATE_LINE (grobj.goc), which call it.
+ */
+void GrObjInvalidate(optr oself);
+
+/* MSG_GO_INVALIDATE if GOMOF_INVALIDATE is set in GOI_msgOptFlags (a
+ * subclass wants it), else GrObjInvalidate directly */
+void GrObjOptInvalidate(optr oself);
+
+/*
+ * GrObjOptNotifyAction: MSG_GO_NOTIFY_ACTION if GOMOF_NOTIFY_ACTION,
+ * else the default handler directly.  type: GrObjActionNotificationType
+ * (asm bp); returns bp as left (GOANT_QUERY_DELETE: 0 = abort).
+ */
+word GrObjOptNotifyAction(optr oself, word type);
+
+/* TRUE (the asm's carry) if the object may be deleted: objects in
+ * groups always (GOANT_QUERY_DELETE is still sent), others without
+ * GOL_DELETE and if the notification does not answer 0 (grobjGlobal.def;
+ * Shape/group.goc uses it) */
+Boolean GrObjCanClear(optr oself);
+
+/* free the GOI_normalTransform chunk (EC: there must be one) */
+void GrObjDestroyNormalTransform(optr oself);
+
+/***********************************************************************
+ *		GrObj/grobjOther.goc
+ ***********************************************************************/
+
+/*
+ * GrObjEvaluatePARENTPointForSelectionWithLineWidth: hit detection for
+ * rectangular objects with the line width added (point: PARENT coords,
+ * asm ss:bp).  Returns the EvaluatePositionRating (asm al), *notes the
+ * EvaluatePositionNotes (asm dx).
+ */
+EvaluatePositionRating GrObjEvaluatePARENTPointForSelectionWithLineWidth(
+				optr oself, const PointDWFixed *point,
+				EvaluatePositionNotes *notes);
+
+/***********************************************************************
+ *		GrObj/grobjSelectionList.goc
+ ***********************************************************************/
+
+/* MSG_GB_GET_BOUNDS_OF_SELECTED_GROBJS to the body into *bounds (EC:
+ * GROBJ_CANT_SEND_MESSAGE_TO_BODY without a body) */
+void GrObjGetBoundsOfSelectedGrObjs(optr oself, RectDWord *bounds);
+
+/* msg (MSG_META_SUSPEND or MSG_META_UNSUSPEND) to oself as many times
+ * as the body is suspended (GrObjGetSuspendCountFromBody) */
+void GrObjMatchSuspend(optr oself, Message msg);
+
+/* MSG_GB_REMOVE_ALL_GROBJS_FROM_SELECTION_LIST to the body */
+void GrObjRemoveGrObjsFromSelectionList(optr oself);
+
+/* TRUE if oself is selected (GOTM_SELECTED; the asm's carry) */
+Boolean GrObjIsGrObjSelected(optr oself);
+
+/* MSG_GB_GET_NUM_SELECTED_GROBJS of the body (0 without a body) */
+word GrObjGetNumSelectedGrObjs(optr oself);
+
+/* m to the selected grobjects and to the edit grab (mf: the asm's di) */
+void GrObjSendToSelectedGrObjsAndEdit(optr oself, MessageFlags mf,
+				      const GrObjMessage *m);
+
+/*
+ * GrObjSendToSelectedGrObjs: m as a GrObjClass classed event
+ * (GrObjCreateGrObjClassedEvent) to the body's selected grobjects
+ * (MSG_GB_SEND_CLASSED_EVENT_TO_SELECTED_GROBJS, TO_SELF); without a
+ * body the event is freed.  The reply of m is ignored.
+ */
+void GrObjSendToSelectedGrObjs(optr oself, const GrObjMessage *m);
+
+/*
+ * GrObjSendToSelectedGrObjsAndEditAndMouseGrabSuspended: m to the
+ * selected grobjects, the edit grab and the mouse grab
+ * (GrObjSendToSelectedGrObjsAndEditAndMouseGrab, local to the file)
+ * between MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND and
+ * MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS to the body.
+ */
+void GrObjSendToSelectedGrObjsAndEditAndMouseGrabSuspended(optr oself,
+						const GrObjMessage *m);
+
+/*
+ * GrObjSendToSelectedGrObjsShareData: m to every selected grobject with
+ * the same parameter structure (the asm: OCCT_DONT_SAVE_PARAMS, dx:bp
+ * a frame on the caller's stack that all receivers update).  The asm
+ * passed the message in ax (its header says cx) and dx, bp.  Sent to
+ * the body with MF_CALL so m->GOMD_params (and what it points to) stays
+ * valid until every receiver had it; see Interface notes.
+ */
+void GrObjSendToSelectedGrObjsShareData(optr oself, const GrObjMessage *m);
+
+/***********************************************************************
+ *		GrObj/grobjUI.goc
+ ***********************************************************************/
+
+/*
+ * GrObjDiffBaseAreaAttrs / GrObjDiffBaseLineAttrs: the
+ * GrObjBaseAreaAttrDiffs (GrObjBaseLineAttrDiffs) bits for the fields
+ * in which a and b differ are or'ed into *diffs (asm: ds:si, es:di,
+ * dx:bx).
+ */
+void GrObjDiffBaseAreaAttrs(const GrObjBaseAreaAttrElement *a,
+			    const GrObjBaseAreaAttrElement *b,
+			    GrObjBaseAreaAttrDiffs *diffs);
+void GrObjDiffBaseLineAttrs(const GrObjBaseLineAttrElement *a,
+			    const GrObjBaseLineAttrElement *b,
+			    GrObjBaseLineAttrDiffs *diffs);
+
+/* MSG_GO_SEND_UI_NOTIFICATION if GOMOF_SEND_UI_NOTIFICATION, else the
+ * default handler directly (asm cx = GrObjUINotificationTypes) */
+void GrObjOptSendUINotification(optr oself, GrObjUINotificationTypes types);
+
+/***********************************************************************
+ *		GrObj/grobjBounds.goc
+ ***********************************************************************/
+
+/* *rect grown by the object's line width (GrObjGetLineWidth) on every
+ * side (asm ss:bp) */
+void GrObjAdjustRectDWFixedByLineWidth(optr oself, RectDWFixed *rect);
+
+/*
+ * GrObjCalcNormalDWFixedMappedCorners: the four corners (OBJECT coords
+ * in, DEST coords out, asm ss:bp) mapped through the normal transform
+ * and parentGState (asm di) into destGState's system (asm dx).
+ */
+void GrObjCalcNormalDWFixedMappedCorners(optr oself,
+					 FourPointDWFixeds *corners,
+					 GStateHandle parentGState,
+					 GStateHandle destGState);
+
+/* TRUE (carry): neither the object nor BRD_parentGState rotate or skew,
+ * the rectangle bounds of the default handler will do */
+Boolean GrObjCheckForOptimizedBoundsCalc(optr oself,
+					 const BoundingRectData *brd);
+
+/* if the center of brd->BRD_rect is not OT_center: store the offset in
+ * ATTR_GO_PARENT_DIMENSIONS_OFFSET and set
+ * GOOF_HAS_UNBALANCED_PARENT_DIMENSIONS (else clear both) */
+void GrObjCheckForUnbalancedPARENTDimensions(optr oself,
+					     const BoundingRectData *brd);
+
+/* *point (asm es:dx) transformed through srcGState (asm di) to device
+ * coords and untransformed through destGState (asm si) */
+void GrObjConvertCoordDWFixed(PointDWFixed *point, GStateHandle srcGState,
+			      GStateHandle destGState);
+
+/* a gstate without window and body translation for bounds calculations
+ * (type: OBJECT_GSTATE or PARENT_GSTATE only; asm di in and out) */
+GStateHandle GrObjCreateGStateForBoundsCalc(optr oself,
+					    GrObjCreateGStateType type);
+
+/* BRD_rect set to / grown by the point (asm dxcx = x, bxax = y)
+ * transformed through BRD_parentGState into BRD_destGState's system */
+void GrObjInitBoundingRectDataByPointWWFixed(BoundingRectData *brd,
+					     const PointWWFixed *point);
+void GrObjExpandBoundingRectDataByPointWWFixed(BoundingRectData *brd,
+					       const PointWWFixed *point);
+
+/* BRD_rect from the bounds of the object's drawing as a path
+ * (MSG_GO_DRAW_... into BRD_parentGState with the normal transform) */
+void GrObjGetBoundingRectDWFixedFromPath(optr oself, BoundingRectData *brd);
+
+/*
+ * The routines of methods other files call directly (the method of the
+ * same message in grobjBounds.goc calls them):
+ * MSG_GO_GET_DWF_PARENT_BOUNDS, MSG_GO_GET_DW_PARENT_BOUNDS,
+ * MSG_GO_GET_WWF_OBJECT_BOUNDS, MSG_GO_GET_WWF_PARENT_BOUNDS (the last
+ * only for objects in groups).  Results through the pointer (asm ss:bp).
+ */
+void GrObjGetDWFPARENTBounds(optr oself, RectDWFixed *bounds);
+void GrObjGetDWPARENTBounds(optr oself, RectDWord *bounds);
+void GrObjGetWWFOBJECTBounds(optr oself, RectWWFixed *bounds);
+void GrObjGetWWFPARENTBounds(optr oself, RectWWFixed *bounds);
+
+/* the upper left of the DWF PARENT bounds (asm ss:bp) */
+void GrObjGetDWFPARENTBoundsUpperLeft(optr oself, PointDWFixed *point);
+
+/*
+ * GrObjGetDWFSelectionHandleBoundsForTrivialRejectProblems: for shapes
+ * whose handles leave the PARENT dimensions when rotated or skewed:
+ * TRUE = *bounds were set to the very large rectangle
+ * (GrObjReturnLargeRectDWFixed); FALSE = not rotated/skewed, the caller
+ * (a method of MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT)
+ * does @callsuper() itself.  (The asm took the superclass in es:di and
+ * called it.)
+ */
+Boolean GrObjGetDWFSelectionHandleBoundsForTrivialRejectProblems(optr oself,
+							RectDWFixed *bounds);
+
+/* MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT if the
+ * GOMOF_ flag is set, else the default handler directly; result in
+ * *bounds (asm ss:bp) */
+void GrObjOptGetDWFSelectionHandleBoundsForTrivialReject(optr oself,
+							 RectDWFixed *bounds);
+
+/* *rect = the largest rectangle of the graphics system */
+void GrObjReturnLargeRectDWFixed(RectDWFixed *rect);
+
+/* OT_parentWidth/OT_parentHeight of the normal transform (asm dx:cx,
+ * bx:ax), get and set (set marks the object dirty) */
+void GrObjGetNormalPARENTDimensions(optr oself, WWFixed *width,
+				    WWFixed *height);
+void GrObjSetNormalPARENTDimensions(optr oself, WWFixed width,
+				    WWFixed height);
+
+/***********************************************************************
+ *		GrObj/grobjDraw.goc
+ ***********************************************************************/
+
+/* scale gstate by INCREASE_RESOLUTION_SCALE_FACTOR (1/8) / back by
+ * INCREASE_RESOLUTION_FACTOR (the asm had no caller of the second) */
+void GrObjApplyIncreaseResolutionScaleFactor(GStateHandle gstate);
+void GrObjApplyDecreaseResolutionScaleFactor(GStateHandle gstate);
+
+/* TRUE (the asm's carry) if the object draws with these DrawFlags and
+ * GrObjDrawFlags: not the attribute manager, not invalid, has a normal
+ * transform, and the draw flags do not exclude it (Shape/group.goc and
+ * Shape/gstring.goc call it too) */
+Boolean GrObjCanDraw(optr oself, DrawFlags drawFlags,
+		     GrObjDrawFlags grObjDrawFlags);
+
+/*
+ * (public: grobj.goh) GrObjCalcCorners(WWFixed width, WWFixed height,
+ * sword *ax, sword *bx, sword *cx, sword *dx, GStateHandle gstate):
+ * translates the gstate by (-width/2, -height/2) and returns
+ * 0, 0, round(width), round(height) (not what the C header's parameter
+ * names say: see the asm).
+ */
+
+/*
+ * GrObjCalcIncreasedResolutionCorners: width and height times
+ * INCREASE_RESOLUTION_FACTOR, then GrObjCalcCorners on gstate (the asm
+ * falls through into it with di; its header forgets the gstate).
+ */
+void GrObjCalcIncreasedResolutionCorners(WWFixed width, WWFixed height,
+					 GStateHandle gstate,
+					 sword *left, sword *top,
+					 sword *right, sword *bottom);
+
+/* draw the arrowhead at the start (x1, y1) of the line to (x2, y2)
+ * with the object's line attributes (asm ax, bx, cx, dx; di = gstate) */
+void GrObjDrawArrowhead(optr oself, GStateHandle gstate, sword x1,
+			sword y1, sword x2, sword y2);
+
+/* the ends of the arrowhead's two branches for that line (asm: point 1
+ * in cx, dx; point 2 in ax, bx) */
+void GrObjGetArrowheadPoints(optr oself, sword x1, sword y1, sword x2,
+			     sword y2, Point *p1, Point *p2);
+
+/***********************************************************************
+ *		GrObj/grobjGeometry.goc
+ ***********************************************************************/
+
+/* before / after a geometry change: undraw the handles and invalidate /
+ * invalidate and draw the handles (with a BODY_GSTATE) */
+void GrObjBeginGeometryCommon(optr oself);
+void GrObjEndGeometryCommon(optr oself);
+
+/*
+ * GrObjDecomposeTransform: the normal transform's matrix split into a
+ * rotation (*matrix), x and y scale and an xy skew.  The asm used the
+ * caller's locals (.enter inherit; ArcCompensateAnglesForFlips): here
+ * pointers.  TRUE (carry): could not decompose.
+ */
+Boolean GrObjDecomposeTransform(optr oself, GrObjTransMatrix *matrix,
+				WWFixed *scaleX, WWFixed *scaleY,
+				WWFixed *skewXY);
+
+/* MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN with the
+ * title moveString / rotateString */
+void GrObjGenerateUndoMoveChain(optr oself);
+void GrObjGenerateUndoRotateChain(optr oself);
+
+/***********************************************************************
+ *		GrObj/grobjHandleUtils.goc
+ ***********************************************************************/
+
+/*
+ * GrObjDoHitDetectionOnAllHandles: is point (PARENT coords) on a
+ * selection handle?  locks (GOL_MOVE, GOL_RESIZE, GOL_ROTATE; asm cx):
+ * skip the handles of these kinds when the object has that lock.  TRUE
+ * (carry): hit, *hit = its GrObjHandleSpecification (asm ah).
+ */
+Boolean GrObjDoHitDetectionOnAllHandles(optr oself,
+					const PointDWFixed *point,
+					GrObjLocks locks,
+					GrObjHandleSpecification *hit);
+
+/*
+ * (public: grobj.goh) GrObjDrawOneHandle(optr, GrObjHandleSpecification,
+ * GStateHandle, word handleWidth, word handleHeight): the asm routine
+ * took bl/bh (the C stub's width, height): one C routine.
+ */
+
+/* draw all selection handles of the object (the desired handle size) */
+void GrObjDrawSelectedHandles(optr oself, GStateHandle gstate);
+
+/* the coordinates of the handle spec (asm cl) of the normal or sprite
+ * transform, in DOCUMENT or PARENT coords (asm ss:bp) */
+void GrObjGetNormalDOCUMENTHandleCoords(optr oself,
+					GrObjHandleSpecification spec,
+					PointDWFixed *point);
+void GrObjGetSpriteDOCUMENTHandleCoords(optr oself,
+					GrObjHandleSpecification spec,
+					PointDWFixed *point);
+void GrObjGetNormalPARENTHandleCoords(optr oself,
+				      GrObjHandleSpecification spec,
+				      PointDWFixed *point);
+/* the same from an ObjectTransform (asm ds:si; a pointer into a chunk:
+ * nothing may move the block meanwhile); PARENT coords (the asm header
+ * says OBJECT) */
+void GrObjOTGetPARENTHandleCoords(const ObjectTransform *ot,
+				  GrObjHandleSpecification spec,
+				  PointDWFixed *point);
+
+/* TRUE (carry): point (PARENT) is on the handle spec, the handle placed
+ * through convertGState (asm dx) and handleWidth/Height in DOCUMENT
+ * coords (asm bl, bh) */
+Boolean GrObjHitDetectOneHandleConvertGState(optr oself,
+					     GrObjHandleSpecification spec,
+					     const PointDWFixed *point,
+					     byte handleWidth,
+					     byte handleHeight,
+					     GStateHandle convertGState);
+
+/***********************************************************************
+ *		GrObj/grobjInteractive.goc
+ ***********************************************************************/
+
+/* GOI_spriteTransform: allocate it as a copy of the normal transform
+ * (the block may move), free it (GOI_spriteTransform = 0), copy normal
+ * to sprite and sprite to normal (the sprite must exist); all mark the
+ * object dirty as the asm */
+void GrObjCreateSpriteTransform(optr oself);
+void GrObjDestroySpriteTransform(optr oself);
+void GrObjCopyNormalToSprite(optr oself);
+void GrObjCopySpriteToNormal(optr oself);
+
+/* the handlers of MSG_GO_DRAW_SPRITE / MSG_GO_UNDRAW_SPRITE as routines
+ * (the asm's pointers and textGuardian called them directly): draw the
+ * sprite while an action happens unless it is drawn / erase it if it
+ * is drawn */
+void GrObjDrawSprite(optr oself, GStateHandle gstate,
+		     GrObjFunctionsActive goFA);
+void GrObjUnDrawSprite(optr oself, GStateHandle gstate);
+
+/* the GrObjLocks of the first object of the body's priority list (0 if
+ * none; the asm had no caller) */
+GrObjLocks GrObjGetLocksOfFirstPriorityListChild(optr oself);
+
+/***********************************************************************
+ *		GrObj/grobjTransfer.goc
+ ***********************************************************************/
+
+/*
+ * The transfer records (DOS16 byte layout, grobjInt.goh "Data
+ * compatibility"):
+ *
+ * GrObjWriteEntryPointRelocation: fill *epr (12 bytes, the same on
+ * every host): GOEPR_fullRelocation = objClass unrelocated
+ * (ObjUnRelocateEntryPoint: geode name, export number),
+ * GOEPR_grObjEntryPoint = the export number of leafClass, the "leaf"
+ * GrObj class.  The asm got leafClass by calling the message in ax
+ * (MSG_GO_GET_GROBJ_CLASS / MSG_GV_GET_GROBJ_CLASS) on objClass
+ * without an object (ObjCallClassNoLock); in C the caller asks the
+ * object (@call obj::MSG_GO_GET_GROBJ_CLASS()) and passes the result.
+ */
+void GrObjWriteEntryPointRelocation(GrObjEntryPointRelocation *epr,
+				    ClassStruct *objClass,
+				    ClassStruct *leafClass);
+
+/*
+ * GrObjWriteDataToTransfer / GrObjReadDataFromTransfer: size bytes at
+ * data appended to / read from the current record (gtp->GTP_id: a VM
+ * block if the low word is 0, else a DB item in gtp->GTP_vmFile) at
+ * GTP_curPos; GTP_curPos and (write) GTP_curSize advance.  The bytes
+ * go as they are: callers pass DOS16 images (ObjectTransformDOS16,
+ * GrObjDefiningDataDOS16, ...; plain word/WWFixed structures such as
+ * ArcBasicInit are the same on every host).
+ */
+void GrObjWriteDataToTransfer(GrObjTransferParams *gtp, const void *data,
+			      word size);
+void GrObjReadDataFromTransfer(GrObjTransferParams *gtp, void *data,
+			       word size);
+
+/***********************************************************************
+ *		GrObj/grobjTransformUtils.goc
+ ***********************************************************************/
+
+/*
+ * The geometry of a grobject on its ObjectTransform chunks
+ * (GOI_normalTransform, GOI_spriteTransform; GrObjNormalTransformOf(),
+ * GrObjSpriteTransformOf() of grobjInt.goh).  The "Normal" routines work
+ * on the normal transform, the "Sprite" ones on the sprite transform;
+ * "...SpriteRelative" takes the normal transform as the source and
+ * stores into the sprite transform, "...SpriteRelativeToSprite" works
+ * on the sprite transform alone.  The routines that change a transform
+ * of the object mark the object dirty (ObjMarkDirty) where the asm did.
+ * Width and height pairs (the asm's dx:cx, bx:ax) are WWFixed values in
+ * and WWFixed pointers out.  The GrObjOT*() routines take the
+ * ObjectTransform itself (the asm's ds:si), a pointer into the object
+ * block: no allocation in that block while it is used.
+ *
+ * Public (grobj.goh, Port32 forms, exported by grobj32.gp), written in
+ * this file:
+ *   Boolean GrObjApplyNormalTransform(optr oself, GStateHandle gstate);
+ *	the normal transform applied to gstate (translation to the
+ *	center, then the GrObjTransMatrix); TRUE (the asm's carry) if the
+ *	GrObjTransMatrix is the identity
+ *   void GrObjGetNormalOBJECTDimensions(optr oself, WWFixed *width,
+ *					 WWFixed *height);
+ *   void GrObjGetSpriteOBJECTDimensions(optr oself, WWFixed *width,
+ *					 WWFixed *height);
+ *   void GrObjGetAbsSpriteOBJECTDimensions(optr oself, WWFixed *width,
+ *					    WWFixed *height);
+ *	OT_width/OT_height of the normal / sprite transform (the Abs form:
+ *	their absolute values; the asm's dx:cx, bx:ax)
+ *   void GrObjResizeSpriteRelativeToSprite(optr oself,
+ *			word grObjHandleSpec, PointDWFixed *objectDeltaResize);
+ *	the resize deltas (OBJECT coordinates) applied to the sprite
+ *	transform with the handle grObjHandleSpec (the asm's cl, a
+ *	GrObjHandleSpecification) as the anchor; width, height and center
+ *	may change
+ */
+
+/* GrObjApplyNormalTransformSansCenterTranslation: only the normal
+ * transform's GrObjTransMatrix applied to gstate (no translation to the
+ * center) */
+void GrObjApplyNormalTransformSansCenterTranslation(optr oself,
+						    GStateHandle gstate);
+
+/* GrObjApplySpriteTransform: the sprite transform applied to gstate (as
+ * GrObjApplyNormalTransform); TRUE if its matrix is the identity */
+Boolean GrObjApplySpriteTransform(optr oself, GStateHandle gstate);
+
+/* GrObjApplyTranslationToNormalCenter: only the translation to the
+ * normal transform's center applied to gstate (the document offset of
+ * the 32-bit integer part, then the fraction) */
+void GrObjApplyTranslationToNormalCenter(optr oself, GStateHandle gstate);
+
+/* GrObjCheckGrObjTransMatrixForIdentity: TRUE (the asm's carry) if the
+ * matrix is exactly 1.0, 0, 0, 1.0 */
+Boolean GrObjCheckGrObjTransMatrixForIdentity(const GrObjTransMatrix *m);
+
+/* GrObjConvertNormalOBJECTToPARENT: *point (OBJECT coordinates, the
+ * asm's ss:bp) converted in place to PARENT through the normal
+ * transform */
+void GrObjConvertNormalOBJECTToPARENT(optr oself, PointDWFixed *point);
+
+/*
+ * GrObjConvertNormalPARENTToWWFCENTERRELATIVE: the PARENT point
+ * relative to the normal transform's center, if it fits in WWFixed
+ * (the DWFixed difference's high int is the sign extension of its low
+ * int).  TRUE (the asm's carry set): converted, *result = (dx:cx,
+ * bx:ax); FALSE: does not fit, *result undefined (the asm destroyed
+ * the registers).
+ */
+Boolean GrObjConvertNormalPARENTToWWFCENTERRELATIVE(optr oself,
+						const PointDWFixed *parentPt,
+						PointWWFixed *result);
+
+/*
+ * GrObjConvertNormalPARENTToWWFOBJECT: the PARENT point (the asm's
+ * ss:bx, unchanged) converted to OBJECT through the normal transform.
+ * TRUE (carry set): it fits in WWFixed, *objectPt (the asm's ss:bp
+ * PointWWFixed) is the result; FALSE: does not fit, *objectPt
+ * unchanged.
+ */
+Boolean GrObjConvertNormalPARENTToWWFOBJECT(optr oself,
+					    const PointDWFixed *parentPt,
+					    PointWWFixed *objectPt);
+
+/* GrObjConvertNormalWWFVectorPARENTToOBJECT: the vector *v (x the asm's
+ * dx:cx, y bx:ax; PARENT) converted in place to OBJECT through the
+ * normal transform's matrix (no translation) */
+void GrObjConvertNormalWWFVectorPARENTToOBJECT(optr oself, PointWWFixed *v);
+
+/* GrObjGetAbsNormalOBJECTDimensions: |OT_width|, |OT_height| of the
+ * normal transform (the asm's dx:cx, bx:ax) */
+void GrObjGetAbsNormalOBJECTDimensions(optr oself, WWFixed *width,
+				       WWFixed *height);
+
+/*
+ * The interactive resizes: the resize deltas *deltas (PARENT, the asm's
+ * ss:bp PointDWFixed) applied with anchor (the asm's cl) fixed and the
+ * handle grabbed (ch) moved, honouring the object's GOI_attrFlags
+ * (aspect, ...).  ...NormalRelative: normal into normal;
+ * ...SpriteRelative: normal into sprite; ...SpriteRelativeToSprite:
+ * sprite into sprite.  OT_center, OT_width, OT_height and OT_transform
+ * of the destination may change.
+ */
+void GrObjInteractiveResizeNormalRelative(optr oself,
+					  const PointDWFixed *deltas,
+					  GrObjHandleSpecification anchor,
+					  GrObjHandleSpecification grabbed);
+void GrObjInteractiveResizeSpriteRelative(optr oself,
+					  const PointDWFixed *deltas,
+					  GrObjHandleSpecification anchor,
+					  GrObjHandleSpecification grabbed);
+void GrObjInteractiveResizeSpriteRelativeToSprite(optr oself,
+					  const PointDWFixed *deltas,
+					  GrObjHandleSpecification anchor,
+					  GrObjHandleSpecification grabbed);
+
+/* GrObjMoveNormalAbsolute: the normal transform's center set to
+ * *center (PARENT) */
+void GrObjMoveNormalAbsolute(optr oself, const PointDWFixed *center);
+
+/*
+ * GrObjMoveNormalBackToAnchor: the normal transform's center moved so
+ * that the anchor sdp->SDPDWF_dest (PARENT) lands where
+ * sdp->SDPDWF_source is.  On return SDPDWF_source holds the deltas
+ * moved (the asm's ss:bp frame), SDPDWF_dest is unchanged.
+ */
+void GrObjMoveNormalBackToAnchor(optr oself, SrcDestPointDWFixeds *sdp);
+
+/* GrObjMoveNormalRelative: the normal center moved by *deltas (PARENT) */
+void GrObjMoveNormalRelative(optr oself, const PointDWFixed *deltas);
+
+/* GrObjMoveSpriteRelative: the sprite center = the normal center +
+ * *deltas; GrObjMoveSpriteRelativeToSprite: the sprite center moved by
+ * *deltas (PARENT) */
+void GrObjMoveSpriteRelative(optr oself, const PointDWFixed *deltas);
+void GrObjMoveSpriteRelativeToSprite(optr oself, const PointDWFixed *deltas);
+
+/* GrObjOTApplyObjectTransform: ot applied to gstate (translation to
+ * OT_center, then OT_transform); TRUE if OT_transform is the identity */
+Boolean GrObjOTApplyObjectTransform(const ObjectTransform *ot,
+				    GStateHandle gstate);
+
+/* GrObjOTConvertOBJECTToPARENT: *point (OBJECT) converted in place to
+ * PARENT through ot (in a window-less scratch gstate, GrTransformDWFixed) */
+void GrObjOTConvertOBJECTToPARENT(const ObjectTransform *ot,
+				  PointDWFixed *point);
+
+/* GrObjOTConvertVectorPARENTToOBJECT: the vector *point (PARENT)
+ * converted in place to OBJECT through ot's matrix only
+ * (GrUntransformDWFixed) */
+void GrObjOTConvertVectorPARENTToOBJECT(const ObjectTransform *ot,
+					PointDWFixed *point);
+
+/* GrObjOTGetOBJECTDimensions: OT_width, OT_height of ot (the asm's
+ * dx:cx, bx:ax) */
+void GrObjOTGetOBJECTDimensions(const ObjectTransform *ot, WWFixed *width,
+				WWFixed *height);
+
+/* GrObjResizeNormalRelative: the resize deltas *deltas (OBJECT) applied
+ * to the normal transform with the handle anchor (the asm's cl) fixed;
+ * OT_width, OT_height, OT_center may change (the sprite form:
+ * GrObjResizeSpriteRelativeToSprite, public) */
+void GrObjResizeNormalRelative(optr oself, const PointDWFixed *deltas,
+			       GrObjHandleSpecification anchor);
+
+/*
+ * The rotations (interactive rotate): the delta *degrees (the asm's
+ * ss:bp WWFixed, counter-clockwise) applied relative to the DOCUMENT
+ * axes about the handle anchor (the asm's cl), without skewing.
+ * ...NormalRelative: normal into normal; ...SpriteRelative: normal into
+ * sprite.
+ */
+void GrObjRotateNormalRelative(optr oself, const WWFixed *degrees,
+			       GrObjHandleSpecification anchor);
+void GrObjRotateSpriteRelative(optr oself, const WWFixed *degrees,
+			       GrObjHandleSpecification anchor);
+
+/*
+ * GrObjRulePoint: *point (DOCUMENT) to the ruler with
+ * MSG_VIS_RULER_RULE_LARGE_PTR(point, strategy) (through the body's
+ * ruler, GrObjMessageToRuler); *point is the snapped point.  TRUE (the
+ * asm's carry) if strategy has any of VRCS_MOUSE_TWEAKING_FLAGS (the
+ * ruler may have changed it), not whether it did.
+ */
+Boolean GrObjRulePoint(optr oself, PointDWFixed *point,
+		       VisRulerConstrainStrategy strategy);
+
+/* GrObjScaleNormalRelative: the scale *scale applied along the DOCUMENT
+ * axes ([current matrix][scale]: may skew) to the normal transform's
+ * matrix */
+void GrObjScaleNormalRelative(optr oself, const GrObjScaleData *scale);
+
+/* GrObjScaleNormalRelativeOBJECT: the scale *scale applied in the
+ * object's own system ([scale][current matrix]: no skew) to the normal
+ * transform, the handle anchor (the asm's cl) kept in place */
+void GrObjScaleNormalRelativeOBJECT(optr oself, const GrObjScaleData *scale,
+				    GrObjHandleSpecification anchor);
+
+/* GrObjSetNormalCenter: OT_center of the normal transform = *center */
+void GrObjSetNormalCenter(optr oself, const PointDWFixed *center);
+
+/* GrObjSetNormalOBJECTDimensions: OT_width, OT_height of the normal
+ * transform (unflipped OBJECT system; the asm's dx:cx, bx:ax) */
+void GrObjSetNormalOBJECTDimensions(optr oself, WWFixed width,
+				    WWFixed height);
+
+/* GrObjSetOBJECTDimensionsAndIdentityMatrix: the same, and the normal
+ * transform's GrObjTransMatrix reset to the identity */
+void GrObjSetOBJECTDimensionsAndIdentityMatrix(optr oself, WWFixed width,
+					       WWFixed height);
+
+/* GrObjSkewNormalRelative: the skew *skew ([current matrix][skew])
+ * applied to the normal transform's matrix */
+void GrObjSkewNormalRelative(optr oself, const GrObjSkewData *skew);
+
+/* GrObjTransformNormalRelative: *tm (the asm's ss:bp TransMatrix)
+ * applied to the normal transform (matrix and center may change) */
+void GrObjTransformNormalRelative(optr oself, const TransMatrix *tm);
+
+/***********************************************************************
+ *		GrObjVis/grobjVis.goc
+ ***********************************************************************/
+
+/*
+ * GrObjVisMessageToGuardian: m to the ward's guardian (GVI_guardian of
+ * the GrObjVis oself).  mf: MF_CALL calls (m->GOMD_reply gets the reply,
+ * may be NULL), without it the message is sent (@send; the reply buffer
+ * is not used); other flags as ObjMessage (MF_FIXUP_DS and MF_STACK do
+ * not apply).  FALSE (the asm's zero flag set) if there is no guardian:
+ * nothing sent.
+ */
+Boolean GrObjVisMessageToGuardian(optr oself, MessageFlags mf,
+				  const GrObjMessage *m);
+
+/* GrObjVisGetGuardianOD: GVI_guardian of the GrObjVis oself (NullOptr:
+ * none); new in C, for @call/@send */
+optr GrObjVisGetGuardianOD(optr oself);
+
+/***********************************************************************
+ *		Guardian/grobjVisGuardian.goc
+ ***********************************************************************/
+
+/*
+ * GrObjVisGuardianBeginEditGeometryCommon /
+ * GrObjVisGuardianEndEditGeometryCommon: around a geometry change of
+ * the guardian oself: undraw (begin) or draw (end) its handles and edit
+ * indicator with a body gstate (GrObjCreateGState BODY_GSTATE, freed),
+ * and, if it is being edited, the object specific invalidation of the
+ * asm.
+ */
+void GrObjVisGuardianBeginEditGeometryCommon(optr oself);
+void GrObjVisGuardianEndEditGeometryCommon(optr oself);
+
+/*
+ * GrObjVisGuardianCalcScaleFactorVISToOBJECT: the scale from the ward's
+ * vis bounds to the guardian's OBJECT dimensions: *xScale (the asm's
+ * dx:cx), *yScale (bx:ax).  TRUE (carry) if both are 1.0.  Without a
+ * normal transform both are 0 and TRUE (the asm's stc).
+ */
+Boolean GrObjVisGuardianCalcScaleFactorVISToOBJECT(optr oself,
+						   WWFixed *xScale,
+						   WWFixed *yScale);
+
+/* GrObjVisGuardianInc/DecVisWardsInteractibleCount: the interactible
+ * count of the ward's block up / down (ObjIncInteractibleCount,
+ * ObjDecInteractibleCount, the block locked if it is not the guardian's);
+ * nothing without a ward */
+void GrObjVisGuardianIncVisWardsInteractibleCount(optr oself);
+void GrObjVisGuardianDecVisWardsInteractibleCount(optr oself);
+
+/*
+ * GrObjVisGuardianGetObjectUnderPointToEdit: the object under the point
+ * of *mouseData that a guardian of oself's class can edit: the body's
+ * priority list filled with MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT (one
+ * object, PLI_ONLY_INSERT_CLASS | PLI_ONLY_INSERT_HIGH), its first
+ * element.  Returns the object (the asm's ^lcx:dx; NullOptr: none) and
+ * *notes its EvaluatePositionNotes (the asm's al; undefined if none).
+ */
+optr GrObjVisGuardianGetObjectUnderPointToEdit(optr oself,
+					GrObjMouseData *mouseData,
+					EvaluatePositionNotes *notes);
+
+/* GrObjVisGuardianGetWardSize: the size of the ward's vis bounds (the
+ * asm's cx, dx: *width, *height; VisGetSize on the locked ward); 10 by
+ * 10 without a ward (as the asm) */
+void GrObjVisGuardianGetWardSize(optr oself, sword *width, sword *height);
+
+/* GrObjVisGuardianGetWardWWFixedCenter: the center of the ward's vis
+ * bounds, (right - left) / 2 + left and the same for y, in WWFixed
+ * (the asm's dx:cx, bx:ax); the asm's value without a ward */
+void GrObjVisGuardianGetWardWWFixedCenter(optr oself, PointWWFixed *center);
+
+/*
+ * GrObjVisGuardianMessageToVisWard: m to the ward (GOVGI_ward).  mf as
+ * GrObjVisMessageToGuardian: MF_CALL calls, else @send.  FALSE (the
+ * asm's zero flag set) if there is no ward: nothing sent.
+ */
+Boolean GrObjVisGuardianMessageToVisWard(optr oself, MessageFlags mf,
+					 const GrObjMessage *m);
+
+/* GrObjVisGuardianGetWardOD: GOVGI_ward (NullOptr: none); new in C,
+ * for @call/@send to the ward */
+optr GrObjVisGuardianGetWardOD(optr oself);
+
+/* GrObjVisGuardianOptApplyOBJECTToVISTransform: the OBJECT to VIS
+ * transform applied to gstate (the asm's dx): directly, or through
+ * MSG_GOVG_APPLY_OBJECT_TO_VIS_TRANSFORM if
+ * GOVGF_APPLY_OBJECT_TO_VIS_TRANSFORM is set */
+void GrObjVisGuardianOptApplyOBJECTToVISTransform(optr oself,
+						  GStateHandle gstate);
+
+/* GrObjVisGuardianRoundOBJECTDimensions: the normal OBJECT width and
+ * height rounded to integers (rndwwf: half up), fractions 0 */
+void GrObjVisGuardianRoundOBJECTDimensions(optr oself);
+
+/***********************************************************************
+ *		Guardian/splineGuardian.goc
+ ***********************************************************************/
+
+/* SplineGuardianTransformSplinePoints(optr guardianOD): public
+ * (grobj.goh): the spline's points scaled about the ward's center by
+ * GrObjVisGuardianCalcScaleFactorVISToOBJECT (nothing if 1.0).  May
+ * move the object block and the object in it. */
+
+/***********************************************************************
+ *		Shape/rect.goc
+ ***********************************************************************/
+
+#if ERROR_CHECK
+/* ECRectCheckLMemObject: fatal OBJECT_NOT_A_DRAW_OBJECT unless oself is
+ * a RectClass object */
+void ECRectCheckLMemObject(optr oself);
+#else
+#define ECRectCheckLMemObject(o)
+#endif
+
+/***********************************************************************
+ *		Shape/group.goc
+ ***********************************************************************/
+
+#if ERROR_CHECK
+/* ECGroupCheckLMemOD: fatal OBJECT_NOT_A_GROUP_OBJECT unless od is a
+ * GroupClass object (MSG_META_IS_OBJECT_IN_CLASS, MF_CALL: od may be in
+ * another block) */
+void ECGroupCheckLMemOD(optr od);
+#else
+#define ECGroupCheckLMemOD(od)
+#endif
+
+/*
+ * GroupProcessAllChildrenInDrawOrderCommon: m to every child of the
+ * group oself in draw order (GI_drawHead, GOI_drawLink) as callType
+ * says (ObjCompCallType, the asm's di with bx = 0; see GrObjMessage for
+ * *_DONT_SAVE_PARAMS).  TRUE if it ended in the middle (a child
+ * answered TRUE with *_TEST_ABORT / OCCT_ABORT_AFTER_FIRST).
+ * GroupProcessAllChildrenInDrawOrderCommonCB: the asm's callback form
+ * (bx:di = routine): cb(group, child, cbData) per child, TRUE stops
+ * (then TRUE is returned).  Both take the next child before handling
+ * one (ObjCompProcessChildren).
+ */
+Boolean GroupProcessAllChildrenInDrawOrderCommon(optr oself,
+						 ObjCompCallType callType,
+						 const GrObjMessage *m);
+Boolean GroupProcessAllChildrenInDrawOrderCommonCB(optr oself,
+						   GrObjChildCallback *cb,
+						   void *cbData);
+
+/***********************************************************************
+ *		Body/bodyUtils.goc
+ ***********************************************************************/
+
+#if ERROR_CHECK
+/* body is an object of an object block of GrObjBodyClass or a subclass
+ * (the asm's *ds:si; ECGrObjBodyCheckLMemObject) or any optr of one
+ * (^lbx:si; ECGrObjBodyCheckLMemOD, by MSG_META_IS_OBJECT_IN_CLASS):
+ * fatal error OBJECT_NOT_A_BODY_OBJECT otherwise */
+void ECGrObjBodyCheckLMemObject(optr body);
+void ECGrObjBodyCheckLMemOD(optr body);
+#else
+#define ECGrObjBodyCheckLMemObject(body)
+#define ECGrObjBodyCheckLMemOD(body)
+#endif
+
+/* GBMarkBusy: MSG_GEN_APPLICATION_MARK_BUSY to the application, then
+ * MSG_META_SUSPEND to the body; GBMarkNotBusy undoes both (unsuspend
+ * first) */
+void GBMarkBusy(optr body);
+void GBMarkNotBusy(optr body);
+
+/*
+ * The children of the body in reverse draw order (GBI_reverseComp,
+ * GOI_reverseLink), as ObjCompProcessChildren: the message form with an
+ * ObjCompCallType (the asm's bx = 0, di = type) and the callback form
+ * (bx:di = routine; cbData is what it had in ax, cx, dx, bp).  TRUE =
+ * stopped in the middle (the asm's carry).
+ */
+Boolean GrObjBodyProcessAllGrObjsInReverseOrderCommon(optr body,
+				ObjCompCallType callType,
+				const GrObjMessage *m);
+Boolean GrObjBodyProcessAllGrObjsInReverseOrderCommonCB(optr body,
+				GrObjChildCallback *cb, void *cbData);
+
+/* m to every child in reverse draw order, return values ignored
+ * (OCCT_SAVE_PARAMS_DONT_TEST_ABORT) */
+void GrObjBodySendToChildrenInReverseOrder(optr body, const GrObjMessage *m);
+
+/*
+ * GrObjBodyGetHighestSelectedChildPosition: the position in the draw
+ * list (*drawPos, the asm's cx) and in the reverse list (*reversePos,
+ * dx) of the selected child furthest along the draw list.  TRUE =
+ * found (the asm's carry set); FALSE: no selected child, the outputs
+ * are undefined (the asm destroyed cx, dx).
+ */
+Boolean GrObjBodyGetHighestSelectedChildPosition(optr body, word *drawPos,
+						 word *reversePos);
+
+/*
+ * The objects the body knows: the edit grab (GBI_targetExcl), the focus
+ * (GBI_focusExcl), the attribute manager (GBI_goam), its text object
+ * (MSG_GOAM_GET_TEXT_OD to the attribute manager), the head (GBI_head),
+ * the mouse grab (GBI_mouseGrab), the ruler (GBI_ruler); NullOptr if
+ * none.  (New names: the asm only had the GrObjBodyMessageTo* routines.)
+ */
+optr GrObjBodyGetEditOD(optr body);
+optr GrObjBodyGetFocusOD(optr body);
+optr GrObjBodyGetGOAMOD(optr body);
+optr GrObjBodyGetGOAMTextOD(optr body);
+optr GrObjBodyGetHeadOD(optr body);
+optr GrObjBodyGetMouseGrabOD(optr body);
+optr GrObjBodyGetRulerOD(optr body);
+
+/*
+ * GrObjBodyMessageTo<X>: m to that object with the asm's MessageFlags
+ * (di): MF_CALL calls (m->GOMD_reply may be NULL when the caller only
+ * waits), without it sent; MF_FIXUP_DS is implied.  FALSE = there is no
+ * such object (the asm's zero flag set; nothing sent).
+ * GrObjBodyMessageToGOAM and ...ToGOAMText always find their object
+ * (the asm's EC error GROBJ_BODY_HAS_NO_ATTRIBUTE_MANAGER otherwise)
+ * and return TRUE.
+ */
+Boolean GrObjBodyMessageToEdit(optr body, MessageFlags mf,
+			       const GrObjMessage *m);
+Boolean GrObjBodyMessageToFocus(optr body, MessageFlags mf,
+				const GrObjMessage *m);
+Boolean GrObjBodyMessageToGOAM(optr body, MessageFlags mf,
+			       const GrObjMessage *m);
+Boolean GrObjBodyMessageToGOAMText(optr body, MessageFlags mf,
+				   const GrObjMessage *m);
+Boolean GrObjBodyMessageToHead(optr body, MessageFlags mf,
+			       const GrObjMessage *m);
+Boolean GrObjBodyMessageToMouseGrab(optr body, MessageFlags mf,
+				    const GrObjMessage *m);
+Boolean GrObjBodyMessageToRuler(optr body, MessageFlags mf,
+				const GrObjMessage *m);
+
+/*
+ * GrObjBodyCallFloater: m recorded (the asm: MF_RECORD, with MF_STACK
+ * if the parameters were on the stack; the destination is filled in by
+ * the head) and sent to the head with MSG_GH_CALL_FLOATER, which
+ * dispatches it to the floater with MF_CALL; m->GOMD_reply receives what
+ * the floater's handler returned (the asm's ax, cx, dx, bp).  See the
+ * notes (the reply of an event dispatched by the head).
+ */
+void GrObjBodyCallFloater(optr body, const GrObjMessage *m);
+
+/*
+ * GrObjBodySendMessageToFloaterIfCurrentBody: m recorded as a classed
+ * event of msgClass (the asm's es:bx) and sent to the head with
+ * MSG_GH_CLASSED_EVENT_TO_FLOATER_IF_CURRENT_BODY(event, body): the
+ * floater gets it only if this body is the head's current body.  No
+ * reply.
+ */
+void GrObjBodySendMessageToFloaterIfCurrentBody(optr body,
+						ClassStruct *msgClass,
+						const GrObjMessage *m);
+
+/* GrObjBodyStandardError: UserStandardDialogOptr, CDT_ERROR and
+ * GIT_NOTIFICATION, with the string errorString (the asm's ^lbx:ax; in
+ * ErrorStrings), no arguments */
+void GrObjBodyStandardError(optr errorString);
+
+/***********************************************************************
+ *		Body/bodyObjArray.goc
+ ***********************************************************************/
+
+/*
+ * ObjArrayProcessChildren: the objects of a chunk array of optrs (the
+ * asm's *ds:si; its block locked by the caller; array is its optr), in
+ * order, as ObjCompProcessChildren does for a composite.  composite is
+ * passed to the callback as its parent (the asm's *es:di; the body or
+ * the attribute manager).  initialChild: the first object to process;
+ * a NullHandle handle part means "start at element n", n in its chunk
+ * part (ConstructOptr(0, n); 0 = all).  TRUE = stopped in the middle
+ * (the callback returned TRUE, the asm's carry).  The callback may
+ * move the array's block and the composite's (the asm: "MAY resize
+ * LMem and/or object blocks"); the array optr stays valid.
+ * ObjArrayProcessChildrenRV goes from the last object backwards; its
+ * initialChild with a NullHandle handle part skips the last n objects.
+ * The ...Msg forms send m with an ObjCompCallType (the asm's callback
+ * segment 0) instead of calling a routine.
+ */
+Boolean ObjArrayProcessChildren(optr array, optr composite,
+				optr initialChild,
+				GrObjChildCallback *cb, void *cbData);
+Boolean ObjArrayProcessChildrenRV(optr array, optr composite,
+				  optr initialChild,
+				  GrObjChildCallback *cb, void *cbData);
+Boolean ObjArrayProcessChildrenMsg(optr array, optr composite,
+				   optr initialChild,
+				   ObjCompCallType callType,
+				   const GrObjMessage *m);
+Boolean ObjArrayProcessChildrenRVMsg(optr array, optr composite,
+				     optr initialChild,
+				     ObjCompCallType callType,
+				     const GrObjMessage *m);
+
+/*
+ * The shared GrObjChildCallbacks of the process-children routines (the
+ * body's lists, ObjArrayProcessChildren; groups may use them too):
+ * GrObjChildMessageCB, the asm kernel's standard callbacks (callback
+ * segment 0, di = ObjCompCallType): GOCM_message called on the child;
+ * with *_TEST_ABORT its reply is the Boolean the asm had in the carry
+ * (TRUE stops; a buffer of its own if GOMD_reply is NULL);
+ * OCCT_ABORT_AFTER_FIRST stops after the first child.
+ * GrObjLockedChildCB: GOLC_callBack with the child's block locked (the
+ * asm kernel's *ds:si; the Port32 kernel does not lock it).
+ */
+typedef struct {
+    ObjCompCallType	GOCM_callType;
+    const GrObjMessage	*GOCM_message;
+} GrObjChildMessage;
+
+typedef struct {
+    GrObjChildCallback	*GOLC_callBack;
+    void		*GOLC_cbData;
+} GrObjLockedChild;
+
+GrObjChildCallback GrObjChildMessageCB;	/* cbData: GrObjChildMessage */
+GrObjChildCallback GrObjLockedChildCB;	/* cbData: GrObjLockedChild */
+
+/***********************************************************************
+ *		Body/bodyPriorityList.goc
+ ***********************************************************************/
+
+/*
+ * The priority list (grobj.goh: PriorityList, PriorityListElement,
+ * PLInit) is a chunk in the body's block (GBI_priorityList), memory
+ * only: the Port32 layout.  PL_message holds a Message (see the notes:
+ * the field is a word in grobj.goh's 16-bit layout).  The routines below
+ * take its optr (the asm's ^lbx:di) and lock the block themselves
+ * (ObjLockObjBlock/MemUnlock): a caller that has the block locked
+ * already is fine (lock count).
+ */
+
+/* free the priority list of the body and the chunks it made (PL_list);
+ * nothing if there is none */
+void GrObjBodyPriorityListDestroy(optr body);
+
+/* PL_class, PL_instructions, PL_message, PL_point (into *point) */
+ClassStruct *PriorityListGetClass(optr list);
+PriorityListInstructions PriorityListGetInstructions(optr list);
+Message PriorityListGetMethod(optr list);
+void PriorityListGetPLPoint(optr list, PointDWFixed *point);
+
+/*
+ * PriorityListInsert: obj with priority and other (the asm's al, ah)
+ * into the list at its place by priority (appended after equals; past
+ * PL_maxElements the lowest falls off).  TRUE = inserted (the asm's
+ * carry set), FALSE = not (its priority was too low for a full list).
+ * The block may move.
+ */
+Boolean PriorityListInsert(optr list, optr obj, byte priority, byte other);
+
+/***********************************************************************
+ *		Body/bodyProcessChildren.goc
+ ***********************************************************************/
+
+/*
+ * GrObjBodyProcessAllGrObjsInDrawOrderCommon (public: grobj.goh, Port32
+ * form (optr grobjBody, ObjCompCallType callType, Message message,
+ * const void *params, word paramSize, void *reply, word replySize),
+ * TRUE = stopped in the middle): the message form, the children of the
+ * body in draw order (GBI_drawComp, GOI_drawLink).  The internal
+ * callers use it directly.  The callback form (the asm's bx:di =
+ * routine):
+ */
+Boolean GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(optr body,
+				GrObjChildCallback *cb, void *cbData);
+
+/*
+ * GrObjBodyFindNextSelectedChildInDrawOrder: from *child (the asm's
+ * ^lcx:dx, the first child to look at) on along the draw list, the
+ * first selected child.  TRUE = found, *child is it (carry set); FALSE
+ * = none, *child unchanged.
+ */
+Boolean GrObjBodyFindNextSelectedChildInDrawOrder(optr body, optr *child);
+
+/* m to every child in draw order, return values ignored
+ * (OCCT_SAVE_PARAMS_DONT_TEST_ABORT) */
+void GrObjBodySendToChildren(optr body, const GrObjMessage *m);
+
+/* m to every text object of the body in draw order (also those in
+ * groups, as the callback of the asm), return values ignored */
+void GrObjBodySendToGrObjTexts(optr body, const GrObjMessage *m);
+
+/* GrObjBodySetGrObjDrawFlagsForDraw (public: grobj.goh, (optr
+ * grobjBody, word drawFlags) -> GrObjDrawFlags; drawFlags the asm's cl
+ * = DrawFlags of MSG_VIS_DRAW; not exported by grobj.gp): GBI_drawFlags
+ * with GODF_DRAW_WITH_INCREASED_RESOLUTION if the body is scaled and
+ * with the print flag of drawFlags */
+
+/***********************************************************************
+ *		Body/bodySelectionList.goc
+ ***********************************************************************/
+
+/*
+ * GrObjBodySelectionArrayLock: lock the block of the selection array
+ * (GBI_selectionArray: a chunk array of optrs in a memory block of its
+ * own).  FALSE: *array is the array's optr (the asm's *ds:si), its block
+ * locked: MemUnlock(OptrToHandle(*array)) when done.  TRUE: there is no
+ * selection array (or it could not be locked; the asm's carry set),
+ * *array is undefined.
+ */
+Boolean GrObjBodySelectionArrayLock(optr body, optr *array);
+
+/* make the selection array (GBI_selectionArray, a new memory block) /
+ * free it (GBI_selectionArray.handle cleared; nothing if none) */
+void GrObjBodyCreateSelectionArray(optr body);
+void GrObjBodyDestroySelectionArray(optr body);
+
+/*
+ * GrObjBodyProcessSelectedGrObjsCommon (public: grobj.goh, Port32 form
+ * (optr grobjBody, Message message, const void *params, word paramSize,
+ * void *reply, word replySize), OCCT_SAVE_PARAMS_DONT_TEST_ABORT, TRUE =
+ * stopped) and GrObjBodyProcessSelectedGrObjsCommonPassFlag (the same
+ * with an ObjCompCallType before... see grobj.goh): the message forms,
+ * the objects of the selection array in order.  Internal callers with
+ * another ObjCompCallType use the PassFlag form.  The callback form
+ * (the asm's bx:di = routine; parent is the body):
+ */
+Boolean GrObjBodyProcessSelectedGrObjsCommonCB(optr body,
+				GrObjChildCallback *cb, void *cbData);
+
+/*
+ * Methods other files called directly; the @extern methods of
+ * bodySelectionList.goc call these:
+ *   GrObjBodyGetBoundsOfSelectedGrObjs: MSG_GB_GET_BOUNDS_OF_SELECTED_
+ *	GROBJS, the RectDWord around all selected objects into *bounds
+ *	(the asm's ss:bp; inverted (7fffffff.., 80000000..) if none);
+ *   GrObjBodyGetDWFBoundsOfSelectedGrObjs: MSG_GB_GET_DWF_BOUNDS_OF_
+ *	SELECTED_GROBJS, the same as a RectDWFixed;
+ *   GrObjBodyGetNumSelectedGrObjs: MSG_GB_GET_NUM_SELECTED_GROBJS, the
+ *	count (the asm's bp; 0 without a selection array);
+ *   GrObjBodyRemoveAllGrObjsFromSelectionList: MSG_GB_REMOVE_ALL_GROBJS_
+ *	FROM_SELECTION_LIST, under MSG_META_SUSPEND/UNSUSPEND;
+ *   GrObjBodySendClassedEventToSelectedGrObjs: MSG_GB_SEND_CLASSED_EVENT_
+ *	TO_SELECTED_GROBJS, the event (the asm's cx) to each selected
+ *	object (dx = TravelOption); the event is freed.
+ */
+void GrObjBodyGetBoundsOfSelectedGrObjs(optr body, RectDWord *bounds);
+void GrObjBodyGetDWFBoundsOfSelectedGrObjs(optr body, RectDWFixed *bounds);
+word GrObjBodyGetNumSelectedGrObjs(optr body);
+void GrObjBodyRemoveAllGrObjsFromSelectionList(optr body);
+void GrObjBodySendClassedEventToSelectedGrObjs(optr body, EventHandle event,
+					       TravelOption travel);
+
+/* TRUE if a selected object is a text object or a selected group holds
+ * one (the asm's carry set) */
+Boolean GrObjBodyCheckForSelectedGrObjTexts(optr body);
+
+/* MSG_VIS_TEXT_GENERATE_NOTIFY(params) to every selected text object
+ * and every text object in a selected group */
+void GrObjBodySendGenerateNotifyToSelectedGrObjTexts(optr body,
+				VisTextGenerateNotifyParams *params);
+
+/* m to the first selected object only (OCCT_ABORT_AFTER_FIRST) */
+void GrObjBodySendToFirstSelectedGrObj(optr body, const GrObjMessage *m);
+
+/* m to the first selected spline guardian / to every selected spline
+ * guardian (objects of SplineGuardianClass; the callbacks test the
+ * class) */
+void GrObjBodySendToFirstSelectedGrObjSpline(optr body,
+					     const GrObjMessage *m);
+void GrObjBodySendToSelectedGrObjSplines(optr body, const GrObjMessage *m);
+
+/* m to every selected object, return values ignored
+ * (OCCT_SAVE_PARAMS_DONT_TEST_ABORT) */
+void GrObjBodySendToSelectedGrObjs(optr body, const GrObjMessage *m);
+
+/* GrObjBodySendToSelectedGrObjs, then m to the edit grab (sent, not
+ * called: the asm passed MF_FIXUP_DS only; a reply in m is filled by
+ * the selected objects only) */
+void GrObjBodySendToSelectedGrObjsAndEditGrab(optr body,
+					      const GrObjMessage *m);
+
+/* m to the selected objects until one answers TRUE
+ * (OCCT_SAVE_PARAMS_TEST_ABORT: m's reply is a Boolean, the asm's
+ * carry); TRUE = stopped by an object */
+Boolean GrObjBodySendToSelectedGrObjsTestAbort(optr body,
+					       const GrObjMessage *m);
+
+/***********************************************************************
+ *		Body/body.goc
+ ***********************************************************************/
+
+/*
+ * GrObjBodyCreateGState (MSG_GB_CREATE_GSTATE; called directly by
+ * grobjAccessBody.goc, the method calls it): a new gstate with the
+ * transform of the body's cached GBI_graphicsState (or through
+ * MSG_VIS_VUP_CREATE_GSTATE if the body has none); the caller destroys
+ * it (GrDestroyState).  (The asm returned it in bp.)
+ */
+GStateHandle GrObjBodyCreateGState(optr body);
+
+/* GBI_currentOptions from GBI_defaultOptions and GBI_currentModifiers
+ * (the GOFA_TOGGLE_BITS of the modifiers toggle, the GOFA_OR_BITS are
+ * or'ed); if they changed, the change is passed on as the asm does */
+void GrObjBodySetOptions(optr body);
+
+/***********************************************************************
+ *		Body/bodyMouse.goc
+ ***********************************************************************/
+
+/* GBI_mouseGrab cleared (nothing else) */
+void GrObjBodyClearMouseGrab(optr body);
+
+/***********************************************************************
+ *		Body/bodyGroup.goc
+ ***********************************************************************/
+
+/*
+ * A routine of a transfer item format table (the asm's
+ * PasteInsideOverlapErrorTransferItemFormatRoutineTable and
+ * StandardPasteTransferItemFormatRoutineTable: near routines called with
+ * *ds:si = body, bx = file of the transfer item, ax = VM block of the
+ * format's chain, cx, dx = its extra words, bp = the caller's data).
+ * data is what the caller passed in bp: a word or, as for the paste
+ * point, the address of the caller's data (a pointer on Port32).
+ * Returns what the asm returned in bp.
+ */
+typedef word GrObjTransferFormatFunc(optr body, VMFileHandle file,
+				     VMBlockHandle chain, word extra1,
+				     word extra2, void *data);
+
+/*
+ * The formats the body pastes, in order of preference (bodyGroup.goc;
+ * bodyTransfer.goc uses it too): the asm's BigFourTransferItemFormatTable
+ * without its count word: GROBJ_BIG_FOUR_FORMATS entries of
+ * {manufacturer, format}: CIF_GROBJ, CIF_BITMAP, CIF_TEXT,
+ * CIF_GRAPHICS_STRING of MANUFACTURER_ID_GEOWORKS.  A routine table
+ * for it has GROBJ_BIG_FOUR_FORMATS entries in the same order.
+ */
+#define GROBJ_BIG_FOUR_FORMATS	4
+typedef struct {
+    ManufacturerID	GOTF_manufacturer;
+    ClipboardItemFormat	GOTF_format;
+} GrObjTransferFormat;
+extern const GrObjTransferFormat BigFourTransferItemFormatTable[
+						GROBJ_BIG_FOUR_FORMATS];
+
+/*
+ * GrObjBodyCallTransferItemFormatRoutine: the first of the numFormats
+ * formats that the transfer item (file:header, the asm's bx:ax) has
+ * (ClipboardRequestItemFormat), and its routine of routines[] called
+ * with data.  FALSE: called, *result is its return value (the asm's bp;
+ * carry clear); TRUE: no format matched (carry set), *result unchanged.
+ */
+Boolean GrObjBodyCallTransferItemFormatRoutine(optr body, VMFileHandle file,
+		VMBlockHandle header, const GrObjTransferFormat *formats,
+		word numFormats, GrObjTransferFormatFunc *const *routines,
+		void *data, word *result);
+
+/* TRUE if the bounds of the selected objects are within maxDim (the
+ * asm's dx, a WWFixed int part) in width and height (the asm's carry
+ * set), FALSE if not */
+Boolean GrObjBodyCheckBoundsOfSelectedGrObjs(optr body, word maxDim);
+
+/***********************************************************************
+ *		Body/bodyImpex.goc
+ ***********************************************************************/
+
+/*
+ * GrObjBodyImportHugeBitmap: a BitmapGuardian with a VisBitmap made of
+ * the huge bitmap file:block, centered on *center, made valid and
+ * handed to the paste callback (GrObjBodyCallPasteCallBack).  The
+ * caller must have set or cleared ATTR_GB_PASTE_CALL_BACK before.
+ */
+void GrObjBodyImportHugeBitmap(optr body, VMFileHandle file,
+			       VMBlockHandle block, const PointDWFixed *center);
+
+/* GrObjBodyParseGString (public: grobj.goh, (optr bodyOD, VMFileHandle
+ * gstringFile, VMBlockHandle gstringBlock, PointDWFixed *origin)): the
+ * whole gstring in one GString object centered on *origin.  (The asm
+ * has an older version under "ifdef DONT_DELETE", never defined, that
+ * made a grobject of each output element.) */
+
+/***********************************************************************
+ *		Body/bodyTransfer.goc
+ ***********************************************************************/
+
+/*
+ * GenerateTransferItem: a transfer item (ClipboardItemHeader in file,
+ * GrObj, gstring and bitmap formats as the asm) of the selected
+ * objects, origin the selection's reference point (the asm's ss:bp;
+ * stored in GBI_interestingPoint first).  Returns the VM block of the
+ * ClipboardItemHeader.  The GrObj format is the DOS16 transfer format
+ * (grobjInt.goh).
+ */
+VMBlockHandle GenerateTransferItem(optr body, const PointDWFixed *origin,
+				   VMFileHandle file);
+
+/* the paste callback (ATTR_GB_PASTE_CALL_BACK): set it to message msg
+ * to od (the asm's ax, ^lcx:dx), clear it, or call it for a newly pasted
+ * object newObj (msg(newObj) sent to od, MF_FIXUP_DS, or without the
+ * vardata MSG_GB_STANDARD_PASTE_CALL_BACK(newObj) to the body) */
+void GrObjBodySetPasteCallBack(optr body, optr od, Message msg);
+void GrObjBodyClearPasteCallBack(optr body);
+void GrObjBodyCallPasteCallBack(optr body, optr newObj);
+
+/*
+ * GrObjBodyGetPastePoint: *point = GBI_interestingPoint if it is in the
+ * window, else the center of the window.  TRUE = the interesting point
+ * (also when the body has no gstate; the asm's carry set), FALSE = the
+ * window's center.
+ */
+Boolean GrObjBodyGetPastePoint(optr body, PointDWFixed *point);
+
+/* GrObjBodyGetWinCenter: *center = the center of the body's window
+ * (GrGetWinBoundsDWord of GBI_graphicsState).  TRUE = no window (no
+ * gstate; carry set, *center unchanged) */
+Boolean GrObjBodyGetWinCenter(optr body, PointDWFixed *center);
+
+/* MSG_GO_BECOME_SELECTED(hum) to child (sent, MF_FIXUP_DS) */
+void GrObjBodySendBecomeSelectedToChild(optr body, optr child,
+					HandleUpdateMode hum);
+
+/*
+ * GrObjParseOneGrObj: make the grobject of the transfer record that
+ * gtp->GTP_vmFile and gtp->GTP_id name (a VM block whose
+ * VMLinkAndGrObjRelocation or VMChainTree heads it, or a DB item that
+ * starts with the GrObjEntryPointRelocation): its class from the
+ * DOS16 record (GrObjReadEntryPointRelocation), instantiated by
+ * instantiateMsg to parent (the asm's ax, a message taking the class
+ * pointer, e.g. MSG_GB_INSTANTIATE_GROBJ; parent the body or a group,
+ * the asm's *ds:si), then MSG_GO_READ_INSTANCE_FROM_TRANSFER(gtp)
+ * reads the rest (DOS16 layout: GrObjDefiningDataDOS16 & co.).
+ * Returns the new grobject (the asm's ^lcx:dx).
+ */
+optr GrObjParseOneGrObj(optr parent, GrObjTransferParams *gtp,
+			Message instantiateMsg);
+
+/*
+ * GrObjReadEntryPointRelocation: the class of a transfer record's
+ * GrObjEntryPointRelocation (the asm's es:di; read from the DOS16
+ * data, its layout is the same on every host): ObjRelocateEntryPoint
+ * of GOEPR_fullRelocation, or if that geode is gone the leaf grobj
+ * class: export GOEPR_grObjEntryPoint of "grobj   ".  (The asm
+ * returned cx:dx.)
+ */
+ClassStruct *GrObjReadEntryPointRelocation(
+				const GrObjEntryPointRelocation *epr);
+
+/***********************************************************************
+ *		Body/bodyUI.goc
+ ***********************************************************************/
+
+/* GrObjBodyUpdateEditController: the GWNT_SELECT_STATE_CHANGE
+ * notification (clipboard formats, selection count) to the edit
+ * controller, unless the body has a target (edit) object */
+void GrObjBodyUpdateEditController(optr body);
+
+/* GrObjTestSupportedTransferFormats (public: grobj.goh, (ClipboardItemFlags
+ * cif) -> optr): the owner of the clipboard item if it has a GrObj, text,
+ * bitmap or gstring format, NullOptr if none (the asm: carry set and
+ * ^lcx:dx the owner).  Internal callers test for NullOptr. */
+
+/***********************************************************************
+ *		Pointer/pointer.goc
+ ***********************************************************************/
+
+#if ERROR_CHECK
+/* obj is an object of PointerClass or a subclass (fatal error
+ * OBJECT_NOT_A_DRAW_OBJECT otherwise) */
+void ECPointerCheckLMemObject(optr obj);
+#else
+#define ECPointerCheckLMemObject(obj)
+#endif
+
+/*
+ * PointerTryHandleHit: GOOMD_origMousePt from the mouse position, then
+ * if the point is over a handle of a selected object, that object's
+ * resize/rotate is started (modes: how to treat corner handle hits, the
+ * asm's al).  TRUE = handled (carry set).
+ */
+Boolean PointerTryHandleHit(optr pointer, GrObjMouseData *mouseData,
+			    PointerModes modes);
+
+/***********************************************************************
+ *		Pointer/pointerUtils.goc
+ ***********************************************************************/
+
+/* PointerEndCleanUp: after END_SELECT/END_MOVE_COPY: GOI_actionModes
+ * cleared, MSG_GO_RELEASE_MOUSE to itself, ATTR_GO_OBJ_MANIP_DATA
+ * deleted.  obj is the pointer or another grobject (bitmapGuardian) */
+void PointerEndCleanUp(optr obj);
+
+/*
+ * PointerGetObjManipVarData: ATTR_GO_OBJ_MANIP_DATA of obj, added if
+ * missing (zeroed).  *data points to it (the asm's ds:bx; invalid after
+ * anything that may move the block).  TRUE = it existed already (carry
+ * set), FALSE = just made.
+ */
+Boolean PointerGetObjManipVarData(optr obj, GrObjObjManipData **data);
+
+/*
+ * The deltas of a drag, sent with msg to the action object
+ * (GOOMD_actionGrObj) or, if there is none, to the selected objects:
+ * PointerSendMouseDelta: the mouse delta from GOOMD_origMousePt as a
+ *	GrObjMouseData (msg takes a GrObjMouseData *, MF_STACK in the asm;
+ *	to the selection with GrObjSendToSelectedGrObjsShareData);
+ * PointerSendResizeDelta: a GrObjResizeMouseData (the delta, the
+ *	grabbed and opposite handles of GOOMD_*Handle);
+ * PointerSendRotateDelta: a GrObjRotateMouseData (the angle from
+ *	GOOMD_initialAngle/GOOMD_oppositeInitialAngle, about the center or
+ *	GOOMD_oppositeAnchor by GOFA_ABOUT_OPPOSITE).
+ * mouseData: the current mouse position, gstate and GrObjFunctionsActive
+ * (GOMD_point, GOMD_gstate, GOMD_goFA; the asm's ss:bp).  obj is the
+ * pointer (or a grobject: bitmapGuardian, grobjInteractive).
+ */
+void PointerSendMouseDelta(optr obj, Message msg, GrObjMouseData *mouseData);
+void PointerSendResizeDelta(optr obj, Message msg,
+			    GrObjMouseData *mouseData);
+void PointerSendRotateDelta(optr obj, Message msg,
+			    GrObjMouseData *mouseData);
+
+/* m to GOOMD_actionGrObj of obj (sent, MF_FIXUP_DS, as the asm; m's
+ * reply unused: callers wanting one use PointerGetObjManipVarData and
+ * @call).  TRUE = sent (carry set), FALSE = no action object */
+Boolean PointerSendToActionGrObj(optr obj, const GrObjMessage *m);
+
+/* GOOMD_origMousePt = *point (the vardata made if missing) */
+void PointerSetOrigMousePt(optr obj, const PointDWFixed *point);
+
+/* GOOMD_grabbedHandle = grabbed, GOOMD_oppositeHandle = its opposite
+ * (~grabbed & the GrObjHandleSpecification bits) */
+void PointerSetResizeInfo(optr obj, GrObjHandleSpecification grabbed);
+
+/* PointerSetRotateInfo: GOOMD_origMousePt = the action object's center
+ * (MSG_GO_GET_CENTER), GOOMD_initialAngle (center to *mouse), the
+ * opposite anchor of grabbed and its angle to *mouse
+ * (GOOMD_oppositeAnchor, GOOMD_oppositeInitialAngle,
+ * GOOMD_oppositeHandle) */
+void PointerSetRotateInfo(optr pointer, const PointDWFixed *mouse,
+			  GrObjHandleSpecification grabbed);
+
+/* OT_center of the pointer's normal transform = *mouse */
+void PointerStoreCenter(optr pointer, const PointDWFixed *mouse);
+
+/***********************************************************************
+ *		Main/globalUtils.goc
+ ***********************************************************************/
+
+/*
+ * (GrObjBorrowStackSpaceWithData and GrObjReturnStackSpaceWithData have
+ * no C form: the callers call on directly, see the head of this file.)
+ */
+
+/* Expand *primary to take in *secondary (both RectDWord, ordered). */
+void GrObjCombineRectDWords(RectDWord *primary, const RectDWord *secondary);
+
+/*
+ * The asm's rect and point tests ('?' dropped; TRUE = the asm's carry
+ * set).  GrObjIsRectDWordInsideRectDWord: *secondary inside *primary,
+ * matching edges inside.  GrObjIsRectDWordOverlappingRectDWord: not
+ * overlapping if a left is >= the other right or a top >= the other
+ * bottom.  GrObjGlobalIsPoint...InsideRect...: matching edges inside.
+ */
+Boolean GrObjIsRectDWordInsideRectDWord(const RectDWord *primary,
+					const RectDWord *secondary);
+Boolean GrObjIsRectDWordOverlappingRectDWord(const RectDWord *a,
+					     const RectDWord *b);
+Boolean GrObjGlobalIsPointWWFixedInsideRectWWFixed(const RectWWFixed *rect,
+						   const PointWWFixed *point);
+Boolean GrObjGlobalIsPointDWFixedInsideRectDWFixed(const RectDWFixed *rect,
+						   const PointDWFixed *point);
+
+/* Expand *primary (ordered RectDWFixed) to take in *secondary. */
+void GrObjGlobalCombineRectDWFixeds(RectDWFixed *primary,
+				    const RectDWFixed *secondary);
+
+/* Grow the ordered *rect so that it holds *point. */
+void GrObjGlobalCombineRectDWFixedWithPointDWFixed(RectDWFixed *rect,
+						   const PointDWFixed *point);
+void GrObjGlobalCombineRectWWFixedWithPointWWFixed(RectWWFixed *rect,
+						   const PointWWFixed *point);
+
+/* All four sides of *rect set to *point. */
+void GrObjGlobalInitRectDWFixedWithPointDWFixed(RectDWFixed *rect,
+						const PointDWFixed *point);
+void GrObjGlobalInitRectWWFixedWithPointWWFixed(RectWWFixed *rect,
+						const PointWWFixed *point);
+
+/* *rect = the bounds of the four points. */
+void GrObjGlobalSetRectDWFixedFromFourPointDWFixeds(RectDWFixed *rect,
+					const FourPointDWFixeds *points);
+
+/* *dest = *src (the asm: ds:si dest, es:di source). */
+void GrObjGlobalCopyRectDWFixed(RectDWFixed *dest, const RectDWFixed *src);
+
+/* Each side of the ordered rect moved out by *delta (di:dx:cx); a
+ * negative delta shrinks it. */
+void GrObjGlobalExpandRectDWFixedByDWFixed(RectDWFixed *rect,
+					   const DWFixed *delta);
+
+/* The same for a RectWWFixed: by delta (dx:cx) on all sides, or by x
+ * (dx:cx) left and right and y (bx:ax) top and bottom. */
+void GrObjGlobalExpandRectWWFixedByWWFixed(RectWWFixed *rect, WWFixed delta);
+void GrObjGlobalAsymetricExpandRectWWFixedByWWFixed(RectWWFixed *rect,
+						    WWFixed x, WWFixed y);
+
+/* TRUE (the asm's carry set) if the width and the height of the
+ * ordered rect are both <= max (dx:cx). */
+Boolean GrObjGlobalCheckWWFixedDimensionsOfRectDWFixed(const RectDWFixed *rect,
+						       WWFixed max);
+
+/* The width and height of the ordered rect as WWFixeds.  TRUE (carry
+ * set) if both fit; FALSE: *width, *height undefined. */
+Boolean GrObjGlobalGetWWFixedDimensionsFromRectDWFixed(const RectDWFixed *rect,
+						       WWFixed *width,
+						       WWFixed *height);
+
+/* A GrObjTransMatrix to 1 0 / 0 1; a TransMatrix to 1 0 / 0 1 / 0 0. */
+void GrObjGlobalInitGrObjTransMatrix(GrObjTransMatrix *m);
+void GrObjGlobalInitTransMatrix(TransMatrix *m);
+
+/*
+ * GrObjGlobalCompleteHitDetectionWithAreaAttrCheck: the evaluation of a
+ * point after the geometry test, from the area attributes of oself.
+ * inInnerRect: the asm's carry (TRUE: the point was inside the inner
+ * rect, FALSE: it was on the line).  Returns the rating (al) and the
+ * notes in *notes (dx).
+ */
+EvaluatePositionRating GrObjGlobalCompleteHitDetectionWithAreaAttrCheck(
+				optr oself, Boolean inInnerRect,
+				EvaluatePositionNotes *notes);
+
+/*
+ * The slop of hit detection: one device pixel converted to OBJECT
+ * coordinates (the larger of the axes) plus half the line width of
+ * oself; *x (dx:cx) for the vertical edges, *y (bx:ax) for the
+ * horizontal ones.  ...InPARENT: the device pixel in PARENT coordinates
+ * plus half the line width.
+ */
+void GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjust(optr oself,
+						       WWFixed *x, WWFixed *y);
+void GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjustInPARENT(optr oself,
+						       WWFixed *x, WWFixed *y);
+
+/*
+ * The message classifiers: TRUE (carry set) if msg is a MetaTextMessage,
+ * a MetaSearchSpellMessage, MSG_META_SUSPEND/MSG_META_UNSUSPEND; the
+ * Classed forms look at the message and class of a classed event (the
+ * asm's cx) and say whether it is a MetaTextMessage or a
+ * MetaStylesMessage (the event is not freed).
+ */
+Boolean GrObjGlobalCheckForMetaTextMessages(Message msg);
+Boolean GrObjGlobalCheckForMetaSearchSpellMessages(Message msg);
+Boolean GrObjGlobalCheckForMetaSuspendUnsuspendMessages(Message msg);
+Boolean GrObjGlobalCheckForClassedMetaTextMessages(EventHandle event);
+Boolean GrObjGlobalCheckForClassedMetaStylesMessages(EventHandle event);
+
+/*
+ * The undo chain (to the process, MSG_GEN_PROCESS_UNDO_*):
+ * GrObjGlobalStartUndoChain: a chain titled by the string undoTitle
+ * (cx:dx), for oself (the chain's owner).  GrObjGlobalStartUndoChainNoText:
+ * without a title.  Both return TRUE (carry set) if actions are being
+ * ignored (the chain is still started, so the end balances).
+ * GrObjGlobalEndUndoChain ends one (always, even when ignoring).
+ * GrObjGlobalUndoIgnoreActions / ...AcceptActions: the process ignores
+ * undo actions from now on / again takes them (no flush).
+ */
+Boolean GrObjGlobalStartUndoChain(optr oself, optr undoTitle);
+Boolean GrObjGlobalStartUndoChainNoText(optr oself);
+void GrObjGlobalEndUndoChain(void);
+void GrObjGlobalUndoIgnoreActions(void);
+void GrObjGlobalUndoAcceptActions(void);
+
+/*
+ * Undo actions to the process (MSG_GEN_PROCESS_UNDO_ADD_ACTION) with
+ * oself as the output.  The UAS_appType is a GrObjUndoAppType: the
+ * message to undo with (the asm's ax) and the one to free the action
+ * (di); both are GrObj messages below 0x10000 and are stored as words.
+ * Flags: UADT_FLAGS with flags (dx:cx) and extraFlags (bp).
+ * VM chain: UADT_VM_CHAIN with chain (dx:cx: DB group:item, or the VM
+ * block << 16 when dx was 0 ... as the asm: chain is stored as passed)
+ * in file (bp).  auaFlags: the asm's bx.
+ */
+void GrObjGlobalAddFlagsUndoAction(optr oself, Message undoMsg,
+				   Message freeMsg, dword flags,
+				   word extraFlags,
+				   AddUndoActionFlags auaFlags);
+void GrObjGlobalAddVMChainUndoAction(optr oself, Message undoMsg,
+				     Message freeMsg, VMChain chain,
+				     VMFileHandle file,
+				     AddUndoActionFlags auaFlags);
+
+/*
+ * Undo actions whose data hold an optr (Port32): the asm stored the optr
+ * (cx:dx) as the flags of a UADT_FLAGS action and got it back in the
+ * registers of the undo message.  A Port32 optr does not fit the dword
+ * of UADF_flags, so these actions are UADT_PTR: params (size bytes) is
+ * the goc parameter structure of undoMsg (Port32/ABI.md section 5: the
+ * parameters in declaration order, e.g. struct { optr child;
+ * GroupAddGrObjFlags flags; } for MSG_GROUP_ADD_GROBJ).  The process
+ * copies it into a DB item of the undo file (the action is added with a
+ * call, so params may be on the caller's stack) and frees the item with
+ * the action; MSG_META_UNDO and MSG_META_UNDO_FREEING_ACTION get it back
+ * as UADT_OPTR (the item locked), and GrObjGlobalUndoCallWithData
+ * passes the item as undoMsg's parameter structure.  freeMsg must take
+ * the same parameters or none.  Used by the group (adding and removing
+ * children) and the body (removing a child).
+ */
+void GrObjGlobalAddPtrUndoAction(optr oself, Message undoMsg,
+				 Message freeMsg, const void *params,
+				 word size, AddUndoActionFlags auaFlags);
+
+/*
+ * GrObjGlobalUndoCallWithData (grobjUndo.goc): msg to oself with the
+ * data of an undo action as its parameters, for the MSG_META_UNDO and
+ * MSG_META_UNDO_FREEING_ACTION handlers of GrObjClass and the body.  The
+ * asm loaded cx, dx and bp from the first three words of UAS_data
+ * whatever its type.  UADT_FLAGS: the UndoActionDataFlags as the
+ * parameter structure (the GrObj messages undone with flags take words
+ * in the cx, dx, bp order, or none).  UADT_VM_CHAIN: (DBGroup group =
+ * dx, DBItem item = cx, VMFileHandle file = bp), the chain being a DB
+ * group:item.  UADT_OPTR (an action added with
+ * GrObjGlobalAddPtrUndoAction): the locked DB item.
+ */
+void GrObjGlobalUndoCallWithData(optr oself, Message msg,
+				 const UndoActionStruct *uas);
+
+/* A DB item of size bytes (ungrouped) in the process's undo file: the
+ * file (the asm's bx), *group (ax) and *item (di). */
+VMFileHandle GrObjGlobalAllocUndoDBItem(word size, DBGroup *group,
+					DBItem *item);
+
+/* The VM file of the block of grobjects (MGIT_OWNER_OR_VM_FILE_HANDLE
+ * of the block; the asm: ds). */
+VMFileHandle GrObjGlobalGetVMFile(MemHandle grobjBlock);
+
+/*
+ * The action notification of oself (variable data of type vardataType:
+ * ATTR_GO_ACTION_NOTIFICATION or ATTR_GB_ACTION_NOTIFICATION, a
+ * GrObjActionNotificationStruct): set the output (NullOptr clears the
+ * data; setting clears any suspension), suspend (count up if the data
+ * exists), unsuspend (count down).
+ */
+void GrObjGlobalSetActionNotificationOutput(optr oself,
+					    VardataKey vardataType,
+					    optr output);
+void GrObjGlobalSuspendActionNotification(optr oself, VardataKey vardataType);
+void GrObjGlobalUnsuspendActionNotification(optr oself,
+					    VardataKey vardataType);
+
+/*
+ * The notification blocks of the controllers: a sharable zeroed block of
+ * size bytes with a reference count of 1, 0 if it could not be
+ * allocated (the asm's carry); GrObjGlobalUpdateControllerLow sends it
+ * (data 0: null data, on lost selection) with
+ * MSG_META_NOTIFY_WITH_DATA_BLOCK (notificationType) to the application's
+ * GCN list listType (MSG_META_GCN_LIST_SEND, GCNLSF_SET_STATUS), taking
+ * and dropping a reference around the send.
+ */
+MemHandle GrObjGlobalAllocNotifyBlock(word size);
+void GrObjGlobalUpdateControllerLow(MemHandle data,
+				    GeoWorksGenAppGCNListType listType,
+				    GeoWorksNotificationType notificationType);
+
+/*
+ * The mouse messages: a system mouse message (MSG_META_START_SELECT ...,
+ * MSG_META_PTR) to the GrObj one (MSG_GO_LARGE_START_SELECT ...), and a
+ * GrObj mouse message to the large / small system one.  The asm passed
+ * the message in cx and returned it in ax.
+ */
+Message GrObjGlobalConvertSystemMouseMessage(Message systemMsg);
+Message GrObjConvertGrObjMouseMessageToLarge(Message grobjMsg);
+Message GrObjConvertGrObjMouseMessageToSmall(Message grobjMsg);
+
+/*
+ * The priority list of the body (oself: a grobject or the body; the
+ * messages go to its body):
+ * GrObjGlobalInitAndFillPriorityList: initialise it (maxElements, the
+ * PriorityListInstructions, the class cls for PLI_ONLY_*_CLASS; the
+ * asm's bx:di) and have the body fill it with msg (the asm's ax) for
+ * *point.
+ * GrObjGlobalGetChildrenWithHandleHit: fill it with the objects whose
+ * handle *point hits; msg is MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE or
+ * one of its _MOVE_RESIZE/_MOVE_ROTATE forms.
+ * GrObjGlobalCheckForPointOverAHandle: that, then TRUE (carry set) if
+ * an object's handle was hit, with its handle in *handle (al); the
+ * object is the first of the priority list.
+ * GrObjGlobalCheckForPointOverBounds: TRUE if *point is over the bounds
+ * of any grobject.
+ */
+void GrObjGlobalInitAndFillPriorityList(optr oself, const PointDWFixed *point,
+					Message msg, word maxElements,
+					PriorityListInstructions instructions,
+					ClassStruct *cls);
+void GrObjGlobalGetChildrenWithHandleHit(optr oself,
+					 const PointDWFixed *point,
+					 Message msg);
+Boolean GrObjGlobalCheckForPointOverAHandle(optr oself,
+					    const PointDWFixed *point,
+					    Message msg,
+					    GrObjHandleSpecification *handle);
+Boolean GrObjGlobalCheckForPointOverBounds(optr oself,
+					   const PointDWFixed *point);
+
+/***********************************************************************
+ *		Main/largeRect.goc
+ ***********************************************************************/
+
+/* GrObjDraw32BitRect (public: grobj.goh) */
+
+/***********************************************************************
+ *		Main/globalErrorUtils.goc
+ ***********************************************************************/
+
+/* the EC checks of an area / line element (the asm: ds:bp) */
+#if ERROR_CHECK
+void GrObjCheckGrObjBaseAreaAttrElement(const GrObjBaseAreaAttrElement *e);
+void GrObjCheckGrObjBaseLineAttrElement(const GrObjBaseLineAttrElement *e);
+#else
+#define GrObjCheckGrObjBaseAreaAttrElement(e)
+#define GrObjCheckGrObjBaseLineAttrElement(e)
+#endif
+
+/***********************************************************************
+ *		Attr/attr.goc
+ ***********************************************************************/
+
+/*
+ * GrObjChangeAreaAttrCommon: change one field of oself's area element
+ * (GrObjChangeGrObjBaseAreaAttrElementField: data, fieldOffset,
+ * fieldSize) if the attributes may be changed, with the undo chain, the
+ * invalidation, the area UI notification and ObjMarkDirty.  FALSE (carry
+ * clear): may not be changed, nothing done.
+ */
+Boolean GrObjChangeAreaAttrCommon(optr oself, dword data, word fieldOffset,
+				  word fieldSize);
+
+/***********************************************************************
+ *		Attr/attrUtils.goc
+ ***********************************************************************/
+
+/*
+ * Elements of the attribute manager's arrays, for oself (any grobject;
+ * the arrays are reached through the body's attribute manager).
+ * Add: the element (or one more reference to an equal one): its token
+ * (ax); *newlyAdded (may be NULL) TRUE if it was new (the asm's carry).
+ * The structures are read for GrObjDetermine*AttributeDataSize bytes.
+ * AddRef: one more reference to token (cx).  Deref: one less; TRUE
+ * (carry set) if the element was removed.
+ */
+word GrObjAddGrObjFullAreaAttrElement(optr oself,
+				      const GrObjFullAreaAttrElement *element,
+				      Boolean *newlyAdded);
+word GrObjAddGrObjFullLineAttrElement(optr oself,
+				      const GrObjFullLineAttrElement *element,
+				      Boolean *newlyAdded);
+void GrObjAddRefGrObjAreaToken(optr oself, word token);
+void GrObjAddRefGrObjLineToken(optr oself, word token);
+Boolean GrObjDerefGrObjAreaToken(optr oself, word token);
+Boolean GrObjDerefGrObjLineToken(optr oself, word token);
+
+/*
+ * The element of token (cx) into *element (ss:bp): TRUE (carry set) if
+ * it exists; FALSE: *element is garbage.  GrObjGetGrObjFullLineAttrElement
+ * is exported by grobj32.gp (as by grobj.gp), with this prototype.
+ */
+Boolean GrObjGetGrObjFullAreaAttrElement(optr oself, word token,
+					 GrObjFullAreaAttrElement *element);
+Boolean GrObjGetGrObjFullLineAttrElement(optr oself, word token,
+					 GrObjFullLineAttrElement *element);
+
+/* The size of the attribute data of the structure (only the base
+ * element for now). */
+word GrObjDetermineAreaAttributeDataSize(const GrObjBaseAreaAttrElement *e);
+word GrObjDetermineLineAttributeDataSize(const GrObjBaseLineAttrElement *e);
+
+/*
+ * Change one field: drop the reference to token (cx) and add one to an
+ * element equal to it but for the field; the new token (cx).
+ * ...Field: data (dx:ax) of fieldSize bytes 1..4 (1: the low byte, 3:
+ * the low three bytes, as al / ax / dl:ax / dx:ax) at fieldOffset
+ * (bx; offsetof in GrObjBaseAreaAttrElement / GrObjBaseLineAttrElement,
+ * the Port32 layout).  ...ByteRecord: the byte at fieldOffset gets
+ * setBits (al) set and resetBits (ah) cleared.
+ */
+word GrObjChangeGrObjBaseAreaAttrElementField(optr oself, word token,
+					      dword data, word fieldOffset,
+					      word fieldSize);
+word GrObjChangeGrObjBaseLineAttrElementField(optr oself, word token,
+					      dword data, word fieldOffset,
+					      word fieldSize);
+word GrObjChangeGrObjBaseAreaAttrElementByteRecord(optr oself, word token,
+						   byte setBits,
+						   byte resetBits,
+						   word fieldOffset);
+word GrObjChangeGrObjBaseLineAttrElementByteRecord(optr oself, word token,
+						   byte setBits,
+						   byte resetBits,
+						   word fieldOffset);
+
+/* The undo chain for the coming area / line change of oself; the
+ * invalidation and the area / line UI notification after it. */
+void GrObjAttrGenerateUndoAreaAttrChangeChain(optr oself);
+void GrObjAttrGenerateUndoLineAttrChangeChain(optr oself);
+void GrObjAttrInvalidateAndSendAreaUINotification(optr oself);
+void GrObjAttrInvalidateAndSendLineUINotification(optr oself);
+
+/*
+ * The attributes to a gstate (the asm's di, unchanged).
+ * ...Token: of the element token (cx) of oself's arrays.
+ * ...FullElement: of the structure (ss:bp).
+ * GrObjApplyBackgroundAttrs: the background of oself: white, SDM_100,
+ * MM_COPY, dithered to mono.
+ */
+void GrObjApplyGrObjAreaToken(optr oself, word token, GStateHandle gstate);
+void GrObjApplyGrObjLineToken(optr oself, word token, GStateHandle gstate);
+void GrObjApplyGrObjFullAreaAttrElement(const GrObjFullAreaAttrElement *e,
+					GStateHandle gstate);
+void GrObjApplyGrObjFullLineAttrElement(const GrObjFullLineAttrElement *e,
+					GStateHandle gstate);
+void GrObjApplyBackgroundAttrs(optr oself, GStateHandle gstate);
+
+/*
+ * Single values of oself's elements (0 / defaults if the element is
+ * null or of another type, as the asm):
+ * GrObjGetAreaInfoAndMask: the GrObjAreaAttrInfoRecord (al), the mask
+ *	(ah) in *mask (may be NULL).
+ * GrObjGetLineInfo: the GrObjLineAttrInfoRecord (al).
+ * GrObjGetArrowheadInfo: that, and the arrowhead's *length (bl) and
+ *	*angle (bh).
+ * GrObjGetLineWidth: the line width (di:bp); 0 if the element is null
+ *	or the line mask is SDM_0.
+ * GrObjGetStartingGradientColor / ...Ending...: the colour (cl, ch, dl:
+ *	r, g, b) in *rgb; 0, 0, 0 unless a GOAAET_GRADIENT element.
+ * GrObjGetNumberOfGradientIntervals: cx, 0 unless gradient.
+ * GrObjGetGradientType: al, GOGT_LEFT_TO_RIGHT unless gradient.
+ */
+GrObjAreaAttrInfoRecord GrObjGetAreaInfoAndMask(optr oself,
+						SystemDrawMask *mask);
+GrObjLineAttrInfoRecord GrObjGetLineInfo(optr oself);
+GrObjLineAttrInfoRecord GrObjGetArrowheadInfo(optr oself, byte *length,
+					      byte *angle);
+WWFixed GrObjGetLineWidth(optr oself);
+void GrObjGetStartingGradientColor(optr oself, RGBValue *rgb);
+void GrObjGetEndingGradientColor(optr oself, RGBValue *rgb);
+word GrObjGetNumberOfGradientIntervals(optr oself);
+GrObjGradientType GrObjGetGradientType(optr oself);
+
+/***********************************************************************
+ *		Attr/attrMgr.goc
+ ***********************************************************************/
+
+/*
+ * GrObjAttributeManagerMessageToText: m to the attribute manager's text
+ * object (GOAMI_text; EC: GROBJ_ATTRIBUTE_MANAGER_HAS_NO_TEXT_OBJECT if
+ * none) with mf (the asm's di; MF_CALL calls, GOMD_reply may be NULL).
+ * GrObjAttributeManagerGetTextOD (new name): that object, for
+ * @call/@send.
+ */
+void GrObjAttributeManagerMessageToText(optr goam, MessageFlags mf,
+					const GrObjMessage *m);
+optr GrObjAttributeManagerGetTextOD(optr goam);
+
+/*
+ * GOAMMessageToBodyList: m to every body of the attribute manager's body
+ * list (GOAMI_bodyList, an ObjArray: ObjArrayProcessChildren with
+ * OCCT_SAVE_PARAMS_DONT_TEST_ABORT); nothing if there is no list.  mf:
+ * the asm's di, kept for the MessageTo convention (MF_CALL calls each
+ * body; the asm passed it to ObjMessage per body as well).
+ */
+void GOAMMessageToBodyList(optr goam, MessageFlags mf, const GrObjMessage *m);
+
+/***********************************************************************
+ *		Attr/attrStyle.goc
+ ***********************************************************************/
+
+/*
+ * The substitution callbacks of the style sheet (SSP_substitutionCallbacks
+ * of the StyleSheetParams the attribute manager builds; stylesh.h): the
+ * references of the grobject obj to the area / line element oldToken
+ * become newToken; updateRefs: move the reference counts.  Non-zero if
+ * the object must be calculated again.
+ */
+StyleSheetSubstitutionCallback SubstGrObjAreaAttr;
+StyleSheetSubstitutionCallback SubstGrObjLineAttr;
+
+/***********************************************************************
+ *		Attr/attrStyleDesc.goc
+ ***********************************************************************/
+
+/*
+ * The description callbacks (SSP_descriptionCallbacks[0..1] and
+ * SSP_specialDescriptionCallback; StyleSheetDescriptionCallback of
+ * stylesh.h): the text of the area / line attribute structure derived
+ * (base: the base style's or NULL) and of the GrObjStyleElement
+ * (DescribeGrObjStyle, which also updates extraUI with
+ * UpdateGrObjStyleAttributeList) to *ptr, *left updated.  The strings
+ * are the chunks of GrObjStyleStrings (attrStyleStrings.goc).
+ */
+StyleSheetDescriptionCallback DescribeAreaAttr;
+StyleSheetDescriptionCallback DescribeLineAttr;
+StyleSheetDescriptionCallback DescribeGrObjStyle;
+
+/* the elements a style without a base style is described and merged
+ * against (attrStyleMerge.goc); not those of the arrays (attrArrays.goc):
+ * they differ in the arrowhead, as in the asm */
+extern const GrObjBaseAreaAttrElement defaultAreaAttr;
+extern const GrObjBaseLineAttrElement defaultLineAttr;
+
+/***********************************************************************
+ *		Attr/attrStyleMerge.goc
+ ***********************************************************************/
+
+/*
+ * The merge callbacks (SSP_mergeCallbacks[0..1];
+ * StyleSheetMergeCallback of stylesh.h): target <= new + (target - old)
+ * for area / line elements; privateData: the style's
+ * GrObjStylePrivateData (the relative flags).  Returns the new size.
+ */
+StyleSheetMergeCallback MergeGrObjAreaAttr;
+StyleSheetMergeCallback MergeGrObjLineAttr;
+
+/***********************************************************************
+ *		UI/uiControlCommon.goc
+ ***********************************************************************/
+
+/*
+ * The parameters of MSG_GEN_CONTROL_UPDATE_UI (gCtrlC.goh takes them
+ * one by one; the asm's GenControlUpdateUIParams on ss:bp), filled in
+ * by the method for the helpers below.
+ */
+typedef struct {
+    MemHandle	GCUUIP_toolBlock;
+    MemHandle	GCUUIP_childBlock;
+    WordFlags	GCUUIP_toolboxFeatures;
+    WordFlags	GCUUIP_features;
+    MemHandle	GCUUIP_dataBlock;	/* the notification block */
+    word	GCUUIP_changeType;	/* the NotificationType (changeID) */
+    ManufacturerID GCUUIP_manufacturer;
+} GrObjControlUpdateUIParams;
+
+/* The controller's GenControlBuildInfo copied to the caller's
+ * (MSG_GEN_CONTROL_GET_INFO; the asm: cs:si to cx:dx), as Bitmap's
+ * uiToolControl.goc. */
+void CopyDupInfoCommon(const GenControlBuildInfo *src,
+		       GenControlBuildInfo *dest);
+
+/* The block of the controller's children (TEMP_GEN_CONTROL_INSTANCE)
+ * and their features: the normal UI / the toolbox.  0 if not built. */
+MemHandle GetChildBlockAndFeatures(optr controller, WordFlags *features);
+MemHandle GetToolBlockAndFeatures(optr controller, WordFlags *features);
+
+/*
+ * The action of a controller to its output (GenControlOutputAction with
+ * the class): to the body (GrObjBodyClass) or to the grobjects
+ * (GrObjClass).  params/paramSize: the goc -cg parameter structure of
+ * msg (Port32/ABI.md section 5; NULL, 0: none).  The ...Regs... and
+ * ...Stack... forms of the asm (registers / a frame on the stack) are
+ * the same in C; both names are kept so the files translate one to one.
+ */
+void GrObjControlOutputActionRegsToBody(optr controller, Message msg,
+					const void *params, word paramSize);
+void GrObjControlOutputActionRegsToGrObjs(optr controller, Message msg,
+					  const void *params, word paramSize);
+void GrObjControlOutputActionStackToBody(optr controller, Message msg,
+					 const void *params, word paramSize);
+void GrObjControlOutputActionStackToGrObjs(optr controller, Message msg,
+					   const void *params, word paramSize);
+
+/*
+ * Enable or disable (VUM_NOW) the object child (a chunk; the asm's si)
+ * of the child block (...UI...) or of the tool block (...Tool...) if
+ * feature (ax) is in the features (toolbox features) of p, after the
+ * selection state of the notification block (GrObjNotifySelectionStateChange,
+ * p->GCUUIP_dataBlock):
+ * ...NumSelected...: enabled if at least numSelected (cx) grobjects are
+ *	selected; ...AndLocksClear: and the GrObjLocks locks (dx) are
+ *	clear or indeterminate in the selection.
+ * ...SelectionFlags...: enabled if one of the GrObjSelectionStateFlags
+ *	flags (cl) is set.
+ * ...PasteInsideSelected...: enabled after the paste-inside state of
+ *	the selection.
+ * The asm passed the controller in *ds:si as well but used si for the
+ * child: the controller is not needed.
+ */
+void GrObjControlUpdateUIBasedOnNumSelectedAndFeatureSet(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			word numSelected, WordFlags feature);
+void GrObjControlUpdateToolBasedOnNumSelectedAndToolboxFeatureSet(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			word numSelected, WordFlags feature);
+void GrObjControlUpdateUIBasedOnNumSelectedAndFeatureSetAndLocksClear(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			word numSelected, WordFlags feature,
+			GrObjLocks locks);
+void GrObjControlUpdateToolBasedOnNumSelectedAndToolboxFeatureSetAndLocksClear(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			word numSelected, WordFlags feature,
+			GrObjLocks locks);
+void GrObjControlUpdateUIBasedOnSelectionFlagsAndFeatureSet(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			GrObjSelectionStateFlags flags, WordFlags feature);
+void GrObjControlUpdateToolBasedOnSelectionFlagsAndToolboxFeatureSet(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			GrObjSelectionStateFlags flags, WordFlags feature);
+void GrObjControlUpdateUIBasedOnPasteInsideSelectedAndFeatureSet(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			WordFlags feature);
+void GrObjControlUpdateToolBasedOnPasteInsideSelectedAndFeatureSet(
+			const GrObjControlUpdateUIParams *p, ChunkHandle child,
+			WordFlags feature);
+
+/***********************************************************************
+ *		UI/uiAreaColorSelector.goc
+ ***********************************************************************/
+
+/*
+ * A field of a GenControlBuildInfo that a color selector (or the move
+ * inside control) overwrites after its superclass's
+ * MSG_GEN_CONTROL_GET_INFO (the asm's GC_NewField table): GCNF_size
+ * bytes of GCNF_data (dword or optr: the low bytes, a pointer: the
+ * pointer) to offsetof(GenControlBuildInfo, field).  Pointers (the ini
+ * key, the GCN and notification lists, the help context) and their
+ * counts use the Port32 sizes (sizeof the field).
+ */
+typedef struct {
+    word	GCNF_offset;
+    word	GCNF_size;
+    union {
+	dword		GCD_dword;
+	optr		GCD_optr;
+	const void	*GCD_ptr;
+    } GCNF_data;
+} GC_NewField;
+
+/* The count fields of table to info (the asm's es:di, cs:si, cx). */
+void CopyFieldsToBuildInfo(GenControlBuildInfo *info,
+			   const GC_NewField *table, word count);
+
+/*
+ * ColorInterceptAction: MSG_GEN_OUTPUT_ACTION of the GrObj color
+ * selectors.  If event (the asm's bp) is MSG_META_COLORED_OBJECT_SET_COLOR,
+ * _SET_DRAW_MASK or _SET_PATTERN, it is dispatched to oself (which turns
+ * it into the MSG_GO_SET_* of its kind) and TRUE is returned; FALSE:
+ * the caller passes MSG_GEN_OUTPUT_ACTION on with @callsuper (the asm
+ * called the superclass of the class in di itself).
+ */
+Boolean ColorInterceptAction(optr oself, EventHandle event);
+
+/*
+ * The colour of an area notification (GrObjNotifyAreaAttrChange) for
+ * the color selectors: the asm's registers after GetAreaNotifyColor.
+ */
+typedef struct {
+    ColorQuad			AANC_color;	/* dx:cx, CF_RGB */
+    SystemDrawMask		AANC_mask;	/* al */
+    GraphicPattern		AANC_pattern;	/* bx */
+    GrObjBaseAreaAttrDiffs	AANC_diffs;	/* di */
+} GrObjAreaNotifyColor;
+
+/*
+ * GetAreaNotifyColor: lock p->GCUUIP_dataBlock; if p->GCUUIP_changeType
+ * is changeType (dx) fill *c from the GrObjNotifyAreaAttrChange and
+ * return TRUE (the asm's zero flag set), else FALSE.  The block stays
+ * locked in both cases: UnlockNotifBlock(p) unlocks it.
+ */
+Boolean GetAreaNotifyColor(const GrObjControlUpdateUIParams *p,
+			   word changeType, GrObjAreaNotifyColor *c);
+void UnlockNotifBlock(const GrObjControlUpdateUIParams *p);
+
+/* MSG_COLOR_SELECTOR_UPDATE_COLOR, _UPDATE_DRAW_MASK, _UPDATE_PATTERN to
+ * the selector oself from *c (indeterminate from the diffs). */
+void UpdateAreaColorCommon(optr oself, const GrObjAreaNotifyColor *c);
+
+/***********************************************************************
+ *		UI/uiGrObjStyleSheetControl.goc
+ ***********************************************************************/
+
+/*
+ * The extra UI of a GrObj style (the "relative" booleans,
+ * GSSCAttrBooleanGroup; StyleSheetExtraUICallback of styles.goh, passed
+ * to StyleSheetUpdateModifyBox / ...ModifyStyle / ...DefineStyle /
+ * ...RedefineStyle by attrStyle.goc and called by DescribeGrObjStyle):
+ * Update: the GrObjStyleElement's GSPD_flags to the boolean group
+ * extraUI (cx:di); Modify: the selected booleans back to the style's
+ * GSPD_flags.  baseStyle is not used.
+ */
+StyleSheetExtraUICallback UpdateGrObjStyleAttributeList;
+StyleSheetExtraUICallback ModifyGrObjStyleAttributeList;
+
+/*
+ * Interface notes
+ *
+ * 1. GrObjGetParentGStateStart / GrObjGetBodyGStateStart /
+ *    GrObjGetGStateEnd: the asm "far call" routines wrote the pushed and
+ *    the created gstate into the caller's stack above the return address
+ *    and GrObjGetGStateEnd took them as stack arguments.  In C the
+ *    caller owns a GrObjGStateSave and passes it to both.
+ * 2. GrObjMessageTo*: keep the asm's MessageFlags (MF_STACK and
+ *    MF_FIXUP_DS mean nothing on Port32) and all return Boolean. The OD
+ *    routines (GrObjGetBodyOD, GrObjGetEditOD, GrObjGetGOAMOD,
+ *    GrObjGetHeadOD, GrObjGetMouseGrabOD, GrObjGetRulerOD,
+ *    GrObjGetGOAMTextOD, GrObjGetGroupOD) with @call/@send are the usual
+ *    way; GrObjGetGOAMTextOD and GrObjGetGroupOD are new names.
+ * 3. GrObjSendToSelectedGrObjsShareData: the asm let every selected
+ *    object see and change the same stack frame (dx:bp) through
+ *    OCCT_DONT_SAVE_PARAMS.  In C the parameter structure is the same
+ *    for all receivers; data they share and update must be reached
+ *    through a pointer in it (e.g. the GrObjMouseData frame of the
+ *    pointer's mouse deltas), and the message to the body is an MF_CALL
+ *    so the pointer stays valid.
+ *    On Port32 MSG_GB_SEND_TO_SELECTED_GROBJS_SHARE_DATA takes
+ *    (Message, const void *params, word paramSize) (grobj.goh).
+ * 4. GrObjGetDWFSelectionHandleBoundsForTrivialRejectProblems returns
+ *    whether it handled the bounds; the caller does @callsuper() when it
+ *    returns FALSE (the asm called the superclass given in es:di).
+ * 5. GrObjWriteEntryPointRelocation takes the leaf GrObj class instead
+ *    of the message that returns it (the asm sent that message to a
+ *    class without an object).
+ * 6. GrObjDecomposeTransform: the asm wrote into its caller's locals
+ *    (.enter inherit); C passes pointers.
+ * 7. GrObjCalcIncreasedResolutionCorners translates the gstate as
+ *    GrObjCalcCorners does (asm fall-through with di); callers that pass
+ *    no gstate in the asm comments did set di.
+ * 8. GrObjCreateGStateType (BODY_GSTATE, PARENT_GSTATE, OBJECT_GSTATE)
+ *    was only in grobj.def; grobj.goh has it now (a word).
+ * 9. MessageTo<ward/guardian> take MessageFlags: almost all callers of
+ *    GrObjVisGuardianMessageToVisWard (about 100) and
+ *    GrObjVisMessageToGuardian send without MF_CALL (a queued @send) and
+ *    some call with MF_CALL only for synchronisation, without reading
+ *    results.  "reply NULL = send" would turn those calls into sends, so
+ *    they take mf explicitly, as every GrObjMessageTo*() and the public
+ *    GrObjMessageToBody now do: MF_CALL calls (reply may be NULL), else
+ *    @send.  MF_FIXUP_DS and MF_STACK mean nothing in C and are ignored.
+ * 10. GroupProcessAllChildrenInDrawOrderCommon with
+ *    OCCT_DONT_SAVE_PARAMS_*: the two cross-file uses (groupTransfer)
+ *    are MSG_GO_CREATE_TRANSFER, whose GrObjTransferParams frame is a
+ *    pointer (shared anyway), and MSG_GO_INC_CX_IF_COPYABLE, which
+ *    counts in cx: GroupGetNumCopyableGrObjs uses the CB form, its
+ *    callback @calls the message with the running count in cbData.
+ * 11. The resize/rotate/scale routines take the GrObjHandleSpecification
+ *    the asm passed in cl (and ch) as parameters even where the
+ *    implementation in this file only forwards them; the anchor is part
+ *    of the asm's contract.
+ * 12. GrObjOT*() take a pointer to the ObjectTransform in the object
+ *    block (the asm's ds:si): the caller must not allocate in the block
+ *    (or send a message to an object of it) while holding it.
+ * 13. The process-children routines.  Each asm routine that took "bx:di
+ *    = callback, or bx = 0 and di = ObjCompCallType with the message in
+ *    ax, cx, dx, bp" is two C routines: the message form (GrObjMessage,
+ *    or for the public GrObjBodyProcessAllGrObjsInDrawOrderCommon and
+ *    GrObjBodyProcessSelectedGrObjsCommon(PassFlag) the separate
+ *    message/params/reply arguments of grobj.goh) and the ...CB form
+ *    (GrObjChildCallback).  ObjArrayProcessChildren(RV) likewise, the
+ *    message form named ...Msg.  The callback data replaces the asm's
+ *    ax, cx, dx, bp: a callback that "returned" registers to the next
+ *    child or to the caller writes into its cbData structure.
+ * 14. The asm's selection callbacks got *es:di = composite (the body);
+ *    the C callback gets it as parent.  The callbacks run with the
+ *    selection array's block locked and may move it and the body's
+ *    block: they take no pointers into either across messages.
+ * 15. The MessageTo routines of the body (GrObjBodyMessageTo*) follow
+ *    the library-wide form (optr, MessageFlags, const GrObjMessage *);
+ *    the GrObjBodyGet*OD routines are new.  Their Boolean is the asm's
+ *    "zero flag clear" (the object exists).
+ * 16. GrObjBodyCallFloater wraps the message in an event for the head,
+ *    which dispatches it to the floater with MF_CALL.  The asm returned
+ *    the floater's ax, cx, dx, bp through the head; on Port32
+ *    MSG_GH_CALL_FLOATER(EventHandle event, void *reply, word replySize)
+ *    of grobj.goh copies the floater's reply there (NULL, 0: none), the
+ *    head dispatching with CMessageDispatchP into it.  The only caller
+ *    with a reply is MSG_GO_GET_SITUATIONAL_POINTER_IMAGE
+ *    (bodyMouse.goc: MouseReturnFlags and the pointer image optr).
+ * 17. PriorityList.PL_message and PLInit.PLI_message are Message in
+ *    grobj.goh (32 bits on Port32, a word on 16-bit; the priority list
+ *    is memory only).  PLInit's PLI_align byte and the CheckHack on
+ *    PLI_class's offset are asm layout tricks for passing PLInit on the
+ *    stack; in C the structure is passed by pointer.
+ * 18. The paste format tables are data shared by bodyGroup.goc and
+ *    bodyTransfer.goc (BigFourTransferItemFormatTable); the routine
+ *    tables stay in the file of their routines.  The asm counted on
+ *    tables and routines being in the caller's code segment; in C they
+ *    are plain arrays of GrObjTransferFormat and of function pointers.
+ * 19. Data shared across files that is not a routine: besides
+ *    BigFourTransferItemFormatTable none in Body/ and Pointer/ (the
+ *    callbacks named *CB are local to their files).
+ * 20. Controller helpers take a GrObjControlUpdateUIParams that the
+ *    MSG_GEN_CONTROL_UPDATE_UI method builds from its parameters
+ *    (gCtrlC.goh passes them one by one); the asm's *ds:si controller of
+ *    the GrObjControlUpdate* helpers is dropped (si carried the child
+ *    chunk).
+ * 21. GetAreaNotifyColor leaves the notification block locked whatever
+ *    it returns; the asm's GrObjAreaColorSelectorUpdateUI returned
+ *    without unlocking when the change type did not match (lock leak):
+ *    the C callers call UnlockNotifBlock in both cases.
+ * 22. ColorInterceptAction cannot call the superclass of an arbitrary
+ *    class: it returns FALSE and the method does @callsuper.
+ * 23. GC_NewField tables carry Port32 offsets and sizes (offsetof/sizeof
+ *    of GenControlBuildInfo), pointers in GCD_ptr.
+ * 24. GrObjControlOutputActionRegs* and ...Stack* are one C form
+ *    (message + goc -cg parameter structure); GenControlOutputAction
+ *    with &GrObjBodyClass / &GrObjClass.
+ * 25. GrObjGlobalAdd*UndoAction: Message is 32 bits on Port32, the
+ *    GrObjUndoAppType keeps two words; GrObj messages fit.
+ * 26. GrObjAttributeManagerMessageToText and GOAMMessageToBodyList
+ *    follow the MessageTo convention: (goam, MessageFlags mf, const
+ *    GrObjMessage *m); they return void (the asm had no "no such object"
+ *    result: EC error / empty list does nothing).
+ * 27. The style sheet callbacks (Subst*, Describe*, Merge*,
+ *    Update/ModifyGrObjStyleAttributeList) are declared with the
+ *    callback typedefs of stylesh.h and styles.goh (Port32 section
+ *    13ac), so they can go straight into StyleSheetParams.
+ * 28. Undo actions with an optr (the group's MSG_GROUP_ADD_GROBJ /
+ *    MSG_GROUP_REMOVE_GROBJ, the body's MSG_GB_ADD_GROBJ_THEN_DRAW): one
+ *    mechanism, GrObjGlobalAddPtrUndoAction: UADT_PTR with the undo
+ *    message's goc parameter structure as the data (the UI's
+ *    GenProcess keeps it in a DB item of the undo file and hands it
+ *    back as UADT_OPTR), played back by GrObjGlobalUndoCallWithData
+ *    from the MSG_META_UNDO / _FREEING_ACTION of GrObjClass and the
+ *    body.  No class overrides MSG_META_UNDO for its own data, and the
+ *    flags of UADT_FLAGS actions hold no optr.
+ * 29. The pointer image: the asm's MSG_GO_LARGE_* handlers left the
+ *    image (cx:dx) beside the MouseReturnFlags (ax) for the body to
+ *    return from its MSG_META_LARGE_*.  Port32 declares MSG_GO_LARGE_*
+ *    as the system messages are, (MouseReturnParams *retVal,
+ *    GrObjMouseData *mouseData) (grobj.goh); passed on by hand with
+ *    GrObjLargeMouseParams (grobjInt.goh).  The other GrObj mouse
+ *    messages (MSG_GO_PTR_*, _START_*, _END_*, _JUMP_START_*) are sent
+ *    to the objects acted on and return MouseReturnFlags only, as the
+ *    asm's ax.
+ */
+
+#endif /* __GROBJPROTO_GOH */

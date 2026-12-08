@@ -1,0 +1,144 @@
+/*
+ * bodySortableArray.goc -- after bodySortableArray.asm: the sortable
+ * array of the selected objects (alignment and distribution): a block
+ * of its own that takes the place of the selection array in
+ * GBI_selectionArray while it exists (SAH_originalArray keeps the
+ * selection array), filled with each object's optr and a key from its
+ * bounds or center, and sorted by the key.  Memory only: Port32 layout.
+ */
+@include "grobjInt.goh"
+
+@extern method GrObjBodyClass, MSG_GB_CREATE_SORTABLE_ARRAY
+{
+    optr sel, sortable;
+    word count;
+    MemHandle mh;
+    ChunkHandle ch;
+    SortableArrayHeader *h;
+
+    (void) pself;
+    if (GrObjBodySelectionArrayLock(oself, &sel)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	return;
+    }
+    count = ChunkArrayGetCount(sel);
+    mh = MemAlloc((word) (count * sizeof(SortableArrayElement) +
+			  sizeof(SortableArrayHeader) +
+			  sizeof(LMemBlockHeader) + 16),
+		  HF_DYNAMIC, HAF_NO_ERR | HAF_LOCK);
+    LMemInitHeap(mh, LMEM_TYPE_GENERAL, 0, sizeof(LMemBlockHeader), 4,
+		 sizeof(SortableArrayHeader));
+    ch = ChunkArrayCreate(mh, sizeof(SortableArrayElement),
+			  sizeof(SortableArrayHeader), OCF_IGNORE_DIRTY);
+    sortable = ConstructOptr(mh, ch);
+    h = LMemDeref(sortable);
+    h->SAH_originalArray = sel;
+    MemUnlock(mh);
+    MemUnlock(OptrToHandle(sel));
+
+    BodyInstOf(oself)->GBI_selectionArray = sortable;
+}
+
+@extern method GrObjBodyClass, MSG_GB_DESTROY_SORTABLE_ARRAY
+{
+    optr sortable;
+    optr orig;
+
+    (void) pself;
+    if (GrObjBodySelectionArrayLock(oself, &sortable)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	return;
+    }
+    orig = ((SortableArrayHeader *) LMemDeref(sortable))->SAH_originalArray;
+    BodyInstOf(oself)->GBI_selectionArray = orig;
+    MemFree(OptrToHandle(sortable));
+}
+
+/*
+ * GrObjBodyFillSortableArrayCommon: per object of the original array
+ * the message (MSG_GO_GET_DWF_PARENT_BOUNDS or MSG_GO_GET_CENTER) into
+ * a RectDWFixed and an element with the object and the DWFixed at
+ * keyOffset in it (offsetof in the host's RectDWFixed / PointDWFixed,
+ * whose PDF_x, PDF_y fall on RDWF_left, RDWF_top).
+ */
+typedef struct {
+    optr	FAD_sortable;
+    Message	FAD_message;
+    word	FAD_keyOffset;
+} FillArrayData;
+
+static Boolean
+FillArrayCB(void *element, void *enumData)
+{
+    FillArrayData *d = enumData;
+    RectDWFixed utilRect;
+    SortableArrayElement *e;
+    optr obj;
+
+    memcpy(&obj, element, sizeof(obj));
+    if (d->FAD_message == MSG_GO_GET_CENTER)
+	@call obj::MSG_GO_GET_CENTER((PointDWFixed *) &utilRect);
+    else
+	CObjMessageP(MF_CALL | MF_FIXUP_DS, obj, d->FAD_message, &utilRect,
+		     sizeof(utilRect), NULL, 0);
+    e = ChunkArrayAppend(d->FAD_sortable, 0);
+    e->SAE_OD = obj;
+    memcpy(&e->SAE_key, (byte *) &utilRect + d->FAD_keyOffset,
+	   sizeof(DWFixed));
+    return FALSE;
+}
+
+static void
+GrObjBodyFillSortableArrayCommon(optr body, Message msg, word keyOffset)
+{
+    FillArrayData d;
+    optr orig;
+
+    if (GrObjBodySelectionArrayLock(body, &d.FAD_sortable)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	return;
+    }
+    orig = ((SortableArrayHeader *) LMemDeref(d.FAD_sortable))->
+	SAH_originalArray;
+    MemLock(OptrToHandle(orig));
+    d.FAD_message = msg;
+    d.FAD_keyOffset = keyOffset;
+    ChunkArrayEnum(orig, &d, FillArrayCB);
+    MemUnlock(OptrToHandle(orig));
+    MemUnlock(OptrToHandle(d.FAD_sortable));
+}
+
+@extern method GrObjBodyClass, MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_DWF_BOUNDS
+{
+    (void) pself;
+    GrObjBodyFillSortableArrayCommon(oself, MSG_GO_GET_DWF_PARENT_BOUNDS,
+				     keyOffset);
+}
+
+@extern method GrObjBodyClass, MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS
+{
+    (void) pself;
+    GrObjBodyFillSortableArrayCommon(oself, MSG_GO_GET_CENTER, keyOffset);
+}
+
+/* SortableArrayElementCompare: the keys as signed DWFixeds */
+static sword
+SortableArrayElementCompare(void *el1, void *el2, word value)
+{
+    (void) value;
+    return (sword) GrObjDWFCmp(&((SortableArrayElement *) el1)->SAE_key,
+			       &((SortableArrayElement *) el2)->SAE_key);
+}
+
+@extern method GrObjBodyClass, MSG_GB_SORT_SORTABLE_ARRAY
+{
+    optr sortable;
+
+    (void) pself;
+    if (GrObjBodySelectionArrayLock(oself, &sortable)) {
+	EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	return;
+    }
+    ChunkArraySort(sortable, 0, SortableArrayElementCompare);
+    MemUnlock(OptrToHandle(sortable));
+}

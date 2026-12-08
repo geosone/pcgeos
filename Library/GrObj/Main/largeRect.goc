@@ -1,0 +1,216 @@
+/*
+ * largeRect.goc -- after largeRect.asm: GrObjDraw32BitRect, the frame
+ * of a rectangle with 32-bit coordinates.  Each side that is inside the
+ * window's mask is drawn as a 16-bit line, clipped to the mask, through
+ * a translation to its middle.
+ */
+@include "grobjInt.goh"
+
+/* the asm's frame of locals */
+typedef struct {
+    RectDWord		DBRD_maskBounds;	/* the window mask bounds */
+    GStateHandle	DBRD_gstate;		/* to draw through */
+    sdword		DBRD_horizMid;		/* the x middle of the top and
+						 * bottom lines: their
+						 * translation */
+    sdword		DBRD_vertMid;		/* the y middle of the left
+						 * and right lines */
+    sword		DBRD_left;		/* the top and bottom lines,
+						 * relative to horizMid */
+    sword		DBRD_top;		/* the left and right lines,
+						 * relative to vertMid */
+    sword		DBRD_right;
+    sword		DBRD_bottom;
+} DrawBigRectData;
+
+/* sar dx; rcr cx: the dword shifted right by one, the sign kept */
+static sdword
+SarDWord(sdword v)
+{
+    return (sdword) (((dword) v >> 1) | ((dword) v & 0x80000000UL));
+}
+
+/*
+ * DWtoW: TRUE (the asm's carry) if the dword is the sign extension of
+ * its low word, *w = the low word.  (The asm left the low word in di
+ * either way.)
+ */
+static Boolean
+DWtoW(sdword v, sword *w)
+{
+    *w = (sword) (word) v;
+    return (sdword) *w == v;
+}
+
+/* The comparisons of the asm (rect side against mask side): signed. */
+#define DWGESetCarry(a, b)	((a) >= (b))
+#define DWLESetCarry(a, b)	(!((a) > (b)))
+#define DWGSetCarry(a, b)	((a) > (b))
+#define DWLSetCarry(a, b)	(!((a) >= (b)))
+
+/* DWMax / DWMin: the first if it is >= (<=) the second, else the
+ * second */
+static sdword
+DWMax(sdword a, sdword b)
+{
+    return DWGESetCarry(a, b) ? a : b;
+}
+
+static sdword
+DWMin(sdword a, sdword b)
+{
+    return DWLESetCarry(a, b) ? a : b;
+}
+
+/***********************************************************************
+ *		OrderRectDWord
+ ***********************************************************************
+ * Left <= right and top <= bottom, in place.
+ */
+static void
+OrderRectDWord(RectDWord *r)
+{
+    sdword t;
+
+    if (r->RD_left > r->RD_right) {
+	t = r->RD_right;
+	r->RD_right = r->RD_left;
+	r->RD_left = t;
+    }
+    if (r->RD_top > r->RD_bottom) {
+	t = r->RD_bottom;
+	r->RD_bottom = r->RD_top;
+	r->RD_top = t;
+    }
+}
+
+/* DrawLineLeftToRight / DrawLineTopToBottom: the line at the
+ * translation */
+static void
+DrawLineLeftToRight(const DrawBigRectData *f)
+{
+    GrDrawLine(f->DBRD_gstate, f->DBRD_left, 0, f->DBRD_right, 0);
+}
+
+static void
+DrawLineTopToBottom(const DrawBigRectData *f)
+{
+    GrDrawLine(f->DBRD_gstate, 0, f->DBRD_top, 0, f->DBRD_bottom);
+}
+
+/* DrawTopLine: if the top is at or below the mask's top */
+static void
+DrawTopLine(const RectDWord *r, const DrawBigRectData *f)
+{
+    if (!DWGESetCarry(r->RD_top, f->DBRD_maskBounds.RD_top))
+	return;
+    GrSaveTransform(f->DBRD_gstate);
+    GrApplyTranslationDWord(f->DBRD_gstate, f->DBRD_horizMid, r->RD_top);
+    DrawLineLeftToRight(f);
+    GrRestoreTransform(f->DBRD_gstate);
+}
+
+/* DrawBottomLine: if the bottom is at or above the mask's bottom */
+static void
+DrawBottomLine(const RectDWord *r, const DrawBigRectData *f)
+{
+    if (!DWLESetCarry(r->RD_bottom, f->DBRD_maskBounds.RD_bottom))
+	return;
+    GrSaveTransform(f->DBRD_gstate);
+    GrApplyTranslationDWord(f->DBRD_gstate, f->DBRD_horizMid,
+			    r->RD_bottom);
+    DrawLineLeftToRight(f);
+    GrRestoreTransform(f->DBRD_gstate);
+}
+
+/* DrawLeftLine: if the left is at or right of the mask's left */
+static void
+DrawLeftLine(const RectDWord *r, const DrawBigRectData *f)
+{
+    if (!DWGESetCarry(r->RD_left, f->DBRD_maskBounds.RD_left))
+	return;
+    GrSaveTransform(f->DBRD_gstate);
+    GrApplyTranslationDWord(f->DBRD_gstate, r->RD_left, f->DBRD_vertMid);
+    DrawLineTopToBottom(f);
+    GrRestoreTransform(f->DBRD_gstate);
+}
+
+/* DrawRightLine: if the right is at or left of the mask's right */
+static void
+DrawRightLine(const RectDWord *r, const DrawBigRectData *f)
+{
+    if (!DWLESetCarry(r->RD_right, f->DBRD_maskBounds.RD_right))
+	return;
+    GrSaveTransform(f->DBRD_gstate);
+    GrApplyTranslationDWord(f->DBRD_gstate, r->RD_right, f->DBRD_vertMid);
+    DrawLineTopToBottom(f);
+    GrRestoreTransform(f->DBRD_gstate);
+}
+
+/***********************************************************************
+ *		GrObjDraw32BitRect
+ ***********************************************************************
+ * Nothing if the mask is null, the rect is outside it or a clipped
+ * side's half length does not fit in a word.
+ * Kept quirk: the caller's rect is ordered in place (the asm called
+ * OrderRectDWord on ds:bx before .enter).
+ */
+void
+GrObjDraw32BitRect(RectDWord *rect, GStateHandle gstate)
+{
+    DrawBigRectData f;
+    sdword lo, hi;
+
+    OrderRectDWord(rect);
+    f.DBRD_gstate = gstate;
+
+    /* the window mask bounds; nothing if the mask is null */
+    if (!GrGetMaskBoundsDWord(gstate, &f.DBRD_maskBounds))
+	return;
+
+    /* the trivial rejects */
+    if (DWGSetCarry(rect->RD_left, f.DBRD_maskBounds.RD_right))
+	return;
+    if (DWLSetCarry(rect->RD_right, f.DBRD_maskBounds.RD_left))
+	return;
+    if (DWGSetCarry(rect->RD_top, f.DBRD_maskBounds.RD_bottom))
+	return;
+    if (!DWGESetCarry(rect->RD_bottom, f.DBRD_maskBounds.RD_top))
+	return;
+
+    /*
+     * The middle of the horizontal lines, ((right - left) / 2) + left of
+     * the clipped ends, as the document offset; the ends relative to it
+     * must be words.  (32-bit arithmetic wraps as the asm's.)
+     */
+    lo = DWMax(rect->RD_left, f.DBRD_maskBounds.RD_left);
+    hi = DWMin(rect->RD_right, f.DBRD_maskBounds.RD_right);
+    f.DBRD_horizMid = (sdword) ((dword) SarDWord((sdword) ((dword) hi -
+							     (dword) lo)) +
+				(dword) lo);
+    if (!DWtoW((sdword) ((dword) lo - (dword) f.DBRD_horizMid),
+	       &f.DBRD_left))
+	return;
+    if (!DWtoW((sdword) ((dword) hi - (dword) f.DBRD_horizMid),
+	       &f.DBRD_right))
+	return;
+
+    /* the same for the vertical lines */
+    lo = DWMax(rect->RD_top, f.DBRD_maskBounds.RD_top);
+    hi = DWMin(rect->RD_bottom, f.DBRD_maskBounds.RD_bottom);
+    f.DBRD_vertMid = (sdword) ((dword) SarDWord((sdword) ((dword) hi -
+							    (dword) lo)) +
+			       (dword) lo);
+    if (!DWtoW((sdword) ((dword) lo - (dword) f.DBRD_vertMid),
+	       &f.DBRD_top))
+	return;
+    if (!DWtoW((sdword) ((dword) hi - (dword) f.DBRD_vertMid),
+	       &f.DBRD_bottom))
+	return;
+
+    /* whichever lines need to be drawn */
+    DrawTopLine(rect, &f);
+    DrawBottomLine(rect, &f);
+    DrawLeftLine(rect, &f);
+    DrawRightLine(rect, &f);
+}

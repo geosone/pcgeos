@@ -156,7 +156,14 @@
     X(LMEM_FREE_CHUNK_SIZE_NOT_MULTIPLE_OF_FOUR) \
     X(LMEM_BAD_FLAGS) \
     X(BAD_CLASS)			/* an object's class (EC) */ \
-    X(CORRUPT_CHUNK_ARRAY)		/* ECCheckChunkArray (EC) */
+    X(CORRUPT_CHUNK_ARRAY)		/* ECCheckChunkArray (EC) */ \
+    X(OBJECT_NOT_IN_LMEM_BLOCK)	/* ECCheckLMemObject (EC) */ \
+    X(OBJECT_NOT_IN_OBJECT_BLOCK) \
+    X(OBJECT_CHUNK_EMPTY) \
+    X(OBJECT_CHUNK_HANDLE_FREE) \
+    X(PROCESS_HANDLE_NOT_ALLOWED) \
+    X(HANDLE_OF_BLOCK_NOT_STORED_IN_DS_0) \
+    X(ILLEGAL_SEGMENT_VALUE)	/* ObjUnRelocateEntryPoint: no entry (EC) */
 
 #define KFE_ENUM(name) name,
 typedef enum {

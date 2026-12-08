@@ -1,0 +1,924 @@
+/*
+ * bodyProcessChildren.goc -- after bodyProcessChildren.asm: the body's
+ * children in draw order (GBI_drawComp, GOI_drawLink): drawing them,
+ * passing messages to them, finding objects in a rectangle, overlapping
+ * objects and text objects (search and spell), the instruction objects
+ * and hiding and showing.
+ *
+ * The children are processed with ObjCompProcessChildren; the Port32
+ * kernel does not lock a child's block around the callback as the asm
+ * kernel did (*ds:si), so the callbacks run through GrObjLockedChildCB
+ * which does.
+ */
+@include "grobjInt.goh"
+@include <spell.goh>
+
+/* the parts the body's lists live in (the asm: bx = GrObj_offset, which
+ * is Vis_offset for the body, CheckHack in the asm) */
+#define BODY_MASTER_OFFSET	word_offsetof(GrObjBase, GrObj_offset)
+#define BODY_DRAW_COMP		word_offsetof(GrObjBodyInstance, GBI_drawComp)
+#define BODY_REVERSE_COMP	word_offsetof(GrObjBodyInstance, \
+					      GBI_reverseComp)
+#define GROBJ_DRAW_LINK		word_offsetof(GrObjInstance, GOI_drawLink)
+#define GROBJ_REVERSE_LINK	word_offsetof(GrObjInstance, GOI_reverseLink)
+
+/* all GrObjDrawFlags bits (the asm's "not mask GrObjDrawFlags") */
+#define GROBJ_DRAW_FLAGS_MASK	0x01ff
+
+/***********************************************************************
+ *		The process-children helpers
+ ***********************************************************************/
+
+/* ObjCompProcessChildren on one of the body's lists from firstChild
+ * (0: all; ConstructOptr(0, n): from child number n) */
+static Boolean
+BodyProcessChildren(optr body, optr firstChild, word compOffset,
+		    word linkOffset, GrObjChildCallback *cb, void *cbData)
+{
+    GrObjLockedChild c;
+
+    c.GOLC_callBack = cb;
+    c.GOLC_cbData = cbData;
+    return ObjCompProcessChildren(body, firstChild,
+				  OCCT_SAVE_PARAMS_DONT_TEST_ABORT, &c,
+				  BODY_MASTER_OFFSET, compOffset,
+				  linkOffset, GrObjLockedChildCB);
+}
+
+/***********************************************************************
+ *		GrObjBodySetGrObjDrawFlagsForDraw (public)
+ ***********************************************************************
+ * GBI_drawFlags, with GODF_DRAW_WITH_INCREASED_RESOLUTION if the scale
+ * factor is not 1 in x or y (the int parts compared unsigned: a scale
+ * below 1 in x goes on to y, in y to the print test) or the drawing is
+ * a print (DF_PRINT).
+ */
+word _pascal
+GrObjBodySetGrObjDrawFlagsForDraw(optr grobjBody, word drawFlags)
+{
+    GrObjBodyInstance *b;
+    word flags;
+    word xi, yi;
+
+    ECGrObjBodyCheckLMemObject(grobjBody);
+    b = BodyInstOf(grobjBody);
+    flags = b->GBI_drawFlags;
+    if (flags & GODF_DRAW_WITH_INCREASED_RESOLUTION)
+	return flags;
+
+    xi = (word) b->GBI_curScaleFactor.PF_x.WWF_int;
+    if (xi == 1) {
+	if (b->GBI_curScaleFactor.PF_x.WWF_frac)
+	    goto setIncreased;
+    } else if (xi > 1)
+	goto setIncreased;
+
+    yi = (word) b->GBI_curScaleFactor.PF_y.WWF_int;
+    if (yi == 1) {
+	if (b->GBI_curScaleFactor.PF_y.WWF_frac)
+	    goto setIncreased;
+    } else if (yi > 1)
+	goto setIncreased;
+
+    if (!(drawFlags & DF_PRINT))
+	return flags;
+
+setIncreased:
+    return flags | GODF_DRAW_WITH_INCREASED_RESOLUTION;
+}
+
+@extern method GrObjBodyClass, MSG_GB_GET_GROBJ_DRAW_FLAGS
+{
+    (void) pself;
+    return GrObjBodySetGrObjDrawFlagsForDraw(oself, drawFlags);
+}
+
+@extern method GrObjBodyClass, MSG_VIS_DRAW
+{
+    GrObjDrawFlags flags;
+
+    (void) pself;
+    flags = GrObjBodySetGrObjDrawFlagsForDraw(oself, drawFlags);
+    @call oself::MSG_GB_DRAW(gstate, drawFlags, flags);
+}
+
+/***********************************************************************
+ *		GrObjBodyDrawChildren
+ ***********************************************************************
+ * MSG_GO_DRAW to every child in draw order that has its transform and
+ * whose parent bounds overlap the gstate's mask; nothing if the body
+ * draws no children, is not drawable, or (not printing) not realized
+ * or its image is invalid, or the mask is null.
+ */
+typedef struct {
+    RectDWord		DCD_maskBounds;
+    GrObjDrawFlags	DCD_drawFlags;
+    DrawFlags		DCD_visDrawFlags;
+    GStateHandle	DCD_gstate;
+} DrawChildrenData;
+
+static Boolean
+GrObjBodyDrawChildrenCallBack(optr parent, optr child, void *cbData)
+{
+    DrawChildrenData *d = cbData;
+    RectDWord bounds;
+
+    (void) parent;
+#if ERROR_CHECK
+    ECCheckGStateHandle(d->DCD_gstate);
+#endif
+    if (!GrObjInstOf(child)->GOI_normalTransform)
+	return FALSE;
+
+    /* GrObjBodyVisOverlapDoc? */
+    ECGrObjCheckLMemObject(child);
+    GrObjGetDWPARENTBounds(child, &bounds);
+    if (!GrObjIsRectDWordOverlappingRectDWord(&d->DCD_maskBounds, &bounds))
+	return FALSE;
+
+    @call child::MSG_GO_DRAW(d->DCD_gstate, d->DCD_visDrawFlags,
+			     d->DCD_drawFlags);
+    return FALSE;
+}
+
+static void
+GrObjBodyDrawChildren(optr body, GStateHandle gstate, DrawFlags visFlags,
+		      GrObjDrawFlags drawFlags)
+{
+    GrObjBodyInstance *b;
+    DrawChildrenData d;
+
+    ECGrObjBodyCheckLMemObject(body);
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    if (visFlags & DF_DONT_DRAW_CHILDREN)
+	return;
+    b = BodyInstOf(body);
+    if (!(b->VI_attrs & VA_DRAWABLE))
+	return;
+    if (!(visFlags & DF_PRINT)) {
+	if (!(b->VI_attrs & VA_REALIZED))
+	    return;
+	if (b->VI_optFlags & VOF_IMAGE_INVALID)
+	    return;
+    }
+    if (!GrGetMaskBoundsDWord(gstate, &d.DCD_maskBounds))
+	return;				/* null mask */
+
+    d.DCD_drawFlags = drawFlags;
+    d.DCD_visDrawFlags = visFlags;
+    d.DCD_gstate = gstate;
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(body,
+				GrObjBodyDrawChildrenCallBack, &d);
+}
+
+/***********************************************************************
+ *		MSG_GB_DRAW
+ ***********************************************************************
+ * The children translated by the body's origin; then (not printing, not
+ * GODF_DRAW_OBJECTS_ONLY, the body targeted) the handles, the sprite of
+ * the mouse grab and the edit indicator.
+ */
+@extern method GrObjBodyClass, MSG_GB_DRAW
+{
+    struct { GStateHandle gstate; } p;
+
+    EC_ERROR_IF(GODrawFlags & ~GROBJ_DRAW_FLAGS_MASK,
+		GROBJ_BAD_GROBJ_DRAW_FLAGS);
+
+    GrSaveState(gstate);
+    GrApplyTranslationDWord(gstate, pself->GBI_bounds.RD_left,
+			    pself->GBI_bounds.RD_top);
+
+    GrObjBodyDrawChildren(oself, gstate, visDrawFlags, GODrawFlags);
+
+    if (!(visDrawFlags & DF_PRINT) &&
+	!(GODrawFlags & GODF_DRAW_OBJECTS_ONLY) &&
+	(BodyInstOf(oself)->GBI_fileStatus & GOFS_TARGETED))
+    {
+	p.gstate = gstate;
+	GrObjBodySendToChildren(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES_RAW, &p));
+	GrObjBodyMessageToMouseGrab(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_SPRITE_RAW, &p));
+	GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_EDIT_INDICATOR_RAW, &p));
+    }
+
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		GrObjBodySendToChildren, GrObjBodySendToGrObjTexts
+ ***********************************************************************/
+void
+GrObjBodySendToChildren(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessAllGrObjsInDrawOrderCommon(body,
+		OCCT_SAVE_PARAMS_DONT_TEST_ABORT, m->GOMD_message,
+		m->GOMD_params, m->GOMD_paramSize, m->GOMD_reply,
+		m->GOMD_replySize);
+}
+
+static Boolean
+GrObjBodySendToGrObjTextsCB(optr parent, optr child, void *cbData)
+{
+    (void) parent;
+    if (@call child::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass))
+	GrObjVisGuardianMessageToVisWard(child, MF_FIXUP_DS, cbData);
+    return FALSE;
+}
+
+void
+GrObjBodySendToGrObjTexts(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(body,
+		GrObjBodySendToGrObjTextsCB, (void *) m);
+}
+
+/***********************************************************************
+ *		GrObjBodyProcessAllGrObjsInDrawOrderCommon (public)
+ ***********************************************************************/
+Boolean _pascal
+GrObjBodyProcessAllGrObjsInDrawOrderCommon(optr grobjBody,
+					   ObjCompCallType callType,
+					   Message message,
+					   const void *params,
+					   word paramSize,
+					   void *reply,
+					   word replySize)
+{
+    GrObjMessage m;
+    GrObjChildMessage d;
+
+    ECGrObjBodyCheckLMemObject(grobjBody);
+    m.GOMD_message = message;
+    m.GOMD_params = params;
+    m.GOMD_paramSize = paramSize;
+    m.GOMD_reply = reply;
+    m.GOMD_replySize = replySize;
+    d.GOCM_callType = callType;
+    d.GOCM_message = &m;
+    return BodyProcessChildren(grobjBody, 0, BODY_DRAW_COMP,
+			       GROBJ_DRAW_LINK, GrObjChildMessageCB, &d);
+}
+
+Boolean
+GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(optr body,
+					     GrObjChildCallback *cb,
+					     void *cbData)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyProcessChildren(body, 0, BODY_DRAW_COMP, GROBJ_DRAW_LINK,
+			       cb, cbData);
+}
+
+/* GrObjBodyProcessSomeChildrenInDrawOrderCommon: from initialChild on
+ * (callback form; the only form used) */
+static Boolean
+GrObjBodyProcessSomeChildrenInDrawOrderCommon(optr body, optr initialChild,
+					      GrObjChildCallback *cb,
+					      void *cbData)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyProcessChildren(body, initialChild, BODY_DRAW_COMP,
+			       GROBJ_DRAW_LINK, cb, cbData);
+}
+
+/* ...InReverseOrderCommon: the same along the reverse links.  Kept
+ * quirk: the asm passed GBI_drawComp as the composite; with an initial
+ * child given it is not read. */
+static Boolean
+GrObjBodyProcessSomeChildrenInReverseOrderCommon(optr body,
+						 optr initialChild,
+						 GrObjChildCallback *cb,
+						 void *cbData)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyProcessChildren(body, initialChild, BODY_DRAW_COMP,
+			       GROBJ_REVERSE_LINK, cb, cbData);
+}
+
+/***********************************************************************
+ *		GrObjBodyFindNextSelectedChildInDrawOrder
+ ***********************************************************************
+ * The child passed is skipped; the first selected one after it stops.
+ */
+static Boolean
+GrObjBodyFindNextSelectedChildInDrawOrderCB(optr parent, optr child,
+					    void *cbData)
+{
+    optr *cur = cbData;
+
+    (void) parent;
+    if (child == *cur)
+	return FALSE;
+    /* GrObjBodyIsLMemGrObjSelected? (the child's block is locked) */
+    ECGrObjCheckLMemObject(child);
+    if (!(GrObjInstOf(child)->GOI_tempState & GOTM_SELECTED))
+	return FALSE;
+    *cur = child;
+    return TRUE;
+}
+
+Boolean
+GrObjBodyFindNextSelectedChildInDrawOrder(optr body, optr *child)
+{
+    optr cur = *child;
+
+    ECGrObjBodyCheckLMemObject(body);
+    if (!GrObjBodyProcessSomeChildrenInDrawOrderCommon(body, *child,
+		GrObjBodyFindNextSelectedChildInDrawOrderCB, &cur))
+	return FALSE;
+    *child = cur;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_GB_PROCESS_ALL_GROBJS_IN_RECT
+ ***********************************************************************
+ * Per child: the inRect message if its parent bounds lie in GOIRD_rect
+ * (not GOIRS_IGNORE_RECT), the temp message if it has GOTM_TEMP_HANDLES
+ * (not GOIRS_IGNORE_TEMP), the temp one first; with GOIRS_XOR_CHECK
+ * neither when both apply.  The asm passed dx = GOIRD_*MessageDX (and
+ * bp = the frame, cx undefined): the receivers (MSG_GO_BECOME_SELECTED,
+ * MSG_GO_DRAW_HANDLES_*, MSG_GO_UNDRAW_HANDLES, MSG_GO_TOGGLE_SELECTION)
+ * take dl/dx or nothing, so the value goes as their one parameter, a
+ * dword in a little-endian buffer that a byte, word or handle parameter
+ * reads the same.
+ */
+static void
+BodySendInRectMessage(optr child, Message msg, dword dxValue)
+{
+    CObjMessageP(MF_CALL, child, msg, &dxValue, sizeof(dxValue), NULL, 0);
+}
+
+static Boolean
+GrObjBodyProcessAllGrObjsInRectCB(optr parent, optr child, void *cbData)
+{
+    GrObjsInRectData *rd = cbData;
+    Boolean sendRect = FALSE, sendTemp = FALSE;
+    RectDWord bounds;
+
+    (void) parent;
+    if (!(rd->GOIRD_special & GOIRS_IGNORE_RECT)) {
+	/* GrObjBodyTestRectInclusion */
+	GrObjGetDWPARENTBounds(child, &bounds);
+	if (GrObjIsRectDWordInsideRectDWord(&rd->GOIRD_rect, &bounds))
+	    sendRect = TRUE;
+    }
+    if (!(rd->GOIRD_special & GOIRS_IGNORE_TEMP) &&
+	(GrObjInstOf(child)->GOI_tempState & GOTM_TEMP_HANDLES))
+    {
+	sendTemp = TRUE;
+	if (sendRect && (rd->GOIRD_special & GOIRS_XOR_CHECK))
+	    return FALSE;
+    }
+    if (sendTemp)
+	BodySendInRectMessage(child, rd->GOIRD_tempMessage,
+			      (dword) rd->GOIRD_tempMessageDX);
+    if (sendRect)
+	BodySendInRectMessage(child, rd->GOIRD_inRectMessage,
+			      (dword) rd->GOIRD_inRectMessageDX);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_PROCESS_ALL_GROBJS_IN_RECT
+{
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyProcessAllGrObjsInRectCB, rectData);
+}
+
+/***********************************************************************
+ *		MSG_VIS_LAYER_INSERT_OR_DELETE_SPACE
+ ***********************************************************************
+ * MSG_GO_INSERT_OR_DELETE_SPACE to each child, then the body's bounds
+ * grown by the space.  The children get InsertOrDeleteSpaceParams
+ * (grobj.goh; the asm's InsertDeleteSpaceParams) at ss:bp.
+ */
+
+static Boolean
+GrObjBodyInsertOrDeleteSpaceCB(optr parent, optr child, void *cbData)
+{
+    (void) parent;
+    @call child::MSG_GO_INSERT_OR_DELETE_SPACE(
+				(InsertOrDeleteSpaceParams *) cbData);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_VIS_LAYER_INSERT_OR_DELETE_SPACE
+{
+    InsertOrDeleteSpaceParams p;
+    RectDWord bounds;
+
+    (void) pself;
+    ECGrObjBodyCheckLMemObject(oself);
+    p.IDSP_position.PDF_x = positionX;
+    p.IDSP_position.PDF_y = positionY;
+    p.IDSP_space.PDF_x = spaceX;
+    p.IDSP_space.PDF_y = spaceY;
+    p.IDSP_type = type;
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyInsertOrDeleteSpaceCB, &p);
+
+    @call oself::MSG_GB_GET_BOUNDS(&bounds);
+    bounds.RD_right = (sdword) ((dword) bounds.RD_right +
+				(dword) p.IDSP_space.PDF_x.DWF_int);
+    bounds.RD_bottom = (sdword) ((dword) bounds.RD_bottom +
+				 (dword) p.IDSP_space.PDF_y.DWF_int);
+    @call oself::MSG_GB_SET_BOUNDS(&bounds);
+}
+
+/***********************************************************************
+ *		MSG_GB_FIND_NEXT/PREV_GROBJ_THAT_OVERLAPS
+ ***********************************************************************
+ * From the child's next (previous) sibling on, the first object whose
+ * parent bounds overlap the child's.  NullOptr if none (the asm: cx = 0,
+ * dx left as it was).
+ */
+typedef struct {
+    RectDWord	FOD_overlappee;
+    optr	FOD_found;
+} FindOverlapData;
+
+static Boolean
+GrObjBodyFindGrObjThatOverlapsCB(optr parent, optr child, void *cbData)
+{
+    FindOverlapData *d = cbData;
+    RectDWord overlapper;
+
+    (void) parent;
+    @call child::MSG_GO_GET_DW_PARENT_BOUNDS(&overlapper);
+    if (!GrObjIsRectDWordOverlappingRectDWord(&d->FOD_overlappee,
+					     &overlapper))
+	return FALSE;
+    d->FOD_found = child;
+    return TRUE;
+}
+
+/* GrObjBodyGetGrObjsNextSibling / ...PrevSibling: the link of the
+ * child's draw (reverse) list; 0 if it is the last one */
+static optr
+GrObjBodyGetGrObjsSibling(optr body, optr grobj, Boolean reverse)
+{
+    MemHandle block = OptrToHandle(grobj);
+    GrObjInstance *g;
+    optr next;
+
+    ECGrObjBodyCheckLMemObject(body);
+    (void) body;
+    ObjLockObjBlock(block);
+    g = GrObjInstOf(grobj);
+    next = reverse ? g->GOI_reverseLink.LP_next : g->GOI_drawLink.LP_next;
+    MemUnlock(block);
+    if (!OptrToHandle(next) || (OptrToChunk(next) & LP_IS_PARENT))
+	return 0;
+    return next;
+}
+
+@extern method GrObjBodyClass, MSG_GB_FIND_NEXT_GROBJ_THAT_OVERLAPS
+{
+    FindOverlapData d;
+    optr sibling;
+
+    (void) pself;
+    sibling = GrObjBodyGetGrObjsSibling(oself, childOD, FALSE);
+    if (!sibling)
+	return NullOptr;
+    @call childOD::MSG_GO_GET_DW_PARENT_BOUNDS(&d.FOD_overlappee);
+    d.FOD_found = NullOptr;
+    if (!GrObjBodyProcessSomeChildrenInDrawOrderCommon(oself, sibling,
+		GrObjBodyFindGrObjThatOverlapsCB, &d))
+	return NullOptr;
+    return d.FOD_found;
+}
+
+@extern method GrObjBodyClass, MSG_GB_FIND_PREV_GROBJ_THAT_OVERLAPS
+{
+    FindOverlapData d;
+    optr sibling;
+
+    (void) pself;
+    sibling = GrObjBodyGetGrObjsSibling(oself, childOD, TRUE);
+    if (!sibling)
+	return NullOptr;
+    @call childOD::MSG_GO_GET_DW_PARENT_BOUNDS(&d.FOD_overlappee);
+    d.FOD_found = NullOptr;
+    if (!GrObjBodyProcessSomeChildrenInReverseOrderCommon(oself, sibling,
+		GrObjBodyFindGrObjThatOverlapsCB, &d))
+	return NullOptr;
+    return d.FOD_found;
+}
+
+/***********************************************************************
+ *		The instruction objects
+ ***********************************************************************/
+
+static Boolean
+GrObjBodyMakeInstructionsSelectableAndEditableCB(optr parent, optr child,
+						 void *cbData)
+{
+    (void) parent;
+    (void) cbData;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_INSTRUCTION)
+	(void) @call child::MSG_GO_CHANGE_LOCKS(0, GOL_SELECT | GOL_EDIT);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass,
+		MSG_GB_MAKE_INSTRUCTIONS_SELECTABLE_AND_EDITABLE
+{
+    (void) pself;
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyMakeInstructionsSelectableAndEditableCB, NULL);
+}
+
+static Boolean
+GrObjBodyMakeInstructionsUnselectableAndUneditableCB(optr parent,
+						     optr child,
+						     void *cbData)
+{
+    (void) parent;
+    (void) cbData;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_INSTRUCTION)
+	(void) @call child::MSG_GO_CHANGE_LOCKS(GOL_SELECT | GOL_EDIT, 0);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass,
+		MSG_GB_MAKE_INSTRUCTIONS_UNSELECTABLE_AND_UNEDITABLE
+{
+    (void) pself;
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyMakeInstructionsUnselectableAndUneditableCB, NULL);
+}
+
+/* MSG_GOAM_SET_GROBJ_DRAW_FLAGS to the attribute manager (it passes
+ * MSG_GB_SET_GROBJ_DRAW_FLAGS_NO_BROADCAST to its bodies), then the
+ * instruction controllers */
+@extern method GrObjBodyClass, MSG_GB_SET_GROBJ_DRAW_FLAGS
+{
+    struct { GrObjDrawFlags set; GrObjDrawFlags reset; } p;
+
+    (void) pself;
+    EC_ERROR_IF(flagsToSet & ~GROBJ_DRAW_FLAGS_MASK,
+		GROBJ_BAD_GROBJ_DRAW_FLAGS);
+    EC_ERROR_IF(flagsToReset & ~GROBJ_DRAW_FLAGS_MASK,
+		GROBJ_BAD_GROBJ_DRAW_FLAGS);
+    p.set = flagsToSet;
+    p.reset = flagsToReset;
+    GrObjBodyMessageToGOAM(oself, 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GOAM_SET_GROBJ_DRAW_FLAGS, &p));
+    @call oself::MSG_GB_UPDATE_INSTRUCTION_CONTROLLERS();
+}
+
+static Boolean
+GrObjBodyUnselectInstructionsCB(optr parent, optr child, void *cbData)
+{
+    (void) parent;
+    (void) cbData;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_INSTRUCTION)
+	@call child::MSG_GO_BECOME_UNSELECTED();
+    return FALSE;
+}
+
+/* instructions about to be hidden are unselected first */
+@extern method GrObjBodyClass, MSG_GB_SET_GROBJ_DRAW_FLAGS_NO_BROADCAST
+{
+    EC_ERROR_IF(flagsToSet & ~GROBJ_DRAW_FLAGS_MASK,
+		GROBJ_BAD_GROBJ_DRAW_FLAGS);
+    EC_ERROR_IF(flagsToReset & ~GROBJ_DRAW_FLAGS_MASK,
+		GROBJ_BAD_GROBJ_DRAW_FLAGS);
+    ObjMarkDirty(oself);
+    if ((flagsToReset & GODF_DRAW_INSTRUCTIONS) &&
+	(pself->GBI_drawFlags & GODF_DRAW_INSTRUCTIONS))
+    {
+	GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyUnselectInstructionsCB, NULL);
+	pself = BodyInstOf(oself);
+    }
+    pself->GBI_drawFlags &= ~flagsToReset;
+    pself->GBI_drawFlags |= flagsToSet;
+    @call oself::MSG_VIS_INVALIDATE();
+}
+
+static Boolean
+GrObjBodyDeleteInstructionsCB(optr parent, optr child, void *cbData)
+{
+    (void) parent;
+    (void) cbData;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_INSTRUCTION)
+	@call child::MSG_GO_CLEAR();
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_DELETE_INSTRUCTIONS
+{
+    (void) pself;
+    GrObjGlobalStartUndoChainNoText(oself);
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyDeleteInstructionsCB, NULL);
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		Search and spell
+ ***********************************************************************/
+
+/* GrObjBodyFindTextCB: a text guardian stops, its ward in *cbData */
+static Boolean
+GrObjBodyFindTextCB(optr parent, optr child, void *cbData)
+{
+    (void) parent;
+    if (!@call child::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass))
+	return FALSE;
+    *(optr *) cbData = @call child::MSG_GOVG_GET_VIS_WARD_OD();
+    return TRUE;
+}
+
+/* GrObjBodyFindFirstText / ...LastText: the ward of the first text
+ * guardian in draw (reverse) order; NullOptr if none */
+static optr
+GrObjBodyFindFirstText(optr body)
+{
+    optr od = NullOptr;
+
+    if (!GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(body,
+					GrObjBodyFindTextCB, &od))
+	return NullOptr;
+    return od;
+}
+
+static optr
+GrObjBodyFindLastText(optr body)
+{
+    optr od = NullOptr;
+
+    if (!GrObjBodyProcessAllGrObjsInReverseOrderCommonCB(body,
+					GrObjBodyFindTextCB, &od))
+	return NullOptr;
+    return od;
+}
+
+/*
+ * GrObjBodyFindNextText / ...PrevText: from the guardian of the text
+ * object cur on (excluded) in draw (reverse) order.  Not kept: the asm
+ * went on with an undefined position when the guardian was no child of
+ * the body; here that is "not found".
+ */
+static optr
+GrObjBodyFindNextText(optr body, optr cur)
+{
+    optr guardian, od = NullOptr;
+    DrawOrderAndReverseDrawOrder pos;
+    word drawPos;
+
+    ECGrObjBodyCheckLMemObject(body);
+    guardian = @call cur::MSG_GV_GET_GUARDIAN();
+    if (!@call body::MSG_GB_FIND_GROBJ(&pos, guardian))
+	return NullOptr;
+    drawPos = pos.DOARDO_drawOrder & ~GOBAGOF_DRAW_LIST_POSITION;
+    if (drawPos == GOBAGOR_LAST)
+	return NullOptr;
+    if (!BodyProcessChildren(body, ConstructOptr(0, drawPos + 1),
+			     BODY_DRAW_COMP, GROBJ_DRAW_LINK,
+			     GrObjBodyFindTextCB, &od))
+	return NullOptr;
+    return od;
+}
+
+static optr
+GrObjBodyFindPrevText(optr body, optr cur)
+{
+    optr guardian, od = NullOptr;
+    DrawOrderAndReverseDrawOrder pos;
+    word reversePos;
+
+    ECGrObjBodyCheckLMemObject(body);
+    guardian = @call cur::MSG_GV_GET_GUARDIAN();
+    if (!@call body::MSG_GB_FIND_GROBJ(&pos, guardian))
+	return NullOptr;
+    reversePos = pos.DOARDO_reverseDrawOrder;
+    if (reversePos == GOBAGOR_LAST)
+	return NullOptr;
+    if (!BodyProcessChildren(body, ConstructOptr(0, reversePos + 1),
+			     BODY_REVERSE_COMP, GROBJ_REVERSE_LINK,
+			     GrObjBodyFindTextCB, &od))
+	return NullOptr;
+    return od;
+}
+
+/*
+ * BodySearchSpell: where a search/spell message goes.  MSG_SEARCH and
+ * MSG_SPELL_CHECK first switch the head to the text tool.  The ward of
+ * the edit grab if it is a text guardian (TRUE, even if it has no
+ * ward), else the first text object (TRUE) or none (FALSE: the caller
+ * records the message and hands it to MSG_GB_ABORT_SEARCH_SPELL_MESSAGE,
+ * as the asm did).  The asm was one handler for the seven messages;
+ * their parameters differ, so each has its own handler here.
+ */
+static Boolean
+BodySearchSpell(optr oself, Message msg, optr *dest)
+{
+    struct { ClassStruct *cls; } p;
+    Boolean isText = FALSE;
+    optr ward = NullOptr;
+
+    if (msg == MSG_SEARCH || msg == MSG_SPELL_CHECK)
+	GrObjBodyMessageToHead(oself, MF_FIXUP_DS,
+	    &GROBJ_MESSAGE_NO_PARAMS(MSG_GH_SET_TEXT_TOOL_FOR_SEARCH_SPELL));
+
+    p.cls = &TextGuardianClass;
+    if (GrObjBodyMessageToEdit(oself, MF_CALL | MF_FIXUP_DS,
+		&GROBJ_MESSAGE(MSG_META_IS_OBJECT_IN_CLASS, &p, &isText)) &&
+	isText)
+    {
+	GrObjBodyMessageToEdit(oself, MF_CALL | MF_FIXUP_DS,
+		&((GrObjMessage) {MSG_GOVG_GET_VIS_WARD_OD, NULL, 0,
+				  &ward, sizeof(ward)}));
+	*dest = ward;
+	return TRUE;
+    }
+    *dest = GrObjBodyFindFirstText(oself);
+    return OptrToHandle(*dest) != 0;
+}
+
+@extern method GrObjBodyClass, MSG_SEARCH
+{
+    optr dest;
+    EventHandle ev;
+
+    (void) pself;
+    if (BodySearchSpell(oself, MSG_SEARCH, &dest)) {
+	@send dest::MSG_SEARCH(searchInfo);
+    } else {
+	ev = @record null::MSG_SEARCH(searchInfo);
+	@call oself::MSG_GB_ABORT_SEARCH_SPELL_MESSAGE((Message) ev);
+    }
+}
+
+@extern method GrObjBodyClass, MSG_SPELL_CHECK
+{
+    optr dest;
+    EventHandle ev;
+
+    (void) pself;
+    if (BodySearchSpell(oself, MSG_SPELL_CHECK, &dest)) {
+	@send dest::MSG_SPELL_CHECK(replyObj, numCharsToCheck, options,
+				    ICbuff);
+    } else {
+	ev = @record null::MSG_SPELL_CHECK(replyObj, numCharsToCheck,
+					   options, ICbuff);
+	@call oself::MSG_GB_ABORT_SEARCH_SPELL_MESSAGE((Message) ev);
+    }
+}
+
+@extern method GrObjBodyClass, MSG_REPLACE_CURRENT
+{
+    optr dest;
+    EventHandle ev;
+
+    (void) pself;
+    if (BodySearchSpell(oself, MSG_REPLACE_CURRENT, &dest)) {
+	@send dest::MSG_REPLACE_CURRENT(replaceInfo);
+    } else {
+	ev = @record null::MSG_REPLACE_CURRENT(replaceInfo);
+	@call oself::MSG_GB_ABORT_SEARCH_SPELL_MESSAGE((Message) ev);
+    }
+}
+
+@extern method GrObjBodyClass, MSG_REPLACE_ALL_OCCURRENCES
+{
+    optr dest;
+    EventHandle ev;
+
+    (void) pself;
+    if (BodySearchSpell(oself, MSG_REPLACE_ALL_OCCURRENCES, &dest)) {
+	@send dest::MSG_REPLACE_ALL_OCCURRENCES(replaceInfo,
+						replaceFromBeginning);
+    } else {
+	ev = @record null::MSG_REPLACE_ALL_OCCURRENCES(replaceInfo,
+						replaceFromBeginning);
+	@call oself::MSG_GB_ABORT_SEARCH_SPELL_MESSAGE((Message) ev);
+    }
+}
+
+@extern method GrObjBodyClass, MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION
+{
+    optr dest;
+    EventHandle ev;
+
+    (void) pself;
+    if (BodySearchSpell(oself, MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION,
+			&dest)) {
+	@send dest::MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION(replaceInfo);
+    } else {
+	ev = @record null::MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION(
+							replaceInfo);
+	@call oself::MSG_GB_ABORT_SEARCH_SPELL_MESSAGE((Message) ev);
+    }
+}
+
+@extern method GrObjBodyClass, MSG_META_GET_CONTEXT
+{
+    optr dest;
+    EventHandle ev;
+
+    (void) pself;
+    if (BodySearchSpell(oself, MSG_META_GET_CONTEXT, &dest)) {
+	@send dest::MSG_META_GET_CONTEXT(position, location, numCharsToGet,
+					 replyObj);
+    } else {
+	ev = @record null::MSG_META_GET_CONTEXT(position, location,
+						numCharsToGet, replyObj);
+	@call oself::MSG_GB_ABORT_SEARCH_SPELL_MESSAGE((Message) ev);
+    }
+}
+
+@extern method GrObjBodyClass, MSG_META_GENERATE_CONTEXT_NOTIFICATION
+{
+    optr dest;
+    EventHandle ev;
+
+    (void) pself;
+    if (BodySearchSpell(oself, MSG_META_GENERATE_CONTEXT_NOTIFICATION,
+			&dest)) {
+	@send dest::MSG_META_GENERATE_CONTEXT_NOTIFICATION(position,
+				location, numCharsToGet, replyObj);
+    } else {
+	ev = @record null::MSG_META_GENERATE_CONTEXT_NOTIFICATION(position,
+				location, numCharsToGet, replyObj);
+	@call oself::MSG_GB_ABORT_SEARCH_SPELL_MESSAGE((Message) ev);
+    }
+}
+
+/* the recorded message to the attribute manager's text object, which
+ * answers it as having no text (MSG_META_DISPATCH_EVENT, no flags) */
+@extern method GrObjBodyClass, MSG_GB_ABORT_SEARCH_SPELL_MESSAGE
+{
+    struct { EventHandle ev; MessageFlags flags; } p;
+
+    (void) pself;
+    p.ev = (EventHandle) abortMessage;
+    p.flags = 0;
+    GrObjBodyMessageToGOAMText(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_DISPATCH_EVENT, &p));
+}
+
+@extern method GrObjBodyClass, MSG_META_GET_OBJECT_FOR_SEARCH_SPELL
+{
+    (void) pself;
+    if (option == GSSOT_FIRST_OBJECT)
+	return GrObjBodyFindFirstText(oself);
+    if (option == GSSOT_LAST_OBJECT)
+	return GrObjBodyFindLastText(oself);
+    if (option == GSSOT_NEXT_OBJECT)
+	return GrObjBodyFindNextText(oself, curObject);
+    return GrObjBodyFindPrevText(oself, curObject);
+}
+
+/***********************************************************************
+ *		Hiding and showing
+ ***********************************************************************/
+
+static Boolean
+GrObjBodyHideUnselectedGrObjsCB(optr parent, optr child, void *cbData)
+{
+    GrObjTempStateAndOptFlags ts;
+
+    (void) parent;
+    (void) cbData;
+    ts = @call child::MSG_GO_GET_TEMP_STATE_AND_OPT_FLAGS();
+    if (!(ts.TSAOF_tempModes & (GOTM_SELECTED | GOTM_EDITED)))
+	(void) @call child::MSG_GO_CHANGE_LOCKS(GOL_SHOW, 0);
+    return FALSE;
+}
+
+@extern method GrObjBodyClass, MSG_GB_HIDE_UNSELECTED_GROBJS
+{
+    (void) pself;
+    GrObjGlobalUndoIgnoreActions();
+    GrObjBodyProcessAllGrObjsInDrawOrderCommonCB(oself,
+		GrObjBodyHideUnselectedGrObjsCB, NULL);
+    GrObjGlobalUndoAcceptActions();
+    @call oself::MSG_VIS_INVALIDATE();
+}
+
+@extern method GrObjBodyClass, MSG_GB_SHOW_ALL_GROBJS
+{
+    struct { GrObjLocks set; GrObjLocks clear; } p;
+
+    (void) pself;
+    GrObjGlobalUndoIgnoreActions();
+    p.set = 0;
+    p.clear = GOL_SHOW;
+    GrObjBodySendToChildren(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_CHANGE_LOCKS, &p));
+    GrObjGlobalUndoAcceptActions();
+    @call oself::MSG_VIS_INVALIDATE();
+}

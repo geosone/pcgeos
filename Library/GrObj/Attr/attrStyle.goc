@@ -1,0 +1,393 @@
+/*
+ * attrStyle.goc -- after attrStyle.asm: the GrObj style sheets: the
+ * MSG_META_STYLED_OBJECT_* handlers of GrObjClass (bound in
+ * grobjVariable.def: their @extern method lines are in
+ * GrObj/grobjManager.goc), the parameters of the style sheets (from the
+ * attribute manager), the substitution callbacks and
+ * MSG_GOAM_LOAD_STYLE_SHEET of the attribute manager.
+ *
+ * The body passes the style messages on to the selected grobjects or to
+ * the attribute manager (bodyAttr.goc); a message for another styled
+ * class (the text's) goes on to the attribute manager's text object.
+ */
+@include "grobjInt.goh"
+@include <Objects/styles.goh>
+
+/*
+ * GrObjCheckStyledClass: TRUE (the asm's carry) if the object is of the
+ * message's styled class (GrObjClass); else the message (with its
+ * parameter structure) goes on to the attribute manager's text object
+ * (a recalled style's block gets one more reference for it) and FALSE.
+ */
+static Boolean GrObjCheckStyledClass(optr oself, ClassStruct *styledClass,
+				     Message msg, const void *params,
+				     word paramSize)
+{
+    GrObjMessage m;
+
+    if (ObjIsObjectInClass(oself, styledClass))
+	return TRUE;
+    if (msg == MSG_META_STYLED_OBJECT_RECALL_STYLE)
+	MemIncRefCount(((const SSCRecallStyleParams *) params)->
+		       SSCRSP_blockHandle);
+    m.GOMD_message = msg;
+    m.GOMD_params = params;
+    m.GOMD_paramSize = paramSize;
+    m.GOMD_reply = NULL;
+    m.GOMD_replySize = 0;
+    (void) GrObjMessageToGOAMText(oself, 0, &m);
+    return FALSE;
+}
+
+#define CHECK_STYLED_CLASS(cls) \
+	GrObjCheckStyledClass(oself, (cls), message, params, sizeof(*params))
+
+/*
+ * GrObjGetStyleArray: the style array of the attribute manager
+ * (VM_ELEMENT_ARRAY_CHUNK of its style block in the document's file);
+ * FALSE (and SCD_chunk 0) if there is none.
+ */
+static Boolean GrObjGetStyleArray(optr oself, StyleChunkDesc *d)
+{
+    StyleSheetParams p;
+    struct {
+	StyleSheetParams	*_p0;
+	word			_p1;
+    } lp;
+
+    d->SCD_chunk = 0;
+    memset(&p, 0, sizeof(p));
+    lp._p0 = &p;
+    lp._p1 = 0;
+    if (!GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL,
+			    &GROBJ_MESSAGE_NO_REPLY(
+				MSG_GOAM_LOAD_STYLE_SHEET_PARAMS, &lp)))
+	return FALSE;
+    d->SCD_vmFile = GrObjGlobalGetVMFile(OptrToHandle(oself));
+    d->SCD_vmBlockOrMemHandle = p.SSP_styleArray.SCD_vmBlockOrMemHandle;
+    d->SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    return TRUE;
+}
+
+/* GrObjLoadSSParams: the StyleSheetParams from the attribute manager
+ * (MSG_GOAM_LOAD_STYLE_SHEET_PARAMS); preserveXfer: keep the transfer
+ * arrays of p */
+static void GrObjLoadSSParams(optr oself, StyleSheetParams *p,
+			      word preserveXfer)
+{
+    struct {
+	StyleSheetParams	*_p0;
+	word			_p1;
+    } lp;
+
+    lp._p0 = p;
+    lp._p1 = preserveXfer;
+    (void) GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL,
+			      &GROBJ_MESSAGE_NO_REPLY(
+				  MSG_GOAM_LOAD_STYLE_SHEET_PARAMS, &lp));
+}
+
+/* RecalcAll: every body of the attribute manager invalidated */
+static void RecalcAll(optr oself)
+{
+    (void) GrObjMessageToGOAM(oself, MF_FIXUP_DS,
+			      &GROBJ_MESSAGE_NO_PARAMS(
+				  MSG_GOAM_INVALIDATE_BODIES));
+}
+
+/*
+ * GrObjOrGOAMMessageToBody: msg (no parameters) to the body of a
+ * grobject, or to every body of the attribute manager's list; FALSE
+ * (the asm's zero flag set) if a grobject has no body.
+ */
+static Boolean GrObjOrGOAMMessageToBody(optr oself, MessageFlags mf,
+					Message msg)
+{
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER) {
+	GOAMMessageToBodyList(oself, mf, &GROBJ_MESSAGE_NO_PARAMS(msg));
+	return TRUE;
+    }
+    return GrObjMessageToBody(OptrToHandle(oself), mf, msg, NULL, 0,
+			      NULL, 0);
+}
+
+/*
+ * SetAttrsCommon: the area and line tokens to the object and to the
+ * attribute manager (the defaults), the bodies suspended meanwhile.
+ * (The asm took the GrObjStyleFlags in cx and overwrote them at once.)
+ */
+static void SetAttrsCommon(optr oself, word areaToken, word lineToken)
+{
+    struct { word _p0; } tp;
+    Boolean ok;
+
+    ok = GrObjOrGOAMMessageToBody(oself, 0, MSG_META_SUSPEND);
+    EC_ERROR_IF(!ok, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    @call oself::MSG_GO_SET_GROBJ_AREA_TOKEN(areaToken);
+    tp._p0 = areaToken;
+    (void) GrObjMessageToGOAM(oself, MF_FIXUP_DS,
+			      &GROBJ_MESSAGE_NO_REPLY(
+				  MSG_GO_SET_GROBJ_AREA_TOKEN, &tp));
+    @call oself::MSG_GO_SET_GROBJ_LINE_TOKEN(lineToken);
+    tp._p0 = lineToken;
+    (void) GrObjMessageToGOAM(oself, MF_FIXUP_DS,
+			      &GROBJ_MESSAGE_NO_REPLY(
+				  MSG_GO_SET_GROBJ_LINE_TOKEN, &tp));
+    ok = GrObjOrGOAMMessageToBody(oself, 0, MSG_META_UNSUSPEND);
+    EC_ERROR_IF(!ok, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) ok;
+}
+
+/***********************************************************************
+ *		The MSG_META_STYLED_OBJECT_* handlers of GrObjClass
+ ***********************************************************************/
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_REQUEST_ENTRY_MONIKER
+{
+    StyleChunkDesc d;
+
+    if (!CHECK_STYLED_CLASS(params->SSCLIP_styledClass))
+	return;
+    (void) GrObjGetStyleArray(oself, &d);
+    StyleSheetRequestEntryMoniker(&d, params);
+}
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_UPDATE_MODIFY_BOX
+{
+    StyleChunkDesc d;
+
+    if (!CHECK_STYLED_CLASS(params->SSCUMP_styledClass))
+	return;
+    (void) GrObjGetStyleArray(oself, &d);
+    StyleSheetUpdateModifyBox(&d, params, UpdateGrObjStyleAttributeList);
+}
+
+/* the controllers told even when the message was for another class, as
+ * the asm */
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_MODIFY_STYLE
+{
+    StyleChunkDesc d;
+
+    if (CHECK_STYLED_CLASS(params->SSCUMP_styledClass)) {
+	ObjMarkDirty(oself);
+	(void) GrObjGetStyleArray(oself, &d);
+	StyleSheetModifyStyle(&d, params, ModifyGrObjStyleAttributeList);
+    }
+    GrObjOptSendUINotification(oself, GOUINT_STYLE_SHEET | GOUINT_STYLE |
+				      GOUINT_AREA | GOUINT_LINE);
+}
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_DEFINE_STYLE
+{
+    StyleSheetParams p;
+
+    if (!CHECK_STYLED_CLASS(params->SSCDSP_defineStyledClasss))
+	return;
+    ObjMarkDirty(oself);
+    GrObjLoadSSParams(oself, &p, 0);
+    StyleSheetDefineStyle(oself, &p, params, ModifyGrObjStyleAttributeList);
+    @call oself::MSG_GO_SEND_UI_NOTIFICATION(GOUINT_STYLE |
+					     GOUINT_STYLE_SHEET);
+}
+
+/* (the asm did not know when a recalculation is needed: always) */
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_REDEFINE_STYLE
+{
+    StyleSheetParams p;
+
+    if (!CHECK_STYLED_CLASS(params->SSCDSP_defineStyledClasss))
+	return;
+    ObjMarkDirty(oself);
+    GrObjLoadSSParams(oself, &p, 0);
+    (void) StyleSheetRedefineStyle(oself, &p, params,
+				   ModifyGrObjStyleAttributeList);
+    RecalcAll(oself);
+    @call oself::MSG_GO_SEND_UI_NOTIFICATION(GOUINT_STYLE |
+					     GOUINT_STYLE_SHEET);
+}
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_SAVE_STYLE
+{
+    StyleSheetParams p;
+
+    if (!CHECK_STYLED_CLASS(params->SSCSSP_styledClass))
+	return;
+    GrObjLoadSSParams(oself, &p, 0);
+    StyleSheetSaveStyle(oself, &p, params);
+}
+
+/* by default to the document (which opens the file and sends
+ * MSG_GOAM_LOAD_STYLE_SHEET), through the application */
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_LOAD_STYLE_SHEET
+{
+    EventHandle e = @record GenDocumentClass::
+	MSG_META_STYLED_OBJECT_LOAD_STYLE_SHEET(params);
+    optr app = GeodeGetAppObject(0);
+
+    @call app::MSG_META_SEND_CLASSED_EVENT(e, (TravelOption) TO_APP_MODEL);
+}
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_DESCRIBE_STYLE
+{
+    StyleSheetParams p;
+
+    if (!CHECK_STYLED_CLASS(params->SSCDSP_describeStyledClass))
+	return;
+    GrObjLoadSSParams(oself, &p, 0);
+    StyleSheetDescribeStyle(&p, params);
+}
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_DESCRIBE_ATTRS
+{
+    StyleSheetParams p;
+
+    if (!CHECK_STYLED_CLASS(params->SSCDAP_styledClass))
+	return;
+    GrObjLoadSSParams(oself, &p, 0);
+    StyleSheetDescribeAttrs(&p, params);
+}
+
+/*
+ * The saved style's attributes (copied into the arrays by the style
+ * sheet code).  The block gets one more reference here: the style sheet
+ * code takes one away and other grobjects may still want it; the body
+ * takes the last one away after all of them.
+ */
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_RECALL_STYLE
+{
+    StyleSheetParams p;
+    MemHandle block;
+
+    if (!CHECK_STYLED_CLASS(params->SSCRSP_styledClass))
+	return;
+    block = params->SSCRSP_blockHandle;
+    MemIncRefCount(block);
+    GrObjLoadSSParams(oself, &p, 0);
+    StyleSheetPrepareForRecallStyle(oself, &p, block);
+    SetAttrsCommon(oself, p.SSP_attrTokens[0], p.SSP_attrTokens[1]);
+}
+
+/*
+ * The style's area and line tokens to the object.  The token to apply
+ * is written back into the parameters (no longer a used index), as the
+ * asm, for the next grobject that gets them.
+ */
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_APPLY_STYLE
+{
+    StyleChunkDesc d;
+    Boolean flag;
+    optr a;
+    const GrObjStyleElement *s;
+    word areaToken, lineToken;
+
+    if (!CHECK_STYLED_CLASS(params->SSCADSP_deleteStyledClass))
+	return;
+    (void) GrObjGetStyleArray(oself, &d);
+    a = StyleSheetLockStyleChunk(&d, &flag);
+    params->SSCADSP_token = StyleSheetGetStyleToApply(a, params);
+    params->SSCADSP_flags &= ~SSCADSF_TOKEN_IS_USED_INDEX;
+    s = ChunkArrayElementToPtr(a, params->SSCADSP_token, NULL);
+    areaToken = s->GSE_areaAttrToken;
+    lineToken = s->GSE_lineAttrToken;
+    StyleSheetUnlockStyleChunk(a, flag);
+    SetAttrsCommon(oself, areaToken, lineToken);
+}
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_RETURN_TO_BASE_STYLE
+{
+    if (!CHECK_STYLED_CLASS(params->SSCRTBSP_styledClass))
+	return;
+    SetAttrsCommon(oself, CA_NULL_ELEMENT, CA_NULL_ELEMENT);
+}
+
+@extern method GrObjClass, MSG_META_STYLED_OBJECT_DELETE_STYLE
+{
+    StyleSheetParams p;
+    word recalc;
+    Boolean ok;
+
+    if (!CHECK_STYLED_CLASS(params->SSCADSP_deleteStyledClass))
+	return;
+    ObjMarkDirty(oself);
+    ok = GrObjOrGOAMMessageToBody(oself, 0, MSG_META_SUSPEND);
+    EC_ERROR_IF(!ok, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    GrObjLoadSSParams(oself, &p, 0);
+    recalc = StyleSheetDeleteStyle(oself, &p, params->SSCADSP_token,
+				   (params->SSCADSP_flags &
+				    SSCADSF_REVERT_TO_BASE_STYLE) != 0);
+    ok = GrObjOrGOAMMessageToBody(oself, 0, MSG_META_UNSUSPEND);
+    EC_ERROR_IF(!ok, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) ok;
+    if (recalc)
+	RecalcAll(oself);
+    @call oself::MSG_GO_SEND_UI_NOTIFICATION(GOUINT_STYLE |
+					     GOUINT_STYLE_SHEET);
+}
+
+/***********************************************************************
+ *		The substitution callbacks
+ ***********************************************************************/
+
+/*
+ * SubstGrObjAreaAttr / SubstGrObjLineAttr: the substitution of the
+ * style sheet code to every grobject of the attribute manager's bodies
+ * (MSG_GOAM_SUBST_*_TOKEN, sent).  obj: the grobject or the attribute
+ * manager the style sheet code works for.  The asm returned what was
+ * left in ax (the message number after the send): non-zero, a
+ * recalculation, always.
+ */
+word SubstGrObjAreaAttr(optr obj, word oldToken, word newToken,
+			Boolean updateRefs)
+{
+    struct {
+	word	_p0;
+	word	_p1;
+	Boolean	_p2;
+    } sp;
+
+    sp._p0 = oldToken;
+    sp._p1 = newToken;
+    sp._p2 = updateRefs;
+    (void) GrObjMessageToGOAM(obj, MF_FIXUP_DS,
+			      &GROBJ_MESSAGE_NO_REPLY(
+				  MSG_GOAM_SUBST_AREA_TOKEN, &sp));
+    return TRUE;
+}
+
+word SubstGrObjLineAttr(optr obj, word oldToken, word newToken,
+			Boolean updateRefs)
+{
+    struct {
+	word	_p0;
+	word	_p1;
+	Boolean	_p2;
+    } sp;
+
+    sp._p0 = oldToken;
+    sp._p1 = newToken;
+    sp._p2 = updateRefs;
+    (void) GrObjMessageToGOAM(obj, MF_FIXUP_DS,
+			      &GROBJ_MESSAGE_NO_REPLY(
+				  MSG_GOAM_SUBST_LINE_TOKEN, &sp));
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_GOAM_LOAD_STYLE_SHEET
+ ***********************************************************************/
+
+/*
+ * The styles of a style sheet (the transfer arrays of params) into the
+ * attribute manager's, changing the existing ones; every body
+ * invalidated (the asm did not test whether it is needed) and the
+ * controllers told.
+ */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_LOAD_STYLE_SHEET
+{
+    GrObjLoadSSParams(oself, params, 1);
+    (void) StyleSheetImportStyles(oself, params, TRUE);
+    RecalcAll(oself);
+    @call oself::MSG_GO_SEND_UI_NOTIFICATION(GOUINT_STYLE | GOUINT_AREA |
+					     GOUINT_LINE |
+					     GOUINT_STYLE_SHEET);
+}

@@ -1,0 +1,701 @@
+/*
+ * grobjAccessBody.goc -- after grobjAccessBody.asm: a grobject reaching
+ * its body (the output of its object block) and the objects the body
+ * knows (the attribute manager, the head, the edit and mouse grabs, the
+ * ruler), the gstates of a grobject (body, parent and object
+ * coordinates) and the action notification through the body.  Also the
+ * public C routines of grobjC.asm that were stubs on these
+ * (GrObjGetBodyOD, GrObjMessageToBody, GrObjGetCurrentHandleSize,
+ * GrObjGetCurrentNudgeUnits).
+ */
+@include "grobjInt.goh"
+
+/***********************************************************************
+ *		Local helpers
+ ***********************************************************************/
+
+/*
+ * GrObjLockBody: the body of the block of grobjects (OLMBH_output) and
+ * its instance data, its block locked (the asm's GrObjGetDWordFromBody
+ * locked it around every read).  NULL: the block has no body.  The
+ * caller unlocks with GrObjUnlockBody.
+ */
+static GrObjBodyInstance *
+GrObjLockBody(MemHandle grobjBlock, optr *body)
+{
+    *body = ObjBlockGetOutput(grobjBlock);
+    if (OptrToHandle(*body) == NullHandle)
+	return NULL;
+    ECGrObjBodyCheckLMemOD(*body);
+    ObjLockObjBlock(OptrToHandle(*body));
+    return BodyInstOf(*body);
+}
+
+static void
+GrObjUnlockBody(optr body)
+{
+    MemUnlock(OptrToHandle(body));
+}
+
+/*
+ * GrObjSendMessage: ObjMessage of the asm with its MessageFlags: MF_CALL
+ * calls (reply may be NULL), else the message is sent and the reply
+ * buffer is not used.  MF_FIXUP_DS, MF_FIXUP_ES and MF_STACK mean
+ * nothing on Port32 (proto note 9) and are dropped.
+ */
+static void
+GrObjSendMessage(optr dest, MessageFlags mf, Message msg,
+		 const void *params, word paramSize, void *reply,
+		 word replySize)
+{
+    mf &= ~(MF_FIXUP_DS | MF_FIXUP_ES | MF_STACK);
+    if (!(mf & MF_CALL)) {
+	reply = NULL;
+	replySize = 0;
+    }
+    CObjMessageP(mf, dest, msg, params, paramSize, reply, replySize);
+}
+
+static void
+GrObjSendGrObjMessage(optr dest, MessageFlags mf, const GrObjMessage *m)
+{
+    GrObjSendMessage(dest, mf, m->GOMD_message, m->GOMD_params,
+		     m->GOMD_paramSize, m->GOMD_reply, m->GOMD_replySize);
+}
+
+/* a BBFixed as the asm read it as a word (frac low, int high) */
+static word
+GrObjBBFixedAsWord(BBFixed b)
+{
+    return (word) (((word) (byte) b.BBF_int << 8) | b.BBF_frac);
+}
+
+/* a BBFixed made a WWFixed: the int byte sign-extended, the frac byte
+ * the high byte of the frac */
+static WWFixed
+GrObjBBFixedToWWFixed(BBFixed b)
+{
+    WWFixed w;
+
+    w.WWF_int = (sword) b.BBF_int;
+    w.WWF_frac = (word) ((word) b.BBF_frac << 8);
+    return w;
+}
+
+/***********************************************************************
+ *		GrObjGetBodyOD
+ ***********************************************************************
+ * The body of the block of grobjects (the asm's GrObjGetBodyOD macro:
+ * OLMBH_output).  Public (grobjC.asm's stub).
+ */
+optr _pascal
+GrObjGetBodyOD(MemHandle grobjBlock)
+{
+    optr body = ObjBlockGetOutput(grobjBlock);
+
+    if (OptrToHandle(body) != NullHandle)
+	ECGrObjBodyCheckLMemOD(body);
+    return body;
+}
+
+/***********************************************************************
+ *		GrObjGetGOAMOD
+ ***********************************************************************
+ * GBI_goam of the body; NullOptr without a body.
+ */
+optr
+GrObjGetGOAMOD(MemHandle grobjBlock)
+{
+    optr body, od;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return NullOptr;
+    od = b->GBI_goam;
+    GrObjUnlockBody(body);
+    return od;
+}
+
+/***********************************************************************
+ *		GrObjMessageToGOAM
+ ***********************************************************************
+ * m to the attribute manager; the attribute manager itself
+ * (GOOF_ATTRIBUTE_MANAGER) gets it directly, called whatever mf says
+ * (the asm's ObjCallInstanceNoLock).  FALSE if there is none.
+ */
+Boolean
+GrObjMessageToGOAM(optr oself, MessageFlags mf, const GrObjMessage *m)
+{
+    optr goam;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER) {
+	CObjMessageP(MF_CALL, oself, m->GOMD_message, m->GOMD_params,
+		     m->GOMD_paramSize, m->GOMD_reply, m->GOMD_replySize);
+	return TRUE;
+    }
+    goam = GrObjGetGOAMOD(OptrToHandle(oself));
+    if (OptrToHandle(goam) == NullHandle)
+	return FALSE;
+    GrObjSendGrObjMessage(goam, mf, m);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGetDrawFlagsFromBody
+ ***********************************************************************
+ * GBI_drawFlags (0 without a body; the asm returned the object's chunk
+ * then).
+ */
+GrObjDrawFlags
+GrObjGetDrawFlagsFromBody(MemHandle grobjBlock)
+{
+    optr body;
+    GrObjDrawFlags flags;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return 0;
+    flags = b->GBI_drawFlags;
+    GrObjUnlockBody(body);
+    return flags;
+}
+
+/***********************************************************************
+ *		GrObjGetSuspendCountFromBody
+ ***********************************************************************
+ * GBI_suspendCount (0 without a body).
+ */
+word
+GrObjGetSuspendCountFromBody(MemHandle grobjBlock)
+{
+    optr body;
+    word count;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return 0;
+    count = b->GBI_suspendCount;
+    GrObjUnlockBody(body);
+    return count;
+}
+
+/***********************************************************************
+ *		GrObjMessageToBody
+ ***********************************************************************
+ * The message to the body of the block (public; grobj.goh has the
+ * Port32 form).  FALSE (the asm's zero flag) if the block has no body:
+ * nothing sent.
+ */
+Boolean _pascal
+GrObjMessageToBody(MemHandle grobjBlock, MessageFlags flags,
+		   Message message, const void *params, word paramSize,
+		   void *reply, word replySize)
+{
+    optr body = ObjBlockGetOutput(grobjBlock);
+
+    if (OptrToHandle(body) == NullHandle)
+	return FALSE;
+    ECGrObjBodyCheckLMemOD(body);
+    GrObjSendMessage(body, flags, message, params, paramSize, reply,
+		     replySize);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjMessageToHead
+ ***********************************************************************
+ * m to the head (GBI_head).  The asm sent without looking; FALSE here
+ * if there is no head.
+ */
+Boolean
+GrObjMessageToHead(MemHandle grobjBlock, MessageFlags mf,
+		   const GrObjMessage *m)
+{
+    optr head = GrObjGetHeadOD(grobjBlock);
+
+    if (OptrToHandle(head) == NullHandle)
+	return FALSE;
+    GrObjSendGrObjMessage(head, mf, m);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGetGOAMTextOD
+ ***********************************************************************
+ * The attribute manager's text object (MSG_GOAM_GET_TEXT_OD); NullOptr
+ * without an attribute manager.
+ */
+optr
+GrObjGetGOAMTextOD(optr oself)
+{
+    optr text = NullOptr;
+    GrObjMessage m;
+
+    m.GOMD_message = MSG_GOAM_GET_TEXT_OD;
+    m.GOMD_params = NULL;
+    m.GOMD_paramSize = 0;
+    m.GOMD_reply = &text;
+    m.GOMD_replySize = sizeof(text);
+    GrObjMessageToGOAM(oself, MF_CALL, &m);
+    return text;
+}
+
+/***********************************************************************
+ *		GrObjMessageToGOAMText
+ ***********************************************************************
+ * m to the attribute manager's text object.  The asm sent without
+ * looking; FALSE here if there is none.
+ */
+Boolean
+GrObjMessageToGOAMText(optr oself, MessageFlags mf, const GrObjMessage *m)
+{
+    optr text;
+
+    ECGrObjCheckLMemObject(oself);
+    text = GrObjGetGOAMTextOD(oself);
+    if (OptrToHandle(text) == NullHandle)
+	return FALSE;
+    GrObjSendGrObjMessage(text, mf, m);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjMessageToRuler
+ ***********************************************************************
+ * m to the ruler (GBI_ruler); FALSE if there is none.
+ */
+Boolean
+GrObjMessageToRuler(MemHandle grobjBlock, MessageFlags mf,
+		    const GrObjMessage *m)
+{
+    optr ruler = GrObjGetRulerOD(grobjBlock);
+
+    if (OptrToHandle(ruler) == NullHandle)
+	return FALSE;
+    GrObjSendGrObjMessage(ruler, mf, m);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjMessageToEdit
+ ***********************************************************************
+ * m to the object being edited (GrObjGetEditOD); FALSE if none.
+ */
+Boolean
+GrObjMessageToEdit(MemHandle grobjBlock, MessageFlags mf,
+		   const GrObjMessage *m)
+{
+    optr edit = GrObjGetEditOD(grobjBlock);
+
+    if (OptrToHandle(edit) == NullHandle)
+	return FALSE;
+    GrObjSendGrObjMessage(edit, mf, m);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjMessageToMouseGrab
+ ***********************************************************************
+ * m to the object with the body's mouse grab; FALSE if none.
+ */
+Boolean
+GrObjMessageToMouseGrab(MemHandle grobjBlock, MessageFlags mf,
+			const GrObjMessage *m)
+{
+    optr grab = GrObjGetMouseGrabOD(grobjBlock);
+
+    if (OptrToHandle(grab) == NullHandle)
+	return FALSE;
+    GrObjSendGrObjMessage(grab, mf, m);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGetGroupOD
+ ***********************************************************************
+ * The group of an object in a group (the parent link of
+ * GOI_reverseLink), NullOptr otherwise.
+ */
+optr
+GrObjGetGroupOD(optr oself)
+{
+    GrObjInstance *g = GrObjInstOf(oself);
+
+    if (!(g->GOI_optFlags & GOOF_IN_GROUP))
+	return NullOptr;
+    return g->GOI_reverseLink.LP_next;
+}
+
+/***********************************************************************
+ *		GrObjMessageToGroup
+ ***********************************************************************
+ * m to the group of oself (EC: OBJECT_NOT_IN_A_GROUP).  The asm sent to
+ * GOI_reverseLink without more checks; TRUE.
+ */
+Boolean
+GrObjMessageToGroup(optr oself, MessageFlags mf, const GrObjMessage *m)
+{
+    GrObjInstance *g;
+
+    ECGrObjCheckLMemObject(oself);
+    g = GrObjInstOf(oself);
+    EC_ERROR_IF(!(g->GOI_optFlags & GOOF_IN_GROUP), OBJECT_NOT_IN_A_GROUP);
+    GrObjSendGrObjMessage(g->GOI_reverseLink.LP_next, mf, m);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjGetHeadOD, GrObjGetMouseGrabOD, GrObjGetRulerOD
+ ***********************************************************************
+ * GBI_head, GBI_mouseGrab, GBI_ruler of the body; NullOptr without a
+ * body.
+ */
+optr
+GrObjGetHeadOD(MemHandle grobjBlock)
+{
+    optr body, od;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return NullOptr;
+    od = b->GBI_head;
+    GrObjUnlockBody(body);
+    return od;
+}
+
+optr
+GrObjGetMouseGrabOD(MemHandle grobjBlock)
+{
+    optr body, od;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return NullOptr;
+    od = b->GBI_mouseGrab;
+    GrObjUnlockBody(body);
+    return od;
+}
+
+optr
+GrObjGetRulerOD(MemHandle grobjBlock)
+{
+    optr body, od;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return NullOptr;
+    od = b->GBI_ruler;
+    GrObjUnlockBody(body);
+    return od;
+}
+
+/***********************************************************************
+ *		GrObjGetEditOD
+ ***********************************************************************
+ * The body's target exclusive (GBI_targetExcl.HG_OD).  Kept: the asm
+ * meant "only with HGF_SYS_EXCL and HGF_APP_EXCL both set" (test, then
+ * jpo), but the parity flag looks at the low byte of the result only
+ * and both bits are in the high byte: either bit will do.  NullOptr if
+ * neither is set or there is no body.
+ */
+optr
+GrObjGetEditOD(MemHandle grobjBlock)
+{
+    optr body, od = NullOptr;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return NullOptr;
+    if (b->GBI_targetExcl.HG_flags & (HGF_SYS_EXCL | HGF_APP_EXCL))
+	od = b->GBI_targetExcl.HG_OD;
+    GrObjUnlockBody(body);
+    return od;
+}
+
+/***********************************************************************
+ *		GrObjGetParentGStateStart / GrObjGetBodyGStateStart
+ ***********************************************************************
+ * gstate non-zero: its transform saved, it is returned; zero: a new
+ * PARENT_GSTATE (BODY_GSTATE) gstate.  GrObjGetGStateEnd undoes it.
+ * (The asm kept the two words on the caller's stack: proto note 1.)
+ */
+static GStateHandle
+GrObjGetGStateStartCommon(optr oself, GStateHandle gstate,
+			  GrObjGStateSave *save, GrObjCreateGStateType type)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (gstate != NullHandle) {
+#if ERROR_CHECK
+	ECCheckGStateHandle(gstate);
+#endif
+	GrSaveTransform(gstate);
+	save->GOGSS_pushedGState = gstate;
+	save->GOGSS_createdGState = NullHandle;
+	return gstate;
+    }
+    gstate = GrObjCreateGState(oself, type);
+    save->GOGSS_pushedGState = NullHandle;
+    save->GOGSS_createdGState = gstate;
+    return gstate;
+}
+
+GStateHandle
+GrObjGetParentGStateStart(optr oself, GStateHandle gstate,
+			  GrObjGStateSave *save)
+{
+    return GrObjGetGStateStartCommon(oself, gstate, save, PARENT_GSTATE);
+}
+
+GStateHandle
+GrObjGetBodyGStateStart(optr oself, GStateHandle gstate,
+			GrObjGStateSave *save)
+{
+    return GrObjGetGStateStartCommon(oself, gstate, save, BODY_GSTATE);
+}
+
+void
+GrObjGetGStateEnd(const GrObjGStateSave *save)
+{
+    if (save->GOGSS_pushedGState != NullHandle) {
+	EC_ERROR_IF(save->GOGSS_createdGState != NullHandle,
+		    STACK_HAS_BEEN_HOSED_BY_OBJECT_GET_GSTATE);
+	GrRestoreTransform(save->GOGSS_pushedGState);
+	return;
+    }
+    GrDestroyState(save->GOGSS_createdGState);
+}
+
+/***********************************************************************
+ *		GrObjGetCurrentHandleSize
+ ***********************************************************************
+ * The handle size of the body (public).  Kept: the asm read the two
+ * words at GBI_curHandleWidth; its "max line width" (ax) was the word
+ * after the handle bytes, GBI_curNudgeX.  Zeroes without a body.
+ */
+LineWidthAndHandleDims _pascal
+GrObjGetCurrentHandleSize(MemHandle grobjBlock)
+{
+    LineWidthAndHandleDims r;
+    optr body;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    r.LWAHD_maxLineWidth = 0;
+    r.LWAHD_handleWidth = 0;
+    r.LWAHD_handleHeight = 0;
+    if (b == NULL)
+	return r;
+    r.LWAHD_maxLineWidth = GrObjBBFixedAsWord(b->GBI_curNudgeX);
+    r.LWAHD_handleWidth = b->GBI_curHandleWidth;
+    r.LWAHD_handleHeight = b->GBI_curHandleHeight;
+    GrObjUnlockBody(body);
+    return r;
+}
+
+/***********************************************************************
+ *		GrObjGetDesiredHandleSize
+ ***********************************************************************
+ * GBI_desiredHandleSize (0 without a body).
+ */
+byte
+GrObjGetDesiredHandleSize(MemHandle grobjBlock)
+{
+    optr body;
+    byte size;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL)
+	return 0;
+    size = b->GBI_desiredHandleSize;
+    GrObjUnlockBody(body);
+    return size;
+}
+
+/***********************************************************************
+ *		GrObjGetCurrentNudgeUnits
+ ***********************************************************************
+ * GBI_curNudgeX and GBI_curNudgeY as BBFixed words (public).  Not kept:
+ * the asm returned GBI_curNudgeY where its header (and the C stub's
+ * NU_x) say x and the other way round; here NU_x is GBI_curNudgeX.
+ */
+NudgeUnits _pascal
+GrObjGetCurrentNudgeUnits(MemHandle grobjBlock)
+{
+    NudgeUnits r;
+    optr body;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    r.NU_x = 0;
+    r.NU_y = 0;
+    if (b == NULL)
+	return r;
+    r.NU_x = GrObjBBFixedAsWord(b->GBI_curNudgeX);
+    r.NU_y = GrObjBBFixedAsWord(b->GBI_curNudgeY);
+    GrObjUnlockBody(body);
+    return r;
+}
+
+/***********************************************************************
+ *		GrObjGetCurrentNudgeUnitsWWFixed
+ ***********************************************************************
+ * The nudge units as WWFixeds (the int byte sign-extended, the frac
+ * byte the high byte of the frac); x from GBI_curNudgeX (see
+ * GrObjGetCurrentNudgeUnits: the asm had them swapped).  Zeroes without
+ * a body.
+ */
+void
+GrObjGetCurrentNudgeUnitsWWFixed(MemHandle grobjBlock, WWFixed *x,
+				 WWFixed *y)
+{
+    optr body;
+    GrObjBodyInstance *b = GrObjLockBody(grobjBlock, &body);
+
+    if (b == NULL) {
+	x->WWF_int = 0;
+	x->WWF_frac = 0;
+	*y = *x;
+	return;
+    }
+    *x = GrObjBBFixedToWWFixed(b->GBI_curNudgeX);
+    *y = GrObjBBFixedToWWFixed(b->GBI_curNudgeY);
+    GrObjUnlockBody(body);
+}
+
+/***********************************************************************
+ *		GrObjSendActionNotificationViaBody
+ ***********************************************************************
+ * The action notification through ATTR_GB_ACTION_NOTIFICATION of the
+ * body (not for the attribute manager, which may be in a block without
+ * a body; not while the body's notification is suspended).
+ * MSG_GROBJ_ACTION_NOTIFICATION(oself, type) is called on the output;
+ * its reply word (the asm's bp) starts as type, so type comes back
+ * when no receiver answers.
+ */
+word
+GrObjSendActionNotificationViaBody(optr oself, word type)
+{
+    optr body, output;
+    GrObjBodyInstance *b;
+    GrObjActionNotificationStruct *ans;
+    struct {
+	optr				grobjOD;
+	GrObjActionNotificationType	type;
+    } params;
+    word reply = type;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return type;
+
+    b = GrObjLockBody(OptrToHandle(oself), &body);
+    if (b == NULL)
+	return type;
+    if (b->GBI_flags & GBF_HAS_ACTION_NOTIFICATION) {
+	ans = ObjVarFindData(body, ATTR_GB_ACTION_NOTIFICATION);
+	EC_ERROR_IF(ans == NULL,
+		    GROBJ_BODY_HAS_NO_ACTION_NOTIFICATION_BUT_BIT_IS_SET);
+	if (ans != NULL && ans->GOANS_suspendCount == 0) {
+	    output = ans->GOANS_optr;
+	    params.grobjOD = oself;
+	    params.type = (GrObjActionNotificationType) type;
+	    CObjMessageP(MF_CALL, output, MSG_GROBJ_ACTION_NOTIFICATION,
+			 &params, sizeof(params), &reply, sizeof(reply));
+	}
+    }
+    GrObjUnlockBody(body);
+    return reply;
+}
+
+/***********************************************************************
+ *		GrObjActionNotificationSuspendedInBody
+ ***********************************************************************
+ * TRUE (the asm's carry) if the body's action notification is
+ * suspended, and always for the attribute manager.  FALSE if the body
+ * has no action notification.
+ */
+Boolean
+GrObjActionNotificationSuspendedInBody(optr oself)
+{
+    optr body;
+    GrObjBodyInstance *b;
+    GrObjActionNotificationStruct *ans;
+    Boolean suspended = FALSE;
+
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return TRUE;
+
+    b = GrObjLockBody(OptrToHandle(oself), &body);
+    if (b == NULL)
+	return FALSE;
+    if (b->GBI_flags & GBF_HAS_ACTION_NOTIFICATION) {
+	ans = ObjVarFindData(body, ATTR_GB_ACTION_NOTIFICATION);
+	EC_ERROR_IF(ans == NULL,
+		    GROBJ_BODY_HAS_NO_ACTION_NOTIFICATION_BUT_BIT_IS_SET);
+	if (ans != NULL && ans->GOANS_suspendCount != 0)
+	    suspended = TRUE;
+    }
+    GrObjUnlockBody(body);
+    return suspended;
+}
+
+/***********************************************************************
+ *		GrObjCreateBodyGState
+ ***********************************************************************
+ * A gstate of the body (GrObjBodyCreateGState with the body's block
+ * locked).
+ */
+static GStateHandle
+GrObjCreateBodyGState(optr oself)
+{
+    optr body = GrObjGetBodyOD(OptrToHandle(oself));
+    GStateHandle gstate;
+
+    ObjLockObjBlock(OptrToHandle(body));
+    gstate = GrObjBodyCreateGState(body);
+    MemUnlock(OptrToHandle(body));
+    return gstate;
+}
+
+/***********************************************************************
+ *		GrObjCreateGState
+ ***********************************************************************
+ * A gstate in the coordinates type asks for: the body's (BODY_GSTATE),
+ * the parent's (PARENT_GSTATE; an object in a group asks the group) or
+ * the object's (OBJECT_GSTATE: the parent's with the normal transform
+ * applied, if the object has one).
+ */
+GStateHandle
+GrObjCreateGState(optr oself, GrObjCreateGStateType type)
+{
+    GStateHandle gstate;
+
+    ECGrObjCheckLMemObject(oself);
+    if (type != BODY_GSTATE &&
+	(GrObjInstOf(oself)->GOI_optFlags & GOOF_IN_GROUP)) {
+	gstate = @call (GrObjGetGroupOD(oself))::MSG_GROUP_CREATE_GSTATE();
+    } else {
+	gstate = GrObjCreateBodyGState(oself);
+    }
+    if (type != OBJECT_GSTATE)
+	return gstate;
+    /* without a normal transform, the best we have */
+    if (GrObjInstOf(oself)->GOI_normalTransform == NullChunk)
+	return gstate;
+    GrObjApplyNormalTransform(oself, gstate);
+    return gstate;
+}
+
+/***********************************************************************
+ *		GrObjFreeObjectAppropriately
+ ***********************************************************************
+ * MSG_META_OBJ_FREE for the floater, MSG_GO_OBJ_FREE for the others.
+ */
+void
+GrObjFreeObjectAppropriately(optr oself)
+{
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_FLOATER)
+	@call oself::MSG_META_OBJ_FREE();
+    else
+	@call oself::MSG_GO_OBJ_FREE();
+}

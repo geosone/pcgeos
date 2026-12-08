@@ -1726,6 +1726,14 @@ Both do nothing without `ERROR_CHECK`. `sysECLevel` is 0 until
 `SysSetECLevel`, so by default the heap check returns at once
 (`ECCheckChunkArray` still checks the chunk and the array). ctest `kernel.carray` also breaks heaps and arrays on
 purpose; `kernel.obj` checks the goc object blocks.
+`ECCheckLMemObject` (objectErrorCheck.asm's `CheckLMemObject`, in
+`lmemErrorCheck.c` beside `ECCheckClass` and `ECLMemValidateHandle`)
+checks the chunk handle with `ECF_NORMAL` and, with `ECF_HIGH`, that
+the block is a memory handle, no core block, `HF_LMEM`, in memory with
+its own handle in the header, an object block, the handle valid and
+the chunk neither free nor empty, a sane class, then the whole heap.
+Given an optr, Port32 checks the handle before it reads the header
+(the asm read `ds:[0]` first). `kernel.carray` expects each fatal error.
 
 ctest `kernel.lmem` runs a random sequence of allocations, frees,
 resizes, inserts and deletes against shadow copies and validates the
@@ -2161,6 +2169,13 @@ ctest `kernel.obj` (with `Goc/kobj.goc`) covers:
   `GeodeCore.GC_savedBlocks`.
 - `ObjFreeDuplicate` takes the block off the list and frees it. When a
   geode is freed, its entries are freed as well.
+- **Calling a message as a given class** (the asm's
+  `ObjCallClassNoLock`): `CObjCallClassP(cls, dest, msg, params, size,
+  reply, size)` (`object.h`, Port32 only; `geos.gp` `incminor
+  ObjCallClass`). The method search starts at `cls`, not at the
+  object's class (`CObjCallSuperP` starts above its class); master
+  parts are built as needed; the block may be locked by the caller.
+  ctest `kernel.obj` (`KObjCallClass` in `Goc/kobj.goc`).
 
 Not yet:
 
@@ -2604,6 +2619,22 @@ ctest `kernel.geode`: the process `kgapp` saves objects of its own
 class and of `kglib`'s class with references in the same block, to
 another VM block and to a resource, closes the file, opens it again,
 and sends them messages.
+
+**Entry points in documents** (`ObjRelocateEntryPoint`,
+`ObjUnRelocateEntryPoint`, `objectReloc.c`): the stored form is the
+DOS16 `EntryPointRelocation`, 10 bytes on every host (the permanent
+geode name, 8 chars, then the export number as a little-endian word;
+the kernel is `"geos    "` with its `geos.gp` entry number, e.g.
+`MetaClass` 0x2c6), so GrObj's actions and classes in documents stay
+compatible. In memory the entry point is the export's address (`void *`,
+what `ProcGetLibraryEntry` returns), so the `object.h` prototypes need
+no Port32 variant. As in the asm the geode must be the current process
+or one of its libraries (or the kernel); otherwise, or for an export
+number the geode does not have, `ObjRelocateEntryPoint` returns NULL.
+`ObjUnRelocateEntryPoint` of an address that is no such export is
+fatal with EC (`ILLEGAL_SEGMENT_VALUE`, as the asm) and leaves a zeroed
+structure without. ctest `kernel.geode` (on `kgapp`'s thread) checks
+round trips and the stored bytes.
 
 ## 13e. The state file (`Object/objectFile.c`, P4)
 
@@ -8079,6 +8110,39 @@ the modules of the asm; what is there:
   with the TrueType driver and Cooper Black for the font lists), the
   text ruler controller 361 to 364. The text ruler: ctest
   `library.ruler` steps 9 to 11 (`rulerobj.goc`).
+- **The region at a point** (`MSG_VIS_TEXT_REGION_FROM_POINT`,
+  `MSG_VIS_LARGE_TEXT_REGION_FROM_POINT`): under `GEOS_PORT32` both
+  take `(VisLargeTextRegionFromPointParams *retValue, PointDWFixed
+  *point)`: the asm's `ss:bp` in, `cx` (region or `CA_NULL_ELEMENT`),
+  `ax`, `dx` (the position relative to the region) out.
+  `TR_RegionFromPoint(o, x, y, &relX, &relY)` returns the relative
+  position too (NULL pointers allowed). A large object scans its
+  regions as the asm (`LargeRegionFromPoint`): page mode each region's
+  own place, else stacked; a region takes its spacing below it; the
+  first region with the point counts, an empty one gives none; the
+  relative position is cut to 16 bits (0 below, 0xffff above). The
+  regions are rectangles (no `GrTestPointInReg` on `VLTRAE_region`
+  yet). ctest `library.text` step 61.
+- **DB items with styles** (`TextStorage/tsLoadSave.goc`):
+  `MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES` and
+  `MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES` (the grobj library's text
+  objects). The item goes to the file of the transfer arrays; the
+  character and paragraph runs carry the tokens of the transfer's
+  arrays (`StyleSheetCopyElement`), the graphic runs those of
+  `VTSSSP_graphicsElements`, each new graphic's chain a branch of the
+  graphic tree (the dword at `VTSSSP_graphicTreeOffset` of
+  `VTSSSP_treeBlock`; Port32 makes it a real VM tree, `VM_CHAIN_TREE`,
+  where the asm left the link 0). With `xferFile` the transfer's arrays
+  are made (style, character, paragraph, graphics). Loading relocates
+  the transfer's graphics once from the tree (`TT_RelocateGraphics`,
+  `VTSSSP_treeBlock` cleared) and maps the tokens back. Objects without
+  runs use the plain messages. The load message's `StyleSheetParams *`
+  must be the `VTSSSP_common` of a `VisTextSaveStyleSheetParams` (its
+  graphics fields are read, as in the asm). Layout of the item as the
+  plain save: flags, size words and text are DOS16's bytes; the run
+  arrays are Port32's (6-byte `TextRunArrayElement`, DOS16 5 bytes),
+  so DOS16 items with runs need the converter of section 14. ctest
+  `library.text` step 62.
 
 ## 13aa. The sound library (`Library/Sound`, P6)
 
@@ -10819,6 +10883,105 @@ checked byte for byte, overwrite asked and refused; errors answered
 non-interactively (not ASCII, file gone, bad name, no libraries, hidden
 errors); detach with an export pending (thread, blocks, waste folder,
 geodes unloaded); the map control in export mode.
+
+## 13bo. The graphic object library (`Library/GrObj`)
+
+- **Where:** one `.goc` per asm file beside it in `Attr/`, `Body/`,
+  `GrObj/`, `GrObjVis/`, `Guardian/`, `Head/`, `Main/`, `Pointer/`,
+  `Shape/` and `UI/` (38 controllers). Each module has a manager
+  (`attrManager.goc`, `bodyManager.goc`, `grobjManager.goc`,
+  `grobjvisManager.goc`, `guardianManager.goc`, `headManager.goc`,
+  `pointerManager.goc`, `shapeManager.goc`, `uiManager.goc`) with the
+  `@classdecl`s and the `@extern method` lines of its classes, generated
+  by class (the GrObjClass handlers of `Attr/attr.goc` and
+  `attrStyle.goc` are declared in `grobjManager.goc`). No C files:
+  `bodyC.asm`, `grobjC.asm` (the public C routines are the routines
+  themselves), the class records, the empty `bodyCutCopyPaste.asm`, and
+  what the 16-bit build does not assemble (`oldgroup`, `bodyTest`,
+  `uiArrowheadControl`, `uiEditSpecialControl`). The controllers'
+  objects come from the `.ui` files through `uic -g` (`grobjObjs`, prolog
+  `grobjUIClasses.goh`). `grobj32.gp` keeps `grobj.gp`'s entry order
+  (the `publish` lines as `export X as Y`); impex stays a noload library,
+  found with `GeodeFind` and `ProcGetLibraryEntry` as the asm.
+- **The contract:** `grobjInt.goh` (constants, the fixed point helpers,
+  `GrObjApplySpriteAttrs`, the packed DOS16 transfer records) and
+  `grobjProto.goh` (about 350 routines across files, 29 interface
+  notes). The `GrObjMessageTo*` routines take the asm's `MessageFlags`;
+  methods other files called directly are plain C routines; the stack
+  borrowing routines are gone.
+- **Data compatibility, per structure:** objects use the Port32 layout
+  (relocated by the object system; the draw-order links `GOI_drawLink`,
+  `GOI_reverseLink`, `GBI_drawComp`, `GBI_reverseComp`, `GI_drawHead`
+  carry `@reloc`); the attribute element arrays have the kernel's element
+  header and then the GrObj fields in DOS16 order; the transfer format
+  (`GrObjTransferBlockHeader`, object transforms, defining data, the
+  arc's `ArcBasicInit` with its word close type) is DOS16 packed; class
+  pointers in transfer data are `EntryPointRelocation`s
+  (`ObjRelocateEntryPoint`, 10 bytes DOS16); undo and memory-only data
+  use the Port32 layout. A DOS16 to Port32 element array header
+  converter is still open (§14), so the attribute arrays of 16-bit
+  documents cannot be read yet.
+- **Undo with optrs:** an optr (64 bits) does not fit the flags of an
+  undo action. `GrObjGlobalAddPtrUndoAction` adds a `UADT_PTR` action
+  whose data is the undo message's own parameters (the UI keeps them in
+  a DB item of the undo file); `GrObjGlobalUndoCallWithData` plays it
+  back for GrObjClass and the body. The undo app type packs the undo
+  message in the high and the free message in the low word, as DOS16.
+- **Mouse:** the `MSG_GO_LARGE_*` messages take `MouseReturnParams *`
+  as `MSG_META_LARGE_*`, so the floater's pointer image comes back
+  through the body; the `MSG_GO_PTR_*`/`START_*`/`END_*` messages return
+  flags only, as the asm returned only ax.
+- **Header changes** (`grobj.goh`; 16-bit fixes where the C header
+  disagreed with `grobj.def`, no 16-bit structure changed size):
+  `GrObjActionNotificationType` (PASTED/DELETED swapped, 11 values
+  missing), `GrObjTempStateAndOptFlags` field order, `GOVGCM_*`,
+  `VWTAS_INACTIVE`, `BGBPAS_INACTIVE`, `GOADC_DEFAULT_FEATURES`, the wrap
+  mask renamed `GOAF_WRAP` (the old name hid the enum),
+  `MSG_GORC_ROTATE` takes dx.cx, `MSG_GB_CUSTOM_DUPLICATE_SELECTED_GROBJS`
+  takes ss:bp, missing types and constants added
+  (`InsertOrDeleteSpaceParams`, `GrObjBodyNotifyInstructionFlags`,
+  `SplineGuardianMode`, `AREA_ATTR_*_SIZE`, …). Port32 forms: typed
+  handles, `Message` fields, messages that return handles, pointers or
+  carries (`MSG_GOAM_GET_*_ARRAY`, `MSG_GB_FIND_GROBJ`,
+  `MSG_GO_COMBINE_*_NOTIFICATION_DATA` = carry,
+  `MSG_GROBJ_ACTION_NOTIFICATION`, `MSG_GO_GET_POTENTIAL_GROBJECT_SIZE`),
+  `MSG_GH_CALL_FLOATER` with a reply buffer,
+  `MSG_GB_SEND_TO_SELECTED_GROBJS_SHARE_DATA` with message, parameters
+  and size, `MSG_GOVG_CREATE_WARD_WITH_TRANSFER` with the transfer
+  parameters. `vTextC.goh` gains `VisTextSubstAttrTokenParams` and the
+  Port32 `MSG_VIS_TEXT_REGION_FROM_POINT`; `visC.goh` declares
+  `VisEmptyClass`; `gTrigC.goh` `ATTR_GEN_TRIGGER_ACTION_CLASS`.
+- **Below GrObj:** the kernel gained `ObjRelocateEntryPoint`,
+  `ObjUnRelocateEntryPoint`, `CObjCallClassP` (the asm's
+  `ObjCallClassNoLock`), `ECCheckLMemObject`, `ECLMemValidateHandle`,
+  `ECCheckObject`, `ECCheckLMemOD`; the text library region from point
+  and save/load of DB items with styles; uic text monikers given as data,
+  class pointers from `word segment`/`word offset` pairs. A Vis content
+  in the large document model drew nothing (the mask test of
+  `visContentCommon.goc` was inverted).
+- **Not kept** (asm slips; the files' comments have the full list):
+  stale or garbage registers as parameters and results, leaked locks and
+  blocks, a never-stopping selection callback, the nudge units' x/y swap,
+  the non-interactive relative resize reading its deltas through an
+  unset register, `MSG_GO_PTR_MOVE_ABS`
+  writing the center into the chunk handle, a negative text height
+  growth not sign-extended, `MSG_GB_DETACH_GOAM` sending to the cleared
+  handle.
+- **Kept quirks:** among others, the handle hit test's signed low word
+  compare, a custom duplicate count of 0 runs 65536 times, a filled
+  object blocks those below it in the priority list, the 16-bit
+  arithmetic of the bitmap and text overlap tests.
+
+ctest `library.grobj` (`Port32/Tests/Geode/grobjobj.goc`, 276 checks):
+setup of attribute manager, body and head in a VM file; the shapes
+drawn into a bitmap; attributes and shared elements; move, resize,
+rotate, skew, flip, scale, nudge, align; selection, hit detection and
+the priority list; creating and moving with the mouse through the
+body; groups; undo and redo; copy, paste and duplicate; spline, bitmap
+and text guardians; the document closed and reopened; styles;
+controller notifications. Not covered: align to grid (needs a ruler),
+impex export/import, custom duplicate, paste inside, quick transfer,
+the transfer bytes, named styles, mouse rotate/resize.
 
 ## 14. Open
 

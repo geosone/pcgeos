@@ -1,0 +1,709 @@
+/*
+ * attr.goc -- after attr.asm: the attribute methods of GrObjClass: the
+ * area and line tokens of a grobject (default, get, set, substitute),
+ * the changes of single area and line attributes (colour, mask, mode,
+ * pattern, width, arrowheads, gradient, ...) and the attributes to a
+ * gstate.  Their @extern method lines are in GrObj/grobjManager.goc
+ * (grobjVariable.def bound some of them).
+ */
+@include "grobjInt.goh"
+
+#define AREA_OFF(f)	((word) offsetof(GrObjBaseAreaAttrElement, f))
+#define GRAD_OFF(f)	((word) offsetof(GrObjGradientAreaAttrElement, f))
+#define LINE_OFF(f)	((word) offsetof(GrObjBaseLineAttrElement, f))
+
+/* r, g, b as the asm's dl:ax (cl = r, ch = g, dl = b) */
+#define ATTR_RGB(r, g, b) \
+	((dword) (byte) (r) | ((dword) (byte) (g) << 8) | \
+	 ((dword) (byte) (b) << 16))
+
+/*
+ * The attribute manager for oself, as GrObjMessageToGOAM finds it: the
+ * object itself if it is the attribute manager, else the body's.
+ */
+static optr
+AttrGetGOAM(optr oself)
+{
+    if (GrObjInstOf(oself)->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return oself;
+    return GrObjGetGOAMOD(OptrToHandle(oself));
+}
+
+/***********************************************************************
+ *		GrObjInitToDefaultAttrs
+ ***********************************************************************
+ * MSG_GO_INIT_TO_DEFAULT_ATTRS: the area and line tokens and the attr
+ * flags of the attribute manager (the defaults) to the object; nothing
+ * for the floater.
+ */
+@extern method GrObjClass, MSG_GO_INIT_TO_DEFAULT_ATTRS
+{
+    optr goam;
+    word token;
+    GrObjAttrFlags flags;
+
+    if (pself->GOI_optFlags & GOOF_FLOATER)
+	return;
+
+    /*
+     * Creation of the object is undone in one sweeping gesture, it is
+     * deleted.  This deletion will deref any necessary tokens so don't
+     * generate any undo for setting the initial tokens.
+     */
+    GrObjGlobalUndoIgnoreActions();
+
+    goam = AttrGetGOAM(oself);
+    token = 0;
+    if (goam)
+	token = @call goam::MSG_GO_GET_GROBJ_AREA_TOKEN();
+    @call oself::MSG_GO_SET_GROBJ_AREA_TOKEN(token);
+
+    goam = AttrGetGOAM(oself);
+    token = 0;
+    if (goam)
+	token = @call goam::MSG_GO_GET_GROBJ_LINE_TOKEN();
+    @call oself::MSG_GO_SET_GROBJ_LINE_TOKEN(token);
+
+    goam = AttrGetGOAM(oself);
+    flags = 0;
+    if (goam)
+	flags = @call goam::MSG_GO_GET_GROBJ_ATTR_FLAGS();
+    /* reset all but the no default bits and set none of them */
+    @call oself::MSG_GO_SET_GROBJ_ATTR_FLAGS(
+		(GrObjAttrFlags) (flags & ~NO_DEFAULT_GROBJ_ATTR_FLAGS),
+		(GrObjAttrFlags) ~NO_DEFAULT_GROBJ_ATTR_FLAGS);
+
+    /* the parent bounds again for non-standard default attributes */
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+
+    GrObjGlobalUndoAcceptActions();
+}
+
+/***********************************************************************
+ *		GrObjMakeAttrsDefault
+ ***********************************************************************
+ * MSG_GO_MAKE_ATTRS_DEFAULT: our attributes become the defaults of the
+ * attribute manager.
+ */
+@extern method GrObjClass, MSG_GO_MAKE_ATTRS_DEFAULT
+{
+    optr goam;
+    word token;
+    GrObjAttrFlags flags;
+
+    if (pself->GOI_optFlags & (GOOF_FLOATER | GOOF_ATTRIBUTE_MANAGER))
+	return;
+
+    /* it doesn't make sense to undo this */
+    GrObjGlobalUndoIgnoreActions();
+
+    token = @call oself::MSG_GO_GET_GROBJ_AREA_TOKEN();
+    goam = AttrGetGOAM(oself);
+    if (goam)
+	@send goam::MSG_GO_SET_GROBJ_AREA_TOKEN(token);
+
+    token = @call oself::MSG_GO_GET_GROBJ_LINE_TOKEN();
+    goam = AttrGetGOAM(oself);
+    if (goam)
+	@send goam::MSG_GO_SET_GROBJ_LINE_TOKEN(token);
+
+    flags = @call oself::MSG_GO_GET_GROBJ_ATTR_FLAGS();
+    goam = AttrGetGOAM(oself);
+    if (goam)
+	@call goam::MSG_GO_SET_GROBJ_ATTR_FLAGS(
+		(GrObjAttrFlags) (flags & ~NO_DEFAULT_GROBJ_ATTR_FLAGS),
+		(GrObjAttrFlags) ~NO_DEFAULT_GROBJ_ATTR_FLAGS);
+
+    GrObjGlobalUndoAcceptActions();
+}
+
+/***********************************************************************
+ *		GrObjGetGrObjAreaToken / GrObjGetGrObjLineToken
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_GET_GROBJ_AREA_TOKEN
+{
+    return pself->GOI_areaAttrToken;
+}
+
+@extern method GrObjClass, MSG_GO_GET_GROBJ_LINE_TOKEN
+{
+    return pself->GOI_lineAttrToken;
+}
+
+/***********************************************************************
+ *		GrObjSetGrObjAreaToken
+ ***********************************************************************
+ * MSG_GO_SET_GROBJ_AREA_TOKEN: the object's area token becomes token
+ * (the references moved).  CA_NULL_ELEMENT: back to the area
+ * attributes of the style of the current element.
+ */
+@extern method GrObjClass, MSG_GO_SET_GROBJ_AREA_TOKEN
+{
+    word old;
+
+    if (token == CA_NULL_ELEMENT) {
+	GrObjFullAreaAttrElement el;
+	AreaAndLineToken aalt;
+	word style;
+	optr goam;
+
+	/* retrieve our style token */
+	memset(&el, 0, sizeof(el));
+	goam = AttrGetGOAM(oself);
+	if (!goam)
+	    return;
+	(void) @call goam::MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT(&el,
+				GrObjInstOf(oself)->GOI_areaAttrToken);
+	style = el.GOFAAE_base.GOBAAE_styleElement.SSEH_style;
+
+	/* the base area attribute of the style token */
+	goam = AttrGetGOAM(oself);
+	memset(&aalt, 0, sizeof(aalt));
+	if (@call goam::MSG_GOAM_GET_AREA_AND_LINE_TOKENS_FROM_STYLE(&aalt,
+								     style))
+	    return;
+
+	/* apply the base attr */
+	@call oself::MSG_GO_SET_GROBJ_AREA_TOKEN(aalt.AALT_areaToken);
+	return;
+    }
+
+    GrObjAttrGenerateUndoAreaAttrChangeChain(oself);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    old = pself->GOI_areaAttrToken;
+    pself->GOI_areaAttrToken = token;
+    if (token == old)
+	return;
+    GrObjAddRefGrObjAreaToken(oself, token);
+    GrObjDerefGrObjAreaToken(oself, old);
+    GrObjAttrInvalidateAndSendAreaUINotification(oself);
+}
+
+/***********************************************************************
+ *		GrObjSetGrObjLineToken
+ ***********************************************************************
+ * MSG_GO_SET_GROBJ_LINE_TOKEN: as the area one, for the line token.
+ */
+@extern method GrObjClass, MSG_GO_SET_GROBJ_LINE_TOKEN
+{
+    word old;
+
+    if (token == CA_NULL_ELEMENT) {
+	GrObjFullLineAttrElement el;
+	AreaAndLineToken aalt;
+	word style;
+	optr goam;
+
+	/* retrieve our style token */
+	memset(&el, 0, sizeof(el));
+	goam = AttrGetGOAM(oself);
+	if (!goam)
+	    return;
+	(void) @call goam::MSG_GOAM_GET_FULL_LINE_ATTR_ELEMENT(&el,
+				GrObjInstOf(oself)->GOI_lineAttrToken);
+	style = el.GOFLAE_base.GOBGOBLAE_styleElement.SSEH_style;
+
+	/* the base line attribute of the style token */
+	goam = AttrGetGOAM(oself);
+	memset(&aalt, 0, sizeof(aalt));
+	if (@call goam::MSG_GOAM_GET_AREA_AND_LINE_TOKENS_FROM_STYLE(&aalt,
+								     style))
+	    return;
+
+	/* apply the base attr: the line token is the asm's dx, the
+	 * third word of AreaAndLineToken (AALT_lineToken) */
+	@call oself::MSG_GO_SET_GROBJ_LINE_TOKEN(aalt.AALT_lineToken);
+	return;
+    }
+
+    GrObjAttrGenerateUndoLineAttrChangeChain(oself);
+    ObjMarkDirty(oself);
+    pself = GrObjInstOf(oself);
+    old = pself->GOI_lineAttrToken;
+    pself->GOI_lineAttrToken = token;
+    if (token == old)
+	return;
+    GrObjAddRefGrObjLineToken(oself, token);
+    GrObjDerefGrObjLineToken(oself, old);
+    GrObjAttrInvalidateAndSendLineUINotification(oself);
+}
+
+/***********************************************************************
+ *		GrObjDerefAGrObjAreaToken / GrObjDerefAGrObjLineToken
+ ***********************************************************************
+ * One reference less to the passed token.
+ */
+@extern method GrObjClass, MSG_GO_DEREF_A_GROBJ_AREA_TOKEN
+{
+    (void) pself;
+    GrObjDerefGrObjAreaToken(oself, token);
+}
+
+@extern method GrObjClass, MSG_GO_DEREF_A_GROBJ_LINE_TOKEN
+{
+    (void) pself;
+    GrObjDerefGrObjLineToken(oself, token);
+}
+
+/***********************************************************************
+ *		GrObjSubstAreaToken / GrObjSubstLineToken
+ ***********************************************************************
+ * MSG_GO_SUBST_AREA_TOKEN / _LINE_TOKEN: if the object's token is
+ * oldToken it becomes newToken, with the references moved if
+ * updateReferenceCounts.
+ */
+@extern method GrObjClass, MSG_GO_SUBST_AREA_TOKEN
+{
+    if (oldToken != pself->GOI_areaAttrToken)
+	return;
+    if (updateReferenceCounts) {
+	@call oself::MSG_GO_SET_GROBJ_AREA_TOKEN(newToken);
+	return;
+    }
+    pself->GOI_areaAttrToken = newToken;
+    GrObjAttrInvalidateAndSendAreaUINotification(oself);
+    ObjMarkDirty(oself);
+}
+
+@extern method GrObjClass, MSG_GO_SUBST_LINE_TOKEN
+{
+    if (oldToken != pself->GOI_lineAttrToken)
+	return;
+    if (updateReferenceCounts) {
+	@call oself::MSG_GO_SET_GROBJ_LINE_TOKEN(newToken);
+	return;
+    }
+    pself->GOI_lineAttrToken = newToken;
+    GrObjAttrInvalidateAndSendLineUINotification(oself);
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		GrObjCanChangeAttributes?
+ ***********************************************************************
+ * TRUE (carry set) if the attributes of oself are not locked.
+ */
+static Boolean
+GrObjCanChangeAttributes(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    return (GrObjInstOf(oself)->GOI_locks & GOL_ATTRIBUTE) ? FALSE : TRUE;
+}
+
+/***********************************************************************
+ *		The area attributes
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_SET_AREA_COLOR
+{
+    (void) pself;
+    GrObjChangeAreaAttrCommon(oself, ATTR_RGB(red, green, blue),
+			      AREA_OFF(GOBAAE_r), AREA_ATTR_COLOR_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_AREA_MASK
+{
+    byte m = (byte) mask;
+
+    /*
+     * Setting the area mask of an object with text inside of it: it
+     * becomes unfilled (0%).  This is sort of a hack since it is easier
+     * to do this than to disallow the user to modify the setting in the
+     * first place.  --JimG 8/31/99
+     */
+    if ((pself->GOI_attrFlags & GOAF_WRAP) ==
+	(GOWTT_WRAP_INSIDE << GOAF_WRAP_OFFSET))
+	m = SDM_0;
+    GrObjChangeAreaAttrCommon(oself, m, AREA_OFF(GOBAAE_mask),
+			      AREA_ATTR_MASK_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_AREA_DRAW_MODE
+{
+    (void) pself;
+    GrObjChangeAreaAttrCommon(oself, (byte) mode, AREA_OFF(GOBAAE_drawMode),
+			      AREA_ATTR_DRAW_MODE_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_AREA_PATTERN
+{
+    (void) pself;
+    /* the GraphicPattern as the asm's cx: type low, data high */
+    GrObjChangeAreaAttrCommon(oself,
+			      (dword) (byte) pattern.HP_type |
+			      ((dword) pattern.HP_data << 8),
+			      AREA_OFF(GOBAEE_pattern),
+			      AREA_ATTR_PATTERN_SIZE);
+}
+
+/*
+ * MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE: the element type of the area
+ * element; a new gradient element starts from the background colour
+ * as its end colour, the default gradient type and intervals.
+ */
+@extern method GrObjClass, MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE
+{
+    GrObjFullAreaAttrElement el;
+    byte backR, backG, backB;
+
+    (void) pself;
+    GrObjGetGrObjFullAreaAttrElement(oself,
+				     GrObjInstOf(oself)->GOI_areaAttrToken,
+				     &el);
+    backR = el.GOFAAE_base.GOBAEE_backR;
+    backG = el.GOFAAE_base.GOBAEE_backG;
+    backB = el.GOFAAE_base.GOBAEE_backB;
+    if (el.GOFAAE_base.GOBAEE_aaeType == (byte) type)
+	return;
+
+    /* couldn't change: no gradient stuff */
+    if (!GrObjChangeAreaAttrCommon(oself, (byte) type,
+				   AREA_OFF(GOBAEE_aaeType),
+				   AREA_ATTR_TYPE_SIZE))
+	return;
+    if ((byte) type != GOAAET_GRADIENT)
+	return;
+    @call oself::MSG_GO_SET_ENDING_GRADIENT_COLOR(backR, backG, backB);
+    @call oself::MSG_GO_SET_GRADIENT_TYPE(DEFAULT_GRADIENT_TYPE);
+    @call oself::MSG_GO_SET_NUMBER_OF_GRADIENT_INTERVALS(
+				DEFAULT_NUMBER_OF_GRADIENT_INTERVALS);
+}
+
+/***********************************************************************
+ *		GrObjChangeAreaAttrCommon
+ ***********************************************************************/
+Boolean
+GrObjChangeAreaAttrCommon(optr oself, dword data, word fieldOffset,
+			  word fieldSize)
+{
+    word token;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjCanChangeAttributes(oself))
+	return FALSE;
+    GrObjAttrGenerateUndoAreaAttrChangeChain(oself);
+    token = GrObjChangeGrObjBaseAreaAttrElementField(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken,
+				data, fieldOffset, fieldSize);
+    GrObjInstOf(oself)->GOI_areaAttrToken = token;
+    /* invalidate the object so that it draws with its new attributes */
+    GrObjAttrInvalidateAndSendAreaUINotification(oself);
+    ObjMarkDirty(oself);
+    return TRUE;
+}
+
+@extern method GrObjClass, MSG_GO_SET_TRANSPARENCY
+{
+    byte set = transparent ? GOAAIR_TRANSPARENT : 0;
+    word token;
+
+    (void) pself;
+    if (!GrObjCanChangeAttributes(oself))
+	return;
+    GrObjAttrGenerateUndoAreaAttrChangeChain(oself);
+    token = GrObjChangeGrObjBaseAreaAttrElementByteRecord(oself,
+				GrObjInstOf(oself)->GOI_areaAttrToken,
+				set, GOAAIR_TRANSPARENT,
+				AREA_OFF(GOBAAE_areaInfo));
+    GrObjInstOf(oself)->GOI_areaAttrToken = token;
+    GrObjAttrInvalidateAndSendAreaUINotification(oself);
+    ObjMarkDirty(oself);
+}
+
+/* MSG_GO_SET_AREA_ATTR: the whole area element (attr: as many bytes as
+ * GrObjDetermineAreaAttributeDataSize says) */
+@extern method GrObjClass, MSG_GO_SET_AREA_ATTR
+{
+    word token;
+
+    (void) pself;
+    GrObjCheckGrObjBaseAreaAttrElement(attr);
+    if (!GrObjCanChangeAttributes(oself))
+	return;
+    GrObjAttrGenerateUndoAreaAttrChangeChain(oself);
+    GrObjDerefGrObjAreaToken(oself, GrObjInstOf(oself)->GOI_areaAttrToken);
+    token = GrObjAddGrObjFullAreaAttrElement(oself,
+				(const GrObjFullAreaAttrElement *) attr,
+				NULL);
+    GrObjInstOf(oself)->GOI_areaAttrToken = token;
+    GrObjAttrInvalidateAndSendAreaUINotification(oself);
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		The line attributes
+ ***********************************************************************/
+
+/* GrObjChangeLineAttrCommon(AndCalcPARENT): one field of the line
+ * element as GrObjChangeAreaAttrCommon; calcParent: the parent
+ * dimensions again (the line width counts in them).  FALSE: may not be
+ * changed. */
+static Boolean
+GrObjChangeLineAttrCommonInt(optr oself, dword data, word fieldOffset,
+			     word fieldSize, Boolean calcParent)
+{
+    word token;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjCanChangeAttributes(oself))
+	return FALSE;
+    GrObjAttrGenerateUndoLineAttrChangeChain(oself);
+    token = GrObjChangeGrObjBaseLineAttrElementField(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken,
+				data, fieldOffset, fieldSize);
+    GrObjInstOf(oself)->GOI_lineAttrToken = token;
+    if (calcParent)
+	@call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjAttrInvalidateAndSendLineUINotification(oself);
+    ObjMarkDirty(oself);
+    return TRUE;
+}
+
+static Boolean
+GrObjChangeLineAttrCommon(optr oself, dword data, word fieldOffset,
+			  word fieldSize)
+{
+    return GrObjChangeLineAttrCommonInt(oself, data, fieldOffset,
+					fieldSize, FALSE);
+}
+
+static Boolean
+GrObjChangeLineAttrCommonAndCalcPARENT(optr oself, dword data,
+				       word fieldOffset, word fieldSize)
+{
+    return GrObjChangeLineAttrCommonInt(oself, data, fieldOffset,
+					fieldSize, TRUE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_LINE_COLOR
+{
+    (void) pself;
+    GrObjChangeLineAttrCommon(oself, ATTR_RGB(red, green, blue),
+			      LINE_OFF(GOBLAE_r), LINE_ATTR_COLOR_SIZE);
+}
+
+/* the parent dimensions are calculated again: if the mask goes from
+ * zero to non zero the line width gets used */
+@extern method GrObjClass, MSG_GO_SET_LINE_MASK
+{
+    (void) pself;
+    GrObjChangeLineAttrCommonAndCalcPARENT(oself, (byte) drawMask,
+					   LINE_OFF(GOBLAE_mask),
+					   LINE_ATTR_MASK_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_LINE_JOIN
+{
+    (void) pself;
+    GrObjChangeLineAttrCommon(oself, (byte) join, LINE_OFF(GOBLAE_join),
+			      LINE_ATTR_JOIN_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_LINE_END
+{
+    (void) pself;
+    GrObjChangeLineAttrCommon(oself, (byte) end, LINE_OFF(GOBLAE_end),
+			      LINE_ATTR_END_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_LINE_STYLE
+{
+    (void) pself;
+    GrObjChangeLineAttrCommon(oself, (byte) style, LINE_OFF(GOBLAE_style),
+			      LINE_ATTR_STYLE_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_LINE_WIDTH
+{
+    (void) pself;
+    EC_ERROR_IF(width.WWF_int < 0,
+		GROBJ_BUMMER_YOUVE_GOT_A_NEGATIVE_LINE_WIDTH____GET_STEVE_NOW);
+    GrObjChangeLineAttrCommonAndCalcPARENT(oself, GrObjWWFAsDWord(width),
+					   LINE_OFF(GOBLAE_width),
+					   LINE_ATTR_WIDTH_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_LINE_MITER_LIMIT
+{
+    (void) pself;
+    GrObjChangeLineAttrCommon(oself, GrObjWWFAsDWord(miterLimit),
+			      LINE_OFF(GOBLAE_miterLimit),
+			      LINE_ATTR_MITER_LIMIT_SIZE);
+}
+
+/* MSG_GO_SET_LINE_ATTR: the whole line element */
+@extern method GrObjClass, MSG_GO_SET_LINE_ATTR
+{
+    word old, token;
+
+    (void) pself;
+    GrObjCheckGrObjBaseLineAttrElement(attr);
+    if (!GrObjCanChangeAttributes(oself))
+	return;
+    GrObjAttrGenerateUndoLineAttrChangeChain(oself);
+
+    /* invalidate at the original line width in case it gets smaller */
+    @call oself::MSG_GO_INVALIDATE_LINE();
+
+    pself = GrObjInstOf(oself);
+    old = pself->GOI_lineAttrToken;
+    pself->GOI_lineAttrToken = CA_NULL_ELEMENT;
+    GrObjDerefGrObjLineToken(oself, old);
+    token = GrObjAddGrObjFullLineAttrElement(oself,
+				(const GrObjFullLineAttrElement *) attr,
+				NULL);
+    GrObjInstOf(oself)->GOI_lineAttrToken = token;
+
+    /* adjust for any change in line width */
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+
+    GrObjAttrInvalidateAndSendLineUINotification(oself);
+    ObjMarkDirty(oself);
+}
+
+@extern method GrObjClass, MSG_GO_SET_LINE_ATTR_ELEMENT_TYPE
+{
+    (void) pself;
+    GrObjChangeLineAttrCommon(oself, (byte) type, LINE_OFF(GOBLAE_laeType),
+			      LINE_ATTR_TYPE_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_ARROWHEAD_LENGTH
+{
+    (void) pself;
+    GrObjChangeLineAttrCommonAndCalcPARENT(oself, length,
+				LINE_OFF(GOBLAE_arrowheadLength),
+				sizeof(((GrObjBaseLineAttrElement *) 0)->
+				       GOBLAE_arrowheadLength));
+}
+
+@extern method GrObjClass, MSG_GO_SET_ARROWHEAD_ANGLE
+{
+    (void) pself;
+    GrObjChangeLineAttrCommonAndCalcPARENT(oself, angle,
+				LINE_OFF(GOBLAE_arrowheadAngle),
+				sizeof(((GrObjBaseLineAttrElement *) 0)->
+				       GOBLAE_arrowheadAngle));
+}
+
+/*
+ * The GrObjLineAttrInfoRecord bits resetBits of the line element,
+ * setBits of them set (GrObjSetArrowhead*: the shared part).  FALSE:
+ * may not be changed, nothing done.
+ */
+static Boolean
+AttrChangeLineInfo(optr oself, byte setBits, byte resetBits)
+{
+    word token;
+
+    if (!GrObjCanChangeAttributes(oself))
+	return FALSE;
+    GrObjAttrGenerateUndoLineAttrChangeChain(oself);
+    token = GrObjChangeGrObjBaseLineAttrElementByteRecord(oself,
+				GrObjInstOf(oself)->GOI_lineAttrToken,
+				setBits, resetBits,
+				LINE_OFF(GOBLAE_lineInfo));
+    GrObjInstOf(oself)->GOI_lineAttrToken = token;
+    return TRUE;
+}
+
+@extern method GrObjClass, MSG_GO_SET_ARROWHEAD_ON_START
+{
+    (void) pself;
+    if (!AttrChangeLineInfo(oself,
+			    arrowOnStart ? GOLAIR_ARROWHEAD_ON_START : 0,
+			    GOLAIR_ARROWHEAD_ON_START))
+	return;
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjAttrInvalidateAndSendLineUINotification(oself);
+    /* (the asm did not mark the object dirty here) */
+}
+
+@extern method GrObjClass, MSG_GO_SET_ARROWHEAD_ON_END
+{
+    (void) pself;
+    if (!AttrChangeLineInfo(oself,
+			    arrowOnEnd ? GOLAIR_ARROWHEAD_ON_END : 0,
+			    GOLAIR_ARROWHEAD_ON_END))
+	return;
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjAttrInvalidateAndSendLineUINotification(oself);
+    ObjMarkDirty(oself);
+}
+
+@extern method GrObjClass, MSG_GO_SET_ARROWHEAD_FILLED
+{
+    byte bits = GOLAIR_ARROWHEAD_FILLED |
+		GOLAIR_ARROWHEAD_FILL_WITH_AREA_ATTRIBUTES;
+    byte set = bits;
+
+    (void) pself;
+    if ((byte) filled == 0)
+	set &= (byte) ~GOLAIR_ARROWHEAD_FILLED;
+    if ((byte) useAreaAttrs == 0)
+	set &= (byte) ~GOLAIR_ARROWHEAD_FILL_WITH_AREA_ATTRIBUTES;
+    if (!AttrChangeLineInfo(oself, set, bits))
+	return;
+    GrObjAttrInvalidateAndSendLineUINotification(oself);
+    ObjMarkDirty(oself);
+}
+
+@extern method GrObjClass, MSG_GO_SET_BG_COLOR
+{
+    (void) pself;
+    GrObjChangeAreaAttrCommon(oself, ATTR_RGB(red, green, blue),
+			      AREA_OFF(GOBAEE_backR), AREA_ATTR_COLOR_SIZE);
+}
+
+/***********************************************************************
+ *		GrObjApplyAttributesToGState
+ ***********************************************************************
+ * MSG_GO_APPLY_ATTRIBUTES_TO_GSTATE: the area and line attributes of
+ * the object to gstate.
+ */
+@extern method GrObjClass, MSG_GO_APPLY_ATTRIBUTES_TO_GSTATE
+{
+    GrObjApplyGrObjAreaToken(oself, pself->GOI_areaAttrToken, gstate);
+    GrObjApplyGrObjLineToken(oself, GrObjInstOf(oself)->GOI_lineAttrToken,
+			     gstate);
+}
+
+/***********************************************************************
+ *		The gradient
+ ***********************************************************************
+ * Each makes the area element a gradient element first.
+ */
+@extern method GrObjClass, MSG_GO_SET_STARTING_GRADIENT_COLOR
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE(GOAAET_GRADIENT);
+    GrObjChangeAreaAttrCommon(oself, ATTR_RGB(red, green, blue),
+			      AREA_OFF(GOBAAE_r), AREA_ATTR_COLOR_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_ENDING_GRADIENT_COLOR
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE(GOAAET_GRADIENT);
+    GrObjChangeAreaAttrCommon(oself, ATTR_RGB(red, green, blue),
+			      GRAD_OFF(GOGAAE_endR), AREA_ATTR_COLOR_SIZE);
+}
+
+@extern method GrObjClass, MSG_GO_SET_NUMBER_OF_GRADIENT_INTERVALS
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE(GOAAET_GRADIENT);
+    GrObjChangeAreaAttrCommon(oself, nIntervals,
+			      GRAD_OFF(GOGAAE_numIntervals),
+			      sizeof(((GrObjGradientAreaAttrElement *) 0)->
+				     GOGAAE_numIntervals));
+}
+
+@extern method GrObjClass, MSG_GO_SET_GRADIENT_TYPE
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE(GOAAET_GRADIENT);
+    GrObjChangeAreaAttrCommon(oself, (byte) type, GRAD_OFF(GOGAAE_type),
+			      sizeof(((GrObjGradientAreaAttrElement *) 0)->
+				     GOGAAE_type));
+}

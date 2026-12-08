@@ -1,0 +1,714 @@
+/*
+ * line.goc -- after line.asm: LineClass, the straight line from the
+ * left top to the right bottom corner of its OBJECT rectangle: bounds
+ * with the arrowheads, hit detection by the closest point on the
+ * segment, its two corner handles and the move handle, and drawing.
+ */
+@include "grobjInt.goh"
+
+/* the work data of the hit detection (all relative to the -w/2,-h/2
+ * end of the line in PARENT coords) */
+typedef struct {
+    PointWWFixed	PTL_lineStart;
+    PointWWFixed	PTL_lineEnd;
+    PointWWFixed	PTL_otherPoint;
+    WWFixed		PTL_slope;
+    WWFixed		PTL_slopeSquared;
+    PointWWFixed	PTL_pointMovedToOrigin;
+    PointWWFixed	PTL_newPoint;
+} PointToLine;
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECLineCheckLMemObject
+ ***********************************************************************/
+static void
+ECLineCheckLMemObject(optr oself)
+{
+    ECCheckLMemObject(oself);
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, &LineClass),
+		OBJECT_NOT_A_DRAW_OBJECT);
+}
+#else
+#define ECLineCheckLMemObject(o)
+#endif
+
+/* half a WWFixed (sar int, rcr frac) */
+static WWFixed
+LineHalfWWF(WWFixed w)
+{
+    return GrObjWWFFromI(GrObjWWFToI(w) >> 1);
+}
+
+/***********************************************************************
+ *		LineAdjustRectDWFixedByLineWidthForArrowheads
+ ***********************************************************************
+ * The rectangle grown by the line width on all sides (once more: the
+ * miter joins of the arrowheads stick out far).  The width's high int
+ * word is 0, as the asm has it, not the sign of the int.
+ */
+static void
+LineAdjustRectDWFixedByLineWidthForArrowheads(optr oself, RectDWFixed *rect)
+{
+    WWFixed lw;
+    DWFixed delta;
+
+    lw = GrObjGetLineWidth(oself);
+    delta.DWF_frac = lw.WWF_frac;
+    delta.DWF_int = (sdword) (word) lw.WWF_int;
+    GrObjGlobalExpandRectDWFixedByDWFixed(rect, &delta);
+}
+
+/* the bounds expanded by the two branch ends of the arrowhead at
+ * (x1, y1) of the line to (x2, y2) */
+static void
+LineExpandByArrowhead(optr oself, BoundingRectData *brd, sword x1,
+		      sword y1, sword x2, sword y2)
+{
+    Point p1, p2;
+    PointWWFixed pt;
+
+    GrObjGetArrowheadPoints(oself, x1, y1, x2, y2, &p1, &p2);
+    pt.PF_x.WWF_int = p1.P_x;
+    pt.PF_x.WWF_frac = 0;
+    pt.PF_y.WWF_int = p1.P_y;
+    pt.PF_y.WWF_frac = 0;
+    GrObjExpandBoundingRectDataByPointWWFixed(brd, &pt);
+    pt.PF_x.WWF_int = p2.P_x;
+    pt.PF_y.WWF_int = p2.P_y;
+    GrObjExpandBoundingRectDataByPointWWFixed(brd, &pt);
+}
+
+/***********************************************************************
+ *		LineGetBoundingRectDWFixed
+ ***********************************************************************
+ * MSG_GO_GET_BOUNDING_RECTDWFIXED: the two line ends in the parent
+ * gstate with the normal transform, with the arrowheads (and the line
+ * width once more for them), then the line width.
+ */
+@extern method LineClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    GStateHandle gstate = retValue->BRD_parentGState;
+    WWFixed w, h;
+    PointWWFixed pt;
+    GrObjLineAttrInfoRecord info;
+    byte length, angle;
+    sword l, t, r, b;
+
+    (void) pself;
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+
+    /* the line ends */
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    pt.PF_x = LineHalfWWF(w);
+    pt.PF_y = LineHalfWWF(h);
+    GrObjInitBoundingRectDataByPointWWFixed(retValue, &pt);
+    pt.PF_x = GrObjWWFNeg(pt.PF_x);
+    pt.PF_y = GrObjWWFNeg(pt.PF_y);
+    GrObjExpandBoundingRectDataByPointWWFixed(retValue, &pt);
+
+    info = GrObjGetArrowheadInfo(oself, &length, &angle);
+    if (info & (GOLAIR_ARROWHEAD_ON_START | GOLAIR_ARROWHEAD_ON_END)) {
+	LineAdjustRectDWFixedByLineWidthForArrowheads(oself,
+						      &retValue->BRD_rect);
+	if (info & GOLAIR_ARROWHEAD_ON_START) {
+	    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+	    GrSaveTransform(gstate);	/* CalcCorners changes it */
+	    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+	    LineExpandByArrowhead(oself, retValue, l, t, r, b);
+	    GrRestoreTransform(gstate);
+	}
+	if (info & GOLAIR_ARROWHEAD_ON_END) {
+	    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+	    GrSaveTransform(gstate);
+	    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+	    LineExpandByArrowhead(oself, retValue, r, b, l, t);
+	    GrRestoreTransform(gstate);
+	}
+    }
+    GrObjAdjustRectDWFixedByLineWidth(oself, &retValue->BRD_rect);
+    GrRestoreTransform(retValue->BRD_parentGState);
+}
+
+/***********************************************************************
+ *		LineDrawSpriteLine
+ ***********************************************************************
+ * MSG_GO_DRAW_SPRITE_LINE: the sprite's line.
+ */
+@extern method LineClass, MSG_GO_DRAW_SPRITE_LINE
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetSpriteOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrDrawLine(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		LineDrawNormalSpriteLine
+ ***********************************************************************
+ * MSG_GO_DRAW_NORMAL_SPRITE_LINE: the line of the normal transform.
+ */
+@extern method LineClass, MSG_GO_DRAW_NORMAL_SPRITE_LINE
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrDrawLine(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		LineDrawSpriteLineHiRes
+ ***********************************************************************
+ * MSG_GO_DRAW_SPRITE_LINE_HI_RES: the sprite's line at the increased
+ * resolution.
+ */
+@extern method LineClass, MSG_GO_DRAW_SPRITE_LINE_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetSpriteOBJECTDimensions(oself, &w, &h);
+    GrObjCalcIncreasedResolutionCorners(w, h, gstate, &l, &t, &r, &b);
+    GrDrawLine(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		LineCompleteCreate
+ ***********************************************************************
+ * MSG_GO_COMPLETE_CREATE: the superclass, then selected at once.
+ */
+@extern method LineClass, MSG_GO_COMPLETE_CREATE
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_GO_BECOME_SELECTED(HUM_NOW);
+}
+
+/***********************************************************************
+ *		CalcSlope
+ ***********************************************************************
+ * The slope of the line (dY/dX, or dX/dY where |dY| > |dX|, so it
+ * stays <= 1), its square plus 1, and the point moved to the origin:
+ * lineStart (otherPoint relative to it in PTL_newPoint), or for the
+ * reverse case otherPoint (lineStart relative to it).
+ */
+static void
+CalcSlope(PointToLine *ptl)
+{
+    WWFixed dx, dy, slope, t;
+    Boolean negative = FALSE;
+
+    dx = GrObjWWFSub(ptl->PTL_lineEnd.PF_x, ptl->PTL_lineStart.PF_x);
+    if (dx.WWF_int < 0) {
+	negative = !negative;
+	dx = GrObjWWFNeg(dx);
+    }
+    dy = GrObjWWFSub(ptl->PTL_lineEnd.PF_y, ptl->PTL_lineStart.PF_y);
+    if (dy.WWF_int < 0) {
+	negative = !negative;
+	dy = GrObjWWFNeg(dy);
+    }
+
+    if (GrObjWWFToI(dy) <= GrObjWWFToI(dx)) {
+	/* normal: lineStart to the origin */
+	slope = GrObjWWFFromDWord(GrUDivWWFixed(GrObjWWFAsDWord(dy),
+						GrObjWWFAsDWord(dx)));
+	ptl->PTL_newPoint.PF_x = GrObjWWFSub(ptl->PTL_otherPoint.PF_x,
+					     ptl->PTL_lineStart.PF_x);
+	ptl->PTL_pointMovedToOrigin.PF_x = ptl->PTL_lineStart.PF_x;
+	ptl->PTL_newPoint.PF_y = GrObjWWFSub(ptl->PTL_otherPoint.PF_y,
+					     ptl->PTL_lineStart.PF_y);
+	ptl->PTL_pointMovedToOrigin.PF_y = ptl->PTL_lineStart.PF_y;
+    } else {
+	/* reverse: 1/M, otherPoint to the origin */
+	t = dx;
+	dx = dy;
+	dy = t;
+	negative = !negative;
+	slope = GrObjWWFFromDWord(GrUDivWWFixed(GrObjWWFAsDWord(dy),
+						GrObjWWFAsDWord(dx)));
+	ptl->PTL_newPoint.PF_x = GrObjWWFSub(ptl->PTL_lineStart.PF_x,
+					     ptl->PTL_otherPoint.PF_x);
+	ptl->PTL_pointMovedToOrigin.PF_x = ptl->PTL_otherPoint.PF_x;
+	ptl->PTL_newPoint.PF_y = GrObjWWFSub(ptl->PTL_lineStart.PF_y,
+					     ptl->PTL_otherPoint.PF_y);
+	ptl->PTL_pointMovedToOrigin.PF_y = ptl->PTL_otherPoint.PF_y;
+    }
+
+    /* slope squared + 1 (GrSqrWWFixed is GrMulWWFixed of the value
+     * with itself) */
+    t = GrObjWWFFromDWord(GrMulWWFixed(GrObjWWFAsDWord(slope),
+				       GrObjWWFAsDWord(slope)));
+    t.WWF_int++;
+    ptl->PTL_slopeSquared = t;
+    if (negative)
+	slope = GrObjWWFNeg(slope);
+    ptl->PTL_slope = slope;
+}
+
+/***********************************************************************
+ *		CalcXY
+ ***********************************************************************
+ * The point on the line through the origin with PTL_slope closest to
+ * PTL_newPoint: X = (Xnp + Ynp * M) / (M^2 + 1), Y = X * M.
+ */
+static void
+CalcXY(const PointToLine *ptl, PointWWFixed *xy)
+{
+    WWFixed x;
+
+    x = GrObjWWFFromDWord(GrMulWWFixed(GrObjWWFAsDWord(ptl->PTL_slope),
+				GrObjWWFAsDWord(ptl->PTL_newPoint.PF_y)));
+    x = GrObjWWFAdd(x, ptl->PTL_newPoint.PF_x);
+    x = GrObjWWFFromDWord(GrSDivWWFixed(GrObjWWFAsDWord(x),
+				GrObjWWFAsDWord(ptl->PTL_slopeSquared)));
+    xy->PF_x = x;
+    xy->PF_y = GrObjWWFFromDWord(GrMulWWFixed(GrObjWWFAsDWord(x),
+				GrObjWWFAsDWord(ptl->PTL_slope)));
+}
+
+/***********************************************************************
+ *		MakeSurePointIsOnLineSegmentLow
+ ***********************************************************************
+ * v, one coordinate of the point (x or y, useY), against the same
+ * coordinate of the ends: TRUE (carry) if it lies between them (the
+ * point unchanged), else *point set to the nearer end, FALSE.
+ */
+static Boolean
+MakeSurePointIsOnLineSegmentLow(const PointToLine *ptl, Boolean useY,
+				WWFixed v, PointWWFixed *point)
+{
+    WWFixed toStart, toEnd;
+
+    toStart = GrObjWWFSub(v, useY ? ptl->PTL_lineStart.PF_y :
+				    ptl->PTL_lineStart.PF_x);
+    toEnd = GrObjWWFSub(v, useY ? ptl->PTL_lineEnd.PF_y :
+				  ptl->PTL_lineEnd.PF_x);
+    if (toEnd.WWF_int >= 0) {
+	/* the delta to the start must be negative */
+	if (toStart.WWF_int < 0)
+	    return TRUE;
+    } else {
+	/* the delta to the start must be positive; both made
+	 * positive for the compare below */
+	toEnd = GrObjWWFNeg(toEnd);
+	toStart = GrObjWWFNeg(toStart);
+	if (toStart.WWF_int < 0)
+	    return TRUE;
+    }
+
+    /* not on the segment: the end with the smaller delta (jbWWF) */
+    if ((dword) GrObjWWFToI(toStart) < (dword) GrObjWWFToI(toEnd))
+	*point = ptl->PTL_lineStart;
+    else
+	*point = ptl->PTL_lineEnd;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MakeSurePointIsOnLineSegment
+ ***********************************************************************
+ * The point moved to the nearer end of the segment if it is beyond
+ * one; checked on the axis of the larger delta (int parts, signed).
+ */
+static void
+MakeSurePointIsOnLineSegment(const PointToLine *ptl, PointWWFixed *point)
+{
+    sword dx, dy;
+
+    dx = (sword) (ptl->PTL_lineStart.PF_x.WWF_int -
+		  ptl->PTL_lineEnd.PF_x.WWF_int);
+    if (dx < 0)
+	dx = (sword) -dx;
+    dy = (sword) (ptl->PTL_lineStart.PF_y.WWF_int -
+		  ptl->PTL_lineEnd.PF_y.WWF_int);
+    if (dy < 0)
+	dy = (sword) -dy;
+    if (dx < dy)
+	(void) MakeSurePointIsOnLineSegmentLow(ptl, TRUE, point->PF_y,
+					       point);
+    else
+	(void) MakeSurePointIsOnLineSegmentLow(ptl, FALSE, point->PF_x,
+					       point);
+}
+
+/***********************************************************************
+ *		CalcClosestPointOnLineSegment
+ ***********************************************************************/
+static void
+CalcClosestPointOnLineSegment(PointToLine *ptl, PointWWFixed *closest)
+{
+    CalcSlope(ptl);
+    CalcXY(ptl, closest);
+    closest->PF_x = GrObjWWFAdd(closest->PF_x,
+				ptl->PTL_pointMovedToOrigin.PF_x);
+    closest->PF_y = GrObjWWFAdd(closest->PF_y,
+				ptl->PTL_pointMovedToOrigin.PF_y);
+    MakeSurePointIsOnLineSegment(ptl, closest);
+}
+
+/* d - origin as WWFixed if its high int word is the sign of its low
+ * one (the asm's cwd test) */
+static Boolean
+LineDWFToRelativeWWF(const DWFixed *d, const DWFixed *origin, WWFixed *w)
+{
+    DWFixed t = *d;
+
+    GrObjDWFSub(&t, origin);
+    w->WWF_int = (sword) t.DWF_int;
+    w->WWF_frac = t.DWF_frac;
+    return (sdword) w->WWF_int == t.DWF_int;
+}
+
+/***********************************************************************
+ *		LineEvaluatePARENTPointForSelection
+ ***********************************************************************
+ * MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION: HIGH (blocking the
+ * objects below) if the closest point of the segment is within the
+ * line width plus the slop of the point, all in PARENT coords relative
+ * to the -w/2,-h/2 end of the line.
+ */
+@extern method LineClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION
+{
+    PointToLine ptl;
+    PointWWFixed closest;
+    PointDWFixed newOrigin, temp;
+    RectWWFixed hitRect;
+    WWFixed w, h, xAdj, yAdj;
+    EvaluatePositionRating rating = EVALUATE_NONE;
+    EvaluatePositionNotes notes = 0;
+
+    (void) pself;
+    /* the ends -w/2,-h/2 and w/2,h/2 in PARENT coords */
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    w = LineHalfWWF(w);
+    h = LineHalfWWF(h);
+    temp.PDF_x.DWF_int = w.WWF_int;
+    temp.PDF_x.DWF_frac = w.WWF_frac;
+    temp.PDF_y.DWF_int = h.WWF_int;
+    temp.PDF_y.DWF_frac = h.WWF_frac;
+    newOrigin = temp;
+    GrObjDWFNeg(&newOrigin.PDF_x);
+    GrObjDWFNeg(&newOrigin.PDF_y);
+    GrObjConvertNormalOBJECTToPARENT(oself, &newOrigin);
+    GrObjConvertNormalOBJECTToPARENT(oself, &temp);
+
+    /* relative to newOrigin, in WWFixed (the low int word) */
+    GrObjPDFSub(&temp, &newOrigin);
+    ptl.PTL_lineEnd.PF_x.WWF_int = (sword) temp.PDF_x.DWF_int;
+    ptl.PTL_lineEnd.PF_x.WWF_frac = temp.PDF_x.DWF_frac;
+    ptl.PTL_lineEnd.PF_y.WWF_int = (sword) temp.PDF_y.DWF_int;
+    ptl.PTL_lineEnd.PF_y.WWF_frac = temp.PDF_y.DWF_frac;
+    ptl.PTL_lineStart.PF_x.WWF_int = 0;
+    ptl.PTL_lineStart.PF_x.WWF_frac = 0;
+    ptl.PTL_lineStart.PF_y = ptl.PTL_lineStart.PF_x;
+
+    /* a point too far from newOrigin for WWFixed is not on the line */
+    if (LineDWFToRelativeWWF(&point->PDF_y, &newOrigin.PDF_y,
+			     &ptl.PTL_otherPoint.PF_y) &&
+	LineDWFToRelativeWWF(&point->PDF_x, &newOrigin.PDF_x,
+			     &ptl.PTL_otherPoint.PF_x))
+    {
+	CalcClosestPointOnLineSegment(&ptl, &closest);
+	GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjustInPARENT(oself,
+							&xAdj, &yAdj);
+	GrObjGlobalInitRectWWFixedWithPointWWFixed(&hitRect,
+						   &ptl.PTL_otherPoint);
+	GrObjGlobalAsymetricExpandRectWWFixedByWWFixed(&hitRect, xAdj,
+						       yAdj);
+	if (GrObjGlobalIsPointWWFixedInsideRectWWFixed(&hitRect,
+						       &closest)) {
+	    /* no cycling through the selection: stop on all high
+	     * objects */
+	    rating = EVALUATE_HIGH;
+	    notes = EPN_BLOCKS_LOWER_OBJECTS;
+	}
+    }
+    if (GrObjInstOf(oself)->GOI_locks & GOL_SELECT)
+	notes |= EPN_SELECTION_LOCK_SET;
+    retVal->EPRAN_rating = rating;
+    retVal->EPRAN_notes = notes;
+}
+
+/***********************************************************************
+ *		LineAdjustCreate
+ ***********************************************************************
+ * MSG_GO_ADJUST_CREATE: a new line gets an arrowhead on its end.
+ */
+@extern method LineClass, MSG_GO_ADJUST_CREATE
+{
+    (void) pself;
+    @call oself::MSG_GO_SET_ARROWHEAD_ON_END(TRUE);
+}
+
+/***********************************************************************
+ *		LineEvaluatePARENTPointForHandle
+ ***********************************************************************
+ * MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE(_MOVE_RESIZE, _MOVE_ROTATE):
+ * the move handle and the two end handles, if drawn; the _MOVE_RESIZE
+ * form skips the handles locked by GOL_MOVE and GOL_RESIZE,
+ * _MOVE_ROTATE those of GOL_MOVE and GOL_ROTATE.
+ */
+@extern method LineClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE,
+		MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_RESIZE,
+		MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_ROTATE
+{
+    PositEvalAndHitHandle ret;
+    LineWidthAndHandleDims dims;
+    GStateHandle convert;
+    GrObjLocks locks;
+    GrObjHandleSpecification spec;
+
+    ret.hitHandle = 0;
+    ret.evaluation = EVALUATE_NONE;
+    if (!(pself->GOI_tempState & GOTM_HANDLES_DRAWN))
+	return ret;
+    if (message == MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_RESIZE)
+	locks = GOL_MOVE | GOL_RESIZE;
+    else if (message == MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_ROTATE)
+	locks = GOL_MOVE | GOL_ROTATE;
+    else
+	locks = 0;
+
+    dims = GrObjGetCurrentHandleSize(OptrToHandle(oself));
+    convert = GrCreateState(0);
+    GrObjApplyNormalTransform(oself, convert);
+    locks &= GrObjInstOf(oself)->GOI_locks;
+
+    spec = HANDLE_MOVE;
+    if (!(locks & GOL_MOVE) &&
+	GrObjHitDetectOneHandleConvertGState(oself, spec, parentCoord,
+					     dims.LWAHD_handleWidth,
+					     dims.LWAHD_handleHeight,
+					     convert))
+	goto hit;
+    if (locks & (GOL_RESIZE | GOL_ROTATE))
+	goto destroyGState;
+    spec = HANDLE_LEFT_TOP;
+    if (GrObjHitDetectOneHandleConvertGState(oself, spec, parentCoord,
+					     dims.LWAHD_handleWidth,
+					     dims.LWAHD_handleHeight,
+					     convert))
+	goto hit;
+    spec = HANDLE_RIGHT_BOTTOM;
+    if (!GrObjHitDetectOneHandleConvertGState(oself, spec, parentCoord,
+					      dims.LWAHD_handleWidth,
+					      dims.LWAHD_handleHeight,
+					      convert))
+	goto destroyGState;
+hit:
+    ret.evaluation = EVALUATE_HIGH;
+    ret.hitHandle = spec;
+destroyGState:
+    GrDestroyState(convert);
+    return ret;
+}
+
+/***********************************************************************
+ *		LineDrawSelectedHandles
+ ***********************************************************************
+ * The two end handles and the move handle in the desired size.
+ */
+static void
+LineDrawSelectedHandles(optr oself, GStateHandle gstate)
+{
+    byte size;
+
+    ECGrObjCheckLMemObject(oself);
+    size = GrObjGetDesiredHandleSize(OptrToHandle(oself));
+    GrObjDrawOneHandle(oself, HANDLE_LEFT_TOP, gstate, size, size);
+    GrObjDrawOneHandle(oself, HANDLE_RIGHT_BOTTOM, gstate, size, size);
+    GrObjDrawOneHandle(oself, HANDLE_MOVE, gstate, size, size);
+}
+
+/***********************************************************************
+ *		LineInvertHandles
+ ***********************************************************************
+ * MSG_GO_INVERT_HANDLES: the handles inverted; with invisible handles
+ * (a negative desired size) only the move handle in the current size.
+ */
+@extern method LineClass, MSG_GO_INVERT_HANDLES
+{
+    sbyte size = 0;
+    Boolean sent;
+    LineWidthAndHandleDims dims;
+
+    (void) pself;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrSetMixMode(gstate, MM_INVERT);
+    GrSetAreaMaskSys(gstate, SDM_100);
+    sent = GrObjMessageToBody(OptrToHandle(oself), MF_CALL,
+			      MSG_GB_GET_DESIRED_HANDLE_SIZE, NULL, 0,
+			      &size, sizeof(size));
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+    if (size < 0) {
+	dims = GrObjGetCurrentHandleSize(OptrToHandle(oself));
+	GrObjDrawOneHandle(oself, HANDLE_MOVE, gstate,
+			   dims.LWAHD_handleWidth, dims.LWAHD_handleHeight);
+	return;
+    }
+    LineDrawSelectedHandles(oself, gstate);
+}
+
+/***********************************************************************
+ *		LineDrawFGArea
+ ***********************************************************************
+ * The area messages: a line has no area.
+ */
+@extern method LineClass, MSG_GO_DRAW_FG_AREA, MSG_GO_DRAW_FG_AREA_HI_RES,
+		MSG_GO_DRAW_CLIP_AREA, MSG_GO_DRAW_CLIP_AREA_HI_RES,
+		MSG_GO_DRAW_FG_GRADIENT_AREA,
+		MSG_GO_DRAW_FG_GRADIENT_AREA_HI_RES
+{
+    (void) oself;
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    (void) gstate;
+}
+
+/***********************************************************************
+ *		LineDrawStartArrowhead / LineDrawEndArrowhead
+ ***********************************************************************
+ * The arrowhead at the start (left top) or end (right bottom) if info
+ * has it.
+ */
+static void
+LineDrawStartArrowhead(optr oself, GStateHandle gstate,
+		       GrObjLineAttrInfoRecord info)
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    ECLineCheckLMemObject(oself);
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    if (!(info & GOLAIR_ARROWHEAD_ON_START))
+	return;
+    GrSaveTransform(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrObjDrawArrowhead(oself, gstate, l, t, r, b);
+    GrRestoreTransform(gstate);
+}
+
+static void
+LineDrawEndArrowhead(optr oself, GStateHandle gstate,
+		     GrObjLineAttrInfoRecord info)
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    ECLineCheckLMemObject(oself);
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    if (!(info & GOLAIR_ARROWHEAD_ON_END))
+	return;
+    GrSaveTransform(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrObjDrawArrowhead(oself, gstate, r, b, l, t);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		LineDrawFG
+ ***********************************************************************
+ * MSG_GO_DRAW_BG_AREA, MSG_GO_DRAW_FG_LINE: the line and its
+ * arrowheads.
+ */
+@extern method LineClass, MSG_GO_DRAW_BG_AREA, MSG_GO_DRAW_FG_LINE
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+    GrObjLineAttrInfoRecord info;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrSaveTransform(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrDrawLine(gstate, l, t, r, b);
+    GrRestoreTransform(gstate);
+    info = GrObjGetLineInfo(oself);
+    LineDrawStartArrowhead(oself, gstate, info);
+    LineDrawEndArrowhead(oself, gstate, info);
+}
+
+/***********************************************************************
+ *		LineDrawQuickView
+ ***********************************************************************
+ * MSG_GO_DRAW_QUICK_VIEW: the line only.
+ */
+@extern method LineClass, MSG_GO_DRAW_QUICK_VIEW
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrDrawLine(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		LineDrawFGHiRes
+ ***********************************************************************
+ * MSG_GO_DRAW_FG_LINE_HI_RES, MSG_GO_DRAW_BG_AREA_HI_RES: the line at
+ * the increased resolution, then the arrowheads (at the normal one).
+ */
+@extern method LineClass, MSG_GO_DRAW_FG_LINE_HI_RES,
+		MSG_GO_DRAW_BG_AREA_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+    GrObjLineAttrInfoRecord info;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrSaveTransform(gstate);
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcIncreasedResolutionCorners(w, h, gstate, &l, &t, &r, &b);
+    GrDrawLine(gstate, l, t, r, b);
+    GrRestoreTransform(gstate);
+    info = GrObjGetLineInfo(oself);
+    LineDrawStartArrowhead(oself, gstate, info);
+    LineDrawEndArrowhead(oself, gstate, info);
+}

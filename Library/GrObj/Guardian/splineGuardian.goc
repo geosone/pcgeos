@@ -1,0 +1,755 @@
+/*
+ * splineGuardian.goc -- after splineGuardian.asm: SplineGuardianClass,
+ * the vis guardian of a GrObjSpline ward: the spline modes for create,
+ * after create and edit, the points transformed with the OBJECT
+ * dimensions, drawing (with arrowheads), bounds, hit detection,
+ * notifications and the transfer of the ward.
+ */
+@include "grobjInt.goh"
+
+/* mask SplineGenerateNotifyFlags: all the spline notifications */
+#define SG_ALL_NOTIFY_FLAGS	(SGNF_MARKER_SHAPE | SGNF_SPLINE_POINT | \
+				 SGNF_POLYLINE | SGNF_SMOOTHNESS | \
+				 SGNF_OPEN_CLOSE | SGNF_EDIT)
+
+#if ERROR_CHECK
+static void ECSplineGuardianCheckLMemObject(optr oself);
+#else
+#define ECSplineGuardianCheckLMemObject(o)
+#endif
+
+/* the ward, NullOptr if none */
+#define SplineGuardianWard(o)	GrObjVisGuardianGetWardOD(o)
+
+/***********************************************************************
+ *		SplineGuardianInitialize
+ ***********************************************************************
+ * MSG_META_INITIALIZE: a GrObjSpline ward, UI notifications, the spline
+ * inactive, the ward creates (GOVGCM_VIS_WARD_CREATE), handles bounds
+ * for trivial reject asked of the object.
+ */
+@extern method SplineGuardianClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = SplineGuardianInstOf(oself);
+    pself->GOVGI_class = (ClassStruct *) &GrObjSplineClass;
+    pself->GOI_msgOptFlags |= GOMOF_SEND_UI_NOTIFICATION;
+    pself->SGI_splineMode = SM_INACTIVE;
+    pself->GOVGI_flags = (pself->GOVGI_flags & ~GOVGF_CREATE_MODE) |
+			 GOVGCM_VIS_WARD_CREATE;
+    pself->GOI_msgOptFlags |= GOMOF_GET_DWF_SELECTION_HANDLE_BOUNDS;
+}
+
+/***********************************************************************
+ *		SplineGuardianCreateVisWard
+ ***********************************************************************
+ * After the superclass the ward gets MSG_SPLINE_INITIALIZE without
+ * parameters (a zeroed SplineInitParams).
+ */
+@extern method SplineGuardianClass, MSG_GOVG_CREATE_VIS_WARD
+{
+    optr ward;
+    SplineInitParams sip;
+
+    (void) pself;
+    ward = @callsuper();
+    memset(&sip, 0, sizeof(sip));
+    if (OptrToHandle(SplineGuardianWard(oself)) != NullHandle) {
+	ward = SplineGuardianWard(oself);
+	@send ward::MSG_SPLINE_INITIALIZE(sip);
+    }
+    return ward;
+}
+
+/***********************************************************************
+ *		SplineGuardianInitCreate
+ ***********************************************************************
+ * MSG_GO_INIT_CREATE: the default attributes, then the basic data: the
+ * center at the origin, width and height 1.0, the identity matrix.
+ */
+@extern method SplineGuardianClass, MSG_GO_INIT_CREATE
+{
+    BasicInit bi;
+
+    (void) pself;
+    @call oself::MSG_GO_INIT_TO_DEFAULT_ATTRS();
+    bi.BI_center = *origin;
+    bi.BI_width.WWF_int = 1;
+    bi.BI_width.WWF_frac = 0;
+    bi.BI_height = bi.BI_width;
+    GrObjGlobalInitGrObjTransMatrix(&bi.BI_transform);
+    @call oself::MSG_GO_INIT_BASIC_DATA(&bi);
+}
+
+/***********************************************************************
+ *		SplineGuardianGrObjSpecificInitialize
+ ***********************************************************************
+ * MSG_GO_GROBJ_SPECIFIC_INITIALIZE: the high byte's
+ * GOVGF_CAN_EDIT_EXISTING_OBJECTS; the low byte's low nibble the create
+ * mode, its high nibble the after create mode and the present mode.
+ */
+@extern method SplineGuardianClass, MSG_GO_GROBJ_SPECIFIC_INITIALIZE
+{
+    byte lo = (byte) initData;
+    byte hi = (byte) (initData >> 8);
+
+    (void) oself;
+    pself->GOVGI_flags = (pself->GOVGI_flags &
+			  ~GOVGF_CAN_EDIT_EXISTING_OBJECTS) |
+			 (hi & GOVGF_CAN_EDIT_EXISTING_OBJECTS);
+    pself->SGI_splineCreateMode = lo & 0x0f;
+    pself->SGI_splineAfterCreateMode = (byte) (lo >> 4);
+    pself->SGI_splineMode = (byte) (lo >> 4);
+}
+
+/***********************************************************************
+ *		SplineGuardianAnotherToolActivated
+ ***********************************************************************
+ * An edited spline (not creating) stays edited if the tool activated
+ * is another spline guardian (not a shape or the pointer): that one
+ * takes its modes into the edit grab.  Else the superclass.
+ */
+@extern method SplineGuardianClass, MSG_GO_ANOTHER_TOOL_ACTIVATED
+{
+    ClassStruct *cls;
+
+    if (!(pself->GOI_actionModes & GOAM_CREATE) &&
+	!(flags & (ATAF_SHAPE | ATAF_STANDARD_POINTER)) &&
+	(pself->GOI_tempState & GOTM_EDITED)) {
+	cls = @call callerOD::MSG_META_GET_CLASS();
+	if (cls == (ClassStruct *) &SplineGuardianClass) {
+	    @send callerOD::MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA();
+	    return;
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SplineGuardianLostTargetExcl
+ ***********************************************************************
+ * The spline inactive and its vis bounds minimal before the superclass.
+ */
+@extern method SplineGuardianClass, MSG_META_LOST_TARGET_EXCL
+{
+    optr ward;
+
+    (void) pself;
+    @call oself::MSG_SG_SET_SPLINE_MODE(SM_INACTIVE);
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_SET_MINIMAL_VIS_BOUNDS();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SplineGuardianReplaceGeometryInstanceData
+ ***********************************************************************
+ * After the superclass the points take the new dimensions; the ward's
+ * cached gstates are made again.
+ */
+@extern method SplineGuardianClass, MSG_GO_REPLACE_GEOMETRY_INSTANCE_DATA
+{
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    SplineGuardianTransformSplinePoints(oself);
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_RECREATE_CACHED_GSTATES();
+}
+
+/***********************************************************************
+ *		SplineGuardianTransformSplinePoints
+ ***********************************************************************
+ * See grobj.goh / grobjProto.goh: the points scaled about the ward's
+ * center (translate, scale, translate back) by the VIS to OBJECT
+ * scale; nothing if that is 1.0 (or there is no normal transform).
+ */
+void _pascal
+SplineGuardianTransformSplinePoints(optr guardianOD)
+{
+    WWFixed xs, ys;
+    PointWWFixed c;
+    GStateHandle gstate;
+    optr ward;
+
+    ECSplineGuardianCheckLMemObject(guardianOD);
+    if (GrObjVisGuardianCalcScaleFactorVISToOBJECT(guardianOD, &xs, &ys))
+	return;
+    gstate = GrCreateState(0);
+    GrObjVisGuardianGetWardWWFixedCenter(guardianOD, &c);
+    GrApplyTranslation(gstate, GrObjWWFAsDWord(c.PF_x),
+		       GrObjWWFAsDWord(c.PF_y));
+    GrApplyScale(gstate, GrObjWWFAsDWord(xs), GrObjWWFAsDWord(ys));
+    GrObjVisGuardianGetWardWWFixedCenter(guardianOD, &c);
+    GrApplyTranslation(gstate, GrObjWWFAsDWord(GrObjWWFNeg(c.PF_x)),
+		       GrObjWWFAsDWord(GrObjWWFNeg(c.PF_y)));
+    ward = SplineGuardianWard(guardianOD);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_TRANSFORM_POINTS(gstate);
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		SplineGuardianCompleteTransform
+ ***********************************************************************
+ * The points first, then the superclass.
+ */
+@extern method SplineGuardianClass, MSG_GO_COMPLETE_TRANSFORM
+{
+    (void) pself;
+    SplineGuardianTransformSplinePoints(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SplineGuardianCheckForEditWithFirstStartSelect
+ ***********************************************************************
+ * After creating in beginner edit mode the first start select is
+ * eaten (FALSE); the edit grab gets this floater's modes.
+ */
+@extern method SplineGuardianClass,
+	MSG_GOVG_CHECK_FOR_EDIT_WITH_FIRST_START_SELECT
+{
+    if (pself->SGI_splineAfterCreateMode != SM_BEGINNER_EDIT)
+	return TRUE;
+    @call oself::MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SplineGuardianBeginCreate
+ ***********************************************************************
+ * The spline creates itself: create mode, the superclass, valid, and
+ * the guardian's create ended at once.
+ */
+@extern method SplineGuardianClass, MSG_GO_BEGIN_CREATE
+{
+    (void) pself;
+    @call oself::MSG_SG_SWITCH_TO_SPLINE_CREATE_MODE();
+    @callsuper();
+    @call oself::MSG_GO_NOTIFY_GROBJ_VALID();
+    (void) @call oself::MSG_GO_END_CREATE(0);
+}
+
+/***********************************************************************
+ *		SplineGuardianEndCreate
+ ***********************************************************************
+ * The action modes cleared, the create completion suspended, undo
+ * accepted.  Returns 0.  (No superclass.)
+ */
+@extern method SplineGuardianClass, MSG_GO_END_CREATE
+{
+    (void) flags;
+    if (pself->GOI_actionModes & GOAM_CREATE) {
+	ObjMarkDirty(oself);
+	pself = SplineGuardianInstOf(oself);
+	pself->GOI_actionModes &= ~(GOAM_ACTION_PENDING |
+				    GOAM_ACTION_HAPPENING |
+				    GOAM_ACTION_ACTIVATED | GOAM_CREATE);
+	@call oself::MSG_GO_SUSPEND_COMPLETE_CREATE();
+	GrObjGlobalUndoAcceptActions();
+    }
+    return 0;
+}
+
+/* MSG_GO_COMPLETE_CREATE: then editable */
+@extern method SplineGuardianClass, MSG_GO_COMPLETE_CREATE
+{
+    (void) pself;
+    @callsuper();
+    (void) @call oself::MSG_GO_BECOME_EDITABLE();
+}
+
+/***********************************************************************
+ *		SplineGuardianSwitchToSplineCreateMode
+ ***********************************************************************/
+@extern method SplineGuardianClass, MSG_SG_SWITCH_TO_SPLINE_CREATE_MODE
+{
+    @call oself::MSG_SG_SET_SPLINE_MODE(pself->SGI_splineCreateMode);
+}
+
+/***********************************************************************
+ *		SplineGuardianSwitchToSplineAfterCreateMode
+ ***********************************************************************
+ * A spline without points is cleared (MSG_GO_CLEAR_SANS_UNDO).  One
+ * still in a create mode (up to SM_ADVANCED_CREATE) gets its after
+ * create mode, and is invalidated if it has arrowheads.
+ */
+@extern method SplineGuardianClass, MSG_SG_SWITCH_TO_SPLINE_AFTER_CREATE_MODE
+{
+    SplineEndPointInfoParams seip;
+    Boolean none = FALSE;
+    optr ward = SplineGuardianWard(oself);
+
+    if (OptrToHandle(ward) != NullHandle)
+	none = @call ward::MSG_SPLINE_GET_ENDPOINT_INFO(&seip, GET_FIRST);
+    if (none) {
+	@call oself::MSG_GO_CLEAR_SANS_UNDO();
+	return;
+    }
+    pself = SplineGuardianInstOf(oself);
+    if (pself->SGI_splineMode > SM_ADVANCED_CREATE)
+	return;
+    @call oself::MSG_SG_SET_SPLINE_MODE(pself->SGI_splineAfterCreateMode);
+    if (GrObjGetLineInfo(oself) & (GOLAIR_ARROWHEAD_ON_START |
+				   GOLAIR_ARROWHEAD_ON_END))
+	@call oself::MSG_GO_INVALIDATE();
+}
+
+/***********************************************************************
+ *		SplineGuardianSetSplineCreateAndAfterCreateModes
+ ***********************************************************************/
+@extern method SplineGuardianClass,
+	MSG_SG_SET_SPLINE_CREATE_AND_AFTER_CREATE_MODES
+{
+    (void) oself;
+    pself->SGI_splineCreateMode = createMode;
+    pself->SGI_splineAfterCreateMode = afterCreateMode;
+}
+
+/***********************************************************************
+ *		SplineGuardianSetSplineMode
+ ***********************************************************************
+ * The mode stored, then given to the ward.
+ */
+@extern method SplineGuardianClass, MSG_SG_SET_SPLINE_MODE
+{
+    pself->SGI_splineMode = mode;
+    @call oself::MSG_GOVG_UPDATE_VIS_WARD_WITH_STORED_DATA();
+}
+
+@extern method SplineGuardianClass, MSG_GOVG_UPDATE_VIS_WARD_WITH_STORED_DATA
+{
+    optr ward = SplineGuardianWard(oself);
+
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_SET_MODE(pself->SGI_splineMode);
+}
+
+/***********************************************************************
+ *		SplineGuardianUpdateEditGrabWithStoredData
+ ***********************************************************************
+ * The edit grab gets this object's mode, create and after create
+ * modes.
+ */
+@extern method SplineGuardianClass,
+	MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA
+{
+    optr edit = GrObjGetEditOD(OptrToHandle(oself));
+    byte mode = pself->SGI_splineMode;
+    byte createMode = pself->SGI_splineCreateMode;
+    byte afterCreateMode = pself->SGI_splineAfterCreateMode;
+
+    if (OptrToHandle(edit) == NullHandle)
+	return;
+    @send edit::MSG_SG_SET_SPLINE_MODE(mode);
+    @send edit::MSG_SG_SET_SPLINE_CREATE_AND_AFTER_CREATE_MODES(createMode,
+							     afterCreateMode);
+}
+
+/***********************************************************************
+ *		SplineGuardianGenerateSplineNotify
+ ***********************************************************************
+ * MSG_SG_GENERATE_SPLINE_NOTIFY (from the ward): nothing for an
+ * invalid object; relayed: back to the ward; else the body combines
+ * the selection.
+ */
+@extern method SplineGuardianClass, MSG_SG_GENERATE_SPLINE_NOTIFY
+{
+    optr body;
+    optr ward;
+
+    if (pself->GOI_optFlags & GOOF_GROBJ_INVALID)
+	return;
+    if (params->SGNP_sendFlags & SNSF_RELAYED_TO_LIKE_OBJECTS) {
+	ward = SplineGuardianWard(oself);
+	if (OptrToHandle(ward) != NullHandle)
+	    @send ward::MSG_SPLINE_GENERATE_NOTIFY(params);
+	return;
+    }
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) != NullHandle)
+	@send body::MSG_GB_GENERATE_SPLINE_NOTIFY(params);
+}
+
+/***********************************************************************
+ *		SplineGuardianSendUINotification
+ ***********************************************************************
+ * After the superclass: a valid spline tells the ward to notify all
+ * on a selection change.
+ */
+@extern method SplineGuardianClass, MSG_GO_SEND_UI_NOTIFICATION
+{
+    SplineGenerateNotifyParams sgnp;
+    optr ward;
+
+    @callsuper();
+    pself = SplineGuardianInstOf(oself);
+    if (pself->GOI_optFlags & GOOF_GROBJ_INVALID)
+	return;
+    if (!(notifications & GOUINT_SELECT))
+	return;
+    memset(&sgnp, 0, sizeof(sgnp));
+    sgnp.SGNP_notificationFlags = SG_ALL_NOTIFY_FLAGS;
+    sgnp.SGNP_sendFlags = SNSF_UPDATE_APP_TARGET_GCN_LISTS;
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_GENERATE_NOTIFY(&sgnp);
+}
+
+/***********************************************************************
+ *		SplineGuardianLostSelectionList
+ ***********************************************************************
+ * Null status to the spline controllers, then the superclass.
+ */
+@extern method SplineGuardianClass, MSG_GO_LOST_SELECTION_LIST
+{
+    SplineGenerateNotifyParams sgnp;
+    optr ward;
+
+    (void) pself;
+    memset(&sgnp, 0, sizeof(sgnp));
+    sgnp.SGNP_notificationFlags = SG_ALL_NOTIFY_FLAGS;
+    sgnp.SGNP_sendFlags = SNSF_UPDATE_APP_TARGET_GCN_LISTS |
+			  SNSF_NULL_STATUS | SNSF_SEND_ONLY |
+			  SNSF_RELAYED_TO_LIKE_OBJECTS;
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_GENERATE_NOTIFY(&sgnp);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SplineGuardianCombineSelectionStateNotificationData
+ ***********************************************************************
+ * After the superclass: GSSF_SPLINE_SELECTED (if the block can be
+ * locked).
+ */
+@extern method SplineGuardianClass,
+	MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+{
+    Boolean r;
+    GrObjNotifySelectionStateChange *n;
+
+    (void) pself;
+    r = @callsuper();
+    n = MemLock(change);
+    if (n == NULL)
+	return r;
+    n->GONSSC_selectionState.GSS_flags |= GSSF_SPLINE_SELECTED;
+    MemUnlock(change);
+    return r;
+}
+
+/***********************************************************************
+ *		SplineGuardianGetBoundingRectDWFixed
+ ***********************************************************************
+ * The bounds of the drawn path (the superclass if invalid or if the
+ * rectangle bounds will do), plus the line width.
+ */
+@extern method SplineGuardianClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    if ((pself->GOI_optFlags & GOOF_GROBJ_INVALID) ||
+	GrObjCheckForOptimizedBoundsCalc(oself, retValue))
+	@callsuper();
+    else
+	GrObjGetBoundingRectDWFixedFromPath(oself, retValue);
+    GrObjAdjustRectDWFixedByLineWidth(oself, &retValue->BRD_rect);
+}
+
+@extern method SplineGuardianClass,
+	MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT
+{
+    (void) pself;
+    if (!GrObjGetDWFSelectionHandleBoundsForTrivialRejectProblems(oself,
+								  retValue))
+	@callsuper();
+}
+
+/***********************************************************************
+ *		SplineGuardianGainedTargetExcl
+ ***********************************************************************
+ * The ward's size recalculated first.
+ */
+@extern method SplineGuardianClass, MSG_META_GAINED_TARGET_EXCL
+{
+    optr ward = SplineGuardianWard(oself);
+
+    (void) pself;
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_RECALC_SIZE(RSA_CHOOSE_OWN_SIZE,
+					RSA_CHOOSE_OWN_SIZE);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SplineGuardianRuleLargeStartSelectForWard
+ ***********************************************************************
+ * Past the create modes the point only sets the ruler's reference.
+ */
+@extern method SplineGuardianClass,
+	MSG_GOVG_RULE_LARGE_START_SELECT_FOR_WARD
+{
+    optr ruler;
+
+    if (pself->SGI_splineMode <= SM_ADVANCED_CREATE) {
+	@callsuper();
+	return;
+    }
+    ruler = GrObjGetRulerOD(OptrToHandle(oself));
+    if (OptrToHandle(ruler) != NullHandle)
+	@call ruler::MSG_VIS_RULER_RULE_LARGE_PTR(&data->GOMD_point,
+				VRCS_OVERRIDE | VRCS_SET_REFERENCE);
+}
+
+/***********************************************************************
+ *		SplineGuardianGetTransferBlockFromVisWard
+ ***********************************************************************
+ * The ward's transfer format in a VM block of the transfer file; the
+ * block as the identifier (block:0).
+ */
+@extern method SplineGuardianClass,
+	MSG_GOVG_GET_TRANSFER_BLOCK_FROM_VIS_WARD
+{
+    VMBlockHandle block = 0;
+    optr ward = SplineGuardianWard(oself);
+
+    (void) pself;
+    if (OptrToHandle(ward) != NullHandle)
+	block = @call ward::MSG_SPLINE_CREATE_TRANSFER_FORMAT(
+						params->GTP_vmFile);
+    return (VMChain) ((dword) block << 16);
+}
+
+/***********************************************************************
+ *		SplineGuardianCreateWardWithTransfer
+ ***********************************************************************
+ * A ward in the block the body gives for one grobject, its data
+ * replaced from the VM block (id: block:0) of the transfer file.
+ */
+@extern method SplineGuardianClass, MSG_GOVG_CREATE_WARD_WITH_TRANSFER
+{
+    MemHandle block = NullHandle;
+    optr body, ward;
+
+    (void) pself;
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) != NullHandle)
+	block = @call body::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    ward = @call oself::MSG_GOVG_CREATE_VIS_WARD(block);
+    if (OptrToHandle(ward) != NullHandle)
+	(void) @call ward::MSG_SPLINE_REPLACE_WITH_TRANSFER_FORMAT(
+			params->GTP_vmFile, (VMBlockHandle) (id >> 16));
+    return ward;
+}
+
+/***********************************************************************
+ *		Drawing
+ ***********************************************************************
+ * Each through the OBJECT to VIS transform (left in the gstate, as the
+ * asm).  The area, the line (and arrowheads on an open spline), the
+ * background, the sprite and the handles.
+ */
+@extern method SplineGuardianClass, MSG_GO_DRAW_FG_AREA,
+	MSG_GO_DRAW_FG_AREA_HI_RES
+{
+    optr ward;
+
+    (void) pself;
+    (void) message;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_DRAW_AREA_ONLY(gstate);
+}
+
+/* the arrowhead at the first (GET_FIRST) or last point, if the line
+ * attributes want one there */
+static void
+SplineGuardianDrawArrowhead(optr oself, GStateHandle gstate,
+			    GrObjLineAttrInfoRecord info,
+			    GrObjLineAttrInfoRecord bit,
+			    GetEndpointType which)
+{
+    SplineEndPointInfoParams seip;
+    optr ward;
+
+    ECSplineGuardianCheckLMemObject(oself);
+    if (!(info & bit))
+	return;
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) == NullHandle)
+	return;
+    if (@call ward::MSG_SPLINE_GET_ENDPOINT_INFO(&seip, which))
+	return;
+    GrObjDrawArrowhead(oself, gstate, seip.SEIP_endPoint.P_x,
+		       seip.SEIP_endPoint.P_y, seip.SEIP_adjacentPoint.P_x,
+		       seip.SEIP_adjacentPoint.P_y);
+}
+
+@extern method SplineGuardianClass, MSG_GO_DRAW_FG_LINE,
+	MSG_GO_DRAW_FG_LINE_HI_RES, MSG_GO_DRAW_CLIP_AREA,
+	MSG_GO_DRAW_CLIP_AREA_HI_RES, MSG_GO_DRAW_QUICK_VIEW
+{
+    GrObjLineAttrInfoRecord info;
+    optr ward;
+
+    (void) pself;
+    (void) message;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) == NullHandle)
+	return;
+    @send ward::MSG_SPLINE_DRAW_LINE_ONLY(gstate);
+    if (@call ward::MSG_SPLINE_GET_CLOSED_STATE())
+	return;
+    info = GrObjGetLineInfo(oself);
+    SplineGuardianDrawArrowhead(oself, gstate, info,
+				GOLAIR_ARROWHEAD_ON_START, GET_FIRST);
+    SplineGuardianDrawArrowhead(oself, gstate, info,
+				GOLAIR_ARROWHEAD_ON_END, GET_LAST);
+}
+
+@extern method SplineGuardianClass, MSG_GO_DRAW_BG_AREA,
+	MSG_GO_DRAW_BG_AREA_HI_RES
+{
+    optr ward;
+
+    (void) pself;
+    (void) message;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_DRAW_USING_PASSED_GSTATE_ATTRIBUTES(gstate);
+}
+
+@extern method SplineGuardianClass, MSG_GO_DRAW_SPRITE_LINE,
+	MSG_GO_DRAW_SPRITE_LINE_HI_RES
+{
+    optr ward;
+
+    (void) pself;
+    (void) message;
+    (void) @call oself::MSG_GOVG_APPLY_SPRITE_OBJECT_TO_VIS_TRANSFORM(
+								gstate);
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_DRAW_LINE_ONLY(gstate);
+}
+
+@extern method SplineGuardianClass, MSG_GO_DRAW_HANDLES_RAW
+{
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    GrSaveTransform(gstate);
+    (void) GrObjApplyNormalTransform(oself, gstate);
+    GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+    ward = SplineGuardianWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_SPLINE_DRAW_EVERYTHING_ELSE(gstate);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		SplineGuardianEvaluatePARENTPointForEdit
+ ***********************************************************************
+ * The selection rating; none if the object may not be edited, and an
+ * unedited spline rated only low is not edited either.
+ */
+@extern method SplineGuardianClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_EDIT
+{
+    @call oself::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(retVal, point);
+    if (!GrObjCanEdit(oself)) {
+	retVal->EPRAN_rating = EVALUATE_NONE;
+	return;
+    }
+    pself = SplineGuardianInstOf(oself);
+    if (!(pself->GOI_tempState & GOTM_EDITED) &&
+	retVal->EPRAN_rating == EVALUATE_LOW)
+	retVal->EPRAN_rating = EVALUATE_NONE;
+}
+
+/***********************************************************************
+ *		SplineGuardianEvaluatePARENTPointForSelection
+ ***********************************************************************
+ * The PARENT point in the ward's VIS coordinates, rounded, hit-tested
+ * by the spline: on an anchor, control point or segment it is on the
+ * line, elsewhere inside (the area attributes decide); inside only the
+ * vis bounds rates low; nothing hit (or no ward) none.  The selection
+ * lock is noted.
+ */
+@extern method SplineGuardianClass,
+	MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION
+{
+    PointWWFixed pt, vis;
+    GStateHandle gstate;
+    SplineHitDetectParams shdp;
+    EvaluatePositionNotes notes = 0;
+    EvaluatePositionRating rating = EVALUATE_NONE;
+    optr ward;
+
+    (void) pself;
+    if (GrObjConvertNormalPARENTToWWFOBJECT(oself, point, &pt)) {
+	gstate = GrCreateState(0);
+	GrObjVisGuardianOptApplyOBJECTToVISTransform(oself, gstate);
+	GrUntransformWWFixed(gstate, GrObjWWFAsDWord(pt.PF_x),
+			     GrObjWWFAsDWord(pt.PF_y), &vis);
+	GrDestroyState(gstate);
+	shdp.SHDP_selectType = SST_NONE;
+	ward = SplineGuardianWard(oself);
+	if (OptrToHandle(ward) != NullHandle)
+	    @call ward::MSG_SPLINE_HIT_DETECT(&shdp,
+				(word) GrObjRoundWWF(vis.PF_x),
+				(word) GrObjRoundWWF(vis.PF_y));
+	switch (shdp.SHDP_selectType) {
+	case SST_NONE:
+	    break;
+	case SST_INSIDE_VIS_BOUNDS:
+	    rating = EVALUATE_LOW;
+	    break;
+	case SST_SEGMENT:
+	case SST_ANCHOR_POINT:
+	case SST_CONTROL_POINT:
+	    rating = GrObjGlobalCompleteHitDetectionWithAreaAttrCheck(oself,
+							FALSE, &notes);
+	    break;
+	default:
+	    rating = GrObjGlobalCompleteHitDetectionWithAreaAttrCheck(oself,
+							TRUE, &notes);
+	    break;
+	}
+    }
+    if (SplineGuardianInstOf(oself)->GOI_locks & GOL_SELECT)
+	notes |= EPN_SELECTION_LOCK_SET;
+    retVal->EPRAN_rating = rating;
+    retVal->EPRAN_notes = notes;
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECSplineGuardianCheckLMemObject
+ ***********************************************************************/
+static void
+ECSplineGuardianCheckLMemObject(optr oself)
+{
+    ECCheckLMemObject(oself);
+    EC_ERROR_IF(!ObjIsObjectInClass(oself,
+				    (ClassStruct *) &SplineGuardianClass),
+		OBJECT_NOT_A_DRAW_OBJECT);
+}
+#endif

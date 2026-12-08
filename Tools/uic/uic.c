@@ -495,6 +495,14 @@ ParseArgs(int argc, char **argv)
 		    int need = ((argStringPtr-argString) +
 				strlen(argv[ac]) + 2);
 
+		    if (argv[ac][1] == 'I') {
+			/* (uic -g: where to look up the characters of a
+			 * moniker of data, char.def) */
+			extern void GocOption(int option, char *arg);
+
+			GocOption('I', argv[ac] + 2);
+		    }
+
 		    if (need > argStringLen)
 		    {
 			int asl = argStringPtr-argString;

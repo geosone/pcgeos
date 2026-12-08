@@ -1,0 +1,316 @@
+/*
+ * bodyAlign.goc -- after bodyAlign.asm: MSG_GB_ALIGN_SELECTED_GROBJS,
+ * aligning and distributing the selected objects (AlignParams to each
+ * through MSG_GO_ALIGN).
+ *
+ * Distributing sorts the selected objects: the sortable array
+ * (bodySortableArray.goc) takes the place of the selection array while
+ * it exists (MSG_GB_CREATE_SORTABLE_ARRAY ... _DESTROY_SORTABLE_ARRAY).
+ * The keys are offsets in the host's PointDWFixed / RectDWFixed.
+ */
+@include "grobjInt.goh"
+
+/* GBASOFlags */
+#define GBASOF_CALCULATED_SUMMED_DIMENSIONS	0x02
+#define GBASOF_CREATED_SORTABLE_ARRAY		0x01
+
+/* the asm's locals (GrObjBodyAlignSelectedGrObjs; NeedDoubleSort and
+ * CreateAndSortArrayCommon took them with .enter inherit) */
+typedef struct {
+    RectDWFixed		AL_selectedBounds;
+    AlignParams		AL_alignParams;
+    byte		AL_localFlags;
+    RectDWFixed		AL_objectBounds;
+    PointDWFixed	AL_objectCenter;
+    union {
+	RectDWFixed	AL_summedRect;	/* (the message's parameter) */
+	PointDWFixed	AL_summed;	/* (what it writes) */
+    } AL_summedDimensions;
+    word		AL_numSelectedGrObjs;
+} AlignLocals;
+
+/* *res = *dividend / (number of selected objects - 1) (the asm's
+ * GrSDivDWFbyWWF with bx.ax = n - 1, 0) */
+static void
+AlignDivideByIntervals(const AlignLocals *l, const DWFixed *dividend,
+		       DWFixed *res)
+{
+    WWFixed divisor;
+
+    divisor.WWF_frac = 0;
+    divisor.WWF_int = (sword) (l->AL_numSelectedGrObjs - 1);
+    GrSDivDWFbyWWF(dividend, &divisor, res);
+}
+
+/* (a + b) / 2 as the asm's adddwf, sardwf on 48 bits */
+static void
+AlignMidpoint(DWFixed *res, const DWFixed *a, const DWFixed *b)
+{
+    DWFixed sum;
+
+    GrObjDWFFromI(&sum, GrObjDWFToI(a) + GrObjDWFToI(b));
+    GrObjDWFFromI(res, GrObjDWFToI(&sum) / 2 -
+			((GrObjDWFToI(&sum) < 0 && (GrObjDWFToI(&sum) & 1)) ?
+			 1 : 0));
+}
+
+/* a - b (subdwf) */
+static void
+AlignSub(DWFixed *res, const DWFixed *a, const DWFixed *b)
+{
+    *res = *a;
+    GrObjDWFSub(res, b);
+}
+
+/*
+ * CreateAndSortArrayCommon: the sortable array made, filled with msg
+ * (MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS or ..._GO_DWF_BOUNDS) by
+ * the key at keyOffset, and sorted.
+ */
+static void
+CreateAndSortArrayCommon(optr body, AlignLocals *l, word keyOffset,
+			 Message msg)
+{
+    @call body::MSG_GB_CREATE_SORTABLE_ARRAY();
+    @call body::{MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS}(msg)(
+		keyOffset);
+    @call body::MSG_GB_SORT_SORTABLE_ARRAY();
+    l->AL_localFlags |= GBASOF_CREATED_SORTABLE_ARRAY;
+}
+
+/*
+ * NeedDoubleSort: the array is sorted for x already: the x alignment is
+ * done now (the y bits cleared from the AlignType), then the array is
+ * emptied, filled again by the y key (keyOffset, msg) and sorted; the
+ * AlignType left with the y bits only.
+ */
+static void
+NeedDoubleSort(optr body, AlignLocals *l, word keyOffset, Message msg)
+{
+    AlignType type = l->AL_alignParams.AP_type;
+    optr array;
+
+    l->AL_alignParams.AP_type = type & ~(AT_ALIGN_Y | AT_DISTRIBUTE_Y);
+    GrObjBodySendToSelectedGrObjs(body,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_ALIGN, &l->AL_alignParams));
+
+    if (!GrObjBodySelectionArrayLock(body, &array)) {
+	ChunkArrayZero(array);
+	MemUnlock(OptrToHandle(array));
+    }
+
+    @call body::{MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS}(msg)(
+		keyOffset);
+    @call body::MSG_GB_SORT_SORTABLE_ARRAY();
+
+    l->AL_alignParams.AP_type = type & ~(AT_ALIGN_X | AT_DISTRIBUTE_X);
+}
+
+/* the sortable array for y: sorted again if x made one */
+static void
+AlignSortForY(optr body, AlignLocals *l, word keyOffset, Message msg)
+{
+    if (l->AL_localFlags & GBASOF_CREATED_SORTABLE_ARRAY)
+	NeedDoubleSort(body, l, keyOffset, msg);
+    else
+	CreateAndSortArrayCommon(body, l, keyOffset, msg);
+}
+
+/* the x part */
+static void
+AlignX(optr body, AlignLocals *l)
+{
+    AlignParams *ap = &l->AL_alignParams;
+    byte clrw = ap->AP_type & AT_CLRW;
+    DWFixed d;
+
+    if (!clrw) {
+	if (!(ap->AP_type & AT_DISTRIBUTE_X)) {
+	    /* center = (right + left) / 2 */
+	    AlignMidpoint(&ap->AP_x, &l->AL_selectedBounds.RDWF_right,
+			  &l->AL_selectedBounds.RDWF_left);
+	    return;
+	}
+	/* centers distributed from the first to the last */
+	CreateAndSortArrayCommon(body, l, offsetof(PointDWFixed, PDF_x),
+		MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS);
+	@call body::MSG_GB_GET_CENTER_OF_FIRST_SELECTED_GROBJ(
+		&l->AL_objectCenter);
+	ap->AP_x = l->AL_objectCenter.PDF_x;
+	@call body::MSG_GB_GET_CENTER_OF_LAST_SELECTED_GROBJ(
+		&l->AL_objectCenter);
+	AlignSub(&d, &l->AL_objectCenter.PDF_x, &ap->AP_x);
+	AlignDivideByIntervals(l, &d, &ap->AP_spacingX);
+	return;
+    }
+
+    if (clrw == (CLRW_RIGHT << AT_CLRW_OFFSET)) {
+	if (!(ap->AP_type & AT_DISTRIBUTE_X)) {
+	    ap->AP_x = l->AL_selectedBounds.RDWF_right;
+	    return;
+	}
+	/* sorted by the right bounds */
+	CreateAndSortArrayCommon(body, l, offsetof(RectDWFixed, RDWF_right),
+		MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_DWF_BOUNDS);
+	@call body::MSG_GB_GET_DWF_BOUNDS_OF_FIRST_SELECTED_GROBJ(
+		&l->AL_objectBounds);
+	ap->AP_x = l->AL_objectBounds.RDWF_right;
+	AlignSub(&d, &l->AL_objectBounds.RDWF_right,
+		 &l->AL_selectedBounds.RDWF_right);
+	GrObjDWFNeg(&d);
+	AlignDivideByIntervals(l, &d, &ap->AP_spacingX);
+	return;
+    }
+
+    if (clrw != (CLRW_LEFT << AT_CLRW_OFFSET)) {
+	/* by width: sorted by the centers, from the first's left */
+	CreateAndSortArrayCommon(body, l, offsetof(PointDWFixed, PDF_x),
+		MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS);
+	@call body::MSG_GB_GET_DWF_BOUNDS_OF_FIRST_SELECTED_GROBJ(
+		&l->AL_objectBounds);
+	ap->AP_x = l->AL_objectBounds.RDWF_left;
+	if (!(ap->AP_type & AT_DISTRIBUTE_X))
+	    return;
+	/* the space left over by the summed widths */
+	@call body::MSG_GB_GET_SUMMED_DWF_DIMENSIONS_OF_SELECTED_GROBJS(
+		&l->AL_summedDimensions.AL_summedRect);
+	l->AL_localFlags |= GBASOF_CALCULATED_SUMMED_DIMENSIONS;
+	AlignSub(&d, &l->AL_selectedBounds.RDWF_right,
+		 &l->AL_selectedBounds.RDWF_left);
+	GrObjDWFSub(&d, &l->AL_summedDimensions.AL_summed.PDF_x);
+	AlignDivideByIntervals(l, &d, &ap->AP_spacingX);
+	return;
+    }
+
+    /* left */
+    ap->AP_x = l->AL_selectedBounds.RDWF_left;
+    if (!(ap->AP_type & AT_DISTRIBUTE_X))
+	return;
+    CreateAndSortArrayCommon(body, l, offsetof(RectDWFixed, RDWF_left),
+		MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_DWF_BOUNDS);
+    @call body::MSG_GB_GET_DWF_BOUNDS_OF_LAST_SELECTED_GROBJ(
+		&l->AL_objectBounds);
+    AlignSub(&d, &l->AL_objectBounds.RDWF_left,
+	     &l->AL_selectedBounds.RDWF_left);
+    AlignDivideByIntervals(l, &d, &ap->AP_spacingX);
+}
+
+/* the y part */
+static void
+AlignY(optr body, AlignLocals *l)
+{
+    AlignParams *ap = &l->AL_alignParams;
+    byte ctbh = ap->AP_type & AT_CTBH;
+    DWFixed d;
+
+    if (!ctbh) {
+	if (!(ap->AP_type & AT_DISTRIBUTE_Y)) {
+	    AlignMidpoint(&ap->AP_y, &l->AL_selectedBounds.RDWF_bottom,
+			  &l->AL_selectedBounds.RDWF_top);
+	    return;
+	}
+	AlignSortForY(body, l, offsetof(PointDWFixed, PDF_y),
+		      MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS);
+	@call body::MSG_GB_GET_CENTER_OF_FIRST_SELECTED_GROBJ(
+		&l->AL_objectCenter);
+	ap->AP_y = l->AL_objectCenter.PDF_y;
+	@call body::MSG_GB_GET_CENTER_OF_LAST_SELECTED_GROBJ(
+		&l->AL_objectCenter);
+	AlignSub(&d, &l->AL_objectCenter.PDF_y, &ap->AP_y);
+	AlignDivideByIntervals(l, &d, &ap->AP_spacingY);
+	return;
+    }
+
+    if (ctbh == (CTBH_BOTTOM << AT_CTBH_OFFSET)) {
+	if (!(ap->AP_type & AT_DISTRIBUTE_Y)) {
+	    ap->AP_y = l->AL_selectedBounds.RDWF_bottom;
+	    return;
+	}
+	AlignSortForY(body, l, offsetof(RectDWFixed, RDWF_bottom),
+		      MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_DWF_BOUNDS);
+	@call body::MSG_GB_GET_DWF_BOUNDS_OF_FIRST_SELECTED_GROBJ(
+		&l->AL_objectBounds);
+	ap->AP_y = l->AL_objectBounds.RDWF_bottom;
+	AlignSub(&d, &l->AL_objectBounds.RDWF_bottom,
+		 &l->AL_selectedBounds.RDWF_bottom);
+	GrObjDWFNeg(&d);
+	AlignDivideByIntervals(l, &d, &ap->AP_spacingY);
+	return;
+    }
+
+    if (ctbh != (CTBH_TOP << AT_CTBH_OFFSET)) {
+	/* by height */
+	AlignSortForY(body, l, offsetof(PointDWFixed, PDF_y),
+		      MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_CENTERS);
+	@call body::MSG_GB_GET_DWF_BOUNDS_OF_FIRST_SELECTED_GROBJ(
+		&l->AL_objectBounds);
+	ap->AP_y = l->AL_objectBounds.RDWF_top;
+	if (!(ap->AP_type & AT_DISTRIBUTE_Y))
+	    return;
+	if (!(l->AL_localFlags & GBASOF_CALCULATED_SUMMED_DIMENSIONS))
+	    @call body::MSG_GB_GET_SUMMED_DWF_DIMENSIONS_OF_SELECTED_GROBJS(
+			&l->AL_summedDimensions.AL_summedRect);
+	AlignSub(&d, &l->AL_selectedBounds.RDWF_bottom,
+		 &l->AL_selectedBounds.RDWF_top);
+	GrObjDWFSub(&d, &l->AL_summedDimensions.AL_summed.PDF_y);
+	AlignDivideByIntervals(l, &d, &ap->AP_spacingY);
+	return;
+    }
+
+    /* top */
+    ap->AP_y = l->AL_selectedBounds.RDWF_top;
+    if (!(ap->AP_type & AT_DISTRIBUTE_Y))
+	return;
+    AlignSortForY(body, l, offsetof(RectDWFixed, RDWF_top),
+		  MSG_GB_FILL_SORTABLE_ARRAY_USING_GO_DWF_BOUNDS);
+    @call body::MSG_GB_GET_DWF_BOUNDS_OF_LAST_SELECTED_GROBJ(
+		&l->AL_objectBounds);
+    AlignSub(&d, &l->AL_objectBounds.RDWF_top,
+	     &l->AL_selectedBounds.RDWF_top);
+    AlignDivideByIntervals(l, &d, &ap->AP_spacingY);
+}
+
+/***********************************************************************
+ *		GrObjBodyAlignSelectedGrObjs
+ ***********************************************************************/
+@extern method GrObjBodyClass, MSG_GB_ALIGN_SELECTED_GROBJS
+{
+    AlignLocals l;
+    optr array;
+    word count;
+
+    (void) pself;
+    memset(&l, 0, sizeof(l));
+    l.AL_alignParams.AP_type = type;
+
+    if (type & (AT_DISTRIBUTE_X | AT_DISTRIBUTE_Y)) {
+	if (GrObjBodySelectionArrayLock(oself, &array)) {
+	    EC_ERROR(GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND);
+	    return;
+	}
+	count = (word) ChunkArrayGetCount(array);
+	MemUnlock(OptrToHandle(array));
+	if (!count)
+	    return;
+	l.AL_numSelectedGrObjs = count;
+    } else if (!(type & (AT_ALIGN_X | AT_ALIGN_Y)))
+	return;
+
+    l.AL_localFlags = 0;
+    @call oself::MSG_GB_GET_DWF_BOUNDS_OF_SELECTED_GROBJS(
+		&l.AL_selectedBounds);
+
+    if (l.AL_alignParams.AP_type & (AT_ALIGN_X | AT_DISTRIBUTE_X))
+	AlignX(oself, &l);
+    if (l.AL_alignParams.AP_type & (AT_ALIGN_Y | AT_DISTRIBUTE_Y))
+	AlignY(oself, &l);
+
+    /* every object to the align point */
+    GrObjGlobalStartUndoChainNoText(oself);
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_ALIGN, &l.AL_alignParams));
+    GrObjGlobalEndUndoChain();
+
+    if (l.AL_localFlags & GBASOF_CREATED_SORTABLE_ARRAY)
+	@call oself::MSG_GB_DESTROY_SORTABLE_ARRAY();
+}

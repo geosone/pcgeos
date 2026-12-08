@@ -1,0 +1,326 @@
+/*
+ * grobjSelectionList.goc -- after grobjSelectionList.asm: a grobject
+ * joining and leaving the body's selection list, matching the body's
+ * suspend count, and the routines that pass a message on to the
+ * selected grobjects (and the edit and mouse grabs) through the body.
+ */
+@include "grobjInt.goh"
+
+/* the asm's "mask GrObjUINotificationTypes": every notification */
+#define GROBJ_ALL_UI_NOTIFICATIONS \
+	(GOUINT_STYLE | GOUINT_AREA | GOUINT_LINE | GOUINT_GROBJ_SELECT | \
+	 GOUINT_STYLE_SHEET | GOUINT_SELECT)
+
+/***********************************************************************
+ *		GrObjCanSelect
+ ***********************************************************************
+ * TRUE (the asm's carry) if the object may be selected: no select or
+ * show lock, not the attribute manager, added to the body, not in a
+ * group, valid, and an instruction only while the body draws them.
+ */
+static Boolean
+GrObjCanSelect(optr oself)
+{
+    GrObjInstance *g;
+
+    ECGrObjCheckLMemObject(oself);
+    g = GrObjInstOf(oself);
+    if (g->GOI_locks & (GOL_SELECT | GOL_SHOW))
+	return FALSE;
+    if (g->GOI_optFlags & GOOF_ATTRIBUTE_MANAGER)
+	return FALSE;
+    if (!(g->GOI_optFlags & GOOF_ADDED_TO_BODY))
+	return FALSE;
+    if (g->GOI_optFlags & (GOOF_IN_GROUP | GOOF_GROBJ_INVALID))
+	return FALSE;
+    if (g->GOI_attrFlags & GOAF_INSTRUCTION) {
+	/* invisible instructions are not selectable: ask the body */
+	if (!(GrObjGetDrawFlagsFromBody(OptrToHandle(oself)) &
+	      GODF_DRAW_INSTRUCTIONS))
+	    return FALSE;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjBecomeSelected
+ ***********************************************************************
+ * MSG_GO_BECOME_SELECTED: to the body's selection list (if it may be
+ * selected and is not already); with HUM_NOW the handles are drawn when
+ * the object is selected now.  An object that may not be selected
+ * undraws its handles (clears GOTM_TEMP_HANDLES of the pointer's drag
+ * select).  Not kept: the asm tested the low byte of the caller's bp
+ * instead of hum (dl) when the object was selected already.
+ */
+@extern method GrObjClass, MSG_GO_BECOME_SELECTED
+{
+    optr body;
+
+    if (!GrObjCanSelect(oself)) {
+	@call oself::MSG_GO_UNDRAW_HANDLES(NullHandle);
+	return;
+    }
+    EC_ERROR_IF(hum > HUM_MANUAL, BAD_HANDLE_UPDATE_MODE);
+    if (!(pself->GOI_tempState & GOTM_SELECTED)) {
+	body = GrObjGetBodyOD(OptrToHandle(oself));
+	EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		    GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+	if (OptrToHandle(body) != NullHandle)
+	    @send body::MSG_GB_ADD_GROBJ_TO_SELECTION_LIST(oself, hum);
+    }
+
+    /* draw the handles now if asked and selected (also when it was
+     * selected already) */
+    if (hum != HUM_NOW)
+	return;
+    if (!(GrObjInstOf(oself)->GOI_tempState & GOTM_SELECTED))
+	return;
+    @call oself::MSG_GO_DRAW_HANDLES(NullHandle);
+}
+
+/***********************************************************************
+ *		GrObjGainedSelectionList
+ ***********************************************************************
+ * MSG_GO_GAINED_SELECTION_LIST: match the body's suspend count (the
+ * body passes MSG_META_SUSPEND/UNSUSPEND on to the selected objects),
+ * mark selected, undraw any sprite, draw the handles unless HUM_MANUAL,
+ * notify the UI and the action notification.
+ */
+@extern method GrObjClass, MSG_GO_GAINED_SELECTION_LIST
+{
+    EC_ERROR_IF(hum > HUM_MANUAL, BAD_HANDLE_UPDATE_MODE);
+
+    GrObjMatchSuspend(oself, MSG_META_SUSPEND);
+    GrObjChangeTempStateBits(oself, GOTM_SELECTED, 0);
+    @call oself::MSG_GO_UNDRAW_SPRITE(NullHandle);
+    if (hum != HUM_MANUAL)
+	@call oself::MSG_GO_DRAW_HANDLES(NullHandle);
+    GrObjOptSendUINotification(oself, GROBJ_ALL_UI_NOTIFICATIONS);
+    GrObjOptNotifyAction(oself, GOANT_SELECTED);
+}
+
+/***********************************************************************
+ *		GrObjLostSelectionList
+ ***********************************************************************
+ * MSG_GO_LOST_SELECTION_LIST: the UI notification (before the selected
+ * bit goes: it is not sent without it), GOTM_SELECTED and
+ * GOTM_SYS_TARGET cleared, the handles undrawn, the action
+ * notification, the body's suspend count undone.
+ */
+@extern method GrObjClass, MSG_GO_LOST_SELECTION_LIST
+{
+    GrObjOptSendUINotification(oself, GROBJ_ALL_UI_NOTIFICATIONS);
+    GrObjChangeTempStateBits(oself, 0, GOTM_SELECTED | GOTM_SYS_TARGET);
+    @call oself::MSG_GO_UNDRAW_HANDLES(NullHandle);
+    GrObjOptNotifyAction(oself, GOANT_UNSELECTED);
+    GrObjMatchSuspend(oself, MSG_META_UNSUSPEND);
+}
+
+/***********************************************************************
+ *		GrObjMatchSuspend
+ ***********************************************************************
+ * msg (MSG_META_SUSPEND or MSG_META_UNSUSPEND) to oself as many times
+ * as the body is suspended.
+ */
+void
+GrObjMatchSuspend(optr oself, Message msg)
+{
+    word count = GrObjGetSuspendCountFromBody(OptrToHandle(oself));
+
+    while (count != 0) {
+	CObjMessageP(MF_CALL, oself, msg, NULL, 0, NULL, 0);
+	count--;
+    }
+}
+
+/***********************************************************************
+ *		GrObjToggleSelection
+ ***********************************************************************
+ * MSG_GO_TOGGLE_SELECTION: unselect if selected, else select (HUM_NOW).
+ */
+@extern method GrObjClass, MSG_GO_TOGGLE_SELECTION
+{
+    if (pself->GOI_tempState & GOTM_SELECTED)
+	@call oself::MSG_GO_BECOME_UNSELECTED();
+    else
+	@call oself::MSG_GO_BECOME_SELECTED(HUM_NOW);
+}
+
+/***********************************************************************
+ *		GrObjIsGrObjSelected
+ ***********************************************************************
+ * TRUE (the asm's carry) if GOTM_SELECTED is set.  (No caller in the
+ * library; the asm exported it in grobjGlobal.def.)
+ */
+Boolean
+GrObjIsGrObjSelected(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    return (GrObjInstOf(oself)->GOI_tempState & GOTM_SELECTED) != 0;
+}
+
+/***********************************************************************
+ *		GrObjRemoveGrObjsFromSelectionList
+ ***********************************************************************
+ * MSG_GB_REMOVE_ALL_GROBJS_FROM_SELECTION_LIST to the body.
+ */
+void
+GrObjRemoveGrObjsFromSelectionList(optr oself)
+{
+    Boolean sent;
+
+    ECGrObjCheckLMemObject(oself);
+    sent = GrObjMessageToBody(OptrToHandle(oself), 0,
+			      MSG_GB_REMOVE_ALL_GROBJS_FROM_SELECTION_LIST,
+			      NULL, 0, NULL, 0);
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+}
+
+/***********************************************************************
+ *		GrObjBecomeUnselected
+ ***********************************************************************
+ * MSG_GO_BECOME_UNSELECTED: off the body's selection list if selected.
+ */
+@extern method GrObjClass, MSG_GO_BECOME_UNSELECTED
+{
+    ECGrObjCheckLMemObject(oself);
+    if (!(pself->GOI_tempState & GOTM_SELECTED))
+	return;
+    GrObjMessageToBody(OptrToHandle(oself), 0,
+		       MSG_GB_REMOVE_GROBJ_FROM_SELECTION_LIST, &oself,
+		       sizeof(oself), NULL, 0);
+}
+
+/***********************************************************************
+ *		GrObjGetBoundsOfSelectedGrObjs
+ ***********************************************************************
+ * MSG_GB_GET_BOUNDS_OF_SELECTED_GROBJS to the body into *bounds.
+ */
+void
+GrObjGetBoundsOfSelectedGrObjs(optr oself, RectDWord *bounds)
+{
+    optr body;
+
+    ECGrObjCheckLMemObject(oself);
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) != NullHandle)
+	@call body::MSG_GB_GET_BOUNDS_OF_SELECTED_GROBJS(bounds);
+}
+
+/***********************************************************************
+ *		GrObjSendToSelectedGrObjs
+ ***********************************************************************
+ * m as a GrObjClass classed event to the selected grobjects through the
+ * body; without a body the event is freed.
+ */
+void
+GrObjSendToSelectedGrObjs(optr oself, const GrObjMessage *m)
+{
+    EventHandle event;
+    optr body;
+
+    ECGrObjCheckLMemObject(oself);
+    event = GrObjCreateGrObjClassedEvent(m);
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    if (OptrToHandle(body) == NullHandle) {
+	ObjFreeMessage(event);
+	return;
+    }
+    @send body::MSG_GB_SEND_CLASSED_EVENT_TO_SELECTED_GROBJS(event);
+}
+
+/***********************************************************************
+ *		GrObjSendToSelectedGrObjsShareData
+ ***********************************************************************
+ * m to every selected grobject with the one parameter structure (see
+ * the proto's note 3): MSG_GB_SEND_TO_SELECTED_GROBJS_SHARE_DATA,
+ * called so the parameters stay valid until all had them.
+ */
+void
+GrObjSendToSelectedGrObjsShareData(optr oself, const GrObjMessage *m)
+{
+    optr body;
+
+    ECGrObjCheckLMemObject(oself);
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    if (OptrToHandle(body) == NullHandle)
+	return;
+    @call body::MSG_GB_SEND_TO_SELECTED_GROBJS_SHARE_DATA(m->GOMD_message,
+							   m->GOMD_params,
+							   m->GOMD_paramSize);
+}
+
+/***********************************************************************
+ *		GrObjSendToSelectedGrObjsAndEdit
+ ***********************************************************************
+ * m to the selected grobjects and the edit grab (mf: the asm's di for
+ * the edit grab).  (No caller in the library; grobjGlobal.def.)
+ */
+void
+GrObjSendToSelectedGrObjsAndEdit(optr oself, MessageFlags mf,
+				 const GrObjMessage *m)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjSendToSelectedGrObjs(oself, m);
+    GrObjMessageToEdit(OptrToHandle(oself), mf, m);
+}
+
+/***********************************************************************
+ *		GrObjSendToSelectedGrObjsAndEditAndMouseGrab
+ ***********************************************************************
+ * m to the selected grobjects, the edit grab and the mouse grab (mf for
+ * the last two).
+ */
+static void
+GrObjSendToSelectedGrObjsAndEditAndMouseGrab(optr oself, MessageFlags mf,
+					     const GrObjMessage *m)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjSendToSelectedGrObjs(oself, m);
+    GrObjMessageToEdit(OptrToHandle(oself), mf, m);
+    GrObjMessageToMouseGrab(OptrToHandle(oself), mf, m);
+}
+
+/***********************************************************************
+ *		GrObjSendToSelectedGrObjsAndEditAndMouseGrabSuspended
+ ***********************************************************************
+ * The same between MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND and
+ * MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS to the body (all sent; the
+ * callers passed di = 0).
+ */
+void
+GrObjSendToSelectedGrObjsAndEditAndMouseGrabSuspended(optr oself,
+						const GrObjMessage *m)
+{
+    MemHandle block = OptrToHandle(oself);
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjMessageToBody(block, 0, MSG_GB_IGNORE_UNDO_ACTIONS_AND_SUSPEND,
+		       NULL, 0, NULL, 0);
+    GrObjSendToSelectedGrObjsAndEditAndMouseGrab(oself, 0, m);
+    GrObjMessageToBody(block, 0, MSG_GB_UNSUSPEND_AND_ACCEPT_UNDO_ACTIONS,
+		       NULL, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *		GrObjGetNumSelectedGrObjs
+ ***********************************************************************
+ * MSG_GB_GET_NUM_SELECTED_GROBJS of the body (0 without a body).  (No
+ * caller in the library; grobjGlobal.def.)
+ */
+word
+GrObjGetNumSelectedGrObjs(optr oself)
+{
+    optr body;
+
+    ECGrObjCheckLMemObject(oself);
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) == NullHandle)
+	return 0;
+    return @call body::MSG_GB_GET_NUM_SELECTED_GROBJS();
+}

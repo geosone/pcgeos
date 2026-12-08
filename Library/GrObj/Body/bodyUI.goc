@@ -1,0 +1,531 @@
+/*
+ * bodyUI.goc -- after bodyUI.asm: the body's notifications of the UI
+ * controllers: the attributes of the selected grobjects (style, area,
+ * gradient, line, selection state, style sheet) combined into
+ * notification blocks, the edit menu, the text and spline
+ * notifications, the instruction flags, and which clipboard formats
+ * the body can paste.
+ *
+ * Port32: ThreadBorrowStackSpace is not needed (no stack borrowing).
+ */
+@include "grobjInt.goh"
+
+/* the asm's BooleanByte values (not in the C headers) */
+#ifndef BB_TRUE
+#define BB_TRUE		0xff
+#define BB_FALSE	0
+#endif
+
+/*
+ * The notifications of MSG_GB_UPDATE_UI_CONTROLLERS, one per
+ * GrObjUINotificationTypes bit from the top (GOUINT_STYLE, _AREA,
+ * _LINE, _GROBJ_SELECT, _STYLE_SHEET): the combine message, the size
+ * of the block, the initial flags (a word) and where they go.
+ */
+static const GrObjNotificationTableEntry GrObjNotificationTable[] = {
+    {MSG_GO_COMBINE_STYLE_NOTIFICATION_DATA,
+     sizeof(NotifyStyleChange),
+     CA_NULL_ELEMENT,
+     offsetof(NotifyStyleChange, NSC_styleToken),
+     GAGCNLT_APP_TARGET_NOTIFY_STYLE_GROBJ_CHANGE,
+     GWNT_STYLE_CHANGE},
+    {MSG_GO_COMBINE_AREA_NOTIFICATION_DATA,
+     sizeof(GrObjNotifyAreaAttrChange),
+     GOBAAD_FIRST_RECIPIENT,
+     offsetof(GrObjNotifyAreaAttrChange, GNAAC_areaAttrDiffs),
+     GAGCNLT_APP_TARGET_NOTIFY_GROBJ_AREA_ATTR_CHANGE,
+     GWNT_GROBJ_AREA_ATTR_CHANGE},
+    {MSG_GO_COMBINE_LINE_NOTIFICATION_DATA,
+     sizeof(GrObjNotifyLineAttrChange),
+     GOBLAD_FIRST_RECIPIENT,
+     offsetof(GrObjNotifyLineAttrChange, GNLAC_lineAttrDiffs),
+     GAGCNLT_APP_TARGET_NOTIFY_GROBJ_LINE_ATTR_CHANGE,
+     GWNT_GROBJ_LINE_ATTR_CHANGE},
+    {MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA,
+     sizeof(GrObjNotifySelectionStateChange),
+     0,
+     offsetof(GrObjNotifySelectionStateChange,
+	      GONSSC_selectionState.GSS_numSelected),
+     GAGCNLT_APP_TARGET_NOTIFY_GROBJ_BODY_SELECTION_STATE_CHANGE,
+     GWNT_GROBJ_BODY_SELECTION_STATE_CHANGE},
+    {MSG_GO_COMBINE_STYLE_SHEET_NOTIFICATION_DATA,
+     sizeof(NotifyStyleSheetChange),
+     0,
+     offsetof(NotifyStyleSheetChange, NSSHC_counter),
+     GAGCNLT_APP_TARGET_NOTIFY_STYLE_SHEET_GROBJ_CHANGE,
+     GWNT_STYLE_SHEET_CHANGE}
+};
+
+#define GROBJ_NOTIFICATION_TABLE_ENTRIES \
+    (sizeof(GrObjNotificationTable) / sizeof(GrObjNotificationTable[0]))
+
+/***********************************************************************
+ *		GrObjBodySendCombineEventToSelectedGrObjsAndEditGrab
+ ***********************************************************************
+ * A notification block of size bytes (the word flags at flagsOffset),
+ * then msg(block) to the selected grobjects until one stops it, or
+ * without a selection to the edit grab, or without one to the
+ * attribute manager (both sent).  Returns the block, 0 if there was no
+ * memory (the asm's carry).
+ */
+static MemHandle
+GrObjBodySendCombineEventToSelectedGrObjsAndEditGrab(optr oself,
+		Message msg, word size, word flags, word flagsOffset)
+{
+    MemHandle block;
+    byte *p;
+    struct {
+	MemHandle change;
+    } param;
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(msg, &param);
+
+    block = GrObjGlobalAllocNotifyBlock(size);
+    if (!block)
+	return 0;
+    /* any initial flags */
+    p = MemLock(block);
+    if (!p)
+	return 0;
+    memcpy(p + flagsOffset, &flags, sizeof(flags));
+    MemUnlock(block);
+
+    param.change = block;
+    if (GrObjBodyGetNumSelectedGrObjs(oself) != 0) {
+	(void) GrObjBodySendToSelectedGrObjsTestAbort(oself, &m);
+	return block;
+    }
+    /* the edit grab if it is around, else the attribute manager */
+    if (!GrObjBodyMessageToEdit(oself, MF_FIXUP_DS, &m))
+	GrObjBodyMessageToGOAM(oself, MF_FIXUP_DS, &m);
+    return block;
+}
+
+/***********************************************************************
+ *		GrObjBodyUpdateUIControllers
+ ***********************************************************************
+ * MSG_GB_UPDATE_UI_CONTROLLERS: only for an open, targeted body; while
+ * it is suspended the types are kept for the unsuspend
+ * (GBI_unsuspendOps, GBUO_UI_NOTIFY at offset 0).  GOUINT_SELECT is the
+ * edit controller; an area or line update brings a style update; per
+ * type the selected grobjects (or the edit grab, or the attribute
+ * manager) combine their data and the controllers get it.  An area
+ * update with several element types or a gradient also updates the
+ * gradient controllers, otherwise they get the defaults.
+ */
+@extern method GrObjBodyClass, MSG_GB_UPDATE_UI_CONTROLLERS
+{
+    const GrObjNotificationTableEntry *e;
+    MemHandle block;
+    GrObjNotifyAreaAttrChange *n;
+    Boolean extended;
+    word i;
+
+    if (!(pself->GBI_fileStatus & GOFS_OPEN))
+	return;
+    /* only want to notify if we're the target */
+    if (!(pself->GBI_fileStatus & GOFS_TARGETED))
+	return;
+    if (pself->GBI_suspendCount != 0) {
+	pself->GBI_unsuspendOps |= types;
+	return;
+    }
+
+    /* GOUINT_SELECT is handled within the body */
+    if (types & GOUINT_SELECT) {
+	GrObjBodyUpdateEditController(oself);
+	types &= ~GOUINT_SELECT;
+    }
+    /* area or line also means style */
+    if (types & (GOUINT_AREA | GOUINT_LINE))
+	types |= GOUINT_STYLE;
+
+    for (i = 0; i < GROBJ_NOTIFICATION_TABLE_ENTRIES && types; i++) {
+	Boolean set = (types & 0x8000) != 0;
+
+	types = (GrObjUINotificationTypes) (types << 1);
+	if (!set)
+	    continue;
+	e = &GrObjNotificationTable[i];
+	block = 0;
+	if (e->GONTE_message) {
+	    block = GrObjBodySendCombineEventToSelectedGrObjsAndEditGrab(
+			oself, e->GONTE_message, e->GONTE_size,
+			e->GONTE_initialFlags, e->GONTE_initialFlagsOffset);
+	    if (!block)
+		continue;
+	    if (e->GONTE_message == MSG_GO_COMBINE_AREA_NOTIFICATION_DATA) {
+		/* one of our grobjies had a funky area element type:
+		 * a gradient update too */
+		n = MemLock(block);
+		extended = (n->GNAAC_areaAttrDiffs &
+			    GOBAAD_MULTIPLE_ELEMENT_TYPES) ||
+			   n->GNAAC_areaAttr.GOBAEE_aaeType ==
+			   GOAAET_GRADIENT;
+		MemUnlock(block);
+		if (extended)
+		    @call oself::
+			MSG_GB_UPDATE_EXTENDED_AREA_ATTR_CONTROLLERS();
+		else
+		    @call oself::
+		MSG_GB_UPDATE_EXTENDED_AREA_ATTR_CONTROLLERS_WITH_DEFAULTS();
+	    }
+	}
+	GrObjGlobalUpdateControllerLow(block, e->GONTE_gcnListType,
+				       e->GONTE_notificationType);
+    }
+}
+
+/***********************************************************************
+ *		GrObjBodyUpdateExtendedAreaAttrControllers
+ ***********************************************************************
+ * MSG_GB_UPDATE_EXTENDED_AREA_ATTR_CONTROLLERS: the gradient attributes
+ * of the selection combined and sent to the gradient controllers.
+ */
+@extern method GrObjBodyClass, MSG_GB_UPDATE_EXTENDED_AREA_ATTR_CONTROLLERS
+{
+    MemHandle block;
+
+    (void) pself;
+    block = GrObjBodySendCombineEventToSelectedGrObjsAndEditGrab(oself,
+		MSG_GO_COMBINE_GRADIENT_NOTIFICATION_DATA,
+		sizeof(GrObjNotifyGradientAttrChange),
+		GGAD_FIRST_RECIPIENT,
+		offsetof(GrObjNotifyGradientAttrChange, GONGAC_diffs));
+    if (!block)
+	return;
+    GrObjGlobalUpdateControllerLow(block,
+		GAGCNLT_APP_TARGET_NOTIFY_GROBJ_GRADIENT_ATTR_CHANGE,
+		GWNT_GROBJ_GRADIENT_ATTR_CHANGE);
+}
+
+/***********************************************************************
+ *		GrObjBodyUpdateExtendedAreaAttrControllersWithDefaults
+ ***********************************************************************
+ * MSG_GB_UPDATE_EXTENDED_AREA_ATTR_CONTROLLERS_WITH_DEFAULTS: no
+ * gradient, black, the default number of intervals.
+ */
+@extern method GrObjBodyClass,
+	MSG_GB_UPDATE_EXTENDED_AREA_ATTR_CONTROLLERS_WITH_DEFAULTS
+{
+    MemHandle block;
+    GrObjNotifyGradientAttrChange *n;
+
+    (void) pself;
+    (void) oself;
+    block = GrObjGlobalAllocNotifyBlock(
+			sizeof(GrObjNotifyGradientAttrChange));
+    if (!block)
+	return;
+    n = MemLock(block);
+    if (!n)
+	return;
+    n->GONGAC_type = GOGT_NONE;
+    n->GONGAC_endR = 0;
+    n->GONGAC_endG = 0;
+    n->GONGAC_endB = 0;
+    n->GONGAC_numIntervals = DEFAULT_NUMBER_OF_GRADIENT_INTERVALS;
+    n->GONGAC_diffs = 0;
+    MemUnlock(block);
+    GrObjGlobalUpdateControllerLow(block,
+		GAGCNLT_APP_TARGET_NOTIFY_GROBJ_GRADIENT_ATTR_CHANGE,
+		GWNT_GROBJ_GRADIENT_ATTR_CHANGE);
+}
+
+/***********************************************************************
+ *		GrObjBodyGenerateTextNotify
+ ***********************************************************************
+ * MSG_GB_GENERATE_TEXT_NOTIFY: only for an open, targeted body; while
+ * suspended the types are kept (GBI_textUnsuspendOps).  An edit grab
+ * that is a text guardian generates and sends the notifications
+ * itself (with the select state).  Otherwise the selected texts (if
+ * there is no edit grab) generate them, and the attribute manager's
+ * text sends them (or fills them in if no text got the message).
+ */
+@extern method GrObjBodyClass, MSG_GB_GENERATE_TEXT_NOTIFY
+{
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_VIS_TEXT_GENERATE_NOTIFY,
+					    params);
+    optr edit;
+
+    if (!(pself->GBI_fileStatus & GOFS_OPEN))
+	return;
+    if (!(pself->GBI_fileStatus & GOFS_TARGETED))
+	return;
+    if (pself->GBI_suspendCount != 0) {
+	pself->GBI_textUnsuspendOps |= params->VTGNP_notificationTypes;
+	return;
+    }
+
+    /* is the edit grab a text guardian? */
+    edit = GrObjBodyGetEditOD(oself);
+    if (!OptrToHandle(edit)) {
+	/* the body relays the message to its selected texts */
+	params->VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS |
+				  VTNSF_RELAYED_TO_LIKE_TEXT_OBJECTS;
+	GrObjBodySendGenerateNotifyToSelectedGrObjTexts(oself, params);
+    } else if (@call edit::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass)) {
+	params->VTGNP_sendFlags = VTNSF_SEND_AFTER_GENERATION |
+				  VTNSF_UPDATE_APP_TARGET_GCN_LISTS |
+				  VTNSF_RELAYED_TO_LIKE_TEXT_OBJECTS;
+	params->VTGNP_notificationTypes |= VTNF_SELECT_STATE;
+	@send edit::MSG_TG_GENERATE_TEXT_NOTIFY(params);
+	return;
+    }
+
+    /* without text objects the attribute manager's text fills the
+     * structure in; either way it updates the app's GCN lists */
+    if (params->VTGNP_sendFlags & VTNSF_STRUCTURE_INITIALIZED)
+	params->VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS |
+				  VTNSF_RELAYED_TO_LIKE_TEXT_OBJECTS |
+				  VTNSF_STRUCTURE_INITIALIZED |
+				  VTNSF_SEND_ONLY;
+    else
+	params->VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS |
+				  VTNSF_RELAYED_TO_LIKE_TEXT_OBJECTS |
+				  VTNSF_SEND_AFTER_GENERATION;
+    GrObjBodyMessageToGOAMText(oself, 0, &m);
+}
+
+/***********************************************************************
+ *		GrObjBodySubstTextAttrToken
+ ***********************************************************************
+ * MSG_GB_SUBST_TEXT_ATTR_TOKEN: relayed: to all texts of the body;
+ * otherwise to the attribute manager (which relays it to all bodies).
+ */
+@extern method GrObjBodyClass, MSG_GB_SUBST_TEXT_ATTR_TOKEN
+{
+    GrObjMessage m;
+
+    (void) pself;
+    if (params->VTSATP_relayedToLikeTextObjects) {
+	m = GROBJ_MESSAGE_NO_REPLY(MSG_VIS_TEXT_SUBST_ATTR_TOKEN, params);
+	GrObjBodySendToGrObjTexts(oself, &m);
+	return;
+    }
+    m = GROBJ_MESSAGE_NO_REPLY(MSG_GOAM_SUBST_TEXT_ATTR_TOKEN, params);
+    GrObjBodyMessageToGOAM(oself, 0, &m);
+}
+
+/***********************************************************************
+ *		GrObjBodyRecalcForTextAttrChange
+ ***********************************************************************
+ * MSG_GB_RECALC_FOR_TEXT_ATTR_CHANGE: relayed (the asm's cx non-zero):
+ * MSG_VIS_TEXT_RECALC_FOR_ATTR_CHANGE(relayed) to all texts of the
+ * body; otherwise MSG_GOAM_RECALC_FOR_TEXT_ATTR_CHANGE to the attribute
+ * manager.  The C message has no parameter; its only sender, the
+ * attribute manager, relays it (passes non-zero).
+ */
+static void
+GrObjBodyRecalcForTextAttrChangeCommon(optr oself, Boolean relayed)
+{
+    struct {
+	Boolean relayed;
+    } p = {relayed};
+    GrObjMessage m;
+
+    if (relayed) {
+	m = GROBJ_MESSAGE_NO_REPLY(MSG_VIS_TEXT_RECALC_FOR_ATTR_CHANGE, &p);
+	GrObjBodySendToGrObjTexts(oself, &m);
+	return;
+    }
+    m = GROBJ_MESSAGE_NO_REPLY(MSG_GOAM_RECALC_FOR_TEXT_ATTR_CHANGE, &p);
+    GrObjBodyMessageToGOAM(oself, 0, &m);
+}
+
+@extern method GrObjBodyClass, MSG_GB_RECALC_FOR_TEXT_ATTR_CHANGE
+{
+    (void) pself;
+    GrObjBodyRecalcForTextAttrChangeCommon(oself, TRUE);
+}
+
+/***********************************************************************
+ *		GrObjBodyUpdateInstructionControllers
+ ***********************************************************************
+ * MSG_GB_UPDATE_INSTRUCTION_CONTROLLERS: the draw flags and handle size
+ * of a targeted body (null data if not targeted) to the instruction
+ * controllers.
+ */
+@extern method GrObjBodyClass, MSG_GB_UPDATE_INSTRUCTION_CONTROLLERS
+{
+    MemHandle block = 0;
+    GrObjBodyNotifyInstructionFlags *n;
+
+    if (pself->GBI_fileStatus & GOFS_TARGETED) {
+	block = GrObjGlobalAllocNotifyBlock(
+			sizeof(GrObjBodyNotifyInstructionFlags));
+	if (!block)
+	    return;
+	n = MemLock(block);
+	if (!n)
+	    return;
+	pself = BodyInstOf(oself);
+	n->GBNIF_flags = pself->GBI_drawFlags;
+	n->GBNIF_handleSize = pself->GBI_desiredHandleSize;
+	MemUnlock(block);
+    }
+    GrObjGlobalUpdateControllerLow(block,
+		GAGCNLT_APP_TARGET_NOTIFY_GROBJ_BODY_INSTRUCTION_FLAGS_CHANGE,
+		GWNT_GROBJ_BODY_INSTRUCTION_FLAGS_CHANGE);
+}
+
+/***********************************************************************
+ *		GrObjBodyUpdateEditController
+ ***********************************************************************
+ * Unless an edit grab has taken over the edit menu: the select state
+ * for the edit controller: graphics, select all available, copy and
+ * delete if some selected grobject allows them (the combined locks
+ * MSG_GO_COMBINE_LOCKS: a lock clear in any of them), paste if the
+ * clipboard has a format the body takes.
+ *
+ * Not kept: the asm used the pasteable flag (cx) as the "set so far"
+ * locks of MSG_GO_COMBINE_LOCKS and stored the low byte of the result,
+ * so the lock bits of the selection leaked into NSSC_pasteable; the
+ * flag is kept apart.  (The asm's "if 0" had select all depend on
+ * GBI_childCount.)
+ */
+typedef struct {
+    GrObjLocks	GBCL_set;
+    GrObjLocks	GBCL_clear;
+} GrObjBodyCombineLocksData;
+
+static Boolean
+GrObjBodyCombineLocksCB(optr parent, optr child, void *cbData)
+{
+    GrObjBodyCombineLocksData *d = cbData;
+    CombineLocksStruct r;
+
+    (void) parent;
+    memset(&r, 0, sizeof(r));
+    @call child::MSG_GO_COMBINE_LOCKS(&r, d->GBCL_set, d->GBCL_clear);
+    d->GBCL_set = (GrObjLocks) r.CLS_locksSetSoFar;
+    d->GBCL_clear = (GrObjLocks) r.CLS_locksClearSoFar;
+    return FALSE;
+}
+
+void
+GrObjBodyUpdateEditController(optr body)
+{
+    GrObjBodyCombineLocksData d;
+    NotifySelectStateChange *n;
+    MemHandle block;
+    byte pasteable;
+
+    /* no edit grab that has taken over the edit menu */
+    if (OptrToHandle(BodyInstOf(body)->GBI_targetExcl.HG_OD))
+	return;
+    pasteable = OptrToHandle(GrObjTestSupportedTransferFormats(0)) ?
+		0xff : 0;
+
+    /* no grobjects: no copying and no deleting */
+    d.GBCL_set = 0;
+    d.GBCL_clear = 0;
+    if (@call body::MSG_GB_GET_NUM_SELECTED_GROBJS() != 0)
+	(void) GrObjBodyProcessSelectedGrObjsCommonCB(body,
+				GrObjBodyCombineLocksCB, &d);
+
+    block = GrObjGlobalAllocNotifyBlock(sizeof(NotifySelectStateChange));
+    if (!block)
+	return;
+    n = MemLock(block);
+    n->NSSC_selectionType = SDT_GRAPHICS;
+    n->NSSC_selectAllAvailable = BB_TRUE;
+    n->NSSC_clipboardableSelection =
+	(d.GBCL_clear & GOL_COPY) ? BB_TRUE : BB_FALSE;
+    n->NSSC_deleteableSelection =
+	(d.GBCL_clear & GOL_DELETE) ? BB_TRUE : BB_FALSE;
+    n->NSSC_pasteable = pasteable;
+    MemUnlock(block);
+    GrObjGlobalUpdateControllerLow(block,
+		GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE,
+		GWNT_SELECT_STATE_CHANGE);
+}
+
+/***********************************************************************
+ *		GrObjTestSupportedTransferFormats
+ ***********************************************************************
+ * The owner of the clipboard item (normal, or quick with CIF_QUICK) if
+ * it has a GrObj, text, bitmap or gstring format; NullOptr if not.
+ */
+optr _pascal
+GrObjTestSupportedTransferFormats(ClipboardItemFlags cif)
+{
+    static const ClipboardItemFormat formats[] = {
+	CIF_GROBJ, CIF_TEXT, CIF_BITMAP, CIF_GRAPHICS_STRING
+    };
+    ClipboardQueryArgs qa;
+    Boolean supported = FALSE;
+    word i;
+
+    ClipboardQueryItem(cif, &qa);
+    if (qa.CQA_numFormats)
+	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+	    if (!ClipboardTestItemFormat(qa.CQA_header,
+			FormatIDFromManufacturerAndType(
+				MANUFACTURER_ID_GEOWORKS, formats[i]))) {
+		supported = TRUE;
+		break;
+	    }
+    ClipboardDoneWithItem(qa.CQA_header);
+    return supported ? qa.CQA_owner : NullOptr;
+}
+
+/***********************************************************************
+ *		GrObjBodyGenerateSplineNotify
+ ***********************************************************************
+ * MSG_GB_GENERATE_SPLINE_NOTIFY: only for an open, targeted body.  An
+ * edit grab that is a spline guardian generates and sends the
+ * notifications itself; another edit grab: nothing.  Without one the
+ * selected splines generate them (nothing sent yet) and the first one
+ * sends them; with no spline selected the controllers get null
+ * notifications from VisSplineClass's handler called on the body (the
+ * asm's "SERIOUS HACK": with these flags the handler touches no
+ * instance data).
+ */
+
+@extern method GrObjBodyClass, MSG_GB_GENERATE_SPLINE_NOTIFY
+{
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_SPLINE_GENERATE_NOTIFY,
+					    params);
+    optr edit;
+
+    if (!(pself->GBI_fileStatus & GOFS_OPEN))
+	return;
+    if (!(pself->GBI_fileStatus & GOFS_TARGETED))
+	return;
+
+    /* is the edit grab a spline guardian? */
+    edit = GrObjBodyGetEditOD(oself);
+    if (OptrToHandle(edit)) {
+	if (!@call edit::MSG_META_IS_OBJECT_IN_CLASS(&SplineGuardianClass))
+	    return;
+	params->SGNP_sendFlags |= SNSF_UPDATE_APP_TARGET_GCN_LISTS |
+				  SNSF_RELAYED_TO_LIKE_OBJECTS |
+				  SNSF_SEND_AFTER_GENERATION;
+	@send edit::MSG_SG_GENERATE_SPLINE_NOTIFY(params);
+	return;
+    }
+
+    /* the body relays the message to its selected splines: they
+     * generate the notifications but send nothing yet */
+    params->SGNP_sendFlags |= SNSF_RELAYED_TO_LIKE_OBJECTS;
+    params->SGNP_sendFlags &= ~(SNSF_SEND_AFTER_GENERATION | SNSF_SEND_ONLY);
+    GrObjBodySendToSelectedGrObjSplines(oself, &m);
+    if (params->SGNP_sendFlags & SNSF_STRUCTURE_INITIALIZED) {
+	/* the first selected spline does a send-only */
+	params->SGNP_sendFlags &= ~(SNSF_NULL_STATUS |
+				    SNSF_SEND_AFTER_GENERATION);
+	params->SGNP_sendFlags |= SNSF_SEND_ONLY |
+				  SNSF_UPDATE_APP_TARGET_GCN_LISTS;
+	GrObjBodySendToFirstSelectedGrObjSpline(oself, &m);
+	return;
+    }
+
+    /* no splines: notify all the controllers (null status) */
+    params->SGNP_sendFlags &= ~(SNSF_STRUCTURE_INITIALIZED |
+				SNSF_SEND_AFTER_GENERATION);
+    params->SGNP_sendFlags |= SNSF_NULL_STATUS | SNSF_SEND_ONLY;
+    /* the asm's ObjCallClassNoLock with es:di = VisSplineClass */
+    (void) CObjCallClassP((ClassStruct *) &VisSplineClass, oself,
+			  MSG_SPLINE_GENERATE_NOTIFY, params,
+			  sizeof(*params), NULL, 0);
+}

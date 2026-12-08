@@ -1,0 +1,455 @@
+/*
+ * bodyKeyboard.goc -- after bodyKeyboard.asm: the keyboard of the body:
+ * characters go to the focus grobject if there is one; otherwise DELETE
+ * and BACKSPACE delete the selection, the keys that toggle "from
+ * center" and "snap to" change the current modifiers and the body's
+ * shortcuts (zoom, depth, clone, duplicate, group, align, flip, rotate,
+ * nudge) act on the selected grobjects.  SBCS keys (the asm's DBCS
+ * branch is not needed).
+ */
+@include "grobjInt.goh"
+
+/* a shortcut: physical key, modifiers, character set and character */
+#define BODY_KEY(mods, cs, c) \
+    ((KeyboardShortcut) (KS_PHYSICAL | (mods) | ((cs) << 8) | (c)))
+#define BODY_CHAR(mods, c)	BODY_KEY(mods, KS_CHAR_SET_PRINTABLE, c)
+#define BODY_ARROW(mods, vc)	BODY_KEY(mods, KS_CHAR_SET_CONTROL, vc)
+
+static const KeyboardShortcut bodyKbdShortcuts[] = {
+    BODY_CHAR(0, C_ZERO),
+    BODY_CHAR(0, C_MINUS),
+    BODY_CHAR(0, C_EQUAL),
+    BODY_CHAR(0, C_SMALL_B),
+    BODY_CHAR(0, C_CAP_B),
+    BODY_CHAR(0, C_SMALL_P),
+    BODY_CHAR(0, C_SMALL_D),
+    BODY_CHAR(0, C_SMALL_F),
+    BODY_CHAR(0, C_CAP_F),
+    BODY_CHAR(0, C_SMALL_G),
+    BODY_CHAR(0, C_SMALL_H),
+    BODY_CHAR(0, C_SMALL_L),
+    BODY_CHAR(0, C_SMALL_T),
+    BODY_CHAR(0, C_SMALL_U),
+    BODY_CHAR(0, C_SMALL_V),
+    BODY_CHAR(0, C_LEFT_BRACKET),
+    BODY_CHAR(0, C_RIGHT_BRACKET),
+    BODY_CHAR(KS_SHIFT, C_LEFT_BRACKET),
+    BODY_CHAR(KS_SHIFT, C_RIGHT_BRACKET),
+    BODY_ARROW(0, VC_DOWN),		/* <down arrow> */
+    BODY_ARROW(0, VC_UP),		/* <up arrow> */
+    BODY_ARROW(0, VC_RIGHT),		/* <right arrow> */
+    BODY_ARROW(0, VC_LEFT),		/* <left arrow> */
+    BODY_ARROW(KS_SHIFT, VC_DOWN),	/* <Shift><down arrow> */
+    BODY_ARROW(KS_SHIFT, VC_UP),	/* <Shift><up arrow> */
+    BODY_ARROW(KS_SHIFT, VC_RIGHT),	/* <Shift><right arrow> */
+    BODY_ARROW(KS_SHIFT, VC_LEFT),	/* <Shift><left arrow> */
+    BODY_ARROW(KS_CTRL, VC_DOWN),	/* <Ctrl><down arrow> */
+    BODY_ARROW(KS_CTRL, VC_UP),		/* <Ctrl><up arrow> */
+    BODY_ARROW(KS_CTRL, VC_RIGHT),	/* <Ctrl><right arrow> */
+    BODY_ARROW(KS_CTRL, VC_LEFT)	/* <Ctrl><left arrow> */
+};
+
+#define NUM_BODY_KBD_SHORTCUTS \
+    (sizeof(bodyKbdShortcuts) / sizeof(KeyboardShortcut))
+
+/* the keys that toggle "from center" / "snap to" (CS_BSW characters) */
+static const word fromCenterTable[] = {
+    C_SMALL_C | (CS_BSW << 8),
+    C_CAP_C | (CS_BSW << 8),
+    C_COMMA | (CS_BSW << 8),
+    C_LESS_THAN | (CS_BSW << 8)
+};
+
+static const word snapToTable[] = {
+    C_SMALL_X | (CS_BSW << 8),
+    C_CAP_X | (CS_BSW << 8),
+    C_PERIOD | (CS_BSW << 8),
+    C_GREATER_THAN | (CS_BSW << 8)
+};
+
+/***********************************************************************
+ *		The shortcut actions
+ ***********************************************************************/
+
+/* GrObjBodyKbdZoomCommon: msg with a copy of GBI_lastPtr to ourselves */
+static void
+GrObjBodyKbdZoomCommon(optr oself, Message msg)
+{
+    PointDWFixed pt = BodyInstOf(oself)->GBI_lastPtr;
+
+    CObjMessageP(MF_CALL, oself, msg, &pt, sizeof(pt), NULL, 0);
+}
+
+/* MSG_GO_ROTATE by angle degrees about the center to the selection */
+static void
+GrObjBodyKbdRotate(optr oself, sword angle)
+{
+    struct {
+	WWFixedAsDWord a;
+	GrObjHandleSpecification c;
+    } p;
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_GO_ROTATE, &p);
+
+    p.a = (WWFixedAsDWord) ((dword) (word) angle << 16);
+    p.c = HANDLE_MOVE;
+    GrObjBodySendToSelectedGrObjs(oself, &m);
+}
+
+/* MSG_GO_NUDGE by x, y to the selection */
+static void
+GrObjBodyKbdNudge(optr oself, sword x, sword y)
+{
+    struct {
+	sword x;
+	sword y;
+    } p;
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_GO_NUDGE, &p);
+
+    p.x = x;
+    p.y = y;
+    GrObjBodySendToSelectedGrObjs(oself, &m);
+}
+
+/* a message without parameters to the selection */
+static void
+GrObjBodyKbdToSelected(optr oself, Message msg)
+{
+    GrObjMessage m = GROBJ_MESSAGE_NO_PARAMS(msg);
+
+    GrObjBodySendToSelectedGrObjs(oself, &m);
+}
+
+static void
+GrObjBodyKbdZero(optr oself)
+{
+    GrObjBodyKbdZoomCommon(oself, MSG_GB_SET_NORMAL_SIZE_ABOUT_POINT);
+}
+
+static void
+GrObjBodyKbdMinus(optr oself)
+{
+    GrObjBodyKbdZoomCommon(oself, MSG_GB_ZOOM_OUT_ABOUT_POINT);
+}
+
+static void
+GrObjBodyKbdEqual(optr oself)
+{
+    GrObjBodyKbdZoomCommon(oself, MSG_GB_ZOOM_IN_ABOUT_POINT);
+}
+
+static void
+GrObjBodyKbdSmallB(optr oself)
+{
+    @call oself::MSG_GB_PUSH_SELECTED_GROBJS_TO_BACK();
+}
+
+static void
+GrObjBodyKbdCapB(optr oself)
+{
+    @call oself::MSG_GB_SHUFFLE_SELECTED_GROBJS_DOWN();
+}
+
+static void
+GrObjBodyKbdSmallP(optr oself)
+{
+    @call oself::MSG_GB_CLONE_SELECTED_GROBJS();
+}
+
+static void
+GrObjBodyKbdSmallD(optr oself)
+{
+    @call oself::MSG_GB_DUPLICATE_SELECTED_GROBJS();
+}
+
+static void
+GrObjBodyKbdSmallF(optr oself)
+{
+    @call oself::MSG_GB_PULL_SELECTED_GROBJS_TO_FRONT();
+}
+
+static void
+GrObjBodyKbdCapF(optr oself)
+{
+    @call oself::MSG_GB_SHUFFLE_SELECTED_GROBJS_UP();
+}
+
+/* group only if more than one grobject is selected */
+static void
+GrObjBodyKbdSmallG(optr oself)
+{
+    if ((sword) GrObjBodyGetNumSelectedGrObjs(oself) <= 1)
+	return;
+    @call oself::MSG_GB_GROUP_SELECTED_GROBJS();
+}
+
+static void
+GrObjBodyKbdSmallH(optr oself)
+{
+    @call oself::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_X |
+				(CLRW_CENTER << AT_CLRW_OFFSET));
+}
+
+static void
+GrObjBodyKbdSmallL(optr oself)
+{
+    GrObjBodyKbdToSelected(oself, MSG_GO_FLIP_HORIZ);
+}
+
+static void
+GrObjBodyKbdSmallT(optr oself)
+{
+    GrObjBodyKbdToSelected(oself, MSG_GO_FLIP_VERT);
+}
+
+static void
+GrObjBodyKbdSmallU(optr oself)
+{
+    @call oself::MSG_GB_UNGROUP_SELECTED_GROUPS();
+}
+
+static void
+GrObjBodyKbdSmallV(optr oself)
+{
+    @call oself::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_Y |
+				(CTBH_CENTER << AT_CTBH_OFFSET));
+}
+
+static void
+GrObjBodyKbdLeftBracket(optr oself)
+{
+    GrObjBodyKbdRotate(oself, 15);
+}
+
+static void
+GrObjBodyKbdRightBracket(optr oself)
+{
+    GrObjBodyKbdRotate(oself, -15);
+}
+
+static void
+GrObjBodyKbdShiftLeftBracket(optr oself)
+{
+    GrObjBodyKbdRotate(oself, 1);
+}
+
+static void
+GrObjBodyKbdShiftRightBracket(optr oself)
+{
+    GrObjBodyKbdRotate(oself, -1);
+}
+
+static void
+GrObjBodyKbdDown(optr oself)
+{
+    GrObjBodyKbdNudge(oself, 0, 10);
+}
+
+static void
+GrObjBodyKbdUp(optr oself)
+{
+    GrObjBodyKbdNudge(oself, 0, -10);
+}
+
+static void
+GrObjBodyKbdRight(optr oself)
+{
+    GrObjBodyKbdNudge(oself, 10, 0);
+}
+
+static void
+GrObjBodyKbdLeft(optr oself)
+{
+    GrObjBodyKbdNudge(oself, -10, 0);
+}
+
+static void
+GrObjBodyKbdShiftDown(optr oself)
+{
+    GrObjBodyKbdNudge(oself, 0, 1);
+}
+
+static void
+GrObjBodyKbdShiftUp(optr oself)
+{
+    GrObjBodyKbdNudge(oself, 0, -1);
+}
+
+static void
+GrObjBodyKbdShiftRight(optr oself)
+{
+    GrObjBodyKbdNudge(oself, 1, 0);
+}
+
+static void
+GrObjBodyKbdShiftLeft(optr oself)
+{
+    GrObjBodyKbdNudge(oself, -1, 0);
+}
+
+static void
+GrObjBodyKbdCtrlDown(optr oself)
+{
+    @call oself::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_Y |
+				(CTBH_BOTTOM << AT_CTBH_OFFSET));
+}
+
+static void
+GrObjBodyKbdCtrlUp(optr oself)
+{
+    @call oself::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_Y |
+				(CTBH_TOP << AT_CTBH_OFFSET));
+}
+
+static void
+GrObjBodyKbdCtrlRight(optr oself)
+{
+    @call oself::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_X |
+				(CLRW_RIGHT << AT_CLRW_OFFSET));
+}
+
+static void
+GrObjBodyKbdCtrlLeft(optr oself)
+{
+    @call oself::MSG_GB_ALIGN_SELECTED_GROBJS(AT_ALIGN_X |
+				(CLRW_LEFT << AT_CLRW_OFFSET));
+}
+
+static void (*const bodyKbdActions[])(optr oself) = {
+    GrObjBodyKbdZero,
+    GrObjBodyKbdMinus,
+    GrObjBodyKbdEqual,
+    GrObjBodyKbdSmallB,
+    GrObjBodyKbdCapB,
+    GrObjBodyKbdSmallP,
+    GrObjBodyKbdSmallD,
+    GrObjBodyKbdSmallF,
+    GrObjBodyKbdCapF,
+    GrObjBodyKbdSmallG,
+    GrObjBodyKbdSmallH,
+    GrObjBodyKbdSmallL,
+    GrObjBodyKbdSmallT,
+    GrObjBodyKbdSmallU,
+    GrObjBodyKbdSmallV,
+    GrObjBodyKbdLeftBracket,
+    GrObjBodyKbdRightBracket,
+    GrObjBodyKbdShiftLeftBracket,
+    GrObjBodyKbdShiftRightBracket,
+    GrObjBodyKbdDown,
+    GrObjBodyKbdUp,
+    GrObjBodyKbdRight,
+    GrObjBodyKbdLeft,
+    GrObjBodyKbdShiftDown,
+    GrObjBodyKbdShiftUp,
+    GrObjBodyKbdShiftRight,
+    GrObjBodyKbdShiftLeft,
+    GrObjBodyKbdCtrlDown,
+    GrObjBodyKbdCtrlUp,
+    GrObjBodyKbdCtrlRight,
+    GrObjBodyKbdCtrlLeft
+};
+
+/* (the asm's CheckHack) */
+typedef char GrObjBodyKbdTablesCheck[
+    (sizeof(bodyKbdActions) / sizeof(bodyKbdActions[0]) ==
+     NUM_BODY_KBD_SHORTCUTS) ? 1 : -1];
+
+/***********************************************************************
+ *		GrObjBodyKbdChar
+ ***********************************************************************
+ * MSG_META_KBD_CHAR: to the focus grobject if there is one.  Otherwise
+ * a first press of DELETE or BACKSPACE deletes the selection (unless a
+ * selected grobject is in an action), anything else is fupped to
+ * ourselves.
+ */
+@extern method GrObjBodyClass, MSG_META_KBD_CHAR
+{
+    struct {
+	word c;
+	word f;
+	word s;
+    } p = {character, flags, state};
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_META_KBD_CHAR, &p);
+    GrObjMessage am = GROBJ_MESSAGE_NO_PARAMS(MSG_GO_CHECK_ACTION_MODES);
+
+    (void) pself;
+    if (GrObjBodyMessageToFocus(oself, 0, &m))
+	return;
+    if (!((byte) flags & CF_RELEASE) && ((byte) flags & CF_FIRST_PRESS) &&
+	(character == ((CS_CONTROL << 8) | VC_DEL) ||
+	 character == ((CS_CONTROL << 8) | VC_BACKSPACE))) {
+	/* if there's an action happening, ignore the delete */
+	if (GrObjBodySendToSelectedGrObjsTestAbort(oself, &am))
+	    return;
+	@call oself::MSG_META_DELETE();
+	return;
+    }
+    (void) @call oself::MSG_META_FUP_KBD_CHAR(character, flags, state);
+}
+
+/***********************************************************************
+ *		GrObjBodySetKeyboardModifiers
+ ***********************************************************************
+ * On a first press, a "from center" key toggles GOFA_FROM_CENTER and
+ * GOFA_ABOUT_OPPOSITE, a "snap to" key GOFA_SNAP_TO in
+ * GBI_currentModifiers.  TRUE = handled (the asm's carry set).
+ */
+static Boolean
+GrObjBodySetKeyboardModifiers(optr oself, word character, word flags)
+{
+    GrObjFunctionsActive bits = 0;
+    word i;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    if (!((byte) flags & CF_FIRST_PRESS))
+	return FALSE;
+    for (i = 0; i < sizeof(fromCenterTable) / sizeof(word); i++)
+	if (fromCenterTable[i] == character)
+	    bits = GOFA_FROM_CENTER | GOFA_ABOUT_OPPOSITE;
+    if (!bits)
+	for (i = 0; i < sizeof(snapToTable) / sizeof(word); i++)
+	    if (snapToTable[i] == character)
+		bits = GOFA_SNAP_TO;
+    if (!bits)
+	return FALSE;
+    BodyInstOf(oself)->GBI_currentModifiers ^= bits;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjBodyFupKbdChar
+ ***********************************************************************
+ * MSG_META_FUP_KBD_CHAR: the modifier keys first (then the options are
+ * set again); a first press of a shortcut (arrows also when repeated)
+ * runs its action unless a selected grobject is in an action.
+ * Everything else goes to the superclass (up to the application, so
+ * that e.g. menu mnemonics still work).
+ */
+@extern method GrObjBodyClass, MSG_META_FUP_KBD_CHAR
+{
+    GrObjMessage am = GROBJ_MESSAGE_NO_PARAMS(MSG_GO_CHECK_ACTION_MODES);
+    Boolean handled;
+    word off;
+
+    (void) pself;
+    handled = GrObjBodySetKeyboardModifiers(oself, character, flags);
+    GrObjBodySetOptions(oself);
+    if (handled)
+	return TRUE;
+    if ((byte) flags & CF_RELEASE)
+	return @callsuper();
+    /* repeated presses are fine for the arrow keys */
+    if (!((character >> 8) != 0 && (byte) character >= VC_UP &&
+	  (byte) character <= VC_LEFT) &&
+	!((byte) flags & CF_FIRST_PRESS))
+	return @callsuper();
+    /* if there's an action happening, ignore the keypress */
+    if (GrObjBodySendToSelectedGrObjsTestAbort(oself, &am))
+	return @callsuper();
+    off = FlowCheckKbdShortcut((KeyboardShortcut *) bodyKbdShortcuts,
+			       NUM_BODY_KBD_SHORTCUTS, character, flags,
+			       state);
+    if (off == (word) -1)
+	return @callsuper();
+    bodyKbdActions[off / sizeof(KeyboardShortcut)](oself);
+    return TRUE;
+}

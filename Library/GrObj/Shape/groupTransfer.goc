@@ -1,0 +1,210 @@
+/*
+ * groupTransfer.goc -- after groupTransfer.asm: the transfer format of
+ * a group (DOS16 records like the body's): a VM block with the
+ * VMChainTree, the GrObjEntryPointRelocation, the group's instance data
+ * and a dword slot per copyable child, whose records hang below it;
+ * reading it back; the copy lock and pasting inside a group.
+ *
+ * The asm borrowed stack space around the recursion into the children;
+ * C needs nothing of the kind.
+ */
+@include "grobjInt.goh"
+
+/***********************************************************************
+ *		GroupGetNumCopyableGrObjs
+ ***********************************************************************
+ * The number of copyable children (MSG_GO_INC_CX_IF_COPYABLE, the count
+ * passed from child to child; child groups count once if they have a
+ * copyable child themselves).
+ */
+static Boolean
+GroupGetNumCopyableGrObjsCB(optr parent, optr child, void *cbData)
+{
+    word *n = cbData;
+
+    (void) parent;
+    *n = @call child::MSG_GO_INC_CX_IF_COPYABLE(*n);
+    return FALSE;
+}
+
+static word
+GroupGetNumCopyableGrObjs(optr oself)
+{
+    word n = 0;
+
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+					GroupGetNumCopyableGrObjsCB, &n);
+    return n;
+}
+
+/***********************************************************************
+ *		GroupCreateTransfer
+ ***********************************************************************
+ * MSG_GO_CREATE_TRANSFER: nothing without copyable children.  Else the
+ * group's block (its instance data first), the children's records
+ * written with the group's block as their tree block and their slots
+ * after the instance data, relative to the group's center; then the
+ * group's VMChainTree (count = the slots used) and relocation, and its
+ * identifier in the passed tree block's next slot.
+ */
+@extern method GroupClass, MSG_GO_CREATE_TRANSFER
+{
+    word n, start;
+    VMBlockHandle block, passedTree;
+    word passedSlot;
+    PointDWFixed center;
+    MemHandle mh;
+    byte *base;
+    VMChainTree *vct;
+    ClassStruct *objClass, *leafClass;
+    dword id;
+
+    (void) pself;
+    n = GroupGetNumCopyableGrObjs(oself);
+    if (!n)
+	return;
+
+    params->GTP_curSize = (word) (n * sizeof(dword) +
+				  sizeof(VMChainTree) +
+				  sizeof(GrObjEntryPointRelocation));
+    block = VMAlloc(params->GTP_vmFile, params->GTP_curSize, 0);
+    params->GTP_id = (dword) block << 16;
+
+    /* the tree and the class come first */
+    params->GTP_curPos = sizeof(VMChainTree) +
+			 sizeof(GrObjEntryPointRelocation);
+    @call oself::MSG_GO_WRITE_INSTANCE_TO_TRANSFER(params);
+
+    /* the children are written relative to the group's center, not
+     * the passed one */
+    @call oself::MSG_GO_GET_CENTER(&center);
+    GrObjPDFSub(&params->GTP_selectionCenterDOCUMENT, &center);
+
+    passedTree = params->GTP_textSSP.VTSSSP_treeBlock;
+    params->GTP_textSSP.VTSSSP_treeBlock = block;
+    passedSlot = params->GTP_curSlot;
+    start = params->GTP_curPos;
+    params->GTP_curSlot = start;
+    (void) GroupProcessAllChildrenInDrawOrderCommon(oself,
+		OCCT_DONT_SAVE_PARAMS_DONT_TEST_ABORT,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_CREATE_TRANSFER, params));
+
+    /* our VMChainTree: the children's slots after the instance data */
+    base = VMLock(params->GTP_vmFile, params->GTP_textSSP.VTSSSP_treeBlock,
+		  &mh);
+    VMDirty(mh);
+    vct = (VMChainTree *) base;
+    vct->VMCT_meta.VMC_next = VM_CHAIN_TREE;
+    vct->VMCT_offset = start;
+    vct->VMCT_count = (word) ((word) (params->GTP_curSlot - start) >> 2);
+    objClass = @call oself::MSG_META_GET_CLASS();
+    leafClass = @call oself::MSG_GO_GET_GROBJ_CLASS();
+    GrObjWriteEntryPointRelocation((GrObjEntryPointRelocation *)
+				   (base + sizeof(VMChainTree)),
+				   objClass, leafClass);
+    VMUnlock(mh);
+
+    /* our identifier in the passed tree block's slot */
+    block = params->GTP_textSSP.VTSSSP_treeBlock;
+    params->GTP_textSSP.VTSSSP_treeBlock = passedTree;
+    base = VMLock(params->GTP_vmFile, passedTree, &mh);
+    id = (dword) block << 16;
+    memcpy(base + passedSlot, &id, sizeof(dword));
+    VMDirty(mh);
+    VMUnlock(mh);
+    params->GTP_curSlot = (word) (passedSlot + sizeof(dword));
+
+    GrObjPDFAdd(&params->GTP_selectionCenterDOCUMENT, &center);
+}
+
+/***********************************************************************
+ *		GroupReplaceWithTransfer
+ ***********************************************************************
+ * MSG_GO_REPLACE_WITH_TRANSFER: the superclass (the instance data),
+ * then each child of the tree made (MSG_GROUP_INSTANTIATE_GROBJ),
+ * relative to the group's center, and added last in draw order.
+ */
+@extern method GroupClass, MSG_GO_REPLACE_WITH_TRANSFER
+{
+    PointDWFixed center;
+    MemHandle mh;
+    byte *base;
+    word count, off;
+    VMBlockHandle passedTree;
+    optr child;
+
+    (void) pself;
+    @callsuper();
+
+    @call oself::MSG_GO_GET_CENTER(&center);
+    GrObjPDFSub(&params->GTP_selectionCenterDOCUMENT, &center);
+
+    base = VMLock(params->GTP_vmFile,
+		  (VMBlockHandle) (params->GTP_id >> 16), &mh);
+    count = ((GrObjTransferBlockHeader *) base)->GOTBH_meta.VMCT_count;
+    off = ((GrObjTransferBlockHeader *) base)->GOTBH_meta.VMCT_offset;
+    passedTree = params->GTP_textSSP.VTSSSP_treeBlock;
+    for (; count; count--, off += sizeof(dword)) {
+	memcpy(&params->GTP_id, base + off, sizeof(dword));
+	child = GrObjParseOneGrObj(oself, params,
+				   MSG_GROUP_INSTANTIATE_GROBJ);
+	@call oself::MSG_GROUP_ADD_GROBJ(child, GOBAGOR_LAST |
+					 GOBAGOF_DRAW_LIST_POSITION);
+    }
+    params->GTP_textSSP.VTSSSP_treeBlock = passedTree;
+    VMUnlock(mh);
+
+    GrObjPDFAdd(&params->GTP_selectionCenterDOCUMENT, &center);
+}
+
+/***********************************************************************
+ *		GroupIncCXIfCopyable
+ ***********************************************************************
+ * MSG_GO_INC_CX_IF_COPYABLE: one more unless the copy lock is set or
+ * no child is copyable.  Not kept: the asm left the borrowed stack
+ * space token on the stack when no child was copyable.
+ */
+@extern method GroupClass, MSG_GO_INC_CX_IF_COPYABLE
+{
+    if (pself->GOI_locks & GOL_COPY)
+	return iDunno;
+    if (!GroupGetNumCopyableGrObjs(oself))
+	return iDunno;
+    return (word) (iDunno + 1);
+}
+
+/***********************************************************************
+ *		GroupDeselectIfCopyLockSet
+ ***********************************************************************
+ * MSG_GO_DESELECT_IF_COPY_LOCK_SET: also when no child is copyable.
+ */
+@extern method GroupClass, MSG_GO_DESELECT_IF_COPY_LOCK_SET
+{
+    if (!(pself->GOI_locks & GOL_COPY) && GroupGetNumCopyableGrObjs(oself))
+	return;
+    @call oself::MSG_GO_BECOME_UNSELECTED();
+}
+
+/***********************************************************************
+ *		GroupPasteCallBackForPasteInside
+ ***********************************************************************
+ * MSG_GROUP_PASTE_CALL_BACK_FOR_PASTE_INSIDE: a child with the group
+ * lock set is destroyed (it must not be pasted inside); else added
+ * with its absolute position last in draw order and made a paste
+ * inside child.
+ */
+@extern method GroupClass, MSG_GROUP_PASTE_CALL_BACK_FOR_PASTE_INSIDE
+{
+    GrObjLocks locks;
+
+    (void) pself;
+    /* no change: just the child's locks (the original ones, cx) */
+    locks = (GrObjLocks) (@call grobjOD::MSG_GO_CHANGE_LOCKS(0, 0) >> 16);
+    if (locks & GOL_GROUP) {
+	@send grobjOD::MSG_GO_CLEAR_SANS_UNDO();
+	return;
+    }
+    @call oself::MSG_GROUP_ADD_GROBJ(grobjOD, GAGOF_LAST);
+    @call oself::MSG_GROUP_SET_HAS_PASTE_INSIDE_CHILDREN(TRUE);
+    @send grobjOD::MSG_GO_SET_PASTE_INSIDE(TRUE);
+}

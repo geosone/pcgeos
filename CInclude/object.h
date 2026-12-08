@@ -276,6 +276,12 @@ extern void *CObjMessageP(word flags, optr dest, Message message,
 extern void *CObjCallSuperP(ClassStruct *superOf, optr dest, Message message,
 			    const void *params, dword paramSize,
 			    void *reply, dword replySize);
+/* the message handled by `cls' (or the first class above it with a
+ * method for it) for `dest', whatever the object's class: the asm's
+ * ObjCallClassNoLock */
+extern void *CObjCallClassP(ClassStruct *cls, optr dest, Message message,
+			    const void *params, dword paramSize,
+			    void *reply, dword replySize);
 extern void *CMessageDispatchP(EventHandle event, word flags,
 			       void *reply, dword replySize);
 /* the parameter structure of a recorded event (and its size), in place

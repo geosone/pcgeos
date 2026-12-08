@@ -53,6 +53,8 @@ geos_geode(rulerobj GP rulerobj.gp GOC rulerobj.goc)
 geos_geode(splineobj GP splineobj.gp GOC splineobj.goc)
 # VisBitmaps in a VM file, edited with the tools, drawn into bitmaps
 geos_geode(bitmapobj GP bitmapobj.gp GOC bitmapobj.goc)
+# a GrObjBody and its attribute manager in a VM file, drawn into bitmaps
+geos_geode(grobjobj GP grobjobj.gp GOC grobjobj.goc)
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the flow object between the input manager and two geodes

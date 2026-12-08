@@ -1,0 +1,535 @@
+/*
+ * grobjUI.goc -- after grobjUI.asm: the UI notification of a grobject
+ * and its part in combining the notification data of the selected
+ * grobjects (area, gradient, line, selection state, style and style
+ * sheet) that the body sends to the controllers.
+ */
+@include "grobjInt.goh"
+
+/*
+ * The diff bits whose being all set ends the combining of the selected
+ * objects (the asm's carry from the combine handlers: nothing more an
+ * object could add).
+ */
+#define GROBJ_ALL_GRADIENT_DIFFS \
+	(GGAD_MULTIPLE_END_COLORS | GGAD_MULTIPLE_TYPES | \
+	 GGAD_MULTIPLE_INTERVALS)
+#define GROBJ_ALL_AREA_DIFFS \
+	(GOBAAD_MULTIPLE_COLORS | GOBAAD_MULTIPLE_MASKS | \
+	 GOBAAD_MULTIPLE_INFOS | GOBAAD_MULTIPLE_PATTERNS | \
+	 GOBAAD_MULTIPLE_BACKGROUND_COLORS | GOBAAD_MULTIPLE_DRAW_MODES | \
+	 GOBAAD_MULTIPLE_ELEMENT_TYPES)
+#define GROBJ_ALL_LINE_DIFFS \
+	(GOBLAD_MULTIPLE_COLORS | GOBLAD_MULTIPLE_MASKS | \
+	 GOBLAD_MULTIPLE_WIDTHS | GOBLAD_MULTIPLE_STYLES | \
+	 GOBLAD_MULTIPLE_ELEMENT_TYPES | GOBLAD_MULTIPLE_ARROWHEAD_ANGLES | \
+	 GOBLAD_MULTIPLE_ARROWHEAD_LENGTHS | GOBLAD_ARROWHEAD_ON_START | \
+	 GOBLAD_ARROWHEAD_ON_END | GOBLAD_ARROWHEAD_FILLED)
+
+/***********************************************************************
+ *		GrObjSendUINotificationLow
+ ***********************************************************************
+ * The default MSG_GO_SEND_UI_NOTIFICATION: MSG_GB_UPDATE_UI_CONTROLLERS
+ * (types) to the body if the object is valid and selected or edited.
+ */
+static void
+GrObjSendUINotificationLow(optr oself, GrObjUINotificationTypes types)
+{
+    GrObjInstance *g = GrObjInstOf(oself);
+    Boolean sent;
+
+    if (g->GOI_optFlags & GOOF_GROBJ_INVALID)
+	return;
+    if (!(g->GOI_tempState & GOTM_EDITED) &&
+	!(g->GOI_tempState & GOTM_SELECTED))
+	return;
+    sent = GrObjMessageToBody(OptrToHandle(oself), 0,
+			      MSG_GB_UPDATE_UI_CONTROLLERS, &types,
+			      sizeof(types), NULL, 0);
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+}
+
+@extern method GrObjClass, MSG_GO_SEND_UI_NOTIFICATION
+{
+    (void) pself;
+    GrObjSendUINotificationLow(oself, notifications);
+}
+
+/***********************************************************************
+ *		GrObjOptSendUINotification
+ ***********************************************************************
+ * MSG_GO_SEND_UI_NOTIFICATION if a subclass wants it
+ * (GOMOF_SEND_UI_NOTIFICATION), else the default directly.
+ */
+void
+GrObjOptSendUINotification(optr oself, GrObjUINotificationTypes types)
+{
+    ECGrObjCheckLMemObject(oself);
+    if (GrObjInstOf(oself)->GOI_msgOptFlags & GOMOF_SEND_UI_NOTIFICATION)
+	@call oself::MSG_GO_SEND_UI_NOTIFICATION(types);
+    else
+	GrObjSendUINotificationLow(oself, types);
+}
+
+/***********************************************************************
+ *		GrObjGetFullAreaAttrs / GrObjGetFullLineAttrs
+ ***********************************************************************
+ * The full area (line) element of token from the attribute manager:
+ * TRUE (the asm's carry) if there is a manager and the token is valid.
+ */
+static Boolean
+GrObjGetFullAreaAttrs(optr oself, word token, GrObjFullAreaAttrElement *e)
+{
+    struct {
+	GrObjFullAreaAttrElement *element;
+	word token;
+    } p = {e, token};
+    word size = 0;
+    GrObjMessage m = GROBJ_MESSAGE(MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT,
+				   &p, &size);
+
+    return GrObjMessageToGOAM(oself, MF_CALL, &m) && size != 0;
+}
+
+static Boolean
+GrObjGetFullLineAttrs(optr oself, word token, GrObjFullLineAttrElement *e)
+{
+    struct {
+	GrObjFullLineAttrElement *element;
+	word token;
+    } p = {e, token};
+    word size = 0;
+    GrObjMessage m = GROBJ_MESSAGE(MSG_GOAM_GET_FULL_LINE_ATTR_ELEMENT,
+				   &p, &size);
+
+    return GrObjMessageToGOAM(oself, MF_CALL, &m) && size != 0;
+}
+
+/***********************************************************************
+ *		GrObjCombineGradientNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_GRADIENT_NOTIFICATION_DATA: a gradient area joins the
+ * GrObjNotifyGradientAttrChange (the first recipient copies its
+ * attributes and clears the diffs, the others add the diff bits).
+ */
+@extern method GrObjClass, MSG_GO_COMBINE_GRADIENT_NOTIFICATION_DATA
+{
+    GrObjFullAreaAttrElement full;
+    const GrObjGradientAreaAttrElement *gr =
+	(const GrObjGradientAreaAttrElement *) &full;
+    GrObjNotifyGradientAttrChange *n;
+    GrObjGradientAttrDiffs diffs = 0;
+    word token;
+    Boolean stop;
+
+    (void) pself;
+    token = @call oself::MSG_GO_GET_GROBJ_AREA_TOKEN();
+    if (!GrObjGetFullAreaAttrs(oself, token, &full))
+	return FALSE;
+    if (full.GOFAAE_base.GOBAEE_aaeType != GOAAET_GRADIENT)
+	return FALSE;
+    n = MemLock(change);
+    if (n == NULL)
+	return FALSE;
+
+    if (n->GONGAC_diffs & GGAD_FIRST_RECIPIENT) {
+	n->GONGAC_type = gr->GOGAAE_type;
+	n->GONGAC_endR = gr->GOGAAE_endR;
+	n->GONGAC_endG = gr->GOGAAE_endG;
+	n->GONGAC_endB = gr->GOGAAE_endB;
+	n->GONGAC_numIntervals = gr->GOGAAE_numIntervals;
+	n->GONGAC_diffs = 0;
+	MemUnlock(change);
+	return FALSE;
+    }
+
+    if (n->GONGAC_endR != gr->GOGAAE_endR ||
+	n->GONGAC_endG != gr->GOGAAE_endG ||
+	n->GONGAC_endB != gr->GOGAAE_endB)
+	diffs |= GGAD_MULTIPLE_END_COLORS;
+    if (n->GONGAC_type != gr->GOGAAE_type)
+	diffs |= GGAD_MULTIPLE_TYPES;
+    if (n->GONGAC_numIntervals != gr->GOGAAE_numIntervals)
+	diffs |= GGAD_MULTIPLE_INTERVALS;
+    n->GONGAC_diffs |= diffs;
+    stop = (n->GONGAC_diffs & GROBJ_ALL_GRADIENT_DIFFS) ==
+	   GROBJ_ALL_GRADIENT_DIFFS;
+    MemUnlock(change);
+    return stop;
+}
+
+/***********************************************************************
+ *		GrObjCombineAreaNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_AREA_NOTIFICATION_DATA: the base area attributes join
+ * the GrObjNotifyAreaAttrChange.
+ */
+@extern method GrObjClass, MSG_GO_COMBINE_AREA_NOTIFICATION_DATA
+{
+    GrObjFullAreaAttrElement full;
+    GrObjNotifyAreaAttrChange *n;
+    word token;
+    Boolean stop = FALSE;
+
+    (void) pself;
+    token = @call oself::MSG_GO_GET_GROBJ_AREA_TOKEN();
+    if (!GrObjGetFullAreaAttrs(oself, token, &full))
+	return FALSE;
+    n = MemLock(change);
+    if (n == NULL)
+	return FALSE;
+    if (n->GNAAC_areaAttrDiffs & GOBAAD_FIRST_RECIPIENT) {
+	n->GNAAC_areaAttr = full.GOFAAE_base;
+	n->GNAAC_areaAttrDiffs = 0;
+    } else {
+	GrObjDiffBaseAreaAttrs(&full.GOFAAE_base, &n->GNAAC_areaAttr,
+			       &n->GNAAC_areaAttrDiffs);
+	stop = (n->GNAAC_areaAttrDiffs & GROBJ_ALL_AREA_DIFFS) ==
+	       GROBJ_ALL_AREA_DIFFS;
+    }
+    MemUnlock(change);
+    return stop;
+}
+
+/***********************************************************************
+ *		GrObjDiffBaseAreaAttrs
+ ***********************************************************************
+ * The GrObjBaseAreaAttrDiffs of a and b or'ed into *diffs.  Two
+ * gradients also compare the gradient fields that follow the base
+ * element (as the asm, even when b is the base element of a
+ * GrObjNotifyAreaAttrChange: those bytes are the diffs and beyond).
+ */
+void
+GrObjDiffBaseAreaAttrs(const GrObjBaseAreaAttrElement *a,
+		       const GrObjBaseAreaAttrElement *b,
+		       GrObjBaseAreaAttrDiffs *diffs)
+{
+    const GrObjGradientAreaAttrElement *ga =
+	(const GrObjGradientAreaAttrElement *) a;
+    const GrObjGradientAreaAttrElement *gb =
+	(const GrObjGradientAreaAttrElement *) b;
+    GrObjBaseAreaAttrDiffs d = 0;
+
+    if (b->GOBAAE_r != a->GOBAAE_r || b->GOBAAE_g != a->GOBAAE_g ||
+	b->GOBAAE_b != a->GOBAAE_b)
+	d |= GOBAAD_MULTIPLE_COLORS;
+    if (b->GOBAEE_backR != a->GOBAEE_backR ||
+	b->GOBAEE_backG != a->GOBAEE_backG ||
+	b->GOBAEE_backB != a->GOBAEE_backB)
+	d |= GOBAAD_MULTIPLE_BACKGROUND_COLORS;
+    if (b->GOBAAE_mask != a->GOBAAE_mask)
+	d |= GOBAAD_MULTIPLE_MASKS;
+    if (b->GOBAEE_aaeType != a->GOBAEE_aaeType) {
+	d |= GOBAAD_MULTIPLE_ELEMENT_TYPES;
+	/* either a gradient: all gradient fields differ */
+	if (b->GOBAEE_aaeType == GOAAET_GRADIENT ||
+	    a->GOBAEE_aaeType == GOAAET_GRADIENT)
+	    d |= GOBAAD_MULTIPLE_GRADIENT_END_COLORS |
+		 GOBAAD_MULTIPLE_GRADIENT_TYPES |
+		 GOBAAD_MULTIPLE_GRADIENT_INTERVALS;
+    } else if (b->GOBAEE_aaeType == GOAAET_GRADIENT) {
+	if (gb->GOGAAE_endR != ga->GOGAAE_endR ||
+	    gb->GOGAAE_endG != ga->GOGAAE_endG ||
+	    gb->GOGAAE_endB != ga->GOGAAE_endB)
+	    d |= GOBAAD_MULTIPLE_GRADIENT_END_COLORS;
+	if (gb->GOGAAE_type != ga->GOGAAE_type)
+	    d |= GOBAAD_MULTIPLE_GRADIENT_TYPES;
+	if (gb->GOGAAE_numIntervals != ga->GOGAAE_numIntervals)
+	    d |= GOBAAD_MULTIPLE_GRADIENT_INTERVALS;
+    }
+    if (b->GOBAAE_drawMode != a->GOBAAE_drawMode)
+	d |= GOBAAD_MULTIPLE_DRAW_MODES;
+    if (memcmp(&b->GOBAEE_pattern, &a->GOBAEE_pattern,
+	       sizeof(GraphicPattern)) != 0)
+	d |= GOBAAD_MULTIPLE_PATTERNS;
+    if (b->GOBAAE_areaInfo != a->GOBAAE_areaInfo)
+	d |= GOBAAD_MULTIPLE_INFOS;
+    *diffs |= d;
+}
+
+/***********************************************************************
+ *		GrObjCombineLineNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_LINE_NOTIFICATION_DATA: the base line attributes join
+ * the GrObjNotifyLineAttrChange.
+ */
+@extern method GrObjClass, MSG_GO_COMBINE_LINE_NOTIFICATION_DATA
+{
+    GrObjFullLineAttrElement full;
+    GrObjNotifyLineAttrChange *n;
+    word token;
+    Boolean stop = FALSE;
+
+    (void) pself;
+    token = @call oself::MSG_GO_GET_GROBJ_LINE_TOKEN();
+    if (!GrObjGetFullLineAttrs(oself, token, &full))
+	return FALSE;
+    n = MemLock(change);
+    if (n == NULL)
+	return FALSE;
+    if (n->GNLAC_lineAttrDiffs & GOBLAD_FIRST_RECIPIENT) {
+	n->GNLAC_lineAttr = full.GOFLAE_base;
+	n->GNLAC_lineAttrDiffs = 0;
+    } else {
+	GrObjDiffBaseLineAttrs(&full.GOFLAE_base, &n->GNLAC_lineAttr,
+			       &n->GNLAC_lineAttrDiffs);
+	stop = (n->GNLAC_lineAttrDiffs & GROBJ_ALL_LINE_DIFFS) ==
+	       GROBJ_ALL_LINE_DIFFS;
+    }
+    MemUnlock(change);
+    return stop;
+}
+
+/***********************************************************************
+ *		GrObjDiffBaseLineAttrs
+ ***********************************************************************
+ * The GrObjBaseLineAttrDiffs of a and b or'ed into *diffs.
+ */
+void
+GrObjDiffBaseLineAttrs(const GrObjBaseLineAttrElement *a,
+		       const GrObjBaseLineAttrElement *b,
+		       GrObjBaseLineAttrDiffs *diffs)
+{
+    GrObjBaseLineAttrDiffs d = 0;
+    byte info = b->GOBLAE_lineInfo ^ a->GOBLAE_lineInfo;
+
+    if (b->GOBLAE_r != a->GOBLAE_r || b->GOBLAE_g != a->GOBLAE_g ||
+	b->GOBLAE_b != a->GOBLAE_b)
+	d |= GOBLAD_MULTIPLE_COLORS;
+    if (b->GOBLAE_mask != a->GOBLAE_mask)
+	d |= GOBLAD_MULTIPLE_MASKS;
+    if (b->GOBLAE_arrowheadAngle != a->GOBLAE_arrowheadAngle)
+	d |= GOBLAD_MULTIPLE_ARROWHEAD_ANGLES;
+    if (b->GOBLAE_arrowheadLength != a->GOBLAE_arrowheadLength)
+	d |= GOBLAD_MULTIPLE_ARROWHEAD_LENGTHS;
+    if (info & GOLAIR_ARROWHEAD_ON_START)
+	d |= GOBLAD_ARROWHEAD_ON_START;
+    if (info & GOLAIR_ARROWHEAD_ON_END)
+	d |= GOBLAD_ARROWHEAD_ON_END;
+    if (info & GOLAIR_ARROWHEAD_FILLED)
+	d |= GOBLAD_ARROWHEAD_FILLED;
+    if (info & GOLAIR_ARROWHEAD_FILL_WITH_AREA_ATTRIBUTES)
+	d |= GOBLAD_ARROWHEAD_FILL_WITH_AREA_ATTRIBUTES;
+    if (b->GOBLAE_laeType != a->GOBLAE_laeType)
+	d |= GOBLAD_MULTIPLE_ELEMENT_TYPES;
+    if (b->GOBLAE_width.WWF_int != a->GOBLAE_width.WWF_int ||
+	b->GOBLAE_width.WWF_frac != a->GOBLAE_width.WWF_frac)
+	d |= GOBLAD_MULTIPLE_WIDTHS;
+    if (b->GOBLAE_style != a->GOBLAE_style)
+	d |= GOBLAD_MULTIPLE_STYLES;
+    *diffs |= d;
+}
+
+/***********************************************************************
+ *		GrObjCombineSelectionStateNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA: the first object
+ * (GSS_numSelected 0) stores its class, locks and attribute flags and
+ * the number of selected grobjects from the body; the others add the
+ * differing flag and lock bits and GSSD_MULTIPLE_CLASSES.
+ */
+@extern method GrObjClass, MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+{
+    GrObjNotifySelectionStateChange *n;
+    ClassStruct *cls;
+    word num = 0;
+    Boolean sent;
+
+    n = MemLock(change);
+    if (n == NULL)
+	return FALSE;
+    pself = GrObjInstOf(oself);
+    cls = *(ClassStruct **) LMemDeref(oself);
+
+    if (n->GONSSC_selectionState.GSS_numSelected != 0) {
+	n->GONSSC_grObjFlagsDiffs |= (GrObjAttrFlags)
+	    (pself->GOI_attrFlags ^ n->GONSSC_selectionState.GSS_grObjFlags);
+	n->GONSSC_locksDiffs |= (GrObjLocks)
+	    (pself->GOI_locks ^ n->GONSSC_selectionState.GSS_locks);
+	if (n->GONSSC_selectionState.GSS_classSelected != cls)
+	    n->GONSSC_selectionStateDiffs |= GSSD_MULTIPLE_CLASSES;
+	MemUnlock(change);
+	return FALSE;
+    }
+
+    n->GONSSC_selectionState.GSS_classSelected = cls;
+    n->GONSSC_selectionState.GSS_locks = pself->GOI_locks;
+    n->GONSSC_selectionState.GSS_grObjFlags = pself->GOI_attrFlags;
+    n->GONSSC_selectionStateDiffs = 0;
+    n->GONSSC_grObjFlagsDiffs = 0;
+    n->GONSSC_locksDiffs = 0;
+
+    /* the count from the body (not counted here, so the combining
+     * could stop on multiple classes) */
+    sent = GrObjMessageToBody(OptrToHandle(oself), MF_CALL,
+			      MSG_GB_GET_NUM_SELECTED_GROBJS, NULL, 0,
+			      &num, sizeof(num));
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+    n->GONSSC_selectionState.GSS_numSelected = num;
+    MemUnlock(change);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GetSCD
+ ***********************************************************************
+ * The StyleChunkDesc of the grobject style array: TRUE (the asm's
+ * carry) if there is an attribute manager (MSG_GOAM_GET_STYLE_ARRAY);
+ * else only SCD_chunk is set (0).
+ */
+static Boolean
+GetSCD(optr oself, StyleChunkDesc *scd)
+{
+    VMBlockHandle styles = 0;
+    GrObjMessage m = {MSG_GOAM_GET_STYLE_ARRAY, NULL, 0,
+		      &styles, sizeof(styles)};
+
+    scd->SCD_chunk = 0;
+    if (!GrObjMessageToGOAM(oself, MF_CALL | MF_FIXUP_DS, &m))
+	return FALSE;
+    scd->SCD_vmFile = GrObjGlobalGetVMFile(OptrToHandle(oself));
+    scd->SCD_vmBlockOrMemHandle = styles;
+    scd->SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjTestCanReturnToBaseStyle
+ ***********************************************************************
+ * Non-zero (the asm's al | ah) if the area and line tokens of the style
+ * differ from the object's.  As the asm, the tokens are used whether
+ * or not the style exists (here 0 then, not the asm's leftover ax/dx).
+ */
+static byte
+GrObjTestCanReturnToBaseStyle(optr oself,
+			      const GrObjFullAreaAttrElement *areaAttr)
+{
+    struct {
+	AreaAndLineToken *retVal;
+	word token;
+    } p;
+    AreaAndLineToken t;
+    Boolean notFound;
+    GrObjMessage m = GROBJ_MESSAGE(
+		MSG_GOAM_GET_AREA_AND_LINE_TOKENS_FROM_STYLE, &p, &notFound);
+    GrObjInstance *g;
+    word diff;
+
+    memset(&t, 0, sizeof(t));
+    p.retVal = &t;
+    p.token = areaAttr->GOFAAE_base.GOBAAE_styleElement.SSEH_style;
+    GrObjMessageToGOAM(oself, MF_CALL, &m);
+    g = GrObjInstOf(oself);
+    diff = (word) ((word) (t.AALT_areaToken - g->GOI_areaAttrToken) |
+		   (word) (t.AALT_lineToken - g->GOI_lineAttrToken));
+    return (byte) (diff | (diff >> 8));
+}
+
+/***********************************************************************
+ *		GrObjCombineStyleNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_STYLE_NOTIFICATION_DATA: the first object (style token
+ * CA_NULL_ELEMENT) stores its attribute tokens and their checksums, the
+ * style of its area element (StyleSheetGetStyle), the notify counter
+ * and whether it may redefine / return to its base style.  Others with
+ * different tokens make the style indeterminate, forbid redefining and
+ * add whether they can return to the base style.
+ */
+@extern method GrObjClass, MSG_GO_COMBINE_STYLE_NOTIFICATION_DATA
+{
+    GrObjFullAreaAttrElement areaAttr;
+    GrObjFullLineAttrElement lineAttr;
+    StyleChunkDesc scd;
+    NotifyStyleChange *n;
+    word areaToken, lineToken;
+    word usedIndex, usedToolIndex;
+    byte canReturn;
+    Boolean stop;
+
+    n = MemLock(change);
+    if (n == NULL)
+	return TRUE;
+    areaToken = pself->GOI_areaAttrToken;
+    lineToken = pself->GOI_lineAttrToken;
+    memset(&areaAttr, 0, sizeof(areaAttr));
+    GrObjGetFullAreaAttrs(oself, areaToken, &areaAttr);
+
+    if (n->NSC_styleToken != CA_NULL_ELEMENT) {
+	if (areaToken == n->NSC_attrTokens[0] &&
+	    lineToken == n->NSC_attrTokens[1]) {
+	    MemUnlock(change);
+	    return FALSE;
+	}
+	/* a different style: indeterminate, no redefine */
+	n->NSC_indeterminate = 0xff;
+	n->NSC_differsFromBase = 0;
+	if (n->NSC_canReturnToBase == 0)
+	    n->NSC_canReturnToBase =
+		GrObjTestCanReturnToBaseStyle(oself, &areaAttr);
+	/* nothing more to learn once it can return to the base */
+	stop = n->NSC_canReturnToBase != 0;
+	MemUnlock(change);
+	return stop;
+    }
+
+    /* the first: the area token and its checksum */
+    n->NSC_attrTokens[0] = areaToken;
+    n->NSC_attrChecksums[0] = StyleSheetGenerateChecksum(&areaAttr,
+							  sizeof(areaAttr));
+    memset(&scd, 0, sizeof(scd));
+    GetSCD(oself, &scd);
+    n->NSC_styleToken = areaAttr.GOFAAE_base.GOBAAE_styleElement.SSEH_style;
+    n->NSC_styleSize = StyleSheetGetStyle(&scd, n->NSC_styleToken,
+					  &n->NSC_style, &usedIndex,
+					  &usedToolIndex);
+    n->NSC_usedIndex = usedIndex;
+    n->NSC_usedToolIndex = usedToolIndex;
+
+    /* the line token and its checksum */
+    lineToken = GrObjInstOf(oself)->GOI_lineAttrToken;
+    n->NSC_attrTokens[1] = lineToken;
+    memset(&lineAttr, 0, sizeof(lineAttr));
+    GrObjGetFullLineAttrs(oself, lineToken, &lineAttr);
+    n->NSC_attrChecksums[1] = StyleSheetGenerateChecksum(&lineAttr,
+							  sizeof(lineAttr));
+    n->NSC_styleCounter = StyleSheetGetNotifyCounter();
+    n->NSC_indeterminate = 0;
+
+    /* not its own base style: may redefine and return to the base */
+    canReturn = GrObjTestCanReturnToBaseStyle(oself, &areaAttr);
+    n->NSC_differsFromBase = canReturn;
+    n->NSC_canReturnToBase = canReturn;
+    MemUnlock(change);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjCombineStyleSheetNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_STYLE_SHEET_NOTIFICATION_DATA: the style array, the
+ * notify counter and the style counts into the NotifyStyleSheetChange.
+ * TRUE (the asm's carry): the first object answers for all.
+ */
+@extern method GrObjClass, MSG_GO_COMBINE_STYLE_SHEET_NOTIFICATION_DATA
+{
+    StyleChunkDesc scd;
+    NotifyStyleSheetChange *n;
+    word toolCount;
+
+    (void) pself;
+    memset(&scd, 0, sizeof(scd));
+    GetSCD(oself, &scd);
+    n = MemLock(change);
+    if (n == NULL)
+	return TRUE;
+    n->NSSHC_styleArray.SCD_vmFile = scd.SCD_vmFile;
+    n->NSSHC_styleArray.SCD_chunk = scd.SCD_chunk;
+    n->NSSHC_styleArray.SCD_vmBlockOrMemHandle = scd.SCD_vmBlockOrMemHandle;
+    n->NSSHC_counter = StyleSheetGetNotifyCounter();
+    n->NSSHC_styleCount = StyleSheetGetStyleCounts(&scd, &toolCount);
+    n->NSSHC_toolStyleCount = toolCount;
+    MemUnlock(change);
+    return TRUE;
+}

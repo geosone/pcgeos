@@ -1,0 +1,784 @@
+/*
+ * grobjInt.goh -- the graphic object library in C (Port32): what its files
+ * share (grobjConstant.def, grobjMacro.def, the module .def files, the
+ * resources of grobjGlobal.def).  grobjProto.goh, @included at the end,
+ * has the routines called across files.
+ *
+ * The asm's register model and its C counterpart:
+ *   *ds:si  a grobject / the body / ...   optr oself (the first parameter)
+ *   ds:di   its master part              GrObjInstOf(o), BodyInstOf(o),
+ *                                        GOAMInstOf(o), HeadInstOf(o),
+ *                                        GrObjVisInstOf(o) (see below)
+ *   ds      the block of grobjects       MemHandle (OptrToHandle(oself)),
+ *                                        when a routine needs no object
+ *   ss:bp   a parameter frame            a pointer to the structure
+ *   di      a gstate                     GStateHandle gstate
+ *   dx:cx   a WWFixed                    WWFixed (by value or pointer)
+ *   carry                                Boolean result, TRUE = set
+ *   zero flag (as a result)              Boolean, as the prototype says
+ * Instance pointers are taken again after anything that may move the
+ * object block: a message to an object of the block (or any @call that
+ * may reach one), ObjVarAddData/ObjVarDeleteData, LMemAlloc/LMemReAlloc
+ * in it, ObjInstantiate into it, ChunkArray inserts in it.
+ *
+ * "ax, cx, dx, bp to many objects": the asm passed a message in
+ * registers on to children, selected grobjects, the body, the head and
+ * so on.  Port32 messages carry a goc -cg parameter structure
+ * (Port32/ABI.md section 5), so these routines take a GrObjMessage
+ * (below) or a C callback with a data pointer (the asm's "bx:di = call
+ * back routine, ax, cx, dx, bp its data"), as ObjCompProcessChildren
+ * does (CInclude/Objects/metaC.goh).  The usual way to message one
+ * object (the body, the head, the attribute manager, the edit grab) is
+ * its optr (GrObjGetBodyOD & co., grobjProto.goh) and @call/@send.
+ *
+ * Data compatibility (decided per structure):
+ * - The objects (grobjects, body, attribute manager, the wards) live in
+ *   object blocks of the document's VM file; the kernel unrelocates and
+ *   relocates them (Port32/ABI.md section 13d): their instance data,
+ *   variable data and chunks (GOI_normalTransform, GOI_spriteTransform,
+ *   the body's arrays) have the Port32 layout.  Nothing here packs them.
+ * - The attribute arrays of the attribute manager (area, line, style
+ *   and the text's arrays; GOAMI_*ArrayHandle: VM blocks) are element
+ *   and name arrays of the kernel: their RefElementHeader (4 bytes on
+ *   Port32, 3 in DOS16) follows the kernel's decision (ABI section 13,
+ *   "Chunk, element and name arrays"; the converter is open, section
+ *   14.2).  After the header the GrObj elements (GrObjBaseAreaAttrElement,
+ *   GrObjGradientAreaAttrElement, GrObjBaseLineAttrElement,
+ *   GrObjFullLineAttrElement, GrObjStyleElement) have the DOS16 field
+ *   order and sizes: bytes, words and WWFixeds, the element types are
+ *   bytes (grobj.goh, GEOS_PORT32).
+ * - The transfer format (the clipboard and the scrapbook: the
+ *   GrObjTransferBlockHeader, the per-object records written by
+ *   MSG_GO_WRITE_INSTANCE_TO_TRANSFER and its subclasses, the
+ *   VMLinkAndGrObjRelocation of a group's children) is written and read
+ *   in the DOS16 byte layout: the *DOS16 structures below, packed.  The
+ *   class of each object is an EntryPointRelocation (geode name and
+ *   export number, as the asm's ObjUnRelocateEntryPoint), so a transfer
+ *   item holds no handle or pointer.  Text, spline, bitmap and gstring
+ *   wards write their own transfer formats (those libraries' decisions,
+ *   DOS16 for spline and bitmap).
+ * - Undo data (DB items and VM chains made by GrObjGlobalAllocUndoDBItem
+ *   and the MSG_GO_*_UNDO handlers) lives only while the application
+ *   runs and is freed with the undo chain: Port32 layout.
+ * - Memory only (Port32 layout): the selection array, the priority
+ *   list, the sortable array, the object block array, the notification
+ *   blocks to the controllers (GrObjNotify*, sent by GCN; read by this
+ *   library's controllers only), the paste callback, the mouse frames.
+ *
+ * A routine that returned a flag in the carry returns a Boolean here,
+ * TRUE for carry set, unless its prototype says otherwise.
+ */
+@include <stdapp.goh>
+@include <grobj.goh>
+@include <ruler.goh>
+@include <impex.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/styles.goh>
+@include <spell.goh>
+#include <graphics.h>
+#include <gstring.h>
+#include <vm.h>
+#include <dbase.h>
+#include <chunkarr.h>
+#include <lmem.h>
+#include <object.h>
+#include <geoworks.h>
+#include <ec.h>
+#include <string.h>
+
+/* data in the DOS16 layout (the transfer format): packed */
+#if defined(GEOS_PORT32) && defined(__GNUC__)
+#define GROBJ_PACKED	__attribute__((packed))
+#else
+#define GROBJ_PACKED
+#endif
+
+/***********************************************************************
+ *		Features (grobjConstant.def, local.mk)
+ ***********************************************************************/
+
+/* the values of the 16-bit build (local.mk: GPC_INSTRUCTIONS, GPC_ART,
+ * GPC_ONLY; no XIP) */
+#define RECENTER_ON_NUDGE		FALSE
+#define KEEP_NUDGE_ON_DOC		FALSE
+#define FULL_EXECUTE_IN_PLACE		FALSE
+#define INCLUDE_TEST_CODE		0	/* bodyTest.asm: not ported */
+#define _USE_AREA_LINE_COLOR_STRING	0	/* attrConstant.def */
+#ifndef GPC_INSTRUCTIONS
+#define GPC_INSTRUCTIONS		1
+#endif
+#ifndef GPC_ART
+#define GPC_ART				1
+#endif
+#ifndef GPC_ONLY
+#define GPC_ONLY			1
+#endif
+
+/***********************************************************************
+ *		Constants (grobjConstant.def)
+ ***********************************************************************/
+
+#define MINIMUM_SELECT_DELTA		1
+
+/* the sprite (the outline dragged while moving, resizing, ...) */
+#define SPRITE_MODE			MM_INVERT
+#define SPRITE_MASK			SDM_100
+#define SPRITE_STYLE			LS_DOTTED
+#define SIMPLE_SPRITE_MODE		MM_INVERT
+#define SIMPLE_SPRITE_MASK		SDM_50
+#define SIMPLE_SPRITE_STYLE		LS_SOLID
+
+#define ROTATE_CONSTRAIN_ANGLE		45
+
+/*
+ * The estimate of a grobject's size in its block (bodyUtils: which
+ * block gets a new object).  The asm summed DOS16 sizes (fptr, word, two
+ * ObjectTransforms, GrObjActionNotificationStruct, 10); Port32 takes
+ * the host's sizes: only the choice of blocks depends on it.
+ */
+#define POTENTIAL_BASE_GROBJ_SIZE	(sizeof(void *) + sizeof(word) + \
+					 2 * sizeof(ObjectTransform) + \
+					 sizeof(GrObjActionNotificationStruct) + 10)
+#define POTENTIAL_BASE_WARD_SIZE	(sizeof(void *) + sizeof(word) + \
+					 sizeof(void *) + 4)
+#define MAX_ALLOWED_POTENTIAL_GROBJ_SIZE 8000
+#define MAX_ALLOWED_POTENTIAL_BLOCK_SIZE 40000
+#define MAX_DESIRED_BLOCK_SIZE		6000
+
+#define MAX_TEXT_OBJECT_CHARS		2500
+
+#define DEFAULT_GRADIENT_TYPE		GOGT_LEFT_TO_RIGHT
+#define DEFAULT_NUMBER_OF_GRADIENT_INTERVALS 40
+
+/* the scale factors the body accepts (WWFixed int/frac) */
+#define MIN_SCALE_FRAC			0
+#define MAX_SCALE_INT			(2 * 2)
+#define MAX_SCALE_FRAC			0
+
+/* drawing at a higher resolution (GrObjCalcIncreasedResolutionCorners,
+ * GrObjApplyIncreaseResolutionScaleFactor): coordinates times 8, the
+ * gstate scaled by 1/8 (0.2000h) */
+#define MAX_DEVICE_OBJECT_DIMENSION	0x1219
+#define INCREASE_RESOLUTION_FACTOR	8
+#define INCREASE_RESOLUTION_SHIFT	3
+#define INCREASE_RESOLUTION_SCALE_FACTOR_INT	0
+#define INCREASE_RESOLUTION_SCALE_FACTOR_FRAC	0x2000
+#define MAX_DOCUMENT_OBJECT_DIMENSION	(0x8000 / INCREASE_RESOLUTION_FACTOR)
+#if MAX_DEVICE_OBJECT_DIMENSION > MAX_DOCUMENT_OBJECT_DIMENSION
+#define MAX_OBJECT_DIMENSION		MAX_DOCUMENT_OBJECT_DIMENSION
+#else
+#define MAX_OBJECT_DIMENSION		MAX_DEVICE_OBJECT_DIMENSION
+#endif
+#define MAX_OBJECT_DIAGONAL		((MAX_OBJECT_DIMENSION * 14142L) / 10000)
+#define MAX_OBJECT_RESIZE_DELTA		(MAX_OBJECT_DIMENSION * 2)
+
+/* GrObjGStringEscs (no file uses them; kept for the numbers) */
+#define OPCODE_TO_ESC			0x4000
+#define GROBJ_GSTRING_ESC		0x4100
+#define GROBJ_CLASS_ESC			0x4101
+#define GROBJ_END_OBJECT_ESC		0x4102
+#define GROBJ_INSTANCE_DATA_ESC		0x4103
+#define GROBJ_OBJECT_SPECIFIC_ESC	0x4104
+#define GROBJ_PRE_BG_AREA_ESC		0x4105
+#define GROBJ_PRE_FG_AREA_ESC		0x4106
+#define GROBJ_PRE_BG_LINE_ESC		0x4107
+#define GROBJ_PRE_FG_LINE_ESC		0x4108
+#define GROBJ_BG_AREA_ESC		0x4109
+#define GROBJ_FG_AREA_ESC		0x410a
+#define GROBJ_BG_LINE_ESC		0x410b
+#define GROBJ_FG_LINE_ESC		0x410c
+
+/* the default font of new text objects (attrConstant.def; not PZ) */
+#define DEFAULT_GROBJ_FONT		FID_DTC_URW_ROMAN
+
+/* MessageToFloaterStatus (headConstant.def) */
+typedef word MessageToFloaterStatus;
+#define MESSAGE_TO_FLOATER_NOT_SENT	0
+#define MESSAGE_TO_FLOATER_SENT		1
+
+/* shapeConstant.def */
+#define INITIAL_POLY_ARRAY_POINTS	41
+#define MAX_POLY_ARRAY_POINTS		41
+#define ELLIPSE_SELECTION_SAFETY_ZONE	3
+#define SELECTION_ALGORITHM_FAILURE_DIMENSION 9
+#define ROUNDED_RECT_RADIUS		18
+
+/* (uiGrObjConstant.def, the MASK_DITHER_* and HEADER_* of the .ui
+ * files: grobjUIClasses.goh) */
+
+/*
+ * The fatal errors (enum FatalErrors from 0: grobjConstant.def, in the
+ * asm's order; grobj.def defines none).
+ */
+enum {
+    OBJECT_NOT_A_DRAW_OBJECT,
+    WWFIXED_DIV_BY_ZERO,
+    OBJ_EXPANSION_TOO_HIGH,
+    OBJ_IMPLOSION_TOO_HIGH,
+    OBJECT_NOT_A_BODY_OBJECT,
+    BAD_OBJECT_SHUFFLE_ASSUMPTION,
+    GRAPHIC_BODY_BAD_SCALE,
+    GRAPHIC_BODY_BAD_PASTE_GSTRING,
+    GRAPHIC_BODY_BAD_REMOVE_FLAGS,
+    GRAPHIC_BODY_ACTION_EXISTS_ON_OPEN,
+    GRAPHIC_BODY_SELECTION_EXISTS_ON_OPEN,
+    GRAPHIC_BODY_BAD_TEST_RECT_CONDITION,
+    BAD_ACTIVATE_CREATE_FLAGS,
+    GROBJ_INTERNAL_ERROR__SEEK_PROFESSIONAL_HELP,
+    GRAPHIC_NO_PARENT_WIN_FOUND,
+    GRAPHIC_OBJECT_ALREADY_OPENED,
+    GRAPHIC_OBJECT_NOT_REALIZED_YET_HAS_GWIN,
+    BAD_HANDLE_UPDATE_MODE,
+    BAD_AFTER_EDIT_ACTIONS,
+    BAD_SQUARE_ROOT_ARG,
+    BAD_POINT_IN_ELLIPSE_DIMENSION,
+    OBJECT_RESIZED_OBJECT_IS_TOO_BIG,
+    OBJECT_RESIZE_DELTAS_TOO_BIG,
+    MISSING_SPRITE_TRANSFORM_CHUNK,
+    SPRITE_TRANSFORM_ALREADY_EXISTS,
+    SPRITE_TRANSFORM_DOESNT_EXIST,
+    INVALID_PRIORITY_LIST_INDEX,
+    BAD_CURRENT_BODY_IN_HEAD,
+    BAD_REACTIVATE_CREATE,
+    BODY_NOT_A_CHILD_OF_HEAD,
+    BAD_POINTER_LINE_ANGLE_CALCULATION,
+    OBJECT_NOT_OF_CORRECT_CLASS,
+    BAD_ASSUMPTION_ABOUT_BODY_KEEPER,
+    OBJECT_BAD_IN_USE_COUNT,
+    FULL_TRANSFORM_DOESNT_EXIST,
+    NORMAL_TRANSFORM_DOESNT_EXIST,
+    OBJECTS_IN_GROUP_MAY_NOT_GRAB_MOUSE,
+    OBJECT_NOT_IN_A_GROUP,
+    OBJECT_NOT_A_GROUP_OBJECT,
+    STACK_HAS_BEEN_HOSED_BY_OBJECT_GET_GSTATE,
+    OBJECT_CANNOT_BE_IN_A_GROUP,
+    STACK_FRAME_NOT_BIG_ENOUGH_TO_BE_CALL_BACK_MESSAGE_DATA,
+    NOT_A_SYSTEM_MOUSE_MESSAGE,
+    NOT_A_GROBJ_MOUSE_MESSAGE,
+    OBJECT_VIS_PARENT_ALREADY_HAS_CHILD,
+    OBJECT_VIS_PARENT_HAS_NO_CHILD_CLASS,
+    FLOATER_IN_DOCUMENT,
+    OBJECT_NOT_IN_DOCUMENT_GETTING_MOUSE_EVENTS,
+    GROBJ_FLOATER_GUARDIAN_SHOULD_NOT_RECEIVE_DRAG,
+    GROBJ_FLOATER_GUARDIAN_SHOULD_NOT_RECEIVE_PTR,
+    GROBJ_FLOATER_GUARDIAN_SHOULD_NOT_RECEIVE_END,
+    ATTEMPTED_TO_SEND_MOUSE_EVENT_TO_VIS_FLOATER,
+    VIS_WARD_HAS_NO_GUARDIAN,
+    OBJECT_BEING_DUPLICATED_IS_NOT_THE_FLOATER,
+    UNEXPECTED_DATA_IN_GROBJ_BITMAP_BEING_DUPLICATED,
+    GROBJ_BAD_AREA_ATTR_ELEMENT,
+    GROBJ_BAD_LINE_ATTR_ELEMENT,
+    GROBJ_BAD_VM_ATTRIBUTES,
+    GROBJ_BAD_VM_FILE,
+    GROBJ_BODY_MUST_BE_ATTACHED_TO_VM,
+    GROBJ_ATTRIBITE_MANAGER_REQUIRES_THREE_ATTRIBUTE_ARRAYS,
+    GROBJ_BODY_HAS_NO_ATTRIBUTE_MANAGER,
+    GROBJ_ONLY_EDIT_GRAB_CAN_GRAB_TARGET,
+    GROBJ_BODY_SELECTION_ARRAY_NOT_FOUND,
+    GROBJ_OBJECT_TRANSFORM_IS_MISSING,
+    GROBJ_ATTRIBUTE_MANAGER_HAS_NO_TEXT_OBJECT,
+    GROBJ_EDIT_TEXT_ONLY_OBJECT_IN_DOCUMENT,
+    GROBJ_BAD_GROBJ_TEMP_MODES_PARAM,
+    GROBJ_BODY_CHANGE_GROBJ_DEPTH_BAD_OD,
+    GROBJ_GROBJECT_BEING_CREATED_SAVED_TO_FILE,
+    GROBJ_GROBJECT_BEING_MODIFIED_SAVED_TO_FILE,
+    GROBJ_BAD_GROBJ_DRAW_FLAGS,
+    GROBJ_CANT_SET_VIS_WARD_CLASS_AFTER_WARD_CREATED,
+    GROBJ_GOAM_HAS_NO_BODY_LIST_TO_DETACH_BODY_FROM,
+    GROBJ_GOAM_CANT_DETACH_BODY_NOT_IN_BODY_LIST,
+    GROBJ_BODY_NOT_ATTACHED_TO_HEAD,
+    GROBJ_CANT_SEND_MESSAGE_TO_BODY,
+    GROBJ_BAD_GROBJ_UNDO_TYPE,
+    GROBJ_CANT_CLEAR_FLOATER_WITH_UNDO,
+    GROBJ_GROBJ_NOT_A_CHILD_OF_BODY,
+    GROBJ_POINTER_SEGMENT_NOT_SAME_AS_STACK_FRAME,
+    GROBJ_BAD_GROBJ_WRAP_TEXT_TYPE,
+    GROBJ_BAD_AREA_ATTR_ELEMENT_TYPE,
+    GROBJ_BAD_LINE_ATTR_ELEMENT_TYPE,
+    GROBJ_BODY_HAS_NO_ACTION_NOTIFICATION_BUT_BIT_IS_SET,
+    GROBJ_NO_ACTIVE_STATUS_FOR_BITMAP_TOOL_CLASS,
+    GROBJ_BODY_IN_USE_COUNT_IS_ZERO,
+    GROBJ_VERY_UNBALANCED_PARENT_BOUNDS,
+    GROBJ_MISSING_PARENT_DIMENSIONS_OFFSET,
+    GROBJ_BODY_NO_MOUSE_GRAB,
+    GROBJ_GROUP_CANT_HANDLE_THIS_MESSAGE,
+    GROBJ_CHUNK_ARRAY_ENUM_RV_CANT_HANDLE_VARIABLE_SIZED_ELEMENTS,
+    GROBJ_BUMMER_YOUVE_GOT_A_NEGATIVE_LINE_WIDTH____GET_STEVE_NOW,
+    GROBJ_BITMAP_GUARDIAN_MUST_NOT_HAVE_NEGATIVE_DIMENSIONS,
+    GROBJ_BORROW_STACK_SPACE_DATA_SIZE_TOO_BIG,
+    GROBJ_BODY_SHOULD_HAVE_TARGET_EXCLUSIVE_OBJECT,
+    GROBJ_VIS_GUARDIAN_SHOULD_HAVE_VIS_WARD,
+    BUG_IN_DIMENSIONS_CALC,
+    OBJECT_HAS_SELECTED_BIT_SET_BUT_IS_NOT_IN_SELECTED_ARRAY,
+    OBJECT_DIMENSION_SUM_OVERFLOW,
+    GROBJ_CANT_EDIT_WITHOUT_ACTIVE_WARD,
+    GROBJ_BODY_UNSUSPENDED_WHEN_NOT_ALREADY_SUSPENDED,
+    GROBJ_UNSUSPENDED_WHEN_NOT_ALREADY_SUSPENDED
+};
+
+/***********************************************************************
+ *		Structures (grobjConstant.def, shapeConstant.def)
+ ***********************************************************************/
+
+/* the four corners of a transformed rectangle */
+typedef struct {
+    PointDWFixed	FPDF_TL;
+    PointDWFixed	FPDF_TR;
+    PointDWFixed	FPDF_BL;
+    PointDWFixed	FPDF_BR;
+} FourPointDWFixeds;
+
+/* moving an object so that a point of it lands on another */
+typedef struct {
+    PointDWFixed	AD_sourceDOCUMENT;
+    PointDWFixed	AD_destDOCUMENT;
+    PointDWFixed	AD_sourceOBJECT;
+} AnchorData;
+
+typedef struct {
+    PointDWFixed	SDPDWF_source;
+    PointDWFixed	SDPDWF_dest;
+} SrcDestPointDWFixeds;
+
+/*
+ * An entry of the notification tables (grobjUI.goc, bodyUI.goc,
+ * head.goc): which GCN list and notification a GrObjUINotificationTypes
+ * bit stands for, and the size of its block.  GONTE_size is the size
+ * of the Port32 structure sent (the blocks are memory only).
+ */
+typedef struct {
+    Message				GONTE_message;
+    word				GONTE_size;
+    word				GONTE_initialFlags;
+    word				GONTE_initialFlagsOffset;
+    GeoWorksGenAppGCNListType		GONTE_gcnListType;
+    GeoWorksNotificationType		GONTE_notificationType;
+} GrObjNotificationTableEntry;
+
+/* a point on a segment of a polyline (line.goc) */
+typedef struct {
+    Point	POSS_point;
+    word	POSS_apertureFrac;
+    word	POSS_lineWidth;
+    word	POSS_firstPointNum;
+    word	POSS_secondPointNum;
+    WWFixed	POSS_segmentLength;
+    WWFixed	POSS_comboLength;
+} PointOnSegmentStruct;
+
+/***********************************************************************
+ *		Passing a message on (Port32)
+ ***********************************************************************/
+
+/*
+ * A message to be sent to many objects (the asm's ax, cx, dx, bp handed
+ * on): the message, its goc -cg parameter structure (NULL, 0: none) and
+ * a reply buffer for MF_CALL (NULL, 0: none; each receiver writes it,
+ * the last one wins, as the asm's registers).  With an ObjCompCallType
+ * *_TEST_ABORT the reply is a Boolean (the asm's carry): TRUE stops.
+ * *_DONT_SAVE_PARAMS (the next receiver got the registers the last one
+ * returned) cannot be had in C in general; a message whose parameters
+ * accumulate takes a pointer in its parameter structure instead.  It is
+ * grobj.goh's GrObjMessageDesc (GOMD_message, GOMD_params, ...), which
+ * the messages that pass a message on take as well.
+ */
+typedef GrObjMessageDesc GrObjMessage;	/* (public in grobj.goh) */
+
+#define GROBJ_MESSAGE(m, p, r) \
+	((GrObjMessage) {(m), (p), sizeof(*(p)), (r), sizeof(*(r))})
+#define GROBJ_MESSAGE_NO_REPLY(m, p) \
+	((GrObjMessage) {(m), (p), sizeof(*(p)), NULL, 0})
+#define GROBJ_MESSAGE_NO_PARAMS(m) \
+	((GrObjMessage) {(m), NULL, 0, NULL, 0})
+
+/*
+ * The goc parameter structure of the GrObj mouse messages
+ * MSG_GO_LARGE_* (Port32: (MouseReturnParams *retVal, GrObjMouseData
+ * *mouseData), as MSG_META_LARGE_*), for passing them on by hand
+ * (GrObjMessage, CObjMessageP): no reply buffer, the handler writes
+ * *GOLMP_retVal.  Only calls bring the result back.
+ */
+typedef struct {
+    MouseReturnParams	*GOLMP_retVal;
+    GrObjMouseData	*GOLMP_mouseData;
+} GrObjLargeMouseParams;
+
+/*
+ * A callback per object (the asm's "bx:di = call back routine" of the
+ * process-children routines and of ObjArrayProcessChildren): parent is
+ * the body or group (or NullOptr for a plain array), child the object,
+ * cbData the state the asm had in ax, cx, dx, bp.  TRUE stops (the
+ * asm's carry).
+ */
+typedef Boolean GrObjChildCallback(optr parent, optr child, void *cbData);
+
+/***********************************************************************
+ *		Objects (the Deref macros of grobjMacro.def)
+ ***********************************************************************/
+
+/* GrObjClass is a master class (ObjDerefGrObj in grobj.goh); its
+ * subclasses (shapes, guardians, the attribute manager, the pointers)
+ * share the master part */
+#define GrObjInstOf(o)	((GrObjInstance *) ObjDerefGrObj(o))
+#define GOAMInstOf(o)	((GrObjAttributeManagerInstance *) ObjDerefGrObj(o))
+#define RectInstOf(o)	((RectInstance *) ObjDerefGrObj(o))
+#define RoundedRectInstOf(o) ((RoundedRectInstance *) ObjDerefGrObj(o))
+#define EllipseInstOf(o) ((EllipseInstance *) ObjDerefGrObj(o))
+#define LineInstOf(o)	((LineInstance *) ObjDerefGrObj(o))
+#define ArcInstOf(o)	((ArcInstance *) ObjDerefGrObj(o))
+#define GStringInstOf(o) ((GStringInstance *) ObjDerefGrObj(o))
+#define GroupInstOf(o)	((GroupInstance *) ObjDerefGrObj(o))
+#define PointerInstOf(o) ((PointerInstance *) ObjDerefGrObj(o))
+#define GrObjVisGuardianInstOf(o) \
+			((GrObjVisGuardianInstance *) ObjDerefGrObj(o))
+#define BitmapGuardianInstOf(o) ((BitmapGuardianInstance *) ObjDerefGrObj(o))
+#define SplineGuardianInstOf(o) ((SplineGuardianInstance *) ObjDerefGrObj(o))
+#define TextGuardianInstOf(o) ((TextGuardianInstance *) ObjDerefGrObj(o))
+/* the body is a VisComp */
+#define BodyInstOf(o)	((GrObjBodyInstance *) ObjDerefVis(o))
+/* the head is a MetaClass object without a master part */
+#define HeadInstOf(o)	((GrObjHeadInstance *) LMemDeref(o))
+/* the wards: GrObjVisClass (master, variant) below their Vis part */
+#define GrObjVisInstOf(o) ((GrObjVisInstance *) ObjDerefGrObjVis(o))
+
+/* the transforms of a grobject (AccessNormalTransformChunk,
+ * AccessSpriteTransformChunk): chunks in the object's block */
+#define GrObjNormalTransformOf(o) \
+	((ObjectTransform *) LMemDerefHandles(OptrToHandle(o), \
+				GrObjInstOf(o)->GOI_normalTransform))
+#define GrObjSpriteTransformOf(o) \
+	((ObjectTransform *) LMemDerefHandles(OptrToHandle(o), \
+				GrObjInstOf(o)->GOI_spriteTransform))
+
+/***********************************************************************
+ *		Sprites (ApplySpriteAttrs, ApplySimpleSpriteAttrs of
+ *		grobjMacro.def)
+ ***********************************************************************/
+
+/* the line attributes of sprites: width 0, butt caps, beveled joins;
+ * the sprite mode, mask and style */
+static inline void GrObjApplySpriteAttrs(GStateHandle gstate)
+{
+    GrSetLineWidth(gstate, 0);
+    GrSetMixMode(gstate, SPRITE_MODE);
+    GrSetLineMaskSys(gstate, SPRITE_MASK);
+    GrSetLineEnd(gstate, LE_BUTTCAP);
+    GrSetLineJoin(gstate, LJ_BEVELED);
+    GrSetLineStyle(gstate, SPRITE_STYLE, 0, NULL, 0);
+}
+
+static inline void GrObjApplySimpleSpriteAttrs(GStateHandle gstate)
+{
+    GrSetLineWidth(gstate, 0);
+    GrSetMixMode(gstate, SIMPLE_SPRITE_MODE);
+    GrSetLineMaskSys(gstate, SIMPLE_SPRITE_MASK);
+    GrSetLineEnd(gstate, LE_BUTTCAP);
+    GrSetLineJoin(gstate, LJ_BEVELED);
+    GrSetLineStyle(gstate, SIMPLE_SPRITE_STYLE, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *		Fixed point (the macros of grobjMacro.def)
+ ***********************************************************************/
+
+/*
+ * DWFixed (48 bits) and WWFixed (32 bits) as integers: adddwf, subdwf,
+ * negdwf, the j*DWF compares, ShlDWF/ShrDWF, AddWWF ... wrap and compare
+ * as the asm's 16-bit instruction sequences do, the int part truncated
+ * to its width.
+ */
+static inline int64_t GrObjDWFToI(const DWFixed *p)
+{
+    return (int64_t) p->DWF_int * 65536 + p->DWF_frac;
+}
+
+static inline void GrObjDWFFromI(DWFixed *p, int64_t v)
+{
+    p->DWF_int = (sdword) (v >> 16);
+    p->DWF_frac = (word) v;
+}
+
+static inline void GrObjDWFAdd(DWFixed *a, const DWFixed *b)
+{
+    GrObjDWFFromI(a, GrObjDWFToI(a) + GrObjDWFToI(b));
+}
+
+static inline void GrObjDWFSub(DWFixed *a, const DWFixed *b)
+{
+    GrObjDWFFromI(a, GrObjDWFToI(a) - GrObjDWFToI(b));
+}
+
+static inline void GrObjDWFNeg(DWFixed *a)
+{
+    GrObjDWFFromI(a, -GrObjDWFToI(a));
+}
+
+/* -1, 0, 1 as the signed compare of the jgDWF/jlDWF macros */
+static inline int GrObjDWFCmp(const DWFixed *a, const DWFixed *b)
+{
+    int64_t x = GrObjDWFToI(a), y = GrObjDWFToI(b);
+
+    return x < y ? -1 : x > y;
+}
+
+static inline void GrObjPDFAdd(PointDWFixed *a, const PointDWFixed *b)
+{
+    GrObjDWFAdd(&a->PDF_x, &b->PDF_x);
+    GrObjDWFAdd(&a->PDF_y, &b->PDF_y);
+}
+
+static inline void GrObjPDFSub(PointDWFixed *a, const PointDWFixed *b)
+{
+    GrObjDWFSub(&a->PDF_x, &b->PDF_x);
+    GrObjDWFSub(&a->PDF_y, &b->PDF_y);
+}
+
+static inline sdword GrObjWWFToI(WWFixed w)
+{
+    return (sdword) (((dword) (word) w.WWF_int << 16) | w.WWF_frac);
+}
+
+static inline WWFixed GrObjWWFFromI(sdword v)
+{
+    WWFixed w;
+
+    w.WWF_int = (sword) (v >> 16);
+    w.WWF_frac = (word) v;
+    return w;
+}
+
+/* WWFixedAsDWord, the kernel's Gr*WWFixed form (dx:cx) */
+static inline WWFixedAsDWord GrObjWWFAsDWord(WWFixed w)
+{
+    return ((dword) (word) w.WWF_int << 16) | w.WWF_frac;
+}
+
+static inline WWFixed GrObjWWFFromDWord(WWFixedAsDWord d)
+{
+    return GrObjWWFFromI((sdword) d);
+}
+
+static inline WWFixed GrObjWWFAdd(WWFixed a, WWFixed b)
+{
+    return GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(a) +
+				   (dword) GrObjWWFToI(b)));
+}
+
+static inline WWFixed GrObjWWFSub(WWFixed a, WWFixed b)
+{
+    return GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(a) -
+				   (dword) GrObjWWFToI(b)));
+}
+
+/* NegWWFixed (negwwf): 0x8000.0000 stays itself */
+static inline WWFixed GrObjWWFNeg(WWFixed a)
+{
+    return GrObjWWFFromI((sdword) (0u - (dword) GrObjWWFToI(a)));
+}
+
+/* RoundWWFixed: the int part rounded, half (frac bit 15) up, for
+ * negative values too (the asm tests only the frac's top bit) */
+static inline sword GrObjRoundWWF(WWFixed w)
+{
+    return (sword) (w.WWF_int + ((w.WWF_frac & 0x8000) ? 1 : 0));
+}
+
+/* RoundDWFixed: the same for a DWFixed (32-bit int part) */
+static inline sdword GrObjRoundDWF(const DWFixed *d)
+{
+    return (sdword) ((dword) d->DWF_int + ((d->DWF_frac & 0x8000) ? 1 : 0));
+}
+
+/* RoundWWFtoWBF / RoundDWFtoDWBF: the frac to its high byte, rounded on
+ * bit 7 (the low byte cleared) */
+static inline WWFixed GrObjRoundWWFToWBF(WWFixed w)
+{
+    sdword v = GrObjWWFToI(w);
+
+    if (v & 0x80)
+	v = (sdword) ((dword) v + 0x100);
+    return GrObjWWFFromI((sdword) ((dword) v & ~0xffu));
+}
+
+static inline void GrObjRoundDWFToDWBF(DWFixed *d)
+{
+    int64_t v = GrObjDWFToI(d);
+
+    if (v & 0x80)
+	v += 0x100;
+    GrObjDWFFromI(d, v & ~(int64_t) 0xff);
+}
+
+/* IncreaseResolutionShift: the WWFixed times INCREASE_RESOLUTION_FACTOR
+ * (shl frac, rcl int: the top bits fall off) */
+static inline WWFixed GrObjIncreaseResolutionShift(WWFixed w)
+{
+    return GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(w) <<
+				   INCREASE_RESOLUTION_SHIFT));
+}
+
+/***********************************************************************
+ *		The transfer format in the DOS16 layout
+ ***********************************************************************/
+
+/*
+ * DWFixed and PointDWFixed as DOS16 stores them (6 and 12 bytes;
+ * graphics.h's are 8 and 16 on Port32).
+ */
+typedef struct GROBJ_PACKED {
+    word	DWF_frac;
+    sdword	DWF_int;
+} DWFixedDOS16;
+
+typedef struct GROBJ_PACKED {
+    DWFixedDOS16	PDF_x;
+    DWFixedDOS16	PDF_y;
+} PointDWFixedDOS16;
+
+/* ObjectTransform: 44 bytes in DOS16 (48 on Port32) */
+typedef struct GROBJ_PACKED {
+    PointDWFixedDOS16	OT_center;
+    WWFixed		OT_width;
+    WWFixed		OT_height;
+    WWFixed		OT_parentWidth;
+    WWFixed		OT_parentHeight;
+    GrObjTransMatrix	OT_transform;
+} ObjectTransformDOS16;
+
+/* GrObjDefiningData: what MSG_GO_WRITE_INSTANCE_TO_TRANSFER writes after
+ * the GrObjTransferDataDirectory (52 bytes) */
+typedef struct GROBJ_PACKED {
+    GrObjAttrFlags		GODD_attrFlags;
+    GrObjLocks			GODD_locks;
+    word			GODD_areaToken;
+    word			GODD_lineToken;
+    ObjectTransformDOS16	GODD_normalTransform;
+} GrObjDefiningDataDOS16;
+
+/* GrObjTransferBlockHeader: the head of the transfer item's VM chain
+ * tree (46 bytes; the PointDWord is not dword-aligned in DOS16).  The
+ * dwords are VM chains (VMBlockHandle << 16 or DB group:item). */
+typedef struct GROBJ_PACKED {
+    VMChainTree	GOTBH_meta;
+    sdword	GOTBH_sizeX;		/* GOTBH_size.PD_x */
+    sdword	GOTBH_sizeY;		/* GOTBH_size.PD_y */
+    dword	GOTBH_areaAttrArray;
+    dword	GOTBH_lineAttrArray;
+    dword	GOTBH_styleArray;
+    dword	GOTBH_charAttrRuns;
+    dword	GOTBH_paraAttrRuns;
+    dword	GOTBH_textStyleArray;
+    dword	GOTBH_textGraphicElements;
+    dword	GOTBH_textGraphicsTree;
+} GrObjTransferBlockHeaderDOS16;
+
+/*
+ * (GrObjEntryPointRelocation, 12 bytes, GrObjTransferDataDirectory, 2,
+ * and VMLinkAndGrObjRelocation, 14, have the same layout on every host:
+ * grobj.goh's structures are used as they are.)
+ */
+
+static inline void GrObjDWFToDOS16(DWFixedDOS16 *d, const DWFixed *s)
+{
+    d->DWF_frac = s->DWF_frac;
+    d->DWF_int = s->DWF_int;
+}
+
+static inline void GrObjDWFFromDOS16(DWFixed *d, const DWFixedDOS16 *s)
+{
+    d->DWF_frac = s->DWF_frac;
+    d->DWF_int = s->DWF_int;
+}
+
+static inline void GrObjObjectTransformToDOS16(ObjectTransformDOS16 *d,
+					       const ObjectTransform *s)
+{
+    GrObjDWFToDOS16(&d->OT_center.PDF_x, &s->OT_center.PDF_x);
+    GrObjDWFToDOS16(&d->OT_center.PDF_y, &s->OT_center.PDF_y);
+    d->OT_width = s->OT_width;
+    d->OT_height = s->OT_height;
+    d->OT_parentWidth = s->OT_parentWidth;
+    d->OT_parentHeight = s->OT_parentHeight;
+    d->OT_transform = s->OT_transform;
+}
+
+static inline void GrObjObjectTransformFromDOS16(ObjectTransform *d,
+					const ObjectTransformDOS16 *s)
+{
+    GrObjDWFFromDOS16(&d->OT_center.PDF_x, &s->OT_center.PDF_x);
+    GrObjDWFFromDOS16(&d->OT_center.PDF_y, &s->OT_center.PDF_y);
+    d->OT_width = s->OT_width;
+    d->OT_height = s->OT_height;
+    d->OT_parentWidth = s->OT_parentWidth;
+    d->OT_parentHeight = s->OT_parentHeight;
+    d->OT_transform = s->OT_transform;
+}
+
+/***********************************************************************
+ *		Resources (grobjGlobal.def)
+ ***********************************************************************/
+
+/*
+ * The lmem resources the asm defined itself, in the .goc of the same
+ * name: Strings and ErrorStrings (Main/strings.goc), GrObjStyleStrings
+ * (Attr/attrStyleStrings.goc; only attrStyleDesc.goc uses them and
+ * declares its own @extern chunk lines), the default attribute arrays
+ * GrObjAreaAttr ... GrObjTextStyle (Attr/attrArrays.goc), PointerImages
+ * (GrObj/grobjUtils.goc).  The controllers' resources and
+ * GrObjBitmapFormatDialogUI come from the uic output (grobjObjs.goh:
+ * @include "grobjObjs.goh" where needed).
+ */
+@ifndef GROBJ_STRINGS
+@extern chunk rotateString;
+@extern chunk moveString;
+@extern chunk resizeString;
+@extern chunk transformString;
+@extern chunk skewString;
+@extern chunk scaleString;
+@extern chunk deleteString;
+@extern chunk createString;
+@extern chunk groupString;
+@extern chunk ungroupString;
+@extern chunk lockString;
+@extern chunk depthString;
+@extern chunk areaAttrString;
+@extern chunk lineAttrString;
+@extern chunk attrFlagsString;
+@extern chunk pasteInsideString;
+@extern chunk shuffleUpString;
+@extern chunk shuffleDownString;
+@extern chunk bringToFrontString;
+@extern chunk sendToBackString;
+@extern chunk pasteString;
+@extern chunk arcChangesString;
+@extern chunk flipString;
+@extern chunk unnamedGrObjString;
+@extern chunk pasteInsideOverlapErrorString;
+@extern chunk convertToBitmapTooBigErrorString;
+@endif
+
+@ifndef GROBJ_ATTR_ARRAYS
+@extern chunk GOGrObjBaseAreaAttrElements;
+@extern chunk GOGrObjBaseLineAttrElements;
+@extern chunk GOStyles;
+@extern chunk GOCharAttrElements;
+@extern chunk GOTVCharAttrElements;
+@extern chunk GOParaAttrElements;
+@extern chunk GOTypeElements;
+@extern chunk GOGraphicElements;
+@extern chunk GONameElements;
+@extern chunk GOTextStyles;
+@endif
+
+@ifndef GROBJ_POINTER_IMAGES
+@extern chunk ptrTextCreate;
+@extern chunk ptrTextEdit;
+@extern chunk ptrRotateTool;
+@extern chunk ptrCreate;
+@extern chunk ptrMove;
+@extern chunk ptrResize;
+@extern chunk ptrRotate;
+@extern chunk ptrZoom;
+@endif
+
+@include "grobjProto.goh"

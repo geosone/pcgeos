@@ -12,6 +12,9 @@
  *     is not there, a second launch of a single-launchable process;
  *   - GeodeUseLibrary: LCT_ATTACH and LCT_NEW_CLIENT, GeodeGetInfo,
  *     GeodeFind, ProcGetLibraryEntry, GeodeFindExport;
+ *   - ObjUnRelocateEntryPoint and ObjRelocateEntryPoint on the process
+ *     thread: entries of the process, kglib and the kernel to their
+ *     DOS16 stored form and back, a geode that is not loaded;
  *   - geode private data (GeodePrivAlloc/Read/Write/Free), freed with
  *     the process; the window variables of a geode (winGeode.c) in it;
  *   - GeodeLoad of the process: its imports from the kernel and from
@@ -69,6 +72,8 @@ typedef struct {
     word	KGAS_restored;
     word	KGAS_stateChecks;
     word	KGAS_discardChecks;
+    word	KGAS_entryChecks;
+    EntryPointRelocation KGAS_eprOwn, KGAS_eprLib, KGAS_eprKernel;
 } KGAppState;
 
 #define GEODE	0x2340
@@ -252,6 +257,18 @@ int main(int argc, char **argv)
     Check(st->KGAS_discardChecks == 4,
 	  "MSG_PROCESS_OBJ_BLOCK_DISCARD, the resource loaded again");
     Check(st->KGAS_vmChecks == 7, "object blocks in a VM file");
+    Check(st->KGAS_entryChecks == 7,
+	  "ObjRelocateEntryPoint, ObjUnRelocateEntryPoint round trips");
+    if (st->KGAS_entryChecks != 7)
+	printf("entry checks %u\n", st->KGAS_entryChecks);
+    /* the stored form is DOS16's: 8 name chars, the entry number (LE) */
+    Check(sizeof(EntryPointRelocation) == 10, "EntryPointRelocation size");
+    Check(memcmp(&st->KGAS_eprOwn, "kgapp   \x01\x00", 10) == 0,
+	  "stored entry point of the process");
+    Check(memcmp(&st->KGAS_eprLib, "kglib   \x02\x00", 10) == 0,
+	  "stored entry point of a library");
+    Check(memcmp(&st->KGAS_eprKernel, "geos    \xc6\x02", 10) == 0,
+	  "stored entry point of the kernel (MetaClass, geos.gp 0x2c6)");
     Check(!st->KGAS_restored && st->KGAS_stateChecks == 1,
 	  "a new state file");
     if (st->KGAS_vmChecks != 7)

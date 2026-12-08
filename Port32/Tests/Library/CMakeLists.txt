@@ -47,6 +47,13 @@ geos_add_test(library.spline test_spline)
 geos_test_program(test_bitmap EMBED ui bitmap bitmapobj berkeley vidmem)
 geos_add_test(library.bitmap test_bitmap)
 
+# the graphic object library (Library/GrObj): a GrObjBody with its
+# attribute manager in a VM file: shapes, attributes, geometry, the
+# selection, the mouse, groups, undo, transfer, the guardians, saved
+geos_test_program(test_grobj EMBED ui ruler styles color text spline bitmap
+                  grobj grobjobj berkeley vidmem)
+geos_add_test(library.grobj test_grobj)
+
 # the ink database of the pen library (Library/Pen/File): folders, notes,
 # titles, keywords, pages of ink and text, searches, monikers, deletes
 geos_test_program(test_inkdb EMBED ui ruler styles color text pen inkdbobj

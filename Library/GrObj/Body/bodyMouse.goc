@@ -1,0 +1,686 @@
+/*
+ * bodyMouse.goc -- after bodyMouse.asm: the mouse of the body: the
+ * large mouse events become GrObjMouseData events for the object with
+ * the body's mouse grab (the floater if no one has it), pointer events
+ * without a grab go to the head (the floater sets the pointer image),
+ * quick transfers start and end here; zooming about a point and the
+ * evaluation of a point for handles and bounds.
+ *
+ * Port32: the GrObj mouse messages (MSG_GO_LARGE_*) take the
+ * MouseReturnParams of the system message, so the flags and the pointer
+ * image (the asm's ax and cx:dx) of the grab come back as they are.
+ */
+@include "grobjInt.goh"
+
+/***********************************************************************
+ *		GrObjBodyVupAlterInputFlow
+ ***********************************************************************
+ * MSG_VIS_VUP_ALTER_INPUT_FLOW: all vis mouse grabs in the grobj are
+ * made by the body, so VIFGF_NOT_HERE is always set; the body handles
+ * the mouse events for its children, so its translation is added to a
+ * mouse grab anyway.  NOT_HERE is cleared for the next level up.
+ */
+@extern method GrObjBodyClass, MSG_VIS_VUP_ALTER_INPUT_FLOW
+{
+    PointDWord t = translation;
+    optr parent;
+
+    grabFlags &= ~VIFGF_NOT_HERE;
+    if ((grabFlags & VIFGF_MOUSE) && (grabFlags & VIFGF_GRAB)) {
+	t.PD_x = (sdword) ((dword) t.PD_x +
+			   (dword) pself->GBI_bounds.RD_left);
+	t.PD_y = (sdword) ((dword) t.PD_y +
+			   (dword) pself->GBI_bounds.RD_top);
+    }
+    parent = VisFindParent(oself);
+    if (parent)
+	@call parent::MSG_VIS_VUP_ALTER_INPUT_FLOW(t, window, object,
+						   grabType, grabFlags);
+}
+
+/***********************************************************************
+ *		GrObjBodyConvertLargeMouseDataToGrObjMouseData
+ ***********************************************************************
+ * The point, ButtonInfo and UIFunctionsActive of the LargeMouseData,
+ * the body's gstate, and GBI_currentOptions with UIFA_EXTEND and
+ * UIFA_ADJUST of the UIFunctionsActive.  (The asm's "if 0" version did
+ * the same field by field.)
+ */
+static void
+GrObjBodyConvertLargeMouseDataToGrObjMouseData(optr oself,
+					       const LargeMouseData *lmd,
+					       GrObjMouseData *gmd)
+{
+    GrObjBodyInstance *b = BodyInstOf(oself);
+
+    gmd->GOMD_point = lmd->LMD_location;
+    gmd->GOMD_buttonInfo = lmd->LMD_buttonInfo;
+    gmd->GOMD_uiFA = lmd->LMD_uiFunctionsActive;
+    gmd->GOMD_gstate = b->GBI_graphicsState;
+    gmd->GOMD_goFA = (GrObjFunctionsActive)
+	((lmd->LMD_uiFunctionsActive & (UIFA_EXTEND | UIFA_ADJUST)) |
+	 b->GBI_currentOptions);
+}
+
+/***********************************************************************
+ *		GrObjBodyLimitMouseEventsToBodyBounds
+ ***********************************************************************
+ * A mouse event outside the body (its points are relative to the
+ * body's bounds) is reeled in: negative coordinates become 0, those
+ * past the width / height become it.
+ */
+static void
+GrObjBodyLimitMouseEventsToBodyBounds(optr oself, GrObjMouseData *gmd)
+{
+    GrObjBodyInstance *b;
+    sdword w, h;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    b = BodyInstOf(oself);
+    w = (sdword) ((dword) b->GBI_bounds.RD_right -
+		  (dword) b->GBI_bounds.RD_left);
+    h = (sdword) ((dword) b->GBI_bounds.RD_bottom -
+		  (dword) b->GBI_bounds.RD_top);
+    if (gmd->GOMD_point.PDF_x.DWF_int < 0) {
+	gmd->GOMD_point.PDF_x.DWF_int = 0;
+	gmd->GOMD_point.PDF_x.DWF_frac = 0;
+    } else if (gmd->GOMD_point.PDF_x.DWF_int > w) {
+	gmd->GOMD_point.PDF_x.DWF_int = w;
+	gmd->GOMD_point.PDF_x.DWF_frac = 0;
+    }
+    if (gmd->GOMD_point.PDF_y.DWF_int < 0) {
+	gmd->GOMD_point.PDF_y.DWF_int = 0;
+	gmd->GOMD_point.PDF_y.DWF_frac = 0;
+    } else if (gmd->GOMD_point.PDF_y.DWF_int > h) {
+	gmd->GOMD_point.PDF_y.DWF_int = h;
+	gmd->GOMD_point.PDF_y.DWF_frac = 0;
+    }
+}
+
+/***********************************************************************
+ *		GrObjBodyGuaranteeMouseGrab
+ ***********************************************************************
+ * If no object has the mouse grab, the floater grabs it.
+ */
+static void
+GrObjBodyGuaranteeMouseGrab(optr oself)
+{
+    GrObjMessage m = GROBJ_MESSAGE_NO_PARAMS(MSG_GO_GRAB_MOUSE);
+
+    ECGrObjBodyCheckLMemObject(oself);
+    if (OptrToHandle(BodyInstOf(oself)->GBI_mouseGrab))
+	return;
+    GrObjBodySendMessageToFloaterIfCurrentBody(oself, &GrObjClass, &m);
+    EC_ERROR_IF(!OptrToHandle(BodyInstOf(oself)->GBI_mouseGrab),
+		GROBJ_BODY_NO_MOUSE_GRAB);
+}
+
+/***********************************************************************
+ *		GrObjBodyMouseEventCommon
+ ***********************************************************************
+ * The common part of all mouse events: GOFA_CONSTRAIN of the current
+ * modifiers from UIFA_CONSTRAIN, the options set again, the event
+ * converted (limited to the body's bounds) and called on the mouse
+ * grab (the floater grabs it if nobody has); its MouseReturnParams
+ * into *retVal.  (The asm's GrObjBodySendMessageToMouseGrab is
+ * bodyUtils' GrObjBodyMessageToMouseGrab.)
+ */
+static void
+GrObjBodyMouseEventCommon(optr oself, Message msg,
+			  const LargeMouseData *lmd, MouseReturnParams *retVal)
+{
+    GrObjBodyInstance *b;
+    GrObjMouseData gmd;
+    GrObjLargeMouseParams p = {retVal, &gmd};
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(0, &p);
+    Boolean sent;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    b = BodyInstOf(oself);
+    b->GBI_currentModifiers = (GrObjFunctionsActive)
+	((b->GBI_currentModifiers & ~GOFA_CONSTRAIN) |
+	 (lmd->LMD_uiFunctionsActive & UIFA_CONSTRAIN));
+    GrObjBodySetOptions(oself);
+
+    GrObjBodyConvertLargeMouseDataToGrObjMouseData(oself, lmd, &gmd);
+    GrObjBodyLimitMouseEventsToBodyBounds(oself, &gmd);
+    m.GOMD_message = GrObjGlobalConvertSystemMouseMessage(msg);
+    GrObjBodyGuaranteeMouseGrab(oself);
+    sent = GrObjBodyMessageToMouseGrab(oself, MF_FIXUP_DS | MF_CALL, &m);
+    EC_ERROR_IF(!sent, GROBJ_BODY_NO_MOUSE_GRAB);
+    (void) sent;
+}
+
+/***********************************************************************
+ *		GrObjBodyMouseEventToEdit
+ ***********************************************************************
+ * The event converted (not limited) and called on the edit grab.  TRUE
+ * = sent, *retVal its MouseReturnParams; FALSE = there is no edit grab.
+ */
+static Boolean
+GrObjBodyMouseEventToEdit(optr oself, Message msg,
+			  const LargeMouseData *lmd, MouseReturnParams *retVal)
+{
+    GrObjMouseData gmd;
+    GrObjLargeMouseParams p = {retVal, &gmd};
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(0, &p);
+
+    ECGrObjBodyCheckLMemObject(oself);
+    if (!OptrToHandle(BodyInstOf(oself)->GBI_targetExcl.HG_OD))
+	return FALSE;
+    GrObjBodyConvertLargeMouseDataToGrObjMouseData(oself, lmd, &gmd);
+    m.GOMD_message = GrObjGlobalConvertSystemMouseMessage(msg);
+    return GrObjBodyMessageToEdit(oself, MF_FIXUP_DS | MF_CALL, &m);
+}
+
+/***********************************************************************
+ *		GrObjBodyGetDefaultsFromRuler
+ ***********************************************************************
+ * GOFA_SNAP_TO in the default options if the ruler snaps to its grid
+ * in any way; then the options set again.
+ */
+static void
+GrObjBodyGetDefaultsFromRuler(optr oself)
+{
+    VisRulerConstrainStrategy strat = 0;
+    GrObjMessage m = {MSG_VIS_RULER_GET_CONSTRAIN_STRATEGY, NULL, 0,
+		      &strat, sizeof(strat)};
+
+    ECGrObjBodyCheckLMemObject(oself);
+    BodyInstOf(oself)->GBI_defaultOptions &= ~GOFA_SNAP_TO;
+    GrObjBodyMessageToRuler(oself, MF_FIXUP_DS | MF_CALL, &m);
+    if (strat & (VRCS_SNAP_TO_GRID_X_ABSOLUTE | VRCS_SNAP_TO_GRID_Y_ABSOLUTE |
+		 VRCS_SNAP_TO_GRID_X_RELATIVE | VRCS_SNAP_TO_GRID_Y_RELATIVE))
+	BodyInstOf(oself)->GBI_defaultOptions |= GOFA_SNAP_TO;
+    GrObjBodySetOptions(oself);
+}
+
+/***********************************************************************
+ *		GrObjBodyLargeStartSelect
+ ***********************************************************************
+ * MSG_META_LARGE_START_SELECT: the defaults from the ruler, the body
+ * made the head's current body (so that the floater can work with it),
+ * then the event to the mouse grab.
+ */
+@extern method GrObjBodyClass, MSG_META_LARGE_START_SELECT
+{
+    optr head;
+
+    (void) pself;
+    GrObjBodyGetDefaultsFromRuler(oself);
+    head = GrObjBodyGetHeadOD(oself);
+    EC_ERROR_IF(!OptrToHandle(head), GROBJ_BODY_NOT_ATTACHED_TO_HEAD);
+    if (OptrToHandle(head))
+	@send head::MSG_GH_SET_CURRENT_BODY(oself);
+    GrObjBodyMouseEventCommon(oself, message, largeMouseDataStruct,
+			      retVal);
+}
+
+/***********************************************************************
+ *		GrObjBodyLargeEndSelect
+ ***********************************************************************
+ * MSG_META_LARGE_END_SELECT: the event to the mouse grab; the keyboard
+ * modifiers last for one mouse operation only.
+ */
+@extern method GrObjBodyClass, MSG_META_LARGE_END_SELECT
+{
+    GrObjBodyMouseEventCommon(oself, message, largeMouseDataStruct,
+			      retVal);
+    pself = BodyInstOf(oself);
+    pself->GBI_currentModifiers &= ~(GOFA_SNAP_TO | GOFA_FROM_CENTER |
+				     GOFA_ABOUT_OPPOSITE);
+    GrObjBodySetOptions(oself);
+}
+
+/***********************************************************************
+ *		GrObjBodyLargeDragSelect
+ ***********************************************************************/
+@extern method GrObjBodyClass, MSG_META_LARGE_DRAG_SELECT
+{
+    (void) pself;
+    GrObjBodyMouseEventCommon(oself, message, largeMouseDataStruct,
+			      retVal);
+}
+
+/***********************************************************************
+ *		GrObjBodyLargePtr
+ ***********************************************************************
+ * MSG_META_LARGE_PTR: the point saved (GBI_lastPtr).  With a mouse grab
+ * the event goes to it.  Otherwise the mouse floats over the body: the
+ * head passes it to the floater (which sets the pointer image) and the
+ * ruler shows the tick; during a quick transfer the feedback cursor is
+ * set (or the edit grab takes the mouse if it can).
+ *
+ * Not kept: the asm returned the feedback cursor (ax after
+ * ClipboardSetQuickTransferFeedback) as the MouseReturnFlags; no flags
+ * now (those values have none of the flag bits).
+ */
+@extern method GrObjBodyClass, MSG_META_LARGE_PTR
+{
+    LargeMouseData *lmd = largeMouseDataStruct;
+    UIFunctionsActive uifa = lmd->LMD_uiFunctionsActive;
+    ClipboardQuickTransferFeedback cursor;
+    optr head, ruler, edit, owner;
+
+    pself->GBI_lastPtr = lmd->LMD_location;
+    if (OptrToHandle(pself->GBI_mouseGrab)) {
+	GrObjBodyMouseEventCommon(oself, message, lmd, retVal);
+	return;
+    }
+
+    if (uifa & UIFA_MOVE_COPY) {
+	if (!(uifa & UIFA_IN)) {
+	    /* pointer events outside our bounds: let someone else grab
+	     * them, we are not paying attention any more */
+	    VisReleaseMouse(oself);
+	    cursor = CQTF_CLEAR;
+	    goto setCursor;
+	}
+	VisGrabLargeMouse(oself);
+	if (ClipboardGetQuickTransferStatus()) {
+	    owner = GrObjTestSupportedTransferFormats(CIF_QUICK);
+	    if (!OptrToHandle(owner)) {
+		cursor = CQTF_CLEAR;
+		goto setCursor;
+	    }
+	    /* can the edit object take the mouse grab? */
+	    edit = GrObjBodyGetEditOD(oself);
+	    if (OptrToHandle(edit) &&
+		@call edit::MSG_GO_QUICK_TRANSFER_TAKE_MOUSE_GRAB_IF_POSSIBLE(
+							lmd, owner)) {
+		/* it has the grab now: the event to it */
+		GrObjBodyMouseEventCommon(oself, MSG_META_LARGE_PTR, lmd,
+					  retVal);
+		return;
+	    }
+	    /* the user's override, else a move within a body and a copy
+	     * between bodies */
+	    if (uifa & UIFA_COPY)
+		cursor = CQTF_COPY;
+	    else if (uifa & UIFA_MOVE)
+		cursor = CQTF_MOVE;
+	    else if (owner == oself)
+		cursor = CQTF_MOVE;
+	    else
+		cursor = CQTF_COPY;
+	    goto setCursor;
+	}
+    }
+
+    head = GrObjBodyGetHeadOD(oself);
+    EC_ERROR_IF(!OptrToHandle(head), GROBJ_BODY_NOT_ATTACHED_TO_HEAD);
+    if (OptrToHandle(head))
+	@call head::MSG_META_LARGE_PTR(retVal, lmd);
+    /* show the mouse tick on the ruler */
+    ruler = GrObjBodyGetRulerOD(oself);
+    if (OptrToHandle(ruler))
+	@call ruler::MSG_VIS_RULER_RULE_LARGE_PTR(&lmd->LMD_location,
+						  VRCS_OVERRIDE);
+    return;
+
+setCursor:
+    ClipboardSetQuickTransferFeedback(cursor, uifa);
+    retVal->flags = 0;
+}
+
+/***********************************************************************
+ *		GrObjBodyGiveMeMouseEvents
+ ***********************************************************************
+ * MSG_GB_GIVE_ME_MOUSE_EVENTS: childOD gets the mouse events.
+ */
+@extern method GrObjBodyClass, MSG_GB_GIVE_ME_MOUSE_EVENTS
+{
+    ECGrObjCheckLMemOD(childOD);
+    pself->GBI_mouseGrab = childOD;
+    VisGrabLargeMouse(oself);
+}
+
+/***********************************************************************
+ *		GrObjBodyDontGiveMeMouseEvents
+ ***********************************************************************
+ * MSG_GB_DONT_GIVE_ME_MOUSE_EVENTS: if childOD has the mouse grab, it
+ * is cleared and the mouse released.
+ */
+@extern method GrObjBodyClass, MSG_GB_DONT_GIVE_ME_MOUSE_EVENTS
+{
+    ECGrObjCheckLMemOD(childOD);
+    if (pself->GBI_mouseGrab != childOD)
+	return;
+    GrObjBodyClearMouseGrab(oself);
+    VisReleaseMouse(oself);
+}
+
+/***********************************************************************
+ *		GrObjBodyClearMouseGrab
+ ***********************************************************************/
+void
+GrObjBodyClearMouseGrab(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    BodyInstOf(body)->GBI_mouseGrab = NullOptr;
+}
+
+/***********************************************************************
+ *		GrObjBodyGainedMouseExcl, GrObjBodyLostMouseExcl
+ ***********************************************************************/
+@extern method GrObjBodyClass, MSG_META_GAINED_MOUSE_EXCL
+{
+    (void) oself;
+    pself->GBI_fileStatus |= GOFS_MOUSE_GRAB;
+}
+
+@extern method GrObjBodyClass, MSG_META_LOST_MOUSE_EXCL
+{
+    (void) oself;
+    pself->GBI_fileStatus &= ~GOFS_MOUSE_GRAB;
+}
+
+/***********************************************************************
+ *		GrObjBodyMessageToViewController
+ ***********************************************************************
+ * msg (recorded without a destination) to the
+ * GAGCNLT_APP_TARGET_NOTIFY_VIEW_STATE_CHANGE list of the application,
+ * where the view controller is.
+ *
+ * Not kept: without an application object the asm left the event
+ * allocated; it is freed.
+ */
+static void
+GrObjBodyMessageToViewController(optr oself, ViewCommandType command,
+				 word data)
+{
+    EventHandle ev;
+    optr app;
+
+    (void) oself;
+    ECGrObjBodyCheckLMemObject(oself);
+    ev = @record null::MSG_META_VIEW_COMMAND_CHANGE_SCALE(command, data);
+    app = GeodeGetAppObject(0);
+    if (!app) {
+	ObjFreeMessage(ev);
+	return;
+    }
+    @call app::MSG_META_GCN_LIST_SEND(0, ev, 0,
+			GAGCNLT_APP_TARGET_NOTIFY_VIEW_STATE_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		GrObjBodyCenterPoint
+ ***********************************************************************
+ * The point (rounded) scrolled to the center of the view: a
+ * MSG_GEN_VIEW_MAKE_RECT_VISIBLE (always scroll, 50% margins from the
+ * top left) up to the view (MSG_VIS_VUP_CALL_OBJECT_OF_CLASS; the asm's
+ * GrObjBodyMessageToView).
+ */
+static void
+GrObjBodyCenterPoint(optr oself, const PointDWFixed *point)
+{
+    sdword x, y;
+    EventHandle ev;
+
+    ECGrObjBodyCheckLMemObject(oself);
+    x = GrObjRoundDWF(&point->PDF_x);
+    y = GrObjRoundDWF(&point->PDF_y);
+    ev = @record GenViewClass::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(
+		MRVF_ALWAYS_SCROLL | MRVF_USE_MARGIN_FROM_TOP_LEFT,
+		MRVM_50_PERCENT,
+		MRVF_ALWAYS_SCROLL | MRVF_USE_MARGIN_FROM_TOP_LEFT,
+		MRVM_50_PERCENT, y, x, y, x);
+    @call oself::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(ev);
+}
+
+/* GBI_curScaleFactor.PF_x times 8, the int part (shlwwf x 3) */
+static sword
+GrObjBodyScaleTimes8(optr oself)
+{
+    sdword v = GrObjWWFToI(BodyInstOf(oself)->GBI_curScaleFactor.PF_x);
+
+    return (sword) (((dword) v << 3) >> 16);
+}
+
+/***********************************************************************
+ *		GrObjBodyZoomInAboutPoint
+ ***********************************************************************
+ * MSG_GB_ZOOM_IN_ABOUT_POINT: the next scale up (50, 100, 200, 400%)
+ * to the view controller, then the point scrolled to the center.
+ */
+@extern method GrObjBodyClass, MSG_GB_ZOOM_IN_ABOUT_POINT
+{
+    sword s = GrObjBodyScaleTimes8(oself);
+    word scale;
+
+    (void) pself;
+    if (s <= 3)
+	scale = 50;
+    else if (s <= 6)
+	scale = 100;
+    else if (s <= 12)
+	scale = 200;
+    else
+	scale = 400;
+    GrObjBodyMessageToViewController(oself, VCT_SET_SCALE, scale);
+    GrObjBodyCenterPoint(oself, point);
+}
+
+/***********************************************************************
+ *		GrObjBodyZoomOutAboutPoint
+ ***********************************************************************
+ * MSG_GB_ZOOM_OUT_ABOUT_POINT: the next scale down (25, 50, 100, 200%).
+ */
+@extern method GrObjBodyClass, MSG_GB_ZOOM_OUT_ABOUT_POINT
+{
+    sword s = GrObjBodyScaleTimes8(oself);
+    word scale;
+
+    (void) pself;
+    if (s <= 6)
+	scale = 25;
+    else if (s <= 12)
+	scale = 50;
+    else if (s <= 24)
+	scale = 100;
+    else
+	scale = 200;
+    GrObjBodyMessageToViewController(oself, VCT_SET_SCALE, scale);
+    GrObjBodyCenterPoint(oself, point);
+}
+
+/***********************************************************************
+ *		GrObjBodySetNormalSizeAboutPoint
+ ***********************************************************************
+ * MSG_GB_SET_NORMAL_SIZE_ABOUT_POINT: 100%, the point to the center.
+ */
+@extern method GrObjBodyClass, MSG_GB_SET_NORMAL_SIZE_ABOUT_POINT
+{
+    (void) pself;
+    GrObjBodyMessageToViewController(oself, VCT_SET_SCALE, 100);
+    GrObjBodyCenterPoint(oself, point);
+}
+
+/***********************************************************************
+ *		GrObjBodyLargeStartMoveCopy
+ ***********************************************************************
+ * MSG_META_LARGE_START_MOVE_COPY: to the edit grab if there is one.
+ * Without a selection the event is replayed.  Otherwise a quick
+ * transfer (move, copy with UIFA_COPY) of the selection starts: the
+ * transfer item is registered, the body takes the gadget exclusive and
+ * the mouse, and the pointer may roam around globally for feedback.
+ * (The asm's "if 0" version had a region of the selection's size as
+ * the feedback.)
+ */
+@extern method GrObjBodyClass, MSG_META_LARGE_START_MOVE_COPY
+{
+    LargeMouseData *lmd = largeMouseDataStruct;
+    ClipboardQuickTransferFeedback cursor;
+    VMFileHandle file;
+    VMBlockHandle block;
+
+    (void) pself;
+    if (GrObjBodyMouseEventToEdit(oself, message, lmd, retVal))
+	return;
+    /* is there a selection to move? */
+    if (GrObjBodyGetNumSelectedGrObjs(oself) == 0) {
+	retVal->flags = MRF_REPLAY;
+	return;
+    }
+    retVal->flags = MRF_PROCESSED;
+
+    /* start the UI part of the quick move (no region: the mouse
+     * position is not used) */
+    cursor = (lmd->LMD_uiFunctionsActive & UIFA_COPY) ? CQTF_COPY
+						       : CQTF_MOVE;
+    if (ClipboardStartQuickTransfer(CQTF_NOTIFICATION, cursor, 0, 0, NULL,
+				    oself))
+	return;		/* one in progress already, can't start another */
+
+    /* register the transfer item */
+    file = ClipboardGetClipboardFile();
+    block = GenerateTransferItem(oself, &lmd->LMD_location, file);
+    if (ClipboardRegisterItem(BlockIDFromFileAndBlock(file, block),
+			      CIF_QUICK))
+	return;
+
+    /* use the mouse (released when it leaves the vis bounds: on
+     * MSG_VIS_LOST_GADGET_EXCL or MSG_META_VIS_LEAVE) */
+    @call oself::MSG_VIS_TAKE_GADGET_EXCL(oself);
+    VisGrabLargeMouse(oself);
+    /* item registered: the pointer may roam around for feedback */
+    @call oself::MSG_VIS_VUP_ALLOW_GLOBAL_TRANSFER();
+}
+
+/***********************************************************************
+ *		GrObjBodyLargeEndMoveCopy
+ ***********************************************************************
+ * MSG_META_LARGE_END_MOVE_COPY: within the bounds of the edit grab the
+ * event goes to it.  Otherwise the feedback stops, the window and the
+ * application come to the top and the quick item is pasted at the
+ * point (a move from a pasteable source deletes the source's
+ * selection; a move within the body just moves the selection); the
+ * quick transfer ends.  (GrObjTestSupportedTransferFormats returns
+ * only the owner on Port32: an item without an owner counts as not
+ * pasteable, where the asm pasted it with CQNF_NO_OPERATION.)
+ */
+@extern method GrObjBodyClass, MSG_META_LARGE_END_MOVE_COPY
+{
+    LargeMouseData *lmd = largeMouseDataStruct;
+    UIFunctionsActive uifa = lmd->LMD_uiFunctionsActive;
+    RectDWFixed r;
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(MSG_GO_GET_DWF_PARENT_BOUNDS,
+					    &r);
+    ClipboardQuickNotifyFlags qnf;
+    PointDWFixed delta;
+    GrObjMessage mv = GROBJ_MESSAGE_NO_REPLY(MSG_GO_MOVE, &delta);
+    EventHandle ev;
+    optr app, owner;
+
+    (void) pself;
+    /* an edit grab with the event in its bounds gets it */
+    if (GrObjBodyMessageToEdit(oself, MF_FIXUP_DS | MF_CALL, &m) &&
+	GrObjGlobalIsPointDWFixedInsideRectDWFixed(&r, &lmd->LMD_location)) {
+	retVal->flags = 0;
+	(void) GrObjBodyMouseEventToEdit(oself, message, lmd, retVal);
+	return;
+    }
+
+    /* if we were doing feedback, stop it now */
+    VisReleaseMouse(oself);
+    /* the window group to the top, then the application */
+    ev = @record GenClass::MSG_GEN_BRING_TO_TOP();
+    @send oself::MSG_VIS_VUP_CALL_WIN_GROUP(ev);
+    app = GeodeGetAppObject(0);
+    if (app)
+	@call app::MSG_GEN_BRING_TO_TOP();
+
+    /* can we paste the transfer item? */
+    qnf = CQNF_NO_OPERATION;
+    owner = GrObjTestSupportedTransferFormats(CIF_QUICK);
+    if (OptrToHandle(owner)) {
+	/* the source is pasteable: a move deletes its selection */
+	qnf = (owner == oself) ? (CQNF_MOVE | CQNF_SOURCE_EQUAL_DEST)
+			       : CQNF_COPY;
+	if (uifa & UIFA_MOVE)
+	    qnf = (qnf & ~CQNF_COPY) | CQNF_MOVE;
+	if (uifa & UIFA_COPY)
+	    qnf = (qnf & ~CQNF_MOVE) | CQNF_COPY;
+	if (qnf == (CQNF_MOVE | CQNF_SOURCE_EQUAL_DEST)) {
+	    /* just a move: the selection by the point's distance from
+	     * the interesting point */
+	    delta = lmd->LMD_location;
+	    GrObjPDFSub(&delta, &BodyInstOf(oself)->GBI_interestingPoint);
+	    GrObjBodySendToSelectedGrObjs(oself, &mv);
+	    goto endQuick;
+	}
+	if (qnf & CQNF_MOVE)
+	    @send owner::MSG_META_DELETE();
+	@call oself::MSG_GB_QUICK_PASTE(&lmd->LMD_location);
+    }
+
+endQuick:
+    /* stop the UI part of the quick transfer (the default cursor
+     * cleared etc.), whether we took an item or not */
+    ClipboardEndQuickTransfer(qnf);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		GrObjBodyEvaluateMousePosition
+ ***********************************************************************
+ * MSG_GB_EVALUATE_MOUSE_POSITION: over a handle of a selected grobject
+ * (the floater's pointer image for moving or resizing) or over the
+ * bounds of a grobject (its normal image), or nothing.  MRFAMI_flags:
+ * the floater's MouseReturnFlags high byte | GrObjMouseReturnType.
+ */
+@extern method GrObjBodyClass, MSG_GB_EVALUATE_MOUSE_POSITION
+{
+    GrObjHandleSpecification handle = 0;
+    struct {
+	MouseReturnFlagsAndMouseImage *r;
+	GrObjPointerImageSituation s;
+    } p;
+    GrObjMessage m = GROBJ_MESSAGE_NO_REPLY(
+				MSG_GO_GET_SITUATIONAL_POINTER_IMAGE, &p);
+    byte type;
+
+    (void) pself;
+    p.r = retValue;
+    if (@call oself::MSG_GB_EVALUATE_POINT_FOR_HANDLE(point, &handle)) {
+	p.s = (handle == HANDLE_MOVE) ? GOPIS_MOVE : GOPIS_RESIZE_ROTATE;
+	type = GOMRF_HANDLE;
+    } else if (@call oself::MSG_GB_EVALUATE_POINT_FOR_BOUNDS(point)) {
+	p.s = GOPIS_NORMAL;
+	type = GOMRF_BOUNDS;
+    } else {
+	retValue->MRFAMI_flags = GOMRF_NOTHING;
+	return;
+    }
+    GrObjBodyCallFloater(oself, &m);
+    retValue->MRFAMI_flags = (MouseReturnFlags)
+	((retValue->MRFAMI_flags & 0xff00) | type);
+}
+
+/***********************************************************************
+ *		GrObjBodyEvaluatePointForHandle
+ ***********************************************************************
+ * MSG_GB_EVALUATE_POINT_FOR_HANDLE: TRUE if the point is over a handle
+ * of a selected grobject (*hitHandle is the handle).
+ */
+@extern method GrObjBodyClass, MSG_GB_EVALUATE_POINT_FOR_HANDLE
+{
+    (void) pself;
+    return GrObjGlobalCheckForPointOverAHandle(oself, point,
+			MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_RESIZE,
+			hitHandle);
+}
+
+/***********************************************************************
+ *		GrObjBodyEvaluatePointForBounds
+ ***********************************************************************
+ * MSG_GB_EVALUATE_POINT_FOR_BOUNDS: TRUE if the point is over the
+ * bounds of a grobject.
+ */
+@extern method GrObjBodyClass, MSG_GB_EVALUATE_POINT_FOR_BOUNDS
+{
+    (void) pself;
+    return GrObjGlobalCheckForPointOverBounds(oself, point);
+}

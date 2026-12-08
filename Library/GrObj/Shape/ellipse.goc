@@ -1,0 +1,314 @@
+/*
+ * ellipse.goc -- after ellipse.asm: EllipseClass: bounds and hit
+ * detection through a path, and drawing (the outline with beveled
+ * joins).
+ */
+@include "grobjInt.goh"
+
+static void EllipseGrDrawEllipse(GStateHandle gstate, sword left,
+				 sword top, sword right, sword bottom);
+
+/***********************************************************************
+ *		EllipseInitialize
+ ***********************************************************************
+ * MSG_META_INITIALIZE: the selection handle bounds for the trivial
+ * reject come from the object.
+ */
+@extern method EllipseClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = EllipseInstOf(oself);
+    pself->GOI_msgOptFlags |= GOMOF_GET_DWF_SELECTION_HANDLE_BOUNDS;
+}
+
+/***********************************************************************
+ *		EllipseIsRectDWFixedZero
+ ***********************************************************************
+ * TRUE if all of the rectangle is zero (the asm's repz scasb over the
+ * RectDWFixed, field by field here: Port32 pads DWFixed).
+ */
+static Boolean
+EllipseIsRectDWFixedZero(const RectDWFixed *r)
+{
+    return !(r->RDWF_left.DWF_int | r->RDWF_left.DWF_frac |
+	     r->RDWF_top.DWF_int | r->RDWF_top.DWF_frac |
+	     r->RDWF_right.DWF_int | r->RDWF_right.DWF_frac |
+	     r->RDWF_bottom.DWF_int | r->RDWF_bottom.DWF_frac);
+}
+
+/***********************************************************************
+ *		EllipseGetBoundingRectDWFixed
+ ***********************************************************************
+ * MSG_GO_GET_BOUNDING_RECTDWFIXED: the superclass's (RectClass, which
+ * adds the line width) when the optimized calculation applies, else
+ * the bounds of the path plus the line width.  All zeroes from the
+ * path (a very small ellipse, trivially rejected) stay zeroes for the
+ * caller to catch.
+ */
+@extern method EllipseClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    (void) pself;
+    if (GrObjCheckForOptimizedBoundsCalc(oself, retValue)) {
+	@callsuper();
+	return;
+    }
+    GrObjGetBoundingRectDWFixedFromPath(oself, retValue);
+    if (EllipseIsRectDWFixedZero(&retValue->BRD_rect))
+	return;
+    GrObjAdjustRectDWFixedByLineWidth(oself, &retValue->BRD_rect);
+}
+
+/***********************************************************************
+ *		EllipseDrawSpriteLine
+ ***********************************************************************
+ * MSG_GO_DRAW_SPRITE_LINE: the outline of the sprite.
+ */
+@extern method EllipseClass, MSG_GO_DRAW_SPRITE_LINE
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetSpriteOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrDrawEllipse(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		EllipseDrawSpriteLineHiRes
+ ***********************************************************************
+ * MSG_GO_DRAW_SPRITE_LINE_HI_RES: the same at the increased resolution.
+ */
+@extern method EllipseClass, MSG_GO_DRAW_SPRITE_LINE_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetSpriteOBJECTDimensions(oself, &w, &h);
+    GrObjCalcIncreasedResolutionCorners(w, h, gstate, &l, &t, &r, &b);
+    GrDrawEllipse(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		EllipseGetDWFSelectionHandleBoundsForTrivialReject
+ ***********************************************************************
+ * MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT: as the
+ * rounded rectangle's.
+ */
+@extern method EllipseClass,
+	MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT
+{
+    (void) pself;
+    if (!GrObjGetDWFSelectionHandleBoundsForTrivialRejectProblems(oself,
+								  retValue))
+	@callsuper();
+}
+
+/***********************************************************************
+ *		EllipseDrawLineAfterAdjust
+ ***********************************************************************
+ * The outline with the width and height grown by twice xAdj/yAdj (the
+ * adjustment negated for a negative dimension).
+ */
+static void
+EllipseDrawLineAfterAdjust(optr oself, GStateHandle gstate,
+			   WWFixed xAdj, WWFixed yAdj)
+{
+    WWFixed w, h, adj;
+    sword l, t, r, b;
+
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+
+    adj = GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(yAdj) << 1));
+    if (h.WWF_int < 0)
+	adj = GrObjWWFNeg(adj);
+    h = GrObjWWFAdd(h, adj);
+
+    adj = GrObjWWFFromI((sdword) ((dword) GrObjWWFToI(xAdj) << 1));
+    if (w.WWF_int < 0)
+	adj = GrObjWWFNeg(adj);
+    w = GrObjWWFAdd(w, adj);
+
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    EllipseGrDrawEllipse(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		EllipseIsPointWWFixedInside?
+ ***********************************************************************
+ * TRUE if the OBJECT point (rounded to a pixel) is inside the outline
+ * grown by xAdj/yAdj, drawn to a path in an OBJECT gstate.
+ */
+static Boolean
+EllipseIsPointWWFixedInside(optr oself, const PointWWFixed *point,
+			    WWFixed xAdj, WWFixed yAdj)
+{
+    GStateHandle gstate;
+    Boolean inside;
+
+    gstate = GrObjCreateGState(oself, OBJECT_GSTATE);
+    GrBeginPath(gstate, PCT_REPLACE);
+    EllipseDrawLineAfterAdjust(oself, gstate, xAdj, yAdj);
+    GrEndPath(gstate);
+    inside = GrTestPointInPath(gstate, (word) GrObjRoundWWF(point->PF_x),
+			       (word) GrObjRoundWWF(point->PF_y), ODD_EVEN);
+    GrDestroyState(gstate);
+    return inside;
+}
+
+/***********************************************************************
+ *		EllipseEvaluatePARENTPointForSelection
+ ***********************************************************************
+ * MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION: NONE outside the outline
+ * grown by the line width and the slop; else the area attributes
+ * decide, given whether the point is inside the outline shrunk by
+ * them.
+ */
+@extern method EllipseClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION
+{
+    PointWWFixed objPt;
+    WWFixed xAdj, yAdj;
+    EvaluatePositionRating rating;
+    EvaluatePositionNotes notes;
+    Boolean inner;
+
+    (void) pself;
+    if (GrObjConvertNormalPARENTToWWFOBJECT(oself, point, &objPt)) {
+	GrObjGlobalGetLineWidthPlusSlopHitDetectionAdjust(oself, &xAdj,
+							  &yAdj);
+	if (EllipseIsPointWWFixedInside(oself, &objPt, xAdj, yAdj)) {
+	    inner = EllipseIsPointWWFixedInside(oself, &objPt,
+						GrObjWWFNeg(xAdj),
+						GrObjWWFNeg(yAdj));
+	    rating = GrObjGlobalCompleteHitDetectionWithAreaAttrCheck(oself,
+							inner, &notes);
+	    goto checkSelectionLock;
+	}
+    }
+    rating = EVALUATE_NONE;
+    notes = 0;
+
+checkSelectionLock:
+    if (GrObjInstOf(oself)->GOI_locks & GOL_SELECT)
+	notes |= EPN_SELECTION_LOCK_SET;
+    retVal->EPRAN_rating = rating;
+    retVal->EPRAN_notes = notes;
+}
+
+/***********************************************************************
+ *		EllipseDrawFGArea
+ ***********************************************************************
+ * MSG_GO_DRAW_FG_AREA, MSG_GO_DRAW_CLIP_AREA, MSG_GO_DRAW_BG_AREA: the
+ * ellipse filled.
+ */
+@extern method EllipseClass, MSG_GO_DRAW_FG_AREA, MSG_GO_DRAW_CLIP_AREA,
+		MSG_GO_DRAW_BG_AREA
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrFillEllipse(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		EllipseDrawFGAreaHiRes
+ ***********************************************************************
+ * MSG_GO_DRAW_FG_AREA_HI_RES, MSG_GO_DRAW_CLIP_AREA_HI_RES,
+ * MSG_GO_DRAW_BG_AREA_HI_RES: the same at the increased resolution.
+ */
+@extern method EllipseClass, MSG_GO_DRAW_FG_AREA_HI_RES,
+		MSG_GO_DRAW_CLIP_AREA_HI_RES, MSG_GO_DRAW_BG_AREA_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcIncreasedResolutionCorners(w, h, gstate, &l, &t, &r, &b);
+    GrFillEllipse(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		EllipseDrawFGLine
+ ***********************************************************************
+ * MSG_GO_DRAW_FG_LINE, MSG_GO_DRAW_QUICK_VIEW: the outline.
+ */
+@extern method EllipseClass, MSG_GO_DRAW_FG_LINE, MSG_GO_DRAW_QUICK_VIEW
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    EllipseGrDrawEllipse(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		EllipseDrawFGLineHiRes
+ ***********************************************************************
+ * MSG_GO_DRAW_FG_LINE_HI_RES: the outline at the increased resolution.
+ */
+@extern method EllipseClass, MSG_GO_DRAW_FG_LINE_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjApplyIncreaseResolutionScaleFactor(gstate);
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcIncreasedResolutionCorners(w, h, gstate, &l, &t, &r, &b);
+    EllipseGrDrawEllipse(gstate, l, t, r, b);
+}
+
+/***********************************************************************
+ *		EllipseGrDrawEllipse
+ ***********************************************************************
+ * GrDrawEllipse with beveled joins (the gstate's join restored).
+ */
+static void
+EllipseGrDrawEllipse(GStateHandle gstate, sword left, sword top,
+		     sword right, sword bottom)
+{
+    LineJoin join;
+
+    join = GrGetLineJoin(gstate);
+    GrSetLineJoin(gstate, LJ_BEVELED);
+    GrDrawEllipse(gstate, left, top, right, bottom);
+    GrSetLineJoin(gstate, join);
+}

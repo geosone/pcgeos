@@ -1,0 +1,476 @@
+/*
+ * bodyUtils.goc -- after bodyUtils.asm: utilities of the body: filling
+ * the priority list with the objects under a point, the children in
+ * reverse draw order, the messages to the objects the body knows (the
+ * edit grab, the focus, the mouse grab, the head, the attribute manager
+ * and its text object, the ruler, the floater), busy marking, the error
+ * dialog and the EC checks of a body.
+ */
+@include "grobjInt.goh"
+
+#define BODY_MASTER_OFFSET	word_offsetof(GrObjBase, GrObj_offset)
+#define BODY_REVERSE_COMP	word_offsetof(GrObjBodyInstance, \
+					      GBI_reverseComp)
+#define GROBJ_REVERSE_LINK	word_offsetof(GrObjInstance, GOI_reverseLink)
+
+/***********************************************************************
+ *		The reverse order (as bodyProcessChildren.goc's draw order)
+ ***********************************************************************/
+
+Boolean
+GrObjBodyProcessAllGrObjsInReverseOrderCommonCB(optr body,
+						GrObjChildCallback *cb,
+						void *cbData)
+{
+    GrObjLockedChild c;
+
+    ECGrObjBodyCheckLMemObject(body);
+    c.GOLC_callBack = cb;
+    c.GOLC_cbData = cbData;
+    return ObjCompProcessChildren(body, 0, OCCT_SAVE_PARAMS_DONT_TEST_ABORT,
+				  &c, BODY_MASTER_OFFSET, BODY_REVERSE_COMP,
+				  GROBJ_REVERSE_LINK, GrObjLockedChildCB);
+}
+
+Boolean
+GrObjBodyProcessAllGrObjsInReverseOrderCommon(optr body,
+					      ObjCompCallType callType,
+					      const GrObjMessage *m)
+{
+    GrObjChildMessage d;
+
+    d.GOCM_callType = callType;
+    d.GOCM_message = m;
+    return GrObjBodyProcessAllGrObjsInReverseOrderCommonCB(body,
+					GrObjChildMessageCB, &d);
+}
+
+void
+GrObjBodySendToChildrenInReverseOrder(optr body, const GrObjMessage *m)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    GrObjBodyProcessAllGrObjsInReverseOrderCommon(body,
+				OCCT_SAVE_PARAMS_DONT_TEST_ABORT, m);
+}
+
+/***********************************************************************
+ *		MSG_GB_FILL_PRIORITY_LIST
+ ***********************************************************************
+ * GrObjBodyGetAllGrObjsUnderPointLow: in reverse draw order each child
+ * that passes the list's instructions and whose bounds hold the list's
+ * point is rated by the list's message (or rated high without one,
+ * PRIORITY_LIST_EVALUATE_PARENT_POINT_FOR_BOUNDS) and inserted; the
+ * walk stops at an object that blocks lower ones or, with
+ * PLI_STOP_AT_FIRST_HIGH, at the first high rating.  The messages
+ * (MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION/_EDIT, MSG_GO_EVALUATE_
+ * POSITION) take (EvaluatePositionRatingAndNotes *retVal, PointDWFixed
+ * *point): the asm's al (rating), ah (other), dx (notes) come back as
+ * EPRAN_rating, EPRAN_pad1, EPRAN_notes.  The handle messages
+ * (MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE and its _MOVE_RESIZE,
+ * _MOVE_ROTATE forms) take the point and return a PositEvalAndHitHandle:
+ * the handle goes in as the other data.
+ */
+
+/* GrObjBodyPointInBounds?: the parent bounds grown by the nudge units
+ * plus one (the int parts as unsigned words, high words 0, as the asm),
+ * or with PLI_CHECK_SELECTION_HANDLE_BOUNDS the selection handle
+ * bounds */
+static Boolean
+GrObjBodyPointInBounds(optr child, PriorityListInstructions inst,
+		       const PointDWFixed *point)
+{
+    RectDWFixed b;
+    WWFixed nx, ny;
+    int64_t dx, dy;
+
+    ECGrObjCheckLMemObject(child);
+    if (inst & PLI_CHECK_SELECTION_HANDLE_BOUNDS) {
+	GrObjOptGetDWFSelectionHandleBoundsForTrivialReject(child, &b);
+    } else {
+	GrObjGetDWFPARENTBounds(child, &b);
+	GrObjGetCurrentNudgeUnitsWWFixed(OptrToHandle(child), &nx, &ny);
+	dx = ((int64_t) (word) (nx.WWF_int + 1) << 16) | nx.WWF_frac;
+	dy = ((int64_t) (word) (ny.WWF_int + 1) << 16) | ny.WWF_frac;
+	GrObjDWFFromI(&b.RDWF_left, GrObjDWFToI(&b.RDWF_left) - dx);
+	GrObjDWFFromI(&b.RDWF_top, GrObjDWFToI(&b.RDWF_top) - dy);
+	GrObjDWFFromI(&b.RDWF_right, GrObjDWFToI(&b.RDWF_right) + dx);
+	GrObjDWFFromI(&b.RDWF_bottom, GrObjDWFToI(&b.RDWF_bottom) + dy);
+    }
+    return GrObjGlobalIsPointDWFixedInsideRectDWFixed(&b, point);
+}
+
+/* GrObjBodyCertifyGrObj?: only selected objects, only objects of the
+ * list's class exactly (MB_class, no subclasses) */
+static Boolean
+GrObjBodyCertifyGrObj(optr child, optr list)
+{
+    PriorityListInstructions inst = PriorityListGetInstructions(list);
+
+    if (!inst)
+	return TRUE;
+    if ((inst & PLI_ONLY_PROCESS_SELECTED) &&
+	!(GrObjInstOf(child)->GOI_tempState & GOTM_SELECTED))
+	return FALSE;
+    if ((inst & PLI_ONLY_PROCESS_CLASS) &&
+	((MetaBase *) LMemDeref(child))->MB_class !=
+	PriorityListGetClass(list))
+	return FALSE;
+    return TRUE;
+}
+
+/* GrObjBodyOKToInsert? */
+static Boolean
+GrObjBodyOKToInsert(optr child, optr list, EvaluatePositionRating rating,
+		    EvaluatePositionNotes notes)
+{
+    PriorityListInstructions inst = PriorityListGetInstructions(list);
+
+    if ((inst & PLI_ONLY_INSERT_HIGH) && rating != EVALUATE_HIGH)
+	return FALSE;
+    if ((inst & PLI_ONLY_INSERT_CLASS) &&
+	!ObjIsObjectInClass(child, PriorityListGetClass(list)))
+	return FALSE;
+    if ((inst & PLI_DONT_INSERT_OBJECTS_WITH_SELECTION_LOCK) &&
+	(notes & EPN_SELECTION_LOCK_SET))
+	return FALSE;
+    return TRUE;
+}
+
+/* GrObjBodyPrematureStop? */
+static Boolean
+GrObjBodyPrematureStop(optr list, EvaluatePositionRating rating,
+		       EvaluatePositionNotes notes)
+{
+    if (notes & EPN_BLOCKS_LOWER_OBJECTS)
+	return TRUE;
+    if ((PriorityListGetInstructions(list) & PLI_STOP_AT_FIRST_HIGH) &&
+	rating == EVALUATE_HIGH)
+	return TRUE;
+    return FALSE;
+}
+
+static Boolean
+GrObjBodyGetAllGrObjsUnderPointLowCB(optr parent, optr child, void *cbData)
+{
+    optr list = *(optr *) cbData;
+    PointDWFixed parentPoint;
+    EvaluatePositionRatingAndNotes ret;
+    struct {
+	EvaluatePositionRatingAndNotes	*retVal;
+	PointDWFixed			*point;
+    } p;
+    Message msg;
+
+    (void) parent;
+    PriorityListGetPLPoint(list, &parentPoint);
+    if (!GrObjBodyCertifyGrObj(child, list))
+	return FALSE;
+    if (!GrObjBodyPointInBounds(child, PriorityListGetInstructions(list),
+				&parentPoint))
+	return FALSE;
+
+    memset(&ret, 0, sizeof(ret));
+    msg = PriorityListGetMethod(list);
+    if (msg == PRIORITY_LIST_EVALUATE_PARENT_POINT_FOR_BOUNDS) {
+	ret.EPRAN_rating = EVALUATE_HIGH;
+    } else if (msg == MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE ||
+	       msg == MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_RESIZE ||
+	       msg == MSG_GO_EVALUATE_PARENT_POINT_FOR_HANDLE_MOVE_ROTATE) {
+	/* the handle messages take the point and return the rating and
+	 * the hit handle (the asm's al, ah; dx 0) */
+	PositEvalAndHitHandle h;
+
+	CObjMessageP(MF_CALL, child, msg, &parentPoint, sizeof(parentPoint),
+		     &h, sizeof(h));
+	ret.EPRAN_rating = h.evaluation;
+	ret.EPRAN_pad1 = h.hitHandle;
+	if (ret.EPRAN_rating == EVALUATE_NONE)
+	    return GrObjBodyPrematureStop(list, ret.EPRAN_rating,
+					  ret.EPRAN_notes);
+    } else {
+	p.retVal = &ret;
+	p.point = &parentPoint;
+	CObjMessageP(MF_CALL, child, msg, &p, sizeof(p), NULL, 0);
+	if (ret.EPRAN_rating == EVALUATE_NONE)
+	    return GrObjBodyPrematureStop(list, ret.EPRAN_rating,
+					  ret.EPRAN_notes);
+    }
+    if (GrObjBodyOKToInsert(child, list, ret.EPRAN_rating,
+			    ret.EPRAN_notes))
+	PriorityListInsert(list, child, ret.EPRAN_rating, ret.EPRAN_pad1);
+    return GrObjBodyPrematureStop(list, ret.EPRAN_rating, ret.EPRAN_notes);
+}
+
+@extern method GrObjBodyClass, MSG_GB_FILL_PRIORITY_LIST
+{
+    optr list = ConstructOptr(OptrToHandle(oself), pself->GBI_priorityList);
+
+    ECGrObjBodyCheckLMemObject(oself);
+    GrObjBodyProcessAllGrObjsInReverseOrderCommonCB(oself,
+		GrObjBodyGetAllGrObjsUnderPointLowCB, &list);
+}
+
+/***********************************************************************
+ *		GrObjBodyGetHighestSelectedChildPosition
+ ***********************************************************************
+ * Not kept: the asm's callback forgot the stc when it found the selected
+ * child (the sub before left the carry clear), so the walk went on and
+ * the result was undefined; here it stops there.
+ */
+typedef struct {
+    word	HSC_reversePos;
+    word	HSC_drawPos;
+} HighestSelectedData;
+
+static Boolean
+GrObjBodyGetHighestSelectedChildPositionCB(optr parent, optr child,
+					   void *cbData)
+{
+    HighestSelectedData *d = cbData;
+    word reversePos;
+
+    if (!(GrObjInstOf(child)->GOI_tempState & GOTM_SELECTED)) {
+	d->HSC_reversePos++;
+	return FALSE;
+    }
+    reversePos = d->HSC_reversePos;
+    d->HSC_drawPos = (word) (BodyInstOf(parent)->GBI_childCount -
+			     reversePos - 1);
+    return TRUE;
+}
+
+Boolean
+GrObjBodyGetHighestSelectedChildPosition(optr body, word *drawPos,
+					 word *reversePos)
+{
+    HighestSelectedData d;
+
+    ECGrObjBodyCheckLMemObject(body);
+    d.HSC_reversePos = 0;
+    d.HSC_drawPos = 0;
+    if (!GrObjBodyProcessAllGrObjsInReverseOrderCommonCB(body,
+		GrObjBodyGetHighestSelectedChildPositionCB, &d))
+	return FALSE;
+    *drawPos = d.HSC_drawPos;
+    *reversePos = d.HSC_reversePos;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		The objects the body knows
+ ***********************************************************************/
+
+optr
+GrObjBodyGetEditOD(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyInstOf(body)->GBI_targetExcl.HG_OD;
+}
+
+optr
+GrObjBodyGetFocusOD(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyInstOf(body)->GBI_focusExcl.HG_OD;
+}
+
+optr
+GrObjBodyGetGOAMOD(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyInstOf(body)->GBI_goam;
+}
+
+optr
+GrObjBodyGetHeadOD(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyInstOf(body)->GBI_head;
+}
+
+optr
+GrObjBodyGetMouseGrabOD(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyInstOf(body)->GBI_mouseGrab;
+}
+
+optr
+GrObjBodyGetRulerOD(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    return BodyInstOf(body)->GBI_ruler;
+}
+
+optr
+GrObjBodyGetGOAMTextOD(optr body)
+{
+    optr goam = GrObjBodyGetGOAMOD(body);
+
+    EC_ERROR_IF(!OptrToHandle(goam), GROBJ_BODY_HAS_NO_ATTRIBUTE_MANAGER);
+    if (!OptrToHandle(goam))
+	return NullOptr;
+    return @call goam::MSG_GOAM_GET_TEXT_OD();
+}
+
+/* m to od with the asm's MessageFlags: MF_CALL calls (reply into m's
+ * buffer), else a send; FALSE (the asm's zero flag) if there is no od */
+static Boolean
+BodyMessageToOD(optr od, MessageFlags mf, const GrObjMessage *m)
+{
+    if (!OptrToHandle(od))
+	return FALSE;
+    if (mf & MF_CALL)
+	CObjMessageP(mf | MF_FIXUP_DS, od, m->GOMD_message, m->GOMD_params,
+		     m->GOMD_paramSize, m->GOMD_reply, m->GOMD_replySize);
+    else
+	CObjMessageP(mf | MF_FIXUP_DS, od, m->GOMD_message, m->GOMD_params,
+		     m->GOMD_paramSize, NULL, 0);
+    return TRUE;
+}
+
+Boolean
+GrObjBodyMessageToEdit(optr body, MessageFlags mf, const GrObjMessage *m)
+{
+    return BodyMessageToOD(GrObjBodyGetEditOD(body), mf, m);
+}
+
+Boolean
+GrObjBodyMessageToFocus(optr body, MessageFlags mf, const GrObjMessage *m)
+{
+    return BodyMessageToOD(GrObjBodyGetFocusOD(body), mf, m);
+}
+
+Boolean
+GrObjBodyMessageToHead(optr body, MessageFlags mf, const GrObjMessage *m)
+{
+    return BodyMessageToOD(GrObjBodyGetHeadOD(body), mf, m);
+}
+
+Boolean
+GrObjBodyMessageToMouseGrab(optr body, MessageFlags mf,
+			    const GrObjMessage *m)
+{
+    return BodyMessageToOD(GrObjBodyGetMouseGrabOD(body), mf, m);
+}
+
+Boolean
+GrObjBodyMessageToRuler(optr body, MessageFlags mf, const GrObjMessage *m)
+{
+    return BodyMessageToOD(GrObjBodyGetRulerOD(body), mf, m);
+}
+
+Boolean
+GrObjBodyMessageToGOAM(optr body, MessageFlags mf, const GrObjMessage *m)
+{
+    optr goam = GrObjBodyGetGOAMOD(body);
+
+    EC_ERROR_IF(!OptrToHandle(goam), GROBJ_BODY_HAS_NO_ATTRIBUTE_MANAGER);
+    BodyMessageToOD(goam, mf, m);
+    return TRUE;
+}
+
+Boolean
+GrObjBodyMessageToGOAMText(optr body, MessageFlags mf,
+			   const GrObjMessage *m)
+{
+    BodyMessageToOD(GrObjBodyGetGOAMTextOD(body), mf, m);
+    return TRUE;
+}
+
+/*
+ * GrObjBodySendMessageToFloaterIfCurrentBody: m recorded as a classed
+ * event of msgClass, sent to the head, which passes it to the floater
+ * if this body is its current one.
+ */
+void
+GrObjBodySendMessageToFloaterIfCurrentBody(optr body, ClassStruct *msgClass,
+					   const GrObjMessage *m)
+{
+    EventHandle ev = 0;
+    optr head;
+
+    ECGrObjBodyCheckLMemObject(body);
+#if ERROR_CHECK
+    ECCheckClass(msgClass);
+#endif
+    head = BodyInstOf(body)->GBI_head;
+    CObjMessageP(MF_RECORD, (optr) (uintptr_t) msgClass, m->GOMD_message,
+		 m->GOMD_params, m->GOMD_paramSize, &ev, sizeof(ev));
+    @send head::MSG_GH_CLASSED_EVENT_TO_FLOATER_IF_CURRENT_BODY(ev, body);
+}
+
+/* GrObjBodyCallFloater: m recorded without a destination, called on the
+ * floater by the head (MSG_GH_CALL_FLOATER), its reply into m's buffer */
+void
+GrObjBodyCallFloater(optr body, const GrObjMessage *m)
+{
+    EventHandle ev = 0;
+    optr head;
+
+    ECGrObjBodyCheckLMemObject(body);
+    head = BodyInstOf(body)->GBI_head;
+    CObjMessageP(MF_RECORD, NullOptr, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, &ev, sizeof(ev));
+    @call head::MSG_GH_CALL_FLOATER(ev, m->GOMD_reply, m->GOMD_replySize);
+}
+
+/***********************************************************************
+ *		GBMarkBusy, GBMarkNotBusy
+ ***********************************************************************
+ * GenCallApplication: nothing without an application object.
+ */
+void
+GBMarkBusy(optr body)
+{
+    optr app = GeodeGetAppObject(0);
+
+    ECGrObjBodyCheckLMemObject(body);
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_BUSY();
+    @call body::MSG_META_SUSPEND();
+}
+
+void
+GBMarkNotBusy(optr body)
+{
+    optr app;
+
+    ECGrObjBodyCheckLMemObject(body);
+    @call body::MSG_META_UNSUSPEND();
+    app = GeodeGetAppObject(0);
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/***********************************************************************
+ *		GrObjBodyStandardError
+ ***********************************************************************/
+void
+GrObjBodyStandardError(optr errorString)
+{
+    (void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+		errorString,
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/***********************************************************************
+ *		EC
+ ***********************************************************************/
+#if ERROR_CHECK
+void
+ECGrObjBodyCheckLMemObject(optr body)
+{
+    ECCheckLMemObject(body);
+    EC_ERROR_IF(!ObjIsObjectInClass(body, &GrObjBodyClass),
+		OBJECT_NOT_A_BODY_OBJECT);
+}
+
+void
+ECGrObjBodyCheckLMemOD(optr body)
+{
+    EC_ERROR_IF(!@call body::MSG_META_IS_OBJECT_IN_CLASS(&GrObjBodyClass),
+		OBJECT_NOT_A_BODY_OBJECT);
+}
+#endif

@@ -1,0 +1,962 @@
+/*
+ * attrMgr.goc -- after attrMgr.asm: the methods of the attribute manager
+ * (GrObjAttributeManagerClass; its @classdecl is in attrManager.goc):
+ * the list of bodies it serves, the creation of the attribute arrays
+ * (area, line, style and the text's arrays, duplicated from the
+ * resources of attrArrays.goc and attached to the document's VM file),
+ * its text object holding the default text attributes, the element
+ * array operations for the grobjects and the style sheet parameters.
+ */
+@include "grobjInt.goh"
+
+/* the default elements of the arrays (attrArrays.asm) */
+#define GOA_NORMAL_AREA_ATTR	0
+#define GOL_NORMAL_LINE_ATTR	0
+#define GOC_NORMAL_CHAR_ATTR	0
+#define GOP_NORMAL_PARA_ATTR	0
+#define GOT_NORMAL_TYPE		0
+
+/* the goc -cg parameter structures of the messages passed on to the
+ * bodies (Port32/ABI.md section 5) */
+typedef struct {
+    word	SATP_oldToken;
+    word	SATP_newToken;
+    Boolean	SATP_updateRefs;
+} GOAMSubstTokenParams;
+
+typedef struct {
+    GrObjDrawFlags	SDFP_set;
+    GrObjDrawFlags	SDFP_reset;
+} GOAMDrawFlagsParams;
+
+#if ERROR_CHECK
+/*
+ * ECGrObjAttributeManagerCheckLMemObject: fatal unless o is a
+ * GrObjAttributeManagerClass object.
+ */
+static void ECGrObjAttributeManagerCheckLMemObject(optr o)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(o, &GrObjAttributeManagerClass),
+		OBJECT_NOT_OF_CORRECT_CLASS);
+}
+#else
+#define ECGrObjAttributeManagerCheckLMemObject(o)
+#endif
+
+/***********************************************************************
+ *		Messages on to the bodies and the text object
+ ***********************************************************************/
+
+/*
+ * GOAMMessageToBodyList: m to every body of the body list (each called,
+ * OCCT_SAVE_PARAMS_DONT_TEST_ABORT, as the asm's ObjArrayProcessChildren
+ * did whatever the flags).
+ */
+void GOAMMessageToBodyList(optr goam, MessageFlags mf, const GrObjMessage *m)
+{
+    ChunkHandle list;
+
+    (void) mf;
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    list = GOAMInstOf(goam)->GOAMI_bodyList;
+    if (!list)
+	return;
+    (void) ObjArrayProcessChildrenMsg(ConstructOptr(OptrToHandle(goam),
+						    list),
+				      goam, NullOptr,
+				      OCCT_SAVE_PARAMS_DONT_TEST_ABORT, m);
+}
+
+/* GrObjAttributeManagerGetTextOD: the text object of the defaults */
+optr GrObjAttributeManagerGetTextOD(optr goam)
+{
+    return GOAMInstOf(goam)->GOAMI_text;
+}
+
+/* GrObjAttributeManagerMessageToText: m to the text object */
+void GrObjAttributeManagerMessageToText(optr goam, MessageFlags mf,
+					const GrObjMessage *m)
+{
+    optr text;
+
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    text = GOAMInstOf(goam)->GOAMI_text;
+    EC_ERROR_IF(!OptrToHandle(text),
+		GROBJ_ATTRIBUTE_MANAGER_HAS_NO_TEXT_OBJECT);
+    if (mf & MF_CALL)
+	(void) CObjMessageP((word) (mf | MF_FIXUP_DS), text,
+			    m->GOMD_message, m->GOMD_params,
+			    m->GOMD_paramSize, m->GOMD_reply,
+			    m->GOMD_replySize);
+    else
+	(void) CObjMessageP((word) (mf | MF_FIXUP_DS), text,
+			    m->GOMD_message, m->GOMD_params,
+			    m->GOMD_paramSize, NULL, 0);
+}
+
+/***********************************************************************
+ *		UI notification, text attributes
+ ***********************************************************************/
+
+/* GOAMSendUINotification: the bodies update their controllers (the
+ * asm borrowed stack space around it: not needed on Port32) */
+@extern method GrObjAttributeManagerClass, MSG_GO_SEND_UI_NOTIFICATION
+{
+    GrObjUINotificationTypes t = notifications;
+
+    GOAMMessageToBodyList(oself, MF_FIXUP_DS,
+			  &GROBJ_MESSAGE_NO_REPLY(MSG_GB_UPDATE_UI_CONTROLLERS,
+						  &t));
+}
+
+/* GOAMCombineSelectionStateNotificationData: the attribute manager is
+ * never selected, but its locks and flags are reported.  TRUE (the
+ * asm's carry: stop) if the block cannot be locked */
+@extern method GrObjAttributeManagerClass,
+	MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+{
+    GrObjNotifySelectionStateChange *n = MemLock(change);
+    GrObjInstance *g;
+
+    if (!n)
+	return TRUE;
+    g = GrObjInstOf(oself);
+    n->GONSSC_selectionState.GSS_locks = g->GOI_locks;
+    n->GONSSC_selectionState.GSS_grObjFlags = g->GOI_attrFlags;
+    n->GONSSC_selectionStateDiffs = 0;
+    n->GONSSC_grObjFlagsDiffs = 0;
+    n->GONSSC_locksDiffs = 0;
+    n->GONSSC_selectionState.GSS_numSelected = 0;
+    MemUnlock(change);
+    return FALSE;
+}
+
+/* GOAMSubstTextAttrToken: to the texts of all bodies (relayed), then to
+ * the attribute manager's text object */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_SUBST_TEXT_ATTR_TOKEN
+{
+    /* (the asm stored the message number: non-zero) */
+    params->VTSATP_relayedToLikeTextObjects = TRUE;
+    GOAMMessageToBodyList(oself, MF_FIXUP_DS,
+			  &GROBJ_MESSAGE_NO_REPLY(MSG_GB_SUBST_TEXT_ATTR_TOKEN,
+						  params));
+    GrObjAttributeManagerMessageToText(oself, 0,
+			&GROBJ_MESSAGE_NO_REPLY(MSG_VIS_TEXT_SUBST_ATTR_TOKEN,
+						params));
+}
+
+/* GOAMRecalcForTextAttrChange: the bodies recalculate their texts */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_RECALC_FOR_TEXT_ATTR_CHANGE
+{
+    (void) relayed;
+    GOAMMessageToBodyList(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GB_RECALC_FOR_TEXT_ATTR_CHANGE));
+}
+
+/***********************************************************************
+ *		Style sheet changes
+ ***********************************************************************/
+
+/* GrObjAttributeManagerInvalidateBodies */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_INVALIDATE_BODIES
+{
+    GOAMMessageToBodyList(oself, MF_FIXUP_DS,
+			  &GROBJ_MESSAGE_NO_PARAMS(MSG_GB_INVALIDATE));
+}
+
+/* GrObjAttributeManagerSubstAreaToken: the bodies' grobjects, then the
+ * attribute manager itself as a grobject (GrObjClass) */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_SUBST_AREA_TOKEN
+{
+    GOAMSubstTokenParams p;
+
+    p.SATP_oldToken = oldToken;
+    p.SATP_newToken = newToken;
+    p.SATP_updateRefs = updateReferenceCounts;
+    GOAMMessageToBodyList(oself, MF_FIXUP_DS,
+			  &GROBJ_MESSAGE_NO_REPLY(MSG_GB_SUBST_AREA_TOKEN,
+						  &p));
+    @callsuper oself::GrObjAttributeManagerClass::MSG_GO_SUBST_AREA_TOKEN(
+					oldToken, newToken,
+					updateReferenceCounts);
+}
+
+/* GrObjAttributeManagerSubstLineToken */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_SUBST_LINE_TOKEN
+{
+    GOAMSubstTokenParams p;
+
+    p.SATP_oldToken = oldToken;
+    p.SATP_newToken = newToken;
+    p.SATP_updateRefs = updateReferenceCounts;
+    GOAMMessageToBodyList(oself, MF_FIXUP_DS,
+			  &GROBJ_MESSAGE_NO_REPLY(MSG_GB_SUBST_LINE_TOKEN,
+						  &p));
+    @callsuper oself::GrObjAttributeManagerClass::MSG_GO_SUBST_LINE_TOKEN(
+					oldToken, newToken,
+					updateReferenceCounts);
+}
+
+/***********************************************************************
+ *		The body list
+ ***********************************************************************/
+
+/*
+ * GrObjAttributeManagerBodyListEnum: callback on every element (an
+ * optr) of the body list; TRUE if a callback stopped.  (No EC check of
+ * the object: called while unrelocating.)
+ */
+static Boolean GrObjAttributeManagerBodyListEnum(optr goam,
+				Boolean (*callback)(void *element,
+						    void *enumData),
+				void *enumData)
+{
+    ChunkHandle list = GOAMInstOf(goam)->GOAMI_bodyList;
+
+    if (!list)
+	return FALSE;
+    return ChunkArrayEnum(ConstructOptr(OptrToHandle(goam), list),
+			  enumData, callback);
+}
+
+typedef struct {
+    optr	SBLD_body;	/* cx:dx */
+    void	*SBLD_found;	/* ax */
+} SearchBodyListData;
+
+/* GrObjAttributeManagerSearchBodyListCB: TRUE (found) if the element
+ * is the body */
+static Boolean GrObjAttributeManagerSearchBodyListCB(void *element,
+						     void *enumData)
+{
+    SearchBodyListData *d = enumData;
+    optr o;
+
+    memcpy(&o, element, sizeof(o));
+    if (OptrToHandle(o) != OptrToHandle(d->SBLD_body) ||
+	OptrToChunk(o) != OptrToChunk(d->SBLD_body))
+	return FALSE;
+    d->SBLD_found = element;
+    return TRUE;
+}
+
+/* GrObjAttributeManagerSearchBodyList: the element of body, NULL if
+ * not in the list (the asm's carry clear) */
+static void *GrObjAttributeManagerSearchBodyList(optr goam, optr body)
+{
+    SearchBodyListData d;
+
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    d.SBLD_body = body;
+    d.SBLD_found = NULL;
+    if (!GrObjAttributeManagerBodyListEnum(goam,
+				GrObjAttributeManagerSearchBodyListCB, &d))
+	return NULL;
+    return d.SBLD_found;
+}
+
+/* GOAMCreateBodyArray: the chunk array of body optrs in the attribute
+ * manager's block */
+static void GOAMCreateBodyArray(optr goam)
+{
+    ChunkHandle list;
+
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    list = ChunkArrayCreate(OptrToHandle(goam), sizeof(optr), 0, 0);
+    GOAMInstOf(goam)->GOAMI_bodyList = list;
+    ObjMarkDirty(goam);
+}
+
+/* GrObjAttributeManagerAttachBody: body into the list (not twice) */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_ATTACH_BODY
+{
+    optr *e;
+
+    if (!pself->GOAMI_bodyList)
+	GOAMCreateBodyArray(oself);
+    if (GrObjAttributeManagerSearchBodyList(oself, bodyOD))
+	return;
+    e = ChunkArrayAppend(ConstructOptr(OptrToHandle(oself),
+				       GOAMInstOf(oself)->GOAMI_bodyList),
+			 0);
+    memcpy(e, &bodyOD, sizeof(bodyOD));
+}
+
+/* GrObjAttributeManagerDetachBody: body out of the list */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_DETACH_BODY
+{
+    void *e;
+
+    EC_ERROR_IF(!pself->GOAMI_bodyList,
+		GROBJ_GOAM_HAS_NO_BODY_LIST_TO_DETACH_BODY_FROM);
+    e = GrObjAttributeManagerSearchBodyList(oself, bodyOD);
+    EC_ERROR_IF(!e, GROBJ_GOAM_CANT_DETACH_BODY_NOT_IN_BODY_LIST);
+    ChunkArrayDelete(ConstructOptr(OptrToHandle(oself),
+				   GOAMInstOf(oself)->GOAMI_bodyList), e);
+}
+
+/***********************************************************************
+ *		Initialization and the arrays
+ ***********************************************************************/
+
+/* GrObjAttributeManagerInitialize: the defaults of grobj.uih */
+@extern method GrObjAttributeManagerClass, MSG_META_INITIALIZE
+{
+    GrObjInstance *g;
+
+    @callsuper();
+    g = GrObjInstOf(oself);
+    g->GOI_optFlags |= GOOF_ATTRIBUTE_MANAGER;
+    g->GOI_attrFlags |= GOAF_INSERT_DELETE_MOVE_ALLOWED |
+			GOAF_INSERT_DELETE_RESIZE_ALLOWED |
+			GOAF_INSERT_DELETE_DELETE_ALLOWED;
+    /* "all locks except the attribute lock": the asm's
+     * mask GrObjLocks or not mask GOL_ATTRIBUTE is all bits */
+    g->GOI_locks |= (GrObjLocks) (0xffff | (word) ~GOL_ATTRIBUTE);
+#if GROBJ_DEFAULT_WRAP_TYPE != 0
+    g->GOI_attrFlags |= GROBJ_DEFAULT_WRAP_TYPE << GOAF_WRAP_OFFSET;
+#endif
+    g->GOI_msgOptFlags |= GOMOF_SEND_UI_NOTIFICATION;
+}
+
+/* GrObjAttributeManagerCreateAllArrays: all arrays created */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_CREATE_ALL_ARRAYS
+{
+    GrObjAttributeManagerArrayDesc d;
+
+    memset(&d, 0, sizeof(d));
+    @call oself::MSG_GOAM_ATTACH_AND_CREATE_ARRAYS(&d);
+}
+
+/* GrObjAttributeManagerAttachMemBlock: the memory block attached to
+ * the document's VM file; its VM block handle */
+static VMBlockHandle GrObjAttributeManagerAttachMemBlock(MemHandle grobjBlock,
+							MemHandle mem)
+{
+    return VMAttach(GrObjGlobalGetVMFile(grobjBlock), 0, mem);
+}
+
+/*
+ * LocalizeNameArrayElement: the element of a localizable name array
+ * (array) ends with the chunk handle of its name string (in the same
+ * block); the string without its null replaces it.
+ */
+static void LocalizeNameArrayElement(optr array, word element)
+{
+    word size, strSize, at;
+    byte *e;
+    ChunkHandle str;
+    const byte *s;
+
+    e = ChunkArrayElementToPtr(array, element, &size);
+    at = (word) (size - sizeof(ChunkHandle));
+    memcpy(&str, e + at, sizeof(str));
+    s = LMemDerefHandles(OptrToHandle(array), str);
+    strSize = (word) (LMemGetChunkSizePtr(s) - sizeof(TCHAR));
+    ChunkArrayElementResize(array, element,
+			    (word) (size + strSize - sizeof(ChunkHandle)));
+    e = ChunkArrayElementToPtr(array, element, NULL);
+    s = LMemDerefHandles(OptrToHandle(array), str);
+    memcpy(e + at, s, strSize);
+}
+
+/*
+ * GrObjAttributeManagerCreateGrObjArrays: the area, line and style
+ * arrays from the resources; the default area (*area) and line (*line)
+ * elements.
+ */
+static void GrObjAttributeManagerCreateGrObjArrays(optr goam, word *area,
+						   word *line)
+{
+    MemHandle mh = OptrToHandle(goam);
+    VMBlockHandle vb;
+    MemHandle mem;
+
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(
+					@GOGrObjBaseAreaAttrElements)));
+    GOAMInstOf(goam)->GOAMI_areaAttrArrayHandle = vb;
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(
+					@GOGrObjBaseLineAttrElements)));
+    GOAMInstOf(goam)->GOAMI_lineAttrArrayHandle = vb;
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(@GOStyles)));
+    GOAMInstOf(goam)->GOAMI_grObjStyleArrayHandle = vb;
+
+    /* the names of the styles localized */
+    (void) VMLock(GrObjGlobalGetVMFile(mh), vb, &mem);
+    LocalizeNameArrayElement(ConstructOptr(mem, OptrToChunk(@GOStyles)), 0);
+    VMUnlock(mem);
+
+    *area = GOA_NORMAL_AREA_ATTR;
+    *line = GOL_NORMAL_LINE_ATTR;
+}
+
+/*
+ * GrObjAttributeManagerCreateTextArrays: the text's arrays from the
+ * resources (the TV character attributes on a TV display); the default
+ * char (*charAttr), para (*paraAttr) and type (*type) elements.
+ */
+static void GrObjAttributeManagerCreateTextArrays(optr goam, word *charAttr,
+						  word *paraAttr, word *type)
+{
+    MemHandle mh = OptrToHandle(goam);
+    MemHandle res = OptrToHandle(@GOCharAttrElements);
+    VMBlockHandle vb;
+    MemHandle mem;
+
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    if ((((UserGetDisplayType() >> 8) & DT_DISP_ASPECT_RATIO)) ==
+	(DAR_TV << DT_DISP_ASPECT_RATIO_OFFSET))
+	res = OptrToHandle(@GOTVCharAttrElements);
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+					     GeodeDuplicateResource(res));
+    GOAMInstOf(goam)->GOAMI_charAttrArrayHandle = vb;
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(@GOParaAttrElements)));
+    GOAMInstOf(goam)->GOAMI_paraAttrArrayHandle = vb;
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(@GOTypeElements)));
+    GOAMInstOf(goam)->GOAMI_typeArrayHandle = vb;
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(@GOGraphicElements)));
+    GOAMInstOf(goam)->GOAMI_graphicArrayHandle = vb;
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(@GONameElements)));
+    GOAMInstOf(goam)->GOAMI_nameArrayHandle = vb;
+    vb = GrObjAttributeManagerAttachMemBlock(mh,
+		GeodeDuplicateResource(OptrToHandle(@GOTextStyles)));
+    GOAMInstOf(goam)->GOAMI_textStyleArrayHandle = vb;
+
+    /* the names of the text styles localized */
+    (void) VMLock(GrObjGlobalGetVMFile(mh), vb, &mem);
+    LocalizeNameArrayElement(ConstructOptr(mem, OptrToChunk(@GOTextStyles)),
+			     0);
+    VMUnlock(mem);
+
+    *charAttr = GOC_NORMAL_CHAR_ATTR;
+    *paraAttr = GOP_NORMAL_PARA_ATTR;
+    *type = GOT_NORMAL_TYPE;
+}
+
+/*
+ * GrObjAttributeManagerCreateTextObject: the text object of the default
+ * text attributes, in the attribute manager's block, if not made yet.
+ */
+static void GrObjAttributeManagerCreateTextObject(optr goam)
+{
+    optr text;
+
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    if (OptrToHandle(GOAMInstOf(goam)->GOAMI_text))
+	return;
+    text = ObjInstantiate(OptrToHandle(goam),
+			  (ClassStruct *) &VisTextClass);
+    /* don't muck with the search controller */
+    (void) ObjVarAddData(text,
+			 ATTR_VIS_TEXT_DO_NOT_INTERACT_WITH_SEARCH_CONTROL, 0);
+    @send text::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS |
+					    VTSF_MULTIPLE_PARA_ATTRS |
+					    VTSF_TYPES | VTSF_GRAPHICS, 0);
+    GOAMInstOf(goam)->GOAMI_text = text;
+}
+
+/* one MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY to the text object (sent) */
+static void ChangeTextElementArray(optr goam, VisTextStorageFlags flag,
+				   byte vmBlock, word array, word token)
+{
+    VisTextChangeElementArrayParams p;
+    optr text = GrObjAttributeManagerGetTextOD(goam);
+
+    EC_ERROR_IF(!OptrToHandle(text),
+		GROBJ_ATTRIBUTE_MANAGER_HAS_NO_TEXT_OBJECT);
+    p.VTCEAP_storageFlags = flag;
+    p.VTCEAP_blockOrChunk = vmBlock;
+    @send text::MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY(p, array, token);
+}
+
+/*
+ * GrObjAttributeManagerAttachAndCreateTextArrays: the text object
+ * made, the text arrays of d used (or created when not passed) and
+ * given to the text object.
+ */
+static void GrObjAttributeManagerAttachAndCreateTextArrays(optr goam,
+				const GrObjAttributeManagerArrayDesc *d)
+{
+    GrObjAttributeManagerInstance *p;
+    word charAttr, paraAttr, type;
+
+    ECGrObjAttributeManagerCheckLMemObject(goam);
+    GrObjAttributeManagerCreateTextObject(goam);
+
+    /* (lazy: the caller passed the arrays to use) */
+    p = GOAMInstOf(goam);
+    p->GOAMI_paraAttrArrayHandle = d->GOAMAD_paraAttrArrayHandle;
+    p->GOAMI_typeArrayHandle = d->GOAMAD_typeArrayHandle;
+    p->GOAMI_graphicArrayHandle = d->GOAMAD_graphicArrayHandle;
+    p->GOAMI_nameArrayHandle = d->GOAMAD_nameArrayHandle;
+    p->GOAMI_charAttrArrayHandle = d->GOAMAD_charAttrArrayHandle;
+    p->GOAMI_textStyleArrayHandle = d->GOAMAD_textStyleArrayHandle;
+    charAttr = d->GOAMAD_charDefaultElement;
+    paraAttr = d->GOAMAD_paraDefaultElement;
+    type = d->GOAMAD_typeDefaultElement;
+    if (!d->GOAMAD_charAttrArrayHandle)
+	GrObjAttributeManagerCreateTextArrays(goam, &charAttr, &paraAttr,
+					      &type);
+
+    /*
+     * Names and text styles first (trust me).  For them the asm left in
+     * ch and bp what it had (the high byte of the type token, its frame
+     * pointer): the text object reads neither for these; 0 here.  The
+     * graphics got the type token (unread too).
+     */
+    p = GOAMInstOf(goam);
+    ChangeTextElementArray(goam, VTSF_NAMES, 0, p->GOAMI_nameArrayHandle,
+			   0);
+    p = GOAMInstOf(goam);
+    ChangeTextElementArray(goam, VTSF_STYLES, 0,
+			   p->GOAMI_textStyleArrayHandle, 0);
+    p = GOAMInstOf(goam);
+    ChangeTextElementArray(goam, VTSF_MULTIPLE_CHAR_ATTRS, 1,
+			   p->GOAMI_charAttrArrayHandle, charAttr);
+    p = GOAMInstOf(goam);
+    ChangeTextElementArray(goam, VTSF_MULTIPLE_PARA_ATTRS, 1,
+			   p->GOAMI_paraAttrArrayHandle, paraAttr);
+    p = GOAMInstOf(goam);
+    ChangeTextElementArray(goam, VTSF_TYPES, 1, p->GOAMI_typeArrayHandle,
+			   type);
+    p = GOAMInstOf(goam);
+    ChangeTextElementArray(goam, VTSF_GRAPHICS, 1,
+			   p->GOAMI_graphicArrayHandle, type);
+}
+
+/*
+ * GrObjAttributeManagerAttachAndCreateArrays: the passed arrays used,
+ * those not passed (0) created; all three grobj arrays or none, all
+ * six text arrays or none.
+ */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_ATTACH_AND_CREATE_ARRAYS
+{
+    word area, line;
+
+#if ERROR_CHECK
+    if (desc->GOAMAD_areaAttrArrayHandle) {
+	EC_ERROR_IF(!desc->GOAMAD_lineAttrArrayHandle ||
+		    !desc->GOAMAD_grObjStyleArrayHandle,
+		    GROBJ_ATTRIBITE_MANAGER_REQUIRES_THREE_ATTRIBUTE_ARRAYS);
+    } else {
+	EC_ERROR_IF(desc->GOAMAD_lineAttrArrayHandle ||
+		    desc->GOAMAD_grObjStyleArrayHandle,
+		    GROBJ_ATTRIBITE_MANAGER_REQUIRES_THREE_ATTRIBUTE_ARRAYS);
+    }
+    if (desc->GOAMAD_charAttrArrayHandle) {
+	EC_ERROR_IF(!desc->GOAMAD_paraAttrArrayHandle ||
+		    !desc->GOAMAD_typeArrayHandle ||
+		    !desc->GOAMAD_graphicArrayHandle ||
+		    !desc->GOAMAD_nameArrayHandle ||
+		    !desc->GOAMAD_textStyleArrayHandle,
+		    GROBJ_ATTRIBITE_MANAGER_REQUIRES_THREE_ATTRIBUTE_ARRAYS);
+    } else {
+	EC_ERROR_IF(desc->GOAMAD_paraAttrArrayHandle ||
+		    desc->GOAMAD_typeArrayHandle ||
+		    desc->GOAMAD_graphicArrayHandle ||
+		    desc->GOAMAD_nameArrayHandle ||
+		    desc->GOAMAD_textStyleArrayHandle,
+		    GROBJ_ATTRIBITE_MANAGER_REQUIRES_THREE_ATTRIBUTE_ARRAYS);
+    }
+#endif
+
+    /* (lazy: the caller passed the grobj arrays to use, and valid
+     * default tokens) */
+    pself->GOAMI_areaAttrArrayHandle = desc->GOAMAD_areaAttrArrayHandle;
+    pself->GOAMI_lineAttrArrayHandle = desc->GOAMAD_lineAttrArrayHandle;
+    pself->GOAMI_grObjStyleArrayHandle = desc->GOAMAD_grObjStyleArrayHandle;
+    area = desc->GOAMAD_areaDefaultElement;
+    line = desc->GOAMAD_lineDefaultElement;
+    if (!desc->GOAMAD_areaAttrArrayHandle)
+	GrObjAttributeManagerCreateGrObjArrays(oself, &area, &line);
+
+    @call oself::MSG_GO_SET_GROBJ_AREA_TOKEN(area);
+    @call oself::MSG_GO_SET_GROBJ_LINE_TOKEN(line);
+    GrObjAttributeManagerAttachAndCreateTextArrays(oself, desc);
+}
+
+/***********************************************************************
+ *		The text object, the arrays' handles
+ ***********************************************************************/
+
+/* GrObjAttributeManagerGetTextOD */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_GET_TEXT_OD
+{
+    return pself->GOAMI_text;
+}
+
+/* GrObjAttributeManagerGetTextArrays */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_GET_TEXT_ARRAYS
+{
+    retVal->GOTA_charAttrArray = pself->GOAMI_charAttrArrayHandle;
+    retVal->GOTA_paraAttrArray = pself->GOAMI_paraAttrArrayHandle;
+    retVal->GOTA_typeArray = pself->GOAMI_typeArrayHandle;
+    retVal->GOTA_graphicArray = pself->GOAMI_graphicArrayHandle;
+    retVal->GOTA_nameArray = pself->GOAMI_nameArrayHandle;
+    retVal->GOTA_textStyleArray = pself->GOAMI_textStyleArrayHandle;
+}
+
+/* GrObjAttributeManagerGetStyleArray: the VM block handle of the style
+ * array (the asm's cx; its carry was always set) */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_GET_STYLE_ARRAY
+{
+    (void) oself;
+    return pself->GOAMI_grObjStyleArrayHandle;
+}
+
+/* GrObjAttributeManagerGetAreaAndLineTokensFromStyle: TRUE (carry
+ * set) if the style does not exist; the area token (ax) to
+ * AALT_areaToken, the line token (dx) to AALT_lineToken */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_GET_AREA_AND_LINE_TOKENS_FROM_STYLE
+{
+    MemHandle mem;
+    optr a;
+    const GrObjStyleElement *e;
+    Boolean notFound = TRUE;
+
+    (void) VMLock(GrObjGlobalGetVMFile(OptrToHandle(oself)),
+		  pself->GOAMI_grObjStyleArrayHandle, &mem);
+    a = ConstructOptr(mem, VM_ELEMENT_ARRAY_CHUNK);
+    if (token < ChunkArrayGetCount(a)) {
+	e = ChunkArrayElementToPtr(a, token, NULL);
+	retVal->AALT_areaToken = e->GSE_areaAttrToken;
+	retVal->AALT_lineToken = e->GSE_lineAttrToken;
+	notFound = FALSE;
+    }
+    VMUnlock(mem);
+    return notFound;
+}
+
+/* GrObjAttributeManagerGetAreaAttrArray (as GetStyleArray) */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_GET_AREA_ATTR_ARRAY
+{
+    (void) oself;
+    return pself->GOAMI_areaAttrArrayHandle;
+}
+
+/* GrObjAttributeManagerGetLineAttrArray (as GetStyleArray) */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_GET_LINE_ATTR_ARRAY
+{
+    (void) oself;
+    return pself->GOAMI_lineAttrArrayHandle;
+}
+
+/* the callbacks and transfer arrays of the style sheet (ssParams) */
+static const StyleSheetParams ssParams = {
+    { DescribeAreaAttr, DescribeLineAttr, NULL, NULL },
+    DescribeGrObjStyle,
+    { MergeGrObjAreaAttr, MergeGrObjLineAttr, NULL, NULL },
+    { SubstGrObjAreaAttr, SubstGrObjLineAttr, NULL, NULL },
+    { 0, 0, 0 },
+    { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } },
+    { 0, 0, 0, 0 },
+    { 0, 0, VM_ELEMENT_ARRAY_CHUNK },
+    { { 0, 0, VM_ELEMENT_ARRAY_CHUNK }, { 0, 0, VM_ELEMENT_ARRAY_CHUNK },
+      { 0, 0, 0 }, { 0, 0, 0 } }
+};
+
+/*
+ * GOAMLoadStyleSheetParams: params from ssParams (up to the transfer
+ * arrays if preserveXferArrays) and the style, area and line arrays.
+ */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_LOAD_STYLE_SHEET_PARAMS
+{
+    VMFileHandle file;
+
+    memcpy(params, &ssParams,
+	   preserveXferArrays ? offsetof(StyleSheetParams,
+					 SSP_xferStyleArray)
+			      : sizeof(StyleSheetParams));
+    file = GrObjGlobalGetVMFile(OptrToHandle(oself));
+    params->SSP_styleArray.SCD_vmFile = file;
+    params->SSP_attrArrays[0].SCD_vmFile = file;
+    params->SSP_attrArrays[1].SCD_vmFile = file;
+    pself = GOAMInstOf(oself);
+    params->SSP_styleArray.SCD_vmBlockOrMemHandle =
+	pself->GOAMI_grObjStyleArrayHandle;
+    params->SSP_attrArrays[0].SCD_vmBlockOrMemHandle =
+	pself->GOAMI_areaAttrArrayHandle;
+    params->SSP_attrArrays[1].SCD_vmBlockOrMemHandle =
+	pself->GOAMI_lineAttrArrayHandle;
+    params->SSP_styleArray.SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    params->SSP_attrArrays[0].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    params->SSP_attrArrays[1].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+}
+
+/***********************************************************************
+ *		The element arrays
+ ***********************************************************************/
+
+/*
+ * GrObjAttributeManagerAddAttrElement: element (size bytes) into the
+ * array at GROBJ_VM_ELEMENT_ARRAY_CHUNK of the VM block array (or a
+ * reference more to an equal one); its token.
+ */
+static word GrObjAttributeManagerAddAttrElement(MemHandle grobjBlock,
+						VMBlockHandle array,
+						void *element, word size)
+{
+    MemHandle mem;
+    word token;
+
+    (void) VMLock(GrObjGlobalGetVMFile(grobjBlock), array, &mem);
+    token = ElementArrayAddElementSized(
+			ConstructOptr(mem, GROBJ_VM_ELEMENT_ARRAY_CHUNK),
+			element, size, 0, NULL);
+    VMDirty(mem);
+    VMUnlock(mem);
+    return token;
+}
+
+/* GrObjAttributeManagerAddGrObjBaseAreaAttrElement (the asm's carry,
+ * newly added, has no way back in the C prototype) */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_ADD_AREA_ATTR_ELEMENT
+{
+    return GrObjAttributeManagerAddAttrElement(OptrToHandle(oself),
+		pself->GOAMI_areaAttrArrayHandle, element,
+		GrObjDetermineAreaAttributeDataSize(element));
+}
+
+/* GrObjAttributeManagerAddGrObjBaseLineAttrElement */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_ADD_LINE_ATTR_ELEMENT
+{
+    return GrObjAttributeManagerAddAttrElement(OptrToHandle(oself),
+		pself->GOAMI_lineAttrArrayHandle, element,
+		GrObjDetermineLineAttributeDataSize(element));
+}
+
+/*
+ * GrObjAttributeManagerDerefAttrElementToken: a reference less to
+ * token (removed at none); TRUE if removed.  The asm returned the carry
+ * of VMUnlock here, which is clear: always FALSE, as the asm (kept).
+ */
+static Boolean GrObjAttributeManagerDerefAttrElementToken(
+				MemHandle grobjBlock, VMBlockHandle array,
+				word token)
+{
+    MemHandle mem;
+
+    if (token == CA_NULL_ELEMENT)
+	return FALSE;
+    (void) VMLock(GrObjGlobalGetVMFile(grobjBlock), array, &mem);
+    ElementArrayRemoveReference(ConstructOptr(mem,
+					      GROBJ_VM_ELEMENT_ARRAY_CHUNK),
+				token, 0, NULL);
+    VMDirty(mem);
+    VMUnlock(mem);
+    return FALSE;
+}
+
+/* GrObjAttributeManagerDerefGrObjBaseAreaAttrElementToken */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_DEREF_AREA_ATTR_ELEMENT_TOKEN
+{
+    return GrObjAttributeManagerDerefAttrElementToken(OptrToHandle(oself),
+				pself->GOAMI_areaAttrArrayHandle, token);
+}
+
+/* GrObjAttributeManagerDerefGrObjBaseLineAttrElementToken */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_DEREF_LINE_ATTR_ELEMENT_TOKEN
+{
+    return GrObjAttributeManagerDerefAttrElementToken(OptrToHandle(oself),
+				pself->GOAMI_lineAttrArrayHandle, token);
+}
+
+/* GrObjAttributeManagerAddRefAttrElementToken: a reference more */
+static void GrObjAttributeManagerAddRefAttrElementToken(MemHandle grobjBlock,
+							VMBlockHandle array,
+							word token)
+{
+    MemHandle mem;
+
+    if (token == CA_NULL_ELEMENT)
+	return;
+    (void) VMLock(GrObjGlobalGetVMFile(grobjBlock), array, &mem);
+    ElementArrayAddReference(ConstructOptr(mem,
+					   GROBJ_VM_ELEMENT_ARRAY_CHUNK),
+			     token);
+    VMDirty(mem);
+    VMUnlock(mem);
+}
+
+/* GrObjAttributeManagerAddRefGrObjBaseAreaAttrElementToken */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_ADD_REF_AREA_ATTR_ELEMENT_TOKEN
+{
+    GrObjAttributeManagerAddRefAttrElementToken(OptrToHandle(oself),
+				pself->GOAMI_areaAttrArrayHandle, token);
+}
+
+/* GrObjAttributeManagerAddRefGrObjBaseLineAttrElementToken */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_ADD_REF_LINE_ATTR_ELEMENT_TOKEN
+{
+    GrObjAttributeManagerAddRefAttrElementToken(OptrToHandle(oself),
+				pself->GOAMI_lineAttrArrayHandle, token);
+}
+
+/*
+ * GrObjAttributeManagerGetAttrElement: the element token into element;
+ * its size, 0 for CA_NULL_ELEMENT (the asm's carry clear).
+ */
+static word GrObjAttributeManagerGetAttrElement(MemHandle grobjBlock,
+						VMBlockHandle array,
+						word token, void *element)
+{
+    MemHandle mem;
+    word size;
+
+    if (token == CA_NULL_ELEMENT)
+	return 0;
+    (void) VMLock(GrObjGlobalGetVMFile(grobjBlock), array, &mem);
+    (void) ChunkArrayElementToPtr(ConstructOptr(mem,
+					GROBJ_VM_ELEMENT_ARRAY_CHUNK),
+				  token, &size);
+    ChunkArrayGetElement(ConstructOptr(mem, GROBJ_VM_ELEMENT_ARRAY_CHUNK),
+			 token, element);
+    VMUnlock(mem);
+    return size;
+}
+
+/* GrObjAttributeManagerGetGrObjFullAreaAttrElement */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_GET_FULL_AREA_ATTR_ELEMENT
+{
+    return GrObjAttributeManagerGetAttrElement(OptrToHandle(oself),
+			pself->GOAMI_areaAttrArrayHandle, token, element);
+}
+
+/* GrObjAttributeManagerGetGrObjFullLineAttrElement */
+@extern method GrObjAttributeManagerClass,
+	MSG_GOAM_GET_FULL_LINE_ATTR_ELEMENT
+{
+    return GrObjAttributeManagerGetAttrElement(OptrToHandle(oself),
+			pself->GOAMI_lineAttrArrayHandle, token, element);
+}
+
+/***********************************************************************
+ *		Relocation
+ ***********************************************************************/
+
+/* GrObjAttributeManagerRelocBodyListCB: the handle of a body optr */
+static Boolean GrObjAttributeManagerRelocBodyListCB(void *element,
+						    void *enumData)
+{
+    const optr *g = enumData;	/* [0]: the GOAM, [1]: relocate? */
+    optr o;
+    Handle h;
+
+    memcpy(&o, element, sizeof(o));
+    h = OptrToHandle(o);
+    if (OptrToChunk(g[1]))
+	(void) ObjDoRelocation(RELOC_RELOC_HANDLE, OptrToHandle(g[0]),
+			       &h, &h);
+    else
+	(void) ObjDoUnRelocation(RELOC_RELOC_HANDLE, OptrToHandle(g[0]),
+				 &h, &h);
+    o = ConstructOptr(h, OptrToChunk(o));
+    memcpy(element, &o, sizeof(o));
+    return FALSE;
+}
+
+/*
+ * GrObjAttributeManagerReloc: after a read the action notification's
+ * suspension is cleared (left set by a crash it would never be
+ * cleared); the body list relocated or unrelocated.
+ */
+@extern method GrObjAttributeManagerClass, _reloc
+{
+    optr g[2];
+    GrObjActionNotificationStruct *ans;
+
+    if (message == MSG_META_RELOCATE &&
+	vmRelocType == VMRT_RELOCATE_AFTER_READ) {
+	ans = ObjVarFindData(oself, ATTR_GO_ACTION_NOTIFICATION);
+	if (ans)
+	    ans->GOANS_suspendCount = 0;
+    }
+    g[0] = oself;
+    g[1] = ConstructOptr(0, message == MSG_META_RELOCATE);
+    /* (the asm ignored the callbacks' carry) */
+    (void) GrObjAttributeManagerBodyListEnum(oself,
+				GrObjAttributeManagerRelocBodyListCB, g);
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		Classed events, gradients, draw flags
+ ***********************************************************************/
+
+/*
+ * GrObjAttributeManagerSendClassedEvent: text messages (MetaClass or no
+ * class: the MetaTextMessages; else a class the text object is in) go
+ * to the text object, the rest to the superclass.
+ */
+@extern method GrObjAttributeManagerClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+    ClassStruct *cls;
+    Message msg = ObjGetMessageInfo(event, &dest);
+
+    cls = (ClassStruct *) (uintptr_t) dest;
+    if (cls && cls != (ClassStruct *) &MetaClass) {
+	Boolean in = FALSE;
+
+	GrObjAttributeManagerMessageToText(oself, MF_CALL | MF_FIXUP_DS,
+		&GROBJ_MESSAGE(MSG_META_IS_OBJECT_IN_CLASS, &cls, &in));
+	if (!in) {
+	    @callsuper();
+	    return;
+	}
+    } else if (!GrObjGlobalCheckForMetaTextMessages(msg)) {
+	@callsuper();
+	return;
+    }
+    {
+	struct { EventHandle e; TravelOption t; } p = { event, whereTo };
+
+	GrObjAttributeManagerMessageToText(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_META_SEND_CLASSED_EVENT, &p));
+    }
+}
+
+/*
+ * GOAMSetGradientType: GOGT_NONE takes the default element back to
+ * the base element; another type makes it a gradient element first.
+ */
+@extern method GrObjAttributeManagerClass, MSG_GO_SET_GRADIENT_TYPE
+{
+    if (type == GOGT_NONE) {
+	@call oself::MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE(GOAAET_BASE);
+	return;
+    }
+    @call oself::MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE(GOAAET_GRADIENT);
+    (void) GrObjChangeAreaAttrCommon(oself, type,
+		(word) offsetof(GrObjGradientAreaAttrElement, GOGAAE_type),
+		(word) sizeof(((GrObjGradientAreaAttrElement *) 0)->
+			      GOGAAE_type));
+}
+
+/* GOAMSetGrObjDrawFlags: to the bodies (without broadcast) */
+@extern method GrObjAttributeManagerClass, MSG_GOAM_SET_GROBJ_DRAW_FLAGS
+{
+    GOAMDrawFlagsParams p;
+
+    EC_ERROR_IF(flagsToSet & ~0x01ff, GROBJ_BAD_GROBJ_DRAW_FLAGS);
+    EC_ERROR_IF(flagsToReset & ~0x01ff, GROBJ_BAD_GROBJ_DRAW_FLAGS);
+    p.SDFP_set = flagsToSet;
+    p.SDFP_reset = flagsToReset;
+    GOAMMessageToBodyList(oself, 0, &GROBJ_MESSAGE_NO_REPLY(
+			MSG_GB_SET_GROBJ_DRAW_FLAGS_NO_BROADCAST, &p));
+}

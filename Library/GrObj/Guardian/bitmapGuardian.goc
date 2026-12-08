@@ -1,0 +1,1041 @@
+/*
+ * bitmapGuardian.goc -- after bitmapGuardian.asm: BitmapGuardianClass,
+ * the guardian of a VisBitmap ward (GrObjBitmapClass): the bitmap tool
+ * class it hands its ward, the bitmap pointer (the floater without a
+ * tool class) that edits a bitmap's "real estate" (crops or grows the
+ * bitmap with handles), creating, transfer and drawing.
+ */
+@include "grobjInt.goh"
+
+/* the smallest bitmap kept after a ward create, in screen pixels */
+#define MIN_ACCEPTABLE_BITMAP_DIMENSION	8
+
+#if ERROR_CHECK
+static void ECBitmapGuardianCheckLMemObject(optr oself);
+#else
+#define ECBitmapGuardianCheckLMemObject(o)
+#endif
+
+static void BitmapGuardianDragRealEstateResizeCommon(optr oself,
+						     GStateHandle gstate);
+static void BitmapGuardianPtrRealEstateResizeCommon(optr oself,
+					const PointDWFixed *deltas,
+					GrObjHandleSpecification anchor,
+					GrObjHandleSpecification grabbed,
+					GStateHandle gstate);
+static void BitmapGuardianEndRealEstateResizeCommon(optr oself);
+static word BitmapGuardianGetSpriteAxisFlip(optr oself);
+static Boolean BitmapGuardianCheckForTinyBitmap(optr oself);
+static void BitmapConvertScaleToDimensions(optr oself);
+
+/* the ward (NullOptr: none) */
+#define BGWard(o)	GrObjVisGuardianGetWardOD(o)
+
+/***********************************************************************
+ *		MSG_GO_DRAW_FG_AREA, MSG_GO_DRAW_FG_AREA_HI_RES
+ ***********************************************************************
+ * Not the old image with the new mix mode: MM_COPY, then the
+ * superclass.
+ */
+@extern method BitmapGuardianClass, MSG_GO_DRAW_FG_AREA,
+				    MSG_GO_DRAW_FG_AREA_HI_RES
+{
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    GrSetMixMode(gstate, MM_COPY);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_META_INITIALIZE
+ ***********************************************************************
+ * The ward is a GrObjBitmap; no tool class; the optimisation flags;
+ * multiplicative resize (an untransform undoes a scale).
+ */
+@extern method BitmapGuardianClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = BitmapGuardianInstOf(oself);
+    pself->GOVGI_class = &GrObjBitmapClass;
+    pself->BGI_toolClass = NULL;
+    pself->GOI_msgOptFlags |= GOMOF_SEND_UI_NOTIFICATION |
+			      GOMOF_INVALIDATE_LINE |
+			      GOMOF_INVALIDATE_AREA | GOMOF_DRAW_FG_AREA;
+    pself->GOI_attrFlags |= GOAF_MULTIPLICATIVE_RESIZE;
+}
+
+/***********************************************************************
+ *		MSG_GO_INVALIDATE_LINE, MSG_GO_INVALIDATE_AREA
+ ***********************************************************************
+ * Eaten.
+ */
+@extern method BitmapGuardianClass, MSG_GO_INVALIDATE_LINE,
+				    MSG_GO_INVALIDATE_AREA
+{
+    (void) pself;
+    (void) oself;
+    (void) message;
+}
+
+/* GOVGF_CAN_EDIT_EXISTING_OBJECTS and the create mode of flags into
+ * GOVGI_flags */
+static void
+BitmapGuardianSetEditAndCreateFlags(optr oself, byte flags)
+{
+    BitmapGuardianInstance *bg = BitmapGuardianInstOf(oself);
+
+    flags &= GOVGF_CAN_EDIT_EXISTING_OBJECTS | GOVGF_CREATE_MODE;
+    bg->GOVGI_flags &= ~(GOVGF_CAN_EDIT_EXISTING_OBJECTS |
+			 GOVGF_CREATE_MODE);
+    bg->GOVGI_flags |= flags;
+}
+
+/***********************************************************************
+ *		MSG_GO_GROBJ_SPECIFIC_INITIALIZE
+ ***********************************************************************
+ * The high byte of initData: GrObjVisGuardianFlags (only
+ * GOVGF_CAN_EDIT_EXISTING_OBJECTS and the create mode matter).
+ */
+@extern method BitmapGuardianClass, MSG_GO_GROBJ_SPECIFIC_INITIALIZE
+{
+    (void) pself;
+    BitmapGuardianSetEditAndCreateFlags(oself, (byte) (initData >> 8));
+}
+
+/***********************************************************************
+ *		MSG_GO_GROBJ_SPECIFIC_INITIALIZE_WITH_DATA_BLOCK
+ ***********************************************************************
+ * The block (a BitmapGuardianSpecificInitializationData, freed): the
+ * active status (the GrObjVisGuardianFlags bits as above) and the tool
+ * class.  The status must be set before the activate create, so that a
+ * bitmap being edited knows whether it stays editable.
+ */
+@extern method BitmapGuardianClass,
+		MSG_GO_GROBJ_SPECIFIC_INITIALIZE_WITH_DATA_BLOCK
+{
+    BitmapGuardianSpecificInitializationData *d;
+    ClassStruct *toolClass;
+    byte status;
+
+    (void) pself;
+    d = MemLock(initData);
+    if (d == NULL)
+	return;
+    toolClass = d->BGSID_toolClass;
+    status = d->BGSID_activeStatus;
+    MemFree(initData);
+    BitmapGuardianSetEditAndCreateFlags(oself, status);
+    @call oself::MSG_BG_SET_TOOL_CLASS(toolClass);
+}
+
+/***********************************************************************
+ *		MSG_BG_SET_TOOL_CLASS
+ ***********************************************************************
+ * Stored; without a class this is the bitmap pointer (active).  The
+ * ward gets the tool.
+ */
+@extern method BitmapGuardianClass, MSG_BG_SET_TOOL_CLASS
+{
+    BitmapGuardianBitmapPointerActiveStatus status;
+
+    pself->BGI_toolClass = toolClass;
+    status = toolClass ? BGBPAS_INACTIVE : BGBPAS_ACTIVE;
+    @call oself::MSG_BG_SET_BITMAP_POINTER_ACTIVE_STATUS(status);
+    @call oself::MSG_GOVG_UPDATE_VIS_WARD_WITH_STORED_DATA();
+}
+
+/***********************************************************************
+ *		MSG_BG_GET_TOOL_CLASS
+ ***********************************************************************/
+@extern method BitmapGuardianClass, MSG_BG_GET_TOOL_CLASS
+{
+    (void) oself;
+    return pself->BGI_toolClass;
+}
+
+/***********************************************************************
+ *		MSG_GO_LARGE_START_SELECT
+ ***********************************************************************
+ * The floater without a tool class (the bitmap pointer): a real estate
+ * handle of the edited bitmap hit starts its real estate resize; a
+ * bitmap under the point that can be edited becomes the edited one.
+ * Else (and for other guardians) the superclass, which creates.
+ */
+@extern method BitmapGuardianClass, MSG_GO_LARGE_START_SELECT
+{
+    optr edit, obj;
+    PositEvalAndHitHandle pe;
+    EvaluatePositionNotes notes;
+    GrObjObjManipData *d;
+    struct {
+	BitmapGuardianBitmapPointerActiveStatus	status;
+    } p;
+
+    if (!(pself->GOI_optFlags & GOOF_FLOATER) || pself->BGI_toolClass) {
+	@callsuper();
+	return;
+    }
+
+    /* a crop handle of the edit object? */
+    edit = GrObjGetEditOD(OptrToHandle(oself));
+    if (OptrToHandle(edit) != NullHandle) {
+	pe.hitHandle = 0;
+	pe.evaluation = EVALUATE_NONE;
+	@call edit::MSG_BG_REAL_ESTATE_HANDLE_HIT_DETECTION(
+					&mouseData->GOMD_point, &pe);
+	if (pe.evaluation == EVALUATE_HIGH) {
+	    /* the real estate resize of the edit object */
+	    ObjMarkDirty(oself);
+	    PointerSetOrigMousePt(oself, &mouseData->GOMD_point);
+	    edit = GrObjGetEditOD(OptrToHandle(oself));
+	    PointerGetObjManipVarData(oself, &d);
+	    d->GOOMD_actionGrObj = edit;
+	    BitmapGuardianInstOf(oself)->GOI_actionModes =
+				GOAM_ACTION_HAPPENING | GOAM_RESIZE;
+	    PointerSetResizeInfo(oself, pe.hitHandle);
+	    if (OptrToHandle(edit) != NullHandle)
+		@send edit::MSG_BG_JUMP_START_REAL_ESTATE_RESIZE(
+					mouseData->GOMD_goFA,
+					mouseData->GOMD_gstate);
+	    retVal->flags = MRF_PROCESSED;
+	    return;
+	}
+    }
+
+    /* another bitmap to resize the real estate of? */
+    obj = GrObjVisGuardianGetObjectUnderPointToEdit(oself, mouseData,
+						      &notes);
+    if (OptrToHandle(obj) == NullHandle) {
+	@callsuper();
+	return;
+    }
+    /* the ptr and end select are ignored */
+    ObjMarkDirty(oself);
+    BitmapGuardianInstOf(oself)->GOI_actionModes = 0;
+    @send obj::MSG_GO_BECOME_EDITABLE();
+    /* the new edit object shows its crop handles */
+    p.status = BGBPAS_ACTIVE;
+    GrObjMessageToEdit(OptrToHandle(oself), MF_FIXUP_DS,
+	&GROBJ_MESSAGE_NO_REPLY(MSG_BG_SET_BITMAP_POINTER_ACTIVE_STATUS,
+				&p));
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_GO_LARGE_PTR, MSG_GO_LARGE_DRAG_SELECT
+ ***********************************************************************
+ * The floater in a real estate resize: the deltas to the edit object.
+ */
+@extern method BitmapGuardianClass, MSG_GO_LARGE_PTR,
+				    MSG_GO_LARGE_DRAG_SELECT
+{
+    (void) message;
+    if (!(pself->GOI_optFlags & GOOF_FLOATER) ||
+	!(pself->GOI_actionModes & GOAM_RESIZE) ||
+	!(pself->GOI_actionModes & GOAM_ACTION_HAPPENING)) {
+	@callsuper();
+	return;
+    }
+    PointerSendResizeDelta(oself, MSG_BG_PTR_REAL_ESTATE_RESIZE, mouseData);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_GO_LARGE_END_SELECT
+ ***********************************************************************
+ * The floater in a real estate resize: the end to the edit object.
+ * Else the superclass; if the ward controls the create, the superclass
+ * did not end it on the end select: MSG_GO_END_CREATE.
+ */
+@extern method BitmapGuardianClass, MSG_GO_LARGE_END_SELECT
+{
+    if ((pself->GOI_optFlags & GOOF_FLOATER) &&
+	(pself->GOI_actionModes & GOAM_RESIZE) &&
+	(pself->GOI_actionModes & GOAM_ACTION_HAPPENING))
+    {
+	PointerSendResizeDelta(oself, MSG_BG_END_REAL_ESTATE_RESIZE,
+			       mouseData);
+	PointerEndCleanUp(oself);
+	retVal->flags = MRF_PROCESSED;
+	return;
+    }
+    @callsuper();
+    if ((BitmapGuardianInstOf(oself)->GOVGI_flags & GOVGF_CREATE_MODE) ==
+	GOVGCM_VIS_WARD_CREATE)
+	(void) @call oself::MSG_GO_END_CREATE(0);
+}
+
+/***********************************************************************
+ *		MSG_GO_BEGIN_CREATE
+ ***********************************************************************
+ * The superclass; if the ward handles the create, it gets the tool.
+ */
+@extern method BitmapGuardianClass, MSG_GO_BEGIN_CREATE
+{
+    @callsuper();
+    pself = BitmapGuardianInstOf(oself);
+    if ((pself->GOVGI_flags & GOVGF_CREATE_MODE) == GOVGCM_VIS_WARD_CREATE)
+	@call oself::MSG_GOVG_UPDATE_VIS_WARD_WITH_STORED_DATA();
+}
+
+/***********************************************************************
+ *		MSG_GOVG_UPDATE_VIS_WARD_WITH_STORED_DATA
+ ***********************************************************************
+ * A tool of the stored class in the ward; without a class or a ward
+ * the current tool notification (GWNT_BITMAP_CURRENT_TOOL_CHANGE) goes
+ * out from here.
+ */
+@extern method BitmapGuardianClass, MSG_GOVG_UPDATE_VIS_WARD_WITH_STORED_DATA
+{
+    ClassStruct *toolClass = pself->BGI_toolClass;
+    VisBitmapNotifyCurrentTool *n;
+    MemHandle block;
+    optr ward;
+
+    if (toolClass != NULL) {
+	ward = BGWard(oself);
+	if (OptrToHandle(ward) != NullHandle) {
+	    @send ward::MSG_VIS_BITMAP_CREATE_TOOL(toolClass);
+	    return;
+	}
+    }
+    block = GrObjGlobalAllocNotifyBlock(sizeof(VisBitmapNotifyCurrentTool));
+    if (!block)
+	return;
+    n = MemLock(block);
+    n->VBNCT_toolClass = toolClass;
+    MemUnlock(block);
+    GrObjGlobalUpdateControllerLow(block,
+		GAGCNLT_APP_TARGET_NOTIFY_BITMAP_CURRENT_TOOL_CHANGE,
+		GWNT_BITMAP_CURRENT_TOOL_CHANGE);
+}
+
+/***********************************************************************
+ *		MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA
+ ***********************************************************************
+ * The tool class to the edit grab.
+ */
+@extern method BitmapGuardianClass, MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA
+{
+    struct {
+	ClassStruct	*toolClass;
+    } p;
+
+    p.toolClass = pself->BGI_toolClass;
+    GrObjMessageToEdit(OptrToHandle(oself), 0,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_BG_SET_TOOL_CLASS, &p));
+}
+
+/* the edit indicator undrawn, BGF_POINTER_ACTIVE set or cleared, the
+ * indicator drawn again (with a body gstate) */
+static void
+BitmapGuardianRedrawIndicatorWithStatus(optr oself, Boolean active)
+{
+    GStateHandle gs = GrObjCreateGState(oself, BODY_GSTATE);
+    BitmapGuardianInstance *bg;
+
+    @call oself::MSG_GO_UNDRAW_EDIT_INDICATOR(gs);
+    bg = BitmapGuardianInstOf(oself);
+    if (active)
+	bg->BGI_flags |= BGF_POINTER_ACTIVE;
+    else
+	bg->BGI_flags &= ~BGF_POINTER_ACTIVE;
+    @call oself::MSG_GO_DRAW_EDIT_INDICATOR(gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		MSG_BG_SET_BITMAP_POINTER_ACTIVE_STATUS
+ ***********************************************************************
+ * Whether the floater is the bitmap pointer.  On a change with the
+ * edit indicator drawn, the indicator is drawn the new way; going
+ * inactive, the bitmap is then clipped to its vis bounds (no editing
+ * of invisible parts).  The object is not dirtied (this comes often:
+ * each lost edit grab sends BGBPAS_INACTIVE).
+ */
+@extern method BitmapGuardianClass, MSG_BG_SET_BITMAP_POINTER_ACTIVE_STATUS
+{
+    optr ward;
+
+    if (status == BGBPAS_ACTIVE) {
+	if (pself->BGI_flags & BGF_POINTER_ACTIVE)
+	    return;
+	if (pself->GOI_tempState & GOTM_EDIT_INDICATOR_DRAWN)
+	    BitmapGuardianRedrawIndicatorWithStatus(oself, TRUE);
+	BitmapGuardianInstOf(oself)->BGI_flags |= BGF_POINTER_ACTIVE;
+	return;
+    }
+    if (!(pself->BGI_flags & BGF_POINTER_ACTIVE))
+	return;
+    if (pself->GOI_tempState & GOTM_EDIT_INDICATOR_DRAWN) {
+	BitmapGuardianRedrawIndicatorWithStatus(oself, FALSE);
+	ward = BGWard(oself);
+	if (OptrToHandle(ward) != NullHandle)
+	    @send ward::MSG_VIS_BITMAP_BITMAP_BOUNDS_MATCH_VIS_BOUNDS();
+    }
+    BitmapGuardianInstOf(oself)->BGI_flags &= ~BGF_POINTER_ACTIVE;
+}
+
+/***********************************************************************
+ *		MSG_GO_ANOTHER_TOOL_ACTIVATED
+ ***********************************************************************
+ * Not creating, and not a shape or the standard pointer: the bitmap
+ * cannot stay selected.  If the tool activating is a BitmapGuardian
+ * (all bitmap editing tools are) and this bitmap is edited, it keeps
+ * the edit and takes the new tool now (for fatbits the user does not
+ * click in the guardian), which also updates BGF_POINTER_ACTIVE.
+ * Otherwise the superclass.
+ */
+@extern method BitmapGuardianClass, MSG_GO_ANOTHER_TOOL_ACTIVATED
+{
+    ClassStruct *cls;
+
+    if ((pself->GOI_actionModes & GOAM_CREATE) ||
+	(flags & (ATAF_SHAPE | ATAF_STANDARD_POINTER)))
+    {
+	@callsuper();
+	return;
+    }
+    @call oself::MSG_GO_BECOME_UNSELECTED();
+    cls = @call callerOD::MSG_META_GET_CLASS();
+    if (cls != &BitmapGuardianClass) {
+	@callsuper();
+	return;
+    }
+    if (BitmapGuardianInstOf(oself)->GOI_tempState & GOTM_EDITED)
+	@send callerOD::MSG_GOVG_UPDATE_EDIT_GRAB_WITH_STORED_DATA();
+}
+
+/***********************************************************************
+ *		MSG_META_LOST_TARGET_EXCL
+ ***********************************************************************
+ * The data outside the vis bounds tossed, the ward dormant, then the
+ * superclass.
+ */
+@extern method BitmapGuardianClass, MSG_META_LOST_TARGET_EXCL
+{
+    optr ward;
+
+    (void) pself;
+    ward = BGWard(oself);
+    if (OptrToHandle(ward) != NullHandle) {
+	@send ward::MSG_VIS_BITMAP_BITMAP_BOUNDS_MATCH_VIS_BOUNDS();
+	@send ward::MSG_VIS_BITMAP_BECOME_DORMANT();
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_GO_INVERT_EDIT_INDICATOR
+ ***********************************************************************
+ * With the bitmap pointer active the indicator is the eight real
+ * estate handles; else the superclass's.
+ */
+@extern method BitmapGuardianClass, MSG_GO_INVERT_EDIT_INDICATOR
+{
+    static const GrObjHandleSpecification handles[] = {
+	HANDLE_LEFT_TOP, HANDLE_RIGHT_TOP, HANDLE_RIGHT_BOTTOM,
+	HANDLE_LEFT_BOTTOM, HANDLE_MIDDLE_TOP, HANDLE_MIDDLE_BOTTOM,
+	HANDLE_RIGHT_MIDDLE, HANDLE_LEFT_MIDDLE
+    };
+    byte size;
+    word i;
+
+    if (!(pself->BGI_flags & BGF_POINTER_ACTIVE)) {
+	@callsuper();
+	return;
+    }
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrSetMixMode(gstate, MM_INVERT);
+    GrSetAreaMaskSys(gstate, SDM_50);
+    size = GrObjGetDesiredHandleSize(OptrToHandle(oself));
+    for (i = 0; i < sizeof(handles) / sizeof(handles[0]); i++)
+	GrObjDrawOneHandle(oself, handles[i], gstate, size, size);
+}
+
+/***********************************************************************
+ *		MSG_BG_REAL_ESTATE_HANDLE_HIT_DETECTION
+ ***********************************************************************
+ * Is the point (PARENT) on a real estate handle?  Only with the edit
+ * indicator drawn and the bitmap pointer active, and if the point
+ * relative to the center fits in a WWFixed.  The center (move) handle
+ * is no real estate handle: a hit there fails (with a tiny bitmap the
+ * real handles may lie over it; nobody complained).
+ */
+@extern method BitmapGuardianClass, MSG_BG_REAL_ESTATE_HANDLE_HIT_DETECTION
+{
+    PointWWFixed rel;
+    GrObjHandleSpecification hit;
+
+    retValue->evaluation = EVALUATE_NONE;
+    if (!(pself->GOI_tempState & GOTM_EDIT_INDICATOR_DRAWN) ||
+	!(pself->BGI_flags & BGF_POINTER_ACTIVE))
+	return;
+    if (!GrObjConvertNormalPARENTToWWFCENTERRELATIVE(oself, point, &rel))
+	return;
+    if (!GrObjDoHitDetectionOnAllHandles(oself, point, 0, &hit))
+	return;
+    if (hit == HANDLE_MOVE)
+	return;
+    retValue->hitHandle = hit;
+    retValue->evaluation = EVALUATE_HIGH;
+}
+
+/***********************************************************************
+ *		MSG_BG_ACTIVATE_REAL_ESTATE_RESIZE
+ ***********************************************************************/
+@extern method BitmapGuardianClass, MSG_BG_ACTIVATE_REAL_ESTATE_RESIZE
+{
+    (void) pself;
+    if (!GrObjCanResize(oself))
+	return;
+    ObjMarkDirty(oself);
+    pself = BitmapGuardianInstOf(oself);
+    pself->BGI_flags |= BGF_REAL_ESTATE_RESIZE;
+    pself->GOI_actionModes |= GOAM_RESIZE | GOAM_ACTION_ACTIVATED;
+}
+
+/***********************************************************************
+ *		MSG_BG_JUMP_START_REAL_ESTATE_RESIZE
+ ***********************************************************************
+ * Activate, start (as on a start select) and drag (as on a drag) the
+ * real estate resize; the sprite drawn where it starts.
+ */
+@extern method BitmapGuardianClass, MSG_BG_JUMP_START_REAL_ESTATE_RESIZE
+{
+    @call oself::MSG_BG_ACTIVATE_REAL_ESTATE_RESIZE();
+    pself = BitmapGuardianInstOf(oself);
+    if (!(pself->GOI_actionModes & GOAM_ACTION_ACTIVATED))
+	return;
+    pself->GOI_actionModes &= ~GOAM_ACTION_ACTIVATED;
+    pself->GOI_actionModes |= GOAM_ACTION_PENDING;
+    BitmapGuardianDragRealEstateResizeCommon(oself, gstate);
+    @call oself::MSG_GO_DRAW_SPRITE(gstate, fa);
+}
+
+/***********************************************************************
+ *		BitmapGuardianDragRealEstateResizeCommon
+ ***********************************************************************
+ * The sprite transform made, the edit indicator undrawn, the action
+ * happening.  May move the object block.
+ */
+static void
+BitmapGuardianDragRealEstateResizeCommon(optr oself, GStateHandle gstate)
+{
+    BitmapGuardianInstance *bg;
+
+    ECBitmapGuardianCheckLMemObject(oself);
+    ObjMarkDirty(oself);
+    GrObjCreateSpriteTransform(oself);
+    @call oself::MSG_GO_UNDRAW_EDIT_INDICATOR(gstate);
+    bg = BitmapGuardianInstOf(oself);
+    bg->GOI_actionModes &= ~GOAM_ACTION_PENDING;
+    bg->GOI_actionModes |= GOAM_ACTION_HAPPENING;
+}
+
+/***********************************************************************
+ *		MSG_BG_PTR_REAL_ESTATE_RESIZE
+ ***********************************************************************
+ * In a real estate resize: the sprite resized by the deltas and drawn.
+ */
+@extern method BitmapGuardianClass, MSG_BG_PTR_REAL_ESTATE_RESIZE
+{
+    if (!(pself->GOI_actionModes & GOAM_RESIZE) ||
+	!(pself->GOI_actionModes & GOAM_ACTION_HAPPENING) ||
+	!(pself->BGI_flags & BGF_REAL_ESTATE_RESIZE))
+	return;
+    BitmapGuardianPtrRealEstateResizeCommon(oself, &data->GORSMD_point,
+					    data->GORSMD_anchor,
+					    data->GORSMD_grabbed,
+					    data->GORSMD_gstate);
+    @call oself::MSG_GO_DRAW_SPRITE(data->GORSMD_gstate, data->GORSMD_goFA);
+}
+
+/***********************************************************************
+ *		BitmapGuardianPtrRealEstateResizeCommon
+ ***********************************************************************
+ * The sprite undrawn; the deltas (DOCUMENT) applied to the sprite with
+ * an additive resize (the real estate resize needs one).
+ */
+static void
+BitmapGuardianPtrRealEstateResizeCommon(optr oself,
+					const PointDWFixed *deltas,
+					GrObjHandleSpecification anchor,
+					GrObjHandleSpecification grabbed,
+					GStateHandle gstate)
+{
+    GrObjAttrFlags saved;
+    BitmapGuardianInstance *bg;
+
+    ECBitmapGuardianCheckLMemObject(oself);
+    @call oself::MSG_GO_UNDRAW_SPRITE(gstate);
+    bg = BitmapGuardianInstOf(oself);
+    saved = bg->GOI_attrFlags;
+    bg->GOI_attrFlags &= ~GOAF_MULTIPLICATIVE_RESIZE;
+    GrObjInteractiveResizeSpriteRelative(oself, deltas, anchor, grabbed);
+    BitmapGuardianInstOf(oself)->GOI_attrFlags = saved;
+}
+
+/***********************************************************************
+ *		MSG_BG_END_REAL_ESTATE_RESIZE
+ ***********************************************************************
+ * In a real estate resize that happened: invalidated where it was, the
+ * last deltas applied, the bitmap's real estate changed, invalidated
+ * where it is now, the sprite freed.  Then (also if no drag came) the
+ * normal state and the edit indicator.
+ */
+@extern method BitmapGuardianClass, MSG_BG_END_REAL_ESTATE_RESIZE
+{
+    if (!(pself->GOI_actionModes & GOAM_RESIZE) ||
+	!(pself->BGI_flags & BGF_REAL_ESTATE_RESIZE))
+	return;
+    if (pself->GOI_actionModes & GOAM_ACTION_HAPPENING) {
+	GrObjOptInvalidate(oself);
+	BitmapGuardianPtrRealEstateResizeCommon(oself, &data->GORSMD_point,
+						data->GORSMD_anchor,
+						data->GORSMD_grabbed,
+						data->GORSMD_gstate);
+	BitmapGuardianEndRealEstateResizeCommon(oself);
+	GrObjOptInvalidate(oself);
+	GrObjDestroySpriteTransform(oself);
+    }
+    ObjMarkDirty(oself);
+    pself = BitmapGuardianInstOf(oself);
+    pself->GOI_actionModes = 0;
+    pself->BGI_flags &= ~BGF_REAL_ESTATE_RESIZE;
+    @call oself::MSG_GO_DRAW_EDIT_INDICATOR(data->GORSMD_gstate);
+}
+
+/***********************************************************************
+ *		BitmapGuardianEndRealEstateResizeCommon
+ ***********************************************************************
+ * The normal transform is the old position and size, the sprite the
+ * new.  The upper left's movement matters: the bitmap moves the same
+ * amount the other way in its vis bounds so the image stays in place
+ * (not along an axis that flipped: there the bitmap stays aligned
+ * with the flipped edge).  Then the vis bounds are set again.
+ */
+static void
+BitmapGuardianEndRealEstateResizeCommon(optr oself)
+{
+    word flips;
+    PointDWFixed orig, now;
+    PointWWFixed v;
+    sword dx, dy;
+    optr ward;
+
+    flips = BitmapGuardianGetSpriteAxisFlip(oself);
+    @call oself::MSG_GO_GET_POSITION(&orig);
+    GrObjCopySpriteToNormal(oself);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    @call oself::MSG_GO_GET_POSITION(&now);
+    GrObjDWFSub(&orig.PDF_x, &now.PDF_x);
+    GrObjDWFSub(&orig.PDF_y, &now.PDF_y);
+    /* the low words of the int parts with the fractions */
+    v.PF_x.WWF_int = (sword) (word) orig.PDF_x.DWF_int;
+    v.PF_x.WWF_frac = orig.PDF_x.DWF_frac;
+    v.PF_y.WWF_int = (sword) (word) orig.PDF_y.DWF_int;
+    v.PF_y.WWF_frac = orig.PDF_y.DWF_frac;
+    GrObjConvertNormalWWFVectorPARENTToOBJECT(oself, &v);
+    dx = GrObjRoundWWF(v.PF_x);
+    dy = GrObjRoundWWF(v.PF_y);
+
+    /* the bitmap's geometry invalid until done */
+    ward = BGWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID, VUM_MANUAL);
+    if (flips & 0x00ff)
+	dx = 0;
+    if (flips & 0xff00)
+	dy = 0;
+    ward = BGWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_BITMAP_MOVE_INSIDE_VIS_BOUNDS(dx, dy);
+    GrObjVisGuardianRoundOBJECTDimensions(oself);
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+}
+
+/***********************************************************************
+ *		BitmapGuardianGetSpriteAxisFlip
+ ***********************************************************************
+ * The normal width and height of a bitmap are positive; a negative
+ * sprite width or height means it flipped in the real estate resize.
+ * The bitmap is not flipped: the sprite's dimensions are made
+ * positive.  Low byte non-zero: the width flipped; high byte: the
+ * height (the asm's al, ah).
+ */
+static word
+BitmapGuardianGetSpriteAxisFlip(optr oself)
+{
+    ObjectTransform *ot;
+    word flips = 0;
+
+#if ERROR_CHECK
+    {
+	WWFixed w, h;
+
+	GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+	EC_ERROR_IF(w.WWF_int < 0 || h.WWF_int < 0,
+		    GROBJ_BITMAP_GUARDIAN_MUST_NOT_HAVE_NEGATIVE_DIMENSIONS);
+    }
+#endif
+    EC_ERROR_IF(!GrObjInstOf(oself)->GOI_spriteTransform,
+		SPRITE_TRANSFORM_DOESNT_EXIST);
+    ot = GrObjSpriteTransformOf(oself);
+    if (ot->OT_width.WWF_int < 0) {
+	ot->OT_width = GrObjWWFNeg(ot->OT_width);
+	flips |= 0x0001;
+    }
+    if (ot->OT_height.WWF_int < 0) {
+	ot->OT_height = GrObjWWFNeg(ot->OT_height);
+	flips |= 0x0100;
+    }
+    return flips;
+}
+
+/***********************************************************************
+ *		MSG_GO_END_CREATE
+ ***********************************************************************
+ * Created by the guardian (a drag): the scale made dimensions, then the
+ * superclass with undo actions ignored (undoing the create of an object
+ * that is edited next is messy: redo wants the editing back, and the
+ * undo flushing when the edited object loses the target would suffer).
+ * Created by the ward: a tiny bitmap is destroyed, else the create is
+ * completed.  Not creating: the flags are returned as passed (the asm
+ * left cx alone).
+ */
+@extern method BitmapGuardianClass, MSG_GO_END_CREATE
+{
+    EndCreateReturnFlags ret;
+
+    if (!(pself->GOI_actionModes & GOAM_CREATE))
+	return (EndCreateReturnFlags) flags;
+
+    if ((pself->GOVGI_flags & GOVGF_CREATE_MODE) != GOVGCM_VIS_WARD_CREATE)
+    {
+	BitmapConvertScaleToDimensions(oself);
+	GrObjGlobalUndoIgnoreActions();
+	ret = @callsuper();
+	GrObjGlobalUndoAcceptActions();
+	return ret;
+    }
+
+    if (BitmapGuardianCheckForTinyBitmap(oself)) {
+	@call oself::MSG_GO_CLEAR_SANS_UNDO();
+	GrObjGlobalUndoAcceptActions();
+	return ECRF_DESTROYED;
+    }
+    BitmapGuardianInstOf(oself)->GOI_actionModes &=
+	~(GOAM_RESIZE | GOAM_CREATE | GOAM_ACTION_ACTIVATED |
+	  GOAM_ACTION_PENDING | GOAM_ACTION_HAPPENING);
+    @call oself::MSG_GO_NOTIFY_GROBJ_VALID();
+    @call oself::MSG_GO_COMPLETE_CREATE();
+    GrObjGlobalUndoAcceptActions();
+    return 0;
+}
+
+/***********************************************************************
+ *		BitmapGuardianCheckForTinyBitmap
+ ***********************************************************************
+ * TRUE if the normal height and width are both under
+ * MIN_ACCEPTABLE_BITMAP_DIMENSION screen pixels (divided by the nudge
+ * units, which are the points per pixel: the view's scale counts).
+ */
+static Boolean
+BitmapGuardianCheckForTinyBitmap(optr oself)
+{
+    ObjectTransform *ot;
+    WWFixed nx, ny, d;
+    WWFixedAsDWord q;
+
+    ECGrObjCheckLMemObject(oself);
+    EC_ERROR_IF(!GrObjInstOf(oself)->GOI_normalTransform,
+		NORMAL_TRANSFORM_DOESNT_EXIST);
+    GrObjGetCurrentNudgeUnitsWWFixed(OptrToHandle(oself), &nx, &ny);
+    ot = GrObjNormalTransformOf(oself);
+    d = ot->OT_height;
+    if (d.WWF_int < 0)
+	d = GrObjWWFNeg(d);
+    q = GrUDivWWFixed(GrObjWWFAsDWord(d), GrObjWWFAsDWord(ny));
+    if ((sword) (word) (q >> 16) >= MIN_ACCEPTABLE_BITMAP_DIMENSION)
+	return FALSE;
+    ot = GrObjNormalTransformOf(oself);
+    d = ot->OT_width;
+    if (d.WWF_int < 0)
+	d = GrObjWWFNeg(d);
+    q = GrUDivWWFixed(GrObjWWFAsDWord(d), GrObjWWFAsDWord(nx));
+    if ((sword) (word) (q >> 16) < MIN_ACCEPTABLE_BITMAP_DIMENSION)
+	return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		BitmapConvertScaleToDimensions
+ ***********************************************************************
+ * The bitmap resizes multiplicatively, but a created bitmap needs
+ * dimensions: the sprite's scale (|e11|, |e22|, rounded) becomes its
+ * integer width and height, the scale 1.0.  (Trouble if the matrix has
+ * more than a scale.)  The sprite is undrawn first: with the identity
+ * matrix it draws differently (a 50% mask instead of dashes).
+ */
+static void
+BitmapConvertScaleToDimensions(optr oself)
+{
+    ObjectTransform *ot;
+    WWFixed e;
+
+    ECBitmapGuardianCheckLMemObject(oself);
+    @call oself::MSG_GO_UNDRAW_SPRITE(0);
+    EC_ERROR_IF(!GrObjInstOf(oself)->GOI_spriteTransform,
+		SPRITE_TRANSFORM_DOESNT_EXIST);
+    ot = GrObjSpriteTransformOf(oself);
+
+    e = ot->OT_transform.GTM_e11;
+    ot->OT_transform.GTM_e11.WWF_int = 1;
+    ot->OT_transform.GTM_e11.WWF_frac = 0;
+    if (e.WWF_int < 0)
+	e = GrObjWWFNeg(e);
+    ot->OT_width.WWF_int = GrObjRoundWWF(e);
+    ot->OT_width.WWF_frac = 0;
+
+    e = ot->OT_transform.GTM_e22;
+    ot->OT_transform.GTM_e22.WWF_int = 1;
+    ot->OT_transform.GTM_e22.WWF_frac = 0;
+    if (e.WWF_int < 0)
+	e = GrObjWWFNeg(e);
+    ot->OT_height.WWF_int = GrObjRoundWWF(e);
+    ot->OT_height.WWF_frac = 0;
+}
+
+/***********************************************************************
+ *		MSG_GO_COMPLETE_CREATE
+ ***********************************************************************
+ * After an interactive create: the identity matrix (normalised), the
+ * vis bounds, the superclass, then editable.
+ */
+@extern method BitmapGuardianClass, MSG_GO_COMPLETE_CREATE
+{
+    (void) pself;
+    @call oself::MSG_GOVG_NORMALIZE();
+    @call oself::MSG_GOVG_VIS_BOUNDS_SETUP();
+    @callsuper();
+    (void) @call oself::MSG_GO_BECOME_EDITABLE();
+}
+
+/***********************************************************************
+ *		MSG_BG_CREATE_VIS_BITMAP
+ ***********************************************************************
+ * The ward allocates its bitmap.
+ */
+@extern method BitmapGuardianClass, MSG_BG_CREATE_VIS_BITMAP
+{
+    optr ward;
+
+    (void) pself;
+    ward = BGWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_BITMAP_CREATE_BITMAP(width, height, gstring);
+}
+
+/***********************************************************************
+ *		MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+ ***********************************************************************
+ * The superclass, then GSSF_BITMAP_SELECTED.  (The asm's carry after
+ * its "or": clear, unless the block could not be locked.)
+ */
+@extern method BitmapGuardianClass,
+		MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+{
+    GrObjNotifySelectionStateChange *n;
+
+    (void) pself;
+    (void) @callsuper();
+    n = MemLock(change);
+    if (n == NULL)
+	return TRUE;
+    n->GONSSC_selectionState.GSS_flags |= GSSF_BITMAP_SELECTED;
+    MemUnlock(change);
+    return FALSE;
+}
+
+/*
+ * BitmapGuardianCallToolClass: MSG_TOOL_GET_POINTER_IMAGE of a tool
+ * class without a tool object, called on the guardian (the asm's
+ * ObjCallClassNoLock with *ds:si the guardian; the tools' methods use
+ * no instance data).
+ */
+static void
+BitmapGuardianCallToolClass(optr oself, ClassStruct *toolClass,
+			    ToolPointerImage *tpi)
+{
+    (void) CObjCallClassP(toolClass, oself, MSG_TOOL_GET_POINTER_IMAGE,
+			  NULL, 0, tpi, sizeof(*tpi));
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_POINTER_IMAGE
+ ***********************************************************************
+ * With a tool class: the tool's image; else the superclass's.
+ */
+@extern method BitmapGuardianClass, MSG_GO_GET_POINTER_IMAGE
+{
+    ToolPointerImage tpi;
+
+    if (pself->BGI_toolClass == NULL) {
+	@callsuper();
+	return;
+    }
+    (void) point;
+    memset(&tpi, 0, sizeof(tpi));
+    BitmapGuardianCallToolClass(oself, pself->BGI_toolClass, &tpi);
+    retVal->MRFAMI_flags = tpi.PI_setPointerImage;
+    retVal->MRFAMI_image = tpi.PI_PointerDef;
+}
+
+/***********************************************************************
+ *		MSG_GO_SEND_UI_NOTIFICATION
+ ***********************************************************************
+ * The superclass; when selected, the ward updates its controllers too
+ * (the format; the select state stays the grobject's).
+ */
+@extern method BitmapGuardianClass, MSG_GO_SEND_UI_NOTIFICATION
+{
+    optr ward;
+
+    (void) pself;
+    @callsuper();
+    if (!(notifications & GOUINT_SELECT))
+	return;
+    ward = BGWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	@send ward::MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE();
+}
+
+/***********************************************************************
+ *		MSG_GOVG_RULE_LARGE_START_SELECT_FOR_WARD, ..._PTR_...,
+ *		..._END_SELECT_...
+ ***********************************************************************
+ * The bitmap constrains itself: the superclass without GOFA_CONSTRAIN.
+ */
+@extern method BitmapGuardianClass, MSG_GOVG_RULE_LARGE_START_SELECT_FOR_WARD,
+				    MSG_GOVG_RULE_LARGE_PTR_FOR_WARD,
+				    MSG_GOVG_RULE_LARGE_END_SELECT_FOR_WARD
+{
+    GrObjFunctionsActive saved = data->GOMD_goFA;
+
+    (void) pself;
+    (void) oself;
+    (void) message;
+    data->GOMD_goFA &= ~GOFA_CONSTRAIN;
+    @callsuper();
+    data->GOMD_goFA = saved;
+}
+
+/***********************************************************************
+ *		MSG_GOVG_GET_TRANSFER_BLOCK_FROM_VIS_WARD
+ ***********************************************************************
+ * The ward's data in a VM block of the transfer file; the block as the
+ * 32-bit identifier (block:0).
+ */
+@extern method BitmapGuardianClass, MSG_GOVG_GET_TRANSFER_BLOCK_FROM_VIS_WARD
+{
+    VMBlockHandle block = 0;
+    optr ward;
+
+    (void) pself;
+    ward = BGWard(oself);
+    if (OptrToHandle(ward) != NullHandle)
+	block = @call ward::MSG_VIS_BITMAP_CREATE_TRANSFER_FORMAT(
+							params->GTP_vmFile);
+    return (VMChain) ((dword) block << 16);
+}
+
+/***********************************************************************
+ *		MSG_GOVG_CREATE_WARD_WITH_TRANSFER
+ ***********************************************************************
+ * A ward in the block the body gives for one grobject, made from the
+ * transfer data (id: block:0 in the transfer file).
+ */
+@extern method BitmapGuardianClass, MSG_GOVG_CREATE_WARD_WITH_TRANSFER
+{
+    MemHandle block = 0;
+    optr body, ward;
+
+    (void) pself;
+    body = GrObjGetBodyOD(OptrToHandle(oself));
+    EC_ERROR_IF(OptrToHandle(body) == NullHandle,
+		GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    if (OptrToHandle(body) != NullHandle)
+	block = @call body::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    ward = @call oself::MSG_GOVG_CREATE_VIS_WARD(block);
+    if (OptrToHandle(BGWard(oself)) != NullHandle)
+	@send ward::MSG_VIS_BITMAP_REPLACE_WITH_TRANSFER_FORMAT(
+				params->GTP_vmFile,
+				(VMBlockHandle) (id >> 16));
+    return ward;
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW_FG_GRADIENT_AREA, ..._HI_RES
+ ***********************************************************************
+ * Bitmaps have no gradient: the plain area.
+ */
+@extern method BitmapGuardianClass, MSG_GO_DRAW_FG_GRADIENT_AREA,
+				    MSG_GO_DRAW_FG_GRADIENT_AREA_HI_RES
+{
+    (void) pself;
+    (void) message;
+    @call oself::MSG_GO_DRAW_FG_AREA(drawFlags, grobjDrawFlags, gstate);
+}
+
+/***********************************************************************
+ *		MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE
+ ***********************************************************************
+ * No gradient fill.
+ */
+@extern method BitmapGuardianClass, MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE
+{
+    (void) pself;
+    (void) oself;
+    if (type == GOAAET_GRADIENT)
+	return;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_GO_DRAW_CLIP_AREA, MSG_GO_DRAW_CLIP_AREA_HI_RES
+ ***********************************************************************
+ * The clip area is the rectangle.
+ */
+@extern method BitmapGuardianClass, MSG_GO_DRAW_CLIP_AREA,
+				    MSG_GO_DRAW_CLIP_AREA_HI_RES
+{
+    WWFixed w, h;
+    sword l, t, r, b;
+
+    (void) pself;
+    (void) message;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    GrObjCalcCorners(w, h, &l, &t, &r, &b, gstate);
+    GrFillRect(gstate, l, t, r, b);
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECBitmapGuardianCheckLMemObject
+ ***********************************************************************/
+static void
+ECBitmapGuardianCheckLMemObject(optr oself)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, &BitmapGuardianClass),
+		OBJECT_NOT_OF_CORRECT_CLASS);
+}
+#endif

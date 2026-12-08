@@ -1,0 +1,1527 @@
+/*
+ * group.goc -- after group.asm: GroupClass, a grobject made of other
+ * grobjects (its children in draw order: GI_drawHead, GOI_drawLink):
+ * adding and removing children with undo, the group's size and center
+ * from its children, passing messages on to them, drawing (with paste
+ * inside children clipped to the normal ones), hit detection, suspend
+ * and classed events.
+ *
+ * The asm borrowed stack space (ThreadBorrowStackSpace) around the
+ * recursive passing on; C needs nothing of the kind.
+ */
+@include "grobjInt.goh"
+
+/* the parts the group's list lives in (the grobj master part) */
+#define GROUP_MASTER_OFFSET	word_offsetof(GrObjBase, GrObj_offset)
+#define GROUP_DRAW_HEAD		word_offsetof(GroupInstance, GI_drawHead)
+#define GROUP_DRAW_LINK		word_offsetof(GrObjInstance, GOI_drawLink)
+
+/* GroupReCenterGroup: shifts within these are rounding errors */
+#define POSITIVE_MIN_SHIFT_INT	0
+#define POSITIVE_MIN_SHIFT_FRAC	0x0008
+#define NEGATIVE_MAX_SHIFT_INT	(-1)
+#define NEGATIVE_MAX_SHIFT_FRAC	0xfff8
+
+/* the goc -cg parameter structure of the draw messages
+ * (MSG_GO_DRAW_FG_AREA & co.) and of MSG_GO_DRAW */
+typedef struct {
+    DrawFlags		_p0;
+    GrObjDrawFlags	_p1;
+    GStateHandle	_p2;
+} GroupDrawAreaParams;
+
+typedef struct {
+    GStateHandle	_p0;
+    DrawFlags		_p1;
+    GrObjDrawFlags	_p2;
+} GroupDrawParams;
+
+/* the work data of the hit detection of the children */
+typedef struct {
+    PointWWFixed		GEPD_pointGroupWWF;
+    PointDWFixed		GEPD_pointGroupDWF;
+    EvaluatePositionRating	GEPD_maxPriority;
+    EvaluatePositionNotes	GEPD_notes;
+    RectWWFixed			GEPD_childBounds;
+} GroupEvaluatePositionData;
+
+/* GroupCalcBoundsOfChildrenCB: the main BoundingRectData and the one
+ * the children fill */
+typedef struct {
+    BoundingRectData	*GCBD_main;
+    BoundingRectData	GCBD_child;
+} GroupCalcBoundsData;
+
+/* GroupDrawClipAreaCB */
+typedef struct {
+    GStateHandle	GDCAD_gstate;
+    const GrObjMessage	*GDCAD_message;
+} GroupDrawClipAreaData;
+
+/* GroupSendClassedEventToChildrenCB */
+typedef struct {
+    EventHandle		GSCED_event;
+    TravelOption	GSCED_whereTo;
+} GroupSendClassedEventData;
+
+static void GroupSendToNormalChildren(optr oself, const GrObjMessage *m);
+static void GroupSendToPasteInsideChildren(optr oself,
+					   const GrObjMessage *m);
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECGroupCheckLMemObject / ECGroupCheckLMemOD
+ ***********************************************************************/
+static void
+ECGroupCheckLMemObject(optr oself)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, &GroupClass),
+		OBJECT_NOT_A_GROUP_OBJECT);
+}
+
+void
+ECGroupCheckLMemOD(optr od)
+{
+    EC_ERROR_IF(!@call od::MSG_META_IS_OBJECT_IN_CLASS(&GroupClass),
+		OBJECT_NOT_A_GROUP_OBJECT);
+}
+#else
+#define ECGroupCheckLMemObject(o)
+#endif
+
+/***********************************************************************
+ *		GroupProcessAllChildrenInDrawOrderCommon(CB)
+ ***********************************************************************
+ * The children of the group in draw order (ObjCompProcessChildren; the
+ * callbacks run with the child's block locked, GrObjLockedChildCB).
+ */
+Boolean
+GroupProcessAllChildrenInDrawOrderCommonCB(optr oself,
+					   GrObjChildCallback *cb,
+					   void *cbData)
+{
+    GrObjLockedChild c;
+
+    ECGroupCheckLMemObject(oself);
+    c.GOLC_callBack = cb;
+    c.GOLC_cbData = cbData;
+    return ObjCompProcessChildren(oself, 0,
+				  OCCT_SAVE_PARAMS_DONT_TEST_ABORT, &c,
+				  GROUP_MASTER_OFFSET, GROUP_DRAW_HEAD,
+				  GROUP_DRAW_LINK, GrObjLockedChildCB);
+}
+
+Boolean
+GroupProcessAllChildrenInDrawOrderCommon(optr oself,
+					 ObjCompCallType callType,
+					 const GrObjMessage *m)
+{
+    GrObjChildMessage d;
+
+    d.GOCM_callType = callType;
+    d.GOCM_message = m;
+    return GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+						GrObjChildMessageCB, &d);
+}
+
+/***********************************************************************
+ *		GroupProcessAllNormalChildrenCB / ...PasteInside...
+ ***********************************************************************
+ * The message (cbData: a GrObjMessage) called on the children without
+ * GOAF_PASTE_INSIDE, or only on those with it.  Never stop.
+ */
+static Boolean
+GroupProcessAllNormalChildrenCB(optr parent, optr child, void *cbData)
+{
+    const GrObjMessage *m = cbData;
+
+    (void) parent;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	return FALSE;
+    CObjMessageP(MF_CALL, child, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, m->GOMD_reply, m->GOMD_replySize);
+    return FALSE;
+}
+
+static Boolean
+GroupProcessAllPasteInsideChildrenCB(optr parent, optr child, void *cbData)
+{
+    const GrObjMessage *m = cbData;
+
+    (void) parent;
+    if (!(GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE))
+	return FALSE;
+    CObjMessageP(MF_CALL, child, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, m->GOMD_reply, m->GOMD_replySize);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GroupSendToNormalChildren / GroupSendToPasteInsideChildren
+ ***********************************************************************/
+static void
+GroupSendToNormalChildren(optr oself, const GrObjMessage *m)
+{
+    ECGroupCheckLMemObject(oself);
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+			GroupProcessAllNormalChildrenCB, (void *) m);
+}
+
+static void
+GroupSendToPasteInsideChildren(optr oself, const GrObjMessage *m)
+{
+    ECGroupCheckLMemObject(oself);
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+			GroupProcessAllPasteInsideChildrenCB, (void *) m);
+}
+
+/* the message to all children (the asm's OCCT_SAVE_PARAMS_DONT_TEST_
+ * ABORT) */
+static void
+GroupSendToAllChildren(optr oself, const GrObjMessage *m)
+{
+    (void) GroupProcessAllChildrenInDrawOrderCommon(oself,
+				OCCT_SAVE_PARAMS_DONT_TEST_ABORT, m);
+}
+
+/* TRUE if the group has children */
+static Boolean
+GroupHasChildren(optr oself)
+{
+    return OptrToHandle(GroupInstOf(oself)->GI_drawHead.CP_firstChild) !=
+	   NullHandle;
+}
+
+/***********************************************************************
+ *		GroupMetaInitialize
+ ***********************************************************************
+ * MSG_META_INITIALIZE: a group resizes multiplicatively, has no handle
+ * bounds for the trivial reject and invalidates with MSG_GO_INVALIDATE.
+ */
+@extern method GroupClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = GroupInstOf(oself);
+    pself->GOI_attrFlags |= GOAF_MULTIPLICATIVE_RESIZE;
+    pself->GOI_msgOptFlags |= GOMOF_GET_DWF_SELECTION_HANDLE_BOUNDS |
+			      GOMOF_INVALIDATE;
+}
+
+/***********************************************************************
+ *		GroupInvalidate
+ ***********************************************************************
+ * MSG_GO_INVALIDATE: only a group with children.
+ */
+@extern method GroupClass, MSG_GO_INVALIDATE
+{
+    (void) pself;
+    if (GroupHasChildren(oself))
+	@callsuper();
+}
+
+/***********************************************************************
+ *		GroupInitialize
+ ***********************************************************************
+ * MSG_GROUP_INITIALIZE: a normal transform with no center, size or
+ * rotation; the attribute manager's GrObjAttrFlags except the no
+ * default ones.
+ */
+@extern method GroupClass, MSG_GROUP_INITIALIZE
+{
+    ObjectTransform *ot;
+    GrObjAttrFlags flags = 0;
+    GrObjMessage m = {MSG_GO_GET_GROBJ_ATTR_FLAGS, NULL, 0, NULL, 0};
+
+    (void) pself;
+    GrObjCreateNormalTransform(oself);
+    ot = GrObjNormalTransformOf(oself);
+    memset(&ot->OT_center, 0, sizeof(ot->OT_center));
+    memset(&ot->OT_width, 0, sizeof(ot->OT_width));
+    memset(&ot->OT_height, 0, sizeof(ot->OT_height));
+    GrObjGlobalInitGrObjTransMatrix(&ot->OT_transform);
+
+    m.GOMD_reply = &flags;
+    m.GOMD_replySize = sizeof(flags);
+    (void) GrObjMessageToGOAM(oself, MF_FIXUP_DS | MF_CALL, &m);
+    /* reset all but the no default bits and set none of them */
+    @call oself::MSG_GO_SET_GROBJ_ATTR_FLAGS(
+			flags & ~NO_DEFAULT_GROBJ_ATTR_FLAGS,
+			(GrObjAttrFlags) ~NO_DEFAULT_GROBJ_ATTR_FLAGS);
+}
+
+/***********************************************************************
+ *		GroupInstantiateGrObj
+ ***********************************************************************
+ * MSG_GROUP_INSTANTIATE_GROBJ: the body makes the object.
+ */
+@extern method GroupClass, MSG_GROUP_INSTANTIATE_GROBJ
+{
+    struct { ClassStruct *_p0; } p;
+    optr obj = NullOptr;
+    Boolean sent;
+
+    (void) pself;
+    p._p0 = class;
+    sent = GrObjMessageToBody(OptrToHandle(oself), MF_FIXUP_DS | MF_CALL,
+			      MSG_GB_INSTANTIATE_GROBJ, &p, sizeof(p),
+			      &obj, sizeof(obj));
+    EC_ERROR_IF(!sent, GROBJ_CANT_SEND_MESSAGE_TO_BODY);
+    (void) sent;
+    return obj;
+}
+
+/***********************************************************************
+ *		GroupUnGroupable
+ ***********************************************************************
+ * MSG_GO_UNGROUPABLE: TRUE unless GOL_UNGROUP is set.
+ */
+@extern method GroupClass, MSG_GO_UNGROUPABLE
+{
+    (void) oself;
+    return (pself->GOI_locks & GOL_UNGROUP) ? FALSE : TRUE;
+}
+
+/***********************************************************************
+ *		GroupMatchSuspend
+ ***********************************************************************
+ * msg (MSG_META_SUSPEND or MSG_META_UNSUSPEND) sent to child as many
+ * times as the group is suspended.
+ */
+static void
+GroupMatchSuspend(optr oself, optr child, Message msg)
+{
+    word count;
+
+    ECGroupCheckLMemObject(oself);
+    for (count = GroupInstOf(oself)->GI_suspendCount; count; count--)
+	CObjMessageP(MF_FIXUP_DS, child, msg, NULL, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *		The undo of adding and removing children
+ ***********************************************************************
+ * The asm stored the child's optr (cx:dx) as the flags of the undo
+ * action, the data MSG_GROUP_REMOVE_GROBJ / MSG_GROUP_ADD_GROBJ got back
+ * in their registers.  Port32: GrObjGlobalAddPtrUndoAction with the
+ * goc parameters of the message (grobjProto.goh).  The flags of the
+ * undo of a removal are always GAGOF_FIRST | GAGOF_RELATIVE (the asm's
+ * bp): the undo adds the children back in reverse order, with the
+ * transform still relative to the group's center.
+ */
+#define GROUP_UNDO_ADD_FLAGS	(GAGOF_FIRST | GAGOF_RELATIVE)
+
+/* the goc parameters of MSG_GROUP_REMOVE_GROBJ and MSG_GROUP_ADD_GROBJ */
+typedef struct {
+    optr		GURGP_child;
+} GroupUndoRemoveGrObjParams;
+typedef struct {
+    optr		GUAGP_child;
+    GroupAddGrObjFlags	GUAGP_flags;
+} GroupUndoAddGrObjParams;
+
+static void
+GroupGenerateUndoAddGrObjChain(optr oself, optr child)
+{
+    GroupUndoRemoveGrObjParams p;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGlobalStartUndoChainNoText(oself)) {
+	p.GURGP_child = child;
+	GrObjGlobalAddPtrUndoAction(oself, MSG_GROUP_REMOVE_GROBJ, 0,
+				    &p, sizeof(p), 0);
+    }
+    GrObjGlobalEndUndoChain();
+}
+
+static void
+GroupGenerateUndoRemoveGrObjChain(optr oself, optr child)
+{
+    GroupUndoAddGrObjParams p;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!GrObjGlobalStartUndoChainNoText(oself)) {
+	memset(&p, 0, sizeof(p));
+	p.GUAGP_child = child;
+	p.GUAGP_flags = GROUP_UNDO_ADD_FLAGS;
+	GrObjGlobalAddPtrUndoAction(oself, MSG_GROUP_ADD_GROBJ, 0,
+				    &p, sizeof(p), 0);
+    }
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		GroupSetNewChildCenter
+ ***********************************************************************
+ * The center adjust of a new child: zero if its center is relative to
+ * the group's already (GAGOF_RELATIVE), else minus the group's center.
+ */
+static void
+GroupSetNewChildCenter(optr oself, GroupAddGrObjFlags flags,
+		       PointDWFixed *adjust)
+{
+    ECGroupCheckLMemObject(oself);
+    if (flags & GAGOF_RELATIVE) {
+	memset(adjust, 0, sizeof(*adjust));
+	return;
+    }
+    *adjust = GrObjNormalTransformOf(oself)->OT_center;
+    GrObjDWFNeg(&adjust->PDF_x);
+    GrObjDWFNeg(&adjust->PDF_y);
+}
+
+/***********************************************************************
+ *		GroupAddGrObj
+ ***********************************************************************
+ * MSG_GROUP_ADD_GROBJ: the child suspended as often as the group, the
+ * undo, the child linked in at flags (CompChildFlags), told its group
+ * and center adjust, and that it is in the body or selected if the
+ * group is.
+ */
+@extern method GroupClass, MSG_GROUP_ADD_GROBJ
+{
+    AfterAddedToGroupData d;
+    GroupInstance *gi;
+    byte tempState;
+
+    (void) pself;
+    GroupMatchSuspend(oself, grobjOD, MSG_META_SUSPEND);
+    GroupGenerateUndoAddGrObjChain(oself, grobjOD);
+    ObjCompAddChild(oself, grobjOD, (word) (flags | CCF_MARK_DIRTY),
+		    GROUP_MASTER_OFFSET, GROUP_DRAW_HEAD, GROUP_DRAW_LINK);
+
+    d.AATGD_group = oself;
+    GroupSetNewChildCenter(oself, flags, &d.AATGD_centerAdjust);
+    @send grobjOD::MSG_GO_AFTER_ADDED_TO_GROUP(&d);
+
+    gi = GroupInstOf(oself);
+    tempState = gi->GOI_tempState;
+    if (gi->GOI_optFlags & GOOF_ADDED_TO_BODY)
+	@send grobjOD::MSG_GO_AFTER_ADDED_TO_BODY();
+    if (tempState & GOTM_SELECTED)
+	@send grobjOD::MSG_GO_GROUP_GAINED_SELECTION_LIST();
+}
+
+/***********************************************************************
+ *		GroupRemoveGrObj
+ ***********************************************************************
+ * MSG_GROUP_REMOVE_GROBJ: the undo first (so that an undone removal
+ * makes the child's transform relative to the group's center again),
+ * the child made invalid, told it leaves the selection, the body and
+ * the group, unlinked, its suspends balanced, then the group's
+ * transform (with the center as translation) applied to it.
+ */
+@extern method GroupClass, MSG_GROUP_REMOVE_GROBJ
+{
+    TransMatrix tm;
+    ObjectTransform *ot;
+    GroupInstance *gi;
+    byte optFlags;
+
+    (void) pself;
+    GroupGenerateUndoRemoveGrObjChain(oself, grobjOD);
+
+    ot = GrObjNormalTransformOf(oself);
+    tm.TM_e11 = ot->OT_transform.GTM_e11;
+    tm.TM_e12 = ot->OT_transform.GTM_e12;
+    tm.TM_e21 = ot->OT_transform.GTM_e21;
+    tm.TM_e22 = ot->OT_transform.GTM_e22;
+    tm.TM_e31 = ot->OT_center.PDF_x;
+    tm.TM_e32 = ot->OT_center.PDF_y;
+
+    /* between leaving the group and the transform the child is
+     * dorked: no invalidation from the transform */
+    @send grobjOD::MSG_GO_NOTIFY_GROBJ_INVALID();
+    gi = GroupInstOf(oself);
+    optFlags = gi->GOI_optFlags;
+    if (gi->GOI_tempState & GOTM_SELECTED)
+	@send grobjOD::MSG_GO_GROUP_LOST_SELECTION_LIST();
+    if (optFlags & GOOF_ADDED_TO_BODY)
+	@send grobjOD::MSG_GO_BEFORE_REMOVED_FROM_BODY();
+    @send grobjOD::MSG_GO_BEFORE_REMOVED_FROM_GROUP();
+
+    ObjCompRemoveChild(oself, grobjOD, CCF_MARK_DIRTY, GROUP_MASTER_OFFSET,
+		       GROUP_DRAW_HEAD, GROUP_DRAW_LINK);
+    GroupMatchSuspend(oself, grobjOD, MSG_META_UNSUSPEND);
+
+    /* after the removal, so the child gets its PARENT dimensions
+     * right */
+    @send grobjOD::MSG_GO_TRANSFORM(&tm);
+    @send grobjOD::MSG_GO_NOTIFY_GROBJ_VALID();
+}
+
+/***********************************************************************
+ *		GroupInvertGrObjNormalSprite
+ ***********************************************************************
+ * MSG_GO_INVERT_GROBJ_NORMAL_SPRITE: the normal children's in a parent
+ * gstate with the group's transform (the children get the gstate
+ * passed, as the asm's dx).
+ */
+@extern method GroupClass, MSG_GO_INVERT_GROBJ_NORMAL_SPRITE
+{
+    GrObjGStateSave gss;
+    GStateHandle gs;
+    struct { GStateHandle _p0; } p;
+
+    (void) pself;
+    gs = GrObjGetParentGStateStart(oself, gstate, &gss);
+    GrObjApplyNormalTransform(oself, gs);
+    p._p0 = gstate;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(
+				MSG_GO_INVERT_GROBJ_NORMAL_SPRITE, &p));
+    GrObjGetGStateEnd(&gss);
+}
+
+/***********************************************************************
+ *		GroupProcessAllChildrenSendCallBackMessage
+ ***********************************************************************
+ * MSG_GROUP_PROCESS_ALL_GROBJS_SEND_CALL_BACK_MESSAGE: for every child
+ * CBMD_callBackMessage(data) called on CBMD_callBackOD with
+ * CBMD_childOD and CBMD_groupOD set; TRUE from it stops (and is
+ * returned).
+ */
+static Boolean
+GroupProcessAllChildrenSendCallBackMessageCB(optr parent, optr child,
+					     void *cbData)
+{
+    CallBackMessageData *data = cbData;
+    Boolean stop = FALSE;
+
+    data->CBMD_childOD = child;
+    data->CBMD_groupOD = parent;
+    CObjMessageP(MF_FIXUP_DS | MF_CALL, data->CBMD_callBackOD,
+		 data->CBMD_callBackMessage, data,
+		 sizeof(CallBackMessageData), &stop, sizeof(stop));
+    return stop;
+}
+
+@extern method GroupClass, MSG_GROUP_PROCESS_ALL_GROBJS_SEND_CALL_BACK_MESSAGE
+{
+    (void) pself;
+#if ERROR_CHECK
+    ECCheckLMemOD(data->CBMD_callBackOD);
+#endif
+    return GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+			GroupProcessAllChildrenSendCallBackMessageCB, data);
+}
+
+/***********************************************************************
+ *		GroupPassMessageOntoNormalChildren
+ ***********************************************************************
+ * The attribute messages, the style messages and the group selection
+ * notifications only go on to the normal children; one method per
+ * parameter form, each passing its parameters on as they came.
+ */
+@extern method GroupClass, MSG_GO_SET_AREA_ATTR
+{
+    (void) pself;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, attr));
+}
+
+@extern method GroupClass, MSG_GO_SET_LINE_ATTR
+{
+    (void) pself;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, attr));
+}
+
+@extern method GroupClass, MSG_META_STYLED_OBJECT_SAVE_STYLE
+{
+    (void) pself;
+    GroupSendToNormalChildren(oself,
+			      &GROBJ_MESSAGE_NO_REPLY(message, params));
+}
+
+@extern method GroupClass, MSG_META_STYLED_OBJECT_APPLY_STYLE
+{
+    (void) pself;
+    GroupSendToNormalChildren(oself,
+			      &GROBJ_MESSAGE_NO_REPLY(message, params));
+}
+
+@extern method GroupClass, MSG_META_STYLED_OBJECT_RETURN_TO_BASE_STYLE
+{
+    (void) pself;
+    GroupSendToNormalChildren(oself,
+			      &GROBJ_MESSAGE_NO_REPLY(message, params));
+}
+
+@extern method GroupClass, MSG_GO_SET_AREA_COLOR, MSG_GO_SET_LINE_COLOR,
+		MSG_GO_SET_BG_COLOR, MSG_GO_SET_STARTING_GRADIENT_COLOR,
+		MSG_GO_SET_ENDING_GRADIENT_COLOR
+{
+    struct { byte _p0; byte _p1; byte _p2; } p;
+
+    (void) pself;
+    p._p0 = red;
+    p._p1 = green;
+    p._p2 = blue;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_AREA_MASK
+{
+    struct { SysDrawMask _p0; } p;
+
+    (void) pself;
+    p._p0 = mask;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_AREA_DRAW_MODE
+{
+    struct { MixMode _p0; } p;
+
+    (void) pself;
+    p._p0 = mode;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_TRANSPARENCY
+{
+    struct { byte _p0; } p;
+
+    (void) pself;
+    p._p0 = transparent;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_LINE_MASK
+{
+    struct { SystemDrawMask _p0; } p;
+
+    (void) pself;
+    p._p0 = drawMask;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_LINE_END
+{
+    struct { LineEnd _p0; } p;
+
+    (void) pself;
+    p._p0 = end;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_LINE_JOIN
+{
+    struct { LineJoin _p0; } p;
+
+    (void) pself;
+    p._p0 = join;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_LINE_STYLE
+{
+    struct { LineStyle _p0; } p;
+
+    (void) pself;
+    p._p0 = style;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_LINE_WIDTH, MSG_GO_SET_LINE_MITER_LIMIT
+{
+    struct { WWFixed _p0; } p;
+
+    (void) pself;
+    p._p0 = width;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_AREA_PATTERN
+{
+    struct { GraphicPattern _p0; } p;
+
+    (void) pself;
+    p._p0 = pattern;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_AREA_ATTR_ELEMENT_TYPE
+{
+    struct { GrObjAreaAttrElementType _p0; } p;
+
+    (void) pself;
+    p._p0 = type;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_LINE_ATTR_ELEMENT_TYPE
+{
+    struct { GrObjLineAttrElementType _p0; } p;
+
+    (void) pself;
+    p._p0 = type;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_NUMBER_OF_GRADIENT_INTERVALS
+{
+    struct { word _p0; } p;
+
+    (void) pself;
+    p._p0 = nIntervals;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_GRADIENT_TYPE
+{
+    struct { GrObjGradientType _p0; } p;
+
+    (void) pself;
+    p._p0 = type;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+/* the children's answers are dropped (the normal children's callback
+ * never stops): FALSE */
+@extern method GroupClass, MSG_GO_COMBINE_AREA_NOTIFICATION_DATA,
+		MSG_GO_COMBINE_GRADIENT_NOTIFICATION_DATA,
+		MSG_GO_COMBINE_LINE_NOTIFICATION_DATA,
+		MSG_GO_COMBINE_STYLE_NOTIFICATION_DATA,
+		MSG_GO_COMBINE_STYLE_SHEET_NOTIFICATION_DATA
+{
+    struct { MemHandle _p0; } p;
+    Boolean stop;
+
+    (void) pself;
+    p._p0 = change;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE(message, &p, &stop));
+    return FALSE;
+}
+
+@extern method GroupClass, MSG_GO_GROUP_GAINED_SELECTION_LIST,
+		MSG_GO_GROUP_LOST_SELECTION_LIST
+{
+    (void) pself;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_PARAMS(message));
+}
+
+/***********************************************************************
+ *		GroupHandleMessageAndPassToChildren
+ ***********************************************************************
+ * MSG_GO_AFTER_ADDED_TO_BODY, MSG_GO_NUDGE_INSIDE, MSG_GO_MOVE_INSIDE:
+ * the group first, then all children.
+ */
+@extern method GroupClass, MSG_GO_AFTER_ADDED_TO_BODY
+{
+    (void) pself;
+    @callsuper();
+    GroupSendToAllChildren(oself, &GROBJ_MESSAGE_NO_PARAMS(message));
+}
+
+@extern method GroupClass, MSG_GO_NUDGE_INSIDE
+{
+    struct { sword _p0; sword _p1; } p;
+
+    (void) pself;
+    @callsuper();
+    p._p0 = xNudge;
+    p._p1 = yNudge;
+    GroupSendToAllChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_MOVE_INSIDE
+{
+    (void) pself;
+    @callsuper();
+    GroupSendToAllChildren(oself,
+			   &GROBJ_MESSAGE_NO_REPLY(message, distance));
+}
+
+/***********************************************************************
+ *		GroupPassToChildrenThenHandleMessage
+ ***********************************************************************
+ * MSG_GO_BEFORE_REMOVED_FROM_BODY, MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS,
+ * MSG_GO_CLEAR_SANS_UNDO, MSG_GO_CHANGE_LOCKS: all children first,
+ * then the group (its answer returned).
+ */
+@extern method GroupClass, MSG_GO_BEFORE_REMOVED_FROM_BODY,
+		MSG_GO_NUKE_DATA_IN_OTHER_BLOCKS, MSG_GO_CLEAR_SANS_UNDO
+{
+    (void) pself;
+    GroupSendToAllChildren(oself, &GROBJ_MESSAGE_NO_PARAMS(message));
+    @callsuper();
+}
+
+@extern method GroupClass, MSG_GO_CHANGE_LOCKS
+{
+    struct { GrObjLocks _p0; GrObjLocks _p1; } p;
+
+    (void) pself;
+    p._p0 = setBits;
+    p._p1 = clearBits;
+    GroupSendToAllChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		GroupClear
+ ***********************************************************************
+ * MSG_GO_CLEAR: if it may be cleared, in one undo chain (deleteString):
+ * the group out of its group and the body first (an undone delete
+ * adds the children back before the group, which redraws then), then
+ * all children cleared, GOANT_DELETED, and the undo chain of the clear
+ * (or, while undo actions are ignored, the group freed here: no undo
+ * action would do it).
+ */
+@extern method GroupClass, MSG_GO_CLEAR
+{
+    (void) pself;
+    if (!GrObjCanClear(oself))
+	return;
+    (void) GrObjGlobalStartUndoChain(oself, @deleteString);
+    @call oself::MSG_GO_REMOVE_FROM_GROUP();
+    @call oself::MSG_GO_REMOVE_FROM_BODY();
+    GroupSendToAllChildren(oself, &GROBJ_MESSAGE_NO_PARAMS(message));
+    GrObjOptNotifyAction(oself, GOANT_DELETED);
+    if (GenProcessUndoCheckIfIgnoring())
+	GrObjFreeObjectAppropriately(oself);
+    else
+	@call oself::MSG_GO_GENERATE_UNDO_CLEAR_CHAIN();
+    GrObjGlobalEndUndoChain();
+}
+
+/***********************************************************************
+ *		GroupHandleMessageAndPassOntoNormalChildren
+ ***********************************************************************
+ * The instruction, insert/delete and wrap messages: the group, then the
+ * normal children.
+ */
+@extern method GroupClass, MSG_GO_MAKE_INSTRUCTION,
+		MSG_GO_MAKE_NOT_INSTRUCTION
+{
+    (void) pself;
+    @callsuper();
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_PARAMS(message));
+}
+
+@extern method GroupClass, MSG_GO_SET_INSERT_DELETE_MOVE_ALLOWED,
+		MSG_GO_SET_INSERT_DELETE_RESIZE_ALLOWED,
+		MSG_GO_SET_INSERT_DELETE_DELETE_ALLOWED
+{
+    struct { Boolean _p0; } p;
+
+    (void) pself;
+    @callsuper();
+    p._p0 = allowed;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+@extern method GroupClass, MSG_GO_SET_WRAP_TEXT_TYPE
+{
+    struct { GrObjWrapTextType _p0; } p;
+
+    (void) pself;
+    @callsuper();
+    p._p0 = type;
+    GroupSendToNormalChildren(oself, &GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+/***********************************************************************
+ *		GroupCalcBoundsOfChildren
+ ***********************************************************************
+ * The bounds of the normal children (MSG_GO_GET_BOUNDING_RECTDWFIXED
+ * with the gstates of *brd) into brd->BRD_rect: copied from the first
+ * (BRD_initialized 0), then combined.  All zeroes from a child (a very
+ * small ellipse, trivially rejected) are left out.
+ */
+static Boolean
+GroupIsRectDWFixedZero(const RectDWFixed *r)
+{
+    return !(r->RDWF_left.DWF_int | r->RDWF_left.DWF_frac |
+	     r->RDWF_top.DWF_int | r->RDWF_top.DWF_frac |
+	     r->RDWF_right.DWF_int | r->RDWF_right.DWF_frac |
+	     r->RDWF_bottom.DWF_int | r->RDWF_bottom.DWF_frac);
+}
+
+static Boolean
+GroupCalcBoundsOfChildrenCB(optr parent, optr child, void *cbData)
+{
+    GroupCalcBoundsData *d = cbData;
+    BoundingRectData *main = d->GCBD_main;
+
+    (void) parent;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	return FALSE;
+    @call child::MSG_GO_GET_BOUNDING_RECTDWFIXED(&d->GCBD_child);
+    if (GroupIsRectDWFixedZero(&d->GCBD_child.BRD_rect))
+	return FALSE;
+    if (!main->BRD_initialized) {
+	main->BRD_initialized = 1;
+	GrObjGlobalCopyRectDWFixed(&main->BRD_rect,
+				   &d->GCBD_child.BRD_rect);
+    } else {
+	GrObjGlobalCombineRectDWFixeds(&main->BRD_rect,
+				       &d->GCBD_child.BRD_rect);
+    }
+    return FALSE;
+}
+
+static void
+GroupCalcBoundsOfChildren(optr oself, BoundingRectData *brd)
+{
+    GroupCalcBoundsData d;
+
+    ECGroupCheckLMemObject(oself);
+    memset(&d.GCBD_child, 0, sizeof(d.GCBD_child));
+    d.GCBD_main = brd;
+    d.GCBD_child.BRD_parentGState = brd->BRD_parentGState;
+    d.GCBD_child.BRD_destGState = brd->BRD_destGState;
+    d.GCBD_child.BRD_initialized = 0;
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+					GroupCalcBoundsOfChildrenCB, &d);
+}
+
+/***********************************************************************
+ *		GroupCalcCenterShift
+ ***********************************************************************
+ * The center of brd->BRD_rect: (right - left) / 2 + left (ShrDWF: an
+ * unsigned shift of the 48 bits), the same for y.
+ */
+static void
+GroupHalfWayDWF(DWFixed *res, const DWFixed *lo, const DWFixed *hi)
+{
+    int64_t d;
+
+    d = GrObjDWFToI(hi) - GrObjDWFToI(lo);
+    d = (int64_t) (((uint64_t) d & 0xffffffffffffULL) >> 1);
+    GrObjDWFFromI(res, d + GrObjDWFToI(lo));
+}
+
+static void
+GroupCalcCenterShift(optr oself, const BoundingRectData *brd,
+		     PointDWFixed *shift)
+{
+    ECGroupCheckLMemObject(oself);
+    (void) oself;
+    GroupHalfWayDWF(&shift->PDF_x, &brd->BRD_rect.RDWF_left,
+		    &brd->BRD_rect.RDWF_right);
+    GroupHalfWayDWF(&shift->PDF_y, &brd->BRD_rect.RDWF_top,
+		    &brd->BRD_rect.RDWF_bottom);
+}
+
+/***********************************************************************
+ *		GroupMoveGroupNowhere
+ ***********************************************************************
+ * The group's center moved by shift (OBJECT, converted to the group's
+ * PARENT system) and the children by -shift: nothing moves on the
+ * screen.
+ */
+static Boolean
+GroupMoveGroupNowhereCB(optr parent, optr child, void *cbData)
+{
+    (void) parent;
+    GrObjMoveNormalRelative(child, cbData);
+    return FALSE;
+}
+
+static void
+GroupMoveGroupNowhere(optr oself, PointDWFixed *shift)
+{
+    GStateHandle gstate;
+
+    ECGroupCheckLMemObject(oself);
+    GrObjDWFNeg(&shift->PDF_x);
+    GrObjDWFNeg(&shift->PDF_y);
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+					GroupMoveGroupNowhereCB, shift);
+    GrObjDWFNeg(&shift->PDF_x);
+    GrObjDWFNeg(&shift->PDF_y);
+
+    gstate = GrCreateState(0);
+    GrObjApplyNormalTransformSansCenterTranslation(oself, gstate);
+    GrTransformDWFixed(gstate, shift);
+    GrDestroyState(gstate);
+    GrObjMoveNormalRelative(oself, shift);
+}
+
+/***********************************************************************
+ *		GroupReCenterGroup
+ ***********************************************************************
+ * The group centered on the bounds of its children unless the shift is
+ * a rounding error (within 0.0001).  Kept: the last test is jgDWF, so a
+ * y shift of exactly -0.0001 moves.
+ */
+static void
+GroupReCenterGroup(optr oself, const BoundingRectData *brd)
+{
+    PointDWFixed shift;
+    DWFixed pos, neg;
+
+    GroupCalcCenterShift(oself, brd, &shift);
+    pos.DWF_int = POSITIVE_MIN_SHIFT_INT;
+    pos.DWF_frac = POSITIVE_MIN_SHIFT_FRAC;
+    neg.DWF_int = NEGATIVE_MAX_SHIFT_INT;
+    neg.DWF_frac = NEGATIVE_MAX_SHIFT_FRAC;
+    if (GrObjDWFCmp(&shift.PDF_x, &pos) > 0 ||
+	GrObjDWFCmp(&shift.PDF_x, &neg) < 0 ||
+	GrObjDWFCmp(&shift.PDF_y, &pos) > 0 ||
+	!(GrObjDWFCmp(&shift.PDF_y, &neg) > 0))
+	GroupMoveGroupNowhere(oself, &shift);
+}
+
+/***********************************************************************
+ *		GroupReCalcOBJECTDimensionsAndCenter
+ ***********************************************************************
+ * The OBJECT size of the group from its children's bounds in the
+ * group's PARENT system without the group's transform, the group
+ * centered on them.
+ */
+static void
+GroupReCalcOBJECTDimensionsAndCenter(optr oself)
+{
+    BoundingRectData brd;
+    WWFixed w, h;
+    Boolean ok;
+
+    memset(&brd, 0, sizeof(brd));
+    brd.BRD_parentGState = GrObjCreateGStateForBoundsCalc(oself,
+							  PARENT_GSTATE);
+    brd.BRD_destGState = GrObjCreateGStateForBoundsCalc(oself,
+							PARENT_GSTATE);
+    /* the first child copies its bounds in */
+    brd.BRD_initialized = 0;
+    GroupCalcBoundsOfChildren(oself, &brd);
+    GroupReCenterGroup(oself, &brd);
+    ok = GrObjGlobalGetWWFixedDimensionsFromRectDWFixed(&brd.BRD_rect,
+							&w, &h);
+    EC_ERROR_IF(!ok, BUG_IN_DIMENSIONS_CALC);
+    (void) ok;
+    GrObjSetNormalOBJECTDimensions(oself, w, h);
+    GrDestroyState(brd.BRD_parentGState);
+    GrDestroyState(brd.BRD_destGState);
+}
+
+/***********************************************************************
+ *		GroupExpand
+ ***********************************************************************
+ * MSG_GROUP_EXPAND: the group's size and center from its children
+ * (between undrawing and drawing the handles); while suspended only
+ * noted (GUO_EXPAND) for the unsuspend.
+ */
+@extern method GroupClass, MSG_GROUP_EXPAND
+{
+    if (!GroupHasChildren(oself))
+	return;
+    if (pself->GI_suspendCount) {
+	pself->GI_unsuspendOps |= GUO_EXPAND;
+	ObjMarkDirty(oself);
+	return;
+    }
+    @call oself::MSG_GO_UNDRAW_HANDLES(NullHandle);
+    GroupReCalcOBJECTDimensionsAndCenter(oself);
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    @call oself::MSG_GO_DRAW_HANDLES(NullHandle);
+}
+
+/***********************************************************************
+ *		GroupGetBoundingRectDWFixed
+ ***********************************************************************
+ * MSG_GO_GET_BOUNDING_RECTDWFIXED: the children's bounds through the
+ * group's transform; without children the superclass's (from the
+ * object's dimensions).
+ */
+@extern method GroupClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    if (!GroupHasChildren(oself)) {
+	@callsuper();
+	return;
+    }
+    gstate = retValue->BRD_parentGState;
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+    GroupCalcBoundsOfChildren(oself, retValue);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		GroupCalcPARENTDimensions
+ ***********************************************************************
+ * MSG_GO_CALC_PARENT_DIMENSIONS: the PARENT size from the children's
+ * bounds in the group's PARENT system (the children producing
+ * coordinates in the group's OBJECT system); without children the
+ * superclass's.
+ */
+@extern method GroupClass, MSG_GO_CALC_PARENT_DIMENSIONS
+{
+    BoundingRectData brd;
+    WWFixed w, h;
+    Boolean ok;
+
+    (void) pself;
+    if (!GroupHasChildren(oself)) {
+	@callsuper();
+	return;
+    }
+    memset(&brd, 0, sizeof(brd));
+    brd.BRD_parentGState = GrObjCreateGStateForBoundsCalc(oself,
+							  OBJECT_GSTATE);
+    brd.BRD_destGState = GrObjCreateGStateForBoundsCalc(oself,
+							PARENT_GSTATE);
+    brd.BRD_initialized = 0;
+    GroupCalcBoundsOfChildren(oself, &brd);
+    GrObjCheckForUnbalancedPARENTDimensions(oself, &brd);
+    ok = GrObjGlobalGetWWFixedDimensionsFromRectDWFixed(&brd.BRD_rect,
+							&w, &h);
+    EC_ERROR_IF(!ok, BUG_IN_DIMENSIONS_CALC);
+    (void) ok;
+    GrObjSetNormalPARENTDimensions(oself, w, h);
+    GrDestroyState(brd.BRD_parentGState);
+    GrDestroyState(brd.BRD_destGState);
+}
+
+/***********************************************************************
+ *		GroupCreateGState / GroupCreateGStateForBoundsCalc
+ ***********************************************************************
+ * MSG_GROUP_CREATE_GSTATE(_FOR_BOUNDS_CALC): an OBJECT gstate of the
+ * group, for its children.
+ */
+@extern method GroupClass, MSG_GROUP_CREATE_GSTATE
+{
+    (void) pself;
+    return GrObjCreateGState(oself, OBJECT_GSTATE);
+}
+
+@extern method GroupClass, MSG_GROUP_CREATE_GSTATE_FOR_BOUNDS_CALC
+{
+    (void) pself;
+    return GrObjCreateGStateForBoundsCalc(oself, OBJECT_GSTATE);
+}
+
+/***********************************************************************
+ *		GroupCombineSelectionStateNotificationData
+ ***********************************************************************
+ * MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA: the superclass,
+ * GSSF_UNGROUPABLE unless GOL_UNGROUP, then the children (TRUE from
+ * one stops; the children's answer is returned, the superclass's if
+ * the block is gone).
+ */
+@extern method GroupClass, MSG_GO_COMBINE_SELECTION_STATE_NOTIFICATION_DATA
+{
+    Boolean ret;
+    GrObjNotifySelectionStateChange *n;
+    struct { MemHandle _p0; } p;
+
+    (void) pself;
+    ret = @callsuper();
+    n = MemLock(change);
+    if (n == NULL)
+	return ret;
+    if (!(GrObjInstOf(oself)->GOI_locks & GOL_UNGROUP))
+	n->GONSSC_selectionState.GSS_flags |= GSSF_UNGROUPABLE;
+    MemUnlock(change);
+    p._p0 = change;
+    return GroupProcessAllChildrenInDrawOrderCommon(oself,
+				OCCT_SAVE_PARAMS_TEST_ABORT,
+				&GROBJ_MESSAGE_NO_REPLY(message, &p));
+}
+
+/***********************************************************************
+ *		GroupVisTextGenerateNotify
+ ***********************************************************************
+ * MSG_GROUP_VIS_TEXT_GENERATE_NOTIFY: MSG_VIS_TEXT_GENERATE_NOTIFY to
+ * the text wards of the normal children, and on into child groups.
+ */
+static Boolean
+GroupVisTextGenerateNotifyCB(optr parent, optr child, void *cbData)
+{
+    VisTextGenerateNotifyParams *params = cbData;
+
+    (void) parent;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	return FALSE;
+    if (@call child::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass)) {
+	(void) GrObjVisGuardianMessageToVisWard(child,
+			MF_FIXUP_DS | MF_STACK | MF_CALL,
+			&GROBJ_MESSAGE_NO_REPLY(MSG_VIS_TEXT_GENERATE_NOTIFY,
+						params));
+	return FALSE;
+    }
+    if (@call child::MSG_META_IS_OBJECT_IN_CLASS(&GroupClass))
+	@call child::MSG_GROUP_VIS_TEXT_GENERATE_NOTIFY(params);
+    return FALSE;
+}
+
+@extern method GroupClass, MSG_GROUP_VIS_TEXT_GENERATE_NOTIFY
+{
+    (void) pself;
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+					GroupVisTextGenerateNotifyCB, params);
+}
+
+/***********************************************************************
+ *		GroupCheckForGrObjTexts
+ ***********************************************************************
+ * MSG_GROUP_CHECK_FOR_GROBJ_TEXTS: TRUE if a normal child is a text
+ * guardian, or a child group has one.
+ */
+static Boolean
+GroupCheckForGrObjTextsCB(optr parent, optr child, void *cbData)
+{
+    (void) parent;
+    (void) cbData;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	return FALSE;
+    if (@call child::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass))
+	return TRUE;
+    if (!@call child::MSG_META_IS_OBJECT_IN_CLASS(&GroupClass))
+	return FALSE;
+    return @call child::MSG_GROUP_CHECK_FOR_GROBJ_TEXTS();
+}
+
+@extern method GroupClass, MSG_GROUP_CHECK_FOR_GROBJ_TEXTS
+{
+    (void) pself;
+    return GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+					GroupCheckForGrObjTextsCB, NULL);
+}
+
+/***********************************************************************
+ *		GroupRecallStyle
+ ***********************************************************************
+ * MSG_META_STYLED_OBJECT_RECALL_STYLE: to the normal children, then the
+ * reference of the style block given up (presumably freeing it).
+ */
+@extern method GroupClass, MSG_META_STYLED_OBJECT_RECALL_STYLE
+{
+    (void) pself;
+    GroupSendToNormalChildren(oself,
+			      &GROBJ_MESSAGE_NO_REPLY(message, params));
+    MemDecRefCount(params->SSCRSP_blockHandle);
+}
+
+/***********************************************************************
+ *		GroupSendClassedEvent
+ ***********************************************************************
+ * MSG_META_SEND_CLASSED_EVENT to the target: an event of a class the
+ * group is in goes to the group (superclass), of another class to the
+ * normal children (a copy each).  A classless event is for the leaf,
+ * which several objects cannot do well (MSG_META_COPY ...) except the
+ * MetaTextMessages: those to the children, the rest to the group.
+ */
+static Boolean
+GroupSendClassedEventToChildrenCB(optr parent, optr child, void *cbData)
+{
+    GroupSendClassedEventData *d = cbData;
+
+    (void) parent;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	return FALSE;
+    @call child::MSG_META_SEND_CLASSED_EVENT(
+			ObjDuplicateMessage(d->GSCED_event), d->GSCED_whereTo);
+    return FALSE;
+}
+
+static void
+GroupSendClassedEventToChildren(optr oself, EventHandle event,
+				TravelOption whereTo)
+{
+    GroupSendClassedEventData d;
+
+    d.GSCED_event = event;
+    d.GSCED_whereTo = whereTo;
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+				GroupSendClassedEventToChildrenCB, &d);
+    ObjFreeMessage(event);
+}
+
+@extern method GroupClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+    ClassStruct *cls;
+    Message msg;
+
+    (void) pself;
+    if ((word) whereTo != (word) TO_TARGET) {
+	@callsuper();
+	return;
+    }
+    msg = ObjGetMessageInfo(event, &dest);
+    cls = (ClassStruct *) (uintptr_t) dest;
+    if (cls) {
+	if (@call oself::MSG_META_IS_OBJECT_IN_CLASS(cls)) {
+	    @callsuper();
+	    return;
+	}
+    } else if (!GrObjGlobalCheckForMetaTextMessages(msg)) {
+	@callsuper();
+	return;
+    }
+    GroupSendClassedEventToChildren(oself, event, whereTo);
+}
+
+/***********************************************************************
+ *		GroupMetaSuspend / GroupMetaUnsuspend
+ ***********************************************************************
+ * MSG_META_SUSPEND: counted, and to all children.  MSG_META_UNSUSPEND:
+ * to all children first (their suspended operations bubble up to the
+ * group), then counted down; at 0 a noted MSG_GROUP_EXPAND.  Not kept:
+ * the asm decremented cx (not a parameter of the message) into
+ * GI_suspendCount; here the count itself.
+ */
+@extern method GroupClass, MSG_META_SUSPEND
+{
+    ObjMarkDirty(oself);
+    pself->GI_suspendCount++;
+    GroupSendToAllChildren(oself, &GROBJ_MESSAGE_NO_PARAMS(message));
+}
+
+@extern method GroupClass, MSG_META_UNSUSPEND
+{
+    GroupInstance *gi;
+
+    EC_ERROR_IF(!pself->GI_suspendCount,
+		GROBJ_UNSUSPENDED_WHEN_NOT_ALREADY_SUSPENDED);
+    GroupSendToAllChildren(oself, &GROBJ_MESSAGE_NO_PARAMS(message));
+    ObjMarkDirty(oself);
+    gi = GroupInstOf(oself);
+    gi->GI_suspendCount--;
+    if (gi->GI_suspendCount)
+	return;
+    if (!(gi->GI_unsuspendOps & GUO_EXPAND))
+	return;
+    gi->GI_unsuspendOps &= ~GUO_EXPAND;
+    @call oself::MSG_GROUP_EXPAND();
+}
+
+/***********************************************************************
+ *		GroupDoPasteInside
+ ***********************************************************************
+ * The paste inside children drawn through a clip path made of the
+ * normal children.
+ */
+static void
+GroupDoPasteInside(optr oself, GStateHandle gstate, DrawFlags drawFlags,
+		   GrObjDrawFlags gdf)
+{
+    GroupDrawParams p;
+
+    GrSaveState(gstate);
+    GrBeginPath(gstate, PCT_REPLACE);
+    p._p0 = gstate;
+    p._p1 = drawFlags;
+    p._p2 = gdf | GODF_DRAW_CLIP_ONLY;
+    GroupSendToNormalChildren(oself,
+			      &GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW, &p));
+    GrEndPath(gstate);
+    GrSetWinClipPath(gstate, PCT_INTERSECTION, WINDING);
+    p._p2 = gdf;
+    GroupSendToPasteInsideChildren(oself,
+				   &GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW, &p));
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		GroupDraw
+ ***********************************************************************
+ * MSG_GO_DRAW: the normal children through the group's transform, then
+ * (not when drawing the clip area only: no path inside a path) the
+ * paste inside children.  The quick view and the wrap modes go to the
+ * superclass, which turns them into messages the group handles.
+ */
+@extern method GroupClass, MSG_GO_DRAW
+{
+    GroupDrawParams p;
+
+    (void) pself;
+    if (!GrObjCanDraw(oself, drawFlags, grObjDrawFlags))
+	return;
+    if (grObjDrawFlags & (GODF_DRAW_QUICK_VIEW |
+			  GODF_DRAW_WRAP_TEXT_INSIDE_ONLY |
+			  GODF_DRAW_WRAP_TEXT_AROUND_ONLY)) {
+	@callsuper();
+	return;
+    }
+    GrSaveTransform(gstate);
+    GrObjApplyNormalTransform(oself, gstate);
+    p._p0 = gstate;
+    p._p1 = drawFlags;
+    p._p2 = grObjDrawFlags;
+    GroupSendToNormalChildren(oself,
+			      &GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW, &p));
+    if (!(grObjDrawFlags & GODF_DRAW_CLIP_ONLY) &&
+	(GrObjInstOf(oself)->GOI_attrFlags &
+	 GOAF_HAS_PASTE_INSIDE_CHILDREN))
+	GroupDoPasteInside(oself, gstate, drawFlags, grObjDrawFlags);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		GroupDrawClipArea
+ ***********************************************************************
+ * MSG_GO_DRAW_CLIP_AREA(_HI_RES): the message to each normal child with
+ * its normal transform applied.
+ */
+static Boolean
+GroupDrawClipAreaCB(optr parent, optr child, void *cbData)
+{
+    GroupDrawClipAreaData *d = cbData;
+    const GrObjMessage *m = d->GDCAD_message;
+
+    (void) parent;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	return FALSE;
+    GrSaveTransform(d->GDCAD_gstate);
+    GrObjApplyNormalTransform(child, d->GDCAD_gstate);
+    CObjMessageP(MF_CALL, child, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, NULL, 0);
+    GrRestoreTransform(d->GDCAD_gstate);
+    return FALSE;
+}
+
+@extern method GroupClass, MSG_GO_DRAW_CLIP_AREA,
+		MSG_GO_DRAW_CLIP_AREA_HI_RES
+{
+    GroupDrawAreaParams p;
+    GroupDrawClipAreaData d;
+
+    (void) pself;
+    p._p0 = drawFlags;
+    p._p1 = grobjDrawFlags;
+    p._p2 = gstate;
+    d.GDCAD_gstate = gstate;
+    d.GDCAD_message = &GROBJ_MESSAGE_NO_REPLY(message, &p);
+    (void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+					GroupDrawClipAreaCB, &d);
+}
+
+/***********************************************************************
+ *		GroupSetHasPasteInsideChildren
+ ***********************************************************************/
+@extern method GroupClass, MSG_GROUP_SET_HAS_PASTE_INSIDE_CHILDREN
+{
+    ObjMarkDirty(oself);
+    pself->GOI_attrFlags &= ~GOAF_HAS_PASTE_INSIDE_CHILDREN;
+    if (bool != FALSE)
+	pself->GOI_attrFlags |= GOAF_HAS_PASTE_INSIDE_CHILDREN;
+}
+
+/***********************************************************************
+ *		GroupEvaluatePARENTPointForSelection
+ ***********************************************************************
+ * MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION: within the group's bounds
+ * (superclass), the best rating of the normal children whose bounds
+ * (grown by MINIMUM_SELECT_DELTA) hold the point, in the group's
+ * OBJECT system; stopped by a best child that blocks the lower ones.
+ */
+static Boolean
+GroupEvaluatePARENTPointForSelectionCB(optr parent, optr child,
+				       void *cbData)
+{
+    GroupEvaluatePositionData *d = cbData;
+    EvaluatePositionRatingAndNotes r;
+    WWFixed delta;
+
+    (void) parent;
+    if (GrObjInstOf(child)->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	return FALSE;
+    /* the child's bounds in the group's system, grown for near misses
+     * (the group's scale factor spoils that some) */
+    GrObjGetWWFPARENTBounds(child, &d->GEPD_childBounds);
+    delta.WWF_int = MINIMUM_SELECT_DELTA;
+    delta.WWF_frac = 0;
+    GrObjGlobalExpandRectWWFixedByWWFixed(&d->GEPD_childBounds, delta);
+    if (!GrObjGlobalIsPointWWFixedInsideRectWWFixed(&d->GEPD_childBounds,
+						    &d->GEPD_pointGroupWWF))
+	return FALSE;
+    @call child::MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION(&r,
+						&d->GEPD_pointGroupDWF);
+    if (d->GEPD_maxPriority >= r.EPRAN_rating)
+	return FALSE;
+    d->GEPD_maxPriority = r.EPRAN_rating;
+    d->GEPD_notes = r.EPRAN_notes;
+    return (r.EPRAN_notes & EPN_BLOCKS_LOWER_OBJECTS) ? TRUE : FALSE;
+}
+
+@extern method GroupClass, MSG_GO_EVALUATE_PARENT_POINT_FOR_SELECTION
+{
+    GroupEvaluatePositionData d;
+    EvaluatePositionRating rating = EVALUATE_NONE;
+    EvaluatePositionNotes notes = 0;
+
+    (void) pself;
+    @callsuper();
+    if (retVal->EPRAN_rating == EVALUATE_NONE)
+	return;
+    if (GrObjConvertNormalPARENTToWWFOBJECT(oself, point,
+					    &d.GEPD_pointGroupWWF)) {
+	/* the point as a PointDWFixed for the children */
+	d.GEPD_pointGroupDWF.PDF_x.DWF_int = d.GEPD_pointGroupWWF.PF_x.WWF_int;
+	d.GEPD_pointGroupDWF.PDF_x.DWF_frac =
+	    d.GEPD_pointGroupWWF.PF_x.WWF_frac;
+	d.GEPD_pointGroupDWF.PDF_y.DWF_int = d.GEPD_pointGroupWWF.PF_y.WWF_int;
+	d.GEPD_pointGroupDWF.PDF_y.DWF_frac =
+	    d.GEPD_pointGroupWWF.PF_y.WWF_frac;
+	d.GEPD_maxPriority = EVALUATE_NONE;
+	d.GEPD_notes = 0;
+	(void) GroupProcessAllChildrenInDrawOrderCommonCB(oself,
+				GroupEvaluatePARENTPointForSelectionCB, &d);
+	rating = d.GEPD_maxPriority;
+	notes = d.GEPD_notes;
+    }
+    if (GrObjInstOf(oself)->GOI_locks & GOL_SELECT)
+	notes |= EPN_SELECTION_LOCK_SET;
+    retVal->EPRAN_rating = rating;
+    retVal->EPRAN_notes = notes;
+}
+
+/***********************************************************************
+ *		GroupGetDWFSelectionHandleBoundsForTrivialReject
+ ***********************************************************************
+ * A large rectangle (no trivial reject).
+ */
+@extern method GroupClass,
+	MSG_GO_GET_DWF_SELECTION_HANDLE_BOUNDS_FOR_TRIVIAL_REJECT
+{
+    (void) pself;
+    (void) oself;
+    GrObjReturnLargeRectDWFixed(retValue);
+}
+
+/***********************************************************************
+ *		GroupGainedSelectionList / GroupLostSelectionList
+ ***********************************************************************
+ * The superclass, then the children told through the group messages.
+ */
+@extern method GroupClass, MSG_GO_GAINED_SELECTION_LIST
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_GO_GROUP_GAINED_SELECTION_LIST();
+}
+
+@extern method GroupClass, MSG_GO_LOST_SELECTION_LIST
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_GO_GROUP_LOST_SELECTION_LIST();
+}
+
+/***********************************************************************
+ *		GroupYouCantSendMeThisMessage
+ ***********************************************************************
+ * The area and line draw messages are not for a group: fatal in the EC
+ * version (the non-EC asm had no handler: the superclass's).
+ */
+@extern method GroupClass, MSG_GO_DRAW_FG_AREA, MSG_GO_DRAW_FG_AREA_HI_RES,
+		MSG_GO_DRAW_FG_LINE, MSG_GO_DRAW_FG_LINE_HI_RES,
+		MSG_GO_DRAW_BG_AREA, MSG_GO_DRAW_BG_AREA_HI_RES,
+		MSG_GO_DRAW_FG_GRADIENT_AREA,
+		MSG_GO_DRAW_FG_GRADIENT_AREA_HI_RES
+{
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    (void) gstate;
+#if ERROR_CHECK
+    (void) oself;
+    EC_ERROR(GROBJ_GROUP_CANT_HANDLE_THIS_MESSAGE);
+#else
+    @callsuper();
+#endif
+}

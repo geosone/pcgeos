@@ -1,8 +1,10 @@
 /*
  * tsLoadSave.goc -- after tsLoadSave.asm: MSG_VIS_TEXT_SET_VM_FILE
  * (VisTextSetVMFile), saving a small text object to a DB item
- * (MSG_VIS_TEXT_SAVE_TO_DB_ITEM) and loading it again
- * (MSG_VIS_TEXT_LOAD_FROM_DB_ITEM, MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT).
+ * (MSG_VIS_TEXT_SAVE_TO_DB_ITEM, MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES)
+ * and loading it again (MSG_VIS_TEXT_LOAD_FROM_DB_ITEM,
+ * MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT,
+ * MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES).
  *
  * A DB item holds the VisTextSaveDBFlags, then each part that was saved
  * as a size word and the chunk's bytes: the text, the character and
@@ -11,18 +13,42 @@
  * the runs only, their elements shared through the file; the runs and
  * their element array).
  *
- * Port32 (Port32/ABI.md section 13bc):
+ * With styles (objects that share attribute arrays, as the grobj
+ * library's text objects): the item goes to the file of the transfer
+ * arrays of the StyleSheetParams; the character and paragraph runs are
+ * saved with their tokens in the transfer's arrays
+ * (StyleSheetCopyElement), the graphic runs with their tokens in a
+ * graphics element array of the transfer (VTSSSP_graphicsElements),
+ * each new graphic's VM chain a branch of a VM tree whose block is the
+ * high word of the dword at VTSSSP_graphicTreeOffset of
+ * VTSSSP_treeBlock (AddGraphicToTree).  Loading maps the tokens back
+ * into the object's arrays, the graphics after their elements were
+ * given the tree's chains again (TT_RelocateGraphics).  An object
+ * without character or paragraph runs is saved and loaded as without
+ * styles.
+ *
+ * Port32 (Port32/ABI.md section 13z):
  *   - the chunks are saved in the Port32 layout (as the transfer
- *     format's): DOS16 DB items of text need the converter of section
- *     14 (not yet);
- *   - not yet: the "with styles" variants
- *     (MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES,
- *     MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES).
+ *     format's): the flags, the size words and the text are as DOS16's,
+ *     the run arrays are not (a TextRunArrayElement is 6 bytes, DOS16 5
+ *     packed); DOS16 DB items of text with runs need the converter of
+ *     section 14 (not yet);
+ *   - the graphic tree block is a VM tree (VM_CHAIN_TREE: its branches
+ *     go with the transfer; the asm made its link 0);
+ *   - a loaded run array keeps the object's element block and array
+ *     (the asm: the styled runs' block from the StyleSheetParams, which
+ *     are the object's, and the saved array chunk);
+ *   - MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES takes a StyleSheetParams
+ *     pointer, but reads the graphics fields after it: pass the
+ *     VTSSSP_common of a VisTextSaveStyleSheetParams, as the asm's
+ *     callers did.
  */
 @include "textInt.goh"
+@include <Objects/styles.goh>
 #include <dbase.h>
 #include <chunkarr.h>
 #include <char.h>
+#include <vm.h>
 
 /* VisTextSetVMFile: the file of the object's huge arrays */
 @extern method VisTextClass, MSG_VIS_TEXT_SET_VM_FILE
@@ -92,6 +118,14 @@ static ChunkHandle PartChunk(optr o, LoadSavePart part)
 /*		Saving						       */
 /* ------------------------------------------------------------------- */
 
+/* GetFileForSave: the file of the transfer arrays with styles, else
+ * the object's */
+static VMFileHandle FileForSave(optr o, const VisTextSaveStyleSheetParams *p)
+{
+    return p ? p->VTSSSP_common.SSP_xferAttrArrays[0].SCD_vmFile
+	     : T_GetVMFile(o);
+}
+
 /*
  * SaveChunkToDB: the chunk appended to the item at *offset (its size,
  * then its bytes); *offset past it
@@ -146,20 +180,136 @@ static VisTextSaveDBFlags NukeUnneededSaveFlags(optr o,
 }
 
 /*
- * VisTextSaveToDBItem: the object (small) saved to a DB item of its
- * file (item 0: a new ungrouped one); the item, the object clean
+ * SaveStyledRunToDB: the runs of a kind saved (runs only, whatever the
+ * save type), their tokens in the item those of the transfer's arrays
+ * (StyleSheetCopyElement to the transfer; attrArray 0 for the
+ * character attributes, 1 for the paragraph ones)
  */
-@extern method VisTextClass, MSG_VIS_TEXT_SAVE_TO_DB_ITEM
+static void SaveStyledRunToDB(optr o, LoadSavePart part, VMFileHandle file,
+			      DBGroupAndItem item, word *offset,
+			      VisTextSaveStyleSheetParams *p)
 {
-    VMFileHandle file = T_GetVMFile(oself);
-    VisTextSaveDBFlags f = NukeUnneededSaveFlags(oself, flags);
+    word at = *offset, n, i, attrArray = part == LSP_CHAR_ATTR ? 0 : 1;
+    MemHandle opt = 0;
+    ChunkArrayHeader *h;
+    TextRunArrayElement *e;
+    byte *d;
+
+    SaveChunkToDB(o, PartChunk(o, part), file, item, offset);
+    d = DBLockUngrouped(file, item);
+    h = (ChunkArrayHeader *) (d + at + 2);
+    n = h->CAH_count;
+    e = (TextRunArrayElement *) ((byte *) h + h->CAH_offset);
+    /* (not the last run) */
+    for (i = 0; i + 1 < n; i++, e++)
+	e->TRAE_token = StyleSheetCopyElement(o, &p->VTSSSP_common,
+					      e->TRAE_token, attrArray,
+					      FALSE, CA_NULL_ELEMENT, &opt);
+    if (opt)
+	MemFree(opt);
+    DBDirty(d);
+    DBUnlock(d);
+}
+
+/*
+ * AddGraphicToTree: a graphic's VM chain a branch of the graphic tree:
+ * the VM tree whose block is the high word of the dword at
+ * VTSSSP_graphicTreeOffset of VTSSSP_treeBlock (made on the first)
+ */
+static void AddGraphicToTree(VisTextSaveStyleSheetParams *p,
+			     VMFileHandle file, VMChain chain)
+{
+    MemHandle mh, th;
+    byte *b;
+    VMChainTree *t;
+    dword slot;
+    VMBlockHandle tree;
+    word size;
+
+    b = VMLock(file, p->VTSSSP_treeBlock, &mh);
+    memcpy(&slot, b + p->VTSSSP_graphicTreeOffset, sizeof(slot));
+    tree = VMCHAIN_GET_VM_BLOCK(slot);
+    if (!tree) {
+	tree = VMAlloc(file, sizeof(VMChainTree), 0);
+	slot = (dword) tree << 16;
+	memcpy(b + p->VTSSSP_graphicTreeOffset, &slot, sizeof(slot));
+	VMDirty(mh);
+	t = VMLock(file, tree, &th);
+	t->VMCT_meta.VMC_next = VM_CHAIN_TREE;
+	t->VMCT_offset = sizeof(VMChainTree);
+	t->VMCT_count = 0;
+	VMDirty(th);
+	VMUnlock(th);
+    }
+    VMUnlock(mh);
+    t = VMLock(file, tree, &th);
+    t->VMCT_count++;
+    size = (word) (sizeof(VMChainTree) + t->VMCT_count * sizeof(VMChain));
+    (void) MemReAlloc(th, size, HAF_NO_ERR);
+    b = MemDeref(th);
+    memcpy(b + size - sizeof(VMChain), &chain, sizeof(chain));
+    VMDirty(th);
+    VMUnlock(th);
+}
+
+/*
+ * SaveGraphicRunToDB: the graphic runs saved, their tokens in the item
+ * those of the transfer's graphics (VTSSSP_graphicsElements), a new
+ * graphic's data copied into the file and added to the graphic tree
+ */
+static void SaveGraphicRunToDB(optr o, VMFileHandle file,
+			       DBGroupAndItem item, word *offset,
+			       VisTextSaveStyleSheetParams *p)
+{
+    word at = *offset, n, i;
+    VMFileHandle source = T_GetVMFile(o);
+    ChunkArrayHeader *h;
+    TextRunArrayElement *e;
+    byte *d;
+
+    SaveChunkToDB(o, PartChunk(o, LSP_GRAPHIC), file, item, offset);
+    d = DBLockUngrouped(file, item);
+    h = (ChunkArrayHeader *) (d + at + 2);
+    n = h->CAH_count;
+    e = (TextRunArrayElement *) ((byte *) h + h->CAH_offset);
+    for (i = 0; i + 1 < n; i++, e++) {
+	VisTextGraphic g;
+	MemHandle mh;
+	Boolean added;
+	word token;
+
+	TA_GetElement(o, TRK_GRAPHIC, e->TRAE_token, &g);
+	(void) VMLock(file, p->VTSSSP_graphicsElements, &mh);
+	token = TA_ArrayAddGraphicElement(ConstructOptr(mh,
+						VM_ELEMENT_ARRAY_CHUNK),
+					  file, &g, source, &added);
+	if (added)
+	    AddGraphicToTree(p, file, g.VTG_vmChain);
+	VMDirty(mh);
+	VMUnlock(mh);
+	e->TRAE_token = token;
+    }
+    DBDirty(d);
+    DBUnlock(d);
+}
+
+/*
+ * SaveDBCommon: the object (small) saved to a DB item (0: a new
+ * ungrouped one) of its file, or with styles (p) of the transfer's; the
+ * item, the object clean
+ */
+static DBGroupAndItem SaveDBCommon(optr o, VisTextSaveDBFlags f,
+				   DBGroupAndItem item,
+				   VisTextSaveStyleSheetParams *p)
+{
+    VMFileHandle file = FileForSave(o, p);
     word offset = 2, type;
     LoadSavePart part;
     byte *d;
 
-    EC_ERROR_IF(pself->VTI_storageFlags & VTSF_LARGE,
+    EC_ERROR_IF(VT(o)->VTI_storageFlags & VTSF_LARGE,
 		-1);	/* VIS_TEXT_REQUIRES_SMALL_TEXT_OBJECT */
-    pself->VTI_state &= ~VTS_USER_MODIFIED;
+    VT(o)->VTI_state &= ~VTS_USER_MODIFIED;
     if (item)
 	DBReAllocUngrouped(file, item, 2);
     else
@@ -171,10 +321,74 @@ static VisTextSaveDBFlags NukeUnneededSaveFlags(optr o,
     DBUnlock(d);
     for (part = LSP_TEXT; part <= LSP_NAME; part++) {
 	type = SaveType(f, part);
-	if (type != VTST_NONE)
-	    SaveDataToDB(oself, part, type, file, item, &offset);
+	if (type == VTST_NONE)
+	    continue;
+	if (p && (part == LSP_CHAR_ATTR || part == LSP_PARA_ATTR))
+	    SaveStyledRunToDB(o, part, file, item, &offset, p);
+	else if (p && part == LSP_GRAPHIC)
+	    SaveGraphicRunToDB(o, file, item, &offset, p);
+	else
+	    SaveDataToDB(o, part, type, file, item, &offset);
     }
     return item;
+}
+
+/* VisTextSaveToDBItem: the object (small) saved to a DB item of its
+ * file (item 0: a new ungrouped one); the item, the object clean */
+@extern method VisTextClass, MSG_VIS_TEXT_SAVE_TO_DB_ITEM
+{
+    (void) pself;
+    return SaveDBCommon(oself, NukeUnneededSaveFlags(oself, flags), item,
+			NULL);
+}
+
+/*
+ * VisTextSaveToDBItemWithStyles: the object (small) saved to a DB item
+ * of the transfer's file with its runs in the transfer's arrays.
+ * xferFile non-zero: the StyleSheetParams are not set up yet; they are
+ * (the object's arrays, the transfer's in new VM blocks of xferFile: a
+ * style array, character and paragraph attributes, graphics for graphic
+ * runs only).  Without runs to save: MSG_VIS_TEXT_SAVE_TO_DB_ITEM with
+ * the transfer's file (xferFile, else the style array's) as the
+ * object's for the while.
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES
+{
+    StyleSheetParams *ssp = &params->VTSSSP_common;
+    VisTextSaveDBFlags f = NukeUnneededSaveFlags(oself, flags);
+    VMFileHandle keep;
+
+    (void) pself;
+    if (!(f & (VTSDBF_CHAR_ATTR | VTSDBF_PARA_ATTR))) {
+	keep = VT(oself)->VTI_vmFile;
+	VT(oself)->VTI_vmFile = xferFile ? xferFile
+					 : ssp->SSP_xferStyleArray.SCD_vmFile;
+	item = @call oself::MSG_VIS_TEXT_SAVE_TO_DB_ITEM(item, f);
+	VT(oself)->VTI_vmFile = keep;
+	return item;
+    }
+    if (xferFile) {
+	LoadSSParams(oself, ssp, FALSE);
+	ssp->SSP_xferStyleArray.SCD_vmFile = xferFile;
+	ssp->SSP_xferAttrArrays[0].SCD_vmFile = xferFile;
+	ssp->SSP_xferAttrArrays[1].SCD_vmFile = xferFile;
+	ssp->SSP_xferStyleArray.SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+	ssp->SSP_xferAttrArrays[0].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+	ssp->SSP_xferAttrArrays[1].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+	if ((f & VTSDBF_GRAPHIC) ==
+	    (VTST_RUNS_ONLY << VTSDBF_GRAPHIC_OFFSET))
+	    params->VTSSSP_graphicsElements =
+		TA_CreateElementArrayInFile(xferFile, TAT_GRAPHICS,
+					    sizeof(VisTextGraphic));
+	ssp->SSP_xferStyleArray.SCD_vmBlockOrMemHandle =
+	    TA_CreateStyleArrayInFile(xferFile);
+	ssp->SSP_xferAttrArrays[1].SCD_vmBlockOrMemHandle =
+	    TA_CreateElementArrayInFile(xferFile, TAT_PARA_ATTRS, 0);
+	ssp->SSP_xferAttrArrays[0].SCD_vmBlockOrMemHandle =
+	    TA_CreateElementArrayInFile(xferFile, TAT_CHAR_ATTRS,
+					sizeof(VisTextCharAttr));
+    }
+    return SaveDBCommon(oself, f, item, params);
 }
 
 /* ------------------------------------------------------------------- */
@@ -273,8 +487,79 @@ static void LoadDataFromDB(optr o, LoadSavePart part, word type,
     LoadChunkFromDB(o, els, d);
 }
 
-/* LoadDataFromDBItem: the parts of saved data at d (its flags first) */
-static void LoadDataFromDBItem(optr o, const byte *d)
+/*
+ * LoadStyledRunFromDB: runs of a kind loaded (runs only), their tokens
+ * mapped from the transfer's arrays into the object's
+ * (StyleSheetCopyElement from the transfer)
+ */
+static void LoadStyledRunFromDB(optr o, LoadSavePart part, const byte **d,
+				VisTextSaveStyleSheetParams *p)
+{
+    ChunkHandle c = PartChunk(o, part);
+    MemHandle mh = OptrToHandle(o), opt = 0;
+    TextRunArrayHeader *h = LMemDerefHandles(mh, c);
+    VMBlockHandle vm = h->TRAH_elementVMBlock;
+    ChunkHandle els = h->TRAH_elementArray;
+    word n, i, attrArray = part == LSP_CHAR_ATTR ? 0 : 1, token;
+    TextRunArrayElement *e;
+
+    LoadChunkFromDB(o, c, d);
+    h = LMemDerefHandles(mh, c);
+    h->TRAH_elementVMBlock = vm;
+    h->TRAH_elementArray = els;
+    n = h->TRAH_meta.CAH_count;
+    for (i = 0; i + 1 < n; i++) {
+	e = ChunkArrayElementToPtr(ConstructOptr(mh, c), i, NULL);
+	token = StyleSheetCopyElement(o, &p->VTSSSP_common, e->TRAE_token,
+				      attrArray, TRUE, CA_NULL_ELEMENT, &opt);
+	e = ChunkArrayElementToPtr(ConstructOptr(mh, c), i, NULL);
+	e->TRAE_token = token;
+    }
+    if (opt)
+	MemFree(opt);
+}
+
+/*
+ * LoadGraphicRunFromDB: the graphic runs loaded, each graphic taken from
+ * the transfer's graphics (VTSSSP_graphicsElements, in the file of the
+ * transfer's character attributes) into the object's (its data copied)
+ */
+static void LoadGraphicRunFromDB(optr o, const byte **d,
+				 VisTextSaveStyleSheetParams *p)
+{
+    ChunkHandle c = PartChunk(o, LSP_GRAPHIC);
+    MemHandle mh = OptrToHandle(o), xm;
+    TextRunArrayHeader *h = LMemDerefHandles(mh, c);
+    VMBlockHandle vm = h->TRAH_elementVMBlock;
+    ChunkHandle els = h->TRAH_elementArray;
+    VMFileHandle xfer = p->VTSSSP_common.SSP_xferAttrArrays[0].SCD_vmFile;
+    word n, i, token;
+    TextRunArrayElement *e;
+    VisTextGraphic g;
+
+    LoadChunkFromDB(o, c, d);
+    h = LMemDerefHandles(mh, c);
+    h->TRAH_elementVMBlock = vm;
+    h->TRAH_elementArray = els;
+    n = h->TRAH_meta.CAH_count;
+    for (i = 0; i + 1 < n; i++) {
+	e = ChunkArrayElementToPtr(ConstructOptr(mh, c), i, NULL);
+	token = e->TRAE_token;
+	(void) VMLock(xfer, p->VTSSSP_graphicsElements, &xm);
+	ChunkArrayGetElement(ConstructOptr(xm, VM_ELEMENT_ARRAY_CHUNK), token,
+			     &g);
+	VMUnlock(xm);
+	token = TA_AddGraphicElement(o, &g, xfer);
+	e = ChunkArrayElementToPtr(ConstructOptr(mh, c), i, NULL);
+	e->TRAE_token = token;
+    }
+}
+
+/* LoadDataFromDBItem: the parts of saved data at d (its flags first);
+ * with styles (p) the attribute and graphic runs through the transfer's
+ * arrays */
+static void LoadDataFromDBItem(optr o, const byte *d,
+			       VisTextSaveStyleSheetParams *p)
 {
     VisTextSaveDBFlags flags = (VisTextSaveDBFlags) (d[0] | (d[1] << 8));
     LoadSavePart part;
@@ -283,8 +568,17 @@ static void LoadDataFromDBItem(optr o, const byte *d)
     d += 2;
     for (part = LSP_TEXT; part <= LSP_NAME; part++) {
 	type = SaveType(flags, part);
-	if (type != VTST_NONE)
+	if (type == VTST_NONE)
+	    continue;
+	if (p && (part == LSP_CHAR_ATTR || part == LSP_PARA_ATTR))
+	    LoadStyledRunFromDB(o, part, &d, p);
+	else if (p && part == LSP_GRAPHIC)
+	    LoadGraphicRunFromDB(o, &d, p);
+	else
 	    LoadDataFromDB(o, part, type, &d);
+	/* (styles and names: the style sheet controllers update) */
+	if (part == LSP_STYLE || part == LSP_NAME)
+	    StyleSheetIncNotifyCounter();
     }
     ObjMarkDirty(o);
 }
@@ -292,8 +586,39 @@ static void LoadDataFromDBItem(optr o, const byte *d)
 /* the object redrawn and its controllers told, after a load */
 static void LoadDone(optr o)
 {
+    (void) ObjVarDeleteData(o, TEMP_VIS_TEXT_CACHED_RUN_INFO);
     @call o::MSG_VIS_TEXT_RECALC_AND_DRAW();
     TA_SendNotification(o, VIS_TEXT_STANDARD_NOTIFICATION_FLAGS);
+}
+
+/*
+ * LoadDBCommon: the object (small) loaded from a DB item of `file' (0:
+ * the object's file); item 0 empties it; p: with styles
+ */
+static void LoadDBCommon(optr o, VMFileHandle file, DBGroupAndItem item,
+			 VisTextSaveStyleSheetParams *p)
+{
+    const byte *d;
+
+    EC_ERROR_IF(VT(o)->VTI_storageFlags & VTSF_LARGE,
+		-1);	/* VIS_TEXT_REQUIRES_SMALL_TEXT_OBJECT */
+    if (!file)
+	file = T_GetVMFile(o);
+    if (item) {
+	/* the runs loaded without elements first (deleting the text
+	 * would drop their elements' references) */
+	d = DBLockUngrouped(file, item);
+	DeleteRunsForLoadFromDBItem(o,
+				    (VisTextSaveDBFlags) (d[0] | (d[1] << 8)));
+	DBUnlock((void *) d);
+    }
+    @call o::MSG_VIS_TEXT_DELETE_ALL();
+    if (item) {
+	d = DBLockUngrouped(file, item);
+	LoadDataFromDBItem(o, d, p);
+	DBUnlock((void *) d);
+    }
+    LoadDone(o);
 }
 
 /*
@@ -302,25 +627,50 @@ static void LoadDone(optr o)
  */
 @extern method VisTextClass, MSG_VIS_TEXT_LOAD_FROM_DB_ITEM
 {
-    const byte *d;
+    (void) pself;
+    LoadDBCommon(oself, file, item, NULL);
+}
 
-    EC_ERROR_IF(pself->VTI_storageFlags & VTSF_LARGE,
-		-1);	/* VIS_TEXT_REQUIRES_SMALL_TEXT_OBJECT */
-    if (!file)
-	file = T_GetVMFile(oself);
-    if (item) {
-	d = DBLockUngrouped(file, item);
-	DeleteRunsForLoadFromDBItem(oself,
-				    (VisTextSaveDBFlags) (d[0] | (d[1] << 8)));
-	DBUnlock((void *) d);
+/*
+ * VisTextLoadFromDBItemWithStyles: the object (small) loaded from a DB
+ * item saved with styles (MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES).
+ * Without character or paragraph runs: MSG_VIS_TEXT_LOAD_FROM_DB_ITEM.
+ * The StyleSheetParams get the object's arrays (the transfer's kept);
+ * the graphics of the transfer are given the chains of the graphic tree
+ * first, once (VTSSSP_treeBlock is cleared).
+ */
+@extern method VisTextClass, MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES
+{
+    /* (the asm's VisTextSaveStyleSheetParams at the same place) */
+    VisTextSaveStyleSheetParams *p = (VisTextSaveStyleSheetParams *) params;
+    VMFileHandle f;
+    VMBlockHandle tree;
+
+    if (!(pself->VTI_storageFlags & (VTSF_MULTIPLE_CHAR_ATTRS |
+				     VTSF_MULTIPLE_PARA_ATTRS))) {
+	@call oself::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM(item, file);
+	return;
     }
-    @call oself::MSG_VIS_TEXT_DELETE_ALL();
-    if (item) {
-	d = DBLockUngrouped(file, item);
-	LoadDataFromDBItem(oself, d);
-	DBUnlock((void *) d);
+    LoadSSParams(oself, params, TRUE);
+    f = file ? file : T_GetVMFile(oself);
+    tree = p->VTSSSP_treeBlock;
+    p->VTSSSP_treeBlock = 0;
+    if (tree) {
+	MemHandle mh;
+	const byte *b = VMLock(f, tree, &mh);
+	dword slot;
+
+	memcpy(&slot, b + p->VTSSSP_graphicTreeOffset, sizeof(slot));
+	VMUnlock(mh);
+	if (VMCHAIN_GET_VM_BLOCK(slot)) {
+	    const VMChainTree *t = VMLock(f, VMCHAIN_GET_VM_BLOCK(slot), &mh);
+
+	    TT_RelocateGraphics(f, (VMChain) p->VTSSSP_graphicsElements << 16,
+				(const byte *) t + t->VMCT_offset);
+	    VMUnlock(mh);
+	}
     }
-    LoadDone(oself);
+    LoadDBCommon(oself, file, item, p);
 }
 
 /*
@@ -336,6 +686,6 @@ static void LoadDone(optr o)
     DeleteRunsForLoadFromDBItem(oself,
 				(VisTextSaveDBFlags) (d[0] | (d[1] << 8)));
     @call oself::MSG_VIS_TEXT_DELETE_ALL();
-    LoadDataFromDBItem(oself, d);
+    LoadDataFromDBItem(oself, d, NULL);
     LoadDone(oself);
 }

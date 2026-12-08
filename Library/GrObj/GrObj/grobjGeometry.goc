@@ -1,0 +1,1128 @@
+/*
+ * grobjGeometry.goc -- after grobjGeometry.asm: the geometry messages
+ * of GrObjClass (move, rotate, scale, skew, transform, flip, nudge,
+ * size and position, align, align to grid, insert/delete space), the
+ * undo chains they start, and the decomposition of a transform into
+ * rotation, scale and skew.
+ */
+@include "grobjInt.goh"
+
+static void GrObjGenerateUndoScaleChain(optr oself);
+static void GrObjGenerateUndoSkewChain(optr oself);
+static void GrObjGenerateUndoTransformChain(optr oself);
+static Boolean GrObjCalcVectorMagnitudeAndNormalize(WWFixed *v,
+						    WWFixed *magnitude);
+
+/* GrSDivWWFixed with the asm's carry: FALSE on an overflow or a
+ * division by zero (as the kernel's GrSDiv32) */
+static Boolean
+SDivWWF(WWFixed dividend, WWFixed divisor, WWFixed *q)
+{
+    sdword a = GrObjWWFToI(dividend), b = GrObjWWFToI(divisor);
+    dword ua = a < 0 ? 0u - (dword) a : (dword) a;
+    dword ub = b < 0 ? 0u - (dword) b : (dword) b;
+
+    if (ua && ub != 0x10000UL) {
+	if (!ub || ((((uint64_t) ua << 16) / ub) >> 32))
+	    return FALSE;
+    }
+    *q = GrObjWWFFromDWord(GrSDivWWFixed(GrObjWWFAsDWord(dividend),
+					 GrObjWWFAsDWord(divisor)));
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GrObjBeginGeometryCommon / GrObjEndGeometryCommon
+ ***********************************************************************
+ * Around a geometry change: the handles undrawn and the old bounds
+ * invalidated / the new bounds invalidated and the handles drawn, with
+ * a BODY_GSTATE.
+ */
+void
+GrObjBeginGeometryCommon(optr oself)
+{
+    GStateHandle gs;
+
+    ECGrObjCheckLMemObject(oself);
+    gs = GrObjCreateGState(oself, BODY_GSTATE);
+    @call oself::MSG_GO_UNDRAW_HANDLES(gs);
+    GrObjOptInvalidate(oself);
+    GrDestroyState(gs);
+}
+
+void
+GrObjEndGeometryCommon(optr oself)
+{
+    GStateHandle gs;
+
+    ECGrObjCheckLMemObject(oself);
+    gs = GrObjCreateGState(oself, BODY_GSTATE);
+    GrObjOptInvalidate(oself);
+    @call oself::MSG_GO_DRAW_HANDLES(gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		MSG_GO_MOVE
+ ***********************************************************************
+ * Move by *distance (DOCUMENT) if it is not zero.
+ */
+@extern method GrObjClass, MSG_GO_MOVE
+{
+    (void) pself;
+    if (!GrObjCanMove(oself))
+	return;
+    if (!distance->PDF_x.DWF_int && !distance->PDF_y.DWF_int &&
+	!distance->PDF_x.DWF_frac && !distance->PDF_y.DWF_frac)
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_MOVE);
+    GrObjGenerateUndoMoveChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    GrObjMoveNormalRelative(oself, distance);
+    @call oself::MSG_GO_COMPLETE_TRANSLATE(GOANT_MOVED);
+}
+
+/* the undo chains (MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_-
+ * DATA_CHAIN with the action's title) */
+void
+GrObjGenerateUndoMoveChain(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@moveString);
+}
+
+/***********************************************************************
+ *		MSG_GO_MOVE_CENTER_ABS
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_MOVE_CENTER_ABS
+{
+    (void) pself;
+    if (!GrObjCanMove(oself))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_MOVE);
+    GrObjGenerateUndoMoveChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    GrObjMoveNormalAbsolute(oself, location);
+    @call oself::MSG_GO_COMPLETE_TRANSLATE(GOANT_MOVED);
+}
+
+/***********************************************************************
+ *		MSG_GO_ROTATE
+ ***********************************************************************
+ * angle (cx.dx: int, frac) counter-clockwise about the handle center.
+ */
+@extern method GrObjClass, MSG_GO_ROTATE
+{
+    WWFixed degrees;
+
+    (void) pself;
+    if (!GrObjCanRotate(oself))
+	return;
+    if (!angle)
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_ROTATE);
+    GrObjGenerateUndoRotateChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    degrees = GrObjWWFFromDWord(angle);
+    GrObjRotateNormalRelative(oself, &degrees, center);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_ROTATED);
+}
+
+/***********************************************************************
+ *		MSG_GO_UNTRANSFORM
+ ***********************************************************************
+ * The matrix set to the identity (directly in the chunk, without
+ * ObjMarkDirty, as the asm).
+ */
+@extern method GrObjClass, MSG_GO_UNTRANSFORM
+{
+    ObjectTransform *ot;
+
+    (void) pself;
+    if (!GrObjCanTransform(oself))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_TRANSFORM);
+    GrObjGenerateUndoTransformChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    ot = GrObjNormalTransformOf(oself);
+    EC_ERROR_IF(!GrObjInstOf(oself)->GOI_normalTransform,
+		NORMAL_TRANSFORM_DOESNT_EXIST);
+    GrObjGlobalInitGrObjTransMatrix(&ot->OT_transform);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_TRANSFORMED);
+}
+
+void
+GrObjGenerateUndoRotateChain(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@rotateString);
+}
+
+/* the scale is 1.0 x 1.0 */
+static Boolean
+ScaleIsOne(const GrObjScaleData *s)
+{
+    return s->GOSD_xScale.WWF_int == 1 && !s->GOSD_xScale.WWF_frac &&
+	   s->GOSD_yScale.WWF_int == 1 && !s->GOSD_yScale.WWF_frac;
+}
+
+/***********************************************************************
+ *		MSG_GO_SCALE, MSG_GO_FLIP
+ ***********************************************************************
+ * [current matrix][scale] (along the PARENT axes; the anchor is not
+ * used).  MSG_GO_FLIP's undo title is flipString.
+ */
+@extern method GrObjClass, MSG_GO_SCALE, MSG_GO_FLIP
+{
+    (void) pself;
+    if (!GrObjCanResize(oself))
+	return;
+    if (ScaleIsOne(&params->GOASD_scale))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_RESIZE);
+    if (message == MSG_GO_FLIP)
+	@call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@flipString);
+    else
+	GrObjGenerateUndoScaleChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    GrObjScaleNormalRelative(oself, &params->GOASD_scale);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_RESIZED);
+}
+
+/***********************************************************************
+ *		MSG_GO_SCALE_OBJECT
+ ***********************************************************************
+ * The scale in the object's own system about its center (no action
+ * notification, as the asm).
+ */
+@extern method GrObjClass, MSG_GO_SCALE_OBJECT
+{
+    (void) pself;
+    if (!GrObjCanResize(oself))
+	return;
+    if (ScaleIsOne(&params->GOASD_scale))
+	return;
+    GrObjGenerateUndoScaleChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    GrObjScaleNormalRelativeOBJECT(oself, &params->GOASD_scale,
+				   HANDLE_CENTER);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_RESIZED);
+}
+
+static void
+GrObjGenerateUndoScaleChain(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@scaleString);
+}
+
+/***********************************************************************
+ *		MSG_GO_SKEW
+ ***********************************************************************/
+@extern method GrObjClass, MSG_GO_SKEW
+{
+    const GrObjSkewData *s = &params->GOASD_degrees;
+
+    (void) pself;
+    if (!GrObjCanSkew(oself))
+	return;
+    if (!s->GOSD_xDegrees.WWF_int && !s->GOSD_xDegrees.WWF_frac &&
+	!s->GOSD_yDegrees.WWF_int && !s->GOSD_yDegrees.WWF_frac)
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_SKEW);
+    GrObjGenerateUndoSkewChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    GrObjSkewNormalRelative(oself, s);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_SKEWED);
+}
+
+static void
+GrObjGenerateUndoSkewChain(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@skewString);
+}
+
+/***********************************************************************
+ *		MSG_GO_NUDGE
+ ***********************************************************************
+ * Move by xDistance, yDistance screen units: times the body's nudge
+ * units (BBFixed, the int byte zero-extended as the asm did).
+ */
+#if KEEP_NUDGE_ON_DOC || RECENTER_ON_NUDGE
+typedef struct {
+    sword		NL_originalXDelta;
+    sword		NL_originalYDelta;
+    PointDWFixed	NL_deltaPoint;
+    PointDWFixed	NL_centerPoint;
+    RectDWord		NL_boundaryRect;
+} NudgeLocals;
+#endif
+
+#if KEEP_NUDGE_ON_DOC
+/* rnddwf: to a dword, 0.5 up unless negative */
+static sdword
+RndDWF(const DWFixed *d)
+{
+    if (d->DWF_frac > 0x8000 || (d->DWF_frac == 0x8000 && d->DWF_int >= 0))
+	return (sdword) ((dword) d->DWF_int + 1);
+    return d->DWF_int;
+}
+
+/*
+ * GrObjCheckIfNudgeIsInsideBounds: TRUE (invalid) if the nudge takes
+ * the object's center out of the body's bounds; the new center is in
+ * nl->NL_centerPoint (for each axis that moves).
+ */
+static Boolean
+GrObjCheckIfNudgeIsInsideBounds(optr oself, NudgeLocals *nl)
+{
+    optr body = GrObjGetBodyOD(OptrToHandle(oself));
+    sdword c;
+
+    if (body)
+	@call body::MSG_GB_GET_BOUNDS(&nl->NL_boundaryRect);
+    @call oself::MSG_GO_GET_CENTER(&nl->NL_centerPoint);
+
+    if (nl->NL_originalYDelta) {
+	GrObjDWFAdd(&nl->NL_centerPoint.PDF_y, &nl->NL_deltaPoint.PDF_y);
+	c = RndDWF(&nl->NL_centerPoint.PDF_y);
+	if (nl->NL_originalYDelta < 0) {
+	    if (c < nl->NL_boundaryRect.RD_top)
+		return TRUE;
+	} else if (c > nl->NL_boundaryRect.RD_bottom)
+	    return TRUE;
+	if (!nl->NL_originalXDelta)
+	    return FALSE;
+    }
+    GrObjDWFAdd(&nl->NL_centerPoint.PDF_x, &nl->NL_deltaPoint.PDF_x);
+    c = RndDWF(&nl->NL_centerPoint.PDF_x);
+    if (nl->NL_originalXDelta < 0)
+	return c < nl->NL_boundaryRect.RD_left;
+    return c > nl->NL_boundaryRect.RD_right;
+}
+#endif
+
+#if RECENTER_ON_NUDGE
+/*
+ * GrObjEnsureObjectIsOnScreen: a 3-unit square around the center made
+ * visible (MSG_GEN_VIEW_MAKE_RECT_VISIBLE to the view, through the
+ * body's MSG_VIS_VUP_SEND_TO_OBJECT_OF_CLASS).
+ */
+static void
+GrObjEnsureObjectIsOnScreen(optr oself, NudgeLocals *nl)
+{
+    sdword x = nl->NL_centerPoint.PDF_x.DWF_int;
+    sdword y = nl->NL_centerPoint.PDF_y.DWF_int;
+    optr body = GrObjGetBodyOD(OptrToHandle(oself));
+    EventHandle ev;
+
+    ev = @record GenViewClass::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(
+		0, MRVM_50_PERCENT, 0, MRVM_50_PERCENT,
+		(sdword) ((dword) y + 1), (sdword) ((dword) x + 1),
+		(sdword) ((dword) y - 1), (sdword) ((dword) x - 1));
+    if (body)
+	@send body::MSG_VIS_VUP_SEND_TO_OBJECT_OF_CLASS(ev);
+}
+#endif
+
+/* units (int byte zero-extended, frac byte) times n, sign-extended */
+static void
+NudgeDelta(sword n, word units, DWFixed *d)
+{
+    WWFixed u;
+    sdword p;
+
+    u.WWF_int = (sword) (word) (units >> 8);
+    u.WWF_frac = (word) ((units & 0xff) << 8);
+    p = (sdword) GrMulWWFixed((WWFixedAsDWord) (word) n << 16,
+			      GrObjWWFAsDWord(u));
+    d->DWF_int = (sword) (word) ((dword) p >> 16);
+    d->DWF_frac = (word) p;
+}
+
+@extern method GrObjClass, MSG_GO_NUDGE
+{
+    NudgeUnits units;
+    PointDWFixed delta;
+#if KEEP_NUDGE_ON_DOC || RECENTER_ON_NUDGE
+    NudgeLocals nl;
+#endif
+
+    (void) pself;
+    if (!GrObjCanMove(oself))
+	return;
+    if (!xDistance && !yDistance)
+	return;
+    units = GrObjGetCurrentNudgeUnits(OptrToHandle(oself));
+    NudgeDelta(xDistance, units.NU_x, &delta.PDF_x);
+    NudgeDelta(yDistance, units.NU_y, &delta.PDF_y);
+#if KEEP_NUDGE_ON_DOC || RECENTER_ON_NUDGE
+    nl.NL_originalXDelta = xDistance;
+    nl.NL_originalYDelta = yDistance;
+    nl.NL_deltaPoint = delta;
+#endif
+#if KEEP_NUDGE_ON_DOC
+    if (!(GrObjInstOf(oself)->GOI_attrFlags & GOAF_PASTE_INSIDE) &&
+	GrObjCheckIfNudgeIsInsideBounds(oself, &nl))
+	return;
+#endif
+    @call oself::MSG_GO_MOVE(&delta);
+#if RECENTER_ON_NUDGE
+    /* (the asm used centerPoint, set only by the KEEP_NUDGE_ON_DOC
+     * check) */
+    if (!(GrObjInstOf(oself)->GOI_attrFlags & GOAF_PASTE_INSIDE))
+	GrObjEnsureObjectIsOnScreen(oself, &nl);
+#endif
+}
+
+/***********************************************************************
+ *		MSG_GO_NUDGE_INSIDE, MSG_GO_MOVE_INSIDE
+ ***********************************************************************
+ * Only paste inside objects follow.
+ */
+@extern method GrObjClass, MSG_GO_NUDGE_INSIDE
+{
+    if (pself->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	@call oself::MSG_GO_NUDGE(xNudge, yNudge);
+}
+
+@extern method GrObjClass, MSG_GO_MOVE_INSIDE
+{
+    if (pself->GOI_attrFlags & GOAF_PASTE_INSIDE)
+	@call oself::MSG_GO_MOVE(distance);
+}
+
+/***********************************************************************
+ *		MSG_GO_SET_SIZE
+ ***********************************************************************
+ * Width and height (points) set, the left top kept in place.
+ */
+@extern method GrObjClass, MSG_GO_SET_SIZE
+{
+    SrcDestPointDWFixeds anchorPoints;
+
+    (void) pself;
+    if (!GrObjCanResize(oself))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_RESIZE);
+    GrObjBeginGeometryCommon(oself);
+    GrObjGetNormalPARENTHandleCoords(oself, HANDLE_LEFT_TOP,
+				     &anchorPoints.SDPDWF_source);
+    GrObjSetNormalOBJECTDimensions(oself, size->PF_x, size->PF_y);
+    GrObjGetNormalPARENTHandleCoords(oself, HANDLE_LEFT_TOP,
+				     &anchorPoints.SDPDWF_dest);
+    GrObjMoveNormalBackToAnchor(oself, &anchorPoints);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_RESIZED);
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_SIZE
+ ***********************************************************************
+ * |width|, |height| (retValue unchanged if the object cannot do
+ * geometry; the asm left the registers).
+ */
+@extern method GrObjClass, MSG_GO_GET_SIZE
+{
+    WWFixed w, h;
+
+    (void) pself;
+    if (!GrObjCanGeometry(oself))
+	return;
+    GrObjGetAbsNormalOBJECTDimensions(oself, &w, &h);
+    retValue->GOGSP_width = w;
+    retValue->GOGSP_height = h;
+}
+
+/***********************************************************************
+ *		MSG_GO_SET_POSITION
+ ***********************************************************************
+ * Moved by *location - the current position (MSG_GO_GET_POSITION).
+ */
+@extern method GrObjClass, MSG_GO_SET_POSITION
+{
+    PointDWFixed d;
+
+    (void) pself;
+    if (!GrObjCanMove(oself))
+	return;
+    @call oself::MSG_GO_GET_POSITION(&d);
+    GrObjPDFSub(&d, location);
+    GrObjDWFNeg(&d.PDF_x);
+    GrObjDWFNeg(&d.PDF_y);
+    @call oself::MSG_GO_MOVE(&d);
+}
+
+/***********************************************************************
+ *		MSG_GO_GET_POSITION
+ ***********************************************************************
+ * The handle that was at the upper left (-width/2, -height/2 in
+ * OBJECT) in DOCUMENT coordinates (relative to the group's upper left
+ * for an object in a group).
+ */
+@extern method GrObjClass, MSG_GO_GET_POSITION
+{
+    WWFixed w, h;
+    GStateHandle bodyGS, objGS;
+
+    (void) pself;
+    if (!GrObjCanGeometry(oself))
+	return;
+    GrObjGetNormalOBJECTDimensions(oself, &w, &h);
+    w = GrObjWWFNeg(GrObjWWFFromI(GrObjWWFToI(w) >> 1));
+    h = GrObjWWFNeg(GrObjWWFFromI(GrObjWWFToI(h) >> 1));
+    retValue->PDF_x.DWF_int = w.WWF_int;
+    retValue->PDF_x.DWF_frac = w.WWF_frac;
+    retValue->PDF_y.DWF_int = h.WWF_int;
+    retValue->PDF_y.DWF_frac = h.WWF_frac;
+
+    bodyGS = GrObjCreateGState(oself, BODY_GSTATE);
+    objGS = GrObjCreateGState(oself, OBJECT_GSTATE);
+    GrObjConvertCoordDWFixed(retValue, objGS, bodyGS);
+    GrDestroyState(objGS);
+    GrDestroyState(bodyGS);
+}
+
+/***********************************************************************
+ *		MSG_GO_FLIP_HORIZ, MSG_GO_FLIP_VERT
+ ***********************************************************************
+ * MSG_GO_FLIP with -1 x 1 / 1 x -1 (anchor 0).
+ */
+static void
+Flip(optr oself, sword xInt, sword yInt)
+{
+    GrObjAnchoredScaleData d;
+
+    d.GOASD_scaleAnchor = 0;
+    d.GOASD_scale.GOSD_xScale.WWF_frac = 0;
+    d.GOASD_scale.GOSD_xScale.WWF_int = xInt;
+    d.GOASD_scale.GOSD_yScale.WWF_frac = 0;
+    d.GOASD_scale.GOSD_yScale.WWF_int = yInt;
+    @call oself::MSG_GO_FLIP(&d);
+}
+
+@extern method GrObjClass, MSG_GO_FLIP_HORIZ
+{
+    (void) pself;
+    Flip(oself, -1, 1);
+}
+
+@extern method GrObjClass, MSG_GO_FLIP_VERT
+{
+    (void) pself;
+    Flip(oself, 1, -1);
+}
+
+/*
+ * (MSG_GO_CONVERT_SCALE_TO_DATA: "if 0" in the asm, not ported.)
+ */
+
+/***********************************************************************
+ *		GrObjDecomposeTransform
+ ***********************************************************************
+ * The normal matrix split: row 1 normalized (its length scaleX), row 2
+ * made orthogonal to it and normalized (scaleY), skewXY their dot
+ * product / scaleY; *matrix the rotation.  TRUE: could not (the outputs
+ * may be partly written, as the asm's locals).
+ */
+Boolean
+GrObjDecomposeTransform(optr oself, GrObjTransMatrix *matrix,
+			WWFixed *scaleX, WWFixed *scaleY, WWFixed *skewXY)
+{
+    WWFixed v[2], mag, skew;
+    sdword dot;
+
+    *matrix = GrObjNormalTransformOf(oself)->OT_transform;
+
+    v[0] = matrix->GTM_e11;
+    v[1] = matrix->GTM_e12;
+    if (GrObjCalcVectorMagnitudeAndNormalize(v, &mag)) {
+	matrix->GTM_e11 = v[0];
+	matrix->GTM_e12 = v[1];
+	return TRUE;
+    }
+    matrix->GTM_e11 = v[0];
+    matrix->GTM_e12 = v[1];
+    *scaleX = mag;
+
+    /* the dot product of the rows: the initial skew */
+    dot = (sdword) ((dword) GrMulWWFixed(GrObjWWFAsDWord(matrix->GTM_e11),
+					 GrObjWWFAsDWord(matrix->GTM_e21)) +
+		    (dword) GrMulWWFixed(GrObjWWFAsDWord(matrix->GTM_e12),
+					 GrObjWWFAsDWord(matrix->GTM_e22)));
+    skew = GrObjWWFFromI(dot);
+
+    /* row 2 -= skew * row 1 */
+    matrix->GTM_e21 = GrObjWWFSub(matrix->GTM_e21,
+	GrObjWWFFromDWord(GrMulWWFixed(GrObjWWFAsDWord(matrix->GTM_e11),
+				       GrObjWWFAsDWord(skew))));
+    matrix->GTM_e22 = GrObjWWFSub(matrix->GTM_e22,
+	GrObjWWFFromDWord(GrMulWWFixed(GrObjWWFAsDWord(matrix->GTM_e12),
+				       GrObjWWFAsDWord(skew))));
+
+    v[0] = matrix->GTM_e21;
+    v[1] = matrix->GTM_e22;
+    if (GrObjCalcVectorMagnitudeAndNormalize(v, &mag)) {
+	matrix->GTM_e21 = v[0];
+	matrix->GTM_e22 = v[1];
+	return TRUE;
+    }
+    matrix->GTM_e21 = v[0];
+    matrix->GTM_e22 = v[1];
+    *scaleY = mag;
+
+    if (!SDivWWF(skew, mag, &skew))
+	return TRUE;
+    *skewXY = skew;
+    return FALSE;
+}
+
+/*
+ * GrObjCalcVectorMagnitudeAndNormalize: the length of the vector of two
+ * WWFixeds (the squares as DWFixed: GrMulDWFixed cannot overflow on
+ * them, |v| < 2^15) and the vector divided by it.  TRUE: no square
+ * root or a division overflowed (v[0] may be divided already).
+ */
+static Boolean
+GrObjCalcVectorMagnitudeAndNormalize(WWFixed *v, WWFixed *magnitude)
+{
+    DWFixed a, sq1, sq2;
+    WWFixed mag, q;
+
+    a.DWF_int = v[0].WWF_int;
+    a.DWF_frac = v[0].WWF_frac;
+    GrMulDWFixed(&a, &a, &sq1);
+    a.DWF_int = v[1].WWF_int;
+    a.DWF_frac = v[1].WWF_frac;
+    GrMulDWFixed(&a, &a, &sq2);
+    GrObjDWFAdd(&sq1, &sq2);
+    if (GrObjCalcSquareRoot(&sq1, &mag))
+	return TRUE;
+    if (!SDivWWF(v[0], mag, &q))
+	return TRUE;
+    v[0] = q;
+    if (!SDivWWF(v[1], mag, &q))
+	return TRUE;
+    v[1] = q;
+    *magnitude = mag;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_GO_TRANSFORM
+ ***********************************************************************
+ * *transformation applied before the object's (to the center too): a
+ * group's transform given to its children.
+ */
+@extern method GrObjClass, MSG_GO_TRANSFORM
+{
+    (void) pself;
+    if (!GrObjCanTransform(oself))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_TRANSFORM);
+    GrObjGenerateUndoTransformChain(oself);
+    GrObjBeginGeometryCommon(oself);
+    GrObjTransformNormalRelative(oself, transformation);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_TRANSFORMED);
+}
+
+static void
+GrObjGenerateUndoTransformChain(optr oself)
+{
+    ECGrObjCheckLMemObject(oself);
+    @call oself::MSG_GO_GENERATE_UNDO_REPLACE_GEOMETRY_INSTANCE_DATA_CHAIN(
+							@transformString);
+}
+
+/***********************************************************************
+ *		MSG_GO_SCALE_ABOUT_PARENT_LEFT_TOP
+ ***********************************************************************
+ * [current matrix][scale] along the PARENT axes, the left top of the
+ * PARENT bounds kept in place.
+ */
+@extern method GrObjClass, MSG_GO_SCALE_ABOUT_PARENT_LEFT_TOP
+{
+    SrcDestPointDWFixeds sdp;
+
+    (void) pself;
+    if (!GrObjCanResize(oself))
+	return;
+    if (ScaleIsOne(scaleData))
+	return;
+    GrObjOptNotifyAction(oself, GOANT_PRE_RESIZE);
+    GrObjBeginGeometryCommon(oself);
+    GrObjGetDWFPARENTBoundsUpperLeft(oself, &sdp.SDPDWF_source);
+    GrObjScaleNormalRelative(oself, scaleData);
+    /* GrObjGetDWFPARENTBoundsUpperLeft needs the parent dimensions */
+    @call oself::MSG_GO_CALC_PARENT_DIMENSIONS();
+    GrObjGetDWFPARENTBoundsUpperLeft(oself, &sdp.SDPDWF_dest);
+    GrObjMoveNormalBackToAnchor(oself, &sdp);
+    @call oself::MSG_GO_COMPLETE_TRANSFORM(GOANT_RESIZED);
+}
+
+/***********************************************************************
+ *		MSG_GO_INSERT_OR_DELETE_SPACE
+ ***********************************************************************
+ * Inserting or deleting space may move, resize or delete the object.
+ */
+typedef ByteFlags InsertDeleteAxisFlags;
+#define IDAF_MOVE_INTERSECTING	0x08	/* moveIntersecting valid */
+#define IDAF_SCALE		0x04	/* scale valid */
+#define IDAF_DELETE		0x02	/* scaled to a zero dimension */
+#define IDAF_MOVE_BELOW_RIGHT	0x01	/* moveBelowRight valid */
+
+typedef struct {
+    DWFixed	IDA_objEdgeStart;	/* left/top (DOCUMENT) */
+    DWFixed	IDA_objEdgeEnd;		/* right/bottom */
+    WWFixed	IDA_objDimension;	/* width/height */
+    DWFixed	IDA_spaceStart;		/* the insert/delete point */
+    DWFixed	IDA_space;		/* the amount */
+    DWFixed	IDA_spaceEnd;		/* start + |space| */
+    DWFixed	IDA_moveIntersecting;	/* move: intersecting it */
+    WWFixed	IDA_scale;		/* scale of the dimension */
+    DWFixed	IDA_moveBelowRight;	/* move: right of/below it */
+    InsertDeleteAxisFlags	IDA_flags;
+    InsertDeleteSpaceTypes	IDA_passedType;
+} InsertDeleteAxis;
+
+typedef struct {
+    InsertDeleteAxis	IDWD_horiz;
+    InsertDeleteAxis	IDWD_vert;
+} InsertDeleteWorkingData;
+
+static void
+InitAxis(InsertDeleteAxis *a, const DWFixed *position, const DWFixed *space,
+	 InsertDeleteSpaceTypes type)
+{
+    DWFixed abs = *space;
+
+    a->IDA_passedType = type;
+    a->IDA_spaceStart = *position;
+    a->IDA_spaceEnd = *position;
+    a->IDA_space = *space;
+    if (abs.DWF_int < 0)
+	GrObjDWFNeg(&abs);
+    GrObjDWFAdd(&a->IDA_spaceEnd, &abs);
+    a->IDA_flags = 0;
+}
+
+/* the edges and the dimension (the low 32 bits of end - start) */
+static void
+InitAxisEdges(InsertDeleteAxis *a, const DWFixed *start, const DWFixed *end)
+{
+    DWFixed d = *end;
+
+    a->IDA_objEdgeStart = *start;
+    a->IDA_objEdgeEnd = *end;
+    GrObjDWFSub(&d, start);
+    a->IDA_objDimension.WWF_int = (sword) (word) d.DWF_int;
+    a->IDA_objDimension.WWF_frac = d.DWF_frac;
+}
+
+static void
+GrObjInitializeInsertDeleteWorkingData(optr oself,
+				       InsertDeleteWorkingData *wd,
+				       const InsertOrDeleteSpaceParams *p)
+{
+    RectDWFixed bounds;
+
+    ECGrObjCheckLMemObject(oself);
+    InitAxis(&wd->IDWD_horiz, &p->IDSP_position.PDF_x, &p->IDSP_space.PDF_x,
+	     p->IDSP_type);
+    InitAxis(&wd->IDWD_vert, &p->IDSP_position.PDF_y, &p->IDSP_space.PDF_y,
+	     p->IDSP_type);
+    @call oself::MSG_GO_GET_DWF_PARENT_BOUNDS(&bounds);
+    InitAxisEdges(&wd->IDWD_horiz, &bounds.RDWF_left, &bounds.RDWF_right);
+    InitAxisEdges(&wd->IDWD_vert, &bounds.RDWF_top, &bounds.RDWF_bottom);
+}
+
+/* dividend / objDimension; FALSE if the quotient's high int word is
+ * not zero ("something horribly bad": the scale ignored) */
+static Boolean
+AxisScale(const InsertDeleteAxis *a, const DWFixed *dividend, WWFixed *s)
+{
+    DWFixed q;
+
+    GrSDivDWFbyWWF(dividend, &a->IDA_objDimension, &q);
+    if ((word) ((dword) q.DWF_int >> 16))
+	return FALSE;
+    s->WWF_int = (sword) (word) q.DWF_int;
+    s->WWF_frac = q.DWF_frac;
+    return TRUE;
+}
+
+static void
+GrObjAxisInsert(InsertDeleteAxis *a)
+{
+    DWFixed d;
+    WWFixed s;
+
+    if (GrObjDWFCmp(&a->IDA_objEdgeStart, &a->IDA_spaceStart) >= 0) {
+	a->IDA_moveBelowRight = a->IDA_space;
+	a->IDA_flags |= IDAF_MOVE_BELOW_RIGHT;
+	return;
+    }
+    if (GrObjDWFCmp(&a->IDA_objEdgeEnd, &a->IDA_spaceStart) <= 0)
+	return;
+    d.DWF_int = a->IDA_objDimension.WWF_int;
+    d.DWF_frac = a->IDA_objDimension.WWF_frac;
+    GrObjDWFAdd(&d, &a->IDA_space);
+    if (!AxisScale(a, &d, &s))
+	return;
+    a->IDA_scale = s;
+    a->IDA_flags |= IDAF_SCALE;
+}
+
+static void
+GrObjAxisDelete(InsertDeleteAxis *a)
+{
+    DWFixed d;
+    WWFixed s;
+
+    if (GrObjDWFCmp(&a->IDA_spaceEnd, &a->IDA_objEdgeStart) <= 0)
+	goto moveIt;
+    if (GrObjDWFCmp(&a->IDA_spaceStart, &a->IDA_objEdgeStart) <= 0) {
+	if (a->IDA_passedType &
+	    IDST_MOVE_OBJECTS_INSIDE_DELETED_SPACE_BY_AMOUNT_DELETED)
+	    goto moveIt;
+	a->IDA_moveIntersecting = a->IDA_spaceStart;
+	GrObjDWFSub(&a->IDA_moveIntersecting, &a->IDA_objEdgeStart);
+	a->IDA_flags |= IDAF_MOVE_INTERSECTING;
+    }
+    /* tryResize: spaceEnd > objEdgeStart here */
+    if (GrObjDWFCmp(&a->IDA_spaceStart, &a->IDA_objEdgeEnd) > 0)
+	return;
+    d.DWF_int = a->IDA_objDimension.WWF_int;
+    d.DWF_frac = a->IDA_objDimension.WWF_frac;
+    if (GrObjDWFCmp(&a->IDA_objEdgeEnd, &a->IDA_spaceEnd) < 0)
+	GrObjDWFSub(&d, &a->IDA_objEdgeEnd);
+    else
+	GrObjDWFSub(&d, &a->IDA_spaceEnd);
+    if (GrObjDWFCmp(&a->IDA_objEdgeStart, &a->IDA_spaceStart) > 0)
+	GrObjDWFAdd(&d, &a->IDA_objEdgeStart);
+    else
+	GrObjDWFAdd(&d, &a->IDA_spaceStart);
+    if (!AxisScale(a, &d, &s))
+	return;
+    if (!s.WWF_int && !s.WWF_frac)
+	a->IDA_flags |= IDAF_DELETE;
+    a->IDA_scale = s;
+    a->IDA_flags |= IDAF_SCALE;
+    return;
+
+moveIt:
+    a->IDA_moveBelowRight = a->IDA_space;
+    a->IDA_flags |= IDAF_MOVE_BELOW_RIGHT;
+}
+
+static void
+GrObjCalcInsertDeleteWorkingData(InsertDeleteWorkingData *wd)
+{
+    if (wd->IDWD_horiz.IDA_space.DWF_int < 0)
+	GrObjAxisDelete(&wd->IDWD_horiz);
+    else
+	GrObjAxisInsert(&wd->IDWD_horiz);
+    if (wd->IDWD_vert.IDA_space.DWF_int < 0)
+	GrObjAxisDelete(&wd->IDWD_vert);
+    else
+	GrObjAxisInsert(&wd->IDWD_vert);
+}
+
+/* the flags the parameters or the object's permissions do not allow
+ * cleared */
+static void
+GrObjConsiderAxisParamsAndPermissions(optr oself, InsertDeleteAxis *a,
+				      const InsertOrDeleteSpaceParams *p)
+{
+    GrObjAttrFlags af = GrObjInstOf(oself)->GOI_attrFlags;
+    InsertDeleteAxisFlags f = a->IDA_flags;
+
+    ECGrObjCheckLMemObject(oself);
+    if (!(p->IDSP_type & IDST_MOVE_OBJECTS_INTERSECTING_DELETED_SPACE) ||
+	!(af & GOAF_INSERT_DELETE_MOVE_ALLOWED))
+	f &= ~IDAF_MOVE_INTERSECTING;
+    if (!(p->IDSP_type & IDST_RESIZE_OBJECTS_INTERSECTING_SPACE) ||
+	!(af & GOAF_INSERT_DELETE_RESIZE_ALLOWED))
+	f &= ~IDAF_SCALE;
+    if (!(p->IDSP_type & IDST_DELETE_OBJECTS_SHRUNK_TO_ZERO_SIZE) ||
+	!(af & GOAF_INSERT_DELETE_DELETE_ALLOWED))
+	f &= ~IDAF_DELETE;
+    if (!(p->IDSP_type &
+       IDST_MOVE_OBJECTS_BELOW_AND_RIGHT_OF_INSERT_POINT_OR_DELETED_SPACE) ||
+	!(af & GOAF_INSERT_DELETE_MOVE_ALLOWED))
+	f &= ~IDAF_MOVE_BELOW_RIGHT;
+    a->IDA_flags = f;
+}
+
+static void
+GrObjConsiderParamsAndPermissions(optr oself, InsertDeleteWorkingData *wd,
+				  const InsertOrDeleteSpaceParams *p)
+{
+    ECGrObjCheckLMemObject(oself);
+    GrObjConsiderAxisParamsAndPermissions(oself, &wd->IDWD_horiz, p);
+    GrObjConsiderAxisParamsAndPermissions(oself, &wd->IDWD_vert, p);
+}
+
+/* the sum of the valid moves of one axis */
+static void
+GrObjCalcInsertDeleteAxisMove(const InsertDeleteAxis *a, DWFixed *move)
+{
+    move->DWF_int = 0;
+    move->DWF_frac = 0;
+    if (a->IDA_flags & IDAF_MOVE_INTERSECTING)
+	GrObjDWFAdd(move, &a->IDA_moveIntersecting);
+    if (a->IDA_flags & IDAF_MOVE_BELOW_RIGHT)
+	GrObjDWFAdd(move, &a->IDA_moveBelowRight);
+}
+
+/* the scale of one axis (1.0 unless valid) */
+static void
+GrObjCalcInsertDeleteAxisScale(const InsertDeleteAxis *a, WWFixed *scale)
+{
+    scale->WWF_int = 1;
+    scale->WWF_frac = 0;
+    if (a->IDA_flags & IDAF_SCALE)
+	*scale = a->IDA_scale;
+}
+
+/* move, scale about the PARENT left top, and delete if a dimension
+ * went to zero */
+static void
+GrObjDoInsertDeleteGeometry(optr oself, const InsertDeleteWorkingData *wd)
+{
+    PointDWFixed move;
+    GrObjScaleData scale;
+
+    ECGrObjCheckLMemObject(oself);
+    GrObjCalcInsertDeleteAxisMove(&wd->IDWD_horiz, &move.PDF_x);
+    GrObjCalcInsertDeleteAxisMove(&wd->IDWD_vert, &move.PDF_y);
+    @call oself::MSG_GO_MOVE(&move);
+
+    GrObjCalcInsertDeleteAxisScale(&wd->IDWD_horiz, &scale.GOSD_xScale);
+    GrObjCalcInsertDeleteAxisScale(&wd->IDWD_vert, &scale.GOSD_yScale);
+    @call oself::MSG_GO_SCALE_ABOUT_PARENT_LEFT_TOP(&scale);
+
+    if ((wd->IDWD_horiz.IDA_flags & IDAF_DELETE) ||
+	(wd->IDWD_vert.IDA_flags & IDAF_DELETE))
+	@call oself::MSG_GO_CLEAR();
+}
+
+@extern method GrObjClass, MSG_GO_INSERT_OR_DELETE_SPACE
+{
+    InsertDeleteWorkingData wd;
+
+    (void) pself;
+    if (!GrObjCanGeometryAndValid(oself))
+	return;
+    GrObjInitializeInsertDeleteWorkingData(oself, &wd, params);
+    GrObjCalcInsertDeleteWorkingData(&wd);
+    GrObjConsiderParamsAndPermissions(oself, &wd, params);
+    GrObjDoInsertDeleteGeometry(oself, &wd);
+}
+
+/***********************************************************************
+ *		MSG_GO_ALIGN
+ ***********************************************************************
+ * The object moved so that its left/center/right (top/center/bottom)
+ * lands on AP_x (AP_y); for width/height alignment and distribution
+ * AP_x/AP_y advance for the next object (in the caller's structure).
+ */
+@extern method GrObjClass, MSG_GO_ALIGN
+{
+    AlignType type = alignParams->AP_type;
+    PointDWFixed center, localPoint;
+    RectDWFixed bounds;
+    DWFixed d;
+
+    (void) pself;
+    if (!GrObjCanMove(oself))
+	return;
+    if (!(type & (AT_ALIGN_X | AT_DISTRIBUTE_X | AT_ALIGN_Y |
+		  AT_DISTRIBUTE_Y)))
+	return;
+
+    localPoint.PDF_x = alignParams->AP_x;
+    localPoint.PDF_y = alignParams->AP_y;
+    @call oself::MSG_GO_GET_CENTER(&center);
+    @call oself::MSG_GO_GET_DWF_PARENT_BOUNDS(&bounds);
+
+    if (type & (AT_ALIGN_X | AT_DISTRIBUTE_X)) {
+	switch (type & AT_CLRW) {
+	case CLRW_CENTER << AT_CLRW_OFFSET:
+	    GrObjDWFSub(&localPoint.PDF_x, &center.PDF_x);
+	    break;
+	case CLRW_RIGHT << AT_CLRW_OFFSET:
+	    GrObjDWFSub(&localPoint.PDF_x, &bounds.RDWF_right);
+	    break;
+	default:				/* left or width */
+	    GrObjDWFSub(&localPoint.PDF_x, &bounds.RDWF_left);
+	    break;
+	}
+    } else {
+	localPoint.PDF_x.DWF_int = 0;
+	localPoint.PDF_x.DWF_frac = 0;
+    }
+    if (type & (AT_ALIGN_Y | AT_DISTRIBUTE_Y)) {
+	switch (type & AT_CTBH) {
+	case CTBH_CENTER << AT_CTBH_OFFSET:
+	    GrObjDWFSub(&localPoint.PDF_y, &center.PDF_y);
+	    break;
+	case CTBH_BOTTOM << AT_CTBH_OFFSET:
+	    GrObjDWFSub(&localPoint.PDF_y, &bounds.RDWF_bottom);
+	    break;
+	default:				/* top or height */
+	    GrObjDWFSub(&localPoint.PDF_y, &bounds.RDWF_top);
+	    break;
+	}
+    } else {
+	localPoint.PDF_y.DWF_int = 0;
+	localPoint.PDF_y.DWF_frac = 0;
+    }
+
+    @call oself::MSG_GO_MOVE(&localPoint);
+
+    /* aligning by width/height: this object's size for the next one */
+    if ((type & (AT_ALIGN_X | AT_DISTRIBUTE_X)) &&
+	(type & AT_CLRW) == AT_CLRW) {
+	d = bounds.RDWF_right;
+	GrObjDWFSub(&d, &bounds.RDWF_left);
+	GrObjDWFAdd(&alignParams->AP_x, &d);
+    }
+    if ((type & (AT_ALIGN_Y | AT_DISTRIBUTE_Y)) &&
+	(type & AT_CTBH) == AT_CTBH) {
+	d = bounds.RDWF_bottom;
+	GrObjDWFSub(&d, &bounds.RDWF_top);
+	GrObjDWFAdd(&alignParams->AP_y, &d);
+    }
+    if (type & AT_DISTRIBUTE_X)
+	GrObjDWFAdd(&alignParams->AP_x, &alignParams->AP_spacingX);
+    if (type & AT_DISTRIBUTE_Y)
+	GrObjDWFAdd(&alignParams->AP_y, &alignParams->AP_spacingY);
+}
+
+/***********************************************************************
+ *		MSG_GO_ALIGN_TO_GRID
+ ***********************************************************************
+ * An edge (half the line width inside the bounds) or the center moved
+ * to the ruler's grid.  The point given to the ruler is shifted by half
+ * a grid spacing (so it rounds to the nearer line) and fudged by
+ * ALIGN_FUDGE_EPSILON_LOW (so an object already near or on a line
+ * still moves: the old ASCII to fixed point conversion and the ruler's
+ * rounding).
+ */
+#define ALIGN_FUDGE_EPSILON_LOW	0x0100	/* about 0.0039 points */
+
+/* add a sign-extended fraction to a DWFixed */
+static void
+FudgeLocalPointByFraction(DWFixed *d, sword fudge)
+{
+    if (fudge)
+	GrObjDWFFromI(d, GrObjDWFToI(d) + fudge);
+}
+
+@extern method GrObjClass, MSG_GO_ALIGN_TO_GRID
+{
+    RectDWFixed bounds;
+    PointDWFixed centerDWF, localPoint, halfGrid;
+    optr ruler;
+
+    (void) pself;
+    if (!GrObjCanMove(oself))
+	return;
+
+    memset(&bounds, 0, sizeof(bounds));
+    memset(&centerDWF, 0, sizeof(centerDWF));
+    memset(&halfGrid, 0, sizeof(halfGrid));
+    ruler = GrObjGetRulerOD(OptrToHandle(oself));
+
+    if (type & (ATGT_H_CENTER | ATGT_V_CENTER))
+	@call oself::MSG_GO_GET_CENTER(&centerDWF);
+
+    if (type & (ATGT_LEFT | ATGT_RIGHT | ATGT_TOP | ATGT_BOTTOM)) {
+	WWFixed lw;
+	dword half;
+	DWFixed expand;
+	GridSpacing gs;
+
+	@call oself::MSG_GO_GET_DWF_PARENT_BOUNDS(&bounds);
+	/* aligned as if drawn with snap to grid: minus half the line
+	 * width (shrdw: unsigned) */
+	lw = GrObjGetLineWidth(oself);
+	half = GrObjWWFAsDWord(lw) >> 1;
+	GrObjDWFFromI(&expand, -(int64_t) half);
+	GrObjGlobalExpandRectDWFixedByDWFixed(&bounds, &expand);
+
+	/* half the grid spacing (unsigned shift, high int word 0) */
+	memset(&gs, 0, sizeof(gs));
+	if (ruler)
+	    @call ruler::MSG_VIS_RULER_GET_GRID_SPACING(&gs);
+	half = GrObjWWFAsDWord(gs.GS_x) >> 1;
+	halfGrid.PDF_x.DWF_int = (word) (half >> 16);
+	halfGrid.PDF_x.DWF_frac = (word) half;
+	half = GrObjWWFAsDWord(gs.GS_y) >> 1;
+	halfGrid.PDF_y.DWF_int = (word) (half >> 16);
+	halfGrid.PDF_y.DWF_frac = (word) half;
+    }
+
+    /* CalcLocalPoint: the edge plus the half spacing */
+    if (type & ATGT_LEFT) {
+	GrObjDWFNeg(&halfGrid.PDF_x);
+	localPoint.PDF_x = bounds.RDWF_left;
+	GrObjDWFAdd(&localPoint.PDF_x, &halfGrid.PDF_x);
+    } else if (type & ATGT_RIGHT) {
+	localPoint.PDF_x = bounds.RDWF_right;
+	GrObjDWFAdd(&localPoint.PDF_x, &halfGrid.PDF_x);
+    } else if (type & ATGT_H_CENTER) {
+	localPoint.PDF_x = centerDWF.PDF_x;
+    } else {
+	localPoint.PDF_x.DWF_int = 0;
+	localPoint.PDF_x.DWF_frac = 0;
+    }
+    if (type & ATGT_TOP) {
+	GrObjDWFNeg(&halfGrid.PDF_y);
+	localPoint.PDF_y = bounds.RDWF_top;
+	GrObjDWFAdd(&localPoint.PDF_y, &halfGrid.PDF_y);
+    } else if (type & ATGT_BOTTOM) {
+	localPoint.PDF_y = bounds.RDWF_bottom;
+	GrObjDWFAdd(&localPoint.PDF_y, &halfGrid.PDF_y);
+    } else if (type & ATGT_V_CENTER) {
+	localPoint.PDF_y = centerDWF.PDF_y;
+    } else {
+	localPoint.PDF_y.DWF_int = 0;
+	localPoint.PDF_y.DWF_frac = 0;
+    }
+
+    /* centerDWF keeps the point before ruling */
+    centerDWF = localPoint;
+
+    if (type & (ATGT_LEFT | ATGT_RIGHT))
+	FudgeLocalPointByFraction(&localPoint.PDF_x,
+				  (type & ATGT_RIGHT) ?
+				  ALIGN_FUDGE_EPSILON_LOW :
+				  -ALIGN_FUDGE_EPSILON_LOW);
+    if (type & (ATGT_TOP | ATGT_BOTTOM))
+	FudgeLocalPointByFraction(&localPoint.PDF_y,
+				  (type & ATGT_BOTTOM) ?
+				  ALIGN_FUDGE_EPSILON_LOW :
+				  -ALIGN_FUDGE_EPSILON_LOW);
+
+    if (ruler)
+	@call ruler::MSG_VIS_RULER_RULE_LARGE_PTR(&localPoint,
+					VRCS_OVERRIDE |
+					VRCS_SNAP_TO_GRID_ABSOLUTE |
+					VRCS_SNAP_TO_GUIDES);
+
+    /* the distance moved, the half spacing added back */
+    GrObjPDFSub(&localPoint, &centerDWF);
+    if (type & (ATGT_LEFT | ATGT_RIGHT))
+	GrObjDWFAdd(&localPoint.PDF_x, &halfGrid.PDF_x);
+    if (type & (ATGT_TOP | ATGT_BOTTOM))
+	GrObjDWFAdd(&localPoint.PDF_y, &halfGrid.PDF_y);
+
+    @call oself::MSG_GO_MOVE(&localPoint);
+}

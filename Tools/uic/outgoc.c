@@ -63,6 +63,9 @@ static char *omitVarData[MAX_GOC_OPTIONS];
 /* the .ui file (uic -g: the directory of Esp's "include" in data) */
 static const char *sourceFile = NULL;
 static int  numOmitVarData = 0;
+/* -I: the include directories (char.def for monikers of data) */
+static char *incDirs[MAX_GOC_OPTIONS];
+static int  numIncDirs = 0;
 
 static int
 VarDataOmitted(const char *name, const char *className)
@@ -99,6 +102,8 @@ GocOption(int option, char *arg)
 	omitVarData[numOmitVarData++] = arg;
     } else if (option == 'S') {
 	sourceFile = arg;
+    } else if (option == 'I' && numIncDirs < MAX_GOC_OPTIONS) {
+	incDirs[numIncDirs++] = arg;
     }
 }
 
@@ -1043,6 +1048,11 @@ EspData(const char *in, int *count, int bytes)
 		    }
 		}
 		StrAdd(&s, a.text, a.len);
+		if (WordIs(word, wlen, "gssetlinestyle") &&
+		    memchr(a.text, ',', a.len) == NULL) {
+		    /* (Esp's GSSetLineStyle style: the index left 0) */
+		    StrAdd(&s, ", 0", 3);
+		}
 		free(a.text);
 		StrAdd(&s, ")", 1);
 	    } else if (!(isChar || isChunk || isOptr || isClass || isPlain)) {
@@ -1159,6 +1169,16 @@ EspData(const char *in, int *count, int bytes)
 			/* the 0 after a string */
 			continue;
 		    }
+		    if (!bytes && (WordIs(word, wlen, "word") ||
+				   WordIs(word, wlen, "dw")) &&
+			olen > 12 && strncmp(op, "offset", 6) == 0 &&
+			isspace((unsigned char)op[6]) &&
+			strncmp(op + olen - 5, "Class", 5) == 0) {
+			/* word segment XClass, word offset XClass: the
+			 * class's far pointer, one ClassStruct * in C (had
+			 * with the segment) */
+			continue;
+		    }
 		    if (n++ > 0) {
 			StrAdd(&s, ", ", 2);
 		    }
@@ -1237,6 +1257,18 @@ EspData(const char *in, int *count, int bytes)
 			       strncmp(op + olen - 5, "Class", 5) == 0) {
 			StrAdd(&s, "(ClassStruct *) &", -1);
 			StrAdd(&s, op, olen);
+		    } else if (!bytes && (WordIs(word, wlen, "word") ||
+					  WordIs(word, wlen, "dw")) &&
+			       olen > 13 && strncmp(op, "segment", 7) == 0 &&
+			       isspace((unsigned char)op[7]) &&
+			       strncmp(op + olen - 5, "Class", 5) == 0) {
+			const char *c = op + 8;
+
+			while (isspace((unsigned char)*c)) {
+			    c++;
+			}
+			StrAdd(&s, "(ClassStruct *) &", -1);
+			StrAdd(&s, c, op + olen - c);
 		    } else if (!bytes && olen == 4 && op[0] == '\'' &&
 			       op[3] == '\'' && op[1] != '\\' &&
 			       op[1] != '\'' && op[2] != '\'') {
@@ -1853,6 +1885,10 @@ OutputVarData(Symbol *object)
 			name = "ATTR_GEN_TRIGGER_ACTION_TWO_WORDS";
 		    } else if (n == 3) {
 			name = "ATTR_GEN_TRIGGER_ACTION_THREE_WORDS";
+		    } else if (n == 1 &&
+			       strncmp(c, "(ClassStruct *)", 15) == 0) {
+			/* (word segment XClass, word offset XClass) */
+			name = "ATTR_GEN_TRIGGER_ACTION_CLASS";
 		    }
 		}
 		if (n == 2 && (strcmp(name, "HINT_FIXED_SIZE") == 0 ||
@@ -1913,6 +1949,179 @@ OutputGocObject(Symbol *sym)
 /*
  * A moniker's definition: what follows the "=", with the ";"
  */
+/*
+ * The value of a character constant of char.def (C_DEGREE enum Chars,
+ * 0xa1), looked up in the directories of -I: -1 if it is not there.
+ */
+static int
+CharConstValue(const char *name, int len)
+{
+    int i;
+
+    for (i = 0; i < numIncDirs; i++) {
+	char	path[1024];
+	char	line[256];
+	FILE	*f;
+
+	if (snprintf(path, sizeof(path), "%s/char.def", incDirs[i]) >=
+	    (int)sizeof(path) || (f = fopen(path, "r")) == NULL) {
+	    continue;
+	}
+	while (fgets(line, sizeof(line), f) != NULL) {
+	    const char *p = line, *v;
+	    long	val;
+	    char	*end;
+
+	    if (strncmp(p, name, len) != 0 ||
+		!(p[len] == ' ' || p[len] == '\t')) {
+		continue;
+	    }
+	    p += len;
+	    while (*p == ' ' || *p == '\t') {
+		p++;
+	    }
+	    if (strncmp(p, "enum", 4) == 0) {
+		v = strchr(p, ',');
+		if (v == NULL) {
+		    continue;
+		}
+		v++;
+	    } else if (strncmp(p, "equ", 3) == 0 || *p == '=') {
+		v = *p == '=' ? p + 1 : p + 3;
+	    } else {
+		continue;
+	    }
+	    while (*v == ' ' || *v == '\t') {
+		v++;
+	    }
+	    val = strtol(v, &end, 0);
+	    if (end != v && (*end == 'h' || *end == 'H')) {
+		val = strtol(v, &end, 16);
+	    }
+	    if (end == v) {
+		continue;
+	    }
+	    fclose(f);
+	    return (int)val;
+	}
+	fclose(f);
+    }
+    return -1;
+}
+
+/*
+ * A text moniker given as data (visMoniker X = data { char 7, "Rotate
+ * 45", C_DEGREE, " Clockwise", 0 }): the mnemonic offset, then the
+ * text with its null, as "byte"/"char"/"db" items (numbers, strings,
+ * character constants of char.def).  Written as goc's text moniker
+ * "<offset>, "<text>"" (characters above 0x7e as octal escapes).
+ * Returns 0 if the data is not of that form.
+ */
+static int
+OutputGocDataTextMoniker(const char *data)
+{
+    Str		text = {NULL, 0, 0};
+    const char	*p = data;
+    int		nav = 0, n = 0, ended = 0;
+
+    StrAdd(&text, "", 0);
+    while (*p != '\0') {
+	const char *w;
+
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+	       *p == ',') {
+	    p++;
+	}
+	if (*p == '\0') {
+	    break;
+	}
+	if (*p == ';') {
+	    while (*p != '\0' && *p != '\n') {
+		p++;
+	    }
+	    continue;
+	}
+	if (*p == '"' || *p == '\'') {
+	    char q = *p++;
+
+	    for (; *p != '\0' && *p != q; p++) {
+		if (n == 0 || ended) {
+		    free(text.text);
+		    return 0;
+		}
+		if (*p == '"' || *p == '\\') {
+		    StrAdd(&text, "\\", 1);
+		}
+		StrAdd(&text, p, 1);
+		n++;
+	    }
+	    if (*p == q) {
+		p++;
+	    }
+	    continue;
+	}
+	for (w = p; *p != '\0' && *p != ',' && *p != ' ' && *p != '\t' &&
+		    *p != '\n' && *p != '\r' && *p != ';'; p++) {
+	}
+	if ((p - w == 4 && (strncmp(w, "byte", 4) == 0 ||
+			    strncmp(w, "char", 4) == 0)) ||
+	    (p - w == 2 && strncmp(w, "db", 2) == 0)) {
+	    continue;
+	}
+	{
+	    char    num[64], *end;
+	    long    val;
+
+	    if (p - w >= (int)sizeof(num)) {
+		free(text.text);
+		return 0;
+	    }
+	    memcpy(num, w, p - w);
+	    num[p - w] = '\0';
+	    val = strtol(num, &end, 0);
+	    if (*end == 'h' || *end == 'H') {
+		val = strtol(num, &end, 16);
+		end++;
+	    }
+	    if (*end != '\0') {
+		val = CharConstValue(w, p - w);
+		if (val < 0) {
+		    free(text.text);
+		    return 0;
+		}
+	    }
+	    if (n == 0) {
+		nav = (int)val;
+	    } else if (ended) {
+		free(text.text);
+		return 0;
+	    } else if (val == 0) {
+		ended = 1;
+	    } else if (val < 0x20 || val > 0x7e) {
+		char esc[8];
+
+		sprintf(esc, "\\%03lo", val & 0xff);
+		StrAdd(&text, esc, -1);
+	    } else {
+		char c = (char)val;
+
+		if (c == '"' || c == '\\') {
+		    StrAdd(&text, "\\", 1);
+		}
+		StrAdd(&text, &c, 1);
+	    }
+	    n++;
+	}
+    }
+    if (!ended) {
+	free(text.text);
+	return 0;
+    }
+    Output("%d, \"%s\";\n", nav, text.text);
+    free(text.text);
+    return 1;
+}
+
 static void
 OutputGocVisMonikerDef(Symbol *sym)
 {
@@ -1943,9 +2152,11 @@ OutputGocVisMonikerDef(Symbol *sym)
 	char	*c;
 
 	if (sym->flags & SYM_DATA_MONIKER) {
-	    uicerror(sym, "uic -g: a moniker of data is not written as goc "
-		     "yet");
-	    Output("\"\";\n");
+	    if (!OutputGocDataTextMoniker(data)) {
+		uicerror(sym, "uic -g: a moniker of data that is not a "
+			 "text is not written as goc yet");
+		Output("\"\";\n");
+	    }
 	    return;
 	}
 	c = EspData(data, &count, 1);

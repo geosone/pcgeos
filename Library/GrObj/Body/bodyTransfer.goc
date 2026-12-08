@@ -1,0 +1,1044 @@
+/*
+ * bodyTransfer.goc -- after bodyTransfer.asm: the body's clipboard: the
+ * GrObj transfer format (a VM chain tree of the selected objects'
+ * records and their style arrays) and the gstring format, cut, copy,
+ * paste, quick paste, select all, delete, clone and (custom) duplicate,
+ * the paste of the GrObj, bitmap, text and gstring formats, and the
+ * paste call back (ATTR_GB_PASTE_CALL_BACK).
+ *
+ * The GrObj format is the DOS16 layout: GrObjTransferBlockHeaderDOS16
+ * (grobjInt.goh), then a dword per object (its DB item, group:item, or
+ * VM block << 16).  The asm's MakeTransferFormatNotLMem (HF_LMEM taken
+ * off the arrays' blocks so that VMCopyVMChain does not relocate them)
+ * is not needed on Port32 (Port32/ABI.md 13z: vmemChain.c ends a chain
+ * at an LMem block).
+ */
+@include "grobjInt.goh"
+
+/* the records start after the header (the asm's size
+ * GrObjTransferBlockHeader) */
+#define GOTBH_SIZE	((word) sizeof(GrObjTransferBlockHeaderDOS16))
+
+/* the dwords of the header from GOTBH_areaAttrArray on that are VM
+ * chain tree branches besides the objects' */
+#define GOTBH_BRANCHES	((GOTBH_SIZE - \
+		(word) offsetof(GrObjTransferBlockHeaderDOS16, \
+				GOTBH_areaAttrArray)) / (word) sizeof(dword))
+
+#define GROBJ_DEFAULT_TEXT_WIDTH	(5*72)
+#define GROBJ_DEFAULT_TEXT_HEIGHT	(2*72)
+
+/***********************************************************************
+ *		GrObjBodyNotifyNormalTransferItemChanged
+ ***********************************************************************
+ * To the edit grab if any, else the edit controller brought up to date.
+ */
+@extern method GrObjBodyClass,
+		MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    (void) pself;
+    if (!GrObjBodyMessageToEdit(oself, MF_FIXUP_DS,
+		&GROBJ_MESSAGE_NO_PARAMS(
+		    MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED)))
+	GrObjBodyUpdateEditController(oself);
+}
+
+/***********************************************************************
+ *		The GrObj transfer format
+ ***********************************************************************/
+
+/* the count of the selected objects without the copy lock (cx passed
+ * on from object to object by OCCT_DONT_SAVE_PARAMS in the asm) */
+static Boolean
+GrObjBodyGetNumCopyableGrObjsCB(optr body, optr child, void *cbData)
+{
+    word *n = cbData;
+
+    (void) body;
+    *n = @call child::MSG_GO_INC_CX_IF_COPYABLE(*n);
+    return FALSE;
+}
+
+static word
+GrObjBodyGetNumCopyableGrObjs(optr body)
+{
+    word n = 0;
+
+    GrObjBodyProcessSelectedGrObjsCommonCB(body,
+		GrObjBodyGetNumCopyableGrObjsCB, &n);
+    return n;
+}
+
+/*
+ * CreateGrObjTransferFormatHeader: the header block (a dword slot per
+ * copyable object after it), zeroed, a VM chain tree whose branches
+ * start at GOTBH_areaAttrArray, the size of the selection's bounds.
+ */
+static VMBlockHandle
+CreateGrObjTransferFormatHeader(optr body, VMFileHandle file)
+{
+    word n = GrObjBodyGetNumCopyableGrObjs(body);
+    VMBlockHandle block;
+    GrObjTransferBlockHeaderDOS16 *h;
+    RectDWord r;
+    MemHandle mh;
+
+    block = VMAlloc(file, (word) (GOTBH_SIZE + n * 4), 0);
+    h = VMLock(file, block, &mh);
+    VMDirty(mh);
+    memset(h, 0, GOTBH_SIZE);
+    h->GOTBH_meta.VMCT_meta.VMC_next = VM_CHAIN_TREE;
+    h->GOTBH_meta.VMCT_offset =
+	(word) offsetof(GrObjTransferBlockHeaderDOS16, GOTBH_areaAttrArray);
+    h->GOTBH_meta.VMCT_count = (word) (n + GOTBH_BRANCHES);
+
+    GrObjBodyGetBoundsOfSelectedGrObjs(body, &r);
+    h->GOTBH_sizeX = (sdword) ((dword) r.RD_right - (dword) r.RD_left);
+    h->GOTBH_sizeY = (sdword) ((dword) r.RD_bottom - (dword) r.RD_top);
+
+    VMDirty(mh);
+    VMUnlock(mh);
+    return block;
+}
+
+/* CreateAttrArray: an element array (variable sized elements) in an
+ * LMem VM block of its own; CreateStyleArray: a name array of
+ * GrObjStyleElements */
+static VMBlockHandle
+CreateAttrArray(VMFileHandle file)
+{
+    VMBlockHandle block = VMAllocLMem(file, LMEM_TYPE_GENERAL, 0);
+    MemHandle mh;
+
+    (void) VMLock(file, block, &mh);
+    (void) ElementArrayCreate(mh, 0, 0, OCF_DIRTY);
+    VMUnlock(mh);
+    return block;
+}
+
+static VMBlockHandle
+CreateStyleArray(VMFileHandle file)
+{
+    VMBlockHandle block = VMAllocLMem(file, LMEM_TYPE_GENERAL, 0);
+    MemHandle mh;
+
+    (void) VMLock(file, block, &mh);
+    VMDirty(mh);
+    (void) NameArrayCreate(mh,
+		sizeof(GrObjStyleElement) - sizeof(NameArrayElement), 0,
+		OCF_DIRTY);
+    VMDirty(mh);
+    VMUnlock(mh);
+    return block;
+}
+
+static void
+CreateGrObjTransferStyleArrays(VMFileHandle file, VMBlockHandle header)
+{
+    GrObjTransferBlockHeaderDOS16 *h;
+    MemHandle mh;
+
+    h = VMLock(file, header, &mh);
+    VMDirty(mh);
+    h->GOTBH_styleArray = (dword) CreateStyleArray(file) << 16;
+    h->GOTBH_areaAttrArray = (dword) CreateAttrArray(file) << 16;
+    h->GOTBH_lineAttrArray = (dword) CreateAttrArray(file) << 16;
+    h->GOTBH_charAttrRuns = 0;
+    h->GOTBH_paraAttrRuns = 0;
+    h->GOTBH_textStyleArray = 0;
+    h->GOTBH_textGraphicElements = 0;
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/* GrObjBodyLoadSSParams: the style sheet parameters of the attribute
+ * manager and of its text object, the transfer arrays left alone */
+static void
+GrObjBodyLoadSSParams(optr body, GrObjTransferParams *gtp)
+{
+    optr goam = GrObjBodyGetGOAMOD(body);
+    optr text = GrObjBodyGetGOAMTextOD(body);
+
+    @call goam::MSG_GOAM_LOAD_STYLE_SHEET_PARAMS(&gtp->GTP_ssp, 0);
+    @call text::MSG_VIS_TEXT_LOAD_STYLE_SHEET_PARAMS(
+		&gtp->GTP_textSSP.VTSSSP_common, FALSE);
+}
+
+static void
+SetupGTPChunk(StyleChunkDesc *scd, VMFileHandle file, dword branch)
+{
+    scd->SCD_vmBlockOrMemHandle = (VMBlockHandle) (branch >> 16);
+    scd->SCD_vmFile = file;
+    scd->SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+}
+
+/*
+ * SetupGTP: the GrObjTransferParams for the transfer item whose header
+ * is file:header: its tree block and slots, the style sheet parameters
+ * with the item's arrays as the transfer arrays.
+ */
+static void
+SetupGTP(optr body, VMFileHandle file, VMBlockHandle header,
+	 GrObjTransferParams *gtp)
+{
+    const GrObjTransferBlockHeaderDOS16 *h;
+    MemHandle mh;
+
+    gtp->GTP_textSSP.VTSSSP_treeBlock = header;
+    gtp->GTP_textSSP.VTSSSP_graphicTreeOffset =
+	(word) offsetof(GrObjTransferBlockHeaderDOS16, GOTBH_textGraphicsTree);
+
+    GrObjBodyLoadSSParams(body, gtp);
+    h = VMLock(file, header, &mh);
+
+    gtp->GTP_curSlot = GOTBH_SIZE;
+    gtp->GTP_vmFile = file;
+
+    SetupGTPChunk(&gtp->GTP_ssp.SSP_xferStyleArray, file,
+		  h->GOTBH_styleArray);
+    SetupGTPChunk(&gtp->GTP_ssp.SSP_xferAttrArrays[0], file,
+		  h->GOTBH_areaAttrArray);
+    SetupGTPChunk(&gtp->GTP_ssp.SSP_xferAttrArrays[1], file,
+		  h->GOTBH_lineAttrArray);
+
+    SetupGTPChunk(&gtp->GTP_textSSP.VTSSSP_common.SSP_xferStyleArray, file,
+		  h->GOTBH_textStyleArray);
+    SetupGTPChunk(&gtp->GTP_textSSP.VTSSSP_common.SSP_xferAttrArrays[0],
+		  file, h->GOTBH_charAttrRuns);
+    SetupGTPChunk(&gtp->GTP_textSSP.VTSSSP_common.SSP_xferAttrArrays[1],
+		  file, h->GOTBH_paraAttrRuns);
+    gtp->GTP_textSSP.VTSSSP_graphicsElements =
+	(word) (h->GOTBH_textGraphicElements >> 16);
+
+    gtp->GTP_optBlock = 0;
+    VMUnlock(mh);
+}
+
+/*
+ * GrObjBodyCreateGrObjTransferFormat: the header, the arrays, each
+ * selected object's record (MSG_GO_CREATE_TRANSFER, all on one
+ * GrObjTransferParams: the objects fill the slots in turn), then the
+ * text arrays the text objects made stored in the header.
+ */
+@extern method GrObjBodyClass, MSG_GB_CREATE_GROBJ_TRANSFER_FORMAT
+{
+    GrObjTransferParams gtp;
+    GrObjTransferBlockHeaderDOS16 *h;
+    VMBlockHandle header;
+    MemHandle mh;
+
+    (void) pself;
+    memset(&gtp, 0, sizeof(gtp));
+    header = CreateGrObjTransferFormatHeader(oself, vmFile);
+    CreateGrObjTransferStyleArrays(vmFile, header);
+    SetupGTP(oself, vmFile, header, &gtp);
+
+    /* the selection's center is the objects' origin */
+    gtp.GTP_selectionCenterDOCUMENT = *origin;
+
+    (void) GrObjBodyProcessSelectedGrObjsCommonPassFlag(oself,
+		MSG_GO_CREATE_TRANSFER, &gtp, sizeof(gtp),
+		OCCT_DONT_SAVE_PARAMS_DONT_TEST_ABORT, NULL, 0);
+
+    if (gtp.GTP_optBlock)
+	MemFree(gtp.GTP_optBlock);
+
+    if (gtp.GTP_textSSP.VTSSSP_common.SSP_xferStyleArray.
+						SCD_vmBlockOrMemHandle) {
+	h = VMLock(gtp.GTP_vmFile, header, &mh);
+	VMDirty(mh);
+	h->GOTBH_textGraphicElements =
+	    (dword) (word) gtp.GTP_textSSP.VTSSSP_graphicsElements << 16;
+	h->GOTBH_textStyleArray = (dword) (word)
+	    gtp.GTP_textSSP.VTSSSP_common.SSP_xferStyleArray.
+						SCD_vmBlockOrMemHandle << 16;
+	h->GOTBH_charAttrRuns = (dword) (word)
+	    gtp.GTP_textSSP.VTSSSP_common.SSP_xferAttrArrays[0].
+						SCD_vmBlockOrMemHandle << 16;
+	h->GOTBH_paraAttrRuns = (dword) (word)
+	    gtp.GTP_textSSP.VTSSSP_common.SSP_xferAttrArrays[1].
+						SCD_vmBlockOrMemHandle << 16;
+	VMDirty(mh);
+	VMUnlock(mh);
+    }
+    return header;
+}
+
+/***********************************************************************
+ *		GrObjBodyCreateGStringTransferFormat
+ ***********************************************************************
+ * A VM gstring of the selected objects drawn as printed with the origin
+ * at 0,0, its bounds those of the selection; *width, *height its size.
+ * Returns 0 (the gstring freed) if its bounds cannot be had.
+ */
+
+/* rnddwf: up if the frac is over a half, or a half and the int part is
+ * not negative; the frac stays */
+static void
+BodyRndDWF(DWFixed *d)
+{
+    if (d->DWF_frac > 0x8000 || (d->DWF_frac == 0x8000 && d->DWF_int >= 0))
+	d->DWF_int = (sdword) ((dword) d->DWF_int + 1);
+}
+
+@extern method GrObjBodyClass, MSG_GB_CREATE_GSTRING_TRANSFER_FORMAT
+{
+    GStateHandle gs;
+    word block = 0;
+    RectDWFixed b;
+    Rectangle r;
+    PointDWFixed neg;
+    word drawFlags;
+
+    (void) pself;
+    gs = GrCreateGString(vmFile, GST_VMEM, &block);
+
+    /* the bounds explicitly */
+    @call oself::MSG_GB_GET_DWF_BOUNDS_OF_SELECTED_GROBJS(&b);
+    GrObjDWFSub(&b.RDWF_right, &origin->PDF_x);
+    BodyRndDWF(&b.RDWF_right);
+    GrObjDWFSub(&b.RDWF_left, &origin->PDF_x);
+    BodyRndDWF(&b.RDWF_left);
+    GrObjDWFSub(&b.RDWF_bottom, &origin->PDF_y);
+    BodyRndDWF(&b.RDWF_bottom);
+    GrObjDWFSub(&b.RDWF_top, &origin->PDF_y);
+    BodyRndDWF(&b.RDWF_top);
+    GrSetGStringBounds(gs, (sword) b.RDWF_left.DWF_int,
+		       (sword) b.RDWF_top.DWF_int,
+		       (sword) b.RDWF_right.DWF_int,
+		       (sword) b.RDWF_bottom.DWF_int);
+
+    /* the origin to 0,0: the big jump, then the fraction */
+    neg = *origin;
+    GrObjDWFNeg(&neg.PDF_x);
+    GrObjDWFNeg(&neg.PDF_y);
+    GrApplyTranslationDWord(gs, neg.PDF_x.DWF_int, neg.PDF_y.DWF_int);
+    GrApplyTranslation(gs, (WWFixedAsDWord) neg.PDF_x.DWF_frac,
+		       (WWFixedAsDWord) neg.PDF_y.DWF_frac);
+
+    /* as printing, so that texts and the like draw no selection */
+    drawFlags = GrObjBodySetGrObjDrawFlagsForDraw(oself, DF_PRINT);
+    drawFlags |= GODF_DRAW_OBJECTS_ONLY | GODF_DRAW_SELECTED_OBJECTS_ONLY |
+		 GODF_DRAW_WITH_INCREASED_RESOLUTION;
+    drawFlags &= ~GODF_DRAW_QUICK_VIEW;
+    @call oself::MSG_GB_DRAW(gs, DF_PRINT, drawFlags);
+
+    (void) GrEndGString(gs);
+    GrSetGStringPos(gs, GSSPT_BEGINNING, 0);
+
+    if (GrGetGStringBounds(gs, 0, 0, &r)) {
+	GrDestroyGString(gs, 0, GSKT_KILL_DATA);
+	return 0;
+    }
+    *width = (word) (r.R_right - r.R_left);
+    *height = (word) (r.R_bottom - r.R_top);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    return block;
+}
+
+/***********************************************************************
+ *		Cut, select all, copy, paste
+ ***********************************************************************/
+
+@extern method GrObjBodyClass, MSG_META_CLIPBOARD_CUT
+{
+    (void) pself;
+    @call oself::MSG_META_CLIPBOARD_COPY();
+    @call oself::MSG_META_DELETE();
+}
+
+/* in reverse order, so that the selection code does not scan the whole
+ * child list each time */
+@extern method GrObjBodyClass, MSG_META_SELECT_ALL
+{
+    struct { HandleUpdateMode hum; } p;
+
+    (void) pself;
+    GBMarkBusy(oself);
+    p.hum = HUM_NOW;
+    GrObjBodySendToChildrenInReverseOrder(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_BECOME_SELECTED, &p));
+    GBMarkNotBusy(oself);
+}
+
+@extern method GrObjBodyClass, MSG_META_CLIPBOARD_COPY
+{
+    PointDWFixed center;
+    VMFileHandle file;
+    VMBlockHandle block;
+
+    (void) pself;
+    GBMarkBusy(oself);
+
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_DESELECT_IF_COPY_LOCK_SET));
+
+    @call oself::MSG_GB_GET_CENTER_OF_SELECTED_GROBJS(&center);
+
+    file = ClipboardGetClipboardFile();
+    block = GenerateTransferItem(oself, &center, file);
+    ClipboardRegisterItem(BlockIDFromFileAndBlock(file, block), 0);
+
+    GBMarkNotBusy(oself);
+    GrObjBodyUpdateEditController(oself);
+}
+
+/* the standard call back (each pasted object added and selected), only
+ * the new objects selected */
+@extern method GrObjBodyClass, MSG_META_CLIPBOARD_PASTE
+{
+    (void) pself;
+    GrObjGlobalStartUndoChain(oself, @pasteString);
+    GrObjBodyClearPasteCallBack(oself);
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+    @call oself::MSG_GB_PASTE();
+    GrObjGlobalEndUndoChain();
+}
+
+static void GrObjBodyPasteCommon(optr body, word flags,
+				 const PointDWFixed *point);
+
+@extern method GrObjBodyClass, MSG_GB_QUICK_PASTE
+{
+    (void) pself;
+    GrObjGlobalStartUndoChain(oself, @pasteString);
+    GrObjBodySetPasteCallBack(oself, oself, MSG_GB_QUICK_PASTE_CALL_BACK);
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+    GrObjBodyPasteCommon(oself, CIF_QUICK, pasteAt);
+    GrObjGlobalEndUndoChain();
+}
+
+/* the object added and drawn, told it was quick pasted, the floater
+ * told another tool was activated */
+@extern method GrObjBodyClass, MSG_GB_QUICK_PASTE_CALL_BACK
+{
+    (void) pself;
+    @call oself::MSG_GB_ADD_GROBJ_THEN_DRAW(grobjOD,
+		GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    @send grobjOD::MSG_GO_AFTER_QUICK_PASTE();
+    GrObjBodySendMessageToFloaterIfCurrentBody(oself, &GrObjClass,
+		&GROBJ_MESSAGE_NO_PARAMS(MSG_GO_SEND_ANOTHER_TOOL_ACTIVATED));
+}
+
+@extern method GrObjBodyClass, MSG_GB_PASTE
+{
+    PointDWFixed point;
+
+    (void) pself;
+    (void) GrObjBodyGetPastePoint(oself, &point);
+    GrObjBodyPasteCommon(oself, TIF_NORMAL, &point);
+}
+
+/***********************************************************************
+ *		Clone, duplicate
+ ***********************************************************************/
+
+static void GrObjBodyParseGrObjTransferItem(optr body, VMFileHandle file,
+					    VMBlockHandle header,
+					    const PointDWFixed *point);
+
+/* a copy in place */
+@extern method GrObjBodyClass, MSG_GB_CLONE_SELECTED_GROBJS
+{
+    PointDWFixed origin;
+    VMFileHandle file;
+    VMBlockHandle header;
+
+    (void) pself;
+    memset(&origin, 0, sizeof(origin));
+    file = ClipboardGetClipboardFile();
+    header = @call oself::MSG_GB_CREATE_GROBJ_TRANSFER_FORMAT(&origin, file);
+
+    GrObjBodyClearPasteCallBack(oself);
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+    GrObjBodyParseGrObjTransferItem(oself, file, header, &origin);
+    VMFree(file, header);
+}
+
+/* a copy to the center of the window (in place without one) */
+@extern method GrObjBodyClass, MSG_GB_DUPLICATE_SELECTED_GROBJS
+{
+    PointDWFixed origin;
+    VMFileHandle file;
+    VMBlockHandle header;
+
+    (void) pself;
+    memset(&origin, 0, sizeof(origin));
+    @call oself::MSG_GB_GET_CENTER_OF_SELECTED_GROBJS(&origin);
+    file = ClipboardGetClipboardFile();
+    header = @call oself::MSG_GB_CREATE_GROBJ_TRANSFER_FORMAT(&origin, file);
+
+    (void) GrObjBodyGetWinCenter(oself, &origin);
+
+    GrObjBodyClearPasteCallBack(oself);
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+    GrObjBodyParseGrObjTransferItem(oself, file, header, &origin);
+    VMFree(file, header);
+}
+
+/*
+ * The selected objects repeated cdParams->GBCDP_repetitions times, each
+ * copy moved, scaled, skewed and rotated by the parameters, which grow
+ * by the passed values after each repetition (added, the scale
+ * multiplied; in the caller's structure, as the asm).  Copies outside
+ * the body's bounds destroy themselves.  Undo: the operation is not
+ * undoable (an empty chain disables the Undo item).  Kept quirk: a
+ * repetition count of 0 is 65536 repetitions (dec, jz).
+ */
+@extern method GrObjBodyClass, MSG_GB_CUSTOM_DUPLICATE_SELECTED_GROBJS
+{
+    GrObjBodyCustomDuplicateParams orig;
+    GrObjBodyCustomDuplicateParams *cd = cdParams;
+    GrObjTransferParams gtp;
+    PointDWFixed origin;
+    VMFileHandle file;
+    VMBlockHandle header;
+    const byte *h;
+    MemHandle mh;
+    word n, i, slot;
+    optr obj;
+    GStateHandle gs;
+    struct { GStateHandle gstate; } dh;
+
+    (void) pself;
+    if (!GrObjBodyGetNumCopyableGrObjs(oself))
+	return;
+
+    (void) GrObjGlobalStartUndoChainNoText(oself);
+    GrObjGlobalEndUndoChain();
+
+    GrObjGlobalUndoIgnoreActions();
+    GBMarkBusy(oself);
+
+    orig = *cd;
+
+    /* the selected objects as a transfer item */
+    file = ClipboardGetClipboardFile();
+    memset(&origin, 0, sizeof(origin));
+    header = @call oself::MSG_GB_CREATE_GROBJ_TRANSFER_FORMAT(&origin, file);
+
+    /* only the copies to be selected */
+    GrObjBodyRemoveAllGrObjsFromSelectionList(oself);
+
+    h = VMLock(file, header, &mh);
+    memset(&gtp, 0, sizeof(gtp));
+    SetupGTP(oself, file, header, &gtp);
+    memset(&gtp.GTP_selectionCenterDOCUMENT, 0, sizeof(PointDWFixed));
+
+    for (;;) {
+	n = (word) (((const GrObjTransferBlockHeaderDOS16 *) h)->
+					GOTBH_meta.VMCT_count -
+		    GOTBH_BRANCHES);
+	slot = GOTBH_SIZE;
+	/* (the asm's loop ran at least once: n is never 0 here, there
+	 * was a copyable object) */
+	i = n;
+	do {
+	    memcpy(&gtp.GTP_id, h + slot, sizeof(dword));
+	    obj = GrObjParseOneGrObj(oself, &gtp, MSG_GB_INSTANTIATE_GROBJ);
+
+	    /* added before it is changed: a rotated spline calculates
+	     * its bounds only when realized */
+	    @call oself::MSG_GB_ADD_GROBJ(obj,
+			GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+
+	    @send obj::MSG_GO_MOVE(&cd->GBCDP_move);
+	    @send obj::MSG_GO_SCALE_OBJECT(&cd->GBCDP_scale);
+	    @send obj::MSG_GO_SKEW(&cd->GBCDP_skew);
+	    @send obj::MSG_GO_ROTATE(GrObjWWFAsDWord(cd->GBCDP_rotation),
+				     cd->GBCDP_rotateAnchor);
+
+	    /* it destroys itself if it went outside the body's bounds */
+	    if (!@call obj::MSG_GO_CLEAR_IF_NOT_WITHIN_BODY_BOUNDS()) {
+		@call oself::MSG_GB_DRAW_GROBJ(obj);
+		/* no handles yet: other copies would trounce them */
+		GrObjBodySendBecomeSelectedToChild(oself, obj, HUM_MANUAL);
+	    }
+	    slot += sizeof(dword);
+	} while (--i);
+
+	if (!--orig.GBCDP_repetitions)
+	    break;
+
+	/* the increments incremented */
+	cd->GBCDP_rotation = GrObjWWFAdd(cd->GBCDP_rotation,
+					 orig.GBCDP_rotation);
+	GrObjPDFAdd(&cd->GBCDP_move, &orig.GBCDP_move);
+	cd->GBCDP_skew.GOASD_degrees.GOSD_xDegrees =
+	    GrObjWWFAdd(cd->GBCDP_skew.GOASD_degrees.GOSD_xDegrees,
+			orig.GBCDP_skew.GOASD_degrees.GOSD_xDegrees);
+	cd->GBCDP_skew.GOASD_degrees.GOSD_yDegrees =
+	    GrObjWWFAdd(cd->GBCDP_skew.GOASD_degrees.GOSD_yDegrees,
+			orig.GBCDP_skew.GOASD_degrees.GOSD_yDegrees);
+	cd->GBCDP_scale.GOASD_scale.GOSD_xScale = GrObjWWFFromDWord(
+	    GrMulWWFixed(
+		GrObjWWFAsDWord(cd->GBCDP_scale.GOASD_scale.GOSD_xScale),
+		GrObjWWFAsDWord(orig.GBCDP_scale.GOASD_scale.GOSD_xScale)));
+	cd->GBCDP_scale.GOASD_scale.GOSD_yScale = GrObjWWFFromDWord(
+	    GrMulWWFixed(
+		GrObjWWFAsDWord(cd->GBCDP_scale.GOASD_scale.GOSD_yScale),
+		GrObjWWFAsDWord(orig.GBCDP_scale.GOASD_scale.GOSD_yScale)));
+    }
+
+    /* the handles of all the copies */
+    gs = @call oself::MSG_GB_CREATE_GSTATE();
+    dh.gstate = gs;
+    GrObjBodySendToSelectedGrObjs(oself,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES, &dh));
+    GrDestroyState(gs);
+
+    if (gtp.GTP_optBlock)
+	MemFree(gtp.GTP_optBlock);
+    VMUnlock(mh);
+    VMFree(file, header);
+
+    /* not busy before undo is accepted again: the unsuspend of the
+     * selected texts would end undo chains never started */
+    GBMarkNotBusy(oself);
+    GrObjGlobalUndoAcceptActions();
+}
+
+/***********************************************************************
+ *		Pasting the formats
+ ***********************************************************************/
+
+/*
+ * GrObjBodyParseGrObjTransferItem: every record of the GrObj format
+ * (file:header) made an object with the point as the selection center,
+ * handed to the paste call back; then the selection's handles drawn.
+ */
+static void
+GrObjBodyParseGrObjTransferItem(optr body, VMFileHandle file,
+				VMBlockHandle header,
+				const PointDWFixed *point)
+{
+    GrObjTransferParams gtp;
+    const byte *h;
+    MemHandle mh;
+    word n, slot;
+    optr obj;
+    GStateHandle gs;
+    struct { GStateHandle gstate; } dh;
+
+    GBMarkBusy(body);
+
+    h = VMLock(file, header, &mh);
+    n = (word) (((const GrObjTransferBlockHeaderDOS16 *) h)->
+					GOTBH_meta.VMCT_count -
+		GOTBH_BRANCHES);
+
+    memset(&gtp, 0, sizeof(gtp));
+    SetupGTP(body, file, header, &gtp);
+    slot = GOTBH_SIZE;
+    gtp.GTP_selectionCenterDOCUMENT = *point;
+
+    for (; n; n--) {
+	memcpy(&gtp.GTP_id, h + slot, sizeof(dword));
+	obj = GrObjParseOneGrObj(body, &gtp, MSG_GB_INSTANTIATE_GROBJ);
+	GrObjBodyCallPasteCallBack(body, obj);
+	slot += sizeof(dword);
+    }
+
+    if (gtp.GTP_optBlock)
+	MemFree(gtp.GTP_optBlock);
+    VMUnlock(mh);
+
+    gs = @call body::MSG_GB_CREATE_GSTATE();
+    dh.gstate = gs;
+    GrObjBodySendToSelectedGrObjs(body,
+		&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES, &dh));
+    GrDestroyState(gs);
+
+    GBMarkNotBusy(body);
+}
+
+static word
+GrObjBodyParseGrObjTransferItemFormat(optr body, VMFileHandle file,
+		VMBlockHandle chain, word extra1, word extra2, void *data)
+{
+    (void) extra1;
+    (void) extra2;
+    GrObjBodyParseGrObjTransferItem(body, file, chain,
+				    (const PointDWFixed *) data);
+    return 0;
+}
+
+static word
+GrObjBodyParseBitmapTransferItem(optr body, VMFileHandle file,
+		VMBlockHandle chain, word extra1, word extra2, void *data)
+{
+    (void) extra1;
+    (void) extra2;
+    GrObjBodyImportHugeBitmap(body, file, chain,
+			      (const PointDWFixed *) data);
+    return 0;
+}
+
+static word
+GrObjBodyParseGStringTransferItem(optr body, VMFileHandle file,
+		VMBlockHandle chain, word extra1, word extra2, void *data)
+{
+    PointDWFixed p = *(const PointDWFixed *) data;
+
+    (void) extra1;
+    (void) extra2;
+    GrObjBodyParseGString(body, file, chain, &p);
+    return 0;
+}
+
+/*
+ * GrObjBodyPasteTextTransferItem: a text object of the text format's
+ * size (extra1, extra2; 5 x 2 inches if no width) centered on the
+ * paste point, the text pasted into its ward; created as a whole (no
+ * undo actions of its own), then handed to the paste call back.
+ */
+static word
+GrObjBodyPasteTextTransferItem(optr body, VMFileHandle file,
+		VMBlockHandle chain, word extra1, word extra2, void *data)
+{
+    GrObjInitializeData init;
+    word width = extra1, height = extra2;
+    optr guardian, ward;
+    sdword d;
+
+    ECGrObjBodyCheckLMemObject(body);
+
+    init.GOID_position = *(const PointDWFixed *) data;
+    if (!width) {
+	width = GROBJ_DEFAULT_TEXT_WIDTH;
+	height = GROBJ_DEFAULT_TEXT_HEIGHT;
+    }
+
+    /* the dimensions; the center made the upper left */
+    init.GOID_width.WWF_int = (sword) width;
+    init.GOID_width.WWF_frac = 0;
+    init.GOID_height.WWF_int = (sword) height;
+    init.GOID_height.WWF_frac = 0;
+    d = (sdword) (word) (width >> 1);
+    init.GOID_position.PDF_x.DWF_int =
+	(sdword) ((dword) init.GOID_position.PDF_x.DWF_int - (dword) d);
+    d = (sdword) (word) (height >> 1);
+    init.GOID_position.PDF_y.DWF_int =
+	(sdword) ((dword) init.GOID_position.PDF_y.DWF_int - (dword) d);
+
+    guardian = @call body::MSG_GB_INSTANTIATE_GROBJ(&MultTextGuardianClass);
+
+    /* undone by deleting it: nothing else into the undo chain */
+    GrObjGlobalUndoIgnoreActions();
+
+    @send guardian::MSG_GO_INITIALIZE(&init);
+
+    /* the text object pastes itself */
+    ward = @call guardian::MSG_GOVG_GET_VIS_WARD_OD();
+    @send ward::MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT(chain, file,
+		0, TEXT_ADDRESS_PAST_END, 0);
+
+    @send guardian::MSG_GO_NOTIFY_GROBJ_VALID();
+
+    GrObjGlobalUndoAcceptActions();
+
+    GrObjBodyCallPasteCallBack(body, guardian);
+    return 0;
+}
+
+static GrObjTransferFormatFunc *const
+StandardPasteTransferItemFormatRoutineTable[GROBJ_BIG_FOUR_FORMATS] = {
+    GrObjBodyParseGrObjTransferItemFormat,
+    GrObjBodyParseBitmapTransferItem,
+    GrObjBodyPasteTextTransferItem,
+    GrObjBodyParseGStringTransferItem
+};
+
+/*
+ * GrObjBodyPasteCommon: the clipboard item (flags: CIF_QUICK or not) in
+ * the first of the big four formats it has pasted at *point, then the
+ * handles of the selection drawn.
+ */
+static void
+GrObjBodyPasteCommon(optr body, word flags, const PointDWFixed *point)
+{
+    ClipboardQueryArgs q;
+    word result;
+    GStateHandle gs;
+    struct { GStateHandle gstate; } dh;
+    Boolean notFound;
+
+    ClipboardQueryItem(flags, &q);
+    if (q.CQA_numFormats) {
+	notFound = GrObjBodyCallTransferItemFormatRoutine(body,
+		FileFromTransferBlockID(q.CQA_header),
+		BlockFromTransferBlockID(q.CQA_header),
+		BigFourTransferItemFormatTable, GROBJ_BIG_FOUR_FORMATS,
+		StandardPasteTransferItemFormatRoutineTable,
+		(void *) point, &result);
+	if (!notFound) {
+	    /* the handles of all the new objects */
+	    gs = @call body::MSG_GB_CREATE_GSTATE();
+	    dh.gstate = gs;
+	    GrObjBodySendToSelectedGrObjs(body,
+			&GROBJ_MESSAGE_NO_REPLY(MSG_GO_DRAW_HANDLES, &dh));
+	    GrDestroyState(gs);
+	}
+    }
+    ClipboardDoneWithItem(q.CQA_header);
+}
+
+/***********************************************************************
+ *		Paste point, window center
+ ***********************************************************************/
+
+Boolean
+GrObjBodyGetPastePoint(optr body, PointDWFixed *point)
+{
+    GrObjBodyInstance *bi = BodyInstOf(body);
+    GStateHandle gs;
+    RectDWord wr;
+    RectDWFixed fr;
+
+    *point = bi->GBI_interestingPoint;
+    gs = bi->GBI_graphicsState;
+    if (!gs)
+	return TRUE;
+
+    GrGetWinBoundsDWord(gs, &wr);
+    fr.RDWF_left.DWF_int = wr.RD_left;
+    fr.RDWF_right.DWF_int = wr.RD_right;
+    fr.RDWF_top.DWF_int = wr.RD_top;
+    fr.RDWF_bottom.DWF_int = wr.RD_bottom;
+    fr.RDWF_left.DWF_frac = 0;
+    fr.RDWF_right.DWF_frac = 0;
+    fr.RDWF_top.DWF_frac = 0;
+    fr.RDWF_bottom.DWF_frac = 0;
+    if (GrObjGlobalIsPointDWFixedInsideRectDWFixed(&fr, point))
+	return TRUE;
+
+    /* not in the window: its center */
+    (void) GrObjBodyGetWinCenter(body, point);
+    return FALSE;
+}
+
+void
+GrObjBodySendBecomeSelectedToChild(optr body, optr child,
+				   HandleUpdateMode hum)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    (void) body;
+    @send child::MSG_GO_BECOME_SELECTED(hum);
+}
+
+/*
+ * The center with no fraction: GrObjs with a .5 in their center draw a
+ * little odd (one pixel hitches in the edges of rectangles rotated 45
+ * degrees); this helps duplicating, pasting and creating polygons and
+ * stars.
+ */
+Boolean
+GrObjBodyGetWinCenter(optr body, PointDWFixed *center)
+{
+    GStateHandle gs = BodyInstOf(body)->GBI_graphicsState;
+    RectDWord wr;
+    dword s;
+
+    if (!gs)
+	return TRUE;
+
+    GrGetWinBoundsDWord(gs, &wr);
+    s = (dword) wr.RD_left + (dword) wr.RD_right;
+    center->PDF_x.DWF_int = (sdword) ((s >> 1) | (s & 0x80000000u));
+    s = (dword) wr.RD_top + (dword) wr.RD_bottom;
+    center->PDF_y.DWF_int = (sdword) ((s >> 1) | (s & 0x80000000u));
+    center->PDF_x.DWF_frac = 0;
+    center->PDF_y.DWF_frac = 0;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GrObjParseOneGrObj, GrObjReadEntryPointRelocation
+ ***********************************************************************
+ * (The asm borrowed stack space around MSG_GO_REPLACE_WITH_TRANSFER, a
+ * possibly deep recursion through groups: Port32 threads have big
+ * stacks.)
+ */
+optr
+GrObjParseOneGrObj(optr parent, GrObjTransferParams *gtp,
+		   Message instantiateMsg)
+{
+    GrObjEntryPointRelocation epr;
+    ClassStruct *cls;
+    const byte *p;
+    MemHandle mh;
+    word offset;
+    optr obj;
+
+    if (!(word) gtp->GTP_id) {
+	/* a VM block: a group's child (VMLinkAndGrObjRelocation) or the
+	 * head of a tree */
+	const VMChainLink *link;
+
+	p = VMLock(gtp->GTP_vmFile, (VMBlockHandle) (gtp->GTP_id >> 16),
+		   &mh);
+	link = (const VMChainLink *) p;
+	offset = (link->VMC_next == VM_CHAIN_TREE) ?
+		 (word) sizeof(VMChainTree) :
+		 (word) offsetof(VMLinkAndGrObjRelocation, VMLAGOR_relocation);
+	memcpy(&epr, p + offset, sizeof(epr));
+	cls = GrObjReadEntryPointRelocation(&epr);
+	VMUnlock(mh);
+	offset += sizeof(GrObjEntryPointRelocation);
+    } else {
+	/* a DB item */
+	p = DBLockUngrouped(gtp->GTP_vmFile, gtp->GTP_id);
+	memcpy(&epr, p, sizeof(epr));
+	cls = GrObjReadEntryPointRelocation(&epr);
+	DBUnlock((void *) p);
+	offset = sizeof(GrObjEntryPointRelocation);
+    }
+    gtp->GTP_curPos = offset;
+
+    obj = @call parent::{MSG_GB_INSTANTIATE_GROBJ}(instantiateMsg)(cls);
+
+    /* (could recurse a lot) */
+    @send obj::MSG_GO_REPLACE_WITH_TRANSFER(gtp);
+    return obj;
+}
+
+ClassStruct *
+GrObjReadEntryPointRelocation(const GrObjEntryPointRelocation *epr)
+{
+    EntryPointRelocation r;
+    ClassStruct *cls;
+
+    r = epr->GOEPR_fullRelocation;
+    cls = ObjRelocateEntryPoint(&r);
+    if (cls)
+	return cls;
+
+    /* the geode is gone (freed): the leaf grobj class */
+    memcpy(r.EPR_geodeName, "grobj   ", GEODE_NAME_SIZE);
+    r.EPR_entryNumber = epr->GOEPR_grObjEntryPoint;
+    return ObjRelocateEntryPoint(&r);
+}
+
+/***********************************************************************
+ *		GenerateTransferItem
+ ***********************************************************************/
+VMBlockHandle
+GenerateTransferItem(optr body, const PointDWFixed *origin,
+		     VMFileHandle file)
+{
+    VMBlockHandle block, chain;
+    ClipboardItemHeader *cih;
+    MemHandle mh, strings;
+    const TCHAR *name;
+    word size, width = 0, height = 0;
+    PointDWFixed o = *origin;
+
+    /* the point into the body's instance data */
+    BodyInstOf(body)->GBI_interestingPoint = o;
+
+    block = VMAlloc(file, sizeof(ClipboardItemHeader), 0);
+    cih = VMLock(file, block, &mh);
+    VMDirty(mh);
+    memset(cih, 0, sizeof(*cih));
+    cih->CIH_sourceID = body;
+    cih->CIH_owner = body;
+    cih->CIH_formatCount = 0;
+
+    /* the scrap's name */
+    strings = OptrToHandle(@unnamedGrObjString);
+    (void) MemLock(strings);
+    name = LMemDeref(@unnamedGrObjString);
+    size = LMemGetChunkSizePtr(name);
+    if (size > sizeof(cih->CIH_name))
+	size = sizeof(cih->CIH_name);
+    memcpy(cih->CIH_name, name, size);
+    MemUnlock(strings);
+
+    /* the GrObj format */
+    chain = @call body::MSG_GB_CREATE_GROBJ_TRANSFER_FORMAT(&o, file);
+    cih = MemDeref(mh);
+    cih->CIH_formats[0].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(chain);
+    cih->CIH_formats[0].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_GROBJ);
+    cih->CIH_formatCount++;
+
+    /* the gstring format if it can be had */
+    chain = @call body::MSG_GB_CREATE_GSTRING_TRANSFER_FORMAT(&o, file,
+							       &width,
+							       &height);
+    cih = MemDeref(mh);
+    if (chain) {
+	cih->CIH_formats[1].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(chain);
+	cih->CIH_formats[1].CIFI_format =
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					    CIF_GRAPHICS_STRING);
+	cih->CIH_formatCount++;
+	cih->CIH_formats[1].CIFI_extra1 = width;
+	cih->CIH_formats[1].CIFI_extra2 = height;
+    }
+
+    VMDirty(mh);
+    VMUnlock(mh);
+    return block;
+}
+
+/***********************************************************************
+ *		GrObjBodyDelete
+ ***********************************************************************/
+@extern method GrObjBodyClass, MSG_META_DELETE
+{
+    (void) pself;
+    GBMarkBusy(oself);
+    @call oself::MSG_GB_DELETE_SELECTED_GROBJS();
+    GBMarkNotBusy(oself);
+}
+
+/***********************************************************************
+ *		The paste call back
+ ***********************************************************************/
+void
+GrObjBodySetPasteCallBack(optr body, optr od, Message msg)
+{
+    GrObjBodyPasteCallBackStruct *cb;
+
+    ECGrObjBodyCheckLMemObject(body);
+    cb = ObjVarAddData(body, ATTR_GB_PASTE_CALL_BACK,
+		       sizeof(GrObjBodyPasteCallBackStruct));
+    cb->GOBPCBS_message = msg;
+    cb->GOBPCBS_optr = od;
+}
+
+void
+GrObjBodyClearPasteCallBack(optr body)
+{
+    ECGrObjBodyCheckLMemObject(body);
+    (void) ObjVarDeleteData(body, ATTR_GB_PASTE_CALL_BACK);
+}
+
+void
+GrObjBodyCallPasteCallBack(optr body, optr newObj)
+{
+    GrObjBodyPasteCallBackStruct *cb;
+    Message msg;
+    optr od;
+
+    ECGrObjBodyCheckLMemObject(body);
+    cb = ObjVarFindData(body, ATTR_GB_PASTE_CALL_BACK);
+    if (!cb) {
+	@call body::MSG_GB_STANDARD_PASTE_CALL_BACK(newObj);
+	return;
+    }
+    msg = cb->GOBPCBS_message;
+    od = cb->GOBPCBS_optr;
+    @send od::{MSG_GB_STANDARD_PASTE_CALL_BACK}(msg)(newObj);
+}
+
+/* added, drawn and selected without handles (other pasted objects might
+ * trounce them) */
+@extern method GrObjBodyClass, MSG_GB_STANDARD_PASTE_CALL_BACK
+{
+    (void) pself;
+    @call oself::MSG_GB_ADD_GROBJ_THEN_DRAW(grobjOD,
+		GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    GrObjBodySendBecomeSelectedToChild(oself, grobjOD, HUM_MANUAL);
+}

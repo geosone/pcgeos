@@ -35,6 +35,7 @@ int KObjHptr(optr obj1, MemHandle other);
 int KObjVarData(optr obj1, optr obj2, optr plain);
 int KObjInstantiate(MemHandle block);
 int KObjClassed(optr mid, optr plain);
+int KObjCallClass(MemHandle block);
 void KObjSendFree(optr o);
 ClassStruct *KObjClassOf(optr o);
 int KObjCompLayout(optr tree, optr a, optr c);
@@ -234,6 +235,8 @@ int main(void)
     fails += KObjInstantiate(objects);
     Validate(objects);
     fails += KObjClassed(obj1, plain);
+    fails += KObjCallClass(objects);
+    Validate(objects);
     fails += KObjComposite(tree, la, lb, lc);
     fails += KObjGCNSystem(la, lb, lc);
     fails += KObjGCNObject(tree, la, lb);

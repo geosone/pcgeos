@@ -1,0 +1,399 @@
+/*
+ * pointerUtils.goc -- after pointerUtils.asm: the utilities of the
+ * pointer tools and of the interactive manipulations of grobjects: the
+ * ATTR_GO_OBJ_MANIP_DATA variable data (the original mouse point, the
+ * action object, the handles and angles of a resize or rotate), the
+ * mouse, resize and rotate deltas sent to the action object or the
+ * selection, and the clean up after an END_SELECT.
+ */
+@include "grobjInt.goh"
+
+static void PointerCalcMouseDelta(optr obj, const GrObjMouseData *mouse,
+				  PointDWFixed *delta);
+static Boolean PointerSendToActionGrObjOnStack(optr obj, Message msg,
+					       void *frame, word size);
+static Boolean PointerCalcLineAngle(optr obj, const PointDWFixed *src,
+				    const PointDWFixed *point,
+				    WWFixed *angle);
+static WWFixed PointerCalcCenterAnchorAngleDelta(optr obj,
+						 const PointDWFixed *point);
+static WWFixed PointerCalcOppositeAnchorAngleDelta(optr obj,
+						const PointDWFixed *point);
+
+/***********************************************************************
+ *		PointerGetObjManipVarData
+ ***********************************************************************
+ * ATTR_GO_OBJ_MANIP_DATA of obj, made (zeroed) if missing.  TRUE: it
+ * existed already.  *data is invalid after anything that may move the
+ * block.
+ */
+Boolean
+PointerGetObjManipVarData(optr obj, GrObjObjManipData **data)
+{
+    GrObjObjManipData *d;
+
+    ECGrObjCheckLMemObject(obj);
+    d = ObjVarFindData(obj, ATTR_GO_OBJ_MANIP_DATA);
+    if (d != NULL) {
+	*data = d;
+	return TRUE;
+    }
+    d = ObjVarAddData(obj, ATTR_GO_OBJ_MANIP_DATA,
+		      sizeof(GrObjObjManipData));
+    memset(d, 0, sizeof(GrObjObjManipData));
+    *data = d;
+    return FALSE;
+}
+
+/* GOOMD_actionGrObj of obj (NullOptr: none) */
+static optr
+PointerGetActionGrObj(optr obj)
+{
+    GrObjObjManipData *d;
+    optr action;
+
+    PointerGetObjManipVarData(obj, &d);
+    action = d->GOOMD_actionGrObj;
+    if (OptrToHandle(action) == NullHandle)
+	return NullOptr;
+    return action;
+}
+
+/***********************************************************************
+ *		PointerSetOrigMousePt
+ ***********************************************************************/
+void
+PointerSetOrigMousePt(optr obj, const PointDWFixed *point)
+{
+    GrObjObjManipData *d;
+
+    ECGrObjCheckLMemObject(obj);
+    /* PointerSetPointDWFixedInVarData */
+    PointerGetObjManipVarData(obj, &d);
+    d->GOOMD_origMousePt = *point;
+}
+
+/***********************************************************************
+ *		PointerCalcMouseDelta
+ ***********************************************************************
+ * The current mouse position minus GOOMD_origMousePt (48-bit
+ * subtraction) into *delta.
+ */
+static void
+PointerCalcMouseDelta(optr obj, const GrObjMouseData *mouse,
+		      PointDWFixed *delta)
+{
+    GrObjObjManipData *d;
+
+    ECGrObjCheckLMemObject(obj);
+    PointerGetObjManipVarData(obj, &d);
+    *delta = mouse->GOMD_point;
+    GrObjPDFSub(delta, &d->GOOMD_origMousePt);
+}
+
+/*
+ * CreateMouseDeltaStackFrame: a GrObjMouseData with the gstate and the
+ * GrObjFunctionsActive of *mouse and the mouse delta as its point (the
+ * asm left the button info and the UI functions undefined: zero here).
+ */
+static void
+PointerCreateMouseDeltaFrame(optr obj, const GrObjMouseData *mouse,
+			     GrObjMouseData *frame)
+{
+    memset(frame, 0, sizeof(*frame));
+    frame->GOMD_gstate = mouse->GOMD_gstate;
+    frame->GOMD_goFA = mouse->GOMD_goFA;
+    PointerCalcMouseDelta(obj, mouse, &frame->GOMD_point);
+}
+
+/***********************************************************************
+ *		PointerSendMouseDelta
+ ***********************************************************************
+ * The mouse delta from GOOMD_origMousePt with msg to the action object
+ * or, without one, to every selected object (all of them work on the
+ * same frame, as the asm's OCCT_DONT_SAVE_PARAMS).
+ */
+void
+PointerSendMouseDelta(optr obj, Message msg, GrObjMouseData *mouseData)
+{
+    GrObjMouseData frame;
+
+    ECGrObjCheckLMemObject(obj);
+    PointerCreateMouseDeltaFrame(obj, mouseData, &frame);
+    if (!PointerSendToActionGrObjOnStack(obj, msg, &frame, sizeof(frame)))
+	GrObjSendToSelectedGrObjsShareData(obj,
+				&GROBJ_MESSAGE_NO_REPLY(msg, &frame));
+}
+
+/***********************************************************************
+ *		PointerStoreCenter
+ ***********************************************************************/
+void
+PointerStoreCenter(optr pointer, const PointDWFixed *mouse)
+{
+    ObjectTransform *ot;
+
+    ECPointerCheckLMemObject(pointer);
+    EC_ERROR_IF(!GrObjInstOf(pointer)->GOI_normalTransform,
+		NORMAL_TRANSFORM_DOESNT_EXIST);
+    ot = GrObjNormalTransformOf(pointer);
+    ot->OT_center = *mouse;
+}
+
+/***********************************************************************
+ *		PointerEndCleanUp
+ ***********************************************************************
+ * After an END_SELECT or END_MOVE_COPY: no action modes, the mouse
+ * released, the manipulation data gone.
+ */
+void
+PointerEndCleanUp(optr obj)
+{
+    ECGrObjCheckLMemObject(obj);
+    ObjMarkDirty(obj);
+    GrObjInstOf(obj)->GOI_actionModes = 0;
+    @call obj::MSG_GO_RELEASE_MOUSE();
+    ObjVarDeleteData(obj, ATTR_GO_OBJ_MANIP_DATA);
+}
+
+/***********************************************************************
+ *		PointerSendToActionGrObj
+ ***********************************************************************
+ * m to GOOMD_actionGrObj (sent, MF_FIXUP_DS).  TRUE: sent.
+ */
+Boolean
+PointerSendToActionGrObj(optr obj, const GrObjMessage *m)
+{
+    optr action;
+
+    ECGrObjCheckLMemObject(obj);
+    action = PointerGetActionGrObj(obj);
+    if (action == NullOptr)
+	return FALSE;
+    CObjMessageP(MF_FIXUP_DS, action, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, NULL, 0);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PointerSendToActionGrObjOnStack
+ ***********************************************************************
+ * msg with the frame (size bytes, MF_STACK) called on the action
+ * object, which may change the frame.  TRUE: sent.
+ */
+static Boolean
+PointerSendToActionGrObjOnStack(optr obj, Message msg, void *frame,
+				word size)
+{
+    optr action;
+
+    ECGrObjCheckLMemObject(obj);
+    action = PointerGetActionGrObj(obj);
+    if (action == NullOptr)
+	return FALSE;
+    CObjMessageP(MF_FIXUP_DS | MF_STACK | MF_CALL, action, msg, frame,
+		 size, NULL, 0);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PointerSendResizeDelta
+ ***********************************************************************
+ * The mouse delta as a GrObjResizeMouseData (anchor: the opposite
+ * handle, none with GOFA_FROM_CENTER) to the action object only.
+ */
+void
+PointerSendResizeDelta(optr obj, Message msg, GrObjMouseData *mouseData)
+{
+    GrObjResizeMouseData frame;
+    GrObjObjManipData *d;
+    GrObjHandleSpecification anchor;
+
+    ECGrObjCheckLMemObject(obj);
+    memset(&frame, 0, sizeof(frame));
+    frame.GORSMD_gstate = mouseData->GOMD_gstate;
+    frame.GORSMD_goFA = mouseData->GOMD_goFA;
+    PointerCalcMouseDelta(obj, mouseData, &frame.GORSMD_point);
+    PointerGetObjManipVarData(obj, &d);
+    anchor = d->GOOMD_oppositeHandle;
+    if (frame.GORSMD_goFA & GOFA_FROM_CENTER)
+	anchor = 0;
+    frame.GORSMD_anchor = anchor;
+    frame.GORSMD_grabbed = d->GOOMD_grabbedHandle;
+    PointerSendToActionGrObjOnStack(obj, msg, &frame, sizeof(frame));
+}
+
+/***********************************************************************
+ *		PointerSetResizeInfo
+ ***********************************************************************/
+void
+PointerSetResizeInfo(optr obj, GrObjHandleSpecification grabbed)
+{
+    GrObjObjManipData *d;
+
+    ECGrObjCheckLMemObject(obj);
+    PointerGetObjManipVarData(obj, &d);
+    d->GOOMD_grabbedHandle = grabbed;
+    d->GOOMD_oppositeHandle = (GrObjHandleSpecification)
+	(~grabbed & (GOHS_HANDLE_LEFT | GOHS_HANDLE_TOP |
+		     GOHS_HANDLE_RIGHT | GOHS_HANDLE_BOTTOM));
+}
+
+/***********************************************************************
+ *		PointerSendRotateDelta
+ ***********************************************************************
+ * The rotation since the start (about the center, or about the opposite
+ * anchor with GOFA_ABOUT_OPPOSITE) as a GrObjRotateMouseData to the
+ * action object or, without one, to the selected objects.
+ */
+void
+PointerSendRotateDelta(optr obj, Message msg, GrObjMouseData *mouseData)
+{
+    GrObjRotateMouseData frame;
+    GrObjObjManipData *d;
+
+    ECPointerCheckLMemObject(obj);
+    memset(&frame, 0, sizeof(frame));
+    frame.GORMD_goFA = mouseData->GOMD_goFA;
+    frame.GORMD_gstate = mouseData->GOMD_gstate;
+    if (!(mouseData->GOMD_goFA & GOFA_ABOUT_OPPOSITE)) {
+	frame.GORMD_degrees = PointerCalcCenterAnchorAngleDelta(obj,
+						&mouseData->GOMD_point);
+	frame.GORMD_anchor = 0;
+    } else {
+	frame.GORMD_degrees = PointerCalcOppositeAnchorAngleDelta(obj,
+						&mouseData->GOMD_point);
+	PointerGetObjManipVarData(obj, &d);
+	frame.GORMD_anchor = d->GOOMD_oppositeHandle;
+    }
+    if (!PointerSendToActionGrObjOnStack(obj, msg, &frame, sizeof(frame)))
+	GrObjSendToSelectedGrObjs(obj,
+				  &GROBJ_MESSAGE_NO_REPLY(msg, &frame));
+}
+
+/***********************************************************************
+ *		PointerSetRotateInfo
+ ***********************************************************************
+ * The center of the action object (GOOMD_origMousePt) and the angle to
+ * the mouse from it, the anchor opposite the grabbed handle and the
+ * angle to the mouse from that.
+ */
+void
+PointerSetRotateInfo(optr pointer, const PointDWFixed *mouse,
+		     GrObjHandleSpecification grabbed)
+{
+    PointDWFixed center;
+    GrObjHandleAnchorData had;
+    GrObjObjManipData *d;
+    GrObjHandleSpecification opposite;
+    WWFixed angle = {0, 0};
+    optr action;
+    Boolean failed;
+
+    ECPointerCheckLMemObject(pointer);
+    memset(&center, 0, sizeof(center));
+    action = PointerGetActionGrObj(pointer);
+    if (action != NullOptr)
+	@call action::MSG_GO_GET_CENTER(&center);
+    PointerSetOrigMousePt(pointer, &center);
+
+    PointerGetObjManipVarData(pointer, &d);
+    center = d->GOOMD_origMousePt;
+    failed = PointerCalcLineAngle(pointer, &center, mouse, &angle);
+    EC_ERROR_IF(failed, BAD_POINTER_LINE_ANGLE_CALCULATION);
+    (void) failed;
+    PointerGetObjManipVarData(pointer, &d);
+    d->GOOMD_initialAngle = angle;
+    opposite = (GrObjHandleSpecification)
+	(~grabbed & (GOHS_HANDLE_LEFT | GOHS_HANDLE_TOP |
+		     GOHS_HANDLE_RIGHT | GOHS_HANDLE_BOTTOM));
+    d->GOOMD_oppositeHandle = opposite;
+
+    memset(&had, 0, sizeof(had));
+    had.GOHAD_handle = opposite;
+    action = PointerGetActionGrObj(pointer);
+    if (action != NullOptr)
+	@call action::MSG_GO_GET_ANCHOR_DOCUMENT(&had);
+    PointerGetObjManipVarData(pointer, &d);
+    d->GOOMD_oppositeAnchor = had.GOHAD_anchor;
+
+    failed = PointerCalcLineAngle(pointer, &had.GOHAD_anchor, mouse,
+				  &angle);
+    EC_ERROR_IF(failed, BAD_POINTER_LINE_ANGLE_CALCULATION);
+    PointerGetObjManipVarData(pointer, &d);
+    d->GOOMD_oppositeInitialAngle = angle;
+}
+
+/***********************************************************************
+ *		PointerCalcLineAngle
+ ***********************************************************************
+ * The angle of the line from *src (a point of the var data) to *point,
+ * the integer parts only.  TRUE: no angle (a delta does not fit in a
+ * word, or GrObjCalcLineAngle failed); *angle unchanged.
+ */
+static Boolean
+PointerCalcLineAngle(optr obj, const PointDWFixed *src,
+		     const PointDWFixed *point, WWFixed *angle)
+{
+    sdword dx, dy;
+
+    ECPointerCheckLMemObject(obj);
+    dx = (sdword) ((dword) point->PDF_x.DWF_int -
+		   (dword) src->PDF_x.DWF_int);
+    if (dx != (sword) dx)
+	return TRUE;
+    dy = (sdword) ((dword) point->PDF_y.DWF_int -
+		   (dword) src->PDF_y.DWF_int);
+    if (dy != (sword) dy)
+	return TRUE;
+    return GrObjCalcLineAngle(0, 0, (sword) dx, (sword) dy, angle);
+}
+
+/***********************************************************************
+ *		PointerCalcCenterAnchorAngleDelta
+ ***********************************************************************
+ * The angle from GOOMD_origMousePt to *point minus GOOMD_initialAngle
+ * (0 if there is no angle).
+ */
+static WWFixed
+PointerCalcCenterAnchorAngleDelta(optr obj, const PointDWFixed *point)
+{
+    GrObjObjManipData *d;
+    PointDWFixed src;
+    WWFixed angle = {0, 0};
+
+    ECPointerCheckLMemObject(obj);
+    PointerGetObjManipVarData(obj, &d);
+    src = d->GOOMD_origMousePt;
+    if (PointerCalcLineAngle(obj, &src, point, &angle)) {
+	angle.WWF_int = 0;
+	angle.WWF_frac = 0;
+	return angle;
+    }
+    PointerGetObjManipVarData(obj, &d);
+    return GrObjWWFSub(angle, d->GOOMD_initialAngle);
+}
+
+/***********************************************************************
+ *		PointerCalcOppositeAnchorAngleDelta
+ ***********************************************************************
+ * The same from GOOMD_oppositeAnchor and GOOMD_oppositeInitialAngle.
+ */
+static WWFixed
+PointerCalcOppositeAnchorAngleDelta(optr obj, const PointDWFixed *point)
+{
+    GrObjObjManipData *d;
+    PointDWFixed src;
+    WWFixed angle = {0, 0};
+
+    ECPointerCheckLMemObject(obj);
+    PointerGetObjManipVarData(obj, &d);
+    src = d->GOOMD_oppositeAnchor;
+    if (PointerCalcLineAngle(obj, &src, point, &angle)) {
+	angle.WWF_int = 0;
+	angle.WWF_frac = 0;
+	return angle;
+    }
+    PointerGetObjManipVarData(obj, &d);
+    return GrObjWWFSub(angle, d->GOOMD_oppositeInitialAngle);
+}

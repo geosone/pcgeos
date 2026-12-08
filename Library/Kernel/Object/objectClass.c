@@ -147,6 +147,32 @@ void *CObjCallSuperP(ClassStruct *superOf, optr dest, Message message,
     return reply;
 }
 
+/*
+ * CObjCallClassP: the asm's ObjCallClassNoLock: the message handled by
+ * `cls' (or the first class above it with a method for it) for `dest',
+ * whatever the object's own class; its master parts are built as
+ * needed.  The object's block may be locked by the caller (a lock
+ * more is taken).  Thread and process destinations (no chunk) run the
+ * class as well.
+ */
+void *CObjCallClassP(ClassStruct *cls, optr dest, Message message,
+		     const void *params, dword paramSize,
+		     void *reply, dword replySize)
+{
+    Handle h = OptrToHandle(dest);
+    int isObj = OptrToChunk(dest) != 0 &&
+		HandleEntryOf(h)->HE_type == HT_MEM;
+
+    (void) paramSize;
+    (void) replySize;
+    if (isObj)
+	MemLock(h);
+    ObjCallClassLow(cls, dest, isObj, message, params, reply);
+    if (isObj)
+	MemUnlock(h);
+    return reply;
+}
+
 /* The object with the master part at `masterOffset' (0: the chunk). */
 void *ObjDeref(optr obj, word masterOffset)
 {

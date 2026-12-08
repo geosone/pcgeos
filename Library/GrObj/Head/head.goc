@@ -1,0 +1,442 @@
+/*
+ * head.goc -- after head.asm: GrObjHeadClass, the object above the
+ * bodies of an application that knows the current tool and the current
+ * body, and owns the floater (the object of the current tool's class,
+ * in a block of its own, that handles the mouse while creating).
+ *
+ * The asm's GrObjHeadMessageToFloater (make sure there is a floater,
+ * then ObjMessage to it; zero flag set: no floater) is
+ * GrObjHeadGetFloater here: the callers @call/@send to the optr it
+ * returns, NullOptr meaning no floater.
+ */
+@include "grobjInt.goh"
+
+static void GrObjHeadCreateFloater(optr oself, ClassStruct *floaterClass,
+				   word initData);
+
+/***********************************************************************
+ *		ECGrObjHeadCheckLMemObject
+ ***********************************************************************/
+#if ERROR_CHECK
+static void
+ECGrObjHeadCheckLMemObject(optr oself)
+{
+    ECCheckLMemObject(oself);
+    EC_ERROR_IF(!ObjIsObjectInClass(oself, &GrObjHeadClass),
+		OBJECT_NOT_OF_CORRECT_CLASS);
+}
+#else
+#define ECGrObjHeadCheckLMemObject(o)
+#endif
+
+/***********************************************************************
+ *		GrObjHeadBuild
+ ***********************************************************************
+ * The desired superclass: VisEmptyClass.
+ */
+@extern method GrObjHeadClass, MSG_META_RESOLVE_VARIANT_SUPERCLASS
+{
+    (void) pself;
+    (void) oself;
+    (void) MasterOffset;
+    return (ClassStruct *) &VisEmptyClass;
+}
+
+/***********************************************************************
+ *		GrObjHeadSendNotifyCurrentTool
+ ***********************************************************************
+ * The current tool to the GCN list of the tool controllers.
+ * Kept quirk: the block is used without checking the allocation.
+ */
+@extern method GrObjHeadClass, MSG_GH_SEND_NOTIFY_CURRENT_TOOL
+{
+    ClassStruct *toolClass = pself->GH_currentTool;
+    word initData = pself->GH_initializeFloaterData;
+    GrObjNotifyCurrentTool *n;
+    MemHandle block;
+
+    (void) oself;
+    block = GrObjGlobalAllocNotifyBlock(sizeof(GrObjNotifyCurrentTool));
+    n = MemLock(block);
+    n->GONCT_toolClass = toolClass;
+    n->GONCT_specInitData = initData;
+    MemUnlock(block);
+
+    GrObjGlobalUpdateControllerLow(block,
+		GAGCNLT_APP_TARGET_NOTIFY_GROBJ_CURRENT_TOOL_CHANGE,
+		GWNT_GROBJ_CURRENT_TOOL_CHANGE);
+}
+
+/***********************************************************************
+ *		GrObjHeadGetCurrentTool
+ ***********************************************************************/
+@extern method GrObjHeadClass, MSG_GH_GET_CURRENT_TOOL
+{
+    (void) oself;
+    retVal->CTV_toolClass = pself->GH_currentTool;
+    retVal->CTV_grObjSpecificData = pself->GH_initializeFloaterData;
+    retVal->CTV_unused = 0;
+}
+
+/***********************************************************************
+ *		GrObjHeadCreateBlock
+ ***********************************************************************
+ * An object block run by the process's thread.
+ */
+static MemHandle
+GrObjHeadCreateBlock(void)
+{
+    return UserAllocObjBlock(ProcInfo(GeodeGetProcessHandle()));
+}
+
+/***********************************************************************
+ *		GrObjHeadSetBodyInFloaterBlock
+ ***********************************************************************
+ * The output of the floater's block (OLMBH_output) = body.
+ */
+static void
+GrObjHeadSetBodyInFloaterBlock(optr oself, optr body)
+{
+    MemHandle floaterBlock = OptrToHandle(HeadInstOf(oself)->GH_floater);
+    ObjLMemBlockHeader *h;
+
+    if (!floaterBlock)
+	return;
+    h = ObjLockObjBlock(floaterBlock);
+    h->OLMBH_output = body;
+    MemUnlock(floaterBlock);
+}
+
+/***********************************************************************
+ *		GrObjHeadGuaranteeFloater
+ ***********************************************************************
+ * A floater of the current tool class if there is none and a class.
+ */
+static void
+GrObjHeadGuaranteeFloater(optr oself)
+{
+    GrObjHeadInstance *head;
+
+    ECGrObjHeadCheckLMemObject(oself);
+    head = HeadInstOf(oself);
+    if (OptrToHandle(head->GH_floater))
+	return;
+    if (!head->GH_currentTool)
+	return;
+    GrObjHeadCreateFloater(oself, head->GH_currentTool,
+			   head->GH_initializeFloaterData);
+}
+
+/***********************************************************************
+ *		GrObjHeadMessageToFloater
+ ***********************************************************************
+ * The floater, created first if need be (GrObjHeadGuaranteeFloater);
+ * NullOptr if there is none (the asm's zero flag set: nothing sent).
+ */
+static optr
+GrObjHeadGetFloater(optr oself)
+{
+    ECGrObjHeadCheckLMemObject(oself);
+    GrObjHeadGuaranteeFloater(oself);
+    return HeadInstOf(oself)->GH_floater;
+}
+
+/***********************************************************************
+ *		GrObjHeadCallFloater
+ ***********************************************************************
+ * The event dispatched to the floater with MF_CALL.  Port32: the
+ * floater's reply is copied to reply/replySize (proto note 16).
+ * Kept quirk: without a floater the event goes to a null destination,
+ * as in the asm.
+ */
+@extern method GrObjHeadClass, MSG_GH_CALL_FLOATER
+{
+    (void) pself;
+    GrObjHeadGuaranteeFloater(oself);
+    MessageSetDestination(event, HeadInstOf(oself)->GH_floater);
+    (void) CMessageDispatchP(event, MF_CALL, reply, replySize);
+}
+
+/***********************************************************************
+ *		GrObjHeadClassedEventToFloater
+ ***********************************************************************
+ * The classed event to the floater with MSG_META_SEND_CLASSED_EVENT
+ * (TO_SELF).  The asm's handler was not dynamic so that
+ * GrObjHeadClassedEventToFloaterIfCurrentBody could call it as a
+ * routine: that is this routine.  No floater is created here.
+ * Kept quirk: without a floater the event is not freed.
+ */
+static void
+GrObjHeadClassedEventToFloater(optr oself, EventHandle event)
+{
+    optr floater = HeadInstOf(oself)->GH_floater;
+
+    if (!OptrToHandle(floater))
+	return;
+    @send floater::MSG_META_SEND_CLASSED_EVENT(event, TO_SELF);
+}
+
+@extern method GrObjHeadClass, MSG_GH_CLASSED_EVENT_TO_FLOATER
+{
+    (void) pself;
+    GrObjHeadClassedEventToFloater(oself, messageHandle);
+}
+
+/***********************************************************************
+ *		GrObjHeadGetCurrentBody
+ ***********************************************************************/
+static optr
+GrObjHeadGetCurrentBody(optr oself)
+{
+    ECGrObjHeadCheckLMemObject(oself);
+    return HeadInstOf(oself)->GH_currentBody;
+}
+
+/***********************************************************************
+ *		GrObjHeadClassedEventToFloaterIfCurrentBody
+ ***********************************************************************
+ * Only if bodyOD is the current body.
+ */
+@extern method GrObjHeadClass,
+	MSG_GH_CLASSED_EVENT_TO_FLOATER_IF_CURRENT_BODY
+{
+    (void) pself;
+    if (GrObjHeadGetCurrentBody(oself) != bodyOD)
+	return;
+    GrObjHeadClassedEventToFloater(oself, messageHandle);
+}
+
+/***********************************************************************
+ *		GrObjHeadFloaterFinishedCreate
+ ***********************************************************************
+ * The floater has created an object: it gets ready for the next one.
+ */
+@extern method GrObjHeadClass, MSG_GH_FLOATER_FINISHED_CREATE
+{
+    optr floater;
+
+    (void) pself;
+    floater = GrObjHeadGetFloater(oself);
+    if (OptrToHandle(floater))
+	@send floater::MSG_GO_REACTIVATE_CREATE();
+}
+
+/***********************************************************************
+ *		GrObjHeadActivateCreateFloater
+ ***********************************************************************
+ * MSG_GO_ACTIVATE_CREATE (ACF_NOTIFY) to the floater.
+ */
+static void
+GrObjHeadActivateCreateFloater(optr oself)
+{
+    optr floater;
+
+    ECGrObjHeadCheckLMemObject(oself);
+    floater = GrObjHeadGetFloater(oself);
+    if (OptrToHandle(floater))
+	@send floater::MSG_GO_ACTIVATE_CREATE(ACF_NOTIFY);
+}
+
+/***********************************************************************
+ *		GrObjHeadDestroyFloater
+ ***********************************************************************
+ * The floater's optr cleared, then MSG_GO_CLEAR_SANS_UNDO to it.
+ */
+static void
+GrObjHeadDestroyFloater(optr oself)
+{
+    GrObjHeadInstance *head;
+    optr floater;
+
+    ECGrObjHeadCheckLMemObject(oself);
+    head = HeadInstOf(oself);
+    floater = head->GH_floater;
+    head->GH_floater = NullOptr;
+    if (!OptrToHandle(floater))
+	return;
+    @send floater::MSG_GO_CLEAR_SANS_UNDO();
+}
+
+/***********************************************************************
+ *		GrObjHeadCreateFloater
+ ***********************************************************************
+ * The existing floater destroyed; with a class a new one in a new
+ * block, its block's output the current body, then
+ * MSG_GO_GROBJ_SPECIFIC_INITIALIZE (initData) and activated.
+ */
+static void
+GrObjHeadCreateFloater(optr oself, ClassStruct *floaterClass,
+		       word initData)
+{
+    optr floater;
+
+#if ERROR_CHECK
+    if (floaterClass) {
+	ECGrObjHeadCheckLMemObject(oself);
+	ECCheckClass(floaterClass);
+    }
+#endif
+    GrObjHeadDestroyFloater(oself);
+    /* a null class: no floater */
+    if (!floaterClass)
+	return;
+
+    floater = ObjInstantiate(GrObjHeadCreateBlock(), floaterClass);
+    HeadInstOf(oself)->GH_floater = floater;
+    GrObjHeadSetBodyInFloaterBlock(oself, GrObjHeadGetCurrentBody(oself));
+
+    /* the object specific initialization */
+    floater = GrObjHeadGetFloater(oself);
+    if (OptrToHandle(floater))
+	@send floater::MSG_GO_GROBJ_SPECIFIC_INITIALIZE(initData);
+
+    GrObjHeadActivateCreateFloater(oself);
+}
+
+/***********************************************************************
+ *		GrObjHeadCreateFloaterWithDataBlock
+ ***********************************************************************
+ * The same with MSG_GO_GROBJ_SPECIFIC_INITIALIZE_WITH_DATA_BLOCK.
+ */
+static void
+GrObjHeadCreateFloaterWithDataBlock(optr oself, ClassStruct *floaterClass,
+				    MemHandle dataBlock)
+{
+    optr floater;
+
+#if ERROR_CHECK
+    ECGrObjHeadCheckLMemObject(oself);
+    ECCheckClass(floaterClass);
+#endif
+    GrObjHeadDestroyFloater(oself);
+    /* a null class: no floater */
+    if (!floaterClass)
+	return;
+
+    floater = ObjInstantiate(GrObjHeadCreateBlock(), floaterClass);
+    HeadInstOf(oself)->GH_floater = floater;
+    GrObjHeadSetBodyInFloaterBlock(oself, GrObjHeadGetCurrentBody(oself));
+
+    /* the object specific initialization */
+    floater = GrObjHeadGetFloater(oself);
+    if (OptrToHandle(floater))
+	@send floater::MSG_GO_GROBJ_SPECIFIC_INITIALIZE_WITH_DATA_BLOCK(
+							dataBlock);
+
+    GrObjHeadActivateCreateFloater(oself);
+}
+
+/***********************************************************************
+ *		GrObjHeadSetCurrentTool
+ ***********************************************************************
+ * A new floater of toolClass (MSG_GO_GROBJ_SPECIFIC_INITIALIZE with
+ * initData) and the notification, unless the class and the data are
+ * the current ones.
+ */
+@extern method GrObjHeadClass, MSG_GH_SET_CURRENT_TOOL
+{
+#if ERROR_CHECK
+    if (toolClass)
+	ECCheckClass(toolClass);
+#endif
+    if (pself->GH_currentTool == toolClass &&
+	pself->GH_initializeFloaterData == initData)
+	return;
+
+    pself->GH_currentTool = toolClass;
+    pself->GH_initializeFloaterData = initData;
+    GrObjHeadCreateFloater(oself, toolClass, initData);
+    @call oself::MSG_GH_SEND_NOTIFY_CURRENT_TOOL();
+}
+
+/***********************************************************************
+ *		GrObjHeadSetCurrentToolWithDataBlock
+ ***********************************************************************
+ * A new floater of toolClass with the data block; no notification
+ * (grobj.goh: the guardian sees to the UI).  GH_initializeFloaterData
+ * stays.
+ */
+@extern method GrObjHeadClass, MSG_GH_SET_CURRENT_TOOL_WITH_DATA_BLOCK
+{
+#if ERROR_CHECK
+    ECCheckClass(toolClass);
+#endif
+    pself->GH_currentTool = toolClass;
+    GrObjHeadCreateFloaterWithDataBlock(oself, toolClass, initData);
+}
+
+/***********************************************************************
+ *		GrObjHeadSetCurrentBody
+ ***********************************************************************
+ * bodyOD the current body: the floater (created if there is none and a
+ * tool class) works for it and is activated, which notifies the
+ * selected or edited objects of the new body; then the tool
+ * notification.
+ */
+@extern method GrObjHeadClass, MSG_GH_SET_CURRENT_BODY
+{
+    GrObjHeadInstance *head;
+
+    /* nothing if it is the current one */
+    if (pself->GH_currentBody == bodyOD)
+	return;
+    pself->GH_currentBody = bodyOD;
+
+    if (OptrToHandle(pself->GH_floater)) {
+	GrObjHeadSetBodyInFloaterBlock(oself, bodyOD);
+	GrObjHeadActivateCreateFloater(oself);
+    } else {
+	/* a floater of the current tool class, if there is one */
+	head = HeadInstOf(oself);
+	if (head->GH_currentTool)
+	    GrObjHeadCreateFloater(oself, head->GH_currentTool,
+				   head->GH_initializeFloaterData);
+    }
+    @call oself::MSG_GH_SEND_NOTIFY_CURRENT_TOOL();
+}
+
+/***********************************************************************
+ *		GrObjHeadClearCurrentBody
+ ***********************************************************************
+ * If bodyOD is the current body: no current body, and the floater's
+ * block has no output.
+ */
+@extern method GrObjHeadClass, MSG_GH_CLEAR_CURRENT_BODY
+{
+    (void) pself;
+    if (GrObjHeadGetCurrentBody(oself) != bodyOD)
+	return;
+    GrObjHeadSetBodyInFloaterBlock(oself, NullOptr);
+    HeadInstOf(oself)->GH_currentBody = NullOptr;
+}
+
+/***********************************************************************
+ *		GrObjHeadAllLargePTRs
+ ***********************************************************************
+ * Pointer events go on to the floater so that the pointer image is
+ * right (they come from a body without a mouse grab, probably not the
+ * target).  Without a floater: no MouseReturnFlags.
+ */
+@extern method GrObjHeadClass, MSG_META_LARGE_PTR
+{
+    optr floater;
+
+    (void) pself;
+    floater = GrObjHeadGetFloater(oself);
+    if (!OptrToHandle(floater)) {
+	retVal->flags = 0;
+	return;
+    }
+    @call floater::MSG_META_LARGE_PTR(retVal, largeMouseDataStruct);
+}
+
+/***********************************************************************
+ *		GrObjHeadSetTextToolForSearchSpell
+ ***********************************************************************
+ * The current tool: MultTextGuardianClass.
+ */
+@extern method GrObjHeadClass, MSG_GH_SET_TEXT_TOOL_FOR_SEARCH_SPELL
+{
+    (void) pself;
+    @call oself::MSG_GH_SET_CURRENT_TOOL(&MultTextGuardianClass, 0);
+}
