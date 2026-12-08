@@ -107,6 +107,10 @@ if(GEOS_BUILD_GEODES)
   # a background picture of the product ("Bricks", a tile)
   geos_test_embed(bricks ${PROJECT_SOURCE_DIR}/Tools/build/product/bbxensem/Userdata/backgrnd/bricks.000
                   bricks_bg)
+  # a help file of the product (DOS16 GEOS, 5752 bytes): element arrays
+  # and compressed pages with runs (Port32/ABI.md 14.2)
+  geos_test_embed(dirls11 ${PROJECT_SOURCE_DIR}/Tools/build/product/bbxensem/Help/DIRLS11.000
+                  dirls11_hlp)
 endif()
 
 # (Geode first: the others embed its geodes)

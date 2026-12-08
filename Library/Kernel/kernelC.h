@@ -1082,6 +1082,9 @@ dword LZGUncompressBounded(byte *dst, dword cap, const byte *src,
 			   dword *used);
 MemHandle LMemFromDOS16(const byte *img, word size, Handle owner,
 			word gapAt, word gapLen);
+/* an LMem block of a DOS16 VM file that lacks VMBF_LMEM (the element
+ * blocks of transfer items) */
+Boolean LMemIsDOS16VMImage(const byte *img, word size);
 Boolean LMemReloadResourceBlock(MemHandle mh, const GocResource *r);
 Boolean GeodeReloadResource(MemHandle mh);
 MemHandle LMemCreateResourceBlock(const GocResource *r, GeodeHandle owner,

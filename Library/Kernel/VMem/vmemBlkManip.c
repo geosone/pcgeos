@@ -296,7 +296,9 @@ word VMReadBlock(KVMFile *f, VMBlockHandle h)
     word uid = VHGet16(f, h + VMBH_UID);
     /* (files of older 16-bit kernels lack VMBF_LMEM, which is set only
      * when an LMem block is written back: the kernel's own LMem blocks
-     * are known by their IDs, the huge arrays' and the DB items') */
+     * are known by their IDs, the huge arrays' and the DB items'; the
+     * element blocks of DOS16 transfer items by their header,
+     * LMemIsDOS16VMImage) */
     Boolean lmem = (f->VF_hdr[h + VMBH_FLAGS] & VMBF_LMEM) ||
 		   uid == SVMID_HA_DIR_ID || uid == SVMID_HA_BLOCK_ID ||
 		   uid == DB_ITEM_BLOCK_ID;
@@ -313,6 +315,8 @@ word VMReadBlock(KVMFile *f, VMBlockHandle h)
     FilePos(f->VF_file, VHGet32(f, h + VMBH_FILE_POS), FILE_POS_START);
     if (FileRead(f->VF_file, p, size, FALSE) != size)
 	e = ThreadGetError() ? ThreadGetError() : ERROR_SHORT_READ_WRITE;
+    if (!e && !lmem)
+	lmem = LMemIsDOS16VMImage(p, size);
     if (!e && lmem) {
 	/* the DOS16 layout of the file to the Port32 one */
 	word gapAt, gapLen;

@@ -689,8 +689,8 @@ Boolean LMemReloadResourceBlock(MemHandle mh, const GocResource *r)
  *   LMemBlockHeader   16 bytes: handle, offset, flags, type, blockSize,
  *                     nHandles, freeList, totalFree (words)
  *   rest of a larger  the bytes of the Port32 header after its own
- *   header            LMemBlockHeader, as they are (a converter per type
- *                     where they differ: section 14)
+ *   header            LMemBlockHeader, as they are (the headers kept in
+ *                     documents have the DOS16 layout: section 14.2)
  *   handle table      at LMBH_offset = Port32 LMBH_offset - 4
  *   heap              the chunks in handle order right after the table,
  *                     each a size word (data size + 2) and its data in a
@@ -782,6 +782,48 @@ word LMemToDOS16(MemHandle mh, byte *out, word gapAt, word gapLen)
     Put16(out + 12, 0);
     Put16(out + 14, 0);
     return (word) pos;
+}
+
+/*
+ * LMemIsDOS16VMImage: whether a VM block of a DOS16 file without
+ * VMBF_LMEM is an LMem block.  A 16-bit kernel sets the flag only when
+ * the block's memory had HF_LMEM, which the asm cleared on the element
+ * blocks of transfer items (ttCreate.asm, bodyTransfer.asm,
+ * manipUtils.asm, taElement.asm): those of the clipboard, scrapbooks and
+ * the documents that keep transfer items.  They still have the header
+ * of an LMem block of a VM file: LMF_IS_VM, a handle table, chunks
+ * inside LMBH_blockSize, which is the block's size up to the rounding to
+ * 16 of the file (all 1050 such blocks of the product's documents, and
+ * none of their other blocks, pass; Port32/ABI.md 14.2).
+ */
+Boolean LMemIsDOS16VMImage(const byte *img, word size)
+{
+    word off, flags, n, bsize, i;
+    dword tableEnd;
+
+    if (size < DOS16_LMBH_SIZE)
+	return FALSE;
+    off = Get16(img + 2);
+    flags = Get16(img + 4);
+    n = Get16(img + 10);
+    bsize = Get16(img + 8);
+    tableEnd = off + 2u * n;
+    if (!(flags & LMF_IS_VM) || (flags & LMF_NO_HANDLES) ||
+	Get16(img + 6) > LMEM_TYPE_DB_ITEMS || off < DOS16_LMBH_SIZE ||
+	(off & 1) || !n || tableEnd > bsize || bsize > size ||
+	size - bsize >= 16)
+	return FALSE;
+    for (i = 0; i < n; i++) {
+	word e = Get16(img + off + 2 * i), sz;
+	if (!e || e == LMEM_NOMEM_HANDLE)
+	    continue;
+	if (e < tableEnd + 2 || e > bsize)
+	    return FALSE;
+	sz = Get16(img + e - 2);
+	if (sz < 2 || (dword) e - 2 + sz > bsize)
+	    return FALSE;
+    }
+    return TRUE;
 }
 
 MemHandle LMemFromDOS16(const byte *img, word size, Handle owner,

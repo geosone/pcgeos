@@ -13,7 +13,8 @@
  * inserting, deleting, replacing, resizing, Next/Prev, Expand/Contract,
  * Enum, copied and compared as chains, written and read again); backup
  * mode (VMSave, VMRevert, VMSaveAs, zombies, preserved handles),
- * VMDiscardDirtyBlocks, VMGrabExclusive.  A.VM, B.VM, LM.VM, HA.VM,
+ * VMDiscardDirtyBlocks, VMGrabExclusive; an LMem block of a DOS16
+ * transfer item (no VMBF_LMEM) read.  A.VM, B.VM, LM.VM, HA.VM,
  * BK.VM, BK2.VM and REF.VM stay for vmcheck.py (ctest
  * kernel.vm.format).
  */
@@ -713,6 +714,63 @@ int main(int argc, char **argv)
 	b1 = VMAllocLMem(vm, LMEM_TYPE_GENERAL, 0);
 	lh = VMLock(vm, b1, &mh);
 	ch[0] = LMemAlloc(mh, 77);
+	VMUnlock(mh);
+	CHECK(VMClose(vm, FALSE) == 0);
+    }
+
+    /* an LMem block without VMBF_LMEM, as 16-bit kernels left the
+     * element blocks of transfer items: read as one by its header
+     * (LMemIsDOS16VMImage); a block of data that is none stays as it is
+     * (Port32/ABI.md 14.2) */
+    {
+	ChunkHandle c;
+	byte hdr[8], fl;
+	dword hpos;
+	FileHandle fh;
+	byte *p;
+
+	vm = VMOpen("LM2.VM", 0, VMO_CREATE_TRUNCATE, 0);
+	CHECK(vm != 0);
+	b1 = VMAllocLMem(vm, LMEM_TYPE_GENERAL, 0);
+	(void) VMLock(vm, b1, &mh);
+	c = LMemAlloc(mh, 33);
+	FillChunk(ConstructOptr(mh, c), 33, 5);
+	VMDirty(mh);
+	VMUnlock(mh);
+	b2 = VMAlloc(vm, 64, 0);
+	p = VMLock(vm, b2, &mh);
+	memset(p, 0, 64);
+	p[2] = 0x10;			/* LMBH_offset 16 */
+	p[5] = LMF_IS_VM >> 8;		/* LMBH_flags */
+	p[8] = 64;			/* LMBH_blockSize */
+	p[10] = 2;			/* two handles, */
+	p[16] = 0x30;			/* the first past the end */
+	VMDirty(mh);
+	VMUnlock(mh);
+	CHECK(VMClose(vm, FALSE) == 0);
+	/* VMBF_LMEM cleared (VMBH_flags, byte 3 of the block's entry) */
+	fh = FileOpen("LM2.VM", FILE_ACCESS_RW | FILE_DENY_RW);
+	CHECK(fh != 0);
+	if (fh) {
+	    CHECK(FileRead(fh, hdr, sizeof(hdr), FALSE) == sizeof(hdr));
+	    hpos = hdr[4] | (hdr[5] << 8) | ((dword) hdr[6] << 16) |
+		   ((dword) hdr[7] << 24);
+	    FilePos(fh, hpos + b1 + 3, FILE_POS_START);
+	    CHECK(FileRead(fh, &fl, 1, FALSE) == 1 && (fl & 1));
+	    fl &= (byte) ~1;
+	    FilePos(fh, hpos + b1 + 3, FILE_POS_START);
+	    CHECK(FileWrite(fh, &fl, 1, FALSE) == 1);
+	    FileClose(fh, FALSE);
+	}
+	vm = VMOpen("LM2.VM", 0, VMO_OPEN, 0);
+	CHECK(vm != 0);
+	(void) VMLock(vm, b1, &mh);
+	CHECK((MemGetInfo(mh, MGIT_FLAGS_AND_LOCK_COUNT) & HF_LMEM) &&
+	      SameChunk(ConstructOptr(mh, c), 33, 5));
+	VMUnlock(mh);
+	p = VMLock(vm, b2, &mh);
+	CHECK(!(MemGetInfo(mh, MGIT_FLAGS_AND_LOCK_COUNT) & HF_LMEM) &&
+	      p[2] == 0x10 && p[16] == 0x30);
 	VMUnlock(mh);
 	CHECK(VMClose(vm, FALSE) == 0);
     }

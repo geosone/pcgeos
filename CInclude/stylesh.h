@@ -20,26 +20,38 @@
 
 #include "chunkarr.h"
 
-typedef struct {
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+typedef struct GEOS_PACKED {
     RefElementHeader	SSEH_meta;
     word		SSEH_style;
 } StyleSheetElementHeader;
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(pop)
+#endif
+#ifdef GEOS_PORT32
+GEOS_DOS16_SIZE(StyleSheetElementHeader, 5);
+#endif
 
 typedef WordFlags StyleElementFlags;
 #define SEF_DISPLAY_IN_TOOLBOX	0x8000
 
 #ifdef GEOS_PORT32
 /*
- * Port32 (Port32/ABI.md section 13ac): the private data is four bytes
- * at a word boundary, as in a TextStyleElementHeader, so the attribute
- * tokens follow it at the same offset in every style element; handles
- * are 32 bits wide; the callbacks are C functions.
+ * Port32 (Port32/ABI.md section 13ac): the private data is four bytes,
+ * as in a TextStyleElementHeader, so the attribute tokens follow it at
+ * the same offset (17, packed as in DOS16) in every style element;
+ * handles are 32 bits wide; the callbacks are C functions.
  */
 #define SEF_PROTECTED			0x4000
 
 #define STYLE_SHEET_MAX_ELEMENT_SIZE	500
 
-typedef struct {
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+typedef struct GEOS_PACKED {
     NameArrayElement	SEH_meta;
     word		SEH_baseStyle;
     StyleElementFlags	SEH_flags;
@@ -47,9 +59,13 @@ typedef struct {
     byte		SEH_privateData[4];	/* a dword */
     word		SEH_attrTokens[1];	/* one per attribute array */
 } StyleElementHeader;
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(pop)
+#endif
 
 #define STYLE_ELEMENT_HEADER_SIZE \
 	((word) (sizeof(StyleElementHeader) - sizeof(word)))
+GEOS_DOS16_SIZE(StyleElementHeader, 19);
 
 /* the chunk is not in an object block (but a memory block) */
 #define STYLE_CHUNK_NOT_IN_OBJ_BLOCK	1

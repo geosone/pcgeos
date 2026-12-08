@@ -10,7 +10,11 @@
 #endif
 
 #define TTF_CACHE_MAJOR_VERSION 3
+#ifdef GEOS_PORT32	/* 3.5: the FontBuf's WBFixeds are 3 bytes (packed) */
+#define TTF_CACHE_MINOR_VERSION 5
+#else
 #define TTF_CACHE_MINOR_VERSION 4	/* 2.1: RCD_size incl. header, 2.2: TTCBS_flags, 2.3/2.4: grey phases */
+#endif
 
 VMFileHandle _pascal TrueType_Cache_Init() {
 

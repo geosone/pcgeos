@@ -471,6 +471,53 @@ typedef struct {
     DWFixed	TM_e32;
 } TransMatrix;
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: DWFixed and TransMatrix as documents store them (6 and 28
+ * bytes, packed; the ones above are 8 and 32): the matrix of a text
+ * graphic (VisTextGraphicGString), GrObj's transfer format.
+ */
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+typedef struct GEOS_PACKED {
+    word	DWF_frac;
+    sdword	DWF_int;
+} DWFixedDOS16;
+
+typedef struct GEOS_PACKED {
+    WWFixed		TM_e11;
+    WWFixed		TM_e12;
+    WWFixed		TM_e21;
+    WWFixed		TM_e22;
+    DWFixedDOS16	TM_e31;
+    DWFixedDOS16	TM_e32;
+} TransMatrixDOS16;
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(pop)
+#endif
+GEOS_DOS16_SIZE(DWFixedDOS16, 6);
+GEOS_DOS16_SIZE(TransMatrixDOS16, 28);
+
+/* conversions between a TransMatrix and its DOS16 form */
+#define TransMatrixToDOS16(d, s) do { \
+	const TransMatrix *_tms = (s); TransMatrixDOS16 *_tmd = (d); \
+	_tmd->TM_e11 = _tms->TM_e11; _tmd->TM_e12 = _tms->TM_e12; \
+	_tmd->TM_e21 = _tms->TM_e21; _tmd->TM_e22 = _tms->TM_e22; \
+	_tmd->TM_e31.DWF_frac = _tms->TM_e31.DWF_frac; \
+	_tmd->TM_e31.DWF_int = _tms->TM_e31.DWF_int; \
+	_tmd->TM_e32.DWF_frac = _tms->TM_e32.DWF_frac; \
+	_tmd->TM_e32.DWF_int = _tms->TM_e32.DWF_int; } while (0)
+#define TransMatrixFromDOS16(d, s) do { \
+	const TransMatrixDOS16 *_tms = (s); TransMatrix *_tmd = (d); \
+	_tmd->TM_e11 = _tms->TM_e11; _tmd->TM_e12 = _tms->TM_e12; \
+	_tmd->TM_e21 = _tms->TM_e21; _tmd->TM_e22 = _tms->TM_e22; \
+	_tmd->TM_e31.DWF_frac = _tms->TM_e31.DWF_frac; \
+	_tmd->TM_e31.DWF_int = _tms->TM_e31.DWF_int; \
+	_tmd->TM_e32.DWF_frac = _tms->TM_e32.DWF_frac; \
+	_tmd->TM_e32.DWF_int = _tms->TM_e32.DWF_int; } while (0)
+#endif
+
 
 #define LARGEST_POSITIVE_COORDINATE	0x4000
 #define LARGEST_NEGATIVE_COORDINATE	0xffffc000

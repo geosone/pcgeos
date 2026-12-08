@@ -64,6 +64,11 @@
  *      (MSG_VIS_TEXT_SAVE_TO_DB_ITEM_WITH_STYLES,
  *      MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_WITH_STYLES): the style, the
  *      fonts, a graphic; the item's DOS16 bytes.
+ *  63. a help file of the DOS16 product (DIRLS11.000 of
+ *      Tools/build/product/bbxensem/Help, embedded): its element
+ *      arrays read as Port32's structures in the DOS16 layout, a page
+ *      loaded into a text object; attributes and runs written, their
+ *      bytes compared with DOS16's (Port32/ABI.md 14.2).
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -75,11 +80,13 @@
 
 extern const unsigned char ui_geode[], text_geode[], textobj_geode[],
 			   styles_geode[], ruler_geode[], color_geode[],
-			   berkeley_fnt[], vidmem_geode[];
+			   berkeley_fnt[], vidmem_geode[], compress_geode[],
+			   dirls11_hlp[];
 extern const unsigned long vidmem_geode_size;
 extern const unsigned long berkeley_fnt_size;
 extern const unsigned long ui_geode_size, text_geode_size, styles_geode_size,
-			   textobj_geode_size, ruler_geode_size, color_geode_size;
+			   textobj_geode_size, ruler_geode_size, color_geode_size,
+			   compress_geode_size, dirls11_hlp_size;
 
 /* as textobj.goc */
 typedef struct {
@@ -119,6 +126,8 @@ typedef struct {
     word	TOS_ctrl[4];
     word	TOS_rfp[8];
     word	TOS_dbs[8];
+    word	TOS_dos16[8];
+    char	TOS_dos16Text[40];
 } TOState;
 
 static int fails;
@@ -221,6 +230,8 @@ int main(int argc, char **argv)
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/VIDEO", NULL, 0);
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
+    /* (step 63) a help file of the DOS16 product */
+    Put("dirls11", dirls11_hlp, dirls11_hlp_size);
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     kernelCurrentGeode = GEODE;
     GeodeRegisterImage("ui", ui_geode, ui_geode_size);
@@ -229,6 +240,7 @@ int main(int argc, char **argv)
     GeodeRegisterImage("styles", styles_geode, styles_geode_size);
     GeodeRegisterImage("text", text_geode, text_geode_size);
     GeodeRegisterImage("textobj", textobj_geode, textobj_geode_size);
+    GeodeRegisterImage("compress", compress_geode, compress_geode_size);
     /* bitmaps to draw into (step 19) */
     FileSetStandardPath(SP_VIDEO_DRIVERS);
     mdrv = GeodeUseDriver("vidmem.geo", VIDEO_PROTO_MAJOR,
@@ -255,7 +267,7 @@ int main(int argc, char **argv)
 	    printf("step %d: \"%s\"\n", i, st->TOS_text);
 	CHECK(!strcmp(st->TOS_text, text[i - 1]));
     }
-    for (i = 61; i <= 62; i++) {
+    for (i = 61; i <= 63; i++) {
 	step((word) i);
 	CHECK(!strcmp(st->TOS_text, text[53]));
     }
@@ -268,6 +280,14 @@ int main(int argc, char **argv)
 	   "DOS16 bytes %u\n", st->TOS_dbs[0], st->TOS_dbs[1],
 	   st->TOS_dbs[2], st->TOS_dbs[3], st->TOS_dbs[4], st->TOS_dbs[5],
 	   st->TOS_dbs[6], st->TOS_dbs[7]);
+    printf("DOS16 help file: compress %u, %u char attrs (copy %s), para "
+	   "attr %u bytes, page %u of %u bytes, \"%s\", token %u, font %x "
+	   "%u\n", st->TOS_dos16[0], st->TOS_dos16[1] & 0xff,
+	   (st->TOS_dos16[1] & 0x100) ? "same" : "differs", st->TOS_dos16[2],
+	   st->TOS_dos16[4], st->TOS_dos16[3], st->TOS_dos16Text,
+	   st->TOS_dos16[5], st->TOS_dos16[6], st->TOS_dos16[7]);
+    CHECK(st->TOS_dos16[0] == 2 && st->TOS_dos16[1] == (0x100 | 11) &&
+	  st->TOS_dos16[4] == 210 && st->TOS_dos16[5] == 4);
     printf("lines:");
     for (i = 0; i < 16; i++)
 	printf(" %u", st->TOS_line[i]);

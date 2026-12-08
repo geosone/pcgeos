@@ -1687,9 +1687,9 @@ free list (`EAH_freePtr`, `WAAH_high` = `0xff`), so tokens stay valid.
 Name arrays are variable-sized element arrays of reference count, data
 (`NAH_dataSize`) and name (no terminator).
 
-- `RefElementHeader` is 4 bytes in Port32 (`WordAndAHalf` gets host
-  alignment), 3 in 16-bit GEOS: name and element arrays in DOS16 files
-  need the converter (section 14).
+- `RefElementHeader` is 3 bytes as in 16-bit GEOS (`WordAndAHalf`
+  and `NameArrayElement` are packed, section 14.2): name and element
+  arrays of DOS16 files are read as they are.
 - `ElementArrayAddElement` has no size for variable-sized elements (the
   asm C stub passed none either): it serves fixed-size arrays;
   `ElementArrayAddElementSized` (Port32, exported) takes the size (name
@@ -2489,9 +2489,13 @@ of type `GFT_VM` (section 13c): the VM data follow the 256-byte
   `LMBH_handle`, `LMF_IS_VM` and `HF_LMEM`; `VMAttach` sets
   `LMF_IS_VM`, `VMDetach` clears it. Blocks with `LMF_NO_HANDLES` are
   written as they are. The chunk handles of a file are 4 lower than in
-  memory: chunk handles stored inside chunk data (DB items, element
-  array references) and the rest of larger headers whose layout
-  differs are left to the converters of section 14.2.
+  memory: the chunk handles kept in data are known fields shifted by
+  their owners (`DBII_chunk`, `HAD_dir`; section 14.2). The element
+  blocks of DOS16 transfer items lack the flag (the asm cleared
+  `HF_LMEM` on them): a block without it whose header is that of an
+  LMem block of a VM file counts as one (`LMemIsDOS16VMImage`:
+  `LMF_IS_VM`, a handle table and chunks inside `LMBH_blockSize`,
+  which is the block's size less under 16; ctest `kernel.vm`).
 - **Relocation** (`CallReloc` in `vmemBlkManip.c`, as `CallVMReloc`):
   before a block is written (`VMRT_UNRELOCATE_BEFORE_WRITE`), after
   it was written (`VMRT_RELOCATE_AFTER_WRITE`) and after it was read
@@ -8145,10 +8149,11 @@ the modules of the asm; what is there:
   runs use the plain messages. The load message's `StyleSheetParams *`
   must be the `VTSSSP_common` of a `VisTextSaveStyleSheetParams` (its
   graphics fields are read, as in the asm). Layout of the item as the
-  plain save: flags, size words and text are DOS16's bytes; the run
-  arrays are Port32's (6-byte `TextRunArrayElement`, DOS16 5 bytes),
-  so DOS16 items with runs need the converter of section 14. ctest
-  `library.text` step 62.
+  plain save: flags, size words, text and run arrays are DOS16's bytes
+  (`TextRunArrayElement` packed to 5 bytes, section 14.2); a DOS16 item
+  loads as it is. `TRAH_elementArray` is written 0 (the asm wrote the
+  VM file's handle) and ignored on loading. ctest `library.text` steps
+  62 and 63 (63: a page of a 16-bit help file).
 
 ## 13aa. The sound library (`Library/Sound`, P6)
 
@@ -8286,10 +8291,10 @@ the test as the hardware would; the master volume.
   pointer (on the stack in the asm).
 - **`StyleElementHeader`** in memory: the `NameArrayElement` (4 bytes),
   the base style, the flags, 6 reserved bytes, 4 bytes private to the
-  object (word-aligned like the text's `TextStyleElementHeader`), the
-  attribute tokens. `STYLE_ELEMENT_HEADER_SIZE` is 18; a name array of
-  styles has 14 + 2 bytes per attribute array as data, the name after
-  it.
+  object (like the text's `TextStyleElementHeader`), the attribute
+  tokens, packed to the DOS16 layout (section 14.2): the tokens at 17,
+  `STYLE_ELEMENT_HEADER_SIZE` is 17; a name array of styles has 14 + 2
+  bytes per attribute array as data, the name after it.
 - **`StyleChunkDesc`**: the handle is 32 bits. `STYLE_CHUNK_NOT_IN_OBJ_BLOCK`
   in the chunk handle (bit 0) still marks a memory block (`MemLock`)
   rather than an object block (`ObjLockObjBlock`); with a VM file the
@@ -10094,9 +10099,11 @@ Port32:
   link, as the joystick); its SBCS table had them crossed.
 - **Help files:** the map item `HelpFileMapBlock` keeps the DOS16
   layout (packed). The pages are DB items written by
-  `MSG_VIS_TEXT_SAVE_TO_DB_ITEM` (Port32 layout, section on
-  `tsLoadSave.goc`); the element and name arrays are Port32 LMem VM
-  blocks. DOS16 help files need the converter of section 14 (open).
+  `MSG_VIS_TEXT_SAVE_TO_DB_ITEM` (DOS16 layout, section on
+  `tsLoadSave.goc`); the element and name arrays are LMem VM blocks
+  whose elements are packed to DOS16 (section 14.2). DOS16 help files
+  are read as they are (ctest `library.text` step 63:
+  `DIRLS11.000` of the product).
 - **Compression:** help files compressed with the PKware compression
   library (`HCT_PKZIP`) load it (section 13bd); `noCompressLibrary`
   only when it cannot be loaded.
@@ -10927,9 +10934,9 @@ geodes unloaded); the map control in export mode.
   arc's `ArcBasicInit` with its word close type) is DOS16 packed; class
   pointers in transfer data are `EntryPointRelocation`s
   (`ObjRelocateEntryPoint`, 10 bytes DOS16); undo and memory-only data
-  use the Port32 layout. A DOS16 to Port32 element array header
-  converter is still open (§14), so the attribute arrays of 16-bit
-  documents cannot be read yet.
+  use the Port32 layout. The attribute arrays' elements are packed to
+  DOS16 (section 14.2), so those of 16-bit documents are read as they
+  are.
 - **Undo with optrs:** an optr (64 bits) does not fit the flags of an
   undo action. `GrObjGlobalAddPtrUndoAction` adds a `UADT_PTR` action
   whose data is the undo message's own parameters (the UI keeps them in
@@ -11123,11 +11130,9 @@ Integrated: all groups are C (one `.goc` per asm file), the geode
   tokens and dependency lists are parse's (13bj), the row blocks the
   cell library's (13bi), the format array math's (13bh), chart cells
   keep the chart's VM block and the chart data block is chart's
-  `ChartData` (13bp). The style array is a kernel element array: its
-  `CellAttrs` start with the Port32 `RefElementHeader` (41 bytes; a
-  DOS16 file's 40-byte elements need the section 14 converter), the
-  clipboard's are the DOS16 40 bytes (`CellAttrsToDOS16` /
-  `CellAttrsFromDOS16`). The row/column arrays are LMem VM blocks
+  `ChartData` (13bp). The style array is a kernel element array of
+  `CellAttrs`, 40 bytes as in DOS16 (packed, section 14.2), in the
+  document and on the clipboard alike. The row/column arrays are LMem VM blocks
   converted with the kernel's (chunks at `sizeof(LMemBlockHeader)` and
   `+ 2`). Memory only, Port32 layout: the instance data, the locals,
   the recalculation's cell lists, the notification blocks, the
@@ -11244,9 +11249,72 @@ Integrated: all groups are C (one `.goc` per asm file), the geode
    - reading the library list without a first load with dummy imports
      (a note or section the loader can read before it resolves
      imports).
-2. **DOS16 file formats under dos32**: which structures of VM files and
-   documents need converters, given 32-bit handles and 64-bit optrs in
-   memory.
+2. **DOS16 file formats** (decided 2026-12-08 for the structures of
+   data; object blocks stay open). A structure kept in documents, VM
+   files, help files or transfer items whose size or field offsets
+   differ from DOS16 only by alignment is packed to the DOS16 layout on
+   every Port32 host (`GEOS_PACKED`, `CInclude/geosport.h`; `#pragma
+   pack(push, 1)` for Open Watcom in the headers its dos32 kernel build
+   reads; `GEOS_DOS16_SIZE` checks each size at compile time). No
+   converters: such data is read and written as it is, on every host.
+   - Packed (size before, natural alignment on i386, and after = DOS16):
+     `WordAndAHalf` 4/3, `WBFixed` 4/3, `RefElementHeader` 4/3,
+     `NameArrayElement` 4/3, `StyleSheetElementHeader` 6/5,
+     `StyleElementHeader` 20/19, `TextRunArrayElement` 6/5,
+     `TextStyleElementHeader` 22/21, `VisTextCharAttr` 42/38,
+     `VisTextParaAttr` 74/72 (`VisTextMaxParaAttr` 274/272),
+     `VisTextType` 12/10, `VisTextNameArrayElement` 12/11,
+     `VisTextGraphic` 56/50 (`VisTextGraphicGString` holds a
+     `TransMatrixDOS16`, 28 bytes: `DWFixedDOS16` translation, converted
+     with `TransMatrixToDOS16`/`FromDOS16`; `VTGV_type` a word),
+     `TextTransferBlockHeader` 136/134, `FieldInfo` 8/7, `LineInfo`
+     30/25, `VisLargeTextRegionArrayElement` 40/34, the GrObj attribute
+     elements (`GrObjBaseAreaAttrElement` 22/20,
+     `GrObjGradientAreaAttrElement` 30/28, `GrObjBaseLineAttrElement`
+     28/26, `GrObjFullLineAttrElement` 78/76, `GrObjStyleElement`
+     22/21) and the spreadsheet's `CellAttrs` 41/40 (its clipboard
+     converters `CellAttrsToDOS16`/`FromDOS16` are gone). The TrueType
+     cache's `FontBuf` changed with `WBFixed`: cache minor version 5.
+   - Rules: the `.goh` headers pack under `@ifdef GEOS_PORT32`, so the
+     16-bit goc output is unchanged; no address of a member of a packed
+     structure is passed as a typed pointer (`-Waddress-of-packed-member`
+     is on: copy the member); memory-only structures keep the host
+     layout.
+   - **Chunk handles in data.** The file's chunk handles are 4 lower
+     than in memory (`LMEM_DOS16_DELTA`). The ported code keeps chunk
+     handles in VM data only in `DBII_chunk` (DB item blocks) and
+     `HAD_dir` (huge arrays), both shifted by the kernel; the fixed
+     chunks of element-array VM blocks (`VM_ELEMENT_ARRAY_CHUNK`,
+     `GROBJ_VM_ELEMENT_ARRAY_CHUNK`, the spreadsheet's row, column and
+     style arrays) are the in-memory constants and agree through the
+     LMem conversion. `TRAH_elementArray` in a text DB item is ignored
+     on loading; `FP_nameHan`/`FP_nameOff` are unused (0). So no general
+     relocation of chunk handles is needed. When an unported library
+     keeps real chunk handles in its data (Breadbox Basicdb, the Shell's
+     DIRINFO, Mailbox, Html4Par, GeoWrite's master pages), the choice
+     is per field: (a) shift the known field by `LMEM_DOS16_DELTA` where
+     the block is read and written (as `DBII_chunk`; cheap, local), or
+     (b) a `VMSetReloc` routine of that file that shifts the fields of
+     its block IDs (for files with many such blocks). (c) A 16-byte
+     LMem header in memory (no delta at all) would need a 16-bit
+     `LMBH_handle` and was decided against (2026-11-11).
+   - **Transfer element blocks.** The 16-bit asm cleared `HF_LMEM` on
+     the element blocks of transfer items, so DOS16 files (clipboard,
+     scrapbooks) have them without `VMBF_LMEM`. `VMReadBlock` reads a
+     block without the flag as LMem when its header is that of an LMem
+     block of a VM file (`LMemIsDOS16VMImage`, `lmemCode.c`); all 1050
+     such blocks of the product's documents pass, none of their other
+     blocks does.
+   - Open: object blocks of 16-bit documents (64-bit optrs, class
+     pointers in instance data) are not read; structures that hold
+     handles or optrs (not only alignment) need their own decision.
+   - Tested: ctest `library.text` step 63 opens the product's 16-bit
+     help file `DIRLS11.000` (element and name arrays checked field by
+     field, a PKZIP-compressed page loaded into a text object, its runs
+     and attributes), copies its character attribute array into a new
+     file and compares the bytes with the DOS16 chunk, and writes a run
+     array and an element whose bytes are compared with the DOS16
+     offsets; `kernel.vm` reads an LMem block without `VMBF_LMEM`.
 3. **The DBCS string functions.** GEOS's `stdio.h`, `string.h` and
    `stdlib.h` are `ansic.geo` (section 13bf) and `math.geo` (13bg), not
    the host's C library. Open: the DBCS entries of `ansic.gp`.

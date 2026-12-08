@@ -234,17 +234,26 @@ typedef struct {
 /*
  *  A line is made up of a list of fields...
  */
-typedef struct {
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+typedef struct GEOS_PACKED {
     word	FI_nChars;  	/*  Number of characters in the field */
     word	FI_position; 	/*  X position of field on line */
     word	FI_width;   	/*  Width of the field */
     TabReference FI_tab;    	/*  Reference to a tab in the ruler */
 } FieldInfo;
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(pop)
+#endif
 
 /*
  *  A line...
  */
-typedef	struct {
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+typedef	struct GEOS_PACKED {
     LineFlags 	LI_flags;
     WBFixed 	LI_hgt;			/* Height of line */
     WBFixed 	LI_blo;			/* Baseline offset */
@@ -265,6 +274,14 @@ typedef	struct {
 					 */
 
 } LineInfo;
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(pop)
+#endif
+#ifdef GEOS_PORT32
+/* (lines and fields of a document's text: DOS16 layout, packed) */
+GEOS_DOS16_SIZE(FieldInfo, 7);
+GEOS_DOS16_SIZE(LineInfo, 25);
+#endif
 
 
 /*--------------------------------------------------------------------------
@@ -285,7 +302,10 @@ typedef WordFlags VisTextExtendedStyles;
 /*
  * 	Definition of a text CharAttr element
  */
-typedef struct {
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+typedef struct GEOS_PACKED {
     StyleSheetElementHeader VTCA_meta;
     FontID	    	    VTCA_fontID;
     WBFixed	    	    VTCA_pointSize;
@@ -302,6 +322,13 @@ typedef struct {
     GraphicPattern    	    VTCA_bgPattern;
     byte	    	    VTCA_reserved[7];
 } VisTextCharAttr;
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(pop)
+#endif
+#ifdef GEOS_PORT32
+/* (an element of a document's attribute array: DOS16 layout, packed) */
+GEOS_DOS16_SIZE(VisTextCharAttr, 38);
+#endif
 
 /*
  * Port32: a VisTextCharAttr written in a .ui file as the structure of
@@ -587,7 +614,10 @@ typedef WordFlags VisTextDefaultParaAttr;
 /*
  *	Structure of a ParaAttr
  */
-typedef struct {
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+typedef struct GEOS_PACKED {
     StyleSheetElementHeader VTPA_meta;
     VisTextParaBorderFlags  VTPA_borderFlags;	/* border type */
     ColorQuad    	    VTPA_borderColor;	/* color for border */
@@ -634,6 +664,12 @@ typedef struct {
     byte	    	    VTPA_reserved[15];
 #endif
 } VisTextParaAttr;
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(pop)
+#endif
+#ifdef GEOS_PORT32
+GEOS_DOS16_SIZE(VisTextParaAttr, 72);
+#endif
 
 typedef struct {
     VisTextParaAttr	VTMPA_paraAttr;

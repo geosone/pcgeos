@@ -30,6 +30,8 @@
 #include <dbase.h>
 #include <geoworks.h>
 #include <gstring.h>
+#include <compress.h>
+#include <library.h>
 
 typedef struct {
     GeodeHandle	TOS_process;
@@ -69,6 +71,8 @@ typedef struct {
     word	TOS_ctrl[4];		/* of step 54 */
     word	TOS_rfp[8];		/* of step 61 */
     word	TOS_dbs[8];		/* of step 62 */
+    word	TOS_dos16[8];		/* of step 63 */
+    char	TOS_dos16Text[40];	/* (step 63) the help page's start */
 } TOState;
 
 /* (steps 55 to 60, from test_spell.c) the spell check: the unknown
@@ -2290,6 +2294,364 @@ static void DBStylesStep(void)
     VMClose(f, FALSE);
 }
 
+/*
+ * DOS16Step (step 63): a help file of the DOS16 product read
+ * (Tools/build/product/bbxensem/Help/DIRLS11.000, its long name
+ * "dirls11": test_text.c puts it into the top directory): the map item, the element arrays
+ * (character, paragraph, type and graphic attributes, names) as
+ * Port32's structures, which have the DOS16 layout (packed,
+ * Port32/ABI.md 14.2), the values those bytes have in the file (as
+ * read independently of the port); a page's text (PKWARE compressed)
+ * with its runs loaded into a text object on the file's arrays, as the
+ * help controller does.  Then written: the character attributes copied
+ * into a new file, whose element array chunk has the bytes of the DOS16
+ * file's; a run array and a character attribute made, found at their
+ * DOS16 offsets in the file.
+ */
+typedef struct GEOS_PACKED {		/* helpFile.def's HelpFileMapBlock */
+    word	HM_protoMajor, HM_protoMinor, HM_flags;
+    byte	HM_compressType;
+    word	HM_dictionary, HM_names, HM_charAttrs, HM_paraAttrs, HM_types,
+		HM_graphics;
+    byte	HM_reserved[32];
+} TOHelpMap;
+
+/* a file's bytes (FileRead gives a GEOS file's data: the VM file) */
+static byte *TOFileBytes(const char *name, word *size, MemHandle *mh)
+{
+    FileHandle fh = FileOpen(name, FILE_ACCESS_R | FILE_DENY_NONE);
+    byte *b = NULL;
+
+    *mh = 0;
+    *size = 0;
+    if (!fh)
+	return NULL;
+    *size = (word) FileSize(fh);
+    *mh = MemAlloc(*size, HF_DYNAMIC, HAF_LOCK);
+    if (*mh) {
+	b = MemDeref(*mh);
+	if (FileRead(fh, b, *size, FALSE) != *size)
+	    b = NULL;
+    }
+    FileClose(fh, FALSE);
+    return b;
+}
+
+static word TOGet16(const byte *p)
+{
+    return (word) (p[0] | (p[1] << 8));
+}
+
+/* the data of a chunk (a chunk handle of the file) of a VM block, read
+ * from the file's bytes as DOS16 lays them out (vmemConstant.def,
+ * lmemConstant.def) */
+static const byte *TOFileChunk(const byte *file, word fsize, word vmh,
+			       word ch, word *csize)
+{
+    const byte *hdr, *blk;
+    word hsize = TOGet16(file + 2), bsize, off;
+    dword hpos = TOGet16(file + 4) | ((dword) TOGet16(file + 6) << 16),
+	  bpos;
+
+    *csize = 0;
+    if (fsize < 8 || TOGet16(file) != 0xadeb || hpos + hsize > fsize ||
+	vmh + 12 > hsize)
+	return NULL;
+    hdr = file + hpos;
+    bsize = TOGet16(hdr + vmh + 6);
+    bpos = TOGet16(hdr + vmh + 8) | ((dword) TOGet16(hdr + vmh + 10) << 16);
+    if (bpos + bsize > fsize || ch + 2 > bsize)
+	return NULL;
+    blk = file + bpos;
+    off = TOGet16(blk + ch);
+    if (off < 2 || off > bsize || off - 2 + TOGet16(blk + off - 2) > bsize)
+	return NULL;
+    *csize = (word) (TOGet16(blk + off - 2) - 2);
+    return blk + off;
+}
+
+/* VM_ELEMENT_ARRAY_CHUNK in a file (the DOS16 LMem header is smaller) */
+#define TO_FILE_ELEMENT_ARRAY_CHUNK \
+    ((word) (VM_ELEMENT_ARRAY_CHUNK - (sizeof(LMemBlockHeader) - 16)))
+
+static void DOS16Step(void)
+{
+    VMFileHandle f = VMOpen("dirls11", VMAF_FORCE_READ_ONLY, VMO_OPEN,
+			    0), g;
+    TOHelpMap map, *mp;
+    MemHandle mh, fmh, gmh, lib;
+    optr o, t;
+    word n, size, i, fsize, gsize, csize, gcsize, copy = 0, made = 0;
+    VisTextCharAttr *ca, a;
+    VisTextParaAttr *pa;
+    VisTextType *ty;
+    VisTextNameArrayElement *ne;
+    VisTextCharAttrDiffs d;
+    TextRunArrayElement *r;
+    DBGroupAndItem item = 0;
+    GeodeLoadError e;
+    const byte *fc, *gc;
+    byte *fb, *gb, *p;
+    char buf[80];
+
+    memset(&map, 0, sizeof(map));
+    TOCHECK(f != 0);
+    if (!f)
+	return;
+    mp = DBLockMap(f);
+    TOCHECK(mp != NULL);
+    if (mp) {
+	map = *mp;
+	DBUnlock(mp);
+    }
+    toState.TOS_dos16[0] = map.HM_compressType;
+    TOCHECK(map.HM_protoMajor == 2 && map.HM_protoMinor == 0 &&
+	    map.HM_compressType == 2 && map.HM_names == 0x164 &&
+	    map.HM_charAttrs == 0xd4 && map.HM_paraAttrs == 0xf8 &&
+	    map.HM_types == 0x140 && map.HM_graphics == 0x11c);
+
+    /* the character attributes: 11 of 38 bytes, one free */
+    (void) VMLock(f, map.HM_charAttrs, &mh);
+    o = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    n = ChunkArrayGetCount(o);
+    toState.TOS_dos16[1] = n;
+    TOCHECK(n == 11 && ((ChunkArrayHeader *) LMemDeref(o))->CAH_elementSize
+	    == sizeof(VisTextCharAttr));
+    ca = ChunkArrayElementToPtr(o, 0, &size);
+    TOCHECK(size == 38 && ca->VTCA_meta.SSEH_meta.REH_refCount.WAAH_low ==
+	    0x0eca && ca->VTCA_meta.SSEH_meta.REH_refCount.WAAH_high == 0 &&
+	    ca->VTCA_meta.SSEH_style == CA_NULL_ELEMENT &&
+	    ca->VTCA_fontID == 0x1000 && ca->VTCA_pointSize.WBF_int == 12 &&
+	    ca->VTCA_pointSize.WBF_frac == 0 && ca->VTCA_textStyles == 0 &&
+	    ca->VTCA_fontWeight == 100 && ca->VTCA_fontWidth == 100 &&
+	    ca->VTCA_grayScreen == SDM_100 &&
+	    ca->VTCA_bgColor.CQ_redOrIndex == C_WHITE &&
+	    ca->VTCA_bgGrayScreen == SDM_0);
+    ca = ChunkArrayElementToPtr(o, 3, &size);
+    TOCHECK(ca->VTCA_meta.SSEH_meta.REH_refCount.WAAH_high == (sbyte) 0xff);
+    ca = ChunkArrayElementToPtr(o, 7, &size);
+    TOCHECK(ca->VTCA_fontID == 0x1200 && ca->VTCA_pointSize.WBF_int == 14 &&
+	    ca->VTCA_textStyles == 0x20 &&
+	    ca->VTCA_color.CQ_redOrIndex == C_BLUE &&
+	    ca->VTCA_trackKerning == 3 && ca->VTCA_fontWeight == 100 &&
+	    ca->VTCA_extendedStyles == (VTES_BUTTON | VTES_BACKGROUND_COLOR) &&
+	    ca->VTCA_grayScreen == SDM_100 &&
+	    ca->VTCA_bgColor.CQ_redOrIndex == C_BLUE &&
+	    ca->VTCA_bgGrayScreen == 0x39);
+    VMUnlock(mh);
+
+    /* the paragraph attributes: of variable size, one with 25 tabs */
+    (void) VMLock(f, map.HM_paraAttrs, &mh);
+    o = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    TOCHECK(ChunkArrayGetCount(o) == 8);
+    pa = ChunkArrayElementToPtr(o, 4, &size);
+    toState.TOS_dos16[2] = size;
+    TOCHECK(size == sizeof(VisTextParaAttr) + 25 * sizeof(Tab) &&
+	    pa->VTPA_numberOfTabs == 25 && pa->VTPA_rightMargin == 0x120 &&
+	    pa->VTPA_lineSpacing == 0x100 &&
+	    pa->VTPA_bgColor.CQ_redOrIndex == C_WHITE &&
+	    pa->VTPA_borderWidth == 8 && pa->VTPA_borderSpacing == 16 &&
+	    pa->VTPA_borderShadow == 8 && pa->VTPA_borderGrayScreen == SDM_100);
+    VMUnlock(mh);
+
+    /* the types (10 bytes) and the graphics (none, 50 bytes) */
+    (void) VMLock(f, map.HM_types, &mh);
+    o = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    ty = ChunkArrayElementToPtr(o, 2, &size);
+    TOCHECK(ChunkArrayGetCount(o) == 14 && size == 10 &&
+	    ty->VTT_meta.REH_refCount.WAAH_low == 4 &&
+	    ty->VTT_hyperlinkName == 0xffff && ty->VTT_hyperlinkFile == 1 &&
+	    ty->VTT_context == 6);
+    VMUnlock(mh);
+    (void) VMLock(f, map.HM_graphics, &mh);
+    o = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    TOCHECK(ChunkArrayGetCount(o) == 0 &&
+	    ((ChunkArrayHeader *) LMemDeref(o))->CAH_elementSize ==
+	    sizeof(VisTextGraphic));
+    VMUnlock(mh);
+
+    /* the names: "TOC" first, its page a DB item */
+    (void) VMLock(f, map.HM_names, &mh);
+    o = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    n = ChunkArrayGetCount(o);
+    TOCHECK(n == 6 && ((NameArrayHeader *) LMemDeref(o))->NAH_dataSize ==
+	    sizeof(VisTextNameData) + 8);
+    ne = ChunkArrayElementToPtr(o, 0, &size);
+    TOCHECK(size == sizeof(VisTextNameArrayElement) + 8 + 3 &&
+	    ne->VTNAE_data.VTND_type == VTNT_CONTEXT &&
+	    ne->VTNAE_data.VTND_file == 0xffff &&
+	    !memcmp((byte *) ne + sizeof(VisTextNameArrayElement) + 8, "TOC",
+		    3));
+    item = ne->VTNAE_data.VTND_helpText;
+    TOCHECK(item == 0x008c0018);
+    ne = ChunkArrayElementToPtr(o, 4, &size);
+    TOCHECK(size == sizeof(VisTextNameArrayElement) + 8 + 15 &&
+	    !memcmp((byte *) ne + sizeof(VisTextNameArrayElement) + 8,
+		    "The Dir Listing", 15));
+    VMUnlock(mh);
+
+    /* written: the character attributes copied into a new file (before
+     * the page is loaded, which counts references); a run array and an
+     * element made in another block */
+    g = VMOpen("TODOS16.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    TOCHECK(g != 0);
+    if (g) {
+	VMBlockHandle b;
+	static const VisTextCharAttr x = CHAR_ATTR_FONT_SIZE(0x1234, 24);
+	word tok;
+
+	copy = VMCopyVMBlock(f, map.HM_charAttrs, g);
+	b = VMAllocLMem(g, LMEM_TYPE_GENERAL, 0);
+	(void) VMLock(g, b, &mh);
+	(void) ChunkArrayCreate(mh, sizeof(TextRunArrayElement),
+				sizeof(TextRunArrayHeader), 0);
+	o = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+	r = ChunkArrayAppend(o, 0);
+	r->TRAE_position.WAAH_low = 0x2345;
+	r->TRAE_position.WAAH_high = 0x01;
+	r->TRAE_token = 7;
+	r = ChunkArrayAppend(o, 0);
+	r->TRAE_position.WAAH_low = (sword) 0xffff;
+	r->TRAE_position.WAAH_high = (sbyte) 0xff;
+	r->TRAE_token = CA_NULL_ELEMENT;
+	(void) ElementArrayCreate(mh, sizeof(VisTextCharAttr),
+				  sizeof(ElementArrayHeader), 0);
+	a = x;
+	a.VTCA_trackKerning = -2;
+	a.VTCA_extendedStyles = VTES_BOXED;
+	a.VTCA_pointSize.WBF_frac = 0x80;
+	tok = ElementArrayAddElement(ConstructOptr(mh,
+					VM_ELEMENT_ARRAY_CHUNK + 2), &a, 0, 0);
+	TOCHECK(tok == 0);
+	VMDirty(mh);
+	VMUnlock(mh);
+	made = b;
+	VMClose(g, FALSE);
+    }
+    /* the page loaded into a text object on the file's arrays */
+    lib = GeodeUseLibrary("compress", 0, 0, &e);
+    TOCHECK(lib != 0);
+    t = ObjInstantiate(OptrToHandle(@TOText), (ClassStruct *) &VisTextClass);
+    @call t::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS |
+					 VTSF_MULTIPLE_PARA_ATTRS |
+					 VTSF_TYPES | VTSF_GRAPHICS, 0);
+    @call t::MSG_VIS_TEXT_SET_VM_FILE(f);
+    {
+	static const struct { VisTextStorageFlags sf; word off; } arrs[] = {
+	    { VTSF_NAMES, offsetof(TOHelpMap, HM_names) },
+	    { VTSF_MULTIPLE_CHAR_ATTRS, offsetof(TOHelpMap, HM_charAttrs) },
+	    { VTSF_MULTIPLE_PARA_ATTRS, offsetof(TOHelpMap, HM_paraAttrs) },
+	    { VTSF_GRAPHICS, offsetof(TOHelpMap, HM_graphics) },
+	    { VTSF_TYPES, offsetof(TOHelpMap, HM_types) } };
+	VisTextChangeElementArrayParams cp;
+
+	for (i = 0; i < sizeof(arrs) / sizeof(arrs[0]); i++) {
+	    cp.VTCEAP_storageFlags = arrs[i].sf;
+	    cp.VTCEAP_blockOrChunk = TRUE;
+	    @call t::MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY(cp,
+			       TOGet16((byte *) &map + arrs[i].off), 0);
+	}
+    }
+    if (lib && item) {
+	byte *src = DBLockUngrouped(f, item);
+	word usize = TOGet16(src), got;
+	MemHandle dm = MemAlloc(usize, HF_DYNAMIC, HAF_LOCK);
+
+	/* (CompressDecompress, the library's first entry, as the help
+	 * controller calls it) */
+	got = ((word (_pascal *)(CompLibFlags, FileHandle, void *, word,
+				 FileHandle, void *))
+	       ProcGetLibraryEntry(lib, 0))(CLF_SOURCE_IS_BUFFER |
+				 CLF_DEST_IS_BUFFER | CLF_DECOMPRESS |
+				 CLF_MOSTLY_ASCII, 0, src + 2,
+				 (word) (LMemGetChunkSizePtr(src) - 2), 0,
+				 MemDeref(dm));
+	DBUnlock(src);
+	toState.TOS_dos16[3] = got;
+	TOCHECK(got == usize);
+	if (got == usize)
+	    @call t::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT(MemDeref(dm));
+	MemFree(dm);
+    }
+    memset(buf, 0, sizeof(buf));
+    toState.TOS_dos16[4] = (word) @call t::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    {
+	TextReference tr;
+
+	memset(&tr, 0, sizeof(tr));
+	tr.TR_type = TRT_POINTER;
+	tr.TR_ref.TRU_pointer.TRP_pointer = buf;
+	(void) @call t::MSG_VIS_TEXT_GET_TEXT_RANGE(0, tr,
+					sizeof(toState.TOS_dos16Text) - 1, 0);
+    }
+    memcpy(toState.TOS_dos16Text, buf, sizeof(toState.TOS_dos16Text) - 1);
+    toState.TOS_dos16[5] = @call t::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &d, &a, 1,
+								 0);
+    toState.TOS_dos16[6] = a.VTCA_fontID;
+    toState.TOS_dos16[7] = a.VTCA_pointSize.WBF_int;
+    /* (the title in 16 points, the text in 12: the elements read
+     * above, by the 5-byte runs of the page) */
+    TOCHECK(toState.TOS_dos16[3] == 546 && toState.TOS_dos16[4] == 210 &&
+	    !memcmp(buf, "Table of Contents - Directory Lister", 36) &&
+	    toState.TOS_dos16[5] == 4 && a.VTCA_fontID == 0x1200 &&
+	    a.VTCA_pointSize.WBF_int == 16);
+    TOCHECK(@call t::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &d, &a, 51, 50) == 8 &&
+	    a.VTCA_fontID == 0x1200 && a.VTCA_pointSize.WBF_int == 12);
+    @call t::MSG_META_OBJ_FREE();
+    if (lib)
+	GeodeFreeLibrary(lib);
+
+    VMClose(f, FALSE);
+    TOCHECK(copy != 0 && made != 0);
+
+    /* the files' bytes */
+    fb = TOFileBytes("dirls11", &fsize, &fmh);
+    gb = TOFileBytes("TODOS16.VM", &gsize, &gmh);
+    TOCHECK(fb && gb);
+    if (fb && gb) {
+	fc = TOFileChunk(fb, fsize, map.HM_charAttrs,
+			 TO_FILE_ELEMENT_ARRAY_CHUNK, &csize);
+	gc = TOFileChunk(gb, gsize, copy, TO_FILE_ELEMENT_ARRAY_CHUNK,
+			 &gcsize);
+	TOCHECK(fc && gc && csize == 12 + 11 * 38 && gcsize == csize &&
+		!memcmp(fc, gc, csize));
+	toState.TOS_dos16[1] |= (fc && gc && gcsize == csize &&
+				 !memcmp(fc, gc, csize)) ? 0x100 : 0;
+	/* the runs: 5 bytes each, at 12 */
+	p = (byte *) TOFileChunk(gb, gsize, made,
+				 TO_FILE_ELEMENT_ARRAY_CHUNK, &gcsize);
+	TOCHECK(p && gcsize == 12 + 2 * 5 && TOGet16(p) == 2 &&
+		TOGet16(p + 2) == 5 && TOGet16(p + 6) == 12);
+	if (p) {
+	    static const byte runs[] = { 0x45, 0x23, 0x01, 7, 0,
+					 0xff, 0xff, 0xff, 0xff, 0xff };
+	    TOCHECK(!memcmp(p + 12, runs, sizeof(runs)));
+	}
+	/* the element: 38 bytes at 10, the fields at the DOS16 offsets */
+	p = (byte *) TOFileChunk(gb, gsize, made,
+				 TO_FILE_ELEMENT_ARRAY_CHUNK + 2, &gcsize);
+	TOCHECK(p && gcsize == 10 + 38 && TOGet16(p) == 1 &&
+		TOGet16(p + 2) == 38 && TOGet16(p + 6) == 10);
+	if (p) {
+	    p += 10;
+	    TOCHECK(p[0] == 1 && p[1] == 0 && p[2] == 0 &&	/* refs */
+		    TOGet16(p + 3) == CA_NULL_ELEMENT &&	/* style */
+		    TOGet16(p + 5) == 0x1234 &&			/* font */
+		    p[7] == 0x80 && TOGet16(p + 8) == 24 &&	/* size */
+		    p[11] == C_BLACK &&				/* color */
+		    TOGet16(p + 15) == 0xfffe &&		/* kerning */
+		    p[17] == FWI_MEDIUM && p[18] == FW_NORMAL &&
+		    TOGet16(p + 19) == VTES_BOXED &&
+		    p[21] == SDM_100 && p[24] == C_WHITE &&
+		    p[28] == SDM_0);
+	}
+    }
+    if (fmh)
+	MemFree(fmh);
+    if (gmh)
+	MemFree(gmh);
+}
+
 /* step 55: ICInit, then the spell check of TOText from its start: the
  * first unknown word; 56: on from the end of the selection: a word
  * twice; 57: on to the end; 58: the selection only (one word), then
@@ -4017,6 +4379,9 @@ static void HyphenStep(void)
 	break;
     case 62:
 	DBStylesStep();
+	break;
+    case 63:
+	DOS16Step();
 	break;
     }
     (void) @call TOText::MSG_VIS_TEXT_GET_ALL_PTR(buf);

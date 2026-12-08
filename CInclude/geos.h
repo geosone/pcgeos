@@ -353,7 +353,19 @@ typedef struct _ClassStruct ClassStruct;
  * Standard fixed point types
  */
 
-typedef struct {
+/*
+ * Port32: WordAndAHalf and WBFixed are 3 bytes as in DOS16, for the
+ * structures of documents that hold them (packed, geosport.h; the
+ * 16-bit compilers pack every structure).
+ */
+#ifndef GEOS_PACKED
+#define GEOS_PACKED
+#endif
+#if defined(GEOS_PORT32) && defined(__WATCOMC__)
+#pragma pack(push, 1)
+#endif
+
+typedef struct GEOS_PACKED {
     sword	WAAH_low;
     sbyte	WAAH_high;
 } WordAndAHalf;
@@ -365,10 +377,18 @@ typedef struct {
     sbyte	BBF_int;
 } BBFixed;
 
-typedef struct {
+typedef struct GEOS_PACKED {
     byte	WBF_frac;
     sword	WBF_int;
 } WBFixed;
+
+#ifdef GEOS_PORT32
+#ifdef __WATCOMC__
+#pragma pack(pop)
+#endif
+GEOS_DOS16_SIZE(WordAndAHalf, 3);
+GEOS_DOS16_SIZE(WBFixed, 3);
+#endif
 
 typedef dword WWFixedAsDWord;
 

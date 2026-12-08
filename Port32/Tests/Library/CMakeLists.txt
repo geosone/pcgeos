@@ -25,9 +25,11 @@ endforeach()
 geos_test_program(test_ui_vis EMBED ui uivis)
 geos_add_test(library.ui.vis test_ui_vis)
 
-# the text library (Library/Text): text objects off the screen
+# the text library (Library/Text): text objects off the screen; a help
+# file of the DOS16 product read and its structures written again
+# (Port32/ABI.md 14.2)
 geos_test_program(test_text EMBED ui ruler styles color text textobj berkeley
-                  vidmem)
+                  vidmem compress dirls11)
 geos_add_test(library.text test_text)
 
 # the ruler library (Library/Ruler) and the text ruler (Library/Text/Ruler):

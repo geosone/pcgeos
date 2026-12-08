@@ -42,7 +42,8 @@ typedef struct {
     word                EAH_freePtr;
 } ElementArrayHeader;
 
-typedef struct {
+/* (3 bytes, as in DOS16 documents: WordAndAHalf is packed, geos.h) */
+typedef struct GEOS_PACKED {
     WordAndAHalf        REH_refCount;
 } RefElementHeader;
 
@@ -313,9 +314,14 @@ typedef struct {
     word                NAH_dataSize;
 } NameArrayHeader;
 
-typedef struct {
+typedef struct GEOS_PACKED {
     RefElementHeader    NAE_meta;
 } NameArrayElement;
+
+#ifdef GEOS_PORT32
+GEOS_DOS16_SIZE(RefElementHeader, 3);
+GEOS_DOS16_SIZE(NameArrayElement, 3);
+#endif
 
 typedef struct {
     RefElementHeader    NAME_meta;

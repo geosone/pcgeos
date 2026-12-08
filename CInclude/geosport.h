@@ -49,6 +49,26 @@ typedef byte		ByteEnum;
 typedef sword		Boolean;
 typedef uint16_t	wchar;		/* GEOS DBCS character: 16 bit */
 
+/* --- structures of documents in the DOS16 layout ------------------------- */
+/*
+ * A structure kept in documents, VM files or transfer items whose size or
+ * field offsets differ from DOS16 only by alignment is packed to its DOS16
+ * layout (Port32/ABI.md section 14.2): typedef struct GEOS_PACKED { ... }.
+ * Open Watcom has no attribute: the headers the Watcom dos32 kernel build
+ * reads put #pragma pack(push, 1) around such structures.  Never pass the
+ * address of a member of a packed structure as a typed pointer (word *):
+ * copy it.  GEOS_DOS16_SIZE checks a structure's size.
+ */
+#if defined(__GNUC__)
+#define GEOS_PACKED		__attribute__((packed))
+#define GEOS_DOS16_SIZE(type, size) \
+	_Static_assert(sizeof(type) == (size), #type " has its DOS16 size")
+#else
+#define GEOS_PACKED
+#define GEOS_DOS16_SIZE(type, size) \
+	typedef char _geos_dos16_size_##type[sizeof(type) == (size) ? 1 : -1]
+#endif
+
 /* --- handles and object pointers ----------------------------------------- */
 typedef uint32_t	Handle;
 typedef word		ChunkHandle;	/* offset in an LMem block */
