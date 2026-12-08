@@ -1,0 +1,296 @@
+/*
+ * importMain.goc -- after importMain.asm: TransImport (an Ascii file
+ * into a text transfer item, through a clipboard text object of the
+ * text library) and TransGetFormat (whether a file is Ascii).  No DBCS:
+ * no JIS (DetectJapaneseCode, the code page juggling).
+ */
+@include <stdapp.goh>
+@include <Objects/vTextC.goh>
+#include <Objects/Text/tCommon.h>
+#include <fontID.h>
+#include <string.h>
+#include "asciiGeode.h"
+#include "importConstant.h"
+
+/* the asm's locals of TransImport, which ReadTextIntoClipboardObject
+ * inherits */
+typedef struct {
+    optr	TIL_textObj;
+    FileHandle	TIL_sourceFile;
+    VMFileHandle TIL_vmFile;
+} TransImportLocals;
+
+/***********************************************************************
+ *		InitializeClipboardObject
+ ***********************************************************************
+ * SYNOPSIS:	Initialize the clipboard object: a monospaced font of
+ *		12 points
+ ***********************************************************************/
+static void
+InitializeClipboardObject(optr textObj)
+{
+    WWFixed size;
+
+    /* Set the font to be monospaced. */
+    @call textObj::MSG_VIS_TEXT_SET_FONT_ID(FID_DTC_URW_MONO,
+					     TEXT_ADDRESS_PAST_END,
+					     TEXT_ADDRESS_PAST_END);
+    /* Set the point size of the font to be 10 CPI */
+    size.WWF_frac = 0;
+    size.WWF_int = 12;
+    @call textObj::MSG_VIS_TEXT_SET_POINT_SIZE(size, TEXT_ADDRESS_PAST_END,
+						TEXT_ADDRESS_PAST_END);
+}
+
+/***********************************************************************
+ *		ConvertBufferToGeos
+ ***********************************************************************
+ * SYNOPSIS:	Convert a buffer from DOS to GEOS, in place: unknown
+ *		characters become C_CTRL_A, then every control character
+ *		but TAB, CR and the page break goes
+ * RETURN:	the new length; TRUE in *error if a character could not
+ *		be mapped (the asm: carry set)
+ ***********************************************************************/
+static word
+ConvertBufferToGeos(char *buf, word size, Boolean *error)
+{
+    word si, di;
+    char c;
+
+    /*
+     * Convert to the GEOS character set, replacing all unknown
+     * characters with C_CTRL_A.  If invalid DOS characters exist in
+     * the file (or if the user tried to read in a file consisting of
+     * a format other than the selected format) stop importing and
+     * return an error.
+     */
+    *error = LocalDosToGeos(buf, size, C_CTRL_A);
+    if (*error)
+	return 0;
+    for (si = di = 0; si < size; si++) {
+	c = buf[si];
+	if (c == C_TAB || c == C_CR || c == C_CTRL_L /* C_PAGE_BREAK */ ||
+	    (byte) c >= ' ')
+	    buf[di++] = c;		/* else skip it */
+    }
+    return di;
+}
+
+/***********************************************************************
+ *		ReadTextIntoClipboardObject
+ ***********************************************************************
+ * SYNOPSIS:	Read the source file text into the clipboard object,
+ *		through an intermediate buffer in which the text is
+ *		converted to the GEOS character set
+ * RETURN:	TransError (TE_NO_ERROR = 0)
+ ***********************************************************************/
+static TransError
+ReadTextIntoClipboardObject(const TransImportLocals *til)
+{
+    MemHandle buffer;
+    TransError err = TE_NO_ERROR;
+    Boolean convertError;
+    word count;
+    char *buf;
+
+    buffer = MemAlloc(READ_WRITE_BLOCK_SIZE, HF_DYNAMIC, HAF_LOCK);
+    if (!buffer)
+	return TE_OUT_OF_MEMORY;
+    buf = MemDeref(buffer);
+    for (;;) {
+	/* Read the data from the document into the buffer and convert
+	 * the buffer. */
+	count = FileRead(til->TIL_sourceFile, buf, READ_WRITE_BLOCK_SIZE,
+			 FALSE);
+	if (ThreadGetError() && ThreadGetError() != ERROR_SHORT_READ_WRITE) {
+	    err = TE_FILE_READ;		/* quit on any error other than
+					 * short read */
+	    break;
+	}
+	if (!count)
+	    break;
+	count = ConvertBufferToGeos(buf, count, &convertError);
+	if (convertError) {
+	    err = TE_IMPORT_ERROR;	/* invalid character */
+	    break;
+	}
+	if (!count)
+	    continue;
+	/* Append the data to the text object. */
+	@call til->TIL_textObj::MSG_VIS_TEXT_APPEND_BLOCK(buffer, count);
+    }
+    MemFree(buffer);
+    return err;
+}
+
+/***********************************************************************
+ *		AddPageSetupInfo
+ ***********************************************************************
+ * SYNOPSIS:	Add page setup information (8.5 x 11 inches, 1 inch
+ *		margins, one column) to the TextTransferBlockHeader
+ ***********************************************************************/
+static void
+AddPageSetupInfo(VMFileHandle vmFile, VMBlockHandle header)
+{
+    TextTransferBlockHeader *ttbh;
+    PageSetupInfo *psi;
+    VMBlockHandle block;
+    MemHandle mh;
+
+    /* Allocate a vm block to hold the PageSetupInfo structure. */
+    block = VMAlloc(vmFile, sizeof(PageSetupInfo), 0);
+
+    /* Stuff the handle of the pageSetup block in the
+     * TextTransferBlockHeader. */
+    ttbh = VMLock(vmFile, header, &mh);
+    ttbh->TTBH_pageSetup = VMCHAIN_MAKE_FROM_VM_BLOCK(block);
+    VMDirty(mh);
+    VMUnlock(mh);
+
+    /* Fill in the PageSetupInfo structure. */
+    psi = VMLock(vmFile, block, &mh);
+    VMDirty(mh);
+    psi->PSI_meta.VMC_next = 0;
+    psi->PSI_numColumns = 1;
+    psi->PSI_columnSpacing = 0;
+    psi->PSI_ruleWidth = 0;
+    psi->PSI_page.XYS_width = DEFAULT_PAGE_WIDTH;
+    psi->PSI_page.XYS_height = DEFAULT_PAGE_HEIGHT;
+    psi->PSI_leftMargin = DEFAULT_LEFT_MARGIN << 3;
+    psi->PSI_rightMargin = DEFAULT_RIGHT_MARGIN << 3;
+    psi->PSI_topMargin = DEFAULT_TOP_MARGIN << 3;
+    psi->PSI_bottomMargin = DEFAULT_BOTTOM_MARGIN << 3;
+    psi->PSI_layout.PL_paper = 0;
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		TransImport
+ ***********************************************************************
+ * SYNOPSIS:	Import from Ascii file to transfer item
+ * RETURN:	TransError (0 = no error); result: the VM chain of the
+ *		transfer item, CIF_TEXT of MANUFACTURER_ID_GEOWORKS
+ *		(the asm left bx and si as they came: the format and
+ *		manufacturer of xlatLib.def's TR_IMPORT were garbage)
+ ***********************************************************************/
+TransError
+TransImport(ImportFrame *frame, TransImportResult *result)
+{
+    TransImportLocals til;
+    VMBlockHandle header;
+    TransError err;
+
+#if ERROR_CHECK
+    if (frame->IF_formatNumber >= IDSF__last)
+	return TE_INVALID_FORMAT;
+#endif
+    /* Save the source file handle. */
+    til.TIL_sourceFile = frame->IF_sourceFile;
+
+    /* Set up the clipboard object. */
+    til.TIL_vmFile = frame->IF_transferVMFile;
+    til.TIL_textObj = TextAllocClipboardObject(til.TIL_vmFile, 0, 0);
+    InitializeClipboardObject(til.TIL_textObj);
+
+    /* Read in text from file. */
+    err = ReadTextIntoClipboardObject(&til);
+    if (err) {
+	(void) TextFinishWithClipboardObject(til.TIL_textObj,
+					     TCO_RETURN_NOTHING, NullOptr,
+					     NULL);
+	return err;
+    }
+
+    /* Get the transfer format. */
+    header = TextFinishWithClipboardObject(til.TIL_textObj,
+					   TCO_RETURN_TRANSFER_FORMAT,
+					   NullOptr, NULL);
+
+    /* Append a block with the PageSetupInfo structure to the transfer
+     * format. */
+    AddPageSetupInfo(til.TIL_vmFile, header);
+
+    result->TIR_transferVMChain = VMCHAIN_MAKE_FROM_VM_BLOCK(header);
+    result->TIR_clipboardFormat = CIF_TEXT;
+    result->TIR_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		TransGetFormat
+ ***********************************************************************
+ * SYNOPSIS:	Determine if the file is in Ascii format: no RTF, and
+ *		none of the control characters but TAB, LF and CR in its
+ *		first READ_WRITE_BLOCK_SIZE bytes (a C_CTRL_Z, the DOS
+ *		end-of-file marker, as the last of them)
+ * RETURN:	TE_NO_ERROR; *formatNumber the format, or NO_IDEA_FORMAT
+ ***********************************************************************/
+static const char rtfIdentifier1[] = "{\\rtf";
+static const char rtfIdentifier2[] = "{\\RTF";
+static const char *const excludedFormats[] = {
+    rtfIdentifier1, rtfIdentifier2, NULL
+};
+/* (the identifiers are of one length: no strlen, no ansic) */
+#define EXCLUDED_ID_LENGTH	(sizeof(rtfIdentifier1) - 1)
+
+TransError
+TransGetFormat(FileHandle file, word *formatNumber)
+{
+    const char *const *excl;
+    MemHandle buffer;
+    Boolean failed = TRUE;
+    word count, i;
+    byte c;
+    char *buf;
+
+    *formatNumber = (word) NO_IDEA_FORMAT;	/* assume failure */
+    /* Allocate a buffer for accessing data file */
+    buffer = MemAlloc(READ_WRITE_BLOCK_SIZE, HF_DYNAMIC, HAF_LOCK);
+    if (!buffer)
+	return TE_NO_ERROR;
+    buf = MemDeref(buffer);
+
+    /* Read in the first READ_WRITE_BLOCK_SIZE bytes into the buffer */
+    count = FileRead(file, buf, READ_WRITE_BLOCK_SIZE, FALSE);
+    if (ThreadGetError() && ThreadGetError() != ERROR_SHORT_READ_WRITE)
+	goto freeBuffer;		/* if anything but short read */
+    failed = FALSE;			/* no characters = success! */
+    if (!count)
+	goto freeBuffer;
+
+    /*
+     * Check for excluded formats first by scanning for text at the
+     * beginning of the file that identifies the format.  If something
+     * matches, we're done (and assume that another translation
+     * library will handle the file).
+     */
+    for (excl = excludedFormats; *excl; excl++)
+	if (EXCLUDED_ID_LENGTH <= count &&
+	    !memcmp(buf, *excl, EXCLUDED_ID_LENGTH)) {
+	    failed = TRUE;
+	    goto freeBuffer;
+	}
+
+    /*
+     * Scan for non-ASCII data: values below 0x20 that don't
+     * correspond to normal ASCII characters in that range (C_TAB,
+     * C_LINEFEED, C_ENTER).  We also allow C_CTRL_Z, a valid
+     * end-of-file marker in DOS, as the last character read (or the
+     * READ_WRITE_BLOCK_SIZE'th).
+     */
+    for (i = 0; i < count; i++) {
+	c = (byte) buf[i];
+	if (c >= 0x20 || c == C_TAB || c == C_LINEFEED || c == C_ENTER)
+	    continue;
+	if (i != count - 1 || c != C_CTRL_Z) {
+	    failed = TRUE;
+	    break;
+	}
+    }
+
+freeBuffer:
+    MemFree(buffer);
+    if (!failed)
+	*formatNumber = IDSF_ASCII;	/* else return format #0 */
+    return TE_NO_ERROR;
+}

@@ -10689,6 +10689,137 @@ paste, protocol); copy, split, join, lengths; the mouse in beginner
 create and edit modes with undo and redo; Blend; the spline saved to
 its VM file and read back.
 
+## 13bm. The bitmap library (`Library/Bitmap`)
+
+- **Where:** one `.goc` file per asm file beside it: `bitmap.goc`
+  (VisBitmapClass and the exported `DrawBitmapToGState`), `bitmap*.goc`
+  (transfer, undo, ants, gstates, keyboard, UI notifications),
+  `backupProcess.goc`, `fatbits.goc`, the tools (`tool.goc`,
+  `dragTool.goc` … `fatbitsTool.goc`), `pointerImages.goc` and the two
+  controllers (`uiToolControl.goc`, `uiFormatControl.goc`).
+  `bitmapMain.goc` has the `@classdecl` of all 18 classes and the
+  `@extern method` lines of the others. `textTool.asm` and
+  `visTextForBitmaps.asm` are all `if 0`, `bitmapC.asm` only stubs: no
+  C files. The controllers' objects come from the `.ui` files through
+  `uic -g` (`bitmapObjs`). `bitmap32.gp` keeps the entry numbers of
+  `bitmap.gp`.
+- **The contract:** `bitmapInt.goh` (types, the locks) and
+  `bitmapProto.goh` (routines across files, with numbered interface
+  notes). State the asm kept in registers across an edit (the VisBitmap,
+  the VM file, the gstring of a transfer) is held per object under a
+  thread lock, not in thread-local storage: geodes have no TLS. 32-bit
+  handles that the asm passed in one `VBEBP_*` word are split into two.
+  Mouse events sent to a tool get a local `MouseReturnParams`; handlers
+  write `retVal` only when it is non-NULL (ABI: sent mouse events carry
+  NULL).
+- **The backup thread:** `BitmapBackupProcessClass` is made with
+  `MSG_PROCESS_CREATE_EVENT_THREAD`; the backup bitmap stays one edit
+  behind and the thread detaches when the bitmap loses the target.
+- **`bitmapC.goh` changes** (also seen by the 16-bit build, where they
+  fix the C header): `MSG_VIS_BITMAP_DRAW_BACKUP_BITMAP_TO_GSTATE` and
+  `MSG_TOOL_CLEANUP_AFTER_EXPOSE` added (the C message numbers were one
+  off against the asm), `VBTCF_ELLIPSE` 0x08 and `DRAW_ELLIPSE` 0x04,
+  `MSG_VBFC_ESTIMATE_BITMAP_SIZE` is a `GEN_ITEM_GROUP_STATUS_MSG`,
+  typed handles and `ClassStruct *` class pointers; Port32 only:
+  `VBEK_memBlock` a `MemHandle` and the callback types. `geoworks.h`
+  gains `GWNT_BITMAP_CURRENT_FORMAT_CHANGE` (geoworks.def's name; the C
+  misspelling stays), `graphics.h` `IF_IGNORE_MASK`.
+- **Kernel and drivers it needed:** `GrSetUpdateGState` (new, Port32 C;
+  the ants are drawn through the window's update gstate);
+  `GrDrawHugeBitmap`/`GrFillHugeBitmap` (and the at-CP forms) record
+  into gstrings as the asm `HugeBitmapToString` (an empty header
+  element, then a slice per block); writing a path back to a gstring
+  skips the transform and pen move `GrBeginPath` stored;
+  `GrGetPathBoundsDWord` after the asm (played into a window-less gstate
+  with line width 0, untransformed by `GS_TMatrix`); `ObjSetFlags`
+  dirties the VM block (`ObjHandleDirtyFlags`); `DR_VID_GETPIXEL`
+  returns the raw pixel in ah as the asm, so `GrGetPoint` has the
+  palette index in the top byte; vidmem's mono `MM_SET`/`MM_CLEAR`.
+- **Not kept** (asm slips, fixed minimally; the files' comments have
+  the full list): undo with no last edit left the chain open; stale
+  bytes in undo flags; a garbage transfer item registered on a failed
+  start-move-copy; leaked gstrings, gstates and lock counts in the
+  transfer paths and the format controller; `VA_REALIZED` cleared in
+  `VI_geoAttrs` instead of `VI_attrs`; the remapping translated by
+  (-top, -left); the line tool's 45 degree constrain never went
+  negative (`jns` after a `test` of the sign mask); flood fill from a
+  point outside the bitmap; garbage return values and draw flags.
+- **Kept quirks:** `BitmapDrawGStringToMask` ignores x and y;
+  `WRITE_CHANGES` clears the last edit even when undone; the flood fill
+  stops above its stack danger level instead of growing; the pencil's
+  inval rect is not normalised; the arrow-key shortcuts do nothing.
+
+ctest `library.bitmap` (`Port32/Tests/Geode/bitmapobj.goc`, 190
+checks): every format; drawing; the tools by the mouse (line, rect,
+ellipse, pencil, eraser, flood fill, drag) with pixels checked; undo and
+redo; selection, ants, copy, paste, delete, select all; format,
+resolution, resize, contort; the backup thread; fatbits; tool and format
+notifications; the bitmap made dormant, saved and read back. Not
+covered: the controllers' UI and fatbits in a real window.
+
+## 13bn. The impex library (`Library/Impex`) and the ASCII translation library
+
+- **Where:** one `.goc` per asm file in `Main/`, `UI/` and `Map/`; the
+  managers (`mainManager.goc`: ImpexThreadProcessClass, `uiManager.goc`:
+  the controllers, format list and mask field, `mapManager.goc`:
+  ImpexMapControlClass) have the `@classdecl`s and the `@extern method`
+  lines. The `*Red` files (`ALLOW_FLOPPY_BASED_LIBS`), `mainC.asm` and
+  `uiC.asm` have no C files (the C entry points are the routines
+  themselves). Three `uic -g` runs: `impexObjs` (`UI/uiMain.ui`),
+  `impexMapObjs` (`Map/mapCtrl.ui`), `impexErrObjs`
+  (`Main/mainStrings.ui`). `impex32.gp` keeps the entry numbers and
+  needs `ansic`.
+- **Translation libraries on Port32** (`xlatLib.h`, Port32 section):
+  the routines are C functions reached with `ProcGetLibraryEntry` by
+  their `TR_*` entry numbers; the library exports its
+  `TranslationLibraryHeader` as the variable `TransLibraryHeader`,
+  which impex finds with the new kernel routine `GeodeFindExport`.
+  FileEnum has no `FEA_TOKEN` for Port32 geodes yet, so `FormatEnum`
+  loads each `*.geo` of `SP_IMPORT_EXPORT_DRIVERS` and checks its token
+  with `GeodeGetInfo` (interim). A library that cannot be loaded shows
+  `IE_COULD_NOT_OPEN_XLIB`, a missing header `IE_ERROR_READING_XLIB`.
+- **The impex thread** is made with plain `MSG_PROCESS_CREATE_EVENT_
+  THREAD` through `@callsuper` on the application's process (the
+  `_WITH_OWNER` form would make the kernel take the geode handle for an
+  object block). `callerID` is 16 bits: the thread's detach takes its
+  ImpexThreadInfo from its thread list entry, and the ack carries the
+  ImpexThreadState in the low byte. Only the thread's own controller
+  detaches it: an application with both an import and an export
+  control got one ack for two detaches and hung at exit (asm).
+- **Header changes:** `ieCommon.h`: `ITP_internal` a struct (thread,
+  info block); `impex.goh`: Port32 handle types, the metafile routines
+  take `void *`, three missing messages, `MSG_IMC_REQUEST_SOURCE/DEST/
+  MAP_MONIKER` take `(optr list, word id)` as the list sends;
+  `xlatLib.h`: `TE_NOTHING_TO_EXPORT` and the Port32 section; `file.h`:
+  `ERROR_INVALID_NAME`.
+- **Fixed below impex:** goc wrote message numbers from 0x8000 up as
+  negative values in 32-bit output (every child offset came back 0; the
+  16-bit output is unchanged); `ECCheckClass` was exported but missing;
+  `ThreadDestroy` checks the handle of an app thread that is already
+  gone; the EPS library's protocol is 4.0.
+- **Not kept:** leaked FormatInfo locks and info blocks, a missing
+  `FilePopDir`, a library left loaded after a failed load, writes to the
+  info block after unlocking it, the 65536-times loop with no formats,
+  the default mask copied past its chunk, garbage register arguments.
+- **Kept quirks:** a format's number counts only formats that passed
+  the capability test; temp file digits wrap at '9'; the output file is
+  deleted only with `ITS_ERROR` and `ITS_ACTION` set.
+- **The ASCII library** (`Library/Trans/Text/Ascii`, with
+  `Library/Trans/TransCommon`'s `transLibEntry.c` and `transUI.c`):
+  imports DOS text (code page mapping, tabs, page breaks) into a text
+  transfer item and exports one to CR LF text. Not ported: the
+  translation library semaphore and the options UI; no double-byte
+  formats.
+
+ctest `library.impex` (`Port32/Tests/Geode/impexobj.goc` and
+`test_impex.c`, 197 checks): temp files, the metafile routines with
+ascii; the format lists of an import and an export control built
+off-screen; import of a DOS file through the import control; exports
+checked byte for byte, overwrite asked and refused; errors answered
+non-interactively (not ASCII, file gone, bad name, no libraries, hidden
+errors); detach with an export pending (thread, blocks, waste folder,
+geodes unloaded); the map control in export mode.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

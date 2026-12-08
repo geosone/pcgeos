@@ -1,0 +1,270 @@
+/*
+ * bitmapAnts.goc -- after bitmapAnts.asm: the selection ants, the path
+ * of the main gstate stroked in MM_INVERT with a moving diagonal line
+ * mask, advanced by a one-shot timer (MSG_VIS_BITMAP_ADVANCE_SELECTION_
+ * ANTS every ANT_TIMER_PERIOD ticks).
+ *
+ * VBI_antMaskOffset is the index of the current mask in AntMasks (the
+ * asm: the offset of an AntMask in the code segment, each naming the
+ * next).  VBI_antTimer is 0, VIS_BITMAP_ANT_TIMER_PAUSED or the timer
+ * (compared unsigned with PAUSED as the asm).
+ *
+ * The edit callback DrawSelectionAntsCB got the mask in ss:ax; here the
+ * eight mask bytes travel in VBEBP_ax..VBEBP_dx (low byte first), which
+ * MSG_VIS_BITMAP_DISPLAY_INTERACTIVE_FEEDBACK passes on untouched.
+ */
+@include "bitmapInt.goh"
+
+#define NUM_ANT_MASKS	8
+
+/* essentially diagonal lines, 4 pixels wide, spaced four pixels apart;
+ * each one is the one before shifted (AntMask1 .. AntMask8) */
+static const DrawMask AntMasks[NUM_ANT_MASKS] = {
+    { 0xf0, 0x78, 0x3c, 0x1e, 0x0f, 0x87, 0xc3, 0xe1 },
+    { 0x78, 0x3c, 0x1e, 0x0f, 0x87, 0xc3, 0xe1, 0xf0 },
+    { 0x3c, 0x1e, 0x0f, 0x87, 0xc3, 0xe1, 0xf0, 0x78 },
+    { 0x1e, 0x0f, 0x87, 0xc3, 0xe1, 0xf0, 0x78, 0x3c },
+    { 0x0f, 0x87, 0xc3, 0xe1, 0xf0, 0x78, 0x3c, 0x1e },
+    { 0x87, 0xc3, 0xe1, 0xf0, 0x78, 0x3c, 0x1e, 0x0f },
+    { 0xc3, 0xe1, 0xf0, 0x78, 0x3c, 0x1e, 0x0f, 0x87 },
+    { 0xe1, 0xf0, 0x78, 0x3c, 0x1e, 0x0f, 0x87, 0xc3 }
+};
+
+/* AntMaskWord: mask bytes i, i + 1 as a word (the asm's {word}) */
+#define AntMaskWord(m, i)	((word) ((m)[i] | ((word) (m)[(i) + 1] << 8)))
+
+/*
+ * DrawSelectionAntsCB: stroke the gstate's path inverted, line width 0,
+ * with the mask passed in ax..dx
+ */
+static void
+DrawSelectionAntsCB(GStateHandle gstate, word ax, word bx, word cx,
+		    word dx)
+{
+    DrawMask mask;
+
+    mask[0] = (byte) ax; mask[1] = (byte) (ax >> 8);
+    mask[2] = (byte) bx; mask[3] = (byte) (bx >> 8);
+    mask[4] = (byte) cx; mask[5] = (byte) (cx >> 8);
+    mask[6] = (byte) dx; mask[7] = (byte) (dx >> 8);
+
+    GrSaveState(gstate);
+    /* inverted, so that the ants don't destroy anything */
+    GrSetMixMode(gstate, MM_INVERT);
+    GrSetLineWidth(gstate, 0);
+    GrSetLineMaskCustom(gstate, (const DrawMask *) &mask);
+    GrDrawPath(gstate);
+    GrRestoreState(gstate);
+}
+
+/*
+ * DisplayAnts: MSG_VIS_BITMAP_DISPLAY_INTERACTIVE_FEEDBACK of
+ * DrawSelectionAntsCB with the mask, the inval rect the path bounds
+ * (right and bottom one more), token 0
+ */
+static void
+DisplayAnts(optr oself, const byte *mask, const Rectangle *r)
+{
+    VisBitmapEditBitmapParams p;
+
+    memset(&p, 0, sizeof(p));
+    p.VBEBP_token = 0;
+    p.VBEBP_ax = AntMaskWord(mask, 0);
+    p.VBEBP_bx = AntMaskWord(mask, 2);
+    p.VBEBP_cx = AntMaskWord(mask, 4);
+    p.VBEBP_dx = AntMaskWord(mask, 6);
+    p.VBEBP_invalRect.R_left = r->R_left;
+    p.VBEBP_invalRect.R_top = r->R_top;
+    p.VBEBP_invalRect.R_right = (sword) (r->R_right + 1);
+    p.VBEBP_invalRect.R_bottom = (sword) (r->R_bottom + 1);
+    p.VBEBP_maskColor = C_BLACK;
+    p.VBEBP_routine = DrawSelectionAntsCB;
+    p.VBEBP_maskRoutine = DrawSelectionAntsCB;
+    @call oself::MSG_VIS_BITMAP_DISPLAY_INTERACTIVE_FEEDBACK(p);
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS
+ ***********************************************************************
+ * If the main gstate has a path: copy it to the screen gstate (and with
+ * a fatbits window to a copy of the bitmap, the interactive display
+ * kit, so the main bitmap is not touched in case the document is
+ * saved), start the timer and draw the first ants.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS
+{
+    GStateHandle mainGState, screen, gstate;
+    VisBitmapDisplayKit *kit;
+    VMBitmap bm;
+    VMFileHandle clip;
+    VMBlockHandle block;
+    ThreadHandle thread;
+    TimerHandle timer;
+    word id;
+
+    /* a timer going already (or paused): nothing to do */
+    if (pself->VBI_antTimer >= VIS_BITMAP_ANT_TIMER_PAUSED)
+	return;
+
+    /* copy the bitmap's path to the screen gstate */
+    mainGState = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    if (!mainGState || !GrTestPath(mainGState, GPT_CURRENT))
+	return;
+    screen = @call oself::MSG_VIS_BITMAP_GET_SCREEN_GSTATE();
+    if (!screen)
+	return;
+    CopyPath(screen, mainGState, 0, 0);
+
+    if (VisBitmapCheckFatbitsActive(oself)) {
+	kit = ObjVarFindData(oself, ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT);
+	if (kit) {
+	    gstate = kit->VBDK_gstate;
+	} else {
+	    /* a copy of the bitmap to draw ants to, in the clipboard
+	     * file */
+	    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&bm);
+	    if (!bm.VMB_vmBlock)
+		goto startTimer;
+	    clip = ClipboardGetClipboardFile();
+	    block = VMCHAIN_GET_VM_BLOCK(VMCopyVMChain(bm.VMB_vmFile,
+				VMCHAIN_MAKE_FROM_VM_BLOCK(bm.VMB_vmBlock),
+				clip));
+	    /* Kept quirk: the exposure OD is the running thread with the
+	     * VisBitmap's chunk (di = thread, si = chunk in the asm) */
+	    thread = (ThreadHandle) ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+	    gstate = GrEditBitmap(clip, block,
+				  ConstructOptr(thread, OptrToChunk(oself)));
+	    HackAroundWinScale(gstate);
+	    kit = ObjVarAddData(oself, ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT,
+				sizeof(VisBitmapDisplayKit));
+	    kit->VBDK_bitmap = block;
+	    kit->VBDK_gstate = gstate;
+	}
+	CopyPath(gstate, mainGState, 0, 0);
+    }
+
+startTimer:
+    timer = TimerStart(TIMER_EVENT_ONE_SHOT, oself, ANT_TIMER_PERIOD,
+		       MSG_VIS_BITMAP_ADVANCE_SELECTION_ANTS, 0, &id);
+    pself = BitmapInstOf(oself);
+    pself->VBI_antTimer = timer;
+    pself->VBI_antMaskOffset = 0;		/* AntMask1 */
+
+    /* draw the first set of ants */
+    @call oself::MSG_VIS_BITMAP_DRAW_SELECTION_ANTS();
+    BitmapInstOf(oself)->VBI_undoFlags |= VBUF_ANTS_DRAWN;
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_DRAW_SELECTION_ANTS
+ ***********************************************************************
+ * The path of the main gstate (VBI_mainKit, no message) stroked with
+ * the current mask; nothing without a path.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_DRAW_SELECTION_ANTS
+{
+    DrawMask mask;
+    GStateHandle gstate;
+    Rectangle r;
+
+    memcpy(mask, AntMasks[pself->VBI_antMaskOffset % NUM_ANT_MASKS],
+	   sizeof(DrawMask));
+    gstate = pself->VBI_mainKit.VBK_gstate;
+    if (!gstate)
+	return;
+    if (GrGetPathBounds(gstate, GPT_CURRENT, &r))
+	return;
+    DisplayAnts(oself, mask, &r);
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_ADVANCE_SELECTION_ANTS
+ ***********************************************************************
+ * The next timer started; the ants drawn if they are not, else moved to
+ * the next mask by drawing new XOR old (no flashing).
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_ADVANCE_SELECTION_ANTS
+{
+    DrawMask mask;
+    GStateHandle gstate;
+    Rectangle r;
+    word oldIndex, newIndex, i, id;
+
+    /* only advance if we have a valid timer */
+    if (pself->VBI_antTimer <= VIS_BITMAP_ANT_TIMER_PAUSED)
+	return;
+
+    /* start up another timer */
+    pself->VBI_antTimer = TimerStart(TIMER_EVENT_ONE_SHOT, oself,
+				     ANT_TIMER_PERIOD,
+				     MSG_VIS_BITMAP_ADVANCE_SELECTION_ANTS,
+				     0, &id);
+
+    /* our "first" advance: just draw */
+    if (!(pself->VBI_undoFlags & VBUF_ANTS_DRAWN)) {
+	@call oself::MSG_VIS_BITMAP_DRAW_SELECTION_ANTS();
+	BitmapInstOf(oself)->VBI_undoFlags |= VBUF_ANTS_DRAWN;
+	return;
+    }
+
+    /* the mask to draw = new XOR old */
+    oldIndex = pself->VBI_antMaskOffset % NUM_ANT_MASKS;
+    newIndex = (word) ((oldIndex + 1) % NUM_ANT_MASKS);
+    pself->VBI_antMaskOffset = newIndex;
+    for (i = 0; i < sizeof(DrawMask); i++)
+	mask[i] = (byte) (AntMasks[newIndex][i] ^ AntMasks[oldIndex][i]);
+
+    gstate = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    if (!gstate)
+	return;
+    /* Kept quirk: the asm ignored GrGetPathBounds's carry (no path);
+     * the bounds are then 0 here */
+    memset(&r, 0, sizeof(r));
+    (void) GrGetPathBounds(gstate, GPT_CURRENT, &r);
+    DisplayAnts(oself, mask, &r);
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_MAKE_SURE_NO_SELECTION_ANTS
+ ***********************************************************************
+ * Ants on screen: drawn again (inverted) to erase them; the timer goes
+ * on.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_MAKE_SURE_NO_SELECTION_ANTS
+{
+    if (!(pself->VBI_undoFlags & VBUF_ANTS_DRAWN))
+	return;
+    @call oself::MSG_VIS_BITMAP_DRAW_SELECTION_ANTS();
+    BitmapInstOf(oself)->VBI_undoFlags &= ~VBUF_ANTS_DRAWN;
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_KILL_SELECTION_ANTS
+ ***********************************************************************
+ * VBI_antTimer cleared (the one-shot timer is not stopped: an advance
+ * still in the queue finds no timer); with a running timer the ants
+ * erased and the interactive display kit destroyed.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_KILL_SELECTION_ANTS
+{
+    TimerHandle timer = pself->VBI_antTimer;
+    VisBitmapDisplayKit *kit;
+    GStateHandle gstate;
+
+    pself->VBI_antTimer = 0;
+    if (timer <= VIS_BITMAP_ANT_TIMER_PAUSED)
+	return;
+
+    /* erase the ants */
+    @call oself::MSG_VIS_BITMAP_MAKE_SURE_NO_SELECTION_ANTS();
+
+    /* destroy the copied gstate and bitmap if they exist */
+    kit = ObjVarFindData(oself, ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT);
+    if (!kit)
+	return;
+    gstate = kit->VBDK_gstate;
+    kit->VBDK_gstate = 0;
+    if (gstate)
+	GrDestroyBitmap(gstate, BMD_KILL_DATA);
+    ObjVarDeleteData(oself, ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT);
+}

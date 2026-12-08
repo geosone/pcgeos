@@ -1,0 +1,667 @@
+/*
+ * uiExportCtrl.goc -- after uiExportCtrl.asm: ExportControlClass, the
+ * export controller (the Export dialog: file selector for the
+ * destination, format list, file name, the format's UI and the
+ * application's UI).  The file name gets a default from the format's
+ * file mask.
+ *
+ * Not in this build: MSG_SPEC_BUILD_BRANCH (DEFAULT_MONIKER) and
+ * EnsureFileNameHasExtension (GPC_ONLY).  _DOS_LONG_NAME_SUPPORT is 0:
+ * EditDefaultName upcases the name.
+ */
+@include "impexInt.goh"
+@include "impexObjs.goh"
+
+#define ExportDeref(o) \
+    ((ExportControlInstance *) ObjDeref((o), \
+	word_offsetof(ImportExportBase, ImportExport_offset)))
+
+static void ExportSendDataClassesToFormatList(optr oself);
+static void ConstructDefaultName(optr oself, const TCHAR *mask);
+
+/***********************************************************************
+ *		External messages
+ ***********************************************************************/
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_SET_DATA_CLASSES
+{
+    EC_ERROR_IF(dataClass & ~(IDC_TEXT | IDC_GRAPHICS | IDC_SPREADSHEET |
+				IDC_FONT), ILLEGAL_IMPEX_DATA_CLASSES);
+    pself->ECI_dataClasses = dataClass;
+    ExportSendDataClassesToFormatList(oself);
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_DATA_CLASSES
+{
+    return pself->ECI_dataClasses;
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_SET_ACTION
+{
+    pself->ECI_destination = destOD;
+    pself->ECI_message = ECImsg;
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_SET_MSG
+{
+    pself->ECI_message = ECImsg;
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_ACTION
+{
+    retValue->message = pself->ECI_message;
+    retValue->unused = 0;
+    retValue->destOD = pself->ECI_destination;
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_SET_ATTRS
+{
+    EC_ERROR_IF(attrs & ~ECA_IGNORE_INPUT, EXPORT_CONTROL_ILLEGAL_ATTRS);
+    pself->ECI_attrs = attrs;
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_ATTRS
+{
+    return pself->ECI_attrs;
+}
+
+/*
+ * The application has made the transfer format: the impex thread of the
+ * export gets MSG_ITP_EXPORT_FROM_APP_COMPLETE with (a copy of) the
+ * parameters.
+ */
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_EXPORT_COMPLETE
+{
+    optr thread = ConstructOptr(itParams->ITP_internal.IITP_thread, 0);
+
+    (void) pself;
+    @send thread::MSG_ITP_EXPORT_FROM_APP_COMPLETE(itParams);
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+
+static const GCNListType EC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_DOCUMENT_CHANGE }
+};
+
+static const NotificationType EC_notifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_DOCUMENT_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo EC_childList[6];
+static GenControlFeaturesInfo EC_featuresList[4];
+static GenControlChildInfo EC_toolList[1];
+static GenControlFeaturesInfo EC_toolFeaturesList[1];
+static GenControlBuildInfo EC_dupInfo;
+
+static void
+SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+	 GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &EC_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&EC_childList[0], @ExportGlyphParent, EXPORTCF_GLYPH,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&EC_childList[1], @ExportAppUIParent, EXPORTCF_BASIC,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&EC_childList[2], @ExportFileNameAndFormatListParent,
+	     EXPORTCF_BASIC, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&EC_childList[3], @ExportFormatUIParent,
+	     EXPORTCF_FORMAT_OPTIONS, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&EC_childList[4], @ExportFileSelector, EXPORTCF_BASIC,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&EC_childList[5], @ExportTrigger, EXPORTCF_EXPORT_TRIGGER,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+
+    SetFeature(&EC_featuresList[0], @ExportGlyphParent, NullOptr);
+    SetFeature(&EC_featuresList[1], @ExportFormatListParent, NullOptr);
+    SetFeature(&EC_featuresList[2], @ExportFormatUIParent,
+	       @ExportFormatOptsName);
+    SetFeature(&EC_featuresList[3], @ExportTrigger, NullOptr);
+
+    SetChild(&EC_toolList[0], @ExportToolTrigger, EXPORTCTF_DIALOG_BOX,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetFeature(&EC_toolFeaturesList[0], @ExportToolTrigger,
+	       @ExportTriggerToolName);
+
+    d->GCBI_flags = GCBF_MANUALLY_REMOVE_FROM_ACTIVE_LIST;
+    d->GCBI_initFileKey = "exportControl";
+    d->GCBI_gcnList = EC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(EC_gcnList, GCNListType);
+    d->GCBI_notificationList = EC_notifyList;
+    d->GCBI_notificationCount = ARRAY_LEN(EC_notifyList, NotificationType);
+    d->GCBI_controllerName = @ExportControllerName;
+    d->GCBI_dupBlock = OptrToHandle(@ExportGlyphParent);
+    d->GCBI_childList = EC_childList;
+    d->GCBI_childCount = ARRAY_LEN(EC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = EC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(EC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = EXPORTC_DEFAULT_FEATURES;
+    d->GCBI_toolBlock = OptrToHandle(@ExportToolTrigger);
+    d->GCBI_toolList = EC_toolList;
+    d->GCBI_toolCount = ARRAY_LEN(EC_toolList, GenControlChildInfo);
+    d->GCBI_toolFeaturesList = EC_toolFeaturesList;
+    d->GCBI_toolFeaturesCount = ARRAY_LEN(EC_toolFeaturesList,
+					  GenControlFeaturesInfo);
+    d->GCBI_toolFeatures = EXPORTC_DEFAULT_TOOLBOX_FEATURES;
+    d->GCBI_helpContext = "dbExport";
+}
+
+@extern method ExportControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    *info = EC_dupInfo;
+}
+
+/***********************************************************************
+ *		MSG_EXPORT_CONTROL_GET_..._OFFSET
+ ***********************************************************************
+ * The chunk of a child if the feature that has it is on, else 0.
+ */
+@extern method ExportControlClass,
+		MSG_EXPORT_CONTROL_GET_FILE_SELECTOR_OFFSET
+{
+    (void) pself;
+    return (features & EXPORTCF_BASIC) ?
+	OptrToChunk(@ExportFileSelector) : 0;
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_FORMAT_LIST_OFFSET
+{
+    (void) pself;
+    return (features & EXPORTCF_BASIC) ? OptrToChunk(@ExportFormatList) : 0;
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_FILE_NAME_OFFSET
+{
+    (void) pself;
+    return (features & EXPORTCF_BASIC) ? OptrToChunk(@ExportFileName) : 0;
+}
+
+@extern method ExportControlClass,
+		MSG_EXPORT_CONTROL_GET_FORMAT_UI_PARENT_OFFSET
+{
+    (void) pself;
+    return (features & EXPORTCF_FORMAT_OPTIONS) ?
+	OptrToChunk(@ExportFormatUIParent) : 0;
+}
+
+@extern method ExportControlClass,
+		MSG_EXPORT_CONTROL_GET_APP_UI_PARENT_OFFSET
+{
+    (void) pself;
+    return (features & EXPORTCF_BASIC) ?
+	OptrToChunk(@ExportAppUIParent) : 0;
+}
+
+@extern method ExportControlClass,
+		MSG_EXPORT_CONTROL_GET_EXPORT_TRIGGER_OFFSET
+{
+    (void) pself;
+    return (features & EXPORTCF_EXPORT_TRIGGER) ?
+	OptrToChunk(@ExportTrigger) : 0;
+}
+
+/***********************************************************************
+ *		Building and destroying the UI
+ ***********************************************************************/
+
+@extern method ExportControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    ChunkHandle parent;
+    optr *appUI;
+
+    (void) pself;
+    @callsuper();
+    ExportSendDataClassesToFormatList(oself);
+    appUI = ObjVarFindData(oself, ATTR_EXPORT_CONTROL_APP_UI);
+    if (appUI == NULL)
+	return;
+    parent = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_APP_UI_PARENT_OFFSET);
+    if (parent == 0)
+	return;
+    appUI = ObjVarFindData(oself, ATTR_EXPORT_CONTROL_APP_UI);
+    ImpexAddAppUI(oself, *appUI, parent);
+}
+
+/* for introductory users: neither directory changes nor a file list in
+ * the file selector (the asm did not check its feature) */
+@extern method ExportControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    optr fs;
+    FileSelectorAttrs attrs;
+    FileSelectorFileCriteria crit;
+
+    (void) pself; (void) features;
+    if (UserGetDefaultUILevel() != UIIL_INTRODUCTORY)
+	return;
+    fs = ConstructOptr(childBlock, OptrToChunk(@ExportFileSelector));
+    attrs = @call fs::MSG_GEN_FILE_SELECTOR_GET_ATTRS();
+    @call fs::MSG_GEN_FILE_SELECTOR_SET_ATTRS(attrs &
+		~(FSA_HAS_CHANGE_DIRECTORY_LIST | FSA_HAS_FILE_LIST));
+    crit = @call fs::MSG_GEN_FILE_SELECTOR_GET_FILE_CRITERIA();
+    @call fs::MSG_GEN_FILE_SELECTOR_SET_FILE_CRITERIA(crit & ~FSFC_DIRS);
+}
+
+/* ExportControlDestroyUI: the format UI and the application's UI out
+ * (the asm's one handler of MSG_GEN_CONTROL_DESTROY_UI and
+ * MSG_META_DETACH) */
+static void
+ExportControlDestroyUI(optr oself)
+{
+    ChunkHandle parent;
+    optr *appUI;
+
+    parent = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FORMAT_UI_PARENT_OFFSET);
+    if (parent != 0)
+	ImpexRemoveFormatUI(oself, parent);
+    if (ObjVarFindData(oself, ATTR_EXPORT_CONTROL_APP_UI) == NULL)
+	return;
+    parent = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_APP_UI_PARENT_OFFSET);
+    if (parent == 0)
+	return;
+    appUI = ObjVarFindData(oself, ATTR_EXPORT_CONTROL_APP_UI);
+    ImpexRemoveAppUI(oself, *appUI, parent);
+}
+
+@extern method ExportControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    (void) pself;
+    ExportControlDestroyUI(oself);
+    @callsuper();
+}
+
+@extern method ExportControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    ExportControlDestroyUI(oself);
+    @callsuper();
+}
+
+/* the dialog comes up: the name is not the user's (yet), and the
+ * format list sends its status (a default name for its format) */
+@extern method ExportControlClass, MSG_GEN_INTERACTION_INITIATE
+{
+    ChunkHandle child;
+    optr o;
+
+    (void) pself;
+    child = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FILE_NAME_OFFSET);
+    if (child != 0) {
+	o = ImpexChildOptr(oself, child);
+	if (o != NullOptr)
+	    @call o::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+	child = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+	if (child != 0) {
+	    o = ImpexChildOptr(oself, child);
+	    if (o != NullOptr)
+		@call o::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_IMPORT_EXPORT_SELECT_FORMAT
+ ***********************************************************************
+ * A format was selected: a default name from its file mask, its UI in
+ * place of the old format's; the file name is enabled only if that
+ * went well (cleared if not).
+ */
+static const TCHAR nullString[] = "";
+
+@extern method ExportControlClass, MSG_IMPORT_EXPORT_SELECT_FORMAT
+{
+    ChunkHandle parent, list, name;
+    word format = (word) formatNumber, libFormat;
+    word status;			/* the asm's cx at done */
+    optr ui, l, n;
+    GeodeHandle library;
+
+    (void) pself; (void) noIdeaChoice;
+    parent = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FORMAT_UI_PARENT_OFFSET);
+    if (parent != 0)
+	ImpexRemoveFormatUI(oself, parent);
+    status = format;
+    if (format == GIGS_NONE)
+	goto done;			/* nothing selected */
+    libFormat = LockFormatDescriptor(formatInfo, format)->IFD_formatNumber;
+    MemUnlock(formatInfo);
+    ConstructDefaultName(oself, GetDefaultFileMask(formatInfo, format));
+    MemUnlock(formatInfo);
+    if (parent == 0)
+	goto done;			/* no format UI parent */
+    list = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+    if (list == 0)
+	goto done;
+    l = ImpexChildOptr(oself, list);
+    if (l == NullOptr)
+	goto done;
+    ui = NullOptr;
+    library = 0;
+    if (@call l::MSG_FORMAT_LIST_FETCH_FORMAT_UI(format, TR_GET_EXPORT_UI,
+		word_offsetof(ImpexFormatDescriptor, IFD_exportUIFlag),
+		&ui, &library)) {
+	status = GIGS_NONE;		/* disable trigger and name */
+	goto done;
+    }
+    ImpexAddFormatUI(oself, parent, library, ui, libFormat,
+		     TR_GET_EXPORT_UI, TR_INIT_EXPORT_UI);
+    status = 0;
+
+done:
+    name = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FILE_NAME_OFFSET);
+    if (name == 0)
+	return;
+    n = ImpexChildOptr(oself, name);
+    if (n == NullOptr)
+	return;
+    if (status != GIGS_NONE) {
+	@send n::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	return;
+    }
+    @send n::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    @call n::MSG_VIS_TEXT_REPLACE_ALL_PTR(nullString, 0);
+}
+
+/* the file name became empty or not: the export trigger follows */
+@extern method ExportControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    WordFlags features;
+    MemHandle block;
+    ChunkHandle name, trigger;
+    optr t;
+
+    (void) pself;
+    block = ImpexGetChildBlockAndFeatures(oself, &features);
+    if (block == 0 || block != OptrToHandle(object))
+	return;
+    name = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FILE_NAME_OFFSET);
+    if (name == 0 || name != OptrToChunk(object))
+	return;
+    trigger = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_EXPORT_TRIGGER_OFFSET);
+    if (trigger == 0)
+	return;
+    t = ConstructOptr(block, trigger);
+    if (hasTextFlag)
+	@send t::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@send t::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *		MSG_EXPORT_CONTROL_EXPORT
+ ***********************************************************************
+ * The Export trigger: an ImpexThreadInfo for the destination, name and
+ * format, then an impex thread to export.
+ */
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_EXPORT
+{
+    ImpexAttrs attrs = pself->ECI_attrs;	/* = IA_IGNORE_INPUT */
+    ChunkHandle list, fs, name;
+    MemHandle h;
+    ImpexThreadInfo *iti;
+    ExportControlInstance *ec;
+    optr n;
+
+    list = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+    EC_ERROR_IF(list == 0, IMPEX_NECESSARY_CONTROL_FEATURE_MISSING);
+    fs = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FILE_SELECTOR_OFFSET);
+    EC_ERROR_IF(fs == 0, IMPEX_NECESSARY_CONTROL_FEATURE_MISSING);
+    h = InitThreadInfoBlock(oself, attrs,
+			    MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH,
+			    list, fs);
+    if (h == 0)
+	return;
+
+    iti = ImpexThreadInfoPLock(h);
+    ec = ExportDeref(oself);
+    iti->ITI_appMessage = ec->ECI_message;
+    iti->ITI_appDest = ec->ECI_destination;
+    iti->ITI_notifySource = @ExportNotify;
+    iti->ITI_state |= ITA_EXPORT << ITS_ACTION_OFFSET;
+    name = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FILE_NAME_OFFSET);
+    if (name == 0) {
+	/* (the asm returned and kept the block) */
+	ImpexThreadInfoUnlockV(iti);
+	MemFree(h);
+	return;
+    }
+    n = ImpexChildOptr(oself, name);
+    if (n != NullOptr)
+	(void) @call n::MSG_VIS_TEXT_GET_ALL_PTR(iti->ITI_srcDestName);
+    ImpexThreadInfoUnlockV(iti);
+    SpawnThread(h, MSG_ITP_EXPORT, OptrToHandle(oself));
+}
+
+/***********************************************************************
+ *		The children's optrs
+ ***********************************************************************
+ * NullOptr if the UI is not built or has no such child.
+ */
+static optr
+ExportControlGetChild(optr oself, Message getOffsetMsg)
+{
+    ChunkHandle child;
+    WordFlags features;
+    MemHandle block;
+
+    child = ImpexGetChildOffset(oself, getOffsetMsg);
+    block = ImpexGetChildBlockAndFeatures(oself, &features);
+    if (block == 0 || child == 0)
+	return NullOptr;
+    return ConstructOptr(block, child);
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_FILE_NAME_FIELD
+{
+    (void) pself;
+    return ExportControlGetChild(oself,
+				 MSG_EXPORT_CONTROL_GET_FILE_NAME_OFFSET);
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_FORMAT_LIST
+{
+    (void) pself;
+    return ExportControlGetChild(oself,
+				 MSG_EXPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+}
+
+@extern method ExportControlClass, MSG_EXPORT_CONTROL_GET_FILE_SELECTOR
+{
+    (void) pself;
+    return ExportControlGetChild(oself,
+				 MSG_EXPORT_CONTROL_GET_FILE_SELECTOR_OFFSET);
+}
+
+/***********************************************************************
+ *		Utilities
+ ***********************************************************************/
+
+/* ExportSendDataClassesToFormatList: ECI_dataClasses to the list */
+static void
+ExportSendDataClassesToFormatList(optr oself)
+{
+    ImpexDataClasses classes = ExportDeref(oself)->ECI_dataClasses;
+    ChunkHandle list;
+    optr l;
+
+    list = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+    if (list == 0)
+	return;
+    l = ImpexChildOptr(oself, list);
+    if (l != NullOptr)
+	@send l::MSG_FORMAT_LIST_SET_DATA_CLASSES(classes);
+}
+
+/*
+ * DefaultNameSetText: the name into the field, the base name (up to
+ * selEnd) selected, then the user-modified state (msg:
+ * MSG_VIS_TEXT_SET_NOT_USER_MODIFIED or _SET_USER_MODIFIED).
+ */
+static void
+DefaultNameSetText(optr field, const TCHAR *text, word selEnd, Message msg)
+{
+    @call field::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    @call field::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0, selEnd);
+    @call {MSG_VIS_TEXT_SET_USER_MODIFIED} field::(msg)();
+}
+
+/* (the name buffers: room for an extension beyond the text, which the
+ * asm's buffer of PATH_BUFFER_SIZE did not have) */
+#define NAME_BUFFER_LEN \
+    ((PATH_BUFFER_SIZE / sizeof(TCHAR)) + IMPEX_FILE_MASK_STRING_LENGTH)
+
+/*
+ * EditDefaultName: the user's name (upcased) gets the extension of the
+ * mask in place of its own; no extension if the mask has none (or
+ * starts it with a wildcard).
+ */
+static void
+EditDefaultName(optr field, const TCHAR *mask)
+{
+    TCHAR buffer[NAME_BUFFER_LEN];
+    word len, i, ext, out;
+    TCHAR c;
+
+    buffer[0] = 0;
+    len = @call field::MSG_VIS_TEXT_GET_ALL_PTR(buffer);
+#if !_DOS_LONG_NAME_SUPPORT
+    LocalUpcaseString(buffer, len);
+#endif
+    /* the extension starts after the first '.' of the text; none: a
+     * '.' appended (the asm's repne scasb over the length; a text of
+     * length 0 is "none" here, the asm's flags were undefined) */
+    for (i = 0; i < len && buffer[i] != '.'; i++)
+	;
+    if (i < len) {
+	out = (word) (i + 1);
+    } else {
+	buffer[len] = '.';
+	out = (word) (len + 1);
+    }
+    ext = out;
+
+    /* find the mask's '.', then copy its extension up to a wildcard */
+    for (;;) {
+	c = *mask++;
+	if (c == '.')
+	    break;
+	if (c == 0) {
+	    out--;			/* nuke the trailing period */
+	    goto terminate;
+	}
+    }
+    for (;;) {
+	c = *mask++;
+	if (c == '?' || c == '*')
+	    break;
+	buffer[out++] = c;
+	if (c == 0)
+	    break;
+    }
+terminate:
+    buffer[out] = 0;
+    DefaultNameSetText(field, buffer, (word) (ext - 1),
+		       MSG_VIS_TEXT_SET_USER_MODIFIED);
+}
+
+/*
+ * ConstructDefaultName: a default name for the format (mask: its file
+ * mask), unless the user typed one: then only its extension changes
+ * (EditDefaultName).  The default is NoNameString with the mask's
+ * extension.
+ */
+static void
+ConstructDefaultName(optr oself, const TCHAR *mask)
+{
+    ChunkHandle name;
+    optr field;
+    TCHAR buffer[NAME_BUFFER_LEN];
+    TCHAR *str;
+    word baseLen, out;
+    Boolean noExt;
+    TCHAR c;
+
+    name = ImpexGetChildOffset(oself,
+			MSG_EXPORT_CONTROL_GET_FILE_NAME_OFFSET);
+    if (name == 0)
+	return;
+    field = ImpexChildOptr(oself, name);
+    if (field == NullOptr)
+	return;
+    if (@call field::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE()) {
+	EditDefaultName(field, mask);
+	return;
+    }
+
+    /* the base name: NoNameString without its NUL */
+    str = LockString(@NoNameString);
+    baseLen = (word) (LMemGetChunkSizePtr(str) / sizeof(TCHAR) - 1);
+    memcpy(buffer, str, baseLen * sizeof(TCHAR));
+    MemUnlock(OptrToHandle(@NoNameString));
+    out = baseLen;
+
+    /* the extension of the mask: from its '.' up to a wildcard; no '.'
+     * if nothing follows it */
+    for (;;) {
+	c = *mask++;
+	if (c == 0)
+	    goto nullTerminate;
+	if (c == '.')
+	    break;
+    }
+    noExt = TRUE;
+    for (;;) {
+	buffer[out++] = c;
+	c = *mask++;
+	if (c == 0 || c == '?' || c == '*')
+	    break;
+	noExt = FALSE;
+    }
+    if (noExt)
+	out--;				/* erase the '.' */
+nullTerminate:
+    buffer[out] = 0;
+    DefaultNameSetText(field, buffer, baseLen,
+		       MSG_VIS_TEXT_SET_NOT_USER_MODIFIED);
+}

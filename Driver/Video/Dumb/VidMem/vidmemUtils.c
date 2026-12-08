@@ -262,6 +262,26 @@ dword VidDevGetPixel(sword x, sword y)
     }
 }
 
+/* the raw value (VidGetPixel's ah): the palette index of 4 and 8 bits,
+ * the bit of monochrome (or of the mask); 24 bits and CMYK: 0 */
+byte VidDevGetPixelRaw(sword x, sword y)
+{
+    const byte *p = Line(y);
+
+    if (!p || x < 0 || (word) x >= vmBM.width)
+	return 0;
+    switch (vmBM.format) {
+    case BMF_MONO:
+	return (byte) ((p[x >> 3] & (0x80 >> (x & 7))) ? 1 : 0);
+    case BMF_4BIT:
+	return (byte) ((x & 1) ? p[x >> 1] & 0x0f : p[x >> 1] >> 4);
+    case BMF_8BIT:
+	return p[x];
+    default:
+	return 0;
+    }
+}
+
 /* a pixel in color c (0x00RRGGBB) with mix mode m */
 static void Put(byte *p, sword x, sword y, dword c, MixMode m)
 {
@@ -269,7 +289,17 @@ static void Put(byte *p, sword x, sword y, dword c, MixMode m)
     case BMF_MONO: {
 	byte bit = (byte) (0x80 >> (x & 7));
 	dword d = (p[x >> 3] & bit) ? 0 : 0xffffffUL;
-	if (MonoClusteredBlack(Mix(d, c, m, 0xffffffUL), x, y))
+	/* MM_SET and MM_CLEAR draw the asm's setColor (1s: black) and
+	 * resetColor (0s: white) of the memory driver (VidCom's
+	 * SetResetColor, not CMM_ON_BLACK): set and clear bits, which
+	 * is what a mask (BM_EDIT_MASK) needs */
+	if (m == MM_SET)
+	    d = 0;
+	else if (m == MM_CLEAR)
+	    d = 0xffffffUL;
+	else
+	    d = Mix(d, c, m, 0xffffffUL);
+	if (MonoClusteredBlack(d, x, y))
 	    p[x >> 3] |= bit;
 	else
 	    p[x >> 3] &= (byte) ~bit;

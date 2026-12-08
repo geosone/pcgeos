@@ -1,0 +1,871 @@
+/*
+ * bitmapTransfer.goc -- after bitmapTransfer.asm: the VisBitmap's
+ * clipboard and quick transfer: cut, copy, paste, delete, select all,
+ * the transfer gstring floating over the bitmap while pasting, the
+ * transfer item (CIF_GRAPHICS_STRING and CIF_BITMAP, written by the
+ * kernel in their DOS16 form), and CopyPath.
+ *
+ * The edit callbacks of this file ran with *ds:si = the VisBitmap (the
+ * asm's VisBitmapScaleGStateByResolution read its resolution) and got
+ * VM file and gstring handles in registers; Port32 handles do not fit
+ * VBEBP_ax..dx.  VisBitmapEditSelf runs MSG_VIS_BITMAP_EDIT_BITMAP on
+ * the running thread (the callbacks are called during it), so the
+ * VisBitmap and those handles go in TransferEditCtx, set around the edit
+ * under bitmapTransferLock (no thread-local storage in a geode module).
+ */
+@include "bitmapInt.goh"
+@include "bitmapObjs.goh"
+
+typedef struct {
+    optr		TEC_bitmap;	/* the VisBitmap (asm: *ds:si) */
+    VMFileHandle	TEC_file;	/* DeleteSelectionCB's dx */
+    GStateHandle	TEC_gstring;	/* WriteTransferGStringCB's bx */
+} TransferEditContext;
+
+static TransferEditContext TransferEditCtx;
+
+#define GSTRING_FORMAT	FormatIDFromManufacturerAndType( \
+			    MANUFACTURER_ID_GEOWORKS, CIF_GRAPHICS_STRING)
+#define BITMAP_FORMAT	FormatIDFromManufacturerAndType( \
+			    MANUFACTURER_ID_GEOWORKS, CIF_BITMAP)
+
+/* WWFixedDWord: a WWFixed as a WWFixedAsDWord (the asm's dx.cx) */
+#define WWFixedDWord(w) \
+    ((WWFixedAsDWord) (((dword) (word) (w).WWF_int << 16) | (w).WWF_frac))
+
+/***********************************************************************
+ *		Scaling by the resolution
+ ***********************************************************************/
+
+/*
+ * VisBitmapScaleGStateByResolution: translate the gstate to (x, y),
+ * then scale it by VBI_x/yResolution / 72
+ */
+static void
+VisBitmapScaleGStateByResolution(optr oself, GStateHandle gstate, sword x,
+				 sword y)
+{
+    VisBitmapInstance *bi;
+    WWFixedAsDWord xs, ys;
+
+    GrApplyTranslation(gstate, (WWFixedAsDWord) ((sdword) x << 16),
+		       (WWFixedAsDWord) ((sdword) y << 16));
+    bi = BitmapInstOf(oself);
+    ys = GrUDivWWFixed((WWFixedAsDWord) bi->VBI_yResolution << 16,
+		       (WWFixedAsDWord) 72 << 16);
+    xs = GrUDivWWFixed((WWFixedAsDWord) bi->VBI_xResolution << 16,
+		       (WWFixedAsDWord) 72 << 16);
+    GrApplyScale(gstate, xs, ys);
+}
+
+/*
+ * VisBitmapScaleGStateByInverseResolution: translate the gstate to
+ * (x, y), then scale it by 72 / VBI_x/yResolution
+ */
+static void
+VisBitmapScaleGStateByInverseResolution(optr oself, GStateHandle gstate,
+					sword x, sword y)
+{
+    VisBitmapInstance *bi;
+    WWFixedAsDWord xs, ys;
+
+    GrApplyTranslation(gstate, (WWFixedAsDWord) ((sdword) x << 16),
+		       (WWFixedAsDWord) ((sdword) y << 16));
+    bi = BitmapInstOf(oself);
+    ys = GrUDivWWFixed((WWFixedAsDWord) 72 << 16,
+		       (WWFixedAsDWord) bi->VBI_yResolution << 16);
+    xs = GrUDivWWFixed((WWFixedAsDWord) 72 << 16,
+		       (WWFixedAsDWord) bi->VBI_xResolution << 16);
+    GrApplyScale(gstate, xs, ys);
+}
+
+/***********************************************************************
+ *		Edits of the VisBitmap by itself
+ ***********************************************************************/
+
+/*
+ * VisBitmapEditSelfCommon: the editing gstates requested (finish
+ * message MSG_VIS_BITMAP_NOTIFY_CURRENT_EDIT_FINISHED, undo title),
+ * MSG_VIS_BITMAP_EDIT_BITMAP with routine for both routines and
+ * ax..dx, the edit finished.  invalAll: the inval rect all
+ * INVALIDATE_ENTIRE_FATBITS_WINDOW (VisBitmapEditSelfInvalAll), else
+ * (ax, bx, cx, dx) (VisBitmapEditSelf).
+ */
+static void
+VisBitmapEditSelfCommon(optr oself, VisBitmapEditFunc *routine,
+			optr undoTitle, word ax, word bx, word cx, word dx,
+			Boolean invalAll)
+{
+    VisBitmapGetEditingGStatesParams g;
+    EditingGStates egs;
+    VisBitmapEditBitmapParams p;
+
+    /* tell the VisBitmap that we're going to make an edit */
+    g.VBGEGSP_requestor = oself;
+    g.VBGEGSP_finishMsg = MSG_VIS_BITMAP_NOTIFY_CURRENT_EDIT_FINISHED;
+    g.VBGEGSP_undoTitle = undoTitle;
+    memset(&egs, 0, sizeof(egs));
+    @call oself::MSG_VIS_BITMAP_GET_EDITING_GSTATES(&egs, g);
+
+    memset(&p, 0, sizeof(p));
+    p.VBEBP_token = egs.EGS_editID;
+    p.VBEBP_ax = ax;
+    p.VBEBP_bx = bx;
+    p.VBEBP_cx = cx;
+    p.VBEBP_dx = dx;
+    if (invalAll) {
+	p.VBEBP_invalRect.R_left = INVALIDATE_ENTIRE_FATBITS_WINDOW;
+	p.VBEBP_invalRect.R_top = INVALIDATE_ENTIRE_FATBITS_WINDOW;
+	p.VBEBP_invalRect.R_right = INVALIDATE_ENTIRE_FATBITS_WINDOW;
+	p.VBEBP_invalRect.R_bottom = INVALIDATE_ENTIRE_FATBITS_WINDOW;
+    } else {
+	p.VBEBP_invalRect.R_left = (sword) ax;
+	p.VBEBP_invalRect.R_top = (sword) bx;
+	p.VBEBP_invalRect.R_right = (sword) cx;
+	p.VBEBP_invalRect.R_bottom = (sword) dx;
+    }
+    p.VBEBP_maskColor = C_BLACK;
+    p.VBEBP_routine = routine;
+    p.VBEBP_maskRoutine = routine;
+    @call oself::MSG_VIS_BITMAP_EDIT_BITMAP(p);
+
+    @call oself::MSG_VIS_BITMAP_NOTIFY_CURRENT_EDIT_FINISHED(
+							egs.EGS_editID);
+}
+
+/* VisBitmapEditSelf, VisBitmapEditSelfInvalAll: with the callback's
+ * context (the VisBitmap, a VM file, a gstring) set during the edit */
+static void
+VisBitmapEditSelf(optr oself, VisBitmapEditFunc *routine, optr undoTitle,
+		  word ax, word bx, word cx, word dx, VMFileHandle file,
+		  GStateHandle gstring)
+{
+    TransferEditContext saved;
+
+    ThreadGrabThreadLock(bitmapTransferLock);
+    saved = TransferEditCtx;
+    TransferEditCtx.TEC_bitmap = oself;
+    TransferEditCtx.TEC_file = file;
+    TransferEditCtx.TEC_gstring = gstring;
+    VisBitmapEditSelfCommon(oself, routine, undoTitle, ax, bx, cx, dx,
+			    FALSE);
+    TransferEditCtx = saved;
+    ThreadReleaseThreadLock(bitmapTransferLock);
+}
+
+static void
+VisBitmapEditSelfInvalAll(optr oself, VisBitmapEditFunc *routine,
+			  optr undoTitle, word ax, word bx, word cx,
+			  word dx, VMFileHandle file, GStateHandle gstring)
+{
+    TransferEditContext saved;
+
+    ThreadGrabThreadLock(bitmapTransferLock);
+    saved = TransferEditCtx;
+    TransferEditCtx.TEC_bitmap = oself;
+    TransferEditCtx.TEC_file = file;
+    TransferEditCtx.TEC_gstring = gstring;
+    VisBitmapEditSelfCommon(oself, routine, undoTitle, ax, bx, cx, dx,
+			    TRUE);
+    TransferEditCtx = saved;
+    ThreadReleaseThreadLock(bitmapTransferLock);
+}
+
+/***********************************************************************
+ *		CopyPath
+ ***********************************************************************/
+void
+CopyPath(GStateHandle dest, GStateHandle source, sword x, sword y)
+{
+    MemHandle path;
+    GStateHandle pathGString;
+
+    path = GrGetPath(source, GPT_CURRENT);
+    if (!path)
+	return;
+    pathGString = GrLoadGStringPtr(MemLock(path));
+    (void) GrDrawGString(dest, pathGString, x, y, 0, NULL);
+    GrDestroyGString(pathGString, 0, GSKT_LEAVE_DATA);
+    MemFree(path);
+}
+
+/***********************************************************************
+ *		MSG_META_CLIPBOARD_CUT
+ ***********************************************************************/
+@extern method VisBitmapClass, MSG_META_CLIPBOARD_CUT
+{
+    (void) pself;
+    BitmapStartUndoChain(oself, @undoCutString);
+    @call oself::MSG_META_CLIPBOARD_COPY();
+    @call oself::MSG_META_DELETE();
+    BitmapEndUndoChain(oself);
+}
+
+/***********************************************************************
+ *		MSG_META_DELETE
+ ***********************************************************************
+ * The selection filled with white (as an edit with undo "Delete"), the
+ * transfer gstring destroyed and the transfer bitmap (the piece of the
+ * bitmap a paste covered) drawn back and freed.
+ */
+
+/* DeleteSelectionCB: fill the path white (and in MM_NOP, for the mask),
+ * then draw the transfer bitmap (block cx in TEC_file) at (ax, bx) */
+static void
+DeleteSelectionCB(GStateHandle gstate, word ax, word bx, word cx, word dx)
+{
+    (void) dx;
+    GrSaveState(gstate);
+    /* fill the path with white */
+    GrSetAreaColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrSetLineColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrSetAreaMaskSys(gstate, SDM_100);
+    GrSetMixMode(gstate, MM_COPY);
+    GrFillPath(gstate, BITMAP_SELECTION_REGION_FILL_RULE);
+    GrSetMixMode(gstate, MM_NOP);
+    GrFillPath(gstate, BITMAP_SELECTION_REGION_FILL_RULE);
+    GrRestoreState(gstate);
+
+    if (!cx)
+	return;
+    GrSaveState(gstate);
+    GrSetAreaMaskSys(gstate, SDM_100);
+    VisBitmapScaleGStateByResolution(TransferEditCtx.TEC_bitmap, gstate,
+				     (sword) ax, (sword) bx);
+    GrDrawHugeBitmap(gstate, 0, 0, TransferEditCtx.TEC_file,
+		     (VMBlockHandle) cx);
+    GrRestoreState(gstate);
+}
+
+@extern method VisBitmapClass, MSG_META_DELETE
+{
+    GStateHandle tgs, mainGState;
+    VMBlockHandle tbm;
+    VMFileHandle file = 0;
+    word x, y;
+
+    /* the transfer gstring, if any */
+    tgs = pself->VBI_transferGString;
+    pself->VBI_transferGString = 0;
+    if (tgs)
+	GrDestroyGString(tgs, tgs, GSKT_KILL_DATA);
+
+    /* the transfer bitmap is in the clipboard file */
+    pself = BitmapInstOf(oself);
+    tbm = pself->VBI_transferBitmap;
+    pself->VBI_transferBitmap = 0;
+    if (tbm)
+	file = ClipboardGetClipboardFile();
+
+    /* remember a selection for undo (no main gstate: none) */
+    mainGState = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    pself = BitmapInstOf(oself);
+    if (mainGState && GrTestPath(mainGState, GPT_CURRENT))
+	pself->VBI_undoFlags |= VBUF_HAD_SELECTION_BEFORE_LAST_ACTION;
+
+    x = (word) pself->VBI_transferBitmapPos.P_x;
+    y = (word) pself->VBI_transferBitmapPos.P_y;
+    VisBitmapEditSelfInvalAll(oself, DeleteSelectionCB, @undoDeleteString,
+			      x, y, tbm, 0, file, 0);
+    if (tbm)
+	VMFreeVMChain(file, VMCHAIN_MAKE_FROM_VM_BLOCK(tbm));
+
+    @call oself::MSG_VIS_BITMAP_INVALIDATE_IF_TRANSPARENT();
+    @call oself::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+    BitmapInstOf(oself)->VBI_undoFlags &=
+	~VBUF_HAD_SELECTION_BEFORE_LAST_ACTION;
+}
+
+/***********************************************************************
+ *		MSG_META_SELECT_ALL
+ ***********************************************************************
+ * The path the whole bitmap (an edit, undo "Selection"), then the ants.
+ */
+
+/* SelectAllCB: the path the rectangle (0, 0, cx, dx) */
+static void
+SelectAllCB(GStateHandle gstate, word ax, word bx, word cx, word dx)
+{
+    (void) ax; (void) bx;
+    GrBeginPath(gstate, PCT_REPLACE);
+    GrDrawRect(gstate, 0, 0, (sword) cx, (sword) dx);
+    GrEndPath(gstate);
+}
+
+@extern method VisBitmapClass, MSG_META_SELECT_ALL
+{
+    BitmapSize size;
+
+    (void) pself;
+    @call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&size);
+    /* bx: whatever the size message left there in the asm; 0 */
+    VisBitmapEditSelf(oself, SelectAllCB, @undoSelectionString,
+		      (word) INVALIDATE_ENTIRE_FATBITS_WINDOW, 0,
+		      size.BS_width, size.BS_height, 0, 0);
+    @call oself::MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS();
+    @call oself::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+}
+
+/***********************************************************************
+ *		The transfer item
+ ***********************************************************************/
+
+/*
+ * BitmapGetBitmap: a new bitmap (in the clipboard file) of width x
+ * height with the main bitmap's contents at (x, y) (and its mask, if it
+ * has one); its gstate destroyed
+ */
+static VMBlockHandle
+BitmapGetBitmap(optr oself, sword x, sword y, word width, word height,
+		VMFileHandle *retFile)
+{
+    VMFileHandle file;
+    VMBlockHandle block;
+    GStateHandle gstate;
+    PointWWFixed pt;
+
+    /* allocate our sub bitmap */
+    gstate = CreateBitmapCommon(oself, width, height,
+				ClipboardGetClipboardFile(), &file, &block);
+
+    /* draw the real bitmap to the sub bitmap at the proper offset */
+    GrSetBitmapMode(gstate, 0, 0);
+    GrUntransformWWFixed(gstate, (WWFixedAsDWord) ((sdword) x << 16),
+			 (WWFixedAsDWord) ((sdword) y << 16), &pt);
+    GrApplyTranslation(gstate,
+		       (WWFixedAsDWord) -(sdword) WWFixedDWord(pt.PF_x),
+		       (WWFixedAsDWord) -(sdword) WWFixedDWord(pt.PF_y));
+    @call oself::MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE(gstate, 0, 0);
+
+    GrSetBitmapMode(gstate, BM_EDIT_MASK, 0);
+    if (GrGetBitmapMode(gstate) & BM_EDIT_MASK) {
+	GrSetMixMode(gstate, MM_SET);
+	@call oself::MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE(gstate, 0, 0);
+    }
+
+    /* kill the bitmap's gstate */
+    GrDestroyState(gstate);
+    *retFile = file;
+    return block;
+}
+
+/*
+ * MSG_VIS_BITMAP_CREATE_GSTRING_TRANSFER_FORMAT: a gstring in vmFile of
+ * the selection, its origin at (xCoord, yCoord): the transfer gstring if
+ * there is one, else the bitmap under the path, clipped to it.  FALSE
+ * without a path.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CREATE_GSTRING_TRANSFER_FORMAT
+{
+    GStateHandle gstring, tgs, bitmapGState, pathGString;
+    VMBlockHandle gsBlock, subBlock;
+    VMFileHandle subFile;
+    MemHandle path;
+    Rectangle r;
+    sword pathLeft, pathTop;
+    word width, height;
+    Boolean inBitmapCoords;
+
+    /* create the gstring in the vm file */
+    gstring = GrCreateGString(vmFile, GST_VMEM, &gsBlock);
+
+    tgs = pself->VBI_transferGString;
+    if (tgs) {
+	/*
+	 * The VisBitmap has a transfer gstring: spew it into the new one
+	 * at the offset of its position from the passed origin.  Kept
+	 * quirk: the bounds are those of the transfer gstring with the
+	 * new gstring as the gstate (asm: si, di), after it was drawn.
+	 */
+	(void) GrDrawGString(gstring, tgs,
+		(sword) (pself->VBI_transferGStringPos.P_x - xCoord),
+		(sword) (pself->VBI_transferGStringPos.P_y - yCoord),
+		0, NULL);
+	GrEndGString(gstring);
+	memset(&r, 0, sizeof(r));
+	(void) GrGetGStringBounds(tgs, gstring, 0, &r);
+	/* Not kept: the asm left the new gstring's handle allocated */
+	GrDestroyGString(gstring, 0, GSKT_LEAVE_DATA);
+	retVal->GSTFS_vmBlock = gsBlock;
+	retVal->GSTFS_width = (word) (r.R_right - r.R_left);
+	retVal->GSTFS_height = (word) (r.R_bottom - r.R_top);
+	return TRUE;
+    }
+
+    /* the gstring's clip path is our path */
+    @call oself::MSG_VIS_BITMAP_MAKE_SURE_NO_SELECTION_ANTS();
+    bitmapGState = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    /* Not kept: no main gstate counts as no path (the asm passed 0 to
+     * GrGetPathBounds); without a path the asm left the gstring and its
+     * VM block behind: they are freed */
+    if (!bitmapGState || GrGetPathBounds(bitmapGState, GPT_CURRENT, &r)) {
+	GrDestroyGString(gstring, 0, GSKT_KILL_DATA);
+	return FALSE;
+    }
+
+    /* a "sub" bitmap, so that the transfer item doesn't store the whole
+     * thing */
+    pathLeft = r.R_left;
+    pathTop = r.R_top;
+    /* another "what the hell" that "fixes" a bug */
+    width = (word) (r.R_right - r.R_left + 1);
+    height = (word) (r.R_bottom - r.R_top + 1);
+    pself = BitmapInstOf(oself);
+    inBitmapCoords = (pself->VBI_undoFlags &
+		      VBUF_MOUSE_EVENTS_IN_BITMAP_COORDS) ? TRUE : FALSE;
+    pself->VBI_undoFlags |= VBUF_MOUSE_EVENTS_IN_BITMAP_COORDS;
+    subBlock = BitmapGetBitmap(oself, pathLeft, pathTop, width, height,
+			       &subFile);
+    if (!inBitmapCoords)
+	BitmapInstOf(oself)->VBI_undoFlags &=
+	    ~VBUF_MOUSE_EVENTS_IN_BITMAP_COORDS;
+
+    /* apply the reverse translation of the passed origin */
+    GrSaveTransform(gstring);
+    VisBitmapScaleGStateByInverseResolution(oself, gstring, 0, 0);
+    GrApplyTranslation(gstring, (WWFixedAsDWord) (-(sdword) xCoord << 16),
+		       (WWFixedAsDWord) (-(sdword) yCoord << 16));
+
+    /* set the clip path in the gstring */
+    path = GrGetPath(bitmapGState, GPT_CURRENT);
+    pathGString = GrLoadGStringPtr(MemLock(path));
+    (void) GrDrawGString(gstring, pathGString, 0, 0, 0, NULL);
+    GrSaveState(gstring);
+    GrSetClipPath(gstring, PCT_INTERSECTION,
+		  BITMAP_SELECTION_REGION_FILL_RULE);
+    GrDestroyGString(pathGString, 0, GSKT_LEAVE_DATA);
+    MemFree(path);
+
+    /* draw the bitmap to the gstring */
+    VisBitmapScaleGStateByResolution(oself, gstring, pathLeft, pathTop);
+    GrDrawHugeBitmap(gstring, 0, 0, subFile, subBlock);
+    GrRestoreState(gstring);
+    GrRestoreTransform(gstring);
+    VMFreeVMChain(subFile, VMCHAIN_MAKE_FROM_VM_BLOCK(subBlock));
+
+    /* end the string; its handle goes, the data stays */
+    GrEndGString(gstring);
+    GrDestroyGString(gstring, gstring, GSKT_LEAVE_DATA);
+
+    retVal->GSTFS_vmBlock = gsBlock;
+    retVal->GSTFS_width = width;
+    retVal->GSTFS_height = height;
+    return TRUE;
+}
+
+/*
+ * VisBitmapCreateBitmapTransferFormatFromGString: a bitmap in vmFile of
+ * the gstring's bounds with the gstring drawn into it; its size in
+ * *width, *height
+ */
+static VMBlockHandle
+VisBitmapCreateBitmapTransferFormatFromGString(optr oself,
+					       VMFileHandle vmFile,
+					       VMBlockHandle gsBlock,
+					       word *width, word *height)
+{
+    GStateHandle gstring, gstate;
+    VMFileHandle file;
+    VMBlockHandle block;
+    Rectangle r;
+
+    /* load the gstring so we can play it */
+    gstring = GrLoadGString(vmFile, GST_VMEM, gsBlock);
+    memset(&r, 0, sizeof(r));
+    (void) GrGetGStringBounds(gstring, 0, 0, &r);
+    *width = (word) (r.R_right - r.R_left);
+    *height = (word) (r.R_bottom - r.R_top);
+
+    /* allocate our bitmap */
+    gstate = CreateBitmapCommon(oself, *width, *height, vmFile, &file,
+				&block);
+
+    /* the inverse translation, so that everything comes out nice */
+    GrApplyTranslation(gstate, (WWFixedAsDWord) (-(sdword) r.R_left << 16),
+		       (WWFixedAsDWord) (-(sdword) r.R_top << 16));
+    BitmapWriteGStringToBitmapCommon(gstring, gstate);
+    GrDestroyGString(gstring, 0, GSKT_LEAVE_DATA);
+    /* Not kept: the asm left the bitmap's gstate allocated */
+    GrDestroyBitmap(gstate, BMD_LEAVE_DATA);
+    return block;
+}
+
+/*
+ * VisBitmapGenerateTransferItem: the transfer item in vmFile (the
+ * gstring of the selection about (x, y) and the bitmap made from it),
+ * its header block in *retBlock; FALSE without a selection
+ */
+static Boolean
+VisBitmapGenerateTransferItem(optr oself, VMFileHandle vmFile, sword x,
+			      sword y, VMBlockHandle *retBlock)
+{
+    GStringTransferFormatStruct gs;
+    VMBlockHandle bmBlock, header;
+    word bmWidth, bmHeight, len;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    const char *name;
+
+    if (!@call oself::MSG_VIS_BITMAP_CREATE_GSTRING_TRANSFER_FORMAT(&gs,
+							vmFile, x, y))
+	return FALSE;
+    bmBlock = VisBitmapCreateBitmapTransferFormatFromGString(oself, vmFile,
+				gs.GSTFS_vmBlock, &bmWidth, &bmHeight);
+
+    /* allocate the block for the transfer structure */
+    header = VMAlloc(vmFile, sizeof(ClipboardItemHeader), 0);
+    cih = VMLock(vmFile, header, &mh);
+    memset(cih, 0, sizeof(*cih));
+
+    /* set up the header */
+    cih->CIH_sourceID = oself;
+    cih->CIH_owner = oself;
+    cih->CIH_formatCount = 2;
+    cih->CIH_formats[0].CIFI_format = GSTRING_FORMAT;
+    cih->CIH_formats[0].CIFI_vmChain =
+	VMCHAIN_MAKE_FROM_VM_BLOCK(gs.GSTFS_vmBlock);
+    cih->CIH_formats[0].CIFI_extra1 = gs.GSTFS_width;
+    cih->CIH_formats[0].CIFI_extra2 = gs.GSTFS_height;
+    cih->CIH_formats[1].CIFI_format = BITMAP_FORMAT;
+    cih->CIH_formats[1].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(bmBlock);
+    cih->CIH_formats[1].CIFI_extra1 = bmWidth;
+    cih->CIH_formats[1].CIFI_extra2 = bmHeight;
+
+    /* copy the name (the whole chunk, its null too) */
+    (void) MemLock(OptrToHandle(@unnamedBitmapString));
+    name = LMemDeref(@unnamedBitmapString);
+    len = LMemGetChunkSize(@unnamedBitmapString);
+    if (len > sizeof(cih->CIH_name))
+	len = sizeof(cih->CIH_name);
+    memcpy(cih->CIH_name, name, len);
+    MemUnlock(OptrToHandle(@unnamedBitmapString));
+
+    VMDirty(mh);
+    VMUnlock(mh);
+    *retBlock = header;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_META_CLIPBOARD_COPY
+ ***********************************************************************
+ * The selection, centered, as the normal transfer item.
+ */
+@extern method VisBitmapClass, MSG_META_CLIPBOARD_COPY
+{
+    VMFileHandle file;
+    VMBlockHandle block;
+
+    (void) pself;
+    VisBitmapMarkBusy();
+    file = ClipboardGetClipboardFile();
+    if (VisBitmapGenerateTransferItem(oself, file, 0, 0, &block))
+	(void) ClipboardRegisterItem(BlockIDFromFileAndBlock(file, block),
+				     0);
+    VisBitmapMarkNotBusy();
+    @call oself::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+}
+
+/***********************************************************************
+ *		Paste
+ ***********************************************************************/
+
+/*
+ * VisBitmapPasteCommon: the item's (normal or CIF_QUICK) gstring as the
+ * transfer gstring at (x, y) (CENTER_SELECTION: centered); TRUE (the
+ * asm's carry) if pasted
+ */
+static Boolean
+VisBitmapPasteCommon(optr oself, ClipboardItemFlags flags, sword x,
+		     sword y)
+{
+    ClipboardQueryArgs qa;
+    ClipboardRequestArgs ra;
+    VisBitmapSetTransferGStringParams p;
+    Boolean pasted = FALSE;
+
+    VisBitmapMarkBusy();
+    ClipboardQueryItem(flags, &qa);
+    if (qa.CQA_numFormats) {
+	/* the CIF_GRAPHICS_STRING format */
+	ClipboardRequestItemFormat(GSTRING_FORMAT, qa.CQA_header, &ra);
+	if (VMCHAIN_GET_VM_BLOCK(ra.CRA_data)) {
+	    p.VBSTGSP_vmFile = ra.CRA_file;
+	    p.VBSTGSP_vmBlock = VMCHAIN_GET_VM_BLOCK(ra.CRA_data);
+	    p.VBSTGSP_location.P_x = x;
+	    p.VBSTGSP_location.P_y = y;
+	    @call oself::MSG_VIS_BITMAP_SET_TRANSFER_GSTRING(p);
+	    pasted = TRUE;
+	}
+    }
+    ClipboardDoneWithItem(qa.CQA_header);
+    VisBitmapMarkNotBusy();
+    return pasted;
+}
+
+@extern method VisBitmapClass, MSG_META_CLIPBOARD_PASTE
+{
+    (void) pself;
+    BitmapStartUndoChain(oself, @undoPasteString);
+    (void) VisBitmapPasteCommon(oself, 0, CENTER_SELECTION,
+				CENTER_SELECTION);
+    BitmapEndUndoChain(oself);
+}
+
+/*
+ * VisBitmapTestSupportedTransferFormats: TRUE if the item (normal or
+ * CIF_QUICK) has a CIF_GRAPHICS_STRING; its owner in *owner
+ */
+static Boolean
+VisBitmapTestSupportedTransferFormats(ClipboardItemFlags flags,
+				      optr *owner)
+{
+    ClipboardQueryArgs qa;
+    Boolean ok = FALSE;
+
+    ClipboardQueryItem(flags, &qa);
+    *owner = qa.CQA_owner;
+    if (qa.CQA_numFormats)
+	ok = !ClipboardTestItemFormat(qa.CQA_header, GSTRING_FORMAT);
+    ClipboardDoneWithItem(qa.CQA_header);
+    return ok;
+}
+
+/***********************************************************************
+ *		MSG_META_START_MOVE_COPY
+ ***********************************************************************
+ * In the selected path: a quick transfer (move, copy with UIFA_COPY) of
+ * the selection about the mouse point begins, with an undo chain closed
+ * when it has concluded; outside: replayed.
+ */
+@extern method VisBitmapClass, MSG_META_START_MOVE_COPY
+{
+    sword x = xPosition, y = yPosition;
+    GStateHandle gstate;
+    VMFileHandle file;
+    VMBlockHandle block;
+    ClipboardQuickTransferFeedback cursor;
+
+    (void) pself;
+    retVal->flags = MRF_PROCESSED;
+
+    /* is the event in our selected path? */
+    ConvertVisToBitmapCoords(oself, &x, &y);
+    gstate = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    if (!gstate)
+	return;
+    if (!GrTestPointInPath(gstate, (word) x, (word) y,
+			   BITMAP_SELECTION_REGION_FILL_RULE)) {
+	retVal->flags = MRF_REPLAY;
+	return;
+    }
+
+    /* start the UI part of the quick move (the asm's "if 0" had the
+     * path's region as the feedback) */
+    cursor = ((inputState >> 8) & UIFA_COPY) ? CQTF_COPY : CQTF_MOVE;
+    if (ClipboardStartQuickTransfer(CQTF_NOTIFICATION, cursor, (word) x,
+				    (word) y, NULL, oself))
+	return;		/* one in progress already, can't start another */
+
+    /* register the transfer item.  Not kept: the asm registered
+     * whatever ax held when no item was made */
+    file = ClipboardGetClipboardFile();
+    if (!VisBitmapGenerateTransferItem(oself, file, x, y, &block))
+	return;
+    if (ClipboardRegisterItem(BlockIDFromFileAndBlock(file, block),
+			      CIF_QUICK))
+	return;
+
+    /* use the mouse (released when it leaves the vis bounds), let the
+     * pointer roam around globally for feedback */
+    VisTakeGadgetExclAndGrab(oself);
+    @call oself::MSG_VIS_VUP_ALLOW_GLOBAL_TRANSFER();
+    BitmapStartUndoChain(oself, @undoTransferString);	/* closed on
+							 * notify */
+}
+
+/***********************************************************************
+ *		MSG_META_END_MOVE_COPY
+ ***********************************************************************
+ * The quick item pasted at the mouse point (the window and application
+ * brought to the top); a move from a pasteable source deletes the
+ * source's selection; the quick transfer ended.
+ */
+@extern method VisBitmapClass, MSG_META_END_MOVE_COPY
+{
+    sword x = xPosition, y = yPosition;
+    EventHandle ev;
+    optr app, owner;
+    ClipboardQuickNotifyFlags qnf;
+    word uifa;
+
+    (void) pself;
+    ConvertVisToBitmapCoords(oself, &x, &y);
+
+    /* if we were doing feedback, stop it now */
+    VisReleaseMouse(oself);
+
+    /* bring the window group, then the application to the top */
+    ev = @record GenClass::MSG_GEN_BRING_TO_TOP();
+    @call oself::MSG_VIS_VUP_CALL_WIN_GROUP(ev);
+    app = GeodeGetAppObject(0);
+    if (app)
+	@call app::MSG_GEN_BRING_TO_TOP();
+
+    /* can we paste the transfer item? */
+    qnf = CQNF_NO_OPERATION;
+    if (VisBitmapTestSupportedTransferFormats(CIF_QUICK, &owner)) {
+	uifa = (word) (inputState >> 8);
+	if (OptrToHandle(owner)) {
+	    /* a move from the source: it deletes its selection */
+	    qnf = (owner == oself) ? (CQNF_MOVE | CQNF_SOURCE_EQUAL_DEST)
+				   : CQNF_COPY;
+	    if (uifa & UIFA_MOVE)
+		qnf = (qnf & ~CQNF_COPY) | CQNF_MOVE;
+	    if (uifa & UIFA_COPY)
+		qnf = (qnf & ~CQNF_MOVE) | CQNF_COPY;
+	    if (qnf & CQNF_MOVE)
+		@send owner::MSG_META_DELETE();
+	}
+	/* paste it (with the source unknown: still CQNF_NO_OPERATION, as
+	 * the asm) */
+	(void) VisBitmapPasteCommon(oself, CIF_QUICK, x, y);
+    }
+
+    /* stop the UI part of the quick transfer, accepted or not */
+    ClipboardEndQuickTransfer(qnf);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED
+ ***********************************************************************/
+@extern method VisBitmapClass,
+	MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED
+{
+    (void) pself; (void) flags;
+    BitmapEndUndoChain(oself);
+    VisReleaseMouse(oself);
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_SET_TRANSFER_GSTRING
+ ***********************************************************************
+ * The passed gstring (copied to the clipboard file) floats over the
+ * bitmap at the location (CENTER_SELECTION: centered); the piece of
+ * the bitmap below it saved as the transfer bitmap, the gstring drawn
+ * as an edit ("Bitmap Transfer"), the ants started.
+ */
+
+/*
+ * WriteTransferGStringCB: the gstring (TEC_gstring) drawn at (cx, dx)
+ * scaled by the resolution (into a mask through BitmapDrawGStringToMask);
+ * the path its own or, without one, its bounds
+ */
+static void
+WriteTransferGStringCB(GStateHandle gstate, word ax, word bx, word cx,
+		       word dx)
+{
+    GStateHandle gstring = TransferEditCtx.TEC_gstring;
+    Rectangle r;
+
+    (void) ax; (void) bx;
+    if (!gstring)
+	return;
+
+    /* kill the current path */
+    GrBeginPath(gstate, PCT_NULL);
+    GrSaveTransform(gstate);
+    VisBitmapScaleGStateByResolution(TransferEditCtx.TEC_bitmap, gstate,
+				     (sword) cx, (sword) dx);
+    if (GrGetBitmapMode(gstate) & BM_EDIT_MASK) {
+	/* drawing to a mask: our special routine */
+	BitmapDrawGStringToMask(gstate, gstring, 0, 0);
+    } else {
+	GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+	(void) GrDrawGString(gstate, gstring, 0, 0, 0, NULL);
+    }
+
+    if (!GrTestPath(gstate, GPT_CURRENT) &&
+	!GrGetGStringBounds(gstring, 0, 0, &r)) {
+	/* fake a path: the gstring's bounds */
+	GrBeginPath(gstate, PCT_REPLACE);
+	GrDrawRect(gstate, r.R_left, r.R_top, (sword) (r.R_right + 1),
+		   (sword) (r.R_bottom + 1));
+	GrEndPath(gstate);
+    }
+    GrRestoreTransform(gstate);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_SET_TRANSFER_GSTRING
+{
+    VMFileHandle clip, subFile;
+    VMChain chain;
+    GStateHandle tgs;
+    VMBlockHandle subBlock;
+    BitmapSize size;
+    Rectangle b;
+    Point loc = params.VBSTGSP_location;
+    sword left, top, x, y;
+    word w, h;
+
+    (void) pself;
+    WriteTransferGStringIfAny(oself);
+    pself = BitmapInstOf(oself);
+    pself->VBI_finishEditingOD = oself;
+    pself->VBI_finishEditingMsg = MSG_META_DUMMY;
+
+    /* copy the new string */
+    clip = ClipboardGetClipboardFile();
+    chain = VMCopyVMChain(params.VBSTGSP_vmFile,
+			  VMCHAIN_MAKE_FROM_VM_BLOCK(params.VBSTGSP_vmBlock),
+			  clip);
+    tgs = GrLoadGString(clip, GST_VMEM, VMCHAIN_GET_VM_BLOCK(chain));
+    BitmapInstOf(oself)->VBI_transferGString = tgs;
+    memset(&b, 0, sizeof(b));
+    (void) GrGetGStringBounds(tgs, 0, 0, &b);
+
+    /* to be centered: the bitmap's center - the gstring's center */
+    if (loc.P_x == CENTER_SELECTION) {
+	@call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&size);
+	loc.P_x = (sword) (size.BS_width >> 1);
+	loc.P_y = (sword) (size.BS_height >> 1);
+	loc.P_x = (sword) (loc.P_x - ((sword) (b.R_right + b.R_left) >> 1));
+	loc.P_y = (sword) (loc.P_y - ((sword) (b.R_bottom + b.R_top) >> 1));
+    }
+
+    /* the transfer bitmap: the gstring's size at its upper left in
+     * bitmap pixels */
+    w = (word) (b.R_right - b.R_left);
+    h = (word) (b.R_bottom - b.R_top);
+    left = b.R_left;
+    top = b.R_top;
+    VisBitmapConvertVisPointToBitmapPoint(oself, &left, &top);
+    x = (sword) (left + loc.P_x);
+    y = (sword) (top + loc.P_y);
+    pself = BitmapInstOf(oself);
+    pself->VBI_transferBitmapPos.P_x = x;
+    pself->VBI_transferBitmapPos.P_y = y;
+    pself->VBI_transferGStringPos = loc;
+
+    /* save this piece of the bitmap before writing over it, to restore
+     * it if the user doesn't like it ("what the hell": one more) */
+    subBlock = BitmapGetBitmap(oself, x, y, (word) (w + 1), (word) (h + 1),
+			       &subFile);
+
+    /* a quick hack: no transfer gstring during the edit, we don't want
+     * it written yet */
+    pself = BitmapInstOf(oself);
+    tgs = pself->VBI_transferGString;
+    pself->VBI_transferGString = 0;
+    /* the asm passed the gstring in bx: also the inval rect's top,
+     * which the whole-window left makes moot */
+    VisBitmapEditSelf(oself, WriteTransferGStringCB, @undoTransferString,
+		      (word) INVALIDATE_ENTIRE_FATBITS_WINDOW, (word) tgs,
+		      (word) loc.P_x, (word) loc.P_y, 0, tgs);
+    @call oself::MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS();
+    @call oself::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+    pself = BitmapInstOf(oself);
+    pself->VBI_transferGString = tgs;
+    pself->VBI_transferBitmap = subBlock;
+}

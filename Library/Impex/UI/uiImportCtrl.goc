@@ -1,0 +1,584 @@
+/*
+ * uiImportCtrl.goc -- after uiImportCtrl.asm: ImportControlClass, the
+ * import controller (the Import dialog: file selector, format list,
+ * file mask, the format's UI and the application's UI), and
+ * MaskTextClass, the file mask field, whose Enter activates it.
+ *
+ * Not in this build: MSG_SPEC_BUILD_BRANCH (DEFAULT_MONIKER),
+ * MSG_IMPORT_CONTROL_CONTINUE_IMPORT and the import through
+ * MSG_META_QUERY_SAVE_DOCUMENTS (VOLATILE_SYSTEM_STATE).
+ */
+@include "impexInt.goh"
+@include "impexObjs.goh"
+
+static void ImportSendDataClassesToFormatList(optr oself);
+static void SelectFormatImportNoIdea(optr oself);
+static void SetFileMask(optr oself, TCHAR *mask);
+
+/***********************************************************************
+ *		External messages
+ ***********************************************************************/
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_SET_DATA_CLASSES
+{
+    EC_ERROR_IF(dataClasses & ~(IDC_TEXT | IDC_GRAPHICS | IDC_SPREADSHEET |
+				IDC_FONT), ILLEGAL_IMPEX_DATA_CLASSES);
+    pself->ICI_dataClasses = dataClasses;
+    ImportSendDataClassesToFormatList(oself);
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_GET_DATA_CLASSES
+{
+    return pself->ICI_dataClasses;
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_SET_ACTION
+{
+    pself->ICI_destination = destOD;
+    pself->ICI_message = ICImsg;
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_SET_MSG
+{
+    pself->ICI_message = ECImsg;
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_GET_ACTION
+{
+    retValue->message = pself->ICI_message;
+    retValue->unused = 0;
+    retValue->destOD = pself->ICI_destination;
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_SET_ATTRS
+{
+    EC_ERROR_IF(attrs & ~(ICA_IGNORE_INPUT | ICA_NON_DOCUMENT_IMPORT),
+		IMPORT_CONTROL_ILLEGAL_ATTRS);
+    pself->ICI_attrs = attrs;
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_GET_ATTRS
+{
+    return pself->ICI_attrs;
+}
+
+/*
+ * The application has the data: the impex thread of the import gets
+ * MSG_ITP_IMPORT_TO_APP_COMPLETE with (a copy of) the parameters.
+ */
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_IMPORT_COMPLETE
+{
+    optr thread = ConstructOptr(itParams->ITP_internal.IITP_thread, 0);
+
+    (void) pself;
+    @send thread::MSG_ITP_IMPORT_TO_APP_COMPLETE(itParams);
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo IC_childList[8];
+static GenControlFeaturesInfo IC_featuresList[5];
+static GenControlChildInfo IC_toolList[1];
+static GenControlFeaturesInfo IC_toolFeaturesList[1];
+static GenControlBuildInfo IC_dupInfo;
+
+static void
+SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+	 GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &IC_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&IC_childList[0], @ImportGlyphParent, IMPORTCF_GLYPH,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&IC_childList[1], @ImportFileSelector, IMPORTCF_BASIC,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&IC_childList[2], @ImportFormatListParent, IMPORTCF_BASIC,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&IC_childList[3], @ImportFileMask, IMPORTCF_FILE_MASK,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&IC_childList[4], @ImportFormatUIParent,
+	     IMPORTCF_FORMAT_OPTIONS, GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&IC_childList[5], @ImportAppUIParent, IMPORTCF_BASIC,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&IC_childList[6], @ImportTrigger, IMPORTCF_IMPORT_TRIGGER,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetChild(&IC_childList[7], @ImportCancelTrigger, 0, GCCF_ALWAYS_ADD);
+
+    SetFeature(&IC_featuresList[0], @ImportGlyph, NullOptr);
+    SetFeature(&IC_featuresList[1], @ImportFormatListParent, NullOptr);
+    SetFeature(&IC_featuresList[2], @ImportFileMask, @ImportFileMaskName);
+    SetFeature(&IC_featuresList[3], @ImportFormatUIParent,
+	       @ImportFormatOptsName);
+    SetFeature(&IC_featuresList[4], @ImportTrigger, NullOptr);
+
+    SetChild(&IC_toolList[0], @ImportToolTrigger, IMPORTCTF_DIALOG_BOX,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    SetFeature(&IC_toolFeaturesList[0], @ImportToolTrigger,
+	       @ImportTriggerToolName);
+
+    d->GCBI_flags = GCBF_MANUALLY_REMOVE_FROM_ACTIVE_LIST;
+    d->GCBI_initFileKey = "importControl";
+    d->GCBI_gcnList = NULL;
+    d->GCBI_gcnCount = 0;
+    d->GCBI_notificationList = NULL;
+    d->GCBI_notificationCount = 0;
+    d->GCBI_controllerName = @ImportControllerName;
+    d->GCBI_dupBlock = OptrToHandle(@ImportGlyphParent);
+    d->GCBI_childList = IC_childList;
+    d->GCBI_childCount = ARRAY_LEN(IC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = IC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(IC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = IMPORTC_DEFAULT_FEATURES;
+    d->GCBI_toolBlock = OptrToHandle(@ImportToolTrigger);
+    d->GCBI_toolList = IC_toolList;
+    d->GCBI_toolCount = ARRAY_LEN(IC_toolList, GenControlChildInfo);
+    d->GCBI_toolFeaturesList = IC_toolFeaturesList;
+    d->GCBI_toolFeaturesCount = ARRAY_LEN(IC_toolFeaturesList,
+					  GenControlFeaturesInfo);
+    d->GCBI_toolFeatures = IMPORTC_DEFAULT_TOOLBOX_FEATURES;
+    d->GCBI_helpContext = "dbImport";
+}
+
+@extern method ImportControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    *info = IC_dupInfo;
+}
+
+/***********************************************************************
+ *		MSG_IMPORT_CONTROL_GET_..._OFFSET
+ ***********************************************************************
+ * The chunk of a child if the feature that has it is on, else 0 (the
+ * asm returned cx unchanged, which ImpexGetChildOffset cleared).
+ */
+@extern method ImportControlClass,
+		MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET
+{
+    (void) pself;
+    return (features & IMPORTCF_BASIC) ?
+	OptrToChunk(@ImportFileSelector) : 0;
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_GET_FORMAT_LIST_OFFSET
+{
+    (void) pself;
+    return (features & IMPORTCF_BASIC) ? OptrToChunk(@ImportFormatList) : 0;
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_GET_FILE_MASK_OFFSET
+{
+    (void) pself;
+    return (features & IMPORTCF_FILE_MASK) ?
+	OptrToChunk(@ImportFileMask) : 0;
+}
+
+@extern method ImportControlClass,
+		MSG_IMPORT_CONTROL_GET_FORMAT_UI_PARENT_OFFSET
+{
+    (void) pself;
+    return (features & IMPORTCF_FORMAT_OPTIONS) ?
+	OptrToChunk(@ImportFormatUIParent) : 0;
+}
+
+@extern method ImportControlClass,
+		MSG_IMPORT_CONTROL_GET_APP_UI_PARENT_OFFSET
+{
+    (void) pself;
+    return (features & IMPORTCF_BASIC) ?
+	OptrToChunk(@ImportAppUIParent) : 0;
+}
+
+@extern method ImportControlClass,
+		MSG_IMPORT_CONTROL_GET_IMPORT_TRIGGER_OFFSET
+{
+    (void) pself;
+    return (features & IMPORTCF_IMPORT_TRIGGER) ?
+	OptrToChunk(@ImportTrigger) : 0;
+}
+
+/***********************************************************************
+ *		Building and destroying the UI
+ ***********************************************************************/
+
+/* the UI is built: the data classes to the format list, the
+ * application's UI into the dialog */
+@extern method ImportControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    ChunkHandle parent;
+    optr *appUI;
+
+    (void) pself;
+    @callsuper();
+    ImportSendDataClassesToFormatList(oself);
+    parent = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_APP_UI_PARENT_OFFSET);
+    if (parent == 0)
+	return;
+    appUI = ObjVarFindData(oself, ATTR_IMPORT_CONTROL_APP_UI);
+    if (appUI != NULL)
+	ImpexAddAppUI(oself, *appUI, parent);
+}
+
+/* for introductory users: no directory changes in the file selector
+ * (the asm did not check the feature of the file selector) */
+@extern method ImportControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    optr fs;
+    FileSelectorAttrs attrs;
+    FileSelectorFileCriteria crit;
+
+    (void) pself; (void) features;
+    if (UserGetDefaultUILevel() != UIIL_INTRODUCTORY)
+	return;
+    fs = ConstructOptr(childBlock, OptrToChunk(@ImportFileSelector));
+    attrs = @call fs::MSG_GEN_FILE_SELECTOR_GET_ATTRS();
+    @call fs::MSG_GEN_FILE_SELECTOR_SET_ATTRS(
+			attrs & ~FSA_HAS_CHANGE_DIRECTORY_LIST);
+    crit = @call fs::MSG_GEN_FILE_SELECTOR_GET_FILE_CRITERIA();
+    @call fs::MSG_GEN_FILE_SELECTOR_SET_FILE_CRITERIA(crit & ~FSFC_DIRS);
+}
+
+/* ImportControlDestroyUI: the format UI and the application's UI out
+ * (the asm's one handler of MSG_GEN_CONTROL_DESTROY_UI and
+ * MSG_META_DETACH; two here as their parameters differ) */
+static void
+ImportControlDestroyUI(optr oself)
+{
+    ChunkHandle parent;
+    optr *appUI;
+
+    parent = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FORMAT_UI_PARENT_OFFSET);
+    if (parent != 0)
+	ImpexRemoveFormatUI(oself, parent);
+    parent = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_APP_UI_PARENT_OFFSET);
+    if (parent == 0)
+	return;
+    appUI = ObjVarFindData(oself, ATTR_IMPORT_CONTROL_APP_UI);
+    if (appUI != NULL)
+	ImpexRemoveAppUI(oself, *appUI, parent);
+}
+
+@extern method ImportControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    (void) pself;
+    ImportControlDestroyUI(oself);
+    @callsuper();
+}
+
+@extern method ImportControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    ImportControlDestroyUI(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_IMPORT_EXPORT_SELECT_FORMAT
+ ***********************************************************************
+ * A format was selected: its file mask, and its UI in place of the old
+ * format's.  With the No Idea choice in the list, item 0 is No Idea.
+ */
+@extern method ImportControlClass, MSG_IMPORT_EXPORT_SELECT_FORMAT
+{
+    ChunkHandle parent, list;
+    word format = (word) formatNumber, libFormat;
+    optr ui, l;
+    GeodeHandle library;
+
+    (void) pself;
+    parent = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FORMAT_UI_PARENT_OFFSET);
+    if (parent != 0)
+	ImpexRemoveFormatUI(oself, parent);
+    if (format == GIGS_NONE)
+	return;				/* nothing selected */
+    if (noIdeaChoice) {
+	if (format == 0) {
+	    SelectFormatImportNoIdea(oself);
+	    return;
+	}
+	format--;
+    }
+    libFormat = LockFormatDescriptor(formatInfo, format)->IFD_formatNumber;
+    MemUnlock(formatInfo);
+    SetFileMask(oself, GetDefaultFileMask(formatInfo, format));
+    MemUnlock(formatInfo);
+    if (parent == 0)
+	return;				/* no format UI parent */
+    list = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+    if (list == 0)
+	return;
+    l = ImpexChildOptr(oself, list);
+    if (l == NullOptr)
+	return;
+    ui = NullOptr;
+    library = 0;
+    if (@call l::MSG_FORMAT_LIST_FETCH_FORMAT_UI(format, TR_GET_IMPORT_UI,
+		word_offsetof(ImpexFormatDescriptor, IFD_importUIFlag),
+		&ui, &library))
+	return;				/* error */
+    ImpexAddFormatUI(oself, parent, library, ui, libFormat,
+		     TR_GET_IMPORT_UI, TR_INIT_IMPORT_UI);
+}
+
+/* the mask the user typed (Enter in the field) */
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_SET_FILE_MASK
+{
+    ChunkHandle field;
+    optr f;
+    TCHAR buffer[PATH_BUFFER_SIZE / sizeof(TCHAR)];
+
+    (void) pself;
+    field = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FILE_MASK_OFFSET);
+    if (field == 0)
+	return;
+    buffer[0] = 0;
+    f = ImpexChildOptr(oself, field);
+    if (f != NullOptr)
+	(void) @call f::MSG_VIS_TEXT_GET_ALL_PTR(buffer);
+    SetFileMask(oself, buffer);
+}
+
+/* a file was selected: tell the variant superclass, enable the import
+ * trigger for a file, and import on a double-click */
+@extern method ImportControlClass, MSG_IMPORT_EXPORT_SELECT_FILE
+{
+    ChunkHandle fs, trigger;
+    optr t;
+
+    (void) pself;
+    fs = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET);
+    if (fs != 0)
+	SendFileSelectionInfo(oself, fs);
+    trigger = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_IMPORT_TRIGGER_OFFSET);
+    if (trigger == 0)
+	return;
+    t = ImpexChildOptr(oself, trigger);
+    if (t == NullOptr)
+	return;
+    if ((entryFlags & GFSEF_NO_ENTRIES) || (entryFlags & GFSEF_TYPE))
+	@send t::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@send t::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    if (entryFlags & GFSEF_OPEN)
+	@send t::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+}
+
+/***********************************************************************
+ *		MSG_IMPORT_CONTROL_IMPORT
+ ***********************************************************************
+ * The Import trigger: an ImpexThreadInfo for the selected file and
+ * format, then an impex thread to import it.
+ */
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_IMPORT
+{
+    ImpexAttrs attrs = pself->ICI_attrs;	/* = IA_IGNORE_INPUT */
+    ChunkHandle list, fs;
+    MemHandle h;
+    ImpexThreadInfo *iti;
+    optr fsOD;
+
+    list = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+    EC_ERROR_IF(list == 0, IMPEX_NECESSARY_CONTROL_FEATURE_MISSING);
+    fs = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET);
+    EC_ERROR_IF(fs == 0, IMPEX_NECESSARY_CONTROL_FEATURE_MISSING);
+    h = InitThreadInfoBlock(oself, attrs, MSG_GEN_PATH_GET, list, fs);
+    if (h == 0)
+	return;
+
+    iti = ImpexThreadInfoPLock(h);
+    pself = ObjDeref(oself,
+		     word_offsetof(ImportExportBase, ImportExport_offset));
+    iti->ITI_appMessage = pself->ICI_message;
+    iti->ITI_appDest = pself->ICI_destination;
+    iti->ITI_notifySource = @ImportNotify;
+    fsOD = ImpexChildOptr(oself, fs);
+    if (fsOD != NullOptr)
+	(void) @call fsOD::MSG_GEN_FILE_SELECTOR_GET_SELECTION(
+						iti->ITI_srcDestName);
+    ImpexThreadInfoUnlockV(iti);
+    SpawnThread(h, MSG_ITP_IMPORT, OptrToHandle(oself));
+}
+
+/* the Cancel trigger: ATTR_IMPORT_CONTROL_CANCEL_MESSAGE to
+ * ATTR_IMPORT_CONTROL_CANCEL_DESTINATION, if both are there */
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_CANCEL
+{
+    word *msg;
+    optr *dest;
+    Message m;
+
+    (void) pself;
+    msg = ObjVarFindData(oself, ATTR_IMPORT_CONTROL_CANCEL_MESSAGE);
+    if (msg == NULL)
+	return;
+    m = *msg;
+    dest = ObjVarFindData(oself, ATTR_IMPORT_CONTROL_CANCEL_DESTINATION);
+    if (dest == NULL)
+	return;
+    CObjMessageP(0, *dest, m, NULL, 0, NULL, 0);
+}
+
+@extern method ImportControlClass, MSG_IMPORT_CONTROL_GET_FILE_SELECTOR
+{
+    ChunkHandle fs;
+    WordFlags features;
+    MemHandle block;
+
+    (void) pself;
+    fs = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET);
+    block = ImpexGetChildBlockAndFeatures(oself, &features);
+    if (block == 0 || fs == 0)
+	return NullOptr;
+    return ConstructOptr(block, fs);
+}
+
+/*
+ * Find the format of the selected file: "No Idea" selected in the list
+ * and an ImpexThreadInfo made (and freed) as for an import.  TRUE = the
+ * format could not be found (the error is shown).
+ */
+@extern method ImportControlClass,
+		MSG_IMPORT_CONTROL_AUTO_DETECT_FILE_FORMAT
+{
+    ChunkHandle list, fs;
+    MemHandle h;
+    optr listOD;
+
+    (void) pself;
+    list = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+    EC_ERROR_IF(list == 0, IMPEX_NECESSARY_CONTROL_FEATURE_MISSING);
+    listOD = ImpexChildOptr(oself, list);
+    if (listOD != NullOptr)
+	@call listOD::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    fs = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET);
+    EC_ERROR_IF(fs == 0, IMPEX_NECESSARY_CONTROL_FEATURE_MISSING);
+    /* (the asm passed cx = 0 as the ImpexAttrs) */
+    h = InitThreadInfoBlock(oself, 0, MSG_GEN_PATH_GET, list, fs);
+    if (h == 0)
+	return TRUE;
+    MemFree(h);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		Utilities
+ ***********************************************************************/
+
+/* ImportSendDataClassesToFormatList: ICI_dataClasses to the list */
+static void
+ImportSendDataClassesToFormatList(optr oself)
+{
+    ImportControlInstance *pself;
+    ImpexDataClasses classes;
+    ChunkHandle list;
+    optr l;
+
+    pself = ObjDeref(oself,
+		     word_offsetof(ImportExportBase, ImportExport_offset));
+    classes = pself->ICI_dataClasses;
+    list = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FORMAT_LIST_OFFSET);
+    if (list == 0)
+	return;
+    l = ImpexChildOptr(oself, list);
+    if (l != NullOptr)
+	@send l::MSG_FORMAT_LIST_SET_DATA_CLASSES(classes);
+}
+
+/* SelectFormatImportNoIdea: "No Idea" shows all files (WildCardString;
+ * SetFileMask upcases it, so a copy here, not the read-only resource) */
+static void
+SelectFormatImportNoIdea(optr oself)
+{
+    TCHAR mask[FILE_LONGNAME_BUFFER_SIZE / sizeof(TCHAR)];
+    TCHAR *str;
+
+    str = LockString(@WildCardString);
+    strncpy(mask, str, sizeof(mask) / sizeof(TCHAR));
+    mask[sizeof(mask) / sizeof(TCHAR) - 1] = 0;
+    MemUnlock(OptrToHandle(@WildCardString));
+    SetFileMask(oself, mask);
+}
+
+/* SetFileMask: the mask (upcased in place) to the file selector, which
+ * also tries it as the selection, and to the mask field */
+static void
+SetFileMask(optr oself, TCHAR *mask)
+{
+    ChunkHandle field, fs;
+    optr f, s;
+
+    field = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FILE_MASK_OFFSET);
+    fs = ImpexGetChildOffset(oself,
+			MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET);
+    if (fs == 0)
+	return;
+    UpcaseString(mask);
+    s = ImpexChildOptr(oself, fs);
+    if (s != NullOptr) {
+	@call s::MSG_GEN_FILE_SELECTOR_SET_MASK(mask);
+	(void) @call s::MSG_GEN_FILE_SELECTOR_SET_SELECTION(mask);
+    }
+    if (field == 0)
+	return;
+    f = ImpexChildOptr(oself, field);
+    if (f == NullOptr)
+	return;
+    @call f::MSG_VIS_TEXT_REPLACE_ALL_PTR(mask, 0);
+    @call f::MSG_VIS_TEXT_SELECT_ALL();
+}
+
+/***********************************************************************
+ *		MaskTextClass
+ ***********************************************************************
+ * Enter (pressed) activates the field (its action: the controller's
+ * MSG_IMPORT_CONTROL_SET_FILE_MASK) instead of going to the text.
+ */
+@extern method MaskTextClass, MSG_META_KBD_CHAR
+{
+    (void) pself;
+    if (!(flags & CF_RELEASE) && (byte) character == C_ENTER) {
+	CObjCallSuperP((ClassStruct *) &MaskTextClass, oself,
+		       MSG_GEN_ACTIVATE, NULL, 0, NULL, 0);
+	return;
+    }
+    @callsuper();
+}

@@ -1,0 +1,161 @@
+/*
+ * exportMain.goc -- after exportMain.asm: TransExport, the text of a
+ * text transfer item into an Ascii file (the DOS character set, CR LF
+ * at the end of each line, no graphics).  No DBCS: no JIS
+ * (ConvertDBCSBufferToJIS).
+ */
+@include <stdapp.goh>
+@include <Objects/vTextC.goh>
+#include <string.h>
+#include "asciiGeode.h"
+
+/* the asm's locals of TransExport, which DoExport inherits */
+typedef struct {
+    FileHandle		TEL_outputFile;
+    VMFileHandle	TEL_vmFile;
+    VMBlockHandle	TEL_textArray;
+    dword		TEL_charsLeft;	/* length to process */
+} TransExportLocals;
+
+/* the text taken from the HugeArray at a time: half the buffer, as a
+ * CR becomes CR LF */
+#define MAX_CHUNK_FROM_HA_LENGTH	(READ_WRITE_BLOCK_SIZE / 2)
+
+/***********************************************************************
+ *		ConvertBufferToDos
+ ***********************************************************************
+ * SYNOPSIS:	Convert a buffer from GEOS to DOS (the kernel first),
+ *		then copy it to the upper half of the buffer and back,
+ *		skipping all graphics and putting a LF after each CR;
+ *		the last block ends in CR LF, without the text's null
+ * RETURN:	the new size
+ ***********************************************************************/
+static word
+ConvertBufferToDos(char *buf, word size, Boolean last)
+{
+    char *upper = buf + READ_WRITE_BLOCK_SIZE / 2;
+    word si, di;
+    char c;
+
+    /* convert to the DOS character set, replacing all unknown
+     * characters with '_' (this should never happen) */
+    (void) LocalGeosToDos(buf, size, '_');
+
+    /* move the data to the end of the block */
+    memmove(upper, buf, size);
+    for (si = di = 0; si < size; si++) {
+	c = upper[si];
+	if (c == C_GRAPHIC)
+	    continue;			/* don't export graphics chars */
+	if (c == C_CR)
+	    buf[di++] = c;		/* add linefeeds */
+	if (c == C_CR)
+	    c = C_LF;
+	buf[di++] = c;
+    }
+
+    /* if this is the last block make sure that it ends in a CR-LF */
+    if (last) {
+	if (di)
+	    di--;			/* won't export the EOF */
+	/* (the asm read the byte before the buffer if nothing was
+	 * left) */
+	if (!di || buf[di - 1] != C_LF) {
+	    buf[di++] = C_CR;
+	    buf[di++] = C_LF;
+	}
+    }
+    return di;
+}
+
+/***********************************************************************
+ *		DoExport
+ ***********************************************************************
+ * SYNOPSIS:	Get the text from the HugeArray VM chain and export it:
+ *		read a part into the buffer, convert it to DOS and write
+ *		it to the output file, while text is left
+ * RETURN:	TransError (TE_NO_ERROR = 0)
+ ***********************************************************************/
+static TransError
+DoExport(TransExportLocals *tel, char *buf)
+{
+    dword pos = 0;
+    word count;
+    void *text;
+    word elemSize;
+    Boolean last;
+
+    do {
+	/* Read text from the HugeArray into the buffer. */
+	count = HAL_COUNT(HugeArrayLock(tel->TEL_vmFile, tel->TEL_textArray,
+					pos, &text, &elemSize));
+	if (count > MAX_CHUNK_FROM_HA_LENGTH)
+	    count = MAX_CHUNK_FROM_HA_LENGTH;
+	memcpy(buf, text, count);
+	HugeArrayUnlock(text);
+
+	/* Update the position of the next element in the HugeArray,
+	 * and the amount of text left to be read. */
+	pos += count;
+	tel->TEL_charsLeft -= count;
+	last = tel->TEL_charsLeft == 0;	/* this block is the last one */
+
+	/* Convert the buffer to DOS and write it to the output file. */
+	count = ConvertBufferToDos(buf, count, last);
+	if (FileWrite(tel->TEL_outputFile, buf, count, FALSE) != count ||
+	    ThreadGetError())
+	    return TE_FILE_WRITE;
+    } while (!last);		/* if there's more text to be read */
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		TransExport
+ ***********************************************************************
+ * SYNOPSIS:	Export from transfer item to final Ascii file: the text
+ *		HugeArray of the TextTransferBlockHeader, through a
+ *		buffer
+ * RETURN:	TransError (0 = no error); *customMsg is not set
+ ***********************************************************************/
+TransError
+TransExport(ExportFrame *frame, MemHandle *customMsg)
+{
+    TextTransferBlockHeader *ttbh;
+    TransExportLocals tel;
+    MemHandle mh, buffer;
+    TransError err;
+
+    (void) customMsg;
+#if ERROR_CHECK
+    if (frame->EF_formatNumber >= IDSF__last)
+	return TE_INVALID_FORMAT;	/* SYSTEM IN ERROR */
+#endif
+    /* Store the output file handle. */
+    tel.TEL_outputFile = frame->EF_outputFile;
+
+    /* Lock down the TextTransferBlockHeader and get the handle of the
+     * first VM block of the HugeArray which contains the text. */
+    tel.TEL_vmFile = frame->EF_transferVMFile;
+    ttbh = VMLock(tel.TEL_vmFile,
+		  VMCHAIN_GET_VM_BLOCK(frame->EF_transferVMChain), &mh);
+    tel.TEL_textArray = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    VMUnlock(mh);
+
+    /* Get the amount of text we need to export. */
+    tel.TEL_charsLeft = HugeArrayGetCount(tel.TEL_vmFile,
+					  tel.TEL_textArray);
+    if (!tel.TEL_charsLeft)
+	return TE_NO_ERROR;		/* done if array empty */
+
+    /* Allocate a buffer to read into. */
+    buffer = MemAlloc(READ_WRITE_BLOCK_SIZE, HF_DYNAMIC, HAF_LOCK);
+    if (!buffer)
+	return TE_OUT_OF_MEMORY;
+
+    /* Export the text to the output file. */
+    err = DoExport(&tel, MemDeref(buffer));
+
+    /* Free the buffer. */
+    MemFree(buffer);
+    return err;
+}

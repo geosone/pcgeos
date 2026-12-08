@@ -1,0 +1,180 @@
+/*
+ * uiImportExport.goc -- after uiImportExport.asm: ImportExportClass, the
+ * master variant class under the import and export controllers (its
+ * superclass is GenControlClass until a translation library puts its own
+ * class there), the detach of the impex threads, and the error boxes
+ * that do not block the thread that puts them up (LockImpexError,
+ * ShowDialog; also used by the impex thread and the map controller).
+ */
+@include "impexInt.goh"
+@include "impexObjs.goh"
+
+/***********************************************************************
+ *		*** Detach stuff
+ ***********************************************************************/
+
+/***********************************************************************
+ *		ImportExportResolveVariantSuperclass
+ ***********************************************************************
+ * Our master level gets GenControlClass; other levels go up.
+ */
+@extern method ImportExportClass, MSG_META_RESOLVE_VARIANT_SUPERCLASS
+{
+    (void) pself;
+    if (MasterOffset != word_offsetof(ImportExportBase, ImportExport_offset))
+	return @callsuper();
+    return (ClassStruct *) &GenControlClass;
+}
+
+/***********************************************************************
+ *		ImportExportDetach
+ ***********************************************************************
+ * Notify the impex threads to exit as soon as possible: the application
+ * must not go away before they are gone.
+ */
+@extern method ImportExportClass, MSG_META_DETACH
+{
+    optr app;
+
+    (void) pself;
+
+    /* off the active list (added when the threads were made, and by
+     * GenControlClass when the UI was built) */
+    app = GeodeGetAppObject(0);		/* GenCallApplication */
+    if (app != NullOptr)
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(oself,
+						   MGCNLT_ACTIVE_LIST,
+						   MANUFACTURER_ID_GEOWORKS);
+
+    /* initialize the detach, notify all threads, and boogie */
+    ObjInitDetach(MSG_META_DETACH, oself, callerID, caller);
+    ImpexThreadListAppExiting(oself);
+    @callsuper();
+    ObjEnableDetach(oself);
+}
+
+/***********************************************************************
+ *		ImportExportAck
+ ***********************************************************************
+ * A killed thread acknowledges (callerID = its ImpexThreadState): on to
+ * the superclass only if the application is detaching, not if the
+ * thread exited all by itself.
+ */
+@extern method ImportExportClass, MSG_META_ACK
+{
+    (void) pself;
+    if (callerID & ITS_APP_DETACHING)
+	@callsuper();
+}
+
+/***********************************************************************
+ *		*** ImportExport methods
+ ***********************************************************************/
+
+/***********************************************************************
+ *		ImportExportUnbuildNormalUIIfPossible
+ ***********************************************************************
+ * Swallowed: the code assumes the options of the translation library
+ * are still there when the impex thread starts.
+ */
+@extern method ImportExportClass,
+	MSG_GEN_CONTROL_UNBUILD_NORMAL_UI_IF_POSSIBLE
+{
+    (void) pself;
+    (void) oself;
+}
+
+/***********************************************************************
+ *		ImportExportFreeLibrary
+ ***********************************************************************/
+@extern method ImportExportClass, MSG_IMPORT_EXPORT_FREE_LIBRARY
+{
+    (void) pself;
+    (void) oself;
+    GeodeFreeLibrary(libraryHandle);
+}
+
+/***********************************************************************
+ *		*** Error stuff
+ ***********************************************************************/
+
+/***********************************************************************
+ *		ImportExportShowError
+ ***********************************************************************
+ * An error box that does not block the UI thread.  errStrHandle is the
+ * ImpexError (the asm's bp), string the optional argument.
+ */
+@extern method ImportExportClass, MSG_IMPORT_EXPORT_SHOW_ERROR
+{
+    ImpexError error = (ImpexError) errStrHandle;
+    CustomDialogBoxFlags flags;
+    TCHAR *str;
+
+    (void) pself;
+
+    /* not supposed to show any errors? */
+    if (ObjVarFindData(oself, ATTR_IMPORT_EXPORT_HIDE_ERRORS))
+	return;
+
+    /* transparent mode swaps a few errors (only one so far) */
+    if (ObjVarFindData(oself, ATTR_IMPORT_EXPORT_TRANSPARENT_MODE) &&
+	error == IE_NO_IDEA_FORMAT)
+	error = IE_TRANSPARENT_NO_IDEA_FORMAT;
+
+    str = LockImpexError(error, &flags);
+    ShowDialog(oself, OptrToHandle(oself), flags, str, string);
+    MemUnlock(OptrToHandle(@ImpexErrorTable));
+}
+
+/***********************************************************************
+ *		LockImpexError
+ ***********************************************************************
+ * The string and the flags of an ImpexError; Strings stays locked.
+ * ImpexErrorTable is a uic data chunk of little-endian words.
+ */
+TCHAR *
+LockImpexError(ImpexError error, CustomDialogBoxFlags *flags)
+{
+    const byte *tbl;
+    ChunkHandle ch;
+
+    EC_ERROR_IF(error >= IE_LAST, ILLEGAL_IMPEX_ERROR_PASSED);
+    EC_ERROR_IF(error & 0x3, ILLEGAL_IMPEX_ERROR_PASSED);
+    (void) MemLock(OptrToHandle(@ImpexErrorTable));
+    tbl = (const byte *) LMemDeref(@ImpexErrorTable) + error;
+    *flags = (CustomDialogBoxFlags) (tbl[2] | (tbl[3] << 8));
+    ch = (ChunkHandle) (tbl[0] | (tbl[1] << 8));
+    return (TCHAR *) LMemDerefHandles(OptrToHandle(@ImpexErrorTable), ch);
+}
+
+/***********************************************************************
+ *		ShowDialog
+ ***********************************************************************
+ * A standard dialog without blocking: the application of controller's
+ * block (or of appBlock if controller is NullOptr) runs it.  When it
+ * comes down, MSG_IMPORT_CONTROL_CANCEL goes to controller: for an
+ * import that gets back to the application's New/Open box; for an
+ * export the message does no harm.
+ */
+void
+ShowDialog(optr controller, MemHandle appBlock, CustomDialogBoxFlags flags,
+	   const TCHAR *string, const TCHAR *arg1)
+{
+    MemHandle block;
+    optr app;
+
+    block = OptrToHandle(controller);
+    if (!block)
+	block = appBlock;
+    app = GeodeGetAppObject(MemOwner(block));
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+			MSG_IMPORT_CONTROL_CANCEL, controller,
+			NULL, NULL, NULL, (char *) arg1, (char *) string,
+			flags);
+    /*
+     * The asm then sent MSG_GEN_INTERACTION_INITIATE, forced on the
+     * queue, to the dialog that message returned (cx:dx) to be sure it
+     * is on top.  The C message returns nothing; the Port32 application
+     * initiates the dialog itself (DoStandardDialog).
+     */
+}

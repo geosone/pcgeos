@@ -1,0 +1,465 @@
+/*
+ * floodFillTool.goc -- after floodFillTool.asm: FloodFillToolClass, the
+ * paint bucket.  The fill runs on a copy of the main bitmap (GrGetPoint
+ * per pixel, scan lines drawn into the copy and onto the screen, a
+ * scan-line stack of shadows in its own block); the copy is then drawn
+ * into the bitmap as one edit (and filled into its mask).
+ */
+@include "bitmapInt.goh"
+@include "bitmapObjs.goh"
+
+#define INITIAL_FLOOD_FILL_STACK_SIZE	2000
+#define FLOOD_FILL_STACK_DANGER_LEVEL	1900
+
+/* a shadow to look at: a span of the scan line myY, from myX, below
+ * (myDirection 1) or above (-1) its parent span dadLx..dadRx */
+typedef struct {
+    word	FFSE_myX;
+    word	FFSE_myY;
+    word	FFSE_dadLx;
+    word	FFSE_dadRx;
+    word	FFSE_myDirection;
+} FFStackElement;
+
+/* the asm's locals of DoFloodFill (and its .enter inherit routines) */
+typedef struct {
+    GStateHandle	gstate;		/* the copy of the bitmap (di) */
+    GStateHandle	screenGState;
+    word		bitmapWidth;
+    word		bitmapHeight;
+    FFStackElement	*stack;		/* es:0 */
+    word		sp;		/* si: bytes used */
+    FFStackElement	LFFSE1;
+    FFStackElement	LFFSE2;
+    byte		seedMask;	/* the source mask bit */
+    byte		curMask;	/* the current mask bit */
+    byte		seedR;
+    byte		curR;
+    word		seedGB;
+    word		curGB;
+#if ERROR_CHECK
+    word		maxStack;
+#endif
+} FloodFillCtx;
+
+/***********************************************************************
+ *		FloodFillToolGetPointerImage	MSG_TOOL_GET_POINTER_IMAGE
+ ***********************************************************************
+ * The paint bucket.
+ */
+@extern method FloodFillToolClass, MSG_TOOL_GET_POINTER_IMAGE
+{
+    (void) pself;
+    retVal->PI_setPointerImage = MRF_SET_POINTER_IMAGE;
+    retVal->PI_unused = 0;
+    retVal->PI_PointerDef = @paintBucket;
+}
+
+/***********************************************************************
+ *		SetBitmapMode
+ ***********************************************************************
+ * GrSetBitmapMode returning the flags actually set (the asm's ax:
+ * BM_EDIT_MASK cleared if the bitmap has no mask).
+ */
+static word
+SetBitmapMode(GStateHandle gstate, word flags)
+{
+    GrSetBitmapMode(gstate, flags, 0);
+    return GrGetBitmapMode(gstate);
+}
+
+/***********************************************************************
+ *		FFPush, FFPop	(the FF_PUSH and FF_POP macros)
+ ***********************************************************************/
+static void
+FFPush(FloodFillCtx *ff)
+{
+    ff->stack[ff->sp / sizeof(FFStackElement)] = ff->LFFSE1;
+    ff->sp = (word) (ff->sp + sizeof(FFStackElement));
+}
+
+static void
+FFPop(FloodFillCtx *ff)
+{
+    ff->sp = (word) (ff->sp - sizeof(FFStackElement));
+    ff->LFFSE2 = ff->stack[ff->sp / sizeof(FFStackElement)];
+}
+
+/***********************************************************************
+ *		GetCurPoint
+ ***********************************************************************
+ * The mask bit (1 without a mask) of (x, y) in curMask and, if set,
+ * its color in curR/curGB (unchanged otherwise: all unmasked pixels
+ * are equal).
+ */
+static void
+GetCurPoint(FloodFillCtx *ff, word x, word y)
+{
+    RGBColorAsDWord c;
+    byte mask = 1;
+
+    if (SetBitmapMode(ff->gstate, BM_EDIT_MASK) & BM_EDIT_MASK) {
+	c = GrGetPoint(ff->gstate, (sword) x, (sword) y);
+	mask = (byte) (c >> 24);		/* the raw pixel (ah) */
+    }
+    ff->curMask = mask;
+    if (!mask)
+	return;
+    SetBitmapMode(ff->gstate, 0);
+    c = GrGetPoint(ff->gstate, (sword) x, (sword) y);
+    ff->curR = (byte) RGB_RED(c);
+    ff->curGB = (word) (c >> 8);		/* bl green, bh blue */
+}
+
+/***********************************************************************
+ *		CmpCurPoint
+ ***********************************************************************
+ * TRUE (carry) if the current point matches the seed: both unmasked,
+ * or both masked with the same color.
+ */
+static Boolean
+CmpCurPoint(FloodFillCtx *ff)
+{
+    if (!ff->seedMask)
+	return !ff->curMask;
+    if (!ff->curMask)
+	return FALSE;
+    return ff->seedR == ff->curR && ff->seedGB == ff->curGB;
+}
+
+/***********************************************************************
+ *		GetFillBounds
+ ***********************************************************************
+ * TRUE (carry) if (x, y) is outside the bitmap.  Otherwise the span of
+ * matching points through (x, y) in *left, *right; *left = x + 1 if
+ * (x, y) does not match (*right unchanged).  The search to the right
+ * tests x = bitmapWidth too (as the asm).
+ */
+static Boolean
+GetFillBounds(FloodFillCtx *ff, word x, word y, word *left, word *right)
+{
+    word cx = x, si;
+
+    if ((sword) cx < 0 || (sword) y < 0 ||
+	(sword) cx >= (sword) ff->bitmapWidth ||
+	(sword) y >= (sword) ff->bitmapHeight)
+	return TRUE;
+
+    GetCurPoint(ff, cx, y);
+    if (!CmpCurPoint(ff)) {
+	*left = (word) (cx + 1);		/* no span */
+	return FALSE;
+    }
+    si = cx;
+    for (;;) {
+	cx--;
+	if ((sword) cx < 0)
+	    break;
+	GetCurPoint(ff, cx, y);
+	if (!CmpCurPoint(ff))
+	    break;
+    }
+    /* si <- the first miss on the left, cx <- the point again */
+    {
+	word t = si; si = cx; cx = t;
+    }
+    for (;;) {
+	cx++;
+	if ((sword) cx > (sword) ff->bitmapWidth)
+	    break;
+	GetCurPoint(ff, cx, y);
+	if (!CmpCurPoint(ff))
+	    break;
+    }
+    *left = (word) (si + 1);
+    *right = (word) (cx - 1);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		EraseScanLine
+ ***********************************************************************
+ * The scan line left..right of y in the line color into the copy and
+ * onto the screen; filling an unmasked part, also into the mask (in
+ * black).  The copy is left in BM_EDIT_MASK then (as the asm).
+ */
+static void
+EraseScanLine(FloodFillCtx *ff, word left, word right, word y)
+{
+    GStateHandle gs = ff->gstate;
+    word x2 = (word) (right + 1);
+    RGBColorAsDWord c;
+
+    SetBitmapMode(gs, 0);
+    GrDrawHLine(gs, (sword) left, (sword) y, (sword) x2);
+    GrDrawHLine(ff->screenGState, (sword) left, (sword) y, (sword) x2);
+
+    if (ff->seedMask)
+	return;
+    if (!(SetBitmapMode(gs, BM_EDIT_MASK) & BM_EDIT_MASK))
+	return;
+    c = GrGetLineColor(gs);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawHLine(gs, (sword) left, (sword) y, (sword) x2);
+    GrSetLineColor(gs, CF_RGB, RGB_RED(c), RGB_GREEN(c), RGB_BLUE(c));
+}
+
+/***********************************************************************
+ *		DoFloodFill
+ ***********************************************************************
+ * Fill from (x, y) in the copy (gstate) and on the screen: the seed's
+ * span, then the shadows of the stacked spans, until the stack is empty
+ * or nearly full (FLOOD_FILL_STACK_DANGER_LEVEL: the fill stops).
+ */
+static void
+DoFloodFill(GStateHandle gstate, GStateHandle screenGState, word width,
+	    word height, word x, word y)
+{
+    FloodFillCtx ff;
+    MemHandle mem;
+    word ax, bx = 0, cx, dx;
+
+    ff.gstate = gstate;
+    ff.screenGState = screenGState;
+    ff.bitmapWidth = width;
+    ff.bitmapHeight = height;
+#if ERROR_CHECK
+    ff.maxStack = 0;
+#endif
+
+    /* the mask and color of the source point */
+    GetCurPoint(&ff, x, y);
+    ff.seedMask = ff.curMask;
+    ff.seedR = ff.curR;
+    ff.seedGB = ff.curGB;
+
+    mem = MemAlloc(INITIAL_FLOOD_FILL_STACK_SIZE, 0,
+		   HAF_STANDARD_NO_ERR_LOCK);
+    ff.stack = MemDeref(mem);
+    ff.sp = 0;
+
+    dx = y;
+    if (GetFillBounds(&ff, x, dx, &ax, &bx)) {
+	/* the asm went on with ax, bx not set (a point outside the
+	 * bitmap): nothing to fill */
+	goto done;
+    }
+    EraseScanLine(&ff, ax, bx, dx);
+
+    /* the shadow below us */
+    ff.LFFSE1.FFSE_myX = ax;
+    ff.LFFSE1.FFSE_dadLx = ax;
+    ff.LFFSE1.FFSE_dadRx = bx;
+    ff.LFFSE1.FFSE_myY = (word) (dx + 1);
+    ff.LFFSE1.FFSE_myDirection = 1;
+    FFPush(&ff);
+    /* the shadow above us */
+    ff.LFFSE1.FFSE_myY = (word) (dx - 1);
+    ff.LFFSE1.FFSE_myDirection = (word) -1;
+    FFPush(&ff);
+
+    for (;;) {
+	if (!ff.sp)
+	    break;
+#if ERROR_CHECK
+	if ((sword) ff.sp > (sword) ff.maxStack)
+	    ff.maxStack = ff.sp;
+#endif
+	if ((sword) ff.sp > FLOOD_FILL_STACK_DANGER_LEVEL)
+	    break;
+
+	FFPop(&ff);
+	cx = ff.LFFSE2.FFSE_myX;
+	dx = ff.LFFSE2.FFSE_myY;
+	if (GetFillBounds(&ff, cx, dx, &ax, &bx))
+	    continue;			/* out of the bitmap */
+
+	if ((sword) cx < (sword) ax) {
+	    /* not in the fill space (ax = the point + 1): go on along
+	     * the parent's span */
+	    if ((sword) ax > (sword) ff.LFFSE2.FFSE_dadRx)
+		continue;
+	    ff.LFFSE1.FFSE_dadLx = ff.LFFSE2.FFSE_dadLx;
+	    ff.LFFSE1.FFSE_myX = ax;
+	    ff.LFFSE1.FFSE_myY = dx;
+	    ff.LFFSE1.FFSE_dadRx = ff.LFFSE2.FFSE_dadRx;
+	    ff.LFFSE1.FFSE_myDirection = ff.LFFSE2.FFSE_myDirection;
+	    FFPush(&ff);
+	    continue;
+	}
+
+	/* fill in this scan line */
+	cx = ax;
+	EraseScanLine(&ff, ax, bx, dx);
+
+	/* the shadow in the same direction */
+	ff.LFFSE1.FFSE_myX = cx;
+	ff.LFFSE1.FFSE_dadLx = cx;
+	ff.LFFSE1.FFSE_dadRx = bx;
+	ff.LFFSE1.FFSE_myY = (word) (dx + ff.LFFSE2.FFSE_myDirection);
+	ff.LFFSE1.FFSE_myDirection = ff.LFFSE2.FFSE_myDirection;
+	FFPush(&ff);
+
+	/* a U-turn on the left: the child extends past the parent */
+	ax = (word) (ff.LFFSE2.FFSE_dadLx - 1);
+	if ((sword) cx < (sword) ax) {
+	    ax--;
+	    ff.LFFSE1.FFSE_dadRx = ax;
+	    ax = (word) -ff.LFFSE2.FFSE_myDirection;
+	    ff.LFFSE1.FFSE_myY = (word) (dx + ax);
+	    ff.LFFSE1.FFSE_myDirection = ax;
+	    FFPush(&ff);
+	}
+
+	/* a U-turn on the right: the child's right bound beyond the
+	 * parent's by 2 */
+	cx = (word) (ff.LFFSE2.FFSE_dadRx + 1);
+	if ((sword) bx > (sword) cx) {
+	    cx++;
+	    ff.LFFSE1.FFSE_dadLx = cx;
+	    ff.LFFSE1.FFSE_dadRx = bx;
+	    ax = (word) -ff.LFFSE2.FFSE_myDirection;
+	    dx = (word) (dx + ax);
+	    ff.LFFSE1.FFSE_myY = dx;
+	    ff.LFFSE1.FFSE_myDirection = ax;
+	    FFPush(&ff);
+	    continue;
+	}
+
+	/* an underlap (the child's right bound less than the parent's by
+	 * 2): go on searching along the parent's scan line */
+	cx = (word) (cx - 2);
+	if ((sword) bx >= (sword) cx)
+	    continue;
+	bx = (word) (bx + 2);		/* the next possible scan */
+	cx++;
+	ff.LFFSE1.FFSE_myX = bx;
+	ff.LFFSE1.FFSE_dadLx = bx;
+	ff.LFFSE1.FFSE_dadRx = cx;
+	ff.LFFSE1.FFSE_myY = ff.LFFSE2.FFSE_myY;
+	ff.LFFSE1.FFSE_myDirection = ff.LFFSE2.FFSE_myDirection;
+	FFPush(&ff);
+    }
+
+done:
+    MemFree(mem);
+}
+
+/***********************************************************************
+ *		DrawFloodFillBitmapToGState
+ ***********************************************************************
+ * The filled copy (cx = its VM block; bx, dx = the high and low word of
+ * its VM file) at 0, 0, scaled up by its resolution / 72 (the copy's
+ * window scale was removed, HackAroundWinScale).
+ */
+static void
+DrawFloodFillBitmapToGState(GStateHandle gstate, word ax, word bx,
+			    word cx, word dx)
+{
+    VMFileHandle file = (VMFileHandle) (((dword) bx << 16) | dx);
+    VMBlockHandle block = cx;
+    void *dir;
+    const CBitmap *cb;
+    WWFixedAsDWord xScale, yScale;
+
+    (void) ax;
+    GrSaveTransform(gstate);
+    HugeArrayLockDir(file, block, &dir);
+    cb = (const CBitmap *) ((byte *) dir + sizeof(HugeArrayDirectory));
+    yScale = GrUDivWWFixed((WWFixedAsDWord) cb->CB_yres << 16,
+			   (WWFixedAsDWord) 72 << 16);
+    xScale = GrUDivWWFixed((WWFixedAsDWord) cb->CB_xres << 16,
+			   (WWFixedAsDWord) 72 << 16);
+    GrApplyScale(gstate, xScale, yScale);
+    HugeArrayUnlockDir(dir);
+    GrDrawHugeBitmap(gstate, 0, 0, file, block);
+    GrRestoreTransform(gstate);
+}
+
+/***********************************************************************
+ *		DrawFloodFillBitmapToMask
+ ***********************************************************************/
+static void
+DrawFloodFillBitmapToMask(GStateHandle gstate, word ax, word bx, word cx,
+			  word dx)
+{
+    VMFileHandle file = (VMFileHandle) (((dword) bx << 16) | dx);
+
+    (void) ax;
+    GrFillHugeBitmap(gstate, 0, 0, file, cx);
+}
+
+/***********************************************************************
+ *		FloodFillStart	MSG_META_START_SELECT
+ ***********************************************************************
+ * Busy; the editing kit ("Flood Fill"); a copy of the main bitmap in
+ * the area color of the screen gstate; the fill (into the copy and
+ * onto the screen); the copy drawn into the bitmap as the edit; the
+ * edit finished, the copy freed; not busy.
+ */
+@extern method FloodFillToolClass, MSG_META_START_SELECT
+{
+    BitmapSize size;
+    VMBitmap main;
+    GStateHandle screen, gs;
+    RGBColorAsDWord area;
+    VMFileHandle vmFile;
+    VMBlockHandle copyBlock;
+    ThreadHandle thread;
+    optr bm = ToolBitmapOf(oself);
+    word x = (word) xPosition, y = (word) yPosition;
+
+    (void) pself; (void) inputState;
+    ToolMarkBusy();
+    @call bm::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&size);
+
+    @call oself::MSG_TOOL_REQUEST_EDITING_KIT(@undoFloodFillString);
+    /* the asm took the screen gstate that MSG_TOOL_REQUEST_EDITING_KIT
+     * left in bp (from MSG_VIS_BITMAP_GET_EDITING_GSTATES): the
+     * VisBitmap's cached screen gstate, asked for here */
+    bm = ToolBitmapOf(oself);
+    screen = @call bm::MSG_VIS_BITMAP_GET_SCREEN_GSTATE();
+    area = GrGetAreaColor(screen);
+
+    /* a copy of the main bitmap to fill */
+    @call bm::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&main);
+    vmFile = main.VMB_vmFile;
+    copyBlock = VMCHAIN_GET_VM_BLOCK(VMCopyVMChain(vmFile,
+			VMCHAIN_MAKE_FROM_VM_BLOCK(main.VMB_vmBlock),
+			vmFile));
+    thread = (ThreadHandle) ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+    gs = GrEditBitmap(vmFile, copyBlock,
+		      ConstructOptr(thread, OptrToChunk(oself)));
+    HackAroundWinScale(gs);
+    GrSetLineColor(gs, CF_RGB, RGB_RED(area), RGB_GREEN(area),
+		   RGB_BLUE(area));
+
+    /* the screen gstate in the area color, line width 0 */
+    GrSaveState(screen);
+    GrSetLineColor(screen, CF_RGB, RGB_RED(area), RGB_GREEN(area),
+		   RGB_BLUE(area));
+    GrSetLineWidth(screen, 0);
+
+    DoFloodFill(gs, screen, size.BS_width, size.BS_height, x, y);
+
+    GrRestoreState(screen);
+
+    /* the asm passed the file in dx (and the bitmap height in bx, its
+     * inval rect being the whole fatbits window); the 32-bit file
+     * handle goes in bx (high word) and dx (low word) */
+    ToolEditBitmap(oself, DrawFloodFillBitmapToGState,
+		   DrawFloodFillBitmapToMask,
+		   (word) INVALIDATE_ENTIRE_FATBITS_WINDOW,
+		   (word) ((dword) vmFile >> 16), copyBlock,
+		   (word) vmFile);
+
+    @call oself::MSG_TOOL_FINISH_EDITING();
+
+    GrDestroyState(gs);
+    VMFreeVMChain(vmFile, VMCHAIN_MAKE_FROM_VM_BLOCK(copyBlock));
+
+    ToolMarkNotBusy();
+    /* the asm returned what VMFreeVMChain left in ax (the VisBitmap
+     * sends this message and ignores the result) */
+    retVal->flags = MRF_PROCESSED;
+}

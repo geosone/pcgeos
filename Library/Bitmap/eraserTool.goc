@@ -1,0 +1,217 @@
+/*
+ * eraserTool.goc -- after eraserTool.asm: EraserToolClass, the tool that
+ * erases a square of 2 * ETI_radius + 1 pixels along the mouse path (to
+ * white, and in the mask through MM_NOP, i.e. cleared), constrained
+ * like the pencil.
+ */
+@include "bitmapInt.goh"
+@include "bitmapObjs.goh"
+
+#define EraserInstOf(o)	((EraserToolInstance *) LMemDeref(o))
+
+/***********************************************************************
+ *		EraserToolGetPointerImage	MSG_TOOL_GET_POINTER_IMAGE
+ ***********************************************************************/
+@extern method EraserToolClass, MSG_TOOL_GET_POINTER_IMAGE
+{
+    (void) pself;
+    retVal->PI_setPointerImage = MRF_SET_POINTER_IMAGE;
+    retVal->PI_unused = 0;
+    retVal->PI_PointerDef = @eraserPointer;
+}
+
+/***********************************************************************
+ *		EraserFillSquare
+ ***********************************************************************
+ * The square of the radius about (x, y), MM_COPY then MM_NOP (the
+ * erase part), MM_COPY again, the pen to (x, y).  (The common end of
+ * EraserDrawLine and EraserDrawLineTo.)
+ */
+static void
+EraserFillSquare(GStateHandle gstate, word r, word x, word y)
+{
+    sword left = (sword) (x - r), top = (sword) (y - r);
+    sword right = (sword) (x + r + 1), bottom = (sword) (y + r + 1);
+
+    GrFillRect(gstate, left, top, right, bottom);
+    GrSetMixMode(gstate, MM_NOP);		/* the erase part */
+    GrFillRect(gstate, left, top, right, bottom);
+    GrSetMixMode(gstate, MM_COPY);
+    GrMoveTo(gstate, (sword) x, (sword) y);
+}
+
+/***********************************************************************
+ *		EraserDrawLine
+ ***********************************************************************
+ * The first square (ax = radius, cx, dx = the point): white area and
+ * line color, MM_COPY, line width 2 * radius + 1.
+ */
+static void
+EraserDrawLine(GStateHandle gstate, word ax, word bx, word cx, word dx)
+{
+    (void) bx;
+    GrSetAreaColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrSetLineColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrSetMixMode(gstate, MM_COPY);
+    GrSetLineWidth(gstate, (WWFixedAsDWord) (word) (2 * ax + 1) << 16);
+    EraserFillSquare(gstate, ax, cx, dx);
+}
+
+/***********************************************************************
+ *		EraserDrawLineTo
+ ***********************************************************************
+ * A line from the pen position to the point (ax = radius, cx, dx = the
+ * point), again in MM_NOP from there, and the square at the point.
+ */
+static void
+EraserDrawLineTo(GStateHandle gstate, word ax, word bx, word cx, word dx)
+{
+    XYValueAsDWord cur = GrGetCurPos(gstate);
+
+    (void) bx;
+    GrDrawLine(gstate, DWORD_X(cur), DWORD_Y(cur), (sword) cx,
+	       (sword) dx);
+    GrMoveTo(gstate, DWORD_X(cur), DWORD_Y(cur));
+    GrSetMixMode(gstate, MM_NOP);
+    GrDrawLineTo(gstate, (sword) cx, (sword) dx);
+    GrSetMixMode(gstate, MM_COPY);
+    EraserFillSquare(gstate, ax, cx, dx);
+}
+
+/***********************************************************************
+ *		EraserEraseBitmap
+ ***********************************************************************
+ * MSG_VIS_BITMAP_EDIT_BITMAP with routine, the radius (ax, bx) and the
+ * point (cx, dx), C_WHITE for the mask; the inval rect spans the
+ * previous and the new point, bumped out by the radius (plus one).
+ */
+static void
+EraserEraseBitmap(optr oself, VisBitmapEditFunc *routine, word cx,
+		  word dx)
+{
+    VisBitmapEditBitmapParams p;
+    EraserToolInstance *ei = EraserInstOf(oself);
+    optr bm = ei->TI_bitmap;
+    word ax, bx, di, bp, t;
+
+    ax = (word) (ei->ETI_radius + 1);		/* fudge a little */
+    bx = dx;
+    di = ei->TI_previousY;
+    if ((sword) bx > (sword) di) {
+	t = bx; bx = di; di = t;
+    }
+    bx = (word) (bx - ax);
+    di = (word) (di + ax);
+    p.VBEBP_invalRect.R_bottom = (sword) di;
+    di = ei->TI_previousX;
+    bp = cx;
+    if ((sword) bp > (sword) di) {
+	t = bp; bp = di; di = t;
+    }
+    bp = (word) (bp - ax);
+    di = (word) (di + ax);
+    p.VBEBP_invalRect.R_right = (sword) di;
+    p.VBEBP_invalRect.R_top = (sword) bx;
+    p.VBEBP_invalRect.R_left = (sword) bp;
+    ax--;					/* unfudge */
+
+    p.VBEBP_token = ei->TI_editToken;
+    p.VBEBP_ax = ax;
+    p.VBEBP_bx = ax;
+    p.VBEBP_cx = cx;
+    p.VBEBP_dx = dx;
+    p.VBEBP_maskColor = C_WHITE;
+    p.VBEBP_routine = routine;
+    p.VBEBP_maskRoutine = routine;
+    @call bm::MSG_VIS_BITMAP_EDIT_BITMAP(p);
+}
+
+/***********************************************************************
+ *		EraserToolStartSelect	MSG_META_START_SELECT
+ ***********************************************************************
+ * The superclass, TI_initialX/Y cleared (no constraining yet), the
+ * editing kit ("Erasing"), the mouse grabbed with all pointer events,
+ * the first square.
+ */
+@extern method EraserToolClass, MSG_META_START_SELECT
+{
+    ToolInstance *ti;
+
+    @callsuper();
+    ti = ToolInstOf(oself);
+    ti->TI_initialX = 0;
+    ti->TI_initialY = 0;
+    @call oself::MSG_TOOL_REQUEST_EDITING_KIT(@undoEraseString);
+    ToolGrabMouse(oself);
+    ToolSendAllPtrEvents(oself);
+    EraserEraseBitmap(oself, EraserDrawLine, (word) xPosition,
+		      (word) yPosition);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		EraserPtr	MSG_META_PTR
+ ***********************************************************************
+ * While editing: constrain (UIFA_CONSTRAIN; otherwise TI_initialX/Y
+ * cleared), erase along the line to the point, make it the previous
+ * one.
+ */
+@extern method EraserToolClass, MSG_META_PTR
+{
+    ToolInstance *ti;
+    sword x = xPosition, y = yPosition;
+
+    @callsuper();
+    if (retVal->flags & MRF_PROCESSED)
+	return;
+    if (inputState & (UIFA_CONSTRAIN << 8)) {
+	ToolContrainMouseEventLikePencil(oself, &x, &y);
+    } else {
+	ti = ToolInstOf(oself);
+	ti->TI_initialX = 0;
+	ti->TI_initialY = 0;
+    }
+    EraserEraseBitmap(oself, EraserDrawLineTo, (word) x, (word) y);
+    ti = ToolInstOf(oself);
+    ti->TI_previousY = (word) y;
+    ti->TI_previousX = (word) x;
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		EraserToolEndSelect	MSG_META_END_SELECT
+ ***********************************************************************
+ * The superclass, the bitmap redrawn if transparent, the mouse
+ * released.
+ */
+@extern method EraserToolClass, MSG_META_END_SELECT
+{
+    optr bm;
+
+    @callsuper();
+    bm = ToolBitmapOf(oself);
+    @call bm::MSG_VIS_BITMAP_INVALIDATE_IF_TRANSPARENT();
+    ToolReleaseMouse(oself);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		EraserInitialize	MSG_META_INITIALIZE
+ ***********************************************************************/
+@extern method EraserToolClass, MSG_META_INITIALIZE
+{
+    (void) pself;
+    EraserInstOf(oself)->ETI_radius = DEFAULT_ERASER_RADIUS;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		EraserToolSetFatbitsMode	MSG_TOOL_SET_FATBITS_MODE
+ ***********************************************************************
+ * Radius 0 (single pixels) in fatbits mode, else the default.
+ */
+@extern method EraserToolClass, MSG_TOOL_SET_FATBITS_MODE
+{
+    (void) pself;
+    EraserInstOf(oself)->ETI_radius = fatbits ? 0 : DEFAULT_ERASER_RADIUS;
+}

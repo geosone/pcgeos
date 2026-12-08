@@ -53,7 +53,8 @@
  * A path defined while the GState writes a graphics string goes into
  * that string too (WritePathBackToGString): GrEndPath stores its
  * elements, GR_BEGIN_PATH to GR_END_PATH, after defining it, so that the
- * string defines the same path when played.  The asm played them into
+ * string defines the same path when played (where it is played: not the
+ * transformation and pen GrBeginPath stored).  The asm played them into
  * the GState to store them; the C stores them as they are.
  */
 #include "graphicsInt.h"
@@ -164,15 +165,23 @@ static void Combine(GStateHandle gstate, GetPathType ptype,
 
 /* WritePathBackToGString: the path's elements into the graphics string
  * the GState wrote before (one at a time: in a VM string each is an
- * element of the huge array) */
+ * element of the huge array).  As the asm (which plays the path from
+ * PATH_DATA_OFFSET): GR_BEGIN_PATH, then not the transformation and pen
+ * GrBeginPath put after it (the string is played with a transformation
+ * of its own), the rest to GR_END_PATH. */
 static void WriteBack(Handle gstring, const byte *e, word size)
 {
     const byte *end = e + size;
-    word n;
+    word n, i = 0;
 
-    for (; e < end; e += n) {
+    for (; e < end; e += n, i++) {
 	n = GrGSElemSize(e, (dword) (end - e));
-	if (!n || !GrGSStore(gstring, e, n))
+	if (!n)
+	    break;
+	if ((i == 1 && *e == GR_SET_TRANSFORM) ||
+	    (i == 2 && (*e == GR_MOVE_TO || *e == GR_MOVE_TO_WWFIXED)))
+	    continue;
+	if (!GrGSStore(gstring, e, n))
 	    break;
 	if (*e == GR_END_PATH)
 	    break;
@@ -1048,60 +1057,55 @@ void GrDrawPath(GStateHandle gstate)
     free(path);
 }
 
-/* GrGetPathBoundsDWord: the bounds of the filled path in document
- * coordinates (of the device bounds, through the inverse of the
- * matrix); TRUE if there is no path */
+/* GrGetPathBoundsDWord: as the asm, the bounds of the path's elements
+ * (GrGetPath, its transformations in it) as a graphics string played
+ * into a new GState without a window and of line width zero
+ * (GrGetGStringBoundsDWord), their corners untransformed through the
+ * GState's own transformation (UntransformDWordByGStateOnly; with a
+ * rotation all four, PathBoundRotate); TRUE if there is no path */
 Boolean GrGetPathBoundsDWord(GStateHandle gstate, GetPathType ptype,
 			     RectDWord *bounds)
 {
-    GrDraw d;
-    PathWalk w;
-    PathSaved saved;
-    byte *path;
-    word size, *reg = NULL;
-    Boolean none = TRUE;
+    MemHandle ph;
+    GStateHandle tmp, pg;
+    RectDWord r;
+    TMatrix m;
+    GState *gs;
+    int64_t xs[4], ys[4];
+    sdword v;
+    int i;
 
     memset(bounds, 0, sizeof(*bounds));
-    if (!(path = CopyPath(gstate, ptype, &size)))
+    if (!(ph = GrGetPath(gstate, ptype)))
 	return TRUE;
-    GrEnterGraphics(gstate, &d);
-    if (d.GD_w) {
-	memset(&w, 0, sizeof(w));
-	w.PW_d = &d;
-	Save(&d, &saved, PF_FILL);
-	reg = PathRegion(gstate, &d, path, size, ODD_EVEN, &w);
-	Restore(&d, &saved, PF_FILL);
-	FreeSubs(&w);
-	free(w.PW_subs);
-    }
-    if (reg && *reg != EOREGREC) {
-	Rectangle r;
-	TMatrix m = d.GD_w->W_curTMatrix;
-	int64_t xs[4], ys[4];
-	int i;
+    tmp = GrCreateState(0);
+    GrSetLineWidth(tmp, 0);
+    pg = GrLoadGStringPtr(MemLock(ph));
+    GrGetGStringBoundsDWord(pg, tmp, 0, &r);
+    GrDestroyGString(pg, 0, GSKT_LEAVE_DATA);
+    GrDestroyState(tmp);
+    MemFree(ph);
 
-	GrGetPtrRegBounds(reg, &r);
-	xs[0] = xs[3] = (int64_t) r.R_left * 65536;
-	xs[1] = xs[2] = (int64_t) (r.R_right + 1) * 65536;
-	ys[0] = ys[1] = (int64_t) r.R_top * 65536;
-	ys[2] = ys[3] = (int64_t) (r.R_bottom + 1) * 65536;
-	for (i = 0; i < 4; i++)
-	    GrMatUntransDWF(&m, &xs[i], &ys[i]);
-	bounds->RD_left = bounds->RD_right = (sdword) (xs[0] >> 16);
-	bounds->RD_top = bounds->RD_bottom = (sdword) (ys[0] >> 16);
-	for (i = 1; i < 4; i++) {
-	    sdword x = (sdword) (xs[i] >> 16), y = (sdword) (ys[i] >> 16);
-	    if (x < bounds->RD_left) bounds->RD_left = x;
-	    if (x > bounds->RD_right) bounds->RD_right = x;
-	    if (y < bounds->RD_top) bounds->RD_top = y;
-	    if (y > bounds->RD_bottom) bounds->RD_bottom = y;
-	}
-	none = FALSE;
+    gs = MemLock(gstate);
+    m = gs->GS_TMatrix;
+    MemUnlock(gstate);
+    xs[0] = xs[3] = (int64_t) r.RD_left * 65536;
+    xs[1] = xs[2] = (int64_t) r.RD_right * 65536;
+    ys[0] = ys[1] = (int64_t) r.RD_top * 65536;
+    ys[2] = ys[3] = (int64_t) r.RD_bottom * 65536;
+    for (i = 0; i < 4; i++)
+	GrMatUntransDWF(&m, &xs[i], &ys[i]);
+    bounds->RD_left = bounds->RD_right = (sdword) ((xs[0] + 0x8000) >> 16);
+    bounds->RD_top = bounds->RD_bottom = (sdword) ((ys[0] + 0x8000) >> 16);
+    for (i = 1; i < 4; i++) {			/* PathBoundMinMax */
+	v = (sdword) ((xs[i] + 0x8000) >> 16);
+	if (v < bounds->RD_left) bounds->RD_left = v;
+	if (v > bounds->RD_right) bounds->RD_right = v;
+	v = (sdword) ((ys[i] + 0x8000) >> 16);
+	if (v < bounds->RD_top) bounds->RD_top = v;
+	if (v > bounds->RD_bottom) bounds->RD_bottom = v;
     }
-    free(reg);
-    GrExitGraphics(&d);
-    free(path);
-    return none;
+    return FALSE;
 }
 
 Boolean GrGetPathBounds(GStateHandle gstate, GetPathType ptype,

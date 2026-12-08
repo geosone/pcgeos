@@ -41,6 +41,12 @@ geos_add_test(library.ruler test_ruler)
 geos_test_program(test_spline EMBED ui spline splineobj berkeley vidmem)
 geos_add_test(library.spline test_spline)
 
+# the bitmap library (Library/Bitmap): VisBitmaps in a VM file, the
+# formats, the tools driven by the mouse, undo, the clipboard, format
+# changes, the backup thread, fatbits, saved
+geos_test_program(test_bitmap EMBED ui bitmap bitmapobj berkeley vidmem)
+geos_add_test(library.bitmap test_bitmap)
+
 # the ink database of the pen library (Library/Pen/File): folders, notes,
 # titles, keywords, pages of ink and text, searches, monikers, deletes
 geos_test_program(test_inkdb EMBED ui ruler styles color text pen inkdbobj
@@ -78,6 +84,18 @@ endif()
 geos_test_program(test_ui_motif EMBED ui uimotif motif hostvid ruler styles color
                   text)
 geos_add_test(library.ui.motif test_ui_motif DISPLAY)
+
+# the impex library (Library/Impex) with the Ascii translation library
+# (Library/Trans/Text/Ascii): the temporary files and the metafile
+# routines, the format lists of an import and an export controller, an
+# import and exports through the impex thread, the error boxes, the
+# thread ending with the application
+geos_test_program(test_impex
+                  EMBED ui impexobj impex ansic math ascii eps motif hostvid
+                        vidmem
+                        berkeley text styles ruler color
+                  INCLUDES ${GEOS_TESTS_SRC}/Geode)
+geos_add_test(library.impex test_impex DISPLAY)
 
 # the UI booted with the Motif specific UI and an application of
 # "[ui] execOnStartup" with a document window

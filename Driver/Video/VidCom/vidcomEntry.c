@@ -181,8 +181,10 @@ static Boolean VidCall(word function, DriverRegs *r)
 {
     switch (function) {
     case DR_VID_GETPIXEL: {
-	dword p = VidDevGetPixel(Coord(r->DR_ax), Coord(r->DR_bx));
-	r->DR_ax = (byte) (p >> 16);		/* ah raw: 0 */
+	sword x = Coord(r->DR_ax), y = Coord(r->DR_bx);
+	dword p = VidDevGetPixel(x, y);
+	/* al red, ah raw */
+	r->DR_ax = (byte) (p >> 16) | (word) (VidDevGetPixelRaw(x, y) << 8);
 	r->DR_bx = (byte) (p >> 8) | (word) ((byte) p << 8);
 	return FALSE;
     }

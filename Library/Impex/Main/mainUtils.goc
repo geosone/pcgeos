@@ -1,0 +1,637 @@
+/*
+ * mainUtils.goc -- after mainUtils.asm: the utilities of the impex
+ * thread: locking the ImpexThreadInfo, calling the translation library
+ * (CallLibrary, PrepareToCallLibrary), the temporary files in the waste
+ * basket (CreateTempFile), the message to the application, the end of
+ * the thread and its cleanup, input ignore/resume, the notify box, the
+ * error boxes (DisplayTransError, DisplayErrorAndBlock) and
+ * ImpexUpdateImportExportStatus.
+ */
+@include "impexInt.goh"
+@include "impexObjs.goh"
+@include "impexErrObjs.goh"
+
+/***********************************************************************
+ *		ImpexThreadInfoPLock, ImpexThreadInfoUnlockV
+ ***********************************************************************
+ * SYNOPSIS:	Lock and own / unlock and release the ImpexThreadInfo
+ ***********************************************************************/
+ImpexThreadInfo *
+ImpexThreadInfoPLock(MemHandle threadInfo)
+{
+    return MemPLock(threadInfo);
+}
+
+void
+ImpexThreadInfoUnlockV(ImpexThreadInfo *iti)
+{
+    MemHandle mh = iti->ITI_handle;
+
+#if ERROR_CHECK
+    ECCheckMemHandle(mh);
+#endif
+    MemUnlockV(mh);
+}
+
+/***********************************************************************
+ *		CallLibrary
+ ***********************************************************************
+ * SYNOPSIS:	Call TR_IMPORT or TR_EXPORT of the translation library
+ *		with an ImportFrame or ExportFrame built from the
+ *		ImpexThreadInfo, which is released meanwhile
+ * RETURN:	the TransError; *result (TR_EXPORT: TIR_customMsg)
+ ***********************************************************************/
+TransError
+CallLibrary(ImpexThreadInfo **itip, TransRoutine routine,
+	    const ImpexTranslationParams *itParams,
+	    TransImportResult *result)
+{
+    ImpexThreadInfo *iti = *itip;
+    GeodeHandle library = iti->ITI_libraryHandle;
+    MemHandle info = iti->ITI_handle;
+    TransImportRoutine *importRoutine;
+    TransExportRoutine *exportRoutine;
+    ImportFrame ifr;
+    ExportFrame efr;
+    TransError err;
+
+    memset(result, 0, sizeof(*result));
+#if ERROR_CHECK
+    ECCheckMemHandle(library);
+#endif
+    if (routine == TR_IMPORT) {
+	ifr.IF_formatNumber = iti->ITI_formatDesc.IFD_formatNumber;
+	ifr.IF_importOptions = iti->ITI_formatOptions;
+	ifr.IF_sourceFile = iti->ITI_srcDestFile;
+	memcpy(ifr.IF_sourceFileName, iti->ITI_srcDestName,
+	       sizeof(FileLongName));
+	memcpy(ifr.IF_sourcePathName, iti->ITI_pathBuffer, sizeof(PathName));
+	ifr.IF_sourcePathDisk = iti->ITI_pathDisk;
+	ifr.IF_transferVMFile = iti->ITI_xferVMFile;
+	ImpexThreadInfoUnlockV(iti);
+	importRoutine = (TransImportRoutine *)
+	    ProcGetLibraryEntry(library, TR_IMPORT);
+	err = importRoutine ? importRoutine(&ifr, result)
+			    : TE_IMPORT_NOT_SUPPORTED;
+    } else {
+	efr.EF_formatNumber = iti->ITI_formatDesc.IFD_formatNumber;
+	efr.EF_exportOptions = iti->ITI_formatOptions;
+	efr.EF_outputFile = iti->ITI_srcDestFile;
+	memcpy(efr.EF_outputFileName, iti->ITI_srcDestName,
+	       sizeof(FileLongName));
+	memcpy(efr.EF_outputPathName, iti->ITI_pathBuffer, sizeof(PathName));
+	efr.EF_outputPathDisk = iti->ITI_pathDisk;
+	efr.EF_transferVMFile = iti->ITI_xferVMFile;
+	efr.EF_transferVMChain = itParams->ITP_transferVMChain;
+	efr.EF_manufacturerID = itParams->ITP_manufacturerID;
+	efr.EF_clipboardFormat = itParams->ITP_clipboardFormat;
+	ImpexThreadInfoUnlockV(iti);
+	exportRoutine = (TransExportRoutine *)
+	    ProcGetLibraryEntry(library, routine);
+	err = exportRoutine ? exportRoutine(&efr, &result->TIR_customMsg)
+			    : TE_EXPORT_NOT_SUPPORTED;
+    }
+    *itip = ImpexThreadInfoPLock(info);
+    return err;
+}
+
+/***********************************************************************
+ *		NotifyDialogCreate
+ ***********************************************************************
+ * SYNOPSIS:	Duplicate the notify box template (owned and run as the
+ *		controller's block), add it below the controller and
+ *		bring it up
+ ***********************************************************************/
+static void
+NotifyDialogCreate(ImpexThreadInfo *iti, optr source)
+{
+    MemHandle block = OptrToHandle(iti->ITI_impexOD);
+    ThreadHandle burden;
+    GeodeHandle owner;
+    MemHandle dup;
+    optr dialog;
+
+#if ERROR_CHECK
+    ECCheckMemHandle(block);
+#endif
+    burden = (ThreadHandle) MemGetInfo(block, MGIT_EXEC_THREAD);
+    owner = MemOwner(block);
+    dup = ObjDuplicateResource(OptrToHandle(source), owner, burden);
+    dialog = ConstructOptr(dup, OptrToChunk(source));
+    iti->ITI_notifyDialog = dialog;
+
+    @send iti->ITI_impexOD::MSG_GEN_ADD_CHILD(dialog, CCO_LAST);
+    @send dialog::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @send dialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* NotifyDialogDestroy: take the notify box down and free it */
+static void
+NotifyDialogDestroy(ImpexThreadInfo *iti)
+{
+    optr dialog = iti->ITI_notifyDialog;
+
+    iti->ITI_notifyDialog = NullOptr;
+    if (!OptrToHandle(dialog))
+	return;
+    @send dialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @send dialog::MSG_GEN_DESTROY_AND_FREE_BLOCK();
+}
+
+/* FindAndLoadLibrary: load the library; TRUE (box shown) on error */
+static Boolean
+FindAndLoadLibrary(ImpexThreadInfo *iti, GeodeHandle *library)
+{
+    GeodeLoadError err;
+
+    *library = ImpexLoadLibrary(&iti->ITI_libraryDesc, &err);
+    if (*library)
+	return FALSE;
+    (void) DisplayErrorAndBlock(iti, IE_COULD_NOT_LOAD_XLIB,
+				iti->ITI_libraryDesc.ILD_fileName, NULL);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PrepareToCallLibrary
+ ***********************************************************************
+ * SYNOPSIS:	Load the library, put up the notify box and get the
+ *		options of the format UI
+ * RETURN:	TRUE if the library could not be loaded
+ ***********************************************************************/
+Boolean
+PrepareToCallLibrary(ImpexThreadInfo *iti, TransRoutine optionsRoutine)
+{
+    TransGetOptionsRoutine *getOptions;
+    GeodeHandle library;
+
+#if ALLOW_FLOPPY_BASED_LIBS
+    library = iti->ITI_libraryHandle;
+    if (!library)
+#endif
+    {
+	if (FindAndLoadLibrary(iti, &library))
+	    return TRUE;
+	iti->ITI_libraryHandle = library;
+    }
+    NotifyDialogCreate(iti, iti->ITI_notifySource);
+
+    getOptions = (TransGetOptionsRoutine *)
+	ProcGetLibraryEntry(library, optionsRoutine);
+    iti->ITI_formatOptions = getOptions
+	? getOptions(iti->ITI_formatDesc.IFD_formatNumber, iti->ITI_formatUI)
+	: 0;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GetAndSetPath
+ ***********************************************************************
+ * SYNOPSIS:	Push the directory and go to the path of the file
+ * RETURN:	TRUE if the path could not be set (IE_BAD_FILE_PATH)
+ ***********************************************************************/
+Boolean
+GetAndSetPath(ImpexThreadInfo *iti)
+{
+    FilePushDir();
+    return FileSetCurrentPath(iti->ITI_pathDisk, iti->ITI_pathBuffer) == 0;
+}
+
+/***********************************************************************
+ *		CreateTransferVMFile
+ ***********************************************************************
+ * SYNOPSIS:	Create the temporary VM file of the transfer format
+ * RETURN:	TRUE on error (box shown)
+ ***********************************************************************/
+Boolean
+CreateTransferVMFile(ImpexThreadInfo *iti)
+{
+    Handle file = CreateTempFile(iti->ITI_xferVMFileName,
+				 IMPEX_TEMP_VM_FILE);
+
+    if (file) {
+	iti->ITI_xferVMFile = (VMFileHandle) file;
+	return FALSE;
+    }
+    (void) DisplayErrorAndBlock(iti, IE_COULD_NOT_CREATE_VM_FILE, NULL,
+				NULL);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		CreateTempFileNormal, CreateTempFileVM
+ ***********************************************************************
+ * SYNOPSIS:	Create a native file / a VM file of the name
+ * RETURN:	the handle; 0 on error, *tryNext TRUE if the error means
+ *		another name should be tried (the asm: cx = 0)
+ ***********************************************************************/
+static Handle
+CreateTempFileNormal(const TCHAR *name, Boolean *tryNext)
+{
+    FileHandle fh;
+    word err;
+
+    fh = FileCreate(name, FCF_NATIVE | FILE_CREATE_ONLY |
+			  FILE_DENY_NONE | FILE_ACCESS_RW, FILE_ATTR_NORMAL);
+    if (fh)
+	return fh;
+    err = ThreadGetError();
+    *tryNext = err == ERROR_SHARING_VIOLATION || err == ERROR_FILE_EXISTS ||
+	       err == ERROR_ACCESS_DENIED || err == ERROR_FILE_IN_USE ||
+	       err == ERROR_FILE_FORMAT_MISMATCH;
+    return 0;
+}
+
+static Handle
+CreateTempFileVM(const TCHAR *name, Boolean *tryNext)
+{
+    VMFileHandle vf;
+    word err;
+
+    vf = VMOpen((char *) name, 0, VMO_CREATE_ONLY, 0);
+    if (vf)
+	return vf;
+    err = ThreadGetError();
+    *tryNext = err == VM_FILE_EXISTS || err == VM_SHARING_DENIED ||
+	       err == VM_OPEN_INVALID_VM_FILE ||
+	       err == VM_FILE_FORMAT_MISMATCH;
+    return 0;
+}
+
+/***********************************************************************
+ *		CreateTempFile
+ ***********************************************************************
+ * SYNOPSIS:	Create a unique temporary file "Impex00" ... in the
+ *		waste basket; if every name is taken, delete all of
+ *		"Impex??" there and try once more
+ * RETURN:	the handle, 0 on error; buffer = the name
+ * KNOWN BUGS:	As the asm, a digit that reaches '9' wraps to '0': the
+ *		names go "Impex00" ... "Impex88".
+ ***********************************************************************/
+Handle
+CreateTempFile(TCHAR *buffer, word fileType)
+{
+    Handle (*create)(const TCHAR *, Boolean *);
+    Boolean deleted = FALSE, tryNext;
+    FileEnumParams fep;
+    MemHandle names;
+    TCHAR *name;
+    Handle file;
+    word count;
+    sword i;
+
+    create = fileType ? CreateTempFileVM : CreateTempFileNormal;
+    FilePushDir();
+    FileSetStandardPath(SP_WASTE_BASKET);
+
+    for (;;) {
+	strcpy(buffer, IMPEX_TEMP_FILE_NAME);
+	for (;;) {
+	    tryNext = FALSE;
+	    file = create(buffer, &tryNext);
+	    if (file || !tryNext)
+		goto done;
+	    /* next name */
+	    for (i = 1; i >= 0; i--) {
+		buffer[IMPEX_TEMP_NUM + i]++;
+		if (buffer[IMPEX_TEMP_NUM + i] < '9')
+		    break;
+		buffer[IMPEX_TEMP_NUM + i] = '0';
+	    }
+	    if (i < 0)
+		break;			/* all names taken */
+	}
+	if (deleted)
+	    goto cannotCreate;
+	deleted = TRUE;
+
+	/* delete every "Impex??" file, then start over */
+	memset(&fep, 0, sizeof(fep));
+	fep.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_CALLBACK;
+	fep.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME;
+	fep.FEP_returnSize = sizeof(FileLongName);
+	fep.FEP_matchAttrs = NULL;
+	fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+	fep.FEP_cbData1 = (uintptr_t) IMPEX_TEMP_FILE_PATTERN;
+	fep.FEP_callback = (void *) FESC_WILDCARD;
+	fep.FEP_cbData2 = TRUE;
+	fep.FEP_skipCount = 0;
+	names = 0;
+	count = FileEnum(&fep, &names, NULL);
+	if (!count) {
+	    if (names)
+		MemFree(names);
+	    goto cannotCreate;
+	}
+	name = MemLock(names);
+	while (count--) {
+	    (void) FileDelete(name);
+	    name += sizeof(FileLongName) / sizeof(TCHAR);
+	}
+	MemFree(names);
+    }
+cannotCreate:
+    file = 0;
+done:
+    FilePopDir();
+    return file;
+}
+
+/***********************************************************************
+ *		GetCurrentThreadHandle, ResetFilePos
+ ***********************************************************************/
+ThreadHandle
+GetCurrentThreadHandle(void)
+{
+    return (ThreadHandle) ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+}
+
+void
+ResetFilePos(FileHandle file)
+{
+#if ERROR_CHECK
+    ECCheckFileHandle(file);
+#endif
+    (void) FilePos(file, 0, FILE_POS_START);
+}
+
+/***********************************************************************
+ *		SendMessageToApplication
+ ***********************************************************************
+ * SYNOPSIS:	Send ITI_appMessage with an ImpexTranslationParams to
+ *		ITI_appDest through MSG_GEN_OUTPUT_ACTION of the
+ *		controller (the destination may be a TravelOption)
+ * RETURN:	TRUE if the application is detaching (nothing sent)
+ ***********************************************************************/
+Boolean
+SendMessageToApplication(ImpexThreadInfo **itip, Message returnMsg,
+			 VMChain chain, ClipboardItemFormat format,
+			 ManufacturerID manufacturer)
+{
+    ImpexThreadInfo *iti = *itip;
+    ImpexTranslationParams itp;
+    EventHandle event = 0;
+    optr impexOD, appDest;
+    MemHandle info;
+
+    if (iti->ITI_state & ITS_APP_DETACHING)
+	return TRUE;
+
+    itp.ITP_impexOD = iti->ITI_impexOD;
+    itp.ITP_returnMsg = returnMsg;
+    itp.ITP_dataClass = iti->ITI_formatDesc.IFD_dataClass;
+    itp.ITP_transferVMFile = iti->ITI_xferVMFile;
+    itp.ITP_transferVMChain = chain;
+    itp.ITP_internal.IITP_thread = GetCurrentThreadHandle();
+    itp.ITP_internal.IITP_threadInfo = iti->ITI_handle;
+    itp.ITP_manufacturerID = manufacturer;
+    itp.ITP_clipboardFormat = format;
+    (void) CObjMessageP(MF_STACK | MF_RECORD, NullOptr, iti->ITI_appMessage,
+			&itp, sizeof(itp), &event, sizeof(event));
+
+    appDest = iti->ITI_appDest;
+    impexOD = iti->ITI_impexOD;
+    info = iti->ITI_handle;
+    ImpexThreadInfoUnlockV(iti);
+    @send impexOD::MSG_GEN_OUTPUT_ACTION(event, appDest);
+    *itip = ImpexThreadInfoPLock(info);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DestroyThread
+ ***********************************************************************
+ * SYNOPSIS:	Make this thread go away: MSG_META_DETACH to itself,
+ *		forced on the queue; nothing if the application is
+ *		detaching (it sent the DETACH already)
+ ***********************************************************************/
+void
+DestroyThread(ImpexThreadInfo *iti)
+{
+    if (iti->ITI_state & ITS_APP_DETACHING)
+	return;
+    iti->ITI_state |= ITS_THREAD_DETACHING;
+    /* SendMessageToThread (the handle does not fit callerID: ITPDetach
+     * takes it from the thread list) */
+    @send ,forceQueue ConstructOptr(GetCurrentThreadHandle(), 0)::
+	MSG_META_DETACH((word) iti->ITI_handle, iti->ITI_impexOD);
+}
+
+/***********************************************************************
+ *		InputIgnore, InputResume
+ ***********************************************************************
+ * SYNOPSIS:	Make the application ignore input and be busy, if the
+ *		controller wants that / resume it again
+ ***********************************************************************/
+static void
+InputIgnoreResumeCommon(ImpexThreadInfo *iti, Boolean ignore)
+{
+    optr app = iti->ITI_appObject;
+
+    if (ignore) {
+	@send app::MSG_GEN_APPLICATION_IGNORE_INPUT();
+	@send app::MSG_GEN_APPLICATION_MARK_BUSY();
+    } else {
+	@send app::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+	@send app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+    }
+}
+
+void
+InputIgnore(ImpexThreadInfo *iti)
+{
+    if (!iti->ITI_ignoreInput)
+	return;
+    iti->ITI_inputIgnored--;
+    InputIgnoreResumeCommon(iti, TRUE);
+}
+
+static void
+InputResume(ImpexThreadInfo *iti)
+{
+    if (!iti->ITI_inputIgnored)
+	return;
+    iti->ITI_inputIgnored++;
+    InputIgnoreResumeCommon(iti, FALSE);
+}
+
+/***********************************************************************
+ *		CleanUpImpexThreadInfo
+ ***********************************************************************
+ * SYNOPSIS:	Close the file (and delete the output of a failed
+ *		export), close and delete the transfer VM file, take the
+ *		notify box down, resume input, free the options and the
+ *		library, announce the format found, tell the controller
+ ***********************************************************************/
+void
+CleanUpImpexThreadInfo(ImpexThreadInfo *iti)
+{
+    Boolean success;
+    VMFileHandle vf;
+    GeodeHandle lib;
+    MemHandle opts;
+    FileHandle fh;
+
+    fh = iti->ITI_srcDestFile;
+    iti->ITI_srcDestFile = 0;
+    if (fh) {
+	(void) FileClose(fh, FALSE);
+	/* the output of an export that failed goes (the asm: both bits
+	 * set, ITA_EXPORT = 1) */
+	if ((iti->ITI_state & (ITS_ERROR | ITS_ACTION)) ==
+	    (ITS_ERROR | ITS_ACTION)) {
+	    if (!GetAndSetPath(iti))
+		(void) FileDelete(iti->ITI_srcDestName);
+	    FilePopDir();
+	}
+    }
+
+    vf = iti->ITI_xferVMFile;
+    iti->ITI_xferVMFile = 0;
+    if (vf) {
+	FilePushDir();
+	FileSetStandardPath(SP_WASTE_BASKET);
+	(void) VMClose(vf, TRUE);
+	(void) FileDelete(iti->ITI_xferVMFileName);
+	FilePopDir();
+    }
+
+    NotifyDialogDestroy(iti);
+    InputResume(iti);
+
+    opts = iti->ITI_formatOptions;
+    iti->ITI_formatOptions = 0;
+    if (opts)
+	MemFree(opts);
+
+    lib = iti->ITI_libraryHandle;
+    iti->ITI_libraryHandle = 0;
+#if ALLOW_FLOPPY_BASED_LIBS
+    if (lib)
+	@send iti->ITI_impexOD::
+	    MSG_IMPORT_EXPORT_FREE_LIBRARY_AND_FORMAT_UI(lib);
+#else
+    if (lib)
+	GeodeFreeLibrary(lib);
+#endif
+
+    if (iti->ITI_state & ITS_WILL_ANNOUNCE_FORMAT)
+	(void) DisplayErrorAndBlock(iti, IE_ANNOUNCING_FORMAT,
+				    iti->ITI_srcDestName,
+				    ITI_FORMAT_NAME(iti));
+
+    success = FALSE;
+    if (!(iti->ITI_state & ITS_ERROR)) {
+	success = TRUE;
+	/* (to an ExportControl too: the same message number) */
+	@send iti->ITI_impexOD::MSG_IMPORT_CONTROL_CANCEL();
+    }
+    @send iti->ITI_impexOD::MSG_IMPORT_EXPORT_OPERATION_COMPLETED(success);
+}
+
+/***********************************************************************
+ *		ImpexUpdateImportExportStatus
+ ***********************************************************************
+ * SYNOPSIS:	Apprise the user of the status of an import or export:
+ *		not done; always TRUE (continue)
+ ***********************************************************************/
+Boolean _pascal
+ImpexUpdateImportExportStatus(const char *msgStr, word percent)
+{
+    (void) msgStr;
+    (void) percent;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DisplayErrorCommon
+ ***********************************************************************
+ * SYNOPSIS:	Put up the box (with the ImpexThreadInfo released, so
+ *		the UI can look at it) and wait for the answer.  Nothing
+ *		if the application is detaching, or the thread is (unless
+ *		a format is announced).  An IMPEX_ERROR box marks the
+ *		info with ITS_ERROR.
+ * RETURN:	the InteractionCommand; IC_NULL if no box
+ ***********************************************************************/
+static InteractionCommand
+DisplayErrorCommon(ImpexThreadInfo *iti, CustomDialogBoxFlags flags,
+		   const TCHAR *string, const TCHAR *arg1, const TCHAR *arg2)
+{
+    InteractionCommand ic;
+    MemHandle info;
+
+    if (iti->ITI_state & ITS_APP_DETACHING)
+	return IC_NULL;
+    if (!(iti->ITI_state & ITS_WILL_ANNOUNCE_FORMAT)) {
+	if (iti->ITI_state & ITS_THREAD_DETACHING)
+	    return IC_NULL;
+	if (flags == IMPEX_ERROR)
+	    iti->ITI_state |= ITS_ERROR;
+    }
+    info = iti->ITI_handle;
+    HandleV(info);
+    ic = (InteractionCommand) UserStandardDialog(NULL, NULL,
+						 (char *) arg2, (char *) arg1,
+						 (char *) string, flags);
+    HandleP(info);
+    return ic;
+}
+
+/***********************************************************************
+ *		DisplayTransError
+ ***********************************************************************
+ * SYNOPSIS:	The box for a TransError of a translation library: its
+ *		string of TransErrorStrings, or the custom message
+ *		(which is freed)
+ ***********************************************************************/
+void
+DisplayTransError(ImpexThreadInfo *iti, TransError error,
+		  MemHandle customMsg)
+{
+    const word *table;
+    MemHandle block;
+    TCHAR *string;
+
+    EC_ERROR_IF(error == TE_NO_ERROR,
+		IMPEX_PASSED_NO_ERROR_TO_DISPLAY_TRANS_ERROR);
+    EC_ERROR_IF((word) error > TE_NOTHING_TO_EXPORT,
+		IMPEX_PASSED_ILLEGAL_TRANS_ERROR);
+    if (error == TE_CUSTOM) {
+	block = customMsg;
+	string = MemLock(block);
+    } else {
+	block = OptrToHandle(@TransErrorTable);
+	(void) MemLock(block);
+	table = LMemDeref(@TransErrorTable);
+	string = LMemDerefHandles(block, table[error - 1]);
+	customMsg = 0;
+    }
+    (void) DisplayErrorCommon(iti, IMPEX_ERROR, string, NULL, NULL);
+    MemUnlock(block);
+    if (customMsg)
+	MemFree(customMsg);
+}
+
+/***********************************************************************
+ *		DisplayErrorAndBlock
+ ***********************************************************************
+ * SYNOPSIS:	The box for an ImpexError (in transparent mode the No
+ *		Idea error has its own text), with the string arguments
+ * RETURN:	the InteractionCommand (IC_NULL if no box)
+ ***********************************************************************/
+InteractionCommand
+DisplayErrorAndBlock(ImpexThreadInfo *iti, ImpexError error,
+		     const TCHAR *arg1, const TCHAR *arg2)
+{
+    CustomDialogBoxFlags flags;
+    InteractionCommand ic;
+    TCHAR *string;
+
+    if ((iti->ITI_state & ITS_TRANSPARENT_IMPORT_EXPORT) &&
+	error == IE_NO_IDEA_FORMAT)
+	error = IE_TRANSPARENT_NO_IDEA_FORMAT;
+    string = LockImpexError(error, &flags);
+    ic = DisplayErrorCommon(iti, flags, string, arg1, arg2);
+    MemUnlock(OptrToHandle(@ImpexErrorTable));
+    return ic;
+}

@@ -1,0 +1,122 @@
+/*
+ * mainExport.goc -- after mainExport.asm: the export side of the impex
+ * thread: MSG_ITP_EXPORT creates the transfer VM file and the output
+ * file and asks the application for the data;
+ * MSG_ITP_EXPORT_FROM_APP_COMPLETE has the translation library write
+ * it and ends the thread.
+ */
+@include "impexInt.goh"
+
+/***********************************************************************
+ *		CreateOutputFile
+ ***********************************************************************
+ * SYNOPSIS:	Create the output file; if it exists, ask whether to
+ *		overwrite it
+ * RETURN:	TRUE on error or if the user said no
+ ***********************************************************************/
+static Boolean
+CreateOutputFile(ImpexThreadInfo *iti)
+{
+    ImpexError error;
+    const TCHAR *arg = NULL;
+    FileHandle fh;
+    word err;
+    Boolean ret = TRUE;
+
+    if (GetAndSetPath(iti)) {
+	error = IE_BAD_FILE_PATH;
+	goto doDialog;
+    }
+    fh = FileCreate(iti->ITI_srcDestName,
+		    FILE_CREATE_ONLY | FCF_NATIVE |
+		    FILE_DENY_NONE | FILE_ACCESS_RW, 0);
+    if (fh)
+	goto done;
+
+    err = ThreadGetError();
+    if (err == ERROR_FILE_EXISTS) {
+	if (DisplayErrorAndBlock(iti, IE_FILE_ALREADY_EXISTS, NULL, NULL)
+	    != IC_YES)
+	    goto exit;
+	fh = FileCreate(iti->ITI_srcDestName,
+			FILE_CREATE_TRUNCATE | FCF_NATIVE |
+			FILE_DENY_NONE | FILE_ACCESS_RW, 0);
+	if (fh)
+	    goto done;
+	err = ThreadGetError();
+    }
+
+    /* creationError */
+    if (err == ERROR_INVALID_NAME)
+	error = IE_INVALID_FILE_NAME;
+    else if (err == ERROR_WRITE_PROTECTED)
+	error = IE_FILE_WRITE_PROTECTED;
+    else if (err == ERROR_SHORT_READ_WRITE)
+	error = IE_FILE_NO_DISK_SPACE;
+    else {
+	arg = iti->ITI_srcDestName;
+	error = err == ERROR_SHARING_VIOLATION ? IE_FILE_ALREADY_OPEN
+					       : IE_FILE_MISC_ERROR;
+    }
+doDialog:
+    (void) DisplayErrorAndBlock(iti, error, arg, NULL);
+    goto exit;
+
+done:
+    iti->ITI_srcDestFile = fh;
+    ret = FALSE;
+exit:
+    FilePopDir();
+    return ret;
+}
+
+/***********************************************************************
+ *		ITPExport -- MSG_ITP_EXPORT for ImpexThreadProcessClass
+ ***********************************************************************
+ * SYNOPSIS:	Prepare the export and ask the application for the
+ *		transfer format; on an error the thread goes away
+ ***********************************************************************/
+@extern method ImpexThreadProcessClass, MSG_ITP_EXPORT
+{
+    ImpexThreadInfo *iti;
+
+    iti = ImpexThreadInfoPLock(threadInfo);
+    if (PrepareToCallLibrary(iti, TR_GET_EXPORT_OPTIONS))
+	goto error;
+    if (CreateTransferVMFile(iti))
+	goto error;
+    if (CreateOutputFile(iti))
+	goto error;
+    /* (the asm passed what the registers held: nothing yet) */
+    if (SendMessageToApplication(&iti, MSG_EXPORT_CONTROL_EXPORT_COMPLETE,
+				 0, 0, 0))
+	goto error;
+done:
+    ImpexThreadInfoUnlockV(iti);
+    return;
+
+error:
+    DestroyThread(iti);
+    goto done;
+}
+
+/***********************************************************************
+ *		ITPExportFromAppComplete
+ ***********************************************************************
+ * SYNOPSIS:	The application has put the transfer format in the VM
+ *		file: the translation library writes the output file,
+ *		then the thread goes away
+ ***********************************************************************/
+@extern method ImpexThreadProcessClass, MSG_ITP_EXPORT_FROM_APP_COMPLETE
+{
+    ImpexThreadInfo *iti;
+    TransImportResult result;
+    TransError err;
+
+    iti = ImpexThreadInfoPLock(itParams->ITP_internal.IITP_threadInfo);
+    err = CallLibrary(&iti, TR_EXPORT, itParams, &result);
+    if (err)
+	DisplayTransError(iti, err, result.TIR_customMsg);
+    DestroyThread(iti);
+    ImpexThreadInfoUnlockV(iti);
+}

@@ -232,3 +232,11 @@ dword VidDevGetPixel(sword x, sword y)
 	return 0;
     return *HostPixel(x, y) & 0xffffff;
 }
+
+/* a 24-bit device: no raw value (VidGetPixel's ah) */
+byte VidDevGetPixelRaw(sword x, sword y)
+{
+    (void) x;
+    (void) y;
+    return 0;
+}

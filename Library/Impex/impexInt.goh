@@ -1,0 +1,282 @@
+/*
+ * impexInt.goh -- the impex library in C (Port32): what its files share
+ * (impexConstant.def, impexThreadProcess.def, Main/mainConstant.def,
+ * Main/mainVariable.def, UI/uiConstant.def, impexGlobal.def).
+ *
+ * The asm's register model and its C counterpart:
+ *   ds:0 = ImpexThreadInfo   a locked ImpexThreadInfo * (MemPLock'ed by
+ *                            ImpexThreadInfoPLock: the block is shared
+ *                            by the UI thread and the impex thread)
+ *   *ds:si = controller      optr oself (Import/ExportControl object)
+ *   ds = FormatInfo          a locked FormatInfo * / its MemHandle
+ * Routines that V the ImpexThreadInfo and P it again (CallLibrary,
+ * SendMessageToApplication) take an ImpexThreadInfo ** and store the
+ * new pointer.
+ *
+ * Nothing here lives in documents or files: the ImpexThreadInfo, the
+ * FormatInfo block, the thread list and the map blocks are memory only
+ * and use the host layout.  The error tables of the Strings and
+ * TransErrorStrings resources (uic data chunks) are words.
+ *
+ * A routine that returned a flag in the carry returns a Boolean here,
+ * TRUE for carry set, unless its prototype says otherwise.
+ */
+@include "impexUIClasses.goh"
+#include <xlatLib.h>
+#include <ieCommon.h>
+#include <file.h>
+#include <fileEnum.h>
+#include <vm.h>
+#include <geode.h>
+#include <library.h>
+#include <resource.h>
+#include <thread.h>
+#include <heap.h>
+#include <lmem.h>
+#include <chunkarr.h>
+#include <localize.h>
+#include <char.h>
+#include <ec.h>
+#include <string.h>
+
+/***********************************************************************
+ *		Features (impexConstant.def, prodFeatures.def)
+ ***********************************************************************/
+
+/* the values of the normal (non-product) 16-bit build */
+#define ALLOW_FLOPPY_BASED_LIBS		0	/* the *Red files: not ported */
+#define _ANNOUNCE_NO_IDEA_FORMAT	0
+#define _DOS_LONG_NAME_SUPPORT		0	/* impexConstant.def default */
+#define DEFAULT_MONIKER			0	/* uiConstant.def */
+#define FLOPPY_BASED_DOCUMENTS		0
+#define VOLATILE_SYSTEM_STATE		0
+#define LIMITED_UNTITLED_DOC_DISK_SPACE	0
+#define SINGLE_DRIVE_DOCUMENT_DIR	0
+
+/***********************************************************************
+ *		FormatInfo (impexConstant.def)
+ ***********************************************************************/
+
+/* ImpexLibraryDescriptor: an element of FI_libraries (a chunk) */
+#define IMPEX_NAME_SIZE		FILE_LONGNAME_BUFFER_SIZE
+typedef TCHAR ImpexFileName[FILE_LONGNAME_BUFFER_SIZE / sizeof(TCHAR)];
+typedef struct {
+    ImpexFileName	ILD_fileName;	/* file name of the library */
+} ImpexLibraryDescriptor;
+
+/*
+ * ImpexFormatDescriptor: a chunk the FI_formats array points at.  The
+ * name follows the structure (IFD_formatNameLen characters with the
+ * NUL; the asm's IFD_formatName label): IFD_FORMAT_NAME(p).
+ * IFD_importUIFlag/IFD_exportUIFlag are only tested for non-zero (the
+ * asm kept the unrelocated handle of the library's UI optr): on Port32
+ * TRUE if IFGI_importUI/IFGI_exportUI is not NullOptr.
+ */
+#define IMPEX_FILE_MASK_STRING_LENGTH	12
+typedef TCHAR ImpexFileMask[IMPEX_FILE_MASK_STRING_LENGTH];
+typedef struct {
+    ChunkHandle		IFD_library;	/* ImpexLibraryDescriptor chunk */
+    ImpexFileMask	IFD_defaultFileMask;
+    word		IFD_importUIFlag;
+    word		IFD_exportUIFlag;
+    word		IFD_formatNumber;	/* format number in the library */
+    ImpexDataClasses	IFD_dataClass;
+    word		IFD_formatNameLen;	/* in characters, with the NUL */
+} ImpexFormatDescriptor;
+#define IFD_FORMAT_NAME(p)	((TCHAR *) ((ImpexFormatDescriptor *) (p) + 1))
+
+/* the FormatInfo block (LMem): FormatEnum makes it, FormatListClass
+ * keeps it (FLI_formatInfo) */
+typedef struct {
+    LMemBlockHeader	FI_header;
+    ChunkHandle		FI_libraries;	/* array of lptr to
+					 * ImpexLibraryDescriptor */
+    ChunkHandle		FI_formats;	/* array of lptr to
+					 * ImpexFormatDescriptor, sorted */
+} FormatInfo;
+
+/***********************************************************************
+ *		ImpexThreadInfo (impexConstant.def)
+ ***********************************************************************/
+
+/* ImpexThreadAction */
+typedef ByteEnum ImpexThreadAction;
+#define ITA_IMPORT	0
+#define ITA_EXPORT	1
+
+/* ImpexThreadState (a byte record) */
+typedef ByteFlags ImpexThreadState;
+#define ITS_IMPORTING_NO_IDEA		0x80
+#define ITS_WILL_ANNOUNCE_FORMAT	0x40
+#define ITS_ERROR			0x20
+#define ITS_THREAD_DETACHING		0x10
+#define ITS_APP_DETACHING		0x08
+#define ITS_TRANSPARENT_IMPORT_EXPORT	0x04
+#define ITS_ACTION			0x01	/* ImpexThreadAction */
+#define ITS_ACTION_OFFSET		0
+
+/*
+ * ImpexThreadInfo: everything a spawned thread needs; a sharable block
+ * owned by the controller's code, P/V'd as a whole (HandleP/HandleV with
+ * the lock: MemPLock, MemUnlockV).  The No Idea format's name follows
+ * (ITI_FORMAT_NAME, the block is grown for it by InitThreadInfoBlock).
+ */
+typedef struct {
+    /* filled in and used by the ImpexThreadProcess */
+    Boolean		ITI_inputIgnored;
+    optr		ITI_notifyDialog;	/* the duplicated notify box */
+    FileHandle		ITI_srcDestFile;
+    GeodeHandle		ITI_libraryHandle;
+    MemHandle		ITI_formatOptions;
+    VMFileHandle	ITI_xferVMFile;
+    FileLongName	ITI_xferVMFileName;	/* in SP_WASTE_BASKET */
+
+    /* initialized by the Import/ExportControl (InitThreadInfoBlock) */
+    MemHandle		ITI_handle;		/* this block */
+    ImpexThreadState	ITI_state;
+    Boolean		ITI_ignoreInput;
+    ImpexLibraryDescriptor ITI_libraryDesc;
+    ImpexFormatDescriptor ITI_formatDesc;	/* without the name */
+    MemHandle		ITI_formatUI;	/* block of the duplicated UI */
+    optr		ITI_appObject;
+    optr		ITI_impexOD;	/* the Import/ExportControl */
+    PathName		ITI_pathBuffer;	/* path of the file */
+    DiskHandle		ITI_pathDisk;
+    optr		ITI_notifySource;	/* notify box template */
+    optr		ITI_appDest;	/* destination of ITI_appMessage */
+    Message		ITI_appMessage;
+    FileLongName	ITI_srcDestName;	/* source (import) or
+						 * output (export) file */
+} ImpexThreadInfo;
+#define ITI_FORMAT_NAME(p)	((TCHAR *) ((ImpexThreadInfo *) (p) + 1))
+
+/***********************************************************************
+ *		ImpexError, dialogs, fatal errors (impexConstant.def)
+ ***********************************************************************/
+
+/* ImpexError: etype word, 0, 4 (an index into ImpexErrorTable of the
+ * Strings resource: a chunk of { nptr string; word flags } pairs) */
+typedef word ImpexError;
+#define IE_INSUFFICIENT_MEMORY		0
+#define IE_COULD_NOT_OPEN_XLIB		4
+#define IE_COULD_NOT_LOAD_XLIB		8
+#define IE_ERROR_READING_XLIB		12
+#define IE_ERROR_INVALID_XLIB		16
+#define IE_FILE_ALREADY_EXISTS		20
+#define IE_FILE_ALREADY_OPEN		24
+#define IE_TOO_MANY_OPEN_FILES		28
+#define IE_FILE_MISC_ERROR		32
+#define IE_FILE_WRITE_PROTECTED		36
+#define IE_FILE_NO_DISK_SPACE		40
+#define IE_BAD_FILE_PATH		44
+#define IE_COULD_NOT_CREATE_VM_FILE	48
+#define IE_COULD_NOT_SPAWN_THREAD	52
+#define IE_MAP_SOURCE_FIELD_ERROR	56
+#define IE_MAP_DEST_FIELD_ERROR		60
+#define IE_MAP_NO_MAP_ENTRY_ERROR	64
+#define IE_NO_IDEA_FORMAT		68
+#define IE_ANNOUNCING_FORMAT		72
+#define IE_INVALID_FILE_NAME		76
+#define IE_NO_FORMATS_AVAILABLE		80
+#define IE_TRANSPARENT_NO_IDEA_FORMAT	84
+#define IE_LAST				88	/* (not FLOPPY_BASED_DOCUMENTS) */
+
+/* (IMPEX_ERROR, IMPEX_NOTIFICATION, IMPEX_QUESTION: impexUIClasses.goh) */
+
+/* the fatal errors (enum FatalErrors from 0, in the asm's order) */
+enum {
+    ILLEGAL_IMPEX_DATA_CLASSES,
+    ILLEGAL_IMPEX_ERROR_PASSED,
+    IMPEX_PASSED_NO_ERROR_TO_DISPLAY_TRANS_ERROR,
+    IMPEX_PASSED_ILLEGAL_TRANS_ERROR,
+    IMPEX_INVALID_ARG_PASSED_TO_CREATE_TEMP_FILE,
+    IMPEX_IF_TRANS_ERROR_THEN_ALSO_NO_IDEA_FORMAT,
+    TRANSLATION_LIB_RETURNED_BOGUS_FORMAT_NUMBER,
+    IMPORT_CONTROL_ILLEGAL_ATTRS,
+    EXPORT_CONTROL_ILLEGAL_ATTRS,
+    IMPEX_THREAD_LIST_HANDLE_MUST_EXIST_TO_UNLOCK,
+    IMPEX_NECESSARY_CONTROL_FEATURE_MISSING
+};
+
+/***********************************************************************
+ *		The thread list (Main/mainConstant.def, mainVariable.def)
+ ***********************************************************************/
+
+/* the temporary file names: "Impex00" .. "Impex99" (ImpexTempFileStruct,
+ * a NUL-terminated string; the digits at IMPEX_TEMP_NUM) */
+#define IMPEX_TEMP_FILE_NAME	"Impex00"
+#define IMPEX_TEMP_FILE_PATTERN	"Impex??"
+#define IMPEX_TEMP_NUM		5	/* index of the first digit */
+
+#define IMPEX_THREAD_STACK_SIZE		0x1000	/* (Port32: at least the
+						 * GHAL minimum anyway) */
+#define IMPEX_THREAD_LIST_INIT_SIZE	5
+
+/* the thread list: a sharable block (dgroup's threadList), P/V'd; a
+ * header and entries up to TLH_size (entry 0 = free) */
+typedef struct {
+    MemHandle		TLH_handle;	/* this block */
+    word		TLH_size;	/* bytes in use, with the header */
+} ThreadListHeader;
+
+typedef struct {
+    GeodeHandle		TLE_appProcess;
+    ThreadHandle	TLE_threadHandle;
+    MemHandle		TLE_threadInfo;	/* ImpexThreadInfo */
+} ThreadListEntry;
+
+/* dgroup (mainEntry.goc): the thread list's block, made on LCT_ATTACH */
+extern MemHandle threadList;
+
+/***********************************************************************
+ *		UI (UI/uiConstant.def)
+ ***********************************************************************/
+
+/* a translation library's token for each data class (FormatEnum) */
+typedef struct {
+    ImpexDataClasses	TTS_type;
+    word		TTS_tokenWord1;	/* GT_chars[0..1] */
+    word		TTS_tokenWord2;	/* GT_chars[2..3] */
+} TokenTableStruct;
+
+/* ImpexAttrs: InitThreadInfoBlock's flags */
+typedef WordFlags ImpexAttrs;
+#define IA_IGNORE_INPUT		0x8000
+
+/***********************************************************************
+ *		ImpexThreadProcessClass (impexThreadProcess.def)
+ ***********************************************************************/
+
+/*
+ * The class of the threads impex spawns (SpawnThread:
+ * MSG_PROCESS_CREATE_EVENT_THREAD on the application's process with
+ * this class), one per import or export.  threadInfo is the
+ * ImpexThreadInfo block (the asm's cx).
+ */
+@class ImpexThreadProcessClass, ProcessClass;
+@message void MSG_ITP_IMPORT(MemHandle threadInfo = cx);
+/* (the asm also passed the ImpexThreadInfo in cx: it is
+ * itParams->ITP_internal.IITP_threadInfo, goc takes no register beside
+ * ss:bp) */
+@message void MSG_ITP_IMPORT_TO_APP_COMPLETE(
+				ImpexTranslationParams *itParams = ss:bp);
+@message void MSG_ITP_EXPORT(MemHandle threadInfo = cx);
+@message void MSG_ITP_EXPORT_FROM_APP_COMPLETE(
+				ImpexTranslationParams *itParams = ss:bp);
+@endc
+
+/***********************************************************************
+ *		Strings (the uic output)
+ ***********************************************************************/
+
+/*
+ * The resources of the .ui files come from the uic output: impexObjs.goh
+ * (UI/uiMain.ui: Strings, ControllerStrings, ImportNotifyUI,
+ * ExportNotifyUI, ImportControlUI, ImportToolboxUI, ExportControlUI,
+ * ExportToolboxUI), impexMapObjs.goh (Map/mapCtrl.ui: ImpexMapControlUI)
+ * and impexErrObjs.goh (Main/mainStrings.ui: TransErrorStrings).  A .goc
+ * file that uses their chunks or objects @includes the one it needs:
+ *   @include "impexObjs.goh"
+ */
+
+@include "impexProto.goh"

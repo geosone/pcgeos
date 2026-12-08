@@ -1,0 +1,287 @@
+/*
+ * fatbits.goc -- after fatbits.asm: VisFatbitsClass, the magnified view
+ * of a VisBitmap: draws the interactive display bitmap as a huge image
+ * (each pixel 2^VFI_imageBitSize points with a border) from
+ * VFI_upperLeft, and sends the mouse events, converted to bitmap
+ * pixels, to the VisBitmap.
+ */
+@include "bitmapInt.goh"
+
+/* VisFatbitsBitmap: the VisBitmap (the asm's VisFatbitsCallVisBitmap
+ * sends its messages there, calls) */
+#define VisFatbitsBitmap(o)	(FatbitsInstOf(o)->VFI_visBitmap)
+
+/*
+ * VisFatbitsConvertMouseEvent: the point (clipped to our bounds) shifted
+ * right by the image bit size, plus the VisBitmap's position and
+ * VFI_upperLeft
+ */
+static void
+VisFatbitsConvertMouseEvent(optr oself, sword *x, sword *y)
+{
+    XYValueAsDWord pos;
+    VisFatbitsInstance *fi;
+    optr bitmap;
+    byte ibs;
+
+    VisConstrainPointToVisBounds(oself, x, y);
+    bitmap = VisFatbitsBitmap(oself);
+    pos = @call bitmap::MSG_VIS_GET_POSITION();
+    fi = FatbitsInstOf(oself);
+    ibs = fi->VFI_imageBitSize;
+    *y = (sword) (word) ((sword) DWORD_Y(pos) + (*y >> ibs) +
+			 fi->VFI_upperLeft.P_y);
+    *x = (sword) (word) ((sword) DWORD_X(pos) + (*x >> ibs) +
+			 fi->VFI_upperLeft.P_x);
+}
+
+/*
+ * VisFatbitsConvertAndSendMouseEvent: the mouse event converted, the
+ * point remembered in VFI_lastMouse and the event sent to the VisBitmap
+ * (inputState as it came)
+ */
+static void
+VisFatbitsConvertAndSendMouseEvent(optr oself, Message msg,
+				   MouseReturnParams *retVal, sword x,
+				   sword y, word inputState)
+{
+    VisFatbitsInstance *fi;
+    optr bitmap;
+
+    VisFatbitsConvertMouseEvent(oself, &x, &y);
+    fi = FatbitsInstOf(oself);
+    fi->VFI_lastMouse.P_x = x;
+    fi->VFI_lastMouse.P_y = y;
+    bitmap = fi->VFI_visBitmap;
+    @call bitmap::{MSG_UI_BUTTON}(msg)(retVal, x, y, inputState);
+}
+
+/***********************************************************************
+ *		MSG_VIS_FATBITS_SET_VIS_BITMAP
+ ***********************************************************************/
+@extern method VisFatbitsClass, MSG_VIS_FATBITS_SET_VIS_BITMAP
+{
+    pself->VFI_visBitmap = visBitmap;
+}
+
+/***********************************************************************
+ *		MSG_VIS_FATBITS_SET_IMPORTANT_LOCATION_AND_IMAGE_BIT_SIZE
+ ***********************************************************************
+ * The upper left chosen so that the important location is centered,
+ * within the bitmap where it can be; then invalidated.
+ */
+@extern method VisFatbitsClass,
+	MSG_VIS_FATBITS_SET_IMPORTANT_LOCATION_AND_IMAGE_BIT_SIZE
+{
+    SizeAsDWord size;
+    BitmapSize bs;
+    optr bitmap;
+    word w, h, round;
+    sword left, top, d;
+
+    pself->VFI_importantLocation.P_x = xpos;
+    pself->VFI_importantLocation.P_y = ypos;
+    pself->VFI_imageBitSize = (ImageBitSize) bitSize;
+
+    size = @call oself::MSG_VIS_GET_SIZE();
+
+    /* do some wacky math to compute the center pixel: our size in
+     * bitmap pixels, rounded up (16-bit, unsigned) */
+    round = (word) ((1 << (byte) bitSize) - 1);
+    w = (word) ((word) (DWORD_WIDTH(size) + round) >> (byte) bitSize);
+    h = (word) ((word) (DWORD_HEIGHT(size) + round) >> (byte) bitSize);
+
+    /* upper [left, top] = max(0, important - [w/2, h/2]) */
+    left = (sword) (word) (xpos - (w >> 1));
+    if (left < 0)
+	left = 0;
+    top = (sword) (word) (ypos - (h >> 1));
+    if (top < 0)
+	top = 0;
+
+    /* and not beyond bitmap size - [w, h] (signed; a bitmap smaller
+     * than the view leaves it) */
+    bitmap = VisFatbitsBitmap(oself);
+    @call bitmap::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    d = (sword) (word) (bs.BS_width - w);
+    if (d >= 0 && left > d)
+	left = d;
+    d = (sword) (word) (bs.BS_height - h);
+    if (d >= 0 && top > d)
+	top = d;
+
+    pself = FatbitsInstOf(oself);
+    pself->VFI_upperLeft.P_x = left;
+    pself->VFI_upperLeft.P_y = top;
+    @call oself::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		MSG_META_START_SELECT, MSG_META_START_MOVE_COPY
+ ***********************************************************************
+ * Fatbits mode on in the bitmap, the event passed on, the mouse
+ * grabbed.
+ */
+@extern method VisFatbitsClass, MSG_META_START_SELECT,
+				MSG_META_START_MOVE_COPY
+{
+    optr bitmap = pself->VFI_visBitmap;
+
+    @call bitmap::MSG_VIS_BITMAP_SET_FATBITS_MODE(TRUE);
+    VisFatbitsConvertAndSendMouseEvent(oself, message, retVal, xPosition,
+				       yPosition, inputState);
+    VisGrabMouse(oself);
+}
+
+/***********************************************************************
+ *		MSG_META_DRAG_SELECT
+ ***********************************************************************/
+@extern method VisFatbitsClass, MSG_META_DRAG_SELECT
+{
+    (void) pself;
+    VisFatbitsConvertAndSendMouseEvent(oself, message, retVal, xPosition,
+				       yPosition, inputState);
+}
+
+/***********************************************************************
+ *		MSG_META_PTR
+ ***********************************************************************
+ * Sent only when the converted point is a new one (else MRF_PROCESSED).
+ */
+@extern method VisFatbitsClass, MSG_META_PTR
+{
+    sword x = xPosition, y = yPosition;
+    optr bitmap;
+
+    VisFatbitsConvertMouseEvent(oself, &x, &y);
+    pself = FatbitsInstOf(oself);
+    if (pself->VFI_lastMouse.P_x == x && pself->VFI_lastMouse.P_y == y) {
+	retVal->flags = MRF_PROCESSED;
+	return;
+    }
+    pself->VFI_lastMouse.P_x = x;
+    pself->VFI_lastMouse.P_y = y;
+    bitmap = pself->VFI_visBitmap;
+    @call bitmap::MSG_META_PTR(retVal, x, y, inputState);
+}
+
+/***********************************************************************
+ *		MSG_META_END_SELECT, MSG_META_END_MOVE_COPY
+ ***********************************************************************
+ * The event passed on, the mouse released, fatbits mode off.  Not kept:
+ * the asm returned what MSG_VIS_BITMAP_SET_FATBITS_MODE left in ax; the
+ * VisBitmap's answer to the event is returned.
+ */
+@extern method VisFatbitsClass, MSG_META_END_SELECT, MSG_META_END_MOVE_COPY
+{
+    optr bitmap;
+
+    (void) pself;
+    VisFatbitsConvertAndSendMouseEvent(oself, message, retVal, xPosition,
+				       yPosition, inputState);
+    VisReleaseMouse(oself);
+    bitmap = VisFatbitsBitmap(oself);
+    @call bitmap::MSG_VIS_BITMAP_SET_FATBITS_MODE(FALSE);
+}
+
+/***********************************************************************
+ *		MSG_VIS_DRAW
+ ***********************************************************************
+ * The interactive display bitmap as a huge image with borders, the
+ * mask ignored, its VFI_upperLeft pixel at our origin.
+ */
+@extern method VisFatbitsClass, MSG_VIS_DRAW
+{
+    VMBitmap bm;
+    optr bitmap = pself->VFI_visBitmap;
+    sword x, y;
+    byte ibs;
+
+    (void) drawFlags;
+    @call bitmap::MSG_VIS_BITMAP_GET_INTERACTIVE_DISPLAY_BITMAP(&bm);
+    if (!bm.VMB_vmBlock)
+	return;
+    pself = FatbitsInstOf(oself);
+    ibs = pself->VFI_imageBitSize;
+    /* the scaled upper left */
+    x = (sword) (word) (pself->VFI_upperLeft.P_x << ibs);
+    y = (sword) (word) (pself->VFI_upperLeft.P_y << ibs);
+
+    GrSaveState(gstate);
+    GrSetLineColor(gstate, CF_INDEX, C_LIGHT_GRAY, 0, 0);
+    GrSetAreaColorMap(gstate, CMT_CLOSEST);
+    GrDrawHugeImage(gstate, (sword) -x, (sword) -y,
+		    (ImageFlags) (ibs | IF_BORDER | IF_IGNORE_MASK),
+		    bm.VMB_vmFile, bm.VMB_vmBlock);
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		MSG_VIS_FATBITS_INVALIDATE_RECTANGLE
+ ***********************************************************************
+ * The rectangle (bitmap pixels, any corner order; R_left
+ * INVALIDATE_ENTIRE_FATBITS_WINDOW: all of the view) redrawn through a
+ * gstate of our own clipped to it, pushed out by half the main gstate's
+ * line width plus one.  Not kept: the asm passed MSG_VIS_DRAW whatever
+ * was in cl as the DrawFlags; 0 here.
+ */
+@extern method VisFatbitsClass, MSG_VIS_FATBITS_INVALIDATE_RECTANGLE
+{
+    GStateHandle gstate, mainGState;
+    optr bitmap;
+    sword l, t, r, b, s, fudge;
+    byte ibs;
+
+    /* this should never happen, but it just did */
+    if (!OptrToHandle(pself->VFI_visBitmap))
+	return;
+
+    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    if (params.VBEBP_invalRect.R_left != INVALIDATE_ENTIRE_FATBITS_WINDOW) {
+	/* a fudge factor = 1/2 line width (integer part) */
+	bitmap = VisFatbitsBitmap(oself);
+	mainGState = @call bitmap::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+	fudge = 0;
+	if (mainGState)
+	    fudge = (sword) (IntegerOf(GrGetLineWidth(mainGState)) >> 1);
+	fudge++;
+
+	l = params.VBEBP_invalRect.R_left;
+	t = params.VBEBP_invalRect.R_top;
+	r = params.VBEBP_invalRect.R_right;
+	b = params.VBEBP_invalRect.R_bottom;
+	if (l >= r) {
+	    s = l; l = r; r = s;
+	}
+	if (t >= b) {
+	    s = t; t = b; b = s;
+	}
+
+	/* push the bounds out by the line width, extra fudge */
+	l = (sword) (l - fudge);
+	t = (sword) (t - fudge);
+	r = (sword) (r + fudge + 1);
+	b = (sword) (b + fudge + 1);
+
+	pself = FatbitsInstOf(oself);
+	l = (sword) (l - pself->VFI_upperLeft.P_x);
+	r = (sword) (r - pself->VFI_upperLeft.P_x);
+	t = (sword) (t - pself->VFI_upperLeft.P_y);
+	b = (sword) (b - pself->VFI_upperLeft.P_y);
+	ibs = pself->VFI_imageBitSize;
+	l = (sword) (word) ((word) l << ibs);
+	t = (sword) (word) ((word) t << ibs);
+	r = (sword) (word) ((word) r << ibs);
+	b = (sword) (word) ((word) b << ibs);
+
+	/* "I think a bug in the path code is causing the top line to not
+	 * invalidate, so I'm compensating here" */
+	t--;
+
+	GrSetClipRect(gstate, PCT_REPLACE, l, t, r, b);
+    }
+
+    @call oself::MSG_VIS_DRAW(0, gstate);
+    GrDestroyState(gstate);
+}

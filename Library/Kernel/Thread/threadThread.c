@@ -462,8 +462,13 @@ void ThreadDestroy(word errorCode, optr ackObject, word ackData)
 	ThreadHandle first = c && (c->GC_attrs & GA_PROCESS)
 	    ? ProcInfo(owner) : 0;
 
-	/* only while the first thread is there to take it */
-	if (first && first != cur && HandleEntryOf(first)->HE_type == SIG_THREAD
+	/* only while the first thread is there to take it (it may be
+	 * gone, its handle freed: the ack above can let it finish
+	 * first) */
+	HandleEntry *fe = first && first != cur ? HandleEntryPeek(first)
+						: NULL;
+
+	if (fe && fe->HE_type == SIG_THREAD
 	    && ThreadOf(first)->T_state != TS_DEAD
 	    && ThreadOf(first)->T_eventQueue) {
 	    struct { ThreadHandle thread; word exitCode; } n;

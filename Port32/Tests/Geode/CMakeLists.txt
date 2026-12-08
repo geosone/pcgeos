@@ -51,6 +51,8 @@ geos_geode(textobj GP textobj.gp GOC textobj.goc)
 geos_geode(rulerobj GP rulerobj.gp GOC rulerobj.goc)
 # splines in a VM file, drawn into bitmaps
 geos_geode(splineobj GP splineobj.gp GOC splineobj.goc)
+# VisBitmaps in a VM file, edited with the tools, drawn into bitmaps
+geos_geode(bitmapobj GP bitmapobj.gp GOC bitmapobj.goc)
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the flow object between the input manager and two geodes
@@ -78,6 +80,10 @@ geos_geode(uiboot GP uiboot.gp GOC uiboot.goc
 if(TARGET geode_spool)
   add_dependencies(geode_uiboot geode_spool)
 endif()
+# the application of library.impex: an import and an export controller
+# (the impex library's private classes: Library/Impex)
+geos_geode(impexobj GP impexobj.gp GOC impexobj.goc
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Impex)
 # the handwriting library of "[ui] hwr" in library.ui.boot.hwr
 geos_geode(thwr thwr.c GP thwr.gp)
 # the parallel and serial port driver of library.spool.ports

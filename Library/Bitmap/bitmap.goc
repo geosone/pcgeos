@@ -1,0 +1,2085 @@
+/*
+ * bitmap.goc -- after bitmap.asm: VisBitmapClass's core.  The bitmaps
+ * (main, backup and their gstates; creation, resizing, contorting and
+ * format changes through gstates, compaction), drawing, the editing kit
+ * and its token (MSG_VIS_BITMAP_GET_EDITING_GSTATES, EDIT_BITMAP,
+ * DISPLAY_INTERACTIVE_FEEDBACK, NOTIFY_CURRENT_EDIT_FINISHED), the
+ * backup thread, the relocation handler, the mouse events routed to the
+ * tool and the fatbits window.  The "if 0" and BITMAP_TEXT parts of the
+ * asm are not ported.
+ */
+@include "bitmapInt.goh"
+@include "bitmapObjs.goh"
+
+/* an integer as a WWFixed (the asm's dx.cx with cx = 0) */
+#define WWF_INT(v)	(((WWFixedAsDWord) (word) (v)) << 16)
+
+/* the asm's ax and bx of a SizeAsDWord / XYValueAsDWord */
+#define LOW_WORD(d)	((word) (d))
+#define HIGH_WORD(d)	((word) ((dword) (d) >> 16))
+
+/* the gstate of the running BitmapDrawGStringToMask, for its
+ * GrParseGString callback (Proto note 3; under bitmapMaskLock: the
+ * backup thread runs it too) */
+static GStateHandle bitmapMaskGState;
+
+static void DestroyBackupBitmap(optr oself);
+
+/***********************************************************************
+ *		SetBitmapMode
+ ***********************************************************************
+ * GrSetBitmapMode, returning the mode set (the asm's ax: BM_EDIT_MASK
+ * is dropped for a bitmap without a mask).
+ */
+static word
+SetBitmapMode(GStateHandle gstate, word flags)
+{
+    GrSetBitmapMode(gstate, flags, 0);
+    return GrGetBitmapMode(gstate);
+}
+
+/***********************************************************************
+ *		CheckHugeArrayBitmapCompaction
+ ***********************************************************************
+ * TRUE (the asm's ZF) if the bitmap is not compacted; *shouldCompact
+ * (the asm's CF) TRUE for mono, 4-bit and 8-bit bitmaps.
+ */
+static Boolean
+CheckHugeArrayBitmapCompaction(VMFileHandle file, VMBlockHandle block,
+			       Boolean *shouldCompact)
+{
+    MemHandle mh;
+    byte *dir = VMLock(file, block, &mh);
+    CBitmap *cb = (CBitmap *) (dir + sizeof(HugeArrayDirectory));
+    Boolean uncompacted = (Boolean) (cb->CB_simple.B_compact ==
+				     BMC_UNCOMPACTED);
+    byte fmt = (byte) (cb->CB_simple.B_type & BMT_FORMAT);
+
+    *shouldCompact = (Boolean) (fmt == BMF_MONO || fmt == BMF_4BIT ||
+				fmt == BMF_8BIT);
+    VMUnlock(mh);
+    return uncompacted;
+}
+
+/***********************************************************************
+ *		DrawBitmapToGState
+ ***********************************************************************
+ * Draw a bitmap into the gstate (exported).
+ */
+void _pascal
+DrawBitmapToGState(GStateHandle gstate, VMFileHandle vmFile,
+		   VMBlockHandle vmBlock, word xcoord, word ycoord)
+{
+    GrDrawHugeBitmap(gstate, (sword) xcoord, (sword) ycoord, vmFile,
+		     vmBlock);
+}
+
+@extern method VisBitmapClass, MSG_VIS_RECREATE_CACHED_GSTATES
+{
+    @call oself::MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE();
+}
+
+/***********************************************************************
+ *		VisBitmapDraw
+ ***********************************************************************
+ * Clip to the vis bounds, draw the bitmap, let the tool clean up after
+ * an expose and draw the ants with the screen gstate as the window's
+ * update gstate.
+ */
+@extern method VisBitmapClass, MSG_VIS_DRAW
+{
+    VisBitmapInstance *p = pself;
+    sword left, top;
+
+    if (p->VBI_undoFlags & VBUF_ANTS_DRAWN) {
+	/* erase the ants from the bitmap only, not from the screen */
+	GStateHandle screen = p->VBI_screenGState;
+
+	p->VBI_screenGState = NullHandle;
+	@call oself::MSG_VIS_BITMAP_DRAW_SELECTION_ANTS();
+	p = BitmapInstOf(oself);
+	p->VBI_screenGState = screen;
+    }
+
+    GrSaveState(gstate);
+
+    /* only the bitmap: nothing of a gstring outside the vis bounds */
+    p = BitmapInstOf(oself);
+    left = p->VI_bounds.R_left;
+    top = p->VI_bounds.R_top;
+    GrSetClipRect(gstate, PCT_INTERSECTION, left, top,
+		  p->VI_bounds.R_right, p->VI_bounds.R_bottom);
+    @call oself::MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE(gstate,
+		(word) (left - p->VBI_bitmapToVisHOffset),
+		(word) (top - p->VBI_bitmapToVisVOffset));
+
+    if (drawFlags & DF_EXPOSED) {
+	p = BitmapInstOf(oself);
+	if (OptrToHandle(p->VBI_tool)) {
+	    /* drag tools clean up their feedback through this gstate */
+	    GStateHandle screen;
+
+	    p->VBI_undoFlags |= VBUF_EXPOSED_HAPPENING;
+	    screen = p->VBI_screenGState;
+	    p->VBI_screenGState = gstate;
+	    @call p->VBI_tool::MSG_TOOL_CLEANUP_AFTER_EXPOSE();
+	    p = BitmapInstOf(oself);
+	    p->VBI_screenGState = screen;
+	    p->VBI_undoFlags &= ~VBUF_EXPOSED_HAPPENING;
+	}
+	if (p->VBI_undoFlags & VBUF_ANTS_DRAWN) {
+	    GStateHandle screen, old;
+
+	    screen = @call oself::MSG_VIS_BITMAP_GET_SCREEN_GSTATE();
+	    if (screen) {
+		old = GrSetUpdateGState(screen);
+		@call oself::MSG_VIS_BITMAP_DRAW_SELECTION_ANTS();
+		if (old)
+		    (void) GrSetUpdateGState(old);
+	    }
+	}
+    }
+    GrRestoreState(gstate);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE
+{
+    VMBitmap vb;
+
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    if (vb.VMB_vmBlock)
+	DrawBitmapToGState(gstate, vb.VMB_vmFile, vb.VMB_vmBlock, xcoord,
+			   ycoord);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_DRAW_BACKUP_BITMAP_TO_GSTATE
+{
+    VMBitmap vb;
+
+    @call oself::MSG_VIS_BITMAP_GET_BACKUP_BITMAP(&vb);
+    if (vb.VMB_vmBlock)
+	DrawBitmapToGState(gstate, vb.VMB_vmFile, vb.VMB_vmBlock, xcoord,
+			   ycoord);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_MAIN_BITMAP
+{
+    VMBlockHandle block = pself->VBI_mainKit.VBK_bitmap;
+
+    retVal->VMB_vmFile = @call oself::MSG_VIS_BITMAP_GET_VM_FILE();
+    retVal->VMB_vmBlock = block;
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_TRANSFER_BITMAP
+{
+    retVal->TBS_unused = 0;
+    retVal->TBS_vmBlock = pself->VBI_transferBitmap;
+    retVal->TBS_xCoord = (word) pself->VBI_transferBitmapPos.P_x;
+    retVal->TBS_yCoord = (word) pself->VBI_transferBitmapPos.P_y;
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_BACKUP_BITMAP
+{
+    retVal->VMB_vmBlock = pself->VBI_backupKit.VBK_bitmap;
+    retVal->VMB_vmFile = ClipboardGetClipboardFile();
+}
+
+/* the file of the object block if it is a VM block, else VBI_vmFile */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_VM_FILE
+{
+    LMemBlockHeader *h = MemDeref(OptrToHandle(oself));
+
+    if (h->LMBH_flags & LMF_IS_VM)
+	return (VMFileHandle) MemGetInfo(OptrToHandle(oself),
+					 MGIT_OWNER_OR_VM_FILE_HANDLE);
+    EC_ERROR_IF(!pself->VBI_vmFile,
+		NO_PASSED_VM_FILE_AND_VIS_BITMAP_NOT_IN_VM_BLOCK);
+    return pself->VBI_vmFile;
+}
+
+/* a bitmap is made (through MSG_VIS_NOTIFY_GEOMETRY_VALID) if none */
+@extern method VisBitmapClass, MSG_VIS_OPEN
+{
+    @callsuper();
+    if (!BitmapInstOf(oself)->VBI_mainKit.VBK_bitmap)
+	@call oself::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+}
+
+@extern method VisBitmapClass, MSG_VIS_CLOSE
+{
+    @call oself::MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE();
+    @callsuper();
+}
+
+/* after a read: not realized, no handles of the last session */
+@extern method VisBitmapClass, _reloc
+{
+    if (message == MSG_META_RELOCATE &&
+	vmRelocType == VMRT_RELOCATE_AFTER_READ) {
+	VisBitmapInstance *p = BitmapInstOf(oself);
+
+	/* (the asm cleared the bit in VI_geoAttrs, see the report) */
+	p->VI_attrs &= ~VA_REALIZED;
+	p->VBI_screenGState = NullHandle;
+	p->VBI_mainKit.VBK_gstate = NullHandle;
+	p->VBI_lastEdit = NullHandle;
+	p->VBI_backupKit.VBK_gstate = NullHandle;
+	p->VBI_backupKit.VBK_bitmap = 0;
+	p->VBI_transferGString = NullHandle;
+	p->VBI_transferBitmap = 0;
+	p->VBI_vmFile = NullHandle;
+	p->VBI_backupThread = NullHandle;
+	p->VBI_editingKit.VBEK_screen = NullHandle;
+	p->VBI_editingKit.VBEK_bitmap = NullHandle;
+	p->VBI_editingKit.VBEK_gstring = NullHandle;
+	p->VBI_editingKit.VBEK_memBlock = NullHandle;
+	p->VBI_fatbits = NullOptr;
+	p->VBI_fatbitsWindow = NullOptr;
+	p->VBI_finishEditingOD = NullOptr;
+	p->VBI_finishEditingMsg = 0;
+	p->VBI_mouseGrab = NullOptr;
+	p->VBI_antTimer = NullHandle;
+	(void) ObjVarDeleteData(oself, ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT);
+    }
+    return @callsuper();
+}
+
+/* restart the ants if they were paused; undo context 1:1 */
+@extern method VisBitmapClass, MSG_META_GAINED_TARGET_EXCL
+{
+    VisBitmapInstance *p;
+
+    @callsuper();
+    @call oself::MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE();
+    @call oself::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+    VisBitmapSendToVisFatbits(oself, MSG_VIS_FATBITS_SET_VIS_BITMAP, NULL);
+    p = BitmapInstOf(oself);
+    if (p->VBI_antTimer == VIS_BITMAP_ANT_TIMER_PAUSED) {
+	p->VBI_antTimer = NullHandle;
+	@call oself::MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS();
+    }
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_GEN_PROCESS_UNDO_SET_CONTEXT(0x00010001UL);
+}
+
+/* pause running ants, let the backup thread go */
+@extern method VisBitmapClass, MSG_META_LOST_TARGET_EXCL
+{
+    if (pself->VBI_antTimer > VIS_BITMAP_ANT_TIMER_PAUSED) {
+	@call oself::MSG_VIS_BITMAP_KILL_SELECTION_ANTS();
+	BitmapInstOf(oself)->VBI_antTimer = VIS_BITMAP_ANT_TIMER_PAUSED;
+    }
+    VisBitmapDetachBackupThread(oself);
+    @callsuper();
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CREATE_TRANSFER_FORMAT
+{
+    VMBitmap vb;
+
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    return VMCHAIN_GET_VM_BLOCK(VMCopyVMChain(vb.VMB_vmFile,
+				VMCHAIN_MAKE_FROM_VM_BLOCK(vb.VMB_vmBlock),
+				vmFile));
+}
+
+/***********************************************************************
+ *		AfterBitmapCopy
+ ***********************************************************************
+ * The asm's afterBitmapCopy: an auto-save of the file queued through
+ * the process (so that a status dialog can come down first).
+ */
+static void
+AfterBitmapCopy(VMFileHandle file)
+{
+    EventHandle ev;
+
+    ev = @record process::MSG_META_VM_FILE_AUTO_SAVE(file);
+    @send, forceQueue process::MSG_META_DISPATCH_EVENT(ev, MF_FORCE_QUEUE);
+}
+
+/* the bitmap replaced by a copy (compacted where worth it) of vmBlock */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_REPLACE_WITH_TRANSFER_FORMAT
+{
+    VisBitmapInstance *p;
+    GStateHandle gs;
+    VMFileHandle dest;
+    VMBlockHandle nb;
+    Boolean shouldCompact;
+    MemHandle mh;
+    CBitmap *cb;
+
+    ObjMarkDirty(oself);
+    @call oself::MSG_VIS_BITMAP_FORCE_CURRENT_EDIT_TO_FINISH();
+
+    /* the main gstate is no good after this */
+    p = BitmapInstOf(oself);
+    gs = p->VBI_mainKit.VBK_gstate;
+    p->VBI_mainKit.VBK_gstate = NullHandle;
+    if (gs)
+	GrDestroyBitmap(gs, BMD_KILL_DATA);
+    else {
+	VMBitmap vb;
+
+	@call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+	if (vb.VMB_vmBlock)
+	    VMFreeVMChain(vb.VMB_vmFile,
+			  VMCHAIN_MAKE_FROM_VM_BLOCK(vb.VMB_vmBlock));
+    }
+
+    dest = @call oself::MSG_VIS_BITMAP_GET_VM_FILE();
+    /* GrCompactBitmap copies while it compacts */
+    if (!ObjVarFindData(oself, ATTR_BITMAP_DO_NOT_COMPACT_BITMAP) &&
+	CheckHugeArrayBitmapCompaction(vmFile, vmBlock, &shouldCompact) &&
+	shouldCompact) {
+	(void) VMUpdate(dest);
+	nb = GrCompactBitmap(vmFile, vmBlock, dest);
+	AfterBitmapCopy(dest);
+    } else {
+	(void) VMUpdate(dest);
+	nb = VMCHAIN_GET_VM_BLOCK(VMCopyVMChain(vmFile,
+				  VMCHAIN_MAKE_FROM_VM_BLOCK(vmBlock), dest));
+	AfterBitmapCopy(dest);
+    }
+
+    p = BitmapInstOf(oself);
+    p->VBI_mainKit.VBK_bitmap = nb;
+    cb = (CBitmap *) ((byte *) VMLock(dest, nb, &mh) +
+		      sizeof(HugeArrayDirectory));
+    p->VBI_bmFormat = (BMFormat) (cb->CB_simple.B_type & BMT_FORMAT);
+    p->VBI_xResolution = cb->CB_xres;
+    p->VBI_yResolution = cb->CB_yres;
+    VMUnlock(mh);
+
+    @call oself::MSG_VIS_BITMAP_VIS_BOUNDS_MATCH_BITMAP_BOUNDS();
+}
+
+@extern method VisBitmapClass, MSG_META_INITIALIZE
+{
+    VisBitmapInstance *p;
+
+    @callsuper();
+    p = BitmapInstOf(oself);
+    p->VBI_undoFlags |= VBUF_TRANSPARENT;
+    p->VBI_bmFormat = BMF_4BIT;
+    p->VBI_xResolution = 72;
+    p->VBI_yResolution = 72;
+}
+
+/* (all "if 0" in the asm) */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_INVALIDATE_IF_TRANSPARENT
+{
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_SET_VM_FILE
+{
+    pself->VBI_vmFile = vmFile;
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_SET_VIS_BOUNDS
+{
+    pself->VI_bounds = rect;
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS
+{
+    VMBitmap vb;
+    XYValueAsDWord size;
+
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    if (!vb.VMB_vmBlock) {
+	retVal->BS_width = 0;
+	retVal->BS_height = 0;
+	return;
+    }
+    size = GrGetHugeBitmapSize(vb.VMB_vmFile, vb.VMB_vmBlock);
+    retVal->BS_width = LOW_WORD(size);
+    retVal->BS_height = HIGH_WORD(size);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS
+{
+    VMBitmap vb;
+    MemHandle mh;
+    CBitmap *cb;
+
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    if (!vb.VMB_vmBlock) {
+	retVal->BS_width = 0;
+	retVal->BS_height = 0;
+	return;
+    }
+    cb = (CBitmap *) ((byte *) VMLock(vb.VMB_vmFile, vb.VMB_vmBlock, &mh) +
+		      sizeof(HugeArrayDirectory));
+    retVal->BS_width = cb->CB_simple.B_width;
+    retVal->BS_height = cb->CB_simple.B_height;
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		VisBitmapCheckBitmapByteLimit
+ ***********************************************************************
+ * TRUE if bytes is over the ini file's [bitmap] bitmapSizeLimit (KB,
+ * default 65535).
+ */
+static Boolean
+VisBitmapCheckBitmapByteLimit(dword bytes)
+{
+    word kb, limit;
+
+    if ((bytes >> 16) >= 0x400)		/* do not wrap the 16-bit KB count */
+	return TRUE;
+    kb = (word) (bytes >> 10);
+    if (InitFileReadInteger("bitmap", "bitmapSizeLimit", &limit))
+	limit = 65535;
+    return (Boolean) (limit < kb);
+}
+
+/***********************************************************************
+ *		ScaleBitmapDimension
+ ***********************************************************************
+ * A positive point dimension to pixels at res, rounded up (as
+ * CreateNewBitmap); TRUE if the result is no positive sword.
+ */
+static Boolean
+ScaleBitmapDimension(word dim, word res, word *pixels)
+{
+    dword prod;
+    word q;
+
+    if ((sword) res <= 0)
+	return TRUE;
+    prod = (dword) dim * res;
+    if ((prod >> 16) >= 72)		/* divide overflow */
+	return TRUE;
+    q = (word) (prod / 72);
+    if (prod % 72)
+	q++;
+    if ((sword) q <= 0)
+	return TRUE;
+    *pixels = q;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		VisBitmapCheck24BitSize
+ ***********************************************************************
+ * TRUE if a 24-bit bitmap of width x height at xRes, yRes is too large.
+ */
+static Boolean
+VisBitmapCheck24BitSize(optr oself, word width, word height, word xRes,
+			word yRes)
+{
+    VisBitmapUndoFlags flags = BitmapInstOf(oself)->VBI_undoFlags;
+    dword prod;
+    word row, rows = height;
+
+    if ((sword) width <= 0 || (sword) height <= 0)
+	return TRUE;
+    if (!(flags & VBUF_MOUSE_EVENTS_IN_BITMAP_COORDS)) {
+	if (ScaleBitmapDimension(width, xRes, &width) ||
+	    ScaleBitmapDimension(height, yRes, &rows))
+	    return TRUE;
+    }
+    prod = (dword) 3 * width;		/* three bytes per pixel */
+    if (prod >> 16)
+	return TRUE;
+    row = (word) prod;
+    if (flags & VBUF_TRANSPARENT) {	/* a mask byte per 8 pixels */
+	word mask = (word) ((word) (width + 7) >> 3);
+
+	if ((dword) row + mask > 0xffff)
+	    return TRUE;
+	row = (word) (row + mask);
+    }
+    /*
+     * ATTENTION: Allow one 8-byte HugeArray directory entry per row.
+     * This bound can reject tall bitmaps with several rows per VM block.
+     * To raise it, calculate the actual number of HugeArray data blocks.
+     * The directory also needs a row buffer of at least two bytes per
+     * row.  Use the sum of those buffer sizes and leave 256 bytes for
+     * headers.
+     */
+    prod = (dword) 10 * rows + row;
+    if ((prod >> 16) || (word) prod >= 0xff00)
+	return TRUE;
+    return VisBitmapCheckBitmapByteLimit((dword) row * rows);
+}
+
+/***********************************************************************
+ *		VisBitmapCheckBitmapSize
+ ***********************************************************************
+ * TRUE if a bitmap of width x height in the VisBitmap's format is too
+ * large.
+ */
+static Boolean
+VisBitmapCheckBitmapSize(optr oself, word width, word height)
+{
+    VisBitmapInstance *p = BitmapInstOf(oself);
+    BMFormat fmt = p->VBI_bmFormat;
+    dword n;
+
+    if (fmt == BMF_24BIT)
+	return VisBitmapCheck24BitSize(oself, width, height,
+				       p->VBI_xResolution,
+				       p->VBI_yResolution);
+    n = (dword) width * height;		/* pixels */
+    if (fmt != BMF_8BIT) {		/* 8bit = 1 byte/pixel */
+	n >>= 1;
+	if (fmt != BMF_4BIT && fmt != BMF_4CMYK && fmt != BMF_3CMY) {
+	    n >>= 2;
+	    if (fmt != BMF_MONO)	/* other formats are too big */
+		return TRUE;
+	}
+    }
+    return VisBitmapCheckBitmapByteLimit(n);
+}
+
+/* the "too large to fit in memory" notification */
+static void
+VisBitmapReportTooLarge(void)
+{
+    (void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+		@BitmapTooLargeString,
+		(CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/***********************************************************************
+ *		VisBitmapCreateBitmap
+ ***********************************************************************
+ * A bitmap of width x height (either 0: the bounds of the gstring,
+ * which also become the vis bounds), the gstring drawn into it at its
+ * upper left, a backup bitmap if VBUF_USES_BACKUP_BITMAP, the default
+ * gstate stuff.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CREATE_BITMAP
+{
+    VisBitmapInstance *p;
+    VisBitmapGraphicsStateStuff stuff;
+    VMFileHandle file;
+    VMBlockHandle block;
+    GStateHandle gs;
+    Rectangle r;
+
+    ObjMarkDirty(oself);
+    VisBitmapMarkBusy();
+
+    if (!witdh || !height) {
+	if (!gstring)
+	    goto markNotBusy;
+	GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+	if (GrGetGStringBounds(gstring, NullHandle, 0, &r))
+	    goto markNotBusy;
+	if (VisBitmapCheckBitmapSize(oself, (word) (r.R_right - r.R_left),
+				     (word) (r.R_bottom - r.R_top)))
+	    goto tooLarge;
+	/* the vis bounds become the gstring's */
+	@call oself::MSG_VIS_BITMAP_SET_VIS_BOUNDS(r);
+	witdh = (word) (r.R_right - r.R_left);
+	height = (word) (r.R_bottom - r.R_top);
+    } else if (VisBitmapCheckBitmapSize(oself, witdh, height))
+	goto tooLarge;
+
+    gs = CreateBitmapCommon(oself, witdh, height, NullHandle, &file,
+			    &block);
+    p = BitmapInstOf(oself);
+    p->VBI_mainKit.VBK_bitmap = block;
+    p->VBI_mainKit.VBK_gstate = gs;
+
+    if (gstring) {
+	/* the upper left of the gstring comes out at 0,0 (GrObj text
+	 * objects are upper-left aligned in their territory) */
+	GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+	(void) GrGetGStringBounds(gstring, NullHandle, 0, &r);
+	GrSaveState(gs);
+	GrApplyTranslation(gs, WWF_INT(-r.R_left), WWF_INT(-r.R_top));
+	@call oself::MSG_VIS_BITMAP_BACKUP_GSTRING_TO_BITMAP(gstring, gs,
+							     NullHandle);
+	GrRestoreState(gs);
+	HackAroundWinScale(gs);
+    }
+
+    /* a backup bitmap gives a responsive undo */
+    if (BitmapInstOf(oself)->VBI_undoFlags & VBUF_USES_BACKUP_BITMAP)
+	@call oself::MSG_VIS_BITMAP_CREATE_BACKUP_BITMAP();
+
+    stuff.VBGSS_areaColor = (dword) CF_RGB << 24;	/* C_BLACK */
+    stuff.VBGSS_lineColor = (dword) CF_RGB << 24;	/* C_BLACK */
+    stuff.VBGSS_backColor = ((dword) CF_RGB << 24) | 0xffffffUL;
+    stuff.VBGSS_lineWidth = 1;
+    @call oself::MSG_VIS_BITMAP_SET_GSTATE_STUFF(&stuff);
+    @call oself::MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE();
+    goto markNotBusy;
+
+tooLarge:
+    VisBitmapReportTooLarge();
+    {
+	/* and redraw */
+	EventHandle ev = @record GenViewClass::MSG_GEN_VIEW_REDRAW_CONTENT();
+
+	@call oself::MSG_VIS_VUP_SEND_TO_OBJECT_OF_CLASS(ev);
+    }
+markNotBusy:
+    VisBitmapMarkNotBusy();
+}
+
+/* a copy of the main bitmap in the clipboard file */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CREATE_BACKUP_BITMAP
+{
+    VMBitmap vb;
+    VMChain chain;
+
+    DestroyBackupBitmap(oself);
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    if (!vb.VMB_vmBlock)
+	return;
+    chain = VMCopyVMChain(vb.VMB_vmFile,
+			  VMCHAIN_MAKE_FROM_VM_BLOCK(vb.VMB_vmBlock),
+			  ClipboardGetClipboardFile());
+    ObjMarkDirty(oself);
+    BitmapInstOf(oself)->VBI_backupKit.VBK_bitmap =
+	VMCHAIN_GET_VM_BLOCK(chain);
+}
+
+/***********************************************************************
+ *		CreateBitmapCommon
+ ***********************************************************************
+ * See bitmapProto.goh.
+ */
+GStateHandle
+CreateBitmapCommon(optr oself, word width, word height,
+		   VMFileHandle vmFile, VMFileHandle *retFile,
+		   VMBlockHandle *retBlock)
+{
+    VisBitmapInstance *p = BitmapInstOf(oself);
+    BMType type = (BMType) (p->VBI_bmFormat | BMT_COMPLEX);
+    GStateHandle gs;
+
+    if (p->VBI_undoFlags & VBUF_TRANSPARENT)
+	type |= BMT_MASK;
+    gs = CreateNewBitmap(oself, type, width, height, p->VBI_xResolution,
+			 p->VBI_yResolution, vmFile, retFile, retBlock);
+    /* clear the mask if we're transparent */
+    if (SetBitmapMode(gs, BM_EDIT_MASK) & BM_EDIT_MASK) {
+	GrClearBitmap(gs);
+	GrSetBitmapMode(gs, 0, 0);
+    }
+    return gs;
+}
+
+/***********************************************************************
+ *		BitmapCopyTransform
+ ***********************************************************************
+ * Translate dest by x, y, then apply source's transformation to it.
+ */
+static void
+BitmapCopyTransform(GStateHandle dest, GStateHandle source, sword x,
+		    sword y)
+{
+    TransMatrix tm;
+
+    GrApplyTranslation(dest, WWF_INT(x), WWF_INT(y));
+    GrGetTransform(source, &tm);
+    GrApplyTransform(dest, &tm);
+}
+
+/***********************************************************************
+ *		DestroyBackupBitmap
+ ***********************************************************************
+ * The backup thread detached, the backup bitmap and its gstate freed.
+ */
+static void
+DestroyBackupBitmap(optr oself)
+{
+    VisBitmapInstance *p;
+    VMBlockHandle block;
+    GStateHandle gs;
+
+    VisBitmapDetachBackupThread(oself);
+    p = BitmapInstOf(oself);
+    block = p->VBI_backupKit.VBK_bitmap;
+    p->VBI_backupKit.VBK_bitmap = 0;
+    if (!block)
+	return;
+    gs = p->VBI_backupKit.VBK_gstate;
+    p->VBI_backupKit.VBK_gstate = NullHandle;
+    if (gs)
+	GrDestroyBitmap(gs, BMD_KILL_DATA);
+    else {
+	VMFileHandle file = ClipboardGetClipboardFile();
+
+	VMFreeVMChain(file, VMCHAIN_MAKE_FROM_VM_BLOCK(block));
+	(void) VMUpdate(file);	/* truncate the file; ignore errors */
+    }
+}
+
+/***********************************************************************
+ *		VisBitmapDoThatCrazyRemappingThing
+ ***********************************************************************
+ * A new bitmap of RAG_rect (in the old one's coordinates), the old one
+ * drawn into it through RAG_gstate's transformation (if any), the old
+ * one freed.
+ */
+static void
+VisBitmapDoThatCrazyRemappingThing(optr oself, const RectAndGState *rag)
+{
+    VisBitmapInstance *p;
+    VMFileHandle file;
+    VMBlockHandle block, oldBlock;
+    GStateHandle gs, oldGs;
+    sword x, y;
+
+    ObjMarkDirty(oself);
+    @call oself::MSG_VIS_BITMAP_FORCE_CURRENT_EDIT_TO_FINISH();
+    DestroyBackupBitmap(oself);
+    /* the cached screen gstate is no good any more */
+    @call oself::MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE();
+
+    gs = CreateBitmapCommon(oself,
+			    (word) (rag->RAG_rect.R_right -
+				    rag->RAG_rect.R_left),
+			    (word) (rag->RAG_rect.R_bottom -
+				    rag->RAG_rect.R_top),
+			    NullHandle, &file, &block);
+
+    /* where the old bitmap goes in the new one */
+    x = (sword) -rag->RAG_rect.R_left;
+    y = (sword) -rag->RAG_rect.R_top;
+    if (rag->RAG_gstate) {
+	GrSaveState(gs);
+	/* (the asm passed x and y the wrong way round, see the report) */
+	BitmapCopyTransform(gs, rag->RAG_gstate, x, y);
+	x = y = 0;
+    }
+    @call oself::MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE(gs, (word) x,
+						      (word) y);
+    if (SetBitmapMode(gs, BM_EDIT_MASK) & BM_EDIT_MASK) {
+	GrSetMixMode(gs, MM_SET);
+	@call oself::MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE(gs, (word) x,
+							  (word) y);
+	GrSetMixMode(gs, MM_COPY);
+	GrSetBitmapMode(gs, 0, 0);
+    }
+    HackAroundWinScale(gs);
+    if (rag->RAG_gstate)
+	GrRestoreState(gs);
+
+    p = BitmapInstOf(oself);
+    oldBlock = p->VBI_mainKit.VBK_bitmap;
+    p->VBI_mainKit.VBK_bitmap = block;
+    oldGs = p->VBI_mainKit.VBK_gstate;
+    p->VBI_mainKit.VBK_gstate = gs;
+    if (oldGs)
+	GrDestroyBitmap(oldGs, BMD_KILL_DATA);
+    else if (oldBlock)
+	VMFreeVMChain(@call oself::MSG_VIS_BITMAP_GET_VM_FILE(),
+		      VMCHAIN_MAKE_FROM_VM_BLOCK(oldBlock));
+}
+
+/***********************************************************************
+ *		VisBitmapResizeRealEstate
+ ***********************************************************************
+ * A new bitmap of RAG_rect unless that is the current one.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_RESIZE_REAL_ESTATE
+{
+    VisBitmapInstance *p;
+
+    VisBitmapMarkBusy();
+    if (!rag.RAG_rect.R_left && !rag.RAG_rect.R_top) {
+	BitmapSize bs;
+
+	@call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+	EC_ERROR_IF(!bs.BS_width, OPERATION_REQUIRES_BITMAP);
+	if (!bs.BS_width)
+	    goto done;
+	if (bs.BS_width == (word) rag.RAG_rect.R_right &&
+	    bs.BS_height == (word) rag.RAG_rect.R_bottom)
+	    goto done;
+    }
+
+    p = BitmapInstOf(oself);
+    if (p->VBI_bmFormat == BMF_24BIT) {
+	sword w = (sword) (rag.RAG_rect.R_right - rag.RAG_rect.R_left);
+	sword h = (sword) (rag.RAG_rect.R_bottom - rag.RAG_rect.R_top);
+
+	if (w <= 0 || h <= 0 ||
+	    VisBitmapCheck24BitSize(oself, (word) w, (word) h,
+				    p->VBI_xResolution,
+				    p->VBI_yResolution)) {
+	    VisBitmapReportTooLarge();
+	    goto done;
+	}
+    }
+    VisBitmapDoThatCrazyRemappingThing(oself, &rag);
+done:
+    VisBitmapMarkNotBusy();
+}
+
+/***********************************************************************
+ *		VisBitmapSetFormatAndResolution
+ ***********************************************************************
+ * Without a bitmap only stored; else the bitmap is redrawn into one of
+ * the new format.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION
+{
+    VisBitmapInstance *p = pself;
+    BitmapSize bs;
+    RectAndGState rag;
+
+    if (!p->VBI_mainKit.VBK_bitmap) {
+	p->VBI_bmFormat = format;
+	p->VBI_xResolution = xdpi;
+	p->VBI_yResolution = ydpi;
+	return;
+    }
+    if (p->VBI_bmFormat == format && p->VBI_xResolution == xdpi &&
+	p->VBI_yResolution == ydpi)
+	return;
+
+    VisBitmapMarkBusy();
+    @call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+    /* check the proposed dimensions before changing anything */
+    if (format == BMF_24BIT &&
+	VisBitmapCheck24BitSize(oself, bs.BS_width, bs.BS_height, xdpi,
+				ydpi)) {
+	VisBitmapReportTooLarge();
+	/* restore the controller selection */
+	@call oself::MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE();
+	VisBitmapMarkNotBusy();
+	return;
+    }
+    p = BitmapInstOf(oself);
+    p->VBI_bmFormat = format;
+    p->VBI_yResolution = ydpi;
+    p->VBI_xResolution = xdpi;
+
+    rag.RAG_rect.R_left = 0;
+    rag.RAG_rect.R_right = (sword) bs.BS_width;
+    rag.RAG_rect.R_top = 0;
+    rag.RAG_rect.R_bottom = (sword) bs.BS_height;
+    rag.RAG_gstate = NullHandle;
+    VisBitmapDoThatCrazyRemappingThing(oself, &rag);
+
+    @call oself::MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE();
+    @call oself::MSG_VIS_INVALIDATE();
+    VisBitmapMarkNotBusy();
+}
+
+/***********************************************************************
+ *		InstantiateCommon
+ ***********************************************************************
+ * A tool of toolClass in the VisBitmap's block, stored in VBI_tool and
+ * sent MSG_META_DUMMY (to flesh out its instance) and
+ * MSG_TOOL_AFTER_CREATE.
+ */
+static optr
+InstantiateCommon(optr oself, ClassStruct *toolClass)
+{
+    optr tool = ObjInstantiate(OptrToHandle(oself), toolClass);
+
+    BitmapInstOf(oself)->VBI_tool = tool;
+    @send tool::MSG_META_DUMMY();
+    @send tool::MSG_TOOL_AFTER_CREATE(oself);
+    return tool;
+}
+
+/* a tool of the class, the old one freed unless of the same class */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CREATE_TOOL
+{
+    optr tool = pself->VBI_tool;
+
+    if (OptrToHandle(tool)) {
+	VisBitmapInstance *p;
+
+	if (@call tool::MSG_META_GET_CLASS() == toolClass)
+	    return tool;
+	/* the tool ends its last edit, if any */
+	@call oself::MSG_VIS_BITMAP_FORCE_CURRENT_EDIT_TO_FINISH();
+	p = BitmapInstOf(oself);
+	/* the tool should have released the mouse by now */
+#if ERROR_CHECK
+	EC_ERROR_IF(p->VBI_tool == p->VBI_mouseGrab,
+		    VIS_BITMAP_FREEING_TOOL_WITH_MOUSE_GRAB);
+#else
+	p->VBI_mouseGrab = NullOptr;	/* just to be sure */
+#endif
+	@send p->VBI_tool::MSG_META_OBJ_FREE();
+    }
+    tool = InstantiateCommon(oself, toolClass);
+    @call oself::MSG_VIS_BITMAP_NOTIFY_CURRENT_TOOL_CHANGE();
+    return tool;
+}
+
+/* GrEditBitmap of the bitmap, dithering for area, line and text */
+static GStateHandle
+VisBitmapEditGState(VMFileHandle file, VMBlockHandle block)
+{
+    ThreadHandle th = (ThreadHandle) ThreadGetInfo(NullHandle,
+						   TGIT_THREAD_HANDLE);
+    GStateHandle gs = GrEditBitmap(file, block, ConstructOptr(th, 0));
+
+    HackAroundWinScale(gs);
+    GrSetAreaColorMap(gs, CMT_DITHER);
+    GrSetLineColorMap(gs, CMT_DITHER);
+    GrSetTextColorMap(gs, CMT_DITHER);
+    return gs;
+}
+
+/* an uncompacted copy replaces a compacted bitmap: the new block */
+static VMBlockHandle
+VisBitmapUncompact(optr oself, VMFileHandle file, VMBlockHandle block)
+{
+    Boolean shouldCompact;
+    VMBlockHandle nb;
+
+    if (ObjVarFindData(oself, ATTR_BITMAP_DO_NOT_COMPACT_BITMAP) ||
+	CheckHugeArrayBitmapCompaction(file, block, &shouldCompact))
+	return block;
+    nb = GrUncompactBitmap(file, block, file);
+    VMFreeVMChain(file, VMCHAIN_MAKE_FROM_VM_BLOCK(block));
+    ObjMarkDirty(oself);
+    return nb;
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_MAIN_GSTATE
+{
+    GStateHandle gs = pself->VBI_mainKit.VBK_gstate;
+    VMBitmap vb;
+    VMBlockHandle block;
+
+    if (gs) {
+	/* the VM file may have changed since we loaded it */
+	GrSetVMFile(gs, @call oself::MSG_VIS_BITMAP_GET_VM_FILE());
+	return gs;
+    }
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    if (!vb.VMB_vmBlock)
+	return NullHandle;
+    block = VisBitmapUncompact(oself, vb.VMB_vmFile, vb.VMB_vmBlock);
+    if (block != vb.VMB_vmBlock)
+	BitmapInstOf(oself)->VBI_mainKit.VBK_bitmap = block;
+    gs = VisBitmapEditGState(vb.VMB_vmFile, block);
+    BitmapInstOf(oself)->VBI_mainKit.VBK_gstate = gs;
+    return gs;
+}
+
+/* 0 if there is no backup bitmap and none is made */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_BACKUP_GSTATE
+{
+    GStateHandle gs = pself->VBI_backupKit.VBK_gstate;
+    VMBitmap vb;
+    VMBlockHandle block;
+
+    if (gs)
+	return gs;
+    for (;;) {
+	@call oself::MSG_VIS_BITMAP_GET_BACKUP_BITMAP(&vb);
+	if (vb.VMB_vmBlock)
+	    break;
+	if (!(BitmapInstOf(oself)->VBI_undoFlags & VBUF_USES_BACKUP_BITMAP))
+	    return NullHandle;
+	/* (the asm's carry: a backup bitmap was made) */
+	@call oself::MSG_VIS_BITMAP_CREATE_BACKUP_BITMAP();
+	if (!BitmapInstOf(oself)->VBI_backupKit.VBK_bitmap)
+	    return NullHandle;
+    }
+    block = VisBitmapUncompact(oself, vb.VMB_vmFile, vb.VMB_vmBlock);
+    if (block != vb.VMB_vmBlock)
+	BitmapInstOf(oself)->VBI_backupKit.VBK_bitmap = block;
+    gs = VisBitmapEditGState(vb.VMB_vmFile, block);
+    BitmapInstOf(oself)->VBI_backupKit.VBK_gstate = gs;
+    return gs;
+}
+
+/*
+ * To the tool, in bitmap coordinates.  The asm sent the event (no
+ * MF_CALL); the tool is in our block, run by this thread, so it was
+ * handled at once.  Here it is called with a MouseReturnParams of its
+ * own whose flags are ignored: the tools write theirs (a sent event
+ * would have none, Port32 ABI.md).
+ */
+@extern method VisBitmapClass, MSG_META_START_SELECT
+{
+    MouseReturnParams mrp;
+    optr tool;
+
+    MetaGrabTargetExclLow(oself);
+    tool = BitmapInstOf(oself)->VBI_tool;
+    if (OptrToHandle(tool)) {
+	ConvertVisToBitmapCoords(oself, &xPosition, &yPosition);
+	@call tool::{MSG_UI_BUTTON}(message)(&mrp, xPosition, yPosition,
+					     inputState);
+    }
+    if (retVal)
+	retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		VisBitmapPtr
+ ***********************************************************************
+ * To the tool with the mouse grab (its MouseReturnParams), else the
+ * tool's pointer image; quick transfer feedback while one is going on.
+ */
+@extern method VisBitmapClass, MSG_META_PTR
+{
+    VisBitmapInstance *p;
+    byte uifa = GET_UI_FUNCTIONS_ACTIVE(inputState);
+    ClipboardQuickTransferFeedback cursor;
+
+    if (uifa & UIFA_MOVE_COPY) {
+	if (!(uifa & UIFA_IN)) {
+	    /* outside our bounds: let someone else have the events */
+	    VisReleaseMouse(oself);
+	    cursor = CQTF_CLEAR;
+	    goto setCursor;
+	}
+	if (ClipboardGetQuickTransferStatus()) {
+	    ClipboardQueryArgs qa;
+	    Boolean missing;
+
+	    ClipboardQueryItem(CIF_QUICK, &qa);
+	    missing = ClipboardTestItemFormat(qa.CQA_header,
+			FormatIDFromManufacturerAndType(
+			    MANUFACTURER_ID_GEOWORKS, CIF_GRAPHICS_STRING));
+	    ClipboardDoneWithItem(qa.CQA_header);
+	    if (missing)
+		cursor = CQTF_CLEAR;
+	    else if (qa.CQA_owner == oself)
+		cursor = CQTF_MOVE;	/* move within one VisBitmap */
+	    else
+		cursor = CQTF_COPY;	/* but copy between bitmaps */
+	    goto setCursor;
+	}
+    }
+
+    p = BitmapInstOf(oself);
+    if (OptrToHandle(p->VBI_mouseGrab)) {
+	optr grab = p->VBI_mouseGrab;
+	MouseReturnParams mrp;
+
+	/* the tool's answer is ours (the flow's sent event has none: the
+	 * tool writes into mrp) */
+	ConvertVisToBitmapCoords(oself, &xPosition, &yPosition);
+	@call grab::MSG_META_PTR(retVal ? retVal : &mrp, xPosition,
+				 yPosition, inputState);
+	return;
+    }
+    if (OptrToHandle(p->VBI_tool)) {
+	ToolPointerImage tpi;
+
+	@call p->VBI_tool::MSG_TOOL_GET_POINTER_IMAGE(&tpi);
+	if (retVal) {
+	    retVal->flags = tpi.PI_setPointerImage;
+	    retVal->ptrImage = tpi.PI_PointerDef;
+	}
+    } else if (retVal) {
+	retVal->flags = MRF_PROCESSED;
+	retVal->ptrImage = NullOptr;
+    }
+    return;
+
+setCursor:
+    ClipboardSetQuickTransferFeedback(cursor, uifa);
+    if (retVal) {
+	retVal->flags = MRF_PROCESSED;
+	retVal->ptrImage = NullOptr;
+    }
+}
+
+/* to the tool with the mouse grab, in bitmap coordinates (the asm's
+ * send, handled at once: called as MSG_META_START_SELECT's) */
+@extern method VisBitmapClass, MSG_META_DRAG_SELECT, MSG_META_END_SELECT
+{
+    MouseReturnParams mrp;
+    optr grab = pself->VBI_mouseGrab;
+
+    if (OptrToHandle(grab)) {
+	ConvertVisToBitmapCoords(oself, &xPosition, &yPosition);
+	@call grab::{MSG_UI_BUTTON}(message)(&mrp, xPosition, yPosition,
+					     inputState);
+    }
+    if (retVal)
+	retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		ConvertVisToBitmapCoords
+ ***********************************************************************
+ * See bitmapProto.goh.
+ */
+void
+ConvertVisToBitmapCoords(optr oself, sword *x, sword *y)
+{
+    VisBitmapInstance *p = BitmapInstOf(oself);
+
+    *x = (sword) (*x - p->VI_bounds.R_left + p->VBI_bitmapToVisHOffset);
+    *y = (sword) (*y - p->VI_bounds.R_top + p->VBI_bitmapToVisVOffset);
+    if (!(p->VBI_undoFlags & VBUF_MOUSE_EVENTS_IN_BITMAP_COORDS))
+	VisBitmapConvertVisPointToBitmapPoint(oself, x, y);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_SET_FATBITS_MODE
+{
+    VisBitmapInstance *p = pself;
+
+    p->VBI_undoFlags &= ~VBUF_MOUSE_EVENTS_IN_BITMAP_COORDS;
+    if (fatbitsFlag)
+	p->VBI_undoFlags |= VBUF_MOUSE_EVENTS_IN_BITMAP_COORDS;
+    /* all we really need to do is pass this on to the current tool */
+    if (OptrToHandle(p->VBI_tool))
+	@send p->VBI_tool::MSG_TOOL_SET_FATBITS_MODE((Boolean) fatbitsFlag);
+}
+
+/* VBI_lastEdit, cleared: it is being written out */
+static GStateHandle
+VisBitmapGetLastEdit(optr oself)
+{
+    VisBitmapInstance *p = BitmapInstOf(oself);
+    GStateHandle le = p->VBI_lastEdit;
+
+    p->VBI_lastEdit = NullHandle;
+    return le;
+}
+
+/***********************************************************************
+ *		VisBitmapWriteChanges
+ ***********************************************************************
+ * The last edit (a gstring) written into the backup bitmap by the
+ * backup thread (made here if need be), or into the main bitmap (no
+ * backup bitmap, or no thread) on this thread.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_WRITE_CHANGES
+{
+    VisBitmapInstance *p;
+    GStateHandle le, gs;
+    MemHandle mem;
+    ThreadHandle th;
+    Boolean useMain;
+
+    le = VisBitmapGetLastEdit(oself);
+    if (!le)
+	return;
+    /* undone: nothing to write */
+    if (BitmapInstOf(oself)->VBI_undoFlags & VBUF_LAST_EDIT_UNDONE)
+	return;
+
+    gs = @call oself::MSG_VIS_BITMAP_GET_BACKUP_GSTATE();
+    useMain = (Boolean) !gs;
+    if (useMain)
+	gs = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    @call oself::MSG_VIS_BITMAP_APPLY_GSTATE_STUFF(gs);
+    p = BitmapInstOf(oself);
+    mem = p->VBI_editingKit.VBEK_memBlock;
+    p->VBI_editingKit.VBEK_memBlock = NullHandle;
+    if (useMain)
+	goto doItOnThisThread;
+
+    th = p->VBI_backupThread;
+    if (!th) {
+	if (@call ConstructOptr(GeodeGetProcessHandle(), 0)::
+	    MSG_PROCESS_CREATE_EVENT_THREAD(&th, &BitmapBackupProcessClass,
+					    0x400))	/* 1K stack */
+	    goto doItOnThisThread;
+	BitmapInstOf(oself)->VBI_backupThread = th;
+    }
+    @send ConstructOptr(th, 0)::MSG_BACKUP_GSTRING_TO_BITMAP(gs, le, mem);
+    return;
+
+doItOnThisThread:
+    @call oself::MSG_VIS_BITMAP_BACKUP_GSTRING_TO_BITMAP(le, gs, mem);
+}
+
+/***********************************************************************
+ *		SetMixMode
+ ***********************************************************************
+ * GrParseGString callback of BitmapDrawGStringToMask: a mix mode that
+ * depends on the source becomes MM_SET (no dithering in the mask);
+ * MM_NOP means MM_CLEAR in the mask (a hack for the eraser tool).
+ */
+static Boolean
+SetMixMode(void *element)
+{
+    GStateHandle gs = bitmapMaskGState;
+    MixMode mm = GrGetMixMode(gs);
+
+    (void) element;
+    if (mm != MM_SET && mm != MM_CLEAR && mm != MM_INVERT)
+	GrSetMixMode(gs, mm == MM_NOP ? MM_CLEAR : MM_SET);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		BitmapDrawGStringToMask
+ ***********************************************************************
+ * See bitmapProto.goh.  x and y are not used (as the asm).
+ */
+void
+BitmapDrawGStringToMask(GStateHandle gstate, GStateHandle gstring,
+			sword x, sword y)
+{
+    GStateHandle prev;
+    MixMode mm;
+
+    (void) x;
+    (void) y;
+    GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+    mm = GrGetMixMode(gstate);
+    ThreadGrabThreadLock(bitmapMaskLock);
+    prev = bitmapMaskGState;
+    bitmapMaskGState = gstate;
+    GrParseGString(gstate, gstring, GSC_OUTPUT, SetMixMode);
+    bitmapMaskGState = prev;
+    ThreadReleaseThreadLock(bitmapMaskLock);
+    GrSetMixMode(gstate, mm);
+}
+
+@extern method VisBitmapClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    GStateHandle gs = @callsuper();
+
+    if (!gs)
+	return gs;
+    return @call oself::MSG_VIS_BITMAP_CLIP_GSTATE_TO_VIS_BOUNDS(gs);
+}
+
+/***********************************************************************
+ *		VisBitmapClipGStateToVisBounds
+ ***********************************************************************
+ * The gstate translated to the bitmap's origin, clipped to the vis
+ * bounds and scaled so that edits come out in vis coordinates.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CLIP_GSTATE_TO_VIS_BOUNDS
+{
+    VisBitmapInstance *p;
+    Rectangle b;
+    sword hOff, vOff;
+    WWFixedAsDWord xScale, yScale;
+
+    /* not when there is no bitmap yet (a dynamic creation) */
+    if (!pself->VBI_mainKit.VBK_bitmap)
+	return gstate;
+#if ERROR_CHECK
+    ECCheckGStateHandle(gstate);
+#endif
+    @call oself::MSG_VIS_GET_BOUNDS(&b);
+    p = BitmapInstOf(oself);
+    hOff = p->VBI_bitmapToVisHOffset;
+    vOff = p->VBI_bitmapToVisVOffset;
+    GrApplyTranslation(gstate, WWF_INT(b.R_left - hOff),
+		       WWF_INT(b.R_top - vOff));
+    GrSetClipRect(gstate, PCT_REPLACE, hOff, vOff,
+		  (sword) (b.R_right - b.R_left + hOff),
+		  (sword) (b.R_bottom - b.R_top + vOff));
+
+    p = BitmapInstOf(oself);
+    yScale = GrUDivWWFixed(WWF_INT(72), WWF_INT(p->VBI_yResolution));
+    xScale = GrUDivWWFixed(WWF_INT(72), WWF_INT(p->VBI_xResolution));
+    GrApplyScale(gstate, xScale, yScale);
+    return gstate;
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_SCREEN_GSTATE
+{
+    GStateHandle gs = pself->VBI_screenGState;
+
+    if (!gs) {
+	gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	BitmapInstOf(oself)->VBI_screenGState = gs;
+    }
+    @call oself::MSG_VIS_BITMAP_APPLY_GSTATE_STUFF(gs);
+    return gs;
+}
+
+/***********************************************************************
+ *		VisBitmapGetEditingGStates
+ ***********************************************************************
+ * The gstates for an edit: always the screen gstate; a scratch gstring
+ * if the bitmap is undoable (or there is no bitmap yet); the main
+ * bitmap's gstate if not undoable or there is a backup bitmap.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_EDITING_GSTATES
+{
+    VisBitmapInstance *p;
+    GStateHandle screen, gstr, bm, gs;
+    MemHandle mem;
+
+    WriteTransferGStringIfAny(oself);
+
+    p = BitmapInstOf(oself);
+    p->VBI_finishEditingOD = params.VBGEGSP_requestor;
+    p->VBI_finishEditingMsg = params.VBGEGSP_finishMsg;
+    @call oself::MSG_VIS_BITMAP_WRITE_CHANGES();
+
+    if ((BitmapInstOf(oself)->VBI_undoFlags & VBUF_UNDOABLE) &&
+	OptrToHandle(params.VBGEGSP_undoTitle))
+	BitmapStartUndoChain(oself, params.VBGEGSP_undoTitle);
+
+    screen = @call oself::MSG_VIS_BITMAP_GET_SCREEN_GSTATE();
+    p = BitmapInstOf(oself);
+    p->VBI_editingKit.VBEK_screen = screen;
+    retVal->EGS_unused_ax = 0;
+    retVal->EGS_unused_dx = 0;
+    retVal->EGS_gstate = screen;
+
+    gstr = p->VBI_editingKit.VBEK_gstring;
+    if (gstr)
+	@call oself::MSG_VIS_BITMAP_APPLY_GSTATE_STUFF(gstr);
+    p = BitmapInstOf(oself);
+    bm = p->VBI_editingKit.VBEK_bitmap;
+    if (gstr || bm) {
+	/* an edit is going on: the asm's token was cx = gstring | bitmap
+	 * (see the report) */
+	word token = (word) (gstr | bm);
+
+	retVal->EGS_editID = token ? token : 1;
+	if (bm)
+	    @call oself::MSG_VIS_BITMAP_APPLY_GSTATE_STUFF(bm);
+	return;
+    }
+
+    /* without a bitmap we fill a gstring that creates it later */
+    if (p->VBI_mainKit.VBK_bitmap) {
+	p->VBI_editingKit.VBEK_gstring = NullHandle;
+	if (!(p->VBI_undoFlags & VBUF_UNDOABLE))
+	    goto getMainHandle;
+    }
+
+    /* the user's actions go into a scratch gstring */
+    {
+	ScratchGString sg;
+
+	sg = @call oself::MSG_VIS_BITMAP_CREATE_SCRATCH_GSTRING(0);
+	gstr = sg.SGS_gstring;
+	mem = sg.SGS_memhandle;
+    }
+    @call oself::MSG_VIS_BITMAP_APPLY_GSTATE_STUFF(gstr);
+    p = BitmapInstOf(oself);
+    p->VBI_editingKit.VBEK_gstring = gstr;
+    p->VBI_editingKit.VBEK_memBlock = mem;
+
+    /* with a backup bitmap the main bitmap is edited too */
+    gs = @call oself::MSG_VIS_BITMAP_GET_BACKUP_GSTATE();
+    if (!gs)
+	goto afterMain;
+getMainHandle:
+    gs = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    @call oself::MSG_VIS_BITMAP_APPLY_GSTATE_STUFF(gs);
+afterMain:
+    p = BitmapInstOf(oself);
+    p->VBI_editingKit.VBEK_bitmap = gs;
+    p->VBI_undoFlags &= ~VBUF_LAST_EDIT_UNDONE;
+    retVal->EGS_editID = 1;
+}
+
+/***********************************************************************
+ *		BitmapCloseEditCommon
+ ***********************************************************************
+ * The end of the current string of edits: the gstring becomes the last
+ * edit (or creates the bitmap if there is none); paused ants restart.
+ */
+static void
+BitmapCloseEditCommon(optr oself)
+{
+    VisBitmapInstance *p = BitmapInstOf(oself);
+    GStateHandle gstr;
+
+    p->VBI_finishEditingOD = NullOptr;
+    p->VBI_editingKit.VBEK_screen = NullHandle;
+    p->VBI_editingKit.VBEK_bitmap = NullHandle;
+    gstr = p->VBI_editingKit.VBEK_gstring;
+    p->VBI_editingKit.VBEK_gstring = NullHandle;
+    if (!gstr)
+	return;
+    p->VBI_lastEdit = gstr;
+    GrEndGString(gstr);
+
+    p = BitmapInstOf(oself);
+    if (!p->VBI_mainKit.VBK_bitmap) {
+	/* we were creating the bitmap from this gstring */
+	GStateHandle le = p->VBI_lastEdit;
+
+	p->VBI_lastEdit = NullHandle;	/* not to be drawn twice */
+	@call oself::MSG_VIS_BITMAP_CREATE_BITMAP(0, 0, gstr);
+	if (le)
+	    GrDestroyGString(le, NullHandle, GSKT_KILL_DATA);
+	return;
+    }
+    if (p->VBI_antTimer == VIS_BITMAP_ANT_TIMER_PAUSED) {
+	p->VBI_antTimer = NullHandle;
+	@call oself::MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS();
+    }
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_NOTIFY_CURRENT_EDIT_FINISHED
+{
+    (void) editID;
+    if (pself->VBI_undoFlags & VBUF_UNDOABLE) {
+	BitmapAddUndoAction(oself);
+	BitmapEndUndoChain(oself);
+	if (BitmapInstOf(oself)->VBI_undoDepth)
+	    return;
+    }
+    BitmapCloseEditCommon(oself);
+}
+
+/* VBI_finishEditingMsg to the editor (a send; cx, dx were junk) */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_FORCE_CURRENT_EDIT_TO_FINISH
+{
+    optr od = pself->VBI_finishEditingOD;
+    Message msg = pself->VBI_finishEditingMsg;
+
+    if (OptrToHandle(od))
+	@send od::{MSG_META_DUMMY}(msg)();
+}
+
+/* the VisBitmapEditFunc of WriteTransferGStringIfAny: nuke the path */
+static void
+HomeyDestroyPathCB(GStateHandle gstate, word ax, word bx, word cx,
+		   word dx)
+{
+    (void) ax;
+    (void) bx;
+    (void) cx;
+    (void) dx;
+    GrBeginPath(gstate, PCT_NULL);
+}
+
+/***********************************************************************
+ *		WriteTransferGStringIfAny
+ ***********************************************************************
+ * See bitmapProto.goh.
+ */
+void
+WriteTransferGStringIfAny(optr oself)
+{
+    VisBitmapInstance *p = BitmapInstOf(oself);
+    VMBlockHandle tb;
+    GStateHandle tg;
+
+    /* free the transfer bitmap */
+    tb = p->VBI_transferBitmap;
+    p->VBI_transferBitmap = 0;
+    if (tb)
+	VMFreeVMChain(ClipboardGetClipboardFile(),
+		      VMCHAIN_MAKE_FROM_VM_BLOCK(tb));
+
+    /* kill the ants in any case */
+    @call oself::MSG_VIS_BITMAP_KILL_SELECTION_ANTS();
+
+    p = BitmapInstOf(oself);
+    tg = p->VBI_transferGString;
+    p->VBI_transferGString = NullHandle;
+    if (tg) {
+	VisBitmapGetEditingGStatesParams gp;
+	VisBitmapEditBitmapParams ep;
+	EditingGStates eg;
+
+	GrDestroyGString(tg, NullHandle, GSKT_KILL_DATA);
+
+	/* an edit that nukes the path, with undo */
+	gp.VBGEGSP_requestor = oself;
+	gp.VBGEGSP_finishMsg = MSG_VIS_BITMAP_NOTIFY_CURRENT_EDIT_FINISHED;
+	gp.VBGEGSP_undoTitle = @undoTransferString;
+	@call oself::MSG_VIS_BITMAP_GET_EDITING_GSTATES(&eg, gp);
+
+	ep.VBEBP_token = eg.EGS_editID;
+	ep.VBEBP_ax = ep.VBEBP_bx = ep.VBEBP_cx = ep.VBEBP_dx =
+	    (word) INVALIDATE_ENTIRE_FATBITS_WINDOW;
+	ep.VBEBP_invalRect.R_left = ep.VBEBP_invalRect.R_top =
+	    ep.VBEBP_invalRect.R_right = ep.VBEBP_invalRect.R_bottom =
+	    INVALIDATE_ENTIRE_FATBITS_WINDOW;
+	ep.VBEBP_maskColor = C_BLACK;
+	ep.VBEBP_routine = HomeyDestroyPathCB;
+	ep.VBEBP_maskRoutine = HomeyDestroyPathCB;
+	@call oself::MSG_VIS_BITMAP_EDIT_BITMAP(ep);
+	@call oself::MSG_VIS_BITMAP_NOTIFY_CURRENT_EDIT_FINISHED(
+							eg.EGS_editID);
+	BitmapCloseEditCommon(oself);
+    }
+    @call oself::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+}
+
+/* a VM-based gstring in the clipboard file (size is not used) */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CREATE_SCRATCH_GSTRING
+{
+    ScratchGString sg;
+    word vmBlock;
+
+    (void) size;
+    sg.SGS_gstring = GrCreateGString(ClipboardGetClipboardFile(),
+				     GST_VMEM, &vmBlock);
+    sg.SGS_memhandle = NullHandle;
+    return sg;
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_BACKUP_GSTRING_TO_BITMAP
+{
+    (void) mem;
+    BitmapWriteGStringToBitmapCommon(source, dest);
+}
+
+/***********************************************************************
+ *		BitmapWriteGStringToBitmapCommon
+ ***********************************************************************
+ * See bitmapProto.goh.
+ */
+void
+BitmapWriteGStringToBitmapCommon(GStateHandle gstring,
+				 GStateHandle bitmapGState)
+{
+    GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+    if (SetBitmapMode(bitmapGState, BM_EDIT_MASK) & BM_EDIT_MASK) {
+	/* the gstring must not trash anything vital (the path) */
+	GrSaveState(bitmapGState);
+	BitmapDrawGStringToMask(bitmapGState, gstring, 0, 0);
+	GrRestoreState(bitmapGState);
+	GrSetBitmapMode(bitmapGState, 0, 0);
+	GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+    }
+    (void) GrDrawGString(bitmapGState, gstring, 0, 0, 0, NULL);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_MOUSE_MANAGER
+{
+    VisBitmapInstance *p = pself;
+
+    if (types == VBMMRT_GRAB_MOUSE) {
+	p->VBI_mouseGrab = p->VBI_tool;
+	VisGrabMouse(oself);
+    } else if (types == VBMMRT_RELEASE_MOUSE) {
+	p->VBI_mouseGrab = NullOptr;
+	VisReleaseMouse(oself);
+    } else {
+	EC_ERROR_IF(types != VBMMRT_SEND_ALL_PTR_EVENTS,
+		    BAD_MOUSE_MANAGER_REQUEST_TYPE);
+    }
+}
+
+/* a bitmap of the vis size if there is none, else the bitmap's upper
+ * left at the vis bounds' */
+@extern method VisBitmapClass, MSG_VIS_NOTIFY_GEOMETRY_VALID
+{
+    pself->VI_optFlags &= ~VOF_GEOMETRY_INVALID;
+    if (!pself->VBI_mainKit.VBK_bitmap) {
+	SizeAsDWord size = @call oself::MSG_VIS_GET_SIZE();
+
+	@call oself::MSG_VIS_BITMAP_CREATE_BITMAP(LOW_WORD(size),
+						  HIGH_WORD(size),
+						  NullHandle);
+    } else
+	@call oself::MSG_VIS_BITMAP_MOVE_INSIDE_VIS_BOUNDS(0, 0);
+}
+
+/* the asm's call of VBEBP_routine with ax..dx loaded */
+static void
+LoadParamsAndCallEditRoutine(GStateHandle gstate,
+			     const VisBitmapEditBitmapParams *params)
+{
+    params->VBEBP_routine(gstate, params->VBEBP_ax, params->VBEBP_bx,
+			  params->VBEBP_cx, params->VBEBP_dx);
+}
+
+/* fatbits invalidated by the edit's VBEBP_invalRect */
+static void
+VisBitmapInvalFatbits(optr oself, const VisBitmapEditBitmapParams *params)
+{
+    VisBitmapSendToVisFatbits(oself, MSG_VIS_FATBITS_INVALIDATE_RECTANGLE,
+			      params);
+}
+
+/* the feedback on the screen and, with fatbits, in the bitmap shown */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_DISPLAY_INTERACTIVE_FEEDBACK
+{
+    Boolean fatbits = VisBitmapCheckFatbitsActive(oself);
+    VisBitmapUndoFlags flags = pself->VBI_undoFlags;
+    GStateHandle gs = pself->VBI_screenGState;
+
+    if (gs)
+	LoadParamsAndCallEditRoutine(gs, &params);
+    if (!fatbits || (flags & VBUF_EXPOSED_HAPPENING))
+	return;
+    gs = @call oself::MSG_VIS_BITMAP_GET_INTERACTIVE_DISPLAY_GSTATE();
+    LoadParamsAndCallEditRoutine(gs, &params);
+    VisBitmapInvalFatbits(oself, &params);
+}
+
+/***********************************************************************
+ *		VisBitmapCheckFatbitsActive
+ ***********************************************************************
+ * See bitmapProto.goh.
+ */
+Boolean
+VisBitmapCheckFatbitsActive(optr oself)
+{
+    return (Boolean) (OptrToHandle(BitmapInstOf(oself)->VBI_fatbits) !=
+		      NullHandle);
+}
+
+/* the copied bitmap's gstate (ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT), else
+ * the main one */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_INTERACTIVE_DISPLAY_GSTATE
+{
+    VisBitmapDisplayKit *kit =
+	ObjVarFindData(oself, ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT);
+
+    if (kit)
+	return kit->VBDK_gstate;
+    return @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_GET_INTERACTIVE_DISPLAY_BITMAP
+{
+    VisBitmapDisplayKit *kit =
+	ObjVarFindData(oself, ATTR_BITMAP_INTERACTIVE_DISPLAY_KIT);
+
+    if (kit) {
+	retVal->VMB_vmBlock = kit->VBDK_bitmap;
+	retVal->VMB_vmFile = ClipboardGetClipboardFile();
+	return;
+    }
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(retVal);
+}
+
+/***********************************************************************
+ *		VisBitmapSendToVisFatbits
+ ***********************************************************************
+ * See bitmapProto.goh.  MSG_VIS_FATBITS_SET_VIS_BITMAP (with the
+ * VisBitmap, the asm's cx:dx) is sent too (VisBitmapGainedTargetExcl).
+ */
+void
+VisBitmapSendToVisFatbits(optr oself, Message msg,
+			  const VisBitmapEditBitmapParams *params)
+{
+    optr fat = BitmapInstOf(oself)->VBI_fatbits;
+
+    /* (the asm tested flags left by another instruction: it always
+     * sent, also to handle 0) */
+    if (!OptrToHandle(fat))
+	return;
+    switch (msg) {
+    case MSG_VIS_INVALIDATE:
+	@send fat::MSG_VIS_INVALIDATE();
+	break;
+    case MSG_VIS_FATBITS_INVALIDATE_RECTANGLE:
+	@send fat::MSG_VIS_FATBITS_INVALIDATE_RECTANGLE(*params);
+	break;
+    case MSG_VIS_FATBITS_SET_VIS_BITMAP:
+	@send fat::MSG_VIS_FATBITS_SET_VIS_BITMAP(oself);
+	break;
+    default:
+	EC_ERROR_IF(TRUE, -1);	/* not a message for the VisFatbits */
+	break;
+    }
+}
+
+/* the asm's EditMaskCommon: the routine into the mask in MM_SET, or
+ * MM_CLEAR for VBEBP_maskColor C_WHITE */
+static void
+EditMaskCommon(GStateHandle gstate, const VisBitmapEditBitmapParams *params)
+{
+    MixMode mm;
+
+    if (!(SetBitmapMode(gstate, BM_EDIT_MASK) & BM_EDIT_MASK))
+	return;
+    mm = GrGetMixMode(gstate);
+    GrSetMixMode(gstate, params->VBEBP_maskColor == C_WHITE ? MM_CLEAR :
+							      MM_SET);
+    LoadParamsAndCallEditRoutine(gstate, params);
+    GrSetBitmapMode(gstate, 0, 0);
+    GrSetMixMode(gstate, mm);
+}
+
+/* the edit into the screen, the bitmap (mask first) and the gstring */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_EDIT_BITMAP
+{
+    GStateHandle gstr = pself->VBI_editingKit.VBEK_gstring;
+    GStateHandle bm = pself->VBI_editingKit.VBEK_bitmap;
+    GStateHandle screen = pself->VBI_editingKit.VBEK_screen;
+
+    @call oself::MSG_VIS_BITMAP_MAKE_SURE_NO_SELECTION_ANTS();
+    LoadParamsAndCallEditRoutine(screen, &params);
+    if (bm) {
+	XYValueAsDWord pos = GrGetCurPos(bm);
+
+	EditMaskCommon(bm, &params);
+	GrMoveTo(bm, DWORD_X(pos), DWORD_Y(pos));
+	LoadParamsAndCallEditRoutine(bm, &params);
+    }
+    if (gstr)
+	LoadParamsAndCallEditRoutine(gstr, &params);
+    VisBitmapInvalFatbits(oself, &params);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_VIS_BOUNDS_MATCH_BITMAP_BOUNDS
+{
+    VisBitmapInstance *p;
+    XYValueAsDWord pos;
+    BitmapSize bs;
+
+    /* top, left of vis bounds and bitmap aligned */
+    pos = @call oself::MSG_VIS_GET_POSITION();
+    p = BitmapInstOf(oself);
+    @call oself::MSG_VIS_SET_POSITION(
+		(sword) (DWORD_X(pos) - p->VBI_bitmapToVisHOffset),
+		(sword) (DWORD_Y(pos) - p->VBI_bitmapToVisVOffset));
+    p = BitmapInstOf(oself);
+    p->VBI_bitmapToVisHOffset = 0;
+    p->VBI_bitmapToVisVOffset = 0;
+
+    @call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+    @call oself::MSG_VIS_SET_SIZE((sword) bs.BS_width,
+				  (sword) bs.BS_height);
+    @call oself::MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE();
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE
+{
+    VisBitmapInstance *p;
+    GStateHandle gs;
+
+    /* clean up anything we may have been using the gstate for */
+    @call oself::MSG_VIS_BITMAP_FORCE_CURRENT_EDIT_TO_FINISH();
+    @call oself::MSG_VIS_BITMAP_KILL_SELECTION_ANTS();
+    p = BitmapInstOf(oself);
+    gs = p->VBI_screenGState;
+    p->VBI_screenGState = NullHandle;
+    if (gs)
+	GrDestroyState(gs);
+}
+
+@extern method VisBitmapClass, MSG_VIS_BITMAP_BITMAP_BOUNDS_MATCH_VIS_BOUNDS
+{
+    VisBitmapInstance *p;
+    SizeAsDWord size;
+    RectAndGState nb;
+
+    size = @call oself::MSG_VIS_GET_SIZE();
+    p = BitmapInstOf(oself);
+    nb.RAG_rect.R_left = p->VBI_bitmapToVisHOffset;
+    nb.RAG_rect.R_right = (sword) (p->VBI_bitmapToVisHOffset +
+				   LOW_WORD(size));
+    nb.RAG_rect.R_top = p->VBI_bitmapToVisVOffset;
+    nb.RAG_rect.R_bottom = (sword) (p->VBI_bitmapToVisVOffset +
+				    HIGH_WORD(size));
+    nb.RAG_gstate = NullHandle;
+    @call oself::MSG_VIS_BITMAP_RESIZE_REAL_ESTATE(nb);
+
+    p = BitmapInstOf(oself);
+    p->VBI_bitmapToVisHOffset = 0;
+    p->VBI_bitmapToVisVOffset = 0;
+    /* a new screen gstate gets the proper clip rect */
+    @call oself::MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE();
+}
+
+/***********************************************************************
+ *		VisBitmapBecomeDormant
+ ***********************************************************************
+ * Everything for editing freed (backup thread, ants, fatbits, gstates,
+ * last edit, backup and transfer bitmaps), the bitmap compacted.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_BECOME_DORMANT
+{
+    VisBitmapInstance *p;
+    GStateHandle gs;
+    VMBlockHandle tb;
+    VMBitmap vb;
+    Boolean shouldCompact;
+
+    @call oself::MSG_VIS_BITMAP_FORCE_CURRENT_EDIT_TO_FINISH();
+    VisBitmapDetachBackupThread(oself);
+    @call oself::MSG_VIS_BITMAP_KILL_SELECTION_ANTS();
+
+    /* kill the fatbits window */
+    p = BitmapInstOf(oself);
+    if (OptrToHandle(p->VBI_fatbitsWindow)) {
+	optr win = p->VBI_fatbitsWindow;
+	optr fat = p->VBI_fatbits;
+
+	optr app = GeodeGetAppObject(NullHandle);
+
+	@call win::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	/* removed from the application (not marked dirty) */
+	@call app::MSG_GEN_REMOVE_CHILD(win, 0);
+	@send win::MSG_META_BLOCK_FREE();
+	@send fat::MSG_META_BLOCK_FREE();
+	p = BitmapInstOf(oself);
+	p->VBI_fatbitsWindow = NullOptr;
+	p->VBI_fatbits = NullOptr;
+    }
+
+    gs = VisBitmapGetLastEdit(oself);
+    if (gs)
+	GrDestroyGString(gs, NullHandle, GSKT_KILL_DATA);
+
+    DestroyBackupBitmap(oself);
+
+    p = BitmapInstOf(oself);
+    gs = p->VBI_mainKit.VBK_gstate;
+    p->VBI_mainKit.VBK_gstate = NullHandle;
+    if (gs)
+	GrDestroyState(gs);
+
+    @call oself::MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE();
+
+    p = BitmapInstOf(oself);
+    gs = p->VBI_transferGString;
+    p->VBI_transferGString = NullHandle;
+    if (gs)
+	GrDestroyGString(gs, NullHandle, GSKT_KILL_DATA);
+
+    p = BitmapInstOf(oself);
+    tb = p->VBI_transferBitmap;
+    p->VBI_transferBitmap = 0;
+    if (tb)
+	VMFreeVMChain(ClipboardGetClipboardFile(),
+		      VMCHAIN_MAKE_FROM_VM_BLOCK(tb));
+
+    /* compact the bitmap */
+    if (ObjVarFindData(oself, ATTR_BITMAP_DO_NOT_COMPACT_BITMAP))
+	return;
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    if (!vb.VMB_vmBlock)
+	return;
+    if (!CheckHugeArrayBitmapCompaction(vb.VMB_vmFile, vb.VMB_vmBlock,
+					&shouldCompact) || !shouldCompact)
+	return;
+    tb = GrCompactBitmap(vb.VMB_vmFile, vb.VMB_vmBlock, vb.VMB_vmFile);
+    VMFreeVMChain(vb.VMB_vmFile, VMCHAIN_MAKE_FROM_VM_BLOCK(vb.VMB_vmBlock));
+    ObjMarkDirty(oself);
+    BitmapInstOf(oself)->VBI_mainKit.VBK_bitmap = tb;
+}
+
+/***********************************************************************
+ *		VisBitmapDetachBackupThread
+ ***********************************************************************
+ * See bitmapProto.goh.
+ */
+void
+VisBitmapDetachBackupThread(optr oself)
+{
+    VisBitmapInstance *p = BitmapInstOf(oself);
+    ThreadHandle th = p->VBI_backupThread;
+
+    p->VBI_backupThread = NullHandle;
+    if (th)
+	@call ConstructOptr(th, 0)::MSG_META_DETACH(0, NullOptr);
+}
+
+/***********************************************************************
+ *		VisBitmapMoveInsideVisBounds
+ ***********************************************************************
+ * The bitmap moved within the vis bounds; it grows where vis bounds
+ * area outside it would show.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_MOVE_INSIDE_VIS_BOUNDS
+{
+    VisBitmapInstance *p = pself;
+    RectAndGState nb;
+    BitmapSize bs;
+    SizeAsDWord size;
+    sword right, bottom;
+
+    nb.RAG_rect.R_left = 0;
+    nb.RAG_rect.R_top = 0;
+    p->VBI_bitmapToVisHOffset = (word) (p->VBI_bitmapToVisHOffset - xpos);
+    p->VBI_bitmapToVisVOffset = (word) (p->VBI_bitmapToVisVOffset - ypos);
+
+    /* with invalid geometry just bail */
+    if (p->VI_optFlags & VOF_GEOMETRY_INVALID)
+	return;
+
+    /* the bitmap's left edge right of the vis left: more on the left */
+    if ((sword) p->VBI_bitmapToVisHOffset < 0) {
+	nb.RAG_rect.R_left = (sword) p->VBI_bitmapToVisHOffset;
+	p->VBI_bitmapToVisHOffset = 0;
+    }
+    /* its top below the vis top: more on the top */
+    if ((sword) p->VBI_bitmapToVisVOffset < 0) {
+	nb.RAG_rect.R_top = (sword) p->VBI_bitmapToVisVOffset;
+	p->VBI_bitmapToVisVOffset = 0;
+    }
+
+    @call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+    nb.RAG_rect.R_right = (sword) bs.BS_width;
+    nb.RAG_rect.R_bottom = (sword) bs.BS_height;
+
+    /* vis bounds + offset must not extend beyond the bitmap edges */
+    size = @call oself::MSG_VIS_GET_SIZE();
+    p = BitmapInstOf(oself);
+    right = (sword) (LOW_WORD(size) + p->VBI_bitmapToVisHOffset);
+    bottom = (sword) (HIGH_WORD(size) + p->VBI_bitmapToVisVOffset);
+
+    bottom = (sword) (bottom + nb.RAG_rect.R_top);
+    if (bottom > nb.RAG_rect.R_bottom)
+	nb.RAG_rect.R_bottom = bottom;
+    right = (sword) (right + nb.RAG_rect.R_left);
+    if (right > nb.RAG_rect.R_right)
+	nb.RAG_rect.R_right = right;
+
+    nb.RAG_gstate = NullHandle;
+    @call oself::MSG_VIS_BITMAP_RESIZE_REAL_ESTATE(nb);
+    /* a new screen gstate gets the proper clip rect */
+    @call oself::MSG_VIS_BITMAP_DESTROY_SCREEN_GSTATE();
+}
+
+/* the RectDWFixed's both corners at the point */
+static void
+BitmapInitRectDWFixedWithPointDWFixed(RectDWFixed *r, const PointDWFixed *pt)
+{
+    r->RDWF_left = pt->PDF_x;
+    r->RDWF_top = pt->PDF_y;
+    r->RDWF_right = pt->PDF_x;
+    r->RDWF_bottom = pt->PDF_y;
+}
+
+/* a < b as the asm's jldwf (signed integer, unsigned fraction) */
+static Boolean
+DWFLess(const DWFixed *a, const DWFixed *b)
+{
+    return (Boolean) (a->DWF_int < b->DWF_int ||
+		      (a->DWF_int == b->DWF_int && a->DWF_frac < b->DWF_frac));
+}
+
+/* the ordered RectDWFixed grown to include the point */
+static void
+BitmapCombineRectDWFixedWithPointDWFixed(RectDWFixed *r,
+					 const PointDWFixed *pt)
+{
+    if (DWFLess(&pt->PDF_x, &r->RDWF_left))
+	r->RDWF_left = pt->PDF_x;
+    else if (DWFLess(&r->RDWF_right, &pt->PDF_x))
+	r->RDWF_right = pt->PDF_x;
+    if (DWFLess(&pt->PDF_y, &r->RDWF_top))
+	r->RDWF_top = pt->PDF_y;
+    else if (DWFLess(&r->RDWF_bottom, &pt->PDF_y))
+	r->RDWF_bottom = pt->PDF_y;
+}
+
+/* the RectDWFixed around all four points */
+static void
+BitmapSetRectDWFixedFromFourPointDWFixeds(RectDWFixed *r,
+					  const FourPointDWFixeds *fp)
+{
+    BitmapInitRectDWFixedWithPointDWFixed(r, &fp->FPDF_TL);
+    BitmapCombineRectDWFixedWithPointDWFixed(r, &fp->FPDF_TR);
+    BitmapCombineRectDWFixedWithPointDWFixed(r, &fp->FPDF_BL);
+    BitmapCombineRectDWFixedWithPointDWFixed(r, &fp->FPDF_BR);
+}
+
+/* a corner of the bitmap (low words x, y) through the gstate */
+static void
+ContortPoint(GStateHandle gstate, word x, word y, PointDWFixed *out)
+{
+    out->PDF_x.DWF_int = (sdword) x;
+    out->PDF_x.DWF_frac = 0;
+    out->PDF_y.DWF_int = (sdword) y;
+    out->PDF_y.DWF_frac = 0;
+    GrTransformDWFixed(gstate, out);
+}
+
+/* the integer of a DWFixed, rounded (half up, as the asm's tst frac) */
+static sword
+ContortRound(const DWFixed *f)
+{
+    return (sword) ((word) f->DWF_int + ((f->DWF_frac & 0x8000) ? 1 : 0));
+}
+
+/***********************************************************************
+ *		VisBitmapContort
+ ***********************************************************************
+ * The bitmap drawn through the gstate into one of the bounds of its
+ * transformed rectangle.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_CONTORT
+{
+    BitmapSize bs;
+    FourPointDWFixeds tp;
+    RectDWFixed tr;
+    RectAndGState rag;
+
+    @call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+    ContortPoint(gstate, 0, 0, &tp.FPDF_TL);
+    ContortPoint(gstate, bs.BS_width, 0, &tp.FPDF_TR);
+    ContortPoint(gstate, bs.BS_width, bs.BS_height, &tp.FPDF_BR);
+    ContortPoint(gstate, 0, bs.BS_height, &tp.FPDF_BL);
+
+    /* the bounding rectangle of the transformed one */
+    BitmapSetRectDWFixedFromFourPointDWFixeds(&tr, &tp);
+    rag.RAG_rect.R_left = ContortRound(&tr.RDWF_left);
+    rag.RAG_rect.R_right = ContortRound(&tr.RDWF_right);
+    rag.RAG_rect.R_top = ContortRound(&tr.RDWF_top);
+    rag.RAG_rect.R_bottom = ContortRound(&tr.RDWF_bottom);
+    rag.RAG_gstate = gstate;
+    @call oself::MSG_VIS_BITMAP_RESIZE_REAL_ESTATE(rag);
+}
+
+/***********************************************************************
+ *		VisBitmapInitiateFatbits
+ ***********************************************************************
+ * The fatbits window (duplicated templates, added to the application)
+ * made if need be, told the VisBitmap, the location and the image bit
+ * size, and brought up.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_INITIATE_FATBITS
+{
+    VisBitmapInstance *p = pself;
+    optr fat;
+
+    if (!OptrToHandle(p->VBI_fatbits)) {
+	/* ants are not drawn into the bitmap without fatbits: kill and
+	 * spawn them (making the duplicate bitmap), only if there were
+	 * any */
+	Boolean hadAnts = (Boolean) (p->VBI_antTimer != NullHandle);
+	optr app;
+	ThreadHandle exec;
+	MemHandle viewBlock, contentBlock;
+	optr win;
+
+	@call oself::MSG_VIS_BITMAP_KILL_SELECTION_ANTS();
+
+	app = GeodeGetAppObject(NullHandle);
+	exec = (ThreadHandle) MemGetInfo(OptrToHandle(app),
+					 MGIT_EXEC_THREAD);
+	viewBlock = ObjDuplicateResource(OptrToHandle(@FatbitsWindow),
+					 NullHandle, exec);
+	win = ConstructOptr(viewBlock, OptrToChunk(@FatbitsWindow));
+	@send app::MSG_GEN_ADD_CHILD(win, CCO_LAST);
+
+	contentBlock = ObjDuplicateResource(OptrToHandle(@FatbitsContent),
+					    NullHandle, NullHandle);
+	@send ConstructOptr(viewBlock, OptrToChunk(@FatbitsView))::
+	    MSG_GEN_VIEW_SET_CONTENT(ConstructOptr(contentBlock,
+					OptrToChunk(@FatbitsContent)));
+	@send win::MSG_GEN_SET_USABLE(VUM_MANUAL);
+
+	p = BitmapInstOf(oself);
+	p->VBI_fatbits = ConstructOptr(contentBlock,
+				       OptrToChunk(@MrFatbits));
+	p->VBI_fatbitsWindow = win;
+
+	/* start the ants up again since we nuked 'em before */
+	if (hadAnts)
+	    @call oself::MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS();
+    }
+
+    fat = BitmapInstOf(oself)->VBI_fatbits;
+    @call fat::MSG_VIS_FATBITS_SET_VIS_BITMAP(oself);
+    @send fat::MSG_VIS_FATBITS_SET_IMPORTANT_LOCATION_AND_IMAGE_BIT_SIZE(
+					(sword) xpos, (sword) ypos, bitsize);
+    fat = BitmapInstOf(oself)->VBI_fatbitsWindow;
+    @send fat::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@extern method VisBitmapClass, MSG_META_FINAL_OBJ_FREE
+{
+    VMBitmap vb;
+
+    @call oself::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    if (vb.VMB_vmBlock)
+	VMFreeVMChain(vb.VMB_vmFile,
+		      VMCHAIN_MAKE_FROM_VM_BLOCK(vb.VMB_vmBlock));
+    @callsuper();
+}

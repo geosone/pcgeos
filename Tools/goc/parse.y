@@ -1183,6 +1183,12 @@ endcLine	:
 		      Output("%s=%d,",mptr->name,
 			     /* cast it so it makes them negative if they */
 			     /* are over 32768 				  */
+			     /* (COM_GCC: Message is 32 bits: the	  */
+			     /* number as it is, 0x8000 and up not	  */
+			     /* sign-extended)			  */
+			     compiler == COM_GCC ?
+			     (long)(unsigned short)
+			     mptr->data.symMessage.messageNumber :
 			     (long)(short)
 			     mptr->data.symMessage.messageNumber);
 		      enumValue = mptr->data.symMessage.messageNumber;

@@ -1,0 +1,158 @@
+/*
+ * bitmapUI.goc -- after bitmapUI.asm: the VisBitmap's notifications to
+ * the application's GCN lists (current tool, current format, select
+ * state), each a sharable data block (null to clear the status) sent
+ * through the process (MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST).
+ */
+@include "bitmapInt.goh"
+@include <Objects/gEditCC.goh>
+
+/* the asm's BB_TRUE (BooleanByte) */
+#define BB_TRUE ((byte) 0xff)
+
+/*
+ * VisBitmapUpdateControllerLow: the data block (0: none) as the status
+ * of the GCN list listType, notification notifType, sent by the process
+ * that owns the object's block; IGNORE_IF_STATUS_TRANSITIONING for a
+ * null block
+ */
+static void
+VisBitmapUpdateControllerLow(optr oself, MemHandle block, word listType,
+			     word notifType)
+{
+    EventHandle ev;
+    GCNListSendFlags flags;
+
+    /* one more reference while the event is made and sent */
+    MemIncRefCount(block);
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS, notifType, block);
+    flags = GCNLSF_SET_STATUS;
+    if (!block)
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send ConstructOptr(MemOwner(OptrToHandle(oself)), 0)::
+	MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(flags, ev, block, listType,
+					     MANUFACTURER_ID_GEOWORKS);
+    MemDecRefCount(block);
+}
+
+/* NewNotificationBlock: a locked, zeroed, sharable block of size bytes
+ * with a reference count of 1 (0: no memory) */
+static MemHandle
+NewNotificationBlock(word size, void **p)
+{
+    MemHandle mh;
+
+    mh = MemAlloc(size, HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT | HAF_LOCK);
+    if (!mh)
+	return 0;
+    *p = MemDeref(mh);
+    MemInitRefCount(mh, 1);
+    return mh;
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_NOTIFY_CURRENT_TOOL_CHANGE
+ ***********************************************************************
+ * The class of the current tool (none: a null status).
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_NOTIFY_CURRENT_TOOL_CHANGE
+{
+    optr tool = pself->VBI_tool;
+    MemHandle mh = 0;
+    ClassStruct *cls;
+    VisBitmapNotifyCurrentTool *n;
+
+    if (OptrToHandle(tool)) {
+	cls = @call tool::MSG_META_GET_CLASS();
+	mh = NewNotificationBlock(sizeof(VisBitmapNotifyCurrentTool),
+				  (void **) &n);
+	if (!mh)
+	    return;
+	n->VBNCT_toolClass = cls;
+	MemUnlock(mh);
+    }
+    VisBitmapUpdateControllerLow(oself, mh,
+			GAGCNLT_APP_TARGET_NOTIFY_BITMAP_CURRENT_TOOL_CHANGE,
+			GWNT_BITMAP_CURRENT_TOOL_CHANGE);
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE
+ ***********************************************************************
+ * Format, resolution and size in points (no height: a null status).
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE
+{
+    BitmapSize size;
+    MemHandle mh = 0;
+    VisBitmapNotifyCurrentFormat *n;
+    VisBitmapInstance *bi;
+
+    @call oself::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&size);
+    if (size.BS_height) {
+	mh = NewNotificationBlock(sizeof(VisBitmapNotifyCurrentFormat),
+				  (void **) &n);
+	if (!mh)
+	    return;
+	n->VBNCF_width = size.BS_width;
+	n->VBNCF_height = size.BS_height;
+	bi = BitmapInstOf(oself);
+	n->VBNCF_format = bi->VBI_bmFormat;
+	n->VBNCF_xdpi = bi->VBI_xResolution;
+	n->VBNCF_ydpi = bi->VBI_yResolution;
+	MemUnlock(mh);
+    }
+    VisBitmapUpdateControllerLow(oself, mh,
+			GAGCNLT_APP_TARGET_NOTIFY_BITMAP_CURRENT_FORMAT_CHANGE,
+			GWNT_BITMAP_CURRENT_FORMAT_CHANGE);
+}
+
+/***********************************************************************
+ *		MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE
+ ***********************************************************************
+ * No main gstate: a null status.  Clipboardable and deletable if the
+ * ants march over a path of the main gstate; pasteable if the normal
+ * transfer item has a CIF_GRAPHICS_STRING; select all always.
+ */
+@extern method VisBitmapClass, MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE
+{
+    GStateHandle gstate;
+    MemHandle mh = 0;
+    NotifySelectStateChange *n;
+    ClipboardQueryArgs qa;
+    byte b;
+
+    gstate = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    if (gstate) {
+	mh = NewNotificationBlock(sizeof(NotifySelectStateChange),
+				  (void **) &n);
+	if (!mh)
+	    return;
+
+	/* no ants, not clipboardable */
+	b = 0;
+	if (BitmapInstOf(oself)->VBI_antTimer &&
+	    GrTestPath(gstate, GPT_CURRENT))
+	    b = BB_TRUE;
+	n->NSSC_selectionType = SDT_GRAPHICS;
+	n->NSSC_selectAllAvailable = BB_TRUE;
+	n->NSSC_clipboardableSelection = b;
+	n->NSSC_deleteableSelection = b;
+
+	/* not pasteable unless the item has a gstring */
+	b = 0;
+	ClipboardQueryItem(0, &qa);
+	if (qa.CQA_numFormats &&
+	    !ClipboardTestItemFormat(qa.CQA_header,
+			FormatIDFromManufacturerAndType(
+			    MANUFACTURER_ID_GEOWORKS, CIF_GRAPHICS_STRING)))
+	    b = BB_TRUE;
+	n->NSSC_pasteable = b;
+	ClipboardDoneWithItem(qa.CQA_header);
+	MemUnlock(mh);
+    }
+    VisBitmapUpdateControllerLow(oself, mh,
+			GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE,
+			GWNT_SELECT_STATE_CHANGE);
+}

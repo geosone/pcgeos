@@ -1,0 +1,300 @@
+/*
+ * mainThread.goc -- after mainThread.asm: thread management.  An
+ * Import/ExportControl asks for a thread (SpawnThread); the thread is
+ * created and entered in the thread list impex keeps (application
+ * process, thread, ImpexThreadInfo), then sent MSG_ITP_IMPORT or
+ * MSG_ITP_EXPORT.  The thread ends with MSG_META_DETACH, sent by itself
+ * when it is done or for every thread of an application that exits
+ * (ImpexThreadListAppExiting, which also raises the detach count of the
+ * controller so it waits for the thread's MSG_META_ACK).  The detaches
+ * of ImportExportClass are in UI/uiImportExport.goc.
+ */
+@include "impexInt.goh"
+
+/***********************************************************************
+ *		Lower-level routines
+ ***********************************************************************/
+
+/* ThreadListPLock: lock and own the thread list */
+static ThreadListHeader *
+ThreadListPLock(void)
+{
+    EC_ERROR_IF(!threadList, IMPEX_THREAD_LIST_HANDLE_MUST_EXIST_TO_UNLOCK);
+    return MemPLock(threadList);
+}
+
+/* ThreadListUnlockV: unlock and release the thread list */
+static void
+ThreadListUnlockV(ThreadListHeader *tlh)
+{
+    EC_ERROR_IF(!tlh->TLH_handle,
+		IMPEX_THREAD_LIST_HANDLE_MUST_EXIST_TO_UNLOCK);
+    MemUnlockV(tlh->TLH_handle);
+}
+
+/* the data of the enumeration callbacks (the asm's registers) */
+typedef struct {
+    ThreadHandle	TLED_thread;	/* EnumByThreadHandle: bx */
+    GeodeHandle		TLED_appProcess; /* EnumAppExiting: bx */
+    optr		TLED_object;	/* EnumAppExiting: dx:bp */
+} ThreadListEnumData;
+
+/* a callback: TRUE (the asm: carry set) to stop the enumeration */
+typedef Boolean ThreadListEnumCallback(ThreadListEntry *tle,
+				       ThreadListEnumData *data);
+
+/*
+ * ThreadListEnum: call the callback for every entry until it returns
+ * TRUE.  Return: the entry it accepted, NULL if none (the asm: carry
+ * set).  The callback may not add or delete entries.
+ */
+static ThreadListEntry *
+ThreadListEnum(ThreadListHeader *tlh, ThreadListEnumCallback *callback,
+	       ThreadListEnumData *data)
+{
+    word off;
+    ThreadListEntry *tle;
+
+    for (off = sizeof(ThreadListHeader); off < tlh->TLH_size;
+	 off += sizeof(ThreadListEntry)) {
+	tle = (ThreadListEntry *) ((byte *) tlh + off);
+	if (callback(tle, data))
+	    return tle;			/* if carry = set, accept */
+    }
+    return NULL;
+}
+
+/* EnumByThreadHandle: TRUE if the entry is of the thread searched for */
+static Boolean
+EnumByThreadHandle(ThreadListEntry *tle, ThreadListEnumData *data)
+{
+    return tle->TLE_threadHandle == data->TLED_thread;
+}
+
+/*
+ * EnumAppExiting: an application is exiting, so all of the threads run
+ * by it are told to exit (once: not if the thread is detaching
+ * already), and the detach count of the detaching object goes up per
+ * thread.  Always FALSE (continue).
+ *
+ * Port32: only the threads of the detaching object (ITI_impexOD).  The
+ * asm took every thread of the application for each Import/Export-
+ * Control that detached: with both controllers in an application, a
+ * thread was told twice (or once, and both counts went up), but it
+ * acks only one object, and the other one never finished detaching.
+ */
+static Boolean
+EnumAppExiting(ThreadListEntry *tle, ThreadListEnumData *data)
+{
+    ImpexThreadInfo *iti;
+    MemHandle info;
+
+    if (data->TLED_appProcess != tle->TLE_appProcess)
+	return FALSE;
+    info = tle->TLE_threadInfo;
+    iti = ImpexThreadInfoPLock(info);
+    if (iti->ITI_impexOD != data->TLED_object) {
+	ImpexThreadInfoUnlockV(iti);	/* another controller's */
+	return FALSE;
+    }
+    iti->ITI_state |= ITS_APP_DETACHING;
+    if (!(iti->ITI_state & ITS_THREAD_DETACHING)) {
+	/* (the handle does not fit the word: ITPDetach looks the
+	 * info up in the thread list) */
+	@send ,forceQueue,insertAtFront
+	    ConstructOptr(tle->TLE_threadHandle, 0)::
+	    MSG_META_DETACH((word) info, data->TLED_object);
+    }
+    ObjIncDetach(data->TLED_object);	/* increment detach count */
+    ImpexThreadInfoUnlockV(iti);
+    return FALSE;
+}
+
+/*
+ * ThreadListAddEntry: an empty entry (thread handle 0), or a new one at
+ * the end.  The block may move: *tlhp is the new pointer.
+ */
+static ThreadListEntry *
+ThreadListAddEntry(ThreadListHeader **tlhp)
+{
+    ThreadListHeader *tlh = *tlhp;
+    ThreadListEnumData data;
+    ThreadListEntry *tle;
+    MemHandle mh;
+    word off;
+
+    data.TLED_thread = 0;
+    tle = ThreadListEnum(tlh, EnumByThreadHandle, &data);
+    if (tle)
+	return tle;
+    /* none found, so append to end */
+    off = tlh->TLH_size;
+    tlh->TLH_size = (word) (off + sizeof(ThreadListEntry));
+    mh = tlh->TLH_handle;
+    (void) MemReAlloc(mh, tlh->TLH_size, HAF_NO_ERR);
+    tlh = MemDeref(mh);
+    *tlhp = tlh;
+    return (ThreadListEntry *) ((byte *) tlh + off);
+}
+
+/*
+ * ThreadListDeleteEntry: mark the entry as unused rather than shrinking
+ * the block: it only grows as large as the largest number of
+ * import/exports that occur simultaneously
+ */
+static void
+ThreadListDeleteEntry(ThreadListEntry *tle)
+{
+    tle->TLE_appProcess = 0;
+    tle->TLE_threadHandle = 0;
+    tle->TLE_threadInfo = 0;
+}
+
+/***********************************************************************
+ *		ImpexThreadCreated
+ ***********************************************************************
+ * SYNOPSIS:	Note that an import/export thread has been created
+ ***********************************************************************/
+static void
+ImpexThreadCreated(ThreadHandle thread, GeodeHandle appProcess,
+		   MemHandle threadInfo)
+{
+    ThreadListHeader *tlh = ThreadListPLock();
+    ThreadListEntry *tle = ThreadListAddEntry(&tlh);
+
+    tle->TLE_appProcess = appProcess;
+    tle->TLE_threadInfo = threadInfo;
+    tle->TLE_threadHandle = thread;
+    ThreadListUnlockV(tlh);
+}
+
+/***********************************************************************
+ *		ImpexThreadDeleted
+ ***********************************************************************
+ * SYNOPSIS:	Note that an Impex thread has been deleted: remove its
+ *		entry from the thread list
+ * RETURN:	Port32: the ImpexThreadInfo of the entry (0 if none)
+ ***********************************************************************/
+static MemHandle
+ImpexThreadDeleted(ThreadHandle thread)
+{
+    ThreadListHeader *tlh = ThreadListPLock();
+    ThreadListEnumData data;
+    ThreadListEntry *tle;
+    MemHandle info = 0;
+
+    data.TLED_thread = thread;
+    tle = ThreadListEnum(tlh, EnumByThreadHandle, &data);
+    if (tle) {
+	info = tle->TLE_threadInfo;
+	ThreadListDeleteEntry(tle);	/* remove the entry */
+    }
+    ThreadListUnlockV(tlh);
+    return info;
+}
+
+/***********************************************************************
+ *		SpawnThread
+ ***********************************************************************
+ * SYNOPSIS:	Spawn an ImpexThreadProcessClass thread for either
+ *		export or import
+ * CALLED BY:	ImportControlImport, ExportControlExport
+ * STRATEGY:	MSG_PROCESS_CREATE_EVENT_THREAD is a call, so the new
+ *		thread is attached to its own event queue and ready to
+ *		receive messages when it returns.  The thread goes into
+ *		the thread list; the ImpexThreadInfo holds everything
+ *		the thread needs to do its job.
+ ***********************************************************************/
+void
+SpawnThread(MemHandle threadInfo, Message msg, MemHandle objBlock)
+{
+    ImpexThreadInfo *iti;
+    GeodeHandle appProcess;
+    ThreadHandle thread = 0;
+    Boolean err;
+    optr oself;
+
+    iti = MemLock(threadInfo);
+    InputIgnore(iti);
+    MemUnlock(threadInfo);		/* unlock the Info first */
+    appProcess = MemOwner(objBlock);	/* application's process */
+
+    /*
+     * ProcessClass's handler, run by this thread (the asm's
+     * ObjCallClassNoLock on the application's process).  The thread
+     * belongs to the owner of the current thread, the application's
+     * UI thread: its process.
+     */
+    oself = ConstructOptr(appProcess, 0);
+    err = @callsuper oself::ImpexThreadProcessClass::
+	MSG_PROCESS_CREATE_EVENT_THREAD(&thread,
+		(ClassStruct *) &ImpexThreadProcessClass,
+		IMPEX_THREAD_STACK_SIZE);
+    if (err || !thread) {
+	/* report error in spawning */
+	iti = ImpexThreadInfoPLock(threadInfo);
+	(void) DisplayErrorAndBlock(iti, IE_COULD_NOT_SPAWN_THREAD, NULL,
+				    NULL);
+	CleanUpImpexThreadInfo(iti);
+	ImpexThreadInfoUnlockV(iti);
+	MemFree(threadInfo);		/* free the ThreadInfo */
+	return;
+    }
+    ImpexThreadCreated(thread, appProcess, threadInfo);
+    @send {MSG_ITP_IMPORT} ConstructOptr(thread, 0)::msg(threadInfo);
+}
+
+/***********************************************************************
+ *		ImpexThreadListAppExiting
+ ***********************************************************************
+ * SYNOPSIS:	Tell all import/export threads run by an application that
+ *		they need to exit
+ * CALLED BY:	ImportExportDetach
+ * STRATEGY:	For each active thread owned by the application that is
+ *		detaching, MSG_META_DETACH tells it to clean up and exit.
+ *		If the thread is already exiting, another DETACH is *not*
+ *		sent out, but the detach count of the object *is*
+ *		incremented.
+ ***********************************************************************/
+void
+ImpexThreadListAppExiting(optr impexObj)
+{
+    ThreadListEnumData data;
+    ThreadListHeader *tlh;
+
+    data.TLED_thread = 0;
+    data.TLED_appProcess = MemOwner(OptrToHandle(impexObj));
+    data.TLED_object = impexObj;
+    tlh = ThreadListPLock();
+    (void) ThreadListEnum(tlh, EnumAppExiting, &data);
+    ThreadListUnlockV(tlh);
+}
+
+/***********************************************************************
+ *		ITPDetach -- MSG_META_DETACH for ImpexThreadProcessClass
+ ***********************************************************************
+ * SYNOPSIS:	Free all data structures as we're being destroyed, then
+ *		let ProcessClass end the thread; its ack to caller (the
+ *		Import/ExportControl) carries the ImpexThreadState.
+ * PASS:	callerID = the ImpexThreadInfo (cut to 16 bits: not used,
+ *		the thread list has the handle), caller = ITI_impexOD
+ ***********************************************************************/
+@extern method ImpexThreadProcessClass, MSG_META_DETACH
+{
+    ImpexThreadInfo *iti;
+    ImpexThreadState state = 0;
+    MemHandle info;
+
+    (void) callerID;
+    /* remove from the thread list */
+    info = ImpexThreadDeleted(GetCurrentThreadHandle());
+    if (info) {
+	iti = ImpexThreadInfoPLock(info);
+	CleanUpImpexThreadInfo(iti);
+	state = iti->ITI_state;		/* ImpexThreadState => CL */
+	ImpexThreadInfoUnlockV(iti);
+	MemFree(info);			/* free the ImpexThreadInfo block */
+    }
+    @callsuper oself::ImpexThreadProcessClass::MSG_META_DETACH((word) state,
+								caller);
+}

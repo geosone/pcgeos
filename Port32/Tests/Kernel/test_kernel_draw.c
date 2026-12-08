@@ -92,6 +92,7 @@ static char top[260], sep = '/';
 #define GREEN	0x00ff00UL
 #define BLUE	0x0000ffUL
 #define BLACK	0x000000UL
+#define MONO_BLACK 0x01000000UL	/* GrGetPoint: black, the bit 1 in ah */
 
 static void Put(const char *rel, const void *data, unsigned long size)
 {
@@ -1158,13 +1159,14 @@ int main(int argc, char **argv)
 		MemFree(gb);
 	}
 
-	/* 4 bits: palette indices */
+	/* 4 bits: palette indices (GrGetPoint: the index in the high byte,
+	 * as RGBColorAsDWord in GRGETPOINT) */
 	b4 = GrCreateBitmap(BMF_4BIT, 20, 10, vm, 0, &g4);
 	SetCol(g4, 0x0000aaUL);			/* C_BLUE */
 	GrFillRect(g4, 0, 0, 7, 10);
-	CHECK(GrGetPoint(g4, 0, 0) == 0xaa0000UL &&
-	      GrGetPoint(g4, 6, 9) == 0xaa0000UL &&
-	      GrGetPoint(g4, 7, 0) == 0xffffffUL);
+	CHECK(GrGetPoint(g4, 0, 0) == 0x01aa0000UL &&
+	      GrGetPoint(g4, 6, 9) == 0x01aa0000UL &&
+	      GrGetPoint(g4, 7, 0) == 0x0fffffffUL);
 	GrDrawHugeBitmap(g, 2, 40, vm, b4);
 	CHECK(Pixel(22, 60) == 0x0000aaUL && Pixel(28, 69) == 0x0000aaUL &&
 	      Pixel(29, 60) == WHITE);
@@ -1180,17 +1182,17 @@ int main(int argc, char **argv)
 	    q[6] = 0; q[7] = 0xaa; q[8] = 0;		/* C_GREEN */
 	    q[9] = 0xf0; q[10] = 0x50; q[11] = 0x50;	/* near C_LIGHT_RED */
 	    GrDrawBitmap(g4, 10, 2, &c24.b, NULL);
-	    CHECK(GrGetPoint(g4, 10, 2) == 0xaa0000UL &&
-		  GrGetPoint(g4, 11, 2) == 0xffffffUL &&
-		  GrGetPoint(g4, 12, 2) == 0x00aa00UL &&
-		  GrGetPoint(g4, 13, 2) == 0x5555ffUL);
+	    CHECK(GrGetPoint(g4, 10, 2) == 0x01aa0000UL &&
+		  GrGetPoint(g4, 11, 2) == 0x0fffffffUL &&
+		  GrGetPoint(g4, 12, 2) == 0x0200aa00UL &&
+		  GrGetPoint(g4, 13, 2) == 0x0c5555ffUL);
 	    c8.b.B_width = 4; c8.b.B_height = 1;
 	    c8.b.B_compact = BMC_UNCOMPACTED; c8.b.B_type = BMF_8BIT;
 	    c8.raw[6] = 4; c8.raw[7] = 15; c8.raw[8] = 2; c8.raw[9] = 0;
 	    GrDrawBitmap(g4, 10, 4, &c8.b, NULL);
-	    CHECK(GrGetPoint(g4, 10, 4) == 0x0000aaUL &&
-		  GrGetPoint(g4, 11, 4) == 0xffffffUL &&
-		  GrGetPoint(g4, 12, 4) == 0x00aa00UL &&
+	    CHECK(GrGetPoint(g4, 10, 4) == 0x040000aaUL &&
+		  GrGetPoint(g4, 11, 4) == 0x0fffffffUL &&
+		  GrGetPoint(g4, 12, 4) == 0x0200aa00UL &&
 		  GrGetPoint(g4, 13, 4) == 0);
 	}
 	GrDestroyBitmap(g4, BMD_KILL_DATA);
@@ -1212,11 +1214,11 @@ int main(int argc, char **argv)
 
 	    GrSetAreaColor(g8, CF_INDEX, 5, 0, 0);
 	    GrFillRect(g8, 0, 0, 4, 2);
-	    CHECK(GrGetPoint(g8, 0, 0) == 0xaa00aaUL);	/* C_VIOLET */
+	    CHECK(GrGetPoint(g8, 0, 0) == 0x05aa00aaUL);	/* C_VIOLET */
 	    CHECK(GrCreatePalette(g8) != 0);
 	    GrSetPaletteEntry(g8, 5, 0x10, 0x20, 0x30);
 	    WinRealizePalette(w8);
-	    CHECK(GrGetPoint(g8, 1, 1) == 0x302010UL);
+	    CHECK(GrGetPoint(g8, 1, 1) == 0x05302010UL);
 	    HugeArrayLockDir(vm, b8, &dir);
 	    c = &((EditableBitmap *) dir)->EB_bm;
 	    pe = (const byte *) c + c->CB_palette;
@@ -1243,14 +1245,17 @@ int main(int argc, char **argv)
 	bm = GrCreateBitmap(BMF_MONO | BMT_MASK, 16, 16, vm, 0, &gm);
 	SetCol(gm, BLACK);
 	GrFillRect(gm, 2, 2, 6, 6);
-	CHECK(GrGetPoint(gm, 2, 2) == 0 && GrGetPoint(gm, 6, 6) == 0xffffffUL);
+	/* (monochrome: the bit in the high byte, 1 black) */
+	CHECK(GrGetPoint(gm, 2, 2) == MONO_BLACK &&
+	      GrGetPoint(gm, 6, 6) == 0xffffffUL);
 	GrSetBitmapMode(gm, BM_EDIT_MASK, 0);
 	CHECK(GrGetBitmapMode(gm) == BM_EDIT_MASK);
 	CHECK(GrGetPoint(gm, 0, 0) == 0xffffffUL);	/* the mask: clear */
 	GrFillRect(gm, 0, 0, 4, 4);
-	CHECK(GrGetPoint(gm, 3, 3) == 0 && GrGetPoint(gm, 4, 4) == 0xffffffUL);
+	CHECK(GrGetPoint(gm, 3, 3) == MONO_BLACK &&
+	      GrGetPoint(gm, 4, 4) == 0xffffffUL);
 	GrSetBitmapMode(gm, 0, 0);
-	CHECK(GrGetPoint(gm, 4, 4) == 0);		/* the data again */
+	CHECK(GrGetPoint(gm, 4, 4) == MONO_BLACK);	/* the data again */
 	SetCol(g, BLUE);
 	GrFillRect(g, 40, 2, 60, 22);
 	SetCol(g, BLACK);
@@ -1270,12 +1275,14 @@ int main(int argc, char **argv)
 			   xx < 2 ? 0 : xx < 4 ? 0xff : 0x80, 3);
 	    GrSetBitmapMode(gm, 0, 0);
 	    GrDrawBitmap(gm, 8, 8, &cm.b, NULL);
-	    CHECK(GrGetPoint(gm, 8, 8) == 0 && GrGetPoint(gm, 9, 15) == 0 &&
+	    CHECK(GrGetPoint(gm, 8, 8) == MONO_BLACK &&
+		  GrGetPoint(gm, 9, 15) == MONO_BLACK &&
 		  GrGetPoint(gm, 10, 8) == 0xffffffUL &&
 		  GrGetPoint(gm, 11, 15) == 0xffffffUL);
 	    for (yy = 8; yy < 16; yy++)
 		for (xx = 12; xx < 16; xx++)
-		    black += GrGetPoint(gm, (sword) xx, (sword) yy) == 0;
+		    black += GrGetPoint(gm, (sword) xx, (sword) yy) ==
+			     MONO_BLACK;
 	    CHECK(black >= 10 && black <= 22);
 	}
 	GrDestroyBitmap(gm, BMD_KILL_DATA);

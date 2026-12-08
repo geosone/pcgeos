@@ -4,6 +4,7 @@
  */
 #include "graphicsInt.h"
 #include <stdlib.h>
+#include <hugearr.h>
 
 /* SliceToString: the bytes of a bitmap (its first slice) as a graphics
  * string keeps it, the header, a complex bitmap's palette and the data
@@ -88,6 +89,116 @@ Boolean BitmapToString(GStateHandle gstate, byte op, Boolean atCP,
 	    break;
 	RecordSlice(gstring, bm);
     }
+    return TRUE;
+}
+
+/* WriteHugeArraySlice: the scan lines of one block of the huge array
+ * from scan line *start on as a GSE_BITMAP_SLICE element: the size,
+ * the CBitmap (CB_data right after it), the data; *start moved on */
+static Boolean HugeSlice(Handle gstring, VMFileHandle file,
+			 VMBlockHandle block, CBitmap *cbm, word scanSize)
+{
+    void *elem, *p;
+    word size, n, total, i;
+    byte *e;
+    Boolean ok;
+
+    n = (word) HugeArrayLock(file, block, cbm->CB_startScan, &elem, &size);
+    if (!n || !elem)
+	return FALSE;
+    if (scanSize)
+	total = (word) (n * scanSize);
+    else {			/* compacted: the sizes of its scan lines */
+	total = size;
+	p = elem;
+	for (i = 1; i < n; i++) {
+	    word s2;
+	    (void) HugeArrayNext(&p, &s2);
+	    total = (word) (total + s2);
+	}
+	HugeArrayUnlock(p);
+	n = (word) HugeArrayLock(file, block, cbm->CB_startScan, &elem,
+				 &size);
+    }
+    cbm->CB_numScans = n;
+    cbm->CB_data = sizeof(CBitmap);
+    e = malloc((size_t) total + sizeof(CBitmap) + 3);
+    ok = (Boolean) (e != NULL);
+    if (ok) {
+	word all = (word) (total + sizeof(CBitmap));
+	e[0] = GSE_BITMAP_SLICE;
+	e[1] = (byte) all;
+	e[2] = (byte) (all >> 8);
+	memcpy(e + 3, cbm, sizeof(CBitmap));
+	memcpy(e + 3 + sizeof(CBitmap), elem, total);
+	(void) GrGSStore(gstring, e, (word) (all + 3));
+	free(e);
+    }
+    HugeArrayUnlock(elem);
+    cbm->CB_startScan = (word) (cbm->CB_startScan + n);
+    return ok;
+}
+
+/* HugeBitmapToString: a huge bitmap as a bitmap element at x, y (or at
+ * the pen: atCP) of no scan lines, its CBitmap (not huge) and palette,
+ * then each block of the huge array as a GSE_BITMAP_SLICE element; TRUE
+ * if the GState writes a graphics string */
+Boolean HugeBitmapToString(GStateHandle gstate, byte op, Boolean atCP,
+			   sword x, sword y, VMFileHandle file,
+			   VMBlockHandle block)
+{
+    Handle gstring = GrGStringOf(gstate);
+    const HugeArrayDirectory *dir;
+    const CBitmap *src;
+    CBitmap cbm;
+    word scanSize, pal = 0, n;
+    const byte *palette = NULL;
+    byte *e;
+    void *d;
+
+    if (!gstring)
+	return FALSE;
+    HugeArrayLockDir(file, block, &d);
+    dir = d;
+    scanSize = dir->HAD_size;
+    src = (const CBitmap *) ((const byte *) dir +
+			     sizeof(HugeArrayDirectory));
+    cbm = *src;
+    cbm.CB_simple.B_type &= (byte) ~BMT_HUGE;
+    cbm.CB_startScan = 0;
+    cbm.CB_numScans = 0;
+    cbm.CB_palette = sizeof(CBitmap);
+    if (cbm.CB_simple.B_type & BMT_PALETTE) {
+	palette = (const byte *) src + src->CB_palette;
+	pal = (word) (2 + 3 * (palette[0] | (palette[1] << 8)));
+    }
+    n = (word) (sizeof(CBitmap) + pal);
+    e = malloc((size_t) n + 7);
+    if (e) {
+	word off = atCP ? 1 : 5;
+	e[0] = op;
+	if (!atCP) {
+	    e[1] = (byte) x;
+	    e[2] = (byte) ((word) x >> 8);
+	    e[3] = (byte) y;
+	    e[4] = (byte) ((word) y >> 8);
+	}
+	e[off] = (byte) n;
+	e[off + 1] = (byte) (n >> 8);
+	memcpy(e + off + 2, &cbm, sizeof(CBitmap));
+	if (pal)
+	    memcpy(e + off + 2 + sizeof(CBitmap), palette, pal);
+	(void) GrGSStore(gstring, e, (word) (off + 2 + n));
+	free(e);
+    }
+    HugeArrayUnlockDir(d);
+    if (!e)
+	return TRUE;
+    /* the slices after it: no palette */
+    cbm.CB_simple.B_type &= (byte) ~BMT_PALETTE;
+    while (cbm.CB_startScan < cbm.CB_simple.B_height)
+	if (!HugeSlice(gstring, file, block, &cbm, scanSize))
+	    break;
     return TRUE;
 }
 

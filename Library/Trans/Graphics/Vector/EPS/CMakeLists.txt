@@ -41,4 +41,6 @@ geos_get_sources(_eps_c eps)
 # where the geode is)
 geos_geode(eps ${_eps_c} ${_eps_strings} ${_eps_fonts}
            GP eps32.gp REV eps.rev
+           # (local.mk: PROTOCONST = XLATLIB, the protocol of xlatLib.h)
+           PROTOCOL 4.0
            INCLUDES ${_eps}/Export ${CMAKE_CURRENT_BINARY_DIR})

@@ -18,10 +18,12 @@ add_subdirectory(Cell)
 add_subdirectory(Parse)
 add_subdirectory(SSMeta)
 add_subdirectory(Spline)
+add_subdirectory(Bitmap)
+add_subdirectory(Impex)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in
 # C yet; those in C add their own.
-foreach(_art AccPnt Bitmap Chart ConView GrObj IDialC ParentC Pref
+foreach(_art AccPnt Chart ConView GrObj IDialC ParentC Pref
              Pref/HPrefCN Pref/Prefbg Pref/Prefint Pref/Prefintl
              Pref/Prefkbd Pref/Preflang Pref/Preflf Pref/Preflink Pref/Preflo
              Pref/Preflvl Pref/Prefmous Pref/Prefos Pref/PrefPntC Pref/Prefsnd

@@ -158,6 +158,9 @@ void VidDevScreen(Boolean on);			/* SCREEN_ON/OFF */
 void VidDevFillRect(sword left, sword top, sword right, sword bottom,
 		    const VidDrawState *ds);
 dword VidDevGetPixel(sword x, sword y);		/* 0x00RRGGBB */
+/* its raw value (VidGetPixel's ah): the palette index, the bit of a
+ * monochrome bitmap or mask; 0 on a 24-bit device */
+byte VidDevGetPixelRaw(sword x, sword y);
 /* a pixel with a mix mode, within the screen or not */
 void VidDevPutPixel(sword x, sword y, dword color, MixMode mix);
 /* n pixels of line sy from sx to line dy at dx; overlapping is fine */

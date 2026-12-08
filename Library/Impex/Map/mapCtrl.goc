@@ -1,0 +1,818 @@
+/*
+ * mapCtrl.goc -- after mapCtrl.asm: ImpexMapControlClass, the controller
+ * that maps the fields of the source (a file being imported, or the
+ * application's data being exported) to the fields of the destination.
+ * Its three dynamic lists show the source fields, the destination
+ * fields and the map ("source -> dest"); the map is a chunk array of
+ * ChunkMapList in the map list block (IMCI_mapListBlock) that the
+ * database translation library takes with MSG_IMC_MAP_GET_MAP_DATA.
+ * The field names come from the notification blocks of the application
+ * (GWNT_MAP_APP_CHANGE, IMCI_dataBlock1) and of the library
+ * (GWNT_MAP_LIBRARY_CHANGE, IMCI_dataBlock2); all these blocks are
+ * memory only (host layout).
+ */
+@include "impexInt.goh"
+@include "impexObjs.goh"
+@include "impexMapObjs.goh"
+
+/* size of the buffer for a default field name ("Field     ",
+ * "Column     " of ControllerStrings, with the number) */
+#define IMC_DEFAULT_NAME_SIZE	32
+
+/* the instance data of the controller (ObjDerefGen: the master part) */
+#define IMCDeref(o)	((ImpexMapControlInstance *) ObjDerefGen(o))
+
+static MemHandle CreateMapListBlock(MemHandle mapListBlock);
+static void ImpexShowError(optr oself, ImpexError error);
+static Boolean AddMapListEntry(optr oself, word source, word dest,
+			       ImpexError *error);
+static void DeleteMapListEntry(optr oself, word item);
+
+/***********************************************************************
+ *		ImpexMapControlGetInfo
+ ***********************************************************************/
+
+static const GCNListType IMC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_APP_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_LIBRARY_CHANGE }
+};
+
+static const NotificationType IMC_notifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_MAP_APP_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_MAP_LIBRARY_CHANGE }
+};
+
+static GenControlChildInfo IMC_childList[1];
+static GenControlFeaturesInfo IMC_featuresList[1];
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    IMC_childList[0].GCCI_object = OptrToChunk(@ImpexMapControlBox);
+    IMC_childList[0].GCCI_featureMask = IMCF_MAP;
+    IMC_childList[0].GCCI_flags = GCCF_ALWAYS_ADD;
+    IMC_featuresList[0].GCFI_object = OptrToChunk(@ImpexMapControlBox);
+    IMC_featuresList[0].GCFI_name = @ImpexMapBoxName;
+    IMC_featuresList[0].GCFI_flags = 0;
+}
+
+/* Return the group; an export controller gets its own help context. */
+@extern method ImpexMapControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY |
+		       GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_initFileKey = "impexMapControl";
+    info->GCBI_gcnList = IMC_gcnList;
+    info->GCBI_gcnCount = ARRAY_LEN(IMC_gcnList, GCNListType);
+    info->GCBI_notificationList = IMC_notifyTypeList;
+    info->GCBI_notificationCount = ARRAY_LEN(IMC_notifyTypeList,
+					     NotificationType);
+    info->GCBI_controllerName = @IMCName;
+    info->GCBI_dupBlock = OptrToHandle(@ImpexMapControlBox);
+    info->GCBI_childList = IMC_childList;
+    info->GCBI_childCount = ARRAY_LEN(IMC_childList, GenControlChildInfo);
+    info->GCBI_featuresList = IMC_featuresList;
+    info->GCBI_featuresCount = ARRAY_LEN(IMC_featuresList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = IMC_DEFAULT_FEATURES;
+    if (pself->IMCI_flags & IMF_EXPORT)
+	info->GCBI_helpContext = (char *) "dbMapExport";
+    else
+	info->GCBI_helpContext = (char *) "dbMapImport";
+}
+
+/***********************************************************************
+ *		ImpexMapControlMapEntry
+ ***********************************************************************
+ * The "Map" button: the selected source field to the selected
+ * destination field, unless one of them is mapped already.
+ */
+@extern method ImpexMapControlClass, MSG_IMC_MAP_ENTRY
+{
+    MemHandle childBlock = pself->IMCI_childBlock;
+    optr mapList = ConstructOptr(childBlock, OptrToChunk(@ImpexMapMapList));
+    optr srcList = ConstructOptr(childBlock,
+				 OptrToChunk(@ImpexMapSourceList));
+    optr destList = ConstructOptr(childBlock,
+				  OptrToChunk(@ImpexMapDestList));
+    word source, dest, sel;
+    ImpexError error;
+
+    source = @call srcList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (source == GIGS_NONE)
+	return;
+    dest = @call destList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (dest == GIGS_NONE)
+	return;
+
+    /* already mapped? (puts up a box that does not block the UI) */
+    if (AddMapListEntry(oself, source, dest, &error)) {
+	ImpexShowError(oself, error);
+	return;
+    }
+
+    /* the new item at the end of the map list, and selected */
+    @send mapList::MSG_GEN_DYNAMIC_LIST_ADD_ITEMS(GDLP_LAST, 1);
+    sel = @call mapList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send mapList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+						(word) (sel + 1), FALSE);
+}
+
+/***********************************************************************
+ *		ImpexMapControlUnMapEntry
+ ***********************************************************************
+ * The "Unmap" button: the selected entry out of the map list; the
+ * selection goes to the entry before it (or the new first one).
+ */
+@extern method ImpexMapControlClass, MSG_IMC_UNMAP
+{
+    MemHandle childBlock = pself->IMCI_childBlock;
+    optr mapList = ConstructOptr(childBlock, OptrToChunk(@ImpexMapMapList));
+    word item, sel;
+
+    item = @call mapList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (item == GIGS_NONE)
+	return;
+    @send mapList::MSG_GEN_DYNAMIC_LIST_REMOVE_ITEMS(item, 1);
+    DeleteMapListEntry(oself, item);
+
+    /* was the first entry removed? then select the first if any left */
+    if (item == 0) {
+	if (@call mapList::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS() == 0)
+	    return;
+	sel = 0;
+    } else
+	sel = (word) (item - 1);
+    @send mapList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+}
+
+/***********************************************************************
+ *		ImpexMapControlMapDone
+ ***********************************************************************
+ * The "Done" button: a warning if nothing is mapped.
+ */
+@extern method ImpexMapControlClass, MSG_IMC_MAP_DONE
+{
+    MemHandle mh = pself->IMCI_mapListBlock;
+    MapListBlockHeader *mlbh;
+    word count;
+
+    if (mh) {
+	mlbh = MemLock(mh);
+	count = ChunkArrayGetCount(ConstructOptr(mh, mlbh->MLBH_chunk1));
+	MemUnlock(mh);
+	if (count)
+	    return;
+    }
+    ImpexShowError(oself, IE_MAP_NO_MAP_ENTRY_ERROR);
+}
+
+/***********************************************************************
+ *		ImpexShowError
+ ***********************************************************************
+ * An error box that does not block the UI thread; no object gets a
+ * message when it comes down.
+ */
+static void
+ImpexShowError(optr oself, ImpexError error)
+{
+    CustomDialogBoxFlags flags;
+    TCHAR *str;
+
+    str = LockImpexError(error, &flags);
+    ShowDialog(NullOptr, OptrToHandle(oself), flags, str, NULL);
+    MemUnlock(OptrToHandle(@ImpexErrorTable));
+}
+
+/***********************************************************************
+ *		ImpexMapControlMapCancel
+ ***********************************************************************
+ * The "Cancel" button: the map list block goes, the map list is empty.
+ */
+@extern method ImpexMapControlClass, MSG_IMC_MAP_CANCEL
+{
+    MemHandle mh = pself->IMCI_mapListBlock;
+
+    if (!mh)
+	return;
+    MemFree(mh);
+    pself->IMCI_mapListBlock = 0;
+    @send ConstructOptr(pself->IMCI_childBlock,
+			OptrToChunk(@ImpexMapMapList))::
+	MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+}
+
+/***********************************************************************
+ *		ImpexMapControlGetMapData
+ ***********************************************************************
+ * The map list block to the translation library, which owns it then.
+ */
+@extern method ImpexMapControlClass, MSG_IMC_MAP_GET_MAP_DATA
+{
+    MemHandle mh = pself->IMCI_mapListBlock;
+
+    (void) oself;
+    pself->IMCI_mapListBlock = 0;
+    return mh;
+}
+
+/***********************************************************************
+ *		ImpexMapResetLists
+ ***********************************************************************
+ * The map list cleared, the first source and destination selected.
+ */
+static void
+ImpexMapResetLists(optr oself)
+{
+    MemHandle childBlock = IMCDeref(oself)->IMCI_childBlock;
+
+    if (!childBlock)
+	return;
+    @send ConstructOptr(childBlock, OptrToChunk(@ImpexMapMapList))::
+	MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+    @send ConstructOptr(childBlock, OptrToChunk(@ImpexMapSourceList))::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    @send ConstructOptr(childBlock, OptrToChunk(@ImpexMapDestList))::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+}
+
+/***********************************************************************
+ *		ImpexMapControlInitInteraction
+ ***********************************************************************
+ * A map list block if there is none yet.
+ */
+@extern method ImpexMapControlClass, MSG_GEN_INTERACTION_INITIATE
+{
+    MemHandle mh;
+
+    if (!pself->IMCI_mapListBlock) {
+	mh = CreateMapListBlock(0);
+	ImpexMapResetLists(oself);
+	IMCDeref(oself)->IMCI_mapListBlock = mh;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ImpexMapControlSpecBuildBranch
+ ***********************************************************************
+ * On the GAGCNLT_SELF_LOAD_OPTIONS list first, then built.
+ */
+@extern method ImpexMapControlClass, MSG_SPEC_BUILD_BRANCH
+{
+    optr app;
+
+    (void) pself;
+    app = GeodeGetAppObject(0);		/* GenCallApplication */
+    if (app != NullOptr)
+	(void) @call app::MSG_META_GCN_LIST_ADD(oself,
+						GAGCNLT_SELF_LOAD_OPTIONS,
+						MANUFACTURER_ID_GEOWORKS);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ImpexMapControlMetaDetach
+ ***********************************************************************
+ * The map list block freed (here, not on unbuild: unbuilt controllers
+ * still need it), then the superclass.
+ */
+@extern method ImpexMapControlClass, MSG_META_DETACH
+{
+    MemHandle mh = pself->IMCI_mapListBlock;
+
+    if (mh) {
+	MemFree(mh);
+	pself->IMCI_mapListBlock = 0;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ImpexMapControlSpecUnbuildBranch
+ ***********************************************************************
+ * Unbuilt, then off the GAGCNLT_SELF_LOAD_OPTIONS list.
+ */
+@extern method ImpexMapControlClass, MSG_SPEC_UNBUILD_BRANCH
+{
+    optr app;
+
+    (void) pself;
+    @callsuper();
+    app = GeodeGetAppObject(0);		/* GenCallApplication */
+    if (app != NullOptr)
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(oself,
+						   GAGCNLT_SELF_LOAD_OPTIONS,
+						   MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		ImpexMapControlGenerateUI
+ ***********************************************************************
+ * The child block is kept in the instance data too (IMCI_childBlock).
+ */
+@extern method ImpexMapControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    TempGenControlInstance *tgci;
+
+    (void) pself;
+    @callsuper();
+    tgci = ObjVarFindData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    if (!tgci)
+	return;
+    IMCDeref(oself)->IMCI_childBlock = tgci->TGCI_childBlock;
+}
+
+/***********************************************************************
+ *		ImpexMapControlDestroyUI
+ ***********************************************************************/
+@extern method ImpexMapControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    pself->IMCI_childBlock = 0;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		InitializeSourceList, InitializeDestList
+ ***********************************************************************
+ * The list with numItems entries, the first one selected.
+ */
+static void
+InitializeSourceList(optr oself, word numItems)
+{
+    optr list = ConstructOptr(IMCDeref(oself)->IMCI_childBlock,
+			      OptrToChunk(@ImpexMapSourceList));
+
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(numItems);
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+}
+
+static void
+InitializeDestList(optr oself, word numItems)
+{
+    optr list = ConstructOptr(IMCDeref(oself)->IMCI_childBlock,
+			      OptrToChunk(@ImpexMapDestList));
+
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(numItems);
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+}
+
+/***********************************************************************
+ *		UpdateAppUI
+ ***********************************************************************
+ * The lists from the application's block (export only); the number of
+ * destination entries, 0 if not initialized.
+ */
+static word
+UpdateAppUI(optr oself)
+{
+    ImpexMapControlInstance *pself = IMCDeref(oself);
+    ImpexMapFileInfoHeader *h;
+    MemHandle mh;
+    word n;
+
+    if (pself->IMCI_flags & IMF_IMPORT)
+	return 0;
+    mh = pself->IMCI_dataBlock1;
+    if (!mh)
+	return 0;
+    h = MemLock(mh);
+    n = h->IMFIH_numFields;
+    MemUnlock(mh);
+    InitializeSourceList(oself, n);
+    InitializeDestList(oself, n);
+    return n;
+}
+
+/***********************************************************************
+ *		UpdateLibraryUI
+ ***********************************************************************
+ * The lists from the library's block (import only): the source fields
+ * are the file's; the destination fields as many, or the application's
+ * if it has fixed names.  The number of destination entries, 0 if not
+ * initialized.
+ */
+static word
+UpdateLibraryUI(optr oself)
+{
+    ImpexMapControlInstance *pself = IMCDeref(oself);
+    ImpexMapFileInfoHeader *h;
+    DefaultFieldNameUsage flag;
+    MemHandle mh;
+    word n, appFields;
+
+    if (pself->IMCI_flags & IMF_EXPORT)
+	return 0;
+    mh = pself->IMCI_dataBlock2;
+    if (!mh)
+	return 0;
+    h = MemLock(mh);
+    n = h->IMFIH_numFields;
+    MemUnlock(mh);
+    InitializeSourceList(oself, n);
+
+    mh = IMCDeref(oself)->IMCI_dataBlock1;
+    if (mh) {
+	h = MemLock(mh);
+	flag = h->IMFIH_flag;
+	appFields = h->IMFIH_numFields;
+	MemUnlock(mh);
+	if (flag == DFNU_FIXED)
+	    n = appFields;
+    }
+    InitializeDestList(oself, n);
+    return n;
+}
+
+/***********************************************************************
+ *		ImpexMapControlUpdateUI
+ ***********************************************************************
+ * A notification block from the application or the library: kept in
+ * IMCI_dataBlock1/2, a fresh map list block, the lists rebuilt.
+ */
+@extern method ImpexMapControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    MapListBlockHeader *mlbh;
+    MemHandle mh;
+    word n;
+
+    (void) toolBlock; (void) childBlock; (void) toolboxFeatures;
+    (void) features; (void) manufID;
+
+    MemIncRefCount(data);
+    if (changeID == GWNT_MAP_APP_CHANGE)
+	pself->IMCI_dataBlock1 = data;
+    else
+	pself->IMCI_dataBlock2 = data;
+    mh = CreateMapListBlock(pself->IMCI_mapListBlock);
+    IMCDeref(oself)->IMCI_mapListBlock = mh;
+
+    if (changeID == GWNT_MAP_APP_CHANGE)
+	n = UpdateAppUI(oself);
+    else
+	n = UpdateLibraryUI(oself);
+    if (n) {
+	mh = IMCDeref(oself)->IMCI_mapListBlock;
+	mlbh = MemLock(mh);
+	mlbh->MLBH_numDestFields = n;
+	MemUnlock(mh);
+    }
+
+    /* the reference count back down (the asm's quirk: the handle stays
+     * in the instance data) */
+    pself = IMCDeref(oself);
+    if (changeID == GWNT_MAP_APP_CHANGE)
+	MemDecRefCount(pself->IMCI_dataBlock1);
+    else
+	MemDecRefCount(pself->IMCI_dataBlock2);
+
+    /* no entries in the map list yet */
+    @send ConstructOptr(pself->IMCI_childBlock,
+			OptrToChunk(@ImpexMapMapList))::
+	MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+}
+
+/***********************************************************************
+ *		CreateMapListBlock
+ ***********************************************************************
+ * The map list block: the given one if its array is empty, else a new
+ * one (the old one freed): sharable, an LMem block with a
+ * MapListBlockHeader and an empty chunk array of ChunkMapList.
+ */
+static MemHandle
+CreateMapListBlock(MemHandle mapListBlock)
+{
+    MapListBlockHeader *mlbh;
+    ChunkHandle ch;
+    word count;
+
+    if (mapListBlock) {
+	mlbh = MemLock(mapListBlock);
+	count = ChunkArrayGetCount(ConstructOptr(mapListBlock,
+						 mlbh->MLBH_chunk1));
+	MemUnlock(mapListBlock);
+	if (!count)
+	    return mapListBlock;
+	MemFree(mapListBlock);
+    }
+    mapListBlock = MemAllocLMem(LMEM_TYPE_GENERAL,
+				sizeof(MapListBlockHeader));
+    MemModifyFlags(mapListBlock, HF_SHARABLE, 0);
+    (void) MemLock(mapListBlock);
+    ch = ChunkArrayCreate(mapListBlock, sizeof(ChunkMapList), 0, 0);
+    mlbh = MemDeref(mapListBlock);
+    mlbh->MLBH_chunk1 = ch;
+    MemUnlock(mapListBlock);
+    return mapListBlock;
+}
+
+/***********************************************************************
+ *		GetMapListChunkArray
+ ***********************************************************************
+ * The map list block locked, and its chunk array (the caller unlocks
+ * OptrToHandle of it).
+ */
+static optr
+GetMapListChunkArray(optr oself)
+{
+    MemHandle mh = IMCDeref(oself)->IMCI_mapListBlock;
+    MapListBlockHeader *mlbh = MemLock(mh);
+
+    return ConstructOptr(mh, mlbh->MLBH_chunk1);
+}
+
+/***********************************************************************
+ *		AddMapListEntry
+ ***********************************************************************
+ * A new element source -> dest in the map list.  TRUE (the asm's
+ * carry) if the source or the destination field is mapped already;
+ * *error is then IE_MAP_SOURCE_FIELD_ERROR or IE_MAP_DEST_FIELD_ERROR.
+ */
+static Boolean _pascal
+CallBack_CheckSourceList(void *element, void *enumData)
+{
+    return ((ChunkMapList *) element)->CML_source == *(word *) enumData;
+}
+
+static Boolean _pascal
+CallBack_CheckDestList(void *element, void *enumData)
+{
+    return ((ChunkMapList *) element)->CML_dest == *(word *) enumData;
+}
+
+static Boolean
+AddMapListEntry(optr oself, word source, word dest, ImpexError *error)
+{
+    optr arr = GetMapListChunkArray(oself);
+    ChunkMapList *cml;
+    Boolean mapped = TRUE;
+
+    if (ChunkArrayEnum(arr, &source, CallBack_CheckSourceList))
+	*error = IE_MAP_SOURCE_FIELD_ERROR;
+    else if (ChunkArrayEnum(arr, &dest, CallBack_CheckDestList))
+	*error = IE_MAP_DEST_FIELD_ERROR;
+    else {
+	cml = ChunkArrayAppend(arr, 0);
+	cml->CML_source = source;
+	cml->CML_dest = dest;
+	mapped = FALSE;
+    }
+    MemUnlock(OptrToHandle(arr));
+    return mapped;
+}
+
+/***********************************************************************
+ *		DeleteMapListEntry
+ ***********************************************************************/
+static void
+DeleteMapListEntry(optr oself, word item)
+{
+    optr arr = GetMapListChunkArray(oself);
+
+    ChunkArrayDelete(arr, ChunkArrayElementToPtr(arr, item, NULL));
+    MemUnlock(OptrToHandle(arr));
+}
+
+/***********************************************************************
+ *		ConvertWordToAscii
+ ***********************************************************************
+ * The number in decimal (at most 4 digits: the low 4 of a bigger one),
+ * not terminated, after 4 spaces are put where it goes.  Returns the
+ * position past the last digit.
+ */
+static TCHAR *
+ConvertWordToAscii(word n, TCHAR *p)
+{
+    TCHAR digits[4];
+    word count = 0;
+
+    p[0] = p[1] = p[2] = p[3] = ' ';
+    do {
+	digits[count++] = (TCHAR) ('0' + n % 10);
+	n /= 10;
+    } while (count != 4 && n);
+    while (count)
+	*p++ = digits[--count];
+    return p;
+}
+
+/***********************************************************************
+ *		ConvertWordToLetters
+ ***********************************************************************
+ * A column reference "A" .. "Z", "AA" ... for a 1-based column number.
+ * Returns the position past the text.
+ */
+static TCHAR *
+ConvertWordToLetters(word column, TCHAR *p)
+{
+    TCHAR digits[8];
+    word count = 0, digit;
+
+    EC_ERROR_IF(column == 0, -1);
+    while (column) {
+	digit = column % 26;
+	column /= 26;
+	if (!digit) {
+	    digit = 26;			/* force to 'Z' */
+	    if (column)
+		column--;
+	}
+	digits[count++] = (TCHAR) digit;
+    }
+    while (count)
+	*p++ = (TCHAR) (digits[--count] + 'A' - 1);
+    return p;
+}
+
+/***********************************************************************
+ *		GetImpexMapDynamicListMoniker
+ ***********************************************************************
+ * The text for item id of the source or destination list (side =
+ * SOURCE or DESTINATION).  The field name of the notification block
+ * (it stays locked: *lockedBlock), or a default name made in buf
+ * (IMC_DEFAULT_NAME_SIZE characters; *lockedBlock = 0): "Field n", or
+ * "Column X" for the source columns of an import.  *length = its
+ * length in characters.
+ */
+static TCHAR *
+GetImpexMapDynamicListMoniker(optr oself, word side, word id, TCHAR *buf,
+			      MemHandle *lockedBlock, word *length)
+{
+    ImpexMapControlInstance *pself = IMCDeref(oself);
+    ImpexMapFlags flags = pself->IMCI_flags;
+    ImpexMapFileInfoHeader *h;
+    MemHandle mh;
+    TCHAR *str, *p, *end;
+    optr name;
+    word usage;
+
+    if (side == SOURCE)
+	mh = (flags & IMF_EXPORT) ? pself->IMCI_dataBlock1
+				  : pself->IMCI_dataBlock2;
+    else
+	mh = (flags & IMF_IMPORT) ? pself->IMCI_dataBlock1 : 0;
+
+    /* without a block the asm's dl still held SOURCE or DESTINATION,
+     * which it then took as the DefaultFieldNameUsage (kept) */
+    usage = side;
+    if (mh) {
+	h = MemLock(mh);
+	usage = h->IMFIH_flag;
+	if (h->IMFIH_fieldChunk) {
+	    str = ChunkArrayElementToPtr(ConstructOptr(mh,
+						h->IMFIH_fieldChunk),
+					 id, NULL);
+	    *length = LocalStringLength(str);
+	    *lockedBlock = mh;
+	    return str;
+	}
+	MemUnlock(mh);
+    }
+
+    /* the default name with the number (1-based) */
+    name = @DefaultFieldName1;
+    if ((flags & IMF_IMPORT) && usage == DFNU_COLUMN)
+	name = @DefaultFieldName2;
+    (void) MemLock(OptrToHandle(name));
+    strncpy(buf, LMemDeref(name), IMC_DEFAULT_NAME_SIZE - 1);
+    buf[IMC_DEFAULT_NAME_SIZE - 1] = 0;
+    MemUnlock(OptrToHandle(name));
+    p = strchr(buf, ' ');
+    p = p ? p + 1 : buf + strlen(buf);
+    if (usage == DFNU_COLUMN && (flags & IMF_IMPORT))
+	end = ConvertWordToLetters((word) (id + 1), p);
+    else
+	end = ConvertWordToAscii((word) (id + 1), p);
+    *length = (word) (end - buf);
+    *lockedBlock = 0;
+    return buf;
+}
+
+/***********************************************************************
+ *		ImpexMapRequestSourceMoniker, ImpexMapRequestDestMoniker
+ ***********************************************************************/
+@extern method ImpexMapControlClass, MSG_IMC_REQUEST_SOURCE_MONIKER
+{
+    TCHAR buf[IMC_DEFAULT_NAME_SIZE];
+    MemHandle locked;
+    word len;
+    TCHAR *str;
+
+    (void) pself; (void) list;
+    str = GetImpexMapDynamicListMoniker(oself, SOURCE, id, buf, &locked,
+					&len);
+    @call ConstructOptr(IMCDeref(oself)->IMCI_childBlock,
+			OptrToChunk(@ImpexMapSourceList))::
+	MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(id, str);
+    if (locked)
+	MemUnlock(locked);
+}
+
+@extern method ImpexMapControlClass, MSG_IMC_REQUEST_DEST_MONIKER
+{
+    TCHAR buf[IMC_DEFAULT_NAME_SIZE];
+    MemHandle locked;
+    word len;
+    TCHAR *str;
+
+    (void) pself; (void) list;
+    str = GetImpexMapDynamicListMoniker(oself, DESTINATION, id, buf,
+					&locked, &len);
+    @call ConstructOptr(IMCDeref(oself)->IMCI_childBlock,
+			OptrToChunk(@ImpexMapDestList))::
+	MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(id, str);
+    if (locked)
+	MemUnlock(locked);
+}
+
+/***********************************************************************
+ *		GetSourceAndDestIDs
+ ***********************************************************************
+ * The source and destination IDs of a map list entry.
+ */
+static void
+GetSourceAndDestIDs(optr oself, word mapID, word *source, word *dest)
+{
+    optr arr = GetMapListChunkArray(oself);
+    ChunkMapList *cml;
+
+    EC_ERROR_IF(mapID >= ChunkArrayGetCount(arr), -1);
+    cml = ChunkArrayElementToPtr(arr, mapID, NULL);
+    *source = cml->CML_source;
+    *dest = cml->CML_dest;
+    MemUnlock(OptrToHandle(arr));
+}
+
+/***********************************************************************
+ *		ImpexMapRequestMapMoniker
+ ***********************************************************************
+ * "source -> dest" for a map list entry, from the monikers of the two
+ * lists, in a block of IMC_MAP_MONIKER_SIZE bytes.
+ */
+@extern method ImpexMapControlClass, MSG_IMC_REQUEST_MAP_MONIKER
+{
+    TCHAR buf[IMC_DEFAULT_NAME_SIZE];
+    MemHandle childBlock = pself->IMCI_childBlock;
+    MemHandle monikerBlock, locked;
+    word sourceID, destID, len;
+    sword space;
+    TCHAR *moniker, *p, *str;
+
+    (void) list;
+    GetSourceAndDestIDs(oself, id, &sourceID, &destID);
+    monikerBlock = MemAlloc(IMC_MAP_MONIKER_SIZE, HF_SWAPABLE,
+			    HAF_STANDARD_NO_ERR_LOCK);
+    moniker = MemDeref(monikerBlock);
+    p = moniker;
+
+    /* the source field name; if too long, only half of it */
+    str = GetImpexMapDynamicListMoniker(oself, SOURCE, sourceID, buf,
+					&locked, &len);
+    if ((sword) len > IMC_MAP_MONIKER_SIZE - 20)
+	len >>= 1;
+    if (len > IMC_MAP_MONIKER_SIZE - 20)
+	len = IMC_MAP_MONIKER_SIZE - 20;
+    memcpy(p, str, len * sizeof(TCHAR));
+    p += len;
+    if (locked)
+	MemUnlock(locked);
+
+    *p++ = ' ';
+    *p++ = '-';
+    *p++ = '>';
+    *p++ = ' ';
+
+    /* the destination field name, as much as fits */
+    str = GetImpexMapDynamicListMoniker(oself, DESTINATION, destID, buf,
+					&locked, &len);
+    space = (sword) (IMC_MAP_MONIKER_SIZE - 1 - (p - moniker));
+    if ((sword) len > space)
+	len = (word) space;
+    memcpy(p, str, len * sizeof(TCHAR));
+    p += len;
+    *p = 0;
+    if (locked)
+	MemUnlock(locked);
+
+    @call ConstructOptr(childBlock, OptrToChunk(@ImpexMapMapList))::
+	MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(id, moniker);
+    MemFree(monikerBlock);
+}
+
+/***********************************************************************
+ *		ImpexMapQueryNeedToBeOnActiveList
+ ***********************************************************************/
+@extern method ImpexMapControlClass,
+	MSG_GEN_QUERY_NEED_TO_BE_ON_ACTIVE_LIST
+{
+    (void) pself;
+    (void) oself;
+    return FALSE;
+}

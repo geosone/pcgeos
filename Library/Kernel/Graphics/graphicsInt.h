@@ -479,6 +479,9 @@ sdword GrTextWidthStr(GStateHandle gstate, const char *str, word size);
 Boolean BitmapToString(GStateHandle gstate, byte op, Boolean atCP,
 	sword x, sword y, const Bitmap *bm,
 	Bitmap *(*callback)(Bitmap *bm));
+/* a huge bitmap the same way, a slice for each block of the huge array */
+Boolean HugeBitmapToString(GStateHandle gstate, byte op, Boolean atCP,
+	sword x, sword y, VMFileHandle file, VMBlockHandle block);
 /* graphicsImage.c */
 void ImageHugeSection(BMFrame *f, sword sy);
 /* graphicsRaster.c */

@@ -1,0 +1,1068 @@
+/*
+ * impexobj.goc -- the application of the library.impex test
+ * (Port32/Tests/Library/test_impex.c): an ImportControl and an
+ * ExportControl of the impex library (dialogs of the application, not
+ * user initiatable) for text (IDC_TEXT), with the Ascii translation
+ * library in SYSTEM\IMPEX.  The process gets the transfer item of an
+ * import (MSG_IO_IMPORTED) and makes the one of an export
+ * (MSG_IO_EXPORT); the controllers count what the impex thread tells
+ * them.  The steps run on the process thread (IOStep, from the test);
+ * the test answers the standard dialogs of the impex thread with step
+ * IO_STEP_ANSWER.
+ *
+ * IOMetaImport and IOMetaExport are a metafile library's routines
+ * (MetafileImportRoutine, MetafileExportRoutine of xlatLib.h) for
+ * ImpexImportFromMetafile and ImpexExportToMetafile: they hand the
+ * metafile to the Ascii library's TR_IMPORT and TR_EXPORT.
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/gFSelC.goh>
+@include <Objects/gItemGC.goh>
+@include <Objects/gDListC.goh>
+@include <Objects/gTextC.goh>
+/* FormatListClass (Library/Impex: the format list's messages) */
+@include "impexUIClasses.goh"
+#include <xlatLib.h>
+#include <ieCommon.h>
+#include <file.h>
+#include <vm.h>
+#include <hugearr.h>
+#include <library.h>
+#include <thread.h>
+#include <timer.h>
+#include <string.h>
+
+/* the steps (test_impex.c has the same numbers) */
+#define IO_STEP_ANSWER	90
+
+/* as test_impex.c */
+typedef struct {
+    GeodeHandle		IOS_process;
+    ThreadHandle	IOS_thread;	/* the process thread */
+    word		IOS_attached, IOS_opened;
+    word		IOS_checks, IOS_fails, IOS_failLine;
+    word		IOS_failLines[8];
+    word		IOS_baseChildren;	/* the application's */
+    /* MSG_IO_IMPORTED, MSG_IO_EXPORT */
+    word		IOS_imports, IOS_exports;
+    word		IOS_onOtherThread;	/* sent by another thread */
+    ThreadHandle	IOS_impexThread;	/* ITP_internal */
+    MemHandle		IOS_threadInfo;
+    word		IOS_threadInfoSize;
+    word		IOS_returnMsgOK, IOS_impexODOK;
+    word		IOS_dataClass;
+    word		IOS_format, IOS_manuf;
+    word		IOS_textCount;	/* the HugeArray's, with NUL */
+    char		IOS_text[64];
+    word		IOS_pageSetup[4];	/* width, height, columns,
+						 * left margin */
+    word		IOS_hold;		/* export: not completed */
+    word		IOS_exportText;		/* the text to export */
+    /* the controllers: [0] import, [1] export */
+    word		IOS_completed[2];	/* OPERATION_COMPLETED */
+    word		IOS_success[2];		/* its last argument */
+    word		IOS_acks[2];		/* MSG_META_ACK */
+    word		IOS_detachAcks[2];	/* ... of an app detach */
+    word		IOS_cancels;		/* MSG_IO_CANCELLED */
+    word		IOS_children[2];	/* the controllers' */
+    /* the standard dialogs: the answer, how many answered, the last
+     * one's text and whether it was on the screen */
+    word		IOS_answer;
+    word		IOS_answered;
+    word		IOS_dlgUp;
+    char		IOS_dlgText[256];
+    /* the temporary file names of step 1, a mask, a default name */
+    char		IOS_tempName[2][16];
+    char		IOS_mask[2][16];
+    char		IOS_defName[16];
+    word		IOS_formats[2];		/* the lists' items */
+    /* the map controller (steps 50 to 53): its lists' items (source,
+     * destination, map), the first source's moniker, the map data */
+    word		IOS_mapItems[3];
+    char		IOS_mapMoniker[16];
+    word		IOS_mapData[6];
+} IOState;
+
+IOState ioState;
+/* where the counters go: ioState, or the test's copy (IOMirror), so
+ * the test can read them after the application has gone */
+static IOState *ios = &ioState;
+
+#define IOCHECK(c) \
+    do { ios->IOS_checks++; if (!(c)) { \
+	if (ios->IOS_fails < 8) \
+	    ios->IOS_failLines[ios->IOS_fails] = __LINE__; \
+	ios->IOS_fails++; \
+	if (!ios->IOS_failLine) ios->IOS_failLine = __LINE__; } \
+    } while (0)
+
+/* a text that starts with a literal */
+#define IOSTARTS(text, lit)	(!strncmp((text), (lit), sizeof(lit) - 1))
+
+/* as impexInt.goh (Library/Impex): the FormatInfo block of a list */
+typedef struct {
+    TCHAR		ILD_fileName[FILE_LONGNAME_BUFFER_SIZE];
+} IOLibraryDescriptor;
+
+typedef struct {
+    ChunkHandle		IFD_library;
+    TCHAR		IFD_defaultFileMask[12];
+    word		IFD_importUIFlag;
+    word		IFD_exportUIFlag;
+    word		IFD_formatNumber;
+    ImpexDataClasses	IFD_dataClass;
+    word		IFD_formatNameLen;
+} IOFormatDescriptor;
+
+typedef struct {
+    LMemBlockHeader	FI_header;
+    ChunkHandle		FI_libraries;
+    ChunkHandle		FI_formats;
+} IOFormatInfo;
+
+/* the ImpexThreadState bit of an ack of an application detach */
+#define IO_ITS_APP_DETACHING	0x08
+
+@class IOProcessClass, GenProcessClass;
+    @message void MSG_IO_STEP(word step);
+    @message void MSG_IO_IMPORTED(ImpexTranslationParams *params = ss:bp);
+    @message void MSG_IO_EXPORT(ImpexTranslationParams *params = ss:bp);
+    @message void MSG_IO_CANCELLED();
+@endc
+@classdecl IOProcessClass, neverSaved;
+
+/* answers the last standard dialog (its last child) with IOS_answer */
+@class IOAppClass, GenApplicationClass;
+    @message void MSG_IO_ANSWER();
+@endc
+@classdecl IOAppClass;
+
+@class IOImportClass, ImportControlClass;
+@endc
+@classdecl IOImportClass;
+
+@class IOExportClass, ExportControlClass;
+@endc
+@classdecl IOExportClass;
+
+@start IOAppObjects;
+@object IOAppClass IOApp = {
+    GI_visMoniker = "Impex";
+    GI_comp = @IOPrimary, @IOImport, @IOExport, @IOMap;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @IOPrimary;
+}
+@object GenPrimaryClass IOPrimary = {
+    GI_visMoniker = "Impex Test";
+}
+@object IOImportClass IOImport = {
+    GI_visMoniker = "Import";
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    ICI_dataClasses = IDC_TEXT;
+    ICI_destination = process;
+    ICI_message = MSG_IO_IMPORTED;
+}
+@object IOExportClass IOExport = {
+    GI_visMoniker = "Export";
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    ECI_dataClasses = IDC_TEXT;
+}
+/* the map controller of an export (the application's fields the
+ * source) */
+@object ImpexMapControlClass IOMap = {
+    GI_visMoniker = "Map";
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    GII_visibility = GIV_DIALOG;
+    IMCI_flags = IMF_EXPORT;
+}
+@end IOAppObjects;
+
+/***********************************************************************
+ *		The controllers
+ ***********************************************************************/
+
+static word
+IOWhich(optr oself)
+{
+    return oself == @IOExport;
+}
+
+static void
+IOCompleted(optr oself, Boolean success)
+{
+    word w = IOWhich(oself);
+
+    ios->IOS_completed[w]++;
+    ios->IOS_success[w] = success;
+}
+
+static void
+IOAck(optr oself, word callerID)
+{
+    word w = IOWhich(oself);
+
+    ios->IOS_acks[w]++;
+    if (callerID & IO_ITS_APP_DETACHING)
+	ios->IOS_detachAcks[w]++;
+}
+
+@method IOImportClass, MSG_IMPORT_EXPORT_OPERATION_COMPLETED
+{
+    IOCompleted(oself, success);
+    @callsuper();
+}
+
+@method IOExportClass, MSG_IMPORT_EXPORT_OPERATION_COMPLETED
+{
+    IOCompleted(oself, success);
+    @callsuper();
+}
+
+@method IOImportClass, MSG_META_ACK
+{
+    IOAck(oself, callerID);
+    @callsuper();
+}
+
+@method IOExportClass, MSG_META_ACK
+{
+    IOAck(oself, callerID);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		The standard dialogs
+ ***********************************************************************/
+
+@method IOAppClass, MSG_IO_ANSWER
+{
+    word n = @call oself::MSG_GEN_COUNT_CHILDREN();
+    optr dlg, top, text;
+
+    (void) pself;
+    if (n <= ios->IOS_baseChildren)
+	return;				/* none (yet) */
+    dlg = @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(n - 1);
+    top = @call dlg::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    text = top ? @call top::MSG_GEN_FIND_CHILD_AT_POSITION(1) : NullOptr;
+    ios->IOS_dlgText[0] = 0;
+    if (text && ObjIsObjectInClass(text, &GenTextClass) &&
+	@call text::MSG_VIS_TEXT_GET_TEXT_SIZE() < sizeof(ios->IOS_dlgText))
+	(void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(ios->IOS_dlgText);
+    ios->IOS_dlgUp = @call dlg::MSG_VIS_QUERY_WINDOW() != 0;
+    ios->IOS_answered++;
+    @call dlg::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(ios->IOS_answer);
+}
+
+/***********************************************************************
+ *		The application's side of an import and an export
+ ***********************************************************************/
+
+/* the text of a text transfer item (at most 63 characters of it) and
+ * its page setup */
+static void
+IOReadTransfer(VMFileHandle vf, VMBlockHandle header)
+{
+    TextTransferBlockHeader *ttbh;
+    PageSetupInfo *psi;
+    VMBlockHandle text, ps;
+    MemHandle mh;
+    dword count, pos = 0;
+    word n, size, out = 0;
+    void *el;
+
+    ttbh = VMLock(vf, header, &mh);
+    text = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    ps = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_pageSetup);
+    VMUnlock(mh);
+    count = HugeArrayGetCount(vf, text);
+    ios->IOS_textCount = (word) count;
+    while (pos < count && out < sizeof(ios->IOS_text) - 1) {
+	n = HAL_COUNT(HugeArrayLock(vf, text, pos, &el, &size));
+	if (!n)
+	    break;
+	if (n > sizeof(ios->IOS_text) - 1 - out)
+	    n = sizeof(ios->IOS_text) - 1 - out;
+	memcpy(ios->IOS_text + out, el, n);
+	HugeArrayUnlock(el);
+	out += n;
+	pos += n;
+    }
+    ios->IOS_text[out] = 0;
+    memset(ios->IOS_pageSetup, 0, sizeof(ios->IOS_pageSetup));
+    if (ps) {
+	psi = VMLock(vf, ps, &mh);
+	ios->IOS_pageSetup[0] = psi->PSI_page.XYS_width;
+	ios->IOS_pageSetup[1] = psi->PSI_page.XYS_height;
+	ios->IOS_pageSetup[2] = psi->PSI_numColumns;
+	ios->IOS_pageSetup[3] = psi->PSI_leftMargin;
+	VMUnlock(mh);
+    }
+}
+
+static void
+IONoteParams(const ImpexTranslationParams *params, Message returnMsg,
+	     optr impexOD)
+{
+    ios->IOS_onOtherThread =
+	params->ITP_internal.IITP_thread != ios->IOS_thread &&
+	(ThreadHandle) ThreadGetInfo(0, TGIT_THREAD_HANDLE) ==
+	ios->IOS_thread;
+    ios->IOS_impexThread = params->ITP_internal.IITP_thread;
+    ios->IOS_threadInfo = params->ITP_internal.IITP_threadInfo;
+    ios->IOS_threadInfoSize = (word) MemGetInfo(ios->IOS_threadInfo,
+						MGIT_SIZE);
+    ios->IOS_returnMsgOK = params->ITP_returnMsg == returnMsg;
+    ios->IOS_impexODOK = params->ITP_impexOD == impexOD;
+    ios->IOS_dataClass = params->ITP_dataClass;
+}
+
+@method IOProcessClass, MSG_IO_IMPORTED
+{
+    ios->IOS_imports++;
+    IONoteParams(params, MSG_IMPORT_CONTROL_IMPORT_COMPLETE, @IOImport);
+    ios->IOS_format = params->ITP_clipboardFormat;
+    ios->IOS_manuf = params->ITP_manufacturerID;
+    IOReadTransfer(params->ITP_transferVMFile,
+		   VMCHAIN_GET_VM_BLOCK(params->ITP_transferVMChain));
+    ImpexImportExportCompleted(params);
+}
+
+/* the texts to export: umlauts, a section sign (none in code page
+ * 437) and a line end; 300 lines (3000 bytes in the file: more than a
+ * block of the library); text ending in a line end */
+static const char ioExportText0[] = "Gr\xa7" "e \x8a\rx\xa4y";
+static const char ioExportText2[] = "Two\rlines\r";
+static char ioBigText[300 * 9 + 1];
+
+static void
+IOMakeBigText(void)
+{
+    word i;
+    char *p = ioBigText;
+
+    for (i = 0; i < 300; i++) {
+	memcpy(p, "line ", 5);
+	p[5] = (char) ('0' + i / 100);
+	p[6] = (char) ('0' + i / 10 % 10);
+	p[7] = (char) ('0' + i % 10);
+	p[8] = '\r';
+	p += 9;
+    }
+    *p = 0;
+}
+
+@method IOProcessClass, MSG_IO_EXPORT
+{
+    VMBlockHandle header;
+    const char *text;
+    optr obj;
+
+    ios->IOS_exports++;
+    IONoteParams(params, MSG_EXPORT_CONTROL_EXPORT_COMPLETE, @IOExport);
+    if (ios->IOS_hold)
+	return;			/* (step 40: the app detaches) */
+    switch (ios->IOS_exportText) {
+    case 1:
+	IOMakeBigText();
+	text = ioBigText;
+	break;
+    case 2:
+	text = ioExportText2;
+	break;
+    default:
+	text = ioExportText0;
+	break;
+    }
+    obj = TextAllocClipboardObject(params->ITP_transferVMFile, 0, 0);
+    @call obj::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    header = TextFinishWithClipboardObject(obj, TCO_RETURN_TRANSFER_FORMAT,
+					   NullOptr, "export");
+    params->ITP_transferVMChain = VMCHAIN_MAKE_FROM_VM_BLOCK(header);
+    params->ITP_clipboardFormat = CIF_TEXT;
+    params->ITP_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    ImpexImportExportCompleted(params);
+}
+
+@method IOProcessClass, MSG_IO_CANCELLED
+{
+    ios->IOS_cancels++;
+}
+
+/***********************************************************************
+ *		The metafile routines (step 1)
+ ***********************************************************************/
+
+/* the data of ImpexImportFromMetafile and ImpexExportToMetafile */
+typedef struct {
+    GeodeHandle		IOMD_library;	/* the Ascii library */
+    word		IOMD_calls;
+    dword		IOMD_pos;	/* the metafile's position then */
+    word		IOMD_custom;	/* return TE_CUSTOM */
+} IOMetaData;
+
+/* MetafileImportRoutine: the metafile through TR_IMPORT */
+TransError
+IOMetaImport(FileHandle metafile, VMFileHandle xferFile, void *data,
+	     VMChain *xferFormat, MemHandle *customMsg)
+{
+    IOMetaData *md = data;
+    TransImportRoutine *import;
+    TransImportResult result;
+    ImportFrame frame;
+    TransError err;
+
+    md->IOMD_calls++;
+    md->IOMD_pos = FilePos(metafile, 0, FILE_POS_RELATIVE);
+    if (md->IOMD_custom) {
+	*customMsg = MemAlloc(16, HF_DYNAMIC, HAF_ZERO_INIT);
+	return TE_CUSTOM;
+    }
+    memset(&frame, 0, sizeof(frame));
+    frame.IF_formatNumber = 0;
+    frame.IF_sourceFile = metafile;
+    frame.IF_transferVMFile = xferFile;
+    memset(&result, 0, sizeof(result));
+    import = ProcGetLibraryEntry(md->IOMD_library, TR_IMPORT);
+    err = import(&frame, &result);
+    *xferFormat = result.TIR_transferVMChain;
+    return err;
+}
+
+/* MetafileExportRoutine: the transfer format through TR_EXPORT */
+TransError
+IOMetaExport(VMChain xferFormat, VMFileHandle xferFile, FileHandle metafile,
+	     void *data, MemHandle *customMsg)
+{
+    IOMetaData *md = data;
+    TransExportRoutine *export;
+    ExportFrame frame;
+
+    md->IOMD_calls++;
+    memset(&frame, 0, sizeof(frame));
+    frame.EF_formatNumber = 0;
+    frame.EF_outputFile = metafile;
+    frame.EF_transferVMFile = xferFile;
+    frame.EF_transferVMChain = xferFormat;
+    frame.EF_clipboardFormat = CIF_TEXT;
+    frame.EF_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    export = ProcGetLibraryEntry(md->IOMD_library, TR_EXPORT);
+    return export(&frame, customMsg);
+}
+
+/* the entry numbers of IOMetaImport and IOMetaExport (impexobj.gp) */
+#define IO_ENTRY_META_IMPORT	2
+#define IO_ENTRY_META_EXPORT	3
+
+/* a file of the waste basket there */
+static Boolean
+IOWasteExists(const char *name)
+{
+    FileHandle fh;
+
+    FilePushDir();
+    FileSetStandardPath(SP_WASTE_BASKET);
+    fh = FileOpen(name, FILE_DENY_NONE | FILE_ACCESS_R);
+    if (fh)
+	(void) FileClose(fh, FALSE);
+    FilePopDir();
+    return fh != 0;
+}
+
+/* the bytes of a native file from its start */
+static word
+IOReadFile(FileHandle fh, char *buf, word size)
+{
+    return FileRead(fh, buf, size, FALSE);
+}
+
+static void
+IOStepMetafile(void)
+{
+    static const char dosText[] = "Hello\r\nW\x84rld\r\n";
+    char name[2][16], vmName[16], buf[64];
+    FileHandle fh[2], vf;
+    TransErrorInfo tei;
+    GeodeLoadError e;
+    GeodeHandle ascii, self = GeodeGetProcessHandle();
+    IOMetaData md;
+    VMChain chain = 0;
+    word n;
+
+    /* two temporary files: Impex00, then Impex01 while it is there */
+    tei = ImpexCreateTempFile(name[0], IMPEX_TEMP_NATIVE_FILE, &fh[0]);
+    IOCHECK(tei.transError == TE_NO_ERROR && fh[0] != 0);
+    tei = ImpexCreateTempFile(name[1], IMPEX_TEMP_NATIVE_FILE, &fh[1]);
+    IOCHECK(tei.transError == TE_NO_ERROR && fh[1] != 0 && fh[1] != fh[0]);
+    strncpy(ios->IOS_tempName[0], name[0], 15);
+    strncpy(ios->IOS_tempName[1], name[1], 15);
+    IOCHECK(!strcmp(name[0], "Impex00") && !strcmp(name[1], "Impex01"));
+    IOCHECK(IOWasteExists(name[0]) && IOWasteExists(name[1]));
+    /* a VM file */
+    tei = ImpexCreateTempFile(vmName, IMPEX_TEMP_VM_FILE, &vf);
+    IOCHECK(tei.transError == TE_NO_ERROR && vf != 0);
+    IOCHECK(!strcmp(vmName, "Impex02"));
+    IOCHECK(VMAlloc(vf, 10, 0) != 0);
+
+    /* the Ascii library (the protocol of xlatLib.h) */
+    FilePushDir();
+    FileSetStandardPath(SP_IMPORT_EXPORT_DRIVERS);
+    ascii = GeodeUseLibrary("ascii.geo", XLATLIB_PROTO_MAJOR + 1, 0, &e);
+    IOCHECK(ascii == 0 && e == GLE_PROTOCOL_IMPORTER_TOO_RECENT);
+    ascii = GeodeUseLibrary("ascii.geo", XLATLIB_PROTO_MAJOR,
+			    XLATLIB_PROTO_MINOR, &e);
+    FilePopDir();
+    IOCHECK(ascii != 0);
+    if (!ascii)
+	return;
+
+    /* a DOS text in the metafile (left at its end) to a transfer
+     * format: from the start of the metafile */
+    IOCHECK(FileWrite(fh[0], dosText, sizeof(dosText) - 1, FALSE) ==
+	    sizeof(dosText) - 1);
+    memset(&md, 0, sizeof(md));
+    md.IOMD_library = ascii;
+    md.IOMD_pos = 99;
+    tei = ImpexImportFromMetafile(self, IO_ENTRY_META_IMPORT, vf, fh[0],
+				  &chain, &md);
+    IOCHECK(tei.transError == TE_NO_ERROR && !tei.customMsgHandle);
+    IOCHECK(md.IOMD_calls == 1 && md.IOMD_pos == 0);
+    IOCHECK(chain != 0);
+    if (chain) {
+	IOReadTransfer(vf, VMCHAIN_GET_VM_BLOCK(chain));
+	/* (LF dropped, the umlaut mapped, the NUL of the text) */
+	IOCHECK(!strcmp(ios->IOS_text, "Hello\rW\x8arld\r"));
+	IOCHECK(ios->IOS_textCount == 13);
+	IOCHECK(ios->IOS_pageSetup[0] == 612 &&
+		ios->IOS_pageSetup[1] == 792 &&
+		ios->IOS_pageSetup[2] == 1 &&
+		ios->IOS_pageSetup[3] == 72 * 8);
+
+	/* back to DOS in the second file: CR LF, the umlaut; the
+	 * transfer format freed, the metafile at its start */
+	md.IOMD_calls = 0;
+	tei = ImpexExportToMetafile(self, IO_ENTRY_META_EXPORT, vf, fh[1],
+				    chain, &md);
+	IOCHECK(tei.transError == TE_NO_ERROR && md.IOMD_calls == 1);
+	IOCHECK(FilePos(fh[1], 0, FILE_POS_RELATIVE) == 0);
+	n = IOReadFile(fh[1], buf, sizeof(buf));
+	IOCHECK(n == sizeof(dosText) - 1 && !memcmp(buf, dosText, n));
+	{
+	    VMInfoStruct vi;
+
+	    IOCHECK(!VMInfo(vf, VMCHAIN_GET_VM_BLOCK(chain), &vi));
+	}
+    }
+
+    /* a custom error message of the metafile library comes back */
+    md.IOMD_custom = 1;
+    chain = 0;
+    tei = ImpexImportFromMetafile(self, IO_ENTRY_META_IMPORT, vf, fh[0],
+				  &chain, &md);
+    IOCHECK(tei.transError == TE_CUSTOM && tei.customMsgHandle != 0);
+    if (tei.customMsgHandle)
+	MemFree(tei.customMsgHandle);
+
+    GeodeFreeLibrary(ascii);
+
+    /* deleted, closed */
+    tei = ImpexDeleteTempFile(name[0], fh[0], IMPEX_TEMP_NATIVE_FILE);
+    IOCHECK(tei.transError == TE_NO_ERROR);
+    tei = ImpexDeleteTempFile(name[1], fh[1], IMPEX_TEMP_NATIVE_FILE);
+    IOCHECK(tei.transError == TE_NO_ERROR);
+    tei = ImpexDeleteTempFile(vmName, vf, IMPEX_TEMP_VM_FILE);
+    IOCHECK(tei.transError == TE_NO_ERROR);
+    IOCHECK(!IOWasteExists(name[0]) && !IOWasteExists(name[1]) &&
+	    !IOWasteExists(vmName));
+    /* the first name free again */
+    tei = ImpexCreateTempFile(name[0], IMPEX_TEMP_NATIVE_FILE, &fh[0]);
+    IOCHECK(tei.transError == TE_NO_ERROR && !strcmp(name[0], "Impex00"));
+    (void) ImpexDeleteTempFile(name[0], fh[0], IMPEX_TEMP_NATIVE_FILE);
+}
+
+/***********************************************************************
+ *		The controllers' children
+ ***********************************************************************/
+
+/* a child of the import controller's UI (NullOptr: not built) */
+static optr
+IOImportChild(Message offsetMsg)
+{
+    optr fs = @call IOImport::MSG_IMPORT_CONTROL_GET_FILE_SELECTOR();
+    ChunkHandle ch;
+
+    if (!fs)
+	return NullOptr;
+    ch = @call {MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET}
+	IOImport::(offsetMsg)(IMPORTC_DEFAULT_FEATURES);
+    return ch ? ConstructOptr(OptrToHandle(fs), ch) : NullOptr;
+}
+
+/* the format list: its items, the first one's moniker, the format of
+ * the FormatInfo block */
+static void
+IOCheckFormatList(optr list, word w)
+{
+    char moniker[40];
+    optr item;
+    ChunkHandle mc;
+    VisMoniker *vm;
+    MemHandle fi;
+    IOFormatInfo *f;
+    IOFormatDescriptor *ifd;
+    IOLibraryDescriptor *ild;
+    word sel = 0xffff, count;
+
+    IOCHECK(list != NullOptr);
+    if (!list)
+	return;
+    ios->IOS_formats[w] = @call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS();
+    /* only Ascii: eps.geo (TLPS) is no text library */
+    IOCHECK(ios->IOS_formats[w] == 1);
+    IOCHECK(@call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() == 0);
+    item = @call list::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(0);
+    IOCHECK(item != NullOptr);
+    moniker[0] = 0;
+    mc = item ? @call item::MSG_GEN_GET_VIS_MONIKER() : 0;
+    if (mc) {
+	(void) ObjLockObjBlock(OptrToHandle(item));
+	vm = LMemDerefHandles(OptrToHandle(item), mc);
+	if (!(vm->VM_type & VMT_GSTRING))
+	    strncpy(moniker, (char *) vm + VMWT_text, sizeof(moniker) - 1);
+	MemUnlock(OptrToHandle(item));
+    }
+    IOCHECK(!strcmp(moniker, "ASCII or Plain Text"));
+
+    count = @call list::MSG_FORMAT_LIST_GET_FORMAT_INFO(&sel, &fi);
+    IOCHECK(count == 1 && sel == 0 && fi != 0);
+    if (!fi || !count)
+	return;
+    f = MemLock(fi);
+    ifd = LMemDerefHandles(fi, *(ChunkHandle *)
+			   ChunkArrayElementToPtrHandles(fi, f->FI_formats,
+							 0, NULL));
+    ild = LMemDerefHandles(fi, ifd->IFD_library);
+    IOCHECK(!LocalCmpStringsNoCase(ild->ILD_fileName, "ascii.geo", 0));
+    IOCHECK(!strcmp(ifd->IFD_defaultFileMask, "*"));
+    IOCHECK(ifd->IFD_formatNumber == 0 && ifd->IFD_dataClass == IDC_TEXT);
+    IOCHECK(!ifd->IFD_importUIFlag && !ifd->IFD_exportUIFlag);
+    IOCHECK(ifd->IFD_formatNameLen == sizeof("ASCII or Plain Text") &&
+	    !strcmp((char *) (ifd + 1), "ASCII or Plain Text"));
+    MemUnlock(fi);
+}
+
+/* an import of a file of DOCUMENT with the format selected */
+static void
+IOImportFile(const char *name)
+{
+    optr fs = @call IOImport::MSG_IMPORT_CONTROL_GET_FILE_SELECTOR();
+
+    IOCHECK(fs != NullOptr);
+    if (!fs)
+	return;
+    (void) @call fs::MSG_GEN_PATH_SET("", SP_DOCUMENT);
+    (void) @call fs::MSG_GEN_FILE_SELECTOR_SET_SELECTION((char *) name);
+    @call IOImport::MSG_IMPORT_CONTROL_IMPORT();
+}
+
+/* an export to a file of DOCUMENT */
+static void
+IOExportFile(const char *name, word text)
+{
+    optr fs = @call IOExport::MSG_EXPORT_CONTROL_GET_FILE_SELECTOR();
+    optr field = @call IOExport::MSG_EXPORT_CONTROL_GET_FILE_NAME_FIELD();
+
+    IOCHECK(fs != NullOptr && field != NullOptr);
+    if (!fs || !field)
+	return;
+    ios->IOS_exportText = text;
+    (void) @call fs::MSG_GEN_PATH_SET("", SP_DOCUMENT);
+    @call field::MSG_VIS_TEXT_REPLACE_ALL_PTR(name, 0);
+    @call IOExport::MSG_EXPORT_CONTROL_EXPORT();
+}
+
+/* a file of DOCUMENT gone */
+static void
+IODocDelete(const char *name)
+{
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    (void) FileDelete(name);
+    FilePopDir();
+}
+
+/***********************************************************************
+ *		The map controller (steps 50 to 53)
+ ***********************************************************************/
+
+/* the application's notification block: three fields with default
+ * names (kept: the controller refers to it) */
+static MemHandle ioMapBlock;
+
+/* its lists: ImpexMapControlBox, ListGroup, the source, destination
+ * and map lists (Map/mapCtrl.ui) */
+static optr
+IOMapList(word n)
+{
+    optr box = @call IOMap::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    optr group = box ? @call box::MSG_GEN_FIND_CHILD_AT_POSITION(0)
+		     : NullOptr;
+
+    return group ? @call group::MSG_GEN_FIND_CHILD_AT_POSITION(n)
+		 : NullOptr;
+}
+
+static void
+IOMapSelect(word source, word dest)
+{
+    optr s = IOMapList(0), d = IOMapList(1);
+
+    if (s)
+	@call s::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(source, FALSE);
+    if (d)
+	@call d::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(dest, FALSE);
+}
+
+static void
+IOMapStep(word step)
+{
+    TempGenControlInstance *t;
+    ImpexMapFileInfoHeader *h;
+    MapListBlockHeader *mlbh;
+    ChunkMapList *cml;
+    MemHandle mh;
+    optr o, item;
+    ChunkHandle mc;
+    VisMoniker *vm;
+    word i, n;
+
+    switch (step) {
+    case 50:
+	@call IOMap::MSG_GEN_INTERACTION_INITIATE();
+	@call IOMap::MSG_GEN_UPDATE_VISUAL(VUM_NOW);
+	break;
+    case 51:
+	/* the application's fields told (GWNT_MAP_APP_CHANGE) */
+	IOCHECK(@call IOMap::MSG_VIS_QUERY_WINDOW() != 0);
+	t = ObjVarFindData(@IOMap, TEMP_GEN_CONTROL_INSTANCE);
+	IOCHECK(t != NULL && t->TGCI_childBlock != 0);
+	if (!t || !t->TGCI_childBlock)
+	    break;
+	ioMapBlock = MemAllocLMem(LMEM_TYPE_GENERAL,
+				  sizeof(ImpexMapFileInfoHeader));
+	h = MemLock(ioMapBlock);
+	h->IMFIH_fieldChunk = 0;
+	h->IMFIH_numFields = 3;
+	h->IMFIH_flag = DFNU_FIELD;
+	MemUnlock(ioMapBlock);
+	MemInitRefCount(ioMapBlock, 1);
+	@call IOMap::MSG_GEN_CONTROL_UPDATE_UI(0, t->TGCI_childBlock, 0,
+		t->TGCI_features, ioMapBlock, GWNT_MAP_APP_CHANGE,
+		MANUFACTURER_ID_GEOWORKS);
+	break;
+    case 52:
+	/* the lists: three fields each, no map yet; map 0 -> 0 */
+	for (i = 0; i < 3; i++) {
+	    o = IOMapList(i);
+	    ios->IOS_mapItems[i] = o ?
+		@call o::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS() : 0xffff;
+	}
+	IOCHECK(ios->IOS_mapItems[0] == 3 && ios->IOS_mapItems[1] == 3);
+	IOCHECK(ios->IOS_mapItems[2] == 0);
+	o = IOMapList(0);
+	item = o ? @call o::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(0) : NullOptr;
+	mc = item ? @call item::MSG_GEN_GET_VIS_MONIKER() : 0;
+	if (mc) {
+	    (void) ObjLockObjBlock(OptrToHandle(item));
+	    vm = LMemDerefHandles(OptrToHandle(item), mc);
+	    if (!(vm->VM_type & VMT_GSTRING))
+		strncpy(ios->IOS_mapMoniker, (char *) vm + VMWT_text,
+			sizeof(ios->IOS_mapMoniker) - 1);
+	    MemUnlock(OptrToHandle(item));
+	}
+	IOCHECK(IOSTARTS(ios->IOS_mapMoniker, "Field 1"));
+	IOMapSelect(0, 0);
+	@call IOMap::MSG_IMC_MAP_ENTRY();
+	/* 1 -> 2 */
+	IOMapSelect(1, 2);
+	@call IOMap::MSG_IMC_MAP_ENTRY();
+	/* source 1 again: an error box (answered by the test) */
+	ios->IOS_answered = 0;
+	IOMapSelect(1, 1);
+	@call IOMap::MSG_IMC_MAP_ENTRY();
+	break;
+    case 53:
+	IOCHECK(ios->IOS_answered == 1);
+	IOCHECK(IOSTARTS(ios->IOS_dlgText, "This source field has already "
+			 "been mapped."));
+	o = IOMapList(2);
+	IOCHECK(o && @call o::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS() == 2);
+	/* the map for the library: the entries in their order */
+	mh = @call IOMap::MSG_IMC_MAP_GET_MAP_DATA();
+	IOCHECK(mh != 0);
+	if (!mh)
+	    break;
+	mlbh = MemLock(mh);
+	n = ChunkArrayGetCountHandles(mh, mlbh->MLBH_chunk1);
+	ios->IOS_mapData[0] = mlbh->MLBH_numDestFields;
+	ios->IOS_mapData[1] = n;
+	for (i = 0; i < n && i < 2; i++) {
+	    cml = ChunkArrayElementToPtrHandles(mh, mlbh->MLBH_chunk1, i,
+						NULL);
+	    ios->IOS_mapData[2 + 2 * i] = cml->CML_source;
+	    ios->IOS_mapData[3 + 2 * i] = cml->CML_dest;
+	}
+	MemUnlock(mh);
+	MemFree(mh);
+	IOCHECK(ios->IOS_mapData[0] == 3 && ios->IOS_mapData[1] == 2);
+	IOCHECK(ios->IOS_mapData[2] == 0 && ios->IOS_mapData[3] == 0);
+	IOCHECK(ios->IOS_mapData[4] == 1 && ios->IOS_mapData[5] == 2);
+	/* taken: the next one is a new block */
+	IOCHECK(@call IOMap::MSG_IMC_MAP_GET_MAP_DATA() == 0);
+	(void) @call IOMap::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    }
+}
+
+/***********************************************************************
+ *		The steps
+ ***********************************************************************/
+
+@method IOProcessClass, MSG_IO_STEP
+{
+    optr o;
+    char buf[64];
+
+    switch (step) {
+    case 1:
+	IOStepMetafile();
+	break;
+    case 2:
+	/* both dialogs up: their UI built, the format lists filled */
+	@call IOImport::MSG_GEN_INTERACTION_INITIATE();
+	@call IOImport::MSG_GEN_UPDATE_VISUAL(VUM_NOW);
+	@call IOExport::MSG_GEN_INTERACTION_INITIATE();
+	@call IOExport::MSG_GEN_UPDATE_VISUAL(VUM_NOW);
+	break;
+    case 3:
+	IOCHECK(@call IOImport::MSG_VIS_QUERY_WINDOW() != 0);
+	IOCHECK(@call IOExport::MSG_VIS_QUERY_WINDOW() != 0);
+	IOCheckFormatList(IOImportChild(
+			MSG_IMPORT_CONTROL_GET_FORMAT_LIST_OFFSET), 0);
+	IOCheckFormatList(@call IOExport::MSG_EXPORT_CONTROL_GET_FORMAT_LIST(),
+			  1);
+	/* the default mask of the format: in the import's mask field
+	 * and file selector; the export's default name */
+	o = IOImportChild(MSG_IMPORT_CONTROL_GET_FILE_MASK_OFFSET);
+	IOCHECK(o != NullOptr);
+	if (o && @call o::MSG_VIS_TEXT_GET_TEXT_SIZE() < 16)
+	    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(ios->IOS_mask[0]);
+	IOCHECK(!strcmp(ios->IOS_mask[0], "*"));
+	o = @call IOImport::MSG_IMPORT_CONTROL_GET_FILE_SELECTOR();
+	buf[0] = 0;
+	if (o)
+	    @call o::MSG_GEN_FILE_SELECTOR_GET_MASK(buf);
+	strncpy(ios->IOS_mask[1], buf, 15);
+	IOCHECK(!strcmp(buf, "*"));
+	o = @call IOExport::MSG_EXPORT_CONTROL_GET_FILE_NAME_FIELD();
+	IOCHECK(o != NullOptr);
+	if (o && @call o::MSG_VIS_TEXT_GET_TEXT_SIZE() < 16)
+	    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(ios->IOS_defName);
+	IOCHECK(!strcmp(ios->IOS_defName, "UNNAMED"));
+	ios->IOS_children[0] = @call IOImport::MSG_GEN_COUNT_CHILDREN();
+	ios->IOS_children[1] = @call IOExport::MSG_GEN_COUNT_CHILDREN();
+	break;
+    case 10:
+	IOImportFile("IMPTEST.TXT");
+	break;
+    case 11:
+	/* the transfer item of the import, from the impex thread */
+	IOCHECK(ios->IOS_imports == 1);
+	IOCHECK(ios->IOS_onOtherThread);
+	IOCHECK(ios->IOS_returnMsgOK && ios->IOS_impexODOK);
+	IOCHECK(ios->IOS_dataClass == IDC_TEXT);
+	IOCHECK(ios->IOS_format == CIF_TEXT &&
+		ios->IOS_manuf == MANUFACTURER_ID_GEOWORKS);
+	IOCHECK(!strcmp(ios->IOS_text,
+			"Line one\rZ\x8ahler\tTab\r\x0cPage\r"));
+	IOCHECK(ios->IOS_textCount == 27);
+	IOCHECK(ios->IOS_pageSetup[0] == 612 && ios->IOS_pageSetup[2] == 1);
+	/* the thread done: told, its notify box gone */
+	IOCHECK(ios->IOS_completed[0] == 1 && ios->IOS_success[0]);
+	IOCHECK(ios->IOS_cancels == 1);
+	IOCHECK(ios->IOS_acks[0] == 1 && !ios->IOS_detachAcks[0]);
+	IOCHECK(@call IOImport::MSG_GEN_COUNT_CHILDREN() ==
+		ios->IOS_children[0]);
+	break;
+    case 20:
+	IOExportFile("EXPTEST.TXT", 0);
+	break;
+    case 21:
+	IOCHECK(ios->IOS_exports == 1);
+	IOCHECK(ios->IOS_onOtherThread);
+	IOCHECK(ios->IOS_returnMsgOK && ios->IOS_impexODOK);
+	IOCHECK(ios->IOS_dataClass == IDC_TEXT);
+	IOCHECK(ios->IOS_completed[1] == 1 && ios->IOS_success[1]);
+	/* (MSG_IMPORT_CONTROL_CANCEL to the export controller: its own
+	 * cancel, nothing to the process) */
+	IOCHECK(ios->IOS_cancels == 1);
+	IOCHECK(ios->IOS_acks[1] == 1 && !ios->IOS_detachAcks[1]);
+	IOCHECK(@call IOExport::MSG_GEN_COUNT_CHILDREN() ==
+		ios->IOS_children[1]);
+	break;
+    case 22:
+	IOExportFile("BIG.TXT", 1);
+	break;
+    case 23:
+	IOCHECK(ios->IOS_exports == 2);
+	IOCHECK(ios->IOS_completed[1] == 2 && ios->IOS_success[1]);
+	break;
+    case 24:
+	/* over the first one: asked (the test says yes) */
+	ios->IOS_answered = 0;
+	ios->IOS_answer = IC_YES;
+	IOExportFile("EXPTEST.TXT", 2);
+	break;
+    case 25:
+	IOCHECK(ios->IOS_answered == 1 && ios->IOS_dlgUp);
+	IOCHECK(IOSTARTS(ios->IOS_dlgText, "A document or file with this "
+			 "name already exists."));
+	IOCHECK(ios->IOS_exports == 3);
+	IOCHECK(ios->IOS_completed[1] == 3 && ios->IOS_success[1]);
+	break;
+    case 26:
+	/* again, the answer no: no export, the file kept */
+	ios->IOS_answered = 0;
+	ios->IOS_answer = IC_NO;
+	IOExportFile("EXPTEST.TXT", 0);
+	break;
+    case 27:
+	IOCHECK(ios->IOS_answered == 1);
+	IOCHECK(ios->IOS_exports == 3);
+	/* (a question is no error: a success, as the asm) */
+	IOCHECK(ios->IOS_completed[1] == 4 && ios->IOS_success[1]);
+	break;
+    case 30:
+	/* a character the code page does not have: TE_IMPORT_ERROR, its
+	 * string of TransErrorStrings */
+	ios->IOS_answered = 0;
+	ios->IOS_answer = IC_OK;
+	IOImportFile("BAD.TXT");
+	break;
+    case 31:
+	IOCHECK(ios->IOS_answered == 1 && ios->IOS_dlgUp);
+	IOCHECK(IOSTARTS(ios->IOS_dlgText, "An error occurred during "
+			 "import."));
+	IOCHECK(ios->IOS_imports == 1);
+	IOCHECK(ios->IOS_completed[0] == 2 && !ios->IOS_success[0]);
+	IOCHECK(ios->IOS_cancels == 1);
+	IOCHECK(@call IOImport::MSG_GEN_COUNT_CHILDREN() ==
+		ios->IOS_children[0]);
+	break;
+    case 32:
+	/* the file selected went: it cannot be opened */
+	ios->IOS_answered = 0;
+	o = @call IOImport::MSG_IMPORT_CONTROL_GET_FILE_SELECTOR();
+	if (o) {
+	    (void) @call o::MSG_GEN_PATH_SET("", SP_DOCUMENT);
+	    (void) @call o::MSG_GEN_FILE_SELECTOR_SET_SELECTION("GONE.TXT");
+	}
+	IODocDelete("GONE.TXT");
+	@call IOImport::MSG_IMPORT_CONTROL_IMPORT();
+	break;
+    case 33:
+	IOCHECK(ios->IOS_answered == 1);
+	IOCHECK(IOSTARTS(ios->IOS_dlgText, "A disk error was encountered "
+			 "while opening the file."));
+	IOCHECK(ios->IOS_imports == 1);
+	IOCHECK(ios->IOS_completed[0] == 3 && !ios->IOS_success[0]);
+	break;
+    case 34:
+	/* a name that is no name */
+	ios->IOS_answered = 0;
+	IOExportFile("A*B?.TXT", 0);
+	break;
+    case 35:
+	IOCHECK(ios->IOS_answered == 1);
+	IOCHECK(IOSTARTS(ios->IOS_dlgText, "You must give the file a valid "
+			 "DOS file name"));
+	IOCHECK(ios->IOS_exports == 3);
+	IOCHECK(ios->IOS_completed[1] == 5 && !ios->IOS_success[1]);
+	break;
+    case 36:
+	/* the error box of the controller that blocks no one, its
+	 * answer the cancel message (ATTR_IMPORT_CONTROL_CANCEL_...) */
+	ios->IOS_answered = 0;
+	@call IOImport::MSG_IMPORT_EXPORT_SHOW_ERROR(NULL, 80);
+	break;
+    case 37:
+	IOCHECK(ios->IOS_answered == 1);
+	IOCHECK(IOSTARTS(ios->IOS_dlgText, "No translation libraries could "
+			 "be found."));
+	/* hidden errors: no box */
+	(void) ObjVarAddData(@IOImport, ATTR_IMPORT_EXPORT_HIDE_ERRORS, 0);
+	@call IOImport::MSG_IMPORT_EXPORT_SHOW_ERROR(NULL, 80);
+	IOCHECK(@call IOApp::MSG_GEN_COUNT_CHILDREN() ==
+		ios->IOS_baseChildren);
+	(void) ObjVarDeleteData(@IOImport, ATTR_IMPORT_EXPORT_HIDE_ERRORS);
+	break;
+    case 38:
+	IOCHECK(ios->IOS_cancels == 2);
+	break;
+    case 40:
+	/* an export the application does not complete: the application
+	 * detaches with the thread waiting */
+	ios->IOS_hold = 1;
+	IOExportFile("HOLD.TXT", 0);
+	break;
+    case 50: case 51: case 52: case 53:
+	IOMapStep(step);
+	break;
+    case IO_STEP_ANSWER:
+	@call IOApp::MSG_IO_ANSWER();
+	break;
+    }
+}
+
+@method IOProcessClass, MSG_META_ATTACH_PROCESS
+{
+    ios->IOS_process = GeodeGetProcessHandle();
+    ios->IOS_thread = (ThreadHandle) ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+    ios->IOS_attached++;
+    @callsuper();
+}
+
+@method IOProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    word *msg;
+    optr *dest;
+
+    @callsuper();
+    /* the export's action set by message; the import's cancel */
+    @call IOExport::MSG_EXPORT_CONTROL_SET_ACTION(
+	ConstructOptr(GeodeGetProcessHandle(), 0), MSG_IO_EXPORT);
+    msg = ObjVarAddData(@IOImport, ATTR_IMPORT_CONTROL_CANCEL_MESSAGE,
+			sizeof(word));
+    *msg = MSG_IO_CANCELLED;
+    dest = ObjVarAddData(@IOImport, ATTR_IMPORT_CONTROL_CANCEL_DESTINATION,
+			 sizeof(optr));
+    *dest = ConstructOptr(GeodeGetProcessHandle(), 0);
+    ios->IOS_baseChildren = @call IOApp::MSG_GEN_COUNT_CHILDREN();
+    ios->IOS_opened++;
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void
+IOStep(word step)
+{
+    @call ConstructOptr(ios->IOS_process, 0)::MSG_IO_STEP(step);
+}
+
+/* the counters into the test's copy from now on */
+void
+IOMirror(IOState *copy)
+{
+    memcpy(copy, ios, sizeof(IOState));
+    ios = copy;
+}

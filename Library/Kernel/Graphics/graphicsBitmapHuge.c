@@ -40,6 +40,8 @@ void GrDrawHugeBitmap(GStateHandle gstate, sword x, sword y,
 
     if (GrPathRect(gstate, FALSE, x, y, GrGetHugeBitmapSize(vmFile, vmBlk)))
 	return;
+    (void) HugeBitmapToString(gstate, GR_DRAW_BITMAP, FALSE, x, y,
+			      vmFile, vmBlk);
     GrEnterGraphics(gstate, &d);
     GrSetDocPenPos(d.GD_gs, x, y);
     DrawHuge(&d, x, y, vmFile, vmBlk, FALSE);
@@ -53,6 +55,8 @@ void GrFillHugeBitmap(GStateHandle gstate, sword x, sword y,
 
     if (GrPathRect(gstate, FALSE, x, y, GrGetHugeBitmapSize(vmFile, vmBlk)))
 	return;
+    (void) HugeBitmapToString(gstate, GR_FILL_BITMAP, FALSE, x, y,
+			      vmFile, vmBlk);
     GrEnterGraphics(gstate, &d);
     GrSetDocPenPos(d.GD_gs, x, y);
     DrawHuge(&d, x, y, vmFile, vmBlk, TRUE);
@@ -67,6 +71,8 @@ static void HugeAtCP(GStateHandle gstate, VMFileHandle vmFile,
 
     if (GrPathRect(gstate, TRUE, 0, 0, GrGetHugeBitmapSize(vmFile, vmBlk)))
 	return;
+    (void) HugeBitmapToString(gstate, fill ? GR_FILL_BITMAP_CP :
+			      GR_DRAW_BITMAP_CP, TRUE, 0, 0, vmFile, vmBlk);
     pen = GrGetCurPos(gstate);
     GrEnterGraphics(gstate, &d);
     DrawHuge(&d, (sword) (word) pen, (sword) (word) (pen >> 16), vmFile,

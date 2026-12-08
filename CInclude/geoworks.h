@@ -300,6 +300,9 @@ typedef enum /* word */ {
 
 } GeoWorksNotificationType;
 
+/* the name of geoworks.def (the C name above is a slip, kept) */
+#define GWNT_BITMAP_CURRENT_FORMAT_CHANGE GWNT_BITMAP_CURRNET_FORMAT_CHANGE
+
 /* %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 	GenApplication GCNList enums
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

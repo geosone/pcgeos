@@ -1,0 +1,118 @@
+/*
+ * mainImport.goc -- after mainImport.asm: the import side of the impex
+ * thread: MSG_ITP_IMPORT opens the source file, has the translation
+ * library convert it into the transfer VM file and hands that to the
+ * application; MSG_ITP_IMPORT_TO_APP_COMPLETE ends the thread.
+ */
+@include "impexInt.goh"
+@include <Objects/gDocCtrl.goh>
+
+/***********************************************************************
+ *		PrepareSourceFile
+ ***********************************************************************
+ * SYNOPSIS:	Open the source file (read only) and go to its start
+ * RETURN:	TRUE on error (box shown)
+ ***********************************************************************/
+static Boolean
+PrepareSourceFile(ImpexThreadInfo *iti)
+{
+    ImpexError error;
+    FileHandle fh;
+    word err;
+    Boolean ret = FALSE;
+
+    if (GetAndSetPath(iti)) {
+	error = IE_BAD_FILE_PATH;
+	goto doDialog;
+    }
+    fh = FileOpen(iti->ITI_srcDestName, FILE_DENY_NONE | FILE_ACCESS_R);
+    if (!fh) {
+	err = ThreadGetError();
+	if (err == ERROR_SHARING_VIOLATION)
+	    error = IE_FILE_ALREADY_OPEN;
+	else if (err == ERROR_TOO_MANY_OPEN_FILES)
+	    error = IE_TOO_MANY_OPEN_FILES;
+	else
+	    error = IE_FILE_MISC_ERROR;
+	goto doDialog;
+    }
+    /* (FLOPPY_BASED_DOCUMENTS, the size check: not in this build) */
+    iti->ITI_srcDestFile = fh;
+    ResetFilePos(fh);
+    goto done;
+
+doDialog:
+    (void) DisplayErrorAndBlock(iti, error, iti->ITI_srcDestName, NULL);
+    ret = TRUE;
+done:
+    FilePopDir();
+    return ret;
+}
+
+/***********************************************************************
+ *		ITPImport -- MSG_ITP_IMPORT for ImpexThreadProcessClass
+ ***********************************************************************
+ * SYNOPSIS:	Import the file into the transfer VM file and send it
+ *		to the application; on an error the thread goes away
+ ***********************************************************************/
+@extern method ImpexThreadProcessClass, MSG_ITP_IMPORT
+{
+    ImpexThreadInfo *iti;
+    TransImportResult result;
+    TransError err;
+
+    iti = ImpexThreadInfoPLock(threadInfo);
+    if (PrepareToCallLibrary(iti, TR_GET_IMPORT_OPTIONS))
+	goto error;
+    if (PrepareSourceFile(iti))
+	goto error;
+    if (CreateTransferVMFile(iti))
+	goto error;
+
+    err = CallLibrary(&iti, TR_IMPORT, NULL, &result);
+    if (err)
+	goto importError;
+
+    if (SendMessageToApplication(&iti, MSG_IMPORT_CONTROL_IMPORT_COMPLETE,
+				 result.TIR_transferVMChain,
+				 result.TIR_clipboardFormat,
+				 result.TIR_manufacturerID))
+	goto error;
+done:
+    ImpexThreadInfoUnlockV(iti);
+    return;
+
+importError:
+    if (err == TE_INVALID_FORMAT &&
+	(iti->ITI_state & ITS_IMPORTING_NO_IDEA)) {
+	(void) DisplayErrorAndBlock(iti, IE_NO_IDEA_FORMAT, NULL, NULL);
+	goto error;
+    }
+    DisplayTransError(iti, err, result.TIR_customMsg);
+    @send ,forceQueue iti->ITI_appDest::
+	MSG_GEN_DOCUMENT_CONTROL_IMPORT_CANCELLED();
+error:
+    DestroyThread(iti);
+    goto done;
+}
+
+/***********************************************************************
+ *		ITPImportToAppComplete
+ ***********************************************************************
+ * SYNOPSIS:	The application has the data: the thread goes away
+ *		(with _ANNOUNCE_NO_IDEA_FORMAT announcing the format
+ *		found first)
+ ***********************************************************************/
+@extern method ImpexThreadProcessClass, MSG_ITP_IMPORT_TO_APP_COMPLETE
+{
+    ImpexThreadInfo *iti;
+
+    iti = ImpexThreadInfoPLock(itParams->ITP_internal.IITP_threadInfo);
+#if _ANNOUNCE_NO_IDEA_FORMAT
+    if ((iti->ITI_state & ITS_IMPORTING_NO_IDEA) &&
+	!(iti->ITI_state & ITS_TRANSPARENT_IMPORT_EXPORT))
+	iti->ITI_state |= ITS_WILL_ANNOUNCE_FORMAT;
+#endif
+    DestroyThread(iti);
+    ImpexThreadInfoUnlockV(iti);
+}

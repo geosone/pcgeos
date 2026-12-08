@@ -1,0 +1,282 @@
+/*
+ * uiFormatListLow.goc -- after uiFormatListLow.asm: FormatEnum, the
+ * FormatInfo block of the formats of all translation libraries in
+ * SP_IMPORT_EXPORT_DRIVERS: a chunk array of ImpexLibraryDescriptors
+ * and one of ImpexFormatDescriptors, sorted by name.
+ *
+ * Port32: the asm found the libraries with FileEnum (GEOS executables
+ * whose token matched tokenTable) and read each one's
+ * TranslationLibraryHeader and format strings from its geode file
+ * without loading it.  A Port32 geode file is a host module, so here
+ * each "*.geo" of the directory is loaded (ImpexLoadLibrary), its token
+ * checked (GeodeGetInfo), its TransLibraryHeader found by name
+ * (GeodeFindExport) and its format table read from its strings
+ * resource, then the library is freed again.
+ */
+@include "impexInt.goh"
+
+/* the tokens of the translation libraries per data class */
+static const TokenTableStruct tokenTable[NUMBER_IMPEX_DATA_CLASSES] = {
+    { IDC_TEXT, XLAT_TOKEN_TEXT_12, XLAT_TOKEN_TEXT_34 },
+    { IDC_GRAPHICS, XLAT_TOKEN_GRAPHICS_12, XLAT_TOKEN_GRAPHICS_34 },
+    { IDC_SPREADSHEET, XLAT_TOKEN_SPREADSHEET_12,
+      XLAT_TOKEN_SPREADSHEET_34 },
+    { IDC_FONT, XLAT_TOKEN_FONT_12, XLAT_TOKEN_FONT_34 }
+};
+
+/* the pattern of the libraries' files (the asm: FESF_GEOS_EXECS) */
+#define IMPEX_LIBRARY_PATTERN	"*.geo"
+
+/***********************************************************************
+ *		LocateLibraries
+ ***********************************************************************
+ * SYNOPSIS:	The names of the library files in the current directory
+ * RETURN:	the count; *names = the block of ImpexFileNames (0: none)
+ ***********************************************************************/
+static word
+LocateLibraries(MemHandle *names)
+{
+    FileEnumParams fep;
+
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_CALLBACK;
+    fep.FEP_matchAttrs = NULL;
+    fep.FEP_callback = (void *) FESC_WILDCARD;
+    fep.FEP_cbData1 = (uintptr_t) IMPEX_LIBRARY_PATTERN;
+    fep.FEP_cbData2 = TRUE;			/* without case */
+    fep.FEP_skipCount = 0;
+    fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    fep.FEP_returnSize = sizeof(ImpexFileName);
+    fep.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME;
+    *names = 0;
+    return FileEnum(&fep, names, NULL);
+}
+
+/***********************************************************************
+ *		ImpexCheckLibraryType
+ ***********************************************************************
+ * SYNOPSIS:	Whether the library's token is one of tokenTable for a
+ *		data class asked for
+ * RETURN:	TRUE if not (the asm: carry set)
+ ***********************************************************************/
+static Boolean
+ImpexCheckLibraryType(GeodeHandle lib, ImpexDataClasses dataClasses)
+{
+    GeodeToken token;
+    word w1, w2, i;
+
+    (void) GeodeGetInfo(lib, GGIT_TOKEN_ID, &token);
+    w1 = (word) ((byte) token.GT_chars[0] | (byte) token.GT_chars[1] << 8);
+    w2 = (word) ((byte) token.GT_chars[2] | (byte) token.GT_chars[3] << 8);
+    for (i = 0; i < NUMBER_IMPEX_DATA_CLASSES; i++)
+	if ((dataClasses & tokenTable[i].TTS_type) &&
+	    w1 == tokenTable[i].TTS_tokenWord1 &&
+	    w2 == tokenTable[i].TTS_tokenWord2)
+	    return FALSE;
+    return TRUE;
+}
+
+/* the state of ProcessLibrary (the asm's locals) */
+typedef struct {
+    MemHandle		PLS_formatInfo;	/* the FormatInfo block */
+    ChunkHandle		PLS_libraryChunk; /* its ImpexLibraryDescriptor */
+    ImpexDataClasses	PLS_libraryClass;
+    MemHandle		PLS_strings;	/* the library's strings */
+} ProcessLibraryState;
+
+/***********************************************************************
+ *		AllocFormatDescriptor
+ ***********************************************************************
+ * SYNOPSIS:	Allocate and initialize the ImpexFormatDescriptor of a
+ *		format and append it to FI_formats
+ ***********************************************************************/
+static void
+AllocFormatDescriptor(ProcessLibraryState *pls,
+		      const ImpexFormatGeodeInfo *ifgi, word formatNumber)
+{
+    MemHandle fi = pls->PLS_formatInfo;
+    ImpexFormatDescriptor *ifd;
+    const TCHAR *name, *mask;
+    ChunkHandle ch, *elt;
+    word size, i;
+
+    name = LMemDerefHandles(pls->PLS_strings, ifgi->IFGI_headerString);
+    size = LMemGetChunkSizeHandles(pls->PLS_strings,
+				   ifgi->IFGI_headerString);
+    ch = LMemAlloc(fi, (word) (size + sizeof(ImpexFormatDescriptor)));
+    elt = ChunkArrayAppendHandles(fi,
+				  ((FormatInfo *) MemDeref(fi))->FI_formats,
+				  0);
+    *elt = ch;
+
+    ifd = LMemDerefHandles(fi, ch);
+    ifd->IFD_library = pls->PLS_libraryChunk;
+    ifd->IFD_dataClass = pls->PLS_libraryClass;
+    ifd->IFD_formatNameLen = (word) (size / sizeof(TCHAR));
+    memcpy(IFD_FORMAT_NAME(ifd), name, size);
+
+    /* the mask: at most its 12 characters (the asm copied 12) */
+    mask = LMemDerefHandles(pls->PLS_strings, ifgi->IFGI_fileSpecString);
+    for (i = 0; i < IMPEX_FILE_MASK_STRING_LENGTH && mask[i]; i++)
+	ifd->IFD_defaultFileMask[i] = mask[i];
+    for (; i < IMPEX_FILE_MASK_STRING_LENGTH; i++)
+	ifd->IFD_defaultFileMask[i] = 0;
+
+    ifd->IFD_importUIFlag = ifgi->IFGI_importUI != NullOptr;
+    ifd->IFD_exportUIFlag = ifgi->IFGI_exportUI != NullOptr;
+    ifd->IFD_formatNumber = formatNumber;
+}
+
+/***********************************************************************
+ *		ProcessLibrary
+ ***********************************************************************
+ * SYNOPSIS:	Add the formats of a library (with the capability asked
+ *		for) to the FormatInfo block
+ * RETURN:	0 if all is well or the library is not of a data class
+ *		asked for; else the ImpexError + 1 (the asm: carry set,
+ *		ax = the error)
+ ***********************************************************************/
+static word
+ProcessLibrary(MemHandle fi, const TCHAR *fileName,
+	       ImpexFormatInfo capability, ImpexDataClasses dataClasses)
+{
+    const TranslationLibraryHeader *tlh;
+    const ImpexFormatGeodeInfo *table;
+    ImpexLibraryDescriptor desc, *ild;
+    ProcessLibraryState pls;
+    GeodeLoadError gerr;
+    GeodeHandle lib;
+    ChunkHandle *elt;
+    word error = 0, n, formatNumber;
+
+    /* OpenLibrary */
+    memset(&desc, 0, sizeof(desc));
+    memcpy(desc.ILD_fileName, fileName, IMPEX_NAME_SIZE);
+    lib = ImpexLoadLibrary(&desc, &gerr);
+    if (!lib)
+	return IE_COULD_NOT_OPEN_XLIB + 1;
+    if (ImpexCheckLibraryType(lib, dataClasses))
+	goto done;			/* not one asked for: skip it */
+
+    pls.PLS_formatInfo = fi;
+    pls.PLS_libraryChunk = LMemAlloc(fi, sizeof(ImpexLibraryDescriptor));
+    ild = LMemDerefHandles(fi, pls.PLS_libraryChunk);
+    memcpy(ild->ILD_fileName, desc.ILD_fileName, IMPEX_NAME_SIZE);
+    elt = ChunkArrayAppendHandles(fi,
+				  ((FormatInfo *) MemDeref(fi))->FI_libraries,
+				  0);
+    *elt = pls.PLS_libraryChunk;
+
+    /* LoadExtendedInfo */
+    tlh = GeodeFindExport(lib, TRANS_LIBRARY_HEADER_NAME);
+    if (!tlh) {
+	error = IE_ERROR_READING_XLIB + 1;
+	goto done;
+    }
+    if (tlh->TLH_validHeaderMarker[0] != TLH_VALID_0 ||
+	tlh->TLH_validHeaderMarker[1] != TLH_VALID_1 ||
+	tlh->TLH_validHeaderMarker2[0] != TLH_VALID_0 ||
+	tlh->TLH_validHeaderMarker2[1] != TLH_VALID_1) {
+	error = IE_ERROR_INVALID_XLIB + 1;
+	goto done;
+    }
+    pls.PLS_strings = GeodeGetGeodeResourceHandle(lib,
+						  tlh->TLH_stringsResource);
+    if (!pls.PLS_strings) {
+	error = IE_ERROR_READING_XLIB + 1;
+	goto done;
+    }
+    pls.PLS_libraryClass = (ImpexDataClasses) tlh->TLH_dataClass;
+    (void) MemLock(pls.PLS_strings);
+    table = LMemDerefHandles(pls.PLS_strings, tlh->TLH_formatTable);
+    /* (the formats numbered as the asm: only those taken count) */
+    formatNumber = 0;
+    for (n = 0; n < tlh->TLH_numberOfFormats; n++) {
+	if (!(table[n].IFGI_formatInfo & capability))
+	    continue;			/* if not capable, don't add */
+	AllocFormatDescriptor(&pls, &table[n], formatNumber);
+	formatNumber++;
+    }
+    MemUnlock(pls.PLS_strings);
+done:
+    GeodeFreeLibrary(lib);
+    return error;
+}
+
+/***********************************************************************
+ *		AlphaSort
+ ***********************************************************************
+ * SYNOPSIS:	The ChunkArraySort callback: two formats by name,
+ *		without case.  The elements are chunks of the FormatInfo
+ *		block, which the callback cannot be given (a word):
+ *		alphaSortBlock, set by FormatEnum right before the sort;
+ *		the sort enters the kernel nowhere where the thread could
+ *		be switched (no MemLock, no semaphore).
+ ***********************************************************************/
+static MemHandle alphaSortBlock;
+
+static sword
+AlphaSort(void *el1, void *el2, word valueForCallback)
+{
+    ImpexFormatDescriptor *d1, *d2;
+    word n;
+
+    (void) valueForCallback;
+    d1 = LMemDerefHandles(alphaSortBlock, *(ChunkHandle *) el1);
+    d2 = LMemDerefHandles(alphaSortBlock, *(ChunkHandle *) el2);
+    n = d1->IFD_formatNameLen;
+    if (d2->IFD_formatNameLen < n)
+	n = d2->IFD_formatNameLen;
+    return LocalCmpStringsNoCase(IFD_FORMAT_NAME(d1), IFD_FORMAT_NAME(d2),
+				 n);
+}
+
+/***********************************************************************
+ *		FormatEnum
+ ***********************************************************************
+ * SYNOPSIS:	The FormatInfo block of all formats of the data classes
+ *		with the capability; an error with a library is shown
+ *		(reportBlock not 0) and the library skipped
+ * RETURN:	the block; *numFormats = the number of formats
+ ***********************************************************************/
+MemHandle
+FormatEnum(MemHandle reportBlock, ImpexFormatInfo capability,
+	   ImpexDataClasses dataClasses, word *numFormats)
+{
+    MemHandle fi, names;
+    FormatInfo *f;
+    ChunkHandle formats, libraries;
+    TCHAR *name;
+    word count, i, error;
+
+    fi = MemAllocLMem(LMEM_TYPE_GENERAL, sizeof(FormatInfo));
+    (void) MemLock(fi);
+    formats = ChunkArrayCreate(fi, sizeof(ChunkHandle), 0, 0);
+    libraries = ChunkArrayCreate(fi, sizeof(ChunkHandle), 0, 0);
+    f = MemDeref(fi);
+    f->FI_formats = formats;
+    f->FI_libraries = libraries;
+
+    ImpexChangeToImpexDir();
+    *numFormats = 0;
+    count = LocateLibraries(&names);
+    if (count) {
+	name = MemLock(names);
+	for (i = 0; i < count; i++) {
+	    error = ProcessLibrary(fi, name, capability, dataClasses);
+	    if (error && reportBlock)
+		FormatListShowError(reportBlock, (ImpexError) (error - 1),
+				    name);
+	    name += IMPEX_NAME_SIZE / sizeof(TCHAR);
+	}
+	f = MemDeref(fi);
+	alphaSortBlock = fi;
+	ChunkArraySortHandles(fi, f->FI_formats, 0, AlphaSort);
+	*numFormats = ChunkArrayGetCountHandles(fi, f->FI_formats);
+    }
+    if (names)
+	MemFree(names);
+    MemUnlock(fi);
+    FilePopDir();
+    return fi;
+}

@@ -1,0 +1,174 @@
+/*
+ * bitmapUndo.goc -- after bitmapUndo.asm: undo of the VisBitmap's last
+ * edit (MSG_META_UNDO: the backup bitmap copied back, or for an undo of
+ * the undo the last edit's gstring drawn again) and the undo chain of
+ * the application's process.
+ *
+ * An action is UADT_FLAGS: the low word of UADF_flags is VBI_undoFlags
+ * (VBUF_HAD_SELECTION_BEFORE_LAST_ACTION matters), the high word the
+ * number of actions added before it in the chain; only the first action
+ * of a chain (high word 0) is played back.
+ */
+@include "bitmapInt.goh"
+@include "bitmapObjs.goh"
+
+/* CheckIfIgnoring: TRUE (the asm's carry) if the process ignores undo */
+static Boolean
+CheckIfIgnoring(void)
+{
+    return GenProcessUndoCheckIfIgnoring() ? TRUE : FALSE;
+}
+
+/***********************************************************************
+ *		MSG_META_UNDO
+ ***********************************************************************/
+@extern method VisBitmapClass, MSG_META_UNDO
+{
+    GStateHandle lastEdit, mainGState, backup, gstate;
+    VMBitmap bm;
+    Boolean hadSelection;
+
+    /* not VBUF_UNDOABLE: ignore */
+    if (!(pself->VBI_undoFlags & VBUF_UNDOABLE))
+	return;
+
+    /* we've logged multiple actions: skip all but the first */
+    if ((word) (undoData->UAS_data.UADU_flags.UADF_flags >> 16))
+	return;
+
+    BitmapStartUndoChain(oself, @undoPaintingString);
+
+    /*
+     * Whether there was a selection (to bring its path back): the
+     * action's VBUF_HAD_SELECTION_BEFORE_LAST_ACTION, a transfer gstring
+     * or the ants (the asm's "if 0" tested the main gstate's path)
+     */
+    pself = BitmapInstOf(oself);
+    hadSelection = ((word) undoData->UAS_data.UADU_flags.UADF_flags &
+		    VBUF_HAD_SELECTION_BEFORE_LAST_ACTION) ||
+		   pself->VBI_transferGString || pself->VBI_antTimer;
+
+    WriteTransferGStringIfAny(oself);
+
+    @call oself::MSG_VIS_BITMAP_FORCE_CURRENT_EDIT_TO_FINISH();
+
+    /* force the backup thread to finish everything it's doing */
+    VisBitmapDetachBackupThread(oself);
+
+    /* toggle VBUF_LAST_EDIT_UNDONE (an undo of the undo too) */
+    BitmapInstOf(oself)->VBI_undoFlags ^= VBUF_LAST_EDIT_UNDONE;
+
+    /* no backup bitmap: just invalidate to show the new state */
+    @call oself::MSG_VIS_BITMAP_GET_BACKUP_BITMAP(&bm);
+    if (!bm.VMB_vmBlock)
+	goto inval;
+
+    if (!(BitmapInstOf(oself)->VBI_undoFlags & VBUF_LAST_EDIT_UNDONE)) {
+	/*
+	 * undoTheUndo: the edit is reinstated, the last edit's gstring
+	 * drawn into the main bitmap.  *Don't* send
+	 * MSG_BACKUP_GSTRING_TO_BITMAP instead: it would destroy the
+	 * gstring and make a further undo impossible.
+	 */
+	lastEdit = BitmapInstOf(oself)->VBI_lastEdit;
+	if (!lastEdit) {
+	    /* Not kept: the asm returned with the chain still open */
+	    BitmapEndUndoChain(oself);
+	    return;
+	}
+	mainGState = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+	BitmapWriteGStringToBitmapCommon(lastEdit, mainGState);
+	BitmapAddUndoAction(oself);
+	goto startAnts;
+    }
+
+    /* the edit is undone: the backup bitmap copied to the main one */
+    @call oself::MSG_VIS_BITMAP_REPLACE_WITH_TRANSFER_FORMAT(bm.VMB_vmFile,
+							     bm.VMB_vmBlock);
+    BitmapAddUndoAction(oself);
+    if (!hadSelection)
+	goto inval;
+
+    /* the replace nuked the main bitmap's path: copy the backup
+     * gstate's path (if any) to the main and the screen gstate */
+    backup = @call oself::MSG_VIS_BITMAP_GET_BACKUP_GSTATE();
+    if (!backup || !GrTestPath(backup, GPT_CURRENT))
+	goto inval;
+    gstate = @call oself::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    if (gstate)
+	CopyPath(gstate, backup, 0, 0);
+    gstate = @call oself::MSG_VIS_BITMAP_GET_SCREEN_GSTATE();
+    if (gstate)
+	CopyPath(gstate, backup, 0, 0);
+
+startAnts:
+    @call oself::MSG_VIS_BITMAP_SPAWN_SELECTION_ANTS();
+
+inval:
+    BitmapEndUndoChain(oself);
+    @call oself::MSG_VIS_INVALIDATE();
+    VisBitmapSendToVisFatbits(oself, MSG_VIS_INVALIDATE, NULL);
+    @call oself::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+}
+
+/***********************************************************************
+ *		BitmapAddUndoAction
+ ***********************************************************************
+ * Only inside a chain (VBI_undoDepth).  Not kept: the asm stored ax with
+ * only al set (VBI_undoFlags) in the low word; the high byte is 0 here.
+ */
+void
+BitmapAddUndoAction(optr oself)
+{
+    VisBitmapInstance *bi;
+    AddUndoActionStruct a;
+    word n;
+
+    if (CheckIfIgnoring())
+	return;
+    bi = BitmapInstOf(oself);
+    if (!bi->VBI_undoDepth)
+	return;
+    n = bi->VBI_nUndoActions++;
+
+    memset(&a, 0, sizeof(a));
+    a.AUAS_data.UAS_dataType = UADT_FLAGS;
+    a.AUAS_data.UAS_data.UADU_flags.UADF_flags =
+	((dword) n << 16) | (word) bi->VBI_undoFlags;
+    a.AUAS_flags = 0;		/* not AUAF_NOTIFY_BEFORE_FREEING */
+    a.AUAS_output = oself;
+    (void) @call process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(&a);
+}
+
+/***********************************************************************
+ *		BitmapStartUndoChain
+ ***********************************************************************/
+void
+BitmapStartUndoChain(optr oself, optr title)
+{
+    if (CheckIfIgnoring())
+	return;
+    BitmapInstOf(oself)->VBI_undoDepth++;
+    @call process::MSG_GEN_PROCESS_UNDO_START_CHAIN(title, oself);
+}
+
+/***********************************************************************
+ *		BitmapEndUndoChain
+ ***********************************************************************
+ * Nothing without an open chain; back at depth 0 the action count goes
+ * to 0.  The chain is flushed if empty (the asm's cx = sp, non-zero).
+ */
+void
+BitmapEndUndoChain(optr oself)
+{
+    VisBitmapInstance *bi;
+
+    if (CheckIfIgnoring())
+	return;
+    bi = BitmapInstOf(oself);
+    if (!bi->VBI_undoDepth)
+	return;
+    if (!--bi->VBI_undoDepth)
+	bi->VBI_nUndoActions = 0;
+    @call process::MSG_GEN_PROCESS_UNDO_END_CHAIN(TRUE);
+}

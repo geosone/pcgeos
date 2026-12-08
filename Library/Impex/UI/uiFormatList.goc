@@ -1,0 +1,255 @@
+/*
+ * uiFormatList.goc -- after uiFormatList.asm: FormatListClass, the
+ * dynamic list of the formats of the translation libraries in an
+ * Import/ExportControl.  It builds its FormatInfo block (FormatEnum) on
+ * MSG_SPEC_BUILD and frees it on MSG_SPEC_UNBUILD, adds "No Idea" for
+ * import, tells the controller of the selection and fetches the UI of
+ * a format.  Without ALLOW_FLOPPY_BASED_LIBS (MSG_VIS_OPEN and
+ * MSG_FORMAT_LIST_RESCAN: not here).
+ */
+@include "impexInt.goh"
+@include "impexObjs.goh"
+
+/* FormatListCallParent: a call to the output of the block (the
+ * controller) */
+#define FormatListParent(block)	ObjBlockGetOutput(block)
+
+/***********************************************************************
+ *		MSG_FORMAT_LIST_SET_DATA_CLASSES
+ ***********************************************************************/
+@extern method FormatListClass, MSG_FORMAT_LIST_SET_DATA_CLASSES
+{
+    pself->FLI_dataClasses = dataClasses;
+}
+
+/***********************************************************************
+ *		MSG_FORMAT_LIST_GET_FORMAT_INFO
+ ***********************************************************************
+ * SYNOPSIS:	The FormatInfo block, the number of formats in it and
+ *		the format selected
+ ***********************************************************************/
+@extern method FormatListClass, MSG_FORMAT_LIST_GET_FORMAT_INFO
+{
+    MemHandle fi = pself->FLI_formatInfo;
+    FormatInfo *f;
+    word count;
+
+    *selectedFormat = pself->FLI_currentFormat;
+    f = MemLock(fi);
+    count = ChunkArrayGetCountHandles(fi, f->FI_formats);
+    MemUnlock(fi);
+    *formatInfo = fi;
+    return count;
+}
+
+/***********************************************************************
+ *		BuildFormatList
+ ***********************************************************************
+ * SYNOPSIS:	Build the FormatInfo block (once) and initialize the
+ *		list from it: "No Idea" first for an import with more
+ *		than one format; the first item selected; not enabled
+ *		without formats
+ ***********************************************************************/
+static void
+BuildFormatList(optr oself)
+{
+    FormatListInstance *pself = (FormatListInstance *) ObjDerefGen(oself);
+    ImpexDataClasses dataClasses;
+    ImpexFormatInfo capability;
+    MemHandle fi;
+    word count;
+    optr app;
+
+    if (pself->FLI_formatInfo)
+	return;
+    dataClasses = pself->FLI_dataClasses;
+    capability = pself->FLI_attrs & (IFI_IMPORT_CAPABLE | IFI_EXPORT_CAPABLE);
+
+    /* GenCallApplication: the application of the block's owner */
+    app = GeodeGetAppObject(MemOwner(OptrToHandle(oself)));
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+
+    fi = FormatEnum(OptrToHandle(oself), capability, dataClasses, &count);
+    pself = (FormatListInstance *) ObjDerefGen(oself);
+    pself->FLI_formatInfo = fi;
+    pself->FLI_attrs &= ~FLA_NO_IDEA_PRESENT;
+    if (!(pself->FLI_attrs & FLA_EXPORT) && count > 1) {
+	count++;
+	pself->FLI_attrs |= FLA_NO_IDEA_PRESENT;
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    if (count)
+	@call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    else
+	@call oself::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    if (count)
+	@call oself::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@call oself::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    @call oself::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+}
+
+/***********************************************************************
+ *		MSG_SPEC_BUILD
+ ***********************************************************************/
+@extern method FormatListClass, MSG_SPEC_BUILD
+{
+    @callsuper();
+#if !ALLOW_FLOPPY_BASED_LIBS
+    BuildFormatList(oself);
+#endif
+}
+
+/***********************************************************************
+ *		MSG_SPEC_UNBUILD
+ ***********************************************************************
+ * SYNOPSIS:	Free the FormatInfo block, so the next build reads the
+ *		libraries again
+ ***********************************************************************/
+@extern method FormatListClass, MSG_SPEC_UNBUILD
+{
+    MemHandle fi = pself->FLI_formatInfo;
+
+    pself->FLI_formatInfo = 0;
+    if (fi)
+	MemFree(fi);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_FORMAT_LIST_REQUEST_FORMAT_MONIKER
+ ***********************************************************************
+ * SYNOPSIS:	The moniker of an item: "No Idea" or the format's name
+ ***********************************************************************/
+@extern method FormatListClass, MSG_FORMAT_LIST_REQUEST_FORMAT_MONIKER
+{
+    ImpexFormatDescriptor *ifd;
+    MemHandle block;
+    TCHAR *text;
+    word format = item;
+
+    (void) list;
+    if ((pself->FLI_attrs & FLA_NO_IDEA_PRESENT) &&
+	(sword) --format < 0) {
+	text = LockString(@NoIdeaString);
+	block = OptrToHandle(@NoIdeaString);
+    } else {
+	block = pself->FLI_formatInfo;
+	ifd = LockFormatDescriptor(block, format);
+	text = IFD_FORMAT_NAME(ifd);
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, text);
+    MemUnlock(block);
+}
+
+/***********************************************************************
+ *		MSG_FORMAT_LIST_SELECT_FORMAT
+ ***********************************************************************
+ * SYNOPSIS:	A format was selected: remember it (the format number,
+ *		without "No Idea") and tell the controller (the item)
+ ***********************************************************************/
+@extern method FormatListClass, MSG_FORMAT_LIST_SELECT_FORMAT
+{
+    Boolean noIdea = FALSE;
+
+#if !ALLOW_FLOPPY_BASED_LIBS
+    if (selection == GIGS_NONE)
+	return;
+#endif
+    pself->FLI_currentFormat = selection;
+    if (pself->FLI_attrs & FLA_NO_IDEA_PRESENT) {
+	pself->FLI_currentFormat--;
+	noIdea = TRUE;
+    }
+    @call FormatListParent(OptrToHandle(oself))::
+	MSG_IMPORT_EXPORT_SELECT_FORMAT(selection, pself->FLI_formatInfo,
+					noIdea);
+}
+
+/***********************************************************************
+ *		MSG_FORMAT_LIST_FETCH_FORMAT_UI
+ ***********************************************************************
+ * SYNOPSIS:	Load the library of the format if it has UI for this
+ *		direction and get the UI's root (TR_GET_..._UI)
+ * RETURN:	FALSE: *formatUI (NullOptr: none), *library (0 if no
+ *		UI); TRUE: the library could not be loaded (error shown)
+ ***********************************************************************/
+@extern method FormatListClass, MSG_FORMAT_LIST_FETCH_FORMAT_UI
+{
+    MemHandle fi = pself->FLI_formatInfo;
+    ImpexFormatDescriptor *ifd;
+    ImpexLibraryDescriptor *ild;
+    TransGetUIRoutine *getUI;
+    ClassStruct *superclass = NULL;
+    GeodeLoadError err;
+    GeodeHandle lib;
+    Boolean ret = FALSE;
+
+    *formatUI = NullOptr;
+    *library = 0;
+    ifd = LockFormatDescriptor(fi, format);
+    if (*(word *) ((byte *) ifd + uiFlagOffset) != 0) {
+	ild = LMemDerefHandles(fi, ifd->IFD_library);
+	lib = ImpexLoadLibrary(ild, &err);
+	if (!lib) {
+	    FormatListShowError(OptrToHandle(oself), IE_COULD_NOT_LOAD_XLIB,
+				ild->ILD_fileName);
+	    ret = TRUE;
+	} else {
+	    getUI = (TransGetUIRoutine *) ProcGetLibraryEntry(lib, routine);
+	    *formatUI = getUI ? getUI(ifd->IFD_formatNumber, &superclass)
+			      : NullOptr;
+	    *library = lib;
+	}
+    }
+    MemUnlock(fi);
+    return ret;
+}
+
+/***********************************************************************
+ *		GetDefaultFileMask
+ ***********************************************************************
+ * SYNOPSIS:	The default file mask of a format, upcased; the
+ *		FormatInfo block stays locked
+ ***********************************************************************/
+TCHAR *
+GetDefaultFileMask(MemHandle formatInfo, word format)
+{
+    ImpexFormatDescriptor *ifd = LockFormatDescriptor(formatInfo, format);
+
+    UpcaseString(ifd->IFD_defaultFileMask);
+    return ifd->IFD_defaultFileMask;
+}
+
+/***********************************************************************
+ *		FormatListShowError
+ ***********************************************************************
+ * SYNOPSIS:	An error box, by the controller of the block
+ ***********************************************************************/
+void
+FormatListShowError(MemHandle objBlock, ImpexError error, const TCHAR *arg)
+{
+    @call FormatListParent(objBlock)::
+	MSG_IMPORT_EXPORT_SHOW_ERROR((char *) arg, (ChunkHandle) error);
+}
+
+/***********************************************************************
+ *		LockFormatDescriptor
+ ***********************************************************************
+ * SYNOPSIS:	Lock the FormatInfo block and get the descriptor of a
+ *		format; the block stays locked
+ ***********************************************************************/
+ImpexFormatDescriptor *
+LockFormatDescriptor(MemHandle formatInfo, word format)
+{
+    FormatInfo *f = MemLock(formatInfo);
+    ChunkHandle *elt;
+
+    elt = ChunkArrayElementToPtrHandles(formatInfo, f->FI_formats, format,
+					NULL);
+    return LMemDerefHandles(formatInfo, *elt);
+}

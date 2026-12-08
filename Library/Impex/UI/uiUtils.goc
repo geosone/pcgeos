@@ -1,0 +1,622 @@
+/*
+ * uiUtils.goc -- after uiUtils.asm: the utility routines of the import
+ * and export controllers: ImpexImportExportCompleted (the public
+ * routine for applications), the impex directory and loading a
+ * translation library, the format UI and the application's UI in the
+ * dialog, messages to the controller's children, the selection info for
+ * the variant superclass, and InitThreadInfoBlock with the detection of
+ * a No Idea format (HandleNoIdeaFormat).
+ *
+ * ImpexCopyDefaultMoniker (DEFAULT_MONIKER) and
+ * ImpexLoadAndCloseImpexLibrary (ALLOW_FLOPPY_BASED_LIBS) are not in
+ * this build.  ObjMessage_child_send/_call are @send/@call to
+ * ImpexChildOptr (nothing if it is NullOptr).
+ */
+@include "impexInt.goh"
+@include "impexObjs.goh"
+
+/* the master part of ImportExportClass (its variant superclass) */
+#define ImpexDerefMaster(o) \
+    ((ImportExportInstance *) ObjDeref((o), \
+	word_offsetof(ImportExportBase, ImportExport_offset)))
+
+/***********************************************************************
+ *		ImpexImportExportCompleted
+ ***********************************************************************
+ * The application has finished an import or export: unless it is
+ * detaching, take down the controller's dialog (its last child, if it
+ * is a GenInteraction dialog) and send ITP_returnMsg with the
+ * ImpexTranslationParams to the controller.
+ */
+void _pascal
+ImpexImportExportCompleted(ImpexTranslationParams *itParams)
+{
+    optr app, impexOD, child;
+    word count;
+    ClassStruct *cls;
+
+    app = GeodeGetAppObject(0);
+    if (@call app::MSG_GEN_APPLICATION_GET_STATE() & AS_DETACHING)
+	return;
+
+    impexOD = itParams->ITP_impexOD;
+    count = @call impexOD::MSG_GEN_COUNT_CHILDREN();
+    if (count != 0) {
+	child = @call impexOD::MSG_GEN_FIND_CHILD_AT_POSITION(
+							(word) (count - 1));
+	if (child != NullOptr) {
+	    cls = @call child::MSG_META_GET_CLASS();
+	    if (cls == (ClassStruct *) &GenInteractionClass &&
+		@call child::MSG_GEN_INTERACTION_GET_VISIBILITY() ==
+								GIV_DIALOG)
+		(void) @call child::MSG_GEN_GUP_INTERACTION_COMMAND(
+								IC_DISMISS);
+	}
+    }
+    CObjMessageP(0, itParams->ITP_impexOD, itParams->ITP_returnMsg,
+		 itParams, sizeof(ImpexTranslationParams), NULL, 0);
+}
+
+/***********************************************************************
+ *		ImpexChangeToImpexDir
+ ***********************************************************************/
+void
+ImpexChangeToImpexDir(void)
+{
+    FilePushDir();
+    FileSetStandardPath(SP_IMPORT_EXPORT_DRIVERS);
+}
+
+/***********************************************************************
+ *		ImpexLoadLibrary
+ ***********************************************************************/
+GeodeHandle
+ImpexLoadLibrary(const ImpexLibraryDescriptor *library,
+		 GeodeLoadError *error)
+{
+    GeodeHandle lib;
+
+    ImpexChangeToImpexDir();
+    lib = GeodeUseLibrary(library->ILD_fileName, XLATLIB_PROTO_MAJOR,
+			  XLATLIB_PROTO_MINOR, error);
+    FilePopDir();
+    return lib;
+}
+
+/***********************************************************************
+ *		ImpexDerefTempData
+ ***********************************************************************/
+TempImportExportData *
+ImpexDerefTempData(optr oself)
+{
+    TempImportExportData *tied;
+
+    tied = ObjVarFindData(oself, TEMP_IMPORT_EXPORT_DATA);
+    if (tied == NULL)
+	tied = ObjVarAddData(oself, TEMP_IMPORT_EXPORT_DATA,
+			     sizeof(TempImportExportData));
+    return tied;
+}
+
+/***********************************************************************
+ *		ImpexAddFormatUI
+ ***********************************************************************/
+void
+ImpexAddFormatUI(optr oself, ChunkHandle parent, GeodeHandle library,
+		 optr formatUI, word formatNumber,
+		 TransRoutine getUIRoutine, TransRoutine initUIRoutine)
+{
+    MemHandle block;
+    optr ui, parentOD;
+    TempImportExportData *tied;
+    void *entry;
+    ClassStruct *cls;
+
+    if (OptrToHandle(formatUI) == 0)
+	return;				/* no UI: nothing to do */
+
+    /* duplicate the tree, owned by our owner, run by this thread */
+    block = ObjDuplicateResource(OptrToHandle(formatUI),
+				 MemOwner(OptrToHandle(oself)), 0);
+    ui = ConstructOptr(block, OptrToChunk(formatUI));
+    parentOD = ImpexChildOptr(oself, parent);
+    if (parentOD != NullOptr)
+	@call parentOD::MSG_GEN_ADD_CHILD(ui,
+				CCO_FIRST << CCF_REFERENCE_OFFSET);
+    @call ui::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+
+    tied = ImpexDerefTempData(oself);
+    tied->TIED_formatUI = ui;
+    tied->TIED_formatLibrary = library;
+
+    /* initialize the UI, then ask for the variant superclass */
+    entry = ProcGetLibraryEntry(library, initUIRoutine);
+    if (entry != NULL)
+	((TransInitUIRoutine *) entry)(ui);
+    cls = NULL;
+    entry = ProcGetLibraryEntry(library, getUIRoutine);
+    if (entry != NULL)
+	(void) ((TransGetUIRoutine *) entry)(formatNumber, &cls);
+    if (cls == NULL)
+	return;
+#if ERROR_CHECK
+    ECCheckClass(cls);
+#endif
+    ImpexDerefMaster(oself)->ImportExport.MB_class = cls;
+}
+
+/***********************************************************************
+ *		RemoveUICommon
+ ***********************************************************************
+ * Set the tree ui not usable and remove it from the child parent.
+ */
+static void
+RemoveUICommon(optr oself, optr ui, ChunkHandle parent)
+{
+    optr parentOD;
+
+    @call ui::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    parentOD = ImpexChildOptr(oself, parent);
+    if (parentOD != NullOptr)
+	@call parentOD::MSG_GEN_REMOVE_CHILD(ui, 0);
+}
+
+/***********************************************************************
+ *		ImpexRemoveFormatUI
+ ***********************************************************************/
+void
+ImpexRemoveFormatUI(optr oself, ChunkHandle parent)
+{
+    TempImportExportData *tied;
+    optr ui;
+    GeodeHandle library;
+
+    tied = ImpexDerefTempData(oself);
+    ui = tied->TIED_formatUI;
+    library = tied->TIED_formatLibrary;
+    tied->TIED_formatUI = NullOptr;
+    tied->TIED_formatLibrary = 0;
+    if (library == 0)
+	return;				/* no format UI */
+
+    ImpexDerefMaster(oself)->ImportExport.MB_class =
+	(ClassStruct *) &GenControlClass;
+    RemoveUICommon(oself, ui, parent);
+    @call oself::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_DELAYED_VIA_UI_QUEUE);
+    @call ui::MSG_META_BLOCK_FREE();
+    @send ,forceQueue oself::MSG_IMPORT_EXPORT_FREE_LIBRARY(library);
+}
+
+/***********************************************************************
+ *		ImpexAddAppUI, ImpexRemoveAppUI
+ ***********************************************************************/
+void
+ImpexAddAppUI(optr oself, optr appUI, ChunkHandle parent)
+{
+    optr parentOD = ImpexChildOptr(oself, parent);
+
+    if (parentOD != NullOptr)
+	@call parentOD::MSG_GEN_ADD_CHILD(appUI, 0);
+    @call appUI::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+void
+ImpexRemoveAppUI(optr oself, optr appUI, ChunkHandle parent)
+{
+    RemoveUICommon(oself, appUI, parent);
+}
+
+/***********************************************************************
+ *		ImpexFreeLibrary
+ ***********************************************************************/
+static void
+ImpexFreeLibrary(GeodeHandle library)
+{
+    if (library != 0)
+	GeodeFreeLibrary(library);
+}
+
+/***********************************************************************
+ *		ImpexGetChildBlockAndFeatures, ImpexChildOptr
+ ***********************************************************************/
+MemHandle
+ImpexGetChildBlockAndFeatures(optr oself, WordFlags *features)
+{
+    TempGenControlInstance *tgci;
+
+    tgci = ObjVarFindData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    if (tgci == NULL)
+	return 0;
+    *features = tgci->TGCI_features;
+    return tgci->TGCI_childBlock;
+}
+
+optr
+ImpexChildOptr(optr oself, ChunkHandle child)
+{
+    WordFlags features;
+    MemHandle block = ImpexGetChildBlockAndFeatures(oself, &features);
+
+    if (block == 0)
+	return NullOptr;
+    return ConstructOptr(block, child);
+}
+
+/***********************************************************************
+ *		ImpexGetChildOffset
+ ***********************************************************************
+ * The GET_..._OFFSET message with the features to the controller (it
+ * may be intercepted, as impex.goh says).
+ */
+ChunkHandle
+ImpexGetChildOffset(optr oself, Message getOffsetMsg)
+{
+    WordFlags features = 0;
+
+    if (ImpexGetChildBlockAndFeatures(oself, &features) == 0)
+	return 0;
+    return @call {MSG_IMPORT_CONTROL_GET_FILE_SELECTOR_OFFSET} oself::
+	(getOffsetMsg)((ImportControlFeatures) features);
+}
+
+/***********************************************************************
+ *		LockString, UpcaseString
+ ***********************************************************************/
+TCHAR *
+LockString(optr str)
+{
+    MemLock(OptrToHandle(str));
+    return LMemDeref(str);
+}
+
+void
+UpcaseString(TCHAR *string)
+{
+    LocalUpcaseString(string, 0);
+}
+
+/***********************************************************************
+ *		SendFileSelectionInfo
+ ***********************************************************************/
+void
+SendFileSelectionInfo(optr oself, ChunkHandle fileSelector)
+{
+    ImpexFileSelectionData data;
+    optr fs = ImpexChildOptr(oself, fileSelector);
+    struct { ImpexFileSelectionData *fileSelInfo; } p;
+    dword sel;
+
+    memset(&data, 0, sizeof(data));
+    if (fs != NullOptr) {
+	sel = @call fs::MSG_GEN_FILE_SELECTOR_GET_SELECTION(
+						data.IFSD_selection);
+	data.IFSD_type = GFS_GET_ENTRY_FLAGS(sel);
+	(void) @call fs::MSG_GEN_PATH_GET(data.IFSD_path,
+					  sizeof(data.IFSD_path));
+	/* (the asm: cx of MSG_GEN_PATH_GET; 16 bits only on Port32) */
+	data.IFSD_disk = @call fs::MSG_GEN_PATH_GET_DISK_HANDLE();
+    }
+    p.fileSelInfo = &data;
+    CObjCallSuperP((ClassStruct *) &ImportExportClass, oself,
+		   MSG_IMPORT_EXPORT_FILE_SELECTION_INFO, &p, sizeof(p),
+		   NULL, 0);
+}
+
+/***********************************************************************
+ *		InitThreadInfoBlock and HandleNoIdeaFormat
+ ***********************************************************************/
+
+/* the asm's locals of InitThreadInfoBlock that HandleNoIdeaFormat and
+ * its callbacks share (.enter inherit) */
+typedef struct {
+    ImpexError		impexError;
+    Boolean		haveLibraryName;
+    ImpexFileName	libraryName;	/* the asm: an fptr into the
+					 * FormatInfo block */
+} NoIdeaLocals;
+
+/* ImportCheckFormatCallback's data (the asm's registers) */
+typedef struct {
+    MemHandle		formatInfo;
+    FileHandle		file;		/* si */
+    word		format;		/* cx */
+    GeodeHandle		prevLibrary;	/* dx, before a match */
+    ChunkHandle		library;	/* dx, after a match */
+    NoIdeaLocals	*locals;
+} CheckFormatData;
+
+/*
+ * ImportCheckFormatCallback: ask one translation library (an element of
+ * FI_libraries) for the format of the file.  Each library stays loaded
+ * until the next one is (prevLibrary).  TRUE = the format was found:
+ * format, library = the ImpexLibraryDescriptor's chunk.
+ */
+static Boolean
+ImportCheckFormatCallback(void *element, void *enumData)
+{
+    CheckFormatData *d = enumData;
+    ChunkHandle libChunk = *(ChunkHandle *) element;
+    ImpexLibraryDescriptor *desc;
+    GeodeHandle lib;
+    GeodeLoadError err;
+    TransError te;
+    word format;
+    void *entry;
+
+    desc = LMemDerefHandles(d->formatInfo, libChunk);
+    d->format = (word) NO_IDEA_FORMAT;
+    lib = ImpexLoadLibrary(desc, &err);
+    if (lib == 0) {
+	/* the asm forgot the previous library here (see the report) */
+	ImpexFreeLibrary(d->prevLibrary);
+	d->prevLibrary = 0;
+	d->locals->impexError = IE_COULD_NOT_LOAD_XLIB;
+	desc = LMemDerefHandles(d->formatInfo, libChunk);
+	strncpy(d->locals->libraryName, desc->ILD_fileName,
+		sizeof(ImpexFileName) / sizeof(TCHAR));
+	d->locals->libraryName[sizeof(ImpexFileName) / sizeof(TCHAR) - 1]
+	    = 0;
+	d->locals->haveLibraryName = TRUE;
+	return FALSE;
+    }
+
+    te = TE_NO_ERROR;
+    format = (word) NO_IDEA_FORMAT;
+    entry = ProcGetLibraryEntry(lib, TR_GET_FORMAT);
+    if (entry != NULL)
+	te = ((TransGetFormatRoutine *) entry)(d->file, &format);
+    FilePos(d->file, 0, FILE_POS_START);
+    d->format = format;
+
+    if (te != TE_NO_ERROR) {
+	EC_ERROR_IF(format != (word) NO_IDEA_FORMAT,
+		    IMPEX_IF_TRANS_ERROR_THEN_ALSO_NO_IDEA_FORMAT);
+	d->locals->impexError = (te == TE_OUT_OF_MEMORY) ?
+	    IE_INSUFFICIENT_MEMORY : IE_FILE_MISC_ERROR;
+    } else if (format != (word) NO_IDEA_FORMAT) {
+	ImpexFreeLibrary(d->prevLibrary);
+	ImpexFreeLibrary(lib);
+	d->prevLibrary = 0;
+	d->library = libChunk;
+	return TRUE;
+    }
+    ImpexFreeLibrary(d->prevLibrary);	/* freeLastLib */
+    d->prevLibrary = lib;
+    return FALSE;
+}
+
+/*
+ * ImportCheckFormat: every translation library of the FormatInfo block
+ * (locked: fi) tries the file, which is closed afterwards.  The format
+ * (NO_IDEA_FORMAT: none), *library = the library's descriptor chunk.
+ */
+static word
+ImportCheckFormat(MemHandle formatInfo, FileHandle file,
+		  ChunkHandle *library, NoIdeaLocals *locals)
+{
+    FormatInfo *fi = MemDeref(formatInfo);
+    CheckFormatData d;
+
+    d.formatInfo = formatInfo;
+    d.file = file;
+    d.format = (word) NO_IDEA_FORMAT;	/* no libraries */
+    d.prevLibrary = 0;
+    d.library = 0;
+    d.locals = locals;
+    (void) ChunkArrayEnumHandles(formatInfo, fi->FI_libraries, &d,
+				 ImportCheckFormatCallback);
+    FileClose(file, FALSE);
+    if (d.format == (word) NO_IDEA_FORMAT)
+	ImpexFreeLibrary(d.prevLibrary);
+    *library = d.library;
+    return d.format;
+}
+
+/* ImportGetFormatCallback's data */
+typedef struct {
+    MemHandle		formatInfo;
+    ChunkHandle		formats;
+    ChunkHandle		library;	/* dx */
+    word		format;		/* cx */
+    word		element;	/* ax */
+} GetFormatData;
+
+/* ImportGetFormatCallback: TRUE if the element of FI_formats is the
+ * format of the library: element = its number */
+static Boolean
+ImportGetFormatCallback(void *element, void *enumData)
+{
+    GetFormatData *d = enumData;
+    ImpexFormatDescriptor *desc;
+
+    d->element = (word) NO_IDEA_FORMAT;
+    desc = LMemDerefHandles(d->formatInfo, *(ChunkHandle *) element);
+    if (desc->IFD_library != d->library ||
+	desc->IFD_formatNumber != d->format)
+	return FALSE;
+    d->element = ChunkArrayPtrToElement(
+	ConstructOptr(d->formatInfo, d->formats), element);
+    return TRUE;
+}
+
+/*
+ * GetSelectedFile: the selected file (its name into ITI_srcDestName),
+ * opened for reading in the ImpexThreadInfo's path.  0 = error:
+ * *error = the ImpexError.
+ */
+static FileHandle
+GetSelectedFile(optr oself, ImpexThreadInfo *iti, ChunkHandle fileSelector,
+		ImpexError *error)
+{
+    optr fs;
+    FileHandle file;
+    word err;
+
+    if (GetAndSetPath(iti)) {
+	FilePopDir();			/* (the asm did not pop) */
+	*error = IE_BAD_FILE_PATH;
+	return 0;
+    }
+    fs = ImpexChildOptr(oself, fileSelector);
+    if (fs != NullOptr)
+	(void) @call fs::MSG_GEN_FILE_SELECTOR_GET_SELECTION(
+						iti->ITI_srcDestName);
+    file = FileOpen(iti->ITI_srcDestName, FILE_ACCESS_R | FILE_DENY_NONE);
+    err = ThreadGetError();
+    FilePopDir();
+    if (file != 0)
+	return file;
+    if (err == ERROR_SHARING_VIOLATION)
+	*error = IE_FILE_ALREADY_OPEN;
+    else if (err == ERROR_TOO_MANY_OPEN_FILES)
+	*error = IE_TOO_MANY_OPEN_FILES;
+    else
+	*error = IE_FILE_MISC_ERROR;
+    return 0;
+}
+
+/*
+ * HandleNoIdeaFormat: find the format of the selected file by asking
+ * every translation library.  The element of FI_formats or
+ * NO_IDEA_FORMAT (locals->impexError says why).
+ */
+static word
+HandleNoIdeaFormat(optr oself, ImpexThreadInfo *iti, MemHandle formatInfo,
+		   ChunkHandle fileSelector, NoIdeaLocals *locals)
+{
+    FileHandle file;
+    FormatInfo *fi;
+    GetFormatData g;
+    ChunkHandle library;
+    word format;
+
+    file = GetSelectedFile(oself, iti, fileSelector, &locals->impexError);
+    if (file == 0)
+	return (word) NO_IDEA_FORMAT;
+
+    fi = MemLock(formatInfo);
+    locals->impexError = IE_NO_IDEA_FORMAT;	/* the default */
+    format = ImportCheckFormat(formatInfo, file, &library, locals);
+    if (format != (word) NO_IDEA_FORMAT) {
+	fi = MemDeref(formatInfo);
+	g.formatInfo = formatInfo;
+	g.formats = fi->FI_formats;
+	g.library = library;
+	g.format = format;
+	g.element = (word) NO_IDEA_FORMAT;
+	(void) ChunkArrayEnumHandles(formatInfo, fi->FI_formats, &g,
+				     ImportGetFormatCallback);
+	format = g.element;
+	EC_ERROR_IF(format == (word) NO_IDEA_FORMAT,
+		    TRANSLATION_LIB_RETURNED_BOGUS_FORMAT_NUMBER);
+    }
+    MemUnlock(formatInfo);
+    return format;
+}
+
+MemHandle
+InitThreadInfoBlock(optr oself, ImpexAttrs attrs, Message getPathMsg,
+		    ChunkHandle formatList, ChunkHandle fileSelector)
+{
+    MemHandle h, formatInfo, nh;
+    ImpexThreadInfo *iti;
+    ImpexFormatDescriptor *desc;
+    ImpexLibraryDescriptor *lib;
+    NoIdeaLocals locals;
+    optr child;
+    ImpexError error;
+    const TCHAR *arg;
+    word count, format, nameSize;
+
+    (void) attrs;	/* (the asm took them and set ITI_ignoreInput) */
+    locals.impexError = IE_NO_IDEA_FORMAT;
+    locals.haveLibraryName = FALSE;
+    locals.libraryName[0] = 0;
+
+    h = MemAlloc(sizeof(ImpexThreadInfo), HF_SHARABLE | HF_SWAPABLE,
+		 HAF_ZERO_INIT | HAF_LOCK);
+    if (h == 0) {
+	error = IE_INSUFFICIENT_MEMORY;
+	arg = NULL;
+	goto displayError;
+    }
+    iti = MemDeref(h);
+    iti->ITI_handle = h;
+    iti->ITI_state = 0;
+    if (ObjVarFindData(oself, ATTR_IMPORT_EXPORT_TRANSPARENT_MODE) != NULL)
+	iti->ITI_state |= ITS_TRANSPARENT_IMPORT_EXPORT;
+    iti->ITI_impexOD = oself;
+    iti->ITI_appObject = GeodeGetAppObject(MemOwner(OptrToHandle(oself)));
+    iti->ITI_ignoreInput = TRUE;	/* (BB_TRUE) */
+
+    /* the path of the source or destination file */
+    child = ImpexChildOptr(oself, fileSelector);
+    if (child != NullOptr) {
+	if (getPathMsg == MSG_GEN_PATH_GET)
+	    (void) @call child::MSG_GEN_PATH_GET(iti->ITI_pathBuffer,
+						 sizeof(iti->ITI_pathBuffer));
+	else
+	    (void) @call {MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH}
+		child::(getPathMsg)(iti->ITI_pathBuffer,
+				    sizeof(iti->ITI_pathBuffer));
+	iti->ITI_pathDisk = @call child::MSG_GEN_PATH_GET_DISK_HANDLE();
+    }
+    iti->ITI_formatUI = OptrToHandle(ImpexDerefTempData(oself)->
+				     TIED_formatUI);
+
+    /* the format */
+    count = 0;
+    format = (word) NO_IDEA_FORMAT;
+    formatInfo = 0;
+    child = ImpexChildOptr(oself, formatList);
+    if (child != NullOptr)
+	count = @call child::MSG_FORMAT_LIST_GET_FORMAT_INFO(&format,
+							     &formatInfo);
+    if (count == 0) {
+	error = IE_NO_FORMATS_AVAILABLE;
+	arg = NULL;
+	goto displayError;
+    }
+    if (format == (word) NO_IDEA_FORMAT) {
+	format = HandleNoIdeaFormat(oself, iti, formatInfo, fileSelector,
+				    &locals);
+	iti->ITI_state |= ITS_IMPORTING_NO_IDEA;
+	if (format == (word) NO_IDEA_FORMAT) {
+	    error = locals.impexError;
+	    if (error > IE_ERROR_INVALID_XLIB)
+		arg = iti->ITI_srcDestName;
+	    else
+		arg = locals.haveLibraryName ? locals.libraryName : NULL;
+	    goto displayError;
+	}
+    }
+
+    /* copy the format descriptor (and for a No Idea import, its name,
+     * to tell the user later) */
+    desc = LockFormatDescriptor(formatInfo, format);
+    memcpy(&iti->ITI_formatDesc, desc, sizeof(ImpexFormatDescriptor));
+    if (iti->ITI_state & ITS_IMPORTING_NO_IDEA) {
+	nameSize = (word) (desc->IFD_formatNameLen * sizeof(TCHAR));
+	nh = MemReAlloc(h, (word) (sizeof(ImpexThreadInfo) + nameSize),
+			HAF_ZERO_INIT);
+	if (nh == 0) {
+	    MemUnlock(formatInfo);	/* (the asm kept it locked) */
+	    error = IE_INSUFFICIENT_MEMORY;
+	    arg = NULL;
+	    goto displayError;
+	}
+	iti = MemDeref(h);
+	memcpy(ITI_FORMAT_NAME(iti), IFD_FORMAT_NAME(desc), nameSize);
+    }
+    lib = LMemDerefHandles(formatInfo, desc->IFD_library);
+    memcpy(&iti->ITI_libraryDesc, lib, sizeof(ImpexLibraryDescriptor));
+    MemUnlock(formatInfo);		/* (the asm kept it locked) */
+    MemUnlock(h);
+    return h;
+
+displayError:
+    @call oself::MSG_IMPORT_EXPORT_SHOW_ERROR((char *) arg, error);
+    if (h != 0)
+	MemFree(h);
+    return 0;
+}

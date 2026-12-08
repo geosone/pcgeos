@@ -313,3 +313,14 @@ void ECLMemValidateHeap(MemHandle mh)
     (void) mh;
 #endif
 }
+
+/* ECCheckClass (objectErrorCheck.asm): CheckClass, the class pointer
+ * sane (as LMCheckClass for the class of an object) */
+void ECCheckClass(ClassStruct *class)
+{
+#if ERROR_CHECK
+    LMCheckClass(class);
+#else
+    (void) class;
+#endif
+}

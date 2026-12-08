@@ -24,7 +24,17 @@ typedef struct {
     word	        ITP_dataClass;
     FileHandle	        ITP_transferVMFile;
     VMChain	        ITP_transferVMChain;
+#ifdef GEOS_PORT32
+    /* Port32: the import/export thread and its ImpexThreadInfo block,
+     * 32-bit handles each (the asm packed two 16-bit handles into the
+     * dword); internal to the impex library */
+    struct {
+	ThreadHandle	IITP_thread;
+	MemHandle	IITP_threadInfo;
+    }			ITP_internal;
+#else
     dword	        ITP_internal;
+#endif
     ManufacturerID      ITP_manufacturerID;
     ClipboardItemFormat ITP_clipboardFormat;
 } ImpexTranslationParams;

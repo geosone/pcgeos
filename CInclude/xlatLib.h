@@ -53,7 +53,8 @@ typedef enum  {
     TE_METAFILE_CREATION_ERROR,	/* Error in creating the metafile */
     TE_EXPORT_FILE_EMPTY,	/* File to be exported is empty */
     TE_EXPORT_INVALID_CLIPBOARD_FORMAT, /* App Passed invalid ClipboardFormat*/
-    TE_CUSTOM	    	    	/* Custom error message */
+    TE_CUSTOM,	    	    	/* Custom error message */
+    TE_NOTHING_TO_EXPORT	/* Empty document or nothing selected */
 } TransError;
 
 /*
@@ -68,7 +69,11 @@ typedef struct {
 	 *   customMsgHandle will be valid only if transError is TE_CUSTOM.
 	 */
 
+#ifdef GEOS_PORT32
+	MemHandle	customMsgHandle;	/* 32 bits on Port32 */
+#else
 	word		customMsgHandle;
+#endif
 } TransErrorInfo;
 
 /*
@@ -126,5 +131,133 @@ typedef struct {
 					/*	 and ??? */
 					/*  format to export */
 } ExportFrame;
+
+#ifdef GEOS_PORT32
+/*****************************************************************************
+ *	Port32: the interface between impex and a translation library
+ *	(Include/Internal/xlatLib.def).  Port32/ABI.md, the impex section.
+ *
+ * The asm passed registers to the TransRoutine entries; on Port32 impex
+ * gets each one with ProcGetLibraryEntry(library, TR_...) and calls it
+ * as a C function of the type below.  ImportFrame and ExportFrame are
+ * memory-only (host layout).
+ *****************************************************************************/
+
+#include <object.h>
+
+/* the protocol of a translation library (PROTOCONST = XLATLIB) */
+#define XLATLIB_PROTO_MAJOR	4
+#define XLATLIB_PROTO_MINOR	0
+
+/* TransRoutine: the entry numbers every translation library has, in this
+ * order (its 32.gp exports them first); library-specific ones follow */
+typedef word TransRoutine;
+#define TR_GET_IMPORT_UI	0
+#define TR_GET_EXPORT_UI	1
+#define TR_INIT_IMPORT_UI	2
+#define TR_INIT_EXPORT_UI	3
+#define TR_GET_IMPORT_OPTIONS	4
+#define TR_GET_EXPORT_OPTIONS	5
+#define TR_IMPORT		6
+#define TR_EXPORT		7
+#define TR_GET_FORMAT		8
+
+/*
+ * TR_GET_IMPORT_UI, TR_GET_EXPORT_UI: the root of the UI tree for the
+ * format (cx), unrelocated as the library holds it; impex duplicates its
+ * block.  NullOptr: no UI.  *superclass receives the class impex uses as
+ * the variant superclass of the controller (a subclass of GenControlClass
+ * that intercepts ImportExportClass messages), or NULL (the asm: bx:ax).
+ * Impex always passes a valid superclass pointer.
+ */
+typedef optr TransGetUIRoutine(word formatNumber, ClassStruct **superclass);
+
+/* TR_INIT_IMPORT_UI, TR_INIT_EXPORT_UI: initialize the duplicated tree
+ * (the asm: ^lcx:dx); called only if TR_GET_..._UI returned a tree */
+typedef void TransInitUIRoutine(optr ui);
+
+/* TR_GET_IMPORT_OPTIONS, TR_GET_EXPORT_OPTIONS: the block of options the
+ * user chose in the duplicated UI block (0: no UI), 0 for none; it goes
+ * to TransImport/TransExport in IF_importOptions/EF_exportOptions and is
+ * freed by impex (the asm: cx = format, dx = UI block in, dx out) */
+typedef MemHandle TransGetOptionsRoutine(word formatNumber, MemHandle ui);
+
+/* TR_IMPORT: what the asm returned in registers besides the TransError */
+typedef struct {
+    VMChain		TIR_transferVMChain;	/* dx:cx */
+    ClipboardItemFormat	TIR_clipboardFormat;	/* bx (no error) */
+    ManufacturerID	TIR_manufacturerID;	/* si */
+    MemHandle		TIR_customMsg;		/* bx if TE_CUSTOM */
+} TransImportResult;
+typedef TransError TransImportRoutine(ImportFrame *frame,
+				      TransImportResult *result);
+
+/* TR_EXPORT: *customMsg receives the error text block if TE_CUSTOM */
+typedef TransError TransExportRoutine(ExportFrame *frame,
+				      MemHandle *customMsg);
+
+/* TR_GET_FORMAT: the file is positioned at its start; *formatNumber
+ * receives the format or NO_IDEA_FORMAT (also on an error) */
+typedef TransError TransGetFormatRoutine(FileHandle file,
+					 word *formatNumber);
+
+/*
+ * Routines of a metafile library called through ImpexImportFromMetafile
+ * and ImpexExportToMetafile (the entry number is the caller's).  data is
+ * what the caller passed (the asm: ds, si).
+ */
+typedef TransError MetafileImportRoutine(FileHandle metafile,
+					 VMFileHandle xferFile, void *data,
+					 VMChain *xferFormat,
+					 MemHandle *customMsg);
+typedef TransError MetafileExportRoutine(VMChain xferFormat,
+					 VMFileHandle xferFile,
+					 FileHandle metafile, void *data,
+					 MemHandle *customMsg);
+
+/* ImpexFormatInfo: what a format can do */
+typedef WordFlags ImpexFormatInfo;
+#define IFI_IMPORT_CAPABLE	0x8000
+#define IFI_EXPORT_CAPABLE	0x4000
+
+/*
+ * The description of a translation library, which impex reads to list
+ * its formats.  The asm put a TranslationLibraryHeader right before the
+ * library's entry routine and impex read it from the geode file; a
+ * Port32 geode file is a host module, so a translation library defines
+ * the variable TransLibraryHeader and exports it in its 32.gp (after the
+ * TransRoutine entries and its own): impex loads the library and finds
+ * the variable by that name.
+ *
+ * TLH_stringsResource is the number of the library's lmem resource of
+ * format strings (__goc_rs_<chunk> of goc), TLH_formatTable a chunk in it
+ * (GOCR_SCHUNK) holding TLH_numberOfFormats ImpexFormatGeodeInfo (the
+ * asm: right after the block's LMemBlockHeader, TLMBH_stringHandleTable).
+ */
+#define TLH_VALID_0		'O'
+#define TLH_VALID_1		'K'
+typedef char TLHeaderMarker[2];
+
+typedef struct {
+    ChunkHandle		IFGI_headerString;	/* name of the format */
+    ChunkHandle		IFGI_fileSpecString;	/* its file mask */
+    optr		IFGI_importUI;	/* unrelocated; impex tests != 0 */
+    optr		IFGI_exportUI;	/* unrelocated; impex tests != 0 */
+    ImpexFormatInfo	IFGI_formatInfo;
+} ImpexFormatGeodeInfo;
+
+typedef struct {
+    TLHeaderMarker	TLH_validHeaderMarker;	/* "OK" */
+    word		TLH_stringsResource;
+    ChunkHandle		TLH_formatTable;	/* Port32 */
+    word		TLH_numberOfFormats;
+    word		TLH_dataClass;		/* ImpexDataClasses */
+    TLHeaderMarker	TLH_validHeaderMarker2;	/* "OK" */
+} TranslationLibraryHeader;
+
+#define TRANS_LIBRARY_HEADER_NAME	"TransLibraryHeader"
+extern const TranslationLibraryHeader TransLibraryHeader;
+
+#endif /* GEOS_PORT32 */
 
 #endif

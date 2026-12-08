@@ -1,0 +1,375 @@
+/*
+ * impexProto.goh -- the prototypes of the impex library's routines that
+ * are called across its files (Port32).  @included at the end of
+ * impexInt.goh; plain C.
+ *
+ * Every routine keeps its asm name.  The asm's registers map as follows:
+ *   ds:0 = ImpexThreadInfo  ->  ImpexThreadInfo *iti (locked, P'd)
+ *   *ds:si = controller     ->  optr oself
+ *   di = child chunk        ->  ChunkHandle (in the controller's child
+ *                               block, TGCI_childBlock)
+ *   carry                   ->  Boolean result, TRUE = carry set
+ * The public routines (ImpexCreateTempFile ... ImpexImportExportCompleted)
+ * are declared in CInclude/impex.goh; the asm's register entry and its C
+ * stub (IMPEXCREATETEMPFILE ...) are one C function, exported under both
+ * names (impex32.gp).  mainC.asm and uiC.asm (the stubs) get no C file.
+ *
+ * See "Interface notes" at the end of this file.
+ */
+
+/***********************************************************************
+ *		Main/mainEntry.goc
+ ***********************************************************************/
+
+/* the library entry: the thread list on LCT_ATTACH, freed on
+ * LCT_DETACH; FALSE = success */
+Boolean ImpexLibraryEntry(LibraryCallType ty, GeodeHandle client);
+
+/***********************************************************************
+ *		Main/mainThread.goc
+ ***********************************************************************/
+
+/*
+ * SpawnThread: an ImpexThreadProcessClass thread for the application
+ * that owns objBlock (the asm: ds = the controller's block), entered in
+ * the thread list, then sent msg (MSG_ITP_IMPORT, MSG_ITP_EXPORT) with
+ * threadInfo.  Calls InputIgnore first.  If no thread can be made: the
+ * error IE_COULD_NOT_SPAWN_THREAD, CleanUpImpexThreadInfo and the
+ * ImpexThreadInfo block freed.  threadInfo is unlocked on entry.
+ */
+void SpawnThread(MemHandle threadInfo, Message msg, MemHandle objBlock);
+
+/* the application of impexObj (a controller) is detaching: every thread
+ * it has gets MSG_META_DETACH (once) and the object's detach count goes
+ * up per thread (ObjIncDetach) */
+void ImpexThreadListAppExiting(optr impexObj);
+
+/***********************************************************************
+ *		Main/mainUtils.goc
+ ***********************************************************************/
+
+/* lock and own (MemPLock) / unlock and release the ImpexThreadInfo */
+ImpexThreadInfo *ImpexThreadInfoPLock(MemHandle threadInfo);
+void ImpexThreadInfoUnlockV(ImpexThreadInfo *iti);
+
+/*
+ * CallLibrary: build the ImportFrame (TR_IMPORT) or ExportFrame
+ * (TR_EXPORT) from the ImpexThreadInfo, V the info, call the routine of
+ * ITI_libraryHandle, P the info again (*itip is the new pointer).
+ * itParams: TR_EXPORT only (EF_transferVMChain, EF_manufacturerID,
+ * EF_clipboardFormat from MSG_ITP_EXPORT_FROM_APP_COMPLETE), else NULL.
+ * result: always given; TR_IMPORT fills it all, TR_EXPORT only
+ * TIR_customMsg (TE_CUSTOM).
+ */
+TransError CallLibrary(ImpexThreadInfo **itip, TransRoutine routine,
+		       const ImpexTranslationParams *itParams,
+		       TransImportResult *result);
+
+/*
+ * PrepareToCallLibrary: load the library (ITI_libraryHandle; error box
+ * IE_COULD_NOT_LOAD_XLIB), put up the notify box (ITI_notifySource) and
+ * get the options (optionsRoutine = TR_GET_IMPORT_OPTIONS or
+ * TR_GET_EXPORT_OPTIONS, with ITI_formatUI) into ITI_formatOptions.
+ * TRUE = the library could not be loaded.
+ */
+Boolean PrepareToCallLibrary(ImpexThreadInfo *iti,
+			     TransRoutine optionsRoutine);
+
+/* GetAndSetPath: FilePushDir, then ITI_pathBuffer/ITI_pathDisk.  TRUE
+ * = could not set it (the asm: dx = IE_BAD_FILE_PATH).  The caller pops
+ * the directory in both cases. */
+Boolean GetAndSetPath(ImpexThreadInfo *iti);
+
+/* CreateTransferVMFile: a temporary VM file (CreateTempFile) into
+ * ITI_xferVMFile/ITI_xferVMFileName; TRUE = error (box shown) */
+Boolean CreateTransferVMFile(ImpexThreadInfo *iti);
+
+/*
+ * CreateTempFile: create "Impex00".."Impex99" in SP_WASTE_BASKET (if all
+ * exist: delete every "Impex??" there and try once more), a native file
+ * (fileType IMPEX_TEMP_NATIVE_FILE) or a VM file (IMPEX_TEMP_VM_FILE);
+ * buffer (FILE_LONGNAME_BUFFER_SIZE) receives the name.  The handle (a
+ * FileHandle or VMFileHandle), 0 = error.  The current directory is
+ * kept.
+ */
+Handle CreateTempFile(TCHAR *buffer, word fileType);
+
+ThreadHandle GetCurrentThreadHandle(void);
+
+/* file position 0 */
+void ResetFilePos(FileHandle file);
+
+/*
+ * SendMessageToApplication: send ITI_appMessage with an
+ * ImpexTranslationParams (ITP_impexOD = ITI_impexOD, ITP_returnMsg =
+ * returnMsg, ITP_internal = this thread and ITI_handle, ...) to
+ * ITI_appDest through MSG_GEN_OUTPUT_ACTION of the controller (it may be
+ * a TravelOption), with the info V'd meanwhile (*itip is the new
+ * pointer).  TRUE = the application is detaching (nothing sent).
+ */
+Boolean SendMessageToApplication(ImpexThreadInfo **itip, Message returnMsg,
+				 VMChain chain, ClipboardItemFormat format,
+				 ManufacturerID manufacturer);
+
+/* DestroyThread: ITS_THREAD_DETACHING and MSG_META_DETACH (cx = the
+ * info, dx:bp = ITI_impexOD) to this thread, forced on the queue;
+ * nothing if the application is detaching */
+void DestroyThread(ImpexThreadInfo *iti);
+
+/* CleanUpImpexThreadInfo: close (and on an export error delete) the
+ * file, close and delete the transfer VM file, take down the notify box,
+ * resume input, free the options and the library, announce a No Idea
+ * format, MSG_IMPORT_CONTROL_CANCEL on success and
+ * MSG_IMPORT_EXPORT_OPERATION_COMPLETED(success) to ITI_impexOD */
+void CleanUpImpexThreadInfo(ImpexThreadInfo *iti);
+
+/* InputIgnore: if ITI_ignoreInput, the application ignores input and is
+ * busy (ITI_inputIgnored; CleanUpImpexThreadInfo resumes it) */
+void InputIgnore(ImpexThreadInfo *iti);
+
+/* DisplayTransError: the box for a TransError (not TE_NO_ERROR) from
+ * TransErrorStrings, or the text of customMsg (TE_CUSTOM; freed) */
+void DisplayTransError(ImpexThreadInfo *iti, TransError error,
+		       MemHandle customMsg);
+
+/*
+ * DisplayErrorAndBlock: the box for an ImpexError (IE_NO_IDEA_FORMAT
+ * becomes IE_TRANSPARENT_NO_IDEA_FORMAT in transparent mode), with the
+ * optional string arguments (NULL: none; the asm: cx:dx, ds:si).  The
+ * info stays locked but is V'd while the box is up.  Returns the
+ * InteractionCommand (IC_NULL if no box was shown); the asm also set
+ * the carry, always.
+ */
+InteractionCommand DisplayErrorAndBlock(ImpexThreadInfo *iti,
+					ImpexError error, const TCHAR *arg1,
+					const TCHAR *arg2);
+
+/***********************************************************************
+ *		Map/mapCtrl.goc
+ ***********************************************************************/
+
+/* (all its routines are its own; it uses LockImpexError and ShowDialog) */
+
+/***********************************************************************
+ *		UI/uiFormatList.goc
+ ***********************************************************************/
+
+/* FormatListShowError: MSG_IMPORT_EXPORT_SHOW_ERROR(arg, error) to the
+ * output of objBlock (the controller of the FormatList's block); the
+ * asm returned the carry set */
+void FormatListShowError(MemHandle objBlock, ImpexError error,
+			 const TCHAR *arg);
+
+/* LockFormatDescriptor: the descriptor of format (an element number of
+ * FI_formats); the FormatInfo block stays locked */
+ImpexFormatDescriptor *LockFormatDescriptor(MemHandle formatInfo,
+					    word format);
+
+/* GetDefaultFileMask: its IFD_defaultFileMask, upcased in place; the
+ * FormatInfo block stays locked */
+TCHAR *GetDefaultFileMask(MemHandle formatInfo, word format);
+
+/***********************************************************************
+ *		UI/uiFormatListLow.goc
+ ***********************************************************************/
+
+/*
+ * FormatEnum: a FormatInfo block of all formats of the translation
+ * libraries in SP_IMPORT_EXPORT_DRIVERS of dataClasses that can do
+ * capability (IFI_IMPORT_CAPABLE or IFI_EXPORT_CAPABLE), sorted by name
+ * (case-insensitive); *numFormats its count.  An error with a library
+ * is shown through FormatListShowError(reportBlock, ...) and skipped;
+ * reportBlock 0 (the asm: ds = NULL_SEGMENT, a caller outside impex):
+ * not shown.  The current directory is kept.
+ */
+MemHandle FormatEnum(MemHandle reportBlock, ImpexFormatInfo capability,
+		     ImpexDataClasses dataClasses, word *numFormats);
+
+/***********************************************************************
+ *		UI/uiImportExport.goc
+ ***********************************************************************/
+
+/*
+ * LockImpexError: the string of an ImpexError and its
+ * CustomDialogBoxFlags (*flags) from ImpexErrorTable (Strings: pairs of
+ * words { chunk, flags }, error / 4 is the pair); Strings stays locked:
+ * MemUnlock(OptrToHandle(@ImpexErrorTable)) when done.
+ */
+TCHAR *LockImpexError(ImpexError error, CustomDialogBoxFlags *flags);
+
+/*
+ * ShowDialog: a standard dialog through
+ * MSG_GEN_APPLICATION_DO_STANDARD_DIALOG of the application, which does
+ * not block: finishing sends MSG_IMPORT_CONTROL_CANCEL to controller.
+ * The application is the owner of controller's block, or of appBlock if
+ * controller is NullOptr (the asm: bx = 0, the block of ds).
+ */
+void ShowDialog(optr controller, MemHandle appBlock,
+		CustomDialogBoxFlags flags, const TCHAR *string,
+		const TCHAR *arg1);
+
+/***********************************************************************
+ *		UI/uiUtils.goc
+ ***********************************************************************/
+
+/* FilePushDir and SP_IMPORT_EXPORT_DRIVERS; the caller pops */
+void ImpexChangeToImpexDir(void);
+
+/* ImpexLoadLibrary: GeodeUseLibrary of the library's file in
+ * SP_IMPORT_EXPORT_DRIVERS, XLATLIB protocol; 0 = error (*error) */
+GeodeHandle ImpexLoadLibrary(const ImpexLibraryDescriptor *library,
+			     GeodeLoadError *error);
+
+/* the TEMP_IMPORT_EXPORT_DATA of the controller, added (zeroed) if it
+ * has none; the pointer is valid until the object block changes */
+TempImportExportData *ImpexDerefTempData(optr oself);
+
+/*
+ * ImpexAddFormatUI: duplicate formatUI (NullOptr: nothing to do; the
+ * duplicate is owned by the controller's owner, run by the current
+ * thread), add it as the first child of parent and set it usable, keep
+ * it and library in TEMP_IMPORT_EXPORT_DATA, call initUIRoutine
+ * (TR_INIT_..._UI) on it, then getUIRoutine (TR_GET_..._UI) with
+ * formatNumber for the variant superclass, stored in the controller's
+ * ImportExport master part if not NULL.
+ */
+void ImpexAddFormatUI(optr oself, ChunkHandle parent, GeodeHandle library,
+		      optr formatUI, word formatNumber,
+		      TransRoutine getUIRoutine, TransRoutine initUIRoutine);
+
+/* ImpexRemoveFormatUI: take the format UI of TEMP_IMPORT_EXPORT_DATA
+ * out of parent and free it, forget the variant superclass, free the
+ * library */
+void ImpexRemoveFormatUI(optr oself, ChunkHandle parent);
+
+/* the application's UI (ATTR_IMPORT_CONTROL_APP_UI,
+ * ATTR_EXPORT_CONTROL_APP_UI) added to / removed from parent (the asm:
+ * ds:bx = the vardata's optr) */
+void ImpexAddAppUI(optr oself, optr appUI, ChunkHandle parent);
+void ImpexRemoveAppUI(optr oself, optr appUI, ChunkHandle parent);
+
+/* the child block (TGCI_childBlock) and *features (TGCI_features); 0 =
+ * no TEMP_GEN_CONTROL_INSTANCE or no child block (the asm: carry) */
+MemHandle ImpexGetChildBlockAndFeatures(optr oself, WordFlags *features);
+
+/* the optr of a child (ObjMessage_child_send/_call sent to it);
+ * NullOptr if the UI is not built: then the asm sent nothing */
+optr ImpexChildOptr(optr oself, ChunkHandle child);
+
+/* ImpexGetChildOffset: the chunk of a child of the controller, by one of
+ * MSG_IMPORT_CONTROL_GET_..._OFFSET / MSG_EXPORT_CONTROL_GET_..._OFFSET
+ * with the controller's features; 0 = no such child or no child block
+ * (the asm: carry) */
+ChunkHandle ImpexGetChildOffset(optr oself, Message getOffsetMsg);
+
+/* LockString: a chunk of the Strings resource, locked: MemUnlock(
+ * OptrToHandle(str)) when done (the asm: si = the chunk) */
+TCHAR *LockString(optr str);
+
+/* upcase in place (LocalUpcaseString) */
+void UpcaseString(TCHAR *string);
+
+/* SendFileSelectionInfo: MSG_IMPORT_EXPORT_FILE_SELECTION_INFO with the
+ * file selector's selection, path and disk, to the superclass of
+ * ImportExportClass (the variant: a translation library's class) */
+void SendFileSelectionInfo(optr oself, ChunkHandle fileSelector);
+
+/*
+ * InitThreadInfoBlock: a new ImpexThreadInfo with ITI_handle, ITI_state
+ * (transparent mode), ITI_ignoreInput, ITI_impexOD, ITI_appObject,
+ * ITI_pathBuffer/ITI_pathDisk (getPathMsg to fileSelector), ITI_formatUI,
+ * ITI_formatDesc, ITI_libraryDesc and, for a No Idea import, the format
+ * found (HandleNoIdeaFormat, ITS_IMPORTING_NO_IDEA, the name after the
+ * structure).  ITI_notifySource, ITI_appDest, ITI_appMessage and
+ * ITI_srcDestName are the caller's.  Returns the block, unlocked (the
+ * asm's code; its header said locked in es); 0 = error (shown with
+ * MSG_IMPORT_EXPORT_SHOW_ERROR).
+ */
+MemHandle InitThreadInfoBlock(optr oself, ImpexAttrs attrs,
+			      Message getPathMsg, ChunkHandle formatList,
+			      ChunkHandle fileSelector);
+
+/*
+ * Interface notes
+ *
+ * 1. Translation libraries are called through ProcGetLibraryEntry
+ *    (library, TR_...) and the C types of xlatLib.h
+ *    (TransGetUIRoutine, TransInitUIRoutine, TransGetOptionsRoutine,
+ *    TransImportRoutine, TransExportRoutine, TransGetFormatRoutine,
+ *    MetafileImportRoutine, MetafileExportRoutine), never with
+ *    ProcCallFixedOrMovable.  A NULL entry (a "skip" of the library's
+ *    32.gp) is treated as the asm's routines that do nothing: no UI,
+ *    no options, TE_IMPORT_NOT_SUPPORTED / TE_EXPORT_NOT_SUPPORTED,
+ *    NO_IDEA_FORMAT.
+ *
+ * 2. The list of formats (FormatEnum).  The asm found the libraries with
+ *    FileEnum (FESF_GEOS_EXECS, matched by FEA_TOKEN against
+ *    TokenTableStruct) and read each library's TranslationLibraryHeader
+ *    and format strings from its geode file (GeodeFindResource,
+ *    GeodeSnatchResource) without loading it.  A Port32 geode file is a
+ *    host module without a GEOS header, so FormatEnum loads each
+ *    library of SP_IMPORT_EXPORT_DRIVERS (ImpexLoadLibrary), checks its
+ *    token (GeodeGetInfo GGIT_TOKEN_ID) against the table, reads
+ *    TransLibraryHeader (xlatLib.h, found by name) and the
+ *    ImpexFormatGeodeInfo table in its strings resource
+ *    (GeodeGetGeodeResourceHandle), then frees the library.  The
+ *    descriptors keep what the asm kept (the file name, the format
+ *    number, a non-zero UI flag): later steps load the library again by
+ *    name, as the asm.  IE_ERROR_READING_XLIB: no TransLibraryHeader;
+ *    IE_ERROR_INVALID_XLIB: its markers are not "OK".
+ *
+ * 3. The variant superclass.  ImportExportClass is a master variant
+ *    class; MSG_META_RESOLVE_VARIANT_SUPERCLASS answers GenControlClass.
+ *    A translation library's class (TR_GET_..._UI) replaces it:
+ *        *(ClassStruct **) ObjDeref(oself,
+ *            word_offsetof(ImportExportBase, ImportExport_offset)) = cls;
+ *    (the asm: ImportExport_metaInstance), and NULL again when the
+ *    format UI goes.  The asm called TR_GET_..._UI the second time with
+ *    cx = the duplicated UI's block (TransInitUI may destroy cx) as the
+ *    format number; ImpexAddFormatUI passes the format number.
+ *
+ * 4. The impex thread.  SpawnThread asks the application's process for
+ *    an event thread of ImpexThreadProcessClass (the asm:
+ *    ObjCallClassNoLock of ProcessClass's MSG_PROCESS_CREATE_EVENT_
+ *    THREAD on the application's process; see Library/Spell/ICS/
+ *    icsThread.goc for the C form): plain MSG_PROCESS_CREATE_EVENT_
+ *    THREAD through @callsuper on ConstructOptr(appProcess, 0) (the
+ *    _WITH_OWNER variant would make the kernel treat the geode handle
+ *    as an object block); the thread belongs to the current thread's
+ *    owner, the application.  The thread's MSG_META_DETACH
+ *    (mainThread.goc) takes its ImpexThreadInfo from its thread list
+ *    entry (callerID is 16 bits), removes it from the list, cleans up
+ *    and frees the info, then calls ProcessClass's handler, which ends
+ *    the thread and acks ITI_impexOD with the ImpexThreadState in the
+ *    low byte of callerID (ImportExportClass's MSG_META_ACK reads only
+ *    that byte).
+ *
+ * 5. ImpexTranslationParams.ITP_internal holds the thread and the
+ *    ImpexThreadInfo (ieCommon.h, two 32-bit handles on Port32).  The
+ *    controllers' MSG_*_CONTROL_*_COMPLETE send MSG_ITP_*_COMPLETE to
+ *    ConstructOptr(ITP_internal.IITP_thread, 0) with
+ *    IITP_threadInfo.
+ *
+ * 6. Messages to the controller from the impex thread are sends (the
+ *    asm: di = 0), except where the asm used MF_CALL.
+ *    MSG_IMPORT_CONTROL_CANCEL goes to export controllers too (the
+ *    message numbers of ImportControlClass and ExportControlClass are
+ *    the same there: ..._CANCEL is 16 in both); keep that.
+ *
+ * 7. MSG_GEN_FILE_SELECTOR_GET_FULL_SELECTION_PATH returns only 16 bits
+ *    of the disk handle on Port32 (gFSelC.goh): take the disk with
+ *    MSG_GEN_PATH_GET_DISK_HANDLE (InitThreadInfoBlock; the asm used
+ *    the message's cx).
+ *
+ * 8. Asm slips not to keep: ThreadListEnum stepped by
+ *    size ThreadListHeader (4) instead of size ThreadListEntry (6);
+ *    InitThreadInfoBlock's error path freed the block when it should
+ *    not (ax = 1 after a failed MemAlloc: es undefined) and kept it when
+ *    it should (ax = 0): free it if it was allocated.
+ *
+ * 9. Strings of the .ui files are SBCS here (TCHAR).  The error tables
+ *    (ImpexErrorTable: { nptr, word } pairs; TransErrorTable: nptr per
+ *    TransError from TE_ERROR) are uic data chunks of 16-bit words:
+ *    read them as word arrays, the nptrs as ChunkHandles of the same
+ *    resource.
+ */

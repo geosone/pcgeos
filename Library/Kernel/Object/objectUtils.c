@@ -14,6 +14,7 @@
  * (GOCR_PART).
  */
 #include "kernelC.h"
+#include <vm.h>
 
 static byte *Obj(optr o)
 {
@@ -136,18 +137,24 @@ ObjChunkFlags ObjGetFlags(optr o)
 }
 
 /* a block without chunk flags (an LMem block that is not an object
- * block) has nothing to set, as in the asm kernel */
+ * block) has nothing to set, as in the asm kernel (its VM block is
+ * still dirtied by OCF_DIRTY) */
 void ObjSetFlags(optr o, ObjChunkFlags bitsToSet, ObjChunkFlags bitsToClear)
 {
     LMemBlockHeader *h = MemDeref(OptrToHandle(o));
-    byte *f;
+    byte *f, fl = (byte) bitsToSet;
 
-    if (h && !(h->LMBH_flags & LMF_HAS_FLAGS))
-	return;
-    f = FlagsOf(o);
-
-    *f = (byte) ((*f & ~bitsToClear) | bitsToSet);
-    /* VM object blocks: dirtying the VM block comes with VMem */
+    if (!h || (h->LMBH_flags & LMF_HAS_FLAGS)) {
+	f = FlagsOf(o);
+	*f = (byte) ((*f & ~bitsToClear) | bitsToSet);
+	fl = *f;
+	h = MemDeref(OptrToHandle(o));
+    }
+    /* ObjHandleDirtyFlags: a chunk marked dirty (not OCF_IGNORE_DIRTY;
+     * without chunk flags: the bits set) dirties its VM block */
+    if (h && (fl & OCF_DIRTY) && !(fl & OCF_IGNORE_DIRTY) &&
+	(h->LMBH_flags & LMF_IS_VM))
+	VMDirty(OptrToHandle(o));
 }
 
 void ObjMarkDirty(optr o)

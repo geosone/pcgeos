@@ -1,0 +1,1290 @@
+/*
+ * bitmapobj.goc -- a process geode for the library.bitmap test
+ * (Port32/Tests/Library/test_bitmap.c): VisBitmaps of the bitmap library
+ * (Library/Bitmap) in an object block of a VM file, their bitmaps made,
+ * drawn, edited with the tools and checked pixel by pixel.
+ *
+ * The VisBitmaps are of TBitmapClass, a VisBitmap that does what its
+ * owner (the GrObj's bitmap guardian, GrObjBitmapClass) would do: its
+ * gstates draw into a "screen" bitmap, clipped by the VisBitmap
+ * (MSG_VIS_BITMAP_CLIP_GSTATE_TO_VIS_BOUNDS), and it notes the grabs
+ * it asks its (missing) parent for.  The process notes the controller
+ * notifications the VisBitmaps send through it (no application object:
+ * MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST).  The expected values come from
+ * the asm (Library/Bitmap/ *.asm).
+ *
+ * The steps:
+ *   1. created: the defaults, the four formats, a resolution, a bitmap
+ *      made from a gstring, the format notifications;
+ *   2. drawn: MSG_VIS_DRAW, the mask, DrawBitmapToGState;
+ *   3. the tools driven by the mouse through the VisBitmap: line, rect,
+ *      draw rect, ellipse, draw ellipse, pencil, flood fill, eraser;
+ *      the pixels of the bitmap and of the screen;
+ *   4. undo and redo of the last edit (the process's undo chain);
+ *   5. the selection tool, copy to the clipboard, paste, delete, select
+ *      all;
+ *   6. format and resolution changed, the bitmap resized and
+ *      contorted;
+ *   7. the backup thread: the backup bitmap one edit behind, the
+ *      thread detached;
+ *   8. fatbits: a VisFatbits drawing the bitmap magnified;
+ *   9. the controller notifications (tool, format, select state);
+ *  10. the VM file closed and opened again: the VisBitmap and its
+ *      bitmap still there (its handles of the last session cleared).
+ * The test runs the steps through BOStep on the process thread (which
+ * runs the objects: the VisBitmap's sends to its tool are delivered at
+ * once); the checks made here count in boState.
+ */
+@include <stdapp.goh>
+@include <Objects/bitmapC.goh>
+#include <hugearr.h>
+#include <gstring.h>
+#include <lmem.h>
+#include <vm.h>
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	BOS_process;
+    word	BOS_attached;
+    word	BOS_checks, BOS_fails, BOS_failLine;
+    word	BOS_failLines[16];
+    word	BOS_vals[8];		/* of the last step, to print */
+} BOState;
+
+BOState boState;
+
+#define BOCHECK(c) \
+    do { boState.BOS_checks++; if (!(c)) { \
+	if (boState.BOS_fails < 16) \
+	    boState.BOS_failLines[boState.BOS_fails] = __LINE__; \
+	boState.BOS_fails++; \
+	if (!boState.BOS_failLine) boState.BOS_failLine = __LINE__; } \
+    } while (0)
+
+@class BOProcessClass, GenProcessClass;
+    @message void MSG_BO_STEP(word step);
+@endc
+@classdecl BOProcessClass, neverSaved;
+
+@class TBitmapClass, VisBitmapClass;
+@endc
+@classdecl TBitmapClass;
+
+/* what the VisBitmaps asked their surroundings for */
+static struct {
+    word	TB_gstates;
+    word	TB_mouseGrabs, TB_mouseReleases;
+    word	TB_targetGrabs;
+} tbNotes;
+
+/* the controller notifications (the last of each list) */
+typedef struct {
+    word	N_count;
+    word	N_null;			/* sent without a block */
+    byte	N_data[16];
+} BONotif;
+
+static BONotif notTool, notFormat, notSelect;
+
+static GStateHandle screen;		/* the "screen" bitmap's gstate */
+
+@method TBitmapClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    GStateHandle g;
+
+    tbNotes.TB_gstates++;
+    g = GrCreateState(screen ? GrGetWinHandle(screen) : 0);
+    /* as GrObjBitmapVisVupCreateGState */
+    return @call oself::MSG_VIS_BITMAP_CLIP_GSTATE_TO_VIS_BOUNDS(g);
+}
+
+@method TBitmapClass, MSG_VIS_VUP_ALTER_INPUT_FLOW
+{
+    (void) translation;
+    (void) window;
+    (void) object;
+    (void) grabType;
+    if (grabFlags & VIFGF_GRAB)
+	tbNotes.TB_mouseGrabs++;
+    else
+	tbNotes.TB_mouseReleases++;
+}
+
+@method TBitmapClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    (void) objectWantingControl;
+    if ((flags & (MAEF_GRAB | MAEF_TARGET)) == (MAEF_GRAB | MAEF_TARGET))
+	tbNotes.TB_targetGrabs++;
+}
+
+@method BOProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    boState.BOS_process = GeodeGetProcessHandle();
+    boState.BOS_attached++;
+}
+
+@method BOProcessClass, MSG_META_DETACH
+{
+    struct { word id; optr caller; } p;
+
+    p.id = callerID;
+    p.caller = caller;
+    CObjCallSuperP((ClassStruct *) &GenProcessClass, oself, MSG_META_DETACH,
+		   &p, sizeof(p), NULL, 0);
+}
+
+/* the notifications noted, then handled as GenProcessClass does */
+@method BOProcessClass, MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST
+{
+    BONotif *n = NULL;
+
+    switch (manufListType) {
+    case GAGCNLT_APP_TARGET_NOTIFY_BITMAP_CURRENT_TOOL_CHANGE:
+	n = &notTool;
+	break;
+    case GAGCNLT_APP_TARGET_NOTIFY_BITMAP_CURRENT_FORMAT_CHANGE:
+	n = &notFormat;
+	break;
+    case GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE:
+	n = &notSelect;
+	break;
+    }
+    if (n && manufID == MANUFACTURER_ID_GEOWORKS) {
+	n->N_count++;
+	memset(n->N_data, 0, sizeof(n->N_data));
+	n->N_null = !block;
+	if (block) {
+	    word size = (word) MemGetInfo(block, MGIT_SIZE);
+
+	    memcpy(n->N_data, MemLock(block),
+		   size < sizeof(n->N_data) ? size : sizeof(n->N_data));
+	    MemUnlock(block);
+	}
+    }
+    @callsuper();
+}
+
+#define BLACK	0x000000UL
+#define WHITE	0xffffffUL
+#define BG	0x00ff00UL		/* the canvas: RGB green */
+#define DRED	0x0000aaUL		/* C_RED: RGB_RED in the low byte */
+#define DBLUE	0xaa0000UL		/* C_BLUE */
+
+static VMFileHandle vm, bmvm;
+static VMBlockHandle objVM;
+static MemHandle objBlock;
+static optr bm;				/* the VisBitmap edited with tools */
+static optr bitmaps[16];		/* all made, to become dormant */
+static word nBitmaps;
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+static optr Process(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+/* a new VisBitmap in the object block at the bounds */
+static optr NewBitmap(sword l, sword t, sword r, sword b)
+{
+    optr o = ObjInstantiate(objBlock, (ClassStruct *) &TBitmapClass);
+    Rectangle rect;
+
+    rect.R_left = l;
+    rect.R_top = t;
+    rect.R_right = r;
+    rect.R_bottom = b;
+    @call o::MSG_VIS_BITMAP_SET_VIS_BOUNDS(rect);
+    if (nBitmaps < 16)
+	bitmaps[nBitmaps++] = o;
+    return o;
+}
+
+/* the instance, locked (Unlock afterwards) */
+static VisBitmapInstance *Inst(optr o)
+{
+    (void) ObjLockObjBlock(OptrToHandle(o));
+    return (VisBitmapInstance *) ObjDerefVis(o);
+}
+
+static void Unlock(optr o)
+{
+    MemUnlock(OptrToHandle(o));
+}
+
+static void SetFlags(optr o, VisBitmapUndoFlags set, VisBitmapUndoFlags clr)
+{
+    VisBitmapInstance *p = Inst(o);
+
+    p->VBI_undoFlags = (VisBitmapUndoFlags) ((p->VBI_undoFlags & ~clr) |
+					     set);
+    Unlock(o);
+}
+
+/* the CBitmap of a bitmap's huge array, copied */
+static void Header(VMFileHandle f, VMBlockHandle b, CBitmap *cb)
+{
+    MemHandle mh;
+    byte *dir = VMLock(f, b, &mh);
+
+    memcpy(cb, dir + sizeof(HugeArrayDirectory), sizeof(*cb));
+    VMUnlock(mh);
+}
+
+static VMBlockHandle MainBlock(optr o)
+{
+    VMBitmap vb;
+
+    @call o::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&vb);
+    return vb.VMB_vmBlock;
+}
+
+static dword Px(GStateHandle g, sword x, sword y)
+{
+    return GrGetPoint(g, x, y) & 0xffffffUL;
+}
+
+/* the VisBitmap drawn (MSG_VIS_DRAW, flags) into a new 200 x 160
+ * bitmap of green (vis coordinates = its pixels) */
+static GStateHandle Canvas(optr o, DrawFlags flags)
+{
+    GStateHandle g;
+
+    (void) GrCreateBitmap(BMF_24BIT, 200, 160, bmvm, 0, &g);
+    GrSetAreaColor(g, CF_RGB, 0, 255, 0);
+    GrFillRect(g, 0, 0, 200, 160);
+    if (OptrToHandle(o))
+	@call o::MSG_VIS_DRAW(flags, g);
+    return g;
+}
+
+static void Done(GStateHandle g)
+{
+    GrDestroyBitmap(g, BMD_KILL_DATA);
+}
+
+/* pixels of the color in the rectangle (inclusive) */
+static word Count(GStateHandle g, sword l, sword t, sword r, sword b,
+		  dword color)
+{
+    sword x, y;
+    word n = 0;
+
+    for (y = t; y <= b; y++)
+	for (x = l; x <= r; x++)
+	    if (Px(g, x, y) == color)
+		n++;
+    return n;
+}
+
+/* the pixel (vis coordinates) of the VisBitmap drawn */
+static dword VisPx(optr o, sword x, sword y)
+{
+    GStateHandle g = Canvas(o, 0);
+    dword c = Px(g, x, y);
+
+    Done(g);
+    return c;
+}
+
+static word mouseFails;
+static optr lastPtrImage;
+
+static void Mouse(optr o, Message m, sword x, sword y, word state)
+{
+    MouseReturnParams ret;
+
+    ret.flags = 0;
+    ret.ptrImage = 0;
+    switch (m) {
+    case MSG_META_START_SELECT:
+	@call o::MSG_META_START_SELECT(&ret, x, y, state);
+	break;
+    case MSG_META_DRAG_SELECT:
+	@call o::MSG_META_DRAG_SELECT(&ret, x, y, state);
+	break;
+    case MSG_META_END_SELECT:
+	@call o::MSG_META_END_SELECT(&ret, x, y, state);
+	break;
+    default:
+	@call o::MSG_META_PTR(&ret, x, y, state);
+	break;
+    }
+    /* the tool's pointer image for a pointer event (MRF_SET_POINTER_
+     * IMAGE), else processed */
+    if (m == MSG_META_PTR && (ret.flags & MRF_SET_POINTER_IMAGE)) {
+	if (!OptrToHandle(ret.ptrImage))
+	    mouseFails++;
+	lastPtrImage = ret.ptrImage;
+    } else if (!(ret.flags & MRF_PROCESSED))
+	mouseFails++;
+}
+
+#define PRESS	((UIFA_SELECT << 8) | BI_PRESS | BI_B0_DOWN)
+#define HELD	((UIFA_SELECT << 8) | BI_B0_DOWN)
+#define UP	0
+
+/* a drag of the tool from (x0, y0) to (x1, y1) (vis coordinates) */
+static void Drag(optr o, sword x0, sword y0, sword x1, sword y1)
+{
+    Mouse(o, MSG_META_START_SELECT, x0, y0, PRESS);
+    Mouse(o, MSG_META_DRAG_SELECT, x0, y0, HELD);
+    Mouse(o, MSG_META_PTR, (sword) ((x0 + x1) / 2), (sword) ((y0 + y1) / 2),
+	  HELD);
+    Mouse(o, MSG_META_PTR, x1, y1, HELD);
+    Mouse(o, MSG_META_END_SELECT, x1, y1, UP);
+}
+
+static optr Tool(optr o, ClassStruct *cls)
+{
+    return @call o::MSG_VIS_BITMAP_CREATE_TOOL(cls);
+}
+
+static ClassStruct *ToolClassOf(optr o)
+{
+    optr t;
+    ClassStruct *c;
+
+    t = Inst(o)->VBI_tool;
+    Unlock(o);
+    if (!OptrToHandle(t))
+	return NULL;
+    c = @call t::MSG_META_GET_CLASS();
+    return c;
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+static const BMFormat formats[] = { BMF_MONO, BMF_4BIT, BMF_8BIT,
+				    BMF_24BIT };
+
+static void Step1(void)
+{
+    VisBitmapInstance *p;
+    VisBitmapNotifyCurrentFormat *nf;
+    BitmapSize bs;
+    CBitmap cb;
+    GStateHandle g, gs;
+    VMBlockHandle gsBlock;
+    optr o;
+    word i, n;
+
+    vm = VMOpen("BITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    BOCHECK(vm != 0);
+    VMSetAttributes(vm, VMA_OBJECT_RELOC, 0);
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    objVM = VMAllocLMem(vm, LMEM_TYPE_OBJ_BLOCK, sizeof(ObjLMemBlockHeader));
+    objBlock = VMVMBlockToMemBlock(vm, objVM);
+    VMSetMapBlock(vm, objVM);
+    /* the clipboard file holds the backup bitmaps and the edits */
+    (void) ClipboardOpenClipboardFile();
+    BOCHECK(ClipboardGetClipboardFile() != 0);
+    /* the undo chain of the process (a document would set it) */
+    (void) @call Process()::MSG_GEN_PROCESS_UNDO_SET_CONTEXT(1);
+
+    /* the defaults (MSG_META_INITIALIZE) */
+    o = NewBitmap(10, 10, 50, 40);
+    p = Inst(o);
+    BOCHECK(p->VBI_bmFormat == BMF_4BIT && p->VBI_xResolution == 72 &&
+	    p->VBI_yResolution == 72);
+    BOCHECK(p->VBI_undoFlags == VBUF_TRANSPARENT);
+    BOCHECK(!p->VBI_mainKit.VBK_bitmap && !p->VBI_mainKit.VBK_gstate &&
+	    !p->VBI_backupKit.VBK_bitmap && !OptrToHandle(p->VBI_tool));
+    BOCHECK(p->VI_bounds.R_left == 10 && p->VI_bounds.R_bottom == 40);
+    Unlock(o);
+    BOCHECK(@call o::MSG_VIS_BITMAP_GET_VM_FILE() == vm);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 0 && bs.BS_height == 0);
+    BOCHECK(@call o::MSG_VIS_BITMAP_GET_MAIN_GSTATE() == 0);
+
+    /* the four formats, 40 x 30 at 72 dpi, with a mask */
+    for (i = 0; i < 4; i++) {
+	if (i)
+	    o = NewBitmap(10, 10, 50, 40);
+	n = notFormat.N_count;
+	/* without a bitmap only stored */
+	@call o::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(formats[i], 72,
+							  72);
+	p = Inst(o);
+	BOCHECK(p->VBI_bmFormat == formats[i] && !p->VBI_mainKit.VBK_bitmap);
+	Unlock(o);
+	@call o::MSG_VIS_BITMAP_CREATE_BITMAP(40, 30, 0);
+	p = Inst(o);
+	BOCHECK(p->VBI_mainKit.VBK_bitmap && p->VBI_mainKit.VBK_gstate &&
+		!p->VBI_backupKit.VBK_bitmap);
+	BOCHECK(p->VBI_gStateStuff.VBGSS_areaColor == (dword) CF_RGB << 24 &&
+		p->VBI_gStateStuff.VBGSS_backColor ==
+		(((dword) CF_RGB << 24) | 0xffffffUL) &&
+		p->VBI_gStateStuff.VBGSS_lineWidth == 1);
+	Unlock(o);
+	Header(vm, MainBlock(o), &cb);
+	/* a huge array in the VM file */
+	BOCHECK(cb.CB_simple.B_type ==
+		(formats[i] | BMT_HUGE | BMT_COMPLEX | BMT_MASK) &&
+		cb.CB_simple.B_compact == BMC_UNCOMPACTED);
+	BOCHECK(cb.CB_simple.B_width == 40 && cb.CB_simple.B_height == 30 &&
+		cb.CB_xres == 72 && cb.CB_yres == 72);
+	@call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+	BOCHECK(bs.BS_width == 40 && bs.BS_height == 30);
+	@call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+	BOCHECK(bs.BS_width == 40 && bs.BS_height == 30);
+	/* the format notification */
+	nf = (VisBitmapNotifyCurrentFormat *) notFormat.N_data;
+	BOCHECK(notFormat.N_count == n + 1 && !notFormat.N_null &&
+		nf->VBNCF_format == formats[i] && nf->VBNCF_width == 40 &&
+		nf->VBNCF_height == 30 && nf->VBNCF_xdpi == 72);
+	/* the mask cleared: nothing drawn */
+	g = Canvas(o, 0);
+	BOCHECK(Count(g, 10, 10, 49, 39, BG) == 40 * 30);
+	Done(g);
+    }
+
+    /* 144 dpi: twice the pixels, the same points */
+    o = NewBitmap(0, 0, 40, 30);
+    @call o::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(BMF_8BIT, 144, 144);
+    @call o::MSG_VIS_BITMAP_CREATE_BITMAP(40, 30, 0);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 80 && bs.BS_height == 60);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+    BOCHECK(bs.BS_width == 40 && bs.BS_height == 30);
+    Header(vm, MainBlock(o), &cb);
+    BOCHECK(cb.CB_xres == 144 && cb.CB_yres == 144);
+
+    /* made from a gstring: its bounds, also the vis bounds */
+    gs = GrCreateGString(bmvm, GST_VMEM, &gsBlock);
+    GrSetAreaColor(gs, CF_INDEX, C_BLUE, 0, 0);
+    GrFillRect(gs, 5, 5, 25, 15);
+    GrEndGString(gs);
+    o = NewBitmap(0, 0, 0, 0);
+    @call o::MSG_VIS_BITMAP_CREATE_BITMAP(0, 0, gs);
+    p = Inst(o);
+    BOCHECK(p->VI_bounds.R_left == 5 && p->VI_bounds.R_top == 5 &&
+	    p->VI_bounds.R_right == 25 && p->VI_bounds.R_bottom == 15);
+    Unlock(o);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 20 && bs.BS_height == 10);
+    g = Canvas(o, 0);
+    BOCHECK(Px(g, 5, 5) == DBLUE && Px(g, 24, 14) == DBLUE);
+    BOCHECK(Px(g, 4, 5) == BG && Px(g, 25, 14) == BG);
+    Done(g);
+    GrDestroyGString(gs, 0, GSKT_KILL_DATA);
+}
+
+/* the tool bitmap: 8-bit with a mask, 100 x 80 at (20, 20), undoable
+ * with a backup bitmap (as GrObjBitmapMetaInitialize) */
+static void Step2(void)
+{
+    VisBitmapInstance *p;
+    BitmapSize bs;
+    GStateHandle g, m, gs;
+    VMBlockHandle gsBlock;
+    word grabs = tbNotes.TB_gstates;
+
+    bm = NewBitmap(20, 20, 120, 100);
+    /* an input node: a release goes up to the input node (a grab to
+     * the object), and this one has no parent */
+    p = Inst(bm);
+    p->VI_typeFlags |= VTF_IS_INPUT_NODE;
+    Unlock(bm);
+    @call bm::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(BMF_8BIT, 72, 72);
+    SetFlags(bm, VBUF_UNDOABLE | VBUF_USES_BACKUP_BITMAP, 0);
+    /* geometry valid: a bitmap of the vis size */
+    @call bm::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    @call bm::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 100 && bs.BS_height == 80);
+    p = Inst(bm);
+    BOCHECK(p->VBI_mainKit.VBK_bitmap && p->VBI_backupKit.VBK_bitmap &&
+	    !p->VBI_backupKit.VBK_gstate && !p->VBI_backupThread);
+    Unlock(bm);
+    BOCHECK(tbNotes.TB_gstates == grabs);
+
+    /* drawn into the main gstate: red in the color, the mask set */
+    m = @call bm::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    BOCHECK(m != 0);
+    GrSetAreaColor(m, CF_INDEX, C_RED, 0, 0);
+    GrFillRect(m, 70, 50, 90, 70);
+    GrSetBitmapMode(m, BM_EDIT_MASK, 0);
+    BOCHECK(GrGetBitmapMode(m) & BM_EDIT_MASK);
+    GrFillRect(m, 70, 50, 80, 70);
+    GrSetBitmapMode(m, 0, 0);
+    BOCHECK(Px(m, 75, 55) == DRED && Px(m, 85, 55) == DRED);
+
+    /* MSG_VIS_DRAW: at the vis bounds, only where the mask is set */
+    g = Canvas(bm, 0);
+    BOCHECK(Px(g, 90, 70) == DRED && Px(g, 99, 89) == DRED);
+    BOCHECK(Px(g, 100, 75) == BG && Px(g, 89, 75) == BG);
+    BOCHECK(Px(g, 90, 90) == BG && Px(g, 30, 30) == BG);
+    BOCHECK(Count(g, 0, 0, 199, 159, DRED) == 10 * 20);
+    Done(g);
+
+    /* DrawBitmapToGState and MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE */
+    (void) GrCreateBitmap(BMF_24BIT, 200, 160, bmvm, 0, &g);
+    DrawBitmapToGState(g, vm, MainBlock(bm), 0, 0);
+    BOCHECK(Px(g, 70, 50) == DRED && Px(g, 79, 69) == DRED &&
+	    Px(g, 80, 60) == WHITE && Px(g, 69, 60) == WHITE);
+    @call bm::MSG_VIS_BITMAP_DRAW_BITMAP_TO_GSTATE(g, 100, 0);
+    BOCHECK(Px(g, 170, 50) == DRED && Px(g, 169, 50) == WHITE);
+    Done(g);
+    /* into a gstring (as the edits are kept): the header, then each
+     * block of the huge array a slice (HugeBitmapToString); drawn only
+     * where the mask is set */
+    gs = GrCreateGString(bmvm, GST_VMEM, &gsBlock);
+    GrDrawHugeBitmap(gs, 0, 0, vm, MainBlock(bm));
+    GrEndGString(gs);
+    (void) GrCreateBitmap(BMF_24BIT, 200, 160, bmvm, 0, &g);
+    GrSetAreaColor(g, CF_RGB, 0, 255, 0);
+    GrFillRect(g, 0, 0, 200, 160);
+    GrSetGStringPos(gs, GSSPT_BEGINNING, 0);
+    BOCHECK(GrDrawGString(g, gs, 0, 0, 0, NULL) == GSRT_COMPLETE);
+    BOCHECK(Count(g, 0, 0, 199, 159, DRED) == 10 * 20 &&
+	    Px(g, 70, 50) == DRED && Px(g, 80, 50) == BG &&
+	    Count(g, 0, 0, 199, 159, BG) == 200 * 160 - 10 * 20);
+    Done(g);
+    GrDestroyGString(gs, 0, GSKT_KILL_DATA);
+
+    /* the area cleared again (mask too) */
+    GrSetAreaColor(m, CF_INDEX, C_WHITE, 0, 0);
+    GrFillRect(m, 0, 0, 100, 80);
+    GrSetBitmapMode(m, BM_EDIT_MASK, 0);
+    GrSetMixMode(m, MM_CLEAR);
+    GrFillRect(m, 0, 0, 100, 80);
+    GrSetMixMode(m, MM_COPY);
+    GrSetBitmapMode(m, 0, 0);
+    g = Canvas(bm, 0);
+    BOCHECK(Count(g, 20, 20, 119, 99, BG) == 100 * 80);
+    Done(g);
+    /* the backup bitmap the same again */
+    @call bm::MSG_VIS_BITMAP_CREATE_BACKUP_BITMAP();
+}
+
+/* the tools: the mouse in vis coordinates, the bitmap's at (20, 20) */
+static void Step3(void)
+{
+    ColorQuadR cq;
+    VisBitmapInstance *p;
+    ToolInstance *ti;
+    GStateHandle g, le;
+    optr t;
+    word grabs, rel;
+
+    mouseFails = 0;
+    @call bm::MSG_META_GAINED_TARGET_EXCL();
+
+    /* line: (30, 30) to (60, 30), bitmap (10, 10) to (40, 10) */
+    t = Tool(bm, (ClassStruct *) &LineToolClass);
+    BOCHECK(OptrToHandle(t) == objBlock);
+    BOCHECK(ToolClassOf(bm) == (ClassStruct *) &LineToolClass);
+    (void) ObjLockObjBlock(objBlock);
+    ti = (ToolInstance *) LMemDeref(t);
+    BOCHECK(ti->TI_bitmap == bm && !ti->TI_editToken);
+    MemUnlock(objBlock);
+    BOCHECK(Tool(bm, (ClassStruct *) &LineToolClass) == t);
+    grabs = tbNotes.TB_mouseGrabs;
+    rel = tbNotes.TB_mouseReleases;
+    Mouse(bm, MSG_META_START_SELECT, 30, 30, PRESS);
+    p = Inst(bm);
+    BOCHECK(p->VBI_mouseGrab == t);
+    Unlock(bm);
+    BOCHECK(tbNotes.TB_mouseGrabs == grabs + 1 && tbNotes.TB_targetGrabs);
+    Mouse(bm, MSG_META_DRAG_SELECT, 31, 30, HELD);
+    (void) ObjLockObjBlock(objBlock);
+    ti = (ToolInstance *) LMemDeref(t);
+    BOCHECK(ti->TI_editToken && ti->TI_initialX == 10 &&
+	    ti->TI_initialY == 10 && ti->TI_previousX == 11);
+    MemUnlock(objBlock);
+    p = Inst(bm);
+    /* undoable with a backup bitmap: a gstring and the main bitmap */
+    BOCHECK(p->VBI_editingKit.VBEK_gstring && p->VBI_editingKit.VBEK_screen &&
+	    p->VBI_editingKit.VBEK_bitmap == p->VBI_mainKit.VBK_gstate &&
+	    p->VBI_finishEditingOD == t && p->VBI_undoDepth == 1);
+    Unlock(bm);
+    Mouse(bm, MSG_META_PTR, 45, 30, HELD);
+    Mouse(bm, MSG_META_PTR, 60, 30, HELD);
+    /* the outline on the screen (inverted on white) */
+    BOCHECK(Px(screen, 45, 30) == BLACK);
+    Mouse(bm, MSG_META_END_SELECT, 60, 30, UP);
+    BOCHECK(tbNotes.TB_mouseReleases > rel);
+    p = Inst(bm);
+    BOCHECK(!OptrToHandle(p->VBI_mouseGrab) && p->VBI_lastEdit &&
+	    !p->VBI_editingKit.VBEK_gstring && !p->VBI_undoDepth &&
+	    !OptrToHandle(p->VBI_finishEditingOD));
+    Unlock(bm);
+    g = Canvas(bm, 0);
+    BOCHECK(Px(g, 30, 30) == BLACK && Px(g, 45, 30) == BLACK &&
+	    Px(g, 59, 30) == BLACK);
+    BOCHECK(Px(g, 45, 29) == BG && Px(g, 45, 31) == BG &&
+	    Px(g, 29, 30) == BG && Px(g, 62, 30) == BG);
+    Done(g);
+    /* on the screen: the line (the outline erased) */
+    BOCHECK(Px(screen, 45, 30) == BLACK && Px(screen, 45, 31) == WHITE);
+
+    /* rect, filled red: (30, 40) to (50, 55) */
+    @call bm::MSG_VIS_BITMAP_SET_AREA_COLOR(&cq, (CF_INDEX << 8) | C_RED,
+					     0, 0);
+    t = Tool(bm, (ClassStruct *) &RectToolClass);
+    Drag(bm, 30, 40, 50, 55);
+    g = Canvas(bm, 0);
+    BOCHECK(Count(g, 30, 40, 50, 55, DRED) == 21 * 16);
+    BOCHECK(Px(g, 51, 45) == BG && Px(g, 40, 56) == BG &&
+	    Px(g, 29, 45) == BG && Px(g, 40, 39) == BG);
+    Done(g);
+    /* the backup thread wrote the line into the backup bitmap */
+    p = Inst(bm);
+    BOCHECK(p->VBI_backupThread != 0);
+    Unlock(bm);
+
+    /* draw rect: the outline of (70, 30) to (100, 50), black */
+    t = Tool(bm, (ClassStruct *) &DrawRectToolClass);
+    Drag(bm, 70, 30, 100, 50);
+    g = Canvas(bm, 0);
+    BOCHECK(Px(g, 70, 30) == BLACK && Px(g, 100, 50) == BLACK &&
+	    Px(g, 85, 30) == BLACK && Px(g, 70, 40) == BLACK &&
+	    Px(g, 100, 40) == BLACK && Px(g, 85, 50) == BLACK);
+    BOCHECK(Px(g, 85, 40) == BG && Px(g, 71, 31) == BG &&
+	    Px(g, 101, 40) == BG);
+    Done(g);
+
+    /* flood fill inside it (blue), not leaking out */
+    @call bm::MSG_VIS_BITMAP_SET_AREA_COLOR(&cq, (CF_INDEX << 8) | C_BLUE,
+					     0, 0);
+    t = Tool(bm, (ClassStruct *) &FloodFillToolClass);
+    Mouse(bm, MSG_META_START_SELECT, 85, 40, PRESS);
+    Mouse(bm, MSG_META_END_SELECT, 85, 40, UP);
+    g = Canvas(bm, 0);
+    BOCHECK(Px(g, 85, 40) == DBLUE && Px(g, 71, 31) == DBLUE &&
+	    Px(g, 99, 49) == DBLUE);
+    BOCHECK(Count(g, 71, 31, 99, 49, DBLUE) == 29 * 19);
+    BOCHECK(Count(g, 20, 20, 119, 99, DBLUE) == 29 * 19);
+    BOCHECK(Px(g, 70, 40) == BLACK && Px(g, 101, 40) == BG);
+    Done(g);
+    /* the edit kept: the filled area as a bitmap (in bitmap
+     * coordinates), drawn into the backup bitmap at the next edit */
+    p = Inst(bm);
+    le = p->VBI_lastEdit;
+    Unlock(bm);
+    (void) GrCreateBitmap(BMF_24BIT, 200, 160, bmvm, 0, &g);
+    GrSetGStringPos(le, GSSPT_BEGINNING, 0);
+    (void) GrDrawGString(g, le, 0, 0, 0, NULL);
+    BOCHECK(Count(g, 0, 0, 199, 159, DBLUE) == 29 * 19 &&
+	    Px(g, 51, 11) == DBLUE);
+    Done(g);
+
+    /* ellipse, filled red: (30, 65) to (60, 85) */
+    @call bm::MSG_VIS_BITMAP_SET_AREA_COLOR(&cq, (CF_INDEX << 8) | C_RED,
+					     0, 0);
+    t = Tool(bm, (ClassStruct *) &EllipseToolClass);
+    Drag(bm, 30, 65, 60, 85);
+    g = Canvas(bm, 0);
+    BOCHECK(Px(g, 45, 75) == DRED && Px(g, 32, 75) == DRED &&
+	    Px(g, 45, 66) == DRED);
+    BOCHECK(Px(g, 30, 65) == BG && Px(g, 60, 85) == BG &&
+	    Px(g, 31, 84) == BG);
+    Done(g);
+
+    /* draw ellipse, black: (70, 60) to (100, 90) */
+    t = Tool(bm, (ClassStruct *) &DrawEllipseToolClass);
+    Drag(bm, 70, 60, 100, 90);
+    g = Canvas(bm, 0);
+    BOCHECK(Px(g, 85, 75) == BG && Px(g, 70, 60) == BG);
+    BOCHECK(Count(g, 70, 75, 72, 75, BLACK) >= 1 &&
+	    Count(g, 85, 60, 85, 62, BLACK) >= 1);
+    Done(g);
+
+    /* pencil: (105, 25) right to (115, 25), down to (115, 35) */
+    t = Tool(bm, (ClassStruct *) &PencilToolClass);
+    Mouse(bm, MSG_META_START_SELECT, 105, 25, PRESS);
+    Mouse(bm, MSG_META_PTR, 110, 25, HELD);
+    Mouse(bm, MSG_META_PTR, 115, 25, HELD);
+    Mouse(bm, MSG_META_PTR, 115, 35, HELD);
+    Mouse(bm, MSG_META_END_SELECT, 115, 35, UP);
+    g = Canvas(bm, 0);
+    BOCHECK(Count(g, 105, 25, 115, 25, BLACK) == 11 &&
+	    Count(g, 115, 25, 115, 35, BLACK) == 11);
+    BOCHECK(Px(g, 104, 25) == BG && Px(g, 110, 26) == BG &&
+	    Px(g, 115, 37) == BG);
+    Done(g);
+
+    /* eraser: a square of 9 about (40, 47) in the red rect */
+    t = Tool(bm, (ClassStruct *) &EraserToolClass);
+    Mouse(bm, MSG_META_START_SELECT, 40, 47, PRESS);
+    Mouse(bm, MSG_META_END_SELECT, 40, 47, UP);
+    g = Canvas(bm, 0);
+    BOCHECK(Px(g, 40, 47) == BG && Px(g, 36, 43) == BG &&
+	    Px(g, 44, 51) == BG);
+    BOCHECK(Px(g, 35, 47) == DRED && Px(g, 45, 47) == DRED &&
+	    Px(g, 40, 42) == DRED && Px(g, 40, 52) == DRED);
+    BOCHECK(Count(g, 30, 40, 50, 55, DRED) == 21 * 16 - 81);
+    Done(g);
+    BOCHECK(!mouseFails);
+}
+
+static void Step4(void)
+{
+    VisBitmapInstance *p;
+
+    /* the erase undone: the backup bitmap (all edits but the last)
+     * copied back */
+    @call Process()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+    p = Inst(bm);
+    BOCHECK(p->VBI_undoFlags & VBUF_LAST_EDIT_UNDONE);
+    BOCHECK(!p->VBI_backupThread);
+    Unlock(bm);
+    BOCHECK(VisPx(bm, 40, 47) == DRED && VisPx(bm, 36, 43) == DRED);
+    BOCHECK(VisPx(bm, 115, 30) == BLACK && VisPx(bm, 85, 40) == DBLUE);
+    /* redone: the last edit drawn again */
+    @call Process()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+    p = Inst(bm);
+    BOCHECK(!(p->VBI_undoFlags & VBUF_LAST_EDIT_UNDONE));
+    Unlock(bm);
+    BOCHECK(VisPx(bm, 40, 47) == BG && VisPx(bm, 35, 47) == DRED);
+    /* and undone again */
+    @call Process()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+    BOCHECK(VisPx(bm, 40, 47) == DRED);
+    @call Process()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+    BOCHECK(VisPx(bm, 40, 47) == BG);
+}
+
+/* the select state notification: clipboardable, deletable, pasteable */
+static Boolean SelectState(byte clip, byte paste)
+{
+    NotifySelectStateChange *n = (NotifySelectStateChange *) notSelect.N_data;
+
+    return (Boolean) (!notSelect.N_null &&
+		      n->NSSC_selectionType == SDT_GRAPHICS &&
+		      n->NSSC_selectAllAvailable == 0xff &&
+		      n->NSSC_clipboardableSelection == clip &&
+		      n->NSSC_deleteableSelection == clip &&
+		      n->NSSC_pasteable == paste);
+}
+
+/* pasteable: the normal clipboard item (maybe one of an earlier run)
+ * has a CIF_GRAPHICS_STRING */
+static byte Pasteable(void)
+{
+    ClipboardQueryArgs qa;
+    byte b = 0;
+
+    ClipboardQueryItem(0, &qa);
+    if (qa.CQA_numFormats &&
+	!ClipboardTestItemFormat(qa.CQA_header,
+				 FormatIDFromManufacturerAndType(
+				     MANUFACTURER_ID_GEOWORKS,
+				     CIF_GRAPHICS_STRING)))
+	b = 0xff;
+    ClipboardDoneWithItem(qa.CQA_header);
+    return b;
+}
+
+/* the current path of the main gstate: its bounds, FALSE if none */
+static Boolean PathBounds(optr o, Rectangle *r)
+{
+    GStateHandle m = @call o::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+
+    memset(r, 0, sizeof(*r));
+    return (Boolean) (m && GrTestPath(m, GPT_CURRENT) &&
+		      !GrGetPathBounds(m, GPT_CURRENT, r));
+}
+
+/* the selection tool, the clipboard: the bitmap's red rect (bitmap
+ * (10, 20) to (30, 35), its middle erased) selected and copied */
+static void Step5(void)
+{
+    VisBitmapInstance *p;
+    ClipboardQueryArgs qa;
+    ClipboardRequestArgs ra;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    GStateHandle g, gs;
+    Rectangle r, b;
+    CBitmap cb;
+    word n, w, h, red;
+    sword x, y;
+
+    mouseFails = 0;
+    /* the selection: a rectangle path, the ants, the select state */
+    (void) Tool(bm, (ClassStruct *) &SelectionToolClass);
+    n = notSelect.N_count;
+    Drag(bm, 30, 40, 51, 56);
+    BOCHECK(PathBounds(bm, &r));
+    /* the bounds of the path's rectangle */
+    BOCHECK(r.R_left == 10 && r.R_top == 20 && r.R_right == 31 &&
+	    r.R_bottom == 36);
+    p = Inst(bm);
+    BOCHECK(p->VBI_antTimer != 0 && !p->VBI_editingKit.VBEK_gstring);
+    Unlock(bm);
+    BOCHECK(notSelect.N_count > n && SelectState(0xff, Pasteable()));
+    /* a selection is no edit: the pixels as they were */
+    BOCHECK(VisPx(bm, 40, 47) == BG && VisPx(bm, 35, 47) == DRED);
+
+    /* copied: an item of two formats, owned by the VisBitmap */
+    n = notSelect.N_count;
+    @call bm::MSG_META_CLIPBOARD_COPY();
+    BOCHECK(notSelect.N_count == n + 1 && SelectState(0xff, 0xff));
+    ClipboardQueryItem(0, &qa);
+    BOCHECK(qa.CQA_numFormats == 2 && qa.CQA_owner == bm);
+    cih = VMLock(FileFromTransferBlockID(qa.CQA_header),
+		 BlockFromTransferBlockID(qa.CQA_header), &mh);
+    w = cih->CIH_formats[0].CIFI_extra1;
+    h = cih->CIH_formats[0].CIFI_extra2;
+    BOCHECK(cih->CIH_sourceID == bm && cih->CIH_formatCount == 2 &&
+	    cih->CIH_formats[0].CIFI_format ==
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					    CIF_GRAPHICS_STRING) &&
+	    cih->CIH_formats[1].CIFI_format ==
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					    CIF_BITMAP));
+    /* the path's bounds plus one ("what the hell") */
+    BOCHECK(w == 22 && h == 17);
+    VMUnlock(mh);
+    /* the gstring: the selected pixels where they were, the mask kept */
+    ClipboardRequestItemFormat(FormatIDFromManufacturerAndType(
+		MANUFACTURER_ID_GEOWORKS, CIF_GRAPHICS_STRING), qa.CQA_header,
+		&ra);
+    BOCHECK(ra.CRA_file && VMCHAIN_GET_VM_BLOCK(ra.CRA_data));
+    gs = GrLoadGString(ra.CRA_file, GST_VMEM,
+		       VMCHAIN_GET_VM_BLOCK(ra.CRA_data));
+    BOCHECK(!GrGetGStringBounds(gs, 0, 0, &b));
+    g = Canvas(NullOptr, 0);
+    (void) GrDrawGString(g, gs, 0, 0, 0, NULL);
+    BOCHECK(Count(g, 0, 0, 199, 159, DRED) == 21 * 16 - 81);
+    BOCHECK(Px(g, 10, 20) == DRED && Px(g, 30, 35) == DRED &&
+	    Px(g, 20, 27) == BG && Px(g, 9, 20) == BG);
+    Done(g);
+    /* played elsewhere: the clip path (the path written into the gstring
+     * without the transformation GrBeginPath stored) moves with it */
+    g = Canvas(NullOptr, 0);
+    GrApplyTranslation(g, MakeWWFixed(29.0), MakeWWFixed(11.0));
+    GrSetGStringPos(gs, GSSPT_BEGINNING, 0);
+    (void) GrDrawGString(g, gs, 0, 0, 0, NULL);
+    GrSetNullTransform(g);		/* the pixels where they went */
+    BOCHECK(Count(g, 0, 0, 199, 159, DRED) == 21 * 16 - 81 &&
+	    Px(g, 39, 31) == DRED && Px(g, 10, 20) == BG);
+    Done(g);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    /* the bitmap made from the gstring, of the gstring's bounds */
+    ClipboardRequestItemFormat(FormatIDFromManufacturerAndType(
+		MANUFACTURER_ID_GEOWORKS, CIF_BITMAP), qa.CQA_header, &ra);
+    Header(ra.CRA_file, VMCHAIN_GET_VM_BLOCK(ra.CRA_data), &cb);
+    BOCHECK(cb.CB_simple.B_width == (word) (b.R_right - b.R_left) &&
+	    cb.CB_simple.B_height == (word) (b.R_bottom - b.R_top) &&
+	    (cb.CB_simple.B_type & BMT_FORMAT) == BMF_8BIT);
+    ClipboardDoneWithItem(qa.CQA_header);
+
+    /* pasted: centered over the bitmap, the piece below kept */
+    red = Count(g = Canvas(bm, 0), 20, 20, 119, 99, DRED);
+    Done(g);
+    @call bm::MSG_META_CLIPBOARD_PASTE();
+    x = (sword) (50 - ((b.R_right + b.R_left) >> 1));
+    y = (sword) (40 - ((b.R_bottom + b.R_top) >> 1));
+    p = Inst(bm);
+    BOCHECK(p->VBI_transferGString && p->VBI_transferBitmap &&
+	    p->VBI_transferGStringPos.P_x == x &&
+	    p->VBI_transferGStringPos.P_y == y &&
+	    p->VBI_transferBitmapPos.P_x == x + b.R_left &&
+	    p->VBI_transferBitmapPos.P_y == y + b.R_top);
+    Unlock(bm);
+    /* (copy) the transfer written if any, again for the edit, then
+     * the new state */
+    BOCHECK(notSelect.N_count == n + 4 && SelectState(0xff, 0xff));
+    g = Canvas(bm, 0);
+    BOCHECK(Count(g, 20, 20, 119, 99, DRED) == red + 21 * 16 - 81);
+    BOCHECK(Px(g, 20 + x + 10, 20 + y + 20) == DRED &&
+	    Px(g, 20 + x + 30, 20 + y + 35) == DRED);
+    Done(g);
+
+    /* deleted: the piece below drawn back, the transfer gone */
+    @call bm::MSG_META_DELETE();
+    p = Inst(bm);
+    BOCHECK(!p->VBI_transferGString && !p->VBI_transferBitmap &&
+	    !(p->VBI_undoFlags & VBUF_HAD_SELECTION_BEFORE_LAST_ACTION));
+    Unlock(bm);
+    /* the edit's and the new state */
+    BOCHECK(notSelect.N_count == n + 6);
+    g = Canvas(bm, 0);
+    BOCHECK(Count(g, 20, 20, 119, 99, DRED) == red);
+    BOCHECK(Px(g, 20 + x + 10, 20 + y + 20) != DRED);
+    Done(g);
+
+    /* select all: the path the whole bitmap */
+    n = notSelect.N_count;
+    @call bm::MSG_META_SELECT_ALL();
+    BOCHECK(PathBounds(bm, &r) && r.R_left == 0 && r.R_top == 0 &&
+	    r.R_right == 100 && r.R_bottom == 80);
+    BOCHECK(notSelect.N_count == n + 2 && SelectState(0xff, 0xff));
+    p = Inst(bm);
+    BOCHECK(p->VBI_antTimer != 0);
+    Unlock(bm);
+    @call bm::MSG_VIS_BITMAP_KILL_SELECTION_ANTS();
+    p = Inst(bm);
+    BOCHECK(!p->VBI_antTimer);
+    Unlock(bm);
+    BOCHECK(!mouseFails);
+
+}
+
+/* format, resolution and size changed: a bitmap of 40 x 30 with a red
+ * square (10, 10) to (19, 19) */
+static void Step6(void)
+{
+    optr o;
+    VisBitmapNotifyCurrentFormat *nf;
+    BitmapSize bs;
+    CBitmap cb;
+    GStateHandle g, m;
+    RectAndGState rag;
+    SizeAsDWord size;
+    word n;
+
+    o = NewBitmap(0, 0, 40, 30);
+    @call o::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(BMF_8BIT, 72, 72);
+    @call o::MSG_VIS_BITMAP_CREATE_BITMAP(40, 30, 0);
+    m = @call o::MSG_VIS_BITMAP_GET_MAIN_GSTATE();
+    GrSetAreaColor(m, CF_INDEX, C_RED, 0, 0);
+    GrFillRect(m, 10, 10, 20, 20);
+    GrSetBitmapMode(m, BM_EDIT_MASK, 0);
+    GrFillRect(m, 10, 10, 20, 20);
+    GrSetBitmapMode(m, 0, 0);
+    g = Canvas(o, 0);
+    BOCHECK(Count(g, 0, 0, 39, 29, DRED) == 100);
+    Done(g);
+
+    /* 4 bits: converted, notified */
+    n = notFormat.N_count;
+    @call o::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(BMF_4BIT, 72, 72);
+    Header(vm, MainBlock(o), &cb);
+    BOCHECK(cb.CB_simple.B_type == (BMF_4BIT | BMT_HUGE | BMT_COMPLEX |
+				    BMT_MASK) && cb.CB_simple.B_width == 40);
+    nf = (VisBitmapNotifyCurrentFormat *) notFormat.N_data;
+    BOCHECK(notFormat.N_count == n + 1 && nf->VBNCF_format == BMF_4BIT &&
+	    nf->VBNCF_width == 40 && nf->VBNCF_height == 30);
+    g = Canvas(o, 0);
+    BOCHECK(Count(g, 0, 0, 39, 29, DRED) == 100 && Px(g, 10, 10) == DRED &&
+	    Px(g, 20, 20) == BG);
+    Done(g);
+    /* the same again: nothing done */
+    @call o::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(BMF_4BIT, 72, 72);
+    BOCHECK(notFormat.N_count == n + 1);
+
+    /* 144 dpi: twice the pixels, drawn at the same size */
+    @call o::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(BMF_4BIT, 144, 144);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 80 && bs.BS_height == 60);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_POINTS(&bs);
+    BOCHECK(bs.BS_width == 40 && bs.BS_height == 30);
+    nf = (VisBitmapNotifyCurrentFormat *) notFormat.N_data;
+    BOCHECK(nf->VBNCF_xdpi == 144 && nf->VBNCF_ydpi == 144);
+    g = Canvas(o, 0);
+    BOCHECK(Count(g, 0, 0, 39, 29, DRED) == 100 && Px(g, 19, 19) == DRED &&
+	    Px(g, 9, 9) == BG);
+    Done(g);
+
+    /* 24 bits at 72 dpi */
+    @call o::MSG_VIS_BITMAP_SET_FORMAT_AND_RESOLUTION(BMF_24BIT, 72, 72);
+    Header(vm, MainBlock(o), &cb);
+    BOCHECK((cb.CB_simple.B_type & BMT_FORMAT) == BMF_24BIT &&
+	    cb.CB_simple.B_width == 40 && cb.CB_xres == 72);
+    g = Canvas(o, 0);
+    BOCHECK(Count(g, 0, 0, 39, 29, DRED) == 100);
+    Done(g);
+
+    /* resized: larger, the new area unmasked */
+    rag.RAG_rect.R_left = 0;
+    rag.RAG_rect.R_top = 0;
+    rag.RAG_rect.R_right = 60;
+    rag.RAG_rect.R_bottom = 50;
+    rag.RAG_gstate = 0;
+    @call o::MSG_VIS_BITMAP_RESIZE_REAL_ESTATE(rag);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 60 && bs.BS_height == 50);
+    g = Canvas(o, 0);
+    BOCHECK(Count(g, 0, 0, 59, 49, DRED) == 100 && Px(g, 10, 10) == DRED &&
+	    Px(g, 50, 40) == BG);
+    Done(g);
+    /* moved: its upper left at (5, 5) of the old one */
+    rag.RAG_rect.R_left = 5;
+    rag.RAG_rect.R_top = 5;
+    rag.RAG_rect.R_right = 65;
+    rag.RAG_rect.R_bottom = 55;
+    @call o::MSG_VIS_BITMAP_RESIZE_REAL_ESTATE(rag);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 60 && bs.BS_height == 50);
+    g = Canvas(o, 0);
+    BOCHECK(Count(g, 0, 0, 59, 49, DRED) == 100 && Px(g, 5, 5) == DRED &&
+	    Px(g, 14, 14) == DRED && Px(g, 15, 15) == BG);
+    Done(g);
+
+    /* contorted: scaled by 2, a bitmap of the transformed bounds */
+    m = GrCreateState(0);
+    GrApplyScale(m, MakeWWFixed(2.0), MakeWWFixed(2.0));
+    @call o::MSG_VIS_BITMAP_CONTORT(m);
+    GrDestroyState(m);
+    @call o::MSG_VIS_BITMAP_GET_BITMAP_SIZE_IN_PIXELS(&bs);
+    BOCHECK(bs.BS_width == 120 && bs.BS_height == 100);
+    /* the vis bounds made the bitmap's */
+    @call o::MSG_VIS_BITMAP_VIS_BOUNDS_MATCH_BITMAP_BOUNDS();
+    size = @call o::MSG_VIS_GET_SIZE();
+    BOCHECK(DWORD_WIDTH(size) == 120 && DWORD_HEIGHT(size) == 100);
+    g = Canvas(o, 0);
+    BOCHECK(Count(g, 0, 0, 119, 99, DRED) == 400 && Px(g, 10, 10) == DRED &&
+	    Px(g, 29, 29) == DRED && Px(g, 30, 30) == BG &&
+	    Px(g, 9, 9) == BG);
+    Done(g);
+}
+
+/* the backup bitmap's pixel (bitmap coordinates), drawn without mask */
+static dword BackupPx(optr o, sword x, sword y)
+{
+    VMBitmap vb;
+    GStateHandle g;
+    dword c;
+
+    @call o::MSG_VIS_BITMAP_GET_BACKUP_BITMAP(&vb);
+    if (!vb.VMB_vmBlock)
+	return 0x1000000UL;
+    (void) GrCreateBitmap(BMF_24BIT, 100, 80, bmvm, 0, &g);
+    DrawBitmapToGState(g, vb.VMB_vmFile, vb.VMB_vmBlock, 0, 0);
+    c = Px(g, x, y);
+    Done(g);
+    return c;
+}
+
+/* the backup thread: each edit written into the backup bitmap when the
+ * next one starts */
+static void Step7(void)
+{
+    VisBitmapInstance *p;
+    ColorQuadR cq;
+    ThreadHandle th;
+
+    @call bm::MSG_VIS_BITMAP_SET_AREA_COLOR(&cq, (CF_INDEX << 8) | C_RED,
+					     0, 0);
+    (void) Tool(bm, (ClassStruct *) &RectToolClass);
+    /* edit A: (103, 45) to (110, 52) */
+    Drag(bm, 103, 45, 110, 52);
+    p = Inst(bm);
+    BOCHECK(p->VBI_lastEdit != 0);
+    th = p->VBI_backupThread;
+    Unlock(bm);
+    if (th)
+	(void) @call ConstructOptr(th, 0)::MSG_META_DUMMY();
+    /* not in the backup yet, in the main bitmap */
+    BOCHECK(BackupPx(bm, 85, 30) == WHITE);
+    BOCHECK(VisPx(bm, 105, 50) == DRED);
+
+    /* edit B: (103, 60) to (110, 67); A goes to the backup thread */
+    Drag(bm, 103, 60, 110, 67);
+    p = Inst(bm);
+    th = p->VBI_backupThread;
+    Unlock(bm);
+    BOCHECK(th != 0 && th != ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    if (th)
+	(void) @call ConstructOptr(th, 0)::MSG_META_DUMMY();
+    BOCHECK(BackupPx(bm, 85, 30) == DRED && BackupPx(bm, 85, 45) == WHITE);
+    BOCHECK(VisPx(bm, 105, 50) == DRED && VisPx(bm, 105, 65) == DRED);
+
+    /* the target lost: the thread detached, the bitmaps as they were */
+    @call bm::MSG_META_LOST_TARGET_EXCL();
+    p = Inst(bm);
+    BOCHECK(!p->VBI_backupThread && p->VBI_lastEdit);
+    Unlock(bm);
+    BOCHECK(BackupPx(bm, 85, 45) == WHITE && VisPx(bm, 105, 65) == DRED);
+    /* undone: B gone (the backup copied back) */
+    @call Process()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+    BOCHECK(VisPx(bm, 105, 65) == BG && VisPx(bm, 105, 50) == DRED);
+    @call Process()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+    BOCHECK(VisPx(bm, 105, 65) == DRED);
+    @call bm::MSG_META_GAINED_TARGET_EXCL();
+}
+
+/* fatbits: a VisFatbits of 40 x 40 showing the bitmap 4 times */
+static void Step8(void)
+{
+    optr fb;
+    VisFatbitsInstance *fi;
+    GStateHandle g;
+
+    fb = ObjInstantiate(objBlock, (ClassStruct *) &VisFatbitsClass);
+    @call fb::MSG_VIS_SET_SIZE(40, 40);
+    @call fb::MSG_VIS_FATBITS_SET_VIS_BITMAP(bm);
+    /* the important location (10, 20) centered: upper left (5, 15) */
+    @call fb::MSG_VIS_FATBITS_SET_IMPORTANT_LOCATION_AND_IMAGE_BIT_SIZE(
+						10, 20, IBS_4);
+    (void) ObjLockObjBlock(objBlock);
+    fi = (VisFatbitsInstance *) ObjDerefVis(fb);
+    BOCHECK(fi->VFI_visBitmap == bm && fi->VFI_imageBitSize == IBS_4 &&
+	    fi->VFI_upperLeft.P_x == 5 && fi->VFI_upperLeft.P_y == 15 &&
+	    fi->VFI_importantLocation.P_x == 10);
+    MemUnlock(objBlock);
+    /* near the bitmap's end: not beyond it (100 - 10, 80 - 10) */
+    @call fb::MSG_VIS_FATBITS_SET_IMPORTANT_LOCATION_AND_IMAGE_BIT_SIZE(
+						98, 79, IBS_4);
+    (void) ObjLockObjBlock(objBlock);
+    fi = (VisFatbitsInstance *) ObjDerefVis(fb);
+    BOCHECK(fi->VFI_upperLeft.P_x == 90 && fi->VFI_upperLeft.P_y == 70);
+    MemUnlock(objBlock);
+    @call fb::MSG_VIS_FATBITS_SET_IMPORTANT_LOCATION_AND_IMAGE_BIT_SIZE(
+						10, 20, IBS_4);
+
+    /* drawn: bitmap pixel (10, 20), red, at (20, 20) four times as
+     * large; (9, 20) white (the mask ignored) */
+    (void) GrCreateBitmap(BMF_24BIT, 200, 160, bmvm, 0, &g);
+    GrSetAreaColor(g, CF_RGB, 0, 255, 0);
+    GrFillRect(g, 0, 0, 200, 160);
+    @call fb::MSG_VIS_DRAW(0, g);
+    BOCHECK(Px(g, 21, 21) == DRED && Px(g, 22, 22) == DRED);
+    BOCHECK(Px(g, 17, 22) == WHITE && Px(g, 22, 17) == WHITE);
+    /* the erased square (16, 23) to (24, 31) white, (15, 23) red; all
+     * of the bitmap drawn (no window to clip it) */
+    BOCHECK(Px(g, 46, 34) == WHITE && Px(g, 42, 34) == DRED &&
+	    Count(g, 0, 0, 199, 159, BG) == 0);
+    Done(g);
+
+    @call fb::MSG_VIS_FATBITS_SET_VIS_BITMAP(NullOptr);
+    @call fb::MSG_META_OBJ_FREE();
+}
+
+/* the notifications of the controllers */
+static void Step9(void)
+{
+    VisBitmapNotifyCurrentTool *nt;
+    VisBitmapNotifyCurrentFormat *nf;
+    word t, f, s;
+
+    t = notTool.N_count;
+    (void) Tool(bm, (ClassStruct *) &PencilToolClass);
+    nt = (VisBitmapNotifyCurrentTool *) notTool.N_data;
+    BOCHECK(notTool.N_count == t + 1 && !notTool.N_null &&
+	    nt->VBNCT_toolClass == (ClassStruct *) &PencilToolClass);
+    /* the same class: no new tool, no notification */
+    (void) Tool(bm, (ClassStruct *) &PencilToolClass);
+    BOCHECK(notTool.N_count == t + 1);
+    @call bm::MSG_VIS_BITMAP_NOTIFY_CURRENT_TOOL_CHANGE();
+    BOCHECK(notTool.N_count == t + 2 &&
+	    nt->VBNCT_toolClass == (ClassStruct *) &PencilToolClass);
+
+    /* the target gained: format and select state */
+    f = notFormat.N_count;
+    s = notSelect.N_count;
+    @call bm::MSG_META_GAINED_TARGET_EXCL();
+    nf = (VisBitmapNotifyCurrentFormat *) notFormat.N_data;
+    BOCHECK(notFormat.N_count == f + 1 && nf->VBNCF_format == BMF_8BIT &&
+	    nf->VBNCF_width == 100 && nf->VBNCF_height == 80 &&
+	    nf->VBNCF_xdpi == 72 && nf->VBNCF_ydpi == 72);
+    /* the ants killed in step 5: nothing to cut or delete */
+    BOCHECK(notSelect.N_count == s + 1 && SelectState(0, 0xff));
+
+    /* a VisBitmap without a bitmap: null format and select state */
+    {
+	optr o = NewBitmap(0, 0, 10, 10);
+
+	f = notFormat.N_count;
+	s = notSelect.N_count;
+	@call o::MSG_VIS_BITMAP_NOTIFY_CURRENT_FORMAT_CHANGE();
+	@call o::MSG_VIS_BITMAP_NOTIFY_SELECT_STATE_CHANGE();
+	BOCHECK(notFormat.N_count == f + 1 && notFormat.N_null);
+	BOCHECK(notSelect.N_count == s + 1 && notSelect.N_null);
+	@call o::MSG_VIS_BITMAP_NOTIFY_CURRENT_TOOL_CHANGE();
+	BOCHECK(notTool.N_null);
+	@call o::MSG_META_OBJ_FREE();
+	nBitmaps--;
+    }
+}
+
+/* saved: dormant, the VM file closed and opened again */
+static void Step10(void)
+{
+    VisBitmapInstance *p;
+    VMBlockHandle mainBlock, packed;
+    CBitmap cb;
+    word i;
+    optr o;
+
+    mainBlock = MainBlock(bm);
+    /* everything for editing freed, the bitmap compacted (a new one) */
+    for (i = 0; i < nBitmaps; i++)
+	@call bitmaps[i]::MSG_VIS_BITMAP_BECOME_DORMANT();
+    p = Inst(bm);
+    BOCHECK(!p->VBI_mainKit.VBK_gstate && !p->VBI_backupKit.VBK_bitmap &&
+	    !p->VBI_backupThread && !p->VBI_lastEdit && !p->VBI_antTimer &&
+	    !p->VBI_transferGString && !p->VBI_screenGState);
+    packed = p->VBI_mainKit.VBK_bitmap;
+    BOCHECK(packed && packed != mainBlock);
+    Unlock(bm);
+    Header(vm, packed, &cb);
+    BOCHECK(cb.CB_simple.B_compact == BMC_PACKBITS &&
+	    cb.CB_simple.B_width == 100 && cb.CB_simple.B_height == 80);
+    /* still drawn from the compacted bitmap */
+    BOCHECK(VisPx(bm, 35, 47) == DRED && VisPx(bm, 40, 47) == BG);
+    BOCHECK(VMUpdate(vm) == 0);
+    VMClose(vm, FALSE);
+
+    vm = VMOpen("BITMAP.VM", 0, VMO_OPEN, 0);
+    BOCHECK(vm != 0);
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    objVM = VMGetMapBlock(vm);
+    objBlock = VMVMBlockToMemBlock(vm, objVM);
+    o = ConstructOptr(objBlock, OptrToChunk(bm));
+    bm = o;
+    /* the handles of the last session cleared (MSG_META_RELOCATE) */
+    p = Inst(o);
+    BOCHECK(p->VBI_mainKit.VBK_bitmap == packed &&
+	    !p->VBI_mainKit.VBK_gstate && !p->VBI_vmFile &&
+	    !OptrToHandle(p->VBI_mouseGrab) && !p->VBI_backupThread);
+    BOCHECK(p->VBI_bmFormat == BMF_8BIT && p->VI_bounds.R_left == 20 &&
+	    p->VI_bounds.R_right == 120 &&
+	    (p->VBI_undoFlags & VBUF_USES_BACKUP_BITMAP));
+    Unlock(o);
+    BOCHECK(@call o::MSG_VIS_BITMAP_GET_VM_FILE() == vm);
+    /* the pixels as saved */
+    BOCHECK(VisPx(o, 35, 47) == DRED && VisPx(o, 40, 47) == BG &&
+	    VisPx(o, 85, 40) == DBLUE && VisPx(o, 105, 65) == DRED &&
+	    VisPx(o, 45, 30) == BLACK && VisPx(o, 115, 30) == BLACK);
+    /* editable again: a main gstate, the bitmap uncompacted */
+    BOCHECK(@call o::MSG_VIS_BITMAP_GET_MAIN_GSTATE() != 0);
+    Header(vm, MainBlock(o), &cb);
+    BOCHECK(cb.CB_simple.B_compact == BMC_UNCOMPACTED);
+    @call o::MSG_VIS_BITMAP_BECOME_DORMANT();
+    VMClose(vm, FALSE);
+    vm = 0;
+    FileDelete("BITMAP.VM");
+    (void) ClipboardCloseClipboardFile();
+}
+
+@method BOProcessClass, MSG_BO_STEP
+{
+    if (!bmvm) {
+	bmvm = VMOpen("BOBITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+	(void) GrCreateBitmap(BMF_24BIT, 200, 200, bmvm, 0, &screen);
+    }
+    memset(boState.BOS_vals, 0, sizeof(boState.BOS_vals));
+    switch (step) {
+    case 1: Step1(); break;
+    case 2: Step2(); break;
+    case 3: Step3(); break;
+    case 4: Step4(); break;
+    case 5: Step5(); break;
+    case 6: Step6(); break;
+    case 7: Step7(); break;
+    case 8: Step8(); break;
+    case 9: Step9(); break;
+    case 10:
+	Step10();
+	GrDestroyBitmap(screen, BMD_KILL_DATA);
+	screen = 0;
+	VMClose(bmvm, FALSE);
+	bmvm = 0;
+	FileDelete("BOBITMAP.VM");
+	break;
+    }
+}
+
+void BOStep(word step)
+{
+    @call ConstructOptr(boState.BOS_process, 0)::MSG_BO_STEP(step);
+}

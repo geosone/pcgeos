@@ -179,6 +179,23 @@ ChunkSym(const char *name, int len)
     return NullSymbol;
 }
 
+/* the operands of a GenFilePath: only the disk, as <disk> or <disk,> */
+static int
+GfpDiskOnly(const char *args, int alen)
+{
+    const char *comma = memchr(args, ',', alen);
+
+    if (comma == NULL) {
+	return 1;
+    }
+    for (comma++; comma < args + alen; comma++) {
+	if (!isspace((unsigned char)*comma) && *comma != '>') {
+	    return 0;
+	}
+    }
+    return 1;
+}
+
 /***********************************************************************
  *				EspExpr
  ***********************************************************************
@@ -1073,12 +1090,26 @@ EspData(const char *in, int *count, int bytes)
 		} else if (alen == 0) {
 		    StrAdd(&s, "{0}", 3);
 		} else if (WordIs(word, wlen, "genfilepath") &&
-			   memchr(args, ',', alen) == NULL) {
-		    /* GenFilePath <disk>: the path left empty, as the
-		     * asm's default (C would warn of the missing field) */
+			   GfpDiskOnly(args, alen)) {
+		    /* GenFilePath <disk> or <disk,>: the path left empty,
+		     * as the asm's default (C would warn of the missing
+		     * field) */
 		    int start = s.len;
+		    const char *comma = memchr(args, ',', alen);
 
-		    EspExprTo(&s, args, alen);
+		    if (comma) {
+			/* <disk,>: as <disk> */
+			Str d = {0};
+
+			StrAdd(&d, args, comma - args);
+			if (args[0] == '<') {
+			    StrAdd(&d, ">", 1);
+			}
+			EspExprTo(&s, d.text, d.len);
+			free(d.text);
+		    } else {
+			EspExprTo(&s, args, alen);
+		    }
 		    if (s.len > start && s.text[s.len - 1] == '}') {
 			s.len--;
 			StrAdd(&s, ", \"\"}", 5);
@@ -1447,6 +1478,13 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 	    if (comp->type != FPTR_COMP_SYM &&
 		field->data.fieldByte.type != NULL) {
 		Output("{ %s };\n", c);
+	    } else if (comp->type == FPTR_COMP_SYM && strlen(c) > 5 &&
+		       strcmp(c + strlen(c) - 5, "Class") == 0 &&
+		       strspn(c, "abcdefghijklmnopqrstuvwxyz"
+			      "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") ==
+		       strlen(c)) {
+		/* a class (VisBitmapToolItem's toolClass): its address */
+		Output("&%s;\n", c);
 	    } else {
 		Output("%s;\n", c);
 	    }
