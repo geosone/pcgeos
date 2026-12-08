@@ -1,0 +1,339 @@
+/*
+ * spreadsheetSort.goc -- after spreadsheetSort.asm: sorting the rows or
+ * columns of the selection by the cells of the active column or row
+ * (MSG_SPREADSHEET_SORT_RANGE).
+ *
+ * The dependencies of the whole sheet are removed before the cell
+ * library's RangeSort moves the cells and made again afterwards; then
+ * everything is recalculated.  The comparison callback of RangeSort
+ * (CInclude/cell.h) returns < 0, 0 or > 0 for the first cell before,
+ * with or after the second in ascending order; RangeSort reverses that
+ * for a descending sort.  Empty cells always go last.
+ */
+@include "ssheetInt.goh"
+
+/*
+ * The different types of data we'll encounter in the cells, ordered from
+ * smallest to largest (for text to sort as less than numbers ST_TEXT
+ * comes before ST_NUMBER).
+ */
+typedef word SortTypes;		/* etype word, 0, 2 */
+#define ST_TEXT		0
+#define ST_NUMBER	2
+#define ST_ERROR	4
+#define ST_DISPLAY	6
+#define ST_EMPTY	8
+
+/***********************************************************************
+ *		The comparison
+ ***********************************************************************/
+
+/* a formula's text result, null-terminated (TCHARs) */
+#define SORT_TEXT_BUFFER_LENGTH	(MAX_CELL_TEXT_SIZE / sizeof(TCHAR) + 1)
+
+/*
+ * GetTypeAndPointer: the SortType of a cell (type CT_EMPTY if it
+ * doesn't exist) and its "real" data to compare.  The text result of a
+ * formula goes into buffer: it follows the tokens without a null.  (The
+ * asm pointed at the tokens, sizeof(CellFormula), and compared them as
+ * a string.)
+ */
+static SortTypes
+GetTypeAndPointer(const void *cell, CellType type, const byte **data,
+		  TCHAR *buffer)
+{
+    const byte *c = cell;
+    const CellFormula *f;
+    word size;
+
+    *data = c;
+    switch (type) {
+    case CT_TEXT:
+	/* GetTextPtrAndType */
+	*data = c + sizeof(CellText);
+	return ST_TEXT;
+    case CT_CONSTANT:
+	/* GetConstantPtrAndType */
+	*data = c + offsetof(CellConstant, CC_current);
+	return ST_NUMBER;
+    case CT_FORMULA:
+	/* GetFormulaPtrAndType: by the formula's result */
+	f = cell;
+	if (f->CF_return == RT_TEXT) {
+	    size = f->CF_current.RV_TEXT;
+	    if (size > (SORT_TEXT_BUFFER_LENGTH - 1) * sizeof(TCHAR))
+		size = (SORT_TEXT_BUFFER_LENGTH - 1) * sizeof(TCHAR);
+	    memcpy(buffer, c + sizeof(CellFormula) + f->CF_formulaSize,
+		   size);
+	    buffer[size / sizeof(TCHAR)] = 0;
+	    *data = (const byte *) buffer;
+	    return ST_TEXT;
+	}
+	*data = c + offsetof(CellFormula, CF_current);
+	if (f->CF_return == RT_VALUE)
+	    return ST_NUMBER;
+	return ST_ERROR;		/* must be an error */
+    case CT_EMPTY:
+	return ST_EMPTY;
+    case CT_DISPLAY_FORMULA:
+	return ST_DISPLAY;
+    }
+    /*
+     * CT_NAME, CT_CHART (GetPtrAndTypeError).  Non-EC the asm returned
+     * whatever bx held: here ST_ERROR.
+     */
+    EC_ERROR(BAD_CELL_TYPE);
+    return ST_ERROR;
+}
+
+/* CompareTextStrings: by the RangeSortFlags of the sort */
+static sword
+CompareTextStrings(const byte *data1, const byte *data2,
+		   RangeSortFlags flags)
+{
+    const char *s1 = (const char *) data1, *s2 = (const char *) data2;
+
+    if (flags & RSF_IGNORE_SPACES) {
+	if (flags & RSF_IGNORE_CASE)
+	    return LocalCmpStringsNoSpaceCase(s1, s2, 0);
+	return LocalCmpStringsNoSpace(s1, s2, 0);
+    }
+    if (flags & RSF_IGNORE_CASE)
+	return LocalCmpStringsNoCase(s1, s2, 0);
+    return LocalCmpStrings(s1, s2, 0);		/* with case */
+}
+
+/* CompareNumbers: the two 10-byte FloatNums */
+static sword
+CompareNumbers(const byte *data1, const byte *data2)
+{
+    FloatNum n1, n2;
+
+    memcpy(&n1, data1, sizeof(n1));
+    memcpy(&n2, data2, sizeof(n2));
+    FloatPushNumber(&n1);
+    FloatPushNumber(&n2);
+    return FloatCompAndDrop();
+}
+
+/*
+ * CompareCellData: two cells by their SortTypes, the same types by
+ * their data; empty cells last whatever the order.
+ */
+static sword
+CompareCellData(const void *cell1, CellType type1, const void *cell2,
+		CellType type2, const RangeSortParams *rsp)
+{
+    const byte *data1, *data2;
+    SortTypes t1, t2;
+    TCHAR buf1[SORT_TEXT_BUFFER_LENGTH], buf2[SORT_TEXT_BUFFER_LENGTH];
+
+    t1 = GetTypeAndPointer(cell1, type1, &data1, buf1);
+    t2 = GetTypeAndPointer(cell2, type2, &data2, buf2);
+    if ((t1 == ST_EMPTY || t2 == ST_EMPTY) &&
+	!(rsp->RSP_flags & RSF_SORT_ASCENDING)) {
+	/*
+	 * Descending (RangeSort reverses the result): both empty are
+	 * equal, an empty first cell "less", an empty second one
+	 * "greater", so they come last.
+	 */
+	return (sword) ((t2 > t1) - (t2 < t1));
+    }
+    /* different types: their order */
+    if (t1 != t2)
+	return (sword) ((t1 > t2) - (t1 < t2));
+    switch (t1) {
+    case ST_TEXT:
+	return CompareTextStrings(data1, data2, rsp->RSP_flags);
+    case ST_NUMBER:
+	return CompareNumbers(data1, data2);
+    default:
+	/* CompareErrors, CompareDisplayCells, CompareEmptyCells */
+	return 0;
+    }
+}
+
+/*
+ * SpreadsheetSortCallback: RangeSort's comparison (the cells NULL if
+ * they don't exist).
+ */
+static sword
+SpreadsheetSortCallback(const void *cell1, const void *cell2,
+			RangeSortCellExistsFlags flags,
+			RangeSortParams *rsp)
+{
+    CellType type1 = CT_EMPTY, type2 = CT_EMPTY;
+
+    if (flags & RSCEF_FIRST_CELL_EXISTS)
+	type1 = ((const CellCommon *) cell1)->CC_type;
+    if (flags & RSCEF_SECOND_CELL_EXISTS)
+	type2 = ((const CellCommon *) cell2)->CC_type;
+    return CompareCellData(cell1, type1, cell2, type2, rsp);
+}
+
+/***********************************************************************
+ *		The dependencies
+ ***********************************************************************/
+
+/* the cell's address again after it may have moved */
+static void *
+SortCellRelock(optr oself, word row, word column)
+{
+    void *cell = SpreadsheetCellLock(oself, row, column);
+
+    SpreadsheetCellUnlock(cell);
+    return cell;
+}
+
+/*
+ * RemDepsCallback: the cell's dependencies removed; a cell with nothing
+ * left (empty, default style, no note) goes.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+RemDepsCallback(RangeEnumCallbackParams p)
+{
+    optr oself = *(optr *) p.RECP_params->REP_locals;
+    CellCommon *cell = p.RECP_cellData;
+    RangeEnumFlags flags = p.RECP_rangeFlags;
+
+    ECCheckInstancePtr(oself);
+    SpreadsheetCellNukeDependencies(oself, cell);	/* good-bye */
+    cell->CC_dependencies &= 0x0000ffff;		/* (the group) */
+    SpreadsheetCellDirty(cell);
+    if (cell->CC_type == CT_EMPTY && cell->CC_attrs == DEFAULT_STYLE_TOKEN &&
+	!(cell->CC_notes >> 16)) {
+	/* the cell should be removed */
+	SpreadsheetCellUnlock(cell);
+	SpreadsheetCellReplaceAll(oself, p.RECP_row, p.RECP_column, NULL, 0);
+	p.RECP_params->REP_cellData = NULL;
+	flags |= REF_OTHER_ALLOC_OR_FREE | REF_CELL_FREED;
+    }
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+}
+
+/*
+ * CreateDepsCallback: the cell's dependencies added (the cell's block
+ * may move: its address goes back to RangeEnum).
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CreateDepsCallback(RangeEnumCallbackParams p)
+{
+    optr oself = *(optr *) p.RECP_params->REP_locals;
+
+    ECCheckInstancePtr(oself);
+    FormulaCellAddParserRemoveDependencies(oself, p.RECP_row, p.RECP_column,
+					   FALSE);
+    p.RECP_params->REP_cellData = SortCellRelock(oself, p.RECP_row,
+						 p.RECP_column);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE,
+				p.RECP_rangeFlags | REF_OTHER_ALLOC_OR_FREE);
+}
+
+typedef RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+	SortDepsCallback(RangeEnumCallbackParams p);
+
+/*
+ * RemoveOldDependencies, RegenerateDependencies: callback for the cells
+ * of reParams' bounds (the extent of the sheet).
+ */
+static void
+SortEnumDependencies(optr oself, CRangeEnumParams *reParams,
+		     SortDepsCallback *callback)
+{
+    ECCheckInstancePtr(oself);
+    reParams->CREP_params.REP_callback = callback;
+    reParams->CREP_params.REP_locals = &oself;
+    (void) RangeEnum(SpreadsheetCFP(oself), reParams, 0);
+}
+
+/***********************************************************************
+ *		GetSortRange
+ ***********************************************************************
+ * The range to sort: the selection's start to the end of its data.
+ * Empty cells at the start of the selection are kept in it, so they go
+ * to the end whether the sort is ascending or descending.  FALSE if
+ * the selection has no data.
+ */
+static Boolean
+GetSortRange(optr oself, word *r1, word *c1, word *r2, word *c2)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    RangeEnumParams reParams;
+
+    *c1 = ssi->SSI_selected.CR_start.CR_column;
+    *r1 = ssi->SSI_selected.CR_start.CR_row;
+    *c2 = ssi->SSI_selected.CR_end.CR_column;
+    *r2 = ssi->SSI_selected.CR_end.CR_row;
+    memset(&reParams, 0, sizeof(reParams));
+    if (!CallRangeExtent(oself, &reParams, SET_NO_EMPTY_CELLS, r1, c1, r2,
+			 c2))
+	return FALSE;
+    ssi = SpreadsheetInstOf(oself);
+    *r1 = ssi->SSI_selected.CR_start.CR_row;
+    *c1 = ssi->SSI_selected.CR_start.CR_column;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SpreadsheetSortRange -- MSG_SPREADSHEET_SORT_RANGE
+ ***********************************************************************
+ * Sort the selection (RangeSortFlags); returns the RangeSortError, or
+ * -1 if the selection has no data (the asm's ax then).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SORT_RANGE
+{
+    RangeSortParams params;
+    CRangeEnumParams reParams;
+    SpreadsheetInstance *ssi;
+    word r1, c1, r2, c2;
+    word result;
+
+    SpreadsheetMarkBusy();
+    memset(&params, 0, sizeof(params));
+    params.RSP_flags = rangeSortFlags;
+    /* the range to sort */
+    if (!GetSortRange(oself, &r1, &c1, &r2, &c2)) {
+	result = (word) -1;
+	goto quit;
+    }
+    params.RSP_range.R_left = (sword) c1;
+    params.RSP_range.R_right = (sword) c2;
+    params.RSP_range.R_bottom = (sword) r2;
+    params.RSP_range.R_top = (sword) r1;
+    /* the active cell: which entry of a row or column to look at */
+    ssi = SpreadsheetInstOf(oself);
+    params.RSP_active.P_y = (sword) ssi->SSI_active.CR_row;
+    params.RSP_active.P_x = (sword) ssi->SSI_active.CR_column;
+    params.RSP_callback = SpreadsheetSortCallback;
+
+    /* the extent of the spreadsheet */
+    memset(&reParams, 0, sizeof(reParams));
+    CellGetExtent(SpreadsheetCFP(oself), &reParams.CREP_params);
+    if (reParams.CREP_params.REP_bounds.R_top == -1) {
+	/* empty sheet (the asm returned the active column) */
+	result = (word) params.RSP_active.P_x;
+	goto quit;
+    }
+
+    /* the old dependencies away before moving the data */
+    SortEnumDependencies(oself, &reParams, RemDepsCallback);
+    result = RangeSort(SpreadsheetCFP(oself), &params);
+    /* the data is sorted: the dependencies again */
+    SortEnumDependencies(oself, &reParams, CreateDepsCallback);
+
+    /* all of the row heights */
+    RecalcRowHeightsInRange(oself, (word) params.RSP_range.R_top,
+			    (word) params.RSP_range.R_bottom);
+    /*
+     * Draw now and update the UI (edit bar, cell notes: the active cell
+     * may have different contents, but it hasn't moved); the document
+     * size too, which may change when sorting.
+     */
+    if (!(SpreadsheetInstOf(oself)->SSI_attributes & SA_ENGINE_MODE))
+	UpdateDocUIRedrawAll(oself, SNFLAGS_ACTIVE_CELL_DATA_CHANGE);
+    /* recalculate everything */
+    ManualRecalc(oself);
+quit:
+    SpreadsheetMarkNotBusy();
+    return result;
+}

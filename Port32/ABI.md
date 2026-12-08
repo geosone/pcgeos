@@ -11074,6 +11074,167 @@ notification. Not covered: the controllers' own UI (no generic tree),
 moving and resizing grobjs with the mouse (the chart's reaction to
 `GOANT_MOVED`/`RESIZED`), undo, spider charts (not built).
 
+## 13bq. The spreadsheet library (`Library/Spreadsheet`)
+
+Integrated: all groups are C (one `.goc` per asm file), the geode
+`ssheet` builds without warnings on amd64 and i686, its exports match
+`ssheet.gp`, and `library.ssheet` (below) passes on both.
+
+- **Where:** one `.goc` per asm file beside it in `Spreadsheet/` (53
+  files), `Ruler/` (5) and `UI/` (18). The managers have the
+  `@classdecl`s: `Spreadsheet/spreadsheetManager.goc` (SpreadsheetClass,
+  the library entry, the `CutPasteStrings` chunks the asm defined in
+  CutCopy, Fill and Paste), `Ruler/rulerManager.goc`
+  (SpreadsheetRulerClass) and `UI/uiManager.goc` (the 18 controllers,
+  `EBCEditBarClass`, `SSDNTextClass`). No C files:
+  `spreadsheetCutCopyDataChain.asm` (not included),
+  `spreadsheetFormatDisplay.asm`, `spreadsheetFormatInit.asm`,
+  `spreadsheetFormatMethods.asm` (all `if 0`; the format messages there
+  are not messages of the class). The controllers' objects,
+  `ControlStrings`, `StringsUI` and the tool monikers come from
+  `UI/uiManager.ui` through `uic -g` (`ssheetObjs`, prolog
+  `ssheetUIClasses.goh`, `-DGPC -DGPC_ART -DGPC_ONLY` as `local.mk`);
+  the pictures are `Art/` (now built by the library's CMakeLists, no
+  longer in `Library/CMakeLists.txt`'s list). `ssheet32.gp` keeps
+  `ssheet.gp`'s entry order; the C stubs (`SPREADSHEETINITFILE`, the
+  `SPREADSHEETPARSE*`, `SPREADSHEETNAME*` ... names) are `export ... as`
+  of the C routines of `ssheet.goh`.
+- **The contract:** `ssheetInt.goh` (constants, records, memory
+  structures, the DOS16 document structures, the fatal errors, the
+  globals, the `@extern chunk`s, the two text classes) and
+  `ssheetProto.goh` (the routines across files, interface notes).
+  Routines that had the instance in ds:si take `optr oself` and take
+  the instance with `SpreadsheetInstOf` (`ObjDeref2`: the class is a
+  master under VisComp) again after anything that may move the object
+  block; the public routines with a `SpreadsheetInstance *` get the
+  optr once (`MemPtrToHandle`). ss:bp frames (`CellLocals`, `PCT_vars`,
+  `CutCopyStackFrame`, `PasteStackFrame`, `SpreadsheetChartLocals`) are
+  pointers to Port32 structures; `CellLocals` starts with its
+  `RangeEnumParams`, so a RangeEnum callback finds it at
+  `RECP_params`. `PCT_vars` holds the parse library's C structures
+  (13bj) and the C callbacks; `ParserCallback` is the one parse
+  callback. Near/far pairs are one routine; handlers called as
+  routines (`SpreadsheetGetExtent`, ...) are routines.
+- **Data compatibility, per structure:** the cells (DB items:
+  `CellCommon` ... `CellEmpty`, the `ReturnValue` union), the map block
+  (`SpreadsheetMapBlock`, `SMB_bounds` at an odd word) and the name block
+  (`NameHeader`, `NameStruct`) keep the DOS16 bytes (`SSHEET_PACKED`;
+  `CellFormula` is 25 bytes with `CF_current` at 13); the formula
+  tokens and dependency lists are parse's (13bj), the row blocks the
+  cell library's (13bi), the format array math's (13bh), chart cells
+  keep the chart's VM block and the chart data block is chart's
+  `ChartData` (13bp). The style array is a kernel element array: its
+  `CellAttrs` start with the Port32 `RefElementHeader` (41 bytes; a
+  DOS16 file's 40-byte elements need the section 14 converter), the
+  clipboard's are the DOS16 40 bytes (`CellAttrsToDOS16` /
+  `CellAttrsFromDOS16`). The row/column arrays are LMem VM blocks
+  converted with the kernel's (chunks at `sizeof(LMemBlockHeader)` and
+  `+ 2`). Memory only, Port32 layout: the instance data, the locals,
+  the recalculation's cell lists, the notification blocks, the
+  translation tables of paste.
+- **Public headers:** `CInclude/ssheet.goh` has Port32 forms under
+  `@ifdef GEOS_PORT32` (the 16-bit goc output is unchanged): the types
+  the messages use before the class, the packed document structures,
+  `VMFileHandle`/`VMBlockHandle`/`MemHandle`/`GStateHandle` in messages
+  and instance data (`@noreloc SSI_chartBody`), prototypes for the
+  messages marked "NEEDS PROTOTYPE" (from the asm handlers:
+  `EVAL_EXPRESSION`, `GET_RANGE_BOUNDS`, `NOTES_ENUM` with a C callback,
+  `HANDLE_SPECIAL_FUNCTION`, `FUNCTION_TO_TOKEN`/`_TO_CELL`,
+  `FORMAT_FUNCTION`, `EVAL_FUNCTION` with pointer stacks, the name-list
+  messages of the controllers, `REPLACE_TEXT_SELECTION`, the paste and
+  export from a data file, the row/column at a position with a result
+  structure), `CHART_RANGE(type, variation)` and
+  `DELETE_CHART(VMBlockHandle)` as the chart body sends it, the missing
+  `.def` values (`SF_NONZERO_DOC_ORIGIN`, `SDF_SHOW_FORMULAS`,
+  `COLUMN_WIDTH_BEST_FIT`, the `MAX_CELL_*` sizes,
+  `FUNCTION_ID_SPREADSHEET_CELL` = 0x8002 as the 16-bit build) and the
+  asm-only routines it exports (`SpreadsheetCheckShortcut`, the style
+  routines, `SpreadsheetClearRange`). `Objects/SSheet/sCtrlC.goh`: the
+  controllers' messages with their gadgets' prototypes, the
+  notification structures with flexible text arrays,
+  `SSDNC_dataBlk` a MemHandle.
+- **Tools:** uic continues a data line after a trailing comma also
+  with a name (`word FALSE,` / `MSG_X`: the header triggers), and `-N`
+  takes `<object>:<vardata>` for one object (the backspace trigger's
+  six bytes of action data, added by `uiEditBar.goc`). The other uic
+  outputs are unchanged.
+- **Kernel and libraries below:** nothing missing found for the
+  contract (cell, parse, math, ruler, chart, text, color, ssmeta are
+  C). `MemPtrToHandle` is linear in the handles: the public routines
+  use it once per call.
+
+- **Final header decisions** (`CInclude/ssheet.goh`, CRLF, the 16-bit
+  goc output unchanged): `MSG_SPREADSHEET_ENTER_DATA(textBlk, textLen)`
+  returns a Boolean (TRUE: not entered, the asm's carry);
+  `MSG_SPREADSHEET_FILL_SERIES` takes its parameters `= ss:bp`, so a
+  queued or recorded message carries a copy; `CRF_PROTECTION` (0x01) is
+  defined for Port32 also without `_PROTECT_CELL` (the library builds
+  with it); `MAX_CELL_REF_SIZE` / `MAX_RANGE_REF_SIZE` each have their
+  own `#ifndef`; the notes enum callback's result is ignored (the asm
+  always goes on). goc: `@vardataAlias` no longer leaves the
+  declaration's `;` in the `#define` (gcc output only; the Watcom
+  output of 119 SDK_C files is byte-identical), so `uiEditBar.goc`
+  uses `ATTR_GEN_TRIGGER_ACTION_THREE_WORDS` directly.
+- **Behaviour of the asm worth knowing** (kept, the test checks it):
+  - a name's relative references are relative to the name's cell
+    (`NAME_ROW`, its token): "A1" in a name is useless from any cell;
+    names need absolute references (`$A$1`);
+  - the edit bar formats `+`, `-` and `&` with spaces (`=A1 + A2`), the
+    other operators without (`=Total*2`);
+  - error results are `CellError`s: `SUM` over text gives `CE_TYPE`
+    (DerefCell's `PSEE_WRONG_TYPE`), 1/0 `CE_FLOAT_POS_INF`; the cells
+    of a loop (also a cell on itself) `CE_CIRC_DEPEND`, a cell that
+    refers to a loop `CE_CIRCULAR_REF`;
+  - range dependencies live in the cells: a row inserted inside a
+    range used by a formula gets an empty cell (`CT_EMPTY`) for it;
+  - filling by month keeps the first cell's day (Jan 31, Feb 28,
+    Mar 31); a series from a text that parses as a date makes text
+    cells in that date format; case-sensitive sorting puts upper case
+    first;
+  - a chart update sends `MSG_META_SUSPEND`, the update and a
+    *queued* `MSG_META_UNSUSPEND` to the body: until the queue runs
+    the body is suspended, and a chart made in the same call has no
+    grobjs yet;
+  - the notifications are GCN status: an identical status is not sent
+    again (the notes notification of an active cell without a note);
+  - search (GPC): the wrap question is a `UserStandardDialog` whenever
+    the active cell is not the start of the range; "not found" goes to
+    the application (`MSG_GEN_APPLICATION_DO_STANDARD_DIALOG`); the
+    reply object is asked `MSG_SRC_GET_NOTE_SEARCH_STATE`.
+- **Port bugs the test found** (fixed): a note's DB item was allocated
+  with `DBAlloc(file, DB_UNGROUPED, size)`, which keeps only the item
+  (the asm's `DBAlloc` returns group and item): `DBAllocUngrouped`.
+- **What GeoCalc (or any application) must do:** a VM document with
+  `VMA_OBJECT_RELOC | VMA_SYNC_UPDATE | VMA_NO_DISCARD_IF_IN_USE`
+  (GrObjBody's EC check) and an undo context on its process (chart
+  creation and deletion start undo chains, as a GenDocument has);
+  `SpreadsheetInitFile`, then per open the spreadsheet block
+  duplicated, `READ_CACHED_DATA(file, map)`, `ATTACH_UI` with a
+  `SpreadsheetSetupData` block naming the chart body, `VIS_OPEN`;
+  closing: `WRITE_CACHED_DATA`, `VIS_REMOVE`, the body's
+  `GB_DETACH_UI` and `VIS_REMOVE_NON_DISCARDABLE`, save, then
+  `MSG_META_BLOCK_FREE` queued to the spreadsheet; the subclass handles
+  `MSG_SPREADSHEET_ERROR`, `MSG_SPREADSHEET_DISPLAY_NOTE` and the
+  application-function messages (the library has no handlers); the
+  geode imports every library whose classes are in the document (also
+  `text`, the attribute manager's text objects) and exports its own
+  classes stored there (a body subclass), or the save fails
+  (`CANNOT_UNRELOCATE`). Undo: the asm has none in the spreadsheet.
+- **The test:** `Port32/Tests/Geode/ssheetobj.gp/.goc` with
+  `Port32/Tests/Library/test_ssheet.c` (`library.ssheet`): 19 steps,
+  535 checks: the file and attach, data entry and the edit bar,
+  recalculation and dependencies, circular references, manual
+  recalculation, formats, styles, borders, column widths and row
+  heights, names, inserting and deleting rows and columns, clearing,
+  protection, notes, the clipboard (copy, paste, a multiple paste, cut),
+  fill and series (numbers, geometric, dates), sort, search, drawing
+  with pixel checks (grid, borders, note marks, shown formulas),
+  printing (pages, scale to fit, titles, centring), header and footer,
+  charts (made, updated, deleted, made again), saved, closed and read
+  again. The spreadsheet is a child of a test VisComp on a bitmap
+  (`TParentClass`), no window system; the dialogs (search wrap, paste
+  conflicts, quick paste, transfer size) are not reached.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

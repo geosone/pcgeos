@@ -1,0 +1,555 @@
+/*
+ * spreadsheetPasteName.goc -- after spreadsheetPasteName.asm: the names
+ * of a pasted scrap.  Each name of the scrap's name array (a
+ * NameListEntry, its text and definition) gets an entry in the name
+ * translation table with the action that resolves it in the
+ * spreadsheet (translate to an existing name, add its definition, add
+ * the name, generate a new name, create it undefined); then the new
+ * names are made and their definitions (their names translated) saved.
+ * Also the dialog boxes of paste (PasteConflictQueryUser,
+ * PasteNameNotifyDB).
+ */
+@include "ssheetInt.goh"
+
+/* a word of the DOS16 bytes */
+static inline word
+GetWord(const byte *p)
+{
+    word w;
+
+    memcpy(&w, p, sizeof(w));
+    return w;
+}
+
+static inline void
+SetWord(byte *p, word w)
+{
+    memcpy(p, &w, sizeof(w));
+}
+
+/* the NameListEntry of the scrap's entry in PSF_cell (unaligned) */
+static void
+GetNameListEntry(const byte *entry, NameListEntry *nle)
+{
+    memcpy(nle, entry, sizeof(*nle));
+}
+
+#define NameListEntryName(e) \
+	((const TCHAR *) ((e) + sizeof(NameListEntry)))
+#define NameListEntryDef(e, nle) \
+	((e) + sizeof(NameListEntry) + (nle)->NLE_textLength * sizeof(TCHAR))
+
+/***********************************************************************
+ *		PasteCallUserStandardDialog
+ ***********************************************************************
+ * UserStandardDialog (no help context, no custom triggers); returns
+ * the InteractionCommand.
+ */
+word
+PasteCallUserStandardDialog(word flags, const TCHAR *string,
+			    const TCHAR *arg1, const TCHAR *arg2)
+{
+    return UserStandardDialog((char *) 0, (char *) 0, (char *) arg2,
+			      (char *) arg1, (char *) string,
+			      (CustomDialogBoxFlags) flags);
+}
+
+/***********************************************************************
+ *		PasteConflictQueryUser
+ ***********************************************************************
+ * Ask (a CutPasteStrings chunk, existing its argument) whether to use
+ * the spreadsheet's definition: TRUE if not (use the scrap's).
+ */
+Boolean
+PasteConflictQueryUser(const TCHAR *existing, optr string)
+{
+    word resp;
+
+    MemLock(OptrToHandle(string));
+    resp = PasteCallUserStandardDialog(
+	CDBF_SYSTEM_MODAL |
+	(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET),
+	LMemDeref(string), existing, NULL);
+    MemUnlock(OptrToHandle(string));
+    return resp != IC_YES;
+}
+
+/***********************************************************************
+ *		PasteNameNotifyDB
+ ***********************************************************************
+ * A notification box with a CutPasteStrings chunk and its arguments.
+ */
+void
+PasteNameNotifyDB(optr string, const TCHAR *arg1, const TCHAR *arg2)
+{
+    MemLock(OptrToHandle(string));
+    (void) PasteCallUserStandardDialog(
+	CDBF_SYSTEM_MODAL |
+	(CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET),
+	LMemDeref(string), arg1, arg2);
+    MemUnlock(OptrToHandle(string));
+}
+
+/***********************************************************************
+ *		DoesNameExistInDest, IsNameDefinedInDest
+ ***********************************************************************
+ * Whether the entry's name is in the spreadsheet (*token, *flags) /
+ * defined there.
+ */
+static Boolean
+DoesNameExistInDest(optr oself, const byte *entry, word *token,
+		    NameFlags *flags)
+{
+    NameListEntry nle;
+
+    GetNameListEntry(entry, &nle);
+    return NameTokenFromText(oself, NameListEntryName(entry),
+			     nle.NLE_textLength, token, flags);
+}
+
+static Boolean
+IsNameDefinedInDest(optr oself, const byte *entry)
+{
+    word token;
+    NameFlags flags;
+
+    if (!DoesNameExistInDest(oself, entry, &token, &flags))
+	return FALSE;
+    return !(flags & NF_UNDEFINED);
+}
+
+/***********************************************************************
+ *		CheckDefContainsNameRefs
+ ***********************************************************************
+ * TRUE if the entry's definition refers to names.
+ */
+static void
+CheckContainsNamesCallback(ParserTokenType type, byte *data, void *cbData)
+{
+    (void) data;
+    if (type == PARSER_TOKEN_NAME)
+	*(Boolean *) cbData = TRUE;
+}
+
+static Boolean
+CheckDefContainsNameRefs(byte *entry)
+{
+    NameListEntry nle;
+    Boolean refs = FALSE;
+
+    GetNameListEntry(entry, &nle);
+    ParserForeachReference(NameListEntryDef(entry, &nle),
+			   CheckContainsNamesCallback, &refs);
+    return refs;
+}
+
+/***********************************************************************
+ *		FigureNameTranslationDefinedInBoth
+ ***********************************************************************
+ * The name is defined in the scrap and in the spreadsheet: the same
+ * definition (without name references, or from this spreadsheet) just
+ * translates; else the user chooses the spreadsheet's definition
+ * (translate) or the scrap's (a generated name).  *action, *dst;
+ * TRUE if a name will be allocated.
+ */
+static Boolean
+FigureNameTranslationDefinedInBoth(optr oself, PasteStackFrame *psf,
+				   byte *entry, word *action, word *dst)
+{
+    NameListEntry nle;
+    NameFlags flags;
+    word token, i;
+    void *def;
+    const byte *src;
+    byte error;
+    Boolean same, notFound;
+    TCHAR name[MAX_NAME_LENGTH + 1];
+
+    GetNameListEntry(entry, &nle);
+    notFound = !NameTokenFromText(oself, NameListEntryName(entry),
+				  nle.NLE_textLength, &token, &flags);
+    EC_ERROR_IF(notFound, NAME_MUST_EXIST);
+    EC_ERROR_IF(flags & NF_UNDEFINED, NAME_SHOULD_BE_DEFINED);
+    (void) notFound;
+    /*
+     * The definitions compared.  (As the asm's "repe cmpsb", an empty
+     * definition counts as different.)
+     */
+    same = FALSE;
+    if (!NameLockDefinition(oself, token, &def, &error)) {
+	src = NameListEntryDef(entry, &nle);
+	if (nle.NLE_defLength != 0) {
+	    for (i = 0; i < nle.NLE_defLength; i++)
+		if (src[i] != ((const byte *) def)[i])
+		    break;
+	    same = (i == nle.NLE_defLength);
+	}
+	SpreadsheetCellUnlock(def);
+    } else {
+	EC_ERROR_IF(TRUE, NAME_SHOULD_BE_DEFINED);
+    }
+    *dst = token;
+    if (same) {
+	/*
+	 * Name references are only tokens: the same definition may mean
+	 * other names, unless the scrap comes from this spreadsheet.
+	 */
+	if (psf->PSF_sourceEqualsDest || !CheckDefContainsNameRefs(entry)) {
+	    *action = TTA_TRANSLATE;
+	    return FALSE;
+	}
+    }
+    /* the definitions differ: ask the user */
+    for (i = 0; i < nle.NLE_textLength && i < MAX_NAME_LENGTH; i++)
+	name[i] = NameListEntryName(entry)[i];
+    name[i] = 0;
+    if (PasteConflictQueryUser(name, @PasteResolveNameConflictStr)) {
+	/* the scrap's definition: a new name later */
+	*action = TTA_GENERATE_NAME;
+	return TRUE;
+    }
+    /* the spreadsheet's definition */
+    *action = TTA_TRANSLATE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FigureNameTranslationDefinedInSrcNotInDest
+ ***********************************************************************
+ * Defined in the scrap, not in the spreadsheet: an undefined name
+ * there gets the definition, else the name is added.
+ */
+static Boolean
+FigureNameTranslationDefinedInSrcNotInDest(optr oself, byte *entry,
+					   word *action, word *dst)
+{
+    word token;
+    NameFlags flags;
+
+    if (!DoesNameExistInDest(oself, entry, &token, &flags)) {
+	/* not even referenced: a new name entry */
+	*action = TTA_ADD_SRC_NAME_AND_DEF;
+	*dst = 0;
+	return TRUE;
+    }
+    EC_ERROR_IF(!(flags & NF_UNDEFINED), NAME_SHOULD_BE_UNDEFINED);
+    *action = TTA_ADD_SRC_DEFINITION;
+    *dst = token;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FigureNameTranslationSrcDefined
+ ***********************************************************************/
+static Boolean
+FigureNameTranslationSrcDefined(optr oself, PasteStackFrame *psf,
+				byte *entry, word *action, word *dst)
+{
+    if (IsNameDefinedInDest(oself, entry))
+	return FigureNameTranslationDefinedInBoth(oself, psf, entry, action,
+						  dst);
+    return FigureNameTranslationDefinedInSrcNotInDest(oself, entry, action,
+						      dst);
+}
+
+/***********************************************************************
+ *		FigureNameTranslationSrcUndefined
+ ***********************************************************************
+ * Undefined in the scrap: translate to the spreadsheet's name, or
+ * create it undefined.
+ */
+static Boolean
+FigureNameTranslationSrcUndefined(optr oself, byte *entry, word *action,
+				  word *dst)
+{
+    word token;
+    NameFlags flags;
+
+    if (DoesNameExistInDest(oself, entry, &token, &flags)) {
+	*action = TTA_TRANSLATE;
+	*dst = token;
+	return FALSE;
+    }
+    *action = TTA_CREATE_UNDEFINED;
+    *dst = 0;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		NameTranslationAddTransTblEntry
+ ***********************************************************************/
+static void
+NameTranslationAddTransTblEntry(PasteStackFrame *psf, word src, word dst,
+				word action)
+{
+    TransTblAddEntry(&psf->PSF_nameTransTbl, src, dst);
+    TransTblAddFlag(&psf->PSF_nameTransTbl, src, action);
+}
+
+/***********************************************************************
+ *		PasteBuildTranslationTable
+ ***********************************************************************
+ * The entry's translation into the name table; a name to allocate
+ * takes one of *avail: TRUE (PSEE_NOT_ENOUGH_NAME_SPACE) if none is
+ * left.
+ */
+static Boolean
+PasteBuildTranslationTable(optr oself, PasteStackFrame *psf, byte *entry,
+			   word *avail)
+{
+    NameListEntry nle;
+    word action, dst;
+    Boolean alloc;
+
+    GetNameListEntry(entry, &nle);
+    if (nle.NLE_flags & NF_UNDEFINED)
+	alloc = FigureNameTranslationSrcUndefined(oself, entry, &action,
+						  &dst);
+    else
+	alloc = FigureNameTranslationSrcDefined(oself, psf, entry, &action,
+						&dst);
+    NameTranslationAddTransTblEntry(psf, nle.NLE_token, dst, action);
+    if (!alloc)
+	return FALSE;
+    *avail = (word) (*avail - 1);
+    return (sword) *avail < 0;		/* PSEE_NOT_ENOUGH_NAME_SPACE */
+}
+
+/***********************************************************************
+ *		GenerateUniqueName
+ ***********************************************************************
+ * A new name (in PSF_newNameBuf, *length) from the name with a
+ * resolution number, one that is not in the spreadsheet.
+ */
+static TCHAR *
+GenerateUniqueName(optr oself, PasteStackFrame *psf, const TCHAR *name,
+		   word *length)
+{
+    word i, len, token;
+    NameFlags flags;
+
+    for (;;) {
+	for (i = 0; i < *length; i++)
+	    psf->PSF_newNameBuf[i] = name[i];
+	psf->PSF_newNameBuf[i] = 0;
+	psf->PSF_maxNameLength = MAX_NAME_LENGTH;
+	len = ConflictGenerateNewName(psf, psf->PSF_newNameBuf);
+	if (!NameTokenFromText(oself, psf->PSF_newNameBuf, len, &token,
+			       &flags))
+	    break;
+	/* taken: the next number */
+    }
+    *length = len;
+    return psf->PSF_newNameBuf;
+}
+
+/***********************************************************************
+ *		PasteCreateNameIfRequired
+ ***********************************************************************
+ * The entry's name made (undefined, with an empty name cell) if its
+ * action asks for a new name; the table gets its token.
+ */
+static void
+PasteCreateNameIfRequired(optr oself, PasteStackFrame *psf, byte *entry)
+{
+    NameListEntry nle;
+    const TCHAR *name;
+    word action, len, token;
+
+    GetNameListEntry(entry, &nle);
+    action = TransTblGetFlag(&psf->PSF_nameTransTbl, nle.NLE_token);
+    name = NameListEntryName(entry);
+    len = nle.NLE_textLength;
+    /* (goc drops comments: no fall-through from GENERATE_NAME) */
+    if (action == TTA_GENERATE_NAME) {
+	name = GenerateUniqueName(oself, psf, name, &len);
+    }
+    switch (action) {
+    case TTA_GENERATE_NAME:
+    case TTA_ADD_SRC_NAME_AND_DEF:
+    case TTA_CREATE_UNDEFINED:
+	psf->PSF_newNameCount++;
+	token = NameAddUndefinedEntry(oself, name, len);
+	(void) CreateNameCellInstance(oself, token);
+	TransTblModifyEntry(&psf->PSF_nameTransTbl, nle.NLE_token, token);
+	break;
+    default:
+	break;
+    }
+}
+
+/***********************************************************************
+ *		PasteCreateNewNames
+ ***********************************************************************
+ * The names the translations need; returns how many were made.
+ */
+static word
+PasteCreateNewNames(optr oself, PasteStackFrame *psf, SSMetaStruc *ssm)
+{
+    word size;
+
+    psf->PSF_newNameCount = 0;
+    ssm->SSMDAS_dataArraySpecifier = DAS_NAME;
+    SSMetaDataArrayResetEntryPointer(ssm);
+    while (!PasteRetrieveEntry(psf, ssm, &size))
+	PasteCreateNameIfRequired(oself, psf, psf->PSF_cell.PCE_data);
+    PasteUnlockSSMetaDataArrayIfEntriesPresent(ssm);
+    return psf->PSF_newNameCount;
+}
+
+/***********************************************************************
+ *		PatchUpDefinition
+ ***********************************************************************
+ * The names in the entry's definition translated.
+ */
+static void
+PatchUpDefCallback(ParserTokenType type, byte *data, void *cbData)
+{
+    PasteStackFrame *psf = cbData;
+    word dst = 0;
+    Boolean notFound;
+
+    if (type != PARSER_TOKEN_NAME)
+	return;
+    notFound = TransTblSearch(&psf->PSF_nameTransTbl,
+			      GetWord(data + offsetof(ParserTokenNameData,
+						      PTND_name)), &dst);
+    EC_ERROR_IF(notFound, PASTE_TRANS_TBL_CANT_LOCATE_ENTRY);
+    if (!notFound)
+	SetWord(data + offsetof(ParserTokenNameData, PTND_name), dst);
+}
+
+static void
+PatchUpDefinition(PasteStackFrame *psf, byte *entry)
+{
+    NameListEntry nle;
+
+    GetNameListEntry(entry, &nle);
+    ParserForeachReference(entry + sizeof(NameListEntry) +
+			   nle.NLE_textLength * sizeof(TCHAR),
+			   PatchUpDefCallback, psf);
+}
+
+/***********************************************************************
+ *		SaveNameDefinition
+ ***********************************************************************
+ * The entry's definition saved in the name cell of its token in the
+ * spreadsheet, its dependencies added, the name defined, and its
+ * dependents recalculated (without redraw).
+ */
+static void
+SaveNameDefinition(optr oself, PasteStackFrame *psf, byte *entry)
+{
+    NameListEntry nle;
+    PCT_vars vars;
+    CommonParameters *cp;
+    SpreadsheetInstance *ssi;
+    SpreadsheetFlags flags;
+    word dst = 0, token;
+
+    GetNameListEntry(entry, &nle);
+    (void) TransTblSearch(&psf->PSF_nameTransTbl, nle.NLE_token, &dst);
+    memset(&vars, 0, sizeof(vars));
+    SpreadsheetInitCommonParams(oself, &vars);
+    /* our own cell: the common routine set the active one */
+    cp = &vars.PCTV_params.VP_parser.C_parameters.PP_common;
+    vars.PCTV_row = NAME_ROW;
+    vars.PCTV_column = dst;
+    cp->CP_row = NAME_ROW;
+    cp->CP_column = dst;
+    memcpy(vars.PCTV_parseBuffer, NameListEntryDef(entry, &nle),
+	   nle.NLE_defLength);
+    SaveCellFormula(oself, &vars, vars.PCTV_parseBuffer + nle.NLE_defLength,
+		    CT_FORMULA);
+    AddRemoveCellDependencies(oself, &vars, FALSE);
+    /* the name defined, if it wasn't */
+    token = cp->CP_column;
+    (void) NameDefineEntryGivenToken(oself, token);
+    ssi = SpreadsheetInstOf(oself);
+    flags = ssi->SSI_flags;
+    ssi->SSI_flags |= SF_SUPPRESS_REDRAW;
+    (void) RecalcDependents(oself, NAME_ROW, token);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_flags = flags;
+}
+
+/***********************************************************************
+ *		PasteNameUpdateDef
+ ***********************************************************************
+ * The definition of a name that gets the scrap's (actions
+ * ADD_SRC_DEFINITION, ADD_SRC_NAME_AND_DEF, GENERATE_NAME).
+ */
+static void
+PasteNameUpdateDef(optr oself, PasteStackFrame *psf, byte *entry)
+{
+    NameListEntry nle;
+
+    GetNameListEntry(entry, &nle);
+    switch (TransTblGetFlag(&psf->PSF_nameTransTbl, nle.NLE_token)) {
+    case TTA_ADD_SRC_DEFINITION:
+    case TTA_ADD_SRC_NAME_AND_DEF:
+    case TTA_GENERATE_NAME:
+	/* NameUpdateAddSrcDef */
+	PatchUpDefinition(psf, entry);
+	SaveNameDefinition(oself, psf, entry);
+	break;
+    case TTA_TRANSLATE:			/* NameUpdateTranslate */
+    case TTA_CREATE_UNDEFINED:		/* NameUpdateCreateUndefined */
+    default:
+	break;
+    }
+}
+
+/***********************************************************************
+ *		PasteAddNameDefinitions
+ ***********************************************************************/
+static void
+PasteAddNameDefinitions(optr oself, PasteStackFrame *psf, SSMetaStruc *ssm)
+{
+    word size;
+
+    ssm->SSMDAS_dataArraySpecifier = DAS_NAME;
+    SSMetaDataArrayResetEntryPointer(ssm);
+    while (!PasteRetrieveEntry(psf, ssm, &size))
+	PasteNameUpdateDef(oself, psf, psf->PSF_cell.PCE_data);
+    PasteUnlockSSMetaDataArrayIfEntriesPresent(ssm);
+}
+
+/***********************************************************************
+ *		PasteHandleNameConflicts
+ ***********************************************************************
+ * The translation table of the scrap's names, then the new names and
+ * definitions; TRUE (PSEE_NOT_ENOUGH_NAME_SPACE) if the spreadsheet
+ * has no room for the names.
+ */
+Boolean
+PasteHandleNameConflicts(optr oself, PasteStackFrame *psf,
+			 SSMetaStruc *ssm)
+{
+    word avail, size, count;
+
+    ssm->SSMDAS_dataArraySpecifier = DAS_NAME;
+    SSMetaDataArrayResetEntryPointer(ssm);
+    avail = NameCountNamesLeft(oself);
+    while (!PasteRetrieveEntry(psf, ssm, &size)) {
+	if (PasteBuildTranslationTable(oself, psf, psf->PSF_cell.PCE_data,
+				       &avail)) {
+	    /* (the asm left the entry locked here) */
+	    PasteUnlockSSMetaDataArrayIfEntriesPresent(ssm);
+	    return TRUE;
+	}
+    }
+    /* the last entry examined is still locked */
+    PasteUnlockSSMetaDataArrayIfEntriesPresent(ssm);
+    /*
+     * The new names first, so that there are tokens for the formulas,
+     * then the definitions of the new names with their names updated.
+     */
+    count = PasteCreateNewNames(oself, psf, ssm);
+    PasteAddNameDefinitions(oself, psf, ssm);
+    if (count != 0)
+	SS_SendNotification(oself, SNF_NAME_CHANGE);
+    return FALSE;
+}

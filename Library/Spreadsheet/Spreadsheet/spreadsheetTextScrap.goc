@@ -1,0 +1,252 @@
+/*
+ * spreadsheetTextScrap.goc -- after spreadsheetTextScrap.asm: the text
+ * transfer format of cut and copy.  A clipboard text object
+ * (TextAllocClipboardObject) gets the cells' text, the columns
+ * separated by tabs (one tab stop per column width), the rows by
+ * carriage returns, the text attributes from the cells' styles; it
+ * becomes the second format of the transfer item.
+ *
+ * The routines work in the CutCopyLocals of spreadsheetCutCopy.goc:
+ * TextCopyCell gets its CellLocals, TextCopyInit and TextCopyFinish its
+ * CutCopyStackFrame.
+ */
+@include "ssheetInt.goh"
+
+/* the characters of CL_buffer one emission may take */
+#define TEXT_SCRAP_MAX_RUN \
+	((sizeof(((CellLocals *) 0)->CL_buffer) / sizeof(TCHAR)) - 1)
+
+/***********************************************************************
+ *		TEmitStylesToText
+ ***********************************************************************
+ * The text attributes of style token into the text object (at its
+ * end).  The style goes through CL_cellAttrs.
+ */
+static void
+TEmitStylesToText(optr oself, CellLocals *locals, CutCopyStackFrame *ccsf,
+		  word token)
+{
+    VisTextCharAttr attrs;
+
+    ECCheckInstancePtr(oself);
+    StyleGetStyleByToken(oself, token, &locals->CL_cellAttrs);
+    memset(&attrs, 0, sizeof(attrs));
+    ConvertCellAttrsToTextAttrs(&locals->CL_cellAttrs, &attrs);
+    @call ccsf->CCSF_textObject::MSG_VIS_TEXT_SET_CHAR_ATTR(
+	&attrs, TEXT_ADDRESS_PAST_END, TEXT_ADDRESS_PAST_END);
+}
+
+/***********************************************************************
+ *		TEmitCharToText
+ ***********************************************************************
+ * Append n characters c to the text.  *count is the number emitted so
+ * far for this cell: the first one goes alone; before the second the
+ * style goes back to the default (the run skips empty cells); the rest
+ * go in pieces that fit CL_buffer.
+ */
+static void
+TEmitCharToText(optr oself, CellLocals *locals, CutCopyStackFrame *ccsf,
+		word *count, word n, TCHAR c)
+{
+    word k, i;
+
+    EC_ERROR_IF(n > LARGEST_ROW + 1,
+		SPREADSHEET_TOO_MANY_CHARS_FOR_TEXT_SCRAP);
+    while (n != 0) {
+	if (*count <= 1) {
+	    if (*count == 1) {
+		/* skipping empty cells: their style is the default */
+		ccsf->CCSF_prevTextStyle = DEFAULT_STYLE_TOKEN;
+		TEmitStylesToText(oself, locals, ccsf, DEFAULT_STYLE_TOKEN);
+	    }
+	    k = 1;
+	} else {
+	    k = n;
+	    if (k >= TEXT_SCRAP_MAX_RUN)
+		k = TEXT_SCRAP_MAX_RUN;
+	}
+	for (i = 0; i < k; i++)
+	    locals->CL_buffer[i] = c;
+	@call ccsf->CCSF_textObject::MSG_VIS_TEXT_APPEND_PTR(
+	    (const char *) locals->CL_buffer, k);
+	n = (word) (n - k);
+	*count = (word) (*count + k);
+    }
+}
+
+/***********************************************************************
+ *		TEmitCellDataToText
+ ***********************************************************************
+ * The cell's contents as text (as shown) appended to the text.
+ */
+static void
+TEmitCellDataToText(optr oself, CellLocals *locals, CutCopyStackFrame *ccsf,
+		    word row, word column, void *cell)
+{
+    ECCheckInstancePtr(oself);
+    switch (((CellCommon *) cell)->CC_type) {
+    case CT_TEXT:
+	GetTextCellAsText(oself, locals, cell);
+	break;
+    case CT_CONSTANT:
+	GetConstantCellAsText(oself, locals, cell);
+	break;
+    case CT_FORMULA:
+	GetFormulaCellAsText(oself, locals, row, column, cell);
+	break;
+    case CT_DISPLAY_FORMULA:
+	GetDisplayFormulaCellAsText(oself, locals, row, column, cell);
+	break;
+    case CT_NAME:
+    case CT_CHART:
+	EC_ERROR_IF(TRUE, ILLEGAL_CELL_TYPE);
+	locals->CL_buffer[0] = 0;
+	break;
+    case CT_EMPTY:
+    default:
+	locals->CL_buffer[0] = 0;
+	break;
+    }
+    @call ccsf->CCSF_textObject::MSG_VIS_TEXT_APPEND_PTR(
+	(const char *) locals->CL_buffer, 0);
+}
+
+/***********************************************************************
+ *		TEmitTabsForColumns
+ ***********************************************************************
+ * A tab stop (anchored at the period) at the right edge of every
+ * column of the selection but the last; hidden columns get none.
+ */
+static void
+TEmitTabsForColumns(optr oself, CutCopyStackFrame *ccsf)
+{
+    SpreadsheetInstance *ssi;
+    word col, last, width, pos;
+    Tab tab;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    col = ssi->SSI_selected.CR_start.CR_column;
+    last = ssi->SSI_selected.CR_end.CR_column;
+    memset(&tab, 0, sizeof(tab));
+    tab.T_grayScreen = SDM_100;
+    tab.T_anchor = C_PERIOD;
+    tab.T_position = 0;			/* tabs relative to 0 */
+    tab.T_attr = 0;			/* left, no leader */
+    tab.T_lineWidth = 0;
+    tab.T_lineSpacing = 0;
+    for (; col != last; col++) {
+	width = ColumnGetWidth(oself, col);
+	if (width == 0)
+	    continue;			/* hidden */
+	pos = (word) (tab.T_position + (word) (width << 3));
+	if (pos < tab.T_position)
+	    break;			/* overflow */
+	tab.T_position = pos;
+	@call ccsf->CCSF_textObject::MSG_VIS_TEXT_SET_TAB(
+	    tab, TEXT_ADDRESS_PAST_END, TEXT_ADDRESS_PAST_END);
+    }
+}
+
+/***********************************************************************
+ *		TextCopyInit
+ ***********************************************************************
+ * The clipboard text object of a cut or copy, with the tab stops of
+ * the selection's columns.
+ */
+void
+TextCopyInit(optr oself, CutCopyStackFrame *ccsf)
+{
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    ccsf->CCSF_prevTextCell.CR_column = ssi->SSI_selected.CR_start.CR_column;
+    ccsf->CCSF_prevTextCell.CR_row = ssi->SSI_selected.CR_start.CR_row;
+    /* attached to the clipboard file, no regions */
+    ccsf->CCSF_textObject = TextAllocClipboardObject(
+	0, VTSF_MULTIPLE_CHAR_ATTRS | VTSF_MULTIPLE_PARA_ATTRS, 0);
+    ccsf->CCSF_prevTextStyle = INVALID_STYLE_TOKEN;
+    TEmitTabsForColumns(oself, ccsf);
+}
+
+/***********************************************************************
+ *		TextCopyCell
+ ***********************************************************************
+ * A cell of cut or copy into the text: tabs and carriage returns from
+ * the previous cell, the style if it changed, the cell's text.
+ */
+Boolean
+TextCopyCell(CellLocals *locals, word row, word column, void *cell)
+{
+    CutCopyStackFrame *ccsf = &CutCopyLocalsOf(locals)->CCL_ccsf;
+    optr oself = locals->CL_spreadsheet;
+    SpreadsheetInstance *ssi;
+    word count, prevCol, token;
+
+    ECCheckInstancePtr(oself);
+    if (ccsf->CCSF_textObject == NullOptr)
+	return FALSE;			/* not doing text */
+    count = 0;
+    prevCol = ccsf->CCSF_prevTextCell.CR_column;
+    if (row != ccsf->CCSF_prevTextCell.CR_row) {
+	/*
+	 * A new row: one tab to finish the row (if not at its last
+	 * column; the last cell may have had a background color), then
+	 * the carriage returns; the tabs count from the first column.
+	 */
+	ssi = SpreadsheetInstOf(oself);
+	if ((word) (ssi->SSI_selected.CR_end.CR_column - column) != 0)
+	    TEmitCharToText(oself, locals, ccsf, &count, 1, C_TAB);
+	TEmitCharToText(oself, locals, ccsf, &count,
+			(word) (row - ccsf->CCSF_prevTextCell.CR_row), C_CR);
+	ssi = SpreadsheetInstOf(oself);
+	prevCol = ssi->SSI_selected.CR_start.CR_column;
+    }
+    TEmitCharToText(oself, locals, ccsf, &count, (word) (column - prevCol),
+		    C_TAB);
+    token = ((CellCommon *) cell)->CC_attrs;
+    if (token != ccsf->CCSF_prevTextStyle) {
+	TEmitStylesToText(oself, locals, ccsf, token);
+	ccsf->CCSF_prevTextStyle = token;
+    }
+    TEmitCellDataToText(oself, locals, ccsf, row, column, cell);
+    ccsf->CCSF_prevTextCell.CR_row = row;
+    ccsf->CCSF_prevTextCell.CR_column = column;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TextCopyFinish
+ ***********************************************************************
+ * A final tab (for a background color of the last cell; not for a
+ * single cell, so that single-line text objects can take it), then
+ * the text becomes the second format of the transfer item.
+ */
+void
+TextCopyFinish(optr oself, CutCopyStackFrame *ccsf, SSMetaStruc *ssm)
+{
+    CutCopyLocals *ccl = CutCopyLocalsOfCCSF(ccsf);
+    ClipboardItemHeader *cih;
+    VMBlockHandle text;
+    MemHandle mem;
+    word count;
+
+    EC_ERROR_IF(&ccl->CCL_ssm != ssm, ROUTINE_USING_BAD_PARAMS);
+    ECCheckInstancePtr(oself);
+    if (!SingleCell(oself)) {
+	count = 0;
+	TEmitCharToText(oself, &ccl->CCL_locals, ccsf, &count, 1, C_TAB);
+    }
+    text = TextFinishWithClipboardObject(ccsf->CCSF_textObject,
+					 TCO_RETURN_TRANSFER_FORMAT,
+					 NullOptr, (const char *) -1);
+    cih = VMLock(ssm->SSMDAS_vmFileHan, ssm->SSMDAS_tferItemHdrVMHan,
+		 &mem);
+    cih->CIH_formatCount = 2;
+    cih->CIH_formats[1].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_TEXT);
+    cih->CIH_formats[1].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(text);
+    VMDirty(mem);
+    VMUnlock(mem);
+}

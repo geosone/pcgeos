@@ -21,7 +21,8 @@
 # dependencies (uicpp -M); DEPENDS: what must be made first (the
 # pictures of an Art directory, geos_art()).  OMIT_VARDATA: vardata uic
 # does not write (uic -N): goc takes no vardata of another class on an
-# object, as a specific UI's on a generic one; the code adds it.
+# object, as a specific UI's on a generic one; the code adds it.  As
+# <class>:<vardata> or <object>:<vardata> (that object only).
 include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/GeosHostTools.cmake)
 

@@ -1,0 +1,287 @@
+/*
+ * uiFill.goc -- after uiFill.asm: SSFillControlClass, the fill
+ * controller: fill right, fill down and the fill series dialog.
+ *
+ * GPC build (local.mk): the controller also follows the number format
+ * of the selection (GWNT_FLOAT_FORMAT_CHANGE) to preset the series'
+ * unit, and the whole series dialog trigger is disabled for a single
+ * cell.  The asm's "else" parts are not built, as there.
+ */
+@include "ssheetInt.goh"
+@include "ssheetObjs.goh"
+
+static const GCNListType SSFC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_SELECTION_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_FLOAT_FORMAT_CHANGE }
+};
+
+static const NotificationType SSFC_notifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_SELECTION_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_FLOAT_FORMAT_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo SSFC_childList[3];
+/* Careful: in the *opposite* order of the record (bit 0 first) */
+static GenControlFeaturesInfo SSFC_featuresList[3];
+static GenControlBuildInfo SSFC_dupInfo;
+
+/* the series' unit for a number format (GPC) */
+typedef struct {
+    FormatIdType		FUMI_format;
+    SpreadsheetSeriesFillType	FUMI_unit;
+} FormatUnitMapItem;
+
+static const FormatUnitMapItem formatMappings[] = {
+    { FORMAT_ID_DATE_LONG, SSFT_DAY },
+    { FORMAT_ID_DATE_LONG_CONDENSED, SSFT_DAY },
+    { FORMAT_ID_DATE_LONG_NO_WKDAY, SSFT_DAY },
+    { FORMAT_ID_DATE_LONG_NO_WKDAY_CONDENSED, SSFT_DAY },
+    { FORMAT_ID_DATE_SHORT, SSFT_DAY },
+    { FORMAT_ID_DATE_SHORT_ZERO_PADDED, SSFT_DAY },
+    { FORMAT_ID_DATE_LONG_MD, SSFT_DAY },
+    { FORMAT_ID_DATE_LONG_MD_NO_WKDAY, SSFT_DAY },
+    { FORMAT_ID_DATE_SHORT_MD, SSFT_DAY },
+    { FORMAT_ID_DATE_LONG_MY, SSFT_MONTH },
+    { FORMAT_ID_DATE_SHORT_MY, SSFT_MONTH },
+    { FORMAT_ID_DATE_YEAR, SSFT_YEAR },
+    { FORMAT_ID_DATE_MONTH, SSFT_MONTH },
+    { FORMAT_ID_DATE_DAY, SSFT_DAY },
+    { FORMAT_ID_DATE_WEEKDAY, SSFT_WEEKDAY }
+};
+
+static void
+SetChild(GenControlChildInfo *c, optr o, WordFlags mask)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &SSFC_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&SSFC_childList[0], @FillRightTrigger, SSFCF_FILL_RIGHT);
+    SetChild(&SSFC_childList[1], @FillDownTrigger, SSFCF_FILL_DOWN);
+    SetChild(&SSFC_childList[2], @FillSeriesDB, SSFCF_FILL_SERIES);
+
+    SetFeature(&SSFC_featuresList[0], @FillSeriesDB, @SSFCFillSeriesName);
+    SetFeature(&SSFC_featuresList[1], @FillDownTrigger, @SSFCFillDownName);
+    SetFeature(&SSFC_featuresList[2], @FillRightTrigger,
+	       @SSFCFillRightName);
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    d->GCBI_initFileKey = "ssFill";
+    d->GCBI_gcnList = SSFC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(SSFC_gcnList, GCNListType);
+    d->GCBI_notificationList = SSFC_notifyTypeList;
+    d->GCBI_notificationCount = ARRAY_LEN(SSFC_notifyTypeList,
+					  NotificationType);
+    d->GCBI_controllerName = @SSFCName;
+    d->GCBI_dupBlock = OptrToHandle(@FillRightTrigger);
+    d->GCBI_childList = SSFC_childList;
+    d->GCBI_childCount = ARRAY_LEN(SSFC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = SSFC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(SSFC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = SSFC_DEFAULT_FEATURES;
+}
+
+/***********************************************************************
+ *		SSFCGetInfo		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method SSFillControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    (void) oself;
+    InitTables();
+    *info = SSFC_dupInfo;
+}
+
+/***********************************************************************
+ *		FillEnableDisable
+ ***********************************************************************
+ * If the feature exists: the object disabled if the selection has any
+ * of the flags we don't allow, else enabled.
+ */
+static void
+FillEnableDisable(WordFlags features, WordFlags feature,
+		  SSheetSelectionFlags flags, SSheetSelectionFlags notAllowed,
+		  optr o)
+{
+    if (!(features & feature))
+	return;
+    if (flags & notAllowed)
+	@call o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else
+	@call o::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		SSFCUpdateUI		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * A selection: fill right / down / series by its shape.  A number
+ * format (GPC): the series' default unit.
+ */
+@extern method SSFillControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    SSheetSelectionFlags flags;
+    word i;
+    SpreadsheetSeriesFillType unit;
+
+    (void) pself;
+    (void) oself;
+    (void) toolBlock; (void) toolboxFeatures; (void) manufID;
+    if (changeID == GWNT_FLOAT_FORMAT_CHANGE) {
+	NotifyFloatFormatChange *nf = MemLock(data);
+	FormatIdType format = nf->NFFC_format;
+
+	MemUnlock(data);
+	/*
+	 * set default unit based on cell formatting
+	 */
+	unit = SSFT_NUMBER;		/* default to number */
+	for (i = 0; i < ARRAY_LEN(formatMappings, FormatUnitMapItem); i++)
+	    if (formatMappings[i].FUMI_format == format) {
+		unit = formatMappings[i].FUMI_unit;
+		break;
+	    }
+	@call ConstructOptr(childBlock, OptrToChunk(@FillTypeList))::
+	    MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(unit, FALSE);
+	return;
+    }
+    {
+	NotifySSheetSelectionChange *n = MemLock(data);
+
+	flags = n->NSSSC_flags;
+	MemUnlock(data);
+    }
+    /*
+     * Update "Fill Right" and "Fill Down", if they exist
+     */
+    FillEnableDisable(features, SSFCF_FILL_RIGHT, flags,
+		      SSSF_SINGLE_CELL | SSSF_SINGLE_COLUMN,
+		      ConstructOptr(childBlock,
+				    OptrToChunk(@FillRightTrigger)));
+    FillEnableDisable(features, SSFCF_FILL_DOWN, flags,
+		      SSSF_SINGLE_CELL | SSSF_SINGLE_ROW,
+		      ConstructOptr(childBlock,
+				    OptrToChunk(@FillDownTrigger)));
+    /*
+     * Update "Fill Series", if it exists (the menu button also)
+     */
+    if (!(features & SSFCF_FILL_SERIES))
+	return;
+    FillEnableDisable(features, SSFCF_FILL_SERIES, flags, SSSF_SINGLE_CELL,
+		      ConstructOptr(childBlock, OptrToChunk(@FillSeriesDB)));
+    if (flags & SSSF_SINGLE_CELL)
+	return;
+    /*
+     * Update the "Fill By" list
+     */
+    FillEnableDisable(features, SSFCF_FILL_SERIES, flags,
+		      SSSF_SINGLE_CELL | SSSF_SINGLE_COLUMN,
+		      ConstructOptr(childBlock,
+				    OptrToChunk(@FillByColumnsEntry)));
+    FillEnableDisable(features, SSFCF_FILL_SERIES, flags,
+		      SSSF_SINGLE_CELL | SSSF_SINGLE_ROW,
+		      ConstructOptr(childBlock,
+				    OptrToChunk(@FillByRowsEntry)));
+    /*
+     * If we've disabled one or the other of "Rows" and "Columns",
+     * set the non-disabled one to be on.
+     */
+    @call ConstructOptr(childBlock, OptrToChunk(@FillByList))::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    (flags & SSSF_SINGLE_ROW) ? 0 : SSFF_ROWS, FALSE);
+}
+
+/***********************************************************************
+ *		SSFCSetUnits		MSG_SSFC_SET_UNITS
+ ***********************************************************************
+ * "Progression" enabled only for numbers (a geometric progression of
+ * dates doesn't make much sense).
+ */
+@extern method SSFillControlClass, MSG_SSFC_SET_UNITS
+{
+    MemHandle child;
+    optr o;
+
+    (void) pself;
+    (void) numSelections; (void) stateFlags;
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    o = ConstructOptr(child, OptrToChunk(@FillStepList));
+    if (selection == SSFT_NUMBER)
+	@call o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		SSFCDoFill		MSG_SSFC_DO_FILL
+ ***********************************************************************/
+@extern method SSFillControlClass, MSG_SSFC_DO_FILL
+{
+    (void) pself;
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_FILL_RANGE(flags));
+}
+
+/***********************************************************************
+ *		SSFCDoSeries		MSG_SSFC_DO_SERIES
+ ***********************************************************************
+ * The dialog's settings and step value to the spreadsheet (nothing if
+ * the step does not parse).
+ */
+@extern method SSFillControlClass, MSG_SSFC_DO_SERIES
+{
+    MemHandle child;
+    SpreadsheetSeriesFillParams params;
+    TCHAR buf[FLOAT_TO_ASCII_NORMAL_BUF_LEN];
+    word length;
+
+    (void) pself;
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    /*
+     * Collect the state of the various lists
+     */
+    params.SRP_flags = (SpreadsheetSeriesFillFlags)
+	@call ConstructOptr(child, OptrToChunk(@FillByList))::
+	    MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    params.SRP_flags |= (SpreadsheetSeriesFillFlags)
+	@call ConstructOptr(child, OptrToChunk(@FillStepList))::
+	    MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    params.SRP_type = (SpreadsheetSeriesFillType)
+	@call ConstructOptr(child, OptrToChunk(@FillTypeList))::
+	    MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    /*
+     * Get the text from the "Step Value" and parse it into a float
+     */
+    length = @call ConstructOptr(child, OptrToChunk(@FillStepValue))::
+	MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    if (FloatAsciiToFloat(FAF_STORE_NUMBER, length, buf,
+			  &params.SRP_stepValue))
+	return;
+    /*
+     * Send the results off to the spreadsheet (the asm's
+     * SSCSendToSpreadsheetStack: the event carries a copy)
+     */
+    SSCSendToSpreadsheetStack(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_FILL_SERIES(&params));
+}

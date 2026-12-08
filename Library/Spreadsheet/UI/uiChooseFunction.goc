@@ -1,0 +1,262 @@
+/*
+ * uiChooseFunction.goc -- after uiChooseFunction.asm:
+ * SSChooseFuncControlClass, the "insert function" controller: a list
+ * of the parser's functions by type, with their arguments and
+ * description; the chosen one goes into the edit bar
+ * (MSG_SPREADSHEET_REPLACE_TEXT_SELECTION to the output).
+ *
+ * KEYBOARD_ONLY_UI is not set: the focus is released before pasting.
+ */
+@include "ssheetInt.goh"
+@include "ssheetObjs.goh"
+
+static const GCNListType SSCF_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_NAME_CHANGE }
+};
+
+static const NotificationType SSCF_notifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_NAME_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo SSCF_childList[3];
+/* Careful: in the *opposite* order of the record (bit 0 first) */
+static GenControlFeaturesInfo SSCF_featuresList[5];
+static GenControlBuildInfo SSCF_dupInfo;
+
+static void
+SetChild(GenControlChildInfo *c, optr o, WordFlags mask, word flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &SSCF_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&SSCF_childList[0], @ChooseFuncTop,
+	     SSCFF_CHOOSE | SSCFF_FUNCTION_TYPE, 0);
+    SetChild(&SSCF_childList[1], @ChooseFuncBottom,
+	     SSCFF_DESCRIPTION | SSCFF_ARGUMENT_LIST, 0);
+    SetChild(&SSCF_childList[2], @ChooseArgOption,
+	     SSCFF_PASTE_ARGUMENTS, GCCF_IS_DIRECTLY_A_FEATURE);
+
+    SetFeature(&SSCF_featuresList[0], @ChooseFuncList, @ChooseFuncName);
+    SetFeature(&SSCF_featuresList[1], @ChooseTypeList, @ChooseTypeName);
+    SetFeature(&SSCF_featuresList[2], @ChooseArgOption, @ArgOptionName);
+    SetFeature(&SSCF_featuresList[3], @ChooseArguments, @ChooseArgName);
+    SetFeature(&SSCF_featuresList[4], @ChooseDescription,
+	       @ChooseDescName);
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    d->GCBI_initFileKey = "ssChooseFunc";
+    d->GCBI_gcnList = SSCF_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(SSCF_gcnList, GCNListType);
+    d->GCBI_notificationList = SSCF_notifyTypeList;
+    d->GCBI_notificationCount = ARRAY_LEN(SSCF_notifyTypeList,
+					  NotificationType);
+    d->GCBI_controllerName = @SSCFName;
+    d->GCBI_dupBlock = OptrToHandle(@ChooseFuncTop);
+    d->GCBI_childList = SSCF_childList;
+    d->GCBI_childCount = ARRAY_LEN(SSCF_childList, GenControlChildInfo);
+    d->GCBI_featuresList = SSCF_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(SSCF_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = SSCF_DEFAULT_FEATURES;
+    d->GCBI_helpContext = "dbInsFunc";
+}
+
+/***********************************************************************
+ *		SSCFGetInfo		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method SSChooseFuncControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    (void) oself;
+    InitTables();
+    *info = SSCF_dupInfo;
+}
+
+/***********************************************************************
+ *		ForceUpdate
+ ***********************************************************************
+ * The type list set to the types, the function list to the functions
+ * of the types with the first one selected; then the arguments and
+ * description of that (MSG_SSCF_CHANGE_FUNCTION).
+ */
+static void
+ForceUpdate(optr oself, MemHandle child, FunctionType types)
+{
+    optr list = ConstructOptr(child, OptrToChunk(@ChooseFuncList));
+
+    @send ConstructOptr(child, OptrToChunk(@ChooseTypeList))::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(types, FALSE);
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	ParserGetNumberOfFunctions(types));
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    @send oself::MSG_SSCF_CHANGE_FUNCTION(0, 0, 0);
+}
+
+/***********************************************************************
+ *		SSCFUpdateUI		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************/
+@extern method SSChooseFuncControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) toolBlock; (void) toolboxFeatures; (void) features;
+    (void) data; (void) changeID; (void) manufID;
+    ForceUpdate(oself, childBlock, pself->SSCFCI_types);
+}
+
+/***********************************************************************
+ *		SSCFChooseFunc		MSG_SSCF_CHOOSE_FUNCTION
+ ***********************************************************************
+ * The selected function into the edit bar or whatever has the target:
+ * "name()" with the cursor between the parentheses, or "name(args)"
+ * if the paste arguments option is on.
+ */
+@extern method SSChooseFuncControlClass, MSG_SSCF_CHOOSE_FUNCTION
+{
+    TCHAR buf[(MAX_FUNCTION_NAME_SIZE + MAX_FUNCTION_ARGS_SIZE)
+	      / sizeof(TCHAR)];
+    FunctionType types = pself->SSCFCI_types;
+    MemHandle child, text;
+    WordFlags features;
+    word sel, length;
+    Boolean args = FALSE;
+    TCHAR *dest;
+
+    /*
+     * Release the focus (so the edit bar or whatever can get it)
+     */
+    @call oself::MSG_META_RELEASE_FOCUS_EXCL();
+    @call GeodeGetAppObject(0)::MSG_META_ENSURE_ACTIVE_FT();
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    sel = @call ConstructOptr(child, OptrToChunk(@ChooseFuncList))::
+	MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE)
+	return;				/* none selected */
+    /*
+     * Get the function name
+     */
+    length = ParserGetFunctionMoniker(sel, types, buf);
+    /*
+     * Get the arguments if necessary
+     */
+    features = SSCGetChildBlockAndFeatures(oself, &child);
+    if (features & SSCFF_PASTE_ARGUMENTS)
+	args = @call ConstructOptr(child, OptrToChunk(@ChooseArgOption))::
+	    MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS() != 0;
+    if (args) {
+	length += ParserGetFunctionArgs(sel, types, buf + length);
+    } else {
+	/*
+	 * Not pasting arguments -- add "()" to the function name
+	 */
+	buf[length] = '(';
+	buf[length + 1] = ')';
+	buf[length + 2] = 0;
+	length += 2;
+    }
+    /*
+     * allocate a block of memory for the string and copy the string
+     * over (without the null)
+     */
+    text = MemAlloc(length * sizeof(TCHAR), HF_SWAPABLE, HAF_LOCK);
+    dest = MemDeref(text);
+    memcpy(dest, buf, length * sizeof(TCHAR));
+    MemUnlock(text);
+    /*
+     * The cursor one character from the end (the asm's bp = 0x00ff;
+     * GenControlOutputActionRegs with no class)
+     */
+    GenControlOutputActionEvent(oself,
+	@record null::MSG_SPREADSHEET_REPLACE_TEXT_SELECTION(length, text,
+							   0x00ff));
+}
+
+/***********************************************************************
+ *	SSCFRequestMoniker	MSG_SSCF_REQUEST_FUNCTION_MONIKER
+ ***********************************************************************
+ * The name of the function entryNum into the list.
+ */
+@extern method SSChooseFuncControlClass, MSG_SSCF_REQUEST_FUNCTION_MONIKER
+{
+    TCHAR buf[MAX_FUNCTION_NAME_SIZE / sizeof(TCHAR)];
+    FunctionType types = pself->SSCFCI_types;
+
+    (void) oself;
+    if (entryNum >= ParserGetNumberOfFunctions(types))
+	return;				/* not a valid entry */
+    (void) ParserGetFunctionMoniker(entryNum, types, buf);
+    @send genDynamicList::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(entryNum,
+								 buf);
+}
+
+/***********************************************************************
+ *		SSCFChangeType		MSG_SSCF_CHANGE_TYPE
+ ***********************************************************************
+ * The type list's selection is the FunctionType to show.
+ */
+@extern method SSChooseFuncControlClass, MSG_SSCF_CHANGE_TYPE
+{
+    MemHandle child;
+
+    (void) numSelections; (void) stateFlags;
+    pself->SSCFCI_types = selection;
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    ForceUpdate(oself, child, selection);
+}
+
+/***********************************************************************
+ *		SSCFChangeFunction	MSG_SSCF_CHANGE_FUNCTION
+ ***********************************************************************
+ * The name and arguments, and the description, of function selection
+ * into the texts (if those features are there).
+ */
+@extern method SSChooseFuncControlClass, MSG_SSCF_CHANGE_FUNCTION
+{
+    TCHAR buf[(MAX_FUNCTION_ARGS_SIZE + MAX_FUNCTION_NAME_SIZE)
+	      / sizeof(TCHAR)];
+    FunctionType types = pself->SSCFCI_types;
+    MemHandle child;
+    WordFlags features;
+    word length;
+
+    (void) numSelections; (void) stateFlags;
+    features = SSCGetChildBlockAndFeatures(oself, &child);
+    if (features & SSCFF_PASTE_ARGUMENTS) {
+	/*
+	 * Get the function name and the arguments; set the text
+	 */
+	length = ParserGetFunctionMoniker(selection, types, buf);
+	length += ParserGetFunctionArgs(selection, types, buf + length);
+	@call ConstructOptr(child, OptrToChunk(@ChooseArguments))::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, length);
+    }
+    /*
+     * Display the description if appropriate
+     */
+    features = SSCGetChildBlockAndFeatures(oself, &child);
+    if (features & SSCFF_DESCRIPTION) {
+	length = ParserGetFunctionDescription(selection, types, buf);
+	@call ConstructOptr(child, OptrToChunk(@ChooseDescription))::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, length);
+    }
+}

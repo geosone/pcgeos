@@ -1,0 +1,241 @@
+/*
+ * uiRecalc.goc -- after uiRecalc.asm: SSRecalcControlClass, the
+ * recalculation controller: recalculate now, automatic or manual,
+ * iteration with its maximum count and change.
+ *
+ * The asm's "if 0" code (SSRC_SetTrigger, enabling the recalculate
+ * tool by the mode: bug ND-000289) is not built, as there.
+ */
+@include "ssheetInt.goh"
+@include "ssheetObjs.goh"
+
+static const GCNListType SSRC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_DOC_ATTR_CHANGE }
+};
+
+static const NotificationType SSRC_notifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_DOC_ATTR_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo SSRC_childList[2];
+/* Careful: in the *opposite* order of the record (bit 0 first) */
+static GenControlFeaturesInfo SSRC_featuresList[2];
+static GenControlChildInfo SSRC_toolList[1];
+/* Careful: in the *opposite* order of the record (bit 0 first) */
+static GenControlFeaturesInfo SSRC_toolFeaturesList[1];
+static GenControlBuildInfo SSRC_dupInfo;
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &SSRC_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SSRC_childList[0].GCCI_object = OptrToChunk(@RecalcTrigger);
+    SSRC_childList[0].GCCI_featureMask = SSRCF_RECALC_NOW;
+    SSRC_childList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    SSRC_childList[1].GCCI_object = OptrToChunk(@ConvergeDB);
+    SSRC_childList[1].GCCI_featureMask = SSRCF_CONVERGE_DB;
+    SSRC_childList[1].GCCI_flags = 0;
+
+    SSRC_featuresList[0].GCFI_object = OptrToChunk(@RecalcTrigger);
+    SSRC_featuresList[0].GCFI_name = @SSRCRecalcName;
+    SSRC_featuresList[0].GCFI_flags = 0;
+    SSRC_featuresList[1].GCFI_object = OptrToChunk(@ConvergeDB);
+    SSRC_featuresList[1].GCFI_name = @SSRCConvergeName;
+    SSRC_featuresList[1].GCFI_flags = 0;
+
+    /* (the asm's mask SSRCF_RECALC_NOW, the same bit as the tool's) */
+    SSRC_toolList[0].GCCI_object = OptrToChunk(@RecalcTool);
+    SSRC_toolList[0].GCCI_featureMask = SSRCF_RECALC_NOW;
+    SSRC_toolList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+
+    SSRC_toolFeaturesList[0].GCFI_object = OptrToChunk(@RecalcTool);
+    SSRC_toolFeaturesList[0].GCFI_name = @SSRCRecalcToolName;
+    SSRC_toolFeaturesList[0].GCFI_flags = 0;
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    d->GCBI_initFileKey = "ssRecalc";
+    d->GCBI_gcnList = SSRC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(SSRC_gcnList, GCNListType);
+    d->GCBI_notificationList = SSRC_notifyTypeList;
+    d->GCBI_notificationCount = ARRAY_LEN(SSRC_notifyTypeList,
+					  NotificationType);
+    d->GCBI_controllerName = @SSRCName;
+    d->GCBI_dupBlock = OptrToHandle(@RecalcTrigger);
+    d->GCBI_childList = SSRC_childList;
+    d->GCBI_childCount = ARRAY_LEN(SSRC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = SSRC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(SSRC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = SSRC_DEFAULT_FEATURES;
+    d->GCBI_toolBlock = OptrToHandle(@RecalcTool);
+    d->GCBI_toolList = SSRC_toolList;
+    d->GCBI_toolCount = ARRAY_LEN(SSRC_toolList, GenControlChildInfo);
+    d->GCBI_toolFeaturesList = SSRC_toolFeaturesList;
+    d->GCBI_toolFeaturesCount = ARRAY_LEN(SSRC_toolFeaturesList,
+					  GenControlFeaturesInfo);
+    d->GCBI_toolFeatures = SSRC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/***********************************************************************
+ *		SSRCGetInfo		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method SSRecalcControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    (void) oself;
+    InitTables();
+    *info = SSRC_dupInfo;
+}
+
+/***********************************************************************
+ *		IterationEnableDisable
+ ***********************************************************************
+ * The maximum count and change enabled if iteration is on.
+ */
+static void
+IterationEnableDisable(MemHandle child, SpreadsheetFlags flags)
+{
+    optr num = ConstructOptr(child, OptrToChunk(@IterationNumMax));
+    optr change = ConstructOptr(child, OptrToChunk(@IterationChangeMax));
+
+    if (flags & SF_ALLOW_ITERATION) {
+	@send num::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send change::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send num::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send change::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		SSRCUpdateUI		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * The calculation dialog: automatic/manual, iteration, the maximum
+ * count and change (formatted).
+ */
+@extern method SSRecalcControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    NotifySSheetDocAttrsChange *n;
+    SpreadsheetFlags flags;
+    sword circCount;
+    TCHAR buf[FLOAT_TO_ASCII_NORMAL_BUF_LEN];
+
+    (void) pself;
+    (void) oself;
+    (void) toolBlock; (void) toolboxFeatures; (void) changeID;
+    (void) manufID;
+    /*
+     * Does the Calculation DB exist?
+     */
+    if (!(features & SSRCF_CONVERGE_DB))
+	return;
+    n = MemLock(data);
+    circCount = n->NSSDAC_circCount;
+    flags = n->NSSDAC_calcFlags;
+    /*
+     * Update the Auto/Manual list, the Iteration list and the maximum
+     * number of iterations
+     */
+    @send ConstructOptr(childBlock, OptrToChunk(@RecalcAutoList))::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(flags & SF_MANUAL_RECALC,
+						FALSE);
+    @send ConstructOptr(childBlock, OptrToChunk(@IterationList))::
+	MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(flags & SF_ALLOW_ITERATION,
+					      0);
+    @send ConstructOptr(childBlock, OptrToChunk(@IterationNumMax))::
+	MSG_GEN_VALUE_SET_INTEGER_VALUE((word) circCount, FALSE);
+    /*
+     * Format the FloatNum as text and set it
+     */
+    (void) FloatFloatToAscii_StdFormat(buf, &n->NSSDAC_converge,
+				FFAF_FROM_ADDR | FFAF_NO_TRAIL_ZEROS,
+				DECIMAL_PRECISION, DECIMAL_PRECISION - 1);
+    @call ConstructOptr(childBlock, OptrToChunk(@IterationChangeMax))::
+	MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+    /*
+     * If iteration is off, disable the appropriate features.
+     */
+    IterationEnableDisable(childBlock, flags);
+    MemUnlock(data);
+}
+
+/***********************************************************************
+ *		SSRCSetRecalc		MSG_SSRC_SET_RECALC
+ ***********************************************************************
+ * The dialog's settings to the spreadsheet (nothing if the maximum
+ * change does not parse); then the dialog's apply.
+ */
+@extern method SSRecalcControlClass, MSG_SSRC_SET_RECALC
+{
+    MemHandle child;
+    SpreadsheetRecalcParams params;
+    TCHAR buf[FLOAT_TO_ASCII_NORMAL_BUF_LEN];
+    word length;
+
+    (void) pself;
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    /*
+     * Get the state of the various flags
+     */
+    params.SRP_flags = @call ConstructOptr(child,
+					   OptrToChunk(@RecalcAutoList))::
+	MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    params.SRP_flags |= @call ConstructOptr(child,
+					    OptrToChunk(@IterationList))::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    /*
+     * Get the "Maximum Iterations"
+     */
+    params.SRP_circCount = IntegerOf(@call ConstructOptr(child,
+					OptrToChunk(@IterationNumMax))::
+	MSG_GEN_VALUE_GET_VALUE());
+    /*
+     * Get the text from the "Maximum Change" and parse it into a float
+     */
+    length = @call ConstructOptr(child, OptrToChunk(@IterationChangeMax))::
+	MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    if (FloatAsciiToFloat(FAF_STORE_NUMBER, length, buf,
+			  &params.SRP_converge))
+	return;
+    /*
+     * Send the results off to the spreadsheet (a copy of params goes
+     * with the event: ss:bp), an apply off to the interaction
+     */
+    SSCSendToSpreadsheetStack(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_CHANGE_RECALC_PARAMS(
+	    &params));
+    @send ConstructOptr(child, OptrToChunk(@ConvergeDB))::MSG_GEN_APPLY();
+}
+
+/***********************************************************************
+ *		SSRCRecalcNow		MSG_SSRC_RECALC_NOW
+ ***********************************************************************/
+@extern method SSRecalcControlClass, MSG_SSRC_RECALC_NOW
+{
+    (void) pself;
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_RECALC());
+}
+
+/***********************************************************************
+ *		SSRCIterateOnOff	MSG_SSRC_ITERATE_ON_OFF
+ ***********************************************************************
+ * Iteration turned on or off: the maximum count and change with it.
+ */
+@extern method SSRecalcControlClass, MSG_SSRC_ITERATE_ON_OFF
+{
+    MemHandle child;
+
+    (void) pself;
+    (void) indeterminateBooleans; (void) changedBooleans;
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    IterationEnableDisable(child, selectedBooleans);
+}

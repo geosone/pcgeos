@@ -1,0 +1,2554 @@
+/*
+ * ssheetobj.goc -- a process geode for the library.ssheet test
+ * (Port32/Tests/Library/test_ssheet.c): the spreadsheet library
+ * (Library/Spreadsheet) as GeoCalc's document uses it.  The spreadsheet
+ * object (a subclass, TSheetClass, as GeoCalcSpreadsheetClass: it keeps
+ * MSG_SPREADSHEET_ERROR) and its two rulers are duplicated from a
+ * template resource (Appl/GeoCalc/UI/uiContent.ui), the VM file made
+ * with SpreadsheetInitFile, the document's chart body (a ChartBody with
+ * its attribute manager) attached to the file as GeoCalc's
+ * GeoCalcDocumentCreateGrObjBody does; then MSG_SPREADSHEET_READ_CACHED_
+ * DATA, MSG_SPREADSHEET_ATTACH_UI with the SpreadsheetSetupData and the
+ * spreadsheet below a visual parent (TParentClass, the document: its
+ * gstates draw into a "screen" bitmap).  A notes object (TNoteClass) on
+ * the application's GCN lists keeps the controller notifications.  The
+ * test looks into the cells and the instance through the library's own
+ * header (ssheetInt.goh).
+ *
+ * The steps:
+ *   1. setup: the file, the map block, the objects attached;
+ *   2. data: numbers, text, formulas entered (MSG_SPREADSHEET_ENTER_DATA);
+ *   3. recalculation: dependents, chains, circular references, manual
+ *      recalculation;
+ *   4. formats: number formats, styles, column widths, row heights;
+ *   5. names: defined, used in formulas, renamed, deleted;
+ *   6. rows and columns inserted and deleted, references adjusted;
+ *   7. the clipboard: copy, paste, cut;
+ *   8. fill: down, right, series;
+ *   9. sort;
+ *  10. search;
+ *  11. notes;
+ *  12. drawing into a bitmap: the grid, the text;
+ *  13. printing a range (MSG_SPREADSHEET_DRAW_RANGE), header and footer;
+ *  14. a chart of a range, updated after a change;
+ *  15. clear, protection;
+ *  16. the file saved, closed and opened again: everything the same;
+ *  17. closed.
+ * The test runs the steps through SSOStep on the process thread (which
+ * runs the objects); the checks made here count in ssoState.
+ */
+@include <stdapp.goh>
+@include <grobj.goh>
+@include <chart.goh>
+@include <ssheet.goh>
+@include "ssheetInt.goh"
+#include <math.h>
+#include <gstring.h>
+#include <lmem.h>
+#include <vm.h>
+#include <chunkarr.h>
+#include <string.h>
+
+#define NUM_TRACE	160
+
+typedef struct {
+    GeodeHandle	SSOS_process;
+    word	SSOS_attached;
+    word	SSOS_checks, SSOS_fails, SSOS_failLine;
+    word	SSOS_failLines[32];
+    word	SSOS_vals[8];		/* of the last step, to print */
+    word	SSOS_numTrace;
+    word	SSOS_trace[NUM_TRACE];	/* of the last step, to print */
+} SSOState;
+
+SSOState ssoState;
+
+#define CHECK(c) \
+    do { ssoState.SSOS_checks++; if (!(c)) { \
+	if (ssoState.SSOS_fails < 32) \
+	    ssoState.SSOS_failLines[ssoState.SSOS_fails] = __LINE__; \
+	ssoState.SSOS_fails++; \
+	if (!ssoState.SSOS_failLine) ssoState.SSOS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(ssoState.SSOS_vals[i] = (word) (v))
+
+/* (for debugging: values into the trace the test prints) */
+#define Trace(v) \
+    do { if (ssoState.SSOS_numTrace < NUM_TRACE) \
+	ssoState.SSOS_trace[ssoState.SSOS_numTrace++] = (word) (v); \
+    } while (0)
+
+@class SSOProcessClass, GenProcessClass;
+    @message void MSG_SSO_STEP(word step);
+@endc
+@classdecl SSOProcessClass, neverSaved;
+
+/* the document */
+@class TParentClass, VisCompClass;
+@endc
+@classdecl TParentClass;
+
+/* the application object: its GCN lists */
+@class TAppClass, MetaClass;
+@endc
+@classdecl TAppClass;
+
+/* the notes of the GCN lists */
+@class TNoteClass, MetaClass;
+@endc
+@classdecl TNoteClass;
+
+/* the spreadsheet: keeps the errors it reports */
+@class TSheetClass, SpreadsheetClass;
+@endc
+@classdecl TSheetClass;
+
+/* the chart body: keeps what the spreadsheet sends it */
+@class TBodyClass, ChartBodyClass;
+@endc
+@classdecl TBodyClass;
+
+/* ---------------------------------------------------------------------
+ * The objects
+ * ------------------------------------------------------------------- */
+
+@start SSOObjects;
+
+@object TAppClass SSOApp = {
+}
+
+@object TParentClass SSOParent = {
+    VI_bounds = { 0, 0, 640, 480 };
+    VI_typeFlags = VTF_IS_COMPOSITE | VTF_IS_INPUT_NODE;
+}
+
+@object GrObjHeadClass SSOHead = {
+}
+
+@object TNoteClass SSONote = {
+}
+
+@end SSOObjects;
+
+/* the spreadsheet and its rulers, as GeoCalc's ContentSpreadsheet */
+#define SSO_MAX_ROW	8191
+#define SSO_MAX_COLUMN	255
+
+@start SSOSheetUI;
+
+@object TSheetClass SSOSheet = {
+    VI_bounds = { 0, 0, 0x7fff, 0x7fff };
+    VI_attrs = @default & ~VA_MANAGED;
+    VI_optFlags = @default & ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+    SSI_maxRow = SSO_MAX_ROW;
+    SSI_maxCol = SSO_MAX_COLUMN;
+    SSI_ruler = @SSOColumnRuler;
+    SSI_attributes = SA_TARGETABLE | SA_SPREADSHEET_IS_LAYER;
+}
+
+@object SpreadsheetRulerClass SSORowRuler = {
+    VRI_origin = { 0, -1 };
+    VRI_type = VRT_CUSTOM;
+    VI_bounds = { 0, 0, 40, 0x7fff };
+    SRI_spreadsheet = @SSOSheet;
+    VRI_desiredSize = 40;
+    VRI_rulerAttrs = VRA_SHOW_GUIDES;
+    SRI_flags = SRF_NO_INTERACTIVE_RESIZE;
+}
+
+@object SpreadsheetRulerClass SSOColumnRuler = {
+    VRI_origin = { 0, -1 };
+    VRI_type = VRT_CUSTOM;
+    VI_bounds = { 0, 0, 0x7fff, 16 };
+    SRI_spreadsheet = @SSOSheet;
+    VRI_slave = @SSORowRuler;
+    VRI_rulerAttrs = VRA_SHOW_GUIDES | VRA_HORIZONTAL | VRA_MASTER;
+}
+
+@end SSOSheetUI;
+
+/* the document's chart body and attribute manager (GeoCalc's
+ * GrObjBodyUI) */
+@start SSOBodyGOAM, notDetachable;
+
+@object TBodyClass SSOBody = {
+    GBI_bounds = { 0, 0, 640, 480 };
+    GBI_flags = 0;
+    GBI_goam = @SSOGOAM;
+}
+
+@object GrObjAttributeManagerClass SSOGOAM = {
+    GOAMI_bodyList = SSOBodyList;
+}
+
+@chunkArray optr SSOBodyList = { @SSOBody };
+
+@end SSOBodyGOAM;
+
+/* ---------------------------------------------------------------------
+ * The surroundings
+ * ------------------------------------------------------------------- */
+
+#define WIDTH	640
+#define HEIGHT	480
+
+static GStateHandle screen;		/* the "screen" bitmap's gstate */
+static VMFileHandle vm, bmvm;
+static VMBlockHandle bodyVM, ssMap, docMap;
+static optr body, goam, ss;
+static MemHandle ssBlock;
+
+/* the document's map block: the spreadsheet's map, the body */
+typedef struct {
+    VMBlockHandle	DM_ssMap;
+    VMBlockHandle	DM_body;
+} DocMap;
+
+@method TParentClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    (void) pself;
+    (void) oself;
+    return GrCreateState(screen ? GrGetWinHandle(screen) : 0);
+}
+
+@method TParentClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    (void) pself;
+    (void) oself;
+    if (flags & MAEF_GRAB) {
+	if (flags & MAEF_TARGET) {
+	    @call objectWantingControl::MSG_META_GAINED_TARGET_EXCL();
+	    @call objectWantingControl::MSG_META_GAINED_SYS_TARGET_EXCL();
+	}
+	if (flags & MAEF_FOCUS) {
+	    @call objectWantingControl::MSG_META_GAINED_FOCUS_EXCL();
+	    @call objectWantingControl::MSG_META_GAINED_SYS_FOCUS_EXCL();
+	}
+    }
+}
+
+@method TParentClass, MSG_VIS_VUP_ALTER_INPUT_FLOW
+{
+    (void) pself;
+    (void) oself;
+    (void) translation;
+    (void) window;
+    (void) object;
+    (void) grabType;
+    (void) grabFlags;
+}
+
+/* the errors the spreadsheet reported */
+static word errorCount;
+static byte lastError;
+
+@method TSheetClass, MSG_SPREADSHEET_ERROR
+{
+    (void) pself;
+    (void) oself;
+    errorCount++;
+    lastError = error;
+}
+
+/* the notes the spreadsheet wanted shown (SendBringUpNote) */
+static word displayCount, displayData;
+
+@method TSheetClass, MSG_SPREADSHEET_DISPLAY_NOTE
+{
+    (void) pself;
+    (void) oself;
+    displayCount++;
+    displayData = data;
+}
+
+/* the charts made and updated: the data of the last one */
+static word createCount, updateCount;
+static byte lastType;
+static word dataRows, dataCols;
+static sdword dataVals[12];		/* (times 100; text: -1) */
+static VMBlockHandle lastChart;
+
+static void KeepData(VMFileHandle f, VMBlockHandle data)
+{
+    MemHandle mh;
+    byte *p = VMLock(f, data, &mh);
+    ChartData *cd = (ChartData *) p;
+    word i, n, off;
+    FloatNum fn;
+
+    dataRows = cd->CD_nRows;
+    dataCols = cd->CD_nColumns;
+    n = (word) (dataRows * dataCols);
+    for (i = 0; i < n && i < 12; i++) {
+	off = ((word *) (p + sizeof(ChartData)))[i];
+	if (p[off] == CDCT_NUMBER) {
+	    memcpy(&fn, p + off + 1, sizeof(fn));
+	    FloatPushNumber(&fn);
+	    FloatWordToFloat(100);
+	    FloatMultiply();
+	    FloatRound(0);
+	    dataVals[i] = FloatFloatToDword();
+	} else
+	    dataVals[i] = -1;
+    }
+    VMUnlock(mh);
+}
+
+@method TBodyClass, MSG_CHART_BODY_CREATE_CHART
+{
+    createCount++;
+    lastType = params->CCP_type;
+    KeepData(vm, params->CCP_data);
+    @callsuper();
+    lastChart = retValue->CCRP_chart;
+}
+
+@method TBodyClass, MSG_CHART_BODY_UPDATE_CHART
+{
+    updateCount++;
+    KeepData(vm, newBlock);
+    return @callsuper();
+}
+
+/* the notifications (the last block of each type, copied) */
+#define NOTE_SIZE	600
+typedef struct {
+    word	N_type;			/* GeoWorksNotificationType */
+    word	N_count;
+    word	N_null;			/* without a block */
+    word	N_size;
+    byte	N_data[NOTE_SIZE];
+} SSONotif;
+
+#define MAX_NOTES	16
+static SSONotif notes[MAX_NOTES];
+
+static SSONotif *Note(word type)
+{
+    word i;
+
+    for (i = 0; i < MAX_NOTES; i++)
+	if (notes[i].N_type == type || !notes[i].N_type) {
+	    notes[i].N_type = type;
+	    return &notes[i];
+	}
+    return &notes[MAX_NOTES - 1];
+}
+
+@method TNoteClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    SSONotif *n;
+
+    (void) pself;
+    (void) oself;
+    if (manufID != MANUFACTURER_ID_GEOWORKS)
+	return;
+    n = Note(notificationType);
+    n->N_count++;
+    n->N_null = !data;
+    memset(n->N_data, 0, sizeof(n->N_data));
+    n->N_size = 0;
+    if (data) {
+	word size = (word) MemGetInfo(data, MGIT_SIZE);
+
+	n->N_size = size;
+	memcpy(n->N_data, MemLock(data),
+	       size < sizeof(n->N_data) ? size : sizeof(n->N_data));
+	MemUnlock(data);
+    }
+}
+
+@method SSOProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    ssoState.SSOS_process = GeodeGetProcessHandle();
+    ssoState.SSOS_attached++;
+}
+
+@method SSOProcessClass, MSG_META_DETACH
+{
+    struct { word id; optr caller; } p;
+
+    p.id = callerID;
+    p.caller = caller;
+    CObjCallSuperP((ClassStruct *) &GenProcessClass, oself, MSG_META_DETACH,
+		   &p, sizeof(p), NULL, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+#define BG	0x00ff00UL		/* the canvas: RGB green */
+#define WHITE	0xffffffUL
+#define BLACK	0x000000UL
+
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* the spreadsheet's instance, its block locked (Unlock after) */
+static SpreadsheetInstance *SI(void)
+{
+    (void) ObjLockObjBlock(OptrToHandle(ss));
+    return SpreadsheetInstOf(ss);
+}
+
+static void Unlock(optr o)
+{
+    MemUnlock(OptrToHandle(o));
+}
+
+/* a text block */
+static MemHandle TextBlock(const char *s)
+{
+    word l = (word) LocalStringLength(s);
+    MemHandle mh = MemAlloc(l + 1, HF_SWAPABLE | HF_SHARABLE, HAF_LOCK);
+
+    memcpy(MemDeref(mh), s, l + 1);
+    MemUnlock(mh);
+    return mh;
+}
+
+/* the selection (r1,c1)-(r2,c2), active cell (r1,c1) */
+static void Select(word r1, word c1, word r2, word c2)
+{
+    SpreadsheetRangeParams p;
+
+    p.SRP_selection.CR_start.CR_row = r1;
+    p.SRP_selection.CR_start.CR_column = c1;
+    p.SRP_selection.CR_end.CR_row = r2;
+    p.SRP_selection.CR_end.CR_column = c2;
+    p.SRP_active.CR_row = r1;
+    p.SRP_active.CR_column = c1;
+    @call ss::MSG_SPREADSHEET_SET_SELECTION(&p);
+}
+
+/* the text entered into the cell as the edit bar does; TRUE: error */
+static Boolean Enter(word row, word column, const char *text)
+{
+    Select(row, column, row, column);
+    return @call ss::MSG_SPREADSHEET_ENTER_DATA(TextBlock(text),
+					       (word) LocalStringLength(text));
+}
+
+/* the cell's type (0xff: none) */
+static byte Type(word row, word column)
+{
+    CellCommon *c;
+    byte t = 0xff;
+
+    (void) SI();
+    c = SpreadsheetCellLock(ss, row, column);
+    if (c) {
+	t = c->CC_type;
+	CellUnlock(c);
+    }
+    Unlock(ss);
+    return t;
+}
+
+/* the cell's style token (0xffff: none) */
+static word Attrs(word row, word column)
+{
+    CellCommon *c;
+    word t = 0xffff;
+
+    (void) SI();
+    c = SpreadsheetCellLock(ss, row, column);
+    if (c) {
+	t = c->CC_attrs;
+	CellUnlock(c);
+    }
+    Unlock(ss);
+    return t;
+}
+
+/* the cell's recalc flags */
+static byte RecalcFlags(word row, word column)
+{
+    CellCommon *c;
+    byte f = 0;
+
+    (void) SI();
+    c = SpreadsheetCellLock(ss, row, column);
+    if (c) {
+	f = c->CC_recalcFlags;
+	CellUnlock(c);
+    }
+    Unlock(ss);
+    return f;
+}
+
+/* a number times 100, rounded */
+static sdword F100(const FloatNum *f)
+{
+    FloatNum c;
+
+    memcpy(&c, f, sizeof(c));
+    FloatPushNumber(&c);
+    FloatWordToFloat(100);
+    FloatMultiply();
+    FloatRound(0);
+    return FloatFloatToDword();
+}
+
+#define NO_VALUE	((sdword) 0x7fffff01)
+#define ERR_VALUE(e)	((sdword) 0x7fff0000 | (e))
+
+/*
+ * The value of a cell times 100: a constant's, a formula's number
+ * result; ERR_VALUE(error) for an error result, NO_VALUE else.
+ */
+static sdword Val(word row, word column)
+{
+    byte *c;
+    sdword v = NO_VALUE;
+    FloatNum f;
+
+    (void) SI();
+    c = SpreadsheetCellLock(ss, row, column);
+    if (c) {
+	CellCommon *cc = (CellCommon *) c;
+
+	if (cc->CC_type == CT_CONSTANT) {
+	    memcpy(&f, c + offsetof(CellConstant, CC_current), sizeof(f));
+	    v = F100(&f);
+	} else if (cc->CC_type == CT_FORMULA ||
+		   cc->CC_type == CT_DISPLAY_FORMULA) {
+	    CellFormula *cf = (CellFormula *) c;
+
+	    if (cf->CF_return == RT_VALUE) {
+		memcpy(&f, c + offsetof(CellFormula, CF_current),
+		       sizeof(f));
+		v = F100(&f);
+	    } else if (cf->CF_return == RT_ERROR)
+		v = ERR_VALUE(c[offsetof(CellFormula, CF_current)]);
+	}
+	CellUnlock(c);
+    }
+    Unlock(ss);
+    return v;
+}
+
+#define V(n)	((sdword) ((n) * 100))
+
+/* the text of a text cell, or a formula's text result */
+static void Text(word row, word column, char *buf, word size)
+{
+    byte *c;
+
+    buf[0] = 0;
+    (void) SI();
+    c = SpreadsheetCellLock(ss, row, column);
+    if (c) {
+	CellCommon *cc = (CellCommon *) c;
+	word l;
+
+	if (cc->CC_type == CT_TEXT) {
+	    l = (word) (LMemGetChunkSizePtr(c) - sizeof(CellText));
+	    if (l > size)
+		l = size;
+	    memcpy(buf, c + sizeof(CellText), l);
+	    buf[size - 1] = 0;
+	} else if (cc->CC_type == CT_FORMULA &&
+		   ((CellFormula *) c)->CF_return == RT_TEXT) {
+	    /* the text follows the formula's tokens */
+	    CellFormula *cf = (CellFormula *) c;
+
+	    l = (word) (cf->CF_current.RV_TEXT);
+	    if (l >= size)
+		l = (word) (size - 1);
+	    memcpy(buf, c + sizeof(CellFormula) + cf->CF_formulaSize, l);
+	    buf[l] = 0;
+	}
+	CellUnlock(c);
+    }
+    Unlock(ss);
+}
+
+/* the edit bar's text of a cell (the edit bar notification) */
+static void EditText(word row, word column, char *buf, word size)
+{
+    SSONotif *n;
+    NotifySSheetEditBarChange *e;
+
+    Select(row, column, row, column);
+    n = Note(GWNT_SPREADSHEET_EDIT_BAR_CHANGE);
+    e = (NotifySSheetEditBarChange *) n->N_data;
+    {
+	word i;
+
+	for (i = 0; i + 1 < size && e->NSSEBC_text[i]; i++)
+	    buf[i] = (char) e->NSSEBC_text[i];
+	buf[i] = 0;
+    }
+}
+
+/* --- drawing --- */
+
+static dword Px(GStateHandle g, sword x, sword y)
+{
+    return GrGetPoint(g, x, y) & 0xffffffUL;
+}
+
+/* the bitmap of the last canvas, read a scanline at a time: GrGetPoint
+ * per pixel made a full-screen count take seconds (minutes under qemu) */
+static GStateHandle canvasG;
+static VMBlockHandle canvasBlock;
+static Boolean canvasChecked;
+
+/* the spreadsheet drawn (MSG_VIS_DRAW) into a new bitmap of green */
+static GStateHandle Canvas(void)
+{
+    GStateHandle g;
+
+    canvasBlock = GrCreateBitmap(BMF_24BIT, WIDTH, HEIGHT, bmvm, 0, &g);
+    canvasG = g;
+    GrSetAreaColor(g, CF_RGB, 0, 255, 0);
+    GrFillRect(g, 0, 0, WIDTH, HEIGHT);
+    @call ss::MSG_VIS_DRAW(DF_EXPOSED, g);
+    return g;
+}
+
+static void Done(GStateHandle g)
+{
+    if (g == canvasG)
+	canvasG = 0;
+    GrDestroyBitmap(g, BMD_KILL_DATA);
+}
+
+/* pixels of the color in the rectangle (inclusive) */
+static word Count(GStateHandle g, sword l, sword t, sword r, sword b,
+		  dword color)
+{
+    sword x, y;
+    word n = 0;
+    void *el;
+    word size;
+    const byte *p;
+    dword c;
+
+    if (g != canvasG || l < 0 || t < 0 || r > WIDTH - 1 ||
+	b > HEIGHT - 1) {
+	for (y = t; y <= b; y++)
+	    for (x = l; x <= r; x++)
+		if (Px(g, x, y) == color)
+		    n++;
+	return n;
+    }
+    for (y = t; y <= b; y++) {
+	(void) HugeArrayLock(bmvm, canvasBlock, (dword) y, &el, &size);
+	p = el;
+	for (x = l; x <= r; x++) {
+	    c = p[3 * x] | ((dword) p[3 * x + 1] << 8) |
+		((dword) p[3 * x + 2] << 16);
+	    if (!canvasChecked) {
+		/* the scanline layout once against GrGetPoint */
+		CHECK(c == Px(g, x, y));
+		canvasChecked = TRUE;
+	    }
+	    if (c == color)
+		n++;
+	}
+	HugeArrayUnlock(el);
+    }
+    return n;
+}
+
+/* pixels not of the color */
+static word CountNot(GStateHandle g, sword l, sword t, sword r, sword b,
+		     dword color)
+{
+    return (word) ((r - l + 1) * (b - t + 1) - Count(g, l, t, r, b, color));
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+/* the spreadsheet's block duplicated, attached to the file and opened
+ * (GeoCalc: CREATE_UI, READ_CACHED_DATA, ATTACH_UI) */
+static void AttachSheet(void)
+{
+    MemHandle setup;
+    SpreadsheetSetupData *ssd;
+
+    ssBlock = ObjDuplicateResource(OptrToHandle(@SSOSheet), 0, 0);
+    ss = ConstructOptr(ssBlock, OptrToChunk(@SSOSheet));
+    @call ss::MSG_SPREADSHEET_READ_CACHED_DATA(vm, ssMap);
+    setup = MemAlloc(sizeof(SpreadsheetSetupData), HF_SWAPABLE,
+		     HAF_LOCK | HAF_ZERO_INIT);
+    ssd = MemDeref(setup);
+    ssd->SSD_chartBody = body;
+    MemUnlock(setup);
+    @call ss::MSG_SPREADSHEET_ATTACH_UI(setup, vm);
+    @call SSOParent::MSG_VIS_ADD_CHILD(ss, CCO_LAST);
+    @call ss::MSG_VIS_OPEN(GrGetWinHandle(screen));
+}
+
+/* the chart body attached (GeoCalc's GeoCalcDocumentAttachUI) */
+static void AttachBody(void)
+{
+    @call SSOParent::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_FIRST);
+    @call body::MSG_GB_ATTACH_UI(@SSOHead);
+    @call body::MSG_VIS_OPEN(GrGetWinHandle(screen));
+    @call SSOHead::MSG_GH_SET_CURRENT_BODY(body);
+}
+
+static void GCNAdd(void)
+{
+    static const word lists[] = {
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_EDIT_BAR_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_ACTIVE_CELL_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_SELECTION_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_CELL_WIDTH_HEIGHT_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_NAME_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_CELL_NOTES_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_DOC_ATTR_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_CELL_ATTR_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE
+    };
+    word i;
+
+    for (i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
+	(void) @call SSOApp::MSG_META_GCN_LIST_ADD(@SSONote, lists[i],
+					     MANUFACTURER_ID_GEOWORKS);
+}
+
+/* 1. the file, the map block, the objects attached */
+static void Step1(void)
+{
+    SpreadsheetInitFileData ifd;
+    SpreadsheetMapBlock *m;
+    SpreadsheetInstance *ssi;
+    MemHandle dup, mh;
+    DocMap *dm;
+
+    vm = VMOpen("SSHEET.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    CHECK(vm != 0);
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    (void) ClipboardOpenClipboardFile();
+    /* GeoCalcDocumentInitializeFile */
+    memset(&ifd, 0, sizeof(ifd));
+    ifd.SIFD_file = vm;
+    ifd.SIFD_numRows = SSO_MAX_ROW + 1;
+    ifd.SIFD_numCols = SSO_MAX_COLUMN + 1;
+    ifd.SIFD_drawFlags = SDF_DRAW_GRID | SDF_DRAW_GRAPHICS |
+			 SDF_DRAW_NOTE_BUTTON | SDF_DRAW_HEADER_FOOTER_BUTTON;
+    ssMap = SpreadsheetInitFile(&ifd);
+    CHECK(ssMap != 0);
+    m = VMLock(vm, ssMap, &mh);
+    CHECK(m->SMB_drawFlags == ifd.SIFD_drawFlags);
+    CHECK(m->SMB_bounds.RD_left == 0 && m->SMB_bounds.RD_top == 0);
+    CHECK(m->SMB_bounds.RD_right == (sdword) COLUMN_WIDTH_DEFAULT * 256);
+    CHECK(m->SMB_bounds.RD_bottom == (sdword) ROW_HEIGHT_DEFAULT * 8192);
+    CHECK(m->SMB_styleArray && m->SMB_rowArray && m->SMB_formatArray &&
+	  m->SMB_nameArray);
+    CHECK(m->SMB_header.CR_start.CR_row == 0xffff);
+    CHECK(m->SMB_footer.CR_start.CR_row == 0xffff);
+    VMUnlock(mh);
+    /* (VMA_NO_DISCARD_IF_IN_USE: a GenDocument's) */
+    VMSetAttributes(vm, VMA_OBJECT_RELOC | VMA_SYNC_UPDATE |
+		    VMA_NOTIFY_DIRTY | VMA_NO_DISCARD_IF_IN_USE, 0);
+    /* the body (GeoCalcDocumentCreateGrObjBody) */
+    dup = ObjDuplicateResource(OptrToHandle(@SSOBody), 0, 0);
+    CHECK(dup != 0);
+    bodyVM = VMAttach(vm, 0, dup);
+    CHECK(bodyVM != 0);
+    VMPreserveBlocksHandle(vm, bodyVM);
+    body = ConstructOptr(dup, OptrToChunk(@SSOBody));
+    goam = ConstructOptr(dup, OptrToChunk(@SSOGOAM));
+    @call goam::MSG_GOAM_CREATE_ALL_ARRAYS();
+    docMap = VMAlloc(vm, sizeof(DocMap), 0);
+    dm = VMLock(vm, docMap, &mh);
+    dm->DM_ssMap = ssMap;
+    dm->DM_body = bodyVM;
+    VMDirty(mh);
+    VMUnlock(mh);
+    VMSetMapBlock(vm, docMap);
+
+    /* the document's undo context, as a GenDocument's */
+    (void) @call ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_GEN_PROCESS_UNDO_SET_CONTEXT(1);
+    GCNAdd();
+    AttachBody();
+    AttachSheet();
+    CHECK(ObjIsObjectInClass(ss, &SpreadsheetClass));
+    ssi = SI();
+    CHECK(ssi->SSI_cellParams.CFP_file == vm);
+    CHECK(ssi->SSI_mapBlock == ssMap);
+    CHECK(ssi->SSI_chartBody == body);
+    CHECK(ssi->SSI_chunk == OptrToChunk(ss));
+    CHECK(ssi->SSI_styleArray != 0 && ssi->SSI_rowArray != 0);
+    CHECK(ssi->SSI_drawFlags == ifd.SIFD_drawFlags);
+    CHECK(ssi->SSI_maxRow == SSO_MAX_ROW && ssi->SSI_maxCol ==
+	  SSO_MAX_COLUMN);
+    CHECK(ssi->SSI_gstate != 0);
+    CHECK(ssi->SSI_flags & SF_IS_SYS_FOCUS);
+    CHECK(ssi->SSI_active.CR_row == 0 && ssi->SSI_active.CR_column == 0);
+    /* the visible range: 640 / 64 columns, 480 / 15 rows */
+    VAL(0, ssi->SSI_visible.CR_end.CR_row);
+    VAL(1, ssi->SSI_visible.CR_end.CR_column);
+    CHECK(ssi->SSI_visible.CR_start.CR_row == 0 &&
+	  ssi->SSI_visible.CR_start.CR_column == 0);
+    Unlock(ss);
+    {
+	ChartBodyInstance *cb;
+
+	(void) ObjLockObjBlock(OptrToHandle(body));
+	cb = (ChartBodyInstance *) ObjDerefVis(body);
+	CHECK(cb->CBI_notificationOD == ss);
+	CHECK(cb->CBI_notificationMessage == MSG_SPREADSHEET_DELETE_CHART);
+	Unlock(body);
+    }
+    CHECK(Type(0, 0) == 0xff);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_FILE() == vm);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(0) ==
+	  COLUMN_WIDTH_DEFAULT);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(0) ==
+	  ROW_HEIGHT_DEFAULT);
+}
+
+/* 2. numbers, text, formulas */
+static void Step2(void)
+{
+    char buf[80];
+    SpreadsheetInstance *ssi;
+    SSONotif *n;
+
+    CHECK(!Enter(0, 0, "12"));			/* A1 */
+    CHECK(Type(0, 0) == CT_CONSTANT);
+    CHECK(Val(0, 0) == V(12));
+    CHECK(!Enter(1, 0, "3.5"));			/* A2 */
+    CHECK(Val(1, 0) == 350);
+    CHECK(!Enter(2, 0, "-4"));			/* A3 */
+    CHECK(Val(2, 0) == V(-4));
+    CHECK(!Enter(0, 1, "Hello"));		/* B1 */
+    CHECK(Type(0, 1) == CT_TEXT);
+    Text(0, 1, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Hello"));
+    CHECK(!Enter(3, 0, "=A1+A2"));		/* A4 */
+    CHECK(Type(3, 0) == CT_FORMULA);
+    VAL(0, Val(3, 0));
+    CHECK(Val(3, 0) == 1550);
+    CHECK(!Enter(4, 0, "=SUM(A1:A3)"));		/* A5 */
+    VAL(1, Val(4, 0));
+    CHECK(Val(4, 0) == 1150);
+    CHECK(!Enter(5, 0, "=A1*A2-A3/2"));		/* A6: 42 + 2 */
+    CHECK(Val(5, 0) == V(44));
+    CHECK(!Enter(6, 0, "=AVG(A1:A3)"));	/* A7 */
+    VAL(2, Val(6, 0));
+    CHECK(Val(6, 0) == 383);
+    CHECK(!Enter(7, 0, "=MAX(A1:A3)-MIN(A1:A3)"));	/* A8 */
+    CHECK(Val(7, 0) == V(16));
+    CHECK(!Enter(8, 0, "=1/0"));		/* A9 */
+    VAL(3, Val(8, 0));
+    CHECK(Val(8, 0) == ERR_VALUE(CE_FLOAT_POS_INF));
+    CHECK(!Enter(0, 2, "=B1&\" world\""));	/* C1: text result */
+    Text(0, 2, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Hello world"));
+    CHECK(!Enter(1, 2, "=LENGTH(B1)"));		/* C2 */
+    CHECK(Val(1, 2) == V(5));
+    /* a bad formula: not entered, reported */
+    errorCount = 0;
+    CHECK(Enter(9, 0, "=A1+(") != 0);
+    VAL(4, errorCount);
+    VAL(5, lastError);
+    CHECK(errorCount == 1);
+    CHECK(Type(9, 0) == 0xff);
+    /* an empty text deletes the cell */
+    CHECK(!Enter(2, 3, "x"));
+    CHECK(Type(2, 3) == CT_TEXT);
+    CHECK(!Enter(2, 3, ""));
+    CHECK(Type(2, 3) == 0xff);
+    /* the edit bar shows the formula and the number */
+    EditText(3, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=A1 + A2"));
+    EditText(4, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=SUM(A1:A3)"));
+    EditText(1, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "3.5"));
+    EditText(0, 1, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Hello"));
+    /* the selection notification */
+    Select(1, 1, 3, 2);
+    n = Note(GWNT_SPREADSHEET_SELECTION_CHANGE);
+    {
+	NotifySSheetSelectionChange *s =
+	    (NotifySSheetSelectionChange *) n->N_data;
+
+	CHECK(n->N_count != 0 && !n->N_null);
+	CHECK(s->NSSSC_selection.CR_start.CR_row == 1 &&
+	      s->NSSSC_selection.CR_start.CR_column == 1 &&
+	      s->NSSSC_selection.CR_end.CR_row == 3 &&
+	      s->NSSSC_selection.CR_end.CR_column == 2);
+    }
+    ssi = SI();
+    CHECK(ssi->SSI_selected.CR_start.CR_row == 1 &&
+	  ssi->SSI_selected.CR_end.CR_column == 2);
+    CHECK(ssi->SSI_active.CR_row == 1 && ssi->SSI_active.CR_column == 1);
+    Unlock(ss);
+    /* move the active cell */
+    @call ss::MSG_SPREADSHEET_MOVE_ACTIVE_CELL(5, 4);
+    ssi = SI();
+    CHECK(ssi->SSI_active.CR_row == 5 && ssi->SSI_active.CR_column == 4);
+    Unlock(ss);
+    /* the extent of the data */
+    {
+	CellRange r;
+
+	@call ss::MSG_SPREADSHEET_GET_EXTENT(&r, SET_NO_EMPTY_CELLS);
+	VAL(6, r.CR_end.CR_row);
+	VAL(7, r.CR_end.CR_column);
+	CHECK(r.CR_start.CR_row == 0 && r.CR_start.CR_column == 0);
+	CHECK(r.CR_end.CR_row == 8 && r.CR_end.CR_column == 2);
+    }
+}
+
+/* 3. recalculation */
+static void Step3(void)
+{
+    SpreadsheetRecalcParams rp;
+
+    /* a precedent changed: the dependents follow */
+    CHECK(!Enter(0, 0, "20"));
+    VAL(0, Val(3, 0));
+    CHECK(Val(3, 0) == 2350);
+    CHECK(Val(4, 0) == 1950);
+    CHECK(Val(5, 0) == V(72));
+    /* a chain: D1 = A4 * 2, D2 = D1 + 1, D3 = D2 + D1 */
+    CHECK(!Enter(0, 3, "=A4*2"));
+    CHECK(!Enter(1, 3, "=D1+1"));
+    CHECK(!Enter(2, 3, "=D2+D1"));
+    CHECK(Val(2, 3) == 9500);
+    CHECK(!Enter(1, 0, "0.5"));
+    VAL(1, Val(2, 3));
+    CHECK(Val(3, 0) == 2050);
+    CHECK(Val(0, 3) == 4100);
+    CHECK(Val(1, 3) == 4200);
+    CHECK(Val(2, 3) == 8300);
+    /* a text where a number was: the formulas use 0 / an error */
+    CHECK(!Enter(1, 0, "abc"));
+    VAL(2, Val(3, 0));
+    CHECK(Val(3, 0) == ERR_VALUE(CE_TYPE));
+    /* (SUM takes no text: DerefCell's PSEE_WRONG_TYPE) */
+    CHECK(Val(4, 0) == ERR_VALUE(CE_TYPE));
+    CHECK(!Enter(1, 0, "0.5"));
+    CHECK(Val(3, 0) == 2050);
+    /* circular references */
+    CHECK(!Enter(10, 0, "=A12+1"));		/* A11 */
+    CHECK(!Enter(11, 0, "=A11+1"));		/* A12 */
+    VAL(3, Val(10, 0));
+    VAL(4, Val(11, 0));
+    /* the cells of the loop: CE_CIRC_DEPEND (RecalcDependents) */
+    CHECK(Val(11, 0) == ERR_VALUE(CE_CIRC_DEPEND));
+    CHECK(Val(10, 0) == ERR_VALUE(CE_CIRC_DEPEND));
+    CHECK(RecalcFlags(10, 0) == 0 && RecalcFlags(11, 0) == 0);
+    /* a cell referring to the loop: CE_CIRCULAR_REF (PC_DerefCell) */
+    CHECK(!Enter(13, 0, "=A11*2"));		/* A14 */
+    VAL(5, Val(13, 0));
+    CHECK(Val(13, 0) == ERR_VALUE(CE_CIRCULAR_REF));
+    CHECK(!Enter(12, 0, "=A13"));		/* A13: itself */
+    CHECK(Val(12, 0) == ERR_VALUE(CE_CIRC_DEPEND));
+    /* broken up: computed again */
+    CHECK(!Enter(11, 0, "5"));
+    CHECK(Val(10, 0) == V(6));
+    CHECK(Val(13, 0) == V(12));
+    CHECK(!Enter(12, 0, ""));
+    CHECK(!Enter(13, 0, ""));
+    /* manual recalculation */
+    @call ss::MSG_SPREADSHEET_GET_RECALC_PARAMS(&rp);
+    CHECK(!(rp.SRP_flags & SF_MANUAL_RECALC));
+    rp.SRP_flags |= SF_MANUAL_RECALC;
+    @call ss::MSG_SPREADSHEET_CHANGE_RECALC_PARAMS(&rp);
+    CHECK(!Enter(11, 0, "7"));
+    VAL(6, Val(10, 0));
+    CHECK(Val(10, 0) == V(6));			/* not yet */
+    @call ss::MSG_SPREADSHEET_RECALC();
+    VAL(7, Val(10, 0));
+    CHECK(Val(10, 0) == V(8));
+    rp.SRP_flags &= ~SF_MANUAL_RECALC;
+    @call ss::MSG_SPREADSHEET_CHANGE_RECALC_PARAMS(&rp);
+    @call ss::MSG_SPREADSHEET_GET_RECALC_PARAMS(&rp);
+    CHECK(!(rp.SRP_flags & SF_MANUAL_RECALC));
+    CHECK(!Enter(11, 0, "1"));
+    CHECK(Val(10, 0) == V(2));
+}
+
+/* the style of a cell */
+static void GetAttrs(word row, word column, CellAttrs *a)
+{
+    word t = Attrs(row, column);
+
+    memset(a, 0, sizeof(*a));
+    if (t == 0xffff)
+	return;
+    SpreadsheetGetStyleByToken(SI(), t, a);
+    Unlock(ss);
+}
+
+static word NumStyles(void)
+{
+    MemHandle mh;
+    word n;
+    SpreadsheetInstance *ssi = SI();
+    VMBlockHandle sa = ssi->SSI_styleArray;
+
+    Unlock(ss);
+    (void) VMLock(vm, sa, &mh);
+    n = ElementArrayGetUsedCount(ConstructOptr(mh, STYLE_ARRAY_CHUNK),
+				 0, NULL);
+    VMUnlock(mh);
+    return n;
+}
+
+/* 4. formats */
+static void Step4(void)
+{
+    CellAttrs a, b;
+    ColorQuad cq;
+    WWFixed ps;
+    word styles0, h0, t;
+    SSONotif *n;
+
+    styles0 = NumStyles();
+    VAL(0, styles0);
+    GetAttrs(0, 0, &a);
+    CHECK(Attrs(0, 0) == DEFAULT_STYLE_TOKEN);
+    CHECK(a.CA_font == SPREADSHEET_DEFAULT_FONT);
+    CHECK(a.CA_pointsize == SPREADSHEET_DEFAULT_POINTSIZE * 8);
+    CHECK(a.CA_format == FORMAT_ID_FIXED);
+    CHECK(a.CA_style == 0);
+    /* a number format for A1:A3 */
+    Select(0, 0, 2, 0);
+    @call ss::MSG_SPREADSHEET_SET_NUM_FORMAT(FORMAT_ID_CURRENCY);
+    GetAttrs(0, 0, &a);
+    CHECK(a.CA_format == FORMAT_ID_CURRENCY);
+    GetAttrs(2, 0, &b);
+    CHECK(b.CA_format == FORMAT_ID_CURRENCY);
+    CHECK(Attrs(0, 0) == Attrs(1, 0) && Attrs(1, 0) == Attrs(2, 0));
+    CHECK(Attrs(0, 0) != DEFAULT_STYLE_TOKEN);
+    CHECK(Attrs(3, 0) == DEFAULT_STYLE_TOKEN);
+    CHECK(NumStyles() == styles0 + 1);
+    /* the value stays */
+    CHECK(Val(0, 0) == V(20));
+    /* bold, 24 points, red, right justified for B1 */
+    Select(0, 1, 0, 1);
+    @call ss::MSG_VIS_TEXT_SET_TEXT_STYLE(0, 0, 0, TS_BOLD, 0, 0);
+    GetAttrs(0, 1, &a);
+    VAL(1, a.CA_style);
+    CHECK(a.CA_style == TS_BOLD);
+    h0 = @call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(0);
+    ps.WWF_int = 24;
+    ps.WWF_frac = 0;
+    @call ss::MSG_VIS_TEXT_SET_POINT_SIZE(ps, 0, 0);
+    GetAttrs(0, 1, &a);
+    CHECK(a.CA_pointsize == 24 * 8);
+    CHECK(a.CA_style == TS_BOLD);
+    t = @call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(0);
+    VAL(2, h0);
+    VAL(3, t);
+    CHECK(t > h0);			/* the row grew (automatic) */
+    cq.CQ_redOrIndex = C_RED;
+    cq.CQ_info = CF_INDEX;
+    cq.CQ_green = cq.CQ_blue = 0;
+    @call ss::MSG_VIS_TEXT_SET_COLOR(cq, 0, 0);
+    GetAttrs(0, 1, &a);
+    CHECK(a.CA_textAttrs.AI_color.CQ_redOrIndex == C_RED &&
+	  a.CA_textAttrs.AI_color.CQ_info == CF_INDEX);
+    cq.CQ_redOrIndex = C_YELLOW;
+    @call ss::MSG_VIS_TEXT_SET_CHAR_BG_COLOR(cq, 0, 0);
+    GetAttrs(0, 1, &a);
+    CHECK(a.CA_bkgrndAttrs.AI_color.CQ_redOrIndex == C_YELLOW);
+    @call ss::MSG_VIS_TEXT_SET_PARA_ATTRIBUTES(VTPAA_JUSTIFICATION,
+		J_RIGHT << VTPAA_JUSTIFICATION_OFFSET, 0, 0);
+    GetAttrs(0, 1, &a);
+    VAL(4, a.CA_info);
+    CHECK((a.CA_info & CI_JUSTIFICATION) == J_RIGHT);
+    @call ss::MSG_VIS_TEXT_SET_FONT_WEIGHT(FW_MAXIMUM, 0, 0);
+    GetAttrs(0, 1, &a);
+    CHECK(a.CA_fontWeight == FW_MAXIMUM);
+    /* the attributes notification */
+    n = Note(GWNT_SPREADSHEET_CELL_ATTR_CHANGE);
+    CHECK(n->N_count != 0);
+    /* borders around C2:D3 */
+    Select(1, 2, 2, 3);
+    @call ss::MSG_SPREADSHEET_SET_CELL_BORDERS(CBI_OUTLINE | CBI_LEFT |
+					       CBI_TOP | CBI_RIGHT |
+					       CBI_BOTTOM);
+    GetAttrs(1, 2, &a);
+    VAL(5, a.CA_border);
+    CHECK((a.CA_border & (CBI_LEFT | CBI_TOP)) == (CBI_LEFT | CBI_TOP));
+    CHECK(!(a.CA_border & CBI_BOTTOM));
+    GetAttrs(2, 3, &a);
+    CHECK((a.CA_border & (CBI_RIGHT | CBI_BOTTOM)) ==
+	  (CBI_RIGHT | CBI_BOTTOM));
+    /* a style used again: same token, one more reference */
+    Select(5, 4, 5, 4);			/* E6, empty */
+    @call ss::MSG_SPREADSHEET_SET_NUM_FORMAT(FORMAT_ID_CURRENCY);
+    CHECK(Type(5, 4) == CT_EMPTY);
+    CHECK(Attrs(5, 4) == Attrs(0, 0));
+    /* the column widths */
+    @call ss::MSG_SPREADSHEET_SET_COLUMN_WIDTH(104, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(1) == 104);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(2) ==
+	  COLUMN_WIDTH_DEFAULT);
+    Select(0, 4, 3, 5);
+    @call ss::MSG_SPREADSHEET_SET_COLUMN_WIDTH(40,
+				SPREADSHEET_ADDRESS_USE_SELECTION);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(4) == 40);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(5) == 40);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(6) ==
+	  COLUMN_WIDTH_DEFAULT);
+    @call ss::MSG_SPREADSHEET_CHANGE_COLUMN_WIDTH(8, 4);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(4) == 48);
+    n = Note(GWNT_SPREADSHEET_CELL_WIDTH_HEIGHT_CHANGE);
+    CHECK(n->N_count != 0);
+    /* the best fit of column B ("Hello" at 24 points, bold) */
+    @call ss::MSG_SPREADSHEET_SET_COLUMN_WIDTH(COLUMN_WIDTH_BEST_FIT, 1);
+    t = @call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(1);
+    VAL(6, t);
+    {
+	/* the text measured as the sheet does (the test has only the
+	 * Berkeley bitmap font: the width doesn't follow the size) */
+	GStateHandle g = GrCreateState(0);
+	word w;
+
+	GetAttrs(0, 1, &a);
+	GrSetFont(g, a.CA_font, MakeWWFixed(24));
+	GrSetTextStyle(g, a.CA_style, 0);
+	w = (word) (GrTextWidth(g, "Hello", 0) + CELL_INSET * 2);
+	GrDestroyState(g);
+	CHECK(t == ((w + 7) & ~7));
+    }
+    CHECK(!(t & 7));
+    @call ss::MSG_SPREADSHEET_SET_COLUMN_WIDTH(104, 1);
+    /* the row heights */
+    @call ss::MSG_SPREADSHEET_SET_ROW_HEIGHT(30, 5);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(5) == 30);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(6) ==
+	  ROW_HEIGHT_DEFAULT);
+    @call ss::MSG_SPREADSHEET_CHANGE_ROW_HEIGHT(5, 5);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(5) == 35);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(SSO_MAX_ROW + 1) ==
+	  0xffff);
+    {
+	RectDWord rd;
+	CellRange r;
+
+	r.CR_start.CR_row = 5;
+	r.CR_start.CR_column = 4;
+	r.CR_end.CR_row = 5;
+	r.CR_end.CR_column = 5;
+	@call ss::MSG_SPREADSHEET_GET_RANGE_BOUNDS(&r, &rd);
+	VAL(7, rd.RD_left);
+	CHECK(rd.RD_left == 64 + 104 + 64 + 64);
+	CHECK(rd.RD_right == rd.RD_left + 48 + 40);
+	CHECK(rd.RD_bottom - rd.RD_top == 35);
+	CHECK(rd.RD_top == (sdword) t - t + h0 * 0 +
+	      (sdword) @call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(0) +
+	      4 * ROW_HEIGHT_DEFAULT);
+    }
+    /* the format of a cell's contents for the edit bar */
+    {
+	char buf[40];
+
+	EditText(0, 0, buf, sizeof(buf));
+	CHECK(StrIs(buf, "20"));
+    }
+}
+
+/* the name parameters */
+static SpreadsheetNameParameters np;
+
+static void NameParams(const char *name, const char *def)
+{
+    word l = (word) LocalStringLength(name), d = (word)
+		LocalStringLength(def);
+
+    memset(&np, 0, sizeof(np));
+    memcpy(np.SNP_text, name, l + 1);
+    np.SNP_textLength = l;
+    memcpy(np.SNP_definition, def, d + 1);
+    np.SNP_defLength = d;
+}
+
+/* 5. names */
+static void Step5(void)
+{
+    GetNameInfo gni;
+    GetNumNamesInfo gnn;
+    word token, token2;
+    char buf[80];
+
+    @call ss::MSG_SPREADSHEET_GET_NAME_COUNT(&gnn);
+    CHECK(gnn.GNI_numDefinedNames == 0 && gnn.GNI_numUndefinedNames == 0);
+    /* Total = A1 + A3 (20 + -4); a name's relative references are
+     * relative to (NAME_ROW, its token), as in the asm: absolute ones */
+    NameParams("Total", "$A$1+$A$3");
+    @call ss::MSG_SPREADSHEET_VALIDATE_NAME(&gni,
+				(SpreadsheetNameParams *) &np);
+    CHECK(gni.GNI_entryNum != 0xffff);
+    @call ss::MSG_SPREADSHEET_ADD_NAME(&gni, (SpreadsheetNameParams *) &np);
+    VAL(0, gni.GNI_entryNum);
+    VAL(1, gni.GNI_numDefinedNames);
+    CHECK(gni.GNI_entryNum == 0);
+    CHECK(gni.GNI_numDefinedNames == 1 && gni.GNI_numUndefinedNames == 0);
+    token = gni.GNI_token;
+    /* the same name again */
+    @call ss::MSG_SPREADSHEET_ADD_NAME(&gni, (SpreadsheetNameParams *) &np);
+    CHECK(gni.GNI_entryNum == 0xffff);
+    CHECK(gni.GNI_numDefinedNames == PSEE_NAME_ALREADY_DEFINED);
+    @call ss::MSG_SPREADSHEET_VALIDATE_NAME(&gni,
+				(SpreadsheetNameParams *) &np);
+    CHECK(gni.GNI_entryNum == 0xffff);
+    /* a bad definition */
+    NameParams("Bad", "A1+");
+    @call ss::MSG_SPREADSHEET_ADD_NAME(&gni, (SpreadsheetNameParams *) &np);
+    CHECK(gni.GNI_entryNum == 0xffff);
+    CHECK(gni.GNI_numDefinedNames == PSEE_BAD_NAME_DEFINITION);
+    @call ss::MSG_SPREADSHEET_GET_NAME_COUNT(&gnn);
+    CHECK(gnn.GNI_numDefinedNames == 1);
+    /* used in a formula */
+    CHECK(!Enter(0, 5, "=Total*2"));		/* F1 */
+    VAL(2, Val(0, 5));
+    CHECK(Val(0, 5) == V(32));
+    EditText(0, 5, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=Total*2"));
+    /* the precedent changed: the name's dependents follow */
+    CHECK(!Enter(2, 0, "-10"));
+    CHECK(Val(0, 5) == V(20));
+    /* a name used before it is defined */
+    CHECK(!Enter(1, 5, "=Rate+1"));		/* F2 */
+    VAL(3, Val(1, 5));
+    @call ss::MSG_SPREADSHEET_GET_NAME_COUNT(&gnn);
+    VAL(4, gnn.GNI_numUndefinedNames);
+    CHECK(gnn.GNI_numUndefinedNames == 1);
+    CHECK(Val(1, 5) == ERR_VALUE(CE_NAME));
+    NameParams("Rate", "3");
+    @call ss::MSG_SPREADSHEET_ADD_NAME(&gni, (SpreadsheetNameParams *) &np);
+    CHECK(gni.GNI_entryNum != 0xffff);
+    token2 = gni.GNI_token;
+    @call ss::MSG_SPREADSHEET_GET_NAME_COUNT(&gnn);
+    CHECK(gnn.GNI_numDefinedNames == 2 && gnn.GNI_numUndefinedNames == 0);
+    VAL(5, Val(1, 5));
+    CHECK(Val(1, 5) == V(4));
+    /* the name's information */
+    memset(&np, 0, sizeof(np));
+    np.SNP_flags = NAF_BY_TOKEN | NAF_NAME | NAF_DEFINITION;
+    np.SNP_listEntry = token;
+    @call ss::MSG_SPREADSHEET_GET_NAME_INFO((SpreadsheetNameParams *) &np);
+    CHECK(np.SNP_token == token);
+    CHECK(StrIs((const char *) np.SNP_text, "Total"));
+    CHECK(np.SNP_textLength == 5);
+    CHECK(StrIs((const char *) np.SNP_definition, "$A$1 + $A$3"));
+    /* renamed and redefined: the formula shows the new name */
+    NameParams("Sum2", "$A$1*2");
+    np.SNP_flags = NAF_BY_TOKEN;
+    np.SNP_listEntry = token;
+    @call ss::MSG_SPREADSHEET_CHANGE_NAME(&gni,
+				(SpreadsheetNameParams *) &np);
+    VAL(6, gni.GNI_entryNum);
+    CHECK(gni.GNI_entryNum != 0xffff);
+    EditText(0, 5, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=Sum2*2"));
+    VAL(7, Val(0, 5));
+    CHECK(Val(0, 5) == V(80));
+    /* deleted while F2 refers to it: it stays, undefined, and F2 gets
+     * the error */
+    memset(&np, 0, sizeof(np));
+    np.SNP_flags = NAF_BY_TOKEN;
+    np.SNP_listEntry = token2;
+    @call ss::MSG_SPREADSHEET_DELETE_NAME(&gni,
+				(SpreadsheetNameParams *) &np);
+    @call ss::MSG_SPREADSHEET_GET_NAME_COUNT(&gnn);
+    CHECK(gnn.GNI_numDefinedNames == 1);
+    CHECK(gnn.GNI_numUndefinedNames == 1);
+    CHECK(Val(1, 5) == ERR_VALUE(CE_NAME));
+}
+
+/* 6. rows and columns */
+static void Step6(void)
+{
+    char buf[80];
+    sdword a4, a5, d3;
+
+    a4 = Val(3, 0);
+    a5 = Val(4, 0);
+    d3 = Val(2, 3);
+    /* a row inserted before row 2 */
+    Select(1, 0, 1, SSO_MAX_COLUMN);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(SIF_COMPLETE);
+    /* (an empty cell: it holds the dependency of the sum's range) */
+    CHECK(Type(1, 0) == CT_EMPTY);
+    CHECK(Val(2, 0) == 50);			/* A2 -> A3 */
+    CHECK(Val(4, 0) == a4);			/* A4 -> A5 */
+    EditText(4, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=A1 + A3"));
+    EditText(5, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=SUM(A1:A4)"));
+    CHECK(Val(5, 0) == a5);
+    EditText(0, 3, buf, sizeof(buf));		/* D1 = A5*2 */
+    CHECK(StrIs(buf, "=A5*2"));
+    CHECK(Val(3, 3) == d3);			/* D3 -> D4 */
+    /* the new row is in the sum */
+    CHECK(!Enter(1, 0, "1"));
+    CHECK(Val(5, 0) == a5 + 100);
+    /* deleted again */
+    Select(1, 0, 1, SSO_MAX_COLUMN);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(SIF_COMPLETE | SIF_DELETE);
+    CHECK(Val(1, 0) == 50);
+    EditText(3, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=A1 + A2"));
+    CHECK(Val(4, 0) == a5);
+    CHECK(Val(2, 3) == d3);
+    /* a column inserted before column B */
+    Select(0, 1, SSO_MAX_ROW, 1);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(SIF_COMPLETE | SIF_COLUMNS);
+    CHECK(Type(0, 1) == 0xff);
+    CHECK(Type(0, 2) == CT_TEXT);		/* B1 -> C1 */
+    EditText(0, 3, buf, sizeof(buf));		/* C1 -> D1 */
+    CHECK(StrIs(buf, "=C1 & \" world\"") || StrIs(buf, "=C1&\" world\""));
+    Text(0, 3, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Hello world"));
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(2) == 104);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(1) ==
+	  COLUMN_WIDTH_DEFAULT);
+    /* a reference into the deleted column */
+    CHECK(!Enter(5, 6, "=B1+1"));		/* G6 */
+    Select(0, 1, SSO_MAX_ROW, 1);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(SIF_COMPLETE | SIF_COLUMNS |
+					   SIF_DELETE);
+    CHECK(Type(0, 1) == CT_TEXT);
+    Text(0, 2, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Hello world"));
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(1) == 104);
+    /* G6 -> F6 lost its reference */
+    VAL(0, Val(5, 5));
+    VAL(1, Type(5, 5));
+    CHECK(Type(5, 5) == CT_FORMULA);
+    CHECK(Val(5, 5) == ERR_VALUE(CE_REF_OUT_OF_RANGE));
+    CHECK(!Enter(5, 5, ""));
+    /* partial insert: cells shifted down in A only */
+    Select(10, 0, 10, 0);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(0);
+    VAL(2, Val(11, 0));
+    VAL(3, Val(12, 0));
+    CHECK(Type(10, 0) == 0xff);
+    CHECK(Type(11, 0) == CT_FORMULA);		/* A11 -> A12 */
+    CHECK(Val(12, 0) == V(1));			/* A12 -> A13 */
+    EditText(11, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=A13 + 1"));
+    Select(10, 0, 10, 0);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(SIF_DELETE);
+    EditText(10, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=A12 + 1"));
+    CHECK(Val(10, 0) == V(2));
+}
+
+/* a number as text (for Enter) */
+static void IntText(sdword n, char *buf)
+{
+    char tmp[12];
+    word i = 0, j = 0;
+    dword u = (dword) (n < 0 ? -n : n);
+
+    do {
+	tmp[i++] = (char) ('0' + u % 10);
+	u /= 10;
+    } while (u);
+    if (n < 0)
+	buf[j++] = '-';
+    while (i)
+	buf[j++] = tmp[--i];
+    buf[j] = 0;
+}
+
+static CellRange Range(word r1, word c1, word r2, word c2)
+{
+    CellRange r;
+
+    r.CR_start.CR_row = r1;
+    r.CR_start.CR_column = c1;
+    r.CR_end.CR_row = r2;
+    r.CR_end.CR_column = c2;
+    return r;
+}
+
+/* the misc data of the edit bar notification of a cell */
+static word EditMisc(word row, word column)
+{
+    SSONotif *n;
+
+    Select(row, column, row, column);
+    n = Note(GWNT_SPREADSHEET_EDIT_BAR_CHANGE);
+    return ((NotifySSheetEditBarChange *) n->N_data)->NSSEBC_miscData;
+}
+
+/* 7. clearing and protection (column H, rows 21-23) */
+static void Step7(void)
+{
+    CHECK(!Enter(20, 7, "1"));
+    CHECK(!Enter(21, 7, "2"));
+    CHECK(!Enter(22, 7, "=H21+H22"));
+    CHECK(Val(22, 7) == V(3));
+    Select(20, 7, 20, 7);
+    @call ss::MSG_SPREADSHEET_SET_NUM_FORMAT(FORMAT_ID_PERCENTAGE);
+    CHECK(Attrs(20, 7) != DEFAULT_STYLE_TOKEN);
+    /* the data only: H21 keeps its style (and its dependents) */
+    Select(20, 7, 21, 7);
+    @call ss::MSG_SPREADSHEET_CLEAR_SELECTED(SCF_CLEAR_DATA);
+    VAL(0, Type(20, 7));
+    VAL(1, Type(21, 7));
+    CHECK(Type(20, 7) == CT_EMPTY);
+    CHECK(Attrs(20, 7) != DEFAULT_STYLE_TOKEN);
+    CHECK(Type(21, 7) == CT_EMPTY);	/* (it has a dependent) */
+    CHECK(Val(22, 7) == V(0));
+    /* the attributes */
+    Select(20, 7, 20, 7);
+    @call ss::MSG_SPREADSHEET_CLEAR_SELECTED(SCF_CLEAR_ATTRIBUTES);
+    CHECK(Attrs(20, 7) == DEFAULT_STYLE_TOKEN);
+    CHECK(!Enter(20, 7, "4"));
+    CHECK(!Enter(21, 7, "5"));
+    CHECK(Val(22, 7) == V(9));
+    /* everything of a cell without dependents: it goes */
+    CHECK(!Enter(23, 7, "x"));
+    Select(23, 7, 23, 7);
+    @call ss::MSG_SPREADSHEET_CLEAR_SELECTED(SCF_CLEAR_ATTRIBUTES |
+					     SCF_CLEAR_DATA |
+					     SCF_CLEAR_NOTES);
+    CHECK(Type(23, 7) == 0xff);
+    /* protection */
+    CHECK(!(EditMisc(20, 7) & SSEBCMD_PROTECTION));
+    Select(20, 7, 22, 7);
+    @call ss::MSG_SPREADSHEET_PROTECT_RANGE(SPO_SELECTED_CELLS);
+    CHECK(RecalcFlags(20, 7) & CRF_PROTECTION);
+    CHECK(RecalcFlags(22, 7) & CRF_PROTECTION);
+    CHECK(!(RecalcFlags(0, 0) & CRF_PROTECTION));
+    CHECK(@call ss::MSG_SPREADSHEET_CHECK_PROTECTED_CELLS(
+				Range(19, 6, 21, 7)));
+    CHECK(!@call ss::MSG_SPREADSHEET_CHECK_PROTECTED_CELLS(
+				Range(19, 8, 30, 9)));
+    CHECK(EditMisc(21, 7) & SSEBCMD_PROTECTION);
+    /* (a protected cell still recalculates) */
+    CHECK(Val(22, 7) == V(9));
+    /* the insert check sees no data to lose below */
+    CHECK(@call ss::MSG_SPREADSHEET_CHECK_INSERT_SPACE(SIF_COMPLETE) ==
+	  SISE_NO_ERROR);
+    Select(20, 7, 22, 7);
+    @call ss::MSG_SPREADSHEET_UNPROTECT_RANGE(SPO_SELECTED_CELLS);
+    CHECK(!(RecalcFlags(20, 7) & CRF_PROTECTION));
+    CHECK(!(RecalcFlags(22, 7) & CRF_PROTECTION));
+    CHECK(!@call ss::MSG_SPREADSHEET_CHECK_PROTECTED_CELLS(
+				Range(19, 6, 21, 7)));
+    CHECK(!(EditMisc(21, 7) & SSEBCMD_PROTECTION));
+}
+
+/* the notes enumerated */
+static word enumCount;
+static word enumRows[8], enumCols[8];
+static char enumText[8][16];
+
+static Boolean _pascal NoteCB(word row, word column, const TCHAR *text,
+			      optr sheet, void *data)
+{
+    (void) data;
+    if (sheet == ss && enumCount < 8) {
+	word i;
+
+	enumRows[enumCount] = row;
+	enumCols[enumCount] = column;
+	for (i = 0; i < 15 && text[i]; i++)
+	    enumText[enumCount][i] = (char) text[i];
+	enumText[enumCount][i] = 0;
+    }
+    enumCount++;
+    return FALSE;
+}
+
+/* the note of a cell into buf; its length */
+static word GetNote(word row, word column, char *buf, word size)
+{
+    GetNoteInfo gni;
+    word i = 0;
+    char *p;
+
+    @call ss::MSG_SPREADSHEET_GET_NOTE(&gni, row, column);
+    p = MemLock(gni.GNI_blockHandle);
+    if (gni.GNI_textSize)
+	for (i = 0; i + 1 < size && p[i]; i++)
+	    buf[i] = p[i];
+    buf[i] = 0;
+    MemFree(gni.GNI_blockHandle);
+    return gni.GNI_textSize;
+}
+
+/* 8. notes (column I, H) */
+static void Step8(void)
+{
+    char buf[40];
+    SSONotif *n;
+    word c0;
+    word d0 = displayCount;
+
+    /* a note where there is no cell: an empty cell for it */
+    CHECK(Type(20, 8) == 0xff);
+    @call ss::MSG_SPREADSHEET_SET_NOTE(TextBlock("First note"), 20, 8);
+    CHECK(Type(20, 8) == CT_EMPTY);
+    CHECK(GetNote(20, 8, buf, sizeof(buf)) == 10);
+    CHECK(StrIs(buf, "First note"));
+    /* on a formula cell */
+    @call ss::MSG_SPREADSHEET_SET_NOTE(TextBlock("Sum here"), 22, 7);
+    CHECK(Type(22, 7) == CT_FORMULA);
+    CHECK(GetNote(22, 7, buf, sizeof(buf)) == 8);
+    CHECK(StrIs(buf, "Sum here"));
+    /* for the active cell: the notes notification has its text (an
+     * identical status is not sent again: the GCN list) */
+    Select(23, 8, 23, 8);
+    n = Note(GWNT_SPREADSHEET_CELL_NOTES_CHANGE);
+    c0 = n->N_count;
+    @call ss::MSG_SPREADSHEET_SET_NOTE_FOR_ACTIVE_CELL(TextBlock("Active"));
+    CHECK(GetNote(23, 8, buf, sizeof(buf)) == 6);
+    CHECK(StrIs(buf, "Active"));
+    VAL(1, n->N_count - c0);
+    CHECK(n->N_count == c0 + 1);
+    CHECK(StrIs((const char *) n->N_data, "Active"));
+    {
+	GetNoteInfo gni;
+	char *p;
+
+	@call ss::MSG_SPREADSHEET_GET_NOTE_FOR_ACTIVE_CELL(&gni);
+	CHECK(gni.GNI_textSize == 6);
+	p = MemLock(gni.GNI_blockHandle);
+	CHECK(StrIs(p, "Active"));
+	MemFree(gni.GNI_blockHandle);
+    }
+    /* no note */
+    CHECK(GetNote(0, 0, buf, sizeof(buf)) == 0 && buf[0] == 0);
+    CHECK(GetNote(100, 100, buf, sizeof(buf)) == 0);
+    /* all the notes, in row order */
+    enumCount = 0;
+    @call ss::MSG_SPREADSHEET_NOTES_ENUM(NoteCB, NULL);
+    VAL(0, enumCount);
+    CHECK(enumCount == 3);
+    CHECK(enumRows[0] == 20 && enumCols[0] == 8 &&
+	  StrIs(enumText[0], "First note"));
+    CHECK(enumRows[1] == 22 && enumCols[1] == 7 &&
+	  StrIs(enumText[1], "Sum here"));
+    CHECK(enumRows[2] == 23 && enumCols[2] == 8);
+    /* replaced */
+    @call ss::MSG_SPREADSHEET_SET_NOTE(TextBlock("Changed"), 20, 8);
+    CHECK(GetNote(20, 8, buf, sizeof(buf)) == 7 && StrIs(buf, "Changed"));
+    /* deleted: the empty cell goes with it */
+    @call ss::MSG_SPREADSHEET_SET_NOTE(0, 23, 8);
+    CHECK(GetNote(23, 8, buf, sizeof(buf)) == 0);
+    CHECK(Type(23, 8) == 0xff);
+    /* (an empty text deletes too) */
+    @call ss::MSG_SPREADSHEET_SET_NOTE(TextBlock(""), 22, 7);
+    CHECK(GetNote(22, 7, buf, sizeof(buf)) == 0);
+    CHECK(Type(22, 7) == CT_FORMULA);
+    @call ss::MSG_SPREADSHEET_SET_NOTE(TextBlock("Sum here"), 22, 7);
+    enumCount = 0;
+    @call ss::MSG_SPREADSHEET_NOTES_ENUM(NoteCB, NULL);
+    CHECK(enumCount == 2);
+    /* the edit bar notification tells there is a note */
+    {
+	SSONotif *e;
+
+	Select(20, 8, 20, 8);
+	e = Note(GWNT_SPREADSHEET_ACTIVE_CELL_CHANGE);
+	CHECK(e->N_count != 0);
+    }
+    CHECK(displayCount == d0);
+}
+
+static Boolean HasFormat(ClipboardItemFormat f)
+{
+    ClipboardQueryArgs qa;
+    Boolean has;
+
+    ClipboardQueryItem(0, &qa);
+    if (!qa.CQA_numFormats)
+	return FALSE;
+    /* (FALSE: the format is there) */
+    has = !ClipboardTestItemFormat(qa.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, f));
+    ClipboardDoneWithItem(qa.CQA_header);
+    return has;
+}
+
+/* 9. the clipboard (J, K) */
+static void Step9(void)
+{
+    char buf[40];
+    SpreadsheetInstance *ssi;
+
+    CHECK(!Enter(20, 9, "10"));
+    CHECK(!Enter(21, 9, "=J21*2"));
+    CHECK(!Enter(22, 9, "abc"));
+    CHECK(!Enter(23, 9, "=$A$1+J21"));
+    CHECK(Val(23, 9) == V(30));
+    Select(20, 9, 23, 9);
+    @call ss::MSG_META_CLIPBOARD_COPY();
+    CHECK(HasFormat(CIF_SPREADSHEET));
+    CHECK(HasFormat(CIF_TEXT));
+    /* the source is still there */
+    CHECK(Val(20, 9) == V(10) && Type(22, 9) == CT_TEXT);
+    /* pasted at K26: the relative reference moves, the absolute not */
+    Select(25, 10, 25, 10);
+    @call ss::MSG_META_CLIPBOARD_PASTE();
+    VAL(0, Type(25, 10));
+    VAL(1, (word) Val(25, 10));
+    CHECK(Val(25, 10) == V(10));
+    CHECK(Type(26, 10) == CT_FORMULA);
+    CHECK(Val(26, 10) == V(20));
+    EditText(26, 10, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=K26*2"));
+    Text(27, 10, buf, sizeof(buf));
+    CHECK(StrIs(buf, "abc"));
+    EditText(28, 10, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=$A$1 + K26"));
+    CHECK(Val(28, 10) == V(30));
+    /* the pasted cells depend on each other */
+    CHECK(!Enter(25, 10, "7"));
+    CHECK(Val(26, 10) == V(14));
+    CHECK(Val(28, 10) == V(27));
+    /* pasted into a 2x1 selection of 8 rows: twice */
+    Select(30, 10, 37, 10);
+    @call ss::MSG_META_CLIPBOARD_PASTE();
+    ssi = SI();
+    VAL(2, ssi->SSI_selected.CR_end.CR_row);
+    Unlock(ss);
+    CHECK(Val(30, 10) == V(10) && Val(34, 10) == V(10));
+    CHECK(Val(35, 10) == V(20));
+    EditText(35, 10, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=K35*2"));
+    /* cut: the source goes */
+    Select(20, 9, 23, 9);
+    @call ss::MSG_META_CLIPBOARD_CUT();
+    VAL(3, Type(20, 9));
+    CHECK(Type(20, 9) == 0xff && Type(21, 9) == 0xff);
+    CHECK(Type(22, 9) == 0xff && Type(23, 9) == 0xff);
+    CHECK(HasFormat(CIF_SPREADSHEET));
+    Select(40, 9, 40, 9);
+    @call ss::MSG_META_CLIPBOARD_PASTE();
+    CHECK(Val(40, 9) == V(10));
+    CHECK(Val(41, 9) == V(20));
+    EditText(41, 9, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=J41*2"));
+    Text(42, 9, buf, sizeof(buf));
+    CHECK(StrIs(buf, "abc"));
+    CHECK(Val(43, 9) == V(30));
+    /* and again (the item stays on the clipboard) */
+    Select(40, 12, 40, 12);
+    @call ss::MSG_META_CLIPBOARD_PASTE();
+    CHECK(Val(41, 12) == V(20));
+}
+
+/* the step of a series */
+static void Step(SpreadsheetSeriesFillParams *p, word type, word flags,
+		 sword num, word den)
+{
+    memset(p, 0, sizeof(*p));
+    p->SRP_type = (byte) type;
+    p->SRP_flags = (byte) flags;
+    FloatWordToFloat((word) (num < 0 ? -num : num));
+    if (num < 0)
+	FloatNegate();
+    if (den != 1) {
+	FloatWordToFloat(den);
+	FloatDivide();
+    }
+    (void) FloatPopNumber(&p->SRP_stepValue);
+}
+
+/* a date's number */
+static sdword DateNum(word y, byte m, byte d)
+{
+    FloatNum f;
+
+    (void) FloatGetDateNumber(y, m, d);
+    (void) FloatPopNumber(&f);
+    return F100(&f) / 100;
+}
+
+/* 10. fill (columns L-T, rows 21-31) */
+static void Step10(void)
+{
+    SpreadsheetSeriesFillParams p;
+    char buf[40];
+    sdword d;
+    word i;
+
+    /* down: the first row copied */
+    CHECK(!Enter(20, 11, "5"));
+    CHECK(!Enter(20, 12, "=L21*2"));
+    Select(20, 11, 23, 12);
+    @call ss::MSG_SPREADSHEET_FILL_RANGE(SSFF_ROWS);
+    for (i = 21; i <= 23; i++) {
+	CHECK(Val(i, 11) == V(5));
+	CHECK(Val(i, 12) == V(10));
+    }
+    EditText(22, 12, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=L23*2"));
+    /* right: the first column copied */
+    CHECK(!Enter(25, 11, "abc"));
+    Select(25, 11, 25, 14);
+    @call ss::MSG_SPREADSHEET_FILL_RANGE(0);
+    Text(25, 14, buf, sizeof(buf));
+    CHECK(StrIs(buf, "abc"));
+    CHECK(Type(26, 11) == 0xff);
+    /* a series right by 2 */
+    CHECK(!Enter(27, 11, "1"));
+    Select(27, 11, 27, 15);
+    Step(&p, SSFT_NUMBER, 0, 2, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NO_ERROR);
+    for (i = 0; i < 5; i++)
+	CHECK(Val(27, 11 + i) == V(1 + 2 * i));
+    /* geometric by 3 */
+    CHECK(!Enter(28, 11, "1"));
+    Select(28, 11, 28, 14);
+    Step(&p, SSFT_NUMBER, SSFF_GEOMETRIC, 3, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NO_ERROR);
+    CHECK(Val(28, 12) == V(3) && Val(28, 13) == V(9) &&
+	  Val(28, 14) == V(27));
+    /* down by -2.5 */
+    CHECK(!Enter(30, 17, "10"));
+    Select(30, 17, 34, 17);
+    Step(&p, SSFT_NUMBER, SSFF_ROWS, -5, 2);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NO_ERROR);
+    VAL(0, (word) Val(31, 17));
+    CHECK(Val(31, 17) == 750 && Val(32, 17) == V(5) &&
+	  Val(34, 17) == V(0));
+    /* from a formula's value */
+    CHECK(!Enter(36, 17, "=2*3"));
+    Select(36, 17, 38, 17);
+    Step(&p, SSFT_NUMBER, SSFF_ROWS, 1, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NO_ERROR);
+    CHECK(Val(37, 17) == V(7) && Val(38, 17) == V(8));
+    /* dates: the first cell must be a date */
+    Select(27, 11, 27, 13);
+    Step(&p, SSFT_DAY, 0, 1, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NOT_DATE_NUMBER);
+    CHECK(Val(27, 12) == V(3));
+    Step(&p, SSFT_DAY, 0, 100, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) ==
+	  SFE_DATE_STEP_TOO_LARGE);
+    /* by month from Jan 31 2026 */
+    d = DateNum(2026, 1, 31);
+    VAL(1, (word) d);
+    IntText(d, buf);
+    CHECK(!Enter(29, 11, buf));
+    Select(29, 11, 29, 11);
+    @call ss::MSG_SPREADSHEET_SET_NUM_FORMAT(FORMAT_ID_DATE_SHORT);
+    Select(29, 11, 29, 14);
+    Step(&p, SSFT_MONTH, 0, 1, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NO_ERROR);
+    VAL(2, (word) (Val(29, 12) / 100 - d));
+    VAL(3, (word) (Val(29, 13) / 100 - d));
+    CHECK(Val(29, 12) == V(DateNum(2026, 2, 28)));
+    /* (the day of the first cell is kept: Mar 31) */
+    CHECK(Val(29, 13) == V(DateNum(2026, 3, 31)));
+    /* the filled cells have the date format too */
+    CHECK(Attrs(29, 12) == Attrs(29, 11));
+    /* by weekday from Friday Jan 30 2026 */
+    d = DateNum(2026, 1, 30);
+    IntText(d, buf);
+    CHECK(!Enter(30, 11, buf));
+    Select(30, 11, 30, 11);
+    @call ss::MSG_SPREADSHEET_SET_NUM_FORMAT(FORMAT_ID_DATE_SHORT);
+    Select(30, 11, 30, 13);
+    Step(&p, SSFT_WEEKDAY, 0, 1, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NO_ERROR);
+    VAL(4, (word) (Val(30, 12) / 100 - d));
+    VAL(5, (word) (Val(30, 13) / 100 - d));
+    CHECK(Val(30, 12) == V(d + 3));		/* Monday */
+    CHECK(Val(30, 13) == V(d + 4));
+    /* by year from text that is a date */
+    CHECK(!Enter(31, 11, "3/1/2024"));
+    VAL(6, Type(31, 11));
+    Select(31, 11, 31, 12);
+    Step(&p, SSFT_YEAR, 0, 1, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_FILL_SERIES(&p) == SFE_NO_ERROR);
+    Text(31, 12, buf, sizeof(buf));
+    CHECK(Type(31, 12) == CT_TEXT);
+    CHECK(StrIs(buf, "3/1/2025") || StrIs(buf, "3/1/25"));
+}
+
+/* 11. sort (columns R-T, rows 41-45) */
+static void Step11(void)
+{
+    static const char *const nums[] = { "3", "1", "5", "2", "4" };
+    static const char *const names[] = { "c", "A", "e", "B", "d" };
+    char buf[8];
+    word i, r;
+
+    for (i = 0; i < 5; i++) {
+	CHECK(!Enter(40 + i, 17, nums[i]));
+	CHECK(!Enter(40 + i, 18, names[i]));
+    }
+    CHECK(!Enter(40, 19, "=R41*10"));		/* outside the range */
+    CHECK(!Enter(45, 17, "=SUM(R41:R45)"));
+    /* the rows by column R, ascending */
+    Select(40, 17, 44, 18);
+    r = @call ss::MSG_SPREADSHEET_SORT_RANGE(RSF_SORT_ROWS |
+					     RSF_SORT_ASCENDING);
+    VAL(0, r);
+    VAL(1, (word) Val(40, 17));
+    VAL(2, (word) Val(41, 17));
+    for (i = 0; i < 5; i++)
+	CHECK(Val(40 + i, 17) == V(i + 1));
+    /* the rows moved whole */
+    Text(40, 18, buf, sizeof(buf));
+    CHECK(StrIs(buf, "A"));
+    Text(44, 18, buf, sizeof(buf));
+    CHECK(StrIs(buf, "e"));
+    /* the dependents see the new values */
+    CHECK(Val(40, 19) == V(10));
+    CHECK(Val(45, 17) == V(15));
+    /* descending by column S (the active cell's), ignoring case */
+    Select(40, 17, 44, 18);
+    @call ss::MSG_SPREADSHEET_MOVE_ACTIVE_CELL(40, 18);
+    (void) @call ss::MSG_SPREADSHEET_SORT_RANGE(RSF_SORT_ROWS |
+						RSF_IGNORE_CASE);
+    Text(40, 18, buf, sizeof(buf));
+    VAL(3, buf[0]);
+    CHECK(StrIs(buf, "e"));
+    Text(41, 18, buf, sizeof(buf));
+    CHECK(StrIs(buf, "d"));
+    Text(44, 18, buf, sizeof(buf));
+    CHECK(StrIs(buf, "A"));
+    CHECK(Val(40, 17) == V(5) && Val(44, 17) == V(1));
+    CHECK(Val(40, 19) == V(50));
+    /* case: upper case first (ascending, not ignoring it) */
+    Select(40, 17, 44, 18);
+    @call ss::MSG_SPREADSHEET_MOVE_ACTIVE_CELL(40, 18);
+    (void) @call ss::MSG_SPREADSHEET_SORT_RANGE(RSF_SORT_ROWS |
+						RSF_SORT_ASCENDING);
+    Text(40, 18, buf, sizeof(buf));
+    VAL(4, buf[0]);
+    Text(42, 18, buf, sizeof(buf));
+    VAL(5, buf[0]);
+    /* columns: a row sorted */
+    CHECK(!Enter(47, 17, "9"));
+    CHECK(!Enter(47, 18, "7"));
+    CHECK(!Enter(47, 19, "8"));
+    Select(47, 17, 47, 19);
+    (void) @call ss::MSG_SPREADSHEET_SORT_RANGE(RSF_SORT_ASCENDING);
+    VAL(6, (word) Val(47, 17));
+    CHECK(Val(47, 17) == V(7) && Val(47, 18) == V(8) &&
+	  Val(47, 19) == V(9));
+    /* nothing selected with data */
+    Select(60, 60, 62, 60);
+    VAL(7, @call ss::MSG_SPREADSHEET_SORT_RANGE(RSF_SORT_ASCENDING));
+}
+
+/* a search (from the top: no wrap question) */
+static void Search(const char *str, byte params)
+{
+    word l = (word) LocalStringLength(str);
+    MemHandle mh;
+    SearchReplaceStruct *srs;
+
+    mh = MemAlloc(sizeof(SearchReplaceStruct) + l + 1, HF_SHARABLE,
+		  HAF_LOCK | HAF_ZERO_INIT);
+    srs = MemDeref(mh);
+    srs->searchSize = l + 1;
+    srs->replaceSize = 0;
+    srs->params = params;
+    srs->replyObject = @SSONote;
+    srs->replyMsg = 0;
+    memcpy((char *) (srs + 1), str, l + 1);
+    MemUnlock(mh);
+    @call ss::MSG_SEARCH(mh);
+}
+
+static void Active(word *row, word *col)
+{
+    SpreadsheetInstance *ssi = SI();
+
+    *row = ssi->SSI_active.CR_row;
+    *col = ssi->SSI_active.CR_column;
+    Unlock(ss);
+}
+
+/* 12. search */
+static void Step12(void)
+{
+    word r, c, d0;
+
+    Select(0, 0, 0, 0);
+    /* a formula (as the edit bar shows it) */
+    Search("world", SO_START_FROM_TOP | SO_PARTIAL_WORD);
+    Active(&r, &c);
+    VAL(0, r);
+    VAL(1, c);
+    CHECK(r == 0 && c == 2);
+    /* the next one, forward */
+    Search("abc", SO_START_FROM_TOP);
+    Active(&r, &c);
+    VAL(2, r);
+    VAL(3, c);
+    CHECK(r == 25 && c == 11);
+    Search("abc", 0);
+    Active(&r, &c);
+    CHECK(r == 25 && c == 12);
+    /* case */
+    Search("ABC", SO_START_FROM_TOP);
+    Active(&r, &c);
+    CHECK(r == 0 && c == 0);			/* not found */
+    Search("ABC", SO_START_FROM_TOP | SO_IGNORE_CASE);
+    Active(&r, &c);
+    CHECK(r == 25 && c == 11);
+    /* a whole word only */
+    Search("wor", SO_START_FROM_TOP);
+    Active(&r, &c);
+    CHECK(r == 0 && c == 0);
+    /* backward from the bottom */
+    Select(50, 0, 50, 0);
+    Search("abc", SO_BACKWARD_SEARCH);
+    Active(&r, &c);
+    VAL(4, r);
+    VAL(5, c);
+    CHECK(r == 42 && c == 12);		/* (the second paste) */
+    /* in a note: shown */
+    d0 = displayCount;
+    Search("Changed", SO_START_FROM_TOP);
+    Active(&r, &c);
+    VAL(6, r);
+    CHECK(r == 20 && c == 8);
+    CHECK(displayCount == d0 + 1);
+    CHECK(displayData & SDCF_NOTE_EXISTS);
+    CHECK(displayData & SDCF_CELL_EXISTS);
+    CHECK((displayData >> 8) == CT_EMPTY);
+    /* not found */
+    Search("nowhere", SO_START_FROM_TOP | SO_PARTIAL_WORD);
+    Active(&r, &c);
+    CHECK(r == 0 && c == 0);
+}
+
+/* (GrGetPoint of the 24-bit bitmap: blue in the high byte) */
+#define YELLOW	0x55ffffUL
+#define RED	0x0000aaUL
+
+/* the rectangle of a cell in the canvas (the sheet at 0,0) */
+static void CellRect(word row, word column, Rectangle *r)
+{
+    RectDWord rd;
+    CellRange cr = Range(row, column, row, column);
+
+    @call ss::MSG_SPREADSHEET_GET_RANGE_BOUNDS(&cr, &rd);
+    r->R_left = (sword) rd.RD_left;
+    r->R_top = (sword) rd.RD_top;
+    r->R_right = (sword) rd.RD_right - 1;
+    r->R_bottom = (sword) rd.RD_bottom - 1;
+}
+
+static word CountIn(GStateHandle g, const Rectangle *r, dword color)
+{
+    return Count(g, r->R_left, r->R_top, r->R_right, r->R_bottom, color);
+}
+
+static word CountNotIn(GStateHandle g, const Rectangle *r, dword color)
+{
+    return CountNot(g, r->R_left, r->R_top, r->R_right, r->R_bottom,
+		    color);
+}
+
+/* 13. drawing */
+static void Step13(void)
+{
+    GStateHandle g;
+    SpreadsheetInstance *ssi;
+    Rectangle b1, a1, a4, h8, i21, c2, g2;
+    word y, b, n, gridH8, a4n, i21n;
+
+    CellRect(0, 1, &b1);
+    CellRect(0, 0, &a1);
+    CellRect(3, 0, &a4);
+    CellRect(7, 7, &h8);
+    CellRect(20, 8, &i21);
+    CellRect(1, 2, &c2);
+    CellRect(1, 6, &g2);
+    CHECK(b1.R_left == 64 && b1.R_right == 167 && b1.R_bottom == 29);
+    CHECK(a4.R_top == 30 + 15 + 15 && a4.R_bottom == 74);
+    g = Canvas();
+    /* the visible range: now computed */
+    ssi = SI();
+    VAL(0, ssi->SSI_visible.CR_end.CR_row);
+    VAL(1, ssi->SSI_visible.CR_end.CR_column);
+    CHECK(ssi->SSI_visible.CR_start.CR_row == 0 &&
+	  ssi->SSI_visible.CR_start.CR_column == 0);
+    CHECK(ssi->SSI_visible.CR_end.CR_column == 10);	/* x 640 */
+    CHECK(ssi->SSI_visible.CR_end.CR_row == 29);
+    Unlock(ss);
+    /* (no background: the cells are transparent where empty) */
+    CHECK(Count(g, 0, 0, WIDTH - 1, HEIGHT - 1, WHITE) == 0);
+    /* B1: yellow behind red text */
+    n = CountIn(g, &b1, YELLOW);
+    VAL(2, n);
+    CHECK(n > 2000 && n < 104 * 30);
+    n = CountIn(g, &b1, RED);
+    VAL(3, n);
+    CHECK(n > 20);
+    CHECK(CountIn(g, &b1, BG) == 0);
+    /* A1 ("$20.00"): black text */
+    CHECK(CountIn(g, &a1, BLACK) > 30);
+    /* an empty cell: the grid (dotted?) on two sides only */
+    gridH8 = CountIn(g, &h8, BLACK);
+    VAL(4, gridH8);
+    CHECK(gridH8 > 0 && gridH8 <= 64 + 15);
+    CHECK(CountNotIn(g, &h8, BG) == gridH8);
+    /* the formula cell A4: its value */
+    a4n = CountNotIn(g, &a4, BG);
+    /* the cell with a note: a mark */
+    i21n = CountNotIn(g, &i21, BG);
+    VAL(5, i21n);
+    CHECK(i21n > gridH8);
+    /* the borders of C2:D3: the top of C2 black all along */
+    for (b = 0, y = (word) c2.R_left; y <= (word) c2.R_right; y++)
+	if (Px(g, (sword) y, c2.R_top) == BLACK)
+	    b++;
+    VAL(6, b);
+    CHECK(b >= 60);
+    Done(g);
+
+    /* no grid */
+    @call ss::MSG_SPREADSHEET_ALTER_DRAW_FLAGS(0, SDF_DRAW_GRID);
+    CHECK(!(@call ss::MSG_SPREADSHEET_GET_DRAW_FLAGS() & SDF_DRAW_GRID));
+    g = Canvas();
+    CHECK(CountNotIn(g, &h8, BG) == 0);
+    /* the borders stay */
+    for (b = 0, y = (word) c2.R_left; y <= (word) c2.R_right; y++)
+	if (Px(g, (sword) y, c2.R_top) == BLACK)
+	    b++;
+    CHECK(b >= 60);
+    n = 0;
+    for (y = (word) g2.R_left; y <= (word) g2.R_right; y++)
+	if (Px(g, (sword) y, g2.R_top) != BG)
+	    n++;
+    CHECK(n == 0);
+    /* the note mark without the grid */
+    i21n = CountNotIn(g, &i21, BG);
+    VAL(7, i21n);
+    CHECK(i21n > 0);
+    Done(g);
+    /* no note marks */
+    @call ss::MSG_SPREADSHEET_ALTER_DRAW_FLAGS(0, SDF_DRAW_NOTE_BUTTON);
+    g = Canvas();
+    CHECK(CountNotIn(g, &i21, BG) == 0);
+    Done(g);
+    /* the formulas shown: A4 has more ink */
+    @call ss::MSG_SPREADSHEET_ALTER_DRAW_FLAGS(SDF_SHOW_FORMULAS |
+					       SDF_DRAW_GRID |
+					       SDF_DRAW_NOTE_BUTTON, 0);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_DRAW_FLAGS() & SDF_SHOW_FORMULAS);
+    g = Canvas();
+    n = CountNotIn(g, &a4, BG);
+    CHECK(n > a4n);
+    Done(g);
+    @call ss::MSG_SPREADSHEET_ALTER_DRAW_FLAGS(0, SDF_SHOW_FORMULAS);
+    g = Canvas();
+    CHECK(CountNotIn(g, &a4, BG) == a4n);
+    CHECK(CountNotIn(g, &h8, BG) == gridH8);
+    Done(g);
+    /* the document attributes notification tells the flags */
+    {
+	SSONotif *nt = Note(GWNT_SPREADSHEET_DOC_ATTR_CHANGE);
+
+	CHECK(((NotifySSheetDocAttrsChange *) nt->N_data)->
+	      NSSDAC_drawFlags & SDF_DRAW_GRID);
+    }
+}
+
+/* a white bitmap to print on */
+static GStateHandle Paper(void)
+{
+    GStateHandle g;
+
+    canvasBlock = GrCreateBitmap(BMF_24BIT, WIDTH, HEIGHT, bmvm, 0, &g);
+    canvasG = g;
+    GrSetAreaColor(g, CF_RGB, 255, 255, 255);
+    GrFillRect(g, 0, 0, WIDTH, HEIGHT);
+    return g;
+}
+
+static void PrintParams(SpreadsheetDrawParams *p, GStateHandle g,
+			word flags, sdword w, sdword h, CellRange limit)
+{
+    memset(p, 0, sizeof(*p));
+    p->SDP_flags = flags;
+    p->SDP_gstate = g;
+    p->SDP_topLeft = limit.CR_start;
+    p->SDP_drawArea.RD_right = w;
+    p->SDP_drawArea.RD_bottom = h;
+    p->SDP_limit = limit;
+}
+
+/* the pixels of A1:C1 not of the canvas, the grid, text or B1 */
+static word Marked(GStateHandle g)
+{
+    sword x, y;
+    word n = 0;
+    dword p;
+
+    for (y = 0; y < 30; y++)
+	for (x = 0; x < 232; x++) {
+	    p = Px(g, x, y);
+	    if (p != BG && p != BLACK && p != YELLOW && p != RED)
+		n++;
+	}
+    return n;
+}
+
+/* 14. printing; the header and footer */
+static void Step14(void)
+{
+    SpreadsheetDrawParams p;
+    GStateHandle g;
+    CellRange r;
+    word pages, cells, n;
+    dword area;
+    SSONotif *nt;
+
+    /* A1:F10 on pages of 300x200: page by page across, then down */
+    g = Paper();
+    PrintParams(&p, g, SPF_PRINT_GRID, 300, 200, Range(0, 0, 9, 5));
+    @call ss::MSG_SPREADSHEET_DRAW_RANGE(&p);
+    VAL(0, p.SDP_range.CR_end.CR_row);
+    VAL(1, p.SDP_range.CR_end.CR_column);
+    CHECK(p.SDP_range.CR_start.CR_row == 0 &&
+	  p.SDP_range.CR_start.CR_column == 0);
+    CHECK(p.SDP_range.CR_end.CR_column == 2 ||
+	  p.SDP_range.CR_end.CR_column == 3);
+    CHECK(!(p.SDP_flags & SPF_DONE));
+    CHECK(p.SDP_topLeft.CR_row == 0 &&
+	  p.SDP_topLeft.CR_column == p.SDP_range.CR_end.CR_column + 1);
+    CHECK(p.SDP_rangeArea.RD_left == 0 && p.SDP_rangeArea.RD_top == 0);
+    CHECK(p.SDP_rangeArea.RD_right <= 300);
+    n = Count(g, 0, 0, WIDTH - 1, HEIGHT - 1, BLACK);
+    VAL(2, n);
+    CHECK(n > 300);
+    /* nothing outside the page */
+    CHECK(CountNot(g, 302, 0, WIDTH - 1, HEIGHT - 1, WHITE) == 0);
+    CHECK(CountNot(g, 0, 202, WIDTH - 1, HEIGHT - 1, WHITE) == 0);
+    Done(g);
+    /* all pages: they cover the limit once */
+    pages = 1;
+    cells = (word) ((p.SDP_range.CR_end.CR_row + 1) *
+		    (p.SDP_range.CR_end.CR_column + 1));
+    while (!(p.SDP_flags & SPF_DONE) && pages < 20) {
+	g = Paper();
+	p.SDP_gstate = g;
+	@call ss::MSG_SPREADSHEET_DRAW_RANGE(&p);
+	cells += (word) ((p.SDP_range.CR_end.CR_row -
+			  p.SDP_range.CR_start.CR_row + 1) *
+			 (p.SDP_range.CR_end.CR_column -
+			  p.SDP_range.CR_start.CR_column + 1));
+	pages++;
+	Done(g);
+    }
+    VAL(3, pages);
+    CHECK(pages >= 2 && pages < 20);
+    CHECK(cells == 60);
+    CHECK(p.SDP_range.CR_end.CR_row == 9 &&
+	  p.SDP_range.CR_end.CR_column == 5);
+    /* scaled to fit: one page */
+    g = Paper();
+    PrintParams(&p, g, SPF_PRINT_GRID | SPF_SCALE_TO_FIT, 300, 200,
+		Range(0, 0, 9, 5));
+    @call ss::MSG_SPREADSHEET_DRAW_RANGE(&p);
+    CHECK(p.SDP_flags & SPF_DONE);
+    CHECK(p.SDP_range.CR_end.CR_row == 9 &&
+	  p.SDP_range.CR_end.CR_column == 5);
+    VAL(4, (word) (p.SDP_scale.WWF_int << 8 | p.SDP_scale.WWF_frac >> 8));
+    CHECK(p.SDP_scale.WWF_int == 0 && p.SDP_scale.WWF_frac != 0);
+    /* (the test's bitmap font doesn't scale: the text of F1 reaches
+     * a few pixels past the scaled cell) */
+    CHECK(CountNot(g, 306, 0, WIDTH - 1, HEIGHT - 1, WHITE) == 0);
+    CHECK(CountNot(g, 0, 206, WIDTH - 1, HEIGHT - 1, WHITE) == 0);
+    CHECK(Count(g, 0, 0, 301, 201, BLACK) > 200);
+    Done(g);
+    /* only computed */
+    g = Paper();
+    PrintParams(&p, g, SPF_SKIP_DRAW | SPF_PRINT_GRID, 300, 200,
+		Range(0, 0, 9, 5));
+    @call ss::MSG_SPREADSHEET_DRAW_RANGE(&p);
+    CHECK(CountNot(g, 0, 0, WIDTH - 1, HEIGHT - 1, WHITE) == 0);
+    CHECK(p.SDP_range.CR_end.CR_column == 2 ||
+	  p.SDP_range.CR_end.CR_column == 3);
+    Done(g);
+    /* with the row and column titles */
+    g = Paper();
+    PrintParams(&p, g, SPF_PRINT_ROW_COLUMN_TITLES, 300, 200,
+		Range(0, 0, 9, 5));
+    @call ss::MSG_SPREADSHEET_DRAW_RANGE(&p);
+    VAL(5, (word) p.SDP_titleTrans.PD_x);
+    CHECK(p.SDP_titleTrans.PD_x == SPREADSHEET_RULER_WIDTH);
+    CHECK(p.SDP_titleTrans.PD_y == SPREADSHEET_RULER_HEIGHT);
+    CHECK(Count(g, 0, 0, SPREADSHEET_RULER_WIDTH - 1, 199, BLACK) > 20);
+    Done(g);
+    /* centered */
+    g = Paper();
+    PrintParams(&p, g, SPF_SCALE_TO_FIT | SPF_CENTER_HORIZONTALLY |
+		SPF_PRINT_GRID, 600, 100, Range(0, 0, 1, 1));
+    @call ss::MSG_SPREADSHEET_DRAW_RANGE(&p);
+    area = (dword) CountNot(g, 0, 0, 99, 99, WHITE);
+    CHECK(area == 0);			/* (the range is in the middle) */
+    CHECK(CountNot(g, 100, 0, 499, 99, WHITE) > 0);
+    Done(g);
+
+    /* the header A1:C1 and the footer A10:C10 */
+    r = Range(1, 1, 1, 1);
+    @call ss::MSG_SPREADSHEET_GET_HEADER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 0xffff);
+    Select(0, 0, 0, 2);
+    @call ss::MSG_SPREADSHEET_SET_HEADER_RANGE(0);
+    @call ss::MSG_SPREADSHEET_GET_HEADER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 0 && r.CR_start.CR_column == 0 &&
+	  r.CR_end.CR_row == 0 && r.CR_end.CR_column == 2);
+    Select(9, 0, 9, 2);
+    @call ss::MSG_SPREADSHEET_SET_FOOTER_RANGE(0);
+    @call ss::MSG_SPREADSHEET_GET_FOOTER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 9 && r.CR_end.CR_column == 2);
+    nt = Note(GWNT_SPREADSHEET_DOC_ATTR_CHANGE);
+    {
+	NotifySSheetDocAttrsChange *d =
+	    (NotifySSheetDocAttrsChange *) nt->N_data;
+
+	CHECK(d->NSSDAC_header.CR_end.CR_column == 2);
+	CHECK(d->NSSDAC_footer.CR_start.CR_row == 9);
+    }
+    /* rows inserted above the footer move it */
+    Select(5, 0, 6, SSO_MAX_COLUMN);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(SIF_COMPLETE);
+    @call ss::MSG_SPREADSHEET_GET_FOOTER_RANGE(&r);
+    VAL(7, r.CR_start.CR_row);
+    CHECK(r.CR_start.CR_row == 11 && r.CR_end.CR_row == 11);
+    @call ss::MSG_SPREADSHEET_GET_HEADER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 0);
+    Select(5, 0, 6, SSO_MAX_COLUMN);
+    @call ss::MSG_SPREADSHEET_INSERT_SPACE(SIF_COMPLETE | SIF_DELETE);
+    @call ss::MSG_SPREADSHEET_GET_FOOTER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 9);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(5) == 35);
+    /* the header is drawn marked (HEADER_TAB_COLOR) */
+    g = Canvas();
+    n = Marked(g);
+    VAL(6, n);
+    CHECK(n > 100);
+    Done(g);
+    /* the extent without them */
+    {
+	CellRange e;
+
+	@call ss::MSG_SPREADSHEET_GET_EXTENT(&e, SET_ENTIRE_SHEET);
+	CHECK(e.CR_start.CR_row == 0);
+    }
+    /* no header */
+    @call ss::MSG_SPREADSHEET_SET_HEADER_RANGE(1);
+    @call ss::MSG_SPREADSHEET_GET_HEADER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 0xffff && r.CR_end.CR_column == 0xffff);
+    g = Canvas();
+    CHECK(Marked(g) == 0);
+    Done(g);
+}
+
+/* the chart cell's VM block */
+static VMBlockHandle ChartCellBlock(word column)
+{
+    byte *c;
+    VMBlockHandle b = 0;
+
+    (void) SI();
+    c = SpreadsheetCellLock(ss, CHART_ROW, column);
+    if (c) {
+	if (((CellCommon *) c)->CC_type == CT_CHART)
+	    b = *(VMBlockHandle *) (c + offsetof(CellFormula, CF_current));
+	CellUnlock(c);
+    }
+    Unlock(ss);
+    return b;
+}
+
+static word BodyChildren(void)
+{
+    word n;
+
+    (void) ObjLockObjBlock(OptrToHandle(body));
+    n = ((GrObjBodyInstance *) ObjDerefVis(body))->GBI_childCount;
+    Unlock(body);
+    return n;
+}
+
+static word chartGrObjs;
+
+/* 15. a chart of A51:B53 */
+static void Step15(void)
+{
+    word r, c0 = createCount, u0, n1;
+
+    CHECK(!Enter(50, 0, "10"));
+    CHECK(!Enter(51, 0, "20"));
+    CHECK(!Enter(52, 0, "30"));
+    CHECK(!Enter(50, 1, "5"));
+    CHECK(!Enter(51, 1, "15"));
+    CHECK(!Enter(52, 1, "25"));
+    CHECK(BodyChildren() == 0);
+    /* nothing to chart */
+    Select(60, 0, 62, 1);
+    r = @call ss::MSG_SPREADSHEET_CHART_RANGE(CT_COLUMN, 0);
+    VAL(0, r);
+    CHECK(r == (CRT_OTHER_ERROR | (SCRT_NO_DATA << 8)));
+    CHECK(createCount == c0);
+    /* the chart: data, then the body makes it (its grobjs) */
+    Select(50, 0, 52, 1);
+    r = @call ss::MSG_SPREADSHEET_CHART_RANGE(CT_COLUMN, 0);
+    VAL(1, r);
+    CHECK(r == CRT_OK);
+    CHECK(createCount == c0 + 1);
+    CHECK(lastType == CT_COLUMN);
+    CHECK(dataRows == 3 && dataCols == 2);
+    CHECK(dataVals[0] == V(10) && dataVals[1] == V(5));
+    CHECK(dataVals[4] == V(30) && dataVals[5] == V(25));
+    n1 = BodyChildren();
+    VAL(2, n1);
+    CHECK(@call body::MSG_CHART_BODY_GET_SUSPEND_COUNT() == 0);
+    CHECK(n1 > 0);
+    /* the chart cell: the chart's block */
+    CHECK(Type(CHART_ROW, 0) == CT_CHART);
+    CHECK(ChartCellBlock(0) == lastChart && lastChart != 0);
+    /* the data changed: the chart updated */
+    u0 = updateCount;
+    CHECK(!Enter(51, 0, "40"));
+    VAL(3, updateCount - u0);
+    CHECK(updateCount == u0 + 1);
+    CHECK(dataVals[2] == V(40) && dataVals[3] == V(15));
+    /* a formula in the range too */
+    CHECK(!Enter(52, 1, "=A51*3"));
+    CHECK(dataVals[5] == V(30));
+    /* a cell outside: no update */
+    u0 = updateCount;
+    CHECK(!Enter(53, 0, "1"));
+    CHECK(updateCount == u0);
+    /* the body stays suspended until the queued unsuspends (the asm's
+     * MF_FORCE_QUEUE): after this step */
+    VAL(5, @call body::MSG_CHART_BODY_GET_SUSPEND_COUNT());
+    CHECK(@call body::MSG_CHART_BODY_GET_SUSPEND_COUNT() == 2);
+    chartGrObjs = n1;
+}
+
+/* 16. a second chart; both deleted */
+static void Step16(void)
+{
+    word r, u0, n1 = chartGrObjs, n2;
+
+    CHECK(@call body::MSG_CHART_BODY_GET_SUSPEND_COUNT() == 0);
+    /* a second chart */
+    Select(50, 0, 51, 0);
+    r = @call ss::MSG_SPREADSHEET_CHART_RANGE(CT_PIE, 0);
+    CHECK(r == CRT_OK);
+    CHECK(lastType == CT_PIE);
+    CHECK(dataRows == 2 && dataCols == 1);
+    CHECK(Type(CHART_ROW, 1) == CT_CHART);
+    CHECK(ChartCellBlock(1) == lastChart);
+    n2 = BodyChildren();
+    VAL(4, n2);
+    /* (the new chart's grobj selected) */
+    CHECK(@call body::MSG_GB_GET_NUM_SELECTED_GROBJS() == 1);
+    CHECK(n2 > n1);
+    /* both deleted in the body: the spreadsheet frees their cells */
+    @call body::MSG_META_SELECT_ALL();
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+    VAL(5, BodyChildren());
+    VAL(6, Type(CHART_ROW, 0));
+    CHECK(BodyChildren() == 0);
+    CHECK(Type(CHART_ROW, 0) == 0xff);
+    CHECK(Type(CHART_ROW, 1) == 0xff);
+    u0 = updateCount;
+    CHECK(!Enter(50, 0, "11"));
+    CHECK(updateCount == u0);
+    /* the chart again, for the file */
+    Select(50, 0, 52, 1);
+    CHECK(@call ss::MSG_SPREADSHEET_CHART_RANGE(CT_COLUMN, 0) == CRT_OK);
+    VAL(7, BodyChildren());
+    CHECK(BodyChildren() == n1);
+    CHECK(Type(CHART_ROW, 0) == CT_CHART);
+    CHECK(dataVals[0] == V(11));
+}
+
+/* the document closed (GeoCalc: WRITE_CACHED_DATA, DETACH_UI, save,
+ * DESTROY_UI frees the spreadsheet's block) */
+static void Close(void)
+{
+    @call ss::MSG_SPREADSHEET_WRITE_CACHED_DATA(vm);
+    @call ss::MSG_VIS_REMOVE(VUM_MANUAL);
+    @call body::MSG_GB_DETACH_UI();
+    @call body::MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_MANUAL);
+    @call ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
+    CHECK(VMSave(vm) == 0);
+    @send ,forceQueue ss::MSG_META_BLOCK_FREE();
+    VMClose(vm, FALSE);
+    vm = 0;
+    body = goam = ss = NullOptr;
+}
+
+/* what is compared after the reopen */
+static word savedStyles, savedInk, savedGrObjs;
+
+static word Ink(void)
+{
+    GStateHandle g = Canvas();
+    word n = CountNot(g, 0, 0, WIDTH - 1, HEIGHT - 1, BG);
+
+    Done(g);
+    return n;
+}
+
+/* 17. saved and closed */
+static void Step17(void)
+{
+    savedStyles = NumStyles();
+    savedInk = Ink();
+    savedGrObjs = BodyChildren();
+    VAL(0, savedStyles);
+    VAL(1, savedInk);
+    VAL(2, savedGrObjs);
+    CHECK(savedInk > 1000);
+    Close();
+}
+
+/* 18. opened again: the data, the formulas, names, notes, styles,
+ * sizes, header and footer, the chart */
+static void Step18(void)
+{
+    MemHandle mh;
+    DocMap *dm;
+    char buf[40];
+    CellAttrs a;
+    CellRange r;
+    GetNumNamesInfo gnn;
+    word u0, ink;
+
+    vm = VMOpen("SSHEET.VM", 0, VMO_OPEN, 0);
+    CHECK(vm != 0);
+    if (!vm)
+	return;
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    CHECK(VMGetMapBlock(vm) == docMap);
+    dm = VMLock(vm, docMap, &mh);
+    CHECK(dm->DM_ssMap == ssMap && dm->DM_body == bodyVM);
+    VMUnlock(mh);
+    mh = VMVMBlockToMemBlock(vm, bodyVM);
+    body = ConstructOptr(mh, OptrToChunk(@SSOBody));
+    goam = ConstructOptr(mh, OptrToChunk(@SSOGOAM));
+    AttachBody();
+    AttachSheet();
+    /* values and formulas */
+    CHECK(Val(0, 0) == V(20));
+    CHECK(Type(3, 0) == CT_FORMULA);
+    EditText(3, 0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=A1 + A2"));
+    CHECK(Val(3, 0) == 2050);
+    Text(0, 2, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Hello world"));
+    /* still dependent */
+    CHECK(!Enter(0, 0, "30"));
+    CHECK(Val(3, 0) == 3050);
+    CHECK(!Enter(0, 0, "20"));
+    /* names */
+    @call ss::MSG_SPREADSHEET_GET_NAME_COUNT(&gnn);
+    CHECK(gnn.GNI_numDefinedNames == 1);
+    EditText(0, 5, buf, sizeof(buf));
+    CHECK(StrIs(buf, "=Sum2*2"));
+    CHECK(Val(0, 5) == V(80));
+    /* notes */
+    enumCount = 0;
+    @call ss::MSG_SPREADSHEET_NOTES_ENUM(NoteCB, NULL);
+    CHECK(enumCount == 2);
+    CHECK(GetNote(20, 8, buf, sizeof(buf)) == 7 && StrIs(buf, "Changed"));
+    /* styles, sizes */
+    CHECK(NumStyles() == savedStyles);
+    GetAttrs(0, 1, &a);
+    CHECK(a.CA_style == TS_BOLD && a.CA_pointsize == 24 * 8);
+    CHECK(a.CA_bkgrndAttrs.AI_color.CQ_redOrIndex == C_YELLOW);
+    GetAttrs(0, 0, &a);
+    CHECK(a.CA_format == FORMAT_ID_CURRENCY);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_COLUMN_WIDTH(1) == 104);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(5) == 35);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_ROW_HEIGHT(0) == 30);
+    /* the footer */
+    @call ss::MSG_SPREADSHEET_GET_FOOTER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 9 && r.CR_end.CR_column == 2);
+    @call ss::MSG_SPREADSHEET_GET_HEADER_RANGE(&r);
+    CHECK(r.CR_start.CR_row == 0xffff);
+    CHECK(@call ss::MSG_SPREADSHEET_GET_DRAW_FLAGS() & SDF_DRAW_GRID);
+    /* the same picture */
+    ink = Ink();
+    VAL(0, ink);
+    CHECK(ink == savedInk);
+    /* the chart: its grobjs, its cell, still fed */
+    VAL(1, BodyChildren());
+    CHECK(BodyChildren() == savedGrObjs);
+    CHECK(Type(CHART_ROW, 0) == CT_CHART);
+    u0 = updateCount;
+    CHECK(!Enter(52, 0, "33"));
+    VAL(2, updateCount - u0);
+    CHECK(updateCount == u0 + 1);
+    CHECK(dataVals[4] == V(33));
+}
+
+/* 19. closed for good */
+static void Step19(void)
+{
+    Close();
+    ClipboardCloseClipboardFile();
+}
+
+@method SSOProcessClass, MSG_SSO_STEP
+{
+    if (!bmvm) {
+	bmvm = VMOpen("SSOBITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+	(void) GrCreateBitmap(BMF_24BIT, WIDTH, HEIGHT, bmvm, 0, &screen);
+    }
+    memset(ssoState.SSOS_vals, 0, sizeof(ssoState.SSOS_vals));
+    ssoState.SSOS_numTrace = 0;
+    switch (step) {
+    case 1: Step1(); break;
+    case 2: Step2(); break;
+    case 3: Step3(); break;
+    case 4: Step4(); break;
+    case 5: Step5(); break;
+    case 6: Step6(); break;
+    case 7: Step7(); break;
+    case 8: Step8(); break;
+    case 9: Step9(); break;
+    case 10: Step10(); break;
+    case 11: Step11(); break;
+    case 12: Step12(); break;
+    case 13: Step13(); break;
+    case 14: Step14(); break;
+    case 15: Step15(); break;
+    case 16: Step16(); break;
+    case 17: Step17(); break;
+    case 18: Step18(); break;
+    case 19: Step19(); break;
+    }
+    if (step == 19) {
+	GrDestroyBitmap(screen, BMD_KILL_DATA);
+	VMClose(bmvm, FALSE);
+	bmvm = 0;
+    }
+}
+
+void SSOStep(word step)
+{
+    @call ConstructOptr(ssoState.SSOS_process, 0)::MSG_SSO_STEP(step);
+}

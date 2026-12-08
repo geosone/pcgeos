@@ -1,0 +1,634 @@
+/*
+ * uiDefineName.goc -- after uiDefineName.asm: SSDefineNameControlClass,
+ * the "define names" controller: the list of names with the definition
+ * of the selected one, add, change and delete; SSDNTextClass, the name
+ * texts that allow only letters and underscores.
+ *
+ * GPC build (local.mk): the controller also follows the selection to
+ * show it as a cell reference in the add and change dialogs, which have
+ * an "allow relative references" option (SNP_nameFlags); with names
+ * the first one is selected.  The asm's "else" parts are not built.
+ * PZ_PCGEOS (the Japanese word part types) is not set.
+ */
+@include "ssheetInt.goh"
+@include "ssheetObjs.goh"
+
+static const GCNListType SSDN_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_SELECTION_CHANGE }
+};
+
+static const NotificationType SSDN_notifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_SELECTION_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo SSDN_childList[1];
+/* Careful: in the *opposite* order of the record (bit 0 first) */
+static GenControlFeaturesInfo SSDN_featuresList[1];
+static GenControlBuildInfo SSDN_dupInfo;
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &SSDN_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SSDN_childList[0].GCCI_object = OptrToChunk(@DefineNameDB);
+    SSDN_childList[0].GCCI_featureMask = SSDNF_DEFINE_NAME;
+    SSDN_childList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+
+    SSDN_featuresList[0].GCFI_object = OptrToChunk(@DefineNameList);
+    SSDN_featuresList[0].GCFI_name = @DefineNameName;
+    SSDN_featuresList[0].GCFI_flags = 0;
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    d->GCBI_initFileKey = "ssDefineName";
+    d->GCBI_gcnList = SSDN_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(SSDN_gcnList, GCNListType);
+    d->GCBI_notificationList = SSDN_notifyTypeList;
+    d->GCBI_notificationCount = ARRAY_LEN(SSDN_notifyTypeList,
+					  NotificationType);
+    d->GCBI_controllerName = @SSDNName;
+    d->GCBI_dupBlock = OptrToHandle(@DefineNameDB);
+    d->GCBI_childList = SSDN_childList;
+    d->GCBI_childCount = ARRAY_LEN(SSDN_childList, GenControlChildInfo);
+    d->GCBI_featuresList = SSDN_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(SSDN_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = SSDN_DEFAULT_FEATURES;
+    d->GCBI_helpContext = "dbDefName";
+}
+
+/***********************************************************************
+ *		SSDNGetInfo		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method SSDefineNameControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    (void) oself;
+    InitTables();
+    *info = SSDN_dupInfo;
+}
+
+/***********************************************************************
+ *		Child
+ ***********************************************************************
+ * An object of our child block.
+ */
+static optr
+Child(optr oself, optr obj)
+{
+    MemHandle child;
+
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    return ConstructOptr(child, OptrToChunk(obj));
+}
+
+/***********************************************************************
+ *		SSDNGetNameSelected
+ ***********************************************************************
+ * The selection of the name list (GIGS_NONE for none).
+ */
+static word
+SSDNGetNameSelected(optr oself)
+{
+    return @call Child(oself, @DefineNameList)::
+	MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/***********************************************************************
+ *		SSDNEnableDisableUI
+ ***********************************************************************
+ * The change and delete triggers enabled if there are any names.
+ */
+static void
+SSDNEnableDisableUI(optr oself, word numberOfNames)
+{
+    optr change = Child(oself, @NameChangeTrigger);
+    optr del = Child(oself, @NameDeleteTrigger);
+
+    if (numberOfNames != 0) {
+	@call change::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@call del::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@call change::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call del::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		SSDNUpdateUI		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * A selection change: the selection as a cell reference ("A1" or
+ * "A1:B2") into the add and change dialogs.  A name change: the
+ * spreadsheet tells us the number of names
+ * (MSG_DNC_UPDATE_UI_WITH_NUM_NAMES), the definition text cleared.
+ */
+@extern method SSDefineNameControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) pself;
+    (void) toolBlock; (void) toolboxFeatures; (void) features;
+    (void) manufID;
+    if (changeID == GWNT_SPREADSHEET_SELECTION_CHANGE) {
+	TCHAR buf[(MAX_CELL_REF_SIZE + 2 * sizeof(TCHAR) +
+		   MAX_CELL_REF_SIZE) / sizeof(TCHAR)];
+	NotifySSheetSelectionChange *n;
+	word startRow, startCol, endRow, endCol;
+	TCHAR *p = buf;
+
+	n = MemLock(data);
+	endRow = n->NSSSC_selection.CR_end.CR_row;
+	endCol = n->NSSSC_selection.CR_end.CR_column;
+	startRow = n->NSSSC_selection.CR_start.CR_row;
+	startCol = n->NSSSC_selection.CR_start.CR_column;
+	MemUnlock(data);
+	if (startRow != endRow || startCol != endCol) {
+	    p += ParserFormatCellReference(startRow, startCol, p);
+	    *p++ = C_COLON;
+	}
+	(void) ParserFormatCellReference(endRow, endCol, p);
+	@call ConstructOptr(childBlock, OptrToChunk(@NameAddCellRef))::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+	@call ConstructOptr(childBlock, OptrToChunk(@NameChangeCellRef))::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+	return;
+    }
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_INIT_NAME_LIST(oself));
+    /* clear the definition */
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_NAME_UPDATE_DEFINITION(
+	    Child(oself, @NameDefText), (word) -1));
+}
+
+/***********************************************************************
+ *	SSDNUpdateUIWithNumNames	MSG_DNC_UPDATE_UI_WITH_NUM_NAMES
+ ***********************************************************************
+ * The triggers and the list with the number of names; with names and
+ * none selected, the first one selected and its definition shown.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_UPDATE_UI_WITH_NUM_NAMES
+{
+    optr list = Child(oself, @DefineNameList);
+
+    (void) pself;
+    SSDNEnableDisableUI(oself, numberOfNames);
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(numberOfNames);
+    if (numberOfNames == 0)
+	return;
+    if (@call list::MSG_GEN_ITEM_GROUP_GET_SELECTION() != GIGS_NONE)
+	return;
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    @call oself::MSG_DNC_NAME_UPDATE_DEFINITION(0, 1, 0xff);
+}
+
+/***********************************************************************
+ *		SSDNRequestMoniker	MSG_DNC_REQUEST_MONIKER
+ ***********************************************************************
+ * The spreadsheet puts the name of the entry into our list.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_REQUEST_MONIKER
+{
+    (void) pself;
+    (void) genDynamicList;
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_NAME_REQUEST_ENTRY_MONIKER(
+	    Child(oself, @DefineNameList), entryNum));
+}
+
+/***********************************************************************
+ *		SSDNInitAddName		MSG_DNC_INIT_ADD_NAME
+ ***********************************************************************
+ * The add dialog with an empty name and definition.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_INIT_ADD_NAME
+{
+    static const TCHAR nullString[] = { 0 };
+
+    (void) pself;
+    @call Child(oself, @NameAddNameEdit)::
+	MSG_VIS_TEXT_REPLACE_ALL_PTR(nullString, 0);
+    @call Child(oself, @NameAddNameDefEdit)::
+	MSG_VIS_TEXT_REPLACE_ALL_PTR(nullString, 0);
+    @send Child(oself, @NameAddNameDB)::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		AllowRelativeStatus
+ ***********************************************************************
+ * The cell reference indicator disabled if no relative references are
+ * allowed (the state of the boolean group).
+ */
+static void
+AllowRelativeStatus(optr oself, optr booleans, optr cellRef)
+{
+    WordFlags sel;
+    optr ref = Child(oself, cellRef);
+
+    sel = @call Child(oself, booleans)::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    if (sel & 1)
+	@call ref::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call ref::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *	SSDNAllowRelativeStatus	MSG_DNC_ADD_ALLOW_RELATIVE_STATUS
+ ***********************************************************************/
+@extern method SSDefineNameControlClass, MSG_DNC_ADD_ALLOW_RELATIVE_STATUS
+{
+    (void) pself;
+    (void) selectedBooleans; (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    AllowRelativeStatus(oself, @NameAddAllowRelative, @NameAddCellRef);
+}
+
+/***********************************************************************
+ *	SSDNAllowRelativeStatus	MSG_DNC_CHANGE_ALLOW_RELATIVE_STATUS
+ ***********************************************************************/
+@extern method SSDefineNameControlClass,
+	MSG_DNC_CHANGE_ALLOW_RELATIVE_STATUS
+{
+    (void) pself;
+    (void) selectedBooleans; (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    AllowRelativeStatus(oself, @NameChangeAllowRelative,
+			@NameChangeCellRef);
+}
+
+/***********************************************************************
+ *		GetTextFromObject
+ ***********************************************************************
+ * The text of the object (a null string first) into dest; its length.
+ */
+static word
+GetTextFromObject(optr obj, TCHAR *dest)
+{
+    dest[0] = 0;			/* Init to a NULL string */
+    return @call obj::MSG_VIS_TEXT_GET_ALL_PTR(dest);
+}
+
+/***********************************************************************
+ *		GetNameParams
+ ***********************************************************************
+ * A new block with the SpreadsheetNameParameters of a dialog: name,
+ * definition, absolute (SNP_nameFlags 0xff) unless relative references
+ * are allowed.  (SNP_flags and SNP_listEntry are left to the caller.)
+ */
+static MemHandle
+GetNameParams(optr oself, optr nameEdit, optr defEdit, optr allowRelative,
+	      SpreadsheetNameParameters **snp)
+{
+    MemHandle block;
+    SpreadsheetNameParameters *p;
+
+    block = MemAlloc(sizeof(SpreadsheetNameParameters), HF_SWAPABLE,
+		     HAF_LOCK);
+    p = MemDeref(block);
+    /*
+     * grab the text of the name and of the definition
+     */
+    p->SNP_textLength = GetTextFromObject(Child(oself, nameEdit),
+					  p->SNP_text);
+    p->SNP_defLength = GetTextFromObject(Child(oself, defEdit),
+					 (TCHAR *) p->SNP_definition);
+    /*
+     * if requested, make absolute
+     */
+    if (@call Child(oself, allowRelative)::
+	    MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS() & 1)
+	p->SNP_nameFlags = 0;
+    else
+	p->SNP_nameFlags = 0xff;
+    *snp = p;
+    return block;
+}
+
+/***********************************************************************
+ *		SSDNAddName		MSG_DNC_ADD_NAME
+ ***********************************************************************
+ * The spreadsheet defines the name of the add dialog.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_ADD_NAME
+{
+    SpreadsheetNameParameters *p;
+    MemHandle block;
+
+    (void) pself;
+    block = GetNameParams(oself, @NameAddNameEdit, @NameAddNameDefEdit,
+			  @NameAddAllowRelative, &p);
+    MemUnlock(block);
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_ADD_NAME_WITH_PARAM_BLK(
+	    oself, block));
+}
+
+/***********************************************************************
+ *		SSDNInitChangeName	MSG_DNC_INIT_CHANGE_NAME
+ ***********************************************************************
+ * The change dialog with the selected name and its definition.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_INIT_CHANGE_NAME
+{
+    word sel;
+
+    (void) pself;
+    sel = SSDNGetNameSelected(oself);
+    if (sel == GIGS_NONE)
+	return;
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_NAME_UPDATE_NAME(
+	    Child(oself, @NameChangeNameEdit), sel));
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_NAME_UPDATE_DEFINITION(
+	    Child(oself, @NameChangeNameDefEdit), sel));
+    @send Child(oself, @NameChangeNameDB)::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		SSDNChangeName		MSG_DNC_CHANGE_NAME
+ ***********************************************************************
+ * The spreadsheet changes the selected name to the name and definition
+ * of the change dialog.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_CHANGE_NAME
+{
+    SpreadsheetNameParameters *p;
+    MemHandle block;
+
+    (void) pself;
+    block = GetNameParams(oself, @NameChangeNameEdit,
+			  @NameChangeNameDefEdit, @NameChangeAllowRelative,
+			  &p);
+    p->SNP_flags = NAF_NAME | NAF_DEFINITION;
+    p->SNP_listEntry = SSDNGetNameSelected(oself);
+    MemUnlock(block);
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_CHANGE_NAME_WITH_PARAM_BLK(
+	    oself, block));
+}
+
+/***********************************************************************
+ *		SSDNGetErrDescription
+ ***********************************************************************
+ * The string chunk describing a name error (nullStr if unknown).
+ */
+static ChunkHandle
+SSDNGetErrDescription(ParserScannerEvaluatorError err)
+{
+    static const ParserScannerEvaluatorError defineNameErrors[] = {
+	PSEE_ILLEGAL_TOKEN,
+	PSEE_BAD_CELL_REFERENCE,
+	PSEE_COLUMN_TOO_LARGE,
+	PSEE_ROW_TOO_LARGE,
+	PSEE_NO_NAME_GIVEN,
+	PSEE_NO_DEFINITION_GIVEN,
+	PSEE_NAME_ALREADY_DEFINED,
+	PSEE_BAD_NAME_DEFINITION,
+	PSEE_NOT_ENOUGH_NAME_SPACE
+    };
+    optr defineNameStrings[ARRAY_LEN(defineNameErrors,
+				     ParserScannerEvaluatorError)];
+    word i;
+
+    defineNameStrings[0] = @badNameStr;	/* text chunks in UI file.. */
+    defineNameStrings[1] = @badCellRefStr;
+    defineNameStrings[2] = @badColStr;
+    defineNameStrings[3] = @badRowStr;
+    defineNameStrings[4] = @noNameStr;
+    defineNameStrings[5] = @noDefStr;
+    defineNameStrings[6] = @nameAlreadyDefinedStr;
+    defineNameStrings[7] = @badDefStr;
+    defineNameStrings[8] = @tooManyNamesStr;
+    for (i = 0; i < ARRAY_LEN(defineNameErrors,
+			      ParserScannerEvaluatorError); i++)
+	if (defineNameErrors[i] == err)
+	    return OptrToChunk(defineNameStrings[i]);
+    return OptrToChunk(@nullStr);
+}
+
+/***********************************************************************
+ *		SSDNNameOpError		MSG_DNC_NAME_OP_ERROR
+ ***********************************************************************
+ * An error box: "error adding/changing name: <description>".
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_NAME_OP_ERROR
+{
+    MemHandle strings = OptrToHandle(@nameOpErrMsg);
+    char *msg, *op, *desc;
+
+    (void) pself;
+    (void) oself;
+    (void) MemLock(strings);
+    msg = LMemDerefHandles(strings, OptrToChunk(@nameOpErrMsg));
+    op = LMemDerefHandles(strings, OptrToChunk(addingName ? @addingStr
+						      : @changingStr));
+    desc = LMemDerefHandles(strings, SSDNGetErrDescription(err));
+    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+	MSG_META_DUMMY, NullOptr, NULL, NULL, desc, op, msg,
+	CDBF_SYSTEM_MODAL |
+	(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(strings);
+}
+
+/***********************************************************************
+ *		SSDNDeleteName		MSG_DNC_DELETE_NAME
+ ***********************************************************************
+ * The spreadsheet sends the selected name back to us
+ * (MSG_DNC_QUERY_NAME_DELETE) to ask the user.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_DELETE_NAME
+{
+    MemHandle block;
+    SSDNCommand *cmd;
+    word sel;
+
+    (void) pself;
+    sel = SSDNGetNameSelected(oself);
+    if (sel == GIGS_NONE)
+	return;
+    block = MemAlloc(sizeof(SSDNCommand), HF_SWAPABLE, HAF_LOCK);
+    cmd = MemDeref(block);
+    cmd->SSDNC_listEntry = sel;
+    cmd->SSDNC_controllerOD = oself;
+    cmd->SSDNC_msgToSendBack = MSG_DNC_QUERY_NAME_DELETE;
+    MemUnlock(block);
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_GET_NAME_WITH_LIST_ENTRY(
+	    block));
+}
+
+/***********************************************************************
+ *		SSDNQueryNameDelete	MSG_DNC_QUERY_NAME_DELETE
+ ***********************************************************************
+ * Ask the user (the answer: MSG_DNC_QUERY_NAME_DELETE_DONE); the name
+ * block and the command block freed.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_QUERY_NAME_DELETE
+{
+    MemHandle strings = OptrToHandle(@deleteNameMessage);
+    MemHandle data;
+    SSDNCommand *cmd;
+    char *name, *msg;
+
+    (void) pself;
+    cmd = MemLock(ssdnCommand);
+    data = cmd->SSDNC_dataBlk;
+    name = MemLock(data);
+    (void) MemLock(strings);
+    msg = LMemDerefHandles(strings, OptrToChunk(@deleteNameMessage));
+    /*
+     * OK, we have the name and the message, put up the dialog box.
+     */
+    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+	MSG_DNC_QUERY_NAME_DELETE_DONE, oself, NULL, NULL, NULL, name, msg,
+	CDBF_SYSTEM_MODAL |
+	(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(strings);
+    MemFree(data);
+    MemFree(ssdnCommand);
+}
+
+/***********************************************************************
+ *	SSDNQueryNameDeleteDone	MSG_DNC_QUERY_NAME_DELETE_DONE
+ ***********************************************************************
+ * The user said yes: the spreadsheet deletes the selected name.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_QUERY_NAME_DELETE_DONE
+{
+    (void) pself;
+    if (command != IC_YES)
+	return;
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_DELETE_NAME_WITH_LIST_ENTRY(
+	    oself, SSDNGetNameSelected(oself)));
+}
+
+/***********************************************************************
+ *		NameRedisplayList
+ ***********************************************************************
+ * The name list with the number of names; the triggers with it.
+ */
+static void
+NameRedisplayList(optr oself, word numberOfNames)
+{
+    @call Child(oself, @DefineNameList)::
+	MSG_GEN_DYNAMIC_LIST_INITIALIZE(numberOfNames);
+    SSDNEnableDisableUI(oself, numberOfNames);
+}
+
+/***********************************************************************
+ *		SSDNNameOpDone		MSG_DNC_NAME_OP_DONE
+ ***********************************************************************
+ * After a name operation: the list again with the selection kept (or
+ * the last name), and the definition of it.
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_NAME_OP_DONE
+{
+    sword sel = (sword) SSDNGetNameSelected(oself);
+    sword last = (sword) (numberOfNames - 1);
+    optr list = Child(oself, @DefineNameList);
+
+    (void) pself;
+    NameRedisplayList(oself, numberOfNames);
+    if (sel > last)
+	sel = last;
+    /*
+     * reselect the item
+     */
+    if (sel == -1)
+	@call list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    else
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION((word) sel,
+							    FALSE);
+    @call oself::MSG_DNC_NAME_UPDATE_DEFINITION((word) sel,
+						sel == -1 ? 0 : 1, 0xff);
+}
+
+/***********************************************************************
+ *	SSDNUpdateNameDefinition	MSG_DNC_NAME_UPDATE_DEFINITION
+ ***********************************************************************
+ * The definition of the selected name into the definition text
+ * (unless the status is a redundant one).
+ */
+@extern method SSDefineNameControlClass, MSG_DNC_NAME_UPDATE_DEFINITION
+{
+    (void) pself;
+    (void) numSelections;
+    if (stateFlags == 0)
+	return;				/* redundant change */
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_NAME_UPDATE_DEFINITION(
+	    Child(oself, @NameDefText), selection));
+}
+
+/***********************************************************************
+ *	SSDNCGenControlUnbuildNormalUiIfPossible
+ *		MSG_GEN_CONTROL_UNBUILD_NORMAL_UI_IF_POSSIBLE
+ ***********************************************************************
+ * Don't call the superclass to unbuild.
+ */
+@extern method SSDefineNameControlClass,
+	MSG_GEN_CONTROL_UNBUILD_NORMAL_UI_IF_POSSIBLE
+{
+    (void) pself;
+    (void) oself;
+}
+
+/***********************************************************************
+ *	SSDNTweakDuplicatedUI	MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+ ***********************************************************************
+ * Port32: the .ui's ATTR_VIS_TEXT_EXTENDED_FILTER of the name texts
+ * (character level, so they get MSG_VIS_TEXT_FILTER_VIA_CHARACTER),
+ * which uic does not carry over, added to the duplicated ones.
+ */
+@extern method SSDefineNameControlClass,
+	MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    VisTextExtendedFilterType *f;
+
+    (void) pself;
+    @callsuper();
+    if (!(features & SSDNF_DEFINE_NAME))
+	return;
+    (void) ObjLockObjBlock(childBlock);
+    f = ObjVarAddData(ConstructOptr(childBlock,
+				    OptrToChunk(@NameAddNameEdit)),
+		      ATTR_VIS_TEXT_EXTENDED_FILTER,
+		      sizeof(VisTextExtendedFilterType));
+    *f = VTEFT_CHARACTER_LEVELER_LEVEL;
+    f = ObjVarAddData(ConstructOptr(childBlock,
+				    OptrToChunk(@NameChangeNameEdit)),
+		      ATTR_VIS_TEXT_EXTENDED_FILTER,
+		      sizeof(VisTextExtendedFilterType));
+    *f = VTEFT_CHARACTER_LEVELER_LEVEL;
+    MemUnlock(childBlock);
+}
+
+/***********************************************************************
+ *		SSDNFilterChar	MSG_VIS_TEXT_FILTER_VIA_CHARACTER
+ ***********************************************************************
+ * Underscores are OK, and we map space to underscore; letters are OK;
+ * anything else is not allowed (0).
+ */
+@extern method SSDNTextClass, MSG_VIS_TEXT_FILTER_VIA_CHARACTER
+{
+    (void) pself;
+    (void) oself;
+    if (charToFilter == C_UNDERSCORE || charToFilter == C_SPACE)
+	return C_UNDERSCORE;
+    if (LocalIsAlpha(charToFilter))
+	return charToFilter;
+    return 0;
+}

@@ -1,0 +1,849 @@
+/*
+ * spreadsheetPaste.goc -- after spreadsheetPaste.asm: paste of a
+ * spreadsheet scrap (MSG_META_CLIPBOARD_PASTE, the quick paste of
+ * spreadsheetQuickMoveCopy.goc through PasteCommon, and the paste from
+ * a data file, MSG_SSHEET_PASTE_FROM_DATA_FILE).  The selection gets
+ * the scrap as often as it fits (its shape must be a multiple of the
+ * scrap's, or a single cell); the scrap's formats and names that
+ * conflict with the spreadsheet's are resolved first (translation
+ * tables, spreadsheetPasteTransTbl.goc and spreadsheetPasteName.goc).
+ *
+ * The asm's routines shared one stack frame (CellLocals,
+ * PasteStackFrame, SSMetaStruc); here they get pointers to the three.
+ * The scrap's entries are DOS16 bytes: the cell's in PSF_cell, the
+ * style's (a DOS16 CellAttrs) in PSF_style.
+ */
+@include "ssheetInt.goh"
+
+/* RESOLUTION_NUM_CHARS: '_' + 5 numeric characters */
+#define RESOLUTION_NUM_CHARS	6
+
+/* the offset of CA_format in the DOS16 CellAttrs (3-byte header) */
+#define CA_FORMAT_DOS16 \
+	(offsetof(CellAttrs, CA_format) - (sizeof(RefElementHeader) - 3))
+
+/* a word of the DOS16 bytes */
+static inline word
+GetWord(const byte *p)
+{
+    word w;
+
+    memcpy(&w, p, sizeof(w));
+    return w;
+}
+
+static inline void
+SetWord(byte *p, word w)
+{
+    memcpy(p, &w, sizeof(w));
+}
+
+/* the size (with the SSMetaEntry) of the entry just found in the
+ * current data array */
+#define PasteEntrySize(ssm) \
+	((&(ssm)->SSMDAS_cellEntry)[(ssm)->SSMDAS_dataArraySpecifier] \
+	 .SSMED_size)
+
+/***********************************************************************
+ *		PasteUnlockSSMetaDataArrayIfEntriesPresent
+ ***********************************************************************
+ * Unlock the current data array's last entry if the array has any.
+ */
+void
+PasteUnlockSSMetaDataArrayIfEntriesPresent(SSMetaStruc *ssm)
+{
+    if (SSMetaDataArrayGetNumEntries(ssm) != 0)
+	SSMetaDataArrayUnlock(ssm);
+}
+
+/***********************************************************************
+ *		PasteRetrieveEntry
+ ***********************************************************************
+ * The next entry of the current data array (entry and data) into
+ * PSF_cell; *size the size of its data.  A text cell's text longer
+ * than the spreadsheet takes is cut, and the text gets a null.  TRUE
+ * if there are no more entries.
+ */
+Boolean
+PasteRetrieveEntry(PasteStackFrame *psf, SSMetaStruc *ssm, word *size)
+{
+    SSMetaEntry *e;
+    const byte *src;
+    byte *end;
+    word n;
+    Boolean isText;
+
+    e = SSMetaDataArrayGetNextEntry(ssm);
+    if (e == NULL)
+	return TRUE;
+    n = PasteEntrySize(ssm);
+    src = (const byte *) e;
+    /*
+     * (The test of CC_type is made on the entries of every array, as
+     * the asm did.)
+     */
+    isText = (src[sizeof(SSMetaEntry) + offsetof(CellCommon, CC_type)] ==
+	      CT_TEXT);
+    if (isText && n > CELL_TEXT_BUFFER_SIZE + sizeof(SSMetaEntry))
+	n = CELL_TEXT_BUFFER_SIZE + sizeof(SSMetaEntry);
+#ifdef DO_DBCS
+    EC_ERROR_IF(n > sizeof(((SpreadsheetNameParameters *) 0)->SNP_definition),
+		SSHEET_PASTE_ENTRY_TOO_LARGE);
+#else
+    EC_ERROR_IF(n > 2 * MAX_NAME_DEF_LENGTH, SSHEET_PASTE_ENTRY_TOO_LARGE);
+#endif
+    if (n > sizeof(psf->PSF_cell) - sizeof(TCHAR))
+	n = sizeof(psf->PSF_cell) - sizeof(TCHAR);
+    memcpy(&psf->PSF_cell, src, n);
+    if (isText) {
+	/* the null after the (possibly cut) text */
+	end = (byte *) &psf->PSF_cell + n;
+	memset(end, 0, sizeof(TCHAR));
+	n = (word) (n + sizeof(TCHAR));
+	EC_ERROR_IF(end + sizeof(TCHAR) > psf->PSF_cell.PCE_data +
+		    CELL_TEXT_BUFFER_SIZE + sizeof(TCHAR),
+		    SSHEET_PASTE_ENTRY_TOO_LARGE);
+    }
+    *size = (word) (n - sizeof(SSMetaEntry));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PasteRetrieveStyleEntry
+ ***********************************************************************
+ * The style entry of token (entry and DOS16 CellAttrs) into PSF_style;
+ * TRUE if there is none.
+ */
+static Boolean
+PasteRetrieveStyleEntry(PasteStackFrame *psf, SSMetaStruc *ssm, word token)
+{
+    SSMetaEntry *e;
+    word n;
+
+    ssm->SSMDAS_dataArraySpecifier = DAS_STYLE;
+    e = SSMetaDataArrayGetEntryByToken(ssm, token);
+    if (e == NULL)
+	return TRUE;
+    n = PasteEntrySize(ssm);
+    EC_ERROR_IF(n > sizeof(psf->PSF_style), SSHEET_PASTE_ENTRY_TOO_LARGE);
+    if (n > sizeof(psf->PSF_style))
+	n = sizeof(psf->PSF_style);
+    memcpy(&psf->PSF_style, e, n);
+    SSMetaDataArrayUnlock(ssm);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ConflictGenerateNewName
+ ***********************************************************************
+ * The resolution number (PSF_conflictResNum, counted up) written after
+ * the name, or over its end if PSF_maxNameLength leaves too little
+ * room; returns the new name's length.
+ */
+word
+ConflictGenerateNewName(PasteStackFrame *psf, TCHAR *name)
+{
+    word len = 0;
+    sword avail;
+    TCHAR *pos;
+
+    while (name[len] != 0)
+	len++;
+    avail = (sword) (psf->PSF_maxNameLength - len);
+    pos = name + len;
+    if (avail < RESOLUTION_NUM_CHARS)
+	pos = name + len - RESOLUTION_NUM_CHARS + avail;
+    (void) UtilHex32ToAscii((char *) pos, psf->PSF_conflictResNum,
+			    UHTAF_NULL_TERMINATE);
+    len = 0;
+    while (name[len] != 0)
+	len++;
+    psf->PSF_conflictResNum++;
+    return len;
+}
+
+/***********************************************************************
+ *		InitFormatInfoStruc
+ ***********************************************************************
+ * A FormatInfoStruc (locked, *mem its block) on the spreadsheet's
+ * format array.
+ */
+static FormatInfoStruc *
+InitFormatInfoStruc(optr oself, MemHandle *mem)
+{
+    SpreadsheetInstance *ssi;
+    FormatInfoStruc *fis;
+
+    *mem = MemAlloc(sizeof(FormatInfoStruc), HF_SWAPABLE,
+		    HAF_LOCK | HAF_ZERO_INIT | HAF_NO_ERR);
+    fis = MemDeref(*mem);
+    ssi = SpreadsheetInstOf(oself);
+    fis->FIS_signature = FORMAT_INFO_STRUC_ID;
+    fis->FIS_childBlk = (MemHandle) -1;
+    fis->FIS_userDefFmtArrayFileHan = ssi->SSI_cellParams.CFP_file;
+    fis->FIS_userDefFmtArrayBlkHan = ssi->SSI_formatArray;
+    return fis;
+}
+
+/***********************************************************************
+ *		PasteHandleFormatConflicts
+ ***********************************************************************
+ * The scrap's user-defined formats into the format translation table:
+ * a format whose name is new is added; one of the same name and the
+ * same parameters is the spreadsheet's; on a conflict the user chooses
+ * (first time) the spreadsheet's format or the scrap's under a new
+ * name.
+ */
+static void
+PasteHandleFormatConflicts(optr oself, PasteStackFrame *psf,
+			   SSMetaStruc *ssm)
+{
+    MemHandle mem;
+    FormatInfoStruc *fis;
+    FormatParams *fp;
+    word size, orig, tok, newTok;
+
+    fis = InitFormatInfoStruc(oself, &mem);
+    psf->PSF_conflictFormatAdded = 0;
+    psf->PSF_conflictResNum = 0;
+    ssm->SSMDAS_dataArraySpecifier = DAS_FORMAT;
+    SSMetaDataArrayResetEntryPointer(ssm);
+    while (!PasteRetrieveEntry(psf, ssm, &size)) {
+	/* (a CT_TEXT byte in the entry got a null appended) */
+	EC_ERROR_IF(size != sizeof(FormatParams) +
+		    ((psf->PSF_cell.PCE_data[offsetof(CellCommon, CC_type)] ==
+		      CT_TEXT) ? sizeof(TCHAR) : 0),
+		    REQUESTED_ENTRY_IS_TOO_LARGE);
+	orig = psf->PSF_cell.PCE_entry.SSME_token;
+	if (orig & FORMAT_ID_PREDEF)
+	    continue;
+	/* a user-defined format */
+	fp = (FormatParams *) psf->PSF_cell.PCE_data;
+	for (;;) {
+	    memcpy(&fis->FIS_curParams, fp, sizeof(FormatParams));
+	    tok = FloatFormatGetFormatTokenWithName(fis);
+	    if (tok == FLOAT_FORMAT_FORMAT_NAME_NOT_FOUND) {
+		/* the name is new: add the format */
+		psf->PSF_conflictFormatAdded = (byte) TRUE;
+		newTok = FloatFormatAddFormat(fis, fp);
+		EC_ERROR_IF(newTok == 0, PASTE_TRANS_TBL_CANT_ADD_FORMAT);
+		TransTblAddEntry(&psf->PSF_formatTransTbl, orig, newTok);
+		break;
+	    }
+	    /* the same name: the same format? */
+	    if (FloatFormatIsFormatTheSame(fis, fp, tok) ==
+		(word) SPREADSHEET_FORMAT_PARAMS_MATCH) {
+		TransTblAddEntry(&psf->PSF_formatTransTbl, orig, tok);
+		break;
+	    }
+	    /* a conflict: the first time the user decides */
+	    if (psf->PSF_conflictResNum < 1 &&
+		!PasteConflictQueryUser(fp->FP_formatName,
+					@PasteResolveFormatConflictStr)) {
+		/* the spreadsheet's definition */
+		TransTblAddEntry(&psf->PSF_formatTransTbl, orig, tok);
+		break;
+	    }
+	    /* the scrap's format under a new name */
+	    psf->PSF_maxNameLength = MAX_NAME_LENGTH;
+	    (void) ConflictGenerateNewName(psf, fp->FP_formatName);
+	}
+	psf->PSF_conflictResNum = 0;	/* 0 for the next conflict */
+    }
+    MemFree(mem);
+    PasteUnlockSSMetaDataArrayIfEntriesPresent(ssm);
+    if (psf->PSF_conflictFormatAdded == (byte) TRUE) {
+	/* the format controller updates its list */
+	SS_SendNotification(oself, SNFLAGS_FORMAT_LIST_CHANGE);
+    }
+}
+
+/***********************************************************************
+ *		PasteCheckOffEdge
+ ***********************************************************************
+ * TRUE if the scrap at the selection goes past the last row or column.
+ */
+static Boolean
+PasteCheckOffEdge(optr oself, PasteStackFrame *psf, SSMetaStruc *ssm)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    if ((word) (psf->PSF_selectedRange.R_left + ssm->SSMDAS_scrapCols - 1) >
+	ssi->SSI_maxCol)
+	return TRUE;
+    if ((word) (psf->PSF_selectedRange.R_top + ssm->SSMDAS_scrapRows - 1) >
+	ssi->SSI_maxRow)
+	return TRUE;
+    return FALSE;
+}
+
+#if _PROTECT_CELL
+/***********************************************************************
+ *		PasteCheckProtection
+ ***********************************************************************
+ * TRUE if the selection or the scrap at its start has protected cells.
+ */
+static Boolean
+PasteCheckProtection(optr oself, PasteStackFrame *psf, SSMetaStruc *ssm)
+{
+    word top = (word) psf->PSF_selectedRange.R_top;
+    word left = (word) psf->PSF_selectedRange.R_left;
+
+    ECCheckInstancePtr(oself);
+    if (CheckProtectedCell(oself, top, left,
+			   (word) psf->PSF_selectedRange.R_bottom,
+			   (word) psf->PSF_selectedRange.R_right))
+	return TRUE;
+    return CheckProtectedCell(oself, top, left,
+			      (word) (top + ssm->SSMDAS_scrapRows - 1),
+			      (word) (left + ssm->SSMDAS_scrapCols - 1));
+}
+#endif
+
+/***********************************************************************
+ *		PasteCheckShapeCompatibility
+ ***********************************************************************
+ * The number of copies of the scrap across and down the selection
+ * (PSF_row/colMultiple, _Count; one for a single cell); TRUE if the
+ * selection is no multiple of the scrap.
+ */
+static Boolean
+PasteCheckShapeCompatibility(PasteStackFrame *psf, SSMetaStruc *ssm)
+{
+    word n;
+
+    if (psf->PSF_selectedRange.R_right == psf->PSF_selectedRange.R_left &&
+	psf->PSF_selectedRange.R_bottom == psf->PSF_selectedRange.R_top) {
+	psf->PSF_singleCellSelected--;
+	psf->PSF_rowMultiple = 1;
+	psf->PSF_rowCount = 1;
+	psf->PSF_colMultiple = 1;
+	psf->PSF_colCount = 1;
+	return FALSE;
+    }
+    n = (word) (psf->PSF_selectedRange.R_bottom -
+		psf->PSF_selectedRange.R_top + 1);
+    if (n % ssm->SSMDAS_scrapRows != 0)
+	return TRUE;
+    psf->PSF_rowMultiple = (word) (n / ssm->SSMDAS_scrapRows);
+    psf->PSF_rowCount = psf->PSF_rowMultiple;
+    n = (word) (psf->PSF_selectedRange.R_right -
+		psf->PSF_selectedRange.R_left + 1);
+    psf->PSF_colMultiple = (word) (n / ssm->SSMDAS_scrapCols);
+    psf->PSF_colCount = psf->PSF_colMultiple;
+    return (n % ssm->SSMDAS_scrapCols) != 0;
+}
+
+/***********************************************************************
+ *		PasteFormulaTranslateNamesCallback
+ ***********************************************************************
+ * A name of the scrap's formula gets its token in the spreadsheet.
+ */
+static void
+PasteFormulaTranslateNamesCallback(ParserTokenType type, byte *data,
+				   void *cbData)
+{
+    PasteStackFrame *psf = cbData;
+    word dst;
+
+    if (type != PARSER_TOKEN_NAME)
+	return;
+    if (!TransTblSearch(&psf->PSF_nameTransTbl,
+			GetWord(data + offsetof(ParserTokenNameData,
+						PTND_name)), &dst))
+	SetWord(data + offsetof(ParserTokenNameData, PTND_name), dst);
+}
+
+/* the names of the formula cell (in PSF_cell) translated */
+static void
+PasteFormulaTranslateNames(PasteStackFrame *psf, byte *cell)
+{
+    ParserForeachReference(cell + sizeof(CellFormula),
+			   PasteFormulaTranslateNamesCallback, psf);
+}
+
+/***********************************************************************
+ *		InitCellAttrsPtr
+ ***********************************************************************
+ * The attributes of the cell to make: NULL (the current ones) if the
+ * scrap has no styles, else the style entry's, into *attrs.
+ */
+static const CellAttrs *
+InitCellAttrsPtr(PasteStackFrame *psf, SSMetaStruc *ssm, CellAttrs *attrs)
+{
+    ssm->SSMDAS_dataArraySpecifier = DAS_STYLE;
+    if (SSMetaDataArrayGetNumEntries(ssm) == 0)
+	return NULL;
+    CellAttrsFromDOS16(attrs, psf->PSF_style.PSE_data);
+    return attrs;
+}
+
+/***********************************************************************
+ *		PasteCreateTextCell, PasteCreateConstantCell,
+ *		PasteCreateEmptyCell
+ ***********************************************************************
+ * The cell of the scrap's entry (size bytes) at (row, column).
+ */
+static void
+PasteCreateTextCell(optr oself, const CellAttrs *attrs, word row,
+		    word column, const byte *cell, word size)
+{
+    EC_ERROR_IF(((const CellCommon *) cell)->CC_type != CT_TEXT,
+		ROUTINE_USING_BAD_PARAMS);
+    AllocTextCell(oself, attrs, row, column,
+		  (const TCHAR *) (cell + sizeof(CellCommon)),
+		  (word) ((word) (size - sizeof(CellCommon) - sizeof(TCHAR)) /
+			  sizeof(TCHAR)));
+}
+
+static void
+PasteCreateConstantCell(optr oself, const CellAttrs *attrs, word row,
+			word column, const byte *cell)
+{
+    FloatNum value;
+
+    EC_ERROR_IF(((const CellCommon *) cell)->CC_type != CT_CONSTANT,
+		ROUTINE_USING_BAD_PARAMS);
+    memcpy(&value, cell + offsetof(CellConstant, CC_current),
+	   sizeof(value));
+    AllocConstantCell(oself, attrs, row, column, &value);
+}
+
+static void
+PasteCreateEmptyCell(optr oself, const CellAttrs *attrs, word row,
+		     word column)
+{
+    AllocEmptyCell(oself, row, column, attrs);
+}
+
+/***********************************************************************
+ *		PasteCreateFormulaCell
+ ***********************************************************************
+ * The formula cell of the scrap's entry: its names translated, its
+ * tokens saved and evaluated, then its attributes set.
+ */
+static void
+PasteCreateFormulaCell(optr oself, PasteStackFrame *psf,
+		       const CellAttrs *attrs, word row, word column,
+		       byte *cell)
+{
+    PCT_vars vars;
+    CellCommon *cc;
+    word formulaSize, token, old;
+
+    EC_ERROR_IF(((CellCommon *) cell)->CC_type != CT_FORMULA &&
+		((CellCommon *) cell)->CC_type != CT_DISPLAY_FORMULA,
+		ROUTINE_USING_BAD_PARAMS);
+    PasteFormulaTranslateNames(psf, cell);
+    memset(&vars, 0, sizeof(vars));
+    SpreadsheetInitCommonParams(oself, &vars);
+    vars.PCTV_params.VP_parser.C_parameters.PP_parserBufferSize =
+	PARSE_TEXT_BUFFER_SIZE;
+    vars.PCTV_params.VP_parser.C_parameters.PP_flags = 0;
+    formulaSize = GetWord(cell + offsetof(CellFormula, CF_formulaSize));
+    memcpy(vars.PCTV_parseBuffer, cell + sizeof(CellFormula), formulaSize);
+    SpreadsheetAllocFormulaCellNoGC(oself, &vars,
+				    vars.PCTV_parseBuffer + formulaSize,
+				    row, column);
+    /*
+     * The attributes can't be passed to SpreadsheetAllocFormulaCell:
+     * their token now, saved in the cell.
+     */
+    (void) CreateNewCellAttrs(oself, row, column, attrs, &token);
+    cc = SpreadsheetCellLock(oself, row, column);
+    if (cc == NULL)
+	return;
+    old = cc->CC_attrs;
+    cc->CC_attrs = token;
+    SpreadsheetCellDirty(cc);
+    SpreadsheetCellUnlock(cc);
+    /* a reference less to the old token if the style changed */
+    if (old != token)
+	StyleDeleteStyleByToken(oself, old);
+}
+
+/***********************************************************************
+ *		PasteCreateCell
+ ***********************************************************************
+ * The cell of the scrap's entry in PSF_cell (size bytes) at (row,
+ * column), which is the active cell meanwhile; then its dependents
+ * are recalculated (without redraw).
+ */
+static void
+PasteCreateCell(optr oself, PasteStackFrame *psf, SSMetaStruc *ssm,
+		word row, word column, word size)
+{
+    SpreadsheetInstance *ssi;
+    CellReference saveActive;
+    CellAttrs attrs;
+    const CellAttrs *ap;
+    byte *cell = psf->PSF_cell.PCE_data;
+
+    ECCheckInstancePtr(oself);
+    /* the active cell faked: we may paste a copy inside the selection */
+    ssi = SpreadsheetInstOf(oself);
+    saveActive = ssi->SSI_active;
+    ssi->SSI_active.CR_row = row;
+    ssi->SSI_active.CR_column = column;
+    switch (((CellCommon *) cell)->CC_type) {
+    case CT_TEXT:
+	ap = InitCellAttrsPtr(psf, ssm, &attrs);
+	PasteCreateTextCell(oself, ap, row, column, cell, size);
+	break;
+    case CT_CONSTANT:
+	ap = InitCellAttrsPtr(psf, ssm, &attrs);
+	PasteCreateConstantCell(oself, ap, row, column, cell);
+	break;
+    case CT_FORMULA:
+    case CT_DISPLAY_FORMULA:
+	ap = InitCellAttrsPtr(psf, ssm, &attrs);
+	PasteCreateFormulaCell(oself, psf, ap, row, column, cell);
+	break;
+    case CT_EMPTY:
+	ap = InitCellAttrsPtr(psf, ssm, &attrs);
+	PasteCreateEmptyCell(oself, ap, row, column);
+	break;
+    default:
+	break;
+    }
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    row = ssi->SSI_active.CR_row;
+    column = ssi->SSI_active.CR_column;
+    ssi->SSI_flags |= SF_SUPPRESS_REDRAW;
+    (void) RecalcDependents(oself, row, column);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_flags &= ~SF_SUPPRESS_REDRAW;
+    ssi->SSI_active = saveActive;
+}
+
+/***********************************************************************
+ *		PasteSetAttrsFinish
+ ***********************************************************************
+ * The pasted cell exists (an empty one with the default attributes if
+ * nothing was made) and is dirty.
+ */
+static void
+PasteSetAttrsFinish(optr oself, word row, word column)
+{
+    void *cell;
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell == NULL) {
+	AllocEmptyCell(oself, row, column, NULL);
+	cell = SpreadsheetCellLock(oself, row, column);
+	if (cell == NULL)
+	    return;
+    }
+    SpreadsheetCellDirty(cell);
+    SpreadsheetCellUnlock(cell);
+}
+
+/***********************************************************************
+ *		PasteUpdateCellVarsInStackFrame
+ ***********************************************************************
+ * PSF_style the style of the cell in PSF_cell (if the scrap has
+ * styles), its user-defined format translated.
+ */
+static void
+PasteUpdateCellVarsInStackFrame(PasteStackFrame *psf, SSMetaStruc *ssm)
+{
+    word token, format, dst;
+
+    token = GetWord(psf->PSF_cell.PCE_data + offsetof(CellCommon,
+						      CC_attrs));
+    if (token == psf->PSF_style.PSE_entry.SSME_token)
+	return;
+    ssm->SSMDAS_dataArraySpecifier = DAS_STYLE;
+    if (SSMetaDataArrayGetNumEntries(ssm) == 0)
+	return;
+    (void) PasteRetrieveStyleEntry(psf, ssm, token);
+    format = GetWord(psf->PSF_style.PSE_data + CA_FORMAT_DOS16);
+    if (format & FORMAT_ID_PREDEF)
+	return;				/* not going to change */
+    if (TransTblSearch(&psf->PSF_formatTransTbl, format, &dst)) {
+	EC_ERROR_IF(TRUE, PASTE_TRANS_TBL_CANT_LOCATE_FORMAT);
+	return;
+    }
+    SetWord(psf->PSF_style.PSE_data + CA_FORMAT_DOS16, dst);
+}
+
+/***********************************************************************
+ *		PastePasteScrapInstance
+ ***********************************************************************
+ * One copy of the scrap with its upper left at (row, column).
+ */
+static void
+PastePasteScrapInstance(optr oself, CellLocals *locals,
+			PasteStackFrame *psf, SSMetaStruc *ssm, word row,
+			word column)
+{
+    SpreadsheetInstance *ssi;
+    word size, r, c;
+
+    ECCheckInstancePtr(oself);
+    psf->PSF_instanceRow = row;
+    psf->PSF_instanceCol = column;
+    locals->CL_gstate = CreateGState(oself);
+    ssi = SpreadsheetInstOf(oself);
+    locals->CL_origin = ssi->SSI_visible.CR_start;
+    locals->CL_drawFlags = ssi->SSI_drawFlags;
+    ssm->SSMDAS_dataArraySpecifier = DAS_CELL;
+    SSMetaDataArrayResetEntryPointer(ssm);
+    for (;;) {
+	ssm->SSMDAS_dataArraySpecifier = DAS_CELL;
+	if (PasteRetrieveEntry(psf, ssm, &size))
+	    break;
+	/* no bigger than the biggest cell, a formula */
+	EC_ERROR_IF(size > CELL_FORMULA_BUFFER_SIZE,
+		    REQUESTED_ENTRY_IS_TOO_LARGE);
+	r = (word) (psf->PSF_cell.PCE_entry.SSME_coordRow +
+		    psf->PSF_instanceRow);
+	c = (word) (psf->PSF_cell.PCE_entry.SSME_coordCol +
+		    psf->PSF_instanceCol);
+	PasteUpdateCellVarsInStackFrame(psf, ssm);
+	PasteCreateCell(oself, psf, ssm, r, c, size);
+	PasteSetAttrsFinish(oself, r, c);
+    }
+    DestroyGState(oself);
+    PasteUnlockSSMetaDataArrayIfEntriesPresent(ssm);
+}
+
+/***********************************************************************
+ *		PasteInitStackFrame
+ ***********************************************************************
+ * The PasteStackFrame zeroed (but PSF_clearDest) and set up: the
+ * spreadsheet, the scrap, whether it came from this spreadsheet, the
+ * selection.
+ */
+static void
+PasteInitStackFrame(optr oself, CellLocals *locals, PasteStackFrame *psf,
+		    SSMetaStruc *ssm)
+{
+    SpreadsheetInstance *ssi;
+
+    locals->CL_styleToken = DEFAULT_STYLE_TOKEN;
+    StyleGetStyleByToken(oself, DEFAULT_STYLE_TOKEN, &locals->CL_cellAttrs);
+    memset(psf, 0, offsetof(PasteStackFrame, PSF_clearDest));
+    psf->PSF_style.PSE_entry.SSME_token = INVALID_STYLE_TOKEN;
+    psf->PSF_formatTransTbl.TT_sig = TRANS_TABLE_SIG;
+    psf->PSF_nameTransTbl.TT_sig = TRANS_TABLE_SIG;
+    psf->PSF_ssheetObjBlkHan = OptrToHandle(oself);
+    psf->PSF_ssheetObjChunkHan = OptrToChunk(oself);
+    psf->PSF_vmFileHan = ssm->SSMDAS_vmFileHan;
+    psf->PSF_hdrBlkVMHan = ssm->SSMDAS_hdrBlkVMHan;
+    /*
+     * The source the same spreadsheet?  (PSF_sourceID, which nothing
+     * read, is not set: the source is an optr.)
+     */
+    if (ssm->SSMDAS_sourceID == oself)
+	psf->PSF_sourceEqualsDest = (byte) -1;
+    ssi = SpreadsheetInstOf(oself);
+    psf->PSF_selectedRange.R_top = (sword) ssi->SSI_selected.CR_start.CR_row;
+    psf->PSF_selectedRange.R_bottom = (sword) ssi->SSI_selected.CR_end.CR_row;
+    psf->PSF_selectedRange.R_left =
+	(sword) ssi->SSI_selected.CR_start.CR_column;
+    psf->PSF_selectedRange.R_right =
+	(sword) ssi->SSI_selected.CR_end.CR_column;
+}
+
+/***********************************************************************
+ *		PasteProcessCells
+ ***********************************************************************
+ * Check the paste, resolve the formats and names, clear the
+ * destination if asked, then paste the copies of the scrap, left to
+ * right, then down.  TRUE (after an error box) if it can't be done.
+ */
+static Boolean
+PasteProcessCells(optr oself, CellLocals *locals, PasteStackFrame *psf,
+		  SSMetaStruc *ssm)
+{
+    SpreadsheetInstance *ssi;
+    optr err = NullOptr;
+    CellRange range;
+    word top, left, bottom, right;
+
+#if _PROTECT_CELL
+    if (PasteCheckProtection(oself, psf, ssm))
+	err = @CellProtectionError;
+    else
+#endif
+    if (PasteCheckOffEdge(oself, psf, ssm))
+	err = @PasteOffEdge;
+    else if (PasteCheckShapeCompatibility(psf, ssm))
+	err = @PasteBadShape;
+    if (err != NullOptr)
+	goto errAbort;
+    PasteHandleFormatConflicts(oself, psf, ssm);
+    /* (from the same spreadsheet there are no conflicts) */
+    if (PasteHandleNameConflicts(oself, psf, ssm)) {
+	err = @PasteNameNoSpace;
+	goto errAbort;
+    }
+    /* erase the destination cells if the caller asks */
+    if (psf->PSF_clearDest) {
+	ssi = SpreadsheetInstOf(oself);
+	range.CR_start.CR_row = ssi->SSI_selected.CR_start.CR_row;
+	range.CR_end.CR_row = (word) (range.CR_start.CR_row +
+				      ssm->SSMDAS_scrapRows - 1);
+	range.CR_start.CR_column = ssi->SSI_selected.CR_start.CR_column;
+	range.CR_end.CR_column = (word) (range.CR_start.CR_column +
+					 ssm->SSMDAS_scrapCols - 1);
+	SpreadsheetClearRange(ssi, &range, SCF_CLEAR_DATA |
+			      SCF_CLEAR_ATTRIBUTES);
+    }
+    /* the first copy */
+    top = (word) psf->PSF_selectedRange.R_top;
+    left = (word) psf->PSF_selectedRange.R_left;
+    if ((sword) (word) (top + ssm->SSMDAS_scrapRows) <= 0)
+	return FALSE;
+    bottom = (word) (top + ssm->SSMDAS_scrapRows - 1);
+    if ((sword) (word) (left + ssm->SSMDAS_scrapCols) <= 0)
+	return FALSE;
+    right = (word) (left + ssm->SSMDAS_scrapCols - 1);
+    for (;;) {
+	PastePasteScrapInstance(oself, locals, psf, ssm, top, left);
+	if (--psf->PSF_colCount != 0) {
+	    /* the next copy to the right */
+	    left = (word) (left + ssm->SSMDAS_scrapCols);
+	    right = (word) (right + ssm->SSMDAS_scrapCols);
+	    continue;
+	}
+	if (--psf->PSF_rowCount == 0)
+	    break;
+	/* the next copy on the next row */
+	psf->PSF_colCount = psf->PSF_colMultiple;
+	top = (word) (top + ssm->SSMDAS_scrapRows);
+	bottom = (word) (bottom + ssm->SSMDAS_scrapRows);
+	left = (word) psf->PSF_selectedRange.R_left;
+	right = (word) (left + ssm->SSMDAS_scrapCols - 1);
+    }
+    (void) bottom;
+    (void) right;
+    return FALSE;
+
+errAbort:
+    PasteNameNotifyDB(err, NULL, NULL);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PasteDoPaste
+ ***********************************************************************
+ * Paste the scrap of ssm into the selection; a single selected cell
+ * becomes the scrap's range.  TRUE on an error.
+ */
+static Boolean
+PasteDoPaste(optr oself, CellLocals *locals, PasteStackFrame *psf,
+	     SSMetaStruc *ssm)
+{
+    SpreadsheetInstance *ssi;
+    Boolean err;
+    word n;
+
+    ECCheckInstancePtr(oself);
+    SpreadsheetMarkBusy();
+    PasteInitStackFrame(oself, locals, psf, ssm);
+    err = PasteProcessCells(oself, locals, psf, ssm);
+    if (!err) {
+	ECCheckInstancePtr(oself);
+	if (psf->PSF_singleCellSelected != 0) {
+	    EC_ERROR_IF(psf->PSF_rowMultiple != 1,
+			ROUTINE_USING_BAD_PARAMS);
+	    EC_ERROR_IF(psf->PSF_colMultiple != 1,
+			ROUTINE_USING_BAD_PARAMS);
+	    /* the range faked (and left so) */
+	    ssi = SpreadsheetInstOf(oself);
+	    n = (word) (ssm->SSMDAS_scrapRows +
+			psf->PSF_selectedRange.R_top);
+	    if (n != 0)
+		n--;
+	    ssi->SSI_selected.CR_end.CR_row = n;
+	    n = (word) (ssm->SSMDAS_scrapCols +
+			psf->PSF_selectedRange.R_left);
+	    if (n != 0)
+		n--;
+	    ssi->SSI_selected.CR_end.CR_column = n;
+	}
+	ECCheckInstancePtr(oself);
+    }
+    /* (the asm freed the tables only after a paste without error) */
+    TransTblCleanUp(psf);
+    SpreadsheetMarkNotBusy();
+    return err;
+}
+
+/***********************************************************************
+ *		PasteCommon
+ ***********************************************************************
+ * Paste the clipboard's item (flags: normal or quick); TRUE on an error
+ * or if there is no scrap; *sameSheet whether the scrap came from this
+ * spreadsheet.
+ */
+Boolean
+PasteCommon(optr oself, ClipboardItemFlags flags, Boolean *sameSheet)
+{
+    CellLocals locals;
+    PasteStackFrame psf;
+    SSMetaStruc ssm;
+    Boolean err = TRUE;
+
+    memset(&locals, 0, sizeof(locals));
+    memset(&psf, 0, sizeof(psf));
+    memset(&ssm, 0, sizeof(ssm));
+    *sameSheet = FALSE;
+    if (SSMetaInitForPaste(&ssm, flags)) {
+	psf.PSF_clearDest = FALSE;	/* no erasing before the paste */
+	err = PasteDoPaste(oself, &locals, &psf, &ssm);
+	*sameSheet = (psf.PSF_sourceEqualsDest != 0);
+    }
+    /* also after an error: it gives the item back */
+    SSMetaDoneWithPaste(&ssm);
+    return err;
+}
+
+/***********************************************************************
+ *		SpreadsheetDoPaste -- MSG_META_CLIPBOARD_PASTE
+ ***********************************************************************/
+@extern method SpreadsheetClass, MSG_META_CLIPBOARD_PASTE
+{
+    Boolean sameSheet;
+
+    (void) PasteCommon(oself, 0, &sameSheet);
+    CutCopyRedrawRange(oself);
+}
+
+/***********************************************************************
+ *		SetSelectionAt0_0
+ ***********************************************************************
+ * The selection and the active cell A1.
+ */
+static void
+SetSelectionAt0_0(optr oself)
+{
+    SpreadsheetRangeParams srp;
+
+    memset(&srp, 0, sizeof(srp));
+    @call oself::MSG_SPREADSHEET_SET_SELECTION(&srp);
+}
+
+/***********************************************************************
+ *		PasteLow -- MSG_SSHEET_PASTE_FROM_DATA_FILE
+ ***********************************************************************
+ * Paste the scrap of headerBlock in file at A1, no redraw.
+ */
+@extern method SpreadsheetClass, MSG_SSHEET_PASTE_FROM_DATA_FILE
+{
+    CellLocals locals;
+    PasteStackFrame psf;
+    SSMetaStruc ssm;
+
+    (void) transferChain;
+    SetSelectionAt0_0(oself);
+    memset(&locals, 0, sizeof(locals));
+    memset(&psf, 0, sizeof(psf));
+    memset(&ssm, 0, sizeof(ssm));
+    SSMetaInitForRetrieval(&ssm, file, headerBlock);
+    psf.PSF_clearDest = FALSE;		/* no erasing before the paste */
+    (void) PasteDoPaste(oself, &locals, &psf, &ssm);
+}

@@ -1,0 +1,286 @@
+/*
+ * spreadsheetMethodMouse.goc -- after spreadsheetMethodMouse.asm: mouse
+ * input: selecting with the mouse (the active cell is the anchor),
+ * double clicks bringing up a cell's note, quick-transfer feedback, the
+ * mouse grab.
+ */
+@include "ssheetInt.goh"
+
+/*
+ * StartLargeMouse: the mouse position of a large mouse event (integer
+ * part; a negative coordinate is 0).
+ */
+static void
+StartLargeMouse(const LargeMouseData *lmd, PointDWord *pos)
+{
+    pos->PD_y = lmd->LMD_location.PDF_y.DWF_int;
+    if (pos->PD_y < 0) {
+	pos->PD_y = 0;
+    }
+    pos->PD_x = lmd->LMD_location.PDF_x.DWF_int;
+    if (pos->PD_x < 0) {
+	pos->PD_x = 0;
+    }
+}
+
+/*
+ * Return_MRF_PROCESSED_SET_PTR: processed, the spreadsheet's pointer.
+ */
+static void
+ReturnProcessedSetPtr(MouseReturnParams *retVal)
+{
+    retVal->flags = MRF_PROCESSED | MRF_SET_POINTER_IMAGE;
+    retVal->ptrImage = @ptrSSheet;
+}
+
+/*
+ * GrabMouse: the large mouse grab and the gadget exclusive.
+ */
+void
+GrabMouse(optr oself)
+{
+    ECCheckInstancePtr(oself);
+    SpreadsheetInstOf(oself)->SSI_flags |= SF_HAVE_GRAB;
+    VisGrabLargeMouse(oself);
+    /*
+     * Grab the gadget exclusive, too
+     */
+    @call oself::MSG_VIS_TAKE_GADGET_EXCL(oself);
+}
+
+/*
+ * ReleaseMouse: release the mouse and the gadget exclusive.
+ */
+void
+ReleaseMouse(optr oself)
+{
+    SpreadsheetInstance *ssi;
+
+    VisReleaseMouse(oself);
+    ssi = SpreadsheetInstOf(oself);
+    EC_ERROR_IF(!(ssi->SSI_flags & SF_HAVE_GRAB),
+		SPREADSHEET_DOESNT_HAVE_MOUSE_GRAB);
+    ssi->SSI_flags &= ~SF_HAVE_GRAB;
+    /*
+     * Release the gadget exclusive, too
+     */
+    @call oself::MSG_VIS_RELEASE_GADGET_EXCL(oself);
+}
+
+/*
+ * SendBringUpNote: tell our subclass about a double click on a cell
+ * (MSG_SPREADSHEET_DISPLAY_NOTE with flags plus SDCF_CELL_EXISTS and
+ * SDCF_NOTE_EXISTS as they are, the CellType in the high byte); returns
+ * what was sent, *hasNote TRUE if the cell has a note.
+ */
+word
+SendBringUpNote(optr oself, word row, word column,
+		SpreadsheetDoubleClickFlags flags, Boolean *hasNote)
+{
+    CellCommon *cell;
+    CellType type = CT_EMPTY;
+    dword notes;
+    word data;
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell != NULL) {
+	/*
+	 * Cell exists, check for a note.
+	 */
+	memcpy(&notes, &cell->CC_notes, sizeof(notes));
+	flags |= SDCF_CELL_EXISTS;
+	type = cell->CC_type;
+	SpreadsheetCellUnlock(cell);
+	/*
+	 * (the asm tested the high word, the group of the DB item; it
+	 * read CC_type through the overwritten pointer: here the cell's)
+	 */
+	if (notes >> 16) {
+	    flags |= SDCF_NOTE_EXISTS;
+	}
+    }
+    data = (word) flags | ((word) type << 8);
+    @call oself::MSG_SPREADSHEET_DISPLAY_NOTE(data);
+    *hasNote = (flags & SDCF_NOTE_EXISTS) != 0;
+    return data;
+}
+
+/*
+ * BringUpNoteIfOneExists: SendBringUpNote for the active cell as a
+ * mouse click; TRUE if it has a note.
+ */
+static Boolean
+BringUpNoteIfOneExists(optr oself)
+{
+    SpreadsheetInstance *ssi;
+    Boolean hasNote;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    (void) SendBringUpNote(oself, ssi->SSI_active.CR_row,
+			   ssi->SSI_active.CR_column, SDCF_MOUSE_CLICK,
+			   &hasNote);
+    return hasNote;
+}
+
+/*
+ * MSG_META_LARGE_START_SELECT: grab the mouse; without UIFA_EXTEND
+ * deselect, make the cell under the mouse active and, on a double
+ * click, bring up its note.
+ */
+@extern method SpreadsheetClass, MSG_META_LARGE_START_SELECT
+{
+    PointDWord pos;
+    word row, column;
+
+    EC_ERROR_IF(pself->SSI_attributes & SA_ENGINE_MODE,
+		MESSAGE_NOT_HANDLED_IN_ENGINE_MODE);
+    GrabMouse(oself);
+    if (!(largeMouseDataStruct->LMD_uiFunctionsActive & UIFA_EXTEND)) {
+	DeselectRange(oself);
+	/*
+	 * Get the cell under the mouse
+	 */
+	StartLargeMouse(largeMouseDataStruct, &pos);
+	Pos32ToVisCell(oself, &pos, &row, &column);
+	MoveActiveCell(oself, row, column);
+	/*
+	 * Double click?  Bring up a note if one exists; release the
+	 * mouse so we won't select while it comes up.
+	 */
+	if ((largeMouseDataStruct->LMD_buttonInfo & BI_DOUBLE_PRESS) &&
+	    BringUpNoteIfOneExists(oself)) {
+	    ReleaseMouse(oself);
+	}
+    }
+    ReturnProcessedSetPtr(retVal);
+}
+
+/*
+ * MSG_META_LARGE_DRAG_SELECT: nothing but the pointer.
+ */
+@extern method SpreadsheetClass, MSG_META_LARGE_DRAG_SELECT
+{
+    (void) oself;
+    (void) largeMouseDataStruct;
+    EC_ERROR_IF(pself->SSI_attributes & SA_ENGINE_MODE,
+		MESSAGE_NOT_HANDLED_IN_ENGINE_MODE);
+    ReturnProcessedSetPtr(retVal);
+}
+
+/*
+ * SpreadsheetPtr (MSG_META_LARGE_PTR): with the grab and UIFA_SELECT
+ * the selection follows the mouse (the active cell is the anchor);
+ * during a quick transfer the pointer shows whether we can take it.
+ */
+static void
+SpreadsheetPtr(optr oself, MouseReturnParams *retVal, LargeMouseData *lmd)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    UIFunctionsActive uifa = lmd->LMD_uiFunctionsActive;
+    PointDWord pos;
+    word row, column;
+    ClipboardQueryArgs query;
+    Boolean unsupported;
+    optr source;
+    ClipboardQuickTransferFeedback op;
+
+    EC_ERROR_IF(ssi->SSI_attributes & SA_ENGINE_MODE,
+		MESSAGE_NOT_HANDLED_IN_ENGINE_MODE);
+    if (!(uifa & UIFA_MOVE_COPY)) {
+	/*
+	 * Ignore pointer events if we aren't selecting or don't have
+	 * the grab
+	 */
+	if (!(ssi->SSI_flags & SF_HAVE_GRAB)) {
+	    /*
+	     * Without a selection action going on we provide feedback;
+	     * otherwise we don't muck with the cursor.
+	     */
+	    if (uifa & (UIFA_SELECT | UIFA_MOVE_COPY | UIFA_FEATURES)) {
+		retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+		return;
+	    }
+	    ReturnProcessedSetPtr(retVal);
+	    return;
+	}
+	if (uifa & UIFA_SELECT) {
+	    /*
+	     * Get the cell under the mouse and change the selection
+	     */
+	    StartLargeMouse(lmd, &pos);
+	    Pos32ToVisCell(oself, &pos, &row, &column);
+	    (void) AddAnchoredSelection(oself, row, column, row, column);
+	    ReturnProcessedSetPtr(retVal);
+	    return;
+	}
+    }
+    /*
+     * A quick transfer: really in progress, and are we in the view?
+     */
+    if (ClipboardGetQuickTransferStatus() &&
+	(ssi->SSI_flags & SF_IN_VIEW)) {
+	if (!(ssi->SSI_flags & SF_HAVE_GRAB)) {
+	    GrabMouse(oself);
+	}
+	/*
+	 * Does the quick-transfer item support CIF_SPREADSHEET?
+	 */
+	ClipboardQueryItem(CIF_QUICK, &query);
+	unsupported = TRUE;
+	if (query.CQA_numFormats != 0) {
+	    unsupported = ClipboardTestItemFormat(query.CQA_header,
+			FormatIDFromManufacturerAndType(
+				MANUFACTURER_ID_GEOWORKS, CIF_SPREADSHEET));
+	}
+	/*
+	 * Move within the same block (another object), copy otherwise
+	 * (kept: the asm's comparison makes ourselves a copy too)
+	 */
+	source = ClipboardGetItemInfo(query.CQA_header);
+	op = CQTF_COPY;
+	if (OptrToHandle(source) == OptrToHandle(oself) &&
+	    OptrToChunk(source) != OptrToChunk(oself)) {
+	    op = CQTF_MOVE;
+	}
+	ClipboardDoneWithItem(query.CQA_header);
+	/*
+	 * now, set the mouse pointer shape to provide feedback
+	 */
+	if (unsupported) {
+	    op = CQTF_CLEAR;
+	}
+	ClipboardSetQuickTransferFeedback(op, uifa);
+	SpreadsheetInstOf(oself)->SSI_flags |= SF_DOING_FEEDBACK;
+    }
+    ReturnProcessedSetPtr(retVal);
+}
+
+@extern method SpreadsheetClass, MSG_META_LARGE_PTR
+{
+    (void) pself;
+    SpreadsheetPtr(oself, retVal, largeMouseDataStruct);
+}
+
+/*
+ * MSG_META_LARGE_END_SELECT: with UIFA_EXTEND the pointer code does
+ * the selection; release the mouse, notify the UI.
+ */
+@extern method SpreadsheetClass, MSG_META_LARGE_END_SELECT
+{
+    EC_ERROR_IF(pself->SSI_attributes & SA_ENGINE_MODE,
+		MESSAGE_NOT_HANDLED_IN_ENGINE_MODE);
+    if (largeMouseDataStruct->LMD_uiFunctionsActive & UIFA_EXTEND) {
+	/*
+	 * Let the PTR handler deal with ctrl selection
+	 */
+	largeMouseDataStruct->LMD_uiFunctionsActive |= UIFA_SELECT;
+	SpreadsheetPtr(oself, retVal, largeMouseDataStruct);
+    }
+    ReleaseMouse(oself);
+    /*
+     * Notify the UI of style change
+     */
+    SS_SendNotificationSelectAdd(oself);
+    ReturnProcessedSetPtr(retVal);
+}

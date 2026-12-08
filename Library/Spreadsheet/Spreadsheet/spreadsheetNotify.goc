@@ -1,0 +1,715 @@
+/*
+ * spreadsheetNotify.goc -- after spreadsheetNotify.asm: the notifications
+ * of the spreadsheet to the controllers (GCN lists of the application:
+ * MSG_META_GCN_LIST_SEND with a MSG_META_NOTIFY_WITH_DATA_BLOCK event),
+ * one per SpreadsheetNotifyFlags bit, and
+ * MSG_META_UI_FORCE_CONTROLLER_UPDATE.  The notification blocks are the
+ * Port32 structures of sCtrlC.goh, math.goh and the text headers
+ * (memory only).
+ */
+@include "ssheetInt.goh"
+@include <Objects/Text/tCtrlC.goh>	/* NotifyJustificationChange */
+
+#define BB_TRUE		0xff
+#define BB_FALSE	0
+
+/*
+ * A notification: the routine filling the block (notify: the locked
+ * block of NS_size bytes, zero-initialized; NS_size 0: the routine
+ * allocates and returns the locked block itself; ssc: the attributes
+ * of the selection, for the SNFLAGS_REQUIRE_SPREADSHEET_NOTIFY_BLOCK
+ * ones), the size, the notification type and the GCN list.
+ */
+typedef MemHandle NotifyRoutine(optr oself, void *notify,
+				const SpreadsheetStyleChange *ssc);
+
+typedef struct {
+    NotifyRoutine		*NS_routine;
+    word			NS_size;
+    GeoWorksNotificationType	NS_gcnType;
+    GeoWorksGenAppGCNListType	NS_appType;
+} NotifStruct;
+
+/***********************************************************************
+ *		SendNotification
+ ***********************************************************************
+ * Send the block (locked; 0: a NULL status event) to the application's
+ * GCN list of ns.
+ */
+static void
+SendNotification(MemHandle block, const NotifStruct *ns)
+{
+    EventHandle event;
+    GCNListSendFlags flags;
+
+    if (block) {
+	MemUnlock(block);
+	MemInitRefCount(block, 1);
+    }
+    event = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, ns->NS_gcnType, block);
+    flags = GCNLSF_SET_STATUS;
+    if (!block)
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send GeodeGetAppObject(0)::MSG_META_GCN_LIST_SEND(flags, event, block,
+				ns->NS_appType, MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		The generation routines
+ ***********************************************************************/
+
+/* NotifySelectStateChange (GenEditControl) */
+static MemHandle
+GenSelectStateNotify(optr oself, void *notify,
+		     const SpreadsheetStyleChange *ssc)
+{
+    NotifySelectStateChange *n = notify;
+    ClipboardQueryArgs qa;
+
+    (void) oself;
+    (void) ssc;
+    n->NSSC_selectionType = SDT_SPREADHSEET;
+    n->NSSC_selectAllAvailable = BB_TRUE;
+    n->NSSC_clipboardableSelection = BB_TRUE;
+    n->NSSC_deleteableSelection = BB_TRUE;		/* can delete */
+    n->NSSC_pasteable = BB_FALSE;		/* assume can't paste */
+    /* does the clipboard have CIF_SPREADSHEET? */
+    ClipboardQueryItem(0, &qa);
+    if (qa.CQA_numFormats) {
+	if (!ClipboardTestItemFormat(qa.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_SPREADSHEET)))
+	    n->NSSC_pasteable = BB_TRUE;
+	/*
+	 * Hack for Wizard to allow GeoCalc to paste text items into the
+	 * edit bar and graphics into the graphics layer.
+	 */
+	else if (OptrToHandle(GrObjTestSupportedTransferFormats(0)))
+	    n->NSSC_pasteable = BB_TRUE;
+    }
+    ClipboardDoneWithItem(qa.CQA_header);
+    return 0;
+}
+
+/* CellAttrs to VisTextCharAttr */
+void
+ConvertCellAttrsToTextAttrs(const CellAttrs *attrs,
+			    VisTextCharAttr *textAttrs)
+{
+    word pointsize = attrs->CA_pointsize;
+    word bg;
+
+    textAttrs->VTCA_textStyles = attrs->CA_style;
+    textAttrs->VTCA_fontID = attrs->CA_font;
+    /* pointsize / 8 (WBFixed) */
+    textAttrs->VTCA_pointSize.WBF_int = (sword) (pointsize >> 3);
+    textAttrs->VTCA_pointSize.WBF_frac = (byte) ((pointsize & 7) << 5);
+    /* text foreground */
+    textAttrs->VTCA_color = attrs->CA_textAttrs.AI_color;
+    textAttrs->VTCA_grayScreen = attrs->CA_textAttrs.AI_grayScreen;
+    /* text background */
+    bg = (word) (attrs->CA_bkgrndAttrs.AI_color.CQ_redOrIndex
+		 | (attrs->CA_bkgrndAttrs.AI_color.CQ_info << 8));
+    textAttrs->VTCA_bgColor = attrs->CA_bkgrndAttrs.AI_color;
+    textAttrs->VTCA_bgGrayScreen = attrs->CA_bkgrndAttrs.AI_grayScreen;
+    /* track kerning, font width and weight */
+    textAttrs->VTCA_trackKerning =
+	(sword) (attrs->CA_trackKern.BBF_frac
+		 | ((byte) attrs->CA_trackKern.BBF_int << 8));
+    textAttrs->VTCA_fontWeight = attrs->CA_fontWeight;
+    textAttrs->VTCA_fontWidth = attrs->CA_fontWidth;
+    /* what we don't use, to reasonable values */
+    textAttrs->VTCA_bgPattern.HP_type = PT_SOLID;
+    textAttrs->VTCA_pattern.HP_type = PT_SOLID;
+    textAttrs->VTCA_extendedStyles = 0;
+    /* the one thing we do use is the background color */
+    if (bg != (C_WHITE | (CF_INDEX << 8)))
+	textAttrs->VTCA_extendedStyles |= VTES_BACKGROUND_COLOR;
+    /* what the text object barfs on if not reasonable */
+    textAttrs->VTCA_meta.SSEH_style = CA_NULL_ELEMENT;
+    textAttrs->VTCA_meta.SSEH_meta.REH_refCount.WAAH_low = 0;
+    textAttrs->VTCA_meta.SSEH_meta.REH_refCount.WAAH_high = 0;
+    memset(textAttrs->VTCA_reserved, 0, sizeof(textAttrs->VTCA_reserved));
+}
+
+/* VisTextNotifyCharAttrChange */
+static MemHandle
+GenCharAttrNotify(optr oself, void *notify,
+		  const SpreadsheetStyleChange *ssc)
+{
+    VisTextNotifyCharAttrChange *n = notify;
+
+    (void) oself;
+    ConvertCellAttrsToTextAttrs(&ssc->SSC_attrs, &n->VTNCAC_charAttr);
+    n->VTNCAC_charAttrDiffs.VTCAD_textStyles = ssc->SSC_styleIndeterminates;
+    n->VTNCAC_charAttrDiffs.VTCAD_diffs = ssc->SSC_textFlags;
+    return 0;
+}
+
+/* NotifyJustificationChange (CA_info: the asm's CA_justification) */
+static MemHandle
+GenJustificationNotify(optr oself, void *notify,
+		       const SpreadsheetStyleChange *ssc)
+{
+    NotifyJustificationChange *n = notify;
+
+    (void) oself;
+    n->NJC_justification = ssc->SSC_attrs.CA_info;
+    n->NJC_diffs = (ssc->SSC_cellFlags & SCF_JUSTIFICATIONS) ? TRUE : FALSE;
+    n->NJC_useGeneral = TRUE;
+    return 0;
+}
+
+/* NotifySSheetEditBarChange: the active cell formatted */
+static MemHandle
+GenEditBarNotify(optr oself, void *notify,
+		 const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetEditBarChange *n = notify;
+
+    (void) ssc;
+    /* (FormatEditContents sets SSEBCMD_PROTECTION in the block: the
+     * asm passed it the block) */
+    n->NSSEBC_textSize =
+	(word) (FormatEditContents(oself, n, n->NSSEBC_text)
+		* sizeof(TCHAR));
+    return 0;
+}
+
+/* NotifySSheetSelectionChange */
+static MemHandle
+GenSelectionNotify(optr oself, void *notify,
+		   const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetSelectionChange *n = notify;
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    SSheetSelectionFlags flags = 0;
+    word c1 = ssi->SSI_selected.CR_start.CR_column;
+    word r1 = ssi->SSI_selected.CR_start.CR_row;
+    word c2 = ssi->SSI_selected.CR_end.CR_column;
+    word r2 = ssi->SSI_selected.CR_end.CR_row;
+
+    (void) ssc;
+    n->NSSSC_selection.CR_start.CR_column = c1;
+    n->NSSSC_selection.CR_start.CR_row = r1;
+    n->NSSSC_selection.CR_end.CR_column = c2;
+    n->NSSSC_selection.CR_end.CR_row = r2;
+    /* the "single" flags */
+    if (c1 == c2)
+	flags |= SSSF_SINGLE_COLUMN;
+    if (r1 == r2) {
+	flags |= SSSF_SINGLE_ROW;
+	if (c1 == c2)
+	    flags |= SSSF_SINGLE_CELL;
+    }
+    /* the "entire" flags */
+    if (c1 == 0 && c2 >= ssi->SSI_maxCol)
+	flags |= SSSF_ENTIRE_ROW;
+    if (r1 == 0 && r2 >= ssi->SSI_maxRow)
+	flags |= SSSF_ENTIRE_COLUMN;
+    n->NSSSC_flags = flags;
+    return 0;
+}
+
+/* NotifySSheetActiveCellChange: the active cell's reference */
+static MemHandle
+GenActiveCellNotify(optr oself, void *notify,
+		    const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetActiveCellChange *n = notify;
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    (void) ssc;
+    n->NSSACC_textSize = ParserFormatCellReference(ssi->SSI_active.CR_row,
+					ssi->SSI_active.CR_column,
+					n->NSSACC_text);
+    return 0;
+}
+
+/* NotifySSheetCellWidthHeightChange */
+static MemHandle
+GenCellWidthHeightNotify(optr oself, void *notify,
+			 const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetCellWidthHeightChange *n = notify;
+    SSheetWidthHeightFlags flags = 0;
+
+    (void) oself;
+    if (ssc->SSC_cellFlags & SCF_ROWS)
+	flags |= SSWHF_MULTIPLE_HEIGHTS;
+    if (ssc->SSC_cellFlags & SCF_COLUMNS)
+	flags |= SSWHF_MULTIPLE_WIDTHS;
+    n->NSSCWHC_flags = flags;
+    n->NSSCWHC_height = ssc->SSC_rowHeight;
+    n->NSSCWHC_width = ssc->SSC_columnWidth;
+    return 0;
+}
+
+/* NotifySSheetDocAttrsChange: header/footer, recalculation */
+static MemHandle
+GenDocAttrsNotify(optr oself, void *notify,
+		  const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetDocAttrsChange *n = notify;
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    (void) ssc;
+    n->NSSDAC_drawFlags = ssi->SSI_drawFlags;
+    n->NSSDAC_header = ssi->SSI_header;
+    n->NSSDAC_footer = ssi->SSI_footer;
+    n->NSSDAC_circCount = (sword) ssi->SSI_circCount;
+    n->NSSDAC_calcFlags = ssi->SSI_flags;
+    memcpy(&n->NSSDAC_converge, &ssi->SSI_converge, sizeof(FloatNum));
+    return 0;
+}
+
+/* NotifySSheetCellAttrsChange: the borders */
+static MemHandle
+GenCellAttrsNotify(optr oself, void *notify,
+		   const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetCellAttrsChange *n = notify;
+
+    (void) oself;
+    n->NSSCAC_borderInfo = ssc->SSC_attrs.CA_border;
+    n->NSSCAC_borderIndeterminates = ssc->SSC_borderIndeterminates;
+    n->NSSCAC_borderColor = ssc->SSC_attrs.CA_borderAttrs.AI_color;
+    n->NSSCAC_borderGrayScreen = ssc->SSC_attrs.CA_borderAttrs.AI_grayScreen;
+    n->NSSCAC_borderColorIndeterminates = ssc->SSC_cellFlags;
+    return 0;
+}
+
+/* the note of the active cell (the routine allocates: NS_size 0); the
+ * block locked, as the others */
+static MemHandle
+GenCellNotesNotify(optr oself, void *notify,
+		   const SpreadsheetStyleChange *ssc)
+{
+    MemHandle text;
+    word size;
+
+    (void) notify;
+    (void) ssc;
+    text = SpreadsheetGetNoteForActiveCell(oself, &size);
+    (void) MemLock(text);
+    return text;
+}
+
+/* NotifySSheetDataRangeChange: the data and the selection */
+static MemHandle
+GenDataRangeNotify(optr oself, void *notify,
+		   const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetDataRangeChange *n = notify;
+    word r1, c1, r2, c2;
+
+    (void) ssc;
+    (void) CallRangeExtentWholeSheet(oself, SET_NO_EMPTY_CELLS_NO_HDR_FTR,
+				     &r1, &c1, &r2, &c2);
+    n->NSSDRC_range.CR_start.CR_row = r1;
+    n->NSSDRC_range.CR_start.CR_column = c1;
+    n->NSSDRC_range.CR_end.CR_row = r2;
+    n->NSSDRC_range.CR_end.CR_column = c2;
+    /* the selection too, because it's convenient */
+    n->NSSDRC_selection = SpreadsheetInstOf(oself)->SSI_selected;
+    return 0;
+}
+
+/* NotifyFloatFormatChange (GWNT_FLOAT_FORMAT_CHANGE) */
+static MemHandle
+GenFormatNotify(optr oself, void *notify,
+		const SpreadsheetStyleChange *ssc)
+{
+    NotifyFloatFormatChange *n = notify;
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    n->NFFC_format = (ssc->SSC_cellFlags & SCF_FORMATS)
+	? FORMAT_ID_INDETERMINATE : (FormatIdType) ssc->SSC_attrs.CA_format;
+    n->NFFC_vmFileHan = ssi->SSI_cellParams.CFP_file;
+    n->NFFC_vmBlkHan = ssi->SSI_formatArray;
+    n->NFFC_count = formatCount;
+    return 0;
+}
+
+/* NotifyFloatFormatChange (GWNT_FLOAT_FORMAT_INIT): always new */
+static MemHandle
+GenFormatInitNotify(optr oself, void *notify,
+		    const SpreadsheetStyleChange *ssc)
+{
+    NotifyFloatFormatChange *n = notify;
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    (void) ssc;
+    /* (not used by the init code, set anyway) */
+    n->NFFC_format = FORMAT_ID_INDETERMINATE;
+    n->NFFC_vmFileHan = ssi->SSI_cellParams.CFP_file;
+    n->NFFC_vmBlkHan = ssi->SSI_formatArray;
+    formatCount++;
+    n->NFFC_count = formatCount;
+    return 0;
+}
+
+/* NotifySSheetNameChange: always new (counted with formatCount) */
+static MemHandle
+GenNameChangeNotify(optr oself, void *notify,
+		    const SpreadsheetStyleChange *ssc)
+{
+    NotifySSheetNameChange *n = notify;
+
+    (void) oself;
+    (void) ssc;
+    formatCount++;
+    n->NSSNC_count = formatCount;
+    return 0;
+}
+
+/* by SpreadsheetNotifyFlags bit (SNF_EDIT_ENABLE first) */
+#define NUM_NOTIFICATIONS	14
+
+static const NotifStruct notificationTable[NUM_NOTIFICATIONS] = {
+    {GenSelectStateNotify, sizeof(NotifySelectStateChange),
+	GWNT_SELECT_STATE_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE},
+    {GenCharAttrNotify, sizeof(VisTextNotifyCharAttrChange),
+	GWNT_TEXT_CHAR_ATTR_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_TEXT_CHAR_ATTR_CHANGE},
+    {GenJustificationNotify, sizeof(NotifyJustificationChange),
+	GWNT_JUSTIFICATION_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_JUSTIFICATION_CHANGE},
+    /* (MAX_..._SIZE + 2: room for the NULL in SBCS and DBCS) */
+    {GenEditBarNotify,
+	sizeof(NotifySSheetEditBarChange) + (MAX_CELL_TEXT_SIZE + 2),
+	GWNT_SPREADSHEET_EDIT_BAR_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_EDIT_BAR_CHANGE},
+    {GenSelectionNotify, sizeof(NotifySSheetSelectionChange),
+	GWNT_SPREADSHEET_SELECTION_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_SELECTION_CHANGE},
+    {GenActiveCellNotify,
+	sizeof(NotifySSheetActiveCellChange) + (MAX_CELL_GOTO_TEXT_SIZE + 2),
+	GWNT_SPREADSHEET_ACTIVE_CELL_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_ACTIVE_CELL_CHANGE},
+    {GenCellWidthHeightNotify, sizeof(NotifySSheetCellWidthHeightChange),
+	GWNT_SPREADSHEET_CELL_WIDTH_HEIGHT_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_CELL_WIDTH_HEIGHT_CHANGE},
+    {GenDocAttrsNotify, sizeof(NotifySSheetDocAttrsChange),
+	GWNT_SPREADSHEET_DOC_ATTR_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_DOC_ATTR_CHANGE},
+    {GenCellAttrsNotify, sizeof(NotifySSheetCellAttrsChange),
+	GWNT_SPREADSHEET_CELL_ATTR_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_CELL_ATTR_CHANGE},
+    {GenCellNotesNotify, 0,
+	GWNT_SPREADSHEET_CELL_NOTES_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_CELL_NOTES_CHANGE},
+    {GenNameChangeNotify, sizeof(NotifySSheetNameChange),
+	GWNT_SPREADSHEET_NAME_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_NAME_CHANGE},
+    {GenFormatInitNotify, sizeof(NotifyFloatFormatChange),
+	GWNT_FLOAT_FORMAT_INIT,
+	GAGCNLT_FLOAT_FORMAT_INIT},
+    {GenFormatNotify, sizeof(NotifyFloatFormatChange),
+	GWNT_FLOAT_FORMAT_CHANGE,
+	GAGCNLT_FLOAT_FORMAT_CHANGE},
+    {GenDataRangeNotify, sizeof(NotifySSheetDataRangeChange),
+	GWNT_SPREADSHEET_DATA_RANGE_CHANGE,
+	GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_DATA_RANGE_CHANGE}
+};
+
+static const NotifStruct bogusWidthNotif = {
+    GenCellWidthHeightNotify, sizeof(NotifySSheetCellWidthHeightChange),
+    GWNT_SPREADSHEET_CELL_WIDTH_HEIGHT_CHANGE,
+    GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_CELL_WIDTH_HEIGHT_CHANGE
+};
+
+static const NotifStruct nullParaNotif = {
+    GenCellWidthHeightNotify, sizeof(VisTextNotifyParaAttrChange),
+    GWNT_TEXT_PARA_ATTR_CHANGE,
+    GAGCNLT_APP_TARGET_NOTIFY_TEXT_PARA_ATTR_CHANGE
+};
+
+/***********************************************************************
+ *		The attributes of the selection (SpreadsheetStyleChange)
+ ***********************************************************************/
+
+typedef struct {
+    CellLocals			SSL_locals;	/* first: CellLocalsOf */
+    SpreadsheetStyleChange	*SSL_ssc;	/* the asm's CL_data1 */
+} StyleChangeLocals;
+
+/* add the differences of the style token to *SSL_ssc */
+static void
+AddStyleDiffs(optr oself, StyleChangeLocals *scl, word token)
+{
+    CellAttrs *a = &scl->SSL_locals.CL_cellAttrs;
+    SpreadsheetStyleChange *ssc = scl->SSL_ssc;
+    CellAttrs *s = &ssc->SSC_attrs;
+    VisTextCharAttrFlags flags;
+    byte diff;
+
+    /* a different style than the previous cell's */
+    scl->SSL_locals.CL_styleToken = token;
+    StyleGetStyleByToken(oself, token, a);
+    flags = ssc->SSC_textFlags;
+    if (s->CA_info != a->CA_info)
+	ssc->SSC_cellFlags |= SCF_JUSTIFICATIONS;
+    if (s->CA_format != a->CA_format)
+	ssc->SSC_cellFlags |= SCF_FORMATS;
+    if (s->CA_pointsize != a->CA_pointsize)
+	flags |= VTCAF_MULTIPLE_POINT_SIZES;
+    if (s->CA_font != a->CA_font)
+	flags |= VTCAF_MULTIPLE_FONT_IDS;
+    /* the TextStyle */
+    ssc->SSC_styleIndeterminates |= (byte) (s->CA_style ^ a->CA_style);
+    /* the text color */
+    if (memcmp(&s->CA_textAttrs.AI_color, &a->CA_textAttrs.AI_color,
+	       sizeof(ColorQuad)) != 0)
+	flags |= VTCAF_MULTIPLE_COLORS;
+    if (s->CA_textAttrs.AI_grayScreen != a->CA_textAttrs.AI_grayScreen)
+	flags |= VTCAF_MULTIPLE_GRAY_SCREENS;
+    /* the background color */
+    if (memcmp(&s->CA_bkgrndAttrs.AI_color, &a->CA_bkgrndAttrs.AI_color,
+	       sizeof(ColorQuad)) != 0)
+	flags |= VTCAF_MULTIPLE_BG_COLORS;
+    if (s->CA_bkgrndAttrs.AI_grayScreen != a->CA_bkgrndAttrs.AI_grayScreen)
+	flags |= VTCAF_MULTIPLE_BG_GRAY_SCREENS;
+    /* track kerning, font weight and width */
+    if (memcmp(&s->CA_trackKern, &a->CA_trackKern, sizeof(BBFixed)) != 0)
+	flags |= VTCAF_MULTIPLE_TRACK_KERNINGS;
+    if (s->CA_fontWeight != a->CA_fontWeight)
+	flags |= VTCAF_MULTIPLE_FONT_WEIGHTS;
+    if (s->CA_fontWidth != a->CA_fontWidth)
+	flags |= VTCAF_MULTIPLE_FONT_WIDTHS;
+    ssc->SSC_textFlags = flags;
+    /* the borders: the sides that differ are indeterminate and off */
+    diff = (byte) (s->CA_border ^ a->CA_border);
+    ssc->SSC_borderIndeterminates |= diff;
+    s->CA_border &= (byte) ~diff;
+    /* the border color and gray screen */
+    if (memcmp(&s->CA_borderAttrs.AI_color, &a->CA_borderAttrs.AI_color,
+	       sizeof(ColorQuad)) != 0)
+	ssc->SSC_cellFlags |= SCF_BORDER_COLORS;
+    if (s->CA_borderAttrs.AI_grayScreen != a->CA_borderAttrs.AI_grayScreen)
+	ssc->SSC_cellFlags |= SCF_BORDER_GRAY_SCREENS;
+}
+
+/* each cell with data of the column (CL_data2 counts them) */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CheckCellStyleCallback(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    const CellCommon *cell = p.RECP_cellData;
+    word token;
+
+    locals->CL_data2++;
+    token = cell->CC_attrs;
+    if (token != locals->CL_styleToken)
+	AddStyleDiffs(locals->CL_spreadsheet, (StyleChangeLocals *) locals,
+		      token);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/*
+ * The styles of the selection, column by column (a column whose cells
+ * don't all exist adds its default attributes).  RangeEnum directly,
+ * not CallRangeEnum: CL_styleToken carries over from column to column.
+ */
+static void
+CheckSelectionStyle(optr oself, SpreadsheetStyleChange *ssc)
+{
+    StyleChangeLocals scl;
+    CellLocals *locals = &scl.SSL_locals;
+    SpreadsheetInstance *ssi;
+    word column, end, count;
+
+    memset(&scl, 0, sizeof(scl));
+    scl.SSL_ssc = ssc;
+    ssi = SpreadsheetInstOf(oself);
+    locals->CL_params.REP_callback = CheckCellStyleCallback;
+    locals->CL_styleToken = (word) -1;		/* no styles set yet */
+    locals->CL_params.REP_bounds.R_top =
+	(sword) ssi->SSI_selected.CR_start.CR_row;
+    locals->CL_params.REP_bounds.R_bottom =
+	(sword) ssi->SSI_selected.CR_end.CR_row;
+    locals->CL_spreadsheet = oself;
+    column = ssi->SSI_selected.CR_start.CR_column;
+    end = ssi->SSI_selected.CR_end.CR_column;
+    do {
+	/* the column only, cells with data only */
+	locals->CL_data2 = 0;
+	locals->CL_params.REP_bounds.R_left = (sword) column;
+	locals->CL_params.REP_bounds.R_right = (sword) column;
+	/* (RangeEnum takes only the RangeEnumParams at the start) */
+	(void) RangeEnum(SpreadsheetCFP(oself),
+			 (CRangeEnumParams *) &locals->CL_params, 0);
+	/* not all cells had data: add the column's default attributes */
+	ssi = SpreadsheetInstOf(oself);
+	count = (word) (ssi->SSI_selected.CR_end.CR_row
+			- ssi->SSI_selected.CR_start.CR_row + 1);
+	if (count != locals->CL_data2)
+	    AddStyleDiffs(oself, &scl, ColumnGetDefaultAttrs(oself, column));
+	column++;
+    } while (column <= end);
+}
+
+/*
+ * A locked block with the SpreadsheetStyleChange of the selection
+ * (*ssc); 0 on an allocation error.
+ */
+static MemHandle
+CreateSSNotify(optr oself, SpreadsheetStyleChange **ssc)
+{
+    SpreadsheetInstance *ssi;
+    SpreadsheetStyleChange *s;
+    MemHandle mem;
+    Boolean exists;
+    word token, n;
+
+    mem = MemAlloc(sizeof(SpreadsheetStyleChange),
+		   HF_SWAPABLE | HF_SHARABLE, HAF_LOCK | HAF_ZERO_INIT);
+    if (!mem)
+	return 0;
+    s = MemDeref(mem);
+    *ssc = s;
+    ssi = SpreadsheetInstOf(oself);
+    token = GetCurCellAttrs(oself, ssi->SSI_selected.CR_start.CR_row,
+			    ssi->SSI_selected.CR_start.CR_column, &exists);
+    StyleGetStyleByToken(oself, token, &s->SSC_attrs);
+    /* the row heights of the selection */
+    ssi = SpreadsheetInstOf(oself);
+    if (GetRowDiffs(oself, ssi->SSI_selected.CR_start.CR_row,
+		    ssi->SSI_selected.CR_end.CR_row, &n))
+	s->SSC_cellFlags |= SCF_ROWS;
+    s->SSC_rowHeight = n;
+    /* the column widths */
+    ssi = SpreadsheetInstOf(oself);
+    if (GetColumnDiffs(oself, ssi->SSI_selected.CR_start.CR_column,
+		       ssi->SSI_selected.CR_end.CR_column, &n))
+	s->SSC_cellFlags |= SCF_COLUMNS;
+    s->SSC_columnWidth = n;
+    /* more than a cell: what differs in the selection */
+    if (!SingleCell(oself))
+	CheckSelectionStyle(oself, s);
+    return mem;
+}
+
+/***********************************************************************
+ *		SS_SendNotification and friends
+ ***********************************************************************/
+
+/*
+ * Send the notifications of flags, even in engine mode; flags 0: a NULL
+ * status event to every list.
+ */
+static void
+SS_ForceNotification(optr oself, SpreadsheetNotifyFlags notifyFlags)
+{
+    SpreadsheetNotifyFlags flags = notifyFlags;
+    SpreadsheetStyleChange *ssc = NULL;
+    MemHandle sscMem = 0, block;
+    const NotifStruct *ns;
+    word i;
+
+    ECCheckInstancePtr(oself);
+    /* a spreadsheet attribute notification? */
+    if (flags & SNFLAGS_REQUIRE_SPREADSHEET_NOTIFY_BLOCK) {
+	sscMem = CreateSSNotify(oself, &ssc);
+	if (!sscMem)
+	    flags &= ~SNFLAGS_REQUIRE_SPREADSHEET_NOTIFY_BLOCK;
+    }
+    for (i = 0; i < NUM_NOTIFICATIONS; i++) {
+	ns = &notificationTable[i];
+	block = 0;				/* a NULL status */
+	if (notifyFlags != 0) {
+	    if (!(flags & (1 << i)))
+		continue;
+	    if (ns->NS_size != 0) {
+		block = MemAlloc(ns->NS_size, HF_SWAPABLE | HF_SHARABLE,
+				 HAF_LOCK | HAF_ZERO_INIT);
+		if (!block)
+		    break;		/* allocation error: bail */
+		(void) ns->NS_routine(oself, MemDeref(block), ssc);
+	    } else {
+		/* the routine allocates */
+		block = ns->NS_routine(oself, NULL, ssc);
+	    }
+	}
+	SendNotification(block, ns);
+    }
+    /* the SpreadsheetStyleChange block */
+    if (sscMem)
+	MemFree(sscMem);
+}
+
+/* send the notifications of flags (0: clear the status events of all
+ * the lists); nothing in engine mode */
+void
+SS_SendNotification(optr oself, SpreadsheetNotifyFlags flags)
+{
+    if (SpreadsheetInstOf(oself)->SSI_attributes & SA_ENGINE_MODE)
+	return;
+    SS_ForceNotification(oself, flags);
+}
+
+void
+SS_SendNotificationSelectChange(optr oself)
+{
+    if (!(SpreadsheetInstOf(oself)->SSI_attributes & SA_ENGINE_MODE))
+	SS_SendNotification(oself, SNFLAGS_SELECTION_CHANGE);
+}
+
+void
+SS_SendNotificationSelectAdd(optr oself)
+{
+    if (!(SpreadsheetInstOf(oself)->SSI_attributes & SA_ENGINE_MODE))
+	SS_SendNotification(oself, SNFLAGS_SELECTION_ADD);
+}
+
+/* an indeterminate width and height */
+void
+SS_SendNotificationBogusWidth(optr oself)
+{
+    NotifySSheetCellWidthHeightChange *n;
+    MemHandle block;
+
+    (void) oself;
+    block = MemAlloc(sizeof(NotifySSheetCellWidthHeightChange),
+		     HF_SWAPABLE | HF_SHARABLE, HAF_LOCK | HAF_ZERO_INIT);
+    if (!block)
+	return;				/* allocation error, bail */
+    n = MemDeref(block);
+    n->NSSCWHC_flags = SSWHF_MULTIPLE_HEIGHTS | SSWHF_MULTIPLE_WIDTHS;
+    n->NSSCWHC_height = 0;
+    n->NSSCWHC_width = 0;
+    SendNotification(block, &bogusWidthNotif);
+}
+
+/* a NULL paragraph attribute status */
+void
+SS_SendNullParaAttrNotification(optr oself)
+{
+    (void) oself;
+    SendNotification(0, &nullParaNotif);
+}
+
+/***********************************************************************
+ *		MSG_META_UI_FORCE_CONTROLLER_UPDATE
+ ***********************************************************************
+ * manufID, changeID 0xffff: everything; else the GeoWorks notification
+ * of that type.
+ */
+@extern method SpreadsheetClass, MSG_META_UI_FORCE_CONTROLLER_UPDATE
+{
+    word i;
+
+    if (manufID == 0xffff && changeID == 0xffff) {
+	SS_ForceNotification(oself, 0x3fff);	/* SpreadsheetNotifyFlags */
+	return;
+    }
+    if (manufID != MANUFACTURER_ID_GEOWORKS)
+	return;
+    for (i = 0; i < NUM_NOTIFICATIONS; i++)
+	if (changeID == notificationTable[i].NS_gcnType) {
+	    SS_ForceNotification(oself, (SpreadsheetNotifyFlags) (1 << i));
+	    return;
+	}
+}

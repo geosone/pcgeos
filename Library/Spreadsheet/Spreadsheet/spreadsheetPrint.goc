@@ -1,0 +1,503 @@
+/*
+ * spreadsheetPrint.goc -- after spreadsheetPrint.asm: drawing a range of
+ * cells for printing (MSG_SPREADSHEET_DRAW_RANGE: page by page, scaled
+ * to fit, centred, with row and column titles, the header and footer
+ * stretched across the page), the bounds of a range and of the
+ * document.
+ */
+@include "ssheetInt.goh"
+
+/* room for the lines around the cells (_GRID_PRINTING: always) */
+#define GRID_PRINT_SPACING	3
+
+/*
+ * UDivWWFixed: dividend / divisor as WWFixed, as the kernel's
+ * GrUDivWWFixed in asm: FALSE on overflow (the C GrUDivWWFixed gives 0
+ * then, which can't be told apart).  Both are 32-bit integers here (the
+ * asm passed them as WWFixed: the same ratio).
+ */
+static Boolean
+UDivWWFixed(dword dividend, dword divisor, dword *result)
+{
+    uint64_t r;
+
+    if (dividend == 0) {
+	*result = 0;
+	return TRUE;
+    }
+    if (divisor == 0x10000) {
+	*result = dividend;
+	return TRUE;
+    }
+    if (divisor == 0)
+	return FALSE;
+    r = ((uint64_t) dividend << 16) / divisor;
+    if (r >> 32)
+	return FALSE;
+    *result = (dword) r;
+    return TRUE;
+}
+
+/*
+ * ChooseAppropriateScale: first / second as WWFixed, at most
+ * MAX_SPREADSHEET_SCALE (also on overflow).
+ */
+static dword
+ChooseAppropriateScale(dword first, dword second)
+{
+    dword scale;
+
+    if (!UDivWWFixed(first, second, &scale) ||
+	(word) (scale >> 16) > MAX_SPREADSHEET_SCALE)
+	scale = (dword) MAX_SPREADSHEET_SCALE << 16;
+    return scale;
+}
+
+/* ComputeWidthScale: printWidth / rangeWidth (CL_docBounds) */
+static dword
+ComputeWidthScale(CellLocals *locals, const SpreadsheetDrawParams *sdp)
+{
+    return ChooseAppropriateScale(
+	(dword) (sdp->SDP_drawArea.RD_right - sdp->SDP_drawArea.RD_left),
+	(dword) (locals->CL_docBounds.RD_right -
+		 locals->CL_docBounds.RD_left));
+}
+
+/* ComputeXScale: the X scale factor (ComputeWidthScale) */
+static dword
+ComputeXScale(CellLocals *locals, const SpreadsheetDrawParams *sdp)
+{
+    return ComputeWidthScale(locals, sdp);
+}
+
+/* ComputeYScale: printHeight / rangeHeight */
+static dword
+ComputeYScale(CellLocals *locals, const SpreadsheetDrawParams *sdp)
+{
+    return ChooseAppropriateScale(
+	(dword) (sdp->SDP_drawArea.RD_bottom - sdp->SDP_drawArea.RD_top),
+	(dword) (locals->CL_docBounds.RD_bottom -
+		 locals->CL_docBounds.RD_top));
+}
+
+/*
+ * ComputeScale: SDP_scale: 1, or for scale-to-fit the smaller of the X
+ * and Y scale factors.
+ */
+static void
+ComputeScale(CellLocals *locals, SpreadsheetDrawParams *sdp)
+{
+    dword x, y, s;
+
+    sdp->SDP_scale.WWF_int = 1;
+    sdp->SDP_scale.WWF_frac = 0;
+    if (!(sdp->SDP_flags & SPF_SCALE_TO_FIT))
+	return;
+    x = ComputeXScale(locals, sdp);
+    y = ComputeYScale(locals, sdp);
+    s = (x <= y) ? x : y;
+    sdp->SDP_scale.WWF_int = (sword) (s >> 16);
+    sdp->SDP_scale.WWF_frac = (word) s;
+}
+
+/*
+ * ComputeLeftRightScale: for the header or footer CL_columnScale is
+ * printWidth / rangeWidth (they are stretched across the page).
+ */
+static void
+ComputeLeftRightScale(CellLocals *locals, const SpreadsheetDrawParams *sdp)
+{
+    if (!(sdp->SDP_flags & (SPF_PRINT_HEADER | SPF_PRINT_FOOTER)))
+	return;
+    locals->CL_columnScale = ComputeWidthScale(locals, sdp);
+}
+
+/* ScaleDocBound: the integer of pos * scale (a positive WWFixed) */
+static sdword
+ScaleDocBound(sdword pos, dword scale)
+{
+    DWFixed a, b, r;
+
+    a.DWF_int = pos;
+    a.DWF_frac = 0;
+    b.DWF_int = (sdword) (scale >> 16);
+    b.DWF_frac = (word) scale;
+    GrMulDWFixed(&a, &b, &r);
+    return r.DWF_int;
+}
+
+/* ScaleDocBounds: header or footer: CL_docBounds' left and right times
+ * CL_columnScale */
+static void
+ScaleDocBounds(CellLocals *locals, const SpreadsheetDrawParams *sdp)
+{
+    if (!(sdp->SDP_flags & (SPF_PRINT_HEADER | SPF_PRINT_FOOTER)))
+	return;
+    locals->CL_docBounds.RD_left =
+	ScaleDocBound(locals->CL_docBounds.RD_left, locals->CL_columnScale);
+    locals->CL_docBounds.RD_right =
+	ScaleDocBound(locals->CL_docBounds.RD_right, locals->CL_columnScale);
+}
+
+/*
+ * ComputeRangeBounds: CL_origin the top left of REP_bounds, CL_docBounds
+ * the bounds of REP_bounds from (0,0), bumped for the lines around the
+ * cells and the titles.
+ */
+static void
+ComputeRangeBounds(optr oself, CellLocals *locals,
+		   const SpreadsheetDrawParams *sdp)
+{
+    const Rectangle *rb = &locals->CL_params.REP_bounds;
+
+    locals->CL_origin.CR_row = rb->R_top;
+    locals->CL_origin.CR_column = rb->R_left;
+    GetRangeRelBounds32(oself, locals, rb->R_top, rb->R_left, rb->R_bottom,
+			rb->R_right);
+    locals->CL_docBounds.RD_right += GRID_PRINT_SPACING;
+    locals->CL_docBounds.RD_bottom += GRID_PRINT_SPACING;
+    if (sdp->SDP_flags & SPF_PRINT_ROW_COLUMN_TITLES) {
+	locals->CL_docBounds.RD_right += SPREADSHEET_RULER_WIDTH;
+	locals->CL_docBounds.RD_bottom += SPREADSHEET_RULER_HEIGHT;
+    }
+}
+
+/* ScaledHalfDifference: half of (area - size * scale), for centring */
+static sdword
+ScaledHalfDifference(sdword size, sdword area, const WWFixed *scale)
+{
+    DWFixed a, b, r;
+    sdword diff;
+
+    a.DWF_int = size;
+    a.DWF_frac = 0;
+    b.DWF_int = (word) scale->WWF_int;
+    b.DWF_frac = scale->WWF_frac;
+    GrMulDWFixed(&a, &b, &r);
+    diff = (sdword) ((dword) area - (dword) r.DWF_int);
+    return diff >> 1;
+}
+
+/* CenterVertically: SDP_translation.y centres the range vertically */
+static void
+CenterVertically(CellLocals *locals, SpreadsheetDrawParams *sdp)
+{
+    if (!(sdp->SDP_flags & SPF_CENTER_VERTICALLY))
+	return;
+    sdp->SDP_translation.PD_y = ScaledHalfDifference(
+	locals->CL_docBounds.RD_bottom - locals->CL_docBounds.RD_top,
+	sdp->SDP_drawArea.RD_bottom - sdp->SDP_drawArea.RD_top,
+	&sdp->SDP_scale);
+}
+
+/* CenterHorizontally: SDP_translation.x centres the range horizontally */
+static void
+CenterHorizontally(CellLocals *locals, SpreadsheetDrawParams *sdp)
+{
+    if (!(sdp->SDP_flags & SPF_CENTER_HORIZONTALLY))
+	return;
+    sdp->SDP_translation.PD_x = ScaledHalfDifference(
+	locals->CL_docBounds.RD_right - locals->CL_docBounds.RD_left,
+	sdp->SDP_drawArea.RD_right - sdp->SDP_drawArea.RD_left,
+	&sdp->SDP_scale);
+}
+
+/*
+ * AdjustForMargins: SDP_translation plus the draw area's top left (one
+ * more for the lines around the cells unless printing to the screen)
+ * and the margins (unsigned).
+ */
+static void
+AdjustForMargins(SpreadsheetDrawParams *sdp)
+{
+    sdword top = sdp->SDP_drawArea.RD_top, left = sdp->SDP_drawArea.RD_left;
+
+    if (!(sdp->SDP_flags & SPF_PRINT_TO_SCREEN))
+	top++;
+    sdp->SDP_translation.PD_y += top;
+    if (!(sdp->SDP_flags & SPF_PRINT_TO_SCREEN))
+	left++;
+    sdp->SDP_translation.PD_x += left;
+    sdp->SDP_translation.PD_y += (word) sdp->SDP_margins.P_y;
+    sdp->SDP_translation.PD_x += (word) sdp->SDP_margins.P_x;
+}
+
+/*
+ * ComputeTranslation: SDP_translation for the printed output:
+ * centring, draw area and margins.
+ */
+static void
+ComputeTranslation(CellLocals *locals, SpreadsheetDrawParams *sdp)
+{
+    sdp->SDP_translation.PD_x = 0;
+    sdp->SDP_translation.PD_y = 0;
+    CenterVertically(locals, sdp);
+    CenterHorizontally(locals, sdp);
+    AdjustForMargins(sdp);
+}
+
+/* ApplyScaleAndTranslation: the translation first (unscaled), then the
+ * scale */
+static void
+ApplyScaleAndTranslation(const SpreadsheetDrawParams *sdp)
+{
+    WWFixedAsDWord s;
+
+    GrApplyTranslationDWord(sdp->SDP_gstate, sdp->SDP_translation.PD_x,
+			    sdp->SDP_translation.PD_y);
+    s = ((WWFixedAsDWord) (word) sdp->SDP_scale.WWF_int << 16) |
+	sdp->SDP_scale.WWF_frac;
+    GrApplyScale(sdp->SDP_gstate, s, s);
+}
+
+/*
+ * FindLowerRightCell: REP_bounds' right and bottom: the last cell that
+ * fits the draw area (less the room for the lines and titles) from
+ * SDP_topLeft, one in if it would be clipped, at least the top left.
+ */
+static void
+FindLowerRightCell(optr oself, CellLocals *locals,
+		   const SpreadsheetDrawParams *sdp)
+{
+    Rectangle *rb = &locals->CL_params.REP_bounds;
+    PointDWord p;
+    word row, column, size;
+
+    p.PD_y = sdp->SDP_drawArea.RD_bottom - sdp->SDP_drawArea.RD_top;
+    if (!(sdp->SDP_flags & SPF_PRINT_TO_SCREEN))
+	p.PD_y -= GRID_PRINT_SPACING;
+    if (sdp->SDP_flags & SPF_PRINT_ROW_COLUMN_TITLES)
+	p.PD_y -= SPREADSHEET_RULER_HEIGHT;
+    p.PD_x = sdp->SDP_drawArea.RD_right - sdp->SDP_drawArea.RD_left;
+    if (!(sdp->SDP_flags & SPF_PRINT_TO_SCREEN))
+	p.PD_x -= GRID_PRINT_SPACING;
+    if (sdp->SDP_flags & SPF_PRINT_ROW_COLUMN_TITLES)
+	p.PD_x -= SPREADSHEET_RULER_WIDTH;
+    row = sdp->SDP_topLeft.CR_row;
+    column = sdp->SDP_topLeft.CR_column;
+    Pos32ToCellRel(oself, &row, &column, &p);
+    rb->R_right = column;
+    rb->R_bottom = row;
+    if ((word) ColumnGetRelPos32(oself, (word) (rb->R_right + 1),
+				 sdp->SDP_topLeft.CR_column, &size) >
+	(word) p.PD_x)
+	rb->R_right--;
+    if ((word) RowGetRelPos32(oself, (word) (rb->R_bottom + 1),
+			      sdp->SDP_topLeft.CR_row, &size) >
+	(word) p.PD_y)
+	rb->R_bottom--;
+    if ((word) rb->R_left > (word) rb->R_right)
+	rb->R_right = rb->R_left;
+    if ((word) rb->R_top > (word) rb->R_bottom)
+	rb->R_bottom = rb->R_top;
+}
+
+/* LimitToRange: REP_bounds' bottom and right at most SDP_limit's */
+static void
+LimitToRange(CellLocals *locals, const SpreadsheetDrawParams *sdp)
+{
+    Rectangle *rb = &locals->CL_params.REP_bounds;
+
+    if ((word) rb->R_bottom > sdp->SDP_limit.CR_end.CR_row)
+	rb->R_bottom = sdp->SDP_limit.CR_end.CR_row;
+    if ((word) rb->R_right > sdp->SDP_limit.CR_end.CR_column)
+	rb->R_right = sdp->SDP_limit.CR_end.CR_column;
+}
+
+/*
+ * SetRangeEnumParams: REP_bounds: SDP_limit for scale-to-fit, else what
+ * fits from SDP_topLeft within SDP_limit.
+ */
+static void
+SetRangeEnumParams(optr oself, CellLocals *locals,
+		   const SpreadsheetDrawParams *sdp)
+{
+    Rectangle *rb = &locals->CL_params.REP_bounds;
+
+    if (sdp->SDP_flags & SPF_SCALE_TO_FIT) {
+	rb->R_top = sdp->SDP_limit.CR_start.CR_row;
+	rb->R_left = sdp->SDP_limit.CR_start.CR_column;
+	rb->R_bottom = sdp->SDP_limit.CR_end.CR_row;
+	rb->R_right = sdp->SDP_limit.CR_end.CR_column;
+	return;
+    }
+    rb->R_left = sdp->SDP_topLeft.CR_column;
+    rb->R_top = sdp->SDP_topLeft.CR_row;
+    FindLowerRightCell(oself, locals, sdp);
+    LimitToRange(locals, sdp);
+}
+
+/*
+ * DrawTitles: the row and column titles (the corner box, then the
+ * rulers with SDP_range the range), translating past them.
+ */
+static void
+DrawTitles(optr oself, CellLocals *locals, SpreadsheetDrawParams *sdp,
+	   GStateHandle gstate)
+{
+    const Rectangle *rb = &locals->CL_params.REP_bounds;
+    optr ruler;
+
+    ECCheckInstancePtr(oself);
+    if (!(sdp->SDP_flags & SPF_PRINT_ROW_COLUMN_TITLES))
+	return;
+    GrDrawRect(gstate, 0, 0, SPREADSHEET_RULER_WIDTH,
+	       SPREADSHEET_RULER_HEIGHT);
+    sdp->SDP_range.CR_start.CR_row = rb->R_top;
+    sdp->SDP_range.CR_start.CR_column = rb->R_left;
+    sdp->SDP_range.CR_end.CR_row = rb->R_bottom;
+    sdp->SDP_range.CR_end.CR_column = rb->R_right;
+    ruler = SpreadsheetInstOf(oself)->SSI_ruler;
+    @call ruler::MSG_SPREADSHEET_RULER_DRAW_RANGE(sdp);
+    GrApplyTranslation(gstate, (WWFixedAsDWord) SPREADSHEET_RULER_WIDTH << 16,
+		       (WWFixedAsDWord) SPREADSHEET_RULER_HEIGHT << 16);
+}
+
+/*
+ * SetClipRectForPrinting: clip to the printed area (from (0,0), past the
+ * titles), so cells don't spill outside it; none if it is too large for
+ * the graphics system (scale-to-fit, continuous printing).
+ */
+static void
+SetClipRectForPrinting(CellLocals *locals, const SpreadsheetDrawParams *sdp,
+		       GStateHandle gstate)
+{
+    dword w, h;
+    word cx, dx;
+
+    w = (dword) locals->CL_docBounds.RD_right -
+	(dword) locals->CL_docBounds.RD_left;
+    if (w >> 16)
+	return;
+    h = (dword) locals->CL_docBounds.RD_bottom -
+	(dword) locals->CL_docBounds.RD_top;
+    if (h >> 16)
+	return;
+    cx = (word) ((word) w + 1);
+    dx = (word) ((word) h + 1);
+    if (cx >= MAX_COORD / 5 || dx >= MAX_COORD / 5)
+	return;
+    if (sdp->SDP_flags & SPF_PRINT_ROW_COLUMN_TITLES) {
+	cx = (word) (cx - SPREADSHEET_RULER_WIDTH);
+	dx = (word) (dx - SPREADSHEET_RULER_HEIGHT);
+    }
+    GrSetClipRect(gstate, PCT_REPLACE, -1, -1, (sword) (word) (cx + 1),
+		  (sword) (word) (dx + 1));
+}
+
+/*
+ * ReturnPrintParams: SDP_range the range printed, SDP_titleTrans the
+ * translation for the titles, SDP_rangeArea the range's bounds from
+ * cell (0,0).
+ */
+static void
+ReturnPrintParams(optr oself, CellLocals *locals, SpreadsheetDrawParams *sdp)
+{
+    const Rectangle *rb = &locals->CL_params.REP_bounds;
+
+    sdp->SDP_range.CR_start.CR_row = rb->R_top;
+    sdp->SDP_range.CR_start.CR_column = rb->R_left;
+    sdp->SDP_range.CR_end.CR_row = rb->R_bottom;
+    sdp->SDP_range.CR_end.CR_column = rb->R_right;
+    sdp->SDP_titleTrans.PD_x = 0;
+    sdp->SDP_titleTrans.PD_y = 0;
+    if (sdp->SDP_flags & SPF_PRINT_ROW_COLUMN_TITLES) {
+	sdp->SDP_titleTrans.PD_x = SPREADSHEET_RULER_WIDTH;
+	sdp->SDP_titleTrans.PD_y = SPREADSHEET_RULER_HEIGHT;
+    }
+    locals->CL_origin.CR_row = 0;
+    locals->CL_origin.CR_column = 0;
+    GetRangeRelBounds32(oself, locals, rb->R_top, rb->R_left, rb->R_bottom,
+			rb->R_right);
+    sdp->SDP_rangeArea = locals->CL_docBounds;
+}
+
+/*
+ * SetNewTopLeft: SDP_topLeft for the next page: right of this one, or
+ * at the left below it; SPF_DONE after the bottom right one.
+ */
+static void
+SetNewTopLeft(CellLocals *locals, SpreadsheetDrawParams *sdp)
+{
+    const Rectangle *rb = &locals->CL_params.REP_bounds;
+
+    if ((word) rb->R_right != sdp->SDP_limit.CR_end.CR_column) {
+	sdp->SDP_topLeft.CR_column = (word) (rb->R_right + 1);
+	return;
+    }
+    if ((word) rb->R_bottom == sdp->SDP_limit.CR_end.CR_row) {
+	sdp->SDP_flags |= SPF_DONE;
+	return;
+    }
+    sdp->SDP_topLeft.CR_row = (word) (rb->R_bottom + 1);
+    sdp->SDP_topLeft.CR_column = sdp->SDP_limit.CR_start.CR_column;
+}
+
+/*
+ * SpreadsheetDrawRange: draw a page of SDP_limit from SDP_topLeft into
+ * SDP_drawArea (scaled, translated, with titles and the grid as the
+ * flags say; SPF_SKIP_DRAW only computes it).  Returns the range and
+ * area printed, the translations, the next top left and SPF_DONE.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_DRAW_RANGE
+{
+    CellLocals locals;
+    SpreadsheetDrawParams *sdp = ssDrawParams;
+    const Rectangle *rb = &locals.CL_params.REP_bounds;
+    GStateHandle gstate;
+    SpreadsheetPrintFlags flags;
+
+    (void) pself;
+    memset(&locals, 0, sizeof(locals));
+    sdp->SDP_flags &= ~SPF_DONE;
+    SetRangeEnumParams(oself, &locals, sdp);
+    ComputeRangeBounds(oself, &locals, sdp);
+    ComputeScale(&locals, sdp);
+    ComputeLeftRightScale(&locals, sdp);
+    ScaleDocBounds(&locals, sdp);
+    ComputeTranslation(&locals, sdp);
+    gstate = sdp->SDP_gstate;
+    GrSaveState(gstate);
+    ApplyScaleAndTranslation(sdp);
+    flags = sdp->SDP_flags;
+    locals.CL_printFlags = flags;
+    locals.CL_drawFlags = (flags & SPF_PRINT_GRID) ? SDF_DRAW_GRID : 0;
+    locals.CL_gstate = gstate;
+    InitGStateForDrawing(gstate);
+    if (!(flags & SPF_SKIP_DRAW)) {
+	DrawTitles(oself, &locals, sdp, gstate);
+	SetClipRectForPrinting(&locals, sdp, gstate);
+	locals.CL_printFlags = sdp->SDP_flags;
+	locals.CL_origin.CR_row = rb->R_top;
+	locals.CL_origin.CR_column = rb->R_left;
+	RangeDraw(oself, &locals, gstate, rb->R_top, rb->R_left,
+		  rb->R_bottom, rb->R_right);
+    }
+    ReturnPrintParams(oself, &locals, sdp);
+    GrRestoreState(gstate);
+    SetNewTopLeft(&locals, sdp);
+}
+
+/*
+ * SpreadsheetGetRangeBounds: the bounds of a range from cell (0,0)
+ * (since 8/94; before, its size).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GET_RANGE_BOUNDS
+{
+    CellLocals locals;
+
+    (void) pself;
+    memset(&locals, 0, sizeof(locals));
+    locals.CL_origin.CR_row = 0;
+    locals.CL_origin.CR_column = 0;
+    GetRangeRelBounds32(oself, &locals, range->CR_start.CR_row,
+			range->CR_start.CR_column, range->CR_end.CR_row,
+			range->CR_end.CR_column);
+    *bounds = locals.CL_docBounds;
+}
+
+/* SpreadsheetGetDocBounds: the spreadsheet's bounds (SSI_bounds) */
+@extern method SpreadsheetClass, MSG_VIS_LAYER_GET_DOC_BOUNDS
+{
+    *retValue = pself->SSI_bounds;
+}

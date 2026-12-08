@@ -1,0 +1,760 @@
+/*
+ * spreadsheetFill.goc -- after spreadsheetFill.asm: filling the
+ * selection right or down with its first column/row
+ * (MSG_SPREADSHEET_FILL_RANGE), and filling it with a series of
+ * numbers or dates from its first cell (MSG_SPREADSHEET_FILL_SERIES).
+ *
+ * The RangeEnum callbacks get the CellLocals (CellLocalsOf) with the
+ * spreadsheet in CL_spreadsheet; the cell copied is in CL_buffer (its
+ * CellType in CL_data1's low byte, the size of its data in CL_data2),
+ * its style in CL_styleToken / CL_cellAttrs.  A series has its current
+ * value in CL_scratch1, its step in CL_scratch2 and the
+ * SpreadsheetSeriesFillType / SpreadsheetSeriesFillFlags in CL_data3's
+ * low / high byte; CL_data1's high byte keeps the day a month or year
+ * step had to cut to the month's end.  _CHECK_LIMIT_FOR_FILL is 0, so
+ * neither RangeCheckLimit nor FillSizeWarning is built.
+ */
+@include "ssheetInt.goh"
+
+/* the low and high bytes of a CellLocals word */
+#define CL_LOW(w)		((byte) ((w) & 0xff))
+#define CL_HIGH(w)		((byte) ((w) >> 8))
+#define CL_SET_LOW(w, b)	((w) = (word) (((w) & 0xff00) | (byte) (b)))
+#define CL_SET_HIGH(w, b)	((w) = (word) (((w) & 0x00ff) | \
+						((word) (byte) (b) << 8)))
+
+/* what the callbacks that make cells tell RangeEnum */
+#define FILL_PASTE_FLAGS \
+	(REF_NO_LOCK | REF_ALL_CELLS | REF_CELL_ALLOCATED | \
+	 REF_OTHER_ALLOC_OR_FREE)
+
+static const FloatNum const0 = { 0, 0, 0, 0, 0 };
+
+/***********************************************************************
+ *		FillCopyCommon
+ ***********************************************************************
+ * Copy the cell (row, column) into CL_buffer (CL_data1 low: its type,
+ * CL_data2: its data size) and its attributes into CL_cellAttrs if not
+ * already there.  TRUE if the cell exists.
+ */
+static Boolean
+FillCopyCommon(optr oself, CellLocals *locals, word row, word column)
+{
+    const byte *cell, *src = NULL;
+    word style = DEFAULT_STYLE_TOKEN, size = 0, copy = 0;
+    CellType type = CT_EMPTY;
+
+    ECCheckInstancePtr(oself);
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell) {
+	/* copy its attrs, and see if there is any data to copy */
+	style = ((const CellCommon *) cell)->CC_attrs;
+	type = ((const CellCommon *) cell)->CC_type;
+    }
+    CL_SET_LOW(locals->CL_data1, type);
+    switch (type) {
+    case CT_TEXT:
+	src = cell + sizeof(CellText);
+	size = LocalStringSize((const char *) src);	/* w/o NULL */
+	copy = (word) (size + sizeof(TCHAR));		/* copy the NULL */
+	break;
+    case CT_CONSTANT:
+	src = cell + offsetof(CellConstant, CC_current);
+	size = copy = sizeof(FloatNum);
+	break;
+    case CT_FORMULA:
+    case CT_DISPLAY_FORMULA:
+	src = cell + sizeof(CellFormula);
+	size = copy = ((const CellFormula *) cell)->CF_formulaSize;
+	break;
+    case CT_EMPTY:
+	/* (or no cell) */
+	src = (const byte *) &const0;
+	size = copy = sizeof(const0);
+	break;
+    default:
+	/* CT_NAME, CT_CHART */
+	EC_ERROR(ILLEGAL_CELL_TYPE);
+	break;
+    }
+    locals->CL_data2 = size;
+    if (copy)
+	memcpy(locals->CL_buffer, src, copy);
+    if (cell)
+	SpreadsheetCellUnlock((void *) cell);
+
+    /* the cell attributes, if we don't already have them */
+    if (style != locals->CL_styleToken) {
+	locals->CL_styleToken = style;
+	StyleGetStyleByToken(oself, style, &locals->CL_cellAttrs);
+    }
+    return cell != NULL;
+}
+
+/***********************************************************************
+ *		FillPasteCommon
+ ***********************************************************************
+ * Make the cell (row, column) from what FillCopyCommon copied, with
+ * CL_cellAttrs, and recalculate its dependents (no redraw).
+ */
+static void
+FillPasteCommon(optr oself, CellLocals *locals, word row, word column)
+{
+    const CellAttrs *attrs = &locals->CL_cellAttrs;
+    word size = locals->CL_data2;
+    FloatNum num;
+    PCT_vars vars;
+    CParserStruct *ps = &vars.PCTV_params.VP_parser;
+    CellCommon *cell;
+    RangeEnumFlags flags = 0;
+
+    ECCheckInstancePtr(oself);
+    switch (CL_LOW(locals->CL_data1)) {
+    case CT_TEXT:
+	/* (CL_data2 is the size of the text: the length in characters) */
+	AllocTextCell(oself, attrs, row, column, locals->CL_buffer,
+		      (word) (size / sizeof(TCHAR)));
+	break;
+    case CT_CONSTANT:
+	memcpy(&num, locals->CL_buffer, sizeof(num));
+	AllocConstantCell(oself, attrs, row, column, &num);
+	break;
+    case CT_FORMULA:
+    case CT_DISPLAY_FORMULA:
+	SpreadsheetInitCommonParams(oself, &vars);
+	ps->C_parameters.PP_parserBufferSize = PARSE_TEXT_BUFFER_SIZE;
+	ps->C_parameters.PP_flags = 0;
+	/* the formula; SpreadsheetAllocFormulaCell wants the end of it in
+	 * PCTV_parseBuffer */
+	memcpy(vars.PCTV_parseBuffer, locals->CL_buffer, size);
+	SpreadsheetAllocFormulaCell(oself, &vars, vars.PCTV_parseBuffer + size,
+				    row, column);
+	/* the attributes, which SpreadsheetAllocFormulaCell doesn't set */
+	cell = SpreadsheetCellLock(oself, row, column);
+	EC_ERROR_IF(cell == NULL, CELL_DOES_NOT_EXIST);
+	StyleDeleteStyleByToken(oself, cell->CC_attrs);
+	cell->CC_attrs = StyleGetTokenByStyle(oself, attrs);
+	SpreadsheetCellDirty(cell);
+	SpreadsheetCellUnlock(cell);
+	break;
+    case CT_EMPTY:
+	/* with the default style, delete the cell entirely if possible */
+	AllocEmptyCell(oself, row, column, attrs);
+	if (locals->CL_styleToken == DEFAULT_STYLE_TOKEN)
+	    (void) DeleteCell(oself, row, column, &flags);
+	break;
+    default:
+	/* CT_NAME, CT_CHART */
+	EC_ERROR(ILLEGAL_CELL_TYPE);
+	break;
+    }
+    /* the cell and its dependents, not redrawn: we do that anyway */
+    (void) RecalcDependentsNoRedraw(oself, row, column);
+}
+
+/***********************************************************************
+ *		The fill callbacks
+ ***********************************************************************/
+
+/*
+ * CellFillRangeRight: the first column is copied, the other columns
+ * get it.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellFillRangeRight(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+
+    ECCheckInstancePtr(oself);
+    if (p.RECP_column <= (word) p.RECP_params->REP_bounds.R_left) {
+	(void) FillCopyCommon(oself, locals, p.RECP_row, p.RECP_column);
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE,
+					REF_NO_LOCK | REF_ALL_CELLS);
+    }
+    FillPasteCommon(oself, locals, p.RECP_row, p.RECP_column);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, FILL_PASTE_FLAGS);
+}
+
+/*
+ * CellFillRangeDown: the first row is left alone; the other cells get
+ * the top cell of their column (copied once for a single column).
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellFillRangeDown(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+    const Rectangle *b = &p.RECP_params->REP_bounds;
+
+    ECCheckInstancePtr(oself);
+    if (p.RECP_row == (word) b->R_top)
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+    /*
+     * A single column needs the data copied only once: at the second
+     * row (for the first time); otherwise just paste.
+     */
+    if (b->R_right != b->R_left ||
+	p.RECP_row == (word) (b->R_top + 1))
+	(void) FillCopyCommon(oself, locals, (word) b->R_top,
+			      p.RECP_column);
+    FillPasteCommon(oself, locals, p.RECP_row, p.RECP_column);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, FILL_PASTE_FLAGS);
+}
+
+#if _PROTECT_CELL
+/*
+ * FillCheckProtection: TRUE if the cells to be filled (the selection
+ * without its first row or column) have protected ones.
+ */
+static Boolean
+FillCheckProtection(optr oself, SpreadsheetSeriesFillFlags flags)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word r1, c1;
+
+    ECCheckInstancePtr(oself);
+    r1 = ssi->SSI_selected.CR_start.CR_row;
+    c1 = ssi->SSI_selected.CR_start.CR_column;
+    if (flags & SSFF_ROWS)
+	r1++;				/* fill down */
+    else
+	c1++;				/* fill right */
+    return CheckProtectedCell(oself, r1, c1,
+			      ssi->SSI_selected.CR_end.CR_row,
+			      ssi->SSI_selected.CR_end.CR_column);
+}
+#endif
+
+/***********************************************************************
+ *		SpreadsheetFillRange -- MSG_SPREADSHEET_FILL_RANGE
+ ***********************************************************************
+ * Fill the selection right or down (SSFF_ROWS) with its first column or
+ * row.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_FILL_RANGE
+{
+    CellLocals locals;
+
+    SpreadsheetMarkBusy();
+#if _PROTECT_CELL
+    /* no data may go to protected cells */
+    if (FillCheckProtection(oself, flags)) {
+	PasteNameNotifyDB(@CellProtectionError, NULL, NULL);
+	goto quit;
+    }
+#endif
+    memset(&locals, 0, sizeof(locals));
+    locals.CL_params.REP_callback =
+	(flags & SSFF_ROWS) ? CellFillRangeDown : CellFillRangeRight;
+    (void) CallRangeEnumSelected(oself, &locals,
+				 REF_ALL_CELLS | REF_NO_LOCK);
+    /* the row heights, document size and UI */
+    RecalcRowHeights(oself);
+    UpdateDocUIRedrawAll(oself, SNFLAGS_SELECTION_ATTRIBUTES_CHANGE |
+			 SNFLAGS_ACTIVE_CELL_DATA_CHANGE);
+#if _PROTECT_CELL
+quit:
+#endif
+    SpreadsheetMarkNotBusy();
+}
+
+/***********************************************************************
+ *		Dates
+ ***********************************************************************/
+
+/* CheckYear: TRUE if the year is out of range */
+static Boolean
+CheckYear(word year)
+{
+    return year > YEAR_MAX || year < YEAR_MIN;
+}
+
+/*
+ * NormalizeMonth: the month (signed) into 1..12, the year moved along;
+ * TRUE if the year goes out of range.
+ */
+static Boolean
+NormalizeMonth(sbyte *month, word *year)
+{
+    for (;;) {
+	if (*month <= 0) {
+	    /* zero is last year */
+	    (*year)--;
+	    *month = (sbyte) (*month + 12);
+	} else if (*month > 12) {
+	    *month = (sbyte) (*month - 12);
+	    (*year)++;
+	} else
+	    return FALSE;
+	if (CheckYear(*year))
+	    return TRUE;
+    }
+}
+
+/* GetDaysInMonth: the days of a (normalized) month */
+static sbyte
+GetDaysInMonth(word year, sbyte month)
+{
+    return (sbyte) FloatGetDaysInMonth(year, (byte) month);
+}
+
+/*
+ * NormalizeDate: a date whose month and day may be out of range made
+ * a real one; TRUE on error (the year out of range).
+ */
+static Boolean
+NormalizeDate(word *year, sbyte *month, sbyte *day)
+{
+    sbyte d, days;
+
+    if (CheckYear(*year))
+	return TRUE;
+    d = *day;
+    for (;;) {
+	if (NormalizeMonth(month, year))
+	    return TRUE;
+	/* while (days > daysinmonth(month, year) or days <= 0) */
+	if (d <= 0) {
+	    /* <0 is last month */
+	    (*month)--;
+	    if (NormalizeMonth(month, year))
+		return TRUE;
+	    d = (sbyte) (d + GetDaysInMonth(*year, *month));
+	    continue;
+	}
+	days = GetDaysInMonth(*year, *month);
+	if (d > days) {
+	    /* the next month; renormalize it */
+	    (*month)++;
+	    d = (sbyte) (d - days);
+	    continue;
+	}
+	/* verify the month is still OK */
+	if (*month > 12)
+	    continue;
+	*day = d;
+	return FALSE;
+    }
+}
+
+/*
+ * SeriesDateCommon: ( current step -- ): the step as an integer (low
+ * byte), the month, day and year of the current value; TRUE on error
+ * (no date).
+ */
+static Boolean
+SeriesDateCommon(word *year, sbyte *month, sbyte *day, sbyte *step)
+{
+    byte m = 0, d = 0;
+
+    *step = (sbyte) FloatFloatToDword();
+    FloatDup();				/* 2 copies of current value */
+    FloatDateNumberGetMonthAndDay(&m, &d);
+    *month = (sbyte) m;
+    *day = (sbyte) d;
+    *year = FloatDateNumberGetYear();
+    return *year == FLOAT_GEN_ERR;
+}
+
+/***********************************************************************
+ *		CellFillSeries and its value routines
+ ***********************************************************************
+ * Each takes ( current step -- next ) on the FP stack.
+ */
+
+/* dateError: a date that does not parse gives 1 (Jan 1, 1900): the next
+ * step then goes on from there */
+static void
+SeriesDateError(void)
+{
+    Float1();
+}
+
+/* dateCommon: the date normalized and pushed as a date number */
+static void
+SeriesDateCommon2Push(word year, sbyte month, sbyte day)
+{
+    if (NormalizeDate(&year, &month, &day)) {
+	SeriesDateError();
+	return;
+    }
+    (void) FloatGetDateNumber(year, (byte) month, (byte) day);
+}
+
+/*
+ * dateCommon2 (by month or year): rather than normalize 2/29/97 into
+ * 3/1/97, stay in the month (2/28/97); the day cut off is kept in
+ * CL_data1's high byte for the next step.
+ */
+static void
+SeriesMonthYearCommon(CellLocals *locals, word year, sbyte month,
+		      sbyte day)
+{
+    sbyte m = month, days;
+    word y = year;
+
+    if (CL_HIGH(locals->CL_data1))
+	day = (sbyte) CL_HIGH(locals->CL_data1);	/* previous day */
+    /* the month normalized (at least for its number of days) */
+    if (!NormalizeMonth(&m, &y)) {
+	days = GetDaysInMonth(y, m);
+	if ((byte) day > (byte) days) {
+	    /* past the end of the month: remember the day */
+	    CL_SET_HIGH(locals->CL_data1, day);
+	    day = days;
+	}
+    }
+    SeriesDateCommon2Push(year, month, day);
+}
+
+/* SSFT_NUMBER: current + step or current * step (SSFF_GEOMETRIC) */
+static void
+SeriesUpdateNumber(CellLocals *locals)
+{
+    if (CL_HIGH(locals->CL_data3) & SSFF_GEOMETRIC)
+	FloatMultiply();
+    else
+	FloatAdd();
+}
+
+/* SSFT_DAY */
+static void
+SeriesUpdateDay(CellLocals *locals)
+{
+    word year;
+    sbyte month, day, step;
+
+    (void) locals;
+    if (SeriesDateCommon(&year, &month, &day, &step)) {
+	SeriesDateError();
+	return;
+    }
+    SeriesDateCommon2Push(year, month, (sbyte) (day + step));
+}
+
+/* SSFT_MONTH */
+static void
+SeriesUpdateMonth(CellLocals *locals)
+{
+    word year;
+    sbyte month, day, step;
+
+    if (SeriesDateCommon(&year, &month, &day, &step)) {
+	SeriesDateError();
+	return;
+    }
+    SeriesMonthYearCommon(locals, year, (sbyte) (month + step), day);
+}
+
+/* SSFT_YEAR */
+static void
+SeriesUpdateYear(CellLocals *locals)
+{
+    word year;
+    sbyte month, day, step;
+
+    if (SeriesDateCommon(&year, &month, &day, &step)) {
+	SeriesDateError();
+	return;
+    }
+    SeriesMonthYearCommon(locals, (word) (year + (sword) step), month, day);
+}
+
+/* SSFT_WEEKDAY: step days, skipping the weekends we cover */
+static void
+SeriesUpdateWeekday(CellLocals *locals)
+{
+    word year;
+    sbyte month, day, step, dir, count;
+    sdword weekday;
+    sbyte dow;
+
+    (void) locals;
+    if (SeriesDateCommon(&year, &month, &day, &step)) {
+	SeriesDateError();
+	return;
+    }
+    /* the day of the week */
+    if (FloatGetDateNumber(year, (byte) month, (byte) day)) {
+	SeriesDateError();
+	return;
+    }
+    FloatDateNumberGetWeekday();
+    weekday = FloatFloatToDword();	/* 1-7 */
+    EC_ERROR_IF((dword) weekday > 7, BAD_WEEKDAY_IN_FILL_BY_WEEKDAY);
+    dow = (sbyte) (weekday - 1);		/* 0-6 */
+    /* forward, backward or 0 */
+    count = step;
+    if (step != 0) {
+	dir = (step < 0) ? -1 : 1;
+	do {
+	    /* advance the day and the day of the week */
+	    day = (sbyte) (day + dir);
+	    dow = (sbyte) (dow + dir);
+	    if (dow < 0)
+		dow = 6;		/* reset to 6=Saturday */
+	    if ((byte) dow > 6)
+		dow = 0;		/* reset to Sunday */
+	    /* not Saturday or Sunday */
+	    if (dow == 0 || dow == 6)
+		continue;
+	    count = (sbyte) (count - dir);	/* one more day done */
+	} while (count != 0);
+    }
+    SeriesDateCommon2Push(year, month, day);
+}
+
+typedef void SeriesUpdateRoutine(CellLocals *locals);
+
+/* by SpreadsheetSeriesFillType / 2 */
+static SeriesUpdateRoutine *const seriesUpdateValueRoutines[] = {
+    SeriesUpdateNumber,			/* SSFT_NUMBER */
+    SeriesUpdateDay,			/* SSFT_DAY */
+    SeriesUpdateWeekday,		/* SSFT_WEEKDAY */
+    SeriesUpdateMonth,			/* SSFT_MONTH */
+    SeriesUpdateYear			/* SSFT_YEAR */
+};
+
+/*
+ * FormatTextForDateFill: CL_scratch1 as a date in the format the first
+ * cell parsed as (CL_data2: DateTimeFormat), into CL_buffer; TRUE on
+ * error, else *length (without the NULL).
+ */
+static Boolean
+FormatTextForDateFill(CellLocals *locals, word *length)
+{
+    TimerDateAndTime tdat;
+    sdword n;
+    byte month = 0, day = 0;
+    word year;
+
+    FloatPushNumber(&locals->CL_scratch1);	/* for the date number */
+    FloatDup();					/* for month & day */
+    FloatDup();					/* for year */
+    /*
+     * The date number for the day of the week: easier than normal since
+     * the number is valid, and 1 = 1/1/1900 = Monday.
+     */
+    n = FloatFloatToDword();
+    if ((dword) n > DATE_NUMBER_MAX) {
+	/* (an error of FloatFloatToDword too) */
+	FloatDrop();
+	FloatDrop();
+	return TRUE;
+    }
+    memset(&tdat, 0, sizeof(tdat));
+    tdat.TDAT_dayOfWeek = (DayOfTheWeek) ((dword) n % 7);	/* 0-6 */
+    /* the month, day and year of the current value */
+    FloatDateNumberGetMonthAndDay(&month, &day);
+    if (month == 0) {
+	/* (no date: the month was not set) */
+	FloatDrop();
+	return TRUE;
+    }
+    year = FloatDateNumberGetYear();
+    if (year == FLOAT_GEN_ERR)
+	return TRUE;
+    /* the date in the format we parsed the initial text as */
+    tdat.TDAT_year = year;
+    tdat.TDAT_month = month;
+    tdat.TDAT_day = day;
+    *length = LocalFormatDateTime((char *) locals->CL_buffer,
+				  (DateTimeFormat) locals->CL_data2, &tdat);
+    return FALSE;
+}
+
+/*
+ * CellFillSeries: the next value of the series into the cell (a date as
+ * text if the first cell was text).
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellFillSeries(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+    word row = p.RECP_row, column = p.RECP_column, length;
+
+    /* the current value and step on the stack */
+    FloatPushNumber(&locals->CL_scratch1);
+    FloatPushNumber(&locals->CL_scratch2);
+    /* the current value updated */
+    seriesUpdateValueRoutines[CL_LOW(locals->CL_data3) / 2](locals);
+    FloatPopNumber(&locals->CL_scratch1);
+    /* the initial cell parsed as text or a number? */
+    if (CL_LOW(locals->CL_data1) == CT_TEXT) {
+	if (!FormatTextForDateFill(locals, &length))
+	    AllocTextCell(oself, &locals->CL_cellAttrs, row, column,
+			  locals->CL_buffer, length);
+    } else
+	AllocConstantCell(oself, &locals->CL_cellAttrs, row, column,
+			  &locals->CL_scratch1);
+    /* any dependencies */
+    (void) RecalcDependentsNoRedraw(oself, row, column);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, FILL_PASTE_FLAGS);
+}
+
+/***********************************************************************
+ *		SpreadsheetFillSeries -- MSG_SPREADSHEET_FILL_SERIES
+ ***********************************************************************/
+
+#if _PROTECT_CELL
+/*
+ * FillSeriesCheckProtection: TRUE if the cells to be filled (the first
+ * row or column of the selection without its first cell) have
+ * protected ones.
+ */
+static Boolean
+FillSeriesCheckProtection(optr oself,
+			  const SpreadsheetSeriesFillParams *params)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word r1, c1, r2, c2;
+
+    ECCheckInstancePtr(oself);
+    r1 = ssi->SSI_selected.CR_start.CR_row;
+    c1 = ssi->SSI_selected.CR_start.CR_column;
+    if (params->SRP_flags & SSFF_ROWS) {
+	r1++;				/* fill down */
+	r2 = ssi->SSI_selected.CR_end.CR_row;
+	c2 = c1;
+    } else {
+	c1++;				/* fill right */
+	r2 = r1;
+	c2 = ssi->SSI_selected.CR_end.CR_column;
+    }
+    return CheckProtectedCell(oself, r1, c1, r2, c2);
+}
+#endif
+
+/*
+ * SeriesGetFormulaValue: the current value of the formula cell into
+ * CL_buffer (0 if it is not a number).
+ */
+static void
+SeriesGetFormulaValue(optr oself, CellLocals *locals, word row,
+		      word column)
+{
+    const CellFormula *cell;
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    EC_ERROR_IF(cell == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    EC_ERROR_IF(cell->CF_common.CC_type != CT_FORMULA, BAD_CELL_TYPE);
+    if (cell->CF_return == RT_VALUE)
+	memcpy(locals->CL_buffer,
+	       (const byte *) cell + offsetof(CellFormula, CF_current),
+	       sizeof(FloatNum));
+    else
+	memcpy(locals->CL_buffer, &const0, sizeof(FloatNum));
+    SpreadsheetCellUnlock((void *) cell);
+}
+
+/*
+ * Fill the first row or column (SSFF_ROWS) of the selection with a
+ * series from its first cell: numbers added or multiplied by the step,
+ * or dates (by day, weekday, month or year; the first cell a date number
+ * or text that parses as a date).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_FILL_SERIES
+{
+    CellLocals locals;
+    SpreadsheetInstance *ssi;
+    SpreadsheetFillError result = SFE_NO_ERROR;
+    Boolean exists;
+    word r1, c1, r2, c2, format;
+    TCHAR *text;
+
+    SpreadsheetMarkBusy();
+#if _PROTECT_CELL
+    /* no protected cells in the range to fill */
+    if (FillSeriesCheckProtection(oself, fillParams)) {
+	PasteNameNotifyDB(@CellProtectionError, NULL, NULL);
+	result = 0;
+	goto quit;
+    }
+#endif
+    /* the contents of the first cell */
+    memset(&locals, 0, sizeof(locals));
+    locals.CL_styleToken = INVALID_STYLE_TOKEN;
+    ssi = SpreadsheetInstOf(oself);
+    r1 = ssi->SSI_selected.CR_start.CR_row;
+    c1 = ssi->SSI_selected.CR_start.CR_column;
+    exists = FillCopyCommon(oself, &locals, r1, c1);
+    CL_SET_HIGH(locals.CL_data1, 0);		/* no day overflow yet */
+    /* a formula: its value */
+    if (CL_LOW(locals.CL_data1) == CT_FORMULA)
+	SeriesGetFormulaValue(oself, &locals, r1, c1);
+
+    if (fillParams->SRP_type != SSFT_NUMBER) {
+	/*
+	 * By dates: regardless of anything else, the step must be OK
+	 * (ABS(step) <= 90).
+	 */
+	FloatPushNumber(&fillParams->SRP_stepValue);
+	FloatAbs();
+	FloatWordToFloat(SPREADSHEET_MAX_DATE_FILL_STEP);
+	if (FloatCompAndDrop() > 0) {
+	    result = SFE_DATE_STEP_TOO_LARGE;
+	    goto quit;
+	}
+	/* empty or numeric cells must be formatted as dates */
+	if (!exists || CL_LOW(locals.CL_data1) != CT_TEXT) {
+	    format = locals.CL_cellAttrs.CA_format;
+	    if (format < FORMAT_ID_DATE_LONG ||
+		format > FORMAT_ID_DATE_WEEKDAY) {
+		result = SFE_NOT_DATE_NUMBER;
+		goto quit;
+	    }
+	}
+	if (CL_LOW(locals.CL_data1) == CT_TEXT) {
+	    /* text: does it parse as a date? */
+	    text = locals.CL_buffer;
+	    if (*text == C_QUOTE || *text == C_SNG_QUOTE)
+		text++;			/* skip initial quote */
+	    format = FloatStringGetDateNumber((char *) text);
+	    if (format == 0xffff) {
+		result = SFE_NOT_DATE_NUMBER;
+		goto quit;
+	    }
+	    /* it parsed: the date number and the format */
+	    FloatPopNumber(&locals.CL_scratch1);
+	    locals.CL_data2 = format;
+	    CL_SET_LOW(locals.CL_data1, CT_TEXT);
+	    goto doFillNoType;
+	}
+    }
+
+    /* the initial value; by number, zero if the first cell is text */
+    memcpy(&locals.CL_scratch1, locals.CL_buffer, sizeof(FloatNum));
+    if (CL_LOW(locals.CL_data1) == CT_TEXT)
+	memset(&locals.CL_scratch1, 0, sizeof(FloatNum));
+    CL_SET_LOW(locals.CL_data1, CT_CONSTANT);
+
+doFillNoType:
+    /* the step after the initial value; the type and flags */
+    locals.CL_scratch2 = fillParams->SRP_stepValue;
+    locals.CL_data3 = (word) (fillParams->SRP_type |
+			      (fillParams->SRP_flags << 8));
+    /* the first row or column, minus the first cell */
+    ssi = SpreadsheetInstOf(oself);
+    r1 = (word) (ssi->SSI_selected.CR_start.CR_row + 1);
+    c1 = ssi->SSI_selected.CR_start.CR_column;
+    r2 = ssi->SSI_selected.CR_end.CR_row;
+    c2 = c1;
+    if (!(CL_HIGH(locals.CL_data3) & SSFF_ROWS)) {
+	r1 = ssi->SSI_selected.CR_start.CR_row;
+	r2 = r1;
+	c2 = ssi->SSI_selected.CR_end.CR_column;
+	c1++;
+    }
+    locals.CL_params.REP_callback = CellFillSeries;
+    (void) CallRangeEnum(oself, &locals, r1, c1, r2, c2,
+			 REF_ALL_CELLS | REF_NO_LOCK);
+    /* the row heights, document size and UI (all cell attributes) */
+    RecalcRowHeights(oself);
+    UpdateDocUIRedrawAll(oself, SNFLAGS_SELECTION_ATTRIBUTES_CHANGE);
+    result = SFE_NO_ERROR;
+quit:
+    SpreadsheetMarkNotBusy();
+    return result;
+}

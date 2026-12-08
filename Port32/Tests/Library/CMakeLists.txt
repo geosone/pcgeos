@@ -61,6 +61,15 @@ geos_test_program(test_chart EMBED ui ruler styles color text spline bitmap
                   grobj math chart chartobj berkeley vidmem)
 geos_add_test(library.chart test_chart)
 
+# the spreadsheet library (Library/Spreadsheet): a spreadsheet object with
+# its rulers and chart body in a VM file as GeoCalc's document: data,
+# formulas, recalculation, formats, names, rows and columns, the
+# clipboard, fill, sort, search, notes, drawing, printing, charts, saved
+geos_test_program(test_ssheet EMBED ui ruler styles color text spline bitmap
+                  grobj math chart cell parse ssmeta ssheet ssheetobj
+                  berkeley vidmem)
+geos_add_test(library.ssheet test_ssheet)
+
 # the ink database of the pen library (Library/Pen/File): folders, notes,
 # titles, keywords, pages of ink and text, searches, monikers, deletes
 geos_test_program(test_inkdb EMBED ui ruler styles color text pen inkdbobj

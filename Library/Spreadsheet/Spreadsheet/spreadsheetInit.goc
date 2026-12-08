@@ -1,0 +1,242 @@
+/*
+ * spreadsheetInit.goc -- after spreadsheetInit.asm: initialization and
+ * rarely used routines of SpreadsheetClass: MSG_META_INITIALIZE,
+ * MSG_VIS_OPEN, MSG_VIS_CLOSE, the cached data of the map block
+ * (MSG_SPREADSHEET_READ/WRITE_CACHED_DATA), MSG_SPREADSHEET_ATTACH_UI,
+ * MSG_SPREADSHEET_ATTACH_FILE and SpreadsheetInitFile, which makes the
+ * map block (SpreadsheetMapBlock, DOS16 bytes) of a new file.
+ */
+@include "ssheetInt.goh"
+
+/***********************************************************************
+ *		MSG_META_INITIALIZE
+ ***********************************************************************
+ * The superclass first, then the spreadsheet is targetable.
+ */
+@extern method SpreadsheetClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    SpreadsheetInstOf(oself)->SSI_attributes |= SA_TARGETABLE;
+}
+
+/***********************************************************************
+ *		MSG_VIS_OPEN
+ ***********************************************************************
+ * The superclass first; then the cached GState (made again if there is
+ * one: destroyed and its reference made again) and the focus.
+ */
+@extern method SpreadsheetClass, MSG_VIS_OPEN
+{
+    @callsuper();
+    if (SpreadsheetInstOf(oself)->SSI_gstate) {
+	DestroyGState(oself);
+	(void) CreateGState(oself);
+    }
+    (void) CreateGState(oself);
+    SpreadsheetGrabFocus(oself);
+}
+
+/***********************************************************************
+ *		MSG_VIS_CLOSE
+ ***********************************************************************
+ * The cached GState and the cached lists of the recalculation go; the
+ * superclass last.
+ */
+@extern method SpreadsheetClass, MSG_VIS_CLOSE
+{
+    SpreadsheetInstance *ssi;
+    MemHandle mh;
+
+    DestroyGState(oself);
+    ssi = SpreadsheetInstOf(oself);
+    mh = ssi->SSI_ancestorList;
+    ssi->SSI_ancestorList = NullHandle;
+    if (mh)
+	MemFree(mh);
+    mh = ssi->SSI_childList;
+    ssi->SSI_childList = NullHandle;
+    if (mh)
+	MemFree(mh);
+    mh = ssi->SSI_finalList;
+    ssi->SSI_finalList = NullHandle;
+    if (mh)
+	MemFree(mh);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		InitHeaderBlock
+ ***********************************************************************
+ * The map block of a new file: zeroed, the draw flags, the bounds of
+ * the given rows and columns at the default sizes, no header or footer.
+ * Returns it locked (*mh, *map) and its VM block.
+ */
+static VMBlockHandle
+InitHeaderBlock(const SpreadsheetInitFileData *ifd, MemHandle *mh,
+		SpreadsheetMapBlock **map)
+{
+    VMBlockHandle vmb;
+    SpreadsheetMapBlock *m;
+    dword d;
+
+    vmb = VMAlloc(ifd->SIFD_file, sizeof(SpreadsheetMapBlock), 0);
+    m = VMLock(ifd->SIFD_file, vmb, mh);
+    memset(m, 0, sizeof(SpreadsheetMapBlock));
+    m->SMB_drawFlags = ifd->SIFD_drawFlags;
+    EC_ERROR_IF(ifd->SIFD_numRows > LARGEST_ROW + 1, TOO_MANY_SSHEET_ROWS);
+    EC_ERROR_IF(ifd->SIFD_numCols > LARGEST_COLUMN + 1,
+		TOO_MANY_SSHEET_COLUMNS);
+    d = (dword) ROW_HEIGHT_DEFAULT * ifd->SIFD_numRows;
+    m->SMB_bounds.RD_bottom = (sdword) d;
+    d = (dword) COLUMN_WIDTH_DEFAULT * ifd->SIFD_numCols;
+    m->SMB_bounds.RD_right = (sdword) d;
+    m->SMB_header.CR_start.CR_row = (word) -1;
+    m->SMB_footer.CR_start.CR_row = (word) -1;
+    *map = m;
+    return vmb;
+}
+
+/* the style of new cells (the asm's defaultCellAttrs) */
+static const CellAttrs defaultCellAttrs = {
+    .CA_textAttrs = { { C_BLACK, CF_INDEX, 0, 0 }, SDM_100 },
+    .CA_bkgrndAttrs = { { C_WHITE, CF_INDEX, 0, 0 }, SDM_100 },
+    .CA_font = SPREADSHEET_DEFAULT_FONT,
+    .CA_pointsize = SPREADSHEET_DEFAULT_POINTSIZE * 8,
+    .CA_borderAttrs = { { C_BLACK, CF_INDEX, 0, 0 }, SDM_100 },
+    .CA_info = J_GENERAL,
+    .CA_format = FORMAT_ID_FIXED,
+    .CA_fontWeight = FW_NORMAL,
+    .CA_fontWidth = FWI_MEDIUM
+};
+
+/***********************************************************************
+ *		SpreadsheetInitFile
+ ***********************************************************************
+ * Make the spreadsheet's structures in a new VM file (no spreadsheet
+ * object needed): the map block, the style array, the names, the
+ * number formats and the row/column arrays.  Returns the map block.
+ */
+VMBlockHandle _pascal
+SpreadsheetInitFile(SpreadsheetInitFileData *ifd)
+{
+    VMFileHandle file = ifd->SIFD_file;
+    VMBlockHandle map;
+    MemHandle mh;
+    SpreadsheetMapBlock *m;
+    VMBlockHandle vmb;
+
+    map = InitHeaderBlock(ifd, &mh, &m);
+    vmb = StyleArrayInit(file, &defaultCellAttrs);
+    m = MemDeref(mh);
+    m->SMB_styleArray = vmb;
+    vmb = NameInit(file);
+    m = MemDeref(mh);
+    m->SMB_nameArray = vmb;
+    vmb = FloatFormatInit(file);
+    m = MemDeref(mh);
+    m->SMB_formatArray = vmb;
+    vmb = RowColArrayInit(file, ifd->SIFD_numRows, ifd->SIFD_numCols);
+    m = MemDeref(mh);
+    m->SMB_rowArray = vmb;
+    VMDirty(mh);
+    VMUnlock(mh);
+    return map;
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_READ_CACHED_DATA
+ ***********************************************************************
+ * Take the file, the map block and what the instance caches of it (the
+ * VM blocks, the flags, header and footer, circularity count and
+ * convergence, the row blocks, the bounds).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_READ_CACHED_DATA
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    MemHandle mh;
+    SpreadsheetMapBlock *m;
+
+    ssi->SSI_chunk = OptrToChunk(oself);
+    ssi->SSI_cellParams.CFP_file = fileHandle;
+    ssi->SSI_cellParams.CFP_flags = 0;
+    ssi->SSI_mapBlock = mapBlockHandle;
+    m = VMLock(fileHandle, mapBlockHandle, &mh);
+    ssi->SSI_styleArray = m->SMB_styleArray;
+    ssi->SSI_rowArray = m->SMB_rowArray;
+    ssi->SSI_formatArray = m->SMB_formatArray;
+    ssi->SSI_nameArray = m->SMB_nameArray;
+    ssi->SSI_drawFlags = m->SMB_drawFlags;
+    ssi->SSI_flags = m->SMB_flags;
+    memcpy(&ssi->SSI_header, &m->SMB_header, sizeof(CellRange));
+    memcpy(&ssi->SSI_footer, &m->SMB_footer, sizeof(CellRange));
+    ssi->SSI_circCount = m->SMB_circCount;
+    memcpy(&ssi->SSI_converge, &m->SMB_converge, sizeof(FloatNum));
+    memcpy(ssi->SSI_cellParams.CFP_rowBlocks, m->SMB_rowGroups,
+	   sizeof(ssi->SSI_cellParams.CFP_rowBlocks));
+    memcpy(&ssi->SSI_bounds, &m->SMB_bounds, sizeof(RectDWord));
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_WRITE_CACHED_DATA
+ ***********************************************************************
+ * The cached data back into the map block (the cell data is no longer
+ * dirty for the cell library).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_WRITE_CACHED_DATA
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    MemHandle mh;
+    SpreadsheetMapBlock *m;
+
+    ssi->SSI_cellParams.CFP_file = fileHandle;
+    ssi->SSI_cellParams.CFP_flags &= ~CFPF_DIRTY;
+    m = VMLock(fileHandle, ssi->SSI_mapBlock, &mh);
+    m->SMB_flags = ssi->SSI_flags;
+    m->SMB_drawFlags = ssi->SSI_drawFlags;
+    memcpy(&m->SMB_header, &ssi->SSI_header, sizeof(CellRange));
+    memcpy(&m->SMB_footer, &ssi->SSI_footer, sizeof(CellRange));
+    memcpy(m->SMB_rowGroups, ssi->SSI_cellParams.CFP_rowBlocks,
+	   sizeof(m->SMB_rowGroups));
+    memcpy(&m->SMB_bounds, &ssi->SSI_bounds, sizeof(RectDWord));
+    m->SMB_circCount = ssi->SSI_circCount;
+    memcpy(&m->SMB_converge, &ssi->SSI_converge, sizeof(FloatNum));
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_ATTACH_UI
+ ***********************************************************************
+ * The file, and the chart body of the SpreadsheetSetupData block (freed
+ * here); the chart body is asked to tell us when charts go.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_ATTACH_UI
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    SpreadsheetSetupData *ssd;
+    optr chartBody;
+
+    ssi->SSI_cellParams.CFP_file = fileHandle;
+    ssd = MemLock(setupData);
+    chartBody = ssd->SSD_chartBody;
+    ssi->SSI_chartBody = chartBody;
+    MemFree(setupData);
+#if _CHARTS
+    @send chartBody::MSG_CHART_BODY_ATTACH(oself,
+					   MSG_SPREADSHEET_DELETE_CHART);
+#endif
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_ATTACH_FILE
+ ***********************************************************************
+ * A (new) file and its map block.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_ATTACH_FILE
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    ssi->SSI_cellParams.CFP_file = fileHandle;
+    ssi->SSI_mapBlock = mapBlockHandle;
+}

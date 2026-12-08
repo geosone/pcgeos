@@ -1,0 +1,220 @@
+/*
+ * spreadsheetPasteTransTbl.goc -- after spreadsheetPasteTransTbl.asm:
+ * the translation tables of paste.  A translation table is a memory
+ * block of TranslationTableEntry items that maps the tokens of the
+ * scrap (formats, names) to the tokens they got in the spreadsheet;
+ * the first entry carries TRANS_TABLE_ENTRY_SIG.  The TranslationTable
+ * (handle, size in bytes, signature) lives in the PasteStackFrame.
+ */
+@include "ssheetInt.goh"
+
+/***********************************************************************
+ *		TransTblLocateEntry
+ ***********************************************************************
+ * The entry of srcToken in the locked table of size bytes; NULL if
+ * none (the asm's carry).
+ */
+static TranslationTableEntry *
+TransTblLocateEntry(TranslationTableEntry *tbl, word size, word srcToken)
+{
+    word off;
+
+    EC_ERROR_IF(tbl->TTE_sig != TRANS_TABLE_ENTRY_SIG,
+		PASTE_BAD_TRANS_TABLE_ENTRY);
+    if (size == 0)
+	return NULL;
+    off = 0;
+    do {
+	TranslationTableEntry *e =
+	    (TranslationTableEntry *) ((byte *) tbl + off);
+
+	if (e->TTE_srcToken == srcToken)
+	    return e;
+	off += sizeof(TranslationTableEntry);
+    } while (off < size);
+    return NULL;
+}
+
+/***********************************************************************
+ *		TransTblMapEntry
+ ***********************************************************************
+ * FALSE and *dstToken if srcToken is in the locked table.
+ */
+static Boolean
+TransTblMapEntry(TranslationTableEntry *tbl, word size, word srcToken,
+		 word *dstToken)
+{
+    TranslationTableEntry *e = TransTblLocateEntry(tbl, size, srcToken);
+
+    if (e == NULL)
+	return TRUE;
+    *dstToken = e->TTE_dstToken;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TransTblLock
+ ***********************************************************************
+ * The table locked (the asm's MemLock and signature check).
+ */
+static TranslationTableEntry *
+TransTblLock(TranslationTable *table)
+{
+    TranslationTableEntry *tbl;
+
+    tbl = (TranslationTableEntry *) MemLock(table->TT_han);
+    EC_ERROR_IF(tbl->TTE_sig != TRANS_TABLE_ENTRY_SIG,
+		PASTE_BAD_TRANS_TABLE_ENTRY);
+    return tbl;
+}
+
+/***********************************************************************
+ *		TransTblCleanUpOne
+ ***********************************************************************
+ * Free the table and zero its handle and size.
+ */
+static void
+TransTblCleanUpOne(TranslationTable *table)
+{
+    EC_ERROR_IF(table->TT_sig != TRANS_TABLE_SIG, PASTE_BAD_TRANS_TABLE);
+    if (table->TT_han)
+	MemFree(table->TT_han);
+    table->TT_han = 0;
+    table->TT_size = 0;
+}
+
+/***********************************************************************
+ *		TransTblCleanUp
+ ***********************************************************************
+ * Free the translation tables of a paste.  (The asm freed only the
+ * format table and left the name table's block behind.)
+ */
+void
+TransTblCleanUp(PasteStackFrame *psf)
+{
+    TransTblCleanUpOne(&psf->PSF_formatTransTbl);
+    TransTblCleanUpOne(&psf->PSF_nameTransTbl);
+}
+
+/***********************************************************************
+ *		TransTblAddEntry
+ ***********************************************************************
+ * A new entry srcToken -> dstToken at the end of the table.
+ */
+void
+TransTblAddEntry(TranslationTable *table, word srcToken, word dstToken)
+{
+    word off = table->TT_size;
+    word newSize;
+    MemHandle han;
+    TranslationTableEntry *tbl, *e;
+
+    if (off == 0) {
+	table->TT_sig = TRANS_TABLE_SIG;
+    } else {
+	EC_ERROR_IF(table->TT_sig != TRANS_TABLE_SIG,
+		    PASTE_BAD_TRANS_TABLE);
+    }
+    newSize = (word) (off + sizeof(TranslationTableEntry));
+    han = table->TT_han;
+    if (han == 0) {
+	han = MemAlloc(newSize, HF_SWAPABLE,
+		       HAF_LOCK | HAF_ZERO_INIT | HAF_NO_ERR);
+	tbl = (TranslationTableEntry *) MemDeref(han);
+	tbl->TTE_sig = TRANS_TABLE_ENTRY_SIG;
+    } else {
+	han = MemReAlloc(han, newSize,
+			 HAF_LOCK | HAF_ZERO_INIT | HAF_NO_ERR);
+	tbl = (TranslationTableEntry *) MemDeref(han);
+    }
+    EC_ERROR_IF(tbl->TTE_sig != TRANS_TABLE_ENTRY_SIG,
+		PASTE_BAD_TRANS_TABLE_ENTRY);
+    e = (TranslationTableEntry *) ((byte *) tbl + off);
+    e->TTE_srcToken = srcToken;
+    e->TTE_dstToken = dstToken;
+    /* (the asm left the block locked: one more lock per entry) */
+    MemUnlock(han);
+    EC_ERROR_IF(table->TT_sig != TRANS_TABLE_SIG, PASTE_BAD_TRANS_TABLE);
+    table->TT_han = han;
+    table->TT_size = newSize;
+}
+
+/***********************************************************************
+ *		TransTblAddFlag
+ ***********************************************************************
+ * Store the action flag in srcToken's entry (which must exist).
+ */
+void
+TransTblAddFlag(TranslationTable *table, word srcToken, word flag)
+{
+    TranslationTableEntry *tbl, *e;
+
+    EC_ERROR_IF(table->TT_sig != TRANS_TABLE_SIG, PASTE_BAD_TRANS_TABLE);
+    tbl = TransTblLock(table);
+    e = TransTblLocateEntry(tbl, table->TT_size, srcToken);
+    EC_ERROR_IF(e == NULL, PASTE_TRANS_TBL_CANT_LOCATE_ENTRY);
+    if (e != NULL)
+	e->TTE_action = flag;
+    MemUnlock(table->TT_han);
+}
+
+/***********************************************************************
+ *		TransTblModifyEntry
+ ***********************************************************************
+ * A new destination token for srcToken's entry (which must exist).
+ */
+void
+TransTblModifyEntry(TranslationTable *table, word srcToken, word dstToken)
+{
+    TranslationTableEntry *tbl, *e;
+
+    EC_ERROR_IF(table->TT_sig != TRANS_TABLE_SIG, PASTE_BAD_TRANS_TABLE);
+    tbl = TransTblLock(table);
+    e = TransTblLocateEntry(tbl, table->TT_size, srcToken);
+    EC_ERROR_IF(e == NULL, PASTE_TRANS_TBL_CANT_LOCATE_ENTRY);
+    if (e != NULL)
+	e->TTE_dstToken = dstToken;
+    MemUnlock(table->TT_han);
+}
+
+/***********************************************************************
+ *		TransTblSearch
+ ***********************************************************************
+ * FALSE and *dstToken if srcToken is in the table (the asm's carry
+ * clear); TRUE if not, also when the table is empty.
+ */
+Boolean
+TransTblSearch(TranslationTable *table, word srcToken, word *dstToken)
+{
+    TranslationTableEntry *tbl;
+    Boolean notFound;
+
+    EC_ERROR_IF(table->TT_sig != TRANS_TABLE_SIG, PASTE_BAD_TRANS_TABLE);
+    if (table->TT_size == 0)
+	return TRUE;
+    tbl = TransTblLock(table);
+    notFound = TransTblMapEntry(tbl, table->TT_size, srcToken, dstToken);
+    MemUnlock(table->TT_han);
+    return notFound;
+}
+
+/***********************************************************************
+ *		TransTblGetFlag
+ ***********************************************************************
+ * The action flag of srcToken's entry (which must exist).
+ */
+word
+TransTblGetFlag(TranslationTable *table, word srcToken)
+{
+    TranslationTableEntry *tbl, *e;
+    word flag = 0;
+
+    EC_ERROR_IF(table->TT_size == 0, PASTE_TRANS_TBL_CANT_LOCATE_ENTRY);
+    tbl = TransTblLock(table);
+    e = TransTblLocateEntry(tbl, table->TT_size, srcToken);
+    EC_ERROR_IF(e == NULL, PASTE_TRANS_TBL_CANT_LOCATE_ENTRY);
+    if (e != NULL)
+	flag = e->TTE_action;
+    MemUnlock(table->TT_han);
+    return flag;
+}

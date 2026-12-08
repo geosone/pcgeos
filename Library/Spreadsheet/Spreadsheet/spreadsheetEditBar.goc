@@ -1,0 +1,325 @@
+/*
+ * spreadsheetEditBar.goc -- after spreadsheetEditBar.asm: the edit bar
+ * and the goto-cell box: going to a cell or range, entering data into
+ * the active cell, formatting a cell for the edit bar, taking the
+ * focus.
+ */
+@include "ssheetInt.goh"
+
+/*
+ * GotoCell (MSG_SPREADSHEET_GOTO_CELL): the text (a cell or range
+ * reference) becomes the selection, its first cell active and on
+ * screen; nothing before the document origin.  The text block is
+ * freed.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GOTO_CELL
+{
+    const TCHAR *text;
+    word r1, c1, r2, c2;
+    byte error;
+    SpreadsheetDocOrigin *origin;
+    SpreadsheetRangeParams p;
+
+    (void) pself;
+    (void) textLen;
+    text = MemLock(textBlk);
+    if (text != NULL) {
+	/*
+	 * Try to parse the text (the error is always "not a cell or
+	 * range", as the asm)
+	 */
+	if (ConvertToCellOrRange(oself, text, &r1, &c1, &r2, &c2, &error)) {
+	    SpreadsheetNotifyUserOfError(oself,
+					 PSEE_RESULT_SHOULD_BE_CELL_OR_RANGE);
+	    MemFree(textBlk);
+	    return;
+	}
+	/*
+	 * Check for a cell or range before the temporary origin (used
+	 * when the spreadsheet is in locked rows/columns mode)
+	 */
+	if (SpreadsheetInstOf(oself)->SSI_flags & SF_NONZERO_DOC_ORIGIN) {
+	    origin = ObjVarFindData(oself, TEMP_SPREADSHEET_DOC_ORIGIN);
+	    if (origin != NULL &&
+		(r1 < origin->SDO_rowCol.CR_row ||
+		 r2 < origin->SDO_rowCol.CR_row ||
+		 c1 < origin->SDO_rowCol.CR_column ||
+		 c2 < origin->SDO_rowCol.CR_column)) {
+		SpreadsheetNotifyUserOfError(oself,
+					     PSEE_CELL_OR_RANGE_IS_LOCKED);
+		MemFree(textBlk);
+		return;
+	    }
+	}
+	/*
+	 * The range entered is legal. Set the new active cell and the
+	 * selection.
+	 */
+	p.SRP_selection.CR_start.CR_row = r1;
+	p.SRP_selection.CR_start.CR_column = c1;
+	p.SRP_selection.CR_end.CR_row = r2;
+	p.SRP_selection.CR_end.CR_column = c2;
+	p.SRP_active.CR_row = r1;
+	p.SRP_active.CR_column = c1;
+	SpreadsheetSetSelection(oself, &p);
+	/*
+	 * Make sure the active cell is visible
+	 */
+	KeepActiveCellOnScreen(oself);
+    }
+    /*
+     * Free text block
+     */
+    MemFree(textBlk);
+}
+
+/*
+ * EnterDataFromEditBar: the text (length characters) into the active
+ * cell: none deletes it, "=..." is a formula, else a constant or a
+ * text; the dependents are recalculated and the cell redrawn.  A bad
+ * formula is reported and the user left editing it in the edit bar
+ * (TRUE).  The text block is freed.
+ */
+static Boolean
+EnterDataFromEditBar(optr oself, MemHandle textBlk, word length)
+{
+    SpreadsheetInstance *ssi;
+    const TCHAR *text;
+    word row, column;
+    RangeEnumFlags flags = 0;
+    byte error;
+    word errStart, errEnd;
+    optr app;
+
+    text = MemLock(textBlk);
+    /*
+     * Figure out what kind of data this is, and allocate a new cell
+     * appropriately.
+     */
+    ssi = SpreadsheetInstOf(oself);
+    row = ssi->SSI_active.CR_row;
+    column = ssi->SSI_active.CR_column;
+    if (text[0] == 0) {
+	(void) DeleteCell(oself, row, column, &flags);
+    } else if (text[0] == '=') {
+	/*
+	 * Skip the "=" at the start of the formula (the length stays,
+	 * as the asm's)
+	 */
+	if (FormulaCellAlloc(oself, text + 1, length, row, column, &error,
+			     &errStart, &errEnd)) {
+	    /*
+	     * The error's text range (errStart/errEnd, after the "=")
+	     * would be selected in the edit bar: the asm had that code
+	     * off ("fix edit bar selection if possible").
+	     */
+	    (void) errStart;
+	    (void) errEnd;
+	    app = GeodeGetAppObject(0);		/* GenCallApplication */
+	    if (app) {
+		@call app::MSG_GEN_APPLICATION_IGNORE_INPUT();
+	    }
+	    SpreadsheetNotifyUserOfError(oself, error);
+	    /*
+	     * MSG_SPREADSHEET_REPLACE_TEXT_SELECTION with no text: the
+	     * edit bar grabs the focus and marks itself modified, so the
+	     * user must correct the formula.
+	     */
+	    @call oself::MSG_SPREADSHEET_REPLACE_TEXT_SELECTION(0, 0, 0);
+	    UserSendToApplicationViaProcess(
+				MSG_GEN_APPLICATION_ACCEPT_INPUT, NULL, 0);
+	    MemFree(textBlk);
+	    return TRUE;
+	}
+    } else if (AllocConstantCellFromText(oself, text, length, row, column,
+					 NULL)) {
+	/*
+	 * Not a constant... Default to a text cell.
+	 */
+	AllocTextCell(oself, NULL, row, column, text, length);
+    }
+    /*
+     * Recalculate the dependents (also redraws the cell)
+     */
+    ssi = SpreadsheetInstOf(oself);
+    (void) RecalcDependents(oself, ssi->SSI_active.CR_row,
+			   ssi->SSI_active.CR_column);
+    MemFree(textBlk);
+    return FALSE;
+}
+
+/*
+ * SpreadsheetEnterData (MSG_SPREADSHEET_ENTER_DATA): enter the text
+ * and refresh the edit bar; TRUE if the data was not entered.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_ENTER_DATA
+{
+    Boolean error;
+
+    (void) pself;
+    error = EnterDataFromEditBar(oself, textBlk, textLen);
+    /*
+     * Refresh the edit bar
+     */
+    SS_SendNotification(oself, SNF_EDIT_BAR);
+    return error;
+}
+
+/*
+ * MSG_SPREADSHEET_ENTER_DATA_WITH_EVENT: MSG_SPREADSHEET_ENTER_DATA,
+ * then the event to ourselves if the data was entered (else it is
+ * destroyed through TO_NULL).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_ENTER_DATA_WITH_EVENT
+{
+    Boolean error;
+
+    (void) pself;
+    error = @call oself::MSG_SPREADSHEET_ENTER_DATA(textBlk, textLen);
+    if (event != 0) {
+	@call oself::MSG_META_SEND_CLASSED_EVENT(event,
+						 error ? TO_NULL : TO_SELF);
+    }
+}
+
+/*
+ * EditFormatTextCell: the text of a text cell; its length.
+ */
+static word
+EditFormatTextCell(const void *cell, TCHAR *buffer)
+{
+    word size;
+
+    size = LMemGetChunkSizePtr(cell) - sizeof(CellText);
+    memcpy(buffer, (const byte *) cell + sizeof(CellText), size);
+    return (word) (size / sizeof(TCHAR) - 1);
+}
+
+/*
+ * EditFormatFormulaCell: the formula of a formula cell as text (for
+ * the cell (row,column)); its length.
+ */
+word
+EditFormatFormulaCell(optr oself, const void *cell, TCHAR *buffer,
+		      word row, word column)
+{
+    CellReference current;
+    word bufSize = MAX_CELL_TEXT_SIZE + sizeof(TCHAR);
+
+    ECCheckInstancePtr(oself);
+    current.CR_row = row;
+    current.CR_column = column;
+    return FormulaCellFormat(oself, (const byte *) cell + sizeof(CellFormula),
+			     buffer, &bufSize, &current);
+}
+
+/*
+ * EditFormatConstantCell: the number of a constant cell, all digits,
+ * no trailing zeros; its length.
+ */
+static word
+EditFormatConstantCell(optr oself, const void *cell, TCHAR *buffer)
+{
+    FloatNum number;
+
+    (void) oself;
+    ECCheckInstancePtr(oself);
+    memcpy(&number, &((const CellConstant *) cell)->CC_current,
+	   sizeof(number));
+    return FloatFloatToAscii_StdFormat(buffer, &number,
+				       FFAF_FROM_ADDR | FFAF_NO_TRAIL_ZEROS,
+				       DECIMAL_PRECISION,
+				       DECIMAL_PRECISION - 1);
+}
+
+/*
+ * FormatCellContents: a cell (locked) formatted for the edit bar into
+ * buffer (MAX_CELL_TEXT_SIZE + 1 characters); the length.
+ */
+word
+FormatCellContents(optr oself, const void *cell, TCHAR *buffer, word row,
+		   word column)
+{
+    ECCheckInstancePtr(oself);
+    switch (((const CellCommon *) cell)->CC_type) {
+    case CT_TEXT:
+	return EditFormatTextCell(cell, buffer);
+    case CT_CONSTANT:
+	return EditFormatConstantCell(oself, cell, buffer);
+    case CT_FORMULA:
+    case CT_DISPLAY_FORMULA:
+	return EditFormatFormulaCell(oself, cell, buffer, row, column);
+    case CT_EMPTY:
+	/* a nothing string */
+	buffer[0] = 0;
+	return 0;
+    default:
+	/*
+	 * CT_NAME, CT_CHART: BadCellType (non-EC: the asm returned the
+	 * column as the length and left the buffer: empty here)
+	 */
+	EC_ERROR(ILLEGAL_CELL_TYPE);
+	buffer[0] = 0;
+	return 0;
+    }
+}
+
+/*
+ * FormatEditContents: the active cell for the edit bar into buffer
+ * (the notification's NSSEBC_text); a protected cell sets
+ * SSEBCMD_PROTECTION in notify's NSSEBC_miscData; the length.
+ */
+word
+FormatEditContents(optr oself, NotifySSheetEditBarChange *notify,
+		   TCHAR *buffer)
+{
+    SpreadsheetInstance *ssi;
+    CellCommon *active;
+    word length;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    active = SpreadsheetCellLock(oself, ssi->SSI_active.CR_row,
+				 ssi->SSI_active.CR_column);
+    if (active == NULL) {
+	/*
+	 * The cell has no data.  Set the edit bar text to NULL.
+	 */
+	buffer[0] = 0;
+	return 0;
+    }
+#if _PROTECT_CELL
+    if (active->CC_recalcFlags & CRF_PROTECTION) {
+	notify->NSSEBC_miscData |= SSEBCMD_PROTECTION;
+    }
+#else
+    (void) notify;
+#endif
+    ssi = SpreadsheetInstOf(oself);
+    length = FormatCellContents(oself, active, buffer,
+				ssi->SSI_active.CR_row,
+				ssi->SSI_active.CR_column);
+    SpreadsheetCellUnlock(active);
+    return length;
+}
+
+/*
+ * SpreadsheetGrabFocus: MSG_SPREADSHEET_MAKE_FOCUS to ourselves (so a
+ * subclass can handle getting the focus).
+ */
+void
+SpreadsheetGrabFocus(optr oself)
+{
+    ECCheckInstancePtr(oself);
+    @call oself::MSG_SPREADSHEET_MAKE_FOCUS();
+}
+
+/*
+ * MSG_SPREADSHEET_MAKE_FOCUS: grab the target and the focus.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_MAKE_FOCUS
+{
+    (void) pself;
+    @call oself::MSG_META_GRAB_TARGET_EXCL();
+    @call oself::MSG_META_GRAB_FOCUS_EXCL();
+}

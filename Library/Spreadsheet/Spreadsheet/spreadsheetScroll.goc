@@ -1,0 +1,728 @@
+/*
+ * spreadsheetScroll.goc -- after spreadsheetScroll.asm: scrolling on
+ * cell boundaries (MSG_META_CONTENT_TRACK_SCROLLING: the normalize
+ * routines per ScrollAction), keeping cells on screen, the document
+ * size and origin (MSG_SPREADSHEET_SET_DOC_ORIGIN).
+ *
+ * SSI_offset is where the view should be (always on a cell boundary,
+ * "-1" as the view's origin is one less); the scroll handlers keep
+ * SSI_visible's start and return the change through ReturnX/YScroll.
+ */
+@include "ssheetInt.goh"
+
+/*
+ * ReturnXScroll32: return change as the x scroll: never before -1,
+ * never past the right bound (and, when scaling, the last column); the
+ * change also corrects for where the view really is (TSP_oldOrigin) as
+ * against SSI_offset.
+ */
+static void
+ReturnXScroll32(optr oself, TrackScrollingParams *args, sdword change)
+{
+    SpreadsheetInstance *ssi;
+    sdword bound, newOrigin, old, last;
+    word width;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    /*
+     * The current offset must be valid (the spreadsheet size may have
+     * changed): MIN(x offset, right bound - 1).
+     */
+    bound = ssi->SSI_bounds.RD_right - 1;
+    if (bound < ssi->SSI_offset.PD_x) {
+	ssi->SSI_offset.PD_x = bound;
+    }
+    /*
+     * Never an offset less than zero: oldOrigin + change >= -1.
+     */
+    newOrigin = change + ssi->SSI_offset.PD_x;
+    if (newOrigin < -1) {
+	newOrigin = -1;
+    }
+    change = newOrigin - ssi->SSI_offset.PD_x;
+    /*
+     * The old "correct" origin, and the new one (on a column
+     * boundary)
+     */
+    old = ssi->SSI_offset.PD_x;
+    ssi->SSI_offset.PD_x += change;
+    /*
+     * When scaling the new offset must not be past the last column
+     * (bug 35189): use the last column, and what the old offset would
+     * have been for it.
+     */
+    if (args->TSP_action == SA_SCALE) {
+	last = ColumnGetRelPos32(oself, ssi->SSI_maxCol, 0, &width) - 1;
+	ssi = SpreadsheetInstOf(oself);
+	if (ssi->SSI_offset.PD_x > last) {
+	    ssi->SSI_offset.PD_x = last;
+	    old = last - change;
+	}
+    }
+    /*
+     * The view origin's change to get it to our offset:
+     *	change + ((SSI_offset + 1) - TSP_oldOrigin)
+     */
+    args->TSP_change.PD_x = change + old + 1 - args->TSP_oldOrigin.PD_x;
+    EC_ERROR_IF(ssi->SSI_offset.PD_x < -1,
+		SPREADSHEET_SCROLL_OFFSET_OFF_DOCUMENT);
+    ssi->SSI_gsRefCount &= ~SSRCAF_TRANSFORM_VALID;
+}
+
+static void
+ReturnXScroll16(optr oself, TrackScrollingParams *args, sword change)
+{
+    ReturnXScroll32(oself, args, (sdword) change);
+}
+
+/*
+ * ReturnYScroll32: the same for y (rows).
+ */
+static void
+ReturnYScroll32(optr oself, TrackScrollingParams *args, sdword change)
+{
+    SpreadsheetInstance *ssi;
+    sdword bound, newOrigin, old, last;
+    word height;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    /*
+     * MIN(y offset, bottom bound - 1) (bug 33261)
+     */
+    bound = ssi->SSI_bounds.RD_bottom - 1;
+    if (bound < ssi->SSI_offset.PD_y) {
+	ssi->SSI_offset.PD_y = bound;
+    }
+    newOrigin = change + ssi->SSI_offset.PD_y;
+    if (newOrigin < -1) {
+	newOrigin = -1;
+    }
+    change = newOrigin - ssi->SSI_offset.PD_y;
+    old = ssi->SSI_offset.PD_y;
+    ssi->SSI_offset.PD_y += change;
+    if (args->TSP_action == SA_SCALE) {
+	last = RowGetRelPos32(oself, ssi->SSI_maxRow, 0, &height) - 1;
+	ssi = SpreadsheetInstOf(oself);
+	if (ssi->SSI_offset.PD_y > last) {
+	    ssi->SSI_offset.PD_y = last;
+	    old = last - change;
+	}
+    }
+    args->TSP_change.PD_y = change + old + 1 - args->TSP_oldOrigin.PD_y;
+    EC_ERROR_IF(ssi->SSI_offset.PD_y < -1,
+		SPREADSHEET_SCROLL_OFFSET_OFF_DOCUMENT);
+    ssi->SSI_gsRefCount &= ~SSRCAF_TRANSFORM_VALID;
+}
+
+static void
+ReturnYScroll16(optr oself, TrackScrollingParams *args, sword change)
+{
+    ReturnYScroll32(oself, args, (sdword) change);
+}
+
+/*
+ * ReturnYDelta32, ReturnXDelta32: the change to get to a row / column.
+ */
+static void
+ReturnYDelta32(optr oself, TrackScrollingParams *args, word row)
+{
+    word height;
+    sdword pos;
+
+    ECCheckInstancePtr(oself);
+    pos = RowGetRelPos32(oself, row, 0, &height);
+    ReturnYScroll32(oself, args, pos - args->TSP_oldOrigin.PD_y);
+}
+
+static void
+ReturnXDelta32(optr oself, TrackScrollingParams *args, word column)
+{
+    word width;
+    sdword pos;
+
+    ECCheckInstancePtr(oself);
+    pos = ColumnGetRelPos32(oself, column, 0, &width);
+    ReturnXScroll32(oself, args, pos - args->TSP_oldOrigin.PD_x);
+}
+
+/*
+ * NScrollNoChange: no change in the passed offsets.
+ */
+static void
+NScrollNoChange(optr oself, TrackScrollingParams *args)
+{
+    (void) oself;
+    (void) args;
+}
+
+/*
+ * NScrollUpPage: up the height of the window, to the row there (not
+ * above the minimum row).
+ */
+static void
+NScrollUpPage(optr oself, TrackScrollingParams *args)
+{
+    CellLocals locals;
+    GStateHandle gstate;
+    word width, height, row, minRow;
+    sword toEnd, toStart;
+
+    ECCheckInstancePtr(oself);
+    gstate = CreateGState(oself);
+    GetWinBounds32(oself, &locals, gstate, &width, &height);
+    DestroyGState(oself);
+    /* (minus one so we don't go too far) */
+    locals.CL_docBounds.RD_top -= (word) (height - 1);
+    row = Pos32ToRowRel(oself, 0, locals.CL_docBounds.RD_top, &toEnd,
+			&toStart);
+    /*
+     * Now check that we haven't gone too far.
+     */
+    minRow = SSGetMinRow(oself);
+    if (row < minRow) {
+	row = minRow;
+    }
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row = row;
+    ReturnYDelta32(oself, args, row);
+}
+
+/*
+ * NScrollDownPage: the last visible row (one more if only one is
+ * visible, not past the last) becomes the top.
+ */
+static void
+NScrollDownPage(optr oself, TrackScrollingParams *args)
+{
+    SpreadsheetInstance *ssi;
+    word row, top, height;
+    sword pos;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    row = ssi->SSI_visible.CR_end.CR_row;
+    top = ssi->SSI_visible.CR_start.CR_row;
+    if (row <= top && row < ssi->SSI_maxRow) {
+	row++;
+    }
+    pos = RowGetRelPos16(oself, row, top, &height);
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row = row;
+    ReturnYScroll16(oself, args, pos);
+}
+
+/*
+ * NScrollLeftPage: left the width of the window (not before the
+ * minimum column).
+ */
+static void
+NScrollLeftPage(optr oself, TrackScrollingParams *args)
+{
+    CellLocals locals;
+    GStateHandle gstate;
+    word width, height, column, minColumn;
+    sword toEnd, toStart;
+
+    ECCheckInstancePtr(oself);
+    gstate = CreateGState(oself);
+    GetWinBounds32(oself, &locals, gstate, &width, &height);
+    DestroyGState(oself);
+    locals.CL_docBounds.RD_left -= (word) (width - 1);
+    column = Pos32ToColRel(oself, 0, locals.CL_docBounds.RD_left, &toEnd,
+			   &toStart);
+    minColumn = SSGetMinColumn(oself);
+    if (column < minColumn) {
+	column = minColumn;
+    }
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column = column;
+    ReturnXDelta32(oself, args, column);
+}
+
+/*
+ * NScrollRightPage: the last visible column becomes the left one.
+ */
+static void
+NScrollRightPage(optr oself, TrackScrollingParams *args)
+{
+    SpreadsheetInstance *ssi;
+    word column, left, width;
+    sword pos;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    column = ssi->SSI_visible.CR_end.CR_column;
+    left = ssi->SSI_visible.CR_start.CR_column;
+    if (column <= left && column < ssi->SSI_maxCol) {
+	column++;
+    }
+    pos = ColumnGetRelPos16(oself, column, left, &width);
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column = column;
+    ReturnXScroll16(oself, args, pos);
+}
+
+/*
+ * NScrollUpRow: up one (legal) row.
+ */
+static void
+NScrollUpRow(optr oself, TrackScrollingParams *args)
+{
+    word row;
+
+    ECCheckInstancePtr(oself);
+    row = SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row;
+    if (GetPreviousRow(oself, &row)) {
+	ReturnYScroll16(oself, args, 0);
+	return;
+    }
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row = row;
+    ReturnYScroll16(oself, args, (sword) -(sword) RowGetHeight(oself, row));
+}
+
+/*
+ * NScrollDownRow: down one row (the height of the first one).
+ */
+static void
+NScrollDownRow(optr oself, TrackScrollingParams *args)
+{
+    word row, height;
+
+    ECCheckInstancePtr(oself);
+    row = SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row;
+    height = RowGetHeight(oself, row);
+    if (GetNextRow(oself, &row)) {
+	ReturnYScroll16(oself, args, 0);
+	return;
+    }
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row = row;
+    ReturnYScroll16(oself, args, (sword) height);
+}
+
+/*
+ * NScrollLeftColumn: left one (legal) column.
+ */
+static void
+NScrollLeftColumn(optr oself, TrackScrollingParams *args)
+{
+    word column;
+
+    ECCheckInstancePtr(oself);
+    column = SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column;
+    if (GetPreviousColumn(oself, &column)) {
+	ReturnXScroll16(oself, args, 0);
+	return;
+    }
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column = column;
+    ReturnXScroll16(oself, args,
+		    (sword) -(sword) ColumnGetWidth(oself, column));
+}
+
+/*
+ * NScrollRightColumn: right one column (the width of the first one).
+ */
+static void
+NScrollRightColumn(optr oself, TrackScrollingParams *args)
+{
+    word column, width;
+
+    ECCheckInstancePtr(oself);
+    column = SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column;
+    width = ColumnGetWidth(oself, column);
+    if (GetNextColumn(oself, &column)) {
+	ReturnXScroll16(oself, args, 0);
+	return;
+    }
+    SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column = column;
+    ReturnXScroll16(oself, args, (sword) width);
+}
+
+/*
+ * NScrollGeneral: to the cell at the new origin, rounded to its
+ * boundaries.
+ */
+static void
+NScrollGeneral(optr oself, TrackScrollingParams *args)
+{
+    SpreadsheetInstance *ssi;
+    PointDWord pos;
+    word row = 0, column = 0;
+
+    ECCheckInstancePtr(oself);
+    pos = args->TSP_newOrigin;
+    Pos32ToCellRel(oself, &row, &column, &pos);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_visible.CR_start.CR_row = row;
+    ssi->SSI_visible.CR_start.CR_column = column;
+    ReturnYDelta32(oself, args, row);
+    ReturnXDelta32(oself, args, column);
+}
+
+/*
+ * NScrollKeepVisCell: keep the upper left cell after a document size
+ * change (which may need a scroll).
+ */
+static void
+NScrollKeepVisCell(optr oself, TrackScrollingParams *args)
+{
+    ECCheckInstancePtr(oself);
+    ReturnYDelta32(oself, args,
+		   SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row);
+    ReturnXDelta32(oself, args,
+		   SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column);
+}
+
+/*
+ * NScrollSelect: one column and/or row in the direction of the change
+ * while selecting (the sign of the low words, as the asm).
+ */
+static void
+NScrollSelect(optr oself, TrackScrollingParams *args)
+{
+    sword dx, dy;
+
+    ECCheckInstancePtr(oself);
+    EC_ERROR_IF((word) (args->TSP_change.PD_x >> 16) != 0 &&
+		(word) (args->TSP_change.PD_x >> 16) != 0xffff,
+		SCROLL_AMOUNT_TOO_LARGE);
+    dx = (sword) (word) args->TSP_change.PD_x;
+    if (dx > 0) {
+	NScrollRightColumn(oself, args);
+    } else if (dx < 0) {
+	NScrollLeftColumn(oself, args);
+    }
+    EC_ERROR_IF((word) (args->TSP_change.PD_y >> 16) != 0 &&
+		(word) (args->TSP_change.PD_y >> 16) != 0xffff,
+		SCROLL_AMOUNT_TOO_LARGE);
+    dy = (sword) (word) args->TSP_change.PD_y;
+    if (dy > 0) {
+	NScrollDownRow(oself, args);
+    } else if (dy < 0) {
+	NScrollUpRow(oself, args);
+    }
+}
+
+/*
+ * NScrollInto: generalized scrolling; if that did not scroll, the
+ * change was small (less than a cell): the suggested change goes to
+ * the drag-scroll handler.
+ */
+static void
+NScrollInto(optr oself, TrackScrollingParams *args)
+{
+    PointDWord change;
+
+    ECCheckInstancePtr(oself);
+    change = args->TSP_change;
+    NScrollGeneral(oself, args);
+    if (args->TSP_change.PD_x == 0 && args->TSP_change.PD_y == 0) {
+	args->TSP_change = change;
+	NScrollSelect(oself, args);
+    }
+}
+
+typedef void NScrollRoutine(optr oself, TrackScrollingParams *args);
+
+/* per ScrollAction: (x, y) */
+static NScrollRoutine *const scrollRoutines[][2] = {
+    { NScrollNoChange, NScrollNoChange },	/* SA_NOTHING */
+    { NScrollNoChange, NScrollNoChange },	/* SA_TO_BEGINNING */
+    { NScrollLeftPage, NScrollUpPage },		/* SA_PAGE_BACK */
+    { NScrollLeftColumn, NScrollUpRow },	/* SA_INC_BACK */
+    { NScrollRightColumn, NScrollDownRow },	/* SA_INC_FWD */
+    { NScrollGeneral, NScrollGeneral },		/* SA_DRAGGING */
+    { NScrollRightPage, NScrollDownPage },	/* SA_PAGE_FWD */
+    { NScrollGeneral, NScrollGeneral },		/* SA_TO_END */
+    { NScrollGeneral, NScrollGeneral },		/* SA_SCROLL */
+    { NScrollInto, NScrollInto },		/* SA_SCROLL_INTO */
+    { NScrollNoChange, NScrollNoChange },	/* SA_INITIAL_POS */
+    { NScrollKeepVisCell, NScrollKeepVisCell },	/* SA_SCALE */
+    { NScrollGeneral, NScrollGeneral },		/* SA_PAN */
+    { NScrollSelect, NScrollSelect },		/* SA_DRAG_SCROLL */
+    { NScrollKeepVisCell, NScrollKeepVisCell }	/* SA_SCROLL_FOR_SIZE_CHANGE */
+};
+
+#if ERROR_CHECK
+/*
+ * ECCheckTrackingArgs: the returned offsets should be on cell
+ * boundaries (warnings).
+ */
+static void
+ECCheckTrackingArgs(optr oself, const TrackScrollingParams *args)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    sdword pos;
+    sword toEnd, toStart;
+
+    /* (+1: the initial -1 offset) */
+    pos = ssi->SSI_offset.PD_x + 1;
+    (void) Pos32ToColRel(oself, 0, pos, &toEnd, &toStart);
+    EC_WARNING_IF(toEnd != 0 && toStart != 0,
+		  SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET);
+    EC_WARNING_IF(args->TSP_oldOrigin.PD_x + args->TSP_change.PD_x != pos,
+		  SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET);
+    ssi = SpreadsheetInstOf(oself);
+    pos = ssi->SSI_offset.PD_y + 1;
+    (void) Pos32ToRowRel(oself, 0, pos, &toEnd, &toStart);
+    EC_WARNING_IF(toEnd != 0 && toStart != 0,
+		  SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET);
+    EC_WARNING_IF(args->TSP_oldOrigin.PD_y + args->TSP_change.PD_y != pos,
+		  SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET);
+}
+#else
+#define ECCheckTrackingArgs(o, a)	((void) 0)
+#endif
+
+/*
+ * SpreadsheetNormalizePosition (MSG_META_CONTENT_TRACK_SCROLLING):
+ * keep a cell in the upper left.  A keyboard page up/down while we
+ * have the target also keeps the selection on screen.
+ */
+@extern method SpreadsheetClass, MSG_META_CONTENT_TRACK_SCROLLING
+{
+    SpreadsheetInstance *ssi;
+    SpreadsheetRangeParams p;
+    ScrollAction action;
+
+    (void) pself;
+    GenSetupTrackingArgs(args);
+    action = args->TSP_action;
+    if (action < sizeof(scrollRoutines) / sizeof(scrollRoutines[0])) {
+	scrollRoutines[action][(args->TSP_flags & SF_VERTICAL) ? 1 : 0](
+							oself, args);
+    }
+    ECCheckTrackingArgs(oself, args);
+    GenReturnTrackingArgs(args);
+    /*
+     * Try to keep the current selection onscreen (with the target,
+     * on a keyboard page up/down)
+     */
+    ssi = SpreadsheetInstOf(oself);
+    if (!(ssi->SSI_flags & SF_IS_APP_TARGET) ||
+	!(args->TSP_flags & SF_KBD_RELATED_SCROLL) ||
+	(args->TSP_action != SA_PAGE_FWD &&
+	 args->TSP_action != SA_PAGE_BACK)) {
+	return;
+    }
+    p.SRP_selection.CR_start.CR_row = SPREADSHEET_ADDRESS_USE_SELECTION;
+    p.SRP_selection.CR_start.CR_column = SPREADSHEET_ADDRESS_USE_SELECTION;
+    p.SRP_selection.CR_end.CR_row = SPREADSHEET_ADDRESS_USE_SELECTION;
+    p.SRP_selection.CR_end.CR_column = SPREADSHEET_ADDRESS_USE_SELECTION;
+    p.SRP_active.CR_row = ssi->SSI_active.CR_row;
+    p.SRP_active.CR_column = ssi->SSI_active.CR_column;
+    if (args->TSP_flags & SF_VERTICAL) {
+	p.SRP_active.CR_row = SPREADSHEET_ADDRESS_ON_SCREEN;
+    } else {
+	p.SRP_active.CR_column = SPREADSHEET_ADDRESS_ON_SCREEN;
+    }
+    @call oself::MSG_SPREADSHEET_SET_SELECTION(&p);
+}
+
+/*
+ * RecalcViewDocSize: the document bounds from the origin to past the
+ * last row and column, to the parent (MSG_VIS_CONTENT_SET_DOC_BOUNDS).
+ */
+void
+RecalcViewDocSize(optr oself)
+{
+    SpreadsheetInstance *ssi;
+    RectDWord bounds;
+    word size;
+    optr parent;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    bounds.RD_left = ssi->SSI_bounds.RD_left;
+    bounds.RD_top = ssi->SSI_bounds.RD_top;
+    bounds.RD_right = ColumnGetRelPos32(oself,
+					(word) (ssi->SSI_maxCol + 1), 0,
+					&size);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_bounds.RD_right = bounds.RD_right;
+    bounds.RD_bottom = RowGetRelPos32(oself, (word) (ssi->SSI_maxRow + 1),
+				      0, &size);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_bounds.RD_bottom = bounds.RD_bottom;
+    /*
+     * Tell our parent about the change (VisCallParent)
+     */
+    parent = VisFindParent(oself);
+    if (parent) {
+	@call parent::MSG_VIS_CONTENT_SET_DOC_BOUNDS(bounds.RD_bottom,
+						     bounds.RD_right,
+						     bounds.RD_top,
+						     bounds.RD_left);
+    }
+}
+
+/*
+ * KeepCellOnScreen: make the cell visible (MSG_GEN_VIEW_MAKE_RECT_VISIBLE
+ * to the view; centered if centerFlag).  The right column and bottom
+ * row are generally partly visible: unless we have the grab (mouse
+ * selection), they count as off screen.
+ */
+static void
+KeepCellOnScreen(optr oself, word row, word column)
+{
+    SpreadsheetInstance *ssi;
+    MakeRectVisibleMargin margin;
+    MakeRectVisibleFlags mrvFlags;
+    sdword rowPos, colPos;
+    word height, width;
+    EventHandle event;
+    Boolean relative = FALSE;
+
+    ECCheckInstancePtr(oself);
+    /*
+     * We may want to put the active cell in the center of the screen.
+     */
+    if (centerFlag) {
+	margin = MRVM_50_PERCENT;
+	mrvFlags = MRVF_ALWAYS_SCROLL;
+    } else {
+	margin = MRVM_0_PERCENT;
+	mrvFlags = 0;
+    }
+    ssi = SpreadsheetInstOf(oself);
+#if _SCROLL_PARTLY_VISIBLE_CELL_ON_SCREEN_ONLY_WITH_KBD
+    if (!(ssi->SSI_flags & SF_HAVE_GRAB))
+#endif
+    {
+	/*
+	 * Partly visible: scroll relative to the visible range (if
+	 * only one row or column is visible, still make sure the cell
+	 * is visible)
+	 */
+	if (row == ssi->SSI_visible.CR_end.CR_row) {
+	    relative = (row != ssi->SSI_visible.CR_start.CR_row);
+	} else if (column == ssi->SSI_visible.CR_end.CR_column) {
+	    relative = (column != ssi->SSI_visible.CR_start.CR_column);
+	}
+    }
+    if (relative) {
+	/*
+	 * The bounds relative to the visible range, made absolute.
+	 */
+	rowPos = RowGetRelPos32(oself, row,
+		 SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row,
+		 &height);
+	rowPos += SpreadsheetInstOf(oself)->SSI_offset.PD_y;
+	colPos = ColumnGetRelPos32(oself, column,
+		 SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_column,
+		 &width);
+	colPos += SpreadsheetInstOf(oself)->SSI_offset.PD_x;
+    } else {
+	/*
+	 * Centered, we don't care whether it is already visible.
+	 */
+	if (!centerFlag && CellVisible(oself, row, column)) {
+	    return;
+	}
+	rowPos = RowGetRelPos32(oself, row, 0, &height);
+	colPos = ColumnGetRelPos32(oself, column, 0, &width);
+    }
+    /*
+     * Tell her about it... (SendToViewStack)
+     */
+    event = @record GenViewClass::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(
+					mrvFlags, margin, mrvFlags, margin,
+					rowPos + height, colPos + width,
+					rowPos, colPos);
+    @call oself::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+}
+
+/*
+ * KeepActiveCellOnScreen: the active cell.
+ */
+void
+KeepActiveCellOnScreen(optr oself)
+{
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    KeepCellOnScreen(oself, ssi->SSI_active.CR_row,
+		     ssi->SSI_active.CR_column);
+}
+
+/*
+ * KeepSelectCellOnScreen: the corner of a keyboard selection opposite
+ * the active cell (nothing if the active cell is no corner).
+ */
+void
+KeepSelectCellOnScreen(optr oself)
+{
+    SpreadsheetInstance *ssi;
+    word row, column;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_selected.CR_start.CR_row == ssi->SSI_active.CR_row) {
+	row = ssi->SSI_selected.CR_end.CR_row;
+    } else if (ssi->SSI_selected.CR_end.CR_row == ssi->SSI_active.CR_row) {
+	row = ssi->SSI_selected.CR_start.CR_row;
+    } else {
+	return;
+    }
+    if (ssi->SSI_selected.CR_start.CR_column == ssi->SSI_active.CR_column) {
+	column = ssi->SSI_selected.CR_end.CR_column;
+    } else if (ssi->SSI_selected.CR_end.CR_column ==
+	       ssi->SSI_active.CR_column) {
+	column = ssi->SSI_selected.CR_start.CR_column;
+    } else {
+	return;
+    }
+    KeepCellOnScreen(oself, row, column);
+}
+
+/*
+ * SpreadsheetSetDocOrigin (MSG_SPREADSHEET_SET_DOC_ORIGIN): a nonzero
+ * origin goes into TEMP_SPREADSHEET_DOC_ORIGIN (with its cell, which
+ * becomes the first visible and the active cell) and SSI_offset; zero
+ * removes it.  Then the document size.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_DOC_ORIGIN
+{
+    SpreadsheetInstance *ssi;
+    SpreadsheetDocOrigin *docOrigin;
+    word row = 0, column = 0;
+
+    (void) pself;
+    if (origin->PD_x == 0 && origin->PD_y == 0) {
+	(void) ObjVarDeleteData(oself, TEMP_SPREADSHEET_DOC_ORIGIN);
+	ssi = SpreadsheetInstOf(oself);
+	ssi->SSI_bounds.RD_left = 0;
+	ssi->SSI_bounds.RD_top = 0;
+	ssi->SSI_flags &= ~SF_NONZERO_DOC_ORIGIN;
+    } else {
+	docOrigin = ObjVarAddData(oself,
+				  TEMP_SPREADSHEET_DOC_ORIGIN |
+				  VDF_SAVE_TO_STATE,
+				  sizeof(SpreadsheetDocOrigin));
+	/*
+	 * Now, re-dereference the spreadsheet.  Store the origin and
+	 * update the "offset" field
+	 */
+	ssi = SpreadsheetInstOf(oself);
+	ssi->SSI_flags |= SF_NONZERO_DOC_ORIGIN;
+	ssi->SSI_bounds.RD_left = origin->PD_x;
+	ssi->SSI_offset.PD_x = origin->PD_x - 1;
+	ssi->SSI_bounds.RD_top = origin->PD_y;
+	ssi->SSI_offset.PD_y = origin->PD_y - 1;
+	/*
+	 * Also, compute the upper left-hand row & column
+	 */
+	Pos32ToCellRel(oself, &row, &column, origin);
+	docOrigin->SDO_rowCol.CR_row = row;
+	docOrigin->SDO_rowCol.CR_column = column;
+	ssi = SpreadsheetInstOf(oself);
+	ssi->SSI_visible.CR_start.CR_row = row;
+	ssi->SSI_visible.CR_start.CR_column = column;
+	@call oself::MSG_SPREADSHEET_MOVE_ACTIVE_CELL(row, column);
+	/*
+	 * (the "draw" handler figures out the lower-right corner)
+	 */
+    }
+    /*
+     * Tell the view (and the content) about the new document bounds
+     */
+    RecalcViewDocSize(oself);
+}

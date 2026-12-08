@@ -1,0 +1,509 @@
+/*
+ * spreadsheetCutCopy.goc -- after spreadsheetCutCopy.asm: cut and copy
+ * of the selection to the clipboard (MSG_META_CLIPBOARD_CUT, _COPY) and
+ * the export of the whole sheet into a VM file
+ * (MSG_SSHEET_EXPORT_FROM_DATA_FILE): the cells, their styles, formats
+ * and the names they use go into a spreadsheet scrap (the ssmeta
+ * library), the cells' text into a text transfer format
+ * (spreadsheetTextScrap.goc).
+ *
+ * The asm's routines shared one stack frame: CellLocals, the
+ * CutCopyStackFrame and the SSMetaStruc.  Here the three are the
+ * fields of a CutCopyLocals; the RangeEnum callbacks get the CellLocals
+ * at its start and find the rest with CutCopyLocalsOf.  Callers of
+ * CutCopyDoCopy pass the three fields of one CutCopyLocals.
+ */
+@include "ssheetInt.goh"
+#include <initfile.h>
+
+/***********************************************************************
+ *		WarnUserDB
+ ***********************************************************************
+ * A warning box with a CutPasteStrings chunk.
+ */
+static void
+WarnUserDB(optr string)
+{
+    TCHAR *s;
+
+    MemLock(OptrToHandle(string));
+    s = LMemDeref(string);
+    (void) UserStandardDialog((char *) 0, (char *) 0, (char *) 0,
+			      (char *) 0, (char *) s,
+			      (CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+			      (GIT_NOTIFICATION <<
+			       CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+}
+
+/***********************************************************************
+ *		GetSheetTransferRangeLimit
+ ***********************************************************************
+ * The [sheet] transferLimit of the ini file: FALSE and *limit if there
+ * is one (the asm's carry clear).
+ */
+static Boolean
+GetSheetTransferRangeLimit(word *limit)
+{
+    return InitFileReadInteger("sheet", "transferLimit", limit);
+}
+
+/***********************************************************************
+ *		CutCopyUpdateTransferHeader
+ ***********************************************************************
+ * The scrap's size from CCSF_numRows, CCSF_numCols.
+ */
+static void
+CutCopyUpdateTransferHeader(CutCopyStackFrame *ccsf, SSMetaStruc *ssm)
+{
+    SSMetaSetScrapSize(ssm, ccsf->CCSF_numRows, ccsf->CCSF_numCols);
+}
+
+/***********************************************************************
+ *		CutCopyInitRange
+ ***********************************************************************
+ * The part of SpreadsheetExportInit and CutCopyInit after the ssmeta
+ * initialization: the transfer's range is the selection.
+ */
+static void
+CutCopyInitRange(optr oself, CutCopyStackFrame *ccsf, SSMetaStruc *ssm)
+{
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    ccsf->CCSF_objBlkHan = OptrToHandle(oself);
+    ccsf->CCSF_ssheetChunkHan = OptrToChunk(oself);
+    ccsf->CCSF_numCols = (word) (ssi->SSI_selected.CR_end.CR_column -
+				 ssi->SSI_selected.CR_start.CR_column + 1);
+    ccsf->CCSF_numRows = (word) (ssi->SSI_selected.CR_end.CR_row -
+				 ssi->SSI_selected.CR_start.CR_row + 1);
+    SSMetaSetScrapSize(ssm, ccsf->CCSF_numRows, ccsf->CCSF_numCols);
+    ccsf->CCSF_startCol = ssi->SSI_selected.CR_start.CR_column;
+    ccsf->CCSF_startRow = ssi->SSI_selected.CR_start.CR_row;
+}
+
+/***********************************************************************
+ *		SpreadsheetExportInit
+ ***********************************************************************
+ * The scrap in CCSF_vmFileHan, the range the selection.
+ */
+static void
+SpreadsheetExportInit(optr oself, CellLocals *locals,
+		      CutCopyStackFrame *ccsf, SSMetaStruc *ssm)
+{
+    ECCheckInstancePtr(oself);
+    locals->CL_styleToken = (word) -1;
+    SSMetaInitForStorage(ssm, ccsf->CCSF_vmFileHan, oself);
+    ccsf->CCSF_transferHdrVMHan = ssm->SSMDAS_hdrBlkVMHan;
+    CutCopyInitRange(oself, ccsf, ssm);
+}
+
+/***********************************************************************
+ *		CutCopyInit
+ ***********************************************************************
+ * The scrap in the clipboard file, the range the selection.
+ */
+static void
+CutCopyInit(optr oself, CellLocals *locals, CutCopyStackFrame *ccsf,
+	    SSMetaStruc *ssm)
+{
+    ECCheckInstancePtr(oself);
+    locals->CL_styleToken = (word) -1;
+    SSMetaInitForCutCopy(ssm, ccsf->CCSF_transferItemFlag, oself);
+    CutCopyInitRange(oself, ccsf, ssm);
+}
+
+/***********************************************************************
+ *		CutCopySaveNames
+ ***********************************************************************
+ * The names the selection uses (directly or through other names) into
+ * the scrap's name array: each its NameListEntry, text and definition.
+ */
+static void
+CutCopySaveNames(optr oself, SSMetaStruc *ssm)
+{
+    MemHandle mem;
+    byte *block;
+    word off, endOfData;
+
+    mem = CreateNamePrecedentsListForSelection(oself);
+    if (mem == 0)
+	return;
+    block = MemLock(mem);
+    endOfData = ((NameListHeader *) block)->NLH_endOfData;
+    off = sizeof(NameListHeader);
+    do {
+	NameListEntry nle;
+	word size;
+
+	memcpy(&nle, block + off, sizeof(nle));
+	size = (word) (sizeof(NameListEntry) +
+		       nle.NLE_textLength * sizeof(TCHAR) +
+		       nle.NLE_defLength);
+	ssm->SSMDAS_dataArraySpecifier = DAS_NAME;
+	ssm->SSMDAS_token = nle.NLE_token;
+	(void) SSMetaDataArrayLocateOrAddEntry(ssm, nle.NLE_token, size,
+					       block + off);
+	off = (word) (off + size);
+    } while (off < endOfData);
+    MemFree(mem);
+}
+
+/***********************************************************************
+ *		CutCopyUpdateStackFrameStyleInfo
+ ***********************************************************************
+ * CL_cellAttrs the style of the active cell (fetched if its token is
+ * not CL_styleToken); returns the token.
+ */
+static word
+CutCopyUpdateStackFrameStyleInfo(optr oself, CellLocals *locals,
+				 CutCopyStackFrame *ccsf)
+{
+    SpreadsheetInstance *ssi;
+    Boolean exists;
+    word token;
+
+    ECCheckInstancePtr(oself);
+    ccsf->CCSF_styleChanged = 0;
+    ssi = SpreadsheetInstOf(oself);
+    token = GetCurCellAttrs(oself, ssi->SSI_active.CR_row,
+			    ssi->SSI_active.CR_column, &exists);
+    if (token != locals->CL_styleToken) {
+	locals->CL_styleToken = token;
+	StyleGetStyleByToken(oself, token, &locals->CL_cellAttrs);
+	ccsf->CCSF_styleChanged = (byte) -1;
+    }
+    return token;
+}
+
+/***********************************************************************
+ *		CutCopySaveCell
+ ***********************************************************************
+ * The cell at (row, column) into the scrap's cell array, at its place
+ * relative to the start of the range.
+ */
+static void
+CutCopySaveCell(CutCopyStackFrame *ccsf, SSMetaStruc *ssm, word row,
+		word column, void *cell)
+{
+    static const CellEmpty emptyCellStruct = {
+	{ 0, CT_EMPTY, 0, DEFAULT_STYLE_TOKEN, 0 }
+    };
+    word size;
+
+    ssm->SSMDAS_dataArraySpecifier = DAS_CELL;
+    ssm->SSMDAS_token = 0;
+    ssm->SSMDAS_row = (word) (row - ccsf->CCSF_startRow);
+    ssm->SSMDAS_col = (word) (column - ccsf->CCSF_startCol);
+    if (cell == NULL) {
+	/* (never reached: only existing cells are called back) */
+	SSMetaDataArrayAddEntry(ssm, SSMETA_ADD_TO_END, sizeof(CellEmpty),
+				&emptyCellStruct);
+	return;
+    }
+    ccsf->CCSF_curCellType = ((CellCommon *) cell)->CC_type;
+    size = CutCopyGetCellSize(ccsf->CCSF_curCellType, cell);
+    ccsf->CCSF_curCellSize = size;
+    SSMetaDataArrayAddEntry(ssm, SSMETA_ADD_TO_END, size, cell);
+}
+
+/***********************************************************************
+ *		CutCopySaveStyle
+ ***********************************************************************
+ * The active cell's style into the scrap's style array (DOS16 bytes).
+ */
+static void
+CutCopySaveStyle(optr oself, CellLocals *locals, CutCopyStackFrame *ccsf,
+		 SSMetaStruc *ssm)
+{
+    byte dos16[CELL_ATTRS_DOS16_SIZE];
+    word token;
+
+    ECCheckInstancePtr(oself);
+    token = CutCopyUpdateStackFrameStyleInfo(oself, locals, ccsf);
+    ssm->SSMDAS_dataArraySpecifier = DAS_STYLE;
+    ssm->SSMDAS_token = token;
+    CellAttrsToDOS16(dos16, &locals->CL_cellAttrs);
+    (void) SSMetaDataArrayLocateOrAddEntry(ssm, token,
+					   CELL_ATTRS_DOS16_SIZE, dos16);
+}
+
+/***********************************************************************
+ *		CutCopySaveFormat
+ ***********************************************************************
+ * A user-defined format of CL_cellAttrs into the scrap's format array.
+ */
+static void
+CutCopySaveFormat(optr oself, CellLocals *locals, SSMetaStruc *ssm)
+{
+    word format = locals->CL_cellAttrs.CA_format;
+    SpreadsheetInstance *ssi;
+    MemHandle mem;
+    FormatInfoStruc *fis;
+
+    ECCheckInstancePtr(oself);
+    if (format & FORMAT_ID_PREDEF)
+	return;
+    mem = MemAlloc(sizeof(FormatInfoStruc), HF_SWAPABLE,
+		   HAF_LOCK | HAF_ZERO_INIT);
+    fis = MemDeref(mem);
+    ssi = SpreadsheetInstOf(oself);
+    fis->FIS_signature = FORMAT_INFO_STRUC_ID;
+    fis->FIS_childBlk = (MemHandle) -1;
+    fis->FIS_curToken = format;
+    fis->FIS_userDefFmtArrayFileHan = ssi->SSI_cellParams.CFP_file;
+    fis->FIS_userDefFmtArrayBlkHan = ssi->SSI_formatArray;
+    FloatFormatGetFormatParamsWithToken(fis, &fis->FIS_curParams);
+    ssm->SSMDAS_dataArraySpecifier = DAS_FORMAT;
+    ssm->SSMDAS_token = format;
+    (void) SSMetaDataArrayLocateOrAddEntry(ssm, format, sizeof(FormatParams),
+					   &fis->FIS_curParams);
+    MemFree(mem);
+}
+
+/***********************************************************************
+ *		CutCopyClearCell
+ ***********************************************************************
+ * Clear the active cell's data and attributes; *refFlags as ClearCell.
+ */
+static void
+CutCopyClearCell(optr oself, void *cell, RangeEnumFlags *refFlags)
+{
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    (void) ClearCell(oself, SCF_CLEAR_ATTRIBUTES | SCF_CLEAR_DATA,
+		     ssi->SSI_active.CR_row, ssi->SSI_active.CR_column,
+		     cell, refFlags);
+}
+
+/***********************************************************************
+ *		CutCopyCopyCell
+ ***********************************************************************
+ * The RangeEnum callback of cut and copy: the cell, its style and
+ * format into the scrap, its text into the text scrap; a cut clears it
+ * then and recalculates its dependents (unless it was freed).
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CutCopyCopyCell(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    CutCopyLocals *ccl = CutCopyLocalsOf(locals);
+    CutCopyStackFrame *ccsf = &ccl->CCL_ccsf;
+    SSMetaStruc *ssm = &ccl->CCL_ssm;
+    optr oself = locals->CL_spreadsheet;
+    SpreadsheetInstance *ssi;
+    CellReference saveActive;
+    RangeEnumFlags refFlags = 0;
+
+    EC_ERROR_IF(p.RECP_cellData == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    saveActive = ssi->SSI_active;
+    ssi->SSI_active.CR_row = p.RECP_row;
+    ssi->SSI_active.CR_column = p.RECP_column;
+    ssm->SSMDAS_row = p.RECP_row;
+    ssm->SSMDAS_col = p.RECP_column;
+    /* the cell first, then its style (which sets the style info) */
+    CutCopySaveCell(ccsf, ssm, p.RECP_row, p.RECP_column, p.RECP_cellData);
+    CutCopySaveStyle(oself, locals, ccsf, ssm);
+    CutCopySaveFormat(oself, locals, ssm);
+    (void) TextCopyCell(locals, p.RECP_row, p.RECP_column,
+			p.RECP_cellData);
+    if (ccsf->CCSF_copyFlag == 0) {
+	CutCopyClearCell(oself, p.RECP_cellData, &refFlags);
+	if (!(refFlags & REF_CELL_FREED))
+	    (void) RecalcDependentsNoRedraw(oself, p.RECP_row,
+					    p.RECP_column);
+    }
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_active = saveActive;
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, refFlags);
+}
+
+/***********************************************************************
+ *		CutCopyCheckLimit
+ ***********************************************************************
+ * The RangeEnum callback counting the cells (CL_data2) up to the limit
+ * (CL_data1): aborts past it; CL_data3 the last row visited.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CutCopyCheckLimit(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+
+    locals->CL_data3 = p.RECP_row;
+    locals->CL_data2++;
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(
+	locals->CL_data1 < locals->CL_data2, 0);
+}
+
+/***********************************************************************
+ *		SpreadsheetExportCreateTransferItem
+ ***********************************************************************
+ * The scrap of the selection (no text scrap) in CCSF_vmFileHan.
+ */
+static void
+SpreadsheetExportCreateTransferItem(optr oself, CellLocals *locals,
+				    CutCopyStackFrame *ccsf,
+				    SSMetaStruc *ssm)
+{
+    SpreadsheetMarkBusy();
+    ECCheckInstancePtr(oself);
+    SpreadsheetExportInit(oself, locals, ccsf, ssm);
+    CutCopySaveNames(oself, ssm);
+    ccsf->CCSF_textObject = NullOptr;		/* no text transfer */
+    locals->CL_params.REP_callback = CutCopyCopyCell;
+    (void) CallRangeEnumSelected(oself, locals, 0);
+    CutCopyUpdateTransferHeader(ccsf, ssm);
+    ECCheckInstancePtr(oself);
+    /* (the asm sent no SNF_EDIT_ENABLE here) */
+    SpreadsheetMarkNotBusy();
+}
+
+/***********************************************************************
+ *		CutCopyDoCopy
+ ***********************************************************************
+ * Cut or copy (CCSF_copyFlag 0: cut) the selection into the clipboard
+ * (CCSF_transferItemFlag: normal or quick), as a spreadsheet scrap and
+ * text; a limit of the ini file ([sheet] transferLimit) may take rows
+ * off the end.  locals, ccsf and ssm are the fields of a CutCopyLocals.
+ */
+void
+CutCopyDoCopy(optr oself, CellLocals *locals, CutCopyStackFrame *ccsf,
+	      SSMetaStruc *ssm)
+{
+    word limit;
+
+    EC_ERROR_IF(&CutCopyLocalsOf(locals)->CCL_ccsf != ccsf ||
+		&CutCopyLocalsOf(locals)->CCL_ssm != ssm,
+		ROUTINE_USING_BAD_PARAMS);
+    SpreadsheetMarkBusy();
+    ECCheckInstancePtr(oself);
+    CutCopyInit(oself, locals, ccsf, ssm);
+    /*
+     * With a limit of cells to copy, count the cells; past the limit
+     * the rows from the one where it was reached on are left out (the
+     * first row is copied anyway).
+     */
+    if (!GetSheetTransferRangeLimit(&limit)) {
+	locals->CL_data1 = limit;
+	locals->CL_data2 = 0;
+	locals->CL_params.REP_callback = CutCopyCheckLimit;
+	if (CallRangeEnumSelected(oself, locals, 0)) {
+	    if (locals->CL_data3 == ccsf->CCSF_startRow)
+		locals->CL_data3++;
+	    ccsf->CCSF_numRows = (word) (locals->CL_data3 -
+					 ccsf->CCSF_startRow);
+	    WarnUserDB(@TransferSizeWarning);
+	}
+    }
+    CutCopySaveNames(oself, ssm);
+    TextCopyInit(oself, ccsf);
+    /* the range of the stack frame (it may have been cut down) */
+    locals->CL_params.REP_callback = CutCopyCopyCell;
+    (void) CallRangeEnum(oself, locals, ccsf->CCSF_startRow,
+			 ccsf->CCSF_startCol,
+			 (word) (ccsf->CCSF_startRow + ccsf->CCSF_numRows - 1),
+			 (word) (ccsf->CCSF_startCol + ccsf->CCSF_numCols - 1),
+			 0);
+    CutCopyUpdateTransferHeader(ccsf, ssm);
+    if (ccsf->CCSF_copyFlag == 0)
+	CutCopyRedrawRange(oself);
+    SSMetaDoneWithCutCopyNoRegister(ssm);
+    ECCheckInstancePtr(oself);
+    /* the text transfer format */
+    TextCopyFinish(oself, ccsf, ssm);
+    (void) ClipboardRegisterItem(
+	BlockIDFromFileAndBlock(ssm->SSMDAS_vmFileHan,
+				ssm->SSMDAS_tferItemHdrVMHan),
+	ssm->SSMDAS_transferItemFlags);
+    /*
+     * The contents of the selection may have changed (a cut), or there
+     * is a spreadsheet scrap for the first time.
+     */
+    SS_SendNotification(oself, SNF_EDIT_ENABLE);
+    SpreadsheetMarkNotBusy();
+}
+
+/***********************************************************************
+ *		SpreadsheetDoCut -- MSG_META_CLIPBOARD_CUT
+ ***********************************************************************
+ * Not if the selection has protected cells.
+ */
+@extern method SpreadsheetClass, MSG_META_CLIPBOARD_CUT
+{
+    CutCopyLocals ccl;
+#if _PROTECT_CELL
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    if (CheckProtectedCell(oself, ssi->SSI_selected.CR_start.CR_row,
+			   ssi->SSI_selected.CR_start.CR_column,
+			   ssi->SSI_selected.CR_end.CR_row,
+			   ssi->SSI_selected.CR_end.CR_column)) {
+	PasteNameNotifyDB(@CellProtectionError, NULL, NULL);
+	return;
+    }
+#endif
+    memset(&ccl, 0, sizeof(ccl));
+    ccl.CCL_ccsf.CCSF_copyFlag = 0;
+    ccl.CCL_ccsf.CCSF_transferItemFlag = 0;
+    CutCopyDoCopy(oself, &ccl.CCL_locals, &ccl.CCL_ccsf, &ccl.CCL_ssm);
+}
+
+/***********************************************************************
+ *		SpreadsheetDoCopy -- MSG_META_CLIPBOARD_COPY
+ ***********************************************************************/
+@extern method SpreadsheetClass, MSG_META_CLIPBOARD_COPY
+{
+    CutCopyLocals ccl;
+
+    memset(&ccl, 0, sizeof(ccl));
+    ccl.CCL_ccsf.CCSF_copyFlag = (byte) -1;
+    ccl.CCL_ccsf.CCSF_transferItemFlag = 0;
+    CutCopyDoCopy(oself, &ccl.CCL_locals, &ccl.CCL_ccsf, &ccl.CCL_ssm);
+}
+
+/***********************************************************************
+ *		SpreadsheetInitForExport -- MSG_SSHEET_EXPORT_FROM_DATA_FILE
+ ***********************************************************************
+ * The data of the whole sheet as a scrap in file; returns the scrap's
+ * header block (0 if the sheet is empty).  The selection is the data's
+ * extent meanwhile.
+ */
+@extern method SpreadsheetClass, MSG_SSHEET_EXPORT_FROM_DATA_FILE
+{
+    CutCopyLocals ccl;
+    SpreadsheetRangeParams saved, srp;
+    CellRange extent;
+
+    memset(&ccl, 0, sizeof(ccl));
+    ccl.CCL_ccsf.CCSF_vmFileHan = file;
+    /* save the selection */
+    @call oself::MSG_SPREADSHEET_GET_SELECTION(&saved);
+    /* the selection all the data cells */
+    SpreadsheetGetExtent(oself, SET_ENTIRE_SHEET, &extent);
+    if (extent.CR_start.CR_row == (word) -1) {
+	/* no data: nothing to restore */
+	ccl.CCL_ccsf.CCSF_transferHdrVMHan = 0;
+	return 0;
+    }
+    srp.SRP_selection.CR_start.CR_row = 0;
+    srp.SRP_selection.CR_start.CR_column = 0;
+    srp.SRP_selection.CR_end.CR_row = extent.CR_end.CR_row;
+    srp.SRP_selection.CR_end.CR_column = extent.CR_end.CR_column;
+    srp.SRP_active.CR_row = 0;
+    srp.SRP_active.CR_column = 0;
+    @call oself::MSG_SPREADSHEET_SET_SELECTION(&srp);
+    ccl.CCL_ccsf.CCSF_copyFlag = (byte) -1;
+    ccl.CCL_ccsf.CCSF_transferItemFlag = 0;
+    SpreadsheetExportCreateTransferItem(oself, &ccl.CCL_locals,
+					&ccl.CCL_ccsf, &ccl.CCL_ssm);
+    VMUpdate(ccl.CCL_ssm.SSMDAS_vmFileHan);
+    /* restore the selection */
+    @call oself::MSG_SPREADSHEET_SET_SELECTION(&saved);
+    return ccl.CCL_ccsf.CCSF_transferHdrVMHan;
+}

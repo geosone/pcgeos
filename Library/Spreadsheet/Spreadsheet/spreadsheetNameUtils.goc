@@ -1,0 +1,334 @@
+/*
+ * spreadsheetNameUtils.goc -- after spreadsheetNameUtils.asm: the low
+ * level routines of the name list (the name block: NameHeader, then
+ * NameStruct entries each followed by its text, DOS16 bytes), used only
+ * by the name-list code (spreadsheetNameList.goc), and two cell
+ * utilities (SpreadsheetCellNukeDependencies,
+ * SpreadsheetCreateEmptyCell).
+ *
+ * The entries are walked as bytes: an entry is sizeof(NameStruct) (5)
+ * bytes and NS_length characters (with the null).
+ */
+@include "ssheetInt.goh"
+
+/* the entry after e */
+#define NameNextEntry(e) \
+	((NameStruct *) ((byte *) ((e) + 1) + (e)->NS_length * sizeof(TCHAR)))
+#define NameFirstEntry(block)	((NameStruct *) ((block) + sizeof(NameHeader)))
+#define NameHeaderOf(block)	((NameHeader *) (block))
+#define NameText(e)		((TCHAR *) ((e) + 1))
+
+/***********************************************************************
+ *		NameListLock
+ ***********************************************************************
+ * SYNOPSIS:	Lock the block which holds the name list
+ * RETURN:	the block, *mem its memory handle
+ */
+byte *
+NameListLock(optr oself, MemHandle *mem)
+{
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    return VMLock(ssi->SSI_cellParams.CFP_file, ssi->SSI_nameArray, mem);
+}
+
+/***********************************************************************
+ *		CompareStringsNoCase
+ ***********************************************************************
+ * SYNOPSIS:	Compare two strings without regard to case
+ * RETURN:	< 0, 0, > 0 as s1 compares to s2 (unsigned characters; the
+ *		shorter string is smaller when the common part is equal)
+ */
+static int
+CompareStringsNoCase(const TCHAR *s1, word len1, const TCHAR *s2, word len2)
+{
+    word n = (len1 <= len2) ? len1 : len2;
+#ifdef DO_DBCS
+    int r;
+
+    r = LocalCmpStringsNoCase(s1, s2, n);
+    if (r != 0)
+	return r;
+#else
+    byte c1, c2;
+
+    for (; n != 0; n--) {
+	c1 = (byte) LocalUpcaseChar((byte) *s1++);
+	c2 = (byte) LocalUpcaseChar((byte) *s2++);
+	if (c1 != c2)
+	    return (c1 < c2) ? -1 : 1;
+    }
+#endif
+    if (len1 == len2)
+	return 0;
+    return (len1 < len2) ? -1 : 1;
+}
+
+/***********************************************************************
+ *		NameListFindByName
+ ***********************************************************************
+ * SYNOPSIS:	Search the name list (defined and undefined names) for a
+ *		given name
+ * RETURN:	TRUE if found; *entry the NameStruct, or where to put the
+ *		new name; *defined the defined entries before it
+ */
+Boolean
+NameListFindByName(byte *block, const TCHAR *name, word length,
+		   NameStruct **entry, word *defined)
+{
+    NameStruct *e = NameFirstEntry(block);
+    word count, d = 0;
+    int cmp;
+    Boolean found = FALSE;
+
+    count = NameHeaderOf(block)->NH_definedCount +
+	NameHeaderOf(block)->NH_undefinedCount;
+    for (; count != 0; count--) {
+	cmp = CompareStringsNoCase(name, length, NameText(e),
+				   (word) (e->NS_length - 1));
+	if (cmp <= 0) {
+	    found = (cmp == 0);
+	    break;
+	}
+	if (!(e->NS_flags & NF_UNDEFINED))
+	    d++;
+	e = NameNextEntry(e);
+    }
+    *entry = e;
+    *defined = d;
+    return found;
+}
+
+/***********************************************************************
+ *		NameListFindByToken
+ ***********************************************************************
+ * SYNOPSIS:	Find a name structure given a token
+ * RETURN:	TRUE if found; *entry the NameStruct (the end if not
+ *		found); *defined the defined entries before it
+ */
+Boolean
+NameListFindByToken(byte *block, word token, NameStruct **entry,
+		    word *defined)
+{
+    NameStruct *e = NameFirstEntry(block);
+    word count, d = 0;
+    Boolean found = FALSE;
+
+    count = NameHeaderOf(block)->NH_definedCount +
+	NameHeaderOf(block)->NH_undefinedCount;
+    for (; count != 0; count--) {
+	if (e->NS_token == token) {
+	    found = TRUE;
+	    break;
+	}
+	if (!(e->NS_flags & NF_UNDEFINED))
+	    d++;
+	e = NameNextEntry(e);
+    }
+    *entry = e;
+    *defined = d;
+    return found;
+}
+
+/***********************************************************************
+ *		NameListGetDefinedEntry
+ ***********************************************************************
+ * SYNOPSIS:	The entry'th defined name entry
+ */
+NameStruct *
+NameListGetDefinedEntry(byte *block, word entry)
+{
+    NameStruct *e = NameFirstEntry(block);
+
+    EC_ERROR_IF(entry >= NameHeaderOf(block)->NH_definedCount,
+		REQUESTED_ENTRY_IS_TOO_LARGE);
+    for (;;) {
+	if (!(e->NS_flags & NF_UNDEFINED)) {
+	    if (entry == 0)
+		break;
+	    entry--;
+	}
+	e = NameNextEntry(e);
+    }
+    return e;
+}
+
+/***********************************************************************
+ *		NameListRemoveEntry
+ ***********************************************************************
+ * SYNOPSIS:	Remove a name structure from the name list; shortens the
+ *		block (MemDeref(mem) for its new address)
+ */
+void
+NameListRemoveEntry(byte *block, NameStruct *entry, MemHandle mem)
+{
+    NameFlags flags = entry->NS_flags;
+    word nuke, move, off;
+    NameHeader *nh;
+
+    nuke = (word) (entry->NS_length * sizeof(TCHAR) + sizeof(NameStruct));
+    off = (word) ((byte *) entry - block);
+    move = (word) (NameHeaderOf(block)->NH_blockSize - (off + nuke));
+    if (move != 0)
+	memmove(block + off, block + off + nuke, move);
+    NameHeaderOf(block)->NH_blockSize -= nuke;
+    (void) MemReAlloc(mem, NameHeaderOf(block)->NH_blockSize, HAF_NO_ERR);
+    nh = MemDeref(mem);
+    /* one less name of this type */
+    if (flags & NF_UNDEFINED)
+	nh->NH_undefinedCount--;
+    else
+	nh->NH_definedCount--;
+    VMDirty(mem);
+}
+
+/***********************************************************************
+ *		NameListInsertEntry
+ ***********************************************************************
+ * SYNOPSIS:	Insert an empty name entry (flags 0, the token, the text)
+ *		at *entry, pushing everything else down.  The block grows:
+ *		*block and *entry are updated.
+ *
+ *	The caller sets any flags and the defined or undefined count.
+ */
+void
+NameListInsertEntry(byte **block, NameStruct **entry, MemHandle mem,
+		    const TCHAR *name, word length, word token)
+{
+    word size, newSize, insert, off, move;
+    NameStruct *e;
+    TCHAR *t;
+
+    off = (word) ((byte *) *entry - *block);
+    size = (word) ((length + 1) * sizeof(TCHAR));
+    newSize = (word) (NameHeaderOf(*block)->NH_blockSize +
+		      sizeof(NameStruct) + size);
+    NameHeaderOf(*block)->NH_blockSize = newSize;
+    (void) MemReAlloc(mem, newSize, HAF_NO_ERR);
+    *block = MemDeref(mem);
+    /* move the bytes after the place up (backwards) */
+    insert = (word) (size + sizeof(NameStruct));
+    move = (word) (newSize - insert - off);
+    if (move != 0)
+	memmove(*block + off + insert, *block + off, move);
+    e = (NameStruct *) (*block + off);
+    *entry = e;
+    e->NS_flags = 0;
+    e->NS_token = token;
+    e->NS_length = (word) (size / sizeof(TCHAR));
+    t = NameText(e);
+    memcpy(t, name, length * sizeof(TCHAR));
+    t[length] = 0;
+    VMDirty(mem);
+}
+
+/***********************************************************************
+ *		NameListGetNewToken
+ ***********************************************************************
+ * SYNOPSIS:	Get a new token to use
+ */
+word
+NameListGetNewToken(byte *block)
+{
+    return NameHeaderOf(block)->NH_nextToken++;
+}
+
+/***********************************************************************
+ *		CheckForDependentsAndRemoveIfNone
+ ***********************************************************************
+ * SYNOPSIS:	Remove an undefined name entry if its cell has no
+ *		dependents
+ * RETURN:	TRUE if it was removed
+ */
+static Boolean
+CheckForDependentsAndRemoveIfNone(optr oself, word token)
+{
+    CellCommon *cell;
+
+    cell = SpreadsheetCellLock(oself, NAME_ROW, token);
+    EC_ERROR_IF(cell == NULL, NAME_MUST_EXIST);
+    if (cell->CC_dependencies >> 16) {
+	SpreadsheetCellUnlock(cell);
+	return FALSE;
+    }
+    SpreadsheetCellUnlock(cell);
+    NameRemoveEntry(oself, token);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		NameListCleanupUndefinedEntries
+ ***********************************************************************
+ * SYNOPSIS:	Remove all undefined entries that are not referenced.
+ *
+ *	When an entry is removed the next one moves to its place, so the
+ *	walk does not advance then.  (The asm assumed the block did not
+ *	move when it shrinks; here its address is taken again.)
+ */
+void
+NameListCleanupUndefinedEntries(optr oself)
+{
+    MemHandle mem;
+    byte *block;
+    word count, off;
+    NameStruct *e;
+
+    block = NameListLock(oself, &mem);
+    off = sizeof(NameHeader);
+    count = NameHeaderOf(block)->NH_undefinedCount;
+    while (count != 0) {
+	e = (NameStruct *) (block + off);
+	if (e->NS_flags & NF_UNDEFINED) {
+	    count--;
+	    if (CheckForDependentsAndRemoveIfNone(oself, e->NS_token)) {
+		block = MemDeref(mem);
+		continue;
+	    }
+	}
+	off = (word) ((byte *) NameNextEntry(e) - block);
+    }
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		SpreadsheetCellNukeDependencies
+ ***********************************************************************
+ * SYNOPSIS:	Remove the dependency list for a given cell.
+ *
+ *	The caller should zero the cell's CC_dependencies group and
+ *	dirty the cell; neither is done here.
+ */
+void
+SpreadsheetCellNukeDependencies(optr oself, void *cell)
+{
+    VMFileHandle file;
+    DBGroupAndItem gi, next;
+    byte *blk;
+
+    ECCheckInstancePtr(oself);
+    file = SpreadsheetInstOf(oself)->SSI_cellParams.CFP_file;
+    gi = ((CellCommon *) cell)->CC_dependencies;
+    while (DBGroupFromGroupAndItem(gi) != 0) {
+	blk = DBLockUngrouped(file, gi);
+	/* DLH_next: item word, group word */
+	memcpy(&next, blk, sizeof(next));
+	DBUnlock(blk);
+	DBFreeUngrouped(file, gi);
+	gi = next;
+    }
+}
+
+/***********************************************************************
+ *		SpreadsheetCreateEmptyCell
+ ***********************************************************************
+ * SYNOPSIS:	Create an empty cell with no dependencies (the default
+ *		attributes)
+ */
+void
+SpreadsheetCreateEmptyCell(optr oself, word row, word column)
+{
+    ECCheckInstancePtr(oself);
+    AllocEmptyCell(oself, row, column, NULL);
+}

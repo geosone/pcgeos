@@ -1,0 +1,445 @@
+/*
+ * spreadsheetNameList.goc -- after spreadsheetNameList.asm: the high
+ * level routines of the name list (look up, add, define, rename, remove
+ * names and lock their definitions).  All take the spreadsheet; the low
+ * level routines are in spreadsheetNameUtils.goc.
+ *
+ * NameLockDefinition read EP_flags from the caller's frame (ss:bp, the
+ * EvalParameters of PC_LockName; from the C stub
+ * SPREADSHEETNAMELOCKDEFINITION whatever its own frame held there): here
+ * NameLockDefinitionFlags takes the EvalFlags and NameLockDefinition
+ * (the contract's routine, for the C stub) passes 0.
+ */
+@include "ssheetInt.goh"
+
+#define NameHeaderOf(block)	((NameHeader *) (block))
+#define NameText(e)		((TCHAR *) ((e) + 1))
+
+/***********************************************************************
+ *		NameTokenFromText
+ ***********************************************************************
+ * SYNOPSIS:	Get the token for a name given the text of the name
+ * RETURN:	TRUE if found: *token, *flags (NameFlags)
+ */
+Boolean
+NameTokenFromText(optr oself, const TCHAR *name, word length, word *token,
+		  NameFlags *flags)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+    Boolean found;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    found = NameListFindByName(block, name, length, &e, &defined);
+    if (found) {
+	*token = e->NS_token;
+	*flags = e->NS_flags;
+    }
+    VMUnlock(mem);
+    return found;
+}
+
+/***********************************************************************
+ *		NameAddUndefinedEntry
+ ***********************************************************************
+ * SYNOPSIS:	Add an undefined entry to the list of names (the name must
+ *		not exist)
+ * RETURN:	the token
+ */
+word
+NameAddUndefinedEntry(optr oself, const TCHAR *name, word length)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined, token;
+    Boolean found;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    found = NameListFindByName(block, name, length, &e, &defined);
+    EC_ERROR_IF(found, NAME_SHOULD_NOT_ALREADY_EXIST);
+    (void) found;
+    token = NameListGetNewToken(block);
+    NameListInsertEntry(&block, &e, mem, name, length, token);
+    /* the block is dirty already */
+    e->NS_flags |= NF_UNDEFINED;
+    NameHeaderOf(block)->NH_undefinedCount++;
+    VMUnlock(mem);
+    return token;
+}
+
+/***********************************************************************
+ *		NameTextFromToken
+ ***********************************************************************
+ * SYNOPSIS:	Convert a token to text (at most max characters, no null)
+ * RETURN:	the end of the text written; *written its characters
+ *
+ *	A name that is not found is fatal also in the non-EC version.
+ */
+TCHAR *
+NameTextFromToken(optr oself, word token, TCHAR *buffer, word max,
+		  word *written)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined, n;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    if (!NameListFindByToken(block, token, &e, &defined))
+	FatalError(NAME_MUST_EXIST);
+    n = (word) (e->NS_length - 1);
+    if (n > max)
+	n = max;
+    if (n != 0)
+	memcpy(buffer, NameText(e), n * sizeof(TCHAR));
+    *written = n;
+    VMUnlock(mem);
+    return buffer + n;
+}
+
+/***********************************************************************
+ *		NameFlagsFromToken
+ ***********************************************************************
+ * SYNOPSIS:	Get the flags for a name given the token
+ */
+NameFlags
+NameFlagsFromToken(optr oself, word token)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+    NameFlags flags;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    if (!NameListFindByToken(block, token, &e, &defined))
+	FatalError(NAME_MUST_EXIST);
+    flags = e->NS_flags;
+    VMUnlock(mem);
+    return flags;
+}
+
+/***********************************************************************
+ *		NameLockDefinitionFlags
+ ***********************************************************************
+ * SYNOPSIS:	Lock the definition of a name (flags: the EP_flags of the
+ *		evaluation)
+ * RETURN:	FALSE and *def the formula of the name's cell (after
+ *		the CellFormula; unlock with DBUnlock), or TRUE and *error
+ *		(an undefined name, unless making dependencies)
+ */
+Boolean
+NameLockDefinitionFlags(optr oself, word token, EvalFlags flags, void **def,
+			byte *error)
+{
+    MemHandle mem;
+    byte *block, *cell;
+    NameStruct *e;
+    word defined;
+    Boolean found, err = FALSE;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    found = NameListFindByToken(block, token, &e, &defined);
+    EC_ERROR_IF(!found, NAME_MUST_EXIST);
+    (void) found;
+    if ((e->NS_flags & NF_UNDEFINED) && !(flags & EF_MAKE_DEPENDENCIES)) {
+	*error = PSEE_UNDEFINED_NAME;
+	err = TRUE;
+    } else {
+	cell = SpreadsheetCellLock(oself, NAME_ROW, token);
+	EC_ERROR_IF(cell == NULL, NAME_MUST_EXIST);
+	*def = cell + sizeof(CellFormula);
+    }
+    VMUnlock(mem);
+    return err;
+}
+
+/***********************************************************************
+ *		NameLockDefinition
+ ***********************************************************************
+ * SYNOPSIS:	The same without EvalFlags (no dependencies being made)
+ */
+Boolean
+NameLockDefinition(optr oself, word token, void **def, byte *error)
+{
+    return NameLockDefinitionFlags(oself, token, 0, def, error);
+}
+
+/***********************************************************************
+ *		NameRemoveEntry
+ ***********************************************************************
+ * SYNOPSIS:	Remove a name-list entry (it must exist)
+ */
+void
+NameRemoveEntry(optr oself, word token)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+    Boolean found;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    found = NameListFindByToken(block, token, &e, &defined);
+    EC_ERROR_IF(!found, NAME_DOES_NOT_EXIST);
+    (void) found;
+    NameListRemoveEntry(block, e, mem);
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		NameValidateStringError
+ ***********************************************************************
+ * SYNOPSIS:	Preliminary checks whether a new name may be added
+ *		(space left, a name given)
+ * RETURN:	FALSE if acceptable; TRUE and *error
+ *		(ParserScannerEvaluatorError) if not
+ */
+static Boolean
+NameValidateStringError(optr oself, const SpreadsheetNameParameters *p,
+			byte *error)
+{
+    if (NameCountNamesLeft(oself) == 0) {
+	*error = PSEE_NOT_ENOUGH_NAME_SPACE;
+	return TRUE;
+    }
+    if (p->SNP_textLength == 0) {
+	*error = PSEE_NO_NAME_GIVEN;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		NameValidateString
+ ***********************************************************************
+ * SYNOPSIS:	The same without the error code
+ */
+Boolean
+NameValidateString(optr oself, const SpreadsheetNameParameters *p)
+{
+    byte error;
+
+    return NameValidateStringError(oself, p, &error);
+}
+
+/***********************************************************************
+ *		NameCheckIfAlreadyUsed
+ ***********************************************************************
+ * SYNOPSIS:	Is a name already defined in the name list?
+ * RETURN:	FALSE if not (also if it is there undefined); TRUE and
+ *		*error PSEE_NAME_ALREADY_DEFINED if it is
+ */
+Boolean
+NameCheckIfAlreadyUsed(optr oself, const TCHAR *name, word length,
+		       byte *error)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+    Boolean found;
+    NameFlags flags = 0;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    found = NameListFindByName(block, name, length, &e, &defined);
+    if (found)
+	flags = e->NS_flags;
+    VMUnlock(mem);
+    if (!found || (flags & NF_UNDEFINED))
+	return FALSE;
+    *error = PSEE_NAME_ALREADY_DEFINED;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		NameDefineEntry
+ ***********************************************************************
+ * SYNOPSIS:	Define a name entry (an undefined one becomes defined)
+ * RETURN:	TRUE if the name is already defined; *token the token of
+ *		the name, *entry its entry number
+ */
+Boolean
+NameDefineEntry(optr oself, const TCHAR *name, word length, word *token,
+		word *entry)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+    Boolean err = FALSE;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    if (NameListFindByName(block, name, length, &e, &defined)) {
+	if (!(e->NS_flags & NF_UNDEFINED)) {
+	    *token = e->NS_token;
+	    err = TRUE;
+	    goto quit;
+	}
+	/* undefined: clear a bit and change the counters */
+	e->NS_flags &= ~NF_UNDEFINED;
+	NameHeaderOf(block)->NH_undefinedCount--;
+    } else {
+	*token = NameListGetNewToken(block);
+	NameListInsertEntry(&block, &e, mem, name, length, *token);
+    }
+    NameHeaderOf(block)->NH_definedCount++;
+    *token = e->NS_token;
+    VMDirty(mem);
+quit:
+    *entry = defined;
+    VMUnlock(mem);
+    return err;
+}
+
+/***********************************************************************
+ *		NameDefineEntryGivenToken
+ ***********************************************************************
+ * SYNOPSIS:	Define a name given its token (the name must exist; one
+ *		already defined is left alone)
+ * RETURN:	the list entry number of the name
+ */
+word
+NameDefineEntryGivenToken(optr oself, word token)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+    Boolean found;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    found = NameListFindByToken(block, token, &e, &defined);
+    EC_ERROR_IF(!found, NAME_DOES_NOT_EXIST);
+    (void) found;
+    if (e->NS_flags & NF_UNDEFINED) {
+	e->NS_flags &= ~NF_UNDEFINED;
+	NameHeaderOf(block)->NH_undefinedCount--;
+	NameHeaderOf(block)->NH_definedCount++;
+	VMDirty(mem);
+    }
+    VMUnlock(mem);
+    return defined;
+}
+
+/***********************************************************************
+ *		NameGetListCounts
+ ***********************************************************************
+ * SYNOPSIS:	The numbers of defined and undefined names
+ */
+void
+NameGetListCounts(optr oself, word *defined, word *undefined)
+{
+    MemHandle mem;
+    byte *block;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    *defined = NameHeaderOf(block)->NH_definedCount;
+    *undefined = NameHeaderOf(block)->NH_undefinedCount;
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		NameMarkUndefined
+ ***********************************************************************
+ * SYNOPSIS:	Mark a name-list entry as undefined
+ */
+void
+NameMarkUndefined(optr oself, word token)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    (void) NameListFindByToken(block, token, &e, &defined);
+    e->NS_flags |= NF_UNDEFINED;
+    NameHeaderOf(block)->NH_undefinedCount++;
+    NameHeaderOf(block)->NH_definedCount--;
+    VMDirty(mem);
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		NameGetTokenFromEntry
+ ***********************************************************************
+ * SYNOPSIS:	The token of a given entry of the defined names
+ */
+word
+NameGetTokenFromEntry(optr oself, word entry)
+{
+    MemHandle mem;
+    byte *block;
+    word token;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    token = NameListGetDefinedEntry(block, entry)->NS_token;
+    VMUnlock(mem);
+    return token;
+}
+
+/***********************************************************************
+ *		NameCountNamesLeft
+ ***********************************************************************
+ * SYNOPSIS:	The number of names that can still be defined
+ */
+word
+NameCountNamesLeft(optr oself)
+{
+    MemHandle mem;
+    byte *block;
+    word left;
+
+    ECCheckInstancePtr(oself);
+    block = NameListLock(oself, &mem);
+    left = (word) (MAX_NAMES - NameHeaderOf(block)->NH_definedCount -
+		   NameHeaderOf(block)->NH_undefinedCount);
+    EC_ERROR_IF((sword) left < 0, HOW_DID_WE_DEFINE_TOO_MANY_NAMES);
+    VMUnlock(mem);
+    return left;
+}
+
+/***********************************************************************
+ *		NameRenameEntry
+ ***********************************************************************
+ * SYNOPSIS:	Rename a name-list entry: the old entry removed, one with
+ *		the new name and the same token added as a defined name
+ * RETURN:	the new list entry
+ */
+word
+NameRenameEntry(optr oself, word token, const TCHAR *name, word length)
+{
+    MemHandle mem;
+    byte *block;
+    NameStruct *e;
+    word defined;
+    Boolean found;
+
+    ECCheckInstancePtr(oself);
+    NameRemoveEntry(oself, token);
+    block = NameListLock(oself, &mem);
+    found = NameListFindByName(block, name, length, &e, &defined);
+    EC_ERROR_IF(found, NAME_SHOULD_NOT_ALREADY_EXIST);
+    (void) found;
+    NameListInsertEntry(&block, &e, mem, name, length, token);
+    NameHeaderOf(block)->NH_definedCount++;
+    VMDirty(mem);
+    VMUnlock(mem);
+    return defined;
+}

@@ -1,0 +1,222 @@
+/*
+ * spreadsheetNotes.goc -- after spreadsheetNotes.asm: the notes of the
+ * cells (a DB item of null-terminated text, CC_notes of the cell): set,
+ * get and enumerate them.
+ */
+@include "ssheetInt.goh"
+
+/***********************************************************************
+ *		SpreadsheetSetNote
+ ***********************************************************************
+ * Set the note of a cell: textBlock null-terminated text, 0 (or empty
+ * text) removes the note; the block is freed.  A cell that only existed
+ * for the note goes away.
+ */
+static void
+SpreadsheetSetNote(optr oself, MemHandle textBlock, word row, word column)
+{
+    VMFileHandle file;
+    const TCHAR *text = NULL;
+    word size = 0;
+    CellCommon *cell;
+    DBGroupAndItem note;
+    void *p;
+
+    /* the size of the text passed (with the NULL) */
+    if (textBlock) {
+	text = MemLock(textBlock);
+	size = (word) (LocalStringSize(text) + sizeof(TCHAR));
+	if (size == sizeof(TCHAR)) {
+	    /* no text: delete the note */
+	    MemFree(textBlock);
+	    size = 0;
+	}
+    }
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell == NULL) {
+	/* no cell: make one, unless there is no note either */
+	if (size == 0)
+	    goto quit;
+	SpreadsheetCreateEmptyCell(oself, row, column);
+	cell = SpreadsheetCellLock(oself, row, column);
+	EC_ERROR_IF(cell == NULL, CELL_DOES_NOT_EXIST);
+    }
+    SpreadsheetCellDirty(cell);
+    file = SpreadsheetInstOf(oself)->SSI_cellParams.CFP_file;
+
+    /* free the old note (only its group is cleared, as the asm) */
+    note = cell->CC_notes;
+    if (DBGroupFromGroupAndItem(note) != 0) {
+	cell->CC_notes = note & 0xffff;
+	DBFreeUngrouped(file, note);
+    }
+
+    if (size == 0) {
+	/*
+	 * No new note.  A cell that is empty, has the default style, no
+	 * dependencies and no protection can go.
+	 */
+	if (cell->CC_type == CT_EMPTY
+	    && cell->CC_attrs == DEFAULT_STYLE_TOKEN
+	    && (cell->CC_dependencies >> 16) == 0
+	    && !(cell->CC_recalcFlags & CRF_PROTECTION)) {
+	    SpreadsheetCellUnlock(cell);
+	    SpreadsheetCellReplaceAll(oself, row, column, NULL, 0);
+	} else {
+	    SpreadsheetCellUnlock(cell);
+	}
+	goto quit;
+    }
+
+    /* release the cell before allocating the note's item */
+    SpreadsheetCellUnlock(cell);
+    note = DBAllocUngrouped(file, size);
+    cell = SpreadsheetCellLock(oself, row, column);
+    cell->CC_notes = note;
+    SpreadsheetCellDirty(cell);
+    SpreadsheetCellUnlock(cell);
+
+    /* copy the text into it */
+    p = DBLockUngrouped(file, note);
+    memcpy(p, text, size);
+    DBDirty(p);
+    DBUnlock(p);
+    MemFree(textBlock);
+quit:
+    CellRedraw(oself, row, column);
+    SS_SendNotification(oself, SNF_CELL_NOTES);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_NOTE
+{
+    SpreadsheetSetNote(oself, textBlockHandle, row, column);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_NOTE_FOR_ACTIVE_CELL
+{
+    SpreadsheetSetNote(oself, textBlockHandle, pself->SSI_active.CR_row,
+		       pself->SSI_active.CR_column);
+}
+
+/***********************************************************************
+ *		SpreadsheetGetNote
+ ***********************************************************************
+ * A block (always) with the note of the cell, *size the size of the
+ * text without the NULL (0: no note; the block then has an empty
+ * string).
+ */
+static MemHandle
+SpreadsheetGetNote(optr oself, word row, word column, word *size)
+{
+    VMFileHandle file;
+    CellCommon *cell;
+    DBGroupAndItem note;
+    MemHandle mem;
+    void *p;
+    word n;
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell != NULL) {
+	note = cell->CC_notes;
+	SpreadsheetCellUnlock(cell);
+	if (DBGroupFromGroupAndItem(note) != 0) {
+	    file = SpreadsheetInstOf(oself)->SSI_cellParams.CFP_file;
+	    p = DBLockUngrouped(file, note);
+	    n = LMemGetChunkSizePtr(p);
+	    EC_ERROR_IF(n == 0, NOTE_SHOULD_NOT_BE_ZERO_SIZED);
+	    mem = MemAlloc(n, HF_SHARABLE,
+			   HAF_LOCK | HAF_ZERO_INIT | HAF_NO_ERR);
+	    memcpy(MemDeref(mem), p, n);
+	    MemUnlock(mem);
+	    DBUnlock(p);
+	    *size = (word) (n - sizeof(TCHAR));	/* without the NULL */
+	    return mem;
+	}
+    }
+    /* no note: an empty block */
+    mem = MemAlloc(2, HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT | HAF_NO_ERR);
+    *size = 0;
+    return mem;
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GET_NOTE
+{
+    word size;
+
+    retValue->GNI_blockHandle = SpreadsheetGetNote(oself, row, column,
+						   &size);
+    retValue->GNI_textSize = size;
+}
+
+MemHandle
+SpreadsheetGetNoteForActiveCell(optr oself, word *size)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    return SpreadsheetGetNote(oself, ssi->SSI_active.CR_row,
+			      ssi->SSI_active.CR_column, size);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GET_NOTE_FOR_ACTIVE_CELL
+{
+    word size;
+
+    retValue->GNI_blockHandle = SpreadsheetGetNoteForActiveCell(oself,
+								&size);
+    retValue->GNI_textSize = size;
+}
+
+/***********************************************************************
+ *		SpreadsheetNotesEnum -- MSG_SPREADSHEET_NOTES_ENUM
+ ***********************************************************************
+ * Call the callback for each cell with a note (the note locked).  As
+ * the asm, the callback's result does not stop the enumeration.
+ */
+typedef struct {
+    CRangeEnumParams			SEPREP_rep;
+    SpreadsheetNotesEnumCallback	*SEPREP_appCallback;
+    void				*SEPREP_data;
+    optr				SEPREP_spreadsheet;
+} SEPRangeEnumParams;
+
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+NotesEnumCallback(RangeEnumCallbackParams p)
+{
+    SEPRangeEnumParams *sep = p.RECP_params->REP_locals;
+    const CellCommon *cell = p.RECP_cellData;
+    DBGroupAndItem note = cell->CC_notes;
+    void *text;
+
+    if (DBGroupFromGroupAndItem(note) != 0) {
+	ECCheckInstancePtr(sep->SEPREP_spreadsheet);
+	text = DBLockUngrouped(
+	    SpreadsheetInstOf(sep->SEPREP_spreadsheet)->
+				SSI_cellParams.CFP_file, note);
+	(void) sep->SEPREP_appCallback(p.RECP_row, p.RECP_column, text,
+				       sep->SEPREP_spreadsheet,
+				       sep->SEPREP_data);
+	DBUnlock(text);
+    }
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_NOTES_ENUM
+{
+    SEPRangeEnumParams sep;
+
+    memset(&sep, 0, sizeof(sep));
+    sep.SEPREP_appCallback = callback;
+    sep.SEPREP_data = data;
+    sep.SEPREP_spreadsheet = oself;
+    sep.SEPREP_rep.CREP_params.REP_callback = NotesEnumCallback;
+    sep.SEPREP_rep.CREP_params.REP_locals = &sep;
+    /* all the data in the entire spreadsheet */
+    sep.SEPREP_rep.CREP_params.REP_bounds.R_top = MIN_ROW;
+    sep.SEPREP_rep.CREP_params.REP_bounds.R_left = MIN_ROW;
+    sep.SEPREP_rep.CREP_params.REP_bounds.R_bottom =
+	(sword) pself->SSI_maxRow;
+    sep.SEPREP_rep.CREP_params.REP_bounds.R_right =
+	(sword) pself->SSI_maxCol;
+    (void) RangeEnum(&pself->SSI_cellParams, &sep.SEPREP_rep, 0);
+}

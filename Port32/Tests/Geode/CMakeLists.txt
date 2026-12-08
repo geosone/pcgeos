@@ -59,6 +59,11 @@ geos_geode(grobjobj GP grobjobj.gp GOC grobjobj.goc)
 # bitmaps (looks into the chart objects through Library/Chart's header)
 geos_geode(chartobj GP chartobj.gp GOC chartobj.goc
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Chart)
+# a spreadsheet object with its rulers and chart body in a VM file, as
+# GeoCalc's document (looks into the cells through Library/Spreadsheet's
+# header)
+geos_geode(ssheetobj GP ssheetobj.gp GOC ssheetobj.goc
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Spreadsheet)
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the flow object between the input manager and two geodes

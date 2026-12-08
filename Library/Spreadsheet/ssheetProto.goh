@@ -1,0 +1,863 @@
+/*
+ * ssheetProto.goh -- the prototypes of the spreadsheet library's
+ * routines that are called across its files (Port32).  @included at the
+ * end of ssheetInt.goh; plain C.
+ *
+ * Every routine keeps its asm name, without "?" (CellSelected? is
+ * CellSelected) and without the "Far" of the asm's near/far pairs: a
+ * pair (StyleGetStyleByToken and StyleGetStyleByTokenFar, CreateGState
+ * and CreateGStateFar, PC_CreateCell_far, ...) is one C routine.  The
+ * register model is the one ssheetInt.goh describes: "ds:si =
+ * spreadsheet instance" is optr oself, "(ax,cx) = cell" is row, column,
+ * carry is a Boolean (TRUE = set), ss:bp locals are pointers.  Values a
+ * routine returned besides its result come back through pointers.
+ *
+ * Method handlers that other files called directly as routines
+ * (SpreadsheetGetExtent, SpreadsheetSetSelection, SpreadsheetSetNumFormat,
+ * SpreadsheetGetNameInfo, SpreadsheetGetNoteForActiveCell) are plain C
+ * routines here, written in the file of the method; the @extern method
+ * calls the routine.  So a direct call keeps the asm's behaviour (no
+ * dispatch to a subclass).
+ *
+ * RangeEnum callbacks: the asm's per-cell routines that were callbacks
+ * and also called directly (CellDrawInt, CellDrawBorders,
+ * CellDrawOverlap, ClearCell, RecalcCell, TextCopyCell) take the cell
+ * as (CellLocals *, row, column, void *cell: the locked cell or NULL) and
+ * return what the callback returned; their RangeEnum wrappers
+ * (RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal X(RangeEnumCallbackParams))
+ * are in the same file and named <routine>Callback.  A callback finds
+ * its CellLocals with CellLocalsOf(p) and the spreadsheet in
+ * CL_spreadsheet.
+ *
+ * See "Interface notes" at the end of this file.
+ */
+#ifndef __SSHEETPROTO_GOH
+#define __SSHEETPROTO_GOH
+
+/***********************************************************************
+ *		A: Spreadsheet/spreadsheetErrorCheck.goc
+ ***********************************************************************/
+
+#if ERROR_CHECK
+/* fatal DS_SI_NOT_POINTING_TO_SPREADSHEET unless oself is a spreadsheet */
+void ECCheckInstancePtr(optr oself);
+/* the cell is inside the sheet (SSI_maxRow, SSI_maxCol) */
+void ECCheckCellCoord(optr oself, word row, word column);
+/* the cell is legal and in the selection */
+void ECCheckSelectedCell(optr oself, word row, word column);
+/* (r1,c1) <= (r2,c2) and legal */
+void ECCheckOrderedCoords(word r1, word c1, word r2, word c2);
+/* a cell list block (CellListHeader at the start of the locked block) */
+void ECCheckCellListHeader(const CellListHeader *header);
+/* a pointer into a locked block (ECCheckPointer, ECCheckPointerESDI) */
+void ECCheckPointer(const void *p);
+#else
+#define ECCheckInstancePtr(o)			((void) 0)
+#define ECCheckCellCoord(o, r, c)		((void) 0)
+#define ECCheckSelectedCell(o, r, c)		((void) 0)
+#define ECCheckOrderedCoords(r1, c1, r2, c2)	((void) 0)
+#define ECCheckCellListHeader(h)		((void) 0)
+#define ECCheckPointer(p)			((void) 0)
+#endif
+#define ECCheckPointerESDI(p)	ECCheckPointer(p)
+
+/***********************************************************************
+ *		A: Spreadsheet/spreadsheetInit.goc
+ ***********************************************************************/
+
+/* SpreadsheetInitFile (ssheet.goh; also exported as SPREADSHEETINITFILE) */
+
+/***********************************************************************
+ *		A: Spreadsheet/spreadsheetUtils.goc
+ ***********************************************************************/
+
+/* send msg (no parameters) to the rulers (SSI_ruler): an @send as the
+ * asm's ObjMessage without MF_CALL (the ruler runs in the spreadsheet's
+ * thread, so it is handled at once).  Messages with parameters
+ * (MSG_SPREADSHEET_RULER_SET_FLAGS, MSG_SPREADSHEET_RULER_DRAW_RANGE)
+ * go to SSI_ruler directly: @send, or @call with a pointer. */
+void SendToRuler(optr oself, Message msg);
+/* mark the document dirty (VMDirty of the map block) */
+void SpreadsheetMakeDirty(optr oself);
+/* the busy cursor (MSG_GEN_APPLICATION_MARK_BUSY / _NOT_BUSY to the
+ * application, as the asm) */
+void SpreadsheetMarkBusy(void);
+void SpreadsheetMarkNotBusy(void);
+/* tell the user about a ParserScannerEvaluatorError */
+void SpreadsheetNotifyUserOfError(optr oself, byte psee);
+
+/***********************************************************************
+ *		A: Spreadsheet/spreadsheetStyleToken.goc
+ ***********************************************************************/
+
+/*
+ * The style routines.  The public SpreadsheetGetTokenByStyle,
+ * SpreadsheetDeleteStyleByToken, SpreadsheetGetStyleByToken and
+ * SpreadsheetGetAttrByToken (ssheet.goh, with the instance pointer) are
+ * in this file too and call these.
+ */
+#if ERROR_CHECK
+void ECCheckCellAttrRefCount(const CellAttrs *attrs);
+#else
+#define ECCheckCellAttrRefCount(a)	((void) 0)
+#endif
+/* make the style array of a new file; returns its VM block */
+VMBlockHandle StyleArrayInit(VMFileHandle file, const CellAttrs *defaults);
+/* one reference less */
+void StyleDeleteStyleByToken(optr oself, word token);
+/* the word at fieldOffset (offsetof(CellAttrs, ...)) of the style */
+word StyleGetAttrByToken(optr oself, word token, word fieldOffset);
+/* the style into *attrs */
+void StyleGetStyleByToken(optr oself, word token, CellAttrs *attrs);
+/* find or add the style; one reference more; returns the token */
+word StyleGetTokenByStyle(optr oself, const CellAttrs *attrs);
+/* one reference more to token; returns it */
+word StyleGetTokenByToken(optr oself, word token);
+/*
+ * Call callback for each style of the array (the asm's bx:di with ax,
+ * dx and ss:bp locals): data is the caller's; TRUE stops; *value is
+ * passed from entry to entry (the asm's ax).
+ */
+typedef Boolean StyleTokenChangeCallback(CellAttrs *attrs, void *data,
+					 word *value, word dxData);
+void StyleTokenChangeAttr(optr oself, StyleTokenChangeCallback *callback,
+			  void *data, word value, word dxData);
+
+/***********************************************************************
+ *		A: Spreadsheet/spreadsheetRowArray.goc
+ ***********************************************************************/
+
+/* make the row/column arrays of a new file; returns its VM block */
+VMBlockHandle RowColArrayInit(VMFileHandle file, word numRows,
+			      word numColumns);
+/* the default style of a column */
+word ColumnGetDefaultAttrs(optr oself, word column);
+void ColumnSetDefaultAttrs(optr oself, word column, word attrs);
+/* the width of a column (0: hidden: the asm's z flag) */
+word ColumnGetWidth(optr oself, word column);
+/* set it; returns the width really set */
+word ColumnSetWidth(optr oself, word column, word width);
+/* insert count columns at column (count < 0 deletes) */
+void ColumnInsertWidths(optr oself, word column, sword count);
+/* the position of column relative to column origin (16 bits:
+ * ColumnGetRelPos16; 32 bits: ColumnGetRelPos32), *width its width */
+sword ColumnGetRelPos16(optr oself, word column, word origin, word *width);
+sdword ColumnGetRelPos32(optr oself, word column, word origin, word *width);
+/* the height and baseline of a row (0 height: hidden) */
+word RowGetHeight(optr oself, word row);
+word RowGetBaseline(optr oself, word row);
+/* baseline: ROW_HEIGHT_AUTOMATIC OR'ed for automatic */
+void RowSetHeight(optr oself, word row, word height, word baseline);
+void RowInsertHeights(optr oself, word row, sword count);
+sword RowGetRelPos16(optr oself, word row, word origin, word *height);
+sdword RowGetRelPos32(optr oself, word row, word origin, word *height);
+/* the common width/height of columns/rows start..end (rows: with
+ * ROW_HEIGHT_AUTOMATIC); TRUE if they differ */
+Boolean GetColumnDiffs(optr oself, word start, word end, word *width);
+Boolean GetRowDiffs(optr oself, word start, word end, word *height);
+/*
+ * Positions to cells: Pos32ToCellRel from the cell (*row,*column)
+ * (updated), Pos32ToVisCell from the visible origin; Pos32ToColRel /
+ * Pos32ToRowRel return the column/row at pos from origin and the
+ * distances to its right/bottom (<= 0) and left/top (>= 0) edges.
+ */
+void Pos32ToCellRel(optr oself, word *row, word *column,
+		    const PointDWord *pos);
+void Pos32ToVisCell(optr oself, const PointDWord *pos, word *row,
+		    word *column);
+word Pos32ToColRel(optr oself, word origin, sdword pos, sword *toEnd,
+		   sword *toStart);
+word Pos32ToRowRel(optr oself, word origin, sdword pos, sword *toEnd,
+		   sword *toStart);
+
+/***********************************************************************
+ *		A: Spreadsheet/spreadsheetCell.goc
+ ***********************************************************************/
+
+/*
+ * Make cells (a cell that exists is replaced): attrs NULL uses the
+ * current attributes (the asm's bx = 0).  AllocConstantCellFromText:
+ * TRUE on a parse error.
+ */
+void AllocConstantCell(optr oself, const CellAttrs *attrs, word row,
+		       word column, const FloatNum *value);
+Boolean AllocConstantCellFromText(optr oself, const TCHAR *text, word length,
+				  word row, word column,
+				  const CellAttrs *attrs);
+void AllocEmptyCell(optr oself, word row, word column,
+		    const CellAttrs *attrs);
+void AllocTextCell(optr oself, const CellAttrs *attrs, word row,
+		   word column, const TCHAR *text, word length);
+/* the style token a cell has or will get (*token); TRUE if it exists */
+Boolean CreateNewCellAttrs(optr oself, word row, word column,
+			   const CellAttrs *attrs, word *token);
+/* delete a cell's data (no redraw); *flags (RangeEnumFlags) gets
+ * REF_CELL_FREED / REF_OTHER_ALLOC_OR_FREE; TRUE if really deleted */
+Boolean DeleteCell(optr oself, word row, word column,
+		   RangeEnumFlags *flags);
+/* the style of a cell (or what it would be); *exists */
+word GetCurCellAttrs(optr oself, word row, word column, Boolean *exists);
+/* resize the data after the cell's structure (made if needed) */
+void SpreadsheetCellResizeData(optr oself, word row, word column,
+			       word dataSize);
+
+/***********************************************************************
+ *		A: Spreadsheet/spreadsheetRange.goc
+ ***********************************************************************/
+
+/*
+ * RangeEnum over (r1,c1)-(r2,c2) with locals->CL_params.REP_callback
+ * set by the caller (the asm's CL_params.REP_callback; CL_gstate,
+ * CL_drawFlags, CL_data1..3 and CL_origin as the callback needs);
+ * fills CL_params' bounds and CL_spreadsheet.  TRUE if the callback
+ * aborted.
+ */
+Boolean CallRangeEnum(optr oself, CellLocals *locals, word r1, word c1,
+		      word r2, word c2, RangeEnumFlags flags);
+/* the same on the selection */
+Boolean CallRangeEnumSelected(optr oself, CellLocals *locals,
+			      RangeEnumFlags flags);
+/* TRUE if the range has protected cells */
+Boolean CheckProtectedCell(optr oself, word r1, word c1, word r2, word c2);
+/* draw a range (CL_origin, CL_drawFlags set by the caller) */
+void RangeDraw(optr oself, CellLocals *locals, GStateHandle gstate,
+	       word r1, word c1, word r2, word c2);
+/* recompute SSI_visible after a resize/scroll */
+void RecalcVisibleRangeGState(optr oself, GStateHandle gstate);
+
+/***********************************************************************
+ *		B: Spreadsheet/graphicsText.goc
+ ***********************************************************************/
+
+/* draw text (length 0: null-terminated) justified in params' space */
+void GrJustifyText(GStateHandle gstate, const TCHAR *text, word length,
+		   Justification just, const JustifyTextParams *params);
+
+/***********************************************************************
+ *		B: Spreadsheet/spreadsheetDraw.goc
+ ***********************************************************************/
+
+/* the per-cell routines of RangeDraw (CL_* as the asm documents);
+ * return FALSE (don't abort) */
+Boolean CellDrawInt(CellLocals *locals, word row, word column, void *cell);
+Boolean CellDrawBorders(CellLocals *locals, word row, word column,
+			void *cell);
+/* redraw one cell by invalidating (CellRedraw, CellRedrawDXCX) */
+void CellRedraw(optr oself, word row, word column);
+#define CellRedrawDXCX(o, r, c)	CellRedraw((o), (r), (c))
+/* format a constant cell into CL_buffer; TRUE on error */
+Boolean FormatConstantCellAsText(optr oself, CellLocals *locals,
+				 const void *cell);
+/* the window's left and right for invalidating */
+void GetWinLeftRight(GStateHandle gstate, sword *left, sword *right);
+/* invalidate a range */
+void RedrawRange(optr oself, GStateHandle gstate, word r1, word c1, word r2,
+		 word c2);
+/* update (document size,) UI and redraw everything / the selection */
+void UpdateDocUIRedrawAll(optr oself, SpreadsheetNotifyFlags flags);
+void UpdateUIRedrawAll(optr oself, SpreadsheetNotifyFlags flags);
+void UpdateUIRedrawSelection(optr oself, SpreadsheetNotifyFlags flags);
+
+/***********************************************************************
+ *		B: Spreadsheet/spreadsheetDrawUtils.goc
+ ***********************************************************************/
+
+Boolean CellSelected(optr oself, word row, word column);
+Boolean CellVisible(optr oself, word row, word column);
+/* the spreadsheet's screen gstate (reference counted: SSI_gsRefCount) */
+GStateHandle CreateGState(optr oself);
+void DestroyGState(optr oself);
+void InitGStateForDrawing(GStateHandle gstate);
+/* bounds of a cell / range relative to CL_origin into CL_docBounds */
+void GetCellRelBounds32(optr oself, CellLocals *locals, word row,
+			word column);
+void GetRangeRelBounds32(optr oself, CellLocals *locals, word r1, word c1,
+			 word r2, word c2);
+/* window-relative bounds of a cell / range */
+void GetCellVisBounds16(optr oself, word row, word column,
+			Rectangle *bounds);
+void GetRangeVisBounds16(optr oself, word r1, word c1, word r2, word c2,
+			 Rectangle *bounds);
+/* the window into CL_docBounds; *width, *height of the window */
+void GetWinBounds32(optr oself, CellLocals *locals, GStateHandle gstate,
+		    word *width, word *height);
+void InvertActiveVisibleCell(optr oself, GStateHandle gstate, word row,
+			     word column);
+void InvertSelectedVisibleCell(optr oself, GStateHandle gstate, word row,
+			       word column);
+void InvertSelectedVisibleRange(optr oself, GStateHandle gstate, word r1,
+				word c1, word r2, word c2);
+/* order (r1,c1),(r2,c2) */
+void OrderRangeArgs(word *r1, word *c1, word *r2, word *c2);
+void RedrawRulers(optr oself);
+/* clip the range to the visible one; TRUE if any of it is visible */
+Boolean RestrictToVisible(optr oself, word *r1, word *c1, word *r2,
+			  word *c2);
+/* the gstate's attributes for a style (CL_styleToken: the last one) */
+void SetCellGStateAttrs(optr oself, CellLocals *locals, GStateHandle gstate,
+			word token);
+/* TRUE if the selection is a single cell */
+Boolean SingleCell(optr oself);
+void TranslateToVisible(optr oself, GStateHandle gstate);
+
+/***********************************************************************
+ *		B: Spreadsheet/spreadsheetOverlap.goc
+ ***********************************************************************/
+
+Boolean CellDrawOverlap(CellLocals *locals, word row, word column,
+			void *cell);
+/* the bounds of a cell with its overlap (FindCellOverlapNoLock: the
+ * cell locked, CL_bounds/CL_buffer/CL_justParams/CL_justGeneral out;
+ * TRUE if the text must be clipped, *overlaps if the cell overlaps
+ * others: the asm's z flag) */
+void FindCellOverlap(optr oself, GStateHandle gstate, word row, word column,
+		     Rectangle *bounds);
+Boolean FindCellOverlapNoLock(optr oself, CellLocals *locals,
+			      GStateHandle gstate, word row, word column,
+			      const void *cell, Boolean *overlaps);
+/* a cell as text into CL_buffer */
+void GetConstantCellAsText(optr oself, CellLocals *locals,
+			   const CellConstant *cell);
+void GetDisplayFormulaCellAsText(optr oself, CellLocals *locals, word row,
+				 word column, const CellFormula *cell);
+void GetFormulaCellAsText(optr oself, CellLocals *locals, word row,
+			  word column, const CellFormula *cell);
+void GetTextCellAsText(optr oself, CellLocals *locals,
+		       const CellText *cell);
+/* skip a leading 1-2-3 quote; *size updated; returns the new start */
+const TCHAR *Skip123Quote(const TCHAR *text, word *size);
+
+/***********************************************************************
+ *		B: Spreadsheet/spreadsheetHeaderFooter.goc
+ ***********************************************************************/
+
+void DrawHeaderFooterMark(optr oself, Boolean header, GStateHandle gstate,
+			  word r1, word c1, word r2, word c2);
+
+/***********************************************************************
+ *		B: Spreadsheet/spreadsheetRowColumn.goc
+ ***********************************************************************/
+
+/* recalculate the heights of the selected rows / rows top..bottom */
+void RecalcRowHeights(optr oself);
+void RecalcRowHeightsInRange(optr oself, word top, word bottom);
+
+/***********************************************************************
+ *		B: Ruler/rulerCommon.goc, rulerHoriz.goc, rulerVert.goc
+ ***********************************************************************/
+
+/* @call the ruler's spreadsheet (SRI_spreadsheet) with event (the asm
+ * passed ax, cx, dx, bp: here @record SpreadsheetClass::MSG_X(...)) */
+void CallSpreadsheet(optr oself, EventHandle event);
+#define SpreadsheetRulerOD(o) \
+	(((SpreadsheetRulerInstance *) ObjDerefVis(o))->SRI_spreadsheet)
+/* the ruler's origin (dword) */
+sdword GetRulerOrigin(optr oself);
+/* the print gstate of SDP_gstate */
+GStateHandle RulerPrintSetup(const SpreadsheetDrawParams *params);
+/* the screen setup: the window bounds into *winBounds, the ruler's
+ * offset (window coordinates, scaled) returned */
+sdword RulerScreenSetup(optr oself, GStateHandle gstate,
+			RectDWord *winBounds);
+void PrintHorizontalRuler(optr oself, const SpreadsheetDrawParams *params);
+void PrintVerticalRuler(optr oself, const SpreadsheetDrawParams *params);
+/* draw the ruler on screen (MSG_VIS_DRAW) */
+void DrawHorizontalRuler(optr oself, GStateHandle gstate);
+void DrawVerticalRuler(optr oself, GStateHandle gstate);
+
+/***********************************************************************
+ *		C: Spreadsheet/spreadsheetEditBar.goc
+ ***********************************************************************/
+
+/*
+ * Format a cell for the edit bar / for display into buffer
+ * (MAX_CELL_TEXT_LENGTH + 1 characters); return its length.
+ */
+word EditFormatFormulaCell(optr oself, const void *cell, TCHAR *buffer,
+			   word row, word column);
+word FormatCellContents(optr oself, const void *cell, TCHAR *buffer,
+			word row, word column);
+/* the active cell for the edit bar; a protected cell sets
+ * SSEBCMD_PROTECTION in notify's NSSEBC_miscData */
+word FormatEditContents(optr oself, NotifySSheetEditBarChange *notify,
+			TCHAR *buffer);
+void SpreadsheetGrabFocus(optr oself);
+
+/***********************************************************************
+ *		C: Spreadsheet/spreadsheetCellEdit.goc
+ ***********************************************************************/
+
+/* text to a cell or range (r1,c1)-(r2,c2); TRUE (and *error) if neither */
+Boolean ConvertToCellOrRange(optr oself, const TCHAR *text, word *r1,
+			     word *c1, word *r2, word *c2, byte *error);
+
+/***********************************************************************
+ *		C: Spreadsheet/spreadsheetKeyboard.goc
+ ***********************************************************************/
+
+/* the next/previous legal row or column; TRUE if already at the edge */
+Boolean GetNextColumn(optr oself, word *column);
+Boolean GetNextRow(optr oself, word *row);
+Boolean GetPreviousColumn(optr oself, word *column);
+Boolean GetPreviousRow(optr oself, word *row);
+/* the minimum row/column of keyboard navigation (doc origin) */
+word SSGetMinColumn(optr oself);
+word SSGetMinRow(optr oself);
+
+/***********************************************************************
+ *		C: Spreadsheet/spreadsheetMethodMouse.goc
+ ***********************************************************************/
+
+void GrabMouse(optr oself);
+void ReleaseMouse(optr oself);
+/* send MSG_SPREADSHEET_DISPLAY_NOTE for the cell; returns flags (the
+ * SpreadsheetDoubleClickFlags | CellType << 8 sent); TRUE in *hasNote
+ * if a note exists (the asm's z flag clear) */
+word SendBringUpNote(optr oself, word row, word column,
+		     SpreadsheetDoubleClickFlags flags, Boolean *hasNote);
+
+/***********************************************************************
+ *		C: Spreadsheet/spreadsheetMethodMove.goc
+ ***********************************************************************/
+
+void MoveActiveCell(optr oself, word row, word column);
+void MoveActiveCellDeselect(optr oself, word row, word column);
+
+/***********************************************************************
+ *		C: Spreadsheet/spreadsheetMethodSelect.goc
+ ***********************************************************************/
+
+/* TRUE if the selection changed */
+Boolean AddAnchoredSelection(optr oself, word r1, word c1, word r2, word c2);
+void ContractSelectionDown(optr oself, word row);
+void ContractSelectionLeft(optr oself, word column);
+void ContractSelectionRight(optr oself, word column);
+void ContractSelectionUp(optr oself, word row);
+void DeselectRange(optr oself);
+Boolean ExtendSelectedRangeNotify(optr oself, word r1, word c1, word r2,
+				  word c2);
+void ExtendSelectionDown(optr oself, word row);
+void ExtendSelectionLeft(optr oself, word column);
+void ExtendSelectionRight(optr oself, word column);
+void ExtendSelectionUp(optr oself, word row);
+void InvertRangeAndActiveCell(optr oself, GStateHandle gstate);
+Boolean SetSelectedRangeNotify(optr oself, word r1, word c1, word r2,
+			       word c2);
+/* MSG_SPREADSHEET_SET_SELECTION as a routine */
+void SpreadsheetSetSelection(optr oself, const SpreadsheetRangeParams *p);
+
+/***********************************************************************
+ *		C: Spreadsheet/spreadsheetScroll.goc
+ ***********************************************************************/
+
+/* the active cell (SSI_active) */
+void KeepActiveCellOnScreen(optr oself);
+void KeepSelectCellOnScreen(optr oself);
+void RecalcViewDocSize(optr oself);
+
+/***********************************************************************
+ *		D: Spreadsheet/spreadsheetExtent.goc
+ ***********************************************************************/
+
+/*
+ * The extent of data cells in (r1,c1)-(r2,c2) (CallRangeExtent: with
+ * the caller's RangeEnumParams, which gets the range searched) or of
+ * the whole sheet; the result in the four words; FALSE (and *r1 = -1)
+ * if there is none.
+ */
+Boolean CallRangeExtent(optr oself, RangeEnumParams *params,
+			SpreadsheetExtentType type, word *r1, word *c1,
+			word *r2, word *c2);
+Boolean CallRangeExtentWholeSheet(optr oself, SpreadsheetExtentType type,
+				  word *r1, word *c1, word *r2, word *c2);
+/* the next/previous cell where "exists" changes, in the current row or
+ * column of the range; *row, *column in: the start, out: the cell */
+void ExtentNextTransitionCellCurCol(optr oself, word *row, word *column,
+				    word r2, word c2);
+void ExtentNextTransitionCellCurRow(optr oself, word *row, word *column,
+				    word r2, word c2);
+void ExtentPrevTransitionCellCurCol(optr oself, word *row, word *column,
+				    word r2, word c2);
+void ExtentPrevTransitionCellCurRow(optr oself, word *row, word *column,
+				    word r2, word c2);
+/* MSG_SPREADSHEET_GET_EXTENT as a routine */
+void SpreadsheetGetExtent(optr oself, SpreadsheetExtentType type,
+			  CellRange *extent);
+
+/***********************************************************************
+ *		D: Spreadsheet/spreadsheetMethodStyle.goc
+ ***********************************************************************/
+
+/* MSG_SPREADSHEET_SET_NUM_FORMAT as a routine */
+void SpreadsheetSetNumFormat(optr oself, word format);
+
+/***********************************************************************
+ *		D: Spreadsheet/spreadsheetNotes.goc
+ ***********************************************************************/
+
+/* MSG_SPREADSHEET_GET_NOTE_FOR_ACTIVE_CELL as a routine: a block of the
+ * note's text (always), *size its length */
+MemHandle SpreadsheetGetNoteForActiveCell(optr oself, word *size);
+
+/***********************************************************************
+ *		D: Spreadsheet/spreadsheetNotify.goc
+ ***********************************************************************/
+
+/* CellAttrs to VisTextCharAttr */
+void ConvertCellAttrsToTextAttrs(const CellAttrs *attrs,
+				 VisTextCharAttr *textAttrs);
+/* send the notifications of flags (0: clear the status events) */
+void SS_SendNotification(optr oself, SpreadsheetNotifyFlags flags);
+void SS_SendNotificationBogusWidth(optr oself);
+void SS_SendNotificationSelectAdd(optr oself);
+void SS_SendNotificationSelectChange(optr oself);
+void SS_SendNullParaAttrNotification(optr oself);
+
+/***********************************************************************
+ *		E: Spreadsheet/spreadsheetRecalc.goc
+ ***********************************************************************/
+
+/* a CellError to a ParserScannerEvaluatorError */
+byte ConvertCellError(byte cellError);
+/* a block with the names the selection uses (directly or not) */
+MemHandle CreateNamePrecedentsListForSelection(optr oself);
+/* the precedents of a cell (vars initialized, EP_flags set); TRUE and a
+ * locked list block in *list if it has some */
+Boolean CreatePrecedentList(optr oself, PCT_vars *vars, word row,
+			    word column, MemHandle *list);
+/* call callback for each dependent of the cell; TRUE (and its *result)
+ * if it aborted */
+typedef Boolean ForeachDependencyCallback(optr oself, word row, word column,
+					  void *data, word *result);
+Boolean ForeachDependency(optr oself, void *cell,
+			  ForeachDependencyCallback *callback, void *data,
+			  word *result);
+void ManualRecalc(optr oself);
+/* recalculate the dependents of a cell (and redraw them); TRUE on error */
+Boolean RecalcDependents(optr oself, word row, word column);
+Boolean RecalcDependentsNoRedraw(optr oself, word row, word column);
+/* vars from SpreadsheetInitCommonParams with PCTV_redrawCallback set */
+Boolean RecalcDependentsWithRedrawCallback(optr oself, PCT_vars *vars,
+					   word row, word column);
+/* recalculate a formula cell, not stored; returns the result
+ * (PCTV_evalBuffer) */
+const ArgumentStackElement *RecalcFormulaCell(optr oself, PCT_vars *vars,
+					      void *cell);
+void ReplaceNameReferences(optr oself, word oldToken, word newToken);
+void UnlockAndDirtyCell(void *cell);
+void UpdateNameDependents(optr oself, PCT_vars *vars, word row, word column);
+
+/***********************************************************************
+ *		E: Spreadsheet/spreadsheetFormulaCell.goc
+ ***********************************************************************/
+
+/* add (remove FALSE) or remove the dependencies of PCTV_row/column */
+void AddRemoveCellDependencies(optr oself, PCT_vars *vars, Boolean remove);
+/* the text of a CellError into buffer; returns the end */
+TCHAR *CalcFormatError(CellError error, TCHAR *buffer);
+/* the same for (row,column), vars initialized with EP_flags */
+void CellAddRemoveDeps(optr oself, PCT_vars *vars, Boolean remove, word row,
+		       word column);
+/* without vars */
+void FormulaCellAddParserRemoveDependencies(optr oself, word row,
+					    word column, Boolean remove);
+/* parse text into a formula cell; TRUE on error: *error, the text range
+ * *errStart..*errEnd */
+Boolean FormulaCellAlloc(optr oself, const TCHAR *text, word length,
+			 word row, word column, byte *error, word *errStart,
+			 word *errEnd);
+/* format the formula's tokens into buffer (bufSize bytes) for the cell
+ * current; returns the length, *bufSize the space left */
+word FormulaCellFormat(optr oself, const byte *formula, TCHAR *buffer,
+		       word *bufSize, const CellReference *current);
+/* the formatted result of a formula (display) cell into buffer; returns
+ * the ReturnType */
+ReturnType FormulaCellGetResult(optr oself, const CellFormula *cell,
+				TCHAR *buffer);
+ReturnType FormulaDisplayCellGetResult(optr oself, const CellFormula *cell,
+				       TCHAR *buffer, word row, word column);
+/* parse cell (or name: NAME_ROW) text, update the dependencies, save,
+ * evaluate; TRUE on error as FormulaCellAlloc */
+Boolean FormulaCellParseText(optr oself, const TCHAR *text, word length,
+			     word row, word column, byte *error,
+			     word *errStart, word *errEnd);
+/* insert count bytes at position into the current formula cell */
+void InsertIntoCurrentCell(optr oself, PCT_vars *vars, word count,
+			   word position);
+/* make the name block of a new file; returns its VM block */
+VMBlockHandle NameInit(VMFileHandle file);
+/* save PCTV_parseBuffer up to end as the cell's formula (type
+ * CT_FORMULA or CT_DISPLAY_FORMULA) */
+void SaveCellFormula(optr oself, PCT_vars *vars, const byte *end,
+		     CellType type);
+/* update dependencies, save the tokens, evaluate and save the result
+ * (SpreadsheetAllocFormulaCellNoGC: without cleaning up the names) */
+void SpreadsheetAllocFormulaCell(optr oself, PCT_vars *vars, const byte *end,
+				 word row, word column);
+void SpreadsheetAllocFormulaCellNoGC(optr oself, PCT_vars *vars,
+				     const byte *end, word row, word column);
+
+/***********************************************************************
+ *		E: Spreadsheet/spreadsheetParse.goc
+ ***********************************************************************/
+
+/* the callback of the parse library for all PCT_vars users (13bj) */
+void ParserCallback(C_CallbackStruct *cs);
+/* the callbacks' work (the public SpreadsheetParse* of ssheet.goh call
+ * these): FALSE or TRUE on error with *error */
+Boolean PC_NameToToken(ParserParameters *params, const TCHAR *text,
+		       word length, word *token, byte *error);
+Boolean PC_CreateCell(DependencyParameters *params, word row, word column,
+		      byte *error);
+Boolean PC_EmptyCell(DependencyParameters *params, word row, word column,
+		     byte *error);
+Boolean PC_DerefCell(EvalParameters *params, word row, byte column,
+		     DerefFlags flags, byte **argStack, byte *opStack,
+		     byte *error);
+/* an empty name cell for the name column; FALSE */
+Boolean CreateNameCellInstance(optr oself, word column);
+/* pop one argument (returns the new argument stack) */
+byte *SpreadsheetPop1Arg(byte *argStack, byte *opStack);
+
+/***********************************************************************
+ *		E: Spreadsheet/spreadsheetFunctions.goc
+ ***********************************************************************/
+
+/* a spreadsheet function (FUNCTION_ID_SPREADSHEET_CELL); TRUE on error,
+ * *error */
+Boolean SpreadsheetCallFunctionHandler(EvalParameters *params, word funcID,
+				       word nArgs, byte *opStack,
+				       byte **argStack, byte *error);
+
+/***********************************************************************
+ *		F: Spreadsheet/spreadsheetNameUtils.goc
+ ***********************************************************************/
+
+void NameListCleanupUndefinedEntries(optr oself);
+/* the name block locked (*mem its handle) */
+byte *NameListLock(optr oself, MemHandle *mem);
+/* in the locked name block: find by name / token (TRUE if found;
+ * *entry the NameStruct or where to insert; *defined the defined
+ * entries before it) */
+Boolean NameListFindByName(byte *block, const TCHAR *name, word length,
+			   NameStruct **entry, word *defined);
+Boolean NameListFindByToken(byte *block, word token, NameStruct **entry,
+			    word *defined);
+NameStruct *NameListGetDefinedEntry(byte *block, word entry);
+word NameListGetNewToken(byte *block);
+/* insert at *entry (the block may move: *block and *entry updated) */
+void NameListInsertEntry(byte **block, NameStruct **entry, MemHandle mem,
+			 const TCHAR *name, word length, word token);
+void NameListRemoveEntry(byte *block, NameStruct *entry, MemHandle mem);
+/* remove a cell's dependency list */
+void SpreadsheetCellNukeDependencies(optr oself, void *cell);
+/* an empty cell without dependencies */
+void SpreadsheetCreateEmptyCell(optr oself, word row, word column);
+
+/***********************************************************************
+ *		F: Spreadsheet/spreadsheetNameList.goc
+ ***********************************************************************/
+
+word NameAddUndefinedEntry(optr oself, const TCHAR *name, word length);
+/* TRUE (and *error) if the name is in the list */
+Boolean NameCheckIfAlreadyUsed(optr oself, const TCHAR *name, word length,
+			       byte *error);
+word NameCountNamesLeft(optr oself);
+/* TRUE if already defined; *token, *entry of the new name */
+Boolean NameDefineEntry(optr oself, const TCHAR *name, word length,
+			word *token, word *entry);
+word NameDefineEntryGivenToken(optr oself, word token);
+NameFlags NameFlagsFromToken(optr oself, word token);
+void NameGetListCounts(optr oself, word *defined, word *undefined);
+word NameGetTokenFromEntry(optr oself, word entry);
+/* the definition locked (*def; unlock with DBUnlock); TRUE and *error
+ * on error */
+Boolean NameLockDefinition(optr oself, word token, void **def, byte *error);
+/* the same with the EvalFlags the asm read from the caller's
+ * EvalParameters (PC_LockName); NameLockDefinition passes 0 */
+Boolean NameLockDefinitionFlags(optr oself, word token, EvalFlags flags,
+				void **def, byte *error);
+void NameMarkUndefined(optr oself, word token);
+void NameRemoveEntry(optr oself, word token);
+word NameRenameEntry(optr oself, word token, const TCHAR *name,
+		     word length);
+/* the name of token into buffer (max characters); returns the end,
+ * *written the characters written */
+TCHAR *NameTextFromToken(optr oself, word token, TCHAR *buffer, word max,
+			 word *written);
+/* TRUE if found: *token, *flags */
+Boolean NameTokenFromText(optr oself, const TCHAR *name, word length,
+			  word *token, NameFlags *flags);
+/* TRUE (not acceptable) or FALSE */
+Boolean NameValidateString(optr oself, const SpreadsheetNameParameters *p);
+
+/***********************************************************************
+ *		F: Spreadsheet/spreadsheetNameMethods.goc
+ ***********************************************************************/
+
+/* MSG_SPREADSHEET_GET_NAME_INFO as a routine */
+void SpreadsheetGetNameInfo(optr oself, SpreadsheetNameParameters *p);
+/* the CommonParameters at the start of vars (CP_cellParams the
+ * instance) and PCTV_spreadsheet; PCTV_params' callback ParserCallback */
+void SpreadsheetInitCommonParams(optr oself, PCT_vars *vars);
+
+/***********************************************************************
+ *		F: Spreadsheet/spreadsheetSpace.goc
+ ***********************************************************************/
+
+/* clear parts of a cell (flags: SpreadsheetClearFlags); *refFlags gets
+ * the RangeEnumFlags; TRUE aborts */
+Boolean ClearCell(optr oself, SpreadsheetClearFlags flags, word row,
+		  word column, void *cell, RangeEnumFlags *refFlags);
+/* recalculate a cell's dependents (a CallRangeEnum per-cell routine) */
+Boolean RecalcCell(CellLocals *locals, word row, word column, void *cell);
+/* SpreadsheetClearRange (ssheet.goh) is the routine of the public
+ * header, with the instance pointer */
+
+/***********************************************************************
+ *		G: Spreadsheet/spreadsheetCutCopy.goc, CutCopyUtils.goc
+ ***********************************************************************/
+
+void CutCopyDoCopy(optr oself, CellLocals *locals, CutCopyStackFrame *ccsf,
+		   SSMetaStruc *ssm);
+/* the size of a cell (an empty cell: sizeof(CellEmpty), not 0) */
+word CutCopyGetCellSize(CellType type, const void *cell);
+void CutCopyRedrawRange(optr oself);
+
+/***********************************************************************
+ *		G: Spreadsheet/spreadsheetTextScrap.goc
+ ***********************************************************************/
+
+void TextCopyInit(optr oself, CutCopyStackFrame *ccsf);
+Boolean TextCopyCell(CellLocals *locals, word row, word column, void *cell);
+void TextCopyFinish(optr oself, CutCopyStackFrame *ccsf, SSMetaStruc *ssm);
+
+/***********************************************************************
+ *		G: Spreadsheet/spreadsheetPaste.goc
+ ***********************************************************************/
+
+/* a new name from the current one at name; returns its length */
+word ConflictGenerateNewName(PasteStackFrame *psf, TCHAR *name);
+/* paste (ClipboardItemFlags); TRUE on error; *sameSheet */
+Boolean PasteCommon(optr oself, ClipboardItemFlags flags,
+		    Boolean *sameSheet);
+/* the next scrap entry into PSF_cell; TRUE if none; *size its data */
+Boolean PasteRetrieveEntry(PasteStackFrame *psf, SSMetaStruc *ssm,
+			   word *size);
+void PasteUnlockSSMetaDataArrayIfEntriesPresent(SSMetaStruc *ssm);
+
+/***********************************************************************
+ *		G: Spreadsheet/spreadsheetPasteName.goc
+ ***********************************************************************/
+
+/* UserStandardDialog with the asm's registers: flags (SDP_type and
+ * SDP_customFlags), the custom string and two arguments */
+word PasteCallUserStandardDialog(word flags, const TCHAR *string,
+				 const TCHAR *arg1, const TCHAR *arg2);
+/* TRUE: use the scrap's name; existing: the name in conflict; string:
+ * a chunk of CutPasteStrings */
+Boolean PasteConflictQueryUser(const TCHAR *existing, optr string);
+/* TRUE on a serious error (PSEE_NOT_ENOUGH_NAME_SPACE) */
+Boolean PasteHandleNameConflicts(optr oself, PasteStackFrame *psf,
+				 SSMetaStruc *ssm);
+/* an error box with a CutPasteStrings chunk and its arguments (NULL:
+ * none) */
+void PasteNameNotifyDB(optr string, const TCHAR *arg1, const TCHAR *arg2);
+
+/***********************************************************************
+ *		G: Spreadsheet/spreadsheetPasteTransTbl.goc
+ ***********************************************************************/
+
+void TransTblAddEntry(TranslationTable *table, word srcToken, word dstToken);
+void TransTblAddFlag(TranslationTable *table, word srcToken, word flag);
+void TransTblCleanUp(PasteStackFrame *psf);
+word TransTblGetFlag(TranslationTable *table, word srcToken);
+void TransTblModifyEntry(TranslationTable *table, word srcToken,
+			 word dstToken);
+/* FALSE and *dstToken if found (the asm's carry clear) */
+Boolean TransTblSearch(TranslationTable *table, word srcToken,
+		       word *dstToken);
+
+/***********************************************************************
+ *		H: Spreadsheet/spreadsheetChart.goc
+ ***********************************************************************/
+
+/* recalculate a chart cell (UPDATE_CHART with new data) */
+void SpreadsheetRecalcChart(optr oself, PCT_vars *vars, CellChart *cell,
+			    word column);
+
+/***********************************************************************
+ *		I: UI/uiUtils.goc, UI/uiWidth.goc
+ ***********************************************************************/
+
+/* TEMP_GEN_CONTROL_INSTANCE's features and child block / tools and
+ * tool block */
+WordFlags SSCGetChildBlockAndFeatures(optr oself, MemHandle *childBlock);
+WordFlags SSCGetToolBlockAndTools(optr oself, MemHandle *toolBlock);
+/* send event (@record SpreadsheetClass::MSG_X(...)) to the
+ * controller's output (GenControlOutputActionEvent; the asm's
+ * SSCSendToSpreadsheet and SSCSendToSpreadsheetStack) */
+void SSCSendToSpreadsheet(optr oself, EventHandle event);
+#define SSCSendToSpreadsheetStack(o, e)	SSCSendToSpreadsheet((o), (e))
+/* SSWC_ObjMessageCall / _Send: plain @call / @send in the C files */
+
+/***********************************************************************
+ *		Interface notes
+ ***********************************************************************/
+
+/*
+ * 1. Instance pointers.  Take SpreadsheetInstOf(oself) at the start of a
+ *    routine and again after anything that may move the object block
+ *    (ssheetInt.goh).  The public C routines of ssheet.goh take a
+ *    SpreadsheetInstance *: they get the optr with SpreadsheetOptrOfInst
+ *    once and call the routines here.
+ * 2. RangeEnum: the cell library's C RangeEnum (13bi) with
+ *    &SSI_cellParams (SpreadsheetCFP); a callback that makes a cell
+ *    stores it in REP_cellData; one that frees cells returns
+ *    REF_CELL_FREED / REF_OTHER_ALLOC_OR_FREE as the asm did in dl.
+ *    Callbacks must not move the object block while RangeEnum holds
+ *    the CellFunctionParameters pointer (no vardata, no LMem
+ *    allocations in it), as the asm kept ds:si.
+ * 3. The parse library: every parse call puts ParserCallback in the
+ *    C structure (CP_callbackPtr, ...) and uses PCT_vars (or a C
+ *    structure at the start of one) as its parameters; ParserCallback
+ *    dispatches on C_callbackType (CT_FUNCTION_TO_TOKEN ...
+ *    CT_SPECIAL_FUNCTION) to the PC_* routines and to the messages the
+ *    subclass handles (MSG_SPREADSHEET_FUNCTION_TO_TOKEN, ...).  The
+ *    public SpreadsheetCellAddRemoveDeps puts the application's callback
+ *    in PCTV_CParseCallback and SpreadsheetDependCallback in the
+ *    structure; SpreadsheetRecalcDependents the application's redraw
+ *    routine in PCTV_CRedrawCallback and SpreadsheetRedrawStub in
+ *    PCTV_redrawCallback (spreadsheetC.goc).
+ * 4. Cells are DOS16 bytes (SSHEET_PACKED): read a FloatNum of a cell
+ *    with memcpy (or through FloatPushNumber of the math library, which
+ *    takes a pointer to 10 bytes and needs no alignment); the formula's
+ *    tokens follow sizeof(CellFormula) (25), a text cell's text
+ *    sizeof(CellText) (12).
+ * 5. The style array: ElementArray routines on the LMem VM block (locked
+ *    with VMLock, chunk STYLE_ARRAY_CHUNK); elements are 41-byte
+ *    CellAttrs; the clipboard has 40 bytes (CellAttrsToDOS16 /
+ *    CellAttrsFromDOS16).
+ * 6. Floats: the math library's FP stack of the thread, as the asm
+ *    (FloatPushNumber, FloatPopNumber, FloatFormatNumber, ...).
+ * 7. Messages to the spreadsheet's subclass and to the controllers: the
+ *    Port32 prototypes of ssheet.goh and sCtrlC.goh (no registers).
+ *    Notifications go out as blocks (sCtrlC.goh's Notify* structures,
+ *    Port32 layout) through MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST and
+ *    MSG_META_GCN_LIST_SEND as the asm.  When the define-name dialog's
+ *    SSDNC_msgToSendBack goes back, the command block is its one
+ *    MemHandle parameter (MSG_DNC_QUERY_NAME_DELETE).
+ * 8. The controllers (UI/) send to the spreadsheet with
+ *    SSCSendToSpreadsheet(oself, @record SpreadsheetClass::MSG_X(...));
+ *    their gadgets' messages have the gadgets' prototypes (sCtrlC.goh).
+ * 9. The chart: build the ChartData block in DOS16 bytes (chart.goh,
+ *    Port32/ABI.md 13bp), VMAttach it, MsgChartBodyCreateChart; the
+ *    CellChart keeps the chart's VM block; UPDATE_CHART(chart, data) on
+ *    recalculation; MSG_CHART_BODY_ATTACH(oself,
+ *    MSG_SPREADSHEET_DELETE_CHART) after every open, detach before
+ *    close; check the range yourself (GetRangeToChart).
+ * 10. Strings: the CutPasteStrings chunks are optrs (@TransferSizeWarning
+ *    ...); lock with MemLock(OptrToHandle(o)) / LMemDeref.
+ */
+
+#endif /* __SSHEETPROTO_GOH */

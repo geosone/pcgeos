@@ -22,6 +22,7 @@ add_subdirectory(Bitmap)
 add_subdirectory(Impex)
 add_subdirectory(GrObj)
 add_subdirectory(Chart)
+add_subdirectory(Spreadsheet)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in
 # C yet; those in C add their own.
@@ -29,7 +30,6 @@ foreach(_art AccPnt ConView IDialC ParentC Pref
              Pref/HPrefCN Pref/Prefbg Pref/Prefint Pref/Prefintl
              Pref/Prefkbd Pref/Preflang Pref/Preflf Pref/Preflink Pref/Preflo
              Pref/Preflvl Pref/Prefmous Pref/Prefos Pref/PrefPntC Pref/Prefsnd
-             Pref/Preftd Pref/Prefts Pref/Prefvid Pref/TweakUI
-             Spreadsheet)
+             Pref/Preftd Pref/Prefts Pref/Prefvid Pref/TweakUI)
   add_subdirectory(${_art}/Art)
 endforeach()

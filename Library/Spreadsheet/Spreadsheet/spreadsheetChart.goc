@@ -1,0 +1,710 @@
+/*
+ * spreadsheetChart.goc -- after spreadsheetChart.asm: charting the
+ * selection (MSG_SPREADSHEET_CHART_RANGE), deleting a chart's cell
+ * (MSG_SPREADSHEET_DELETE_CHART) and updating a chart when its data
+ * changes (SpreadsheetRecalcChart).
+ *
+ * A chart has a cell in CHART_ROW: a CellChart (a CellFormula) with the
+ * formula =ERR(range) whose absolute references make the chart depend on
+ * its range; CF_current holds the chart's VM block handle (a DOS16 word
+ * at offset 13).  The chart data block given to the chart body is the
+ * chart library's ChartData in DOS16 bytes (Port32/ABI.md 13bp): the
+ * header, nRows * nColumns word offsets row first, then per cell a type
+ * byte and its data (nothing, null-terminated text or a 10-byte
+ * FloatNum), unaligned.
+ */
+@include "ssheetInt.goh"
+
+/***********************************************************************
+ *		The chart cell (DOS16 bytes)
+ ***********************************************************************/
+
+/*
+ * The template of the chart cell: the CellChart header, then the tokens
+ * of =ERR(A1:A1) with absolute references (CRC_ABSOLUTE, the range OR'ed
+ * in), padded to a word (the asm's "align 2").
+ */
+#define CHART_TEMPLATE_RANGE_FIRST_CELL		(sizeof(CellChart) + 3)
+#define CHART_TEMPLATE_RANGE_SECOND_CELL \
+	(CHART_TEMPLATE_RANGE_FIRST_CELL + 5 + 2)
+#define CHART_TOKENS_SIZE			18
+#define CHART_CELL_SIZE \
+	((sizeof(CellChart) + CHART_TOKENS_SIZE + 1) & ~1)
+#define CHART_FORMULA_SIZE	(CHART_CELL_SIZE - sizeof(CellChart))
+
+/* the row and column words of a cell token (PT_data at +1) */
+#define TOKEN_CELL_ROW		1
+#define TOKEN_CELL_COLUMN	3
+
+/* CF_current of a CellFormula (the chart's VM block) */
+#define CHART_CELL_VM_BLOCK	offsetof(CellFormula, CF_current)
+
+#define LOW(w)		((byte) ((w) & 0xff))
+#define HIGH(w)		((byte) (((w) >> 8) & 0xff))
+
+static const byte chartCellTemplate[CHART_CELL_SIZE] = {
+    /* CF_common */
+    0, 0, 0, 0,				/* CC_dependencies */
+    CT_CHART,				/* CC_type */
+    0,					/* CC_recalcFlags */
+    LOW(DEFAULT_STYLE_TOKEN), HIGH(DEFAULT_STYLE_TOKEN), /* CC_attrs */
+    0, 0, 0, 0,				/* CC_notes */
+    RT_VALUE,				/* CF_return */
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,	/* CF_current */
+    LOW(CHART_FORMULA_SIZE), HIGH(CHART_FORMULA_SIZE), /* CF_formulaSize */
+    /* the formula */
+    PARSER_TOKEN_FUNCTION, LOW(FUNCTION_ID_ERR), HIGH(FUNCTION_ID_ERR),
+    PARSER_TOKEN_CELL, 0x00, 0x80, 0x00, 0x80,	/* first cell */
+    PARSER_TOKEN_OPERATOR, OP_RANGE_SEPARATOR,
+    PARSER_TOKEN_CELL, 0x00, 0x80, 0x00, 0x80,	/* last cell */
+    PARSER_TOKEN_ARG_END,
+    PARSER_TOKEN_CLOSE_FUNCTION,
+    PARSER_TOKEN_END_OF_EXPRESSION
+    /* (the padding byte: 0) */
+};
+
+/* a DOS16 word at p */
+static word
+GetWordLE(const byte *p)
+{
+    return (word) (p[0] | (p[1] << 8));
+}
+
+static void
+PutWordLE(byte *p, word w)
+{
+    p[0] = LOW(w);
+    p[1] = HIGH(w);
+}
+
+/***********************************************************************
+ *		FindChartCell and its callbacks
+ ***********************************************************************/
+
+/* what FindChartCell's callbacks share (the asm's bp) */
+typedef struct {
+    CRangeEnumParams	FCL_rep;
+    word		FCL_value;	/* in: the callback's data */
+    word		FCL_column;	/* out: the column found */
+} FindChartLocals;
+
+#define FindChartLocalsOf(p) \
+	((FindChartLocals *) (p).RECP_params->REP_locals)
+
+/*
+ * FindPassedChartCB: abort at the chart cell of the chart VM block
+ * FCL_value.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+FindPassedChartCB(RangeEnumCallbackParams p)
+{
+    FindChartLocals *fcl = FindChartLocalsOf(p);
+    const byte *cell = p.RECP_cellData;
+
+    if (GetWordLE(cell + CHART_CELL_VM_BLOCK) == fcl->FCL_value) {
+	fcl->FCL_column = p.RECP_column;
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(TRUE, p.RECP_rangeFlags);
+    }
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+#if _CHARTS
+/*
+ * FindEmptyCellCB: abort at the first cell that does not exist.  (The
+ * asm got "exists" in the carry; with REF_NO_LOCK the C RangeEnum passes
+ * no cell, so the DB item tells.)
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+FindEmptyCellCB(RangeEnumCallbackParams p)
+{
+    FindChartLocals *fcl = FindChartLocalsOf(p);
+    Boolean exists;
+
+    exists = CellGetDBItem(p.RECP_params->REP_cfp, p.RECP_row,
+			   (byte) p.RECP_column) != 0;
+    fcl->FCL_column = p.RECP_column;
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(!exists, p.RECP_rangeFlags);
+}
+#endif
+
+typedef RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+	FindChartCallback(RangeEnumCallbackParams p);
+
+/*
+ * FindChartCell: RangeEnum over CHART_ROW with callback (value its
+ * data); TRUE and *column if the callback aborted (found).
+ */
+static Boolean
+FindChartCell(optr oself, FindChartCallback *callback, word value,
+	      RangeEnumFlags flags, word *column)
+{
+    FindChartLocals fcl;
+    Boolean found;
+
+    memset(&fcl, 0, sizeof(fcl));
+    fcl.FCL_rep.CREP_params.REP_bounds.R_top = CHART_ROW;
+    fcl.FCL_rep.CREP_params.REP_bounds.R_bottom = CHART_ROW;
+    fcl.FCL_rep.CREP_params.REP_bounds.R_left = 0;
+    fcl.FCL_rep.CREP_params.REP_bounds.R_right = LARGEST_COLUMN;
+    fcl.FCL_rep.CREP_params.REP_callback = callback;
+    fcl.FCL_rep.CREP_params.REP_locals = &fcl;
+    fcl.FCL_value = value;		/* starting value */
+    fcl.FCL_column = value;
+    found = RangeEnum(SpreadsheetCFP(oself), &fcl.FCL_rep, flags);
+    *column = fcl.FCL_column;
+    return found;
+}
+
+/***********************************************************************
+ *		SpreadsheetDeleteChartCell
+ ***********************************************************************
+ * Delete the cell of the chart formula in column (its dependencies
+ * first).
+ */
+static void
+SpreadsheetDeleteChartCell(optr oself, word column)
+{
+    FormulaCellAddParserRemoveDependencies(oself, CHART_ROW, column, TRUE);
+    SpreadsheetCellReplaceAll(oself, CHART_ROW, column, NULL, 0);
+}
+
+/***********************************************************************
+ *		SpreadsheetDeleteChart -- MSG_SPREADSHEET_DELETE_CHART
+ ***********************************************************************
+ * The chart body deleted the chart of chartBlock: delete its cell.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_DELETE_CHART
+{
+    word column;
+
+    if (FindChartCell(oself, FindPassedChartCB, chartBlock, 0, &column))
+	SpreadsheetDeleteChartCell(oself, column);
+}
+
+#if _CHARTS
+
+/***********************************************************************
+ *		The chart data block
+ ***********************************************************************/
+
+/*
+ * GetStringSetup: the text without a leading quote (' or ").
+ */
+static const TCHAR *
+GetStringSetup(const TCHAR *text)
+{
+    if (*text == C_SNG_QUOTE || *text == C_QUOTE)
+	text++;				/* skip the initial quote */
+    return text;
+}
+
+/* GetString: the text and its null into buffer; returns the size */
+static word
+GetString(const TCHAR *text, byte *buffer)
+{
+    TCHAR *d = (TCHAR *) buffer;
+
+    text = GetStringSetup(text);
+    do {
+	*d = *text++;
+    } while (*d++ != 0);
+    return (word) ((byte *) d - buffer);
+}
+
+/*
+ * GetFormulaString: count characters of the text and a null; returns
+ * the size (count + 1 characters; the asm returned the characters,
+ * which is the size only in SBCS).  (As the asm, a skipped quote does
+ * not shorten the count: the character after the text is copied too.)
+ */
+static word
+GetFormulaString(const TCHAR *text, word count, byte *buffer)
+{
+    TCHAR *d = (TCHAR *) buffer;
+    word n;
+
+    text = GetStringSetup(text);
+    for (n = count; n; n--)
+	*d++ = *text++;
+    *d = 0;
+    return (word) ((count + 1) * sizeof(TCHAR));
+}
+
+/* GetNumber: the 10-byte FloatNum into buffer */
+static word
+GetNumber(const byte *num, byte *buffer)
+{
+    memcpy(buffer, num, sizeof(FloatNum));
+    return sizeof(FloatNum);
+}
+
+/* the text of an error (CalcFormatError) into buffer; returns its size */
+static word
+GetErrorText(CellError error, byte *buffer)
+{
+    TCHAR *end = CalcFormatError(error, (TCHAR *) buffer);
+
+    return (word) ((byte *) end - buffer);
+}
+
+/*
+ * GetFormulaCell: the result of a formula: a number, its text or the
+ * text of its error.
+ */
+static ChartDataCellType
+GetFormulaCell(const CellFormula *cell, byte *buffer, word *size)
+{
+    const byte *c = (const byte *) cell;
+    word count;
+
+    switch (cell->CF_return) {
+    case RT_VALUE:
+	*size = GetNumber(c + offsetof(CellFormula, CF_current), buffer);
+	return CDCT_NUMBER;
+    case RT_TEXT:
+	/* (RV_TEXT is the size of the text: the characters in SBCS) */
+	count = (word) (cell->CF_current.RV_TEXT / sizeof(TCHAR));
+	*size = GetFormulaString((const TCHAR *)
+				 (c + sizeof(CellFormula) +
+				  cell->CF_formulaSize),
+				 count, buffer);
+	return CDCT_TEXT;
+    case RT_ERROR:
+	*size = GetErrorText(cell->CF_current.RV_ERROR, buffer);
+	return CDCT_TEXT;
+    }
+    /* we shouldn't get here (non-EC: nothing) */
+    EC_ERROR(UNEXPECTED_CELL_DATA_TYPE);
+    *size = 0;
+    return CDCT_EMPTY;
+}
+
+/*
+ * GetCellDataAndSize: the chart type of a cell (NULL: none) and its
+ * data in SCL_buffer; *size the size of the data.
+ */
+static ChartDataCellType
+GetCellDataAndSize(SpreadsheetChartLocals *locals, const void *cell,
+		   word *size)
+{
+    const CellCommon *cc = cell;
+    byte *buffer = locals->SCL_buffer;
+
+    if (cell == NULL) {
+	*size = 0;
+	return CDCT_EMPTY;
+    }
+    switch (cc->CC_type) {
+    case CT_TEXT:
+	*size = GetString((const TCHAR *)
+			  ((const byte *) cell + sizeof(CellText)),
+			  buffer);
+	return CDCT_TEXT;
+    case CT_CONSTANT:
+	*size = GetNumber((const byte *) cell +
+			  offsetof(CellConstant, CC_current), buffer);
+	return CDCT_NUMBER;
+    case CT_FORMULA:
+	return GetFormulaCell(cell, buffer, size);
+    case CT_EMPTY:
+	*size = 0;
+	return CDCT_EMPTY;
+    case CT_DISPLAY_FORMULA:
+	/* a "TYPE" error */
+	*size = GetErrorText(CE_TYPE, buffer);
+	return CDCT_TEXT;
+    default:
+	/* CT_NAME, CT_CHART (GetError: ERROR in both versions) */
+	FatalError(UNEXPECTED_CELL_DATA_TYPE);
+    }
+    *size = 0;
+    return CDCT_EMPTY;
+}
+
+/*
+ * CreateDataCallback: add the cell to the data block (realloc'ed as
+ * needed); abort if it can't grow or would pass 16K.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CreateDataCallback(RangeEnumCallbackParams p)
+{
+    SpreadsheetChartLocals *locals = p.RECP_params->REP_locals;
+    ChartDataCellType type;
+    word size, end, at;
+    byte *block;
+
+    type = GetCellDataAndSize(locals, p.RECP_cellData, &size);
+    at = locals->SCL_nextCellData;
+    end = (word) (at + size);
+    /* bail if we're going to wrap beyond 64K or even 16K */
+    if (end < at || end > 1024 * 16)
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(TRUE, p.RECP_rangeFlags);
+    end++;				/* the type byte */
+    if (end > locals->SCL_blockSize) {
+	/* ReAllocParamBlock: as much as needed, no more */
+	if (!MemReAlloc(locals->SCL_block, end, 0))
+	    return RANGE_ENUM_CALLBACK_RETURN_VALUE(TRUE,
+						    p.RECP_rangeFlags);
+	locals->SCL_blockSize = end;
+    }
+    block = MemLock(locals->SCL_block);
+    block[at] = type;
+    if (size)
+	memcpy(block + at + 1, locals->SCL_buffer, size);
+    end = (word) (at + size + 1);
+    locals->SCL_nextCellData = end;
+    ((ChartData *) block)->CD_endOfData = end;
+    PutWordLE(block + locals->SCL_nextCellPtr, at);
+    locals->SCL_nextCellPtr += sizeof(word);
+    MemUnlock(locals->SCL_block);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/*
+ * CreateChartData: the data block of SCL_enum's bounds, attached to the
+ * document; TRUE on error, else *vmBlock.  (AllocParameterBlock: the
+ * header and the offsets, zeroed.)
+ */
+static Boolean
+CreateChartData(optr oself, SpreadsheetChartLocals *locals,
+		VMBlockHandle *vmBlock)
+{
+    Rectangle *b = &locals->SCL_enum.REP_bounds;
+    word nRows, nColumns, size;
+    ChartData *cd;
+
+    nRows = (word) (b->R_bottom - b->R_top + 1);
+    nColumns = (word) (b->R_right - b->R_left + 1);
+    size = (word) ((word) (nRows * nColumns) * 2 + sizeof(ChartData));
+    locals->SCL_block = MemAlloc(size, HF_DYNAMIC,
+				 HAF_ZERO_INIT | HAF_STANDARD_LOCK);
+    if (!locals->SCL_block)
+	return TRUE;
+    locals->SCL_blockSize = size;
+    cd = MemDeref(locals->SCL_block);
+    cd->CD_endOfData = size;
+    cd->CD_nRows = nRows;
+    cd->CD_nColumns = nColumns;
+    MemUnlock(locals->SCL_block);
+
+    /* the next cell pointer and the data after the table */
+    locals->SCL_nextCellPtr = sizeof(ChartData);
+    locals->SCL_nextCellData =
+	(word) ((word) (nRows * nColumns) * 2 + sizeof(ChartData));
+
+    locals->SCL_enum.REP_callback = CreateDataCallback;
+    locals->SCL_enum.REP_locals = locals;
+    if (RangeEnum(SpreadsheetCFP(oself),
+		  (CRangeEnumParams *) &locals->SCL_enum, REF_ALL_CELLS)) {
+	MemFree(locals->SCL_block);
+	return TRUE;
+    }
+    /* down to the final size (always smaller or the same) */
+    (void) MemReAlloc(locals->SCL_block, locals->SCL_nextCellData, 0);
+    *vmBlock = VMAttach(SpreadsheetInstOf(oself)->SSI_cellParams.CFP_file,
+			0, locals->SCL_block);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		Making a chart
+ ***********************************************************************/
+
+/*
+ * FillInChartCellData: the template with the range OR'ed into its cell
+ * references (FillInChartFormula; the CRC_ABSOLUTE bits stay).
+ */
+static void
+FillInChartCellData(optr oself, const SpreadsheetChartLocals *locals,
+		    byte *data)
+{
+    const Rectangle *b = &locals->SCL_enum.REP_bounds;
+    byte *t;
+
+    ECCheckPointerESDI(data);
+    memcpy(data, chartCellTemplate, CHART_CELL_SIZE);
+    ECCheckInstancePtr(oself);
+    (void) oself;
+    t = data + CHART_TEMPLATE_RANGE_FIRST_CELL;
+    PutWordLE(t + TOKEN_CELL_ROW,
+	      GetWordLE(t + TOKEN_CELL_ROW) | (word) b->R_top);
+    PutWordLE(t + TOKEN_CELL_COLUMN,
+	      GetWordLE(t + TOKEN_CELL_COLUMN) | (word) b->R_left);
+    t = data + CHART_TEMPLATE_RANGE_SECOND_CELL;
+    PutWordLE(t + TOKEN_CELL_ROW,
+	      GetWordLE(t + TOKEN_CELL_ROW) | (word) b->R_bottom);
+    PutWordLE(t + TOKEN_CELL_COLUMN,
+	      GetWordLE(t + TOKEN_CELL_COLUMN) | (word) b->R_right);
+}
+
+/*
+ * AllocChartCell: the chart cell of the range SCL_enum.REP_bounds in
+ * column, and its dependencies.
+ */
+static void
+AllocChartCell(optr oself, const SpreadsheetChartLocals *locals,
+	       word column)
+{
+    byte data[CHART_CELL_SIZE];
+
+    FillInChartCellData(oself, locals, data);
+    SpreadsheetCellReplaceAll(oself, CHART_ROW, column, data,
+			      CHART_CELL_SIZE);
+    FormulaCellAddParserRemoveDependencies(oself, CHART_ROW, column, FALSE);
+}
+
+/*
+ * GetRangeToChart: the extent of the data in the selection; TRUE and
+ * *error (ChartReturnType | SpreadsheetChartReturnType << 8) if there
+ * is none or too much.
+ */
+static Boolean
+GetRangeToChart(optr oself, word *r1, word *c1, word *r2, word *c2,
+		word *error)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    RangeEnumParams reParams;
+
+    *c1 = ssi->SSI_selected.CR_start.CR_column;
+    *r1 = ssi->SSI_selected.CR_start.CR_row;
+    *c2 = ssi->SSI_selected.CR_end.CR_column;
+    *r2 = ssi->SSI_selected.CR_end.CR_row;
+    memset(&reParams, 0, sizeof(reParams));
+    if (!CallRangeExtent(oself, &reParams, SET_NO_EMPTY_CELLS, r1, c1, r2,
+			 c2)) {
+	*error = CRT_OTHER_ERROR | (SCRT_NO_DATA << 8);
+	return TRUE;
+    }
+    /* too many columns (series) or rows (categories)? */
+    if ((word) (*c2 - *c1 + 1) > MAX_SERIES_COUNT) {
+	*error = CRT_TOO_MANY_SERIES;
+	return TRUE;
+    }
+    if ((word) (*r2 - *r1 + 1) > MAX_CATEGORY_COUNT) {
+	*error = CRT_TOO_MANY_CATEGORIES;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* half a window extent: at least min; EC: it fits a word */
+static word
+ChartHalfExtent(sdword low, sdword high, word min)
+{
+    sdword half = (high - low) >> 1;
+
+    EC_ERROR_IF(half >> 16, SPREADSHEET_CHART_TOO_LARGE);
+    if ((word) half < min)
+	return min;
+    return (word) half;
+}
+
+/***********************************************************************
+ *		SpreadsheetChartRange -- MSG_SPREADSHEET_CHART_RANGE
+ ***********************************************************************
+ * Chart the selection: the chart cell, the data block, then the chart
+ * body makes the chart in the lower right quarter of the window.
+ * Returns ChartReturnType (CRT_OTHER_ERROR: SpreadsheetChartReturnType
+ * in the high byte).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CHART_RANGE
+{
+    SpreadsheetChartLocals locals;
+    ChartCreateParameters params;
+    ChartCreateReturnParameters ret;
+    SpreadsheetInstance *ssi;
+    VMBlockHandle data;
+    GStateHandle gstate;
+    RectDWord win;
+    word r1, c1, r2, c2, result;
+    byte *cell;
+
+    SpreadsheetMarkBusy();
+    memset(&locals, 0, sizeof(locals));
+    locals.SCL_type = chartType;
+    /* (ChartVariation: a union of bytes) */
+    locals.SCL_variation.CV_column = chartVariation;
+
+    /* no chart body, no chart! */
+    result = CRT_OTHER_ERROR | (SCRT_INSUFFICIENT_MEMORY << 8);
+    ssi = SpreadsheetInstOf(oself);
+    if (!OptrToChunk(ssi->SSI_chartBody)) {
+	EC_ERROR(SPREADSHEET_NO_CHART_BODY);
+	goto quit;
+    }
+
+    /* a cell to put the chart in */
+    if (!FindChartCell(oself, FindEmptyCellCB, 0,
+		       REF_ALL_CELLS | REF_NO_LOCK, &locals.SCL_cell)) {
+	result = CRT_OTHER_ERROR | (SCRT_TOO_MANY_CHARTS << 8);
+	goto quit;
+    }
+
+    if (GetRangeToChart(oself, &r1, &c1, &r2, &c2, &result))
+	goto quit;
+    locals.SCL_enum.REP_bounds.R_left = (sword) c1;
+    locals.SCL_enum.REP_bounds.R_top = (sword) r1;
+    locals.SCL_enum.REP_bounds.R_right = (sword) c2;
+    locals.SCL_enum.REP_bounds.R_bottom = (sword) r2;
+
+    AllocChartCell(oself, &locals, locals.SCL_cell);
+
+    /* the data block for charting */
+    if (CreateChartData(oself, &locals, &data))
+	goto errorNotEnoughMemory;
+
+    /*
+     * A GState for the window bounds; without one we don't know where
+     * to draw the chart, so bail.
+     */
+    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!gstate) {
+	/* the data block won't be needed */
+	VMFree(SpreadsheetInstOf(oself)->SSI_cellParams.CFP_file, data);
+	goto errorNotEnoughMemory;
+    }
+
+    memset(&params, 0, sizeof(params));
+    params.CCP_data = data;
+    params.CCP_type = locals.SCL_type;
+    params.CCP_variation = locals.SCL_variation;
+    GrGetWinBoundsDWord(gstate, &win);
+    GrDestroyState(gstate);
+
+    /*
+     * The chart in the lower right quarter of the screen: 1/4 the
+     * screen size, unless that is too small, room left for the grobj
+     * handles.
+     */
+    params.CCP_size.P_x = (sword) ChartHalfExtent(win.RD_left, win.RD_right,
+						  DEFAULT_CHART_WIDTH);
+    params.CCP_position.PD_x = win.RD_right - CHART_MARGIN -
+	(sdword) (word) params.CCP_size.P_x;
+    params.CCP_size.P_y = (sword) ChartHalfExtent(win.RD_top, win.RD_bottom,
+						  DEFAULT_CHART_HEIGHT);
+    params.CCP_position.PD_y = win.RD_bottom - CHART_MARGIN -
+	(sdword) (word) params.CCP_size.P_y;
+
+    memset(&ret, 0, sizeof(ret));
+    ssi = SpreadsheetInstOf(oself);
+    MsgChartBodyCreateChart(&ret, ssi->SSI_chartBody, &params);
+    if (ret.CCRP_type != CRT_OK) {
+	result = ret.CCRP_type;
+	goto errorFreeCell;
+    }
+
+    /* the VM block of the new chart into its cell */
+    cell = SpreadsheetCellLock(oself, CHART_ROW, locals.SCL_cell);
+    EC_ERROR_IF(cell == NULL, CELL_DOES_NOT_EXIST);
+    PutWordLE(cell + CHART_CELL_VM_BLOCK, ret.CCRP_chart);
+    SpreadsheetCellDirty(cell);
+    SpreadsheetCellUnlock(cell);
+    result = CRT_OK;
+quit:
+    SpreadsheetMarkNotBusy();
+    return result;
+
+errorNotEnoughMemory:
+    result = CRT_OTHER_ERROR | (SCRT_INSUFFICIENT_MEMORY << 8);
+errorFreeCell:
+    SpreadsheetDeleteChartCell(oself, locals.SCL_cell);
+    goto quit;
+}
+
+/***********************************************************************
+ *		SpreadsheetRecalcChart
+ ***********************************************************************/
+
+/*
+ * FixupChartRecalcRange: the range without its empty rows and columns
+ * around; TRUE if there is no data.
+ */
+static Boolean
+FixupChartRecalcRange(optr oself, Rectangle *range)
+{
+    RangeEnumParams reParams;
+    word r1 = (word) range->R_top, c1 = (word) range->R_left;
+    word r2 = (word) range->R_bottom, c2 = (word) range->R_right;
+
+    memset(&reParams, 0, sizeof(reParams));
+    if (!CallRangeExtent(oself, &reParams, SET_NO_EMPTY_CELLS, &r1, &c1, &r2,
+			 &c2))
+	return TRUE;			/* no data */
+    range->R_top = (sword) r1;
+    range->R_left = (sword) c1;
+    range->R_bottom = (sword) r2;
+    range->R_right = (sword) c2;
+    return FALSE;
+}
+
+/*
+ * The range word of a chart token without CRC_ABSOLUTE; FALSE if it is
+ * bogus (0xffff: the asm bailed out).
+ */
+static Boolean
+CheckAndFixup(const byte *p, sword *value)
+{
+    word w = GetWordLE(p);
+
+    if (w == 0xffff)
+	return FALSE;
+    *value = (sword) (w & ~CRC_ABSOLUTE);
+    return TRUE;
+}
+
+/*
+ * Recalculate a chart cell: the chart gets new data for its range (the
+ * chart body suspended meanwhile); if the range has no data any more,
+ * the chart body deletes its selected grobjs (as the asm).
+ */
+void
+SpreadsheetRecalcChart(optr oself, PCT_vars *vars, CellChart *cell,
+		       word column)
+{
+    SpreadsheetChartLocals locals;
+    const byte *c = (const byte *) cell;
+    Rectangle *b = &locals.SCL_enum.REP_bounds;
+    VMBlockHandle chart, data;
+    optr body;
+
+    (void) vars;
+    (void) column;
+    ECCheckInstancePtr(oself);
+
+    /* no chart body, no chart! */
+    if (!OptrToChunk(SpreadsheetInstOf(oself)->SSI_chartBody))
+	return;
+
+    /* the range from the formula, the high bits cleared */
+    memset(&locals, 0, sizeof(locals));
+    if (!CheckAndFixup(c + CHART_TEMPLATE_RANGE_FIRST_CELL + TOKEN_CELL_ROW,
+		       &b->R_top) ||
+	!CheckAndFixup(c + CHART_TEMPLATE_RANGE_FIRST_CELL +
+		       TOKEN_CELL_COLUMN, &b->R_left) ||
+	!CheckAndFixup(c + CHART_TEMPLATE_RANGE_SECOND_CELL + TOKEN_CELL_ROW,
+		       &b->R_bottom) ||
+	!CheckAndFixup(c + CHART_TEMPLATE_RANGE_SECOND_CELL +
+		       TOKEN_CELL_COLUMN, &b->R_right))
+	return;
+
+    if (FixupChartRecalcRange(oself, b)) {
+	/* noData */
+	body = SpreadsheetInstOf(oself)->SSI_chartBody;
+	@send body::MSG_GB_DELETE_SELECTED_GROBJS();
+	return;
+    }
+
+    /* the chart's VM block (before the RangeEnum, which may move the
+     * cell) */
+    chart = GetWordLE(c + CHART_CELL_VM_BLOCK);
+
+    if (CreateChartData(oself, &locals, &data))
+	return;
+
+    body = SpreadsheetInstOf(oself)->SSI_chartBody;
+    @send body::MSG_META_SUSPEND();
+    @send body::MSG_CHART_BODY_UPDATE_CHART(chart, data);
+    @send ,forceQueue body::MSG_META_UNSUSPEND();
+}
+
+#endif /* _CHARTS */

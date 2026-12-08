@@ -1,0 +1,303 @@
+/*
+ * spreadsheetQuickMoveCopy.goc -- after spreadsheetQuickMoveCopy.asm:
+ * quick move and copy of the selection with the mouse.  The start
+ * (MSG_META_LARGE_START_MOVE_COPY on the selection) copies it into the
+ * quick-transfer item and remembers it as SSI_quickSource; the end
+ * (MSG_META_LARGE_END_MOVE_COPY) pastes the item at the cell under the
+ * mouse; when the transfer concluded as a move
+ * (MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED) the source cells
+ * are cleared (in the same spreadsheet but those of the destination).
+ */
+@include "ssheetInt.goh"
+
+/***********************************************************************
+ *		SpreadsheetGetClickedOnCell
+ ***********************************************************************
+ * The cell under the mouse (the integer parts of its position).
+ */
+static void
+SpreadsheetGetClickedOnCell(optr oself, const LargeMouseData *lmd,
+			    word *row, word *column)
+{
+    PointDWord pos;
+
+    pos.PD_x = lmd->LMD_location.PDF_x.DWF_int;
+    pos.PD_y = lmd->LMD_location.PDF_y.DWF_int;
+    Pos32ToVisCell(oself, &pos, row, column);
+}
+
+/***********************************************************************
+ *		SpreadsheetIsClickInBounds
+ ***********************************************************************
+ * TRUE if (row, column) is NOT in the selection (the asm's carry).
+ */
+static Boolean
+SpreadsheetIsClickInBounds(optr oself, word row, word column)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    return row < ssi->SSI_selected.CR_start.CR_row ||
+	   row > ssi->SSI_selected.CR_end.CR_row ||
+	   column < ssi->SSI_selected.CR_start.CR_column ||
+	   column > ssi->SSI_selected.CR_end.CR_column;
+}
+
+/***********************************************************************
+ *		SpreadsheetStopFeedback
+ ***********************************************************************
+ * End the quick-transfer feedback, if we give it.
+ */
+static void
+SpreadsheetStopFeedback(optr oself)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    if (!(ssi->SSI_flags & SF_DOING_FEEDBACK))
+	return;
+    /*
+     * We have left the view, in case a few MSG_PTRs linger until
+     * MSG_VIS_VUP_ALLOW_GLOBAL_TRANSFER takes effect.
+     */
+    ssi->SSI_flags &= ~SF_IN_VIEW;
+    ClipboardSetQuickTransferFeedback(CQTF_CLEAR, 0);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_flags &= ~SF_DOING_FEEDBACK;
+}
+
+/***********************************************************************
+ *		SpreadsheetStartMoveCopy -- MSG_META_LARGE_START_MOVE_COPY
+ ***********************************************************************
+ * A quick transfer of the selection if the click is in it (a move,
+ * or a copy with the copy key): the copy into the quick-transfer item,
+ * the source remembered.
+ */
+@extern method SpreadsheetClass, MSG_META_LARGE_START_MOVE_COPY
+{
+    CutCopyLocals ccl;
+    SpreadsheetInstance *ssi;
+    word row, column;
+
+    retVal->flags = MRF_PROCESSED;		/* accepted mouse event */
+    ssi = SpreadsheetInstOf(oself);
+    /* not with a quick transfer in progress or outside the selection */
+    if (ssi->SSI_flags & SF_QUICK_TRANS_IN_PROGRESS)
+	goto noGo;
+    SpreadsheetGetClickedOnCell(oself, largeMouseDataStruct, &row, &column);
+    if (SpreadsheetIsClickInBounds(oself, row, column))
+	goto noGo;
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_flags |= SF_QUICK_TRANS_IN_PROGRESS | SF_IN_VIEW;
+    GrabMouse(oself);
+    /* the UI part of the transfer: a move unless the copy key is down */
+    if (ClipboardStartQuickTransfer(
+	    CQTF_NOTIFICATION,
+	    (largeMouseDataStruct->LMD_uiFunctionsActive & UIFA_COPY) ?
+	    CQTF_COPY : CQTF_MOVE,
+	    0, 0, NULL, oself))
+	return;				/* one is already in progress */
+    /* the quick-transfer item */
+    memset(&ccl, 0, sizeof(ccl));
+    ccl.CCL_ccsf.CCSF_copyFlag = (byte) -1;
+    ccl.CCL_ccsf.CCSF_transferItemFlag = CIF_QUICK;
+    CutCopyDoCopy(oself, &ccl.CCL_locals, &ccl.CCL_ccsf, &ccl.CCL_ssm);
+    /* the pointer may wander everywhere for the feedback */
+    @call oself::MSG_VIS_VUP_ALLOW_GLOBAL_TRANSFER();
+    /* the source region */
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_quickSource = ssi->SSI_selected;
+    ssi->SSI_flags |= SF_DOING_FEEDBACK;
+    return;
+
+noGo:
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_flags &= ~SF_QUICK_TRANS_IN_PROGRESS;
+}
+
+/***********************************************************************
+ *		SpreadsheetStopFeedback --
+ *		MSG_META_CONTENT_VIEW_LOST_GADGET_EXCL
+ ***********************************************************************/
+@extern method SpreadsheetClass, MSG_META_CONTENT_VIEW_LOST_GADGET_EXCL
+{
+    (void) viewWindow;
+    SpreadsheetStopFeedback(oself);
+}
+
+/***********************************************************************
+ *		SpreadsheetContentEnter -- MSG_META_CONTENT_ENTER
+ ***********************************************************************/
+@extern method SpreadsheetClass, MSG_META_CONTENT_ENTER
+{
+    (void) view;
+    SpreadsheetInstOf(oself)->SSI_flags |= SF_IN_VIEW;
+}
+
+/***********************************************************************
+ *		SpreadsheetContentLeave -- MSG_META_CONTENT_LEAVE
+ ***********************************************************************/
+@extern method SpreadsheetClass, MSG_META_CONTENT_LEAVE
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    (void) view;
+    ssi->SSI_flags &= ~SF_IN_VIEW;
+    if (ssi->SSI_flags & SF_HAVE_GRAB)
+	ReleaseMouse(oself);
+}
+
+/***********************************************************************
+ *		SpreadsheetEndMoveCopy -- MSG_META_LARGE_END_MOVE_COPY
+ ***********************************************************************
+ * Paste a spreadsheet quick-transfer item at the cell under the mouse
+ * (after a confirmation if it is not the source's place); then end the
+ * transfer: a move (the move key, or by default within the same
+ * spreadsheet), a copy, or nothing.
+ */
+@extern method SpreadsheetClass, MSG_META_LARGE_END_MOVE_COPY
+{
+    SpreadsheetInstance *ssi;
+    ClipboardQueryArgs qa;
+    ClipboardQuickNotifyFlags flags;
+    Boolean sameSheet = FALSE;
+    word row, column;
+
+    retVal->flags = MRF_PROCESSED;		/* accepted mouse event */
+    ReleaseMouse(oself);
+    SpreadsheetStopFeedback(oself);
+    ClipboardQueryItem(CIF_QUICK, &qa);
+    if (qa.CQA_numFormats == 0 ||
+	ClipboardTestItemFormat(qa.CQA_header,
+				FormatIDFromManufacturerAndType(
+				    MANUFACTURER_ID_GEOWORKS,
+				    CIF_SPREADSHEET))) {
+	/* no spreadsheet format */
+	ClipboardDoneWithItem(qa.CQA_header);
+	goto afterNoOp;
+    }
+    ClipboardDoneWithItem(qa.CQA_header);
+    /* the destination: the cell under the mouse */
+    SpreadsheetGetClickedOnCell(oself, largeMouseDataStruct, &row, &column);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_active.CR_row = row;
+    ssi->SSI_active.CR_column = column;
+    ssi->SSI_selected.CR_start.CR_column = column;
+    ssi->SSI_selected.CR_end.CR_column = column;
+    ssi->SSI_selected.CR_start.CR_row = row;
+    ssi->SSI_selected.CR_end.CR_row = row;
+#if GPC_ONLY
+    /* destructive: ask the user */
+    if (ssi->SSI_quickSource.CR_start.CR_row != row ||
+	ssi->SSI_quickSource.CR_start.CR_column != column) {
+	word resp;
+
+	MemLock(OptrToHandle(@QuickPasteConfirm));
+	resp = PasteCallUserStandardDialog(
+	    CDBF_SYSTEM_MODAL |
+	    (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+	    (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET),
+	    LMemDeref(@QuickPasteConfirm), NULL, NULL);
+	MemUnlock(OptrToHandle(@QuickPasteConfirm));
+	if (resp != IC_YES)
+	    goto afterNoOp;
+    }
+#endif
+    if (PasteCommon(oself, CIF_QUICK, &sameSheet)) {
+	/* no operation: the source selected again */
+	ssi = SpreadsheetInstOf(oself);
+	ssi->SSI_selected = ssi->SSI_quickSource;
+	CutCopyRedrawRange(oself);
+	flags = CQNF_NO_OPERATION;
+	goto done;
+    }
+    /* the buttons decide, by default a move within the spreadsheet */
+    if (largeMouseDataStruct->LMD_uiFunctionsActive & UIFA_MOVE)
+	flags = CQNF_MOVE;
+    else if (largeMouseDataStruct->LMD_uiFunctionsActive & UIFA_COPY)
+	flags = CQNF_COPY;
+    else
+	flags = sameSheet ? CQNF_MOVE : CQNF_COPY;
+    CutCopyRedrawRange(oself);
+    goto done;
+
+afterNoOp:
+    flags = CQNF_NO_OPERATION;
+    sameSheet = FALSE;
+done:
+    if (sameSheet)
+	flags |= CQNF_SOURCE_EQUAL_DEST;
+    ClipboardEndQuickTransfer(flags);	/* (clears the item) */
+}
+
+/***********************************************************************
+ *		QuickCopyClearCell
+ ***********************************************************************
+ * The RangeEnum callback clearing the source of a move: in the same
+ * spreadsheet (CL_data1) not the cells of the destination
+ * (SSI_quickSource); a cleared cell's dependents are recalculated.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+QuickCopyClearCell(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    RangeEnumFlags refFlags = 0;
+
+    if (locals->CL_data1 != 0 &&
+	p.RECP_row >= ssi->SSI_quickSource.CR_start.CR_row &&
+	p.RECP_row <= ssi->SSI_quickSource.CR_end.CR_row &&
+	p.RECP_column >= ssi->SSI_quickSource.CR_start.CR_column &&
+	p.RECP_column <= ssi->SSI_quickSource.CR_end.CR_column)
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, 0);
+    (void) ClearCell(oself, SCF_CLEAR_ATTRIBUTES | SCF_CLEAR_DATA,
+		     p.RECP_row, p.RECP_column, p.RECP_cellData, &refFlags);
+    (void) RecalcCell(locals, p.RECP_row, p.RECP_column, p.RECP_cellData);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, refFlags);
+}
+
+/***********************************************************************
+ *		SpreadsheetClearSource
+ ***********************************************************************
+ * Clear the selection's cells (QuickCopyClearCell).
+ */
+static void
+SpreadsheetClearSource(optr oself, CellLocals *locals)
+{
+    locals->CL_params.REP_callback = QuickCopyClearCell;
+    (void) CallRangeEnumSelected(oself, locals, 0);
+}
+
+/***********************************************************************
+ *		SpreadsheetNotifyQuickTransferConcluded --
+ *		MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED
+ ***********************************************************************
+ * After a move the source is cleared (the selection is the source
+ * meanwhile, SSI_quickSource the destination); the transfer is over.
+ */
+@extern method SpreadsheetClass,
+	MSG_META_CLIPBOARD_NOTIFY_QUICK_TRANSFER_CONCLUDED
+{
+    SpreadsheetInstance *ssi;
+    CellLocals locals;
+    CellRange current;
+
+    if (flags & CQNF_MOVE) {
+	/* SSI_selected the source, SSI_quickSource the current region */
+	ssi = SpreadsheetInstOf(oself);
+	current = ssi->SSI_selected;
+	ssi->SSI_selected = ssi->SSI_quickSource;
+	ssi->SSI_quickSource = current;
+	/* clear the source region */
+	memset(&locals, 0, sizeof(locals));
+	locals.CL_styleToken = (word) -1;
+	locals.CL_data1 = (flags & CQNF_SOURCE_EQUAL_DEST) ? (word) -1 : 0;
+	SpreadsheetClearSource(oself, &locals);
+	/* the selection back, redrawn */
+	ssi = SpreadsheetInstOf(oself);
+	ssi->SSI_selected = current;
+	CutCopyRedrawRange(oself);
+    }
+    /* the quick transfer is complete */
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_flags &= ~SF_QUICK_TRANS_IN_PROGRESS;
+}

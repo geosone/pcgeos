@@ -58,7 +58,9 @@ static char *externFile = NULL;
  * as a specific UI's on a generic object: the code adds it).  As
  * <class>:<vardata> (the class as the .ui names it) only on objects of
  * that class: a .ui that gives one class's vardata to an object of
- * another, where esp's number meant something else */
+ * another, where esp's number meant something else; as
+ * <object>:<vardata> only on that object (data C cannot take as it is:
+ * a trigger's action data of bytes) */
 static char *omitVarData[MAX_GOC_OPTIONS];
 /* the .ui file (uic -g: the directory of Esp's "include" in data) */
 static const char *sourceFile = NULL;
@@ -68,7 +70,8 @@ static char *incDirs[MAX_GOC_OPTIONS];
 static int  numIncDirs = 0;
 
 static int
-VarDataOmitted(const char *name, const char *className)
+VarDataOmitted(const char *name, const char *className,
+	       const char *objectName)
 {
     int	i;
 
@@ -81,8 +84,13 @@ VarDataOmitted(const char *name, const char *className)
 		return 1;
 	    }
 	} else if (strcmp(name, colon + 1) == 0 &&
-		   strlen(className) == (size_t)(colon - o) &&
-		   strncmp(className, o, colon - o) == 0) {
+		   ((strlen(className) == (size_t)(colon - o) &&
+		     strncmp(className, o, colon - o) == 0) ||
+		    (objectName != NULL &&
+		     strlen(objectName) == (size_t)(colon - o) &&
+		     strncmp(objectName, o, colon - o) == 0))) {
+	    /* <class>:<vardata> for all objects of the class,
+	     * <object>:<vardata> for the one object */
 	    return 1;
 	}
     }
@@ -731,11 +739,11 @@ EspData(const char *in, int *count, int bytes)
 	}
 	wlen = p - word;
 	if (lastWord != NULL &&
-	    (isdigit((unsigned char)*word) || *word == '"' ||
-	     *word == '\'' || *word == '-' || *word == '(' ||
-	     (*word == '<' && lastComma))) {
-	    /* more operands of the line before (it ended with a comma);
-	     * <...>: more structures of its type */
+	    (lastComma || isdigit((unsigned char)*word) || *word == '"' ||
+	     *word == '\'' || *word == '-' || *word == '(')) {
+	    /* more operands of the line before (it ended with a comma:
+	     * also a name, "word FALSE,\n MSG_X"); <...>: more structures
+	     * of its type */
 	    p = word;
 	    word = lastWord;
 	    wlen = lastWlen;
@@ -1869,7 +1877,8 @@ OutputVarData(Symbol *object)
 	for (hint = hSym->data.symHintList.firstHint;
 	     hint != NullObjectField; hint = hint->next) {
 	    if (VarDataOmitted(hint->data.fieldHintEntry.name->name,
-			       object->data.symObject.class->name)) {
+			       object->data.symObject.class->name,
+			       object->name)) {
 		continue;
 	    } else if (hint->data.fieldHintEntry.data != NULL) {
 		int	n;

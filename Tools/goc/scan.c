@@ -273,6 +273,7 @@ char conditionalLineBuffer[1000];
 
 /* This tells the scanner how to make tokens from input characters */
 LexicalContexts lexContext = LC_NONE;
+Boolean scanSkipAliasSemicolon = FALSE;
 
 
 
@@ -3322,6 +3323,20 @@ ScanNoContext(void)
    * this routine will handle any conditionals.
    */
   SET_VERBATIM(TRUE); SET_CONDITIONAL(TRUE);
+  if (scanSkipAliasSemicolon) {
+      /*
+       * The ';' that ends an @vardataAlias line (and the blanks before
+       * it) are not part of the #define the parser wrote.
+       */
+      scanSkipAliasSemicolon = FALSE;
+      do {
+	  c = PMFInput();
+      } while (c == ' ' || c == '\t');
+      if (c == ';') {
+	  c = PMFInput();
+      }
+      goto next_char;
+  }
   for(;;){
     c = PMFInput();
   next_char:

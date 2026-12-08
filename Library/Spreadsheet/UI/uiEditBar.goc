@@ -1,0 +1,916 @@
+/*
+ * uiEditBar.goc -- after uiEditBar.asm: SSEditBarControlClass, the edit
+ * bar controller: the edit bar with its enter and cancel icons, the
+ * backspace button and the filter selector, the "go to cell" text,
+ * button and dialog; EBCEditBarClass, the edit bar text: focus, and
+ * the keys that enter the data and move on in the spreadsheet.
+ *
+ * _PROTECT_CELL is set: a protected cell disables the edit bar, which
+ * then takes no keys, pastes or text.  SBCS keys (the asm's DBCS table
+ * is not needed).  The EC-only check of CopyDupInfoCommon (called from
+ * the same segment) has no C counterpart.
+ */
+@include "ssheetInt.goh"
+@include "ssheetObjs.goh"
+
+static const GCNListType EBC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_ACTIVE_CELL_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_SPREADSHEET_EDIT_BAR_CHANGE }
+};
+
+static const NotificationType EBC_notifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_ACTIVE_CELL_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_EDIT_BAR_CHANGE }
+};
+
+#define EBC_NUM_TOOLS	6
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo EBC_childList[1];
+/* Careful: in the *opposite* order of the record (bit 0 first) */
+static GenControlFeaturesInfo EBC_featuresList[1];
+static GenControlChildInfo EBC_toolList[EBC_NUM_TOOLS];
+/* Careful: in the *opposite* order of the record (bit 0 first) */
+static GenControlFeaturesInfo EBC_toolFeaturesList[EBC_NUM_TOOLS];
+static GenControlBuildInfo EBC_dupInfo;
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    /* in the order of the tools (bit 0 first) */
+    optr tools[EBC_NUM_TOOLS], names[EBC_NUM_TOOLS];
+    GenControlBuildInfo *d = &EBC_dupInfo;
+    int i;
+
+    if (done)
+	return;
+    done = TRUE;
+    EBC_childList[0].GCCI_object = OptrToChunk(@GotoDB);
+    EBC_childList[0].GCCI_featureMask = SSEBCF_GOTO_CELL;
+    EBC_childList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+
+    EBC_featuresList[0].GCFI_object = OptrToChunk(@GotoDB);
+    EBC_featuresList[0].GCFI_name = @GotoDBName;
+    EBC_featuresList[0].GCFI_flags = 0;
+
+    /* (SSEBCTF_GOTO_CELL ... SSEBCTF_FILTER_SELECTOR are bits 0..5) */
+    tools[0] = @GotoCellEdit;		names[0] = @GotoCellName;
+    tools[1] = @GotoCellButton;		names[1] = @GotoCellButtonName;
+    tools[2] = @EditIcons;		names[2] = @EditIconsName;
+    tools[3] = @EditBar;		names[3] = @EditBarName;
+    tools[4] = @BackspaceButton;	names[4] = @BackspaceButtonName;
+    tools[5] = @FilterSelector;		names[5] = @FilterSelectorName;
+    for (i = 0; i < EBC_NUM_TOOLS; i++) {
+	EBC_toolList[i].GCCI_object = OptrToChunk(tools[i]);
+	EBC_toolList[i].GCCI_featureMask = (WordFlags) (1 << i);
+	EBC_toolList[i].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+	EBC_toolFeaturesList[i].GCFI_object = OptrToChunk(tools[i]);
+	EBC_toolFeaturesList[i].GCFI_name = names[i];
+	EBC_toolFeaturesList[i].GCFI_flags = 0;
+    }
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY |
+		    GCBF_EXPAND_TOOL_WIDTH_TO_FIT_PARENT;
+    d->GCBI_initFileKey = "editbar";
+    d->GCBI_gcnList = EBC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(EBC_gcnList, GCNListType);
+    d->GCBI_notificationList = EBC_notifyTypeList;
+    d->GCBI_notificationCount = ARRAY_LEN(EBC_notifyTypeList,
+					  NotificationType);
+    d->GCBI_controllerName = @EBCName;
+    d->GCBI_dupBlock = OptrToHandle(@GotoDB);
+    d->GCBI_childList = EBC_childList;
+    d->GCBI_childCount = ARRAY_LEN(EBC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = EBC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(EBC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = SSEBC_DEFAULT_FEATURES;
+    d->GCBI_toolBlock = OptrToHandle(@EditBar);
+    d->GCBI_toolList = EBC_toolList;
+    d->GCBI_toolCount = ARRAY_LEN(EBC_toolList, GenControlChildInfo);
+    d->GCBI_toolFeaturesList = EBC_toolFeaturesList;
+    d->GCBI_toolFeaturesCount = ARRAY_LEN(EBC_toolFeaturesList,
+					  GenControlFeaturesInfo);
+    d->GCBI_toolFeatures = SSEBC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/***********************************************************************
+ *		EBCGetInfo		MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method SSEditBarControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    (void) oself;
+    InitTables();
+    *info = EBC_dupInfo;
+}
+
+/***********************************************************************
+ *	EBCTweakDuplicatedToolboxUI
+ *		MSG_GEN_CONTROL_TWEAK_DUPLICATED_TOOLBOX_UI
+ ***********************************************************************
+ * Port32: vardata of the .ui that uic does not carry over, added to
+ * the duplicated tools: the backspace button's action data (the
+ * <Backspace> press for MSG_META_KBD_CHAR: character, CharFlags and
+ * ShiftState, ToggleState and scan code), and the edit bar's context
+ * notifications even when not focused.
+ */
+@extern method SSEditBarControlClass,
+	MSG_GEN_CONTROL_TWEAK_DUPLICATED_TOOLBOX_UI
+{
+    ThreeWordArgs *args;
+
+    (void) pself;
+    @callsuper();
+    (void) ObjLockObjBlock(toolBlock);
+    if (toolboxFeatures & SSEBCTF_BACKSPACE_BUTTON) {
+	args = ObjVarAddData(ConstructOptr(toolBlock,
+					   OptrToChunk(@BackspaceButton)),
+			     ATTR_GEN_TRIGGER_ACTION_THREE_WORDS,
+			     sizeof(ThreeWordArgs));
+	args->foo = C_BS | (CS_CONTROL << 8);
+	args->foo2 = CF_FIRST_PRESS;
+	args->foo3 = 0x0e02;
+    }
+    if (toolboxFeatures & SSEBCTF_EDIT_BAR)
+	(void) ObjVarAddData(ConstructOptr(toolBlock,
+					   OptrToChunk(@EditBar)),
+		ATTR_VIS_TEXT_SEND_CONTEXT_NOTIFICATIONS_EVEN_IF_NOT_FOCUSED,
+		0);
+    MemUnlock(toolBlock);
+}
+
+/***********************************************************************
+ *		Utilities
+ ***********************************************************************/
+static optr
+Obj(MemHandle block, optr obj)
+{
+    return ConstructOptr(block, OptrToChunk(obj));
+}
+
+/* the edit bar user modified? */
+static Boolean
+EBC_CheckModified(MemHandle toolBlock)
+{
+    return @call Obj(toolBlock, @EditBar)::
+	MSG_VIS_TEXT_GET_USER_MODIFIED_STATE();
+}
+
+static void
+EBC_NotModified(MemHandle toolBlock)
+{
+    @call Obj(toolBlock, @EditBar)::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+}
+
+/*
+ * The edit bar text enabled for an unprotected cell, disabled for a
+ * protected one.
+ */
+static void
+EBC_EnableDisable(optr text, const NotifySSheetEditBarChange *n)
+{
+    if (n->NSSEBC_miscData & SSEBCMD_PROTECTION)
+	@call text::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else
+	@call text::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+static void
+EBC_SetText(optr text, const TCHAR *s)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+}
+
+static void
+GetSelection(optr text, VisTextRange *r)
+{
+    @call text::MSG_VIS_TEXT_GET_SELECTION_RANGE(r);
+    EC_ERROR_IF(r->VTR_start > 0xffff || r->VTR_end > 0xffff,
+		VISIBLE_POSITION_TOO_LARGE);
+}
+
+/***********************************************************************
+ *		EBCUpdateUI		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * An active cell change: its reference into the "go to" text, button
+ * and dialog.  An edit bar change: the cell's text into the edit bar,
+ * unless the user is typing there.
+ */
+@extern method SSEditBarControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) pself;
+    (void) oself;
+    (void) manufID;
+    if (changeID == GWNT_SPREADSHEET_EDIT_BAR_CHANGE) {
+	const NotifySSheetEditBarChange *n;
+
+	/*
+	 * Any "Edit Bar" tool?
+	 */
+	if (!(toolboxFeatures & SSEBCTF_EDIT_BAR))
+	    return;
+	/*
+	 * Is the edit bar dirty?  If so, ignore this update
+	 * so we don't obliterate what the user is typing.
+	 */
+	if (EBC_CheckModified(toolBlock))
+	    return;
+	n = MemLock(data);
+	EBC_EnableDisable(Obj(toolBlock, @EditBar), n);
+	EBC_SetText(Obj(toolBlock, @EditBar), n->NSSEBC_text);
+	MemUnlock(data);
+	/*
+	 * Set the edit bar not user modified
+	 */
+	EBC_NotModified(toolBlock);
+	return;
+    }
+    {
+	const NotifySSheetActiveCellChange *n = MemLock(data);
+
+	/*
+	 * Any "Goto" tool?
+	 */
+	if (toolboxFeatures & SSEBCTF_GOTO_CELL)
+	    EBC_SetText(Obj(toolBlock, @GotoCellEdit), n->NSSACC_text);
+	/*
+	 * Any "Goto" button?
+	 */
+	if (toolboxFeatures & SSEBCTF_GOTO_CELL_BUTTON)
+	    (void) @call Obj(toolBlock, @GotoCellButton)::
+		MSG_GEN_REPLACE_VIS_MONIKER_TEXT(n->NSSACC_text, VUM_NOW);
+	/*
+	 * Any "Goto" DB?  (the new cell ref text selected)
+	 */
+	if (features & SSEBCF_GOTO_CELL) {
+	    EBC_SetText(Obj(childBlock, @GotoDBCellEdit), n->NSSACC_text);
+	    @call Obj(childBlock, @GotoDBCellEdit)::MSG_VIS_TEXT_SELECT_ALL();
+	}
+	MemUnlock(data);
+    }
+}
+
+/***********************************************************************
+ *		EBCTextGainedFocus	MSG_META_GAINED_FOCUS_EXCL
+ ***********************************************************************
+ * Our focus state saved; the controller enables the icons.
+ */
+@extern method EBCEditBarClass, MSG_META_GAINED_FOCUS_EXCL
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->EBCI_flags |= SSEBCF_IS_FOCUS;
+    @call ObjBlockGetOutput(OptrToHandle(oself))::
+	MSG_SSEBC_DIS_ENABLE_EDIT_ICONS(MSG_GEN_SET_ENABLED);
+}
+
+/***********************************************************************
+ *		EBCTextLostFocus	MSG_META_LOST_FOCUS_EXCL
+ ***********************************************************************
+ * Our focus state updated; the controller disables the icons.
+ */
+@extern method EBCEditBarClass, MSG_META_LOST_FOCUS_EXCL
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->EBCI_flags &= ~SSEBCF_IS_FOCUS;
+    @call ObjBlockGetOutput(OptrToHandle(oself))::
+	MSG_SSEBC_DIS_ENABLE_EDIT_ICONS(MSG_GEN_SET_NOT_ENABLED);
+}
+
+/***********************************************************************
+ *		EBCTextGetFlags		MSG_EBC_TEXT_EDIT_GET_FLAGS
+ ***********************************************************************/
+@extern method EBCEditBarClass, MSG_EBC_TEXT_EDIT_GET_FLAGS
+{
+    (void) oself;
+    return pself->EBCI_flags;
+}
+
+/***********************************************************************
+ *		Edit bar shortcuts
+ ***********************************************************************
+ * The keys of the edit bar that enter the data: each with its action,
+ * which returns TRUE if it handled the key.
+ */
+/* not physical: ctrl, shift, control set */
+#define EBC_CHAR(ctrl, shift, vc) \
+    ((KeyboardShortcut) (((ctrl) ? KS_CTRL : 0) | \
+			 ((shift) ? KS_SHIFT : 0) | \
+			 (KS_CHAR_SET_CONTROL << 8) | (vc)))
+
+static const KeyboardShortcut EBCKbdShortcuts[] = {
+    EBC_CHAR(0, 0, VC_ESCAPE),		/* <Esc> */
+    EBC_CHAR(0, 0, VC_TAB),		/* <Tab> */
+    EBC_CHAR(0, 1, VC_TAB),		/* <Shift-Tab> */
+    EBC_CHAR(0, 0, VC_ENTER),		/* <Enter> */
+    EBC_CHAR(0, 1, VC_ENTER),		/* <Shift-Enter> */
+    EBC_CHAR(0, 0, VC_UP),		/* <UpArrow> */
+    EBC_CHAR(0, 0, VC_DOWN),		/* <DownArrow> */
+    EBC_CHAR(1, 0, VC_UP),		/* <Ctrl-Up> */
+    EBC_CHAR(1, 0, VC_DOWN),		/* <Ctrl-Down> */
+    EBC_CHAR(1, 0, VC_LEFT),		/* <Ctrl-Left> */
+    EBC_CHAR(1, 0, VC_RIGHT),		/* <Ctrl-Right> */
+    EBC_CHAR(0, 0, VC_PREVIOUS),	/* <PageUp> */
+    EBC_CHAR(0, 0, VC_NEXT),		/* <PageDown> */
+    EBC_CHAR(1, 0, VC_PREVIOUS),	/* <Ctrl-PageUp> */
+    EBC_CHAR(1, 0, VC_NEXT),		/* <Ctrl-PageDown> */
+    EBC_CHAR(0, 0, VC_LEFT),		/* <LeftArrow> */
+    EBC_CHAR(0, 0, VC_RIGHT),		/* <RightArrow> */
+    EBC_CHAR(1, 0, VC_ENTER)		/* <Ctrl><Enter> */
+};
+
+typedef Boolean EBCKbdAction(optr oself, word character, word flags,
+			     word state);
+
+/* the controller cancels the edit */
+static Boolean
+EBCCancel(optr oself, word character, word flags, word state)
+{
+    (void) character; (void) flags; (void) state;
+    @call ObjBlockGetOutput(OptrToHandle(oself))::MSG_SSEBC_CANCEL_DATA();
+    return TRUE;
+}
+
+/* the controller enters the data, then the event goes to the ssheet */
+static Boolean
+EBCEnter(optr oself, EventHandle event)
+{
+    @call ObjBlockGetOutput(OptrToHandle(oself))::
+	MSG_SSEBC_ENTER_DATA(event);
+    return TRUE;
+}
+
+/* the data entered, nothing passed on */
+static Boolean
+EBCEnterNoPass(optr oself, word character, word flags, word state)
+{
+    (void) character; (void) flags; (void) state;
+    return EBCEnter(oself, 0);
+}
+
+/* the data entered, the key passed on to the spreadsheet */
+static Boolean
+EBCEnterAndPass(optr oself, word character, word flags, word state)
+{
+    /*
+     * Record the keyboard event
+     */
+    return EBCEnter(oself,
+	@record SpreadsheetClass::MSG_META_KBD_CHAR(character, flags,
+						    state));
+}
+
+/* at the start of the text: enter and pass, else the text's key */
+static Boolean
+EBCCheckStart(optr oself, word character, word flags, word state)
+{
+    VisTextRange r;
+
+    GetSelection(oself, &r);
+    if ((word) r.VTR_start != 0)
+	return FALSE;
+    return EBCEnterAndPass(oself, character, flags, state);
+}
+
+/* at the end of the text: enter and pass, else the text's key */
+static Boolean
+EBCCheckEnd(optr oself, word character, word flags, word state)
+{
+    VisTextRange r;
+    dword size;
+
+    GetSelection(oself, &r);
+    size = @call oself::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    EC_ERROR_IF(size > 0xffff, VISIBLE_POSITION_TOO_LARGE);
+    if ((word) r.VTR_end != (word) size)
+	return FALSE;
+    return EBCEnterAndPass(oself, character, flags, state);
+}
+
+static EBCKbdAction * const EBCKbdActions[] = {
+    EBCCancel,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCEnterAndPass,
+    EBCCheckStart,
+    EBCCheckEnd,
+    EBCEnterNoPass
+};
+
+typedef char EBCKbdActionsCheck[(ARRAY_LEN(EBCKbdActions, EBCKbdAction *)
+				 == ARRAY_LEN(EBCKbdShortcuts,
+					      KeyboardShortcut)) ? 1 : -1];
+
+/***********************************************************************
+ *		EBCEditKbdChar		MSG_META_KBD_CHAR
+ ***********************************************************************
+ * A control key that is an edit bar shortcut runs its action (presses
+ * only; releases are ignored); anything else goes to the superclass.
+ */
+@extern method EBCEditBarClass, MSG_META_KBD_CHAR
+{
+    word off;
+
+    (void) pself;
+    if ((character >> 8) == CS_CONTROL &&
+	!(flags & (CF_STATE_KEY | CF_TEMP_ACCENT))) {
+	off = FlowCheckKbdShortcut((KeyboardShortcut *) EBCKbdShortcuts,
+		ARRAY_LEN(EBCKbdShortcuts, KeyboardShortcut),
+		character, flags, state);
+	if (off != (word) -1) {
+	    if (flags & CF_RELEASE)
+		return;		/* ignore releases on shortcuts */
+	    if (EBCKbdActions[off / sizeof(KeyboardShortcut)](oself,
+					character, flags, state))
+		return;
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GetBlockText
+ ***********************************************************************
+ * The text of the object in a new block; *length its length.
+ */
+static MemHandle
+GetBlockText(optr text, word *length)
+{
+    MemHandle block;
+
+    block = @call text::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    *length = LocalStringLength(MemLock(block));
+    MemUnlock(block);
+    return block;
+}
+
+/***********************************************************************
+ *		EBCEnterData		MSG_SSEBC_ENTER_DATA
+ ***********************************************************************
+ * The edit bar's text to the spreadsheet (with the event to send after
+ * it); the edit bar not modified.  (The asm's check for no changes is
+ * commented out there: bug 38444.)
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_ENTER_DATA
+{
+    MemHandle tool, text;
+    word length;
+
+    (void) pself;
+    (void) SSCGetToolBlockAndTools(oself, &tool);
+    text = GetBlockText(Obj(tool, @EditBar), &length);
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_ENTER_DATA_WITH_EVENT(
+	    text, length, event));
+    /*
+     * Mark the edit bar as not modified
+     */
+    EBC_NotModified(tool);
+}
+
+/***********************************************************************
+ *		EBCCancelData		MSG_SSEBC_CANCEL_DATA
+ ***********************************************************************
+ * The text not modified (so the notification isn't ignored), and a new
+ * notification forced.
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_CANCEL_DATA
+{
+    MemHandle tool;
+
+    (void) pself;
+    (void) SSCGetToolBlockAndTools(oself, &tool);
+    EBC_NotModified(tool);
+    @call oself::MSG_GEN_RESET();
+}
+
+/***********************************************************************
+ *	EBCInitiateEditBarDB	MSG_SSEBC_INITIATE_GOTO_CELL_DB
+ ***********************************************************************
+ * The "go to cell" dialog (its UI built first if need be).
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_INITIATE_GOTO_CELL_DB
+{
+    MemHandle child;
+    WordFlags features;
+
+    (void) pself;
+    features = SSCGetChildBlockAndFeatures(oself, &child);
+    if (child == 0) {
+	/*
+	 * If no child block yet, build it now
+	 */
+	@call oself::MSG_GEN_CONTROL_GENERATE_UI();
+	features = SSCGetChildBlockAndFeatures(oself, &child);
+    }
+    if (features & SSEBCF_GOTO_CELL)
+	@call Obj(child, @GotoDB)::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *	EBCInitialKeypress	MSG_SSEBC_INITIAL_KEYPRESS
+ ***********************************************************************
+ * The first key typed in the spreadsheet: the edit bar's text selected,
+ * the focus to it, then the key (unless the cell is protected).
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_INITIAL_KEYPRESS
+{
+    MemHandle tool;
+    optr bar;
+
+    (void) pself;
+    if (!(SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR))
+	return;
+    bar = Obj(tool, @EditBar);
+    /*
+     * We don't want to get any keyboard input when the cell is
+     * protected, so ignore the input when the text field is disabled.
+     */
+    if (!@call bar::MSG_GEN_GET_ENABLED())
+	return;
+    @call bar::MSG_VIS_TEXT_SELECT_ALL();
+    @call bar::MSG_META_GRAB_FOCUS_EXCL();
+    @call bar::MSG_META_KBD_CHAR(character, flags, state);
+}
+
+/***********************************************************************
+ *	EBCPassKeypress		MSG_SSEBC_PASS_KEYPRESS
+ ***********************************************************************/
+@extern method SSEditBarControlClass, MSG_SSEBC_PASS_KEYPRESS
+{
+    (void) pself;
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_META_KBD_CHAR(character, flags,
+						    state));
+}
+
+/***********************************************************************
+ *	EBCEnableIcons		MSG_SSEBC_DIS_ENABLE_EDIT_ICONS
+ ***********************************************************************
+ * The icons, backspace button and filter selector (those there are)
+ * enabled or disabled (enableMsg: MSG_GEN_SET_[NOT_]ENABLED).
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_DIS_ENABLE_EDIT_ICONS
+{
+    MemHandle tool;
+    WordFlags tools;
+
+    (void) pself;
+    tools = SSCGetToolBlockAndTools(oself, &tool);
+    if (tools & SSEBCTF_EDIT_ICONS) {
+	@send Obj(tool, @EnterIcon)::{MSG_GEN_SET_ENABLED}(enableMsg)(
+	    VUM_NOW);
+	@send Obj(tool, @CancelIcon)::{MSG_GEN_SET_ENABLED}(enableMsg)(
+	    VUM_NOW);
+    }
+    if (tools & SSEBCTF_BACKSPACE_BUTTON)
+	@send Obj(tool, @BackspaceButton)::{MSG_GEN_SET_ENABLED}(enableMsg)(
+	    VUM_NOW);
+    if (tools & SSEBCTF_FILTER_SELECTOR)
+	@send Obj(tool, @FilterSelector)::{MSG_GEN_SET_ENABLED}(enableMsg)(
+	    VUM_NOW);
+}
+
+/***********************************************************************
+ *		EBCGotoCellDB		MSG_SSEBC_GOTO_CELL_DB
+ ***********************************************************************
+ * The dialog's cell reference: the spreadsheet goes there.
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_GOTO_CELL_DB
+{
+    MemHandle child, text;
+    word length;
+
+    (void) pself;
+    (void) SSCGetChildBlockAndFeatures(oself, &child);
+    text = GetBlockText(Obj(child, @GotoDBCellEdit), &length);
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_GOTO_CELL(text, length));
+}
+
+/***********************************************************************
+ *		EBCGotoCell		MSG_SSEBC_GOTO_CELL
+ ***********************************************************************
+ * The "go to" tool's cell reference: the spreadsheet goes there.
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_GOTO_CELL
+{
+    MemHandle tool, text;
+    word length;
+
+    (void) pself;
+    (void) stateFlags;
+    (void) SSCGetToolBlockAndTools(oself, &tool);
+    text = GetBlockText(Obj(tool, @GotoCellEdit), &length);
+    SSCSendToSpreadsheet(oself,
+	@record SpreadsheetClass::MSG_SPREADSHEET_GOTO_CELL(text, length));
+}
+
+/***********************************************************************
+ *		EBCGetFlags		MSG_SSEBC_GET_FLAGS
+ ***********************************************************************
+ * The edit bar's flags (none without an edit bar).
+ */
+@extern method SSEditBarControlClass, MSG_SSEBC_GET_FLAGS
+{
+    MemHandle tool;
+
+    (void) pself;
+    if (!(SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR))
+	return 0;
+    return @call Obj(tool, @EditBar)::MSG_EBC_TEXT_EDIT_GET_FLAGS();
+}
+
+/***********************************************************************
+ *		SSEBCGrabFocus		MSG_SSEBC_GRAB_FOCUS
+ ***********************************************************************/
+@extern method SSEditBarControlClass, MSG_SSEBC_GRAB_FOCUS
+{
+    MemHandle tool;
+
+    (void) pself;
+    if (SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR)
+	@call Obj(tool, @EditBar)::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *		SSEBCPaste		MSG_META_CLIPBOARD_PASTE
+ ***********************************************************************
+ * The clipboard replaces the edit bar's text (a beep if the cell is
+ * protected).
+ */
+@extern method SSEditBarControlClass, MSG_META_CLIPBOARD_PASTE
+{
+    MemHandle tool;
+    optr bar;
+
+    (void) pself;
+    if (!(SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR))
+	return;
+    bar = Obj(tool, @EditBar);
+    /*
+     * If the EditBar is not-enabled, then don't paste.
+     */
+    if (!@call bar::MSG_GEN_GET_ENABLED()) {
+	UserStandardSound(SST_ERROR);
+	return;
+    }
+    @call bar::MSG_VIS_TEXT_SELECT_ALL();
+    @call bar::MSG_META_CLIPBOARD_PASTE();
+    @call bar::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *	SSEBCNotifiedWithDataBlock	MSG_META_NOTIFY_WITH_DATA_BLOCK
+ ***********************************************************************
+ * GWNT_TEXT_REPLACE_WITH_HWR goes to the edit bar (which gets the
+ * focus); any other notification to the superclass.
+ */
+@extern method SSEditBarControlClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    MemHandle tool;
+    optr bar;
+
+    (void) pself;
+    if (manufID != MANUFACTURER_ID_GEOWORKS ||
+	notificationType != GWNT_TEXT_REPLACE_WITH_HWR) {
+	@callsuper();
+	return;
+    }
+    if (!(SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR))
+	return;
+    bar = Obj(tool, @EditBar);
+    @call bar::MSG_META_NOTIFY_WITH_DATA_BLOCK(manufID, notificationType,
+					       data);
+    @call bar::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *	SSEBCContextNotif	MSG_META_GENERATE_CONTEXT_NOTIFICATION
+ ***********************************************************************
+ * To the edit bar.
+ */
+@extern method SSEditBarControlClass,
+	MSG_META_GENERATE_CONTEXT_NOTIFICATION
+{
+    MemHandle tool;
+
+    (void) pself;
+    if (SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR)
+	@call Obj(tool, @EditBar)::MSG_META_GENERATE_CONTEXT_NOTIFICATION(
+	    position, location, numCharsToGet, replyObj);
+}
+
+/***********************************************************************
+ *	SSEBCDeleteRangeOfChars	MSG_META_DELETE_RANGE_OF_CHARS
+ ***********************************************************************
+ * To the edit bar, which gets the focus.
+ */
+@extern method SSEditBarControlClass, MSG_META_DELETE_RANGE_OF_CHARS
+{
+    MemHandle tool;
+    optr bar;
+
+    (void) pself;
+    if (!(SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR))
+	return;
+    bar = Obj(tool, @EditBar);
+    @call bar::MSG_META_DELETE_RANGE_OF_CHARS(rangeToDelete);
+    @call bar::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *		SSEBCSetNotEnabled	MSG_GEN_SET_NOT_ENABLED
+ ***********************************************************************
+ * The edit bar (if built) not modified, so that the next notification
+ * is not ignored.
+ */
+@extern method SSEditBarControlClass, MSG_GEN_SET_NOT_ENABLED
+{
+    MemHandle tool;
+    WordFlags tools;
+
+    (void) pself;
+    @callsuper();
+    tools = SSCGetToolBlockAndTools(oself, &tool);
+    if (tool != 0 && (tools & SSEBCTF_EDIT_BAR))
+	EBC_NotModified(tool);
+}
+
+/***********************************************************************
+ *		AddCharToEditBar
+ ***********************************************************************
+ * The character (in the text block, resized; then freed) replaces the
+ * edit bar's selection.
+ */
+static void
+AddCharToEditBar(optr bar, MemHandle block, TCHAR c)
+{
+    TCHAR *p;
+
+    /*
+     * Resize the passed block to a reasonable size
+     */
+    (void) MemReAlloc(block, sizeof(word) * 2, HAF_LOCK | HAF_ZERO_INIT);
+    p = MemDeref(block);
+    p[0] = c;
+    p[1] = C_NULL;
+    MemUnlock(block);
+    /*
+     * Replace the selected text (null-terminated); free the block
+     */
+    @call bar::MSG_VIS_TEXT_REPLACE_SELECTION_BLOCK(block, 0);
+    MemFree(block);
+}
+
+/***********************************************************************
+ *		AddOpIfNeeded
+ ***********************************************************************
+ * Before a pasted reference: "=" into an empty edit bar or at its
+ * start; after a ")" or another non-punctuation character an operator
+ * (UIFunctionsActive in the high byte of cursorAndFlags: "," with
+ * UIFA_ADJUST, ":" with UIFA_EXTEND, else "+").
+ */
+static void
+AddOpIfNeeded(optr bar, word cursorAndFlags)
+{
+    MemHandle text;
+    VisTextRange r;
+    word length, start;
+    UIFunctionsActive uifa;
+    TCHAR c;
+
+    /*
+     * Get the length of the current text, if any
+     */
+    text = GetBlockText(bar, &length);
+    if (length == 0) {
+	/* There was no text -- add an "=" */
+	AddCharToEditBar(bar, text, '=');
+	return;
+    }
+    /*
+     * Figure out where the selection is
+     */
+    GetSelection(bar, &r);
+    start = (word) r.VTR_start;
+    if (start == 0) {
+	AddCharToEditBar(bar, text, '=');
+	return;
+    }
+    /*
+     * Get the character before the selection
+     */
+    c = ((const TCHAR *) MemLock(text))[start - 1];
+    MemUnlock(text);
+    /*
+     * Special case ")" -- it needs another operator after it; see if
+     * it is punctuation -- if so, we're done
+     */
+    if (c != ')' && LocalIsPunctuation((byte) c)) {
+	MemFree(text);
+	return;
+    }
+    /*
+     * Figure out what operator to stick in based on the modifiers
+     */
+    uifa = (UIFunctionsActive) (cursorAndFlags >> 8);
+    if (uifa & UIFA_ADJUST)		/* <Ctrl>? */
+	c = ',';
+    else if (uifa & UIFA_EXTEND)	/* <Shift>? */
+	c = ':';
+    else
+	c = '+';			/* default operator "+" */
+    AddCharToEditBar(bar, text, c);
+}
+
+/***********************************************************************
+ *	EBCTextReplaceSelection	MSG_SPREADSHEET_REPLACE_TEXT_SELECTION
+ ***********************************************************************
+ * Text (a reference, a name, a function) into the edit bar at the
+ * selection, an operator first if needed: the new text selected
+ * (cursor low byte > 0) or the cursor that many characters back from
+ * its end; the edit bar user modified.  No text block: only the
+ * latter.  A protected cell: a beep (the block freed).
+ */
+@extern method SSEditBarControlClass, MSG_SPREADSHEET_REPLACE_TEXT_SELECTION
+{
+    MemHandle tool;
+    optr bar;
+    VisTextRange r;
+    sbyte cursor = (sbyte) (cursorAndFlags & 0xff);
+
+    (void) pself;
+    if (!(SSCGetToolBlockAndTools(oself, &tool) & SSEBCTF_EDIT_BAR))
+	return;
+    bar = Obj(tool, @EditBar);
+    if (!@call bar::MSG_GEN_GET_ENABLED()) {
+	if (text != 0)
+	    MemFree(text);
+	UserStandardSound(SST_ERROR);
+	return;
+    }
+    /*
+     * Make sure the edit bar has the focus (it will enable the icons)
+     */
+    @call bar::MSG_META_GRAB_FOCUS_EXCL();
+    if (text != 0) {
+	/*
+	 * An an operator if necessary
+	 */
+	AddOpIfNeeded(bar, cursorAndFlags);
+	/*
+	 * If we want to select the new text, get the range of the old
+	 * selection and adjust it to end at the old start plus the
+	 * length of the new.
+	 */
+	if (cursor > 0) {
+	    word len = length;
+
+	    GetSelection(bar, &r);
+	    if (len == 0) {
+		len = LocalStringLength(MemLock(text));
+		MemUnlock(text);
+	    }
+	    r.VTR_end = (word) ((word) r.VTR_start + len);
+	}
+	/*
+	 * Paste the text; free it
+	 */
+	@call bar::MSG_VIS_TEXT_REPLACE_SELECTION_BLOCK(text, length);
+	MemFree(text);
+	if (cursor <= 0) {
+	    /*
+	     * Adjust the new selection by the appropriate amount
+	     */
+	    GetSelection(bar, &r);
+	    r.VTR_start = (word) ((word) r.VTR_start + cursor);
+	    r.VTR_end = (word) ((word) r.VTR_end + cursor);
+	}
+	/*
+	 * Set the new selection
+	 */
+	@call bar::MSG_VIS_TEXT_SELECT_RANGE(r.VTR_end, r.VTR_start);
+    }
+    /*
+     * Mark the text as user modified
+     */
+    @call bar::MSG_VIS_TEXT_SET_USER_MODIFIED();
+}

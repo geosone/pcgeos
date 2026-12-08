@@ -1,0 +1,274 @@
+/*
+ * spreadsheetNameCtrlInterface.goc -- after
+ * spreadsheetNameCtrlInterface.asm: the messages the name controllers
+ * (define name, choose name) send to the spreadsheet, which answers by
+ * messages to them (there is no MF_CALL from a controller to its
+ * target): the name counts, the names and definitions for the lists and
+ * text objects, adding, changing and deleting names from parameter
+ * blocks.  GPC: MakeAbsolute turns a definition into an absolute
+ * reference when the controller asks for it (SNP_nameFlags 0xff).
+ */
+@include "ssheetInt.goh"
+
+/***********************************************************************
+ *		NameInitDefineNameList / NameInitChooseNameList
+ ***********************************************************************
+ * SYNOPSIS:	Tell the controller the number of defined names
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_INIT_NAME_LIST
+{
+    GetNumNamesInfo info;
+
+    @call oself::MSG_SPREADSHEET_GET_NAME_COUNT(&info);
+    @send nameList::MSG_DNC_UPDATE_UI_WITH_NUM_NAMES(
+	info.GNI_numDefinedNames);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_INIT_CHOOSE_NAME_LIST
+{
+    GetNumNamesInfo info;
+
+    @call oself::MSG_SPREADSHEET_GET_NAME_COUNT(&info);
+    @send nameList::MSG_CNC_UPDATE_UI_WITH_NUM_NAMES(
+	info.GNI_numDefinedNames);
+}
+
+/***********************************************************************
+ *		NameRequestEntryMoniker
+ ***********************************************************************
+ * SYNOPSIS:	The name of a list entry for the list of names
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_NAME_REQUEST_ENTRY_MONIKER
+{
+    SpreadsheetNameParameters locals;
+
+    locals.SNP_listEntry = entry;
+    locals.SNP_flags = NAF_NAME;
+    @call oself::MSG_SPREADSHEET_GET_NAME_INFO(
+	(SpreadsheetNameParams *) &locals);
+    @call nameList::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(
+	locals.SNP_listEntry, locals.SNP_text);
+}
+
+#ifdef GPC
+/***********************************************************************
+ *		MakeAbsolute
+ ***********************************************************************
+ * SYNOPSIS:	Convert the definition to an absolute cell reference or
+ *		range ("$A$1" or "$A$1:$B$2") if SNP_nameFlags is 0xff and
+ *		it evaluates to a range
+ *
+ *	Kept: the column is one letter ('A' + column), and SNP_defLength
+ *	is not changed.
+ */
+typedef union {
+    SpreadsheetParserParams	MAP_parseParams;
+    SpreadsheetEvalParams	MAP_evalParams;
+} MakeAbsoluteParams;
+
+static TCHAR *
+StoreCellRef(TCHAR *p, word row, word column)
+{
+    *p++ = '$';
+    *p++ = (TCHAR) (column + 'A');
+    *p++ = '$';
+    /* the row range is 1->N */
+    p += UtilHex32ToAscii((char *) p, (dword) (word) (row + 1), 0);
+    return p;
+}
+
+static void
+MakeAbsolute(optr oself, SpreadsheetNameParameters *snp)
+{
+    MakeAbsoluteParams params;
+    TCHAR parseBuffer[256];
+    word r1, c1, r2, c2;
+    TCHAR *p;
+
+    if (snp->SNP_nameFlags != 0xff)
+	return;
+    params.MAP_parseParams.SPP_text = (TCHAR *) snp->SNP_definition;
+    params.MAP_parseParams.SPP_expression = (byte *) parseBuffer;
+    params.MAP_parseParams.SPP_exprLength =
+	sizeof(parseBuffer) / sizeof(TCHAR);
+    params.MAP_parseParams.SPP_parserParams.PP_flags = PF_CELLS;
+    if (@call oself::MSG_SPREADSHEET_PARSE_EXPRESSION(
+	    &params.MAP_parseParams) != 0xff)
+	return;
+    /* it parsed: evaluate it */
+    params.MAP_evalParams.SEP_expression = (byte *) parseBuffer;
+    if (@call oself::MSG_SPREADSHEET_EVAL_EXPRESSION(
+	    &params.MAP_evalParams, EF_KEEP_LAST_CELL) != 0xff)
+	return;
+    /* the result must be a range */
+    if (!(params.MAP_evalParams.SEP_result.ASE_type & ESAT_RANGE))
+	return;
+    r1 = params.MAP_evalParams.SEP_result.ASE_data.ESAD_range.
+	ERD_firstCell.CR_row & CRC_VALUE;
+    c1 = params.MAP_evalParams.SEP_result.ASE_data.ESAD_range.
+	ERD_firstCell.CR_column & CRC_VALUE;
+    r2 = params.MAP_evalParams.SEP_result.ASE_data.ESAD_range.
+	ERD_lastCell.CR_row & CRC_VALUE;
+    c2 = params.MAP_evalParams.SEP_result.ASE_data.ESAD_range.
+	ERD_lastCell.CR_column & CRC_VALUE;
+    p = (TCHAR *) snp->SNP_definition;
+    if (r1 != r2 || c1 != c2) {
+	p = StoreCellRef(p, r1, c1);
+	*p++ = ':';
+    }
+    p = StoreCellRef(p, r2, c2);
+    *p = 0;
+}
+#endif
+
+/***********************************************************************
+ *		NameOpWithParamBlock
+ ***********************************************************************
+ * SYNOPSIS:	ADD_NAME (adding) or CHANGE_NAME with the
+ *		SpreadsheetNameParameters of a block (freed); the
+ *		controller gets MSG_DNC_NAME_OP_ERROR on an error, else
+ *		the name controllers are notified
+ */
+static void
+NameOpWithParamBlock(optr oself, optr controller, MemHandle params,
+		     Boolean adding)
+{
+    SpreadsheetNameParameters locals;
+    GetNameInfo info;
+
+    memcpy(&locals, MemLock(params), sizeof(locals));
+#ifdef GPC
+    MakeAbsolute(oself, &locals);
+#endif
+    if (adding)
+	@call oself::MSG_SPREADSHEET_ADD_NAME(&info,
+	    (SpreadsheetNameParams *) &locals);
+    else
+	@call oself::MSG_SPREADSHEET_CHANGE_NAME(&info,
+	    (SpreadsheetNameParams *) &locals);
+    if (info.GNI_entryNum == (word) -1)
+	/* the error is in the asm's dl */
+	@send controller::MSG_DNC_NAME_OP_ERROR(adding ? 0xff : 0,
+	    (byte) info.GNI_numDefinedNames);
+    else
+	SS_SendNotification(oself, adding ? SNF_NAME_CHANGE :
+			    (SNF_NAME_CHANGE | SNF_EDIT_BAR));
+    MemFree(params);
+}
+
+/***********************************************************************
+ *		SpreadsheetAddNameWithParamBlock
+ ***********************************************************************
+ * SYNOPSIS:	Add a name from a block (the controller cannot pass the
+ *		parameters on the stack)
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_ADD_NAME_WITH_PARAM_BLK
+{
+    NameOpWithParamBlock(oself, controller, params, TRUE);
+}
+
+/***********************************************************************
+ *		SpreadsheetChangeNameWithParamBlock
+ ***********************************************************************
+ * SYNOPSIS:	Change a name from a block
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CHANGE_NAME_WITH_PARAM_BLK
+{
+    NameOpWithParamBlock(oself, controller, params, FALSE);
+}
+
+/***********************************************************************
+ *		SpreadsheetUpdateNameDefinition
+ ***********************************************************************
+ * SYNOPSIS:	The definition of a list entry (-1: none) into a text
+ *		object
+ */
+static const TCHAR nullString[] = _TEXT("");
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_NAME_UPDATE_DEFINITION
+{
+    SpreadsheetNameParameters locals;
+
+    if (entry == (word) -1) {
+	@call textObject::MSG_VIS_TEXT_REPLACE_ALL_PTR(nullString, 0);
+	return;
+    }
+    locals.SNP_listEntry = entry;
+    locals.SNP_flags = NAF_DEFINITION;
+    @call oself::MSG_SPREADSHEET_GET_NAME_INFO(
+	(SpreadsheetNameParams *) &locals);
+    @call textObject::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	(const char *) locals.SNP_definition, 0);
+}
+
+/***********************************************************************
+ *		SpreadsheetUpdateName
+ ***********************************************************************
+ * SYNOPSIS:	The name of a list entry into a text object
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_NAME_UPDATE_NAME
+{
+    SpreadsheetNameParameters locals;
+
+    locals.SNP_listEntry = entry;
+    locals.SNP_flags = NAF_NAME;
+    @call oself::MSG_SPREADSHEET_GET_NAME_INFO(
+	(SpreadsheetNameParams *) &locals);
+    @call textObject::MSG_VIS_TEXT_REPLACE_ALL_PTR(locals.SNP_text, 0);
+}
+
+/***********************************************************************
+ *		SpreadsheetDeleteNameWithListEntry
+ ***********************************************************************
+ * SYNOPSIS:	Delete a name given its list entry number
+ *
+ *	The asm left SNP_flags as the stack had it; here 0 (a list
+ *	entry, not a token).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_DELETE_NAME_WITH_LIST_ENTRY
+{
+    SpreadsheetNameParameters locals;
+    GetNameInfo info;
+
+    (void) controller;
+    locals.SNP_listEntry = listEntry;
+    locals.SNP_flags = 0;
+    @call oself::MSG_SPREADSHEET_DELETE_NAME(&info,
+	(SpreadsheetNameParams *) &locals);
+    SS_SendNotification(oself, SNF_NAME_CHANGE);
+}
+
+/***********************************************************************
+ *		SpreadsheetGetNameWithListEntry
+ ***********************************************************************
+ * SYNOPSIS:	The name of SSDNC_listEntry in a new block (SSDNC_dataBlk,
+ *		left locked as the asm did; the controller frees it), and
+ *		SSDNC_msgToSendBack to SSDNC_controllerOD with the command
+ *		block
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GET_NAME_WITH_LIST_ENTRY
+{
+    SpreadsheetNameParameters locals;
+    SSDNCommand *cmd;
+    MemHandle nameBlk;
+    TCHAR *name, *src;
+    optr od;
+    Message msg;
+
+    cmd = MemLock(command);
+    locals.SNP_listEntry = cmd->SSDNC_listEntry;
+    locals.SNP_flags = NAF_NAME;
+    @call oself::MSG_SPREADSHEET_GET_NAME_INFO(
+	(SpreadsheetNameParams *) &locals);
+    nameBlk = MemAlloc(MAX_NAME_LENGTH * sizeof(TCHAR), 0, HAF_LOCK);
+    name = MemDeref(nameBlk);
+    /* the string and its null */
+    src = locals.SNP_text;
+    while ((*name++ = *src++) != 0)
+	;
+    cmd->SSDNC_dataBlk = nameBlk;
+    msg = cmd->SSDNC_msgToSendBack;
+    od = cmd->SSDNC_controllerOD;
+    MemUnlock(command);
+    @send od::{MSG_DNC_QUERY_NAME_DELETE}(msg)(command);
+}

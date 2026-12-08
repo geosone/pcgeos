@@ -1,0 +1,1456 @@
+/*
+ * spreadsheetRecalc.goc -- after spreadsheetRecalc.asm: recalculation:
+ * the cell lists of the dependents (or name precedents) of cells in
+ * the order to compute them, with circularities marked, computing and
+ * saving the results of formula cells, manual recalculation, the name
+ * dependencies and the name list of a selection.
+ *
+ * A cell list is a chain of memory blocks: a CellListHeader, then
+ * CellListEntry items up to CLH_endOfData; a list is named by its last
+ * block.  The first blocks of the child, ancestor and final lists are
+ * cached in the instance (SSI_childList and the others) and made
+ * discardable when free.
+ *
+ * The evaluator's result (RecalcFormulaCell) is the parse library's
+ * DOS16 bytes in PCTV_evalBuffer: the type byte, then the data (an
+ * error code; a string's length word and its characters).  The cells
+ * are DOS16 bytes too (CellFormula packed, the tokens after it).
+ */
+@include "ssheetInt.goh"
+#include <stddef.h>
+
+/* the bits of CellRecalcFlags, and the one a recalculation keeps */
+#define CRF_KEEP		CRF_PROTECTION
+#define CRF_ALL			(CRF_IN_PARENT_LIST | CRF_IN_FINAL_LIST | \
+				 CRF_KEEP)
+#define EC_CHECK_RECALC_FLAGS(cell) \
+	EC_ERROR_IF(((const CellCommon *) (cell))->CC_recalcFlags & ~CRF_ALL, \
+		    SPREADSHEET_ILLEGAL_RECALC_FLAGS_IN_CELL)
+
+/* the tokens of a formula cell */
+#define CF_FORMULA		sizeof(CellFormula)
+
+/* the dependency lists (DB items): DOS16 sizes */
+#define DLH_SIZE		4	/* DependencyListHeader */
+#define DEP_SIZE		3	/* Dependency: row word, column byte */
+/* the precedents block of the evaluator (EP_depHandle) */
+#define DEP_BLOCK_HEADER	2	/* DependencyBlock: DB_size */
+#define DEP_ENTRY_SIZE		9	/* type byte, EvalRangeData */
+/* an illegal entry of a dependency list (-1 without CRC_ABSOLUTE) */
+#define ILLEGAL_DEP_ROW		0x7fff
+
+/* an unaligned DOS16 word */
+#define GetWord(p)	((word) (((const byte *) (p))[0] | \
+				 (((const byte *) (p))[1] << 8)))
+
+/***********************************************************************
+ *		The cell list parameters
+ ***********************************************************************/
+
+struct _CreateCellListParams;
+/* adds the dependents or precedents of a cell to CCLP_childList */
+typedef void MoreCallback(optr oself, struct _CreateCellListParams *p,
+			  void *cell, word row, byte column);
+
+typedef struct _CreateCellListParams {
+    MoreCallback	*CCLP_moreCallback;
+    /* set by CreateCellListFromChildList: the last blocks */
+    MemHandle		CCLP_childList;
+    MemHandle		CCLP_ancestorList;
+    MemHandle		CCLP_finalList;
+    dword		CCLP_count;	/* cells on the final list */
+    CellListEntryFlags	CCLP_flags;
+} CreateCellListParams;
+
+/* the callback of ForeachCellListEntry: TRUE aborts */
+typedef Boolean CellListCallback(optr oself, word row, byte column,
+				 CellListEntryFlags flags, void *data);
+
+typedef struct {
+    CRangeEnumParams	MRV_rangeParams;
+    MemHandle		MRV_tempListHead;	/* first block */
+    MemHandle		MRV_tempListBlock;	/* last block */
+} ManualRecalcVars;
+
+typedef struct {
+    word		RNP_oldToken;
+    word		RNP_newToken;
+    void		*RNP_cell;	/* the cell being changed */
+} ReplaceNameParams;
+
+static MoreCallback AppendDependentsToCellList;
+static MoreCallback AppendNameDependentsToCellList;
+static MoreCallback AppendNamePrecedentsToCellList;
+static CellListCallback RecalcCellListCallback;
+static CellListCallback CreateNameListCallback;
+static CellListCallback UpdateNameCallback;
+static CellListCallback ReplaceNameReferencesCallback;
+static PCTRedrawCallback NoRedrawCallback;
+static PCTRedrawCallback CellRedrawCallback;
+static ForeachDependencyCallback AddDepsCallback;
+
+static void RecalcCellList(optr oself, PCT_vars *vars, MemHandle list,
+			   CellListEntryFlags listFlags,
+			   RecalcLoopFlags initial);
+static void CheckIfLocked(optr oself, word row, word column);
+static void RecalcOneCell(optr oself, PCT_vars *vars, void **cell);
+static void SaveResult(optr oself, PCT_vars *vars, void **cell,
+		       const byte *result);
+static void CompareResultToCell(optr oself, PCT_vars *vars,
+				const void *cell, const byte *result);
+static byte ConvertParserError(byte error);
+static byte *ResizeFormulaResult(optr oself, PCT_vars *vars, void **cell,
+				 ReturnType type, const byte *result);
+static void ManualRecalcSetup(optr oself, ManualRecalcVars *mrv);
+static MemHandle CreateNamePrecedentsList(optr oself, ManualRecalcVars *mrv);
+static CellListEntryFlags CreateCellList(optr oself, word row, word column,
+					 MoreCallback *callback,
+					 MemHandle *list);
+static CellListEntryFlags CreateCellListFromChildList(optr oself,
+						     CreateCellListParams *p,
+						     MemHandle childList);
+static void *LockCell(optr oself, word row, byte column);
+static void MarkCircularities(MemHandle ancestorList, word row,
+			      byte column);
+static MemHandle AllocChildList(optr oself);
+static MemHandle AllocAncestorList(optr oself);
+static MemHandle AllocFinalList(optr oself);
+static MemHandle CheckAndAllocListBlock(MemHandle block);
+static MemHandle AllocEmptyCellList(void);
+static void PushCellListEntry(MemHandle *list, word row, byte column,
+			      CellListEntryFlags flags);
+static Boolean PopCellListEntry(MemHandle *list, word *row, byte *column,
+				CellListEntryFlags *flags);
+static void AddNameToNameList(optr oself, byte column, MemHandle *nameList);
+static void FreeChildList(optr oself);
+static void FreeAncestorList(optr oself);
+static void FreeFinalList(optr oself);
+static void FreeCellList(MemHandle first);
+static Boolean ForeachCellListEntry(optr oself, MemHandle list,
+				   CellListCallback *callback, void *data);
+static Boolean PreviousEntry(MemHandle *block, CellListHeader **header,
+			     word *offset);
+static void UpdateDependenciesFromCell(optr oself, word row, word column,
+				       Boolean remove);
+
+/***********************************************************************
+ *		RecalcDependents
+ ***********************************************************************/
+
+/* recalculate the dependents of a cell, no redraw; TRUE on error */
+Boolean
+RecalcDependentsNoRedraw(optr oself, word row, word column)
+{
+    PCT_vars vars;
+
+    SpreadsheetInitCommonParams(oself, &vars);
+    vars.PCTV_redrawCallback = NoRedrawCallback;
+    return RecalcDependentsWithRedrawCallback(oself, &vars, row, column);
+}
+
+static void
+NoRedrawCallback(optr oself, PCT_vars *vars, word row, word column)
+{
+    (void) oself;
+    (void) vars;
+    (void) row;
+    (void) column;
+}
+
+/* recalculate the dependents of a cell and redraw them (CellRedraw) */
+Boolean
+RecalcDependents(optr oself, word row, word column)
+{
+    PCT_vars vars;
+
+    SpreadsheetInitCommonParams(oself, &vars);
+    vars.PCTV_redrawCallback = CellRedrawCallback;
+    return RecalcDependentsWithRedrawCallback(oself, &vars, row, column);
+}
+
+/* the asm's CellRedrawDXCX as a redraw callback */
+static void
+CellRedrawCallback(optr oself, PCT_vars *vars, word row, word column)
+{
+    (void) vars;
+    CellRedrawDXCX(oself, row, column);
+}
+
+/*
+ * Recalculate the dependents of a cell, redrawn with
+ * PCTV_redrawCallback.  With manual recalculation only the cell itself
+ * (not a name) is computed and redrawn.  (The asm left PCTV_flags as
+ * they were on its stack there: here the first cell, as for the
+ * automatic recalculation.)  Never an error (FALSE).
+ */
+Boolean
+RecalcDependentsWithRedrawCallback(optr oself, PCT_vars *vars, word row,
+				   word column)
+{
+    CommonParameters *cp = &vars->PCTV_params.VP_eval.CE_parameters.EP_common;
+    CellListEntryFlags flags;
+    MemHandle list;
+    void *cell;
+
+    ECCheckInstancePtr(oself);
+    if (!(SpreadsheetInstOf(oself)->SSI_flags & SF_MANUAL_RECALC)) {
+	flags = CreateCellList(oself, row, column,
+			       AppendDependentsToCellList, &list);
+	RecalcCellList(oself, vars, list, flags, RLF_FIRST_CELL);
+	FreeFinalList(oself);
+	return FALSE;
+    }
+    if (row == NAME_ROW)
+	return FALSE;
+    cp->CP_row = row;
+    cp->CP_column = column;
+    vars->PCTV_row = row;
+    vars->PCTV_column = column;
+    vars->PCTV_flags = RLF_FIRST_CELL;
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell) {
+	RecalcOneCell(oself, vars, &cell);
+	SpreadsheetCellUnlock(cell);
+    }
+    vars->PCTV_redrawCallback(oself, vars, row, column);
+    return FALSE;
+}
+
+/*
+ * Recalculate the cells of the list: once, or (circularities with
+ * iteration allowed) up to SSI_circCount times while the values
+ * diverge.  (A count of 0 is 65536 times, as the asm's loop.)
+ */
+static void
+RecalcCellList(optr oself, PCT_vars *vars, MemHandle list,
+	       CellListEntryFlags listFlags, RecalcLoopFlags initial)
+{
+    SpreadsheetInstance *ssi;
+    word count = 1;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    if ((listFlags & CLEF_PART_CIRCULARITY) &&
+	(ssi->SSI_flags & SF_ALLOW_ITERATION))
+	count = ssi->SSI_circCount;
+    vars->PCTV_flags = initial;
+    do {
+	vars->PCTV_flags &= ~RLF_DIVERGED;
+	(void) ForeachCellListEntry(oself, list, RecalcCellListCallback,
+				    vars);
+	if (!(vars->PCTV_flags & RLF_DIVERGED))
+	    break;
+    } while (--count);
+}
+
+/*
+ * Recalculate one cell of the list (data: the PCT_vars) and redraw it
+ * if it changed.  A cell that is gone (replaced by an empty one, the
+ * root of the list) is redrawn; names are not computed; a cell of a
+ * circularity without iteration gets CE_CIRC_DEPEND.  The redraw is
+ * done with the cell still locked.
+ */
+static Boolean
+RecalcCellListCallback(optr oself, word row, byte column,
+		       CellListEntryFlags flags, void *data)
+{
+    PCT_vars *vars = data;
+    CommonParameters *cp = &vars->PCTV_params.VP_eval.CE_parameters.EP_common;
+    CellFormula *cf;
+    void *cell;
+
+    ECCheckInstancePtr(oself);
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (!cell) {
+	vars->PCTV_redrawCallback(oself, vars, row, column);
+	goto quit;
+    }
+    ((CellCommon *) cell)->CC_recalcFlags &= CRF_KEEP;
+    SpreadsheetCellDirty(cell);
+    if (row == NAME_ROW)
+	goto quitUnlock;
+    cp->CP_row = row;
+    cp->CP_column = column;
+    vars->PCTV_row = row;
+    vars->PCTV_column = column;
+    if (!(SpreadsheetInstOf(oself)->SSI_flags & SF_ALLOW_ITERATION) &&
+	(flags & CLEF_PART_CIRCULARITY)) {
+	EC_CHECK_RECALC_FLAGS(cell);
+	cf = cell;
+	if (cf->CF_common.CC_type == CT_FORMULA &&
+	    cf->CF_return == RT_ERROR &&
+	    cf->CF_current.RV_ERROR == CE_CIRC_DEPEND)
+	    goto quitUnlock;
+	(void) ResizeFormulaResult(oself, vars, &cell, RT_ERROR, NULL);
+	cf = cell;
+	cf->CF_current.RV_ERROR = CE_CIRC_DEPEND;
+	SpreadsheetCellDirty(cell);
+    } else {
+	RecalcOneCell(oself, vars, &cell);
+	if (!(vars->PCTV_flags & RLF_CHANGED))
+	    goto quitUnlock;
+    }
+    CheckIfLocked(oself, row, column);
+    vars->PCTV_redrawCallback(oself, vars, row, column);
+quitUnlock:
+    SpreadsheetCellUnlock(cell);
+quit:
+    vars->PCTV_flags &= ~RLF_FIRST_CELL;
+    return FALSE;
+}
+
+/*
+ * A changed cell in the locked area (above or left of the document
+ * origin) is not redrawn by the callback: tell ourselves
+ * (MSG_SPREADSHEET_LOCKED_CELL_RECALC, handled by the application).
+ */
+static void
+CheckIfLocked(optr oself, word row, word column)
+{
+    SpreadsheetDocOrigin *sdo;
+
+    sdo = ObjVarFindData(oself, TEMP_SPREADSHEET_DOC_ORIGIN);
+    if (!sdo)
+	return;
+    if (row < sdo->SDO_rowCol.CR_row || column < sdo->SDO_rowCol.CR_column)
+	@call oself::MSG_SPREADSHEET_LOCKED_CELL_RECALC(row, column);
+}
+
+/***********************************************************************
+ *		Computing a cell
+ ***********************************************************************/
+
+/*
+ * Recalculate the cell PCTV_row/PCTV_column (*cell locked; it may
+ * move): a chart, a formula (RLF_CHANGED, RLF_DIVERGED as found), or
+ * another cell (changed if the first cell or a display formula).
+ */
+static void
+RecalcOneCell(optr oself, PCT_vars *vars, void **cell)
+{
+    const CellCommon *cc;
+
+    ECCheckInstancePtr(oself);
+    if (vars->PCTV_row == CHART_ROW) {
+	/* (a chart has no dependents: RLF_CHANGED stays) */
+	SpreadsheetRecalcChart(oself, vars, *cell, vars->PCTV_column);
+	return;
+    }
+    cc = *cell;
+    EC_CHECK_RECALC_FLAGS(cc);
+    if (cc->CC_type == CT_FORMULA) {
+	SaveResult(oself, vars, cell,
+		   (const byte *) RecalcFormulaCell(oself, vars, *cell));
+	return;
+    }
+    vars->PCTV_flags &= ~RLF_CHANGED;
+    if ((vars->PCTV_flags & RLF_FIRST_CELL) ||
+	cc->CC_type == CT_DISPLAY_FORMULA)
+	vars->PCTV_flags |= RLF_CHANGED;
+}
+
+/*
+ * Evaluate a formula cell (CP_row/CP_column set), not stored: the
+ * result, the DOS16 bytes at PCTV_evalBuffer (a number on the FP
+ * stack).  An error of the parser becomes a CellError; a serious one
+ * (too complex, names nested too deep) CE_TOO_COMPLEX.
+ */
+const ArgumentStackElement *
+RecalcFormulaCell(optr oself, PCT_vars *vars, void *cell)
+{
+    CEvalStruct *es = &vars->PCTV_params.VP_eval;
+    byte scratch[PARSE_TEXT_BUFFER_SIZE];
+    byte *res = vars->PCTV_evalBuffer;
+
+    (void) oself;
+    ECCheckInstancePtr(oself);
+    es->CE_parameters.EP_flags = 0;
+    if (ParserEvalExpression((byte *) cell + CF_FORMULA, scratch, res,
+			     PARSE_TEXT_BUFFER_SIZE, es)) {
+	res[0] = ESAT_ERROR;
+	res[1] = CE_TOO_COMPLEX;
+    } else if (res[0] & ESAT_ERROR) {
+	res[1] = ConvertParserError(res[1]);
+    }
+    return (const ArgumentStackElement *) res;
+}
+
+/*
+ * Save the result into the formula cell if it changed (the number off
+ * the FP stack); *cell may move.
+ */
+static void
+SaveResult(optr oself, PCT_vars *vars, void **cell, const byte *result)
+{
+    byte *data;
+    byte code;
+    word length;
+    FloatNum num;
+
+    ECCheckInstancePtr(oself);
+    CompareResultToCell(oself, vars, *cell, result);
+    if (!(vars->PCTV_flags & RLF_CHANGED))
+	return;
+    if (result[0] & ESAT_ERROR) {
+	code = result[1];
+	goto saveError;
+    } else if (result[0] & ESAT_NUMBER) {
+	data = ResizeFormulaResult(oself, vars, cell, RT_VALUE, result);
+	FloatPopNumber(&num);
+	memcpy(data, &num, sizeof(num));
+    } else if (result[0] & ESAT_STRING) {
+	data = ResizeFormulaResult(oself, vars, cell, RT_TEXT, result);
+	length = GetWord(result + 1);
+	((CellFormula *) *cell)->CF_current.RV_TEXT =
+	    (word) (length * sizeof(TCHAR));
+	memcpy(data, result + 3, length * sizeof(TCHAR));
+    } else {
+	code = CE_TYPE;
+saveError:
+	(void) ResizeFormulaResult(oself, vars, cell, RT_ERROR, result);
+	((CellFormula *) *cell)->CF_current.RV_ERROR = code;
+    }
+    SpreadsheetCellDirty(*cell);
+}
+
+/*
+ * RLF_CHANGED if the result differs from the cell's (always for the
+ * first cell), RLF_DIVERGED too if the type differs or (iterating) a
+ * number changed by more than SSI_converge.  A number that did not
+ * change is dropped from the FP stack.
+ */
+static void
+CompareResultToCell(optr oself, PCT_vars *vars, const void *cell,
+		    const byte *result)
+{
+    const CellFormula *cf = cell;
+    const byte *p = cell;
+    FloatNum old, converge;
+    ReturnType rt;
+    word length, oldLength;
+
+    ECCheckInstancePtr(oself);
+    if (vars->PCTV_flags & RLF_FIRST_CELL)
+	goto changed;
+    vars->PCTV_flags &= ~RLF_CHANGED;
+    EC_CHECK_RECALC_FLAGS(cell);
+    if (cf->CF_common.CC_type != CT_FORMULA)
+	goto diverged;
+    if (result[0] & ESAT_ERROR)
+	rt = RT_ERROR;
+    else if (result[0] & ESAT_NUMBER)
+	rt = RT_VALUE;
+    else if (result[0] & ESAT_STRING)
+	rt = RT_TEXT;
+    else
+	goto diverged;
+    if (rt != cf->CF_return)
+	goto diverged;
+    if (rt == RT_ERROR) {
+	if (result[1] != cf->CF_current.RV_ERROR)
+	    goto diverged;
+	return;
+    }
+    if (rt == RT_TEXT) {
+	length = GetWord(result + 1);
+	oldLength = cf->CF_current.RV_TEXT;
+#ifdef DO_DBCS
+	EC_ERROR_IF(oldLength & 1, CELL_DATA_STRING_ODDSIZE);
+	oldLength >>= 1;
+#endif
+	if (length != oldLength)
+	    goto diverged;
+	if (memcmp(p + CF_FORMULA + cf->CF_formulaSize, result + 3,
+		   length * sizeof(TCHAR)))
+	    goto diverged;
+	return;
+    }
+    /* a number: the new one on the FP stack */
+    memcpy(&old, p + offsetof(CellFormula, CF_current), sizeof(old));
+    if (FloatCompESDI(&old) == 0) {
+	FloatDrop();
+	return;
+    }
+    if (!(SpreadsheetInstOf(oself)->SSI_flags & SF_ALLOW_ITERATION))
+	goto changed;
+    /* |new - old| against the convergence value */
+    FloatDup();
+    FloatPushNumber(&old);
+    FloatSub();
+    FloatAbs();
+    converge = SpreadsheetInstOf(oself)->SSI_converge;
+    FloatPushNumber(&converge);
+    if (FloatCompAndDrop() <= 0)
+	goto changed;
+diverged:
+    vars->PCTV_flags |= RLF_DIVERGED;
+changed:
+    vars->PCTV_flags |= RLF_CHANGED;
+}
+
+/* the parser's errors and the cell errors (parallel tables) */
+static const byte parserErrorTable[] = {
+    PSEE_OUT_OF_STACK_SPACE,
+    PSEE_NESTING_TOO_DEEP,
+    PSEE_ROW_OUT_OF_RANGE,
+    PSEE_COLUMN_OUT_OF_RANGE,
+    PSEE_FUNCTION_NO_LONGER_EXISTS,
+    PSEE_UNDEFINED_NAME,
+    PSEE_BAD_ARG_COUNT,
+    PSEE_WRONG_TYPE,
+    PSEE_DIVIDE_BY_ZERO,
+    PSEE_CIRCULAR_REF,
+    PSEE_GEN_ERR,
+    PSEE_NA,
+    PSEE_FLOAT_POS_INFINITY,
+    PSEE_FLOAT_NEG_INFINITY,
+    PSEE_FLOAT_GEN_ERR,
+    PSEE_CIRCULAR_DEP,
+    PSEE_CIRC_NAME_REF,
+    PSEE_NUMBER_OUT_OF_RANGE
+};
+
+static const byte cellErrorTable[] = {
+    CE_TOO_COMPLEX,
+    CE_TOO_COMPLEX,
+    CE_REF_OUT_OF_RANGE,
+    CE_REF_OUT_OF_RANGE,
+    CE_NAME,
+    CE_NAME,
+    CE_ARG_COUNT,
+    CE_TYPE,
+    CE_DIVIDE_BY_ZERO,
+    CE_CIRCULAR_REF,
+    CE_GEN_ERR,
+    CE_NA,
+    CE_FLOAT_POS_INF,
+    CE_FLOAT_NEG_INF,
+    CE_FLOAT_GEN_ERR,
+    CE_CIRC_DEPEND,
+    CE_CIRC_NAME_REF,
+    CE_NUM_OUT_OF_RANGE
+};
+
+#define NUM_ERRORS	(sizeof(parserErrorTable))
+_Static_assert(sizeof(cellErrorTable) == sizeof(parserErrorTable),
+	       "parallel error tables");
+
+/*
+ * The index of error in table (the asm's repne scasb: the first match;
+ * the last entry if there is none, after the EC fatal error).
+ */
+static word
+FindError(const byte *table, byte error)
+{
+    word i;
+
+    for (i = 0; i < NUM_ERRORS; i++)
+	if (table[i] == error)
+	    return i;
+    EC_ERROR(PARSER_ERROR_NOT_FOUND);
+    return NUM_ERRORS - 1;
+}
+
+/* a parser error as a CellError */
+static byte
+ConvertParserError(byte error)
+{
+    return cellErrorTable[FindError(parserErrorTable, error)];
+}
+
+/* a CellError as a parser error */
+byte
+ConvertCellError(byte cellError)
+{
+    return parserErrorTable[FindError(cellErrorTable, cellError)];
+}
+
+/*
+ * Make room in the formula cell *cell for a result of the type (the
+ * text of result for RT_TEXT, after the formula) and store the type
+ * (the cell is not dirtied); *cell may move.  Returns where the data
+ * goes.
+ */
+static byte *
+ResizeFormulaResult(optr oself, PCT_vars *vars, void **cell,
+		    ReturnType type, const byte *result)
+{
+    CellFormula *cf = *cell;
+    word delta = 0, pos;
+
+    ECCheckInstancePtr(oself);
+    if (type == RT_TEXT)
+	delta = (word) (GetWord(result + 1) * sizeof(TCHAR));
+    if (cf->CF_return == RT_TEXT) {
+	delta = (word) (delta - cf->CF_current.RV_TEXT);
+#ifdef DO_DBCS
+	EC_ERROR_IF(delta & 1, CELL_DATA_STRING_ODDSIZE);
+#endif
+    }
+    pos = (word) (CF_FORMULA + cf->CF_formulaSize);
+    if (delta) {
+	SpreadsheetCellUnlock(cf);
+	InsertIntoCurrentCell(oself, vars, delta, pos);
+	cf = SpreadsheetCellLock(oself, vars->PCTV_row, vars->PCTV_column);
+	*cell = cf;
+    }
+    cf->CF_return = type;
+    if (type == RT_TEXT)
+	return (byte *) cf + pos;
+    return (byte *) cf + offsetof(CellFormula, CF_current);
+}
+
+/***********************************************************************
+ *		ManualRecalc
+ ***********************************************************************/
+
+/* recalculate all the cells with data (and their dependents) */
+void
+ManualRecalc(optr oself)
+{
+    ManualRecalcVars mrv;
+    CreateCellListParams p;
+    CellListEntryFlags flags;
+    PCT_vars vars;
+
+    ECCheckInstancePtr(oself);
+    memset(&mrv, 0, sizeof(mrv));
+    CellGetExtent(SpreadsheetCFP(oself), &mrv.MRV_rangeParams.CREP_params);
+    if (mrv.MRV_rangeParams.CREP_params.REP_bounds.R_top == -1)
+	return;
+    ManualRecalcSetup(oself, &mrv);
+    p.CCLP_moreCallback = AppendDependentsToCellList;
+    flags = CreateCellListFromChildList(oself, &p, mrv.MRV_tempListBlock);
+    SpreadsheetInitCommonParams(oself, &vars);
+    vars.PCTV_redrawCallback = CellRedrawCallback;
+    RecalcCellList(oself, &vars, p.CCLP_finalList, flags, 0);
+    FreeFinalList(oself);
+}
+
+/* each cell with data (no flags) onto the list (MRV_tempListBlock) */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+MRCallback(RangeEnumCallbackParams p)
+{
+    ManualRecalcVars *mrv = p.RECP_params->REP_locals;
+
+    PushCellListEntry(&mrv->MRV_tempListBlock, p.RECP_row,
+		      (byte) p.RECP_column, 0);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/*
+ * A child list with the cells with data of REP_bounds
+ * (MRV_tempListHead, MRV_tempListBlock its last block).
+ */
+static void
+ManualRecalcSetup(optr oself, ManualRecalcVars *mrv)
+{
+    mrv->MRV_tempListHead = mrv->MRV_tempListBlock = AllocChildList(oself);
+    mrv->MRV_rangeParams.CREP_params.REP_callback = MRCallback;
+    mrv->MRV_rangeParams.CREP_params.REP_locals = mrv;
+    (void) RangeEnum(SpreadsheetCFP(oself), &mrv->MRV_rangeParams,
+		     REF_NO_LOCK);
+}
+
+/***********************************************************************
+ *		ForeachDependency
+ ***********************************************************************/
+
+/*
+ * Call back for each dependent of the cell (its dependency list): the
+ * list items first to last, the entries of each last to first (so the
+ * last call is for the first dependent); entries of an illegal row
+ * (0x7fff, see UpdateRefOrRep) are skipped.  TRUE if the callback
+ * aborted (*result as it set it).
+ */
+Boolean
+ForeachDependency(optr oself, void *cell, ForeachDependencyCallback *callback,
+		  void *data, word *result)
+{
+    VMFileHandle file;
+    DBGroupAndItem gi;
+    optr ref;
+    byte *p;
+    word off, row;
+    byte column;
+
+    ECCheckInstancePtr(oself);
+    EC_CHECK_RECALC_FLAGS(cell);
+    file = SpreadsheetCFP(oself)->CFP_file;
+    gi = ((const CellCommon *) cell)->CC_dependencies;
+    while (DBGroupFromGroupAndItem(gi)) {
+	(void) DBLockGetRefUngrouped(file, gi, &ref);
+	off = LMemGetChunkSize(ref);
+	while (off > DLH_SIZE) {
+	    off = (word) (off - DEP_SIZE);
+	    /* (the callback may move the item: by its chunk) */
+	    p = LMemDeref(ref);
+	    row = GetWord(p + off);
+	    column = p[off + 2];
+	    if (row == ILLEGAL_DEP_ROW)
+		continue;
+	    if (callback(oself, row, column, data, result)) {
+		DBUnlock(LMemDeref(ref));
+		return TRUE;
+	    }
+	}
+	p = LMemDeref(ref);
+	gi = DBCombineGroupAndItem(GetWord(p + 2), GetWord(p));
+	DBUnlock(p);
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		Cell lists
+ ***********************************************************************/
+
+/*
+ * The cell list for (row, column): the cell, then (callback) its
+ * dependents or precedents, in the order to compute them.  *list the
+ * last block of the final list; returns the cumulative flags
+ * (CLEF_PART_CIRCULARITY).  The cells get CRF_IN_FINAL_LIST, which the
+ * caller clears (usually in the callback of ForeachCellListEntry).
+ */
+static CellListEntryFlags
+CreateCellList(optr oself, word row, word column, MoreCallback *callback,
+	       MemHandle *list)
+{
+    CreateCellListParams p;
+    CellListEntryFlags flags;
+    MemHandle child;
+
+    ECCheckInstancePtr(oself);
+    p.CCLP_moreCallback = callback;
+    child = AllocChildList(oself);
+    PushCellListEntry(&child, row, (byte) column, 0);
+    flags = CreateCellListFromChildList(oself, &p, child);
+    *list = p.CCLP_finalList;
+    return flags;
+}
+
+/*
+ *	AncestorList = {}, FinalList = {}
+ *	while (not empty(ChildList)) {
+ *	    cell = Pop(ChildList)
+ *	    if (cell == marker) {
+ *		cell = Pop(AncestorList)	(no longer a parent, final)
+ *		Push(cell, FinalList)
+ *	    } else if (cell in the parent list) {
+ *		MarkCircularities()
+ *	    } else if (cell not in the final list) {
+ *		Push(cell, AncestorList)	(now a parent)
+ *		Push(marker, ChildList)
+ *		foreach dependency of cell: Push(dependency, ChildList)
+ *	    }			(else a deeper entry is already final)
+ *	}
+ * The child and ancestor lists are freed.
+ */
+static CellListEntryFlags
+CreateCellListFromChildList(optr oself, CreateCellListParams *p,
+			    MemHandle childList)
+{
+    word row;
+    byte column, rf;
+    CellListEntryFlags flags;
+    CellCommon *cell;
+
+    ECCheckInstancePtr(oself);
+    p->CCLP_childList = childList;
+    p->CCLP_ancestorList = AllocAncestorList(oself);
+    p->CCLP_finalList = AllocFinalList(oself);
+    p->CCLP_flags = 0;
+    p->CCLP_count = 0;
+    while (!PopCellListEntry(&p->CCLP_childList, &row, &column, &flags)) {
+	if (flags & CLEF_MARKER) {
+	    /* the children of the parent are done: it is final */
+	    (void) PopCellListEntry(&p->CCLP_ancestorList, &row, &column,
+				    &flags);
+	    cell = LockCell(oself, row, column);
+	    EC_ERROR_IF(!cell, CELL_DOES_NOT_EXIST);
+	    if (cell) {
+		EC_CHECK_RECALC_FLAGS(cell);
+		cell->CC_recalcFlags &= ~CRF_IN_PARENT_LIST;
+		cell->CC_recalcFlags |= CRF_IN_FINAL_LIST;
+	    }
+	    PushCellListEntry(&p->CCLP_finalList, row, column, flags);
+	    p->CCLP_count++;
+	    if (cell)
+		UnlockAndDirtyCell(cell);
+	    continue;
+	}
+	cell = LockCell(oself, row, column);
+	if (!cell) {
+	    /* only the root can be gone: just final */
+	    PushCellListEntry(&p->CCLP_finalList, row, column, flags);
+	    p->CCLP_count++;
+	    continue;
+	}
+	EC_CHECK_RECALC_FLAGS(cell);
+	rf = cell->CC_recalcFlags;
+	if (rf & CRF_IN_PARENT_LIST) {
+	    p->CCLP_flags = CLEF_PART_CIRCULARITY;
+	    MarkCircularities(p->CCLP_ancestorList, row, column);
+	} else if (!(rf & CRF_IN_FINAL_LIST)) {
+	    PushCellListEntry(&p->CCLP_ancestorList, row, column, flags);
+	    cell->CC_recalcFlags |= CRF_IN_PARENT_LIST;
+	    PushCellListEntry(&p->CCLP_childList, row, column, CLEF_MARKER);
+	    p->CCLP_moreCallback(oself, p, cell, row, column);
+	}
+	UnlockAndDirtyCell(cell);
+    }
+    FreeAncestorList(oself);
+    FreeChildList(oself);
+    return p->CCLP_flags;
+}
+
+/* a cell locked (NULL if it does not exist) */
+static void *
+LockCell(optr oself, word row, byte column)
+{
+    return SpreadsheetCellLock(oself, row, column);
+}
+
+/* dirty and unlock a cell */
+void
+UnlockAndDirtyCell(void *cell)
+{
+    SpreadsheetCellDirty(cell);
+    SpreadsheetCellUnlock(cell);
+}
+
+/*
+ * Mark the entries of the ancestor list, from the last back to the
+ * cell (row, column), as part of a circularity.  (The asm looped on the
+ * first entry if the cell was not there; it always is.)
+ */
+static void
+MarkCircularities(MemHandle ancestorList, word row, byte column)
+{
+    MemHandle h = ancestorList;
+    CellListHeader *hdr = MemLock(h);
+    word off = (word) (hdr->CLH_endOfData - sizeof(CellListEntry));
+    CellListEntry *e;
+
+    for (;;) {
+	e = (CellListEntry *) ((byte *) hdr + off);
+	ECCheckPointer(e);
+	e->CLE_flags |= CLEF_PART_CIRCULARITY;
+	if (e->CLE_row == row && e->CLE_column == column)
+	    break;
+	if (!PreviousEntry(&h, &hdr, &off))
+	    break;
+    }
+    MemUnlock(h);
+}
+
+/* the cached first blocks of the lists, made non-discardable */
+static MemHandle
+AllocChildList(optr oself)
+{
+    MemHandle h;
+
+    ECCheckInstancePtr(oself);
+    h = CheckAndAllocListBlock(SpreadsheetInstOf(oself)->SSI_childList);
+    SpreadsheetInstOf(oself)->SSI_childList = h;
+    return h;
+}
+
+static MemHandle
+AllocAncestorList(optr oself)
+{
+    MemHandle h;
+
+    ECCheckInstancePtr(oself);
+    h = CheckAndAllocListBlock(SpreadsheetInstOf(oself)->SSI_ancestorList);
+    SpreadsheetInstOf(oself)->SSI_ancestorList = h;
+    return h;
+}
+
+static MemHandle
+AllocFinalList(optr oself)
+{
+    MemHandle h;
+
+    ECCheckInstancePtr(oself);
+    h = CheckAndAllocListBlock(SpreadsheetInstOf(oself)->SSI_finalList);
+    SpreadsheetInstOf(oself)->SSI_finalList = h;
+    return h;
+}
+
+/*
+ * The cached block if it is still there (made non-discardable), else a
+ * new one (the discarded handle freed).  (The EC asm asked MemGetInfo
+ * for the address first; Port32 has none: MemLock tells.)
+ */
+static MemHandle
+CheckAndAllocListBlock(MemHandle block)
+{
+    if (block) {
+	if (MemLock(block)) {
+	    MemModifyFlags(block, 0, HF_DISCARDABLE);
+	    MemUnlock(block);
+	    return block;
+	}
+	MemFree(block);
+    }
+    return AllocEmptyCellList();
+}
+
+/* an empty cell list block */
+static MemHandle
+AllocEmptyCellList(void)
+{
+    MemHandle h;
+    CellListHeader *hdr;
+
+    h = MemAlloc(sizeof(CellListHeader) + CELL_LIST_INCREMENT, HF_SWAPABLE,
+		 HAF_NO_ERR | HAF_LOCK);
+    hdr = MemDeref(h);
+    hdr->CLH_blockSize = sizeof(CellListHeader) + CELL_LIST_INCREMENT;
+    hdr->CLH_endOfData = sizeof(CellListHeader);
+    hdr->CLH_prev = 0;
+    hdr->CLH_next = 0;
+    MemUnlock(h);
+    return h;
+}
+
+/*
+ * Add an entry to the end of the list (*list its last block, updated):
+ * the block grows up to MAX_CELL_LIST_BLOCK_SIZE, then a new one is
+ * chained.
+ */
+static void
+PushCellListEntry(MemHandle *list, word row, byte column,
+		  CellListEntryFlags flags)
+{
+    MemHandle h = *list, n;
+    CellListHeader *hdr = MemLock(h);
+    CellListEntry *e;
+    word off;
+
+    ECCheckCellListHeader(hdr);
+    off = hdr->CLH_endOfData;
+    if (off >= hdr->CLH_blockSize) {
+	if (off > MAX_CELL_LIST_BLOCK_SIZE) {
+	    n = AllocEmptyCellList();
+	    hdr->CLH_next = n;
+	    MemUnlock(h);
+	    hdr = MemLock(n);
+	    hdr->CLH_prev = h;
+	    h = n;
+	    off = sizeof(CellListHeader);
+	} else {
+	    (void) MemReAlloc(h, (word) (off + CELL_LIST_INCREMENT),
+			      HAF_NO_ERR);
+	    hdr = MemDeref(h);
+	    hdr->CLH_blockSize = (word) (hdr->CLH_blockSize +
+					 CELL_LIST_INCREMENT);
+	}
+    }
+    ECCheckCellListHeader(hdr);
+    e = (CellListEntry *) ((byte *) hdr + off);
+    ECCheckPointer(e);
+    e->CLE_row = row;
+    e->CLE_column = column;
+    e->CLE_flags = flags;
+    hdr->CLH_endOfData = (word) (off + sizeof(CellListEntry));
+    MemUnlock(h);
+    *list = h;
+}
+
+/*
+ * Take the last entry off the list (*list its last block, updated; an
+ * emptied block is freed); TRUE if there is none.
+ */
+static Boolean
+PopCellListEntry(MemHandle *list, word *row, byte *column,
+		 CellListEntryFlags *flags)
+{
+    MemHandle h = *list, prev;
+    CellListHeader *hdr = MemLock(h);
+    CellListEntry *e;
+    word off;
+
+    off = hdr->CLH_endOfData;
+    ECCheckCellListHeader(hdr);
+    if (off <= sizeof(CellListHeader)) {
+	prev = hdr->CLH_prev;
+	if (!prev) {
+	    MemUnlock(h);
+	    return TRUE;
+	}
+	MemUnlock(h);
+	MemFree(h);
+	h = prev;
+	hdr = MemLock(h);
+	hdr->CLH_next = 0;
+	/* (a block before the last one is full) */
+	off = hdr->CLH_blockSize;
+    }
+    off = (word) (off - sizeof(CellListEntry));
+    hdr->CLH_endOfData = off;
+    e = (CellListEntry *) ((byte *) hdr + off);
+    ECCheckPointer(e);
+    *row = e->CLE_row;
+    *column = e->CLE_column;
+    *flags = e->CLE_flags;
+    MemUnlock(h);
+    *list = h;
+    return FALSE;
+}
+
+/* the dependents of the cell onto the child list */
+static void
+AppendDependentsToCellList(optr oself, CreateCellListParams *p, void *cell,
+			   word row, byte column)
+{
+    word result;
+
+    (void) row;
+    (void) column;
+    ECCheckInstancePtr(oself);
+    (void) ForeachDependency(oself, cell, AddDepsCallback,
+			     &p->CCLP_childList, &result);
+}
+
+/* those of names only */
+static void
+AppendNameDependentsToCellList(optr oself, CreateCellListParams *p,
+			       void *cell, word row, byte column)
+{
+    ECCheckInstancePtr(oself);
+    if (row == NAME_ROW)
+	AppendDependentsToCellList(oself, p, cell, row, column);
+}
+
+/* one dependent onto the list (data: its last block) */
+static Boolean
+AddDepsCallback(optr oself, word row, word column, void *data, word *result)
+{
+    (void) oself;
+    (void) result;
+    PushCellListEntry(data, row, (byte) column, 0);
+    return FALSE;
+}
+
+/*
+ * The names the cell's formula uses onto the child list.  (As in the
+ * asm, CP_row/CP_column stay the active cell's: only the names
+ * matter.)
+ */
+static void
+AppendNamePrecedentsToCellList(optr oself, CreateCellListParams *p,
+			       void *cell, word row, byte column)
+{
+    PCT_vars vars;
+    MemHandle list;
+    const byte *d;
+    word size, off;
+
+    (void) cell;
+    ECCheckInstancePtr(oself);
+    SpreadsheetInitCommonParams(oself, &vars);
+    vars.PCTV_params.VP_eval.CE_parameters.EP_flags =
+	EF_MAKE_DEPENDENCIES | EF_ONLY_NAMES;
+    if (!CreatePrecedentList(oself, &vars, row, column, &list))
+	return;
+    d = MemLock(list);
+    size = GetWord(d);
+    for (off = DEP_BLOCK_HEADER; off != size; off += DEP_ENTRY_SIZE)
+	if ((d[off] & ESAT_NAME) == ESAT_NAME)
+	    PushCellListEntry(&p->CCLP_childList, NAME_ROW, d[off + 1], 0);
+    MemUnlock(list);
+    MemFree(list);
+}
+
+/***********************************************************************
+ *		Name precedents of the selection
+ ***********************************************************************/
+
+/*
+ * A name list (NameListHeader, then for each name a NameListEntry, its
+ * text and its definition) of the names the cells of the selection use,
+ * directly or through other names; 0 if none.
+ */
+MemHandle
+CreateNamePrecedentsListForSelection(optr oself)
+{
+    ManualRecalcVars mrv;
+    SpreadsheetInstance *ssi;
+    Rectangle *r;
+
+    ECCheckInstancePtr(oself);
+    memset(&mrv, 0, sizeof(mrv));
+    ssi = SpreadsheetInstOf(oself);
+    r = &mrv.MRV_rangeParams.CREP_params.REP_bounds;
+    r->R_top = (sword) ssi->SSI_selected.CR_start.CR_row;
+    r->R_bottom = (sword) ssi->SSI_selected.CR_end.CR_row;
+    r->R_left = (sword) ssi->SSI_selected.CR_start.CR_column;
+    r->R_right = (sword) ssi->SSI_selected.CR_end.CR_column;
+    return CreateNamePrecedentsList(oself, &mrv);
+}
+
+/* the same for the cells of REP_bounds */
+static MemHandle
+CreateNamePrecedentsList(optr oself, ManualRecalcVars *mrv)
+{
+    CreateCellListParams p;
+    MemHandle nameList = 0;
+
+    ECCheckInstancePtr(oself);
+    ManualRecalcSetup(oself, mrv);
+    p.CCLP_moreCallback = AppendNamePrecedentsToCellList;
+    (void) CreateCellListFromChildList(oself, &p, mrv->MRV_tempListBlock);
+    (void) ForeachCellListEntry(oself, p.CCLP_finalList,
+				CreateNameListCallback, &nameList);
+    FreeFinalList(oself);
+    return nameList;
+}
+
+/*
+ * A name of the cell list into the name list (data); every cell gets
+ * its CRF_IN_FINAL_LIST (and parent) bit cleared, as no recalculation
+ * will.
+ */
+static Boolean
+CreateNameListCallback(optr oself, word row, byte column,
+		       CellListEntryFlags flags, void *data)
+{
+    CellCommon *cell;
+
+    (void) flags;
+    ECCheckInstancePtr(oself);
+    if (row == NAME_ROW)
+	AddNameToNameList(oself, column, data);
+    cell = LockCell(oself, row, column);
+    EC_ERROR_IF(!cell, CELL_DOES_NOT_EXIST);
+    if (cell) {
+	EC_CHECK_RECALC_FLAGS(cell);
+	cell->CC_recalcFlags &= (byte) (~CRF_ALL | CRF_KEEP);
+	UnlockAndDirtyCell(cell);
+    }
+    return FALSE;
+}
+
+/*
+ * The name (token column) into the name list *nameList (made if 0).
+ * (The asm stored the flags as a word: NLE_unused is the high byte of
+ * the token.)
+ */
+static void
+AddNameToNameList(optr oself, byte column, MemHandle *nameList)
+{
+    SpreadsheetNameParameters snp;
+    MemHandle h = *nameList;
+    NameListHeader *nlh;
+    NameListEntry *e;
+    word need, end, token = column;
+    byte *d;
+
+    ECCheckInstancePtr(oself);
+    memset(&snp, 0, sizeof(snp));
+    snp.SNP_flags = NAF_NAME | NAF_DEFINITION | NAF_BY_TOKEN |
+	NAF_TOKEN_DEFINITION;
+    snp.SNP_listEntry = token;
+    SpreadsheetGetNameInfo(oself, &snp);
+    need = (word) (snp.SNP_textLength * sizeof(TCHAR) + snp.SNP_defLength +
+		   sizeof(NameListEntry));
+    if (!h) {
+	h = MemAlloc(sizeof(NameListHeader) + NAME_LIST_INCREMENT, 0,
+		     HAF_NO_ERR | HAF_LOCK);
+	nlh = MemDeref(h);
+	nlh->NLH_blockSize = sizeof(NameListHeader) + NAME_LIST_INCREMENT;
+	nlh->NLH_endOfData = sizeof(NameListHeader);
+	MemUnlock(h);
+    }
+    nlh = MemLock(h);
+    d = (byte *) nlh + nlh->NLH_endOfData;
+    end = (word) (nlh->NLH_endOfData + need);
+    if (end >= nlh->NLH_blockSize) {
+	(void) MemReAlloc(h, (word) (end + NAME_LIST_INCREMENT), HAF_NO_ERR);
+	nlh = MemDeref(h);
+	d = (byte *) nlh + nlh->NLH_endOfData;
+	nlh->NLH_blockSize = (word) (nlh->NLH_blockSize + NAME_LIST_INCREMENT);
+    }
+    nlh->NLH_endOfData = end;
+    e = (NameListEntry *) d;
+    e->NLE_token = token;
+    e->NLE_flags = snp.SNP_nameFlags;
+    e->NLE_unused = (byte) (token >> 8);
+    e->NLE_textLength = snp.SNP_textLength;
+    e->NLE_defLength = snp.SNP_defLength;
+    d += sizeof(NameListEntry);
+    memcpy(d, snp.SNP_text, snp.SNP_textLength * sizeof(TCHAR));
+    d += snp.SNP_textLength * sizeof(TCHAR);
+    memcpy(d, snp.SNP_definition, snp.SNP_defLength);
+    MemUnlock(h);
+    *nameList = h;
+}
+
+/*
+ * The precedents of the cell (EP_flags set by the caller) evaluated
+ * into a block: TRUE if there are any (*list, locked state as the
+ * evaluator left it), FALSE if none or the cell is no formula.
+ */
+Boolean
+CreatePrecedentList(optr oself, PCT_vars *vars, word row, word column,
+		    MemHandle *list)
+{
+    CEvalStruct *es = &vars->PCTV_params.VP_eval;
+    byte results[PARSE_TEXT_BUFFER_SIZE];
+    CellCommon *cell;
+
+    ECCheckInstancePtr(oself);
+    *list = 0;
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (!cell)
+	return FALSE;
+    EC_CHECK_RECALC_FLAGS(cell);
+    if (cell->CC_type != CT_DISPLAY_FORMULA && cell->CC_type != CT_CHART &&
+	cell->CC_type != CT_FORMULA) {
+	SpreadsheetCellUnlock(cell);
+	return FALSE;
+    }
+    if (ParserEvalExpression((byte *) cell + CF_FORMULA,
+			     vars->PCTV_evalBuffer, results,
+			     PARSE_TEXT_BUFFER_SIZE, es))
+	FatalError(UNABLE_TO_CREATE_PRECEDENTS_LIST);
+    SpreadsheetCellUnlock(cell);
+    *list = es->CE_parameters.EP_depHandle;
+    return *list != 0;
+}
+
+/***********************************************************************
+ *		Freeing and walking the lists
+ ***********************************************************************/
+
+static void
+FreeChildList(optr oself)
+{
+    ECCheckInstancePtr(oself);
+    FreeCellList(SpreadsheetInstOf(oself)->SSI_childList);
+}
+
+static void
+FreeAncestorList(optr oself)
+{
+    ECCheckInstancePtr(oself);
+    FreeCellList(SpreadsheetInstOf(oself)->SSI_ancestorList);
+}
+
+static void
+FreeFinalList(optr oself)
+{
+    ECCheckInstancePtr(oself);
+    FreeCellList(SpreadsheetInstOf(oself)->SSI_finalList);
+}
+
+/*
+ * Free the blocks after the first one, which is left empty (for the
+ * cache) and made discardable.
+ */
+static void
+FreeCellList(MemHandle first)
+{
+    CellListHeader *hdr = MemLock(first);
+    MemHandle next = hdr->CLH_next, h;
+
+    hdr->CLH_next = 0;
+    hdr->CLH_endOfData = sizeof(CellListHeader);
+    MemUnlock(first);
+    while (next) {
+	h = next;
+	hdr = MemLock(h);
+	next = hdr->CLH_next;
+	MemUnlock(h);
+	MemFree(h);
+    }
+    MemModifyFlags(first, HF_DISCARDABLE, 0);
+}
+
+/*
+ * Call back for each entry of the list (list its last block), back to
+ * front; TRUE if the callback aborted.
+ */
+static Boolean
+ForeachCellListEntry(optr oself, MemHandle list, CellListCallback *callback,
+		     void *data)
+{
+    MemHandle h = list, prev;
+    CellListHeader *hdr;
+    CellListEntry *e;
+    sword off;
+
+    while (h) {
+	hdr = MemLock(h);
+	off = (sword) (hdr->CLH_endOfData - sizeof(CellListEntry));
+	for (;;) {
+	    ECCheckCellListHeader(hdr);
+	    if (off < (sword) sizeof(CellListHeader))
+		break;
+	    e = (CellListEntry *) ((byte *) hdr + off);
+	    ECCheckPointer(e);
+	    if (callback(oself, e->CLE_row, e->CLE_column, e->CLE_flags,
+			 data)) {
+		MemUnlock(h);
+		return TRUE;
+	    }
+	    off = (sword) (off - sizeof(CellListEntry));
+	}
+	prev = hdr->CLH_prev;
+	MemUnlock(h);
+	h = prev;
+    }
+    return FALSE;
+}
+
+/*
+ * The entry before *offset (in *block, locked at *header; the previous
+ * block locked instead at its start); FALSE if there is none.
+ */
+static Boolean
+PreviousEntry(MemHandle *block, CellListHeader **header, word *offset)
+{
+    MemHandle prev;
+
+    ECCheckCellListHeader(*header);
+    if (*offset == sizeof(CellListHeader)) {
+	prev = (*header)->CLH_prev;
+	if (!prev)
+	    return FALSE;
+	MemUnlock(*block);
+	*block = prev;
+	*header = MemLock(prev);
+	*offset = (*header)->CLH_endOfData;
+    }
+    *offset = (word) (*offset - sizeof(CellListEntry));
+    return TRUE;
+}
+
+/***********************************************************************
+ *		Names
+ ***********************************************************************/
+
+/*
+ * Add or remove (PCTV_addRem) the dependencies of the cells that use
+ * the name (row, column), also through other names: the cell list of
+ * the name's dependents (names as inner nodes, cells as leaves).
+ */
+void
+UpdateNameDependents(optr oself, PCT_vars *vars, word row, word column)
+{
+    MemHandle list;
+
+    ECCheckInstancePtr(oself);
+    (void) CreateCellList(oself, row, column, AppendNameDependentsToCellList,
+			  &list);
+    (void) ForeachCellListEntry(oself, list, UpdateNameCallback, vars);
+    FreeFinalList(oself);
+}
+
+/* a cell (not a name) of the list: its dependencies, but on no names */
+static Boolean
+UpdateNameCallback(optr oself, word row, byte column,
+		   CellListEntryFlags flags, void *data)
+{
+    PCT_vars *vars = data;
+    EvalParameters *ep = &vars->PCTV_params.VP_eval.CE_parameters;
+    CellCommon *cell;
+
+    (void) flags;
+    ECCheckInstancePtr(oself);
+    if (row != NAME_ROW) {
+	ep->EP_flags = EF_MAKE_DEPENDENCIES | EF_NO_NAMES;
+	ep->EP_common.CP_row = row;
+	ep->EP_common.CP_column = column;
+	vars->PCTV_row = row;
+	vars->PCTV_column = column;
+	CellAddRemoveDeps(oself, vars, vars->PCTV_addRem != 0, row, column);
+    }
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell) {
+	EC_CHECK_RECALC_FLAGS(cell);
+	cell->CC_recalcFlags &= CRF_KEEP;
+	UnlockAndDirtyCell(cell);
+    }
+    return FALSE;
+}
+
+/* a name token in an expression: oldToken becomes newToken */
+static void
+ReplaceNameInExpressionCallback(ParserTokenType type, byte *data,
+				void *params)
+{
+    ReplaceNameParams *rnp = params;
+
+    if (type != PARSER_TOKEN_NAME || GetWord(data) != rnp->RNP_oldToken)
+	return;
+    data[0] = (byte) rnp->RNP_newToken;
+    data[1] = (byte) (rnp->RNP_newToken >> 8);
+    SpreadsheetCellDirty(rnp->RNP_cell);
+}
+
+/*
+ * The cells that use the name oldToken use newToken instead, their
+ * dependencies moved.
+ */
+void
+ReplaceNameReferences(optr oself, word oldToken, word newToken)
+{
+    ReplaceNameParams rnp;
+    MemHandle list;
+
+    ECCheckInstancePtr(oself);
+    rnp.RNP_oldToken = oldToken;
+    rnp.RNP_newToken = newToken;
+    rnp.RNP_cell = NULL;
+    (void) CreateCellList(oself, NAME_ROW, oldToken,
+			  AppendDependentsToCellList, &list);
+    (void) ForeachCellListEntry(oself, list, ReplaceNameReferencesCallback,
+				&rnp);
+    FreeFinalList(oself);
+}
+
+static Boolean
+ReplaceNameReferencesCallback(optr oself, word row, byte column,
+			      CellListEntryFlags flags, void *data)
+{
+    ReplaceNameParams *rnp = data;
+    CellCommon *cell;
+
+    (void) flags;
+    ECCheckInstancePtr(oself);
+    UpdateDependenciesFromCell(oself, row, column, TRUE);
+    cell = SpreadsheetCellLock(oself, row, column);
+    EC_ERROR_IF(!cell, CELL_DOES_NOT_EXIST);
+    if (cell) {
+	EC_CHECK_RECALC_FLAGS(cell);
+	EC_ERROR_IF(cell->CC_type != CT_FORMULA &&
+		    cell->CC_type != CT_DISPLAY_FORMULA,
+		    CELL_SHOULD_BE_A_FORMULA);
+	cell->CC_recalcFlags &= CRF_KEEP;
+	rnp->RNP_cell = cell;
+	ParserForeachReference((byte *) cell + CF_FORMULA,
+			       ReplaceNameInExpressionCallback, rnp);
+	UnlockAndDirtyCell(cell);
+    }
+    UpdateDependenciesFromCell(oself, row, column, FALSE);
+    return FALSE;
+}
+
+/* add or remove the dependencies of a cell, with vars of its own */
+static void
+UpdateDependenciesFromCell(optr oself, word row, word column, Boolean remove)
+{
+    PCT_vars vars;
+    EvalParameters *ep = &vars.PCTV_params.VP_eval.CE_parameters;
+
+    SpreadsheetInitCommonParams(oself, &vars);
+    ep->EP_common.CP_row = row;
+    ep->EP_common.CP_column = column;
+    vars.PCTV_row = row;
+    vars.PCTV_column = column;
+    ep->EP_flags = EF_MAKE_DEPENDENCIES;
+    CellAddRemoveDeps(oself, &vars, remove, row, column);
+}

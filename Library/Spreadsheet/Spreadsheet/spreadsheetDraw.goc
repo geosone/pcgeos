@@ -1,0 +1,496 @@
+/*
+ * spreadsheetDraw.goc -- after spreadsheetDraw.asm: drawing the
+ * spreadsheet (MSG_VIS_DRAW, the selection inverted last), the per-cell
+ * routines of RangeDraw (a cell's background, text, note marker and
+ * borders), redrawing cells, ranges, the selection or everything by
+ * invalidating.
+ */
+@include "ssheetInt.goh"
+
+/*
+ * RestrictToMask: the range of cells under the gstate's mask
+ * (CL_docBounds gets the mask bounds); FALSE if the mask is null.
+ */
+static Boolean
+RestrictToMask(optr oself, CellLocals *locals, GStateHandle gstate,
+	       word *r1, word *c1, word *r2, word *c2)
+{
+    PointDWord p;
+
+    if (!GrGetMaskBoundsDWord(gstate, &locals->CL_docBounds))
+	return FALSE;
+    p.PD_x = locals->CL_docBounds.RD_left;
+    p.PD_y = locals->CL_docBounds.RD_top;
+    Pos32ToVisCell(oself, &p, r1, c1);
+    p.PD_x = locals->CL_docBounds.RD_right;
+    p.PD_y = locals->CL_docBounds.RD_bottom;
+    Pos32ToVisCell(oself, &p, r2, c2);
+    return TRUE;
+}
+
+/*
+ * SpreadsheetDraw: redraw the cells under the mask (after recalculating
+ * the visible range: the window may have grown), the header and footer
+ * marks, and unless the spreadsheet is a layer, the selection if it has
+ * the target or focus (MSG_SPREADSHEET_INVERT_RANGE_LAST).
+ */
+@extern method SpreadsheetClass, MSG_VIS_DRAW
+{
+    CellLocals locals;
+    SpreadsheetInstance *ssi;
+    word r1, c1, r2, c2;
+
+    (void) drawFlags;
+    ssi = SpreadsheetInstOf(oself);
+    EC_ERROR_IF(ssi->SSI_attributes & SA_ENGINE_MODE,
+		MESSAGE_NOT_HANDLED_IN_ENGINE_MODE);
+    memset(&locals, 0, sizeof(locals));
+    GrSaveState(gstate);
+    if (RestrictToMask(oself, &locals, gstate, &r1, &c1, &r2, &c2)) {
+	RecalcVisibleRangeGState(oself, gstate);
+	TranslateToVisible(oself, gstate);
+	InitGStateForDrawing(gstate);
+	ssi = SpreadsheetInstOf(oself);
+	locals.CL_printFlags = 0;
+	locals.CL_drawFlags = ssi->SSI_drawFlags;
+	locals.CL_origin.CR_row = ssi->SSI_visible.CR_start.CR_row;
+	locals.CL_origin.CR_column = ssi->SSI_visible.CR_start.CR_column;
+	RangeDraw(oself, &locals, gstate, r1, c1, r2, c2);
+	ssi = SpreadsheetInstOf(oself);
+	if (ssi->SSI_drawFlags & SDF_DRAW_HEADER_FOOTER_BUTTON) {
+	    if (ssi->SSI_header.CR_start.CR_row != (word) -1)
+		DrawHeaderFooterMark(oself, TRUE, gstate, r1, c1, r2, c2);
+	    ssi = SpreadsheetInstOf(oself);
+	    if (ssi->SSI_footer.CR_start.CR_row != (word) -1)
+		DrawHeaderFooterMark(oself, FALSE, gstate, r1, c1, r2, c2);
+	}
+	ssi = SpreadsheetInstOf(oself);
+	if (!(ssi->SSI_attributes & SA_SPREADSHEET_IS_LAYER) &&
+	    (ssi->SSI_flags & (SF_IS_SYS_TARGET | SF_IS_SYS_FOCUS)))
+	    @call oself::MSG_SPREADSHEET_INVERT_RANGE_LAST(gstate);
+    }
+    GrRestoreState(gstate);
+}
+
+/*
+ * SpreadsheetInvertRangeLast: invert the selection and the active cell
+ * after the grobjs of the document have drawn (bug #19095), if the
+ * spreadsheet has the target or focus.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_INVERT_RANGE_LAST
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    (void) pself;
+    if (!(ssi->SSI_flags & (SF_IS_SYS_TARGET | SF_IS_SYS_FOCUS)))
+	return;
+    GrSaveState(gstate);
+    TranslateToVisible(oself, gstate);
+    GrSetAreaMaskSys(gstate, SDM_100);
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    InvertRangeAndActiveCell(oself, gstate);
+    ssi = SpreadsheetInstOf(oself);
+    InvertSelectedVisibleCell(oself, gstate, ssi->SSI_active.CR_row,
+			      ssi->SSI_active.CR_column);
+    GrRestoreState(gstate);
+}
+
+/*
+ * CellRedraw: redraw one cell by invalidating it with what it overlaps
+ * (and its borders), unless redraw is suppressed or the cell is off
+ * screen.
+ */
+void
+CellRedraw(optr oself, word row, word column)
+{
+    GStateHandle gstate;
+    Rectangle r;
+
+    ECCheckInstancePtr(oself);
+    if (SpreadsheetInstOf(oself)->SSI_flags & SF_SUPPRESS_REDRAW)
+	return;
+    if (!CellVisible(oself, row, column))
+	return;
+    gstate = CreateGState(oself);
+    FindCellOverlap(oself, gstate, row, column, &r);
+    GrInvalRect(gstate, (sword) (r.R_left - MAX_CELL_BORDER_WIDTH),
+		(sword) (r.R_top - MAX_CELL_BORDER_WIDTH),
+		(sword) (r.R_right + MAX_CELL_BORDER_WIDTH),
+		(sword) (r.R_bottom + MAX_CELL_BORDER_WIDTH));
+    DestroyGState(oself);
+}
+
+/* SetClipRect: clip to the cell bounds (intersection) */
+static void
+SetClipRect(CellLocals *locals, GStateHandle gstate)
+{
+    GrSetClipRect(gstate, PCT_INTERSECTION, locals->CL_bounds.R_left,
+		  locals->CL_bounds.R_top, locals->CL_bounds.R_right,
+		  locals->CL_bounds.R_bottom);
+}
+
+/*
+ * GetDrawBounds: the cell's bounds relative to CL_origin into
+ * CL_docBounds and, if they fit the graphics system and the cell is
+ * not hidden, CL_bounds.  TRUE if they don't fit (bounds not set);
+ * else *hidden is TRUE for a hidden row or column (CL_bounds not, or
+ * only partly, set).  Assumes rows and columns are below 64K.
+ */
+static Boolean
+GetDrawBounds(optr oself, CellLocals *locals, word row, word column,
+	      Boolean *hidden)
+{
+    RectDWord *d = &locals->CL_docBounds;
+
+    GetCellRelBounds32(oself, locals, row, column);
+    ECCheckInstancePtr(oself);
+    *hidden = FALSE;
+    if ((dword) d->RD_left > LARGEST_POSITIVE_COORDINATE ||
+	(dword) d->RD_top > LARGEST_POSITIVE_COORDINATE ||
+	(dword) d->RD_right > LARGEST_POSITIVE_COORDINATE ||
+	(dword) d->RD_bottom > LARGEST_POSITIVE_COORDINATE)
+	return TRUE;
+    if ((word) d->RD_left == (word) d->RD_right) {
+	*hidden = TRUE;
+	return FALSE;
+    }
+    locals->CL_bounds.R_left = (sword) d->RD_left;
+    if ((word) d->RD_top == (word) d->RD_bottom) {
+	*hidden = TRUE;
+	return FALSE;
+    }
+    locals->CL_bounds.R_top = (sword) d->RD_top;
+    locals->CL_bounds.R_right = (sword) d->RD_right;
+    locals->CL_bounds.R_bottom = (sword) d->RD_bottom;
+    return FALSE;
+}
+
+/*
+ * MoveCellIntoBounds: translate CL_gstate to the cell's top left, so
+ * the cell's bounds (now from (0,0)) fit the graphics system.
+ */
+static void
+MoveCellIntoBounds(CellLocals *locals)
+{
+    RectDWord *d = &locals->CL_docBounds;
+
+    GrApplyTranslationDWord(locals->CL_gstate, d->RD_left, d->RD_top);
+    d->RD_right -= d->RD_left;
+    EC_ERROR_IF(((dword) d->RD_right >> 16) != 0,
+		VISIBLE_POSITION_TOO_LARGE);
+    d->RD_bottom -= d->RD_top;
+    EC_ERROR_IF(((dword) d->RD_bottom >> 16) != 0,
+		VISIBLE_POSITION_TOO_LARGE);
+    d->RD_left = 0;
+    d->RD_top = 0;
+    locals->CL_bounds.R_left = 0;
+    locals->CL_bounds.R_top = 0;
+    locals->CL_bounds.R_right = (sword) d->RD_right;
+    locals->CL_bounds.R_bottom = (sword) d->RD_bottom;
+}
+
+/*
+ * ScaleDrawBounds: printing the header or footer (continuous printing
+ * across the page): the left and right of CL_bounds times
+ * CL_columnScale (the integer of the product).
+ */
+static void
+ScaleDrawBounds(CellLocals *locals)
+{
+    if (!(locals->CL_printFlags & (SPF_PRINT_HEADER | SPF_PRINT_FOOTER)))
+	return;
+    locals->CL_bounds.R_left = (sword) (GrMulWWFixed(
+	(WWFixedAsDWord) (word) locals->CL_bounds.R_left << 16,
+	locals->CL_columnScale) >> 16);
+    locals->CL_bounds.R_right = (sword) (GrMulWWFixed(
+	(WWFixedAsDWord) (word) locals->CL_bounds.R_right << 16,
+	locals->CL_columnScale) >> 16);
+}
+
+/* DrawBackground: the cell's background unless it is white */
+static void
+DrawBackground(CellLocals *locals, GStateHandle gstate)
+{
+    const AreaInfo *bg = &locals->CL_cellAttrs.CA_bkgrndAttrs;
+
+    if (bg->AI_color.CQ_redOrIndex == C_WHITE &&
+	bg->AI_color.CQ_info == CF_INDEX)
+	return;
+    GrSetAreaMaskSys(gstate, bg->AI_grayScreen);
+    GrSetAreaColor(gstate, bg->AI_color.CQ_info, bg->AI_color.CQ_redOrIndex,
+		   bg->AI_color.CQ_green, bg->AI_color.CQ_blue);
+    GrFillRect(gstate, locals->CL_bounds.R_left, locals->CL_bounds.R_top,
+	       locals->CL_bounds.R_right, locals->CL_bounds.R_bottom);
+}
+
+/*
+ * DrawNoteButton: the red note marker in the cell's top right corner,
+ * if the cell has a note.  The area color and mask are not reset
+ * (DrawBackground sets its own).
+ */
+static void
+DrawNoteButton(CellLocals *locals, GStateHandle gstate, const void *cell)
+{
+    sword right = locals->CL_bounds.R_right, top = locals->CL_bounds.R_top;
+
+    if ((word) (((const CellCommon *) cell)->CC_notes >> 16) == 0)
+	return;
+    GrSetAreaColor(gstate, CF_INDEX, NOTE_TAB_COLOR, 0, 0);
+    GrSetAreaMaskSys(gstate, SDM_100);
+    GrFillRect(gstate, (sword) (right - NOTE_TAB_SIZE), (sword) (top + 1),
+	       (sword) (right - 1), (sword) (top + NOTE_TAB_SIZE));
+}
+
+/*
+ * DrawCellString: CL_buffer justified (CL_justGeneral) in the cell at
+ * its row's baseline, if the cell is in the mask (always when printing
+ * to a gstring).
+ */
+static void
+DrawCellString(optr oself, CellLocals *locals, GStateHandle gstate,
+	       word row)
+{
+    word baseline;
+
+    ECCheckInstancePtr(oself);
+    if (GrTestRectInMask(gstate, locals->CL_bounds.R_left,
+			 locals->CL_bounds.R_top, locals->CL_bounds.R_right,
+			 locals->CL_bounds.R_bottom) == TRRT_OUT)
+	return;
+    baseline = RowGetBaseline(oself, row) & ~ROW_HEIGHT_AUTOMATIC;
+    locals->CL_justParams.JTP_yPos =
+	(sword) (locals->CL_bounds.R_top + baseline);
+    locals->CL_justParams.JTP_rightX =
+	(sword) (locals->CL_bounds.R_right - CELL_INSET);
+    locals->CL_justParams.JTP_leftX =
+	(sword) (locals->CL_bounds.R_left + CELL_INSET);
+    GrJustifyText(gstate, locals->CL_buffer, 0, locals->CL_justGeneral,
+		  &locals->CL_justParams);
+}
+
+/*
+ * CellDrawInt: draw one cell of RangeDraw (CL_drawFlags, CL_origin,
+ * CL_gstate, CL_styleToken; CL_data1's low byte collects the borders
+ * seen).  A cell beyond the graphics system's coordinates is drawn
+ * with a translation; text too wide is clipped to the cell (after its
+ * overlap).  CL_buffer is destroyed, CL_data3 gets the column right of
+ * the overlap.  FALSE: don't abort.
+ */
+Boolean
+CellDrawInt(CellLocals *locals, word row, word column, void *cell)
+{
+    optr oself = locals->CL_spreadsheet;
+    GStateHandle gstate = locals->CL_gstate;
+    Boolean outOfBounds, hidden, clipped, overlaps;
+    sword saveRight, saveTop;
+
+    ECCheckInstancePtr(oself);
+    EC_ERROR_IF(!cell, BAD_CALLBACK_FOR_EMPTY_CELL);
+    outOfBounds = GetDrawBounds(oself, locals, row, column, &hidden);
+    if (hidden)
+	return FALSE;
+    if (outOfBounds) {
+	GrSaveState(gstate);
+	MoveCellIntoBounds(locals);
+    }
+    saveRight = locals->CL_bounds.R_right;
+    saveTop = locals->CL_bounds.R_top;
+    clipped = FindCellOverlapNoLock(oself, locals, gstate, row, column,
+				    cell, &overlaps);
+    if (clipped) {
+	GrSaveState(gstate);
+	SetClipRect(locals, gstate);
+    }
+    ScaleDrawBounds(locals);
+    DrawBackground(locals, gstate);
+    if (locals->CL_buffer[0])
+	DrawCellString(oself, locals, gstate, row);
+    locals->CL_data1 = (locals->CL_data1 & 0xff00) |
+		       (byte) (locals->CL_data1 |
+			       locals->CL_cellAttrs.CA_border);
+    locals->CL_bounds.R_top = saveTop;
+    locals->CL_bounds.R_right = saveRight;
+    if (locals->CL_drawFlags & SDF_DRAW_NOTE_BUTTON)
+	DrawNoteButton(locals, gstate, cell);
+    if (clipped)
+	GrRestoreState(gstate);
+    if (outOfBounds)
+	GrRestoreState(gstate);
+    return FALSE;
+}
+
+/*
+ * CellDrawBorders: draw a cell's borders (a second pass of RangeDraw:
+ * drawn with the cells, an adjacent background would cover them).  The
+ * bounds include the overlap as CellDrawInt computes them.  FALSE:
+ * don't abort.
+ */
+Boolean
+CellDrawBorders(CellLocals *locals, word row, word column, void *cell)
+{
+    optr oself = locals->CL_spreadsheet;
+    GStateHandle gstate = locals->CL_gstate;
+    const AreaInfo *ba;
+    Boolean outOfBounds, hidden, overlaps;
+    CellBorderInfo border;
+    sword l, t, r, b;
+
+    ECCheckInstancePtr(oself);
+    EC_ERROR_IF(!cell, BAD_CALLBACK_FOR_EMPTY_CELL);
+    border = (CellBorderInfo) StyleGetAttrByToken(oself,
+		    ((const CellCommon *) cell)->CC_attrs,
+		    offsetof(CellAttrs, CA_border));
+    if (!(border & (CBI_LEFT | CBI_TOP | CBI_RIGHT | CBI_BOTTOM)))
+	return FALSE;
+    outOfBounds = GetDrawBounds(oself, locals, row, column, &hidden);
+    if (hidden)
+	return FALSE;
+    if (outOfBounds) {
+	GrSaveState(gstate);
+	MoveCellIntoBounds(locals);
+    }
+    (void) FindCellOverlapNoLock(oself, locals, gstate, row, column, cell,
+				 &overlaps);
+    ba = &locals->CL_cellAttrs.CA_borderAttrs;
+    GrSetLineColor(gstate, ba->AI_color.CQ_info, ba->AI_color.CQ_redOrIndex,
+		   ba->AI_color.CQ_green, ba->AI_color.CQ_blue);
+    GrSetLineMaskSys(gstate, ba->AI_grayScreen);
+    ScaleDrawBounds(locals);
+    l = locals->CL_bounds.R_left;
+    t = locals->CL_bounds.R_top;
+    r = locals->CL_bounds.R_right;
+    b = locals->CL_bounds.R_bottom;
+    border = locals->CL_cellAttrs.CA_border;
+    if (border & CBI_LEFT)
+	GrDrawVLine(gstate, l, t, b);
+    if (border & CBI_TOP)
+	GrDrawHLine(gstate, l, t, r);
+    if (border & CBI_RIGHT)
+	GrDrawVLine(gstate, r, t, b);
+    if (border & CBI_BOTTOM)
+	GrDrawHLine(gstate, l, b, r);
+    if (outOfBounds)
+	GrRestoreState(gstate);
+    return FALSE;
+}
+
+/*
+ * FormatConstantCellAsText: the constant's number formatted with
+ * CL_cellAttrs' format into CL_buffer.  TRUE on an error: the math
+ * library's C FloatFormatNumber gives no carry; its "error",
+ * "overflow" and "underflow" strings (length 0) count as one.
+ */
+Boolean
+FormatConstantCellAsText(optr oself, CellLocals *locals, const void *cell)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    FloatNum num;
+
+    ECCheckInstancePtr(oself);
+    memcpy(&num, (const byte *) cell + offsetof(CellConstant, CC_current),
+	   sizeof(num));
+    return FloatFormatNumber(locals->CL_cellAttrs.CA_format,
+			     ssi->SSI_formatArray,
+			     ssi->SSI_cellParams.CFP_file, &num,
+			     locals->CL_buffer) == 0;
+}
+
+/*
+ * SpreadsheetCompleteRedraw: invalidate the whole window (with the
+ * translated gstate: GetWinBounds32's untranslated bounds would be the
+ * wrong area) and the rulers.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_COMPLETE_REDRAW
+{
+    GStateHandle gstate;
+    RectDWord bounds;
+
+    EC_ERROR_IF(pself->SSI_attributes & SA_ENGINE_MODE,
+		MESSAGE_NOT_HANDLED_IN_ENGINE_MODE);
+    gstate = CreateGState(oself);
+    GrGetWinBoundsDWord(gstate, &bounds);
+    GrInvalRectDWord(gstate, &bounds);
+    DestroyGState(oself);
+    RedrawRulers(oself);
+}
+
+/* UpdateDocUIRedrawAll: the document size for the view, then
+ * UpdateUIRedrawAll (after anything that may change the document size,
+ * such as a column width) */
+void
+UpdateDocUIRedrawAll(optr oself, SpreadsheetNotifyFlags flags)
+{
+    RecalcViewDocSize(oself);
+    UpdateUIRedrawAll(oself, flags);
+}
+
+/* UpdateUIRedrawAll: the notifications of flags, redraw everything */
+void
+UpdateUIRedrawAll(optr oself, SpreadsheetNotifyFlags flags)
+{
+    SS_SendNotification(oself, flags);
+    @call oself::MSG_SPREADSHEET_COMPLETE_REDRAW();
+}
+
+/* GetWinLeftRight: the window's left and right (for invalidating) */
+void
+GetWinLeftRight(GStateHandle gstate, sword *left, sword *right)
+{
+    Rectangle r;
+
+    (void) GrGetWinBounds(gstate, &r);
+    *left = r.R_left;
+    *right = r.R_right;
+}
+
+/*
+ * RedrawRange: invalidate the rows of the visible part of a range (and
+ * their borders) across the window (gstate translated to the visible
+ * range).
+ */
+void
+RedrawRange(optr oself, GStateHandle gstate, word r1, word c1, word r2,
+	    word c2)
+{
+    SpreadsheetInstance *ssi;
+    word size;
+    sword top, bottom, left, right;
+
+    if (!RestrictToVisible(oself, &r1, &c1, &r2, &c2))
+	return;
+    ssi = SpreadsheetInstOf(oself);
+    top = RowGetRelPos16(oself, r1, ssi->SSI_visible.CR_start.CR_row, &size);
+    ssi = SpreadsheetInstOf(oself);
+    bottom = RowGetRelPos16(oself, (word) (r2 + 1),
+			    ssi->SSI_visible.CR_start.CR_row, &size);
+    top = (sword) (top - MAX_CELL_BORDER_WIDTH);
+    bottom = (sword) (bottom + MAX_CELL_BORDER_WIDTH);
+    GetWinLeftRight(gstate, &left, &right);
+    GrInvalRect(gstate, left, top, right, bottom);
+}
+
+/* RedrawSelection: invalidate the selection (gstate translated to the
+ * visible range) */
+static void
+RedrawSelection(optr oself, GStateHandle gstate)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    RedrawRange(oself, gstate, ssi->SSI_selected.CR_start.CR_row,
+		ssi->SSI_selected.CR_start.CR_column,
+		ssi->SSI_selected.CR_end.CR_row,
+		ssi->SSI_selected.CR_end.CR_column);
+}
+
+/* UpdateUIRedrawSelection: the notifications of flags, redraw the
+ * selection */
+void
+UpdateUIRedrawSelection(optr oself, SpreadsheetNotifyFlags flags)
+{
+    GStateHandle gstate;
+
+    SS_SendNotification(oself, flags);
+    gstate = CreateGState(oself);
+    RedrawSelection(oself, gstate);
+    DestroyGState(oself);
+}

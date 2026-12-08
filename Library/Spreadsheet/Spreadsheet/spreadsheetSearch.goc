@@ -1,0 +1,627 @@
+/*
+ * spreadsheetSearch.goc -- after spreadsheetSearch.asm: searching the
+ * cells for the search controller's string (MSG_SEARCH): in the
+ * formulas as the edit bar shows them and/or in the notes, from the
+ * active cell forward or backward through the selection (or the whole
+ * sheet if one cell is selected), asking at the end whether to go on
+ * from the other end (GPC).  A match makes its cell the active cell
+ * (and brings up a note found in).
+ *
+ * The asm's locals of MSG_SEARCH (inherited by its routines) are
+ * SearchLocals; the RangeEnum callback finds them at REP_locals.  The
+ * search string follows the SearchReplaceStruct in the block.
+ */
+@include "ssheetInt.goh"
+@include <Objects/Text/tCtrlC.goh>
+
+/***********************************************************************
+ *		SearchStrings (GPC)
+ ***********************************************************************/
+
+@start SearchStrings, data;
+
+@chunk TCHAR SearchNotFound[] =
+    "The search string was not found in the search range.";
+
+@chunk TCHAR SearchForwardEnd[] = "Search has reached the end of the "
+    "search range. Continue search from the beginning?";
+
+@chunk TCHAR SearchBackwardEnd[] = "Search has reached the beginning of "
+    "the search range. Continue search from the end?";
+
+@end SearchStrings;
+
+/* SpreadsheetSearchArea (Include/ssheet.def; not in ssheet.goh) */
+typedef ByteFlags SpreadsheetSearchArea;
+#define SSA_SEARCH_FORMULAS	0x08	/* in formulas */
+#define SSA_SEARCH_VALUES	0x04	/* in values */
+#define SSA_SEARCH_NOTES	0x02	/* in notes */
+#define SSA_SEARCH_TEXT_OBJECTS	0x01	/* in text objects */
+
+/* the asm's locals of SpreadsheetSearch */
+typedef struct {
+    optr			SL_spreadsheet;		/* chunkHandle */
+    SearchReplaceStruct		*SL_searchStruct;	/* searchStructSeg */
+    SpreadsheetSearchArea	SL_searchArea;		/* where to look */
+    SpreadsheetSearchArea	SL_foundArea;		/* where found */
+    word			SL_startPos;	/* start of selection */
+    word			SL_endPos;	/* end of selection */
+    CellReference		SL_foundCell;	/* where found (if any) */
+    word			SL_abortSearch;	/* TRUE if stopped (GPC) */
+} SearchLocals;
+
+/* the search string (after the SearchReplaceStruct) */
+#define SearchString(sl)	((const TCHAR *) ((sl)->SL_searchStruct + 1))
+
+/* the SearchOptions within a cell: always forward (the "backward"
+ * search refers to the cells, not to the search within them) */
+#define SearchOptionsInCell(sl) \
+	((word) ((sl)->SL_searchStruct->params & ~SO_BACKWARD_SEARCH))
+
+/* SearchNoteOptionType to the areas to search */
+static const SpreadsheetSearchArea noteOptionsTable[] = {
+    SSA_SEARCH_FORMULAS | SSA_SEARCH_NOTES,	/* SNOT_INCLUDE_NOTE */
+    SSA_SEARCH_FORMULAS,			/* SNOT_EXCLUDE_NOTE */
+    SSA_SEARCH_NOTES				/* SNOT_NOTE_ONLY */
+};
+
+/***********************************************************************
+ *		The dialogs (GPC)
+ ***********************************************************************/
+
+/* SearchDialog: a yes/no question; returns the InteractionCommand */
+static word
+SearchDialog(optr string)
+{
+    word ic;
+
+    MemLock(OptrToHandle(string));
+    ic = UserStandardDialog(NULL, NULL, NULL, NULL,
+			    LMemDeref(string),
+			    (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+			    (GIT_AFFIRMATION <<
+			     CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+    return ic;
+}
+
+/* SearchDoDialog: a notification through the application */
+static void
+SearchDoDialog(optr string)
+{
+    optr app = GeodeGetAppObject(0);
+
+    MemLock(OptrToHandle(string));
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(0, NullOptr, NULL,
+			NULL, NULL, NULL, LMemDeref(string),
+			(CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+			(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+}
+
+/***********************************************************************
+ *		Searching a cell
+ ***********************************************************************/
+
+/*
+ * Search text (length characters; 0: null-terminated) for the search
+ * string; TRUE if found: *start the character offset of the match,
+ * *matchLen its length.
+ */
+static Boolean
+SearchInText(const SearchLocals *sl, const TCHAR *text, word length,
+	     word *start, word *matchLen)
+{
+    const TCHAR *match;
+
+    if (length == 0)
+	length = LocalStringLength((const char *) text);
+    if (length == 0)
+	return FALSE;			/* nothing to search in */
+    match = (const TCHAR *) TextSearchInString((const char *) text,
+				(const char *) text,
+				(const char *) (text + length - 1), length,
+				(const char *) SearchString(sl), 0,
+				SearchOptionsInCell(sl), matchLen);
+    if (match == NULL)
+	return FALSE;
+    *start = (word) (match - text);
+    return TRUE;
+}
+
+/*
+ * SearchFormula: the cell's formula (as the edit bar shows it); TRUE if
+ * it has the string (SL_startPos..SL_endPos the match).
+ */
+static Boolean
+SearchFormula(SearchLocals *sl, word row, word column, const void *cell)
+{
+    TCHAR buffer[MAX_CELL_TEXT_SIZE / sizeof(TCHAR) + 1];
+    word length, start, matchLen;
+
+    length = FormatCellContents(sl->SL_spreadsheet, cell, buffer, row,
+				column);
+    /* if no string, no match */
+    if (!length || !SearchInText(sl, buffer, length, &start, &matchLen))
+	return FALSE;
+    sl->SL_startPos = start;
+    sl->SL_endPos = (word) (start + matchLen);
+    sl->SL_foundArea |= SSA_SEARCH_FORMULAS;
+    return TRUE;
+}
+
+/*
+ * FormatCellResult: the text of the cell's value: a formula's result,
+ * a text cell's text or a number formatted with the cell's format.
+ */
+static const TCHAR *
+FormatCellResult(optr oself, const void *cell, TCHAR *buffer)
+{
+    const CellCommon *cc = cell;
+    SpreadsheetInstance *ssi;
+    FloatNum num;
+    word format;
+
+    ECCheckInstancePtr(oself);
+    switch (cc->CC_type) {
+    case CT_FORMULA:
+	(void) FormulaCellGetResult(oself, cell, buffer);
+	return buffer;
+    case CT_TEXT:
+	return (const TCHAR *) ((const byte *) cell + sizeof(CellText));
+    case CT_CONSTANT:
+	format = StyleGetAttrByToken(oself, cc->CC_attrs,
+				     offsetof(CellAttrs, CA_format));
+	memcpy(&num, (const byte *) cell + offsetof(CellConstant, CC_current),
+	       sizeof(num));
+	ssi = SpreadsheetInstOf(oself);
+	(void) FloatFormatNumber(format, ssi->SSI_formatArray,
+				 ssi->SSI_cellParams.CFP_file, &num,
+				 (char *) buffer);
+	return buffer;
+    }
+    /* (the asm formatted any other cell as a number) */
+    buffer[0] = 0;
+    return buffer;
+}
+
+/*
+ * SearchValue: the cell's value as text; TRUE if it has the string.
+ * (SSA_SEARCH_VALUES is never set.)
+ */
+static Boolean
+SearchValue(SearchLocals *sl, const void *cell)
+{
+    TCHAR buffer[MAX_CELL_TEXT_SIZE / sizeof(TCHAR) + 1];
+    const TCHAR *text;
+    word start, matchLen;
+
+    text = FormatCellResult(sl->SL_spreadsheet, cell, buffer);
+    if (!SearchInText(sl, text, 0, &start, &matchLen))
+	return FALSE;
+    /* (only the area: no positions) */
+    sl->SL_foundArea = SSA_SEARCH_VALUES;
+    return TRUE;
+}
+
+/* SearchNotes: the cell's note; TRUE if it has the string */
+static Boolean
+SearchNotes(SearchLocals *sl, const void *cell)
+{
+    const CellCommon *cc = cell;
+    const TCHAR *note;
+    word start, matchLen;
+    Boolean found;
+
+    if (!(cc->CC_notes >> 16))
+	return FALSE;			/* no note */
+    /* lock the note down and search it */
+    note = DBLock(SpreadsheetInstOf(sl->SL_spreadsheet)->
+		  SSI_cellParams.CFP_file,
+		  (DBGroup) (cc->CC_notes >> 16), (DBItem) cc->CC_notes);
+    found = SearchInText(sl, note, 0, &start, &matchLen);
+    DBUnlock((void *) note);
+    if (!found)
+	return FALSE;
+    sl->SL_foundArea = SSA_SEARCH_NOTES;
+    sl->SL_startPos = start;
+    sl->SL_endPos = (word) (start + matchLen);
+    return TRUE;
+}
+
+/* SearchCellCallback's work: TRUE if the cell matches */
+static Boolean
+SearchCell(SearchLocals *sl, word row, word column, const void *cell)
+{
+    sl->SL_foundCell.CR_row = row;
+    sl->SL_foundCell.CR_column = column;
+    if ((sl->SL_searchArea & SSA_SEARCH_FORMULAS) &&
+	SearchFormula(sl, row, column, cell))
+	return TRUE;
+    if ((sl->SL_searchArea & SSA_SEARCH_VALUES) && SearchValue(sl, cell))
+	return TRUE;
+    if (sl->SL_searchArea & SSA_SEARCH_NOTES)
+	return SearchNotes(sl, cell);
+    return FALSE;
+}
+
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+SearchCellCallback(RangeEnumCallbackParams p)
+{
+    SearchLocals *sl = p.RECP_params->REP_locals;
+
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(
+		SearchCell(sl, p.RECP_row, p.RECP_column, p.RECP_cellData),
+		p.RECP_rangeFlags);
+}
+
+/***********************************************************************
+ *		Going through the range
+ ***********************************************************************/
+
+/* the cells with data of rep's bounds; TRUE if one matched */
+static Boolean
+SearchRangeEnum(optr oself, CRangeEnumParams *rep)
+{
+    return RangeEnum(SpreadsheetCFP(oself), rep, 0);
+}
+
+/*
+ * RangeEnumBackwards: the cells with data of rep's bounds from the
+ * bottom right to the top left; TRUE if one matched.
+ */
+static Boolean
+RangeEnumBackwards(SearchLocals *sl, CRangeEnumParams *rep)
+{
+    const Rectangle *b = &rep->CREP_params.REP_bounds;
+    void *cell;
+    word row, column;
+    Boolean found;
+
+    row = (word) b->R_bottom;
+    do {
+	column = (word) b->R_right;
+	do {
+	    cell = SpreadsheetCellLock(sl->SL_spreadsheet, row, column);
+	    if (cell) {
+		found = SearchCell(sl, row, column, cell);
+		SpreadsheetCellUnlock(cell);
+		if (found)
+		    return TRUE;
+	    }
+	    column--;
+	} while ((sword) column >= 0 && column >= (word) b->R_left);
+	row--;
+    } while ((sword) row >= 0 && row >= (word) b->R_top);
+    return FALSE;
+}
+
+/*
+ * ProcessRowWiseRange: forward from the active cell: the rest of its
+ * row, the rows below, (asking) the rows above, and its row up to and
+ * including it.  TRUE if found (or the user stopped: SL_abortSearch).
+ */
+static Boolean
+ProcessRowWiseRange(SearchLocals *sl, CRangeEnumParams *rep)
+{
+    optr oself = sl->SL_spreadsheet;
+    Rectangle *b = &rep->CREP_params.REP_bounds;
+    SpreadsheetInstance *ssi;
+    Rectangle save;
+    Boolean found;
+
+    ECCheckInstancePtr(oself);
+    /* after the active cell to the end of the row (if any cells are to
+     * its right) */
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_active.CR_column != (word) b->R_right &&
+	ssi->SSI_active.CR_column != ssi->SSI_maxCol) {
+	save = *b;
+	b->R_top = b->R_bottom = (sword) ssi->SSI_active.CR_row;
+	b->R_left = (sword) (ssi->SSI_active.CR_column + 1);
+	found = SearchRangeEnum(oself, rep);
+	*b = save;
+	if (found)
+	    return TRUE;
+    }
+    /* the range below the active cell (if any cells are below) */
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_active.CR_row != (word) b->R_bottom &&
+	ssi->SSI_active.CR_row != ssi->SSI_maxRow) {
+	save = *b;
+	b->R_top = (sword) (ssi->SSI_active.CR_row + 1);
+	found = SearchRangeEnum(oself, rep);
+	*b = save;
+	if (found)
+	    return TRUE;
+    }
+#ifdef GPC
+    /* ask if we should wrap around, if there's anything to wrap to */
+    ssi = SpreadsheetInstOf(oself);
+    if ((ssi->SSI_active.CR_row | ssi->SSI_active.CR_column) != 0 &&
+	(ssi->SSI_active.CR_row != (word) b->R_top ||
+	 ssi->SSI_active.CR_column != (word) b->R_left)) {
+	sl->SL_abortSearch = TRUE;
+	if (SearchDialog(@SearchForwardEnd) != IC_YES)
+	    return TRUE;		/* pretend a match: don't wrap */
+	sl->SL_abortSearch = FALSE;
+    }
+#endif
+    /* the rows above the active cell (if it isn't at the top) */
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_active.CR_row != (word) b->R_top &&
+	ssi->SSI_active.CR_row != 0) {
+	save = *b;
+	b->R_bottom = (sword) (ssi->SSI_active.CR_row - 1);
+	found = SearchRangeEnum(oself, rep);
+	*b = save;
+	if (found)
+	    return TRUE;
+    }
+    /*
+     * Finally from the left edge of the range to the active cell,
+     * always, so the active cell is included.
+     */
+    ssi = SpreadsheetInstOf(oself);
+    save = *b;
+    b->R_top = b->R_bottom = (sword) ssi->SSI_active.CR_row;
+    b->R_right = (sword) ssi->SSI_active.CR_column;
+    found = SearchRangeEnum(oself, rep);
+    *b = save;
+    return found;
+}
+
+/*
+ * ProcessRowWiseRangeBackwards: backward from the active cell: its row
+ * before it, the rows above, (asking) the rows below, and its row from
+ * it to the end.  TRUE if found (or the user stopped).
+ */
+static Boolean
+ProcessRowWiseRangeBackwards(SearchLocals *sl, CRangeEnumParams *rep)
+{
+    optr oself = sl->SL_spreadsheet;
+    Rectangle *b = &rep->CREP_params.REP_bounds;
+    SpreadsheetInstance *ssi;
+    Rectangle save;
+    Boolean found;
+
+    ECCheckInstancePtr(oself);
+    /* from the active cell to the start of the row (unless there) */
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_active.CR_column != (word) b->R_left) {
+	save = *b;
+	b->R_top = b->R_bottom = (sword) ssi->SSI_active.CR_row;
+	b->R_right = (sword) (ssi->SSI_active.CR_column - 1);
+	found = RangeEnumBackwards(sl, rep);
+	*b = save;
+	if (found)
+	    return TRUE;
+    }
+    /* the range above the active cell (if there are rows above) */
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_active.CR_row != (word) b->R_top &&
+	ssi->SSI_active.CR_row != 0) {
+	save = *b;
+	b->R_bottom = (sword) (ssi->SSI_active.CR_row - 1);
+	found = RangeEnumBackwards(sl, rep);
+	*b = save;
+	if (found)
+	    return TRUE;
+    }
+#ifdef GPC
+    /* ask if we should wrap around, if there's anything to wrap to */
+    ssi = SpreadsheetInstOf(oself);
+#ifdef GPC_ONLY
+    if (!(ssi->SSI_active.CR_row == 127 &&
+	  ssi->SSI_active.CR_column == 127) &&
+#else
+    if (!(ssi->SSI_active.CR_row == ssi->SSI_maxRow &&
+	  ssi->SSI_active.CR_column != ssi->SSI_maxCol) &&
+#endif
+	(ssi->SSI_active.CR_row != (word) b->R_bottom ||
+	 ssi->SSI_active.CR_column != (word) b->R_right)) {
+	sl->SL_abortSearch = TRUE;
+	if (SearchDialog(@SearchBackwardEnd) != IC_YES)
+	    return TRUE;		/* pretend a match: don't wrap */
+	sl->SL_abortSearch = FALSE;
+    }
+#endif
+    /* the rows below the active cell (unless at the bottom) */
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_active.CR_row != (word) b->R_bottom &&
+	ssi->SSI_active.CR_row != ssi->SSI_maxRow) {
+	save = *b;
+	b->R_top = (sword) (ssi->SSI_active.CR_row + 1);
+	found = RangeEnumBackwards(sl, rep);
+	*b = save;
+	if (found)
+	    return TRUE;
+    }
+    /*
+     * Finally from the right edge of the range to the active cell, so
+     * the active cell is included.
+     */
+    ssi = SpreadsheetInstOf(oself);
+    if (ssi->SSI_active.CR_column == ssi->SSI_maxCol)
+	return FALSE;
+    save = *b;
+    b->R_left = (sword) ssi->SSI_active.CR_column;
+    b->R_top = b->R_bottom = (sword) ssi->SSI_active.CR_row;
+    found = RangeEnumBackwards(sl, rep);
+    *b = save;
+    return found;
+}
+
+/*
+ * SearchCells: the range is the selection, or the whole spreadsheet
+ * (without the locked rows and columns) if one cell is selected; TRUE
+ * if a match was found.
+ */
+static Boolean
+SearchCells(SearchLocals *sl)
+{
+    optr oself = sl->SL_spreadsheet;
+    CRangeEnumParams rep;
+    Rectangle *b = &rep.CREP_params.REP_bounds;
+    SpreadsheetInstance *ssi;
+    SpreadsheetDocOrigin *sdo;
+
+    ECCheckInstancePtr(oself);
+    memset(&rep, 0, sizeof(rep));
+    ssi = SpreadsheetInstOf(oself);
+    b->R_top = (sword) ssi->SSI_selected.CR_start.CR_row;
+    b->R_bottom = (sword) ssi->SSI_selected.CR_end.CR_row;
+    b->R_left = (sword) ssi->SSI_selected.CR_start.CR_column;
+    b->R_right = (sword) ssi->SSI_selected.CR_end.CR_column;
+    if (b->R_top == b->R_bottom && b->R_left == b->R_right) {
+	/* a single cell: the spreadsheet's extent */
+	CellGetExtent(SpreadsheetCFP(oself), &rep.CREP_params);
+	if (b->R_top == -1)
+	    return FALSE;
+	/*
+	 * Locked rows and columns: the origin of the range moved so it
+	 * does not include them.
+	 */
+	sdo = ObjVarFindData(oself, TEMP_SPREADSHEET_DOC_ORIGIN);
+	if (sdo) {
+	    if ((sword) sdo->SDO_rowCol.CR_row > b->R_bottom ||
+		(sword) sdo->SDO_rowCol.CR_column > b->R_right)
+		return FALSE;
+	    b->R_top = (sword) sdo->SDO_rowCol.CR_row;
+	    b->R_left = (sword) sdo->SDO_rowCol.CR_column;
+	}
+    }
+    /* a callback for each cell */
+    rep.CREP_params.REP_callback = SearchCellCallback;
+    rep.CREP_params.REP_locals = sl;
+    if (sl->SL_searchStruct->params & SO_BACKWARD_SEARCH)
+	return ProcessRowWiseRangeBackwards(sl, &rep);
+    return ProcessRowWiseRange(sl, &rep);
+}
+
+/* SearchTextObjects: no text objects supported yet */
+static Boolean
+SearchTextObjects(void)
+{
+    return FALSE;
+}
+
+/***********************************************************************
+ *		The match
+ ***********************************************************************/
+
+/* MoveToFoundCell: the found cell becomes the active cell */
+static void
+MoveToFoundCell(SearchLocals *sl)
+{
+    MoveActiveCell(sl->SL_spreadsheet, sl->SL_foundCell.CR_row,
+		   sl->SL_foundCell.CR_column);
+}
+
+/*
+ * HandleFormulaMatch: to the cell (the asm left selecting
+ * SL_startPos..SL_endPos in the edit bar and giving it the focus
+ * commented out: "fix when search UI is updated").
+ */
+static void
+HandleFormulaMatch(SearchLocals *sl)
+{
+    ECCheckInstancePtr(sl->SL_spreadsheet);
+    MoveToFoundCell(sl);
+}
+
+/* HandleValueMatch: to the cell */
+static void
+HandleValueMatch(SearchLocals *sl)
+{
+    ECCheckInstancePtr(sl->SL_spreadsheet);
+    MoveToFoundCell(sl);
+}
+
+/* HandleNoteMatch: to the cell, and the note up */
+static void
+HandleNoteMatch(SearchLocals *sl)
+{
+    Boolean hasNote;
+
+    ECCheckInstancePtr(sl->SL_spreadsheet);
+    MoveActiveCell(sl->SL_spreadsheet, sl->SL_foundCell.CR_row,
+		   sl->SL_foundCell.CR_column);
+    (void) SendBringUpNote(sl->SL_spreadsheet, sl->SL_foundCell.CR_row,
+			   sl->SL_foundCell.CR_column, 0, &hasNote);
+}
+
+/* HandleTextObjectMatch: we don't support graphics now */
+static void
+HandleTextObjectMatch(SearchLocals *sl)
+{
+    (void) sl;
+    FatalError((word) -1);
+}
+
+/* HandleMatch: show the match, its cell centered */
+static void
+HandleMatch(SearchLocals *sl)
+{
+    centerFlag++;			/* center the matched cell */
+    if (sl->SL_foundArea & SSA_SEARCH_FORMULAS)
+	HandleFormulaMatch(sl);
+    else if (sl->SL_foundArea & SSA_SEARCH_VALUES)
+	HandleValueMatch(sl);
+    else if (sl->SL_foundArea & SSA_SEARCH_NOTES)
+	HandleNoteMatch(sl);
+    else
+	HandleTextObjectMatch(sl);
+    centerFlag = 0;
+}
+
+/***********************************************************************
+ *		SpreadsheetSearch -- MSG_SEARCH
+ ***********************************************************************
+ * Search for the string of the SearchReplaceStruct block (freed here);
+ * tell the controller if it isn't found.
+ */
+@extern method SpreadsheetClass, MSG_SEARCH
+{
+    SearchLocals sl;
+    SearchNoteOptionType noteOption;
+    optr reply;
+    Boolean found;
+
+    memset(&sl, 0, sizeof(sl));
+    sl.SL_spreadsheet = oself;
+    sl.SL_foundArea = 0;		/* nothing found yet */
+    sl.SL_abortSearch = FALSE;
+    sl.SL_startPos = sl.SL_endPos = (word) -1;
+    sl.SL_foundCell.CR_row = sl.SL_foundCell.CR_column = (word) -1;
+    sl.SL_searchStruct = MemLock(searchInfo);
+
+    /* the note option of the search controller: the areas to search */
+    reply = sl.SL_searchStruct->replyObject;
+    noteOption = @call reply::MSG_SRC_GET_NOTE_SEARCH_STATE();
+    sl.SL_searchArea = noteOptionsTable[noteOption];
+
+    /* from the top: the active cell to A1 first */
+    if (sl.SL_searchStruct->params & SO_START_FROM_TOP)
+	@call oself::MSG_SPREADSHEET_MOVE_ACTIVE_CELL(0, 0);
+
+    found = SearchCells(&sl) || SearchTextObjects();
+    if (!found) {
+	/*
+	 * Tell the SearchReplaceControl (whoever listens) with our own
+	 * message (GPC; this build always is: not SRS_replyMsg).
+	 */
+	SearchDoDialog(@SearchNotFound);
+	reply = sl.SL_searchStruct->replyObject;
+	@send reply::MSG_ABORT_ACTIVE_SEARCH();
+    }
+    MemFree(searchInfo);
+    if (!found)
+	return;
+#ifdef GPC
+    if (sl.SL_abortSearch)
+	return;
+#endif
+    /* a match: do something interesting */
+    HandleMatch(&sl);
+}

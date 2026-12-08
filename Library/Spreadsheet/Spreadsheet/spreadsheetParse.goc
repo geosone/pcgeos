@@ -1,0 +1,754 @@
+/*
+ * spreadsheetParse.goc -- after spreadsheetParse.asm: the callback of
+ * the parse library (ParserCallback) and its handlers: function and
+ * name tokens, name space, the spreadsheet's and the application's
+ * functions, name definitions, the dependency cells and the values of
+ * cells for the evaluator.
+ *
+ * The parse library calls ParserCallback with the C_CallbackStruct of
+ * the C structure at the start of a PCT_vars (Port32/ABI.md 13bj,
+ * ssheetInt.goh); the handlers fill in its results.  A flag of the
+ * structure is set as 0xff (the library reads bit 7).  The evaluator's
+ * stacks are the DOS16 bytes: an argument is its type byte and its
+ * data, an operator its type byte and (a function's) ID word, read by
+ * byte offset.
+ *
+ * The PC_* routines of the contract (also called by the public
+ * SpreadsheetParse* routines of spreadsheetC.goc, with the
+ * application's structures) take the spreadsheet from CP_cellParams;
+ * ParserCallback has it in PCTV_spreadsheet and calls the same work
+ * routines with it.
+ */
+@include "ssheetInt.goh"
+#include <stddef.h>
+
+/* the CommonParameters of the C structures (all start with them) */
+#define CB_COMMON(cs)	((CommonParameters *) (cs)->C_params.CP_params)
+#define CB_SET(b)	((b) = 0xff)
+
+/* the instance (CP_cellParams) and its CellFunctionParameters */
+#define CP_INST(cp)	((SpreadsheetInstance *) (cp)->CP_cellParams)
+#define CP_CFP(cp)	(&CP_INST(cp)->SSI_cellParams)
+
+/* an operator element: its type, a function's ID (unaligned word) */
+#define OSE_TYPE_OF(p)	((p)[0])
+#define OSE_FUNC_ID(p)	((word) ((p)[1] | ((p)[2] << 8)))
+/* an argument element: its type, the error code of an error */
+#define ASE_TYPE_OF(p)	((p)[0])
+#define ASE_ERROR_OF(p)	((p)[1])
+
+static Boolean NameToTokenInt(optr o, ParserParameters *pp, const TCHAR *text,
+			      word length, word *token, byte *error);
+static Boolean DerefCellInt(EvalParameters *ep, word row, byte column,
+			    DerefFlags flags, const byte *opStack);
+static void CreateNameCell(optr o, word token);
+
+/* zeroNumber: a 0 FloatNum */
+static const FloatNum zeroNumber = {0, 0, 0, 0, 0};
+
+/***********************************************************************
+ *		ParserCallSubclass
+ ***********************************************************************/
+
+/*
+ * TRUE if the spreadsheet supports application functions
+ * (SF_APPLICATION_FUNCTIONS): only then are the messages sent (the
+ * asm's ParserCallSubclass, zero flag clear if the call was made).
+ */
+static Boolean
+AppFunctions(optr o)
+{
+    return (SpreadsheetInstOf(o)->SSI_flags & SF_APPLICATION_FUNCTIONS) != 0;
+}
+
+/* the instance again in CP_cellParams after a message (it may move) */
+static void
+RefreshCellParams(optr o, CommonParameters *cp)
+{
+    cp->CP_cellParams = SpreadsheetInstOf(o);
+}
+
+#ifdef DO_DBCS
+/*
+ * Compare a DBCS string and an ASCII one of n characters, case
+ * ignored; a non-ASCII character never matches.  0 if equal (the asm's
+ * zero flag).
+ */
+static sword
+SSheetCmpStringsDBCSToSBCSNoCase(const wchar *s, const char *a, word n)
+{
+    sword r;
+
+    while (n--) {
+	if (*s >> 8)
+	    return 1;
+	r = LocalCmpCharsNoCase(*s, (byte) *a);
+	if (r)
+	    return r;
+	s++;
+	a++;
+    }
+    return 0;
+}
+#endif
+
+/***********************************************************************
+ *		The handlers
+ ***********************************************************************/
+
+/*
+ * CT_FUNCTION_TO_TOKEN: the spreadsheet's functions (funcNameTable),
+ * then the subclass's (MSG_SPREADSHEET_FUNCTION_TO_TOKEN).
+ */
+static void
+PC_FunctionToToken(optr o, C_CallbackStruct *cs)
+{
+    ParserParameters *pp = cs->C_params.CP_params;
+    const char *text = cs->C_u.CT_ftt.text;
+    word length = cs->C_u.CT_ftt.length, i, id = 0;
+    Boolean found = FALSE;
+
+    for (i = 0; i < NUM_SPREADSHEET_FUNCTIONS; i++) {
+	/* (the asm compared the low bytes of the lengths) */
+	if ((byte) length != (byte) funcNameTable[i][0])
+	    continue;
+#ifdef DO_DBCS
+	if (SSheetCmpStringsDBCSToSBCSNoCase((const wchar *) text,
+					     funcNameTable[i] + 1, length))
+	    continue;
+#else
+	if (LocalCmpStringsNoCase(text, funcNameTable[i] + 1, length))
+	    continue;
+#endif
+	pp->PP_flags |= (byte) funcFlagsTable[i];
+	id = funcIDTable[i];
+	found = TRUE;
+	break;
+    }
+    if (!found && AppFunctions(o)) {
+	found = @call o::MSG_SPREADSHEET_FUNCTION_TO_TOKEN((TCHAR *) text,
+							   length, &id);
+	RefreshCellParams(o, &pp->PP_common);
+    }
+    cs->C_u.CT_ftt.funcID = id;
+    cs->C_u.CT_ftt.isFunctionName = found ? 0xff : 0;
+}
+
+/* CT_CHECK_NAME_EXISTS: set if the name exists and is defined */
+static void
+PC_CheckNameExists(optr o, C_CallbackStruct *cs)
+{
+    word token;
+    NameFlags flags;
+
+    cs->C_u.CT_cne.nameExists = 0;
+    if (NameTokenFromText(o, (const TCHAR *) cs->C_u.CT_cne.text,
+			  cs->C_u.CT_cne.length, &token, &flags) &&
+	!(flags & NF_UNDEFINED))
+	CB_SET(cs->C_u.CT_cne.nameExists);
+}
+
+/* CT_CHECK_NAME_SPACE: room for numToAllocate new names? */
+static void
+PC_CheckNameSpace(optr o, C_CallbackStruct *cs)
+{
+    cs->C_u.CT_cns.errorOccurred = 0;
+    cs->C_u.CT_cns.error = 0;
+    if (cs->C_u.CT_cns.numToAllocate <= NameCountNamesLeft(o)) {
+	CB_SET(cs->C_u.CT_cns.enoughSpace);
+    } else {
+	cs->C_u.CT_cns.enoughSpace = 0;
+	CB_SET(cs->C_u.CT_cns.errorOccurred);
+	cs->C_u.CT_cns.error = PSEE_NOT_ENOUGH_NAME_SPACE;
+    }
+}
+
+/*
+ * CT_EVAL_FUNCTION: the spreadsheet's functions
+ * (SpreadsheetCallFunctionHandler), the others to the subclass
+ * (MSG_SPREADSHEET_EVAL_FUNCTION; nothing if it does not take
+ * application functions).
+ */
+static void
+PC_EvalFunction(optr o, C_CallbackStruct *cs)
+{
+    EvalParameters *ep = cs->C_params.CE_params;
+    SpreadsheetEvalFuncParams sefp;
+    byte *passed = cs->C_u.CT_ef.argStack;
+    Boolean err = FALSE;
+    byte error = 0;
+
+    if (cs->C_u.CT_ef.funcID < FUNCTION_ID_LAST_SPREADSHEET_FUNCTION) {
+	err = SpreadsheetCallFunctionHandler(ep, cs->C_u.CT_ef.funcID,
+					     cs->C_u.CT_ef.numArgs,
+					     cs->C_u.CT_ef.opStack,
+					     &cs->C_u.CT_ef.argStack, &error);
+    } else if (AppFunctions(o)) {
+	ep->EP_argStack = passed;
+	sefp.SEFP_evalParams = ep;
+	sefp.SEFP_opStack = cs->C_u.CT_ef.opStack;
+	sefp.SEFP_argStack = passed;
+	sefp.SEFP_funcID = cs->C_u.CT_ef.funcID;
+	sefp.SEFP_nArgs = cs->C_u.CT_ef.numArgs;
+	sefp.SEFP_error = 0;
+	err = @call o::MSG_SPREADSHEET_EVAL_FUNCTION(&sefp);
+	RefreshCellParams(o, &ep->EP_common);
+	/* the new top: handed back, or moved with the push routines */
+	cs->C_u.CT_ef.argStack = (sefp.SEFP_argStack != passed) ?
+	    sefp.SEFP_argStack : ep->EP_argStack;
+	error = sefp.SEFP_error;
+    }
+    cs->C_u.CT_ef.errorOccurred = err ? 0xff : 0;
+    cs->C_u.CT_ef.error = error;
+}
+
+/* CT_LOCK_NAME: the definition of a name (only PSEE_UNDEFINED_NAME) */
+static void
+PC_LockName(optr o, C_CallbackStruct *cs)
+{
+    void *def;
+    byte error = 0;
+
+    /* the definition as for the evaluation: its EP_flags */
+    if (NameLockDefinitionFlags(o, cs->C_u.CT_ln.nameToken,
+				cs->C_params.CE_params->EP_flags, &def,
+				&error)) {
+	CB_SET(cs->C_u.CT_ln.errorOccurred);
+	cs->C_u.CT_ln.error = error;
+    } else {
+	cs->C_u.CT_ln.defPtr = def;
+	cs->C_u.CT_ln.errorOccurred = 0;
+    }
+}
+
+/* CT_UNLOCK: a name's definition */
+static void
+PC_Unlock(C_CallbackStruct *cs)
+{
+    SpreadsheetCellUnlock(cs->C_u.CT_ul.dataPtr);
+}
+
+/*
+ * CT_FORMAT_FUNCTION: the name of a spreadsheet function from the
+ * table, of another from the subclass (MSG_SPREADSHEET_FORMAT_FUNCTION,
+ * 256 characters), maxChars at most.
+ */
+static void
+PC_FormatFunction(optr o, C_CallbackStruct *cs)
+{
+    TCHAR buf[256];
+    word id = cs->C_u.CT_ff.funcToken, max = cs->C_u.CT_ff.maxChars;
+    word i, n = 0;
+    TCHAR *dest = (TCHAR *) cs->C_u.CT_ff.textPtr;
+    const char *name;
+
+    if (id < FUNCTION_ID_LAST_SPREADSHEET_FUNCTION) {
+	for (i = 0; i < NUM_SPREADSHEET_FUNCTIONS; i++)
+	    if (funcIDTable[i] == id)
+		break;
+	EC_ERROR_IF(i == NUM_SPREADSHEET_FUNCTIONS, FUNCTION_MUST_EXIST);
+	if (i < NUM_SPREADSHEET_FUNCTIONS) {
+	    name = funcNameTable[i];
+	    n = (byte) name[0];
+	    if (n > max)
+		n = max;
+	    for (i = 0; i < n; i++)
+		dest[i] = (TCHAR) (byte) name[i + 1];
+	}
+    } else {
+	EC_ERROR_IF(!AppFunctions(o), APPLICATION_MUST_HANDLE_THIS_FUNCTION);
+	if (AppFunctions(o)) {
+	    n = @call o::MSG_SPREADSHEET_FORMAT_FUNCTION(buf, id);
+	    RefreshCellParams(o, CB_COMMON(cs));
+	    if (n > max)
+		n = max;
+	    memcpy(dest, buf, n * sizeof(TCHAR));
+	}
+    }
+    cs->C_u.CT_ff.resultPtr = (char *) (dest + n);
+    cs->C_u.CT_ff.numWritten = n;
+}
+
+/* CT_FORMAT_NAME: the text of a name */
+static void
+PC_FormatName(optr o, C_CallbackStruct *cs)
+{
+    word written = 0;
+
+    cs->C_u.CT_fn.resultPtr = (char *)
+	NameTextFromToken(o, cs->C_u.CT_fn.nameToken,
+			  (TCHAR *) cs->C_u.CT_fn.textPtr,
+			  cs->C_u.CT_fn.maxChars, &written);
+    cs->C_u.CT_fn.numWritten = written;
+}
+
+/* CT_FUNCTION_TO_CELL: none for the spreadsheet's functions */
+static void
+PC_FunctionToCell(optr o, C_CallbackStruct *cs)
+{
+    word id = cs->C_u.CT_ftc.funcID, row = 0, column = 0;
+    byte error = 0;
+
+    if (id >= FUNCTION_ID_LAST_SPREADSHEET_FUNCTION) {
+	EC_ERROR_IF(!AppFunctions(o), APPLICATION_MUST_HANDLE_THIS_FUNCTION);
+	if (AppFunctions(o)) {
+	    /* (the structure has no error: the library ignores it) */
+	    (void) @call o::MSG_SPREADSHEET_FUNCTION_TO_CELL(id,
+			cs->C_params.CE_params, &row, &column, &error);
+	    RefreshCellParams(o, CB_COMMON(cs));
+	}
+    }
+    cs->C_u.CT_ftc.row = row;
+    cs->C_u.CT_ftc.column = column;
+}
+
+/***********************************************************************
+ *		The special functions (FILENAME, PAGE, PAGES)
+ ***********************************************************************/
+
+static word
+SubclassSpecialFunction(optr o, CommonParameters *cp, SpecialFunctions sf,
+			TCHAR *buffer)
+{
+    word r;
+
+    r = @call o::MSG_SPREADSHEET_HANDLE_SPECIAL_FUNCTION(sf, buffer);
+    RefreshCellParams(o, cp);
+    return r;
+}
+
+static Boolean
+SFFilenameHandler(optr o, EvalParameters *ep)
+{
+    FileLongName name;
+    word length;
+
+    length = SubclassSpecialFunction(o, &ep->EP_common, SF_FILENAME,
+				     (TCHAR *) name);
+    return ParserEvalPushStringConstant(ep, (const char *) name, length);
+}
+
+static Boolean
+SFPageHandler(optr o, EvalParameters *ep)
+{
+    return ParserEvalPushNumericConstantWord(ep,
+	SubclassSpecialFunction(o, &ep->EP_common, SF_PAGE, NULL));
+}
+
+static Boolean
+SFPagesHandler(optr o, EvalParameters *ep)
+{
+    return ParserEvalPushNumericConstantWord(ep,
+	SubclassSpecialFunction(o, &ep->EP_common, SF_PAGES, NULL));
+}
+
+typedef Boolean SpecialFunctionHandler(optr o, EvalParameters *ep);
+static SpecialFunctionHandler *const specialFunctionHandlers[] = {
+    SFFilenameHandler,
+    SFPageHandler,
+    SFPagesHandler
+};
+
+/* CT_SPECIAL_FUNCTION */
+static void
+PC_SpecialFunction(optr o, C_CallbackStruct *cs)
+{
+    EvalParameters *ep = cs->C_params.CE_params;
+    Boolean err = FALSE;
+
+    ep->EP_argStack = cs->C_u.CT_sf.argStack;
+    EC_ERROR_IF((word) cs->C_u.CT_sf.specialFunction > SF_PAGES,
+		SPREADSHEET_ROUTINE_USING_BAD_PARAMS);
+    if ((word) cs->C_u.CT_sf.specialFunction <= SF_PAGES)
+	err = specialFunctionHandlers[cs->C_u.CT_sf.specialFunction](o, ep);
+    cs->C_u.CT_sf.newArgStack = ep->EP_argStack;
+    cs->C_u.CT_sf.errorOccurred = err ? 0xff : 0;
+    cs->C_u.CT_sf.error = ep->EP_error;
+}
+
+/***********************************************************************
+ *		ParserCallback
+ ***********************************************************************/
+
+/*
+ * The callback of the parse library for every PCT_vars user: the
+ * handler of the CallbackType.  CP_cellParams is taken again first
+ * (the object block may have moved since the PCT_vars was set up).
+ */
+void
+ParserCallback(C_CallbackStruct *cs)
+{
+    PCT_vars *vars = PCTVarsOfCallback(cs);
+    optr o = vars->PCTV_spreadsheet;
+    CommonParameters *cp = CB_COMMON(cs);
+    word token;
+    byte error = 0;
+
+    RefreshCellParams(o, cp);
+    switch (cs->C_callbackType) {
+    case CT_FUNCTION_TO_TOKEN:
+	PC_FunctionToToken(o, cs);
+	break;
+    case CT_NAME_TO_TOKEN:
+	token = 0;
+	if (NameToTokenInt(o, cs->C_params.CP_params,
+			   (const TCHAR *) cs->C_u.CT_ntt.text,
+			   cs->C_u.CT_ntt.length, &token, &error)) {
+	    CB_SET(cs->C_u.CT_ntt.errorOccurred);
+	} else {
+	    cs->C_u.CT_ntt.errorOccurred = 0;
+	}
+	cs->C_u.CT_ntt.nameID = token;
+	cs->C_u.CT_ntt.error = error;
+	break;
+    case CT_CHECK_NAME_EXISTS:
+	PC_CheckNameExists(o, cs);
+	break;
+    case CT_CHECK_NAME_SPACE:
+	PC_CheckNameSpace(o, cs);
+	break;
+    case CT_EVAL_FUNCTION:
+	PC_EvalFunction(o, cs);
+	break;
+    case CT_LOCK_NAME:
+	PC_LockName(o, cs);
+	break;
+    case CT_UNLOCK:
+	PC_Unlock(cs);
+	break;
+    case CT_FORMAT_FUNCTION:
+	PC_FormatFunction(o, cs);
+	break;
+    case CT_FORMAT_NAME:
+	PC_FormatName(o, cs);
+	break;
+    case CT_CREATE_CELL:
+	SpreadsheetCreateEmptyCell(o, cs->C_u.CT_cc.row,
+				   cs->C_u.CT_cc.column);
+	cs->C_u.CT_cc.errorOccurred = 0;
+	break;
+    case CT_EMPTY_CELL:
+	cs->C_u.CT_ec.errorOccurred =
+	    PC_EmptyCell(cs->C_params.DP_params, cs->C_u.CT_ec.row,
+			 cs->C_u.CT_ec.column, &error) ? 0xff : 0;
+	cs->C_u.CT_ec.error = error;
+	break;
+    case CT_NAME_TO_CELL:
+	cs->C_u.CT_ntc.row = NAME_ROW;
+	cs->C_u.CT_ntc.column = cs->C_u.CT_ntc.nameToken;
+	break;
+    case CT_FUNCTION_TO_CELL:
+	PC_FunctionToCell(o, cs);
+	break;
+    case CT_DEREF_CELL:
+	cs->C_params.CE_params->EP_argStack = cs->C_u.CT_dc.argStack;
+	if (DerefCellInt(cs->C_params.CE_params, cs->C_u.CT_dc.row,
+			 cs->C_u.CT_dc.column, cs->C_u.CT_dc.derefFlags,
+			 cs->C_u.CT_dc.opFnStack)) {
+	    CB_SET(cs->C_u.CT_dc.errorOccurred);
+	} else {
+	    cs->C_u.CT_dc.errorOccurred = 0;
+	}
+	cs->C_u.CT_dc.newArgStack = cs->C_params.CE_params->EP_argStack;
+	cs->C_u.CT_dc.error = cs->C_params.CE_params->EP_error;
+	break;
+    case CT_SPECIAL_FUNCTION:
+	PC_SpecialFunction(o, cs);
+	break;
+    default:
+	EC_ERROR(BAD_CALLBACK_TYPE);
+	break;
+    }
+}
+
+/***********************************************************************
+ *		Names
+ ***********************************************************************/
+
+/*
+ * A name's token; an undefined name gets an entry and a cell ("0")
+ * when PF_NEW_NAMES allows it, else PSEE_UNDEFINED_NAME (TRUE).
+ */
+static Boolean
+NameToTokenInt(optr o, ParserParameters *pp, const TCHAR *text, word length,
+	       word *token, byte *error)
+{
+    NameFlags flags;
+
+    if (NameTokenFromText(o, text, length, token, &flags))
+	return FALSE;
+    if (!(pp->PP_flags & PF_NEW_NAMES)) {
+	*error = PSEE_UNDEFINED_NAME;
+	return TRUE;
+    }
+    *token = NameAddUndefinedEntry(o, text, length);
+    CreateNameCell(o, *token);
+    return FALSE;
+}
+
+Boolean
+PC_NameToToken(ParserParameters *params, const TCHAR *text, word length,
+	       word *token, byte *error)
+{
+    return NameToTokenInt(SpreadsheetOptrOfInst(CP_INST(&params->PP_common)),
+			  params, text, length, token, error);
+}
+
+/*
+ * The cell of an undefined name: a formula "0" (so an operator using
+ * the name still gets an argument): CellFormula, then the tokens
+ * PARSER_TOKEN_NUMBER 0 and PARSER_TOKEN_END_OF_EXPRESSION (DOS16
+ * bytes, emptyNameCell).
+ */
+#define EMPTY_NAME_CELL_SIZE	(sizeof(CellFormula) + 1 + 10 + 1)
+
+static void
+CreateNameCell(optr o, word token)
+{
+    byte data[EMPTY_NAME_CELL_SIZE];
+    CellFormula *cf = (CellFormula *) data;
+
+    memset(data, 0, sizeof(data));
+    cf->CF_common.CC_type = CT_FORMULA;
+    cf->CF_return = RT_VALUE;
+    cf->CF_formulaSize = 10 + 2;
+    data[sizeof(CellFormula)] = PARSER_TOKEN_NUMBER;
+    data[sizeof(CellFormula) + 1 + 10] = PARSER_TOKEN_END_OF_EXPRESSION;
+    SpreadsheetCellReplaceAll(o, NAME_ROW, token, data, sizeof(data));
+}
+
+Boolean
+CreateNameCellInstance(optr oself, word column)
+{
+    CreateNameCell(oself, column);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		The dependency cells
+ ***********************************************************************/
+
+Boolean
+PC_CreateCell(DependencyParameters *params, word row, word column,
+	      byte *error)
+{
+    (void) error;
+    SpreadsheetCreateEmptyCell(
+	SpreadsheetOptrOfInst(CP_INST(&params->DP_common)), row, column);
+    return FALSE;
+}
+
+/*
+ * A cell lost its last dependency: it goes if it is an empty cell with
+ * the default style and no note.  (Names stay: the undefined ones are
+ * cleaned up later, NameListCleanupUndefinedEntries.)
+ */
+Boolean
+PC_EmptyCell(DependencyParameters *params, word row, word column,
+	     byte *error)
+{
+    CellFunctionParameters *cfp = CP_CFP(&params->DP_common);
+    CellCommon *cell;
+    Boolean nuke;
+
+    (void) error;
+    if (row == NAME_ROW)
+	return FALSE;
+    cell = CellLock(cfp, row, column);
+    EC_ERROR_IF(!cell, CELL_DOES_NOT_EXIST);
+    if (!cell)
+	return FALSE;
+    nuke = cell->CC_type == CT_EMPTY &&
+	cell->CC_attrs == DEFAULT_STYLE_TOKEN &&
+	(word) (cell->CC_notes >> 16) == 0;
+    SpreadsheetCellUnlock(cell);
+    if (nuke)
+	CellReplace(cfp, row, column, NULL, 0);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		Dereferencing cells
+ ***********************************************************************/
+
+/* an error argument from a CellError */
+static Boolean
+PushCellError(EvalParameters *ep, byte cellError)
+{
+    byte psee = ConvertCellError(cellError);
+
+    if (ParserEvalPushArgument(ep, ESAT_ERROR, 0))
+	return TRUE;
+    ASE_ERROR_OF(ep->EP_argStack) = psee;
+    return FALSE;
+}
+
+/* a string of size bytes, without a leading 1-2-3 quote */
+static Boolean
+PushCellString(EvalParameters *ep, const TCHAR *text, word size)
+{
+    text = Skip123Quote(text, &size);
+    return ParserEvalPushStringConstant(ep, (const char *) text,
+					(word) (size / sizeof(TCHAR)));
+}
+
+static Boolean
+DerefText(EvalParameters *ep, const byte *cell)
+{
+    const TCHAR *text = (const TCHAR *) (cell + sizeof(CellText));
+    word n = 0;
+
+    /* (DBCS: the asm scanned MAX_NAME_BLOCK_SIZE characters at most) */
+    while (text[n]) {
+	n++;
+#ifdef DO_DBCS
+	if (n == MAX_NAME_BLOCK_SIZE / sizeof(wchar))
+	    break;
+#endif
+    }
+    EC_ERROR_IF(text[n], NO_NULL_BYTE_FOUND_IN_TEXT_CELL);
+    return PushCellString(ep, text, (word) (n * sizeof(TCHAR)));
+}
+
+static Boolean
+DerefConstant(EvalParameters *ep, const byte *cell)
+{
+    FloatNum num;
+
+    memcpy(&num, cell + offsetof(CellConstant, CC_current), sizeof(num));
+    return ParserEvalPushNumericConstant(ep, &num);
+}
+
+/*
+ * A formula's result: its value, its text, or its error (a circular
+ * dependence is a circular reference, or 0 while iterating).
+ */
+static Boolean
+DerefFormula(EvalParameters *ep, const byte *cell)
+{
+    const CellFormula *cf = (const CellFormula *) cell;
+    FloatNum num;
+    byte err;
+
+    if (cf->CF_return == RT_VALUE) {
+	memcpy(&num, cell + offsetof(CellFormula, CF_current), sizeof(num));
+	return ParserEvalPushNumericConstant(ep, &num);
+    }
+    if (cf->CF_return == RT_TEXT)
+	return PushCellString(ep, (const TCHAR *) (cell + sizeof(CellFormula) +
+						   cf->CF_formulaSize),
+			      cf->CF_current.RV_TEXT);
+    err = CE_TYPE;
+    if (cf->CF_return == RT_ERROR) {
+	err = cf->CF_current.RV_ERROR;
+	if (err == CE_CIRC_DEPEND) {
+	    if (CP_INST(&ep->EP_common)->SSI_flags & SF_ALLOW_ITERATION) {
+		num = zeroNumber;
+		return ParserEvalPushNumericConstant(ep, &num);
+	    }
+	    err = CE_CIRCULAR_REF;
+	}
+    }
+    return PushCellError(ep, err);
+}
+
+/* a name or chart cell referenced directly: never */
+static Boolean
+DerefError(EvalParameters *ep, const byte *cell)
+{
+    (void) ep;
+    (void) cell;
+    FatalError(SERIOUS_HORRIBLE_ERROR);
+    return FALSE;
+}
+
+/*
+ * No cell or an empty one: 0, marked as from an empty cell.  (The mark
+ * goes on the top even if the push failed, and no error is returned:
+ * the asm's "or" cleared the carry.)
+ */
+static Boolean
+DerefEmpty(EvalParameters *ep, const byte *cell)
+{
+    FloatNum num = zeroNumber;
+
+    (void) cell;
+    (void) ParserEvalPushNumericConstant(ep, &num);
+    ASE_TYPE_OF(ep->EP_argStack) |= ESAT_EMPTY;
+    return FALSE;
+}
+
+static Boolean
+DerefDisplayFormula(EvalParameters *ep, const byte *cell)
+{
+    (void) cell;
+    return PushCellError(ep, CE_TYPE);
+}
+
+typedef Boolean DerefHandler(EvalParameters *ep, const byte *cell);
+static DerefHandler *const derefHandlers[] = {
+    DerefText,			/* CT_TEXT */
+    DerefConstant,		/* CT_CONSTANT */
+    DerefFormula,		/* CT_FORMULA */
+    DerefError,			/* CT_NAME */
+    DerefError,			/* CT_CHART */
+    DerefEmpty,			/* CT_EMPTY */
+    DerefDisplayFormula		/* CT_DISPLAY_FORMULA */
+};
+
+/*
+ * The value of a cell on the argument stack (EP_argStack), the
+ * reference on top popped first unless DF_DONT_POP_ARGUMENT; nothing
+ * if the operator on top is the CELL function (it needs the cell).
+ * TRUE on error (EP_error).
+ */
+static Boolean
+DerefCellInt(EvalParameters *ep, word row, byte column, DerefFlags flags,
+	     const byte *opStack)
+{
+    const byte *cell;
+    Boolean err;
+    byte type;
+
+    if (OSE_TYPE_OF(opStack) == ESOT_FUNCTION &&
+	OSE_FUNC_ID(opStack) == FUNCTION_ID_SPREADSHEET_CELL)
+	return FALSE;
+    if (!(flags & DF_DONT_POP_ARGUMENT))
+	ep->EP_argStack = SpreadsheetPop1Arg(ep->EP_argStack,
+					     ep->EP_opStack);
+    cell = CellLock(CP_CFP(&ep->EP_common), row, column);
+    if (!cell)
+	return DerefEmpty(ep, NULL);
+    type = ((const CellCommon *) cell)->CC_type;
+    EC_ERROR_IF(type > CT_DISPLAY_FORMULA || (type & 1), BAD_CELL_TYPE);
+    err = (type >> 1) < sizeof(derefHandlers) / sizeof(derefHandlers[0]) ?
+	derefHandlers[type >> 1](ep, cell) : DerefError(ep, cell);
+    SpreadsheetCellUnlock((void *) cell);
+    return err;
+}
+
+Boolean
+PC_DerefCell(EvalParameters *params, word row, byte column, DerefFlags flags,
+	     byte **argStack, byte *opStack, byte *error)
+{
+    Boolean err;
+
+    params->EP_argStack = *argStack;
+    err = DerefCellInt(params, row, column, flags, opStack);
+    *argStack = params->EP_argStack;
+    if (err)
+	*error = params->EP_error;
+    return err;
+}
+
+/* one argument off the argument stack: the new top */
+byte *
+SpreadsheetPop1Arg(byte *argStack, byte *opStack)
+{
+    EvalParameters ep;
+
+    ep.EP_argStack = argStack;
+    ep.EP_opStack = opStack;
+    ParserEvalPopNArgs(&ep, 1);
+    return ep.EP_argStack;
+}

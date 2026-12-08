@@ -1,0 +1,442 @@
+/*
+ * spreadsheetFormulaCell.goc -- after spreadsheetFormulaCell.asm:
+ * formula cells: parsing their text, saving the tokens, adding and
+ * removing their dependencies, formatting the formula and its result,
+ * and the name block of a new file (NameInit).
+ *
+ * A formula cell is its CellFormula (DOS16 bytes, packed), then
+ * CF_formulaSize bytes of tokens, then (RT_TEXT) the text of the
+ * result.  The parse library is called with the C structure of the
+ * PCT_vars; the callback of the vars is the one of VP_eval
+ * (SpreadsheetInitCommonParams), put into the structure that is passed
+ * just before each call (the four structures overlap).
+ */
+@include "ssheetInt.goh"
+#include <stddef.h>
+
+/* the tokens of a formula cell */
+#define CF_FORMULA		sizeof(CellFormula)
+
+static void SpreadsheetAllocFormulaCellCommon(optr oself, PCT_vars *vars,
+					      const byte *end, word row,
+					      word column);
+
+/***********************************************************************
+ *		Dependencies
+ ***********************************************************************/
+
+/*
+ * Add (remove FALSE) or remove the dependencies of the cell
+ * (row, column), not a name, without a PCT_vars of the caller.
+ */
+void
+FormulaCellAddParserRemoveDependencies(optr oself, word row, word column,
+				       Boolean remove)
+{
+    PCT_vars vars;
+    EvalParameters *ep = &vars.PCTV_params.VP_eval.CE_parameters;
+
+    SpreadsheetInitCommonParams(oself, &vars);
+    EC_ERROR_IF(row == NAME_ROW, CELL_SHOULD_NOT_BE_A_NAME_CELL);
+    ep->EP_common.CP_row = row;
+    ep->EP_common.CP_column = column;
+    vars.PCTV_row = row;
+    vars.PCTV_column = column;
+    ep->EP_flags = EF_MAKE_DEPENDENCIES;
+    CellAddRemoveDeps(oself, &vars, remove, row, column);
+}
+
+/*
+ * Add or remove the dependencies of the cell (row, column): its
+ * precedents (EP_flags as set by the caller) get it into or out of
+ * their dependency lists.  A failure is fatal.
+ */
+void
+CellAddRemoveDeps(optr oself, PCT_vars *vars, Boolean remove, word row,
+		  word column)
+{
+    CDependencyStruct *ds = &vars->PCTV_params.VP_depend;
+    MemHandle list;
+    int err;
+
+    if (!CreatePrecedentList(oself, vars, row, column, &list))
+	return;
+    ds->DP_callbackPtr = vars->PCTV_params.VP_eval.CE_callbackPtr;
+    if (remove) {
+	err = ParserRemoveDependencies(list, ds);
+	if (err)
+	    FatalError(UNABLE_TO_REMOVE_DEPENDENCIES);
+    } else {
+	err = ParserAddDependencies(list, ds);
+	if (err)
+	    FatalError(UNABLE_TO_ADD_DEPENDENCIES);
+    }
+    MemFree(list);
+}
+
+/*
+ * Add or remove the dependencies of PCTV_row/PCTV_column.  For a name
+ * the cells that use it (also through other names) too
+ * (UpdateNameDependents), then the name's own, to names only.
+ */
+void
+AddRemoveCellDependencies(optr oself, PCT_vars *vars, Boolean remove)
+{
+    EvalParameters *ep = &vars->PCTV_params.VP_eval.CE_parameters;
+    word row = vars->PCTV_row, column = vars->PCTV_column;
+
+    ECCheckInstancePtr(oself);
+    if (row != NAME_ROW) {
+	ep->EP_flags = EF_MAKE_DEPENDENCIES;
+    } else {
+	vars->PCTV_addRem = remove ? 0xffff : 0;
+	UpdateNameDependents(oself, vars, row, column);
+	vars->PCTV_row = row;
+	vars->PCTV_column = column;
+	ep->EP_common.CP_row = row;
+	ep->EP_common.CP_column = column;
+	ep->EP_flags = EF_MAKE_DEPENDENCIES | EF_ONLY_NAMES;
+    }
+    CellAddRemoveDeps(oself, vars, remove, row, column);
+}
+
+/***********************************************************************
+ *		Parsing
+ ***********************************************************************/
+
+/*
+ * A formula cell from its text (length characters); TRUE on a parse
+ * error: *error, the text range *errStart..*errEnd.
+ */
+Boolean
+FormulaCellAlloc(optr oself, const TCHAR *text, word length, word row,
+		 word column, byte *error, word *errStart, word *errEnd)
+{
+    return FormulaCellParseText(oself, text, length, row, column, error,
+				errStart, errEnd);
+}
+
+/*
+ * Parse the text of a cell (NAME_ROW: of a name), then update the
+ * dependencies, save the tokens and evaluate.  Only parse errors are
+ * returned (TRUE; the cell is left as it was); errors of the evaluation
+ * go into the cell.
+ */
+Boolean
+FormulaCellParseText(optr oself, const TCHAR *text, word length, word row,
+		     word column, byte *error, word *errStart, word *errEnd)
+{
+    PCT_vars vars;
+    CParserStruct *ps = &vars.PCTV_params.VP_parser;
+    CParserReturnStruct retval;
+
+    (void) length;	/* (the text ends with its null) */
+    ECCheckInstancePtr(oself);
+    SpreadsheetInitCommonParams(oself, &vars);
+    ps->C_parameters.PP_parserBufferSize = PARSE_TEXT_BUFFER_SIZE;
+    ps->C_parameters.PP_flags = PF_OPERATORS | PF_CELLS | PF_NUMBERS |
+	PF_FUNCTIONS | PF_NAMES | PF_NEW_NAMES;
+    ps->C_callbackPtr = vars.PCTV_params.VP_eval.CE_callbackPtr;
+    if (ParserParseString((char *) text, vars.PCTV_parseBuffer, ps,
+			  &retval)) {
+	*error = retval.PRS_errorCode;
+	*errStart = retval.PRS_textOffsetStart;
+	*errEnd = retval.PRS_textOffsetEnd;
+	return TRUE;
+    }
+    SpreadsheetAllocFormulaCell(oself, &vars, retval.PRS_lastTokenPtr, row,
+				column);
+    return FALSE;
+}
+
+/*
+ * The tokens in PCTV_parseBuffer (up to end) as the formula of the cell
+ * (row, column): the old dependencies out, the formula saved, the new
+ * ones in; then the names nobody uses any more go
+ * (NameListCleanupUndefinedEntries: not before, since an undefined name
+ * the new formula uses was made by the parse and is only referenced
+ * once the dependencies are added).
+ */
+void
+SpreadsheetAllocFormulaCell(optr oself, PCT_vars *vars, const byte *end,
+			    word row, word column)
+{
+    SpreadsheetAllocFormulaCellCommon(oself, vars, end, row, column);
+    NameListCleanupUndefinedEntries(oself);
+}
+
+void
+SpreadsheetAllocFormulaCellNoGC(optr oself, PCT_vars *vars, const byte *end,
+				word row, word column)
+{
+    SpreadsheetAllocFormulaCellCommon(oself, vars, end, row, column);
+}
+
+static void
+SpreadsheetAllocFormulaCellCommon(optr oself, PCT_vars *vars,
+				  const byte *end, word row, word column)
+{
+    CommonParameters *cp = &vars->PCTV_params.VP_eval.CE_parameters.EP_common;
+    byte parserFlags;
+
+    ECCheckInstancePtr(oself);
+    /* from the point of view of the cell (relative references) */
+    vars->PCTV_row = row;
+    vars->PCTV_column = column;
+    cp->CP_row = row;
+    cp->CP_column = column;
+    /* (the evaluation overwrites the parser's structure) */
+    parserFlags = vars->PCTV_params.VP_parser.C_parameters.PP_flags;
+    AddRemoveCellDependencies(oself, vars, TRUE);
+    SaveCellFormula(oself, vars, end,
+		    (parserFlags & PF_CONTAINS_DISPLAY_FUNC) ?
+		    CT_DISPLAY_FORMULA : CT_FORMULA);
+    AddRemoveCellDependencies(oself, vars, FALSE);
+}
+
+/*
+ * Save PCTV_parseBuffer up to end as the formula of the cell
+ * PCTV_row/PCTV_column, made a formula cell of the type first if it is
+ * none (keeping its dependencies), made if it does not exist.
+ */
+void
+SaveCellFormula(optr oself, PCT_vars *vars, const byte *end, CellType type)
+{
+    word row = vars->PCTV_row, column = vars->PCTV_column;
+    word size = (word) (end - vars->PCTV_parseBuffer), delta;
+    CellFormula *cf;
+
+    ECCheckInstancePtr(oself);
+    while (!(cf = SpreadsheetCellLock(oself, row, column)))
+	SpreadsheetCreateEmptyCell(oself, row, column);
+    if (cf->CF_common.CC_type != type) {
+	/* an empty formula cell, the dependencies kept */
+	SpreadsheetCellUnlock(cf);
+	SpreadsheetCellResizeData(oself, row, column,
+				  sizeof(CellFormula) - sizeof(CellCommon));
+	cf = SpreadsheetCellLock(oself, row, column);
+	cf->CF_common.CC_type = type;
+	cf->CF_return = RT_VALUE;
+	cf->CF_formulaSize = 0;
+	memset((byte *) cf + offsetof(CellFormula, CF_current), 0,
+	       sizeof(ReturnValue));
+    }
+    delta = (word) (size - cf->CF_formulaSize);
+    SpreadsheetCellUnlock(cf);
+    InsertIntoCurrentCell(oself, vars, delta, CF_FORMULA);
+    cf = SpreadsheetCellLock(oself, row, column);
+    EC_ERROR_IF(!cf, CELL_DOES_NOT_EXIST);
+    cf->CF_formulaSize = (word) (cf->CF_formulaSize + delta);
+    memcpy((byte *) cf + CF_FORMULA, vars->PCTV_parseBuffer,
+	   cf->CF_formulaSize);
+    UnlockAndDirtyCell(cf);
+}
+
+/*
+ * Insert count bytes (a negative count, as sword: delete) at position
+ * into the cell PCTV_row/PCTV_column.
+ */
+void
+InsertIntoCurrentCell(optr oself, PCT_vars *vars, word count, word position)
+{
+    DBGroupAndItem gi;
+
+    ECCheckInstancePtr(oself);
+    gi = SpreadsheetCellGetDBItem(oself, vars->PCTV_row, vars->PCTV_column);
+    if (!count)
+	return;
+    if ((sword) count > 0)
+	DBInsertAtUngrouped(SpreadsheetCFP(oself)->CFP_file, gi, position,
+			    count);
+    else
+	DBDeleteAtUngrouped(SpreadsheetCFP(oself)->CFP_file, gi, position,
+			    (word) -(sword) count);
+}
+
+/***********************************************************************
+ *		Formatting
+ ***********************************************************************/
+
+/*
+ * The text of the formula's tokens, with a leading "=", into buffer
+ * (*bufSize bytes) for the cell *current (the active cell in the edit
+ * bar, the cell itself for "show formulas"); returns the length of the
+ * formula (without the "="), *bufSize less the "=".
+ */
+word
+FormulaCellFormat(optr oself, const byte *formula, TCHAR *buffer,
+		  word *bufSize, const CellReference *current)
+{
+    PCT_vars vars;
+    CFormatStruct *fs = &vars.PCTV_params.VP_format;
+
+    ECCheckInstancePtr(oself);
+    SpreadsheetInitCommonParams(oself, &vars);
+    fs->CF_parameters.FP_common.CP_row = current->CR_row;
+    fs->CF_parameters.FP_common.CP_column = current->CR_column;
+    *buffer++ = '=';
+    *bufSize = (word) (*bufSize - sizeof(TCHAR));
+#ifdef DO_DBCS
+    EC_ERROR_IF(*bufSize & 1, CELL_NAME_BUFFER_ODDSIZED);
+#endif
+    fs->CF_parameters.FP_nChars = (word) (*bufSize / sizeof(TCHAR));
+    fs->CF_callbackPtr = vars.PCTV_params.VP_eval.CE_callbackPtr;
+    return (word) ParserFormatExpression((byte *) formula, (char *) buffer,
+					 fs);
+}
+
+/* the errors' texts, by CellError: a length byte, then the text */
+static const char *const errorStrings[] = {
+    "\4Why?",		/* CE_NO_ERROR */
+    "\7#CMPLX#",	/* CE_TOO_COMPLEX */
+    "\7#RANGE#",	/* CE_REF_OUT_OF_RANGE */
+    "\6#NAME#",		/* CE_NAME */
+    "\7#COUNT#",	/* CE_ARG_COUNT */
+    "\6#TYPE#",		/* CE_TYPE */
+    "\7#DIV/0#",	/* CE_DIVIDE_BY_ZERO */
+    "\6#CREF#",		/* CE_CIRCULAR_REF */
+    "\7#ERROR#",	/* CE_GEN_ERR */
+    "\4#NA#",		/* CE_NA_ERR */
+    "\10#OVRFLW#",	/* CE_FLOAT_POS_INF */
+    "\10#UNDFLW#",	/* CE_FLOAT_NEG_INF */
+    "\7#VALUE#",	/* CE_FLOAT_GEN_ERR */
+    "\7#CNAME#",	/* CE_CIRC_NAME_REF */
+    "\6#CIRC#",		/* CE_CIRC_DEPEND */
+    "\7#VALUE#"		/* CE_NUM_OUT_OF_RANGE */
+};
+
+/*
+ * The text of an error into buffer, null-terminated (not localized;
+ * DBCS: the single bytes widened); returns the end, past the null.
+ */
+TCHAR *
+CalcFormatError(CellError error, TCHAR *buffer)
+{
+    const char *s = errorStrings[error];
+    word n = (byte) *s++;
+
+    while (n--)
+	*buffer++ = (TCHAR) (byte) *s++;
+    *buffer++ = 0;
+    return buffer;
+}
+
+/* the format of the cell's style and the number formatted with it;
+ * RT_ERROR if it does not format */
+static ReturnType
+FormatCellNumber(optr oself, word attrs, FloatNum *num, TCHAR *buffer)
+{
+    word format;
+    SpreadsheetInstance *ssi;
+
+    format = StyleGetAttrByToken(oself, attrs, offsetof(CellAttrs, CA_format));
+    ssi = SpreadsheetInstOf(oself);
+    if (!FloatFormatNumber(format, ssi->SSI_formatArray,
+			   ssi->SSI_cellParams.CFP_file, num,
+			   (char *) buffer))
+	return RT_ERROR;
+    return RT_VALUE;
+}
+
+/* a string of size bytes, without a leading 1-2-3 quote, null-ended */
+static void
+CopyResultString(const TCHAR *text, word size, TCHAR *buffer)
+{
+    text = Skip123Quote(text, &size);
+    EC_ERROR_IF(size > MAX_CELL_TEXT_SIZE, REQUESTED_ENTRY_IS_TOO_LARGE);
+    memcpy(buffer, text, size);
+    buffer[size / sizeof(TCHAR)] = 0;
+}
+
+/*
+ * The result of a formula cell formatted into buffer: the number in
+ * the cell's format, the text, or the error; the ReturnType (RT_ERROR
+ * also when the number does not format).
+ */
+ReturnType
+FormulaCellGetResult(optr oself, const CellFormula *cell, TCHAR *buffer)
+{
+    const byte *p = (const byte *) cell;
+    FloatNum num;
+
+    ECCheckInstancePtr(oself);
+    EC_ERROR_IF(cell->CF_common.CC_type != CT_FORMULA,
+		CELL_SHOULD_BE_A_FORMULA);
+    if (cell->CF_return == RT_ERROR) {
+	CalcFormatError(cell->CF_current.RV_ERROR, buffer);
+	return RT_ERROR;
+    }
+    if (cell->CF_return == RT_TEXT) {
+	CopyResultString((const TCHAR *) (p + CF_FORMULA +
+					  cell->CF_formulaSize),
+			 cell->CF_current.RV_TEXT, buffer);
+	return RT_TEXT;
+    }
+    EC_ERROR_IF(cell->CF_return != RT_VALUE, ILLEGAL_RETURN_TYPE);
+    memcpy(&num, p + offsetof(CellFormula, CF_current), sizeof(num));
+    return FormatCellNumber(oself, cell->CF_common.CC_attrs, &num, buffer);
+}
+
+/*
+ * The result of a display formula cell (row, column), evaluated now,
+ * formatted into buffer; the ReturnType of the result.  (The asm kept
+ * dx: its dl was the low byte of the cell's segment, no ReturnType.)
+ */
+ReturnType
+FormulaDisplayCellGetResult(optr oself, const CellFormula *cell,
+			    TCHAR *buffer, word row, word column)
+{
+    PCT_vars vars;
+    CommonParameters *cp = &vars.PCTV_params.VP_eval.CE_parameters.EP_common;
+    const byte *res;
+    FloatNum num;
+    word size;
+    byte type;
+
+    ECCheckInstancePtr(oself);
+    SpreadsheetInitCommonParams(oself, &vars);
+    cp->CP_row = row;
+    cp->CP_column = column;
+    vars.PCTV_row = row;
+    vars.PCTV_column = column;
+    res = (const byte *) RecalcFormulaCell(oself, &vars, (void *) cell);
+    type = res[0];
+    if (type & ESAT_ERROR) {
+	CalcFormatError(res[1], buffer);
+	return RT_ERROR;
+    }
+    if (type & ESAT_STRING) {
+	size = (word) ((res[1] | (res[2] << 8)) * sizeof(TCHAR));
+	CopyResultString((const TCHAR *) (res + 3), size, buffer);
+	return RT_TEXT;
+    }
+    EC_ERROR_IF(!(type & ESAT_NUMBER), SERIOUS_HORRIBLE_ERROR);
+    if (!(type & ESAT_NUMBER))
+	return RT_ERROR;
+    /* the number is on the FP stack */
+    FloatPopNumber(&num);
+    return FormatCellNumber(oself, cell->CF_common.CC_attrs, &num, buffer);
+}
+
+/***********************************************************************
+ *		NameInit
+ ***********************************************************************/
+
+/* the name block of a new file: an empty NameHeader; its VM block */
+VMBlockHandle
+NameInit(VMFileHandle file)
+{
+    VMBlockHandle block;
+    MemHandle mem;
+    NameHeader *nh;
+
+    block = VMAlloc(file, sizeof(NameHeader), 0);
+    nh = VMLock(file, block, &mem);
+    nh->NH_definedCount = 0;
+    nh->NH_undefinedCount = 0;
+    nh->NH_nextToken = 0;
+    nh->NH_blockSize = sizeof(NameHeader);
+    VMDirty(mem);
+    VMUnlock(mem);
+    return block;
+}

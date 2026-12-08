@@ -1409,6 +1409,13 @@ vardataAliasLine  :
 		sym->data.symVardata.typeSuffix = 
 		    $3->data.symVardata.typeSuffix;
 		Output("#define %s %d", sym->name, sym->data.symVardata.tag);
+		/*
+		 * COM_GCC: drop the declaration's ';' (it ended up
+		 * in the #define: "#define X 1234;").
+		 */
+		if (compiler == COM_GCC) {
+		    scanSkipAliasSemicolon = TRUE;
+		}
 
 		Symbol_PopScope();
 

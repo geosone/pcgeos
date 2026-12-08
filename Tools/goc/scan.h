@@ -87,6 +87,8 @@ typedef enum {
 } LexicalContexts;
 
 extern LexicalContexts lexContext;
+/* skip a ';' after an @vardataAlias (COM_GCC; ScanNoContext) */
+extern Boolean scanSkipAliasSemicolon;
 
 enum tokNum{BEFORE_FILE,FIRST_OF_FILE,AFTER_FIRST_OF_FILE };
 extern enum tokNum  whichToken;

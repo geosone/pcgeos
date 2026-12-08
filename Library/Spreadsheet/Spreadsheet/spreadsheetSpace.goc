@@ -1,0 +1,1191 @@
+/*
+ * spreadsheetSpace.goc -- after spreadsheetSpace.asm: inserting and
+ * deleting space (rows, columns, parts of them) with the references,
+ * dependencies, header/footer ranges and row/column sizes adjusted, and
+ * clearing cells (MSG_META_DELETE, MSG_SPREADSHEET_CLEAR_SELECTED,
+ * SpreadsheetClearRange).
+ *
+ * The asm's inheritable InsertDeleteParams frame is a structure passed
+ * by pointer; the RangeEnum callbacks find it in REP_locals, and it
+ * holds the spreadsheet (IDP_spreadsheet).  The references in the
+ * formulas, the precedents and the dependency lists are parse's DOS16
+ * bytes (words read and written with memcpy).
+ *
+ * Callbacks that make cells or dependencies may move the DB item block
+ * of the cell RangeEnum has locked (the asm took the segment again from
+ * the block's handle): they take the cell's address again (CellRelock)
+ * and give it back to RangeEnum in REP_cellData.
+ */
+@include "ssheetInt.goh"
+
+/* Structure for InsertDelete */
+typedef struct {
+    /* initialized before InsertDelete */
+    RangeInsertParams	IDP_insertParams;
+    /* figured out by InsertDelete: the range that will vanish */
+    CRangeEnumParams	IDP_rep;
+    word		IDP_curCellRow;		/* the current cell */
+    word		IDP_curCellColumn;
+    EvalRangeData	IDP_newArea;		/* the area newly made */
+    optr		IDP_spreadsheet;
+} InsertDeleteParams;
+
+#define IDPOf(p)	((InsertDeleteParams *) (p).RECP_params->REP_locals)
+#define IDP_DX(idp)	((word) (idp)->IDP_insertParams.RIP_delta.P_x)
+#define IDP_DY(idp)	((word) (idp)->IDP_insertParams.RIP_delta.P_y)
+#define IDP_BOUNDS(idp)	(&(idp)->IDP_insertParams.RIP_bounds)
+#define IDP_NUKE(idp)	(&(idp)->IDP_rep.CREP_params.REP_bounds)
+
+#define DEP_SIZE	3	/* Dependency: D_row word, D_column byte */
+#define DLH_SIZE	4	/* DependencyListHeader */
+
+static inline word
+GetWord(const byte *p)
+{
+    word w;
+
+    memcpy(&w, p, sizeof(w));
+    return w;
+}
+
+static inline void
+SetWord(byte *p, word w)
+{
+    memcpy(p, &w, sizeof(w));
+}
+
+/*
+ * The address of a cell that is locked (by RangeEnum) after its block may
+ * have moved: locked once more and unlocked again.
+ */
+static void *
+CellRelock(optr oself, word row, word column)
+{
+    void *cell = SpreadsheetCellLock(oself, row, column);
+
+    SpreadsheetCellUnlock(cell);
+    return cell;
+}
+
+/***********************************************************************
+ *		IsCellInRange
+ ***********************************************************************
+ * SYNOPSIS:	Does (row, column) fall inside the range?
+ */
+static Boolean
+IsCellInRange(word row, word column, const Rectangle *r)
+{
+    return !(row < (word) r->R_top || row > (word) r->R_bottom ||
+	     column < (word) r->R_left || column > (word) r->R_right);
+}
+
+/***********************************************************************
+ *		AdjustRowIfCurCellMoved / AdjustColumnIfCurCellMoved
+ ***********************************************************************
+ * SYNOPSIS:	Adjust a row/column reference if the current cell was in
+ *		the area that moved, to know where it was before
+ */
+static word
+AdjustRowIfCurCellMoved(const InsertDeleteParams *idp, word ax)
+{
+    word top = (word) (IDP_BOUNDS(idp)->R_top + IDP_DY(idp));
+
+    if (idp->IDP_curCellRow < top)
+	return ax;
+    return (word) (ax - IDP_DY(idp));
+}
+
+static word
+AdjustColumnIfCurCellMoved(const InsertDeleteParams *idp, word ax)
+{
+    word left = (word) (IDP_BOUNDS(idp)->R_left + IDP_DX(idp));
+
+    if (idp->IDP_curCellColumn < left)
+	return ax;
+    return (word) (ax - IDP_DX(idp));
+}
+
+/***********************************************************************
+ *		IsCurrentCellInRange
+ ***********************************************************************
+ * SYNOPSIS:	Is the current cell (where it was before) in the range?
+ */
+static Boolean
+IsCurrentCellInRange(const InsertDeleteParams *idp, const Rectangle *r)
+{
+    return IsCellInRange(AdjustRowIfCurCellMoved(idp, idp->IDP_curCellRow),
+			 AdjustColumnIfCurCellMoved(idp,
+						    idp->IDP_curCellColumn),
+			 r);
+}
+
+/***********************************************************************
+ *		UpdateRefOrDep
+ ***********************************************************************
+ * SYNOPSIS:	Update a reference or dependency (*row, *column with
+ *		CRC_ABSOLUTE for absolute references)
+ *
+ *	References and dependencies are mirror images of each other.  The
+ *	cases:
+ *	(1)	a reference to the area that was nuked: made illegal (-1)
+ *	(2) m->n a relative reference from the area that moved to an
+ *		area that did not: the delta subtracted
+ *	(3) n->m a relative reference from an area that did not move to
+ *		the area that did: the delta added
+ *	(4) n->m an absolute one: the delta added
+ *	(5) m->m an absolute reference from the area that moved into it:
+ *		the delta added
+ *	Others stay.
+ */
+static void
+UpdateRefOrDep(const InsertDeleteParams *idp, word *row, word *column)
+{
+    word ax = *row, cx = *column, di, si;
+    const Rectangle *moved = IDP_BOUNDS(idp);
+
+    /* the low 15 bits are a signed value: sign extend them */
+    di = (word) ((sword) (word) (ax << 1) >> 1);
+    si = (word) ((sword) (word) (cx << 1) >> 1);
+    /*
+     * di/si: where the reference went before (relative references from
+     * the area that moved are adjusted by the space inserted/deleted)
+     */
+    if (!(ax & CRC_ABSOLUTE)) {
+	di = (word) (di + idp->IDP_curCellRow);
+	di = AdjustRowIfCurCellMoved(idp, di);
+    }
+    if (!(cx & CRC_ABSOLUTE)) {
+	si = (word) (si + idp->IDP_curCellColumn);
+	si = AdjustColumnIfCurCellMoved(idp, si);
+    }
+    /* (1): into the range that got nuked */
+    if (IsCellInRange(di, si, IDP_NUKE(idp))) {
+	*row = (word) -1;
+	*column = (word) -1;
+	return;
+    }
+    if (IsCellInRange(di, si, moved)) {
+	if (IsCurrentCellInRange(idp, moved)) {
+	    /* (5): both moved; the absolute parts get the delta */
+	    if (ax & CRC_ABSOLUTE)
+		ax = (word) (((word) (ax & ~CRC_ABSOLUTE) + IDP_DY(idp)) |
+			     CRC_ABSOLUTE);
+	    if (cx & CRC_ABSOLUTE)
+		cx = (word) (((word) (cx & ~CRC_ABSOLUTE) + IDP_DX(idp)) |
+			     CRC_ABSOLUTE);
+	} else {
+	    /* (3), (4): from a static area into the one that moved */
+	    di = (word) ((ax + IDP_DY(idp)) & CRC_VALUE);
+	    si = (word) ((cx + IDP_DX(idp)) & CRC_VALUE);
+	    ax = (word) ((ax & CRC_ABSOLUTE) | di);
+	    cx = (word) ((cx & CRC_ABSOLUTE) | si);
+	}
+    } else {
+	/* (2): to a static area; only from the area that moved */
+	if (!IsCurrentCellInRange(idp, moved))
+	    return;
+	if (!(ax & CRC_ABSOLUTE))
+	    ax = (word) ((ax - IDP_DY(idp)) & CRC_VALUE);
+	if (!(cx & CRC_ABSOLUTE))
+	    cx = (word) ((cx - IDP_DX(idp)) & CRC_VALUE);
+    }
+    *row = ax;
+    *column = cx;
+}
+
+/***********************************************************************
+ *		UpdateRefCallback
+ ***********************************************************************
+ * SYNOPSIS:	Handle a single reference of a formula
+ */
+typedef struct {
+    InsertDeleteParams	*URC_idp;
+    void		*URC_cell;
+} UpdateRefContext;
+
+static void
+UpdateRefCallback(ParserTokenType type, byte *data, void *cbData)
+{
+    UpdateRefContext *ctx = cbData;
+    word row, column, oldRow, oldColumn;
+
+    if (type != PARSER_TOKEN_CELL)
+	return;
+    row = oldRow = GetWord(data);		/* CR_row, with CRC bits */
+    column = oldColumn = GetWord(data + 2);	/* CR_column */
+    UpdateRefOrDep(ctx->URC_idp, &row, &column);
+    if (row != oldRow || column != oldColumn) {
+	SpreadsheetCellDirty(ctx->URC_cell);
+	SetWord(data, row);
+	SetWord(data + 2, column);
+    }
+}
+
+/***********************************************************************
+ *		UpdateReferences
+ ***********************************************************************
+ * SYNOPSIS:	Update the references of a cell with a formula
+ */
+static void
+UpdateReferences(optr oself, InsertDeleteParams *idp, void *cell)
+{
+    UpdateRefContext ctx;
+
+    ECCheckInstancePtr(oself);
+    (void) oself;
+    ctx.URC_idp = idp;
+    ctx.URC_cell = cell;
+    ParserForeachReference((byte *) cell + sizeof(CellFormula),
+			   UpdateRefCallback, &ctx);
+}
+
+/***********************************************************************
+ *		AddRangeDependencies
+ ***********************************************************************
+ * SYNOPSIS:	Add the dependency of the current cell to each cell of a
+ *		range (made empty if it does not exist)
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+AddRangeDependencies(RangeEnumCallbackParams p)
+{
+    InsertDeleteParams *idp = IDPOf(p);
+    optr oself = idp->IDP_spreadsheet;
+    RangeEnumFlags flags = p.RECP_rangeFlags;
+    PCT_vars vars;
+    CommonParameters *cp = &vars.PCTV_params.VP_depend.DP_parameters.DP_common;
+    int err;
+
+    ECCheckInstancePtr(oself);
+    if (p.RECP_cellData == NULL) {
+	/* the cell doesn't exist: an empty one */
+	SpreadsheetCreateEmptyCell(oself, p.RECP_row, p.RECP_column);
+	p.RECP_params->REP_cellData =
+	    SpreadsheetCellLock(oself, p.RECP_row, p.RECP_column);
+	flags |= REF_CELL_ALLOCATED;
+    }
+    SpreadsheetInitCommonParams(oself, &vars);
+    cp->CP_row = idp->IDP_curCellRow;
+    cp->CP_column = idp->IDP_curCellColumn;
+    err = ParserAddSingleDependency(p.RECP_row, p.RECP_column,
+				    &vars.PCTV_params.VP_depend);
+    EC_ERROR_IF(err, UNABLE_TO_ADD_DEPENDENCIES);
+    (void) err;
+    p.RECP_params->REP_cellData = CellRelock(oself, p.RECP_row,
+					     p.RECP_column);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+}
+
+/***********************************************************************
+ *		UpdateRangeCallback
+ ***********************************************************************
+ * SYNOPSIS:	For a range among the precedents: add the dependencies to
+ *		the cells where it meets the new area
+ */
+static byte
+UpdateRangeCallback(EvalStackArgumentType type, byte *data, void *cbData)
+{
+    InsertDeleteParams *idp = cbData;
+    optr oself = idp->IDP_spreadsheet;
+    EvalRangeData range;
+    CRangeEnumParams rep;
+    byte error;
+
+    ECCheckInstancePtr(oself);
+    if (!(type & ESAT_RANGE))
+	return 0;
+    /* the intersection (the asm made it in the precedents list) */
+    range.ERD_firstCell.CR_row = GetWord(data);
+    range.ERD_firstCell.CR_column = GetWord(data + 2);
+    range.ERD_lastCell.CR_row = GetWord(data + 4);
+    range.ERD_lastCell.CR_column = GetWord(data + 6);
+    if (ParserEvalRangeIntersection(&idp->IDP_newArea, &range, &error))
+	return 0;
+    memset(&rep, 0, sizeof(rep));
+    rep.CREP_params.REP_bounds.R_top =
+	(sword) (range.ERD_firstCell.CR_row & CRC_VALUE);
+    rep.CREP_params.REP_bounds.R_left =
+	(sword) (range.ERD_firstCell.CR_column & CRC_VALUE);
+    rep.CREP_params.REP_bounds.R_bottom =
+	(sword) (range.ERD_lastCell.CR_row & CRC_VALUE);
+    rep.CREP_params.REP_bounds.R_right =
+	(sword) (range.ERD_lastCell.CR_column & CRC_VALUE);
+    rep.CREP_params.REP_callback = AddRangeDependencies;
+    rep.CREP_params.REP_locals = idp;
+    (void) RangeEnum(SpreadsheetCFP(oself), &rep, REF_ALL_CELLS);
+    return 0;
+}
+
+/***********************************************************************
+ *		UpdateRangeDependencies
+ ***********************************************************************
+ * SYNOPSIS:	When inserting, cells newly made inside a range a formula
+ *		refers to get the formula's dependency: for each range
+ *		among the cell's precedents, the cells where it meets the
+ *		new area.
+ *
+ *	(Inserting a row at B under a reference "a1:c1" makes it
+ *	"a1:d1", but the new B1 has no dependency for the formula.)
+ */
+static void
+UpdateRangeDependencies(optr oself, InsertDeleteParams *idp, word row,
+			word column)
+{
+    PCT_vars vars;
+    CommonParameters *cp = &vars.PCTV_params.VP_eval.CE_parameters.EP_common;
+    MemHandle list;
+
+    ECCheckInstancePtr(oself);
+    /* only when inserting (a positive delta) */
+    if ((sword) IDP_DX(idp) < 0)
+	return;
+    if (IDP_DX(idp) == 0 && (sword) IDP_DY(idp) < 0)
+	return;
+    SpreadsheetInitCommonParams(oself, &vars);
+    cp->CP_row = row;
+    cp->CP_column = column;
+    vars.PCTV_params.VP_eval.CE_parameters.EP_flags = EF_MAKE_DEPENDENCIES;
+    if (!CreatePrecedentList(oself, &vars, row, column, &list))
+	return;
+    (void) ParserForeachPrecedent(list, UpdateRangeCallback, idp);
+    MemFree(list);
+}
+
+/***********************************************************************
+ *		UpdateDepCallback
+ ***********************************************************************
+ * SYNOPSIS:	Update a dependency (entry of the locked list item blk)
+ *
+ *	The dependencies in the area that has been nuked are gone already.
+ */
+static void
+UpdateDepCallback(const InsertDeleteParams *idp, byte *blk, byte *entry)
+{
+    word row, column, oldRow, oldColumn;
+
+    oldRow = GetWord(entry);			/* D_row */
+    oldColumn = entry[2];			/* D_column */
+    /* with the ABSOLUTE bit, so as not to be updated as relative */
+    row = (word) (oldRow | CRC_ABSOLUTE);
+    column = (word) (oldColumn | CRC_ABSOLUTE);
+    UpdateRefOrDep(idp, &row, &column);
+    row &= ~CRC_ABSOLUTE;
+    column &= ~CRC_ABSOLUTE;
+    if (row != oldRow || column != oldColumn) {
+	SetWord(entry, row);
+	entry[2] = (byte) column;
+	DBDirty(blk);
+    }
+}
+
+/***********************************************************************
+ *		UpdateDependencies
+ ***********************************************************************
+ * SYNOPSIS:	Update the dependencies of a cell
+ *
+ *	The asm used ForeachDependency, whose callback got the list entry;
+ *	the C ForeachDependency hands out only its row and column, so the
+ *	walk is here: the list items first to last, the entries of each
+ *	last to first, entries of an illegal row (0x7fff) skipped.
+ */
+static void
+UpdateDependencies(optr oself, const InsertDeleteParams *idp, void *cell)
+{
+    VMFileHandle file = SpreadsheetCFP(oself)->CFP_file;
+    DBGroupAndItem gi = ((CellCommon *) cell)->CC_dependencies;
+    optr ref;
+    byte *blk;
+    word off;
+
+    ECCheckInstancePtr(oself);
+    while (DBGroupFromGroupAndItem(gi) != 0) {
+	blk = DBLockGetRefUngrouped(file, gi, &ref);
+	off = LMemGetChunkSize(ref);
+	while (off > DLH_SIZE) {
+	    off -= DEP_SIZE;
+	    if (GetWord(blk + off) == 0x7fff)
+		continue;			/* invalid dependency */
+	    UpdateDepCallback(idp, blk, blk + off);
+	}
+	/* DLH_next: item word, group word */
+	memcpy(&gi, blk, sizeof(gi));
+	DBUnlock(blk);
+    }
+}
+
+/***********************************************************************
+ *		UpdateCallback
+ ***********************************************************************
+ * SYNOPSIS:	For each cell: update its references (formulas) and its
+ *		dependencies
+ * RETURN:	REF_OTHER_ALLOC_OR_FREE if dependencies may have been
+ *		added
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+UpdateCallback(RangeEnumCallbackParams p)
+{
+    InsertDeleteParams *idp = IDPOf(p);
+    optr oself = idp->IDP_spreadsheet;
+    RangeEnumFlags flags = p.RECP_rangeFlags;
+    void *cell = p.RECP_cellData;
+    byte type;
+
+    ECCheckInstancePtr(oself);
+    idp->IDP_curCellRow = p.RECP_row;
+    idp->IDP_curCellColumn = p.RECP_column;
+    type = ((CellCommon *) cell)->CC_type;
+    if (type == CT_NAME || type == CT_DISPLAY_FORMULA || type == CT_CHART ||
+	type == CT_FORMULA) {
+	UpdateReferences(oself, idp, cell);
+	UpdateRangeDependencies(oself, idp, p.RECP_row, p.RECP_column);
+	cell = CellRelock(oself, p.RECP_row, p.RECP_column);
+	p.RECP_params->REP_cellData = cell;
+	flags |= REF_OTHER_ALLOC_OR_FREE;
+    }
+    /* all cells can have dependencies */
+    UpdateDependencies(oself, idp, cell);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+}
+
+/***********************************************************************
+ *		UpdateDependenciesAndReferences
+ ***********************************************************************
+ * SYNOPSIS:	Update all the dependency lists and references: the cells,
+ *		the names and the charts
+ */
+static void
+UpdateDependenciesAndReferences(optr oself, InsertDeleteParams *idp)
+{
+    CRangeEnumParams rep;
+    CellFunctionParameters *cfp;
+
+    ECCheckInstancePtr(oself);
+    memset(&rep, 0, sizeof(rep));
+    cfp = SpreadsheetCFP(oself);
+    CellGetExtent(cfp, &rep.CREP_params);
+    rep.CREP_params.REP_callback = UpdateCallback;
+    rep.CREP_params.REP_locals = idp;
+    if (rep.CREP_params.REP_bounds.R_top != -1)
+	(void) RangeEnum(cfp, &rep, 0);
+    /* the names */
+    rep.CREP_params.REP_bounds.R_top = NAME_ROW;
+    rep.CREP_params.REP_bounds.R_bottom = NAME_ROW;
+    rep.CREP_params.REP_bounds.R_left = 0;
+    rep.CREP_params.REP_bounds.R_right = LARGEST_COLUMN;
+    (void) RangeEnum(SpreadsheetCFP(oself), &rep, 0);
+    /* the charts */
+    rep.CREP_params.REP_bounds.R_top = CHART_ROW;
+    rep.CREP_params.REP_bounds.R_bottom = CHART_ROW;
+    (void) RangeEnum(SpreadsheetCFP(oself), &rep, 0);
+}
+
+/***********************************************************************
+ *		ComputeTop
+ ***********************************************************************
+ * SYNOPSIS:	RIP_bounds.R_top: 0 for complete columns; selection.bottom
+ *		+ 1 when deleting rows; else selection.top
+ */
+static void
+ComputeTop(optr oself, InsertDeleteParams *idp, SpreadsheetInsertFlags flags)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word bx = flags & (SIF_COMPLETE | SIF_COLUMNS);
+    word cx = flags & (SIF_DELETE | SIF_COLUMNS);
+    word ax;
+
+    ECCheckInstancePtr(oself);
+    if (bx == (SIF_COMPLETE | SIF_COLUMNS))
+	ax = 0;
+    else if (cx == SIF_DELETE)
+	ax = (word) (ssi->SSI_selected.CR_end.CR_row + 1);
+    else
+	ax = ssi->SSI_selected.CR_start.CR_row;
+    IDP_BOUNDS(idp)->R_top = (sword) ax;
+}
+
+/***********************************************************************
+ *		ComputeLeft
+ ***********************************************************************
+ * SYNOPSIS:	RIP_bounds.R_left: 0 for complete rows; selection.right + 1
+ *		when deleting columns; else selection.left
+ */
+static void
+ComputeLeft(optr oself, InsertDeleteParams *idp, SpreadsheetInsertFlags flags)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word bx = flags & (SIF_COMPLETE | SIF_COLUMNS);
+    word cx = flags & (SIF_DELETE | SIF_COLUMNS);
+    word ax;
+
+    ECCheckInstancePtr(oself);
+    if (bx == SIF_COMPLETE)
+	ax = 0;
+    else if (cx == (SIF_DELETE | SIF_COLUMNS))
+	ax = (word) (ssi->SSI_selected.CR_end.CR_column + 1);
+    else
+	ax = ssi->SSI_selected.CR_start.CR_column;
+    IDP_BOUNDS(idp)->R_left = (sword) ax;
+}
+
+/***********************************************************************
+ *		ComputeBottom
+ ***********************************************************************
+ * SYNOPSIS:	RIP_bounds.R_bottom: when inserting rows the last row less
+ *		the selection's height; for partial columns
+ *		selection.bottom; else the last row (the smaller of
+ *		LARGEST_VISIBLE_ROW and SSI_maxRow)
+ */
+static void
+ComputeBottom(optr oself, InsertDeleteParams *idp,
+	      SpreadsheetInsertFlags flags)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word bx = flags & (SIF_DELETE | SIF_COLUMNS);
+    word cx = flags & (SIF_COMPLETE | SIF_COLUMNS);
+    word ax, maxRow;
+
+    ECCheckInstancePtr(oself);
+    maxRow = LARGEST_VISIBLE_ROW;
+    if (maxRow > ssi->SSI_maxRow)
+	maxRow = ssi->SSI_maxRow;
+    ax = (word) (maxRow - ssi->SSI_selected.CR_end.CR_row +
+		 ssi->SSI_selected.CR_start.CR_row - 1);
+    if (bx != 0) {
+	ax = ssi->SSI_selected.CR_end.CR_row;
+	if (cx != SIF_COLUMNS)
+	    ax = maxRow;
+    }
+    IDP_BOUNDS(idp)->R_bottom = (sword) ax;
+}
+
+/***********************************************************************
+ *		ComputeRight
+ ***********************************************************************
+ * SYNOPSIS:	RIP_bounds.R_right: for partial rows selection.right; when
+ *		inserting columns SSI_maxCol less the selection's width;
+ *		else SSI_maxCol
+ */
+static void
+ComputeRight(optr oself, InsertDeleteParams *idp,
+	     SpreadsheetInsertFlags flags)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word bx = flags & (SIF_COMPLETE | SIF_COLUMNS);
+    word cx = flags & (SIF_DELETE | SIF_COLUMNS);
+    word ax;
+
+    ECCheckInstancePtr(oself);
+    ax = ssi->SSI_selected.CR_end.CR_column;
+    if (bx != 0) {
+	ax = (word) (ssi->SSI_maxCol - ssi->SSI_selected.CR_end.CR_column +
+		     ssi->SSI_selected.CR_start.CR_column - 1);
+	if (cx != SIF_COLUMNS)
+	    ax = ssi->SSI_maxCol;
+    }
+    IDP_BOUNDS(idp)->R_right = (sword) ax;
+}
+
+/***********************************************************************
+ *		ComputeDelta
+ ***********************************************************************
+ * SYNOPSIS:	RIP_delta: the selection's width (columns) or height
+ *		(rows), negative when deleting
+ */
+static void
+ComputeDelta(optr oself, InsertDeleteParams *idp,
+	     SpreadsheetInsertFlags flags)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word ax, bx;
+
+    ECCheckInstancePtr(oself);
+    ax = (word) (ssi->SSI_selected.CR_end.CR_column -
+		 ssi->SSI_selected.CR_start.CR_column + 1);
+    bx = (word) (ssi->SSI_selected.CR_end.CR_row -
+		 ssi->SSI_selected.CR_start.CR_row + 1);
+    if (flags & SIF_DELETE) {
+	ax = (word) -ax;
+	bx = (word) -bx;
+    }
+    if (!(flags & SIF_COLUMNS))
+	ax = 0;			/* doing rows, no X delta */
+    else
+	bx = 0;			/* doing columns, no Y delta */
+    idp->IDP_insertParams.RIP_delta.P_x = (sword) ax;
+    idp->IDP_insertParams.RIP_delta.P_y = (sword) bx;
+}
+
+/***********************************************************************
+ *		ComputeNukeBounds
+ ***********************************************************************
+ * SYNOPSIS:	IDP_rep's bounds: the range which will be going away
+ *
+ *	Moving down: RIP_bottom + 1 .. SSI_maxRow; up: RIP_top + delta.Y
+ *	.. RIP_top - 1; right: RIP_right + 1 .. SSI_maxCol; left:
+ *	RIP_left + delta.X .. RIP_left - 1.
+ */
+static void
+ComputeNukeBounds(optr oself, InsertDeleteParams *idp)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    const Rectangle *b = IDP_BOUNDS(idp);
+    word left, right, top, bottom;
+
+    ECCheckInstancePtr(oself);
+    if (IDP_DX(idp) == 0) {
+	/* moving data up or down */
+	left = (word) b->R_left;
+	right = (word) b->R_right;
+	if ((sword) IDP_DY(idp) >= 0) {
+	    top = (word) (b->R_bottom + 1);
+	    bottom = ssi->SSI_maxRow;
+	} else {
+	    top = (word) (b->R_top + IDP_DY(idp));
+	    bottom = (word) (b->R_top - 1);
+	}
+    } else {
+	top = (word) b->R_top;
+	bottom = (word) b->R_bottom;
+	if ((sword) IDP_DX(idp) >= 0) {
+	    left = (word) (b->R_right + 1);
+	    right = ssi->SSI_maxCol;
+	} else {
+	    left = (word) (b->R_left + IDP_DX(idp));
+	    right = (word) (b->R_left - 1);
+	}
+    }
+    IDP_NUKE(idp)->R_left = (sword) left;
+    IDP_NUKE(idp)->R_right = (sword) right;
+    IDP_NUKE(idp)->R_top = (sword) top;
+    IDP_NUKE(idp)->R_bottom = (sword) bottom;
+}
+
+/***********************************************************************
+ *		ComputeNewArea
+ ***********************************************************************
+ * SYNOPSIS:	IDP_newArea: the area newly made (only when inserting)
+ */
+static void
+ComputeNewArea(InsertDeleteParams *idp)
+{
+    const Rectangle *b = IDP_BOUNDS(idp);
+    word ax, cx;
+
+    if ((sword) IDP_DX(idp) < 0)
+	return;
+    if (IDP_DX(idp) == 0 && (sword) IDP_DY(idp) < 0)
+	return;
+    ax = (word) b->R_top;
+    cx = (word) b->R_bottom;
+    /* rows: the bottom is top + delta.Y - 1 */
+    if (IDP_DX(idp) == 0)
+	cx = (word) (ax + IDP_DY(idp) - 1);
+    idp->IDP_newArea.ERD_firstCell.CR_row = ax;
+    idp->IDP_newArea.ERD_lastCell.CR_row = cx;
+    ax = (word) b->R_left;
+    cx = (word) b->R_right;
+    /* columns: the right is left + delta.X - 1 */
+    if (IDP_DY(idp) == 0)
+	cx = (word) (ax + IDP_DX(idp) - 1);
+    idp->IDP_newArea.ERD_firstCell.CR_column = ax;
+    idp->IDP_newArea.ERD_lastCell.CR_column = cx;
+}
+
+/* the area that moves, the delta and the area nuked */
+static void
+ComputeAll(optr oself, InsertDeleteParams *idp, SpreadsheetInsertFlags flags,
+	   Boolean nuke)
+{
+    ComputeTop(oself, idp, flags);
+    ComputeLeft(oself, idp, flags);
+    ComputeBottom(oself, idp, flags);
+    ComputeRight(oself, idp, flags);
+    ComputeDelta(oself, idp, flags);
+    if (nuke)
+	ComputeNukeBounds(oself, idp);
+}
+
+/***********************************************************************
+ *		NukeCallback
+ ***********************************************************************
+ * SYNOPSIS:	Nuke a cell of the area going away: its dependencies, its
+ *		style reference, its note, its dependencies in other cells'
+ *		lists and the cell itself
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+NukeCallback(RangeEnumCallbackParams p)
+{
+    InsertDeleteParams *idp = IDPOf(p);
+    optr oself = idp->IDP_spreadsheet;
+    CellCommon *cell = p.RECP_cellData;
+    DBGroupAndItem note;
+
+    ECCheckInstancePtr(oself);
+    SpreadsheetCellNukeDependencies(oself, cell);
+    /* no dependencies any more (the group word) */
+    cell->CC_dependencies &= 0x0000ffff;
+    SpreadsheetCellDirty(cell);
+    StyleDeleteStyleByToken(oself, cell->CC_attrs);
+    note = cell->CC_notes;
+    if (DBGroupFromGroupAndItem(note) != 0)
+	DBFreeUngrouped(SpreadsheetCFP(oself)->CFP_file, note);
+    SpreadsheetCellUnlock(cell);
+    FormulaCellAddParserRemoveDependencies(oself, p.RECP_row, p.RECP_column,
+					   TRUE);
+    SpreadsheetCellReplaceAll(oself, p.RECP_row, p.RECP_column, NULL, 0);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags |
+					    REF_OTHER_ALLOC_OR_FREE |
+					    REF_CELL_FREED);
+}
+
+/***********************************************************************
+ *		InsertDelete
+ ***********************************************************************
+ * SYNOPSIS:	Insert or delete space: the cells going away nuked, the
+ *		data moved by the cell library, the references and
+ *		dependencies updated
+ */
+static void
+InsertDelete(optr oself, InsertDeleteParams *idp)
+{
+    ECCheckInstancePtr(oself);
+    ComputeNukeBounds(oself, idp);
+    ComputeNewArea(idp);
+    idp->IDP_rep.CREP_params.REP_callback = NukeCallback;
+    idp->IDP_rep.CREP_params.REP_locals = idp;
+    (void) RangeEnum(SpreadsheetCFP(oself), &idp->IDP_rep, 0);
+    RangeInsert(SpreadsheetCFP(oself), &idp->IDP_insertParams);
+    UpdateDependenciesAndReferences(oself, idp);
+}
+
+/***********************************************************************
+ *		SpreadsheetCheckInsertSpace
+ ***********************************************************************
+ * SYNOPSIS:	Is inserting/deleting space OK (no data would go off the
+ *		edge or be deleted)?
+ *
+ *	Kept: deleting columns returns SISE_DELETE_ROW_DATA and deleting
+ *	rows SISE_DELETE_COLUMN_DATA, as the asm did.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CHECK_INSERT_SPACE
+{
+    InsertDeleteParams idp;
+    const Rectangle *b = IDP_NUKE(&idp);
+    SpreadsheetInsertSpaceError err;
+
+    memset(&idp, 0, sizeof(idp));
+    ComputeAll(oself, &idp, ssInsertFlags, TRUE);
+    if (!RangeExists(SpreadsheetCFP(oself), (word) b->R_top,
+		     (byte) b->R_left, (word) b->R_bottom, (byte) b->R_right))
+	return SISE_NO_ERROR;
+    err = SISE_TOO_MANY_COLUMNS;
+    if (ssInsertFlags & SIF_DELETE) {
+	err++;				/* SISE_DELETE_ROW_DATA */
+	if (!(ssInsertFlags & SIF_COLUMNS))
+	    err++;			/* SISE_DELETE_COLUMN_DATA */
+    } else if (!(ssInsertFlags & SIF_COLUMNS))
+	err--;				/* SISE_TOO_MANY_ROWS */
+    return err;
+}
+
+/***********************************************************************
+ *		SpaceProtectionCheck
+ ***********************************************************************
+ * SYNOPSIS:	Would a deletion delete protected cells?
+ * RETURN:	TRUE if the operation is not safe
+ */
+static Boolean
+SpaceProtectionCheck(optr oself, SpreadsheetInsertFlags flags)
+{
+    InsertDeleteParams idp;
+    const Rectangle *b = IDP_NUKE(&idp);
+
+    if (!(flags & SIF_DELETE))
+	return FALSE;			/* inserting is safe */
+    memset(&idp, 0, sizeof(idp));
+    ComputeAll(oself, &idp, flags, TRUE);
+    return CheckProtectedCell(oself, (word) b->R_top, (word) b->R_left,
+			      (word) b->R_bottom, (word) b->R_right);
+}
+
+/***********************************************************************
+ *		AdjustHeaderFooter
+ ***********************************************************************
+ * SYNOPSIS:	Adjust the header (footer FALSE) or footer range for an
+ *		insert/delete
+ *
+ *	Bounds above/left of the selection stay.  The top and left move by
+ *	the delta, but not beyond the top/left of the selection; the
+ *	bottom and right not beyond one above/left of it.  If the bottom
+ *	(right) ends up above (left of) the top (left), the range is
+ *	deleted.  (A side that does not change counts with its value; the
+ *	asm compared with whatever dx held then.)
+ */
+static word
+AdjustSide(word *side, Boolean isEnd, word ax, word cx)
+{
+    word dx = *side;
+
+    if (cx == 0 || dx < ax)
+	return dx;
+    dx = (word) (dx + cx);
+    /* the bottom or right can go to one beyond the selection */
+    if (isEnd && ax != 0)
+	ax--;
+    if (dx < ax)
+	dx = ax;
+    *side = dx;
+    return dx;
+}
+
+static void
+AdjustHeaderFooter(optr oself, const InsertDeleteParams *idp, Boolean footer)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    CellRange *r = footer ? &ssi->SSI_footer : &ssi->SSI_header;
+    word start, end;
+
+    if (r->CR_start.CR_row == (word) -1)
+	return;				/* no range defined */
+    start = AdjustSide(&r->CR_start.CR_row, FALSE,
+		       ssi->SSI_selected.CR_start.CR_row, IDP_DY(idp));
+    end = AdjustSide(&r->CR_end.CR_row, TRUE,
+		     ssi->SSI_selected.CR_start.CR_row, IDP_DY(idp));
+    if ((sword) start > (sword) end) {
+	r->CR_start.CR_row = (word) -1;
+	return;
+    }
+    start = AdjustSide(&r->CR_start.CR_column, FALSE,
+		       ssi->SSI_selected.CR_start.CR_column, IDP_DX(idp));
+    end = AdjustSide(&r->CR_end.CR_column, TRUE,
+		     ssi->SSI_selected.CR_start.CR_column, IDP_DX(idp));
+    if ((sword) start > (sword) end)
+	r->CR_start.CR_row = (word) -1;
+}
+
+/***********************************************************************
+ *		SpreadsheetInsertSpace
+ ***********************************************************************
+ * SYNOPSIS:	Insert/delete space in a spreadsheet (SpreadsheetInsertFlags:
+ *		rows or columns, partial or complete, insert or delete;
+ *		the size of the selection)
+ *
+ *	The area that moves (see the Compute* routines):
+ *	  insert partial row:	sel.top, sel.left .. maxRow - height,
+ *				sel.right; delta.Y = height
+ *	  insert partial column: sel.top, sel.left .. sel.bottom,
+ *				maxCol - width; delta.X = width
+ *	  insert complete row:	sel.top, 0 .. maxRow - height, maxCol
+ *	  insert complete column: 0, sel.left .. maxRow, maxCol - width
+ *	  delete partial row:	sel.bottom + 1, sel.left .. maxRow,
+ *				sel.right; delta.Y = -height
+ *	  delete partial column: sel.top, sel.right + 1 .. sel.bottom,
+ *				maxCol; delta.X = -width
+ *	  delete complete row:	sel.bottom + 1, 0 .. maxRow, maxCol
+ *	  delete complete column: 0, sel.right + 1 .. maxRow, maxCol
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_INSERT_SPACE
+{
+    InsertDeleteParams idp;
+    SpreadsheetInstance *ssi;
+    word start, count;
+    sword delta;
+
+    SpreadsheetMarkBusy();
+#if _PROTECT_CELL
+    /* don't delete rows/columns with protected cells */
+    if (SpaceProtectionCheck(oself, ssInsertFlags)) {
+	PasteNameNotifyDB(@CellProtectionError, NULL, NULL);
+	SpreadsheetMarkNotBusy();
+	return;
+    }
+#endif
+    memset(&idp, 0, sizeof(idp));
+    idp.IDP_spreadsheet = oself;
+    ComputeAll(oself, &idp, ssInsertFlags, FALSE);
+    InsertDelete(oself, &idp);
+    /* the header and footer */
+    AdjustHeaderFooter(oself, &idp, FALSE);
+    AdjustHeaderFooter(oself, &idp, TRUE);
+    ssi = SpreadsheetInstOf(oself);
+    if (!(ssInsertFlags & SIF_COLUMNS)) {
+	/*
+	 * The row heights: complete rows by the row height array, else
+	 * recomputed for the rows in and below the selection.
+	 */
+	if (!(ssInsertFlags & SIF_COMPLETE)) {
+	    RecalcRowHeightsInRange(oself, ssi->SSI_selected.CR_start.CR_row,
+				    ssi->SSI_maxRow);
+	    goto doneAdjust;
+	}
+	start = ssi->SSI_selected.CR_start.CR_row;
+	delta = idp.IDP_insertParams.RIP_delta.P_y;
+	RowInsertHeights(oself, start, delta);
+	if (delta < 0)
+	    goto doneAdjust;
+	/* inserted rows get the default height */
+	for (count = (word) delta; count != 0; count--, start++)
+	    RowSetHeight(oself, start, ROW_HEIGHT_DEFAULT,
+			 ROW_BASELINE_DEFAULT | ROW_HEIGHT_AUTOMATIC);
+	goto doneAdjust;
+    }
+    /* the column widths, for complete columns only */
+    if (!(ssInsertFlags & SIF_COMPLETE))
+	goto doneAdjust;
+    start = ssi->SSI_selected.CR_start.CR_column;
+    delta = idp.IDP_insertParams.RIP_delta.P_x;
+    if (delta < 0) {
+	/* one reference less to the default attributes of each column */
+	for (count = (word) -delta; count != 0; count--)
+	    StyleDeleteStyleByToken(oself,
+		ColumnGetDefaultAttrs(oself, (word) (start + (word) -delta -
+						     count)));
+    }
+    ColumnInsertWidths(oself, start, delta);
+    if (delta < 0)
+	goto doneAdjust;
+    for (count = (word) delta; count != 0; count--, start++) {
+	(void) ColumnSetWidth(oself, start, COLUMN_WIDTH_DEFAULT);
+	ColumnSetDefaultAttrs(oself, start, DEFAULT_STYLE_TOKEN);
+    }
+doneAdjust:
+    /*
+     * Redraw everything and update the UI (edit bar, notes, cell
+     * attributes, header and footer), and recalculate.
+     */
+    if (!(SpreadsheetInstOf(oself)->SSI_attributes & SA_ENGINE_MODE)) {
+	UpdateDocUIRedrawAll(oself, SNFLAGS_ACTIVE_CELL_DATA_CHANGE |
+			     SNFLAGS_SELECTION_ATTRIBUTES_CHANGE |
+			     SNF_DOC_ATTRS);
+	ManualRecalc(oself);
+    }
+    SpreadsheetMarkNotBusy();
+}
+
+/***********************************************************************
+ *		ClearCell
+ ***********************************************************************
+ * SYNOPSIS:	Clear parts of a cell (SpreadsheetClearFlags: attributes,
+ *		notes, data); the cell is deleted if nothing is left in it
+ * RETURN:	FALSE (don't abort); *refFlags REF_CELL_FREED,
+ *		REF_OTHER_ALLOC_OR_FREE
+ *
+ *	The cell is locked (by RangeEnum); it is unlocked when it will be
+ *	deleted, lest RangeEnum become confused.
+ */
+Boolean
+ClearCell(optr oself, SpreadsheetClearFlags flags, word row, word column,
+	  void *cell, RangeEnumFlags *refFlags)
+{
+    CellCommon *cc = cell;
+    DBGroupAndItem note;
+    word old;
+
+    ECCheckInstancePtr(oself);
+    EC_ERROR_IF(cell == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    *refFlags = 0;
+    if (flags & SCF_CLEAR_ATTRIBUTES) {
+	/*
+	 * The default style token (not the column's default: back to the
+	 * base styles), one reference less to the old one.
+	 */
+	if (cc->CC_attrs != DEFAULT_STYLE_TOKEN) {
+	    old = cc->CC_attrs;
+	    cc->CC_attrs = DEFAULT_STYLE_TOKEN;
+	    SpreadsheetCellDirty(cell);
+	    StyleDeleteStyleByToken(oself, old);
+	}
+    }
+    if (flags & SCF_CLEAR_NOTES) {
+	/* the asm cleared the group word only */
+	note = cc->CC_notes;
+	cc->CC_notes &= 0x0000ffff;
+	if (DBGroupFromGroupAndItem(note) != 0) {
+	    DBFreeUngrouped(SpreadsheetCFP(oself)->CFP_file, note);
+	    SpreadsheetCellDirty(cell);
+	}
+    }
+    /*
+     * Without clearing the data the cell may still go if only the
+     * attributes or the notes were of interest in it.
+     */
+    if (!(flags & SCF_CLEAR_DATA) && cc->CC_type != CT_EMPTY)
+	return FALSE;
+    /*
+     * Deleted for real if no notes, dependencies, or attributes other
+     * than the column's default (it would come back with those)
+     */
+    if (!(cc->CC_notes >> 16) && !(cc->CC_dependencies >> 16) &&
+	cc->CC_attrs == ColumnGetDefaultAttrs(oself, column))
+	SpreadsheetCellUnlock(cell);
+    (void) DeleteCell(oself, row, column, refFlags);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ClearCellWithFlags
+ ***********************************************************************
+ * SYNOPSIS:	ClearCell for CallRangeEnum: CL_data1 low byte the
+ *		SpreadsheetClearFlags, the high byte set (called back)
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ClearCellWithFlags(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    SpreadsheetClearFlags flags = (byte) locals->CL_data1;
+    RangeEnumFlags refFlags;
+    Boolean abort;
+
+    locals->CL_data1 = (word) ((locals->CL_data1 & 0x00ff) | 0xff00);
+    abort = ClearCell(locals->CL_spreadsheet, flags, p.RECP_row,
+		      p.RECP_column, p.RECP_cellData, &refFlags);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(abort, refFlags);
+}
+
+/***********************************************************************
+ *		RecalcCell
+ ***********************************************************************
+ * SYNOPSIS:	Recalculate a cell's dependents (if it has any)
+ * RETURN:	TRUE (abort) on an error
+ */
+Boolean
+RecalcCell(CellLocals *locals, word row, word column, void *cell)
+{
+    optr oself = locals->CL_spreadsheet;
+    CellCommon *cc;
+    Boolean has;
+
+    (void) cell;
+    ECCheckInstancePtr(oself);
+    cc = SpreadsheetCellLock(oself, row, column);
+    if (cc == NULL)
+	return FALSE;
+    has = (cc->CC_dependencies >> 16) != 0;
+    SpreadsheetCellUnlock(cc);
+    if (!has)
+	return FALSE;
+    return RecalcDependents(oself, row, column);
+}
+
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+RecalcCellCallback(RangeEnumCallbackParams p)
+{
+    Boolean abort;
+
+    abort = RecalcCell(CellLocalsOf(p), p.RECP_row, p.RECP_column,
+		       p.RECP_cellData);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(abort, p.RECP_rangeFlags);
+}
+
+/***********************************************************************
+ *		SpreadsheetClearSelected
+ ***********************************************************************
+ * SYNOPSIS:	Clear the selected cells (data, notes and/or attributes:
+ *		SpreadsheetClearFlags), recalculate, update and redraw
+ */
+static void
+ClearSelected(optr oself, SpreadsheetClearFlags flags)
+{
+    CellLocals locals;
+    SpreadsheetNotifyFlags notify;
+
+    EC_ERROR_IF(flags & ~(SCF_CLEAR_ATTRIBUTES | SCF_CLEAR_DATA |
+			  SCF_CLEAR_NOTES),
+		SPREADSHEET_ROUTINE_USING_BAD_PARAMS);
+    EC_ERROR_IF(!(flags & (SCF_CLEAR_ATTRIBUTES | SCF_CLEAR_DATA |
+			   SCF_CLEAR_NOTES)),
+		SPREADSHEET_ROUTINE_USING_BAD_PARAMS);
+    SpreadsheetMarkBusy();
+    memset(&locals, 0, sizeof(locals));
+    locals.CL_data1 = flags;
+    locals.CL_params.REP_callback = ClearCellWithFlags;
+    (void) CallRangeEnumSelected(oself, &locals, 0);
+    /* were any cells called back? */
+    if (!(locals.CL_data1 >> 8))
+	goto done;
+    notify = 0;
+    if (flags & SCF_CLEAR_DATA) {
+	/* a second pass recalculating the dependents */
+	locals.CL_params.REP_callback = RecalcCellCallback;
+	(void) CallRangeEnumSelected(oself, &locals, REF_NO_LOCK);
+	notify |= SNF_EDIT_BAR;
+    }
+    /* in engine mode no UI update, document size or redraw */
+    if (SpreadsheetInstOf(oself)->SSI_attributes & SA_ENGINE_MODE)
+	goto done;
+    if (flags & SCF_CLEAR_NOTES)
+	notify |= SNF_CELL_NOTES;
+    if (flags & SCF_CLEAR_ATTRIBUTES) {
+	/* the row heights, the document size, the UI, a redraw */
+	RecalcRowHeights(oself);
+	UpdateDocUIRedrawAll(oself, notify |
+			     SNFLAGS_SELECTION_ATTRIBUTES_CHANGE);
+    } else
+	UpdateUIRedrawSelection(oself, notify);
+done:
+    SpreadsheetMarkNotBusy();
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CLEAR_SELECTED
+{
+    ClearSelected(oself, ssClearFlags);
+}
+
+/***********************************************************************
+ *		SpreadsheetDeleteSelected
+ ***********************************************************************
+ * SYNOPSIS:	Clear the selected cells: data, notes and attributes (not
+ *		if the selection has protected cells)
+ */
+@extern method SpreadsheetClass, MSG_META_DELETE
+{
+#if _PROTECT_CELL
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    if (CheckProtectedCell(oself, ssi->SSI_selected.CR_start.CR_row,
+			   ssi->SSI_selected.CR_start.CR_column,
+			   ssi->SSI_selected.CR_end.CR_row,
+			   ssi->SSI_selected.CR_end.CR_column)) {
+	PasteNameNotifyDB(@CellProtectionError, NULL, NULL);
+	return;
+    }
+#endif
+    ClearSelected(oself, SCF_CLEAR_DATA | SCF_CLEAR_ATTRIBUTES |
+		  SCF_CLEAR_NOTES);
+}
+
+/***********************************************************************
+ *		SpreadsheetClearRange
+ ***********************************************************************
+ * SYNOPSIS:	Clear a range of cells (data, notes and/or attributes) and
+ *		recalculate the dependents; no UI update or redraw
+ */
+void _pascal
+SpreadsheetClearRange(SpreadsheetInstance *ssheet, const CellRange *range,
+		      SpreadsheetClearFlags flags)
+{
+    optr oself = SpreadsheetOptrOfInst(ssheet);
+    CellLocals locals;
+
+    EC_ERROR_IF(flags & ~(SCF_CLEAR_ATTRIBUTES | SCF_CLEAR_DATA |
+			  SCF_CLEAR_NOTES),
+		SPREADSHEET_ROUTINE_USING_BAD_PARAMS);
+    EC_ERROR_IF(!(flags & (SCF_CLEAR_ATTRIBUTES | SCF_CLEAR_DATA |
+			   SCF_CLEAR_NOTES)),
+		SPREADSHEET_ROUTINE_USING_BAD_PARAMS);
+    memset(&locals, 0, sizeof(locals));
+    locals.CL_data1 = flags;
+    locals.CL_params.REP_callback = ClearCellWithFlags;
+    (void) CallRangeEnum(oself, &locals, range->CR_start.CR_row,
+			 range->CR_start.CR_column, range->CR_end.CR_row,
+			 range->CR_end.CR_column, 0);
+    /* were any cells called back? */
+    if (!(locals.CL_data1 >> 8))
+	return;
+    /* clearing data: a second pass recalculating the dependents */
+    if (!(locals.CL_data1 & SCF_CLEAR_DATA))
+	return;
+    locals.CL_params.REP_callback = RecalcCellCallback;
+    (void) CallRangeEnum(oself, &locals, range->CR_start.CR_row,
+			 range->CR_start.CR_column, range->CR_end.CR_row,
+			 range->CR_end.CR_column, REF_NO_LOCK);
+}

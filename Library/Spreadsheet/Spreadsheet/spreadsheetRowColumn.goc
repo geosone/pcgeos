@@ -1,0 +1,337 @@
+/*
+ * spreadsheetRowColumn.goc -- after spreadsheetRowColumn.asm: row heights
+ * (set, change, recalculated from the pointsizes in the row) and column
+ * widths (set, best fit, change).
+ */
+@include "ssheetInt.goh"
+
+/*
+ * CheckMinRowOrColumn: the pair (*start, end) against the spreadsheet's
+ * minimum row or column (TEMP_SPREADSHEET_DOC_ORIGIN with
+ * SF_NONZERO_DOC_ORIGIN, else 0; signed).  FALSE (the asm's carry) if
+ * the whole range is below it; else *start is moved up to it.
+ */
+static Boolean
+CheckMinRowOrColumn(optr oself, word *start, word end, Boolean column)
+{
+    SpreadsheetDocOrigin *sdo;
+    word min = 0;
+
+    if (SpreadsheetInstOf(oself)->SSI_flags & SF_NONZERO_DOC_ORIGIN) {
+	sdo = ObjVarFindData(oself, TEMP_SPREADSHEET_DOC_ORIGIN);
+	if (sdo)
+	    min = column ? sdo->SDO_rowCol.CR_column : sdo->SDO_rowCol.CR_row;
+    }
+    if ((sword) end < (sword) min)
+	return FALSE;
+    if ((sword) *start <= (sword) min)
+	*start = min;
+    return TRUE;
+}
+
+/* GetColumnsFromParams: the columns of a message (a column or
+ * SPREADSHEET_ADDRESS_USE_SELECTION); FALSE if invalid */
+static Boolean
+GetColumnsFromParams(optr oself, word column, word *start, word *end)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    *start = column;
+    *end = column;
+    if (column == SPREADSHEET_ADDRESS_USE_SELECTION) {
+	*start = ssi->SSI_selected.CR_start.CR_column;
+	*end = ssi->SSI_selected.CR_end.CR_column;
+    }
+    return CheckMinRowOrColumn(oself, start, *end, TRUE);
+}
+
+/* GetRowsFromParams: the rows of a message (a row or
+ * SPREADSHEET_ADDRESS_USE_SELECTION); FALSE if invalid */
+static Boolean
+GetRowsFromParams(optr oself, word row, word *start, word *end)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    *start = row;
+    *end = row;
+    if (row == SPREADSHEET_ADDRESS_USE_SELECTION) {
+	*start = ssi->SSI_selected.CR_start.CR_row;
+	*end = ssi->SSI_selected.CR_end.CR_row;
+    }
+    return CheckMinRowOrColumn(oself, start, *end, FALSE);
+}
+
+/*
+ * SpreadsheetSetRowHeight: the height of the rows (ROW_HEIGHT_AUTOMATIC
+ * OR'ed for automatic), their baselines recalculated.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_ROW_HEIGHT
+{
+    word top, bottom, r, height, flag;
+
+    (void) pself;
+    SpreadsheetMarkBusy();
+    if (GetRowsFromParams(oself, row, &top, &bottom)) {
+	height = rowHeight & ~ROW_HEIGHT_AUTOMATIC;
+	flag = rowHeight & ROW_HEIGHT_AUTOMATIC;
+	r = top;
+	do {
+	    RowSetHeight(oself, r, height, flag);
+	    r++;
+	} while (r <= bottom);
+	RecalcRowHeightsInRange(oself, top, bottom);
+	UpdateDocUIRedrawAll(oself, SNF_CELL_WIDTH_HEIGHT);
+    }
+    SpreadsheetMarkNotBusy();
+}
+
+/* SpreadsheetChangeRowHeight: the rows' heights plus change */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CHANGE_ROW_HEIGHT
+{
+    word top, bottom, r;
+
+    (void) pself;
+    SpreadsheetMarkBusy();
+    if (GetRowsFromParams(oself, row, &top, &bottom)) {
+	r = top;
+	do {
+	    RowSetHeight(oself, r, (word) (RowGetHeight(oself, r) + change),
+			 0);
+	    r++;
+	} while (r <= bottom);
+	RecalcRowHeightsInRange(oself, top, bottom);
+	UpdateDocUIRedrawAll(oself, SNF_CELL_WIDTH_HEIGHT);
+    }
+    SpreadsheetMarkNotBusy();
+}
+
+/* RecalcRowHeights: recalculate the selected rows */
+void
+RecalcRowHeights(optr oself)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    ECCheckInstancePtr(oself);
+    RecalcRowHeightsInRange(oself, ssi->SSI_selected.CR_start.CR_row,
+			    ssi->SSI_selected.CR_end.CR_row);
+}
+
+/*
+ * FindMaxPointsize: CL_data1 the largest pointsize (* 8) of the cells
+ * so far.  CL_data2 (the asm documents it as the count of cells) is
+ * not counted.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+FindMaxPointsize(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+
+    EC_ERROR_IF(!p.RECP_cellData, BAD_CALLBACK_FOR_EMPTY_CELL);
+    ECCheckInstancePtr(oself);
+    StyleGetStyleByToken(oself,
+			 ((const CellCommon *) p.RECP_cellData)->CC_attrs,
+			 &locals->CL_cellAttrs);
+    if (locals->CL_cellAttrs.CA_pointsize > locals->CL_data1)
+	locals->CL_data1 = locals->CL_cellAttrs.CA_pointsize;
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/*
+ * CalcRowHeight: a row's height (the largest pointsize * 1.25) and
+ * baseline (the largest pointsize - 1), the default style's pointsize
+ * counted for the empty cells: since CL_data2 stays 0, unless the
+ * spreadsheet has one column it always is.
+ */
+static void
+CalcRowHeight(optr oself, word row, word *height, word *baseline)
+{
+    CellLocals locals;
+    word maxCol, ps;
+
+    ECCheckInstancePtr(oself);
+    memset(&locals, 0, sizeof(locals));
+    maxCol = SpreadsheetInstOf(oself)->SSI_maxCol;
+    locals.CL_data1 = MIN_ROW;
+    locals.CL_data2 = 0;
+    locals.CL_params.REP_callback = FindMaxPointsize;
+    (void) CallRangeEnum(oself, &locals, row, MIN_ROW, row, maxCol, 0);
+    ps = locals.CL_data1;
+    if (locals.CL_data2 != maxCol) {
+	word def = StyleGetAttrByToken(oself, DEFAULT_STYLE_TOKEN,
+				       offsetof(CellAttrs, CA_pointsize));
+	if (def > ps)
+	    ps = def;
+    }
+    *height = (word) (ps + (ps >> 2)) >> 3;
+    *baseline = (word) (ps - 1) >> 3;
+}
+
+/*
+ * RecalcRowHeightsInRange: recalculate the rows top..bottom: automatic
+ * ones get their height and baseline, manual ones keep their height and
+ * the baseline moves with it (at least 0).
+ */
+void
+RecalcRowHeightsInRange(optr oself, word top, word bottom)
+{
+    word count = (word) (bottom - top + 1);
+    word row = top, height, baseline, current;
+    sword b;
+
+    ECCheckInstancePtr(oself);
+    do {
+	if (RowGetBaseline(oself, row) & ROW_HEIGHT_AUTOMATIC) {
+	    CalcRowHeight(oself, row, &height, &baseline);
+	    RowSetHeight(oself, row, height, baseline | ROW_HEIGHT_AUTOMATIC);
+	} else {
+	    current = RowGetHeight(oself, row);
+	    CalcRowHeight(oself, row, &height, &baseline);
+	    b = (sword) (word) (baseline + current - height);
+	    RowSetHeight(oself, row, current, b < 0 ? 0 : (word) b);
+	}
+	row++;
+    } while (--count != 0);
+}
+
+/*
+ * CellBestFit: CL_data1 the widest cell text (plus the insets) of the
+ * column so far, with each cell's text attributes in CL_gstate.  Text
+ * cells are measured with their 1-2-3 quote.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellBestFit(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+    const CellCommon *cell = (const CellCommon *) p.RECP_cellData;
+    SpreadsheetInstance *ssi;
+    const TCHAR *text;
+    FloatNum num;
+    word width;
+
+    EC_ERROR_IF(!cell, BAD_CALLBACK_FOR_EMPTY_CELL);
+    SetCellGStateAttrs(oself, locals, locals->CL_gstate, cell->CC_attrs);
+    switch (cell->CC_type) {
+    case CT_EMPTY:
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+    case CT_TEXT:
+	text = (const TCHAR *) ((const byte *) cell + sizeof(CellText));
+	break;
+    case CT_CONSTANT:
+	ssi = SpreadsheetInstOf(oself);
+	memcpy(&num, (const byte *) cell + offsetof(CellConstant, CC_current),
+	       sizeof(num));
+	(void) FloatFormatNumber(locals->CL_cellAttrs.CA_format,
+				 ssi->SSI_formatArray,
+				 ssi->SSI_cellParams.CFP_file, &num,
+				 locals->CL_buffer);
+	text = locals->CL_buffer;
+	break;
+    case CT_FORMULA:
+	(void) FormulaCellGetResult(oself, (const CellFormula *) cell,
+				    locals->CL_buffer);
+	text = locals->CL_buffer;
+	break;
+    case CT_DISPLAY_FORMULA:
+	(void) FormulaDisplayCellGetResult(oself, (const CellFormula *) cell,
+					   locals->CL_buffer, p.RECP_row,
+					   p.RECP_column);
+	text = locals->CL_buffer;
+	break;
+    default:			/* SizeBadCellType */
+	EC_ERROR(ILLEGAL_CELL_TYPE);
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+    }
+    width = (word) (GrTextWidth(locals->CL_gstate, text, 0) +
+		    CELL_INSET * 2);
+    if (width > locals->CL_data1)
+	locals->CL_data1 = width;
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/* GetColumnBestFit: the width of a column's widest text (0: no data) */
+static word
+GetColumnBestFit(optr oself, word column)
+{
+    CellLocals locals;
+    word maxRow = SpreadsheetInstOf(oself)->SSI_maxRow;
+
+    memset(&locals, 0, sizeof(locals));
+    locals.CL_gstate = CreateGState(oself);
+    locals.CL_styleToken = (word) -1;
+    locals.CL_params.REP_callback = CellBestFit;
+    locals.CL_data1 = 0;
+    (void) CallRangeEnum(oself, &locals, 0, column, maxRow, column, 0);
+    DestroyGState(oself);
+    return locals.CL_data1;
+}
+
+/*
+ * SpreadsheetSetColumnWidth: the columns' width (rounded to 8), or with
+ * COLUMN_WIDTH_BEST_FIT each its best fit (rounded up, at most
+ * SS_COLUMN_WIDTH_MAX, COLUMN_WIDTH_DEFAULT without data).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_COLUMN_WIDTH
+{
+    word start, end, c, width;
+
+    (void) pself;
+    SpreadsheetMarkBusy();
+    if (GetColumnsFromParams(oself, column, &start, &end)) {
+	c = start;
+	if (columnWidth & COLUMN_WIDTH_BEST_FIT) {
+	    do {
+		width = GetColumnBestFit(oself, c);
+		if (width == 0)
+		    width = COLUMN_WIDTH_DEFAULT;
+		else {
+		    width = RoundToByte((word) (width + 7));
+		    if (width > SS_COLUMN_WIDTH_MAX)
+			width = SS_COLUMN_WIDTH_MAX;
+		}
+		(void) ColumnSetWidth(oself, c, width);
+		c++;
+	    } while (c <= end);
+	} else {
+	    width = RoundToByte(columnWidth);
+	    /*
+	     * The rounded width is the current one: a bogus notification
+	     * first, so the GCN list doesn't drop the real one (the
+	     * controller still shows the unrounded width entered).
+	     */
+	    if (ColumnGetWidth(oself, start) == width)
+		SS_SendNotificationBogusWidth(oself);
+	    do {
+		(void) ColumnSetWidth(oself, c, width);
+		c++;
+	    } while (c <= end);
+	}
+	UpdateDocUIRedrawAll(oself, SNF_CELL_WIDTH_HEIGHT);
+    }
+    SpreadsheetMarkNotBusy();
+}
+
+/* SpreadsheetChangeColumnWidth: the columns' widths plus change (0 to
+ * SS_COLUMN_WIDTH_MAX, rounded to 8) */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CHANGE_COLUMN_WIDTH
+{
+    word start, end, c, width;
+
+    (void) pself;
+    SpreadsheetMarkBusy();
+    if (GetColumnsFromParams(oself, column, &start, &end)) {
+	c = start;
+	do {
+	    width = (word) (ColumnGetWidth(oself, c) + change);
+	    if ((sword) width < 0)
+		width = 0;
+	    if (width > SS_COLUMN_WIDTH_MAX)
+		width = SS_COLUMN_WIDTH_MAX;
+	    (void) ColumnSetWidth(oself, c, RoundToByte(width));
+	    c++;
+	} while (c <= end);
+	UpdateDocUIRedrawAll(oself, SNF_CELL_WIDTH_HEIGHT);
+    }
+    SpreadsheetMarkNotBusy();
+}

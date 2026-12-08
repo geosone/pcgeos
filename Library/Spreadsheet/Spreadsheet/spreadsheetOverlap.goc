@@ -1,0 +1,361 @@
+/*
+ * spreadsheetOverlap.goc -- after spreadsheetOverlap.asm: cell text that
+ * overlaps the empty cells to its right: a cell's bounds with its
+ * overlap, its data as text (CL_buffer) and justification, and the
+ * second drawing pass that draws overlapping text into empty cells.
+ */
+@include "ssheetInt.goh"
+
+/* CheckEmptyCell: TRUE if the cell exists and is not CT_EMPTY */
+static Boolean
+CheckEmptyCell(optr oself, word row, word column)
+{
+    void *cell = SpreadsheetCellLock(oself, row, column);
+    Boolean exists;
+
+    if (!cell)
+	return FALSE;
+    exists = ((CellCommon *) cell)->CC_type != CT_EMPTY;
+    SpreadsheetCellUnlock(cell);
+    return exists;
+}
+
+/*
+ * FindCellOverlap: the bounds to redraw a cell (window coordinates,
+ * relative to the visible origin).  If the row has overlap, or the
+ * cell does not exist (it may have overlapped others before it was
+ * deleted; its row's flags may be gone), the bounds span the window.
+ */
+void
+FindCellOverlap(optr oself, GStateHandle gstate, word row, word column,
+		Rectangle *bounds)
+{
+    CellLocals locals;
+    void *cell;
+    Boolean overlaps;
+    word flags, height;
+    sword left, right;
+
+    ECCheckInstancePtr(oself);
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell) {
+	memset(&locals, 0, sizeof(locals));
+	GetCellVisBounds16(oself, row, column, &locals.CL_bounds);
+	locals.CL_styleToken = (word) -1;
+	(void) FindCellOverlapNoLock(oself, &locals, gstate, row, column,
+				     cell, &overlaps);
+	SpreadsheetCellUnlock(cell);
+	flags = (word) RowGetFlags(SpreadsheetCFP(oself), row);
+	bounds->R_top = locals.CL_bounds.R_top;
+	bounds->R_bottom = locals.CL_bounds.R_bottom;
+	if (!(flags & SRF_HAS_OVERLAP)) {
+	    bounds->R_left = locals.CL_bounds.R_left;
+	    bounds->R_right = locals.CL_bounds.R_right;
+	    return;
+	}
+    } else {
+	bounds->R_top = RowGetRelPos16(oself, row,
+		SpreadsheetInstOf(oself)->SSI_visible.CR_start.CR_row,
+		&height);
+	bounds->R_bottom = (sword) (bounds->R_top + height);
+    }
+    GetWinLeftRight(gstate, &left, &right);
+    bounds->R_left = left;
+    bounds->R_right = right;
+}
+
+/* BadCellType: no text for a name or chart cell (fatal in EC; nothing,
+ * CL_buffer unchanged, otherwise) */
+static void
+BadCellType(void)
+{
+    EC_ERROR(ILLEGAL_CELL_TYPE);
+}
+
+/* GetEmptyCellAsText: an empty string (the asm stored a word 0) */
+static void
+GetEmptyCellAsText(optr oself, CellLocals *locals)
+{
+    ECCheckInstancePtr(oself);
+    memset(locals->CL_buffer, 0, 2);
+}
+
+/*
+ * FindCellOverlapNoLock: with the cell locked and CL_bounds the cell's
+ * bounds without overlap (CL_styleToken the previous style, -1 for
+ * none): the cell as text into CL_buffer, its width into
+ * CL_justParams.JTP_width, its justification into CL_justGeneral, and
+ * CL_bounds widened over the empty cells to the right as far as the
+ * text needs (CL_data3 the last column overlapped; the row gets
+ * SRF_HAS_OVERLAP).  A number too wide becomes "###", an error is never
+ * spread.  Returns TRUE if the text must be clipped; *overlaps TRUE if
+ * the cell overlaps others (the asm's z flag).
+ */
+Boolean
+FindCellOverlapNoLock(optr oself, CellLocals *locals, GStateHandle gstate,
+		      word row, word column, const void *cell,
+		      Boolean *overlaps)
+{
+    const CellCommon *cc = (const CellCommon *) cell;
+    Boolean clipped;
+    word width;
+    byte just;
+
+    ECCheckInstancePtr(oself);
+    if (cc->CC_attrs != locals->CL_styleToken)
+	SetCellGStateAttrs(oself, locals, gstate, cc->CC_attrs);
+    switch (cc->CC_type) {
+    case CT_TEXT:
+	GetTextCellAsText(oself, locals, (const CellText *) cell);
+	break;
+    case CT_CONSTANT:
+	GetConstantCellAsText(oself, locals, (const CellConstant *) cell);
+	break;
+    case CT_FORMULA:
+	GetFormulaCellAsText(oself, locals, row, column,
+			     (const CellFormula *) cell);
+	break;
+    case CT_EMPTY:
+	GetEmptyCellAsText(oself, locals);
+	break;
+    case CT_DISPLAY_FORMULA:
+	GetDisplayFormulaCellAsText(oself, locals, row, column,
+				    (const CellFormula *) cell);
+	break;
+    default:
+	BadCellType();
+	break;
+    }
+    just = locals->CL_cellAttrs.CA_info;
+    if (just != J_GENERAL)
+	locals->CL_justGeneral = just;
+    *overlaps = FALSE;
+    for (;;) {				/* getStringWidth */
+	width = GrTextWidth(gstate, locals->CL_buffer, 0);
+	locals->CL_justParams.JTP_width = width;
+	*overlaps = FALSE;
+	for (;;) {			/* checkStringWidth */
+	    if ((sword) (locals->CL_bounds.R_right - locals->CL_bounds.R_left
+			 - CELL_INSET * 2) >= (sword) width)
+		return FALSE;
+	    if (locals->CL_returnType == RT_ERROR)
+		return TRUE;
+	    if (locals->CL_returnType == RT_VALUE)
+		break;			/* numTooBig */
+	    clipped = FALSE;
+	    for (;;) {			/* nextColumn */
+		if (column == SpreadsheetInstOf(oself)->SSI_maxCol) {
+		    clipped = TRUE;
+		    break;
+		}
+		column++;
+		if (CheckEmptyCell(oself, row, column)) {
+		    clipped = TRUE;
+		    break;
+		}
+		width = ColumnGetWidth(oself, column);
+		if (width != 0)
+		    break;
+	    }
+	    if (clipped)
+		return TRUE;
+	    locals->CL_bounds.R_right =
+		(sword) (locals->CL_bounds.R_right + width);
+	    locals->CL_data3 = column;
+	    (void) RowSetFlags(SpreadsheetCFP(oself), row, SRF_HAS_OVERLAP);
+	    *overlaps = TRUE;
+	    width = locals->CL_justParams.JTP_width;
+	}
+	/* numTooBig: "###" centred, as an error */
+	locals->CL_buffer[0] = C_NUMBER_SIGN;
+	locals->CL_buffer[1] = C_NUMBER_SIGN;
+	locals->CL_buffer[2] = C_NUMBER_SIGN;
+	locals->CL_buffer[3] = 0;
+	locals->CL_returnType = RT_ERROR;
+	locals->CL_justGeneral = J_CENTER;
+    }
+}
+
+/*
+ * GetTextCellAsText: a CT_TEXT cell's text (without a leading 1-2-3
+ * quote) into CL_buffer; left justified.
+ */
+void
+GetTextCellAsText(optr oself, CellLocals *locals, const CellText *cell)
+{
+    const TCHAR *text;
+    word size;
+
+    ECCheckInstancePtr(oself);
+    size = (word) (LMemGetChunkSizePtr(cell) - sizeof(CellText));
+    text = (const TCHAR *) ((const byte *) cell + sizeof(CellText));
+#if defined(DO_DBCS) && ERROR_CHECK
+    EC_ERROR_IF(size & 1, CELL_DATA_STRING_ODDSIZE);
+#endif
+    text = Skip123Quote(text, &size);
+    memcpy(locals->CL_buffer, text, size);
+    locals->CL_justGeneral = J_LEFT;
+    locals->CL_returnType = RT_TEXT;
+}
+
+/*
+ * Skip123Quote: skip a leading ^, ' or " (1-2-3 alignment prefixes);
+ * *size (bytes) is one character less then.  Nothing for size 0.
+ */
+const TCHAR *
+Skip123Quote(const TCHAR *text, word *size)
+{
+    TCHAR c;
+
+    if (*size == 0)
+	return text;
+    c = text[0];
+    if (c == (TCHAR) '^' || c == (TCHAR) '\'' || c == (TCHAR) '"') {
+	*size = (word) (*size - sizeof(TCHAR));
+	return text + 1;
+    }
+    return text;
+}
+
+/* GetConstantCellAsText: the number formatted into CL_buffer; right
+ * justified, or centred as an error */
+void
+GetConstantCellAsText(optr oself, CellLocals *locals,
+		      const CellConstant *cell)
+{
+    ECCheckInstancePtr(oself);
+    if (FormatConstantCellAsText(oself, locals, cell)) {
+	locals->CL_justGeneral = J_CENTER;
+	locals->CL_returnType = RT_ERROR;
+    } else {
+	locals->CL_justGeneral = J_RIGHT;
+	locals->CL_returnType = RT_VALUE;
+    }
+}
+
+/*
+ * GetFormulaAsTextCommon: a formula's (or display formula's) result as
+ * text into CL_buffer, justified by its ReturnType (value right, error
+ * centred, text left); with SDF_SHOW_FORMULAS the formula itself, left
+ * (ShowFormulaAsText).
+ */
+static void
+GetFormulaAsTextCommon(optr oself, CellLocals *locals, word row,
+		       word column, const CellFormula *cell,
+		       Boolean display)
+{
+    ReturnType rt;
+
+    ECCheckInstancePtr(oself);
+    if (SpreadsheetInstOf(oself)->SSI_drawFlags & SDF_SHOW_FORMULAS) {
+	(void) EditFormatFormulaCell(oself, cell, locals->CL_buffer, row,
+				     column);
+	locals->CL_justGeneral = J_LEFT;
+	locals->CL_returnType = RT_TEXT;
+	return;
+    }
+    if (display)
+	rt = FormulaDisplayCellGetResult(oself, cell, locals->CL_buffer, row,
+					 column);
+    else
+	rt = FormulaCellGetResult(oself, cell, locals->CL_buffer);
+    if (rt == RT_VALUE)
+	locals->CL_justGeneral = J_RIGHT;
+    else if (rt == RT_ERROR)
+	locals->CL_justGeneral = J_CENTER;
+    else
+	locals->CL_justGeneral = J_LEFT;
+    locals->CL_returnType = rt;
+}
+
+void
+GetFormulaCellAsText(optr oself, CellLocals *locals, word row, word column,
+		     const CellFormula *cell)
+{
+    GetFormulaAsTextCommon(oself, locals, row, column, cell, FALSE);
+}
+
+void
+GetDisplayFormulaCellAsText(optr oself, CellLocals *locals, word row,
+			    word column, const CellFormula *cell)
+{
+    GetFormulaAsTextCommon(oself, locals, row, column, cell, TRUE);
+}
+
+/*
+ * DrawOverlapCell: draw a cell with data to its left again if its text
+ * overlaps (formatted twice then; the bounds passed are just its size).
+ * Otherwise, or for a hidden row or column, CL_data3 is the column.
+ */
+static void
+DrawOverlapCell(CellLocals *locals, word row, word column, void *cell)
+{
+    optr oself = locals->CL_spreadsheet;
+    Boolean overlaps;
+    word size;
+
+    size = RowGetHeight(oself, row);
+    if (size != 0) {
+	locals->CL_bounds.R_bottom = (sword) size;
+	size = ColumnGetWidth(oself, column);
+	if (size != 0) {
+	    locals->CL_bounds.R_right = (sword) size;
+	    locals->CL_bounds.R_top = 0;
+	    locals->CL_bounds.R_left = 0;
+	    (void) FindCellOverlapNoLock(oself, locals, locals->CL_gstate,
+					 row, column, cell, &overlaps);
+	    if (overlaps) {
+		(void) CellDrawInt(locals, row, column, cell);
+		return;
+	    }
+	}
+    }
+    locals->CL_data3 = column;
+}
+
+/*
+ * CellDrawOverlap: the second pass of RangeDraw, for rows with overlap:
+ * an empty (or non-existent) cell gets the text of the cell with data
+ * to its left drawn again if it overlaps it.  CL_data2/CL_data3: the
+ * row and column of the last cell with data or drawn over (no search
+ * left of it in the same row).  Nothing relative to the visible cell
+ * (also used for printing).  FALSE: don't abort.
+ */
+Boolean
+CellDrawOverlap(CellLocals *locals, word row, word column, void *cell)
+{
+    optr oself = locals->CL_spreadsheet;
+    word orig = column;
+    void *left;
+
+    ECCheckInstancePtr(oself);
+    if (cell && ((CellCommon *) cell)->CC_type != CT_EMPTY)
+	goto done;
+    if (row == locals->CL_data2) {
+	if (column <= locals->CL_data3)
+	    goto done;
+	column = locals->CL_data3;
+    } else {
+	for (;;) {
+	    if (column == 0)
+		goto done;
+	    column--;
+	    if (CheckEmptyCell(oself, row, column))
+		break;
+	}
+    }
+    left = SpreadsheetCellLock(oself, row, column);
+    if (!left)
+	goto done;
+    DrawOverlapCell(locals, row, column, left);
+    SpreadsheetCellUnlock(left);
+    goto doneSetRow;
+done:
+    locals->CL_data3 = column;
+doneSetRow:
+    locals->CL_data2 = row;
+    if (orig > locals->CL_data3)
+	locals->CL_data3 = orig;
+    return FALSE;
+}
+

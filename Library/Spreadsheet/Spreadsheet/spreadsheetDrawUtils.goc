@@ -1,0 +1,411 @@
+/*
+ * spreadsheetDrawUtils.goc -- after spreadsheetDrawUtils.asm: the
+ * drawing utilities of the spreadsheet: its cached screen gstate, the
+ * translation to the visible range, inverting the selection and the
+ * active cell, the bounds of cells and ranges (16 bits window relative,
+ * 32 bits relative to an origin cell), cell tests and the gstate's text
+ * attributes for a style.
+ */
+@include "ssheetInt.goh"
+
+/*
+ * InitGStateForDrawing: dithering color maps (reasonable on B&W
+ * printers), copy mode, a black area color (most area drawing inverts
+ * the selection), text drawn from the baseline, square line ends for
+ * the cell borders.
+ */
+void
+InitGStateForDrawing(GStateHandle gstate)
+{
+    GrSetLineColorMap(gstate, CMT_DITHER);
+    GrSetAreaColorMap(gstate, CMT_DITHER);
+    GrSetTextColorMap(gstate, CMT_DITHER);
+    GrSetMixMode(gstate, MM_COPY);
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrSetTextMode(gstate, TM_DRAW_BASE, 0);
+    GrSetLineEnd(gstate, LE_SQUARECAP);
+}
+
+/*
+ * TranslateToVisible: the default transform plus the translation to
+ * the visible range (SSI_offset).  For the cached gstate this is done
+ * once (SSRCAF_TRANSFORM_VALID); never marked valid for another gstate.
+ */
+void
+TranslateToVisible(optr oself, GStateHandle gstate)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    ECCheckInstancePtr(oself);
+    if (gstate == ssi->SSI_gstate) {
+	if (ssi->SSI_gsRefCount & SSRCAF_TRANSFORM_VALID)
+	    return;
+	ssi->SSI_gsRefCount |= SSRCAF_TRANSFORM_VALID;
+    }
+    GrSetDefaultTransform(gstate);
+    GrApplyTranslationDWord(gstate, ssi->SSI_offset.PD_x,
+			    ssi->SSI_offset.PD_y);
+}
+
+/*
+ * CreateGState: the spreadsheet's screen gstate (made on the first
+ * reference: from the view, or without a window in engine mode or when
+ * the view has none), one reference more, translated to the visible
+ * range.
+ */
+GStateHandle
+CreateGState(optr oself)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    GStateHandle gstate;
+
+    ECCheckInstancePtr(oself);
+    gstate = ssi->SSI_gstate;
+    if (!gstate) {
+	if (ssi->SSI_attributes & SA_ENGINE_MODE)
+	    gstate = 0;
+	else
+	    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	if (!gstate)
+	    gstate = GrCreateState(0);
+	InitGStateForDrawing(gstate);
+	ssi = SpreadsheetInstOf(oself);
+	ssi->SSI_gstate = gstate;
+	ssi->SSI_curAttrs = INVALID_STYLE_TOKEN;
+    }
+    EC_ERROR_IF((ssi->SSI_gsRefCount & SSRCAF_REF_COUNT) >=
+		MAX_GSTATE_REF_COUNT, BAD_GS_REF_COUNT);
+    ssi->SSI_gsRefCount++;
+    TranslateToVisible(oself, gstate);
+    return gstate;
+}
+
+/* DestroyGState: one reference less; the last destroys the gstate */
+void
+DestroyGState(optr oself)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    byte count;
+    GStateHandle gstate;
+
+    ECCheckInstancePtr(oself);
+    count = ssi->SSI_gsRefCount & SSRCAF_REF_COUNT;
+    EC_ERROR_IF(count == 0, BAD_GS_REF_COUNT);
+    ssi->SSI_gsRefCount--;
+    if (--count != 0)
+	return;
+    gstate = ssi->SSI_gstate;
+    ssi->SSI_gstate = 0;
+    ssi->SSI_gsRefCount = 0;
+    GrDestroyState(gstate);
+}
+
+/*
+ * InvertActiveVisibleCell: invert the active cell's frame on screen (a
+ * second inversion inside it, bumped beyond the grid): selects or
+ * deselects it.  Nothing for a cell off screen or hidden.
+ */
+void
+InvertActiveVisibleCell(optr oself, GStateHandle gstate, word row,
+			word column)
+{
+    Rectangle r;
+
+    ECCheckInstancePtr(oself);
+    if (!CellVisible(oself, row, column))
+	return;
+    GetCellVisBounds16(oself, row, column, &r);
+    if (r.R_left == r.R_right || r.R_top == r.R_bottom)
+	return;
+    GrSetMixMode(gstate, MM_INVERT);
+    GrFillRect(gstate, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    r.R_left = (sword) (r.R_left + 2);
+    r.R_top = (sword) (r.R_top + 2);
+    r.R_right = (sword) (r.R_right - 2);
+    r.R_bottom = (sword) (r.R_bottom - 2);
+    if (SpreadsheetInstOf(oself)->SSI_drawFlags & SDF_DRAW_GRID) {
+	r.R_left++;
+	r.R_top++;
+    }
+    GrFillRect(gstate, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    GrSetMixMode(gstate, MM_COPY);
+}
+
+/* InvertSelectedRect: invert a rectangle, back to copy mode after */
+static void
+InvertSelectedRect(GStateHandle gstate, const Rectangle *r)
+{
+    GrSetMixMode(gstate, MM_INVERT);
+    GrFillRect(gstate, r->R_left, r->R_top, r->R_right, r->R_bottom);
+    GrSetMixMode(gstate, MM_COPY);
+}
+
+/* InvertSelectedVisibleCell: invert a selected cell if on screen */
+void
+InvertSelectedVisibleCell(optr oself, GStateHandle gstate, word row,
+			  word column)
+{
+    Rectangle r;
+
+    ECCheckInstancePtr(oself);
+    if (!CellVisible(oself, row, column))
+	return;
+    GetCellVisBounds16(oself, row, column, &r);
+    InvertSelectedRect(gstate, &r);
+}
+
+/* InvertSelectedVisibleRange: invert the visible part of a range */
+void
+InvertSelectedVisibleRange(optr oself, GStateHandle gstate, word r1,
+			   word c1, word r2, word c2)
+{
+    Rectangle r;
+
+    ECCheckInstancePtr(oself);
+    if (!RestrictToVisible(oself, &r1, &c1, &r2, &c2))
+	return;
+    GetRangeVisBounds16(oself, r1, c1, r2, c2, &r);
+    InvertSelectedRect(gstate, &r);
+}
+
+/* GetCellVisBounds16: the bounds of a cell relative to the visible
+ * origin (window coordinates) */
+void
+GetCellVisBounds16(optr oself, word row, word column, Rectangle *bounds)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word width, height;
+    sword left, top;
+
+    ECCheckInstancePtr(oself);
+    left = ColumnGetRelPos16(oself, column,
+			     ssi->SSI_visible.CR_start.CR_column, &width);
+    ssi = SpreadsheetInstOf(oself);
+    top = RowGetRelPos16(oself, row, ssi->SSI_visible.CR_start.CR_row,
+			 &height);
+    bounds->R_left = left;
+    bounds->R_top = top;
+    bounds->R_right = (sword) (left + width);
+    bounds->R_bottom = (sword) (top + height);
+}
+
+/*
+ * GetRangeVisBounds16: the bounds of a range relative to the visible
+ * origin: (pos(r1,c1), pos(r2+1,c2+1)), which does the last add.
+ */
+void
+GetRangeVisBounds16(optr oself, word r1, word c1, word r2, word c2,
+		    Rectangle *bounds)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+    word visRow = ssi->SSI_visible.CR_start.CR_row;
+    word visColumn = ssi->SSI_visible.CR_start.CR_column;
+    word size;
+
+    ECCheckInstancePtr(oself);
+    ECCheckOrderedCoords(r1, c1, r2, c2);
+    bounds->R_left = ColumnGetRelPos16(oself, c1, visColumn, &size);
+    bounds->R_top = RowGetRelPos16(oself, r1, visRow, &size);
+    bounds->R_right = ColumnGetRelPos16(oself, (word) (c2 + 1), visColumn,
+					&size);
+    bounds->R_bottom = RowGetRelPos16(oself, (word) (r2 + 1), visRow, &size);
+}
+
+/*
+ * GetWinBounds32: the window's 32-bit bounds into CL_docBounds and its
+ * width and height.  The gstate passed is translated to the visible
+ * range: a new gstate on its window gives untranslated bounds.
+ */
+void
+GetWinBounds32(optr oself, CellLocals *locals, GStateHandle gstate,
+	       word *width, word *height)
+{
+    WindowHandle win;
+    GStateHandle gs;
+
+    ECCheckInstancePtr(oself);
+    win = GrGetWinHandle(gstate);
+    gs = GrCreateState(win);
+    GrGetWinBoundsDWord(gs, &locals->CL_docBounds);
+    *width = (word) (locals->CL_docBounds.RD_right -
+		     locals->CL_docBounds.RD_left) + 1;
+    *height = (word) (locals->CL_docBounds.RD_bottom -
+		      locals->CL_docBounds.RD_top) + 1;
+    GrDestroyState(gs);
+}
+
+/* GetCellRelBounds32: the bounds of a cell relative to CL_origin into
+ * CL_docBounds */
+void
+GetCellRelBounds32(optr oself, CellLocals *locals, word row, word column)
+{
+    sdword pos;
+    word size;
+
+    ECCheckInstancePtr(oself);
+    pos = RowGetRelPos32(oself, row, locals->CL_origin.CR_row, &size);
+    locals->CL_docBounds.RD_top = pos;
+    locals->CL_docBounds.RD_bottom = pos + size;
+    pos = ColumnGetRelPos32(oself, column, locals->CL_origin.CR_column,
+			    &size);
+    locals->CL_docBounds.RD_left = pos;
+    locals->CL_docBounds.RD_right = pos + size;
+}
+
+/* GetRangeRelBounds32: the bounds of a range relative to CL_origin into
+ * CL_docBounds */
+void
+GetRangeRelBounds32(optr oself, CellLocals *locals, word r1, word c1,
+		    word r2, word c2)
+{
+    word size;
+
+    ECCheckInstancePtr(oself);
+    locals->CL_docBounds.RD_left =
+	ColumnGetRelPos32(oself, c1, locals->CL_origin.CR_column, &size);
+    locals->CL_docBounds.RD_right =
+	ColumnGetRelPos32(oself, (word) (c2 + 1),
+			  locals->CL_origin.CR_column, &size);
+    locals->CL_docBounds.RD_top =
+	RowGetRelPos32(oself, r1, locals->CL_origin.CR_row, &size);
+    locals->CL_docBounds.RD_bottom =
+	RowGetRelPos32(oself, (word) (r2 + 1), locals->CL_origin.CR_row,
+		       &size);
+}
+
+/* CellSelected: TRUE if the cell is in the selection */
+Boolean
+CellSelected(optr oself, word row, word column)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    ECCheckInstancePtr(oself);
+    return row >= ssi->SSI_selected.CR_start.CR_row &&
+	   row <= ssi->SSI_selected.CR_end.CR_row &&
+	   column >= ssi->SSI_selected.CR_start.CR_column &&
+	   column <= ssi->SSI_selected.CR_end.CR_column;
+}
+
+/* SingleCell: TRUE if the selection is a single cell */
+Boolean
+SingleCell(optr oself)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    ECCheckInstancePtr(oself);
+    return ssi->SSI_selected.CR_start.CR_row ==
+	       ssi->SSI_selected.CR_end.CR_row &&
+	   ssi->SSI_selected.CR_start.CR_column ==
+	       ssi->SSI_selected.CR_end.CR_column;
+}
+
+/* CellVisible: TRUE if the cell is in the visible range */
+Boolean
+CellVisible(optr oself, word row, word column)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    ECCheckInstancePtr(oself);
+    return row >= ssi->SSI_visible.CR_start.CR_row &&
+	   row <= ssi->SSI_visible.CR_end.CR_row &&
+	   column >= ssi->SSI_visible.CR_start.CR_column &&
+	   column <= ssi->SSI_visible.CR_end.CR_column;
+}
+
+/* RestrictToVisible: clip the range to the visible range; FALSE (range
+ * unchanged) if no part of it is visible */
+Boolean
+RestrictToVisible(optr oself, word *r1, word *c1, word *r2, word *c2)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    ECCheckInstancePtr(oself);
+    if (*r1 > ssi->SSI_visible.CR_end.CR_row ||
+	*r2 < ssi->SSI_visible.CR_start.CR_row ||
+	*c1 > ssi->SSI_visible.CR_end.CR_column ||
+	*c2 < ssi->SSI_visible.CR_start.CR_column)
+	return FALSE;
+    if (*r1 < ssi->SSI_visible.CR_start.CR_row)
+	*r1 = ssi->SSI_visible.CR_start.CR_row;
+    if (*c1 < ssi->SSI_visible.CR_start.CR_column)
+	*c1 = ssi->SSI_visible.CR_start.CR_column;
+    if (*r2 > ssi->SSI_visible.CR_end.CR_row)
+	*r2 = ssi->SSI_visible.CR_end.CR_row;
+    if (*c2 > ssi->SSI_visible.CR_end.CR_column)
+	*c2 = ssi->SSI_visible.CR_end.CR_column;
+    return TRUE;
+}
+
+/* OrderRangeArgs: (r1,c1) top left, (r2,c2) bottom right */
+void
+OrderRangeArgs(word *r1, word *c1, word *r2, word *c2)
+{
+    word t;
+
+    if (*r1 > *r2) {
+	t = *r1;
+	*r1 = *r2;
+	*r2 = t;
+    }
+    if (*c1 > *c2) {
+	t = *c1;
+	*c1 = *c2;
+	*c2 = t;
+    }
+}
+
+/*
+ * SetCellGStateAttrs: the style's attributes into CL_cellAttrs
+ * (CL_styleToken: the last style fetched; the caller initializes it to
+ * -1) and its text attributes into the gstate (for the cached gstate
+ * only if SSI_curAttrs differs).  The background is not set (white is
+ * not drawn).  The asm built the TextAttr in CL_buffer.
+ */
+void
+SetCellGStateAttrs(optr oself, CellLocals *locals, GStateHandle gstate,
+		   word token)
+{
+    SpreadsheetInstance *ssi;
+    TextAttr ta;
+    word ps;
+
+    ECCheckInstancePtr(oself);
+    if (token == locals->CL_styleToken)
+	return;
+    StyleGetStyleByToken(oself, token, &locals->CL_cellAttrs);
+    locals->CL_styleToken = token;
+    ssi = SpreadsheetInstOf(oself);
+    if (gstate == ssi->SSI_gstate) {
+	if (ssi->SSI_curAttrs == token)
+	    return;
+	ssi->SSI_curAttrs = token;
+    }
+    memset(&ta, 0, sizeof(ta));
+    ps = locals->CL_cellAttrs.CA_pointsize;
+    ta.TA_size.WBF_int = (sword) (ps >> 3);
+    ta.TA_size.WBF_frac = (byte) ((ps & 7) << 5);
+    ta.TA_font = locals->CL_cellAttrs.CA_font;
+    ta.TA_color = locals->CL_cellAttrs.CA_textAttrs.AI_color;
+    ta.TA_mask = locals->CL_cellAttrs.CA_textAttrs.AI_grayScreen;
+    ta.TA_styleSet = locals->CL_cellAttrs.CA_style;
+    ta.TA_styleClear = 0xff;
+    ta.TA_modeSet = TM_DRAW_BASE;
+    ta.TA_modeClear = TM_DRAW_BOTTOM | TM_DRAW_ACCENT;
+    ta.TA_fontWeight = locals->CL_cellAttrs.CA_fontWeight;
+    ta.TA_fontWidth = locals->CL_cellAttrs.CA_fontWidth;
+    ta.TA_trackKern = (sword) (locals->CL_cellAttrs.CA_trackKern.BBF_frac |
+			       ((word) (byte)
+				locals->CL_cellAttrs.CA_trackKern.BBF_int
+				<< 8));
+    ta.TA_spacePad.WBF_int = 0;
+    ta.TA_spacePad.WBF_frac = 0;
+    ta.TA_pattern.HP_type = PT_SOLID;
+    GrSetTextAttr(gstate, &ta);
+}
+
+/* RedrawRulers: invalidate the rulers */
+void
+RedrawRulers(optr oself)
+{
+    SendToRuler(oself, MSG_VIS_RULER_INVALIDATE_WITH_SLAVES);
+}

@@ -1,0 +1,841 @@
+/*
+ * spreadsheetMethodStyle.goc -- after spreadsheetMethodStyle.asm: the
+ * handlers that set attributes of the selected cells (the text
+ * object's MSG_VIS_TEXT_SET_* messages, borders, number formats).
+ *
+ * Each handler gives SetSpreadsheetAttrs a SetAttrStruct: the routine
+ * that changes the CellAttrs of a cell, the one for the default
+ * attributes of whole columns and the one for every style of the
+ * sheet (StyleTokenChangeAttr) when the selection allows these
+ * shortcuts (NULL: not allowed; the asm's -1), the offset of the
+ * attribute in CellAttrs and the notification.  The asm passed the
+ * SetAttrStruct (CL_data3) and the FormatInfoStruc block of
+ * MSG_SPREADSHEET_MODIFY_NUM_FORMAT in CellLocals words; here they are
+ * in SetAttrLocals around the CellLocals, which the RangeEnum callbacks
+ * find at CellLocalsOf(p).
+ */
+@include "ssheetInt.goh"
+
+struct _SetAttrStruct;
+
+/* change locals->CL_cellAttrs (row, column: the cell; column routines
+ * get row 0) */
+typedef void SetAttrRoutine(CellLocals *locals,
+			    const struct _SetAttrStruct *sas, word row,
+			    word column);
+typedef void SetAttrNotifyRoutine(optr oself,
+				  const struct _SetAttrStruct *sas);
+
+typedef struct _SetAttrStruct {
+    SetAttrRoutine		*SAS_cellCallback;
+    SetAttrRoutine		*SAS_columnCallback;
+    StyleTokenChangeCallback	*SAS_wholeCallback;
+    word			SAS_attrOff;
+    SetAttrNotifyRoutine	*SAS_notifyRoutine;
+    SpreadsheetNotifyFlags	SAS_notifyFlags;
+} SetAttrStruct;
+
+typedef struct {
+    CellLocals		SAL_locals;	/* first: CellLocalsOf */
+    const SetAttrStruct	*SAL_sas;
+    MemHandle		SAL_fis;	/* MODIFY_NUM_FORMAT's block */
+} SetAttrLocals;
+
+#define SetAttrLocalsOf(l)	((SetAttrLocals *) (l))
+
+/***********************************************************************
+ *		The attribute setters (cells and columns)
+ ***********************************************************************/
+
+/* SetByteAttr: the byte at SAS_attrOff from CL_data1's low byte */
+static void
+SetByteAttr(CellLocals *locals, const SetAttrStruct *sas, word row,
+	    word column)
+{
+    (void) row;
+    (void) column;
+    ((byte *) &locals->CL_cellAttrs)[sas->SAS_attrOff] =
+	(byte) locals->CL_data1;
+}
+
+/* SetWordAttr: the word at SAS_attrOff from CL_data1 */
+static void
+SetWordAttr(CellLocals *locals, const SetAttrStruct *sas, word row,
+	    word column)
+{
+    word w = locals->CL_data1;
+
+    (void) row;
+    (void) column;
+    memcpy((byte *) &locals->CL_cellAttrs + sas->SAS_attrOff, &w, 2);
+}
+
+/* SetDWordAttr: the dword at SAS_attrOff from CL_data1 (low word) and
+ * CL_data2 (high word) */
+static void
+SetDWordAttr(CellLocals *locals, const SetAttrStruct *sas, word row,
+	     word column)
+{
+    byte *p = (byte *) &locals->CL_cellAttrs + sas->SAS_attrOff;
+    word w;
+
+    (void) row;
+    (void) column;
+    w = locals->CL_data1;
+    memcpy(p, &w, 2);
+    w = locals->CL_data2;
+    memcpy(p + 2, &w, 2);
+}
+
+/* SetTextStyle: CL_data1 low byte the TextStyle to clear, high byte
+ * the one to set */
+static void
+SetTextStyle(CellLocals *locals, const SetAttrStruct *sas, word row,
+	     word column)
+{
+    (void) sas;
+    (void) row;
+    (void) column;
+    locals->CL_cellAttrs.CA_style &= (byte) ~(byte) locals->CL_data1;
+    locals->CL_cellAttrs.CA_style |= (byte) (locals->CL_data1 >> 8);
+}
+
+/* SetBorders: the CellBorderInfo of CL_data1's low byte; outline: the
+ * sides of the cell on the edges of the range */
+static void
+SetBorders(CellLocals *locals, const SetAttrStruct *sas, word row,
+	   word column)
+{
+    const Rectangle *b = &locals->CL_params.REP_bounds;
+    byte border = (byte) locals->CL_data1;
+
+    (void) sas;
+    if (border & CBI_OUTLINE) {
+	border = 0;
+	if (row == (word) b->R_top)
+	    border |= CBI_TOP;
+	if (row == (word) b->R_bottom)
+	    border |= CBI_BOTTOM;
+	if (column == (word) b->R_left)
+	    border |= CBI_LEFT;
+	if (column == (word) b->R_right)
+	    border |= CBI_RIGHT;
+    }
+    locals->CL_cellAttrs.CA_border = border;
+}
+
+/***********************************************************************
+ *		The whole-sheet callbacks (StyleTokenChangeAttr)
+ ***********************************************************************
+ * data: the CellLocals; offset: SAS_attrOff.  FALSE: don't abort.  The
+ * free elements are skipped in EC only, as the asm did.
+ */
+
+#if ERROR_CHECK
+#define SKIP_FREE_ELEMENT(a) \
+	if ((a)->CA_refCount.REH_refCount.WAAH_high == EA_FREE_ELEMENT) \
+	    return FALSE
+#else
+#define SKIP_FREE_ELEMENT(a)	((void) 0)
+#endif
+
+static Boolean
+ChangeByteAttrCallback(CellAttrs *attrs, void *data, word *value,
+		       word offset)
+{
+    CellLocals *locals = data;
+
+    (void) value;
+    SKIP_FREE_ELEMENT(attrs);
+    ECCheckCellAttrRefCount(attrs);
+    ((byte *) attrs)[offset] = (byte) locals->CL_data1;
+    return FALSE;
+}
+
+static Boolean
+ChangeWordAttrCallback(CellAttrs *attrs, void *data, word *value,
+		       word offset)
+{
+    CellLocals *locals = data;
+    word w = locals->CL_data1;
+
+    (void) value;
+    SKIP_FREE_ELEMENT(attrs);
+    ECCheckCellAttrRefCount(attrs);
+    memcpy((byte *) attrs + offset, &w, 2);
+    return FALSE;
+}
+
+static Boolean
+ChangeDWordAttrCallback(CellAttrs *attrs, void *data, word *value,
+			word offset)
+{
+    CellLocals *locals = data;
+    word w;
+
+    (void) value;
+    SKIP_FREE_ELEMENT(attrs);
+    ECCheckCellAttrRefCount(attrs);
+    w = locals->CL_data1;
+    memcpy((byte *) attrs + offset, &w, 2);
+    w = locals->CL_data2;
+    memcpy((byte *) attrs + offset + 2, &w, 2);
+    return FALSE;
+}
+
+static Boolean
+ChangeTextStyleCallback(CellAttrs *attrs, void *data, word *value,
+			word offset)
+{
+    CellLocals *locals = data;
+
+    (void) value;
+    (void) offset;
+    SKIP_FREE_ELEMENT(attrs);
+    attrs->CA_style &= (byte) ~(byte) locals->CL_data1;
+    attrs->CA_style |= (byte) (locals->CL_data1 >> 8);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		Point sizes
+ ***********************************************************************/
+
+static const word pointSizeTable[] = {
+    4*8, 6*8, 8*8, 9*8, 10*8, 12*8, 14*8, 18*8, 24*8, 36*8,
+    54*8, 72*8, 144*8, 180*8, 216*8
+};
+
+#define MIN_TABLE_POINTSIZE	(4*8)
+#define MAX_TABLE_POINTSIZE	(216*8)
+#define TABLE_POINTSIZE_INC	(72*8)
+
+/* the next smaller point size (* 8) */
+static word
+FindSmallerPointsize(word size)
+{
+    word i;
+
+    if (size == MIN_TABLE_POINTSIZE)
+	return size;
+    if (size > MAX_TABLE_POINTSIZE) {
+	/* just past the end of the table: the last value */
+	if (size < MAX_TABLE_POINTSIZE + TABLE_POINTSIZE_INC)
+	    return MAX_TABLE_POINTSIZE;
+	return (word) (size - TABLE_POINTSIZE_INC);
+    }
+    for (i = 0; size > pointSizeTable[i]; i++)
+	;
+    /* (below the table the asm read the word before it) */
+    if (i == 0)
+	return size;
+    return pointSizeTable[i - 1];
+}
+
+/* the next larger point size (* 8) */
+static word
+FindLargerPointsize(word size)
+{
+    word i;
+
+    if (size >= MAX_TABLE_POINTSIZE) {
+	size = (word) (size + TABLE_POINTSIZE_INC);
+	if (size > MAX_POINT_SIZE * 8)
+	    size = MAX_POINT_SIZE * 8;
+	return size;
+    }
+    for (i = 0; size >= pointSizeTable[i]; i++)
+	;
+    return pointSizeTable[i];
+}
+
+static void
+SetSmallerPointsize(CellLocals *locals, const SetAttrStruct *sas, word row,
+		    word column)
+{
+    (void) sas;
+    (void) row;
+    (void) column;
+    locals->CL_cellAttrs.CA_pointsize =
+	FindSmallerPointsize(locals->CL_cellAttrs.CA_pointsize);
+}
+
+static void
+SetLargerPointsize(CellLocals *locals, const SetAttrStruct *sas, word row,
+		   word column)
+{
+    (void) sas;
+    (void) row;
+    (void) column;
+    locals->CL_cellAttrs.CA_pointsize =
+	FindLargerPointsize(locals->CL_cellAttrs.CA_pointsize);
+}
+
+static Boolean
+ChangeSmallerPointsizeCallback(CellAttrs *attrs, void *data, word *value,
+			       word offset)
+{
+    (void) data;
+    (void) value;
+    (void) offset;
+    SKIP_FREE_ELEMENT(attrs);
+    attrs->CA_pointsize = FindSmallerPointsize(attrs->CA_pointsize);
+    return FALSE;
+}
+
+static Boolean
+ChangeLargerPointsizeCallback(CellAttrs *attrs, void *data, word *value,
+			      word offset)
+{
+    (void) data;
+    (void) value;
+    (void) offset;
+    SKIP_FREE_ELEMENT(attrs);
+    attrs->CA_pointsize = FindLargerPointsize(attrs->CA_pointsize);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		The notifications
+ ***********************************************************************/
+
+/* AttrUpdateUIRedrawSelection */
+static void
+AttrUpdateUIRedrawSelection(optr oself, const SetAttrStruct *sas)
+{
+    UpdateUIRedrawSelection(oself, sas->SAS_notifyFlags);
+}
+
+/* recalculate the row heights, the document size; update and redraw */
+static void
+SetPointsizeRecalc(optr oself, const SetAttrStruct *sas)
+{
+    (void) sas;
+    RecalcRowHeights(oself);
+    UpdateDocUIRedrawAll(oself, SNF_CHAR_ATTR | SNF_CELL_WIDTH_HEIGHT);
+}
+
+/***********************************************************************
+ *		The cell callbacks
+ ***********************************************************************/
+
+/*
+ * SetAttrsCommon: CL_cellAttrs the attributes of the cell (one
+ * reference less to its style), or the column's default ones if it does
+ * not exist.
+ */
+static void
+SetAttrsCommon(optr oself, CellLocals *locals, word column,
+	       const CellCommon *cell)
+{
+    word token;
+
+    ECCheckInstancePtr(oself);
+    if (cell != NULL) {
+	token = cell->CC_attrs;
+	StyleGetStyleByToken(oself, token, &locals->CL_cellAttrs);
+	StyleDeleteStyleByToken(oself, token);
+    } else {
+	token = ColumnGetDefaultAttrs(oself, column);
+	StyleGetStyleByToken(oself, token, &locals->CL_cellAttrs);
+    }
+}
+
+/*
+ * SetAttrsFinish: give the cell the attributes CL_cellAttrs; a cell
+ * that does not exist is made (stored in REP_cellData), one that only
+ * existed for its attributes and gets the column's default ones is
+ * deleted.  Returns the RangeEnumFlags (REF_CELL_ALLOCATED,
+ * REF_CELL_FREED or 0).
+ */
+static RangeEnumFlags
+SetAttrsFinish(optr oself, CellLocals *locals, RangeEnumCallbackParams *p)
+{
+    word row = p->RECP_row, column = p->RECP_column;
+    CellCommon *cell = p->RECP_cellData;
+    word token;
+
+    ECCheckInstancePtr(oself);
+    if (cell == NULL) {
+	/* make the cell with the attributes we have */
+	AllocEmptyCell(oself, row, column, &locals->CL_cellAttrs);
+	p->RECP_params->REP_cellData = SpreadsheetCellLock(oself, row,
+							   column);
+	return REF_CELL_ALLOCATED;
+    }
+    token = StyleGetTokenByStyle(oself, &locals->CL_cellAttrs);
+    /*
+     * Is the cell around for a reason?  (The column's default
+     * attributes, not DEFAULT_STYLE_TOKEN: a cell with only those can
+     * go.)
+     */
+    if (cell->CC_type == CT_EMPTY
+	&& (cell->CC_dependencies >> 16) == 0
+	&& (cell->CC_notes >> 16) == 0
+	&& token == ColumnGetDefaultAttrs(oself, column)) {
+	StyleDeleteStyleByToken(oself, token);
+	SpreadsheetCellUnlock(cell);
+	SpreadsheetCellReplaceAll(oself, row, column, NULL, 0);
+	p->RECP_params->REP_cellData = NULL;
+	return REF_CELL_FREED;
+    }
+    cell->CC_attrs = token;
+    SpreadsheetCellDirty(cell);
+    return 0;
+}
+
+/* CellSetAttrs: the RangeEnum callback of SetSpreadsheetAttrs */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellSetAttrs(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    const SetAttrStruct *sas = SetAttrLocalsOf(locals)->SAL_sas;
+    optr oself = locals->CL_spreadsheet;
+    RangeEnumFlags flags;
+
+    SetAttrsCommon(oself, locals, p.RECP_column, p.RECP_cellData);
+    sas->SAS_cellCallback(locals, sas, p.RECP_row, p.RECP_column);
+    flags = SetAttrsFinish(oself, locals, &p);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+}
+
+/***********************************************************************
+ *		SetSpreadsheetAttrs
+ ***********************************************************************/
+
+typedef enum {
+    CAS_NONE,		/* not all, no entire column (carry clear, nz) */
+    CAS_COLUMNS,	/* entire column(s) (carry clear, z) */
+    CAS_ALL		/* the whole spreadsheet (carry set, z) */
+} CheckAllSelectedResult;
+
+/* CheckAllSelected */
+static CheckAllSelectedResult
+CheckAllSelected(optr oself)
+{
+    SpreadsheetInstance *ssi = SpreadsheetInstOf(oself);
+
+    if (ssi->SSI_selected.CR_start.CR_row != 0
+	|| ssi->SSI_selected.CR_end.CR_row < ssi->SSI_maxRow)
+	return CAS_NONE;
+    if (ssi->SSI_selected.CR_start.CR_column != 0
+	|| ssi->SSI_selected.CR_end.CR_column < ssi->SSI_maxCol)
+	return CAS_COLUMNS;
+    return CAS_ALL;
+}
+
+/* the default attributes of the selected columns */
+static void
+SetColumnAttrs(optr oself, SetAttrLocals *sal)
+{
+    CellLocals *locals = &sal->SAL_locals;
+    word column, token;
+
+    ECCheckInstancePtr(oself);
+    column = SpreadsheetInstOf(oself)->SSI_selected.CR_start.CR_column;
+    do {
+	/* the current attributes */
+	token = ColumnGetDefaultAttrs(oself, column);
+	StyleGetStyleByToken(oself, token, &locals->CL_cellAttrs);
+	StyleDeleteStyleByToken(oself, token);
+	/* with what's new */
+	sal->SAL_sas->SAS_columnCallback(locals, sal->SAL_sas, 0, column);
+	/* the new default attributes */
+	token = StyleGetTokenByStyle(oself, &locals->CL_cellAttrs);
+	ColumnSetDefaultAttrs(oself, column, token);
+	column++;
+    } while (column <=
+	     SpreadsheetInstOf(oself)->SSI_selected.CR_end.CR_column);
+}
+
+/*
+ * Set an attribute of the selection: data1, data2 for the routines of
+ * sas (CL_data1, CL_data2).
+ */
+static void
+SetSpreadsheetAttrs(optr oself, word data1, word data2,
+		    const SetAttrStruct *sas)
+{
+    SetAttrLocals sal;
+    CellLocals *locals = &sal.SAL_locals;
+    RangeEnumFlags flags = REF_ALL_CELLS;
+
+    SpreadsheetMarkBusy();
+    memset(&sal, 0, sizeof(sal));
+    locals->CL_data1 = data1;
+    locals->CL_data2 = data2;
+    sal.SAL_sas = sas;
+    /*
+     * IMPORTANT: invalidate the attributes set in the cached GState:
+     * the token may stay the same, the attributes it stands for don't.
+     */
+    SpreadsheetInstOf(oself)->SSI_curAttrs = (word) -1;
+    switch (CheckAllSelected(oself)) {
+    case CAS_ALL:
+	/* everything: change the styles themselves if we can */
+	if (sas->SAS_wholeCallback != NULL) {
+	    StyleTokenChangeAttr(oself, sas->SAS_wholeCallback, locals, 0,
+				 sas->SAS_attrOff);
+	    goto redraw;
+	}
+	break;
+    case CAS_COLUMNS:
+	/* the columns' default attributes, then the existing cells */
+	if (sas->SAS_columnCallback != NULL) {
+	    SetColumnAttrs(oself, &sal);
+	    flags = 0;
+	}
+	break;
+    default:
+	break;
+    }
+    locals->CL_params.REP_callback = CellSetAttrs;
+    (void) CallRangeEnumSelected(oself, locals, flags);
+redraw:
+    sas->SAS_notifyRoutine(oself, sas);
+    SpreadsheetMarkNotBusy();
+}
+
+/***********************************************************************
+ *		The handlers
+ ***********************************************************************/
+
+static const SetAttrStruct setTrackKernParams = {
+    SetWordAttr, SetWordAttr, ChangeWordAttrCallback,
+    offsetof(CellAttrs, CA_trackKern),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_TRACK_KERNING
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself,
+	(word) (trackKerning.BBF_frac | ((byte) trackKerning.BBF_int << 8)),
+	0, &setTrackKernParams);
+}
+
+static const SetAttrStruct setFontWeightParams = {
+    SetByteAttr, SetByteAttr, ChangeByteAttrCallback,
+    offsetof(CellAttrs, CA_fontWeight),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_FONT_WEIGHT
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, fontWeight, 0, &setFontWeightParams);
+}
+
+static const SetAttrStruct setFontWidthParams = {
+    SetByteAttr, SetByteAttr, ChangeByteAttrCallback,
+    offsetof(CellAttrs, CA_fontWidth),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_FONT_WIDTH
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, fontWidth, 0, &setFontWidthParams);
+}
+
+/* (the justification is CA_info's CI_JUSTIFICATION, the asm's
+ * CA_justification byte) */
+static const SetAttrStruct setJustificationParams = {
+    SetByteAttr, SetByteAttr, ChangeByteAttrCallback,
+    offsetof(CellAttrs, CA_info),
+    AttrUpdateUIRedrawSelection, SNF_JUSTIFICATION
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_PARA_ATTRIBUTES
+{
+    (void) bitsToClear;
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself,
+	(word) ((bitsToSet & VTPAA_JUSTIFICATION)
+		>> VTPAA_JUSTIFICATION_OFFSET),
+	0, &setJustificationParams);
+}
+
+/* a ColorQuad as the asm's two words (redOrIndex, info / green, blue) */
+#define COLOR_LOW(c)	((word) ((c).CQ_redOrIndex | ((c).CQ_info << 8)))
+#define COLOR_HIGH(c)	((word) ((c).CQ_green | ((c).CQ_blue << 8)))
+
+static const SetAttrStruct setTextColorParams = {
+    SetDWordAttr, SetDWordAttr, ChangeDWordAttrCallback,
+    offsetof(CellAttrs, CA_textAttrs.AI_color),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_COLOR
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, COLOR_LOW(color), COLOR_HIGH(color),
+			&setTextColorParams);
+}
+
+static const SetAttrStruct setTextGrayScreenParams = {
+    SetByteAttr, SetByteAttr, ChangeByteAttrCallback,
+    offsetof(CellAttrs, CA_textAttrs.AI_grayScreen),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_GRAY_SCREEN
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, grayScreen, 0, &setTextGrayScreenParams);
+}
+
+static const SetAttrStruct setBackgroundColorParams = {
+    SetDWordAttr, NULL, NULL,		/* no column, no sheet shortcut */
+    offsetof(CellAttrs, CA_bkgrndAttrs.AI_color),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_CHAR_BG_COLOR
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, COLOR_LOW(color), COLOR_HIGH(color),
+			&setBackgroundColorParams);
+}
+
+static const SetAttrStruct setBGGrayScreenParams = {
+    SetByteAttr, SetByteAttr, ChangeByteAttrCallback,
+    offsetof(CellAttrs, CA_bkgrndAttrs.AI_grayScreen),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_CHAR_BG_GRAY_SCREEN
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, grayScreen, 0, &setBGGrayScreenParams);
+}
+
+static const SetAttrStruct setNumFormatParams = {
+    SetWordAttr, SetWordAttr, ChangeWordAttrCallback,
+    offsetof(CellAttrs, CA_format),
+    AttrUpdateUIRedrawSelection, SNF_FORMAT_CHANGE
+};
+
+/* MSG_SPREADSHEET_SET_NUM_FORMAT as a routine */
+void
+SpreadsheetSetNumFormat(optr oself, word format)
+{
+    SetSpreadsheetAttrs(oself, format, 0, &setNumFormatParams);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_NUM_FORMAT
+{
+    SpreadsheetSetNumFormat(oself, formatToken);
+}
+
+static const SetAttrStruct setFontParams = {
+    SetWordAttr, SetWordAttr, ChangeWordAttrCallback,
+    offsetof(CellAttrs, CA_font),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_FONT_ID
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, fid, 0, &setFontParams);
+}
+
+static const SetAttrStruct setPointsizeParams = {
+    SetWordAttr, NULL,			/* no column shortcut (yet) */
+    ChangeWordAttrCallback,
+    offsetof(CellAttrs, CA_pointsize),
+    SetPointsizeRecalc, SNF_CHAR_ATTR | SNF_CELL_WIDTH_HEIGHT
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_POINT_SIZE
+{
+    /* pointsize * 8: the WBFixed (int, high byte of the fraction)
+     * shifted left three times */
+    word size = (word) (((word) pointSize.WWF_int << 3)
+			| ((pointSize.WWF_frac >> 8) >> 5));
+
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, size, 0, &setPointsizeParams);
+}
+
+static const SetAttrStruct setPointsizeSmallerParams = {
+    SetSmallerPointsize, NULL,		/* no column shortcut (yet) */
+    ChangeSmallerPointsizeCallback,
+    offsetof(CellAttrs, CA_pointsize),
+    SetPointsizeRecalc, SNF_CHAR_ATTR | SNF_CELL_WIDTH_HEIGHT
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_SMALLER_POINT_SIZE
+{
+    (void) minimumSize;
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, 0, 0, &setPointsizeSmallerParams);
+}
+
+static const SetAttrStruct setPointsizeLargerParams = {
+    SetLargerPointsize, NULL,		/* no column shortcut (yet) */
+    ChangeLargerPointsizeCallback,
+    offsetof(CellAttrs, CA_pointsize),
+    SetPointsizeRecalc, SNF_CHAR_ATTR | SNF_CELL_WIDTH_HEIGHT
+};
+
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_LARGER_POINT_SIZE
+{
+    (void) maximumSize;
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself, 0, 0, &setPointsizeLargerParams);
+}
+
+static const SetAttrStruct setTextStyleParams = {
+    SetTextStyle, SetTextStyle, ChangeTextStyleCallback,
+    offsetof(CellAttrs, CA_style),
+    AttrUpdateUIRedrawSelection, SNF_CHAR_ATTR
+};
+
+/* (the extended styles are ignored, as the asm) */
+@extern method SpreadsheetClass, MSG_VIS_TEXT_SET_TEXT_STYLE
+{
+    (void) extBitsToClear;
+    (void) extBitsToSet;
+    (void) rangeEnd;
+    (void) rangeStart;
+    SetSpreadsheetAttrs(oself,
+			(word) (styleBitsToClear | (styleBitsToSet << 8)), 0,
+			&setTextStyleParams);
+}
+
+static const SetAttrStruct setCellBorderParams = {
+    SetBorders, NULL, NULL,		/* no column, no sheet shortcut */
+    offsetof(CellAttrs, CA_border),
+    AttrUpdateUIRedrawSelection, SNF_CELL_ATTRS
+};
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_CELL_BORDERS
+{
+    SetSpreadsheetAttrs(oself, border, 0, &setCellBorderParams);
+}
+
+static const SetAttrStruct setBorderColorParams = {
+    SetDWordAttr, SetDWordAttr, ChangeDWordAttrCallback,
+    offsetof(CellAttrs, CA_borderAttrs.AI_color),
+    AttrUpdateUIRedrawSelection, SNF_CELL_ATTRS
+};
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_CELL_BORDER_COLOR
+{
+    SetSpreadsheetAttrs(oself, COLOR_LOW(color), COLOR_HIGH(color),
+			&setBorderColorParams);
+}
+
+static const SetAttrStruct setBorderGrayScreenParams = {
+    SetByteAttr, SetByteAttr, ChangeByteAttrCallback,
+    offsetof(CellAttrs, CA_borderAttrs.AI_grayScreen),
+    AttrUpdateUIRedrawSelection, SNF_CELL_ATTRS
+};
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_SET_CELL_BORDER_GRAY_SCREEN
+{
+    SetSpreadsheetAttrs(oself, drawMask, 0, &setBorderGrayScreenParams);
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_MODIFY_NUM_FORMAT
+ ***********************************************************************/
+
+/* the format token modified by CL_data2 (FloatModifyFormatFlags) */
+static word
+ModifyNumFormatFromToken(SetAttrLocals *sal, word token)
+{
+    FormatInfoStruc *f = MemLock(sal->SAL_fis);
+
+    f->FIS_curToken = token;
+    token = FloatFormatGetModifiedFormat(f, sal->SAL_locals.CL_data2);
+    MemUnlock(sal->SAL_fis);
+    return token;
+}
+
+/* the RangeEnum callback */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ModifyCellNumFormat(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+    RangeEnumFlags flags;
+
+    SetAttrsCommon(oself, locals, p.RECP_column, p.RECP_cellData);
+    locals->CL_cellAttrs.CA_format =
+	ModifyNumFormatFromToken(SetAttrLocalsOf(locals),
+				 locals->CL_cellAttrs.CA_format);
+    flags = SetAttrsFinish(oself, locals, &p);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+}
+
+/* the default attributes of the selected columns */
+static void
+ModifyColumnNumFormat(optr oself, SetAttrLocals *sal)
+{
+    CellAttrs *attrs = &sal->SAL_locals.CL_cellAttrs;
+    word column, token;
+
+    ECCheckInstancePtr(oself);
+    column = SpreadsheetInstOf(oself)->SSI_selected.CR_start.CR_column;
+    do {
+	token = ColumnGetDefaultAttrs(oself, column);
+	StyleGetStyleByToken(oself, token, attrs);
+	StyleDeleteStyleByToken(oself, token);
+	attrs->CA_format = ModifyNumFormatFromToken(sal, attrs->CA_format);
+	token = StyleGetTokenByStyle(oself, attrs);
+	ColumnSetDefaultAttrs(oself, column, token);
+	column++;
+    } while (column <=
+	     SpreadsheetInstOf(oself)->SSI_selected.CR_end.CR_column);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_MODIFY_NUM_FORMAT
+{
+    SetAttrLocals sal;
+    CellLocals *locals = &sal.SAL_locals;
+    SpreadsheetInstance *ssi;
+    FormatInfoStruc *f;
+    RangeEnumFlags enumFlags = REF_ALL_CELLS;
+
+    SpreadsheetMarkBusy();
+    memset(&sal, 0, sizeof(sal));
+    locals->CL_data1 = (word) message;
+    locals->CL_data2 = flags;
+    /* invalidate the attributes of the cached GState */
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_curAttrs = (word) -1;
+    /* the FormatInfoStruc */
+    sal.SAL_fis = MemAlloc(sizeof(FormatInfoStruc), HF_DYNAMIC,
+			   HAF_NO_ERR | HAF_LOCK | HAF_ZERO_INIT);
+    f = MemDeref(sal.SAL_fis);
+    f->FIS_signature = FORMAT_INFO_STRUC_ID;
+    f->FIS_userDefFmtArrayFileHan =
+	(FileHandle) ssi->SSI_cellParams.CFP_file;
+    f->FIS_userDefFmtArrayBlkHan = ssi->SSI_formatArray;
+    MemUnlock(sal.SAL_fis);
+    if (CheckAllSelected(oself) != CAS_NONE) {
+	/* whole columns: their default attributes, then the cells */
+	ModifyColumnNumFormat(oself, &sal);
+	enumFlags = 0;
+    }
+    locals->CL_params.REP_callback = ModifyCellNumFormat;
+    (void) CallRangeEnumSelected(oself, locals, enumFlags);
+    UpdateUIRedrawSelection(oself, SNF_FORMAT_CHANGE);
+    /* (the asm never freed it) */
+    MemFree(sal.SAL_fis);
+    SpreadsheetMarkNotBusy();
+}

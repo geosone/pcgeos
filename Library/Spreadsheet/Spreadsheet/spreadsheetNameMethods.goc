@@ -1,0 +1,348 @@
+/*
+ * spreadsheetNameMethods.goc -- after spreadsheetNameMethods.asm: the
+ * handlers of the name messages of SpreadsheetClass (ADD_NAME,
+ * VALIDATE_NAME, DELETE_NAME, CHANGE_NAME, GET_NAME_COUNT,
+ * GET_NAME_INFO) and SpreadsheetInitCommonParams.
+ *
+ * The messages return the asm's ax, cx, dx and bp in the GetNameInfo /
+ * GetNumNamesInfo structure (GNI_token, GNI_entryNum,
+ * GNI_numDefinedNames, GNI_numUndefinedNames).  On an error the entry
+ * number is -1 and the ParserScannerEvaluatorError is in
+ * GNI_numDefinedNames (the asm's dl); registers the asm left undefined
+ * are 0.  (The EC check that the parameters are on the stack has no
+ * meaning here.)
+ */
+@include "ssheetInt.goh"
+
+/* the asm's return registers */
+static void
+SetNameResult(GetNameInfo *r, word ax, word cx, word dx, word bp)
+{
+    r->GNI_token = ax;
+    r->GNI_entryNum = cx;
+    r->GNI_numDefinedNames = dx;
+    r->GNI_numUndefinedNames = bp;
+}
+
+/* an error: cx = -1, dl = the error */
+#define SetNameError(r, ax, error) \
+	SetNameResult((r), (ax), (word) -1, (word) (byte) (error), 0)
+
+/* NameValidateString with the error it found */
+static Boolean
+ValidateName(optr oself, const SpreadsheetNameParameters *p, byte *error)
+{
+    if (!NameValidateString(oself, p))
+	return FALSE;
+    *error = (NameCountNamesLeft(oself) == 0) ?
+	PSEE_NOT_ENOUGH_NAME_SPACE : PSEE_NO_NAME_GIVEN;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SpreadsheetAddName
+ ***********************************************************************
+ * SYNOPSIS:	Add a name to the spreadsheet name-list
+ * RETURN:	the token, the entry number in the defined names, the
+ *		numbers of defined and undefined names; or an error
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_ADD_NAME
+{
+    SpreadsheetNameParameters *p = (SpreadsheetNameParameters *) ssNameParams;
+    word token, entry, defined, undefined, errStart, errEnd;
+    byte error;
+
+    if (ValidateName(oself, p, &error)) {
+	SetNameError(retValue, 0, error);
+	return;
+    }
+    if (p->SNP_defLength == 0) {
+	SetNameError(retValue, 0, PSEE_NO_DEFINITION_GIVEN);
+	return;
+    }
+    if (NameDefineEntry(oself, p->SNP_text, p->SNP_textLength, &token,
+			&entry)) {
+	SetNameError(retValue, token, PSEE_NAME_ALREADY_DEFINED);
+	return;
+    }
+    /* parse the definition and update the dependencies */
+    if (FormulaCellParseText(oself, (const TCHAR *) p->SNP_definition,
+			     p->SNP_defLength, NAME_ROW, token, &error,
+			     &errStart, &errEnd)) {
+	NameRemoveEntry(oself, token);
+	SetNameError(retValue, token, PSEE_BAD_NAME_DEFINITION);
+	return;
+    }
+    /* recalculate the cells which depend on the name */
+    (void) RecalcDependents(oself, NAME_ROW, token);
+    NameGetListCounts(oself, &defined, &undefined);
+    SetNameResult(retValue, token, entry, defined, undefined);
+}
+
+/***********************************************************************
+ *		SpreadsheetValidateName
+ ***********************************************************************
+ * SYNOPSIS:	Can a name be added to the name-list?
+ * RETURN:	GNI_entryNum -1 and the error if not, 0 if it can
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_VALIDATE_NAME
+{
+    SpreadsheetNameParameters *p = (SpreadsheetNameParameters *) ssNameParams;
+    byte error;
+
+    if (ValidateName(oself, p, &error) ||
+	NameCheckIfAlreadyUsed(oself, p->SNP_text, p->SNP_textLength,
+			       &error)) {
+	SetNameError(retValue, 0, error);
+	return;
+    }
+    SetNameResult(retValue, 0, 0, 0, 0);
+}
+
+/***********************************************************************
+ *		NameReplaceWithEmptyDefinition
+ ***********************************************************************
+ * SYNOPSIS:	Replace a name with an empty definition ("0"); this
+ *		removes its dependencies
+ *
+ *	The length passed counts the null, as the asm's.
+ */
+static const TCHAR emptyNameString[] = _TEXT("0");
+
+static void
+NameReplaceWithEmptyDefinition(optr oself, word token)
+{
+    byte error;
+    word errStart, errEnd;
+    Boolean err;
+
+    ECCheckInstancePtr(oself);
+    err = FormulaCellParseText(oself, emptyNameString,
+			       sizeof(emptyNameString) / sizeof(TCHAR),
+			       NAME_ROW, token, &error, &errStart, &errEnd);
+    EC_ERROR_IF(err, UNABLE_TO_PARSE_EMPTY_DEFINITION);
+    (void) err;
+}
+
+/***********************************************************************
+ *		CheckHasDependencies
+ ***********************************************************************
+ * SYNOPSIS:	Does a name have dependents?
+ */
+static Boolean
+CheckHasDependencies(optr oself, word token)
+{
+    CellCommon *cell;
+    Boolean has;
+
+    ECCheckInstancePtr(oself);
+    cell = SpreadsheetCellLock(oself, NAME_ROW, token);
+    has = (cell->CC_dependencies >> 16) != 0;
+    SpreadsheetCellUnlock(cell);
+    return has;
+}
+
+/***********************************************************************
+ *		DeleteName
+ ***********************************************************************
+ * SYNOPSIS:	Delete a name from the name list; one with dependents is
+ *		only marked undefined
+ * RETURN:	TRUE if the name had dependents
+ */
+static Boolean
+DeleteName(optr oself, word token)
+{
+    ECCheckInstancePtr(oself);
+    NameReplaceWithEmptyDefinition(oself, token);
+    if (CheckHasDependencies(oself, token)) {
+	NameMarkUndefined(oself, token);
+	return TRUE;
+    }
+    NameRemoveEntry(oself, token);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SpreadsheetDeleteName
+ ***********************************************************************
+ * SYNOPSIS:	Delete a name from the spreadsheet name-list
+ * RETURN:	GNI_entryNum the token of the deleted name, the numbers of
+ *		defined and undefined names
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_DELETE_NAME
+{
+    SpreadsheetNameParameters *p = (SpreadsheetNameParameters *) ssNameParams;
+    word token, defined, undefined;
+
+    token = p->SNP_listEntry;
+    if (!(p->SNP_flags & NAF_BY_TOKEN))
+	token = NameGetTokenFromEntry(oself, token);
+    if (DeleteName(oself, token))
+	(void) RecalcDependents(oself, NAME_ROW, token);
+    NameGetListCounts(oself, &defined, &undefined);
+    SetNameResult(retValue, 0, token, defined, undefined);
+}
+
+/***********************************************************************
+ *		SpreadsheetChangeName
+ ***********************************************************************
+ * SYNOPSIS:	Change a spreadsheet name and definition
+ * RETURN:	the entry number in the defined names, the numbers of
+ *		defined and undefined names; or an error
+ *
+ *	The definition is parsed into the cell of the new token (the old
+ *	one if the name is new).  If the token changes, the old name is
+ *	deleted, the references to it changed to the new token and the
+ *	new name defined; else the entry is renamed.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CHANGE_NAME
+{
+    SpreadsheetNameParameters *p = (SpreadsheetNameParameters *) ssNameParams;
+    word oldToken, newToken, entry, defined, undefined, errStart, errEnd;
+    NameFlags flags;
+    byte error;
+
+    if (p->SNP_textLength == 0) {
+	SetNameError(retValue, 0, PSEE_NO_NAME_GIVEN);
+	return;
+    }
+    if (p->SNP_defLength == 0) {
+	SetNameError(retValue, 0, PSEE_NO_DEFINITION_GIVEN);
+	return;
+    }
+    oldToken = p->SNP_listEntry;
+    if (!(p->SNP_flags & NAF_BY_TOKEN))
+	oldToken = NameGetTokenFromEntry(oself, oldToken);
+    if (!NameTokenFromText(oself, p->SNP_text, p->SNP_textLength, &newToken,
+			   &flags)) {
+	/* a new name: it keeps the current token */
+	newToken = oldToken;
+	flags = 0;
+    }
+    if (newToken != oldToken && !(flags & NF_UNDEFINED)) {
+	SetNameError(retValue, newToken, PSEE_NAME_ALREADY_DEFINED);
+	return;
+    }
+    if (FormulaCellParseText(oself, (const TCHAR *) p->SNP_definition,
+			     p->SNP_defLength, NAME_ROW, newToken, &error,
+			     &errStart, &errEnd)) {
+	SetNameError(retValue, newToken, PSEE_BAD_NAME_DEFINITION);
+	return;
+    }
+    if (newToken == oldToken) {
+	/* the name exists and is defined: a new entry for it */
+	entry = NameRenameEntry(oself, newToken, p->SNP_text,
+				p->SNP_textLength);
+    } else {
+	(void) DeleteName(oself, oldToken);
+	ReplaceNameReferences(oself, oldToken, newToken);
+	entry = NameDefineEntryGivenToken(oself, newToken);
+    }
+    (void) RecalcDependents(oself, NAME_ROW, newToken);
+    NameGetListCounts(oself, &defined, &undefined);
+    SetNameResult(retValue, newToken, entry, defined, undefined);
+}
+
+/***********************************************************************
+ *		SpreadsheetGetNameCount
+ ***********************************************************************
+ * SYNOPSIS:	The numbers of defined and undefined names
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GET_NAME_COUNT
+{
+    word defined, undefined;
+
+    NameGetListCounts(oself, &defined, &undefined);
+    retValue->GNI_unused = 0;
+    retValue->GNI_unused2 = 0;
+    retValue->GNI_numDefinedNames = defined;
+    retValue->GNI_numUndefinedNames = undefined;
+}
+
+/***********************************************************************
+ *		SpreadsheetGetNameInfo
+ ***********************************************************************
+ * SYNOPSIS:	Information about a name of the name list (SNP_flags:
+ *		NAF_BY_TOKEN, NAF_NAME, NAF_DEFINITION,
+ *		NAF_TOKEN_DEFINITION) into the parameters: always
+ *		SNP_token; the name (null-terminated) and its length; the
+ *		NameFlags and the definition (text or tokens) and its
+ *		length
+ */
+void
+SpreadsheetGetNameInfo(optr oself, SpreadsheetNameParameters *p)
+{
+    word token, n;
+    TCHAR *end;
+    byte *cell;
+    PCT_vars vars;
+
+    token = p->SNP_listEntry;
+    if (!(p->SNP_flags & NAF_BY_TOKEN))
+	token = NameGetTokenFromEntry(oself, token);
+    if (p->SNP_flags & NAF_NAME) {
+	end = NameTextFromToken(oself, token, p->SNP_text,
+				sizeof(p->SNP_text) / sizeof(TCHAR), &n);
+	p->SNP_textLength = n;
+	*end = 0;
+    }
+    p->SNP_token = token;
+    if (!(p->SNP_flags & NAF_DEFINITION))
+	return;
+    p->SNP_nameFlags = NameFlagsFromToken(oself, token);
+    cell = SpreadsheetCellLock(oself, NAME_ROW, token);
+    if (p->SNP_flags & NAF_TOKEN_DEFINITION) {
+	/* the tokens of the definition */
+	n = ((CellFormula *) cell)->CF_formulaSize;
+	memcpy(p->SNP_definition, cell + sizeof(CellFormula), n);
+    } else {
+	/* the definition formatted as text */
+	SpreadsheetInitCommonParams(oself, &vars);
+	vars.PCTV_params.VP_format.CF_parameters.FP_nChars =
+	    sizeof(p->SNP_definition) / sizeof(TCHAR);
+	n = (word) ParserFormatExpression(cell + sizeof(CellFormula),
+					  (char *) p->SNP_definition,
+					  &vars.PCTV_params.VP_format);
+    }
+    p->SNP_defLength = n;
+    SpreadsheetCellUnlock(cell);
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GET_NAME_INFO
+{
+    SpreadsheetGetNameInfo(oself, (SpreadsheetNameParameters *) ssNameParams);
+}
+
+/***********************************************************************
+ *		SpreadsheetInitCommonParams
+ ***********************************************************************
+ * SYNOPSIS:	Initialize the CommonParameters at the start of vars from
+ *		the spreadsheet (the active cell, the size, the instance)
+ *		and PCTV_spreadsheet; ParserCallback is the callback of each
+ *		of the parse library's C structures in PCTV_params.
+ *
+ *	The C structures of the union put their callback at different
+ *	offsets; the ones not used are overwritten later by the
+ *	caller's or the parse library's fields, which is harmless.
+ */
+void
+SpreadsheetInitCommonParams(optr oself, PCT_vars *vars)
+{
+    SpreadsheetInstance *ssi;
+    CommonParameters *cp;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    vars->PCTV_params.VP_parser.C_callbackPtr = ParserCallback;
+    vars->PCTV_params.VP_format.CF_callbackPtr = ParserCallback;
+    vars->PCTV_params.VP_depend.DP_callbackPtr = ParserCallback;
+    vars->PCTV_params.VP_eval.CE_callbackPtr = ParserCallback;
+    cp = &vars->PCTV_params.VP_eval.CE_parameters.EP_common;
+    cp->CP_row = ssi->SSI_active.CR_row;
+    cp->CP_column = ssi->SSI_active.CR_column;
+    cp->CP_maxRow = ssi->SSI_maxRow;
+    cp->CP_maxColumn = ssi->SSI_maxCol;
+    cp->CP_callback = NULL;
+    cp->CP_cellParams = &ssi->SSI_cellParams;
+    vars->PCTV_spreadsheet = oself;
+}

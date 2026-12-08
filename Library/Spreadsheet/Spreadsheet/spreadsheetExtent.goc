@@ -1,0 +1,421 @@
+/*
+ * spreadsheetExtent.goc -- after spreadsheetExtent.asm: the extent of
+ * the data of the spreadsheet (MSG_SPREADSHEET_GET_EXTENT) and of a
+ * range (CallRangeExtent), and the next/previous cell where "has data"
+ * changes for the keyboard (ExtentNext/PrevTransitionCell*).
+ *
+ * The asm's RangeEnum callbacks shared the caller's "extent" CellRange
+ * and RangeEnumParams through .enter inherit; here they are in
+ * ExtentLocals, which the callbacks find at REP_locals.
+ */
+@include "ssheetInt.goh"
+
+typedef struct {
+    CRangeEnumParams	EL_crep;
+    CellRange		EL_extent;
+    optr		EL_spreadsheet;
+} ExtentLocals;
+
+#define ExtentLocalsOf(p)	((ExtentLocals *) (p).RECP_params->REP_locals)
+
+/***********************************************************************
+ *		The callbacks
+ ***********************************************************************/
+
+/* ExtentEntireSheet: add the cell to the extent */
+static void
+ExtentAddCell(ExtentLocals *el, word row, word column)
+{
+    CellRange *e = &el->EL_extent;
+
+    if (e->CR_start.CR_row == (word) -1) {
+	/* first call: set the cell */
+	e->CR_start.CR_row = row;
+	e->CR_end.CR_row = row;
+	e->CR_start.CR_column = column;
+	e->CR_end.CR_column = column;
+	return;
+    }
+    if (e->CR_start.CR_row > row)
+	e->CR_start.CR_row = row;
+    if (e->CR_end.CR_row < row)
+	e->CR_end.CR_row = row;
+    if (e->CR_start.CR_column > column)
+	e->CR_start.CR_column = column;
+    if (e->CR_end.CR_column < column)
+	e->CR_end.CR_column = column;
+}
+
+/* every cell with data or attributes */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ExtentEntireSheet(RangeEnumCallbackParams p)
+{
+    ExtentLocals *el = ExtentLocalsOf(p);
+
+    EC_ERROR_IF(p.RECP_cellData == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    ECCheckInstancePtr(el->EL_spreadsheet);
+    ExtentAddCell(el, p.RECP_row, p.RECP_column);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/* ExtentNoEmptyCells' work: not counting CT_EMPTY cells */
+static void
+ExtentNoEmptyCellsInt(ExtentLocals *el, word row, word column,
+		      const CellCommon *cell)
+{
+    EC_ERROR_IF(cell == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    ECCheckInstancePtr(el->EL_spreadsheet);
+    if (cell->CC_type == CT_EMPTY)
+	return;
+    ExtentAddCell(el, row, column);
+}
+
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ExtentNoEmptyCells(RangeEnumCallbackParams p)
+{
+    ExtentNoEmptyCellsInt(ExtentLocalsOf(p), p.RECP_row, p.RECP_column,
+			  p.RECP_cellData);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/* not counting CT_EMPTY cells and cells of the header or footer */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ExtentNoEmptyCellsNoHdrFtr(RangeEnumCallbackParams p)
+{
+    ExtentLocals *el = ExtentLocalsOf(p);
+    SpreadsheetInstance *ssi;
+    word row = p.RECP_row, column = p.RECP_column;
+
+    EC_ERROR_IF(p.RECP_cellData == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    ECCheckInstancePtr(el->EL_spreadsheet);
+    ssi = SpreadsheetInstOf(el->EL_spreadsheet);
+    if (row >= ssi->SSI_header.CR_start.CR_row
+	&& row <= ssi->SSI_header.CR_end.CR_row
+	&& column >= ssi->SSI_header.CR_start.CR_column
+	&& column <= ssi->SSI_header.CR_end.CR_column)
+	goto quit;
+    if (row >= ssi->SSI_footer.CR_start.CR_row
+	&& row <= ssi->SSI_footer.CR_end.CR_row
+	&& column >= ssi->SSI_footer.CR_start.CR_column
+	&& column <= ssi->SSI_footer.CR_end.CR_column)
+	goto quit;
+    ExtentNoEmptyCellsInt(el, row, column, p.RECP_cellData);
+quit:
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/* the next data cell: abort there */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ExtentNextDataCell(RangeEnumCallbackParams p)
+{
+    ExtentLocals *el = ExtentLocalsOf(p);
+    const CellCommon *cell = p.RECP_cellData;
+
+    EC_ERROR_IF(cell == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    if (cell->CC_type == CT_EMPTY)
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+    el->EL_extent.CR_start.CR_column = p.RECP_column;
+    el->EL_extent.CR_start.CR_row = p.RECP_row;
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(TRUE, p.RECP_rangeFlags);
+}
+
+/* the last data cell of the current run of data cells (REF_ALL_CELLS) */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ExtentLastDataCell(RangeEnumCallbackParams p)
+{
+    ExtentLocals *el = ExtentLocalsOf(p);
+    const CellCommon *cell = p.RECP_cellData;
+
+    if (cell != NULL && cell->CC_type != CT_EMPTY) {
+	/* over a data cell: record the position */
+	el->EL_extent.CR_start.CR_column = p.RECP_column;
+	el->EL_extent.CR_start.CR_row = p.RECP_row;
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+    }
+    /* no data: stop if data cells were seen */
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(
+		el->EL_extent.CR_start.CR_row != (word) -1,
+		p.RECP_rangeFlags);
+}
+
+/* the previous data cell: the last one seen */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ExtentPrevDataCell(RangeEnumCallbackParams p)
+{
+    ExtentLocals *el = ExtentLocalsOf(p);
+    const CellCommon *cell = p.RECP_cellData;
+
+    EC_ERROR_IF(cell == NULL, BAD_CALLBACK_FOR_EMPTY_CELL);
+    if (cell->CC_type != CT_EMPTY) {
+	/* the search goes top to bottom, left to right */
+#if ERROR_CHECK
+	if (el->EL_extent.CR_start.CR_row != (word) -1) {
+	    EC_ERROR_IF(p.RECP_row < el->EL_extent.CR_start.CR_row,
+			RANGE_ENUM_ORDER_CHANGED);
+	    EC_ERROR_IF(p.RECP_column < el->EL_extent.CR_start.CR_column,
+			RANGE_ENUM_ORDER_CHANGED);
+	}
+#endif
+	el->EL_extent.CR_start.CR_row = p.RECP_row;
+	el->EL_extent.CR_start.CR_column = p.RECP_column;
+    }
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+/* the first data cell of the last run of data cells (REF_ALL_CELLS) */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ExtentFirstDataCell(RangeEnumCallbackParams p)
+{
+    ExtentLocals *el = ExtentLocalsOf(p);
+    const CellCommon *cell = p.RECP_cellData;
+
+    if (cell == NULL || cell->CC_type == CT_EMPTY) {
+	el->EL_extent.CR_start.CR_row = (word) -1;	/* no range */
+    } else if (el->EL_extent.CR_start.CR_row == (word) -1) {
+	el->EL_extent.CR_start.CR_row = p.RECP_row;
+	el->EL_extent.CR_start.CR_column = p.RECP_column;
+    }
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+}
+
+typedef RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+	ExtentCallback(RangeEnumCallbackParams p);
+
+/* by SpreadsheetExtentType / 2 */
+static ExtentCallback *const extentCallbacks[] = {
+    ExtentEntireSheet,			/* SET_ENTIRE_SHEET */
+    ExtentNoEmptyCells,			/* SET_NO_EMPTY_CELLS */
+    ExtentNoEmptyCellsNoHdrFtr,		/* SET_NO_EMPTY_CELLS_NO_HDR_FTR */
+    ExtentNextDataCell,			/* SET_NEXT_DATA_CELL */
+    ExtentLastDataCell,			/* SET_LAST_DATA_CELL */
+    ExtentPrevDataCell,			/* SET_PREV_DATA_CELL */
+    ExtentFirstDataCell			/* SET_FIRST_DATA_CELL */
+};
+
+static const RangeEnumFlags extentFlags[] = {
+    0,					/* SET_ENTIRE_SHEET */
+    0,					/* SET_NO_EMPTY_CELLS */
+    0,					/* SET_NO_EMPTY_CELLS_NO_HDR_FTR */
+    0,					/* SET_NEXT_DATA_CELL */
+    REF_ALL_CELLS,			/* SET_LAST_DATA_CELL */
+    0,					/* SET_PREV_DATA_CELL */
+    REF_ALL_CELLS			/* SET_FIRST_DATA_CELL */
+};
+
+/***********************************************************************
+ *		CallRangeExtent
+ ***********************************************************************
+ * RangeEnum over (r1,c1)-(r2,c2) (ordered here) with the callback of
+ * type.  params gets the range searched (the asm's reParams); the
+ * extent found in the four words (*r2, *c2 only meaningful for the
+ * whole-range types); FALSE and *r1 = -1 if none (the asm's z flag).
+ */
+Boolean
+CallRangeExtent(optr oself, RangeEnumParams *params,
+		SpreadsheetExtentType type, word *r1, word *c1,
+		word *r2, word *c2)
+{
+    ExtentLocals el;
+    word t;
+
+    ECCheckInstancePtr(oself);
+    /* order the range */
+    if (*r1 > *r2) {
+	t = *r1; *r1 = *r2; *r2 = t;
+    }
+    if (*c1 > *c2) {
+	t = *c1; *c1 = *c2; *c2 = t;
+    }
+    memset(&el, 0, sizeof(el));
+    el.EL_crep.CREP_params = *params;
+    el.EL_crep.CREP_params.REP_bounds.R_top = (sword) *r1;
+    el.EL_crep.CREP_params.REP_bounds.R_left = (sword) *c1;
+    el.EL_crep.CREP_params.REP_bounds.R_bottom = (sword) *r2;
+    el.EL_crep.CREP_params.REP_bounds.R_right = (sword) *c2;
+    el.EL_crep.CREP_params.REP_callback = extentCallbacks[type / 2];
+    el.EL_crep.CREP_params.REP_locals = &el;
+    el.EL_spreadsheet = oself;
+    el.EL_extent.CR_start.CR_row = (word) -1;	/* not found */
+    (void) RangeEnum(SpreadsheetCFP(oself), &el.EL_crep,
+		     extentFlags[type / 2]);
+    *params = el.EL_crep.CREP_params;
+    *r1 = el.EL_extent.CR_start.CR_row;
+    *c1 = el.EL_extent.CR_start.CR_column;
+    *r2 = el.EL_extent.CR_end.CR_row;
+    *c2 = el.EL_extent.CR_end.CR_column;
+    return *r1 != (word) -1;
+}
+
+/*
+ * The extent of the whole sheet, from the document origin unless
+ * SET_IGNORE_NONZERO_ORIGIN is OR'ed to type.
+ */
+Boolean
+CallRangeExtentWholeSheet(optr oself, SpreadsheetExtentType type, word *r1,
+			  word *c1, word *r2, word *c2)
+{
+    SpreadsheetInstance *ssi;
+    RangeEnumParams params;
+    SpreadsheetDocOrigin *origin;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    if (!(type & SET_IGNORE_NONZERO_ORIGIN)
+	&& (ssi->SSI_flags & SF_NONZERO_DOC_ORIGIN)) {
+	origin = ObjVarFindData(oself, TEMP_SPREADSHEET_DOC_ORIGIN);
+	*r1 = origin->SDO_rowCol.CR_row;
+	*c1 = origin->SDO_rowCol.CR_column;
+    } else {
+	type = (SpreadsheetExtentType) (type & ~SET_IGNORE_NONZERO_ORIGIN);
+	*r1 = MIN_ROW;
+	*c1 = MIN_ROW;
+    }
+    *r2 = ssi->SSI_maxRow;
+    *c2 = ssi->SSI_maxCol;
+    memset(&params, 0, sizeof(params));
+    return CallRangeExtent(oself, &params, type, r1, c1, r2, c2);
+}
+
+/***********************************************************************
+ *		SpreadsheetGetExtent -- MSG_SPREADSHEET_GET_EXTENT
+ ***********************************************************************
+ * The extent of the spreadsheet's data; CR_start.CR_row -1 if none.
+ */
+void
+SpreadsheetGetExtent(optr oself, SpreadsheetExtentType type,
+		     CellRange *extent)
+{
+    word r1, c1, r2, c2;
+
+    (void) CallRangeExtentWholeSheet(oself, type, &r1, &c1, &r2, &c2);
+    extent->CR_start.CR_row = r1;
+    extent->CR_start.CR_column = c1;
+    extent->CR_end.CR_row = r2;
+    extent->CR_end.CR_column = c2;
+}
+
+@extern method SpreadsheetClass, MSG_SPREADSHEET_GET_EXTENT
+{
+    SpreadsheetGetExtent(oself, ssExtentType, retValue);
+}
+
+/***********************************************************************
+ *		The transitions (CalcKbdCtrl{Down,Up,Right,Left})
+ ***********************************************************************/
+
+/* TRUE if the cell has real data (not just attributes) */
+static Boolean
+GetCellStatus(optr oself, word row, word column)
+{
+    CellCommon *cell;
+    Boolean data;
+
+    ECCheckInstancePtr(oself);
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell == NULL)
+	return FALSE;
+    data = cell->CC_type != CT_EMPTY;
+    SpreadsheetCellUnlock(cell);
+    return data;
+}
+
+/*
+ * The search: from the cell after the start (status: the start cell has
+ * data) to (r2,c2); not found: the end of the range searched.
+ */
+static void
+ExtentNextTransitionCellCommon(optr oself, Boolean status, word *row,
+			       word *column, word r2, word c2)
+{
+    RangeEnumParams params;
+    SpreadsheetExtentType type = SET_NEXT_DATA_CELL; /* next is empty */
+
+    ECCheckInstancePtr(oself);
+    if (status && GetCellStatus(oself, *row, *column))
+	type = SET_LAST_DATA_CELL;			/* case #1 */
+    memset(&params, 0, sizeof(params));
+    if (!CallRangeExtent(oself, &params, type, row, column, &r2, &c2)) {
+	*row = (word) params.REP_bounds.R_bottom;
+	*column = (word) params.REP_bounds.R_right;
+    }
+}
+
+static void
+ExtentPrevTransitionCellCommon(optr oself, Boolean status, word *row,
+			       word *column, word r2, word c2)
+{
+    RangeEnumParams params;
+    SpreadsheetExtentType type = SET_PREV_DATA_CELL; /* prev is empty */
+
+    ECCheckInstancePtr(oself);
+    if (status && GetCellStatus(oself, *row, *column))
+	type = SET_FIRST_DATA_CELL;			/* case #1 */
+    memset(&params, 0, sizeof(params));
+    if (!CallRangeExtent(oself, &params, type, row, column, &r2, &c2)) {
+	*row = (word) params.REP_bounds.R_top;
+	*column = (word) params.REP_bounds.R_left;
+    }
+}
+
+/*
+ * In the active cell's row: the next cell of the opposite state from
+ * the column after *column up to c2 (*row and r2 are the active row).
+ */
+void
+ExtentNextTransitionCellCurRow(optr oself, word *row, word *column,
+			       word r2, word c2)
+{
+    Boolean status;
+
+    (void) r2;
+    ECCheckInstancePtr(oself);
+    *row = SpreadsheetInstOf(oself)->SSI_active.CR_row;
+    status = GetCellStatus(oself, *row, *column);	/* #3 & #4 */
+    (void) GetNextColumn(oself, column);	/* not the first column */
+    ExtentNextTransitionCellCommon(oself, status, row, column, *row, c2);
+}
+
+void
+ExtentNextTransitionCellCurCol(optr oself, word *row, word *column,
+			       word r2, word c2)
+{
+    Boolean status;
+
+    (void) c2;
+    ECCheckInstancePtr(oself);
+    *column = SpreadsheetInstOf(oself)->SSI_active.CR_column;
+    status = GetCellStatus(oself, *row, *column);	/* #3 & #4 */
+    (void) GetNextRow(oself, row);		/* not the first row */
+    ExtentNextTransitionCellCommon(oself, status, row, column, r2,
+				   *column);
+}
+
+/* the same backwards ((r2,c2) is the top-left end of the search) */
+void
+ExtentPrevTransitionCellCurRow(optr oself, word *row, word *column,
+			       word r2, word c2)
+{
+    Boolean status;
+
+    (void) r2;
+    ECCheckInstancePtr(oself);
+    *row = SpreadsheetInstOf(oself)->SSI_active.CR_row;
+    status = GetCellStatus(oself, *row, *column);	/* #3 & #4 */
+    (void) GetPreviousColumn(oself, column);	/* not the first column */
+    ExtentPrevTransitionCellCommon(oself, status, row, column, *row, c2);
+}
+
+void
+ExtentPrevTransitionCellCurCol(optr oself, word *row, word *column,
+			       word r2, word c2)
+{
+    Boolean status;
+
+    (void) c2;
+    ECCheckInstancePtr(oself);
+    *column = SpreadsheetInstOf(oself)->SSI_active.CR_column;
+    status = GetCellStatus(oself, *row, *column);	/* #3 & #4 */
+    (void) GetPreviousRow(oself, row);		/* not the first row */
+    ExtentPrevTransitionCellCommon(oself, status, row, column, r2,
+				   *column);
+}

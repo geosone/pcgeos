@@ -1,0 +1,819 @@
+/*
+ * ssheetInt.goh -- the spreadsheet library in C (Port32): what its files
+ * share (spreadsheetGeode.def, spreadsheetErrors.def, spreadsheetMacros.def
+ * and Spreadsheet/: spreadsheetConstant.def, spreadsheetFileConstant.def,
+ * spreadsheetCutCopyConstant.def, spreadsheetRowArray.def,
+ * spreadsheetStyleToken.def, spreadsheetMacro.def, graphicsText.def;
+ * Ruler/rulerConstant.def; UI/uiConstant.def).  ssheetProto.goh,
+ * @included at the end, has the routines called across files.  The
+ * 16-bit build keeps the asm; nothing here is seen by it.
+ * Port32/ABI.md 13bq.
+ *
+ * The asm's register model and its C counterpart:
+ *   *ds:si  the spreadsheet object       optr oself (the first parameter
+ *   ds:si   its instance (SSI_*)         of every routine that had the
+ *                                        instance in ds:si)
+ *                                        SpreadsheetInstOf(oself) below
+ *   ds:si as CellFunctionParameters      SpreadsheetCFP(oself) (SSI_cellParams
+ *                                        is the first field)
+ *   *ds:si  a controller / the ruler     optr oself
+ *   (ax,cx) a cell (r,c)                 word row, word column
+ *   (ax,cx),(bp,dx) or (bx,dx) a range   word r1, word c1, word r2, word c2
+ *                                        (as the prototype names them)
+ *   ss:bp   CellLocals, PCT_vars, CutCopyStackFrame, PasteStackFrame,
+ *           SpreadsheetChartLocals (.enter inherit)
+ *                                        a pointer to the structure below
+ *   di      a gstate                     GStateHandle gstate
+ *   *es:di  a locked cell                void *cell (DB item pointer)
+ *   carry / z flag                       Boolean result, TRUE = set
+ *   the FP stack                         the math library's stack of the
+ *                                        thread: pushes and pops stay
+ * Routines that returned several registers return the main one and the
+ * others through pointers (NULL is not allowed unless the prototype
+ * says so).  The instance pointer is taken again (SpreadsheetInstOf)
+ * after anything that may move the object block: a message to an
+ * object of the block (the ruler is often in the same block), vardata
+ * added or deleted (ObjVarAddData: TEMP_SPREADSHEET_DOC_ORIGIN, ...),
+ * LMem allocations in the block, a GState created or destroyed
+ * (CreateGState may add nothing, but the asm said "ds:si updated").
+ * The public C routines (CInclude/ssheet.goh) that take a
+ * SpreadsheetInstance * get the optr once with SpreadsheetOptrOfInst.
+ *
+ * Data compatibility (decided per structure):
+ * - The cells (DB items of the document: CellCommon, CellText,
+ *   CellConstant, CellFormula, CellName, CellChart, CellUserFunction,
+ *   CellEmpty, the ReturnValue union) are the DOS16 bytes: SSHEET_PACKED
+ *   in CInclude/ssheet.goh (CellCommon 12 bytes, CellConstant 22,
+ *   CellFormula 25 with CF_current at 13).  The text after a CellText
+ *   and the tokens after a CellFormula are the build's characters and
+ *   parse's DOS16 token stream (Port32/ABI.md 13bj).  The cell's
+ *   dependency list (CC_dependencies, a DB item) is parse's (13bj).
+ * - The row blocks and the cell library's column arrays: the cell
+ *   library's (13bi).
+ * - The map block (SpreadsheetMapBlock, a VM block of the document) is
+ *   DOS16 bytes: SSHEET_PACKED below (SMB_bounds is at an odd word).
+ * - The style array (SSI_styleArray: a kernel element array in an LMem
+ *   VM block, CellAttrs elements) is converted with the kernel's LMem
+ *   blocks: its elements are the Port32 RefElementHeader (4 bytes, the
+ *   kernel's element arrays compare after it) and the DOS16 bytes of
+ *   the rest (CellAttrs SSHEET_PACKED, 41 bytes).  A DOS16 file has the
+ *   3-byte header (40 bytes): the Port32/ABI.md section 14 converter
+ *   inserts the padding byte after byte 3 of each element.  On the
+ *   clipboard (the ssmeta scrap's style entries) CellAttrs is the DOS16
+ *   40 bytes: CellAttrsToDOS16 / CellAttrsFromDOS16 below.
+ * - The row/column arrays (SSI_rowArray: an LMem VM block with two
+ *   chunks of RowArrayEntry, three words each) are converted with the
+ *   kernel's LMem blocks; the chunks are at sizeof(LMemBlockHeader) and
+ *   + 2 in the handle table of the Port32 header (ROW_ARRAY_CHUNK,
+ *   COLUMN_ARRAY_CHUNK).
+ * - The format array (SSI_formatArray) is the math library's
+ *   (FloatFormat*, Port32/ABI.md 13bh).
+ * - The name block (SSI_nameArray, a VM block: NameHeader then
+ *   NameStruct entries followed by their text) is DOS16 bytes:
+ *   SSHEET_PACKED in ssheet.goh (NameHeader 8 bytes, NameStruct 5).  A
+ *   name's definition is a CellName/CellFormula cell in NAME_ROW.
+ * - Print settings (SMB_flags, SMB_drawFlags, the header and footer
+ *   ranges) are in the map block; notes are DB items of null-terminated
+ *   text referenced by CC_notes (DOS16 dword item).
+ * - Chart cells (CellChart) keep the chart's VM block handle; the chart
+ *   data block is the chart library's ChartData (DOS16, 13bp).
+ * - The clipboard: the ssmeta scrap (13bk) with DOS16 cell data,
+ *   CellAttrs (40 bytes), format and name entries, the text scrap of
+ *   the text library.
+ * - Memory only, Port32 layout: the instance data, CellLocals, PCT_vars,
+ *   the cell lists of the recalculation (CellListHeader), the name list
+ *   block copied for the controllers, the notification blocks
+ *   (CInclude/Objects/SSheet/sCtrlC.goh), CutCopyStackFrame,
+ *   PasteStackFrame, TranslationTable blocks, SpreadsheetChartLocals.
+ * Never pass the address of a member of a packed structure as a typed
+ * pointer (FloatNum *, word *): copy it with memcpy.
+ */
+#ifndef __SSHEETINT_GOH
+#define __SSHEETINT_GOH
+
+@include <stdapp.goh>
+@include <ssheet.goh>
+@include <Objects/SSheet/sCtrlC.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/colorC.goh>
+@include <chart.goh>
+@include <ruler.goh>
+#include <cell.h>
+#include <parse.h>
+#include <ssmeta.h>
+#include <math.h>
+#include <dbase.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <vm.h>
+#include <chunkarr.h>
+#include <lmem.h>
+#include <object.h>
+#include <geoworks.h>
+#include <ec.h>
+#include <library.h>
+#include <string.h>
+#include <localize.h>
+
+/* the kernel's character classes (GEOS character set), not ctype's
+ * (localize.h makes LocalIsAlpha isalpha) */
+#undef LocalIsAlpha
+extern Boolean LocalIsAlpha(wchar ch);
+
+/***********************************************************************
+ *		Build flags (spreadsheetGeode.def, local.mk)
+ ***********************************************************************/
+
+#define _CHARTS						1
+#define GP_CHARTS					1
+/* (ssheet.goh defines it as "= 0" for C) */
+#undef _PROTECT_CELL
+#define _PROTECT_CELL					1
+#define _GRID_PRINTING					1
+#define _SCROLL_PARTLY_VISIBLE_CELL_ON_SCREEN_ONLY_WITH_KBD	1
+#define _CHECK_LIMIT_FOR_FILL				0
+#define _USE_UI_DEFAULT_FOR_RULER_FONT_AND_SIZE		0
+#define _NIKE						0
+#define _JEDI						0
+#define _DOVE						0
+#define FULL_EXECUTE_IN_PLACE				0
+#define FLOPPY_BASED_DOCUMENTS				0
+#define CHECK_CUT_ERROR					0
+/* local.mk: -DGPC -DGPC_ART -DGPC_ONLY (not PRODUCT NDO2000) */
+#define GPC						1
+#define GPC_ART						1
+#define GPC_ONLY					1
+
+/***********************************************************************
+ *		Constants (spreadsheetConstant.def, ...)
+ ***********************************************************************/
+
+#define MAX_CELL_ERROR_STRING_LENGTH	16
+#define COLUMN_WIDTH_DEFAULT		64
+#define ROW_HEIGHT_DEFAULT		15
+#define ROW_BASELINE_DEFAULT		11
+#define SPREADSHEET_DEFAULT_FONT	FID_DTC_URW_SANS
+#define SPREADSHEET_DEFAULT_POINTSIZE	12
+/* (characters) */
+#ifdef DO_DBCS
+#define SPREADSHEET_SCRAP_MAX_LENGTH	(2 * MAX_CELL_TEXT_SIZE / sizeof(wchar))
+#else
+#define SPREADSHEET_SCRAP_MAX_LENGTH	(2 * MAX_CELL_TEXT_SIZE)
+#endif
+#define CELL_INSET			2
+#define NOTE_TAB_SIZE			5
+#define NOTE_TAB_COLOR			C_RED
+#define HEADER_TAB_COLOR		C_BLUE
+#define FOOTER_TAB_COLOR		C_GREEN
+#define DEFAULT_CHART_WIDTH		200
+#define DEFAULT_CHART_HEIGHT		150
+#define CHART_MARGIN			10
+
+#define SS_COLUMN_WIDTH_MAX		COLUMN_WIDTH_MAX
+#define SS_COLUMN_WIDTH_MIN		COLUMN_WIDTH_MIN
+#define SS_COLUMN_WIDTH_INC		COLUMN_WIDTH_INC
+#define MAX_SPREADSHEET_SCALE	(LARGEST_POSITIVE_COORDINATE / SS_COLUMN_WIDTH_MAX)
+
+/* the column array's row flags (CAH_rowFlags) */
+typedef WordFlags SpreadsheetRowFlags;
+#define SRF_HAS_OVERLAP			0x0001
+
+/* SpreadsheetNotifyFlags (word) */
+typedef WordFlags SpreadsheetNotifyFlags;
+#define SNF_DATA_RANGE			0x2000
+#define SNF_FORMAT_CHANGE		0x1000
+#define SNF_FORMAT_INIT			0x0800
+#define SNF_NAME_CHANGE			0x0400
+#define SNF_CELL_NOTES			0x0200
+#define SNF_CELL_ATTRS			0x0100
+#define SNF_DOC_ATTRS			0x0080
+#define SNF_CELL_WIDTH_HEIGHT		0x0040
+#define SNF_ACTIVE_CELL			0x0020
+#define SNF_SELECTION			0x0010
+#define SNF_EDIT_BAR			0x0008
+#define SNF_JUSTIFICATION		0x0004
+#define SNF_CHAR_ATTR			0x0002
+#define SNF_EDIT_ENABLE			0x0001
+
+#define SNFLAGS_SELECTION_ATTRIBUTES_CHANGE \
+	(SNF_CHAR_ATTR | SNF_CELL_ATTRS | SNF_JUSTIFICATION | \
+	 SNF_CELL_WIDTH_HEIGHT | SNF_FORMAT_CHANGE)
+#define SNFLAGS_FORMAT_LIST_CHANGE	(SNF_FORMAT_INIT | SNF_FORMAT_CHANGE)
+#define SNFLAGS_SELECTION_ADD \
+	(SNFLAGS_SELECTION_ATTRIBUTES_CHANGE | SNF_SELECTION)
+#define SNFLAGS_ACTIVE_CELL_DATA_CHANGE	(SNF_EDIT_BAR | SNF_CELL_NOTES)
+#define SNFLAGS_ACTIVE_CELL_MOVE \
+	(SNFLAGS_ACTIVE_CELL_DATA_CHANGE | SNF_ACTIVE_CELL)
+#define SNFLAGS_SELECTION_CHANGE \
+	(SNFLAGS_ACTIVE_CELL_MOVE | SNFLAGS_SELECTION_ADD)
+#define SNFLAGS_REQUIRE_SPREADSHEET_NOTIFY_BLOCK \
+	(SNF_CHAR_ATTR | SNF_JUSTIFICATION | SNF_CELL_WIDTH_HEIGHT | \
+	 SNF_CELL_ATTRS | SNF_FORMAT_CHANGE)
+#define SNFLAGS_DOCUMENT_CHANGED	(0x3fff & ~SNF_DATA_RANGE)
+
+/* the ruler (rulerConstant.def) */
+#define RULER_SCREEN_POINTSIZE		9
+#define RULER_SCREEN_FONT		FID_BERKELEY
+#define RULER_PRINT_POINTSIZE		10
+#define RULER_PRINT_FONT		FID_DTC_URW_SANS
+#define RULER_SHORT_HEIGHT		6
+#define RULER_VERY_SHORT_HEIGHT		4
+#define SPREADSHEET_RULER_VERTICAL_INSET	1
+#define RESIZE_FEEDBACK_THRESHOLD	5
+
+/* the parse buffers of PCT_vars */
+#ifdef DO_DBCS
+#define PARSE_TEXT_BUFFER_SIZE		(512 * sizeof(wchar))
+#else
+#define PARSE_TEXT_BUFFER_SIZE		1024
+#endif
+
+/* a cell on the clipboard at most (spreadsheetCutCopyConstant.def;
+ * DOS16 bytes) */
+#define MAX_CELL_SIZE			(sizeof(CellCommon) + 256)
+
+/***********************************************************************
+ *		Memory structures (Port32 layout)
+ ***********************************************************************/
+
+/* GrJustifyText's parameters (graphicsText.def) */
+typedef struct {
+    sword	JTP_leftX;
+    sword	JTP_rightX;
+    sword	JTP_yPos;
+    word	JTP_width;
+} JustifyTextParams;
+
+/* the attributes of the selection for the notifications */
+typedef struct {
+    CellAttrs			SSC_attrs;
+    TextStyle			SSC_styleIndeterminates;
+    SpreadsheetCellFlags	SSC_cellFlags;
+    CellBorderInfo		SSC_borderIndeterminates;
+    VisTextCharAttrFlags	SSC_textFlags;
+    word			SSC_rowHeight;
+    word			SSC_columnWidth;
+    word			SSC_formatListEntry;
+} SpreadsheetStyleChange;
+
+/*
+ * The locals of the range routines (RangeDraw, CallRangeEnum and their
+ * callbacks).  CL_params must stay first: a RangeEnum callback gets
+ * RangeEnumCallbackParams and finds its CellLocals at RECP_params
+ * (CellLocalsOf).  CL_spreadsheet replaces the asm's CL_instanceData
+ * (fptr): the callbacks take the instance again with
+ * SpreadsheetInstOf(locals->CL_spreadsheet).  CL_scratch2 follows
+ * CL_scratch1 (CellFillSeries uses them as one array).
+ */
+typedef struct {
+    RangeEnumParams	CL_params;
+    GStateHandle	CL_gstate;
+    optr		CL_spreadsheet;
+    word		CL_data1;
+    word		CL_data2;
+    word		CL_data3;
+    SpreadsheetDrawFlags CL_drawFlags;
+    SpreadsheetPrintFlags CL_printFlags;
+    CellReference	CL_origin;
+    dword		CL_columnScale;
+    word		CL_styleToken;
+    CellAttrs		CL_cellAttrs;
+    Rectangle		CL_bounds;
+    RectDWord		CL_docBounds;
+    TCHAR		CL_buffer[MAX_CELL_TEXT_LENGTH + 1];
+    FloatNum		CL_scratch1;
+    FloatNum		CL_scratch2;
+    JustifyTextParams	CL_justParams;
+    Justification	CL_justGeneral;
+    ReturnType		CL_returnType;
+} CellLocals;
+
+#define CellLocalsOf(p)	((CellLocals *) (p).RECP_params)
+
+/*
+ * The lists of cells of the recalculation (a chain of memory blocks:
+ * CellListHeader, then CellListEntry items up to CLH_endOfData).
+ */
+typedef struct {
+    word	CLH_blockSize;
+    word	CLH_endOfData;
+    MemHandle	CLH_prev;
+    MemHandle	CLH_next;
+} CellListHeader;
+
+typedef ByteFlags CellListEntryFlags;
+#define CLEF_PART_CIRCULARITY	0x80
+#define CLEF_MARKER		0x40
+
+typedef struct {
+    word		CLE_row;
+    byte		CLE_column;
+    CellListEntryFlags	CLE_flags;
+} CellListEntry;
+
+#define MAX_CELL_LIST_BLOCK_SIZE \
+	(sizeof(CellListHeader) + (100 * sizeof(CellListEntry)))
+#define CELL_LIST_INCREMENT	(300 * sizeof(CellListEntry))
+
+typedef ByteFlags RecalcLoopFlags;
+#define RLF_CHANGED		0x80
+#define RLF_DIVERGED		0x40
+#define RLF_FIRST_CELL		0x20
+
+/*
+ * The parameters of the parse library (VariousParameters): the C
+ * structures of parse.h, which every parse entry takes (13bj).  Each
+ * starts with the asm's parameter structure, so PCTV_params is at the
+ * start of PCT_vars in all four views.
+ */
+typedef union {
+    CParserStruct	VP_parser;
+    CEvalStruct		VP_eval;
+    CFormatStruct	VP_format;
+    CDependencyStruct	VP_depend;
+} VariousParameters;
+
+struct _PCT_vars;
+/* the asm's PCTV_redrawCallback: called for each recalculated cell */
+typedef void PCTRedrawCallback(optr oself, struct _PCT_vars *vars,
+			       word row, word column);
+
+/*
+ * The variables of the recalculation and of the parse callbacks.  The
+ * parse library calls ParserCallback (spreadsheetParse.goc), which
+ * every PCT_vars user puts in the C structure's callback field
+ * (CP_..._callbackPtr), with the C_CallbackStruct; its C_params point
+ * to PCTV_params, so the callback finds the PCT_vars with
+ * PCTVarsOfCallback.  CP_cellParams is the SpreadsheetInstance (the
+ * public contract of parse.h); PCTV_spreadsheet is the object for the
+ * routines that take the optr.  PCTV_CParseCallback and
+ * PCTV_CRedrawCallback are the application's C callbacks of
+ * SpreadsheetCellAddRemoveDeps and SpreadsheetRecalcDependents
+ * (ssheet.goh; the asm's PCTV_CCallBack, PCTV_CCallBack_ds).
+ */
+typedef struct _PCT_vars {
+    VariousParameters	PCTV_params;
+    word		PCTV_row;
+    word		PCTV_column;
+    RecalcLoopFlags	PCTV_flags;
+    word		PCTV_addRem;
+    PCTRedrawCallback	*PCTV_redrawCallback;
+    byte		PCTV_parseBuffer[PARSE_TEXT_BUFFER_SIZE];
+    byte		PCTV_evalBuffer[PARSE_TEXT_BUFFER_SIZE];
+    optr		PCTV_spreadsheet;
+    PCB(void, PCTV_CParseCallback, (C_CallbackStruct *));
+    PCB(void, PCTV_CRedrawCallback, (optr oself, word row, word column));
+} PCT_vars;
+
+#define PCTVarsOfCallback(cs)	((PCT_vars *) (cs)->C_params.CP_params)
+
+/* the locals of the chart routines (spreadsheetChart) */
+typedef struct {
+    RangeEnumParams	SCL_enum;
+    word		SCL_cell;
+    MemHandle		SCL_block;		/* the ChartData block */
+    word		SCL_blockSize;
+    word		SCL_nextCellPtr;
+    word		SCL_nextCellData;
+    ChartType		SCL_type;
+    ChartVariation	SCL_variation;
+    byte		SCL_buffer[MAX_CELL_TEXT_SIZE];
+} SpreadsheetChartLocals;
+
+/* the locals of cut and copy (spreadsheetCutCopy) */
+typedef struct {
+    VMFileHandle	CCSF_vmFileHan;
+    VMBlockHandle	CCSF_transferHdrVMHan;
+    VMBlockHandle	CCSF_textTransferHdrVMHan;
+    MemHandle		CCSF_objBlkHan;
+    ChunkHandle		CCSF_ssheetChunkHan;
+    word		CCSF_transferItemFlag;
+    byte		CCSF_copyFlag;
+    word		CCSF_numRows;
+    word		CCSF_numCols;
+    byte		CCSF_workBuf[MAX_CELL_SIZE];	/* DOS16 cell */
+    byte		CCSF_styleChanged;
+    CellType		CCSF_curCellType;
+    word		CCSF_curCellSize;
+    word		CCSF_startRow;
+    word		CCSF_startCol;
+    optr		CCSF_textObject;
+    CellReference	CCSF_prevTextCell;
+    word		CCSF_prevTextStyle;
+} CutCopyStackFrame;
+
+/*
+ * The asm's one stack frame of cut/copy (CellLocals, then the
+ * CutCopyStackFrame, then the SSMetaStruc): RangeEnum callbacks get
+ * the CellLocals and reach the rest with CutCopyLocalsOf; routines
+ * that get the CutCopyStackFrame reach the CellLocals with
+ * CutCopyLocalsOfCCSF.  So a caller of CutCopyDoCopy, TextCopyInit and
+ * TextCopyFinish passes the parts of one CutCopyLocals.
+ */
+typedef struct {
+    CellLocals		CCL_locals;		/* must stay first */
+    CutCopyStackFrame	CCL_ccsf;
+    SSMetaStruc		CCL_ssm;
+} CutCopyLocals;
+#define CutCopyLocalsOf(l)	((CutCopyLocals *) (l))
+#define CutCopyLocalsOfCCSF(c) \
+	((CutCopyLocals *) ((byte *) (c) - offsetof(CutCopyLocals, CCL_ccsf)))
+
+/* a translation table of paste (a memory block of entries) */
+#define TRANS_TABLE_SIG		0x7763
+#define TRANS_TABLE_ENTRY_SIG	0x1265
+
+typedef struct {
+    MemHandle	TT_han;
+    word	TT_size;
+    word	TT_sig;
+} TranslationTable;
+
+typedef word TranslationTableAction;	/* etype word, 0, 2 */
+#define TTA_TRANSLATE			0
+#define TTA_ADD_SRC_DEFINITION		2
+#define TTA_ADD_SRC_NAME_AND_DEF	4
+#define TTA_GENERATE_NAME		6
+#define TTA_CREATE_UNDEFINED		8
+
+typedef struct {
+    TranslationTableAction	TTE_action;
+    word			TTE_srcToken;
+    word			TTE_dstToken;
+    word			TTE_sig;
+} TranslationTableEntry;
+
+/*
+ * A scrap entry and its data as the ssmeta library hands them out (the
+ * asm's PSF_cellEntry followed by PSF_cellBuf/PSF_definition, and
+ * PSF_styleEntry followed by PSF_styleBuf): DOS16 bytes, contiguous.
+ * The style entry's data is the DOS16 CellAttrs (CELL_ATTRS_DOS16_SIZE,
+ * CellAttrsFromDOS16).
+ */
+typedef struct SSHEET_PACKED {
+    SSMetaEntry	PCE_entry;
+    byte	PCE_data[SPREADSHEET_SCRAP_MAX_LENGTH * sizeof(TCHAR)];
+} PasteCellEntry;
+
+typedef struct SSHEET_PACKED {
+    SSMetaEntry	PSE_entry;
+    byte	PSE_data[CELL_ATTRS_DOS16_SIZE];
+} PasteStyleEntry;
+
+/* the locals of paste (spreadsheetPaste, PasteName, PasteTransTbl) */
+typedef struct {
+    MemHandle		PSF_ssheetObjBlkHan;
+    ChunkHandle		PSF_ssheetObjChunkHan;
+    word		PSF_ssheetObjChunkOffset;	/* (asm only) */
+    VMFileHandle	PSF_vmFileHan;
+    VMBlockHandle	PSF_hdrBlkVMHan;
+    optr		PSF_sourceID;			/* (never set) */
+    byte		PSF_sourceEqualsDest;
+    MemHandle		PSF_saveLmbhHan;		/* (asm only) */
+    Rectangle		PSF_selectedRange;
+    byte		PSF_singleCellSelected;
+    word		PSF_scrapRows;
+    word		PSF_scrapCols;
+    word		PSF_rowMultiple;
+    word		PSF_colMultiple;
+    word		PSF_rowCount;
+    word		PSF_colCount;
+    word		PSF_instanceRow;
+    word		PSF_instanceCol;
+    word		PSF_oldNameToken;
+    word		PSF_oldNameLength;
+    TCHAR		PSF_oldNameBuf[MAX_NAME_LENGTH + 1];
+    word		PSF_newNameToken;
+    word		PSF_newNameLength;
+    TCHAR		PSF_newNameBuf[MAX_NAME_LENGTH + 1];
+    word		PSF_defLength;
+    byte		PSF_newFormatAdded;
+    byte		PSF_newNameAdded;
+    PasteCellEntry	PSF_cell;	/* PSF_cellEntry, PSF_cellBuf,
+					 * PSF_definition */
+    PasteStyleEntry	PSF_style;	/* PSF_styleEntry, PSF_styleBuf */
+    TranslationTable	PSF_formatTransTbl;
+    TranslationTable	PSF_nameTransTbl;
+    byte		PSF_conflictFormatAdded;
+    word		PSF_conflictResNum;
+    word		PSF_maxNameLength;
+    word		PSF_newNameCount;
+    word		PSF_clearDest;		/* BooleanWord */
+} PasteStackFrame;
+
+/* which translation table (the asm's "bx = offset from ss") */
+#define PasteFormatTable(psf)	(&(psf)->PSF_formatTransTbl)
+#define PasteNameTable(psf)	(&(psf)->PSF_nameTransTbl)
+
+/***********************************************************************
+ *		Document structures (DOS16 bytes)
+ ***********************************************************************/
+
+/* the map block of the document (spreadsheetFileConstant.def) */
+typedef struct SSHEET_PACKED {
+    VMBlockHandle	SMB_rowGroups[N_ROW_BLOCKS];	/* RowBlockList */
+    VMBlockHandle	SMB_styleArray;
+    VMBlockHandle	SMB_rowArray;
+    VMBlockHandle	SMB_formatArray;
+    VMBlockHandle	SMB_nameArray;
+    SpreadsheetFlags	SMB_flags;
+    SpreadsheetDrawFlags SMB_drawFlags;
+    CellRange		SMB_header;
+    CellRange		SMB_footer;
+    word		SMB_circCount;
+    FloatNum		SMB_converge;
+    RectDWord		SMB_bounds;
+    byte		SMB_reserved[16];
+} SpreadsheetMapBlock;
+
+/* the row/column arrays (spreadsheetRowArray.def): an LMem VM block */
+typedef struct {
+    word	RAE_row;
+    word	RAE_height;
+    word	RAE_baseline;
+} RowArrayEntry;
+
+#define ROW_ARRAY_CHUNK		((ChunkHandle) (sizeof(LMemBlockHeader) + 0))
+#define COLUMN_ARRAY_CHUNK	((ChunkHandle) (sizeof(LMemBlockHeader) + 2))
+#define ROW_ARRAY_NUM_HANDLES	2
+#define ROW_ARRAY_TERMINATOR	8191
+#define COLUMN_ARRAY_TERMINATOR	255
+
+/* the style array (spreadsheetStyleToken.def): an element array of
+ * CellAttrs in an LMem VM block */
+#define STYLE_TOKEN_NUM_HANDLES	1
+#define STYLE_ARRAY_CHUNK	((ChunkHandle) sizeof(LMemBlockHeader))
+#define DEFAULT_STYLE_TOKEN	0
+#define INVALID_STYLE_TOKEN	((word) -1)
+/* a free element of the array has this in its refcount's high byte
+ * (the kernel's chunkarr.def) */
+#define EA_FREE_ELEMENT		((sbyte) 0xff)
+
+/*
+ * CellAttrs on the clipboard / in DOS16 files: the 3-byte
+ * RefElementHeader (WordAndAHalf), then the same bytes as the rest of
+ * the Port32 CellAttrs.
+ */
+static inline void
+CellAttrsToDOS16(byte *dos16, const CellAttrs *attrs)
+{
+    const byte *a = (const byte *) attrs;
+
+    memcpy(dos16, a, 3);
+    memcpy(dos16 + 3, a + sizeof(RefElementHeader),
+	   sizeof(CellAttrs) - sizeof(RefElementHeader));
+}
+
+static inline void
+CellAttrsFromDOS16(CellAttrs *attrs, const byte *dos16)
+{
+    byte *a = (byte *) attrs;
+
+    memcpy(a, dos16, 3);
+    memset(a + 3, 0, sizeof(RefElementHeader) - 3);
+    memcpy(a + sizeof(RefElementHeader), dos16 + 3,
+	   sizeof(CellAttrs) - sizeof(RefElementHeader));
+}
+
+/***********************************************************************
+ *		The instance and the cells (spreadsheetMacro.def)
+ ***********************************************************************/
+
+#define SpreadsheetInstOf(o)	((SpreadsheetInstance *) ObjDeref2(o))
+#define SpreadsheetCFP(o)	(&SpreadsheetInstOf(o)->SSI_cellParams)
+
+/* the object of an instance pointer (the public C routines; linear in
+ * the handles: not in loops) */
+#define SpreadsheetOptrOfInst(ssi) \
+	ConstructOptr(MemPtrToHandle(ssi), (ssi)->SSI_chunk)
+
+#define SpreadsheetCellLock(o, r, c)	CellLock(SpreadsheetCFP(o), (r), (c))
+#define SpreadsheetCellGetDBItem(o, r, c) \
+	CellGetDBItem(SpreadsheetCFP(o), (r), (byte) (c))
+#define SpreadsheetCellUnlock(p)	DBUnlock(p)
+#define SpreadsheetCellDirty(p)		DBDirty(p)
+#define SpreadsheetCellReplaceAll(o, r, c, data, size) \
+	CellReplace(SpreadsheetCFP(o), (r), (c), (data), (size))
+
+/* RoundToByte: column widths are multiples of 8 */
+#define RoundToByte(w)		((w) & 0xfff8)
+/* TestResult16 (EC): a dword result fits in 16 bits */
+#define TestResult16(d) \
+	EC_ERROR_IF((sdword) (d) != (sword) (d), VALUE_NOT_16_BIT)
+
+/***********************************************************************
+ *		The fatal errors (spreadsheetErrors.def, in order)
+ ***********************************************************************/
+
+enum {
+    RULER_BAD_COLUMN,
+    RULER_BAD_ROW,
+    RULER_ORIGIN_TOO_LARGE,
+    CONTROLLER_UTILITY_ROUTINE_MUST_BE_CALLED_FROM_SAME_SEGMENT,
+    CONTROLLER_NO_UI_FOR_CONTROLLER,
+    STYLE_TOKEN_ARRAY_OVERFLOW,
+    STYLE_TOKEN_ARRAY_BAD_TOKEN,
+    ILLEGAL_CELL_TYPE,
+    ROW_ARRAY_BAD_ROW,
+    ROW_ARRAY_CORRUPTED,
+    ILLEGAL_ROW,
+    ILLEGAL_COLUMN,
+    VISIBLE_POSITION_TOO_LARGE,
+    SCROLL_AMOUNT_TOO_LARGE,
+    VALUE_NOT_16_BIT,
+    CELL_NOT_SELECTED,
+    BAD_SELECTION_ROW,
+    BAD_SELECTION_COLUMN,
+    UNORDERED_COORDINATES,
+    CUT_COPY_BAD_DATA_CHAIN_RECORD,
+    CUT_COPY_BAD_DATA_BLOCK,
+    CUT_COPY_BAD_DATA_BLOCK_ENTRY,
+    CUT_COPY_ALREADY_HAVE_A_DATA_BLOCK_LOCKED,
+    CUT_COPY_NO_DATA_BLOCK_TO_UNLOCK,
+    PASTE_TRANS_TBL_CANT_ADD_FORMAT,
+    PASTE_TRANS_TBL_CANT_LOCATE_FORMAT,
+    PASTE_TRANS_TBL_CANT_LOCATE_ENTRY,
+    UNABLE_TO_CREATE_CELL,
+    CELL_SHOULD_NOT_BE_A_NAME_CELL,
+    TEXT_CF_INDEX_RGB_VALUE_MUST_BE_ZERO,
+    BAD_CALLBACK_FOR_EMPTY_CELL,
+    BAD_GS_REF_COUNT,
+    CUT_COPY_BAD_BLOCK_LINKAGE,
+    CUT_COPY_BAD_BLOCK,
+    CUT_COPY_NO_CURRENT_BLOCK,
+    CUT_COPY_BAD_FLAGS,
+    CUT_COPY_CELL_TYPE_UNKNOWN,
+    DATA_CHAIN_HAS_TOO_MANY_ENTRIES,
+    HEADER_BLK_CURRENT,
+    PASTE_ENTRY_COUNT_UNDERFLOW,
+    PASTE_CANT_GET_TOKEN,
+    ROUTINE_USING_BAD_PARAMS,
+    TRANSLATION_TOO_LARGE_JOHN,
+    RANGE_ENUM_ORDER_CHANGED,
+    START_CELL_NOT_ACTIVE_CELL,
+    TOO_MANY_SSCFLAGS_PASSED,
+    DS_SI_NOT_POINTING_TO_SPREADSHEET,
+    RULER_NOT_IN_SAME_BLOCK,
+    UNUSED_STYLE_BITS_NON_ZERO,
+    NO_PARENT_FOR_NON_NAME,
+    DATASIZE_IS_LARGER_THAN_BLOCK_SIZE,
+    PASSED_SEGMENT_HAS_NO_HANDLE,
+    PASSED_SEGMENT_IN_UNLOCKED_BLOCK,
+    PASSED_OFFSET_PAST_END_OF_BLOCK,
+    FUNCTION_MUST_EXIST,
+    NAME_PARAMS_MUST_BE_ON_STACK,
+    CANNOT_DELETE_CELL_WITH_NON_DEFAULT_STYLES,
+    CELL_DATA_TOO_LARGE,
+    ILLEGAL_CELL_TYPE_FOR_ALLOC,
+    BAD_CELL_ATTRS,
+    BAD_CELL_ATTR_DATA,
+    EMPTY_CELL_ATTR_DATA,
+    CELL_ATTR_REF_COUNT_ABOVE_10000,
+    MESSAGE_NOT_HANDLED_IN_ENGINE_MODE,
+    ACTIVE_CELL_OUTSIDE_SELECTION,
+    TOO_MANY_SSHEET_ROWS,
+    TOO_MANY_SSHEET_COLUMNS,
+    ATTEMPTING_TO_ADD_A_NAME_THAT_ALREADY_EXISTS,
+    REQUESTED_ENTRY_LARGER_THAN_NAME_COUNT,
+    HOW_ON_EARTH_DID_WE_GET_HERE,
+    NAMES_ARE_NOT_ALLOWED_IN_A_CELL_RANGE_EDIT,
+    NAME_DOES_NOT_EXIST,
+    NAME_IS_TOO_LONG,
+    DEFINITION_IS_TOO_LONG,
+    NO_NAME_WAS_FOUND_FOR_THE_TOKEN,
+    NAME_SHOULD_NOT_ALREADY_EXIST,
+    NAME_SHOULD_BE_UNDEFINED,
+    NAME_SHOULD_BE_DEFINED,
+    REQUESTED_ENTRY_IS_TOO_LARGE,
+    USER_DEFINED_FUNCTIONS_ARE_NOT_HANDLED,
+    ECT_CELL_BUT_NO_DEPENDENCIES_DOES_NOT_MAKE_SENSE,
+    BAD_CALLBACK_TYPE,
+    CELL_DOES_NOT_EXIST,
+    CELL_EXISTS,
+    CELL_SHOULD_BE_A_FORMULA,
+    BAD_CELL_TYPE,
+    WE_ONLY_HANDLE_NUMERIC_RESULTS_RIGHT_NOW,
+    SERIOUS_HORRIBLE_ERROR,
+    SHOULD_BE_A_FORMULA_CELL,
+    PARSER_ERROR_NOT_FOUND,
+    ILLEGAL_RETURN_TYPE,
+    NO_NULL_BYTE_FOUND_IN_TEXT_CELL,
+    UNABLE_TO_PARSE_EMPTY_DEFINITION,
+    NOTE_SHOULD_NOT_BE_ZERO_SIZED,
+    POINTER_SEGMENT_NOT_SAME_AS_STACK_FRAME,
+    FORMAT_BAD_ENTRY_SIGNATURE,
+    FORMAT_BAD_PRE_DEF_TOKEN,
+    FORMAT_BAD_USER_DEF_TOKEN,
+    FORMAT_BAD_FORMAT_ARRAY,
+    FORMAT_BAD_FORMAT_ENTRY,
+    FORMAT_BAD_FORMAT_LIST,
+    FORMAT_ASSERTION_FAILED,
+    HOW_DID_WE_DEFINE_TOO_MANY_NAMES,
+    APPLICATION_MUST_HANDLE_THIS_FUNCTION,
+    SPREADSHEET_IS_NOT_THE_FOCUS,
+    SPREADSHEET_IS_ALREADY_THE_FOCUS,
+    SPREADSHEET_ROUTINE_USING_BAD_PARAMS,
+    GRAPHICS_ILLEGAL_JUSTIFICATION,
+    SPREADSHEET_ALREADY_HAS_MOUSE_GRAB,
+    SPREADSHEET_DOESNT_HAVE_MOUSE_GRAB,
+    SPREADSHEET_ILLEGAL_RECALC_FLAGS_IN_CELL,
+    SPREADSHEET_BAD_PARAMS_TO_FILL_SERIES,
+    SPREADSHEET_CHART_TOO_LARGE,
+    SPREADSHEET_SCROLL_OFFSET_OFF_DOCUMENT,
+    SPREADSHEET_NO_CHART_BODY,
+    SPREADSHEET_TOO_MANY_CHARS_FOR_TEXT_SCRAP,
+    UNABLE_TO_REMOVE_DEPENDENCIES,
+    UNABLE_TO_ADD_DEPENDENCIES,
+    UNABLE_TO_CREATE_PRECEDENTS_LIST,
+    NAME_MUST_EXIST,
+    UNEXPECTED_CELL_DATA_TYPE,
+    PASTE_BAD_TRANS_TABLE,
+    PASTE_BAD_TRANS_TABLE_ENTRY,
+    SSHEET_PASTE_ENTRY_TOO_LARGE,
+    CELL_NAME_BUFFER_ODDSIZED,
+    CELL_DATA_STRING_ODDSIZE,
+    NAME_STRING_ODDSIZE,
+    BAD_WEEKDAY_IN_FILL_BY_WEEKDAY,
+    SPREADSHEET_ORIGIN_NOT_FOUND
+};
+
+/* the warnings (EC_WARNING) */
+enum {
+    CELL_ATTR_REF_COUNT_ABOVE_50000,
+    SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET
+};
+
+/***********************************************************************
+ *		Global data (spreadsheetVariable.goc)
+ ***********************************************************************/
+
+/* the spreadsheet's functions for the parser (spreadsheetParse) */
+#define NUM_SPREADSHEET_FUNCTIONS	1
+extern const word funcIDTable[NUM_SPREADSHEET_FUNCTIONS];
+extern const word funcFlagsTable[NUM_SPREADSHEET_FUNCTIONS];
+extern const char *const funcNameTable[NUM_SPREADSHEET_FUNCTIONS];
+extern const char cellName[];		/* count byte, "CELL" */
+/* the number of formats in the format list (Format, Notify) */
+extern word formatCount;
+/* centre the active cell when scrolling to it (Search, Scroll) */
+extern byte centerFlag;
+
+/***********************************************************************
+ *		Resources
+ ***********************************************************************/
+
+/*
+ * PointerImages (spreadsheetPointer.goc): PointerDef + masks; used by
+ * the spreadsheet's and the ruler's mouse code as the pointer image
+ * optr (@ptrSSheet ...).  spreadsheetPointer.goc does
+ * "@define SSHEET_POINTER_IMAGES" before including this file.
+ */
+@ifndef SSHEET_POINTER_IMAGES
+@extern chunk ptrSSheet;
+@extern chunk ptrResizeColumn;
+@extern chunk ptrResizeRow;
+@endif
+
+/*
+ * CutPasteStrings (spreadsheetManager.goc; the asm defined them in
+ * CutCopy, Fill and Paste).  FillSizeWarning (_CHECK_LIMIT_FOR_FILL),
+ * DocumentTooLargeString (FLOPPY_BASED_DOCUMENTS) and
+ * CutCopyErrorString (CHECK_CUT_ERROR) are not built.
+ * spreadsheetManager.goc does "@define SSHEET_CUT_PASTE_STRINGS".
+ */
+@ifndef SSHEET_CUT_PASTE_STRINGS
+@extern chunk TransferSizeWarning;
+@extern chunk QuickPasteConfirm;		/* GPC_ONLY */
+@extern chunk PasteResolveNameConflictStr;
+@extern chunk PasteBadShape;
+@extern chunk PasteOffEdge;
+@extern chunk PasteNameNoSpace;
+@extern chunk PasteResolveFormatConflictStr;
+@extern chunk CellProtectionError;
+@extern chunk CellProtectEmptyError;
+@endif
+
+/*
+ * SearchStrings stay in spreadsheetSearch.goc (only it uses them).  The
+ * controllers' UI, ControlStrings, StringsUI and the tool monikers come
+ * from the uic output (ssheetObjs.goh: @include "ssheetObjs.goh" where
+ * needed).
+ */
+
+/***********************************************************************
+ *		The UI classes of the library (uiConstant.def)
+ ***********************************************************************/
+
+/* the edit bar's text object (UI/uiEditBar) */
+@class EBCEditBarClass, GenTextClass;
+    @message SSEditBarControlFlags MSG_EBC_TEXT_EDIT_GET_FLAGS();
+    @instance SSEditBarControlFlags EBCI_flags = 0;
+@endc
+
+/* the define-name dialog's text (UI/uiDefineName): filters characters */
+@class SSDNTextClass, GenTextClass;
+@endc
+
+@include "ssheetProto.goh"
+
+#endif /* __SSHEETINT_GOH */

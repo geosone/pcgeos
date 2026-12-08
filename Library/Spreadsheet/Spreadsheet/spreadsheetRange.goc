@@ -1,0 +1,515 @@
+/*
+ * spreadsheetRange.goc -- after spreadsheetRange.asm: range routines of
+ * the spreadsheet: cell protection (MSG_SPREADSHEET_PROTECT_RANGE,
+ * _UNPROTECT_RANGE, _CHECK_PROTECTED_CELLS, CheckProtectedCell), the
+ * visible range, drawing a range with its grid (RangeDraw,
+ * RangeDrawGrid), and RangeEnum on a range or the selection
+ * (CallRangeEnum, CallRangeEnumSelected).
+ *
+ * The RangeEnum callbacks get the RangeEnumParams at the start of the
+ * caller's CellLocals (CellLocalsOf) and the spreadsheet in
+ * CL_spreadsheet; the per-cell drawing routines of spreadsheetDraw.goc
+ * and spreadsheetOverlap.goc get their RangeEnum wrappers here
+ * (<routine>Callback).
+ */
+@include "ssheetInt.goh"
+
+/* the group word of a DOS16 dword item reference (the asm's .segment) */
+#define ItemGroupOf(d)	((word) ((dword) (d) >> 16))
+
+#if _PROTECT_CELL
+
+/***********************************************************************
+ *		SpreadsheetProtectionUpdateUI
+ ***********************************************************************
+ * The edit bar controller shows whether the cells are protected.
+ */
+static void
+SpreadsheetProtectionUpdateUI(optr oself)
+{
+    @call oself::MSG_META_UI_FORCE_CONTROLLER_UPDATE(
+	MANUFACTURER_ID_GEOWORKS, GWNT_SPREADSHEET_EDIT_BAR_CHANGE);
+}
+
+/***********************************************************************
+ *		ProtectionRange
+ ***********************************************************************
+ * The range of MSG_SPREADSHEET_(UN)PROTECT_RANGE: the selection or the
+ * extent of the whole sheet.  FALSE if the sheet is empty (and the
+ * user was told).
+ */
+static Boolean
+ProtectionRange(optr oself, SpreadsheetProtectionOptions option,
+		word *r1, word *c1, word *r2, word *c2)
+{
+    SpreadsheetInstance *ssi;
+
+    EC_ERROR_IF(option != SPO_SELECTED_CELLS && option != SPO_ALL_CELLS,
+		ROUTINE_USING_BAD_PARAMS);
+    if (option == SPO_SELECTED_CELLS) {
+	ssi = SpreadsheetInstOf(oself);
+	*r1 = ssi->SSI_selected.CR_start.CR_row;
+	*c1 = ssi->SSI_selected.CR_start.CR_column;
+	*r2 = ssi->SSI_selected.CR_end.CR_row;
+	*c2 = ssi->SSI_selected.CR_end.CR_column;
+	return TRUE;
+    }
+    (void) CallRangeExtentWholeSheet(oself, SET_ENTIRE_SHEET, r1, c1, r2,
+				     c2);
+    if (*r1 == (word) -1) {
+	/* we don't lock a whole empty spreadsheet */
+	PasteNameNotifyDB(@CellProtectEmptyError, NULL, NULL);
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ProtectCellCB
+ ***********************************************************************
+ * The cell protected (made first if it does not exist).
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+ProtectCellCB(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    CellCommon *cell = p.RECP_cellData;
+    RangeEnumFlags flags = 0;
+
+    if (!cell) {
+	flags = REF_CELL_ALLOCATED;
+	SpreadsheetCreateEmptyCell(locals->CL_spreadsheet, p.RECP_row,
+				   p.RECP_column);
+	cell = SpreadsheetCellLock(locals->CL_spreadsheet, p.RECP_row,
+				   p.RECP_column);
+	p.RECP_params->REP_cellData = cell;
+    }
+    cell->CC_recalcFlags |= CRF_PROTECTION;
+    SpreadsheetCellDirty(cell);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_PROTECT_RANGE
+ ***********************************************************************
+ * Protect the selected cells or all cells (with the busy cursor), then
+ * update the controllers.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_PROTECT_RANGE
+{
+    CellLocals locals;
+    word r1, c1, r2, c2;
+
+    SpreadsheetMarkBusy();
+    if (ProtectionRange(oself, option, &r1, &c1, &r2, &c2)) {
+	memset(&locals, 0, sizeof(locals));
+	locals.CL_params.REP_callback = ProtectCellCB;
+	(void) CallRangeEnum(oself, &locals, r1, c1, r2, c2, REF_ALL_CELLS);
+	SpreadsheetProtectionUpdateUI(oself);
+    }
+    SpreadsheetMarkNotBusy();
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_CHECK_PROTECTED_CELLS
+ ***********************************************************************
+ * TRUE if the range has protected cells.
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_CHECK_PROTECTED_CELLS
+{
+    return CheckProtectedCell(oself, cellRange.CR_start.CR_row,
+			      cellRange.CR_start.CR_column,
+			      cellRange.CR_end.CR_row,
+			      cellRange.CR_end.CR_column);
+}
+
+/***********************************************************************
+ *		UnprotectCellCB
+ ***********************************************************************
+ * The cell's protection cleared (CRF_PROTECTION is the unused bit of
+ * CC_recalcFlags); an empty cell without note, dependencies and other
+ * attributes than its column's default goes.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+UnprotectCellCB(RangeEnumCallbackParams p)
+{
+    CellLocals *locals = CellLocalsOf(p);
+    optr oself = locals->CL_spreadsheet;
+    CellCommon *cell = p.RECP_cellData;
+    RangeEnumFlags flags;
+
+    if (!cell)
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, p.RECP_rangeFlags);
+    ECCheckInstancePtr(oself);
+    flags = 0;
+    cell->CC_recalcFlags &= ~CRF_PROTECTION;
+    SpreadsheetCellDirty(cell);
+    if (cell->CC_type != CT_EMPTY || ItemGroupOf(cell->CC_notes) ||
+	ItemGroupOf(cell->CC_dependencies))
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+    /* (the column's default: a deleted cell comes back with it) */
+    if (cell->CC_attrs != ColumnGetDefaultAttrs(oself, p.RECP_column))
+	return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+    /* the cell really goes: unlocked first */
+    SpreadsheetCellUnlock(cell);
+    (void) DeleteCell(oself, p.RECP_row, p.RECP_column, &flags);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(FALSE, flags);
+}
+
+/***********************************************************************
+ *		MSG_SPREADSHEET_UNPROTECT_RANGE
+ ***********************************************************************
+ * Unprotect the selected cells or all cells (with the busy cursor),
+ * then update the controllers (the edit bar may become editable).
+ */
+@extern method SpreadsheetClass, MSG_SPREADSHEET_UNPROTECT_RANGE
+{
+    CellLocals locals;
+    word r1, c1, r2, c2;
+
+    SpreadsheetMarkBusy();
+    if (ProtectionRange(oself, option, &r1, &c1, &r2, &c2)) {
+	memset(&locals, 0, sizeof(locals));
+	locals.CL_params.REP_callback = UnprotectCellCB;
+	(void) CallRangeEnum(oself, &locals, r1, c1, r2, c2, REF_ALL_CELLS);
+	SpreadsheetProtectionUpdateUI(oself);
+    }
+    SpreadsheetMarkNotBusy();
+}
+
+/***********************************************************************
+ *		CheckProtectedCellCB
+ ***********************************************************************
+ * A protected cell: CL_data1 non-zero and stop.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CheckProtectedCellCB(RangeEnumCallbackParams p)
+{
+    CellCommon *cell = p.RECP_cellData;
+    Boolean abort = FALSE;
+
+    EC_ERROR_IF(!cell, (word) -1);
+    if (cell->CC_recalcFlags & CRF_PROTECTION) {
+	CellLocalsOf(p)->CL_data1 = 1;
+	abort = TRUE;
+    }
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(abort, 0);
+}
+
+/***********************************************************************
+ *		CheckProtectedCell
+ ***********************************************************************
+ * TRUE if the range has protected cells.
+ */
+Boolean
+CheckProtectedCell(optr oself, word r1, word c1, word r2, word c2)
+{
+    CellLocals locals;
+
+    ECCheckInstancePtr(oself);
+    memset(&locals, 0, sizeof(locals));
+    locals.CL_data1 = 0;
+    locals.CL_params.REP_callback = CheckProtectedCellCB;
+    (void) CallRangeEnum(oself, &locals, r1, c1, r2, c2, 0);
+    return locals.CL_data1 != 0;
+}
+
+#endif /* _PROTECT_CELL */
+
+/***********************************************************************
+ *		RecalcVisibleRangeGState
+ ***********************************************************************
+ * The last visible cell after a resize, scroll, ...: the one at the
+ * lower right of the window.  (The asm used the caller's CellLocals;
+ * only CL_docBounds was touched.)
+ */
+void
+RecalcVisibleRangeGState(optr oself, GStateHandle gstate)
+{
+    CellLocals locals;
+    word width, height, row, column;
+    PointDWord p;
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    GetWinBounds32(oself, &locals, gstate, &width, &height);
+    p.PD_x = locals.CL_docBounds.RD_right;
+    p.PD_y = locals.CL_docBounds.RD_bottom;
+    Pos32ToVisCell(oself, &p, &row, &column);
+    ssi = SpreadsheetInstOf(oself);
+    ssi->SSI_visible.CR_end.CR_row = row;
+    ssi->SSI_visible.CR_end.CR_column = column;
+}
+
+/***********************************************************************
+ *		CheckLargeGrid
+ ***********************************************************************
+ * TRUE if the grid of CL_docBounds is too large to draw in one piece.
+ */
+static Boolean
+CheckLargeGrid(const CellLocals *locals)
+{
+    dword d;
+
+    d = (dword) locals->CL_docBounds.RD_bottom -
+	(dword) locals->CL_docBounds.RD_top;
+    if ((d >> 16) || (word) d >= LARGEST_POSITIVE_COORDINATE)
+	return TRUE;
+    d = (dword) locals->CL_docBounds.RD_right -
+	(dword) locals->CL_docBounds.RD_left;
+    if ((d >> 16) || (word) d >= LARGEST_POSITIVE_COORDINATE)
+	return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CheckTranslate
+ ***********************************************************************
+ * TRUE if the grid is off the legal drawing area and needs a
+ * translation.
+ */
+static Boolean
+CheckTranslate(const CellLocals *locals)
+{
+    if ((word) ((dword) locals->CL_docBounds.RD_bottom >> 16) |
+	(word) ((dword) locals->CL_docBounds.RD_right >> 16))
+	return TRUE;
+    if ((word) locals->CL_docBounds.RD_bottom >= LARGEST_POSITIVE_COORDINATE)
+	return TRUE;
+    if ((word) locals->CL_docBounds.RD_right >= LARGEST_POSITIVE_COORDINATE)
+	return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TranslateRangeInBounds
+ ***********************************************************************
+ * The gstate translated to the top left of CL_docBounds, which is made
+ * relative to it.
+ */
+static void
+TranslateRangeInBounds(CellLocals *locals, GStateHandle gstate)
+{
+    RectDWord *b = &locals->CL_docBounds;
+
+    GrApplyTranslationDWord(gstate, b->RD_left, b->RD_top);
+    b->RD_bottom = (sdword) ((dword) b->RD_bottom - (dword) b->RD_top);
+    b->RD_right = (sdword) ((dword) b->RD_right - (dword) b->RD_left);
+    b->RD_top = 0;
+    b->RD_left = 0;
+}
+
+static void RangeDrawGrid(optr oself, CellLocals *locals, GStateHandle gstate,
+			  word r1, word c1, word r2, word c2);
+
+/***********************************************************************
+ *		RangeDrawLargeGrid
+ ***********************************************************************
+ * A large grid drawn in four quarters of CL_params.REP_bounds.
+ */
+static void
+RangeDrawLargeGrid(optr oself, CellLocals *locals, GStateHandle gstate)
+{
+    word top, bottom, left, right, midRow, midColumn;
+
+    ECCheckInstancePtr(oself);
+    top = (word) locals->CL_params.REP_bounds.R_top;
+    bottom = (word) locals->CL_params.REP_bounds.R_bottom;
+    left = (word) locals->CL_params.REP_bounds.R_left;
+    right = (word) locals->CL_params.REP_bounds.R_right;
+    midRow = (word) ((word) ((word) (bottom - top) >> 1) + top);
+    midColumn = (word) ((word) ((word) (right - left) >> 1) + left);
+    /* top left, top right, lower left, lower right */
+    RangeDrawGrid(oself, locals, gstate, top, left, midRow, midColumn);
+    RangeDrawGrid(oself, locals, gstate, top, (word) (midColumn + 1),
+		  midRow, right);
+    RangeDrawGrid(oself, locals, gstate, (word) (midRow + 1), left, bottom,
+		  midColumn);
+    RangeDrawGrid(oself, locals, gstate, (word) (midRow + 1),
+		  (word) (midColumn + 1), bottom, right);
+}
+
+/***********************************************************************
+ *		RangeDrawGrid
+ ***********************************************************************
+ * The grid lines of a range (relative to CL_origin), in a 50% mask and
+ * line width 0 (not scaled); sets CL_params.REP_bounds.  Large grids go
+ * in pieces; grids off the drawing area are drawn translated.
+ */
+static void
+RangeDrawGrid(optr oself, CellLocals *locals, GStateHandle gstate,
+	      word r1, word c1, word r2, word c2)
+{
+    Boolean translated;
+    word x, y, top, bottom, left, right, rc;
+
+    ECCheckInstancePtr(oself);
+    ECCheckOrderedCoords(r1, c1, r2, c2);
+    locals->CL_params.REP_bounds.R_left = (sword) c1;
+    locals->CL_params.REP_bounds.R_top = (sword) r1;
+    locals->CL_params.REP_bounds.R_right = (sword) c2;
+    locals->CL_params.REP_bounds.R_bottom = (sword) r2;
+    GrSetLineMaskSys(gstate, SDM_50);
+    GrSetLineWidth(gstate, 0);
+    GetRangeRelBounds32(oself, locals, r1, c1, r2, c2);
+    if (CheckLargeGrid(locals)) {
+	RangeDrawLargeGrid(oself, locals, gstate);
+    } else {
+	translated = CheckTranslate(locals);
+	if (translated) {
+	    GrSaveState(gstate);
+	    TranslateRangeInBounds(locals, gstate);
+	}
+	/*
+	 * A vertical line at the left edge of each column (and the
+	 * right edge of the last).
+	 */
+	x = (word) locals->CL_docBounds.RD_left;
+	top = (word) locals->CL_docBounds.RD_top;
+	bottom = (word) locals->CL_docBounds.RD_bottom;
+	rc = (word) locals->CL_params.REP_bounds.R_left;
+	for (;;) {
+	    GrDrawVLine(gstate, (sword) x, (sword) top, (sword) bottom);
+	    if (rc > (word) locals->CL_params.REP_bounds.R_right)
+		break;
+	    x = (word) (x + ColumnGetWidth(oself, rc));
+	    rc++;
+	}
+	/*
+	 * A horizontal line at the top of each row (and the bottom of
+	 * the last).
+	 */
+	right = (word) locals->CL_docBounds.RD_right;
+	y = (word) locals->CL_docBounds.RD_top;
+	rc = (word) locals->CL_params.REP_bounds.R_top;
+	for (;;) {
+	    left = (word) locals->CL_docBounds.RD_left;
+	    GrDrawHLine(gstate, (sword) left, (sword) y, (sword) right);
+	    if (rc > (word) locals->CL_params.REP_bounds.R_bottom)
+		break;
+	    y = (word) (y + RowGetHeight(oself, rc));
+	    rc++;
+	}
+	if (translated)
+	    GrRestoreState(gstate);
+    }
+    /* the line width back to 1.0 */
+    GrSetLineWidth(gstate, (WWFixedAsDWord) 1 << 16);
+}
+
+/*
+ * The RangeEnum wrappers of the per-cell drawing routines
+ * (spreadsheetDraw.goc, spreadsheetOverlap.goc): the flags go back
+ * unchanged.
+ */
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellDrawIntCallback(RangeEnumCallbackParams p)
+{
+    Boolean abort;
+
+    abort = CellDrawInt(CellLocalsOf(p), p.RECP_row, p.RECP_column,
+			p.RECP_cellData);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(abort, p.RECP_rangeFlags);
+}
+
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellDrawOverlapCallback(RangeEnumCallbackParams p)
+{
+    Boolean abort;
+
+    abort = CellDrawOverlap(CellLocalsOf(p), p.RECP_row, p.RECP_column,
+			    p.RECP_cellData);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(abort, p.RECP_rangeFlags);
+}
+
+static RANGE_ENUM_CALLBACK_RETURN_TYPE _pascal
+CellDrawBordersCallback(RangeEnumCallbackParams p)
+{
+    Boolean abort;
+
+    abort = CellDrawBorders(CellLocalsOf(p), p.RECP_row, p.RECP_column,
+			    p.RECP_cellData);
+    return RANGE_ENUM_CALLBACK_RETURN_VALUE(abort, p.RECP_rangeFlags);
+}
+
+/***********************************************************************
+ *		RangeDraw
+ ***********************************************************************
+ * Draw a range (CL_origin and CL_drawFlags set by the caller): the
+ * cells with data, the cells overlapped by others (all cells of the
+ * rows marked SRF_HAS_OVERLAP), the grid (after the cells, so it shows
+ * consistently, but before the borders, which show over it), the
+ * borders if a cell has any (the low byte of CL_data1).  Our own GState
+ * gets the area color and mask back.
+ */
+void
+RangeDraw(optr oself, CellLocals *locals, GStateHandle gstate, word r1,
+	  word c1, word r2, word c2)
+{
+    ECCheckInstancePtr(oself);
+    ECCheckOrderedCoords(r1, c1, r2, c2);
+    locals->CL_gstate = gstate;
+    locals->CL_data1 &= 0xff00;			/* the border flags */
+    locals->CL_params.REP_callback = CellDrawIntCallback;
+    (void) CallRangeEnum(oself, locals, r1, c1, r2, c2, 0);
+    locals->CL_params.REP_matchFlags = SRF_HAS_OVERLAP;
+    locals->CL_data2 = (word) -1;
+    locals->CL_data3 = (word) -1;
+    locals->CL_params.REP_callback = CellDrawOverlapCallback;
+    (void) CallRangeEnum(oself, locals, r1, c1, r2, c2,
+			 REF_MATCH_ROW_FLAGS | REF_ALL_CELLS);
+    if (locals->CL_drawFlags & SDF_DRAW_GRID)
+	RangeDrawGrid(oself, locals, locals->CL_gstate, r1, c1, r2, c2);
+    if ((byte) locals->CL_data1) {
+	locals->CL_params.REP_callback = CellDrawBordersCallback;
+	(void) CallRangeEnum(oself, locals, r1, c1, r2, c2, 0);
+    }
+    if (locals->CL_gstate == SpreadsheetInstOf(oself)->SSI_gstate) {
+	GrSetAreaColor(locals->CL_gstate, CF_INDEX, C_BLACK, 0, 0);
+	GrSetAreaMaskSys(locals->CL_gstate, SDM_100);
+    }
+}
+
+/***********************************************************************
+ *		CallRangeEnumSelected
+ ***********************************************************************
+ * CallRangeEnum on the selection.
+ */
+Boolean
+CallRangeEnumSelected(optr oself, CellLocals *locals, RangeEnumFlags flags)
+{
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    return CallRangeEnum(oself, locals, ssi->SSI_selected.CR_start.CR_row,
+			 ssi->SSI_selected.CR_start.CR_column,
+			 ssi->SSI_selected.CR_end.CR_row,
+			 ssi->SSI_selected.CR_end.CR_column, flags);
+}
+
+/***********************************************************************
+ *		CallRangeEnum
+ ***********************************************************************
+ * RangeEnum over (r1,c1)-(r2,c2) with the caller's CL_params.REP_callback
+ * (and CL_gstate, CL_drawFlags, CL_data1..3, CL_origin as the callback
+ * needs): sets the bounds, CL_spreadsheet and CL_styleToken (no style
+ * set yet).  TRUE if the callback aborted.
+ */
+Boolean
+CallRangeEnum(optr oself, CellLocals *locals, word r1, word c1, word r2,
+	      word c2, RangeEnumFlags flags)
+{
+    ECCheckInstancePtr(oself);
+    locals->CL_params.REP_bounds.R_left = (sword) c1;
+    locals->CL_params.REP_bounds.R_top = (sword) r1;
+    locals->CL_params.REP_bounds.R_right = (sword) c2;
+    locals->CL_params.REP_bounds.R_bottom = (sword) r2;
+    locals->CL_params.REP_locals = locals;
+    locals->CL_spreadsheet = oself;
+    locals->CL_styleToken = (word) -1;
+    /* (RangeEnum takes the RangeEnumParams at the start of its C
+     * parameters: CL_params is the first field of CellLocals) */
+    return RangeEnum(SpreadsheetCFP(oself),
+		     (CRangeEnumParams *) &locals->CL_params, flags);
+}

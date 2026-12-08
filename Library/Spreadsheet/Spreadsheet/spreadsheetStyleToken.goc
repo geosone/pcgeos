@@ -1,0 +1,300 @@
+/*
+ * spreadsheetStyleToken.goc -- after spreadsheetStyleToken.asm: the
+ * style token array.  Cells don't keep their attributes but a token, a
+ * reference into the style array (a kernel element array of CellAttrs
+ * in an LMem VM block of the document, Port32/ABI.md 13bq).  Making a
+ * cell takes a reference (StyleGetTokenByStyle / StyleGetTokenByToken),
+ * deleting it gives one back (StyleDeleteStyleByToken); the default
+ * style (token 0) keeps its one reference and is never counted.  The
+ * public SpreadsheetGetTokenByStyle, SpreadsheetDeleteStyleByToken,
+ * SpreadsheetGetStyleByToken and SpreadsheetGetAttrByToken (ssheet.goh,
+ * with the instance pointer) call the Style* routines.
+ */
+@include "ssheetInt.goh"
+
+#if ERROR_CHECK
+static void ECCheckCellAttr(const CellAttrs *attrs);
+#define ECCheckCellAttrEC(a)	ECCheckCellAttr(a)
+#else
+#define ECCheckCellAttrEC(a)	((void) 0)
+#endif
+
+/***********************************************************************
+ *		StyleArrayInit
+ ***********************************************************************
+ * The style array of a new file (the only chunk of its LMem VM block)
+ * with the default style as element 0.  Returns the VM block.
+ */
+VMBlockHandle
+StyleArrayInit(VMFileHandle file, const CellAttrs *defaults)
+{
+    VMBlockHandle vmb;
+    MemHandle mh;
+    ChunkHandle ch;
+
+    ECCheckCellAttrRefCount(defaults);
+    vmb = VMAlloc(file, sizeof(LMemBlockHeader), 0);
+    (void) VMLock(file, vmb, &mh);
+    LMemInitHeap(mh, LMEM_TYPE_GENERAL, 0, sizeof(LMemBlockHeader),
+		 STYLE_TOKEN_NUM_HANDLES, sizeof(CellAttrs));
+    ch = ElementArrayCreate(mh, sizeof(CellAttrs), 0, 0);
+    EC_ERROR_IF(ch != STYLE_ARRAY_CHUNK, STYLE_TOKEN_ARRAY_BAD_TOKEN);
+    (void) ElementArrayAddElement(ConstructOptr(mh, ch), (void *) defaults,
+				  0, NULL);
+    VMDirty(mh);
+    VMUnlock(mh);
+    return vmb;
+}
+
+/***********************************************************************
+ *		LockStyleArray
+ ***********************************************************************
+ * The style array locked: returns it, *mh the memory handle of its VM
+ * block.
+ */
+static optr
+LockStyleArray(optr oself, MemHandle *mh)
+{
+    SpreadsheetInstance *ssi;
+
+    ECCheckInstancePtr(oself);
+    ssi = SpreadsheetInstOf(oself);
+    (void) VMLock(ssi->SSI_cellParams.CFP_file, ssi->SSI_styleArray, mh);
+    return ConstructOptr(*mh, STYLE_ARRAY_CHUNK);
+}
+
+/***********************************************************************
+ *		StyleDeleteStyleByToken
+ ***********************************************************************
+ * Done with a style: one reference less (never for the default style).
+ * If the element went and it is the style of the cached GState, the
+ * GState's attributes are invalid (the token may come back for another
+ * style).
+ */
+void
+StyleDeleteStyleByToken(optr oself, word token)
+{
+    MemHandle mh;
+    optr arr;
+    RefElementHeader *e;
+    Boolean removed;
+    SpreadsheetInstance *ssi;
+
+    if (token == DEFAULT_STYLE_TOKEN)
+	return;
+    ECCheckInstancePtr(oself);
+    arr = LockStyleArray(oself, &mh);
+    /* the asm had the carry of ElementArrayRemoveReference: removed if
+     * this was the last reference */
+    e = ChunkArrayElementToPtr(arr, token, NULL);
+    removed = ((word) e->REH_refCount.WAAH_low == 1 &&
+	       e->REH_refCount.WAAH_high == 0);
+    ElementArrayRemoveReference(arr, token, 0, NULL);
+    VMDirty(mh);
+    VMUnlock(mh);
+    if (removed) {
+	ssi = SpreadsheetInstOf(oself);
+	if (ssi->SSI_curAttrs == token)
+	    ssi->SSI_curAttrs = INVALID_STYLE_TOKEN;
+    }
+}
+
+/***********************************************************************
+ *		StyleGetTokenByStyle
+ ***********************************************************************
+ * Find (or add) the style and take a reference; returns its token.  The
+ * default style keeps its single reference.
+ */
+word
+StyleGetTokenByStyle(optr oself, const CellAttrs *attrs)
+{
+    MemHandle mh;
+    optr arr;
+    word token;
+
+    ECCheckInstancePtr(oself);
+    ECCheckCellAttrEC(attrs);
+    arr = LockStyleArray(oself, &mh);
+    token = ElementArrayAddElement(arr, (void *) attrs, 0, NULL);
+    if (token == DEFAULT_STYLE_TOKEN)
+	ElementArrayRemoveReference(arr, token, 0, NULL);
+    VMDirty(mh);
+    VMUnlock(mh);
+    return token;
+}
+
+/***********************************************************************
+ *		StyleGetStyleByToken
+ ***********************************************************************
+ * The style of a token into *attrs.
+ */
+void
+StyleGetStyleByToken(optr oself, word token, CellAttrs *attrs)
+{
+    MemHandle mh;
+    optr arr;
+
+    ECCheckInstancePtr(oself);
+    arr = LockStyleArray(oself, &mh);
+    memcpy(attrs, ChunkArrayElementToPtr(arr, token, NULL),
+	   sizeof(CellAttrs));
+    VMUnlock(mh);
+    ECCheckCellAttrRefCount(attrs);
+}
+
+/***********************************************************************
+ *		StyleGetAttrByToken
+ ***********************************************************************
+ * The word at fieldOffset (offsetof(CellAttrs, ...)) of a style.
+ */
+word
+StyleGetAttrByToken(optr oself, word token, word fieldOffset)
+{
+    MemHandle mh;
+    optr arr;
+    const byte *e;
+    word w;
+
+    ECCheckInstancePtr(oself);
+    arr = LockStyleArray(oself, &mh);
+    e = ChunkArrayElementToPtr(arr, token, NULL);
+    ECCheckCellAttrRefCount((const CellAttrs *) e);
+    memcpy(&w, e + fieldOffset, sizeof(word));
+    VMUnlock(mh);
+    return w;
+}
+
+/***********************************************************************
+ *		StyleGetTokenByToken
+ ***********************************************************************
+ * One reference more to a token (none for the default style); returns
+ * the token.
+ */
+word
+StyleGetTokenByToken(optr oself, word token)
+{
+    MemHandle mh;
+    optr arr;
+
+    if (token == DEFAULT_STYLE_TOKEN)
+	return token;
+    ECCheckInstancePtr(oself);
+    arr = LockStyleArray(oself, &mh);
+    ElementArrayAddReference(arr, token);
+    VMDirty(mh);
+    VMUnlock(mh);
+    return token;
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECCheckCellAttrRefCount, ECCheckCellAttr
+ ***********************************************************************
+ * A warning above 50000 references, then the contents: not an unused
+ * element (the EC kernel fills those with 0xcc), the TextStyle, the
+ * pointsize, the justification and the border bits.
+ */
+void
+ECCheckCellAttrRefCount(const CellAttrs *attrs)
+{
+    if ((word) attrs->CA_refCount.REH_refCount.WAAH_low > 50000)
+	EC_WARNING(CELL_ATTR_REF_COUNT_ABOVE_50000);
+    ECCheckCellAttr(attrs);
+}
+
+static void
+ECCheckCellAttr(const CellAttrs *attrs)
+{
+    const byte *p = (const byte *) attrs + sizeof(RefElementHeader);
+    word i;
+
+    for (i = 0; i < sizeof(CellAttrs) - sizeof(RefElementHeader); i++)
+	if (p[i] != 0xcc)
+	    break;
+    EC_ERROR_IF(i == sizeof(CellAttrs) - sizeof(RefElementHeader),
+		EMPTY_CELL_ATTR_DATA);
+    EC_ERROR_IF(attrs->CA_style & ~0x7f, BAD_CELL_ATTR_DATA);
+    EC_ERROR_IF((word) (attrs->CA_pointsize >> 3) > MAX_POINT_SIZE,
+		BAD_CELL_ATTR_DATA);
+    /* (the asm's "not (Justification-1)": the CI_LOCKED bit fails too) */
+    EC_ERROR_IF(attrs->CA_info & ~(J_FULL), BAD_CELL_ATTR_DATA);
+    EC_ERROR_IF(attrs->CA_border & ~(CBI_OUTLINE | CBI_LEFT | CBI_TOP |
+				     CBI_RIGHT | CBI_BOTTOM),
+		BAD_CELL_ATTR_DATA);
+}
+#endif
+
+/***********************************************************************
+ *		StyleTokenChangeAttr
+ ***********************************************************************
+ * Call callback for every element of the style array (TRUE stops);
+ * *value goes from entry to entry (the asm's ax).
+ */
+typedef struct {
+    StyleTokenChangeCallback	*STCAD_callback;
+    void			*STCAD_data;
+    word			STCAD_value;
+    word			STCAD_dxData;
+} StyleTokenChangeAttrData;
+
+static Boolean _pascal
+StyleTokenChangeAttrCallback(void *element, void *enumData)
+{
+    StyleTokenChangeAttrData *d = enumData;
+
+    return d->STCAD_callback((CellAttrs *) element, d->STCAD_data,
+			     &d->STCAD_value, d->STCAD_dxData);
+}
+
+void
+StyleTokenChangeAttr(optr oself, StyleTokenChangeCallback *callback,
+		     void *data, word value, word dxData)
+{
+    MemHandle mh;
+    optr arr;
+    StyleTokenChangeAttrData d;
+
+    ECCheckInstancePtr(oself);
+    d.STCAD_callback = callback;
+    d.STCAD_data = data;
+    d.STCAD_value = value;
+    d.STCAD_dxData = dxData;
+    arr = LockStyleArray(oself, &mh);
+    (void) ChunkArrayEnum(arr, &d, StyleTokenChangeAttrCallback);
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		The public routines (ssheet.goh)
+ ***********************************************************************
+ * The asm's Spreadsheet*ByToken fell through to the Style* routines;
+ * here they take the instance pointer of the C API.
+ */
+word _pascal
+SpreadsheetGetTokenByStyle(SpreadsheetInstance *ssheet,
+			   const struct _CellAttrs *attrs)
+{
+    return StyleGetTokenByStyle(SpreadsheetOptrOfInst(ssheet), attrs);
+}
+
+void _pascal
+SpreadsheetDeleteStyleByToken(SpreadsheetInstance *ssheet, word token)
+{
+    StyleDeleteStyleByToken(SpreadsheetOptrOfInst(ssheet), token);
+}
+
+void _pascal
+SpreadsheetGetStyleByToken(SpreadsheetInstance *ssheet, word token,
+			   struct _CellAttrs *attrs)
+{
+    StyleGetStyleByToken(SpreadsheetOptrOfInst(ssheet), token, attrs);
+}
+
+word _pascal
+SpreadsheetGetAttrByToken(SpreadsheetInstance *ssheet, word token,
+			  word fieldOffset)
+{
+    return StyleGetAttrByToken(SpreadsheetOptrOfInst(ssheet), token,
+			       fieldOffset);
+}

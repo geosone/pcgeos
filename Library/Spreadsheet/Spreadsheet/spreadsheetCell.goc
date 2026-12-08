@@ -1,0 +1,313 @@
+/*
+ * spreadsheetCell.goc -- after spreadsheetCell.asm: making and deleting
+ * cells of the different types (empty, constant, text), their style
+ * tokens and the size of their data.  The cells are DB items of the
+ * document in DOS16 bytes (CellCommon, 12 bytes, then the data).
+ */
+@include "ssheetInt.goh"
+
+/* the high word (the DB group) of a DOS16 dword item reference: the
+ * asm tested only that ("tst CC_dependencies.segment") */
+#define ItemGroupOf(d)	((word) ((dword) (d) >> 16))
+
+/***********************************************************************
+ *		DeleteCell
+ ***********************************************************************
+ * Delete a cell's data and what goes with it (no redraw, no
+ * recalculation).  A cell with dependencies, a note or attributes other
+ * than its column's default becomes an empty cell instead.  *flags gets
+ * REF_CELL_FREED (freed) and REF_OTHER_ALLOC_OR_FREE (dependencies
+ * removed).  TRUE if the cell was really deleted.
+ */
+Boolean
+DeleteCell(optr oself, word row, word column, RangeEnumFlags *flags)
+{
+    CellCommon *cell;
+    word attrs;
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (!cell)
+	return FALSE;
+    if (ItemGroupOf(cell->CC_dependencies))
+	goto replaceWithEmptyCell;
+    if (ItemGroupOf(cell->CC_notes))
+	goto replaceWithEmptyCellNoDep;
+    /*
+     * The column's default attributes, not DEFAULT_STYLE_TOKEN: a cell
+     * made again would get those, so with them it can go completely.
+     */
+    attrs = ColumnGetDefaultAttrs(oself, column);
+    if (cell->CC_attrs != attrs)
+	goto replaceWithEmptyCellNoDep;
+    StyleDeleteStyleByToken(oself, attrs);
+    FormulaCellAddParserRemoveDependencies(oself, row, column, TRUE);
+    *flags |= REF_OTHER_ALLOC_OR_FREE;
+    SpreadsheetCellUnlock(cell);
+    SpreadsheetCellReplaceAll(oself, row, column, NULL, 0);
+    *flags |= REF_CELL_FREED;
+    return TRUE;
+
+replaceWithEmptyCellNoDep:
+    /*
+     * No dependents (the order of the checks); precedents only if it is
+     * a formula.
+     */
+    if (cell->CC_type != CT_FORMULA)
+	goto skipRemove;
+replaceWithEmptyCell:
+    /*
+     * The data goes, the cell stays as an empty cell with its
+     * dependency list.
+     */
+    FormulaCellAddParserRemoveDependencies(oself, row, column, TRUE);
+    *flags |= REF_OTHER_ALLOC_OR_FREE;
+skipRemove:
+    SpreadsheetCellUnlock(cell);
+    SpreadsheetCellResizeData(oself, row, column, 0);
+    cell = SpreadsheetCellLock(oself, row, column);
+    cell->CC_type = CT_EMPTY;
+    SpreadsheetCellDirty(cell);
+    SpreadsheetCellUnlock(cell);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GetCurCellAttrs
+ ***********************************************************************
+ * The style of a cell, or the one it would be made with (its column's
+ * default); *exists.  No reference counts change.
+ */
+word
+GetCurCellAttrs(optr oself, word row, word column, Boolean *exists)
+{
+    CellCommon *cell;
+    word attrs;
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (cell) {
+	attrs = cell->CC_attrs;
+	SpreadsheetCellUnlock(cell);
+	*exists = TRUE;
+	return attrs;
+    }
+    *exists = FALSE;
+    return ColumnGetDefaultAttrs(oself, column);
+}
+
+/***********************************************************************
+ *		CreateNewCellAttrs
+ ***********************************************************************
+ * The style token of a cell (*token): with attrs, the token of those
+ * (one reference more); without, the cell's current one, or for a new
+ * cell its column's default (one reference more).  TRUE if the cell
+ * exists.  A cell that exists keeps the reference of its old token: the
+ * caller deals with it when it replaces the cell.
+ */
+Boolean
+CreateNewCellAttrs(optr oself, word row, word column,
+		   const CellAttrs *attrs, word *token)
+{
+    CellCommon *cell;
+
+    cell = SpreadsheetCellLock(oself, row, column);
+    if (attrs) {
+	*token = StyleGetTokenByStyle(oself, attrs);
+	if (cell) {
+	    SpreadsheetCellUnlock(cell);
+	    return TRUE;
+	}
+	return FALSE;
+    }
+    if (cell) {
+	*token = cell->CC_attrs;
+	SpreadsheetCellUnlock(cell);
+	return TRUE;
+    }
+    *token = StyleGetTokenByToken(oself, ColumnGetDefaultAttrs(oself,
+							       column));
+    return FALSE;
+}
+
+/*
+ * The size of a cell type's structure before its data (the asm's
+ * cellHeadSizeTable, by CellType / 2); 0x8000: not made here.
+ */
+static const word cellHeadSizeTable[] = {
+    sizeof(CellText),				/* CT_TEXT */
+    sizeof(CellConstant) - sizeof(FloatNum),	/* CT_CONSTANT */
+    0x8000,					/* CT_FORMULA */
+    0x8000,					/* CT_NAME */
+    0x8000,					/* CT_CHART */
+    sizeof(CellEmpty),				/* CT_EMPTY */
+    0x8000					/* CT_DISPLAY_FORMULA */
+};
+
+/***********************************************************************
+ *		AllocCellCommon
+ ***********************************************************************
+ * Make (or replace) a cell of type with size bytes of data after its
+ * CellCommon; attrs NULL: the current attributes (the column's default
+ * for a new cell).  A cell that exists loses its dependencies and
+ * changes type, style and data.
+ */
+static void
+AllocCellCommon(optr oself, const CellAttrs *attrs, word row, word column,
+		CellType type, word size, const void *data)
+{
+    byte buf[sizeof(CellCommon) + (MAX_CELL_TEXT_LENGTH + 1) * sizeof(TCHAR)];
+    CellCommon *cc = (CellCommon *) buf;
+    byte *cell;
+    word token, old;
+
+    ECCheckInstancePtr(oself);
+#ifdef DO_DBCS
+    EC_ERROR_IF(type == CT_TEXT && (size & 1), CELL_DATA_STRING_ODDSIZE);
+#endif
+    if (!CreateNewCellAttrs(oself, row, column, attrs, &token)) {
+	/*
+	 * A new cell: no dependencies, notes or recalc flags (the asm
+	 * cleared only the group words of the item references).
+	 */
+	cc->CC_dependencies = 0;
+	cc->CC_notes = 0;
+	cc->CC_recalcFlags = 0;
+	cc->CC_attrs = token;
+	cc->CC_type = type;
+	EC_ERROR_IF(size > sizeof(buf) - sizeof(CellCommon),
+		    CELL_DATA_TOO_LARGE);
+	if (size)
+	    memcpy(buf + sizeof(CellCommon), data, size);
+	EC_ERROR_IF(cellHeadSizeTable[type / 2] == 0x8000,
+		    ILLEGAL_CELL_TYPE_FOR_ALLOC);
+	SpreadsheetCellReplaceAll(oself, row, column, buf,
+				  (word) (size + cellHeadSizeTable[type / 2]));
+	return;
+    }
+    /*
+     * The cell exists: its dependencies (dependents or precedents) go,
+     * the data is resized, then the new type, style and data.
+     */
+    FormulaCellAddParserRemoveDependencies(oself, row, column, TRUE);
+    EC_ERROR_IF(cellHeadSizeTable[type / 2] == 0x8000,
+		ILLEGAL_CELL_TYPE_FOR_ALLOC);
+    SpreadsheetCellResizeData(oself, row, column, size);
+    cell = SpreadsheetCellLock(oself, row, column);
+    old = ((CellCommon *) cell)->CC_attrs;
+    ((CellCommon *) cell)->CC_attrs = token;
+    ((CellCommon *) cell)->CC_type = type;
+    if (old != token)
+	StyleDeleteStyleByToken(oself, old);
+    if (size)
+	memcpy(cell + sizeof(CellCommon), data, size);
+    /* dirty even if the size did not change */
+    SpreadsheetCellDirty(cell);
+    SpreadsheetCellUnlock(cell);
+}
+
+/***********************************************************************
+ *		AllocEmptyCell
+ ***********************************************************************/
+void
+AllocEmptyCell(optr oself, word row, word column, const CellAttrs *attrs)
+{
+    AllocCellCommon(oself, attrs, row, column, CT_EMPTY, 0, NULL);
+}
+
+/***********************************************************************
+ *		AllocConstantCellFromText
+ ***********************************************************************
+ * A constant cell from text (length characters); TRUE (and no cell) if
+ * it is not a number.
+ */
+Boolean
+AllocConstantCellFromText(optr oself, const TCHAR *text, word length,
+			  word row, word column, const CellAttrs *attrs)
+{
+    FloatNum num;
+
+    if (FloatAsciiToFloat(FAF_STORE_NUMBER, length, (void *) text, &num))
+	return TRUE;
+    AllocCellCommon(oself, attrs, row, column, CT_CONSTANT,
+		    sizeof(FloatNum), &num);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PasteReplaceTabs
+ ***********************************************************************
+ * The tabs of a null-terminated string replaced (the font driver does
+ * not handle them).
+ */
+static void
+PasteReplaceTabs(TCHAR *text, TCHAR replacement)
+{
+    for (; *text; text++)
+	if (*text == C_TAB)
+	    *text = replacement;
+}
+
+/***********************************************************************
+ *		AllocTextCell
+ ***********************************************************************
+ * A text cell of text (null-terminated, length characters without the
+ * null), its tabs replaced by spaces.  The asm replaced them in the
+ * caller's string; here in the copy for the cell.
+ */
+void
+AllocTextCell(optr oself, const CellAttrs *attrs, word row, word column,
+	      const TCHAR *text, word length)
+{
+    TCHAR buf[MAX_CELL_TEXT_LENGTH + 1];
+
+    ECCheckInstancePtr(oself);
+    EC_ERROR_IF(length > MAX_CELL_TEXT_LENGTH, CELL_DATA_TOO_LARGE);
+    memcpy(buf, text, (length + 1) * sizeof(TCHAR));
+    buf[length] = 0;
+    PasteReplaceTabs(buf, C_SPACE);
+    AllocCellCommon(oself, attrs, row, column, CT_TEXT,
+		    (word) ((length + 1) * sizeof(TCHAR)), buf);
+}
+
+/***********************************************************************
+ *		AllocConstantCell
+ ***********************************************************************/
+void
+AllocConstantCell(optr oself, const CellAttrs *attrs, word row,
+		  word column, const FloatNum *value)
+{
+    AllocCellCommon(oself, attrs, row, column, CT_CONSTANT,
+		    sizeof(FloatNum), value);
+}
+
+/***********************************************************************
+ *		SpreadsheetCellResizeData
+ ***********************************************************************
+ * The data after the cell's CellCommon resized to dataSize bytes (an
+ * empty cell made first if there is none).
+ */
+void
+SpreadsheetCellResizeData(optr oself, word row, word column, word dataSize)
+{
+    void *cell;
+    word old;
+    sword change;
+    DBGroupAndItem item;
+
+    ECCheckInstancePtr(oself);
+    for (;;) {
+	cell = SpreadsheetCellLock(oself, row, column);
+	if (cell)
+	    break;
+	SpreadsheetCreateEmptyCell(oself, row, column);
+    }
+    old = (word) (LMemGetChunkSizePtr(cell) - sizeof(CellCommon));
+    SpreadsheetCellUnlock(cell);
+    item = SpreadsheetCellGetDBItem(oself, row, column);
+    change = (sword) (dataSize - old);
+    if (change > 0)
+	DBInsertAtUngrouped(SpreadsheetInstOf(oself)->SSI_cellParams.CFP_file,
+			    item, sizeof(CellCommon), (word) change);
+    else if (change < 0)
+	DBDeleteAtUngrouped(SpreadsheetInstOf(oself)->SSI_cellParams.CFP_file,
+			    item, sizeof(CellCommon), (word) -change);
+}
