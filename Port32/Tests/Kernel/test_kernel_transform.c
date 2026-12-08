@@ -4,7 +4,8 @@
  * graphicsTransformUtils.c, graphicsTransform.c, graphicsUtils.c).
  *
  *   - products, quotients, reciprocal, square root, sine, cosine,
- *     tangent, arc sine, DWFixed products and quotients;
+ *     tangent, arc sine, DWFixed products and quotients, polar to
+ *     cartesian (graphicsMathObscure.c);
  *   - translation, scale, rotation, set/apply/get, null, default and
  *     saved transformations, the matrix flags;
  *   - transforming and back, as words, WWFixed, DWFixed and dwords;
@@ -29,6 +30,27 @@ static int fails;
 #define XY(x, y)	(((dword) (word) (y) << 16) | (word) (x))
 #define NEAR(a, b, d)	((sdword) (a) - (sdword) (b) <= (d) && \
 			 (sdword) (b) - (sdword) (a) <= (d))
+
+/* GrPolarToCartesian: angle, distance -> x, y, worked out from the asm
+ * (GrFastSine/GrFastCosine with sinIntTable/sinFracTable, GrMulWWFixed
+ * truncating the magnitude, y negated) */
+static const WWFixedAsDWord polar[][4] = {
+	{ 0x00000000UL, 0x00640000UL, 0x00640000UL, 0x00000000UL },	/* 0 deg, r 100 */
+	{ 0x002d0000UL, 0x00640000UL, 0x0046b5f4UL, 0xffb94a0cUL },	/* 45 deg, r 100 */
+	{ 0x005a0000UL, 0x00640000UL, 0x00000000UL, 0xff9c0000UL },	/* 90 deg, r 100 */
+	{ 0x00b40000UL, 0x00640000UL, 0xff9c0000UL, 0x00000000UL },	/* 180 deg, r 100 */
+	{ 0x010e0000UL, 0x00640000UL, 0x00000000UL, 0x00640000UL },	/* 270 deg, r 100 */
+	{ 0xffd30000UL, 0x00640000UL, 0x0046b5f4UL, 0x0046b5f4UL },	/* -45 deg, r 100 */
+	{ 0xffa60000UL, 0x00320000UL, 0x00000000UL, 0x00320000UL },	/* -90 deg, r 50 */
+	{ 0x01950000UL, 0x00640000UL, 0x0046b5f4UL, 0xffb94a0cUL },	/* 405 deg, r 100 */
+	{ 0x02ee0000UL, 0x000a0000UL, 0x0008a908UL, 0xfffb0000UL },	/* 750 deg, r 10 */
+	{ 0x001e8000UL, 0x03e80000UL, 0x035da220UL, 0xfe047650UL },	/* 30.5 deg, r 1000 */
+	{ 0x007b4000UL, 0x004d8000UL, 0xffd581d9UL, 0xffbf300aUL },	/* 123.25 deg, r 77.5 */
+	{ 0x0167c000UL, 0x00c80000UL, 0x00c7fe70UL, 0x0000df70UL },	/* 359.75 deg, r 200 */
+	{ 0x003c0000UL, 0xff9c0000UL, 0xffce0000UL, 0x00569a50UL },	/* 60 deg, r -100 */
+	{ 0x0059c000UL, 0x012c0000UL, 0x00014f28UL, 0xfed40258UL },	/* 89.75 deg, r 300 */
+	{ 0x00000000UL, 0x00000000UL, 0x00000000UL, 0x00000000UL },	/* 0 deg, r 0 */
+};
 
 static GState *Peek(GStateHandle h)
 {
@@ -100,6 +122,17 @@ int main(void)
     wf.WWF_int = 3; wf.WWF_frac = 0;
     GrSDivDWFbyWWF(&c, &wf, &b);
     CHECK(b.DWF_int == 100000 && b.DWF_frac == 0x8000);
+    for (i = 0, bad = 0; i < (int) (sizeof polar / sizeof polar[0]); i++) {
+	WWFixedAsDWord px = 1, py = 1;
+
+	GrPolarToCartesian(polar[i][0], polar[i][1], &px, &py);
+	if (px != polar[i][2] || py != polar[i][3]) {
+	    bad++;
+	    printf("polar %d: %08lx %08lx\n", i, (unsigned long) px,
+		   (unsigned long) py);
+	}
+    }
+    CHECK(bad == 0);
 
     /* without a window */
     g = GrCreateState(0);

@@ -1,6 +1,6 @@
 /*
  * graphicsMathObscure.c -- after graphicsMathObscure.asm: GrMulDWFixed,
- * GrSDivDWFbyWWF, GrMulDDF.
+ * GrSDivDWFbyWWF, GrMulDDF, GrPolarToCartesian.
  */
 #include "graphicsInt.h"
 #include <stdint.h>
@@ -98,4 +98,19 @@ int64_t GrMulDDF(int64_t n, int64_t inv)
     MulU64(a, b, &hi, &lo);
     r = (lo >> 16) | (hi << 48);
     return ((n < 0) != (inv < 0)) ? -(int64_t) r : (int64_t) r;
+}
+
+/*
+ * GrPolarToCartesian: x = r * cos(theta), y = -r * sin(theta), the
+ * angle counterclockwise from the x axis and y growing downward (document
+ * coordinates).  As the asm: GrQuickSine/GrQuickCosine, the products
+ * truncated by GrMulWWFixed, y negated as a whole WWFixed.
+ */
+void GrPolarToCartesian(WWFixedAsDWord angle, WWFixedAsDWord distance,
+			WWFixedAsDWord *x, WWFixedAsDWord *y)
+{
+    WWFixedAsDWord yc = GrMulWWFixed(GrQuickSine(angle), distance);
+
+    *x = GrMulWWFixed(GrQuickCosine(angle), distance);
+    *y = (WWFixedAsDWord) (0 - yc);
 }

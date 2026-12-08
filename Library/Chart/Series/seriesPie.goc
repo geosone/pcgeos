@@ -1,0 +1,352 @@
+/*
+ * seriesPie.goc -- after seriesPie.asm: PieClass, one object per
+ * category of a pie chart: the wedge from the previous value's angle to
+ * this value's (fractions of the series' maximum on the FP stack),
+ * exploded wedges, the value and category labels around the pie, and
+ * the size of the labels for the pie's radius.
+ */
+@include "chartInt.goh"
+
+#define FUDGE_FACTOR			1	/* factor in some fudge... */
+#define CALC_TEXT_BOUNDS_FUDGE_FACTOR	4
+
+/* 360.0 (the asm's float360) */
+static const FloatNum float360 = {0, 0, 0, 0xB400, 0x4007};
+
+static void PieCheckExploded(SeriesDrawLocalVars *locals,
+			     CreateArcParams *params);
+static void PieCheckToDrawValue(optr oself, SeriesDrawLocalVars *locals);
+static void PieCheckToDrawLabel(optr oself, SeriesDrawLocalVars *locals);
+
+/***********************************************************************
+ *		ConvertAngle
+ ***********************************************************************
+ * Our angle (clockwise from 12 o'clock) to the graphics system's
+ * (counterclockwise from 3 o'clock).
+ */
+static word
+ConvertAngle(word angle)
+{
+    return (word) -(word) (angle - 90);
+}
+
+/***********************************************************************
+ *		PieGetAngle (the asm's getAngle)
+ ***********************************************************************
+ * The number on the FP stack (popped) times 360 as an angle in our
+ * coordinate system.
+ */
+static word
+PieGetAngle(void)
+{
+    FloatNum n = float360;
+
+    FloatPushNumber(&n);
+    FloatMultiply();
+    return ConvertAngle((word) FloatFloatToDword());
+}
+
+/***********************************************************************
+ *		PieRealize
+ ***********************************************************************
+ * MSG_CHART_OBJECT_REALIZE: after the superclass, the wedge of the
+ * current category (each object takes the next one): from the angle of
+ * the previous value to the current one's, both as fractions of the
+ * maximum.  An error value counts as the most recent good one (so the
+ * wedge is empty and drawn at the previous wedge's angle).
+ */
+@extern method PieClass, MSG_CHART_OBJECT_REALIZE
+{
+    PieVars *pv = &locals->SDLV_typeSpecific.TSV_pie;
+    optr group = UtilGetChartGroupOD(OptrToHandle(oself));
+    byte seriesNum;
+    word category, c, prevAngle, curAngle;
+    sword radius;
+    CreateArcParams p;
+    Color color;
+    SystemDrawMask mask;
+
+    (void) pself;
+    @callsuper();
+
+    /* push the series max value on the FP stack */
+    FloatPushNumber(&pv->PV_max);		/* FP: max */
+
+    /* get current value */
+    seriesNum = locals->SDLV_seriesNum;
+    category = locals->SDLV_categoryNum;
+
+    /*
+     * Unfortunately, if the current value is an error value, we need
+     * to search back for the most recent non-error value and use that
+     * (this way, the current value will be considered to be 0).
+     */
+    c = category;
+    for (;;) {
+	if (!@call group::MSG_CHART_GROUP_GET_VALUE(seriesNum, c))
+	    break;			/* FP: max cur */
+	c--;
+	if ((sword) c < 0) {
+	    Float0();			/* FP: max cur=0 */
+	    break;
+	}
+    }
+    FloatPick(2);
+    FloatDivide();			/* FP: max cur/max */
+
+    /*
+     * If category is zero, then previous value is zero, otherwise
+     * previous value is value of category-1
+     */
+    c = category;
+    for (;;) {
+	c--;
+	if ((sword) c < 0) {
+	    Float0();			/* FP: max cur/max prev=0 */
+	    break;
+	}
+	if (!@call group::MSG_CHART_GROUP_GET_VALUE(seriesNum, c))
+	    break;
+    }
+    FloatRot();				/* FP: cur/max prev max */
+    FloatDivide();			/* FP: cur/max prev/max */
+
+    /*
+     * (The asm once skipped the wedge when the current and previous
+     * values were the same, "if 0"'d: a changed value must redraw the
+     * empty wedge at the previous wedge's angle.)
+     *
+     * Take the average.
+     */
+    FloatDup();				/* FP: c/m p/m p/m */
+    FloatPick(3);			/* FP: c/m p/m p/m c/m */
+    FloatAdd();
+    FloatDivide2();			/* FP: c/m p/m avg */
+    FloatRollDown(3);			/* FP: avg c/m p/m */
+    prevAngle = PieGetAngle();
+    curAngle = PieGetAngle();
+
+    memset(&p, 0, sizeof(p));
+    SeriesSetCreateGrObjParams(&p.CAP_common, locals);
+    p.CAP_startAngle.WWF_int = (sword) curAngle;
+    p.CAP_startAngle.WWF_frac = 0;
+    p.CAP_endAngle.WWF_int = (sword) prevAngle;
+    p.CAP_endAngle.WWF_frac = 0;
+    pv->PV_midAngle = PieGetAngle();	/* midpoint angle */
+
+    /* calculate bounding box */
+    radius = (sword) pv->PV_radius;
+    p.CAP_common.CGOP_position.P_x = (sword) (word) (pv->PV_center.P_x -
+						     radius);
+    p.CAP_common.CGOP_position.P_y = (sword) (word) (pv->PV_center.P_y -
+						     radius);
+    p.CAP_common.CGOP_size.P_x = (sword) (word) (radius << 1);
+    p.CAP_common.CGOP_size.P_y = (sword) (word) (radius << 1);
+    pv->PV_arcParams.AP_bottom = p.CAP_common.CGOP_position.P_y;
+
+    /* check for exploded, etc */
+    PieCheckExploded(locals, &p);
+
+    /* create the arc object */
+    SeriesGetAreaAttributes(locals, &color, &mask);
+    p.CAP_common.CGOP_areaColor = color;
+    p.CAP_common.CGOP_areaMask = mask;
+    p.CAP_common.CGOP_flags = CGOF_AREA_MASK | CGOF_AREA_COLOR;
+
+    /* set move/resize locks */
+    p.CAP_common.CGOP_locks = STANDARD_CHART_GROBJ_LOCKS;
+    ChartObjectDualGetGrObj(oself, CODT_PICTURE);
+    ChartObjectCreateOrUpdateArc(oself, &p);
+    ChartObjectDualSetGrObj(oself, CODT_PICTURE);
+
+    /* see if want to draw values, a label */
+    PieCheckToDrawValue(oself, locals);
+    PieCheckToDrawLabel(oself, locals);
+
+    locals->SDLV_categoryNum++;
+}
+
+/***********************************************************************
+ *		NormalizeAngle
+ ***********************************************************************
+ * The angle into 0 .. 359.
+ */
+static word
+NormalizeAngle(word angle)
+{
+    sword a = (sword) angle;
+
+    a = (sword) (a - 360);
+    do {
+	a = (sword) (a + 360);
+    } while (a < 0);
+    a = (sword) (a + 360);
+    do {
+	a = (sword) (a - 360);
+    } while (a >= 360);
+    return (word) a;
+}
+
+/***********************************************************************
+ *		ComputeTextPosition
+ ***********************************************************************
+ * Where a label of the wedge goes: just outside the pie at the wedge's
+ * middle angle, anchored on the side facing the pie.
+ */
+static void
+ComputeTextPosition(SeriesDrawLocalVars *locals, sword *x, sword *y,
+		    TextAnchorType *anchor)
+{
+    PieVars *pv = &locals->SDLV_typeSpecific.TSV_pie;
+    word angle;
+    TextAnchorType a;
+    WWFixedAsDWord px, py;
+
+    angle = NormalizeAngle(pv->PV_midAngle);
+
+    /* from the midpoint angle, determine the best anchor position */
+    if (angle < 23)
+	a = TAT_LEFT;
+    else if (angle < 68)
+	a = TAT_BOTTOM_LEFT;
+    else if (angle < 113)
+	a = TAT_BOTTOM;
+    else if (angle < 158)
+	a = TAT_BOTTOM_RIGHT;
+    else if (angle < 203)
+	a = TAT_RIGHT;
+    else if (angle < 248)
+	a = TAT_TOP_RIGHT;
+    else if (angle < 293)
+	a = TAT_TOP;
+    else if (angle < 338)
+	a = TAT_TOP_LEFT;
+    else
+	a = TAT_LEFT;
+
+    GrPolarToCartesian((WWFixedAsDWord) ((dword) angle << 16),
+		       (WWFixedAsDWord) ((dword) (word) (pv->PV_radius +
+							 FUDGE_FACTOR) << 16),
+		       &px, &py);
+    *x = (sword) (word) (IntegerOf(px) + pv->PV_center.P_x);
+    *y = (sword) (word) (IntegerOf(py) + pv->PV_center.P_y);
+    *anchor = a;
+}
+
+/***********************************************************************
+ *		PieCheckToDrawLabel
+ ***********************************************************************
+ * CF_CATEGORY_TITLES: the category's title next to the wedge.
+ */
+static void
+PieCheckToDrawLabel(optr oself, SeriesDrawLocalVars *locals)
+{
+    sword x, y;
+    TextAnchorType anchor;
+
+    if (!(locals->SDLV_flags & CF_CATEGORY_TITLES))
+	return;
+    ComputeTextPosition(locals, &x, &y, &anchor);
+    DualDrawSeriesOrCategoryTitle(oself, locals, x, y, anchor);
+}
+
+/***********************************************************************
+ *		PieCheckToDrawValue
+ ***********************************************************************
+ * CF_VALUES: the value next to the wedge.
+ */
+static void
+PieCheckToDrawValue(optr oself, SeriesDrawLocalVars *locals)
+{
+    sword x, y;
+    TextAnchorType anchor;
+
+    if (!(locals->SDLV_flags & CF_VALUES))
+	return;
+    ComputeTextPosition(locals, &x, &y, &anchor);
+    SeriesGetValueText(oself, locals);
+    ChartObjectDualGetGrObj(oself, CODT_TEXT);
+    SeriesCreateOrUpdateText(oself, locals, x, y, anchor);
+    ChartObjectDualSetGrObj(oself, CODT_TEXT);
+}
+
+/***********************************************************************
+ *		PieCheckExploded
+ ***********************************************************************
+ * An exploded wedge (all of CPV_ALL_EXPLODED, the first of
+ * CPV_ONE_EXPLODED) moves out along its middle angle.
+ */
+static void
+PieCheckExploded(SeriesDrawLocalVars *locals, CreateArcParams *params)
+{
+    PieVars *pv = &locals->SDLV_typeSpecific.TSV_pie;
+    WWFixedAsDWord px, py;
+
+    if (locals->SDLV_variation != CPV_ALL_EXPLODED) {
+	if (locals->SDLV_variation != CPV_ONE_EXPLODED)
+	    return;
+	if (locals->SDLV_categoryNum != 0)
+	    return;
+    }
+    GrPolarToCartesian((WWFixedAsDWord) ((dword) pv->PV_midAngle << 16),
+		       (WWFixedAsDWord) ((dword) pv->PV_explode << 16),
+		       &px, &py);
+    params->CAP_common.CGOP_position.P_x =
+	(sword) (word) (params->CAP_common.CGOP_position.P_x +
+			IntegerOf(px));
+    params->CAP_common.CGOP_position.P_y =
+	(sword) (word) (params->CAP_common.CGOP_position.P_y +
+			IntegerOf(py));
+}
+
+/***********************************************************************
+ *		PieGetMaxTextBounds
+ ***********************************************************************
+ * MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE: the size of the category's title
+ * (or value) plus a fudge, if larger than the maximum so far; the next
+ * category for the next pie object.  No text: 0, 0 (the maximum so far
+ * is dropped, as the asm did).
+ */
+@extern method PieClass, MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE
+{
+    MemHandle chartBlock = OptrToHandle(oself);
+    word categoryNum = params->CMTSP_number;
+    sword maxWidth = (sword) params->CMTSP_width;
+    sword maxHeight = (sword) params->CMTSP_height;
+    TCHAR text[MAX_CHART_TEXT_LENGTH + 1];
+    ChartType type;
+    ChartVariationByte variation;
+    ChartFlags flags;
+    word width = 0, height = 0;
+    Boolean haveText = FALSE;
+
+    (void) pself;
+    text[0] = 0;
+    UtilGetChartAttributes(chartBlock, &type, &variation, &flags);
+    if (flags & CF_CATEGORY_TITLES) {
+	@call UtilGetChartGroupOD(chartBlock)::
+	    MSG_CHART_GROUP_GET_CATEGORY_TITLE(categoryNum, text);
+	haveText = TRUE;
+    } else if (flags & CF_VALUES) {
+	(void) SeriesGetValueTextCommon(chartBlock, 0, categoryNum, text,
+					flags);
+	haveText = TRUE;
+    }
+
+    /*
+     * If there's really no text there, then just return zero (XXX:
+     * maybe UtilGetTextSize should do this).
+     */
+    if (haveText && text[0] != 0) {
+	UtilGetTextSize(oself, text, &width, &height);
+	width = (word) (width + CALC_TEXT_BOUNDS_FUDGE_FACTOR);
+	height = (word) (height + CALC_TEXT_BOUNDS_FUDGE_FACTOR);
+	if ((sword) width < maxWidth)
+	    width = (word) maxWidth;
+	if ((sword) height < maxHeight)
+	    height = (word) maxHeight;
+    }
+    params->CMTSP_width = width;
+    params->CMTSP_height = height;
+    params->CMTSP_number++;
+}

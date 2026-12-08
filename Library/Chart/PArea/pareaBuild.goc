@@ -1,0 +1,254 @@
+/*
+ * pareaBuild.goc -- after pareaBuild.asm: building the plot area: it
+ * creates, removes, swaps and sets up its axes for the chart type.
+ * (PZ_PCGEOS is not built: BCF_AXIS_ROTATE swaps the axes.)
+ */
+@include "chartInt.goh"
+#include <stddef.h>
+
+typedef void PlotAreaRoutine(optr parea);
+
+static void InitializeAxes(optr parea, ChartType type);
+static PlotAreaRoutine ErrorStub;
+static void SetHorizontalAndVertical(optr parea);
+static PlotAreaRoutine InitializeNormalAxes;
+static PlotAreaRoutine InitializeBar;
+static PlotAreaRoutine InitializeScatter;
+static PlotAreaRoutine CreateNormalAxes;
+static PlotAreaRoutine CreateBar;
+static PlotAreaRoutine CreateScatter;
+static PlotAreaRoutine CreatePie;
+static void CreateCategoryAxis(optr parea, word fieldOffset);
+static void CreateValueAxis(optr parea, word fieldOffset);
+static void CreateAxisCommon(optr parea, word fieldOffset,
+			     ClassStruct *class);
+static void PlotAreaSetRelatedAndOther(optr parea);
+
+/* the axes of each chart type (indexed by ChartType / 2) */
+static PlotAreaRoutine * const CreateAxisTable[] = {
+    CreateNormalAxes,		/* column */
+    CreateBar,			/* bar */
+    CreateNormalAxes,		/* line */
+    CreateNormalAxes,		/* area */
+    CreateScatter,
+    CreatePie,
+    CreateNormalAxes		/* high-low */
+};
+
+static PlotAreaRoutine * const PlotAreaInitializeTable[] = {
+    InitializeNormalAxes,
+    InitializeBar,
+    InitializeNormalAxes,
+    InitializeNormalAxes,
+    InitializeScatter,
+    ErrorStub,
+    InitializeNormalAxes
+};
+
+#define PAREA_X_AXIS	((word) offsetof(PlotAreaInstance, PAI_xAxis))
+#define PAREA_Y_AXIS	((word) offsetof(PlotAreaInstance, PAI_yAxis))
+
+/* the axis of the plot area's chart block at that field */
+#define PAreaAxis(pa, field) \
+	ConstructOptr(OptrToHandle(pa), PlotAreaInstOf(pa)->field)
+
+/*
+ * MSG_CHART_OBJECT_BUILD: remove the axes if asked to, create those of
+ * the chart type if there are none, or swap them if the axes rotate;
+ * set them up; then the superclass.
+ */
+@extern method PlotAreaClass, MSG_CHART_OBJECT_BUILD
+{
+    ECCheckChartType(type);
+    ECCheckFlags(bcf, BCF_CHART_TYPE | BCF_CHART_VARIATION |
+		 BCF_AXIS_REMOVE | BCF_AXIS_ROTATE | BCF_DATA |
+		 BCF_GROUP_FLAGS | BCF_GRID_FLAGS | BCF_LEGEND_PICTURE |
+		 BCF_LEGEND_REMOVE | BCF_CHART_VARIATION_ATTR |
+		 BCF_SERIES_COUNT | BCF_CATEGORY_COUNT);
+
+    /* should the current axes go? */
+    if (bcf & BCF_AXIS_REMOVE) {
+	(void) DerefChartObject(oself);
+	UtilDetachAndKill(oself, PAREA_X_AXIS);
+	(void) DerefChartObject(oself);
+	UtilDetachAndKill(oself, PAREA_Y_AXIS);
+    }
+
+    pself = (PlotAreaInstance *) DerefChartObject(oself);
+    if (!pself->PAI_yAxis) {
+	ECCheckChartType(type);
+	CreateAxisTable[type >> 1](oself);
+    } else if (bcf & BCF_AXIS_ROTATE) {
+	/* swap the axes; their geometry is invalid */
+	struct {
+	    ChartObjectState	flags;
+	    word		notFirst;
+	} mi = { COS_IMAGE_INVALID | COS_GEOMETRY_INVALID, 0 };
+	ChunkHandle x;
+
+	UtilCallAxes(OptrToHandle(oself),
+		     &CHART_MESSAGE_NO_REPLY(MSG_CHART_OBJECT_MARK_INVALID,
+					     &mi));
+	pself = (PlotAreaInstance *) DerefChartObject(oself);
+	x = pself->PAI_xAxis;
+	pself->PAI_xAxis = pself->PAI_yAxis;
+	pself->PAI_yAxis = x;
+    }
+    InitializeAxes(oself, type);
+    return @callsuper();
+}
+
+/*
+ * InitializeAxes: set up the axes of the chart type (none for a pie):
+ * series, orientation, which crosses which.
+ */
+static void
+InitializeAxes(optr parea, ChartType type)
+{
+    if (type == CT_PIE) {
+	return;
+    }
+    (void) DerefChartObject(parea);
+    ECCheckChartType(type);
+    PlotAreaInitializeTable[type >> 1](parea);
+    SetHorizontalAndVertical(parea);
+    PlotAreaSetRelatedAndOther(parea);
+}
+
+/* (a pie has no axes) */
+static void
+ErrorStub(optr parea)
+{
+    (void) parea;
+    EC_ERROR(ILLEGAL_CHART_TYPE);
+}
+
+/*
+ * SetHorizontalAndVertical: the Y axis vertical, the X axis not.
+ */
+static void
+SetHorizontalAndVertical(optr parea)
+{
+    optr xAxis, yAxis;
+
+    (void) DerefChartObject(parea);
+    xAxis = PAreaAxis(parea, PAI_xAxis);
+    yAxis = PAreaAxis(parea, PAI_yAxis);
+    (void) @call yAxis::MSG_AXIS_SET_ATTRIBUTES(AA_VERTICAL, 0);
+    (void) @call xAxis::MSG_AXIS_SET_ATTRIBUTES(0, AA_VERTICAL);
+}
+
+/*
+ * InitializeNormalAxes: the value (Y) axis covers all series (column,
+ * line, area, high-low).
+ */
+static void
+InitializeNormalAxes(optr parea)
+{
+    @call PAreaAxis(parea, PAI_yAxis)::MSG_VALUE_AXIS_SET_SERIES(0,
+							MAX_SERIES_COUNT);
+}
+
+/*
+ * InitializeBar: the value (X) axis covers all series.
+ */
+static void
+InitializeBar(optr parea)
+{
+    @call PAreaAxis(parea, PAI_xAxis)::MSG_VALUE_AXIS_SET_SERIES(0,
+							MAX_SERIES_COUNT);
+}
+
+/*
+ * InitializeScatter: the X axis covers the first series, the Y axis
+ * the others.
+ */
+static void
+InitializeScatter(optr parea)
+{
+    @call PAreaAxis(parea, PAI_xAxis)::MSG_VALUE_AXIS_SET_SERIES(0, 0);
+    @call PAreaAxis(parea, PAI_yAxis)::MSG_VALUE_AXIS_SET_SERIES(1,
+							MAX_SERIES_COUNT);
+}
+
+/*
+ * CreateNormalAxes: a horizontal category axis and a vertical value
+ * axis.
+ */
+static void
+CreateNormalAxes(optr parea)
+{
+    CreateCategoryAxis(parea, PAREA_X_AXIS);
+    CreateValueAxis(parea, PAREA_Y_AXIS);
+}
+
+/*
+ * CreateBar: a vertical category axis and a horizontal value axis.
+ */
+static void
+CreateBar(optr parea)
+{
+    CreateCategoryAxis(parea, PAREA_Y_AXIS);
+    CreateValueAxis(parea, PAREA_X_AXIS);
+}
+
+/*
+ * CreateScatter: two value axes (the X axis for the first series, the
+ * Y axis for the rest).
+ */
+static void
+CreateScatter(optr parea)
+{
+    CreateValueAxis(parea, PAREA_X_AXIS);
+    CreateValueAxis(parea, PAREA_Y_AXIS);
+}
+
+/* CreatePie: no axes for a pie */
+static void
+CreatePie(optr parea)
+{
+    (void) parea;
+}
+
+/* CreateCategoryAxis / CreateValueAxis: an axis into that field */
+static void
+CreateCategoryAxis(optr parea, word fieldOffset)
+{
+    CreateAxisCommon(parea, fieldOffset, (ClassStruct *) &CategoryAxisClass);
+}
+
+static void
+CreateValueAxis(optr parea, word fieldOffset)
+{
+    CreateAxisCommon(parea, fieldOffset, (ClassStruct *) &ValueAxisClass);
+}
+
+/*
+ * CreateAxisCommon: a new axis of class in the chart block, its chunk
+ * handle stored at fieldOffset in the plot area, added as the last
+ * child.
+ */
+static void
+CreateAxisCommon(optr parea, word fieldOffset, ClassStruct *class)
+{
+    optr axis = ObjInstantiate(OptrToHandle(parea), class);
+
+    *ChartObjectFieldPtr(parea, ChunkHandle, fieldOffset) =
+	OptrToChunk(axis);
+    ChartCompAddChild(parea, axis, CCO_LAST << CCF_REFERENCE_OFFSET);
+}
+
+/*
+ * PlotAreaSetRelatedAndOther: each axis is the other's related axis.
+ */
+static void
+PlotAreaSetRelatedAndOther(optr parea)
+{
+    optr xAxis, yAxis;
+
+    (void) DerefChartObject(parea);
+    xAxis = PAreaAxis(parea, PAI_xAxis);
+    yAxis = PAreaAxis(parea, PAI_yAxis);
+    @call xAxis::MSG_AXIS_SET_RELATED_AXIS(OptrToChunk(yAxis), 0);
+    @call yAxis::MSG_AXIS_SET_RELATED_AXIS(OptrToChunk(xAxis), 0);
+}

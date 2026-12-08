@@ -1,0 +1,272 @@
+/*
+ * legendGeometry.goc -- after legendGeometry.asm: the legend's geometry:
+ * the size of its items (a minimum picture, or the size of the series'
+ * or category's title), the margins of the legend and its pairs, equal
+ * widths of the items of a pair (and of all pairs of a vertical
+ * legend), and invalidating all items together.
+ *
+ * The asm's callbacks of LegendProcessChildren passed the width in bp
+ * (and the comp type in cl) from child to child: here a LegendWidthData
+ * / LegendMarginsData through cbData.
+ */
+@include "chartInt.goh"
+
+typedef struct {
+    sword	LWD_width;		/* the asm's bp */
+} LegendWidthData;
+
+typedef struct {
+    ChartCompType LMD_compType;		/* the asm's cl */
+} LegendMarginsData;
+
+static void LegendItemGetText(optr oself, TCHAR *buffer);
+static void LegendSetMargins(optr oself);
+static ChartChildCallback LegendGetMaxPairWidthCB;
+static ChartChildCallback LegendGetMaxItemWidthCB;
+static ChartChildCallback LegendSetItemWidthCB;
+static ChartChildCallback LegendSetPairWidthCB;
+static ChartChildCallback LegendSetMarginsCB;
+
+/***********************************************************************
+ *		LegendItemRecalcSize
+ ***********************************************************************
+ * MSG_CHART_OBJECT_RECALC_SIZE of a legend item: at least
+ * LEGEND_ITEM_MIN_WIDTH x LEGEND_ITEM_MIN_HEIGHT, a text item the size
+ * of its text.
+ *
+ * TEXT: we can't just query the grobj text object, because 1) there may
+ * not be one yet, 2) the text may have changed since it was set.  (A
+ * design problem -- grobj objects should be created BEFORE doing
+ * geometry -- but fixing it would be a major overhaul, for minor
+ * benefit.)
+ */
+@extern method LegendItemClass, MSG_CHART_OBJECT_RECALC_SIZE
+{
+    TCHAR text[MAX_CHART_TEXT_LENGTH + 1];
+
+    if (pself->LII_type != LIT_TEXT) {
+	width = LEGEND_ITEM_MIN_WIDTH;
+	height = LEGEND_ITEM_MIN_HEIGHT;
+    } else {
+	LegendItemGetText(oself, text);
+	UtilGetTextSize(oself, text, &width, &height);
+	if ((sword) width < LEGEND_ITEM_MIN_WIDTH)
+	    width = LEGEND_ITEM_MIN_WIDTH;
+	if ((sword) height < LEGEND_ITEM_MIN_HEIGHT)
+	    height = LEGEND_ITEM_MIN_HEIGHT;
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		LegendItemGetText
+ ***********************************************************************
+ * The title of the item's pair (by the pair's place in the legend):
+ * the series' (CF_SINGLE_SERIES: category's) title into buffer.
+ */
+static void
+LegendItemGetText(optr oself, TCHAR *buffer)
+{
+    MemHandle chartBlock = OptrToHandle(oself);
+    ChunkHandle pair, legend;
+    optr found;
+    word position = 0;
+    ChartType type;
+    ChartVariationByte variation;
+    ChartFlags flags;
+    optr group;
+
+    /* find out the # of this object's parent in ITS parent's list */
+    pair = @call oself::MSG_CHART_OBJECT_FIND_PARENT();
+    legend = @call ConstructOptr(chartBlock, pair)::
+	MSG_CHART_OBJECT_FIND_PARENT();
+    (void) ChartCompFindChild(ConstructOptr(chartBlock, legend),
+			      ConstructOptr(chartBlock, pair), &found,
+			      &position);
+
+    UtilGetChartAttributes(chartBlock, &type, &variation, &flags);
+    group = UtilGetChartGroupOD(chartBlock);
+    if (flags & CF_SINGLE_SERIES)
+	@call group::MSG_CHART_GROUP_GET_CATEGORY_TITLE(position, buffer);
+    else
+	@call group::MSG_CHART_GROUP_GET_SERIES_TITLE(position, buffer);
+}
+
+/***********************************************************************
+ *		LegendRecalcSize
+ ***********************************************************************
+ * MSG_CHART_OBJECT_RECALC_SIZE of the legend: margins, the superclass'
+ * geometry, then the items of each pair the same width, and in a
+ * vertical legend all pairs as wide as the widest.
+ */
+@extern method LegendClass, MSG_CHART_OBJECT_RECALC_SIZE
+{
+    SizeAsDWord size;
+    LegendWidthData d;
+
+    (void) pself;
+    LegendSetMargins(oself);
+    size = @callsuper();		/* bounds to return to caller */
+
+    d.LWD_width = 0;			/* initial max width */
+    (void) LegendProcessChildren(oself, LegendGetMaxPairWidthCB, &d);
+
+    /* for vertical legends, make all pairs the same width */
+    if (((LegendInstance *) DerefChartObject(oself))->CCI_compType ==
+	CCT_VERTICAL)
+	(void) LegendProcessChildren(oself, LegendSetPairWidthCB, &d);
+    return size;
+}
+
+/***********************************************************************
+ *		LegendGetMaxPairWidthCB
+ ***********************************************************************
+ * The width of the pair (its widest item plus its margins; the items
+ * set to the same width meanwhile), the maximum of it and the previous
+ * pairs' into cbData.
+ */
+static Boolean
+LegendGetMaxPairWidthCB(optr parent, optr child, void *cbData)
+{
+    LegendWidthData *d = cbData;
+    sword soFar = d->LWD_width;		/* max so far */
+    LegendWidthData items;
+    LegendPairInstance *lp;
+
+    (void) parent;
+    /*
+     * Get the max item width.  While we're at it, set both items to
+     * the same width.
+     */
+    items.LWD_width = 0;
+    (void) LegendProcessChildren(child, LegendGetMaxItemWidthCB, &items);
+    (void) LegendProcessChildren(child, LegendSetItemWidthCB, &items);
+
+    /* add this pair's left/right margins to the returned width */
+    lp = (LegendPairInstance *) DerefChartObject(child);
+    items.LWD_width = (sword) (word) (items.LWD_width +
+				      lp->CCI_margin.R_left);
+    items.LWD_width = (sword) (word) (items.LWD_width +
+				      lp->CCI_margin.R_right);
+    d->LWD_width = items.LWD_width;
+    if (d->LWD_width < soFar)
+	d->LWD_width = soFar;		/* return the max */
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LegendGetMaxItemWidthCB, LegendSetItemWidthCB
+ ***********************************************************************/
+static Boolean
+LegendGetMaxItemWidthCB(optr parent, optr child, void *cbData)
+{
+    LegendWidthData *d = cbData;
+    ChartObjectInstance *co = DerefChartObject(child);
+
+    (void) parent;
+    if (d->LWD_width < co->COI_size.P_x)
+	d->LWD_width = co->COI_size.P_x;
+    return FALSE;
+}
+
+static Boolean
+LegendSetItemWidthCB(optr parent, optr child, void *cbData)
+{
+    LegendWidthData *d = cbData;
+
+    (void) parent;
+    DerefChartObject(child)->COI_size.P_x = d->LWD_width;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LegendSetPairWidthCB
+ ***********************************************************************
+ * The pair as wide as cbData, its items that less its margins.  (As in
+ * the asm, the width left for the next pairs is that lesser width; the
+ * pairs of a vertical legend have no left/right margins.)
+ */
+static Boolean
+LegendSetPairWidthCB(optr parent, optr child, void *cbData)
+{
+    LegendWidthData *d = cbData;
+    LegendPairInstance *lp;
+
+    (void) parent;
+    lp = (LegendPairInstance *) DerefChartObject(child);
+    lp->COI_size.P_x = d->LWD_width;
+    d->LWD_width = (sword) (word) (d->LWD_width - lp->CCI_margin.R_left);
+    d->LWD_width = (sword) (word) (d->LWD_width - lp->CCI_margin.R_right);
+    (void) LegendProcessChildren(child, LegendSetItemWidthCB, d);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LegendSetMargins
+ ***********************************************************************
+ * A vertical legend gets left and right margins to separate it from
+ * the rest of the chart, a horizontal one top and bottom margins; then
+ * the pairs.
+ */
+static void
+LegendSetMargins(optr oself)
+{
+    LegendInstance *l = (LegendInstance *) LMemDeref(oself);
+    LegendMarginsData d;
+
+    d.LMD_compType = l->CCI_compType;
+    if (d.LMD_compType == CCT_VERTICAL) {
+	l->CCI_margin.R_left = LEGEND_HORIZONTAL_MARGIN;
+	l->CCI_margin.R_right = LEGEND_HORIZONTAL_MARGIN;
+    } else {
+	l->CCI_margin.R_top = LEGEND_VERTICAL_MARGIN * 2;
+	l->CCI_margin.R_bottom = LEGEND_VERTICAL_MARGIN;
+    }
+    (void) LegendProcessChildren(oself, LegendSetMarginsCB, &d);
+}
+
+/***********************************************************************
+ *		LegendSetMarginsCB
+ ***********************************************************************
+ * The margins of a pair: left/right in a horizontal legend, top/bottom
+ * in a vertical one.
+ */
+static Boolean
+LegendSetMarginsCB(optr parent, optr child, void *cbData)
+{
+    LegendMarginsData *d = cbData;
+    LegendPairInstance *lp;
+
+    (void) parent;
+    lp = (LegendPairInstance *) DerefChartObject(child);
+    if (d->LMD_compType == CCT_VERTICAL) {
+	lp->CCI_margin.R_top = LEGEND_VERTICAL_MARGIN / 2;
+	lp->CCI_margin.R_bottom = LEGEND_VERTICAL_MARGIN / 2;
+	lp->CCI_margin.R_right = 0;
+	lp->CCI_margin.R_left = 0;
+    } else {
+	/* each LegendPair of a HORIZONTAL legend */
+	lp->CCI_margin.R_left = LEGEND_HORIZONTAL_MARGIN / 2;
+	lp->CCI_margin.R_right = LEGEND_HORIZONTAL_MARGIN / 2;
+	lp->CCI_margin.R_top = 0;
+	lp->CCI_margin.R_bottom = 0;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LegendMarkInvalid
+ ***********************************************************************
+ * MSG_CHART_OBJECT_MARK_INVALID: COS_IMAGE_PATH means a child marked
+ * its image invalid; if one legend item is realized, all must be, so
+ * mark the whole tree.
+ */
+@extern method LegendClass, MSG_CHART_OBJECT_MARK_INVALID
+{
+    (void) pself;
+    (void) @callsuper();
+    if (flags & COS_IMAGE_PATH)
+	(void) @call oself::MSG_CHART_OBJECT_MARK_TREE_INVALID(
+		COS_IMAGE_INVALID, notFirst);
+    return notFirst;
+}

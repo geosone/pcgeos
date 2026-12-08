@@ -3512,6 +3512,11 @@ ctest `kernel.gstate` checks:
   `graphicsTables.c`), with its step in the last degree; the arc sine
   searches the table and mirrors only the integer part in the other
   quadrants, as the asm.
+- `GrPolarToCartesian` (`graphicsMathObscure.c`; the C prototype is
+  Port32 only, the 16-bit `graphics.h` had none) gives
+  `x = GrMulWWFixed(cos, r)` and `y = -GrMulWWFixed(sin, r)` with the
+  quick sine and cosine above (angle counterclockwise from the x axis,
+  y growing downward), as the asm.
 
 **Transformations** (`graphicsTransformUtils.c`, `graphicsTransform.c`,
 `graphicsUtils.c`):
@@ -3540,7 +3545,8 @@ ctest `kernel.gstate` checks:
   move goes through the 2x2 part only.
 
 ctest `kernel.transform` checks the math (products, quotients, square
-roots, sine, cosine, tangent, arc sine, `DWFixed`), every transformation
+roots, sine, cosine, tangent, arc sine, `DWFixed`, polar to
+cartesian against values worked out from the asm), every transformation
 and its flags, there and back in words, `WWFixed`, `DWFixed` and
 dwords, the pen, saved and default matrices, and a window's matrix and
 position.
@@ -10912,7 +10918,10 @@ geodes unloaded); the map control in export mode.
 - **Data compatibility, per structure:** objects use the Port32 layout
   (relocated by the object system; the draw-order links `GOI_drawLink`,
   `GOI_reverseLink`, `GBI_drawComp`, `GBI_reverseComp`, `GI_drawHead`
-  carry `@reloc`); the attribute element arrays have the kernel's element
+  carry `@reloc`, and so do the outputs in `ATTR_GO_ACTION_NOTIFICATION`
+  and `ATTR_GB_ACTION_NOTIFICATION`, which esp relocated from their
+  type; the object gets `OCF_VARDATA_RELOC` when the output is set);
+  the attribute element arrays have the kernel's element
   header and then the GrObj fields in DOS16 order; the transfer format
   (`GrObjTransferBlockHeader`, object transforms, defining data, the
   arc's `ArcBasicInit` with its word close type) is DOS16 packed; class
@@ -10982,6 +10991,88 @@ and text guardians; the document closed and reopened; styles;
 controller notifications. Not covered: align to grid (needs a ruler),
 impex export/import, custom duplicate, paste inside, quick transfer,
 the transfer bytes, named styles, mouse rotate/resize.
+
+## 13bp. The chart library (`Library/Chart`)
+
+All modules are C; `chart.geo` builds without warnings on amd64 and
+i686, and its imports all bind to the kernel, ui, math, text, grobj and
+spline (no libc: `strcpy` became `LocalStringSize` + `memcpy`).
+
+- **Where:** one `.goc` per asm file beside it in `Axis/`, `CBody/`,
+  `CComp/`, `CGrObj/`, `CGroup/`, `CObject/`, `Legend/`, `PArea/`,
+  `Series/`, `SGroup/`, `Title/`, `UI/` and `Utils/` (110 files). Each
+  module with classes has a manager (`<module>Manager.goc`) with the
+  `@classdecl`s and the generated `@extern method` lines of its classes
+  (the `MSG_CHART_OBJECT_REALIZE` handlers of the SeriesGroup and the
+  Legend classes are in `Series/`, as in the asm). No C files: `Main/`,
+  `axisSpider`, `seriesSpider` (`SPIDER_CHART` is PIZZA only),
+  `axisMisc`, `axisTicks`, `utilsTextObject`, `titleMessages` (not
+  assembled) and the empty files. The chart template (`ChartUI`), the
+  strings and the controllers' objects come from `UI/uiManager.ui`
+  through `uic -g` (`chartObjs`, prolog `chartUIClasses.goh`, which
+  includes `chartInt.goh` for the template's chart classes).
+  `chart32.gp` keeps `chart.gp`'s entry order; `publish
+  MSGCHARTBODYCREATECHART` is `export MsgChartBodyCreateChart as ...`.
+- **The contract:** `chartInt.goh` (the classes, constants, records,
+  memory structures, the `ChartData` access helpers) and
+  `chartProto.goh` (the routines across files, interface notes). The
+  internal messages take the registers of the asm handlers as
+  parameters (including ones the `.def` files did not document: the
+  gstate of `MSG_AXIS_DRAW_GRID_LINES`, the drawing state of
+  `MSG_CHART_OBJECT_REALIZE`). Routines that sent a message to one
+  object (`UtilCallChartGroup`, ...) became OD routines and `@call`;
+  routines to many objects take a `ChartMessage` (GrObj's
+  `GrObjMessageDesc`) or a callback.
+- **Data compatibility, per structure:** chart objects and the
+  ChartBody use the Port32 layout (relocated by the object system; the
+  optr arrays of `ChartObjectMultipleClass` and the SeriesGroup's drop
+  lines are relocated by their `_reloc` handlers). The chart data block
+  made by the spreadsheet (`ChartData`) keeps the DOS16 bytes
+  (unaligned words and 10-byte FloatNums at byte offsets; read and
+  written only through helpers). Float numbers are FloatNum on the math
+  library's FP stack, as in the asm.
+- **Public header:** `CInclude/chart.goh` has Port32 forms of the body
+  messages (`MSG_CHART_BODY_CREATE_CHART(retValue *, params *)`,
+  `UPDATE_CHART` and the parameter structures with `VMBlockHandle`,
+  `ATTACH(optr, Message)`, the internal body messages), the
+  controllers' messages with their gadgets' prototypes, `@reloc
+  CBI_comp`, `CBI_notificationOD` as an optr with `@noreloc`, and a
+  working `CHART_UPDATE_ALL_UI`. The 16-bit goc output is unchanged.
+- **Kernel below:** `GrPolarToCartesian` (Port32 C, §13k), for the
+  pie series.
+- **For the spreadsheet:** the document's GrObjBody is the ChartBody;
+  the document needs an undo context (the body's suspend starts an
+  undo chain). It builds the `ChartData` block in DOS16 bytes,
+  `VMAttach`es it and sends `MsgChartBodyCreateChart` (the chart is a
+  VM object block, `CCRP_chart`); `UPDATE_CHART(chart, data)` frees the
+  old data block. The chart group's build always returns `CRT_OK`, as
+  in the asm, so the spreadsheet checks the range itself
+  (`GetRangeToChart`). `MSG_CHART_BODY_ATTACH(optr, Message)` names the
+  deletion message, sent (not called) with the chart's
+  `VMBlockHandle`; the output is cleared when the file is read again,
+  so attach after every open and detach before closing.
+
+ctest `library.chart` (`Port32/Tests/Geode/chartobj.goc`, 513 checks):
+a ChartBody in a VM file with charts made from DOS16 chart data as the
+spreadsheet makes them: the column chart's object tree, grobjs, data
+attributes, values on the FP stack, axis ranges, units and label counts
+worked out from `axisValue.asm`, column bounds and the drawn pixels
+(series colors, frame, axes, labels); every type and some variations
+(bar, line, area with drop lines, scatter with two value axes, pie with
+its wedges' colors through `GrPolarToCartesian` and its percentages,
+high-low, stacked and full stacked columns, one color with values),
+each drawn and deleted; `UPDATE_CHART` with a negative value (the axis
+crossing at zero); the legend, titles, title text, grid lines and tick
+attributes set through the group's messages and through
+`MSG_META_SEND_CLASSED_EVENT` as the controllers do; the type, group
+flags and axis notifications on the application GCN lists; selecting a
+column (its series and legend picture) and a legend picture; copy and
+paste (ChartRect and ChartSplineGuardian arrive as RectClass and
+SplineGuardianClass); the file closed and opened again (same grobjs,
+same pixels, updated again); deleting a chart and the application's
+notification. Not covered: the controllers' own UI (no generic tree),
+moving and resizing grobjs with the mouse (the chart's reaction to
+`GOANT_MOVED`/`RESIZED`), undo, spider charts (not built).
 
 ## 14. Open
 

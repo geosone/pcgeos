@@ -1,0 +1,675 @@
+/*
+ * cgroupAttrs.goc -- after cgroupAttrs.asm: the ChartGroup's attributes:
+ * chart type and variation (and the ChartFlags and BuildChangeFlags they
+ * imply), grid flags, group flags (legend, titles: their objects are
+ * created and destroyed here), the title texts, and the combining of
+ * type and group flags into the controllers' notification blocks.
+ */
+@include "chartInt.goh"
+@include "chartObjs.goh"
+
+/* DerefChartObject for the group's instance */
+#define DerefChartGroup(o)	(ECCheckChartObjectDSSI(o), \
+				 ChartGroupInstOf(o))
+
+/***********************************************************************
+ *		Tables
+ ***********************************************************************/
+
+/*
+ * TypeChangeTable / FlagTable: an old/new type combination (either
+ * order) and the BuildChangeFlag it sets (the asm's non-spider tables).
+ */
+typedef struct {
+    ChartType		TCE_first;
+    ChartType		TCE_second;
+    BuildChangeFlags	TCE_flag;
+} TypeChangeEntry;
+
+static const TypeChangeEntry TypeChangeTable[] = {
+    {CT_COLUMN, CT_BAR, BCF_AXIS_ROTATE},
+    {CT_LINE, CT_BAR, BCF_AXIS_ROTATE},
+    {CT_AREA, CT_BAR, BCF_AXIS_ROTATE},
+    {CT_HIGH_LOW, CT_BAR, BCF_AXIS_ROTATE},
+    {CT_BAR, CT_SCATTER, BCF_AXIS_REMOVE},
+    {CT_COLUMN, CT_SCATTER, BCF_AXIS_REMOVE},
+    {CT_LINE, CT_SCATTER, BCF_AXIS_REMOVE},
+    {CT_AREA, CT_SCATTER, BCF_AXIS_REMOVE},
+    {CT_HIGH_LOW, CT_SCATTER, BCF_AXIS_REMOVE},
+    {CT_COLUMN, CT_PIE, BCF_AXIS_REMOVE},
+    {CT_BAR, CT_PIE, BCF_AXIS_REMOVE},
+    {CT_LINE, CT_PIE, BCF_AXIS_REMOVE},
+    {CT_AREA, CT_PIE, BCF_AXIS_REMOVE},
+    {CT_SCATTER, CT_PIE, BCF_AXIS_REMOVE},
+    {CT_HIGH_LOW, CT_PIE, BCF_AXIS_REMOVE},
+    {CT_COLUMN, CT_LINE, BCF_LEGEND_PICTURE},
+    {CT_BAR, CT_LINE, BCF_LEGEND_PICTURE},
+    {CT_AREA, CT_LINE, BCF_LEGEND_PICTURE},
+    {CT_PIE, CT_LINE, BCF_LEGEND_PICTURE},
+    {CT_COLUMN, CT_SCATTER, BCF_LEGEND_PICTURE},
+    {CT_BAR, CT_SCATTER, BCF_LEGEND_PICTURE},
+    {CT_AREA, CT_SCATTER, BCF_LEGEND_PICTURE},
+    {CT_PIE, CT_SCATTER, BCF_LEGEND_PICTURE}
+};
+
+/*
+ * MaxChartVariationTable: per type (index type / 2) the end of its
+ * variations (the etypes' next value, the size in bytes of its
+ * SetFlags table).
+ */
+static const byte MaxChartVariationTable[] = {
+    CCV_ONE_COLOR_SQUISHED + 2,		/* column */
+    CBV_ONE_COLOR_SQUISHED + 2,		/* bar */
+    CLV_V_LINE_GROUPING + 2,		/* line */
+    CAV_SERIES_NAME + 2,		/* area */
+    CSV_MARKERS_ONLY + 2,		/* scatter */
+    CPV_PERCENTAGES + 2,		/* pie */
+    CHLV_STANDARD + 2			/* high-low */
+};
+
+/* the ChartFlags of each variation (index variation / 2) */
+static const ChartFlags SetFlagsColumnTable[] = {
+    CF_CATEGORY_MARGIN,
+    CF_CATEGORY_MARGIN,
+    CF_CATEGORY_MARGIN | CF_STACKED,
+    CF_CATEGORY_MARGIN | CF_FULL | CF_STACKED | CF_PERCENT,
+    CF_CATEGORY_MARGIN | CF_SINGLE_COLOR | CF_VALUES,
+    CF_SINGLE_COLOR | CF_VALUES
+};
+
+static const ChartFlags SetFlagsLineTable[] = {
+    CF_LINES | CF_MARKERS,
+    CF_LINES,
+    CF_MARKERS,
+    CF_MARKERS | CF_DROP_LINES
+};
+
+static const ChartFlags SetFlagsAreaTable[] = {
+    CF_STACKED,
+    CF_STACKED | CF_FULL | CF_PERCENT,
+    CF_STACKED | CF_DROP_LINES,
+    CF_STACKED | CF_SERIES_TITLES
+};
+
+static const ChartFlags SetFlagsScatterTable[] = {
+    CF_LINES | CF_MARKERS,
+    CF_LINES,
+    CF_MARKERS
+};
+
+static const ChartFlags SetFlagsPieTable[] = {
+    CF_ONE_SERIES_OBJECT_PER_CATEGORY | CF_STACKED | CF_SINGLE_SERIES,
+    CF_ONE_SERIES_OBJECT_PER_CATEGORY | CF_STACKED | CF_SINGLE_SERIES |
+	CF_CATEGORY_TITLES,
+    CF_ONE_SERIES_OBJECT_PER_CATEGORY | CF_STACKED | CF_SINGLE_SERIES |
+	CF_SINGLE_COLOR | CF_CATEGORY_TITLES,
+    CF_ONE_SERIES_OBJECT_PER_CATEGORY | CF_STACKED | CF_SINGLE_SERIES,
+    CF_ONE_SERIES_OBJECT_PER_CATEGORY | CF_STACKED | CF_SINGLE_SERIES,
+    CF_ONE_SERIES_OBJECT_PER_CATEGORY | CF_STACKED | CF_SINGLE_SERIES |
+	CF_FULL | CF_PERCENT | CF_VALUES
+};
+
+static const ChartFlags SetFlagsHighLowTable[] = {
+    CF_ONE_SERIES_OBJECT_PER_CATEGORY
+};
+
+static const ChartFlags * const SetFlagsMetaTable[] = {
+    SetFlagsColumnTable,
+    SetFlagsColumnTable,
+    SetFlagsLineTable,
+    SetFlagsAreaTable,
+    SetFlagsScatterTable,
+    SetFlagsPieTable,
+    SetFlagsHighLowTable
+};
+
+/***********************************************************************
+ *		Chart type
+ ***********************************************************************/
+
+/*
+ * ChartGroupResolveAttributes: the variation forced legal for the type
+ * (else standard); returns the ChartFlags of the type and variation.
+ */
+static ChartFlags
+ChartGroupResolveAttributes(ChartType type, ChartVariationByte *variation)
+{
+    ECCheckChartType(type);
+    if (*variation >= MaxChartVariationTable[type / 2]) {
+	*variation = 0;			/* not legal: "standard" */
+    }
+    return SetFlagsMetaTable[type / 2][*variation / 2];
+}
+
+/* LookupTableAndSetBP: the flag of the (first, second) combination */
+static BuildChangeFlags
+LookupTableAndSetBP(ChartType first, ChartType second)
+{
+    word i;
+
+    for (i = 0; i < sizeof(TypeChangeTable) / sizeof(TypeChangeTable[0]);
+	 i++) {
+	if (TypeChangeTable[i].TCE_first == first &&
+	    TypeChangeTable[i].TCE_second == second) {
+	    return TypeChangeTable[i].TCE_flag;
+	}
+    }
+    return 0;
+}
+
+/*
+ * ChartGroupCalculateChanges: the BuildChangeFlags of the new type,
+ * variation and flags against the instance data's old ones.
+ */
+static BuildChangeFlags
+ChartGroupCalculateChanges(optr group, ChartType type,
+			   ChartVariationByte variation, ChartFlags flags)
+{
+    ChartGroupInstance *inst = ChartGroupInstOf(group);
+    BuildChangeFlags bcf = 0;
+
+    if (type != inst->CGI_type) {
+	bcf |= BCF_CHART_TYPE;
+	/* new/old is the same as old/new: both orders */
+	bcf |= LookupTableAndSetBP(type, inst->CGI_type);
+	bcf |= LookupTableAndSetBP(inst->CGI_type, type);
+	return bcf;
+    }
+    if (variation == inst->CGI_variation) {
+	return bcf;
+    }
+    bcf |= BCF_CHART_VARIATION;
+    /* SetBuildChangeFlagIfChartFlagChanged */
+    if ((inst->CGI_flags ^ flags) & (CF_SINGLE_COLOR | CF_SERIES_TITLES |
+				     CF_CATEGORY_TITLES | CF_VALUES)) {
+	bcf |= BCF_CHART_VARIATION_ATTR;
+    }
+    /* any variation change of line or scatter charts: nuke the series */
+    if (type == CT_LINE || type == CT_SCATTER) {
+	bcf |= BCF_CHART_VARIATION_ATTR;
+    }
+    return bcf;
+}
+
+/*
+ * ChartGroupSetChartType: the new type and variation, unless the data
+ * cannot be charted that way (then the old ones stay).
+ */
+@extern method ChartGroupClass, MSG_CHART_GROUP_SET_CHART_TYPE
+{
+    ChartType oldType = pself->CGI_type;
+    ChartVariationByte oldVariation = pself->CGI_variation;
+    ChartFlags oldFlags = pself->CGI_flags;
+    ChartFlags flags;
+    BuildChangeFlags bcf;
+
+    flags = ChartGroupResolveAttributes(type, &variation);
+    bcf = ChartGroupCalculateChanges(oself, type, variation, flags);
+    pself->CGI_type = type;
+    pself->CGI_variation = variation;
+    pself->CGI_flags = flags;
+
+    if (pself->CGI_data) {
+	/* ChartGroupSetDataAttributes depends on the type */
+	ChartGroupSetDataAttributes(oself);
+	if (ChartGroupCheckData(oself) != CRT_OK) {
+	    /* can't be changed: change it back */
+	    pself = DerefChartGroup(oself);
+	    pself->CGI_flags = oldFlags;
+	    pself->CGI_type = oldType;
+	    pself->CGI_variation = oldVariation;
+	    UtilUpdateUI(OptrToHandle(oself), CHART_UPDATE_ALL_UI);
+	    return;
+	}
+	pself = DerefChartGroup(oself);
+    }
+    pself->CGI_buildChangeFlags |= bcf;
+    UtilUpdateUI(OptrToHandle(oself), CHART_UPDATE_ALL_UI);
+}
+
+/* ChartGroupCombineChartType: type and variation into the
+ * TypeNotificationBlock */
+@extern method ChartGroupClass, MSG_CHART_GROUP_COMBINE_CHART_TYPE
+{
+    TypeNotificationBlock *tnb;
+
+    tnb = UtilStartCombine(notifyBlock);
+    pself = DerefChartGroup(oself);
+    UtilCombineEtype(&pself->CGI_type, &tnb->TNB_type);
+    UtilCombineEtype(&pself->CGI_variation, &tnb->TNB_variation);
+    UtilEndCombine(notifyBlock);
+}
+
+/***********************************************************************
+ *		Grid flags
+ ***********************************************************************/
+
+/*
+ * SetDataFromBoolean: the set bits of the changed ones or-ed in, the
+ * clear ones and-ed out; returns the bits that changed.
+ */
+static byte
+SetDataFromBoolean(byte *field, byte set, byte changed)
+{
+    byte old = *field;
+
+    *field |= (byte) (set & changed);
+    *field &= (byte) ~(~set & changed);
+    return (byte) (old ^ *field);
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_SET_GRID_FLAGS
+{
+    optr sgroup;
+
+    if (!SetDataFromBoolean(&pself->CGI_gridFlags, set, changed)) {
+	return;				/* no change */
+    }
+    /* the series group needs to redraw itself */
+    sgroup = UtilGetSeriesGroupOD(OptrToHandle(oself));
+    (void) @call sgroup::MSG_CHART_OBJECT_MARK_INVALID(COS_IMAGE_INVALID, 0);
+    UtilUpdateUI(OptrToHandle(oself), CUUIF_GROUP_FLAGS);
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_GRID_FLAGS
+{
+    return pself->CGI_gridFlags;
+}
+
+/***********************************************************************
+ *		Group flags
+ ***********************************************************************/
+
+/* CreateLegendLow: a legend of the comp type, noted in the group */
+static optr
+CreateLegendLow(optr group, ChartCompType type)
+{
+    optr legend;
+
+    legend = ObjInstantiate(OptrToHandle(group), &LegendClass);
+    @call legend::MSG_CHART_COMP_SET_TYPE(type);
+    DerefChartGroup(group)->CGI_legend = OptrToChunk(legend);
+    return legend;
+}
+
+/*
+ * CreateLegend: a legend (none for high-low charts): vertical as the
+ * last child of TemplateHorizComp, horizontal as the group's last.
+ */
+static void
+CreateLegend(optr group)
+{
+    ChartGroupInstance *inst = ChartGroupInstOf(group);
+    optr legend, hcomp;
+
+    if (inst->CGI_type == CT_HIGH_LOW) {
+	return;
+    }
+    if (inst->CGI_groupFlags & CGF_LEGEND_VERTICAL) {
+	legend = CreateLegendLow(group, CCT_VERTICAL);
+	hcomp = ConstructOptr(OptrToHandle(group),
+			      OptrToChunk(@TemplateHorizComp));
+	@call hcomp::MSG_CHART_COMP_ADD_CHILD(legend, CCO_LAST);
+    } else {
+	legend = CreateLegendLow(group, CCT_HORIZONTAL);
+	ChartCompAddChild(group, legend, CCO_LAST);
+    }
+}
+
+/*
+ * ReAttachLegend: the legend (a new one if there is none) of the comp
+ * type as the last child of parent.
+ */
+static void
+ReAttachLegend(optr group, optr parent, ChartCompType type)
+{
+    ChunkHandle ch = ChartGroupInstOf(group)->CGI_legend;
+    optr legend;
+
+    if (!ch) {
+	CreateLegend(group);
+	return;
+    }
+    legend = ConstructOptr(OptrToHandle(group), ch);
+    @call legend::MSG_CHART_OBJECT_REMOVE();
+    @call legend::MSG_CHART_COMP_SET_TYPE(type);
+    @call parent::MSG_CHART_COMP_ADD_CHILD(legend, CCO_LAST);
+}
+
+/* CreateVerticalLegend: the legend into TemplateHorizComp */
+static void
+CreateVerticalLegend(optr group)
+{
+    ReAttachLegend(group, ConstructOptr(OptrToHandle(group),
+					OptrToChunk(@TemplateHorizComp)),
+		   CCT_VERTICAL);
+}
+
+/* CreateHorizontalLegend: the legend into the group */
+static void
+CreateHorizontalLegend(optr group)
+{
+    ReAttachLegend(group, UtilGetChartGroupOD(OptrToHandle(group)),
+		   CCT_HORIZONTAL);
+}
+
+/*
+ * DestroyLegend: and a BUILD to ourself, in case the legend was one of
+ * the only objects selected (the group's selection count dropping to
+ * zero would keep the controller from sending it).
+ */
+static void
+DestroyLegend(optr group)
+{
+    UtilDetachAndKill(group, (word) offsetof(ChartGroupInstance,
+					     CGI_legend));
+    (void) @call group::MSG_CHART_OBJECT_BUILD(BCF_GROUP_FLAGS, 0, 0, 0);
+}
+
+/* CreateChartTitle */
+static void
+CreateChartTitle(optr group)
+{
+    (void) UtilCreateTitleObject(OptrToHandle(group), CORT_0_DEGREES,
+				 TT_CHART_TITLE);
+}
+
+/* DestroyChartTitle: the title is the group's first child */
+static void
+DestroyChartTitle(optr group)
+{
+    ChartCompDestroyChild(group, 0);
+}
+
+/* CreateXAxisTitle, DestroyXAxisTitle, CreateYAxisTitle,
+ * DestroyYAxisTitle */
+static void
+CreateXAxisTitle(optr group)
+{
+    optr axis = ChartGroupGetXAxisOD(group);
+
+    @call axis::MSG_AXIS_CREATE_TITLE();
+}
+
+static void
+DestroyXAxisTitle(optr group)
+{
+    optr axis = ChartGroupGetXAxisOD(group);
+
+    @call axis::MSG_AXIS_DESTROY_TITLE();
+}
+
+static void
+CreateYAxisTitle(optr group)
+{
+    optr axis = ChartGroupGetYAxisOD(group);
+
+    @call axis::MSG_AXIS_CREATE_TITLE();
+}
+
+static void
+DestroyYAxisTitle(optr group)
+{
+    optr axis = ChartGroupGetYAxisOD(group);
+
+    @call axis::MSG_AXIS_DESTROY_TITLE();
+}
+
+/* GroupFlagSetTable / GroupFlagClearTable: per flag from the top bit */
+typedef void GroupFlagRoutine(optr group);
+
+static GroupFlagRoutine * const GroupFlagSetTable[] = {
+    CreateLegend,
+    CreateVerticalLegend,
+    CreateChartTitle,
+    CreateXAxisTitle,
+    CreateYAxisTitle
+};
+
+static GroupFlagRoutine * const GroupFlagClearTable[] = {
+    DestroyLegend,
+    CreateHorizontalLegend,
+    DestroyChartTitle,
+    DestroyXAxisTitle,
+    DestroyYAxisTitle
+};
+
+/*
+ * ChartGroupSetGroupFlags: each flag that changed calls its "set" or
+ * "clear" routine.
+ */
+@extern method ChartGroupClass, MSG_CHART_GROUP_SET_GROUP_FLAGS
+{
+    byte diffs, flags;
+    word i;
+
+    diffs = pself->CGI_groupFlags;
+    pself->CGI_groupFlags |= set;
+    pself->CGI_groupFlags &= (byte) ~clear;
+    flags = pself->CGI_groupFlags;
+    diffs ^= flags;
+    if (!diffs) {
+	return;				/* nothing changed */
+    }
+    pself->CGI_buildChangeFlags |= BCF_GROUP_FLAGS;
+
+    for (i = 0; i < sizeof(GroupFlagClearTable) /
+	     sizeof(GroupFlagClearTable[0]); i++) {
+	if (diffs & 0x80) {
+	    if (flags & 0x80) {
+		GroupFlagSetTable[i](oself);
+	    } else {
+		GroupFlagClearTable[i](oself);
+	    }
+	}
+	diffs = (byte) (diffs << 1);
+	flags = (byte) (flags << 1);
+    }
+    UtilUpdateUI(OptrToHandle(oself), CUUIF_GROUP_FLAGS);
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_GROUP_FLAGS
+{
+    return pself->CGI_groupFlags;
+}
+
+/***********************************************************************
+ *		Titles
+ ***********************************************************************/
+
+/*
+ * GetTitleTextSize: the size in bytes, with the null, of the title's
+ * text: the block of a text being set (its size), else the grobj text's.
+ */
+static word
+GetTitleTextSize(optr title)
+{
+    MemHandle *textBlock;
+    optr text;
+    dword size;
+
+    ECCheckChartObjectDSSI(title);
+    textBlock = ObjVarFindData(title, TEMP_TITLE_TEXT);
+    if (textBlock) {
+	return (word) MemGetInfo(*textBlock, MGIT_SIZE);
+    }
+    text = @call title::MSG_CHART_OBJECT_GET_GROBJ_TEXT();
+    size = @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    EC_ERROR_IF(size > 0xffff, EXPECTED_ZERO_VALUE);
+    return (word) ((word) (size + 1) * sizeof(TCHAR));
+}
+
+/* GetTitleText: the title's text into buffer */
+static void
+GetTitleText(optr title, TCHAR *buffer)
+{
+    MemHandle *textBlock;
+    MemHandle mh;
+    optr text;
+
+    ECCheckChartObjectDSSI(title);
+    textBlock = ObjVarFindData(title, TEMP_TITLE_TEXT);
+    if (textBlock) {
+	TCHAR *src;
+
+	mh = *textBlock;
+	src = MemLock(mh);		/* LocalCopyString: with its null */
+	memcpy(buffer, src, LocalStringSize(src) + sizeof(TCHAR));
+	MemUnlock(mh);
+	return;
+    }
+    text = @call title::MSG_CHART_OBJECT_GET_GROBJ_TEXT();
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(buffer);
+}
+
+/* the GroupNotificationBlock grown for its titles (the asm's reAlloc) */
+static GroupNotificationBlock *
+ReAllocGNB(MemHandle notifyBlock, GroupNotificationBlock *gnb)
+{
+    word size = (word) (sizeof(GroupNotificationBlock) +
+			gnb->GNB_chartTitleSize + gnb->GNB_xAxisTitleSize +
+			gnb->GNB_yAxisTitleSize);
+
+    (void) MemReAlloc(notifyBlock, size, HAF_ZERO_INIT);
+    return (GroupNotificationBlock *) MemDeref(notifyBlock);
+}
+
+/*
+ * ChartGroupCombineGroupFlags: the titles' texts (or their DIFF flags
+ * if another chart has put one there), the grid flags, the type and the
+ * group flags into the GroupNotificationBlock.
+ */
+@extern method ChartGroupClass, MSG_CHART_GROUP_COMBINE_GROUP_FLAGS
+{
+    GroupNotificationBlock *gnb;
+    optr title = NullOptr, axis;
+    ChunkHandle ch;
+    word offset;
+
+    gnb = UtilStartCombine(notifyBlock);
+
+    if (pself->CGI_groupFlags & CGF_CHART_TITLE) {
+	if (gnb->GNB_chartTitleSize) {
+	    gnb->GNB_notificationFlags |= GNF_CHART_TITLE_DIFF;
+	} else {
+	    /* the chart title is always the group's first child */
+	    if (ChartCompFindChild(oself, ConstructOptr(NullHandle, 0),
+				   &title, NULL)) {
+		EC_ERROR(OBJECT_NOT_FOUND);
+	    }
+	    gnb->GNB_chartTitleSize = GetTitleTextSize(title);
+	    gnb = ReAllocGNB(notifyBlock, gnb);
+	    GetTitleText(title, GNB_CHART_TITLE(gnb));
+	}
+    }
+
+    pself = DerefChartGroup(oself);
+    if (pself->CGI_groupFlags & CGF_X_AXIS_TITLE) {
+	if (gnb->GNB_xAxisTitleSize) {
+	    gnb->GNB_notificationFlags |= GNF_X_AXIS_TITLE_DIFF;
+	} else {
+	    axis = ChartGroupGetXAxisOD(oself);
+	    ch = @call axis::MSG_AXIS_GET_TITLE();	/* 0: no X axis */
+	    if (ch) {
+		title = ConstructOptr(OptrToHandle(oself), ch);
+		gnb->GNB_xAxisTitleSize = GetTitleTextSize(title);
+		gnb = ReAllocGNB(notifyBlock, gnb);
+		offset = (word) (sizeof(GroupNotificationBlock) +
+				 gnb->GNB_chartTitleSize);
+		gnb->GNB_xAxisTitle = offset;
+		GetTitleText(title, (TCHAR *) ((byte *) gnb + offset));
+	    }
+	}
+    }
+
+    pself = DerefChartGroup(oself);
+    if (pself->CGI_groupFlags & CGF_Y_AXIS_TITLE) {
+	if (gnb->GNB_yAxisTitleSize) {
+	    gnb->GNB_notificationFlags |= GNF_Y_AXIS_TITLE_DIFF;
+	} else {
+	    axis = ChartGroupGetYAxisOD(oself);
+	    ch = @call axis::MSG_AXIS_GET_TITLE();	/* 0: no Y axis */
+	    if (ch) {
+		title = ConstructOptr(OptrToHandle(oself), ch);
+		gnb->GNB_yAxisTitleSize = GetTitleTextSize(title);
+		gnb = ReAllocGNB(notifyBlock, gnb);
+		/* after the x-axis title */
+		offset = (word) (sizeof(GroupNotificationBlock) +
+				 gnb->GNB_chartTitleSize +
+				 gnb->GNB_xAxisTitleSize);
+		gnb->GNB_yAxisTitle = offset;
+		GetTitleText(title, (TCHAR *) ((byte *) gnb + offset));
+	    }
+	}
+    }
+
+    pself = DerefChartGroup(oself);
+    UtilCombineFlags(&pself->CGI_gridFlags, &gnb->GNB_gridFlags,
+		     &gnb->GNB_gridFlagDiffs);
+    /* the chart type is useful for disabling axis titles and legend
+     * stuff */
+    UtilCombineEtype(&pself->CGI_type, &gnb->GNB_type);
+    UtilCombineFlags(&pself->CGI_groupFlags, &gnb->GNB_groupFlags,
+		     &gnb->GNB_groupFlagDiffs);
+    UtilEndCombine(notifyBlock);
+}
+
+/*
+ * SetTitleTextCommon: the text block for the title (an old one freed),
+ * the title marked invalid.
+ */
+static void
+SetTitleTextCommon(optr group, ChunkHandle title, MemHandle textBlock)
+{
+    optr t;
+    MemHandle *p;
+
+    /* (the asm went on with whatever was in cx) */
+    if (!title) {
+	MemFree(textBlock);
+	return;
+    }
+    t = ConstructOptr(OptrToHandle(group), title);
+    p = ObjVarFindData(t, TEMP_TITLE_TEXT);
+    if (p) {
+	MemFree(*p);
+    }
+    p = ObjVarAddData(t, TEMP_TITLE_TEXT, sizeof(MemHandle));
+    *p = textBlock;
+    (void) @call t::MSG_CHART_OBJECT_MARK_INVALID(COS_IMAGE_INVALID, 0);
+    UtilUpdateUI(OptrToHandle(group), CUUIF_GROUP_FLAGS);
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_SET_TITLE_TEXT
+{
+    optr title = NullOptr;
+
+    EC_ERROR_IF(!(pself->CGI_groupFlags & CGF_CHART_TITLE), TITLE_ERROR);
+    if (ChartCompFindChild(oself, ConstructOptr(NullHandle, 0), &title,
+			   NULL)) {
+	EC_ERROR(TITLE_ERROR);
+    }
+    SetTitleTextCommon(oself, OptrToChunk(title), textBlock);
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_SET_X_AXIS_TEXT
+{
+    optr axis;
+    ChunkHandle title;
+
+    EC_ERROR_IF(!(pself->CGI_groupFlags & CGF_X_AXIS_TITLE), TITLE_ERROR);
+    axis = ChartGroupGetXAxisOD(oself);
+    title = @call axis::MSG_AXIS_GET_TITLE();
+    SetTitleTextCommon(oself, title, textBlock);
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_SET_Y_AXIS_TEXT
+{
+    optr axis;
+    ChunkHandle title;
+
+    EC_ERROR_IF(!(pself->CGI_groupFlags & CGF_Y_AXIS_TITLE), TITLE_ERROR);
+    axis = ChartGroupGetYAxisOD(oself);
+    title = @call axis::MSG_AXIS_GET_TITLE();
+    SetTitleTextCommon(oself, title, textBlock);
+}

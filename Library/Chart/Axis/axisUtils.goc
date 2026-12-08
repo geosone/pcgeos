@@ -1,0 +1,234 @@
+/*
+ * axisUtils.goc -- after axisUtils.asm: converting numbers to positions
+ * along an axis.  A Value is a number of the chart, a RelValue that
+ * number less the axis minimum, a RelPosition the distance from the
+ * start of the plot bounds, a Position one in ChartGroup coordinates.
+ */
+@include "chartInt.goh"
+
+static void AxisValueToRelValue(optr axis);
+static Boolean AxisRelPositionToPositionInt(optr axis, sword *position);
+static void AxisGetPlotBoundsInternal(optr axis, Rectangle *bounds);
+
+/* the ECMakeSureZero on the high word of FloatFloatToDword's result */
+#define ECCheckHighWordZero(d) \
+	EC_ERROR_IF(((dword) (d) >> 16) != 0, EXPECTED_ZERO_VALUE)
+
+/*
+ * AxisTickToRelValue: push the RelValue of tick n (forced legal):
+ * n * major tick unit.
+ */
+void
+AxisTickToRelValue(optr axis, word n)
+{
+    (void) CheckForceLegal(axis, &n);
+    FloatWordToFloat(n);
+    FloatPushNumber(&AxisInstOf(axis)->AI_tickMajorUnit);
+    FloatMultiply();
+}
+
+/*
+ * MSG_AXIS_VALUE_TO_POSITION: the number on the FP stack (popped) as a
+ * position in ChartGroup coordinates; TRUE (carry) if out of bounds.
+ */
+@extern method AxisClass, MSG_AXIS_VALUE_TO_POSITION
+{
+    return AxisValueToPositionInt(oself, position);
+}
+
+/*
+ * AxisValueToPositionInt: the number on the FP stack (popped) as an
+ * integer position; TRUE (carry) on an error (*position unchanged).
+ */
+Boolean
+AxisValueToPositionInt(optr axis, sword *position)
+{
+    AxisValueToRelValue(axis);
+    AxisRelValueToRelPosition(axis);
+    return AxisRelPositionToPositionInt(axis, position);
+}
+
+/*
+ * AxisValueToRelValue: Value -> RelValue on the FP stack (less the
+ * minimum).
+ */
+static void
+AxisValueToRelValue(optr axis)
+{
+    FloatPushNumber(&AxisInstOf(axis)->AI_min);
+    FloatSub();
+}
+
+/*
+ * AxisRelValueToRelPosition: RelValue -> RelPosition on the FP stack:
+ * RelValue * plot distance / (max - min).
+ */
+void
+AxisRelValueToRelPosition(optr axis)
+{
+    FloatWordToFloat(AxisGetPlotDistance(axis));
+    FloatMultiply();
+    FloatPushNumber(&AxisInstOf(axis)->AI_max);
+    FloatPushNumber(&AxisInstOf(axis)->AI_min);
+    FloatSub();
+    FloatDivide();
+}
+
+/*
+ * AxisRelPositionToPosition: RelPosition -> Position on the FP stack.
+ * The RelPosition must be from 0 to the plot distance; otherwise TRUE
+ * (carry) and it is popped.
+ */
+Boolean
+AxisRelPositionToPosition(optr axis)
+{
+    AxisInstance *p;
+    sword relPos;
+    word base;
+
+    FloatDup();
+    relPos = (sword) (word) FloatFloatToDword();
+    if (relPos < 0 || (word) relPos > AxisGetPlotDistance(axis)) {
+	FloatDrop();
+	return TRUE;
+    }
+    p = AxisInstOf(axis);
+    if (p->AI_attr & AA_VERTICAL) {
+	FloatNegate();
+	base = (word) (p->COI_position.P_y + p->AI_plotBounds.R_bottom);
+    } else {
+	base = (word) (p->AI_plotBounds.R_left + p->COI_position.P_x);
+    }
+    FloatWordToFloat(base);
+    FloatAdd();
+    return FALSE;
+}
+
+/*
+ * AxisRelPositionToPositionInt: RelPosition (popped) -> Position as an
+ * integer; TRUE (carry) if out of bounds (*position unchanged).
+ */
+static Boolean
+AxisRelPositionToPositionInt(optr axis, sword *position)
+{
+    sdword d;
+
+    if (AxisRelPositionToPosition(axis)) {
+	return TRUE;
+    }
+    d = FloatFloatToDword();
+    ECCheckHighWordZero(d);
+    *position = (sword) (word) d;
+    return FALSE;
+}
+
+/*
+ * MSG_AXIS_REL_POSITION_TO_POSITION: as AxisRelPositionToPositionInt.
+ */
+@extern method AxisClass, MSG_AXIS_REL_POSITION_TO_POSITION
+{
+    return AxisRelPositionToPositionInt(oself, position);
+}
+
+/*
+ * AxisGetPlotDistance: the height of the plot bounds of a vertical
+ * axis, the width of a horizontal one.
+ */
+word
+AxisGetPlotDistance(optr axis)
+{
+    AxisInstance *p = AxisInstOf(axis);
+    word d;
+
+    if (p->AI_attr & AA_VERTICAL) {
+	d = (word) (p->AI_plotBounds.R_bottom - p->AI_plotBounds.R_top);
+    } else {
+	d = (word) (p->AI_plotBounds.R_right - p->AI_plotBounds.R_left);
+    }
+    EC_ERROR_IF(d == 0, EXPECTED_NONZERO_VALUE);
+    return d;
+}
+
+/*
+ * MSG_AXIS_GET_INTERSECTION_POSITION: the position at which the
+ * related axis crosses this one (0 if out of bounds; the asm left a
+ * register's old value).
+ */
+@extern method AxisClass, MSG_AXIS_GET_INTERSECTION_POSITION
+{
+    sword position = 0;
+
+    FloatPushNumber(&pself->AI_intersect);
+    (void) AxisValueToPositionInt(oself, &position);
+    return position;
+}
+
+/*
+ * AxisGetIntersectionRelPosition: the RelPosition at which the related
+ * axis crosses this one; 0 if it cannot be converted to an integer (no
+ * fatal error, so that people can get their work done).
+ */
+word
+AxisGetIntersectionRelPosition(optr axis)
+{
+    dword d;
+
+    FloatPushNumber(&AxisInstOf(axis)->AI_intersect);
+    AxisValueToRelValue(axis);
+    AxisRelValueToRelPosition(axis);
+    d = (dword) FloatFloatToDword();
+    /* FloatFloatToDword's error (the asm's carry): 0x80000000 with
+     * FLOAT_GEN_ERR (2) in the low byte */
+    if (d == 0x80000002UL) {
+	return 0;
+    }
+    return (word) d;
+}
+
+/*
+ * MSG_AXIS_GET_INTERSECTION_REL_POSITION: as the routine.
+ */
+@extern method AxisClass, MSG_AXIS_GET_INTERSECTION_REL_POSITION
+{
+    return AxisGetIntersectionRelPosition(oself);
+}
+
+/*
+ * MSG_AXIS_GET_RELATED_AXIS: the axis crossing this one.
+ */
+@extern method AxisClass, MSG_AXIS_GET_RELATED_AXIS
+{
+    return pself->AI_related;
+}
+
+/*
+ * MSG_AXIS_GET_PLOT_BOUNDS: the plot bounds in ChartGroup coordinates.
+ */
+@extern method AxisClass, MSG_AXIS_GET_PLOT_BOUNDS
+{
+    AxisGetPlotBoundsInternal(oself, bounds);
+    pself = AxisInstOf(oself);
+    bounds->R_left += pself->COI_position.P_x;
+    bounds->R_right += pself->COI_position.P_x;
+    bounds->R_top += pself->COI_position.P_y;
+    bounds->R_bottom += pself->COI_position.P_y;
+}
+
+/*
+ * AxisGetPlotBoundsInternal: the plot bounds relative to the axis (the
+ * method, called directly by MSG_AXIS_GET_PLOT_BOUNDS).
+ */
+static void
+AxisGetPlotBoundsInternal(optr axis, Rectangle *bounds)
+{
+    *bounds = AxisInstOf(axis)->AI_plotBounds;
+}
+
+/*
+ * MSG_AXIS_GET_PLOT_BOUNDS_INTERNAL: the plot bounds relative to the
+ * axis.
+ */
+@extern method AxisClass, MSG_AXIS_GET_PLOT_BOUNDS_INTERNAL
+{
+    AxisGetPlotBoundsInternal(oself, bounds);
+}

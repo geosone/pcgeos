@@ -1,0 +1,253 @@
+/*
+ * cbodyUI.goc -- after cbodyUI.asm: the ChartBody updates the chart
+ * controllers: each selected chart combines its attributes into a
+ * notification block (MSG_CHART_GROUP_COMBINE_CHART_TYPE, ..., sent as
+ * a classed event), which goes to the application's GCN list.  Classed
+ * events for the chart classes go to the selected charts.
+ */
+@include "chartInt.goh"
+
+/*
+ * What MSG_CHART_BODY_UPDATE_UI records for which class and sends to
+ * which list.  WARNING: in the OPPOSITE order of the ChartUpdateUIFlags
+ * (CUUIF_CHART_TYPE is bit 0).  The three messages take (MemHandle).
+ */
+static const UpdateTableEntry UpdateTable[] = {
+    { MSG_CHART_GROUP_COMBINE_CHART_TYPE,
+      sizeof(TypeNotificationBlock),
+      (ClassStruct *) &ChartGroupClass,
+      GAGCNLT_APP_TARGET_NOTIFY_CHART_TYPE_CHANGE,
+      GWNT_CHART_TYPE_CHANGE },
+    { MSG_CHART_GROUP_COMBINE_GROUP_FLAGS,
+      sizeof(GroupNotificationBlock),
+      (ClassStruct *) &ChartGroupClass,
+      GAGCNLT_APP_TARGET_NOTIFY_CHART_GROUP_FLAGS,
+      GWNT_CHART_GROUP_FLAGS },
+    { MSG_AXIS_COMBINE_NOTIFICATION_DATA,
+      sizeof(AxisNotificationBlock),
+      (ClassStruct *) &AxisClass,
+      GAGCNLT_APP_TARGET_NOTIFY_CHART_AXIS_ATTRIBUTES,
+      GWNT_CHART_AXIS_ATTRIBUTES }
+};
+
+#define UPDATE_TABLE_ENTRIES	(sizeof(UpdateTable) / sizeof(UpdateTable[0]))
+
+/*
+ * The classes of the chart library (the asm compared the class' segment
+ * with ChartClassStructures, the resource that holds them all).
+ */
+static ClassStruct * const ChartLibraryClasses[] = {
+    (ClassStruct *) &ChartBodyClass,
+    (ClassStruct *) &ChartObjectClass,
+    (ClassStruct *) &ChartObjectMultipleClass,
+    (ClassStruct *) &ChartObjectDualClass,
+    (ClassStruct *) &ChartCompClass,
+    (ClassStruct *) &ChartGroupClass,
+    (ClassStruct *) &AxisClass,
+    (ClassStruct *) &CategoryAxisClass,
+    (ClassStruct *) &ValueAxisClass,
+    (ClassStruct *) &PlotAreaClass,
+    (ClassStruct *) &SeriesGroupClass,
+    (ClassStruct *) &ColumnClass,
+    (ClassStruct *) &BarClass,
+    (ClassStruct *) &SeriesDualClass,
+    (ClassStruct *) &LineSeriesClass,
+    (ClassStruct *) &AreaClass,
+    (ClassStruct *) &ScatterClass,
+    (ClassStruct *) &PieClass,
+    (ClassStruct *) &HighLowClass,
+    (ClassStruct *) &LegendClass,
+    (ClassStruct *) &LegendPairClass,
+    (ClassStruct *) &LegendItemClass,
+    (ClassStruct *) &TitleClass,
+    (ClassStruct *) &ChartRectClass,
+    (ClassStruct *) &ChartSplineGuardianClass,
+    (ClassStruct *) &ChartLineClass,
+    (ClassStruct *) &ChartTypeControlClass,
+    (ClassStruct *) &ChartGroupControlClass,
+    (ClassStruct *) &ChartAxisControlClass,
+    (ClassStruct *) &ChartGridControlClass
+};
+
+static Boolean
+IsChartLibraryClass(ClassStruct *cls)
+{
+    word i;
+
+    for (i = 0; i < sizeof(ChartLibraryClasses) /
+		    sizeof(ChartLibraryClasses[0]); i++) {
+	if (ChartLibraryClasses[i] == cls)
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SendClassedEventToSelectedCharts
+ ***********************************************************************
+ * MSG_META_SEND_CLASSED_EVENT with a copy of the event to each selected
+ * chart group; the event is freed when done.
+ */
+typedef struct {
+    EventHandle		SCED_event;
+    TravelOption	SCED_whereTo;
+} SendClassedEventData;
+
+static Boolean
+SendClassedEventCB(optr body, optr group, void *cbData)
+{
+    SendClassedEventData *d = cbData;
+    EventHandle dup;
+
+    (void) body;
+    if (ChartObjectInstOf(group)->COI_selection) {
+	dup = ObjDuplicateMessage(d->SCED_event);
+	@call group::MSG_META_SEND_CLASSED_EVENT(dup, d->SCED_whereTo);
+    }
+    return FALSE;
+}
+
+static void
+SendClassedEventToSelectedCharts(optr oself, EventHandle event,
+				 TravelOption whereTo)
+{
+    SendClassedEventData d;
+
+    d.SCED_event = event;
+    d.SCED_whereTo = whereTo;
+    (void) ChartBodyProcessChildren(oself, SendClassedEventCB, &d);
+    ObjFreeMessage(event);
+}
+
+/***********************************************************************
+ *		AllocNotifyBlock
+ ***********************************************************************
+ * The (zeroed, sharable) block to update the UI with, one reference;
+ * 0 if it cannot be allocated (the asm's carry).
+ */
+static MemHandle
+AllocNotifyBlock(word size)
+{
+    MemHandle h = MemAlloc(size, HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+
+    if (h)
+	MemInitRefCount(h, 1);
+    return h;
+}
+
+/***********************************************************************
+ *		SendCombineEvent
+ ***********************************************************************
+ * The entry's message with a new notification block to its class,
+ * sent to the selected charts.  Returns the block, or 0 if the body
+ * does not have the target or no chart combined anything into it
+ * (freed then).  TRUE (the asm's carry): the block could not be
+ * allocated (then nothing is sent).
+ */
+static Boolean
+SendCombineEvent(optr oself, const UpdateTableEntry *e, MemHandle *block)
+{
+    MemHandle h;
+    EventHandle ev = 0;
+    ChartNotifyBlockHeader *hdr;
+    Boolean found;
+
+    *block = 0;
+    /* see if we have the target; if not, a NULL block */
+    if (!(ChartBodyInstOf(oself)->GBI_fileStatus & GOFS_TARGETED))
+	return FALSE;
+    h = AllocNotifyBlock(e->UTE_size);
+    if (!h)
+	return TRUE;
+    CObjMessageP(MF_RECORD, (optr) (uintptr_t) e->UTE_class,
+		 e->UTE_message, &h, sizeof(h), &ev, sizeof(ev));
+    /* to all selected charts */
+    SendClassedEventToSelectedCharts(oself, ev, (TravelOption) TO_TARGET);
+    /* if no object responded, free the notify block */
+    hdr = MemLock(h);
+    found = (hdr->CNBH_flags & CCF_FOUND) != 0;
+    MemUnlock(h);
+    if (!found) {
+	MemFree(h);
+	h = 0;
+    }
+    *block = h;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		UpdateControllerLow
+ ***********************************************************************
+ * The data block (0: null data) with MSG_META_NOTIFY_WITH_DATA_BLOCK to
+ * the application's GCN list, by the process.
+ */
+static void
+UpdateControllerLow(MemHandle block, GeoWorksGenAppGCNListType list,
+		    GeoWorksNotificationType type)
+{
+    EventHandle ev;
+    GCNListSendFlags flags = GCNLSF_SET_STATUS;
+    optr proc = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    if (block)
+	MemIncRefCount(block);			/* one more reference */
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS, type, block);
+    /* no data block: ignore it if the status is transitioning */
+    if (!block)
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send proc::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(flags, ev, block,
+				list, MANUFACTURER_ID_GEOWORKS);
+    if (block)
+	MemDecRefCount(block);			/* we're done with it */
+}
+
+/***********************************************************************
+ *		ChartBodyUpdateUI	MSG_CHART_BODY_UPDATE_UI
+ ***********************************************************************
+ * Query each of the selected charts for their attributes (the flags
+ * say which) and update the controllers.  While the body is suspended
+ * the flags are kept for MSG_META_UNSUSPEND.
+ */
+@extern method ChartBodyClass, MSG_CHART_BODY_UPDATE_UI
+{
+    word bits = flags;
+    word e;
+    MemHandle block;
+
+    if (pself->GBI_suspendCount) {
+	pself->CBI_unSuspendFlags |= flags;
+	return;
+    }
+    for (e = 0; e < UPDATE_TABLE_ENTRIES; e++, bits >>= 1) {
+	if (!(bits & 1))
+	    continue;
+	/*
+	 * the event to the chart objects that combine the notification
+	 * data, then the block to the UI controller
+	 */
+	if (SendCombineEvent(oself, &UpdateTable[e], &block))
+	    continue;
+	UpdateControllerLow(block, UpdateTable[e].UTE_gcnListType,
+			    UpdateTable[e].UTE_notificationType);
+    }
+}
+
+/***********************************************************************
+ *		ChartBodySendClassedEvent	MSG_META_SEND_CLASSED_EVENT
+ ***********************************************************************
+ * An event for one of the chart library's classes goes to all selected
+ * charts (and is freed); the rest to the superclass.
+ */
+@extern method ChartBodyClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+
+    (void) pself;
+    (void) ObjGetMessageInfo(event, &dest);
+    if (IsChartLibraryClass((ClassStruct *) (uintptr_t) dest)) {
+	SendClassedEventToSelectedCharts(oself, event, whereTo);
+	return;
+    }
+    @callsuper();
+}

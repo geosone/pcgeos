@@ -1,0 +1,611 @@
+/*
+ * axisValue.goc -- after axisValue.asm: ValueAxisClass, the axis of the
+ * values: its range from the data, the tick units and number of
+ * labels, its geometry, and the value positions (MSG_AXIS_GET_VALUE_
+ * POSITION of AxisClass).
+ *
+ * The arithmetic is on the math library's FP stack as in the asm; the
+ * comments show the stack, top on the right (M max, m min, f first
+ * min, F first max).
+ */
+@include "chartInt.goh"
+@include "chartObjs.goh"
+#include <stddef.h>
+
+static void ComputeDefaultRange(optr axis);
+static void AxisFloatPopNumber(optr axis, word offset);
+static void ValueAxisComputeTickUnits(optr axis);
+static void SetRangeForFullPercent(optr axis);
+static void ComputeFirstMinMaxBothPositive(void);
+static Boolean SeeIfMaxEqualsMin(void);
+static void ComputeFirstMinMaxBothNegative(void);
+static void ComputeFirstMinMaxDifferentSign(void);
+static word ComputeMaxLabelCount(optr axis);
+static void ComputeMajorTickUnit(optr axis, word maxLabels);
+static void ComputeMinorTickUnit(optr axis);
+static void ComputeIntersectionPosition(optr axis);
+static void ComputeNumLabels(optr axis);
+static void ValueAxisComputeMaxLabelSize(optr axis);
+static word AxisGetNumberWidth(optr axis, const FloatNum *num,
+			       GStateHandle gstate);
+static void CalcFloatDiff(AxisNotificationBlock *anb, AxisFloatDiffs bit,
+			  const FloatNum *source, const FloatNum *dest);
+
+/* the major tick multipliers: 1, 2, 5 */
+static const FloatNum MajorTickTable[] = {
+    {0, 0, 0, 0x8000, 0x3fff},
+    {0, 0, 0, 0x8000, 0x4000},
+    {0, 0, 0, 0xa000, 0x4001}
+};
+#define MAJOR_TICK_TABLE_LENGTH \
+	(sizeof(MajorTickTable) / sizeof(MajorTickTable[0]))
+
+/*
+ * MSG_AXIS_GET_VALUE_POSITION (AxisClass): the position of the value of
+ * (series, category); TRUE (carry) if that entry is empty.
+ */
+@extern method AxisClass, MSG_AXIS_GET_VALUE_POSITION
+{
+    if (@call UtilGetChartGroupOD(OptrToHandle(oself))::
+	MSG_CHART_GROUP_GET_VALUE((byte) series, category)) {
+	return TRUE;
+    }
+    return AxisValueToPositionInt(oself, position);
+}
+
+/*
+ * MSG_CHART_OBJECT_BUILD: a value axis with major ticks, and labels
+ * unless the chart shows the values; the default range from the data.
+ * Then the superclass.
+ */
+@extern method ValueAxisClass, MSG_CHART_OBJECT_BUILD
+{
+    AxisTickAttributes set = ATA_MAJOR_TICKS, clear = 0;
+    ChartType t;
+    ChartVariationByte v;
+    ChartFlags f;
+
+    pself->AI_attr |= AA_VALUE;
+    /* no tick labels if the chart shows the values */
+    UtilGetChartAttributes(OptrToHandle(oself), &t, &v, &f);
+    if (f & CF_VALUES) {
+	clear = ATA_LABELS;
+    } else {
+	set |= ATA_LABELS;
+    }
+    /* the common routine does not care whether X or Y axis */
+    AxisSetTickAttributesCommon(oself, set, clear);
+    /* (sets the geometry and image flags if the range changes) */
+    ComputeDefaultRange(oself);
+    return @callsuper();
+}
+
+/*
+ * ComputeDefaultRange: AI_min and AI_max from the maximum and minimum
+ * of the axis' series, rounded to the order of their difference (0 to
+ * 1 for full percent charts and when there are no numbers).
+ */
+static void
+ComputeDefaultRange(optr axis)
+{
+    ChartType type;
+    ChartVariationByte variation;
+    ChartFlags flags;
+    ValueAxisInstance *p;
+    Boolean maxNeg, minNeg;
+    word order;
+
+    UtilGetChartAttributes(OptrToHandle(axis), &type, &variation, &flags);
+    if ((flags & (CF_PERCENT | CF_FULL)) == (CF_PERCENT | CF_FULL)) {
+	SetRangeForFullPercent(axis);
+	return;
+    }
+    /* max and min on the FP stack; none: 0 and 1 */
+    p = ValueAxisInstOf(axis);
+    if (@call UtilGetChartGroupOD(OptrToHandle(axis))::
+	MSG_CHART_GROUP_GET_SERIES_MAX_MIN(p->VAI_firstSeries,
+					   p->VAI_lastSeries)) {
+	SetRangeForFullPercent(axis);
+	return;
+    }
+
+    /* the signs of max and min */
+    FloatDup();				/* fp: M, m, m */
+    FloatPick(3);			/* fp: M, m, m, M */
+    maxNeg = FloatLt0() ? TRUE : FALSE;
+    minNeg = FloatLt0() ? TRUE : FALSE;
+
+    /* fp: M, m -> M, m, f, F */
+    if (maxNeg != minNeg) {
+	ComputeFirstMinMaxDifferentSign();
+    } else if (maxNeg) {
+	ComputeFirstMinMaxBothNegative();
+    } else {
+	ComputeFirstMinMaxBothPositive();
+    }
+
+    /* the order of the difference */
+    FloatDup();				/* fp: M, m, f, F, F */
+    FloatPick(3);			/* fp: M, m, f, F, F, f */
+    FloatSub();				/* fp: M, m, f, F, (F-f) */
+    FloatLog();				/* fp: M, m, f, F, l10(d) */
+    order = (word) FloatFloatToDword();
+    ValueAxisInstOf(axis)->VAI_diffOrder = order;
+    Float10ToTheX((sword) (order - 1));	/* fp: M, m, f, F, O */
+
+    /* the maximum */
+    FloatSwap();			/* fp: M, m, f, O, F */
+    FloatPick(2);			/* fp: M, m, f, O, F, O */
+    FloatDivide();			/* fp: M, m, f, O, F/O */
+    FloatCeiling();			/* fp: M, m, f, O, !F/O! */
+    FloatPick(2);			/* fp: M, m, f, O, !F/O!, O */
+    FloatMultiply();			/* fp: M, m, f, O, !F/O!*O */
+    AxisFloatPopNumber(axis, (word) offsetof(AxisInstance, AI_max));
+
+    /* the minimum */
+    FloatSwap();			/* fp: M, m, O, f */
+    FloatPick(2);			/* fp: M, m, O, f, O */
+    FloatDivide();			/* fp: M, m, O, f/O */
+    FloatFloor();			/* fp: M, m, O, |f/O| */
+    FloatMultiply();			/* fp: M, m, |f/O|*O */
+    AxisFloatPopNumber(axis, (word) offsetof(AxisInstance, AI_min));
+
+    /* discard the partial results */
+    FloatDrop();			/* fp: M */
+    FloatDrop();			/* fp: */
+}
+
+/*
+ * AxisFloatPopNumber: pop a number into the instance data at offset
+ * (from the start of the object); if it differs from what was there,
+ * mark the image and geometry invalid.
+ */
+static void
+AxisFloatPopNumber(optr axis, word offset)
+{
+    FloatNum num;
+    FloatNum *field;
+
+    FloatPopNumber(&num);
+    field = ChartObjectFieldPtr(axis, FloatNum, offset);
+    if (memcmp(field, &num, sizeof(num)) == 0) {
+	return;
+    }
+    *field = num;
+    (void) @call axis::MSG_CHART_OBJECT_MARK_INVALID(
+	COS_IMAGE_INVALID | COS_GEOMETRY_INVALID, 0);
+}
+
+/*
+ * ValueAxisComputeTickUnits: the tick units and number of labels for
+ * the axis' range and size (not user set).
+ */
+static void
+ValueAxisComputeTickUnits(optr axis)
+{
+    word maxLabels;
+
+    AxisInstOf(axis)->AI_attr &= (AxisAttributes) ~AA_USER_SET_BOUNDS;
+    maxLabels = ComputeMaxLabelCount(axis);
+    ComputeMajorTickUnit(axis, maxLabels);
+    ComputeNumLabels(axis);
+    ComputeMinorTickUnit(axis);
+}
+
+/*
+ * SetRangeForFullPercent: the range 0 to 1.
+ */
+static void
+SetRangeForFullPercent(optr axis)
+{
+    ValueAxisInstOf(axis)->VAI_diffOrder = 0;
+    Float0();
+    AxisFloatPopNumber(axis, (word) offsetof(AxisInstance, AI_min));
+    Float1();
+    AxisFloatPopNumber(axis, (word) offsetof(AxisInstance, AI_max));
+}
+
+/*
+ * ComputeFirstMinMaxBothPositive: fp: M, m -> M, m, f, F with f = m -
+ * (M - m) / 2, but not below zero, and F = M.
+ */
+static void
+ComputeFirstMinMaxBothPositive(void)
+{
+    if (SeeIfMaxEqualsMin()) {
+	return;
+    }
+    FloatDup();				/* fp: M, m, m */
+    FloatPick(3);			/* fp: M, m, m, M */
+    FloatPick(3);			/* fp: M, m, m, M, m */
+    FloatSub();				/* fp: M, m, m, (M-m) */
+    FloatDivide2();			/* fp: M, m, m, (M-m)/2 */
+    FloatSub();				/* fp: M, m, m-(M-m)/2 */
+    /* all the data above zero: the axis must not start below it */
+    FloatDup();				/* fp: M, m, f, f */
+    if (FloatLt0()) {			/* fp: M, m, f */
+	FloatDrop();			/* fp: M, m */
+	Float0();			/* fp: M, m, 0 */
+    }
+    FloatPick(3);			/* fp: M, m, f, F */
+}
+
+/*
+ * SeeIfMaxEqualsMin: fp: M, m.  If they are equal, TRUE (carry) and
+ * fp: M, m, f, F with f = m - 1, F = f + 2.
+ */
+static Boolean
+SeeIfMaxEqualsMin(void)
+{
+    if (FloatComp() != 0) {
+	return FALSE;
+    }
+    FloatDup();				/* M, m, m */
+    Float1();
+    FloatSub();				/* M, m, f */
+    FloatDup();				/* M, m, f, f */
+    Float2();
+    FloatAdd();				/* M, m, f, F */
+    return TRUE;
+}
+
+/*
+ * ComputeFirstMinMaxBothNegative: fp: M, m -> M, m, f, F with f = m and
+ * F = M + (M - m) / 2, but not above zero.
+ */
+static void
+ComputeFirstMinMaxBothNegative(void)
+{
+    if (SeeIfMaxEqualsMin()) {
+	return;
+    }
+    FloatPick(2);			/* fp: M, m, M */
+    FloatPick(3);			/* fp: M, m, M, M */
+    FloatPick(3);			/* fp: M, m, M, M, m */
+    FloatSub();				/* fp: M, m, M, (M-m) */
+    FloatDivide2();			/* fp: M, m, M, (M-m)/2 */
+    FloatAdd();				/* fp: M, m, F */
+    FloatPick(2);			/* fp: M, m, F, f */
+    FloatSwap();			/* fp: M, m, f, F */
+    FloatDup();				/* fp: M, m, f, F, F */
+    if (!FloatLt0()) {			/* fp: M, m, f, F */
+	FloatDrop();			/* fp: M, m, f */
+	Float0();			/* fp: M, m, f, F */
+    }
+}
+
+/*
+ * ComputeFirstMinMaxDifferentSign: fp: M, m -> M, m, f, F with f = m,
+ * F = M.
+ */
+static void
+ComputeFirstMinMaxDifferentSign(void)
+{
+    FloatDup();				/* fp: M, m, f */
+    FloatPick(3);			/* fp: M, m, f, F */
+}
+
+/*
+ * ComputeMaxLabelCount: how many labels fit on the axis (from 1 to 8;
+ * 8 if the labels have no size).
+ */
+static word
+ComputeMaxLabelCount(optr axis)
+{
+    word distance = AxisGetPlotDistance(axis);
+    AxisInstance *p = AxisInstOf(axis);
+    word labelSize;
+    sword n;
+
+    if (p->AI_attr & AA_VERTICAL) {
+	labelSize = (word) p->AI_maxLabelSize.P_y;
+    } else {
+	labelSize = (word) p->AI_maxLabelSize.P_x;
+    }
+    if (labelSize == 0) {
+	return 8;
+    }
+    n = (sword) (word) (distance / labelSize);
+    /* at least one label, at most 8 */
+    if (n < 1) {
+	n = 1;
+    }
+    if (n > 8) {
+	n = 8;
+    }
+    return (word) n;
+}
+
+/*
+ * ComputeMajorTickUnit: AI_tickMajorUnit: the smallest t * 10^x (t 1, 2
+ * or 5, x from diffOrder - 1 up) with (max - min) / unit not above
+ * maxLabels.
+ */
+static void
+ComputeMajorTickUnit(optr axis, word maxLabels)
+{
+    ValueAxisInstance *p = ValueAxisInstOf(axis);
+    word i;
+
+    /* l: max labels, P: 10^(diffO-1), m: max-min, x: the unit tried */
+    FloatWordToFloat(p->VAI_diffOrder);
+    FloatPushNumber(&p->AI_max);
+    FloatPushNumber(&p->AI_min);
+    FloatSub();				/* fp: m */
+    FloatWordToFloat(maxLabels);	/* fp: m, l */
+    Float10ToTheX((sword) (p->VAI_diffOrder - 1));	/* fp: m, l, P */
+
+    i = 0;
+    for (;;) {
+	/* fp: m, l, P */
+	if (i > MAJOR_TICK_TABLE_LENGTH - 1) {
+	    /* out of multipliers: the next power of ten */
+	    FloatMultiply10();
+	    i = 0;
+	}
+	FloatDup();			/* fp: m, l, P, P */
+	FloatPushNumber((FloatNum *) &MajorTickTable[i]);
+					/* fp: m, l, P, P, t */
+	FloatMultiply();		/* fp: m, l, P, x */
+	FloatDup();			/* fp: m, l, P, x, x */
+	FloatPick(5);			/* fp: m, l, P, x, x, m */
+	FloatSwap();			/* fp: m, l, P, x, m, x */
+	FloatDivide();			/* fp: m, l, P, x, m/x */
+	FloatPick(4);			/* fp: m, l, P, x, m/x, l */
+	if (FloatCompAndDrop() <= 0) {	/* fp: m, l, P, x */
+	    break;			/* m/x <= l: this one works */
+	}
+	FloatDrop();			/* fp: m, l, P */
+	i++;
+    }
+    /* fp: m, l, P, x */
+    FloatPopNumber(&ValueAxisInstOf(axis)->AI_tickMajorUnit);
+    FloatDrop();			/* 10^x */
+    FloatDrop();			/* max labels */
+    FloatDrop();			/* (max-min) */
+    FloatDrop();			/* diffO */
+}
+
+/*
+ * ComputeMinorTickUnit: AI_tickMinorUnit = AI_tickMajorUnit / 2.
+ */
+static void
+ComputeMinorTickUnit(optr axis)
+{
+    FloatPushNumber(&AxisInstOf(axis)->AI_tickMajorUnit);
+    Float2();
+    FloatDivide();
+    FloatPopNumber(&AxisInstOf(axis)->AI_tickMinorUnit);
+}
+
+/*
+ * ComputeIntersectionPosition: AI_intersect, where the related axis
+ * crosses: 0 if min and max differ in sign, else max (both negative) or
+ * min (both positive).
+ */
+static void
+ComputeIntersectionPosition(optr axis)
+{
+    AxisInstance *p = AxisInstOf(axis);
+    Boolean minNeg, maxNeg;
+
+    FloatPushNumber(&p->AI_min);
+    minNeg = FloatLt0() ? TRUE : FALSE;
+    FloatPushNumber(&p->AI_max);
+    maxNeg = FloatLt0() ? TRUE : FALSE;
+    if (minNeg != maxNeg) {
+	memset(&p->AI_intersect, 0, sizeof(p->AI_intersect));
+    } else if (minNeg) {
+	p->AI_intersect = p->AI_max;
+    } else {
+	p->AI_intersect = p->AI_min;
+    }
+}
+
+/*
+ * ComputeNumLabels: AI_numLabels = floor((max - min) / major unit) + 1.
+ */
+static void
+ComputeNumLabels(optr axis)
+{
+    AxisInstance *p = AxisInstOf(axis);
+
+    FloatPushNumber(&p->AI_max);
+    FloatPushNumber(&p->AI_min);
+    FloatSub();
+    FloatPushNumber(&p->AI_tickMajorUnit);
+    FloatDivide();
+    FloatFloor();
+    p->AI_numLabels = (word) ((word) FloatFloatToDword() + 1);
+}
+
+/*
+ * ComputeNumMinorTicks: floor((max - min) / minor unit) + 1.
+ */
+word
+ComputeNumMinorTicks(optr axis)
+{
+    AxisInstance *p = AxisInstOf(axis);
+
+    FloatPushNumber(&p->AI_max);
+    FloatPushNumber(&p->AI_min);
+    FloatSub();				/* fp = max - min */
+    FloatPushNumber(&p->AI_tickMinorUnit);
+    FloatDivide();			/* fp = fp/minorUnits */
+    FloatFloor();			/* fp = floor(fp) */
+    return (word) ((word) FloatFloatToDword() + 1);
+}
+
+/*
+ * MSG_CHART_OBJECT_RECALC_SIZE: the intersection and the label size,
+ * then the size (at least AXIS_MIN_PLOT_DISTANCE plus a label long) and
+ * the plot bounds (half a label in from the ends).  The size goes on to
+ * the superclass.
+ */
+@extern method ValueAxisClass, MSG_CHART_OBJECT_RECALC_SIZE
+{
+    Point axisSize;
+    sword ax, bx;
+
+    axisSize.P_x = (sword) width;
+    axisSize.P_y = (sword) height;
+    ComputeIntersectionPosition(oself);
+    ValueAxisComputeMaxLabelSize(oself);
+    pself = ValueAxisInstOf(oself);
+    if (!(pself->AI_attr & AA_VERTICAL)) {
+	/* width: max(MIN_PLOT_DISTANCE + label width, passed width) */
+	ax = (sword) (pself->AI_maxLabelSize.P_x + AXIS_MIN_PLOT_DISTANCE);
+	if ((sword) width < ax) {
+	    width = (word) ax;
+	}
+	axisSize.P_x = (sword) width;
+	/* height: the axis and a label */
+	axisSize.P_y = (sword) (AXIS_STANDARD_AXIS_HEIGHT +
+				pself->AI_maxLabelSize.P_y);
+	/* plot bounds: half a label in from both ends */
+	ax = (sword) ((word) pself->AI_maxLabelSize.P_x >> 1);
+	width = (word) (width - ax);
+	pself->AI_plotBounds.R_left = ax;
+	pself->AI_plotBounds.R_right = (sword) width;
+	pself->AI_plotBounds.R_top = AXIS_ABOVE_HEIGHT;
+	pself->AI_plotBounds.R_bottom = AXIS_ABOVE_HEIGHT;
+    } else {
+	/* height: max(MIN_PLOT_DISTANCE + label height, passed height) */
+	ax = (sword) (pself->AI_maxLabelSize.P_y + AXIS_MIN_PLOT_DISTANCE);
+	if ((sword) height < ax) {
+	    height = (word) ax;
+	}
+	axisSize.P_y = (sword) height;
+	/* width: a label and the ticks */
+	bx = pself->AI_maxLabelSize.P_x;
+	axisSize.P_x = (sword) (bx + AXIS_STANDARD_AXIS_WIDTH);
+	/* plot bounds: half a label in from both ends, at the ticks */
+	ax = (sword) ((word) pself->AI_maxLabelSize.P_y >> 1);
+	height = (word) (height - ax);
+	pself->AI_plotBounds.R_top = ax;
+	pself->AI_plotBounds.R_bottom = (sword) height;
+	bx = (sword) (bx + AXIS_LEFT_WIDTH);
+	pself->AI_plotBounds.R_left = bx;
+	pself->AI_plotBounds.R_right = bx;
+    }
+    return @callsuper oself::ValueAxisClass::MSG_CHART_OBJECT_RECALC_SIZE(
+	(word) axisSize.P_x, (word) axisSize.P_y);
+}
+
+/*
+ * ValueAxisComputeMaxLabelSize: the width of the wider of max and min
+ * as labels (with room for ".5"), the height of a line of text; 0, 0
+ * without labels.
+ */
+static void
+ValueAxisComputeMaxLabelSize(optr axis)
+{
+    AxisInstance *p = (AxisInstance *) DerefChartObject(axis);
+    GStateHandle gstate;
+    FloatNum num;
+    sword cx, ax;
+    word height;
+
+    if (!(p->AI_tickAttr & ATA_LABELS)) {
+	p->AI_maxLabelSize.P_x = 0;
+	p->AI_maxLabelSize.P_y = 0;
+	return;
+    }
+    gstate = UtilCreateGStateForTextCalculations(axis);
+    num = AxisInstOf(axis)->AI_max;
+    cx = (sword) AxisGetNumberWidth(axis, &num, gstate);
+    num = AxisInstOf(axis)->AI_min;
+    ax = (sword) AxisGetNumberWidth(axis, &num, gstate);
+    if (ax < cx) {
+	ax = cx;
+    }
+    AxisInstOf(axis)->AI_maxLabelSize.P_x = ax;
+    GrDestroyState(gstate);
+    /* the height: the font's */
+    height = UtilGetTextLineHeight(axis);
+    AxisInstOf(axis)->AI_maxLabelSize.P_y = (sword) height;
+}
+
+/*
+ * MSG_AXIS_GEOMETRY_PART_2: the superclass (the plot bounds fitted to
+ * the related axis), then the tick units for the plot distance.
+ */
+@extern method ValueAxisClass, MSG_AXIS_GEOMETRY_PART_2
+{
+    SizeAsDWord size = @callsuper();
+
+    ValueAxisComputeTickUnits(oself);
+    return size;
+}
+
+/*
+ * AxisGetNumberWidth: the width of num as a label, plus that of ".5"
+ * and NUMBER_WIDTH_FUDGE_FACTOR.
+ */
+static word
+AxisGetNumberWidth(optr axis, const FloatNum *num, GStateHandle gstate)
+{
+    TCHAR buffer[MAX_CHART_TEXT_LENGTH + 1];
+    word width, width5;
+
+    FloatPushNumber((FloatNum *) num);
+    AxisFloatToAscii(OptrToHandle(axis), buffer);
+    width = GrTextWidth(gstate, (const char *) buffer, 0);
+    /* the width of ".5" */
+    MemLock(OptrToHandle(@Point5));
+    width5 = GrTextWidth(gstate, (const char *) LMemDeref(@Point5), 0);
+    MemUnlock(OptrToHandle(@Point5));
+    return (word) (width + width5 + NUMBER_WIDTH_FUDGE_FACTOR);
+}
+
+/*
+ * MSG_AXIS_COMBINE_NOTIFICATION_DATA: the superclass, then min, max and
+ * the tick units: the first value axis copies its minimum (only that:
+ * as the asm), the others mark the numbers that differ.
+ */
+@extern method ValueAxisClass, MSG_AXIS_COMBINE_NOTIFICATION_DATA
+{
+    AxisNotificationBlock *anb;
+    AxisInstance *p;
+
+    @callsuper();
+    anb = (AxisNotificationBlock *) MemLock(notifyBlock);
+    p = (AxisInstance *) DerefChartObject(oself);
+    if (anb->ANB_header.CNBH_flags & CCF_FOUND_VALUE_AXIS) {
+	CalcFloatDiff(anb, AFD_MIN, &p->AI_min, &anb->ANB_min);
+	CalcFloatDiff(anb, AFD_MAX, &p->AI_max, &anb->ANB_max);
+	CalcFloatDiff(anb, AFD_TICK_MAJOR_UNIT, &p->AI_tickMajorUnit,
+		      &anb->ANB_tickMajorUnit);
+	CalcFloatDiff(anb, AFD_TICK_MINOR_UNIT, &p->AI_tickMinorUnit,
+		      &anb->ANB_tickMinorUnit);
+    } else {
+	anb->ANB_min = p->AI_min;
+	anb->ANB_header.CNBH_flags |= CCF_FOUND_VALUE_AXIS;
+    }
+    MemUnlock(notifyBlock);
+}
+
+/*
+ * CalcFloatDiff: set bit in ANB_floatDiffs if the two numbers differ
+ * (bytewise).
+ */
+static void
+CalcFloatDiff(AxisNotificationBlock *anb, AxisFloatDiffs bit,
+	      const FloatNum *source, const FloatNum *dest)
+{
+    if (anb->ANB_floatDiffs & bit) {
+	return;
+    }
+    if (memcmp(source, dest, sizeof(FloatNum)) != 0) {
+	anb->ANB_floatDiffs |= bit;
+    }
+}
+
+/*
+ * MSG_VALUE_AXIS_SET_SERIES: the series the axis covers.
+ */
+@extern method ValueAxisClass, MSG_VALUE_AXIS_SET_SERIES
+{
+    pself->VAI_firstSeries = firstSeries;
+    pself->VAI_lastSeries = lastSeries;
+}

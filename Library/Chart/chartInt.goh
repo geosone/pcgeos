@@ -1,0 +1,1253 @@
+/*
+ * chartInt.goh -- the chart library in C (Port32): what its files share
+ * (chartConstants.def, chartMacros.def, chartGlobal.def and the class
+ * .def files cobject, ccomp, cgroup, axis, parea, sgroup, series,
+ * legend, title, cgrobj).  chartProto.goh, @included at the end, has
+ * the routines called across files.  The 16-bit build keeps the asm;
+ * nothing here is seen by it.
+ *
+ * The asm's register model and its C counterpart:
+ *   *ds:si  a chart object               optr oself (the first parameter)
+ *   ds:di   its instance (ChartObjectClass and all chart classes are
+ *           subclasses of MetaClass: no master part)
+ *                                        ChartObjectInstOf(o), ... below
+ *   ds      the chart's object block     MemHandle chartBlock
+ *                                        (OptrToHandle(oself))
+ *   *ds:dx, *ds:cx  another object of the same block
+ *                                        ChunkHandle (lptr instance
+ *                                        data) or optr, as the
+ *                                        prototype says
+ *   ss:bp   a parameter frame / the caller's locals (.enter inherit)
+ *                                        a pointer to the structure
+ *   di      a gstate                     GStateHandle gstate
+ *   carry                                Boolean result, TRUE = set
+ *   the FP stack                         the math library's stack of
+ *                                        the thread (math.h): the asm's
+ *                                        pushes and pops stay pushes and
+ *                                        pops (FloatPushNumber & co.)
+ * Instance pointers are taken again after anything that may move the
+ * chart block: a message to an object of the block (all chart objects
+ * of a chart are in one block), ObjInstantiate into it, ChunkArray
+ * inserts, LMemAlloc/LMemReAlloc, ObjVarAddData/ObjVarDeleteData.
+ *
+ * One chart is one object block: the ChartUI resource (UI/uiTemplate.ui:
+ * TemplateChartGroup, TemplateHorizComp, TemplateVertComp,
+ * TemplatePlotArea, TemplateSeriesGroup) duplicated into the document's
+ * VM file (CBody/cbodyCreate).  The template's chunk handles are the
+ * same in every chart block: utilsObject.goc has the routines that find
+ * the group, the series group, the plot area and the legend of a block
+ * (chartProto.goh); a file that needs the template objects themselves
+ * does @include "chartObjs.goh" (the uic output).
+ *
+ * "ax, cx, dx, bp to many objects" (ChartCompCallChildren,
+ * ChartBodyCallChildren, UtilCallAxes, ...): Port32 messages carry a
+ * goc -cg parameter structure (Port32/ABI.md section 5), so these
+ * routines take a ChartMessage (below) or a C callback with a data
+ * pointer, as GrObj's routines do (Library/GrObj/grobjInt.goh).  The
+ * usual way to message one object (the body, the group, the legend, the
+ * series group, an axis) is its optr (chartProto.goh) and @call/@send.
+ *
+ * Data compatibility (decided per structure):
+ * - The chart objects (ChartGroup and its tree, one object block per
+ *   chart in the spreadsheet document's VM file) and the ChartBody
+ *   (also in the document) are relocated and unrelocated by the object
+ *   system (Port32/ABI.md section 13d): their instance data, variable
+ *   data and chunks (the optr arrays of ChartObjectMultipleClass,
+ *   COMI_array1/2 and SGI_dropLines: chunk arrays of 8-byte optrs) have
+ *   the Port32 layout.  A 16-bit document's chart blocks cannot be read
+ *   (as for every object block of a document, section 14).
+ * - The chart data block (ChartData of CInclude/chart.goh, a VM block of
+ *   the same file, CGI_data) is made by the spreadsheet and kept in the
+ *   document: DOS16 byte layout, kept as is.  The header is three words
+ *   (CD_endOfData, CD_nRows, CD_nColumns), then nRows * nColumns word
+ *   offsets (row first), then the cells, each a ChartDataCellType byte
+ *   followed by nothing (CDCT_EMPTY), a null-terminated string of the
+ *   build's characters (CDCT_TEXT: bytes; wchars in a DBCS build) or a
+ *   10-byte FloatNum (CDCT_NUMBER).  CGroup/cgroupData adds (stacked and
+ *   full charts) seriesCount * categoryCount FloatNums at CD_endOfData,
+ *   series by series ("duplicates", CDA_HAS_DUPLICATES).  The offsets
+ *   are byte offsets from the start of the block, cells and numbers are
+ *   at any (also odd) address: read and write them with the
+ *   ChartData* helpers below (bytes, unaligned, little-endian), never
+ *   through a structure pointer.  This is the interface to the
+ *   spreadsheet (Library/Spreadsheet/Spreadsheet/spreadsheetChart.asm:
+ *   CreateChartData builds it with RangeEnum, VMAttach to CFP_file):
+ *   the spreadsheet port writes the same bytes.
+ * - The messages of the spreadsheet to the chart body (chart.goh):
+ *   MSG_CHART_BODY_CREATE_CHART takes ChartCreateParameters (memory only,
+ *   Port32 layout; CCP_data the data block's VMBlockHandle) and fills a
+ *   ChartCreateReturnParameters (CCRP_chart: the VM block handle of the
+ *   new chart's object block, which the spreadsheet keeps in its chart
+ *   cell); MSG_CHART_BODY_UPDATE_CHART takes those two VM block handles;
+ *   MSG_CHART_BODY_ATTACH an optr and a Message (32 bits on Port32),
+ *   which the body sends with one VMBlockHandle parameter (the chart's
+ *   block) when a chart is deleted: the spreadsheet's handler
+ *   (MSG_SPREADSHEET_DELETE_CHART) must take (VMBlockHandle).
+ * - The GrObj objects the chart makes (ChartRectClass, ChartLineClass,
+ *   ChartSplineGuardianClass, GrObj's own classes, groups and texts) are
+ *   GrObj's: GrObj's decisions (Library/GrObj/grobjInt.goh).  On the
+ *   clipboard ChartRect and ChartSplineGuardian say they are RectClass
+ *   and SplineGuardianClass (MSG_META_GET_CLASS), so the transfer holds
+ *   GrObj's classes; ChartLineClass keeps its own class, an
+ *   EntryPointRelocation to chart.lib's export number (chart32.gp keeps
+ *   chart.gp's numbers).
+ * - Memory only (Port32 layout): the Create*Params of the GrObj making
+ *   routines, the local variable structures (SeriesDrawLocalVars,
+ *   TickEnumVars, DataEnumVars, ...), the notification blocks sent to
+ *   this library's controllers (TypeNotificationBlock,
+ *   GroupNotificationBlock, AxisNotificationBlock: GCN, read by this
+ *   library only), the text blocks of MSG_CHART_GROUP_SET_*_TEXT.
+ *
+ * Float numbers are FloatNum (math.h: the 10-byte GEOS-80 number,
+ * FloatNumStruct, 2-byte aligned on Port32) and go through the math
+ * library's stack as in the asm; no host double.
+ *
+ * A routine that returned a flag in the carry returns a Boolean here,
+ * TRUE for carry set, unless its prototype says otherwise.
+ *
+ * SPIDER_CHART (the PIZZA product only) is not built: no C for
+ * axisSpider.asm and seriesSpider.asm, no Spider classes.
+ */
+@include <stdapp.goh>
+@include <chart.goh>
+@include <grobj.goh>
+@include <Objects/splineC.goh>
+@include <Objects/vTextC.goh>
+#include <math.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <vm.h>
+#include <chunkarr.h>
+#include <lmem.h>
+#include <object.h>
+#include <geoworks.h>
+#include <ec.h>
+#include <string.h>
+
+/***********************************************************************
+ *		Features (local.mk)
+ ***********************************************************************/
+
+/* the values of the 16-bit build (local.mk: GPC, GPC_ART; no XIP, no
+ * PIZZA) */
+#define FULL_EXECUTE_IN_PLACE		FALSE
+#ifndef GPC
+#define GPC				1
+#endif
+#ifndef GPC_ART
+#define GPC_ART				1
+#endif
+
+/***********************************************************************
+ *		Constants (chartConstants.def)
+ ***********************************************************************/
+
+#define MAX_CHART_TEXT_LENGTH		255
+/* the asm's buffer size in bytes; a C buffer is TCHAR
+ * [MAX_CHART_TEXT_LENGTH + 1] */
+#define CHART_TEXT_BUFFER_SIZE		((MAX_CHART_TEXT_LENGTH + 1) * \
+					 sizeof(TCHAR))
+#define MAX_DIGITS			12
+#define DECIMAL_DIGITS			2
+
+/* CreatePolylineFlags */
+typedef ByteFlags CreatePolylineFlags;
+#define CPF_CLOSED			0x02
+#define CPF_LEGEND			0x01
+
+/* CreateTextFlags */
+typedef ByteFlags CreateTextFlags;
+#define CTF_CENTERED			0x10
+#define CTF_SET_ON_CREATE		0x08
+#define CTF_MAX_HEIGHT			0x04
+#define CTF_USE_ANCHOR			0x02
+#define CTF_USE_CHAR_AND_PARA_ATTRS	0x01
+
+#define STANDARD_CHART_GROBJ_LOCKS	(GOL_MOVE | GOL_RESIZE | GOL_ROTATE | \
+					 GOL_DELETE | GOL_SKEW | GOL_GROUP)
+
+/* CreateGrObjFlags */
+typedef WordFlags CreateGrObjFlags;
+#define CGOF_USE_TOKENS			0x0400
+#define CGOF_AREA_COLOR			0x0200
+#define CGOF_AREA_MASK			0x0100
+#define CGOF_LINE_COLOR			0x0080
+#define CGOF_LINE_MASK			0x0040
+#define CGOF_LINE_STYLE			0x0020
+#define CGOF_ROTATED			0x0010
+#define CGOF_DRAW_ORDER			0x0008
+#define CGOF_ADD_TO_GROUP		0x0004
+#define CGOF_CUSTOM_BOUNDS		0x0002
+#define CGOF_CREATED			0x0001
+
+/*
+ * The parameters of the ChartObjectCreateOrUpdate* routines (memory
+ * only).  CGOP_position is relative to the ChartGroup object.
+ */
+typedef struct {
+    Point		CGOP_position;
+    Point		CGOP_size;
+    Color		CGOP_areaColor;
+    Color		CGOP_lineColor;
+    SystemDrawMask	CGOP_areaMask;
+    SystemDrawMask	CGOP_lineMask;
+    LineStyle		CGOP_lineStyle;
+    word		CGOP_lineToken;
+    word		CGOP_areaToken;
+    GrObjLocks		CGOP_locks;
+    word		CGOP_drawOrder;
+    CreateGrObjFlags	CGOP_flags;
+    optr		CGOP_group;
+    Point		CGOP_groupCenter;
+} CreateGrObjParams;
+
+typedef struct {
+    CreateGrObjParams	CGSP_common;
+    GStateHandle	CGSP_gstring;
+    VMBlockHandle	CGSP_vmBlock;
+} CreateGStringParams;
+
+typedef struct {
+    CreateGrObjParams	CRP_common;
+} CreateRectParams;
+
+typedef struct {
+    CreateGrObjParams	CPP_common;
+    Point		*CPP_points;	/* asm: fptr (segment of the locked
+					 * points block, offset 0) */
+    word		CPP_numPoints;
+    CreatePolylineFlags	CPP_flags;
+    MarkerShape		CPP_markerShape;
+} CreatePolylineParams;
+
+/* MinMaxType */
+typedef ByteEnum MinMaxType;
+#define MMT_MIN				0
+#define MMT_CENTER			1
+#define MMT_MAX				2
+
+/* TextAnchorFlags: TAF_H:2, TAF_V:2 */
+typedef ByteFlags TextAnchorFlags;
+#define TAF_H				0x0c
+#define TAF_H_OFFSET			2
+#define TAF_V				0x03
+#define TAF_V_OFFSET			0
+#define TAF_MAKE(h, v)	((TextAnchorFlags) (((h) << TAF_H_OFFSET) | \
+					    ((v) << TAF_V_OFFSET)))
+/* TextAnchorType values (the asm passes them in cl) */
+typedef TextAnchorFlags TextAnchorType;
+#define TAT_TOP_LEFT		TAF_MAKE(MMT_MIN, MMT_MIN)
+#define TAT_TOP			TAF_MAKE(MMT_CENTER, MMT_MIN)
+#define TAT_TOP_RIGHT		TAF_MAKE(MMT_MAX, MMT_MIN)
+#define TAT_RIGHT		TAF_MAKE(MMT_MAX, MMT_CENTER)
+#define TAT_BOTTOM_RIGHT	TAF_MAKE(MMT_MAX, MMT_MAX)
+#define TAT_BOTTOM		TAF_MAKE(MMT_CENTER, MMT_MAX)
+#define TAT_BOTTOM_LEFT		TAF_MAKE(MMT_MIN, MMT_MAX)
+#define TAT_LEFT		TAF_MAKE(MMT_MIN, MMT_CENTER)
+#define TAT_CENTER		TAF_MAKE(MMT_CENTER, MMT_CENTER)
+
+typedef struct {
+    CreateGrObjParams	CTP_common;
+    TCHAR		*CTP_text;	/* asm: fptr */
+    CreateTextFlags	CTP_flags;
+    TextAnchorFlags	CTP_anchor;
+    VisTextCharAttr	*CTP_charAttr;	/* asm: nptr on the stack */
+    VisTextParaAttr	*CTP_paraAttr;	/* asm: nptr on the stack */
+} CreateTextParams;
+
+typedef struct {
+    CreateGrObjParams	CAP_common;
+    WWFixed		CAP_startAngle;
+    WWFixed		CAP_endAngle;
+} CreateArcParams;
+
+/*
+ * The table of CBody/cbodyUI (UpdateTable): what MSG_CHART_BODY_UPDATE_UI
+ * records for which class and sends to which GCN list.  The three
+ * combine messages all take (MemHandle notifyBlock).
+ */
+typedef struct {
+    Message			UTE_message;
+    word			UTE_size;
+    ClassStruct			*UTE_class;
+    GeoWorksGenAppGCNListType	UTE_gcnListType;
+    GeoWorksNotificationType	UTE_notificationType;
+} UpdateTableEntry;
+
+/*
+ * The fatal errors (enum FatalErrors from 0: chartConstants.def, in the
+ * asm's order; chart.def defines none).
+ */
+enum {
+    COLUMN_TOO_LARGE,
+    ROW_TOO_LARGE,
+    VALUE_GREATER_THAN_16_BITS,
+    EXPECTED_ZERO_VALUE,
+    DS_DI_NOT_POINTING_AT_AN_AXIS_OBJECT,
+    EXPECTED_NONZERO_VALUE,
+    INVALID_SELECTION_COUNT,
+    INCORRECT_END_OF_DATA_FIELD,
+    DS_DI_NOT_POINTING_TO_INSTANCE_DATA,
+    ILLEGAL_SERIES_NUMBER,
+    ILLEGAL_CATEGORY_NUMBER,
+    ILLEGAL_CALL_TABLE_VALUE,
+    DS_SI_NOT_A_CHART_OBJECT,
+    DS_DI_NOT_PLOT_AREA_INSTANCE_DATA,
+    DS_SI_NOT_SERIES_AREA,
+    ILLEGAL_CHART_TYPE,
+    DS_SI_NOT_SERIES_CLASS,
+    DS_SI_NOT_LEGEND_CLASS,
+    GROBJ_ALREADY_EXISTS,
+    DS_SI_NOT_COLUMN_CLASS,
+    ILLEGAL_PLOT_BOUNDS,
+    DS_SI_NOT_AXIS_CLASS,
+    CHART_REALIZE_CALLED_WITH_INVALID_GEOMETRY,
+    DS_SI_WRONG_CLASS,
+    INVALID_ELEMENT_NUMBER,
+    GROBJ_FIELD_FOR_MULTIPLE_OBJECT_NOT_NULL,
+    ILLEGAL_CHART_VARIATION,
+    ILLEGAL_FLAGS,
+    ILLEGAL_PARAMETER,
+    CHART_WRONG_NUMBER_ITEMS_ON_FP_STACK,
+    ILLEGAL_VALUE,
+    ILLEGAL_STATE,
+    OBJECT_NOT_FOUND,
+    OBJECT_NOT_IN_COMPOSITE,
+    REGISTER_WAS_TRASHED,
+    ILLEGAL_POINTER,
+    ILLEGAL_SEGMENT,
+    AXIS_ALREADY_HAS_TITLE,
+    TOO_MANY_ROWS,
+    TOO_MANY_COLUMNS,
+    NOT_A_VIS_GUARDIAN,
+    TITLE_ERROR,
+    INVALID_CLASS_SEGMENT
+};
+
+/***********************************************************************
+ *		Passing messages on (see the top of this file)
+ ***********************************************************************/
+
+/*
+ * A message with its goc -cg parameter structure and reply buffer, for
+ * the routines that passed "ax, cx, dx, bp" on to several objects
+ * (GrObj's descriptor, grobj.goh).  CHART_MESSAGE(MSG_X, &params,
+ * &reply), CHART_MESSAGE_NO_REPLY(MSG_X, &params),
+ * CHART_MESSAGE_NO_PARAMS(MSG_X).
+ */
+typedef GrObjMessageDesc ChartMessage;
+
+#define CHART_MESSAGE(m, p, r) \
+	((ChartMessage) {(m), (p), sizeof(*(p)), (r), sizeof(*(r))})
+#define CHART_MESSAGE_NO_REPLY(m, p) \
+	((ChartMessage) {(m), (p), sizeof(*(p)), NULL, 0})
+#define CHART_MESSAGE_NO_PARAMS(m) \
+	((ChartMessage) {(m), NULL, 0, NULL, 0})
+
+/*
+ * A callback per child (the asm's "bx = routine to call for each child,
+ * ax, cx, dx, bp its data" of ChartCompProcessChildren,
+ * ChartBodyProcessChildren, LegendProcessChildren): parent the
+ * composite, child the child, cbData the state the asm had in ax, cx,
+ * dx, bp.  TRUE stops (the asm's carry).  The same type as
+ * ObjCompProcessChildren's callback.
+ */
+typedef Boolean ChartChildCallback(optr parent, optr child, void *cbData);
+
+/***********************************************************************
+ *		The chart data block (see the top of this file)
+ ***********************************************************************/
+
+/* a word / FloatNum of the DOS16 data block at a byte offset (any
+ * alignment) */
+static inline word
+ChartDataGetWord(const void *block, word offset)
+{
+    const byte *p = (const byte *) block + offset;
+    return (word) (p[0] | (p[1] << 8));
+}
+
+static inline void
+ChartDataSetWord(void *block, word offset, word value)
+{
+    byte *p = (byte *) block + offset;
+    p[0] = (byte) value;
+    p[1] = (byte) (value >> 8);
+}
+
+/* FloatNum (5 little-endian words) from / to the block */
+static inline void
+ChartDataGetFloat(const void *block, word offset, FloatNum *num)
+{
+    word *w = (word *) num;
+    int i;
+    for (i = 0; i < 5; i++) {
+	w[i] = ChartDataGetWord(block, (word) (offset + 2 * i));
+    }
+}
+
+static inline void
+ChartDataSetFloat(void *block, word offset, const FloatNum *num)
+{
+    const word *w = (const word *) num;
+    int i;
+    for (i = 0; i < 5; i++) {
+	ChartDataSetWord(block, (word) (offset + 2 * i), w[i]);
+    }
+}
+
+/* the size of a FloatNum in the data block (DOS16: 10) */
+#define CHART_DATA_FLOAT_SIZE		10
+/* the offset table after the header (CD_cellOffsets of chart.goh: 6) */
+#define CHART_DATA_HEADER_SIZE		6
+
+/***********************************************************************
+ *		Macros (chartMacros.def)
+ ***********************************************************************/
+
+/* SmartShift, SHIFT, SortRegs, sort, Max, Min, abs, diff, fitU, FixRange,
+ * movP/addP/subP, movOD, movnf/addnf/subnf, memmov, MovMem: plain C.
+ * ECMakeSureZero / ECMakeSureNonZero: EC_ERROR_IF(x != 0,
+ * EXPECTED_ZERO_VALUE) / EC_ERROR_IF(x == 0, EXPECTED_NONZERO_VALUE).
+ * CallCheckTrash: a plain call. */
+#define ECCheckChartType(t) \
+	EC_ERROR_IF((t) > CT_HIGH_LOW, ILLEGAL_CHART_TYPE)
+/* (the asm compared against ChartColumnVariation * 2, i.e. 12) */
+#define ECCheckChartVariation(v) \
+	EC_ERROR_IF((v) >= 12, ILLEGAL_CHART_VARIATION)
+#define ECCheckFlags(value, allowed) \
+	EC_ERROR_IF(((value) & ~(allowed)) != 0, ILLEGAL_FLAGS)
+#define ECCheckEtype(value, limit) \
+	EC_ERROR_IF((value) >= (limit), ILLEGAL_VALUE)
+
+/***********************************************************************
+ *		ChartObjectClass (cobject.def)
+ ***********************************************************************/
+
+/* BuildChangeFlags: what changed to cause the current BUILD */
+typedef WordFlags BuildChangeFlags;
+#define BCF_CHART_TYPE			0x8000
+#define BCF_CHART_VARIATION		0x4000
+#define BCF_AXIS_REMOVE			0x2000
+#define BCF_AXIS_ROTATE			0x1000
+#define BCF_DATA			0x0800
+#define BCF_GROUP_FLAGS			0x0400
+#define BCF_GRID_FLAGS			0x0200
+#define BCF_LEGEND_PICTURE		0x0100
+#define BCF_LEGEND_REMOVE		0x0080
+#define BCF_CHART_VARIATION_ATTR	0x0040
+#define BCF_SERIES_COUNT		0x0020
+#define BCF_CATEGORY_COUNT		0x0010
+
+typedef ByteEnum ChartObjectRotationType;
+#define CORT_0_DEGREES			0
+#define CORT_90_DEGREES			1
+
+typedef ByteFlags ChartBorderEdges;
+#define CBE_TOP				0x80
+#define CBE_LEFT			0x40
+#define CBE_BOTTOM			0x20
+#define CBE_RIGHT			0x10
+
+typedef word ChartBorderType;
+#define CBT_NONE			0
+#define CBT_FRAME			2
+#define CBT_SHADOW			4
+
+typedef struct {
+    ChartBorderType	CBA_type;
+    ChartBorderEdges	CBA_edges;
+    word		CBA_thickness;
+} ChartBorderAttributes;
+
+typedef ByteFlags ChartObjectGeometryFlags;
+#define COGF_EXPAND_TO_FIT		0x40
+#define COGF_CENTER_HORIZONTALLY	0x20
+#define COGF_CENTER_VERTICALLY		0x10
+
+typedef ByteFlags ChartObjectState;
+#define COS_GEOMETRY_LOOP		0x40
+#define COS_BUILT			0x20
+#define COS_BUILD_INVALID		0x10
+#define COS_IMAGE_INVALID		0x08
+#define COS_IMAGE_PATH			0x04
+#define COS_GEOMETRY_INVALID		0x02
+#define COS_UPDATING			0x01
+
+/*
+ * A chart variation as one byte: the ChartVariation union of chart.goh
+ * (all its members are byte enums) where the asm kept a byte (cl/ch,
+ * CGI_variation).
+ */
+typedef byte ChartVariationByte;
+
+/* MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE: the asm's bp (series or category
+ * number, incremented by the series that count) and cx, dx (the maximum
+ * so far), updated in place */
+typedef struct {
+    word	CMTSP_number;
+    word	CMTSP_width;
+    word	CMTSP_height;
+} ChartMaxTextSizeParams;
+
+/* (the series' drawing state, series.def: below) */
+typedef struct _SeriesDrawLocalVars SeriesDrawLocalVars;
+
+@class ChartObjectClass, MetaClass;
+
+/*
+ * MSG_CHART_OBJECT_BUILD: bcf always; the children of the ChartGroup
+ * get its type, variation and flags (the asm's cl, ch, dx; the group's
+ * own handler takes them from its instance data).  Returns
+ * ChartReturnType (the ChartGroup only; CRT_OK otherwise).
+ */
+@message ChartReturnType MSG_CHART_OBJECT_BUILD(BuildChangeFlags bcf,
+		ChartType type, ChartVariationByte variation,
+		ChartFlags flags);
+/* in: the maximum size (cx, dx); returns the desired size */
+@message SizeAsDWord MSG_CHART_OBJECT_RECALC_SIZE(word width, word height);
+/* TRUE if the size changed (carry) */
+@message Boolean MSG_CHART_OBJECT_SET_SIZE(word width, word height);
+@message SizeAsDWord MSG_CHART_OBJECT_GET_SIZE();
+@message void MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE(
+		ChartMaxTextSizeParams *params);
+/* (cx, dx) as an XYValueAsDWord (graphics.h: DWORD_X, DWORD_Y) */
+@message XYValueAsDWord MSG_CHART_OBJECT_GET_POSITION();
+@message void MSG_CHART_OBJECT_SET_POSITION(sword x, sword y);
+/*
+ * MSG_CHART_OBJECT_REALIZE: type, variation and flags as BUILD (the
+ * ChartGroup passes them to its children: cgroupRealize); locals is the
+ * SeriesDrawLocalVars of the SeriesGroup or the Legend, which their
+ * realize handlers set up and pass to their children (the asm passed
+ * its frame in bp through the superclass), NULL elsewhere.
+ */
+@message void MSG_CHART_OBJECT_REALIZE(ChartType type,
+		ChartVariationByte variation, ChartFlags flags,
+		SeriesDrawLocalVars *locals);
+@message void MSG_CHART_OBJECT_SET_STATE(ChartObjectState set,
+		ChartObjectState clear);
+/* notFirst: the asm's dx (nonzero if not the first child called);
+ * returns the asm's dx (TRUE) */
+@message word MSG_CHART_OBJECT_MARK_INVALID(ChartObjectState flags,
+		word notFirst);
+@message word MSG_CHART_OBJECT_MARK_TREE_INVALID(ChartObjectState flags,
+		word notFirst);
+/* the parent, an object of the same block (asm: *ds:cx) */
+@message ChunkHandle MSG_CHART_OBJECT_FIND_PARENT();
+@message void MSG_CHART_OBJECT_GROBJ_MOVED(optr grobj);
+@message void MSG_CHART_OBJECT_GROBJ_SELECTED(optr grobj);
+@message void MSG_CHART_OBJECT_GROBJ_UNSELECTED(optr grobj);
+@message void MSG_CHART_OBJECT_GROBJ_RESIZED(optr grobj);
+/* returns non-zero to really delete the object (asm: bp) */
+@message word MSG_CHART_OBJECT_GROBJ_DELETED(optr grobj);
+@message void MSG_CHART_OBJECT_GROBJ_ATTRED(optr grobj);
+/* number: series or category number (cx) */
+@message void MSG_CHART_OBJECT_SELECT(word number);
+@message void MSG_CHART_OBJECT_UNSELECT(word number);
+@message optr MSG_CHART_OBJECT_FIND_GROBJ();
+@message void MSG_CHART_OBJECT_CLEAR_ALL_GROBJES();
+/*
+ * MSG_CHART_OBJECT_SEND_TO_GROBJ: send msg to all grobjects of this
+ * object and its children.  hum is the asm's dl, which the forwarded
+ * GrObj message gets as its only parameter (MSG_GO_BECOME_SELECTED);
+ * messages without parameters ignore it (sent with a one-byte
+ * parameter structure by CObjMessageP).
+ */
+@message void MSG_CHART_OBJECT_SEND_TO_GROBJ(Message msg,
+		HandleUpdateMode hum);
+@message void MSG_CHART_OBJECT_REMOVE();
+/* the text object to measure with (asm: ^lcx:dx; no handler used the
+ * cx, dx, bp the .def mentions) */
+@message optr MSG_CHART_OBJECT_GET_GROBJ_TEXT();
+/* the draw list position of the top grobj (asm: cx) */
+@message word MSG_CHART_OBJECT_GET_TOP_GROBJ_POSITION();
+
+@instance @link COI_link;
+@instance ChartObjectGeometryFlags COI_geoFlags = 0;
+@instance word COI_selection = 0;
+/* relative to the upper left corner of the chart group */
+@instance Point COI_position = {0, 0};
+@instance Point COI_size = {0, 0};
+@instance ChartObjectState COI_state = 0;
+@instance optr COI_grobj = NullOptr;
+
+@endc
+
+/* ChartObjectMultipleClass: two chunk arrays of grobj optrs (elements
+ * of 8 bytes, Port32 layout), COI_grobj the "current" one */
+@class ChartObjectMultipleClass, ChartObjectClass;
+@instance ChunkHandle COMI_array1 = 0;
+@instance ChunkHandle COMI_array2 = 0;
+@endc
+
+/* ChartObjectDualClass: exactly two grobjs, COI_grobj the current */
+@class ChartObjectDualClass, ChartObjectClass;
+@instance optr CODI_grobj1 = NullOptr;
+@instance optr CODI_grobj2 = NullOptr;
+@endc
+
+/*
+ * ChartObjectMultipleType / ChartObjectDualType: the asm passed the
+ * offset of the instance variable that holds the array's chunk / the
+ * grobj's optr, from the start of the object (subclasses pass their own
+ * fields: COMT_DROP_LINES, CODT_GRID_LINES of the SeriesGroup).  The
+ * routines of cobjectMultiple / cobjectDual take that offset as a word.
+ */
+typedef word ChartObjectMultipleType;
+#define COMT_FIRST_ARRAY \
+	((ChartObjectMultipleType) offsetof(ChartObjectMultipleInstance, \
+					     COMI_array1))
+#define COMT_SECOND_ARRAY \
+	((ChartObjectMultipleType) offsetof(ChartObjectMultipleInstance, \
+					     COMI_array2))
+#define COMT_PICTURE			COMT_FIRST_ARRAY
+#define COMT_TEXT			COMT_SECOND_ARRAY
+
+typedef word ChartObjectDualType;
+#define CODT_FIRST_GROBJ \
+	((ChartObjectDualType) offsetof(ChartObjectDualInstance, CODI_grobj1))
+#define CODT_SECOND_GROBJ \
+	((ChartObjectDualType) offsetof(ChartObjectDualInstance, CODI_grobj2))
+#define CODT_PICTURE			CODT_FIRST_GROBJ
+#define CODT_TEXT			CODT_SECOND_GROBJ
+
+/* the instance variable at such an offset */
+#define ChartObjectFieldPtr(o, type, ofs) \
+	((type *) ((byte *) LMemDeref(o) + (ofs)))
+
+/***********************************************************************
+ *		ChartCompClass (ccomp.def)
+ ***********************************************************************/
+
+typedef ByteEnum ChartCompType;
+#define CCT_HORIZONTAL			0
+#define CCT_VERTICAL			2
+#define CCT_OVERLAP			4
+
+/* CComp/ccompGeometry, ccompPosition locals */
+typedef struct {
+    Point		RSLV_originalSize;
+    Point		RSLV_childSizes;
+    ChartCompType	RSLV_compType;
+    ChunkHandle		RSLV_expand;
+} RecalcSizeLocalVars;
+
+typedef struct {
+    Point		CCPV_relPos;
+    ChartCompType	CCPV_compType;
+    Point		CCPV_compSize;
+    ChunkHandle		CCPV_compChunkHandle;
+} ChartCompPositionVars;
+
+typedef ByteFlags ChartCompFlags;
+#define CCF_NO_LARGER_THAN_CHILDREN	0x80
+
+@class ChartCompClass, ChartObjectClass;
+
+/* child: an object of the same block (asm: *ds:dx) */
+@message void MSG_CHART_COMP_ADD_CHILD(optr child, CompChildFlags flags);
+/* child; or handle 0 and the chunk part the child's position (asm:
+ * cx = 0, dx = position) */
+@message void MSG_CHART_COMP_REMOVE_CHILD(optr child);
+@message void MSG_CHART_COMP_SET_TYPE(ChartCompType type);
+@message void MSG_CHART_COMP_SET_MARGIN(Rectangle *margin);
+
+@instance @composite CCI_comp = COI_link;
+@instance ChartCompType CCI_compType = CCT_HORIZONTAL;
+@instance ChartCompFlags CCI_compFlags = 0;
+@instance Rectangle CCI_margin = {0, 0, 0, 0};
+
+@endc
+
+/***********************************************************************
+ *		ChartGroupClass (cgroup.def)
+ ***********************************************************************/
+
+typedef ByteFlags ChartDataAttributes;
+#define CDA_ROWS_ARE_SERIES		0x10
+#define CDA_OVERRIDE			0x08
+#define CDA_HAS_SERIES_TITLES		0x04
+#define CDA_HAS_CATEGORY_TITLES		0x02
+#define CDA_HAS_DUPLICATES		0x01
+
+typedef ByteFlags ChartGroupFlags;
+#define CGF_LEGEND			0x80
+#define CGF_LEGEND_VERTICAL		0x40
+#define CGF_CHART_TITLE			0x20
+#define CGF_X_AXIS_TITLE		0x10
+#define CGF_Y_AXIS_TITLE		0x08
+
+typedef ByteFlags GridFlags;
+#define GF_MAJOR_X			0x08
+#define GF_MINOR_X			0x04
+#define GF_MAJOR_Y			0x02
+#define GF_MINOR_Y			0x01
+
+typedef ByteFlags DataEnumFlags;
+#define DEF_ADJUST_FOR_SERIES_TITLES	0x02
+#define DEF_ADJUST_FOR_CATEGORY_TITLES	0x01
+
+/*
+ * The locals of the data enumeration of CGroup/cgroupData (only there:
+ * its implementer may change the callback's type).  DEV_callback was a
+ * near routine called for each entry.
+ */
+typedef struct _DataEnumVars DataEnumVars;
+typedef Boolean DataEnumCallback(optr group, DataEnumVars *locals,
+				 byte series, word category);
+struct _DataEnumVars {
+    byte		DEV_firstSeries;
+    byte		DEV_lastSeries;
+    word		DEV_firstCategory;
+    word		DEV_lastCategory;
+    DataEnumFlags	DEV_enumFlags;
+    DataEnumCallback	*DEV_callback;
+    TCHAR		DEV_text[MAX_CHART_TEXT_LENGTH + 1];
+};
+
+typedef ByteFlags ChartCombineFlags;
+#define CCF_FOUND			0x80
+#define CCF_FOUND_VALUE_AXIS		0x40
+#define CCF_FOUND_X_AXIS		0x20
+#define CCF_FOUND_Y_AXIS		0x10
+
+/* the notification blocks to the controllers (memory only) */
+typedef struct {
+    ChartCombineFlags	CNBH_flags;
+} ChartNotifyBlockHeader;
+
+typedef struct {
+    ChartNotifyBlockHeader TNB_header;
+    ChartType		TNB_type;
+    ChartVariationByte	TNB_variation;
+} TypeNotificationBlock;
+
+typedef ByteFlags GroupNotificationFlags;
+#define GNF_CHART_TITLE_DIFF		0x80
+#define GNF_X_AXIS_TITLE_DIFF		0x40
+#define GNF_Y_AXIS_TITLE_DIFF		0x20
+
+/*
+ * GroupNotificationBlock: the chart title follows the structure
+ * (GNB_CHART_TITLE); GNB_xAxisTitle and GNB_yAxisTitle are byte offsets
+ * from the start of the block, as in the asm.
+ */
+typedef struct {
+    ChartNotifyBlockHeader GNB_header;
+    ChartGroupFlags	GNB_groupFlags;
+    ChartGroupFlags	GNB_groupFlagDiffs;
+    GridFlags		GNB_gridFlags;
+    GridFlags		GNB_gridFlagDiffs;
+    ChartType		GNB_type;
+    GroupNotificationFlags GNB_notificationFlags;
+    word		GNB_chartTitleSize;
+    word		GNB_xAxisTitleSize;
+    word		GNB_yAxisTitleSize;
+    word		GNB_xAxisTitle;
+    word		GNB_yAxisTitle;
+} GroupNotificationBlock;
+#define GNB_CHART_TITLE(gnb)	((TCHAR *) ((GroupNotificationBlock *) \
+					    (gnb) + 1))
+
+@class ChartGroupClass, ChartCompClass;
+
+@message void MSG_CHART_GROUP_SET_DOC_POSITION(PointDWord *position);
+@message void MSG_CHART_GROUP_GET_DOC_POSITION(PointDWord *position);
+@message void MSG_CHART_GROUP_SET_CHART_TYPE(ChartType type,
+		ChartVariationByte variation);
+@message ChartReturnType MSG_CHART_GROUP_SET_DATA(VMBlockHandle data);
+/* FALSE: the number is pushed on the FP stack; TRUE (carry): none */
+@message Boolean MSG_CHART_GROUP_GET_VALUE(byte series, word category);
+/* buffer: CHART_PARAMETER_MAX_TEXT_LENGTH TCHARs (asm: dx:bp) */
+@message void MSG_CHART_GROUP_GET_SERIES_TITLE(word series, TCHAR *buffer);
+@message void MSG_CHART_GROUP_GET_CATEGORY_TITLE(word category,
+		TCHAR *buffer);
+/* FALSE: max then min pushed on the FP stack; TRUE (carry): none */
+@message Boolean MSG_CHART_GROUP_GET_SERIES_MAX_MIN(byte firstSeries,
+		byte lastSeries);
+@message Boolean MSG_CHART_GROUP_GET_RANGE_MAX_MIN(byte firstSeries,
+		byte lastSeries, word firstCategory, word lastCategory);
+/* (asm: cl; returned as a word) */
+@message word MSG_CHART_GROUP_GET_SERIES_COUNT();
+@message word MSG_CHART_GROUP_GET_CATEGORY_COUNT();
+/* set: the flags that are set, changed: those that changed (asm: bp) */
+@message void MSG_CHART_GROUP_SET_GRID_FLAGS(GridFlags set,
+		GridFlags changed);
+@message GridFlags MSG_CHART_GROUP_GET_GRID_FLAGS();
+@message void MSG_CHART_GROUP_SET_GROUP_FLAGS(ChartGroupFlags set,
+		ChartGroupFlags clear);
+@message ChartGroupFlags MSG_CHART_GROUP_GET_GROUP_FLAGS();
+/* recorded by MSG_CHART_BODY_UPDATE_UI with the notification block (a
+ * TypeNotificationBlock, a GroupNotificationBlock) */
+@message void MSG_CHART_GROUP_COMBINE_CHART_TYPE(MemHandle notifyBlock);
+@message void MSG_CHART_GROUP_COMBINE_GROUP_FLAGS(MemHandle notifyBlock);
+@message ChartDataAttributes MSG_CHART_GROUP_GET_DATA_ATTRIBUTES();
+@message void MSG_CHART_GROUP_DESTROY();
+/* textBlock: a block with the text (the controller's GenText; freed by
+ * the handler as in the asm) */
+@message void MSG_CHART_GROUP_SET_TITLE_TEXT(MemHandle textBlock);
+/* returns the parameter for MSG_GB_ADD_GROBJ (the asm's bp) */
+@message word MSG_CHART_GROUP_UPDATE_TOP_GROBJ(optr grobj);
+@message void MSG_CHART_GROUP_SET_X_AXIS_TEXT(MemHandle textBlock);
+@message void MSG_CHART_GROUP_SET_Y_AXIS_TEXT(MemHandle textBlock);
+
+/* the 32-bit position of the chart in the document */
+@instance PointDWord CGI_docPosition = {0, 0};
+/* VM block handle of the data block */
+@instance VMBlockHandle CGI_data = 0;
+/* (the asm: CGI_variation directly after CGI_type) */
+@instance ChartType CGI_type = 0xff;
+@instance ChartVariationByte CGI_variation = 0xff;
+@instance ChartFlags CGI_flags = 0;
+@instance ChartDataAttributes CGI_dataAttrs = 0;
+@instance ChartGroupFlags CGI_groupFlags = CGF_LEGEND_VERTICAL;
+@instance GridFlags CGI_gridFlags = 0;
+/* chunk handle of the legend object */
+@instance ChunkHandle CGI_legend = 0;
+/* the flags of a pending build */
+@instance BuildChangeFlags CGI_buildChangeFlags = 0;
+
+/* draw list position of the chart's top grobj */
+@vardata word TEMP_CHART_GROUP_TOP_GROBJ;
+
+@endc
+
+#define GROBJ_POSITION_UNKNOWN	(GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION)
+
+/***********************************************************************
+ *		AxisClass (axis.def)
+ ***********************************************************************/
+
+#define NUMBER_WIDTH_FUDGE_FACTOR	8
+#define AXIS_MIN_PLOT_DISTANCE		50
+#define AXIS_ABOVE_HEIGHT		4
+#define AXIS_STANDARD_AXIS_HEIGHT	((2 * AXIS_ABOVE_HEIGHT) + 1)
+#define AXIS_LEFT_WIDTH			4
+#define AXIS_STANDARD_AXIS_WIDTH	((2 * AXIS_LEFT_WIDTH) + 1)
+#define AXIS_MAX_LABEL_WIDTH		50
+#define SKIP_MINOR_TOLERANCE		6
+#define ROUGH_AXIS_CHARACTER_ESTIMATE	5
+#define AXIS_CATEGORY_MARGIN		15
+
+typedef ByteFlags AxisAttributes;
+#define AA_VERTICAL			0x80
+#define AA_USER_SET_BOUNDS		0x40
+#define AA_OVERLAY			0x20
+#define AA_VALUE			0x10
+
+typedef ByteFlags TickEnumFlags;
+#define TEF_CURRENT_IS_MAJOR		0x04
+#define TEF_MAJOR			0x02
+#define TEF_MINOR			0x01
+
+typedef ByteFlags AxisTickAttributes;
+#define ATA_USER_SET			0x08
+#define ATA_LABELS			0x04
+#define ATA_MAJOR_TICKS			0x02
+#define ATA_MINOR_TICKS			0x01
+
+#define AXIS_STANDARD_TICK_ATTRIBUTES	(ATA_MAJOR_TICKS | ATA_LABELS)
+
+/*
+ * The locals of the tick enumeration of Axis/axisRealize (only there:
+ * its implementer may change the callback's type).  TEV_callback was a
+ * near routine called for each tick.
+ */
+typedef struct _TickEnumVars TickEnumVars;
+typedef void TickEnumCallback(optr axis, TickEnumVars *locals,
+			      word tick, sword position);
+struct _TickEnumVars {
+    TickEnumCallback	*TEV_callback;
+    Rectangle		TEV_plotBounds;
+    Rectangle		TEV_relatedPlotBounds;
+    GStateHandle	TEV_gstate;
+    word		TEV_tickMajorUnit;
+    word		TEV_tickMinorUnit;
+    TickEnumFlags	TEV_flags;
+    CreateTextParams	TEV_ctp;
+    VisTextCharAttr	TEV_charAttr;
+    VisTextParaAttr	TEV_paraAttr;
+};
+
+typedef ByteFlags AxisFloatDiffs;
+#define AFD_MIN				0x08
+#define AFD_MAX				0x04
+#define AFD_TICK_MAJOR_UNIT		0x02
+#define AFD_TICK_MINOR_UNIT		0x01
+
+/* (memory only; the four numbers in AI_min..AI_tickMinorUnit's order) */
+typedef struct {
+    ChartNotifyBlockHeader ANB_header;
+    AxisAttributes	ANB_attr;
+    AxisAttributes	ANB_attrDiffs;
+    AxisTickAttributes	ANB_xAxisTickAttr;
+    AxisTickAttributes	ANB_xAxisTickAttrDiffs;
+    AxisTickAttributes	ANB_yAxisTickAttr;
+    AxisTickAttributes	ANB_yAxisTickAttrDiffs;
+    FloatNum		ANB_min;
+    FloatNum		ANB_max;
+    FloatNum		ANB_tickMajorUnit;
+    FloatNum		ANB_tickMinorUnit;
+    AxisFloatDiffs	ANB_floatDiffs;
+} AxisNotificationBlock;
+
+@class AxisClass, ChartObjectMultipleClass;
+
+/* returns the old attributes */
+@message AxisAttributes MSG_AXIS_SET_ATTRIBUTES(AxisAttributes set,
+		AxisAttributes clear);
+/* vertical: 0 -- only a horizontal (X) axis handles it, nonzero -- only
+ * a vertical (Y) axis */
+@message void MSG_AXIS_SET_TICK_ATTRIBUTES(AxisTickAttributes set,
+		AxisTickAttributes clear, word vertical);
+@message sword MSG_AXIS_GET_INTERSECTION_POSITION();
+@message word MSG_AXIS_GET_INTERSECTION_REL_POSITION();
+@message word MSG_AXIS_GET_OUTSIDE_TOP();
+@message word MSG_AXIS_GET_OUTSIDE_BOTTOM();
+@message word MSG_AXIS_GET_OUTSIDE_LEFT();
+@message word MSG_AXIS_GET_OUTSIDE_RIGHT();
+@message word MSG_AXIS_GET_PLOTTABLE_WIDTH();
+@message word MSG_AXIS_GET_PLOTTABLE_HEIGHT();
+/* in ChartGroup coordinates (asm: ax, bp, cx, dx) */
+@message void MSG_AXIS_GET_PLOT_BOUNDS(Rectangle *bounds);
+/* relative to the axis */
+@message void MSG_AXIS_GET_PLOT_BOUNDS_INTERNAL(Rectangle *bounds);
+/* related, other: axes of the same block (asm: cx, dx) */
+@message void MSG_AXIS_SET_RELATED_AXIS(ChunkHandle related,
+		ChunkHandle other);
+@message ChunkHandle MSG_AXIS_GET_RELATED_AXIS();
+/* pushes max, then min on the FP stack */
+@message void MSG_AXIS_GET_RANGE();
+/* FALSE and *position, or TRUE (carry): no value there */
+@message Boolean MSG_AXIS_GET_VALUE_POSITION(word series, word category,
+		sword *position);
+/* the number on the FP stack (popped); FALSE and *position, or TRUE
+ * (carry): out of bounds */
+@message Boolean MSG_AXIS_VALUE_TO_POSITION(sword *position);
+/* the RelPosition on the FP stack (popped); as above */
+@message Boolean MSG_AXIS_REL_POSITION_TO_POSITION(sword *position);
+/* recorded by MSG_CHART_BODY_UPDATE_UI (an AxisNotificationBlock) */
+@message void MSG_AXIS_COMBINE_NOTIFICATION_DATA(MemHandle notifyBlock);
+/* returns the axis size (asm: cx, dx) */
+@message SizeAsDWord MSG_AXIS_GEOMETRY_PART_2();
+@message ChunkHandle MSG_AXIS_GET_TITLE();
+@message void MSG_AXIS_CREATE_TITLE();
+@message void MSG_AXIS_DESTROY_TITLE();
+/* gstate: the gstring the grid lines are drawn into (asm: bp) */
+@message void MSG_AXIS_DRAW_GRID_LINES(GridFlags flags,
+		GStateHandle gstate);
+
+@instance AxisAttributes AI_attr = 0;
+@instance AxisTickAttributes AI_tickAttr = 0;
+/* (keep these four in AxisNotificationBlock's order) */
+@instance FloatNum AI_min = {0, 0, 0, 0, 0};
+@instance FloatNum AI_max = {0, 0, 0, 0, 0};
+@instance FloatNum AI_tickMajorUnit = {0, 0, 0, 0, 0};
+@instance FloatNum AI_tickMinorUnit = {0, 0, 0, 0, 0};
+/* the position where the related axis crosses this one */
+@instance FloatNum AI_intersect = {0, 0, 0, 0, 0};
+/* the axis crossing this one */
+@instance ChunkHandle AI_related = 0;
+/* the plot area, relative to the axis */
+@instance Rectangle AI_plotBounds = {0, 0, 0, 0};
+@instance word AI_numLabels = 0;
+@instance Point AI_maxLabelSize = {0, 0};
+/* the title object (asm: nptr) */
+@instance ChunkHandle AI_title = 0;
+/* the GrObj group of the axis' grobjs */
+@instance optr AI_group = NullOptr;
+
+@endc
+
+@class CategoryAxisClass, AxisClass;
+/* pushes the width of a category on the FP stack */
+@message void MSG_CATEGORY_AXIS_GET_CATEGORY_WIDTH();
+/* pushes the (center) position of the category on the FP stack */
+@message void MSG_CATEGORY_AXIS_GET_CATEGORY_POSITION(word category);
+/* white space between categories, percent */
+@instance byte CAI_margin = 0;
+@endc
+
+@class ValueAxisClass, AxisClass;
+/* (no handler: the controller's value UI was not built) */
+@message void MSG_VALUE_AXIS_SET_MIN(word value);
+@message void MSG_VALUE_AXIS_SET_MAX(word value);
+@message void MSG_VALUE_AXIS_SET_MAJOR_TICK_UNIT(word value);
+@message void MSG_VALUE_AXIS_SET_MINOR_TICK_UNIT(word value);
+/* lastSeries MAX_SERIES_COUNT: all */
+@message void MSG_VALUE_AXIS_SET_SERIES(byte firstSeries, byte lastSeries);
+@instance byte VAI_firstSeries = 0;
+@instance byte VAI_lastSeries = 0;
+/* 10^(AI_max - AI_min) */
+@instance word VAI_diffOrder = 0;
+@endc
+
+/***********************************************************************
+ *		PlotAreaClass, SeriesGroupClass (parea.def, sgroup.def)
+ ***********************************************************************/
+
+#define DEFAULT_MARGIN			4
+
+@class PlotAreaClass, ChartCompClass;
+@instance ChunkHandle PAI_xAxis = 0;
+@instance ChunkHandle PAI_yAxis = 0;
+@endc
+
+@class SeriesGroupClass, ChartCompClass;
+/* the series object, of the same block (asm: *ds:ax) */
+@message ChunkHandle MSG_SERIES_GROUP_FIND_SERIES_BY_NUMBER(word number);
+@message word MSG_SERIES_GROUP_FIND_SERIES_BY_OD(optr series);
+@message optr MSG_SERIES_GROUP_FIND_SERIES_GROBJ(word number);
+@instance optr SGI_gridLines = NullOptr;
+/* a chunk array of line grobj optrs (ChartObjectMultipleClass's form) */
+@instance ChunkHandle SGI_dropLines = 0;
+@endc
+
+/* SeriesGroupClass' fields for the ChartObjectDual / Multiple routines */
+#define CODT_GRID_LINES \
+	((ChartObjectDualType) offsetof(SeriesGroupInstance, SGI_gridLines))
+#define COMT_DROP_LINES \
+	((ChartObjectMultipleType) offsetof(SeriesGroupInstance, \
+					     SGI_dropLines))
+
+/***********************************************************************
+ *		The series classes (series.def)
+ ***********************************************************************/
+
+#define COLUMN_VALUE_LABEL_MARGIN	2
+#define BAR_VALUE_LABEL_MARGIN		5
+#define MARKER_STD_SIZE			12
+#define DEFAULT_COLUMN_MARGIN		5
+#define DEFAULT_COLUMN_OVERLAP		25
+#define PIE_ONE_EXPLODED_REDUCE_RADIUS	13100
+#define PIE_ALL_EXPLODED_REDUCE_RADIUS	13100
+#define PIE_ONE_EXPLODED_MOVE_WEDGE	13100
+#define PIE_ALL_EXPLODED_MOVE_WEDGE	6554
+#define PIE_DEFAULT_MARGIN		6554
+#define DEFAULT_VALUE_LABEL_WIDTH	20
+#define DEFAULT_VALUE_LABEL_HEIGHT	15
+#define DEFAULT_SERIES_TITLE_WIDTH	60
+#define DEFAULT_SERIES_TITLE_HEIGHT	15
+#define PIE_MIN_DIAMETER		10
+
+/* SGroup/sgroupBuild locals */
+typedef struct {
+    ChartType		SBV_type;
+    ChartVariationByte	SBV_variation;
+    ChartFlags		SBV_flags;
+    word		SBV_categoryCount;
+    byte		SBV_seriesCount;
+} SeriesBuildVars;
+
+typedef ByteFlags SeriesDrawFlags;
+#define SDF_CENTER_TEXT			0x01
+
+typedef struct {
+    word		CV_curElement;
+    FloatNum		CV_width;
+    FloatNum		CV_seriesWidth;
+    FloatNum		CV_overlap;
+} ColumnVars;
+
+/* graphics.def's ArcParams (no C type: GrDrawArc takes its fields) */
+typedef struct {
+    ArcCloseType	AP_close;
+    sword		AP_left;
+    sword		AP_top;
+    sword		AP_right;
+    sword		AP_bottom;
+    sword		AP_angle1;
+    sword		AP_angle2;
+} ArcParams;
+
+typedef struct {
+    word		PV_radius;
+    word		PV_explode;
+    Point		PV_center;
+    word		PV_midAngle;
+    ArcParams		PV_arcParams;
+    FloatNum		PV_max;
+} PieVars;
+
+typedef struct {
+    word		GV_curElement;
+} GroupVars;
+
+typedef union {
+    ColumnVars		TSV_column;
+    PieVars		TSV_pie;
+    GroupVars		TSV_group;
+} TypeSpecificVars;
+
+/*
+ * SeriesDrawEachCategory's callback (the asm's SDLV_callback, a near
+ * routine called with *ds:si = the series object, cl = series number,
+ * dx = category number and the caller's frame).
+ */
+typedef void SeriesDrawCallback(optr series, byte seriesNum,
+				word categoryNum, SeriesDrawLocalVars *locals);
+
+/*
+ * The drawing state of the series (the SeriesGroup's and the Legend's
+ * realize handlers set it up with SetupSeriesDrawLocalVars and pass it
+ * to their children with MSG_CHART_OBJECT_REALIZE; the asm shared the
+ * frame through bp).  Memory only.  PieLocals / ColumnLocals /
+ * GroupLocals of series.def are SDLV_typeSpecific.TSV_pie / _column /
+ * _group.
+ */
+struct _SeriesDrawLocalVars {
+    SeriesDrawFlags	SDLV_drawFlags;
+    GStateHandle	SDLV_gstate;
+    VMBlockHandle	SDLV_gstringBlock;
+    ChunkHandle		SDLV_valueAxis;
+    ChunkHandle		SDLV_categoryAxis;
+    byte		SDLV_seriesNum;
+    word		SDLV_categoryNum;
+    byte		SDLV_seriesCount;
+    word		SDLV_categoryCount;
+    ChartType		SDLV_type;
+    ChartFlags		SDLV_flags;
+    ChartVariationByte	SDLV_variation;
+    sword		SDLV_intersect;
+    SeriesDrawCallback	*SDLV_callback;
+    word		SDLV_maxValueWidth;
+    /* the points of a polyline: a block of Points, SDLV_pointer the
+     * byte offset of the next one, SDLV_numPoints their number */
+    MemHandle		SDLV_points;
+    word		SDLV_pointer;
+    word		SDLV_numPoints;
+    TypeSpecificVars	SDLV_typeSpecific;
+    sword		SDLV_categoryIncrement;
+    TCHAR		SDLV_text[MAX_CHART_TEXT_LENGTH + 1];
+    word		SDLV_drawOrder;
+};
+
+@class ColumnClass, ChartObjectMultipleClass;
+@endc
+@class BarClass, ColumnClass;
+@endc
+@class SeriesDualClass, ChartObjectDualClass;
+@endc
+@class LineSeriesClass, SeriesDualClass;
+@endc
+@class AreaClass, SeriesDualClass;
+@endc
+@class ScatterClass, SeriesDualClass;
+@endc
+@class PieClass, SeriesDualClass;
+@endc
+@class HighLowClass, SeriesDualClass;
+@endc
+
+/***********************************************************************
+ *		Legend classes (legend.def)
+ ***********************************************************************/
+
+#define LEGEND_ITEM_MIN_WIDTH		20
+#define LEGEND_ITEM_MIN_HEIGHT		12
+#define LEGEND_TEXT_SIZE		14
+#define LEGEND_VERTICAL_DISTANCE_BETWEEN_PICTURE_AND_TEXT 4
+#define LEGEND_VERTICAL_MARGIN		8
+#define LEGEND_HORIZONTAL_MARGIN	8
+
+@class LegendClass, ChartCompClass;
+@endc
+
+@class LegendPairClass, ChartCompClass;
+@endc
+
+typedef ByteEnum LegendItemType;
+#define LIT_TEXT			0
+#define LIT_PICTURE			1
+
+@class LegendItemClass, ChartObjectClass;
+@message void MSG_LEGEND_ITEM_SET_TYPE(LegendItemType type);
+@instance LegendItemType LII_type = LIT_TEXT;
+@endc
+
+/***********************************************************************
+ *		TitleClass (title.def)
+ ***********************************************************************/
+
+typedef ByteEnum TitleType;
+#define TT_CHART_TITLE			0
+#define TT_X_AXIS			2
+#define TT_Y_AXIS			4
+
+#define TITLE_RESIZE_ALLOWANCE		30
+
+@class TitleClass, ChartObjectClass;
+@message void MSG_TITLE_NOTIFY_AXIS_POSITION();
+@message void MSG_TITLE_NOTIFY_AXIS_SIZE();
+@message void MSG_TITLE_SET_ROTATION(ChartObjectRotationType rotation);
+/* axis: of the same block (asm: *ds:cx) */
+@message void MSG_TITLE_SET_AXIS(ChunkHandle axis);
+@message void MSG_TITLE_SET_TYPE(TitleType type);
+
+@instance TitleType TI_type = TT_CHART_TITLE;
+@instance ChartObjectRotationType TI_rotation = CORT_0_DEGREES;
+@instance ChunkHandle TI_axis = 0;
+
+/* the text block of a title being set (asm: hptr) */
+@vardata MemHandle TEMP_TITLE_TEXT;
+@vardata word TEMP_TITLE_PLOT_BOUNDS;
+@endc
+
+/***********************************************************************
+ *		GrObj subclasses (cgrobj.def)
+ ***********************************************************************/
+
+@class ChartRectClass, RectClass;
+@endc
+
+@class ChartSplineGuardianClass, SplineGuardianClass;
+@endc
+
+@class ChartLineClass, LineClass;
+@endc
+
+/***********************************************************************
+ *		Instance access (DerefChartObject of chartMacros.def)
+ ***********************************************************************/
+
+/* the chart classes have no master part: the chunk is the instance */
+#define ChartObjectInstOf(o)	((ChartObjectInstance *) LMemDeref(o))
+#define ChartObjectMultipleInstOf(o) \
+	((ChartObjectMultipleInstance *) LMemDeref(o))
+#define ChartObjectDualInstOf(o) ((ChartObjectDualInstance *) LMemDeref(o))
+#define ChartCompInstOf(o)	((ChartCompInstance *) LMemDeref(o))
+#define ChartGroupInstOf(o)	((ChartGroupInstance *) LMemDeref(o))
+#define AxisInstOf(o)		((AxisInstance *) LMemDeref(o))
+#define CategoryAxisInstOf(o)	((CategoryAxisInstance *) LMemDeref(o))
+#define ValueAxisInstOf(o)	((ValueAxisInstance *) LMemDeref(o))
+#define PlotAreaInstOf(o)	((PlotAreaInstance *) LMemDeref(o))
+#define SeriesGroupInstOf(o)	((SeriesGroupInstance *) LMemDeref(o))
+#define LegendItemInstOf(o)	((LegendItemInstance *) LMemDeref(o))
+#define TitleInstOf(o)		((TitleInstance *) LMemDeref(o))
+/* ChartBodyClass is a GrObjBodyClass (Vis master) */
+#define ChartBodyInstOf(o)	((ChartBodyInstance *) ObjDerefVis(o))
+
+/* the ObjComp* offsets of the chart tree: no master, the composite and
+ * the link of ChartObjectClass / ChartCompClass */
+#define CHART_MASTER_OFFSET	0
+#define CHART_COMP_OFFSET	((word) offsetof(ChartCompInstance, CCI_comp))
+#define CHART_LINK_OFFSET	((word) offsetof(ChartObjectInstance, COI_link))
+#define CHART_LINKS	CHART_MASTER_OFFSET, CHART_COMP_OFFSET, \
+			CHART_LINK_OFFSET
+
+/* DerefChartObject: in EC, check the object's class first */
+#define DerefChartObject(o)	(ECCheckChartObjectDSSI(o), \
+				 ChartObjectInstOf(o))
+
+/***********************************************************************
+ *		Resources
+ ***********************************************************************/
+
+/*
+ * ChartUI (the template of a chart), StringUI (the strings: StringSeriesName,
+ * ChartTitle, XAxisTitle, YAxisTitle, Point5, the controllers' names),
+ * the controllers' UI and the tool monikers come from the uic output
+ * (chartObjs.goh: @include "chartObjs.goh" where needed).
+ */
+
+@include "chartProto.goh"

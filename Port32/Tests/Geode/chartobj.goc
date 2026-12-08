@@ -1,0 +1,2165 @@
+/*
+ * chartobj.goc -- a process geode for the library.chart test
+ * (Port32/Tests/Library/test_chart.c): the chart library (Library/Chart)
+ * as a spreadsheet document uses it.  The document's GrObjBody is a
+ * ChartBody (Appl/GeoCalc/UI/uiGraphicBody.ui), duplicated with its
+ * GrObjAttributeManager from a template resource into a VM file, below a
+ * visual parent (TParentClass, the document: its gstates draw into a
+ * "screen" bitmap) and attached to a GrObjHead.  The chart data blocks
+ * are built in the VM file as the spreadsheet's CreateChartData
+ * (Library/Spreadsheet/Spreadsheet/spreadsheetChart.asm) builds them:
+ * the DOS16 bytes of ChartData (CInclude/chart.goh).  A notes object
+ * (TNoteClass) on the application's GCN lists keeps the controller
+ * notifications.  The expected values come from the asm
+ * (Library/Chart/ *.asm); the test looks into the chart objects through
+ * the library's own header (chartInt.goh).
+ *
+ * The steps:
+ *   1. setup: the VM file, the attribute arrays, the body attached;
+ *   2. a column chart: its tree (titles, axes, series, legend), the
+ *      grobjs made in the body, the axes' ranges and ticks;
+ *   3. drawn: the columns, the legend, the axis line;
+ *   4. the other types (bar, line, area, scatter, pie, high-low) and
+ *      variations; the errors of the data;
+ *   5. new data (MSG_CHART_BODY_UPDATE_CHART);
+ *   6. type, variation, group and grid flags, axis attributes and
+ *      titles changed through messages; the controllers' notifications;
+ *   7. selection of the chart, a series and a legend item;
+ *   8. the clipboard: the chart's grobjs copied as GrObj's classes;
+ *   9. the VM file closed and opened again: the chart the same;
+ *  10. a chart deleted; the document closed.
+ * The test runs the steps through CHTStep on the process thread (which
+ * runs the objects); the checks made here count in chtState.
+ */
+@include <stdapp.goh>
+@include <grobj.goh>
+@include <chart.goh>
+@include "chartInt.goh"
+#include <math.h>
+#include <gstring.h>
+#include <lmem.h>
+#include <vm.h>
+#include <chunkarr.h>
+#include <string.h>
+
+#define NUM_TRACE	160
+
+typedef struct {
+    GeodeHandle	CHTS_process;
+    word	CHTS_attached;
+    word	CHTS_checks, CHTS_fails, CHTS_failLine;
+    word	CHTS_failLines[32];
+    word	CHTS_vals[8];		/* of the last step, to print */
+    word	CHTS_numTrace;
+    word	CHTS_trace[NUM_TRACE];	/* of the last step, to print */
+} CHTState;
+
+CHTState chtState;
+
+#define CHECK(c) \
+    do { chtState.CHTS_checks++; if (!(c)) { \
+	if (chtState.CHTS_fails < 32) \
+	    chtState.CHTS_failLines[chtState.CHTS_fails] = __LINE__; \
+	chtState.CHTS_fails++; \
+	if (!chtState.CHTS_failLine) chtState.CHTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(chtState.CHTS_vals[i] = (word) (v))
+
+static void Trace(word v)
+{
+    if (chtState.CHTS_numTrace < NUM_TRACE)
+	chtState.CHTS_trace[chtState.CHTS_numTrace++] = v;
+}
+
+@class CHTProcessClass, GenProcessClass;
+    @message void MSG_CHT_STEP(word step);
+@endc
+@classdecl CHTProcessClass, neverSaved;
+
+/* the body's visual parent: the "document" */
+@class TParentClass, VisCompClass;
+@endc
+@classdecl TParentClass;
+
+/* the application object (GeodeGetAppObject, where the process sends
+ * the notifications): only its GCN lists (MetaClass) */
+@class TAppClass, MetaClass;
+@endc
+@classdecl TAppClass;
+
+/* the notes of the GCN lists */
+@class TNoteClass, MetaClass;
+    /* the chart deleted (MSG_CHART_BODY_ATTACH) */
+    @message void MSG_TNOTE_CHART_DELETED(VMBlockHandle chart);
+@endc
+@classdecl TNoteClass;
+
+/* ---------------------------------------------------------------------
+ * The objects
+ * ------------------------------------------------------------------- */
+
+@start CHTObjects;
+
+@object TAppClass CHTApp = {
+}
+
+@object TParentClass CHTParent = {
+    VI_bounds = { 0, 0, 640, 480 };
+    VI_typeFlags = VTF_IS_COMPOSITE | VTF_IS_INPUT_NODE;
+}
+
+@object GrObjHeadClass CHTHead = {
+}
+
+@object TNoteClass CHTNote = {
+}
+
+@end CHTObjects;
+
+/* the template of the document's body and attribute manager, as
+ * GeoCalc's GrObjBodyUI */
+@start CHTBodyGOAM, notDetachable;
+
+@object ChartBodyClass CHTBody = {
+    GBI_bounds = { 0, 0, 640, 480 };
+    GBI_flags = 0;
+    GBI_goam = @CHTGOAM;
+}
+
+@object GrObjAttributeManagerClass CHTGOAM = {
+    GOAMI_bodyList = CHTBodyList;
+}
+
+@chunkArray optr CHTBodyList = { @CHTBody };
+
+@end CHTBodyGOAM;
+
+/* ---------------------------------------------------------------------
+ * The surroundings
+ * ------------------------------------------------------------------- */
+
+#define WIDTH	640
+#define HEIGHT	480
+
+static GStateHandle screen;		/* the "screen" bitmap's gstate */
+static VMFileHandle vm, bmvm;
+static VMBlockHandle bodyVM;
+static optr body, goam;
+
+@method TParentClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    (void) pself;
+    (void) oself;
+    return GrCreateState(screen ? GrGetWinHandle(screen) : 0);
+}
+
+@method TParentClass, MSG_META_MUP_ALTER_FTVMC_EXCL
+{
+    (void) pself;
+    (void) oself;
+    if (flags & MAEF_GRAB) {
+	if (flags & MAEF_TARGET) {
+	    @call objectWantingControl::MSG_META_GAINED_TARGET_EXCL();
+	    @call objectWantingControl::MSG_META_GAINED_SYS_TARGET_EXCL();
+	}
+	if (flags & MAEF_FOCUS) {
+	    @call objectWantingControl::MSG_META_GAINED_FOCUS_EXCL();
+	    @call objectWantingControl::MSG_META_GAINED_SYS_FOCUS_EXCL();
+	}
+    }
+}
+
+@method TParentClass, MSG_VIS_VUP_ALTER_INPUT_FLOW
+{
+    (void) pself;
+    (void) oself;
+    (void) translation;
+    (void) window;
+    (void) object;
+    (void) grabType;
+    (void) grabFlags;
+}
+
+/* the notifications (the last block of each type, copied) */
+#define NOTE_SIZE	160
+typedef struct {
+    word	N_type;			/* GeoWorksNotificationType */
+    word	N_count;
+    word	N_null;			/* without a block */
+    word	N_size;
+    byte	N_data[NOTE_SIZE];
+} CHTNotif;
+
+#define MAX_NOTES	16
+static CHTNotif notes[MAX_NOTES];
+
+static CHTNotif *Note(word type)
+{
+    word i;
+
+    for (i = 0; i < MAX_NOTES; i++)
+	if (notes[i].N_type == type || !notes[i].N_type) {
+	    notes[i].N_type = type;
+	    return &notes[i];
+	}
+    return &notes[MAX_NOTES - 1];
+}
+
+@method TNoteClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    CHTNotif *n;
+
+    (void) pself;
+    (void) oself;
+    if (manufID != MANUFACTURER_ID_GEOWORKS)
+	return;
+    n = Note(notificationType);
+    n->N_count++;
+    n->N_null = !data;
+    memset(n->N_data, 0, sizeof(n->N_data));
+    n->N_size = 0;
+    if (data) {
+	word size = (word) MemGetInfo(data, MGIT_SIZE);
+
+	n->N_size = size;
+	memcpy(n->N_data, MemLock(data),
+	       size < sizeof(n->N_data) ? size : sizeof(n->N_data));
+	MemUnlock(data);
+    }
+}
+
+static word deletedCount;
+static VMBlockHandle deletedChart;
+
+@method TNoteClass, MSG_TNOTE_CHART_DELETED
+{
+    (void) pself;
+    (void) oself;
+    deletedCount++;
+    deletedChart = chart;
+}
+
+@method CHTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    chtState.CHTS_process = GeodeGetProcessHandle();
+    chtState.CHTS_attached++;
+}
+
+@method CHTProcessClass, MSG_META_DETACH
+{
+    struct { word id; optr caller; } p;
+
+    p.id = callerID;
+    p.caller = caller;
+    CObjCallSuperP((ClassStruct *) &GenProcessClass, oself, MSG_META_DETACH,
+		   &p, sizeof(p), NULL, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+#define BG	0x00ff00UL		/* the canvas: RGB green */
+#define WHITE	0xffffffUL
+#define BLACK	0x000000UL
+
+static optr Process(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* --- the chart data block, as CreateChartData builds it --- */
+
+/* a cell: CDCT_EMPTY, CDCT_TEXT (text) or CDCT_NUMBER (num) */
+typedef struct {
+    byte	C_type;
+    const char	*C_text;
+    sdword	C_num;
+} Cell;
+
+#define E		{ CDCT_EMPTY, NULL, 0 }
+#define T(s)		{ CDCT_TEXT, (s), 0 }
+#define N(n)		{ CDCT_NUMBER, NULL, (n) }
+
+static void PutWord(byte *p, word off, word v)
+{
+    p[off] = (byte) v;
+    p[off + 1] = (byte) (v >> 8);
+}
+
+/* the data block of rows x columns cells (row first) in the VM file */
+static VMBlockHandle MakeData(word rows, word columns, const Cell *cells)
+{
+    byte buf[2048];
+    word n = (word) (rows * columns), i, next;
+    VMBlockHandle b;
+    MemHandle mh;
+    byte *p;
+
+    memset(buf, 0, sizeof(buf));
+    PutWord(buf, 2, rows);
+    PutWord(buf, 4, columns);
+    next = (word) (6 + 2 * n);
+    for (i = 0; i < n; i++) {
+	PutWord(buf, (word) (6 + 2 * i), next);
+	buf[next++] = cells[i].C_type;
+	if (cells[i].C_type == CDCT_TEXT) {
+	    word l = (word) LocalStringSize(cells[i].C_text) + 1;
+
+	    memcpy(buf + next, cells[i].C_text, l);
+	    next = (word) (next + l);
+	} else if (cells[i].C_type == CDCT_NUMBER) {
+	    FloatNum f;
+
+	    FloatDwordToFloat(cells[i].C_num);
+	    FloatPopNumber(&f);
+	    memcpy(buf + next, &f, 10);
+	    next = (word) (next + 10);
+	}
+    }
+    PutWord(buf, 0, next);
+    b = VMAlloc(vm, next, 0);
+    p = VMLock(vm, b, &mh);
+    memcpy(p, buf, next);
+    VMDirty(mh);
+    VMUnlock(mh);
+    return b;
+}
+
+/* --- the objects --- */
+
+static GrObjBodyInstance *BInst(void)
+{
+    (void) ObjLockObjBlock(OptrToHandle(body));
+    return (GrObjBodyInstance *) ObjDerefVis(body);
+}
+
+static void Unlock(optr o)
+{
+    MemUnlock(OptrToHandle(o));
+}
+
+static word NumChildren(void)
+{
+    word n = BInst()->GBI_childCount;
+
+    Unlock(body);
+    return n;
+}
+
+/* the n-th grobj in draw order */
+static optr GrObjAt(word n)
+{
+    optr o;
+
+    o = BInst()->GBI_drawComp.CP_firstChild;
+    Unlock(body);
+    while (n-- && OptrToHandle(o)) {
+	optr next;
+
+	(void) ObjLockObjBlock(OptrToHandle(o));
+	next = ((GrObjInstance *) ObjDerefGrObj(o))->GOI_drawLink.LP_next;
+	Unlock(o);
+	if (OptrToChunk(next) & LP_IS_PARENT)
+	    return NullOptr;
+	o = next;
+    }
+    return o;
+}
+
+static word NumSelected(void)
+{
+    return @call body::MSG_GB_GET_NUM_SELECTED_GROBJS();
+}
+
+static void DeselectAll(void)
+{
+    @call body::MSG_GB_REMOVE_ALL_GROBJS_FROM_SELECTION_LIST();
+}
+
+static optr SelectedAt(word n)
+{
+    optr arr = BInst()->GBI_selectionArray, o = NullOptr;
+
+    Unlock(body);
+    (void) MemLock(OptrToHandle(arr));
+    if (n < ChunkArrayGetCount(arr))
+	memcpy(&o, ChunkArrayElementToPtr(arr, n, NULL), sizeof(o));
+    MemUnlock(OptrToHandle(arr));
+    return o;
+}
+
+/* the chart object's instance, its block locked (Unlock after) */
+static ChartObjectInstance *CInst(optr o)
+{
+    (void) ObjLockObjBlock(OptrToHandle(o));
+    return (ChartObjectInstance *) LMemDeref(o);
+}
+
+/* the ChartGroup of the chart's VM block */
+static optr Group(VMBlockHandle chart)
+{
+    MemHandle mh = VMVMBlockToMemBlock(vm, chart);
+    optr o;
+
+    o = ((ChartBodyInstance *) BInst())->CBI_comp.CP_firstChild;
+    Unlock(body);
+    while (OptrToHandle(o) && OptrToHandle(o) != mh) {
+	optr next = CInst(o)->COI_link.LP_next;
+
+	Unlock(o);
+	if (OptrToChunk(next) & LP_IS_PARENT)
+	    return NullOptr;
+	o = next;
+    }
+    return o;
+}
+
+/* the number of charts in the body */
+static word NumCharts(void)
+{
+    optr o;
+    word n = 0;
+
+    o = ((ChartBodyInstance *) BInst())->CBI_comp.CP_firstChild;
+    Unlock(body);
+    while (OptrToHandle(o)) {
+	optr next = CInst(o)->COI_link.LP_next;
+
+	Unlock(o);
+	n++;
+	if (OptrToChunk(next) & LP_IS_PARENT)
+	    break;
+	o = next;
+    }
+    return n;
+}
+
+/* the n-th child of a chart composite (NullOptr: none) */
+static optr Child(optr comp, word n)
+{
+    optr o;
+
+    if (!ObjIsObjectInClass(comp, &ChartCompClass))
+	return NullOptr;
+    o = ((ChartCompInstance *) CInst(comp))->CCI_comp.CP_firstChild;
+    Unlock(comp);
+    while (n-- && OptrToHandle(o)) {
+	optr next = CInst(o)->COI_link.LP_next;
+
+	Unlock(o);
+	if (OptrToChunk(next) & LP_IS_PARENT)
+	    return NullOptr;
+	o = next;
+    }
+    return o;
+}
+
+static word NumKids(optr comp)
+{
+    word n = 0;
+
+    while (OptrToHandle(Child(comp, n)))
+	n++;
+    return n;
+}
+
+/* a code for the object's class (for the tree and the trace) */
+static word ClassCode(optr o)
+{
+    static ClassStruct * const classes[] = {
+	(ClassStruct *) &ChartGroupClass,	/* 1 */
+	(ClassStruct *) &PlotAreaClass,		/* 2 */
+	(ClassStruct *) &SeriesGroupClass,	/* 3 */
+	(ClassStruct *) &LegendClass,		/* 4 */
+	(ClassStruct *) &LegendPairClass,	/* 5 */
+	(ClassStruct *) &ChartCompClass,	/* 6 */
+	(ClassStruct *) &CategoryAxisClass,	/* 7 */
+	(ClassStruct *) &ValueAxisClass,	/* 8 */
+	(ClassStruct *) &TitleClass,		/* 9 */
+	(ClassStruct *) &LegendItemClass,	/* 10 */
+	(ClassStruct *) &BarClass,		/* 11 */
+	(ClassStruct *) &ColumnClass,		/* 12 */
+	(ClassStruct *) &LineSeriesClass,	/* 13 */
+	(ClassStruct *) &AreaClass,		/* 14 */
+	(ClassStruct *) &ScatterClass,		/* 15 */
+	(ClassStruct *) &PieClass,		/* 16 */
+	(ClassStruct *) &HighLowClass,		/* 17 */
+	(ClassStruct *) &ChartRectClass,	/* 18 */
+	(ClassStruct *) &ChartSplineGuardianClass, /* 19 */
+	(ClassStruct *) &ChartLineClass,	/* 20 */
+	(ClassStruct *) &TextGuardianClass,	/* 21 */
+	(ClassStruct *) &GroupClass,		/* 22 */
+	(ClassStruct *) &SplineGuardianClass,	/* 23 */
+	(ClassStruct *) &RectClass,		/* 24 */
+	(ClassStruct *) &LineClass,		/* 25 */
+	(ClassStruct *) &ArcClass,		/* 26 */
+	(ClassStruct *) &GStringClass,		/* 27 */
+	(ClassStruct *) &GrObjClass		/* 28 */
+    };
+    word i;
+
+    if (!OptrToHandle(o))
+	return 0;
+    for (i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
+	if (ObjIsObjectInClass(o, classes[i]))
+	    return (word) (i + 1);
+    return 99;
+}
+
+#define CC_GROUP	1
+#define CC_PAREA	2
+#define CC_SGROUP	3
+#define CC_LEGEND	4
+#define CC_LPAIR	5
+#define CC_COMP		6
+#define CC_CAXIS	7
+#define CC_VAXIS	8
+#define CC_TITLE	9
+#define CC_LITEM	10
+#define CC_BAR		11
+#define CC_COLUMN	12
+#define CC_LINE		13
+#define CC_AREA		14
+#define CC_SCATTER	15
+#define CC_PIE		16
+#define CC_HIGHLOW	17
+#define CC_CRECT	18
+#define CC_CSPLINE	19
+#define CC_CLINE	20
+#define CC_TEXT		21
+#define CC_GROBJGROUP	22
+#define CC_SPLINE	23
+#define CC_RECT		24
+#define CC_LINEOBJ	25
+#define CC_ARC		26
+#define CC_GSTRING	27
+#define CC_GROBJ	28
+
+/* the tree of a chart object into the trace: depth << 8 | class code */
+static void TraceTree(optr o, word depth)
+{
+    word i;
+    optr c;
+
+    Trace((word) ((depth << 8) | ClassCode(o)));
+    for (i = 0; OptrToHandle(c = Child(o, i)); i++)
+	TraceTree(c, (word) (depth + 1));
+}
+
+/* the objects of the class in the tree, depth first, into found[] */
+#define MAX_FOUND	32
+static optr found[MAX_FOUND];
+static word numFound;
+
+static void Collect(optr o, word code)
+{
+    word i;
+    optr c;
+
+    if (ClassCode(o) == code && numFound < MAX_FOUND)
+	found[numFound++] = o;
+    for (i = 0; OptrToHandle(c = Child(o, i)); i++)
+	Collect(c, code);
+}
+
+/* the nth object of the class in the chart (NullOptr: none); the
+ * number of them in numFound */
+static optr Find(optr group, word code, word nth)
+{
+    numFound = 0;
+    Collect(group, code);
+    return nth < numFound ? found[nth] : NullOptr;
+}
+
+/* --- drawing --- */
+
+static dword Px(GStateHandle g, sword x, sword y)
+{
+    return GrGetPoint(g, x, y) & 0xffffffUL;
+}
+
+/* the body drawn (objects only) into a new bitmap of green */
+static GStateHandle Canvas(void)
+{
+    GStateHandle g;
+
+    (void) GrCreateBitmap(BMF_24BIT, WIDTH, HEIGHT, bmvm, 0, &g);
+    GrSetAreaColor(g, CF_RGB, 0, 255, 0);
+    GrFillRect(g, 0, 0, WIDTH, HEIGHT);
+    @call body::MSG_GB_DRAW(g, DF_PRINT, GODF_DRAW_OBJECTS_ONLY);
+    return g;
+}
+
+static void Done(GStateHandle g)
+{
+    GrDestroyBitmap(g, BMD_KILL_DATA);
+}
+
+/* pixels of the color in the rectangle (inclusive) */
+static word Count(GStateHandle g, sword l, sword t, sword r, sword b,
+		  dword color)
+{
+    sword x, y;
+    word n = 0;
+
+    for (y = t; y <= b; y++)
+	for (x = l; x <= r; x++)
+	    if (Px(g, x, y) == color)
+		n++;
+    return n;
+}
+
+/* pixels not of the color */
+static word CountNot(GStateHandle g, sword l, sword t, sword r, sword b,
+		     dword color)
+{
+    return (word) ((r - l + 1) * (b - t + 1) - Count(g, l, t, r, b, color));
+}
+
+/* --- charts --- */
+
+/* a chart of the data at (x, y), w x h; its VM block (0: error, the
+ * ChartReturnType in *ret) */
+static VMBlockHandle Create(VMBlockHandle data, ChartType type, byte var,
+			    sword x, sword y, sword w, sword h,
+			    ChartReturnType *ret)
+{
+    ChartCreateParameters p;
+    ChartCreateReturnParameters r;
+
+    memset(&p, 0, sizeof(p));
+    memset(&r, 0xcc, sizeof(r));
+    p.CCP_position.PD_x = x;
+    p.CCP_position.PD_y = y;
+    p.CCP_size.P_x = w;
+    p.CCP_size.P_y = h;
+    p.CCP_data = data;
+    p.CCP_type = type;
+    *(byte *) &p.CCP_variation = var;
+    MsgChartBodyCreateChart(&r, body, &p);
+    if (ret)
+	*ret = r.CCRP_type;
+    return r.CCRP_chart;
+}
+
+static ChartGroupInstance *GInst(optr group)
+{
+    return (ChartGroupInstance *) CInst(group);
+}
+
+/* the parent bounds of a grobj */
+static void Bounds(optr o, sdword *l, sdword *t, sdword *r, sdword *b)
+{
+    RectDWord rd;
+
+    @call o::MSG_GO_GET_DW_PARENT_BOUNDS(&rd);
+    *l = rd.RD_left;
+    *t = rd.RD_top;
+    *r = rd.RD_right;
+    *b = rd.RD_bottom;
+}
+
+/* the number as a dword times 100 */
+static sdword F100(const FloatNum *f)
+{
+    FloatNum c = *f;
+
+    FloatPushNumber(&c);
+    FloatWordToFloat(100);
+    FloatMultiply();
+    FloatRound(0);
+    return FloatFloatToDword();
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+/* 2 series (North, South) of 3 categories (Q1..Q3): rows are series */
+static const Cell data1[] = {
+    E,		T("Q1"),	T("Q2"),	T("Q3"),
+    T("North"),	N(10),		N(20),		N(30),
+    T("South"),	N(40),		N(50),		N(60)
+};
+
+static VMBlockHandle chart1;
+
+/* 1. the VM file, the arrays, the body attached */
+static void Step1(void)
+{
+    MemHandle dup, mh;
+    VMBlockHandle map;
+    VMBlockHandle *mp;
+    GrObjBodyInstance *b;
+    word i;
+
+    vm = VMOpen("CHART.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    CHECK(vm != 0);
+    VMSetAttributes(vm, VMA_OBJECT_RELOC | VMA_SYNC_UPDATE |
+		    VMA_NO_DISCARD_IF_IN_USE, 0);
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    (void) ClipboardOpenClipboardFile();
+    /* the document's undo context, as a GenDocument's */
+    (void) @call Process()::MSG_GEN_PROCESS_UNDO_SET_CONTEXT(1);
+
+    dup = ObjDuplicateResource(OptrToHandle(@CHTBody), 0, 0);
+    CHECK(dup != 0);
+    bodyVM = VMAttach(vm, 0, dup);
+    CHECK(bodyVM != 0);
+    VMPreserveBlocksHandle(vm, bodyVM);
+    body = ConstructOptr(dup, OptrToChunk(@CHTBody));
+    goam = ConstructOptr(dup, OptrToChunk(@CHTGOAM));
+    map = VMAlloc(vm, sizeof(VMBlockHandle), 0);
+    mp = VMLock(vm, map, &mh);
+    *mp = bodyVM;
+    VMDirty(mh);
+    VMUnlock(mh);
+    VMSetMapBlock(vm, map);
+    CHECK(ObjIsObjectInClass(body, &ChartBodyClass));
+    CHECK(ObjIsObjectInClass(body, &GrObjBodyClass));
+
+    @call goam::MSG_GOAM_CREATE_ALL_ARRAYS();
+
+    for (i = 0; i < 6; i++) {
+	static const word lists[] = {
+	    GAGCNLT_APP_TARGET_NOTIFY_CHART_TYPE_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_CHART_GROUP_FLAGS,
+	    GAGCNLT_APP_TARGET_NOTIFY_CHART_AXIS_ATTRIBUTES,
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_BODY_SELECTION_STATE_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_GROBJ_AREA_ATTR_CHANGE,
+	    GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE
+	};
+
+	(void) @call CHTApp::MSG_META_GCN_LIST_ADD(@CHTNote, lists[i],
+					     MANUFACTURER_ID_GEOWORKS);
+    }
+
+    @call CHTParent::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_FIRST);
+    @call body::MSG_GB_ATTACH_UI(@CHTHead);
+    @call body::MSG_VIS_OPEN(GrGetWinHandle(screen));
+    @call body::MSG_GB_GRAB_TARGET_FOCUS();
+    @call CHTHead::MSG_GH_SET_CURRENT_TOOL(&PointerClass, 0);
+    @call CHTHead::MSG_GH_SET_CURRENT_BODY(body);
+    b = BInst();
+    CHECK(b->GBI_head == @CHTHead && b->GBI_goam == goam);
+    CHECK(b->GBI_fileStatus & GOFS_TARGETED);
+    CHECK(b->GBI_childCount == 0);
+    Unlock(body);
+    /* the spreadsheet's MSG_CHART_BODY_ATTACH (spreadsheetInit.asm) */
+    @call body::MSG_CHART_BODY_ATTACH(@CHTNote, MSG_TNOTE_CHART_DELETED);
+    {
+	ChartBodyInstance *cb = (ChartBodyInstance *) BInst();
+
+	CHECK(cb->CBI_notificationOD == @CHTNote);
+	CHECK(cb->CBI_notificationMessage == MSG_TNOTE_CHART_DELETED);
+	CHECK(OptrToHandle(cb->CBI_comp.CP_firstChild) == 0);
+	Unlock(body);
+    }
+    CHECK(@call body::MSG_CHART_BODY_GET_SUSPEND_COUNT() == 0);
+    CHECK(NumCharts() == 0);
+}
+
+/* --- inspecting a chart --- */
+
+/* what the test reads of an axis (numbers times 100) */
+typedef struct {
+    sdword	AX_min, AX_max, AX_major, AX_minor;
+    word	AX_numLabels;
+    AxisAttributes AX_attr;
+    AxisTickAttributes AX_tickAttr;
+    Point	AX_pos, AX_size;
+    Rectangle	AX_plot;		/* plot bounds, relative to the axis */
+    ChunkHandle	AX_title;
+    optr	AX_group;
+} AxisInfo;
+
+static Boolean GetAxis(optr axis, AxisInfo *ai)
+{
+    AxisInstance *a;
+    FloatNum mn, mx, ma, mi;
+
+    memset(ai, 0, sizeof(*ai));
+    if (!OptrToHandle(axis))
+	return FALSE;
+    a = (AxisInstance *) CInst(axis);
+    mn = a->AI_min;
+    mx = a->AI_max;
+    ma = a->AI_tickMajorUnit;
+    mi = a->AI_tickMinorUnit;
+    ai->AX_numLabels = a->AI_numLabels;
+    ai->AX_attr = a->AI_attr;
+    ai->AX_tickAttr = a->AI_tickAttr;
+    ai->AX_pos = a->COI_position;
+    ai->AX_size = a->COI_size;
+    ai->AX_plot = a->AI_plotBounds;
+    ai->AX_title = a->AI_title;
+    ai->AX_group = a->AI_group;
+    Unlock(axis);
+    ai->AX_min = F100(&mn);
+    ai->AX_max = F100(&mx);
+    ai->AX_major = F100(&ma);
+    ai->AX_minor = F100(&mi);
+    return TRUE;
+}
+
+/* the chart's document position */
+static void DocPos(optr group, sdword *x, sdword *y)
+{
+    ChartGroupInstance *g = GInst(group);
+
+    *x = g->CGI_docPosition.PD_x;
+    *y = g->CGI_docPosition.PD_y;
+    Unlock(group);
+}
+
+/* the grobj of a chart object */
+static optr GrObjOf(optr o)
+{
+    optr g = CInst(o)->COI_grobj;
+
+    Unlock(o);
+    return g;
+}
+
+/* the n-th grobj of a ChartObjectMultiple's picture array */
+static optr PictureAt(optr o, word n)
+{
+    ChartObjectMultipleInstance *m;
+    optr g = NullOptr;
+    optr arr;
+
+    m = (ChartObjectMultipleInstance *) CInst(o);
+    if (m->COMI_array1) {
+	arr = ConstructOptr(OptrToHandle(o), m->COMI_array1);
+	if (n < ChunkArrayGetCount(arr))
+	    memcpy(&g, ChunkArrayElementToPtr(arr, n, NULL), sizeof(g));
+    }
+    Unlock(o);
+    return g;
+}
+
+/* the text of a text guardian */
+static word TextOf(optr guardian, char *buf, word size)
+{
+    optr ward;
+    char tmp[300];
+    word n;
+
+    memset(buf, 0, size);
+    if (!OptrToHandle(guardian) ||
+	!ObjIsObjectInClass(guardian, &TextGuardianClass))
+	return 0;
+    ward = @call guardian::MSG_GOVG_GET_VIS_WARD_OD();
+    memset(tmp, 0, sizeof(tmp));
+    n = (word) @call ward::MSG_VIS_TEXT_GET_ALL_PTR(tmp);
+    memcpy(buf, tmp, size - 1);
+    return n;
+}
+
+/* is a about b (within d)? */
+static Boolean Near(sdword a, sdword b, sdword d)
+{
+    return a >= b - d && a <= b + d;
+}
+
+/* a pushed number times 100 (popped) */
+static sdword Pop100(void)
+{
+    FloatWordToFloat(100);
+    FloatMultiply();
+    FloatRound(0);
+    return FloatFloatToDword();
+}
+
+/* the palette colors as Px returns them */
+#define LIGHT_GREEN	0x55ff55UL
+#define LIGHT_RED	0x5555ffUL
+#define LIGHT_CYAN	0xffff55UL
+
+/* 2. a column chart */
+static optr group1;
+static word grobjs1;
+
+static void Step2(void)
+{
+    VMBlockHandle data;
+    ChartReturnType ret;
+    optr group, sg, s0, s1, ca, va, g;
+    ChartGroupInstance *gi;
+    AxisInfo cax, vax;
+    char buf[64];
+    sdword l, t, r, b, dx, dy, ay, py;
+    word i;
+
+    data = MakeData(3, 4, data1);
+    chart1 = Create(data, CT_COLUMN, CCV_STANDARD, 20, 20, 300, 200, &ret);
+    VAL(0, ret);
+    VAL(1, chart1);
+    CHECK(ret == CRT_OK && chart1 != 0);
+    CHECK(NumCharts() == 1);
+    group = group1 = Group(chart1);
+    CHECK(OptrToHandle(group) == VMVMBlockToMemBlock(vm, chart1));
+    if (!OptrToHandle(group))
+	return;
+    CHECK(ObjIsObjectInClass(group, &ChartGroupClass));
+
+    /* the group: type, data, its attributes (rows are series; titles
+     * in the first row and column; the corner empty: no chart title) */
+    gi = GInst(group);
+    VAL(2, gi->CGI_dataAttrs);
+    VAL(3, gi->CGI_flags);
+    CHECK(gi->CGI_type == CT_COLUMN && gi->CGI_variation == CCV_STANDARD);
+    CHECK(gi->CGI_data == data);
+    CHECK(gi->CGI_dataAttrs == (CDA_ROWS_ARE_SERIES |
+				CDA_HAS_SERIES_TITLES |
+				CDA_HAS_CATEGORY_TITLES));
+    CHECK(gi->CGI_flags == CF_CATEGORY_MARGIN);
+    CHECK(gi->CGI_groupFlags == CGF_LEGEND_VERTICAL);
+    CHECK(gi->CGI_gridFlags == 0 && gi->CGI_buildChangeFlags == 0);
+    CHECK(gi->CGI_docPosition.PD_x == 20 && gi->CGI_docPosition.PD_y == 20);
+    CHECK(gi->COI_size.P_x == 300 && gi->COI_size.P_y == 200);
+    CHECK(!(gi->COI_state & (COS_BUILD_INVALID | COS_IMAGE_INVALID |
+			     COS_GEOMETRY_INVALID | COS_UPDATING)));
+    Unlock(group);
+    CHECK(@call group::MSG_CHART_GROUP_GET_SERIES_COUNT() == 2);
+    CHECK(@call group::MSG_CHART_GROUP_GET_CATEGORY_COUNT() == 3);
+    CHECK(@call group::MSG_CHART_GROUP_GET_DATA_ATTRIBUTES() == 0x16);
+    @call group::MSG_CHART_GROUP_GET_SERIES_TITLE(1, buf);
+    CHECK(StrIs(buf, "South"));
+    @call group::MSG_CHART_GROUP_GET_CATEGORY_TITLE(2, buf);
+    CHECK(StrIs(buf, "Q3"));
+    /* values through the FP stack */
+    CHECK(!@call group::MSG_CHART_GROUP_GET_VALUE(1, 2));
+    CHECK(Pop100() == 6000);
+    CHECK(!@call group::MSG_CHART_GROUP_GET_VALUE(0, 1));
+    CHECK(Pop100() == 2000);
+    CHECK(!@call group::MSG_CHART_GROUP_GET_SERIES_MAX_MIN(0, 0));
+    CHECK(Pop100() == 1000 && Pop100() == 3000);	/* min, then max */
+    CHECK(!@call group::MSG_CHART_GROUP_GET_RANGE_MAX_MIN(0, 1, 1, 1));
+    CHECK(Pop100() == 2000 && Pop100() == 5000);
+    CHECK(FloatDepth() == 0);
+
+    /* the tree: group (vertical) > horizontal comp > vertical comp >
+     * plot area > series group (the columns), category and value axis;
+     * no legend, no titles */
+    TraceTree(group, 0);
+    {
+	static const word tree[] = {
+	    0x001, 0x106, 0x206, 0x302, 0x403, 0x50c, 0x50c, 0x407, 0x408
+	};
+
+	CHECK(chtState.CHTS_numTrace == 9);
+	for (i = 0; i < 9; i++)
+	    CHECK(chtState.CHTS_trace[i] == tree[i]);
+    }
+    sg = Find(group, CC_SGROUP, 0);
+    s0 = Child(sg, 0);
+    s1 = Child(sg, 1);
+    ca = Find(group, CC_CAXIS, 0);
+    va = Find(group, CC_VAXIS, 0);
+    CHECK(OptrToHandle(Find(group, CC_LEGEND, 0)) == 0);
+    CHECK(OptrToHandle(Find(group, CC_TITLE, 0)) == 0);
+    CHECK(@call sg::MSG_SERIES_GROUP_FIND_SERIES_BY_NUMBER(1) ==
+	  OptrToChunk(s1));
+    CHECK(@call sg::MSG_SERIES_GROUP_FIND_SERIES_BY_OD(s1) == 1);
+    {
+	PlotAreaInstance *pa;
+	optr parea = Find(group, CC_PAREA, 0);
+
+	pa = (PlotAreaInstance *) CInst(parea);
+	/* the X axis is the category axis, Y the value axis */
+	CHECK(pa->PAI_xAxis == OptrToChunk(ca) &&
+	      pa->PAI_yAxis == OptrToChunk(va));
+	Unlock(parea);
+    }
+
+    /* the axes: the category axis 0 to 3, a tick per category; the
+     * value axis from the data (axisValue.asm: 10..60, both positive:
+     * f = max(0, 10 - 25) = 0, F = 60; rounded to 10^(order-1): 0..60;
+     * major unit 10 (<= 8 labels), minor 5; 7 labels) */
+    CHECK(GetAxis(ca, &cax) && GetAxis(va, &vax));
+    VAL(4, vax.AX_max);
+    VAL(5, vax.AX_major);
+    CHECK(cax.AX_min == 0 && cax.AX_max == 300 && cax.AX_major == 100 &&
+	  cax.AX_minor == 50 && cax.AX_numLabels == 3);
+    CHECK(cax.AX_attr == 0);
+    CHECK(cax.AX_tickAttr == (ATA_MAJOR_TICKS | ATA_LABELS));
+    CHECK(vax.AX_min == 0 && vax.AX_max == 6000 && vax.AX_major == 1000 &&
+	  vax.AX_minor == 500 && vax.AX_numLabels == 7);
+    CHECK(vax.AX_attr == (AA_VERTICAL | AA_VALUE));
+    CHECK(vax.AX_tickAttr == (ATA_MAJOR_TICKS | ATA_LABELS));
+    {
+	CategoryAxisInstance *c = (CategoryAxisInstance *) CInst(ca);
+
+	CHECK(c->CAI_margin == AXIS_CATEGORY_MARGIN);
+	CHECK(c->AI_related == OptrToChunk(va));
+	Unlock(ca);
+    }
+    /* the axes cross: the value axis' line at the category axis' plot
+     * left, the category axis' line at the value axis' plot bottom */
+    CHECK(vax.AX_pos.P_x + vax.AX_plot.R_left ==
+	  cax.AX_pos.P_x + cax.AX_plot.R_left);
+    CHECK(cax.AX_pos.P_y + cax.AX_plot.R_top ==
+	  vax.AX_pos.P_y + vax.AX_plot.R_bottom);
+    CHECK(vax.AX_plot.R_left == vax.AX_plot.R_right);
+    CHECK(cax.AX_plot.R_top == cax.AX_plot.R_bottom);
+    /* within the chart (300 x 200, margin 4) */
+    CHECK(vax.AX_pos.P_x == 4 && vax.AX_pos.P_y == 4);
+    CHECK(cax.AX_pos.P_x + cax.AX_size.P_x <= 296 &&
+	  cax.AX_pos.P_y + cax.AX_size.P_y <= 196);
+    CHECK(vax.AX_size.P_y == 192);
+
+    /* the grobjs: the chart's white rectangle, 6 columns (ChartRects:
+     * resize locked), the two axes' groups */
+    grobjs1 = NumChildren();
+    VAL(6, grobjs1);
+    CHECK(grobjs1 == 9);
+    CHECK(ClassCode(GrObjAt(0)) == CC_RECT);
+    for (i = 1; i <= 6; i++)
+	CHECK(ClassCode(GrObjAt(i)) == CC_CRECT);
+    CHECK(ClassCode(GrObjAt(7)) == CC_GROBJGROUP &&
+	  ClassCode(GrObjAt(8)) == CC_GROBJGROUP);
+    g = GrObjOf(group);
+    CHECK(g == GrObjAt(0));
+    Bounds(g, &l, &t, &r, &b);
+    CHECK(l == 19 && t == 19 && r == 321 && b == 221);
+    CHECK(cax.AX_group == GrObjAt(7) || cax.AX_group == GrObjAt(8));
+    CHECK(vax.AX_group == GrObjAt(7) || vax.AX_group == GrObjAt(8));
+    /* the chart's grobj selected (cbodyCreate.asm), only it */
+    CHECK(NumSelected() == 1 && SelectedAt(0) == g);
+
+    /* the columns: one per category of each series, standing on the
+     * category axis, as high as the value; series 1 right of 0 */
+    DocPos(group, &dx, &dy);
+    ay = dy + vax.AX_pos.P_y + vax.AX_plot.R_bottom;	/* value 0 */
+    py = dy + vax.AX_pos.P_y + vax.AX_plot.R_top;	/* value 60 */
+    VAL(7, ay);
+    for (i = 0; i < 6; i++) {
+	optr s = (i < 3) ? s0 : s1;
+	sdword v = (sdword) (10 * (i + 1));
+	sdword top = ay - (v * (ay - py) + 30) / 60;
+
+	g = PictureAt(s, (word) (i % 3));
+	CHECK(OptrToHandle(g) && ClassCode(g) == CC_CRECT);
+	Bounds(g, &l, &t, &r, &b);
+	Trace((word) l); Trace((word) t); Trace((word) r); Trace((word) b);
+	CHECK(Near(b, ay + 1, 1));
+	CHECK(Near(t, top - 1, 1));
+	CHECK(r - l >= 30 && r - l <= 45);
+	if (i >= 3) {
+	    sdword l0, t0, r0, b0;
+
+	    /* side by side with series 0's column */
+	    Bounds(PictureAt(s0, (word) (i % 3)), &l0, &t0, &r0, &b0);
+	    CHECK(Near(l, r0, 2));
+	}
+    }
+}
+
+/* 3. the column chart drawn */
+static void Step3(void)
+{
+    GStateHandle gs;
+    optr s0 = Child(Find(group1, CC_SGROUP, 0), 0);
+    optr s1 = Child(Find(group1, CC_SGROUP, 0), 1);
+    AxisInfo vax, cax;
+    sdword l, t, r, b, dx, dy, x;
+    word i, n;
+
+    gs = Canvas();
+    /* outside the chart: the canvas; inside: the white rectangle */
+    CHECK(Px(gs, 10, 10) == BG && Px(gs, 330, 100) == BG);
+    CHECK(Px(gs, 25, 25) == WHITE && Px(gs, 315, 215) == WHITE);
+    /* its frame */
+    CHECK(Px(gs, 20, 100) == BLACK && Px(gs, 100, 20) == BLACK);
+    /* the columns: series 0 light green, series 1 light red */
+    for (i = 0; i < 3; i++) {
+	Bounds(PictureAt(s0, i), &l, &t, &r, &b);
+	CHECK(Px(gs, (sword) ((l + r) / 2), (sword) ((t + b) / 2)) ==
+	      LIGHT_GREEN);
+	CHECK(Px(gs, (sword) ((l + r) / 2), (sword) (t - 3)) != LIGHT_GREEN);
+	Bounds(PictureAt(s1, i), &l, &t, &r, &b);
+	CHECK(Px(gs, (sword) ((l + r) / 2), (sword) ((t + b) / 2)) ==
+	      LIGHT_RED);
+	n = Count(gs, (sword) l, (sword) t, (sword) r, (sword) b,
+		  LIGHT_RED);
+	if (i == 2)
+	    VAL(0, n);
+	CHECK(n >= (word) ((r - l - 3) * (b - t - 3)));
+    }
+    /* the value axis: a vertical black line at its plot left; the
+     * category axis a horizontal one */
+    GetAxis(Find(group1, CC_VAXIS, 0), &vax);
+    GetAxis(Find(group1, CC_CAXIS, 0), &cax);
+    DocPos(group1, &dx, &dy);
+    x = dx + vax.AX_pos.P_x + vax.AX_plot.R_left;
+    VAL(1, x);
+    n = Count(gs, (sword) x, (sword) (dy + vax.AX_pos.P_y +
+				      vax.AX_plot.R_top),
+	      (sword) x, (sword) (dy + vax.AX_pos.P_y +
+				  vax.AX_plot.R_bottom), BLACK);
+    VAL(2, n);
+    CHECK(n >= (word) (vax.AX_plot.R_bottom - vax.AX_plot.R_top - 2));
+    n = Count(gs, (sword) (dx + cax.AX_pos.P_x + cax.AX_plot.R_left),
+	      (sword) (dy + cax.AX_pos.P_y + cax.AX_plot.R_top),
+	      (sword) (dx + cax.AX_pos.P_x + cax.AX_plot.R_right),
+	      (sword) (dy + cax.AX_pos.P_y + cax.AX_plot.R_top), BLACK);
+    VAL(3, n);
+    CHECK(n >= (word) (cax.AX_plot.R_right - cax.AX_plot.R_left) / 2);
+    /* the labels: text left of the value axis line, below the category
+     * axis */
+    n = Count(gs, (sword) (dx + 4), (sword) (dy + 4), (sword) (x - 5),
+	      (sword) (dy + 196), BLACK);
+    VAL(4, n);
+    CHECK(n > 30);
+    n = Count(gs, (sword) (x + 2), (sword) (dy + cax.AX_pos.P_y +
+					    cax.AX_plot.R_top + 6),
+	      (sword) (dx + 296), (sword) (dy + 196), BLACK);
+    VAL(5, n);
+    CHECK(n > 20);
+    Done(gs);
+}
+
+/* the types: (type, variation) and the classes of their series */
+typedef struct {
+    ChartType	TT_type;
+    byte	TT_variation;
+    word	TT_seriesClass;
+    word	TT_numSeries;	/* series objects */
+    word	TT_grobjClass;	/* the series' grobjs */
+    word	TT_numGrObjs;	/* the chart's grobjs */
+    word	TT_axes;	/* CC_CAXIS << 8 | CC_VAXIS, ... */
+} TypeTest;
+
+static const TypeTest types[] = {
+    { CT_BAR, CBV_STANDARD, CC_BAR, 2, CC_CRECT, 9,
+      CC_CAXIS << 8 | CC_VAXIS },
+    { CT_LINE, CLV_STANDARD, CC_LINE, 2, CC_CSPLINE, 5,
+      CC_CAXIS << 8 | CC_VAXIS },
+    { CT_AREA, CAV_STANDARD, CC_AREA, 2, CC_CSPLINE, 5,
+      CC_CAXIS << 8 | CC_VAXIS },
+    /* scatter: series 0 is X, one series object for the other */
+    { CT_SCATTER, CSV_STANDARD, CC_SCATTER, 1, CC_CSPLINE, 4,
+      CC_VAXIS << 8 | CC_VAXIS },
+    /* pie: an object (a wedge) per category of the first series, no
+     * axes */
+    { CT_PIE, CPV_STANDARD, CC_PIE, 3, CC_ARC, 4, 0 },
+    /* high-low: an object per category, its gstring */
+    { CT_HIGH_LOW, CHLV_STANDARD, CC_HIGHLOW, 3, CC_GSTRING, 6,
+      CC_CAXIS << 8 | CC_VAXIS },
+    { CT_COLUMN, CCV_STACKED, CC_COLUMN, 2, CC_CRECT, 9,
+      CC_CAXIS << 8 | CC_VAXIS },
+    /* pie with percentages: a text beside each wedge */
+    { CT_PIE, CPV_PERCENTAGES, CC_PIE, 3, CC_ARC, 7, 0 },
+    { CT_LINE, CLV_LINES_ONLY, CC_LINE, 2, CC_CSPLINE, 5,
+      CC_CAXIS << 8 | CC_VAXIS },
+    { CT_COLUMN, CCV_FULL_STACKED, CC_COLUMN, 2, CC_CRECT, 9,
+      CC_CAXIS << 8 | CC_VAXIS },
+    { CT_BAR, CBV_ONE_COLOR_WITH_VALUES, CC_BAR, 2, CC_CRECT, 15,
+      CC_CAXIS << 8 | CC_VAXIS },
+    /* drop lines: not at the first and last category (one here) */
+    { CT_AREA, CAV_DROP_LINES, CC_AREA, 2, CC_CSPLINE, 6,
+      CC_CAXIS << 8 | CC_VAXIS }
+};
+
+/* 4 series of 3 categories, for high-low (low, high, open, close) */
+static const Cell data4[] = {
+    E,		T("Mon"),	T("Tue"),	T("Wed"),
+    T("Low"),	N(10),		N(20),		N(15),
+    T("High"),	N(40),		N(50),		N(45),
+    T("Open"),	N(20),		N(30),		N(25),
+    T("Close"),	N(30),		N(40),		N(35)
+};
+
+/* delete a chart as the user does: its group's grobj selected and
+ * deleted */
+static void Delete(VMBlockHandle chart)
+{
+    optr group = Group(chart), g;
+
+    if (!OptrToHandle(group))
+	return;
+    g = GrObjOf(group);
+    DeselectAll();
+    @call g::MSG_GO_BECOME_SELECTED(HUM_NOW);
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+}
+
+/* the pixel at the angle (clockwise from 12 o'clock, as seriesPie)
+ * and distance from the center */
+static dword PiePx(GStateHandle gs, sdword cx, sdword cy, word angle,
+		   word dist)
+{
+    WWFixedAsDWord x, y;
+
+    /* GrPolarToCartesian: counterclockwise from 3 o'clock */
+    GrPolarToCartesian(MakeWWFixed((sword) (90 - (sword) angle)),
+		       MakeWWFixed(dist), &x, &y);
+    return Px(gs, (sword) (cx + IntegerOf(x)), (sword) (cy + IntegerOf(y)));
+}
+
+static word deleted4;
+
+/* 4. the other types and variations, each made, drawn and deleted */
+static void Step4(void)
+{
+    word i, j, n0 = NumChildren(), d0 = deletedCount;
+
+    for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+	const TypeTest *tt = &types[i];
+	VMBlockHandle data, c;
+	ChartReturnType ret;
+	optr group, sg, ax;
+	word n, k;
+	GStateHandle gs;
+	sdword l, t, r, b;
+
+	data = (tt->TT_type == CT_HIGH_LOW) ? MakeData(5, 4, data4) :
+	    MakeData(3, 4, data1);
+	c = Create(data, tt->TT_type, tt->TT_variation, 20, 250, 300, 200,
+		   &ret);
+	group = Group(c);
+	CHECK(ret == CRT_OK && OptrToHandle(group));
+	if (!OptrToHandle(group))
+	    continue;
+	CHECK(NumCharts() == 2);
+	n = NumChildren();
+	Trace((word) (n - n0));
+	CHECK(n - n0 == tt->TT_numGrObjs);
+	{
+	    ChartGroupInstance *gi = GInst(group);
+
+	    CHECK(gi->CGI_type == tt->TT_type &&
+		  gi->CGI_variation == tt->TT_variation);
+	    Unlock(group);
+	}
+	/* the series objects */
+	sg = Find(group, CC_SGROUP, 0);
+	CHECK(NumKids(sg) == tt->TT_numSeries);
+	for (k = 0; k < tt->TT_numSeries; k++)
+	    CHECK(ClassCode(Child(sg, k)) == tt->TT_seriesClass);
+	/* the axes */
+	if (!tt->TT_axes) {
+	    CHECK(!OptrToHandle(Find(group, CC_CAXIS, 0)) &&
+		  !OptrToHandle(Find(group, CC_VAXIS, 0)));
+	} else if ((tt->TT_axes >> 8) == CC_VAXIS) {
+	    CHECK(!OptrToHandle(Find(group, CC_CAXIS, 0)) &&
+		  OptrToHandle(Find(group, CC_VAXIS, 1)));
+	} else {
+	    CHECK(OptrToHandle(Find(group, CC_CAXIS, 0)) &&
+		  OptrToHandle(Find(group, CC_VAXIS, 0)) &&
+		  !OptrToHandle(Find(group, CC_VAXIS, 1)));
+	}
+	/* the grobjs of the series (above the chart's rectangle) */
+	k = 0;
+	for (j = n0; j < n; j++)
+	    if (ClassCode(GrObjAt(j)) == tt->TT_grobjClass)
+		k++;
+	Trace(k);
+	CHECK(k >= tt->TT_numSeries);
+	CHECK(ClassCode(GrObjAt(n0)) == CC_RECT);
+
+	gs = Canvas();
+	switch (tt->TT_type) {
+	case CT_BAR:
+	    if (tt->TT_variation == CBV_STANDARD) {
+		/* horizontal bars; the category axis vertical, the value
+		 * axis horizontal; South Q3 (60) the longest */
+		AxisInfo cax, vax;
+		sdword l0, t0, r0, b0;
+		optr s1 = Child(sg, 1);
+
+		GetAxis(Find(group, CC_CAXIS, 0), &cax);
+		GetAxis(Find(group, CC_VAXIS, 0), &vax);
+		CHECK(cax.AX_attr & AA_VERTICAL);
+		CHECK(!(vax.AX_attr & AA_VERTICAL) &&
+		      (vax.AX_attr & AA_VALUE));
+		Bounds(PictureAt(s1, 2), &l, &t, &r, &b);
+		Bounds(PictureAt(Child(sg, 0), 0), &l0, &t0, &r0, &b0);
+		CHECK(r - l > b - t);
+		CHECK(Near(l, l0, 1) && (r - l) > 5 * (r0 - l0));
+		CHECK(Px(gs, (sword) ((l + r) / 2), (sword) ((t + b) / 2)) ==
+		      LIGHT_RED);
+		/* categories go up: Q1 at the bottom */
+		CHECK(t0 > t);
+	    } else {
+		/* one color: series 1 light green too; the values as
+		 * texts */
+		Bounds(PictureAt(Child(sg, 1), 2), &l, &t, &r, &b);
+		CHECK(Px(gs, (sword) ((l + r) / 2), (sword) ((t + b) / 2)) ==
+		      LIGHT_GREEN);
+		k = 0;
+		for (j = n0; j < n; j++)
+		    if (ClassCode(GrObjAt(j)) == CC_TEXT)
+			k++;
+		CHECK(k == 6);
+	    }
+	    break;
+	case CT_COLUMN:
+	    {
+		AxisInfo vax;
+		sdword l1, t1, r1, b1;
+
+		GetAxis(Find(group, CC_VAXIS, 0), &vax);
+		/* stacked: series 1 on series 0, the same left edge */
+		Bounds(PictureAt(Child(sg, 0), 0), &l, &t, &r, &b);
+		Bounds(PictureAt(Child(sg, 1), 0), &l1, &t1, &r1, &b1);
+		CHECK(l1 == l && Near(b1, t, 2));
+		if (tt->TT_variation == CCV_STACKED) {
+		    /* 0 to the largest sum (90) */
+		    VAL(0, vax.AX_max);
+		    CHECK(vax.AX_min == 0 && vax.AX_max == 9000);
+		    /* Q1: 10 + 40 = 50, of which 10 */
+		    /* (each edge within a pixel) */
+		    CHECK(b1 - t1 >= 3 * (b - t) && b1 - t1 <= 5 * (b - t));
+		} else {
+		    /* full: 0 to 100 percent (0 to 1), every column
+		     * as high */
+		    VAL(1, vax.AX_max);
+		    CHECK(vax.AX_min == 0 && vax.AX_max == 100);
+		    CHECK(Find(group, CC_VAXIS, 0) &&
+			  (vax.AX_attr & AA_VALUE));
+		    {
+			sdword l2, t2, r2, b2;
+
+			Bounds(PictureAt(Child(sg, 1), 2), &l2, &t2, &r2,
+			       &b2);
+			CHECK(Near(t2, t1, 1));
+		    }
+		}
+		CHECK(Px(gs, (sword) ((l1 + r1) / 2), (sword) ((t1 + b1) / 2))
+		      == LIGHT_RED);
+	    }
+	    break;
+	case CT_LINE:
+	case CT_AREA:
+	case CT_SCATTER:
+	    {
+		optr sp = @call Child(sg, 0)::MSG_CHART_OBJECT_FIND_GROBJ();
+
+		/* the series' line: a spline guardian across the plot */
+		CHECK(ClassCode(sp) == CC_CSPLINE);
+		Bounds(sp, &l, &t, &r, &b);
+		Trace((word) l); Trace((word) t);
+		Trace((word) r); Trace((word) b);
+		CHECK(r - l > 100);
+		if (tt->TT_type == CT_AREA) {
+		    /* filled: light green inside */
+		    CHECK(CountNot(gs, (sword) l, (sword) t, (sword) r,
+				   (sword) b, WHITE) > 1000);
+		    CHECK(Count(gs, (sword) l, (sword) t, (sword) r,
+				(sword) b, LIGHT_GREEN) > 300);
+		} else {
+		    /* a line: not filled */
+		    n = CountNot(gs, (sword) l, (sword) t, (sword) r,
+				 (sword) b, WHITE);
+		    Trace(n);
+		    CHECK(n > 50 && n < (word) ((r - l) * (b - t) / 2));
+		}
+		if (tt->TT_type == CT_SCATTER) {
+		    AxisInfo x, y;
+
+		    /* X from series 0 (10..30), Y series 1 (40..60) */
+		    GetAxis(Find(group, CC_VAXIS, 0), &x);
+		    GetAxis(Find(group, CC_VAXIS, 1), &y);
+		    /* both positive: f = m - (M - m) / 2 (X: 0, Y: 30)
+		     * rounded to 10^(order - 1) (1 here) */
+		    CHECK(x.AX_min == 0 && x.AX_max == 3000);
+		    CHECK(y.AX_min == 3000 && y.AX_max == 6000);
+		    CHECK((x.AX_attr & AA_VERTICAL) !=
+			  (y.AX_attr & AA_VERTICAL));
+		}
+	    }
+	    break;
+	case CT_PIE:
+	    {
+		optr a0 = @call Child(sg, 0)::MSG_CHART_OBJECT_FIND_GROBJ();
+		sdword cx, cy;
+		word rad;
+
+		/* the wedges: 10, 20, 30 of 60: 0..60, 60..180, 180..360
+		 * degrees clockwise from 12 o'clock, in the categories'
+		 * colors */
+		Bounds(a0, &l, &t, &r, &b);
+		Trace((word) l); Trace((word) t);
+		Trace((word) r); Trace((word) b);
+		CHECK(ClassCode(a0) == CC_ARC);
+		/* the whole pie: the bounds of the biggest wedge (a half
+		 * circle on the left) give the center and radius */
+		{
+		    optr a2 = @call Child(sg, 2)::
+			MSG_CHART_OBJECT_FIND_GROBJ();
+
+		    Bounds(a2, &l, &t, &r, &b);
+		}
+		cx = r;
+		cy = (t + b) / 2;
+		rad = (word) ((b - t) / 2);
+		Trace((word) cx); Trace((word) cy); Trace(rad);
+		CHECK(rad > 30);
+		CHECK(PiePx(gs, cx, cy, 30, rad / 2) == LIGHT_GREEN);
+		CHECK(PiePx(gs, cx, cy, 120, rad / 2) == LIGHT_RED);
+		CHECK(PiePx(gs, cx, cy, 270, rad / 2) == LIGHT_CYAN);
+		CHECK(PiePx(gs, cx, cy, 90, rad / 2) == LIGHT_RED);
+		CHECK(PiePx(gs, cx, cy, 200, rad / 2) == LIGHT_CYAN);
+		CHECK(PiePx(gs, cx, cy, 45, rad + 8) == WHITE);
+		if (tt->TT_variation == CPV_PERCENTAGES) {
+		    char buf[32];
+		    word m = 0;
+
+		    for (j = n0; j < n; j++)
+			if (ClassCode(GrObjAt(j)) == CC_TEXT) {
+			    (void) TextOf(GrObjAt(j), buf, sizeof(buf));
+			    if (StrIs(buf, "17%") || StrIs(buf, "33%") ||
+				StrIs(buf, "50%"))
+				m++;
+			    else
+				Trace(buf[0]);
+			}
+		    CHECK(m == 3);
+		}
+	    }
+	    break;
+	case CT_HIGH_LOW:
+	    /* no legend for high-low charts */
+	    CHECK(!OptrToHandle(Find(group, CC_LEGEND, 0)));
+	    ax = @call Child(sg, 0)::MSG_CHART_OBJECT_FIND_GROBJ();
+	    Bounds(ax, &l, &t, &r, &b);
+	    Trace((word) l); Trace((word) t); Trace((word) r); Trace((word) b);
+	    CHECK(CountNot(gs, (sword) l, (sword) t, (sword) r, (sword) b,
+			   WHITE) > 5);
+	    break;
+	}
+	Done(gs);
+	Delete(c);
+	CHECK(NumChildren() == n0 && NumCharts() == 1);
+	Trace(0xaaaa);
+    }
+    deleted4 = (word) (deletedCount - d0);
+}
+
+/* 5. new data: 3 series of 4 categories, a negative value */
+static const Cell data5[] = {
+    E,		T("Q1"),	T("Q2"),	T("Q3"),	T("Q4"),
+    T("North"),	N(5),		N(15),		N(25),		N(35),
+    T("South"),	N(-10),		N(20),		N(30),		N(100),
+    T("West"),	N(1),		N(2),		N(3),		N(4)
+};
+
+static void Step5(void)
+{
+    VMBlockHandle data, old;
+    ChartReturnType r;
+    optr sg, g;
+    AxisInfo vax, cax;
+    sdword l, t, rr, b, dy, ay;
+    word i;
+
+    /* the deleted charts of step 4 told the application (the
+     * spreadsheet's MSG_CHART_BODY_ATTACH notification) */
+    VAL(0, deleted4);
+    CHECK(deleted4 == sizeof(types) / sizeof(types[0]));
+    CHECK(deletedChart != 0 && deletedChart != chart1);
+
+    old = GInst(group1)->CGI_data;
+    Unlock(group1);
+    data = MakeData(4, 5, data5);
+    r = @call body::MSG_CHART_BODY_UPDATE_CHART(chart1, data);
+    CHECK(r == CRT_OK);
+    CHECK(Group(chart1) == group1);
+    /* the old data block freed, the new one the group's */
+    CHECK(GInst(group1)->CGI_data == data);
+    Unlock(group1);
+    {
+	VMInfoStruct vi;
+
+	CHECK(VMInfo(vm, old, &vi) == FALSE);
+    }
+    CHECK(@call group1::MSG_CHART_GROUP_GET_SERIES_COUNT() == 3);
+    CHECK(@call group1::MSG_CHART_GROUP_GET_CATEGORY_COUNT() == 4);
+    /* three series objects, 12 columns */
+    sg = Find(group1, CC_SGROUP, 0);
+    CHECK(NumKids(sg) == 3);
+    VAL(1, NumChildren());
+    CHECK(NumChildren() == 15);
+    for (i = 0; i < 3; i++) {
+	ChartObjectMultipleInstance *m;
+
+	m = (ChartObjectMultipleInstance *) CInst(Child(sg, i));
+	CHECK(ChunkArrayGetCount(ConstructOptr(OptrToHandle(sg),
+					       m->COMI_array1)) == 4);
+	Unlock(sg);
+    }
+    /* the value axis: -10..100, different signs: f = -10, F = 100;
+     * 10^(2-1): -10..100; unit 20 (110 / 20 = 5.5 labels), minor 10;
+     * floor(110 / 20) + 1 = 6 labels */
+    GetAxis(Find(group1, CC_VAXIS, 0), &vax);
+    GetAxis(Find(group1, CC_CAXIS, 0), &cax);
+    VAL(2, vax.AX_min);
+    VAL(3, vax.AX_max);
+    VAL(4, vax.AX_major);
+    VAL(5, vax.AX_numLabels);
+    CHECK(vax.AX_min == -1000 && vax.AX_max == 10000);
+    CHECK(vax.AX_major == 2000 && vax.AX_minor == 1000 &&
+	  vax.AX_numLabels == 6);
+    CHECK(cax.AX_max == 400 && cax.AX_numLabels == 4);
+    /* the category axis crosses at 0: above the plot's bottom */
+    DocPos(group1, &l, &dy);
+    ay = dy + cax.AX_pos.P_y + cax.AX_plot.R_top;
+    VAL(6, ay);
+    {
+	sdword pb = dy + vax.AX_pos.P_y + vax.AX_plot.R_bottom;
+	sdword pt = dy + vax.AX_pos.P_y + vax.AX_plot.R_top;
+
+	/* 10 of 110 above the bottom */
+	CHECK(Near(ay, pb - ((pb - pt) * 10 + 55) / 110, 1));
+    }
+    /* South Q1 (-10) hangs below the axis, South Q4 (100) up to the
+     * plot's top */
+    g = PictureAt(Child(sg, 1), 0);
+    Bounds(g, &l, &t, &rr, &b);
+    CHECK(Near(t, ay, 1) && b > ay + 5);
+    g = PictureAt(Child(sg, 1), 3);
+    Bounds(g, &l, &t, &rr, &b);
+    CHECK(Near(b, ay + 1, 1));
+    CHECK(Near(t, dy + vax.AX_pos.P_y + vax.AX_plot.R_top - 1, 1));
+    /* drawn: the third series in light cyan */
+    {
+	GStateHandle gs = Canvas();
+
+	Bounds(PictureAt(Child(sg, 2), 3), &l, &t, &rr, &b);
+	CHECK(b - t >= 3);
+	CHECK(Px(gs, (sword) ((l + rr) / 2), (sword) (b - 2)) == LIGHT_CYAN);
+	Done(gs);
+    }
+}
+
+/* the text of a title object */
+static void TitleText(optr title, char *buf, word size)
+{
+    (void) TextOf(GrObjOf(title), buf, size);
+}
+
+/* 6. group flags (legend, titles), grid, title texts: the messages the
+ * controllers send, here directly to the group */
+static void Step6(void)
+{
+    optr group = group1, legend, t0, t1, t2, sg;
+    char buf[64];
+    word n0 = NumChildren(), i, n;
+    ChartGroupInstance *gi;
+    sdword l, t, r, b;
+
+    @call group::MSG_CHART_GROUP_SET_GROUP_FLAGS(CGF_LEGEND |
+			CGF_CHART_TITLE | CGF_X_AXIS_TITLE |
+			CGF_Y_AXIS_TITLE, 0);
+    (void) @call group::MSG_CHART_OBJECT_BUILD(0, 0, 0, 0);
+    gi = GInst(group);
+    VAL(0, gi->CGI_groupFlags);
+    CHECK(gi->CGI_groupFlags == (CGF_LEGEND | CGF_LEGEND_VERTICAL |
+				 CGF_CHART_TITLE | CGF_X_AXIS_TITLE |
+				 CGF_Y_AXIS_TITLE));
+    CHECK(gi->CGI_legend != 0);
+    legend = ConstructOptr(OptrToHandle(group), gi->CGI_legend);
+    Unlock(group);
+    CHECK(@call group::MSG_CHART_GROUP_GET_GROUP_FLAGS() == 0xf8);
+    /* the tree: the chart title the group's first child; the Y axis
+     * title left in the horizontal comp, the legend (vertical) its last
+     * child; the X axis title below the plot area */
+    TraceTree(group, 0);
+    {
+	static const word tree[] = {
+	    0x001, 0x109, 0x106, 0x209, 0x206, 0x302, 0x403, 0x50c, 0x50c,
+	    0x50c, 0x407, 0x408, 0x309, 0x204, 0x305, 0x40a, 0x40a, 0x305,
+	    0x40a, 0x40a, 0x305, 0x40a, 0x40a
+	};
+
+	CHECK(chtState.CHTS_numTrace == 23);
+	for (i = 0; i < 23 && i < chtState.CHTS_numTrace; i++)
+	    CHECK(chtState.CHTS_trace[i] == tree[i]);
+    }
+    CHECK(Find(group, CC_LEGEND, 0) == legend);
+    /* the titles' texts: the strings of the library */
+    t0 = Find(group, CC_TITLE, 0);
+    t1 = Find(group, CC_TITLE, 1);
+    t2 = Find(group, CC_TITLE, 2);
+    TitleText(t0, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Chart Title"));
+    TitleText(t1, buf, sizeof(buf));
+    CHECK(StrIs(buf, "Y Axis"));
+    TitleText(t2, buf, sizeof(buf));
+    CHECK(StrIs(buf, "X Axis"));
+    {
+	TitleInstance *ti = (TitleInstance *) CInst(t1);
+
+	CHECK(ti->TI_type == TT_Y_AXIS && ti->TI_rotation ==
+	      CORT_90_DEGREES);
+	CHECK(ti->TI_axis == OptrToChunk(Find(group, CC_VAXIS, 0)));
+	Unlock(t1);
+	ti = (TitleInstance *) CInst(t2);
+	CHECK(ti->TI_type == TT_X_AXIS && ti->TI_rotation == CORT_0_DEGREES);
+	Unlock(t2);
+    }
+    /* the legend: a pair per series, a picture (the series' color) and
+     * its title */
+    CHECK(NumKids(legend) == 3);
+    for (i = 0; i < 3; i++) {
+	static const char * const names[] = { "North", "South", "West" };
+	optr pair = Child(legend, i), pic = Child(pair, 0),
+	    txt = Child(pair, 1);
+	LegendItemInstance *li;
+
+	CHECK(ClassCode(pair) == CC_LPAIR && NumKids(pair) == 2);
+	li = (LegendItemInstance *) CInst(pic);
+	CHECK(li->LII_type == LIT_PICTURE);
+	Unlock(pic);
+	li = (LegendItemInstance *) CInst(txt);
+	CHECK(li->LII_type == LIT_TEXT);
+	Unlock(txt);
+	CHECK(ClassCode(GrObjOf(pic)) == CC_CRECT);
+	(void) TextOf(GrObjOf(txt), buf, sizeof(buf));
+	CHECK(StrIs(buf, names[i]));
+    }
+    /* grobjs: three titles and six legend items more */
+    n = NumChildren();
+    VAL(1, n);
+    CHECK(n == n0 + 9);
+    /* drawn: the legend right of the plot, its pictures in the series'
+     * colors; the plot narrower now */
+    {
+	GStateHandle gs = Canvas();
+	optr pic = Child(Child(legend, 1), 0);
+
+	Bounds(GrObjOf(pic), &l, &t, &r, &b);
+	VAL(2, l);
+	CHECK(l > 230 && r < 320);
+	CHECK(Px(gs, (sword) ((l + r) / 2), (sword) ((t + b) / 2)) ==
+	      LIGHT_RED);
+	/* the chart title at the top, centered */
+	Bounds(GrObjOf(t0), &l, &t, &r, &b);
+	CHECK(t >= 20 && t < 40 && Near((l + r) / 2, 170, 30));
+	CHECK(CountNot(gs, (sword) l, (sword) t, (sword) r, (sword) b,
+		       WHITE) > 20);
+	/* the Y axis title rotated: taller than wide */
+	Bounds(GrObjOf(t1), &l, &t, &r, &b);
+	CHECK(b - t > r - l && l < 40);
+	Done(gs);
+    }
+
+    /* the title text set (as the group controller: a text block) */
+    {
+	MemHandle mh = MemAlloc(6, HF_DYNAMIC | HF_SHARABLE, 0);
+
+	memcpy(MemLock(mh), "Sales", 6);
+	MemUnlock(mh);
+	@call group::MSG_CHART_GROUP_SET_TITLE_TEXT(mh);
+	(void) @call group::MSG_CHART_OBJECT_BUILD(0, 0, 0, 0);
+	TitleText(Find(group, CC_TITLE, 0), buf, sizeof(buf));
+	CHECK(StrIs(buf, "Sales"));
+    }
+
+    /* the grid: major Y lines, a gstring grobj before the first series'
+     * columns in the draw order */
+    n0 = NumChildren();
+    @call group::MSG_CHART_GROUP_SET_GRID_FLAGS(GF_MAJOR_Y, GF_MAJOR_Y);
+    CHECK(@call group::MSG_CHART_GROUP_GET_GRID_FLAGS() == GF_MAJOR_Y);
+    CHECK(NumChildren() == n0 + 1);
+    sg = Find(group, CC_SGROUP, 0);
+    {
+	SeriesGroupInstance *s = (SeriesGroupInstance *) CInst(sg);
+	optr grid = s->SGI_gridLines;
+	GStateHandle gs;
+	AxisInfo vax;
+	sdword dx, dy, y;
+	word k;
+
+	Unlock(sg);
+	CHECK(ClassCode(grid) == CC_GSTRING);
+	for (k = 0; k < NumChildren() && GrObjAt(k) != grid; k++)
+	    ;
+	CHECK(k + 1 < NumChildren() &&
+	      GrObjAt(k + 1) == PictureAt(Child(sg, 0), 0));
+	/* a line at each major tick of the value axis (-10 + 20 n): at
+	 * 10 (20 of 110 above the bottom), not at 100 (the top) */
+	GetAxis(Find(group, CC_VAXIS, 0), &vax);
+	DocPos(group, &dx, &dy);
+	gs = Canvas();
+	{
+	    sdword pb = dy + vax.AX_pos.P_y + vax.AX_plot.R_bottom;
+	    sdword pt = dy + vax.AX_pos.P_y + vax.AX_plot.R_top;
+	    sdword x = dx + vax.AX_pos.P_x + vax.AX_plot.R_left;
+
+	    y = pb - ((pb - pt) * 20 + 55) / 110;
+	    n = CountNot(gs, (sword) (x + 1), (sword) (y - 1),
+			 (sword) (x + 4), (sword) (y + 1), WHITE);
+	    VAL(3, n);
+	    CHECK(n >= 4);
+	    n = CountNot(gs, (sword) (x + 1), (sword) (pt + 2),
+			 (sword) (x + 4), (sword) (pt + 4), WHITE);
+	    CHECK(n == 0);
+	}
+	Done(gs);
+    }
+    @call group::MSG_CHART_GROUP_SET_GRID_FLAGS(0, GF_MAJOR_Y);
+    CHECK(NumChildren() == n0);
+    CHECK(!OptrToHandle(((SeriesGroupInstance *) CInst(sg))->
+			SGI_gridLines));
+    Unlock(sg);
+
+    /* the axis' tick attributes: minor ticks on the value (Y) axis */
+    {
+	optr va = Find(group, CC_VAXIS, 0);
+	AxisInfo vax;
+
+	@call va::MSG_AXIS_SET_TICK_ATTRIBUTES(ATA_MINOR_TICKS, 0, 1);
+	(void) @call group::MSG_CHART_OBJECT_BUILD(0, 0, 0, 0);
+	GetAxis(va, &vax);
+	VAL(4, vax.AX_tickAttr);
+	CHECK(vax.AX_tickAttr == (ATA_MAJOR_TICKS | ATA_MINOR_TICKS |
+				  ATA_LABELS));
+	/* (an X axis message: not for this one) */
+	@call va::MSG_AXIS_SET_TICK_ATTRIBUTES(0, ATA_LABELS, 0);
+	GetAxis(va, &vax);
+	CHECK(vax.AX_tickAttr & ATA_LABELS);
+    }
+
+    /* the legend off: the pairs and their grobjs go */
+    n0 = NumChildren();
+    @call group::MSG_CHART_GROUP_SET_GROUP_FLAGS(0, CGF_LEGEND);
+    CHECK(!OptrToHandle(Find(group, CC_LEGEND, 0)));
+    CHECK(GInst(group)->CGI_legend == 0);
+    Unlock(group);
+    VAL(5, NumChildren());
+    CHECK(NumChildren() == n0 - 6);
+}
+
+/* 7. as the controllers do: the selected charts get the classed
+ * events through the body; the notifications for the controllers */
+static void Step7(void)
+{
+    optr g = GrObjOf(group1);
+    EventHandle ev;
+    word c0;
+
+    DeselectAll();
+    @call g::MSG_GO_BECOME_SELECTED(HUM_NOW);
+    CHECK(NumSelected() == 1);
+    CHECK(CInst(group1)->COI_selection != 0);
+    Unlock(group1);
+    c0 = Note(GWNT_CHART_TYPE_CHANGE)->N_count;
+    /* the legend on again (MSG_CGC_SET_GROUP_FLAGS' output) */
+    ev = @record ChartGroupClass::MSG_CHART_GROUP_SET_GROUP_FLAGS(
+				CGF_LEGEND, 0);
+    @call body::MSG_META_SEND_CLASSED_EVENT(ev,
+					      (TravelOption) TO_TARGET);
+    ev = @record ChartGroupClass::MSG_CHART_OBJECT_BUILD(0, 0, 0, 0);
+    @call body::MSG_META_SEND_CLASSED_EVENT(ev,
+					      (TravelOption) TO_TARGET);
+    CHECK(OptrToHandle(Find(group1, CC_LEGEND, 0)) != 0);
+    /* a new type (MSG_CTC_TYPE_CHANGE's output): bar */
+    ev = @record ChartGroupClass::MSG_CHART_GROUP_SET_CHART_TYPE(CT_BAR,
+							   CBV_STANDARD);
+    @call body::MSG_META_SEND_CLASSED_EVENT(ev,
+					      (TravelOption) TO_TARGET);
+    ev = @record ChartGroupClass::MSG_CHART_OBJECT_BUILD(0, 0, 0, 0);
+    @call body::MSG_META_SEND_CLASSED_EVENT(ev,
+					      (TravelOption) TO_TARGET);
+    CHECK(GInst(group1)->CGI_type == CT_BAR);
+    Unlock(group1);
+    VAL(0, c0);
+    VAL(1, Note(GWNT_CHART_TYPE_CHANGE)->N_count);
+}
+
+/* 8. the notifications of step 7 (the GCN lists' messages queued) */
+static void Step8(void)
+{
+    CHTNotif *n;
+    optr ca = Find(group1, CC_CAXIS, 0), va = Find(group1, CC_VAXIS, 0);
+    AxisInfo cax, vax;
+    char buf[64];
+
+    n = Note(GWNT_CHART_TYPE_CHANGE);
+    VAL(0, n->N_count);
+    CHECK(n->N_count >= 1 && !n->N_null);
+    {
+	TypeNotificationBlock *tnb = (TypeNotificationBlock *) n->N_data;
+
+	CHECK(tnb->TNB_header.CNBH_flags & CCF_FOUND);
+	CHECK(tnb->TNB_type == CT_BAR && tnb->TNB_variation == CBV_STANDARD);
+    }
+    n = Note(GWNT_CHART_GROUP_FLAGS);
+    VAL(1, n->N_count);
+    CHECK(n->N_count >= 1 && !n->N_null);
+    {
+	GroupNotificationBlock *gnb = (GroupNotificationBlock *) n->N_data;
+
+	VAL(2, gnb->GNB_groupFlags);
+	CHECK(gnb->GNB_groupFlags == 0xf8);
+	CHECK(gnb->GNB_type == CT_BAR);
+	CHECK(gnb->GNB_chartTitleSize == 6);
+	CHECK(StrIs(GNB_CHART_TITLE(gnb), "Sales"));
+	/* the X axis' title after the rotation: the old Y axis' */
+	CHECK(gnb->GNB_xAxisTitle && gnb->GNB_xAxisTitle < NOTE_SIZE - 8 &&
+	      StrIs((char *) gnb + gnb->GNB_xAxisTitle, "Y Axis"));
+    }
+    n = Note(GWNT_CHART_AXIS_ATTRIBUTES);
+    VAL(3, n->N_count);
+    CHECK(n->N_count >= 1 && !n->N_null);
+    {
+	AxisNotificationBlock *anb = (AxisNotificationBlock *) n->N_data;
+
+	CHECK(anb->ANB_header.CNBH_flags & CCF_FOUND);
+	CHECK(anb->ANB_header.CNBH_flags & CCF_FOUND_VALUE_AXIS);
+	/* the first value axis copies its minimum only (axisValue.asm:
+	 * MovMem <size FloatNum>, though its CheckHacks prepare all four
+	 * numbers); the rest stays zero */
+	CHECK(F100(&anb->ANB_min) == -1000);
+	CHECK(F100(&anb->ANB_max) == 0 &&
+	      F100(&anb->ANB_tickMajorUnit) == 0);
+	CHECK(anb->ANB_floatDiffs == 0);
+    }
+    /* the bar chart: the axes rotated, the titles switched */
+    GetAxis(ca, &cax);
+    GetAxis(va, &vax);
+    CHECK((cax.AX_attr & AA_VERTICAL) && !(vax.AX_attr & AA_VERTICAL));
+    CHECK(ClassCode(Child(Find(group1, CC_SGROUP, 0), 0)) == CC_BAR);
+    TitleText(ConstructOptr(OptrToHandle(ca), cax.AX_title), buf,
+	      sizeof(buf));
+    VAL(4, buf[0]);
+    CHECK(StrIs(buf, "X Axis") || StrIs(buf, "Y Axis"));
+    {
+	TitleInstance *ti = (TitleInstance *) CInst(
+	    ConstructOptr(OptrToHandle(ca), cax.AX_title));
+
+	CHECK(ti->TI_type == TT_Y_AXIS && ti->TI_rotation ==
+	      CORT_90_DEGREES);
+	Unlock(ca);
+    }
+    /* back to columns */
+    @call group1::MSG_CHART_GROUP_SET_CHART_TYPE(CT_COLUMN, CCV_STANDARD);
+    (void) @call group1::MSG_CHART_OBJECT_BUILD(0, 0, 0, 0);
+    GetAxis(ca, &cax);
+    CHECK(!(cax.AX_attr & AA_VERTICAL));
+    CHECK(ClassCode(Child(Find(group1, CC_SGROUP, 0), 0)) == CC_COLUMN);
+    /* a type that cannot be: scatter needs 2 series (3 here: fine), so
+     * try a high-low chart of... (3 series: fine too) - the variation
+     * out of range is standard */
+    @call group1::MSG_CHART_GROUP_SET_CHART_TYPE(CT_COLUMN, 0x20);
+    CHECK(GInst(group1)->CGI_variation == CCV_STANDARD);
+    Unlock(group1);
+}
+
+/* 9. selection: a column selects its series' columns and its legend
+ * picture; a legend picture selects its series */
+static void Step9(void)
+{
+    optr sg = Find(group1, CC_SGROUP, 0), s1 = Child(sg, 1), legend;
+    optr g;
+    word n, i;
+
+    DeselectAll();
+    g = PictureAt(s1, 2);
+    @call g::MSG_GO_BECOME_SELECTED(HUM_NOW);
+    n = NumSelected();
+    VAL(0, n);
+    /* the 4 columns of series 1 and its legend picture */
+    CHECK(n == 5);
+    for (i = 0; i < 4; i++) {
+	GrObjTempStateAndOptFlags f;
+	optr c = PictureAt(s1, i);
+
+	f = @call c::MSG_GO_GET_TEMP_STATE_AND_OPT_FLAGS();
+	CHECK(f.TSAOF_tempModes & GOTM_SELECTED);
+    }
+    legend = Find(group1, CC_LEGEND, 0);
+    {
+	GrObjTempStateAndOptFlags f;
+	optr p = GrObjOf(Child(Child(legend, 1), 0));
+
+	f = @call p::MSG_GO_GET_TEMP_STATE_AND_OPT_FLAGS();
+	CHECK(f.TSAOF_tempModes & GOTM_SELECTED);
+    }
+    /* the chart counts the selection */
+    VAL(1, CInst(group1)->COI_selection);
+    CHECK(CInst(group1)->COI_selection != 0);
+    Unlock(group1);
+    /* unselected: all of them */
+    @call g::MSG_GO_BECOME_UNSELECTED();
+    VAL(2, NumSelected());
+    CHECK(NumSelected() == 0);
+    /* the legend picture of series 2 */
+    g = GrObjOf(Child(Child(legend, 2), 0));
+    @call g::MSG_GO_BECOME_SELECTED(HUM_NOW);
+    VAL(3, NumSelected());
+    CHECK(NumSelected() == 5);
+    {
+	GrObjTempStateAndOptFlags f;
+	optr c = PictureAt(Child(sg, 2), 3);
+
+	f = @call c::MSG_GO_GET_TEMP_STATE_AND_OPT_FLAGS();
+	CHECK(f.TSAOF_tempModes & GOTM_SELECTED);
+    }
+    DeselectAll();
+    CHECK(NumSelected() == 0);
+}
+
+/* 10. the clipboard: the chart (its grobj selected) copied with all its
+ * grobjs; ChartRect and ChartSplineGuardian as GrObj's classes */
+static word copied;
+
+static void Step10(void)
+{
+    ClipboardQueryArgs qa;
+    optr g = GrObjOf(group1), o;
+    word n0, n, i, crect = 0, rect = 0;
+
+    DeselectAll();
+    @call g::MSG_GO_BECOME_SELECTED(HUM_NOW);
+    @call body::MSG_META_CLIPBOARD_COPY();
+    /* the chart's grobjs selected only for the copy */
+    VAL(0, NumSelected());
+    CHECK(NumSelected() == 1);
+    ClipboardQueryItem(0, &qa);
+    VAL(1, qa.CQA_numFormats);
+    CHECK(qa.CQA_numFormats >= 1);
+    /* (FALSE: the format is there) */
+    CHECK(!ClipboardTestItemFormat(qa.CQA_header,
+				  FormatIDFromManufacturerAndType(
+				      MANUFACTURER_ID_GEOWORKS,
+				      CIF_GROBJ)));
+    ClipboardDoneWithItem(qa.CQA_header);
+    /* pasted into the body: plain grobjs, not chart objects */
+    n0 = NumChildren();
+    DeselectAll();
+    @call body::MSG_META_CLIPBOARD_PASTE();
+    n = NumChildren();
+    copied = (word) (n - n0);
+    VAL(2, copied);
+    CHECK(copied >= 10);
+    for (i = n0; i < n; i++) {
+	o = GrObjAt(i);
+	if (ObjIsObjectInClass(o, &ChartRectClass) ||
+	    ObjIsObjectInClass(o, &ChartSplineGuardianClass))
+	    crect++;
+	if (ObjIsObjectInClass(o, &RectClass))
+	    rect++;
+    }
+    VAL(3, rect);
+    CHECK(crect == 0);
+    CHECK(rect >= 12);
+    /* the chart is still one chart */
+    CHECK(NumCharts() == 1);
+    @call body::MSG_GB_DELETE_SELECTED_GROBJS();
+    VAL(4, NumChildren());
+    CHECK(NumChildren() == n0);
+    CHECK(NumCharts() == 1);
+
+    /* a line chart: its ChartSplineGuardians as SplineGuardians */
+    {
+	VMBlockHandle c;
+	ChartReturnType ret;
+	optr lg, sp;
+	word sg = 0, csg = 0, n1;
+
+	c = Create(MakeData(3, 4, data1), CT_LINE, CLV_STANDARD, 20, 250,
+		   300, 200, &ret);
+	lg = Group(c);
+	CHECK(ret == CRT_OK && OptrToHandle(lg));
+	if (!OptrToHandle(lg))
+	    return;
+	sp = @call Child(Find(lg, CC_SGROUP, 0), 0)::
+	    MSG_CHART_OBJECT_FIND_GROBJ();
+	CHECK(ObjIsObjectInClass(sp, &ChartSplineGuardianClass));
+	CHECK(@call sp::MSG_META_GET_CLASS() == &SplineGuardianClass);
+	CHECK(@call PictureAt(Child(Find(group1, CC_SGROUP, 0), 0), 0)::
+	      MSG_META_GET_CLASS() == &RectClass);
+	g = GrObjOf(lg);
+	DeselectAll();
+	@call g::MSG_GO_BECOME_SELECTED(HUM_NOW);
+	@call body::MSG_META_CLIPBOARD_COPY();
+	n0 = NumChildren();
+	DeselectAll();
+	@call body::MSG_META_CLIPBOARD_PASTE();
+	n1 = NumChildren();
+	VAL(5, n1 - n0);
+	CHECK(n1 - n0 >= 5);
+	for (i = n0; i < n1; i++) {
+	    o = GrObjAt(i);
+	    if (ObjIsObjectInClass(o, &ChartSplineGuardianClass) ||
+		ObjIsObjectInClass(o, &ChartRectClass))
+		csg++;
+	    if (ObjIsObjectInClass(o, &SplineGuardianClass))
+		sg++;
+	}
+	VAL(6, sg);
+	CHECK(csg == 0 && sg == 2);
+	@call body::MSG_GB_DELETE_SELECTED_GROBJS();
+	CHECK(NumChildren() == n0);
+	Delete(c);
+	CHECK(NumCharts() == 1);
+    }
+}
+
+/* 11. the file closed and opened again */
+static void Attach(void)
+{
+    @call CHTParent::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_FIRST);
+    @call body::MSG_GB_ATTACH_UI(@CHTHead);
+    @call body::MSG_VIS_OPEN(GrGetWinHandle(screen));
+    @call body::MSG_GB_GRAB_TARGET_FOCUS();
+    @call CHTHead::MSG_GH_SET_CURRENT_BODY(body);
+    @call body::MSG_CHART_BODY_ATTACH(@CHTNote, MSG_TNOTE_CHART_DELETED);
+}
+
+static void Close(void)
+{
+    @call Process()::MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
+    DeselectAll();
+    @call body::MSG_CHART_BODY_DETACH();
+    @call body::MSG_META_LOST_SYS_TARGET_EXCL();
+    @call body::MSG_META_LOST_TARGET_EXCL();
+    @call body::MSG_META_LOST_SYS_FOCUS_EXCL();
+    @call body::MSG_META_LOST_FOCUS_EXCL();
+    @call body::MSG_VIS_CLOSE();
+    @call body::MSG_GB_DETACH_UI();
+    @call body::MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_NOW);
+    CHECK(VMSave(vm) == 0);
+    VMClose(vm, FALSE);
+    body = goam = group1 = NullOptr;
+}
+
+static void Step11(void)
+{
+    word n, i, white, black;
+    word classes[40];
+    GStateHandle gs;
+    VMBlockHandle map, *mp;
+    MemHandle mh;
+    char buf[64];
+
+    n = NumChildren();
+    CHECK(n <= 40);
+    for (i = 0; i < n && i < 40; i++)
+	classes[i] = ClassCode(GrObjAt(i));
+    gs = Canvas();
+    white = Count(gs, 0, 0, 339, 239, WHITE);
+    black = Count(gs, 0, 0, 339, 239, BLACK);
+    Done(gs);
+    VAL(0, n);
+    VAL(1, white);
+    VAL(2, black);
+    Close();
+
+    vm = VMOpen("CHART.VM", 0, VMO_OPEN, 0);
+    CHECK(vm != 0);
+    VMSetExecThread(vm, ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    map = VMGetMapBlock(vm);
+    mp = VMLock(vm, map, &mh);
+    CHECK(*mp == bodyVM);
+    VMUnlock(mh);
+    mh = VMVMBlockToMemBlock(vm, bodyVM);
+    body = ConstructOptr(mh, OptrToChunk(@CHTBody));
+    goam = ConstructOptr(mh, OptrToChunk(@CHTGOAM));
+    Attach();
+    /* the chart: the body's child again, from its VM block */
+    CHECK(NumCharts() == 1);
+    group1 = Group(chart1);
+    CHECK(OptrToHandle(group1) != 0);
+    if (!OptrToHandle(group1))
+	return;
+    CHECK(ObjIsObjectInClass(group1, &ChartGroupClass));
+    /* the notification object is not kept in the file (cbodyRelocate),
+     * the attach set it again */
+    VAL(3, NumChildren());
+    CHECK(NumChildren() == n);
+    for (i = 0; i < n && i < 40; i++)
+	CHECK(ClassCode(GrObjAt(i)) == classes[i]);
+    /* the tree and its grobjs */
+    CHECK(NumKids(Find(group1, CC_SGROUP, 0)) == 3);
+    CHECK(OptrToHandle(GrObjOf(group1)) && GrObjOf(group1) == GrObjAt(0));
+    CHECK(PictureAt(Child(Find(group1, CC_SGROUP, 0), 1), 3) != NullOptr);
+    TitleText(Find(group1, CC_TITLE, 0), buf, sizeof(buf));
+    CHECK(StrIs(buf, "Sales"));
+    gs = Canvas();
+    i = Count(gs, 0, 0, 339, 239, WHITE);
+    VAL(4, i);
+    CHECK(i == white);
+    i = Count(gs, 0, 0, 339, 239, BLACK);
+    VAL(5, i);
+    CHECK(i == black);
+    Done(gs);
+    /* still works: new data, rebuilt */
+    CHECK(@call body::MSG_CHART_BODY_UPDATE_CHART(chart1,
+				MakeData(3, 4, data1)) == CRT_OK);
+    CHECK(@call group1::MSG_CHART_GROUP_GET_SERIES_COUNT() == 2);
+    CHECK(NumKids(Find(group1, CC_SGROUP, 0)) == 2);
+}
+
+/* 12. the chart deleted */
+static word deleted12;
+
+static void Step12(void)
+{
+    word d0 = deletedCount;
+
+    Delete(chart1);
+    CHECK(NumChildren() == 0);
+    CHECK(NumCharts() == 0);
+    deleted12 = d0;
+}
+
+/* 13. the application told; the document closed */
+static void Step13(void)
+{
+    VAL(0, deletedCount - deleted12);
+    VAL(1, deletedChart);
+    CHECK(deletedCount == deleted12 + 1);
+    CHECK(deletedChart == chart1);
+    Close();
+    ClipboardCloseClipboardFile();
+}
+
+@method CHTProcessClass, MSG_CHT_STEP
+{
+    if (!bmvm) {
+	bmvm = VMOpen("CHTBITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+	(void) GrCreateBitmap(BMF_24BIT, WIDTH, HEIGHT, bmvm, 0, &screen);
+    }
+    memset(chtState.CHTS_vals, 0, sizeof(chtState.CHTS_vals));
+    chtState.CHTS_numTrace = 0;
+    switch (step) {
+    case 1: Step1(); break;
+    case 2: Step2(); break;
+    case 3: Step3(); break;
+    case 4: Step4(); break;
+    case 5: Step5(); break;
+    case 6: Step6(); break;
+    case 7: Step7(); break;
+    case 8: Step8(); break;
+    case 9: Step9(); break;
+    case 10: Step10(); break;
+    case 11: Step11(); break;
+    case 12: Step12(); break;
+    case 13: Step13(); break;
+    }
+    if (step == 13) {
+	GrDestroyBitmap(screen, BMD_KILL_DATA);
+	VMClose(bmvm, FALSE);
+    }
+}
+
+void CHTStep(word step)
+{
+    @call ConstructOptr(chtState.CHTS_process, 0)::MSG_CHT_STEP(step);
+}

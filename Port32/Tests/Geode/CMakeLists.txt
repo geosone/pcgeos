@@ -55,6 +55,10 @@ geos_geode(splineobj GP splineobj.gp GOC splineobj.goc)
 geos_geode(bitmapobj GP bitmapobj.gp GOC bitmapobj.goc)
 # a GrObjBody and its attribute manager in a VM file, drawn into bitmaps
 geos_geode(grobjobj GP grobjobj.gp GOC grobjobj.goc)
+# a ChartBody and its attribute manager in a VM file, charts drawn into
+# bitmaps (looks into the chart objects through Library/Chart's header)
+geos_geode(chartobj GP chartobj.gp GOC chartobj.goc
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Chart)
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the flow object between the input manager and two geodes

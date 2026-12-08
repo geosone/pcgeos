@@ -1,0 +1,138 @@
+/*
+ * cbodyComposite.goc -- after cbodyComposite.asm: the ChartBody as the
+ * composite of the charts of the document (the ChartGroup of each chart
+ * block is a child of the body, linked through COI_link): messages and
+ * callbacks to the children, adding a chart, the selected charts.
+ *
+ * The body is a GrObjBody (Vis master); its CBI_comp lies in the Vis
+ * master part, the charts' links at master offset 0.  The asm fooled
+ * ObjCompProcessChildren with a "phony" offset from the start of the
+ * body's chunk to CBI_comp and master offset 0 (ChartBodyGetCompOffset);
+ * so does this file.
+ */
+@include "chartInt.goh"
+@include "chartObjs.goh"
+
+/***********************************************************************
+ *		ChartBodyGetCompOffset
+ ***********************************************************************
+ * The offset from the start of the body's chunk to CBI_comp, so the
+ * ObjComp routines with master offset 0 take the body for an object of
+ * the charts' master level.
+ */
+word
+ChartBodyGetCompOffset(optr body)
+{
+    byte *start = LMemDeref(body);
+    byte *inst = (byte *) ChartBodyInstOf(body);
+
+    return (word) ((inst - start) + offsetof(ChartBodyInstance, CBI_comp));
+}
+
+/***********************************************************************
+ *		ChartBodyCallChildren
+ ***********************************************************************
+ * The message to every chart (OCCT_SAVE_PARAMS_DONT_TEST_ABORT: each
+ * gets the same parameters, the reply buffer is reused).
+ */
+static Boolean
+ChartBodyCallChildCB(optr parent, optr child, void *cbData)
+{
+    const ChartMessage *m = cbData;
+
+    (void) parent;
+    CObjMessageP(MF_CALL, child, m->GOMD_message, m->GOMD_params,
+		 m->GOMD_paramSize, m->GOMD_reply, m->GOMD_replySize);
+    return FALSE;
+}
+
+void
+ChartBodyCallChildren(optr body, const ChartMessage *msg)
+{
+    (void) ObjCompProcessChildren(body, NullOptr,
+				  OCCT_SAVE_PARAMS_DONT_TEST_ABORT,
+				  (void *) msg, CHART_MASTER_OFFSET,
+				  ChartBodyGetCompOffset(body),
+				  CHART_LINK_OFFSET, ChartBodyCallChildCB);
+}
+
+/***********************************************************************
+ *		ChartBodyProcessChildren
+ ***********************************************************************
+ * The callback for each chart, with the chart's block locked (the asm
+ * kernel gave the callback *ds:si; the Port32 kernel does not lock the
+ * child), until it returns TRUE.
+ */
+typedef struct {
+    ChartChildCallback	*CBLC_callback;
+    void		*CBLC_cbData;
+} ChartBodyLockedChild;
+
+static Boolean
+ChartBodyLockedChildCB(optr parent, optr child, void *cbData)
+{
+    ChartBodyLockedChild *c = cbData;
+    MemHandle block = OptrToHandle(child);
+    Boolean stop;
+
+    ObjLockObjBlock(block);
+    stop = c->CBLC_callback(parent, child, c->CBLC_cbData);
+    MemUnlock(block);
+    return stop;
+}
+
+Boolean
+ChartBodyProcessChildren(optr body, ChartChildCallback *callback,
+			 void *cbData)
+{
+    ChartBodyLockedChild c;
+
+    c.CBLC_callback = callback;
+    c.CBLC_cbData = cbData;
+    return ObjCompProcessChildren(body, NullOptr,
+				  OCCT_SAVE_PARAMS_DONT_TEST_ABORT, &c,
+				  CHART_MASTER_OFFSET,
+				  ChartBodyGetCompOffset(body),
+				  CHART_LINK_OFFSET, ChartBodyLockedChildCB);
+}
+
+/***********************************************************************
+ *		ChartBodyAddChild
+ ***********************************************************************
+ * The ChartGroup of the newly created chart block as the last child
+ * (marked dirty).
+ */
+void
+ChartBodyAddChild(optr body, MemHandle chartBlock)
+{
+    ObjCompAddChild(body,
+		    ConstructOptr(chartBlock,
+				  OptrToChunk(@TemplateChartGroup)),
+		    CCO_LAST | CCF_MARK_DIRTY, CHART_MASTER_OFFSET,
+		    ChartBodyGetCompOffset(body), CHART_LINK_OFFSET);
+}
+
+/***********************************************************************
+ *		ChartBodySendToSelectedCharts
+ ***********************************************************************
+ * The message to each chart group whose selection count is nonzero.
+ */
+static Boolean
+SendToSelectedChartsCB(optr parent, optr group, void *cbData)
+{
+    const ChartMessage *m = cbData;
+
+    (void) parent;
+    if (DerefChartObject(group)->COI_selection) {
+	CObjMessageP(MF_CALL, group, m->GOMD_message, m->GOMD_params,
+		     m->GOMD_paramSize, m->GOMD_reply, m->GOMD_replySize);
+    }
+    return FALSE;
+}
+
+void
+ChartBodySendToSelectedCharts(optr body, const ChartMessage *msg)
+{
+    (void) ChartBodyProcessChildren(body, SendToSelectedChartsCB,
+				    (void *) msg);
+}

@@ -1,0 +1,179 @@
+/*
+ * ccompGeometry.goc -- after ccompGeometry.asm: the size of a ChartComp
+ * from its children (horizontal, vertical or overlapping, an expand-
+ * to-fit child getting what is left) and its margins, and the maximum
+ * text size of the children.
+ */
+@include "chartInt.goh"
+
+/* the goc -cg parameters of MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE */
+typedef struct {
+    ChartMaxTextSizeParams *_p0;
+} ChartCompMaxTextSizeParams;
+
+/* (the asm's Max macro: signed) */
+#define CCOMP_MAX(a, b)	((sword) (a) >= (sword) (b) ? (sword) (a) : \
+			 (sword) (b))
+
+/***********************************************************************
+ *		AddChildSize
+ ***********************************************************************
+ * The child's size added to the children's sizes: a horizontal comp
+ * adds the widths and takes the maximum height, a vertical one the
+ * other way round, an overlapping one the maximum of both.
+ */
+static void
+AddChildSize(RecalcSizeLocalVars *locals, sword width, sword height)
+{
+    switch (locals->RSLV_compType) {
+    case CCT_HORIZONTAL:
+	locals->RSLV_childSizes.P_x += width;
+	locals->RSLV_childSizes.P_y =
+	    CCOMP_MAX(locals->RSLV_childSizes.P_y, height);
+	break;
+    case CCT_VERTICAL:
+	locals->RSLV_childSizes.P_y += height;
+	locals->RSLV_childSizes.P_x =
+	    CCOMP_MAX(locals->RSLV_childSizes.P_x, width);
+	break;
+    default:
+	locals->RSLV_childSizes.P_x =
+	    CCOMP_MAX(locals->RSLV_childSizes.P_x, width);
+	locals->RSLV_childSizes.P_y =
+	    CCOMP_MAX(locals->RSLV_childSizes.P_y, height);
+	break;
+    }
+}
+
+/***********************************************************************
+ *		ChartCompRecalcSizeCB
+ ***********************************************************************
+ * The child's size, unless it expands to fit: then only remembered.
+ * (The asm borrowed stack space around the call.)
+ */
+static Boolean
+ChartCompRecalcSizeCB(optr parent, optr child, void *cbData)
+{
+    RecalcSizeLocalVars *locals = cbData;
+    SizeAsDWord size;
+
+    (void) parent;
+    if (ChartObjectInstOf(child)->COI_geoFlags & COGF_EXPAND_TO_FIT) {
+	locals->RSLV_expand = OptrToChunk(child);
+	return FALSE;
+    }
+    size = @call child::MSG_CHART_OBJECT_RECALC_SIZE(
+				(word) locals->RSLV_originalSize.P_x,
+				(word) locals->RSLV_originalSize.P_y);
+    AddChildSize(locals, (sword) DWORD_WIDTH(size),
+		 (sword) DWORD_HEIGHT(size));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SubtractMarginFromCXDX / AddMarginToCXDX
+ ***********************************************************************/
+static void
+SubtractMarginFromCXDX(optr oself, sword *width, sword *height)
+{
+    ChartCompInstance *inst = (ChartCompInstance *) DerefChartObject(oself);
+    sword w, h;
+
+    w = (sword) (*width - inst->CCI_margin.R_left -
+		 inst->CCI_margin.R_right);
+    h = (sword) (*height - inst->CCI_margin.R_top -
+		 inst->CCI_margin.R_bottom);
+    /* make sure they are not negative */
+    *width = CCOMP_MAX(w, 0);
+    *height = CCOMP_MAX(h, 0);
+}
+
+static void
+AddMarginToCXDX(optr oself, sword *width, sword *height)
+{
+    ChartCompInstance *inst = (ChartCompInstance *) DerefChartObject(oself);
+
+    *width = (sword) (*width + inst->CCI_margin.R_left +
+		      inst->CCI_margin.R_right);
+    *height = (sword) (*height + inst->CCI_margin.R_top +
+		       inst->CCI_margin.R_bottom);
+}
+
+/***********************************************************************
+ *		ChartCompRecalcSize
+ ***********************************************************************
+ * The children sized within the suggested size less the margin; an
+ * expand-to-fit child gets what is left over along the comp.  The
+ * comp's own size: the larger of the suggested size and the children's
+ * (only the children's with CCF_NO_LARGER_THAN_CHILDREN), plus the
+ * margin, set by the superclass.
+ */
+@extern method ChartCompClass, MSG_CHART_OBJECT_RECALC_SIZE
+{
+    RecalcSizeLocalVars locals;
+    sword w = (sword) width, h = (sword) height;
+    SizeAsDWord size;
+    optr expand;
+
+    /* subtract off the margin before calling the kids */
+    SubtractMarginFromCXDX(oself, &w, &h);
+    locals.RSLV_originalSize.P_x = w;
+    locals.RSLV_originalSize.P_y = h;
+    locals.RSLV_childSizes.P_x = 0;
+    locals.RSLV_childSizes.P_y = 0;
+    locals.RSLV_expand = 0;
+    locals.RSLV_compType = pself->CCI_compType;
+    /* overlapping: the children start at the suggested size */
+    if (locals.RSLV_compType == CCT_OVERLAP)
+	locals.RSLV_childSizes = locals.RSLV_originalSize;
+    (void) ChartCompProcessChildren(oself, 0, ChartCompRecalcSizeCB,
+				    &locals);
+
+    /* an expandable child gets whatever is left over (not negative) */
+    if (locals.RSLV_expand) {
+	w = locals.RSLV_originalSize.P_x;
+	h = locals.RSLV_originalSize.P_y;
+	if (locals.RSLV_compType == CCT_VERTICAL)
+	    h = (sword) (h - locals.RSLV_childSizes.P_y);
+	else
+	    w = (sword) (w - locals.RSLV_childSizes.P_x);
+	w = CCOMP_MAX(w, 0);
+	h = CCOMP_MAX(h, 0);
+	expand = ConstructOptr(OptrToHandle(oself), locals.RSLV_expand);
+	size = @call expand::MSG_CHART_OBJECT_RECALC_SIZE((word) w,
+							   (word) h);
+	AddChildSize(&locals, (sword) DWORD_WIDTH(size),
+		     (sword) DWORD_HEIGHT(size));
+    }
+
+    /* how large to set this composite */
+    if (((ChartCompInstance *) DerefChartObject(oself))->CCI_compFlags &
+	CCF_NO_LARGER_THAN_CHILDREN) {
+	w = locals.RSLV_childSizes.P_x;
+	h = locals.RSLV_childSizes.P_y;
+    } else {
+	w = CCOMP_MAX(locals.RSLV_originalSize.P_x,
+		      locals.RSLV_childSizes.P_x);
+	h = CCOMP_MAX(locals.RSLV_originalSize.P_y,
+		      locals.RSLV_childSizes.P_y);
+    }
+    AddMarginToCXDX(oself, &w, &h);
+    return @callsuper oself::ChartCompClass::MSG_CHART_OBJECT_RECALC_SIZE(
+						(word) w, (word) h);
+}
+
+/***********************************************************************
+ *		ChartCompGetMaxTextBounds
+ ***********************************************************************
+ * The children in turn update the maximum (the asm's OCCT_DONT_SAVE_
+ * PARAMS_DONT_TEST_ABORT: here the structure is updated in place).
+ */
+@extern method ChartCompClass, MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE
+{
+    ChartCompMaxTextSizeParams p;
+
+    (void) pself;
+    p._p0 = params;
+    ChartCompCallChildren(oself, &CHART_MESSAGE_NO_REPLY(
+				MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE, &p));
+}

@@ -1,0 +1,159 @@
+/*
+ * cgroupBuild.goc -- after cgroupBuild.asm: building the chart
+ * (MSG_CHART_OBJECT_BUILD of the ChartGroup), with the checks of the
+ * data and the switching of the axis titles when the axes rotate.
+ */
+@include "chartInt.goh"
+
+/* DerefChartObject for the group's instance */
+#define DerefChartGroup(o)	(ECCheckChartObjectDSSI(o), \
+				 ChartGroupInstOf(o))
+
+/* all BuildChangeFlags */
+#define BCF_ALL		(BCF_CHART_TYPE | BCF_CHART_VARIATION | \
+			 BCF_AXIS_REMOVE | BCF_AXIS_ROTATE | BCF_DATA | \
+			 BCF_GROUP_FLAGS | BCF_GRID_FLAGS | \
+			 BCF_LEGEND_PICTURE | BCF_LEGEND_REMOVE | \
+			 BCF_CHART_VARIATION_ATTR | BCF_SERIES_COUNT | \
+			 BCF_CATEGORY_COUNT)
+
+/*
+ * ChartGroupSwitchTitles: the axes rotate: the X axis' title becomes
+ * the Y axis' and the other way round (done now, before the children
+ * are built, as moving titles changes the composite links).
+ */
+static void
+ChartGroupSwitchTitles(optr group)
+{
+    ChartGroupFlags oldFlags, newFlags;
+    optr axis, title;
+    ChunkHandle ch;
+
+    oldFlags = DerefChartGroup(group)->CGI_groupFlags;
+    newFlags = oldFlags & ~(CGF_X_AXIS_TITLE | CGF_Y_AXIS_TITLE);
+
+    if (oldFlags & CGF_X_AXIS_TITLE) {
+	newFlags |= CGF_Y_AXIS_TITLE;
+	axis = ChartGroupGetXAxisOD(group);
+	ch = @call axis::MSG_AXIS_GET_TITLE();
+	/* (the asm went on with whatever was in cx) */
+	if (ch) {
+	    title = ConstructOptr(OptrToHandle(group), ch);
+	    @call title::MSG_TITLE_SET_ROTATION(CORT_90_DEGREES);
+	    @call title::MSG_TITLE_SET_TYPE(TT_Y_AXIS);
+	}
+    }
+    if (oldFlags & CGF_Y_AXIS_TITLE) {
+	newFlags |= CGF_X_AXIS_TITLE;
+	axis = ChartGroupGetYAxisOD(group);
+	ch = @call axis::MSG_AXIS_GET_TITLE();
+	if (ch) {
+	    title = ConstructOptr(OptrToHandle(group), ch);
+	    @call title::MSG_TITLE_SET_ROTATION(CORT_0_DEGREES);
+	    @call title::MSG_TITLE_SET_TYPE(TT_X_AXIS);
+	}
+    }
+    DerefChartGroup(group)->CGI_groupFlags = newFlags;
+    UtilUpdateUI(OptrToHandle(group), CUUIF_GROUP_FLAGS);
+}
+
+/*
+ * ChartGroupBuild: build and realize the chart, if it may be done now
+ * (else the flags wait).  The children get the group's type, variation
+ * and flags.  (The asm returned CRT_OK also when the data could not be
+ * charted.)
+ */
+@extern method ChartGroupClass, MSG_CHART_OBJECT_BUILD
+{
+    MemHandle chartBlock = OptrToHandle(oself);
+    optr body;
+
+    /* (the group takes them from its instance data) */
+    (void) type; (void) variation; (void) flags;
+    ECCheckFlags(bcf, BCF_ALL);
+    /* add whatever we have stored to the passed flags */
+    pself->CGI_buildChangeFlags |= bcf;
+    ObjMarkDirty(oself);
+    if (CheckToUpdate(oself, COS_BUILD_INVALID)) {
+	return CRT_OK;			/* the flags are kept for later */
+    }
+
+    /* keep the UI etc. from updating during the build */
+    body = UtilGetChartBodyOD(chartBlock);
+    @call body::MSG_META_SUSPEND();
+
+    if (ChartGroupCheckData(oself) == CRT_OK) {
+	ChartGroupDuplicateNumbers(oself);
+
+	/* fetch the BuildChangeFlags and clear them for next time */
+	pself = DerefChartGroup(oself);
+	bcf = pself->CGI_buildChangeFlags;
+	pself->CGI_buildChangeFlags = 0;
+
+	/* removing axes: clear the axis title flags */
+	if (bcf & BCF_AXIS_REMOVE) {
+	    pself->CGI_groupFlags &= ~(CGF_X_AXIS_TITLE | CGF_Y_AXIS_TITLE);
+	    UtilUpdateUI(chartBlock, CUUIF_GROUP_FLAGS);
+	}
+	/* switching axes: switch the titles as well */
+	if (bcf & BCF_AXIS_ROTATE) {
+	    ChartGroupSwitchTitles(oself);
+	}
+	/* no legend for hi-low charts (the asm's mask expression left
+	 * CGF_LEGEND_VERTICAL alone) */
+	pself = DerefChartGroup(oself);
+	if (pself->CGI_type == CT_HIGH_LOW &&
+	    (pself->CGI_groupFlags & CGF_LEGEND)) {
+	    pself->CGI_groupFlags &= (ChartGroupFlags) (~CGF_LEGEND |
+							 CGF_LEGEND_VERTICAL);
+	    UtilDetachAndKill(oself, (word) offsetof(ChartGroupInstance,
+						     CGI_legend));
+	}
+
+	pself = DerefChartGroup(oself);
+	(void) @callsuper oself::ChartGroupClass::MSG_CHART_OBJECT_BUILD(bcf,
+				pself->CGI_type, pself->CGI_variation,
+				pself->CGI_flags);
+    }
+
+    /* END UPDATE before UNSUSPEND: REALIZE happens before the UI is
+     * updated, which is generally desirable */
+    ChartGroupEndUpdate(oself);
+    @call body::MSG_META_UNSUSPEND();
+    return CRT_OK;
+}
+
+/*
+ * ChartGroupCheckData: at least one series (two for scatter and
+ * high-low charts), at most MAX_SERIES_COUNT, and 1 to
+ * MAX_CATEGORY_COUNT categories.  (The asm took the series count's low
+ * byte.)
+ */
+ChartReturnType
+ChartGroupCheckData(optr group)
+{
+    ChartGroupInstance *inst;
+    byte series;
+    word categories;
+
+    series = (byte) ChartGroupGetSeriesCount(group);
+    if (!series) {
+	return CRT_NO_SERIES;
+    }
+    inst = ChartGroupInstOf(group);
+    if ((inst->CGI_type == CT_SCATTER || inst->CGI_type == CT_HIGH_LOW) &&
+	series < 2) {
+	return CRT_NEED_2_SERIES;
+    }
+    if (series > MAX_SERIES_COUNT) {
+	return CRT_TOO_MANY_SERIES;
+    }
+    categories = ChartGroupGetCategoryCount(group);
+    if (!categories) {
+	return CRT_NO_CATEGORIES;
+    }
+    if (categories > MAX_CATEGORY_COUNT) {
+	return CRT_TOO_MANY_CATEGORIES;
+    }
+    return CRT_OK;
+}

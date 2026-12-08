@@ -1,0 +1,489 @@
+/*
+ * seriesRealize.goc -- after seriesRealize.asm: what the series objects
+ * share when they realize: the positions of data points, categories
+ * and values on the axes, the enumeration of the categories with the
+ * SDLV_callback, the value and title texts, the area attributes of a
+ * series, the points block of polylines and the grobj parameters.
+ *
+ * The asm passed the series number in cl, the category number in dx
+ * and the SeriesDrawLocalVars in the caller's frame (ss:bp); here they
+ * are parameters.  The routines that messaged the axes of the chart
+ * block (ds) take the series object (any object of the block) for it.
+ *
+ * ECSeriesCheckSeriesNumCL was never called (only ForceRef'd): no C.
+ */
+@include "chartInt.goh"
+
+/* the colors and masks of the series' areas (NO_COLOR_DOCUMENTS is
+ * FALSE in every product) */
+static const Color seriesAreaColorTable[] = {
+    C_LIGHT_GREEN,
+    C_LIGHT_RED,
+    C_LIGHT_CYAN,
+    C_YELLOW,
+    C_LIGHT_BLUE,
+    C_GREEN,
+    C_RED,
+    C_CYAN,
+    C_VIOLET,
+    C_BLUE,
+    C_BROWN,
+    C_LIGHT_GRAY,
+    C_BLACK
+};
+
+static const SystemDrawMask seriesDrawMaskTable[] = {
+    SDM_100,
+    SDM_DIAG_NE,
+    SDM_DIAG_NW,
+    SDM_SHADED_BAR,
+    SDM_HORIZONTAL,
+    SDM_VERTICAL,
+    SDM_GRID,
+    SDM_BRICK,
+    SDM_SLANT_BRICK
+};
+
+#define SERIES_AREA_COLOR_COUNT \
+	(sizeof(seriesAreaColorTable) / sizeof(seriesAreaColorTable[0]))
+#define SERIES_DRAW_MASK_COUNT \
+	(sizeof(seriesDrawMaskTable) / sizeof(seriesDrawMaskTable[0]))
+
+/* an axis (a chunk of the series' block) */
+#define SeriesAxisOptr(series, chunk) \
+	ConstructOptr(OptrToHandle(series), (chunk))
+
+/***********************************************************************
+ *		SeriesGetDataPointPosition
+ ***********************************************************************
+ * The position of the data point (series, category): *x from the
+ * category axis, *y from the value axis.  TRUE (carry) if there is no
+ * value (*x and *y not set).
+ */
+Boolean
+SeriesGetDataPointPosition(optr series, byte seriesNum, word category,
+			   SeriesDrawLocalVars *locals, sword *x, sword *y)
+{
+    sword value;
+
+    if (SeriesGetValuePosition(series, seriesNum, category, locals,
+			       &value))
+	return TRUE;
+    *y = value;
+    *x = SeriesGetCategoryPosition(series, category, locals);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SeriesGetCategoryPosition
+ ***********************************************************************
+ * The (center) position of the category on the category axis (the low
+ * word of the axis' number as a dword, as the asm's ax).
+ */
+sword
+SeriesGetCategoryPosition(optr series, word category,
+			  SeriesDrawLocalVars *locals)
+{
+    @call SeriesAxisOptr(series, locals->SDLV_categoryAxis)::
+	MSG_CATEGORY_AXIS_GET_CATEGORY_POSITION(category);
+    return (sword) (word) FloatFloatToDword();
+}
+
+/***********************************************************************
+ *		SeriesGetValuePosition
+ ***********************************************************************
+ * The position of the value (series, category) on the value axis.  A
+ * negative series number (0xff, ...): the intersection of the category
+ * axis.  TRUE (carry) if there is no value; *position is then what the
+ * axis left in it (0 unless the axis wrote it).
+ */
+Boolean
+SeriesGetValuePosition(optr series, byte seriesNum, word category,
+		       SeriesDrawLocalVars *locals, sword *position)
+{
+    sword pos = 0;
+    Boolean none;
+
+    if (seriesNum & 0x80) {
+	*position = locals->SDLV_intersect;
+	return FALSE;
+    }
+    none = @call SeriesAxisOptr(series, locals->SDLV_valueAxis)::
+	MSG_AXIS_GET_VALUE_POSITION((word) seriesNum, category, &pos);
+    *position = pos;
+    return none;
+}
+
+/***********************************************************************
+ *		SeriesDrawEachCategory, SeriesDrawEachCategoryRV,
+ *		CategoryEnumCommon
+ ***********************************************************************
+ * Call locals->SDLV_callback for every category, from the first up /
+ * from the last down.  The callback gets the series number unchanged
+ * each time (the asm saved cx around it); SDLV_categoryNum is the
+ * category, and the next one is taken from it (a callback may change
+ * it).  As the asm, the first category is called even if there is none
+ * (the test is after the call).
+ */
+static void
+CategoryEnumCommon(optr series, byte seriesNum, word category,
+		   SeriesDrawLocalVars *locals)
+{
+    for (;;) {
+	locals->SDLV_categoryNum = category;
+	locals->SDLV_callback(series, seriesNum, category, locals);
+	category = (word) (locals->SDLV_categoryNum +
+			   locals->SDLV_categoryIncrement);
+	if ((sword) category < 0)
+	    break;
+	if ((sword) category >= (sword) locals->SDLV_categoryCount)
+	    break;
+    }
+}
+
+void
+SeriesDrawEachCategory(optr series, byte seriesNum,
+		       SeriesDrawLocalVars *locals)
+{
+    locals->SDLV_categoryIncrement = 1;
+    CategoryEnumCommon(series, seriesNum, 0, locals);
+}
+
+void
+SeriesDrawEachCategoryRV(optr series, byte seriesNum,
+			 SeriesDrawLocalVars *locals)
+{
+    locals->SDLV_categoryIncrement = -1;
+    CategoryEnumCommon(series, seriesNum,
+		       (word) (locals->SDLV_categoryCount - 1), locals);
+}
+
+/***********************************************************************
+ *		SeriesGetZeroPosition
+ ***********************************************************************
+ * Where the series' bars/areas start: the intersection, or for stacked
+ * charts the value position of the nearest previous series that has a
+ * value in this category.
+ */
+sword
+SeriesGetZeroPosition(optr series, byte seriesNum, word category,
+		      SeriesDrawLocalVars *locals)
+{
+    sword pos;
+
+    EC_ERROR_IF(locals->SDLV_flags & CF_SINGLE_SERIES, ILLEGAL_FLAGS);
+
+    if (!(locals->SDLV_flags & CF_STACKED))
+	return locals->SDLV_intersect;
+    for (;;) {
+	seriesNum--;
+	if (seriesNum & 0x80)
+	    return locals->SDLV_intersect;
+	pos = 0;
+	if (!@call SeriesAxisOptr(series, locals->SDLV_valueAxis)::
+		MSG_AXIS_GET_VALUE_POSITION((word) seriesNum, category, &pos))
+	    return pos;
+    }
+}
+
+/***********************************************************************
+ *		SeriesGetPrevValue
+ ***********************************************************************
+ * Push the previous value of a stacked chart: the value of the nearest
+ * previous series (CF_SINGLE_SERIES: category) that has one, or 0.
+ */
+static void
+SeriesGetPrevValue(MemHandle chartBlock, byte seriesNum, word category,
+		   ChartFlags flags)
+{
+    optr group = UtilGetChartGroupOD(chartBlock);
+
+    for (;;) {
+	if (flags & CF_SINGLE_SERIES) {
+	    category--;
+	    if ((sword) category < 0)
+		break;
+	} else {
+	    seriesNum--;
+	    if (seriesNum & 0x80)
+		break;
+	}
+	if (!@call group::MSG_CHART_GROUP_GET_VALUE(seriesNum, category))
+	    return;			/* found a number */
+    }
+    Float0();
+}
+
+/***********************************************************************
+ *		DualDrawSeriesOrCategoryTitle
+ ***********************************************************************
+ * The series' or category's title at (x, y) in the text grobj of a
+ * ChartObjectDual series.
+ */
+void
+DualDrawSeriesOrCategoryTitle(optr series, SeriesDrawLocalVars *locals,
+			      sword x, sword y, TextAnchorType anchor)
+{
+    ChartObjectDualGetGrObj(series, CODT_TEXT);
+    DrawSeriesOrCategoryTitle(series, locals, x, y, anchor);
+    ChartObjectDualSetGrObj(series, CODT_TEXT);
+}
+
+/***********************************************************************
+ *		DrawSeriesOrCategoryTitle
+ ***********************************************************************
+ * The title of the current series (CF_SINGLE_SERIES: category) into
+ * the object's current grobj (COI_grobj) at (x, y).
+ */
+void
+DrawSeriesOrCategoryTitle(optr series, SeriesDrawLocalVars *locals,
+			  sword x, sword y, TextAnchorType anchor)
+{
+    optr group = UtilGetChartGroupOD(OptrToHandle(series));
+
+    if (locals->SDLV_flags & CF_SINGLE_SERIES)
+	@call group::MSG_CHART_GROUP_GET_CATEGORY_TITLE(
+		locals->SDLV_categoryNum, locals->SDLV_text);
+    else
+	@call group::MSG_CHART_GROUP_GET_SERIES_TITLE(
+		(word) locals->SDLV_seriesNum, locals->SDLV_text);
+    SeriesCreateOrUpdateText(series, locals, x, y, anchor);
+}
+
+/***********************************************************************
+ *		SeriesGetValueText
+ ***********************************************************************
+ * The text of the current value into locals->SDLV_text (EC: there must
+ * be one).
+ */
+void
+SeriesGetValueText(optr series, SeriesDrawLocalVars *locals)
+{
+    Boolean none;
+
+    none = SeriesGetValueTextCommon(OptrToHandle(series),
+				    locals->SDLV_seriesNum,
+				    locals->SDLV_categoryNum,
+				    locals->SDLV_text, locals->SDLV_flags);
+    EC_ERROR_IF(none, ILLEGAL_VALUE);
+    (void) none;
+}
+
+/***********************************************************************
+ *		SeriesGetValueTextCommon
+ ***********************************************************************
+ * The value (series, category) as text into buffer; stacked charts:
+ * the difference to the previous value.  TRUE (carry): no value, buffer
+ * untouched.
+ */
+Boolean
+SeriesGetValueTextCommon(MemHandle chartBlock, byte seriesNum,
+			 word category, TCHAR *buffer, ChartFlags flags)
+{
+    if (@call UtilGetChartGroupOD(chartBlock)::
+	    MSG_CHART_GROUP_GET_VALUE(seriesNum, category))
+	return TRUE;
+    if (flags & CF_STACKED) {
+	SeriesGetPrevValue(chartBlock, seriesNum, category, flags);
+	FloatSub();
+    }
+    UtilFloatToAscii(chartBlock, buffer);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SeriesCreateOrUpdateText
+ ***********************************************************************
+ * The text grobj (COI_grobj) with locals->SDLV_text at (x, y), anchored
+ * there, on top of the draw order.
+ */
+void
+SeriesCreateOrUpdateText(optr series, SeriesDrawLocalVars *locals,
+			 sword x, sword y, TextAnchorType anchor)
+{
+    CreateTextParams p;
+
+    memset(&p, 0, sizeof(p));
+    SeriesSetCreateGrObjParams(&p.CTP_common, locals);
+    p.CTP_common.CGOP_position.P_x = x;
+    p.CTP_common.CGOP_position.P_y = y;
+    p.CTP_common.CGOP_size.P_x = 20;		/* bogus values */
+    p.CTP_common.CGOP_size.P_y = 20;
+    p.CTP_common.CGOP_flags |= CGOF_CUSTOM_BOUNDS;
+    p.CTP_anchor = anchor;
+    /*
+     * Standard locks, and the edit lock: the user's changes to the text
+     * would go when the chart is recalculated.
+     */
+    p.CTP_common.CGOP_locks = STANDARD_CHART_GROBJ_LOCKS | GOL_EDIT;
+    /* MAX_HEIGHT: no wrapping */
+    p.CTP_text = locals->SDLV_text;
+    p.CTP_flags = CTF_CENTERED | CTF_MAX_HEIGHT;
+    /*
+     * The text last in the draw order, so it shows on top; the others
+     * rely on SDLV_drawOrder, which so moves up one too.
+     */
+    p.CTP_common.CGOP_drawOrder = GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION;
+    locals->SDLV_drawOrder++;
+    ChartObjectCreateOrUpdateText(series, &p);
+}
+
+/***********************************************************************
+ *		SeriesGetAreaAttributes
+ ***********************************************************************
+ * The area color and mask of the current series (CF_SINGLE_SERIES:
+ * category; CF_SINGLE_COLOR: series 0): the number's remainder by the
+ * colors picks the color, the quotient the mask.
+ */
+void
+SeriesGetAreaAttributes(SeriesDrawLocalVars *locals, Color *color,
+			SystemDrawMask *mask)
+{
+    byte n;
+
+    n = locals->SDLV_seriesNum;
+    if (locals->SDLV_flags & CF_SINGLE_SERIES)
+	n = (byte) locals->SDLV_categoryNum;
+    if (locals->SDLV_flags & CF_SINGLE_COLOR)
+	n = 0;
+    *color = seriesAreaColorTable[n % SERIES_AREA_COLOR_COUNT];
+    EC_ERROR_IF(n / SERIES_AREA_COLOR_COUNT >= SERIES_DRAW_MASK_COUNT,
+		ILLEGAL_VALUE);
+    /* (the non-EC asm read past the table there: wrapped here) */
+    *mask = seriesDrawMaskTable[(n / SERIES_AREA_COLOR_COUNT) %
+				SERIES_DRAW_MASK_COUNT];
+}
+
+/***********************************************************************
+ *		SeriesCreateGString
+ ***********************************************************************
+ * A gstring to draw the series' picture into (SDLV_gstate,
+ * SDLV_gstringBlock).
+ */
+void
+SeriesCreateGString(optr series, SeriesDrawLocalVars *locals)
+{
+    VMBlockHandle vmBlock;
+
+    locals->SDLV_gstate = ChartObjectCreateGString(series, &vmBlock);
+    locals->SDLV_gstringBlock = vmBlock;
+}
+
+/***********************************************************************
+ *		SetPointInDataBlock
+ ***********************************************************************
+ * SDLV_callback of line charts: the data point into the points block,
+ * if there is a value.
+ */
+void
+SetPointInDataBlock(optr series, byte seriesNum, word category,
+		    SeriesDrawLocalVars *locals)
+{
+    sword x, y;
+
+    if (SeriesGetDataPointPosition(series, seriesNum, category, locals,
+				   &x, &y))
+	return;
+    SetPointCommon(locals, x, y);
+}
+
+/***********************************************************************
+ *		SetPointCommon
+ ***********************************************************************
+ * (x, y) at SDLV_pointer in the points block, which moves on.
+ */
+void
+SetPointCommon(SeriesDrawLocalVars *locals, sword x, sword y)
+{
+    Point *pt;
+
+    pt = (Point *) ((byte *) MemDeref(locals->SDLV_points) +
+		    locals->SDLV_pointer);
+    pt->P_x = x;
+    pt->P_y = y;
+    locals->SDLV_pointer += sizeof(Point);
+    locals->SDLV_numPoints++;
+}
+
+/***********************************************************************
+ *		SeriesCreateOrUpdatePolyline
+ ***********************************************************************
+ * The polyline grobj (COI_grobj) of the points block, filled with the
+ * series' area attributes, the size of the chart group.
+ */
+void
+SeriesCreateOrUpdatePolyline(optr series, SeriesDrawLocalVars *locals,
+			     CreatePolylineParams *params)
+{
+    Color color;
+    SystemDrawMask mask;
+    SizeAsDWord size;
+
+    SeriesGetAreaAttributes(locals, &color, &mask);
+    params->CPP_common.CGOP_areaColor = color;
+    params->CPP_common.CGOP_areaMask = mask;
+    params->CPP_common.CGOP_flags |= CGOF_AREA_COLOR | CGOF_AREA_MASK;
+    params->CPP_common.CGOP_locks = STANDARD_CHART_GROBJ_LOCKS | GOL_EDIT;
+
+    /* the points (the locked block) and their number */
+    params->CPP_points = (Point *) MemDeref(locals->SDLV_points);
+    params->CPP_numPoints = locals->SDLV_numPoints;
+    params->CPP_common.CGOP_position.P_x = 0;
+    params->CPP_common.CGOP_position.P_y = 0;
+
+    /* the size of the chart group (for now) */
+    size = @call UtilGetChartGroupOD(OptrToHandle(series))::
+	MSG_CHART_OBJECT_GET_SIZE();
+    params->CPP_common.CGOP_size.P_x = (sword) DWORD_WIDTH(size);
+    params->CPP_common.CGOP_size.P_y = (sword) DWORD_HEIGHT(size);
+    ChartObjectCreateOrUpdatePolyline(series, params);
+}
+
+/***********************************************************************
+ *		GetMarkerShape
+ ***********************************************************************/
+MarkerShape
+GetMarkerShape(SeriesDrawLocalVars *locals)
+{
+    if (locals->SDLV_flags & CF_MARKERS)
+	return MS_SQUARE;
+    return MS_NONE;
+}
+
+/***********************************************************************
+ *		SeriesSetCreateGrObjParams
+ ***********************************************************************
+ * The flags (CGOF_DRAW_ORDER only) and the draw order of the series'
+ * grobjs.
+ */
+void
+SeriesSetCreateGrObjParams(CreateGrObjParams *params,
+			   SeriesDrawLocalVars *locals)
+{
+    params->CGOP_flags = CGOF_DRAW_ORDER;
+    params->CGOP_drawOrder = locals->SDLV_drawOrder;
+}
+
+/***********************************************************************
+ *		SeriesSetGrObjGString
+ ***********************************************************************
+ * The gstring grobj (COI_grobj) of the series' gstring (SDLV_gstate,
+ * SDLV_gstringBlock) with the series' area attributes.
+ */
+void
+SeriesSetGrObjGString(optr series, SeriesDrawLocalVars *locals)
+{
+    CreateGStringParams p;
+    Color color;
+    SystemDrawMask mask;
+
+    memset(&p, 0, sizeof(p));
+    SeriesSetCreateGrObjParams(&p.CGSP_common, locals);
+    p.CGSP_common.CGOP_flags |= CGOF_AREA_COLOR | CGOF_AREA_MASK;
+    SeriesGetAreaAttributes(locals, &color, &mask);
+    p.CGSP_common.CGOP_areaColor = color;
+    p.CGSP_common.CGOP_areaMask = mask;
+    p.CGSP_gstring = locals->SDLV_gstate;
+    p.CGSP_vmBlock = locals->SDLV_gstringBlock;
+    (void) ChartObjectCreateOrUpdateGStringGrObj(series, &p, p.CGSP_gstring);
+}

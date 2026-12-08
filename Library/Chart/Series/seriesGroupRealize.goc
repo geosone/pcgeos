@@ -1,0 +1,566 @@
+/*
+ * seriesGroupRealize.goc -- after seriesGroupRealize.asm: realizing the
+ * series group: the grid lines, the drawing state of the series
+ * (SeriesDrawLocalVars, set up here and passed to the series with
+ * MSG_CHART_OBJECT_REALIZE), the drop lines, and freeing the state.
+ */
+@include "chartInt.goh"
+
+#define MIN_PIE_DIAMETER	10
+
+static void DrawGridLines(optr oself);
+static void DrawDropLines(optr oself, SeriesDrawLocalVars *locals);
+static SeriesDrawCallback DrawDropLinesCB;
+static void SetupLocalVarsColumnOrBar(optr oself,
+				      SeriesDrawLocalVars *locals);
+static void SetupLocalVarsLineOrScatter(optr oself,
+					SeriesDrawLocalVars *locals);
+static void SetupLocalVarsArea(optr oself, SeriesDrawLocalVars *locals);
+static void SetupLocalVarsPie(optr oself, SeriesDrawLocalVars *locals);
+static void FreePointsBlock(optr oself, SeriesDrawLocalVars *locals);
+
+/* the per type routines (indexed by ChartType / 2) */
+typedef void SeriesLocalsRoutine(optr oself, SeriesDrawLocalVars *locals);
+
+static SeriesLocalsRoutine *const SetupLocalVarsTable[] = {
+    SetupLocalVarsColumnOrBar,		/* CT_COLUMN */
+    SetupLocalVarsColumnOrBar,		/* CT_BAR */
+    SetupLocalVarsLineOrScatter,	/* CT_LINE */
+    SetupLocalVarsArea,			/* CT_AREA */
+    SetupLocalVarsLineOrScatter,	/* CT_SCATTER */
+    SetupLocalVarsPie,			/* CT_PIE */
+    NULL				/* CT_HIGH_LOW: Stub */
+};
+
+static SeriesLocalsRoutine *const FinishRealizeTable[] = {
+    NULL,				/* CT_COLUMN */
+    NULL,				/* CT_BAR */
+    FreePointsBlock,			/* CT_LINE */
+    FreePointsBlock,			/* CT_AREA */
+    FreePointsBlock,			/* CT_SCATTER */
+    NULL,				/* CT_PIE */
+    NULL				/* CT_HIGH_LOW */
+};
+
+/* the reduction of the pie's diameter and the move of exploded wedges
+ * (WWFixed fractions, indexed by ChartPieVariation / 2) */
+static const word AdjustPieDiameterTable[] = {
+    PIE_DEFAULT_MARGIN,			/* bullshit value */
+    PIE_DEFAULT_MARGIN,
+    PIE_DEFAULT_MARGIN,
+    PIE_ONE_EXPLODED_REDUCE_RADIUS,
+    PIE_ALL_EXPLODED_REDUCE_RADIUS,
+    PIE_DEFAULT_MARGIN
+};
+
+static const word ExplodePieTable[] = {
+    0,
+    0,
+    0,
+    PIE_ONE_EXPLODED_MOVE_WEDGE,
+    PIE_ALL_EXPLODED_MOVE_WEDGE,
+    0
+};
+
+/***********************************************************************
+ *		SeriesGroupRealize
+ ***********************************************************************
+ * MSG_CHART_OBJECT_REALIZE: the grid lines, then the series (the
+ * superclass sends the message to the children with the drawing state),
+ * then the drop lines.
+ */
+@extern method SeriesGroupClass, MSG_CHART_OBJECT_REALIZE
+{
+    SeriesDrawLocalVars sdlv;
+
+    (void) pself;
+    (void) locals;
+
+    /* draw (or erase) the grid lines, if need be */
+    DrawGridLines(oself);
+
+    memset(&sdlv, 0, sizeof(sdlv));
+    SetupSeriesDrawLocalVars(oself, type, variation, flags, &sdlv);
+
+    /* call super - calls children */
+    locals = &sdlv;
+    @callsuper();
+
+    DrawDropLines(oself, &sdlv);
+    FinishRealizeSeries(oself, &sdlv);
+}
+
+/***********************************************************************
+ *		DrawGridLines
+ ***********************************************************************
+ * The axes draw the grid lines of the chart group's GridFlags into a
+ * gstring grobj placed before the first series in the draw order; no
+ * grid: the grobj goes.
+ */
+static void
+DrawGridLines(optr oself)
+{
+    MemHandle chartBlock = OptrToHandle(oself);
+    GridFlags grid;
+    GStateHandle gstring;
+    VMBlockHandle vmBlock;
+    ChunkHandle series;
+    optr seriesGrObj;
+    word drawOrder;
+    DrawOrderAndReverseDrawOrder pos;
+    CreateGStringParams p;
+    struct {
+	GridFlags	_p0;
+	GStateHandle	_p1;
+    } dgl;
+
+    grid = @call UtilGetChartGroupOD(chartBlock)::
+	MSG_CHART_GROUP_GET_GRID_FLAGS();
+    if (!grid) {
+	/* if a grobj exists for this, then nuke it */
+	ChartObjectDualClearGrObj(oself, CODT_GRID_LINES);
+	return;
+    }
+
+    gstring = ChartObjectCreateGString(oself, &vmBlock);
+    dgl._p0 = grid;
+    dgl._p1 = gstring;
+    UtilCallAxes(chartBlock,
+		 &CHART_MESSAGE_NO_REPLY(MSG_AXIS_DRAW_GRID_LINES, &dgl));
+
+    ChartObjectDualGetGrObj(oself, CODT_GRID_LINES);
+
+    /*
+     * Find the first series object, so we can put the grid lines
+     * before it in draw order
+     */
+    series = @call oself::MSG_SERIES_GROUP_FIND_SERIES_BY_NUMBER(0);
+    seriesGrObj = @call ConstructOptr(chartBlock, series)::
+	MSG_CHART_OBJECT_FIND_GROBJ();
+    drawOrder = GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION;
+    if (OptrToHandle(seriesGrObj)) {
+	/* (the asm used cx without looking at the carry) */
+	pos.DOARDO_drawOrder = 0;
+	pos.DOARDO_reverseDrawOrder = 0;
+	(void) @call UtilGetChartBodyOD(chartBlock)::
+	    MSG_GB_FIND_GROBJ(&pos, seriesGrObj);
+	drawOrder = pos.DOARDO_drawOrder | GOBAGOF_DRAW_LIST_POSITION;
+    }
+
+    memset(&p, 0, sizeof(p));
+    p.CGSP_common.CGOP_flags = CGOF_DRAW_ORDER;
+    p.CGSP_common.CGOP_drawOrder = drawOrder;
+    p.CGSP_gstring = gstring;
+    p.CGSP_vmBlock = vmBlock;
+    (void) ChartObjectCreateOrUpdateGStringGrObj(oself, &p, gstring);
+
+    ChartObjectDualSetGrObj(oself, CODT_GRID_LINES);
+}
+
+/***********************************************************************
+ *		DrawDropLines
+ ***********************************************************************
+ * A line per category (CF_DROP_LINES), the extra lines of earlier
+ * drawings removed.
+ */
+static void
+DrawDropLines(optr oself, SeriesDrawLocalVars *locals)
+{
+    word count = 0;
+
+    if (locals->SDLV_flags & CF_DROP_LINES) {
+	locals->SDLV_typeSpecific.TSV_group.GV_curElement = 0;
+	locals->SDLV_callback = DrawDropLinesCB;
+	SeriesDrawEachCategory(oself, 0, locals);
+	count = locals->SDLV_typeSpecific.TSV_group.GV_curElement;
+    }
+    ChartObjectRemoveExtraGrObjs(oself, COMT_DROP_LINES, count);
+}
+
+/***********************************************************************
+ *		AreaGetDropLinePosition
+ ***********************************************************************
+ * The drop line of an area chart: from the bottom (the intersection) to
+ * the top of the last series at the category.  TRUE if that series has
+ * no value there.
+ */
+static Boolean
+AreaGetDropLinePosition(optr oself, word category,
+			SeriesDrawLocalVars *locals, sword *x1, sword *y1,
+			sword *x2, sword *y2)
+{
+    sword bottom;
+
+    bottom = SeriesGetZeroPosition(oself, 0, category, locals);
+    /* top is the position of (seriesCount-1) */
+    if (SeriesGetDataPointPosition(oself,
+				   (byte) (locals->SDLV_seriesCount - 1),
+				   category, locals, x1, y1))
+	return TRUE;
+    *x2 = *x1;
+    *y2 = bottom;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LineGetDropLinePosition
+ ***********************************************************************
+ * The drop line of a line chart: from the minimum to the maximum of all
+ * series at the category.  TRUE (carry) if there are no values.
+ */
+static Boolean
+LineGetDropLinePosition(optr oself, word category,
+			SeriesDrawLocalVars *locals, sword *x1, sword *y1,
+			sword *x2, sword *y2)
+{
+    optr axis;
+    sword bottom = 0, top = 0;
+
+    /* get MAX and MIN for all series for the current category */
+    if (@call UtilGetChartGroupOD(OptrToHandle(oself))::
+	    MSG_CHART_GROUP_GET_RANGE_MAX_MIN(0, MAX_SERIES_COUNT, category,
+					      category))
+	return TRUE;
+
+    /* (the asm did not look at the carries) */
+    axis = ConstructOptr(OptrToHandle(oself), locals->SDLV_valueAxis);
+    (void) @call axis::MSG_AXIS_VALUE_TO_POSITION(&bottom);
+    (void) @call axis::MSG_AXIS_VALUE_TO_POSITION(&top);
+
+    *x1 = SeriesGetCategoryPosition(oself, category, locals);
+    *y1 = bottom;
+    *x2 = *x1;
+    *y2 = top;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DrawDropLinesCB
+ ***********************************************************************
+ * SDLV_callback of DrawDropLines (series: the series group): the drop
+ * line of the category into the next element of the drop lines array.
+ * Area charts skip the first and the last category.
+ */
+static void
+DrawDropLinesCB(optr series, byte seriesNum, word category,
+		SeriesDrawLocalVars *locals)
+{
+    sword x1, y1, x2, y2;
+    word cur;
+
+    (void) seriesNum;
+    if (locals->SDLV_type == CT_AREA) {
+	/* skip categories 0 and (n-1) */
+	if (category == 0 ||
+	    (word) (category + 1) == locals->SDLV_categoryCount)
+	    return;
+	if (AreaGetDropLinePosition(series, category, locals,
+				    &x1, &y1, &x2, &y2))
+	    return;
+    } else {
+	/* otherwise, type is CT_LINE */
+	EC_ERROR_IF(locals->SDLV_type != CT_LINE, ILLEGAL_CHART_TYPE);
+	if (LineGetDropLinePosition(series, category, locals,
+				    &x1, &y1, &x2, &y2))
+	    return;
+    }
+
+    cur = locals->SDLV_typeSpecific.TSV_group.GV_curElement;
+    ChartObjectMultipleGetGrObj(series, COMT_DROP_LINES, cur);
+    ChartObjectCreateOrUpdateStandardLine(series, x1, y1, x2, y2);
+    ChartObjectMultipleSetGrObj(series, COMT_DROP_LINES, cur);
+    locals->SDLV_typeSpecific.TSV_group.GV_curElement++;
+}
+
+/***********************************************************************
+ *		SetupSeriesDrawLocalVars
+ ***********************************************************************
+ * The drawing state of the series: the counts, the draw order (before
+ * the x axis' grobj), the axes and the intersection, and the type's own
+ * variables.  oself: the series group or the legend.
+ */
+void
+SetupSeriesDrawLocalVars(optr oself, ChartType type,
+			 ChartVariationByte variation, ChartFlags flags,
+			 SeriesDrawLocalVars *locals)
+{
+    MemHandle chartBlock = OptrToHandle(oself);
+    optr group = UtilGetChartGroupOD(chartBlock);
+    PlotAreaInstance *pa;
+    ChunkHandle xAxis, yAxis, categoryAxis, valueAxis;
+    optr grobj;
+    DrawOrderAndReverseDrawOrder pos;
+    Boolean found;
+    SeriesLocalsRoutine *routine;
+
+    locals->SDLV_seriesNum = 0;
+    locals->SDLV_categoryNum = 0;
+    locals->SDLV_intersect = 0;		/* for pie charts */
+    locals->SDLV_type = type;
+    locals->SDLV_variation = variation;
+    locals->SDLV_flags = flags;
+    locals->SDLV_drawFlags = SDF_CENTER_TEXT;
+
+    /* get number of series & number of categories */
+    locals->SDLV_seriesCount =
+	(byte) @call group::MSG_CHART_GROUP_GET_SERIES_COUNT();
+    locals->SDLV_categoryCount =
+	@call group::MSG_CHART_GROUP_GET_CATEGORY_COUNT();
+
+    /* if pie chart, don't do any axis stuff */
+    ECCheckEtype(locals->SDLV_type, CT_HIGH_LOW + 2);
+    if (locals->SDLV_type == CT_PIE) {
+	locals->SDLV_drawOrder = GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION;
+    } else {
+	/*
+	 * ASSUME X-AXIS IS ALWAYS DRAWN BEFORE Y-AXIS -- place each
+	 * series object in draw order BEFORE the x-axis.  Use reverse
+	 * draw order, as this value won't change throughout series
+	 * realize.
+	 */
+	pa = PlotAreaInstOf(UtilGetPlotAreaOD(chartBlock));
+	xAxis = pa->PAI_xAxis;
+	grobj = @call ConstructOptr(chartBlock, xAxis)::
+	    MSG_CHART_OBJECT_FIND_GROBJ();
+	if (OptrToHandle(grobj)) {
+	    /* ask the grobj body for the grobj's draw order position */
+	    pos.DOARDO_drawOrder = 0;
+	    pos.DOARDO_reverseDrawOrder = 0;
+	    found = @call UtilGetChartBodyOD(chartBlock)::
+		MSG_GB_FIND_GROBJ(&pos, grobj);
+	    EC_ERROR_IF(!found, OBJECT_NOT_FOUND);
+	    (void) found;
+	    /* save reverse order */
+	    locals->SDLV_drawOrder = (word) (pos.DOARDO_reverseDrawOrder + 1);
+	} else {
+	    locals->SDLV_drawOrder =
+		GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION;
+	}
+
+	/*
+	 * The value and category axes: bar charts have the value axis
+	 * horizontal (x), the others vertical.
+	 */
+	pa = PlotAreaInstOf(UtilGetPlotAreaOD(chartBlock));
+	categoryAxis = pa->PAI_xAxis;
+	valueAxis = pa->PAI_yAxis;
+	if (locals->SDLV_type == CT_BAR) {
+	    yAxis = categoryAxis;
+	    categoryAxis = valueAxis;
+	    valueAxis = yAxis;
+	}
+	locals->SDLV_categoryAxis = categoryAxis;
+	locals->SDLV_valueAxis = valueAxis;
+
+	/* where the category axis intercepts the value axis */
+	locals->SDLV_intersect = @call ConstructOptr(chartBlock, valueAxis)::
+	    MSG_AXIS_GET_INTERSECTION_POSITION();
+    }
+
+    /* initialize type-specific variables */
+    routine = SetupLocalVarsTable[locals->SDLV_type / 2];
+    if (routine)
+	routine(oself, locals);
+}
+
+/***********************************************************************
+ *		FinishRealizeSeries
+ ***********************************************************************
+ * Free what the drawing state's setup allocated.
+ */
+void
+FinishRealizeSeries(optr oself, SeriesDrawLocalVars *locals)
+{
+    SeriesLocalsRoutine *routine;
+
+    /* clean up afterwards */
+    routine = FinishRealizeTable[locals->SDLV_type / 2];
+    if (routine)
+	routine(oself, locals);
+}
+
+/***********************************************************************
+ *		SetupLocalVarsColumnOrBar
+ ***********************************************************************
+ * Column and bar charts: the category width, the width of a series'
+ * column (the category's share of a non-stacked chart) and the overlap
+ * (DEFAULT_COLUMN_OVERLAP percent of a series' width for overlapped
+ * columns, which then get wider by overlap * (n - 1) / n).
+ */
+static void
+SetupLocalVarsColumnOrBar(optr oself, SeriesDrawLocalVars *locals)
+{
+    ColumnVars *cv = &locals->SDLV_typeSpecific.TSV_column;
+    byte percent;
+
+    /* get category width */
+    @call ConstructOptr(OptrToHandle(oself), locals->SDLV_categoryAxis)::
+	MSG_CATEGORY_AXIS_GET_CATEGORY_WIDTH();
+    FloatDup();
+    FloatPopNumber(&cv->CV_width);
+
+    if (!(locals->SDLV_flags & CF_STACKED)) {
+	/* divide by the number of series to get series width */
+	FloatWordToFloat((word) (sword) (sbyte) locals->SDLV_seriesCount);
+	FloatDivide();
+    }
+
+    FloatDup();				/* keep series width on stack */
+    FloatPopNumber(&cv->CV_seriesWidth);
+
+    /*
+     * The overlap is a percentage of the series width: an amount (in
+     * points) added to / subtracted from each column's position.
+     */
+    percent = 0;
+    if (locals->SDLV_variation == CCV_OVERLAPPED)
+	percent = DEFAULT_COLUMN_OVERLAP;
+    FloatPushPercent(percent);
+    FloatMultiply();
+    FloatPopNumber(&cv->CV_overlap);
+
+    /*
+     * Overlapping columns get a bit wider:
+     * extra width = (overlap * (#series - 1)) / #series
+     */
+    if (locals->SDLV_variation != CCV_OVERLAPPED)
+	return;
+    if ((sbyte) locals->SDLV_seriesCount <= 1)
+	return;
+    FloatPushNumber(&cv->CV_overlap);
+    FloatWordToFloat((word) (sword) (sbyte)
+		     (byte) (locals->SDLV_seriesCount - 1));
+    FloatMultiply();
+    FloatWordToFloat((word) (sword) (sbyte) locals->SDLV_seriesCount);
+    FloatDivide();
+
+    /* add this amount to the series width */
+    FloatPushNumber(&cv->CV_seriesWidth);
+    FloatAdd();
+    FloatPopNumber(&cv->CV_seriesWidth);
+}
+
+/***********************************************************************
+ *		AllocPointsBlock
+ ***********************************************************************
+ * A locked block of n Points for the polylines (SDLV_points).
+ */
+static void
+AllocPointsBlock(SeriesDrawLocalVars *locals, word n)
+{
+    dword size = (dword) n * sizeof(Point);
+
+    EC_ERROR_IF(size > 0xffff, EXPECTED_ZERO_VALUE);
+    locals->SDLV_points = MemAlloc((word) size, HF_DYNAMIC,
+				   HAF_LOCK | HAF_NO_ERR);
+}
+
+/***********************************************************************
+ *		SetupLocalVarsLineOrScatter, SetupLocalVarsArea
+ ***********************************************************************
+ * A point per category; areas: two (the series and, going back, the
+ * previous one).
+ */
+static void
+SetupLocalVarsLineOrScatter(optr oself, SeriesDrawLocalVars *locals)
+{
+    (void) oself;
+    AllocPointsBlock(locals, locals->SDLV_categoryCount);
+}
+
+static void
+SetupLocalVarsArea(optr oself, SeriesDrawLocalVars *locals)
+{
+    (void) oself;
+    AllocPointsBlock(locals, (word) (locals->SDLV_categoryCount << 1));
+}
+
+/***********************************************************************
+ *		SetupLocalVarsPie
+ ***********************************************************************
+ * Pie charts: the maximum of the (one) series, the center of the plot
+ * area, the radius (the plot area less the widest text on both sides
+ * and the highest, reduced by the variation's margin) and the explode
+ * distance.  No number in the series: the maximum is 1, nothing else
+ * is set.
+ */
+static void
+SetupLocalVarsPie(optr oself, SeriesDrawLocalVars *locals)
+{
+    MemHandle chartBlock = OptrToHandle(oself);
+    PieVars *pv = &locals->SDLV_typeSpecific.TSV_pie;
+    SizeAsDWord size;
+    XYValueAsDWord position;
+    ChartMaxTextSizeParams mts;
+    sword width, height, diameter, adjusted;
+    word index, reduce;
+
+    /* get max value for the first series (since there's only one) */
+    if (@call UtilGetChartGroupOD(chartBlock)::
+	    MSG_CHART_GROUP_GET_SERIES_MAX_MIN(0, 0)) {
+	/*
+	 * There's no numeric data in this series.  Just store 1 as the
+	 * series max (unless you have a better idea!)
+	 */
+	Float1();
+	FloatPopNumber(&pv->PV_max);
+	return;
+    }
+    FloatDrop();			/* FP: max */
+    FloatPopNumber(&pv->PV_max);
+
+    /* center = PlotArea position + 1/2 PlotArea size */
+    size = @call UtilGetPlotAreaOD(chartBlock)::MSG_CHART_OBJECT_GET_SIZE();
+    position = @call UtilGetPlotAreaOD(chartBlock)::
+	MSG_CHART_OBJECT_GET_POSITION();
+    pv->PV_center.P_x = (sword) (word) (DWORD_X(position) +
+					(DWORD_WIDTH(size) >> 1));
+    pv->PV_center.P_y = (sword) (word) (DWORD_Y(position) +
+					(DWORD_HEIGHT(size) >> 1));
+
+    /*
+     * Category titles or value labels take room: assume the worst, a
+     * title of the maximum width on both sides of the pie.  The height
+     * less the maximum height, the width less twice the maximum width.
+     */
+    mts.CMTSP_number = 0;
+    mts.CMTSP_width = 0;
+    mts.CMTSP_height = 0;
+    @call UtilGetSeriesGroupOD(chartBlock)::
+	MSG_CHART_OBJECT_GET_MAX_TEXT_SIZE(&mts);
+    height = (sword) (word) (DWORD_HEIGHT(size) - mts.CMTSP_height);
+    width = (sword) (word) (DWORD_WIDTH(size) - (word) (mts.CMTSP_width << 1));
+
+    /* diameter: the minimum of width & height */
+    diameter = height;
+    if (width < diameter)
+	diameter = width;
+
+    /* reduce the diameter by an amount from the chart variation */
+    index = locals->SDLV_variation / 2;
+    reduce = IntegerOf(GrMulWWFixed(
+	(WWFixedAsDWord) ((dword) (word) diameter << 16),
+	(WWFixedAsDWord) AdjustPieDiameterTable[index]));
+    adjusted = (sword) (word) (diameter - reduce);
+    if (adjusted < MIN_PIE_DIAMETER)
+	adjusted = MIN_PIE_DIAMETER;
+    pv->PV_radius = (word) adjusted >> 1;
+
+    /* the explode amount */
+    pv->PV_explode = IntegerOf(GrMulWWFixed(
+	(WWFixedAsDWord) ((dword) pv->PV_radius << 16),
+	(WWFixedAsDWord) ExplodePieTable[locals->SDLV_variation / 2]));
+
+    /* the CloseType in the ArcParams structure */
+    pv->PV_arcParams.AP_close = ACT_PIE;
+}
+
+/***********************************************************************
+ *		FreePointsBlock
+ ***********************************************************************/
+static void
+FreePointsBlock(optr oself, SeriesDrawLocalVars *locals)
+{
+    (void) oself;
+    MemFree(locals->SDLV_points);
+}

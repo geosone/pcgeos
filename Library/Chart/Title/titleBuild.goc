@@ -1,0 +1,182 @@
+/*
+ * titleBuild.goc -- after titleBuild.asm: TitleClass' setup: rotation,
+ * type (which places the title in its composite and picks its default
+ * text), its axis, removal when the axes go away, and relocation.
+ */
+@include "chartInt.goh"
+@include "chartObjs.goh"
+
+/***********************************************************************
+ *		TitleSetRotation	MSG_TITLE_SET_ROTATION
+ ***********************************************************************/
+@extern method TitleClass, MSG_TITLE_SET_ROTATION
+{
+    (void) oself;
+    pself->TI_rotation = rotation;
+}
+
+/***********************************************************************
+ *		TitleAddToComposite
+ ***********************************************************************
+ * Add the title (first removed from where it is) as a child of the
+ * composite of its type: the chart title first in the ChartGroup, the
+ * X axis title last in the vertical composite, the Y axis title first
+ * in the horizontal one (the asm's compTable).
+ */
+static void
+TitleAddToComposite(optr oself, TitleType type)
+{
+    optr comp;
+    CompChildFlags flags;
+
+    if (OptrToHandle(TitleInstOf(oself)->COI_link.LP_next))
+	@call oself::MSG_CHART_OBJECT_REMOVE();
+    switch (type) {
+    case TT_X_AXIS:
+	comp = @TemplateVertComp;
+	flags = CCO_LAST | CCF_MARK_DIRTY;
+	break;
+    case TT_Y_AXIS:
+	comp = @TemplateHorizComp;
+	flags = CCO_FIRST | CCF_MARK_DIRTY;
+	break;
+    case TT_CHART_TITLE:
+    default:
+	comp = @TemplateChartGroup;
+	flags = CCO_FIRST | CCF_MARK_DIRTY;
+	break;
+    }
+    comp = ConstructOptr(OptrToHandle(oself), OptrToChunk(comp));
+    @call comp::MSG_CHART_COMP_ADD_CHILD(oself, flags);
+}
+
+/***********************************************************************
+ *		TitleSetAxis		MSG_TITLE_SET_AXIS
+ ***********************************************************************
+ * The axis' chunk handle (an object of the same block).
+ */
+@extern method TitleClass, MSG_TITLE_SET_AXIS
+{
+    (void) oself;
+    pself->TI_axis = axis;
+}
+
+/***********************************************************************
+ *		TitleBuild		MSG_CHART_OBJECT_BUILD
+ ***********************************************************************
+ * When the axes are going away and this is an axis title, the axis can
+ * be assumed to have killed itself already: remove and free the title.
+ * Otherwise the superclass.
+ */
+@extern method TitleClass, MSG_CHART_OBJECT_BUILD
+{
+    ECCheckFlags(bcf, BCF_CHART_TYPE | BCF_CHART_VARIATION |
+		 BCF_AXIS_REMOVE | BCF_AXIS_ROTATE | BCF_DATA |
+		 BCF_GROUP_FLAGS | BCF_GRID_FLAGS | BCF_LEGEND_PICTURE |
+		 BCF_LEGEND_REMOVE | BCF_CHART_VARIATION_ATTR |
+		 BCF_SERIES_COUNT | BCF_CATEGORY_COUNT);
+    if ((bcf & BCF_AXIS_REMOVE) && pself->TI_axis) {
+	/* detach this object, then free it */
+	@call oself::MSG_CHART_OBJECT_REMOVE();
+	@call oself::MSG_META_OBJ_FREE();
+	return CRT_OK;
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		TitleSetText
+ ***********************************************************************
+ * The text of the title (TEMP_TITLE_TEXT), unless it has text already
+ * or a grobj: the chart title the upper left entry of the data if the
+ * chart has series and category titles and it is not empty, else the
+ * default string of the type.
+ */
+static void
+TitleSetText(optr oself)
+{
+    TCHAR titleText[MAX_CHART_TEXT_LENGTH + 1];
+    TitleInstance *inst;
+    optr string;
+    word size;
+    MemHandle h;
+    MemHandle *vd;
+
+    /* if this title already has text, then done */
+    if (ObjVarFindData(oself, TEMP_TITLE_TEXT))
+	return;
+    /* if a grobj already exists for this title, don't bother */
+    inst = (TitleInstance *) DerefChartObject(oself);
+    if (OptrToHandle(inst->COI_grobj))
+	return;
+
+    ECCheckEtype(inst->TI_type, TT_Y_AXIS + 2);
+    switch (inst->TI_type) {
+    case TT_CHART_TITLE:
+    default:
+	/*
+	 * If the chart has series and category titles and the entry in
+	 * the upper left corner isn't empty, use that, else the default
+	 * "Chart Title".
+	 */
+	{
+	    optr group = UtilGetChartGroupOD(OptrToHandle(oself));
+	    ChartDataAttributes attrs =
+		@call group::MSG_CHART_GROUP_GET_DATA_ATTRIBUTES();
+
+	    if ((attrs & (CDA_HAS_SERIES_TITLES | CDA_HAS_CATEGORY_TITLES))
+		== (CDA_HAS_SERIES_TITLES | CDA_HAS_CATEGORY_TITLES))
+	    {
+		ChartGroupFormatDataEntry(group, 0, 0, titleText);
+		if (titleText[0] != 0)
+		    break;
+	    }
+	}
+	string = @ChartTitle;
+	(void) UtilCopyStringResource(string, titleText);
+	break;
+    case TT_X_AXIS:
+	string = @XAxisTitle;
+	(void) UtilCopyStringResource(string, titleText);
+	break;
+    case TT_Y_AXIS:
+	string = @YAxisTitle;
+	(void) UtilCopyStringResource(string, titleText);
+	break;
+    }
+
+    /* the text into a block of its own, kept in the vardata */
+    size = (word) ((LocalStringLength(titleText) + 1) * sizeof(TCHAR));
+    h = MemAlloc(size, HF_DYNAMIC, HAF_NO_ERR);
+    memcpy(MemLock(h), titleText, size);
+    MemUnlock(h);
+    vd = ObjVarAddData(oself, TEMP_TITLE_TEXT, sizeof(MemHandle));
+    *vd = h;
+}
+
+/***********************************************************************
+ *		TitleSetType		MSG_TITLE_SET_TYPE
+ ***********************************************************************
+ * The title type: place the title in its composite and figure out its
+ * text if it has none.
+ */
+@extern method TitleClass, MSG_TITLE_SET_TYPE
+{
+    pself->TI_type = type;
+    TitleAddToComposite(oself, type);
+    TitleSetText(oself);
+}
+
+/***********************************************************************
+ *		TitleRelocate		reloc
+ ***********************************************************************
+ * When read in, a text left in TEMP_TITLE_TEXT is dropped (GrObj
+ * documents are always unselected when first read).
+ */
+@extern method TitleClass, _reloc
+{
+    (void) pself;
+    if (vmRelocType == VMRT_RELOCATE_AFTER_READ)
+	(void) ObjVarDeleteData(oself, TEMP_TITLE_TEXT);
+    return @callsuper();
+}

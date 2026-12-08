@@ -1,0 +1,940 @@
+/*
+ * cgroupData.goc -- after cgroupData.asm: the ChartGroup and its data
+ * block (the DOS16 ChartData of the spreadsheet, chartInt.goh): setting
+ * the data, its attributes (titles, rows or columns as series), the
+ * series and category counts, values and titles, the duplicates of
+ * stacked and full charts (at CD_endOfData) and the maximum / minimum
+ * of a range.
+ *
+ * The block is read and written only at byte offsets with the
+ * ChartData* helpers (an entry is the offset of its data, the byte
+ * after its ChartDataCellType).  Numbers go through the math library's
+ * FP stack as in the asm.  The asm's registers of the enumerations
+ * (ds:di the group, es the data block, cl the series, dx the category)
+ * are the parameters of the callbacks.
+ */
+@include "chartInt.goh"
+@include "chartObjs.goh"
+
+/* DerefChartObject for the group's instance */
+#define DerefChartGroup(o)	(ECCheckChartObjectDSSI(o), \
+				 ChartGroupInstOf(o))
+
+/* the header fields of the data block (CInclude/chart.goh) */
+#define CD_END_OF_DATA		((word) offsetof(ChartData, CD_endOfData))
+#define CD_N_ROWS		((word) offsetof(ChartData, CD_nRows))
+#define CD_N_COLUMNS		((word) offsetof(ChartData, CD_nColumns))
+
+/*
+ * A callback of ForeachCategory / ForeachSeries (the asm's near
+ * routines in bx / ax): data the locked data block (the asm's es),
+ * series and category the entry.  TRUE stops (carry).
+ */
+typedef Boolean CGroupEntryCallback(optr group, byte **data, byte series,
+				    word category);
+
+static Boolean ChartGroupGetValue(optr group, byte series, word category);
+static Boolean ChartGroupGetRangeMaxMin(optr group, byte firstSeries,
+					byte lastSeries, word firstCategory,
+					word lastCategory);
+
+/***********************************************************************
+ *		The data block
+ ***********************************************************************/
+
+/*
+ * LockDataBlock: lock the data block of the chart block's group (the
+ * asm took TemplateChartGroup's CGI_data); returns it (asm: es), *mh
+ * its memory handle (asm: bx).
+ */
+static byte *
+LockDataBlock(MemHandle chartBlock, MemHandle *mh)
+{
+    optr cgroup = UtilGetChartGroupOD(chartBlock);
+    byte *data;
+
+    data = VMLock(UtilGetVMFile(chartBlock),
+		  ChartGroupInstOf(cgroup)->CGI_data, mh);
+    ECCheckParamsBlock(data);
+    return data;
+}
+
+/* UnlockDataBlock */
+static void
+UnlockDataBlock(MemHandle mh)
+{
+    VMUnlock(mh);
+}
+
+/* a character of a text entry (the build's characters, any alignment) */
+static TCHAR
+ChartDataGetChar(const byte *data, word offset)
+{
+#ifdef DO_DBCS
+    return (TCHAR) ChartDataGetWord(data, offset);
+#else
+    return (TCHAR) data[offset];
+#endif
+}
+
+/*
+ * GetRowColumnEntry: the entry at (row, column); returns its type (asm:
+ * al), *entry the offset of its data (asm: di).
+ */
+static ChartDataCellType
+GetRowColumnEntry(const byte *data, word row, word column, word *entry)
+{
+    word n;
+    word offset;
+
+    EC_ERROR_IF(row >= ChartDataGetWord(data, CD_N_ROWS), ROW_TOO_LARGE);
+    EC_ERROR_IF(column >= ChartDataGetWord(data, CD_N_COLUMNS),
+		COLUMN_TOO_LARGE);
+    n = (word) (column +
+		(word) (row * ChartDataGetWord(data, CD_N_COLUMNS)));
+    offset = ChartDataGetWord(data, (word) (CHART_DATA_HEADER_SIZE +
+					    (word) (n << 1)));
+    *entry = (word) (offset + 1);
+    return (ChartDataCellType) data[offset];
+}
+
+/*
+ * GetDataEntry: the entry of (series, category), adjusted for the
+ * orientation but not for the titles.
+ */
+static ChartDataCellType
+GetDataEntry(const byte *data, ChartDataAttributes attrs, byte series,
+	     word category, word *entry)
+{
+    if (attrs & CDA_ROWS_ARE_SERIES) {
+	return GetRowColumnEntry(data, series, category, entry);
+    }
+    return GetRowColumnEntry(data, category, series, entry);
+}
+
+/* AdjustForTitles */
+static void
+AdjustForTitles(ChartDataAttributes attrs, byte *series, word *category)
+{
+    if (attrs & CDA_HAS_CATEGORY_TITLES) {
+	(*series)++;
+    }
+    if (attrs & CDA_HAS_SERIES_TITLES) {
+	(*category)++;
+    }
+}
+
+/*
+ * GetSeriesCategoryEntry: the entry of (series, category) adjusted for
+ * the titles; a number of a chart with duplicates is its duplicate.
+ */
+static ChartDataCellType
+GetSeriesCategoryEntry(optr group, const byte *data,
+		       ChartDataAttributes attrs, byte series,
+		       word category, word *entry)
+{
+    ChartDataCellType type;
+    byte s = series;
+    word c = category;
+
+    ECCheckChartGroupDSDI(group);
+    AdjustForTitles(attrs, &s, &c);
+    type = GetDataEntry(data, attrs, s, c, entry);
+    if (type != CDCT_NUMBER || !(attrs & CDA_HAS_DUPLICATES)) {
+	return type;
+    }
+    /* endOfData + (numCategories * seriesNum + catNum) * size FloatNum */
+    *entry = (word) ((word) ((word) ((word) (series *
+					     ChartGroupGetCategoryCount(group))
+				     + category) * CHART_DATA_FLOAT_SIZE)
+		     + ChartDataGetWord(data, CD_END_OF_DATA));
+    return CDCT_NUMBER;
+}
+
+/***********************************************************************
+ *		Enumerations
+ ***********************************************************************/
+
+/* ForeachCategoryInRange: TRUE if the callback stopped */
+static Boolean
+ForeachCategoryInRange(optr group, byte **data,
+		       CGroupEntryCallback *callback, byte series,
+		       word firstCategory, word lastCategory)
+{
+    word category;
+
+    ECCheckChartGroupDSDI(group);
+    for (category = firstCategory; category <= lastCategory; category++) {
+	if (callback(group, data, series, category)) {
+	    return TRUE;
+	}
+	if (category == 0xffff) {
+	    break;
+	}
+    }
+    return FALSE;
+}
+
+/* ForeachCategory: the callback for each category of series */
+static Boolean
+ForeachCategory(optr group, byte **data, CGroupEntryCallback *callback,
+		byte series)
+{
+    ECCheckChartGroupDSDI(group);
+    return ForeachCategoryInRange(group, data, callback, series, 0,
+				  (word) (ChartGroupGetCategoryCount(group)
+					  - 1));
+}
+
+/* ForeachSeriesInRange: TRUE if the callback stopped */
+static Boolean
+ForeachSeriesInRange(optr group, byte **data,
+		     CGroupEntryCallback *callback, word category,
+		     byte firstSeries, byte lastSeries)
+{
+    byte series;
+
+    for (series = firstSeries; series <= lastSeries; series++) {
+	if (callback(group, data, series, category)) {
+	    return TRUE;
+	}
+	if (series == 0xff) {
+	    break;
+	}
+    }
+    return FALSE;
+}
+
+/* ForeachSeries: the callback for each series of category */
+static Boolean
+ForeachSeries(optr group, byte **data, CGroupEntryCallback *callback,
+	      word category)
+{
+    ECCheckChartGroupDSDI(group);
+    return ForeachSeriesInRange(group, data, callback, category, 0,
+				(byte) (ChartGroupGetSeriesCount(group) - 1));
+}
+
+/* ForceSeriesLegal: series no higher than the last series */
+static byte
+ForceSeriesLegal(optr group, byte series)
+{
+    byte last = (byte) (ChartGroupGetSeriesCount(group) - 1);
+
+    return (last <= series) ? last : series;
+}
+
+/* ForceCategoryLegal */
+static word
+ForceCategoryLegal(optr group, word category)
+{
+    word last = (word) (ChartGroupGetCategoryCount(group) - 1);
+
+    return (category <= last) ? category : last;
+}
+
+/*
+ * DataBlockEnum: the locals' callback for each cell of their range (the
+ * last series / category forced legal first).  TRUE if stopped.  (The
+ * asm compared signed.)
+ */
+static Boolean
+DataBlockEnum(optr group, DataEnumVars *locals)
+{
+    byte series;
+    word category;
+
+    locals->DEV_lastSeries = ForceSeriesLegal(group, locals->DEV_lastSeries);
+    locals->DEV_lastCategory = ForceCategoryLegal(group,
+						  locals->DEV_lastCategory);
+    series = locals->DEV_firstSeries;
+    ECCheckSeriesNumber(group, series);
+    for (; (sbyte) series <= (sbyte) locals->DEV_lastSeries; series++) {
+	category = locals->DEV_firstCategory;
+	ECCheckCategoryNumber(group, category);
+	for (; (sword) category <= (sword) locals->DEV_lastCategory;
+	     category++) {
+	    if (locals->DEV_callback(group, locals, series, category)) {
+		return TRUE;
+	    }
+	}
+    }
+    return FALSE;
+}
+
+/* GetFirstNumber: TRUE (stop) as soon as a number is on the FP stack */
+static Boolean
+GetFirstNumber(optr group, DataEnumVars *locals, byte series,
+	       word category)
+{
+    (void) locals;
+    return !ChartGroupGetValue(group, series, category);
+}
+
+/* ComputeMax: the FP stack's maximum against the next value */
+static Boolean
+ComputeMax(optr group, DataEnumVars *locals, byte series, word category)
+{
+    (void) locals;
+    if (!ChartGroupGetValue(group, series, category)) {
+	FloatMax();
+    }
+    return FALSE;
+}
+
+/* ComputeMin */
+static Boolean
+ComputeMin(optr group, DataEnumVars *locals, byte series, word category)
+{
+    (void) locals;
+    if (!ChartGroupGetValue(group, series, category)) {
+	FloatMin();
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		Setting the data
+ ***********************************************************************/
+
+/*
+ * CheckToCreateChartTitleFromPassedData: data with series and category
+ * titles and text in the corner, and no chart title yet: make one.
+ */
+static void
+CheckToCreateChartTitleFromPassedData(optr group)
+{
+    ChartGroupInstance *inst = DerefChartGroup(group);
+    ChartDataAttributes attrs;
+    MemHandle mh;
+    byte *data;
+    word entry;
+
+    attrs = inst->CGI_dataAttrs;
+    if ((attrs & (CDA_HAS_CATEGORY_TITLES | CDA_HAS_SERIES_TITLES)) !=
+	(CDA_HAS_CATEGORY_TITLES | CDA_HAS_SERIES_TITLES)) {
+	return;
+    }
+    if (inst->CGI_groupFlags & CGF_CHART_TITLE) {
+	return;
+    }
+    data = LockDataBlock(OptrToHandle(group), &mh);
+    if (GetDataEntry(data, attrs, 0, 0, &entry) != CDCT_EMPTY) {
+	@call group::MSG_CHART_GROUP_SET_GROUP_FLAGS(CGF_CHART_TITLE, 0);
+    }
+    UnlockDataBlock(mh);
+}
+
+/*
+ * ChartGroupSetData: new data; the old block is freed, the attributes
+ * set, the changed counts noted.  (The asm returned what was left in
+ * al; its callers ignore it: CRT_OK.)
+ */
+@extern method ChartGroupClass, MSG_CHART_GROUP_SET_DATA
+{
+    word oldSeries, oldCategories;
+    BuildChangeFlags bcf = 0;
+    VMBlockHandle old;
+
+    pself->CGI_buildChangeFlags |= BCF_DATA;
+    oldSeries = @call oself::MSG_CHART_GROUP_GET_SERIES_COUNT();
+    oldCategories = @call oself::MSG_CHART_GROUP_GET_CATEGORY_COUNT();
+
+    pself = DerefChartGroup(oself);
+    old = pself->CGI_data;
+    pself->CGI_data = data;
+    if (old) {
+	VMFree(UtilGetVMFile(OptrToHandle(oself)), old);
+    }
+    ChartGroupSetDataAttributes(oself);
+
+    if (@call oself::MSG_CHART_GROUP_GET_CATEGORY_COUNT() != oldCategories) {
+	bcf = BCF_CATEGORY_COUNT;
+    }
+    if (@call oself::MSG_CHART_GROUP_GET_SERIES_COUNT() != oldSeries) {
+	bcf |= BCF_SERIES_COUNT;
+    }
+    pself = DerefChartGroup(oself);
+    pself->CGI_buildChangeFlags |= bcf;
+
+    CheckToCreateChartTitleFromPassedData(oself);
+    ObjMarkDirty(oself);
+    return CRT_OK;
+}
+
+/*
+ * DetermineIfHasSeriesTitles: assuming rows are series, the first
+ * column (from row 1, or row 0 if there is one row) holds titles if it
+ * has text, or neither text nor numbers.
+ */
+static ChartDataAttributes
+DetermineIfHasSeriesTitles(const byte *data, ChartDataAttributes attrs)
+{
+    word count = ChartDataGetWord(data, CD_N_ROWS);
+    word start = (count == 1) ? 0 : 1;
+    word row;
+    word entry;
+
+    row = start;
+    do {
+	if (GetRowColumnEntry(data, row, 0, &entry) == CDCT_TEXT) {
+	    return attrs | CDA_HAS_SERIES_TITLES;
+	}
+	row++;
+    } while ((sword) row < (sword) count);
+
+    row = start;
+    do {
+	if (GetRowColumnEntry(data, row, 0, &entry) == CDCT_NUMBER) {
+	    return attrs & ~CDA_HAS_SERIES_TITLES;
+	}
+	row++;
+    } while ((sword) row < (sword) count);
+
+    /* this column is empty: assume it's titles */
+    return attrs | CDA_HAS_SERIES_TITLES;
+}
+
+/* DetermineIfHasCategoryTitles: the same for the first row */
+static ChartDataAttributes
+DetermineIfHasCategoryTitles(const byte *data, ChartDataAttributes attrs)
+{
+    word count = ChartDataGetWord(data, CD_N_COLUMNS);
+    word start = (count == 1) ? 0 : 1;
+    word column;
+    word entry;
+
+    column = start;
+    do {
+	if (GetRowColumnEntry(data, 0, column, &entry) == CDCT_TEXT) {
+	    return attrs | CDA_HAS_CATEGORY_TITLES;
+	}
+	column++;
+    } while ((sword) column < (sword) count);
+
+    column = start;
+    do {
+	if (GetRowColumnEntry(data, 0, column, &entry) == CDCT_NUMBER) {
+	    return attrs & ~CDA_HAS_CATEGORY_TITLES;
+	}
+	column++;
+    } while ((sword) column < (sword) count);
+
+    return attrs | CDA_HAS_CATEGORY_TITLES;
+}
+
+/*
+ * ChartGroupSetDataAttributes: titles in the first row / column, and
+ * rows as series (always, but for pie charts with more rows than
+ * columns: then the title flags are swapped).
+ */
+void
+ChartGroupSetDataAttributes(optr group)
+{
+    ChartGroupInstance *inst;
+    ChartDataAttributes al, ah;
+    MemHandle mh;
+    byte *data;
+    sword rows, columns;
+
+    data = LockDataBlock(OptrToHandle(group), &mh);
+    inst = ChartGroupInstOf(group);
+    al = inst->CGI_dataAttrs;
+    al = DetermineIfHasSeriesTitles(data, al);
+    al = DetermineIfHasCategoryTitles(data, al);
+
+    /* the number of numeric rows and columns */
+    rows = (sword) ChartDataGetWord(data, CD_N_ROWS);
+    EC_ERROR_IF((word) rows > MAX_CATEGORY_COUNT + 1, TOO_MANY_ROWS);
+    columns = (sword) ChartDataGetWord(data, CD_N_COLUMNS);
+    EC_ERROR_IF((word) columns > MAX_CATEGORY_COUNT + 1, TOO_MANY_COLUMNS);
+    if (al & CDA_HAS_SERIES_TITLES) {
+	columns--;
+    }
+    if (al & CDA_HAS_CATEGORY_TITLES) {
+	rows--;
+    }
+
+    /* rows are always series (4/93), except for pie charts */
+    al |= CDA_ROWS_ARE_SERIES;
+    if (inst->CGI_type == CT_PIE && rows > columns) {
+	al &= ~CDA_ROWS_ARE_SERIES;
+    }
+
+    /* columns as series: swap the title flags */
+    ah = al;
+    if (!(al & CDA_ROWS_ARE_SERIES)) {
+	ah &= ~(CDA_HAS_SERIES_TITLES | CDA_HAS_CATEGORY_TITLES);
+	if (al & CDA_HAS_SERIES_TITLES) {
+	    ah |= CDA_HAS_CATEGORY_TITLES;
+	}
+	if (al & CDA_HAS_CATEGORY_TITLES) {
+	    ah |= CDA_HAS_SERIES_TITLES;
+	}
+    }
+    inst->CGI_dataAttrs = ah;
+    UnlockDataBlock(mh);
+}
+
+/***********************************************************************
+ *		Stacked and full charts
+ ***********************************************************************/
+
+/* ChartGroupMakeEntryStacked: the entry += the running total (FP stack,
+ * absolute values) */
+static Boolean
+ChartGroupMakeEntryStacked(optr group, byte **data, byte series,
+			   word category)
+{
+    FloatNum num;
+    word entry;
+
+    ECCheckChartGroupDSDI(group);
+    if (GetSeriesCategoryEntry(group, *data,
+			       ChartGroupInstOf(group)->CGI_dataAttrs,
+			       series, category, &entry) != CDCT_NUMBER) {
+	return FALSE;
+    }
+    ChartDataGetFloat(*data, entry, &num);
+    FloatPushNumber(&num);
+    /* absolute value, to keep us out of trouble */
+    FloatAbs();
+    FloatAdd();
+    FloatDup();
+    FloatPopNumber(&num);
+    ChartDataSetFloat(*data, entry, &num);
+    return FALSE;
+}
+
+/* ChartGroupMakeCategoryStacked: the series of the category cumulative */
+static Boolean
+ChartGroupMakeCategoryStacked(optr group, byte **data, byte series,
+			      word category)
+{
+    (void) series;
+    Float0();
+    (void) ForeachSeries(group, data, ChartGroupMakeEntryStacked, category);
+    FloatDrop();
+    return FALSE;
+}
+
+/* ChartGroupMakeSeriesStacked */
+static void
+ChartGroupMakeSeriesStacked(optr group, byte **data, byte series)
+{
+    ECCheckChartGroupDSDI(group);
+    Float0();
+    (void) ForeachCategory(group, data, ChartGroupMakeEntryStacked, series);
+    FloatDrop();
+}
+
+/* ChartGroupMakeEntryFull: the entry times 1/max (on the FP stack,
+ * left there) */
+static Boolean
+ChartGroupMakeEntryFull(optr group, byte **data, byte series,
+			word category)
+{
+    FloatNum num;
+    word entry;
+
+    ECCheckChartGroupDSDI(group);
+    if (GetSeriesCategoryEntry(group, *data,
+			       ChartGroupInstOf(group)->CGI_dataAttrs,
+			       series, category, &entry) != CDCT_NUMBER) {
+	return FALSE;
+    }
+    FloatDup();
+    ChartDataGetFloat(*data, entry, &num);
+    FloatPushNumber(&num);
+    FloatMultiply();
+    FloatPopNumber(&num);
+    ChartDataSetFloat(*data, entry, &num);
+    return FALSE;
+}
+
+/* ChartGroupMakeCategoryFull: every series of the category times 1/max
+ * of the category */
+static Boolean
+ChartGroupMakeCategoryFull(optr group, byte **data, byte series,
+			   word category)
+{
+    (void) series;
+    if (ChartGroupGetRangeMaxMin(group, 0, MAX_SERIES_COUNT, category,
+				 category)) {
+	return FALSE;
+    }
+    FloatDrop();			/* the min */
+    FloatInverse();
+    (void) ForeachSeries(group, data, ChartGroupMakeEntryFull, category);
+    FloatDrop();
+    return FALSE;
+}
+
+/* ChartGroupMakeSeriesFull: series 0 */
+static void
+ChartGroupMakeSeriesFull(optr group, byte **data)
+{
+    if (ChartGroupGetRangeMaxMin(group, 0, 0, 0, MAX_CATEGORY_COUNT)) {
+	return;
+    }
+    FloatDrop();
+    FloatInverse();
+    (void) ForeachCategory(group, data, ChartGroupMakeEntryFull, 0);
+    FloatDrop();
+}
+
+/* ChartGroupFixupNumbers: make the duplicates stacked / full */
+static void
+ChartGroupFixupNumbers(optr group)
+{
+    ChartFlags flags;
+    MemHandle mh;
+    byte *data;
+
+    data = LockDataBlock(OptrToHandle(group), &mh);
+    flags = ChartGroupInstOf(group)->CGI_flags;
+    if (flags & CF_STACKED) {
+	if (flags & CF_SINGLE_SERIES) {
+	    /* single series (ie, pie chart) */
+	    ChartGroupMakeSeriesStacked(group, &data, 0);
+	} else {
+	    (void) ForeachCategory(group, &data,
+				   ChartGroupMakeCategoryStacked, 0);
+	}
+    }
+    if (flags & CF_FULL) {
+	if (flags & CF_SINGLE_SERIES) {
+	    ChartGroupMakeSeriesFull(group, &data);
+	} else {
+	    (void) ForeachCategory(group, &data, ChartGroupMakeCategoryFull,
+				   0);
+	}
+    }
+    UnlockDataBlock(mh);
+}
+
+/*
+ * ReAllocDataBlock: the block's size to CD_endOfData + extra (0: back
+ * to its original size); returns its new address.
+ */
+static byte *
+ReAllocDataBlock(MemHandle mh, byte *data, word extra)
+{
+    VMDirty(mh);
+    (void) MemReAlloc(mh, (word) (extra + ChartDataGetWord(data,
+							    CD_END_OF_DATA)),
+		      HAF_NO_ERR);
+    return (byte *) MemDeref(mh);
+}
+
+/* CopyNumbersToDuplicates: every value (or 0) to the duplicates */
+static void
+CopyNumbersToDuplicates(optr group, byte *data, ChartDataAttributes attrs)
+{
+    static const FloatNum float0 = {0, 0, 0, 0, 0};
+    word categoryCount = ChartGroupGetCategoryCount(group);
+    byte seriesCount = (byte) ChartGroupGetSeriesCount(group);
+    byte series = 0;
+    word category = 0;
+    word dest = ChartDataGetWord(data, CD_END_OF_DATA);
+    FloatNum num;
+    word entry;
+
+    for (;;) {
+	if (GetSeriesCategoryEntry(group, data, attrs, series, category,
+				   &entry) == CDCT_NUMBER) {
+	    ChartDataGetFloat(data, entry, &num);
+	} else {
+	    num = float0;
+	}
+	ChartDataSetFloat(data, dest, &num);
+	dest += CHART_DATA_FLOAT_SIZE;
+
+	category++;
+	if ((sword) category < (sword) categoryCount) {
+	    continue;
+	}
+	category = 0;
+	series++;
+	if ((sbyte) series >= (sbyte) seriesCount) {
+	    break;
+	}
+    }
+}
+
+/*
+ * ChartGroupDuplicateNumbers: stacked and full charts get a copy of the
+ * numbers after CD_endOfData to change; the block shrinks back for the
+ * others.
+ */
+void
+ChartGroupDuplicateNumbers(optr group)
+{
+    ChartGroupInstance *inst;
+    MemHandle mh;
+    byte *data;
+    word size;
+
+    ECCheckChartGroupDSDI(group);
+    inst = ChartGroupInstOf(group);
+    /* for now, routines must think there are no duplicates */
+    inst->CGI_dataAttrs &= ~CDA_HAS_DUPLICATES;
+    data = LockDataBlock(OptrToHandle(group), &mh);
+
+    inst = ChartGroupInstOf(group);
+    if (!(inst->CGI_flags & (CF_STACKED | CF_FULL))) {
+	(void) ReAllocDataBlock(mh, data, 0);
+	UnlockDataBlock(mh);
+	return;
+    }
+    /* seriesCount * categoryCount * size FloatNum */
+    size = (word) (ChartGroupGetSeriesCount(group) *
+		   ChartGroupGetCategoryCount(group));
+    EC_ERROR_IF((dword) size * CHART_DATA_FLOAT_SIZE > 0xffff,
+		EXPECTED_ZERO_VALUE);
+    size = (word) (size * CHART_DATA_FLOAT_SIZE);
+    data = ReAllocDataBlock(mh, data, size);
+    CopyNumbersToDuplicates(group, data,
+			    ChartGroupInstOf(group)->CGI_dataAttrs);
+    ECCheckChartGroupDSDI(group);
+    ChartGroupInstOf(group)->CGI_dataAttrs |= CDA_HAS_DUPLICATES;
+    ChartGroupFixupNumbers(group);
+    UnlockDataBlock(mh);
+}
+
+/***********************************************************************
+ *		Counts, values, titles
+ ***********************************************************************/
+
+/*
+ * ChartGroupGetSeriesCount: rows (columns if they are series), less the
+ * category titles; 0 without data.
+ */
+word
+ChartGroupGetSeriesCount(optr group)
+{
+    ChartGroupInstance *inst;
+    MemHandle mh;
+    byte *data;
+    word count;
+
+    ECCheckChartGroupDSDI(group);
+    inst = ChartGroupInstOf(group);
+    if (!inst->CGI_data) {
+	return 0;
+    }
+    data = LockDataBlock(OptrToHandle(group), &mh);
+    inst = ChartGroupInstOf(group);
+    count = ChartDataGetWord(data, (inst->CGI_dataAttrs &
+				    CDA_ROWS_ARE_SERIES) ?
+			     CD_N_ROWS : CD_N_COLUMNS);
+    if (inst->CGI_dataAttrs & CDA_HAS_CATEGORY_TITLES) {
+	count--;
+    }
+    UnlockDataBlock(mh);
+    return count;
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_SERIES_COUNT
+{
+    return ChartGroupGetSeriesCount(oself);
+}
+
+/* ChartGroupGetCategoryCount: the other dimension, less the series
+ * titles */
+word
+ChartGroupGetCategoryCount(optr group)
+{
+    ChartGroupInstance *inst;
+    MemHandle mh;
+    byte *data;
+    word count;
+
+    ECCheckChartGroupDSDI(group);
+    inst = ChartGroupInstOf(group);
+    if (!inst->CGI_data) {
+	return 0;
+    }
+    data = LockDataBlock(OptrToHandle(group), &mh);
+    inst = ChartGroupInstOf(group);
+    count = ChartDataGetWord(data, (inst->CGI_dataAttrs &
+				    CDA_ROWS_ARE_SERIES) ?
+			     CD_N_COLUMNS : CD_N_ROWS);
+    if (inst->CGI_dataAttrs & CDA_HAS_SERIES_TITLES) {
+	count--;
+    }
+    UnlockDataBlock(mh);
+    return count;
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_CATEGORY_COUNT
+{
+    return ChartGroupGetCategoryCount(oself);
+}
+
+/*
+ * ChartGroupGetValue: FALSE and the number on the FP stack, or TRUE if
+ * the entry is no number.
+ */
+static Boolean
+ChartGroupGetValue(optr group, byte series, word category)
+{
+    MemHandle mh;
+    byte *data;
+    word entry;
+    FloatNum num;
+    Boolean none = TRUE;
+
+    ECCheckChartGroupDSDI(group);
+    data = LockDataBlock(OptrToHandle(group), &mh);
+    if (GetSeriesCategoryEntry(group, data,
+			       ChartGroupInstOf(group)->CGI_dataAttrs,
+			       series, category, &entry) == CDCT_NUMBER) {
+	ChartDataGetFloat(data, entry, &num);
+	FloatPushNumber(&num);
+	none = FALSE;
+    }
+    UnlockDataBlock(mh);
+    return none;
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_VALUE
+{
+    return ChartGroupGetValue(oself, series, category);
+}
+
+/*
+ * ChartGroupFormatDataEntry: the entry (adjusted for titles by the
+ * caller) as text: a number formatted, a text (up to
+ * MAX_CHART_TEXT_LENGTH characters), or empty.
+ */
+void
+ChartGroupFormatDataEntry(optr group, byte series, word category,
+			  TCHAR *buffer)
+{
+    MemHandle mh;
+    byte *data;
+    word entry;
+    FloatNum num;
+    word count;
+    TCHAR c;
+
+    data = LockDataBlock(OptrToHandle(group), &mh);
+    switch (GetDataEntry(data, DerefChartGroup(group)->CGI_dataAttrs,
+			 series, category, &entry)) {
+	case CDCT_NUMBER:
+	    ChartDataGetFloat(data, entry, &num);
+	    (void) FloatFloatToAscii_StdFormat(buffer, &num,
+					       FFAF_FROM_ADDR |
+					       FFAF_NO_TRAIL_ZEROS |
+					       FFAF_USE_COMMAS,
+					       DECIMAL_PRECISION,
+					       DECIMAL_PRECISION);
+	    break;
+	case CDCT_TEXT:
+	    /* only the first 255 chars (the asm's loopnz) */
+	    count = MAX_CHART_TEXT_LENGTH;
+	    do {
+		c = ChartDataGetChar(data, entry);
+		entry = (word) (entry + sizeof(TCHAR));
+		*buffer++ = c;
+		count--;
+	    } while (count != 0 && c != 0);
+	    *buffer = 0;			/* force terminate */
+	    break;
+	case CDCT_EMPTY:
+	    *buffer = 0;
+	    break;
+    }
+    UnlockDataBlock(mh);
+}
+
+/*
+ * ChartGroupGetSeriesTitle: the series' title, or "Series <n>" if the
+ * data has none.  (The asm used cl of the series.)
+ */
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_SERIES_TITLE
+{
+    ChartDataAttributes attrs = pself->CGI_dataAttrs;
+    byte s = (byte) series;
+    word size;
+
+    if (!(attrs & CDA_HAS_SERIES_TITLES)) {
+	size = UtilCopyStringResource(@StringSeriesName, buffer);
+	(void) UtilHex32ToAscii(buffer + size / sizeof(TCHAR),
+				(dword) (word) (s + 1),
+				UHTAF_NULL_TERMINATE);
+	return;
+    }
+    if (attrs & CDA_HAS_CATEGORY_TITLES) {
+	s++;
+    }
+    ChartGroupFormatDataEntry(oself, s, 0, buffer);
+}
+
+/* ChartGroupGetCategoryTitle: the category's title, or empty */
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_CATEGORY_TITLE
+{
+    ChartDataAttributes attrs = pself->CGI_dataAttrs;
+
+    if (!(attrs & CDA_HAS_CATEGORY_TITLES)) {
+	*buffer = 0;
+	return;
+    }
+    if (attrs & CDA_HAS_SERIES_TITLES) {
+	category++;
+    }
+    ChartGroupFormatDataEntry(oself, 0, category, buffer);
+}
+
+/***********************************************************************
+ *		Maximum and minimum
+ ***********************************************************************/
+
+/*
+ * ChartGroupGetRangeMaxMin: FALSE and max, min pushed (max first), or
+ * TRUE: no number in the range.
+ */
+static Boolean
+ChartGroupGetRangeMaxMin(optr group, byte firstSeries, byte lastSeries,
+			 word firstCategory, word lastCategory)
+{
+    DataEnumVars locals;
+
+    locals.DEV_firstSeries = firstSeries;
+    locals.DEV_lastSeries = lastSeries;
+    locals.DEV_firstCategory = firstCategory;
+    locals.DEV_lastCategory = lastCategory;
+    locals.DEV_enumFlags = 0;
+
+    /* the first number in the range (it may be empty) */
+    locals.DEV_callback = GetFirstNumber;
+    if (!DataBlockEnum(group, &locals)) {
+	return TRUE;
+    }
+    FloatDup();				/* FP: first first */
+    locals.DEV_callback = ComputeMax;
+    (void) DataBlockEnum(group, &locals);
+    FloatSwap();			/* FP: max first */
+    locals.DEV_callback = ComputeMin;
+    (void) DataBlockEnum(group, &locals);	/* FP: max min */
+    return FALSE;
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_RANGE_MAX_MIN
+{
+    return ChartGroupGetRangeMaxMin(oself, firstSeries, lastSeries,
+				    firstCategory, lastCategory);
+}
+
+/* ChartGroupGetSeriesMaxMin: over all categories */
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_SERIES_MAX_MIN
+{
+    return ChartGroupGetRangeMaxMin(oself, firstSeries, lastSeries, 0,
+				    MAX_CATEGORY_COUNT);
+}
+
+@extern method ChartGroupClass, MSG_CHART_GROUP_GET_DATA_ATTRIBUTES
+{
+    return pself->CGI_dataAttrs;
+}

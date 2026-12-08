@@ -1,0 +1,383 @@
+/*
+ * cobjectMultiple.goc -- after cobjectMultiple.asm: ChartObjectMultiple-
+ * Class, a chart object with arrays of grobjs (chunk arrays of 8-byte
+ * optrs in the chart block, their chunk handles in the instance at the
+ * offset a ChartObjectMultipleType gives), one at a time in COI_grobj
+ * while it is made; their relocation.
+ */
+@include "chartInt.goh"
+
+/* the goc -cg parameters of MSG_CHART_OBJECT_SEND_TO_GROBJ */
+typedef struct {
+    Message		STGP_message;
+    HandleUpdateMode	STGP_hum;
+} SendToGrObjData;
+
+/***********************************************************************
+ *		GetGrObjArray
+ ***********************************************************************
+ * The array of the object (0: none).
+ */
+static ChunkHandle
+GetGrObjArray(optr oself, ChartObjectMultipleType type)
+{
+    return *ChartObjectFieldPtr(oself, ChunkHandle, type);
+}
+
+/***********************************************************************
+ *		GetElementOffset
+ ***********************************************************************
+ * The element n of the array (created if there is none), and TRUE
+ * (carry) if there is no element n: then *element is the last one, as
+ * ChunkArrayElementToPtr gives it.  May move the chart block.
+ */
+static Boolean
+GetElementOffset(optr oself, ChartObjectMultipleType type, word n,
+		 optr *array, optr **element)
+{
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle a;
+
+    a = GetGrObjArray(oself, type);
+    if (a == 0) {
+	/* not found: create it */
+	a = ChunkArrayCreate(block, sizeof(optr), 0, 0);
+	*ChartObjectFieldPtr(oself, ChunkHandle, type) = a;
+	ObjMarkDirty(oself);
+    }
+    *array = ConstructOptr(block, a);
+    *element = ChunkArrayElementToPtr(*array, n, NULL);
+    return n >= ChunkArrayGetCount(*array);
+}
+
+/***********************************************************************
+ *		FreeGrObjCB
+ ***********************************************************************/
+static Boolean
+FreeGrObjCB(void *element, void *enumData)
+{
+    (void) enumData;
+    UtilClearGrObj(*(optr *) element);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ChartObjectMultipleClearAllGrObjes
+ ***********************************************************************/
+@extern method ChartObjectMultipleClass, MSG_CHART_OBJECT_CLEAR_ALL_GROBJES
+{
+    (void) pself;
+    ChartObjectFreeGrObjArray(oself, COMT_FIRST_ARRAY);
+    ChartObjectFreeGrObjArray(oself, COMT_SECOND_ARRAY);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ChartObjectFreeGrObjArray
+ ***********************************************************************
+ * All grobjs of the array freed, and the array (COS_UPDATING set
+ * meanwhile).
+ */
+void
+ChartObjectFreeGrObjArray(optr oself, ChartObjectMultipleType type)
+{
+    ChartObjectInstance *inst = DerefChartObject(oself);
+    ChunkHandle *field;
+    ChunkHandle a;
+
+    inst->COI_state |= COS_UPDATING;
+    /* COI_grobj should be null */
+    EC_ERROR_IF(OptrToChunk(inst->COI_grobj) != 0,
+		GROBJ_FIELD_FOR_MULTIPLE_OBJECT_NOT_NULL);
+    field = ChartObjectFieldPtr(oself, ChunkHandle, type);
+    a = *field;
+    *field = 0;
+    if (a != 0) {
+	(void) ChunkArrayEnumHandles(OptrToHandle(oself), a, NULL,
+				     FreeGrObjCB);
+	LMemFreeHandles(OptrToHandle(oself), a);
+    }
+    ChartObjectInstOf(oself)->COI_state &= ~COS_UPDATING;
+}
+
+/***********************************************************************
+ *		ChartObjectMultipleFindGrObjByNumber
+ ***********************************************************************
+ * Element n of the array.  If there is none, one is appended (the
+ * caller should always be just one element short, as everything goes
+ * in sequence) and NullOptr returned.
+ */
+optr
+ChartObjectMultipleFindGrObjByNumber(optr oself, ChartObjectMultipleType type,
+				     word n)
+{
+    optr array;
+    optr *element;
+    optr g;
+
+    ECCheckChartObjectDSSI(oself);
+    if (GetElementOffset(oself, type, n, &array, &element)) {
+	element = ChunkArrayAppend(array, 0);
+	memset(element, 0, sizeof(optr));
+    }
+    memcpy(&g, element, sizeof(g));
+    return g;
+}
+
+/***********************************************************************
+ *		ChartObjectMultipleGetGrObj
+ ***********************************************************************
+ * COI_grobj = element n (the array grows if needed).
+ */
+void
+ChartObjectMultipleGetGrObj(optr oself, ChartObjectMultipleType type, word n)
+{
+    optr g;
+
+    g = ChartObjectMultipleFindGrObjByNumber(oself, type, n);
+    DerefChartObject(oself)->COI_grobj = g;
+}
+
+/***********************************************************************
+ *		ChartObjectMultipleSetGrObj
+ ***********************************************************************
+ * Element n = COI_grobj, which is cleared.
+ */
+void
+ChartObjectMultipleSetGrObj(optr oself, ChartObjectMultipleType type, word n)
+{
+    ChartObjectInstance *inst;
+    optr array;
+    optr *element;
+    optr g;
+    Boolean missing;
+
+    ECCheckChartObjectDSSI(oself);
+    ObjMarkDirty(oself);
+    inst = DerefChartObject(oself);
+    g = inst->COI_grobj;
+    /* nuke it so we can keep things orderly */
+    inst->COI_grobj = NullOptr;
+    missing = GetElementOffset(oself, type, n, &array, &element);
+    EC_ERROR_IF(missing, INVALID_ELEMENT_NUMBER);
+    (void) missing;
+    /* (non-EC, the asm wrote over the last element; not into an empty
+     * array, which has none) */
+    if (ChunkArrayGetCount(array) != 0)
+	memcpy(element, &g, sizeof(g));
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECCheckChartObjectMultipleDSSI
+ ***********************************************************************
+ * (No caller, as in the asm.)
+ */
+void ECCheckChartObjectMultipleDSSI(optr o);
+void
+ECCheckChartObjectMultipleDSSI(optr o)
+{
+    EC_ERROR_IF(!ObjIsObjectInClass(o, &ChartObjectMultipleClass),
+		DS_SI_WRONG_CLASS);
+}
+#endif
+
+/***********************************************************************
+ *		RelocateCB, UnRelocateCB
+ ***********************************************************************
+ * The handle of an optr of the array (enumData: the chart block).
+ */
+static Boolean
+RelocateCB(void *element, void *enumData)
+{
+    optr o;
+    Handle h;
+
+    memcpy(&o, element, sizeof(o));
+    h = OptrToHandle(o);
+    (void) ObjDoRelocation(RELOC_RELOC_HANDLE, *(MemHandle *) enumData,
+			   &h, &h);
+    o = ConstructOptr(h, OptrToChunk(o));
+    memcpy(element, &o, sizeof(o));
+    return FALSE;
+}
+
+static Boolean
+UnRelocateCB(void *element, void *enumData)
+{
+    optr o;
+    Handle h;
+
+    memcpy(&o, element, sizeof(o));
+    h = OptrToHandle(o);
+    (void) ObjDoUnRelocation(RELOC_RELOC_HANDLE, *(MemHandle *) enumData,
+			     &h, &h);
+    o = ConstructOptr(h, OptrToChunk(o));
+    memcpy(element, &o, sizeof(o));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		EnumCommon
+ ***********************************************************************
+ * ChunkArrayEnum over the array, if any (no class check: the relocation
+ * routines get here with the class pointer unrelocated).
+ */
+static Boolean
+EnumCommon(optr oself, ChartObjectMultipleType type, void *enumData,
+	   Boolean (*callback)(void *element, void *enumData))
+{
+    ChunkHandle a = GetGrObjArray(oself, type);
+
+    if (a == 0)
+	return FALSE;
+    return ChunkArrayEnumHandles(OptrToHandle(oself), a, enumData,
+				 callback);
+}
+
+/***********************************************************************
+ *		ChartObjectMultipleRelocate
+ ***********************************************************************/
+@extern method ChartObjectMultipleClass, _reloc
+{
+    Boolean relocate = (message == MSG_META_RELOCATE);
+
+    (void) vmRelocType;
+    ChartObjectRelocOrUnRelocArray(oself, COMT_FIRST_ARRAY, relocate);
+    ChartObjectRelocOrUnRelocArray(oself, COMT_SECOND_ARRAY, relocate);
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		ChartObjectRelocOrUnRelocArray
+ ***********************************************************************/
+void
+ChartObjectRelocOrUnRelocArray(optr oself, ChartObjectMultipleType type,
+			       Boolean relocate)
+{
+    MemHandle block = OptrToHandle(oself);
+
+    (void) EnumCommon(oself, type, &block,
+		      relocate ? RelocateCB : UnRelocateCB);
+}
+
+/***********************************************************************
+ *		ChartObjectArrayEnum
+ ***********************************************************************
+ * The callback for each optr of the array; the array is not created if
+ * there is none.
+ */
+typedef struct {
+    ChartObjectArrayEnumCallback	*AED_callback;
+    void				*AED_data;
+} ArrayEnumData;
+
+static Boolean
+ArrayEnumCB(void *element, void *enumData)
+{
+    ArrayEnumData *d = enumData;
+
+    return d->AED_callback((optr *) element, d->AED_data);
+}
+
+Boolean
+ChartObjectArrayEnum(optr oself, ChartObjectMultipleType type,
+		     ChartObjectArrayEnumCallback *callback, void *cbData)
+{
+    ArrayEnumData d;
+
+    ECCheckChartObjectDSSI(oself);
+    d.AED_callback = callback;
+    d.AED_data = cbData;
+    return EnumCommon(oself, type, &d, ArrayEnumCB);
+}
+
+/***********************************************************************
+ *		ChartObjectRemoveExtraGrObjs
+ ***********************************************************************
+ * The grobjs of the elements from count on freed and the elements
+ * deleted; count 0 frees the array entirely.
+ */
+void
+ChartObjectRemoveExtraGrObjs(optr oself, ChartObjectMultipleType type,
+			     word count)
+{
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle a;
+
+    ECCheckChartObjectDSSI(oself);
+    if (count == 0) {
+	ChartObjectFreeGrObjArray(oself, type);
+	return;
+    }
+    ChartObjectSetState(oself, COS_UPDATING, 0);
+    a = GetGrObjArray(oself, type);
+    /* (the asm compared the counts signed) */
+    if (a != 0 &&
+	(sword) ChunkArrayGetCountHandles(block, a) > (sword) count) {
+	(void) ChunkArrayEnumRangeHandles(block, a, count, (word) -1, NULL,
+					  FreeGrObjCB);
+	ChunkArrayDeleteRange(ConstructOptr(block, a), count, (word) -1);
+    }
+    ChartObjectSetState(oself, 0, COS_UPDATING);
+}
+
+/***********************************************************************
+ *		ChartObjectMultipleSendToGrObj
+ ***********************************************************************
+ * The message (with hum, interface note 7) sent to the grobjs of both
+ * arrays, then the superclass (COI_grobj).
+ */
+static Boolean
+ChartObjectMultipleSendToGrObjCB(optr *grobj, void *cbData)
+{
+    const SendToGrObjData *d = cbData;
+    optr g;
+
+    memcpy(&g, grobj, sizeof(g));
+    /* (a cleared element: ObjMessage to handle 0 did nothing) */
+    if (OptrToHandle(g) != NullHandle)
+	CObjMessageP(MF_FIXUP_DS, g, d->STGP_message, &d->STGP_hum,
+		     sizeof(d->STGP_hum), NULL, 0);
+    return FALSE;
+}
+
+@extern method ChartObjectMultipleClass, MSG_CHART_OBJECT_SEND_TO_GROBJ
+{
+    SendToGrObjData d;
+
+    (void) pself;
+    d.STGP_message = msg;
+    d.STGP_hum = hum;
+    (void) ChartObjectArrayEnum(oself, COMT_PICTURE,
+				ChartObjectMultipleSendToGrObjCB, &d);
+    (void) ChartObjectArrayEnum(oself, COMT_TEXT,
+				ChartObjectMultipleSendToGrObjCB, &d);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ChartObjectMultipleClearGrObj
+ ***********************************************************************
+ * The grobj of element n freed and a null optr stored back.
+ */
+void
+ChartObjectMultipleClearGrObj(optr oself, ChartObjectMultipleType type,
+			      word n)
+{
+    ChartObjectInstance *inst;
+    optr g;
+
+    /* fetch the grobj from the array */
+    ChartObjectMultipleGetGrObj(oself, type, n);
+    /* clear it out, and nuke the grobj */
+    inst = DerefChartObject(oself);
+    g = inst->COI_grobj;
+    inst->COI_grobj = NullOptr;
+    UtilClearGrObj(g);
+    /* store the null optr back in the array */
+    ChartObjectMultipleSetGrObj(oself, type, n);
+}
+
+/* (ChartObjectMultipleGetTopGrObjPosition was "if 0" in the asm: the
+ * subclasses use COI_grobj) */

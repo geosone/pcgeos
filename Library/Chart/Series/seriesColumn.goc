@@ -1,0 +1,402 @@
+/*
+ * seriesColumn.goc -- after seriesColumn.asm: ColumnClass and BarClass,
+ * the series of column and bar charts: a rectangle per category (the
+ * COMT_PICTURE array) and its value label (COMT_TEXT), the column's
+ * position from the category axis' position and the ColumnVars widths
+ * on the FP stack, and the selection of all rectangles of a series.
+ */
+@include "chartInt.goh"
+
+static SeriesDrawCallback ColumnRealizeCB;
+static SeriesDrawCallback BarRealizeCB;
+static void ColumnBarRealizeCommon(optr oself, SeriesDrawLocalVars *locals);
+static void SelectOrUnselectGrObjArray(optr oself, Boolean select,
+				       optr skip);
+
+/***********************************************************************
+ *		ColumnRealize, BarRealize, ColumnBarRealizeCommon
+ ***********************************************************************
+ * MSG_CHART_OBJECT_REALIZE: a rectangle (and a value label) per
+ * category.  SERIOUS HACK (as the asm): Bar calls ColumnClass'
+ * superclass too.
+ */
+@extern method ColumnClass, MSG_CHART_OBJECT_REALIZE
+{
+    (void) pself;
+    locals->SDLV_callback = ColumnRealizeCB;
+    ColumnBarRealizeCommon(oself, locals);
+    @callsuper();
+}
+
+@extern method BarClass, MSG_CHART_OBJECT_REALIZE
+{
+    (void) pself;
+    locals->SDLV_callback = BarRealizeCB;
+    ColumnBarRealizeCommon(oself, locals);
+    @callsuper oself::ColumnClass::MSG_CHART_OBJECT_REALIZE(type, variation,
+							     flags, locals);
+}
+
+static void
+ColumnBarRealizeCommon(optr oself, SeriesDrawLocalVars *locals)
+{
+    /* draw each category */
+    SeriesDrawEachCategory(oself, locals->SDLV_seriesNum, locals);
+
+    /* nuke extra grobjs if necessary */
+    ChartObjectRemoveExtraGrObjs(oself, COMT_PICTURE,
+				 locals->SDLV_categoryCount);
+    ChartObjectRemoveExtraGrObjs(oself, COMT_TEXT,
+				 locals->SDLV_categoryCount);
+    locals->SDLV_seriesNum++;
+}
+
+/***********************************************************************
+ *		ColumnBarGetValuePosition
+ ***********************************************************************
+ * The value position; no value: the category's grobjs go, TRUE.
+ */
+static Boolean
+ColumnBarGetValuePosition(optr oself, byte seriesNum, word category,
+			  SeriesDrawLocalVars *locals, sword *position)
+{
+    if (!SeriesGetValuePosition(oself, seriesNum, category, locals,
+				position))
+	return FALSE;
+
+    /* nuke the grobj(es) */
+    ChartObjectMultipleClearGrObj(oself, COMT_PICTURE,
+				  locals->SDLV_categoryNum);
+    if (locals->SDLV_flags & CF_VALUES)
+	ChartObjectMultipleClearGrObj(oself, COMT_TEXT,
+				      locals->SDLV_categoryNum);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MultiplySeriesNumByWidth
+ ***********************************************************************
+ * Push seriesNum * (series width - overlap).
+ */
+static void
+MultiplySeriesNumByWidth(SeriesDrawLocalVars *locals)
+{
+    ColumnVars *cv = &locals->SDLV_typeSpecific.TSV_column;
+
+    FloatWordToFloat((word) (sword) (sbyte) locals->SDLV_seriesNum);
+    FloatPushNumber(&cv->CV_seriesWidth);
+    FloatPushNumber(&cv->CV_overlap);
+    FloatSub();
+    FloatMultiply();
+}
+
+/***********************************************************************
+ *		ColumnGetPosition
+ ***********************************************************************
+ * The left and right edge of the column of the category.
+ */
+static void
+ColumnGetPosition(optr oself, word category, SeriesDrawLocalVars *locals,
+		  sword *left, sword *right)
+{
+    ColumnVars *cv = &locals->SDLV_typeSpecific.TSV_column;
+    sdword d;
+
+    /* get category position (left edge) */
+    @call ConstructOptr(OptrToHandle(oself), locals->SDLV_categoryAxis)::
+	MSG_CATEGORY_AXIS_GET_CATEGORY_POSITION(category);
+    FloatPushNumber(&cv->CV_width);
+    FloatDivide2();
+    FloatSub();				/* FP: left edge */
+
+    if (!(locals->SDLV_flags & CF_STACKED)) {
+	/* add series number * series width to the position */
+	MultiplySeriesNumByWidth(locals);
+	FloatAdd();
+    }
+    FloatDup();
+    FloatPushNumber(&cv->CV_seriesWidth);
+    FloatAdd();
+    d = FloatFloatToDword();
+    EC_ERROR_IF((word) (d >> 16) != 0, EXPECTED_ZERO_VALUE);
+    *right = (sword) (word) d;		/* right edge */
+    d = FloatFloatToDword();
+    EC_ERROR_IF((word) (d >> 16) != 0, EXPECTED_ZERO_VALUE);
+    *left = (sword) (word) d;		/* left edge */
+}
+
+/***********************************************************************
+ *		BarGetPosition
+ ***********************************************************************
+ * The bottom and top edge of the bar of the category.
+ */
+static void
+BarGetPosition(optr oself, word category, SeriesDrawLocalVars *locals,
+	       sword *bottom, sword *top)
+{
+    ColumnVars *cv = &locals->SDLV_typeSpecific.TSV_column;
+    sdword d;
+
+    /* get category position (edge): the middle (top/bottom) */
+    FloatWordToFloat((word) SeriesGetCategoryPosition(oself, category,
+						      locals));
+    FloatPushNumber(&cv->CV_width);
+    FloatDivide2();
+    FloatAdd();
+
+    if (!(locals->SDLV_flags & CF_STACKED)) {
+	/* subtract series number * series width from the position */
+	MultiplySeriesNumByWidth(locals);
+	FloatSub();
+    }
+    FloatDup();
+    FloatPushNumber(&cv->CV_seriesWidth);
+    FloatSub();
+    d = FloatFloatToDword();
+    EC_ERROR_IF((word) (d >> 16) != 0, EXPECTED_ZERO_VALUE);
+    *top = (sword) (word) d;
+    /* (the asm did not check the bottom's high word) */
+    *bottom = (sword) (word) FloatFloatToDword();
+}
+
+/***********************************************************************
+ *		SeriesSetGrObjRectangle
+ ***********************************************************************
+ * The rectangle grobj of the current category (COMT_PICTURE) from
+ * (x1, y1) to (x2, y2), filled with the series' area attributes.
+ */
+static void
+SeriesSetGrObjRectangle(optr oself, SeriesDrawLocalVars *locals,
+			sword x1, sword y1, sword x2, sword y2)
+{
+    CreateRectParams p;
+    Color color;
+    SystemDrawMask mask;
+    sword t;
+
+    if (x1 > x2) {
+	t = x1; x1 = x2; x2 = t;
+    }
+    if (y1 > y2) {
+	t = y1; y1 = y2; y2 = t;
+    }
+    memset(&p, 0, sizeof(p));
+    SeriesSetCreateGrObjParams(&p.CRP_common, locals);
+    p.CRP_common.CGOP_flags |= CGOF_AREA_MASK | CGOF_AREA_COLOR;
+    p.CRP_common.CGOP_position.P_x = x1;
+    p.CRP_common.CGOP_position.P_y = y1;
+
+    /* calculate size */
+    p.CRP_common.CGOP_size.P_x = (sword) (word) (x2 - x1);
+    p.CRP_common.CGOP_size.P_y = (sword) (word) (y2 - y1);
+
+    SeriesGetAreaAttributes(locals, &color, &mask);
+    p.CRP_common.CGOP_areaColor = color;
+    p.CRP_common.CGOP_areaMask = mask;
+
+    /* set move/resize locks */
+    p.CRP_common.CGOP_locks = STANDARD_CHART_GROBJ_LOCKS;
+
+    ChartObjectMultipleGetGrObj(oself, COMT_PICTURE,
+				locals->SDLV_categoryNum);
+    ChartObjectCreateOrUpdateRectangle(oself, &p);
+    ChartObjectMultipleSetGrObj(oself, COMT_PICTURE,
+				locals->SDLV_categoryNum);
+}
+
+/***********************************************************************
+ *		DrawColumnOrBarValue
+ ***********************************************************************
+ * The value label of the current category (COMT_TEXT) at (x, y).
+ */
+static void
+DrawColumnOrBarValue(optr oself, SeriesDrawLocalVars *locals, sword x,
+		     sword y, TextAnchorType anchor)
+{
+    /* convert the value to text */
+    SeriesGetValueText(oself, locals);
+    ChartObjectMultipleGetGrObj(oself, COMT_TEXT, locals->SDLV_categoryNum);
+    SeriesCreateOrUpdateText(oself, locals, x, y, anchor);
+    ChartObjectMultipleSetGrObj(oself, COMT_TEXT, locals->SDLV_categoryNum);
+}
+
+/***********************************************************************
+ *		ColumnRealizeCB
+ ***********************************************************************
+ * SDLV_callback of columns: the rectangle from the zero position to the
+ * value, the value label above it (below for negative columns).
+ */
+static void
+ColumnRealizeCB(optr series, byte seriesNum, word category,
+		SeriesDrawLocalVars *locals)
+{
+    sword value, zero, left, right, x, y;
+    TextAnchorType anchor;
+
+    /* get the top position */
+    if (ColumnBarGetValuePosition(series, seriesNum, category, locals,
+				  &value))
+	return;
+    zero = SeriesGetZeroPosition(series, seriesNum, category, locals);
+    ColumnGetPosition(series, category, locals, &left, &right);
+    SeriesSetGrObjRectangle(series, locals, left, value, right, zero);
+
+    if (!(locals->SDLV_flags & CF_VALUES))
+	return;
+    /*
+     * Value label on top of (or below) the value position, as the
+     * value position is above or below the zero position.
+     */
+    y = value;
+    x = (sword) ((word) (left + right) >> 1);
+    if (value < zero) {
+	anchor = TAT_BOTTOM;
+    } else {
+	/* text is below the column */
+	y = (sword) (word) (y + COLUMN_VALUE_LABEL_MARGIN);
+	anchor = TAT_TOP;
+    }
+    DrawColumnOrBarValue(series, locals, x, y, anchor);
+}
+
+/***********************************************************************
+ *		BarRealizeCB
+ ***********************************************************************
+ * SDLV_callback of bars: the rectangle from the zero position to the
+ * value, the value label right of it (left for negative bars).
+ */
+static void
+BarRealizeCB(optr series, byte seriesNum, word category,
+	     SeriesDrawLocalVars *locals)
+{
+    sword value, zero, bottom, top, x, y;
+    TextAnchorType anchor;
+
+    (void) seriesNum;
+    seriesNum = locals->SDLV_seriesNum;
+    if (ColumnBarGetValuePosition(series, seriesNum, category, locals,
+				  &value))
+	return;
+    zero = SeriesGetZeroPosition(series, seriesNum, category, locals);
+    BarGetPosition(series, category, locals, &bottom, &top);
+    SeriesSetGrObjRectangle(series, locals, value, bottom, zero, top);
+
+    if (!(locals->SDLV_flags & CF_VALUES))
+	return;
+    /*
+     * Value label right of the value position if that is right of the
+     * zero position, else left of it.
+     */
+    if (value > zero) {
+	x = (sword) (word) (value + BAR_VALUE_LABEL_MARGIN);
+	anchor = TAT_LEFT;
+    } else {
+	x = (sword) (word) (value - BAR_VALUE_LABEL_MARGIN);
+	anchor = TAT_RIGHT;
+    }
+    /* the midpoint of top/bottom */
+    y = (sword) ((word) (bottom + top) >> 1);
+    DrawColumnOrBarValue(series, locals, x, y, anchor);
+}
+
+/***********************************************************************
+ *		ColumnGrObjSelected
+ ***********************************************************************
+ * MSG_CHART_OBJECT_GROBJ_SELECTED, _UNSELECTED: unless it is the value
+ * label (a text guardian) or we are updating, tell the legend and
+ * select / unselect all rectangles of the series.
+ */
+@extern method ColumnClass, MSG_CHART_OBJECT_GROBJ_SELECTED,
+		MSG_CHART_OBJECT_GROBJ_UNSELECTED
+{
+    word number;
+    optr legend;
+    Boolean selected = (message == MSG_CHART_OBJECT_GROBJ_SELECTED);
+
+    /* the object becoming selected is a text guardian: ignore it */
+    if (!@call grobj::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass)) {
+	if (!(ChartObjectInstOf(oself)->COI_state & COS_UPDATING)) {
+	    ChartObjectInstOf(oself)->COI_state |= COS_UPDATING;
+	    number = SeriesGetSeriesNumber(oself);
+	    legend = UtilGetLegendOD(OptrToHandle(oself));
+	    if (legend) {
+		if (selected)
+		    @call legend::MSG_CHART_OBJECT_SELECT(number);
+		else
+		    @call legend::MSG_CHART_OBJECT_UNSELECT(number);
+	    }
+	    SelectOrUnselectGrObjArray(oself, selected, grobj);
+	    ChartObjectInstOf(oself)->COI_state &= ~COS_UPDATING;
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ColumnSelect
+ ***********************************************************************
+ * MSG_CHART_OBJECT_SELECT, _UNSELECT: select / unselect all rectangles
+ * of the series.
+ */
+@extern method ColumnClass, MSG_CHART_OBJECT_SELECT,
+		MSG_CHART_OBJECT_UNSELECT
+{
+    (void) number;
+    EC_ERROR_IF(pself->COI_state & COS_UPDATING, ILLEGAL_STATE);
+    pself->COI_state |= COS_UPDATING;
+    /* don't skip any grobjs */
+    SelectOrUnselectGrObjArray(oself, message == MSG_CHART_OBJECT_SELECT,
+			       NullOptr);
+    ChartObjectInstOf(oself)->COI_state &= ~COS_UPDATING;
+}
+
+/***********************************************************************
+ *		SelectOrUnselectGrObjArray, CallGrObjCB
+ ***********************************************************************
+ * MSG_GO_BECOME_SELECTED (HUM_NOW) / MSG_GO_BECOME_UNSELECTED to the
+ * rectangles, but not to skip (the one that started it all).
+ */
+typedef struct {
+    Boolean	CGCD_select;
+    optr	CGCD_skip;
+} CallGrObjData;
+
+static Boolean
+CallGrObjCB(optr *grobj, void *cbData)
+{
+    CallGrObjData *d = cbData;
+    optr o = *grobj;
+
+    /*
+     * Don't select the object that started all the trouble in the
+     * first place.
+     */
+    if (o == d->CGCD_skip)
+	return FALSE;
+    if (d->CGCD_select)
+	@send o::MSG_GO_BECOME_SELECTED(HUM_NOW);
+    else
+	@send o::MSG_GO_BECOME_UNSELECTED();
+    return FALSE;
+}
+
+static void
+SelectOrUnselectGrObjArray(optr oself, Boolean select, optr skip)
+{
+    CallGrObjData d;
+
+    d.CGCD_select = select;
+    d.CGCD_skip = skip;
+    (void) ChartObjectArrayEnum(oself, COMT_PICTURE, CallGrObjCB, &d);
+}
+
+/***********************************************************************
+ *		ColumnFindGrObj
+ ***********************************************************************
+ * MSG_CHART_OBJECT_FIND_GROBJ: the first rectangle.
+ */
+@extern method ColumnClass, MSG_CHART_OBJECT_FIND_GROBJ
+{
+    (void) pself;
+    return ChartObjectMultipleFindGrObjByNumber(oself, COMT_PICTURE, 0);
+}

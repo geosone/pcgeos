@@ -1,0 +1,418 @@
+/*
+ * axisRealize.goc -- after axisRealize.asm: realizing an axis: its
+ * group, the picture (the axis line and the ticks, a gstring), the
+ * label texts, and the grid lines; the tick enumeration they use.
+ *
+ * TickEnum calls TEV_callback for each tick with the tick number and
+ * its position (the asm's cx and ax; see the callback's type in
+ * chartInt.goh).  The spider chart ones are not built.
+ */
+@include "chartInt.goh"
+#include <stddef.h>
+
+static void AxisSetGroupInfo(optr axis, CreateGrObjParams *params);
+static void AxisDrawLine(optr axis, GStateHandle gstate);
+static void AxisDrawTicks(optr axis, GStateHandle gstate);
+static TickEnumCallback DrawTicksCB;
+static void AxisDrawTickLabels(optr axis);
+static TickEnumCallback AxisDrawTickLabelCB;
+static void TickEnum(optr axis, TickEnumVars *locals);
+static void TickEnumCommon(optr axis, TickEnumVars *locals,
+			   word unitOffset);
+static Boolean CheckToSkipMinorTick(TickEnumVars *locals);
+static TickEnumCallback DrawGridLinesCB;
+
+/* the ECMakeSureZero on the high word of FloatFloatToDword's result */
+#define ECCheckHighWordZero(d) \
+	EC_ERROR_IF(((dword) (d) >> 16) != 0, EXPECTED_ZERO_VALUE)
+
+/*
+ * MSG_CHART_OBJECT_REALIZE: the group (it cannot be ungrouped), the
+ * picture with the line and the ticks in it, the labels; then the
+ * superclass.
+ */
+@extern method AxisClass, MSG_CHART_OBJECT_REALIZE
+{
+    CreateGrObjParams cgp;
+    CreateGStringParams cgsp;
+    GStateHandle gstate;
+    VMBlockHandle vmBlock;
+
+    ECCheckAxisDSSI(oself);
+
+    /* the group */
+    memset(&cgp, 0, sizeof(cgp));
+    cgp.CGOP_flags = 0;
+    pself = AxisInstOf(oself);
+    cgp.CGOP_position = pself->COI_position;
+    cgp.CGOP_size = pself->COI_size;
+    cgp.CGOP_locks = STANDARD_CHART_GROBJ_LOCKS | GOL_UNGROUP;
+    pself->COI_grobj = pself->AI_group;
+    ChartObjectCreateOrUpdateGroup(oself, &cgp);
+    pself = (AxisInstance *) DerefChartObject(oself);
+    pself->AI_group = pself->COI_grobj;
+
+    /* the picture: a gstring with the line and the ticks */
+    ChartObjectMultipleGetGrObj(oself, COMT_PICTURE, 0);
+    gstate = ChartObjectCreateGString(oself, &vmBlock);
+    AxisDrawLine(oself, gstate);
+    AxisDrawTicks(oself, gstate);
+    memset(&cgsp, 0, sizeof(cgsp));
+    cgsp.CGSP_common.CGOP_flags = CGOF_ADD_TO_GROUP;
+    cgsp.CGSP_gstring = gstate;
+    cgsp.CGSP_vmBlock = vmBlock;
+    AxisSetGroupInfo(oself, &cgsp.CGSP_common);
+    (void) ChartObjectCreateOrUpdateGStringGrObj(oself, &cgsp, gstate);
+    ChartObjectMultipleSetGrObj(oself, COMT_PICTURE, 0);
+
+    /* the (category or value) labels */
+    AxisDrawTickLabels(oself);
+    /* (the asm got the chart attributes here for spider charts only) */
+    @callsuper();
+}
+
+/*
+ * AxisSetGroupInfo: the axis' group and its center into params, to add
+ * a grobj to the group.
+ */
+static void
+AxisSetGroupInfo(optr axis, CreateGrObjParams *params)
+{
+    AxisInstance *p = (AxisInstance *) DerefChartObject(axis);
+
+    params->CGOP_group = p->AI_group;
+    params->CGOP_groupCenter.P_x = (sword) (((word) p->COI_size.P_x >> 1) +
+					    p->COI_position.P_x);
+    params->CGOP_groupCenter.P_y = (sword) (((word) p->COI_size.P_y >> 1) +
+					    p->COI_position.P_y);
+}
+
+/*
+ * AxisDrawLine: the line along the axis (through its plot bounds).
+ */
+static void
+AxisDrawLine(optr axis, GStateHandle gstate)
+{
+    AxisInstance *p = AxisInstOf(axis);
+
+    GrDrawLine(gstate,
+	       (sword) (p->AI_plotBounds.R_left + p->COI_position.P_x),
+	       (sword) (p->AI_plotBounds.R_top + p->COI_position.P_y),
+	       (sword) (p->AI_plotBounds.R_right + p->COI_position.P_x),
+	       (sword) (p->AI_plotBounds.R_bottom + p->COI_position.P_y));
+}
+
+/*
+ * AxisDrawTicks: the ticks the tick attributes ask for (the
+ * AxisTickAttributes bits are the TickEnumFlags').
+ */
+static void
+AxisDrawTicks(optr axis, GStateHandle gstate)
+{
+    TickEnumVars locals;
+
+    memset(&locals, 0, sizeof(locals));
+    locals.TEV_gstate = gstate;
+    locals.TEV_callback = DrawTicksCB;
+    locals.TEV_flags = AxisInstOf(axis)->AI_tickAttr;
+    TickEnum(axis, &locals);
+}
+
+/*
+ * DrawTicksCB: a tick (minor ones shorter).
+ */
+static void
+DrawTicksCB(optr axis, TickEnumVars *locals, word tick, sword position)
+{
+    AxisInstance *p = AxisInstOf(axis);
+    sword ax, bx, cx, dx;
+
+    (void) tick;
+    if (p->AI_attr & AA_VERTICAL) {
+	/* vertical axis: horizontal ticks */
+	bx = dx = position;
+	cx = (sword) (p->COI_position.P_x + p->COI_size.P_x);
+	ax = (sword) (cx - AXIS_STANDARD_AXIS_WIDTH);
+	if (!(locals->TEV_flags & TEF_CURRENT_IS_MAJOR)) {
+	    ax = (sword) (ax + AXIS_LEFT_WIDTH);
+	    cx = (sword) (cx - AXIS_LEFT_WIDTH / 2);
+	}
+    } else {
+	ax = cx = position;
+	bx = p->COI_position.P_y;
+	dx = (sword) (bx + AXIS_STANDARD_AXIS_HEIGHT);
+	if (!(locals->TEV_flags & TEF_CURRENT_IS_MAJOR)) {
+	    bx = (sword) (bx + AXIS_ABOVE_HEIGHT / 2);
+	    dx = (sword) (dx - AXIS_ABOVE_HEIGHT);
+	}
+    }
+    GrDrawLine(locals->TEV_gstate, ax, bx, cx, dx);
+}
+
+/*
+ * AxisDrawTickLabels: a text grobj per label (with the character and
+ * paragraph attributes of the first text grobj, or the GOAM's text
+ * centered if the axis has none yet); the texts beyond the labels are
+ * removed.
+ */
+static void
+AxisDrawTickLabels(optr axis)
+{
+    TickEnumVars locals;
+    AxisInstance *p;
+    optr text;
+    VisTextCharAttrDiffs charDiffs;
+    VisTextParaAttrDiffs paraDiffs;
+    VisTextMaxParaAttr paraAttr;
+    CreateGrObjFlags flags;
+    word count = 0;		/* no labels */
+
+    memset(&locals, 0, sizeof(locals));
+    p = (AxisInstance *) DerefChartObject(axis);
+    if (p->AI_tickAttr & ATA_LABELS) {
+	/*
+	 * The attributes of the first text object for all of them (with
+	 * none, those of the GOAM's text).
+	 */
+	locals.TEV_ctp.CTP_charAttr = &locals.TEV_charAttr;
+	locals.TEV_ctp.CTP_paraAttr = &locals.TEV_paraAttr;
+	text = @call axis::MSG_CHART_OBJECT_GET_GROBJ_TEXT();
+	(void) @call text::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &charDiffs,
+		&locals.TEV_charAttr, TEXT_ADDRESS_PAST_END, 0);
+	(void) @call text::MSG_VIS_TEXT_GET_PARA_ATTR(0, &paraDiffs,
+		&paraAttr, TEXT_ADDRESS_PAST_END, 0);
+	memcpy(&locals.TEV_paraAttr, &paraAttr, sizeof(locals.TEV_paraAttr));
+
+	/* no text objects yet (no array): centered */
+	p = (AxisInstance *) DerefChartObject(axis);
+	if (!p->COMI_array2) {
+	    locals.TEV_paraAttr.VTPA_attributes =
+		(VisTextParaAttrAttributes)
+		((locals.TEV_paraAttr.VTPA_attributes &
+		  ~VTPAA_JUSTIFICATION) |
+		 (J_CENTER << VTPAA_JUSTIFICATION_OFFSET));
+	}
+
+	/* rotated: only on a vertical category axis */
+	flags = CGOF_ADD_TO_GROUP;
+	if ((p->AI_attr & AA_VERTICAL) && !(p->AI_attr & AA_VALUE)) {
+	    flags |= CGOF_ROTATED;
+	}
+	locals.TEV_ctp.CTP_common.CGOP_flags = flags;
+	AxisSetGroupInfo(axis, &locals.TEV_ctp.CTP_common);
+	locals.TEV_callback = AxisDrawTickLabelCB;
+	locals.TEV_flags = TEF_MAJOR;
+	TickEnum(axis, &locals);
+
+	count = AxisInstOf(axis)->AI_numLabels;
+    }
+    /* remove any extras lying around */
+    ChartObjectRemoveExtraGrObjs(axis, COMT_TEXT, count);
+}
+
+/*
+ * AxisDrawTickLabelCB: the text grobj of label tick at position.
+ */
+static void
+AxisDrawTickLabelCB(optr axis, TickEnumVars *locals, word tick,
+		    sword position)
+{
+    TCHAR buffer[MAX_CHART_TEXT_LENGTH + 1];
+    AxisInstance *p;
+    sword ax = position, bx, cx, dx;
+
+    locals->TEV_ctp.CTP_text = buffer;
+    if (AxisGetLabel(axis, tick, buffer)) {
+	return;
+    }
+    ChartObjectMultipleGetGrObj(axis, COMT_TEXT, tick);
+    p = (AxisInstance *) DerefChartObject(axis);
+    if (!(p->AI_attr & AA_VERTICAL)) {
+	if (p->AI_attr & AA_VALUE) {
+	    /* horizontal value axis: centered on the tick */
+	    bx = (sword) ((word) p->AI_maxLabelSize.P_x >> 1);
+	    cx = (sword) (ax + bx);
+	    ax = (sword) (ax - bx);
+	} else {
+	    /* horizontal category axis: from the tick to the next */
+	    cx = (sword) (ax + locals->TEV_tickMajorUnit);
+	}
+	bx = (sword) (p->AI_plotBounds.R_top + AXIS_ABOVE_HEIGHT +
+		      p->COI_position.P_y);
+	dx = (sword) (bx + p->AI_maxLabelSize.P_y);
+    } else {
+	if (p->AI_attr & AA_VALUE) {
+	    /* vertical value axis: centered on the tick */
+	    bx = dx = ax;
+	    ax = (sword) ((word) p->AI_maxLabelSize.P_y >> 1);
+	    bx = (sword) (bx - ax);
+	    dx = (sword) (dx + ax);
+	} else {
+	    /* vertical category axis: from the previous tick to it */
+	    dx = ax;
+	    bx = (sword) (dx - locals->TEV_tickMajorUnit);
+	}
+	/* left of the ticks */
+	cx = (sword) (p->AI_plotBounds.R_left - AXIS_LEFT_WIDTH +
+		      p->COI_position.P_x);
+	ax = (sword) (cx - p->AI_maxLabelSize.P_x);
+    }
+    locals->TEV_ctp.CTP_common.CGOP_position.P_x = ax;
+    locals->TEV_ctp.CTP_common.CGOP_position.P_y = bx;
+    locals->TEV_ctp.CTP_common.CGOP_size.P_x = (sword) (cx - ax);
+    locals->TEV_ctp.CTP_common.CGOP_size.P_y = (sword) (dx - bx);
+    /*
+     * The usual locks, except that it CAN be grouped but CAN'T be
+     * ungrouped; and the attribute lock, which keeps grobj (line)
+     * attributes off but seems to let text attributes through (a bug,
+     * but a good bug).
+     */
+    locals->TEV_ctp.CTP_common.CGOP_locks =
+	(STANDARD_CHART_GROBJ_LOCKS & ~GOL_GROUP) | GOL_UNGROUP |
+	GOL_ATTRIBUTE;
+    locals->TEV_ctp.CTP_flags = CTF_MAX_HEIGHT | CTF_USE_CHAR_AND_PARA_ATTRS;
+    ChartObjectCreateOrUpdateText(axis, &locals->TEV_ctp);
+    ChartObjectMultipleSetGrObj(axis, COMT_TEXT, tick);
+}
+
+/*
+ * MSG_AXIS_DRAW_GRID_LINES: the grid lines the flags ask for across the
+ * related axis' plot bounds, into gstate.  (GridFlags are the
+ * TickEnumFlags for a vertical axis, shifted left by 2 for a
+ * horizontal one.)
+ */
+@extern method AxisClass, MSG_AXIS_DRAW_GRID_LINES
+{
+    TickEnumVars locals;
+
+    memset(&locals, 0, sizeof(locals));
+    if (!(pself->AI_attr & AA_VERTICAL)) {
+	flags = (GridFlags) (flags >> 2);
+    }
+    locals.TEV_flags = flags;
+    locals.TEV_gstate = gstate;
+    locals.TEV_callback = DrawGridLinesCB;
+    /* the related axis' plot bounds */
+    @call ConstructOptr(OptrToHandle(oself), pself->AI_related)::
+	MSG_AXIS_GET_PLOT_BOUNDS(&locals.TEV_relatedPlotBounds);
+    TickEnum(oself, &locals);
+}
+
+/*
+ * TickEnum: TEV_callback for the ticks TEV_flags asks for: the major
+ * ones, then the minor ones (those not on a major tick).  The caller
+ * fills in TEV_callback and TEV_flags.
+ */
+static void
+TickEnum(optr axis, TickEnumVars *locals)
+{
+    sdword d;
+
+    ECCheckAxisDSSI(axis);
+    /* the tick units as RelPositions */
+    FloatPushNumber(&AxisInstOf(axis)->AI_tickMajorUnit);
+    AxisRelValueToRelPosition(axis);
+    d = FloatFloatToDword();
+    ECCheckHighWordZero(d);
+    locals->TEV_tickMajorUnit = (word) d;
+    FloatPushNumber(&AxisInstOf(axis)->AI_tickMinorUnit);
+    AxisRelValueToRelPosition(axis);
+    d = FloatFloatToDword();
+    ECCheckHighWordZero(d);
+    locals->TEV_tickMinorUnit = (word) d;
+
+    if (locals->TEV_flags & TEF_MAJOR) {
+	locals->TEV_flags |= TEF_CURRENT_IS_MAJOR;
+	TickEnumCommon(axis, locals,
+		       (word) offsetof(AxisInstance, AI_tickMajorUnit));
+    }
+    if (locals->TEV_flags & TEF_MINOR) {
+	locals->TEV_flags &= (TickEnumFlags) ~TEF_CURRENT_IS_MAJOR;
+	TickEnumCommon(axis, locals,
+		       (word) offsetof(AxisInstance, AI_tickMinorUnit));
+    }
+}
+
+/*
+ * TickEnumCommon: the callback for each tick of the unit (the
+ * FloatNum at unitOffset in the axis' instance): AI_numLabels major
+ * ticks, or ComputeNumMinorTicks minor ones.  The callback runs at
+ * least once, as in the asm.
+ */
+static void
+TickEnumCommon(optr axis, TickEnumVars *locals, word unitOffset)
+{
+    word count, tick;
+    sdword d;
+
+    ECCheckAxisDSSI(axis);
+    count = AxisInstOf(axis)->AI_numLabels;	/* major ticks */
+    if (!(locals->TEV_flags & TEF_CURRENT_IS_MAJOR) &&
+	(locals->TEV_flags & TEF_MINOR)) {
+	count = ComputeNumMinorTicks(axis);
+    }
+    FloatPushNumber(ChartObjectFieldPtr(axis, FloatNum, unitOffset));
+    AxisRelValueToRelPosition(axis);		/* fp: incr */
+    Float0();
+    AxisRelValueToRelPosition(axis);		/* fp: incr cur */
+    tick = 0;
+    do {
+	if (!CheckToSkipMinorTick(locals)) {
+	    FloatDup();				/* fp: incr cur cur */
+	    /* (an error pops cur's copy; the asm went on regardless) */
+	    (void) AxisRelPositionToPosition(axis);
+	    d = FloatFloatToDword();
+	    ECCheckHighWordZero(d);
+	    locals->TEV_callback(axis, locals, tick, (sword) (word) d);
+	}
+	FloatPick(2);				/* fp: incr cur incr */
+	FloatAdd();				/* fp: incr newCur */
+	tick++;
+    } while (tick < count);
+    FloatDrop();
+    FloatDrop();
+}
+
+/*
+ * CheckToSkipMinorTick: TRUE (carry) to skip the current minor tick
+ * because it is within SKIP_MINOR_TOLERANCE / 2 after a major one.
+ * fp: incr cur.
+ */
+static Boolean
+CheckToSkipMinorTick(TickEnumVars *locals)
+{
+    dword d;
+    sword rem;
+
+    /* enumerating major ticks, or no major ticks at all */
+    if ((locals->TEV_flags & TEF_CURRENT_IS_MAJOR) ||
+	!(locals->TEV_flags & TEF_MAJOR)) {
+	return FALSE;
+    }
+    FloatDup();				/* fp: incr cur cur */
+    d = (dword) FloatFloatToDword();	/* the current RelPosition */
+    ECCheckHighWordZero(d);
+    d += SKIP_MINOR_TOLERANCE / 2;
+    /* (the asm's div: a zero major unit traps as it did) */
+    rem = (sword) (word) (d % locals->TEV_tickMajorUnit);
+    return (rem <= SKIP_MINOR_TOLERANCE) ? TRUE : FALSE;
+}
+
+/*
+ * DrawGridLinesCB: a grid line at position across the related axis'
+ * plot bounds.
+ */
+static void
+DrawGridLinesCB(optr axis, TickEnumVars *locals, word tick, sword position)
+{
+    (void) tick;
+    if (!(AxisInstOf(axis)->AI_attr & AA_VERTICAL)) {
+	GrDrawLine(locals->TEV_gstate,
+		   position, locals->TEV_relatedPlotBounds.R_top,
+		   position, locals->TEV_relatedPlotBounds.R_bottom);
+    } else {
+	GrDrawLine(locals->TEV_gstate,
+		   locals->TEV_relatedPlotBounds.R_left, position,
+		   locals->TEV_relatedPlotBounds.R_right, position);
+    }
+}

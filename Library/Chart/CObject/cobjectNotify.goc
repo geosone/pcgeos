@@ -1,0 +1,160 @@
+/*
+ * cobjectNotify.goc -- after cobjectNotify.asm: the action notification
+ * of a chart object's grobjs turned into chart object messages, and the
+ * handlers of selection, resize and attribute changes.
+ */
+@include "chartInt.goh"
+@include "chartObjs.goh"
+
+/* GrObjActionNotificationType -> message (0: ignored) */
+static const Message NotifyTable[] = {
+    0,					/* GOANT_NULL */
+    MSG_CHART_OBJECT_GROBJ_SELECTED,	/* GOANT_SELECTED */
+    MSG_CHART_OBJECT_GROBJ_UNSELECTED,	/* GOANT_UNSELECTED */
+    0,					/* GOANT_CREATED */
+    MSG_CHART_OBJECT_GROBJ_MOVED,	/* GOANT_MOVED */
+    MSG_CHART_OBJECT_GROBJ_RESIZED,	/* GOANT_RESIZED */
+    0,					/* GOANT_ROTATED */
+    0,					/* GOANT_SKEWED */
+    0,					/* GOANT_TRANSFORMED */
+    MSG_CHART_OBJECT_GROBJ_ATTRED,	/* GOANT_ATTRED */
+    0,					/* GOANT_SPEC_MODIFIED */
+    0,					/* GOANT_PASTED */
+    MSG_CHART_OBJECT_GROBJ_DELETED,	/* GOANT_DELETED */
+    0,					/* GOANT_WRAP_CHANGED */
+    0,					/* GOANT_UNDO_GEOMETRY */
+    0,					/* GOANT_UNDO_DELETE */
+    0,					/* GOANT_REDO_DELETE */
+    0,					/* GOANT_PRE_MOVE */
+    0,					/* GOANT_PRE_RESIZE */
+    0,					/* GOANT_PRE_ROTATE */
+    0,					/* GOANT_PRE_SKEW */
+    0,					/* GOANT_PRE_TRANSFORM */
+    0,					/* GOANT_PRE_SPEC_MODIFY */
+    0,					/* GOANT_QUERY_DELETE */
+    0					/* GOANT_PRE_WRAP_CHANGE */
+};
+
+/***********************************************************************
+ *		ChartObjectNotify
+ ***********************************************************************
+ * The action type as a message to this object.  Returns the asm's bp:
+ * the answer of MSG_CHART_OBJECT_GROBJ_DELETED, else the type shifted
+ * left by one (the table index the asm left there; non-zero for every
+ * type but GOANT_NULL, so no GOANT_PRE_* is cancelled).
+ */
+@extern method ChartObjectClass, MSG_GROBJ_ACTION_NOTIFICATION
+{
+    Message msg;
+
+    (void) pself;
+    /* (the asm read its table without a check) */
+    msg = (type < sizeof(NotifyTable) / sizeof(NotifyTable[0])) ?
+	NotifyTable[type] : 0;
+    if (msg == MSG_CHART_OBJECT_GROBJ_DELETED)
+	return @call oself::MSG_CHART_OBJECT_GROBJ_DELETED(grobjOD);
+    if (msg != 0)
+	CObjMessageP(MF_CALL | MF_FIXUP_DS, oself, msg, &grobjOD,
+		     sizeof(grobjOD), NULL, 0);
+    return (word) (type << 1);
+}
+
+/***********************************************************************
+ *		SelectedCommon
+ ***********************************************************************
+ * The message to the ChartGroup, unless this is the ChartGroup.
+ */
+static void
+SelectedCommon(optr oself, Message msg, optr grobj)
+{
+    optr group;
+
+    if (OptrToChunk(oself) == OptrToChunk(@TemplateChartGroup))
+	return;
+    group = UtilGetChartGroupOD(OptrToHandle(oself));
+    CObjMessageP(MF_CALL | MF_FIXUP_DS, group, msg, &grobj, sizeof(grobj),
+		 NULL, 0);
+}
+
+/***********************************************************************
+ *		ChartObjectGrObjSelected / ChartObjectGrObjUnselected
+ ***********************************************************************
+ * Several grobjs of the object may be selected: COI_selection counts
+ * them (and the block's interactible count keeps it in memory).
+ */
+@extern method ChartObjectClass, MSG_CHART_OBJECT_GROBJ_SELECTED
+{
+    ObjIncInteractibleCount(OptrToHandle(oself));
+    pself = ChartObjectInstOf(oself);
+    pself->COI_selection++;
+    EC_ERROR_IF(pself->COI_selection == 0, INVALID_SELECTION_COUNT);
+    SelectedCommon(oself, MSG_CHART_OBJECT_GROBJ_SELECTED, grobj);
+}
+
+@extern method ChartObjectClass, MSG_CHART_OBJECT_GROBJ_UNSELECTED
+{
+    ObjDecInteractibleCount(OptrToHandle(oself));
+    pself = ChartObjectInstOf(oself);
+    pself->COI_selection--;
+    EC_ERROR_IF((sword) pself->COI_selection < 0, INVALID_SELECTION_COUNT);
+    SelectedCommon(oself, MSG_CHART_OBJECT_GROBJ_UNSELECTED, grobj);
+}
+
+/***********************************************************************
+ *		ChartObjectGrObjResized
+ ***********************************************************************
+ * The grobj has most likely moved too.  Its new size (the PARENT
+ * bounds: the grobj may be rotated) becomes the object's; if it
+ * changed, the ChartGroup recalculates (passed the differences, as the
+ * asm did).
+ */
+@extern method ChartObjectClass, MSG_CHART_OBJECT_GROBJ_RESIZED
+{
+    MemHandle block = OptrToHandle(oself);
+    optr body = UtilGetChartBodyOD(block);
+    optr group;
+    RectDWord r;
+    ChartObjectInstance *inst;
+    sword w, h;
+    word dw, dh;
+
+    (void) pself;
+    @call body::MSG_META_SUSPEND();
+    @call oself::MSG_CHART_OBJECT_GROBJ_MOVED(grobj);
+    @call grobj::MSG_GO_GET_DW_PARENT_BOUNDS(&r);
+    inst = DerefChartObject(oself);
+    w = (sword) (word) (r.RD_right - r.RD_left);
+    if (w < 0)
+	w = (sword) -w;
+    dw = (word) (w - inst->COI_size.P_x);
+    inst->COI_size.P_x = w;
+    h = (sword) (word) (r.RD_bottom - r.RD_top);
+    if (h < 0)
+	h = (sword) -h;
+    dh = (word) (h - inst->COI_size.P_y);
+    inst->COI_size.P_y = h;
+    if (dh != 0 || dw != 0) {
+	group = UtilGetChartGroupOD(block);
+	(void) @call group::MSG_CHART_OBJECT_RECALC_SIZE(dw, dh);
+    }
+    @call body::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		ChartObjectGrObjAttred
+ ***********************************************************************
+ * The body suspended, and unsuspended through the queue, in case
+ * several objects have their attributes changed.  A text grobj marks
+ * the image and geometry invalid.
+ */
+@extern method ChartObjectClass, MSG_CHART_OBJECT_GROBJ_ATTRED
+{
+    optr body = UtilGetChartBodyOD(OptrToHandle(oself));
+
+    (void) pself;
+    @call body::MSG_META_SUSPEND();
+    @send ,forceQueue body::MSG_META_UNSUSPEND();
+    if (@call grobj::MSG_META_IS_OBJECT_IN_CLASS(&TextGuardianClass))
+	(void) @call oself::MSG_CHART_OBJECT_MARK_INVALID(
+			COS_IMAGE_INVALID | COS_GEOMETRY_INVALID, 0);
+}

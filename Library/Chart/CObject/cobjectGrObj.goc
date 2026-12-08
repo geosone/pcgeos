@@ -1,0 +1,695 @@
+/*
+ * cobjectGrObj.goc -- after cobjectGrObj.asm: the GrObjs of a chart
+ * object (COI_grobj): created in the body (or a group) or updated in
+ * size, position and attributes; rectangles, gstrings, polylines
+ * (splines), texts, lines, arcs and groups; messages to the grobj and
+ * its ward.
+ */
+@include "chartInt.goh"
+
+/* all CreateGrObjFlags, for ECCheckFlags */
+#define CGOF_ALL	(CGOF_USE_TOKENS | CGOF_AREA_COLOR | CGOF_AREA_MASK | \
+			 CGOF_LINE_COLOR | CGOF_LINE_MASK | CGOF_LINE_STYLE | \
+			 CGOF_ROTATED | CGOF_DRAW_ORDER | CGOF_ADD_TO_GROUP | \
+			 CGOF_CUSTOM_BOUNDS | CGOF_CREATED)
+
+/***********************************************************************
+ *		ChartObjectGetGrObjOD / ChartObjectGetGrObjWardOD
+ ***********************************************************************
+ * The grobj of the object (ChartObjectCallGrObj & co. are @call to it)
+ * and its ward (CallGrObjWardCommon: EC, a vis guardian).
+ */
+optr
+ChartObjectGetGrObjOD(optr oself)
+{
+    return DerefChartObject(oself)->COI_grobj;
+}
+
+optr
+ChartObjectGetGrObjWardOD(optr oself)
+{
+    optr g = ChartObjectGetGrObjOD(oself);
+
+    EC_ERROR_IF(!@call g::MSG_META_IS_OBJECT_IN_CLASS(
+					&GrObjVisGuardianClass),
+		NOT_A_VIS_GUARDIAN);
+    return @call g::MSG_GOVG_GET_VIS_WARD_OD();
+}
+
+/***********************************************************************
+ *		CalcCenterPosition
+ ***********************************************************************
+ * The center of the grobj: in a group (not just being created; that
+ * one is set the normal way and adjusted when added to the group)
+ * relative to the group's center, else in the document (the
+ * ChartGroup's document position plus the position plus half the
+ * size, the half keeping its fraction).
+ */
+static void
+CalcCenterPosition(optr oself, const CreateGrObjParams *params,
+		   PointDWFixed *center)
+{
+    ChartGroupInstance *group;
+    word half, frac;
+    dword v;
+
+    if ((params->CGOP_flags & CGOF_ADD_TO_GROUP) &&
+	!(params->CGOP_flags & CGOF_CREATED)) {
+	/* the passed position plus half the size, less the group's
+	 * center (16 bits, sign extended) */
+	half = (word) ((word) params->CGOP_size.P_x >> 1);
+	frac = (word) (((word) params->CGOP_size.P_x & 1) << 15);
+	half = (word) (half + params->CGOP_position.P_x -
+		       params->CGOP_groupCenter.P_x);
+	center->PDF_x.DWF_int = (sdword) (sword) half;
+	center->PDF_x.DWF_frac = frac;
+	half = (word) ((word) params->CGOP_size.P_y >> 1);
+	frac = (word) (((word) params->CGOP_size.P_y & 1) << 15);
+	half = (word) (half + params->CGOP_position.P_y -
+		       params->CGOP_groupCenter.P_y);
+	center->PDF_y.DWF_int = (sdword) (sword) half;
+	center->PDF_y.DWF_frac = frac;
+	return;
+    }
+    /* (the asm added the position and the half size to the 32-bit
+     * document position as unsigned words) */
+    group = ChartGroupInstOf(UtilGetChartGroupOD(OptrToHandle(oself)));
+    v = (dword) group->CGI_docPosition.PD_x +
+	(word) params->CGOP_position.P_x;
+    v += (word) ((word) params->CGOP_size.P_x >> 1);
+    center->PDF_x.DWF_int = (sdword) v;
+    center->PDF_x.DWF_frac = (word) (((word) params->CGOP_size.P_x & 1)
+				     << 15);
+    v = (dword) group->CGI_docPosition.PD_y +
+	(word) params->CGOP_position.P_y;
+    v += (word) ((word) params->CGOP_size.P_y >> 1);
+    center->PDF_y.DWF_int = (sdword) v;
+    center->PDF_y.DWF_frac = (word) (((word) params->CGOP_size.P_y & 1)
+				     << 15);
+}
+
+/***********************************************************************
+ *		SetSizeInStackFrame
+ ***********************************************************************
+ * The size as WWFixed width and height.
+ */
+static void
+SetSizeInStackFrame(const CreateGrObjParams *params, WWFixed *width,
+		    WWFixed *height)
+{
+    width->WWF_int = params->CGOP_size.P_x;
+    width->WWF_frac = 0;
+    height->WWF_int = params->CGOP_size.P_y;
+    height->WWF_frac = 0;
+}
+
+/***********************************************************************
+ *		ChartObjectSetGrObjBoundsCommon
+ ***********************************************************************
+ * The grobj's bounds with MSG_GO_INIT_BASIC_DATA (MSG_GO_SET_POSITION
+ * does not work for a possibly rotated object): the center, the size
+ * and the identity matrix, or for CGOF_ROTATED the 90 degree rotation
+ * (0, -1, 1, 0) with width and height swapped.  (The asm saved the
+ * carry, "newly created", and never used it.)
+ */
+static void
+ChartObjectSetGrObjBoundsCommon(optr oself, const CreateGrObjParams *params)
+{
+    BasicInit bi;
+    WWFixed t;
+    optr g;
+
+    g = ChartObjectGetGrObjOD(oself);
+    CalcCenterPosition(oself, params, &bi.BI_center);
+    SetSizeInStackFrame(params, &bi.BI_width, &bi.BI_height);
+    if (params->CGOP_flags & CGOF_ROTATED) {
+	t = bi.BI_width;
+	bi.BI_width = bi.BI_height;
+	bi.BI_height = t;
+	bi.BI_transform.GTM_e11.WWF_int = 0;
+	bi.BI_transform.GTM_e11.WWF_frac = 0;
+	bi.BI_transform.GTM_e21.WWF_int = 1;
+	bi.BI_transform.GTM_e21.WWF_frac = 0;
+	bi.BI_transform.GTM_e22.WWF_int = 0;
+	bi.BI_transform.GTM_e22.WWF_frac = 0;
+	bi.BI_transform.GTM_e12.WWF_int = -1;
+	bi.BI_transform.GTM_e12.WWF_frac = 0;
+    } else {
+	bi.BI_transform.GTM_e11.WWF_int = 1;
+	bi.BI_transform.GTM_e11.WWF_frac = 0;
+	bi.BI_transform.GTM_e12.WWF_int = 0;
+	bi.BI_transform.GTM_e12.WWF_frac = 0;
+	bi.BI_transform.GTM_e21.WWF_int = 0;
+	bi.BI_transform.GTM_e21.WWF_frac = 0;
+	bi.BI_transform.GTM_e22.WWF_int = 1;
+	bi.BI_transform.GTM_e22.WWF_frac = 0;
+    }
+    @call g::MSG_GO_INIT_BASIC_DATA(&bi);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateGrObj
+ ***********************************************************************
+ * A new grobj of class, its optr in COI_grobj: initialized with the
+ * real size (no odd scaling), its locks not copied, its bounds set
+ * (unless custom), its locks, its action notification to this object
+ * (suspended for the rest of the create, so texts do not move on a
+ * set text), added to the group or the body (at the top of the draw
+ * list or the given position).
+ */
+static void
+ChartObjectCreateGrObj(optr oself, ClassStruct *class,
+		       CreateGrObjParams *params)
+{
+    MemHandle block = OptrToHandle(oself);
+    optr body, group, g;
+    GrObjInitializeData id;
+    word order;
+
+    ECCheckFlags(params->CGOP_flags, CGOF_ALL);
+    /* (the asm's ECCheckFlags of the locks: GrObjLocks has all 16
+     * bits, nothing to check) */
+    body = UtilGetChartBodyOD(block);
+    g = @call body::MSG_GB_INSTANTIATE_GROBJ(class);
+    DerefChartObject(oself)->COI_grobj = g;
+    ObjMarkDirty(oself);
+
+    /* initialize with the real size (no weird scaling); the rest is
+     * set in the common routines */
+    id.GOID_position.PDF_x.DWF_int = 0;
+    id.GOID_position.PDF_x.DWF_frac = 0;
+    id.GOID_position.PDF_y.DWF_int = 0;
+    id.GOID_position.PDF_y.DWF_frac = 0;
+    id.GOID_width.WWF_int = params->CGOP_size.P_x;
+    id.GOID_width.WWF_frac = 0;
+    id.GOID_height.WWF_int = params->CGOP_size.P_y;
+    id.GOID_height.WWF_frac = 0;
+    @call g::MSG_GO_INITIALIZE(&id);
+    /* not to copy its locks if it ever gets copied */
+    @call g::MSG_GO_SET_GROBJ_ATTR_FLAGS(GOAF_DONT_COPY_LOCKS, 0);
+    if (!(params->CGOP_flags & CGOF_CUSTOM_BOUNDS))
+	ChartObjectSetGrObjBoundsCommon(oself, params);
+    (void) @call g::MSG_GO_CHANGE_LOCKS(params->CGOP_locks, 0);
+    /* notification to this object (the asm passed its frame offset as
+     * the message, which the grobj ignores) */
+    (void) @call g::MSG_GO_SET_ACTION_NOTIFICATION_OUTPUT(oself,
+					MSG_GROBJ_ACTION_NOTIFICATION);
+    /* none for the rest of the create (texts would move on a set
+     * text) */
+    @call g::MSG_GO_SUSPEND_ACTION_NOTIFICATION();
+
+    g = DerefChartObject(oself)->COI_grobj;
+    if (params->CGOP_flags & CGOF_ADD_TO_GROUP) {
+	group = params->CGOP_group;
+	@send group::MSG_GROUP_ADD_GROBJ(g, GAGOF_LAST);
+	return;
+    }
+    /* a new grobj: the ChartGroup's top grobj updated, which gives the
+     * draw list position; a position passed is used unless it is
+     * GOBAGOR_LAST (the series pass that) */
+    group = UtilGetChartGroupOD(block);
+    order = @call group::MSG_CHART_GROUP_UPDATE_TOP_GROBJ(g);
+    if ((params->CGOP_flags & CGOF_DRAW_ORDER) &&
+	params->CGOP_drawOrder != GROBJ_POSITION_UNKNOWN)
+	order = params->CGOP_drawOrder;
+    @call body::MSG_GB_ADD_GROBJ(g, order);
+}
+
+/***********************************************************************
+ *		SetGrObjAttributes
+ ***********************************************************************
+ * The attributes the flags ask for (colors mapped to RGB), or the
+ * line and area tokens.
+ */
+static void
+SetGrObjAttributes(optr oself, const CreateGrObjParams *params)
+{
+    optr g = ChartObjectGetGrObjOD(oself);
+    RGBColorAsDWord rgb;
+
+    ECCheckFlags(params->CGOP_flags, CGOF_ALL);
+    if (params->CGOP_flags & CGOF_USE_TOKENS) {
+	EC_ERROR_IF(params->CGOP_flags & (CGOF_LINE_MASK | CGOF_AREA_MASK |
+					  CGOF_AREA_COLOR |
+					  CGOF_LINE_COLOR |
+					  CGOF_LINE_STYLE), ILLEGAL_FLAGS);
+	@call g::MSG_GO_SET_GROBJ_LINE_TOKEN(params->CGOP_lineToken);
+	@call g::MSG_GO_SET_GROBJ_AREA_TOKEN(params->CGOP_areaToken);
+	return;
+    }
+    if (params->CGOP_flags & CGOF_AREA_COLOR) {
+	rgb = GrMapColorIndex(NullHandle, params->CGOP_areaColor);
+	@call g::MSG_GO_SET_AREA_COLOR(RGB_RED(rgb), RGB_GREEN(rgb),
+				       RGB_BLUE(rgb));
+    }
+    if (params->CGOP_flags & CGOF_AREA_MASK)
+	@call g::MSG_GO_SET_AREA_MASK(params->CGOP_areaMask);
+    if (params->CGOP_flags & CGOF_LINE_COLOR) {
+	rgb = GrMapColorIndex(NullHandle, params->CGOP_lineColor);
+	@call g::MSG_GO_SET_LINE_COLOR(RGB_RED(rgb), RGB_GREEN(rgb),
+				       RGB_BLUE(rgb));
+    }
+    if (params->CGOP_flags & CGOF_LINE_MASK)
+	@call g::MSG_GO_SET_LINE_MASK(params->CGOP_lineMask);
+    if (params->CGOP_flags & CGOF_LINE_STYLE)
+	@call g::MSG_GO_SET_LINE_STYLE(params->CGOP_lineStyle);
+}
+
+/***********************************************************************
+ *		ChartObjectUpdateGrObjBounds
+ ***********************************************************************
+ * The bounds of the existing grobj (unless custom), its move and
+ * resize locks cleared meanwhile and set back as they were.
+ */
+static void
+ChartObjectUpdateGrObjBounds(optr oself, const CreateGrObjParams *params)
+{
+    optr g;
+    dword locks;
+
+    if (params->CGOP_flags & CGOF_CUSTOM_BOUNDS)
+	return;
+    g = ChartObjectGetGrObjOD(oself);
+    locks = @call g::MSG_GO_CHANGE_LOCKS(0, GOL_MOVE | GOL_RESIZE);
+    ChartObjectSetGrObjBoundsCommon(oself, params);
+    /* only cleared before: the original locks (the asm's cx) set */
+    (void) @call g::MSG_GO_CHANGE_LOCKS((GrObjLocks) (locks >> 16), 0);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateGrObj
+ ***********************************************************************
+ * A new grobj of class (CGOF_CREATED set) or the existing one updated
+ * (CGOF_CREATED cleared).  The grobj's action notification is left
+ * suspended: ChartObjectEndCreateOrUpdate ends it.  (The asm sent the
+ * first two messages to COI_grobj even when it was null: ObjMessage to
+ * handle 0 did nothing.)
+ */
+static void
+ChartObjectCreateOrUpdateGrObj(optr oself, ClassStruct *class,
+			       CreateGrObjParams *params)
+{
+    optr g;
+
+    ECCheckFlags(params->CGOP_flags, CGOF_ALL);
+    g = ChartObjectGetGrObjOD(oself);
+    if (OptrToHandle(g) != NullHandle) {
+	/* no action notification; not valid, so it does not invalidate
+	 * itself */
+	@call g::MSG_GO_SUSPEND_ACTION_NOTIFICATION();
+	@call g::MSG_GO_NOTIFY_GROBJ_INVALID();
+    }
+    if (OptrToHandle(DerefChartObject(oself)->COI_grobj) != NullHandle) {
+	params->CGOP_flags &= ~CGOF_CREATED;
+	ChartObjectUpdateGrObjBounds(oself, params);
+    } else {
+	params->CGOP_flags |= CGOF_CREATED;
+	ChartObjectCreateGrObj(oself, class, params);
+    }
+}
+
+/***********************************************************************
+ *		ChartObjectEndCreateOrUpdate
+ ***********************************************************************
+ * The grobj valid again and its action notification back on.
+ */
+static void
+ChartObjectEndCreateOrUpdate(optr oself)
+{
+    optr g = ChartObjectGetGrObjOD(oself);
+
+    @call g::MSG_GO_NOTIFY_GROBJ_VALID();
+    @call g::MSG_GO_UNSUSPEND_ACTION_NOTIFICATION();
+}
+
+/***********************************************************************
+ *		ChartObjectCreateGString
+ ***********************************************************************
+ * A gstring in the chart's VM file.
+ */
+GStateHandle
+ChartObjectCreateGString(optr oself, VMBlockHandle *vmBlock)
+{
+    word block;
+    GStateHandle gs;
+
+    ECCheckChartObjectDSSI(oself);
+    gs = GrCreateGString(UtilGetVMFile(OptrToHandle(oself)), GST_VMEM,
+			 &block);
+    *vmBlock = (VMBlockHandle) block;
+    return gs;
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateGStringGrObj
+ ***********************************************************************
+ * The gstring (params->CGSP_gstring) ended and its gstate freed (the
+ * data stays in the file); a GStringClass grobj at the upper left of
+ * its bounds, size zero, set to draw the gstring's VM block.  TRUE if
+ * newly created.
+ */
+Boolean
+ChartObjectCreateOrUpdateGStringGrObj(optr oself, CreateGStringParams *params,
+				      GStateHandle gstring)
+{
+    GStateHandle gs;
+    Rectangle bounds;
+    optr g;
+
+    (void) gstring;
+    ECCheckChartObjectDSSI(oself);
+    params->CGSP_common.CGOP_locks = STANDARD_CHART_GROBJ_LOCKS;
+    /* end the gstring; its bounds from the beginning */
+    gs = params->CGSP_gstring;
+    (void) GrEndGString(gs);
+    GrSetGStringPos(gs, GSSPT_BEGINNING, 0);
+    (void) GrGetGStringBounds(gs, NullHandle, 0, &bounds);
+    GrDestroyGString(gs, NullHandle, GSKT_LEAVE_DATA);
+    /* position the upper left corner of the bounds, size zero */
+    params->CGSP_common.CGOP_position.P_x = bounds.R_left;
+    params->CGSP_common.CGOP_position.P_y = bounds.R_top;
+    params->CGSP_common.CGOP_size.P_x = 0;
+    params->CGSP_common.CGOP_size.P_y = 0;
+    ChartObjectCreateOrUpdateGrObj(oself, &GStringClass,
+				   &params->CGSP_common);
+    /* attributes only when creating */
+    if (params->CGSP_common.CGOP_flags & CGOF_CREATED)
+	SetGrObjAttributes(oself, &params->CGSP_common);
+    g = ChartObjectGetGrObjOD(oself);
+    @call g::MSG_GSO_SET_GSTRING(NullHandle, params->CGSP_vmBlock);
+    ChartObjectEndCreateOrUpdate(oself);
+    return (params->CGSP_common.CGOP_flags & CGOF_CREATED) ? TRUE : FALSE;
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateRectangle
+ ***********************************************************************
+ * With the resize lock our own ChartRectClass, else a RectClass;
+ * attributes set when newly created.
+ */
+void
+ChartObjectCreateOrUpdateRectangle(optr oself, CreateRectParams *params)
+{
+    ECCheckChartObjectDSSI(oself);
+    ChartObjectCreateOrUpdateGrObj(oself,
+			(params->CRP_common.CGOP_locks & GOL_RESIZE) ?
+			&ChartRectClass : &RectClass,
+			&params->CRP_common);
+    if (params->CRP_common.CGOP_flags & CGOF_CREATED)
+	SetGrObjAttributes(oself, &params->CRP_common);
+    ChartObjectEndCreateOrUpdate(oself);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdatePolyline
+ ***********************************************************************
+ * A ChartSplineGuardian: attributes and marker shape when newly
+ * created, no endpoint markers in a legend, inactive, closed if asked;
+ * its ward's bounds set up and its points replaced.
+ */
+void
+ChartObjectCreateOrUpdatePolyline(optr oself, CreatePolylineParams *params)
+{
+    SplineSetPointParams sspp;
+    optr g, ward;
+
+    ECCheckChartObjectDSSI(oself);
+    ChartObjectCreateOrUpdateGrObj(oself, &ChartSplineGuardianClass,
+				   &params->CPP_common);
+    if (params->CPP_common.CGOP_flags & CGOF_CREATED) {
+	SetGrObjAttributes(oself, &params->CPP_common);
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_SPLINE_SET_MARKER_SHAPE(params->CPP_markerShape);
+    }
+    if (params->CPP_flags & CPF_LEGEND) {
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_SPLINE_SET_MARKER_FLAGS(SMKF_DONT_DRAW_ENDPOINTS,
+						0);
+    }
+    g = ChartObjectGetGrObjOD(oself);
+    @call g::MSG_SG_SET_SPLINE_MODE(SM_INACTIVE);
+    if (params->CPP_flags & CPF_CLOSED) {
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_SPLINE_CLOSE_CURVE();
+    }
+    /* the spline's vis bounds as the grobj's */
+    @call g::MSG_GOVG_VIS_BOUNDS_SETUP();
+    sspp.SSPP_points = params->CPP_points;
+    sspp.SSPP_numPoints = params->CPP_numPoints;
+    sspp.SSPP_flags = SSPT_POINT << SSPF_TYPE_OFFSET;
+    ward = ChartObjectGetGrObjWardOD(oself);
+    @call ward::MSG_SPLINE_SET_POINTS(sspp);
+    ChartObjectEndCreateOrUpdate(oself);
+}
+
+/***********************************************************************
+ *		SetTextCustomBounds
+ ***********************************************************************
+ * The text's own size on one line; the position moved by the anchor
+ * (centered: half, max: all of the size); then the bounds set.
+ */
+static void
+SetTextCustomBounds(optr oself, CreateTextParams *params)
+{
+    word w, h;
+
+    ECCheckFlags(params->CTP_anchor, TAF_H | TAF_V);
+    UtilGetGrObjTextBounds(OptrToHandle(oself),
+			   DerefChartObject(oself)->COI_grobj, &w, &h);
+    params->CTP_common.CGOP_size.P_x = (sword) w;
+    params->CTP_common.CGOP_size.P_y = (sword) h;
+    /* the horizontal coordinate first */
+    if ((params->CTP_anchor & TAF_H) != (MMT_MIN << TAF_H_OFFSET)) {
+	if ((params->CTP_anchor & TAF_H) == (MMT_CENTER << TAF_H_OFFSET))
+	    w >>= 1;
+	params->CTP_common.CGOP_position.P_x =
+	    (sword) (params->CTP_common.CGOP_position.P_x - w);
+    }
+    if ((params->CTP_anchor & TAF_V) != (MMT_MIN << TAF_V_OFFSET)) {
+	if ((params->CTP_anchor & TAF_V) == (MMT_CENTER << TAF_V_OFFSET))
+	    h >>= 1;
+	params->CTP_common.CGOP_position.P_y =
+	    (sword) (params->CTP_common.CGOP_position.P_y - h);
+    }
+    ChartObjectSetGrObjBoundsCommon(oself, &params->CTP_common);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateTextCommon
+ ***********************************************************************
+ * The text of the chart object's text grobj: char and para attributes
+ * when newly created (if asked), the text (not when updating with
+ * CTF_SET_ON_CREATE) all selected so attribute changes take effect,
+ * custom bounds, the maximum height (the X size if rotated), the
+ * ward's bounds; when newly created centered (if asked), no border and
+ * transparent.
+ */
+static void
+ChartObjectCreateOrUpdateTextCommon(optr oself, CreateTextParams *params)
+{
+    CreateGrObjParams *common = &params->CTP_common;
+    optr g, ward;
+    word maxHeight;
+
+    ECCheckChartObjectDSSI(oself);
+    ECCheckFlags(params->CTP_flags, CTF_CENTERED | CTF_SET_ON_CREATE |
+		 CTF_MAX_HEIGHT | CTF_USE_ANCHOR |
+		 CTF_USE_CHAR_AND_PARA_ATTRS);
+    if ((common->CGOP_flags & CGOF_CREATED) &&
+	(params->CTP_flags & CTF_USE_CHAR_AND_PARA_ATTRS)) {
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_VIS_TEXT_SET_CHAR_ATTR(params->CTP_charAttr,
+					       TEXT_ADDRESS_PAST_END, 0);
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_VIS_TEXT_SET_PARA_ATTR(params->CTP_paraAttr,
+					       TEXT_ADDRESS_PAST_END, 0);
+    }
+    if ((common->CGOP_flags & CGOF_CREATED) ||
+	!(params->CTP_flags & CTF_SET_ON_CREATE)) {
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_VIS_TEXT_REPLACE_ALL_PTR(params->CTP_text, 0);
+	/* all selected, so that attribute changes take effect */
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_VIS_TEXT_SELECT_ALL();
+    }
+    if (common->CGOP_flags & CGOF_CUSTOM_BOUNDS)
+	SetTextCustomBounds(oself, params);
+    g = ChartObjectGetGrObjOD(oself);
+    if (params->CTP_flags & CTF_MAX_HEIGHT) {
+	maxHeight = (word) ((common->CGOP_flags & CGOF_ROTATED) ?
+			    common->CGOP_size.P_x : common->CGOP_size.P_y);
+	@call g::MSG_TG_SET_DESIRED_MAX_HEIGHT(maxHeight);
+	@call g::MSG_TG_SET_TEXT_GUARDIAN_FLAGS(
+				TGF_ENFORCE_DESIRED_MAX_HEIGHT, 0);
+    }
+    /* the ward's vis bounds as the new dimensions */
+    @call g::MSG_GOVG_VIS_BOUNDS_SETUP();
+    if (!(common->CGOP_flags & CGOF_CREATED))
+	return;
+    if (params->CTP_flags & CTF_CENTERED) {
+	ward = ChartObjectGetGrObjWardOD(oself);
+	@call ward::MSG_VIS_TEXT_SET_PARA_ATTRIBUTES(0,
+				J_CENTER << VTPAA_JUSTIFICATION_OFFSET,
+				TEXT_ADDRESS_PAST_END, 0);
+    }
+    /* transparent, no border */
+    @call g::MSG_GO_SET_LINE_MASK(SDM_0);
+    @call g::MSG_GO_SET_TRANSPARENCY(TRUE);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateText
+ ***********************************************************************
+ * Nothing for an empty text without a grobj.  A MultTextGuardian
+ * (single-attribute texts had problems with cut and paste).
+ */
+void
+ChartObjectCreateOrUpdateText(optr oself, CreateTextParams *params)
+{
+    ECCheckChartObjectDSSI(oself);
+    if (OptrToHandle(DerefChartObject(oself)->COI_grobj) == NullHandle &&
+	params->CTP_text[0] == 0)
+	return;
+    ChartObjectCreateOrUpdateGrObj(oself, &MultTextGuardianClass,
+				   &params->CTP_common);
+    ChartObjectCreateOrUpdateTextCommon(oself, params);
+    ChartObjectEndCreateOrUpdate(oself);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateMultText
+ ***********************************************************************/
+void
+ChartObjectCreateOrUpdateMultText(optr oself, CreateTextParams *params)
+{
+    ECCheckChartObjectDSSI(oself);
+    ChartObjectCreateOrUpdateGrObj(oself, &MultTextGuardianClass,
+				   &params->CTP_common);
+    ChartObjectCreateOrUpdateTextCommon(oself, params);
+    ChartObjectEndCreateOrUpdate(oself);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateStandardLine
+ ***********************************************************************
+ * A LineClass grobj from (x1, y1) to (x2, y2), sorted, with the
+ * standard locks.  (The asm left the other parameters as the stack
+ * had them; zero here.)
+ */
+void
+ChartObjectCreateOrUpdateStandardLine(optr oself, sword x1, sword y1,
+				      sword x2, sword y2)
+{
+    CreateGrObjParams params;
+    sword t;
+
+    ECCheckChartObjectDSSI(oself);
+    memset(&params, 0, sizeof(params));
+    params.CGOP_flags = 0;
+    if (x1 >= x2) {
+	t = x1;
+	x1 = x2;
+	x2 = t;
+    }
+    if (y1 >= y2) {
+	t = y1;
+	y1 = y2;
+	y2 = t;
+    }
+    params.CGOP_position.P_x = x1;
+    params.CGOP_position.P_y = y1;
+    params.CGOP_size.P_x = (sword) (x2 - x1);
+    params.CGOP_size.P_y = (sword) (y2 - y1);
+    params.CGOP_locks = STANDARD_CHART_GROBJ_LOCKS;
+    ChartObjectCreateOrUpdateGrObj(oself, &LineClass, &params);
+    ChartObjectEndCreateOrUpdate(oself);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateArc
+ ***********************************************************************/
+void
+ChartObjectCreateOrUpdateArc(optr oself, CreateArcParams *params)
+{
+    optr g;
+
+    ECCheckChartObjectDSSI(oself);
+    ChartObjectCreateOrUpdateGrObj(oself, &ArcClass, &params->CAP_common);
+    if (params->CAP_common.CGOP_flags & CGOF_CREATED)
+	SetGrObjAttributes(oself, &params->CAP_common);
+    g = ChartObjectGetGrObjOD(oself);
+    @call g::MSG_ARC_SET_START_ANGLE(
+		((dword) (word) params->CAP_startAngle.WWF_int << 16) |
+		params->CAP_startAngle.WWF_frac);
+    @call g::MSG_ARC_SET_END_ANGLE(
+		((dword) (word) params->CAP_endAngle.WWF_int << 16) |
+		params->CAP_endAngle.WWF_frac);
+    ChartObjectEndCreateOrUpdate(oself);
+}
+
+/***********************************************************************
+ *		ChartObjectCreateOrUpdateGroup
+ ***********************************************************************/
+void
+ChartObjectCreateOrUpdateGroup(optr oself, CreateGrObjParams *params)
+{
+    ChartObjectCreateOrUpdateGrObj(oself, &GroupClass, params);
+    ChartObjectEndCreateOrUpdate(oself);
+}
+
+/***********************************************************************
+ *		ChartObjectFindGrObj
+ ***********************************************************************/
+@extern method ChartObjectClass, MSG_CHART_OBJECT_FIND_GROBJ
+{
+    return pself->COI_grobj;
+}
+
+/***********************************************************************
+ *		ChartObjectSendToGrObj
+ ***********************************************************************
+ * The message (with hum, interface note 7) called on the grobj.
+ */
+@extern method ChartObjectClass, MSG_CHART_OBJECT_SEND_TO_GROBJ
+{
+    optr g = pself->COI_grobj;
+
+    /* (ObjMessage to handle 0 did nothing) */
+    if (OptrToHandle(g) != NullHandle)
+	CObjMessageP(MF_CALL | MF_FIXUP_DS, g, msg, &hum, sizeof(hum),
+		     NULL, 0);
+}
+
+/***********************************************************************
+ *		ChartObjectGetGrObjText
+ ***********************************************************************
+ * The text object to measure with: the body's (the GOAM's text).
+ */
+@extern method ChartObjectClass, MSG_CHART_OBJECT_GET_GROBJ_TEXT
+{
+    optr body = UtilGetChartBodyOD(OptrToHandle(oself));
+
+    (void) pself;
+    return @call body::MSG_CHART_BODY_GET_GOAM_TEXT();
+}
+
+/***********************************************************************
+ *		ChartObjectGetTopGrObjPosition
+ ***********************************************************************
+ * The draw list position of the grobj (0 without one).
+ */
+@extern method ChartObjectClass, MSG_CHART_OBJECT_GET_TOP_GROBJ_POSITION
+{
+    DrawOrderAndReverseDrawOrder pos = {0, 0};
+    optr g = pself->COI_grobj;
+    optr body;
+    Boolean found;
+
+    if (OptrToHandle(g) == NullHandle)
+	return 0;
+    body = UtilGetChartBodyOD(OptrToHandle(oself));
+    found = @call body::MSG_GB_FIND_GROBJ(&pos, g);
+    EC_ERROR_IF(!found, OBJECT_NOT_FOUND);
+    (void) found;
+    return pos.DOARDO_drawOrder;
+}

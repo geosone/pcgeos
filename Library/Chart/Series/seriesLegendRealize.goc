@@ -1,0 +1,195 @@
+/*
+ * seriesLegendRealize.goc -- after seriesLegendRealize.asm: realizing
+ * the legend (LegendClass, LegendItemClass; their classes are declared
+ * in Legend/legendManager.goc): the legend sets up the series' drawing
+ * state and passes it to its items, which draw a rectangle or a marker
+ * line with the attributes of the series' grobj, or the series' or
+ * category's title.
+ */
+@include "chartInt.goh"
+
+static void LegendItemDrawRect(optr oself, SeriesDrawLocalVars *locals);
+static void LegendItemDrawMarker(optr oself, SeriesDrawLocalVars *locals);
+static void ErrorStub(optr oself, SeriesDrawLocalVars *locals);
+static void LegendItemDrawText(optr oself, SeriesDrawLocalVars *locals);
+
+/* the picture of the items per ChartType / 2 */
+typedef void LegendDrawRoutine(optr oself, SeriesDrawLocalVars *locals);
+
+static LegendDrawRoutine *const LegendDrawTable[] = {
+    LegendItemDrawRect,		/* CT_COLUMN */
+    LegendItemDrawRect,		/* CT_BAR */
+    LegendItemDrawMarker,	/* CT_LINE */
+    LegendItemDrawRect,		/* CT_AREA */
+    LegendItemDrawMarker,	/* CT_SCATTER */
+    LegendItemDrawRect,		/* CT_PIE */
+    ErrorStub			/* CT_HIGH_LOW */
+};
+
+/***********************************************************************
+ *		LegendRealize
+ ***********************************************************************
+ * MSG_CHART_OBJECT_REALIZE of LegendClass: set up the drawing state
+ * (XY charts: legend for series 1-n only), have the superclass send it
+ * to the children, then clean up.  The superclass gets the chart's
+ * attributes from UtilGetChartAttributes, as the asm's registers held
+ * them by then.
+ */
+@extern method LegendClass, MSG_CHART_OBJECT_REALIZE
+{
+    SeriesDrawLocalVars sdlv;
+
+    (void) pself;
+    (void) locals;
+    memset(&sdlv, 0, sizeof(sdlv));
+    SetupSeriesDrawLocalVars(oself, type, variation, flags, &sdlv);
+    sdlv.SDLV_typeSpecific.TSV_column.CV_curElement = 0;
+    sdlv.SDLV_categoryNum = 0;
+    sdlv.SDLV_seriesNum = 0;
+
+    /* for XY charts, only do legend for series 1-n */
+    UtilGetChartAttributes(OptrToHandle(oself), &type, &variation, &flags);
+    if (type == CT_SCATTER)
+	sdlv.SDLV_seriesNum++;
+
+    /* call superclass (sends message to kids) */
+    locals = &sdlv;
+    @callsuper();
+
+    /* now, clean up */
+    FinishRealizeSeries(oself, &sdlv);
+}
+
+/***********************************************************************
+ *		LegendItemRealize
+ ***********************************************************************
+ * MSG_CHART_OBJECT_REALIZE of LegendItemClass: the picture (of the next
+ * series grobj, CV_curElement) or the text.
+ */
+@extern method LegendItemClass, MSG_CHART_OBJECT_REALIZE
+{
+    ECCheckEtype(pself->LII_type, LIT_PICTURE + 1);
+    if (pself->LII_type == LIT_TEXT) {
+	LegendItemDrawText(oself, locals);
+    } else {
+	/* draw the rectangle or marker */
+	ECCheckChartType(locals->SDLV_type);
+	LegendDrawTable[locals->SDLV_type / 2](oself, locals);
+	locals->SDLV_typeSpecific.TSV_column.CV_curElement++;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ErrorStub
+ ***********************************************************************/
+static void
+ErrorStub(optr oself, SeriesDrawLocalVars *locals)
+{
+    (void) oself;
+    (void) locals;
+    EC_ERROR(ILLEGAL_CHART_TYPE);
+}
+
+/***********************************************************************
+ *		DrawRectOrMarkerCommon
+ ***********************************************************************
+ * The item's position and size, the standard locks and the line and
+ * area attribute tokens of the series' grobj (CV_curElement) into
+ * params; returns that grobj.
+ */
+static optr
+DrawRectOrMarkerCommon(optr oself, SeriesDrawLocalVars *locals,
+		       CreateGrObjParams *params)
+{
+    ChartObjectInstance *co = DerefChartObject(oself);
+    optr seriesGrObj;
+
+    params->CGOP_position = co->COI_position;
+    params->CGOP_size = co->COI_size;
+    params->CGOP_flags = CGOF_USE_TOKENS;
+    params->CGOP_locks = STANDARD_CHART_GROBJ_LOCKS;
+
+    seriesGrObj = @call UtilGetSeriesGroupOD(OptrToHandle(oself))::
+	MSG_SERIES_GROUP_FIND_SERIES_GROBJ(
+		locals->SDLV_typeSpecific.TSV_column.CV_curElement);
+    params->CGOP_lineToken = @call seriesGrObj::
+	MSG_GO_GET_GROBJ_LINE_TOKEN();
+    params->CGOP_areaToken = @call seriesGrObj::
+	MSG_GO_GET_GROBJ_AREA_TOKEN();
+    return seriesGrObj;
+}
+
+/***********************************************************************
+ *		LegendItemDrawRect
+ ***********************************************************************
+ * A rectangle with the series grobj's attributes.
+ */
+static void
+LegendItemDrawRect(optr oself, SeriesDrawLocalVars *locals)
+{
+    CreateRectParams p;
+
+    memset(&p, 0, sizeof(p));
+    (void) DrawRectOrMarkerCommon(oself, locals, &p.CRP_common);
+    ChartObjectCreateOrUpdateRectangle(oself, &p);
+}
+
+/***********************************************************************
+ *		LegendItemDrawMarker
+ ***********************************************************************
+ * A three-point line across the middle of the item with the series
+ * grobj's attributes and its spline's marker shape.
+ */
+static void
+LegendItemDrawMarker(optr oself, SeriesDrawLocalVars *locals)
+{
+    CreatePolylineParams p;
+    Point points[3];
+    optr seriesGrObj, ward;
+    sword x, y, half;
+
+    memset(&p, 0, sizeof(p));
+    seriesGrObj = DrawRectOrMarkerCommon(oself, locals, &p.CPP_common);
+    ward = @call seriesGrObj::MSG_GOVG_GET_VIS_WARD_OD();
+    p.CPP_markerShape = @call ward::MSG_SPLINE_GET_MARKER_SHAPE();
+    p.CPP_flags |= CPF_LEGEND;
+
+    /* store the coordinates for the points by hand */
+    x = 0;
+    y = (sword) ((word) p.CPP_common.CGOP_size.P_y >> 1);
+    points[0].P_x = x;
+    points[0].P_y = y;
+    half = (sword) ((word) p.CPP_common.CGOP_size.P_x >> 1);
+    x = (sword) (word) (x + half);
+    points[1].P_x = x;
+    points[1].P_y = y;
+    x = (sword) (word) (x + half);
+    points[2].P_x = x;
+    points[2].P_y = y;
+    p.CPP_points = points;
+    p.CPP_numPoints = 3;
+    ChartObjectCreateOrUpdatePolyline(oself, &p);
+}
+
+/***********************************************************************
+ *		LegendItemDrawText
+ ***********************************************************************
+ * The series' (CF_SINGLE_SERIES: category's) title centered under the
+ * top of the item; the next item gets the next series / category.
+ */
+static void
+LegendItemDrawText(optr oself, SeriesDrawLocalVars *locals)
+{
+    ChartObjectInstance *co = ChartObjectInstOf(oself);
+    sword x, y;
+
+    x = (sword) (word) (((word) co->COI_size.P_x >> 1) +
+			co->COI_position.P_x);
+    y = co->COI_position.P_y;
+    DrawSeriesOrCategoryTitle(oself, locals, x, y, TAT_TOP);
+    if (locals->SDLV_flags & CF_SINGLE_SERIES)
+	locals->SDLV_categoryNum++;
+    else
+	locals->SDLV_seriesNum++;
+}

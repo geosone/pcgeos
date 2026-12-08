@@ -1,0 +1,427 @@
+/*
+ * uiGroup.goc -- after uiGroup.asm: ChartGroupControlClass, the titles
+ * (on/off and their texts) and the legend (on/off, horizontal or
+ * vertical) of the selected charts.
+ */
+@include "chartInt.goh"
+@include "chartObjs.goh"
+
+#define CGC_DEFAULT_FEATURES	(CGCF_TITLE_ON_OFF | CGCF_LEGEND)
+
+static const GCNListType CGC_gcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_CHART_GROUP_FLAGS }
+};
+
+static const NotificationType CGC_notifyGroupList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_CHART_GROUP_FLAGS }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo CGC_childList[2];
+static GenControlFeaturesInfo CGC_featuresList[3];	/* bit 0 first */
+static GenControlBuildInfo CGC_dupInfo;
+
+static void
+SetChild(GenControlChildInfo *c, optr o, WordFlags mask,
+	 GenControlChildFlags flags)
+{
+    c->GCCI_object = OptrToChunk(o);
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = flags;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, optr o, optr name)
+{
+    f->GCFI_object = OptrToChunk(o);
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+    GenControlBuildInfo *d = &CGC_dupInfo;
+
+    if (done)
+	return;
+    done = TRUE;
+    SetChild(&CGC_childList[0], @TitleInteraction,
+	     CGCF_TITLE_ON_OFF | CGCF_TITLE_TEXT, 0);
+    SetChild(&CGC_childList[1], @LegendInteraction, CGCF_LEGEND,
+	     GCCF_IS_DIRECTLY_A_FEATURE);
+    /* (no names: the asm's 0) */
+    SetFeature(&CGC_featuresList[0], @LegendInteraction, NullOptr);
+    SetFeature(&CGC_featuresList[1], @TitleGroup, NullOptr);
+    SetFeature(&CGC_featuresList[2], @TitleTextGroup, NullOptr);
+
+    memset(d, 0, sizeof(*d));
+    d->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    d->GCBI_initFileKey = "chartGroup";
+    d->GCBI_gcnList = CGC_gcnList;
+    d->GCBI_gcnCount = ARRAY_LEN(CGC_gcnList, GCNListType);
+    d->GCBI_notificationList = CGC_notifyGroupList;
+    d->GCBI_notificationCount = ARRAY_LEN(CGC_notifyGroupList,
+					  NotificationType);
+    d->GCBI_controllerName = @CGCName;
+    d->GCBI_dupBlock = OptrToHandle(@TitleInteraction);
+    d->GCBI_childList = CGC_childList;
+    d->GCBI_childCount = ARRAY_LEN(CGC_childList, GenControlChildInfo);
+    d->GCBI_featuresList = CGC_featuresList;
+    d->GCBI_featuresCount = ARRAY_LEN(CGC_featuresList,
+				      GenControlFeaturesInfo);
+    d->GCBI_features = CGC_DEFAULT_FEATURES;
+    d->GCBI_helpContext = "dbChrtGrp";
+}
+
+/***********************************************************************
+ *		ChartGroupControlGetInfo	MSG_GEN_CONTROL_GET_INFO
+ ***********************************************************************/
+@extern method ChartGroupControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    (void) oself;
+    InitTables();
+    CopyDupInfoCommon(&CGC_dupInfo, info);
+}
+
+#if GPC
+/***********************************************************************
+ *	ChartGroupTweakDuplicatedUI	MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+ ***********************************************************************
+ * In a dialog the children are centered; without the title texts the
+ * ":" at the end of the title booleans' monikers goes.
+ */
+static void
+TweakMoniker(MemHandle block, optr obj)
+{
+    ChunkHandle mon;
+    VisMoniker *vm;
+    TCHAR *t;
+    word len;
+
+    mon = ((GenInstance *) ObjDerefGen(ConstructOptr(block,
+					OptrToChunk(obj))))->GI_visMoniker;
+    if (!mon)
+	return;
+    vm = LMemDerefHandles(block, mon);
+    if (vm->VM_type & VMT_GSTRING)
+	return;
+    t = (TCHAR *) ((byte *) vm + VMWT_text);
+    len = LocalStringLength(t);
+    if (len < 1)
+	return;
+    if (t[len - 1] == C_COLON)
+	t[len - 1] = C_NULL;
+}
+
+@extern method ChartGroupControlClass, MSG_GEN_CONTROL_TWEAK_DUPLICATED_UI
+{
+    /* while we're here center our children if a dialog */
+    if (pself->GII_visibility == GIV_DIALOG) {
+	@call oself::MSG_GEN_ADD_GEOMETRY_HINT(
+			HINT_CENTER_CHILDREN_HORIZONTALLY, 0, VUM_MANUAL);
+    }
+    /* tweak monikers */
+    if (features & CGCF_TITLE_TEXT)
+	return;
+    ObjLockObjBlock(childBlock);
+    TweakMoniker(childBlock, @XAxisTitleBoolean);
+    TweakMoniker(childBlock, @YAxisTitleBoolean);
+    TweakMoniker(childBlock, @ChartTitleBoolean);
+    MemUnlock(childBlock);
+}
+#endif
+
+/***********************************************************************
+ *		SendGroupFlags
+ ***********************************************************************
+ * The group flags to SET and CLEAR to the chart groups, then a BUILD.
+ */
+static void
+SendGroupFlags(optr oself, ChartGroupFlags set, ChartGroupFlags clear)
+{
+    struct {
+	ChartGroupFlags	set;
+	ChartGroupFlags	clear;
+    } f;
+    struct {
+	BuildChangeFlags	bcf;
+	ChartType		type;
+	ChartVariationByte	variation;
+	ChartFlags		flags;
+    } build;
+
+    f.set = set;
+    f.clear = clear;
+    GenControlOutputAction(oself, MSG_CHART_GROUP_SET_GROUP_FLAGS, &f,
+			   sizeof(f), (ClassStruct *) &ChartGroupClass);
+    memset(&build, 0, sizeof(build));
+    build.bcf = BCF_GROUP_FLAGS;
+    GenControlOutputAction(oself, MSG_CHART_OBJECT_BUILD, &build,
+			   sizeof(build), (ClassStruct *) &ChartGroupClass);
+}
+
+/***********************************************************************
+ *	ChartGroupControlSetGroupFlags		MSG_CGC_SET_GROUP_FLAGS
+ ***********************************************************************
+ * The title booleans' changes (set, modified) to the chart groups.
+ */
+@extern method ChartGroupControlClass, MSG_CGC_SET_GROUP_FLAGS
+{
+    byte set, clear;
+
+    (void) pself;
+    (void) indeterminateBooleans;
+    ChartControlSetFlagsFromBoolean((byte) selectedBooleans,
+				    modifiedBooleans, &set, &clear);
+    SendGroupFlags(oself, set, clear);
+}
+
+/***********************************************************************
+ *	ChartGroupControlSetLegendType		MSG_CGC_SET_LEGEND_TYPE
+ ***********************************************************************
+ * The legend type (vertical or horizontal), unless the legend boolean
+ * is off: then the legend is cleared and nothing set.
+ */
+@extern method ChartGroupControlClass, MSG_CGC_SET_LEGEND_TYPE
+{
+    optr onOff;
+    ChartGroupFlags set, clear;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    onOff = ConstructOptr(GetChildBlock(oself),
+			  OptrToChunk(@LegendOnOffGroup));
+    if (!(@call onOff::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS() &
+	  CGF_LEGEND))
+    {
+	/* there's no legend: clear the CGF_LEGEND flag, set none */
+	set = 0;
+	clear = CGF_LEGEND;
+    } else {
+	/* there IS a legend: vertical or horizontal? */
+	set = (ChartGroupFlags) selection;
+	if (set & CGF_LEGEND_VERTICAL)
+	    clear = (ChartGroupFlags) (selection >> 8);
+	else
+	    clear = CGF_LEGEND_VERTICAL;
+    }
+    SendGroupFlags(oself, set, clear);
+}
+
+/***********************************************************************
+ *		SetObjectText
+ ***********************************************************************
+ * The text (size bytes with the null; 0: none) to the text object of
+ * the child block, or an empty text if the flag says the selected
+ * charts' texts differ.
+ */
+static const TCHAR CGCNull[] = { 0 };
+
+static void
+SetObjectText(MemHandle childBlock, optr obj, const TCHAR *text,
+	      word size, GroupNotificationFlags gnf,
+	      GroupNotificationFlags flag)
+{
+    optr o = ConstructOptr(childBlock, OptrToChunk(obj));
+
+    if ((gnf & flag) || !size)
+	text = CGCNull;
+    /* (a call: the text is in the locked notification block) */
+    @call o::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+/***********************************************************************
+ *		DisableOrEnableOnZFlag
+ ***********************************************************************
+ * MSG_GEN_SET_NOT_ENABLED if disable (the asm's zero flag), else
+ * MSG_GEN_SET_ENABLED, delayed via the UI queue.
+ */
+void
+DisableOrEnableOnZFlag(optr obj, Boolean disable)
+{
+    if (disable)
+	@send obj::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@send obj::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *	ChartGroupControlUpdateUI	MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * The notification's titles, title and legend flags into the gadgets;
+ * the axis titles disabled for pie charts, the legend for high-low
+ * charts.
+ */
+@extern method ChartGroupControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    GroupNotificationBlock *gnb;
+    GroupNotificationFlags gnf;
+    ChartType type;
+    ChartGroupFlags groupFlags, groupFlagDiffs;
+    optr o;
+    Boolean isPie;
+
+    (void) pself;
+    (void) toolBlock; (void) toolboxFeatures; (void) changeID;
+    (void) manufID;
+    gnb = MemLock(data);
+    if (features & CGCF_TITLE_TEXT) {
+	gnf = gnb->GNB_notificationFlags;
+	SetObjectText(childBlock, @ChartTitleText, GNB_CHART_TITLE(gnb),
+		      gnb->GNB_chartTitleSize, gnf, GNF_CHART_TITLE_DIFF);
+	SetObjectText(childBlock, @XAxisTitleText,
+		      (TCHAR *) ((byte *) gnb + gnb->GNB_xAxisTitle),
+		      gnb->GNB_xAxisTitleSize, gnf, GNF_X_AXIS_TITLE_DIFF);
+	SetObjectText(childBlock, @YAxisTitleText,
+		      (TCHAR *) ((byte *) gnb + gnb->GNB_yAxisTitle),
+		      gnb->GNB_yAxisTitleSize, gnf, GNF_Y_AXIS_TITLE_DIFF);
+    }
+    type = gnb->GNB_type;
+    groupFlags = gnb->GNB_groupFlags;
+    groupFlagDiffs = gnb->GNB_groupFlagDiffs;
+    MemUnlock(data);
+
+    /* enable/disable x and y axis titles based on chart type */
+    isPie = (type == CT_PIE);
+    DisableOrEnableOnZFlag(ConstructOptr(childBlock,
+				OptrToChunk(@XAxisTitleBoolean)), isPie);
+    DisableOrEnableOnZFlag(ConstructOptr(childBlock,
+				OptrToChunk(@YAxisTitleBoolean)), isPie);
+    DisableOrEnableOnZFlag(ConstructOptr(childBlock,
+				OptrToChunk(@LegendInteraction)),
+			   type == CT_HIGH_LOW);
+    if (features & CGCF_TITLE_TEXT) {
+	DisableOrEnableOnZFlag(ConstructOptr(childBlock,
+				OptrToChunk(@XAxisTitleText)), isPie);
+	DisableOrEnableOnZFlag(ConstructOptr(childBlock,
+				OptrToChunk(@YAxisTitleText)), isPie);
+    }
+    o = ConstructOptr(childBlock, OptrToChunk(@TitleGroup));
+    SetBooleanGroupState(o, groupFlags, groupFlagDiffs);
+    /*
+     * Have the boolean group send out its status message, which will do
+     * the right thing with respect to the title text objects.
+     */
+    @send o::MSG_GEN_BOOLEAN_GROUP_SEND_STATUS_MSG(groupFlags);
+
+    o = ConstructOptr(childBlock, OptrToChunk(@LegendOnOffGroup));
+    SetBooleanGroupState(o, groupFlags, groupFlagDiffs);
+    /* the legend type (horizontal or vertical) */
+    o = ConstructOptr(childBlock, OptrToChunk(@LegendTypeGroup));
+    SetItemGroupSelection(o, (groupFlags & (CGF_LEGEND_VERTICAL |
+					    CGF_LEGEND)) | CGF_LEGEND);
+    DisableOrEnableOnZFlag(o, !(groupFlags & CGF_LEGEND));
+}
+
+/***********************************************************************
+ *		SetNotModifiedIfZero
+ ***********************************************************************
+ * If zero (the asm's zero flag), the text object set not modified, so
+ * that it doesn't send out its apply message.
+ */
+static void
+SetNotModifiedIfZero(optr text, Boolean zero)
+{
+    if (zero)
+	@send text::MSG_GEN_TEXT_SET_MODIFIED_STATE(FALSE);
+}
+
+/***********************************************************************
+ *	ChartGroupControlTitleStatus		MSG_CGC_TITLE_STATUS
+ ***********************************************************************
+ * Disable or enable the title text objects whenever the boolean group
+ * changes (indeterminate counts as on).
+ */
+@extern method ChartGroupControlClass, MSG_CGC_TITLE_STATUS
+{
+    TempGenControlInstance *t;
+    MemHandle child;
+    word on = selectedBooleans | indeterminateBooleans;
+    Boolean off;
+    optr o;
+
+    (void) pself;
+    (void) changedBooleans;
+    t = ObjVarDerefData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    child = t->TGCI_childBlock;
+    if (!(t->TGCI_features & CGCF_TITLE_TEXT))
+	return;
+    off = !(on & CGF_CHART_TITLE);
+    o = ConstructOptr(child, OptrToChunk(@ChartTitleText));
+    DisableOrEnableOnZFlag(o, off);
+    SetNotModifiedIfZero(o, off);
+    off = !(on & CGF_X_AXIS_TITLE);
+    o = ConstructOptr(child, OptrToChunk(@XAxisTitleText));
+    DisableOrEnableOnZFlag(o, off);
+    SetNotModifiedIfZero(o, off);
+    off = !(on & CGF_Y_AXIS_TITLE);
+    o = ConstructOptr(child, OptrToChunk(@YAxisTitleText));
+    DisableOrEnableOnZFlag(o, off);
+    SetNotModifiedIfZero(o, off);
+}
+
+/***********************************************************************
+ *	ChartGroupControlLegendStatus		MSG_CGC_LEGEND_STATUS
+ ***********************************************************************
+ * The legend type list enabled while the legend boolean is on.
+ */
+@extern method ChartGroupControlClass, MSG_CGC_LEGEND_STATUS
+{
+    optr o;
+
+    (void) pself;
+    (void) indeterminateBooleans;
+    (void) changedBooleans;
+    o = ConstructOptr(GetChildBlock(oself), OptrToChunk(@LegendTypeGroup));
+    DisableOrEnableOnZFlag(o, !(selectedBooleans & CGF_LEGEND));
+}
+
+/***********************************************************************
+ *		ChartGroupControlSetTextCommon
+ ***********************************************************************
+ * The text of the text object (a new block) with the message to the
+ * chart groups (which free the block).
+ */
+static void
+ChartGroupControlSetTextCommon(optr oself, Message msg, optr textObj)
+{
+    optr o = ConstructOptr(GetChildBlock(oself), OptrToChunk(textObj));
+    MemHandle block;
+
+    block = @call o::MSG_VIS_TEXT_GET_ALL_BLOCK(0);	/* a new block */
+    GenControlOutputAction(oself, msg, &block, sizeof(block),
+			   (ClassStruct *) &ChartGroupClass);
+}
+
+/***********************************************************************
+ *	ChartGroupControlSetTitleText		MSG_CGC_SET_TITLE_TEXT
+ *	ChartGroupControlSetXAxisText		MSG_CGC_SET_X_AXIS_TEXT
+ *	ChartGroupControlSetYAxisText		MSG_CGC_SET_Y_AXIS_TEXT
+ ***********************************************************************/
+@extern method ChartGroupControlClass, MSG_CGC_SET_TITLE_TEXT
+{
+    (void) pself;
+    (void) stateFlags;
+    ChartGroupControlSetTextCommon(oself, MSG_CHART_GROUP_SET_TITLE_TEXT,
+				   @ChartTitleText);
+}
+
+@extern method ChartGroupControlClass, MSG_CGC_SET_X_AXIS_TEXT
+{
+    (void) pself;
+    (void) stateFlags;
+    ChartGroupControlSetTextCommon(oself, MSG_CHART_GROUP_SET_X_AXIS_TEXT,
+				   @XAxisTitleText);
+}
+
+@extern method ChartGroupControlClass, MSG_CGC_SET_Y_AXIS_TEXT
+{
+    (void) pself;
+    (void) stateFlags;
+    ChartGroupControlSetTextCommon(oself, MSG_CHART_GROUP_SET_Y_AXIS_TEXT,
+				   @YAxisTitleText);
+}

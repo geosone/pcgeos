@@ -1891,12 +1891,14 @@ OutputVarData(Symbol *object)
 			name = "ATTR_GEN_TRIGGER_ACTION_CLASS";
 		    }
 		}
-		if (n == 2 && (strcmp(name, "HINT_FIXED_SIZE") == 0 ||
+		if (n <= 2 && (strcmp(name, "HINT_FIXED_SIZE") == 0 ||
 			       strcmp(name, "HINT_INITIAL_SIZE") == 0 ||
 			       strcmp(name, "HINT_MINIMUM_SIZE") == 0 ||
 			       strcmp(name, "HINT_MAXIMUM_SIZE") == 0)) {
-		    /* CompSizeHintArgs without its count of children */
-		    Output("    %s = { %s, 0 };\n", name, c);
+		    /* CompSizeHintArgs without its count of children (and
+		     * its height: a width only, as Chart's uiGroup.ui) */
+		    Output("    %s = { %s, 0%s };\n", name, c,
+			   n == 1 ? ", 0" : "");
 		} else if (n == 1 && strncmp(c, "(ClassStruct *)", 15) != 0) {
 		    /* (a class is in a structure: DestinationClassArgs) */
 		    Output("    %s = %s;\n", name, c);

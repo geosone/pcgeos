@@ -889,6 +889,14 @@ extern WWFixedAsDWord	/*XXX*/
 extern WWFixedAsDWord	/*XXX*/
     _pascal GrQuickCosine(WWFixedAsDWord angle);
 
+#ifdef GEOS_PORT32
+/* polar to document coordinates: x = r cos(angle), y = -r sin(angle)
+ * (angle counterclockwise from the x axis; y grows downward) */
+extern void
+    _pascal GrPolarToCartesian(WWFixedAsDWord angle, WWFixedAsDWord distance,
+			       WWFixedAsDWord *x, WWFixedAsDWord *y);
+#endif
+
 /***/
 
 extern WWFixedAsDWord	/*XXX*/
