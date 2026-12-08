@@ -793,6 +793,15 @@ int main(int argc, char **argv)
      * (found as compress.geo: Library/User/Help/helpLink.goc) */
     Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
+    {
+        char clip[300];
+
+        /* no clipboard file of an earlier run: the runs share the
+         * top, and what one leaves in it must not reach the next */
+        snprintf(clip, sizeof(clip), "%s%cPRIVDATA%cClipboard", top, sep,
+                 sep);
+        (void) ghal_fs_delete(clip);
+    }
     Put("PRIVDATA/SPOOL", NULL, 0);	/* (the spooler's files) */
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);

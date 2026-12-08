@@ -19,8 +19,10 @@
  * Port32/GHAL-Concept.md section 4.4.
  */
 #include "ghal.h"
+#include "ghal_internal.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 /* --- ELF definitions (System V gABI) ---------------------------------- */
@@ -333,18 +335,47 @@ static int protect(ghal_module *m, const Phdr *ph, unsigned phnum,
  * the modules, so a debugger stops here to learn of them.  The name is
  * the module's DT_SONAME ("" without one), the base its ELF address 0.
  */
+/* the modules loaded, for ghal_module_debug_print (a fatal error's
+ * backtrace without a debugger: the addresses to resolve by hand) */
+#define DEBUG_MODULES 128
+static struct {
+    const void *base;
+    char        name[24];
+} debug_modules[DEBUG_MODULES];
+
 __attribute__((noinline)) void ghal_module_debug_loaded(const char *name,
                                                          const void *base)
 {
-    (void)name;
-    (void)base;
+    int i;
+
+    for (i = 0; i < DEBUG_MODULES; i++)
+        if (!debug_modules[i].base) {
+            debug_modules[i].base = base;
+            snprintf(debug_modules[i].name, sizeof(debug_modules[i].name),
+                     "%s", name);
+            break;
+        }
     __asm__ volatile("");
 }
 
 __attribute__((noinline)) void ghal_module_debug_unloaded(const void *base)
 {
-    (void)base;
+    int i;
+
+    for (i = 0; i < DEBUG_MODULES; i++)
+        if (debug_modules[i].base == base)
+            debug_modules[i].base = NULL;
     __asm__ volatile("");
+}
+
+void ghal_module_debug_print(void)
+{
+    int i;
+
+    for (i = 0; i < DEBUG_MODULES; i++)
+        if (debug_modules[i].base)
+            fprintf(stderr, "geode %-16s at %p\n", debug_modules[i].name,
+                    debug_modules[i].base);
 }
 
 ghal_status ghal_module_load(const void *image, size_t size,

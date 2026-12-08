@@ -3019,6 +3019,15 @@ int main(int argc, char **argv)
     Put("SYSTEM/PRINTER", NULL, 0);
     Put("SYSTEM/IMPEX", NULL, 0);
     Put("PRIVDATA", NULL, 0);
+    {
+        char clip[300];
+
+        /* no clipboard file of an earlier run: the runs share the
+         * top, and what one leaves in it must not reach the next */
+        snprintf(clip, sizeof(clip), "%s%cPRIVDATA%cClipboard", top, sep,
+                 sep);
+        (void) ghal_fs_delete(clip);
+    }
     Put("PRIVDATA/SPOOL", NULL, 0);
     Put("DOCUMENT", NULL, 0);
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);

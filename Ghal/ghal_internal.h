@@ -12,4 +12,8 @@
  * ghal_crit or a handler (dos32: may be called inside, it nests). */
 void ghal_irq_raise(int source);
 
+/* The modules the ELF loader holds, with their load addresses, to
+ * stderr (a fatal error's backtrace, GEOS_FATAL_ABORT). */
+void ghal_module_debug_print(void);
+
 #endif /* GHAL_INTERNAL_H */

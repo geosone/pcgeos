@@ -216,6 +216,15 @@ int main(int argc, char **argv)
     ghal_fs_mkdir(top);
     Put("PRIVDATA", NULL, 0);	/* the clipboard file */
     {
+        char clip[300];
+
+        /* no clipboard file of an earlier run: the runs share the
+         * top, and what one leaves in it must not reach the next */
+        snprintf(clip, sizeof(clip), "%s%cPRIVDATA%cClipboard", top, sep,
+                 sep);
+        (void) ghal_fs_delete(clip);
+    }
+    {
 	/* each run starts with an empty clipboard: the file a previous
 	 * run left behind only grows, until its VM header is full */
 	char clip[300];

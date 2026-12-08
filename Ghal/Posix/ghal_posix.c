@@ -12,6 +12,10 @@
 #include "ghal_internal.h"
 
 #include <errno.h>
+#ifdef __GLIBC__
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -850,6 +854,36 @@ void ghal_debug_break(void)
 {
     if (being_traced())
         raise(SIGTRAP);
+    else if (getenv("GEOS_FATAL_ABORT")) {
+        /* for errors gdb's timing hides: the stack and the geodes' load
+         * addresses (to resolve with addr2line), then a core dump */
+#ifdef __GLIBC__
+        void *frames[64];
+        Dl_info di;
+        int n = backtrace(frames, 64);
+
+        if (dladdr((void *)ghal_debug_break, &di))
+            fprintf(stderr, "program %s at %p\n", di.dli_fname, di.dli_fbase);
+        backtrace_symbols_fd(frames, n, 2);
+#endif
+        {
+            /* the frame record chain as well (backtrace() finds nothing
+             * under qemu-user): saved frame pointer, return address */
+            void **fp = __builtin_frame_address(0);
+            int k;
+
+            for (k = 0; fp && k < 48; k++) {
+                void **next = fp[0];
+
+                fprintf(stderr, "frame %p\n", fp[1]);
+                if (next <= fp || (char *)next - (char *)fp > 1 << 20)
+                    break;
+                fp = next;
+            }
+        }
+        ghal_module_debug_print();
+        abort();
+    }
 }
 
 /* ------------------------------------------------------------------ */

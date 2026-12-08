@@ -567,6 +567,15 @@ int main(int argc, char **argv)
     ghal_fs_mkdir(top);
     Put("SYSTEM", NULL, 0);
     Put("PRIVDATA", NULL, 0);
+    {
+        char clip[300];
+
+        /* no clipboard file of an earlier run: the runs share the
+         * top, and what one leaves in it must not reach the next */
+        snprintf(clip, sizeof(clip), "%s%cPRIVDATA%cClipboard", top, sep,
+                 sep);
+        (void) ghal_fs_delete(clip);
+    }
     Put("SYSTEM/ssmeta.geo", ssmeta_geode, ssmeta_geode_size);
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
     Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);

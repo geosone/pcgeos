@@ -404,14 +404,25 @@ static int OwnedHandle(Handle h, HandleEntry *he, void *ctx)
     return 0;
 }
 
+static int OwnedVM(Handle h, HandleEntry *he, void *ctx)
+{
+    GeodeHandle gh = *(GeodeHandle *) ctx;
+
+    return he->HE_owner == gh && he->HE_type == SIG_VM ? (int) h : 0;
+}
+
 /* the blocks, queues, saved-block entries, open files, VM files and
  * heap space reservations the geode owns
- * (not its core block) */
+ * (not its core block).  The VM files first: closing one writes its
+ * dirty blocks to its file, which must still be open (the handle
+ * table's order freed the file first at times: HANDLE_FREE) */
 static void FreeOwned(GeodeHandle gh)
 {
     Handle h;
 
     CORE(gh)->GC_savedBlocks = 0;
+    while ((h = (Handle) HandleEnum(OwnedVM, &gh)) != 0)
+	VMFreeHandle(h);
     while ((h = (Handle) HandleEnum(OwnedHandle, &gh)) != 0) {
 	switch (HandleEntryOf(h)->HE_type) {
 	case SIG_QUEUE:

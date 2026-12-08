@@ -368,7 +368,8 @@ void        ghal_log(int level, const char *fmt, ...)
  * newline. */
 typedef void ghal_log_sink(int level, const char *msg);
 void        ghal_log_set_sink(ghal_log_sink *sink);
-/* Stop in the host debugger if one is attached (int 3 / SIGTRAP). */
+/* Stop in the host debugger if one is attached (int 3 / SIGTRAP); on
+ * POSIX hosts without one, GEOS_FATAL_ABORT set: abort() (a core dump). */
 void        ghal_debug_break(void);
 
 /* ---------------------------------------------------------------------
