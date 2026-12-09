@@ -23,12 +23,17 @@
  * a lock of the file's handle with a timeout; the file is not shared
  * with other GEOS systems (VMA_SHARED_MULTIPLE files are not reread
  * when another wrote them).
+ * A file in VMA_NOTIFY_DIRTY mode tells its owner of its first change
+ * after an update (VMNotifyDirty: MSG_META_VM_FILE_DIRTY, which the
+ * document marks itself dirty by).
  *
  * Not yet: discarding clean blocks, saving to state, compression,
- * VMSetDirtyLimit and VMEnforceHandleLimits (kept, not enforced).
+ * the dirty limit (VMSetDirtyLimit only starts the VMA_NOTIFY_DIRTY mode
+ * of a new file), VMEnforceHandleLimits (kept, not enforced).
  */
 #include "vmemInt.h"
 #include "ghal.h"
+#include <initfile.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -237,6 +242,11 @@ VMFileHandle VMOpen(char *name, VMAccessFlags flags, VMOpenType mode,
 	return 0;
     }
     f->VF_updateCount = ReadWord(f, VMFH_UPDATE_COUNTER);
+    /* CreateVMHandle: a VMA_NOTIFY_DIRTY file tells its owner of the
+     * first change */
+    f->VF_notifyDirty = (f->VF_hdr[VMH_ATTRIBUTES] & VMA_NOTIFY_DIRTY) != 0;
+    /* VMOpenReal: no dirty limit yet */
+    f->VF_dirtyLimit = VM_DIRTY_LIMIT_NOT_SET;
     f->VF_next = vmFiles;
     vmFiles = f;
     /* make sure that any DB stuff is also sane */
@@ -248,6 +258,34 @@ VMFileHandle VMOpen(char *name, VMAccessFlags flags, VMOpenType mode,
     KernelSetError(create ? VM_CREATE_OK : readOnly ? VM_OPEN_OK_READ_ONLY
 				      : VM_OPEN_OK_READ_WRITE_NOT_SHARED);
     return f->VF_handle;
+}
+
+/*
+ * VMNotifyDirty (NotifyDirty of vmemLow.asm): the first change of a file
+ * that is clean since its update, if it is in VMA_NOTIFY_DIRTY mode,
+ * queues MSG_META_VM_FILE_DIRTY (the file handle) for the process that
+ * owns the file (its handle).  The file has one handle however often it
+ * is opened (VF_refs), so one owner hears.  Port32: always queued; the
+ * asm sent it without MF_FORCE_QUEUE (to the owner's thread at once if
+ * that was the caller, in the middle of what dirtied the block).
+ */
+void VMNotifyDirty(KVMFile *f)
+{
+    VMFileHandle fh;
+
+    if (!f->VF_notifyDirty)
+	return;
+    f->VF_notifyDirty = FALSE;
+    fh = f->VF_handle;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(MemOwner(fh), 0),
+		 KMSG_META_VM_FILE_DIRTY, &fh, sizeof(fh), NULL, 0);
+}
+
+/* VMUpdateLow: everything written, the file clean; a VMA_NOTIFY_DIRTY
+ * file tells of its next change again */
+static void Clean(KVMFile *f)
+{
+    f->VF_notifyDirty = (f->VF_hdr[VMH_ATTRIBUTES] & VMA_NOTIFY_DIRTY) != 0;
 }
 
 word VMHighUpdate(KVMFile *f)
@@ -275,8 +313,10 @@ word VMHighUpdate(KVMFile *f)
 	WriteWord(f, VMFH_UPDATE_TYPE, VMO_READ);
 	if (e)
 	    return e;
+	Clean(f);
 	return 0;
     }
+    Clean(f);
     return VM_UPDATE_NOTHING_DIRTY;
 }
 
@@ -406,6 +446,7 @@ void VMDirty(MemHandle mh)
     if (!h)
 	KernelFatal(VM_NOT_A_VM_BLOCK);
     f->VF_dirty[VM_INDEX(h)] = TRUE;
+    VMNotifyDirty(f);
 }
 
 VMBlockHandle VMAlloc(VMFileHandle file, word size, word userId)
@@ -423,6 +464,7 @@ VMBlockHandle VMAlloc(VMFileHandle file, word size, word userId)
 	f->VF_mem[VM_INDEX(h)] = mh;
 	f->VF_dirty[VM_INDEX(h)] = TRUE;
     }
+    VMNotifyDirty(f);
     return h;
 }
 
@@ -476,6 +518,7 @@ void VMModifyUserID(VMFileHandle file, VMBlockHandle block, word userId)
 
     VMCheckBlock(f, block);
     VHSet16(f, block + VMBH_UID, userId);
+    VMNotifyDirty(f);
 }
 
 Boolean VMInfo(VMFileHandle file, VMBlockHandle block, VMInfoStruct *info)
@@ -521,6 +564,7 @@ void VMSetMapBlock(VMFileHandle file, VMBlockHandle block)
     if (block)
 	VMCheckBlock(f, block);
     VHSet16(f, VMH_MAP_BLOCK, block);
+    VMNotifyDirty(f);
 }
 
 VMBlockHandle VMGetDBMap(VMFileHandle file)
@@ -530,7 +574,10 @@ VMBlockHandle VMGetDBMap(VMFileHandle file)
 
 void VMSetDBMap(VMFileHandle file, VMBlockHandle block)
 {
-    VHSet16(VMFileOf(file), VMH_DB_MAP_BLOCK, block);
+    KVMFile *f = VMFileOf(file);
+
+    VHSet16(f, VMH_DB_MAP_BLOCK, block);
+    VMNotifyDirty(f);
 }
 
 word VMGetAttributes(VMFileHandle file)
@@ -545,6 +592,9 @@ VMAttributes VMSetAttributes(VMFileHandle file, VMAttributes attrToSet,
     byte a = (byte) ((f->VF_hdr[VMH_ATTRIBUTES] & ~attrToClear) | attrToSet);
 
     VHSet8(f, VMH_ATTRIBUTES, a);
+    /* SetAttrLow: out of VMA_NOTIFY_DIRTY mode nobody hears */
+    if (!(a & VMA_NOTIFY_DIRTY))
+	f->VF_notifyDirty = FALSE;
     return a;
 }
 
@@ -581,6 +631,7 @@ VMBlockHandle VMAttach(VMFileHandle file, VMBlockHandle block, MemHandle mh)
     f->VF_mem[i] = mh;
     f->VF_dirty[i] = TRUE;
     HandleModifyOwner(mh, file);
+    VMNotifyDirty(f);
     if (MemGetInfo(mh, MGIT_FLAGS_AND_LOCK_COUNT) & HF_LMEM) {
 	((LMemBlockHeader *) MemLock(mh))->LMBH_flags |= LMF_IS_VM;
 	MemUnlock(mh);
@@ -632,6 +683,7 @@ void VMPreserveBlocksHandle(VMFileHandle file, VMBlockHandle block)
     VMCheckBlock(f, block);
     VHSet8(f, block + VMBH_FLAGS,
 	   (byte) (f->VF_hdr[block + VMBH_FLAGS] | VMBF_PRESERVE_HANDLE));
+    VMNotifyDirty(f);
 }
 
 /* ---------------------------------------------------------------------
@@ -937,9 +989,34 @@ Boolean VMCheckForModifications(VMFileHandle file)
     return (Boolean) (ReadWord(f, VMFH_UPDATE_COUNTER) != f->VF_updateCount);
 }
 
+/*
+ * VMSetDirtyLimit: 0 is the default, "[system] vmdirtylimit" (else
+ * VM_DIRTY_LIMIT_DISABLED); VM_DIRTY_LIMIT_NOT_SET is no limit one may
+ * set.  The first limit of a VMA_NOTIFY_DIRTY file (the old one not
+ * set, or another negative one) makes the file dirty and queues
+ * MSG_META_VM_FILE_AUTO_SAVE for its owner: the update that follows
+ * leaves the file clean and in the mode to tell of its first change
+ * (VMNotifyDirty), as VMOpen does for a file that is in VMA_NOTIFY_DIRTY
+ * mode already.  Not yet: the dirty size against the limit
+ * (VMTestDirtySizeForModeChange).
+ */
 void VMSetDirtyLimit(VMFileHandle file, word dirtyLimit)
 {
-    VMFileOf(file)->VF_dirtyLimit = dirtyLimit;
+    KVMFile *f = VMFileOf(file);
+    word old = f->VF_dirtyLimit;
+
+    if (!dirtyLimit &&
+	InitFileReadInteger("system", "vmdirtylimit", &dirtyLimit))
+	dirtyLimit = VM_DIRTY_LIMIT_DISABLED;
+    if (dirtyLimit == VM_DIRTY_LIMIT_NOT_SET)
+	dirtyLimit = VM_DIRTY_LIMIT_DISABLED;
+    f->VF_dirtyLimit = dirtyLimit;
+    f->VF_hdrDirty = TRUE;		/* VMMarkHeaderDirty */
+    if (!(f->VF_hdr[VMH_ATTRIBUTES] & VMA_NOTIFY_DIRTY) || !(old & 0x8000))
+	return;
+    VMNotifyDirty(f);
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(MemOwner(file), 0),
+		 KMSG_META_VM_FILE_AUTO_SAVE, &file, sizeof(file), NULL, 0);
 }
 
 void VMEnforceHandleLimits(VMFileHandle file, word low, word high)

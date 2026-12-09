@@ -467,7 +467,9 @@ KEvent *EventOf(EventHandle ev);
 #define KMSG_META_APP_SHUTDOWN			10
 #define KMSG_META_SHUTDOWN_COMPLETE		11
 #define KMSG_META_SHUTDOWN_ACK			12
+#define KMSG_META_VM_FILE_DIRTY			25
 #define KMSG_META_QUIT				26
+#define KMSG_META_VM_FILE_AUTO_SAVE		64
 #define KMSG_META_QUIT_ACK			27
 #define KMSG_META_FINISH_QUIT			52
 #define KMSG_META_OBJ_FLUSH_INPUT_QUEUE		49
@@ -945,6 +947,10 @@ typedef struct KVMFile {
     word	VF_exclOp;	/* the owner's VMOperation */
     word	VF_dirtyLimit;	/* VMSetDirtyLimit (not enforced) */
     Boolean	VF_noBackup;	/* VMUpdateNoBackup: written in place */
+    /* IVMF_NOTIFY_OWNER_ON_DIRTY: a VMA_NOTIFY_DIRTY file that is clean
+     * since its last update; the first change sends its owner
+     * MSG_META_VM_FILE_DIRTY (VMNotifyDirty) */
+    Boolean	VF_notifyDirty;
 } KVMFile;
 
 void VMFreeHandle(Handle vm);	/* vmemHigh.c: close for a freed geode */

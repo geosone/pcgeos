@@ -75,6 +75,10 @@
 #define VM_DEF_COMPACTION_THRESHOLD 70
 #define VM_HEADER_BLOCK		VMH_BLOCK_TABLE	/* its own entry */
 
+/* KVMFile.VF_dirtyLimit (VMSetDirtyLimit) */
+#define VM_DIRTY_LIMIT_NOT_SET	0x8000
+#define VM_DIRTY_LIMIT_DISABLED	0xffff
+
 /* little-endian fields of the header */
 static inline word VHGet16(const KVMFile *f, word off)
 {
@@ -146,6 +150,8 @@ word VMUpdateNoBackup(KVMFile *f);
 word VMSaveRevertCommon(KVMFile *f, Boolean save);
 /* vmemHigh.c, for vmemLow.c */
 word VMHighUpdate(KVMFile *f);
+/* NotifyDirty: the file changed (VMDirty, VMAlloc, VMAttach ...) */
+void VMNotifyDirty(KVMFile *f);
 void VMHighSetSig(KVMFile *f, VMBlockHandle h, byte sig);
 
 #endif
