@@ -1,10 +1,700 @@
 /*
- * cfolderMisc.goc -- the folders' file operations (cfolderMisc.asm).
- * Port32: so far only RecoverGetSourceFile (the Tree needs it); the
- * rest follows with CFolder.
+ * cfolderMisc.goc -- the folder's path, scan and file operations
+ * (cfolderMisc.asm): the path set (logical and actual, remote or not,
+ * the IDs for the file change notification), the directory read into
+ * the folder buffer, rescans and suspension, the select list opened,
+ * all selected or none, a file greyed, the File menu's operations on
+ * the selection, the DOS launcher's file, the parent directory as a
+ * quick transfer destination.  Port32/ABI.md 13bw.
  */
 @include "cdesktopInt.goh"
 @include "managerObjs.goh"
+#include <fileEnum.h>
+
+/*----------------------------------------------------------------------
+ *		the path
+ *--------------------------------------------------------------------*/
+
+/* (FolderSetRemoteFlag) whether the folder's directory is on this
+ * machine (FOI_remoteFlag 0) or not (-1); left alone on error */
+static void
+FolderSetRemoteFlag(optr folder, const TCHAR *path, DiskHandle disk)
+{
+    DirPathInfo dpi;
+
+    FilePushDir();
+    if (FileSetCurrentPath(disk, _TEXT("\\")) &&
+	!FileGetPathExtAttributes(path, FEA_PATH_INFO, &dpi, sizeof(dpi))) {
+	((FolderInstance *) ObjDerefMeta(folder))->FOI_remoteFlag =
+	    (dpi & DPI_EXISTS_LOCALLY) ? 0 : (word) -1;
+    }
+    FilePopDir();
+}
+
+/***********************************************************************
+ *		FolderSetPath	MSG_FOLDER_SET_PATH
+ ***********************************************************************
+ * SYNOPSIS:	the folder's path and its actual path (links followed;
+ *		the wastebasket's background for it and its children),
+ *		remote or not, the drive kept (not to state)
+ * RETURN:	TRUE on error (the folder closed via the queue)
+ ***********************************************************************/
+@extern method FolderClass, MSG_FOLDER_SET_PATH
+{
+    PathBuffer *pb;
+    TCHAR *p;
+    const TCHAR *rest;
+    DiskHandle actual;
+    word error;
+    Boolean bad;
+
+    (void) pself;
+    if (GenPathSetObjectPath(oself, path, ATTR_FOLDER_PATH_DATA,
+			     TEMP_FOLDER_SAVED_DISK_HANDLE, disk, &error)) {
+	FolderSendCloseViaQueue(oself);
+	return TRUE;
+    }
+    pb = ShellAllocPathBuffer();
+    p = pb->PB_path;
+    actual = FileConstructActualPath(&p, sizeof(pb->PB_path), disk, path,
+				     FALSE);
+    /* (never fails after GenPathSetObjectPath, but it has happened) */
+    bad = TRUE;
+    if (actual) {
+	rest = pb->PB_path;
+	if (FileParseStandardPath(actual, &rest) == SP_WASTE_BASKET) {
+	    pself = ObjDerefMeta(oself);
+	    @call FolderViewOf(pself->FOI_windowBlock)::
+		MSG_DESKTOP_VIEW_SET_INITIAL_BG_COLOR(WASTEBASKET_BACKGROUND);
+	}
+	FolderSetRemoteFlag(oself, pb->PB_path, actual);
+	pself = ObjDerefMeta(oself);
+	pself->FOI_actualDisk = actual;
+	bad = GenPathSetObjectPath(oself, pb->PB_path,
+				   ATTR_FOLDER_ACTUAL_PATH,
+				   TEMP_FOLDER_ACTUAL_SAVED_DISK_HANDLE,
+				   actual, &error);
+    }
+    ShellFreePathBuffer(pb);
+    if (bad) {
+	FolderSendCloseViaQueue(oself);
+	return TRUE;
+    }
+    *(byte *) ObjVarAddData(oself, TEMP_FOLDER_DRIVE, sizeof(byte)) =
+	DiskGetDrive(disk);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FolderCompareActualAndLogicalPaths
+ ***********************************************************************
+ * SYNOPSIS:	whether the folder's actual and logical paths are the
+ *		same (the asm's zero flag)
+ ***********************************************************************/
+Boolean
+FolderCompareActualAndLogicalPaths(optr folder)
+{
+    GenFilePath *actual = ObjVarFindData(folder, ATTR_FOLDER_ACTUAL_PATH);
+    GenFilePath *logical = ObjVarFindData(folder, ATTR_FOLDER_PATH_DATA);
+
+    if (!actual || !logical) {
+	return actual == logical;
+    }
+    return strcmp(actual->GFP_path, logical->GFP_path) == 0;
+}
+
+/* (FolderEnsurePathIDs) the IDs of the folder's path (and, for a link,
+ * of the logical path itself) kept (not to state) for the file change
+ * notification, the folder on the file change list; the current
+ * directory is the folder's.  TRUE on error. */
+Boolean
+FolderEnsurePathIDs(optr folder)
+{
+    MemHandle mh = OptrToHandle(folder);
+    ChunkHandle ids;
+    FileExtAttrDesc ea[2];
+    GenFilePath *gfp;
+    FilePathID *fpid;
+    DiskHandle disk, d = 0;
+    FileID id = 0;
+    word size, error;
+
+    if (ObjVarFindData(folder, TEMP_FOLDER_PATH_IDS)) {
+	return FALSE;
+    }
+    ids = FileGetCurrentPathIDs(mh);
+    if (!ids) {
+	return TRUE;
+    }
+    if (!FolderCompareActualAndLogicalPaths(folder)) {
+	/* the logical path is a link: its own disk and ID first */
+	disk = Folder_GetDiskAndPath(folder, &gfp);
+	FilePushDir();
+	(void) FileSetCurrentPath(disk, _TEXT("\\"));
+	ea[0].FEAD_attr = FEA_DISK;
+	ea[0].FEAD_value = &d;
+	ea[0].FEAD_size = sizeof(d);
+	ea[0].FEAD_name = NULL;
+	ea[1].FEAD_attr = FEA_FILE_ID;
+	ea[1].FEAD_value = &id;
+	ea[1].FEAD_size = sizeof(id);
+	ea[1].FEAD_name = NULL;
+	error = FileGetPathExtAttributes(gfp->GFP_path, FEA_MULTIPLE, ea, 2);
+	FilePopDir();
+	if (error) {
+	    LMemFreeHandles(mh, ids);
+	    return TRUE;
+	}
+	(void) LMemInsertAtHandles(mh, ids, 0, sizeof(FilePathID));
+	fpid = LMemDerefHandles(mh, ids);
+	fpid->FPID_disk = d;
+	fpid->FPID_id = id;
+    }
+    size = LMemGetChunkSizeHandles(mh, ids);
+    fpid = ObjVarAddData(folder, TEMP_FOLDER_PATH_IDS, size);
+    memcpy(fpid, LMemDerefHandles(mh, ids), size);
+    LMemFreeHandles(mh, ids);
+    UtilAddToFileChangeList(folder);
+    return FALSE;
+}
+
+/*----------------------------------------------------------------------
+ *		the scan
+ *--------------------------------------------------------------------*/
+
+/* what FileEnum returns for each file, at its offset in the
+ * FolderRecord */
+static FileExtAttrDesc folderScanReturnAttrs[] = {
+    { FEA_FILE_ATTR, (void *) offsetof(FolderRecord, FR_fileAttrs),
+      sizeof(FileAttrs), NULL },
+    { FEA_NAME, (void *) offsetof(FolderRecord, FR_name),
+      sizeof(FileLongName), NULL },
+    { FEA_FILE_TYPE, (void *) offsetof(FolderRecord, FR_fileType),
+      sizeof(GeosFileType), NULL },
+    { FEA_CREATOR, (void *) offsetof(FolderRecord, FR_creator),
+      sizeof(GeodeToken), NULL },
+    { FEA_TOKEN, (void *) offsetof(FolderRecord, FR_token),
+      sizeof(GeodeToken), NULL },
+    { FEA_PATH_INFO, (void *) offsetof(FolderRecord, FR_pathInfo),
+      sizeof(DirPathInfo), NULL },
+    { FEA_SIZE, (void *) offsetof(FolderRecord, FR_size),
+      sizeof(sdword), NULL },
+    { FEA_MODIFICATION, (void *) offsetof(FolderRecord, FR_modified),
+      sizeof(FileDateAndTime), NULL },
+    { FEA_CREATION, (void *) offsetof(FolderRecord, FR_created),
+      sizeof(FileDateAndTime), NULL },
+    { FEA_FILE_ID, (void *) offsetof(FolderRecord, FR_id),
+      sizeof(FileID), NULL },
+    { FEA_GEODE_ATTR, (void *) offsetof(FolderRecord, FR_geodeAttrs),
+      sizeof(GeodeAttrs), NULL },
+    { FEA_FLAGS, (void *) offsetof(FolderRecord, FR_fileFlags),
+      sizeof(GeosFileHeaderFlags), NULL },
+    { FEA_DISK, (void *) offsetof(FolderRecord, FR_disk),
+      sizeof(DiskHandle), NULL },
+    { FEA_TARGET_FILE_ID, (void *) offsetof(FolderRecord, FR_targetFileID),
+      sizeof(FileID), NULL },
+    { FEA_END_OF_LIST, NULL, 0, NULL }
+};
+
+/* (ProcessFiles) the new buffer's header and the first settings of its
+ * n records (unpositioned, the true disk the folder's but for links,
+ * GEOS files counted with their 256-byte header) */
+static void
+ProcessFiles(optr folder, MemHandle buf, word n)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    byte *fb = MemLock(buf);
+    FolderBufferHeader *fbh = (FolderBufferHeader *) fb;
+    FolderRecord *fr = FolderBufferRecords(fb);
+    word i;
+
+    fbh->FBH_handle = buf;
+    fbh->FBH_folder = folder;
+    pself->FOI_fileCount = n;
+    for (i = n; i; i--, fr++) {
+	fr->FR_invPos = i;
+	fr->FR_state = FRSF_UNPOSITIONED;
+	fr->FR_trueDH = (fr->FR_fileAttrs & FA_LINK) ? 0
+						     : pself->FOI_actualDisk;
+	if (!(fr->FR_fileAttrs & (FA_SUBDIR | FA_LINK)) &&
+	    fr->FR_fileType != GFT_NOT_GEOS_FILE) {
+	    fr->FR_size += 256;
+	}
+    }
+    pself->FOI_bufferSize = FOLDER_RECORD_OFFSET(fb, fr);
+    MemUnlock(buf);
+}
+
+/* (the scan proper) the directory read into a new folder buffer; the
+ * display list built.  TRUE on an error (reported). */
+static Boolean
+FolderScanFiles(optr folder)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    FileEnumParams fep;
+    MemHandle buf = pself->FOI_buffer;
+    word n, noFit = 0, error;
+
+    pself->FOI_buffer = 0;
+    if (buf) {
+	MemFree(buf);
+    }
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_DIRS |
+			  FESF_LEAVE_HEADER;
+    fep.FEP_returnAttrs = folderScanReturnAttrs;
+    fep.FEP_returnSize = sizeof(FolderRecord);
+    fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    fep.FEP_headerSize = sizeof(FolderBufferHeader);
+    buf = 0;
+    n = FileEnum(&fep, &buf, &noFit);
+    if (!buf) {
+	error = ThreadGetError();
+	if (error) {
+	    (void) DesktopOKError(error);
+	    return TRUE;
+	}
+	n = 0;
+    }
+    if (noFit) {
+	(void) DesktopOKError(ERROR_TOO_MANY_FILES);
+    }
+    if (n) {
+	pself = ObjDerefMeta(folder);
+	pself->FOI_buffer = buf;
+	ProcessFiles(folder, buf, n);
+    } else if (buf) {
+	MemFree(buf);		/* (the asm left it allocated) */
+    }
+    FolderLoadDirInfo(folder);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FolderScan	MSG_SCAN
+ ***********************************************************************
+ * SYNOPSIS:	the folder's directory read (the path passed is not
+ *		used), its disk's name and free space; the folder
+ *		closed if it cannot be
+ ***********************************************************************/
+@extern method FolderClass, MSG_SCAN
+{
+    DiskInfoStruct info;
+    GenFilePath *gfp;
+    DiskHandle disk;
+
+    (void) path;
+    FilePushDir();
+    ShowHourglass();
+    if (!(pself->FOI_folderState & FOS_BOGUS)) {
+	pself->FOI_folderState |= FOS_SCANNED;
+	pself->FOI_displayList = NIL;
+	pself->FOI_selectList = NIL;
+	pself->FOI_cursor = NIL;
+	pself->FOI_fileCount = 0;
+	if (GenPathSetCurrentPathFromObjectPath(oself, ATTR_FOLDER_PATH_DATA,
+					TEMP_FOLDER_SAVED_DISK_HANDLE) ||
+	    FolderEnsurePathIDs(oself)) {
+	    FolderSendCloseViaQueue(oself);
+	} else {
+	    disk = Folder_GetActualDiskAndPath(oself, &gfp);
+	    pself = ObjDerefMeta(oself);
+	    info = pself->FOI_diskInfo;
+	    if (GetVolumeNameAndFreeSpace(disk, &info)) {
+		FolderSendCloseViaQueue(oself);
+	    } else {
+		pself = ObjDerefMeta(oself);
+		pself->FOI_diskInfo = info;
+		(void) FolderScanFiles(oself);
+	    }
+	}
+    }
+    pself = ObjDerefMeta(oself);
+    numFiles += pself->FOI_fileCount;
+    HideHourglass();
+    FilePopDir();
+}
+
+/***********************************************************************
+ *		FolderCheckPath	MSG_FOLDER_CHECK_PATH
+ ***********************************************************************
+ * SYNOPSIS:	the path passed compared with the folder's actual path
+ * RETURN:	FALSE if the same; TRUE if not, *notSubdir FALSE if the
+ *		folder is a subdirectory of the path
+ ***********************************************************************/
+@extern method FolderClass, MSG_FOLDER_CHECK_PATH
+{
+    GenFilePath *gfp;
+    DiskHandle mine;
+    PathCompareType pct;
+
+    (void) pself;
+    mine = GenPathFetchDiskHandleAndDerefPath(oself, ATTR_FOLDER_ACTUAL_PATH,
+				TEMP_FOLDER_ACTUAL_SAVED_DISK_HANDLE, &gfp);
+    pct = FileComparePaths(path, disk, gfp->GFP_path, mine);
+    *notSubdir = FALSE;
+    if (pct == PCT_EQUAL) {
+	return FALSE;
+    }
+    if (pct != PCT_SUBDIR) {
+	*notSubdir = TRUE;
+    }
+    return TRUE;
+}
+
+/* (FolderGetPath) MSG_FOLDER_GET_PATH: the path into buf, its disk */
+@extern method FolderClass, MSG_FOLDER_GET_PATH
+{
+    DiskHandle disk = 0;
+    MemHandle sz;
+
+    (void) pself;
+    buf[0] = 0;
+    (void) GenPathGetObjectPath(oself, ATTR_FOLDER_PATH_DATA,
+				TEMP_FOLDER_SAVED_DISK_HANDLE, buf,
+				sizeof(PathName), &disk, &sz);
+    return disk;
+}
+
+/* (FolderRescan) MSG_RESCAN: read again, or when unsuspended */
+@extern method FolderClass, MSG_RESCAN
+{
+    if (pself->FOI_suspendCount) {
+	pself->FOI_folderState |= FOS_RESCAN_ON_UNSUSPEND;
+    } else {
+	@call oself::MSG_SCAN(NULL);
+    }
+}
+
+/* (FolderRefresh) MSG_WINDOWS_REFRESH_CURRENT: rescanned when redrawn */
+@extern method FolderClass, MSG_WINDOWS_REFRESH_CURRENT
+{
+    pself->FOI_folderState &= ~FOS_SCANNED;
+    @call oself::MSG_REDRAW();
+}
+
+/* (FolderRedraw) MSG_REDRAW: not while suspended */
+@extern method FolderClass, MSG_REDRAW
+{
+    if (pself->FOI_suspendCount) {
+	pself->FOI_folderState |= FOS_REDRAW_ON_UNSUSPEND;
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		FolderRemovingDisk	MSG_META_REMOVING_DISK
+ ***********************************************************************
+ * SYNOPSIS:	the folder closed if it is on the disk; the thread's
+ *		current directory off it
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_REMOVING_DISK
+{
+    PathName buf;
+
+    (void) pself;
+    FolderCloseIfDisk(oself, disk);
+    if (FileGetCurrentPath(buf, sizeof(buf)) == disk) {
+	(void) FileSetStandardPath(SP_TOP);
+    }
+}
+
+@extern method FolderClass, MSG_META_SUSPEND
+{
+    pself->FOI_suspendCount++;
+    EC_ERROR_IF(!pself->FOI_suspendCount, DESKTOP_FATAL_ERROR);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		FolderUnsuspend	MSG_META_UNSUSPEND
+ ***********************************************************************
+ * SYNOPSIS:	when no more suspended: what was put off done (a rescan,
+ *		else a resort or rebuild; a redraw)
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_UNSUSPEND
+{
+    FolderObjectStates state;
+
+    EC_ERROR_IF(!pself->FOI_suspendCount, DESKTOP_FATAL_ERROR);
+    if (--pself->FOI_suspendCount == 0) {
+	state = pself->FOI_folderState;
+	pself->FOI_folderState &= ~(FOS_REBUILD_ON_UNSUSPEND |
+				    FOS_RESORT_ON_UNSUSPEND |
+				    FOS_REDRAW_ON_UNSUSPEND |
+				    FOS_RESCAN_ON_UNSUSPEND);
+	if (state & FOS_RESCAN_ON_UNSUSPEND) {
+	    @call oself::MSG_RESCAN();
+	} else if (state & (FOS_RESORT_ON_UNSUSPEND |
+			    FOS_REBUILD_ON_UNSUSPEND)) {
+	    (void) BuildDisplayList(oself,
+				    (state & FOS_RESORT_ON_UNSUSPEND) != 0);
+	}
+	if (state & FOS_REDRAW_ON_UNSUSPEND) {
+	    @call oself::MSG_REDRAW();
+	}
+    }
+    @callsuper();
+}
+
+/* (FolderUnsuspendWindow) MSG_FOLDER_UNSUSPEND_WINDOW: the view
+ * updated again (a message, so that it can be queued) */
+@extern method FolderClass, MSG_FOLDER_UNSUSPEND_WINDOW
+{
+    (void) oself;
+    @send FolderViewOf(pself->FOI_windowBlock)::
+	MSG_GEN_VIEW_UNSUSPEND_UPDATE();
+}
+
+/*----------------------------------------------------------------------
+ *		the selection
+ *--------------------------------------------------------------------*/
+
+/* (FolderOpenSelectList) MSG_OPEN_SELECT_LIST: the selected files
+ * opened one by one via the queue */
+@extern method FolderClass, MSG_OPEN_SELECT_LIST
+{
+    (void) pself;
+    doingMultiFileLaunch = TRUE;
+    tooManyFoldersReported = FALSE;
+    @send, forceQueue oself::MSG_OPEN_FILE_IN_SELECT_LIST(0);
+}
+
+/***********************************************************************
+ *		FolderOpenFileInSelectList	MSG_OPEN_FILE_IN_SELECT_LIST
+ ***********************************************************************
+ * SYNOPSIS:	the entry'th selected file opened, the next one queued;
+ *		none after a detach
+ ***********************************************************************/
+@extern method FolderClass, MSG_OPEN_FILE_IN_SELECT_LIST
+{
+    byte *fb;
+    word off, n;
+    optr opened;
+
+    if (willBeDetaching != TRUE && (fb = FolderLockBuffer(pself)) != NULL) {
+	off = pself->FOI_selectList;
+	for (n = entry; off != NIL && n; n--) {
+	    off = FOLDER_RECORD(fb, off)->FR_selectNext;
+	}
+	if (off != NIL) {
+	    (void) FileOpenESDI(oself, fb, off, &opened);
+	    if (willBeDetaching != TRUE) {
+		FolderUnlockBuffer(ObjDerefMeta(oself));
+		@send, forceQueue oself::MSG_OPEN_FILE_IN_SELECT_LIST(
+								entry + 1);
+		return;
+	    }
+	}
+	FolderUnlockBuffer(ObjDerefMeta(oself));
+    }
+    doingMultiFileLaunch = FALSE;
+    tooManyFoldersReported = FALSE;
+}
+
+/* (FolderSelectAll) MSG_SELECT_ALL: the display list selected */
+@extern method FolderClass, MSG_SELECT_ALL
+{
+    byte *fb = FolderLockBuffer(pself);
+    word off;
+    FolderRecord *fr;
+
+    if (!fb) {
+	return;
+    }
+    DeselectAll(oself, fb);
+    pself = ObjDerefMeta(oself);
+    off = pself->FOI_displayList;
+    pself->FOI_selectList = off;
+    while (off != NIL) {
+	fr = FOLDER_RECORD(fb, off);
+	fr->FR_state |= FRSF_SELECTED;
+	InvertIfTarget(oself, fr);
+	off = fr->FR_displayNext;
+	fr->FR_selectNext = off;
+    }
+    PrintFolderInfoString(oself);
+    FolderUnlockBuffer(ObjDerefMeta(oself));
+}
+
+/* (FolderDeselectAll) MSG_DESELECT_ALL: nothing selected */
+@extern method FolderClass, MSG_DESELECT_ALL
+{
+    byte *fb = FolderLockBuffer(pself);
+
+    if (!fb) {
+	return;
+    }
+    DeselectAll(oself, fb);
+    PrintFolderInfoString(oself);
+    FolderUnlockBuffer(ObjDerefMeta(oself));
+}
+
+/* (FolderGreyFileCB) a FolderChildCallback: the record named data
+ * greyed (and the walk stopped) */
+static Boolean
+FolderGreyFileCB(byte *fb, FolderRecord *fr, void *data)
+{
+    if (LocalCmpStrings(fr->FR_name, data, 0)) {
+	return FALSE;
+    }
+    ExposeFolderObjectIcon(((FolderBufferHeader *) fb)->FBH_folder, fr,
+			   DFI_GREY);
+    return TRUE;
+}
+
+/* (FolderGreyFile) MSG_GREY_FILE: the file shown greyed */
+@extern method FolderClass, MSG_GREY_FILE
+{
+    (void) pself;
+    (void) FolderSendToDisplayList(oself, FolderGreyFileCB, (void *) name);
+}
+
+/*----------------------------------------------------------------------
+ *		the file operations
+ *--------------------------------------------------------------------*/
+
+@extern method FolderClass, MSG_FM_START_RENAME
+{
+    (void) pself;
+    RenameSetup();
+    if (!FolderStartFileOperation(oself, @RenameCurDir, @RenameFromEntry,
+				  @RenameBox, @RenameStatus)) {
+	RenameStuff();
+    }
+}
+
+@extern method FolderClass, MSG_FM_START_CHANGE_TOKEN
+{
+    (void) pself;
+    if (!FolderStartFileOperation(oself, @ChangeIconCurDir,
+				  @ChangeIconNameList, @ChangeIconBox,
+				  @ChangeIconStatus)) {
+	ChangeIconShowIcon();
+	@send ChangeIconBox::MSG_GEN_INTERACTION_INITIATE();
+    }
+}
+
+/* (FolderStartDeleteThrowAway) the selected files deleted, or moved
+ * to the wastebasket */
+static void
+FolderStartDeleteThrowAway(optr folder, Boolean delete)
+{
+    MemHandle mh;
+
+    if (((FolderInstance *) ObjDerefMeta(folder))->FOI_selectList == NIL) {
+	return;
+    }
+    mh = CreateFileListBuffer(folder);
+    if (!mh) {
+	return;
+    }
+    if (delete) {
+	WastebasketDeleteFiles(mh);
+    } else {
+	usingWastebasket = WASTEBASKET_WINDOW;
+	ProcessDragFilesCommon(_TEXT("\\"), SP_WASTE_BASKET, CQNF_MOVE, mh,
+			       0, 0);
+	usingWastebasket = NOT_THE_WASTEBASKET;
+    }
+    MemFree(mh);
+}
+
+@extern method FolderClass, MSG_FM_START_DELETE
+{
+    (void) pself;
+    FolderStartDeleteThrowAway(oself, TRUE);
+}
+
+@extern method FolderClass, MSG_FM_START_THROW_AWAY
+{
+    (void) pself;
+    FolderStartDeleteThrowAway(oself, FALSE);
+}
+
+/* (FolderMoveCopySetCurDir) a destination file selector set to the
+ * folder (unless restored from state or already built) */
+static void
+FolderMoveCopySetCurDir(optr folder, optr fs)
+{
+    PathName path;
+    GenFilePath *gfp;
+    DiskHandle disk;
+
+    if (!startFromScratch || @call fs::MSG_VIS_FIND_PARENT()) {
+	return;
+    }
+    disk = Folder_GetDiskAndPath(folder, &gfp);
+    strcpy(path, gfp->GFP_path);
+    (void) @call fs::MSG_GEN_PATH_SET(path, disk);
+}
+
+/* (FolderMoveCopySetSrcDir) a box's path set to the folder */
+static void
+FolderMoveCopySetSrcDir(optr folder, optr box)
+{
+    PathName path;
+    GenFilePath *gfp;
+    DiskHandle disk;
+
+    disk = Folder_GetDiskAndPath(folder, &gfp);
+    strcpy(path, gfp->GFP_path);
+    (void) @call box::MSG_GEN_PATH_SET(path, disk);
+}
+
+/***********************************************************************
+ *		FolderStartRecover	MSG_FM_START_RECOVER
+ ***********************************************************************
+ * SYNOPSIS:	from the wastebasket: the selected files (or one chosen
+ *		from it) recovered to the documents; elsewhere a file
+ *		chosen from the wastebasket recovered to the folder
+ ***********************************************************************/
+@extern method FolderClass, MSG_FM_START_RECOVER
+{
+    PathName path;
+    GenFilePath *gfp;
+    DiskHandle disk;
+    MemHandle mh = 0;
+    word error = 0;
+
+    (void) pself;
+    disk = Folder_GetDiskAndPath(oself, &gfp);
+    strcpy(path, gfp->GFP_path);
+    if (IsThisInTheWastebasket(path, disk) != WB_NOT) {
+	if (@call RecoverToEntry::MSG_GEN_PATH_SET(_TEXT("\\"),
+						   SP_DOCUMENT)) {
+	    (void) DesktopOKError(ERROR_PATH_NOT_FOUND);
+	    return;
+	}
+	pself = ObjDerefMeta(oself);
+	if (pself->FOI_selectList != NIL) {
+	    mh = CreateFileListBufferReturnError(oself, &error);
+	    if (!mh) {
+		(void) DesktopOKError(error);
+		return;
+	    }
+	}
+    } else if (@call RecoverToEntry::MSG_GEN_PATH_SET(path, disk)) {
+	(void) DesktopOKError(ERROR_PATH_NOT_FOUND);
+	return;
+    }
+    if (!mh) {
+	mh = RecoverGetSourceFile(&error);
+	if (!mh) {
+	    if (error) {
+		(void) DesktopOKError(error);
+	    }
+	    return;
+	}
+    }
+    FolderMoveCopySetSrcDir(oself, @RecoverBox);
+    if (UserDoDialog(@RecoverBox) == OKCANCEL_OK) {
+	MenuRecoverCommon(mh);
+    } else {
+	MemFree(mh);		/* (the asm kept it) */
+    }
+}
 
 /***********************************************************************
  *		RecoverGetSourceFile
@@ -65,4 +755,319 @@ RecoverGetSourceFile(word *error)
     foie->FOIE_pathInfo = DPI_EXISTS_LOCALLY;
     MemUnlock(mh);
     return mh;
+}
+
+/***********************************************************************
+ *		CreateFileListBufferReturnError
+ ***********************************************************************
+ * SYNOPSIS:	a FileQuickTransfer block with the folder's selected
+ *		files (none if it has no buffer)
+ * RETURN:	the block (unlocked), or 0 with the error in *error
+ ***********************************************************************/
+MemHandle
+CreateFileListBufferReturnError(optr folder, word *error)
+{
+    FolderInstance *pself;
+    MemHandle mh, buf;
+    FileQuickTransferHeader *fqt;
+    GenFilePath *gfp;
+    byte *fb;
+    word first, count = 0;
+    Boolean remote;
+
+    *error = 0;
+    mh = MemAlloc(INIT_NUM_DRAG_FILES * sizeof(FileOperationInfoEntry) +
+		  sizeof(FileQuickTransferHeader), HF_DYNAMIC | HF_SHARABLE,
+		  HAF_LOCK | HAF_ZERO_INIT);
+    if (!mh) {
+	*error = ERROR_INSUFFICIENT_MEMORY;
+	return 0;
+    }
+    fqt = MemDeref(mh);
+    fqt->FQTH_nextBlock = 0;
+    fqt->FQTH_UIFA = 0;
+    fqt->FQTH_diskHandle = Folder_GetDiskAndPath(folder, &gfp);
+    strcpy(fqt->FQTH_pathname, gfp->GFP_path);
+    pself = ObjDerefMeta(folder);
+    first = pself->FOI_selectList;
+    buf = pself->FOI_buffer;
+    if (buf) {
+	fb = MemLock(buf);
+	if (first != NIL &&
+	    GetFolderBufferNames(fb, first, mh,
+				 sizeof(FileQuickTransferHeader),
+				 (word) MemGetInfo(mh, MGIT_SIZE), &count,
+				 &remote)) {
+	    MemUnlock(buf);
+	    MemUnlock(mh);
+	    MemFree(mh);
+	    *error = ERROR_INSUFFICIENT_MEMORY;
+	    return 0;
+	}
+	MemUnlock(buf);
+    }
+    fqt = MemDeref(mh);
+    fqt->FQTH_numFiles = count;
+    MemUnlock(mh);
+    return mh;
+}
+
+/***********************************************************************
+ *		CreateFileListBuffer
+ ***********************************************************************
+ * SYNOPSIS:	as CreateFileListBufferReturnError, the error reported
+ * RETURN:	the block, or 0
+ ***********************************************************************/
+MemHandle
+CreateFileListBuffer(optr folder)
+{
+    word error;
+    MemHandle mh = CreateFileListBufferReturnError(folder, &error);
+
+    if (!mh) {
+	(void) DesktopOKError(error);
+    }
+    return mh;
+}
+
+/* (FolderGetSelection) MSG_META_APP_GET_SELECTION: the selected files'
+ * block, 0 if it cannot be made */
+@extern method FolderClass, MSG_META_APP_GET_SELECTION
+{
+    word error;
+
+    (void) pself;
+    return CreateFileListBufferReturnError(oself, &error);
+}
+
+@extern method FolderClass, MSG_FM_START_CREATE_DIR
+{
+    (void) pself;
+    if (!FolderStartFileOperation(oself, @CreateDirCurDir, NullOptr,
+				  @CreateDirBox, @CreateDirStatus)) {
+	CreateDirStuff();
+    }
+}
+
+/* (FolderStartMove, FolderStartCopy) the selected files moved or copied
+ * where the box says */
+static void
+FolderStartMoveCopy(optr folder, optr toEntry, optr box, Boolean move)
+{
+    MemHandle mh;
+
+    if (((FolderInstance *) ObjDerefMeta(folder))->FOI_selectList == NIL) {
+	return;
+    }
+    FolderMoveCopySetCurDir(folder, toEntry);
+    FolderMoveCopySetSrcDir(folder, box);
+    if (UserDoDialog(box) != OKCANCEL_OK) {
+	return;
+    }
+    mh = CreateFileListBuffer(folder);
+    if (!mh) {
+	return;
+    }
+    if (move) {
+	MenuMoveCommon(mh);
+    } else {
+	MenuCopyCommon(mh);
+    }
+}
+
+@extern method FolderClass, MSG_FM_START_MOVE
+{
+    (void) pself;
+    FolderStartMoveCopy(oself, @MoveToEntry, @MoveBox, TRUE);
+}
+
+@extern method FolderClass, MSG_FM_START_COPY
+{
+    (void) pself;
+    FolderStartMoveCopy(oself, @CopyToEntry, @CopyBox, FALSE);
+}
+
+@extern method FolderClass, MSG_FM_START_DUPLICATE
+{
+    (void) pself;
+    DuplicateSetup();
+    if (!FolderStartFileOperation(oself, @DuplicateCurDir,
+				  @DuplicateFromEntry, @DuplicateBox,
+				  @DuplicateStatus)) {
+	DuplicateStuff();
+    }
+}
+
+/***********************************************************************
+ *		CheckIfBatComExe
+ ***********************************************************************
+ * SYNOPSIS:	whether a three-letter extension is COM, EXE or one of
+ *		the batch extensions ([system] batch ext, else BAT BTM)
+ * RETURN:	FALSE if it is (the asm's carry clear), TRUE if not
+ ***********************************************************************/
+Boolean
+CheckIfBatComExe(const TCHAR *ext)
+{
+    MemHandle mh = 0;
+    word size;
+    const TCHAR *p;
+    Boolean not = TRUE;
+
+    if (!ext[0] || !ext[1] || !ext[2] || ext[3]) {
+	return TRUE;
+    }
+    if (!strcmp(ext, _TEXT("COM")) || !strcmp(ext, _TEXT("EXE"))) {
+	return FALSE;
+    }
+    if (InitFileReadStringBlock("system", "batch ext", &mh,
+				IFCC_UPCASE << IFRF_CHAR_CONVERT_OFFSET,
+				&size)) {
+	mh = 0;
+	p = _TEXT("BAT BTM");
+    } else {
+	p = MemLock(mh);
+    }
+    /* three-letter extensions apart by blanks */
+    for (;;) {
+	while (*p == ' ' || *p == '\t') {
+	    p++;
+	}
+	if (!p[0] || !p[1] || !p[2]) {
+	    break;
+	}
+	if (p[0] == ext[0] && p[1] == ext[1] && p[2] == ext[2]) {
+	    not = FALSE;
+	    break;
+	}
+	p += 3;
+    }
+    if (mh) {
+	MemUnlock(mh);
+	MemFree(mh);		/* (the asm only unlocked it) */
+    }
+    return not;
+}
+
+/* (CheckIfSingleFileIsCorrect) a DOS program (creating a launcher) or
+ * a launcher (editing one): FALSE if the file is right, TRUE if not */
+static Boolean
+CheckIfSingleFileIsCorrect(const FolderRecord *fr)
+{
+    const TCHAR *dot;
+
+    if (creatingLauncher != 1) {
+	return !(fr->FR_fileType == GFT_EXECUTABLE &&
+		 fr->FR_creator.GT_chars[0] == 'L' &&
+		 fr->FR_creator.GT_chars[1] == 'A' &&
+		 fr->FR_creator.GT_chars[2] == 'U' &&
+		 fr->FR_creator.GT_chars[3] == 'N' &&
+		 fr->FR_creator.GT_manufID == MANUFACTURER_ID_GEOWORKS);
+    }
+    if (fr->FR_fileAttrs & FA_SUBDIR) {
+	return TRUE;
+    }
+    dot = strchr(fr->FR_name, '.');
+    return !dot || CheckIfBatComExe(dot + 1);
+}
+
+/***********************************************************************
+ *		FolderCreateEditDosLauncher	MSG_CREATE_DOS_LAUNCHER,
+ *						MSG_EDIT_DOS_LAUNCHER
+ ***********************************************************************
+ * SYNOPSIS:	the one selected file, if right, taken for the launcher;
+ *		else the box to choose one brought up
+ ***********************************************************************/
+static void
+FolderCreateEditDosLauncher(optr folder)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    word sel = pself->FOI_selectList;
+    MemHandle buf = pself->FOI_buffer;
+    FolderRecord *fr;
+    GenFilePath *gfp;
+    PathName path;
+    DiskHandle disk;
+    Boolean bad = TRUE;
+    optr trigger, box;
+
+    if (sel != NIL) {
+	fr = FOLDER_RECORD(MemLock(buf), sel);
+	if (fr->FR_selectNext == NIL) {
+	    memcpy(launcherGeosName, fr->FR_name, FILE_LONGNAME_BUFFER_SIZE);
+	    memcpy(launchFileName, fr->FR_name, FILE_LONGNAME_BUFFER_SIZE);
+	    bad = CheckIfSingleFileIsCorrect(fr);
+	}
+	MemUnlock(buf);
+    }
+    if (!bad) {
+	disk = Folder_GetDiskAndPath(folder, &gfp);
+	strcpy(path, gfp->GFP_path);
+	DOSLauncherFileSelected(disk, path);
+	return;
+    }
+    if (creatingLauncher) {
+	trigger = @GetCreateLauncherFileBoxSelectTrigger;
+	box = @GetCreateLauncherFileBox;
+    } else {
+	trigger = @GetEditLauncherFileBoxSelectTrigger;
+	box = @GetEditLauncherFileBox;
+    }
+    @call trigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send, forceQueue box::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@extern method FolderClass, MSG_CREATE_DOS_LAUNCHER
+{
+    (void) pself;
+    FolderCreateEditDosLauncher(oself);
+}
+
+@extern method FolderClass, MSG_EDIT_DOS_LAUNCHER
+{
+    (void) pself;
+    FolderCreateEditDosLauncher(oself);
+}
+
+@extern method FolderClass, MSG_FM_START_CHANGE_ATTR
+{
+    (void) pself;
+    if (!FolderStartFileOperation(oself, @ChangeAttrCurDir,
+				  @ChangeAttrNameList, @ChangeAttrBox,
+				  @ChangeAttrStatus)) {
+	ChangeAttrShowAttrs();
+    }
+}
+
+@extern method FolderClass, MSG_FM_GET_INFO
+{
+    (void) pself;
+    if (!FolderStartFileOperation(oself, @GetInfoPath, @GetInfoFileList,
+				  @GetInfoBox, NullOptr)) {
+	@call GetInfoBox::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_NOW);
+	(void) ShowCurrentGetInfoFile();
+    }
+}
+
+/***********************************************************************
+ *		FolderUpDirQT	MSG_UP_DIR_QT
+ ***********************************************************************
+ * SYNOPSIS:	the files of the list moved or copied to the folder's
+ *		parent (nothing at the root); the list freed
+ ***********************************************************************/
+@extern method FolderClass, MSG_UP_DIR_QT
+{
+    PathName path;
+    DiskHandle disk;
+    ClipboardQuickNotifyFlags qnf;
+
+    (void) pself;
+    if (!GetFolderParentPath(oself, path, &disk) &&
+	!GetQuickTransferMethod(disk, fqt, &qnf)) {
+	if (IsThisInTheWastebasket(path, disk) != WB_NOT) {
+	    usingWastebasket = WASTEBASKET_WINDOW;
+	}
+	ProcessDragFilesCommon(path, disk, qnf, fqt, 0, 0);
+	usingWastebasket = NOT_THE_WASTEBASKET;
+    }
+    MemFree(fqt);
 }

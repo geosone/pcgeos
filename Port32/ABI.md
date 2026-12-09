@@ -11755,7 +11755,7 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   argument; goc does not check the argument count, so two calls
   without it got a Boolean as the target (`MSG_WINDOWS_CLOSE_TARGET`,
   the disk rename box).
-- **The Folder** (in progress): its buffer's records are named by
+- **The Folder**: its buffer's records are named by
   offset (`FOLDER_RECORD(fb, off)`, NIL `0xffff`); the routines that
   walked the display or select list with a callback and the carry
   take a `FolderChildCallback` returning TRUE to stop. Helpers that
@@ -11764,8 +11764,24 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   stray `cx` the asm ORed into `FR_state`, retries the token lookup
   after the application installed its token, and unlocks the buffer
   and hides the hourglass when the sort fails. `LocalIsSpace` is the
-  kernel's routine in all of GeoManager (`localize.h` makes it a macro
-  for `isspace`, which a geode cannot import).
+  kernel's routine in all of GeoManager, as is `LocalIsUpper`
+  (`localize.h` makes them macros for `isspace` and `isupper`, which a
+  geode cannot import).  More changes against the asm: the quick
+  transfer's `CQTRI_strategy` is 0 (as the Tree's); `LaunchGeosFile`
+  frees the launch block when out of memory; `OpenAssociatedDataFile`
+  sizes its buffer for parameters and a full path; `FolderScanFiles`
+  frees an empty FileEnum block; the recover box's cancel frees its
+  file list; `CheckIfBatComExe` frees the ini block;
+  `CreateFileListBufferReturnError` copes with a folder without a
+  buffer; `ClipboardDoneWithItem` only after an item; the lasso's
+  cleanup only with its GState; `FolderStartFileOperation` tests the
+  real select list (the asm read the folder block through the file
+  list's chunk); `FolderRescanFolderEntry` unlocks the buffer when a
+  record is dropped. Printing loads `spool.geo` from `SP_SYSTEM`, calls
+  `SpoolGetNumPrinters` by its entry (13) and records
+  `MSG_PRINT_CONTROL_INITIATE_OUTPUT_UI` without a class, so GeoManager
+  imports nothing from the spooler. Not ported: the NewDesk, BA and
+  ZMGR paths.
 - **Test**: `app.geomanager` (`Port32/Tests/Appl/test_geomanager.c`,
   driver `Geode/gmtest.goc`) starts GeoManager as the UI does and quits
   it.

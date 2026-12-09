@@ -1,0 +1,585 @@
+/*
+ * cfolderButton.goc -- what the folder's mouse buttons start
+ * (cfolderButton.asm): the quick transfer of the selected files (the
+ * drag region, the transfer item with their FQT block), and opening a
+ * record: a folder in a new window, a GEOS application or document
+ * through the process, a DOS program or a data file associated with
+ * one through DosExec (with the parameters of the [fileManager]
+ * mappings, asked for if they are "?").
+ *
+ * Records go by their offset in the locked folder buffer fb.
+ * Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+@extern chunk folderIconRegion;
+@extern chunk fileIconRegion;
+@extern chunk multiIconRegion;
+
+/* (the asm's select list check of SelectCorrectIconRegion and
+ * BuildDragFileList) the head of the files to drag: the select list
+ * if fileToMoveCopy is in it, else fileToMoveCopy alone */
+static word
+DragListHead(FolderInstance *pself, byte *fb)
+{
+    word o;
+
+    for (o = pself->FOI_selectList; o != NIL;
+	 o = FOLDER_RECORD(fb, o)->FR_selectNext) {
+	if (o == fileToMoveCopy) {
+	    return pself->FOI_selectList;
+	}
+    }
+    FOLDER_RECORD(fb, fileToMoveCopy)->FR_selectNext = NIL;
+    return fileToMoveCopy;
+}
+
+/* (SelectCorrectIconRegion) the drag region: several files, a folder
+ * or a file */
+static optr
+SelectCorrectIconRegion(optr folder)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    byte *fb = FolderLockBuffer(pself);
+    const FolderRecord *fr;
+    optr region;
+
+    if (!fb) {
+	return @fileIconRegion;
+    }
+    fr = FOLDER_RECORD(fb, DragListHead(pself, fb));
+    if (fr->FR_selectNext != NIL) {
+	region = @multiIconRegion;
+    } else if (fr->FR_fileAttrs & FA_SUBDIR) {
+	region = @folderIconRegion;
+    } else {
+	region = @fileIconRegion;
+    }
+    FolderUnlockBuffer(pself);
+    return region;
+}
+
+/* (BuildDragFileList) the FQT block of the files to drag in the UI's
+ * transfer file: the folder's path, an entry per file; the true disk
+ * (the folder's actual disk) and whether one is remote.  TRUE (the
+ * asm's carry) if out of memory, no block left. */
+static Boolean
+BuildDragFileList(optr folder, byte *fb, VMBlockHandle *block,
+		  DiskHandle *trueDH, Boolean *remote)
+{
+    VMFileHandle file = ClipboardGetClipboardFile();
+    word size = INIT_NUM_DRAG_FILES * sizeof(FileOperationInfoEntry) +
+		sizeof(FileQuickTransferHeader);
+    VMBlockHandle vb;
+    MemHandle mem, sz;
+    FileQuickTransferHeader *fqt;
+    FolderInstance *pself;
+    DiskHandle disk = 0, actual;
+    word head, count;
+    Boolean error;
+
+    vb = VMAlloc(file, size, 0);
+    fqt = VMLock(file, vb, &mem);
+    (void) GenPathGetObjectPath(folder, ATTR_FOLDER_PATH_DATA,
+				TEMP_FOLDER_SAVED_DISK_HANDLE,
+				fqt->FQTH_pathname, sizeof(fqt->FQTH_pathname),
+				&disk, &sz);
+    fqt = MemDeref(mem);
+    fqt->FQTH_diskHandle = disk;
+    fqt->FQTH_nextBlock = 0;
+    fqt->FQTH_UIFA = 0;
+    fqt->FQTH_numFiles = 0;
+    pself = ObjDerefMeta(folder);
+    actual = pself->FOI_actualDisk;
+    head = DragListHead(pself, fb);
+    error = GetFolderBufferNames(fb, head, mem,
+				 sizeof(FileQuickTransferHeader), size,
+				 &count, remote);
+    if (!error) {
+	fqt = MemDeref(mem);
+	fqt->FQTH_numFiles = count;
+	*trueDH = actual;
+    }
+    VMDirty(mem);
+    VMUnlock(mem);
+    if (error) {
+	VMFree(file, vb);
+	return TRUE;
+    }
+    *block = vb;
+    return FALSE;
+}
+
+/* (GenerateDragFileListItem) the quick transfer item of the dragged
+ * files (CIFI_extra1 the true disk, CIFI_extra2 remote or not); TRUE
+ * if out of memory */
+static Boolean
+GenerateDragFileListItem(optr folder, TransferBlockID *id)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    byte *fb = FolderLockBuffer(pself);
+    VMFileHandle file;
+    VMBlockHandle fqtBlock, hdrBlock;
+    MemHandle mem;
+    ClipboardItemHeader *hdr;
+    DiskHandle trueDH = 0;
+    Boolean remote = FALSE, error;
+
+    if (!fb) {
+	return TRUE;
+    }
+    error = BuildDragFileList(folder, fb, &fqtBlock, &trueDH, &remote);
+    FolderUnlockBuffer(ObjDerefMeta(folder));
+    if (error) {
+	return TRUE;
+    }
+    file = ClipboardGetClipboardFile();
+    hdrBlock = VMAlloc(file, sizeof(ClipboardItemHeader), 0);
+    hdr = VMLock(file, hdrBlock, &mem);
+    memset(hdr, 0, sizeof(ClipboardItemHeader));
+    hdr->CIH_owner = folder;
+    hdr->CIH_flags = CIF_QUICK;
+    hdr->CIH_sourceID = NullOptr;
+    hdr->CIH_formatCount = 1;
+    hdr->CIH_formats[0].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_FILES);
+    hdr->CIH_formats[0].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(fqtBlock);
+    hdr->CIH_formats[0].CIFI_extra1 = (word) trueDH;
+    hdr->CIH_formats[0].CIFI_extra2 = remote ? (word) -1 : 0;
+    VMDirty(mem);
+    VMUnlock(mem);
+    *id = BlockIDFromFileAndBlock(file, hdrBlock);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		StartDragMoveOrCopy
+ ***********************************************************************
+ * SYNOPSIS:	a quick transfer of the selected files (or of
+ *		fileToMoveCopy) started from (x, y): the drag region
+ *		following the mouse, the folder told when it ends
+ * RETURN:	TRUE (the asm's carry) if not started (one going on, or
+ *		out of memory, reported)
+ ***********************************************************************/
+Boolean
+StartDragMoveOrCopy(optr folder, sword x, sword y)
+{
+    FolderInstance *pself;
+    ClipboardQuickTransferRegionInfo ri;
+    optr region = SelectCorrectIconRegion(folder);
+    MemHandle regionBlock = OptrToHandle(region);
+    XYValueAsDWord screen;
+    TransferBlockID id;
+    sword sx = x, sy = y;
+    Boolean busy;
+
+    memset(&ri, 0, sizeof(ri));
+    ri.CQTRI_strategy = 0;		/* (Port32: not used) */
+    pself = ObjDerefMeta(folder);
+    if (pself->DVI_gState) {
+	screen = GrTransform(pself->DVI_gState, x, y);
+	sx = DWORD_X(screen);
+	sy = DWORD_Y(screen);
+    }
+    ri.CQTRI_regionPos.P_x = sx - DRAG_REGION_WIDTH / 2;
+    ri.CQTRI_regionPos.P_y = sy - DRAG_REGION_HEIGHT / 2;
+    (void) MemLock(regionBlock);
+    ri.CQTRI_region = DragIconRegionOptr(region);
+    busy = ClipboardStartQuickTransfer(CQTF_USE_REGION | CQTF_NOTIFICATION,
+				       CQTF_MOVE, sx, sy, &ri, folder);
+    MemUnlock(regionBlock);
+    if (busy) {
+	return TRUE;
+    }
+    pself = ObjDerefMeta(folder);
+    pself->FOI_folderState |= FOS_FEEDBACK_ON;
+    if (GenerateDragFileListItem(folder, &id)) {
+	@call folder::MSG_FOLDER_STOP_FEEDBACK();
+	ClipboardAbortQuickTransfer();
+	(void) DesktopOKError(ERROR_INSUFFICIENT_MEMORY);
+	return TRUE;
+    }
+    ClipboardRegisterItem(id, CIF_QUICK);
+    pself = ObjDerefMeta(folder);
+    @call FolderViewOf(pself->FOI_windowBlock)::
+	MSG_GEN_VIEW_ALLOW_GLOBAL_TRANSFER();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ValidateExecutableLink
+ ***********************************************************************
+ * SYNOPSIS:	whether the target of a link to a program is gone
+ *		(reported then)
+ ***********************************************************************/
+Boolean
+ValidateExecutableLink(optr folder, byte *fb, word off)
+{
+    PathName dummy;
+    TCHAR *p = dummy;
+    word error;
+
+    BuildOpenFilePathname(folder, FOLDER_RECORD(fb, off));
+    if (FileConstructActualPath(&p, sizeof(dummy), openFileDiskHandle,
+				pathBuffer, FALSE)) {
+	return FALSE;
+    }
+    error = ThreadGetError();
+    if (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND) {
+	error = ERROR_LINK_TARGET_GONE;
+    }
+    (void) DesktopOKError(error);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		InheritAndCreateNewFolderWindow
+ ***********************************************************************
+ * SYNOPSIS:	a new folder window for the path (GeoManager's take
+ *		nothing from the folder it is opened from)
+ * RETURN:	TRUE (the asm's carry) if none was created (*error as
+ *		CreateNewFolderWindow's); else its folder in *opened
+ ***********************************************************************/
+Boolean
+InheritAndCreateNewFolderWindow(optr folder, const TCHAR *path,
+				DiskHandle disk, optr *opened, word *error)
+{
+    (void) folder;
+    return CreateNewFolderWindow(path, disk, opened, error);
+}
+
+/***********************************************************************
+ *		GetErrFilenameBuffer
+ ***********************************************************************
+ * SYNOPSIS:	a LoadAppData block for the load's error report: the
+ *		application's token, the name PrepESDIForError saved
+ * RETURN:	its handle, 0 if out of memory
+ ***********************************************************************/
+MemHandle
+GetErrFilenameBuffer(const GeodeToken *token)
+{
+    MemHandle mem = MemAlloc(sizeof(LoadAppData), HF_DYNAMIC, 0);
+    LoadAppData *lad;
+
+    if (!mem) {
+	return 0;
+    }
+    lad = MemLock(mem);
+    lad->LAD_token = *token;
+    memcpy(lad->LAD_file, fileOperationInfoEntryBuffer.FOIE_name,
+	   sizeof(lad->LAD_file));
+    MemUnlock(mem);
+    return mem;
+}
+
+/***********************************************************************
+ *		LaunchCreateAppLaunchBlock
+ ***********************************************************************
+ * SYNOPSIS:	the AppLaunchBlock to open the record (opening or
+ *		printing): an application by its path (in the document
+ *		directory), a document by the folder's actual path and
+ *		its name (the creator found by IACP)
+ * RETURN:	0 and the block (unlocked) in *alb, the application's
+ *		token in *token; or ERROR_INSUFFICIENT_MEMORY
+ ***********************************************************************/
+word
+LaunchCreateAppLaunchBlock(optr folder, byte *fb, word off, MemHandle *alb,
+			   GeodeToken *token)
+{
+    const FolderRecord *fr = FOLDER_RECORD(fb, off);
+    AppLaunchBlock *a;
+    GenFilePath *gfp;
+    DiskHandle disk, dh;
+    TCHAR *p;
+    MemHandle mem;
+
+    mem = MemAlloc(sizeof(AppLaunchBlock), HF_DYNAMIC | HF_SHARABLE,
+		   HAF_ZERO_INIT);
+    if (!mem) {
+	return ERROR_INSUFFICIENT_MEMORY;
+    }
+    if (fr->FR_fileType == GFT_EXECUTABLE) {
+	*token = fr->FR_token;
+	BuildOpenFilePathname(folder, fr);
+	a = MemLock(mem);
+	CopyNullTermString(a->ALB_appRef.AIR_fileName, pathBuffer);
+	a->ALB_appRef.AIR_diskHandle = openFileDiskHandle;
+	a->ALB_diskHandle = SP_DOCUMENT;
+	a->ALB_path[0] = C_BACKSLASH;
+	a->ALB_path[1] = 0;
+    } else {
+	a = MemLock(mem);
+	disk = Folder_GetDiskAndPath(folder, &gfp);
+	p = a->ALB_path;
+	dh = FileConstructActualPath(&p, sizeof(a->ALB_path), disk,
+				     gfp->GFP_path, FALSE);
+	if (!dh) {
+	    /* Port32: the asm stored whatever the failed call left */
+	    CopyNullTermString(a->ALB_path, gfp->GFP_path);
+	    dh = disk;
+	}
+	a->ALB_diskHandle = dh;
+	CopyNullTermString(a->ALB_dataFile, fr->FR_name);
+	*token = fr->FR_creator;
+	a->ALB_appRef.AIR_diskHandle = 0;	/* IACP finds it */
+    }
+    MemUnlock(mem);
+    *alb = mem;
+    return 0;
+}
+
+/* (LaunchGeosFile) a GEOS application or document (or a DOS file with
+ * a creator) started through the process */
+static void
+LaunchGeosFile(optr folder, byte *fb, word off)
+{
+    MemHandle alb, lad;
+    GeodeToken token;
+    word error;
+
+    PrepESDIForError(FOLDER_RECORD(fb, off));
+    error = LaunchCreateAppLaunchBlock(folder, fb, off, &alb, &token);
+    if (!error) {
+	lad = GetErrFilenameBuffer(&token);
+	if (lad) {
+	    @send, forceQueue ConstructOptr(GeodeGetProcessHandle(), 0)::
+		MSG_DESKTOP_LOAD_APPLICATION(lad, alb);
+	    return;
+	}
+	MemFree(alb);			/* (the asm kept it) */
+	error = ERROR_INSUFFICIENT_MEMORY;
+    }
+    (void) DesktopOKError(error);
+}
+
+/* (FindPromptOnReturnState) the DosExecFlags of the option "ask before
+ * returning" */
+static DosExecFlags
+FindPromptOnReturnState(void)
+{
+    return @call OptionsList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+		OMI_ASK_BEFORE_RETURNING) ? DEF_PROMPT : 0;
+}
+
+/* (AskUserForParametersIfNeeded) parameters "?" asked of the user
+ * (into params): TRUE if there are any; *detaching if the box was not
+ * OKed (run nothing) */
+static Boolean
+AskUserForParametersIfNeeded(const TCHAR *appl, TCHAR *params,
+			     Boolean *detaching)
+{
+    if (params[0] != C_QUESTION_MARK || params[1]) {
+	return TRUE;
+    }
+    CallSetText(@DosParameterApplication, appl);
+    if (UserDoDialog(@DosParameterBox) != OKCANCEL_OK) {
+	*detaching = TRUE;
+	return FALSE;
+    }
+    return @call DosParameterEntry::MSG_VIS_TEXT_GET_ALL_PTR(params) != 0;
+}
+
+/***********************************************************************
+ *		CheckParameters
+ ***********************************************************************
+ * SYNOPSIS:	the parameters of a DOS program from the parameter
+ *		mappings: an entry of a name only matches the program's
+ *		name, one with a path its full path (the program's must
+ *		have one); quotes around them dropped, "?" asked for
+ * RETURN:	TRUE with them in assocParametersBuffer; else none, and
+ *		*detaching if the user did not want to run it
+ ***********************************************************************/
+static Boolean
+CheckParameters(const TCHAR *appl, Boolean *detaching)
+{
+    const TCHAR *list, *s;
+    TCHAR *d, first;
+    Boolean found = FALSE;
+
+    *detaching = FALSE;
+    if (!dosParameterMapBuffer) {
+	return FALSE;
+    }
+    list = MemLock(dosParameterMapBuffer);
+    while (GetNextMappingEntry(&list)) {
+	if (GetTailComponent(mappingField1) == mappingField1) {
+	    if (!CheckFilemaskLow(mappingField1, GetTailComponent(appl))) {
+		continue;
+	    }
+	} else if (GetTailComponent(appl) == appl ||
+		   !CheckFilemaskLow(mappingField1, appl)) {
+	    continue;
+	}
+	s = mappingField2;
+	first = *s;
+	if (first == C_QUOTE) {
+	    s++;
+	}
+	d = CopyNullString(assocParametersBuffer, s);
+	if (first == C_QUOTE && d > assocParametersBuffer) {
+	    d--;			/* the closing quote */
+	}
+	*d = 0;
+	found = AskUserForParametersIfNeeded(appl, assocParametersBuffer,
+					     detaching);
+	break;
+    }
+    MemUnlock(dosParameterMapBuffer);
+    return found;
+}
+
+/***********************************************************************
+ *		CheckAssociation
+ ***********************************************************************
+ * SYNOPSIS:	whether the file is a data file of a DOS program by the
+ *		association mappings: a mask of a name only, or of a
+ *		path that must be the folder's
+ * RETURN:	TRUE with the program's name in assocApplicationBuffer
+ ***********************************************************************/
+static Boolean
+CheckAssociation(optr folder, const TCHAR *name)
+{
+    PathName path;
+    GenFilePath *gfp;
+    const TCHAR *list;
+    TCHAR *tail, *mask, save;
+    Boolean found = FALSE, same;
+
+    (void) Folder_GetDiskAndPath(folder, &gfp);
+    CopyNullTermString(path, gfp->GFP_path);
+    if (!dosAssociationMapBuffer) {
+	return FALSE;
+    }
+    list = MemLock(dosAssociationMapBuffer);
+    while (GetNextMappingEntry(&list)) {
+	tail = GetTailComponent(mappingField1);
+	mask = mappingField1;
+	if (tail != mappingField1) {
+	    save = tail[-1];
+	    tail[-1] = 0;		/* the mask's path alone */
+	    same = CompareString(mappingField1, path) == 0;
+	    tail[-1] = save;
+	    if (!same) {
+		continue;
+	    }
+	    mask = tail;
+	}
+	if (CheckFilemaskLow(mask, name)) {
+	    CopyNullTermString(assocApplicationBuffer, mappingField2);
+	    found = TRUE;
+	    break;
+	}
+    }
+    MemUnlock(dosAssociationMapBuffer);
+    return found;
+}
+
+/* (OpenAssociatedDataFile) the program associated with the data file
+ * (in assocApplicationBuffer, found on the DOS path) run on it, in the
+ * folder */
+static void
+OpenAssociatedDataFile(optr folder, const TCHAR *name)
+{
+    PathName parent, dosPath;
+    TCHAR child[DOS_PARAMETERS_BUFFER_LENGTH + PATH_BUFFER_SIZE + 1], *d;
+    GenFilePath *gfp;
+    DiskHandle disk;
+    Boolean detaching;
+    word error;
+
+    disk = Folder_GetDiskAndPath(folder, &gfp);
+    CopyNullTermString(dosPath, gfp->GFP_path);
+    d = child;
+    if (CheckParameters(assocApplicationBuffer, &detaching)) {
+	d = CopyNullString(d, assocParametersBuffer);
+	*d++ = ' ';
+    } else if (detaching) {
+	return;
+    }
+    CopyNullTermString(d, name);
+    CopyNullTermString(parent, assocApplicationBuffer);
+    error = DosExec(parent, 0, child, dosPath, disk,
+		    FindPromptOnReturnState());
+    if (error) {
+	(void) DesktopOKError(error);
+    }
+}
+
+/* (LaunchMSDOSApplication) the DOS program run in the folder, with
+ * the parameters of the mappings */
+static void
+LaunchMSDOSApplication(optr folder, const TCHAR *name)
+{
+    PathName parent, dosPath;
+    TCHAR child[DOS_PARAMETERS_BUFFER_LENGTH + 1], *d = child;
+    GenFilePath *gfp;
+    DiskHandle disk;
+    Boolean detaching;
+    word error;
+
+    disk = Folder_GetDiskAndPath(folder, &gfp);
+    CopyNullTermString(dosPath, gfp->GFP_path);
+    CopyNullTermString(CopyNullSlashString(parent, gfp->GFP_path), name);
+    if (CheckParameters(parent, &detaching)) {
+	d = CopyNullString(d, assocParametersBuffer);
+    } else if (detaching) {
+	return;
+    }
+    *d = 0;
+    error = DosExec(parent, disk, child, dosPath, disk,
+		    FindPromptOnReturnState());
+    if (error && error != ERROR_DOS_EXEC_IN_PROGRESS) {
+	(void) DesktopOKError(error);
+    }
+}
+
+/***********************************************************************
+ *		FileOpenESDI
+ ***********************************************************************
+ * SYNOPSIS:	the record opened: a folder in a new window; a GEOS
+ *		file (or a DOS file with a creator) by its application;
+ *		a DOS file by its associated program; a DOS program run;
+ *		anything else an error.  Nothing but folders while file
+ *		linking.
+ * RETURN:	TRUE (the asm's carry) if a folder window was not
+ *		opened, the connection or a link's target in the way;
+ *		*opened the new folder (NullOptr if none)
+ ***********************************************************************/
+Boolean
+FileOpenESDI(optr folder, byte *fb, word off, optr *opened)
+{
+    FolderRecord *fr = FOLDER_RECORD(fb, off);
+    word error;
+
+    *opened = NullOptr;
+    if (fr->FR_fileAttrs & FA_SUBDIR) {
+	BuildOpenFilePathname(folder, fr);
+	return InheritAndCreateNewFolderWindow(folder, pathBuffer,
+					       openFileDiskHandle, opened,
+					       &error);
+    }
+    if (connection == CT_FILE_LINKING) {
+	(void) DesktopOKError(ERROR_RFSD_ACTIVE);
+	return TRUE;
+    }
+    if ((fr->FR_fileAttrs & FA_LINK) &&
+	ValidateExecutableLink(folder, fb, off)) {
+	return TRUE;
+    }
+    if (fr->FR_fileType != GFT_NOT_GEOS_FILE) {
+	LaunchGeosFile(folder, fb, off);
+	return FALSE;
+    }
+    PrepESDIForError(fr);
+    if (fr->FR_state & FRSF_DOS_FILE_WITH_CREATOR) {
+	LaunchGeosFile(folder, fb, off);
+    } else if (CheckAssociation(folder, fr->FR_name)) {
+	OpenAssociatedDataFile(folder, fr->FR_name);
+    } else if (CheckDOSExecutable(fr)) {
+	LaunchMSDOSApplication(folder, fr->FR_name);
+    } else {
+	(void) DesktopOKError(ERROR_CANT_OPEN_FILE);
+    }
+    return FALSE;
+}

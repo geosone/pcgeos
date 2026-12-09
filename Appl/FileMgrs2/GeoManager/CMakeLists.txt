@@ -58,6 +58,12 @@ set(_manager_goc
     ${_cd}/CFolder/cfolderDisplay.goc
     ${_cd}/CFolder/cfolderPlacement.goc
     ${_cd}/CFolder/cfolderActionObscure.goc
+    ${_cd}/CFolder/cfolderSelect.goc
+    ${_cd}/CFolder/cfolderButton.goc
+    ${_cd}/CFolder/cfolderKeyboard.goc
+    ${_cd}/CFolder/cfolderFileChange.goc
+    ${_cd}/CFolder/cfolderOperations.goc
+    ${_cd}/CFolder/cfolderPrint.goc
     ${_cd}/CDeskVis/cdeskvisClass.goc
     ${_cd}/CTool/ctoolProcess.goc
     ${_cd}/CTool/ctoolToolMgr.goc

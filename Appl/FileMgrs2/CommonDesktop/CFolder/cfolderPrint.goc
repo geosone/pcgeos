@@ -1,0 +1,230 @@
+/*
+ * cfolderPrint.goc -- the selected files printed (cfolderPrint.asm):
+ * each document's application started for printing only over IACP,
+ * told to print, then to close the document again.
+ * Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include <iacp.goh>
+@include <Objects/gDocC.goh>
+@include <spool.goh>
+#include <geoworks.h>
+#include <library.h>
+#include <resource.h>
+@include <Objects/gFieldC.goh>
+
+/* the asm's ALF_OPEN_FOR_IACP_ONLY (alb.def; ui.goh calls the bit
+ * ALF_LAUNCHED_FOR_PRINTING_ONLY) */
+#ifndef ALF_OPEN_FOR_IACP_ONLY
+#define ALF_OPEN_FOR_IACP_ONLY	0x04
+#endif
+
+/* SpoolGetNumPrinters of spool.geo by its entry (spool.gp order) */
+#define SPOOL_ENTRY_GET_NUM_PRINTERS	13
+typedef word SpoolGetNumPrintersProc(PrinterDriverType type, byte local);
+
+/* whether there is any printer (the spooler loaded for the asking) */
+static Boolean
+FolderAnyPrinters(void)
+{
+    GeodeHandle lib;
+    GeodeLoadError err;
+    SpoolGetNumPrintersProc *count;
+    word n = 0;
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    lib = GeodeUseLibrary("spool.geo", 0, 0, &err);
+    FilePopDir();
+    if (!lib) {
+	return FALSE;
+    }
+    count = (SpoolGetNumPrintersProc *)
+	ProcGetLibraryEntry(lib, SPOOL_ENTRY_GET_NUM_PRINTERS);
+    if (count) {
+	n = count((PrinterDriverType) (PDT_ALL & 0xff), 0);
+    }
+    GeodeFreeLibrary(lib);
+    return n != 0;
+}
+
+/* (checkIfDetaching) TRUE if the field is going away (no field, or it
+ * has DETACH_DATA) */
+static Boolean
+FolderPrintIsDetaching(void)
+{
+    optr field = @call GeodeGetAppObject(0)::
+	MSG_GEN_GUP_FIND_OBJECT_OF_CLASS(&GenFieldClass);
+
+    if (!OptrToHandle(field)) {
+	return TRUE;
+    }
+    return @call field::MSG_META_GET_VAR_DATA(DETACH_DATA, 0, NULL) !=
+	(word) -1;
+}
+
+/***********************************************************************
+ *		PrintInitiatePrint
+ ***********************************************************************
+ * SYNOPSIS:	the connected application's document waited for, then
+ *		its print control told to print (and waited for); the
+ *		completion messages come back to a queue of our own
+ ***********************************************************************/
+static void
+PrintInitiatePrint(IACPConnection conn)
+{
+    QueueHandle q = GeodeAllocQueue();
+    optr reply = ConstructOptr(q, NullChunk);
+    EventHandle done, ev;
+
+    done = @record reply::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+					  GWNT_DOCUMENT_OPEN_COMPLETE, 0);
+    ev = @record GenDocumentClass::MSG_META_DUMMY();
+    (void) IACPSendMessage(conn, ev, (TravelOption) TO_APP_MODEL, done, IACPS_CLIENT);
+    ObjFreeMessage(QueueGetMessage(q));
+
+    done = @record reply::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+					  GWNT_SPOOL_PRINTING_COMPLETE, 0);
+    /* (no class: GeoManager does not import spool.geo's
+     * PrintControlClass; an event without one goes to the print
+     * control as it is) */
+    ev = @record null::MSG_PRINT_CONTROL_INITIATE_OUTPUT_UI(PDT_PRINTER);
+    (void) IACPSendMessage(conn, ev, (TravelOption) TO_PRINT_CONTROL, done, IACPS_CLIENT);
+    ObjFreeMessage(QueueGetMessage(q));
+    GeodeFreeQueue(q);
+}
+
+/***********************************************************************
+ *		LoadApplicationAndPrint
+ ***********************************************************************
+ * SYNOPSIS:	the application of the launch block started (or found)
+ *		for printing only, the document printed and closed if
+ *		it was opened for that; nameBuf (the LoadAppData of the
+ *		error reports) freed, or used for the error
+ ***********************************************************************/
+void
+LoadApplicationAndPrint(MemHandle alb, MemHandle nameBuf)
+{
+    LoadAppData *lad;
+    GeodeToken token;
+    IACPConnection conn;
+    word n;
+
+    ShowHourglass();
+    GetLoadAppGenParent(alb);
+    lad = MemLock(nameBuf);
+    token = lad->LAD_token;
+    MemUnlock(nameBuf);
+    conn = IACPConnect(&token, IACPCF_FIRST_ONLY |
+		       (IACPSM_USER_INTERACTIBLE << IACPCF_SERVER_MODE_OFFSET),
+		       alb, NullOptr, &n);
+    if (conn == IACP_NO_CONNECTION) {
+	/* (n holds the error) */
+	ReportLoadError(n, nameBuf);
+	HideHourglass();
+	return;
+    }
+    PrintInitiatePrint(conn);
+    (void) IACPSendMessage(conn,
+	@record GenDocumentClass::MSG_GEN_DOCUMENT_CLOSE_IF_OPEN_FOR_IACP_ONLY(),
+	(TravelOption) TO_APP_MODEL, 0, IACPS_CLIENT);
+    IACPShutdown(conn, NullOptr);
+    MemFree(nameBuf);
+    HideHourglass();
+}
+
+/* (PrintGeosFile) the record's application started to print it */
+static void
+PrintGeosFile(optr folder, byte *fb, word off)
+{
+    MemHandle alb, nameBuf;
+    GeodeToken token;
+    AppLaunchBlock *a;
+    word error;
+
+    PrepESDIForError(FOLDER_RECORD(fb, off));
+    error = LaunchCreateAppLaunchBlock(folder, fb, off, &alb, &token);
+    if (error) {
+	(void) DesktopOKError(error);
+	return;
+    }
+    a = MemLock(alb);
+    a->ALB_launchFlags |= ALF_OVERRIDE_MULTIPLE_INSTANCE |
+	ALF_OPEN_FOR_IACP_ONLY;
+    MemUnlock(alb);
+    nameBuf = GetErrFilenameBuffer(&token);
+    if (!nameBuf) {
+	(void) DesktopOKError(ERROR_INSUFFICIENT_MEMORY);
+	return;
+    }
+    LoadApplicationAndPrint(alb, nameBuf);
+}
+
+/***********************************************************************
+ *		FilePrintESDI
+ ***********************************************************************
+ * SYNOPSIS:	the record printed if it can be: a GEOS document (not a
+ *		folder or an application) or a DOS file with a creator;
+ *		a link's target checked first
+ ***********************************************************************/
+void
+FilePrintESDI(optr folder, byte *fb, word off)
+{
+    FolderRecord *fr = FOLDER_RECORD(fb, off);
+
+    if (fr->FR_fileAttrs & FA_SUBDIR) {
+	return;
+    }
+    if (fr->FR_fileType == GFT_NOT_GEOS_FILE) {
+	if (!(fr->FR_state & FRSF_DOS_FILE_WITH_CREATOR)) {
+	    return;
+	}
+    } else if (fr->FR_fileType == GFT_EXECUTABLE) {
+	return;
+    }
+    if ((fr->FR_fileAttrs & FA_LINK) &&
+	ValidateExecutableLink(folder, fb, off)) {
+	return;
+    }
+    PrintGeosFile(folder, fb, off);
+}
+
+/***********************************************************************
+ *		FolderStartPrint	MSG_FM_START_PRINT
+ ***********************************************************************
+ * SYNOPSIS:	the selected files printed one by one (if there is a
+ *		printer), until the system detaches; GeoManager brought
+ *		to the top again
+ ***********************************************************************/
+@extern method FolderClass, MSG_FM_START_PRINT
+{
+    byte *fb;
+    word off;
+
+    doingMultiFileLaunch = TRUE;
+    if (pself->FOI_selectList == NIL) {
+	doingMultiFileLaunch = FALSE;
+	return;
+    }
+    if (!FolderAnyPrinters()) {
+	(void) DesktopOKError(ERROR_NO_PRINTER);
+	doingMultiFileLaunch = FALSE;
+	return;
+    }
+    pself = ObjDerefMeta(oself);
+    fb = FolderLockBuffer(pself);
+    if (!fb) {
+	doingMultiFileLaunch = FALSE;
+	return;
+    }
+    for (off = pself->FOI_selectList; off != NIL;
+	 off = FOLDER_RECORD(fb, off)->FR_selectNext) {
+	FilePrintESDI(oself, fb, off);
+	if (FolderPrintIsDetaching()) {
+	    break;
+	}
+    }
+    FolderUnlockBuffer(ObjDerefMeta(oself));
+    @call GeodeGetAppObject(0)::MSG_GEN_BRING_TO_TOP();
+    doingMultiFileLaunch = FALSE;
+}

@@ -1,0 +1,688 @@
+/*
+ * cfolderKeyboard.goc -- the folder's keyboard (cfolderKeyboard.asm):
+ * the cursor moved to the nearest icon in the direction of an arrow
+ * key (wrapping to the next or previous line), Home, End, Enter to
+ * open, a letter to the next file starting with it; Shift-arrows
+ * extending the selection, Space toggling an icon, Shift-F8 the
+ * multi-select mode, Ctrl-/ and Ctrl-\ all and none.  Anything else
+ * goes back up to the view.
+ *
+ * The key routines get the locked buffer fb and the current record's
+ * offset; they return TRUE (the asm's carry) with the new one in *sel.
+ * Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+typedef Boolean FolderKeyRoutine(optr folder, byte *fb, word cur,
+				 word *sel);
+
+/* the middle of two coordinates as the asm takes it */
+#define MIDDLE(a, b)	((sword) ((word) ((word) (b) - (word) (a)) >> 1) + (a))
+
+/* (FolderCalcIconScore) the record at off scored for a distance d in
+ * the key's direction and p across it: only inside the 45 degree
+ * wedge, the squared distance over 8|d - p| + 1; the lowest (the last
+ * of equals) is the best so far */
+static void
+FolderCalcIconScore(sword d, sword p, word off, dword *bestScore,
+		    word *bestSoFar)
+{
+    word k;
+    sword diff;
+    sdword dist;
+    dword score;
+
+    if (d < p) {
+	return;
+    }
+    diff = (sword) (d - p);
+    if (diff < 0) {
+	diff = (sword) -diff;
+    }
+    k = (word) ((word) diff << 3) + 1;
+    if (!k) {
+	return;
+    }
+    dist = (sdword) d * d + (sdword) p * p;
+    score = (dword) dist / k;	/* (GrUDivWWFixed of dist / 65536) */
+    if (*bestScore >= score) {
+	*bestScore = score;
+	*bestSoFar = off;
+    }
+}
+
+/* (FolderKeyUp/Down/Left/Right) the best icon in a direction: vertical
+ * for up and down, forward for down and right */
+static Boolean
+FolderKeyDirection(byte *fb, word displayList, word cur, Boolean vertical,
+		   Boolean forward, word *sel)
+{
+    const FolderRecord *c = FOLDER_RECORD(fb, cur), *fr;
+    const Rectangle *b;
+    dword bestScore = (dword) -1;
+    word bestSoFar = cur, o;
+    sword center, ref, d, p, lo, hi, pos;
+
+    if (!vertical && forward && c->FR_displayNext == NIL) {
+	return FALSE;			/* the last one: none to the right */
+    }
+    if (vertical) {
+	center = MIDDLE(c->FR_iconBounds.R_left, c->FR_iconBounds.R_right);
+	ref = c->FR_iconBounds.R_top;
+    } else {
+	center = MIDDLE(c->FR_iconBounds.R_top, c->FR_iconBounds.R_bottom);
+	ref = c->FR_iconBounds.R_left;
+    }
+    for (o = displayList; o != NIL; o = fr->FR_displayNext) {
+	fr = FOLDER_RECORD(fb, o);
+	b = &fr->FR_iconBounds;
+	if (vertical) {
+	    pos = b->R_top;
+	    lo = b->R_left;
+	    hi = b->R_right;
+	} else {
+	    pos = b->R_left;
+	    lo = b->R_top;
+	    hi = b->R_bottom;
+	}
+	if (forward ? pos <= ref : pos >= ref) {
+	    continue;
+	}
+	p = (center < lo) ? (sword) (lo - center) : (sword) (center - hi);
+	d = forward ? (sword) (pos - ref) : (sword) (ref - pos);
+	FolderCalcIconScore(d, p, o, &bestScore, &bestSoFar);
+    }
+    *sel = bestSoFar;
+    return bestSoFar != cur;
+}
+
+static Boolean
+FolderKeyUp(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyDirection(fb, ((FolderInstance *) ObjDerefMeta(folder))->
+			      FOI_displayList, cur, TRUE, FALSE, sel);
+}
+
+static Boolean
+FolderKeyDown(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyDirection(fb, ((FolderInstance *) ObjDerefMeta(folder))->
+			      FOI_displayList, cur, TRUE, TRUE, sel);
+}
+
+static Boolean
+FolderKeyLeft(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyDirection(fb, ((FolderInstance *) ObjDerefMeta(folder))->
+			      FOI_displayList, cur, FALSE, FALSE, sel);
+}
+
+static Boolean
+FolderKeyRight(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyDirection(fb, ((FolderInstance *) ObjDerefMeta(folder))->
+			      FOI_displayList, cur, FALSE, TRUE, sel);
+}
+
+/* (FolderKeyHome) the first icon */
+static Boolean
+FolderKeyHome(optr folder, byte *fb, word cur, word *sel)
+{
+    (void) fb;
+    (void) cur;
+    *sel = ((FolderInstance *) ObjDerefMeta(folder))->FOI_displayList;
+    return TRUE;
+}
+
+/* (FolderKeyEnd) the last icon */
+static Boolean
+FolderKeyEnd(optr folder, byte *fb, word cur, word *sel)
+{
+    word o;
+
+    (void) folder;
+    if (FOLDER_RECORD(fb, cur)->FR_displayNext == NIL) {
+	return FALSE;
+    }
+    for (o = cur; o != NIL; o = FOLDER_RECORD(fb, o)->FR_displayNext) {
+	*sel = o;
+    }
+    return TRUE;
+}
+
+/* (FolderKeyEnter) the selection opened; no new one */
+static Boolean
+FolderKeyEnter(optr folder, byte *fb, word cur, word *sel)
+{
+    (void) fb;
+    (void) cur;
+    (void) sel;
+    @call folder::MSG_OPEN_SELECT_LIST();
+    return FALSE;
+}
+
+/* (FolderKeyEnterClose) the folder closed, the selection opened */
+static Boolean
+FolderKeyEnterClose(optr folder, byte *fb, word cur, word *sel)
+{
+    @call folder::MSG_CLOSE_FOLDER_WIN();
+    return FolderKeyEnter(folder, fb, cur, sel);
+}
+
+/* (FolderKeyNoWrap) no wrapping for this key */
+static Boolean
+FolderKeyNoWrap(optr folder, byte *fb, word cur, word *sel)
+{
+    (void) folder;
+    (void) fb;
+    (void) cur;
+    (void) sel;
+    return FALSE;
+}
+
+/* the coordinates a wrap goes by: the middle of the current icon
+ * (vertical: of its width), the coordinate of a record measured from
+ * it, the one that breaks ties (forward: the smallest wins, backward:
+ * the largest) */
+static sword
+WrapCenter(const FolderRecord *c, Boolean vertical)
+{
+    return vertical ?
+	MIDDLE(c->FR_iconBounds.R_left, c->FR_iconBounds.R_right) :
+	MIDDLE(c->FR_iconBounds.R_top, c->FR_iconBounds.R_bottom);
+}
+
+/***********************************************************************
+ *		FolderKeyWrapForward (FolderKeyWrapRight, -Down)
+ ***********************************************************************
+ * SYNOPSIS:	at the end of a line: the first icon of the next line
+ *		(right: the left-most of the nearest row below; down:
+ *		the top-most of the nearest column to the right), if
+ *		going on in the direction from it does not lead back
+ *		here; else the next nearer row is tried
+ ***********************************************************************/
+static Boolean
+FolderKeyWrapForward(optr folder, byte *fb, word cur, word *sel,
+		     Boolean vertical)
+{
+    FolderKeyRoutine *move = vertical ? FolderKeyDown : FolderKeyRight;
+    word displayList = ((FolderInstance *) ObjDerefMeta(folder))->
+			FOI_displayList;
+    const FolderRecord *fr;
+    word bestSoFar = cur, o, old, n;
+    sword bestScore, bestTie, minScore = 0, center, d, tie;
+
+    for (;;) {
+	bestScore = 32767;
+	bestTie = 32767;
+	center = WrapCenter(FOLDER_RECORD(fb, cur), vertical);
+	for (o = displayList; o != NIL; o = fr->FR_displayNext) {
+	    fr = FOLDER_RECORD(fb, o);
+	    if (vertical) {
+		d = (sword) (fr->FR_iconBounds.R_left - center);
+		tie = fr->FR_iconBounds.R_top;
+	    } else {
+		d = (sword) (fr->FR_iconBounds.R_top - center);
+		tie = fr->FR_iconBounds.R_left;
+	    }
+	    if (d <= 0 || d > bestScore ||
+		(d == bestScore && tie >= bestTie) || d <= minScore) {
+		continue;
+	    }
+	    bestTie = tie;
+	    bestScore = d;
+	    bestSoFar = o;
+	}
+	o = bestSoFar;
+	while (FOLDER_RECORD(fb, o)->FR_displayNext != NIL &&
+	       move(folder, fb, o, &n)) {
+	    o = n;
+	}
+	if (o != cur) {
+	    *sel = bestSoFar;
+	    return TRUE;
+	}
+	minScore = bestScore;
+	old = bestSoFar;
+	bestSoFar = cur;
+	if (old == cur) {
+	    *sel = cur;
+	    return FALSE;
+	}
+    }
+}
+
+/***********************************************************************
+ *		FolderKeyWrapBackward (FolderKeyWrapLeft, -Up)
+ ***********************************************************************
+ * SYNOPSIS:	at the start of a line: the last icon of the previous
+ *		line (left: the right-most of the nearest row above; up:
+ *		the bottom-most of the nearest column to the left), as
+ *		FolderKeyWrapForward; one more try if nothing was found
+ ***********************************************************************/
+static Boolean
+FolderKeyWrapBackward(optr folder, byte *fb, word cur, word *sel,
+		      Boolean vertical)
+{
+    FolderKeyRoutine *move = vertical ? FolderKeyUp : FolderKeyLeft;
+    word displayList = ((FolderInstance *) ObjDerefMeta(folder))->
+			FOI_displayList;
+    const FolderRecord *fr;
+    word bestSoFar = cur, o, old, n;
+    sword bestScore, bestTie, maxScore = 0, center, d, tie;
+    Boolean failedToAdvance = FALSE;
+
+    for (;;) {
+	bestScore = -32767;
+	bestTie = 0;
+	center = WrapCenter(FOLDER_RECORD(fb, cur), vertical);
+	for (o = displayList; o != NIL; o = fr->FR_displayNext) {
+	    fr = FOLDER_RECORD(fb, o);
+	    if (vertical) {
+		d = (sword) (fr->FR_iconBounds.R_left - center);
+		tie = fr->FR_iconBounds.R_bottom;
+	    } else {
+		d = (sword) (fr->FR_iconBounds.R_top - center);
+		tie = fr->FR_iconBounds.R_right;
+	    }
+	    if (d >= 0 || d < bestScore ||
+		(d == bestScore && tie <= bestTie) || d >= maxScore) {
+		continue;
+	    }
+	    bestTie = tie;
+	    bestScore = d;
+	    bestSoFar = o;
+	}
+	o = bestSoFar;
+	while (o != displayList && move(folder, fb, o, &n)) {
+	    o = n;
+	}
+	if (o != cur) {
+	    *sel = bestSoFar;
+	    return TRUE;
+	}
+	maxScore = bestScore;
+	old = bestSoFar;
+	bestSoFar = cur;
+	if (old != cur) {
+	    continue;
+	}
+	if (failedToAdvance) {
+	    *sel = cur;
+	    return FALSE;
+	}
+	failedToAdvance = TRUE;
+    }
+}
+
+static Boolean
+FolderKeyWrapRight(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyWrapForward(folder, fb, cur, sel, FALSE);
+}
+
+static Boolean
+FolderKeyWrapDown(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyWrapForward(folder, fb, cur, sel, TRUE);
+}
+
+static Boolean
+FolderKeyWrapLeft(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyWrapBackward(folder, fb, cur, sel, FALSE);
+}
+
+static Boolean
+FolderKeyWrapUp(optr folder, byte *fb, word cur, word *sel)
+{
+    return FolderKeyWrapBackward(folder, fb, cur, sel, TRUE);
+}
+
+/* (calcSelectRegion) the rectangle spanned by two records' bounding
+ * boxes, one pixel in */
+static void
+CalcSelectRegion(const FolderRecord *a, const FolderRecord *b, Rectangle *r)
+{
+    r->R_left = ((a->FR_boundBox.R_left < b->FR_boundBox.R_left) ?
+		 a->FR_boundBox.R_left : b->FR_boundBox.R_left) + 1;
+    r->R_top = ((a->FR_boundBox.R_top < b->FR_boundBox.R_top) ?
+		a->FR_boundBox.R_top : b->FR_boundBox.R_top) + 1;
+    r->R_right = ((a->FR_boundBox.R_right > b->FR_boundBox.R_right) ?
+		  a->FR_boundBox.R_right : b->FR_boundBox.R_right) - 1;
+    r->R_bottom = ((a->FR_boundBox.R_bottom > b->FR_boundBox.R_bottom) ?
+		   a->FR_boundBox.R_bottom : b->FR_boundBox.R_bottom) - 1;
+}
+
+/* whether a record's bounding box touches the rectangle */
+static Boolean
+RecordInRegion(const FolderRecord *fr, const Rectangle *r)
+{
+    return !(r->R_left > fr->FR_boundBox.R_right ||
+	     r->R_right < fr->FR_boundBox.R_left ||
+	     r->R_top > fr->FR_boundBox.R_bottom ||
+	     r->R_bottom < fr->FR_boundBox.R_top);
+}
+
+/***********************************************************************
+ *		FolderSelectKeysExtend
+ ***********************************************************************
+ * SYNOPSIS:	the cursor moved with the key routine, the selection
+ *		the icons from the anchor (the cursor's icon at the
+ *		first extend) to it: those in only one of the old and
+ *		new spans toggled
+ * RETURN:	TRUE with the buffer left locked (*fbp) and the new
+ *		cursor in *rec, to be made visible
+ ***********************************************************************/
+static Boolean
+FolderSelectKeysExtend(optr folder, FolderKeyRoutine *move, byte **fbp,
+		       word *rec)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    word cur = pself->FOI_cursor, sel, o, anchor;
+    Rectangle oldRegion, newRegion;
+    FolderRecord *fr;
+    byte *fb;
+
+    if (cur == NIL) {
+	return FALSE;
+    }
+    fb = FolderLockBuffer(pself);
+    if (!fb) {
+	return FALSE;
+    }
+    if (pself->FOI_anchorIcon == NIL) {
+	pself->FOI_anchorIcon = cur;
+    }
+    if (!move(folder, fb, cur, &sel)) {
+	FolderUnlockBuffer(ObjDerefMeta(folder));
+	return FALSE;
+    }
+    pself = ObjDerefMeta(folder);
+    anchor = pself->FOI_anchorIcon;
+    CalcSelectRegion(FOLDER_RECORD(fb, cur), FOLDER_RECORD(fb, anchor),
+		     &oldRegion);
+    CalcSelectRegion(FOLDER_RECORD(fb, sel), FOLDER_RECORD(fb, anchor),
+		     &newRegion);
+    SetCursor(pself, fb, sel);
+    pself = ObjDerefMeta(folder);
+    for (o = pself->FOI_displayList; o != NIL; o = fr->FR_displayNext) {
+	fr = FOLDER_RECORD(fb, o);
+	if (RecordInRegion(fr, &oldRegion) == RecordInRegion(fr, &newRegion)) {
+	    continue;
+	}
+	if (fr->FR_state & FRSF_SELECTED) {
+	    RemoveFromSelectList(folder, fb, o);
+	} else {
+	    AddToSelectList(folder, fb, o);
+	}
+    }
+    PrintFolderInfoString(folder);
+    *fbp = fb;
+    *rec = sel;
+    return TRUE;
+}
+
+static Boolean
+FolderSelectKeysExtendLeft(optr folder, byte **fbp, word *rec)
+{
+    return FolderSelectKeysExtend(folder, FolderKeyLeft, fbp, rec);
+}
+
+static Boolean
+FolderSelectKeysExtendRight(optr folder, byte **fbp, word *rec)
+{
+    return FolderSelectKeysExtend(folder, FolderKeyRight, fbp, rec);
+}
+
+static Boolean
+FolderSelectKeysExtendUp(optr folder, byte **fbp, word *rec)
+{
+    return FolderSelectKeysExtend(folder, FolderKeyUp, fbp, rec);
+}
+
+static Boolean
+FolderSelectKeysExtendDown(optr folder, byte **fbp, word *rec)
+{
+    return FolderSelectKeysExtend(folder, FolderKeyDown, fbp, rec);
+}
+
+/* (FolderSelectKeysToggleIcon) the cursor's icon selected or not */
+static Boolean
+FolderSelectKeysToggleIcon(optr folder, byte **fbp, word *rec)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    word cur;
+    byte *fb;
+
+    (void) fbp;
+    (void) rec;
+    pself->FOI_anchorIcon = NIL;
+    cur = pself->FOI_cursor;
+    if (cur == NIL || !(fb = FolderLockBuffer(pself))) {
+	return FALSE;
+    }
+    if (FOLDER_RECORD(fb, cur)->FR_state & FRSF_SELECTED) {
+	UnselectESDIEntry(folder, fb, cur);
+    } else {
+	SelectESDIEntry(folder, fb, cur);
+    }
+    FolderUnlockBuffer(ObjDerefMeta(folder));
+    return FALSE;
+}
+
+/* (FolderSelectKeysToggleMultiSelect) the multi-select mode toggled */
+static Boolean
+FolderSelectKeysToggleMultiSelect(optr folder, byte **fbp, word *rec)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+
+    (void) fbp;
+    (void) rec;
+    pself->FOI_anchorIcon = NIL;
+    pself->FOI_folderState ^= FOS_MULTI_SELECT_MODE;
+    return FALSE;
+}
+
+/* (FolderSelectKeysSelectAll) all files selected */
+static Boolean
+FolderSelectKeysSelectAll(optr folder, byte **fbp, word *rec)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+
+    (void) fbp;
+    (void) rec;
+    pself->FOI_anchorIcon = NIL;
+    @call folder::MSG_SELECT_ALL();
+    return FALSE;
+}
+
+/* (FolderSelectKeysDeselectAll) no file selected */
+static Boolean
+FolderSelectKeysDeselectAll(optr folder, byte **fbp, word *rec)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+
+    (void) fbp;
+    (void) rec;
+    pself->FOI_anchorIcon = NIL;
+    @call folder::MSG_DESELECT_ALL();
+    return FALSE;
+}
+
+typedef Boolean FolderSelectKeyRoutine(optr folder, byte **fbp, word *rec);
+
+/* (folderSelectKeysTable) */
+static const KeyboardShortcut folderSelectKeysTable[] = {
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_NUMPAD_4),	/* extend left */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_NUMPAD_6),	/* extend right */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_NUMPAD_8),	/* extend up */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_NUMPAD_2),	/* extend down */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0x0, C_SPACE),	/* toggle icon */
+    GOC_KeyboardShortcut(0, 0, 0, 1, 0xf, VC_F8),	/* multi-select */
+    GOC_KeyboardShortcut(1, 0, 1, 0, 0x0, C_SLASH),	/* select all */
+    GOC_KeyboardShortcut(1, 0, 1, 0, 0x0, C_BACKSLASH)	/* deselect all */
+};
+
+static FolderSelectKeyRoutine *const folderSelectKeysRoutineTable[] = {
+    FolderSelectKeysExtendLeft, FolderSelectKeysExtendRight,
+    FolderSelectKeysExtendUp, FolderSelectKeysExtendDown,
+    FolderSelectKeysToggleIcon, FolderSelectKeysToggleMultiSelect,
+    FolderSelectKeysSelectAll, FolderSelectKeysDeselectAll
+};
+
+/* (folderKeysTable) */
+static const KeyboardShortcut folderKeysTable[] = {
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_LEFT),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_RIGHT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_JOYSTICK_180),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_JOYSTICK_0),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_JOYSTICK_90),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_JOYSTICK_270),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_UP),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_DOWN),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_ENTER),
+    GOC_KeyboardShortcut(0, 0, 1, 0, 0xf, VC_ENTER),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_FIRE_BUTTON_1),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_FIRE_BUTTON_2),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_HOME),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_END),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_TAB),
+    GOC_KeyboardShortcut(0, 0, 0, 1, 0xf, VC_TAB)
+};
+
+static FolderKeyRoutine *const folderKeysRoutineTable[] = {
+    FolderKeyLeft, FolderKeyRight, FolderKeyLeft, FolderKeyRight,
+    FolderKeyUp, FolderKeyDown, FolderKeyUp, FolderKeyDown,
+    FolderKeyEnter, FolderKeyEnterClose, FolderKeyEnter, FolderKeyEnter,
+    FolderKeyHome, FolderKeyEnd, FolderKeyRight, FolderKeyLeft
+};
+
+static FolderKeyRoutine *const folderKeysWrapTable[] = {
+    FolderKeyWrapLeft, FolderKeyWrapRight, FolderKeyWrapLeft,
+    FolderKeyWrapRight, FolderKeyWrapUp, FolderKeyWrapDown,
+    FolderKeyWrapUp, FolderKeyWrapDown,
+    FolderKeyNoWrap, FolderKeyNoWrap, FolderKeyNoWrap, FolderKeyNoWrap,
+    FolderKeyNoWrap, FolderKeyNoWrap, FolderKeyWrapRight, FolderKeyWrapLeft
+};
+
+#define NUM_ENTRIES(t)	(sizeof(t) / sizeof((t)[0]))
+
+/***********************************************************************
+ *		FolderKbdChar	MSG_META_KBD_CHAR
+ ***********************************************************************
+ * SYNOPSIS:	a select key, a navigation key (from the cursor, else
+ *		the selection; the first icon if neither) or the first
+ *		letter of a file's name: the new icon selected (only
+ *		the cursor moved in the multi-select mode) and made
+ *		visible; anything else (and releases, and a repeated
+ *		Enter) to the view
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_KBD_CHAR
+{
+    byte *fb;
+    word off, idx, cur, sel = NIL, start, o;
+    const FolderRecord *fr;
+
+    if (!(flags & (CF_FIRST_PRESS | CF_REPEAT_PRESS))) {
+	goto fup;
+    }
+    off = FlowCheckKbdShortcut((KeyboardShortcut *) folderSelectKeysTable,
+			       NUM_ENTRIES(folderSelectKeysTable),
+			       character, flags, state);
+    if (off != (word) -1) {
+	if (folderSelectKeysRoutineTable[off / sizeof(KeyboardShortcut)](
+		oself, &fb, &sel)) {
+	    goto scroll;
+	}
+	return;
+    }
+    off = FlowCheckKbdShortcut((KeyboardShortcut *) folderKeysTable,
+			       NUM_ENTRIES(folderKeysTable),
+			       character, flags, state);
+    if (off == (word) -1) {
+	/* a letter: the next file (after the cursor) starting with it */
+	if (((flags >> 8) & (SS_LALT | SS_RALT | SS_LCTRL | SS_RCTRL)) ||
+	    (character >> 8) || LocalIsUpper((wchar) character) ||
+	    pself->FOI_displayList == NIL) {
+	    goto fup;
+	}
+	fb = FolderLockBuffer(pself);
+	if (!fb) {
+	    goto fup;
+	}
+	start = pself->FOI_cursor;
+	o = start;
+	if (o == NIL) {
+	    start = o = pself->FOI_displayList;
+	} else {
+	    o = FOLDER_RECORD(fb, o)->FR_displayNext;
+	}
+	for (;;) {
+	    while (o != NIL) {
+		fr = FOLDER_RECORD(fb, o);
+		if (!LocalCmpCharsNoCase((wchar) fr->FR_name[0],
+					 (wchar) character)) {
+		    sel = o;
+		    goto selectCommon;
+		}
+		o = fr->FR_displayNext;
+	    }
+	    if (start == pself->FOI_displayList) {
+		goto unlockBuffer;
+	    }
+	    start = o = pself->FOI_displayList;
+	}
+    }
+    idx = off / sizeof(KeyboardShortcut);
+    if (folderKeysRoutineTable[idx] == FolderKeyEnter &&
+	(flags & CF_REPEAT_PRESS)) {
+	goto fup;			/* no opening by repeat */
+    }
+    pself->FOI_anchorIcon = NIL;
+    if (!pself->DVI_gState || pself->FOI_displayList == NIL) {
+	return;
+    }
+    fb = FolderLockBuffer(pself);
+    if (!fb) {
+	return;
+    }
+    cur = pself->FOI_cursor;
+    if (cur == NIL) {
+	cur = pself->FOI_selectList;
+    }
+    if (cur == NIL) {
+	sel = pself->FOI_displayList;
+    } else if (!folderKeysRoutineTable[idx](oself, fb, cur, &sel) &&
+	       !folderKeysWrapTable[idx](oself, fb, cur, &sel)) {
+	goto unlockBuffer;
+    }
+    if (sel == NIL) {
+	goto unlockBuffer;
+    }
+selectCommon:
+    pself = ObjDerefMeta(oself);
+    if (pself->FOI_folderState & FOS_MULTI_SELECT_MODE) {
+	SetCursor(pself, fb, sel);
+    } else {
+	DeselectAll(oself, fb);
+	SelectESDIEntry(oself, fb, sel);
+    }
+scroll:
+    fr = FOLDER_RECORD(fb, sel);
+    pself = ObjDerefMeta(oself);
+    @call FolderViewOf(pself->FOI_windowBlock)::
+	MSG_GEN_VIEW_MAKE_RECT_VISIBLE(0, 0, 0, 0,
+				       fr->FR_boundBox.R_bottom,
+				       fr->FR_boundBox.R_right,
+				       fr->FR_boundBox.R_top,
+				       fr->FR_boundBox.R_left);
+unlockBuffer:
+    FolderUnlockBuffer(ObjDerefMeta(oself));
+    return;
+
+fup:
+    @send FolderViewOf(pself->FOI_windowBlock)::
+	MSG_META_FUP_KBD_CHAR(character, flags, state);
+}

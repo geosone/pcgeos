@@ -1,0 +1,714 @@
+/*
+ * cfolderFileChange.goc -- the folder told of changes in the file
+ * system (cfolderFileChange.asm): a file of the folder created,
+ * renamed, deleted or changed is rescanned into its FolderRecord (or
+ * taken out); the folder closed when it or an ancestor goes away,
+ * renamed with it, rescanned when a standard path below it comes or
+ * goes.  The folder's own path IDs are TEMP_FOLDER_PATH_IDS, its
+ * ancestors' TEMP_FOLDER_ANCESTOR_IDS (built when first needed).
+ *
+ * The notification's FileChangeNotificationData (or, batched, a
+ * FileChangeBatchNotificationItem from its FCBNI_disk on, which has
+ * the same layout) is passed by pointer.  Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+
+/* (after FCNT_BATCH in the asm's FileChangeNotificationType; not in
+ * the C enum) */
+#define FOLDER_FCNT_ADD_SP_DIRECTORY	(FCNT_BATCH + 1)
+#define FOLDER_FCNT_DELETE_SP_DIRECTORY	(FCNT_BATCH + 2)
+
+#define MAX_NUM_CREATES_FOR_RESCAN	5
+
+/* the attributes of a rescanned record (the asm's
+ * folderScanReturnAttrs): offsets in the FolderRecord */
+static const struct {
+    FileExtendedAttribute	attr;
+    word			offset;
+    word			size;
+} rescanAttrs[] = {
+#define RA(a, f) { a, offsetof(FolderRecord, f), \
+		   sizeof(((FolderRecord *) 0)->f) }
+    RA(FEA_FILE_ATTR, FR_fileAttrs),
+    RA(FEA_NAME, FR_name),
+    RA(FEA_FILE_TYPE, FR_fileType),
+    RA(FEA_CREATOR, FR_creator),
+    RA(FEA_TOKEN, FR_token),
+    RA(FEA_PATH_INFO, FR_pathInfo),
+    RA(FEA_SIZE, FR_size),
+    RA(FEA_MODIFICATION, FR_modified),
+    RA(FEA_CREATION, FR_created),
+    RA(FEA_FILE_ID, FR_id),
+    RA(FEA_GEODE_ATTR, FR_geodeAttrs),
+    RA(FEA_FLAGS, FR_fileFlags),
+    RA(FEA_DISK, FR_disk),
+    RA(FEA_TARGET_FILE_ID, FR_targetFileID)
+#undef RA
+};
+#define NUM_RETURN_ATTRS	(sizeof(rescanAttrs) / sizeof(rescanAttrs[0]))
+
+static void FolderNotifyFileChangeLow(optr folder, word type, const void *d);
+
+/***********************************************************************
+ *		FolderCheckIDAgainstListCommon
+ ***********************************************************************
+ * SYNOPSIS:	whether the ID is in the list (on the disk given, or on
+ *		any if disk is 0)
+ ***********************************************************************/
+static Boolean
+FolderCheckIDAgainstListCommon(const FilePathID *p, const FilePathID *end,
+			       FileID id, DiskHandle disk)
+{
+    for (; p < end; p++) {
+	if (p->FPID_id == id && (!disk || p->FPID_disk == disk)) {
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/* (FolderCheckFileIDCommon) whether the ID is one of the folder's
+ * path IDs */
+static Boolean
+FolderCheckFileIDCommon(optr folder, FileID id, DiskHandle disk)
+{
+    const FilePathID *p = ObjVarFindData(folder, TEMP_FOLDER_PATH_IDS);
+
+    EC_ERROR_IF(!p, DESKTOP_FATAL_ERROR);
+    if (!p) {
+	return FALSE;
+    }
+    return FolderCheckIDAgainstListCommon(p, (const FilePathID *)
+		((const byte *) p + VarDataSizePtr(p)), id, disk);
+}
+
+/* (FolderCheckIDIsOurs) whether the notification is about the folder
+ * itself */
+static Boolean
+FolderCheckIDIsOurs(optr folder, const FileChangeNotificationData *d)
+{
+    return FolderCheckFileIDCommon(folder, d->FCND_id, d->FCND_disk);
+}
+
+/* (FolderCloseIfIDIsOurs) the folder closed if the notification is
+ * about itself; TRUE then */
+static Boolean
+FolderCloseIfIDIsOurs(optr folder, const FileChangeNotificationData *d)
+{
+    if (!FolderCheckIDIsOurs(folder, d)) {
+	return FALSE;
+    }
+    FolderSendCloseViaQueue(folder);
+    return TRUE;
+}
+
+/* what FolderCheckIDIsKidsCB looks for, and where it was found */
+typedef struct {
+    FileID	id;
+    DiskHandle	disk;
+    word	off;
+} FolderKidID;
+
+/* (FolderCheckIDIsKidsCB) a FolderChildCallback: TRUE if the record
+ * is the file of the ID */
+static Boolean
+FolderCheckIDIsKidsCB(byte *fb, FolderRecord *fr, void *data)
+{
+    FolderKidID *k = data;
+
+    if (fr->FR_disk != k->disk || fr->FR_id != k->id) {
+	return FALSE;
+    }
+    k->off = FOLDER_RECORD_OFFSET(fb, fr);
+    return TRUE;
+}
+
+/* (FolderCheckIDIsKids) whether the notification is about a file of
+ * the display list; its record's offset in *off */
+static Boolean
+FolderCheckIDIsKids(optr folder, const FileChangeNotificationData *d,
+		    word *off)
+{
+    FolderKidID k;
+
+    k.id = d->FCND_id;
+    k.disk = d->FCND_disk;
+    k.off = NIL;
+    if (!FolderSendToDisplayList(folder, FolderCheckIDIsKidsCB, &k)) {
+	return FALSE;
+    }
+    *off = k.off;
+    return TRUE;
+}
+
+/* (CheckFolderForFileCB) a FolderChildCallback: TRUE if the record
+ * has the name data */
+static Boolean
+CheckFolderForFileCB(byte *fb, FolderRecord *fr, void *data)
+{
+    (void) fb;
+    return LocalCmpStrings(fr->FR_name, data, 0) == 0;
+}
+
+/* (CheckFolderForFile) whether the display list has the file of the
+ * notification already (a scan that saw it too) */
+static Boolean
+CheckFolderForFile(optr folder, const FileChangeNotificationData *d)
+{
+    return FolderSendToDisplayList(folder, CheckFolderForFileCB,
+				   (void *) d->FCND_name);
+}
+
+/* (NotifyUpdateFreeSpace) the process to update the free space of the
+ * notification's disk (queued plainly: no MF_CUSTOM duplicate check,
+ * see MSG_DESKTOP_UPDATE_FREE_SPACE in 13bw) */
+static void
+NotifyUpdateFreeSpace(const FileChangeNotificationData *d)
+{
+    @send, forceQueue process::MSG_DESKTOP_UPDATE_FREE_SPACE(d->FCND_disk);
+}
+
+/* (invalidateItem) a record about to change: its cached token and
+ * name width forgotten, its old place (and, in the large icon mode,
+ * its new one) invalidated */
+static void
+FolderInvalidateItem(optr folder, byte *fb, FolderRecord *fr)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    GStateHandle gs = pself->DVI_gState;
+
+    if (!gs) {
+	return;
+    }
+    fr->FR_state &= ~(FRSF_HAVE_TOKEN | FRSF_HAVE_NAME_WIDTH |
+		      FRSF_CALLED_APPLICATION | FRSF_DOS_FILE_WITH_CREATOR |
+		      FRSF_DOS_FILE_WITH_TOKEN);
+    if (!(pself->FOI_positionFlags & FIPF_POSITIONED)) {
+	return;
+    }
+    FolderRecordInvalRect(fb, fr, gs);
+    if (!(pself->FOI_displayMode & FIDM_LICON) ||
+	(fr->FR_state & FRSF_UNPOSITIONED)) {
+	return;
+    }
+    FolderRecordSetPosition(fr, fr->FR_iconBounds.R_left,
+			    fr->FR_iconBounds.R_top);
+    FolderRecordInvalRect(fb, fr, gs);
+}
+
+/***********************************************************************
+ *		FolderRescanFolderEntry
+ ***********************************************************************
+ * SYNOPSIS:	the record at off after a change: its attributes read
+ *		again (a new or renamed one by the notification's name),
+ *		or, deleted or now filtered out, taken out of the
+ *		lists (a deleted one out of the buffer); the display
+ *		list rebuilt if its order may have changed
+ ***********************************************************************/
+static void
+FolderRescanFolderEntry(optr folder, word type,
+			const FileChangeNotificationData *d, word off)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    FileExtAttrDesc attrs[NUM_RETURN_ATTRS];
+    byte *fb = FolderLockBuffer(pself);
+    FolderRecord *fr;
+    const TCHAR *name;
+    word i, error;
+    MemHandle buf;
+
+    if (!fb) {
+	return;
+    }
+    fr = FOLDER_RECORD(fb, off);
+    if (type != FCNT_DELETE) {
+	FilePushDir();
+	(void) GenPathSetCurrentPathFromObjectPath(folder,
+		ATTR_FOLDER_PATH_DATA, TEMP_FOLDER_SAVED_DISK_HANDLE);
+	for (i = 0; i < NUM_RETURN_ATTRS; i++) {
+	    attrs[i].FEAD_attr = rescanAttrs[i].attr;
+	    attrs[i].FEAD_value = (byte *) fr + rescanAttrs[i].offset;
+	    attrs[i].FEAD_size = rescanAttrs[i].size;
+	    attrs[i].FEAD_name = NULL;
+	}
+	name = (type == FCNT_RENAME || type == FCNT_CREATE) ?
+	    d->FCND_name : fr->FR_name;
+	error = FileGetPathExtAttributes(name, FEA_MULTIPLE, attrs,
+					 NUM_RETURN_ATTRS);
+	FilePopDir();
+	if (error && error != ERROR_ATTR_NOT_FOUND &&
+	    error != ERROR_ATTR_NOT_SUPPORTED) {
+	    /* (gone again, or worse: the whole folder rescanned) */
+	    @send, forceQueue, checkDuplicate folder::
+		MSG_WINDOWS_REFRESH_CURRENT();
+	    goto unlink;
+	}
+	pself = ObjDerefMeta(folder);
+	if (type == FCNT_ATTRIBUTES &&
+	    CheckFileAttrs(fr, pself->FOI_displayAttrs)) {
+	    goto unlink;
+	}
+	if (type == FCNT_CREATE) {
+	    fr->FR_state |= FRSF_UNPOSITIONED;
+	    pself->FOI_positionFlags |= FIPF_RECALC;
+	    if (pself->FOI_positionFlags & FIPF_POSITIONED) {
+		FolderRecordFindEmptySlot(fb, fr);
+	    }
+	}
+	FolderInvalidateItem(folder, fb, fr);
+	FolderUnlockBuffer(ObjDerefMeta(folder));
+	if (type == FCNT_RENAME || type == FCNT_CREATE ||
+	    type == FCNT_ATTRIBUTES) {
+	    goto resort;
+	}
+	return;
+    }
+
+unlink:
+    pself = ObjDerefMeta(folder);
+    if (type == FCNT_DELETE && !--pself->FOI_fileCount) {
+	/* the last one: no buffer any more */
+	pself->FOI_positionFlags &= ~FIPF_POSITIONED;
+	pself->FOI_bufferSize = 0;
+	pself->FOI_cursor = NIL;
+	buf = pself->FOI_buffer;
+	pself->FOI_buffer = 0;
+	MemUnlock(buf);
+	MemFree(buf);
+	goto resort;
+    }
+    if (pself->FOI_positionFlags & FIPF_POSITIONED) {
+	FolderInvalidateItem(folder, fb, fr);
+	pself = ObjDerefMeta(folder);
+    }
+    if (pself->FOI_cursor != NIL && pself->FOI_cursor >= off) {
+	if (pself->FOI_cursor == off) {
+	    SetCursor(pself, fb, NIL);
+	    pself = ObjDerefMeta(folder);
+	} else if (type == FCNT_DELETE) {
+	    pself->FOI_cursor -= sizeof(FolderRecord);
+	}
+    }
+    if (pself->FOI_objectClick == off) {
+	pself->FOI_objectClick = NIL;
+    }
+    if (type == FCNT_DELETE) {
+	/* the records after it moved down over it */
+	memmove(fr, fr + 1,
+		pself->FOI_bufferSize - off - sizeof(FolderRecord));
+	pself->FOI_bufferSize -= sizeof(FolderRecord);
+	buf = pself->FOI_buffer;
+	(void) MemReAlloc(buf, pself->FOI_bufferSize, 0);
+    }
+    FolderUnlockBuffer(ObjDerefMeta(folder));
+
+resort:
+    (void) BuildDisplayList(folder, TRUE);
+    pself = ObjDerefMeta(folder);
+    if (!(pself->FOI_positionFlags & FIPF_POSITIONED)) {
+	pself->FOI_positionFlags |= FIPF_RECALC;
+	@call folder::MSG_REDRAW();
+    }
+}
+
+/* (FolderCheckRename) a rename of the folder itself: its path, its
+ * moniker and its files after the new name; TRUE then */
+static Boolean
+FolderCheckRename(optr folder, const FileChangeNotificationData *d)
+{
+    static const VardataKey nuke[] = {
+	ATTR_FOLDER_PATH_DATA, TEMP_FOLDER_SAVED_DISK_HANDLE,
+	ATTR_FOLDER_ACTUAL_PATH, TEMP_FOLDER_ACTUAL_SAVED_DISK_HANDLE,
+	TEMP_FOLDER_PATH_IDS
+    };
+    const FilePathID *ids = ObjVarFindData(folder, TEMP_FOLDER_PATH_IDS);
+    PathName path;
+    DiskHandle disk;
+    word i;
+
+    EC_ERROR_IF(!ids, DESKTOP_FATAL_ERROR);
+    if (!ids || ids->FPID_disk != d->FCND_disk ||
+	ids->FPID_id != d->FCND_id) {
+	return FALSE;
+    }
+    disk = @call folder::MSG_FOLDER_GET_PATH(path);
+    (void) ShellDropFinalComponent(path);
+    ShellCombineFileAndPath(path, d->FCND_name);
+    for (i = 0; i < sizeof(nuke) / sizeof(nuke[0]); i++) {
+	(void) ObjVarDeleteData(folder, nuke[i]);
+    }
+    UtilRemoveFromFileChangeList(folder);
+    (void) @call folder::MSG_FOLDER_SET_PATH(path, disk);
+    @call folder::MSG_FOLDER_SET_PRIMARY_MONIKER();
+    @call folder::MSG_WINDOWS_REFRESH_CURRENT();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		FolderCloseIfDisk
+ ***********************************************************************
+ * SYNOPSIS:	a disk formatted: the folder closed if it is the root
+ *		of that disk (its only path ID), rescanned if the disk is
+ *		otherwise one of its paths'
+ ***********************************************************************/
+void
+FolderCloseIfDisk(optr folder, DiskHandle disk)
+{
+    const FilePathID *ids = ObjVarFindData(folder, TEMP_FOLDER_PATH_IDS);
+    const FilePathID *p, *end;
+
+    EC_ERROR_IF(!ids, DESKTOP_FATAL_ERROR);
+    if (!ids) {
+	return;
+    }
+    end = (const FilePathID *) ((const byte *) ids + VarDataSizePtr(ids));
+    for (p = ids; p < end; p++) {
+	if (p->FPID_disk == disk) {
+	    if (p == ids && p + 1 == end) {
+		FolderSendCloseViaQueue(folder);
+	    } else {
+		@call folder::MSG_WINDOWS_REFRESH_CURRENT();
+	    }
+	    return;
+	}
+    }
+}
+
+/* (BuildAncestorListLow) the path IDs of each directory above path on
+ * disk appended to the chunk ids of the folder's block; TRUE (the
+ * asm's carry) if one cannot be gone to */
+static Boolean
+BuildAncestorListLow(optr folder, DiskHandle disk, TCHAR *path,
+		     ChunkHandle ids)
+{
+    MemHandle block = OptrToHandle(folder);
+    ChunkHandle temp;
+    word size, old;
+
+    while (!ShellDropFinalComponent(path)) {
+	if (!FileSetCurrentPath(disk, path)) {
+	    return TRUE;
+	}
+	temp = FileGetCurrentPathIDs(block);
+	if (!temp) {
+	    return TRUE;
+	}
+	size = LMemGetChunkSizeHandles(block, temp);
+	old = LMemGetChunkSizeHandles(block, ids);
+	(void) LMemReAllocHandles(block, ids, old + size);
+	memcpy((byte *) LMemDerefHandles(block, ids) + old,
+	       LMemDerefHandles(block, temp), size);
+	LMemFreeHandles(block, temp);
+    }
+    return FALSE;
+}
+
+/* (FolderDerefAncestorList) the path IDs of the folder's ancestors
+ * (by its path and its actual path), built the first time; TRUE (the
+ * asm's carry) if one of them is gone: the folder should close */
+static Boolean
+FolderDerefAncestorList(optr folder, const FilePathID **list,
+			const FilePathID **end)
+{
+    MemHandle block = OptrToHandle(folder);
+    FilePathID *p;
+    ChunkHandle ids;
+    PathName path;
+    DiskHandle disk;
+    MemHandle sz;
+    word size;
+    Boolean error;
+
+    p = ObjVarFindData(folder, TEMP_FOLDER_ANCESTOR_IDS);
+    if (!p) {
+	ShowHourglass();
+	@send, forceQueue folder::MSG_FOLDER_MARK_NOT_BUSY();
+	FilePushDir();
+	ids = LMemAlloc(block, sizeof(FilePathID));
+	p = LMemDerefHandles(block, ids);
+	p->FPID_disk = (DiskHandle) -1;
+	p->FPID_id = (FileID) -1;
+	disk = @call folder::MSG_FOLDER_GET_PATH(path);
+	error = BuildAncestorListLow(folder, disk, path, ids);
+	if (!error && !FolderCompareActualAndLogicalPaths(folder)) {
+	    (void) GenPathGetObjectPath(folder, ATTR_FOLDER_ACTUAL_PATH,
+					TEMP_FOLDER_ACTUAL_SAVED_DISK_HANDLE,
+					path, sizeof(path), &disk, &sz);
+	    error = BuildAncestorListLow(folder, disk, path, ids);
+	}
+	if (!error) {
+	    size = LMemGetChunkSizeHandles(block, ids);
+	    p = ObjVarAddData(folder, TEMP_FOLDER_ANCESTOR_IDS, size);
+	    memcpy(p, LMemDerefHandles(block, ids), size);
+	}
+	LMemFreeHandles(block, ids);
+	FilePopDir();
+	if (error) {
+	    return TRUE;
+	}
+	p = ObjVarFindData(folder, TEMP_FOLDER_ANCESTOR_IDS);
+    }
+    *list = p;
+    *end = (const FilePathID *) ((const byte *) p + VarDataSizePtr(p));
+    return FALSE;
+}
+
+/* (FolderCloseIfIDIsAncestor) the folder closed if the notification
+ * is about one of its ancestors (or they cannot be found); TRUE then */
+static Boolean
+FolderCloseIfIDIsAncestor(optr folder, const FileChangeNotificationData *d)
+{
+    const FilePathID *list, *end;
+
+    if (!FolderDerefAncestorList(folder, &list, &end) &&
+	!FolderCheckIDAgainstListCommon(list, end, d->FCND_id,
+					d->FCND_disk)) {
+	return FALSE;
+    }
+    FolderSendCloseViaQueue(folder);
+    return TRUE;
+}
+
+/* (PointAtNextBatchNotificationItem) the offset of the batch item after
+ * the one at off (only creates and renames have a name) */
+static word
+PointAtNextBatchNotificationItem(const FileChangeBatchNotificationItem *it,
+				 word off)
+{
+    return off + ((it->FCBNI_type == FCNT_CREATE ||
+		   it->FCBNI_type == FCNT_RENAME) ?
+		  sizeof(FileChangeBatchNotificationItem) :
+		  offsetof(FileChangeBatchNotificationItem, FCBNI_name));
+}
+
+/* the batch item at off */
+#define BATCH_ITEM(b, off) ((const FileChangeBatchNotificationItem *) \
+			    ((const byte *) (b) + (off)))
+/* a batch item as a FileChangeNotificationData (same layout from
+ * FCBNI_disk on) */
+#define BATCH_ITEM_DATA(it) \
+	((const FileChangeNotificationData *) &(it)->FCBNI_disk)
+
+/* (notifyCreate) a file created: in this folder, a record for it */
+static void
+FolderNotifyCreate(optr folder, const FileChangeNotificationData *d)
+{
+    FolderInstance *pself;
+    FolderBufferHeader *fbh;
+    MemHandle buf;
+    word off;
+
+    NotifyUpdateFreeSpace(d);
+    if (!FolderCheckIDIsOurs(folder, d) || CheckFolderForFile(folder, d)) {
+	return;
+    }
+    pself = ObjDerefMeta(folder);
+    if (pself->FOI_buffer) {
+	if (!MemReAlloc(pself->FOI_buffer,
+			pself->FOI_bufferSize + sizeof(FolderRecord),
+			HAF_ZERO_INIT)) {
+	    return;
+	}
+    } else {
+	buf = MemAlloc(sizeof(FolderRecord) + sizeof(FolderBufferHeader),
+		       HF_SWAPABLE, HAF_ZERO_INIT | HAF_LOCK);
+	if (!buf) {
+	    return;
+	}
+	pself = ObjDerefMeta(folder);
+	pself->FOI_buffer = buf;
+	pself->FOI_bufferSize = sizeof(FolderBufferHeader);
+	fbh = MemDeref(buf);
+	fbh->FBH_folder = folder;
+	fbh->FBH_handle = buf;
+	MemUnlock(buf);
+    }
+    off = pself->FOI_bufferSize;
+    pself->FOI_bufferSize += sizeof(FolderRecord);
+    pself->FOI_fileCount++;
+    FolderRescanFolderEntry(folder, FCNT_CREATE, d, off);
+}
+
+/* (the standard path cases) a standard path added or deleted: the
+ * folder rescanned if it is on that standard path, on one below it,
+ * or on the one just above it */
+static void
+FolderNotifySP(optr folder, const FileChangeNotificationData *d)
+{
+    GenFilePath *gfp;
+    DiskHandle ours, disk, added = d->FCND_disk;
+    TCHAR buf[PATH_BUFFER_SIZE], *p = buf, *slash;
+    const TCHAR *rest;
+
+    ours = Folder_GetDiskAndPath(folder, &gfp);
+    if (!(ours & DISK_IS_STD_PATH_MASK)) {
+	return;
+    }
+    if (added != ours && FileStdPathCheckIfSubDir(added, ours)) {
+	/* the added one's parent ours? (its full path without the
+	 * last component, parsed back into a standard path) */
+	disk = FileConstructFullPath(&p, sizeof(buf), added, _TEXT("\\"),
+				     FALSE);
+	slash = strrchr(buf, C_BACKSLASH);
+	if (slash) {
+	    *slash = 0;
+	}
+	rest = buf;
+	if ((DiskHandle) FileParseStandardPath(disk, &rest) != ours) {
+	    return;
+	}
+    }
+    @call folder::MSG_WINDOWS_REFRESH_CURRENT();
+}
+
+/***********************************************************************
+ *		FolderNotifyFileChangeLow
+ ***********************************************************************
+ * SYNOPSIS:	one change (d its data; for a batch the batch block)
+ ***********************************************************************/
+static void
+FolderNotifyFileChangeLow(optr folder, word type, const void *data)
+{
+    const FileChangeNotificationData *d = data;
+    const FileChangeBatchNotificationData *b = data;
+    const FileChangeBatchNotificationItem *it;
+    word off;
+
+    switch (type) {
+    case FCNT_CREATE:
+	FolderNotifyCreate(folder, d);
+	break;
+    case FCNT_DELETE:
+	NotifyUpdateFreeSpace(d);
+	((FolderInstance *) ObjDerefMeta(folder))->FOI_positionFlags |=
+	    FIPF_RECALC;
+	goto deleteRenameCommon;
+    case FCNT_RENAME:
+	if (FolderCheckRename(folder, d) ||
+	    FolderCloseIfIDIsAncestor(folder, d)) {
+	    break;
+	}
+    deleteRenameCommon:
+	if (!FolderCloseIfIDIsOurs(folder, d) &&
+	    FolderCheckIDIsKids(folder, d, &off)) {
+	    FolderRescanFolderEntry(folder, type, d, off);
+	}
+	break;
+    case FCNT_CONTENTS:
+    case FCNT_ATTRIBUTES:
+	if (type == FCNT_CONTENTS) {
+	    NotifyUpdateFreeSpace(d);
+	}
+	if (FolderCheckIDIsKids(folder, d, &off)) {
+	    FolderRescanFolderEntry(folder, type, d, off);
+	}
+	break;
+    case FCNT_DISK_FORMAT:
+	FolderCloseIfDisk(folder, d->FCND_disk);
+	break;
+    case FCNT_BATCH:
+	ShowHourglass();
+	@call folder::MSG_META_SUSPEND();
+	for (off = offsetof(FileChangeBatchNotificationData,
+			    FCBND_notifications);
+	     off < b->FCBND_end;
+	     off = PointAtNextBatchNotificationItem(it, off)) {
+	    it = BATCH_ITEM(b, off);
+	    FolderNotifyFileChangeLow(folder, it->FCBNI_type,
+				      BATCH_ITEM_DATA(it));
+	}
+	@call folder::MSG_META_UNSUSPEND();
+	HideHourglass();
+	break;
+    case FOLDER_FCNT_ADD_SP_DIRECTORY:
+    case FOLDER_FCNT_DELETE_SP_DIRECTORY:
+	FolderNotifySP(folder, d);
+	break;
+    default:
+	/* (open, close, file read/unread: nothing in GeoManager) */
+	break;
+    }
+}
+
+/* (FolderCheckManyCreates) a batch with several creates in this
+ * folder: rescanned as a whole instead of file by file */
+static void
+FolderCheckManyCreates(optr folder, const FileChangeBatchNotificationData *b)
+{
+    const FileChangeBatchNotificationItem *it;
+    word off, creates = 0;
+
+    for (off = offsetof(FileChangeBatchNotificationData, FCBND_notifications);
+	 off < b->FCBND_end; off = PointAtNextBatchNotificationItem(it, off)) {
+	it = BATCH_ITEM(b, off);
+	if (it->FCBNI_type == FCNT_CREATE &&
+	    FolderCheckIDIsOurs(folder, BATCH_ITEM_DATA(it))) {
+	    creates++;
+	}
+    }
+    if (creates >= MAX_NUM_CREATES_FOR_RESCAN) {
+	@call folder::MSG_WINDOWS_REFRESH_CURRENT();
+    } else {
+	FolderNotifyFileChangeLow(folder, FCNT_BATCH, b);
+    }
+}
+
+/***********************************************************************
+ *		FolderNotifyFileChange	MSG_NOTIFY_FILE_CHANGE
+ ***********************************************************************
+ * SYNOPSIS:	a change in the file system taken note of
+ ***********************************************************************/
+@extern method FolderClass, MSG_NOTIFY_FILE_CHANGE
+{
+    const void *d = MemLock(data);
+
+    (void) pself;
+    if (notifyType == FCNT_BATCH) {
+	FolderCheckManyCreates(oself, d);
+    } else {
+	FolderNotifyFileChangeLow(oself, notifyType, d);
+    }
+    MemUnlock(data);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		FolderCheckFileID	MSG_FOLDER_CHECK_FILE_ID
+ ***********************************************************************
+ * SYNOPSIS:	the folder if the file ID (on the disk, or any if 0) is
+ *		one of its path's (the IDs made first if need be)
+ ***********************************************************************/
+@extern method FolderClass, MSG_FOLDER_CHECK_FILE_ID
+{
+    if (!ObjVarFindData(oself, TEMP_FOLDER_PATH_IDS)) {
+	if (pself->FOI_folderState & FOS_BOGUS) {
+	    return NullOptr;
+	}
+	FilePushDir();
+	if (@call oself::MSG_FOLDER_SET_CUR_PATH()) {
+	    FilePopDir();
+	    return NullOptr;
+	}
+	FolderEnsurePathIDs(oself);
+	FilePopDir();
+    }
+    return FolderCheckFileIDCommon(oself, id, disk) ? oself : NullOptr;
+}
+
+/***********************************************************************
+ *		FolderGetFileID	MSG_FOLDER_GET_FILE_ID
+ ***********************************************************************
+ * SYNOPSIS:	the folder's first path ID (0 and disk 0 if none)
+ ***********************************************************************/
+@extern method FolderClass, MSG_FOLDER_GET_FILE_ID
+{
+    const FilePathID *p = ObjVarFindData(oself, TEMP_FOLDER_PATH_IDS);
+
+    (void) pself;
+    if (!p) {
+	*disk = 0;
+	return 0;
+    }
+    *disk = p->FPID_disk;
+    return p->FPID_id;
+}
