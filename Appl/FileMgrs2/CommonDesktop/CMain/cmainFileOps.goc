@@ -1,0 +1,1516 @@
+/*
+ * cmainFileOps.goc -- the file operation boxes of the process: rename,
+ * create directory, duplicate, change attributes and icon, get info;
+ * the drive and directory tools, the tree window and emptying the
+ * wastebasket (cmainFileOps.asm).
+ *
+ * A FileOpFileList gives its current file as an optr: the handle of
+ * the FQT block and the offset of the FileOperationInfoEntry in it
+ * (the asm's ^hcx:dx).
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+#include <token.h>
+
+/* localize.h makes LocalIsSpace a macro for isspace; the kernel's
+ * routine (the asm's) */
+#undef LocalIsSpace
+extern Boolean LocalIsSpace(wchar ch);
+
+/* GFT_OLD_VM of file.def (a PC/GEOS 1.x VM file); file.h calls the
+ * value GFT_LINK */
+#define GFT_OLD_VM_C	((word) GFT_DIRECTORY + 1)
+
+/***********************************************************************
+ *		small helpers
+ ***********************************************************************/
+
+/* the name entry and the reply bar of a box enabled or not */
+static void
+FileOpDisableControls(optr entry, optr replyBar, Boolean enable)
+{
+    if (enable) {
+	@call entry::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@call replyBar::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@call entry::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call replyBar::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* the text of a text object in a block (NULL if empty) */
+static MemHandle
+CallGetText(optr text)
+{
+    MemHandle block = @call text::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    TCHAR *p;
+
+    if (!block) {
+	return 0;
+    }
+    p = MemLock(block);
+    if (!*p) {
+	MemFree(block);
+	return 0;
+    }
+    MemUnlock(block);
+    return block;
+}
+
+/* the name copied for an error (fileOperationInfoEntryBuffer) */
+static void
+PrepDSDXForError(const TCHAR *name)
+{
+    strncpy(fileOperationInfoEntryBuffer.FOIE_name, name,
+	    sizeof(fileOperationInfoEntryBuffer.FOIE_name));
+    fileOperationInfoEntryBuffer.FOIE_name[
+		sizeof(fileOperationInfoEntryBuffer.FOIE_name) - 1] = 0;
+}
+
+/* TRUE if a name has nothing but spaces */
+static Boolean
+CheckForBlankName(const TCHAR *name)
+{
+    while (*name) {
+	if (!LocalIsSpace(*name)) {
+	    return FALSE;
+	}
+	name++;
+    }
+    return TRUE;
+}
+
+/*
+ * A string of DeskStringsRare with its \1 replaced by a name, at most
+ * max characters of both (the rest is dropped).
+ */
+static void
+SubstituteName(optr template, const TCHAR *name, TCHAR *buf, word max)
+{
+    const TCHAR *s = LockString(template);
+    word n = 0;
+
+    for (; *s; s++) {
+	if (*s == 1) {
+	    const TCHAR *p;
+
+	    for (p = name; *p; p++) {
+		if (n <= max) {
+		    buf[n++] = *p;
+		}
+	    }
+	} else if (n <= max) {
+	    buf[n++] = *s;
+	}
+    }
+    buf[n] = 0;
+    UnlockString(template);
+}
+
+/* the status field of a box: its string with the name of the file */
+static void
+ShowFileOpStatus(optr field, optr string, const TCHAR *name)
+{
+    TCHAR buf[60 + FILE_LONGNAME_LENGTH];
+
+    SubstituteName(string, name, buf, 54 + FILE_LONGNAME_LENGTH);
+    CallSetText(field, buf);
+}
+
+/* the status field cleared after the operation */
+static void
+ShowFileOpResult(optr field)
+{
+    CallSetText(field, _TEXT(""));
+}
+
+/* the Next button disabled when the list is at its last file */
+static void
+DisableIfLastFile(optr next, optr list)
+{
+    if (@call list::MSG_GET_NUM_FILES_LEFT() > 1) {
+	@send next::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send next::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* the next file of a box after the operation (a message to ourselves) */
+static void
+UpdateNameListManually(Message msg)
+{
+    /* (to be done once the operation has finished) */
+    switch (msg) {
+    case MSG_RENAME_NEXT:
+	@send, forceQueue process::MSG_RENAME_NEXT();
+	break;
+    case MSG_DUPLICATE_NEXT:
+	@send, forceQueue process::MSG_DUPLICATE_NEXT();
+	break;
+    case MSG_CHANGE_ATTR_NEXT:
+	@send, forceQueue process::MSG_CHANGE_ATTR_NEXT();
+	break;
+    case MSG_CHANGE_TOKEN_NEXT:
+	@send, forceQueue process::MSG_CHANGE_TOKEN_NEXT();
+	break;
+    }
+}
+
+static void
+UpdateSrcAndDestNames(Message msg, optr dest)
+{
+    UpdateNameListManually(msg);
+    CallSetText(dest, _TEXT(""));
+}
+
+/***********************************************************************
+ *		the current file of a FileOpFileList
+ ***********************************************************************/
+
+/* the current file copied to fileOperationInfoEntryBuffer; FALSE if
+ * no more */
+static Boolean
+GetSrcNameFromFileList(optr list)
+{
+    optr cur = @call list::MSG_GET_CURRENT_FILE();
+    byte *p;
+
+    if (!cur) {
+	return FALSE;
+    }
+    p = MemLock(OptrToHandle(cur));
+    memcpy(&fileOperationInfoEntryBuffer, p + OptrToChunk(cur),
+	   sizeof(fileOperationInfoEntryBuffer));
+    MemUnlock(OptrToHandle(cur));
+    return TRUE;
+}
+
+/*
+ * GetSrcFromFileListAndSetCurDir: the current file of a list (copied
+ * to fileOperationInfoEntryBuffer) and the current directory set to
+ * its FQT's.  0: done; *block is the locked FQT block, *foie the entry
+ * in it.  Else the FileError (*block locked, to unlock) or, with
+ * *block 0, no more files (nothing to unlock).
+ */
+static word
+GetSrcFromFileListAndSetCurDir(optr list, MemHandle *block,
+			       FileQuickTransferHeader **fqth,
+			       FileOperationInfoEntry **foie)
+{
+    optr cur = @call list::MSG_GET_CURRENT_FILE();
+    byte *p;
+
+    *block = 0;
+    if (!cur) {
+	return 0xffff;
+    }
+    *block = OptrToHandle(cur);
+    p = MemLock(*block);
+    *fqth = (FileQuickTransferHeader *) p;
+    *foie = (FileOperationInfoEntry *) (p + OptrToChunk(cur));
+    memcpy(&fileOperationInfoEntryBuffer, *foie,
+	   sizeof(fileOperationInfoEntryBuffer));
+    if (!FileSetCurrentPath((*fqth)->FQTH_diskHandle,
+			    (*fqth)->FQTH_pathname)) {
+	return ThreadGetError();
+    }
+    return 0;
+}
+
+/* the directory of a box's path object set as current; FALSE (told)
+ * on error */
+static Boolean
+ChangeToFileOpSrcDir(optr box)
+{
+    MemHandle mem;
+    DiskHandle disk;
+    Boolean ok;
+
+    mem = @call box::MSG_GEN_PATH_GET_BLOCK();
+    disk = @call box::MSG_GEN_PATH_GET_DISK_HANDLE();
+    if (!mem) {
+	(void) DesktopOKError(ERROR_PATH_NOT_FOUND);
+	return FALSE;
+    }
+    ok = FileSetCurrentPath(disk, MemLock(mem)) != 0;
+    MemFree(mem);
+    if (!ok) {
+	(void) DesktopOKError(ThreadGetError());
+    }
+    return ok;
+}
+
+/***********************************************************************
+ *		DesktopFileOpSkip	MSG_FILE_OP_SKIP_FILE
+ ***********************************************************************
+ * SYNOPSIS:	the next file of a box's list; the box dismissed (TRUE)
+ *		if there is none
+ ***********************************************************************/
+@extern method DesktopClass, MSG_FILE_OP_SKIP_FILE
+{
+    MemHandle ui = OptrToHandle(@RenameBox);
+
+    if (!@call ConstructOptr(ui, fileList)::MSG_SHOW_NEXT_FILE()) {
+	return FALSE;
+    }
+    @send, forceQueue ConstructOptr(ui, box)::MSG_GEN_GUP_INTERACTION_COMMAND(
+							IC_DISMISS);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		RenameWithOverwrite
+ ***********************************************************************
+ * SYNOPSIS:	a file renamed (not the root, not to the root, not a
+ *		system folder, not over an existing file)
+ ***********************************************************************/
+static word
+RenameWithOverwrite(const TCHAR *src, const TCHAR *dest)
+{
+    word error;
+
+    if ((error = CheckRootSrcOperation(src)) != 0 ||
+	(error = CheckRootDestOperation(dest)) != 0 ||
+	(error = CheckSystemFolderDestruction(src)) != 0) {
+	return error;
+    }
+    (void) FileGetAttributes(dest);
+    if (ThreadGetError() == 0) {
+	return ERROR_FILE_EXISTS;
+    }
+    return FileRename(src, dest);
+}
+
+/***********************************************************************
+ *		DesktopEndRename	MSG_FM_END_RENAME
+ ***********************************************************************/
+@extern method DesktopClass, MSG_FM_END_RENAME
+{
+    MemHandle block, destBuf;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    TCHAR *dest;
+    word error, ans;
+    Boolean reported, updateNames = FALSE, update = TRUE;
+
+    ShowHourglass();
+    InitForWindowUpdate();
+    FileOpDisableControls(@RenameToEntry, @RenameControl, FALSE);
+    error = GetSrcFromFileListAndSetCurDir(@RenameFromEntry, &block, &fqth,
+					   &foie);
+    if (error) {
+	if (block) {
+	    MemUnlock(block);
+	}
+	goto done;
+    }
+    destBuf = CallGetText(@RenameToEntry);
+    if (!destBuf) {
+	MemUnlock(block);
+	goto done;
+    }
+    dest = MemLock(destBuf);
+    if (CheckForBlankName(dest)) {
+	MemFree(destBuf);
+	MemUnlock(block);
+	(void) DesktopOKError(ERROR_BLANK_NAME);
+	goto done;
+    }
+    ShowFileOpStatus(@RenameStatus, @RenameStatusString, foie->FOIE_name);
+    error = RenameWithOverwrite(foie->FOIE_name, dest);
+    if (error) {
+	ans = DesktopOKErrorReported(error, &reported);
+	if (!reported) {
+	    updateNames = TRUE;
+	    MarkWindowForUpdate(RENAME_UPDATE_STRATEGY, fqth, foie->FOIE_name);
+	} else if (ans == DESK_DB_DETACH) {
+	    update = FALSE;
+	} else if (ans == YESNO_NO) {
+	    updateNames = TRUE;
+	}
+    } else {
+	updateNames = TRUE;
+	MarkWindowForUpdate(RENAME_UPDATE_STRATEGY, fqth, foie->FOIE_name);
+    }
+    if (update) {
+	if (updateNames) {
+	    UpdateSrcAndDestNames(MSG_RENAME_NEXT, @RenameToEntry);
+	}
+	ShowFileOpResult(@RenameStatus);
+	UpdateMarkedWindows();
+    }
+    recurErrorFlag = 0;
+    MemFree(destBuf);
+    MemUnlock(block);
+done:
+    (void) FileSetStandardPath(SP_TOP);
+    FileOpDisableControls(@RenameToEntry, @RenameControl, TRUE);
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		ChangeDestNameCharacteristics
+ ***********************************************************************
+ * SYNOPSIS:	the next source file fetched, the destination entry
+ *		cleared and limited to a long or DOS name, the DOS
+ *		instructions shown for a DOS name; FALSE if no more
+ ***********************************************************************/
+static Boolean
+ChangeDestNameCharacteristics(optr srcList, optr destEntry, optr instField,
+			      optr instString)
+{
+    word max;
+    TCHAR *s;
+
+    if (!GetSrcNameFromFileList(srcList)) {
+	return FALSE;
+    }
+    CallSetText(destEntry, _TEXT(""));
+    max = FILE_LONGNAME_LENGTH;
+    if (!(fileOperationInfoEntryBuffer.FOIE_attrs & FA_SUBDIR) &&
+	fileOperationInfoEntryBuffer.FOIE_type == GFT_NOT_GEOS_FILE) {
+	max = DOS_DOT_FILE_NAME_LENGTH;
+    }
+    @call destEntry::MSG_VIS_TEXT_SET_MAX_LENGTH(max);
+    if (max == FILE_LONGNAME_LENGTH) {
+	instString = @nullStringString;
+    }
+    s = LockString(instString);
+    CallSetText(instField, s);
+    UnlockString(instString);
+    return TRUE;
+}
+
+/* a name entry enabled, focused and all selected */
+static void
+EnableMakeFocusAndSelect(optr entry)
+{
+    @call entry::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call entry::MSG_META_GRAB_FOCUS_EXCL();
+    @call entry::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0,
+					TEXT_ADDRESS_PAST_END_LOW);
+}
+
+/***********************************************************************
+ *		RenameStuff
+ ***********************************************************************
+ * SYNOPSIS:	the Rename box set up for its current file
+ ***********************************************************************/
+void
+RenameStuff(void)
+{
+    DisableIfLastFile(@RenameCtrlNext, @RenameFromEntry);
+    if (!ChangeDestNameCharacteristics(@RenameFromEntry, @RenameToEntry,
+				       @RenameInstructions,
+				       @RenDupInstructionString)) {
+	return;
+    }
+    CallSetText(@RenameToEntry, fileOperationInfoEntryBuffer.FOIE_name);
+    EnableMakeFocusAndSelect(@RenameToEntry);
+    @call RenameToEntry::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    @call RenameCtrlRename::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* MSG_RENAME_NEXT: the next file in the Rename box */
+@extern method DesktopClass, MSG_RENAME_NEXT
+{
+    if (!@call process::MSG_FILE_OP_SKIP_FILE(OptrToChunk(@RenameBox),
+					      OptrToChunk(@RenameFromEntry))) {
+	RenameStuff();
+    }
+}
+
+/***********************************************************************
+ *		DesktopEndCreateDir	MSG_FM_END_CREATE_DIR
+ ***********************************************************************/
+@extern method DesktopClass, MSG_FM_END_CREATE_DIR
+{
+    MemHandle nameBuf;
+    TCHAR *name;
+    word error, count = 0;
+
+    ShowHourglass();
+    InitForWindowUpdate();
+    if (!ChangeToFileOpSrcDir(@CreateDirCurDir)) {
+	HideHourglass();
+	return;
+    }
+    nameBuf = CallGetText(@CreateDirNameEntry);
+    if (nameBuf) {
+	name = MemLock(nameBuf);
+	PrepDSDXForError(name);
+	ShowFileOpStatus(@CreateDirStatus, @CreateDirStatusString, name);
+	error = CheckForBlankName(name) ? ERROR_BLANK_NAME :
+					  FileCreateDirWithError(name);
+	if (error) {
+	    (void) DesktopOKError(error);
+	} else {
+	    MarkWindowForUpdate(CREATE_DIR_UPDATE_STRATEGY, NULL, name);
+	    count++;
+	}
+	ShowFileOpResult(@CreateDirStatus);
+	UpdateMarkedWindows();
+	MemFree(nameBuf);
+    }
+    (void) FileSetStandardPath(SP_TOP);
+    if (count) {
+	(void) @call CreateDirBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		CopyMoveSourceSetUp
+ ***********************************************************************
+ * SYNOPSIS:	the current file of a list, its FQT block locked
+ * RETURN:	FALSE if no more files
+ ***********************************************************************/
+static Boolean
+CopyMoveSourceSetUp(optr list, MemHandle *block,
+		    FileQuickTransferHeader **fqth,
+		    FileOperationInfoEntry **foie)
+{
+    optr cur = @call list::MSG_GET_CURRENT_FILE();
+    byte *p;
+
+    if (!cur) {
+	return FALSE;
+    }
+    *block = OptrToHandle(cur);
+    p = MemLock(*block);
+    *fqth = (FileQuickTransferHeader *) p;
+    *foie = (FileOperationInfoEntry *) (p + OptrToChunk(cur));
+    memcpy(&fileOperationInfoEntryBuffer, *foie,
+	   sizeof(fileOperationInfoEntryBuffer));
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DesktopEndDuplicate	MSG_FM_END_DUPLICATE
+ ***********************************************************************/
+@extern method DesktopClass, MSG_FM_END_DUPLICATE
+{
+    MemHandle block, destBuf = 0;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    TCHAR *dest;
+    word error, ans;
+    Boolean reported, update = FALSE, updateNames = FALSE, finish = TRUE;
+
+    ShowHourglass();
+    InitForWindowUpdate();
+    enteredFileOpRecursion = 0;
+    SetFileOpProgressBox(FOPT_COPY);
+    FileOpDisableControls(@DuplicateToEntry, @DuplicateControl, FALSE);
+    if (!CopyMoveSourceSetUp(@DuplicateFromEntry, &block, &fqth, &foie)) {
+	goto done;
+    }
+    if (!FileSetCurrentPath(fqth->FQTH_diskHandle, fqth->FQTH_pathname)) {
+	(void) DesktopOKError(ThreadGetError());
+	goto unlock;
+    }
+    destBuf = CallGetText(@DuplicateToEntry);
+    if (!destBuf) {
+	goto unlock;
+    }
+    dest = MemLock(destBuf);
+    if (CheckForBlankName(dest)) {
+	(void) DesktopOKError(ERROR_BLANK_NAME);
+	goto unlock;
+    }
+    ShowFileOpStatus(@DuplicateStatus, @DuplicateStatusString,
+		     foie->FOIE_name);
+    (void) FileGetAttributes(dest);
+    error = ThreadGetError();
+    if (error == 0 || error != ERROR_FILE_NOT_FOUND) {
+	/* cannot duplicate to an existing name */
+	ans = DesktopOKError(error ? error : ERROR_FILE_EXISTS);
+	finish = (ans != DESK_DB_DETACH);
+    } else {
+	FileBatchChangeNotifications();
+	SuspendFolders(fqth);
+	error = DeskFileCopy(fqth, foie, dest);
+	UnsuspendFolders(fqth);
+	FileFlushChangeNotifications();
+	if (!error) {
+	    update = updateNames = TRUE;
+	} else {
+	    ans = DesktopOKErrorReported(error, &reported);
+	    if (!reported) {
+		update = updateNames = TRUE;
+	    } else if (ans == DESK_DB_DETACH) {
+		finish = FALSE;
+	    } else if (enteredFileOpRecursion == 1) {
+		/* a recursive copy: this file updated, not the list */
+		update = TRUE;
+	    } else if (ans == YESNO_NO || ans == ERROR_ACCESS_DENIED ||
+		       ans == ERROR_SHARING_VIOLATION) {
+		updateNames = TRUE;
+	    } else if (ans != YESNO_CANCEL) {
+		update = TRUE;
+	    }
+	}
+    }
+    if (finish) {
+	if (update) {
+	    MarkWindowForUpdate(COPY_UPDATE_STRATEGY, fqth, foie->FOIE_name);
+	}
+	if (updateNames) {
+	    UpdateSrcAndDestNames(MSG_DUPLICATE_NEXT, @DuplicateToEntry);
+	}
+	ShowFileOpResult(@DuplicateStatus);
+	UpdateMarkedWindows();
+    }
+unlock:
+    if (destBuf) {
+	MemFree(destBuf);
+    }
+    MemUnlock(block);
+    recurErrorFlag = 0;
+done:
+    (void) FileSetStandardPath(SP_TOP);
+    ClearFileOpProgressBox();
+    FileOpDisableControls(@DuplicateToEntry, @DuplicateControl, TRUE);
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		DuplicateStuff
+ ***********************************************************************
+ * SYNOPSIS:	the Duplicate box set up for its current file, with a
+ *		new name made from the old one: a DOS name with a '~'
+ *		before the extension, a long name through
+ *		Dup32TemplateString
+ ***********************************************************************/
+void
+DuplicateStuff(void)
+{
+    const TCHAR *name = fileOperationInfoEntryBuffer.FOIE_name;
+
+    DisableIfLastFile(@DuplicateCtrlNext, @DuplicateFromEntry);
+    if (!ChangeDestNameCharacteristics(@DuplicateFromEntry, @DuplicateToEntry,
+				       @DuplicateInstructions,
+				       @RenDupInstructionString)) {
+	return;
+    }
+    if (!(fileOperationInfoEntryBuffer.FOIE_attrs & FA_SUBDIR) &&
+	fileOperationInfoEntryBuffer.FOIE_type == GFT_NOT_GEOS_FILE) {
+	TCHAR buf[DOS_DOT_FILE_NAME_LENGTH + 4];
+	word n = 0, i;
+	const TCHAR *s = name;
+
+	/* up to 7 characters of the core, then '~' and the rest */
+	for (i = 0; i < DOS_FILE_NAME_CORE_LENGTH; i++, s++) {
+	    if (*s == '.' || *s == 0) {
+		break;
+	    }
+	    buf[n++] = *s;
+	}
+	if (i == DOS_FILE_NAME_CORE_LENGTH) {
+	    n--;			/* the 8th character erased */
+	}
+	buf[n++] = '~';
+	while (*s && n < sizeof(buf) / sizeof(TCHAR) - 1) {
+	    buf[n++] = *s++;
+	}
+	buf[n] = 0;
+	CallSetText(@DuplicateToEntry, buf);
+    } else {
+	TCHAR buf[30 + FILE_LONGNAME_LENGTH];
+
+	SubstituteName(@Dup32TemplateString, name, buf,
+		       20 + FILE_LONGNAME_LENGTH);
+	if (strlen(buf) > FILE_LONGNAME_LENGTH) {
+	    buf[FILE_LONGNAME_LENGTH] = 0;
+	}
+	CallSetText(@DuplicateToEntry, buf);
+    }
+    EnableMakeFocusAndSelect(@DuplicateToEntry);
+}
+
+/* MSG_DUPLICATE_NEXT: the next file in the Duplicate box */
+@extern method DesktopClass, MSG_DUPLICATE_NEXT
+{
+    if (!@call process::MSG_FILE_OP_SKIP_FILE(OptrToChunk(@DuplicateBox),
+				OptrToChunk(@DuplicateFromEntry))) {
+	DuplicateStuff();
+    }
+}
+
+/* the Duplicate and Rename entries emptied and disabled */
+void
+DuplicateSetup(void)
+{
+    @call DuplicateToEntry::MSG_VIS_TEXT_REPLACE_ALL_PTR(_TEXT(""), 0);
+    @call DuplicateToEntry::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+void
+RenameSetup(void)
+{
+    @call RenameToEntry::MSG_VIS_TEXT_REPLACE_ALL_PTR(_TEXT(""), 0);
+    @call RenameToEntry::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		SetNewFileAttributes
+ ***********************************************************************
+ * SYNOPSIS:	the attributes (and for a GEOS file the header flags)
+ *		of a file set from the Get Info attribute list
+ ***********************************************************************/
+static word
+SetNewFileAttributes(const TCHAR *name)
+{
+    FileExtAttrDesc attrs[2];
+    FileAttrs fa;
+    GeosFileHeaderFlags flags;
+    word type = 0, sel, error, n;
+
+    fa = FileGetAttributes(name);
+    if ((error = ThreadGetError()) != 0) {
+	return error;
+    }
+    fa &= ~(FA_RDONLY | FA_ARCHIVE | FA_HIDDEN | FA_SYSTEM);
+    sel = @call GetInfoAttrToList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    fa |= (byte) sel;
+    attrs[0].FEAD_attr = FEA_FILE_ATTR;
+    attrs[0].FEAD_value = &fa;
+    attrs[0].FEAD_size = sizeof(fa);
+    attrs[0].FEAD_name = NULL;
+    n = 1;
+    error = FileGetPathExtAttributes(name, FEA_FILE_TYPE, &type, sizeof(type));
+    if (!error) {
+	flags = sel & 0xff00;
+	attrs[1].FEAD_attr = FEA_FLAGS;
+	attrs[1].FEAD_value = &flags;
+	attrs[1].FEAD_size = sizeof(flags);
+	attrs[1].FEAD_name = NULL;
+	n = 2;
+    } else if (error != ERROR_ATTR_NOT_FOUND) {
+	return error;
+    }
+    error = FileSetPathExtAttributes(name, FEA_MULTIPLE, attrs, n);
+    if (error || n == 1 || (fa & FA_ARCHIVE)) {
+	return error;
+    }
+    /* the attributes once more: setting the flags set FA_ARCHIVE */
+    return FileSetPathExtAttributes(name, FEA_MULTIPLE, attrs, 1);
+}
+
+/***********************************************************************
+ *		DesktopEndChangeAttr	MSG_FM_END_CHANGE_ATTR
+ ***********************************************************************/
+@extern method DesktopClass, MSG_FM_END_CHANGE_ATTR
+{
+    MemHandle block;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    word error, ans;
+    Boolean reported, updateNames = FALSE, update = TRUE;
+
+    InitForWindowUpdate();
+    error = GetSrcFromFileListAndSetCurDir(@ChangeAttrNameList, &block,
+					   &fqth, &foie);
+    if (error) {
+	if (block) {
+	    MemUnlock(block);
+	}
+	return;
+    }
+    ShowFileOpStatus(@ChangeAttrStatus, @ChangeAttrStatusString,
+		     foie->FOIE_name);
+    error = SetNewFileAttributes(foie->FOIE_name);
+    if (error) {
+	ans = DesktopOKErrorReported(error, &reported);
+	if (!reported || ans == YESNO_NO) {
+	    updateNames = TRUE;
+	} else if (ans == DESK_DB_DETACH) {
+	    update = FALSE;
+	}
+    } else {
+	MarkWindowForUpdate(CHANGE_ATTR_UPDATE_STRATEGY, fqth, foie->FOIE_name);
+	updateNames = TRUE;
+    }
+    if (update) {
+	if (updateNames) {
+	    UpdateNameListManually(MSG_CHANGE_ATTR_NEXT);
+	}
+	ShowFileOpResult(@ChangeAttrStatus);
+	UpdateMarkedWindows();
+    }
+    MemUnlock(block);
+    (void) FileSetStandardPath(SP_TOP);
+}
+
+/***********************************************************************
+ *		ChangeAttrShowAttrs
+ ***********************************************************************
+ * SYNOPSIS:	the Change Attributes box shows its current file's
+ *		attributes and header flags
+ ***********************************************************************/
+void
+ChangeAttrShowAttrs(void)
+{
+    MemHandle block;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    FileAttrs fa;
+    word type = 0, error;
+    GeosFileHeaderFlags flags = 0;
+
+    ForceShowHourglass();
+    @call ChangeAttrCtrlChange::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    DisableIfLastFile(@ChangeAttrCtrlNext, @ChangeAttrNameList);
+    error = GetSrcFromFileListAndSetCurDir(@ChangeAttrNameList, &block,
+					   &fqth, &foie);
+    if (!error) {
+	fa = FileGetAttributes(foie->FOIE_name);
+	if ((error = ThreadGetError()) != 0) {
+	    (void) DesktopOKError(error);
+	    fa = 0;
+	}
+	/* the header flags (only for a VM file) */
+	(void) FileGetPathExtAttributes(foie->FOIE_name, FEA_FILE_TYPE,
+					&type, sizeof(type));
+	if (type == GFT_VM) {
+	    @send ChangeFlagsToList::MSG_GEN_SET_ENABLED(VUM_NOW);
+	} else {
+	    @send ChangeFlagsToList::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	}
+	(void) ShellGetFileHeaderFlags(foie->FOIE_name, &flags);
+	@send ChangeFlagsToList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(flags,
+									0);
+	@call ChangeAttrToList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+		fa & (FA_RDONLY | FA_ARCHIVE | FA_HIDDEN | FA_SYSTEM), 0);
+    }
+    if (block) {
+	MemUnlock(block);
+    }
+    (void) FileSetStandardPath(SP_TOP);
+    ForceHideHourglass();
+    @call ChangeAttrCtrlChange::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* MSG_CHANGE_ATTR_NEXT: the next file in the Change Attributes box */
+@extern method DesktopClass, MSG_CHANGE_ATTR_NEXT
+{
+    if (!@call process::MSG_FILE_OP_SKIP_FILE(OptrToChunk(@ChangeAttrBox),
+				OptrToChunk(@ChangeAttrNameList))) {
+	ChangeAttrShowAttrs();
+    }
+}
+
+/***********************************************************************
+ *		DesktopEndChangeToken	MSG_FM_END_CHANGE_TOKEN
+ ***********************************************************************/
+@extern method DesktopClass, MSG_FM_END_CHANGE_TOKEN
+{
+    MemHandle block;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    GeodeToken token;
+    word error, ans;
+    Boolean reported, updateNames = FALSE, update = TRUE;
+
+    @call ChangeIconCtrlChange::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    ShowHourglass();
+    InitForWindowUpdate();
+    error = GetSrcFromFileListAndSetCurDir(@ChangeIconNameList, &block,
+					   &fqth, &foie);
+    if (error) {
+	if (block) {
+	    MemUnlock(block);
+	}
+	goto exit;
+    }
+    memset(&token, 0, sizeof(token));
+    (void) @call ChangeIconList::MSG_ICON_LIST_GET_SELECTED(&token);
+    ShowFileOpStatus(@ChangeIconStatus, @ChangeIconStatusString,
+		     foie->FOIE_name);
+    error = ShellSetToken(foie->FOIE_name, &token);
+    if (error) {
+	ans = DesktopOKErrorReported(error, &reported);
+	if (!reported || ans == YESNO_NO) {
+	    updateNames = TRUE;
+	} else if (ans == DESK_DB_DETACH) {
+	    update = FALSE;
+	}
+    } else {
+	updateNames = TRUE;
+    }
+    if (update) {
+	if (updateNames) {
+	    UpdateNameListManually(MSG_CHANGE_TOKEN_NEXT);
+	}
+	ShowFileOpResult(@ChangeIconStatus);
+	UpdateMarkedWindows();
+    }
+    MemUnlock(block);
+    (void) FileSetStandardPath(SP_TOP);
+exit:
+    HideHourglass();
+    @send, forceQueue ChangeIconCtrlChange::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* the icon of the current file shown in ChangeIconCurrentIcon */
+static void
+SetCurrentIconForFile(const TCHAR *name)
+{
+    GeodeToken token;
+    word error;
+    dword chars;
+
+    error = ShellGetToken(name, &token);
+    if (error) {
+	(void) DesktopOKError(error);
+	memset(&token, 0, sizeof(token));
+    }
+    memcpy(&chars, token.GT_chars, sizeof(chars));
+    @call ChangeIconCurrentIcon::MSG_ICON_DISPLAY_SET_ICON(chars,
+							  token.GT_manufID);
+}
+
+/***********************************************************************
+ *		ChangeIconShowIcon
+ ***********************************************************************
+ * SYNOPSIS:	Next disabled at the last file, the icon of the current
+ *		file shown
+ ***********************************************************************/
+void
+ChangeIconShowIcon(void)
+{
+    MemHandle block;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+
+    DisableIfLastFile(@ChangeIconCtrlNext, @ChangeIconNameList);
+    if (!GetSrcFromFileListAndSetCurDir(@ChangeIconNameList, &block, &fqth,
+					&foie)) {
+	SetCurrentIconForFile(foie->FOIE_name);
+    }
+    if (block) {
+	MemUnlock(block);
+    }
+    (void) FileSetStandardPath(SP_TOP);
+}
+
+/* MSG_CHANGE_TOKEN_NEXT: the next file in the Change Icon box */
+@extern method DesktopClass, MSG_CHANGE_TOKEN_NEXT
+{
+    if (!@call process::MSG_FILE_OP_SKIP_FILE(OptrToChunk(@ChangeIconBox),
+				OptrToChunk(@ChangeIconNameList))) {
+	ChangeIconShowIcon();
+    }
+}
+
+/***********************************************************************
+ *		Get Info
+ ***********************************************************************/
+
+typedef struct {
+    FileDateAndTime	GIS_modified;
+    FileAttrs		GIS_fileAttrs;
+    FileDateAndTime	GIS_created;
+    word		GIS_fileType;	/* GeosFileType (2 bytes) */
+    sdword		GIS_size;
+    FileUserNotes	GIS_userNotes;
+    ReleaseNumber	GIS_release;
+    GeodeToken		GIS_creator;
+    GeosFileHeaderFlags	GIS_flags;
+    char		GIS_dosName[DOS_DOT_FILE_NAME_LENGTH_ZT];
+    FileOwnerName	GIS_owner;
+} GetInfoStruct;
+
+#define GET_INFO_NUM_ATTRS	11
+
+/* the text of a Get Info field */
+static void
+SetGetInfoText(optr text, const TCHAR *str)
+{
+    CallSetText(text, str);
+}
+
+/* getInfoStringBuffer holding "-" (for attributes not there) */
+static TCHAR *
+PointAndInitGetInfoBuffer(void)
+{
+    getInfoStringBuffer[0] = '-';
+    getInfoStringBuffer[1] = 0;
+    return getInfoStringBuffer;
+}
+
+/* "major.minor    change-engineering" of a release number */
+static void
+GetInfoRelProtCommon(const GetInfoStruct *gis)
+{
+    TCHAR *p = PointAndInitGetInfoBuffer();
+
+    if (gis->GIS_fileType == GFT_NOT_GEOS_FILE) {
+	return;
+    }
+    p = ASCIIizeWordAX(gis->GIS_release.RN_major, p);
+    *p++ = '.';
+    p = ASCIIizeWordAX(gis->GIS_release.RN_minor, p);
+    *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
+    p = ASCIIizeWordAX(gis->GIS_release.RN_change, p);
+    *p++ = '-';
+    p = ASCIIizeWordAX(gis->GIS_release.RN_engineering, p);
+    *p = 0;
+}
+
+/* the name of a token from the token database's text moniker */
+static Boolean
+GetNameFromTokenDB(const GeodeToken *token, TCHAR *buf)
+{
+    MemHandle mem;
+    word size;
+    VisMoniker *vm;
+    dword chars;
+    Boolean ok = FALSE;
+
+    memcpy(&chars, token->GT_chars, sizeof(chars));
+    if (!TokenLoadMonikerBlock(chars, token->GT_manufID, desktopDisplayType,
+			       0 /* VMSF_TEXT_MASK */, &size, &mem)) {
+	return FALSE;
+    }
+    vm = MemLock(mem);
+    if (!(vm->VM_type & VMT_GSTRING)) {
+	word n = size - sizeof(VisMoniker) - sizeof(word);
+
+	memcpy(buf, (byte *) vm + sizeof(VisMoniker) + sizeof(word), n);
+	buf[n] = 0;
+	ok = TRUE;
+    }
+    MemFree(mem);
+    return ok;
+}
+
+/* the creator: its name, else "CHRS",manufID */
+static void
+GetInfoTokenCommon(const GeodeToken *token)
+{
+    TCHAR *p = PointAndInitGetInfoBuffer();
+    LocalNumericFormat fmt;
+
+    if (!token->GT_chars[0] || GetNameFromTokenDB(token, p)) {
+	return;
+    }
+    *p++ = '"';
+    memcpy(p, token->GT_chars, 4);
+    p += 4;
+    *p++ = '"';
+    LocalGetNumericFormat(&fmt);
+    *p++ = (TCHAR) fmt.thousandsSeparator;
+    p = ASCIIizeWordAX(token->GT_manufID, p);
+    *p = 0;
+}
+
+/* the target of a link shown, else the link field not usable */
+static void
+GetInfoCheckLink(const GetInfoStruct *gis)
+{
+    PathName target, full;
+    TCHAR *p = full;
+
+    if ((gis->GIS_fileAttrs & FA_LINK) &&
+	FileReadLink(fileOperationInfoEntryBuffer.FOIE_name, target) == 0 &&
+	FileConstructFullPath(&p, sizeof(full), 0, target, TRUE) != 0) {
+	@send GetInfoLink::MSG_GEN_SET_USABLE(VUM_NOW);
+	SetGetInfoText(@GetInfoLink, full);
+	return;
+    }
+    @send GetInfoLink::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+/* a FileDateAndTime formatted into getInfoStringBuffer */
+static void
+GetInfoShowDate(optr field, FileDateAndTime fdat)
+{
+    TCHAR *p = PointAndInitGetInfoBuffer();
+
+    if ((word) fdat) {
+	(void) UtilFormatDateAndTime((FileTime) (fdat >> 16), (FileDate) fdat,
+				     p);
+    }
+    SetGetInfoText(field, p);
+}
+
+/***********************************************************************
+ *		ShowCurrentGetInfoFile
+ ***********************************************************************
+ * SYNOPSIS:	the Get Info box shows its current file
+ * RETURN:	FALSE if there was no more file
+ ***********************************************************************/
+Boolean
+ShowCurrentGetInfoFile(void)
+{
+    static const FileExtendedAttribute ids[GET_INFO_NUM_ATTRS] = {
+	FEA_MODIFICATION, FEA_FILE_ATTR, FEA_CREATION, FEA_FILE_TYPE,
+	FEA_SIZE, FEA_USER_NOTES, FEA_RELEASE, FEA_CREATOR, FEA_FLAGS,
+	FEA_DOS_NAME, FEA_OWNER
+    };
+    MemHandle block, gisMem;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    GetInfoStruct *gis;
+    FileExtAttrDesc attrs[GET_INFO_NUM_ATTRS];
+    void *values[GET_INFO_NUM_ATTRS];
+    word sizes[GET_INFO_NUM_ATTRS];
+    word error, sizeError = 0, i;
+    optr typeStr;
+    TCHAR *p;
+    VisTextStates vts;
+    Boolean notesOn;
+
+    ShowHourglass();
+    DisableIfLastFile(@GetInfoCtrlNext, @GetInfoFileList);
+    error = GetSrcFromFileListAndSetCurDir(@GetInfoFileList, &block, &fqth,
+					   &foie);
+    if (error) {
+	if (!block) {
+	    recurErrorFlag = 0;
+	    HideHourglass();
+	    return FALSE;
+	}
+	(void) DesktopOKError(error);
+	MemUnlock(block);
+	recurErrorFlag = 0;
+	HideHourglass();
+	return TRUE;
+    }
+    gisMem = MemAlloc(sizeof(GetInfoStruct), HF_DYNAMIC, HAF_LOCK |
+		      HAF_ZERO_INIT);
+    if (!gisMem) {
+	(void) DesktopOKError(ERROR_INSUFFICIENT_MEMORY);
+	MemUnlock(block);
+	recurErrorFlag = 0;
+	HideHourglass();
+	return TRUE;
+    }
+    gis = MemDeref(gisMem);
+    values[0] = &gis->GIS_modified;	sizes[0] = sizeof(gis->GIS_modified);
+    values[1] = &gis->GIS_fileAttrs;	sizes[1] = sizeof(gis->GIS_fileAttrs);
+    values[2] = &gis->GIS_created;	sizes[2] = sizeof(gis->GIS_created);
+    values[3] = &gis->GIS_fileType;	sizes[3] = sizeof(gis->GIS_fileType);
+    values[4] = &gis->GIS_size;		sizes[4] = sizeof(gis->GIS_size);
+    values[5] = gis->GIS_userNotes;	sizes[5] = sizeof(gis->GIS_userNotes);
+    values[6] = &gis->GIS_release;	sizes[6] = sizeof(gis->GIS_release);
+    values[7] = &gis->GIS_creator;	sizes[7] = sizeof(gis->GIS_creator);
+    values[8] = &gis->GIS_flags;	sizes[8] = sizeof(gis->GIS_flags);
+    values[9] = gis->GIS_dosName;	sizes[9] = sizeof(gis->GIS_dosName);
+    values[10] = gis->GIS_owner;	sizes[10] = sizeof(gis->GIS_owner);
+    for (i = 0; i < GET_INFO_NUM_ATTRS; i++) {
+	attrs[i].FEAD_attr = ids[i];
+	attrs[i].FEAD_value = values[i];
+	attrs[i].FEAD_size = sizes[i];
+	attrs[i].FEAD_name = NULL;
+    }
+    error = FileGetPathExtAttributes(foie->FOIE_name, FEA_MULTIPLE, attrs,
+				     GET_INFO_NUM_ATTRS);
+    if (error && error != ERROR_ATTR_NOT_FOUND &&
+	error != ERROR_ATTR_NOT_SUPPORTED) {
+	MemFree(gisMem);
+	(void) DesktopOKError(error);
+	MemUnlock(block);
+	recurErrorFlag = 0;
+	HideHourglass();
+	return TRUE;
+    }
+
+    SetGetInfoText(@GetInfoName, fileOperationInfoEntryBuffer.FOIE_name);
+    LocalDosToGeos(gis->GIS_dosName, sizeof(gis->GIS_dosName) - 1, '?');
+    SetGetInfoText(@GetInfoDOSName, gis->GIS_dosName);
+    @call GetInfoAttrToList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+		(gis->GIS_flags & 0xff00) | gis->GIS_fileAttrs, 0);
+    if (gis->GIS_fileType == GFT_VM) {
+	@call GetInfoAttrTemplate::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@call GetInfoAttrTemplate::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    p = PointAndInitGetInfoBuffer();
+    SetGetInfoText(@GetInfoOwner, gis->GIS_owner[0] ? gis->GIS_owner : p);
+    GetInfoShowDate(@GetInfoDate, gis->GIS_modified);
+    GetInfoShowDate(@GetInfoCreated, gis->GIS_created);
+    GetInfoCheckLink(gis);
+
+    /* the size: a GEOS file with its header; a directory added up */
+    if (!(gis->GIS_fileAttrs & (FA_SUBDIR | FA_LINK)) &&
+	gis->GIS_fileType != GFT_NOT_GEOS_FILE) {
+	gis->GIS_size += 256;
+    }
+    if (gis->GIS_fileAttrs & FA_SUBDIR) {
+	dword size;
+
+	sizeError = FileDirGetSize(fileOperationInfoEntryBuffer.FOIE_name,
+				   &size);
+	if (!sizeError) {
+	    gis->GIS_size = size;
+	}
+    }
+    p = PointAndInitGetInfoBuffer();
+    (void) ASCIIizeDWordAXDX(gis->GIS_size, p);
+    SetGetInfoText(@GetInfoSize, p);
+
+    /* the file type */
+    if ((gis->GIS_fileAttrs & FA_SUBDIR) ||
+	gis->GIS_fileType == GFT_DIRECTORY) {
+	typeStr = @GetInfoGeosFileTypeDirectoryString;
+    } else {
+	switch (gis->GIS_fileType) {
+	case GFT_NOT_GEOS_FILE:
+	    typeStr = @GetInfoGeosFileTypeNonGeos;
+	    break;
+	case GFT_EXECUTABLE:
+	    typeStr = @GetInfoGeosFileTypeExecString;
+	    break;
+	case GFT_VM:
+	    typeStr = @GetInfoGeosFileTypeVMString;
+	    break;
+	case GFT_DATA:
+	    typeStr = @GetInfoGeosFileTypeDataString;
+	    break;
+	default:
+	    EC_ERROR_IF(gis->GIS_fileType != GFT_OLD_VM_C,
+			GET_INFO_UNKNOWN_FILE_TYPE);
+	    typeStr = @GetInfoGeosFileTypeOldVMString;
+	    break;
+	}
+    }
+    p = PointAndInitGetInfoBuffer();
+    (void) CopyNullTermString(p, LockString(typeStr));
+    UnlockString(typeStr);
+    SetGetInfoText(@GetInfoGeosType, p);
+
+    GetInfoRelProtCommon(gis);
+    SetGetInfoText(@GetInfoRelease, getInfoStringBuffer);
+    GetInfoTokenCommon(&gis->GIS_creator);
+    SetGetInfoText(@GetInfoCreator, getInfoStringBuffer);
+
+    /* the user notes: not for links, non-GEOS and old VM files */
+    if (gis->GIS_fileAttrs & FA_LINK) {
+	notesOn = FALSE;
+    } else if (gis->GIS_fileAttrs & FA_SUBDIR) {
+	notesOn = TRUE;
+    } else {
+	notesOn = gis->GIS_fileType != GFT_NOT_GEOS_FILE &&
+		  gis->GIS_fileType != GFT_OLD_VM_C;
+    }
+    vts = VTS_EDITABLE | VTS_SELECTABLE;
+    if (notesOn) {
+	@call GetInfoUserNotesGroup::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@call GetInfoUserNotes::MSG_VIS_TEXT_MODIFY_EDITABLE_SELECTABLE(vts,
+									0);
+    } else {
+	@call GetInfoUserNotesGroup::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call GetInfoUserNotes::MSG_VIS_TEXT_MODIFY_EDITABLE_SELECTABLE(0,
+									vts);
+    }
+    SetGetInfoText(@GetInfoUserNotes, gis->GIS_userNotes);
+
+    @send, forceQueue process::MSG_HACK_GET_INFO_OK();
+    @send GetInfoBox::MSG_GEN_INTERACTION_INITIATE();
+    if (sizeError) {
+	(void) DesktopOKError(sizeError);
+    }
+    MemFree(gisMem);
+    MemUnlock(block);
+    recurErrorFlag = 0;
+    HideHourglass();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GetInfoSaveNotes
+ ***********************************************************************
+ * SYNOPSIS:	the attributes set, and the user notes if changed
+ ***********************************************************************/
+static void
+GetInfoSaveNotes(void)
+{
+    MemHandle block, notes;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    TCHAR *text;
+    word error, size;
+
+    ShowHourglass();
+    error = GetSrcFromFileListAndSetCurDir(@GetInfoFileList, &block, &fqth,
+					   &foie);
+    if (error) {
+	if (block) {
+	    MemUnlock(block);
+	}
+	HideHourglass();
+	return;
+    }
+    error = SetNewFileAttributes(foie->FOIE_name);
+    if (error) {
+	(void) DesktopOKError(error);
+    } else if (@call GetInfoUserNotes::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE()) {
+	notes = @call GetInfoUserNotes::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+	text = MemLock(notes);
+	size = (strlen(text) + 1) * sizeof(TCHAR);
+	if (size > sizeof(FileUserNotes)) {
+	    size = sizeof(FileUserNotes);
+	    text[size / sizeof(TCHAR) - 1] = 0;
+	}
+	error = FileSetPathExtAttributes(foie->FOIE_name, FEA_USER_NOTES, text,
+					 size);
+	if (error) {
+	    (void) DesktopOKError(error);
+	}
+	MemFree(notes);
+    }
+    MemUnlock(block);
+    (void) FileSetStandardPath(SP_TOP);
+    HideHourglass();
+}
+
+/* MSG_GET_INFO_NEXT, MSG_GET_INFO_OK: (the notes saved), the next file */
+@extern method DesktopClass, MSG_GET_INFO_NEXT, MSG_GET_INFO_OK
+{
+    if (message == MSG_GET_INFO_OK) {
+	GetInfoSaveNotes();
+    }
+    if (!@call process::MSG_FILE_OP_SKIP_FILE(OptrToChunk(@GetInfoBox),
+				OptrToChunk(@GetInfoFileList))) {
+	(void) ShowCurrentGetInfoFile();
+    }
+}
+
+@extern method DesktopClass, MSG_HACK_GET_INFO_OK
+{
+    @call GetInfoCtrlOK::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+@extern method DesktopClass, MSG_GET_INFO_ENABLE_OK
+{
+    (void) selectedBooleans; (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    @call GetInfoCtrlOK::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* a text changed by the user: the OK of Get Info or Rename enabled */
+@extern method DesktopClass, MSG_META_TEXT_USER_MODIFIED
+{
+    if (obj == @GetInfoUserNotes) {
+	@call GetInfoCtrlOK::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else if (obj == @RenameToEntry) {
+	@call RenameCtrlRename::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		DesktopDriveToolInternal	MSG_DRIVETOOL_INTERNAL
+ ***********************************************************************
+ * SYNOPSIS:	a click on a drive: a folder window on its root (an
+ *		open one refreshed)
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DRIVETOOL_INTERNAL
+{
+    DiskHandle disk;
+    optr folder;
+    word error;
+    MemHandle folderBlock;
+    PathBuffer *actual;
+
+    disk = DiskRegisterDiskSilently(drive);
+    if (!disk) {
+	(void) DesktopOKError(ERROR_DRIVE_NOT_READY);
+	return;
+    }
+    if (CreateNewFolderWindow(_TEXT("\\"), disk, &folder, &error) ||
+	error) {
+	return;
+    }
+    /* there is one already: refresh it */
+    if (FindFolderWindow(_TEXT("\\"), disk, &folderBlock, &actual)) {
+	ShellFreePathBuffer(actual);
+	@call FolderObjectOf(folderBlock)::MSG_WINDOWS_REFRESH_CURRENT();
+    } else if (actual) {
+	ShellFreePathBuffer(actual);
+    }
+}
+
+/***********************************************************************
+ *		the tree window
+ ***********************************************************************/
+
+/* TRUE if the tree window is in the display group */
+Boolean
+IsTreeWindowUp(void)
+{
+    if (!@call FileSystemDisplayGroup::MSG_GEN_COUNT_CHILDREN()) {
+	return FALSE;
+    }
+    return @call FileSystemDisplayGroup::MSG_GEN_FIND_CHILD(@TreeWindow) !=
+								(word) -1;
+}
+
+/* the tree window added (create) and brought up */
+static void
+TreeWindowCommon(Boolean create)
+{
+    Boolean max;
+
+    if (create) {
+	@call FileSystemDisplayGroup::MSG_GEN_ADD_CHILD(@TreeWindow,
+						CCF_MARK_DIRTY | CCO_LAST);
+	@call TreeView::MSG_GEN_VIEW_SET_INCREMENT(desktopFontHeight,
+						   widest83FilenameWidth);
+    }
+    @call TreeWindow::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call TreeWindow::MSG_GEN_BRING_TO_TOP();
+    UpdateWindowLRUStatus(@TreeWindow);
+    max = @call FileSystemDisplayGroup::MSG_GEN_DISPLAY_GROUP_GET_FULL_SIZED();
+    if (max) {
+	CloseOldestWindowIfPossible();
+    }
+    @call TreeWindow::MSG_DESKDISPLAY_SET_OPEN_STATE(max);
+}
+
+void
+BringUpTreeWindow(void)
+{
+    TreeWindowCommon(FALSE);
+}
+
+/* the tree on a drive, the tree window brought up */
+void
+SetTreeDriveAndShowTreeWindow(byte drive)
+{
+    DiskHandle disk = DiskRegisterDiskSilently(drive);
+
+    if (!disk) {
+	(void) DesktopOKError(ERROR_DRIVE_NOT_READY);
+	@call TreeObject::MSG_UPDATE_TREE_DRIVE();
+	return;
+    }
+    @send TreeObject::MSG_TREE_STORE_NEW_DRIVE(disk);
+    TreeWindowCommon(!IsTreeWindowUp());
+}
+
+/* MSG_NEW_TREE_DRIVE: a drive picked in the tree menu */
+@extern method DesktopClass, MSG_NEW_TREE_DRIVE
+{
+    (void) numSelections; (void) stateFlags;
+    SetTreeDriveAndShowTreeWindow(selection & 0xff);
+}
+
+/***********************************************************************
+ *		quick transfers to the tools
+ ***********************************************************************/
+
+/* files moved or copied to the root of a drive (the list freed) */
+static void
+DriveToolCopyMoveFiles(MemHandle list, byte drive)
+{
+    DiskHandle disk = DiskRegisterDisk(drive);
+    ClipboardQuickNotifyFlags qnf;
+
+    if (!disk) {
+	(void) DesktopOKError(ERROR_DRIVE_NOT_READY);
+	return;
+    }
+    if (!GetQuickTransferMethod(disk, list, &qnf)) {
+	ProcessDragFilesCommon(_TEXT("\\"), disk, qnf, list, 0, 0);
+    }
+    MemFree(list);
+}
+
+@extern method DesktopClass, MSG_DRIVETOOL_QT_INTERNAL
+{
+    DiskHandle disk;
+    byte drive = @call tool::MSG_DRIVE_TOOL_GET_DRIVE(&disk);
+
+    DriveToolCopyMoveFiles(fqt, drive);
+}
+
+@extern method DesktopClass, MSG_DIRTOOL_QT_INTERNAL
+{
+    DirToolType type = @call tool::MSG_DIR_TOOL_GET_TYPE();
+    StandardPath sp;
+    ClipboardQuickNotifyFlags qnf;
+
+    if (type == DIRTOOL_UPDIR) {
+	optr folder = @call tool::MSG_META_GET_OBJ_BLOCK_OUTPUT();
+
+	@call folder::MSG_UP_DIR_QT(fqt);
+	return;
+    }
+    switch (type) {
+    case DIRTOOL_DOCDIR:	sp = SP_DOCUMENT; break;
+    case DIRTOOL_APPLDIR:	sp = SP_APPLICATION; break;
+    case DIRTOOL_DOSROOMDIR:	sp = SP_DOS_ROOM; break;
+    default:
+	EC_ERROR_IF(type != DIRTOOL_WASTEDIR, UNKNOWN_DIRTOOL_TYPE);
+	sp = SP_WASTE_BASKET;
+	usingWastebasket = WASTEBASKET_BUTTON;
+	break;
+    }
+    if (!GetQuickTransferMethod((DiskHandle) sp, fqt, &qnf)) {
+	ProcessDragFilesCommon(_TEXT(""), (DiskHandle) sp, qnf, fqt, 0, 0);
+	usingWastebasket = NOT_THE_WASTEBASKET;
+    }
+    MemFree(fqt);
+}
+
+/***********************************************************************
+ *		DesktopEmptyWastebasket	MSG_EMPTY_WASTEBASKET
+ ***********************************************************************
+ * SYNOPSIS:	the contents of the wastebasket deleted (after asking,
+ *		unless logging out)
+ ***********************************************************************/
+@extern method DesktopClass, MSG_EMPTY_WASTEBASKET
+{
+    MemHandle mem;
+    FileQuickTransferHeader *fqth;
+    FileOperationInfoEntry *foie;
+    PathName full;
+    TCHAR *p = full, *last;
+    word error;
+
+    FilePushDir();
+    if (loggingOut != (byte) TRUE &&
+	@call OptionsWarnings::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+						OMI_CONFIRM_EMPTY_WB) &&
+	DesktopYesNoWarning(WARNING_EMPTY_WASTEBASKET, NULL) != YESNO_YES) {
+	FilePopDir();
+	return;
+    }
+    (void) FileSetStandardPath(SP_WASTE_BASKET);
+    mem = MemAlloc(sizeof(FileQuickTransferHeader) +
+		   sizeof(FileOperationInfoEntry), HF_DYNAMIC,
+		   HAF_LOCK | HAF_ZERO_INIT);
+    if (!mem) {
+	error = ERROR_INSUFFICIENT_MEMORY;
+    } else {
+	fqth = MemDeref(mem);
+	foie = (FileOperationInfoEntry *) (fqth + 1);
+	fqth->FQTH_numFiles = 1;		/* the wastebasket itself */
+	fqth->FQTH_diskHandle = SP_PRIVATE_DATA;
+	(void) FileConstructFullPath(&p, sizeof(full),
+				     (DiskHandle) SP_WASTE_BASKET, _TEXT(""),
+				     FALSE);
+	last = strrchr(full, C_BACKSLASH);
+	strncpy(foie->FOIE_name, last ? last + 1 : full,
+		FILE_LONGNAME_BUFFER_SIZE);
+	foie->FOIE_name[FILE_LONGNAME_BUFFER_SIZE - 1] = 0;
+	foie->FOIE_type = GFT_DIRECTORY;
+	foie->FOIE_attrs = FA_SUBDIR;
+	foie->FOIE_pathInfo = DPI_EXISTS_LOCALLY;
+	enteredFileOpRecursion = 0;
+	skipDeletingDir = 0xff;
+	FileBatchChangeNotifications();
+	error = FileDeleteAllDir(fqth, foie);
+	FileFlushChangeNotifications();
+	skipDeletingDir = 0;
+	MemFree(mem);
+    }
+    /* (no box when logging out: it would block the shutdown) */
+    if (error && loggingOut != (byte) TRUE) {
+	(void) DesktopOKError(error);
+    }
+    UpdateMarkedWindows();
+    FilePopDir();
+}

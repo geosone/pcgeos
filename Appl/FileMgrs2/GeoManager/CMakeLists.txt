@@ -31,6 +31,13 @@ set(_manager_goc
     ${_cd}/CMain/cmainInit.goc
     ${_cd}/CMain/cmainMonikers.goc
     ${_cd}/CMain/cmainZoomer.goc
+    ${_cd}/CMain/cmainChangeDir.goc
+    ${_cd}/CMain/cmainOpenClose.goc
+    ${_cd}/CMain/cmainLoadApp.goc
+    ${_cd}/CMain/cmainProcess.goc
+    ${_cd}/CMain/cmainFileOps.goc
+    ${_cd}/CMain/cmainLauncher.goc
+    ${_cd}/CMain/cmainCreateLauncher.goc
     ${_cd}/CUtil/cutilCommon.goc
     ${_cd}/CUtil/cutilUtil.goc
     ${_cd}/CUtil/cutilError.goc
