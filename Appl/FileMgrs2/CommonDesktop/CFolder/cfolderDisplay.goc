@@ -1,0 +1,1431 @@
+/*
+ * cfolderDisplay.goc -- what a folder shows (cfolderDisplay.asm): a
+ * file drawn (its icon from the token database, its name clipped or
+ * wrapped, the details of the names-and-details mode), selected,
+ * inverted, greyed; the display list built (the files the display
+ * options let through, sorted); the info line under the files; the
+ * GeoManager-style layout of the modes.
+ *
+ * Changes against the asm (Port32/ABI.md 13bw): DrawIconModeIcon ORed
+ * a stray cx into FR_state before the token lookup (left out); after
+ * the application installed its token, the lookup is of the file's
+ * token again (the asm passed what TokenLookupMoniker had left in ax);
+ * BuildDisplayList unlocks the buffer and hides the hourglass it showed
+ * when the sort fails (the asm did neither).
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+#include <token.h>
+@include <iacp.goh>
+
+static const TCHAR ellipsesString[] = "...";
+
+/* CheckBWOrTextModes: a monochrome screen or a text mode (the asm's Z
+ * flag) */
+static Boolean
+CheckBWOrTextModes(FolderInstance *pself)
+{
+    return (desktopDisplayType & DT_DISP_CLASS) ==
+	(DC_GRAY_1 << DT_DISP_CLASS_OFFSET) ||
+	!(pself->FOI_displayMode & (FIDM_LICON | FIDM_SICON));
+}
+
+/***********************************************************************
+ *		FolderSetBackgroundFillPattern
+ ***********************************************************************
+ * SYNOPSIS:	the area color set to the window's background
+ * RETURN:	FALSE (the asm's carry) if no wash is needed: the window
+ *		is transparent or there is none
+ ***********************************************************************/
+Boolean
+FolderSetBackgroundFillPattern(GStateHandle gs)
+{
+    WindowHandle win = GrGetWinHandle(gs);
+    byte c[4];			/* red/index, WinColorFlags, blue, green */
+
+    if (!win) {
+	return FALSE;
+    }
+    WinGetInfo(win, WIT_COLOR, c);
+    if (c[1] & WCF_TRANSPARENT) {
+	return FALSE;
+    }
+    GrSetAreaColorMap(gs, c[1] & WCF_MAP_MODE);
+    GrSetAreaColor(gs, (c[1] & WCF_RGB) ? CF_RGB : CF_INDEX, c[0], c[3],
+		   c[2]);
+    return TRUE;
+}
+
+static void
+FillRect(GStateHandle gs, const Rectangle *r)
+{
+    GrFillRect(gs, r->R_left, r->R_top, r->R_right, r->R_bottom);
+}
+
+/* (RectFolderObjectIcon) the parts of the record filled: icon and name
+ * in the icon modes, the bounding box in the text modes */
+static void
+RectFolderObjectIcon(FolderInstance *pself, const FolderRecord *fr,
+		     GStateHandle gs)
+{
+    if (pself->FOI_displayMode & (FIDM_LICON | FIDM_SICON)) {
+	FillRect(gs, &fr->FR_iconBounds);
+	FillRect(gs, &fr->FR_nameBounds);
+    } else {
+	FillRect(gs, &fr->FR_boundBox);
+    }
+}
+
+/* the record washed out with the background */
+static void
+ClearFolderObjectIcon(FolderInstance *pself, const FolderRecord *fr,
+		      GStateHandle gs)
+{
+    (void) FolderSetBackgroundFillPattern(gs);
+    RectFolderObjectIcon(pself, fr, gs);
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+}
+
+/* the record inverted, icon and name each */
+static void
+InvertFolderObjectIcon(FolderInstance *pself, const FolderRecord *fr,
+		       GStateHandle gs)
+{
+    GrSetMixMode(gs, MM_INVERT);
+    RectFolderObjectIcon(pself, fr, gs);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+/***********************************************************************
+ *		FolderNameSkipLeadingSpace
+ ***********************************************************************
+ * SYNOPSIS:	after a leading space of the name, if it has one
+ ***********************************************************************/
+const TCHAR *
+FolderNameSkipLeadingSpace(const TCHAR *s)
+{
+    return (*s && LocalIsSpace(*s)) ? s + 1 : s;
+}
+
+/* the name at (x, y), cut with "..." to fit max if it is wider (width) */
+static void
+DrawFilenameAndClipIfNecessary(GStateHandle gs, const TCHAR *name,
+			       word max, word width, sword x, sword y)
+{
+    word n = 0, fit;
+
+    name = FolderNameSkipLeadingSpace(name);
+    if (max >= width) {
+	GrDrawText(gs, x, y, name, FILE_LONGNAME_LENGTH);
+	return;
+    }
+    fit = max - ellipsesWidth;
+    do {
+	n++;
+	EC_ERROR_IF(n > sizeof(FileLongName), DESKTOP_FATAL_ERROR);
+    } while (GrTextWidth(gs, name, n) <= fit);
+    GrDrawText(gs, x, y, name, n - 1);
+    GrDrawTextAtCP(gs, ellipsesString, 3);
+}
+
+/* the name over two lines, as CalcNameBoundsForWrap laid it out */
+static void
+WordWrapFilename(const FolderRecord *fr, GStateHandle gs, sword y,
+		 word max)
+{
+    const TCHAR *s = fr->FR_name;
+    const TCHAR *t = FolderNameSkipLeadingSpace(s);
+    word n = fr->FR_line1NumChars;
+
+    GrDrawText(gs, fr->FR_line1Pos, y, t, n - (word) (t - s));
+    s += n;
+    DrawFilenameAndClipIfNecessary(gs, s, max, FolderGetTextWidth(s, 0),
+				   fr->FR_line2Pos, y + desktopFontHeight);
+}
+
+/***********************************************************************
+ *		DrawFolderObjectName
+ ***********************************************************************
+ * SYNOPSIS:	the name of a record drawn (blue for a link, underlined
+ *		if remote and the features say so)
+ * RETURN:	its vertical position
+ ***********************************************************************/
+static sword
+DrawFolderObjectName(FolderInstance *pself, const FolderRecord *fr,
+		     GStateHandle gs)
+{
+    sword x = fr->FR_nameBounds.R_left, y = fr->FR_nameBounds.R_top;
+    FI_DisplayMode mode = pself->FOI_displayMode;
+    word max;
+
+    if ((desktopFeatures & DF_SHOW_LINKS) && (fr->FR_fileAttrs & FA_LINK)) {
+	GrSetTextColor(gs, CF_INDEX, C_BLUE, 0, 0);
+    }
+    if ((desktopFeatures & DF_SHOW_REMOTE) &&
+	(fr->FR_pathInfo & DPI_ENTRY_NUMBER_IN_PATH)) {
+	GrSetTextStyle(gs, TS_UNDERLINE, 0);
+    }
+    if (FolderSetBackgroundFillPattern(gs)) {
+	FillRect(gs, &fr->FR_nameBounds);
+	GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    }
+    SetFileBoxWidthHeight(pself);
+    if (mode & FIDM_LICON) {
+	max = largeIconBoxWidth;
+    } else if (mode & FIDM_SHORT) {
+	max = shortTextBoxWidth - (TEXT_ICON_WIDTH + TEXT_ICON_HORIZ_SPACING);
+    } else if (mode & FIDM_FULL) {
+	max = longTextNameWidth;
+    } else {
+	EC_ERROR_IF(!(mode & FIDM_SICON), DESKTOP_FATAL_ERROR);
+	max = smallIconBoxWidth - (SMALL_ICON_WIDTH + SMALL_ICON_HORIZ_SPACING);
+    }
+    if (fr->FR_state & FRSF_WORD_WRAP) {
+	WordWrapFilename(fr, gs, y, max);
+    } else {
+	DrawFilenameAndClipIfNecessary(gs, fr->FR_name, max, fr->FR_nameWidth,
+				       x, y);
+    }
+    GrSetTextStyle(gs, 0, TS_UNDERLINE);
+    if (desktopFeatures & DF_SHOW_LINKS) {
+	GrSetTextColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    }
+    return y;
+}
+
+/***********************************************************************
+ *		CheckNonGEOSTokenMapping
+ ***********************************************************************
+ * SYNOPSIS:	the token geos.ini maps the name of a non-GEOS file to
+ *		(its creator too, if the mapping has one)
+ * RETURN:	TRUE if found
+ ***********************************************************************/
+Boolean
+CheckNonGEOSTokenMapping(FolderRecord *fr, GeodeToken *token)
+{
+    const TCHAR *s;
+    const TCHAR *e;
+    Boolean found = FALSE;
+
+    if (!filenameTokenMapBuffer) {
+	return FALSE;
+    }
+    s = MemLock(filenameTokenMapBuffer);
+    while (GetNextMappingEntry(&s)) {
+	if (CheckFilemaskLow(mappingField1, fr->FR_name)) {
+	    e = GetTokenFromMapField(mappingField2, token);
+	    fr->FR_state |= FRSF_DOS_FILE_WITH_TOKEN;
+	    if (e[-1] == ',') {
+		(void) GetTokenFromMapField(e, &fr->FR_creator);
+		fr->FR_state |= FRSF_DOS_FILE_WITH_CREATOR;
+	    }
+	    found = TRUE;
+	    break;
+	}
+    }
+    MemUnlock(filenameTokenMapBuffer);
+    return found;
+}
+
+static void
+SetToken(GeodeToken *t, const char *chars)
+{
+    memcpy(t->GT_chars, chars, TOKEN_CHARS_LENGTH);
+    t->GT_manufID = MANUFACTURER_ID_GEOWORKS;
+}
+
+/* (InitFileHeaderToken) the token a record shows: its own, the mapped
+ * one of a non-GEOS file, or the default of its kind */
+static void
+InitFileHeaderToken(FolderRecord *fr)
+{
+    if (fr->FR_state & FRSF_HAVE_TOKEN) {
+	return;
+    }
+    fr->FR_state |= FRSF_HAVE_TOKEN;
+    if (fr->FR_token.GT_chars[0]) {
+	return;
+    }
+    if (fr->FR_fileAttrs & FA_SUBDIR) {
+	SetToken(&fr->FR_token, "nFDR");
+    } else if (fr->FR_fileType == GFT_NOT_GEOS_FILE) {
+	if (!CheckNonGEOSTokenMapping(fr, &fr->FR_token)) {
+	    SetToken(&fr->FR_token, "FILE");
+	}
+    } else if (fr->FR_fileType == GFT_EXECUTABLE) {
+	SetToken(&fr->FR_token, "gAPP");
+    } else {
+	SetToken(&fr->FR_token, "gDAT");
+    }
+}
+
+/* (FolderTokenLookupMoniker) the moniker of the token for the mode and
+ * display (no bigger than the standard size); TRUE if there is one */
+static Boolean
+FolderTokenLookupMoniker(const GeodeToken *t, FI_DisplayMode mode,
+			 DisplayType dt, TokenMonikerInfo *tmi)
+{
+    if ((dt & DT_DISP_SIZE) > (DS_STANDARD << DT_DISP_SIZE_OFFSET)) {
+	dt = (dt & ~DT_DISP_SIZE) | (DS_STANDARD << DT_DISP_SIZE_OFFSET);
+    }
+    return TokenLookupMoniker(TOKEN_CHARS(t->GT_chars[0], t->GT_chars[1],
+					  t->GT_chars[2], t->GT_chars[3]),
+			      t->GT_manufID, dt,
+			      (mode & FIDM_LICON) ? LARGE_ICON_SEARCH_FLAGS :
+			      SMALL_ICON_SEARCH_FLAGS, tmi);
+}
+
+/* the width of a moniker and whether it is a gstring */
+static word
+MonikerWidth(TokenMonikerInfo tmi, Boolean *gstring)
+{
+    VisMoniker *m = TokenLockTokenMoniker(tmi);
+    word w = m->VM_width;
+
+    *gstring = (m->VM_type & VMT_GSTRING) != 0;
+    TokenUnlockTokenMoniker(m);
+    return w;
+}
+
+/* (FolderGetDefaultIcon) the default icon of the record's kind, if it
+ * has the right size for the mode; TRUE if it does */
+static Boolean
+FolderGetDefaultIcon(const FolderRecord *fr, FI_DisplayMode mode,
+		     DisplayType dt, TokenMonikerInfo *tmi)
+{
+    GeodeToken t;
+    Boolean gstring;
+    word w;
+
+    if (fr->FR_fileType == GFT_DIRECTORY) {
+	SetToken(&t, "nFDR");
+    } else if (fr->FR_fileType == GFT_NOT_GEOS_FILE) {
+	SetToken(&t, "nDOS");
+    } else if (fr->FR_fileType == GFT_EXECUTABLE) {
+	SetToken(&t, "nAPP");
+    } else {
+	SetToken(&t, "nDAT");
+    }
+    if (!FolderTokenLookupMoniker(&t, mode, dt, tmi)) {
+	return FALSE;
+    }
+    w = MonikerWidth(*tmi, &gstring);
+    return (mode & FIDM_LICON) ? w > SMALL_ICON_WIDTH :
+	w <= SMALL_ICON_WIDTH;
+}
+
+/***********************************************************************
+ *		CallApplToGetMoniker
+ ***********************************************************************
+ * SYNOPSIS:	an application asked (once) to put its token and
+ *		monikers into the token database: GeoManager itself
+ *		directly, another one started as an engine over IACP
+ * RETURN:	FALSE (the asm's carry) if it cannot be asked
+ ***********************************************************************/
+static Boolean
+CallApplToGetMoniker(optr folder, FolderRecord *fr)
+{
+    optr app = GeodeGetAppObject(0);
+    MemHandle albh;
+    AppLaunchBlock *alb;
+    GenFilePath *gfp;
+    IACPConnection conn;
+    word n;
+
+    if (disableTokenLaunch) {
+	return FALSE;
+    }
+    if (fr->FR_state & FRSF_CALLED_APPLICATION) {
+	return FALSE;
+    }
+    fr->FR_state |= FRSF_CALLED_APPLICATION;
+    EC_ERROR_IF(fr->FR_fileType == GFT_NOT_GEOS_FILE, DESKTOP_FATAL_ERROR);
+    if (fr->FR_fileType != GFT_EXECUTABLE) {
+	return FALSE;
+    }
+    if (!memcmp(fr->FR_token.GT_chars, "DESK", TOKEN_CHARS_LENGTH) &&
+	fr->FR_token.GT_manufID == MANUFACTURER_ID_GEOWORKS) {
+	@call app::MSG_GEN_APPLICATION_INSTALL_TOKEN();
+	return TRUE;
+    }
+    @call app::MSG_GEN_APPLICATION_SET_STATE(AS_AVOID_TRANSPARENT_DETACH,
+					     0);
+    albh = MemAlloc(sizeof(AppLaunchBlock), HF_DYNAMIC | HF_SHARABLE,
+		    HAF_ZERO_INIT);
+    if (albh) {
+	alb = MemLock(albh);
+	alb->ALB_appRef.AIR_diskHandle = Folder_GetDiskAndPath(folder, &gfp);
+	CopyNullTermString(CopyNullSlashString(alb->ALB_appRef.AIR_fileName,
+					       gfp->GFP_path),
+			   fr->FR_name);
+	alb->ALB_appMode = MSG_GEN_PROCESS_OPEN_ENGINE;
+	alb->ALB_launchFlags = 0;
+	MemUnlock(albh);
+	GetLoadAppGenParent(albh);
+	conn = IACPConnect(&fr->FR_token, IACPCF_FIRST_ONLY |
+			   (IACPSM_NOT_USER_INTERACTIBLE <<
+			    IACPCF_SERVER_MODE_OFFSET),
+			   albh, NullOptr, &n);
+	if (conn != IACP_NO_CONNECTION) {
+	    (void) IACPSendMessageAndWait(conn,
+		@record GenProcessClass::MSG_GEN_PROCESS_INSTALL_TOKEN(),
+		TO_PROCESS, IACPS_CLIENT);
+	    IACPShutdown(conn, NullOptr);
+	}
+    }
+    @call app::MSG_GEN_APPLICATION_SET_STATE(0,
+					     AS_AVOID_TRANSPARENT_DETACH);
+    return TRUE;
+}
+
+/* (DrawIconModeIconLow) the moniker drawn centered in the icon box */
+static void
+DrawIconModeIconLow(const FolderRecord *fr, GStateHandle gs,
+		    FI_DisplayMode mode, TokenMonikerInfo tmi)
+{
+    VisMoniker *m = TokenLockTokenMoniker(tmi);
+    GStateHandle gstr;
+    sword box, adj, x, y;
+    word elem;
+
+    if (m->VM_type & VMT_GSTRING) {
+	box = LARGE_ICON_HEIGHT;
+	if (desktopDisplayType == CGA_DISPLAY_TYPE) {
+	    box -= CGA_ICON_HEIGHT_DIFFERENCE;
+	}
+	if (!(mode & FIDM_LICON)) {
+	    box = TEXT_ICON_HEIGHT;
+	}
+	adj = (box - (sword) ((VisMonikerWithGString *) m)->VMWGS_height) >> 1;
+	y = fr->FR_iconBounds.R_top + (adj > 0 ? adj : 0);
+	box = (mode & FIDM_LICON) ? LARGE_ICON_WIDTH : TEXT_ICON_HEIGHT;
+	adj = (box - (sword) m->VM_width) >> 1;
+	x = fr->FR_iconBounds.R_left + (adj > 0 ? adj : 0);
+	gstr = GrLoadGStringPtr((byte *) m + VMWGS_gString);
+	GrSaveState(gs);
+	(void) GrDrawGString(gs, gstr, x, y, 0, &elem);
+	GrRestoreState(gs);
+	GrDestroyGString(gstr, 0, GSKT_LEAVE_DATA);
+    }
+    TokenUnlockTokenMoniker(m);
+}
+
+/***********************************************************************
+ *		DrawIconModeIcon
+ ***********************************************************************
+ * SYNOPSIS:	the icon of a record from the token database (asking the
+ *		application for it once), else the default of its kind
+ ***********************************************************************/
+static void
+DrawIconModeIcon(optr folder, FolderRecord *fr, GStateHandle gs,
+		 DisplayType dt, FI_DisplayMode mode)
+{
+    TokenMonikerInfo tmi;
+    Boolean found = FALSE, gstring;
+    word w;
+
+    if (fr->FR_token.GT_chars[0]) {
+	found = FolderTokenLookupMoniker(&fr->FR_token, mode, dt, &tmi);
+    }
+    for (;;) {
+	if (!found) {
+	    if (!(fr->FR_geodeAttrs & GA_APPLICATION) ||
+		!CallApplToGetMoniker(folder, fr) ||
+		!FolderTokenLookupMoniker(&fr->FR_token, mode, dt, &tmi)) {
+		break;
+	    }
+	}
+	w = MonikerWidth(tmi, &gstring);
+	if (!gstring) {
+	    break;
+	}
+	if (mode & FIDM_LICON) {
+	    if (w > SMALL_ICON_WIDTH) {
+		DrawIconModeIconLow(fr, gs, mode, tmi);
+		return;
+	    }
+	    break;
+	}
+	if (w <= SMALL_ICON_WIDTH) {
+	    DrawIconModeIconLow(fr, gs, mode, tmi);
+	    return;
+	}
+	found = FALSE;		/* too big: ask the application */
+    }
+    if (FolderGetDefaultIcon(fr, mode, dt, &tmi)) {
+	DrawIconModeIconLow(fr, gs, mode, tmi);
+    }
+}
+
+/***********************************************************************
+ *		DrawFullFileDetail
+ ***********************************************************************
+ * SYNOPSIS:	the names-and-details line of a record: name, size (not
+ *		of a folder), modification time and date, attributes
+ ***********************************************************************/
+static void
+DrawFullFileDetail(FolderInstance *pself, FolderRecord *fr,
+		   GStateHandle gs)
+{
+    TCHAR buf[EVEN_DATE_TIME_BUFFER_SIZE + 1];
+    FileTime time = (FileTime) (fr->FR_modified >> 16);
+    FileDate date = (FileDate) fr->FR_modified;
+    word hour = (time & FT_HOUR) >> FT_HOUR_OFFSET;
+    TCHAR *p = buf;
+    sword y;
+    word fl;
+
+    InitFileHeaderToken(fr);
+    (void) FolderRecordGetNameWidth(fr);
+    y = DrawFolderObjectName(pself, fr, gs);
+    if (!(fr->FR_fileAttrs & FA_SUBDIR)) {
+	PrintFileSize(gs, fr->FR_size, y);
+    }
+    GrMoveTo(gs, fullFileDatePos, y);
+    /* a leading 0 for the hours of one digit (12-hour format) */
+    if (hour != 0 && hour != 10 && hour != 11 && hour != 12 && hour != 22 &&
+	hour != 23) {
+	*p++ = '0';
+    }
+    (void) UtilFormatDateAndTime(time, date, p);
+    if (buf[2] != ':') {
+	(void) UtilFormatDateAndTime(time, date, buf);
+    }
+    GrDrawTextAtCP(gs, buf, 0);
+    GrMoveTo(gs, fullFileAttrPos, y);
+    fl = fr->FR_fileFlags;
+#define DRAW_ATTR(c) (GrDrawCharAtCP(gs, (c)), GrDrawCharAtCP(gs, ' '))
+    if (fr->FR_fileAttrs & FA_RDONLY) {
+	DRAW_ATTR('R');
+    }
+    if (fr->FR_fileAttrs & FA_ARCHIVE) {
+	DRAW_ATTR('A');
+    }
+    if (fr->FR_fileAttrs & FA_HIDDEN) {
+	DRAW_ATTR('H');
+    }
+    if (fr->FR_fileAttrs & FA_SYSTEM) {
+	DRAW_ATTR('S');
+    }
+    if (fl & GFHF_TEMPLATE) {
+	DRAW_ATTR('T');
+    }
+    if (fl & GFHF_SHARED_MULTIPLE) {
+	DRAW_ATTR('M');
+    }
+    if (fl & GFHF_SHARED_SINGLE) {
+	DRAW_ATTR('P');
+    }
+#undef DRAW_ATTR
+}
+
+/* (DrawFolderObjectIconLow) the record drawn in the folder's mode
+ * (with its token found first); TRUE (the asm's Z clear) if it is
+ * selected, to be inverted */
+static Boolean
+DrawFolderObjectIconLow(optr folder, FolderRecord *fr, GStateHandle gs)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+
+    InitFileHeaderToken(fr);
+    if (pself->FOI_displayMode & FIDM_FULL) {
+	DrawFullFileDetail(pself, fr, gs);
+    } else {
+	(void) DrawFolderObjectName(pself, fr, gs);
+    }
+    DrawIconModeIcon(folder, fr, gs, pself->FOI_displayType,
+		     pself->FOI_displayMode);
+    return (fr->FR_state & FRSF_SELECTED) != 0;
+}
+
+/* (InvertColorIconFolderObject) a selected color icon on a black box,
+ * its name inverted; an unselected one cleared and redrawn */
+static void
+InvertColorIconFolderObject(optr folder, FolderRecord *fr, GStateHandle gs)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+
+    if (!(fr->FR_state & FRSF_SELECTED)) {
+	ClearFolderObjectIcon(pself, fr, gs);
+	(void) DrawFolderObjectIconLow(folder, fr, gs);
+	return;
+    }
+    RectFolderObjectIcon(pself, fr, gs);
+    (void) DrawFolderObjectIconLow(folder, fr, gs);
+    GrSetMixMode(gs, MM_INVERT);
+    FillRect(gs, &fr->FR_nameBounds);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+/* the record inverted: a color icon redrawn, the rest inverted */
+static void
+InvertPreserveColor(optr folder, FolderRecord *fr, GStateHandle gs)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+
+    if (CheckBWOrTextModes(pself)) {
+	InvertFolderObjectIcon(pself, fr, gs);
+    } else {
+	InvertColorIconFolderObject(folder, fr, gs);
+    }
+}
+
+/* the record greyed out (a selected one uninverted first) */
+static void
+GreyFolderObjectIcon(optr folder, FolderRecord *fr, GStateHandle gs)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+
+    if ((fr->FR_state & FRSF_SELECTED) &&
+	(pself->FOI_folderState & FOS_TARGET)) {
+	fr->FR_state &= ~FRSF_SELECTED;
+	InvertPreserveColor(folder, fr, gs);
+	fr->FR_state |= FRSF_SELECTED;
+	pself = ObjDerefMeta(folder);
+    }
+    GrSetAreaMaskSys(gs, SDM_50);
+    RectFolderObjectIcon(pself, fr, gs);
+    GrSetAreaMaskSys(gs, SDM_100);
+}
+
+/***********************************************************************
+ *		DrawFolderObjectIcon
+ ***********************************************************************
+ * SYNOPSIS:	a record cleared, drawn, inverted (a selection; only in
+ *		the target) or greyed (a file operation's progress) as
+ *		the DrawFolderObjectIconFlags say (not both DRAW and
+ *		INVERT)
+ ***********************************************************************/
+void
+DrawFolderObjectIcon(optr folder, FolderRecord *fr, GStateHandle gs,
+		     DrawFolderObjectIconFlags flags)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    Boolean invert = (flags & DFI_INVERT) != 0;
+
+    EC_ERROR_IF((flags & DFI_DRAW) && (flags & DFI_INVERT),
+		BAD_DRAW_FOLDER_OBJECT_ICON_FLAGS);
+    if (flags & DFI_GREY) {
+	flags |= DFI_CLEAR | DFI_DRAW;
+    }
+    if (flags & DFI_CLEAR) {
+	ClearFolderObjectIcon(pself, fr, gs);
+    }
+    if (flags & DFI_DRAW) {
+	if (CheckBWOrTextModes(pself)) {
+	    invert = DrawFolderObjectIconLow(folder, fr, gs);
+	} else {
+	    if ((pself->FOI_folderState & FOS_TARGET) &&
+		(fr->FR_state & FRSF_SELECTED)) {
+		InvertColorIconFolderObject(folder, fr, gs);
+	    } else {
+		(void) DrawFolderObjectIconLow(folder, fr, gs);
+	    }
+	    invert = FALSE;
+	}
+    }
+    pself = ObjDerefMeta(folder);
+    if (invert && (pself->FOI_folderState & FOS_TARGET)) {
+	InvertPreserveColor(folder, fr, gs);
+    }
+    if (flags & DFI_GREY) {
+	GreyFolderObjectIcon(folder, fr, gs);
+    }
+}
+
+/***********************************************************************
+ *		FolderCalcIconSize
+ ***********************************************************************
+ * SYNOPSIS:	the size of a large icon (lower on CGA)
+ ***********************************************************************/
+void
+FolderCalcIconSize(word *w, word *h)
+{
+    *w = LARGE_ICON_WIDTH;
+    *h = LARGE_ICON_HEIGHT;
+    if (desktopDisplayType == CGA_DISPLAY_TYPE) {
+	*h -= CGA_ICON_HEIGHT_DIFFERENCE;
+    }
+}
+
+/***********************************************************************
+ *		FolderCalcIconBoxSize
+ ***********************************************************************
+ * SYNOPSIS:	the size of the box of a large icon with its name
+ ***********************************************************************/
+void
+FolderCalcIconBoxSize(FolderInstance *pself, word *w, word *h)
+{
+    FolderCalcIconSize(w, h);
+    *w += LARGE_ICON_EXTERNAL_HORIZ_SPACING;
+    *h += LARGE_ICON_VERT_SPACING + LARGE_ICON_EXTERNAL_VERT_SPACING +
+	desktopFontHeight;
+    if (pself->FOI_displayAttrs & FIDA_COMPRESSED) {
+	*w -= 30;
+	*h -= 5;
+    }
+}
+
+static word
+AtLeastTextIcon(word h)
+{
+    return h >= TEXT_ICON_HEIGHT ? h : TEXT_ICON_HEIGHT;
+}
+
+/***********************************************************************
+ *		SetFileBoxWidthHeight
+ ***********************************************************************
+ * SYNOPSIS:	the box sizes and the column positions of the modes for
+ *		the folder (compressed or not)
+ ***********************************************************************/
+void
+SetFileBoxWidthHeight(FolderInstance *pself)
+{
+    word w, h;
+
+    if (pself->FOI_displayAttrs & FIDA_COMPRESSED) {
+	smallIconBoxWidth = SMALL_ICON_BOX_WIDTH_COMPRESSED;
+	smallIconBoxHeight = SMALL_ICON_BOX_HEIGHT_COMPRESSED;
+	longTextNameWidth = compressedLongTextWidth;
+	fullFileDatePos = compressedFullFileDatePos;
+	fullFileTimePos = compressedFullFileTimePos;
+	fullFileAttrPos = compressedFullFileAttrPos;
+	fullFileWidth = compressedFullFileWidth;
+	shortTextBoxWidth = SHORT_TEXT_BOX_WIDTH_COMPRESSED;
+    } else {
+	smallIconBoxWidth = SMALL_ICON_BOX_WIDTH_UNCOMPRESSED;
+	smallIconBoxHeight = SMALL_ICON_BOX_HEIGHT_UNCOMPRESSED;
+	longTextNameWidth = uncompressedLongTextWidth;
+	fullFileDatePos = uncompressedFullFileDatePos;
+	fullFileTimePos = uncompressedFullFileTimePos;
+	fullFileAttrPos = uncompressedFullFileAttrPos;
+	fullFileWidth = uncompressedFullFileWidth;
+	shortTextBoxWidth = uncompressedLongTextWidth + TEXT_ICON_WIDTH +
+	    TEXT_ICON_HORIZ_SPACING + SHORT_TEXT_EXTERNAL_HORIZ_SPACING;
+    }
+    longTextBoxWidth = fullFileWidth;
+    longTextBoxHeight = AtLeastTextIcon(desktopFontHeight +
+					LONG_TEXT_EXTERNAL_VERT_SPACING);
+    shortTextBoxHeight = AtLeastTextIcon(desktopFontHeight +
+					 SHORT_TEXT_EXTERNAL_VERT_SPACING);
+    FolderCalcIconBoxSize(pself, &w, &h);
+    largeIconBoxWidth = w;
+    largeIconBoxHeight = h;
+}
+
+/* the extension of a name (after the last '.'; its end if none) */
+static const TCHAR *
+NameExtension(const TCHAR *s)
+{
+    const TCHAR *ext = NULL;
+
+    for (; *s; s++) {
+	if (*s == '.') {
+	    ext = s + 1;
+	}
+    }
+    return ext ? ext : s;
+}
+
+/***********************************************************************
+ *		CompareSortFields
+ ***********************************************************************
+ * SYNOPSIS:	whether record a goes before record b in the sort order
+ *		(the asm's carry): folders first (but in DOS order),
+ *		then by extension, name, size (biggest first), date
+ *		(newest first) or DOS order; ties by name
+ ***********************************************************************/
+static Boolean
+CompareSortFields(byte *fb, word a, word b, FI_DisplaySort sort)
+{
+    const FolderRecord *ra = FOLDER_RECORD(fb, a), *rb = FOLDER_RECORD(fb, b);
+    Boolean da, db;
+    dword va, vb;
+    int c;
+
+    if (sort & FIDS_DOS) {
+	return rb->FR_invPos < ra->FR_invPos;
+    }
+    da = (ra->FR_fileAttrs & FA_SUBDIR) != 0;
+    db = (rb->FR_fileAttrs & FA_SUBDIR) != 0;
+    if (da != db) {
+	return da;
+    }
+    if (sort & FIDS_EXT) {
+	const TCHAR *ea = NameExtension(ra->FR_name);
+	const TCHAR *eb = NameExtension(rb->FR_name);
+
+	if (*ea || *eb) {
+	    c = LocalCmpStringsNoCase(ea, eb, DOS_FILE_NAME_EXT_LENGTH);
+	    if (c) {
+		return c < 0;
+	    }
+	}
+    } else if (sort & FIDS_NAME) {
+	/* by name below */
+    } else if (sort & FIDS_SIZE) {
+	va = (dword) ra->FR_size;
+	vb = (dword) rb->FR_size;
+	if (va != vb) {
+	    return vb < va;
+	}
+    } else {
+	FileDateAndTime fa, fbd;
+
+	EC_ERROR_IF(!(sort & (FIDS_CREATION | FIDS_DATE)), NO_SORT_FIELD);
+	fa = (sort & FIDS_CREATION) ? ra->FR_created : ra->FR_modified;
+	fbd = (sort & FIDS_CREATION) ? rb->FR_created : rb->FR_modified;
+	if ((word) fa != (word) fbd) {
+	    return (word) fbd < (word) fa;		/* the dates */
+	}
+	if ((fa >> 16) != (fbd >> 16)) {
+	    return (fbd >> 16) < (fa >> 16);		/* the times */
+	}
+    }
+    return LocalCmpStringsNoCase(ra->FR_name, rb->FR_name,
+				 FILE_LONGNAME_BUFFER_SIZE) < 0;
+}
+
+/***********************************************************************
+ *		SortFolderBuffer
+ ***********************************************************************
+ * SYNOPSIS:	a table of the offsets of the records, sorted (binary
+ *		insertion, stable) or, not sorting, in the order of the
+ *		display list (NIL after its end)
+ * RETURN:	the table's block (locked) in *table, 0 if there are no
+ *		files; TRUE (the asm's carry) if it could not be had
+ ***********************************************************************/
+static Boolean
+SortFolderBuffer(FolderInstance *pself, byte *fb, Boolean sort,
+		 FI_DisplaySort field, MemHandle *table, word **index)
+{
+    word count = pself->FOI_fileCount;
+    word *t;
+    word i, off, item;
+    int left, right, mid;
+
+    *table = 0;
+    if (!count) {
+	return FALSE;
+    }
+    *table = MemAlloc(count * sizeof(word), HF_DYNAMIC, HAF_LOCK);
+    if (!*table) {
+	return TRUE;
+    }
+    t = *index = MemDeref(*table);
+    if (!sort) {
+	off = pself->FOI_displayList;
+	for (i = 0; i < count; i++) {
+	    t[i] = off;
+	    if (off == NIL) {
+		break;
+	    }
+	    off = FOLDER_RECORD(fb, off)->FR_displayNext;
+	}
+	return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+	t[i] = FOLDER_BUFFER_FIRST + i * sizeof(FolderRecord);
+    }
+    for (i = 1; i < count; i++) {
+	item = t[i];
+	left = 0;
+	right = i - 1;
+	while (left <= right) {
+	    mid = (left + right) >> 1;
+	    if (CompareSortFields(fb, item, t[mid], field)) {
+		right = mid - 1;
+	    } else {
+		left = mid + 1;
+	    }
+	}
+	memmove(&t[left + 1], &t[left], (i - left) * sizeof(word));
+	t[left] = item;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CheckFilemaskLow
+ ***********************************************************************
+ * SYNOPSIS:	whether the name matches the DOS wildcard (the asm's Z):
+ *		'?' one char, '*' any up to the last '.', the extension
+ *		after it; no case
+ ***********************************************************************/
+Boolean
+CheckFilemaskLow(const TCHAR *mask, const TCHAR *name)
+{
+    const TCHAR *n = name, *lastDot = name, *p;
+    TCHAR c;
+
+    for (p = name; *p; p++) {
+	if (*p == '.') {
+	    lastDot = p;
+	}
+    }
+    /* the base name */
+    for (;;) {
+	c = *mask++;
+	if (!c) {
+	    return !*n;
+	}
+	if (c == '.') {
+	    break;
+	}
+	if (c == '*') {
+	    mask--;
+	} else if (c != '?' && LocalUpcaseChar(c) != LocalUpcaseChar(*n)) {
+	    return FALSE;
+	}
+	n++;
+	if (!*n) {
+	    /* the name ends: the mask must too, or be ".*" */
+	    do {
+		c = *mask++;
+		if (!c) {
+		    return TRUE;
+		}
+	    } while (c != '.');
+	    return *mask++ == '*' && !*mask;
+	}
+	if (*n == '.' && n == lastDot) {
+	    do {		/* on to the mask's extension */
+		c = *mask++;
+		if (!c) {
+		    return FALSE;
+		}
+	    } while (c != '.');
+	    break;
+	}
+    }
+    /* the extension */
+    if (*n != '.') {
+	return FALSE;
+    }
+    n++;
+    for (;;) {
+	c = *mask++;
+	if (!c) {
+	    return !*n;
+	}
+	if (c == '*') {
+	    mask--;
+	} else if (c != '?' && LocalUpcaseChar(c) != LocalUpcaseChar(*n)) {
+	    return FALSE;
+	}
+	n++;
+	if (!*n) {
+	    do {		/* the mask must end, '*'s allowed */
+		c = *mask++;
+		if (!c) {
+		    return TRUE;
+		}
+	    } while (c == '*');
+	    return FALSE;
+	}
+    }
+}
+
+/***********************************************************************
+ *		CheckDOSExecutable
+ ***********************************************************************
+ * SYNOPSIS:	whether the record is a program: a GEOS application or a
+ *		non-GEOS *.BAT, *.EXE, *.COM
+ ***********************************************************************/
+Boolean
+CheckDOSExecutable(const FolderRecord *fr)
+{
+    if (fr->FR_fileType != GFT_NOT_GEOS_FILE) {
+	return fr->FR_fileType == GFT_EXECUTABLE;
+    }
+    return CheckFilemaskLow("*.BAT", fr->FR_name) ||
+	CheckFilemaskLow("*.EXE", fr->FR_name) ||
+	CheckFilemaskLow("*.COM", fr->FR_name);
+}
+
+/* (CheckFileTypes) TRUE (the asm's carry) to leave the record out for
+ * the FI_DisplayTypes */
+static Boolean
+CheckFileTypes(const FolderRecord *fr, FI_DisplayTypes types)
+{
+    Boolean dir = (fr->FR_fileAttrs & FA_SUBDIR) != 0;
+
+    if (types & FIDT_ALL) {
+	return FALSE;
+    }
+    if ((types & FIDT_PROGS) && (dir || !CheckDOSExecutable(fr))) {
+	return TRUE;
+    }
+    if ((types & FIDT_DATAS) && (dir || CheckDOSExecutable(fr))) {
+	return TRUE;
+    }
+    return (types & FIDT_DIRS) && !dir;
+}
+
+/***********************************************************************
+ *		CheckFileAttrs
+ ***********************************************************************
+ * SYNOPSIS:	TRUE (the asm's carry) to leave the record out for the
+ *		FI_DisplayAttrs
+ ***********************************************************************/
+Boolean
+CheckFileAttrs(const FolderRecord *fr, FI_DisplayAttrs attrs)
+{
+    FileAttrs a = fr->FR_fileAttrs;
+
+    if (!(attrs & FIDA_ARCHIVE) && (a & FA_ARCHIVE)) {
+	return TRUE;
+    }
+    if (!(attrs & FIDA_RO) && (a & FA_RDONLY)) {
+	return TRUE;
+    }
+    if (!(attrs & FIDA_HIDDEN) &&
+	((a & FA_HIDDEN) || (fr->FR_fileFlags & GFHF_HIDDEN))) {
+	return TRUE;
+    }
+    return !(attrs & FIDA_SYSTEM) && (a & FA_SYSTEM);
+}
+
+/* (BuildListPass) the display list: the records of the table the
+ * options let through, in its order; the others keep only
+ * FRSF_OPENED */
+static void
+BuildListPass(FolderInstance *pself, byte *fb, const word *t,
+	      FI_DisplayTypes types, FI_DisplayAttrs attrs)
+{
+    word i, last = NIL;
+    FolderRecord *fr;
+
+    for (i = 0; i < pself->FOI_fileCount && t[i] != NIL; i++) {
+	fr = FOLDER_RECORD(fb, t[i]);
+	if (CheckFileTypes(fr, types) || CheckFileAttrs(fr, attrs)) {
+	    fr->FR_state &= FRSF_OPENED;
+	    continue;
+	}
+	if (last == NIL) {
+	    pself->FOI_displayList = t[i];
+	} else {
+	    FOLDER_RECORD(fb, last)->FR_displayNext = t[i];
+	}
+	last = t[i];
+	fr->FR_displayNext = NIL;
+    }
+}
+
+/* the select list again: the selected records of the display list (the
+ * first one selected in the keyboard-only mode if none is) */
+static void
+RebuildSelectList(FolderInstance *pself, byte *fb)
+{
+    word off, last = NIL;
+    FolderRecord *fr;
+
+    pself->FOI_selectList = NIL;
+    for (off = pself->FOI_displayList; off != NIL;
+	 off = FOLDER_RECORD(fb, off)->FR_displayNext) {
+	fr = FOLDER_RECORD(fb, off);
+	if (!(fr->FR_state & FRSF_SELECTED)) {
+	    continue;
+	}
+	if (last == NIL) {
+	    pself->FOI_selectList = off;
+	} else {
+	    FOLDER_RECORD(fb, last)->FR_selectNext = off;
+	}
+	last = off;
+	fr->FR_selectNext = NIL;
+    }
+    if ((FlowGetUIButtonFlags() & UIBF_KEYBOARD_ONLY) &&
+	pself->FOI_selectList == NIL && pself->FOI_displayList != NIL) {
+	off = pself->FOI_displayList;
+	pself->FOI_selectList = off;
+	fr = FOLDER_RECORD(fb, off);
+	fr->FR_selectNext = NIL;
+	fr->FR_state |= FRSF_SELECTED;
+    }
+}
+
+/***********************************************************************
+ *		BuildDisplayList
+ ***********************************************************************
+ * SYNOPSIS:	the display list built from the buffer (sorted, or in
+ *		the old order for a new layout); the view set up for the
+ *		mode (increments, minimum size, scrollbars), unless the
+ *		folder is suspended
+ * RETURN:	TRUE (the asm's carry) if out of memory
+ ***********************************************************************/
+Boolean
+BuildDisplayList(optr folder, Boolean sort)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    Boolean hourglass = !pself->FOI_suspendCount;
+    FI_DisplayMode mode;
+    MemHandle table;
+    word *index;
+    byte *fb;
+    optr view;
+    word incX, incY, minW, minH;
+    DimensionAttrsToSetClear horiz, vert;
+    VisUpdateModeAsWord vum = {VUM_NOW, 0};
+
+    if (hourglass) {
+	ShowHourglass();
+    }
+    SetFileBoxWidthHeight(pself);
+    fb = FolderLockBuffer(pself);
+    if (!fb) {
+	pself->FOI_displayList = NIL;
+	pself->FOI_selectList = NIL;
+    } else {
+	if (SortFolderBuffer(pself, fb, sort, pself->FOI_displaySort,
+			     &table, &index)) {
+	    pself->FOI_displayList = NIL;
+	    FolderUnlockBuffer(pself);
+	    if (hourglass) {
+		HideHourglass();
+	    }
+	    return TRUE;
+	}
+	pself->FOI_displayList = NIL;
+	if (table) {
+	    BuildListPass(pself, fb, index, pself->FOI_displayTypes,
+			  pself->FOI_displayAttrs);
+	    MemFree(table);
+	}
+	RebuildSelectList(pself, fb);
+	FolderUnlockBuffer(pself);
+    }
+    if (pself->FOI_suspendCount) {
+	pself->FOI_folderState |= FOS_REBUILD_ON_UNSUSPEND;
+	return FALSE;
+    }
+    PrintFolderInfoString(folder);
+    pself = ObjDerefMeta(folder);
+    mode = pself->FOI_displayMode;
+    view = FolderViewOf(pself->FOI_windowBlock);
+    if (mode & FIDM_LICON) {
+	incX = largeIconBoxWidth;
+	incY = largeIconBoxHeight;
+    } else if (mode & FIDM_SHORT) {
+	incX = shortTextBoxWidth >> 1;
+	incY = shortTextBoxHeight;
+    } else if (mode & FIDM_FULL) {
+	incX = longTextBoxWidth >> 1;
+	incY = longTextBoxHeight;
+    } else {
+	EC_ERROR_IF(!(mode & FIDM_SICON), DESKTOP_FATAL_ERROR);
+	incX = smallIconBoxWidth;
+	incY = smallIconBoxHeight;
+    }
+    @call view::MSG_GEN_VIEW_SET_INCREMENT(incY, incX);
+    if (mode & FIDM_LICON) {
+	minW = largeIconBoxWidth + LARGE_ICON_INDENT;
+	minH = largeIconBoxHeight + LARGE_ICON_DOWNDENT;
+    } else if (mode & FIDM_SHORT) {
+	minW = (shortTextBoxWidth + TEXT_INDENT) >> 1;
+	minH = shortTextBoxHeight + TEXT_DOWNDENT;
+    } else {
+	EC_ERROR_IF(!(mode & FIDM_FULL), DESKTOP_FATAL_ERROR);
+	minW = shortTextBoxWidth + TEXT_INDENT;
+	minH = longTextBoxHeight + TEXT_DOWNDENT;
+    }
+    @call view::MSG_GEN_SET_MINIMUM_SIZE(VUM_NOW, 0, minH, minW);
+    if (mode & FIDM_LICON) {
+	horiz.DATSC_attrsToSet = 0;
+	horiz.DATSC_attrsToClear = GVDA_SCROLLABLE;
+	vert.DATSC_attrsToSet = GVDA_SCROLLABLE;
+	vert.DATSC_attrsToClear = 0;
+    } else if (mode & FIDM_SHORT) {
+	horiz.DATSC_attrsToSet = GVDA_SCROLLABLE;
+	horiz.DATSC_attrsToClear = 0;
+	vert.DATSC_attrsToSet = 0;
+	vert.DATSC_attrsToClear = GVDA_SCROLLABLE;
+    } else {
+	horiz.DATSC_attrsToSet = GVDA_SCROLLABLE;
+	horiz.DATSC_attrsToClear = 0;
+	vert.DATSC_attrsToSet = GVDA_SCROLLABLE;
+	vert.DATSC_attrsToClear = 0;
+    }
+    @call view::MSG_GEN_VIEW_SET_DIMENSION_ATTRS(horiz, vert, vum);
+    if (hourglass) {
+	HideHourglass();
+    }
+    return FALSE;
+}
+
+/* the count and size of the records of a list */
+typedef struct {
+    word	CIC_count;
+    dword	CIC_size;
+} CalcItemCount;
+
+/* (CalcItemCountAndSizesCB) a FolderChildCallback */
+static Boolean
+CalcItemCountAndSizesCB(byte *fb, FolderRecord *fr, void *data)
+{
+    CalcItemCount *c = data;
+
+    (void) fb;
+    c->CIC_count++;
+    c->CIC_size += (dword) fr->FR_size;
+    return FALSE;
+}
+
+/* (DiskNameAndPathnameForFolderInfo) the disk and path with " - " after
+ * them when the folders are maximized (not on a small screen)
+ * RETURN:	the end of the string */
+static TCHAR *
+DiskNameAndPathnameForFolderInfo(optr folder, TCHAR *buf, word size)
+{
+    TCHAR *p;
+
+    *buf = 0;
+    if (smallScreen ||
+	!@call FileSystemDisplayGroup::MSG_GEN_DISPLAY_GROUP_GET_FULL_SIZED()) {
+	return buf;
+    }
+    p = BuildDiskAndPathName(folder, buf, size) - 1;
+    *p++ = ' ';
+    *p++ = '-';
+    *p++ = ' ';
+    *p = 0;
+    return p;
+}
+
+/* kilobytes, rounded up */
+static dword
+KBytes(dword bytes)
+{
+    return (bytes >> 10) + ((bytes & 0x3ff) != 0);
+}
+
+/***********************************************************************
+ *		PrintFolderInfoString
+ ***********************************************************************
+ * SYNOPSIS:	the info line of the folder window ("10 file(s) (225
+ *		kilobytes) of 10.  12286 kilobytes free." or "Selected:
+ *		2 file(s) ..."), if the options show it; the file menu
+ *		updated for the target
+ ***********************************************************************/
+void
+PrintFolderInfoString(optr folder)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    optr info = ConstructOptr(pself->FOI_windowBlock,
+			      OptrToChunk(@FolderInfo));
+    TCHAR buf[PATH_BUFFER_SIZE];
+    TCHAR *p, *end = buf + PATH_BUFFER_SIZE - 20;
+    CalcItemCount c = {0, 0};
+    word displayed;
+    Boolean selected;
+    optr tmpl;
+    const TCHAR *s;
+    TCHAR ch;
+
+    if (!(pself->FOI_displayAttrs & FIDA_INFO)) {
+	@call info::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	return;
+    }
+    @call info::MSG_GEN_SET_USABLE(VUM_NOW);
+    p = DiskNameAndPathnameForFolderInfo(folder, buf, sizeof(buf));
+    (void) FolderSendToChildren(folder, FCT_DISPLAY_LIST,
+				CalcItemCountAndSizesCB, &c);
+    displayed = c.CIC_count;
+    pself = ObjDerefMeta(folder);
+    selected = pself->FOI_selectList != NIL;
+    if (selected) {
+	c.CIC_count = 0;
+	c.CIC_size = 0;
+	(void) FolderSendToChildren(folder, FCT_SELECTED,
+				    CalcItemCountAndSizesCB, &c);
+	s = LockString(@FolderInfoSelectedString);
+	p = CopyNullString(p, s);
+	UnlockString(@FolderInfoSelectedString);
+    }
+    if (smallScreen) {
+	tmpl = !selected ? @FolderInfoDiskSpaceString :
+	    c.CIC_count != 1 ? @FolderInfoMultiSelectionString :
+	    @FolderInfoSingleSelectionString;
+    } else {
+	tmpl = c.CIC_count != 1 ? @FolderInfoMultiItemString :
+	    @FolderInfoSingleItemString;
+    }
+    s = LockString(tmpl);
+    do {
+	ch = p >= end ? 0 : *s++;
+	if (ch == C_BACKSLASH) {
+	    ch = *s++;
+	    switch (ch) {
+	    case '1':		/* files shown or selected */
+		p = ASCIIizeWordAX(c.CIC_count, p);
+		continue;
+	    case '2':		/* their size */
+		p = ASCIIizeDWordAXDX(KBytes(c.CIC_size), p);
+		continue;
+	    case '3':		/* files shown */
+		p = ASCIIizeWordAX(displayed, p);
+		continue;
+	    case '4':		/* free on the disk */
+		pself = ObjDerefMeta(folder);
+		p = ASCIIizeDWordAXDX(
+			KBytes(pself->FOI_diskInfo.DIS_freeSpace), p);
+		continue;
+	    }
+	}
+	*p++ = ch;
+    } while (ch);
+    UnlockString(tmpl);
+    @call info::MSG_META_SUSPEND();
+    @call info::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+    @call info::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0, 0);
+    @call info::MSG_META_UNSUSPEND();
+    pself = ObjDerefMeta(folder);
+    if (pself->FOI_folderState & FOS_TARGET) {
+	UpdateFileMenuCommon(folder);
+    }
+}
+
+/***********************************************************************
+ *		FolderSetDocBounds	MSG_FOLDER_SET_DOC_BOUNDS
+ ***********************************************************************/
+@extern method FolderClass, MSG_FOLDER_SET_DOC_BOUNDS
+{
+    pself->FOI_docBounds.P_x = width;
+    pself->FOI_docBounds.P_y = height;
+}
+
+/* the layout state of FolderPlaceIconsGeoManagerStyle (the asm's cx, dx
+ * and bp of its callbacks) */
+typedef struct {
+    word	PS_width;	/* large: the folder's width; names only:
+				 * the widest record in the column */
+    word	PS_height;	/* names only: the folder's height */
+    Boolean	PS_wrapped;	/* large: a name of this row on 2 lines */
+} PlaceState;
+
+/* (FolderRecordPositionLargeMode) the record in the next slot of the
+ * rows */
+static Boolean
+FolderRecordPositionLargeMode(byte *fb, FolderRecord *fr, void *data)
+{
+    PlaceState *ps = data;
+
+    (void) fb;
+    if ((sword) (buildListXPos + largeIconBoxWidth) > (sword) ps->PS_width) {
+	buildListXPos = 0;
+	buildListYPos += largeIconBoxHeight;
+	if ((desktopFeatures & DF_WRAP) && ps->PS_wrapped) {
+	    buildListYPos += desktopFontHeight + (desktopFontHeight >> 1);
+	    ps->PS_wrapped = FALSE;
+	}
+    }
+    if ((sword) buildListYPos < LARGEST_POSITIVE_COORDINATE - 100) {
+	FolderRecordSetPosition(fr, buildListXPos + LARGE_ICON_INDENT,
+				buildListYPos);
+	buildListXPos += largeIconBoxWidth;
+	if (fr->FR_state & FRSF_WORD_WRAP) {
+	    ps->PS_wrapped = TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/* the icon and name bounds of a text mode's record at the next place,
+ * the name nameRight wide (0: to the end of the box) */
+static void
+BuildBoundsTextMode(FolderRecord *fr, word boxHeight, sword nameRight)
+{
+    sword y = buildListYPos, x = buildListXPos;
+
+    fr->FR_iconBounds.R_top = y + ((boxHeight - TEXT_ICON_HEIGHT) >> 1);
+    fr->FR_iconBounds.R_bottom = fr->FR_iconBounds.R_top + TEXT_ICON_HEIGHT;
+    fr->FR_nameBounds.R_top = y +
+	((sword) (boxHeight - desktopFontHeight) >> 1);
+    fr->FR_nameBounds.R_bottom = fr->FR_nameBounds.R_top + desktopFontHeight;
+    fr->FR_iconBounds.R_left = x;
+    fr->FR_iconBounds.R_right = x + TEXT_ICON_WIDTH;
+    fr->FR_nameBounds.R_left = x + TEXT_ICON_WIDTH + TEXT_ICON_HORIZ_SPACING
+	+ 1;
+    fr->FR_nameBounds.R_right = nameRight;
+    FolderRecordSetPositionCommon(fr);
+}
+
+/* (FolderRecordPositionLongMode) the record on the next line of the
+ * names-and-details mode */
+static Boolean
+FolderRecordPositionLongMode(byte *fb, FolderRecord *fr, void *data)
+{
+    (void) fb;
+    (void) data;
+    fr->FR_state &= ~FRSF_WORD_WRAP;
+    if ((sword) buildListYPos < LARGEST_POSITIVE_COORDINATE - 20) {
+	BuildBoundsTextMode(fr, longTextBoxHeight,
+			    buildListXPos + longTextBoxWidth);
+	buildListYPos += longTextBoxHeight;
+    }
+    return FALSE;
+}
+
+/* (FolderRecordPositionNamesOnlyMode) the record in the next place of
+ * the columns of the names-only mode */
+static Boolean
+FolderRecordPositionNamesOnlyMode(byte *fb, FolderRecord *fr, void *data)
+{
+    PlaceState *ps = data;
+    word w;
+    sword left;
+
+    (void) fb;
+    fr->FR_state &= ~FRSF_WORD_WRAP;
+    if ((sword) (buildListYPos + shortTextBoxHeight) > (sword) ps->PS_height) {
+	buildListXPos += ps->PS_width + SHORT_TEXT_EXTERNAL_HORIZ_SPACING * 3;
+	ps->PS_width = 0;
+	buildListYPos = TEXT_DOWNDENT;
+    }
+    if ((sword) buildListXPos < LARGEST_POSITIVE_COORDINATE - 100) {
+	left = buildListXPos + TEXT_ICON_WIDTH + TEXT_ICON_HORIZ_SPACING + 1;
+	BuildBoundsTextMode(fr, shortTextBoxHeight,
+			    left + FolderRecordGetNameWidth(fr));
+	buildListYPos += shortTextBoxHeight;
+	w = fr->FR_boundBox.R_right - fr->FR_boundBox.R_left;
+	if (w > ps->PS_width) {
+	    ps->PS_width = w;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FolderPlaceIconsGeoManagerStyle
+ ***********************************************************************
+ * SYNOPSIS:	the records of the display list laid out in the mode's
+ *		rows, lines or columns
+ ***********************************************************************/
+void
+FolderPlaceIconsGeoManagerStyle(optr folder)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    FI_DisplayMode mode = pself->FOI_displayMode;
+    PlaceState ps;
+    FolderChildCallback *cb;
+
+    SetFileBoxWidthHeight(pself);
+    ps.PS_width = pself->FOI_winBounds.P_x;
+    ps.PS_height = pself->FOI_winBounds.P_y;
+    ps.PS_wrapped = FALSE;
+    if (mode & FIDM_LICON) {
+	buildListXPos = 0;
+	buildListYPos = LARGE_ICON_DOWNDENT;
+	cb = FolderRecordPositionLargeMode;
+    } else {
+	buildListXPos = TEXT_INDENT;
+	buildListYPos = TEXT_DOWNDENT;
+	if (mode & FIDM_FULL) {
+	    cb = FolderRecordPositionLongMode;
+	} else {
+	    cb = FolderRecordPositionNamesOnlyMode;
+	    ps.PS_width = 0;
+	}
+    }
+    (void) FolderSendToDisplayList(folder, cb, &ps);
+}

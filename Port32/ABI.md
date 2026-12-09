@@ -11747,6 +11747,25 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   low word); a deleted parent of the old selection falls back to the
   root in `MSG_UPDATE_TREE`; the recover box's cancel frees its FQT
   block.
+- **Meta-based classes**: ShellObject, DeskVis, Folder and Tree come
+  from MetaClass and have no master part, so their instance data is
+  reached with `ObjDerefMeta` (`ObjDeref(o, 0)`), not `ObjDerefGen`
+  (the Tree and DeskVis code used the Gen master offset before).
+  `MSG_META_GET_TARGET_EXCL` returns the target through its pointer
+  argument; goc does not check the argument count, so two calls
+  without it got a Boolean as the target (`MSG_WINDOWS_CLOSE_TARGET`,
+  the disk rename box).
+- **The Folder** (in progress): its buffer's records are named by
+  offset (`FOLDER_RECORD(fb, off)`, NIL `0xffff`); the routines that
+  walked the display or select list with a callback and the carry
+  take a `FolderChildCallback` returning TRUE to stop. Helpers that
+  send messages take the folder's optr and dereference it again after
+  each call. Changes against the asm: `BuildDisplayList` drops the
+  stray `cx` the asm ORed into `FR_state`, retries the token lookup
+  after the application installed its token, and unlocks the buffer
+  and hides the hourglass when the sort fails. `LocalIsSpace` is the
+  kernel's routine in all of GeoManager (`localize.h` makes it a macro
+  for `isspace`, which a geode cannot import).
 - **Test**: `app.geomanager` (`Port32/Tests/Appl/test_geomanager.c`,
   driver `Geode/gmtest.goc`) starts GeoManager as the UI does and quits
   it.

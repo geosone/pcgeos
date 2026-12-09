@@ -1,0 +1,311 @@
+/*
+ * cfolderIcon.goc -- where the FolderRecords are (cfolderIcon.asm):
+ * their positions from and to the dirinfo file, their icon, name and
+ * bounding boxes, the name wrapped over two lines, an empty place for
+ * an icon.
+ */
+@include "cdesktopInt.goh"
+
+/***********************************************************************
+ *		FolderRecordLoadPosition
+ ***********************************************************************
+ * SYNOPSIS:	(FolderChildCallback, data the dirinfo array optr) the
+ *		position of the record from the dirinfo file, if it has
+ *		one there
+ ***********************************************************************/
+Boolean
+FolderRecordLoadPosition(byte *fb, FolderRecord *fr, void *data)
+{
+    Point pos;
+    DirInfoFileEntryFlags flags;
+
+    (void) fb;
+    if (ShellSearchDirInfo(*(optr *) data, fr->FR_id, &pos, &flags)) {
+	if (flags & DIFEF_PERCENTAGE) {
+	    fr->FR_state |= FRSF_PERCENTAGE;
+	}
+	FolderRecordSetPosition(fr, pos.P_x, pos.P_y);
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FolderRecordSavePosition
+ ***********************************************************************
+ * SYNOPSIS:	(FolderChildCallback, data the dirinfo array optr) the
+ *		position of a positioned record appended to the dirinfo
+ *		file
+ ***********************************************************************/
+Boolean
+FolderRecordSavePosition(byte *fb, FolderRecord *fr, void *data)
+{
+    DirInfoFileEntry *e;
+
+    (void) fb;
+    if (!(fr->FR_state & FRSF_UNPOSITIONED)) {
+	e = ChunkArrayAppend(*(optr *) data, 0);
+	e->DIFE_position.P_x = fr->FR_iconBounds.R_left;
+	e->DIFE_position.P_y = fr->FR_iconBounds.R_top;
+	e->DIFE_fileID = fr->FR_id;
+	e->DIFE_flags = (fr->FR_state & FRSF_PERCENTAGE) ?
+	    DIFEF_PERCENTAGE : 0;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FolderGetTextWidth
+ ***********************************************************************
+ * SYNOPSIS:	the width of up to n chars of the text (0: all), a
+ *		leading space not counted
+ ***********************************************************************/
+word
+FolderGetTextWidth(const TCHAR *s, word n)
+{
+    const TCHAR *t = FolderNameSkipLeadingSpace(s);
+
+    /* (0: to the null) */
+    return GrTextWidth(calcGState, t, n ? n - (word) (t - s) : 0);
+}
+
+/* (GetHorizPositionFromTextWidth) the width of n chars of s, no wider
+ * than max, and where they start centered under the icon */
+static word
+GetHorizPositionFromTextWidth(const FolderRecord *fr, const TCHAR *s,
+			      word n, word max, word *width)
+{
+    word w = FolderGetTextWidth(s, n);
+
+    if (w > max) {
+	w = max;
+    }
+    *width = w;
+    return (word) ((fr->FR_iconBounds.R_right + fr->FR_iconBounds.R_left -
+		    w) >> 1);
+}
+
+/***********************************************************************
+ *		CalcNameBoundsForWrap
+ ***********************************************************************
+ * SYNOPSIS:	where the name of a record too wide for max breaks: the
+ *		two lines' positions, the chars on the first, the name
+ *		bounds
+ ***********************************************************************/
+static void
+CalcNameBoundsForWrap(FolderRecord *fr, word max)
+{
+    const TCHAR *s = fr->FR_name;
+    word len = strlen(s);
+    word n = 0, brk = 0, w, pos;
+
+    fr->FR_nameBounds.R_bottom += desktopFontHeight;
+    while (n < len) {
+	n++;
+	if (GrTextWidth(calcGState, s, n) >= max) {
+	    break;
+	}
+	switch (s[n]) {
+	case ',':
+	    brk = n + 1;
+	    break;
+	case ' ':
+	case '.':
+	case '(':
+	    brk = n;
+	    break;
+	}
+    }
+    if (!brk) {
+	brk = n - 1;		/* a strange name: break before the last */
+    }
+    fr->FR_line1NumChars = brk;
+    pos = GetHorizPositionFromTextWidth(fr, s, brk, max, &w);
+    fr->FR_line1Pos = pos;
+    fr->FR_nameBounds.R_left = pos;
+    fr->FR_nameBounds.R_right = pos + w;
+    pos = GetHorizPositionFromTextWidth(fr, s + brk, len - brk, max, &w);
+    fr->FR_line2Pos = pos;
+    if ((sword) pos < fr->FR_nameBounds.R_left) {
+	fr->FR_nameBounds.R_left = pos;
+    }
+    if ((sword) (pos + w) > fr->FR_nameBounds.R_right) {
+	fr->FR_nameBounds.R_right = pos + w;
+    }
+}
+
+/***********************************************************************
+ *		FolderRecordSetPosition
+ ***********************************************************************
+ * SYNOPSIS:	the bounds of a record with its icon at (x, y), the
+ *		large icon mode's layout; moved into the document if the
+ *		name hangs out of it
+ ***********************************************************************/
+void
+FolderRecordSetPosition(FolderRecord *fr, sword x, sword y)
+{
+    word iw, ih, nw, box;
+    sword excess;
+
+    fr->FR_iconBounds.R_left = x;
+    fr->FR_iconBounds.R_top = y;
+    FolderCalcIconSize(&iw, &ih);
+    fr->FR_iconBounds.R_right = x + iw;
+    fr->FR_iconBounds.R_bottom = y + ih;
+    fr->FR_nameBounds.R_top = y + ih + LARGE_ICON_VERT_SPACING + 1;
+    fr->FR_nameBounds.R_bottom = fr->FR_nameBounds.R_top +
+	desktopFontHeight;
+    box = largeIconBoxWidth;
+    nw = FolderRecordGetNameWidth(fr);
+    if (nw > box && (desktopFeatures & DF_WRAP)) {
+	fr->FR_state |= FRSF_WORD_WRAP;
+	CalcNameBoundsForWrap(fr, box);
+    } else {
+	if (nw > box) {
+	    nw = box;
+	} else {
+	    fr->FR_state &= ~FRSF_WORD_WRAP;
+	}
+	excess = (sword) (box - nw) >> 1;
+	fr->FR_nameBounds.R_left = excess + x -
+	    (sword) ((largeIconBoxWidth - LARGE_ICON_WIDTH) >> 1);
+	fr->FR_nameBounds.R_right = fr->FR_nameBounds.R_left + nw;
+    }
+    FolderRecordSetPositionCommon(fr);
+    if ((fr->FR_boundBox.R_left | fr->FR_boundBox.R_top) < 0) {
+	if (fr->FR_boundBox.R_left < 0) {
+	    x -= fr->FR_boundBox.R_left;
+	}
+	if (fr->FR_boundBox.R_top < 0) {
+	    y -= fr->FR_boundBox.R_top;
+	}
+	FolderRecordSetPosition(fr, x, y);
+    }
+}
+
+/***********************************************************************
+ *		FolderRecordSetPositionCommon
+ ***********************************************************************
+ * SYNOPSIS:	the bounding box from the icon and name bounds; the
+ *		record positioned
+ ***********************************************************************/
+void
+FolderRecordSetPositionCommon(FolderRecord *fr)
+{
+    FolderRecordCalcBounds(fr, &fr->FR_boundBox);
+    fr->FR_state &= ~FRSF_UNPOSITIONED;
+    ECCheckFolderRecord(fr);
+}
+
+/***********************************************************************
+ *		FolderRecordGetNameWidth
+ ***********************************************************************
+ * SYNOPSIS:	the width of the name in the desktop font (kept in the
+ *		record)
+ ***********************************************************************/
+word
+FolderRecordGetNameWidth(FolderRecord *fr)
+{
+    if (!(fr->FR_state & FRSF_HAVE_NAME_WIDTH)) {
+	fr->FR_state |= FRSF_HAVE_NAME_WIDTH;
+	fr->FR_nameWidth = FolderGetTextWidth(fr->FR_name,
+					      FILE_LONGNAME_LENGTH);
+    }
+    return fr->FR_nameWidth;
+}
+
+/***********************************************************************
+ *		FolderRecordCalcBounds
+ ***********************************************************************
+ * SYNOPSIS:	the box around the icon and name bounds
+ ***********************************************************************/
+void
+FolderRecordCalcBounds(const FolderRecord *fr, Rectangle *r)
+{
+    const Rectangle *i = &fr->FR_iconBounds, *n = &fr->FR_nameBounds;
+    Rectangle b;
+
+    b.R_left = i->R_left <= n->R_left ? i->R_left : n->R_left;
+    b.R_top = i->R_top <= n->R_top ? i->R_top : n->R_top;
+    b.R_right = i->R_right >= n->R_right ? i->R_right : n->R_right;
+    b.R_bottom = i->R_bottom >= n->R_bottom ? i->R_bottom : n->R_bottom;
+    *r = b;
+}
+
+/***********************************************************************
+ *		FolderRecordGetBounds
+ ***********************************************************************
+ * SYNOPSIS:	the bounding box, with the cursor's margin if the record
+ *		is the folder's cursor
+ ***********************************************************************/
+void
+FolderRecordGetBounds(byte *fb, const FolderRecord *fr, Rectangle *r)
+{
+    FolderInstance *pself = FolderRecordGetParent(fb);
+
+    *r = fr->FR_boundBox;
+    if (FOLDER_RECORD_OFFSET(fb, fr) == pself->FOI_cursor) {
+	r->R_left -= CURSOR_MARGIN;
+	r->R_top -= CURSOR_MARGIN;
+	r->R_right += CURSOR_MARGIN;
+	r->R_bottom += CURSOR_MARGIN;
+    }
+}
+
+/***********************************************************************
+ *		FolderRecordInvalRect
+ ***********************************************************************
+ * SYNOPSIS:	the record's box invalidated
+ ***********************************************************************/
+void
+FolderRecordInvalRect(byte *fb, const FolderRecord *fr, GStateHandle gs)
+{
+    Rectangle r;
+
+    FolderRecordGetBounds(fb, fr, &r);
+    GrInvalRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    ECCheckFolderRecord(fr);
+}
+
+/***********************************************************************
+ *		FolderRecordFindEmptySlot
+ ***********************************************************************
+ * SYNOPSIS:	the record placed where no icon is yet, row by row
+ ***********************************************************************/
+void
+FolderRecordFindEmptySlot(byte *fb, FolderRecord *fr)
+{
+    FolderInstance *pself = FolderRecordGetParent(fb);
+    word areaW, areaH, boxW, boxH;
+    sword left, top = 0, right, bottom;
+
+    FolderCalcIconAreaSize(pself, &areaW, &areaH);
+    FolderCalcIconBoxSize(pself, &boxW, &boxH);
+    areaW -= boxW;
+    bottom = boxH;
+    for (;;) {
+	left = LARGE_ICON_INDENT;
+	right = left + LARGE_ICON_WIDTH;
+	do {
+	    if (!FolderCheckForIconInRect(pself, fb, left, top, right,
+					  bottom)) {
+		FolderRecordSetPosition(fr, left, top);
+		return;
+	    }
+	    left += boxW;
+	    right += boxW;
+	} while (left < (sword) areaW);
+	top += boxH;
+	bottom += boxH;
+    }
+}
+
+/***********************************************************************
+ *		FolderRecordGetParent
+ ***********************************************************************
+ * SYNOPSIS:	the folder whose buffer this is
+ ***********************************************************************/
+FolderInstance *
+FolderRecordGetParent(const byte *fb)
+{
+    return ObjDerefMeta(((const FolderBufferHeader *) fb)->FBH_folder);
+}

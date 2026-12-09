@@ -1,12 +1,746 @@
 /*
- * cfolderCode.goc -- the folder object's code (cfolderCode.asm).
+ * cfolderCode.goc -- the folder object (cfolderCode.asm): drawing,
+ * the target (the display and file menus enabled), the quick transfer
+ * feedback over the files, the lasso of the region selection, the
+ * folder set up (display options, size, moniker), its paths, the
+ * selection shown and hidden, the relocation after a restore.
  *
- * Port32: so far only BuildDiskAndPathNameFromVarData, which the file
- * operation boxes use; the folder methods follow with the CFolder
- * module.
+ * Port32/ABI.md 13bw.
  */
 @include "cdesktopInt.goh"
+@include "managerObjs.goh"
+@include <Internal/specC.goh>
 #include <drive.h>
+
+/* the display type of the folder from its view, if not had yet */
+static void
+AssertFolderDisplayType(optr oself)
+{
+    FolderInstance *pself = ObjDerefMeta(oself);
+    GenReturnParams ret;
+    DisplayType dt = 0;
+
+    if (pself->FOI_displayType) {
+	return;
+    }
+    if (@call FolderViewOf(pself->FOI_windowBlock)::MSG_VIS_P32_VUP_QUERY(
+	    &ret, VUQ_DISPLAY_SCHEME, 0, 0)) {
+	dt = (DisplayType) (ret.GRP_ax >> 8);
+    }
+    pself = ObjDerefMeta(oself);
+    pself->FOI_displayType = dt;
+}
+
+/***********************************************************************
+ *		FolderFixLayout
+ ***********************************************************************
+ * SYNOPSIS:	if a new layout is due: the icons placed, the document
+ *		bounds recomputed
+ ***********************************************************************/
+void
+FolderFixLayout(optr oself)
+{
+    FolderInstance *pself = ObjDerefMeta(oself);
+
+    if (pself->FOI_positionFlags & FIPF_RECALC) {
+	FolderPlaceUnpositionedIcons(oself);
+	FolderRecalcDocBounds(oself);
+	pself = ObjDerefMeta(oself);
+	pself->FOI_positionFlags &= ~FIPF_RECALC;
+    }
+}
+
+/***********************************************************************
+ *		FolderDraw	MSG_DV_DRAW
+ ***********************************************************************
+ * SYNOPSIS:	the files in the mask drawn (rescanned first if need
+ *		be), the lasso's exposed part cleared, the cursor of the
+ *		target
+ ***********************************************************************/
+@extern method FolderClass, MSG_DV_DRAW
+{
+    Rectangle r;
+    byte *fb;
+    word off;
+    FolderRecord *fr;
+
+    if ((pself->FOI_folderState & FOS_BOGUS) || GrGetMaskBounds(gstate, &r)) {
+	return;
+    }
+    if (!(pself->FOI_folderState & FOS_SCANNED)) {
+	@call oself::MSG_RESCAN();
+	pself = ObjDerefMeta(oself);
+    }
+    if (pself->FOI_folderState & FOS_BOGUS) {
+	return;
+    }
+    FolderFixLayout(oself);
+    AssertFolderDisplayType(oself);
+    pself = ObjDerefMeta(oself);
+    fb = FolderLockBuffer(pself);
+    (void) GrGetMaskBounds(gstate, &r);
+    if (fileDragging & FDF_REGION) {
+	fileDragging |= FDF_EXPOSED;
+	if (regionSelectGState) {
+	    ClearLastRegion(regionSelectGState);
+	}
+	if (FolderSetBackgroundFillPattern(gstate)) {
+	    GrFillRect(gstate, r.R_left, r.R_top, r.R_right, r.R_bottom);
+	}
+	GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    }
+    if (!fb) {
+	return;
+    }
+    for (off = pself->FOI_displayList; off != NIL; off = fr->FR_displayNext) {
+	fr = FOLDER_RECORD(fb, off);
+	if (fr->FR_boundBox.R_bottom < r.R_top ||
+	    fr->FR_boundBox.R_top > r.R_bottom ||
+	    fr->FR_boundBox.R_right < r.R_left ||
+	    fr->FR_boundBox.R_left > r.R_right) {
+	    continue;
+	}
+	DrawFolderObjectIcon(oself, fr, gstate,
+			     (fr->FR_state & FRSF_SELECTED) ?
+			     DFI_CLEAR | DFI_DRAW : DFI_DRAW);
+	pself = ObjDerefMeta(oself);
+    }
+    if (pself->FOI_folderState & FOS_TARGET) {
+	FolderDrawCursor(pself, fb);
+    }
+    FolderUnlockBuffer(pself);
+}
+
+/* (FolderViewSizeChanged) the new size of the view: a new layout, the
+ * window invalidated if it changed size */
+static void
+FolderViewSizeChanged(optr oself, word width, word height, Boolean inval)
+{
+    FolderInstance *pself = ObjDerefMeta(oself);
+
+    if (width == (word) pself->FOI_winBounds.P_x &&
+	height == (word) pself->FOI_winBounds.P_y) {
+	return;
+    }
+    pself->FOI_winBounds.P_x = width;
+    pself->FOI_winBounds.P_y = height;
+    pself->FOI_positionFlags |= FIPF_RECALC;
+    if (inval) {
+	@call oself::MSG_REDRAW();
+    }
+    FolderFixLayout(oself);
+}
+
+@extern method FolderClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    (void) pself;
+    (void) viewWindow;
+    FolderViewSizeChanged(oself, viewWidth, viewHeight, TRUE);
+}
+
+@extern method FolderClass, MSG_META_CONTENT_VIEW_WIN_OPENED
+{
+    (void) pself;
+    (void) viewWindow;
+    FolderViewSizeChanged(oself, viewWidth, viewHeight, FALSE);
+}
+
+/***********************************************************************
+ *		UpdateFileMenuCommon
+ ***********************************************************************
+ * SYNOPSIS:	the file menu's items and tools enabled if a file is
+ *		selected (Create Folder always)
+ ***********************************************************************/
+void
+UpdateFileMenuCommon(optr folder)
+{
+    const optr fileItems[] = {
+	@FileMenuOpen, @FileMenuPrint, @FileMenuGetInfo, @FileMenuMove,
+	@FileMenuCopy, @FileMenuDuplicate, @FileMenuDelete, @FileMenuRename,
+	@FileMenuCreateFolder, @FileMenuThrowAway
+    };
+    FolderInstance *pself = ObjDerefMeta(folder);
+    Boolean enable = pself->FOI_selectList != NIL;
+    word i;
+
+    for (i = 0; i < sizeof(fileItems) / sizeof(fileItems[0]); i++) {
+	if (enable) {
+	    @call fileItems[i]::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+	} else {
+	    @call fileItems[i]::MSG_GEN_SET_NOT_ENABLED(
+		VUM_DELAYED_VIA_APP_QUEUE);
+	}
+    }
+    @call ToolGroup::MSG_TM_SET_FILE_SELECTION_STATE(enable);
+    @call FileMenuCreateFolder::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* (FolderTargetCommon) the display and file menus enabled (the tree
+ * menu disabled) for a folder that gained the target, or disabled */
+static void
+FolderTargetCommon(optr oself, Boolean enable)
+{
+    const optr items[] = {
+	@DisplayViewModesSub, @DisplayViewModes, @DisplaySortBy,
+	@DisplaySortByList, @DisplayOptions, @DisplayOptionsList,
+	@FileMenuSelectAll, @FileMenuDeselectAll,
+	@FileMenuOpen, @FileMenuPrint, @FileMenuGetInfo, @FileMenuMove,
+	@FileMenuCopy, @FileMenuDuplicate, @FileMenuDelete, @FileMenuRename,
+	@FileMenuCreateFolder, @FileMenuThrowAway
+    };
+    const optr treeItems[] = {
+	@TreeMenuExpandAll, @TreeMenuExpandOneLevel, @TreeMenuExpandBranch,
+	@TreeMenuCollapseBranch
+    };
+    word i;
+
+    for (i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+	if (enable) {
+	    @call items[i]::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+	} else {
+	    @call items[i]::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+	}
+    }
+    if (enable) {
+	for (i = 0; i < sizeof(treeItems) / sizeof(treeItems[0]); i++) {
+	    @call treeItems[i]::MSG_GEN_SET_NOT_ENABLED(
+		VUM_DELAYED_VIA_APP_QUEUE);
+	}
+	UpdateFileMenuCommon(oself);
+    }
+}
+
+/***********************************************************************
+ *		FolderGainTarget	MSG_META_GAINED_TARGET_EXCL
+ ***********************************************************************
+ * SYNOPSIS:	the folder the target: newest in the window list, its
+ *		selection shown (queued), the menus enabled, its display
+ *		options shown
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_GAINED_TARGET_EXCL
+{
+    if (pself->FOI_folderState & (FOS_BOGUS | FOS_TARGET)) {
+	return;
+    }
+    UpdateWindowLRUStatus(FolderWindowOf(pself->FOI_windowBlock));
+    pself = ObjDerefMeta(oself);
+    pself->FOI_folderState |= FOS_UPDATE_PENDING;
+    @send, forceQueue oself::MSG_UNHIDE_SELECTION();
+    pself->FOI_folderState |= FOS_TARGET;
+    targetFolder = OptrToHandle(oself);
+    FolderTargetCommon(oself, TRUE);
+    @call oself::MSG_SEND_DISPLAY_OPTIONS();
+}
+
+/***********************************************************************
+ *		FolderLostTarget	MSG_META_LOST_TARGET_EXCL
+ ***********************************************************************
+ * SYNOPSIS:	the lasso ended; the selection hidden (queued); the
+ *		menus disabled unless the folder's window is still the
+ *		display group's target
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_LOST_TARGET_EXCL
+{
+    optr target = NullOptr;
+
+    ClearRegionIfNeeded();
+    if (!(pself->FOI_folderState & FOS_BOGUS) &&
+	(pself->FOI_folderState & FOS_TARGET)) {
+	pself->FOI_folderState |= FOS_UPDATE_PENDING;
+	@send, forceQueue oself::MSG_HIDE_SELECTION();
+	pself->FOI_folderState &= ~FOS_TARGET;
+	if (targetFolder == OptrToHandle(oself)) {
+	    targetFolder = 0;
+	}
+    }
+    (void) @call FileSystemDisplayGroup::MSG_META_GET_TARGET_EXCL(&target);
+    pself = ObjDerefMeta(oself);
+    if (target != FolderWindowOf(pself->FOI_windowBlock)) {
+	FolderTargetCommon(oself, FALSE);
+    }
+}
+
+/***********************************************************************
+ *		FolderSetView	MSG_META_CONTENT_SET_VIEW
+ ***********************************************************************
+ * SYNOPSIS:	the view's block is the window block (if not had yet);
+ *		the info line shown
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_CONTENT_SET_VIEW
+{
+    if (!pself->FOI_windowBlock) {
+	pself->FOI_windowBlock = OptrToHandle(view);
+	PrintFolderInfoString(oself);
+    }
+}
+
+@extern method FolderClass, MSG_FOLDER_GET_WINDOW_BLOCK
+{
+    (void) oself;
+    return pself->FOI_windowBlock;
+}
+
+/***********************************************************************
+ *		GetFolderObjectClicked
+ ***********************************************************************
+ * SYNOPSIS:	the positioned record of the display list at (x, y)
+ *		(the last one there): its bounding box, or (parts) its
+ *		icon or name, *part CLICKED_ON_ICON or CLICKED_ON_NAME
+ * RETURN:	TRUE (the asm's carry) if there is one, its offset in *off
+ ***********************************************************************/
+Boolean
+GetFolderObjectClicked(FolderInstance *pself, byte *fb, sword x, sword y,
+		       Boolean parts, word *off, word *part)
+{
+    word o, found = NIL;
+    const FolderRecord *fr;
+    const Rectangle *r;
+
+    for (o = pself->FOI_displayList; o != NIL; o = fr->FR_displayNext) {
+	fr = FOLDER_RECORD(fb, o);
+	if (fr->FR_state & FRSF_UNPOSITIONED) {
+	    continue;
+	}
+	ECCheckFolderRecord(fr);
+	if (!parts) {
+	    r = &fr->FR_boundBox;
+	    if (x >= r->R_left && y >= r->R_top && x <= r->R_right &&
+		y <= r->R_bottom) {
+		found = o;
+	    }
+	    continue;
+	}
+	r = &fr->FR_iconBounds;
+	if (x >= r->R_left && y >= r->R_top && x <= r->R_right &&
+	    y <= r->R_bottom) {
+	    *part = CLICKED_ON_ICON;
+	    found = o;
+	    continue;
+	}
+	r = &fr->FR_nameBounds;
+	if (x >= r->R_left && y >= r->R_top && x <= r->R_right &&
+	    y <= r->R_bottom) {
+	    *part = CLICKED_ON_NAME;
+	    found = o;
+	}
+    }
+    *off = found;
+    return found != NIL;
+}
+
+/* (GetRemoteMoveCopyResponseESDI) onto a folder not on this machine:
+ * a standard path of it is built here, so a move from the system disk;
+ * else a copy */
+static ClipboardQuickTransferFeedback
+GetRemoteMoveCopyResponse(optr folder, word srcDH)
+{
+    GenFilePath *gfp;
+    DiskHandle disk;
+    const TCHAR *path;
+
+    if (srcDH != (word) geosDiskHandle) {
+	return CQTF_COPY;
+    }
+    disk = Folder_GetDiskAndPath(folder, &gfp);
+    if (gfp->GFP_path[0]) {
+	return CQTF_COPY;
+    }
+    path = gfp->GFP_path;
+    (void) FileParseStandardPath(disk, &path);
+    return *path ? CQTF_COPY : CQTF_MOVE;
+}
+
+/* (GetDefaultMoveCopyResponseESDI) onto the folder record at off: a
+ * move if it is on the source's disk (its true disk found once; kept
+ * to be forgotten later if on removable media), a copy otherwise, none
+ * if it cannot be found */
+static ClipboardQuickTransferFeedback
+GetDefaultMoveCopyResponseESDI(optr folder, byte *fb, word off, word srcDH)
+{
+    FolderRecord *fr = FOLDER_RECORD(fb, off);
+    TCHAR buf[PATH_BUFFER_SIZE], *p = buf;
+    GenFilePath *gfp;
+    DiskHandle disk, dh;
+
+    if (!(fr->FR_pathInfo & DPI_EXISTS_LOCALLY)) {
+	return GetRemoteMoveCopyResponse(folder, srcDH);
+    }
+    dh = fr->FR_trueDH;
+    if (!dh) {
+	FilePushDir();
+	disk = Folder_GetDiskAndPath(folder, &gfp);
+	if (FileSetCurrentPath(disk, gfp->GFP_path)) {
+	    dh = FileConstructActualPath(&p, sizeof(buf), 0, fr->FR_name,
+					 FALSE);
+	}
+	if (dh) {
+	    fr->FR_trueDH = dh;
+	    if (DriveGetStatus(DiskGetDrive(dh)) & DS_MEDIA_REMOVABLE) {
+		((FolderInstance *) ObjDerefMeta(folder))->FOI_invalidate = off;
+	    }
+	}
+	FilePopDir();
+	if (!dh) {
+	    return CQTF_CLEAR;
+	}
+    }
+    return (word) dh == srcDH ? CQTF_MOVE : CQTF_COPY;
+}
+
+/***********************************************************************
+ *		GetDefaultMoveCopyResponse
+ ***********************************************************************
+ * SYNOPSIS:	the move/copy default for a drop at (x, y): onto a
+ *		file none, onto a folder as its disk says, onto the
+ *		white space as the folder's; a copy from or to remote
+ *		places.  srcDH the low word of the source's true disk.
+ ***********************************************************************/
+ClipboardQuickTransferFeedback
+GetDefaultMoveCopyResponse(optr folder, word srcDH, Boolean remote,
+			   sword x, sword y)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    ClipboardQuickTransferFeedback cursor;
+    byte *fb = FolderLockBuffer(pself);
+    word off, part;
+    FolderRecord *fr;
+
+    if (fb) {
+	if (GetFolderObjectClicked(pself, fb, x, y, TRUE, &off, &part)) {
+	    fr = FOLDER_RECORD(fb, off);
+	    if (!(fr->FR_fileAttrs & FA_SUBDIR)) {
+		cursor = CQTF_CLEAR;
+	    } else if (remote) {
+		cursor = CQTF_COPY;
+	    } else {
+		cursor = GetDefaultMoveCopyResponseESDI(folder, fb, off, srcDH);
+	    }
+	    FolderUnlockBuffer(ObjDerefMeta(folder));
+	    return cursor;
+	}
+	if (pself->FOI_invalidate != NIL) {
+	    FOLDER_RECORD(fb, pself->FOI_invalidate)->FR_trueDH = 0;
+	    pself->FOI_invalidate = NIL;
+	}
+	FolderUnlockBuffer(pself);
+    }
+    if (remote || pself->FOI_remoteFlag) {
+	return CQTF_COPY;
+    }
+    return srcDH == (word) pself->FOI_actualDisk ? CQTF_MOVE : CQTF_COPY;
+}
+
+/***********************************************************************
+ *		FixRegionPosition
+ ***********************************************************************
+ * SYNOPSIS:	the point kept in the window (its bounds into
+ *		regionWinBounds)
+ ***********************************************************************/
+void
+FixRegionPosition(GStateHandle gs, sword *x, sword *y)
+{
+    GrGetWinBounds(gs, &regionWinBounds);
+    if (*x < regionWinBounds.R_left) {
+	*x = regionWinBounds.R_left;
+    }
+    if (*x > regionWinBounds.R_right) {
+	*x = regionWinBounds.R_right;
+    }
+    if (*y < regionWinBounds.R_top) {
+	*y = regionWinBounds.R_top;
+    }
+    if (*y > regionWinBounds.R_bottom) {
+	*y = regionWinBounds.R_bottom;
+    }
+}
+
+/***********************************************************************
+ *		ClearLastRegion
+ ***********************************************************************
+ * SYNOPSIS:	the lasso's rectangle erased (the GState draws in XOR)
+ ***********************************************************************/
+void
+ClearLastRegion(GStateHandle gs)
+{
+    if (regionSelectEnd.P_x != (sword) NIL) {
+	GrDrawRect(gs, regionSelectStart.P_x, regionSelectStart.P_y,
+		   regionSelectEnd.P_x, regionSelectEnd.P_y);
+    }
+}
+
+/* the lasso's rectangle to (x, y) drawn */
+static void
+SaveAndDrawNewRegion(GStateHandle gs, sword x, sword y)
+{
+    regionSelectEnd.P_x = x;
+    regionSelectEnd.P_y = y;
+    GrDrawRect(gs, regionSelectStart.P_x, regionSelectStart.P_y, x, y);
+}
+
+@extern method FolderClass, MSG_META_CONTENT_ENTER
+{
+    (void) oself;
+    (void) view;
+    pself->FOI_folderState |= FOS_IN_VIEW;
+}
+
+@extern method FolderClass, MSG_META_CONTENT_LEAVE
+{
+    (void) oself;
+    (void) view;
+    pself->FOI_folderState &= ~FOS_IN_VIEW;
+}
+
+/***********************************************************************
+ *		ClearRegionIfNeeded
+ ***********************************************************************
+ * SYNOPSIS:	a lasso going on ended: erased, its GState freed
+ ***********************************************************************/
+void
+ClearRegionIfNeeded(void)
+{
+    Boolean was = (fileDragging & FDF_REGION) != 0;
+    GStateHandle gs = regionSelectGState;
+    sword x = 0, y = 0;
+
+    fileDragging &= ~FDF_REGION;
+    if (was && gs) {
+	FixRegionPosition(gs, &x, &y);
+	ClearLastRegion(gs);
+	GrDestroyState(gs);
+	regionSelectGState = 0;
+    }
+}
+
+/* (ForceExposeFolderObjectIcon) the record inverted as if the folder
+ * were the target */
+static void
+ForceExposeFolderObjectIcon(optr folder, FolderRecord *fr)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    FolderObjectStates state = pself->FOI_folderState;
+
+    pself->FOI_folderState |= FOS_TARGET;
+    ExposeFolderObjectIcon(folder, fr, DFI_INVERT);
+    pself = ObjDerefMeta(folder);
+    pself->FOI_folderState = state;
+}
+
+/***********************************************************************
+ *		ToggleFolderDragDest
+ ***********************************************************************
+ * SYNOPSIS:	the folder icon under (x, y) shown as the drop target,
+ *		the last one no more (deselectOnly: only that); selected
+ *		ones are left alone
+ ***********************************************************************/
+void
+ToggleFolderDragDest(optr folder, sword x, sword y, Boolean deselectOnly)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    byte *fb = FolderLockBuffer(pself);
+    word dest = NIL, old, part;
+    FolderRecord *fr;
+    FR_StateFlags state;
+
+    if (!fb) {
+	return;
+    }
+    if (!deselectOnly &&
+	(!GetFolderObjectClicked(pself, fb, x, y, TRUE, &dest, &part) ||
+	 part != CLICKED_ON_ICON)) {
+	dest = NIL;
+    }
+    if (dest != fileDraggingDest) {
+	old = fileDraggingDest;
+	fileDraggingDest = dest;
+	if (old != NIL &&
+	    !(FOLDER_RECORD(fb, old)->FR_state & FRSF_SELECTED)) {
+	    ForceExposeFolderObjectIcon(folder, FOLDER_RECORD(fb, old));
+	}
+	if (dest != NIL) {
+	    fr = FOLDER_RECORD(fb, dest);
+	    if (!(fr->FR_state & FRSF_SELECTED)) {
+		state = fr->FR_state;
+		fr->FR_state |= FRSF_SELECTED;
+		ForceExposeFolderObjectIcon(folder, fr);
+		fr->FR_state = state;
+	    }
+	}
+    }
+    FolderUnlockBuffer(ObjDerefMeta(folder));
+}
+
+/***********************************************************************
+ *		FolderPtr	MSG_META_PTR
+ ***********************************************************************
+ * SYNOPSIS:	the lasso followed, or the quick transfer feedback over
+ *		the folder (and the drop target shown)
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_PTR
+{
+    GStateHandle gs;
+    word srcDH, remote;
+    ClipboardQuickTransferFeedback cursor;
+
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    if (pself->FOI_folderState & FOS_BOGUS) {
+	return;
+    }
+    if (fileDragging & FDF_REGION) {
+	gs = regionSelectGState;
+	if ((pself->FOI_folderState & FOS_UPDATE_PENDING) || !gs) {
+	    return;
+	}
+	FixRegionPosition(gs, &xPosition, &yPosition);
+	if (fileDragging & FDF_EXPOSED) {
+	    fileDragging &= ~FDF_EXPOSED;	/* the expose cleared it */
+	} else {
+	    ClearLastRegion(gs);
+	}
+	SaveAndDrawNewRegion(gs, xPosition, yPosition);
+	return;
+    }
+    if (!(inputState & (UIFA_MOVE_COPY << 8)) ||
+	!ClipboardGetQuickTransferStatus() ||
+	!(pself->FOI_folderState & FOS_IN_VIEW)) {
+	return;
+    }
+    if (CheckQuickTransferType(&srcDH, &remote)) {
+	cursor = CQTF_CLEAR;
+    } else {
+	cursor = GetDefaultMoveCopyResponse(oself, srcDH, remote != 0,
+					    xPosition, yPosition);
+    }
+    ClipboardSetQuickTransferFeedback(cursor, inputState >> 8);
+    pself = ObjDerefMeta(oself);
+    pself->FOI_folderState |= FOS_FEEDBACK_ON;
+    if (cursor != CQTF_CLEAR) {
+	ToggleFolderDragDest(oself, xPosition, yPosition, FALSE);
+    }
+}
+
+/* (SetFolderOpenSize) the view's initial size for the mode */
+static void
+SetFolderOpenSize(optr oself, FI_DisplayMode mode)
+{
+    FolderInstance *pself = ObjDerefMeta(oself);
+    word w, h;
+
+    SetFileBoxWidthHeight(pself);
+    if (mode & FIDM_SHORT) {
+	w = shortTextBoxWidth + TEXT_INDENT + 1;
+	h = shortTextBoxHeight * 8 + TEXT_DOWNDENT;
+    } else if (mode & FIDM_FULL) {
+	w = uncompressedFullFileWidth + TEXT_INDENT + 1;
+	h = longTextBoxHeight * 8 + TEXT_DOWNDENT;
+    } else if (mode & FIDM_SICON) {
+	w = smallIconBoxWidth * 2 + SMALL_ICON_INDENT + 1;
+	h = smallIconBoxHeight * 2 + SMALL_ICON_DOWNDENT;
+    } else {
+	EC_ERROR_IF(!(mode & FIDM_LICON), BAD_FOLDER_DISPLAY_MODE);
+	w = largeIconBoxWidth * 2;
+	h = largeIconBoxHeight * 2;
+	if (desktopDisplayType == CGA_DISPLAY_TYPE) {
+	    h -= CGA_ICON_HEIGHT_DIFFERENCE * 2;
+	} else {
+	    w *= 2;
+	    h += largeIconBoxHeight;
+	}
+    }
+    @call FolderViewOf(pself->FOI_windowBlock)::MSG_GEN_SET_INITIAL_SIZE(
+	VUM_DELAYED_VIA_UI_QUEUE, 0, h & SH_DATA, w & SW_DATA);
+}
+
+/***********************************************************************
+ *		FolderInit	MSG_INIT
+ ***********************************************************************
+ * SYNOPSIS:	a new folder window: empty, the display options of the
+ *		menus, the view's size for the mode
+ ***********************************************************************/
+@extern method FolderClass, MSG_INIT
+{
+    FI_DisplayAttrs attrs;
+    FI_DisplaySort sort;
+    FI_DisplayMode mode;
+
+    (void) disk;
+    ObjMarkDirty(oself);
+    pself->FOI_windowBlock = windowBlock;
+    pself->FOI_buffer = 0;
+    pself->FOI_fileCount = 0;
+    pself->FOI_folderState = 0;
+    pself->FOI_winBounds.P_x = 0;
+    pself->FOI_winBounds.P_y = 0;
+    pself->FOI_anchor.P_x = -1;
+    pself->FOI_displayList = NIL;
+    pself->FOI_selectList = NIL;
+    pself->FOI_cursor = NIL;
+    pself->FOI_anchorIcon = NIL;
+    attrs = (FI_DisplayAttrs)
+	@call DisplayOptionsList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    sort = (FI_DisplaySort)
+	@call DisplaySortByList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    mode = (FI_DisplayMode)
+	@call DisplayViewModes::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    EC_ERROR_IF(!attrs || !sort || !mode, DESKTOP_FATAL_ERROR);
+    pself = ObjDerefMeta(oself);
+    pself->FOI_displayAttrs = attrs;
+    pself->FOI_displayTypes = FIDT_ALL;
+    pself->FOI_displaySort = sort;
+    pself->FOI_displayMode = mode;
+    SetFolderOpenSize(oself, mode);
+}
+
+/***********************************************************************
+ *		FolderSetPrimaryMoniker	MSG_FOLDER_SET_PRIMARY_MONIKER
+ ***********************************************************************
+ * SYNOPSIS:	the window's moniker the disk and path, the info line;
+ *		the up button disabled at the root (or at the top if it
+ *		is the root) and given the disk for its feedback
+ ***********************************************************************/
+@extern method FolderClass, MSG_FOLDER_SET_PRIMARY_MONIKER
+{
+    TCHAR name[PATH_BUFFER_SIZE + VOLUME_NAME_LENGTH + 8];
+    GenFilePath *gfp;
+    DiskHandle disk;
+    Boolean root;
+    optr up;
+
+    (void) pself;
+    disk = Folder_GetDiskAndPath(oself, &gfp);
+    root = gfp->GFP_path[0] == C_BACKSLASH && !gfp->GFP_path[1];
+    (void) BuildDiskAndPathName(oself, name, sizeof(name));
+    pself = ObjDerefMeta(oself);
+    (void) @call FolderWindowOf(pself->FOI_windowBlock)::
+	MSG_GEN_REPLACE_VIS_MONIKER_TEXT(name, VUM_NOW);
+    PrintFolderInfoString(oself);
+    if (root && (disk & DISK_IS_STD_PATH_MASK) &&
+	(disk != SP_TOP || !topLevelIsRoot)) {
+	root = FALSE;
+    }
+    pself = ObjDerefMeta(oself);
+    up = ConstructOptr(pself->FOI_windowBlock, OptrToChunk(@FolderUpButton));
+    if (root) {
+	@send up::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    } else {
+	@send up::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    @call up::MSG_DIR_TOOL_SET_DISK_HANDLE(disk);
+}
+
+/***********************************************************************
+ *		BuildDiskAndPathName
+ ***********************************************************************
+ * SYNOPSIS:	"drive:[volume] path" of the folder
+ * RETURN:	after the null
+ ***********************************************************************/
+TCHAR *
+BuildDiskAndPathName(optr folder, TCHAR *buf, word size)
+{
+    return BuildDiskAndPathNameFromVarData(folder, ATTR_FOLDER_PATH_DATA,
+					   TEMP_FOLDER_SAVED_DISK_HANDLE, buf,
+					   size);
+}
 
 /***********************************************************************
  *		BuildDiskAndPathNameFromVarData
@@ -45,4 +779,247 @@ BuildDiskAndPathNameFromVarData(optr obj, VardataKey pathType,
     *p++ = ' ';
     (void) FileConstructFullPath(&p, (word) (end - p), 0, tail, FALSE);
     return p + 1;
+}
+
+@extern method FolderClass, MSG_UPDATE_UP_DIR_BUTTON
+{
+    (void) pself;
+    (void) maximized;
+    PrintFolderInfoString(oself);
+}
+
+@extern method FolderClass, MSG_GET_DISPLAY_OPTIONS
+{
+    (void) oself;
+    return pself->FOI_displayTypes |
+	((dword) pself->FOI_displayAttrs << 8) |
+	((dword) pself->FOI_displaySort << 16) |
+	((dword) pself->FOI_displayMode << 24);
+}
+
+/***********************************************************************
+ *		Folder_GetDiskAndPath
+ ***********************************************************************
+ * SYNOPSIS:	the folder's path (ATTR_FOLDER_PATH_DATA)
+ * RETURN:	its disk (0 if the path is not valid)
+ ***********************************************************************/
+DiskHandle
+Folder_GetDiskAndPath(optr folder, GenFilePath **gfp)
+{
+    return GenPathFetchDiskHandleAndDerefPath(folder, ATTR_FOLDER_PATH_DATA,
+					TEMP_FOLDER_SAVED_DISK_HANDLE, gfp);
+}
+
+/***********************************************************************
+ *		Folder_GetActualDiskAndPath
+ ***********************************************************************
+ * SYNOPSIS:	the folder's actual path (links followed:
+ *		ATTR_FOLDER_ACTUAL_PATH)
+ ***********************************************************************/
+DiskHandle
+Folder_GetActualDiskAndPath(optr folder, GenFilePath **gfp)
+{
+    return GenPathFetchDiskHandleAndDerefPath(folder, ATTR_FOLDER_ACTUAL_PATH,
+				TEMP_FOLDER_ACTUAL_SAVED_DISK_HANDLE, gfp);
+}
+
+/***********************************************************************
+ *		FolderUpdateFreeSpace	MSG_UPDATE_FREE_SPACE
+ ***********************************************************************
+ * SYNOPSIS:	the free space of the folder's disk (the system disk's
+ *		for a standard path) kept, the info line updated
+ ***********************************************************************/
+@extern method FolderClass, MSG_UPDATE_FREE_SPACE
+{
+    GenFilePath *gfp;
+    DiskHandle mine;
+
+    (void) pself;
+    mine = Folder_GetDiskAndPath(oself, &gfp);
+    if (disk != mine &&
+	(!(mine & DISK_IS_STD_PATH_MASK) || disk != geosDiskHandle)) {
+	return;
+    }
+    pself = ObjDerefMeta(oself);
+    if ((dword) pself->FOI_diskInfo.DIS_freeSpace != freeSpace) {
+	pself->FOI_diskInfo.DIS_freeSpace = (sdword) freeSpace;
+	PrintFolderInfoString(oself);
+    }
+}
+
+/* (SendDispOptsLow) the display menus set to the options (hidden
+ * includes system files there) */
+static void
+SendDispOptsLow(dword opts)
+{
+    FI_DisplayAttrs attrs = (FI_DisplayAttrs) (opts >> 8);
+    FI_DisplaySort sort = (FI_DisplaySort) (opts >> 16);
+    FI_DisplayMode mode = (FI_DisplayMode) (opts >> 24);
+
+    EC_ERROR_IF(!(byte) opts || !attrs || !sort || !mode,
+		DESKTOP_FATAL_ERROR);
+    @call DisplayViewModes::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(mode,
+								    FALSE);
+    @call DisplaySortByList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sort,
+								     FALSE);
+    if ((attrs & (FIDA_HIDDEN | FIDA_SYSTEM)) == (FIDA_HIDDEN | FIDA_SYSTEM)) {
+	attrs &= ~FIDA_SYSTEM;
+    }
+    @call DisplayOptionsList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(attrs, 0);
+}
+
+@extern method FolderClass, MSG_SEND_DISPLAY_OPTIONS
+{
+    (void) pself;
+    SendDispOptsLow(@call oself::MSG_GET_DISPLAY_OPTIONS());
+}
+
+/***********************************************************************
+ *		FixSelectList
+ ***********************************************************************
+ * SYNOPSIS:	the selected (and delayed) records of the display list
+ *		drawn with the flags
+ ***********************************************************************/
+void
+FixSelectList(optr folder, DrawFolderObjectIconFlags flags)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    byte *fb = FolderLockBuffer(pself);
+    word off;
+    FolderRecord *fr;
+
+    if (!fb) {
+	return;
+    }
+    for (off = pself->FOI_displayList; off != NIL; off = fr->FR_displayNext) {
+	fr = FOLDER_RECORD(fb, off);
+	if (fr->FR_state & (FRSF_SELECTED | FRSF_DELAYED)) {
+	    fr->FR_state &= ~FRSF_DELAYED;
+	    ExposeFolderObjectIcon(folder, fr, flags);
+	}
+    }
+    FolderUnlockBuffer(ObjDerefMeta(folder));
+}
+
+/***********************************************************************
+ *		FolderHideSelection	MSG_HIDE_SELECTION
+ ***********************************************************************
+ * SYNOPSIS:	the selection drawn as not the target's, the cursor
+ *		erased
+ ***********************************************************************/
+@extern method FolderClass, MSG_HIDE_SELECTION
+{
+    if (!pself->DVI_gState) {
+	return;
+    }
+    pself->FOI_folderState &= ~FOS_UPDATE_PENDING;
+    FolderLockAndDrawCursor(pself);
+    FixSelectList(oself, DFI_CLEAR | DFI_DRAW);
+}
+
+/***********************************************************************
+ *		FolderShowSelection	MSG_UNHIDE_SELECTION
+ ***********************************************************************
+ * SYNOPSIS:	the selection drawn as the target's, the cursor drawn
+ ***********************************************************************/
+@extern method FolderClass, MSG_UNHIDE_SELECTION
+{
+    pself->FOI_folderState &= ~FOS_UPDATE_PENDING;
+    if (!pself->DVI_gState) {
+	return;
+    }
+    FixSelectList(oself, DFI_CLEAR | DFI_DRAW);
+    FolderLockAndDrawCursor(ObjDerefMeta(oself));
+}
+
+@extern method FolderClass, MSG_FOLDER_GET_STATE
+{
+    (void) oself;
+    return pself->FOI_folderState;
+}
+
+/***********************************************************************
+ *		FolderMetaInitializeVarData	MSG_META_INITIALIZE_VAR_DATA
+ ***********************************************************************
+ * SYNOPSIS:	the folder's paths start at the top
+ ***********************************************************************/
+@extern method FolderClass, MSG_META_INITIALIZE_VAR_DATA
+{
+    GenFilePath *p;
+
+    (void) pself;
+    if (dataType != ATTR_FOLDER_PATH_DATA &&
+	dataType != ATTR_FOLDER_ACTUAL_PATH) {
+	return @callsuper();
+    }
+    p = ObjVarAddData(oself, dataType | VDF_SAVE_TO_STATE,
+		      sizeof(GenFilePath));
+    p->GFP_disk = SP_TOP;
+    p->GFP_path[0] = 0;
+    return (word) ((byte *) p - (byte *) MemDeref(OptrToHandle(oself)));
+}
+
+/***********************************************************************
+ *		FolderRelocate	reloc
+ ***********************************************************************
+ * SYNOPSIS:	before a save the paths' disks saved; after a restore:
+ *		the path's disk restored (the folder closed if it cannot
+ *		be), the actual disk found, the moniker queued, the
+ *		folder empty and registered, rescanned when drawn; bogus
+ *		if quitting
+ ***********************************************************************/
+@extern method FolderClass, _reloc
+{
+    GenFilePath *gfp;
+    DiskHandle disk;
+    PathBuffer *pb;
+    TCHAR *p;
+
+    (void) vmRelocType;
+    if (forceQuit == (byte) TRUE) {
+	pself->FOI_folderState |= FOS_BOGUS;
+	return @callsuper();
+    }
+    if (message != MSG_META_RELOCATE) {
+	GenPathUnrelocObjectPath(oself, ATTR_FOLDER_PATH_DATA,
+				 TEMP_FOLDER_SAVED_DISK_HANDLE);
+	GenPathUnrelocObjectPath(oself, ATTR_FOLDER_ACTUAL_PATH,
+				 TEMP_FOLDER_ACTUAL_SAVED_DISK_HANDLE);
+	return @callsuper();
+    }
+    pself->FOI_chunkHandle = OptrToChunk(oself);
+    if (!ObjVarFindData(oself, ATTR_FOLDER_PATH_DATA)) {
+	return @callsuper();
+    }
+    disk = Folder_GetDiskAndPath(oself, &gfp);
+    pself = ObjDerefMeta(oself);
+    if (!disk) {
+	FolderSendCloseViaQueue(oself);
+	pself = ObjDerefMeta(oself);
+    } else {
+	pb = ShellAllocPathBuffer();
+	p = pb->PB_path;
+	disk = FileConstructFullPath(&p, sizeof(pb->PB_path), disk,
+				     gfp->GFP_path, FALSE);
+	ShellFreePathBuffer(pb);
+	pself = ObjDerefMeta(oself);
+	pself->FOI_actualDisk = disk;
+	pself->FOI_folderState = 0;
+	if (pself->FOI_windowBlock) {
+	    @send, forceQueue oself::MSG_FOLDER_SET_PRIMARY_MONIKER();
+	}
+    }
+    pself->FOI_displayType = 0;
+    pself->FOI_buffer = 0;
+    pself->FOI_fileCount = 0;
+    pself->FOI_displayList = NIL;
+    pself->FOI_selectList = NIL;
+    pself->FOI_winBounds.P_x = 0;
+    pself->FOI_winBounds.P_y = 0;
+    if (pself->FOI_windowBlock) {
+	SaveNewFolder(oself);
+	pself = ObjDerefMeta(oself);
+    }
+    pself->FOI_folderState &= ~FOS_SCANNED;
+    return @callsuper();
 }

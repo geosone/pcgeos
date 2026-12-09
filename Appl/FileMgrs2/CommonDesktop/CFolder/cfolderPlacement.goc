@@ -1,0 +1,205 @@
+/*
+ * cfolderPlacement.goc -- where a folder's icons go (cfolderPlacement.asm):
+ * the positions of the large icon mode from and to the folder's dirinfo
+ * file "@DIRINFO (GeoManager)" (the shell library's format, 13bv),
+ * the icons laid out, the document as big as they need.
+ *
+ * The repositioning of dropped icons (FolderRepositionIcons,
+ * FolderRepositionSingleIcon, FolderObjectBringToTop) is NewDesk's;
+ * GeoManager lays its icons out itself, so they have no C.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+static const TCHAR dirinfoFilename[] = "@DIRINFO (GeoManager)";
+
+/* (FolderFindFilenameCB) a FolderChildCallback: TRUE if the record is
+ * the file named data */
+static Boolean
+FolderFindFilenameCB(byte *fb, FolderRecord *fr, void *data)
+{
+    (void) fb;
+    return LocalCmpStrings(fr->FR_name, data, 0) == 0;
+}
+
+/* (FolderSeeIfDirInfoFileExists) whether the folder has the dirinfo
+ * file (its buffer has all files, so no need to ask the disk) */
+static Boolean
+FolderSeeIfDirInfoFileExists(optr folder)
+{
+    return FolderSendToChildren(folder, FCT_ALL, FolderFindFilenameCB,
+				(void *) dirinfoFilename);
+}
+
+/* (FolderOpenDirInfo) the dirinfo file of the folder (the current
+ * directory) opened; TRUE (the asm's carry) if it is not read, not
+ * there or not to be opened */
+static Boolean
+FolderOpenDirInfo(optr folder, ShellDirInfo *di)
+{
+    word status;
+
+    if (UtilCheckReadDirInfo() || !FolderSeeIfDirInfoFileExists(folder)) {
+	return TRUE;
+    }
+    return ShellOpenDirInfo(dirinfoFilename, di, &status) != SDIR_OK;
+}
+
+/***********************************************************************
+ *		FolderLoadDirInfo
+ ***********************************************************************
+ * SYNOPSIS:	the display list built and, in the large icon mode, the
+ *		positions read from the dirinfo file of the current
+ *		directory (the folder's); a new layout asked for
+ ***********************************************************************/
+void
+FolderLoadDirInfo(optr folder)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    ShellDirInfo di;
+
+    pself->FOI_positionFlags &= ~(FIPF_POSITIONED | FIPF_DIRTY);
+    (void) BuildDisplayList(folder, TRUE);
+    pself = ObjDerefMeta(folder);
+    if ((pself->FOI_displayMode & FIDM_LICON) &&
+	!FolderOpenDirInfo(folder, &di)) {
+	pself = ObjDerefMeta(folder);
+	pself->FOI_positionFlags |= FIPF_POSITIONED;
+	(void) FolderSendToDisplayList(folder, FolderRecordLoadPosition,
+				       &di.SDI_array);
+	(void) ShellCloseDirInfo(&di);
+    }
+    pself = ObjDerefMeta(folder);
+    pself->FOI_positionFlags |= FIPF_RECALC;
+}
+
+/***********************************************************************
+ *		FolderPlaceUnpositionedIcons
+ ***********************************************************************
+ * SYNOPSIS:	the icons placed (GeoManager lays them all out)
+ ***********************************************************************/
+void
+FolderPlaceUnpositionedIcons(optr folder)
+{
+    FolderPlaceIconsGeoManagerStyle(folder);
+}
+
+/***********************************************************************
+ *		FolderSaveIconPositions	MSG_FOLDER_SAVE_ICON_POSITIONS
+ ***********************************************************************
+ * SYNOPSIS:	changed positions written to the dirinfo file; with no
+ *		positions, an old dirinfo file deleted
+ ***********************************************************************/
+@extern method FolderClass, MSG_FOLDER_SAVE_ICON_POSITIONS
+{
+    ShellDirInfo di;
+    word status;
+
+    if (!(pself->FOI_positionFlags & FIPF_POSITIONED)) {
+	if (FolderSeeIfDirInfoFileExists(oself) &&
+	    !@call oself::MSG_FOLDER_SET_CUR_PATH()) {
+	    (void) FileDelete(dirinfoFilename);
+	}
+	return;
+    }
+    if (!(pself->FOI_positionFlags & FIPF_DIRTY)) {
+	return;
+    }
+    pself->FOI_positionFlags &= ~FIPF_DIRTY;
+    if (@call oself::MSG_FOLDER_SET_CUR_PATH() || UtilCheckWriteDirInfo()) {
+	return;
+    }
+    if (ShellCreateDirInfo(dirinfoFilename, &di, &status) != SDIR_OK) {
+	return;
+    }
+    (void) FolderSendToDisplayList(oself, FolderRecordSavePosition,
+				   &di.SDI_array);
+    VMDirty(di.SDI_block);
+    (void) ShellCloseDirInfo(&di);
+}
+
+/***********************************************************************
+ *		FolderCalcIconAreaSize
+ ***********************************************************************
+ * SYNOPSIS:	where icons may go: as wide as the view, or the
+ *		document if that is wider; as high as the document
+ ***********************************************************************/
+void
+FolderCalcIconAreaSize(FolderInstance *pself, word *w, word *h)
+{
+    *w = pself->FOI_docBounds.P_x;
+    if ((sword) *w < pself->FOI_winBounds.P_x) {
+	*w = pself->FOI_winBounds.P_x;
+    }
+    *h = pself->FOI_docBounds.P_y;
+}
+
+/***********************************************************************
+ *		FolderCheckForIconInRect
+ ***********************************************************************
+ * SYNOPSIS:	whether an icon covers the middle or a corner of the
+ *		rectangle
+ ***********************************************************************/
+Boolean
+FolderCheckForIconInRect(FolderInstance *pself, byte *fb, sword left,
+			 sword top, sword right, sword bottom)
+{
+    word off, part;
+
+    return GetFolderObjectClicked(pself, fb, (left + right) >> 1,
+				  (top + bottom) >> 1, FALSE, &off, &part) ||
+	GetFolderObjectClicked(pself, fb, right, bottom, FALSE, &off,
+			       &part) ||
+	GetFolderObjectClicked(pself, fb, left, bottom, FALSE, &off,
+			       &part) ||
+	GetFolderObjectClicked(pself, fb, left, top, FALSE, &off, &part) ||
+	GetFolderObjectClicked(pself, fb, right, top, FALSE, &off, &part);
+}
+
+/* (FolderRecalcDocBoundsCB) a FolderChildCallback: data the Point of
+ * the right and bottom so far */
+static Boolean
+FolderRecalcDocBoundsCB(byte *fb, FolderRecord *fr, void *data)
+{
+    Point *p = data;
+
+    (void) fb;
+    if (!(fr->FR_state & FRSF_UNPOSITIONED)) {
+	if (p->P_x < fr->FR_boundBox.R_right) {
+	    p->P_x = fr->FR_boundBox.R_right;
+	}
+	if (p->P_y < fr->FR_boundBox.R_bottom) {
+	    p->P_y = fr->FR_boundBox.R_bottom;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FolderRecalcDocBounds
+ ***********************************************************************
+ * SYNOPSIS:	the document as big as the positioned icons need (at
+ *		least 1 by 1); the view told if that changed
+ ***********************************************************************/
+void
+FolderRecalcDocBounds(optr folder)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    Point old = pself->FOI_docBounds, p = {0, 0};
+
+    (void) FolderSendToDisplayList(folder, FolderRecalcDocBoundsCB, &p);
+    if (!p.P_x) {
+	p.P_x = 1;
+    }
+    if (!p.P_y) {
+	p.P_y = 1;
+    }
+    @call folder::MSG_FOLDER_SET_DOC_BOUNDS(p.P_x, p.P_y);
+    pself = ObjDerefMeta(folder);
+    p = pself->FOI_docBounds;
+    if (p.P_x != old.P_x || p.P_y != old.P_y) {
+	pself->FOI_anchor.P_x = -1;	/* no anchor */
+	@call FolderViewOf(pself->FOI_windowBlock)::
+	    MSG_GEN_VIEW_SET_DOC_BOUNDS(p.P_y, p.P_x, 0, 0);
+    }
+}

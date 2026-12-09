@@ -50,6 +50,14 @@ set(_manager_goc
     ${_cd}/CDeskDisplay/cdeskdisplayToolArea.goc
     ${_cd}/CDeskDisplay/cdeskdisplayTool.goc
     ${_cd}/CFolder/cfolderCode.goc
+    ${_cd}/CFolder/cfolderRecord.goc
+    ${_cd}/CFolder/cfolderEC.goc
+    ${_cd}/CFolder/cfolderIcon.goc
+    ${_cd}/CFolder/cfolderCursor.goc
+    ${_cd}/CFolder/cfolderUtils.goc
+    ${_cd}/CFolder/cfolderDisplay.goc
+    ${_cd}/CFolder/cfolderPlacement.goc
+    ${_cd}/CFolder/cfolderActionObscure.goc
     ${_cd}/CDeskVis/cdeskvisClass.goc
     ${_cd}/CTool/ctoolProcess.goc
     ${_cd}/CTool/ctoolToolMgr.goc

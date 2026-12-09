@@ -1,0 +1,165 @@
+/*
+ * cfolderRecord.goc -- the FolderRecords of a folder's buffer
+ * (cfolderRecord.asm): the path of a record, going through the records
+ * of a list, locking the buffer.
+ *
+ * The asm passed the callbacks of FolderSendToChildren their record in
+ * ds:di and cx, dx, bp through; here they get the locked buffer, the
+ * record and a pointer to what the caller passes (Port32/ABI.md 13bw).
+ */
+@include "cdesktopInt.goh"
+
+/***********************************************************************
+ *		BuildOpenFilePathname
+ ***********************************************************************
+ * SYNOPSIS:	the complete path of a record of the folder into
+ *		pathBuffer, its disk into openFileDiskHandle
+ ***********************************************************************/
+void
+BuildOpenFilePathname(optr folder, const FolderRecord *fr)
+{
+    GenFilePath *gfp;
+
+    openFileDiskHandle = Folder_GetDiskAndPath(folder, &gfp);
+    CopyNullTermString(CopyNullSlashString(pathBuffer, gfp->GFP_path),
+		       fr->FR_name);
+}
+
+/***********************************************************************
+ *		FolderSendToDisplayList
+ ***********************************************************************
+ * SYNOPSIS:	the callback for each record of the display list
+ * RETURN:	TRUE if a callback stopped it
+ ***********************************************************************/
+Boolean
+FolderSendToDisplayList(optr folder, FolderChildCallback *cb, void *data)
+{
+    return FolderSendToChildren(folder, FCT_DISPLAY_LIST, cb, data);
+}
+
+/* the next record after off of the display list with FRSF_UNPOSITIONED
+ * set (want) or clear: NIL if none */
+static word
+FolderGetNextPositioning(byte *fb, word off, Boolean want)
+{
+    for (;;) {
+	off = FOLDER_RECORD(fb, off)->FR_displayNext;
+	if (off == NIL) {
+	    return NIL;
+	}
+	if (((FOLDER_RECORD(fb, off)->FR_state & FRSF_UNPOSITIONED) != 0) ==
+	    want) {
+	    return off;
+	}
+    }
+}
+
+/* the first record of the list: NIL if none */
+static word
+FolderGetFirstChild(FolderInstance *pself, byte *fb, FolderChildType type)
+{
+    word off;
+
+    switch (type) {
+    case FCT_ALL:
+	return pself->FOI_fileCount ? FOLDER_BUFFER_FIRST : NIL;
+    case FCT_DISPLAY_LIST:
+	return pself->FOI_displayList;
+    case FCT_SELECTED:
+	return pself->FOI_selectList;
+    case FCT_POSITIONED:
+    case FCT_UNPOSITIONED:
+	off = pself->FOI_displayList;
+	if (off == NIL ||
+	    ((FOLDER_RECORD(fb, off)->FR_state & FRSF_UNPOSITIONED) != 0) ==
+	    (type == FCT_UNPOSITIONED)) {
+	    return off;
+	}
+	return FolderGetNextPositioning(fb, off, type == FCT_UNPOSITIONED);
+    default:
+	EC_ERROR(DESKTOP_FATAL_ERROR);
+	return NIL;
+    }
+}
+
+/* the next record of the list after off: NIL if none */
+static word
+FolderGetNextChild(byte *fb, word off, FolderChildType type, word *count)
+{
+    switch (type) {
+    case FCT_ALL:
+	return --*count ? off + sizeof(FolderRecord) : NIL;
+    case FCT_DISPLAY_LIST:
+	return FOLDER_RECORD(fb, off)->FR_displayNext;
+    case FCT_SELECTED:
+	return FOLDER_RECORD(fb, off)->FR_selectNext;
+    case FCT_POSITIONED:
+    case FCT_UNPOSITIONED:
+	return FolderGetNextPositioning(fb, off, type == FCT_UNPOSITIONED);
+    default:
+	EC_ERROR(DESKTOP_FATAL_ERROR);
+	return NIL;
+    }
+}
+
+/***********************************************************************
+ *		FolderSendToChildren
+ ***********************************************************************
+ * SYNOPSIS:	the callback for each record of the list given (the
+ *		asm's FCT_ALL called it once for an empty buffer)
+ * RETURN:	TRUE if a callback stopped it
+ ***********************************************************************/
+Boolean
+FolderSendToChildren(optr folder, FolderChildType type,
+		     FolderChildCallback *cb, void *data)
+{
+    FolderInstance *pself = ObjDerefMeta(folder);
+    Boolean stopped = FALSE;
+    byte *fb;
+    word off, count;
+
+    fb = FolderLockBuffer(pself);
+    if (!fb) {
+	return FALSE;
+    }
+    count = pself->FOI_fileCount;
+    for (off = FolderGetFirstChild(pself, fb, type); off != NIL;
+	 off = FolderGetNextChild(fb, off, type, &count)) {
+	if (cb(fb, FOLDER_RECORD(fb, off), data)) {
+	    stopped = TRUE;
+	    break;
+	}
+    }
+    FolderUnlockBuffer(ObjDerefMeta(folder));
+    return stopped;
+}
+
+/***********************************************************************
+ *		FolderLockBuffer
+ ***********************************************************************
+ * SYNOPSIS:	the folder's buffer of FolderRecords locked
+ * RETURN:	NULL if it has none
+ ***********************************************************************/
+byte *
+FolderLockBuffer(FolderInstance *pself)
+{
+    byte *fb;
+
+    if (!pself->FOI_buffer) {
+	return NULL;
+    }
+    fb = MemLock(pself->FOI_buffer);
+    ECCheckFolderBufferHeader(pself, fb);
+    return fb;
+}
+
+/***********************************************************************
+ *		FolderUnlockBuffer
+ ***********************************************************************/
+void
+FolderUnlockBuffer(FolderInstance *pself)
+{
+    if (pself->FOI_buffer) {
+	MemUnlock(pself->FOI_buffer);
+    }
+}
