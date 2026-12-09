@@ -1,0 +1,223 @@
+/*
+ * ctoolToolMgr.goc -- the Tools menu (ctoolToolMgr.asm): the tool
+ * libraries of SYSTEM\FILEMGR (token FMTL) loaded at the spec build,
+ * a trigger per tool, the tool's routine called on the process thread.
+ */
+@include "cdesktopInt.goh"
+#include <library.h>
+#include <fileEnum.h>
+
+/* (GenInstantiateIgnoreDirty: the UI's own routine, not exported to
+ * Port32 applications) a new object whose chunk is never dirty */
+static optr
+InstantiateIgnoreDirty(MemHandle block, ClassStruct *class)
+{
+    optr o = ObjInstantiate(block, class);
+
+    (void) ObjLockObjBlock(block);
+    ObjSetFlags(o, OCF_IGNORE_DIRTY, 0);
+    MemUnlock(block);
+    return o;
+}
+
+/* the manager on or off the application's active list */
+static void
+TMMangleActiveList(optr tm, Boolean add)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (add) {
+	(void) @call app::MSG_META_GCN_LIST_ADD(tm, MGCNLT_ACTIVE_LIST,
+						MANUFACTURER_ID_GEOWORKS);
+    } else {
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(tm, MGCNLT_ACTIVE_LIST,
+						   MANUFACTURER_ID_GEOWORKS);
+    }
+}
+
+/* a trigger for a tool of a library, added last, usable */
+static void
+TMProcessTool(optr tm, const FMToolStruct *ts, word library, word number)
+{
+    ToolTriggerSetupArgs args;
+    optr tt;
+    ToolManagerInstance *pself;
+
+    tt = InstantiateIgnoreDirty(OptrToHandle(tm), &ToolTriggerClass);
+    args.TTSA_toolStruct = ts;
+    args.TTSA_library = library;
+    args.TTSA_number = number;
+    @call tt::MSG_TT_SETUP(&args);
+    @call tm::MSG_GEN_ADD_CHILD(tt, CCO_LAST);
+    pself = ObjDerefGen(tm);
+    @call tt::MSG_TT_SET_FILE_SELECTION_STATE(pself->TMI_selectState);
+    @call tt::MSG_GEN_SET_USABLE(VUM_MANUAL);
+}
+
+/* a library loaded and kept in the array, its tools added; dropped
+ * from the array if it does not load */
+static void
+TMProcessLibrary(optr tm, optr array, const FileLongName name)
+{
+    ToolLibrary *tl;
+    word index = ChunkArrayGetCount(array);
+    GeodeHandle lib;
+    GeodeLoadError err;
+    FMFetchToolsProc *fetch;
+    FMToolStruct *table = NULL;
+    word n, i;
+
+    tl = ChunkArrayAppend(array, 0);
+    memcpy(tl->TL_name, name, sizeof(FileLongName));
+    lib = GeodeUseLibrary(name, FMTOOL_PROTO_MAJOR, FMTOOL_PROTO_MINOR,
+			  &err);
+    if (!lib) {
+	ChunkArrayDelete(array, ChunkArrayElementToPtr(array, index, NULL));
+	return;
+    }
+    tl = ChunkArrayElementToPtr(array, index, NULL);
+    tl->TL_handle = lib;
+    fetch = (FMFetchToolsProc *) ProcGetLibraryEntry(lib, FMTF_FETCH_TOOLS);
+    n = fetch ? fetch(&table) : 0;
+    EC_ERROR_IF(n == 0, IMPORTED_TOOL_LIBRARY_PROVIDES_NO_TOOLS);
+    for (i = 0; i < n; i++) {
+	TMProcessTool(tm, &table[i], index, i);
+    }
+}
+
+/***********************************************************************
+ *		TMSpecBuild	MSG_SPEC_BUILD
+ ***********************************************************************
+ * SYNOPSIS:	the tool libraries found and their tools added; on the
+ *		active list (to free them at detach)
+ ***********************************************************************/
+@extern method ToolManagerClass, MSG_SPEC_BUILD
+{
+    static const GeodeToken toolToken = { { 'F', 'M', 'T', 'L' }, 0 };
+    FileExtAttrDesc match[2];
+    FileEnumParams params;
+    MemHandle block = 0;
+    word count, noFit, i;
+    FileLongName *names;
+    optr array = ConstructOptr(OptrToHandle(oself), pself->TMI_tools);
+
+    FilePushDir();
+    if (FileSetCurrentPath(SP_SYSTEM, _TEXT("\\FILEMGR"))) {
+	memset(match, 0, sizeof(match));
+	match[0].FEAD_attr = FEA_TOKEN;
+	match[0].FEAD_value = (void *) toolToken.GT_chars;
+	match[0].FEAD_size = sizeof(toolToken.GT_chars);
+	match[1].FEAD_attr = FEA_END_OF_LIST;
+	memset(&params, 0, sizeof(params));
+	params.FEP_searchFlags = FESF_GEOS_EXECS;
+	params.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME;
+	params.FEP_returnSize = sizeof(FileLongName);
+	params.FEP_matchAttrs = match;
+	params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+	count = FileEnum(&params, &block, &noFit);
+	if (block && count) {
+	    names = MemLock(block);
+	    for (i = 0; i < count; i++) {
+		TMProcessLibrary(oself, array, names[i]);
+	    }
+	}
+	if (block) {
+	    MemFree(block);
+	}
+    }
+    FilePopDir();
+    TMMangleActiveList(oself, TRUE);
+    @callsuper();
+}
+
+@extern method ToolManagerClass, MSG_TM_SET_FILE_SELECTION_STATE
+{
+    word i;
+    optr child;
+
+    pself->TMI_selectState = selected;
+    for (i = 0; ; i++) {
+	child = @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (!child) {
+	    break;
+	}
+	@call child::MSG_TT_SET_FILE_SELECTION_STATE(selected);
+    }
+}
+
+/***********************************************************************
+ *	TMActivateToolOnProcessThread	MSG_TM_ACTIVATE_TOOL_ON_PROCESS_THREAD
+ ***********************************************************************/
+@extern method ToolManagerClass, MSG_TM_ACTIVATE_TOOL_ON_PROCESS_THREAD
+{
+    ToolLibrary *tl;
+    optr array = ConstructOptr(OptrToHandle(oself), pself->TMI_tools);
+
+    tl = ChunkArrayElementToPtr(array, library, NULL);
+    @send, forceQueue process::MSG_DESKTOP_CALL_TOOL_LIBRARY(tl->TL_handle,
+						routine, tool, routine);
+}
+
+/* the libraries freed (still listed, to rebuild) */
+static void
+TMFreeLibraries(optr array)
+{
+    word i, n = ChunkArrayGetCount(array);
+    ToolLibrary *tl;
+    GeodeHandle lib;
+
+    for (i = 0; i < n; i++) {
+	tl = ChunkArrayElementToPtr(array, i, NULL);
+	lib = tl->TL_handle;
+	tl->TL_handle = 0;
+	if (lib) {
+	    GeodeFreeLibrary(lib);
+	}
+    }
+}
+
+/***********************************************************************
+ *		TMDetach	MSG_META_DETACH
+ ***********************************************************************/
+@extern method ToolManagerClass, MSG_META_DETACH
+{
+    TMFreeLibraries(ConstructOptr(OptrToHandle(oself), pself->TMI_tools));
+    TMMangleActiveList(oself, FALSE);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ToolManagerRebuild	MSG_TM_REBUILD
+ ***********************************************************************
+ * SYNOPSIS:	the libraries freed, the triggers destroyed, the menu
+ *		built anew (not usable, usable)
+ ***********************************************************************/
+@extern method ToolManagerClass, MSG_TM_REBUILD
+{
+    word i;
+    optr child;
+
+    TMFreeLibraries(ConstructOptr(OptrToHandle(oself), pself->TMI_tools));
+    for (i = 0; ; i++) {
+	child = @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (!child) {
+	    break;
+	}
+	@send child::MSG_GEN_DESTROY(VUM_DELAYED_VIA_UI_QUEUE, 0);
+    }
+    @call oself::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @call oself::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *	ToolManagerRebuildIfOnDisk	MSG_TM_REBUILD_IF_ON_DISK
+ ***********************************************************************
+ * SYNOPSIS:	rebuilt if a library's file is kept open on a disk going
+ *		away.  Port32: libraries are host files loaded whole,
+ *		none keeps its file open on a removable disk, so there
+ *		is nothing to rebuild.
+ ***********************************************************************/
+@extern method ToolManagerClass, MSG_TM_REBUILD_IF_ON_DISK
+{
+    (void) pself; (void) oself; (void) disk;
+}

@@ -1,0 +1,227 @@
+/*
+ * cshobjMoveCopy.goc -- moving, copying and throwing away through a
+ * shell object (cshobjMoveCopy.asm): the files of an FQT block to the
+ * current directory, each by the dummy object of its type, unless the
+ * source and destination conflict.
+ */
+@include "cdesktopInt.goh"
+
+/***********************************************************************
+ *		CheckSrcDestConflict
+ ***********************************************************************
+ * SYNOPSIS:	the files' directory against the current one (the
+ *		destination): thrown away from the wastebasket, the same
+ *		directory, or one inside the other; then the component
+ *		in the deeper one that is the conflicting file goes to
+ *		evilName, with the error for it in *evilError
+ * RETURN:	0 or the error that stops the whole operation
+ ***********************************************************************/
+static word
+CheckSrcDestConflict(const FileQuickTransferHeader *fqt,
+		     FileOperationProgressTypes fopt, TCHAR *evilName,
+		     word *evilError)
+{
+    TCHAR path1[PATH_BUFFER_SIZE], path2[PATH_BUFFER_SIZE];
+    TCHAR *p, *s, *d;
+    DiskHandle srcDisk, destDisk;
+    word len1, len2, n, i;
+
+    evilName[0] = 0;
+    if (fopt == FOPT_THROW_AWAY &&
+	IsThisInTheWastebasket(fqt->FQTH_pathname,
+			       fqt->FQTH_diskHandle) != WB_NOT) {
+	return ERROR_THROW_AWAY_FILE_IN_WB;
+    }
+    /* (FLOPPY_BASED_DOCUMENTS is FALSE but for DWP) */
+    p = path1;
+    srcDisk = FileConstructActualPath(&p, sizeof(path1),
+				      fqt->FQTH_diskHandle,
+				      fqt->FQTH_pathname, FALSE);
+    if (!srcDisk) {
+	return 0;			/* (the asm's error: no conflict) */
+    }
+    p = path2;
+    destDisk = FileConstructActualPath(&p, sizeof(path2), 0, _TEXT("."),
+				       FALSE);
+    if (!destDisk || destDisk != srcDisk) {
+	return 0;			/* different disks */
+    }
+    *evilError = ERROR_COPY_MOVE_TO_CHILD;
+    len2 = strlen(path2);
+    len1 = strlen(path1);
+    n = len1;
+    if (len2 < len1) {
+	*evilError = ERROR_REPLACE_PARENT;
+	n = len2;
+    }
+    for (i = 0; i < n; i++) {
+	if (path1[i] != path2[i]) {
+	    return 0;			/* not related */
+	}
+    }
+    s = path1 + n;
+    if (*s == 0) {
+	s = path2 + n;			/* the source ran out first */
+	if (*s == 0) {
+	    return ERROR_SAME_FILE;
+	}
+    }
+    if (*s == C_BACKSLASH) {
+	s++;
+    } else if (s[-1] != C_BACKSLASH) {
+	return 0;			/* only a common prefix */
+    }
+    /* the first component below the shallower path */
+    d = evilName;
+    while (*s && *s != C_BACKSLASH && d < evilName + FILE_LONGNAME_LENGTH) {
+	*d++ = *s++;
+    }
+    *d = 0;
+    return 0;
+}
+
+/***********************************************************************
+ *		ShellObjectMoveCopyThrowAway
+ ***********************************************************************
+ * SYNOPSIS:	each file of the block to the dummy object of its type
+ *		with the entry message; the errors reported, the
+ *		operation going on where the asm went on
+ ***********************************************************************/
+static void
+ShellObjectMoveCopyThrowAway(FileQuickTransferHeader *fqt, Message msg,
+			     FileOperationProgressTypes fopt)
+{
+    FileLongName evilName;
+    word evilError = 0, error, ans, n;
+    FileOperationInfoEntry *foie;
+    optr dummy;
+    Boolean reported;
+
+    howToHandleRemoteFiles = RFBT_NOT_DETERMINED;
+    SuspendFolders(fqt);
+    SetFileOpProgressBox(fopt);
+    error = CheckSrcDestConflict(fqt, fopt, evilName, &evilError);
+    if (error) {
+	if (fopt == FOPT_THROW_AWAY && error == ERROR_SAME_FILE) {
+	    error = ERROR_THROW_AWAY_FILE_IN_WB;
+	}
+	fqt->FQTH_numFiles = 0;		/* the whole operation killed */
+	(void) DesktopOKErrorReported(error, &reported);
+	if (reported) {
+	    UnsuspendFolders(fqt);
+	    return;
+	}
+    }
+    foie = (FileOperationInfoEntry *) (fqt + 1);
+    for (n = fqt->FQTH_numFiles; n; n--, foie++) {
+	PrepFilenameForError(foie);
+	if (evilName[0] && !CompareString(foie->FOIE_name, evilName)) {
+	    error = evilError;
+	} else {
+	    dummy = UtilGetDummyFromTable(foie->FOIE_info);
+	    error = @call dummy::{MSG_SHELL_OBJECT_MOVE_ENTRY}msg(fqt, foie);
+	}
+	if (error) {
+	    if (error == YESNO_CANCEL) {
+		break;
+	    }
+	    if (error == ERROR_PATH_TOO_LONG) {
+		error = usingWastebasket ? ERROR_THROW_AWAY_DEST_PATH_TOO_LONG
+					 : ERROR_COPY_DEST_PATH_TOO_LONG;
+	    }
+	    ans = DesktopOKErrorReported(error, &reported);
+	    if (reported) {
+		recurErrorFlag = 0;
+		if (ans == DESK_DB_DETACH) {
+		    UnsuspendFolders(fqt);
+		    return;		/* detaching: no update */
+		}
+		if (ans != YESNO_NO && ans != ERROR_DIRECTORY_NOT_EMPTY &&
+		    ans != ERROR_COPY_MOVE_TO_CHILD &&
+		    ans != ERROR_REPLACE_PARENT && ans != ERROR_FILE_IN_USE &&
+		    ans != ERROR_ACCESS_DENIED &&
+		    ans != ERROR_SHARING_VIOLATION) {
+		    break;
+		}
+	    }
+	}
+	recurErrorFlag = 0;
+    }
+    UpdateMarkedWindows();
+    UnsuspendFolders(fqt);
+}
+
+@extern method ShellObjectClass, MSG_SHELL_OBJECT_MOVE
+{
+    (void) pself; (void) oself;
+    ShellObjectMoveCopyThrowAway(fqt, MSG_SHELL_OBJECT_MOVE_ENTRY,
+				 FOPT_MOVE);
+}
+
+@extern method ShellObjectClass, MSG_SHELL_OBJECT_COPY
+{
+    (void) pself; (void) oself;
+    ShellObjectMoveCopyThrowAway(fqt, MSG_SHELL_OBJECT_COPY_ENTRY,
+				 FOPT_COPY);
+}
+
+@extern method ShellObjectClass, MSG_SHELL_OBJECT_THROW_AWAY
+{
+    (void) pself; (void) oself;
+    if (VerifyMenuDeleteThrowAway(MSG_FM_START_THROW_AWAY)) {
+	return;
+    }
+    ShellObjectMoveCopyThrowAway(fqt, MSG_SHELL_OBJECT_THROW_AWAY_ENTRY,
+				 FOPT_THROW_AWAY);
+}
+
+/* the operation if the object allows it, else the error box (and on) */
+static word
+ShellObjectMoveCopyEntryCommon(ShellObjectInstance *pself, word error,
+			       ShellObjectAttrs need,
+			       FileQuickTransferHeader *fqt,
+			       FileOperationInfoEntry *entry,
+			       FolderWindowUpdateFlags strategy)
+{
+    if (!(pself->SOI_attrs & need)) {
+	(void) DesktopOKError(error);
+	return 0;
+    }
+    return CopyMoveFileToDir(fqt, entry, strategy);
+}
+
+@extern method ShellObjectClass, MSG_SHELL_OBJECT_MOVE_ENTRY
+{
+    (void) oself;
+    return ShellObjectMoveCopyEntryCommon(pself, ERROR_CANNOT_MOVE,
+			SOA_MOVABLE, fqt, entry, MOVE_UPDATE_STRATEGY);
+}
+
+@extern method ShellObjectClass, MSG_SHELL_OBJECT_COPY_ENTRY
+{
+    (void) oself;
+    return ShellObjectMoveCopyEntryCommon(pself, ERROR_CANNOT_COPY,
+			SOA_COPYABLE, fqt, entry, COPY_UPDATE_STRATEGY);
+}
+
+/***********************************************************************
+ *	ShellObjectThrowAwayEntry	MSG_SHELL_OBJECT_THROW_AWAY_ENTRY
+ ***********************************************************************
+ * SYNOPSIS:	moved to the wastebasket, or deleted for an object that
+ *		forces it (in the files' directory)
+ ***********************************************************************/
+@extern method ShellObjectClass, MSG_SHELL_OBJECT_THROW_AWAY_ENTRY
+{
+    word ret;
+
+    if (pself->SOI_attrs & SOA_FORCE_DELETE) {
+	FilePushDir();
+	(void) ShellObjectChangeToFileQuickTransferDir(fqt);
+	ret = @call oself::MSG_SHELL_OBJECT_DELETE_ENTRY(fqt, entry);
+	FilePopDir();
+	/* (the delete's carry: stop; as a move's cancel) */
+	return ret ? YESNO_CANCEL : 0;
+    }
+    return ShellObjectMoveCopyEntryCommon(pself, ERROR_CANNOT_MOVE,
+			SOA_MOVABLE, fqt, entry, MOVE_UPDATE_STRATEGY);
+}

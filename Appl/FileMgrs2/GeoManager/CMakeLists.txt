@@ -50,6 +50,15 @@ set(_manager_goc
     ${_cd}/CDeskDisplay/cdeskdisplayToolArea.goc
     ${_cd}/CDeskDisplay/cdeskdisplayTool.goc
     ${_cd}/CFolder/cfolderCode.goc
+    ${_cd}/CDeskVis/cdeskvisClass.goc
+    ${_cd}/CTool/ctoolProcess.goc
+    ${_cd}/CTool/ctoolToolMgr.goc
+    ${_cd}/CTool/ctoolToolTrigger.goc
+    ${_cd}/CShObj/cshobjDelete.goc
+    ${_cd}/CShObj/cshobjMoveCopy.goc
+    ${_cd}/CShObj/cshobjOpen.goc
+    ${_cd}/CShObj/cshobjReceive.goc
+    ${_cd}/CShObj/cshobjUtils.goc
     ${_cd}/CUtil/cutilCommon.goc
     ${_cd}/CUtil/cutilUtil.goc
     ${_cd}/CUtil/cutilError.goc
