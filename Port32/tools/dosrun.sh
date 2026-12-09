@@ -24,6 +24,12 @@
 # to the DOS disk as D1, D2 ... and the program gets that DOS path; its
 # files need DOS 8.3 names.
 #
+# DOSRUN_TREE=<dir> (qemu-hd only): a whole tree, as a GEOS top, goes
+# to D:\TREE; PROGRAM is then the name of a program in it, which runs
+# with D:\TREE as the current directory; afterwards the tree on the disk
+# is copied back over <dir> (what the program wrote).  The disk is made
+# big enough.  DOSRUN_MEM: the megabytes of the machine (default 32).
+#
 # DOSRUN_ENGINE=qemu-hd|qemu|dosbox forces one, DOSRUN_QEMU_ACCEL=kvm|tcg the qemu
 # accelerator.  DOSRUN_TIMEOUT (seconds, default
 # 120).  No DOS files are part of this repository; bring your own image.
@@ -50,7 +56,12 @@ write_batch() {
         printf '@echo off\r\n'
         # DOS/32A: no warning 9004 when no mouse driver is loaded
         printf 'set DOS32A=/NOWARN:9004\r\n'
-        printf '%sT.EXE %s > %sOUT.TXT\r\n' "$p" "$ARGS" "$p"
+        if [ -n "${DOSRUN_TREE:-}" ]; then
+            printf 'D:\r\ncd \\TREE\r\n%s %s > %sOUT.TXT\r\n' \
+                "$prog_name" "$ARGS" "$p"
+        else
+            printf '%sT.EXE %s > %sOUT.TXT\r\n' "$p" "$ARGS" "$p"
+        fi
         i=255
         while [ $i -ge 1 ]; do
             printf 'if errorlevel %d goto e%d\r\n' $i $i
@@ -84,6 +95,11 @@ map_args() {
 }
 ORIG_ARGS="$*"
 ARGS="$*"
+prog_name=$(basename "$prog" | tr a-z A-Z)
+if [ -n "${DOSRUN_TREE:-}" ]; then
+    [ -d "$DOSRUN_TREE" ] || { echo "dosrun: no tree $DOSRUN_TREE" >&2; exit 2; }
+    [ "$engine" = qemu-hd ] || { echo "dosrun: DOSRUN_TREE needs qemu-hd" >&2; exit 2; }
+fi
 
 case $engine in
 dosbox)
@@ -104,14 +120,24 @@ qemu-hd)
     done
     export MTOOLS_SKIP_CHECK=1
     x="$work/x.img"
-    truncate -s 32M "$x"
+    size=32
+    if [ -n "${DOSRUN_TREE:-}" ]; then
+        size=$(( $(du -sm "$DOSRUN_TREE" | cut -f1) * 2 + 32 ))
+    fi
+    truncate -s ${size}M "$x"
     printf 'label: dos\nstart=63, type=6\n' | sfdisk -q "$x"
     mkfs.fat -F 16 -n DOSRUN --offset 63 -h 63 "$x" >/dev/null
     printf '\260\000\346\364\353\376' > "$work/QEXIT.COM"
     map_args 'D:\'
     write_batch 'D:\QEXIT.COM' 'D:\' > "$work/RUN.BAT"
-    cp "$prog" "$work/T.EXE"
-    mcopy -i "$x@@32256" "$work/T.EXE" "$work/QEXIT.COM" "$work/RUN.BAT" ::
+    if [ -n "${DOSRUN_TREE:-}" ]; then
+        mcopy -i "$x@@32256" "$work/QEXIT.COM" "$work/RUN.BAT" ::
+        mmd -i "$x@@32256" ::TREE
+        mcopy -s -i "$x@@32256" "$DOSRUN_TREE"/* ::TREE
+    else
+        cp "$prog" "$work/T.EXE"
+        mcopy -i "$x@@32256" "$work/T.EXE" "$work/QEXIT.COM" "$work/RUN.BAT" ::
+    fi
     for d in $dirs; do
         mcopy -s -i "$x@@32256" "$d" ::
     done
@@ -121,13 +147,18 @@ qemu-hd)
         [ -w /dev/kvm ] && accel=kvm
     fi
     timeout "${DOSRUN_TIMEOUT:-120}" qemu-system-i386 -accel "$accel" \
-        -m 32 -display none -monitor none -serial none -parallel none \
+        -m "${DOSRUN_MEM:-32}" -display none -monitor none -serial none \
+        -parallel none \
         -drive "file=$base,if=ide,index=0,format=raw,snapshot=on" \
         -drive "file=$x,if=ide,index=1,format=raw" -boot c -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
         > "$work/engine.log" 2>&1 || true
     mcopy -i "$x@@32256" ::OUT.TXT "$work/OUT.TXT" 2>/dev/null || true
     mcopy -i "$x@@32256" ::RC.TXT "$work/RC.TXT" 2>/dev/null || true
+    if [ -n "${DOSRUN_TREE:-}" ]; then
+        mcopy -s -o -n -i "$x@@32256" '::TREE/*' "$DOSRUN_TREE"/ \
+            2>/dev/null || true
+    fi
     out="$work/OUT.TXT"; rc="$work/RC.TXT"
     ;;
 qemu)

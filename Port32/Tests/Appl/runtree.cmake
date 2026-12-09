@@ -2,7 +2,11 @@
 # run tree TOP booted by its program geos.
 #
 #   cmake -DTOP=<run tree> -DRTCHECK=<rtcheck.geo> [-DEMULATOR=<prog;args>]
-#         -P runtree.cmake
+#         [-DDOSTREE=ON] -P runtree.cmake
+#
+# DOSTREE (dos32): EMULATOR is Port32/tools/dosrun.sh, which copies the
+# whole tree to a DOS disk, runs geos.exe in it and copies it back
+# (DOSRUN_TREE).
 #
 # The tree's geos.ini becomes tree.ini, the second init file of a
 # geos.ini that adds rtcheck to "[ui] execOnStartup" (a merged list,
@@ -24,22 +28,34 @@ string(CONCAT ini "[paths]\r\nini = tree.ini\r\n"
        "[spool]\r\nhostPrinters = false\r\n")
 file(WRITE ${TOP}/geos.ini "${ini}")
 file(COPY ${RTCHECK} DESTINATION ${TOP}/WORLD)
-file(REMOVE ${TOP}/DOCUMENT/rtcheck.txt ${TOP}/GEOS_ACT.IVE)
+# (DOS names it RTCHECK.TXT; the tree copied back from a DOS disk has
+# its DOS names, CLIPBOAR.000 ...)
+file(REMOVE ${TOP}/DOCUMENT/rtcheck.txt ${TOP}/DOCUMENT/RTCHECK.TXT
+     ${TOP}/GEOS_ACT.IVE)
 file(GLOB state ${TOP}/PRIVDATA/STATE/*)
 if(state)
   file(REMOVE ${state})
 endif()
 
-execute_process(COMMAND ${EMULATOR} ${TOP}/geos
+set(prog ${TOP}/geos)
+if(DOSTREE)
+  set(prog ${TOP}/geos.exe)
+  set(ENV{DOSRUN_TREE} ${TOP})
+  set(ENV{DOSRUN_MEM} 64)
+  set(ENV{DOSRUN_TIMEOUT} 280)
+endif()
+execute_process(COMMAND ${EMULATOR} ${prog}
                 WORKING_DIRECTORY ${TOP}
                 RESULT_VARIABLE rc
                 OUTPUT_VARIABLE out ERROR_VARIABLE out
                 TIMEOUT 300)
 message("geos: ${rc}\n${out}")
 set(result "")
-if(EXISTS ${TOP}/DOCUMENT/rtcheck.txt)
-  file(READ ${TOP}/DOCUMENT/rtcheck.txt result)
-endif()
+foreach(f rtcheck.txt RTCHECK.TXT)
+  if(EXISTS ${TOP}/DOCUMENT/${f})
+    file(READ ${TOP}/DOCUMENT/${f} result)
+  endif()
+endforeach()
 message("rtcheck.txt:\n${result}")
 set(fail "")
 string(REPLACE "\r" "" result "\n${result}")

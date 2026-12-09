@@ -11502,10 +11502,13 @@ its top. It is made by the install step of the build:
   mouse and keyboard drivers, writes `DOCUMENT/rtcheck.txt` and shuts
   GEOS down (`SST_CLEAN`); `geos` must exit with 0 and the file must have
   every check at 1.
-- **Not yet:** a tree for
-  dos32 (DJGPP: `geos.exe` and the DXE geodes install the same way, but
-  no test boots one in DOS) and the 8.3 layout for a DOS disk
-  (`Port32/tools/geostree.py todos`); a desktop (GeoManager) as the
+- **dos32.** The DJGPP build installs the same tree (`geos.exe`, the
+  DXE geodes); its names are DOS names already. `runtree.boot` copies it
+  to a DOS disk (`Port32/tools/dosrun.sh` with `DOSRUN_TREE`: the tree
+  to `D:\TREE`, `geos.exe` run there, the tree copied back) and boots
+  it in DOS in qemu, on the null surface (no VESA yet), with the same
+  checks; rtcheck's file comes back as `RTCHECK.TXT`.
+- **Not yet:** VESA output for the dos32 tree; a desktop (GeoManager) as the
   default launcher; help files and templates of the product.
 
 ## 13bt. GeoDraw (`Appl/GeoDraw`)

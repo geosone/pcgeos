@@ -34,11 +34,18 @@ endif()
 # with its geos.ini, which runtree.cmake layers under a geos.ini that
 # adds rtcheck (../Geode) to "[ui] execOnStartup": everything loaded
 # from the files of the tree.  On Linux, with a screen of its own where
-# the display is X11 (else on the null surface of ghal_display).
-if(GEOS_HOST STREQUAL "linux")
+# the display is X11 (else on the null surface of ghal_display).  On
+# dos32 (DJGPP: geos.exe, the DXE geodes) the tree goes to a DOS disk
+# and geos.exe runs in it in DOS (Port32/tools/dosrun.sh, DOSRUN_TREE),
+# on the null surface.
+if(GEOS_HOST STREQUAL "linux" OR GEOS_HOST STREQUAL "dos32")
   set(_xserver)
   if(GEOS_TEST_XSERVER)
     set(_xserver ${PROJECT_SOURCE_DIR}/Port32/tools/geos-xserver.sh)
+  endif()
+  set(_dostree OFF)
+  if(GEOS_HOST STREQUAL "dos32")
+    set(_dostree ON)
   endif()
   add_test(NAME runtree.install
            COMMAND ${CMAKE_COMMAND} --install ${CMAKE_BINARY_DIR}
@@ -48,6 +55,7 @@ if(GEOS_HOST STREQUAL "linux")
            COMMAND ${_xserver} ${CMAKE_COMMAND} -DTOP=${GEOS_TESTS_DIR}/RTTOP
                    -DRTCHECK=${rtcheck_GEO}
                    "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
+                   -DDOSTREE=${_dostree}
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/runtree.cmake
            WORKING_DIRECTORY ${GEOS_TESTS_DIR})
   set_tests_properties(runtree.boot PROPERTIES FIXTURES_REQUIRED runtree
