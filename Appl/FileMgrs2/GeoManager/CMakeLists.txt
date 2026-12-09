@@ -38,6 +38,8 @@ set(_manager_goc
     ${_cd}/CMain/cmainFileOps.goc
     ${_cd}/CMain/cmainLauncher.goc
     ${_cd}/CMain/cmainCreateLauncher.goc
+    ${_cd}/CMain/cmainFolder.goc
+    ${_cd}/CMain/cmainDiskOps.goc
     ${_cd}/CUtil/cutilCommon.goc
     ${_cd}/CUtil/cutilUtil.goc
     ${_cd}/CUtil/cutilError.goc

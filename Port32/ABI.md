@@ -11708,6 +11708,24 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   a copy (the asm's name register held the redraw mark by then, so it
   greyed none); `CreateFolderWindowCommon` returns whether a window was
   made (the asm's carry was left by a later compare).
+- **CMain stubs** (Port32: no X yet): DOS launchers (`cmainLauncher`,
+  `cmainCreateLauncher`: no launcher app, no `GeodeFindResource` for
+  Port32 geodes) report `ERROR_MASTER_LAUNCHER_MISSING`; the kernel's
+  `DosExec` returns `ERROR_UNSUPPORTED_FUNCTION`, `DiskFormat`
+  `FMT_ERR_DRIVE_CANNOT_BE_FORMATTED` and `DiskCopy`
+  `ERR_SOURCE_DRIVE_DOESNT_SUPPORT_DISK_COPY` (HostFS drives are host
+  directories, not disks), so the format and copy boxes end in their
+  error box.
+- **`CInclude/disk.h`**: `DiskCopyCallback` (`DCC_*`) and `DiskCopyError`
+  as the kernel numbers them (the SDK's `CALLBACK_*` and errors from
+  `0xd0` were wrong), `FMT_ERR_CANNOT_FORMAT_TRACK` added, `DiskCopy`
+  takes the drives and the `DiskCopyFlags` as the asm does.
+- **More changes against the asm**: `MSG_DESKTOP_UPDATE_FREE_SPACE` is
+  queued plainly (the kernel has no `MF_CUSTOM`, so no duplicate check);
+  `displayIsMaximized` means maximized everywhere (the asm tested it
+  inverted in `CreateNewFolderWindow`); the folder of
+  `FileOpFileList`'s `MSG_GET_CURRENT_FILE` is an optr (the FQT block,
+  the entry's offset) the caller locks.
 - **Test**: `app.geomanager` (`Port32/Tests/Appl/test_geomanager.c`,
   driver `Geode/gmtest.goc`) starts GeoManager as the UI does and quits
   it.

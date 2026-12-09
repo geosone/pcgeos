@@ -1,0 +1,212 @@
+/*
+ * cmainFolder.goc -- DesktopClass methods for the folder windows as a
+ * whole: display mode changes, refresh, close, the commands sent on to
+ * the target folder or the tree, and free space updates
+ * (cmainFolder.asm).
+ *
+ * FolderEnum (a message to each folder, stopping at a carry) has no
+ * caller in GeoManager and is not here.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+#include <geoworks.h>
+
+/***********************************************************************
+ *		CheckNumberOfFolders
+ ***********************************************************************
+ * SYNOPSIS:	the oldest folder windows closed when there are more
+ *		than allowed in the new display mode (maximized: the LRU
+ *		number, overlapping: maxNumFolderWindows)
+ ***********************************************************************/
+static void
+CheckNumberOfFolders(Boolean maximized)
+{
+    sword extra;
+
+    /*
+     * displayIsMaximized: TRUE if maximized, as InitFolderCachingVars
+     * sets it.  (The asm stored NDC_overlapping here, and
+     * CreateNewFolderWindow tested it as such: the other way round to
+     * the init.)
+     */
+    displayIsMaximized = maximized;
+    extra = (sword) numFolderWindows -
+	    (sword) (maximized ? lruNumber : maxNumFolderWindows);
+    while (extra > 0) {
+	extra--;
+	if (CloseOldestWindow(0)) {
+	    break;
+	}
+    }
+}
+
+/***********************************************************************
+ *		DesktopNotifyDCState	MSG_META_NOTIFY_WITH_DATA_BLOCK
+ ***********************************************************************
+ * SYNOPSIS:	a display control change: the quick view toggle set,
+ *		the folders' up-dir buttons and open states updated
+ ***********************************************************************/
+@extern method DesktopClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_DISPLAY_CHANGE && data) {
+	NotifyDisplayChange *ndc = MemLock(data);
+	Boolean maximized = !ndc->NDC_overlapping;
+	EventHandle ev;
+
+	MemUnlock(data);
+	@call QuickViewToggle::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		maximized ? QVTI_FULL_SIZED : QVTI_OVERLAPPING, FALSE);
+	if (maximized != displayIsMaximized) {
+	    CheckNumberOfFolders(maximized);
+	}
+	ev = @record null::MSG_UPDATE_UP_DIR_BUTTON(maximized);
+	BroadcastToFolderWindows(ev, MF_CALL);
+	if (!@call FileSystemDisplayGroup::
+				MSG_GEN_DISPLAY_GROUP_GET_FULL_SIZED()) {
+	    ev = @record DeskDisplayClass::MSG_DESKDISPLAY_SET_OPEN_STATE(
+									FALSE);
+	    @call FileSystemDisplayGroup::MSG_GEN_SEND_TO_CHILDREN(ev);
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DesktopWindowsRefreshAll	MSG_WINDOWS_REFRESH_ALL
+ ***********************************************************************
+ * SYNOPSIS:	the tree and all folder windows rescanned, the tool
+ *		area rebuilt afterwards (via the process queue)
+ ***********************************************************************/
+@extern method DesktopClass, MSG_WINDOWS_REFRESH_ALL
+{
+    EventHandle ev = @record null::MSG_WINDOWS_REFRESH_CURRENT();
+
+    SendToTreeAndBroadcast(ev, 0);
+    ev = @record ToolGroup::MSG_TM_REBUILD();
+    @send, forceQueue process::MSG_META_DISPATCH_EVENT(ev, 0);
+}
+
+/***********************************************************************
+ *		DesktopSendToCurrentOrTree
+ ***********************************************************************
+ * SYNOPSIS:	a command to the target folder, else the tree (if it is
+ *		there)
+ ***********************************************************************/
+static void
+SendToCurrentOrTree(Message msg)
+{
+    optr dest;
+
+    if (targetFolder) {
+	dest = FolderObjectOf(targetFolder);
+    } else if (treeRelocated == (byte) TRUE) {
+	dest = @TreeObject;
+    } else {
+	return;
+    }
+    CObjMessageP(MF_CALL, dest, msg, NULL, 0, NULL, 0);
+}
+
+@extern method DesktopClass, MSG_WINDOWS_REFRESH_CURRENT
+{
+    SendToCurrentOrTree(MSG_WINDOWS_REFRESH_CURRENT);
+}
+
+@extern method DesktopClass, MSG_OPEN_SELECT_LIST, MSG_FM_START_PRINT,
+	MSG_FM_START_RENAME, MSG_FM_START_DELETE, MSG_FM_START_THROW_AWAY,
+	MSG_FM_START_RECOVER, MSG_FM_START_CREATE_DIR, MSG_FM_START_MOVE,
+	MSG_FM_START_COPY, MSG_FM_START_DUPLICATE, MSG_FM_GET_INFO,
+	MSG_FM_START_CHANGE_ATTR, MSG_FM_START_CHANGE_TOKEN,
+	MSG_FM_START_CREATE_LINK
+{
+    SendToCurrentOrTree(message);
+}
+
+/* MSG_WINDOWS_CLOSE_TARGET: the target display closed */
+@extern method DesktopClass, MSG_WINDOWS_CLOSE_TARGET
+{
+    optr target = @call FileSystemDisplayGroup::MSG_META_GET_TARGET_EXCL();
+
+    if (OptrToHandle(target)) {
+	@send target::MSG_GEN_DISPLAY_CLOSE();
+    }
+}
+
+/* MSG_WINDOWS_CLOSE_ALL: all folder windows and the tree closed */
+@extern method DesktopClass, MSG_WINDOWS_CLOSE_ALL
+{
+    EventHandle ev = @record null::MSG_CLOSE_FOLDER_WIN();
+
+    BroadcastToFolderWindows(ev, MF_CALL);
+    if (treeRelocated == (byte) TRUE) {
+	@send TreeWindow::MSG_GEN_DISPLAY_CLOSE();
+    }
+}
+
+/***********************************************************************
+ *		DesktopSendToCurrentWindow
+ ***********************************************************************
+ * SYNOPSIS:	a command to the target folder (if there is one)
+ ***********************************************************************/
+@extern method DesktopClass, MSG_SELECT_ALL, MSG_DESELECT_ALL,
+						MSG_FOLDER_CLOSE
+{
+    if (targetFolder) {
+	CObjMessageP(MF_CALL, FolderObjectOf(targetFolder), message, NULL, 0,
+		     NULL, 0);
+    }
+}
+
+@extern method DesktopClass, MSG_SET_VIEW_MODE
+{
+    if (targetFolder) {
+	@call FolderObjectOf(targetFolder)::MSG_SET_VIEW_MODE(selection,
+						numSelections, stateFlags);
+    }
+}
+
+@extern method DesktopClass, MSG_SET_SORT_MODE
+{
+    if (targetFolder) {
+	@call FolderObjectOf(targetFolder)::MSG_SET_SORT_MODE(selection,
+						numSelections, stateFlags);
+    }
+}
+
+@extern method DesktopClass, MSG_SET_VIEW_OPTIONS
+{
+    if (targetFolder) {
+	@call FolderObjectOf(targetFolder)::MSG_SET_VIEW_OPTIONS(
+		selectedBooleans, indeterminateBooleans, modifiedBooleans);
+    }
+}
+
+/***********************************************************************
+ *		DesktopUpdateFreeSpace	MSG_DESKTOP_UPDATE_FREE_SPACE
+ ***********************************************************************
+ * SYNOPSIS:	the free space of a disk to the tree and the folders
+ *
+ * The asm queued MSG_UPDATE_FREE_SPACE with MF_CHECK_DUPLICATE,
+ * MF_REPLACE and an MF_CUSTOM routine (CheckMainDuplicateUpdate) that
+ * took a queued update as the same only for the same disk.  The C
+ * kernel has no MF_CUSTOM, and without it an update for another disk
+ * would be replaced; so each update is queued (some may be redundant).
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DESKTOP_UPDATE_FREE_SPACE
+{
+    DiskHandle reg;
+    dword free;
+    EventHandle ev;
+
+    reg = DiskRegisterDiskSilently(DiskGetDrive(disk));
+    if (!reg) {
+	return;
+    }
+    free = DiskGetVolumeFreeSpace(reg);
+    if (ThreadGetError()) {
+	return;
+    }
+    ev = @record null::MSG_UPDATE_FREE_SPACE(free, reg);
+    SendToTreeAndBroadcast(ev, MF_FORCE_QUEUE);
+}

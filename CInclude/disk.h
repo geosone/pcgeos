@@ -47,30 +47,22 @@ extern dword				/* Sets value for ThreadGetError() */	/*XXX*/
 
 /***/
 
+/*
+ * The callback of DiskCopy (disk.def; Port32: as the kernel has them,
+ * the SDK's CALLBACK_* had other values).  param: the drive number
+ * (GET_SOURCE_DISK, GET_DEST_DISK, VERIFY_DEST_DESTRUCTION with the
+ * destination disk), the number of swaps or a percentage.  TRUE from
+ * the callback cancels.
+ */
 typedef enum /* word */ {
-    CALLBACK_GET_SOURCE_DISK,
-    CALLBACK_REPORT_NUM_SWAPS,
-    CALLBACK_GET_DEST_DISK,
-    CALLBACK_VERIFY_DEST_DESTRUCTION,
-    CALLBACK_REPORT_FORMAT_PCT,
-    CALLBACK_REPORT_COPY_PCT
+    DCC_GET_SOURCE_DISK,
+    DCC_REPORT_NUM_SWAPS,
+    DCC_GET_DEST_DISK,
+    DCC_VERIFY_DEST_DESTRUCTION,
+    DCC_REPORT_FORMAT_PCT,
+    DCC_REPORT_READ_PCT,
+    DCC_REPORT_WRITE_PCT
 } DiskCopyCallback;
-
-typedef enum /* word */ {
-    ERR_DISKCOPY_INSUFFICIENT_MEM=0xd0,
-    ERR_CANT_COPY_FIXED_DISKS,
-    ERR_CANT_READ_FROM_SOURCE,
-    ERR_CANT_WRITE_TO_DEST,
-    ERR_INCOMPATIBLE_FORMATS,
-    ERR_OPERATION_CANCELLED,
-    ERR_CANT_FORMAT_DEST,
-} DiskCopyError;
-
-extern DiskCopyError	/* Returns error and sets value for ThreadGetError() */	/*XXX*/
-    _pascal DiskCopy(word source, word dest,
-		    PCB(Boolean, callback, (DiskCopyCallback code,
-					 DiskHandle disk,
-					 word param)));
 
 typedef ByteFlags DiskCopyFlags;
 #define DCF_GREEDY	0x80	/* as much memory as possible, to swap
@@ -104,8 +96,39 @@ typedef enum {
     FMT_ERR_DRIVE_CANNOT_SUPPORT_GIVEN_FORMAT,
     FMT_ERR_INVALID_DRIVE_SPECIFIED,
     FMT_ERR_DRIVE_CANNOT_BE_FORMATTED,
-    FMT_ERR_DISK_UNAVAILABLE
+    FMT_ERR_DISK_UNAVAILABLE,
+    FMT_ERR_CANNOT_FORMAT_TRACK	/* catch-all */
 } FormatError;
+
+/* DiskCopy's errors start where FormatError ends (disk.def; Port32: as
+ * the kernel has them, the SDK's started at 0xd0) */
+typedef enum /* word */ {
+    ERR_INVALID_SOURCE_DRIVE = FMT_ERR_CANNOT_FORMAT_TRACK + 1,
+    ERR_INVALID_DEST_DRIVE,
+    ERR_SOURCE_DRIVE_DOESNT_SUPPORT_DISK_COPY,
+    ERR_DEST_DRIVE_DOESNT_SUPPORT_DISK_COPY,
+    ERR_DRIVES_HOLD_DIFFERENT_FILESYSTEM_TYPES,
+    ERR_SOURCE_DISK_INCOMPATIBLE_WITH_DEST_DRIVE,
+    ERR_SOURCE_DISK_NOT_FORMATTED,
+    ERR_COULD_NOT_REGISTER_FORMATTED_DESTINATION_DISK,
+    ERR_DISKCOPY_INSUFFICIENT_MEM,
+    ERR_CANT_READ_FROM_SOURCE,
+    ERR_CANT_WRITE_TO_DEST,
+    ERR_OPERATION_CANCELLED,
+    ERR_DISK_IS_IN_USE
+} DiskCopyError;
+
+/* (Port32: the drives and the DiskCopyFlags as the asm passes them; the
+ * DOS16 C stub has no flags) */
+extern DiskCopyError	/* Returns error and sets value for ThreadGetError() */	/*XXX*/
+#ifdef GEOS_PORT32
+    _pascal DiskCopy(byte source, byte dest, DiskCopyFlags flags,
+#else
+    _pascal DiskCopy(word source, word dest,
+#endif
+		    PCB(Boolean, callback, (DiskCopyCallback code,
+					 DiskHandle disk,
+					 word param)));
 extern FormatError	/* Returns error and sets value for ThreadGetError() */	/*XXX*/
     _pascal DiskFormat(word driveNumber,
 		MediaType media,

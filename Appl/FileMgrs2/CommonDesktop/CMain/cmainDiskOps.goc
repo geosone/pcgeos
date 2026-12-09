@@ -1,0 +1,709 @@
+/*
+ * cmainDiskOps.goc -- the Disk menu boxes: copy, format and rename a
+ * disk, with their status boxes and callbacks (cmainDiskOps.asm).
+ *
+ * DiskCopy and DiskFormat are the kernel's (Port32: they fail for every
+ * drive yet, see Library/Kernel/Diskcopy and Format); the DiskCopy
+ * callback gets its drive, number of swaps or percentage as param.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+#include <disk.h>
+#include <drive.h>
+#include <uDialog.h>
+
+/***********************************************************************
+ *		DiskStartDiskFormatBox / DiskStartDiskCopyBox
+ ***********************************************************************
+ * SYNOPSIS:	the box brought up, its drive list applied once, the
+ *		advanced options shown as the options say
+ ***********************************************************************/
+static void
+SetAdvancedOptionUsable(optr option)
+{
+    if (@call OptionsList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+					OMI_SHOW_ADV_DISK_OPTIONS)) {
+	@call option::MSG_GEN_SET_USABLE(VUM_NOW);
+    } else {
+	@call option::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+}
+
+@extern method DesktopClass, MSG_META_START_DISK_FORMAT_BOX
+{
+    word sel;
+
+    ShowHourglass();
+    sel = @call DiskFormatSourceList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @call process::MSG_DISK_FORMAT_SOURCE_DRIVE(sel, 1, 0);
+    SetAdvancedOptionUsable(@DiskFormatQuickMode);
+    @send DiskFormatBox::MSG_GEN_INTERACTION_INITIATE();
+    HideHourglass();
+}
+
+@extern method DesktopClass, MSG_META_START_DISK_COPY_BOX
+{
+    word sel;
+
+    ShowHourglass();
+    sel = @call DiskCopySourceList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @call process::MSG_DISK_COPY_SOURCE_DRIVE(sel, 1, 0);
+    SetAdvancedOptionUsable(@DiskCopyGreedyOption);
+    @send DiskCopyBox::MSG_GEN_INTERACTION_INITIATE();
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		the copy callback
+ ***********************************************************************/
+
+/* "n%" into formatStatusBuffer */
+static TCHAR *
+PercentString(word pct)
+{
+    TCHAR *p = ASCIIizeDWordAXDX(pct, formatStatusBuffer);
+
+    *p++ = '%';
+    *p = 0;
+    return formatStatusBuffer;
+}
+
+/* the user asked for a disk in a drive: 0 to go on */
+static word
+CopyCallbackGetDiskCommon(word warning, byte drive)
+{
+    TCHAR name[DRIVE_NAME_MAX_LENGTH];
+
+    if (!DriveGetName(drive, name, sizeof(name))) {
+	return 1;
+    }
+    return DesktopYesNoWarning(warning, name) == YESNO_YES ? 0 : 1;
+}
+
+static word
+CopyCallbackReportNumSwaps(word swaps)
+{
+    TCHAR buf[14];
+
+    if (swaps == 1) {
+	return 0;		/* (taken as yes) */
+    }
+    (void) ASCIIizeDWordAXDX(swaps, buf);
+    return DesktopYesNoWarning(WARNING_DISK_COPY_NUM_SWAPS, buf) ==
+							YESNO_YES ? 0 : 1;
+}
+
+/* the destination about to be overwritten: 0 to go on */
+static word
+CopyCallbackVerifyDestDestruction(DiskHandle disk, byte drive)
+{
+    TCHAR name[DRIVE_NAME_MAX_LENGTH];
+    TCHAR vol[VOLUME_NAME_LENGTH + 1];
+    const TCHAR *arg = name;
+    word warning = WARNING_DISK_COPY_DESTROY_DEST_NO_NAME;
+
+    name[0] = 0;
+    (void) DriveGetName(drive, name, sizeof(name));
+    vol[0] = 0;
+    if (disk) {
+	(void) DiskGetVolumeName(disk, vol);
+	if (!DiskCheckUnnamed(disk)) {
+	    arg = vol;
+	    warning = WARNING_DISK_COPY_DESTROY_DEST_NAME;
+	}
+    }
+    return DesktopYesNoWarning(warning, arg) == YESNO_YES ? 0 : 1;
+}
+
+/* the progress in the copy status box (and the detach-while-active
+ * box): 1 to cancel */
+static word
+CopyCallbackReportPctCommon(word pct, optr moniker, optr activeMoniker)
+{
+    TCHAR *s;
+
+    if (pct > 100) {
+	pct = 0;
+    } else {
+	if (OptrToChunk(moniker) != copyStatusMoniker) {
+	    copyStatusMoniker = OptrToChunk(moniker);
+	    @send CopyStatusGroup::MSG_GEN_USE_VIS_MONIKER(
+					OptrToChunk(moniker), VUM_NOW);
+	}
+	if (detachActiveHandling == TRUE &&
+	    activeType == ACTIVE_TYPE_DISK_COPY &&
+	    OptrToChunk(activeMoniker) != activeCopyStatusMoniker) {
+	    activeCopyStatusMoniker = OptrToChunk(activeMoniker);
+	    @send ActiveCopyProgressGroup::MSG_GEN_USE_VIS_MONIKER(
+					OptrToChunk(activeMoniker), VUM_NOW);
+	}
+	@send CopyStatusBox::MSG_GEN_INTERACTION_INITIATE();
+    }
+    s = PercentString(pct);
+    @send CopyStatusPercentage::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    if (detachActiveHandling == TRUE && activeType == ACTIVE_TYPE_DISK_COPY) {
+	@send ActiveCopyProgress::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    }
+    if (cancelOperation) {
+	cancelOperation = 0;
+	return 1;
+    }
+    return 0;
+}
+
+/***********************************************************************
+ *		CopyCallbackRoutine
+ ***********************************************************************
+ * SYNOPSIS:	DiskCopy's callback: prompts for disks, progress
+ * RETURN:	TRUE to cancel
+ ***********************************************************************/
+static Boolean
+CopyCallbackRoutine(DiskCopyCallback code, DiskHandle disk, word param)
+{
+    switch (code) {
+    case DCC_GET_SOURCE_DISK:
+	return CopyCallbackGetDiskCommon(WARNING_DISK_COPY_SOURCE, param);
+    case DCC_REPORT_NUM_SWAPS:
+	return CopyCallbackReportNumSwaps(param);
+    case DCC_GET_DEST_DISK:
+	return CopyCallbackGetDiskCommon(WARNING_DISK_COPY_DEST, param);
+    case DCC_VERIFY_DEST_DESTRUCTION:
+	return CopyCallbackVerifyDestDestruction(disk, param);
+    case DCC_REPORT_FORMAT_PCT:
+	destinationInserted = TRUE;
+	return CopyCallbackReportPctCommon(param, @CopyStatusFormatMoniker,
+					   @ActiveCopyStatusFormatMoniker);
+    case DCC_REPORT_READ_PCT:
+	destinationInserted = FALSE;
+	return CopyCallbackReportPctCommon(param, @CopyStatusReadingMoniker,
+					   @ActiveCopyStatusReadingMoniker);
+    case DCC_REPORT_WRITE_PCT:
+	destinationInserted = TRUE;
+	return CopyCallbackReportPctCommon(param, @CopyStatusWritingMoniker,
+					   @ActiveCopyStatusWritingMoniker);
+    default:
+	EC_ERROR(UNKNOWN_COPY_CALLBACK_VALUE);
+	return FALSE;
+    }
+}
+
+/* the strings of the disk copy results (CopyDiskErrorTable) */
+static Boolean
+CopyDiskErrorEntry(word error, optr *str, DesktopErrorTableFlags *flags)
+{
+    *flags = 0;
+    switch (error) {
+    case DISK_COPY_OK:
+	*str = @CopyCopyOKStr;
+	*flags = DETF_NOTICE;
+	break;
+    case ERR_DISKCOPY_INSUFFICIENT_MEM:
+    case FMT_ERR_CANNOT_ALLOC_SECTOR_BUFFER:
+	*str = @CopyNoMemErrStr;
+	break;
+    case ERR_CANT_READ_FROM_SOURCE:
+	*str = @CopyReadErrStr;
+	break;
+    case ERR_CANT_WRITE_TO_DEST:
+	*str = @CopyWriteErrStr;
+	break;
+    case ERR_OPERATION_CANCELLED:
+	*str = @CopyCancelledErrStr;
+	*flags = DETF_NOTICE;
+	break;
+    case ERR_CANCEL_SANS_DEST:
+	*str = @CopyCancelSansDestErrStr;
+	*flags = DETF_NOTICE;
+	break;
+    case FMT_ABORTED:
+	*str = @CopyFmtFormatAbortedErrStr;
+	*flags = DETF_NOTICE;
+	break;
+    case FMT_DRIVE_NOT_READY:
+    case FMT_ERR_WRITING_BOOT:
+    case FMT_ERR_WRITING_ROOT_DIR:
+    case FMT_ERR_WRITING_FAT:
+    case FMT_SET_VOLUME_NAME_ERR:
+    case FMT_ERR_CANNOT_FORMAT_TRACK:
+	*str = @CopyCantFormatDestErrStr;
+	break;
+    case FMT_ERR_DISK_IS_IN_USE:
+    case ERR_DISK_IS_IN_USE:
+	*str = @CopyFmtErrDiskIsInUseStr;
+	break;
+    case FMT_ERR_WRITE_PROTECTED:
+	*str = @CopyFmtErrWriteProtectedStr;
+	break;
+    case ERR_SOURCE_DISK_INCOMPATIBLE_WITH_DEST_DRIVE:
+	*str = @CopySourceDiskIncompatibleWithDestDriveStr;
+	break;
+    case ERR_SOURCE_DISK_NOT_FORMATTED:
+	*str = @CopySourceDiskNotFormattedStr;
+	break;
+    default:
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DesktopDiskCopyCopy	MSG_DISK_COPY_COPY
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DISK_COPY_COPY
+{
+    byte source, dest;
+    DiskCopyFlags flags;
+    word error;
+
+    IndicateBusy();
+    recurErrorFlag = 0;
+    copyStatusMoniker = 0;
+    activeCopyStatusMoniker = 0;
+    source = @call DiskCopySourceList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    (void) CopyCallbackRoutine(DCC_REPORT_READ_PCT, 0, 1000);
+    cancelOperation = 0;
+    cancelMonikerToChange = 0;
+    @call CopyStatusCancel::MSG_GEN_SET_ENABLED(VUM_NOW);
+    dest = @call DiskCopyDestList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    flags = @call DiskCopyGreedyOption::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (DesktopMarkActive(ACTIVE_TYPE_DISK_COPY)) {
+	destinationInserted = FALSE;
+	error = DiskCopy(source, dest, flags, CopyCallbackRoutine);
+	MarkNotActive();
+	if (!error) {
+	    error = DISK_COPY_OK;
+	}
+	if (error == ERR_OPERATION_CANCELLED && destinationInserted != (byte) TRUE) {
+	    error = ERR_CANCEL_SANS_DEST;
+	}
+	(void) @call CopyStatusBox::MSG_GEN_GUP_INTERACTION_COMMAND(
+								IC_DISMISS);
+	(void) DesktopErrorReporter(CopyDiskErrorEntry, error, 0, NULL);
+    }
+    IndicateNotBusy();
+}
+
+/***********************************************************************
+ *		DesktopDiskFormatFormat	MSG_DISK_FORMAT_FORMAT
+ ***********************************************************************
+ * SYNOPSIS:	the format box's settings to MSG_DISK_FORMAT_FORMAT_LOW
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DISK_FORMAT_FORMAT
+{
+    DiskFormatFlags flags;
+    word drive;
+    MediaType media;
+
+    flags = @call DiskFormatQuickMode::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    drive = @call DiskFormatSourceList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    media = (MediaType) (byte)
+	@call DiskFormatMediaList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    /* (the identifier holds the drive's highest media in its high byte) */
+    @send process::MSG_DISK_FORMAT_FORMAT_LOW(drive & 0xff, media,
+					      drive >> 8, flags);
+}
+
+/* the formatting progress: TRUE to cancel */
+static Boolean
+FormatCallbackRoutine(word pct)
+{
+    TCHAR *s = PercentString(pct);
+
+    @send FormatStatusPercentage::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    if (detachActiveHandling == TRUE &&
+	activeType == ACTIVE_TYPE_DISK_FORMAT) {
+	@send ActiveFormatProgress::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    }
+    if (cancelOperation) {
+	cancelOperation = 0;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* the strings of the format errors (FormatDiskErrorTable) */
+static Boolean
+FormatDiskErrorEntry(word error, optr *str, DesktopErrorTableFlags *flags)
+{
+    *flags = 0;
+    switch (error) {
+    case FMT_ABORTED:
+	*str = @FmtFormatAbortedErrStr;
+	*flags = DETF_NOTICE;
+	break;
+    case FMT_DRIVE_NOT_READY:	*str = @FmtDriveNotReadyErrStr; break;
+    case FMT_ERR_WRITING_BOOT:	*str = @FmtErrWritingBootErrStr; break;
+    case FMT_ERR_WRITING_ROOT_DIR: *str = @FmtErrWritingRootDirErrStr; break;
+    case FMT_ERR_WRITING_FAT:	*str = @FmtErrWritingFatErrStr; break;
+    case FMT_SET_VOLUME_NAME_ERR: *str = @FmtErrSetVolumeNameErrStr; break;
+    case FMT_ERR_DISK_IS_IN_USE: *str = @FmtErrDiskIsInUseStr; break;
+    case FMT_ERR_WRITE_PROTECTED: *str = @FmtErrWriteProtectedStr; break;
+    case FMT_ERR_CANNOT_ALLOC_SECTOR_BUFFER: *str = @FmtErrNoMemStr; break;
+    case FMT_ERR_CANNOT_FORMAT_TRACK: *str = @FmtErrCantFormatTrackStr; break;
+    default:
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/* a size into a text of the format done box */
+static void
+ConvertAndShowSize(optr text, dword size)
+{
+    TCHAR buf[20];
+
+    (void) ASCIIizeDWordAXDX(size, buf);
+    CallSetText(text, buf);
+}
+
+/***********************************************************************
+ *		CheckVolumeName
+ ***********************************************************************
+ * SYNOPSIS:	TRUE if a volume name has none of the characters DOS
+ *		does not take (told if it has)
+ ***********************************************************************/
+static Boolean
+CheckVolumeName(const TCHAR *name)
+{
+    static const char bad[] = "*?/\\|.,;:+=<>[]()&^";
+
+    for (; *name; name++) {
+	if (strchr(bad, *name)) {
+	    (void) DesktopOKError(ERROR_BAD_VOLUME_NAME);
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DesktopDiskFormatFormatLow	MSG_DISK_FORMAT_FORMAT_LOW
+ ***********************************************************************
+ * SYNOPSIS:	a disk formatted: a warning for low density in a high
+ *		density drive, the volume name asked for, the disk's
+ *		destruction confirmed, the result shown
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DISK_FORMAT_FORMAT_LOW
+{
+    TCHAR *name;
+    DiskHandle disk;
+    dword good, bad;
+    word error, ans;
+
+    IndicateBusy();
+    if (maxMedia == MEDIA_1M2 && media != MEDIA_1M2 &&
+	DesktopYesNoWarning(WARNING_FORMAT_LO_IN_HI, NULL) != YESNO_YES) {
+	IndicateNotBusy();
+	return;
+    }
+    for (;;) {
+	CallSetText(@FormatVolumeEntry, _TEXT(""));
+	formatVolumeName[0] = 0;
+	if (UserDoDialog(@FormatVolumeBox) != OKCANCEL_OK) {
+	    IndicateNotBusy();
+	    return;
+	}
+	(void) @call FormatVolumeEntry::MSG_VIS_TEXT_GET_ALL_PTR(
+							formatVolumeName);
+	name = formatVolumeName;
+	while (*name == ' ') {
+	    name++;			/* no leading spaces */
+	}
+	if (!CheckVolumeName(name)) {
+	    continue;
+	}
+	if (formatVolumeName[0]) {
+	    break;
+	}
+	ans = DesktopYesNoWarning(WARNING_DISK_FORMAT_NO_NAME, NULL);
+	if (ans == YESNO_YES) {
+	    break;
+	}
+	if (ans == DESK_DB_DETACH) {
+	    IndicateNotBusy();
+	    return;
+	}
+    }
+
+    (void) FormatCallbackRoutine(0);
+    disk = DiskRegisterDiskSilently(drive);
+    if (disk && CopyCallbackVerifyDestDestruction(disk, drive)) {
+	IndicateNotBusy();
+	return;
+    }
+    cancelOperation = 0;
+    cancelMonikerToChange = 0;
+    @call FormatStatusCancel::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call FormatStatusBox::MSG_GEN_INTERACTION_INITIATE();
+    if (!DesktopMarkActive(ACTIVE_TYPE_DISK_FORMAT)) {
+	IndicateNotBusy();		/* detaching */
+	return;
+    }
+    (void) FileSetStandardPath(SP_TOP);
+    good = bad = 0;
+    error = DiskFormat(drive, media, flags, &good, &bad, disk, name,
+		       FormatCallbackRoutine);
+    MarkNotActive();
+    @send FormatStatusBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    if (error) {
+	(void) DesktopErrorReporter(FormatDiskErrorEntry, error, 0, NULL);
+    } else if (willBeDetaching != TRUE && detachActiveHandling != TRUE) {
+	UserStandardSound(SST_NOTIFY);
+	ConvertAndShowSize(@FormatSizesText1, good + bad);
+	ConvertAndShowSize(@FormatSizesText2, bad);
+	ConvertAndShowSize(@FormatSizesText3, good);
+	@send FormatDoneBox::MSG_GEN_INTERACTION_INITIATE();
+    }
+    IndicateNotBusy();
+}
+
+/***********************************************************************
+ *		DesktopDiskCopySourceDrive	MSG_DISK_COPY_SOURCE_DRIVE
+ ***********************************************************************
+ * SYNOPSIS:	the destination drives that take the source's media
+ *		enabled, the source drive selected as destination
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DISK_COPY_SOURCE_DRIVE
+{
+    byte srcDrive = selection & 0xff;
+    MediaType srcMedia = (MediaType) (selection >> 8);
+    word pos;
+    optr item;
+    word id;
+
+    (void) numSelections; (void) stateFlags;
+    ShowHourglass();
+    for (pos = 0; ; pos++) {
+	item = @call DiskCopyDestList::MSG_GEN_FIND_CHILD_AT_POSITION(pos);
+	if (!item) {
+	    break;
+	}
+	id = @call item::MSG_GEN_ITEM_GET_IDENTIFIER();
+	/* (the asm tested the source drive with the destination's
+	 * media first, then the destination with the source's) */
+	if (DriveTestMediaSupport(srcDrive, (MediaType) (id >> 8)) ||
+	    DriveTestMediaSupport(id & 0xff, srcMedia)) {
+	    @call item::MSG_GEN_SET_ENABLED(VUM_NOW);
+	} else {
+	    @call item::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	}
+	if ((id & 0xff) == srcDrive) {
+	    @call DiskCopyDestList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id,
+								FALSE);
+	}
+    }
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		DesktopDiskFormatSourceDrive	MSG_DISK_FORMAT_SOURCE_DRIVE
+ ***********************************************************************
+ * SYNOPSIS:	the media the drive takes usable, its own selected
+ ***********************************************************************/
+static const MediaType formatMedia[] = {
+    MEDIA_160K, MEDIA_180K, MEDIA_320K, MEDIA_360K, MEDIA_720K, MEDIA_1M2,
+    MEDIA_1M44, MEDIA_2M88, MEDIA_FIXED_DISK, MEDIA_CUSTOM, MEDIA_SRAM,
+    MEDIA_ATA
+};
+
+static optr
+FormatMediaButton(word i)
+{
+    switch (i) {
+    case 0:	return @DiskFormatMedia160;
+    case 1:	return @DiskFormatMedia180;
+    case 2:	return @DiskFormatMedia320;
+    case 3:	return @DiskFormatMedia360;
+    case 4:	return @DiskFormatMedia720;
+    case 5:	return @DiskFormatMedia1M2;
+    case 6:	return @DiskFormatMedia1M44;
+    case 7:	return @DiskFormatMedia2M88;
+    case 8:	return @DiskFormatMediaFixed;
+    case 9:	return @DiskFormatMediaCustom;
+    case 10:	return @DiskFormatMediaSRAM;
+    default:	return @DiskFormatMediaATA;
+    }
+}
+
+@extern method DesktopClass, MSG_DISK_FORMAT_SOURCE_DRIVE
+{
+    byte drive = selection & 0xff;
+    MediaType media = (MediaType) (selection >> 8);
+    word i;
+    optr button;
+
+    (void) numSelections; (void) stateFlags;
+    ShowHourglass();
+    for (i = 0; i < sizeof(formatMedia) / sizeof(formatMedia[0]); i++) {
+	button = FormatMediaButton(i);
+	if (DriveTestMediaSupport(drive, formatMedia[i])) {
+	    @send button::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	} else {
+	    @send button::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	}
+	if (formatMedia[i] == media) {
+	    @call DiskFormatMediaList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							media, FALSE);
+	}
+    }
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		the disk rename box
+ ***********************************************************************/
+
+/* the drive of a disk selected in the rename drive list */
+static void
+SetRenameDriveButton(DiskHandle disk)
+{
+    byte drive = DiskGetDrive(disk);
+    word id = drive | (DriveGetDefaultMedia(drive) << 8);
+
+    @call DiskRenameDriveList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id,
+								FALSE);
+}
+
+/* the disk to rename kept in the box, its name shown ("[drive]" if it
+ * has none) and offered as the new one */
+static void
+SetAndStoreRenameDisk(DiskHandle disk)
+{
+    TCHAR name[VOLUME_NAME_LENGTH + 1 + 2];
+
+    @call DiskRenameBox::MSG_FOB_SET_DISK_HANDLE(disk);
+    name[0] = '[';
+    (void) DiskGetVolumeName(disk, name + 1);
+    if (DiskCheckUnnamed(disk)) {
+	strcat(name, "]");
+	CallSetText(@DiskRenameSrcName, name);
+	CallSetText(@DiskRenameDestName, _TEXT(""));
+    } else {
+	CallSetText(@DiskRenameSrcName, name + 1);
+	CallSetText(@DiskRenameDestName, name + 1);
+    }
+    @call DiskRenameDestName::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0, 0x8000);
+}
+
+/***********************************************************************
+ *		DiskStartDiskRenameBox	MSG_META_START_DISK_RENAME_BOX
+ ***********************************************************************
+ * SYNOPSIS:	the box brought up on the disk of the target window (or
+ *		the last one, or the system disk)
+ ***********************************************************************/
+@extern method DesktopClass, MSG_META_START_DISK_RENAME_BOX
+{
+    DiskHandle disk;
+    optr target, item;
+    DiskInfoStruct info;
+    byte drive;
+    word id;
+
+    ShowHourglass();
+    disk = @call DiskRenameBox::MSG_FOB_GET_DISK_HANDLE();
+    if (!disk) {
+	disk = geosDiskHandle;
+    }
+    target = @call FileSystemDisplayGroup::MSG_META_GET_TARGET_EXCL();
+    if (OptrToHandle(target)) {
+	if (target == @TreeWindow) {
+	    disk = @call TreeObject::MSG_GET_DISK_INFO(&info);
+	} else if (targetFolder) {
+	    disk = @call FolderObjectOf(targetFolder)::MSG_GET_DISK_INFO(&info);
+	}
+    }
+    drive = DiskGetDrive(disk);
+    id = drive | (DriveGetDefaultMedia(drive) << 8);
+    item = @call DiskRenameDriveList::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(id);
+    if (item) {
+	SetRenameDriveButton(disk);
+	SetAndStoreRenameDisk(disk);
+    } else {
+	id = @call DiskRenameDriveList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	if (id != GIGS_NONE) {
+	    @send process::MSG_DISK_RENAME_DRIVE(id, 1, 0);
+	}
+    }
+    @send DiskRenameBox::MSG_GEN_INTERACTION_INITIATE();
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		DiskRenameRename	MSG_DISK_RENAME
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DISK_RENAME
+{
+    MemHandle mem;
+    TCHAR *name;
+    DiskHandle disk;
+    word error = 0;
+    Boolean ok;
+    EventHandle ev;
+
+    ShowHourglass();
+    mem = @call DiskRenameDestName::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    name = MemLock(mem);
+    disk = @call DiskRenameBox::MSG_FOB_GET_DISK_HANDLE();
+    ok = CheckVolumeName(name);
+    if (ok) {
+	error = DiskSetVolumeName(disk, name);
+	if (error) {
+	    if (error != ERROR_WRITE_PROTECTED &&
+		error != ERROR_INVALID_NAME) {
+		error = ERROR_DISK_RENAME;
+	    }
+	    (void) DesktopOKError(error);
+	    ok = FALSE;
+	}
+    }
+    MemFree(mem);
+    if (ok) {
+	ev = @record null::MSG_UPDATE_DISK_NAME(disk);
+	SendToTreeAndBroadcast(ev, MF_FORCE_QUEUE);
+	@send DiskRenameBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		DiskRenameRenameDrive	MSG_DISK_RENAME_DRIVE
+ ***********************************************************************
+ * SYNOPSIS:	a drive picked: its disk's name shown
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DISK_RENAME_DRIVE
+{
+    DiskHandle disk;
+
+    (void) numSelections; (void) stateFlags;
+    ShowHourglass();
+    disk = DiskRegisterDiskSilently(selection & 0xff);
+    if (!disk) {
+	(void) DesktopOKError(ERROR_DRIVE_NOT_READY);
+	disk = @call DiskRenameBox::MSG_FOB_GET_DISK_HANDLE();
+	if (disk) {
+	    SetRenameDriveButton(disk);
+	}
+    } else {
+	SetAndStoreRenameDisk(disk);
+	SetRenameDriveButton(disk);
+    }
+    HideHourglass();
+}
+
+/***********************************************************************
+ *		CancelTriggerTrigger	MSG_GEN_TRIGGER_SEND_ACTION
+ ***********************************************************************
+ * SYNOPSIS:	a progress box's cancel: the operation told to stop, the
+ *		trigger disabled, the progress moniker to "Stopping"
+ ***********************************************************************/
+@extern method CancelTriggerClass, MSG_GEN_TRIGGER_SEND_ACTION
+{
+    cancelOperation = 0xff;
+    @call oself::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    if (cancelMonikerToChange) {
+	@call ConstructOptr(OptrToHandle(@StoppingProgressMoniker),
+			    cancelMonikerToChange)::MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@StoppingProgressMoniker), VUM_NOW);
+    }
+    @callsuper();
+}
