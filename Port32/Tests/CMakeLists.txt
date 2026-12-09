@@ -105,6 +105,11 @@ if(GEOS_BUILD_GEODES)
                   berkeley_fnt)
   geos_test_embed(cooper ${PROJECT_SOURCE_DIR}/FontData/Ttf/cooper.ttf
                   cooper_ttf)
+  # the token database seed of the product (DOS16 GEOS), the local
+  # database of a new installation as the filetree and the run tree
+  # put it in PRIVDATA: the icons of folders, DOS files, ...
+  geos_test_embed(tokenseed ${PROJECT_SOURCE_DIR}/Tools/build/product/bbxensem/Images/TOKEN_DA.000
+                  token_seed)
   # a background picture of the product ("Bricks", a tile)
   geos_test_embed(bricks ${PROJECT_SOURCE_DIR}/Tools/build/product/bbxensem/Userdata/backgrnd/bricks.000
                   bricks_bg)

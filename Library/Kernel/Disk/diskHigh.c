@@ -53,7 +53,7 @@ static void GenNameless(FSDDisk *d)
     char num[12];
 
     d->FDK_flags |= FDK_NAMELESS;
-    UtilHex32ToAscii(num, ++assocNum, 0);
+    UtilHex32ToAscii(num, ++assocNum, UHTAF_NULL_TERMINATE);
     strcpy(d->FDK_volume, "Unnamed");
     strncat(d->FDK_volume, num, VOLUME_NAME_LENGTH - strlen(d->FDK_volume));
 }

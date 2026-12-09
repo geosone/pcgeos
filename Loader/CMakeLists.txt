@@ -37,6 +37,11 @@ install(FILES ${_dicts}/EN_US.DCT ${_dicts}/EN_US.HYP ${_dicts}/EN_US.THS
               ${_dicts}/german/DE_DE.DCT ${_dicts}/german/DE_DE.HYP
               ${_dicts}/german/DE_DE.THS
         DESTINATION USERDATA/DICTS COMPONENT runtree)
+# the product's token database as the local one of a new installation
+# (the DOS16 file: the kernel finds it by the name in its header), with
+# the icons of folders, DOS files and the product's applications
+install(FILES ${PROJECT_SOURCE_DIR}/Tools/build/product/bbxensem/Images/TOKEN_DA.000
+        DESTINATION PRIVDATA COMPONENT runtree)
 foreach(_d DOCUMENT PRIVDATA/STATE PRIVDATA/SPOOL USERDATA/HELP
            USERDATA/TEMPLATE)
   install(DIRECTORY DESTINATION ${_d} COMPONENT runtree)
