@@ -31,6 +31,11 @@ set(_manager_goc
     ${_cd}/CUtil/cutilCommon.goc
     ${_cd}/CUtil/cutilUtil.goc
     ${_cd}/CUtil/cutilError.goc
+    ${_cd}/CUtil/cutilFileOpLow.goc
+    ${_cd}/CUtil/cutilFileOpMiddle.goc
+    ${_cd}/CUtil/cutilFileOpHigh.goc
+    ${_cd}/CUtil/cutilDummyObj.goc
+    ${_cd}/CUtil/cutilEC.goc
     ${_cd}/CView/cviewManager.goc)
 
 geos_geode(manager TREE SYSTEM/SYSAPPL GP manager32.gp REV geomanager.rev

@@ -1,0 +1,361 @@
+/*
+ * cutilFileOpLow.goc -- the low parts of the file operations
+ * (cutilFileOpLow.asm): system folders, the progress boxes of delete,
+ * throw away, copy and move and their names, the boxes of a detach while
+ * active.  (TryCloseOrSaveFile and EnsureLocalStandardPathSubdirs are not
+ * in GeoManager.)  Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+/***********************************************************************
+ *		CheckSystemFolderDestruction
+ ***********************************************************************
+ * SYNOPSIS:	whether an operation on name (in the current directory)
+ *		would hit a GEOS system folder (DOCUMENT, SYSTEM ...)
+ * RETURN:	ERROR_SYSTEM_FOLDER_DESTRUCTION if so, else 0
+ ***********************************************************************/
+word
+CheckSystemFolderDestruction(const TCHAR *name)
+{
+    PathName buf;
+    TCHAR *p = buf;
+    const TCHAR *rest = buf;
+    DiskHandle disk;
+
+    buf[0] = 0;
+    disk = FileConstructActualPath(&p, sizeof(buf), 0, name, FALSE);
+    (void) FileParseStandardPath(disk, &rest);
+    /* nothing after the standard path: it is one */
+    if (rest[0] == 0 || (rest[0] == C_BACKSLASH && rest[1] == 0)) {
+	return ERROR_SYSTEM_FOLDER_DESTRUCTION;
+    }
+    return 0;
+}
+
+/***********************************************************************
+ *		CompareTransferSrcDest
+ ***********************************************************************
+ * SYNOPSIS:	whether the source and destination of a quick transfer
+ *		(folders or tree) are on different disks
+ * RETURN:	TRUE if different
+ ***********************************************************************/
+Boolean
+CompareTransferSrcDest(optr dest, optr source)
+{
+    DiskInfoStruct info;
+    DiskHandle d, s;
+
+    d = @call dest::MSG_GET_DISK_INFO(&info);
+    s = @call source::MSG_GET_DISK_INFO(&info);
+    return !CompareDiskHandles(s, d);
+}
+
+/***********************************************************************
+ *		CreateDirStuff
+ ***********************************************************************
+ * SYNOPSIS:	the name entry of the create folder box emptied
+ ***********************************************************************/
+void
+CreateDirStuff(void)
+{
+    CallSetText(@CreateDirNameEntry, _TEXT(""));
+}
+
+/*
+ * The objects of each FileOperationProgressTypes (the asm's tables,
+ * indexed by type, FOPT_NONE 0 and counting by 2).
+ */
+static const ChunkHandle *
+FOPTEntry(const ChunkHandle *table, FileOperationProgressTypes type)
+{
+    EC_ERROR_IF(type == FOPT_NONE || (type & 1) || type > FOPT_MOVE,
+		BAD_FILE_OP_PROGRESS_TYPE);
+    return &table[type / 2];
+}
+
+static ChunkHandle
+FileOpProgressBox(FileOperationProgressTypes type)
+{
+    const ChunkHandle t[] = { 0, DeleteProgressBox, DeleteProgressBox,
+			      MoveCopyProgressBox, MoveCopyProgressBox };
+    return *FOPTEntry(t, type);
+}
+
+static ChunkHandle
+FileOpProgressSrcName(FileOperationProgressTypes type)
+{
+    const ChunkHandle t[] = { 0, DeleteProgressName, DeleteProgressName,
+			      MoveCopyProgressFrom, MoveCopyProgressFrom };
+    return *FOPTEntry(t, type);
+}
+
+static ChunkHandle
+FileOpProgressDestName(FileOperationProgressTypes type)
+{
+    const ChunkHandle t[] = { 0, 0, 0,
+			      MoveCopyProgressTo, MoveCopyProgressTo };
+    return *FOPTEntry(t, type);
+}
+
+static ChunkHandle
+FileOpProgressMoniker(FileOperationProgressTypes type)
+{
+    const ChunkHandle t[] = { 0, DeleteProgressMoniker,
+			      ThrowAwayProgressMoniker,
+			      CopyProgressMoniker, MoveProgressMoniker };
+    return *FOPTEntry(t, type);
+}
+
+static ChunkHandle
+FileOpProgressMonikerObj(FileOperationProgressTypes type)
+{
+    const ChunkHandle t[] = { 0, DeleteProgressNameGroup,
+			      DeleteProgressNameGroup,
+			      MoveCopyProgressFromGroup,
+			      MoveCopyProgressFromGroup };
+    return *FOPTEntry(t, type);
+}
+
+static ChunkHandle
+FileOpProgressStopTrigger(FileOperationProgressTypes type)
+{
+    const ChunkHandle t[] = { 0, DeleteProgressCancel, DeleteProgressCancel,
+			      MoveCopyProgressCancel, MoveCopyProgressCancel };
+    return *FOPTEntry(t, type);
+}
+
+/***********************************************************************
+ *		SetFileOpProgressBox
+ ***********************************************************************
+ * SYNOPSIS:	the progress box of a file operation readied (it comes
+ *		up with the first file, UpdateProgressCommon)
+ ***********************************************************************/
+void
+SetFileOpProgressBox(FileOperationProgressTypes type)
+{
+    ChunkHandle moniker;
+    MemHandle ui = OptrToHandle(@DeleteProgressBox);	/* ProgressUI */
+
+    fileOpProgressType = type;
+    cancelOperation = 0;
+    cancelMonikerToChange = FileOpProgressMonikerObj(type);
+    moniker = FileOpProgressMoniker(type);
+    if (moniker) {
+	@call ConstructOptr(ui, cancelMonikerToChange)::
+	    MSG_GEN_USE_VIS_MONIKER(moniker, VUM_NOW);
+	@call ConstructOptr(ui, FileOpProgressStopTrigger(type))::
+	    MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    fileOpProgressBoxUp = FALSE;
+}
+
+/***********************************************************************
+ *		SetActiveFileOpMonikers / ClearActiveFileOpMonikers
+ ***********************************************************************
+ * SYNOPSIS:	the monikers of the source and destination of the box of
+ *		a detach while a file operation is active (chunks of
+ *		ActiveUI); cleared to ActiveEmptyMoniker
+ ***********************************************************************/
+void
+SetActiveFileOpMonikers(ChunkHandle source, ChunkHandle dest)
+{
+    @call ActiveFileOpSourceGroup::MSG_GEN_USE_VIS_MONIKER(source, VUM_NOW);
+    @call ActiveFileOpDestinationGroup::MSG_GEN_USE_VIS_MONIKER(dest,
+								VUM_NOW);
+}
+
+void
+ClearActiveFileOpMonikers(void)
+{
+    SetActiveFileOpMonikers(ActiveEmptyMoniker, ActiveEmptyMoniker);
+}
+
+/***********************************************************************
+ *		SetProgressAndUpdateActiveFileOpIfNeeded
+ ***********************************************************************
+ * SYNOPSIS:	a name into a progress text field (of ProgressUI) and
+ *		into the text field of the active box (of ActiveUI) if a
+ *		detach waits for the file operation
+ * PASS:	fqth	the FileQuickTransferHeader (path and disk)
+ *		name	the name
+ *		disk	the disk of the operation; 0 the current directory,
+ *			-1 the name alone
+ ***********************************************************************/
+static void
+SetProgressAndUpdateActiveFileOpIfNeeded(const FileQuickTransferHeader *fqth,
+					 const TCHAR *name, word disk,
+					 ChunkHandle progressText,
+					 ChunkHandle activeText)
+{
+    TCHAR buf[PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE];
+    TCHAR *p = buf;
+    const TCHAR *text = name;
+
+    if (disk != (word) -1) {
+	buf[0] = 0;
+	(void) FileConstructFullPath(&p, sizeof(buf), (DiskHandle) disk,
+				     disk ? fqth->FQTH_pathname : _TEXT(""),
+				     TRUE);
+	if (p == buf || p[-1] != C_BACKSLASH) {
+	    *p++ = C_BACKSLASH;
+	}
+	strncpy(p, name, FILE_LONGNAME_BUFFER_SIZE);
+	p[FILE_LONGNAME_BUFFER_SIZE - 1] = 0;
+	text = buf;
+    }
+    CallSetText(ConstructOptr(OptrToHandle(@DeleteProgressBox),
+			      progressText), text);
+    if (detachActiveHandling && activeType == ACTIVE_TYPE_FILE_OPERATION) {
+	CallSetText(ConstructOptr(OptrToHandle(@ActiveFileOpSourceGroup),
+				  activeText), text);
+    }
+}
+
+static void
+SetFileOpProgressSrcName(FileOperationProgressTypes type,
+			 const FileQuickTransferHeader *fqth,
+			 const TCHAR *name, word disk)
+{
+    SetProgressAndUpdateActiveFileOpIfNeeded(fqth, name, disk,
+					     FileOpProgressSrcName(type),
+					     ActiveFileOpSource);
+}
+
+static void
+SetFileOpProgressDestName(FileOperationProgressTypes type,
+			  const FileQuickTransferHeader *fqth,
+			  const TCHAR *name, word disk)
+{
+    ChunkHandle field = FileOpProgressDestName(type);
+
+    if (field) {
+	SetProgressAndUpdateActiveFileOpIfNeeded(fqth, name, disk, field,
+						 ActiveFileOpDestination);
+    }
+}
+
+/***********************************************************************
+ *		TakeDownFileOpBox
+ ***********************************************************************
+ * SYNOPSIS:	the progress box of type down, if up (its names emptied)
+ ***********************************************************************/
+static void
+TakeDownFileOpBox(FileOperationProgressTypes type)
+{
+    if (!fileOpProgressBoxUp) {
+	return;
+    }
+    SetFileOpProgressSrcName(type, NULL, _TEXT(""), (word) -1);
+    SetFileOpProgressDestName(type, NULL, _TEXT(""), (word) -1);
+    if (detachActiveHandling && activeType == ACTIVE_TYPE_FILE_OPERATION) {
+	ClearActiveFileOpMonikers();
+	if (hackModalBoxUp) {
+	    InformActiveBoxOfAttention();
+	}
+    }
+    (void) @call ConstructOptr(OptrToHandle(@DeleteProgressBox),
+			FileOpProgressBox(type))::
+	MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    fileOpProgressBoxUp = FALSE;
+}
+
+/***********************************************************************
+ *		ClearFileOpProgressBox / RemoveFileOpProgressBox
+ ***********************************************************************
+ * SYNOPSIS:	the progress box down and the type FOPT_NONE (Clear), or
+ *		only the box down (Remove)
+ ***********************************************************************/
+void
+ClearFileOpProgressBox(void)
+{
+    FileOperationProgressTypes type = fileOpProgressType;
+
+    fileOpProgressType = FOPT_NONE;
+    TakeDownFileOpBox(type);
+}
+
+void
+RemoveFileOpProgressBox(void)
+{
+    if (fileOpProgressType != FOPT_NONE) {
+	TakeDownFileOpBox(fileOpProgressType);
+    }
+}
+
+/***********************************************************************
+ *		UpdateProgressForFOPT
+ ***********************************************************************
+ * SYNOPSIS:	the names of the progress box: the source (in the
+ *		current directory for a delete or throw away, else in the
+ *		path of fqth), the destination (in the current directory)
+ ***********************************************************************/
+static void
+UpdateProgressForFOPT(const FileQuickTransferHeader *fqth,
+		      const FileOperationInfoEntry *foie, const TCHAR *dest)
+{
+    FileOperationProgressTypes type = fileOpProgressType;
+    word disk = 0;
+
+    if (type == FOPT_NONE) {
+	return;
+    }
+    if (type != FOPT_DELETE) {
+	/* (the asm: only a delete in the current directory; a throw
+	 * away has its source in the header as a move) */
+	disk = fqth->FQTH_diskHandle;
+    }
+    SetFileOpProgressSrcName(type, fqth, foie->FOIE_name, disk);
+    if (dest == NULL || dest[0] == 0 || type == FOPT_DELETE ||
+	type == FOPT_THROW_AWAY) {
+	return;
+    }
+    SetFileOpProgressDestName(type, fqth, dest, 0);
+}
+
+/***********************************************************************
+ *		UpdateProgressCommon
+ ***********************************************************************
+ * SYNOPSIS:	the progress box updated for a file (and brought up)
+ * PASS:	fqth, foie	the source; dest the destination name, if any
+ * RETURN:	0 to go on, YESNO_CANCEL if the user stopped the operation
+ ***********************************************************************/
+word
+UpdateProgressCommon(const FileQuickTransferHeader *fqth,
+		     const FileOperationInfoEntry *foie, const TCHAR *dest)
+{
+    byte cancel = cancelOperation;
+
+    cancelOperation = 0;
+    if (cancel) {
+	return YESNO_CANCEL;
+    }
+    if (fileOpProgressType == FOPT_NONE) {
+	return 0;
+    }
+    EC_ERROR_IF((fileOpProgressType & 1) || fileOpProgressType > FOPT_MOVE,
+		BAD_FILE_OP_PROGRESS_TYPE);
+    if (fileOpProgressType == FOPT_DELETE && !showDeleteProgress) {
+	return 0;
+    }
+    UpdateProgressForFOPT(fqth, foie, dest);
+    if (!fileOpProgressBoxUp) {
+	fileOpProgressBoxUp = TRUE;
+	@call ConstructOptr(OptrToHandle(@DeleteProgressBox),
+			    FileOpProgressBox(fileOpProgressType))::
+	    MSG_GEN_INTERACTION_INITIATE();
+    }
+    return 0;
+}
+
+/***********************************************************************
+ *		UtilCheckInfoEntrySubdir
+ ***********************************************************************
+ * SYNOPSIS:	whether a FileOperationInfoEntry is a directory (not a
+ *		link to one)
+ ***********************************************************************/
+Boolean
+UtilCheckInfoEntrySubdir(const FileOperationInfoEntry *foie)
+{
+    return !(foie->FOIE_attrs & FA_LINK) && (foie->FOIE_attrs & FA_SUBDIR);
+}

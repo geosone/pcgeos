@@ -1,0 +1,823 @@
+/*
+ * cutilFileOpMiddle.goc -- the middle of the file operations
+ * (cutilFileOpMiddle.asm): a file or a directory tree copied, moved,
+ * deleted or sized, and the warnings on the way.  A result word is an
+ * error (or a YESNO_ answer that stops), 0 for none (the asm's carry
+ * clear).  A directory's files are enumerated into a block of
+ * FileOperationInfoEntry after a FileQuickTransferHeader; the parent
+ * block stays locked meanwhile (the asm unlocked it and fixed up its
+ * segments).  Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+/* the FileOperationInfoEntry after a FileQuickTransferHeader */
+#define FQT_FILES(fqth) ((FileOperationInfoEntry *) ((fqth) + 1))
+
+/* is an option of a GenBooleanGroup of the options menu set */
+static Boolean
+OptionSet(optr group, word option)
+{
+    return @call group::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(option);
+}
+
+/* the error of a FileSetCurrentPath, 0 if none */
+static word
+SetPath(DiskHandle disk, const TCHAR *path)
+{
+    if (FileSetCurrentPath(disk, path) == 0) {
+	word e = ThreadGetError();
+	return e ? e : ERROR_PATH_NOT_FOUND;
+    }
+    return 0;
+}
+
+/***********************************************************************
+ *		FileMoveReadOnlyCheck
+ ***********************************************************************
+ * SYNOPSIS:	a read-only file to move: asked about if "Confirm Read
+ *		Only" is set; the read-only bit of the source cleared
+ *		(the destination's set again by the caller)
+ * RETURN:	*answer YESNO_YES to move it, else not; an error
+ ***********************************************************************/
+word
+FileMoveReadOnlyCheck(const FileQuickTransferHeader *fqth,
+		      const FileOperationInfoEntry *foie, word *answer)
+{
+    word error;
+
+    *answer = YESNO_YES;
+    if (OptionSet(@OptionsDeleteWarnings, OMI_CONFIRM_READ_ONLY)) {
+	*answer = DesktopYesNoWarning(WARNING_MOVE_READONLY, NULL);
+	if (*answer != YESNO_YES) {
+	    return 0;
+	}
+    }
+    FilePushDir();
+    error = SetPath(fqth->FQTH_diskHandle, fqth->FQTH_pathname);
+    if (!error) {
+	error = FileSetAttributes(foie->FOIE_name,
+				  foie->FOIE_attrs & ~FA_RDONLY);
+    }
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		DesktopFileMoveLocal
+ ***********************************************************************
+ * SYNOPSIS:	a move as a FileCopyLocal and a FileDelete (the file
+ *		system has no local move); the source path absolute if
+ *		its disk is given
+ ***********************************************************************/
+word
+DesktopFileMoveLocal(const TCHAR *source, DiskHandle sourceDisk,
+		     const TCHAR *dest, DiskHandle destDisk)
+{
+    word error;
+
+    error = FileCopyLocal(source, dest, sourceDisk, destDisk);
+    if (error) {
+	return error;
+    }
+    FilePushDir();
+    error = SetPath(sourceDisk, _TEXT("\\"));
+    if (!error) {
+	error = FileDelete(source);
+    }
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		SetUpForRecurError
+ ***********************************************************************
+ * SYNOPSIS:	the full name of foie (in the path of fqth) into
+ *		pathBuffer and foie into fileOperationInfoEntryBuffer, for
+ *		an error of a recursive operation
+ ***********************************************************************/
+void
+SetUpForRecurError(const FileQuickTransferHeader *fqth,
+		   const FileOperationInfoEntry *foie)
+{
+    TCHAR *p = pathBuffer;
+
+    pathBuffer[0] = 0;
+    (void) FileConstructFullPath(&p, sizeof(pathBuffer),
+				 fqth->FQTH_diskHandle, fqth->FQTH_pathname,
+				 TRUE);
+    if (p == pathBuffer || p[-1] != C_BACKSLASH) {
+	*p++ = C_BACKSLASH;
+    }
+    strncpy(p, foie->FOIE_name, sizeof(pathBuffer) - (p - pathBuffer));
+    pathBuffer[sizeof(pathBuffer) - 1] = 0;
+    fileOperationInfoEntryBuffer = *foie;
+}
+
+/***********************************************************************
+ *		FileCopyOrMoveFile
+ ***********************************************************************
+ * SYNOPSIS:	a file moved or copied by action into the current
+ *		directory; the progress box updated
+ * PASS:	fqth, foie	the source; dest the destination name
+ * RETURN:	an error (the full ones of the copy for no space)
+ ***********************************************************************/
+word
+FileCopyOrMoveFile(const FileQuickTransferHeader *fqth,
+		   const FileOperationInfoEntry *foie, const TCHAR *dest,
+		   FileActionRoutine *action)
+{
+    TCHAR src[PATH_BUFFER_SIZE];
+    TCHAR *p = src;
+    DiskHandle srcDisk;
+    word error;
+
+    error = UpdateProgressCommon(fqth, foie, dest);
+    if (error) {
+	return error;
+    }
+    SetUpForRecurError(fqth, foie);
+    FilePushDir();
+    error = SetPath(fqth->FQTH_diskHandle, fqth->FQTH_pathname);
+    if (error) {
+	FilePopDir();
+	return error;
+    }
+    src[0] = 0;
+    srcDisk = FileConstructFullPath(&p, sizeof(src), 0, foie->FOIE_name,
+				    FALSE);
+    FilePopDir();
+    error = action(src, srcDisk, dest, 0);
+    if (!error) {
+	return 0;
+    }
+    if (error == ERROR_FILE_FORMAT_MISMATCH) {
+	error = ERROR_FILE_EXISTS;
+    }
+    if (error == ERROR_SHORT_READ_WRITE) {
+	PathName buf;
+	TCHAR *b = buf;
+	DiskHandle disk;
+
+	error = ERROR_INSUFFICIENT_SPACE_NO_SUGGESTION;
+	buf[0] = 0;
+	disk = FileConstructActualPath(&b, sizeof(buf), 0, _TEXT("."),
+				       FALSE);
+	if (disk == geosDiskHandle) {
+	    error = ERROR_INSUFFICIENT_SPACE;
+	}
+	if (usingWastebasket != NOT_THE_WASTEBASKET) {
+	    error = ERROR_WASTEBASKET_FULL;
+	}
+    }
+    return error;
+}
+
+/* the attributes of a FileOperationInfoEntry FileEnum returns */
+static FileExtAttrDesc fileEnumDirReturnAttrs[] = {
+    { FEA_NAME, (void *) offsetof(FileOperationInfoEntry, FOIE_name),
+      sizeof(FileLongName), NULL },
+    { FEA_FILE_TYPE, (void *) offsetof(FileOperationInfoEntry, FOIE_type),
+      sizeof(word), NULL },
+    { FEA_FILE_ATTR, (void *) offsetof(FileOperationInfoEntry, FOIE_attrs),
+      sizeof(FileAttrs), NULL },
+    { FEA_FLAGS, (void *) offsetof(FileOperationInfoEntry, FOIE_flags),
+      sizeof(GeosFileHeaderFlags), NULL },
+    { FEA_DESKTOP_INFO, (void *) offsetof(FileOperationInfoEntry, FOIE_info),
+      sizeof(word), NULL },
+    { FEA_PATH_INFO, (void *) offsetof(FileOperationInfoEntry,
+				       FOIE_pathInfo),
+      sizeof(DirPathInfo), NULL },
+    { FEA_END_OF_LIST, NULL, 0, NULL }
+};
+
+/***********************************************************************
+ *		FileEnumDirToFQT
+ ***********************************************************************
+ * SYNOPSIS:	the files of the directory foie (in the path of fqth)
+ *		enumerated into a new FileQuickTransfer block
+ * RETURN:	an error, or 0 with the block in *block, locked at
+ *		*newFqth, and the directory pushed as the current one
+ *		(FilePopDir by the caller)
+ ***********************************************************************/
+word
+FileEnumDirToFQT(const FileQuickTransferHeader *fqth,
+		 const FileOperationInfoEntry *foie, MemHandle *block,
+		 FileQuickTransferHeader **newFqth)
+{
+    FileEnumParams params;
+    FileQuickTransferHeader *h;
+    FileOperationInfoEntry *f;
+    word n, noFit, error, i;
+
+    FilePushDir();
+    error = SetPath(fqth->FQTH_diskHandle, fqth->FQTH_pathname);
+    if (!error) {
+	error = SetPath(0, foie->FOIE_name);
+    }
+    if (error) {
+	FilePopDir();
+	return error;
+    }
+    memset(&params, 0, sizeof(params));
+    params.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_DIRS |
+			     FESF_LEAVE_HEADER;
+    params.FEP_returnAttrs = fileEnumDirReturnAttrs;
+    params.FEP_returnSize = sizeof(FileOperationInfoEntry);
+    params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    params.FEP_headerSize = sizeof(FileQuickTransferHeader);
+    *block = 0;
+    n = FileEnum(&params, block, &noFit);
+    if (*block == 0) {
+	/* (no files: a block with the header alone) */
+	error = ThreadGetError();
+	if (error) {
+	    FilePopDir();
+	    return error;
+	}
+	*block = MemAlloc(sizeof(FileQuickTransferHeader), HF_DYNAMIC,
+			  HAF_ZERO_INIT);
+	if (*block == 0) {
+	    FilePopDir();
+	    return ERROR_INSUFFICIENT_MEMORY;
+	}
+	n = 0;
+    }
+    h = MemLock(*block);
+    h->FQTH_nextBlock = 0;
+    h->FQTH_diskHandle = FileGetCurrentPath(h->FQTH_pathname,
+					    sizeof(h->FQTH_pathname));
+    h->FQTH_numFiles = n;
+    /* (a word of FEA_FILE_TYPE in the int of the enum) */
+    for (i = 0, f = FQT_FILES(h); i < n; i++, f++) {
+	f->FOIE_type = (GeosFileType) (word) f->FOIE_type;
+    }
+    *newFqth = h;
+    return 0;
+}
+
+/***********************************************************************
+ *		CopyDirExtAttributes
+ ***********************************************************************
+ * SYNOPSIS:	the extended attributes of the directory foie (in the
+ *		path of fqth) copied to dest (in the current directory)
+ ***********************************************************************/
+static word
+CopyDirExtAttributes(const FileQuickTransferHeader *fqth,
+		     const FileOperationInfoEntry *foie, const TCHAR *dest)
+{
+    PathBuffer *pb = ShellAllocPathBuffer();
+    word error;
+
+    memcpy(pb->PB_path, fqth->FQTH_pathname, sizeof(PathName));
+    ShellCombineFileAndPath(pb->PB_path, foie->FOIE_name);
+    error = FileCopyPathExtAttributes(pb->PB_path, fqth->FQTH_diskHandle,
+				      dest, 0);
+    ShellFreePathBuffer(pb);
+    return error;
+}
+
+/***********************************************************************
+ *		DoRemoteFileCheck
+ ***********************************************************************
+ * SYNOPSIS:	whether a file that is not local is to be treated as
+ *		read-only (the user is asked once)
+ ***********************************************************************/
+Boolean
+DoRemoteFileCheck(const FileOperationInfoEntry *foie)
+{
+    if (foie->FOIE_pathInfo & DPI_EXISTS_LOCALLY) {
+	return FALSE;
+    }
+    if (howToHandleRemoteFiles == RFBT_NOT_DETERMINED) {
+	howToHandleRemoteFiles =
+	    (DesktopYesNoWarning(WARNING_TREAT_REMOTE_FILES_LIKE_READ_ONLY,
+				 NULL) == YESNO_YES) ?
+	    RFBT_LIKE_READ_ONLY : RFBT_LIKE_NORMAL;
+    }
+    return howToHandleRemoteFiles != RFBT_LIKE_NORMAL;
+}
+
+/***********************************************************************
+ *		FileCreateDirWithError
+ ***********************************************************************
+ * SYNOPSIS:	FileCreateDir, ERROR_ACCESS_DENIED made
+ *		ERROR_CANT_CREATE_DIR
+ ***********************************************************************/
+word
+FileCreateDirWithError(const TCHAR *name)
+{
+    word error = FileCreateDir(name);
+
+    if (error == ERROR_ACCESS_DENIED) {
+	error = ERROR_CANT_CREATE_DIR;
+    }
+    return error;
+}
+
+/***********************************************************************
+ *		DeleteReadOnlyWarning
+ ***********************************************************************
+ * SYNOPSIS:	the user asked about deleting a read-only file (the one
+ *		of fileOperationInfoEntryBuffer) if "Confirm Read Only"
+ * RETURN:	YESNO_YES, YESNO_NO, YESNO_CANCEL or DESK_DB_DETACH
+ ***********************************************************************/
+word
+DeleteReadOnlyWarning(void)
+{
+    if (!OptionSet(@OptionsDeleteWarnings, OMI_CONFIRM_READ_ONLY)) {
+	return YESNO_YES;
+    }
+    return DesktopYesNoWarning(WARNING_DELETE_READONLY, NULL);
+}
+
+/***********************************************************************
+ *		FileDeleteDirWithError
+ ***********************************************************************
+ * SYNOPSIS:	the directory foie (in the current directory) deleted,
+ *		the progress updated; a read-only one after asking
+ ***********************************************************************/
+word
+FileDeleteDirWithError(const FileQuickTransferHeader *fqth,
+		       const FileOperationInfoEntry *foie)
+{
+    word error;
+    FileAttrs attrs;
+
+    error = UpdateProgressCommon(fqth, foie, NULL);
+    if (error) {
+	return error;
+    }
+    for (;;) {
+	error = FileDeleteDir(foie->FOIE_name);
+	if (!error) {
+	    return 0;
+	}
+	if (error != ERROR_ACCESS_DENIED) {
+	    break;
+	}
+	attrs = FileGetAttributes(foie->FOIE_name);
+	if (!(attrs & FA_RDONLY)) {
+	    break;
+	}
+	if (!loggingOut) {
+	    word answer = DeleteReadOnlyWarning();
+	    if (answer != YESNO_YES) {
+		error = answer;
+		break;
+	    }
+	}
+	/* (the subdirectory bit cannot be set) */
+	(void) FileSetAttributes(foie->FOIE_name,
+				 attrs & ~(FA_RDONLY | FA_SUBDIR));
+    }
+    /* logging out: no box to tell the user */
+    return loggingOut ? 0 : error;
+}
+
+/***********************************************************************
+ *		FileCopyMoveDir
+ ***********************************************************************
+ * SYNOPSIS:	a directory and its contents copied or moved into dest
+ *		(made in the current directory); the files by
+ *		dirCopyMoveRoutine; a moved source deleted at the end
+ * PASS:	enteredFileOpRecursion 0 at the top, 1 below
+ ***********************************************************************/
+word
+FileCopyMoveDir(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie,
+		const TCHAR *dest)
+{
+    MemHandle block;
+    FileQuickTransferHeader *sub;
+    FileOperationInfoEntry *f;
+    word error, n;
+
+    error = UpdateProgressCommon(fqth, foie, dest);
+    if (error) {
+	return error;
+    }
+    SetUpForRecurError(fqth, foie);
+    error = FileCreateDirWithError(dest);
+    if (error) {
+	return error;
+    }
+    (void) CopyDirExtAttributes(fqth, foie, dest);
+    error = FileEnumDirToFQT(fqth, foie, &block, &sub);
+    if (error) {
+	return error;
+    }
+    /* back in the destination, into the new directory */
+    FilePopDir();
+    FilePushDir();
+    error = SetPath(0, dest);
+    for (n = sub->FQTH_numFiles, f = FQT_FILES(sub); !error && n; n--, f++) {
+	enteredFileOpRecursion = 1;
+	if (UtilCheckInfoEntrySubdir(f)) {
+	    error = FileCopyMoveDir(sub, f, f->FOIE_name);
+	} else {
+	    error = dirCopyMoveRoutine(sub, f, f->FOIE_name);
+	}
+	if (error == ERROR_FILE_IN_USE || error == ERROR_ACCESS_DENIED ||
+	    error == ERROR_SHARING_VIOLATION) {
+	    /* skip the file if the user says so */
+	    error = DesktopYesNoWarning(WARNING_RECURSIVE_ACCESS_DENIED,
+					f->FOIE_name);
+	    if (error == YESNO_YES) {
+		error = 0;
+	    }
+	}
+    }
+    MemFree(block);
+    if (!error && dirCopyMoveRoutine != FileCopyFile &&
+	!DoRemoteFileCheck(foie)) {
+	/* a move: the source directory deleted */
+	error = SetPath(fqth->FQTH_diskHandle, fqth->FQTH_pathname);
+	if (!error) {
+	    SetUpForRecurError(fqth, foie);
+	    error = FileDeleteDirWithError(fqth, foie);
+	}
+    }
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		FileRootGetAttributes / FileIsFileADirectory
+ ***********************************************************************
+ * SYNOPSIS:	the attributes of a file, FA_SUBDIR for the root; whether
+ *		it is a directory (not a link to one)
+ ***********************************************************************/
+word
+FileRootGetAttributes(const TCHAR *name, FileAttrs *attrs)
+{
+    EC_ERROR_IF(name[0] && name[1] == ':', DRIVE_LETTER_NOT_ALLOWED);
+    if (name[0] == C_BACKSLASH && name[1] == 0) {
+	*attrs = FA_SUBDIR;
+	return 0;
+    }
+    *attrs = FileGetAttributes(name);
+    return ThreadGetError();
+}
+
+static Boolean
+FileIsFileADirectory(const TCHAR *name)
+{
+    FileAttrs attrs;
+
+    if (FileRootGetAttributes(name, &attrs)) {
+	return FALSE;
+    }
+    return !(attrs & FA_LINK) && (attrs & FA_SUBDIR);
+}
+
+/* what FileEnum returns for sizing a directory */
+typedef struct {
+    FileOperationInfoEntry	FSADA_common;
+    dword			FSADA_size;
+    word			FSADA_fileType;
+} FSADAttrs;
+
+static FileExtAttrDesc fileSizeDirReturnAttrs[] = {
+    { FEA_NAME, (void *) offsetof(FSADAttrs, FSADA_common.FOIE_name),
+      sizeof(FileLongName), NULL },
+    { FEA_FLAGS, (void *) offsetof(FSADAttrs, FSADA_common.FOIE_flags),
+      sizeof(GeosFileHeaderFlags), NULL },
+    { FEA_FILE_ATTR, (void *) offsetof(FSADAttrs, FSADA_common.FOIE_attrs),
+      sizeof(FileAttrs), NULL },
+    { FEA_SIZE, (void *) offsetof(FSADAttrs, FSADA_size), sizeof(dword),
+      NULL },
+    { FEA_FILE_TYPE, (void *) offsetof(FSADAttrs, FSADA_fileType),
+      sizeof(word), NULL },
+    { FEA_END_OF_LIST, NULL, 0, NULL }
+};
+
+/***********************************************************************
+ *		FileSizeAllDir
+ ***********************************************************************
+ * SYNOPSIS:	the sizes of the files in the directory name (in the
+ *		current directory) and below added to totalDirSize (the
+ *		header of a GEOS file 256 bytes more)
+ ***********************************************************************/
+static word
+FileSizeAllDir(const TCHAR *name)
+{
+    FileEnumParams params;
+    MemHandle block = 0;
+    FSADAttrs *a;
+    word n, noFit, error;
+
+    FilePushDir();
+    error = SetPath(0, name);
+    if (error) {
+	FilePopDir();
+	return error;
+    }
+    memset(&params, 0, sizeof(params));
+    params.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_DIRS;
+    params.FEP_returnAttrs = fileSizeDirReturnAttrs;
+    params.FEP_returnSize = sizeof(FSADAttrs);
+    params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    n = FileEnum(&params, &block, &noFit);
+    if (n && block) {
+	enteredFileOpRecursion = 1;
+	a = MemLock(block);
+	for (; n; n--, a++) {
+	    if (UtilCheckInfoEntrySubdir(&a->FSADA_common)) {
+		error = FileSizeAllDir(a->FSADA_common.FOIE_name);
+		if (error) {
+		    break;
+		}
+	    } else {
+		totalDirSize += a->FSADA_size;
+		if (a->FSADA_fileType != GFT_NOT_GEOS_FILE) {
+		    totalDirSize += 256;
+		}
+	    }
+	}
+	MemFree(block);
+    }
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		FileDirGetSize
+ ***********************************************************************
+ * SYNOPSIS:	the size of a file (256 more for a GEOS file) or of a
+ *		directory and all in it, in the current directory
+ * RETURN:	an error, or 0 and the size in *size
+ ***********************************************************************/
+word
+FileDirGetSize(const TCHAR *name, dword *size)
+{
+    word error, type = GFT_NOT_GEOS_FILE;
+
+    if (FileIsFileADirectory(name)) {
+	totalDirSize = 0;
+	recurErrorFlag = 1;
+	enteredFileOpRecursion = 0;
+	error = FileSizeAllDir(name);
+	if (!error) {
+	    *size = totalDirSize;
+	}
+	return error;
+    }
+    error = FileGetPathExtAttributes(name, FEA_SIZE, size, sizeof(dword));
+    if (!error) {
+	error = FileGetPathExtAttributes(name, FEA_FILE_TYPE, &type,
+					 sizeof(word));
+    }
+    if (!error && type != GFT_NOT_GEOS_FILE) {
+	*size += 256;
+    }
+    return error;
+}
+
+/***********************************************************************
+ *		CheckRootSrcOperation / CheckRootDestOperation
+ ***********************************************************************
+ * SYNOPSIS:	ERROR_ROOT_FILE_OPERATION for the root directory, else 0
+ ***********************************************************************/
+word
+CheckRootSrcOperation(const TCHAR *name)
+{
+    EC_ERROR_IF(name[0] && name[1] == ':', DRIVE_LETTER_NOT_ALLOWED);
+    if (name[0] == C_BACKSLASH && name[1] == 0) {
+	return ERROR_ROOT_FILE_OPERATION;
+    }
+    return 0;
+}
+
+word
+CheckRootDestOperation(const TCHAR *name)
+{
+    return CheckRootSrcOperation(name);
+}
+
+/***********************************************************************
+ *		DeleteWarningCommon
+ ***********************************************************************
+ * SYNOPSIS:	the user warned about deleting a file, if "multiple
+ *		warnings" is set (no skip trigger for a single file)
+ * RETURN:	YESNO_YES, YESNO_NO, YESNO_CANCEL or DESK_DB_DETACH
+ ***********************************************************************/
+word
+DeleteWarningCommon(const FileQuickTransferHeader *fqth,
+		    const FileOperationInfoEntry *foie, word warning)
+{
+    ECCheckFileOperationInfoEntry(foie);
+    if (!OptionSet(@OptionsDeleteWarnings, OMI_MULTIPLE_WARNINGS)) {
+	return YESNO_YES;
+    }
+    /* (the asm meant to take the progress box down for a file here; its
+     * test could never hold) */
+    showDeleteProgress = FALSE;
+    if (fqth->FQTH_numFiles <= 1) {
+	warning |= DWF_NO_SKIP_TRIGGER;
+    }
+    return DesktopYesNoWarning(warning, NULL);
+}
+
+/***********************************************************************
+ *		ReplaceWarning
+ ***********************************************************************
+ * SYNOPSIS:	the user warned about replacing a file (always in the
+ *		wastebasket, else if "Confirm Replace" is set)
+ * RETURN:	YESNO_YES, YESNO_NO, YESNO_CANCEL or DESK_DB_DETACH
+ ***********************************************************************/
+word
+ReplaceWarning(const TCHAR *name)
+{
+    if (usingWastebasket != NOT_THE_WASTEBASKET) {
+	return DesktopYesNoWarning(WARNING_REPLACE_WASTEBASKET_FILE, name);
+    }
+    if (!OptionSet(@OptionsWarnings, OMI_CONFIRM_REPLACE)) {
+	return YESNO_YES;
+    }
+    return DesktopYesNoWarning(WARNING_REPLACE_32_FILE, name);
+}
+
+/***********************************************************************
+ *		FileCheckAndDelete
+ ***********************************************************************
+ * SYNOPSIS:	a file (in the current directory) deleted after the
+ *		progress, an application or a read-only file after asking
+ * PASS:	flags	FCADF_OVERRIDE_RO: a read-only one without asking
+ * RETURN:	0, an error (ERROR_ACCESS_DENIED for a busy file) or the
+ *		answer (YESNO_NO, YESNO_CANCEL, DESK_DB_DETACH)
+ ***********************************************************************/
+word
+FileCheckAndDelete(const FileQuickTransferHeader *fqth,
+		   const FileOperationInfoEntry *foie, word flags)
+{
+    word error, answer;
+    FileAttrs attrs;
+
+    if (DoRemoteFileCheck(foie)) {
+	return 0;		/* (left alone, as read-only) */
+    }
+    error = UpdateProgressCommon(fqth, foie, _TEXT(""));
+    if (error) {
+	return error;
+    }
+    if (!loggingOut && foie->FOIE_type == GFT_EXECUTABLE &&
+	OptionSet(@OptionsDeleteWarnings, OMI_CONFIRM_EXECUTABLE)) {
+	answer = DesktopYesNoWarning(WARNING_DELETING_APPLICATION, NULL);
+	if (answer != YESNO_YES) {
+	    return answer;
+	}
+    }
+    for (;;) {
+	error = FileDelete(foie->FOIE_name);
+	if (!error) {
+	    return 0;
+	}
+	if (error == ERROR_FILE_IN_USE || error == ERROR_SHARING_VIOLATION) {
+	    return ERROR_ACCESS_DENIED;
+	}
+	if (error != ERROR_ACCESS_DENIED) {
+	    return error;
+	}
+	attrs = FileGetAttributes(foie->FOIE_name);
+	if (!(attrs & FA_RDONLY)) {
+	    /* a link: likely its @dirname.000 is read-only */
+	    return ERROR_ACCESS_DENIED;
+	}
+	if (!(flags & FCADF_OVERRIDE_RO) && !loggingOut) {
+	    answer = DeleteReadOnlyWarning();
+	    if (answer != YESNO_YES) {
+		return answer;
+	    }
+	}
+	(void) FileSetAttributes(foie->FOIE_name, attrs & ~FA_RDONLY);
+    }
+}
+
+/***********************************************************************
+ *		FileDeleteAllDir
+ ***********************************************************************
+ * SYNOPSIS:	a directory (in the current directory, the path of fqth)
+ *		and all in it deleted; the directory itself kept if
+ *		skipDeletingDir at the top
+ ***********************************************************************/
+word
+FileDeleteAllDir(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie)
+{
+    MemHandle block;
+    FileQuickTransferHeader *sub;
+    FileOperationInfoEntry *f;
+    byte entered = enteredFileOpRecursion;
+    word error, n;
+
+    if (DoRemoteFileCheck(foie)) {
+	return 0;		/* (left alone, as read-only) */
+    }
+    error = FileEnumDirToFQT(fqth, foie, &block, &sub);
+    if (error) {
+	return error;
+    }
+    for (n = sub->FQTH_numFiles, f = FQT_FILES(sub); n; n--, f++) {
+	enteredFileOpRecursion = 1;
+	if (UtilCheckInfoEntrySubdir(f)) {
+	    error = FileDeleteAllDir(sub, f);
+	    if (error) {
+		break;
+	    }
+	    continue;
+	}
+	SetUpForRecurError(sub, f);
+	error = FileCheckAndDelete(sub, f, 0);
+	if (!error || error == YESNO_NO) {
+	    error = 0;
+	    continue;
+	}
+	if (error == ERROR_FILE_IN_USE || error == ERROR_ACCESS_DENIED ||
+	    error == ERROR_SHARING_VIOLATION) {
+	    if (!loggingOut) {
+		error = DesktopYesNoWarning(WARNING_RECURSIVE_ACCESS_DENIED,
+					    f->FOIE_name);
+	    }
+	    if (loggingOut || error == YESNO_YES) {
+		error = 0;
+		continue;
+	    }
+	}
+	break;
+    }
+    MemFree(block);
+    FilePopDir();
+    if (error) {
+	return error;
+    }
+    if (!entered && skipDeletingDir) {
+	return 0;
+    }
+    SetUpForRecurError(fqth, foie);
+    return FileDeleteDirWithError(fqth, foie);
+}
+
+/***********************************************************************
+ *		FileDeleteFileDirCommon
+ ***********************************************************************
+ * SYNOPSIS:	a file or directory (in the path of fqth, the current
+ *		one) deleted, after the warnings unless
+ *		FDFDCF_OVERRIDE_WARNING
+ ***********************************************************************/
+static word
+FileDeleteFileDirCommon(FileQuickTransferHeader *fqth,
+			FileOperationInfoEntry *foie, word flags)
+{
+    word error;
+
+    if (!UtilCheckInfoEntrySubdir(foie)) {
+	if (!(flags & FDFDCF_OVERRIDE_WARNING)) {
+	    error = DeleteWarningCommon(fqth, foie,
+					(foie->FOIE_attrs & FA_LINK) ?
+					WARNING_DELETE_LINK :
+					WARNING_DELETE_FILE);
+	    if (error != YESNO_YES) {
+		showDeleteProgress = TRUE;
+		return error;
+	    }
+	}
+	error = FileCheckAndDelete(fqth, foie, 0);
+    } else {
+	error = CheckRootSrcOperation(foie->FOIE_name);
+	if (!error) {
+	    error = CheckSystemFolderDestruction(foie->FOIE_name);
+	}
+	if (!error && !(flags & FDFDCF_OVERRIDE_WARNING)) {
+	    error = DeleteWarningCommon(fqth, foie, WARNING_DELETE_DIR);
+	    if (error == YESNO_YES) {
+		error = 0;
+	    }
+	}
+	if (!error) {
+	    recurErrorFlag = 1;
+	    enteredFileOpRecursion = 0;
+	    showDeleteProgress = TRUE;	/* always for a directory */
+	    error = FileDeleteAllDir(fqth, foie);
+	}
+    }
+    showDeleteProgress = TRUE;
+    return error;
+}
+
+/***********************************************************************
+ *		FileDeleteFileDir / ForceFileDeleteFileDir
+ ***********************************************************************
+ * SYNOPSIS:	a file or directory deleted, with the warnings or without
+ ***********************************************************************/
+word
+FileDeleteFileDir(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie)
+{
+    recurErrorFlag = 0;
+    return FileDeleteFileDirCommon(fqth, foie, 0);
+}
+
+word
+ForceFileDeleteFileDir(FileQuickTransferHeader *fqth,
+		       FileOperationInfoEntry *foie)
+{
+    return FileDeleteFileDirCommon(fqth, foie, FDFDCF_OVERRIDE_WARNING);
+}

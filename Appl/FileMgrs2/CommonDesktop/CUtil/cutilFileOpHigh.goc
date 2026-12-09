@@ -1,0 +1,628 @@
+/*
+ * cutilFileOpHigh.goc -- the high level of the file operations
+ * (cutilFileOpHigh.asm): the move, copy and recover of the menus, the
+ * files dragged into a folder, the wastebasket, a file copied or moved
+ * into a directory after the checks for what is there.
+ * Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+/* the FileOperationInfoEntry after a FileQuickTransferHeader */
+#define FQT_FILES(fqth) ((FileOperationInfoEntry *) ((fqth) + 1))
+
+/***********************************************************************
+ *		VerifyMenuDeleteThrowAway
+ ***********************************************************************
+ * SYNOPSIS:	the user asked once for a delete or throw away of the
+ *		menu, if "single warning" is set
+ * PASS:	msg	MSG_FM_START_DELETE or MSG_FM_START_THROW_AWAY
+ * RETURN:	TRUE to cancel
+ ***********************************************************************/
+Boolean
+VerifyMenuDeleteThrowAway(Message msg)
+{
+    if (!@call OptionsDeleteWarnings::
+	    MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(OMI_SINGLE_WARNING)) {
+	return FALSE;
+    }
+    return DesktopYesNoWarning(msg == MSG_FM_START_DELETE ?
+			       WARNING_DELETE_ITEMS :
+			       WARNING_THROW_AWAY_ITEMS, NULL) != YESNO_YES;
+}
+
+/***********************************************************************
+ *		IsThisInTheWastebasket
+ ***********************************************************************
+ * SYNOPSIS:	whether a path is the wastebasket or in it
+ * RETURN:	WB_NOT, WB_INSIDE or WB_ITSELF (the asm's carry and zero)
+ ***********************************************************************/
+word
+IsThisInTheWastebasket(const TCHAR *path, DiskHandle disk)
+{
+    PathName buf;
+    TCHAR *p = buf;
+    const TCHAR *rest = buf;
+    DiskHandle d;
+
+    buf[0] = 0;
+    d = FileConstructActualPath(&p, sizeof(buf), disk, path, FALSE);
+    if (FileParseStandardPath(d, &rest) != SP_WASTE_BASKET) {
+	return WB_NOT;
+    }
+    if (rest[0] == 0 || (rest[0] == C_BACKSLASH && rest[1] == 0)) {
+	return WB_ITSELF;
+    }
+    return WB_INSIDE;
+}
+
+/***********************************************************************
+ *		FinishUpCommon
+ ***********************************************************************
+ * SYNOPSIS:	the end of an operation on several files: the top
+ *		directory, the progress box down, not busy, not active
+ ***********************************************************************/
+static void
+FinishUpCommon(void)
+{
+    FileSetStandardPath(SP_TOP);
+    ClearFileOpProgressBox();
+    IndicateNotBusy();
+    MarkNotActive();
+    FileFlushChangeNotifications();
+}
+
+/***********************************************************************
+ *		ProcessDragFilesCommon
+ ***********************************************************************
+ * SYNOPSIS:	the files of a quick transfer (or of the menus) moved or
+ *		copied into a directory by the dummy object; errors
+ *		reported
+ * PASS:	path, disk	the destination directory
+ *		qnf		CQNF_MOVE or CQNF_COPY
+ *		mem		the file list block, or 0 for vmFile:vmBlock
+ ***********************************************************************/
+void
+ProcessDragFilesCommon(const TCHAR *path, DiskHandle disk,
+		       ClipboardQuickNotifyFlags qnf, MemHandle mem,
+		       VMFileHandle vmFile, VMBlockHandle vmBlock)
+{
+    FileQuickTransferHeader *fqth;
+    MemHandle vmMem = 0;
+    FileOperationProgressTypes type;
+    word error;
+
+    if (!DesktopMarkActive(ACTIVE_TYPE_FILE_OPERATION)) {
+	return;			/* detaching already */
+    }
+    FileBatchChangeNotifications();
+    IndicateBusy();
+    InitForWindowUpdate();
+    recurErrorFlag = 0;
+    if (FileSetCurrentPath(disk, path) == 0) {
+	error = ThreadGetError();
+	(void) DesktopOKError(error ? error : ERROR_PATH_NOT_FOUND);
+	FinishUpCommon();
+	return;
+    }
+    fqth = mem ? MemLock(mem) : VMLock(vmFile, vmBlock, &vmMem);
+    /* the move or copy the user asked for, else what the drag meant */
+    if (fqth->FQTH_UIFA & (UIFA_COPY << 8)) {
+	type = FOPT_COPY;
+    } else if (fqth->FQTH_UIFA & (UIFA_MOVE << 8)) {
+	type = FOPT_MOVE;
+    } else {
+	type = (qnf & CQNF_COPY) ? FOPT_COPY : FOPT_MOVE;
+    }
+    if (usingWastebasket != NOT_THE_WASTEBASKET) {
+	/* always a move; a delete if the wastebasket never saves (or
+	 * the user asked for a move) */
+	type = FOPT_THROW_AWAY;
+	if (fqth->FQTH_UIFA & (UIFA_MOVE << 8)) {
+	    type = FOPT_DELETE;
+	} else if (!(fqth->FQTH_UIFA & (UIFA_COPY << 8)) &&
+		   @call OptionsList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+			OMI_WB_NEVER_SAVES)) {
+	    type = FOPT_DELETE;
+	}
+    }
+    if (fqth->FQTH_numFiles) {
+	optr dummy = UtilGetDummyFromTable(FQT_FILES(fqth)->FOIE_info);
+
+	/* (the asm's messageTable) */
+	switch (type) {
+	case FOPT_DELETE:
+	    @call dummy::MSG_SHELL_OBJECT_DELETE(fqth);
+	    break;
+	case FOPT_THROW_AWAY:
+	    @call dummy::MSG_SHELL_OBJECT_THROW_AWAY(fqth);
+	    break;
+	case FOPT_COPY:
+	    @call dummy::MSG_SHELL_OBJECT_COPY(fqth);
+	    break;
+	default:
+	    @call dummy::MSG_SHELL_OBJECT_MOVE(fqth);
+	    break;
+	}
+    }
+    if (mem) {
+	MemUnlock(mem);
+    } else {
+	VMUnlock(vmMem);
+    }
+    FinishUpCommon();
+}
+
+/***********************************************************************
+ *		MenuMoveCopyCommon, MenuMoveCommon, MenuCopyCommon,
+ *		MenuRecoverCommon
+ ***********************************************************************
+ * SYNOPSIS:	the files of a file list block moved or copied to the
+ *		destination of a file selector of the menus (the block
+ *		freed); errors reported
+ ***********************************************************************/
+static void
+MenuMoveCopyCommon(MemHandle list, optr selector,
+		   ClipboardQuickNotifyFlags qnf)
+{
+    TCHAR path[PATH_BUFFER_SIZE];
+    DiskHandle disk;
+
+    if (!@call selector::MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH(
+	    path, sizeof(path)) &&
+	(disk = @call selector::MSG_GEN_PATH_GET_DISK_HANDLE()) != 0) {
+	if (IsThisInTheWastebasket(path, disk) != WB_NOT) {
+	    usingWastebasket = WASTEBASKET_WINDOW;
+	}
+	ProcessDragFilesCommon(path, disk, qnf, list, 0, 0);
+	usingWastebasket = NOT_THE_WASTEBASKET;
+    }
+    MemFree(list);
+}
+
+void
+MenuMoveCommon(MemHandle list)
+{
+    MenuMoveCopyCommon(list, @MoveToEntry, CQNF_MOVE);
+}
+
+void
+MenuCopyCommon(MemHandle list)
+{
+    MenuMoveCopyCommon(list, @CopyToEntry, CQNF_COPY);
+}
+
+void
+MenuRecoverCommon(MemHandle list)
+{
+    TCHAR path[PATH_BUFFER_SIZE];
+    DiskHandle disk = 0;
+
+    if (!@call RecoverToEntry::MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH(
+	    path, sizeof(path))) {
+	disk = @call RecoverToEntry::MSG_GEN_PATH_GET_DISK_HANDLE();
+    }
+    if (disk && IsThisInTheWastebasket(path, disk) != WB_NOT) {
+	/* (the asm leaves the block to the caller here) */
+	(void) DesktopOKError(ERROR_RECOVER_TO_WASTEBASKET);
+	return;
+    }
+    MenuMoveCopyCommon(list, @RecoverToEntry, CQNF_MOVE);
+}
+
+/***********************************************************************
+ *		GetQuickTransferMethod
+ ***********************************************************************
+ * SYNOPSIS:	a move if the files of the list are on the destination
+ *		disk (and local), else a copy
+ * RETURN:	TRUE on an error (reported), else *qnf CQNF_MOVE or
+ *		CQNF_COPY
+ ***********************************************************************/
+Boolean
+GetQuickTransferMethod(DiskHandle destDisk, MemHandle list,
+		       ClipboardQuickNotifyFlags *qnf)
+{
+    void *fqt = MemLock(list);
+    DiskHandle src;
+    FileError error;
+
+    *qnf = CQNF_COPY;
+    if (ShellGetRemoteFlagFromFQT(fqt)) {
+	MemUnlock(list);
+	return FALSE;
+    }
+    error = ShellGetTrueDiskHandleFromFQT(fqt, &src);
+    MemUnlock(list);
+    if (error) {
+	(void) DesktopOKError(error);
+	return TRUE;
+    }
+    if (destDisk & DISK_IS_STD_PATH_MASK) {
+	destDisk = geosDiskHandle;	/* the standard paths' disk */
+    }
+    if (src == destDisk) {
+	*qnf = CQNF_MOVE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		StuffUIFAIntoFileList
+ ***********************************************************************
+ * SYNOPSIS:	the UIFA flags (high byte) into the header of a file list
+ *		in a VM block
+ ***********************************************************************/
+void
+StuffUIFAIntoFileList(VMFileHandle file, VMBlockHandle block, byte uifa)
+{
+    MemHandle mh;
+    FileQuickTransferHeader *fqth = VMLock(file, block, &mh);
+
+    fqth->FQTH_UIFA = (fqth->FQTH_UIFA & 0x00ff) | ((word) uifa << 8);
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		WastebasketDeleteFiles
+ ***********************************************************************
+ * SYNOPSIS:	the files of a file list block deleted (the wastebasket
+ *		emptied)
+ ***********************************************************************/
+void
+WastebasketDeleteFiles(MemHandle list)
+{
+    FileQuickTransferHeader *fqth;
+
+    if (!DesktopMarkActive(ACTIVE_TYPE_FILE_OPERATION)) {
+	return;
+    }
+    FileBatchChangeNotifications();
+    IndicateBusy();
+    InitForWindowUpdate();
+    fqth = MemLock(list);
+    @call DefaultDummy::MSG_SHELL_OBJECT_DELETE(fqth);
+    FileFlushChangeNotifications();
+    MemUnlock(list);
+    FinishUpCommon();
+    showDeleteProgress = TRUE;
+}
+
+/***********************************************************************
+ *		UtilGetNextInfoEntryOfSameType
+ ***********************************************************************
+ * SYNOPSIS:	the entry marked done (its name emptied) and the next
+ *		one of the same type (FOIE_info) in the block found
+ * RETURN:	the next entry, NULL if none
+ ***********************************************************************/
+FileOperationInfoEntry *
+UtilGetNextInfoEntryOfSameType(FileQuickTransferHeader *fqth,
+			       FileOperationInfoEntry *foie)
+{
+    /* (the asm's bound was one entry past the last: "ja") */
+    FileOperationInfoEntry *end = FQT_FILES(fqth) + fqth->FQTH_numFiles;
+    word info = foie->FOIE_info;
+
+    foie->FOIE_name[0] = 0;
+    for (foie++; foie < end; foie++) {
+	if (foie->FOIE_info == info) {
+	    return foie;
+	}
+    }
+    return NULL;
+}
+
+/***********************************************************************
+ *		PrepFilenameForError
+ ***********************************************************************
+ * SYNOPSIS:	an entry into fileOperationInfoEntryBuffer for an error
+ ***********************************************************************/
+void
+PrepFilenameForError(const FileOperationInfoEntry *foie)
+{
+    fileOperationInfoEntryBuffer = *foie;
+}
+
+/***********************************************************************
+ *		CheckThatSourceStillExists
+ ***********************************************************************
+ * SYNOPSIS:	the error if the source (in the path of fqth) is gone
+ ***********************************************************************/
+static word
+CheckThatSourceStillExists(const FileQuickTransferHeader *fqth,
+			   const TCHAR *name)
+{
+    FileAttrs attrs;
+    word error = 0;
+
+    FilePushDir();
+    if (FileSetCurrentPath(fqth->FQTH_diskHandle, fqth->FQTH_pathname)
+	== 0) {
+	error = ThreadGetError();
+	if (!error) {
+	    error = ERROR_PATH_NOT_FOUND;
+	}
+    } else {
+	error = FileRootGetAttributes(name, &attrs);
+    }
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		IsConflictingFileRemote
+ ***********************************************************************
+ * SYNOPSIS:	where the file of the name of foie in the current
+ *		directory is: local, the source mapped in (a standard
+ *		path tree) or another file mapped in
+ * RETURN:	an error, or 0 and the ConflictLocationType in *clt
+ ***********************************************************************/
+static word
+IsConflictingFileRemote(const FileQuickTransferHeader *fqth,
+			const FileOperationInfoEntry *foie, word *clt)
+{
+    FileExtAttrDesc attrs[3];
+    DiskHandle srcDisk = 0, destDisk = 0;
+    dword srcID = 0, destID = 0;
+    DirPathInfo destPathInfo = 0;
+    word error;
+
+    attrs[0].FEAD_attr = FEA_DISK;
+    attrs[0].FEAD_value = &destDisk;
+    attrs[0].FEAD_size = sizeof(DiskHandle);
+    attrs[1].FEAD_attr = FEA_FILE_ID;
+    attrs[1].FEAD_value = &destID;
+    attrs[1].FEAD_size = sizeof(dword);
+    attrs[2].FEAD_attr = FEA_PATH_INFO;
+    attrs[2].FEAD_value = &destPathInfo;
+    attrs[2].FEAD_size = sizeof(DirPathInfo);
+    error = FileGetPathExtAttributes(foie->FOIE_name, FEA_MULTIPLE, attrs, 3);
+    if (error) {
+	return error;
+    }
+    if (destPathInfo & DPI_EXISTS_LOCALLY) {
+	*clt = CLT_LOCAL;
+	return 0;
+    }
+    FilePushDir();
+    if (FileSetCurrentPath(fqth->FQTH_diskHandle, fqth->FQTH_pathname)
+	== 0) {
+	error = ThreadGetError();
+	if (!error) {
+	    error = ERROR_PATH_NOT_FOUND;
+	}
+    } else {
+	attrs[0].FEAD_value = &srcDisk;
+	attrs[1].FEAD_value = &srcID;
+	error = FileGetPathExtAttributes(foie->FOIE_name, FEA_MULTIPLE,
+					 attrs, 2);
+    }
+    FilePopDir();
+    if (error) {
+	return error;
+    }
+    *clt = (srcDisk == destDisk && srcID == destID) ? CLT_REMOTE_SELF :
+						      CLT_REMOTE_OTHER;
+    return 0;
+}
+
+/***********************************************************************
+ *		CopyMoveExistenceCheck
+ ***********************************************************************
+ * SYNOPSIS:	a file of the name of foie in the destination (the
+ *		current directory) replaced after asking: deleted if
+ *		local; useLocalMoveCopy set if there is one
+ * RETURN:	an error (or the answer), 0 to go on
+ ***********************************************************************/
+static word
+CopyMoveExistenceCheck(const FileQuickTransferHeader *fqth,
+		       const FileOperationInfoEntry *foie)
+{
+    FileAttrs attrs;
+    word error, clt, answer, type;
+    MemHandle block;
+    FileQuickTransferHeader *del;
+    FileOperationInfoEntry *f;
+    FileExtAttrDesc ea[3];
+    FileOperationProgressTypes progress;
+
+    useLocalMoveCopy = 0;
+    error = FileRootGetAttributes(foie->FOIE_name, &attrs);
+    if (error) {
+	return error == ERROR_FILE_NOT_FOUND ? 0 : error;
+    }
+    error = IsConflictingFileRemote(fqth, foie, &clt);
+    if (error) {
+	return error;
+    }
+    useLocalMoveCopy = (byte) -1;
+    if (clt == CLT_REMOTE_SELF) {
+	return 0;		/* the source mapped in: a local copy */
+    }
+    answer = ReplaceWarning(foie->FOIE_name);
+    if (answer != YESNO_YES) {
+	return answer;
+    }
+    if (clt == CLT_REMOTE_OTHER) {
+	return 0;		/* nothing local to delete */
+    }
+    error = CheckThatSourceStillExists(fqth, foie->FOIE_name);
+    if (error) {
+	return error;
+    }
+    /* the destination deleted as a file list of its own */
+    block = MemAlloc(sizeof(FileQuickTransferHeader) +
+		     sizeof(FileOperationInfoEntry), HF_DYNAMIC,
+		     HAF_ZERO_INIT | HAF_LOCK);
+    if (block == 0) {
+	return ERROR_INSUFFICIENT_MEMORY;
+    }
+    del = MemDeref(block);
+    del->FQTH_numFiles = 1;
+    del->FQTH_diskHandle = FileGetCurrentPath(del->FQTH_pathname,
+					      sizeof(del->FQTH_pathname));
+    f = FQT_FILES(del);
+    memcpy(f->FOIE_name, foie->FOIE_name, sizeof(f->FOIE_name));
+    type = GFT_NOT_GEOS_FILE;
+    ea[0].FEAD_attr = FEA_FILE_TYPE;
+    ea[0].FEAD_value = &type;
+    ea[0].FEAD_size = sizeof(word);
+    ea[1].FEAD_attr = FEA_FILE_ATTR;
+    ea[1].FEAD_value = &f->FOIE_attrs;
+    ea[1].FEAD_size = sizeof(FileAttrs);
+    ea[2].FEAD_attr = FEA_PATH_INFO;
+    ea[2].FEAD_value = &f->FOIE_pathInfo;
+    ea[2].FEAD_size = sizeof(DirPathInfo);
+    (void) FileGetPathExtAttributes(f->FOIE_name, FEA_MULTIPLE, ea, 3);
+    f->FOIE_type = (GeosFileType) type;
+    showDeleteProgress = FALSE;
+    progress = fileOpProgressType;
+    SetFileOpProgressBox(FOPT_DELETE);
+    error = ForceFileDeleteFileDir(del, f);
+    MemFree(block);
+    RemoveFileOpProgressBox();
+    SetFileOpProgressBox(progress);
+    return error;
+}
+
+/***********************************************************************
+ *		FileCopyFile / FileMoveFile
+ ***********************************************************************
+ * SYNOPSIS:	a file copied or moved into dest (in the current
+ *		directory, not there); a local copy or move if
+ *		useLocalMoveCopy; a read-only file moved after asking, a
+ *		remote one copied (as read-only)
+ ***********************************************************************/
+static word
+CopyAction(const TCHAR *source, DiskHandle sourceDisk, const TCHAR *dest,
+	   DiskHandle destDisk)
+{
+    if (useLocalMoveCopy) {
+	return FileCopyLocal(source, dest, sourceDisk, destDisk);
+    }
+    return FileCopy(source, dest, sourceDisk, destDisk);
+}
+
+static word
+MoveAction(const TCHAR *source, DiskHandle sourceDisk, const TCHAR *dest,
+	   DiskHandle destDisk)
+{
+    if (useLocalMoveCopy) {
+	return DesktopFileMoveLocal(source, sourceDisk, dest, destDisk);
+    }
+    return FileMove(source, dest, sourceDisk, destDisk);
+}
+
+word
+FileCopyFile(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie,
+	     const TCHAR *dest)
+{
+    return FileCopyOrMoveFile(fqth, foie, dest, CopyAction);
+}
+
+word
+FileMoveFile(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie,
+	     const TCHAR *dest)
+{
+    word error, answer;
+
+    if (DoRemoteFileCheck(foie)) {
+	return FileCopyFile(fqth, foie, dest);
+    }
+    fileMoveSetReadOnly = 0;
+    if (foie->FOIE_attrs & FA_RDONLY) {
+	error = FileMoveReadOnlyCheck(fqth, foie, &answer);
+	if (error) {
+	    return error;
+	}
+	if (answer != YESNO_YES) {
+	    return 0;		/* (not moved, no error) */
+	}
+	fileMoveSetReadOnly = (byte) -1;
+    }
+    error = FileCopyOrMoveFile(fqth, foie, dest, MoveAction);
+    if (!error && fileMoveSetReadOnly) {
+	(void) FileSetAttributes(dest, foie->FOIE_attrs);
+    }
+    return error;
+}
+
+/***********************************************************************
+ *		CopyMoveFileOrDir, DeskFileCopy, DeskFileMove
+ ***********************************************************************
+ * SYNOPSIS:	a file or directory copied or moved into dest (in the
+ *		current directory)
+ ***********************************************************************/
+static word
+CopyMoveFileOrDir(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie,
+		  const TCHAR *dest)
+{
+    if (!UtilCheckInfoEntrySubdir(foie)) {
+	return dirCopyMoveRoutine(fqth, foie, dest);
+    }
+    recurErrorFlag = 1;
+    enteredFileOpRecursion = 0;
+    return FileCopyMoveDir(fqth, foie, dest);
+}
+
+word
+DeskFileCopy(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie,
+	     const TCHAR *dest)
+{
+    dirCopyMoveRoutine = FileCopyFile;
+    return CopyMoveFileOrDir(fqth, foie, dest);
+}
+
+word
+DeskFileMove(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie,
+	     const TCHAR *dest)
+{
+    dirCopyMoveRoutine = FileMoveFile;
+    return CopyMoveFileOrDir(fqth, foie, dest);
+}
+
+/***********************************************************************
+ *		CopyMoveFileToDir
+ ***********************************************************************
+ * SYNOPSIS:	a file or directory copied or moved (fileOpProgressType)
+ *		into the current directory under its name; into the
+ *		wastebasket after the warning; the windows marked for
+ *		update (updateStrategy, FolderWindowUpdateFlags)
+ * RETURN:	an error (or the answer), 0 if done
+ ***********************************************************************/
+word
+CopyMoveFileToDir(FileQuickTransferHeader *fqth, FileOperationInfoEntry *foie,
+		  FolderWindowUpdateFlags updateStrategy)
+{
+    word error, warning;
+
+    enteredFileOpRecursion = 0;
+    error = CheckRootSrcOperation(foie->FOIE_name);
+    if (error) {
+	return error;
+    }
+    if (usingWastebasket != NOT_THE_WASTEBASKET) {
+	warning = UtilCheckInfoEntrySubdir(foie) ? WARNING_THROW_AWAY_DIR :
+						   WARNING_THROW_AWAY_FILE;
+	if (foie->FOIE_attrs & FA_LINK) {
+	    warning = WARNING_THROW_AWAY_LINK;
+	}
+	error = DeleteWarningCommon(fqth, foie, warning);
+	if (error != YESNO_YES) {
+	    return error;
+	}
+    }
+    error = CopyMoveExistenceCheck(fqth, foie);
+    if (error) {
+	return error;
+    }
+    if (fileOpProgressType == FOPT_COPY) {
+	error = DeskFileCopy(fqth, foie, foie->FOIE_name);
+    } else {
+	error = DeskFileMove(fqth, foie, foie->FOIE_name);
+    }
+    if (error) {
+	return error;
+    }
+    MarkWindowForUpdate(updateStrategy, fqth, foie->FOIE_name);
+    return 0;
+}
