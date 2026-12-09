@@ -74,7 +74,7 @@ foreach(f EC File Float GrObj Group Object Strings Text UI)
   list(APPEND _chart_goc Utils/utils${f}.goc)
 endforeach()
 
-geos_geode(chart GP chart32.gp REV chart.rev
+geos_geode(chart TREE SYSTEM GP chart32.gp REV chart.rev
            GOC ${_chart_goc} ${chartObjs_UI_GOC}
            GOC_DEPENDS ${chartObjs_UI_GOH}
                        ${CMAKE_CURRENT_SOURCE_DIR}/chartInt.goh

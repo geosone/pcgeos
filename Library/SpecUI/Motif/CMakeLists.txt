@@ -53,7 +53,7 @@ geos_uic(cspecCUAS ${_common}/CSpec/cspecCUAS.ui
          DEFINITIONS MOTIF THREE_DIMENSIONAL_BORDERS=0
          DEPENDS cart_art
          OMIT_VARDATA HINT_SYS_ICON ATTR_SYSTEM_MENU_CLOSE HINT_EXPRESS_MENU)
-geos_geode(motif GP motif32.gp
+geos_geode(motif TREE SYSTEM GP motif32.gp
            GOC ${_motif_goc} ${cmainManager_UI_GOC} ${cspecCUAS_UI_GOC}
            GOC_DEPENDS ${cmainManager_UI_GOH} ${cspecCUAS_UI_GOH}
            INCLUDES ${_common} ${_common}/CMain ${_common}/CSpec

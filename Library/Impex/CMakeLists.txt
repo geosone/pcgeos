@@ -35,7 +35,7 @@ foreach(f Manager FormatList FormatListLow ImportCtrl ExportCtrl ImportExport
           Utils)
   list(APPEND _impex_goc UI/ui${f}.goc)
 endforeach()
-geos_geode(impex GP impex32.gp REV impex.rev
+geos_geode(impex TREE SYSTEM GP impex32.gp REV impex.rev
            GOC ${_impex_goc} ${impexObjs_UI_GOC} ${impexMapObjs_UI_GOC}
                ${impexErrObjs_UI_GOC}
            GOC_DEPENDS ${impexObjs_UI_GOH} ${impexMapObjs_UI_GOH}

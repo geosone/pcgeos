@@ -60,7 +60,7 @@ geos_uic(textRulerUI ${CMAKE_CURRENT_SOURCE_DIR}/Ruler/rulerManager.ui
          PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/Ruler/rulerManagerUI.goh
          RESOURCES RulerBitmapUI
          INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/Ruler)
-geos_geode(text GP text32.gp GOC ${_text_goc} ${textUI_UI_GOC}
+geos_geode(text TREE SYSTEM GP text32.gp GOC ${_text_goc} ${textUI_UI_GOC}
                ${textRulerUI_UI_GOC}
            GOC_DEPENDS ${textUI_UI_GOH} ${textRulerUI_UI_GOH}
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI

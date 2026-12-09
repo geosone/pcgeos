@@ -55,7 +55,7 @@ foreach(f Manager Border BorderColor Chart ChooseFunction ChooseName
   list(APPEND _ssheet_goc UI/ui${f}.goc)
 endforeach()
 
-geos_geode(ssheet GP ssheet32.gp REV spreadsheet.rev
+geos_geode(ssheet TREE SYSTEM GP ssheet32.gp REV spreadsheet.rev
            GOC ${_ssheet_goc} ${ssheetObjs_UI_GOC}
            GOC_DEPENDS ${ssheetObjs_UI_GOH}
                        ${CMAKE_CURRENT_SOURCE_DIR}/ssheetInt.goh

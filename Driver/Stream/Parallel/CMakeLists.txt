@@ -4,7 +4,7 @@ if(NOT GEOS_BUILD_GEODES)
 endif()
 
 # protocol: STREAM_PROTO (streamDr.def), DRIVER_PROTO + 1.0
-geos_geode(parallel
+geos_geode(parallel TREE SYSTEM
            ${CMAKE_CURRENT_SOURCE_DIR}/parallelMain.c
            ${CMAKE_CURRENT_SOURCE_DIR}/parallelInit.c
            ${CMAKE_CURRENT_SOURCE_DIR}/parallelInt.c

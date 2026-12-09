@@ -7,7 +7,7 @@ if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
 
-geos_geode(ssmeta
+geos_geode(ssmeta TREE SYSTEM
            GP ssmeta32.gp REV ssmeta.rev
            GOC ssmetaManager.goc ssmetaInitAndExitCode.goc ssmetaMain.goc
                ssmetaUtils.goc ssmetaDataRecord.goc ssmetaC.goc

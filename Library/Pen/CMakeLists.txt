@@ -25,7 +25,7 @@ geos_uic(inkControlUI ${CMAKE_CURRENT_SOURCE_DIR}/Ink/inkControl.ui
                    ControlStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
          DEPENDS pen_art)
-geos_geode(pen GP pen32.gp
+geos_geode(pen TREE SYSTEM GP pen32.gp
            GOC Ink/inkManager.goc Ink/inkCursors.goc Ink/inkClassCommon.goc
                Ink/inkClassEdit.goc Ink/inkMouse.goc Ink/inkSelection.goc
                Ink/inkBackspace.goc Ink/inkControlClass.goc Ink/inkMP.goc

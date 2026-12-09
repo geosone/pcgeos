@@ -44,8 +44,11 @@
  * handle, HE_size the K, freed with the geode) and give it back
  * (GeodeReturnSpace).
  *
+ * The UI thread is started by the process (MSG_PROCESS_STARTUP_UI_THREAD,
+ * Object/objectProcess.c; Port32/ABI.md section 7.1).
+ *
  * Not yet: "noload" libraries, resources loaded on demand
- * (RESF_DISCARDED: all are built at once), the UI thread.
+ * (RESF_DISCARDED: all are built at once).
  */
 #include "kernelC.h"
 #include "geodesVariable.h"

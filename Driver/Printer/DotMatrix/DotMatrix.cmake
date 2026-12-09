@@ -51,7 +51,7 @@ function(geos_dotmatrix_driver name)
   list(TRANSFORM D_PRINTCOM PREPEND ${pc}/)
   list(TRANSFORM D_SOURCES PREPEND ${dir}/)
   # protocol: PRINT_PROTO (printDr.def), DRIVER_EXT_PROTO + 2.0
-  geos_geode(${name} ${D_PRINTCOM} ${D_SOURCES} ${devices}
+  geos_geode(${name} TREE SYSTEM/PRINTER ${D_PRINTCOM} ${D_SOURCES} ${devices}
              GP ${D_GP} REV ${D_REV} PROTOCOL 5.0
              INCLUDES ${dir} ${pc} ${PROJECT_SOURCE_DIR}/CInclude/Internal)
 endfunction()

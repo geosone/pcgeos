@@ -8,7 +8,7 @@ if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
 
-geos_geode(compress
+geos_geode(compress TREE SYSTEM
            ${CMAKE_CURRENT_SOURCE_DIR}/compressMain.c
            ${CMAKE_CURRENT_SOURCE_DIR}/compressIO.c
            ${CMAKE_CURRENT_SOURCE_DIR}/compressManager.c

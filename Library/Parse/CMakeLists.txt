@@ -9,7 +9,7 @@ if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
 
-geos_geode(parse
+geos_geode(parse TREE SYSTEM
            ${CMAKE_CURRENT_SOURCE_DIR}/parseMain.c
            ${CMAKE_CURRENT_SOURCE_DIR}/parseVariables.c
            ${CMAKE_CURRENT_SOURCE_DIR}/parseScanner.c

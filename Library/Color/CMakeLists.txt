@@ -15,7 +15,7 @@ geos_uic(colorUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
                   ${CMAKE_CURRENT_SOURCE_DIR}
          DEPENDS color_art)
-geos_geode(color GP color32.gp
+geos_geode(color TREE SYSTEM GP color32.gp
            GOC UI/uiManager.goc UI/uiColor.goc UI/uiOtherColor.goc
                ${colorUI_UI_GOC}
            GOC_DEPENDS ${colorUI_UI_GOH}

@@ -39,7 +39,7 @@ add_subdirectory(Lib)
 geos_get_sources(_eps_c eps)
 # (the generated strings and font tables belong to Export/; made here,
 # where the geode is)
-geos_geode(eps ${_eps_c} ${_eps_strings} ${_eps_fonts}
+geos_geode(eps TREE SYSTEM/IMPEX ${_eps_c} ${_eps_strings} ${_eps_fonts}
            GP eps32.gp REV eps.rev
            # (local.mk: PROTOCONST = XLATLIB, the protocol of xlatLib.h)
            PROTOCOL 4.0

@@ -26,7 +26,8 @@ geos_uic(spellUI ${sp}/UI/uiManager.ui
          # (the reply bar's wrap after two children on a vertical screen:
          # goc has the hint without data)
          OMIT_VARDATA GenInteraction:HINT_WRAP_AFTER_CHILD_COUNT_IF_VERTICAL_SCREEN)
-geos_geode(spell ${sp}/Open/spellopen.c GP spell32.gp REV spell.rev
+geos_geode(spell TREE SYSTEM
+           ${sp}/Open/spellopen.c GP spell32.gp REV spell.rev
            GOC ${sp}/ICS/spell.goc ${sp}/ICS/icsThread.goc
                ${sp}/ICS/geos_asmcalls.goc
                ${sp}/IH/ihCalls.goc ${sp}/ET/thes.goc

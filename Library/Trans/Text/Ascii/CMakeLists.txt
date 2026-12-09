@@ -10,7 +10,8 @@ endif()
 
 set(_ascii ${CMAKE_CURRENT_SOURCE_DIR})
 set(_trans_common ${_ascii}/../../TransCommon)
-geos_geode(ascii ${_trans_common}/transLibEntry.c ${_trans_common}/transUI.c
+geos_geode(ascii TREE SYSTEM/IMPEX
+           ${_trans_common}/transLibEntry.c ${_trans_common}/transUI.c
            GP ascii32.gp REV ascii.rev
            # (local.mk: PROTOCONST = XLATLIB, the protocol of xlatLib.h)
            PROTOCOL 4.0

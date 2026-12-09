@@ -2,15 +2,20 @@
 #
 #   geos_geode(<name> <source>... [GP <geode.gp> [GOC <file.goc>...]
 #              [REV <geode.rev>] [PROTOCOL <major.minor>]]
-#              [INCLUDES dir...] [DEFINITIONS def...] [OPTIONS opt...])
+#              [INCLUDES dir...] [DEFINITIONS def...] [OPTIONS opt...]
+#              [TREE <dir>])
 #
 # Builds <name>.geo in the current binary directory and the target
 # geode_<name>; the path of the file goes to the variable <name>_GEO,
-# which every directory sees (an internal cache entry).  With GP it is a GEOS geode: the .goc files go
-# through goc -cg (GeosGoc.cmake) and gpgeode (Tools/gpres) writes the
-# GEOS data of the module (__geos_module, CInclude/geosmod.h) from
-# the .gp file and the .rev file (default: <geode>.rev next to the .gp
-# file, if there is one).  PROTOCOL gives the protocol where the .rev
+# which every directory sees (an internal cache entry).  TREE puts the
+# geode into <dir> of the run tree (`cmake --install`, the component
+# runtree; Loader/CMakeLists.txt): SYSTEM, SYSTEM/VIDEO, WORLD ... as
+# the 16-bit filetree (Tools/build/product/bbxensem/bbxensem.filetree).
+# With GP it is a GEOS geode: the .goc files go through goc -cg
+# (GeosGoc.cmake) and gpgeode (Tools/gpres) writes the GEOS data of
+# the module (__geos_module, CInclude/geosmod.h) from the .gp file and
+# the .rev file (default: <geode>.rev next to the .gp file, if there is
+# one).  PROTOCOL gives the protocol where the .rev
 # file does not have it (drivers: glue took theirs from the .ldf file of
 # their protocol, e.g. kbd.ldf for KEYBOARD_PROTO).  The format is the host's own (Port32/GHAL-Concept.md
 # section 4.4, loaded by ghal_module):
@@ -52,7 +57,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 
 function(geos_geode name)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "GP;REV;PROTOCOL"
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "GP;REV;PROTOCOL;TREE"
                         "GOC;GOC_DEPENDS;INCLUDES;DEFINITIONS;OPTIONS")
   set(sources ${ARG_UNPARSED_ARGUMENTS})
   set(geo ${CMAKE_CURRENT_BINARY_DIR}/${name}.geo)
@@ -155,6 +160,9 @@ function(geos_geode name)
         BYPRODUCTS ${geo}.debug
         VERBATIM)
     endif()
+  endif()
+  if(ARG_TREE)
+    install(FILES ${geo} DESTINATION ${ARG_TREE} COMPONENT runtree)
   endif()
   set(${name}_GEO ${geo} CACHE INTERNAL "the geode ${name}")
 endfunction()

@@ -22,7 +22,7 @@ geos_uic(mathUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiMain.ui
          INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
          DEFINITIONS GPC GPC_ONLY)
 
-geos_geode(math
+geos_geode(math TREE SYSTEM
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatStack.c
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatLow.c
            ${CMAKE_CURRENT_SOURCE_DIR}/Float/floatComp.c

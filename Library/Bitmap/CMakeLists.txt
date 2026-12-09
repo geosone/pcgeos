@@ -27,7 +27,7 @@ foreach(f bitmapMain bitmap bitmapUndo bitmapTransfer bitmapUI bitmapAnts
           selectionTool fatbitsTool uiToolControl uiFormatControl)
   list(APPEND _bitmap_goc ${f}.goc)
 endforeach()
-geos_geode(bitmap GP bitmap32.gp REV bitmap.rev
+geos_geode(bitmap TREE SYSTEM GP bitmap32.gp REV bitmap.rev
            GOC ${_bitmap_goc} ${bitmapObjs_UI_GOC}
            GOC_DEPENDS ${bitmapObjs_UI_GOH}
                        ${CMAKE_CURRENT_SOURCE_DIR}/bitmapInt.goh

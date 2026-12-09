@@ -22,7 +22,7 @@ add_custom_command(OUTPUT ${pscript_devices}
   VERBATIM)
 
 # protocol: PRINT_PROTO (printDr.def), DRIVER_EXT_PROTO + 2.0
-geos_geode(pscript
+geos_geode(pscript TREE SYSTEM/PRINTER
            ${pc}/printcomEntry.c ${pc}/printcomInfo.c ${pc}/printcomStream.c
            ${pc}/printcomNoText.c ${pc}/printcomNoStyles.c
            ${pc}/Color/colorGetFormat.c ${pc}/Color/colorSetNone.c

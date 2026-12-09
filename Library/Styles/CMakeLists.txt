@@ -20,7 +20,8 @@ geos_uic(stylesUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
                    AppTMMonikerResource AppTCGAMonikerResource
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
          DEPENDS styles_art)
-geos_geode(styles GP styles32.gp GOC ${_styles_goc} ${stylesUI_UI_GOC}
+geos_geode(styles TREE SYSTEM GP styles32.gp
+           GOC ${_styles_goc} ${stylesUI_UI_GOC}
            GOC_DEPENDS ${stylesUI_UI_GOH}
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
                     ${stylesUI_UI_DIR})

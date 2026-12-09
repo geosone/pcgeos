@@ -28,7 +28,7 @@ endforeach()
 list(APPEND _spline_goc Blend/blend.goc UI/uiManager.goc UI/uiControl.goc
      UI/uiMarker.goc UI/uiPoint.goc UI/uiPolyline.goc UI/uiSmoothness.goc
      UI/uiOpenClose.goc)
-geos_geode(spline GP spline32.gp
+geos_geode(spline TREE SYSTEM GP spline32.gp
            GOC ${_spline_goc} ${splineObjs_UI_GOC}
            GOC_DEPENDS ${splineObjs_UI_GOH}
                        ${CMAKE_CURRENT_SOURCE_DIR}/splineInt.goh

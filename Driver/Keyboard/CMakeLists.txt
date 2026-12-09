@@ -23,7 +23,7 @@ function(geos_keyboard name kmap gp)
             ${GEOS_KMAPGEN} geos_host_tools
     COMMENT "keyboard map ${kmap}"
     VERBATIM)
-  geos_geode(${name} ${_kbd_sources} ${_c} GP ${gp}
+  geos_geode(${name} TREE SYSTEM/KBD ${_kbd_sources} ${_c} GP ${gp}
              PROTOCOL 4.1 INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 endfunction()
 

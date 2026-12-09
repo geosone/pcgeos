@@ -40,7 +40,7 @@ foreach(f Manager Display GeoCalcApplication GeoCalcContent
   list(APPEND _geocalc_goc UI/ui${f}.goc)
 endforeach()
 
-geos_geode(geocalc GP geocalc32.gp REV geocalc.rev
+geos_geode(geocalc TREE WORLD GP geocalc32.gp REV geocalc.rev
            GOC ${_geocalc_goc} ${geocalcObjs_UI_GOC}
            GOC_DEPENDS ${geocalcObjs_UI_GOH}
                        ${CMAKE_CURRENT_SOURCE_DIR}/geocalcInt.goh

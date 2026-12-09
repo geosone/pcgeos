@@ -11302,13 +11302,14 @@ on amd64 (make) and i686 (ninja), and the ctest `app.geocalc` runs it
   `AppTC`/`AppTM`/`AppTCGA` moniker resources `geocalc.gp` did not
   name). The classes are exported in the 16-bit order (the state
   file and the documents name them).
-- **How an application is started.** There is no run tree yet: an
-  application is started by a ctest harness that registers the
-  embedded geode image (`GeodeRegisterImage`) and names it in
-  `[ui] execOnStartup` or launches it with `UserLoadApplication` (the
-  `library.ui.app` harness: `uahost`/`uiapp`). Its ui-object resources
-  run on its UI thread (7.1), the documents, the spreadsheet and the
-  grobj body on the process thread.
+- **How an application is started.** From the run tree (13bs): the
+  program `geos` boots the tree's `geos.ini`, whose `[ui]
+  execOnStartup` names `geocalc.geo` in `WORLD`. The ctest harnesses
+  register embedded geode images (`GeodeRegisterImage`) instead and name
+  them in `[ui] execOnStartup` or launch them with `UserLoadApplication`
+  (the `library.ui.app` harness: `uahost`/`uiapp`). Its ui-object
+  resources run on its UI thread (7.1), the documents, the spreadsheet
+  and the grobj body on the process thread.
 - **The GeoCalc contract.** `geocalcInt.goh` (build flags, fatal
   errors, constants, the tool bar and feature bits, the document
   structures, the nine classes with their messages and instance data),
@@ -11429,12 +11430,67 @@ on amd64 (make) and i686 (ninja), and the ctest `app.geocalc` runs it
   model at its document; a view sends to its vertical ring with
   itself as originator; a small text
   object's gstate already moved to its region is not moved again.
-- **Open:** a launcher for applications outside ctest; the DOS16
-  reference shows GeoCalc only as `defaultLauncher` (its
-  `execOnStartup` fails in the ensemble target), so screens after the
-  New/Open dialog are compared by hand; the EC warning
-  `SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET` is given as the asm gives
-  it.
+- **Open:** the DOS16 reference shows GeoCalc only as
+  `defaultLauncher` (its `execOnStartup` fails in the ensemble target),
+  so screens after the New/Open dialog are compared by hand; the EC
+  warning `SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET` is given as the asm
+  gives it.
+
+## 13bs. The run tree (`Loader/CMakeLists.txt`, `Loader/geos.ini`)
+
+GEOS runs outside ctest from a run tree: a GEOS top directory laid out
+as the 16-bit filetree (`Tools/build/product/bbxensem/bbxensem.filetree`)
+lays out the product, with the program `geos` (`Loader/main.c`, 13i) at
+its top. It is made by the install step of the build:
+
+    cmake --build build-amd64 -j2
+    cmake --install build-amd64 --prefix ~/geos   # or --component runtree
+    cd ~/geos && ./geos
+
+- **What goes where.** `geos_geode(... TREE <dir>)` installs a geode
+  into the tree (component `runtree`): the libraries, the specific UI,
+  the spooler and the stream drivers into `SYSTEM`; the drivers into
+  `SYSTEM/VIDEO` (`hostvid`, `vidmem`), `SYSTEM/MOUSE` (`hostmse`),
+  `SYSTEM/KBD` (`kbd`, `kbde_gr`), `SYSTEM/POWER` (`hostpwr`),
+  `SYSTEM/SOUND` (`hostsnd`), `SYSTEM/FONT` (`truetype`) and
+  `SYSTEM/PRINTER` (every printer driver); the translation libraries
+  into `SYSTEM/IMPEX`; the applications into `WORLD`. Test geodes have
+  no `TREE`. `Loader/CMakeLists.txt` adds `geos` and `geos.ini` at the
+  top, the bitmap fonts of the filetree in `USERDATA/FONT`, its TrueType
+  fonts (with their licences) in `USERDATA/FONT/TTF`, the English and
+  German dictionaries, hyphenation and thesauri in `USERDATA/DICTS`, and
+  the empty `DOCUMENT`, `PRIVDATA/STATE`, `PRIVDATA/SPOOL`,
+  `USERDATA/HELP` and `USERDATA/TEMPLATE`.
+- **`Loader/geos.ini`** (CRLF) has the settings of the product's
+  template for what the port has: the generic and specific UI by file
+  name (`ui.geo`, `motif.geo`), `[screen 0]` on `hostvid.geo` at
+  1024x768 (a window; full screen with `GEOS_DISPLAY=fullscreen`),
+  `[mouse]` `hostmse.geo`, `[keyboard] driver = kbd.geo` (the C kernel
+  loads no keyboard without the key, 7.3), `[sound] synthDriver =
+  hostsnd.geo`, `[system] font` and `power`, the `[uiFeatures]` and
+  `[motif options]` of the DOS16 reference and `[ui] execOnStartup =
+  geocalc.geo`: GEOS comes up with GeoCalc and its New/Open dialog and
+  ends when GeoCalc is quit. The geodes have no GEOS file header (13c):
+  the ini names them by their host file names.
+- **The test** `runtree.boot` (Linux, a screen of its own where the
+  display is X11, else the null surface; after
+  `runtree.install`, which installs into `RTTOP` of the tests'
+  directory): `Port32/Tests/Appl/runtree.cmake` renames the tree's
+  `geos.ini` to `tree.ini` and writes a `geos.ini` that chains it
+  (`[paths] ini`), adds `rtcheck.geo` (`Port32/Tests/Geode/rtcheck.goc`,
+  copied to `WORLD`) to `execOnStartup` as a merged list
+  (`execOnStartup.list = merged`, 13h) and keeps the host's printers
+  out. Then it runs `geos` in the tree (through the emulator of a cross
+  build). rtcheck waits until GeoCalc has its UI thread, its application
+  is focusable and the New/Open dialog is up, checks the default video,
+  mouse and keyboard drivers, writes `DOCUMENT/rtcheck.txt` and shuts
+  GEOS down (`SST_CLEAN`); `geos` must exit with 0 and the file must have
+  every check at 1.
+- **Not yet:** the switches of the loader (`/p`, `/sp`; 13i); a tree for
+  dos32 (DJGPP: `geos.exe` and the DXE geodes install the same way, but
+  no test boots one in DOS) and the 8.3 layout for a DOS disk
+  (`Port32/tools/geostree.py todos`); a desktop (GeoManager) as the
+  default launcher; help files and templates of the product.
 
 ## 14. Open
 

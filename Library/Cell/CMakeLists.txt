@@ -7,7 +7,7 @@ if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
 
-geos_geode(cell
+geos_geode(cell TREE SYSTEM
            ${CMAKE_CURRENT_SOURCE_DIR}/cellMain.c
            ${CMAKE_CURRENT_SOURCE_DIR}/cellCell.c
            ${CMAKE_CURRENT_SOURCE_DIR}/cellRow.c

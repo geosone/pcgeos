@@ -77,7 +77,7 @@ foreach(f Manager ControlCommon CreateControl HideShowControl
   list(APPEND _grobj_goc UI/ui${f}.goc)
 endforeach()
 
-geos_geode(grobj GP grobj32.gp REV grobj.rev
+geos_geode(grobj TREE SYSTEM GP grobj32.gp REV grobj.rev
            GOC ${_grobj_goc} ${grobjObjs_UI_GOC}
            GOC_DEPENDS ${grobjObjs_UI_GOH}
                        ${CMAKE_CURRENT_SOURCE_DIR}/grobjInt.goh

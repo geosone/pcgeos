@@ -7,6 +7,6 @@ if(NOT GEOS_BUILD_GEODES)
 endif()
 
 # protocol: STREAM_PROTO (streamDr.def), DRIVER_PROTO + 1.0
-geos_geode(cups ${CMAKE_CURRENT_SOURCE_DIR}/cupsMain.c
+geos_geode(cups TREE SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/cupsMain.c
            GP cups.gp PROTOCOL 3.0
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})

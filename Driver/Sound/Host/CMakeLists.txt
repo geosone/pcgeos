@@ -7,7 +7,7 @@ add_custom_command(OUTPUT ${hs_inst}
   DEPENDS ${hs_asm} ${GEOS_SBIGEN} geos_host_tools
   COMMENT "sbigen hostsnd"
   VERBATIM)
-geos_geode(hostsnd hostSound.c hostSynth.c ${hs_inst}
+geos_geode(hostsnd TREE SYSTEM/SOUND hostSound.c hostSynth.c ${hs_inst}
            GP hostsnd.gp PROTOCOL 3.0
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
                     ${PROJECT_SOURCE_DIR}/CInclude/Internal)

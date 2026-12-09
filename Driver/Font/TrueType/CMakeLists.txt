@@ -4,7 +4,7 @@ add_subdirectory(FreeType)
 add_subdirectory(Adapter)
 add_subdirectory(Main)
 geos_get_sources(_truetype truetype)
-geos_geode(truetype ${_truetype}
+geos_geode(truetype TREE SYSTEM/FONT ${_truetype}
            GP truetype.gp PROTOCOL 3.0
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/Adapter
                     ${CMAKE_CURRENT_SOURCE_DIR}/FreeType

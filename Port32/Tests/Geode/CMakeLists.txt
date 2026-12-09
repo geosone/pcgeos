@@ -72,6 +72,8 @@ if(TARGET geode_geocalc)
                       ${CMAKE_BINARY_DIR}/Appl/GeoCalc/goc/geocalc32)
   add_dependencies(geode_gctest geode_geocalc)
 endif()
+# the application of runtree.boot, started beside GeoCalc from the run tree
+geos_geode(rtcheck GP rtcheck.gp GOC rtcheck.goc)
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the flow object between the input manager and two geodes

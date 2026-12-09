@@ -65,7 +65,7 @@ geos_sources(spool_goc ${spoolUI_UI_GOC})
 geos_get_sources(_spool spool)
 geos_get_sources(_spool_goc spool_goc)
 # (the generated tables belong to Lib/; made here, where the geode is)
-geos_geode(spool ${_spool} ${spool_paper} ${spool_sym}
+geos_geode(spool TREE SYSTEM ${_spool} ${spool_paper} ${spool_sym}
            GP spool32.gp GOC ${_spool_goc} REV spool.rev
            GOC_DEPENDS ${spoolUI_UI_GOH}
            INCLUDES ${sp} ${sp}/Lib ${PROJECT_SOURCE_DIR}/CInclude/Internal

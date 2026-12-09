@@ -12,7 +12,7 @@ if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
 
-geos_geode(ansic
+geos_geode(ansic TREE SYSTEM
            ${CMAKE_CURRENT_SOURCE_DIR}/ansic.c
            ${CMAKE_CURRENT_SOURCE_DIR}/string_asm.c
            ${CMAKE_CURRENT_SOURCE_DIR}/memory_asm.c

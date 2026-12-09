@@ -38,7 +38,8 @@ geos_uic(helpUI ${CMAKE_CURRENT_SOURCE_DIR}/Help/helpControl.ui
          PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/Help/helpControlUI.goh
          RESOURCES HelpControlUI HelpControlStrings
          INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/Help)
-geos_geode(ui GP ui32.gp GOC ${_ui_goc} ${uiManager_UI_GOC} ${helpUI_UI_GOC}
+geos_geode(ui TREE SYSTEM GP ui32.gp
+           GOC ${_ui_goc} ${uiManager_UI_GOC} ${helpUI_UI_GOC}
            GOC_DEPENDS ${uiManager_UI_GOH} ${helpUI_UI_GOH}
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
                     ${CMAKE_CURRENT_SOURCE_DIR}/UI

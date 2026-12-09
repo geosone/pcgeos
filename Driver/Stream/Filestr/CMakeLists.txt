@@ -5,5 +5,5 @@ if(NOT GEOS_BUILD_GEODES)
 endif()
 
 # protocol: STREAM_PROTO (streamDr.def), DRIVER_PROTO + 1.0
-geos_geode(filestr ${CMAKE_CURRENT_SOURCE_DIR}/filestrMain.c
+geos_geode(filestr TREE SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/filestrMain.c
            GP filestr32.gp PROTOCOL 3.0)
