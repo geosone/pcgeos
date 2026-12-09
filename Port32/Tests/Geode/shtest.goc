@@ -1,0 +1,368 @@
+/*
+ * shtest.goc -- a library for the library.shell test (Port32/Tests):
+ * the shell library (Library/Shell, shell.lib).
+ *
+ * test_shell.c calls STStep:
+ *   1. the buffer (ShellBufferOpen ... Close) over a file of CR-LF lines
+ *      longer than the buffer, the path routines, the path buffers, the
+ *      file attributes (token, object type, header flags);
+ *   2. a dirinfo file made, filled, closed, opened again and searched;
+ *      the file left (hidden) for the test to read its bytes;
+ *   3. tokens defined from a moniker list (with the callback), their
+ *      monikers loaded.
+ */
+@include <stdapp.goh>
+#include <shell.h>
+#include <token.h>
+#include <file.h>
+#include <vm.h>
+#include <chunkarr.h>
+#include <lmem.h>
+#include <string.h>
+
+typedef struct {
+    word		STS_checks, STS_fails, STS_failLine;
+    word		STS_failLines[8];
+    /* step 2: the chunk handle of the entries in memory */
+    word		STS_posArray;
+    word		STS_callbacks;
+} STState;
+
+STState stState;
+
+#define STCHECK(c) \
+    do { stState.STS_checks++; if (!(c)) { \
+	if (stState.STS_fails < 8) \
+	    stState.STS_failLines[stState.STS_fails] = __LINE__; \
+	stState.STS_fails++; \
+	if (!stState.STS_failLine) stState.STS_failLine = __LINE__; } \
+    } while (0)
+
+#define ST_LINES	60
+#define ST_MANUF	91
+
+@start STMonikers;
+@visMoniker STText = "Shell Text";
+@visMoniker STIcon = {
+    style = icon;
+    size = standard;
+    color = color4;
+    aspectRatio = normal;
+    cachedSize = 32, 20;
+    gstring {
+	GSFillRect(0, 0, 32, 20),
+	GSEndString()
+    }
+}
+@visMoniker STList = list { @STText, @STIcon };
+@end STMonikers;
+
+static const char bufName[] = "SHBUF.TXT";
+static const char attrName[] = "SHATTR";
+const char stDirInfoName[] = "@DIRINFO (Shell Test)";
+
+/* line i: "line <i>" and i % 23 times 'x' (some lines long) */
+static word MakeLine(word i, char *s)
+{
+    word n, k;
+
+    n = (word) (strlen(strcpy(s, "line ")));
+    s[n++] = (char) ('0' + i / 10);
+    s[n++] = (char) ('0' + i % 10);
+    for (k = 0; k < (word) (i % 23) * 3; k++)
+	s[n++] = 'x';
+    s[n] = 0;
+    return n;
+}
+
+static void StepBuffer(void)
+{
+    char s[100], *line;
+    FileHandle fh;
+    ShellBuffer *sb;
+    FileError err = 0;
+    word i, n, got, bytes;
+    Boolean inc;
+
+    fh = FileCreate(bufName, FILE_CREATE_TRUNCATE | FCF_NATIVE |
+		    FILE_ACCESS_RW | FILE_DENY_NONE, 0);
+    STCHECK(fh != 0);
+    for (i = 0; i < ST_LINES; i++) {
+	n = MakeLine(i, s);
+	s[n++] = '\r';
+	s[n++] = '\n';
+	FileWrite(fh, s, n, FALSE);
+    }
+    FileClose(fh, FALSE);
+
+    sb = ShellBufferOpen(bufName, FILE_ACCESS_R | FILE_DENY_NONE, &err);
+    STCHECK(sb != NULL && !err);
+    if (!sb)
+	return;
+    /* one at a time, then three, across the buffer refills */
+    for (i = 0; i < ST_LINES; ) {
+	if (i < 30) {
+	    inc = ShellBufferReadLine(sb, &line);
+	    STCHECK(!inc);
+	    n = MakeLine(i, s);
+	    STCHECK(!memcmp(line, s, n) && line[n] == '\r');
+	    i++;
+	} else {
+	    inc = ShellBufferReadNLines(sb, 3, &line, &got, &bytes);
+	    STCHECK(!inc && got == 3);
+	    for (n = 0; n < 3; n++, i++) {
+		word k = MakeLine(i, s);
+
+		STCHECK(!memcmp(line, s, k) && line[k] == '\r' &&
+			line[k + 1] == '\n');
+		line += k + 2;
+	    }
+	}
+    }
+    /* the end */
+    inc = ShellBufferReadLine(sb, &line);
+    STCHECK(inc);
+    {
+	MemHandle h = ShellBufferUnlock(sb);
+
+	STCHECK(h != 0);
+	sb = ShellBufferLock(h);
+	STCHECK(sb != NULL);
+    }
+    STCHECK(ShellBufferClose(sb) == 0);
+    STCHECK(FileDelete(bufName) == 0);
+}
+
+static void StepPaths(void)
+{
+    char p[64];
+    PathBuffer *pb;
+    PathBuffer2 *pb2;
+    PathCompareType pct = PCT_ERROR;
+    MemHandle blk = 0;
+    DiskHandle disk = 0;
+    ChunkHandle ch;
+
+    p[0] = 0;
+    ShellCombineFileAndPath(p, "FOO");
+    STCHECK(!strcmp(p, "FOO"));
+    ShellCombineFileAndPath(p, "BAR");
+    STCHECK(!strcmp(p, "FOO\\BAR"));
+    strcpy(p, "\\");
+    ShellCombineFileAndPath(p, "FOO");
+    STCHECK(!strcmp(p, "\\FOO"));
+    STCHECK(!ShellDropFinalComponent(p) && !strcmp(p, "\\"));
+    STCHECK(ShellDropFinalComponent(p));
+    strcpy(p, "A\\B\\C");
+    STCHECK(!ShellDropFinalComponent(p) && !strcmp(p, "A\\B"));
+
+    pb = ShellAllocPathBuffer();
+    STCHECK(pb != NULL);
+    if (pb) {
+	strcpy(pb->PB_path, "x");
+	ShellFreePathBuffer(pb);
+    }
+    pb2 = ShellAlloc2PathBuffers();
+    STCHECK(pb2 != NULL);
+    if (pb2)
+	ShellFreePathBuffer(pb2);
+
+    STCHECK(FileComparePathsEvalLinks(SP_PRIVATE_DATA, "A",
+				      SP_PRIVATE_DATA, "A", &pct) == 0 &&
+	    pct == PCT_EQUAL);
+    STCHECK(FileComparePathsEvalLinks(SP_PRIVATE_DATA, "A",
+				      SP_PRIVATE_DATA, "A\\B", &pct) == 0 &&
+	    pct == PCT_SUBDIR);
+    STCHECK(FileComparePathsEvalLinks(SP_PRIVATE_DATA, "A",
+				      SP_PRIVATE_DATA, "C", &pct) == 0 &&
+	    pct == PCT_UNRELATED);
+
+    ch = ShellBuildFullFilename("NAME", &blk, &disk);
+    STCHECK(ch != 0 && blk != 0 && disk != 0);
+    if (blk) {
+	char *full;
+	size_t n;
+
+	MemLock(blk);
+	full = LMemDerefHandles(blk, ch);
+	n = strlen(full);
+	STCHECK(n > 5 && !strcmp(full + n - 5, "\\NAME"));
+	MemFree(blk);
+    }
+}
+
+static void StepAttrs(void)
+{
+    FileHandle fh;
+    GeodeToken t = { { 'S', 'H', 'A', 'T' }, ST_MANUF }, g;
+    word type = 0;
+    GeosFileHeaderFlags fl = 0, old = 0;
+
+    fh = FileCreate(attrName, FILE_CREATE_TRUNCATE | FILE_ACCESS_RW |
+		    FILE_DENY_NONE, 0);
+    STCHECK(fh != 0);
+    if (fh)
+	FileClose(fh, FALSE);
+    STCHECK(ShellSetToken(attrName, &t) == 0);
+    memset(&g, 0, sizeof(g));
+    STCHECK(ShellGetToken(attrName, &g) == 0 &&
+	    !memcmp(g.GT_chars, "SHAT", 4) && g.GT_manufID == ST_MANUF);
+    STCHECK(ShellSetObjectType(attrName, 7) == 0);
+    STCHECK(ShellGetObjectType(attrName, &type) == 0 && type == 7);
+    STCHECK(ShellSetFileHeaderFlags(attrName, 0, GFHF_HIDDEN, 0, &old) ==
+	    0 && !(old & GFHF_HIDDEN));
+    STCHECK(ShellGetFileHeaderFlags(attrName, &fl) == 0 &&
+	    (fl & GFHF_HIDDEN));
+    STCHECK(ShellSetFileHeaderFlags(attrName, 0, 0, GFHF_HIDDEN, &old) ==
+	    0 && (old & GFHF_HIDDEN));
+    STCHECK(ShellGetFileHeaderFlags(attrName, &fl) == 0 &&
+	    !(fl & GFHF_HIDDEN));
+    STCHECK(FileDelete(attrName) == 0);
+}
+
+#define ST_ENTRIES	5
+
+static void StepDirInfo(void)
+{
+    ShellDirInfo di;
+    word st = 0, i;
+    Point pos;
+    DirInfoFileEntryFlags f;
+    GeosFileHeaderFlags fl = 0;
+
+    (void) FileDelete(stDirInfoName);
+    /* none yet */
+    STCHECK(ShellOpenDirInfo(stDirInfoName, &di, &st) == SDIR_NONE);
+    STCHECK(ShellCreateDirInfo(stDirInfoName, &di, &st) == SDIR_OK);
+    {
+	DirInfoFileHeader *h = MemDeref(di.SDI_block);
+
+	STCHECK(h->DIFH_protocol == DIRINFO_PROTOCOL_NUM);
+	STCHECK(ShellDirInfoPosArray(h) == OptrToChunk(di.SDI_array));
+	stState.STS_posArray = OptrToChunk(di.SDI_array);
+	h->DIFH_winSize.SWSP_x = 0x1357;
+	h->DIFH_winSize.SWSP_y = 0x2468;
+	h->DIFH_winPosition.SWSP_x = 0x0102;
+	h->DIFH_winPosition.SWSP_y = 0x0304;
+	h->DIFH_displayOptions = 0xa1b2c3d4UL;
+    }
+    for (i = 0; i < ST_ENTRIES; i++) {
+	DirInfoFileEntry e;
+	void *p = ChunkArrayAppend(di.SDI_array, sizeof(e));
+
+	e.DIFE_position.P_x = (sword) (0x0111 * (i + 1));
+	e.DIFE_position.P_y = (sword) (0x0222 * (i + 1));
+	e.DIFE_flags = (DirInfoFileEntryFlags) (0x80 >> i);
+	e.DIFE_fileID = 0x11223340UL + i;
+	memcpy(p, &e, sizeof(e));
+    }
+    STCHECK(ChunkArrayGetCount(di.SDI_array) == ST_ENTRIES);
+    ECCheckDirInfo(di.SDI_array);
+    VMDirty(di.SDI_block);
+    STCHECK(!ShellCloseDirInfo(&di));
+
+    STCHECK(ShellGetFileHeaderFlags(stDirInfoName, &fl) == 0 &&
+	    (fl & GFHF_HIDDEN));
+
+    STCHECK(ShellOpenDirInfo(stDirInfoName, &di, &st) == SDIR_OK);
+    {
+	DirInfoFileHeader *h = MemDeref(di.SDI_block);
+
+	STCHECK(h->DIFH_winSize.SWSP_x == 0x1357 &&
+		h->DIFH_winPosition.SWSP_y == 0x0304 &&
+		h->DIFH_displayOptions == 0xa1b2c3d4UL);
+    }
+    STCHECK(ChunkArrayGetCount(di.SDI_array) == ST_ENTRIES);
+    STCHECK(ShellSearchDirInfo(di.SDI_array, 0x11223342UL, &pos, &f) &&
+	    pos.P_x == 0x0333 && pos.P_y == 0x0666 && f == 0x20);
+    STCHECK(!ShellSearchDirInfo(di.SDI_array, 0x11223399UL, &pos, &f));
+    STCHECK(!ShellCloseDirInfo(&di));
+
+    /* emptied when made again */
+    STCHECK(ShellCreateDirInfo(stDirInfoName, &di, &st) == SDIR_OK);
+    STCHECK(ChunkArrayGetCount(di.SDI_array) == 0);
+    for (i = 0; i < ST_ENTRIES; i++) {
+	DirInfoFileEntry e;
+	void *p = ChunkArrayAppend(di.SDI_array, sizeof(e));
+
+	e.DIFE_position.P_x = (sword) (0x0111 * (i + 1));
+	e.DIFE_position.P_y = (sword) (0x0222 * (i + 1));
+	e.DIFE_flags = (DirInfoFileEntryFlags) (0x80 >> i);
+	e.DIFE_fileID = 0x11223340UL + i;
+	memcpy(p, &e, sizeof(e));
+    }
+    VMDirty(di.SDI_block);
+    STCHECK(!ShellCloseDirInfo(&di));
+}
+
+static void STCallback(const GeodeToken *token, optr moniker)
+{
+    if (token->GT_manufID == ST_MANUF && moniker == @STList)
+	stState.STS_callbacks++;
+}
+
+static void StepTokens(void)
+{
+    TokenMoniker list[3];
+    GeodeToken t = { { 'S', 'H', 'T', '1' }, ST_MANUF };
+    TokenFlags tf;
+    optr m;
+
+    memcpy(list[0].TM_token, "SHT1", 4);
+    list[0].TM_moniker = @STList;
+    memcpy(list[1].TM_token, "SHT2", 4);
+    list[1].TM_moniker = @STList;
+    memset(list[2].TM_token, 0xff, 4);
+    list[2].TM_moniker = 0;
+    (void) TokenRemoveToken(TOKEN_CHARS('S', 'H', 'T', '1'), ST_MANUF);
+    (void) TokenRemoveToken(TOKEN_CHARS('S', 'H', 'T', '2'), ST_MANUF);
+
+    /* both new: both defined, the callback for each */
+    stState.STS_callbacks = 0;
+    ShellDefineTokens(list, SDTF_CALLBACK_DEFINED, ST_MANUF, 0,
+		      STCallback);
+    STCHECK(stState.STS_callbacks == 2);
+    STCHECK(TokenGetTokenInfo(TOKEN_CHARS('S', 'H', 'T', '2'), ST_MANUF,
+			      &tf));
+    /* known now: none defined, but processed */
+    stState.STS_callbacks = 0;
+    ShellDefineTokens(list, SDTF_CALLBACK_DEFINED | SDTF_CALLBACK_PROCESSED,
+		      ST_MANUF, 0, STCallback);
+    STCHECK(stState.STS_callbacks == 2);
+
+    /* the icon (a gstring of the standard size) */
+    m = ShellLoadMoniker(&t);
+    STCHECK(m != 0);
+    if (m) {
+	VisMoniker *vm;
+
+	MemLock(OptrToHandle(m));
+	vm = LMemDeref(m);
+
+	STCHECK(vm->VM_type & VMT_GSTRING);
+	MemUnlock(OptrToHandle(m));
+	MemFree(OptrToHandle(m));
+    }
+    t.GT_chars[3] = '9';
+    STCHECK(ShellLoadMoniker(&t) == 0);
+    (void) TokenRemoveToken(TOKEN_CHARS('S', 'H', 'T', '1'), ST_MANUF);
+    (void) TokenRemoveToken(TOKEN_CHARS('S', 'H', 'T', '2'), ST_MANUF);
+}
+
+void _pascal STStep(word step)
+{
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    switch (step) {
+    case 1:
+	StepBuffer();
+	StepPaths();
+	StepAttrs();
+	break;
+    case 2:
+	StepDirInfo();
+	break;
+    case 3:
+	StepTokens();
+	break;
+    }
+}

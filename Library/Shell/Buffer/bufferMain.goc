@@ -1,0 +1,136 @@
+/*
+ * bufferMain.goc -- after bufferMain.asm: reading a text file a few
+ * CR-LF lines at a time through a buffer (ShellBuffer, a block with the
+ * header and SHELL_BUFFER_MAX_LINE_LENGTH bytes).
+ *
+ * The asm's ShellBufferOpen opened the file and then ShellBufferAlloc
+ * opened it again with the file handle as the name; here the file is
+ * opened once.
+ */
+@include "shellInt.goh"
+
+/* SB_nextLine past the buffer: nothing read yet */
+#define SB_END	((word) (SHELL_BUFFER_HEADER_SIZE + SHELL_BUFFER_MAX_LINE_LENGTH))
+
+ShellBuffer *ShellBufferOpen(const TCHAR *file, FileAccessFlags flags,
+			     FileError *err)
+{
+    FileHandle fh;
+    MemHandle h;
+    ShellBuffer *sb;
+
+    fh = FileOpen(file, flags);
+    if (!fh) {
+	*err = (FileError) ThreadGetError();
+	return NULL;
+    }
+    h = MemAlloc(sizeof(ShellBuffer), HF_DYNAMIC, HAF_LOCK);
+    if (!h) {
+	FileClose(fh, FALSE);
+	*err = ERROR_INSUFFICIENT_MEMORY;
+	return NULL;
+    }
+    sb = MemDeref(h);
+    sb->SB_bufferHandle = h;
+    sb->SB_fileHandle = fh;
+    sb->SB_offset = SHELL_BUFFER_HEADER_SIZE;
+    sb->SB_nextLine = SB_END;
+    sb->SB_bufferEnd = SB_END;
+    *err = 0;
+    return sb;
+}
+
+FileError ShellBufferClose(ShellBuffer *sb)
+{
+    FileError e = FileClose(sb->SB_fileHandle, FALSE);
+
+    MemFree(sb->SB_bufferHandle);
+    return e;
+}
+
+/*
+ * The lines from SB_nextLine; when they are not all in the buffer, the
+ * file is positioned at the start of the incomplete part and the buffer
+ * filled from there (once: more is a line too long for the buffer).
+ */
+Boolean ShellBufferReadNLines(ShellBuffer *sb, word n, char **line,
+			      word *read, word *bytes)
+{
+    byte *base = (byte *) sb;
+    Boolean filled = FALSE, incomplete = FALSE;
+    word di, left, got = 0;
+    dword r;
+
+    di = sb->SB_nextLine;
+    if (di >= SB_END)
+	goto fill;
+    sb->SB_offset = di;
+    for (;;) {
+	/* the complete lines from di on */
+	got = 0;
+	while (got < n) {
+	    while (di < sb->SB_bufferEnd && base[di] != C_CR)
+		di++;
+	    if (di + 1 >= sb->SB_bufferEnd)
+		break;		/* no CR, or no character after it */
+	    if (base[di + 1] != C_LF) {
+		di++;
+		continue;
+	    }
+	    di += 2;
+	    got++;
+	}
+	if (got == n)
+	    break;
+	/* not enough: a line too long, or the end of the file */
+	if (filled || sb->SB_bufferEnd != SB_END) {
+	    incomplete = TRUE;
+	    di = sb->SB_bufferEnd;
+	    break;
+	}
+	/* back to the start of the incomplete part, and fill */
+	EC_ERROR_IF(sb->SB_nextLine > SB_END,
+		    CORRUPT_SHELL_BUFFER_NEXT_LINE_POINTER);
+	FilePos(sb->SB_fileHandle,
+		-(sdword) (SB_END - sb->SB_offset), FILE_POS_RELATIVE);
+fill:
+	r = FileRead(sb->SB_fileHandle, sb->SB_buffer,
+		     SHELL_BUFFER_MAX_LINE_LENGTH, FALSE);
+	sb->SB_offset = SHELL_BUFFER_HEADER_SIZE;
+	di = SHELL_BUFFER_HEADER_SIZE;
+	if (r == SHELL_BUFFER_MAX_LINE_LENGTH)
+	    sb->SB_bufferEnd = SB_END;
+	else if (ThreadGetError() == ERROR_SHORT_READ_WRITE ||
+		 ThreadGetError() == 0)
+	    sb->SB_bufferEnd = (word) (SHELL_BUFFER_HEADER_SIZE + r);
+	else
+	    FatalError(PROBLEMS_WHEN_READING_SHELL_BUFFER);
+	filled = TRUE;
+    }
+    left = di;
+    sb->SB_nextLine = left;
+    *line = (char *) base + sb->SB_offset;
+    if (read)
+	*read = got;
+    if (bytes)
+	*bytes = (word) (left - sb->SB_offset);
+    return incomplete;
+}
+
+Boolean ShellBufferReadLine(ShellBuffer *sb, char **line)
+{
+    return ShellBufferReadNLines(sb, 1, line, NULL, NULL);
+}
+
+ShellBuffer *ShellBufferLock(MemHandle h)
+{
+    return MemLock(h);
+}
+
+MemHandle ShellBufferUnlock(ShellBuffer *sb)
+{
+    MemHandle h = sb->SB_bufferHandle;
+
+    MemUnlock(h);
+    return h;
+}

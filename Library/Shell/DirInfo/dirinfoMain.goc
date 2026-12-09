@@ -1,0 +1,173 @@
+/*
+ * dirinfoMain.goc -- after dirinfoMain.asm: the DIRINFO.VM file of a
+ * directory (the positions of its icons, the window of its folder).
+ *
+ * The file is a DOS16 VM file on every host: its map block is an LMem
+ * block with a DirInfoFileHeader (packed, CInclude/shell.h) and a chunk
+ * array of DirInfoFileEntry (9 bytes).  DIFH_posArray holds the chunk
+ * handle as the file has it (LMEM_DOS16_DELTA lower than in memory;
+ * ShellDirInfoPosArray, Port32/ABI.md 14.2 (a)), so the block is the
+ * same whether the kernel has converted it or not.
+ */
+@include "shellInt.goh"
+
+/* the open file's map block, locked: the array */
+static void Lock(ShellDirInfo *di, VMBlockHandle map)
+{
+    DirInfoFileHeader *h = VMLock(di->SDI_file, map, &di->SDI_block);
+
+    di->SDI_array = ConstructOptr(di->SDI_block, ShellDirInfoPosArray(h));
+}
+
+/* a new array in the locked block of di (the old one is left) */
+static void NewArray(ShellDirInfo *di)
+{
+    DirInfoFileHeader *h;
+    ChunkHandle ch;
+
+    ch = ChunkArrayCreate(di->SDI_block, sizeof(DirInfoFileEntry), 0, 0);
+    h = MemDeref(di->SDI_block);
+    ShellDirInfoSetPosArray(h, ch);
+    h->DIFH_protocol = DIRINFO_PROTOCOL_NUM;
+    h->DIFH_displayOptions = 0;
+    di->SDI_array = ConstructOptr(di->SDI_block, ch);
+    VMDirty(di->SDI_block);
+}
+
+/*
+ * A new dirinfo file in the current directory (an old one that does not
+ * open is deleted first; one of this protocol is emptied).
+ */
+ShellDirInfoResult ShellCreateDirInfo(const TCHAR *name, ShellDirInfo *di,
+				      word *status)
+{
+    VMBlockHandle map;
+    word st;
+
+    di->SDI_file = VMOpen((char *) name, VMAF_FORCE_READ_WRITE, VMO_CREATE,
+			  0);
+    if (!di->SDI_file) {
+	FileDelete(name);
+	di->SDI_file = VMOpen((char *) name, VMAF_FORCE_READ_WRITE,
+			      VMO_CREATE, 0);
+	if (!di->SDI_file) {
+	    if (status)
+		*status = ThreadGetError();
+	    return SDIR_ERROR;
+	}
+    }
+    st = ThreadGetError();
+    map = st == VM_CREATE_OK ? 0 : VMGetMapBlock(di->SDI_file);
+    if (!map) {
+	/* hidden within GEOS */
+	(void) ShellSetFileHeaderFlags(NULL, (FileHandle) di->SDI_file,
+				       GFHF_HIDDEN, 0, NULL);
+	map = VMAllocLMem(di->SDI_file, LMEM_TYPE_GENERAL,
+			  sizeof(DirInfoFileHeader));
+	VMSetMapBlock(di->SDI_file, map);
+	(void) VMLock(di->SDI_file, map, &di->SDI_block);
+	NewArray(di);
+    } else {
+	DirInfoFileHeader *h;
+
+	Lock(di, map);
+	h = MemDeref(di->SDI_block);
+	if (h->DIFH_protocol != DIRINFO_PROTOCOL_NUM)
+	    NewArray(di);		/* rewrite an old file */
+	else {
+	    ChunkArrayZero(di->SDI_array);
+	    VMDirty(di->SDI_block);
+	}
+    }
+    return SDIR_OK;
+}
+
+static ShellDirInfoResult OpenLow(const TCHAR *name, VMAccessFlags flags,
+				  ShellDirInfo *di, word *status)
+{
+    DirInfoFileHeader *h;
+    word e;
+
+    di->SDI_file = VMOpen((char *) name, flags, VMO_OPEN, 0);
+    if (!di->SDI_file) {
+	e = ThreadGetError();
+	if (status)
+	    *status = e;
+	return e == VM_FILE_NOT_FOUND ? SDIR_NONE : SDIR_ERROR;
+    }
+    Lock(di, VMGetMapBlock(di->SDI_file));
+    h = MemDeref(di->SDI_block);
+    if (h->DIFH_protocol != DIRINFO_PROTOCOL_NUM) {
+	/* an old or corrupt file: as none */
+	(void) ShellCloseDirInfo(di);
+	if (status)
+	    *status = VM_FILE_NOT_FOUND;
+	return SDIR_NONE;
+    }
+    EC(ECCheckDirInfo(di->SDI_array));
+    return SDIR_OK;
+}
+
+ShellDirInfoResult ShellOpenDirInfoRW(const TCHAR *name, ShellDirInfo *di,
+				      word *status)
+{
+    return OpenLow(name, VMAF_FORCE_READ_WRITE, di, status);
+}
+
+ShellDirInfoResult ShellOpenDirInfo(const TCHAR *name, ShellDirInfo *di,
+				    word *status)
+{
+    return OpenLow(name, VMAF_FORCE_READ_ONLY | VMAF_FORCE_DENY_WRITE, di,
+		   status);
+}
+
+Boolean ShellCloseDirInfo(const ShellDirInfo *di)
+{
+    VMUnlock(di->SDI_block);
+    return VMClose(di->SDI_file, TRUE) != 0;
+}
+
+typedef struct {
+    FileID			SDS_id;
+    Point			SDS_pos;
+    DirInfoFileEntryFlags	SDS_flags;
+} SearchData;
+
+static Boolean SearchCallback(void *element, void *enumData)
+{
+    DirInfoFileEntry e;
+    SearchData *d = enumData;
+
+    memcpy(&e, element, sizeof(e));
+    if (e.DIFE_fileID != d->SDS_id)
+	return FALSE;
+    d->SDS_pos = e.DIFE_position;
+    d->SDS_flags = e.DIFE_flags;
+    return TRUE;
+}
+
+Boolean ShellSearchDirInfo(optr array, FileID id, Point *pos,
+			   DirInfoFileEntryFlags *flags)
+{
+    SearchData d;
+
+    d.SDS_id = id;
+    if (!ChunkArrayEnum(array, &d, SearchCallback))
+	return FALSE;
+    if (pos)
+	*pos = d.SDS_pos;
+    if (flags)
+	*flags = d.SDS_flags;
+    return TRUE;
+}
+
+/* "Don't use this procedure, it doesn't work." (the asm: ERROR -1) */
+void ShellSetPosition(void)
+{
+    FatalError((word) -1);
+}
+
+void ShellGetPosition(void)
+{
+    FatalError((word) -1);
+}

@@ -11619,6 +11619,56 @@ driver's target is `pdfdrv`, its file `pdf.geo`.
   table. `qpdf --check` finds no errors, and the page renders as the
   PostScript of the same document.
 
+## 13bv. The shell library (`Library/Shell`)
+
+`shell.lib` (Include/shell.def, `CInclude/shell.h`) in C, the
+dependency of the file managers. One `.goc` per asm file (none for the
+managers that only include, `Init/initMain.asm` without code and the C
+stubs `bufferC.asm`, `dialogC.asm`); `Icon/iconManager.goc` declares
+`IconListClass` and `IconDisplayClass` (`CInclude/Objects/shellC.goh`,
+new) and lists their `@extern method`s. `shell32.gp`: the exports of
+`shell.gp` in the same order, `ShellReportFileError` for the stub
+`SHELLREPORTFILEERROR`. `mkmf.lst` in each module keeps the C out of the
+DOS16 build.
+
+- **`CInclude/shell.h`** gets a Port32 part with the C prototypes (the
+  asm passed registers; the stubs of `bufferC`/`dialogC` were the only C
+  entries). `ShellBuffer` keeps word offsets into the block
+  (`SB_offset`, `SB_nextLine`, `SB_bufferEnd`). Two fixes for all
+  builds: `ExtendedTokenFlags` and `ShellDefineTokenFlags` are Esp
+  records, the first field the highest bit; the header had them from bit
+  0 up.
+- **The dirinfo file** (`@DIRINFO (GeoManager)`) stays a DOS16 VM file
+  on every host: `DirInfoFileHeader` and `DirInfoFileEntry` (9 bytes)
+  packed to their DOS16 sizes; `DIFH_posArray` always holds the chunk
+  handle as the file has it, `SHELL_LMEM_DOS16_DELTA` lower than in
+  memory (option (a) of 14.2); `ShellDirInfoPosArray` and
+  `ShellDirInfoSetPosArray` convert. The open routines return a
+  `ShellDirInfoResult` and fill a `ShellDirInfo` (file, locked map
+  block, array optr) instead of the asm's registers. `ShellSetPosition`
+  and `ShellGetPosition` stay a fatal error, as the asm ("doesn't
+  work").
+- **`FileQuickTransferHeader`** (`CInclude/fmtool.goh`): `FQTH_nextBlock`
+  a `MemHandle`, `FQTH_diskHandle` a `DiskHandle` on Port32.
+- **Changes against the asm**: `ShellBufferOpen` opens the file once (the
+  asm opened it twice and kept the second handle);
+  `MSG_ICON_LIST_SET_TOKEN_OF_FILE` sets the token (the asm had the call
+  commented out); `ShellDefineTokens` calls the callback the flags ask
+  for (the asm never did).
+- **HostFS**: the desktop info and the password are read and written in
+  part, as the DOS16 IFS driver did (`dosVirtual.asm`: no least size to
+  get, at most the attribute's size to set, the rest kept); the first
+  word of the desktop info is the object type of
+  `ShellSet/GetObjectType`.
+- **The test** `library.shell` (`Geode/shtest.goc`): the buffer over 60
+  lines across refills, the paths, the path buffers, token, object type
+  and header flags of a file, a dirinfo file made, filled, opened again
+  and searched, then read here as bytes (protocol, the entries' chunk
+  handle 4 lower, the window, five 9-byte entries), and tokens defined
+  from a moniker list with the callback and their icons loaded.
+  `ShellReportError` and the classes need an application thread: they
+  come with GeoManager.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

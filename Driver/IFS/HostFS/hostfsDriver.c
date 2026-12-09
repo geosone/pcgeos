@@ -849,6 +849,14 @@ typedef struct {
     unsigned char hdr[GFH_SIZE];
 } EATarget;
 
+/* attributes read and written in part, as DOS16 GEOS (dosVirtual.asm:
+ * no least size to get, at most the attribute's to set; the rest stays):
+ * ShellSetObjectType writes the first word of the desktop info */
+static Boolean Partial(FileExtendedAttribute attr)
+{
+    return attr == FEA_DESKTOP_INFO || attr == FEA_PASSWORD;
+}
+
 static int HdrIndex(FileExtendedAttribute attr)
 {
     unsigned i;
@@ -1045,8 +1053,11 @@ static word LinkGetOne(HLink *l, FileExtendedAttribute attr, void *buf,
 	v[3] = (byte) (d >> 24);
 	n = 4;
     }
-    if (size < n)
-	return ERROR_ATTR_SIZE_MISMATCH;
+    if (size < n) {
+	if (!Partial(attr))
+	    return ERROR_ATTR_SIZE_MISMATCH;
+	n = size;
+    }
     memcpy(buf, src, n);
     return 0;
 }
@@ -1062,7 +1073,8 @@ static word LinkSetOne(HLink *l, FileExtendedAttribute attr, const void *buf,
     if (i < 0)
 	return attr == FEA_SIZE || attr == FEA_FILE_ID
 	       ? ERROR_ATTR_CANNOT_BE_SET : ERROR_ATTR_NOT_SUPPORTED;
-    if (size != linkAttrs[i].size)
+    if (size > linkAttrs[i].size ||
+	(size < linkAttrs[i].size && !Partial(attr)))
 	return ERROR_ATTR_SIZE_MISMATCH;
     memcpy(l->rec + linkAttrs[i].off, buf, size);
     if (attr == FEA_FILE_ATTR)
@@ -1135,7 +1147,7 @@ static word GetOne(EATarget *t, FileExtendedAttribute attr, void *buf,
     }
     full = n;
     if (size < n) {
-	if (!string)
+	if (!string && !Partial(attr))
 	    return ERROR_ATTR_SIZE_MISMATCH;
 	n = size;
     }
@@ -1162,7 +1174,8 @@ static word SetOne(EATarget *t, FileExtendedAttribute attr, const void *buf,
 	return ERROR_ATTR_CANNOT_BE_SET;	/* FileRename */
     if (i >= 0) {
 	if (size > hdrAttrs[i].size ||
-	    (size < hdrAttrs[i].size && !hdrAttrs[i].string))
+	    (size < hdrAttrs[i].size && !hdrAttrs[i].string &&
+	     !Partial(attr)))
 	    return ERROR_ATTR_SIZE_MISMATCH;
 	if (!t->geos) {
 	    if (!t->dir)
@@ -1172,7 +1185,8 @@ static word SetOne(EATarget *t, FileExtendedAttribute attr, const void *buf,
 			     FileNow());
 	    t->geos = TRUE;
 	}
-	memset(t->hdr + hdrAttrs[i].off, 0, hdrAttrs[i].size);
+	if (!Partial(attr))
+	    memset(t->hdr + hdrAttrs[i].off, 0, hdrAttrs[i].size);
 	memcpy(t->hdr + hdrAttrs[i].off, buf, size);
 	t->hdrDirty = TRUE;
 	return 0;

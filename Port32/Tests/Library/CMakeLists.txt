@@ -104,6 +104,11 @@ else()
     ${PROJECT_SOURCE_DIR}/Installed/ProductFiles/Build/bbxensem/Misc/token_da.000)
 endif()
 
+# the shell library: the buffer, the paths, the file attributes, the
+# dirinfo file in the DOS16 layout, the tokens
+geos_test_program(test_shell EMBED ui math compress ansic shell shtest)
+geos_add_test(library.shell test_shell)
+
 # the Motif specific UI (Library/SpecUI) on the host video driver: the
 # system, a screen and a field
 geos_test_program(test_ui_motif EMBED ui uimotif motif hostvid ruler styles color
