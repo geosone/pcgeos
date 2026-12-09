@@ -40,6 +40,16 @@ set(_manager_goc
     ${_cd}/CMain/cmainCreateLauncher.goc
     ${_cd}/CMain/cmainFolder.goc
     ${_cd}/CMain/cmainDiskOps.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayApplication.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayClass.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayDirTool.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayDriveLetter.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayDriveTool.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayFileOp.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayPathname.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayToolArea.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayTool.goc
+    ${_cd}/CFolder/cfolderCode.goc
     ${_cd}/CUtil/cutilCommon.goc
     ${_cd}/CUtil/cutilUtil.goc
     ${_cd}/CUtil/cutilError.goc

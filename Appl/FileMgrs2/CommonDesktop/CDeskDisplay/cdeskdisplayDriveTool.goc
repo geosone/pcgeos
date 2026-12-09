@@ -1,0 +1,233 @@
+/*
+ * cdeskdisplayDriveTool.goc -- the drive buttons of the icon area
+ * (cdeskdisplayDriveTool.asm): a click opens the drive, files dragged
+ * over one are moved if from its drive, else copied; the button's
+ * moniker is made at its spec build from the drive's name and a
+ * bitmap of its type.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+#include <stddef.h>
+
+#define DRIVETOOL_MIN_HEIGHT		30
+#define DRIVETOOL_MIN_CGA_HEIGHT	14
+
+/* (the byte sizes of the gstring elements) */
+#define OP_SET_FONT_SIZE		6
+#define OP_DRAW_TEXT_CP_SIZE		3
+#define OP_DRAW_BITMAP_OPTR_SIZE	13
+#define DRIVETOOL_MONIKER_FIXED_SIZE	(OP_SET_FONT_SIZE + \
+					 OP_DRAW_TEXT_CP_SIZE + \
+					 OP_DRAW_BITMAP_OPTR_SIZE)
+
+/***********************************************************************
+ *		DriveToolTrigger	MSG_GEN_TRIGGER_SEND_ACTION
+ ***********************************************************************
+ * SYNOPSIS:	the icon flashed, then the drive opened (busy meanwhile)
+ ***********************************************************************/
+@extern method DriveToolClass, MSG_GEN_TRIGGER_SEND_ACTION
+{
+    /* (the asm checked the superclass's carry: not enabled) */
+    if (!@call oself::MSG_GEN_CHECK_IF_FULLY_ENABLED()) {
+	return;
+    }
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    @call application::MSG_GEN_APPLICATION_MARK_BUSY();
+    @send process::MSG_DRIVETOOL_INTERNAL(pself->DvT_driveNumber);
+    UserSendToApplicationViaProcess(MSG_GEN_APPLICATION_MARK_NOT_BUSY,
+				    NULL, 0);
+}
+
+/***********************************************************************
+ *		Callback_DriveToolPtr
+ ***********************************************************************
+ * SYNOPSIS:	move if the files are from the button's drive, else copy
+ ***********************************************************************/
+static ClipboardQuickTransferFeedback
+Callback_DriveToolPtr(optr tool)
+{
+    word source, remote;
+    DriveToolInstance *pself;
+
+    if (CheckQuickTransferType(&source, &remote)) {
+	return CQTF_CLEAR;
+    }
+    if (remote) {
+	return CQTF_COPY;
+    }
+    pself = ObjDerefGen(tool);
+    return DiskGetDrive(source) == pself->DvT_driveNumber ? CQTF_MOVE :
+							       CQTF_COPY;
+}
+
+@extern method DriveToolClass, MSG_META_PTR
+{
+    MouseReturnFlags f;
+
+    (void) pself;
+    f = ToolPtrCommon(oself, offsetof(DriveToolInstance, DvT_flags),
+		      inputState, Callback_DriveToolPtr);
+    @callsuper();
+    retVal->flags = f;
+}
+
+@extern method DriveToolClass, MSG_VIS_LOST_GADGET_EXCL
+{
+    (void) pself;
+    ToolLostGadgetExclCommon(oself, offsetof(DriveToolInstance, DvT_flags));
+}
+
+/***********************************************************************
+ *		DriveToolEndMoveCopy	MSG_META_END_MOVE_COPY
+ ***********************************************************************/
+@extern method DriveToolClass, MSG_META_END_MOVE_COPY
+{
+    (void) pself;
+    ToolLostGadgetExclCommon(oself, offsetof(DriveToolInstance, DvT_flags));
+    ToolQuickTransfer(oself, MSG_DRIVETOOL_QT_INTERNAL, inputState);
+    @callsuper();
+}
+
+@extern method DriveToolClass, MSG_DRIVE_TOOL_SET_DRIVE
+{
+    pself->DvT_driveNumber = drive;
+}
+
+@extern method DriveToolClass, MSG_DRIVE_TOOL_GET_DRIVE
+{
+    *disk = pself->DvT_disk;
+    return pself->DvT_driveNumber;
+}
+
+/* the bitmap of a drive type for a display */
+static optr
+DriveToolBitmap(DriveToolType type, byte vmType, word *minHeight)
+{
+    optr cga[] = {
+	@FiveInchDiskSCGABitmap, @ThreeInchDiskSCGABitmap,
+	@HardDiskSCGABitmap, @RamDiskSCGABitmap, @CDRomSCGABitmap,
+	@NetDiskSCGABitmap, @PCMCIASCGABitmap, @RemovableDiskSCGABitmap
+    };
+    optr mono[] = {
+	@FiveInchDiskSMBitmap, @ThreeInchDiskSMBitmap, @HardDiskSMBitmap,
+	@RamDiskSMBitmap, @CDRomSMBitmap, @NetDiskSMBitmap,
+	@PCMCIASMBitmap, @RemovableDiskSMBitmap
+    };
+    optr color[] = {
+	@FiveInchDiskSCBitmap, @ThreeInchDiskSCBitmap, @HardDiskSCBitmap,
+	@RamDiskSCBitmap, @CDRomSCBitmap, @NetDiskSCBitmap,
+	@PCMCIASCBitmap, @RemovableDiskSCBitmap
+    };
+
+    EC_ERROR_IF(type >= sizeof(cga) / sizeof(cga[0]),
+		NO_BITMAP_AVAILABLE_FOR_DRIVE_TYPE);
+    if ((vmType & VMT_GS_ASPECT_RATIO) ==
+			(DAR_VERY_SQUISHED << VMT_GS_ASPECT_RATIO_OFFSET)) {
+	*minHeight = DRIVETOOL_MIN_CGA_HEIGHT;
+	return cga[type];
+    }
+    *minHeight = DRIVETOOL_MIN_HEIGHT;
+    if ((vmType & VMT_GS_COLOR) == (DC_GRAY_1 << VMT_GS_COLOR_OFFSET)) {
+	return mono[type];
+    }
+    return color[type];
+}
+
+/***********************************************************************
+ *		DriveToolSpecBuild	MSG_SPEC_BUILD
+ ***********************************************************************
+ * SYNOPSIS:	the empty gstring moniker of the button filled once:
+ *		the drive's name in the label font, the bitmap of its
+ *		type after it, centred in the minimum height; the
+ *		moniker's cached size set
+ ***********************************************************************/
+@extern method DriveToolClass, MSG_SPEC_BUILD
+{
+    optr mo;
+    byte drive, type;
+    TCHAR name[DRIVE_NAME_MAX_LENGTH];
+    word len, minHeight, bmHeight, bmWidth, textWidth;
+    byte *m, *g;
+    optr bm;
+    Bitmap *b;
+    GStateHandle gs;
+    sword y = 0;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    mo = ConstructOptr(OptrToHandle(oself), pself->GI_visMoniker);
+    if (LMemGetChunkSize(mo) != VMWGS_gString + 1) {
+	return;				/* built already */
+    }
+    drive = pself->DvT_driveNumber;
+    type = pself->DvT_driveType;
+    EC_ERROR_IF(drive == (byte) -1, DRIVE_TOOL_BUILT_BEFORE_DRIVE_NUMBER_SET);
+    if (!DriveGetName(drive, name, sizeof(name))) {
+	return;				/* the drive is going away */
+    }
+    len = strlen(name);
+    m = LMemDeref(mo);
+    EC_ERROR_IF((((VisMoniker *) m)->VM_type & VMT_MONIKER_LIST) ||
+		!(((VisMoniker *) m)->VM_type & VMT_GSTRING),
+		DESKTOP_FATAL_ERROR);
+    LMemInsertAt(mo, VMWGS_gString, DRIVETOOL_MONIKER_FIXED_SIZE + len);
+    m = LMemDeref(mo);
+    g = m + VMWGS_gString;
+
+    /* GR_SET_FONT: WBFixed size (frac, int), FontID */
+    g[0] = GR_SET_FONT;
+    g[1] = 0;
+    g[2] = DRIVETOOL_LABEL_POINTSIZE & 0xff;
+    g[3] = DRIVETOOL_LABEL_POINTSIZE >> 8;
+    g[4] = DRIVETOOL_LABEL_FONT & 0xff;
+    g[5] = DRIVETOOL_LABEL_FONT >> 8;
+    g += OP_SET_FONT_SIZE;
+    /* GR_DRAW_TEXT_CP: length, the text */
+    g[0] = GR_DRAW_TEXT_CP;
+    g[1] = len & 0xff;
+    g[2] = len >> 8;
+    memcpy(g + OP_DRAW_TEXT_CP_SIZE, name, len);
+    g += OP_DRAW_TEXT_CP_SIZE + len;
+
+    bm = DriveToolBitmap(type, ((VisMoniker *) m)->VM_type, &minHeight);
+    MemLock(OptrToHandle(bm));
+    b = LMemDeref(bm);
+    bmHeight = b->B_height;
+    bmWidth = b->B_width;
+    MemUnlock(OptrToHandle(bm));
+    if (bmHeight < minHeight) {
+	y = (sword) ((minHeight - bmHeight) / 2);	/* centred */
+	bmHeight = minHeight;
+    }
+    ((VisMonikerWithGString *) m)->VMWGS_height = bmHeight;
+    ((VisMoniker *) m)->VM_width = bmWidth;
+
+    gs = GrCreateState(0);
+    GrSetFont(gs, DRIVETOOL_LABEL_FONT,
+	      MakeWWFixed(DRIVETOOL_LABEL_POINTSIZE));
+    m = LMemDeref(mo);
+    textWidth = GrTextWidth(gs, (char *) m + VMWGS_gString +
+			    OP_SET_FONT_SIZE + OP_DRAW_TEXT_CP_SIZE, len);
+    GrDestroyState(gs);
+    textWidth += DRIVETOOL_LABEL_GUTTER;
+
+    /* GR_DRAW_BITMAP_OPTR: x, y, the optr's chunk and handle as dwords
+     * (Port32's element, graphicsString.c) */
+    g = m + VMWGS_gString + OP_SET_FONT_SIZE + OP_DRAW_TEXT_CP_SIZE + len;
+    g[0] = GR_DRAW_BITMAP_OPTR;
+    g[1] = textWidth & 0xff;
+    g[2] = textWidth >> 8;
+    g[3] = (word) y & 0xff;
+    g[4] = (word) y >> 8;
+    {
+	dword chunk = OptrToChunk(bm), handle = OptrToHandle(bm);
+	int i;
+
+	for (i = 0; i < 4; i++) {
+	    g[5 + i] = (byte) (chunk >> (8 * i));
+	    g[9 + i] = (byte) (handle >> (8 * i));
+	}
+    }
+    ((VisMoniker *) m)->VM_width += textWidth;
+}

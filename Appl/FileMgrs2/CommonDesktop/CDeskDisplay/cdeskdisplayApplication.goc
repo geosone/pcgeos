@@ -1,0 +1,370 @@
+/*
+ * cdeskdisplayApplication.goc -- GeoManager's application object
+ * (cdeskdisplayApplication.asm): its features, the confirmation of
+ * quitting, a detach while a file operation, format or copy is active,
+ * file linking keeping other applications from starting.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+@include <Objects/gFieldC.goh>
+#include <geode.h>
+#include <system.h>
+@include <gcnlist.goh>
+#include <initfile.h>
+#include <uDialog.h>
+#include <Internal/im.h>
+
+/***********************************************************************
+ *		DeskApplicationAttach	MSG_META_ATTACH
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_META_ATTACH
+{
+    @callsuper();
+    desktopFeatures = (DesktopFeatures)
+	(@call oself::MSG_GEN_APPLICATION_GET_APP_FEATURES() >> 16);
+}
+
+/***********************************************************************
+ *		DeskApplicationQuit	MSG_META_QUIT
+ ***********************************************************************
+ * SYNOPSIS:	asked (as the options say) whether to leave GeoManager,
+ *		exit to DOS or stay; not when the "isdesk" geode runs
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_META_QUIT
+{
+    word ans;
+
+    if (!GeodeFind("isdesk  ", 8, GA_APPLICATION | GA_PROCESS,
+		   GA_LIBRARY | GA_DRIVER) &&
+	@call OptionsList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+					OMI_CONFIRM_EXIT_GMGR)) {
+	ans = UserDoDialog(@ConfirmExitGeoManager);
+	if (ans == EXIT_DOS) {
+	    EventHandle ev = @record GenFieldClass::MSG_GEN_FIELD_EXIT_TO_DOS();
+	    @call oself::MSG_GEN_GUP_SEND_TO_OBJECT_OF_CLASS(ev);
+	    return;
+	}
+	if (ans != EXIT_GM) {
+	    return;			/* cancelled */
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DeskApplicationDetach	MSG_META_DETACH
+ ***********************************************************************
+ * SYNOPSIS:	nothing strenuous (UserDoDialog) from now on, an active
+ *		operation told to stop
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_META_DETACH
+{
+    willBeDetaching = TRUE;
+    cancelOperation = 0xff;
+    @callsuper();
+}
+
+/* the text of a progress field into the detach-while-active box */
+static void
+CopyProgressField(optr from, optr to)
+{
+    MemHandle mem;
+
+    if (!OptrToHandle(from)) {
+	return;
+    }
+    mem = @call from::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    CallSetText(to, MemLock(mem));
+    MemFree(mem);
+}
+
+static void
+ClearFileOpActiveProgress(void)
+{
+    CallSetText(@ActiveFileOpSource, _TEXT(""));
+    CallSetText(@ActiveFileOpDestination, _TEXT(""));
+}
+
+/* the text of the active box from a string chunk */
+static void
+SetActiveText(optr str)
+{
+    MemLock(OptrToHandle(str));
+    CallSetText(activeText, LMemDeref(str));
+    MemUnlock(OptrToHandle(str));
+}
+
+/* a file operation can be stopped from the active box */
+static void
+EnableFileOpAbort(void)
+{
+    if (activeType == ACTIVE_TYPE_FILE_OPERATION) {
+	@call ActiveFileOpCtrlContDetach::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+}
+
+/* the end of the detach-while-active handling: the shutdown confirmed
+ * or refused */
+static void
+ActiveDetachCommon(Boolean confirm)
+{
+    detachActiveHandling = FALSE;
+    (void) SysShutdown(SST_CONFIRM_END, confirm);
+}
+
+/***********************************************************************
+ *		DeskApplicationDetachConfirm	MSG_META_CONFIRM_SHUTDOWN
+ ***********************************************************************
+ * SYNOPSIS:	a shutdown while active: the box that lets the user
+ *		stop the operation or the shutdown, with the progress
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_META_CONFIRM_SHUTDOWN
+{
+    optr progSource = NullOptr, progDest = NullOptr;
+    optr actSource = NullOptr, actDest = NullOptr;
+    optr str;
+
+    (void) confirmed;
+    if (type == GCNSCT_UNSUSPEND || SysShutdown(SST_CONFIRM_START)) {
+	return;
+    }
+    if (activeType == ACTIVE_TYPE_DISK_COPY) {
+	progSource = @CopyStatusPercentage;
+	actSource = @ActiveCopyProgress;
+    } else if (activeType == ACTIVE_TYPE_DISK_FORMAT) {
+	progSource = @FormatStatusPercentage;
+	actSource = @ActiveFormatProgress;
+    } else {
+	ChunkHandle srcMon, destMon;
+
+	EC_ERROR_IF(activeType != ACTIVE_TYPE_FILE_OPERATION,
+		    DESKTOP_FATAL_ERROR);
+	actSource = @ActiveFileOpSource;
+	actDest = @ActiveFileOpDestination;
+	if (fileOpProgressBoxUp != (byte) TRUE) {
+	    /* no cancel in a progress box: none in the active box */
+	    @call ActiveFileOpCtrlContDetach::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	}
+	progSource = @MoveCopyProgressFrom;
+	progDest = @MoveCopyProgressTo;
+	switch (fileOpProgressType) {
+	case FOPT_COPY:
+	    srcMon = OptrToChunk(@ActiveCopyMoniker);
+	    destMon = OptrToChunk(@ActiveDestinationMoniker);
+	    break;
+	case FOPT_MOVE:
+	    srcMon = OptrToChunk(@ActiveMoveMoniker);
+	    destMon = OptrToChunk(@ActiveDestinationMoniker);
+	    break;
+	case FOPT_DELETE:
+	    progSource = @DeleteProgressName;
+	    progDest = NullOptr;
+	    srcMon = OptrToChunk(@ActiveDeleteMoniker);
+	    destMon = OptrToChunk(@ActiveEmptyMoniker);
+	    break;
+	default:
+	    progSource = progDest = NullOptr;
+	    srcMon = destMon = OptrToChunk(@ActiveEmptyMoniker);
+	    break;
+	}
+	SetActiveFileOpMonikers(srcMon, destMon);
+	ClearFileOpActiveProgress();
+    }
+    CopyProgressField(progSource, actSource);
+    CopyProgressField(progDest, actDest);
+
+    str = activeNoAttn;
+    if (modalBoxUp == TRUE ||
+	(hackModalBoxUp == TRUE && fileOpProgressBoxUp != (byte) TRUE)) {
+	EnableFileOpAbort();
+	str = activeAttn;
+    }
+    SetActiveText(str);
+    detachActiveHandling = TRUE;
+    @call activeBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		DeskApplicationActiveAttention	MSG_APP_ACTIVE_ATTENTION
+ ***********************************************************************
+ * SYNOPSIS:	the operation needs the user: continue it (abort the
+ *		detach) or stop it
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_APP_ACTIVE_ATTENTION
+{
+    EnableFileOpAbort();
+    if (activeType == ACTIVE_TYPE_FILE_OPERATION) {
+	SetActiveFileOpMonikers(OptrToChunk(@ActiveEmptyMoniker),
+				OptrToChunk(@ActiveEmptyMoniker));
+	ClearFileOpActiveProgress();
+    }
+    SetActiveText(activeAttn);
+}
+
+/***********************************************************************
+ *	DeskApplicationActive{Abort,Continue}Detach
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_APP_ACTIVE_ABORT_DETACH
+{
+    ActiveDetachCommon(FALSE);
+}
+
+@extern method DeskApplicationClass, MSG_APP_ACTIVE_CONTINUE_DETACH
+{
+    if (activeType == ACTIVE_TYPE_FILE_OPERATION ||
+	activeType == ACTIVE_TYPE_DISK_FORMAT ||
+	activeType == ACTIVE_TYPE_DISK_COPY) {
+	cancelOperation = 0xff;
+	detachActiveHandling = FALSE;
+	MarkNotActive();
+    }
+    ActiveDetachCommon(TRUE);
+}
+
+/***********************************************************************
+ *		DeskApplicationMarkNotActive	MSG_APP_MARK_NOT_ACTIVE
+ ***********************************************************************
+ * SYNOPSIS:	off the shutdown list; a pending detach goes on
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_APP_MARK_NOT_ACTIVE
+{
+    if (detachActiveHandling == TRUE) {
+	(void) @call activeBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_SHUTDOWN_CONTROL);
+    if (detachActiveHandling == TRUE) {
+	ActiveDetachCommon(TRUE);
+    }
+}
+
+/***********************************************************************
+ *		DeskApplicationMarkActive	MSG_APP_MARK_ACTIVE
+ ***********************************************************************
+ * SYNOPSIS:	on the shutdown list, unless detaching or quitting
+ * RETURN:	TRUE if marked
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_APP_MARK_ACTIVE
+{
+    if (pself->GAI_states & (AS_DETACHING | AS_QUITTING)) {
+	return FALSE;
+    }
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_SHUTDOWN_CONTROL);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DeskApplicationFupKbdChar	MSG_META_FUP_KBD_CHAR
+ ***********************************************************************
+ * SYNOPSIS:	while file linking, Alt-Ctrl-Esc (the task switch) is
+ *		refused
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_META_FUP_KBD_CHAR
+{
+    byte cf = flags & 0xff;
+    byte ss = flags >> 8;
+
+    if (connection == CT_FILE_LINKING &&
+	!(cf & (CF_STATE_KEY | CF_TEMP_ACCENT)) &&
+	(cf & (CF_FIRST_PRESS | CF_REPEAT_PRESS)) &&
+	(ss & (SS_LALT | SS_RALT)) &&
+	character == ((CS_CONTROL << 8) | VC_ESCAPE)) {
+	@send, forceQueue process::MSG_REMOTE_ERROR_BOX(ERROR_RFSD_ACTIVE_2);
+	return TRUE;
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		DeskApplicationNotify	MSG_META_NOTIFY
+ ***********************************************************************
+ * SYNOPSIS:	while file linking, no application started from the
+ *		express menu or a hard icon
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_META_NOTIFY
+{
+    /* (the asm's compare of the manufacturer was lost before its jump) */
+    if (connection == CT_FILE_LINKING &&
+	(notificationType == GWNT_STARTUP_INDEXED_APP ||
+	 (notificationType == GWNT_HARD_ICON_BAR_FUNCTION &&
+	  data == HIBF_TOGGLE_EXPRESS_MENU))) {
+	@send, forceQueue process::MSG_REMOTE_ERROR_BOX(ERROR_RFSD_ACTIVE);
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *	DeskApplicationChangeIconChangeToken	MSG_APP_CHANGE_ICON_CHANGE_TOKEN
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_APP_CHANGE_ICON_CHANGE_TOKEN
+{
+    /* (MF_CHECK_DUPLICATE | MF_REPLACE need MF_CUSTOM's queue walk,
+     * which the Port32 kernel has not: plainly queued) */
+    @send, forceQueue process::MSG_FM_END_CHANGE_TOKEN();
+}
+
+/***********************************************************************
+ *		DeskApplicationGenLoadOptions	MSG_GEN_LOAD_OPTIONS
+ ***********************************************************************
+ * SYNOPSIS:	the features from the .ini file
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_GEN_LOAD_OPTIONS
+{
+    word features = 0;
+
+    (void) InitFileReadInteger(params->GOP_category, params->GOP_key,
+			       &features);
+    @call oself::MSG_GEN_APPLICATION_SET_APP_FEATURES(features);
+}
+
+/***********************************************************************
+ *		DeskApplicationMetaLoadOptions	MSG_META_LOAD_OPTIONS
+ ***********************************************************************
+ * SYNOPSIS:	the drive buttons put where the options say
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    word sel;
+
+    @callsuper();
+    sel = @call OptionsDrivesList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE) {
+	sel = DRIVES_SHOWING;
+    }
+    @send FloatingDrivesDialog::MSG_TA_SET_DRIVE_LOCATION(
+					(DriveButtonLocations) sel);
+}
+
+/***********************************************************************
+ *	DeskApplicationUpdateAppFeatures MSG_GEN_APPLICATION_UPDATE_APP_FEATURES
+ ***********************************************************************
+ * SYNOPSIS:	DF_CONNECT shows the connect tool and the file linking
+ *		of the Disk menu
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_GEN_APPLICATION_UPDATE_APP_FEATURES
+{
+    GenAppUsabilityTuple connectTable[2];
+    const GenAppUsabilityTuple *featTable[1];
+
+    (void) levelTable; (void) tableLength; (void) table;
+    (void) reparentObject; (void) unReparentObject;
+    connectTable[0].GAUT_flags = GAUC_USABILITY;
+    connectTable[0].GAUT_object = @ConnectionConnect;
+    connectTable[1].GAUT_flags = GAUC_USABILITY | GAUTF_END_OF_LIST;
+    connectTable[1].GAUT_object = @DiskMenuFileLinking;
+    featTable[0] = connectTable;
+    @call oself::MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE(
+		NullOptr, NullOptr, NULL, 1, (void *) featTable, appOpeningFlag,
+		oldLevel, level, featuresChanged, featuresOn);
+}
+
+/***********************************************************************
+ *		DeskApplicationOptionsChanged	MSG_APP_OPTIONS_CHANGED
+ ***********************************************************************/
+@extern method DeskApplicationClass, MSG_APP_OPTIONS_CHANGED
+{
+    if (!(pself->GAI_states & AS_ATTACHING)) {
+	@call oself::MSG_GEN_APPLICATION_OPTIONS_CHANGED();
+    }
+}

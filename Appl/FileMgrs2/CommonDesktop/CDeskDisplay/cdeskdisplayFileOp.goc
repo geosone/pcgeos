@@ -1,0 +1,232 @@
+/*
+ * cdeskdisplayFileOp.goc -- the file operation boxes
+ * (cdeskdisplayFileOp.asm): the list of files an operation works
+ * through (one shown at a time), the box that marks the application
+ * active, the move/copy/recover boxes' file selectors.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+/***********************************************************************
+ *	FileOpAppActiveBox{Initiate,Dismiss}
+ ***********************************************************************
+ * SYNOPSIS:	the application active (against a shutdown) while the
+ *		box is up
+ ***********************************************************************/
+@extern method FileOpAppActiveBoxClass, MSG_GEN_INTERACTION_INITIATE
+{
+    (void) DesktopMarkActive(ACTIVE_TYPE_FILE_OPERATION);
+    hackModalBoxUp = TRUE;
+    @callsuper();
+}
+
+@extern method FileOpAppActiveBoxClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    if (command == IC_DISMISS) {
+	MarkNotActive();
+	hackModalBoxUp = FALSE;
+    }
+    return @callsuper();
+}
+
+/* the offset of entry n of an FQT block */
+#define FOIE_OFFSET(n) (sizeof(FileQuickTransferHeader) + \
+			(n) * sizeof(FileOperationInfoEntry))
+
+/* the current entry's name shown */
+static void
+ShowFileListEntry(optr list)
+{
+    optr cur = @call list::MSG_GET_CURRENT_FILE();
+    byte *p;
+
+    p = MemLock(OptrToHandle(cur));
+    /* (FOIE_name is the first field) */
+    @call list::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	((FileOperationInfoEntry *) (p + OptrToChunk(cur)))->FOIE_name, 0);
+    MemUnlock(OptrToHandle(cur));
+}
+
+/***********************************************************************
+ *		FileOpFileListSetFileList	MSG_SET_FILE_LIST
+ ***********************************************************************
+ * SYNOPSIS:	a new FQT block (the last one freed), its first file
+ *		shown
+ ***********************************************************************/
+@extern method FileOpFileListClass, MSG_SET_FILE_LIST
+{
+    FileQuickTransferHeader *h;
+
+    if (pself->FOFL_buffer) {
+	MemFree(pself->FOFL_buffer);
+    }
+    pself->FOFL_buffer = fqt;
+    h = MemLock(fqt);
+    pself->FOFL_count = h->FQTH_numFiles;
+    MemUnlock(fqt);
+    pself->FOFL_current = 0;
+    ShowFileListEntry(oself);
+}
+
+/***********************************************************************
+ *		FileOpFileListShowNextFile	MSG_SHOW_NEXT_FILE
+ ***********************************************************************
+ * SYNOPSIS:	on to the next file; after the last the list freed
+ * RETURN:	TRUE if there is no next file
+ ***********************************************************************/
+@extern method FileOpFileListClass, MSG_SHOW_NEXT_FILE
+{
+    word next;
+
+    if (!pself->FOFL_buffer) {
+	return TRUE;
+    }
+    next = pself->FOFL_current + 1;
+    if (next == pself->FOFL_count) {
+	MemFree(pself->FOFL_buffer);
+	pself->FOFL_buffer = 0;
+	pself->FOFL_count = 0;
+	pself->FOFL_current = 0;
+	@call oself::MSG_VIS_TEXT_REPLACE_ALL_PTR(_TEXT(" "), 0);
+	return TRUE;
+    }
+    pself->FOFL_current = next;
+    ShowFileListEntry(oself);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileOpFileListGetCurrentFile	MSG_GET_CURRENT_FILE
+ * RETURN:	the FQT block and the entry's offset in it; NullOptr if
+ *		none
+ ***********************************************************************/
+@extern method FileOpFileListClass, MSG_GET_CURRENT_FILE
+{
+    if (!pself->FOFL_buffer) {
+	return NullOptr;
+    }
+    return ConstructOptr(pself->FOFL_buffer,
+			 FOIE_OFFSET(pself->FOFL_current));
+}
+
+@extern method FileOpFileListClass, MSG_CLEAR_FILE_LIST
+{
+    pself->FOFL_count = 0;
+    pself->FOFL_current = 0;
+    if (pself->FOFL_buffer) {
+	MemFree(pself->FOFL_buffer);
+	pself->FOFL_buffer = 0;
+    }
+}
+
+/***********************************************************************
+ *	FileOpFileListClearFileListViaProcess	MSG_CLEAR_FILE_LIST_VIA_PROCESS
+ ***********************************************************************
+ * SYNOPSIS:	cleared once the process has caught up
+ ***********************************************************************/
+@extern method FileOpFileListClass, MSG_CLEAR_FILE_LIST_VIA_PROCESS
+{
+    EventHandle ev = @record oself::MSG_CLEAR_FILE_LIST();
+
+    (void) pself;
+    @call oself::MSG_META_OBJ_FLUSH_INPUT_QUEUE(ev,
+		OFIQNS_PROCESS_OF_OWNING_GEODE, OptrToHandle(oself));
+}
+
+@extern method FileOpFileListClass, MSG_GET_NUM_FILES_LEFT
+{
+    return pself->FOFL_count - pself->FOFL_current;
+}
+
+/***********************************************************************
+ *		FileOperationBox{Set,Get}DiskHandle
+ ***********************************************************************/
+@extern method FileOperationBoxClass, MSG_FOB_SET_DISK_HANDLE
+{
+    pself->FOB_diskHandle = disk;
+}
+
+@extern method FileOperationBoxClass, MSG_FOB_GET_DISK_HANDLE
+{
+    return pself->FOB_diskHandle;
+}
+
+/***********************************************************************
+ *		FileOperationBoxItemSelectedCommon
+ ***********************************************************************
+ * SYNOPSIS:	a directory picked in a box's file selector: its name
+ *		shown after the box's "... To:" text, the box's action
+ *		disabled when it is the source directory
+ ***********************************************************************/
+static void
+FileOperationBoxItemSelectedCommon(optr selector, optr curDirText,
+				   optr prepend, optr box, optr action)
+{
+    TCHAR dest[PATH_BUFFER_SIZE], full[PATH_BUFFER_SIZE];
+    TCHAR src[PATH_BUFFER_SIZE];
+    TCHAR *p, *last;
+    DiskHandle destDisk, srcDisk;
+    PathCompareType cmp;
+
+    dest[0] = 0;
+    (void) @call selector::MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH(
+						dest, sizeof(dest));
+    destDisk = @call selector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    p = full;
+    (void) FileConstructFullPath(&p, sizeof(full), destDisk, dest, FALSE);
+    /* the last component (the root as "\") */
+    if (!full[0]) {
+	strcpy(full, "\\");
+	last = full;
+    } else {
+	last = strrchr(full, C_BACKSLASH);
+	if (!last) {
+	    last = full;
+	} else if (last[1] != 0) {
+	    last++;
+	}
+    }
+
+    @call curDirText::MSG_META_SUSPEND();
+    @call curDirText::MSG_VIS_TEXT_DELETE_ALL();
+    MemLock(OptrToHandle(prepend));
+    @call curDirText::MSG_VIS_TEXT_REPLACE_ALL_PTR(LMemDeref(prepend), 0);
+    MemUnlock(OptrToHandle(prepend));
+    @call curDirText::MSG_VIS_TEXT_APPEND_PTR(last, 0);
+    @call curDirText::MSG_META_UNSUSPEND();
+
+    if (!OptrToHandle(box)) {
+	return;
+    }
+    (void) @call box::MSG_GEN_PATH_GET(src, sizeof(src));
+    srcDisk = @call box::MSG_GEN_PATH_GET_DISK_HANDLE();
+    cmp = FileComparePaths(src, srcDisk, dest, destDisk);
+    /* (an error enables, as the asm's carry) */
+    if (cmp == PCT_EQUAL) {
+	@call action::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    } else {
+	@call action::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+}
+
+@extern method FileOperationBoxClass, MSG_FOB_MOVE_TO_ITEM_SELECTED
+{
+    (void) pself; (void) oself;
+    FileOperationBoxItemSelectedCommon(@MoveToEntry, @MoveToCurrentDir,
+		@FOBMoveSelectedFilesTo, @MoveBox, @MoveOK);
+}
+
+@extern method FileOperationBoxClass, MSG_FOB_COPY_TO_ITEM_SELECTED
+{
+    (void) pself; (void) oself;
+    FileOperationBoxItemSelectedCommon(@CopyToEntry, @CopyToCurrentDir,
+		@FOBCopySelectedFilesTo, @CopyBox, @CopyOK);
+}
+
+@extern method FileOperationBoxClass, MSG_FOB_RECOVER_TO_ITEM_SELECTED
+{
+    (void) pself; (void) oself;
+    FileOperationBoxItemSelectedCommon(@RecoverToEntry,
+		@RecoverToCurrentDir, @FOBRecoverSelectedFilesTo,
+		@RecoverBox, @RecoverOK);
+}

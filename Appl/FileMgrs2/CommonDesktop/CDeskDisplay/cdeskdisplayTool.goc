@@ -1,0 +1,171 @@
+/*
+ * cdeskdisplayTool.goc -- the tools of the icon area: the wastebasket
+ * (DeskTool) and what the drive and directory tools share: the cursor
+ * while files are dragged over a tool, the files dropped on it
+ * (cdeskdisplayTool.asm).
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+@include <Objects/clipbrd.goh>
+#include <stddef.h>
+
+/* the DesktopToolFlags of a tool, at the offset in its Gen part */
+#define TOOL_FLAGS(obj, off) (((byte *) ObjDerefGen(obj)) + (off))
+
+/***********************************************************************
+ *		ToolLostGadgetExclCommon
+ ***********************************************************************
+ * SYNOPSIS:	the feedback of a drag over the tool stopped: the mouse
+ *		released, the cursor cleared
+ ***********************************************************************/
+void
+ToolLostGadgetExclCommon(optr tool, word flagsOffset)
+{
+    byte *flags = TOOL_FLAGS(tool, flagsOffset);
+
+    if (*flags & DTF_FEEDBACK_ON) {
+	*flags &= ~DTF_FEEDBACK_ON;
+	VisReleaseMouse(tool);
+	ClipboardSetQuickTransferFeedback(CQTF_CLEAR, 0);
+    }
+}
+
+/***********************************************************************
+ *		ToolPtrCommon
+ ***********************************************************************
+ * SYNOPSIS:	a pointer over the tool while files are dragged: the
+ *		mouse grabbed and the cursor the callback picks set
+ *		while in bounds, the feedback stopped when out; the
+ *		caller then calls its superclass
+ * RETURN:	the MouseReturnFlags for the caller to return
+ ***********************************************************************/
+MouseReturnFlags
+ToolPtrCommon(optr tool, word flagsOffset, word inputState,
+	      ClipboardQuickTransferFeedback (*callback)(optr tool))
+{
+    byte *flags;
+
+    if ((inputState & (UIFA_MOVE_COPY << 8)) &&
+	ClipboardGetQuickTransferStatus()) {
+	if (inputState & (UIFA_IN << 8)) {
+	    flags = TOOL_FLAGS(tool, flagsOffset);
+	    if (!(*flags & DTF_FEEDBACK_ON)) {
+		VisTakeGadgetExclAndGrab(tool);
+		flags = TOOL_FLAGS(tool, flagsOffset);
+		*flags |= DTF_FEEDBACK_ON;
+	    }
+	    ClipboardSetQuickTransferFeedback(callback(tool),
+					      inputState >> 8);
+	} else {
+	    ToolLostGadgetExclCommon(tool, flagsOffset);
+	}
+    }
+    return (inputState & (UIFA_IN << 8)) ?
+		(MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE) : MRF_REPLAY;
+}
+
+/***********************************************************************
+ *		ToolQuickTransfer
+ ***********************************************************************
+ * SYNOPSIS:	files dropped on a tool: a copy of the quick transfer
+ *		file list, with the UIFA flags, to the process with the
+ *		given message; the quick transfer ended
+ ***********************************************************************/
+void
+ToolQuickTransfer(optr tool, Message msg, word inputState)
+{
+    ClipboardQueryArgs query;
+    ClipboardRequestArgs req;
+    MemHandle vmMem, copy;
+    void *src;
+    FileQuickTransferHeader *dst;
+    word size;
+
+    fileDragging &= ~(FDF_MOVECOPY | FDF_SELECT_MOVECOPY);
+    ClipboardQueryItem(CIF_QUICK, &query);
+    if (query.CQA_numFormats) {
+	ClipboardRequestItemFormat(FormatIDFromManufacturerAndType(
+				      MANUFACTURER_ID_GEOWORKS, CIF_FILES),
+				   query.CQA_header, &req);
+	if (req.CRA_data) {
+	    src = VMLock(req.CRA_file, VMCHAIN_GET_VM_BLOCK(req.CRA_data),
+			 &vmMem);
+	    size = MemGetInfo(vmMem, MGIT_SIZE);
+	    copy = MemAlloc(size, HF_SWAPABLE | HF_SHARABLE, HAF_LOCK);
+	    if (copy) {
+		dst = MemDeref(copy);
+		memcpy(dst, src, size);
+		dst->FQTH_UIFA = inputState;
+		MemUnlock(copy);
+		VMUnlock(vmMem);
+		@send process::{MSG_DESKTOOL_QT_INTERNAL}msg(tool, copy);
+	    } else {
+		VMUnlock(vmMem);
+		@send, forceQueue process::MSG_REMOTE_ERROR_BOX(
+					ERROR_INSUFFICIENT_MEMORY);
+	    }
+	}
+    }
+    ClipboardDoneWithItem(query.CQA_header);
+    ClipboardEndQuickTransfer(CQNF_NO_OPERATION);
+}
+
+/***********************************************************************
+ *		DeskToolPtr	MSG_META_PTR
+ ***********************************************************************/
+static ClipboardQuickTransferFeedback
+Callback_DeskToolPtr(optr tool)
+{
+    word feedback, remote;
+
+    (void) tool;
+    /* (only the wastebasket is a DeskTool: files are moved to it) */
+    return CheckQuickTransferType(&feedback, &remote) ? CQTF_CLEAR :
+							   CQTF_MOVE;
+}
+
+@extern method DeskToolClass, MSG_META_PTR
+{
+    MouseReturnFlags f;
+
+    (void) pself;
+    f = ToolPtrCommon(oself, offsetof(DeskToolInstance, DT_flags),
+		      inputState, Callback_DeskToolPtr);
+    @callsuper();
+    retVal->flags = f;
+}
+
+@extern method DeskToolClass, MSG_VIS_LOST_GADGET_EXCL
+{
+    (void) pself;
+    ToolLostGadgetExclCommon(oself, offsetof(DeskToolInstance, DT_flags));
+}
+
+/***********************************************************************
+ *		DeskToolEndMoveCopy	MSG_META_END_MOVE_COPY
+ ***********************************************************************/
+@extern method DeskToolClass, MSG_META_END_MOVE_COPY
+{
+    (void) pself; (void) xPosition; (void) yPosition;
+    ToolLostGadgetExclCommon(oself, offsetof(DeskToolInstance, DT_flags));
+    ToolQuickTransfer(oself, MSG_DESKTOOL_QT_INTERNAL, inputState);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method DeskToolClass, MSG_DESK_TOOL_GET_TYPE
+{
+    return pself->DT_toolType;
+}
+
+/***********************************************************************
+ *		DeskToolActivate	MSG_GEN_ACTIVATE
+ ***********************************************************************
+ * SYNOPSIS:	the wastebasket's keyboard activation deletes the
+ *		selected files
+ ***********************************************************************/
+@extern method DeskToolClass, MSG_GEN_ACTIVATE
+{
+    if (pself->DT_toolType == DESKTOOL_WASTEBASKET) {
+	@send process::MSG_FM_START_DELETE();
+    }
+}
