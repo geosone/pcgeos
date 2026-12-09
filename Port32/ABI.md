@@ -11747,6 +11747,9 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   low word); a deleted parent of the old selection falls back to the
   root in `MSG_UPDATE_TREE`; the recover box's cancel frees its FQT
   block.
+- **`ClipboardTestItemFormat`** is FALSE when the item has the format
+  in Port32 (the asm's carry; the 16-bit C binding returned TRUE): the
+  Tree's drop test had it the SDK's way round.
 - **Meta-based classes**: ShellObject, DeskVis, Folder and Tree come
   from MetaClass and have no master part, so their instance data is
   reached with `ObjDerefMeta` (`ObjDeref(o, 0)`), not `ObjDerefGen`
