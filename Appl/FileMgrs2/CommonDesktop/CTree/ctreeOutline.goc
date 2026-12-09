@@ -1,0 +1,310 @@
+/*
+ * ctreeOutline.goc -- the outline tree (ctreeOutline.asm): collapsing
+ * and expanding branches, and the buffer of the collapsed branches'
+ * pathnames (kept across rescans).
+ */
+@include "cdesktopInt.goh"
+
+/***********************************************************************
+ *		MakeNormalTree
+ ***********************************************************************
+ * SYNOPSIS:	the names moved left over the outline icons
+ ***********************************************************************/
+void
+MakeNormalTree(TreeInstance *pself)
+{
+    byte *tb = LockTreeBuffer(pself);
+    word e;
+    TreeEntry *te;
+
+    for (e = 0; e != pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	te = TREE_ENTRY(tb, e);
+	if (!(te->TE_state & TESF_DELETED)) {
+	    te->TE_nameBounds.R_left -= TREE_OUTLINE_ICON_WIDTH +
+					TREE_OUTLINE_ICON_HORIZ_SPACING;
+	    te->TE_nameBounds.R_right -= TREE_OUTLINE_ICON_WIDTH +
+					 TREE_OUTLINE_ICON_HORIZ_SPACING;
+	}
+    }
+    UnlockTreeBuffer(pself);
+}
+
+/***********************************************************************
+ *		CollapseBranchLow
+ ***********************************************************************
+ * SYNOPSIS:	a parent collapsed (its children gone from the buffer,
+ *		its pathname saved), the tree rebuilt and redrawn; the
+ *		entry is the selected folder
+ * RETURN:	0 or the error
+ ***********************************************************************/
+word
+CollapseBranchLow(TreeInstance *pself, word entry)
+{
+    byte *tb;
+    word error = 0;
+
+    ShowHourglass();
+    tb = LockTreeBuffer(pself);
+    if (TREE_ENTRY(tb, entry)->TE_state & TESF_PARENT) {
+	TREE_ENTRY(tb, entry)->TE_state |= TESF_COLLAPSED;
+	SaveCollapsedPathname(pself, tb, entry, pself->TI_disk);
+	(void) DeleteAllChildren(pself, tb, entry);
+	UnlockTreeBuffer(pself);
+	error = SortHierarchy(pself);
+	if (!error) {
+	    TreeRedrawLow(pself);
+	}
+    } else {
+	UnlockTreeBuffer(pself);
+    }
+    HideHourglass();
+    return error;
+}
+
+/***********************************************************************
+ *		DeleteAllChildren
+ ***********************************************************************
+ * SYNOPSIS:	all below the entry deleted (their branches' pathnames
+ *		saved as collapsed so they stay closed) and the buffer
+ *		compressed
+ * RETURN:	the entry's new offset
+ ***********************************************************************/
+word
+DeleteAllChildren(TreeInstance *pself, byte *tb, word entry)
+{
+    word e, p;
+
+    for (e = 0; e != pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	for (p = TREE_ENTRY(tb, e)->TE_parentID; p != NIL;
+	     p = TREE_ENTRY(tb, p)->TE_parentID) {
+	    if (p == entry) {
+		if (TREE_ENTRY(tb, e)->TE_state & TESF_PARENT) {
+		    SaveCollapsedPathname(pself, tb, e, pself->TI_disk);
+		}
+		TREE_ENTRY(tb, e)->TE_state |= TESF_DELETED;
+		break;
+	    }
+	}
+    }
+    return CompressTreeBuffer(pself, tb, entry);
+}
+
+/***********************************************************************
+ *		CompressTreeBuffer
+ ***********************************************************************
+ * SYNOPSIS:	the deleted entries removed; the selected folder (NIL
+ *		if deleted) and the passed entry follow their moves
+ * RETURN:	the entry's new offset
+ ***********************************************************************/
+word
+CompressTreeBuffer(TreeInstance *pself, byte *tb, word entry)
+{
+    word end = pself->TI_treeBufferNext;
+    word newEnd = end;
+    word sel = pself->TI_selectedFolder;
+    word to, from;
+
+    for (to = 0; to < end; to += sizeof(TreeEntry)) {
+	if (TREE_ENTRY(tb, to)->TE_state & TESF_DELETED) {
+	    break;
+	}
+    }
+    for (from = to; from < end; from += sizeof(TreeEntry)) {
+	if (TREE_ENTRY(tb, from)->TE_state & TESF_DELETED) {
+	    newEnd -= sizeof(TreeEntry);
+	    if (from == sel) {
+		sel = NIL;
+	    }
+	    continue;
+	}
+	if (from == sel) {
+	    sel = to;
+	}
+	if (from == entry) {
+	    entry = to;
+	}
+	FixUpParentIDs(tb, from, to, end);
+	*TREE_ENTRY(tb, to) = *TREE_ENTRY(tb, from);
+	to += sizeof(TreeEntry);
+    }
+    pself->TI_selectedFolder = sel;
+    pself->TI_treeBufferNext = newEnd;
+    return entry;
+}
+
+/* the branch below the entry read anew (rsdb: RSDB_* flags), the tree
+ * rebuilt and redrawn */
+static word
+ExpandLowCommon(TreeInstance *pself, word entry, word rsdb)
+{
+    byte *tb;
+    word level, error;
+
+    ShowHourglass();
+    tb = LockTreeBuffer(pself);
+    entry = DeleteAllChildren(pself, tb, entry);
+    TREE_ENTRY(tb, entry)->TE_state &= ~TESF_COLLAPSED;
+    DeleteCollapsedPathname(pself, tb, entry, pself->TI_disk);
+    level = GetBranchLevel(tb, entry);
+    SwapWithLastEntry(pself, tb, entry);
+    UnlockTreeBuffer(pself);
+    error = ReadSubDirBranch(pself, pself->TI_treeBufferNext -
+			     sizeof(TreeEntry), level, rsdb);
+    if (!error) {
+	error = SortHierarchy(pself);
+	if (!error) {
+	    TreeRedrawLow(pself);
+	}
+    }
+    HideHourglass();
+    return error;
+}
+
+word
+ExpandBranchLow(TreeInstance *pself, word entry)
+{
+    return ExpandLowCommon(pself, entry, RSDB_REMOVE);
+}
+
+word
+ExpandOneLevelLow(TreeInstance *pself, word entry)
+{
+    return ExpandLowCommon(pself, entry, RSDB_REMOVE | RSDB_ONE_LEVEL_ONLY);
+}
+
+/* the entry swapped with the last one (so the branch read below it is
+ * added after it) */
+void
+SwapWithLastEntry(TreeInstance *pself, byte *tb, word entry)
+{
+    word sel = pself->TI_selectedFolder;
+
+    SwapTreeEntry(tb, pself->TI_treeBufferNext - sizeof(TreeEntry), entry,
+		  pself->TI_treeBufferNext, &sel);
+    pself->TI_selectedFolder = sel;
+}
+
+/* the depth of an entry (the root 0) */
+word
+GetBranchLevel(const byte *tb, word entry)
+{
+    word level = 0;
+
+    while ((entry = ((const TreeEntry *) (tb + entry))->TE_parentID) !=
+	   NIL) {
+	level++;
+    }
+    return level;
+}
+
+/* the entry of a pathname in the locked collapsed branch buffer, or
+ * NULL */
+static CollapsedBranchEntry *
+FindCollapsedPathname(byte *cbb, const TCHAR *path, word size,
+		      DiskHandle disk)
+{
+    word off;
+    CollapsedBranchEntry *cbe;
+
+    for (off = 0; off < collapsedBranchBufSize;
+	 off += sizeof(CollapsedBranchEntry)) {
+	cbe = (CollapsedBranchEntry *) (cbb + off);
+	if (cbe->CBE_size == size && cbe->CBE_diskHandle == disk &&
+	    !CompareString(cbe->CBE_pathname, path)) {
+	    return cbe;
+	}
+    }
+    return NULL;
+}
+
+/***********************************************************************
+ *		SaveCollapsedPathname
+ ***********************************************************************
+ * SYNOPSIS:	the entry's pathname kept as collapsed (the buffer grown
+ *		if full; not kept if that fails)
+ ***********************************************************************/
+void
+SaveCollapsedPathname(TreeInstance *pself, byte *tb, word entry,
+		      DiskHandle disk)
+{
+    word size, off;
+    TCHAR *path = BuildDirName(pself, tb, entry, BDN_PATHNAME, &size);
+    byte *cbb = MemLock(collapsedBranchBuffer);
+    CollapsedBranchEntry *cbe;
+
+    if (!FindCollapsedPathname(cbb, path, size, disk)) {
+	for (off = 0; ; off += sizeof(CollapsedBranchEntry)) {
+	    if (off == collapsedBranchBufSize) {
+		collapsedBranchBufSize += COLLAPSED_BRANCH_BUFFER_NUM_INCREMENT *
+					  sizeof(CollapsedBranchEntry);
+		if (!MemReAlloc(collapsedBranchBuffer, collapsedBranchBufSize,
+				HAF_ZERO_INIT)) {
+		    break;
+		}
+		cbb = MemDeref(collapsedBranchBuffer);
+	    }
+	    cbe = (CollapsedBranchEntry *) (cbb + off);
+	    if (!cbe->CBE_size) {
+		cbe->CBE_size = size;
+		cbe->CBE_diskHandle = disk;
+		memcpy(cbe->CBE_pathname, path, size);
+		break;
+	    }
+	}
+    }
+    MemUnlock(collapsedBranchBuffer);
+}
+
+/* the entry's pathname no longer collapsed */
+void
+DeleteCollapsedPathname(TreeInstance *pself, byte *tb, word entry,
+			DiskHandle disk)
+{
+    word size;
+    TCHAR *path = BuildDirName(pself, tb, entry, BDN_PATHNAME, &size);
+
+    CheckDeleteCollapsedPathname(path, size, disk);
+}
+
+/* TRUE if the pathname is a collapsed one */
+Boolean
+CheckCollapsedPathname(const TCHAR *path, word size, DiskHandle disk)
+{
+    Boolean found = FindCollapsedPathname(MemLock(collapsedBranchBuffer),
+					  path, size, disk) != NULL;
+
+    MemUnlock(collapsedBranchBuffer);
+    return found;
+}
+
+/* the pathname no longer collapsed, if it was */
+void
+CheckDeleteCollapsedPathname(const TCHAR *path, word size, DiskHandle disk)
+{
+    CollapsedBranchEntry *cbe =
+	FindCollapsedPathname(MemLock(collapsedBranchBuffer), path, size,
+			      disk);
+
+    if (cbe) {
+	cbe->CBE_size = 0;
+    }
+    MemUnlock(collapsedBranchBuffer);
+}
+
+/* all collapsed branches of a disk forgotten */
+void
+ClearCollapsedBranchBuffer(DiskHandle disk)
+{
+    byte *cbb = MemLock(collapsedBranchBuffer);
+    word off;
+    CollapsedBranchEntry *cbe;
+
+    for (off = 0; off < collapsedBranchBufSize;
+	 off += sizeof(CollapsedBranchEntry)) {
+	cbe = (CollapsedBranchEntry *) (cbb + off);
+	if (cbe->CBE_size && cbe->CBE_diskHandle == disk) {
+	    cbe->CBE_size = 0;
+	}
+    }
+    MemUnlock(collapsedBranchBuffer);
+}

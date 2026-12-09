@@ -1,0 +1,323 @@
+/*
+ * ctreeUtils.goc -- the Tree's utilities (ctreeUtils.asm): the folder
+ * icons, the pathnames of the entries, sorting the tree buffer into the
+ * displayed hierarchy and its bounds.  The tree buffer is an array of
+ * TreeEntry; an entry is named by its offset there (TE_parentID, NIL
+ * for the root), as in the asm.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+#define TREE_MIN(a, b)	((a) < (b) ? (a) : (b))
+#define TREE_MAX(a, b)	((a) > (b) ? (a) : (b))
+
+/***********************************************************************
+ *		ExposeTreeFolderIcon
+ ***********************************************************************
+ * SYNOPSIS:	the entry drawn (DTI_*) in each subview of the Tree
+ ***********************************************************************/
+void
+ExposeTreeFolderIcon(TreeInstance *pself, byte *tb, word entry, word mode)
+{
+    word i;
+
+    for (i = 0; i < VIEW_MAX_SUBVIEWS; i++) {
+	if (pself->TI_subviews[i] && pself->TI_gStates[i]) {
+	    DrawTreeFolderIcon(pself, tb, entry, pself->TI_gStates[i],
+			       mode);
+	}
+    }
+}
+
+/***********************************************************************
+ *		SetDirectoryTreePathname
+ ***********************************************************************
+ * SYNOPSIS:	"drive:[volume]  path" of the entry shown in the Tree
+ *		window
+ ***********************************************************************/
+void
+SetDirectoryTreePathname(TreeInstance *pself, byte *tb, word entry)
+{
+    TCHAR *path = BuildDirName(pself, tb, entry, BDN_VOLUME_AND_PATHNAME,
+			       NULL);
+
+    @call TreePathname::MSG_VIS_TEXT_REPLACE_ALL_PTR(path, 0);
+}
+
+/* the outline icon of a folder: collapsed or not */
+const Bitmap *
+GetTreeFolderIcon(const TreeEntry *te)
+{
+    return (te->TE_state & TESF_COLLAPSED) ?
+		&collapsedIconBitmap.TIB_header : &treeIconBitmap.TIB_header;
+}
+
+/***********************************************************************
+ *		BuildDirName
+ ***********************************************************************
+ * SYNOPSIS:	the pathname of an entry ("\dir\dir", "\" for the root),
+ *		with BDN_VOLUME_AND_PATHNAME "drive:[volume]  " before it
+ * RETURN:	buildDirNameBuffer; *size (if asked) its size in bytes
+ *		with the null
+ ***********************************************************************/
+TCHAR *
+BuildDirName(TreeInstance *pself, byte *tb, word entry, word mode,
+	     word *size)
+{
+    word chain[PATH_BUFFER_SIZE / 2];
+    word n = 0, len;
+    TCHAR *p = buildDirNameBuffer;
+    TCHAR *end = buildDirNameBuffer + sizeof(PathName) / sizeof(TCHAR) - 1;
+    const TCHAR *s;
+    TCHAR *q;
+
+    if (mode == BDN_VOLUME_AND_PATHNAME) {
+	q = DriveGetName(DiskGetDrive(pself->TI_disk), p,
+			 sizeof(PathName) - 4 * sizeof(TCHAR));
+	if (q) {
+	    p = q;
+	}
+	*p++ = ':';
+	*p++ = '[';
+	for (s = pself->TI_diskInfo.DIS_name; *s && p < end; ) {
+	    *p++ = *s++;
+	}
+	*p++ = ']';
+	*p++ = ' ';
+	*p++ = ' ';
+    }
+    /* the chain from the entry up to (not with) the root */
+    while (TREE_ENTRY(tb, entry)->TE_parentID != NIL &&
+	   n < sizeof(chain) / sizeof(chain[0])) {
+	chain[n++] = entry;
+	entry = TREE_ENTRY(tb, entry)->TE_parentID;
+    }
+    if (!n) {
+	*p++ = C_BACKSLASH;
+    }
+    while (n--) {
+	s = TREE_ENTRY(tb, chain[n])->TE_attrs.TA_name;
+	if (!*s) {
+	    continue;			/* (no name, no separator) */
+	}
+	if (p < end) {
+	    *p++ = C_BACKSLASH;
+	}
+	while (*s && p < end) {
+	    *p++ = *s++;
+	}
+    }
+    *p = 0;
+    if (size) {
+	len = (word) (p - buildDirNameBuffer + 1);
+	*size = len * sizeof(TCHAR);
+    }
+    return buildDirNameBuffer;
+}
+
+/* the root and its children into the index table, recursively (the
+ * collapsed ones not expanded); TESF_PARENT on the parents */
+static word *
+ExpandDirectory(byte *tb, word dir, word *index, word end)
+{
+    word e;
+
+    if (TREE_ENTRY(tb, dir)->TE_state & TESF_DELETED) {
+	return index;
+    }
+    *index++ = dir;
+    if (TREE_ENTRY(tb, dir)->TE_state & TESF_COLLAPSED) {
+	return index;
+    }
+    for (e = 0; e != end; e += sizeof(TreeEntry)) {
+	if (TREE_ENTRY(tb, e)->TE_parentID == dir) {
+	    TREE_ENTRY(tb, dir)->TE_state |= TESF_PARENT;
+	    index = ExpandDirectory(tb, e, index, end);
+	}
+    }
+    return index;
+}
+
+/***********************************************************************
+ *		SwapTreeEntry / FixUpParentIDs
+ ***********************************************************************
+ * SYNOPSIS:	two entries swapped, the parent IDs pointing at them
+ *		changed with them; *selected follows its entry
+ ***********************************************************************/
+void
+FixUpParentIDs(byte *tb, word from, word to, word end)
+{
+    word e;
+
+    for (e = 0; e != end; e += sizeof(TreeEntry)) {
+	if (!(TREE_ENTRY(tb, e)->TE_state & TESF_DELETED) &&
+	    TREE_ENTRY(tb, e)->TE_parentID == from) {
+	    TREE_ENTRY(tb, e)->TE_parentID = to;
+	}
+    }
+}
+
+void
+SwapTreeEntry(byte *tb, word e1, word e2, word end, word *selected)
+{
+    swapTreeEntryBuffer = *TREE_ENTRY(tb, e1);
+    *TREE_ENTRY(tb, e1) = *TREE_ENTRY(tb, e2);
+    *TREE_ENTRY(tb, e2) = swapTreeEntryBuffer;
+    if (*selected == e1) {
+	*selected = e2;
+    } else if (*selected == e2) {
+	*selected = e1;
+    }
+    FixUpParentIDs(tb, e1, NIL - 1, end);
+    FixUpParentIDs(tb, e2, e1, end);
+    FixUpParentIDs(tb, NIL - 1, e2, end);
+}
+
+/* the entries sorted by name, the root kept first */
+static void
+SortTreeBuffer(TreeInstance *pself)
+{
+    byte *tb = LockTreeBuffer(pself);
+    word end = pself->TI_treeBufferNext;
+    word sel = pself->TI_selectedFolder;
+    word fill, smallest, e;
+
+    for (fill = sizeof(TreeEntry); fill < end; fill += sizeof(TreeEntry)) {
+	smallest = fill;
+	for (e = fill + sizeof(TreeEntry); e < end; e += sizeof(TreeEntry)) {
+	    if (LocalCmpStrings(TREE_ENTRY(tb, smallest)->TE_attrs.TA_name,
+				TREE_ENTRY(tb, e)->TE_attrs.TA_name, 0) > 0) {
+		smallest = e;
+	    }
+	}
+	if (smallest != fill) {
+	    SwapTreeEntry(tb, smallest, fill, end, &sel);
+	}
+    }
+    pself->TI_selectedFolder = sel;
+    UnlockTreeBuffer(pself);
+}
+
+/* the bounding box of the icon and the name */
+static void
+GetTreeFolderBoundBox(TreeEntry *te)
+{
+    te->TE_boundBox.R_left = TREE_MIN(te->TE_iconBounds.R_left,
+				 te->TE_nameBounds.R_left);
+    te->TE_boundBox.R_top = TREE_MIN(te->TE_iconBounds.R_top,
+				te->TE_nameBounds.R_top);
+    te->TE_boundBox.R_right = TREE_MAX(te->TE_iconBounds.R_right,
+				  te->TE_nameBounds.R_right);
+    te->TE_boundBox.R_bottom = TREE_MAX(te->TE_iconBounds.R_bottom,
+				   te->TE_nameBounds.R_bottom);
+}
+
+/* the icon and name bounds of the indexed entries (column: level, row:
+ * place in the index); *maxX, *maxY the largest coordinates */
+static void
+BuildTreeIconBounds(byte *tb, const word *index, sword *maxX, sword *maxY)
+{
+    word row, half;
+    sword x, y;
+    TreeEntry *te;
+
+    *maxX = *maxY = 0;
+    for (row = 0; index[row] != NIL; row++) {
+	te = TREE_ENTRY(tb, index[row]);
+	/* (the asm's column width counts the icon's height) */
+	x = (sword) (te->TE_level * (TREE_OUTLINE_ICON_HEIGHT +
+				     TREE_OUTLINE_ICON_HORIZ_SPACING +
+				     TREE_OUTLINE_ICON_INDENT));
+	y = (sword) (row * desktopFontHeight);
+	te->TE_iconBounds.R_left = x;
+	te->TE_iconBounds.R_right = x + TREE_OUTLINE_ICON_WIDTH;
+	x += TREE_OUTLINE_ICON_WIDTH + TREE_OUTLINE_ICON_HORIZ_SPACING;
+	te->TE_nameBounds.R_left = x;
+	te->TE_nameBounds.R_top = y;
+	half = (word) (desktopFontHeight - TREE_OUTLINE_ICON_HEIGHT);
+	half = (half >> 1) + (half & 1);
+	te->TE_iconBounds.R_top = y + half;
+	te->TE_iconBounds.R_bottom = y + half + TREE_OUTLINE_ICON_HEIGHT;
+	te->TE_nameBounds.R_right = x + (sword) GrTextWidth(calcGState,
+					    te->TE_attrs.TA_name, 0);
+	te->TE_nameBounds.R_bottom = y + desktopFontHeight;
+	GetTreeFolderBoundBox(te);
+	if (te->TE_boundBox.R_right >= *maxX) {
+	    *maxX = te->TE_boundBox.R_right;
+	}
+	if (te->TE_boundBox.R_bottom >= *maxY) {
+	    *maxY = te->TE_boundBox.R_bottom;
+	}
+    }
+}
+
+/***********************************************************************
+ *		SortHierarchy
+ ***********************************************************************
+ * SYNOPSIS:	the entries sorted, the shown ones laid out below their
+ *		parents, the view's document that big
+ * RETURN:	0 or ERROR_INSUFFICIENT_MEMORY
+ ***********************************************************************/
+word
+SortHierarchy(TreeInstance *pself)
+{
+    MemHandle mh;
+    word *index, *last;
+    byte *tb;
+    sword maxX, maxY;
+    Boolean parent;
+
+    SortTreeBuffer(pself);
+    mh = MemAlloc((pself->TI_treeBufferNext / sizeof(TreeEntry) + 1) *
+		  sizeof(word), HF_DYNAMIC, HAF_LOCK);
+    if (!mh) {
+	return ERROR_INSUFFICIENT_MEMORY;
+    }
+    index = MemDeref(mh);
+    tb = LockTreeBuffer(pself);
+    last = ExpandDirectory(tb, 0, index, pself->TI_treeBufferNext);
+    *last = NIL;
+    BuildTreeIconBounds(tb, index, &maxX, &maxY);
+    parent = (TREE_ENTRY(tb, 0)->TE_state & TESF_PARENT) != 0;
+    if (!parent || !(pself->TI_displayMode & TIDM_OUTLINE)) {
+	MakeNormalTree(pself);
+    }
+    UnlockTreeBuffer(pself);
+    MemFree(mh);
+    @call TreeView::MSG_GEN_VIEW_SET_DOC_BOUNDS((sdword) maxY,
+						(sdword) maxX, 0, 0);
+    return 0;
+}
+
+byte *
+LockTreeBuffer(TreeInstance *pself)
+{
+    return MemLock(pself->TI_treeBuffer);
+}
+
+void
+UnlockTreeBuffer(TreeInstance *pself)
+{
+    MemUnlock(pself->TI_treeBuffer);
+}
+
+/***********************************************************************
+ *		TreeSetDisk
+ ***********************************************************************
+ * SYNOPSIS:	the Tree's disk, saved in its vardata for the restart
+ *		(the instance may move: dereference it again)
+ ***********************************************************************/
+void
+TreeSetDisk(optr tree, DiskHandle disk)
+{
+    TreeInstance *pself = ObjDerefGen(tree);
+    word size = 0;
+    byte probe[1];
+    void *data;
+
+    pself->TI_disk = disk;
+    (void) DiskSave(disk, probe, &size);	/* the size it needs */
+    data = ObjVarAddData(tree, TEMP_TREE_SAVED_DISK_HANDLE |
+			       VDF_SAVE_TO_STATE, size);
+    (void) DiskSave(disk, data, &size);
+}

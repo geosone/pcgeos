@@ -59,6 +59,12 @@ set(_manager_goc
     ${_cd}/CShObj/cshobjOpen.goc
     ${_cd}/CShObj/cshobjReceive.goc
     ${_cd}/CShObj/cshobjUtils.goc
+    ${_cd}/CBitmap/cbitmapGeneric.goc
+    ${_cd}/CTree/ctreeUtils.goc
+    ${_cd}/CTree/ctreeOutline.goc
+    ${_cd}/CTree/ctreeScan.goc
+    ${_cd}/CTree/ctreeClass.goc
+    ${_cd}/CFolder/cfolderMisc.goc
     ${_cd}/CUtil/cutilCommon.goc
     ${_cd}/CUtil/cutilUtil.goc
     ${_cd}/CUtil/cutilError.goc

@@ -1,0 +1,1838 @@
+/*
+ * ctreeClass.goc -- the Tree object (ctreeClass.asm): the directory
+ * tree window's content.  Its tree buffer holds the folders read
+ * (TreeEntry, named by offset); drawing, selection, the quick transfer
+ * of a folder, scanning, updating after file changes, the keyboard and
+ * the File menu operations on the selected folder.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+@include <Objects/winC.goh>
+
+@extern chunk folderIconRegion;
+
+static void
+TreeTargetCommon(Boolean enable)
+{
+    /* the menu items enabled while the Tree has the target */
+    optr treeTargetTable[] = {
+	@TreeMenuExpandAll, @TreeMenuExpandOneLevel, @TreeMenuExpandBranch,
+	@TreeMenuCollapseBranch, @FileMenuOpen, @FileMenuGetInfo,
+	@FileMenuCreateFolder, @FileMenuMove, @FileMenuCopy,
+	@FileMenuDuplicate, @FileMenuDelete, @FileMenuRename,
+	@FileMenuThrowAway
+    };
+    /* the folder-view items disabled when the Tree gets the target */
+    optr treeTargetViewTable[] = {
+	@DisplayViewModesSub, @DisplayViewModes, @DisplaySortBy,
+	@DisplaySortByList, @DisplayOptions, @DisplayOptionsList,
+	@FileMenuSelectAll, @FileMenuDeselectAll
+    };
+    optr o;
+    word i;
+
+    for (i = 0; i < sizeof(treeTargetTable) / sizeof(treeTargetTable[0]);
+	 i++) {
+	o = treeTargetTable[i];
+	if (enable) {
+	    @call o::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+	} else {
+	    @call o::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+	}
+    }
+    if (enable) {
+	@call ToolGroup::MSG_TM_SET_FILE_SELECTION_STATE(TRUE);
+	for (i = 0; i < sizeof(treeTargetViewTable) /
+			sizeof(treeTargetViewTable[0]); i++) {
+	    o = treeTargetViewTable[i];
+	    @call o::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+	}
+    }
+}
+
+@extern method TreeClass, MSG_META_GAINED_TARGET_EXCL
+{
+    (void) pself; (void) oself;
+    UpdateWindowLRUStatus(@TreeWindow);
+    TreeTargetCommon(TRUE);
+}
+
+@extern method TreeClass, MSG_META_LOST_TARGET_EXCL
+{
+    optr target = NullOptr;
+
+    (void) pself; (void) oself;
+    (void) @call FileSystemDisplayGroup::MSG_META_GET_TARGET_EXCL(&target);
+    if (target != @TreeWindow) {
+	TreeTargetCommon(FALSE);
+    }
+}
+
+/* the drive's entry selected in the Tree menu's drive list */
+static void
+EnsureTreeMenuDrive(word drive)
+{
+    word id = (word) ((DriveGetDefaultMedia((byte) drive) << 8) |
+		      (drive & 0xff));
+
+    @call TreeMenuDriveList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id,
+								      FALSE);
+}
+
+/***********************************************************************
+ *		DrawTreeFolderIcon
+ ***********************************************************************
+ * SYNOPSIS:	an entry's outline icon and name cleared and/or drawn,
+ *		or (DTI_INVERT_ONLY) its selection inverted
+ ***********************************************************************/
+void
+DrawTreeFolderIcon(TreeInstance *pself, byte *tb, word entry,
+		   GStateHandle gs, word mode)
+{
+    TreeEntry *te = TREE_ENTRY(tb, entry);
+    Boolean outlineIcon = (pself->TI_displayMode & TIDM_OUTLINE) &&
+			  (te->TE_state & TESF_PARENT);
+
+    if (mode != DTI_INVERT_ONLY) {
+	if (mode != DTI_DRAW_ONLY) {
+	    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+	    if (outlineIcon) {
+		GrFillRect(gs, te->TE_iconBounds.R_left,
+			   te->TE_iconBounds.R_top, te->TE_iconBounds.R_right,
+			   te->TE_iconBounds.R_bottom);
+	    }
+	    GrFillRect(gs, te->TE_nameBounds.R_left, te->TE_nameBounds.R_top,
+		       te->TE_nameBounds.R_right, te->TE_nameBounds.R_bottom);
+	    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	}
+	if (mode == DTI_CLEAR_ONLY) {
+	    return;
+	}
+	if (outlineIcon) {
+	    GrFillBitmap(gs, te->TE_iconBounds.R_left,
+			 te->TE_iconBounds.R_top, GetTreeFolderIcon(te), NULL);
+	}
+	if ((desktopFeatures & DF_SHOW_REMOTE) &&
+	    (te->TE_attrs.TA_pathInfo & DPI_ENTRY_NUMBER_IN_PATH)) {
+	    GrSetTextStyle(gs, TS_UNDERLINE, 0);
+	}
+	GrDrawText(gs, te->TE_nameBounds.R_left, te->TE_nameBounds.R_top,
+		   te->TE_attrs.TA_name, 0);
+	GrSetTextStyle(gs, 0, TS_UNDERLINE);
+	if (!(te->TE_state & TESF_SELECTED)) {
+	    return;
+	}
+    }
+    GrSetMixMode(gs, MM_INVERT);
+    GrFillRect(gs, te->TE_nameBounds.R_left, te->TE_nameBounds.R_top,
+	       te->TE_nameBounds.R_right, te->TE_nameBounds.R_bottom);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+/* the "L" from the parent's icon to the entry */
+static void
+DrawConnectionToParent(TreeInstance *pself, byte *tb, word entry,
+		       GStateHandle gs)
+{
+    TreeEntry *te = TREE_ENTRY(tb, entry);
+    TreeEntry *pe;
+    sword x, y1, y2, x2;
+
+    if (te->TE_parentID == NIL) {
+	return;
+    }
+    pe = TREE_ENTRY(tb, te->TE_parentID);
+    x = pe->TE_boundBox.R_left + TREE_OUTLINE_ICON_WIDTH / 2 - 1;
+    y1 = pe->TE_boundBox.R_bottom + 1;
+    y2 = te->TE_boundBox.R_top +
+	 ((te->TE_boundBox.R_bottom - te->TE_boundBox.R_top) >> 1);
+    GrDrawVLine(gs, x, y1, y2);
+    x2 = te->TE_boundBox.R_left;
+    if ((pself->TI_displayMode & TIDM_OUTLINE) &&
+	!(te->TE_state & TESF_PARENT)) {
+	x2 += TREE_OUTLINE_ICON_WIDTH + TREE_OUTLINE_ICON_HORIZ_SPACING;
+    }
+    GrDrawHLine(gs, x, y2, x2 - 3);
+}
+
+/* the tree drawn into a GState (the desktop font set): rescanned
+ * first if it must be */
+static void
+TreeDrawLow(optr oself, GStateHandle gs)
+{
+    TreeInstance *pself = ObjDerefGen(oself);
+    Rectangle r;
+    byte *tb;
+    word e;
+    TreeEntry *te;
+
+    if (pself->TI_displayMode & TIDM_BOGUS) {
+	return;
+    }
+    if (!(pself->TI_displayMode & TIDM_SCANNED)) {
+	@call oself::MSG_TREE_RESCAN(0);
+	pself = ObjDerefGen(oself);
+    }
+    if ((pself->TI_displayMode & TIDM_BOGUS) || !pself->TI_treeBuffer) {
+	return;
+    }
+    EnsureTreeMenuDrive(pself->TI_drive);
+    pself = ObjDerefGen(oself);
+    tb = LockTreeBuffer(pself);
+    GrGetMaskBounds(gs, &r);
+    for (e = 0; e != pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	te = TREE_ENTRY(tb, e);
+	if ((te->TE_state & TESF_DELETED) ||
+	    te->TE_boundBox.R_bottom < r.R_top) {
+	    continue;
+	}
+	if (te->TE_boundBox.R_top <= r.R_bottom) {
+	    DrawTreeFolderIcon(pself, tb, e, gs, DTI_CLEAR_AND_DRAW);
+	}
+	DrawConnectionToParent(pself, tb, e, gs);
+    }
+    UnlockTreeBuffer(pself);
+}
+
+@extern method TreeClass, MSG_META_EXPOSED
+{
+    GStateHandle gs = GrCreateState(win);
+
+    (void) pself;
+    GrSetFont(gs, desktopFontID, MakeWWFixed(desktopFontSize));
+    GrBeginUpdate(gs);
+    TreeDrawLow(oself, gs);
+    GrEndUpdate(gs);
+    GrDestroyState(gs);
+}
+
+@extern method TreeClass, MSG_TREE_DRAW
+{
+    (void) pself;
+    TreeDrawLow(oself, gstate);
+}
+
+/* all subviews invalidated */
+void
+TreeRedrawLow(TreeInstance *pself)
+{
+    word i;
+    Rectangle r;
+
+    for (i = 0; i < VIEW_MAX_SUBVIEWS; i++) {
+	if (pself->TI_gStates[i]) {
+	    GrGetWinBounds(pself->TI_gStates[i], &r);
+	    WinInvalReg(pself->TI_subviews[i], NULL, 0, 0,
+			r.R_right - r.R_left, r.R_bottom - r.R_top);
+	}
+    }
+}
+
+@extern method TreeClass, MSG_TREE_REDRAW
+{
+    (void) oself;
+    if (pself->TI_treeBuffer) {
+	TreeRedrawLow(pself);
+    }
+}
+
+/***********************************************************************
+ *		GetTreeFolderClicked
+ ***********************************************************************
+ * SYNOPSIS:	the entry under a point
+ * RETURN:	CLICKED_ON_ICON / CLICKED_ON_NAME with *entry, or -1
+ ***********************************************************************/
+static word
+GetTreeFolderClicked(TreeInstance *pself, byte *tb, sword x, sword y,
+		     word *entry)
+{
+    word e;
+    TreeEntry *te;
+
+    for (e = 0; e != pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	te = TREE_ENTRY(tb, e);
+	if (te->TE_state & TESF_DELETED) {
+	    continue;
+	}
+	*entry = e;
+	if ((pself->TI_displayMode & TIDM_OUTLINE) &&
+	    (te->TE_state & TESF_PARENT) &&
+	    x >= te->TE_iconBounds.R_left && y >= te->TE_iconBounds.R_top &&
+	    x <= te->TE_iconBounds.R_right &&
+	    y <= te->TE_iconBounds.R_bottom) {
+	    return CLICKED_ON_ICON;
+	}
+	if (x >= te->TE_nameBounds.R_left && y >= te->TE_nameBounds.R_top &&
+	    x <= te->TE_nameBounds.R_right &&
+	    y <= te->TE_nameBounds.R_bottom) {
+	    return CLICKED_ON_NAME;
+	}
+    }
+    return (word) -1;
+}
+
+/* the selection moved to an entry (both redrawn), its path shown */
+static void
+ToggleTreeSelection(TreeInstance *pself, byte *tb, word entry)
+{
+    word old = pself->TI_selectedFolder;
+
+    pself->TI_selectedFolder = entry;
+    if (old != NIL) {
+	TREE_ENTRY(tb, old)->TE_state &= ~TESF_SELECTED;
+	ExposeTreeFolderIcon(pself, tb, old, DTI_INVERT_ONLY);
+    }
+    TREE_ENTRY(tb, entry)->TE_state |= TESF_SELECTED;
+    ExposeTreeFolderIcon(pself, tb, entry, DTI_INVERT_ONLY);
+    SetDirectoryTreePathname(pself, tb, entry);
+}
+
+/* a folder window opened on the entry */
+static void
+OpenTreeFolder(TreeInstance *pself, byte *tb, word entry)
+{
+    PathName path;
+    optr folder;
+    word error;
+
+    TREE_ENTRY(tb, entry)->TE_state |= TESF_OPENED;
+    strcpy(path, BuildDirName(pself, tb, entry, BDN_PATHNAME, NULL));
+    (void) CreateNewFolderWindow(path, pself->TI_disk, &folder, &error);
+}
+
+/***********************************************************************
+ *		TreeMemError
+ ***********************************************************************
+ * SYNOPSIS:	the Tree unusable: marked bogus (to rescan the system
+ *		disk at the root level), its window closed, the error
+ *		reported (0: already reported); the tree buffer must not
+ *		be locked
+ ***********************************************************************/
+word
+TreeMemError(TreeInstance *pself, word error)
+{
+    pself->TI_displayMode &= ~TIDM_SCANNED;
+    pself->TI_displayMode |= TIDM_BOGUS | TIDM_ROOT_LEVEL;
+    pself->TI_disk = geosDiskHandle;
+    EnsureTreeMenuDrive(DiskGetDrive(geosDiskHandle));
+    @call TreeWindow::MSG_GEN_DISPLAY_CLOSE();
+    if (error) {
+	(void) DesktopOKError(error);
+    }
+    return error;
+}
+
+/***********************************************************************
+ *		TreeStartSelect	MSG_META_START_SELECT
+ ***********************************************************************
+ * SYNOPSIS:	a click on a name selects it (twice: opens the folder),
+ *		on an outline icon collapses or expands the branch
+ ***********************************************************************/
+@extern method TreeClass, MSG_META_START_SELECT
+{
+    byte *tb;
+    word entry, hit, error = 0;
+
+    (void) oself;
+    treeDragging = 0;
+    retVal->flags = MRF_PROCESSED;
+    if (!pself->TI_treeBuffer) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    hit = GetTreeFolderClicked(pself, tb, xPosition, yPosition, &entry);
+    if (hit == (word) -1) {
+	UnlockTreeBuffer(pself);
+	return;
+    }
+    ToggleTreeSelection(pself, tb, entry);
+    if (hit == CLICKED_ON_NAME) {
+	if (!(inputState & BI_DOUBLE_PRESS)) {
+	    pself->TI_displayMode &= ~TIDM_DISALLOW_DOUBLE;
+	} else if (!(pself->TI_displayMode & TIDM_DISALLOW_DOUBLE)) {
+	    pself->TI_displayMode |= TIDM_DISALLOW_DOUBLE;
+	    OpenTreeFolder(pself, tb, entry);
+	}
+	UnlockTreeBuffer(pself);
+	return;
+    }
+    if (inputState & BI_DOUBLE_PRESS) {
+	UnlockTreeBuffer(pself);
+	return;
+    }
+    if (TREE_ENTRY(tb, entry)->TE_state & TESF_COLLAPSED) {
+	error = ExpandOneLevelLow(pself, entry);
+    } else {
+	error = CollapseBranchLow(pself, entry);
+    }
+    UnlockTreeBuffer(pself);
+    if (error) {
+	(void) TreeMemError(pself, error);
+    }
+}
+
+/***********************************************************************
+ *		GenerateTreeDragItem
+ ***********************************************************************
+ * SYNOPSIS:	the transfer item of a dragged folder: an FQT block with
+ *		it (the path of its parent) and the item header
+ *		(CIFI_extra1 its true disk, CIFI_extra2 remote or not)
+ ***********************************************************************/
+static TransferBlockID
+GenerateTreeDragItem(TreeInstance *pself, byte *tb, word entry)
+{
+    VMFileHandle file = ClipboardGetClipboardFile();
+    VMBlockHandle fqtBlock, hdrBlock;
+    MemHandle mem;
+    FileQuickTransferHeader *fqt;
+    FileOperationInfoEntry *foie;
+    ClipboardItemHeader *hdr;
+    const TreeAttrs *ta;
+    DiskHandle trueDH = 0;
+    word remote;
+
+    treeDragSource = entry;
+    fqtBlock = VMAlloc(file, sizeof(FileQuickTransferHeader) +
+			     sizeof(FileOperationInfoEntry), 0);
+    fqt = VMLock(file, fqtBlock, &mem);
+    memset(fqt, 0, sizeof(FileQuickTransferHeader) +
+		   sizeof(FileOperationInfoEntry));
+    strcpy(fqt->FQTH_pathname,
+	   BuildDirName(pself, tb, entry ? TREE_ENTRY(tb, entry)->TE_parentID
+					 : 0, BDN_PATHNAME, NULL));
+    fqt->FQTH_nextBlock = 0;
+    fqt->FQTH_UIFA = 0;
+    fqt->FQTH_diskHandle = pself->TI_disk;
+    (void) ShellGetTrueDiskHandleFromFQT(fqt, &trueDH);
+    fqt->FQTH_numFiles = 1;
+    foie = (FileOperationInfoEntry *) (fqt + 1);
+    ta = &TREE_ENTRY(tb, entry)->TE_attrs;
+    memcpy(foie->FOIE_name, ta->TA_name, sizeof(foie->FOIE_name));
+    foie->FOIE_type = ta->TA_type;
+    foie->FOIE_attrs = ta->TA_attrs;
+    foie->FOIE_flags = ta->TA_flags;
+    foie->FOIE_pathInfo = ta->TA_pathInfo;
+    remote = (ta->TA_pathInfo & DPI_EXISTS_LOCALLY) ? 0 : (word) -1;
+    VMDirty(mem);
+    VMUnlock(mem);
+
+    hdrBlock = VMAlloc(file, sizeof(ClipboardItemHeader), 0);
+    hdr = VMLock(file, hdrBlock, &mem);
+    memset(hdr, 0, sizeof(ClipboardItemHeader));
+    hdr->CIH_owner = @TreeObject;
+    hdr->CIH_flags = CIF_QUICK;
+    hdr->CIH_sourceID = NullOptr;
+    hdr->CIH_formatCount = 1;
+    hdr->CIH_formats[0].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_FILES);
+    hdr->CIH_formats[0].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(fqtBlock);
+    hdr->CIH_formats[0].CIFI_extra1 = (word) trueDH;
+    hdr->CIH_formats[0].CIFI_extra2 = remote;
+    VMDirty(mem);
+    VMUnlock(mem);
+    return BlockIDFromFileAndBlock(file, hdrBlock);
+}
+
+/***********************************************************************
+ *		TreeStartMoveCopy	MSG_META_START_MOVE_COPY
+ ***********************************************************************
+ * SYNOPSIS:	a quick transfer of the folder under the mouse started
+ *		(the folder region following the mouse)
+ ***********************************************************************/
+@extern method TreeClass, MSG_META_START_MOVE_COPY
+{
+    ClipboardQuickTransferRegionInfo ri;
+    byte *tb;
+    word entry;
+    WindowHandle win;
+    GStateHandle gs;
+    XYValueAsDWord screen;
+    sword sx, sy;
+    MemHandle regionBlock = OptrToHandle(@folderIconRegion);
+    Boolean busy;
+
+    (void) oself; (void) inputState;
+    treeDragging = 0;
+    retVal->flags = MRF_PROCESSED;
+    if (!pself->TI_treeBuffer) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    if (GetTreeFolderClicked(pself, tb, xPosition, yPosition, &entry) ==
+	(word) -1) {
+	UnlockTreeBuffer(pself);
+	return;
+    }
+    memset(&ri, 0, sizeof(ri));
+    ri.CQTRI_strategy = 0;		/* (Port32: not used) */
+    win = @call TreeView::MSG_GEN_VIEW_GET_WINDOW();
+    gs = GrCreateState(win);
+    screen = GrTransform(gs, xPosition, yPosition);
+    GrDestroyState(gs);
+    sx = DWORD_X(screen);
+    sy = DWORD_Y(screen);
+    ri.CQTRI_regionPos.P_x = sx - DRAG_REGION_WIDTH / 2;
+    ri.CQTRI_regionPos.P_y = sy - DRAG_REGION_HEIGHT / 2;
+    (void) MemLock(regionBlock);
+    ri.CQTRI_region = DragIconRegionOptr(@folderIconRegion);
+    busy = ClipboardStartQuickTransfer(CQTF_USE_REGION, CQTF_MOVE, sx, sy,
+				       &ri, NullOptr);
+    MemUnlock(regionBlock);
+    if (!busy) {
+	pself->TI_displayMode |= TIDM_FEEDBACK_ON;
+	treeDragging |= TDF_MOVECOPY;
+	ClipboardRegisterItem(GenerateTreeDragItem(pself, tb, entry),
+			      CIF_QUICK);
+	@call TreeView::MSG_GEN_VIEW_ALLOW_GLOBAL_TRANSFER();
+    }
+    UnlockTreeBuffer(pself);
+}
+
+@extern method TreeClass, MSG_META_DRAG_MOVE_COPY
+{
+    (void) pself; (void) oself; (void) xPosition; (void) yPosition;
+    (void) inputState;
+    if (treeDragging & TDF_MOVECOPY) {
+	@call TreeView::MSG_GEN_VIEW_ALLOW_GLOBAL_TRANSFER();
+    }
+    retVal->flags = 0;
+}
+
+/* the true disk of an entry (through the links of its path) */
+static DiskHandle
+TreePtrGetTrueDiskHandle(TreeInstance *pself, byte *tb, word entry)
+{
+    TCHAR buf[PATH_BUFFER_SIZE], *p = buf;
+
+    return FileConstructActualPath(&p, sizeof(buf), pself->TI_disk,
+		BuildDirName(pself, tb, entry, BDN_PATHNAME, NULL), FALSE);
+}
+
+/***********************************************************************
+ *		TreePtr	MSG_META_PTR
+ ***********************************************************************
+ * SYNOPSIS:	the quick transfer feedback over the tree: move on the
+ *		same disk, copy otherwise or if remote, none without
+ *		files (nor, Port32, off the folders: the asm read the
+ *		entry past the buffer there)
+ ***********************************************************************/
+@extern method TreeClass, MSG_META_PTR
+{
+    word srcDH, remote, entry;
+    ClipboardQuickTransferFeedback cursor;
+    byte *tb;
+    TreeEntry *te;
+
+    (void) oself;
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    if ((pself->TI_displayMode & TIDM_BOGUS) ||
+	!(inputState & (UIFA_MOVE_COPY << 8)) ||
+	!ClipboardGetQuickTransferStatus()) {
+	return;
+    }
+    if (CheckQuickTransferType(&srcDH, &remote)) {
+	cursor = CQTF_CLEAR;
+    } else if (remote) {
+	cursor = CQTF_COPY;
+    } else if (!pself->TI_treeBuffer) {
+	cursor = CQTF_CLEAR;
+    } else {
+	tb = LockTreeBuffer(pself);
+	if (GetTreeFolderClicked(pself, tb, xPosition, yPosition, &entry) ==
+	    (word) -1) {
+	    cursor = CQTF_CLEAR;
+	} else {
+	    te = TREE_ENTRY(tb, entry);
+	    if (!(te->TE_attrs.TA_pathInfo & DPI_EXISTS_LOCALLY)) {
+		cursor = CQTF_COPY;
+	    } else {
+		if (te->TE_attrs.TA_trueDH == (DiskHandle) -1) {
+		    te->TE_attrs.TA_trueDH =
+			TreePtrGetTrueDiskHandle(pself, tb, entry);
+		}
+		cursor = ((word) te->TE_attrs.TA_trueDH == srcDH) ?
+			    CQTF_MOVE : CQTF_COPY;
+	    }
+	}
+	UnlockTreeBuffer(pself);
+    }
+    ClipboardSetQuickTransferFeedback(cursor, inputState >> 8);
+    pself->TI_displayMode |= TIDM_FEEDBACK_ON;
+}
+
+/* the move/copy cursor cleared, if set */
+static void
+TreeStopQuickTransferFeedback(TreeInstance *pself)
+{
+    if (pself->TI_displayMode & TIDM_FEEDBACK_ON) {
+	ClipboardSetQuickTransferFeedback(CQTF_CLEAR, 0);
+	pself->TI_displayMode &= ~TIDM_FEEDBACK_ON;
+    }
+}
+
+@extern method TreeClass, MSG_META_CONTENT_VIEW_LOST_GADGET_EXCL
+{
+    (void) oself; (void) viewWindow;
+    TreeStopQuickTransferFeedback(pself);
+}
+
+/* the quick transfer aborted if the closing view's tree started it */
+@extern method TreeClass, MSG_META_CONTENT_VIEW_CLOSING
+{
+    TreeDragFlag was = treeDragging;
+
+    (void) pself; (void) oself;
+    treeDragging = 0;
+    if (was & TDF_MOVECOPY) {
+	ClipboardAbortQuickTransfer();
+    }
+}
+
+/* the files of the transfer moved or copied into an entry */
+static void
+ProcessTreeDragItem(TreeInstance *pself, byte *tb, word dest,
+		    VMFileHandle file, VMBlockHandle block,
+		    ClipboardQuickNotifyFlags qnf, word uifa)
+{
+    PathName path;
+
+    StuffUIFAIntoFileList(file, block, (byte) uifa);
+    strcpy(path, BuildDirName(pself, tb, dest, BDN_PATHNAME, NULL));
+    if (IsThisInTheWastebasket(path, pself->TI_disk) != WB_NOT) {
+	usingWastebasket = WASTEBASKET_WINDOW;
+    }
+    ProcessDragFilesCommon(path, pself->TI_disk, qnf, 0, file, block);
+    usingWastebasket = NOT_THE_WASTEBASKET;
+}
+
+/***********************************************************************
+ *		TreeEndMoveCopy	MSG_META_END_MOVE_COPY
+ ***********************************************************************
+ * SYNOPSIS:	files dropped on a folder name: moved there (same
+ *		disk) or copied; the folder dropped on itself ignored
+ ***********************************************************************/
+@extern method TreeClass, MSG_META_END_MOVE_COPY
+{
+    ClipboardQuickNotifyFlags qnf = CQNF_NO_OPERATION;
+    ClipboardQueryArgs query;
+    ClipboardRequestArgs req;
+    ClipboardItemFormatID fmt =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_FILES);
+    byte *tb;
+    word dest;
+
+    (void) oself;
+    TreeStopQuickTransferFeedback(pself);
+    if (!(pself->TI_displayMode & TIDM_BOGUS) && pself->TI_treeBuffer) {
+	tb = LockTreeBuffer(pself);
+	if (GetTreeFolderClicked(pself, tb, xPosition, yPosition, &dest) ==
+	    CLICKED_ON_NAME) {
+	    ClipboardQueryItem(CIF_QUICK, &query);
+	    if (!(query.CQA_owner == @TreeObject && dest == treeDragSource) &&
+		ClipboardTestItemFormat(query.CQA_header, fmt)) {
+		qnf = CompareTransferSrcDest(@TreeObject, query.CQA_owner) ?
+			CQNF_COPY : CQNF_MOVE;
+		ClipboardRequestItemFormat(fmt, query.CQA_header, &req);
+		if (req.CRA_data) {
+		    ProcessTreeDragItem(pself, tb, dest, req.CRA_file,
+					VMCHAIN_GET_VM_BLOCK(req.CRA_data),
+					qnf, inputState >> 8);
+		    pself = ObjDerefGen(oself);
+		}
+	    }
+	    ClipboardDoneWithItem(query.CQA_header);
+	}
+	UnlockTreeBuffer(pself);
+    }
+    ClipboardEndQuickTransfer(qnf);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/* the selected folder's pathname and disk kept (pathBuffer,
+ * selectedFolderDiskHandle) to select it again after a rescan */
+static void
+SaveSelectedFolder(TreeInstance *pself)
+{
+    byte *tb;
+
+    selectedFolderDiskHandle = pself->TI_disk;
+    if (pself->TI_selectedFolder == NIL) {
+	strcpy(pathBuffer, _TEXT("\\"));
+    } else {
+	tb = MemLock(pself->TI_treeBuffer);
+	strcpy(pathBuffer, BuildDirName(pself, tb, pself->TI_selectedFolder,
+					BDN_PATHNAME, NULL));
+	MemUnlock(pself->TI_treeBuffer);
+    }
+    pself->TI_selectedFolder = NIL;
+}
+
+/***********************************************************************
+ *		TreeScan	MSG_TREE_SCAN
+ ***********************************************************************
+ * SYNOPSIS:	the tree buffer filled from a disk (the old selection
+ *		kept if found, else the root selected); errors close the
+ *		Tree
+ * RETURN:	0 (the errors are reported here)
+ ***********************************************************************/
+static word
+TreeScanLow(optr oself, DiskHandle disk)
+{
+    TreeInstance *pself = ObjDerefGen(oself);
+    MemHandle mh;
+    byte *tb;
+    word flags, error;
+
+    ShowHourglass();
+    if (pself->TI_displayMode & TIDM_BOGUS) {
+	HideHourglass();
+	return 0;
+    }
+    if (!pself->TI_treeBuffer) {
+	pself->TI_selectedFolder = NIL;
+	mh = MemAlloc(INIT_NUM_TREE_BUFFER_ENTRIES * sizeof(TreeEntry),
+		      HF_DYNAMIC, 0);
+	if (!mh) {
+	    (void) TreeMemError(pself, ERROR_INSUFFICIENT_MEMORY);
+	    HideHourglass();
+	    return 0;
+	}
+	pself->TI_treeBuffer = mh;
+	pself->TI_treeBufferSize = INIT_NUM_TREE_BUFFER_ENTRIES *
+				   sizeof(TreeEntry);
+    }
+    pself->TI_displayMode |= TIDM_SCANNED;
+    pself->TI_treeBufferNext = 0;
+    SaveSelectedFolder(pself);
+    if (!(pself->TI_displayMode & TIDM_OUTLINE)) {
+	ClearCollapsedBranchBuffer(disk);
+    }
+    pself->TI_drive = DiskGetDrive(disk);
+    if (ReadVolumeLabel(oself, disk)) {
+	(void) TreeMemError(ObjDerefGen(oself), 0);
+	HideHourglass();
+	return 0;
+    }
+    pself = ObjDerefGen(oself);
+    flags = RSDB_RESELECT;
+    if (pself->TI_displayMode & TIDM_ROOT_LEVEL) {
+	flags |= RSDB_ONE_LEVEL_ONLY;
+	pself->TI_displayMode &= ~TIDM_ROOT_LEVEL;
+    }
+    error = ReadSubDirBranch(pself, 0, 0, flags);
+    if (!error) {
+	tb = LockTreeBuffer(pself);
+	if (pself->TI_selectedFolder == NIL) {
+	    TREE_ENTRY(tb, 0)->TE_state |= TESF_SELECTED;
+	    pself->TI_selectedFolder = 0;
+	}
+	SetDirectoryTreePathname(pself, tb, pself->TI_selectedFolder);
+	UnlockTreeBuffer(pself);
+	error = SortHierarchy(pself);
+    }
+    if (error) {
+	(void) TreeMemError(pself, error);
+    }
+    HideHourglass();
+    return 0;
+}
+
+@extern method TreeClass, MSG_TREE_SCAN
+{
+    (void) pself;
+    return TreeScanLow(oself, disk);
+}
+
+@extern method TreeClass, MSG_META_DETACH
+{
+    (void) pself;
+    UtilRemoveFromFileChangeList(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *	TreeStoreNewDrive	MSG_TREE_STORE_NEW_DRIVE
+ ***********************************************************************
+ * SYNOPSIS:	the Tree set to a disk, to be scanned (root level) when
+ *		drawn; on the file change list from now on
+ ***********************************************************************/
+@extern method TreeClass, MSG_TREE_STORE_NEW_DRIVE
+{
+    if (pself->TI_displayMode & TIDM_BOGUS) {
+	return;
+    }
+    TreeSetDisk(oself, disk);
+    pself = ObjDerefGen(oself);
+    pself->TI_displayMode &= ~TIDM_SCANNED;
+    pself->TI_displayMode |= TIDM_ROOT_LEVEL;
+    if (!(pself->TI_displayMode & TIDM_ON_FILE_CHANGE_LIST)) {
+	pself->TI_displayMode |= TIDM_ON_FILE_CHANGE_LIST;
+	UtilAddToFileChangeList(oself);
+	pself = ObjDerefGen(oself);
+    }
+    if (pself->TI_treeBuffer) {
+	@send, forceQueue oself::MSG_TREE_REDRAW();
+    }
+    ObjMarkDirty(oself);
+}
+
+@extern method TreeClass, MSG_TREE_RESCAN
+{
+    word error;
+
+    (void) disk;
+    error = TreeScanLow(oself, pself->TI_disk);
+    if (error) {
+	(void) DesktopOKError(error);
+    }
+}
+
+@extern method TreeClass, MSG_WINDOWS_REFRESH_CURRENT
+{
+    (void) oself;
+    if (pself->TI_treeBuffer) {
+	pself->TI_displayMode &= ~TIDM_SCANNED;
+	TreeRedrawLow(pself);
+    }
+}
+
+@extern method TreeClass, MSG_UPDATE_DISK_NAME
+{
+    byte *tb;
+
+    (void) oself;
+    if ((pself->TI_displayMode & TIDM_BOGUS) || !pself->TI_treeBuffer ||
+	disk != pself->TI_disk) {
+	return;
+    }
+    DiskGetVolumeName(disk, pself->TI_diskInfo.DIS_name);
+    tb = LockTreeBuffer(pself);
+    if (pself->TI_selectedFolder != NIL) {
+	SetDirectoryTreePathname(pself, tb, pself->TI_selectedFolder);
+    }
+    UnlockTreeBuffer(pself);
+}
+
+/* (the asm compared the free space's low word with the disk) */
+@extern method TreeClass, MSG_UPDATE_FREE_SPACE
+{
+    (void) oself;
+    if (!(pself->TI_displayMode & TIDM_BOGUS) && disk == pself->TI_disk) {
+	pself->TI_diskInfo.DIS_freeSpace = freeSpace;
+    }
+}
+
+@extern method TreeClass, MSG_UPDATE_TREE_DRIVE
+{
+    (void) oself;
+    EnsureTreeMenuDrive(pself->TI_drive);
+}
+
+/* the selected folder of an outline tree, if usable for the menu's
+ * branch operations, else NIL */
+static word
+TreeOutlineSelection(TreeInstance *pself)
+{
+    if ((pself->TI_displayMode & TIDM_BOGUS) || !pself->TI_treeBuffer ||
+	!(pself->TI_displayMode & TIDM_OUTLINE)) {
+	return NIL;
+    }
+    return pself->TI_selectedFolder;
+}
+
+@extern method TreeClass, MSG_COLLAPSE_BRANCH
+{
+    word sel = TreeOutlineSelection(pself), state, error;
+    byte *tb;
+
+    if (sel == NIL) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    state = TREE_ENTRY(tb, sel)->TE_state;
+    UnlockTreeBuffer(pself);
+    if (!(state & TESF_PARENT) || (state & TESF_COLLAPSED)) {
+	return;
+    }
+    error = CollapseBranchLow(pself, sel);
+    if (error) {
+	(void) TreeMemError(pself, error);
+    } else {
+	ObjMarkDirty(oself);
+    }
+}
+
+@extern method TreeClass, MSG_EXPAND_ALL
+{
+    DiskHandle disk;
+
+    if ((pself->TI_displayMode & TIDM_BOGUS) || !pself->TI_treeBuffer ||
+	!(pself->TI_displayMode & TIDM_OUTLINE)) {
+	return;
+    }
+    disk = pself->TI_disk;
+    ClearCollapsedBranchBuffer(disk);
+    (void) TreeScanLow(oself, disk);
+    @call oself::MSG_TREE_REDRAW();
+    ObjMarkDirty(oself);
+}
+
+@extern method TreeClass, MSG_EXPAND_BRANCH
+{
+    word sel = TreeOutlineSelection(pself), state, error;
+    byte *tb;
+
+    if (sel == NIL) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    state = TREE_ENTRY(tb, sel)->TE_state;
+    UnlockTreeBuffer(pself);
+    if (!(state & TESF_PARENT)) {
+	return;
+    }
+    error = ExpandBranchLow(pself, sel);
+    if (error) {
+	(void) TreeMemError(pself, error);
+    } else {
+	ObjMarkDirty(oself);
+    }
+}
+
+@extern method TreeClass, MSG_EXPAND_ONE_LEVEL
+{
+    word sel = TreeOutlineSelection(pself), state, error;
+    byte *tb;
+
+    if (sel == NIL) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    state = TREE_ENTRY(tb, sel)->TE_state;
+    UnlockTreeBuffer(pself);
+    if (!(state & TESF_PARENT) || !(state & TESF_COLLAPSED)) {
+	return;
+    }
+    error = ExpandOneLevelLow(pself, sel);
+    if (error) {
+	(void) TreeMemError(pself, error);
+    } else {
+	ObjMarkDirty(oself);
+    }
+}
+
+/***********************************************************************
+ *	TreeMarkBranchDirty	MSG_MARK_BRANCH_DIRTY
+ ***********************************************************************
+ * SYNOPSIS:	the entry of a directory changed by a file operation
+ *		marked to be read again by MSG_UPDATE_TREE (a standard
+ *		path made a full path on the system disk first)
+ ***********************************************************************/
+@extern method TreeClass, MSG_MARK_BRANCH_DIRTY
+{
+    TCHAR full[PATH_BUFFER_SIZE], *p;
+    const TCHAR *last, *s;
+    byte *tb;
+    word e;
+
+    (void) oself;
+    if (pself->TI_displayMode & TIDM_BOGUS) {
+	return;
+    }
+    if (disk & DISK_IS_STD_PATH_MASK) {
+	if (pself->TI_disk != geosDiskHandle) {
+	    return;
+	}
+	p = full;
+	if (!FileConstructFullPath(&p, sizeof(full), disk, path, FALSE)) {
+	    return;
+	}
+	path = full;
+    } else if (pself->TI_disk != disk) {
+	return;
+    }
+    /* the last component ("\" for the root) */
+    s = strrchr(path, C_BACKSLASH);
+    if (!s) {
+	last = path;
+    } else if (s[1] == 0) {
+	last = s;
+    } else {
+	last = s + 1;
+    }
+    if (!pself->TI_treeBufferNext) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    for (e = 0; e != pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	if (!CompareString(TREE_ENTRY(tb, e)->TE_attrs.TA_name, last) &&
+	    !CompareString(BuildDirName(pself, tb, e, BDN_PATHNAME, NULL),
+			   path)) {
+	    TREE_ENTRY(tb, e)->TE_state |= TESF_DIRTY;
+	    break;
+	}
+    }
+    UnlockTreeBuffer(pself);
+}
+
+/* whether an ancestor of the entry is dirty */
+static Boolean
+CheckIfParentDirty(const byte *tb, word entry)
+{
+    while ((entry = ((const TreeEntry *) (tb + entry))->TE_parentID) !=
+	   NIL) {
+	if (((const TreeEntry *) (tb + entry))->TE_state & TESF_DIRTY) {
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TreeUpdateBranch
+ ***********************************************************************
+ * SYNOPSIS:	a dirty entry (the last of the buffer) read again: a
+ *		collapsed one only checked for subdirectories
+ * RETURN:	0 or the error; *tbp the buffer locked again
+ ***********************************************************************/
+static word
+TreeUpdateBranch(TreeInstance *pself, byte **tbp, word entry)
+{
+    byte *tb = *tbp;
+    word level, oldEnd, error;
+    TCHAR *path;
+
+    TREE_ENTRY(tb, entry)->TE_state &= ~(TESF_DIRTY | TESF_PARENT);
+    if (TREE_ENTRY(tb, entry)->TE_state & TESF_COLLAPSED) {
+	path = BuildDirName(pself, tb, entry, BDN_PATHNAME, NULL);
+	if (CheckForAnySubdirs(pself, path, tb, entry)) {
+	    TREE_ENTRY(tb, entry)->TE_state |= TESF_PARENT | TESF_COLLAPSED;
+	    return 0;
+	}
+    } else {
+	level = GetBranchLevel(tb, entry);
+	UnlockTreeBuffer(pself);
+	oldEnd = pself->TI_treeBufferNext;
+	error = ReadSubDirBranch(pself, entry, level,
+		(pself->TI_selectedFolder == NIL) ? RSDB_RESELECT : 0);
+	tb = *tbp = LockTreeBuffer(pself);
+	if (error) {
+	    return error;
+	}
+	if (oldEnd != pself->TI_treeBufferNext) {
+	    return 0;			/* it has subdirectories */
+	}
+    }
+    TREE_ENTRY(tb, entry)->TE_state &= ~(TESF_PARENT | TESF_COLLAPSED);
+    DeleteCollapsedPathname(pself, tb, entry, pself->TI_disk);
+    return 0;
+}
+
+/***********************************************************************
+ *		TreeUpdateTree	MSG_UPDATE_TREE
+ ***********************************************************************
+ * SYNOPSIS:	the branches below dirty entries deleted and read again
+ *		(each moved to the end first); the selection kept, or
+ *		its old parent's taken
+ ***********************************************************************/
+@extern method TreeClass, MSG_UPDATE_TREE
+{
+    byte *tb;
+    word sel, parent, e, last, error = 0;
+
+    (void) oself;
+    ShowHourglass();
+    if ((pself->TI_displayMode & TIDM_BOGUS) || !pself->TI_treeBuffer) {
+	HideHourglass();
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    sel = pself->TI_selectedFolder;
+    parent = (sel != NIL) ? TREE_ENTRY(tb, sel)->TE_parentID : NIL;
+    for (e = 0; e != pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	if (CheckIfParentDirty(tb, e)) {
+	    TREE_ENTRY(tb, e)->TE_state |= TESF_DELETED;
+	    if (e == sel) {
+		sel = NIL;
+	    }
+	}
+    }
+    if (sel == NIL) {
+	SaveSelectedFolder(pself);
+    }
+    parent = CompressTreeBuffer(pself, tb, parent);
+    if (parent == NIL || parent >= pself->TI_treeBufferNext) {
+	parent = 0;			/* (gone too: the root) */
+    }
+    e = pself->TI_treeBufferNext - sizeof(TreeEntry);
+    if (TREE_ENTRY(tb, e)->TE_state & TESF_DIRTY) {
+	error = TreeUpdateBranch(pself, &tb, e);
+    }
+    while (!error && e) {
+	e -= sizeof(TreeEntry);
+	if (!(TREE_ENTRY(tb, e)->TE_state & TESF_DIRTY)) {
+	    continue;
+	}
+	SwapWithLastEntry(pself, tb, e);
+	last = pself->TI_treeBufferNext - sizeof(TreeEntry);
+	if (parent == last) {
+	    parent = e;
+	} else if (parent == e) {
+	    parent = last;
+	}
+	error = TreeUpdateBranch(pself, &tb, last);
+    }
+    if (!error && pself->TI_selectedFolder == NIL) {
+	TREE_ENTRY(tb, parent)->TE_state |= TESF_SELECTED;
+	pself->TI_selectedFolder = parent;
+	SetDirectoryTreePathname(pself, tb, parent);
+    }
+    UnlockTreeBuffer(pself);
+    if (!error) {
+	error = SortHierarchy(pself);
+	if (!error) {
+	    TreeRedrawLow(pself);
+	}
+    }
+    if (error) {
+	(void) TreeMemError(pself, error);
+    }
+    HideHourglass();
+}
+
+@extern method TreeClass, MSG_CLOSE_IF_MATCH
+{
+    (void) oself;
+    if (pself->TI_disk == disk) {
+	@send TreeWindow::MSG_GEN_DISPLAY_CLOSE();
+    }
+}
+
+@extern method TreeClass, MSG_CLOSE_IF_DRIVE
+{
+    (void) oself;
+    if (drive == pself->TI_drive) {
+	@send TreeWindow::MSG_GEN_DISPLAY_CLOSE();
+    }
+}
+
+/* a disk going away: the Tree closed if on it, the thread's current
+ * directory moved off it */
+@extern method TreeClass, MSG_META_REMOVING_DISK
+{
+    PathName cur;
+
+    if (pself->TI_disk == disk) {
+	@send TreeWindow::MSG_GEN_DISPLAY_CLOSE();
+    }
+    if (FileGetCurrentPath(cur, sizeof(cur)) == disk) {
+	FileSetStandardPath(SP_TOP);
+    }
+    (void) oself;
+}
+
+/* the entries of a file ID marked (the found one in *found)
+ * RETURN: TRUE if one was */
+static Boolean
+TreeMarkIfIDMatches(optr oself, DiskHandle disk, FileID id,
+		    TE_StateFlags flags, word *found)
+{
+    TreeInstance *pself = ObjDerefGen(oself);
+    byte *tb;
+    word e;
+    Boolean match = FALSE;
+
+    if (!pself->TI_treeBuffer) {
+	return FALSE;
+    }
+    tb = LockTreeBuffer(pself);
+    for (e = 0; e < pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	if (TREE_ENTRY(tb, e)->TE_attrs.TA_disk == disk &&
+	    TREE_ENTRY(tb, e)->TE_attrs.TA_id == id) {
+	    TREE_ENTRY(tb, e)->TE_state |= flags;
+	    if (found) {
+		*found = e;
+	    }
+	    match = TRUE;
+	    break;
+	}
+    }
+    UnlockTreeBuffer(pself);
+    return match;
+}
+
+/* the parent of the entry of a file ID marked */
+static Boolean
+TreeMarkParentIfIDMatches(optr oself, DiskHandle disk, FileID id,
+			  TE_StateFlags flags)
+{
+    TreeInstance *pself;
+    byte *tb;
+    word e, parent;
+
+    if (!TreeMarkIfIDMatches(oself, disk, id, 0, &e)) {
+	return FALSE;
+    }
+    pself = ObjDerefGen(oself);
+    tb = LockTreeBuffer(pself);
+    parent = TREE_ENTRY(tb, e)->TE_parentID;
+    if (parent != NIL) {
+	TREE_ENTRY(tb, parent)->TE_state |= flags;
+    }
+    UnlockTreeBuffer(pself);
+    return parent != NIL;
+}
+
+/* (after FCNT_BATCH in the asm's FileChangeNotificationType; not in
+ * the C enum) */
+#define TREE_FCNT_ADD_SP_DIRECTORY	(FCNT_BATCH + 1)
+#define TREE_FCNT_DELETE_SP_DIRECTORY	(FCNT_BATCH + 2)
+
+/***********************************************************************
+ *		TreeNotifyFileChangeLow
+ ***********************************************************************
+ * SYNOPSIS:	a file change looked at (data: the notification, or
+ *		the batch); with update the tree updated if it changed
+ * RETURN:	TRUE if it changed
+ ***********************************************************************/
+static Boolean
+TreeNotifyFileChangeLow(optr oself, FileChangeNotificationType type,
+			DiskHandle disk, FileID id, const void *data,
+			Boolean update)
+{
+    Boolean changed = FALSE;
+    const FileChangeBatchNotificationData *b;
+    const FileChangeBatchNotificationItem *it;
+    word off;
+
+    switch ((word) type) {
+    case TREE_FCNT_ADD_SP_DIRECTORY:
+    case TREE_FCNT_DELETE_SP_DIRECTORY:
+	@call oself::MSG_TREE_RESCAN(0);
+	@call oself::MSG_TREE_REDRAW();
+	break;
+    case FCNT_CREATE:
+	changed = TreeMarkIfIDMatches(oself, disk, id, TESF_DIRTY, NULL);
+	break;
+    case FCNT_DELETE:
+	changed = TreeMarkIfIDMatches(oself, disk, id, TESF_DELETED, NULL);
+	break;
+    case FCNT_RENAME:
+	changed = TreeMarkParentIfIDMatches(oself, disk, id, TESF_DIRTY);
+	break;
+    case FCNT_DISK_FORMAT:
+	@call oself::MSG_CLOSE_IF_MATCH(disk);
+	break;
+    case FCNT_BATCH:
+	b = data;
+	off = offsetof(FileChangeBatchNotificationData, FCBND_notifications);
+	while (off < b->FCBND_end) {
+	    it = (const FileChangeBatchNotificationItem *)
+		    ((const byte *) b + off);
+	    if (TreeNotifyFileChangeLow(oself, it->FCBNI_type, it->FCBNI_disk,
+					it->FCBNI_id, NULL, FALSE)) {
+		changed = TRUE;
+	    }
+	    off += (it->FCBNI_type == FCNT_CREATE ||
+		    it->FCBNI_type == FCNT_RENAME) ?
+		    sizeof(FileChangeBatchNotificationItem) :
+		    offsetof(FileChangeBatchNotificationItem, FCBNI_name);
+	}
+	break;
+    default:
+	break;
+    }
+    if (update && changed) {
+	@call oself::MSG_UPDATE_TREE();
+    }
+    return changed;
+}
+
+@extern method TreeClass, MSG_NOTIFY_FILE_CHANGE
+{
+    const FileChangeNotificationData *d = MemLock(data);
+
+    (void) pself;
+    if (notifyType == FCNT_BATCH) {
+	(void) TreeNotifyFileChangeLow(oself, notifyType, 0, 0, d, TRUE);
+    } else {
+	(void) TreeNotifyFileChangeLow(oself, notifyType, d->FCND_disk,
+				       d->FCND_id, d, TRUE);
+    }
+    MemUnlock(data);
+    @callsuper();
+}
+
+@extern method TreeClass, MSG_META_CONTENT_VIEW_WIN_CLOSED
+{
+    word i;
+    MemHandle mh;
+
+    pself->TI_displayMode &= ~TIDM_BOGUS;
+    for (i = 0; i < VIEW_MAX_SUBVIEWS; i++) {
+	if (pself->TI_subviews[i] == viewWindow) {
+	    pself->TI_subviews[i] = 0;
+	    if (pself->TI_gStates[i]) {
+		GrDestroyState(pself->TI_gStates[i]);
+		pself->TI_gStates[i] = 0;
+	    }
+	    break;
+	}
+    }
+    if (exitFlag == 1 && (mh = pself->TI_treeBuffer) != 0) {
+	pself->TI_treeBuffer = 0;
+	pself->TI_treeBufferSize = 0;
+	pself->TI_treeBufferNext = 0;
+	MemFree(mh);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		TreeClose	MSG_TREE_CLOSE
+ ***********************************************************************
+ * SYNOPSIS:	the tree buffer freed, the Tree window unusable and
+ *		taken out of the display group
+ ***********************************************************************/
+@extern method TreeClass, MSG_TREE_CLOSE
+{
+    MemHandle mh = pself->TI_treeBuffer;
+
+    (void) oself;
+    if (mh) {
+	pself->TI_treeBuffer = 0;
+	pself->TI_treeBufferSize = 0;
+	pself->TI_treeBufferNext = 0;
+	MemFree(mh);
+	pself->TI_displayMode &= ~TIDM_SCANNED;
+    }
+    @call TreeWindow::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    if (@call FileSystemDisplayGroup::MSG_GEN_FIND_CHILD(@TreeWindow) !=
+	(word) -1) {
+	@call FileSystemDisplayGroup::MSG_GEN_REMOVE_CHILD(@TreeWindow,
+							   CCF_MARK_DIRTY);
+    }
+}
+
+@extern method TreeClass, MSG_META_CONTENT_VIEW_WIN_OPENED
+{
+    word i;
+    GStateHandle gs;
+
+    (void) viewWidth; (void) viewHeight;
+    for (i = 0; i < VIEW_MAX_SUBVIEWS; i++) {
+	if (!pself->TI_subviews[i]) {
+	    pself->TI_subviews[i] = viewWindow;
+	    gs = GrCreateState(viewWindow);
+	    GrSetFont(gs, desktopFontID, MakeWWFixed(desktopFontSize));
+	    pself = ObjDerefGen(oself);
+	    pself->TI_gStates[i] = gs;
+	    break;
+	}
+    }
+}
+
+@extern method TreeClass, MSG_OPEN_SELECT_LIST
+{
+    byte *tb;
+
+    (void) oself;
+    if (!pself->TI_treeBuffer) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    if (pself->TI_selectedFolder != NIL) {
+	OpenTreeFolder(pself, tb, pself->TI_selectedFolder);
+    }
+    UnlockTreeBuffer(pself);
+}
+
+/* the keyboard's new selection from the current one (NIL: none) */
+static word
+TreeKeyMove(TreeInstance *pself, const byte *tb, word sel, word key)
+{
+    word e, found, parent;
+
+#define TE_P(o)	(((const TreeEntry *) (tb + (o)))->TE_parentID)
+    switch (key) {
+    case VC_HOME:
+	return 0;
+    case VC_END:
+	for (e = pself->TI_treeBufferNext - sizeof(TreeEntry); e;
+	     e -= sizeof(TreeEntry)) {
+	    if (TE_P(e) == 0) {
+		break;
+	    }
+	}
+	return e;
+    case VC_DOWN:
+	if (!sel) {
+	    return NIL;
+	}
+	parent = TE_P(sel);
+	for (e = sel + sizeof(TreeEntry); e != pself->TI_treeBufferNext;
+	     e += sizeof(TreeEntry)) {
+	    if (TE_P(e) == parent) {
+		return e;
+	    }
+	}
+	return sel;
+    case VC_UP:
+	if (!sel) {
+	    return NIL;
+	}
+	parent = TE_P(sel);
+	found = sel;
+	for (e = 0; e != sel; e += sizeof(TreeEntry)) {
+	    if (TE_P(e) == parent) {
+		found = e;
+	    }
+	}
+	return found;
+    case VC_LEFT:
+	return sel ? TE_P(sel) : NIL;
+    case VC_RIGHT:
+	for (e = 0; e != pself->TI_treeBufferNext; e += sizeof(TreeEntry)) {
+	    if (TE_P(e) == sel) {
+		return e;
+	    }
+	}
+	return NIL;
+    }
+#undef TE_P
+    return NIL;
+}
+
+/***********************************************************************
+ *		TreeKeyboard	MSG_META_KBD_CHAR
+ ***********************************************************************
+ * SYNOPSIS:	the arrows, Home and End move the selection; space and
+ *		Enter open it, + and - expand and collapse it; the rest
+ *		(and all with modifiers) goes up to the view
+ ***********************************************************************/
+@extern method TreeClass, MSG_META_KBD_CHAR
+{
+    byte cf = (byte) flags, ss = (byte) (flags >> 8);
+    word sel, key = character & 0xff, set = character >> 8;
+    byte *tb;
+
+    if (!(cf & (CF_FIRST_PRESS | CF_REPEAT_PRESS)) || ss) {
+	(void) @call TreeView::MSG_META_FUP_KBD_CHAR(character, flags, state);
+	return;
+    }
+    if (set == CS_BSW && (key == VC_BLANK)) {
+	key = VC_ENTER;
+	set = CS_CONTROL;
+    } else if (set == CS_BSW && key == C_PLUS) {
+	key = VC_NUMPAD_PLUS;
+	set = CS_CONTROL;
+    } else if (set == CS_BSW && key == C_MINUS) {
+	key = VC_NUMPAD_MINUS;
+	set = CS_CONTROL;
+    }
+    if (set != CS_CONTROL ||
+	(key != VC_LEFT && key != VC_RIGHT && key != VC_UP &&
+	 key != VC_DOWN && key != VC_ENTER && key != VC_HOME &&
+	 key != VC_END && key != VC_NUMPAD_PLUS &&
+	 key != VC_NUMPAD_MINUS)) {
+	(void) @call TreeView::MSG_META_FUP_KBD_CHAR(character, flags, state);
+	return;
+    }
+    if (!pself->TI_treeBuffer) {
+	return;
+    }
+    switch (key) {
+    case VC_ENTER:
+	@call oself::MSG_OPEN_SELECT_LIST();
+	return;
+    case VC_NUMPAD_PLUS:
+	@call oself::MSG_EXPAND_ONE_LEVEL();
+	return;
+    case VC_NUMPAD_MINUS:
+	@call oself::MSG_COLLAPSE_BRANCH();
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    sel = pself->TI_selectedFolder;
+    if (sel != NIL) {
+	sel = TreeKeyMove(pself, tb, sel, key);
+	if (sel != NIL) {
+	    ToggleTreeSelection(pself, tb, sel);
+	}
+    }
+    UnlockTreeBuffer(pself);
+}
+
+/***********************************************************************
+ *		TreeCreateTransferReturnError
+ ***********************************************************************
+ * SYNOPSIS:	an FQT block with the selected folder (its parent's
+ *		path; the root as "." in "\")
+ * RETURN:	the block, or 0 with *error
+ ***********************************************************************/
+static MemHandle
+TreeCreateTransferReturnError(TreeInstance *pself, word *error)
+{
+    byte *tb = LockTreeBuffer(pself);
+    word sel = pself->TI_selectedFolder;
+    MemHandle mh;
+    FileQuickTransferHeader *fqt;
+    FileOperationInfoEntry *foie;
+    const TreeAttrs *ta;
+    TCHAR *path = BuildDirName(pself, tb,
+		    sel ? TREE_ENTRY(tb, sel)->TE_parentID : 0,
+		    BDN_PATHNAME, NULL);
+
+    mh = MemAlloc(sizeof(FileQuickTransferHeader) +
+		  sizeof(FileOperationInfoEntry), HF_DYNAMIC | HF_SHARABLE,
+		  HAF_LOCK | HAF_ZERO_INIT);
+    if (!mh) {
+	UnlockTreeBuffer(pself);
+	*error = ERROR_INSUFFICIENT_MEMORY;
+	return 0;
+    }
+    fqt = MemDeref(mh);
+    strcpy(fqt->FQTH_pathname, path);
+    fqt->FQTH_numFiles = 1;
+    fqt->FQTH_diskHandle = pself->TI_disk;
+    foie = (FileOperationInfoEntry *) (fqt + 1);
+    if (sel) {
+	ta = &TREE_ENTRY(tb, sel)->TE_attrs;
+	memcpy(foie->FOIE_name, ta->TA_name, sizeof(foie->FOIE_name));
+	foie->FOIE_type = ta->TA_type;
+	foie->FOIE_attrs = ta->TA_attrs;
+	foie->FOIE_flags = ta->TA_flags;
+	foie->FOIE_pathInfo = ta->TA_pathInfo;
+    } else {
+	strcpy(foie->FOIE_name, _TEXT("."));
+    }
+    MemUnlock(mh);
+    UnlockTreeBuffer(pself);
+    return mh;
+}
+
+/* the same, the error reported */
+static MemHandle
+CreateTreeTransferBuffer(TreeInstance *pself)
+{
+    word error;
+    MemHandle mh = TreeCreateTransferReturnError(pself, &error);
+
+    if (!mh) {
+	(void) DesktopOKError(error);
+    }
+    return mh;
+}
+
+@extern method TreeClass, MSG_META_APP_GET_SELECTION
+{
+    word error;
+
+    (void) oself;
+    return TreeCreateTransferReturnError(pself, &error);
+}
+
+/* TRUE (reported) if the root is selected */
+static Boolean
+TreeMoveCopyCheckRoot(TreeInstance *pself)
+{
+    if (pself->TI_selectedFolder == 0) {
+	(void) DesktopOKError(ERROR_ROOT_FILE_OPERATION);
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TreeStartFileOperation
+ ***********************************************************************
+ * SYNOPSIS:	a file operation box set up for the selected folder:
+ *		its current directory, its file list (or none), its
+ *		status cleared, its disk; brought up (not Get Info's)
+ * RETURN:	TRUE on error (reported)
+ ***********************************************************************/
+static Boolean
+TreeStartFileOperation(TreeInstance *pself, optr curDir, optr srcList,
+		       optr box, optr status)
+{
+    DiskHandle disk = pself->TI_disk;
+    MemHandle mh;
+    FileQuickTransferHeader *fqt;
+    word error;
+
+    if (!pself->TI_treeBuffer) {
+	return TRUE;
+    }
+    if (pself->TI_selectedFolder == 0 && box != @CreateDirBox) {
+	(void) DesktopOKError(ERROR_ROOT_FILE_OPERATION);
+	return TRUE;
+    }
+    mh = TreeCreateTransferReturnError(pself, &error);
+    if (!mh) {
+	(void) DesktopOKError(error);
+	return TRUE;
+    }
+    fqt = MemLock(mh);
+    (void) @call curDir::MSG_GEN_PATH_SET(fqt->FQTH_pathname,
+					  fqt->FQTH_diskHandle);
+    if (curDir == @CreateDirCurDir) {
+	/* into the folder itself */
+	(void) @call curDir::MSG_GEN_PATH_SET(
+		    ((FileOperationInfoEntry *) (fqt + 1))->FOIE_name, 0);
+    }
+    MemUnlock(mh);
+    if (srcList) {
+	@call srcList::MSG_SET_FILE_LIST(mh);
+    } else {
+	MemFree(mh);
+    }
+    if (status) {
+	@call status::MSG_VIS_TEXT_REPLACE_ALL_PTR(_TEXT(""), 0);
+    }
+    @call box::MSG_FOB_SET_DISK_HANDLE(disk);
+    if (box != @GetInfoBox) {
+	@call box::MSG_GEN_INTERACTION_INITIATE();
+    }
+    return FALSE;
+}
+
+@extern method TreeClass, MSG_FM_START_RENAME
+{
+    (void) oself;
+    RenameSetup();
+    if (!TreeStartFileOperation(pself, @RenameCurDir, @RenameFromEntry,
+				@RenameBox, @RenameStatus)) {
+	RenameStuff();
+    }
+}
+
+/* the selected folder deleted, or thrown into the wastebasket */
+static void
+TreeDeleteThrowAway(TreeInstance *pself, Boolean delete)
+{
+    MemHandle mh;
+
+    if (TreeMoveCopyCheckRoot(pself)) {
+	return;
+    }
+    mh = CreateTreeTransferBuffer(pself);
+    if (!mh) {
+	return;
+    }
+    if (delete) {
+	WastebasketDeleteFiles(mh);
+    } else {
+	usingWastebasket = WASTEBASKET_WINDOW;
+	ProcessDragFilesCommon(_TEXT("\\"), SP_WASTE_BASKET, CQNF_MOVE, mh,
+			       0, 0);
+	usingWastebasket = NOT_THE_WASTEBASKET;
+    }
+    MemFree(mh);
+}
+
+@extern method TreeClass, MSG_FM_START_DELETE
+{
+    (void) oself;
+    TreeDeleteThrowAway(pself, TRUE);
+}
+
+@extern method TreeClass, MSG_FM_START_THROW_AWAY
+{
+    (void) oself;
+    TreeDeleteThrowAway(pself, FALSE);
+}
+
+@extern method TreeClass, MSG_FM_START_CREATE_DIR
+{
+    (void) oself;
+    if (!TreeStartFileOperation(pself, @CreateDirCurDir, NullOptr,
+				@CreateDirBox, @CreateDirStatus)) {
+	CreateDirStuff();
+    }
+}
+
+/* a destination file selector set to the selected folder's parent
+ * (unless restored from state or already built) */
+static void
+TreeMoveCopySetCurDir(TreeInstance *pself, optr fs)
+{
+    PathName path;
+    byte *tb;
+    word e;
+
+    if (!startFromScratch || @call fs::MSG_VIS_FIND_PARENT()) {
+	return;
+    }
+    tb = LockTreeBuffer(pself);
+    e = pself->TI_selectedFolder;
+    if (TREE_ENTRY(tb, e)->TE_parentID != NIL) {
+	e = TREE_ENTRY(tb, e)->TE_parentID;
+    }
+    strcpy(path, BuildDirName(pself, tb, e, BDN_PATHNAME, NULL));
+    UnlockTreeBuffer(pself);
+    (void) @call fs::MSG_GEN_PATH_SET(path, pself->TI_disk);
+}
+
+@extern method TreeClass, MSG_FM_START_MOVE
+{
+    MemHandle mh;
+
+    if (TreeMoveCopyCheckRoot(pself)) {
+	return;
+    }
+    TreeMoveCopySetCurDir(pself, @MoveToEntry);
+    if (UserDoDialog(@MoveBox) != OKCANCEL_OK) {
+	return;
+    }
+    mh = CreateTreeTransferBuffer(ObjDerefGen(oself));
+    if (mh) {
+	MenuMoveCommon(mh);
+    }
+}
+
+@extern method TreeClass, MSG_FM_START_COPY
+{
+    MemHandle mh;
+
+    if (TreeMoveCopyCheckRoot(pself)) {
+	return;
+    }
+    TreeMoveCopySetCurDir(pself, @CopyToEntry);
+    if (UserDoDialog(@CopyBox) != OKCANCEL_OK) {
+	return;
+    }
+    mh = CreateTreeTransferBuffer(ObjDerefGen(oself));
+    if (mh) {
+	MenuCopyCommon(mh);
+    }
+}
+
+/***********************************************************************
+ *		TreeStartRecover	MSG_FM_START_RECOVER
+ ***********************************************************************
+ * SYNOPSIS:	a folder inside the wastebasket recovered to the top,
+ *		else a file chosen from the wastebasket recovered to
+ *		the selected folder (to the top from the wastebasket)
+ ***********************************************************************/
+@extern method TreeClass, MSG_FM_START_RECOVER
+{
+    PathName path;
+    byte *tb;
+    word wb, error = 0;
+    MemHandle mh;
+
+    if (TreeMoveCopyCheckRoot(pself)) {
+	return;
+    }
+    if (@call RecoverToEntry::MSG_GEN_PATH_SET(_TEXT("\\"), SP_TOP)) {
+	(void) DesktopOKError(ERROR_PATH_NOT_FOUND);
+	return;
+    }
+    pself = ObjDerefGen(oself);
+    tb = LockTreeBuffer(pself);
+    strcpy(path, BuildDirName(pself, tb, pself->TI_selectedFolder,
+			      BDN_PATHNAME, NULL));
+    UnlockTreeBuffer(pself);
+    wb = IsThisInTheWastebasket(path, pself->TI_disk);
+    if (wb == WB_INSIDE) {
+	mh = CreateTreeTransferBuffer(pself);
+	if (!mh) {
+	    return;
+	}
+    } else {
+	if (wb == WB_NOT &&
+	    @call RecoverToEntry::MSG_GEN_PATH_SET(path,
+						   pself->TI_disk)) {
+	    (void) DesktopOKError(ERROR_PATH_NOT_FOUND);
+	    return;
+	}
+	mh = RecoverGetSourceFile(&error);
+	if (!mh) {
+	    if (error) {
+		(void) DesktopOKError(error);
+	    }
+	    return;
+	}
+    }
+    if (UserDoDialog(@RecoverBox) == OKCANCEL_OK) {
+	MenuRecoverCommon(mh);
+    } else {
+	MemFree(mh);
+    }
+}
+
+@extern method TreeClass, MSG_FM_START_DUPLICATE
+{
+    (void) oself;
+    DuplicateSetup();
+    if (!TreeStartFileOperation(pself, @DuplicateCurDir,
+				@DuplicateFromEntry, @DuplicateBox,
+				@DuplicateStatus)) {
+	DuplicateStuff();
+    }
+}
+
+@extern method TreeClass, MSG_FM_GET_INFO
+{
+    (void) oself;
+    if (!TreeStartFileOperation(pself, @GetInfoPath, @GetInfoFileList,
+				@GetInfoBox, NullOptr)) {
+	(void) ShowCurrentGetInfoFile();
+    }
+}
+
+@extern method TreeClass, MSG_GET_DISK_INFO
+{
+    (void) oself;
+    *info = pself->TI_diskInfo;
+    return pself->TI_disk;
+}
+
+/***********************************************************************
+ *		TreeRelocate	reloc
+ ***********************************************************************
+ * SYNOPSIS:	after a restore: no windows, no tree buffer, the saved
+ *		disk restored (registered silently if need be, else the
+ *		system disk), rescanned at the root level when drawn;
+ *		bogus if quitting
+ ***********************************************************************/
+@extern method TreeClass, _reloc
+{
+    void *saved;
+    DiskHandle disk = 0;
+    word i;
+
+    (void) vmRelocType;
+    if (forceQuit == (byte) TRUE) {
+	pself->TI_displayMode |= TIDM_BOGUS;
+	return @callsuper();
+    }
+    if (message == MSG_META_RELOCATE) {
+	treeRelocated = TRUE;
+	for (i = 0; i < VIEW_MAX_SUBVIEWS; i++) {
+	    pself->TI_subviews[i] = 0;
+	    pself->TI_gStates[i] = 0;
+	}
+	saved = ObjVarFindData(oself, TEMP_TREE_SAVED_DISK_HANDLE);
+	if (saved) {
+	    disk = DiskRestore(saved, NULL);
+	    if (!disk) {
+		disk = DiskRegisterDiskSilently((byte) pself->TI_drive);
+	    }
+	}
+	pself = ObjDerefGen(oself);
+	pself->TI_disk = disk ? disk : geosDiskHandle;
+	pself->TI_displayMode |= TIDM_ROOT_LEVEL;
+	pself->TI_displayMode &= ~TIDM_SCANNED;
+	pself->TI_treeBuffer = 0;
+	pself->TI_treeBufferSize = 0;
+	pself->TI_treeBufferNext = 0;
+    }
+    return @callsuper();
+}
+
+@extern method TreeClass, MSG_META_BRING_UP_HELP
+{
+    (void) pself; (void) oself;
+    @send FileSystemDisplay::MSG_META_BRING_UP_HELP();
+}

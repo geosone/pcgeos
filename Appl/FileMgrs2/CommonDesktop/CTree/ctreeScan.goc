@@ -1,0 +1,312 @@
+/*
+ * ctreeScan.goc -- reading the directories into the tree buffer
+ * (ctreeScan.asm).
+ */
+@include "cdesktopInt.goh"
+
+/* subdirectories that are not links */
+static FileExtAttrDesc treeMatchAttrs[] = {
+    { FEA_FILE_ATTR, (void *) (uintptr_t) (FA_SUBDIR | (FA_LINK << 16)),
+      sizeof(FileAttrs), NULL },
+    { FEA_END_OF_LIST, NULL, 0, NULL }
+};
+
+/* a FileEnum entry: the TreeAttrs of a subdirectory */
+static FileExtAttrDesc readSubDirReturnAttrs[] = {
+    { FEA_NAME, (void *) offsetof(TreeAttrs, TA_name),
+      sizeof(FileLongName), NULL },
+    { FEA_FILE_TYPE, (void *) offsetof(TreeAttrs, TA_type),
+      sizeof(GeosFileType), NULL },
+    { FEA_FILE_ATTR, (void *) offsetof(TreeAttrs, TA_attrs),
+      sizeof(FileAttrs), NULL },
+    { FEA_FLAGS, (void *) offsetof(TreeAttrs, TA_flags),
+      sizeof(GeosFileHeaderFlags), NULL },
+    { FEA_PATH_INFO, (void *) offsetof(TreeAttrs, TA_pathInfo),
+      sizeof(DirPathInfo), NULL },
+    { FEA_DISK, (void *) offsetof(TreeAttrs, TA_disk),
+      sizeof(DiskHandle), NULL },
+    { FEA_FILE_ID, (void *) offsetof(TreeAttrs, TA_id), sizeof(FileID),
+      NULL },
+    { FEA_END_OF_LIST, NULL, 0, NULL }
+};
+
+/***********************************************************************
+ *		TreeSetTrueDiskHandle
+ ***********************************************************************
+ * SYNOPSIS:	the disk the entry really is on (through the links in
+ *		its path), from its parent's where known
+ * NOTE:	as the asm, it is the entries without FA_LINK that get
+ *		-1 ("not yet known")
+ ***********************************************************************/
+static void
+TreeSetTrueDiskHandle(TreeInstance *pself, byte *tb, word entry)
+{
+    TreeEntry *te = TREE_ENTRY(tb, entry);
+    TCHAR buf[PATH_BUFFER_SIZE], *p;
+    DiskHandle dh;
+
+    if (!(te->TE_attrs.TA_attrs & FA_LINK)) {
+	te->TE_attrs.TA_trueDH = (DiskHandle) -1;
+	return;
+    }
+    if (te->TE_parentID == NIL) {
+	te->TE_attrs.TA_trueDH = te->TE_attrs.TA_disk;
+	return;
+    }
+    dh = TREE_ENTRY(tb, te->TE_parentID)->TE_attrs.TA_trueDH;
+    if (dh == (DiskHandle) -1) {
+	p = buf;
+	dh = FileConstructActualPath(&p, sizeof(buf), pself->TI_disk,
+		BuildDirName(pself, tb, entry, BDN_PATHNAME, NULL), FALSE);
+	if (!dh) {
+	    (void) DesktopOKError(ThreadGetError());
+	    dh = (DiskHandle) -1;
+	} else {
+	    TREE_ENTRY(tb, te->TE_parentID)->TE_attrs.TA_trueDH = dh;
+	}
+    }
+    te->TE_attrs.TA_trueDH = dh;
+}
+
+/***********************************************************************
+ *		ProcessDirectory
+ ***********************************************************************
+ * SYNOPSIS:	the n TreeAttrs of the disk buffer added to the tree
+ *		buffer (level, parent) and the disk buffer freed
+ * RETURN:	TRUE if the tree buffer cannot grow
+ ***********************************************************************/
+static Boolean
+ProcessDirectory(TreeInstance *pself, word n, word level, word parent)
+{
+    byte *tb;
+    const TreeAttrs *ta;
+    word next, size;
+    TreeEntry *te;
+    Boolean error = FALSE;
+
+    if (!n) {
+	return FALSE;
+    }
+    tb = LockTreeBuffer(pself);
+    ta = MemLock(pself->TI_diskBuffer);
+    next = pself->TI_treeBufferNext;
+    for (; n; n--, ta++) {
+	if (next >= pself->TI_treeBufferSize) {
+	    size = pself->TI_treeBufferSize +
+		   TREE_BUFFER_NUM_INCREMENT * sizeof(TreeEntry);
+	    if (size > 0xf000 || !MemReAlloc(pself->TI_treeBuffer, size, 0)) {
+		error = TRUE;
+		break;
+	    }
+	    pself->TI_treeBufferSize = size;
+	    tb = MemDeref(pself->TI_treeBuffer);
+	}
+	te = TREE_ENTRY(tb, next);
+	memset(te, 0, sizeof(*te));
+	te->TE_level = level;
+	te->TE_parentID = parent;
+	te->TE_state = 0;
+	te->TE_attrs = *ta;
+	TreeSetTrueDiskHandle(pself, tb, next);
+	next += sizeof(TreeEntry);
+    }
+    pself->TI_treeBufferNext = next;
+    UnlockTreeBuffer(pself);
+    MemFree(pself->TI_diskBuffer);
+    pself->TI_diskBuffer = 0;
+    return error;
+}
+
+/***********************************************************************
+ *		ReadVolumeLabel
+ ***********************************************************************
+ * SYNOPSIS:	the Tree's disk set, its volume name read and its root
+ *		put in the tree buffer
+ * RETURN:	TRUE on error (reported)
+ ***********************************************************************/
+Boolean
+ReadVolumeLabel(optr tree, DiskHandle disk)
+{
+    TreeInstance *pself;
+    TreeAttrs *ta;
+    MemHandle mh;
+
+    TreeSetDisk(tree, disk);
+    pself = ObjDerefGen(tree);
+    if (GetVolumeNameAndFreeSpace(disk, &pself->TI_diskInfo)) {
+	return TRUE;
+    }
+    pself = ObjDerefGen(tree);
+    mh = MemAlloc(sizeof(TreeAttrs), HF_DYNAMIC, HAF_LOCK | HAF_ZERO_INIT);
+    if (!mh) {
+	(void) DesktopOKError(ERROR_INSUFFICIENT_MEMORY);
+	return TRUE;
+    }
+    pself->TI_diskBuffer = mh;
+    ta = MemDeref(mh);
+    ta->TA_name[0] = C_BACKSLASH;
+    ta->TA_name[1] = 0;
+    ta->TA_attrs = FA_VOLUME;
+    ta->TA_pathInfo = DPI_EXISTS_LOCALLY;
+    ta->TA_disk = pself->TI_disk;
+    if (!ShellPushToRoot(pself->TI_disk)) {
+	(void) FileGetPathExtAttributes(ta->TA_name, FEA_FILE_ID, &ta->TA_id,
+					sizeof(ta->TA_id));
+	FilePopDir();
+    }
+    MemUnlock(mh);
+    if (ProcessDirectory(pself, 1, 0, NIL)) {
+	(void) DesktopOKError(ERROR_INSUFFICIENT_MEMORY);
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* the previous directory pushed, the passed one (on the Tree's disk)
+ * made current; FALSE if it cannot be */
+static Boolean
+PushToPassedDir(TreeInstance *pself, const TCHAR *path)
+{
+    FilePushDir();
+    return FileSetCurrentPath(pself->TI_disk, path) != 0;
+}
+
+/***********************************************************************
+ *		CheckForAnySubdirs
+ ***********************************************************************
+ * SYNOPSIS:	whether the directory has subdirectories; if so its
+ *		pathname is kept as a collapsed one
+ ***********************************************************************/
+Boolean
+CheckForAnySubdirs(TreeInstance *pself, const TCHAR *path, byte *tb,
+		   word entry)
+{
+    FileEnumParams fep;
+    MemHandle buf = 0;
+    word noFit = 0;
+    Boolean ok;
+
+    ok = PushToPassedDir(pself, path);
+    if (ok) {
+	memset(&fep, 0, sizeof(fep));
+	fep.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_DIRS;
+	fep.FEP_returnAttrs = (void *) FESRT_COUNT_ONLY;
+	fep.FEP_returnSize = 0;
+	fep.FEP_matchAttrs = treeMatchAttrs;
+	fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+	(void) FileEnum(&fep, &buf, &noFit);
+	if (buf) {
+	    MemFree(buf);
+	}
+    }
+    FilePopDir();
+    if (!ok || !noFit) {
+	return FALSE;
+    }
+    SaveCollapsedPathname(pself, tb, entry, pself->TI_disk);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ReadSubDirectory
+ ***********************************************************************
+ * SYNOPSIS:	the subdirectories of a directory added to the tree
+ *		buffer (level, parent)
+ * RETURN:	0 or the error
+ ***********************************************************************/
+static word
+ReadSubDirectory(TreeInstance *pself, const TCHAR *path, word level,
+		 word parent)
+{
+    FileEnumParams fep;
+    MemHandle buf = 0;
+    word n, noFit, error = 0;
+
+    if (!PushToPassedDir(pself, path)) {
+	error = ThreadGetError();
+	FilePopDir();
+	return error;
+    }
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_DIRS;
+    fep.FEP_returnAttrs = readSubDirReturnAttrs;
+    fep.FEP_returnSize = sizeof(TreeAttrs);
+    fep.FEP_matchAttrs = treeMatchAttrs;
+    fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    n = FileEnum(&fep, &buf, &noFit);
+    pself->TI_diskBuffer = buf;
+    if (n && ProcessDirectory(pself, n, level, parent)) {
+	error = ERROR_INSUFFICIENT_MEMORY;
+    } else if (!n && buf) {
+	MemFree(buf);
+	pself->TI_diskBuffer = 0;
+    }
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		ReadSubDirBranch
+ ***********************************************************************
+ * SYNOPSIS:	the whole tree below an entry (at level) added to the
+ *		buffer, level by level.  flags: RSDB_REMOVE the pathnames
+ *		met removed from the collapsed ones (else collapsed ones
+ *		are not read), RSDB_RESELECT the folder of pathBuffer /
+ *		selectedFolderDiskHandle selected, RSDB_ONE_LEVEL_ONLY
+ *		only one level read (the deeper ones only checked for
+ *		subdirectories)
+ * RETURN:	0 or the error
+ ***********************************************************************/
+word
+ReadSubDirBranch(TreeInstance *pself, word entry, word level, word flags)
+{
+    word treeLevel = level, stopLevel = level + 1, end, size, error;
+    byte *tb;
+    TCHAR *path;
+    Boolean collapsed;
+
+    for (;;) {
+	end = pself->TI_treeBufferNext;
+	if (entry == end) {
+	    return 0;
+	}
+	treeLevel++;
+	for (; entry != end; entry += sizeof(TreeEntry)) {
+	    tb = LockTreeBuffer(pself);
+	    path = BuildDirName(pself, tb, entry, BDN_PATHNAME, &size);
+	    if ((flags & RSDB_RESELECT) &&
+		pself->TI_disk == selectedFolderDiskHandle &&
+		!CompareString(path, pathBuffer)) {
+		TREE_ENTRY(tb, entry)->TE_state |= TESF_SELECTED;
+		pself->TI_selectedFolder = entry;
+		flags &= ~RSDB_RESELECT;
+	    }
+	    if ((flags & RSDB_ONE_LEVEL_ONLY) && treeLevel > stopLevel) {
+		if (CheckForAnySubdirs(pself, path, tb, entry)) {
+		    TREE_ENTRY(tb, entry)->TE_state |= TESF_PARENT |
+							TESF_COLLAPSED;
+		}
+		UnlockTreeBuffer(pself);
+		continue;
+	    }
+	    if (flags & RSDB_REMOVE) {
+		CheckDeleteCollapsedPathname(path, size, pself->TI_disk);
+		collapsed = FALSE;
+	    } else {
+		collapsed = CheckCollapsedPathname(path, size,
+						   pself->TI_disk);
+	    }
+	    if (collapsed) {
+		TREE_ENTRY(tb, entry)->TE_state |= TESF_PARENT |
+						    TESF_COLLAPSED;
+		UnlockTreeBuffer(pself);
+		continue;
+	    }
+	    UnlockTreeBuffer(pself);
+	    error = ReadSubDirectory(pself, path, treeLevel, entry);
+	    if (error) {
+		return error;
+	    }
+	}
+    }
+}

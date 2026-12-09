@@ -11726,6 +11726,27 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   inverted in `CreateNewFolderWindow`); the folder of
   `FileOpFileList`'s `MSG_GET_CURRENT_FILE` is an optr (the FQT block,
   the entry's offset) the caller locks.
+- **Shell objects**: `MSG_SHELL_OBJECT_{MOVE,COPY,DELETE,THROW_AWAY}`
+  take the locked FQT header; their `_ENTRY` messages take the header
+  and one entry and return 0 or the error the asm had in ax with the
+  carry (`DELETE_ENTRY`: non-zero to stop); `CHECK_TRANSFER_ENTRY`
+  gets the files left (the asm's cx) and returns TRUE to refuse.
+- **Tools and the Tree**: the Tools menu finds its libraries by FileEnum
+  in `SP_SYSTEM\FILEMGR` and builds the triggers with a local
+  instantiate (`GenInstantiateIgnoreDirty` is not exported to Port32
+  applications); `MSG_TM_REBUILD_IF_ON_DISK` does nothing.  The drive
+  tools build their gstring monikers byte by byte (the packed
+  `GR_DRAW_BITMAP_OPTR` element).  The tree buffer's entries are named
+  by offset (`TREE_ENTRY(tb, off)`); the drag regions are chunks of
+  `DragIconResource`, passed as `CQTRI_region` (the block and the
+  region's offset there, `DragIconRegionOptr`).  `CIFI_extra1` (the
+  source's true disk) is a word: Port32 compares the low word of the
+  32-bit disk handle.  Changes against the asm: `MSG_META_PTR` over no
+  folder clears the feedback (the asm read past the buffer);
+  `MSG_UPDATE_FREE_SPACE` compares the disk (the asm the free space's
+  low word); a deleted parent of the old selection falls back to the
+  root in `MSG_UPDATE_TREE`; the recover box's cancel frees its FQT
+  block.
 - **Test**: `app.geomanager` (`Port32/Tests/Appl/test_geomanager.c`,
   driver `Geode/gmtest.goc`) starts GeoManager as the UI does and quits
   it.
