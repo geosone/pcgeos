@@ -489,6 +489,7 @@ KEvent *EventOf(EventHandle ev);
 #define KMSG_PROCESS_CREATE_EVENT_THREAD	8196
 #define KMSG_PROCESS_INSTANTIATE		8197
 #define KMSG_PROCESS_EXIT			8198
+#define KMSG_PROCESS_STARTUP_UI_THREAD		8199
 #define KMSG_PROCESS_FINAL_BLOCK_FREE		8204
 #define KMSG_PROCESS_CREATE_EVENT_THREAD_WITH_OWNER 8206
 #define KMSG_PROCESS_OBJ_BLOCK_DISCARD		8207
@@ -748,6 +749,10 @@ Handle GeodeResourceHandle(GeodeHandle gh, word res);
 /* the resource number of `h' in a geode, or -1 */
 sdword GeodeHandleToResource(GeodeHandle gh, Handle h);
 word GeodeResourceCount(GeodeHandle gh);	/* entries, process included */
+/* the ui-object resources run by `from' to `to'; how many
+ * (geodesResource.c) */
+word GeodeSubstituteUIThread(GeodeHandle gh, ThreadHandle from,
+			     ThreadHandle to);
 
 /*
  * Unrelocated references in object blocks written to files (VM files,
@@ -805,7 +810,8 @@ typedef struct {
     word		GC_threadCount;
     Handle		GC_savedBlocks;	/* SIG_SAVED_BLOCK list (objectDup.c) */
     VMFileHandle	GC_vmHandle;	/* the state file (PH_vmHandle) */
-    ThreadHandle	GC_uiThread;	/* runs VM_SAVED_UI blocks (PH_uiThread;
+    ThreadHandle	GC_uiThread;	/* runs the ui-object resources and
+					 * VM_SAVED_UI blocks (PH_uiThread;
 					 * 0: the process thread) */
     word		GC_uiData;	/* GeodeGet/SetUIData (PH_uiData) */
     word		GC_heapSpace;	/* the heap space of an application,

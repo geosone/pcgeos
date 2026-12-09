@@ -134,6 +134,9 @@ extern word	/*XXX*/
 /* the exported entry of a loaded geode by its name, NULL if none */
 extern void *
     _pascal GeodeFindExport(GeodeHandle gh, const char *name);
+/* the UI thread of a process (PH_uiThread), 0 if it has none */
+extern ThreadHandle
+    _pascal GeodeGetUIThread(GeodeHandle gh);
 #endif
 
 /***/

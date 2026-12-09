@@ -111,6 +111,13 @@ void GeodeSetUIData(GeodeHandle gh, word data)
     CoreOrCurrent(&gh)->GC_uiData = data;
 }
 
+/* the UI thread of a process (PH_uiThread); 0: none (0: the running
+ * process) */
+ThreadHandle GeodeGetUIThread(GeodeHandle gh)
+{
+    return CoreOrCurrent(&gh)->GC_uiThread;
+}
+
 DriverInfoStruct *GeodeInfoDriver(GeodeHandle gh)
 {
     return GeodeDriverTable(gh);

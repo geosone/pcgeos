@@ -11,6 +11,10 @@
  * of a class on a new queue with MSG_META_ATTACH on it, as
  * ProcessCreateEventThread(WithOwner) in objectProcess.asm.
  *
+ * MSG_PROCESS_STARTUP_UI_THREAD makes the UI thread of a process with
+ * ui-object resources (GenProcessClass at the attach); they are run by
+ * the first thread until then (Port32: the asm left -2 in them).
+ *
  * MSG_PROCESS_OBJ_BLOCK_DISCARD discards an object resource; its next
  * lock loads it again from the geode (GeodeReloadResource).
  *
@@ -145,6 +149,42 @@ static void ProcessCreateEventThread(void *pself, optr oself, Message m,
     KernelThreadRun(th);
 }
 
+/* MSG_PROCESS_STARTUP_UI_THREAD (ProcessStartupUIThread): if the
+ * process has ui-object resources, MSG_PROCESS_CREATE_UI_THREAD to itself
+ * (GenProcessClass gives the stack size) makes its UI thread, which runs
+ * them from then on (GC_uiThread).  The reply is TRUE (carry) if there
+ * is none. */
+static void ProcessStartupUIThread(void *pself, optr oself, Message m,
+				   void *params, void *reply)
+{
+    GeodeHandle gh = GeodeGetProcessHandle();
+    ThreadHandle first = ProcInfo(gh), ui = 0;
+    Boolean failed = TRUE;
+
+    (void) pself; (void) oself; (void) m; (void) params;
+    if (GeodeSubstituteUIThread(gh, first, first)) {
+	struct {
+	    ThreadHandle *newThread;
+	    ClassStruct *cls;
+	    word stackSize;
+	} p;
+
+	p.newThread = &ui;
+	p.cls = &ProcessClass;
+	p.stackSize = 0;
+	CObjMessageP(MF_CALL, ConstructOptr(gh, 0),
+		     KMSG_PROCESS_CREATE_UI_THREAD, &p, sizeof(p),
+		     &failed, sizeof(failed));
+	if (!failed && ui) {
+	    (void) GeodeSubstituteUIThread(gh, first, ui);
+	    GeodeCoreOf(gh)->GC_uiThread = ui;
+	} else
+	    failed = TRUE;
+    }
+    if (reply)
+	*(Boolean *) reply = failed;
+}
+
 static const Message processMessages[] = {
     KMSG_PROCESS_CREATE_UI_THREAD,
     KMSG_PROCESS_CREATE_EVENT_THREAD,
@@ -153,6 +193,7 @@ static const Message processMessages[] = {
     KMSG_PROCESS_FINAL_BLOCK_FREE,
     KMSG_PROCESS_INSTANTIATE_FOR_THREAD,
     KMSG_PROCESS_OBJ_BLOCK_DISCARD,
+    KMSG_PROCESS_STARTUP_UI_THREAD,
     KMSG_META_DETACH,
     KMSG_PROCESS_EXIT
 };
@@ -165,6 +206,7 @@ static GocMethodThunk *const processMethods[] = {
     ProcessFinalBlockFree,
     ProcessInstantiateForThread,
     ProcessBlockDiscard,
+    ProcessStartupUIThread,
     ProcessDetach,
     ProcessExit
 };

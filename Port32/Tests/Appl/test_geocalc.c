@@ -381,13 +381,16 @@ int main(int argc, char **argv)
 	   "%u\n", V(0), V(1), V(2), V(3));
     CHECK(V(0) == 1 && V(2) && V(3));
     Shot(3);
-    /* 4. a menu: the File menu opened by a click on its title, closed */
+    /* 4. a menu: the File menu opened by a click on its title, closed
+     * by a second one (through the input manager like the first, so it
+     * comes after the first click's release; the menu runs on
+     * GeoCalc's UI thread) */
     Click(20, 30);
     POLL(5, V(0));
     printf("File menu up %u\n", V(0));
     CHECK(V(0));
     Shot(5);
-    step(6);
+    Click(20, 30);
     POLL(7, V(0));
     CHECK(V(0));
     /* 10. data typed: numbers, a formula, a text */

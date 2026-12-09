@@ -436,6 +436,18 @@ void ThreadDestroy(word errorCode, optr ackObject, word ackData)
     Handle cur = KernelThisThread();
     KThread *t = ThreadOf(cur);
 
+    /* the UI thread of its process (threadThread.asm notFirstThread):
+     * the process has none from now on; the first thread runs its
+     * ui-object resources again */
+    {
+	GeodeHandle owner = HandleEntryOf(cur)->HE_owner;
+	GeodeCore *c = owner ? GeodeCoreOf(owner) : NULL;
+
+	if (c && c->GC_uiThread == cur) {
+	    c->GC_uiThread = 0;
+	    (void) GeodeSubstituteUIThread(owner, cur, ProcInfo(owner));
+	}
+    }
     /* MSG_META_ACK(exit code, thread:ackData) once it is gone: queued,
      * it is dispatched after the switch below */
     if (ackObject) {

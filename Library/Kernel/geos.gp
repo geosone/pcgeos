@@ -2614,3 +2614,10 @@ export GeodeFindExport
 #
 incminor ObjCallClass
 export CObjCallClassP
+
+#
+# The UI thread of a process (Port32: the UI library read PH_uiThread
+# from the core block).
+#
+incminor GeodeGetUIThread
+export GeodeGetUIThread

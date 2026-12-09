@@ -83,6 +83,33 @@ sdword GeodeHandleToResource(GeodeHandle gh, Handle h)
     return -1;
 }
 
+/* SubstituteRunningThread (geodesProcess.asm): the "ui-object"
+ * resources (HAF_UI) of `gh' that `from' runs are run by `to'; the
+ * number of them.  The asm loader left -2 in them for the UI thread to
+ * come; Port32: the first thread runs them until it is there (and again
+ * once it is gone), so a resource never names a thread that is not. */
+word GeodeSubstituteUIThread(GeodeHandle gh, ThreadHandle from,
+			     ThreadHandle to)
+{
+    int i = Find(gh);
+    word r, n = 0;
+
+    if (i < 0)
+	return 0;
+    for (r = 1; r < geodes[i].count; r++) {
+	HandleEntry *he = HandleEntryPeek(geodes[i].handles[r]);
+
+	if (he && he->HE_type == HT_MEM &&
+	    (he->HE_allocFlags & (HAF_UI | HAF_OBJECT_RESOURCE)) ==
+	    (HAF_UI | HAF_OBJECT_RESOURCE) &&
+	    (ThreadHandle) he->HE_otherInfo == from) {
+	    he->HE_otherInfo = to;
+	    n++;
+	}
+    }
+    return n;
+}
+
 /* exported entry `entryNumber' of a library (.gp order) */
 void *ProcGetLibraryEntry(GeodeHandle library, word entryNumber)
 {

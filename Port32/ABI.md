@@ -566,6 +566,43 @@ It runs on amd64, i686, arm64, armhf and DJGPP dos32. At its end it
 loads `kgapp.geo` from `WORLD` and `kglib.geo` from `SYSTEM` as files,
 and checks that a missing library file is `GLE_LIBRARY_NOT_FOUND`.
 
+**The UI thread** (as `ProcessStartupUIThread` in
+`objectProcess.asm`). A process with resources marked `ui-object`
+(`RESF_UI`, kept on the handle as `HAF_UI`) gets a second event thread
+that runs them: `GenProcessClass` sends
+`MSG_PROCESS_STARTUP_UI_THREAD` to itself at its attach (before a state
+file is restored); `ProcessClass` sees whether there are such resources
+and sends `MSG_PROCESS_CREATE_UI_THREAD` to itself (`GenProcessClass`
+makes the stack `INTERFACE_THREAD_DEF_STACK_SIZE` unless the
+application gave one; the GHAL's minimum is larger anyway). The
+resources are then run by the new thread, which the core block keeps
+(`GC_uiThread`, the asm's `PH_uiThread`; `GeodeGetUIThread`, a Port32
+export, gives it to the UI library, which read the core block).
+- The asm loader left -2 in the resources' `HM_otherInfo` until the
+  thread was there; here the first thread runs them until then (and
+  again after the UI thread has gone: `ThreadDestroy` hands them
+  back), so a block never names a thread that does not exist
+  (`GeodeSubstituteUIThread`, after `SubstituteRunningThread`).
+- `ObjDuplicateResource` with the source's thread (-1): a block run by
+  the source owner's UI thread is run by the new owner's UI thread (by
+  its first thread if it has none, where the asm left -2).
+- At its end the process sends `MSG_META_DETACH` to the UI thread from
+  `MSG_GEN_PROCESS_FINAL_DETACH` and goes on when its ack comes in
+  (`UI_UIFinalDetach`).
+- Messages between the two threads go as the asm sends them: a call
+  from one to an object of the other blocks until it is through. Where
+  the C port called what the asm only sent, the two could wait on each
+  other; these are sends now, as in the asm: the pane's
+  `MSG_META_CONTENT_TRACK_SCROLLING` to its content (`ToAppCommon` with
+  `MF_STACK`), `UserDoDialog`'s
+  `MSG_GEN_INTERACTION_INITIATE_BLOCKING_THREAD_ON_RESPONSE`, the
+  display's `MSG_GEN_DOCUMENT_CLOSE`, a new document's display added,
+  set usable and given its output, the document change notification
+  and `MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST` to the application's GCN
+  lists, `MSG_GEN_APPLICATION_SET_ATTACHED_TO_STATE_FILE`, a content's
+  target info to its view, the undo actions to their output and the
+  user notes' selection.
+
 **Geode private data** (`Geodes/geodesPriv.c`, after
 `geodesPriv.asm`). A library allocates a range of words once for all
 geodes (`GeodePrivAlloc`). It then reads and writes them per geode
@@ -588,7 +625,6 @@ Not yet:
 - `noload` libraries;
 - resources loaded on demand (`RESF_DISCARDED`; a resource discarded
   later is built again on its next lock, section 8);
-- the UI thread;
 - freeing a geode's semaphores and timers;
 - `GeodeResolveOptrAt`.
 
@@ -6198,7 +6234,7 @@ visual classes of `Library/User/Vis`:
     monitor), the mouse released by the flow object at an
     application's close;
   - in `GenProcessClass` and `GenApplicationClass`: transparent
-    detach, UI threads, the activation dialog, the save options query on quit, the floating
+    detach, the activation dialog, the save options query on quit, the floating
     keyboard, the removable disk list; the busy and input messages of
     `genAppMisc.asm`;
   - in `GenFieldClass`: the system's help objects, the activation dialog,
@@ -11271,8 +11307,8 @@ on amd64 (make) and i686 (ninja), and the ctest `app.geocalc` runs it
   embedded geode image (`GeodeRegisterImage`) and names it in
   `[ui] execOnStartup` or launches it with `UserLoadApplication` (the
   `library.ui.app` harness: `uahost`/`uiapp`). Its ui-object resources
-  run on the process thread: the kernel has no UI thread per
-  application (`GC_uiThread` is unused, 13x).
+  run on its UI thread (7.1), the documents, the spreadsheet and the
+  grobj body on the process thread.
 - **The GeoCalc contract.** `geocalcInt.goh` (build flags, fatal
   errors, constants, the tool bar and feature bits, the document
   structures, the nine classes with their messages and instance data),
@@ -11391,11 +11427,9 @@ on amd64 (make) and i686 (ninja), and the ctest `app.geocalc` runs it
   field's fill bitmap test read the gstring elements packed (the C
   structures have a pad byte after the opcode); the display grabs the
   model at its document; a view sends to its vertical ring with
-  itself as originator; the edit bar is marked not modified before
-  its data goes to the spreadsheet (no UI thread, 13x); a small text
+  itself as originator; a small text
   object's gstate already moved to its region is not moved again.
-- **Open:** a UI thread per application (GeoCalc runs on its process
-  thread) and a launcher for applications outside ctest; the DOS16
+- **Open:** a launcher for applications outside ctest; the DOS16
   reference shows GeoCalc only as `defaultLauncher` (its
   `execOnStartup` fails in the ensemble target), so screens after the
   New/Open dialog are compared by hand; the EC warning

@@ -127,10 +127,12 @@ void GeodeDupFlags(word resf, HeapFlags *hf, HeapAllocFlags *haf)
 
 /* the thread to run the copy (DetermineBurdenThreadForDuplicatedResource):
  * 0 the running thread; -1 the source's: its process's first thread
- * becomes the new owner's (there is no UI thread yet) */
+ * becomes the new owner's, its process's UI thread the new owner's UI
+ * thread (the asm's -2 without one; Port32: its first thread) */
 static ThreadHandle BurdenThread(MemHandle src, GeodeHandle owner,
 				 ThreadHandle burden)
 {
+    GeodeCore *sc, *oc;
     ThreadHandle t;
 
     if (!burden)
@@ -138,10 +140,15 @@ static ThreadHandle BurdenThread(MemHandle src, GeodeHandle owner,
     if (burden != (ThreadHandle) -1)
 	return burden;
     t = (ThreadHandle) MemGetInfo(src, MGIT_OTHER_INFO);
-    if (GeodeCoreOf(MemOwner(src)) &&
-	t == (ThreadHandle) MemGetInfo(MemOwner(src), MGIT_OTHER_INFO) &&
-	GeodeCoreOf(owner))
+    sc = GeodeCoreOf(MemOwner(src));
+    oc = GeodeCoreOf(owner);
+    if (!sc || !oc)
+	return t;
+    if (t == (ThreadHandle) MemGetInfo(MemOwner(src), MGIT_OTHER_INFO))
 	t = (ThreadHandle) MemGetInfo(owner, MGIT_OTHER_INFO);
+    else if (sc->GC_uiThread && t == sc->GC_uiThread)
+	t = oc->GC_uiThread ? oc->GC_uiThread
+	    : (ThreadHandle) MemGetInfo(owner, MGIT_OTHER_INFO);
     return t;
 }
 
