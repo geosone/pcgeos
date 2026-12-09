@@ -27,6 +27,7 @@ add_subdirectory(Win)
 add_subdirectory(Graphics)
 add_subdirectory(Local)
 add_subdirectory(DBase)
+add_subdirectory(Dosappl)
 target_include_directories(geos_kernel_objs PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/CInclude)

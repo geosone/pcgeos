@@ -28,6 +28,9 @@ set(_manager_goc
     ${_cd}/CTool/ctoolManager.goc
     ${_cd}/CTree/ctreeManager.goc
     ${_cd}/CUtil/cutilManager.goc
+    ${_cd}/CMain/cmainInit.goc
+    ${_cd}/CMain/cmainMonikers.goc
+    ${_cd}/CMain/cmainZoomer.goc
     ${_cd}/CUtil/cutilCommon.goc
     ${_cd}/CUtil/cutilUtil.goc
     ${_cd}/CUtil/cutilError.goc

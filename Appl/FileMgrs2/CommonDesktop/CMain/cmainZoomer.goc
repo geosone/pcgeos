@@ -1,0 +1,262 @@
+/*
+ * cmainZoomer.goc -- the connections to another machine (cmainZoomer.asm):
+ * file linking through the RFSD driver and file transfer through a DOS
+ * program of the .ini file, and the UI that follows them.
+ * Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+/***********************************************************************
+ *		ConnectStandardDialog
+ ***********************************************************************
+ * SYNOPSIS:	a string of DeskStringsCommon in a standard dialog
+ * RETURN:	the InteractionCommand
+ ***********************************************************************/
+static word
+ConnectStandardDialog(ChunkHandle string, CustomDialogBoxFlags flags)
+{
+    return UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+				  ConstructOptr(OptrToHandle(
+					@ConnectionAlreadyOpen), string),
+				  flags);
+}
+
+/***********************************************************************
+ *		...SetConnectToRemoteUI / ...SetMinimizeRestoreUI
+ ***********************************************************************
+ * SYNOPSIS:	the Disk menu's file linking trigger and the connect and
+ *		disconnect triggers swapped; the primary not minimizable
+ *		or restorable while linked
+ ***********************************************************************/
+static void
+SetConnectToRemoteUI(Boolean open)
+{
+    @send DiskMenuFileLinking::MSG_GEN_USE_VIS_MONIKER(
+	open ? OptrToChunk(@StopFileLinkingMoniker) :
+	       OptrToChunk(@FileLinkingMoniker), VUM_DELAYED_VIA_UI_QUEUE);
+    @send DiskMenuFileLinking::MSG_GEN_TRIGGER_SET_ACTION_MSG(
+	open ? MSG_DESKTOP_CLOSE_CONNECTION : MSG_DESKTOP_OPEN_CONNECTION);
+    if (open) {
+	@send ConnectionConnect::MSG_GEN_SET_NOT_USABLE(
+					VUM_DELAYED_VIA_APP_QUEUE);
+	@send ConnectionDisconnect::MSG_GEN_SET_USABLE(
+					VUM_DELAYED_VIA_APP_QUEUE);
+    } else {
+	@send ConnectionDisconnect::MSG_GEN_SET_NOT_USABLE(
+					VUM_DELAYED_VIA_APP_QUEUE);
+	@send ConnectionConnect::MSG_GEN_SET_USABLE(
+					VUM_DELAYED_VIA_APP_QUEUE);
+    }
+}
+
+static void
+SetMinimizeRestoreUI(Boolean open)
+{
+    if (open) {
+	ObjVarAddData(@FileSystemDisplay, ATTR_GEN_DISPLAY_NOT_MINIMIZABLE, 0);
+	ObjVarAddData(@FileSystemDisplay, ATTR_GEN_DISPLAY_NOT_RESTORABLE, 0);
+    } else {
+	(void) ObjVarDeleteData(@FileSystemDisplay,
+				ATTR_GEN_DISPLAY_NOT_MINIMIZABLE);
+	(void) ObjVarDeleteData(@FileSystemDisplay,
+				ATTR_GEN_DISPLAY_NOT_RESTORABLE);
+    }
+}
+
+/***********************************************************************
+ *		OpenFileLinkingConnection
+ ***********************************************************************
+ * SYNOPSIS:	a file linking connection through the RFSD driver
+ * RETURN:	0 if open, else the chunk of the string to tell (0
+ *		with *failed for none: the user did not want it)
+ ***********************************************************************/
+static ChunkHandle
+OpenFileLinkingConnection(Boolean *failed)
+{
+    *failed = TRUE;
+    if (DesktopYesNoWarning(WARNING_FILE_LINKING, NULL) != YESNO_YES) {
+	return 0;
+    }
+    /*
+     * Port32: no RFSD yet.  The asm loaded rfsd.geo from
+     * SP_FILE_SYSTEM_DRIVERS, opened the link (DR_RFS_OPEN_CONNECTION),
+     * put GeoManager on top, maximized it, disabled the express menu,
+     * brought up FileLinkingStatusDialog and set fileLinkingPending;
+     * without the driver its load fails, as here.
+     */
+    return OptrToChunk(@ZoomerConnectionFailed);
+}
+
+/***********************************************************************
+ *		FileLinkingEstablished / FileLinkingRemoved
+ ***********************************************************************
+ * SYNOPSIS:	a drive change while linking: the status dialog down when
+ *		the link is up; the connection closed when RFSD is gone
+ ***********************************************************************/
+void
+FileLinkingEstablished(void)
+{
+    /* Port32: no RFSD yet (rfsdHandle stays 0: no link pending) */
+    if (!fileLinkingPending || rfsdHandle == 0) {
+	return;
+    }
+}
+
+void
+FileLinkingRemoved(void)
+{
+    /* Port32: no RFSD yet (no status to ask; the link is gone) */
+    if (connection != CT_FILE_LINKING || rfsdHandle == 0) {
+	return;
+    }
+    AbortFileLinking();
+}
+
+/***********************************************************************
+ *		OpenFileTransferConnection
+ ***********************************************************************
+ * SYNOPSIS:	the DOS program of [fileTransfer] command (with its
+ *		parameters) run
+ * RETURN:	0 if run, else the chunk of the string to tell (0 with
+ *		*failed for none)
+ ***********************************************************************/
+static ChunkHandle
+OpenFileTransferConnection(Boolean *failed)
+{
+    MemHandle app, params;
+    word size, error;
+
+    *failed = TRUE;
+    if (DesktopYesNoWarning(WARNING_FILE_TRANSFER, NULL) != YESNO_YES) {
+	return 0;
+    }
+    if (!InitFileReadStringBlock("fileTransfer", "command", &app, 0,
+				 &size)) {
+	if (InitFileReadStringBlock("fileTransfer", "parameters", &params,
+				    0, &size)) {
+	    params = 0;
+	}
+	error = DosExec(MemLock(app), 0, params ? MemLock(params) : "",
+			NULL, 0, 0);
+	if (params) {
+	    MemFree(params);
+	}
+	MemFree(app);
+	if (!error) {
+	    *failed = FALSE;
+	    return 0;
+	}
+    }
+    return OptrToChunk(@FileTransferConnectionFailed);
+}
+
+/***********************************************************************
+ *		DesktopOpenConnection	MSG_DESKTOP_OPEN_CONNECTION
+ ***********************************************************************
+ * SYNOPSIS:	a connection of a ConnectionType opened (one at a time;
+ *		a file transfer is not kept)
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DESKTOP_OPEN_CONNECTION
+{
+    ChunkHandle msg;
+    Boolean failed = FALSE;
+
+    EC_ERROR_IF((type & 1) || type > CT_FILE_TRANSFER,
+		ILLEGAL_CONNECTION_TYPE);
+    if (connection != (ConnectionType) -1) {
+	(void) ConnectStandardDialog(OptrToChunk(@ConnectionAlreadyOpen),
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+	return;
+    }
+    if (type != CT_FILE_TRANSFER) {
+	connection = type;
+    }
+    msg = (type == CT_FILE_LINKING) ? OpenFileLinkingConnection(&failed) :
+				      OpenFileTransferConnection(&failed);
+    if (failed) {
+	connection = (ConnectionType) -1;
+	if (msg) {
+	    (void) ConnectStandardDialog(msg,
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+	}
+    }
+}
+
+/***********************************************************************
+ *		CloseFileLinkingConnection
+ ***********************************************************************
+ * SYNOPSIS:	the link closed (RFSD freed) and the UI back as before
+ ***********************************************************************/
+static void
+CloseFileLinkingConnection(void)
+{
+    WindowHandle win;
+
+    SetConnectToRemoteUI(FALSE);
+    SetMinimizeRestoreUI(FALSE);
+    if (rfsdHandle) {
+	/* Port32: no RFSD yet (DR_RFS_CLOSE_CONNECTION) */
+	GeodeFreeDriver(rfsdHandle);
+	rfsdHandle = 0;
+    }
+    @send FileSystemDisplay::MSG_MAXIMIZED_PRIMARY_RESTORE();
+    if (expressMenu) {
+	@send expressMenu::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    (void) ObjVarDeleteData(@Desktop, ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY);
+    win = @call Desktop::MSG_VIS_QUERY_WINDOW();
+    if (win) {
+	WinChangePriority(win, WPF_LAYER |
+			  (LAYER_PRIO_STD << WPF_LAYER_PRIORITY_OFFSET),
+			  GeodeGetProcessHandle());
+    }
+}
+
+/***********************************************************************
+ *		DesktopCancelFileLinking	MSG_DESKTOP_CANCEL_FILE_LINKING
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DESKTOP_CANCEL_FILE_LINKING
+{
+    fileLinkingPending = FALSE;
+    connection = (ConnectionType) -1;
+    CloseFileLinkingConnection();
+}
+
+/***********************************************************************
+ *		DesktopCloseConnection	MSG_DESKTOP_CLOSE_CONNECTION
+ ***********************************************************************
+ * SYNOPSIS:	the connection closed after asking
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DESKTOP_CLOSE_CONNECTION
+{
+    ConnectionType old;
+
+    if (ConnectStandardDialog(OptrToChunk(@ConnectionCloseVerify),
+		(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET)) != IC_YES) {
+	return;
+    }
+    old = connection;
+    connection = (ConnectionType) -1;
+    if (old == CT_FILE_LINKING) {
+	CloseFileLinkingConnection();
+    }
+    /* (CloseFileTransferConnection does nothing) */
+}
+
+/***********************************************************************
+ *		AbortFileLinking
+ ***********************************************************************
+ * SYNOPSIS:	a file linking connection closed (the application going)
+ ***********************************************************************/
+void
+AbortFileLinking(void)
+{
+    if (connection == CT_FILE_LINKING) {
+	connection = (ConnectionType) -1;
+	CloseFileLinkingConnection();
+    }
+}

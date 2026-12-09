@@ -1,0 +1,979 @@
+/*
+ * cmainInit.goc -- the start and end of GeoManager (cmainInit.asm): the
+ * process's attach, open, detach and close, the global variables, the
+ * desktop font and the widths of the folder views, the .ini settings,
+ * the drives and their buttons in the icon area, the Tree and Open
+ * menus and the disk dialogs, and the drives that come and go.
+ * Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+#include <sysstats.h>
+
+/* the category and keys of GeoManager in the .ini file */
+static const char getDesktopInitfileCategory[] = "fileManager";
+
+/***********************************************************************
+ *		DesktopAttach	MSG_META_ATTACH
+ ***********************************************************************
+ * SYNOPSIS:	the flags of a start set, then the superclass
+ ***********************************************************************/
+@extern method DesktopClass, MSG_META_ATTACH
+{
+    willBeDetaching = FALSE;
+    treeRelocated = FALSE;
+    modalBoxUp = FALSE;
+    hackModalBoxUp = FALSE;
+    forceQuit = FALSE;
+    doingMultiFileLaunch = FALSE;
+    loggingOut = FALSE;
+    startFromScratch = TRUE;
+    showDeleteProgress = TRUE;
+    fileOpProgressType = FOPT_NONE;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DesktopRestoreFromState	MSG_GEN_PROCESS_RESTORE_FROM_STATE
+ ***********************************************************************/
+@extern method DesktopClass, MSG_GEN_PROCESS_RESTORE_FROM_STATE
+{
+    startFromScratch = FALSE;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		CloseDialogBoxes
+ ***********************************************************************
+ * SYNOPSIS:	the file lists of the dialogs of file operations cleared
+ ***********************************************************************/
+static void
+CloseDialogBoxes(void)
+{
+    @call RenameFromEntry::MSG_CLEAR_FILE_LIST();
+    @call ChangeAttrNameList::MSG_CLEAR_FILE_LIST();
+    @call DuplicateFromEntry::MSG_CLEAR_FILE_LIST();
+    @call GetInfoFileList::MSG_CLEAR_FILE_LIST();
+}
+
+/***********************************************************************
+ *		DesktopDetach	MSG_META_DETACH
+ ***********************************************************************
+ * SYNOPSIS:	the quit after a memory error told, the dialogs closed,
+ *		the floating drives taken down and destroyed
+ ***********************************************************************/
+@extern method DesktopClass, MSG_META_DETACH
+{
+    if (forceQuit) {
+	(void) DesktopOKError(ERROR_INSUFFICIENT_MEMORY);
+    }
+    CloseDialogBoxes();
+    (void) @call FloatingDrivesDialog::MSG_GEN_GUP_INTERACTION_COMMAND(
+							IC_DISMISS);
+    {
+	EventHandle ev = @record GenClass::MSG_GEN_DESTROY(VUM_NOW,
+							  CCF_MARK_DIRTY);
+	@call FloatingDrivesDialog::MSG_GEN_SEND_TO_CHILDREN(ev);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DesktopCloseApplication	MSG_GEN_PROCESS_CLOSE_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	the file system notifications and the display changes no
+ *		longer wanted, the calculation gstate and the COMMAND.COM
+ *		block freed; no state block
+ ***********************************************************************/
+@extern method DesktopClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    optr process = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    AbortFileLinking();
+    (void) GCNListRemove(process, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_FILE_SYSTEM);
+    (void) @call Desktop::MSG_META_GCN_LIST_REMOVE(process,
+				GAGCNLT_APP_TARGET_NOTIFY_DISPLAY_CHANGE,
+				MANUFACTURER_ID_GEOWORKS);
+    GrDestroyState(calcGState);
+    exitFlag = 1;
+    if (commandInfoBlock) {
+	MemFree(commandInfoBlock);
+    }
+    (void) @callsuper();
+    return 0;
+}
+
+/***********************************************************************
+ *		InitFolderCachingVars
+ ***********************************************************************
+ * SYNOPSIS:	the limits of the folder windows from the .ini file
+ *		(maxOverlappingFolders, maxFiles, maxFullSizedFolders) and
+ *		whether the displays are full-sized
+ ***********************************************************************/
+static void
+InitFolderCachingVars(void)
+{
+    word v;
+
+    numFiles = 0;
+    if (InitFileReadInteger(getDesktopInitfileCategory,
+			    "maxOverlappingFolders", &v) ||
+	(sword) v > MAX_NUM_FOLDER_WINDOWS) {
+	v = MAX_NUM_FOLDER_WINDOWS;
+    }
+    if ((sword) v < 1) {
+	v = 1;
+    }
+    maxNumFolderWindows = v;
+    if (InitFileReadInteger(getDesktopInitfileCategory, "maxFiles", &v) ||
+	(sword) v < 0) {
+	v = 0;
+    }
+    maxNumFiles = v;
+    if (InitFileReadInteger(getDesktopInitfileCategory,
+			    "maxFullSizedFolders", &v)) {
+	v = NUM_LRU_ENTRIES;
+    } else if ((sword) v > MAX_NUM_FOLDER_WINDOWS) {
+	v = MAX_NUM_FOLDER_WINDOWS;
+    }
+    if ((sword) v < 1) {
+	v = 1;
+    }
+    lruNumber = (byte) v;
+    displayIsMaximized =
+	@call FileSystemDisplayGroup::MSG_GEN_DISPLAY_GROUP_GET_FULL_SIZED() ?
+	TRUE : FALSE;
+}
+
+/***********************************************************************
+ *		InitGlobalVariables
+ ***********************************************************************/
+static void
+InitGlobalVariables(void)
+{
+    targetFolder = 0;
+    exitFlag = 0;
+}
+
+/* the field GeoManager runs in */
+static optr
+DesktopField(void)
+{
+    GenReturnParams ret;
+
+    (void) @call Desktop::MSG_GEN_GUP_QUERY(&ret, GUQT_FIELD);
+    return ConstructOptr(ret.GRP_cx, ret.GRP_dx);
+}
+
+/***********************************************************************
+ *		MakeSmallScreenChanges
+ ***********************************************************************
+ * SYNOPSIS:	smallScreen if the field is narrow; the maximized
+ *		displays' names follow it
+ ***********************************************************************/
+static void
+MakeSmallScreenChanges(void)
+{
+    optr field = DesktopField();
+    SizeAsDWord size;
+
+    smallScreen = FALSE;
+    if (field) {
+	size = @call field::MSG_VIS_GET_SIZE();
+	if (DWORD_WIDTH(size) <= DESKTOP_SMALL_SCREEN_WIDTH_THRESHOLD) {
+	    smallScreen = TRUE;
+	}
+    }
+    @call DisplayControl::MSG_DESKDC_SET_MAXIMIZED_NAME_STATE(smallScreen);
+}
+
+/***********************************************************************
+ *		DisableDosLaunchersViaIniFile
+ ***********************************************************************
+ * SYNOPSIS:	the DOS launchers' UI not usable if dosLaunchers = false
+ ***********************************************************************/
+static void
+DisableDosLaunchersViaIniFile(void)
+{
+    Boolean b;
+
+    if (InitFileReadBoolean(getDesktopInitfileCategory, "dosLaunchers", &b)
+	|| b) {
+	return;
+    }
+    @send LauncherGroup::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @send QuickViewDosRoom::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *		DisableTokenLaunching
+ ***********************************************************************
+ * SYNOPSIS:	disableTokenLaunch from disableTokenLaunching (no
+ *		applications started to get the token of a document)
+ ***********************************************************************/
+static void
+DisableTokenLaunching(void)
+{
+    Boolean b;
+
+    disableTokenLaunch = FALSE;
+    if (!InitFileReadBoolean(getDesktopInitfileCategory,
+			     "disableTokenLaunching", &b) && b) {
+	disableTokenLaunch = TRUE;
+    }
+}
+
+/***********************************************************************
+ *		SetFolderBackColor
+ ***********************************************************************
+ * SYNOPSIS:	the folders' background color from [motifOptions]
+ *		fileMgrColor
+ ***********************************************************************/
+static void
+SetFolderBackColor(void)
+{
+    word v;
+
+    if (!InitFileReadInteger("motifOptions", "fileMgrColor", &v)) {
+	folderBackColor = (Color) (v & 0xff);
+    }
+}
+
+/* the widest names, sizes and attributes of a folder's details */
+static const TCHAR widest83Filename[] = _TEXT("WWWWWWWW.WWW");
+static const TCHAR widest32Filename[] =
+    _TEXT("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW");
+static const TCHAR widestFilesize[] = _TEXT("888888");
+static const TCHAR widestAttr[] = _TEXT("WWWWWW");
+
+/***********************************************************************
+ *		SetUpFontAndGState
+ ***********************************************************************
+ * SYNOPSIS:	the desktop font (.ini fontId and fontSize, else the
+ *		default one, a point smaller than the system's), the
+ *		calculation gstate, the widths and positions of the names
+ *		and details of a folder view
+ * PASS:	sysPointSize	the system font's point size
+ ***********************************************************************/
+static void
+SetUpFontAndGState(word sysPointSize)
+{
+    MemHandle buf;
+    word size, v, width, diff, x;
+    FontID id = FID_INVALID;
+    WWFixedAsDWord found;
+    word styleFound;
+
+    if (!InitFileReadStringBlock(getDesktopInitfileCategory, "fontId", &buf,
+				 0, &size)) {
+	id = GrCheckFontAvailName(FEF_BITMAPS | FEF_OUTLINES | FEF_STRING |
+				  FEF_DOWNCASE, 0, MemLock(buf));
+	MemFree(buf);
+    }
+    desktopFontID = (id == FID_INVALID) ? DESKTOP_FONT_ID : id;
+    if (InitFileReadInteger(getDesktopInitfileCategory, "fontSize", &v)) {
+	v = sysPointSize - 1;	/* a point smaller than the system's */
+    }
+    desktopFontSize = v;
+    if (GrFindNearestPointsize(desktopFontID, (dword) desktopFontSize << 16,
+			       0, &styleFound, &found) == FID_INVALID) {
+	desktopFontID = DESKTOP_FONT_ID;
+	desktopFontSize = DESKTOP_FONT_SIZE;
+    } else {
+	desktopFontSize = (word) (found >> 16);
+    }
+    calcGState = GrCreateState(0);
+    GrSetFont(calcGState, desktopFontID, MakeWWFixed(desktopFontSize));
+    v = (word) GrFontMetrics(calcGState, GFMI_HEIGHT_ROUNDED);
+    if (v < desktopFontSize + 3) {
+	v = desktopFontSize + 3;	/* at least 3 more than the size */
+    }
+    desktopFontHeight = v;
+
+    width = GrTextWidth(calcGState, widest32Filename, 0);
+    widest32FilenameWidth = width;
+    uncompressedLongTextWidth = width;
+    x = GrTextWidth(calcGState, widest83Filename, 0);
+    widest83FilenameWidth = x;
+    compressedLongTextWidth = x;
+    diff = width - x;		/* the 32 name over the 8.3 one */
+    x += 2 + TEXT_ICON_WIDTH + TEXT_ICON_HORIZ_SPACING +
+	 LONG_TEXT_HORIZ_SPACING + LONG_TEXT_HORIZ_SPACING * 2;
+    x += GrTextWidth(calcGState, widestFilesize, 0);
+    compressedFullFileDatePos = x;
+    uncompressedFullFileDatePos = x + diff;
+    /* a wide date and time: 9/28/1988 12:58:58 */
+    (void) UtilFormatDateAndTime((12 << FT_HOUR_OFFSET) |
+				 (58 << FT_MINUTE_OFFSET) | (58 / 2),
+				 ((1988 - FDAT_BASE_YEAR) << FD_YEAR_OFFSET) |
+				 (9 << FD_MONTH_OFFSET) | 28,
+				 getInfoStringBuffer);
+    x += GrTextWidth(calcGState, getInfoStringBuffer, 0);
+    x += LONG_TEXT_HORIZ_SPACING * 2;
+    compressedFullFileAttrPos = x;
+    uncompressedFullFileAttrPos = x + diff;
+    x += GrTextWidth(calcGState, widestAttr, 0);
+    compressedFullFileWidth = x;
+    uncompressedFullFileWidth = x + diff;
+    ellipsesWidth = GrTextWidth(calcGState, _TEXT("..."), 3);
+}
+
+/***********************************************************************
+ *		GetInitFileMappings
+ ***********************************************************************
+ * SYNOPSIS:	the mappings of the .ini file read into blocks:
+ *		filenameTokens, tokenPathnames, dosAssociations,
+ *		dosParameters (0 if none)
+ ***********************************************************************/
+static MemHandle
+ReadMapping(const char *key)
+{
+    MemHandle buf;
+    word size;
+
+    if (InitFileReadStringBlock(getDesktopInitfileCategory, key, &buf, 0,
+				&size)) {
+	return 0;
+    }
+    return buf;
+}
+
+static void
+GetInitFileMappings(void)
+{
+    filenameTokenMapBuffer = ReadMapping("filenameTokens");
+    tokenPathnameMapBuffer = ReadMapping("tokenPathnames");
+    dosAssociationMapBuffer = ReadMapping("dosAssociations");
+    dosParameterMapBuffer = ReadMapping("dosParameters");
+}
+
+/***********************************************************************
+ *		GetDriveButtonToolAreaDestination
+ ***********************************************************************
+ * SYNOPSIS:	where drive buttons go: the IconArea of the primary if
+ *		the drives show there, else the floating drives dialog
+ ***********************************************************************/
+static optr
+GetDriveButtonToolAreaDestination(void)
+{
+    if (@call FloatingDrivesDialog::MSG_TA_GET_DRIVE_LOCATION() ==
+	DRIVES_SHOWING) {
+	return @IconArea;
+    }
+    return @FloatingDrivesDialog;
+}
+
+/***********************************************************************
+ *		GetDriveTokenFromIniFile
+ ***********************************************************************
+ * SYNOPSIS:	the token of a drive's icon from [system] drive<x>icon
+ *		(four characters, then the manufacturer ID in hex)
+ * RETURN:	TRUE and *token if there is one
+ ***********************************************************************/
+static Boolean
+GetDriveTokenFromIniFile(byte drive, GeodeToken *token)
+{
+    char key[] = "drivexicon";
+    char buf[10];
+    word size, i;
+    dword id = 0;
+
+    key[5] = 'a' + drive;
+    if (InitFileReadStringBuffer("system", key, buf, sizeof(buf), &size) ||
+	size < sizeof(token->GT_chars) + 1) {
+	return FALSE;
+    }
+    for (i = sizeof(token->GT_chars); i < size && buf[i]; i++) {
+	char c = buf[i];
+
+	if (c >= '0' && c <= '9') {
+	    id = id * 16 + (c - '0');
+	} else if (c >= 'a' && c <= 'f') {
+	    id = id * 16 + (c - 'a' + 10);
+	} else if (c >= 'A' && c <= 'F') {
+	    id = id * 16 + (c - 'A' + 10);
+	} else {
+	    return FALSE;
+	}
+    }
+    memcpy(token->GT_chars, buf, sizeof(token->GT_chars));
+    token->GT_manufID = (ManufacturerID) id;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		CheckDriveINIOverride
+ ***********************************************************************
+ * SYNOPSIS:	a drive button given the icon of the .ini file's token,
+ *		its gstring with the drive's name written into it
+ ***********************************************************************/
+static void
+CheckDriveINIOverride(optr tool, byte drive)
+{
+    GeodeToken token;
+    MemHandle block;
+    ChunkHandle chunk;
+    word chunkSize, len;
+
+    (void) chunkSize;
+    VisMonikerWithGString *vm;
+    byte *gs;
+
+    if (!GetDriveTokenFromIniFile(drive, &token)) {
+	return;
+    }
+    block = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    if (!TokenLoadMonikerChunk(TOKEN_CHARS(token.GT_chars[0], token.GT_chars[1],
+					   token.GT_chars[2], token.GT_chars[3]), token.GT_manufID,
+			       desktopDisplayType,
+			       (VMS_ICON << VMSF_STYLE_OFFSET) | VMSF_GSTRING,
+			       block, &chunkSize, &chunk)) {
+	MemLock(block);
+	vm = LMemDerefHandles(block, chunk);
+	if (vm->VMWGS_common.VM_type & VMT_GSTRING) {
+	    vm->VMWGS_common.VM_width = 0;
+	    vm->VMWGS_height = 0;
+	    /* the drive's name drawn before the icon: a font and the text */
+	    len = 0;
+	    {
+		char name[DRIVE_NAME_MAX_LENGTH];
+		char *end = DriveGetName(drive, name, sizeof(name));
+
+		if (end) {
+		    len = end - name;
+		}
+		LMemInsertAtHandles(block, chunk, VMWGS_gString, 6 + 3 + len);
+		vm = LMemDerefHandles(block, chunk);
+		gs = (byte *) vm + VMWGS_gString;
+		gs[0] = GR_SET_FONT;
+		gs[1] = 0;				/* WBF_frac */
+		gs[2] = DRIVETOOL_LABEL_POINTSIZE & 0xff;	/* WBF_int */
+		gs[3] = DRIVETOOL_LABEL_POINTSIZE >> 8;
+		gs[4] = DRIVETOOL_LABEL_FONT & 0xff;
+		gs[5] = DRIVETOOL_LABEL_FONT >> 8;
+		gs[6] = GR_DRAW_TEXT_CP;
+		gs[7] = len & 0xff;
+		gs[8] = len >> 8;
+		memcpy(gs + 9, name, len);
+	    }
+	    MemUnlock(block);
+	    (void) @call tool::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
+		ConstructOptr(block, chunk), VUM_MANUAL);
+	} else {
+	    MemUnlock(block);
+	}
+    }
+    MemFree(block);
+}
+
+/***********************************************************************
+ *		DoIconAreaDrive
+ ***********************************************************************
+ * SYNOPSIS:	a drive button of the drive's type copied into the tool
+ *		area, its drive, icon and accelerator (the letter) set
+ ***********************************************************************/
+static void
+DoIconAreaDrive(byte drive, byte status, optr area)
+{
+    const struct {
+	byte		type;
+	ChunkHandle	icon;
+    } driveIcons[] = {
+	{ DRIVE_5_25, Floppy525Template },
+	{ DRIVE_3_5, Floppy35Template },
+	{ DRIVE_FIXED, HardDiskTemplate },
+	{ DRIVE_CD_ROM, CDRomTemplate },
+	{ DRIVE_PCMCIA, PCMCIADiskTemplate },
+	{ DRIVE_FIXED | DS_NETWORK, NetDiskTemplate },
+	{ DRIVE_RAM, RamDiskTemplate },
+	{ DRIVE_UNKNOWN, NetDiskTemplate },
+    };
+    optr template = @RemovableDiskTemplate, tool;
+    byte type = status & (DS_TYPE | DS_NETWORK | DS_MEDIA_REMOVABLE);
+    word i;
+
+    if (type != (DRIVE_FIXED | DS_MEDIA_REMOVABLE)) {
+	type &= DS_TYPE | DS_NETWORK;
+	for (i = 0; i < sizeof(driveIcons) / sizeof(driveIcons[0]); i++) {
+	    if (driveIcons[i].type == type) {
+		break;
+	    }
+	}
+	if (i == sizeof(driveIcons) / sizeof(driveIcons[0])) {
+	    EC_ERROR(UNKNOWN_DRIVE_TYPE);
+	    i--;
+	}
+	template = ConstructOptr(OptrToHandle(@Floppy525Template),
+				 driveIcons[i].icon);
+    }
+    tool = @call template::MSG_GEN_COPY_TREE(
+				OptrToHandle(area),
+				OptrToChunk(area), CCO_LAST | CCF_MARK_DIRTY);
+    @call tool::MSG_DRIVE_TOOL_SET_DRIVE(drive);
+    CheckDriveINIOverride(tool, drive);
+    if (drive < 26) {
+	/* 'A' or 'a' */
+	@call tool::MSG_GEN_SET_KBD_ACCELERATOR(
+	    ('a' + drive) | KS_PHYSICAL | KS_SHIFT, VUM_DELAYED_VIA_APP_QUEUE);
+    }
+    @call tool::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/***********************************************************************
+ *		DoTreeDrive / DoKeyboardDrive
+ ***********************************************************************
+ * SYNOPSIS:	a drive's entry in the Tree menu's list and its trigger
+ *		in the Open menu ("A:")
+ ***********************************************************************/
+static void
+DoTreeDrive(byte drive)
+{
+    optr item = @call DriveLetterButtonTemplate::MSG_GEN_COPY_TREE(
+				OptrToHandle(@TreeMenuDriveList),
+				OptrToChunk(@TreeMenuDriveList), CCO_LAST);
+
+    (void) @call item::MSG_DRIVE_LETTER_SET_DRIVE(drive, FALSE);
+    @call item::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+static void
+DoKeyboardDrive(byte drive)
+{
+    optr trigger = @call KeyboardDriveTriggerTemplate::MSG_GEN_COPY_TREE(
+				OptrToHandle(@OpenDrives),
+				OptrToChunk(@OpenDrives), CCO_LAST);
+    char name[DRIVE_NAME_MAX_LENGTH + 2];
+    char *end;
+
+    *(byte *) ObjVarAddData(trigger, ATTR_GEN_TRIGGER_ACTION_DATA,
+			    sizeof(byte)) = drive;
+    ObjMarkDirty(trigger);
+    end = DriveGetName(drive, name, sizeof(name) - 1);
+    EC_ERROR_IF(end == NULL || end == name, DRIVE_TOOL_BOUND_TO_INVALID_DRIVE);
+    if (end == NULL) {
+	end = name;
+    }
+    end[0] = ':';
+    end[1] = 0;
+    (void) @call trigger::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(name,
+						    VUM_DELAYED_VIA_APP_QUEUE);
+    @call trigger::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/***********************************************************************
+ *		DoDriveLetterCommon
+ ***********************************************************************
+ * SYNOPSIS:	a DriveLetter item for a drive in a list of the disk
+ *		dialogs
+ * RETURN:	the item's identifier; *current whether the drive is the
+ *		current directory's
+ ***********************************************************************/
+static word
+DoDriveLetterCommon(byte drive, optr list, Boolean mnemonic,
+		    Boolean *current)
+{
+    optr item = @call DriveLetterButtonTemplate::MSG_GEN_COPY_TREE(
+				OptrToHandle(list),
+				OptrToChunk(list), CCO_LAST | CCF_MARK_DIRTY);
+    word id;
+
+    id = @call item::MSG_DRIVE_LETTER_SET_DRIVE(drive, mnemonic);
+    @send item::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    *current = (DiskGetDrive(FileGetCurrentPath(NULL, 0)) == drive);
+    return id;
+}
+
+/***********************************************************************
+ *		CheckUnknownMedia
+ ***********************************************************************
+ * SYNOPSIS:	whether a drive's media is one GeoManager cannot handle
+ ***********************************************************************/
+static Boolean
+CheckUnknownMedia(byte drive)
+{
+    return DriveGetDefaultMedia(drive) == MEDIA_CUSTOM;
+}
+
+/* the current drive's identifier stored, or the first one */
+static void
+StoreCurDrive(word *cur, word id, Boolean current)
+{
+    if (current || *cur == (word) -1) {
+	*cur = id;
+    }
+}
+
+/***********************************************************************
+ *		DoFormatDrive, DoCopySrcDrive, DoCopyDestDrive,
+ *		DoRenameDrive
+ ***********************************************************************
+ * SYNOPSIS:	a drive in the lists of the Format, Copy (floppies) and
+ *		Rename dialogs
+ ***********************************************************************/
+static void
+DoFormatDrive(byte drive)
+{
+    Boolean current;
+    word id;
+
+    if (!(DriveGetExtStatus(drive) & DES_FORMATTABLE)) {
+	return;
+    }
+    id = DoDriveLetterCommon(drive, @DiskFormatSourceList, FALSE, &current);
+    StoreCurDrive(&formatCurDrive, id, current);
+}
+
+static Boolean
+IsFloppy(byte drive)
+{
+    byte type = DriveGetStatus(drive) & DS_TYPE;
+
+    return type == DRIVE_5_25 ||
+	   type == DRIVE_3_5;
+}
+
+static void
+DoCopySrcDrive(byte drive)
+{
+    Boolean current;
+    word id;
+
+    if (CheckUnknownMedia(drive) || !IsFloppy(drive)) {
+	return;
+    }
+    id = DoDriveLetterCommon(drive, @DiskCopySourceList, FALSE, &current);
+    StoreCurDrive(&copyCurDrive, id, current);
+}
+
+static void
+DoCopyDestDrive(byte drive)
+{
+    Boolean current;
+
+    if (CheckUnknownMedia(drive) || !IsFloppy(drive)) {
+	return;
+    }
+    (void) DoDriveLetterCommon(drive, @DiskCopyDestList, FALSE, &current);
+}
+
+static void
+DoRenameDrive(byte drive)
+{
+    Boolean current;
+    word id;
+
+    id = DoDriveLetterCommon(drive, @DiskRenameDriveList, FALSE, &current);
+    StoreCurDrive(&renameCurDrive, id, current);
+}
+
+/***********************************************************************
+ *		SetFormatDriveDefaults / SetCopyRenameDriveDefaults
+ ***********************************************************************
+ * SYNOPSIS:	the default drives of the disk dialogs selected, the
+ *		dialogs and their buttons enabled if there is one
+ ***********************************************************************/
+static void
+SetDriveDefault(optr list, word cur, optr button, optr box)
+{
+    if (cur != (word) -1) {
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(cur, FALSE);
+	@call button::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@call box::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@call button::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call box::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+static void
+SetFormatDriveDefaults(void)
+{
+    SetDriveDefault(@DiskFormatSourceList, formatCurDrive,
+		    @DiskFormatButton, @DiskFormatBox);
+}
+
+static void
+SetCopyRenameDriveDefaults(void)
+{
+    SetDriveDefault(@DiskCopySourceList, copyCurDrive, @DiskCopyButton,
+		    @DiskCopyBox);
+    SetDriveDefault(@DiskRenameDriveList, renameCurDrive,
+		    @DiskRenameButton, @DiskRenameBox);
+}
+
+/* the UI of a drive: its button, menus and disk dialogs */
+static void
+AddDriveUI(byte drive, byte status, optr area)
+{
+    DoIconAreaDrive(drive, status, area);
+    DoTreeDrive(drive);
+    DoKeyboardDrive(drive);
+    DoFormatDrive(drive);
+    DoCopySrcDrive(drive);
+    DoCopyDestDrive(drive);
+    DoRenameDrive(drive);
+}
+
+/***********************************************************************
+ *		GMInitDrives
+ ***********************************************************************
+ * SYNOPSIS:	the UI of every drive there is
+ ***********************************************************************/
+static void
+GMInitDrives(void)
+{
+    optr area;
+    word drive;
+    byte status;
+
+    formatCurDrive = (word) -1;
+    copyCurDrive = (word) -1;
+    renameCurDrive = (word) -1;
+    area = GetDriveButtonToolAreaDestination();
+    for (drive = 0; drive < DRIVE_MAX_DRIVES; drive++) {
+	status = DriveGetStatus(drive);	/* (IsDriveValid: 0 if none) */
+	if (!status) {
+	    continue;
+	}
+	AddDriveUI(drive, status, area);
+    }
+    SetCopyRenameDriveDefaults();
+    SetFormatDriveDefaults();
+}
+
+/***********************************************************************
+ *		GMClearDrives
+ ***********************************************************************
+ * SYNOPSIS:	the drive UI made before destroyed (GenApp lazarus)
+ ***********************************************************************/
+static void
+ClearAllChildren(optr parent)
+{
+    optr child;
+
+    while ((child = @call parent::MSG_GEN_FIND_CHILD_AT_POSITION(0))
+	   != NullOptr) {
+	@call child::MSG_GEN_DESTROY(VUM_DELAYED_VIA_APP_QUEUE, 0);
+    }
+}
+
+static void
+GMClearDrives(void)
+{
+    EventHandle ev = @record DriveToolClass::MSG_GEN_DESTROY(VUM_NOW, 0);
+
+    @call IconArea::MSG_GEN_SEND_TO_CHILDREN(ev);
+    ClearAllChildren(@FloatingDrivesDialog);
+    ClearAllChildren(@TreeMenuDriveList);
+    ClearAllChildren(@OpenDrives);
+    ClearAllChildren(@DiskFormatSourceList);
+    ClearAllChildren(@DiskCopySourceList);
+    ClearAllChildren(@DiskCopyDestList);
+    ClearAllChildren(@DiskRenameDriveList);
+}
+
+/***********************************************************************
+ *		GetSystemPathnames
+ ***********************************************************************
+ * SYNOPSIS:	the system disk; its drive selected in the Tree menu
+ ***********************************************************************/
+static void
+GetSystemPathnames(void)
+{
+    word drive;
+
+    geosDiskHandle = SysGetInfo(SGIT_SYSTEM_DISK);
+    drive = DiskGetDrive(geosDiskHandle);
+    @call TreeMenuDriveList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	(DriveGetDefaultMedia(drive) << 8) | drive, FALSE);
+}
+
+/***********************************************************************
+ *		DoPreSuperClassStartup
+ ***********************************************************************
+ * SYNOPSIS:	what is set up before the superclass opens the
+ *		application: the variables, tokens, small screens, the
+ *		.ini settings, the display type, the font, the drive
+ *		options, the file system notifications and the drives
+ ***********************************************************************/
+static void
+DoPreSuperClassStartup(void)
+{
+    DisplayScheme scheme;
+
+    InitGlobalVariables();
+    SetUpDesktopMonikers();
+    MakeSmallScreenChanges();
+    DisableDosLaunchersViaIniFile();
+    DisableTokenLaunching();
+    SetFolderBackColor();
+    @call Desktop::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+    desktopDisplayType = scheme.DS_displayType;
+    SetUpFontAndGState(scheme.DS_pointSize);
+    if (startFromScratch) {
+	word loc;
+
+	@call OptionsDrivesList::MSG_META_LOAD_OPTIONS();
+	loc = @call OptionsDrivesList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	@call FloatingDrivesDialog::MSG_TA_SET_DRIVE_LOCATION(
+					(DriveButtonLocations) loc);
+    }
+    GetInitFileMappings();
+    GMClearDrives();
+    (void) GCNListAdd(ConstructOptr(GeodeGetProcessHandle(), 0),
+		      MANUFACTURER_ID_GEOWORKS, GCNSLT_FILE_SYSTEM);
+    GMInitDrives();
+    GetSystemPathnames();
+}
+
+/***********************************************************************
+ *		DesktopOpenApplication	MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	the collapsed branches of the tree from the state (or a
+ *		new buffer), the startup, the superclass, the token, the
+ *		floating drives, the display changes and the first
+ *		folder (the application directory)
+ ***********************************************************************/
+@extern method DesktopClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    MemHandle buf;
+    word size;
+    optr folder;
+    word error;
+
+    InitFolderCachingVars();
+    willBeDetaching = FALSE;
+    forceQuit = FALSE;
+    FileSetStandardPath(SP_TOP);
+    if (extraState == 0) {
+	collapsedBranchBuffer = 0;
+	collapsedBranchBufSize = INIT_NUM_COLLAPSED_BRANCH_BUFFER_ENTRIES *
+				 sizeof(CollapsedBranchEntry);
+	buf = MemAlloc(collapsedBranchBufSize, HF_DYNAMIC | HF_SHARABLE,
+		       HAF_ZERO_INIT);
+    } else {
+	size = (word) MemGetInfo(extraState, MGIT_SIZE);
+	size -= size % sizeof(CollapsedBranchEntry);
+	collapsedBranchBufSize = size;
+	buf = MemAlloc(size, HF_DYNAMIC | HF_SHARABLE, HAF_LOCK);
+	if (buf) {
+	    memcpy(MemDeref(buf), MemLock(extraState), size);
+	    MemUnlock(extraState);
+	    MemUnlock(buf);
+	}
+    }
+    if (buf) {
+	collapsedBranchBuffer = buf;
+    } else {
+	forceQuit = TRUE;
+    }
+    DoPreSuperClassStartup();
+    @callsuper();
+    @call Desktop::MSG_GEN_APPLICATION_INSTALL_TOKEN();
+    if (@call FloatingDrivesDialog::MSG_TA_GET_DRIVE_LOCATION() ==
+	DRIVES_FLOATING) {
+	@call FloatingDrivesDialog::MSG_GEN_INTERACTION_INITIATE();
+    }
+    (void) @call Desktop::MSG_META_GCN_LIST_ADD(
+				ConstructOptr(GeodeGetProcessHandle(), 0),
+				GAGCNLT_APP_TARGET_NOTIFY_DISPLAY_CHANGE,
+				MANUFACTURER_ID_GEOWORKS);
+    if (startFromScratch) {
+	(void) CreateMaxFolderWindow(_TEXT(""), SP_APPLICATION, &folder,
+				     &error);
+    }
+    if (forceQuit) {
+	@send, forceQueue Desktop::MSG_META_QUIT();
+    }
+}
+
+/***********************************************************************
+ *		DesktopDriveChangeNotify	MSG_NOTIFY_DRIVE_CHANGE
+ ***********************************************************************
+ * SYNOPSIS:	a drive created or destroyed: its UI destroyed (and made
+ *		again for a new one), the default drives of the dialogs
+ *		kept, the windows of a gone drive closed
+ ***********************************************************************/
+static void
+DestroyObject(optr obj)
+{
+    if (obj) {
+	@call obj::MSG_GEN_DESTROY(VUM_DELAYED_VIA_APP_QUEUE, 0);
+    }
+}
+
+static void
+SetNeg1IfEmpty(optr list, word *cur)
+{
+    if (@call list::MSG_GEN_COUNT_CHILDREN() == 0) {
+	*cur = (word) -1;
+    }
+}
+
+@extern method DesktopClass, MSG_NOTIFY_DRIVE_CHANGE
+{
+    word n;
+    optr child;
+    byte drive = (byte) driveNum;
+    byte *data;
+
+    if (type != GCNDCNT_DESTROYED && type != GCNDCNT_CREATED) {
+	return;
+    }
+    DestroyObject(@call IconArea::MSG_TA_FIND_DRIVE(0, drive));
+    DestroyObject(@call FloatingDrivesDialog::MSG_TA_FIND_DRIVE(0, drive));
+    DestroyObject(@call TreeMenuDriveList::MSG_DRIVE_LIST_GET_DRIVE_OPTR(
+								drive));
+    for (n = 0;
+	 (child = @call OpenDrives::MSG_GEN_FIND_CHILD_AT_POSITION(n))
+	 != NullOptr; n++) {
+	data = ObjVarFindData(child, ATTR_GEN_TRIGGER_ACTION_DATA);
+	EC_ERROR_IF(data == NULL, DESKTOP_FATAL_ERROR);
+	if (data && *data == drive) {
+	    DestroyObject(child);
+	    break;
+	}
+    }
+    DestroyObject(@call DiskFormatSourceList::MSG_DRIVE_LIST_GET_DRIVE_OPTR(
+								drive));
+    DestroyObject(@call DiskCopySourceList::MSG_DRIVE_LIST_GET_DRIVE_OPTR(
+								drive));
+    DestroyObject(@call DiskCopyDestList::MSG_DRIVE_LIST_GET_DRIVE_OPTR(
+								drive));
+    DestroyObject(@call DiskRenameDriveList::MSG_DRIVE_LIST_GET_DRIVE_OPTR(
+								drive));
+    if (type == GCNDCNT_DESTROYED) {
+	FileLinkingRemoved();
+	SendToTreeAndBroadcast(@record null::MSG_CLOSE_IF_DRIVE(drive), 0);
+	SetNeg1IfEmpty(@DiskRenameDriveList, &renameCurDrive);
+	SetNeg1IfEmpty(@DiskCopySourceList, &copyCurDrive);
+	SetNeg1IfEmpty(@DiskFormatSourceList, &formatCurDrive);
+    } else {
+	FileLinkingEstablished();
+	if (@call Desktop::MSG_GEN_APPLICATION_GET_STATE() & AS_DETACHING) {
+	    return;
+	}
+	renameCurDrive =
+	    @call DiskRenameDriveList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	copyCurDrive =
+	    @call DiskCopySourceList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	formatCurDrive =
+	    @call DiskFormatSourceList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	AddDriveUI(drive, DriveGetStatus(drive),
+		   GetDriveButtonToolAreaDestination());
+    }
+    SetCopyRenameDriveDefaults();
+    SetFormatDriveDefaults();
+}
+
+/***********************************************************************
+ *		DesktopRemovingDisk	MSG_META_REMOVING_DISK
+ ***********************************************************************
+ * SYNOPSIS:	the tools rebuilt if their libraries were on the disk
+ ***********************************************************************/
+@extern method DesktopClass, MSG_META_REMOVING_DISK
+{
+    @send ToolGroup::MSG_TM_REBUILD_IF_ON_DISK(disk);
+    @callsuper();
+}
