@@ -242,6 +242,11 @@ typedef WordFlags KeyboardShortcut;
 #define KS_CTRL 	0x2000	/* TRUE: <CTRL> must be pressed	    */
 #define KS_SHIFT 	0x1000	/* TRUE: <SHIFT> must be pressed    */
 #define KS_CHAR_MASK     0x0fff
+/* KeyboardShortcut <physical, alt, ctrl, shift, charSet, char> as a .ui
+ * file writes it (uic -g): the record's fields in their places */
+#define GOC_KeyboardShortcut(p, a, c, s, set, ch) \
+	((KeyboardShortcut) (((p) << 15) | ((a) << 14) | ((c) << 13) | \
+			     ((s) << 12) | (((set) & 0x0f) << 8) | ((ch) & 0xff)))
 
 #ifdef DO_DBCS
 #define KS_CHAR_SET_PRINTABLE	0

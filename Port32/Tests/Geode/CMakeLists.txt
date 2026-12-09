@@ -79,6 +79,13 @@ if(TARGET geode_draw)
                       ${CMAKE_BINARY_DIR}/Appl/GeoDraw/goc/draw32)
   add_dependencies(geode_gdtest geode_draw)
 endif()
+# the driver of app.geomanager, as gdtest GeoDraw's
+if(TARGET geode_manager)
+  geos_geode(gmtest GP gmtest.gp GOC gmtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/FileMgrs2/CommonDesktop
+                      ${CMAKE_BINARY_DIR}/Appl/FileMgrs2/GeoManager/goc/manager32)
+  add_dependencies(geode_gmtest geode_manager)
+endif()
 # the application of runtree.boot, started beside GeoCalc from the run tree
 geos_geode(rtcheck GP rtcheck.gp GOC rtcheck.goc)
 # the ink database of the pen library in a VM file

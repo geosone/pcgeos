@@ -1,0 +1,42 @@
+# GeoManager, the file manager (manager.app), in C beside the asm: the
+# code is CommonDesktop's (shared with the other file managers of
+# FileMgrs2), with GMGR as local.mk; the monikers of CommonGM.  One .goc
+# per asm file of the modules of the 16-bit build (its Makefile's
+# MODULES); each module's manager (<module>Manager.goc) has the
+# @classdecl lines of its classes.  manager32.gp has the parameters; the
+# 16-bit build keeps manager.gp.  Port32/ABI.md 13bw.
+if(NOT GEOS_BUILD_GEODES)
+  return()
+endif()
+
+set(_cd ${CMAKE_CURRENT_SOURCE_DIR}/../CommonDesktop)
+set(_gm ${CMAKE_CURRENT_SOURCE_DIR}/../CommonGM)
+
+# The UI (CUI/cuiMain.ui and the files it includes), uic -g with GMGR.
+geos_uic(managerObjs ${_cd}/CUI/cuiMain.ui
+         PROLOG ${_cd}/cdesktopUIClasses.goh
+         INCLUDES ${_gm}/CUI ${_gm} ${_cd}/CUI ${_cd}
+         DEFINITIONS GMGR)
+
+set(_manager_goc
+    ${_cd}/CMain/cmainManager.goc
+    ${_cd}/CDeskDisplay/cdeskdisplayManager.goc
+    ${_cd}/CDeskVis/cdeskvisManager.goc
+    ${_cd}/CFolder/cfolderManager.goc
+    ${_cd}/CLauncher/cwFileSelectorClass.goc
+    ${_cd}/CShObj/cshobjManager.goc
+    ${_cd}/CTool/ctoolManager.goc
+    ${_cd}/CTree/ctreeManager.goc
+    ${_cd}/CUtil/cutilManager.goc
+    ${_cd}/CUtil/cutilCommon.goc
+    ${_cd}/CUtil/cutilUtil.goc
+    ${_cd}/CUtil/cutilError.goc
+    ${_cd}/CView/cviewManager.goc)
+
+geos_geode(manager TREE SYSTEM/SYSAPPL GP manager32.gp REV geomanager.rev
+           GOC ${_manager_goc} ${managerObjs_UI_GOC}
+           GOC_DEPENDS ${managerObjs_UI_GOH}
+                       ${_cd}/cdesktopInt.goh ${_cd}/cdesktopClasses.goh
+                       ${_cd}/cdesktopGlobal.goh ${_cd}/cdesktopProto.goh
+                       ${_cd}/cdesktopUIClasses.goh
+           INCLUDES ${_cd} ${managerObjs_UI_DIR})

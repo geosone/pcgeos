@@ -35,6 +35,11 @@ typedef struct {
     word        CAH_offset;
 } ChunkArrayHeader;
 
+/* ChunkArrayHeader <count, elementSize, curOffset, offset> as a .ui
+ * file writes it (uic -g) */
+#define GOC_ChunkArrayHeader(count, size, cur, off) \
+	{(count), (size), (cur), (off)}
+
 #define EA_FREE_LIST_TERMINATOR CA_NULL_ELEMENT
 
 typedef struct {

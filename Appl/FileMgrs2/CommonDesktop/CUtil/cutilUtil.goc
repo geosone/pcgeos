@@ -1,0 +1,838 @@
+/*
+ * cutilUtil.goc -- the folder windows of GeoManager (cutilUtil.asm):
+ * creating them from the templates, the table of the open folders
+ * (folderTrackingTable), closing the oldest, marking them for update
+ * after a file operation, sending them all a message; disk info and a
+ * few more routines used all over.  Port32/ABI.md 13bw.
+ */
+@include "cdesktopInt.goh"
+@include "managerObjs.goh"
+
+/***********************************************************************
+ *		UtilAddToFileChangeList, UtilRemoveFromFileChangeList
+ ***********************************************************************
+ * SYNOPSIS:	an object on (off) the system's file change list and the
+ *		application's active list (to come off the first on
+ *		detach)
+ ***********************************************************************/
+static void
+FileChangeListCommon(optr obj, Message msg)
+{
+    GCNListParams p;
+
+    p.GCNLP_ID.GCNLT_manuf = MANUFACTURER_ID_GEOWORKS;
+    p.GCNLP_ID.GCNLT_type = MGCNLT_ACTIVE_LIST | GCNLTF_SAVE_TO_STATE;
+    p.GCNLP_optr = obj;
+    CObjMessageP(MF_CALL | MF_STACK, GeodeGetAppObject(0), msg,
+		 &p, sizeof(p), NULL, 0);
+}
+
+void
+UtilAddToFileChangeList(optr obj)
+{
+    GCNListAdd(obj, MANUFACTURER_ID_GEOWORKS, GCNSLT_FILE_SYSTEM);
+    FileChangeListCommon(obj, MSG_META_GCN_LIST_ADD);
+}
+
+void
+UtilRemoveFromFileChangeList(optr obj)
+{
+    GCNListRemove(obj, MANUFACTURER_ID_GEOWORKS, GCNSLT_FILE_SYSTEM);
+    FileChangeListCommon(obj, MSG_META_GCN_LIST_REMOVE);
+}
+
+/***********************************************************************
+ *		CheckQuickTransferType
+ ***********************************************************************
+ * SYNOPSIS:	whether the quick transfer item has files (CIF_FILES)
+ * RETURN:	TRUE (the asm's carry) if it has not; else *feedback the
+ *		feedback data and *remote the remote flag of the format
+ ***********************************************************************/
+Boolean
+CheckQuickTransferType(word *feedback, word *remote)
+{
+    ClipboardQueryArgs query;
+    ClipboardRequestArgs req;
+    Boolean none = TRUE;
+
+    ClipboardQueryItem(CIF_QUICK, &query);
+    req.CRA_extra1 = 0;
+    req.CRA_extra2 = 0;
+    if (query.CQA_numFormats) {
+	ClipboardRequestItemFormat(FormatIDFromManufacturerAndType(
+				      MANUFACTURER_ID_GEOWORKS, CIF_FILES),
+				   query.CQA_header, &req);
+	none = (req.CRA_data == 0);
+    }
+    ClipboardDoneWithItem(query.CQA_header);
+    *feedback = req.CRA_extra1;
+    *remote = req.CRA_extra2;
+    return none;
+}
+
+/***********************************************************************
+ *		CompareDiskHandles
+ ***********************************************************************
+ * SYNOPSIS:	whether two disks are "the same" for a quick transfer
+ *		(a move, not a copy): the same disk, two standard paths,
+ *		or a standard path and the system disk
+ * RETURN:	TRUE if the same (the asm's Z)
+ ***********************************************************************/
+Boolean
+CompareDiskHandles(DiskHandle disk1, DiskHandle disk2)
+{
+    if (!(disk1 & DISK_IS_STD_PATH_MASK)) {
+	DiskHandle t = disk1;
+
+	disk1 = disk2;
+	disk2 = t;
+	if (!(disk1 & DISK_IS_STD_PATH_MASK)) {
+	    return disk1 == disk2;
+	}
+    }
+    /* disk1 a standard path */
+    return (disk2 & DISK_IS_STD_PATH_MASK) || disk2 == geosDiskHandle;
+}
+
+/***********************************************************************
+ *		GetDCMaxState
+ ***********************************************************************
+ * SYNOPSIS:	whether the folder windows are full-sized (maximized)
+ ***********************************************************************/
+static Boolean
+GetDCMaxState(void)
+{
+    return @call FileSystemDisplayGroup::
+				MSG_GEN_DISPLAY_GROUP_GET_FULL_SIZED();
+}
+
+/***********************************************************************
+ *		MaximizeWindow
+ ***********************************************************************
+ * SYNOPSIS:	a new folder window full-sized, not overlapping (the
+ *		callback of CreateMaxFolderWindow)
+ ***********************************************************************/
+static void
+MaximizeWindow(optr folder, optr window)
+{
+    EventHandle ev;
+
+    (void) folder;
+    ev = @record GenDisplayGroupClass::MSG_GEN_DISPLAY_GROUP_SET_FULL_SIZED();
+    @call window::MSG_GEN_CALL_PARENT(ev);
+}
+
+/***********************************************************************
+ *		UpdateWindowLRUStatus
+ ***********************************************************************
+ * SYNOPSIS:	a Folder or Tree window (GenDisplay) the most recently
+ *		used
+ ***********************************************************************/
+void
+UpdateWindowLRUStatus(optr display)
+{
+    windowUsageCount++;
+    @call display::MSG_DESKDISPLAY_SET_USAGE(windowUsageCount);
+}
+
+/***********************************************************************
+ *		CloseOldestWindowIfPossible
+ ***********************************************************************
+ * SYNOPSIS:	close the oldest Folder or Tree window if there are more
+ *		than lruNumber
+ ***********************************************************************/
+void
+CloseOldestWindowIfPossible(void)
+{
+    word count = @call FileSystemDisplayGroup::MSG_GEN_COUNT_CHILDREN();
+
+    if ((byte) count <= lruNumber) {
+	return;
+    }
+    oldestUsage = 0xffff;
+    oldestWindow = NullOptr;
+    closableCount = 0;
+    if (!@call FileSystemDisplayGroup::MSG_DESKDG_CLOSE_OLDEST_CHECK()) {
+	return;
+    }
+    if (OptrToHandle(oldestWindow)) {
+	@call oldestWindow::MSG_GEN_DISPLAY_CLOSE();
+    }
+}
+
+/***********************************************************************
+ *		CloseOldestWindow
+ ***********************************************************************
+ * SYNOPSIS:	close the oldest folder window, but not that of the
+ *		folder newest (its object block)
+ * RETURN:	TRUE (the asm's carry) if none was closed
+ ***********************************************************************/
+Boolean
+CloseOldestWindow(MemHandle newest)
+{
+    optr folder;
+
+    oldestUsage = 0xffff;
+    oldestWindow = NullOptr;
+    closableCount = 0;
+    @call FileSystemDisplayGroup::MSG_DESKDG_CLOSE_OLDEST();
+    if (!OptrToHandle(oldestWindow)) {
+	return TRUE;
+    }
+    folder = @call ConstructOptr(OptrToHandle(oldestWindow),
+				 FOLDER_VIEW_OFFSET)::MSG_GEN_VIEW_GET_CONTENT();
+    if (OptrToHandle(folder) == newest) {
+	return TRUE;
+    }
+    @call folder::MSG_FOLDER_CLOSE();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CheckMaxNumFiles
+ ***********************************************************************
+ * SYNOPSIS:	close the oldest folder windows (not that of the folder
+ *		newest) until the files shown are no more than
+ *		maxNumFiles
+ ***********************************************************************/
+static void
+CheckMaxNumFiles(MemHandle newest)
+{
+    do {
+	if (CloseOldestWindow(newest)) {
+	    return;
+	}
+    } while ((sword) maxNumFiles < (sword) numFiles);
+}
+
+/***********************************************************************
+ *		FindFolderWindow
+ ***********************************************************************
+ * SYNOPSIS:	the open folder of a path
+ * RETURN:	TRUE (the asm's carry) if found or an error: *folderBlock
+ *		the folder's block (0: the path is not there)
+ *		*actual the actual path of path (ShellFreePathBuffer it)
+ ***********************************************************************/
+Boolean
+FindFolderWindow(const TCHAR *path, DiskHandle disk,
+		 MemHandle *folderBlock, PathBuffer **actual)
+{
+    PathBuffer *pb = ShellAllocPathBuffer();
+    TCHAR *buf = pb->PB_path;
+    DiskHandle actualDisk;
+    word i;
+
+    *actual = pb;
+    actualDisk = FileConstructActualPath(&buf, sizeof(PathName), disk,
+					 path, FALSE);
+    if (!actualDisk) {
+	*folderBlock = 0;
+	return TRUE;
+    }
+    for (i = 0; i < MAX_NUM_FOLDER_WINDOWS; i++) {
+	optr f = folderTrackingTable[i].FTE_folder;
+	Boolean differ, notSubdir;
+
+	if (!OptrToHandle(f)) {
+	    continue;
+	}
+	differ = @call f::MSG_FOLDER_CHECK_PATH(actualDisk, pb->PB_path,
+						 &notSubdir);
+	if (!differ) {
+	    *folderBlock = OptrToHandle(f);
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CheckFolderWindow
+ ***********************************************************************
+ * SYNOPSIS:	whether another folder window may be opened for a path:
+ *		one open already for it is brought to the front; too many
+ *		open: the oldest closed, or an error
+ * RETURN:	TRUE (the asm's carry) if no window may be created: *error
+ *		0 if one was brought to the front, else the error
+ *		(reported)
+ ***********************************************************************/
+static Boolean
+CheckFolderWindow(const TCHAR *path, DiskHandle disk, word *error)
+{
+    MemHandle found;
+    PathBuffer *actual;
+    Boolean noCreate = TRUE;
+    word max;
+
+    *error = 0;
+    if (FindFolderWindow(path, disk, &found, &actual)) {
+	if (found) {
+	    @call FolderObjectOf(found)::MSG_FOLDER_BRING_TO_FRONT();
+	    goto done;
+	}
+	/* the path is not there: a link whose target is gone, unless
+	 * it is a standard path not there locally (with a tail) */
+	{
+	    const TCHAR *tail = path;
+	    DiskHandle sp = FileParseStandardPath(disk, &tail);
+
+	    if (!(sp & DISK_IS_STD_PATH_MASK) || *tail) {
+		*error = ERROR_LINK_TARGET_GONE;
+		DesktopOKError(*error);
+		goto done;
+	    }
+	}
+    }
+    max = lruNumber;
+    if (displayIsMaximized) {
+	max = maxNumFolderWindows;
+    }
+    if ((sword) numFolderWindows < (sword) max ||
+	!CloseOldestWindow(0)) {
+	noCreate = FALSE;
+	goto done;
+    }
+    *error = ERROR_TOO_MANY_FOLDER_WINDOWS;
+    if (doingMultiFileLaunch) {
+	if (tooManyFoldersReported) {
+	    goto done;
+	}
+	tooManyFoldersReported = TRUE;
+    }
+    DesktopOKError(*error);
+done:
+    ShellFreePathBuffer(actual);
+    return noCreate;
+}
+
+/***********************************************************************
+ *		SaveNewFolder
+ ***********************************************************************
+ * SYNOPSIS:	a new folder into the table of the open folders
+ ***********************************************************************/
+void
+SaveNewFolder(optr folder)
+{
+    word i;
+
+    for (i = 0; OptrToHandle(folderTrackingTable[i].FTE_folder); i++) {
+	EC_ERROR_IF(i + 1 >= MAX_NUM_FOLDER_WINDOWS,
+		    FOLDER_TRACKING_TABLE_FULL);
+    }
+    numFolderWindows++;
+    folderTrackingTable[i].FTE_folder = folder;
+    folderTrackingTable[i].FTE_state = 0;
+}
+
+/***********************************************************************
+ *		CreateFolderWindowCommon
+ ***********************************************************************
+ * SYNOPSIS:	a new folder window for a path: the templates duplicated,
+ *		the folder set to the path and scanned, the window up
+ * PASS:	callback	NULL or done with the new folder and window
+ *				before the window is usable
+ * RETURN:	TRUE (the asm's carry) if no window was created: *error 0
+ *		if one open already was brought to the front, else the
+ *		error (NIL: the folder could not be set up)
+ *		*folder the new folder object
+ ***********************************************************************/
+static Boolean
+CreateFolderWindowCommon(const TCHAR *path, DiskHandle disk,
+			 void (*callback)(optr folder, optr window),
+			 optr *folder, word *error)
+{
+    MemHandle folderBlock = 0, windowBlock;
+    optr fo, win;
+    Boolean notCreated;
+    FolderObjectStates state;
+
+    ShowHourglass();
+    notCreated = CheckFolderWindow(path, disk, error);
+    if (notCreated) {
+	goto exit;
+    }
+    folderBlock = ObjDuplicateResource(OptrToHandle(@FolderObject), 0, -1);
+    windowBlock = ObjDuplicateResource(OptrToHandle(@FolderWindow), 0, -1);
+    fo = FolderObjectOf(folderBlock);
+    win = FolderWindowOf(windowBlock);
+    /* the view shows the folder; the window's block sends to it */
+    @call FolderViewOf(windowBlock)::MSG_GEN_VIEW_SET_CONTENT(fo);
+    @call FolderViewOf(windowBlock)::MSG_META_SET_OBJ_BLOCK_OUTPUT(fo);
+    @call FileSystemDisplayGroup::MSG_GEN_ADD_CHILD(win,
+					CCF_MARK_DIRTY | CCO_LAST);
+    @call fo::MSG_INIT(windowBlock, disk);
+    SaveNewFolder(fo);
+    (void) @call fo::MSG_FOLDER_SET_PATH(path, disk);
+    @call fo::MSG_SCAN(path);
+    if (callback) {
+	callback(fo, win);
+    }
+    @call win::MSG_GEN_SET_USABLE(VUM_NOW);	/* (also brings it up) */
+    @call fo::MSG_FOLDER_SET_PRIMARY_MONIKER();
+    state = @call fo::MSG_FOLDER_GET_STATE();
+    if (state & FOS_BOGUS) {
+	/* to be closed for an error: not brought up */
+	@send, forceQueue fo::MSG_CLOSE_FOR_BAD_CREATE();
+	notCreated = TRUE;
+	*error = NIL;
+    } else {
+	Boolean maximized = GetDCMaxState();
+
+	@call win::MSG_DESKDISPLAY_SET_OPEN_STATE(maximized);
+	UpdateWindowLRUStatus(win);
+	if (maximized) {
+	    CloseOldestWindowIfPossible();
+	}
+	*error = 0;
+    }
+exit:
+    /* more files than allowed: the oldest windows closed */
+    if (maxNumFiles && (sword) maxNumFiles < (sword) numFiles) {
+	CheckMaxNumFiles(folderBlock);
+    }
+    *folder = folderBlock ? fo : NullOptr;
+    HideHourglass();
+    return notCreated;
+}
+
+/***********************************************************************
+ *		CreateNewFolderWindow, CreateMaxFolderWindow
+ ***********************************************************************
+ * SYNOPSIS:	a new folder window for a path (CreateFolderWindowCommon);
+ *		full-sized for CreateMaxFolderWindow
+ ***********************************************************************/
+Boolean
+CreateNewFolderWindow(const TCHAR *path, DiskHandle disk, optr *folder,
+		      word *error)
+{
+    return CreateFolderWindowCommon(path, disk, NULL, folder, error);
+}
+
+Boolean
+CreateMaxFolderWindow(const TCHAR *path, DiskHandle disk, optr *folder,
+		      word *error)
+{
+    return CreateFolderWindowCommon(path, disk, MaximizeWindow, folder,
+				    error);
+}
+
+/***********************************************************************
+ *		InitForWindowUpdate
+ ***********************************************************************
+ * SYNOPSIS:	ready for MarkWindowForUpdate and UpdateMarkedWindows
+ ***********************************************************************/
+void
+InitForWindowUpdate(void)
+{
+    updateSrcDiskHandle = 0;
+    updateDestDiskHandle = 0;
+    updateSrcDiskOpened = FALSE;
+    updateDestDiskOpened = FALSE;
+}
+
+/***********************************************************************
+ *		MarkFoldersCommon
+ ***********************************************************************
+ * SYNOPSIS:	mark the folders open to a path (FolderTrackingEntryState
+ *		mark): for FTES_CLOSE also those in its subdirectories;
+ *		FTES_SUSPEND suspends at once
+ ***********************************************************************/
+static void
+MarkFoldersCommon(FolderTrackingEntryState mark, const TCHAR *path,
+		  DiskHandle disk)
+{
+    PathBuffer *pb = ShellAllocPathBuffer();
+    TCHAR *buf = pb->PB_path;
+    DiskHandle actualDisk;
+    word i;
+
+    actualDisk = FileConstructActualPath(&buf, sizeof(PathName), disk,
+					 path, FALSE);
+    if (!actualDisk) {
+	goto exit;
+    }
+    for (i = 0; i < MAX_NUM_FOLDER_WINDOWS; i++) {
+	optr f = folderTrackingTable[i].FTE_folder;
+	Boolean notSubdir;
+
+	if (!OptrToHandle(f)) {
+	    continue;
+	}
+	if (@call f::MSG_FOLDER_CHECK_PATH(actualDisk, pb->PB_path,
+					    &notSubdir)) {
+	    /* different: only a subdirectory to close counts */
+	    if (!(mark & FTES_CLOSE) || notSubdir) {
+		continue;
+	    }
+	}
+	if (mark & (FTES_SUSPEND | FTES_UNSUSPEND)) {
+	    EC_ERROR_IF(!(mark & FTES_SUSPEND), DESKTOP_FATAL_ERROR);
+	    if (!(folderTrackingTable[i].FTE_state & FTES_SUSPEND)) {
+		folderTrackingTable[i].FTE_state |= FTES_SUSPEND;
+		@call f::MSG_META_SUSPEND();
+	    }
+	    break;
+	}
+	folderTrackingTable[i].FTE_state |= mark;
+	if (mark & (FTES_RESCAN | FTES_REDRAW)) {
+	    break;			/* only one window */
+	}
+    }
+exit:
+    ShellFreePathBuffer(pb);
+}
+
+/***********************************************************************
+ *		GreySourceFile
+ ***********************************************************************
+ * SYNOPSIS:	the icon of the file just done greyed in the folder of
+ *		the source path, to show the progress of an operation
+ ***********************************************************************/
+static void
+GreySourceFile(const TCHAR *name, const TCHAR *path, DiskHandle disk)
+{
+    PathBuffer *pb = ShellAllocPathBuffer();
+    TCHAR *buf = pb->PB_path;
+    DiskHandle actualDisk;
+    word i;
+
+    actualDisk = FileConstructActualPath(&buf, sizeof(PathName), disk,
+					 path, FALSE);
+    for (i = 0; i < MAX_NUM_FOLDER_WINDOWS; i++) {
+	optr f = folderTrackingTable[i].FTE_folder;
+	Boolean notSubdir;
+
+	if (OptrToHandle(f) &&
+	    !@call f::MSG_FOLDER_CHECK_PATH(actualDisk, pb->PB_path,
+					     &notSubdir)) {
+	    @call f::MSG_GREY_FILE(name);
+	    break;
+	}
+    }
+    ShellFreePathBuffer(pb);
+}
+
+/***********************************************************************
+ *		MarkWindowForUpdate
+ ***********************************************************************
+ * SYNOPSIS:	mark the folder windows a file operation changes, for
+ *		UpdateMarkedWindows (FolderWindowUpdateFlags flags)
+ * PASS:	fqt	the FileQuickTransfer block (FWUF_DS_IS_FQT_BLOCK)
+ *		src	the FileOperationInfoEntry (its name) or the name of
+ *			the file done (FWUF_CUR_DIR_HOLDS_SOURCE)
+ *		the destination in the current directory
+ ***********************************************************************/
+void
+MarkWindowForUpdate(FolderWindowUpdateFlags flags,
+		    const FileQuickTransferHeader *fqt, const TCHAR *src)
+{
+    PathName updatePath;
+    const TCHAR *path;
+    DiskHandle disk;
+    word i;
+
+    if (flags & FWUF_DS_IS_FQT_BLOCK) {
+	path = fqt->FQTH_pathname;
+	disk = fqt->FQTH_diskHandle;
+    } else if (flags & FWUF_CUR_DIR_HOLDS_SOURCE) {
+	disk = FileGetCurrentPath(updatePath, sizeof(updatePath));
+	path = updatePath;
+    } else {
+	EC_ERROR(DESKTOP_FATAL_ERROR);
+	return;
+    }
+    updateSrcDiskHandle = disk;
+    if (flags & FWUF_REDRAW_SOURCE) {
+	MarkFoldersCommon(FTES_REDRAW, path, disk);
+    }
+    /* (closing the source: by file change notification) */
+    if ((flags & FWUF_GREY_SOURCE_FILE) && !(flags & FWUF_REDRAW_SOURCE)) {
+	/* (the asm's dx, the name, was the mark of FWUF_REDRAW_SOURCE
+	 * by then: a copy greys nothing) */
+	GreySourceFile(src, path, disk);
+    }
+    if (!(flags & FWUF_UNSUSPEND)) {
+	if (!(flags & (FWUF_CLOSE_DEST | FWUF_SUSPEND))) {
+	    return;
+	}
+	EC_ERROR_IF(!(flags & FWUF_CUR_DIR_HOLDS_DEST), DESKTOP_FATAL_ERROR);
+	disk = FileGetCurrentPath(updatePath, sizeof(updatePath));
+	updateDestDiskHandle = disk;
+	if (flags & FWUF_CLOSE_DEST) {
+	    MarkFoldersCommon(FTES_CLOSE, updatePath, disk);
+	}
+	/* (nothing to suspend) */
+    }
+    /* the suspended folders unsuspended */
+    for (i = 0; i < MAX_NUM_FOLDER_WINDOWS; i++) {
+	FolderTrackingEntry *e = &folderTrackingTable[i];
+
+	if (OptrToHandle(e->FTE_folder) && (e->FTE_state & FTES_SUSPEND)) {
+	    e->FTE_state &= ~FTES_SUSPEND;
+	    @send, forceQueue e->FTE_folder::MSG_META_UNSUSPEND();
+	}
+    }
+}
+
+void
+SuspendFolders(const FileQuickTransferHeader *fqt)
+{
+    MarkWindowForUpdate(SUSPEND_UPDATE_STRATEGY, fqt, NULL);
+}
+
+void
+UnsuspendFolders(const FileQuickTransferHeader *fqt)
+{
+    MarkWindowForUpdate(UNSUSPEND_UPDATE_STRATEGY, fqt, NULL);
+}
+
+/***********************************************************************
+ *		SetExtraUpdateVars
+ ***********************************************************************
+ * SYNOPSIS:	note whether a folder to be updated covers the source and
+ *		destination disks (else UpdateMarkedWindows's callers
+ *		update their free space themselves)
+ ***********************************************************************/
+static void
+SetExtraUpdateVars(optr folder, FolderTrackingEntryState state)
+{
+    DiskInfoStruct dis;
+    DiskHandle disk = @call folder::MSG_GET_DISK_INFO(&dis);
+
+    if (state & FTES_CLOSE) {
+	return;
+    }
+    if (state & FTES_RESCAN) {
+	if (disk == updateSrcDiskHandle) {
+	    updateSrcDiskHandle = 0;
+	}
+	if (disk == updateDestDiskHandle) {
+	    updateDestDiskHandle = 0;
+	}
+    }
+    if (disk == updateSrcDiskHandle) {
+	updateSrcDiskOpened = TRUE;
+    }
+    if (disk == updateDestDiskHandle) {
+	updateDestDiskOpened = TRUE;
+    }
+}
+
+/***********************************************************************
+ *		UpdateMarkedWindows
+ ***********************************************************************
+ * SYNOPSIS:	the marked folder windows closed, rescanned or redrawn
+ ***********************************************************************/
+void
+UpdateMarkedWindows(void)
+{
+    word i;
+
+    for (i = 0; i < MAX_NUM_FOLDER_WINDOWS; i++) {
+	FolderTrackingEntry *e = &folderTrackingTable[i];
+	optr f = e->FTE_folder;
+
+	if (!OptrToHandle(f)) {
+	    continue;
+	}
+	SetExtraUpdateVars(f, e->FTE_state);
+	f = FolderObjectOf(OptrToHandle(f));
+	if (e->FTE_state & FTES_CLOSE) {
+	    /* (clears the entry when done) */
+	    @send, forceQueue f::MSG_CLOSE_IF_GONE();
+	    e->FTE_state &= ~(FTES_CLOSE | FTES_RESCAN);
+	} else if (e->FTE_state & FTES_RESCAN) {
+	    @call f::MSG_RESCAN();
+	    @call f::MSG_REDRAW();
+	    e->FTE_state &= ~(FTES_RESCAN | FTES_REDRAW);
+	} else if (e->FTE_state & FTES_REDRAW) {
+	    @call f::MSG_REDRAW();
+	    e->FTE_state &= ~FTES_REDRAW;
+	}
+    }
+}
+
+/***********************************************************************
+ *		BroadcastToFolderWindows, SendToTreeAndBroadcast
+ ***********************************************************************
+ * SYNOPSIS:	a recorded message (its destination none) sent to every
+ *		folder (and to the Tree, if it is up) with the
+ *		MessageFlags flags; the event is freed
+ ***********************************************************************/
+static void
+SendEventTo(optr dest, EventHandle ev, word flags)
+{
+    dword size;
+    const void *params = ObjGetMessageParams(ev, &size);
+    optr none;
+    Message msg = ObjGetMessageInfo(ev, &none);
+
+    CObjMessageP(flags & ~(MF_FIXUP_DS | MF_FIXUP_ES), dest, msg,
+		 params, size, NULL, 0);
+}
+
+void
+BroadcastToFolderWindows(EventHandle ev, word flags)
+{
+    word i;
+
+    for (i = 0; i < MAX_NUM_FOLDER_WINDOWS; i++) {
+	if (OptrToHandle(folderTrackingTable[i].FTE_folder)) {
+	    SendEventTo(folderTrackingTable[i].FTE_folder, ev, flags);
+	}
+    }
+    ObjFreeMessage(ev);
+}
+
+void
+SendToTreeAndBroadcast(EventHandle ev, word flags)
+{
+    if (treeRelocated) {
+	SendEventTo(@TreeObject, ev, flags);
+    }
+    BroadcastToFolderWindows(ev, flags);
+}
+
+/***********************************************************************
+ *		GetDiskInfo
+ ***********************************************************************
+ * SYNOPSIS:	the volume name, free space and handle of the disk in a
+ *		drive; an error reported
+ * RETURN:	the disk handle, 0 on error
+ ***********************************************************************/
+DiskHandle
+GetDiskInfo(byte drive, DiskInfoStruct *info)
+{
+    DiskHandle disk = DiskRegisterDiskSilently(drive);
+
+    if (!disk) {
+	DesktopOKError(ERROR_DRIVE_NOT_READY);
+	return 0;
+    }
+    if (DiskGetVolumeInfo(disk, info)) {
+	DesktopOKError(ThreadGetError());
+	return 0;
+    }
+    return disk;
+}
+
+/***********************************************************************
+ *		GetVolumeNameAndFreeSpace
+ ***********************************************************************
+ * SYNOPSIS:	the volume name and free space of a disk into info, the
+ *		free space sent to the Tree and the folders
+ * RETURN:	TRUE (the asm's carry) on error (reported)
+ ***********************************************************************/
+Boolean
+GetVolumeNameAndFreeSpace(DiskHandle disk, DiskInfoStruct *info)
+{
+    word err = DiskGetVolumeInfo(disk, info);
+    EventHandle ev;
+
+    if (err) {
+	DesktopOKError(err);
+	return TRUE;
+    }
+    ev = @record null::MSG_UPDATE_FREE_SPACE((dword) info->DIS_freeSpace,
+					     disk);
+    SendToTreeAndBroadcast(ev, MF_FORCE_QUEUE | MF_CHECK_DUPLICATE |
+			       MF_REPLACE);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GetLoadAppGenParent
+ ***********************************************************************
+ * SYNOPSIS:	an AppLaunchBlock's ALB_genParent: GeoManager's field
+ ***********************************************************************/
+void
+GetLoadAppGenParent(MemHandle alb)
+{
+    GenReturnParams ret;
+    AppLaunchBlock *a;
+
+    (void) @call Desktop::MSG_GEN_GUP_QUERY(&ret, GUQT_FIELD);
+    a = MemLock(alb);
+    a->ALB_genParent = ConstructOptr(ret.GRP_cx, ret.GRP_dx);
+    MemUnlock(alb);
+}
+
+/***********************************************************************
+ *		UtilFormatDateAndTime
+ ***********************************************************************
+ * SYNOPSIS:	a file's time and date as GeoManager shows them ("-" if
+ *		there is no date)
+ * RETURN:	the characters in buf without the null
+ ***********************************************************************/
+word
+UtilFormatDateAndTime(FileTime time, FileDate date, TCHAR *buf)
+{
+    FileDateAndTime fdat = ((dword) time << 16) | date;
+    word n;
+
+    if (!date) {
+	buf[0] = '-';
+	buf[1] = 0;
+	return 1;
+    }
+    n = LocalFormatFileDateTime(buf, DTF_HMS, &fdat);
+    buf[n++] = ' ';
+    buf[n++] = ' ';
+    n += LocalFormatFileDateTime(buf + n, DTF_ZERO_PADDED_SHORT, &fdat);
+    return n;
+}
+
+/***********************************************************************
+ *		UtilCheckReadDirInfo, UtilCheckWriteDirInfo
+ ***********************************************************************
+ * SYNOPSIS:	whether the dirinfo file of the current directory is not
+ *		to be read / written: on drive A:, removable or read-only
+ *		media, or outside the standard paths
+ * RETURN:	TRUE (the asm's carry) if not
+ ***********************************************************************/
+static Boolean
+UtilCheckDirInfoCommon(void)
+{
+    PathBuffer2 *pb = ShellAlloc2PathBuffers();
+    TCHAR *buf = pb->PB2_path2;
+    const TCHAR *tail;
+    DiskHandle disk;
+    Boolean noRW = TRUE;
+    byte drive;
+    word status;
+
+    disk = FileGetCurrentPath(pb->PB2_path1, sizeof(PathName));
+    disk = FileConstructActualPath(&buf, sizeof(PathName), disk,
+				   pb->PB2_path1, FALSE);
+    if (!disk) {
+	goto done;
+    }
+    drive = (byte) DiskGetDrive(disk);
+    if (drive == 0) {
+	goto done;
+    }
+    status = DriveGetExtStatus(drive);
+    if (status & (DS_MEDIA_REMOVABLE | DES_READ_ONLY)) {
+	goto done;
+    }
+    tail = pb->PB2_path2;
+    if (FileParseStandardPath(disk, &tail) == SP_NOT_STANDARD_PATH) {
+	goto done;
+    }
+    noRW = FALSE;
+done:
+    ShellFreePathBuffer(pb);
+    return noRW;
+}
+
+Boolean
+UtilCheckReadDirInfo(void)
+{
+    return UtilCheckDirInfoCommon();
+}
+
+Boolean
+UtilCheckWriteDirInfo(void)
+{
+    return UtilCheckDirInfoCommon();
+}

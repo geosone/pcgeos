@@ -1007,7 +1007,16 @@ EspData(const char *in, int *count, int bytes)
 		    if (olen == 0) {
 			continue;
 		    }
-		    part++, off = 0;
+		    /* the structures of gstring.h whose bytes are known
+		     * (GOC_CBitmap: a Bitmap and 7 words; GOC_RGBValue: 3
+		     * bytes), else the bytes are counted anew */
+		    if (wlen == 7 && strncmp(word, "CBitmap", 7) == 0) {
+			off += 20;
+		    } else if (wlen == 8 && strncmp(word, "RGBValue", 8) == 0) {
+			off += 3;
+		    } else {
+			part++, off = 0;
+		    }
 		    if (n++ > 0) {
 			StrAdd(&s, ",\n\t", 3);
 		    }
@@ -1145,6 +1154,21 @@ EspData(const char *in, int *count, int bytes)
 		    if (parts == 0) {
 			StrAdd(&s, "0", 1);
 		    }
+		    StrAdd(&s, ")", 1);
+		} else if (WordIs(word, wlen, "keyboardshortcut") && alen > 0) {
+		    /* a record that is a word in C, of fields of several
+		     * widths: GOC_KeyboardShortcut (input.h) puts them
+		     * together */
+		    const char *a = args, *e = args + alen;
+
+		    if (a < e && *a == '<') {
+			a++;
+		    }
+		    if (e > a && e[-1] == '>') {
+			e--;
+		    }
+		    StrAdd(&s, "GOC_KeyboardShortcut(", -1);
+		    EspExprTo(&s, a, e - a);
 		    StrAdd(&s, ")", 1);
 		} else if (alen == 0) {
 		    StrAdd(&s, "{0}", 3);
@@ -1330,6 +1354,24 @@ EspData(const char *in, int *count, int bytes)
 				s.len -= 2;	/* (the ", ") */
 				s.text[s.len] = '\0';
 			    }
+			}
+		    } else if (isPlain && width == 1 && olen > 3 &&
+			       *op == '\'' && op[olen - 1] == '\'' &&
+			       memchr(op + 1, '\'', olen - 2) == NULL &&
+			       memchr(op + 1, '\\', olen - 2) == NULL) {
+			/* byte 'LAUN': Esp's bytes of the characters */
+			int i;
+
+			for (i = 1; i < olen - 1; i++) {
+			    if (i > 1) {
+				StrAdd(&s, ", ", 2);
+			    }
+			    StrAdd(&s, "'", 1);
+			    StrAdd(&s, op + i, 1);
+			    StrAdd(&s, "'", 1);
+			}
+			if (bytes) {
+			    off += olen - 3;	/* (one counted above) */
 			}
 		    } else if (bytes && isPlain && width > 1) {
 			StrAdd(&s, width == 2 ? "GOC_WORD(" : "GOC_SDW(", -1);

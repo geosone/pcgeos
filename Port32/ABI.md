@@ -11669,6 +11669,49 @@ DOS16 build.
   `ShellReportError` and the classes need an application thread: they
   come with GeoManager.
 
+## 13bw. GeoManager (`Appl/FileMgrs2/GeoManager`)
+
+The file manager in C, beside its asm: only the GeoManager build of
+`CommonDesktop` (`GMGR`, the token `DESK`); the other file managers of
+FileMgrs2 (NewDesk, GeoLauncher, ZManager ...) have no C. The C is
+CommonDesktop's, one `.goc` beside each asm file of the modules of the
+16-bit Makefile, the conditionals of the asm decided for GMGR;
+`cutilFileOpRedwood.asm` and `cdeskdisplayTitledTrigger.asm` are not
+part of GeoManager. `GeoManager/manager32.gp` and `CMakeLists.txt`
+build it; `mkmf.lst` keeps the C out of the DOS16 build.
+
+- **Headers.** `cdesktopInt.goh` has the constants and records of
+  `cdesktopConstant.def` and the modules' `.def` files (Esp records
+  with their masks computed), `cdesktopClasses.goh` the classes in the
+  asm's instance order (uic -g writes by position),
+  `cdesktopGlobal.goh` the dgroup variables (defined in each module's
+  manager `.goc`), `cdesktopProto.goh` the routines called across
+  files. The objects of a folder's duplicated templates are had by the
+  chunk constants of goc (`FOLDER_OBJECT_OFFSET` = `FolderObject`).
+- **The UI**: `geos_uic` over `CommonDesktop/CUI/cuiMain.ui` with
+  `GMGR`, the monikers of `CommonGM`. Three things uic -g learned for
+  it: the byte sizes of `CBitmap` and `RGBValue` in a gstring (labels
+  after them), a `KeyboardShortcut` record as a word
+  (`GOC_KeyboardShortcut`, `CInclude/input.h`), and `byte 'LAUN'` as
+  the bytes of the characters (a token). `CInclude/chunkarr.h` gets
+  `GOC_ChunkArrayHeader`, `CInclude/disk.h` `DiskCopyFlags`.
+- **Registers to C.** A carry result is a `Boolean` (TRUE = carry set)
+  or an error; `^lcx:dx` an `optr`. The register glue of the asm
+  (`ObjMessageCall`, `ObjMessageFixup` ...) is `@call`/`@send`.
+  `BroadcastToFolderWindows` and `SendToTreeAndBroadcast` take a
+  recorded event (`@record null::...`) and the MessageFlags.
+  `DesktopErrorReporter` takes a lookup routine in place of the asm's
+  table address (`DesktopErrorTable`, `CopyDiskErrorTable` ...): the
+  tables are switches, their strings being chunks of GeoManager's
+  resources.
+- **Changes against the asm**: `MarkWindowForUpdate` greys no file for
+  a copy (the asm's name register held the redraw mark by then, so it
+  greyed none); `CreateFolderWindowCommon` returns whether a window was
+  made (the asm's carry was left by a later compare).
+- **Test**: `app.geomanager` (`Port32/Tests/Appl/test_geomanager.c`,
+  driver `Geode/gmtest.goc`) starts GeoManager as the UI does and quits
+  it.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

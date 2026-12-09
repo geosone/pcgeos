@@ -72,6 +72,10 @@ extern DiskCopyError	/* Returns error and sets value for ThreadGetError() */	/*X
 					 DiskHandle disk,
 					 word param)));
 
+typedef ByteFlags DiskCopyFlags;
+#define DCF_GREEDY	0x80	/* as much memory as possible, to swap
+				 * disks less (one drive) */
+
 /***/
 typedef WordFlags DiskFormatFlags;
 #define DFF_CALLBACK_PCT_DONE	0x0004

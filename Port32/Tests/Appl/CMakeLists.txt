@@ -29,6 +29,17 @@ if(TARGET geode_draw)
   geos_add_test(app.geodraw test_geodraw DISPLAY)
 endif()
 
+# GeoManager (Appl/FileMgrs2/GeoManager) the same way, driven by gmtest:
+# up, quit
+if(TARGET geode_manager)
+  geos_test_program(test_geomanager
+                    EMBED ui motif hostvid vidmem styles text ruler color spool
+                          math compress ansic shell
+                          manager gmtest berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.geomanager test_geomanager DISPLAY)
+endif()
+
 # The run tree (Loader/CMakeLists.txt) as a user starts it: installed
 # into RTTOP (runtree.install), then booted by the program geos in it
 # with its geos.ini, which runtree.cmake layers under a geos.ini that
