@@ -361,6 +361,9 @@ typedef struct _ClassStruct ClassStruct;
 #ifndef GEOS_PACKED
 #define GEOS_PACKED
 #endif
+#ifndef GEOS_NONSTRING
+#define GEOS_NONSTRING
+#endif
 #if defined(GEOS_PORT32) && defined(__WATCOMC__)
 #pragma pack(push, 1)
 #endif

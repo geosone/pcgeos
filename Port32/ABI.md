@@ -11492,6 +11492,78 @@ its top. It is made by the install step of the build:
   (`Port32/tools/geostree.py todos`); a desktop (GeoManager) as the
   default launcher; help files and templates of the product.
 
+## 13bt. GeoDraw (`Appl/GeoDraw`)
+
+GeoDraw is the second application in C, after GeoCalc's pattern (13br):
+every asm file of the 16-bit build has its `.goc` (`Document/` the
+document, its body, display, print, utilities and the 1.X conversion;
+`Main/` the process; `UI/` the application, the primary's classes, the
+Design Assistant (template wizard) and the GIF reader).
+`BackupdocumentDocument.asm` is an old copy the 16-bit build does not
+assemble and has none. The ctest `app.geodraw` runs it (below).
+
+- **Build.** `drawInt.goh` is the contract (constants, `DrawMapBlock`
+  and the GIF headers packed to DOS16, the classes); `drawProto.goh`
+  the routines shared between files. `geos_uic(drawObjs UI/uiManager.ui)`
+  and `geos_uic(drawDocObjs Document/documentManager.ui)` with
+  `BITMAP_EDITING` and the prolog `drawUIClasses.goh`, which gives what
+  uic writes as asm: the masks of the records named by `mask <record>`
+  (all features of a controller) and the asm's 19-argument
+  `GSSetTextAttr` (the template wizard's header moniker), whose
+  `OpSetTextAttr` bytes are DOS16's. `ExtAttrDialog` (a GenInteraction)
+  carries the GenControl hint
+  `HINT_GEN_CONTROL_DESTROY_CHILDREN_WHEN_NOT_INTERACTABLE`, which goc
+  takes on no other class: `OMIT_VARDATA` drops it (nothing reads it
+  there). `DTF_END_DATE_FORMATS` (localize.def) is defined in
+  `drawInt.goh`. `draw32.gp` names `styles` and `ansic` besides the
+  libraries of `draw.gp`: the C code calls
+  `StyleSheetOpenFileForImport` and the mem/str routines directly, and
+  `impex` for the import/export controls' classes.
+- **Threads** as GeoCalc's: the primary, the menus, controllers and the
+  template wizard run on the UI thread; the document group
+  (`DrawDocumentGroupRes`, an object resource), the documents, their
+  bodies, attribute managers and rulers on the process thread.
+- **Kept as in the asm:** the window suspension of a document's views
+  reaches only the first child and its sibling; the map block of a
+  document is used without a check for 0; the GIF reader always reads a
+  global color table and keeps the asm's bit order for monochrome
+  images; the header moniker of the template wizard is patched at the
+  asm's byte offsets of its gstring. The Redwood (`_VS150`) code and
+  the `if 0` parts have no C.
+- **Dirty documents.** A document's VM file is in `VMA_NOTIFY_DIRTY`
+  mode (GenDocument's `GDGA_AUTOMATIC_DIRTY_NOTIFICATION`). The kernel
+  now does what the asm's `NotifyDirty` did (`VMem/vmemHigh.c`): the
+  first change after an update (`VMDirty`, `VMAlloc`, `VMAttach`, the
+  map blocks, `VMModifyUserID`, `VMPreserveBlocksHandle`) queues
+  `MSG_META_VM_FILE_DIRTY` for the process that owns the file (always
+  queued; the asm called the owner directly when it was the caller);
+  an update that leaves the file clean arms it again. A new file is
+  armed as in the asm: its first `VMSetDirtyLimit` (no limit set yet)
+  queues `MSG_META_VM_FILE_AUTO_SAVE`, whose update arms it. GenProcess
+  sends both on to the document group as the asm did
+  (`MSG_GEN_DOCUMENT_GROUP_MARK_DIRTY_BY_FILE`, `..._AUTO_SAVE_BY_FILE`,
+  `..._SET_DIRTY_LIMIT_BY_FILE` for `MSG_META_VM_FILE_SET_INITIAL_DIRTY_LIMIT`,
+  which the kernel does not send: it has no dirty limits yet). The
+  spreadsheet's own `MSG_META_VM_FILE_DIRTY` (as its asm) now arrives
+  too. Before, a drawing never marked its document dirty.
+- **The test** `app.geodraw` (`Port32/Tests/Appl/test_geodraw.c`, its
+  driver `Port32/Tests/Geode/gdtest.goc`): booted as `app.geocalc` with
+  `execOnStartup = draw`; up (the primary, the New/Open dialog), "New"
+  clicked, the File menu opened and closed, the rectangle tool chosen
+  and a rectangle dragged in the main view through the input manager
+  (one grobj in the body, the document dirty), saved as
+  `DOCUMENT\GDTest`, closed, opened again (the grobj there), printed to
+  a PostScript file (one page, the document's title), quit; the UI
+  shuts down after it. `GEODRAW_SHOT` writes screenshots as
+  `GEOCALC_SHOT` does. The screens match the DOS16 reference (the
+  ensemble target's GeoDraw under `geosrun.sh`) but for the width: at
+  640 pixels the text tool bar wraps to a second row.
+- **Not yet:** the convert library (`Library/Convert`, "1.X Document
+  Converter"): `documentConvert.goc` loads it by its file name only to
+  open a GeoDraw 1.X document, which fails until it is ported; the
+  templates of the Design Assistant (`USERDATA/TEMPLATE`) are not in
+  the run tree.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

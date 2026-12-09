@@ -1,0 +1,419 @@
+/*
+ * gdtest.goc -- the driver of the app.geodraw test
+ * (Port32/Tests/Appl/test_geodraw.c): a process of its own that sends
+ * GeoDraw's objects (Appl/GeoDraw, the application of "[ui]
+ * execOnStartup") what the user would, as gctest.goc does GeoCalc's.
+ * GeoDraw's objects are found by their resource and chunk (the
+ * constants of its uic and goc output, draw32_res.h and draw32_objs.h
+ * of its build directory), its document's objects by the document's
+ * blocks; the checks made here count in gdtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <spool.goh>
+@include "drawInt.goh"
+#include "draw32_res.h"
+#include "draw32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	GDTS_process;
+    word	GDTS_attached;
+    word	GDTS_checks, GDTS_fails, GDTS_failLine;
+    word	GDTS_failLines[32];
+    word	GDTS_vals[16];		/* of the last step, to print */
+    char	GDTS_text[64];		/* of the last step, to print */
+} GDTState;
+
+GDTState gdtState;
+
+#define CHECK(c) \
+    do { gdtState.GDTS_checks++; if (!(c)) { \
+	if (gdtState.GDTS_fails < 32) \
+	    gdtState.GDTS_failLines[gdtState.GDTS_fails] = __LINE__; \
+	gdtState.GDTS_fails++; \
+	if (!gdtState.GDTS_failLine) gdtState.GDTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(gdtState.GDTS_vals[i] = (word) (v))
+
+@class GDTProcessClass, GenProcessClass;
+    @message void MSG_GDT_STEP(word step);
+@endc
+@classdecl GDTProcessClass, neverSaved;
+
+/* GeoDraw's geode */
+static GeodeHandle gd;
+
+/* an object of GeoDraw's by its name in the .ui files */
+#define GD(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(gd, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method GDTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    gdtState.GDTS_process = GeodeGetProcessHandle();
+    gdtState.GDTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call GD(DrawDocumentGroupObj)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call GD(DrawDocumentGroupObj)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* an instance variable of the document's GenDocument part */
+static GenDocumentInstance *DocLock(optr doc)
+{
+    (void) ObjLockObjBlock(OptrToHandle(doc));
+    return (GenDocumentInstance *) ObjDerefGen(doc);
+}
+
+/* the document's body: DrawGrObjBodyObjTemp of the block its map block
+ * names (DrawDocumentGetGrObjBody) */
+static optr Body(optr doc)
+{
+    FileHandle fh;
+    VMBlockHandle map, block;
+    MemHandle mh;
+    DrawMapBlock *m;
+
+    if (!doc)
+	return 0;
+    fh = DocLock(doc)->GDI_fileHandle;
+    MemUnlock(OptrToHandle(doc));
+    if (!fh || !(map = VMGetMapBlock(fh)))
+	return 0;
+    m = VMLock(fh, map, &mh);
+    block = m->DMB_bodyRulerGOAM;
+    VMUnlock(mh);
+    return ConstructOptr(VMVMBlockToMemBlock(fh, block),
+			 __goc_xch_DrawGrObjBodyObjTemp);
+}
+
+/* the body's grobjs */
+static word Objects(optr body)
+{
+    word n;
+
+    if (!body)
+	return 0xffff;
+    (void) ObjLockObjBlock(OptrToHandle(body));
+    n = ((GrObjBodyInstance *) ObjDerefVis(body))->GBI_childCount;
+    MemUnlock(OptrToHandle(body));
+    return n;
+}
+
+/* the document's main view: DrawMainViewObjTemp of its display's
+ * block */
+static optr MainView(optr doc)
+{
+    MemHandle dh;
+
+    if (!doc)
+	return 0;
+    dh = DocLock(doc)->GDI_display;
+    MemUnlock(OptrToHandle(doc));
+    return dh ? ConstructOptr(dh, __goc_xch_DrawMainViewObjTemp) : 0;
+}
+
+/* GeoDraw's queues worked off: its UI thread (the application object)
+ * and its process thread (the document group) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call GD(DrawApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call GD(DrawDocumentGroupObj)::MSG_GEN_COUNT_CHILDREN();
+	TimerSleep(2);
+    }
+}
+
+/* the print dialog of GeoDraw's PrintControl (its current summons) */
+static optr Summons(void)
+{
+    optr pc = GD(DrawPrintControl), o = 0;
+    TempPrintCtrlInstance *t;
+
+    (void) ObjLockObjBlock(OptrToHandle(pc));
+    t = ObjVarFindData(pc, TEMP_PRINT_CONTROL_INSTANCE);
+    if (t)
+	o = t->TPCI_currentSummons;
+    MemUnlock(OptrToHandle(pc));
+    return o;
+}
+
+/* a generic child down a path of positions (0xffff ends it) */
+static optr Child(optr o, word a, word b, word c)
+{
+    word path[3], i;
+
+    path[0] = a;
+    path[1] = b;
+    path[2] = c;
+    for (i = 0; i < 3 && o && path[i] != 0xffff; i++)
+	o = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(path[i]);
+    return o;
+}
+
+/* a file in DOCUMENT: open by none (deny-write open works) */
+static Boolean DocFree(const char *name)
+{
+    FileHandle fh;
+
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileOpen(name, FILE_ACCESS_R | FILE_DENY_RW);
+    if (fh)
+	FileClose(fh, FALSE);
+    FilePopDir();
+    return fh != 0;
+}
+
+/* the document's parameters: DOCUMENT\GDTest */
+static void DocParams(DocumentCommonParams *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->DCP_diskHandle = SP_DOCUMENT;
+    memcpy(p->DCP_name, "GDTest", 7);
+}
+
+static word drawn;		/* the body's grobjs after the drawing */
+
+@method GDTProcessClass, MSG_GDT_STEP
+{
+    optr doc, o;
+
+    memset(gdtState.GDTS_vals, 0, sizeof(gdtState.GDTS_vals));
+    gdtState.GDTS_text[0] = 0;
+    if (!gd)
+	gd = GeodeFind("draw    ", GEODE_NAME_SIZE, 0, 0);
+    if (!gd) {
+	CHECK(gd != 0);
+	return;
+    }
+    switch (step) {
+    case 1:
+	/* (polled) GeoDraw up: its primary on the screen, the New/Open
+	 * dialog of the document control up (modal), no document */
+	VAL(0, @call GD(DrawApp)::MSG_GEN_APPLICATION_GET_STATE());
+	VAL(1, @call GD(DrawDocumentGroupObj)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, Realized(GD(DrawPrimary)));
+	o = @call GD(DrawApp)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(3, o != 0 && Realized(o));
+	break;
+    case 2:
+	/* the primary's children; GeoDraw's UI thread runs its ui-object
+	 * resources (the primary), its process thread the document group
+	 * (DrawDocumentGroupRes, an object resource) */
+	VAL(0, @call GD(DrawPrimary)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(gdtState.GDTS_vals[0] != 0);
+	CHECK(GeodeGetUIThread(gd) != 0 &&
+	      GeodeGetUIThread(gd) != ProcInfo(gd));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(GD(DrawPrimary)),
+					MGIT_OTHER_INFO) ==
+	      GeodeGetUIThread(gd));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(
+					    GD(DrawDocumentGroupObj)),
+					MGIT_OTHER_INFO) == ProcInfo(gd));
+	break;
+    case 3: {
+	/* (polled) a new document: untitled, its body empty, its views on
+	 * the screen, the dialog gone */
+	optr body;
+
+	doc = Doc();
+	VAL(0, @call GD(DrawDocumentGroupObj)::MSG_GEN_COUNT_CHILDREN());
+	if (!doc)
+	    break;
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	body = Body(doc);
+	VAL(2, body != 0 && Realized(MainView(doc)));
+	VAL(4, Objects(body));
+	o = @call GD(DrawApp)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(3, o == 0);
+	if (gdtState.GDTS_vals[2] && gdtState.GDTS_vals[3]) {
+	    /* the document and its body: the process thread's */
+	    CHECK((ThreadHandle) MemGetInfo(OptrToHandle(doc),
+					    MGIT_OTHER_INFO) == ProcInfo(gd));
+	    CHECK((ThreadHandle) MemGetInfo(OptrToHandle(body),
+					    MGIT_OTHER_INFO) == ProcInfo(gd));
+	    CHECK(gdtState.GDTS_vals[4] == 0);
+	    CHECK(gdtState.GDTS_vals[1] & GDA_UNTITLED);
+	}
+	break;
+    }
+    case 5:
+	/* (polled) the File menu on the screen */
+	VAL(0, Realized(GD(DrawFileMenu)));
+	break;
+    case 7:
+	/* (polled) the File menu gone */
+	VAL(0, !Realized(GD(DrawFileMenu)));
+	break;
+    case 8: {
+	/* the rectangle tool (as its tool box item), the main view's
+	 * bounds on the screen for the test to drag in */
+	WindowHandle win;
+	Rectangle r;
+
+	@call GD(DrawGrObjHeadObj)::MSG_GH_SET_CURRENT_TOOL(&RectClass, 0);
+	doc = Doc();
+	win = @call MainView(doc)::MSG_GEN_VIEW_GET_WINDOW();
+	CHECK(win != 0);
+	if (!win)
+	    break;
+	WinGetWinScreenBounds(win, &r);
+	VAL(0, r.R_left);
+	VAL(1, r.R_top);
+	VAL(2, r.R_right);
+	VAL(3, r.R_bottom);
+	break;
+    }
+    case 9:
+	/* (polled) the rectangle drawn: a grobj in the body, the document
+	 * dirty */
+	doc = Doc();
+	drawn = Objects(Body(doc));
+	VAL(0, drawn);
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	VAL(2, (gdtState.GDTS_vals[1] & GDA_DIRTY) != 0);
+	break;
+    case 16: {
+	/* saved as DOCUMENT\GDTest */
+	DocumentCommonParams p;
+	DocFileOrError fe;
+	FileLongName name;
+
+	doc = Doc();
+	DocParams(&p);
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE_AS(&fe, &p));
+	CHECK(gdtState.GDTS_vals[0]);
+	Sync();
+	doc = Doc();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(gdtState.GDTS_vals[1] & (GDA_UNTITLED | GDA_DIRTY)));
+	memset(name, 0, sizeof(name));
+	@call doc::MSG_GEN_DOCUMENT_GET_FILE_NAME(name);
+	memcpy(gdtState.GDTS_text, name, sizeof(gdtState.GDTS_text) - 1);
+	CHECK(StrIs(name, "GDTest"));
+	break;
+    }
+    case 17:
+	/* closed: no document, the file not held open, the New/Open
+	 * dialog again */
+	VAL(0, @call Doc()::MSG_GEN_DOCUMENT_CLOSE(0));
+	CHECK(gdtState.GDTS_vals[0] == DQS_OK);
+	Sync();
+	VAL(1, @call GD(DrawDocumentGroupObj)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, DocFree("GDTest"));
+	CHECK(!gdtState.GDTS_vals[1] && gdtState.GDTS_vals[2]);
+	break;
+    case 18: {
+	/* opened again: the rectangle as it was */
+	DocumentCommonParams p;
+
+	DocParams(&p);
+	doc = @call GD(DrawDocumentGroupObj)::
+	    MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	VAL(0, @call GD(DrawDocumentGroupObj)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(gdtState.GDTS_vals[0] == 1);
+	if (!doc)
+	    break;
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(gdtState.GDTS_vals[1] & (GDA_UNTITLED | GDA_DIRTY)));
+	VAL(2, Objects(Body(doc)));
+	CHECK(gdtState.GDTS_vals[2] == drawn);
+	break;
+    }
+    case 19:
+	/* (polled) the dialog of the document control gone, the views
+	 * up */
+	o = @call GD(DrawApp)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(0, (o == 0 || !Realized(o)) && Realized(MainView(Doc())));
+	break;
+    case 21:
+	/* File > Print: the print dialog of the PrintControl */
+	@send GD(DrawPrintControl)::MSG_PRINT_CONTROL_INITIATE_PRINT();
+	break;
+    case 22:
+	/* (polled) the print dialog up */
+	o = Summons();
+	VAL(0, o != 0 && Realized(o));
+	break;
+    case 23: {
+	/* its "Print to File", the file's name typed, its "Print to File"
+	 * (the dialog's last children: its trigger group, its file box) */
+	optr ss = Summons();
+	word n = ss ? @call ss::MSG_GEN_COUNT_CHILDREN() : 0;
+
+	o = n >= 2 ? Child(ss, n - 2, 1, 0xffff) : 0;
+	VAL(0, o != 0);
+	if (!o)
+	    break;
+	@call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	o = Child(ss, n - 1, 1, 0xffff);
+	VAL(1, o != 0);
+	if (!o)
+	    break;
+	@call o::MSG_VIS_TEXT_REPLACE_ALL_PTR("GDPRINT.PS", 0);
+	o = Child(ss, n - 1, 2, 0);
+	VAL(2, o != 0);
+	if (o)
+	    @call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    }
+    case 24: {
+	/* (polled) the dialog down, the job printed (the queue empty) */
+	SpoolInfoParams sip;
+
+	o = Summons();
+	VAL(0, o == 0 || !Realized(o));
+	memset(&sip, 0, sizeof(sip));
+	sip.SIP_queueParams.SIQP_activityQuery = TRUE;
+	VAL(1, SpoolInfo(SIT_QUEUE_INFO, &sip) == SPOOL_QUEUE_EMPTY);
+	break;
+    }
+    case 20:
+	/* quit (File > Exit) */
+	@send GD(DrawApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void GDTStep(word step)
+{
+    @call ConstructOptr(gdtState.GDTS_process, 0)::MSG_GDT_STEP(step);
+}

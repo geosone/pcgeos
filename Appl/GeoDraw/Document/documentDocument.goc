@@ -1,0 +1,599 @@
+/*
+ * documentDocument.goc -- after documentDocument.asm: the document
+ * (DrawDocumentClass) and the document control (DrawGenDocumentControl-
+ * Class).  A new file gets its map block, its size and margins (the
+ * spooler's default page) and a copy of the block with the body, the
+ * attribute manager and the rulers; opening attaches the body to the
+ * document (the content) and the rulers to their contents and views;
+ * a file that is not a GEOS file is imported instead of opened; the
+ * template wizard (Design Assistant) is started from here.  The
+ * Redwood (_VS150) handler of MSG_PRINT_NOTIFY_PRINT_DB is not in this
+ * build and not translated.  Port32/ABI.md 13bt.
+ *
+ * Threads: the document, the body, the attribute manager and the
+ * rulers are run by the process thread; the display, its views, the
+ * primary, the controllers and the template wizard by the UI thread.
+ * Messages are called or sent as the asm did (a send to an object of
+ * this thread is a direct call, as ObjMessage without MF_FORCE_QUEUE).
+ */
+@include "drawInt.goh"
+@include "drawObjs.goh"
+@include "drawDocObjs.goh"
+
+/* an object of the document's block (the ruler contents) */
+#define DOC_OBJ(doc, obj) \
+	ConstructOptr(OptrToHandle(doc), OptrToChunk(obj))
+
+/* the document's instance data (GenDocument's part) */
+#define DocGen(doc)	((GenDocumentInstance *) ObjDerefGen(doc))
+
+/***********************************************************************
+ *		CheckIfNativeFile
+ ***********************************************************************
+ * TRUE if the file of params is not a GEOS file (a DOS file to
+ * import), FALSE if it is (or the path cannot be built, or its file
+ * type cannot be read for another reason than its absence).
+ */
+static Boolean
+CheckIfNativeFile(DocumentCommonParams *params)
+{
+    TCHAR path[PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE];
+    TCHAR *end = path;
+    GeosFileType type;
+    word err;
+
+    if (!FileConstructFullPath(&end, PATH_BUFFER_SIZE,
+			       params->DCP_diskHandle, params->DCP_path,
+			       TRUE))
+	return FALSE;
+    /* the file name after a backslash */
+    if (end == path || end[-1] != C_BACKSLASH)
+	*end++ = C_BACKSLASH;
+    strcpy(end, params->DCP_name);
+
+    err = FileGetPathExtAttributes(path, FEA_FILE_TYPE, &type, sizeof(type));
+    if (err)
+	return err == ERROR_ATTR_NOT_FOUND;
+    return type == GFT_NOT_GEOS_FILE;
+}
+
+/***********************************************************************
+ *		DrawDocumentOpen
+ ***********************************************************************
+ * A GEOS file is opened by the superclass.  Another file is imported:
+ * a new document is created, the import dialog (put on the bottom layer
+ * with vardata of its own layer, so it is not seen) is told the file's
+ * path and name, dismissed, and the import queued with the removal of
+ * that vardata.  The open then fails (TRUE), else there would be two
+ * documents.
+ *
+ * The asm's layer ID was the handle of its code resource DocumentCode;
+ * C has none, so the import controller's resource handle, also one of
+ * GeoDraw's and not the geode's own (the layer of its other windows),
+ * is the ID.
+ */
+@extern method DrawDocumentClass, MSG_GEN_DOCUMENT_OPEN
+{
+    optr imp = @DrawImpexImportControl;
+    optr fs;
+    MemHandle customLayerID = OptrToHandle(@DrawImpexImportControl);
+    LayerPriority customLayerPriority = LAYER_PRIO_ON_BOTTOM;
+
+    (void) pself;
+    if (!CheckIfNativeFile(params))
+	return @callsuper();
+
+    @call DrawDocumentControlObj::MSG_GEN_DOCUMENT_CONTROL_INITIATE_NEW_DOC();
+
+    @call imp::MSG_META_ADD_VAR_DATA(ATTR_GEN_WINDOW_CUSTOM_LAYER_ID,
+				     sizeof(customLayerID), &customLayerID);
+    @call imp::MSG_META_ADD_VAR_DATA(ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY,
+				     sizeof(customLayerPriority),
+				     &customLayerPriority);
+    @call imp::MSG_GEN_INTERACTION_INITIATE_NO_DISTURB();
+    fs = @call imp::MSG_IMPORT_CONTROL_GET_FILE_SELECTOR();
+
+    /* the file selected by name: the disk and path, then the name */
+    (void) @call fs::MSG_GEN_PATH_SET(params->DCP_path, params->DCP_diskHandle);
+    (void) @call fs::MSG_GEN_FILE_SELECTOR_SET_SELECTION(params->DCP_name);
+
+    /* imported (the format left on auto-detect) after the dismissal */
+    (void) @call imp::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @send, forceQueue imp::MSG_IMPORT_CONTROL_IMPORT();
+    @send, forceQueue imp::MSG_META_DELETE_VAR_DATA(
+					ATTR_GEN_WINDOW_CUSTOM_LAYER_ID);
+    @send, forceQueue imp::MSG_META_DELETE_VAR_DATA(
+					ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DrawDocumentInitMapBlockBoundsMargins
+ ***********************************************************************
+ * The size, orientation and margins in the map block from the spooler's
+ * default page.
+ */
+static void
+DrawDocumentInitMapBlockBoundsMargins(optr doc)
+{
+    PageSizeReport psr;
+
+    ECCheckDocument(doc);
+    SpoolGetDefaultPageSizeInfo(&psr);
+    DrawDocumentSetDocumentDimensions(doc, psr.PSR_width, psr.PSR_height,
+				      psr.PSR_layout);
+    DrawDocumentSetDocumentMargins(doc, psr.PSR_margins.PCMP_left,
+				   psr.PSR_margins.PCMP_top,
+				   psr.PSR_margins.PCMP_right,
+				   psr.PSR_margins.PCMP_bottom);
+}
+
+/***********************************************************************
+ *		DrawDocumentDuplicateMainBlock
+ ***********************************************************************
+ * The block with the body, the attribute manager and the rulers
+ * duplicated (owned by GeoDraw, run by this thread), attached to the
+ * file with its handle preserved (a block discarded and loaded again
+ * with another handle would leave the objects' optrs wrong), and its VM
+ * block put in the map block.
+ */
+static void
+DrawDocumentDuplicateMainBlock(optr doc)
+{
+    MemHandle mh;
+    VMFileHandle file;
+    VMBlockHandle block;
+
+    ECCheckDocument(doc);
+    mh = ObjDuplicateResource(OptrToHandle(@DrawGrObjBodyObjTemp), 0, 0);
+    file = DocGen(doc)->GDI_fileHandle;
+    block = VMAttach(file, 0, mh);
+    VMPreserveBlocksHandle(file, block);
+    DrawDocumentSetBodyGOAMRulerVMBlock(doc, block);
+}
+
+/***********************************************************************
+ *		DrawDocumentInitGrObjBody
+ ***********************************************************************
+ * The body's bounds from the map block.
+ */
+static void
+DrawDocumentInitGrObjBody(optr doc)
+{
+    ECCheckDocument(doc);
+    DrawDocumentSetGrObjBodyBounds(doc);
+}
+
+/***********************************************************************
+ *		DrawDocumentInitGOAM
+ ***********************************************************************
+ * The attribute manager creates its attribute and style arrays.
+ */
+static void
+DrawDocumentInitGOAM(optr doc)
+{
+    @send DrawDocumentGetGOAM(doc)::MSG_GOAM_CREATE_ALL_ARRAYS();
+}
+
+/***********************************************************************
+ *		DrawDocumentInitializeDocumentFile
+ ***********************************************************************
+ * A new document file: the superclass, then the map block, its size and
+ * margins, the body's block, the body's bounds, the attribute manager's
+ * arrays and the page size controller.  No error.
+ */
+@extern method DrawDocumentClass, MSG_GEN_DOCUMENT_INITIALIZE_DOCUMENT_FILE
+{
+    (void) pself;
+    (void) @callsuper();
+    DrawDocumentAllocMapBlock(oself);
+    DrawDocumentInitMapBlockBoundsMargins(oself);
+    DrawDocumentDuplicateMainBlock(oself);
+    DrawDocumentInitGrObjBody(oself);
+    DrawDocumentInitGOAM(oself);
+    DrawDocumentUpdatePageSizeControl(oself);
+    return FALSE;
+}
+
+/* the column ruler (the asm's MessageToRuler: sent, not called) */
+static optr
+DocColumnRuler(optr doc)
+{
+    return ConstructOptr(DrawDocumentGetBodyGOAMRulerMemHandle(doc),
+			 OptrToChunk(@DrawColumnRulerObjTemp));
+}
+
+/***********************************************************************
+ *		DrawDocumentAttachRulerUI
+ ***********************************************************************
+ * The ruler contents (in this document's block) set as the contents of
+ * the ruler views (in the display's block), the rulers (in the body's
+ * block) added to the contents.
+ */
+static void
+DrawDocumentAttachRulerUI(optr doc)
+{
+    MemHandle display, rulers;
+
+    ECCheckDocument(doc);
+    display = DocGen(doc)->GDI_display;
+    @send ConstructOptr(display, OptrToChunk(@DrawColumnViewObjTemp))::
+	MSG_GEN_VIEW_SET_CONTENT(DOC_OBJ(doc, @DrawColumnContentObjTemp));
+    @send ConstructOptr(display, OptrToChunk(@DrawRowViewObjTemp))::
+	MSG_GEN_VIEW_SET_CONTENT(DOC_OBJ(doc, @DrawRowContentObjTemp));
+
+    rulers = DrawDocumentGetBodyGOAMRulerMemHandle(doc);
+    @call DOC_OBJ(doc, @DrawRowContentObjTemp)::MSG_VIS_ADD_CHILD(
+		ConstructOptr(rulers, OptrToChunk(@DrawRowRulerObjTemp)),
+		CCO_FIRST);
+    @call DOC_OBJ(doc, @DrawColumnContentObjTemp)::MSG_VIS_ADD_CHILD(
+		ConstructOptr(rulers, OptrToChunk(@DrawColumnRulerObjTemp)),
+		CCO_FIRST);
+}
+
+/***********************************************************************
+ *		DrawDocumentAttachUI
+ ***********************************************************************
+ * The document opened: its content part set for the large document
+ * model and unmanaged geometry, the superclass, the size to the view,
+ * the rulers attached, the body added as the first child (not dirtied:
+ * neither the document nor the body's parent pointer is saved) and told
+ * it is attached, with the head.
+ */
+@extern method DrawDocumentClass, MSG_GEN_DOCUMENT_ATTACH_UI_TO_DOCUMENT
+{
+    VisContentInstance *vci;
+    optr body;
+
+    (void) pself;
+    ObjInitializePart(oself, word_offsetof(VisBase, Vis_offset));
+    vci = (VisContentInstance *) ObjDerefVis(oself);
+    vci->VCNI_attrs |= VCNA_LARGE_DOCUMENT_MODEL |
+		       VCNA_WINDOW_COORDINATE_MOUSE_EVENTS;
+    vci->VI_attrs &= ~VA_MANAGED;
+    vci->VI_optFlags &= ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+    vci->VCI_geoAttrs |= VCGA_CUSTOM_MANAGE_CHILDREN;
+
+    @callsuper();
+    DrawDocumentSendDocumentSizeToView(oself);
+    DrawDocumentAttachRulerUI(oself);
+
+    body = DrawDocumentGetGrObjBody(oself);
+    @call oself::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_FIRST);
+    @send body::MSG_GB_ATTACH_UI(@DrawGrObjHeadObj);
+}
+
+/***********************************************************************
+ *		DrawDocumentDetachRulerUI
+ ***********************************************************************
+ * The ruler views without contents, the rulers removed from the
+ * contents.
+ */
+static void
+DrawDocumentDetachRulerUI(optr doc)
+{
+    MemHandle display, rulers;
+
+    ECCheckDocument(doc);
+    display = DocGen(doc)->GDI_display;
+    @send ConstructOptr(display, OptrToChunk(@DrawColumnViewObjTemp))::
+	MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+    @send ConstructOptr(display, OptrToChunk(@DrawRowViewObjTemp))::
+	MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+
+    rulers = DrawDocumentGetBodyGOAMRulerMemHandle(doc);
+    @send ConstructOptr(rulers, OptrToChunk(@DrawRowRulerObjTemp))::
+	MSG_VIS_REMOVE(VUM_MANUAL);
+    @send ConstructOptr(rulers, OptrToChunk(@DrawColumnRulerObjTemp))::
+	MSG_VIS_REMOVE(VUM_MANUAL);
+}
+
+/***********************************************************************
+ *		DrawDocumentDetachUI
+ ***********************************************************************
+ * The document closing (the mirror of the attach, both run when the
+ * document goes to and comes from state): the body told and removed
+ * from the document, the rulers detached, then the superclass.
+ */
+@extern method DrawDocumentClass, MSG_GEN_DOCUMENT_DETACH_UI_FROM_DOCUMENT
+{
+    optr body;
+
+    (void) pself;
+    body = DrawDocumentGetGrObjBody(oself);
+    @send body::MSG_GB_DETACH_UI();
+    @send body::MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_MANUAL);
+    DrawDocumentDetachRulerUI(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DrawSuspendWindowTree, DrawUnSuspendWindowTree
+ ***********************************************************************
+ * Window updates suspended (resumed) for win, then as the asm did for
+ * its first child and that child's next sibling, each the same way (so
+ * a window's third and later children are not reached: the asm's
+ * recursion, kept).  0: nothing.
+ */
+void
+DrawSuspendWindowTree(WindowHandle win)
+{
+    WindowHandle child = 0, sibling = 0;
+
+    if (!win)
+	return;
+    WinSuspendUpdate(win);
+    WinGetInfo(win, WIT_FIRST_CHILD_WIN, &child);
+    if (!child)
+	return;
+    DrawSuspendWindowTree(child);
+    WinGetInfo(child, WIT_NEXT_SIBLING_WIN, &sibling);
+    DrawSuspendWindowTree(sibling);
+}
+
+void
+DrawUnSuspendWindowTree(WindowHandle win)
+{
+    WindowHandle child = 0, sibling = 0;
+
+    if (!win)
+	return;
+    WinUnSuspendUpdate(win);
+    WinGetInfo(win, WIT_FIRST_CHILD_WIN, &child);
+    if (!child)
+	return;
+    DrawUnSuspendWindowTree(child);
+    WinGetInfo(child, WIT_NEXT_SIBLING_WIN, &sibling);
+    DrawUnSuspendWindowTree(sibling);
+}
+
+/***********************************************************************
+ *		DrawDocumentInitiateTemplateWizard
+ ***********************************************************************
+ * Nothing while a modal window is up ("Done" handling).  Else every
+ * window of the primary suspended (for a clean look while the wizard
+ * finds out whether the document has one), the wizard's block
+ * duplicated (run by the application's thread), the dialog added to the
+ * application, its image told the document's path, the wizard told the
+ * document and made usable.  MSG_DRAW_DOCUMENT_UNSUSPEND_WIN_UPDATE
+ * resumes the windows.
+ */
+@extern method DrawDocumentClass, MSG_GEN_DOCUMENT_INITIATE_TEMPLATE_WIZARD
+{
+    optr app;
+    WindowHandle win;
+    ThreadHandle thread;
+    MemHandle wizard;
+
+    (void) pself;
+    app = GeodeGetAppObject(0);
+    if (OptrToHandle(@call app::MSG_GEN_APPLICATION_GET_MODAL_WIN()))
+	return;
+
+    win = @call DrawPrimary::MSG_VIS_QUERY_WINDOW();
+    DrawSuspendWindowTree(win);
+
+    thread = (ThreadHandle) MemGetInfo(OptrToHandle(app), MGIT_EXEC_THREAD);
+    wizard = ObjDuplicateResource(OptrToHandle(@TemplateWizardDialog), 0,
+				  thread);
+    @call app::MSG_GEN_ADD_CHILD(
+		ConstructOptr(wizard, OptrToChunk(@TemplateWizardDialog)),
+		CCO_LAST | CCF_MARK_DIRTY);
+
+    @call ConstructOptr(wizard, OptrToChunk(@TemplateWizardDocumentImage))::
+	MSG_DRAW_TEMPLATE_IMAGE_SET_IMAGE_PATH(params->DCP_path,
+					       params->DCP_diskHandle);
+    @send ConstructOptr(wizard, OptrToChunk(@TemplateWizardDialog))::
+	MSG_DRAW_TEMPLATE_WIZARD_INITIALIZE(oself);
+    @send ConstructOptr(wizard, OptrToChunk(@TemplateWizardDialog))::
+	MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/***********************************************************************
+ *		DrawDocumentDrawMargins
+ ***********************************************************************
+ * The margins as a 50% inverse black rectangle, the document's size
+ * inset by them.
+ */
+static void
+DrawDocumentDrawMargins(optr doc, GStateHandle gstate)
+{
+    RectDWord r;
+    dword width, height;
+    PageLayout layout;
+    word left, top, right, bottom;
+
+    ECCheckDocument(doc);
+    GrSetLineWidth(gstate, 0);
+    GrSetLineMaskSys(gstate, SDM_50 | SDM_INVERSE);
+    GrSetLineColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+
+    DrawDocumentGetDocumentDimensions(doc, &width, &height, &layout);
+    r.RD_right = width;
+    r.RD_bottom = height;
+    r.RD_left = 0;
+    r.RD_top = 0;
+
+    DrawDocumentGetDocumentMargins(doc, &left, &top, &right, &bottom);
+    r.RD_left += (dword) left;
+    r.RD_top += (dword) top;
+    r.RD_right -= (dword) right;
+    r.RD_bottom -= (dword) bottom;
+
+    GrObjDraw32BitRect(&r, gstate);
+}
+
+/***********************************************************************
+ *		DrawDocumentVisDraw
+ ***********************************************************************
+ * Not when printing: the grid (light blue) and the guides (light red)
+ * drawn by the ruler and the margins, before the superclass draws the
+ * body.
+ */
+@extern method DrawDocumentClass, MSG_VIS_DRAW
+{
+    (void) pself;
+    if (!(drawFlags & DF_PRINT)) {
+	GrSetLineWidth(gstate, 0);
+	GrSetLineColor(gstate, CF_INDEX, C_LIGHT_BLUE, 0, 0);
+	GrSetLineMaskSys(gstate, SDM_50 | SDM_INVERSE);
+	@send DocColumnRuler(oself)::MSG_VIS_RULER_DRAW_GRID(gstate);
+	GrSetLineColor(gstate, CF_INDEX, C_LIGHT_RED, 0, 0);
+	@send DocColumnRuler(oself)::MSG_VIS_RULER_DRAW_GUIDES(gstate);
+	DrawDocumentDrawMargins(oself, gstate);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DrawDocumentGainedTargetExcl
+ ***********************************************************************
+ * The superclass, the ruler told the document has the selection, the
+ * page size controller updated.
+ */
+@extern method DrawDocumentClass, MSG_META_GAINED_TARGET_EXCL
+{
+    (void) pself;
+    @callsuper();
+    @send DocColumnRuler(oself)::MSG_VIS_RULER_GAINED_SELECTION(oself);
+    DrawDocumentUpdatePageSizeControl(oself);
+}
+
+/***********************************************************************
+ *		DrawDocumentLostTargetExcl
+ ***********************************************************************/
+@extern method DrawDocumentClass, MSG_META_LOST_TARGET_EXCL
+{
+    (void) pself;
+    @send DocColumnRuler(oself)::MSG_VIS_RULER_LOST_SELECTION();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DrawDocumentSendClassedEvent
+ ***********************************************************************
+ * An event for GrObjHeadClass goes to the head, one for VisRulerClass
+ * (not its subclasses, as in the asm) to the column ruler, the rest to
+ * the superclass.
+ */
+@extern method DrawDocumentClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+    ClassStruct *cls;
+
+    (void) pself;
+    (void) ObjGetMessageInfo(event, &dest);
+    cls = (ClassStruct *) (uintptr_t) dest;
+    if (cls == &GrObjHeadClass) {
+	@send DrawGrObjHeadObj::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
+	return;
+    }
+    if (cls == &VisRulerClass) {
+	@send DocColumnRuler(oself)::MSG_META_SEND_CLASSED_EVENT(event,
+								  whereTo);
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DrawDocumentLoadStyleSheet
+ ***********************************************************************
+ * The styles of another GeoDraw document: its attribute manager's style,
+ * area and line arrays (the attribute manager read in the file's body
+ * block, not loaded as an object) are the transfer arrays given to this
+ * document's attribute manager; the file closed after.
+ */
+@extern method DrawDocumentClass, MSG_META_STYLED_OBJECT_LOAD_STYLE_SHEET
+{
+    VMFileHandle file;
+    MemHandle mh;
+    DrawMapBlock *map;
+    VMBlockHandle block, styles, areas, lines;
+    GrObjAttributeManagerInstance *goam;
+    StyleSheetParams ssp;
+
+    (void) pself;
+    file = StyleSheetOpenFileForImport(params);
+    if (!file)
+	return;
+
+    map = VMLock(file, VMGetMapBlock(file), &mh);
+    block = map->DMB_bodyRulerGOAM;
+    VMUnlock(mh);
+    (void) VMLock(file, block, &mh);
+    goam = ObjDeref1(ConstructOptr(mh, OptrToChunk(@DrawGOAMObjTemp)));
+    styles = goam->GOAMI_grObjStyleArrayHandle;
+    areas = goam->GOAMI_areaAttrArrayHandle;
+    lines = goam->GOAMI_lineAttrArrayHandle;
+    VMUnlock(mh);
+
+    memset(&ssp, 0, sizeof(ssp));
+    ssp.SSP_xferStyleArray.SCD_vmFile = file;
+    ssp.SSP_xferAttrArrays[0].SCD_vmFile = file;
+    ssp.SSP_xferAttrArrays[1].SCD_vmFile = file;
+    ssp.SSP_xferStyleArray.SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    ssp.SSP_xferAttrArrays[0].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    ssp.SSP_xferAttrArrays[1].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    ssp.SSP_xferStyleArray.SCD_vmBlockOrMemHandle = styles;
+    ssp.SSP_xferAttrArrays[0].SCD_vmBlockOrMemHandle = areas;
+    ssp.SSP_xferAttrArrays[1].SCD_vmBlockOrMemHandle = lines;
+    @send DrawDocumentGetGOAM(oself)::MSG_GOAM_LOAD_STYLE_SHEET(&ssp);
+
+    VMClose(file, FILE_NO_ERRORS);
+}
+
+/***********************************************************************
+ *		DrawDocumentVupCreateGState
+ ***********************************************************************
+ * The superclass's gstate, its text dithered.
+ */
+@extern method DrawDocumentClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    gstate = @callsuper();
+    GrSetTextColorMap(gstate, CMT_DITHER);
+    return gstate;
+}
+
+/***********************************************************************
+ *		DrawDocumentDrawUnSuspend
+ ***********************************************************************
+ * The windows of the primary suspended for the template wizard resumed.
+ */
+@extern method DrawDocumentClass, MSG_DRAW_DOCUMENT_UNSUSPEND_WIN_UPDATE
+{
+    WindowHandle win;
+
+    (void) pself;
+    (void) oself;
+    win = @call DrawPrimary::MSG_VIS_QUERY_WINDOW();
+    DrawUnSuspendWindowTree(win);
+}
+
+/***********************************************************************
+ *		DrawDocumentControlInitiate
+ ***********************************************************************
+ * The superclass; then the Design Assistant counts as launched.
+ */
+@extern method DrawGenDocumentControlClass,
+	MSG_GEN_DOCUMENT_CONTROL_INITIATE_USE_TEMPLATE_DOC
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->DGDC_DALaunched = 1;
+}
+
+/***********************************************************************
+ *		DrawDocumentControl
+ ***********************************************************************
+ * 1 if the Design Assistant was ever launched, else 0.
+ */
+@extern method DrawGenDocumentControlClass,
+	MSG_DRAW_DOCUMENT_CONTROL_LAUNCHED_DA
+{
+    (void) oself;
+    return pself->DGDC_DALaunched;
+}

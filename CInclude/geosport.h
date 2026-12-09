@@ -69,6 +69,15 @@ typedef uint16_t	wchar;		/* GEOS DBCS character: 16 bit */
 	typedef char _geos_dos16_size_##type[sizeof(type) == (size) ? 1 : -1]
 #endif
 
+/* a char array that holds no terminating NUL (a GeodeToken's characters):
+ * GCC's nonstring, so its initialization from a string of its length
+ * is no -Wunterminated-string-initialization */
+#if defined(__GNUC__) && __GNUC__ >= 8
+#define GEOS_NONSTRING		__attribute__((nonstring))
+#else
+#define GEOS_NONSTRING
+#endif
+
 /* --- handles and object pointers ----------------------------------------- */
 typedef uint32_t	Handle;
 typedef word		ChunkHandle;	/* offset in an LMem block */

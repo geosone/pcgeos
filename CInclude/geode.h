@@ -301,7 +301,7 @@ typedef word ManufacturerID;
 #define	MANUFACTURER_ID_TBD 			MANUFACTURER_ID_NOKIA
 
 typedef struct {
-    TokenChars		GT_chars;
+    TokenChars		GT_chars GEOS_NONSTRING;
     ManufacturerID	GT_manufID;
 } GeodeToken;
 

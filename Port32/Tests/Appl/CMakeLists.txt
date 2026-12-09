@@ -16,6 +16,18 @@ geos_test_program(test_geocalc
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
 geos_add_test(app.geocalc test_geocalc DISPLAY)
 
+# GeoDraw (Appl/GeoDraw) the same way, driven by gdtest: up, a new
+# document, a rectangle drawn with the mouse, saved, closed and opened
+# again, printed to a file, quit
+if(TARGET geode_draw)
+  geos_test_program(test_geodraw
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math spline bitmap grobj impex ansic spell
+                          draw gdtest pscript filestr eps compress berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.geodraw test_geodraw DISPLAY)
+endif()
+
 # The run tree (Loader/CMakeLists.txt) as a user starts it: installed
 # into RTTOP (runtree.install), then booted by the program geos in it
 # with its geos.ini, which runtree.cmake layers under a geos.ini that

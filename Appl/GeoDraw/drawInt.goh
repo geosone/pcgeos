@@ -1,0 +1,350 @@
+/*
+ * drawInt.goh -- GeoDraw, the drawing application, in C (Port32): what
+ * its files share (drawGeode.def, drawConstant.def, drawGlobal.def,
+ * drawLevel.def and the class definitions drawApplication.def,
+ * drawDocument.def, drawDisplay.def, drawGrObjBody.def,
+ * UI/uiConstant.def, UI/uiGifImage.def).  drawProto.goh, @included at
+ * the end, has the routines called across files.  The 16-bit build keeps
+ * the asm; nothing here is seen by it.  Port32/ABI.md 13bt.
+ *
+ * The build is the one of draw.gp and local.mk: BITMAP_EDITING on
+ * (_BITMAP_EDITING), GPC, DBCS and PZ_PCGEOS off (the reference 16-bit
+ * build Local/gbuild/localpc/ensemble/world/draw.geo has none of them).
+ * There is no C for Document/BackupdocumentDocument.asm (a copy that
+ * documentManager.asm does not include); the 1.X conversion
+ * (Document/documentConvert.asm) loads the convert library from its
+ * directory as the asm does.
+ *
+ * The asm's register model and its C counterpart:
+ *   *ds:si  the object of a method        optr oself (pself as goc gives
+ *                                          it; ObjDeref* again after
+ *                                          anything that may move the
+ *                                          block)
+ *   *ds:si  the document in a routine      optr doc (first parameter)
+ *   ^lbx:si an object                      optr
+ *   bx      the document's VM file         VMFileHandle file
+ *   carry   result                         Boolean, TRUE = set
+ *   ss:bp   a structure of the caller      a pointer to it
+ * Routines that called "ObjMessage" on an object in a duplicated block
+ * (the main view's DrawMainResTemp copy, the body's
+ * DrawBodyRulerGOAMResTemp copy, the ruler contents'
+ * DrawDocumentRulerContentResTemp copy) build the optr with
+ * ConstructOptr(block, OptrToChunk(@Object)): the chunk is the
+ * template's.
+ *
+ * Threads: the "ui-object" resources (the primary, the menus, the
+ * controllers, DrawMainResTemp's display and views) run on GeoDraw's UI
+ * thread, the documents, the body, the attribute manager and the rulers
+ * on its process thread (Port32/ABI.md 7.1).  Where the asm sent to an
+ * object of the other thread without MF_CALL the C sends too (a call in
+ * either direction while the other thread calls back would deadlock).
+ *
+ * Data compatibility (decided per structure):
+ * - The document is a VM file: its map block is DrawMapBlock below, in
+ *   the DOS16 bytes (DRAW_PACKED); DMB_bodyRulerGOAM is the VM block of
+ *   the object block with the grobj body, the attribute manager and the
+ *   rulers (GrObj, 13bo; rulers, the ruler library's), whose objects the
+ *   kernel converts on read and write (13d).
+ * - Memory only, Port32 layout: the instance data, the template wizard's
+ *   ReplacementTextItem array, the GIF decoder's buffers.
+ * - The GIF files of the template wizard are read in their own bytes
+ *   (GIFFileHeader and GIFImageHeader packed, little-endian words).
+ */
+#ifndef __DRAWINT_GOH
+#define __DRAWINT_GOH
+
+@include <stdapp.goh>
+@include <ruler.goh>
+@include <grobj.goh>
+@include <Objects/splineC.goh>
+@include <Objects/bitmapC.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/Text/tCtrlC.goh>
+@include <impex.goh>
+@include <spool.goh>
+@include <spell.goh>
+@include <Objects/gToolCC.goh>
+@include <Objects/gViewCC.goh>
+#include <geos.h>
+#include <object.h>
+#include <vm.h>
+#include <lmem.h>
+#include <chunkarr.h>
+#include <char.h>
+#include <localize.h>
+#include <initfile.h>
+#include <token.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <file.h>
+#include <timedate.h>
+#include <Ansi/string.h>
+
+/* the structures of the document's map block and of the GIF files:
+ * their bytes */
+#define DRAW_PACKED	__attribute__((packed))
+
+#define _BITMAP_EDITING	1
+
+/***********************************************************************
+ *		Fatal errors (drawConstant.def; enum FatalErrors from 0)
+ ***********************************************************************/
+
+enum {
+    DRAW_ERROR_MISSING_MAP_BLOCK,
+    DRAW_CANT_MATCH_PAGE_SIZE,
+    DRAW_NOT_A_DRAW_DOCUMENT
+};
+
+/***********************************************************************
+ *		Constants (drawConstant.def)
+ ***********************************************************************/
+
+#define DOCUMENT_PROTOCOL_MAJOR		4
+#define DOCUMENT_PROTOCOL_MINOR		0
+
+#define HORIZONTAL_SCROLL_INCREMENT	40
+#define VERTICAL_SCROLL_INCREMENT	40
+
+#define DEFAULT_DOCUMENT_WIDTH		612
+#define DEFAULT_DOCUMENT_HEIGHT		792
+
+#define DEFAULT_GRID_SPACING		36	/* (not PZ_PCGEOS) */
+
+#define HEADER_HEIGHT			15
+#define HEADER_WIDTH			15
+
+/* localize.def's end of the date formats (the first time format), which
+ * localize.h lacks; the wizard's date list (UI/uiTemplate.ui) uses it */
+#ifndef DTF_END_DATE_FORMATS
+#define DTF_END_DATE_FORMATS	DTF_HMS
+#endif
+
+/***********************************************************************
+ *		User levels (drawLevel.def)
+ ***********************************************************************/
+
+/* DrawToolbarStates: the tool bars shown */
+typedef WordFlags DrawToolbarStates;
+#define GCTS_SHOW_STYLE_BAR		0x0010
+#define GCTS_SHOW_FUNCTION_BAR		0x0008
+#define GCTS_SHOW_GRAPHICS_BAR		0x0004
+#define GCTS_SHOW_DRAWING_TOOLS		0x0002
+#define GCTS_SHOW_BITMAP_TOOLS		0x0001
+
+#define INTRODUCTORY_BAR_STATES	0
+#define BEGINNING_BAR_STATES	GCTS_SHOW_STYLE_BAR
+#define INTERMEDIATE_BAR_STATES	BEGINNING_BAR_STATES
+#define ADVANCED_BAR_STATES	(INTERMEDIATE_BAR_STATES | \
+				 GCTS_SHOW_DRAWING_TOOLS)
+#define DEFAULT_BAR_STATES	ADVANCED_BAR_STATES
+
+/* DrawFeatures: the features of a user level (GAI_appFeatures) */
+typedef WordFlags DrawFeatures;
+#define DF_INTERACTIVE_CREATE		0x8000
+#define DF_BASIC_OPTIONS		0x4000
+#define DF_EXTENDED_OPTIONS		0x2000
+#define DF_BASIC_GEOMETRY		0x1000
+#define DF_EXTENDED_GEOMETRY		0x0800
+#define DF_BASIC_ATTRIBUTES		0x0400
+#define DF_EXTENDED_ATTRIBUTES		0x0200
+#define DF_BASIC_TEXT_EDITING		0x0100
+#define DF_EXTENDED_TEXT_EDITING	0x0080
+#define DF_BASIC_POLYLINE_EDITING	0x0040
+#define DF_EXTENDED_POLYLINE_EDITING	0x0020
+#define DF_RULERS			0x0010
+#define DF_BITMAP_EDITING		0x0008
+#define DF_IMPEX			0x0004
+
+#define INTRODUCTORY_FEATURES	DF_INTERACTIVE_CREATE
+#define BEGINNING_FEATURES	(INTRODUCTORY_FEATURES | \
+				 DF_BASIC_GEOMETRY | \
+				 DF_BASIC_TEXT_EDITING | \
+				 DF_BASIC_POLYLINE_EDITING | \
+				 DF_IMPEX)
+#define INTERMEDIATE_FEATURES	(BEGINNING_FEATURES | \
+				 DF_BASIC_ATTRIBUTES | \
+				 DF_BASIC_OPTIONS | \
+				 DF_EXTENDED_GEOMETRY | \
+				 DF_EXTENDED_ATTRIBUTES | \
+				 DF_RULERS | \
+				 DF_BITMAP_EDITING)
+#define ADVANCED_FEATURES	(INTERMEDIATE_FEATURES | \
+				 DF_EXTENDED_OPTIONS | \
+				 DF_EXTENDED_TEXT_EDITING | \
+				 DF_EXTENDED_POLYLINE_EDITING)
+#define DEFAULT_FEATURES	ADVANCED_FEATURES
+
+/***********************************************************************
+ *		The document's map block (drawDocument.def): DOS16 bytes
+ ***********************************************************************/
+
+typedef struct {
+    word		DMB_bodyRulerGOAM;	/* VM block: the body, the
+						 * attribute manager and the
+						 * rulers */
+    dword		DMB_width;		/* the document's size in */
+    dword		DMB_height;		/* points */
+    PageLayout		DMB_orientation;
+    Rectangle		DMB_margins;
+} DRAW_PACKED DrawMapBlock;
+
+/***********************************************************************
+ *		The template wizard (UI/uiConstant.def)
+ ***********************************************************************/
+
+typedef ByteEnum DrawTemplateWizardDataType;
+#define DTWDT_TEXT		0
+#define DTWDT_DATE		1
+#define DTWDT_USER_NAME		2
+#define DTWDT_USER_ADDRESS	3
+#define DTWDT_USER_PHONE	4
+#define DTWDT_USER_EMAIL	5
+
+typedef ByteFlags DrawTemplateWizardState;
+#define DTWS_SEARCHING		0x80
+#define DTWS_FINISHED		0x40
+#define DTWS_REPLACING		0x20
+#define DTWS_DESTROYING		0x10
+#define DTWS_DETACHING		0x08
+
+/* an entry of the wizard's text array (memory only) */
+typedef struct {
+    DrawTemplateWizardDataType	RTI_dataType;
+    MemHandle			RTI_dataBlock;
+    word			RTI_extraData;
+} ReplacementTextItem;
+
+/***********************************************************************
+ *		GIF files (UI/uiGifImage.def): their bytes
+ ***********************************************************************/
+
+typedef ByteFlags GIFGlobalFlags;
+#define GIFGF_COLORTABLE		0x80
+#define GIFGF_COLORRESOLUTION		0x70
+#define GIFGF_COLORRESOLUTION_OFFSET	4
+#define GIFGF_SORT			0x08
+#define GIFGF_COLORTABLESIZE		0x07
+
+typedef struct {
+    char		GIFFH_signature[3];	/* "GIF" */
+    char		GIFFH_version[3];	/* "87a" */
+    word		GIFFH_screenWidth;
+    word		GIFFH_screenHeight;
+    GIFGlobalFlags	GIFFH_globalFlags;
+    byte		GIFFH_backgroundColor;
+    byte		GIFFH_aspectRatio;
+    /* GIFFH_globalColorTable: RGBValue[] follows */
+} DRAW_PACKED GIFFileHeader;
+
+typedef ByteFlags GIFLocalFlags;
+#define GIFLF_COLORTABLE		0x80
+#define GIFLF_INTERLACE			0x40
+#define GIFLF_SORT			0x20
+#define GIFLF_RESERVED			0x18
+#define GIFLF_COLORTABLESIZE		0x07
+
+typedef struct {
+    byte		GIFIH_separator;	/* 0x2c */
+    word		GIFIH_leftPosition;
+    word		GIFIH_rightPosition;
+    word		GIFIH_width;
+    word		GIFIH_height;
+    GIFLocalFlags	GIFIH_localFlags;
+} DRAW_PACKED GIFImageHeader;
+
+/***********************************************************************
+ *		Classes
+ ***********************************************************************/
+
+/* the process (drawGeode.def; Main/mainInit.goc) */
+@class DrawProcessClass, GenProcessClass;
+@endc
+
+/* the application (drawApplication.def; UI/uiDrawApplication.goc) */
+@class DrawApplicationClass, GenApplicationClass;
+    /* UserLevelList's apply: the selection is the DrawFeatures */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_DRAW_APPLICATION_SET_USER_LEVEL;
+    @message void MSG_DRAW_APPLICATION_CHANGE_USER_LEVEL();
+    @message void MSG_DRAW_APPLICATION_CANCEL_USER_LEVEL();
+    @message void MSG_DRAW_APPLICATION_INITIATE_FINE_TUNE();
+    @message void MSG_DRAW_APPLICATION_FINE_TUNE();
+    @message void MSG_DRAW_APPLICATION_QUERY_RESET_OPTIONS();
+    /* UserLevelList's status message (no handler: "if 0" in the asm) */
+    @message (GEN_ITEM_GROUP_STATUS_MSG)
+		MSG_DRAW_APPLICATION_USER_LEVEL_STATUS;
+    @default GAI_appFeatures = DEFAULT_FEATURES;
+@endc
+
+/* the document (drawDocument.def; Document/documentDocument.goc) */
+@class DrawDocumentClass, GenDocumentClass;
+    @uses VisContentClass;
+    /* WinUnSuspend late, once the dirty work is done */
+    @message void MSG_DRAW_DOCUMENT_UNSUSPEND_WIN_UPDATE();
+@endc
+
+/* the template wizard's picture (drawDocument.def; UI/uiTemplate.goc) */
+@class DrawTemplateImageClass, GenGlyphClass;
+    @message void MSG_DRAW_TEMPLATE_IMAGE_SET_IMAGE_PATH(
+			const char *path, DiskHandle disk);
+    @message void MSG_DRAW_TEMPLATE_IMAGE_OPEN_IMAGE_FILE(
+			const char *fileName);
+    @message void MSG_DRAW_TEMPLATE_IMAGE_CLOSE_IMAGE_FILE();
+    @instance PathName	DTI_pathBuffer = "";
+    @instance DiskHandle	DTI_pathDisk = 0;
+    @instance optr	DTI_bitmap = 0;
+    @instance Point	DTI_bitmapSize = {0, 0};
+@endc
+
+/* the display (drawDisplay.def; Document/documentDisplay.goc) */
+@class DrawDisplayClass, GenDisplayClass;
+    @message void MSG_DRAW_DISPLAY_UPDATE_RULERS(
+			RulerShowControlAttributes attrs);
+@endc
+
+/* the body (drawGrObjBody.def; Document/documentBody.goc) */
+@class DrawGrObjBodyClass, GrObjBodyClass;
+@endc
+
+/* the controllers (UI/uiConstant.def; UI/uiMain.goc) */
+@class SubclassedDuplicateControlClass, GrObjDuplicateControlClass;
+@endc
+@class SubclassedPasteInsideControlClass, GrObjPasteInsideControlClass;
+@endc
+@class DrawImportControlClass, ImportControlClass;
+@endc
+@class DrawExportControlClass, ExportControlClass;
+@endc
+
+/* the template wizard (UI/uiConstant.def; UI/uiTemplate.goc) */
+@class DrawTemplateWizardClass, GenInteractionClass;
+    @message void MSG_DRAW_TEMPLATE_WIZARD_INITIALIZE(optr document);
+    @message void MSG_DRAW_TEMPLATE_WIZARD_FIND_NEXT_TAG();
+    @message void MSG_DRAW_TEMPLATE_WIZARD_REPLACE_TAG();
+    /* (the block is freed by the method) */
+    @message void MSG_DRAW_TEMPLATE_WIZARD_PARSE_TAGS(MemHandle tags);
+    @message void MSG_DRAW_TEMPLATE_WIZARD_TAG_NOT_FOUND();
+    @message void MSG_DRAW_TEMPLATE_WIZARD_CANCEL_AND_CLOSE();
+    @message void MSG_DRAW_TEMPLATE_WIZARD_UNDO();
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_DRAW_TEMPLATE_WIZARD_DATE_SELECTED;
+    @message (GEN_TEXT_STATUS_MSG) MSG_DRAW_TEMPLATE_WIZARD_FIELD_TEXT_STATUS;
+    @instance optr			DTWI_document = 0;
+    @instance DrawTemplateWizardState	DTWI_state = 0;
+    @instance word			DTWI_tagNum = 0;
+    @instance DrawTemplateWizardDataType DTWI_dataType = 0;
+    @instance ChunkHandle		DTWI_textArray = 0;
+@endc
+
+@class DrawTemplateFieldTextClass, GenTextClass;
+@endc
+
+@class DrawGenDocumentControlClass, GenDocumentControlClass;
+    /* 1 if GeoDraw ever launched the Design Assistant (which then never
+     * quits it), else 0 */
+    @message byte MSG_DRAW_DOCUMENT_CONTROL_LAUNCHED_DA();
+    @instance byte	DGDC_DALaunched = 0;
+@endc
+
+@include "drawProto.goh"
+
+#endif /* __DRAWINT_GOH */

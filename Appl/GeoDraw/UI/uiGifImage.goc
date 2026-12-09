@@ -1,0 +1,509 @@
+/*
+ * uiGifImage.goc -- after uiGifImage.asm: a GIF file (87a or 89a, the
+ * first image) turned into a GEOS bitmap in the clipboard file, for the
+ * picture of the template wizard (uiTemplate.goc).  The LZW decoder is
+ * the asm's step by step, in words as there; the GIF file headers are
+ * read in their own bytes (GIFFileHeader, GIFImageHeader of drawInt.goh,
+ * packed, little-endian).  Port32/ABI.md 13bt.
+ */
+@include "drawInt.goh"
+#include <hugearr.h>
+#include <win.h>
+
+#define MIN_INITIAL_LZW_CODE_SIZE	2
+#define MAX_INITIAL_LZW_CODE_SIZE	9
+
+#define GIF_IMAGE_MARKER		0x2c
+#define GIF_EXTENSION_MARKER		0x21
+
+#define GIF_FILE_BUFFER_SIZE		512
+
+/*
+ * LZWDecodeVars (uiGifImage.def).  Port32: byte_buff has two bytes more
+ * than the asm's 258: a code at the end of a full block is read as two
+ * words, whose last bytes the asm took from the next local (masked off).
+ */
+#define LZW_BYTE_BUFF_SIZE		(256 + 2 + 2)
+
+typedef struct {
+    word	LZWDV_initial_size;
+    word	LZWDV_curr_size;
+    word	LZWDV_clear;
+    word	LZWDV_ending;
+    word	LZWDV_newcodes;
+    word	LZWDV_top_slot;
+    word	LZWDV_slot;
+    word	LZWDV_code;
+    word	LZWDV_stack_ptr;
+    word	LZWDV_fc;
+    word	LZWDV_oc;
+    /* the static variables for separating out codes */
+    word	LZWDV_block_size;	/* bits in byte_buff */
+    word	LZWDV_nbits_left;	/* bits not yet taken */
+    byte	LZWDV_byte_buff[LZW_BYTE_BUFF_SIZE];
+} LZWDecodeVars;
+
+/*
+ * LZWDecodeBuffers (uiGifImage.def): one block, as in the asm, so that
+ * the offsets are those of the asm (the stack first, at 0)
+ */
+#define LZWDS_STACK_SIZE	4096
+#define LZWDS_stack		0
+#define LZWDS_suffix		(LZWDS_stack + 4096)
+#define LZWDS_prefix		(LZWDS_suffix + 4096)	/* words */
+#define LZWDS_scanline		(LZWDS_prefix + 4096 * 2)
+
+/* the asm's stack frame of ConvertGifToBitmap */
+typedef struct {
+    GIFFileHeader	gifFileHeader;
+    GIFImageHeader	gifImageHeader;
+    LZWDecodeVars	lzwDecodeVars;
+    RGBValue		colorTable[256];
+    word		pixCol;
+    word		pixRow;
+    word		interlacePass;
+    word		numColors;
+    BMType		bitmapType;
+    VMFileHandle	bitmapFile;
+    VMBlockHandle	bitmapBlock;
+    word		bufferBytes;	/* bytes of fileBuffer not yet read */
+    word		bufferLength;	/* bytes in fileBuffer */
+    FileHandle		fileHandle;
+    byte		fileBuffer[GIF_FILE_BUFFER_SIZE];
+    byte		*buffers;	/* LZWDecodeBuffers */
+} GifFrame;
+
+static const word codeMask[] = {
+    0x0000, 0x0001, 0x0003, 0x0007, 0x000F, 0x001F, 0x003F,
+    0x007F, 0x00FF, 0x01FF, 0x03FF, 0x07FF, 0x0FFF
+};
+
+/* the interlace passes: first row and increment */
+static const word baseRow[] = {0, 4, 2, 1};
+static const word rowIncr[] = {8, 8, 4, 2};
+
+/***********************************************************************
+ *		Reading the file
+ ***********************************************************************/
+
+/*
+ * GIFReadGIFFileData: count bytes of the file to buf through the file
+ * buffer; TRUE if the file has not as many
+ */
+static Boolean
+GIFReadGIFFileData(GifFrame *f, byte *buf, word count)
+{
+    while (count > GIF_FILE_BUFFER_SIZE) {
+	if (GIFReadGIFFileData(f, buf, GIF_FILE_BUFFER_SIZE))
+	    return TRUE;
+	count -= GIF_FILE_BUFFER_SIZE;
+	buf += GIF_FILE_BUFFER_SIZE;
+    }
+
+    if (f->bufferBytes < count) {
+	word got;
+
+	/* the bytes not read moved to the front, the rest filled */
+	memmove(f->fileBuffer,
+		f->fileBuffer + f->bufferLength - f->bufferBytes,
+		f->bufferBytes);
+	f->bufferLength = f->bufferBytes;
+	got = FileRead(f->fileHandle, f->fileBuffer + f->bufferBytes,
+		       GIF_FILE_BUFFER_SIZE - f->bufferBytes, FALSE);
+	f->bufferBytes += got;
+	f->bufferLength += got;
+	if (f->bufferBytes < count)
+	    return TRUE;
+    }
+
+    memcpy(buf, f->fileBuffer + f->bufferLength - f->bufferBytes, count);
+    f->bufferBytes -= count;
+    return FALSE;
+}
+
+/* GIFLoadColorTable: numColors RGBValues into the color table */
+static Boolean
+GIFLoadColorTable(GifFrame *f)
+{
+    return GIFReadGIFFileData(f, (byte *) f->colorTable,
+			      (word) (f->numColors * 3));
+}
+
+/*
+ * GIFLoadFileHeader: the file header and the global color table.  As
+ * the asm, the color table is read whether the header has the
+ * GIFGF_COLORTABLE flag or not.
+ */
+static Boolean
+GIFLoadFileHeader(GifFrame *f)
+{
+    if (GIFReadGIFFileData(f, (byte *) &f->gifFileHeader,
+			   sizeof(GIFFileHeader)) ||
+	memcmp(f->gifFileHeader.GIFFH_signature, "GIF", 3) != 0 ||
+	(memcmp(f->gifFileHeader.GIFFH_version, "87a", 3) != 0 &&
+	 memcmp(f->gifFileHeader.GIFFH_version, "89a", 3) != 0)) {
+	EC_WARNING(-1);
+	return TRUE;
+    }
+    f->numColors = (word) (1 <<
+	((f->gifFileHeader.GIFFH_globalFlags & GIFGF_COLORTABLESIZE) + 1));
+    return GIFLoadColorTable(f);
+}
+
+/*
+ * GIFLoadImageHeader: the extensions skipped up to the image header,
+ * then the local color table if any
+ */
+static Boolean
+GIFLoadImageHeader(GifFrame *f)
+{
+    byte *label = (byte *) &f->gifImageHeader;
+    byte *buff = f->lzwDecodeVars.LZWDV_byte_buff;
+    byte flags;
+
+    for (;;) {
+	if (GIFReadGIFFileData(f, label, 1))
+	    return TRUE;
+	if (*label == GIF_IMAGE_MARKER)
+	    break;
+	if (*label != GIF_EXTENSION_MARKER)
+	    return TRUE;
+
+	/* the extension introducer, then the blocks up to an empty one */
+	(void) GIFReadGIFFileData(f, buff, 1);
+	for (;;) {
+	    if (GIFReadGIFFileData(f, buff, 1))
+		return TRUE;
+	    if (!buff[0])
+		break;
+	    if (GIFReadGIFFileData(f, buff, buff[0]))
+		return TRUE;
+	}
+    }
+
+    if (GIFReadGIFFileData(f, label + 1, sizeof(GIFImageHeader) - 1))
+	return TRUE;
+    flags = f->gifImageHeader.GIFIH_localFlags;
+    if (!(flags & GIFLF_COLORTABLE))
+	return FALSE;
+    f->numColors = (word) (1 << ((flags & GIFLF_COLORTABLESIZE) + 1));
+    return GIFLoadColorTable(f);
+}
+
+/*
+ * GIFSetBitmapType: mono, 4 or 8 bits with a palette as the color
+ * resolution says
+ */
+static void
+GIFSetBitmapType(GifFrame *f)
+{
+    word colors = (word) (1 << (((f->gifFileHeader.GIFFH_globalFlags &
+				  GIFGF_COLORRESOLUTION) >>
+				 GIFGF_COLORRESOLUTION_OFFSET) + 1));
+
+    if (colors <= 2)
+	f->bitmapType = BMF_MONO | BMT_PALETTE;
+    else if (colors <= 16)
+	f->bitmapType = BMF_4BIT | BMT_PALETTE;
+    else
+	f->bitmapType = BMF_8BIT | BMT_PALETTE;
+}
+
+/* GIFSetBitmapPalette: the color table the bitmap's palette */
+static void
+GIFSetBitmapPalette(GifFrame *f, GStateHandle gstate)
+{
+    WindowHandle win = 0;
+
+    GrCreatePalette(gstate);
+    GrSetPalette(gstate, f->colorTable, 0, f->numColors);
+    GrGetInfo(gstate, GIT_WINDOW, &win);
+    WinRealizePalette(win);
+}
+
+/***********************************************************************
+ *		The LZW decoder
+ ***********************************************************************/
+
+/*
+ * GIFInitializeLZWDecodeVars: the code size read, the decoder and the
+ * position in the bitmap reset
+ */
+static Boolean
+GIFInitializeLZWDecodeVars(GifFrame *f)
+{
+    LZWDecodeVars *v = &f->lzwDecodeVars;
+    word size;
+
+    if (GIFReadGIFFileData(f, v->LZWDV_byte_buff, 1))
+	return TRUE;
+    size = v->LZWDV_byte_buff[0];
+    if (size < MIN_INITIAL_LZW_CODE_SIZE ||
+	size > MAX_INITIAL_LZW_CODE_SIZE) {
+	EC_WARNING(-1);
+	return TRUE;
+    }
+    v->LZWDV_initial_size = size;
+    v->LZWDV_clear = (word) (1 << size);
+    v->LZWDV_ending = v->LZWDV_clear + 1;
+    v->LZWDV_slot = v->LZWDV_newcodes = v->LZWDV_ending + 1;
+    v->LZWDV_curr_size = size + 1;
+    v->LZWDV_top_slot = (word) (1 << v->LZWDV_curr_size);
+    v->LZWDV_nbits_left = v->LZWDV_block_size = 0;
+    v->LZWDV_stack_ptr = LZWDS_stack;
+    f->pixCol = f->pixRow = f->interlacePass = 0;
+    return FALSE;
+}
+
+/*
+ * GetNextLZWCode: the next code of curr_size bits, a new data block
+ * read when there are not bits enough left.  Port32: TRUE too if a code
+ * would lie outside byte_buff (the asm read on in its stack frame; only
+ * a broken file gets there).
+ */
+static Boolean
+GetNextLZWCode(GifFrame *f, word *code)
+{
+    LZWDecodeVars *v = &f->lzwDecodeVars;
+    byte *bb = v->LZWDV_byte_buff;
+    word bits = v->LZWDV_nbits_left;
+    word pos, shift;
+    dword d;
+
+    if (bits < v->LZWDV_curr_size) {
+	word i = v->LZWDV_block_size >> 3;
+	word left;
+	byte count;
+
+	/* the leftover bits moved to the front (byte_buff[-2] of the
+	 * asm, when nothing was read yet, is LZWDV_nbits_left) */
+	left = i ? (word) (bb[i - 2] | (bb[i - 1] << 8))
+		 : v->LZWDV_nbits_left;
+	bb[0] = (byte) left;
+	bb[1] = (byte) (left >> 8);
+	v->LZWDV_block_size = 16;
+
+	if (GIFReadGIFFileData(f, bb + 2, 1))
+	    return TRUE;
+	count = bb[2];
+	if (GIFReadGIFFileData(f, bb + 2, count))
+	    return TRUE;
+	v->LZWDV_nbits_left += (word) (count << 3);
+	v->LZWDV_block_size += (word) (count << 3);
+	bits = v->LZWDV_nbits_left;
+    }
+
+    pos = (word) (v->LZWDV_block_size - bits);
+    shift = pos & 0x07;
+    pos >>= 3;
+    if (pos + 3 >= LZW_BYTE_BUFF_SIZE)
+	return TRUE;
+    d = (dword) bb[pos] | ((dword) bb[pos + 1] << 8) |
+	((dword) bb[pos + 2] << 16) | ((dword) bb[pos + 3] << 24);
+    v->LZWDV_nbits_left -= v->LZWDV_curr_size;
+    *code = (word) (d >> shift) & codeMask[v->LZWDV_curr_size];
+    return FALSE;
+}
+
+/*
+ * GIFWriteScanline: the scanline into the row of the bitmap (as its
+ * format packs it), then on to the next row (interlaced or not)
+ */
+static void
+GIFWriteScanline(GifFrame *f)
+{
+    const byte *s = f->buffers + LZWDS_scanline;
+
+    if (f->pixRow < f->gifImageHeader.GIFIH_height) {
+	void *elem;
+	word size;
+
+	if (HAL_COUNT(HugeArrayLock(f->bitmapFile, f->bitmapBlock,
+				    f->pixRow, &elem, &size))) {
+	    byte *d = elem;
+	    word n;
+
+	    if (size) {
+		switch (f->bitmapType & BMT_FORMAT) {
+		case BMF_MONO:
+		    /* (the pixels shifted in from the left: the first one
+		     * ends in the low bit, as the asm) */
+		    for (n = size; n; n--) {
+			byte out = 0;
+			int b;
+
+			for (b = 0; b < 8; b++)
+			    out = (byte) ((out >> 1) | ((*s++ & 1) << 7));
+			*d++ = out;
+		    }
+		    break;
+		case BMF_4BIT:
+		    for (n = size; n; n--) {
+			byte hi = (byte) (s[0] << 4);
+
+			*d++ = (byte) (hi | (s[1] & 0x0f));
+			s += 2;
+		    }
+		    break;
+		case BMF_8BIT:
+		    memcpy(d, s, size);
+		    break;
+		}
+	    }
+	    HugeArrayDirty(elem);
+	    HugeArrayUnlock(elem);
+	}
+    } else
+	EC_WARNING(-1);
+
+    f->pixCol = 0;
+    if (!(f->gifImageHeader.GIFIH_localFlags & GIFLF_INTERLACE)) {
+	f->pixRow++;
+	return;
+    }
+    f->pixRow += rowIncr[f->interlacePass];
+    if (f->pixRow < f->gifImageHeader.GIFIH_height)
+	return;
+    if (++f->interlacePass >= 4)
+	return;				/* no more after 4 passes */
+    f->pixRow = baseRow[f->interlacePass];
+}
+
+/* GIFDecodeGIFData: the image data decoded into the bitmap */
+static Boolean
+GIFDecodeGIFData(GifFrame *f)
+{
+    LZWDecodeVars *v = &f->lzwDecodeVars;
+    byte *stack = f->buffers + LZWDS_stack;
+    byte *suffix = f->buffers + LZWDS_suffix;
+    word *prefix = (word *) (f->buffers + LZWDS_prefix);
+    byte *scanline = f->buffers + LZWDS_scanline;
+    word width = f->gifImageHeader.GIFIH_width;
+    word c, code, sp, slot, col;
+
+    if (GIFInitializeLZWDecodeVars(f))
+	return TRUE;
+
+    for (;;) {
+	if (GetNextLZWCode(f, &c))
+	    return TRUE;
+	if (c == v->LZWDV_ending)
+	    return FALSE;
+
+	if (c == v->LZWDV_clear) {
+	    /* clear code: all reinitialized */
+	    v->LZWDV_curr_size = v->LZWDV_initial_size + 1;
+	    v->LZWDV_slot = v->LZWDV_newcodes;
+	    v->LZWDV_top_slot = (word) (1 << v->LZWDV_curr_size);
+	    do {
+		if (GetNextLZWCode(f, &c))
+		    return TRUE;
+	    } while (c == v->LZWDV_clear);
+	    if (c == v->LZWDV_ending)
+		return FALSE;
+	    v->LZWDV_fc = v->LZWDV_oc = c;
+	    EC_WARNING_IF(c > 0xff, -1);
+	    scanline[f->pixCol++] = (byte) c;
+	    if (f->pixCol >= width)
+		GIFWriteScanline(f);
+	    continue;
+	}
+
+	/* not the clear code */
+	code = v->LZWDV_code = c;
+	sp = v->LZWDV_stack_ptr;
+	if (code >= v->LZWDV_slot) {
+	    if (code > v->LZWDV_slot) {
+		EC_WARNING(-1);
+		return TRUE;
+	    }
+	    code = v->LZWDV_code = v->LZWDV_oc;
+	    stack[sp++] = (byte) v->LZWDV_fc;
+	}
+
+	/* back along the prefixes, the suffixes pushed on the stack */
+	while (code >= v->LZWDV_newcodes) {
+	    stack[sp++] = suffix[code];
+	    code = prefix[code];
+	}
+	stack[sp++] = (byte) code;
+	v->LZWDV_stack_ptr = sp;
+	v->LZWDV_code = code;
+
+	slot = v->LZWDV_slot;
+	if (slot < v->LZWDV_top_slot) {
+	    v->LZWDV_fc = code;
+	    suffix[slot] = (byte) code;
+	    prefix[slot] = v->LZWDV_oc;
+	    v->LZWDV_slot = ++slot;
+	    v->LZWDV_oc = c;
+	}
+	if (slot >= v->LZWDV_top_slot && v->LZWDV_curr_size < 12) {
+	    v->LZWDV_top_slot <<= 1;
+	    v->LZWDV_curr_size++;
+	}
+
+	/* the stack out to the scanline */
+	col = f->pixCol;
+	while (sp != LZWDS_stack) {
+	    scanline[col++] = stack[--sp];
+	    if (col >= width) {
+		GIFWriteScanline(f);
+		col = 0;
+	    }
+	}
+	v->LZWDV_stack_ptr = sp;
+	f->pixCol = col;
+    }
+}
+
+/***********************************************************************
+ *		ConvertGifToBitmap
+ ***********************************************************************/
+
+/*
+ * ConvertGifToBitmap: the GIF file made a bitmap in the clipboard file;
+ * *bitmap is its VM file and block (ConstructOptr(file, block)).  TRUE
+ * if the file is no GIF file.  As the asm, an error in the image data
+ * leaves the bitmap as far as it was decoded.
+ */
+Boolean
+ConvertGifToBitmap(FileHandle file, optr *bitmap)
+{
+    GifFrame *f;
+    MemHandle frame, buffers;
+    GStateHandle gstate;
+    word width;
+
+    frame = MemAlloc(sizeof(GifFrame), HF_DYNAMIC,
+		     HAF_STANDARD_NO_ERR_LOCK | HAF_ZERO_INIT);
+    f = MemDeref(frame);
+    f->fileHandle = file;
+
+    if (GIFLoadFileHeader(f) || GIFLoadImageHeader(f)) {
+	MemFree(frame);
+	return TRUE;
+    }
+    GIFSetBitmapType(f);
+
+    /* the bitmap made and the image data decoded into it */
+    width = f->gifImageHeader.GIFIH_width;
+    f->bitmapFile = ClipboardGetClipboardFile();
+    f->bitmapBlock = GrCreateBitmap(f->bitmapType, width,
+				    f->gifImageHeader.GIFIH_height,
+				    f->bitmapFile, 0, &gstate);
+    GIFSetBitmapPalette(f, gstate);
+
+    /* (8 bytes more: a mono or 4 bit row reads up to 7 or 1 pixels past
+     * the width) */
+    buffers = MemAlloc(LZWDS_scanline + width + 8, HF_DYNAMIC,
+		       HAF_STANDARD_NO_ERR_LOCK | HAF_ZERO_INIT);
+    f->buffers = MemDeref(buffers);
+    (void) GIFDecodeGIFData(f);
+    MemFree(buffers);
+
+    GrDestroyBitmap(gstate, BMD_LEAVE_DATA);
+    *bitmap = ConstructOptr(f->bitmapFile, f->bitmapBlock);
+    MemFree(frame);
+    return FALSE;
+}
