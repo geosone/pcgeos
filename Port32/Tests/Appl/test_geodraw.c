@@ -27,10 +27,15 @@
 #define GD_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(spline) X(bitmap) X(grobj) X(impex) X(ansic) \
-    X(spell) X(draw) X(gdtest) X(pscript) X(filestr) X(eps) X(compress)
+    X(spell) X(draw) X(gdtest) X(pscript) X(filestr) X(eps) X(compress) \
+    X(pdf)
 #define GD_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 GD_EMBEDDED(GD_DECL)
+/* the PDF printer driver: a file only (its name, pdf.geo, is the PDF
+ * library's too, which is registered as "pdf") */
+extern const unsigned char pdfdrv_geode[];
+extern const unsigned long pdfdrv_geode_size;
 extern const unsigned char berkeley_fnt[];
 extern const unsigned long berkeley_fnt_size;
 
@@ -274,6 +279,46 @@ static void CheckPS(const char *name)
     free(ps);
 }
 
+/* PrintedPDF: the job printed to DOCUMENT/name (its end of file there) */
+static int PrintedPDF(const char *name)
+{
+    char rel[80], *b;
+    size_t n = 0;
+    int ok;
+
+    snprintf(rel, sizeof(rel), "DOCUMENT/%s", name);
+    b = Get(rel, &n);
+    ok = b && n > 7 && !memcmp(b + n - 7, "\n%%EOF\n", 7);
+    free(b);
+    return ok;
+}
+
+/* CheckPDF: one page of PDF 1.5, its startxref at its xref table */
+static void CheckPDF(const char *name)
+{
+    char rel[80], *pdf, *x = NULL, *s;
+    size_t len = 0;
+    unsigned long off = 0;
+
+    snprintf(rel, sizeof(rel), "DOCUMENT/%s", name);
+    pdf = Get(rel, &len);
+    printf("%s: %lu bytes, pages %d\n", rel, (unsigned long) len,
+	   pdf ? Count(pdf, len, "/Type /Page /Parent") : 0);
+    CHECK(pdf != NULL);
+    if (!pdf)
+	return;
+    CHECK(len > 200 && !memcmp(pdf, "%PDF-1.5\n", 9));
+    CHECK(Count(pdf, len, "/Type /Page /Parent") == 1);
+    CHECK(Count(pdf, len, "/Type /Pages /Count 1") == 1);
+    for (s = pdf; s + 10 < pdf + len; s++)
+	if (!memcmp(s, "startxref\n", 10))
+	    x = s + 10;
+    if (x)
+	off = strtoul(x, NULL, 10);
+    CHECK(x && off + 4 < len && !memcmp(pdf + off, "xref", 4));
+    free(pdf);
+}
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -295,11 +340,13 @@ int main(int argc, char **argv)
 	"scrollArrowSize = 12\r\nhelpbgColor = 254\r\nselectColor = 135\r\n"
 	/* (never the host's printers) */
 	"[spool]\r\nhostPrinters = false\r\n"
-	/* one printer: PostScript to a file */
-	"[printer]\r\nprinters = {\r\nPS File\r\n}\r\n"
-	"count = 1\r\nnumPrinters = 1\r\ndefaultPrinter = 0\r\n"
+	/* two printers: PostScript and PDF to a file */
+	"[printer]\r\nprinters = {\r\nPS File\r\nPDF File\r\n}\r\n"
+	"count = 2\r\nnumPrinters = 2\r\ndefaultPrinter = 0\r\n"
 	"[PS File]\r\ndriver = pscript.geo\r\n"
-	"device = PostScript Compatible\r\nport = FILE\r\n";
+	"device = PostScript Compatible\r\nport = FILE\r\n"
+	"[PDF File]\r\ndriver = pdf.geo\r\n"
+	"device = PDF (Native)\r\nport = FILE\r\n";
     GeodeLoadError e;
     char *slash;
     GeodeHandle ui, app, drv;
@@ -337,6 +384,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
     Put("SYSTEM/PRINTER", NULL, 0);
     Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
+    Put("SYSTEM/PRINTER/pdf.geo", pdfdrv_geode, pdfdrv_geode_size);
+    Put("SYSTEM/pdf.geo", pdf_geode, pdf_geode_size);
     Put("SYSTEM/filestr.geo", filestr_geode, filestr_geode_size);
     Put("SYSTEM/IMPEX", NULL, 0);
     Put("SYSTEM/IMPEX/eps.geo", eps_geode, eps_geode_size);
@@ -449,6 +498,21 @@ int main(int argc, char **argv)
     printf("printed: dialog gone %u, queue empty %u\n", V(0), V(1));
     CHECK(V(0) && V(1));
     CheckPS("GDPRINT.PS");
+    /* 25, 21-24. the PDF printer the default, the same again: a PDF */
+    step(25);
+    printf("PDF printer the default %u\n", V(0));
+    CHECK(V(0));
+    step(21);
+    POLL(22, V(0));
+    CHECK(V(0));
+    step(23);
+    printf("to file: triggers %u, name %u, print %u\n", V(0), V(1),
+	   V(2));
+    CHECK(V(0) && V(1) && V(2));
+    POLL(24, V(0) && V(1) && PrintedPDF("GDPRINT.PDF"));
+    printf("printed: dialog gone %u, queue empty %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    CheckPDF("GDPRINT.PDF");
     /* 20. quit (File > Exit): GeoDraw goes */
     step(20);
     WAIT_FOR(!Find("draw    "));

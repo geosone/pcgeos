@@ -27,7 +27,7 @@ DESCRIPTION:
 #include "pdfBitmap.h"
 #pragma Code ("PdfRaster")
 
-extern word _pascal PDFATTACHWINDOW(GStateHandle gs, WindowHandle window);
+#include "pdfStream.h"
 
 static void _pascal StoreWord(byte *dataP, word value)
 {
@@ -184,7 +184,7 @@ static PdfFixed _pascal PixelPoint(sdword value)
  * CAVEATS:     ATTENTION: patterned output uses the printer's 300 dpi grid.
  *              Exact vector patterns need another PDF format or output route.
  ***********************************************************************/
-void _pascal PdfRasterPaint(PdfDocument *p, word gs, const byte *recordP, word size)
+void _pascal PdfRasterPaint(PdfDocument *p, PdfHandle gs, const byte *recordP, word size)
 {
     MemHandle recordH = 0, maskH = 0;
     GStateHandle string = 0, bitmapGS[2] = {0, 0};
@@ -218,7 +218,11 @@ void _pascal PdfRasterPaint(PdfDocument *p, word gs, const byte *recordP, word s
     dataP = MemDeref(recordH);
     RasterHeader(gs, dataP);
     memcpy(dataP+26, recordP, size);
+#ifdef GEOS_PORT32
+    string = GrLoadGStringPtr(dataP);
+#else
     string = GrLoadGString(PtrToSegment(dataP), GST_PTR, PtrToOffset(dataP));
+#endif
     if (!string) {
         p->error = PDF_LIMIT_ERROR;
         goto cleanup;
@@ -350,7 +354,7 @@ cleanup:
 /* A saved bitmap slice must be complete for native playback. Keep its codec,
  * DPI and packed rows; give it a local header and the retained source palette.
  * Row decoding and palette indices have already passed the shared validator. */
-void _pascal PdfRasterBitmap(PdfDocument *p, word gs, const PdfBitmapSlice *sliceP,
+void _pascal PdfRasterBitmap(PdfDocument *p, PdfHandle gs, const PdfBitmapSlice *sliceP,
                              const byte *dataP, word bytes, const byte *paletteP,
                              word entries, int x, int y, int fill)
 {

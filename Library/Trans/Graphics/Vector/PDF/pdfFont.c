@@ -21,7 +21,8 @@ enum { T_OS2, T_NAME, T_HEAD, T_HHEA, T_HMTX, T_MAXP,
 typedef struct { PdfDWord offset, length; } PdfTable;
 typedef struct {
     PdfFontFace face;
-    PdfWord fileH, emitted, units, glyphs, metrics, weight, flags, allocFailed;
+    PdfHandle fileH;
+    PdfWord emitted, units, glyphs, metrics, weight, flags, allocFailed;
     PdfFixed box[4], ascent, descent, capHeight, angle;
     char name[64];
     unsigned char valid[32];
@@ -38,7 +39,7 @@ static const PdfWord extendedUnicode[128] = {
 #include <Internal/geosUnicode.h>
 };
 
-extern word _pascal PDFGETTTFFACE(word gs, PdfFontFace *faceP);
+#include "pdfStream.h"
 
 static PdfWord _pascal BigWord(const unsigned char *p)
 {
@@ -327,7 +328,7 @@ static int _pascal ReadFont(PdfEmbeddedFont *f)
  * CAVEATS:     Keep the file open until its page stream has closed.
  * AUTHOR:      Codex/MeyerK
  ***********************************************************************/
-PdfWord _pascal PdfFontRegister(PdfDocument *p, PdfWord gs,
+PdfWord _pascal PdfFontRegister(PdfDocument *p, PdfHandle gs,
                                 PdfWord fontID, PdfWord style)
 {
     PdfFontFace face;

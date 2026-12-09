@@ -16,7 +16,7 @@ typedef struct {
 #pragma pack()
 typedef char PdfFontFaceSizeCheck[sizeof(PdfFontFace) == 64 ? 1 : -1];
 
-PdfWord _pascal PdfFontRegister(PdfDocument *pdf, PdfWord gs,
+PdfWord _pascal PdfFontRegister(PdfDocument *pdf, PdfHandle gs,
                                 PdfWord fontID, PdfWord style);
 PdfWord _pascal PdfFontCharacter(PdfDocument *pdf, PdfWord font,
                                  unsigned char source);

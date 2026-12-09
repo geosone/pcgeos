@@ -11564,6 +11564,42 @@ assemble and has none. The ctest `app.geodraw` runs it (below).
   templates of the Design Assistant (`USERDATA/TEMPLATE`) are not in
   the run tree.
 
+## 13bu. The native PDF printer (`Library/Trans/Graphics/Vector/PDF`, `Driver/Printer/PDF`)
+
+Upstream #1302: PDF 1.5 written directly from the gstrings of a print
+job, through the spooler's stream, without PostScript or a host tool.
+Two geodes, both `pdf.geo` as in the 16-bit build: the backend
+`pdf.lib` in `SYSTEM` and the printer driver `pdf.drvr` (device "PDF
+(Native)") in `SYSTEM/PRINTER`. `geos_geode` got `FILE` for that: the
+driver's target is `pdfdrv`, its file `pdf.geo`.
+
+- **The library** is the C of the 16-bit build. `pdfStream.c` stands
+  for `pdfStream.asm`: the stream write (`DR_STREAM_WRITE`, a short
+  write is an error), and what it read from the kernel's structures
+  (`Internal/gstate.h`, `Internal/fontDr.h`): the dash pairs, the
+  super/subscript displacement rounded as each font maker does, a
+  window for a saved GState, the outline flag, a glyph's path
+  (`DR_FONT_GEN_PATH` of the font's maker) and the TrueType face (the
+  header chunk of the font info block).
+- **Port32 changes** in the shared C: handles, the stream token and the
+  strategy have types of their own (`PdfHandle`, `PdfToken`,
+  `PdfStrategy` in `pdfWriter.h`; `word` and a far routine on DOS16,
+  32-bit and `DriverStrategy *` here); `GrLoadGStringPtr` for
+  `GST_PTR`; `GrGetAreaPattern`/`GrGetTextPattern` return the
+  `GraphicPattern`, packed into the word the asm entry returned; the
+  path transform callback is called directly (code does not move).
+  `CInclude/pdf.h` declares the six exports for the driver.
+- **The driver** is PrintCom's entry, info, no-styles and no-color code
+  and the five files of the asm in C: a job is a document of pdf.lib
+  (its context in `PS_expansionInfo`), only to a file
+  (`PPT_FILE`); the escapes set the page transform, play the gstrings
+  and answer `DR_PRINT_ESC_GET_OUTPUT_FORMAT` with `POF_PDF`, so the
+  print dialog offers a `.PDF` file.
+- **The test**: `app.geodraw` prints a second time with the PDF printer
+  the default: one page, `%PDF-1.5`, its `startxref` at the `xref`
+  table. `qpdf --check` finds no errors, and the page renders as the
+  PostScript of the same document.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

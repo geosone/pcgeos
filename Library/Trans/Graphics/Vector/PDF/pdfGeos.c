@@ -56,20 +56,23 @@ DESCRIPTION:
 #include "pdfFont.h"
 #pragma Code ("PdfCode")
 
-extern word _pascal PDFSTREAMWRITE(word token, void (*strategy)(void),
-                                  const void *data, word size);
-
-extern dword _pascal PDFTEXTWIDTHFIXED(GStateHandle gs, const char *textP, word count);
-extern void _pascal PDFGETDASH(GStateHandle gs, byte *dashP);
-extern word _pascal PDFFONTISOUTLINE(GStateHandle gs);
-extern word _pascal PDFGENCHAR(GStateHandle gs, word character);
-extern sdword _pascal PDFSCRIPTY(GStateHandle gs);
+#include "pdfStream.h"
+#ifdef GEOS_PORT32
+/* Port32: the C API returns the GraphicPattern; packed as on DOS16 */
+static word PatternWord(GraphicPattern gp)
+{
+    return (word)((byte)gp.HP_type | (word)gp.HP_data << 8);
+}
+#define GRGETAREAPATTERN(g, h, s) PatternWord(GrGetAreaPattern((g), (h), (s)))
+#define GRGETTEXTPATTERN(g, h, s) PatternWord(GrGetTextPattern((g), (h), (s)))
+#else
 /* The kernel C entry returns packed PatternInfo in AX. Watcom's struct
  * return convention would instead dereference AX as a result pointer. */
 extern word _pascal GRGETAREAPATTERN(GStateHandle gs, MemHandle *patternH,
                                    word *patternSize);
 extern word _pascal GRGETTEXTPATTERN(GStateHandle gs, MemHandle *patternH,
                                    word *patternSize);
+#endif
 
 PdfWord PdfSink(PdfDocument *p, const void *data, PdfWord size)
 {
@@ -119,7 +122,7 @@ static Boolean matrix(PdfDocument *p, const TransMatrix *t, PdfFixed *m)
  *
  ***********************************************************************/
 
-MemHandle _pascal _export PDFCREATE(word token, void (*strategy)(void), word width, word height)
+MemHandle _pascal _export PDFCREATE(PdfToken token, PdfStrategy strategy, word width, word height)
 {
     MemHandle h;
     PdfDocument *p;
@@ -1903,7 +1906,11 @@ static void _pascal nativePath(PdfDocument *p, GStateHandle gs, word type, int p
     }
 
     pathP = MemLock(pathH);
+#ifdef GEOS_PORT32
+    source = GrLoadGStringPtr(pathP);
+#else
     source = GrLoadGString(PtrToSegment(pathP), GST_PTR, PtrToOffset(pathP));
+#endif
     if (!source) {
         p->error = PDF_LIMIT_ERROR;
         goto cleanup;

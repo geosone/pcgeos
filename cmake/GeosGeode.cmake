@@ -3,7 +3,7 @@
 #   geos_geode(<name> <source>... [GP <geode.gp> [GOC <file.goc>...]
 #              [REV <geode.rev>] [PROTOCOL <major.minor>]]
 #              [INCLUDES dir...] [DEFINITIONS def...] [OPTIONS opt...]
-#              [TREE <dir>])
+#              [TREE <dir>] [FILE <file name>])
 #
 # Builds <name>.geo in the current binary directory and the target
 # geode_<name>; the path of the file goes to the variable <name>_GEO,
@@ -57,10 +57,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 
 function(geos_geode name)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "GP;REV;PROTOCOL;TREE"
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "GP;REV;PROTOCOL;TREE;FILE"
                         "GOC;GOC_DEPENDS;INCLUDES;DEFINITIONS;OPTIONS")
   set(sources ${ARG_UNPARSED_ARGUMENTS})
-  set(geo ${CMAKE_CURRENT_BINARY_DIR}/${name}.geo)
+  # FILE: the file is <file name>.geo (two geodes of one name: the PDF
+  # library in SYSTEM and the PDF printer driver in SYSTEM/PRINTER)
+  if(NOT ARG_FILE)
+    set(ARG_FILE ${name})
+  endif()
+  set(geo ${CMAKE_CURRENT_BINARY_DIR}/${ARG_FILE}.geo)
   set(incs ${ARG_INCLUDES})
   set(defs ${ARG_DEFINITIONS})
   set(opts ${_geos_geode_cflags} ${ARG_OPTIONS})
@@ -135,13 +140,13 @@ function(geos_geode name)
       WORKING_DIRECTORY ${work}
       DEPENDS $<TARGET_OBJECTS:geode_${name}_obj>
       COMMAND_EXPAND_LISTS
-      COMMENT "dxe3gen ${name}.geo"
+      COMMENT "dxe3gen ${ARG_FILE}.geo"
       VERBATIM)
     add_custom_target(geode_${name} ALL DEPENDS ${geo})
   else()
     add_library(geode_${name} MODULE ${sources})
     set_target_properties(geode_${name} PROPERTIES
-      PREFIX "" SUFFIX ".geo" OUTPUT_NAME ${name}
+      PREFIX "" SUFFIX ".geo" OUTPUT_NAME ${ARG_FILE}
       LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
       POSITION_INDEPENDENT_CODE ON)
     target_compile_options(geode_${name} PRIVATE ${opts})
@@ -149,7 +154,7 @@ function(geos_geode name)
     target_compile_definitions(geode_${name} PRIVATE ${defs})
     # the name in the file (DT_SONAME) tells a debugger which geode it is
     target_link_options(geode_${name} PRIVATE -nostdlib -fno-sanitize=all
-      -Wl,-z,now -Wl,--hash-style=both -Wl,-soname,${name}.geo)
+      -Wl,-z,now -Wl,--hash-style=both -Wl,-soname,${ARG_FILE}.geo)
     target_link_libraries(geode_${name} PRIVATE gcc)
     if(GEOS_DEBUG_INFO)
       # the debug information goes to <name>.geo.debug: the geode itself

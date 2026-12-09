@@ -156,7 +156,8 @@ void PdfReference(PdfDocument *p, PdfWord id)
 void _pascal PdfPathPoint(PdfDocument *p, PdfFixed x, PdfFixed y)
 {
     if (p->pathTransform) {
-#ifdef PDF_HOST_TEST
+#if defined(PDF_HOST_TEST) || defined(GEOS_PORT32)
+        /* (Port32: code does not move; a plain call) */
         p->pathTransform(p, &x, &y);
 #else
         /* Movable code pointers contain virtual segments, not CPU segments. */

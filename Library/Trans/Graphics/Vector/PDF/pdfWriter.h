@@ -34,11 +34,26 @@ DESCRIPTION:
 typedef uint16_t PdfWord;
 typedef uint32_t PdfDWord;
 typedef int32_t PdfFixed;
+typedef uint16_t PdfHandle;
+typedef uint16_t PdfToken;
+typedef void (*PdfStrategy)(void);
 #else
 #include <geos.h>
 typedef word PdfWord;
 typedef dword PdfDWord;
 typedef sdword PdfFixed;
+/* A handle (memory, file, GState) and the spooler stream: 16 bits and a
+ * far routine on DOS16; Port32 has 32-bit handles and tokens and a C
+ * strategy routine (geosdriver.h). */
+typedef Handle PdfHandle;
+#ifdef GEOS_PORT32
+#include <geosdriver.h>
+typedef dword PdfToken;
+typedef DriverStrategy *PdfStrategy;
+#else
+typedef word PdfToken;
+typedef void (*PdfStrategy)(void);
+#endif
 #endif
 #define PDF_MAX_PAGES 256
 #define PDF_FONT_COUNT 14
@@ -58,14 +73,15 @@ typedef sdword PdfFixed;
 typedef void _pascal PdfPointTransform(void *context, PdfFixed *xP, PdfFixed *yP);
 /* All state is per job. The caller owns and locks this block while in use. */
 typedef struct {
-    PdfWord token;
-    void (*strategy)(void);
+    PdfToken token;
+    PdfStrategy strategy;
     PdfWord error, pages, inPage, finished, transformed, width, height, used, imageOpen;
     PdfDWord position, contentStart;
     PdfFixed pageMatrix[6];
-    PdfWord deviceH, pathStateH, pathPageH;
+    PdfHandle deviceH, pathStateH, pathPageH;
     PdfPointTransform *pathTransform;
-    PdfWord fontCount, fontH[PDF_MAX_EMBEDDED_FONTS];
+    PdfWord fontCount;
+    PdfHandle fontH[PDF_MAX_EMBEDDED_FONTS];
     PdfWord lastFontID, lastFontStyle, lastFontResult, lastFontValid;
     PdfDWord offsets[PDF_MAX_OBJECTS];
     unsigned char buffer[PDF_BUFFER_SIZE];
@@ -89,7 +105,7 @@ void PdfPageMatrix(PdfDocument *pdf, const PdfFixed *matrix);
 void PdfApplyPageMatrix(PdfDocument *pdf);
 void PdfEndPage(PdfDocument *pdf);
 void PdfFinish(PdfDocument *pdf);
-void _pascal PdfRasterPaint(PdfDocument *pdf, PdfWord gs,
+void _pascal PdfRasterPaint(PdfDocument *pdf, PdfHandle gs,
                              const unsigned char *recordP, PdfWord size);
 void PdfColor(PdfDocument *pdf, PdfDWord rgb, int stroke);
 /* Signed 16-bit GEOS bounds; reversed corners accepted. fill=-1 appends
