@@ -20,6 +20,13 @@
 #include "ghal.h"
 
 #include <stdio.h>
+
+/* of cdesktopInt.goh: the folder's states and view modes */
+#define FOS_SCANNED	0x1000
+#define FOS_BOGUS	0x0800
+#define FIDM_SHORT	0x08
+#define FIDM_FULL	0x04
+#define FIDM_LICON	0x02
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,6 +39,8 @@
 GM_EMBEDDED(GM_DECL)
 extern const unsigned char berkeley_fnt[];
 extern const unsigned long berkeley_fnt_size;
+extern const unsigned char token_seed[];
+extern const unsigned long token_seed_size;
 
 /* as gmtest.goc */
 typedef struct {
@@ -255,6 +264,9 @@ int main(int argc, char **argv)
     /* the spooler, loaded by the UI as an application from SP_SYSTEM */
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     Put("PRIVDATA", NULL, 0);
+    /* the product's token database (folder and file icons), as a new
+     * installation has it (Loader/CMakeLists.txt) */
+    Put("PRIVDATA/Token Database", token_seed, token_seed_size);
     Put("PRIVDATA/SPOOL", NULL, 0);
     Put("PRIVDATA/STATE", NULL, 0);
     ClearDir("PRIVDATA/STATE");
@@ -263,6 +275,9 @@ int main(int argc, char **argv)
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
     Put("WORLD", NULL, 0);
     Put("DOCUMENT", NULL, 0);
+    Put("DOCUMENT/alpha.txt", "alpha\r\n", 7);
+    Put("DOCUMENT/beta.txt", "beta, longer\r\n", 14);
+    Put("DOCUMENT/Sub", NULL, 0);
     Put("geos.ini", ini, sizeof(ini) - 1);
 #define GM_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     GM_EMBEDDED(GM_REG)
@@ -296,8 +311,49 @@ int main(int argc, char **argv)
     CHECK(V(1));
     Shot(1);
 
-    /* 20. quit (File > Exit): GeoManager goes */
+    /* 2.-3. the Document folder opened: its window the target, on the
+     * screen, the folder scanned in the large icon mode */
+    step(2);
+    POLL(3, V(1) && (V(2) & FOS_SCANNED));
+    printf("folder: target %u, window %u, state %#x, mode %#x\n",
+	   V(0), V(1), V(2), V(3));
+    CHECK(V(0) && V(1));
+    CHECK(V(2) & FOS_SCANNED);
+    CHECK(!(V(2) & FOS_BOGUS));
+    CHECK(V(3) == FIDM_LICON);
+    Shot(3);
+
+    /* 4. all selected: the three entries */
+    step(4);
+    printf("select all: block %u, files %u, document %u, names %#x, "
+	   "Sub a folder %u\n", V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0) && V(1) == 3 && V(2) && V(3) == 7 && V(4));
+
+    /* 5.-7. the view modes */
+    for (i = 5; i <= 7; i++) {
+	static const word modes[] = { FIDM_FULL, FIDM_SHORT, FIDM_LICON };
+
+	step(i);
+	printf("view mode %#x: mode %#x, state %#x\n", modes[i - 5], V(0),
+	       V(1));
+	CHECK(V(0) == modes[i - 5]);
+	CHECK(!(V(1) & FOS_BOGUS));
+	Shot(i);
+    }
+
+    /* 9.-10. the folder window closed */
+    step(9);
+    POLL(10, !V(0));
+    printf("folder closed: window %u\n", V(0));
+    CHECK(!V(0));
+
+    /* 20.-22. quit (File > Exit): asked to confirm, GeoManager goes */
     step(20);
+    POLL(21, V(0));
+    printf("quit: confirm box %u\n", V(0));
+    CHECK(V(0));
+    Shot(21);
+    step(22);
     WAIT_FOR(!Find("manager "));
     printf("quit: GeoManager gone %u\n", !Find("manager "));
     CHECK(!Find("manager "));

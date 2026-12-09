@@ -11785,9 +11785,39 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   `MSG_PRINT_CONTROL_INITIATE_OUTPUT_UI` without a class, so GeoManager
   imports nothing from the spooler. Not ported: the NewDesk, BA and
   ZMGR paths.
+- **Method tables**: goc builds a class's methods from the file with
+  its `@classdecl`, so each `*Manager.goc` carries the `@extern method`
+  lines of the methods the module's other files define (a group like
+  `MSG_A, MSG_B` written as one line, as its definition: one function
+  named after the first). Without them a class had no methods (the
+  folder never opened). Desktop (a process) handles `MSG_META_ATTACH`
+  as `MSG_META_ATTACH_PROCESS`, DeskApplication as
+  `MSG_META_ATTACH_OBJECT`, to get their parameters.
+- **Threads**: the UI objects run on the UI thread, the Folder and
+  Tree on the process. `MSG_GEN_DISPLAY_CLOSE` of a DeskDisplay sends
+  `MSG_FOLDER_CLOSE` / `MSG_TREE_CLOSE` (the asm's `ObjMessageFixup`,
+  no call): calling deadlocked with the folder calling the application
+  to leave its active list. The active and file change lists are
+  joined with the typed `MSG_META_GCN_LIST_ADD/REMOVE` (the
+  `GCNListParams` struct of the SDK is not the kernel's argument
+  layout, so the Tree was never on the active list, missed
+  `MSG_META_DETACH` and stayed on the file change list after exit;
+  `uiEdit`, `uiExpress` and `helpUtils` of the UI had the same).
+- **Drawing**: `GrGetMaskBounds` is TRUE when there is a mask in Port32
+  (the asm's carry the other way round); `MSG_DV_DRAW` returned at
+  once before. `BuildDiskAndPathNameFromVarData` builds
+  `C:[volume] \path` as the asm (drive, volume, `FileConstructFullPath`
+  of the disk). The folder icons (`nFDR`, `nDOS`, ...) come from the
+  product's token database, which the run tree installs in PRIVDATA
+  (`Tools/build/product/bbxensem/Images/TOKEN_DA.000`, as the 16-bit
+  filetree); GeoManager defines only its own tokens.
 - **Test**: `app.geomanager` (`Port32/Tests/Appl/test_geomanager.c`,
-  driver `Geode/gmtest.goc`) starts GeoManager as the UI does and quits
-  it.
+  driver `Geode/gmtest.goc`) starts GeoManager as the UI does, opens
+  the DOCUMENT folder (Quick View), checks its window, state, select
+  all (three files by name, `Sub` a folder) and the three view modes,
+  closes it, then quits through the confirm box and checks GeoManager
+  and the UI are gone. `GEOMANAGER_SHOT` / `GEOMANAGER_SHOT_AT` take
+  screenshots of the steps.
 
 ## 14. Open
 
