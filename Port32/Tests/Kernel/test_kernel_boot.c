@@ -6,16 +6,22 @@
  *   - gives HostFS a drive D ([hostfs] drives), the directory GBTOP/DRV;
  *   - adds D:\GEODES to SP_SYSTEM ([paths] system);
  *   - names the library kglib as the UI ([ui] generic).
- * The geodes are only in GBTOP/DRV/GEODES.  KernelBoot with the tail
- * "/a /bc kgapp.geo" must load kglib as the UI, and kgapp as the process
- * from SP_SYSTEM (its library from the same place).  When the process
- * has detached, KernelRun returns.
+ * kglib is only in GBTOP/DRV/GEODES, kgapp only in GBTOP/DRV/APPS.
+ * KernelBoot with the tail
+ *   "/a /bc /pxx /s /log /m512 /sp_system:D:\APPS kgapp.geo"
+ * must load kglib as the UI, and kgapp as the process from SP_SYSTEM
+ * (its library from the other place): /sp_ puts D:\APPS before the
+ * directories of [paths].  /pxx makes "[paths] inixx" name the further
+ * init file (SECOND.INI), not "ini" (WRONG.INI); /s and /log set
+ * SCF_UNDER_SWAT and SCF_LOGGING; the memory switch is skipped.  When
+ * the process has detached, KernelRun returns.
  */
 #include "kernelC.h"
 #include "gapi.h"
 #include "ghal.h"
 #include "hostfs.h"
 #include <system.h>
+#include <initfile.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -111,17 +117,28 @@ int main(int argc, char **argv)
     CHECK(ghal_fs_mkdir(H("DRV")) == GHAL_OK);
     CHECK(ghal_fs_mkdir(H("DRV/GEODES")) == GHAL_OK);
     Put("DRV/GEODES/kglib.geo", kglib_geode, kglib_geode_size);
-    Put("DRV/GEODES/kgapp.geo", kgapp_geode, kgapp_geode_size);
+    CHECK(ghal_fs_mkdir(H("DRV/APPS")) == GHAL_OK);
+    Put("DRV/APPS/kgapp.geo", kgapp_geode, kgapp_geode_size);
+    {
+	static const char second[] = "[test]\r\nwhich = second\r\n";
+	static const char wrong[] = "[test]\r\nwhich = wrong\r\n";
+
+	Put("SECOND.INI", second, strlen(second));
+	Put("WRONG.INI", wrong, strlen(wrong));
+    }
     sprintf(ini,
 	    "[hostfs]\r\n"
 	    "drives = D=%s\r\n"
 	    "[paths]\r\n"
+	    "ini = WRONG.INI\r\n"
+	    "inixx = SECOND.INI\r\n"
 	    "system = D:\\GEODES\r\n"
 	    "[ui]\r\n"
 	    "generic = kglib.geo\r\n", H("DRV"));
     Put("geos.ini", ini, strlen(ini));
 
-    app = KernelBoot(top, " /a /bc kgapp.geo", &e);
+    app = KernelBoot(top, " /a /bc /pxx /s /log /m512 "
+		     "/sp_system:D:\\APPS kgapp.geo", &e);
     CHECK(app != 0 && e == GLE_OK);
     /* no [system] hostRole: a session where GEOS is the system (DOS) */
     CHECK(kernelHostSession == (Boolean) gapi_host_is_geos());
@@ -130,6 +147,17 @@ int main(int argc, char **argv)
 	return 1;
     }
     CHECK(FSDDriveOf(3) != NULL);
+    {
+	char which[16];
+	word n;
+
+	CHECK(!InitFileReadStringBuffer("test", "which", which,
+					sizeof(which), &n) &&
+	      !strcmp(which, "second"));
+    }
+    CHECK((SysGetConfig() & (SCF_UNDER_SWAT | SCF_LOGGING |
+			      SCF_RESTARTED)) ==
+	  (SCF_UNDER_SWAT | SCF_LOGGING));
     lib = GeodeFind("kglib   ", GEODE_NAME_SIZE, GA_LIBRARY, 0);
     CHECK(lib != 0 && kernelUIHandle == lib);
     CHECK(GeodeFind("kgapp   ", GEODE_NAME_SIZE, GA_PROCESS, 0) == app);

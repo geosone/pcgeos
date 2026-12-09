@@ -97,7 +97,7 @@ typedef ByteFlags SysConfigFlags;
 #define SCF_2ND_IC		0x40
 #define SCF_RTC			0x20
 #define SCF_COPROC		0x10
-#define SCF_RESTARTED		0x80
+#define SCF_RESTARTED		0x08
 #define SCF_CRASHED		0x04
 #define SCF_MCA			0x02
 #define SCF_LOGGING		0x01

@@ -3145,7 +3145,8 @@ Port32 differences:
   while grabbed goes back into the block (with a `C_CTRL_Z` at the end)
   at `InitFileRelease`; until then other threads wait.
 
-Not yet: the loader's `/P` switch, geosec.ini, the hash table of the
+The loader's `/p<suffix>` switch makes `[paths] ini<suffix>` name the
+further files (13i). Not yet: geosec.ini, the hash table of the
 categories, `InitFileBackupLanguage`/`InitFileSwitchLanguages`, and
 `InitFilePushPrimaryFile`/`InitFilePopPrimaryFile`.
 
@@ -3157,6 +3158,22 @@ categories, `InitFileBackupLanguage`/`InitFileSwitchLanguages`, and
 - **Top and command tail.** As the DOS loader, it takes the current
   directory as the GEOS top. Its arguments, joined by blanks, are the
   command tail.
+- **Switches.** The kernel reads the switches of the DOS16 loader from
+  the tail itself (`Sys/sysInit.c`; `GetIniKey`, `ParseCmdLineStdPaths`
+  and `SysCheckArg`):
+  - `/p<suffix>`: the key `ini<suffix>` of `[paths]`, not `ini`, names
+    the further init files (13h);
+  - `/sp_<key>:<dir>`: a directory of a standard path, before those of
+    `[paths]` (`<key>` as in `[paths]`, lower case: `system`,
+    `userdatafont`; the letters of `sp_` in either case);
+  - `/s`, `/r`, `/log`: `SCF_UNDER_SWAT`, `SCF_RESTARTED`,
+    `SCF_LOGGING` (exact, case counts);
+  - the memory switches `/m<nnn>`, `/mr<nnn>` and `/nomem` mean nothing
+    on a host and are skipped, as are unknown switches.
+  As in DOS16 a `/` anywhere in the tail starts a switch.
+  `CInclude/system.h` had `SCF_RESTARTED` as `0x80` (the bit of
+  `SCF_UNDER_SWAT`); it is `0x08`, as in `system.def`.
+  `kernel.boot` boots with `/pxx /s /log /m512 /sp_system:D:\APPS`.
 - **`KernelBoot`** (`bootInit.c`, after `InitGeos`) does, in order:
   1. the first thread and the timer;
   2. the top as drive C, and the initial path `SP_TOP`;
@@ -3283,7 +3300,6 @@ ctest `kernel.boot` checks the chain on every host that loads geodes
 Not yet:
 
 - patches, the log file, `documentIsTop`, `FSDInitComplete`;
-- the loader's switches (`/p`, `/sp`, memory limits);
 - `ExitFSD`, the task driver, the power-off message, and the
   switches `/s` and `/log` (`SCF_UNDER_SWAT`, `SCF_LOGGING`).
 
@@ -11486,7 +11502,7 @@ its top. It is made by the install step of the build:
   mouse and keyboard drivers, writes `DOCUMENT/rtcheck.txt` and shuts
   GEOS down (`SST_CLEAN`); `geos` must exit with 0 and the file must have
   every check at 1.
-- **Not yet:** the switches of the loader (`/p`, `/sp`; 13i); a tree for
+- **Not yet:** a tree for
   dos32 (DJGPP: `geos.exe` and the DXE geodes install the same way, but
   no test boots one in DOS) and the 8.3 layout for a DOS disk
   (`Port32/tools/geostree.py todos`); a desktop (GeoManager) as the

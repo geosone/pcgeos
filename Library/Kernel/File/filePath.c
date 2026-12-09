@@ -19,7 +19,9 @@
  * "[paths]" of the init files give it ("document = D:\\DOCS E:\\MORE",
  * keys as "systemfs" for SP_FILE_SYSTEM_DRIVERS), then those of the
  * standard paths above it with the names down to it ("top = D:\\NET"
- * gives D:\\NET\\DOCUMENT).  These are the places of a path relative to
+ * gives D:\\NET\\DOCUMENT).  The switches /sp_<key>:<dir> of the command
+ * tail (ParseCmdLineStdPaths) put their directories before those of
+ * [paths].  These are the places of a path relative to
  * a standard path; FileOpOnPath tries an operation at each until one
  * does not say the file or path is not there, FileEnum goes over all.
  * The directories of [paths] are GEOS paths with a drive name.
@@ -210,6 +212,9 @@ static Boolean DriveSpec(const char **path, DiskHandle *base, Boolean *spec);
  * The directories of [paths] (GetPaths of Loader/path.asm)
  * ------------------------------------------------------------------- */
 
+/* the longest switch /sp_<key>:<dir> */
+#define SYS_ARG_DIR_SIZE 256
+
 /* per standard path: its directories, each null terminated, an empty
  * one at the end (ghal_mem); NULL if it has none */
 static char *stdDirs[STD_PATH_COUNT];
@@ -239,12 +244,33 @@ static Boolean IsSeparator(char c)
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+/* the directories of sp from the switches /sp_<key>:<dir>
+ * (ParseCmdLineStdPaths), into dirs at *j; their size */
+static word CmdLineDirs(const char *key, char *dirs, word j)
+{
+    char arg[SYS_ARG_DIR_SIZE];
+    size_t n = strlen(key);
+    word nth, k;
+
+    for (nth = 0; SysFindArgPrefix("sp_", nth, arg, sizeof(arg)); nth++) {
+	if (strncmp(arg, key, n) || arg[n] != ':' || !arg[n + 1])
+	    continue;
+	if (dirs) {
+	    for (k = (word) (n + 1); arg[k]; k++)
+		dirs[j++] = arg[k];
+	    dirs[j++] = 0;
+	} else
+	    j = (word) (j + strlen(arg + n + 1) + 1);
+    }
+    return j;
+}
+
 void FileInitStdPaths(void)
 {
     StandardPath sp;
     char key[40];
     MemHandle mh;
-    word n, i, j;
+    word n, i, j, cmd;
     const char *v;
     char *dirs;
 
@@ -256,13 +282,21 @@ void FileInitStdPaths(void)
     for (i = 0; i < STD_PATH_COUNT; i++) {
 	sp = (StandardPath) (2 * i + 1);
 	StdPathKey(sp, key, sizeof(key));
-	if (InitFileReadStringBlock("paths", key, &mh, IFRF_READ_ALL, &n))
-	    continue;
-	v = MemLock(mh);
-	dirs = ghal_mem_alloc((dword) n + 2, 0);
+	/* the directories of the command line come first, as the loader
+	 * made the path block with them before it read [paths] */
+	cmd = CmdLineDirs(key, NULL, 0);
+	mh = 0;
+	n = 0;
+	v = "";
+	if (!InitFileReadStringBlock("paths", key, &mh, IFRF_READ_ALL, &n))
+	    v = MemLock(mh);
+	else
+	    mh = 0;
+	dirs = (cmd || mh) ? ghal_mem_alloc((dword) cmd + n + 2, 0) : NULL;
 	if (dirs) {
+	    j = CmdLineDirs(key, dirs, 0);
 	    /* NullTerminatePathElements */
-	    for (j = 0; *v; ) {
+	    while (*v) {
 		while (IsSeparator(*v))
 		    v++;
 		if (!*v)
@@ -277,8 +311,10 @@ void FileInitStdPaths(void)
 	    else
 		ghal_mem_free(dirs);
 	}
-	MemUnlock(mh);
-	MemFree(mh);
+	if (mh) {
+	    MemUnlock(mh);
+	    MemFree(mh);
+	}
     }
     KernelSetError(0);
 }

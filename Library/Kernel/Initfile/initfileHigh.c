@@ -147,15 +147,25 @@ static Boolean ReadIniFile(const char *name, FileAccessFlags access,
     return ok;
 }
 
+/* the key of [paths] that names the further files: "ini", or
+ * "ini<suffix>" after the switch /p<suffix> (GetIniKey) */
+static void ChainKey(char *key, word size)
+{
+    strcpy(key, "ini");
+    if (!SysFindArgPrefix("p", 0, key + 3, (word) (size - 3)))
+	key[3] = 0;
+}
+
 /* the value of [paths] ini of file i: the further files */
 static void Chain(word i)
 {
     const char *t = iniFiles[i].IT_text;
     word pos, ks, n, start = 0, end;
-    char *value;
+    char *value, key[40];
 
+    ChainKey(key, sizeof(key));
     if (!IniFindCategory(t, "paths", &pos) ||
-	!IniFindKey(t, &pos, "ini", &ks))
+	!IniFindKey(t, &pos, key, &ks))
 	return;
     n = IniValueSize(t, pos);
     value = ghal_mem_alloc((dword) n + 1, 0);

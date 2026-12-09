@@ -62,6 +62,9 @@
  * have no place in Port32: the host gives the memory.  The mouse and
  * the screen video driver are the UI's to load, as in DOS16.
  *
+ * The switches of the tail (Sys/sysInit.c): /p and /sp_ of the
+ * loader, /s, /r and /log of InitSys.
+ *
  * Not yet: patches, the log file, documentIsTop, FSDInitComplete.
  */
 #include "kernelC.h"
@@ -186,11 +189,13 @@ GeodeHandle KernelBoot(const char *topHostPath, const char *cmdTail,
     GeodeLoadError e;
     GeodeHandle gh;
 
+    SysSetCommandTail(cmdTail);
     kernelBootThread = KernelThreadInit(PRIORITY_STANDARD);
     KernelTimerInit();
     FileSetTopHostPath(topHostPath);
     FileSetStandardPath(SP_TOP);
     ActiveFile();
+    SysInitArgs();
     InitHeapSize();
     FSDLoadPrimary();
     FileInitStdPaths();

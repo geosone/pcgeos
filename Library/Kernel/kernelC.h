@@ -1133,6 +1133,19 @@ extern Boolean kernelLoadingUI;
 void BootLoadUI(void);
 extern ThreadHandle kernelBootThread;
 
+/* The command tail (Sys/sysInit.c), set first by KernelBoot: the
+ * switches of the loader and the kernel.  SysCheckArg: is "/<arg>"
+ * there, exactly (SysCheckArg of sysInit.asm, case counts);
+ * SysFindArgPrefix: the rest of the first switch "/<prefix>..." (the
+ * prefix's letters in either case, as the loader's scans), up to a
+ * blank or the end, in buf; FALSE if there is none.  SysInitArgs: the
+ * flags of /s, /r and /log in sysConfig (InitSys). */
+void SysSetCommandTail(const char *tail);
+Boolean SysCheckArg(const char *arg);
+Boolean SysFindArgPrefix(const char *prefix, word nth, char *buf,
+			 word size);
+void SysInitArgs(void);
+
 /* Ending GEOS (Boot/bootBoot.c, Sys/sysMisc.c): EndGeos with KEF_* and
  * a reason (or NULL); it returns only on the boot thread */
 #define KEF_DIRTY	0x0001	/* not a clean exit */

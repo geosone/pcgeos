@@ -13,8 +13,14 @@
  *
  *	geos [/switch ...] [geode]
  *
- * Not yet: the switches of the loader (/p<ini key>, /sp<path>=<dir>,
- * memory limits) and the TSR loader.
+ * The kernel reads the switches of the loader from the tail as well
+ * (Library/Kernel/Sys/sysInit.c): /p<suffix> (the key "ini<suffix>" of
+ * [paths] names the further init files), /sp_<key>:<dir> (a directory
+ * of a standard path before those of [paths]); /s, /r, /log of the
+ * kernel.  The memory switches (/m<nnn>, /mr<nnn>, /nomem) mean nothing
+ * on a host and are skipped.
+ *
+ * Not yet: the TSR loader (task switching, /r).
  */
 #include "kernelC.h"
 
