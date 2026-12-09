@@ -1,0 +1,224 @@
+/*
+ * uiGeoCalcView.goc -- after uiGeoCalcView.asm: the views of the display
+ * (GeoCalcViewClass): keys go to the spreadsheet or the edit bar, the
+ * view controller's scrollbar settings are carried over to the ruler
+ * views and the split views, and a view of the locked area keeps its
+ * linked views from scrolling with its own bounds.  No FEP (_USE_FEP
+ * off); the shortcut is <Ctrl><space> (not GPC_ONLY).
+ */
+@include "geocalcInt.goh"
+@include "geocalcObjs.goh"
+
+/* an object of the view's DisplayUI copy */
+#define VIEW_OBJ(oself, obj) \
+	ConstructOptr(OptrToHandle(oself), OptrToChunk(obj))
+
+/***********************************************************************
+ *		The keyboard
+ ***********************************************************************/
+
+/* CallEditBar (MSG_SSEBC_GRAB_FOCUS): GCVFocusToEditBar */
+static void
+GCVFocusToEditBar(void)
+{
+    @call GCEditBarControl::MSG_SSEBC_GRAB_FOCUS();
+}
+
+/* GCViewKbdShortcuts: <Ctrl><spacebar> */
+static const KeyboardShortcut GCViewKbdShortcuts[] = {
+    (KeyboardShortcut) (KS_CTRL | (KS_CHAR_SET_PRINTABLE << 8) | C_SPACE)
+};
+
+#define NUM_GC_VIEW_KBD_SHORTCUTS \
+    (sizeof(GCViewKbdShortcuts) / sizeof(KeyboardShortcut))
+
+/* GCViewKbdActions: the routine of each shortcut */
+static void (*const GCViewKbdActions[])(void) = {
+    GCVFocusToEditBar
+};
+
+/*
+ * GCViewCheckShortcut: TRUE if the key is one of our shortcuts (and its
+ * action done)
+ */
+static Boolean
+GCViewCheckShortcut(word character, word flags, word state)
+{
+    word off;
+
+    off = FlowCheckKbdShortcut((KeyboardShortcut *) GCViewKbdShortcuts,
+			       NUM_GC_VIEW_KBD_SHORTCUTS, character, flags,
+			       state);
+    if (off == (word) -1)
+	return FALSE;
+    GCViewKbdActions[off / sizeof(KeyboardShortcut)]();
+    return TRUE;
+}
+
+/*
+ * GeoCalcViewKbdChar: with the spreadsheet as the target, a key that is
+ * not a shortcut of the spreadsheet goes to the edit bar (an insertable
+ * control character, or anything but an accelerator; not a release);
+ * our own shortcut is done here; everything else goes to the superclass
+ * (and so to the spreadsheet).
+ */
+@extern method GeoCalcViewClass, MSG_META_KBD_CHAR
+{
+    GeoCalcTargetLayer layer;
+    word off;
+
+    (void) pself;
+    layer = @call application::MSG_GEOCALC_APPLICATION_GET_TARGET_LAYER();
+    if (layer != GCTL_SPREADSHEET)
+	goto toSuper;
+    if (SpreadsheetCheckShortcut(character, flags, state, &off))
+	goto toSuper;
+    if (!UserCheckInsertableCtrlChar(character, flags, state)) {
+	if (GCViewCheckShortcut(character, flags, state))
+	    return;
+	if (UserCheckAcceleratorChar(character, flags, state))
+	    goto toSuper;
+    }
+    /* toEditBar: not a release */
+    if ((byte) flags & CF_RELEASE)
+	return;
+    @call GCEditBarControl::MSG_SSEBC_INITIAL_KEYPRESS(character, flags,
+						      state);
+    return;
+
+toSuper:
+    @callsuper();
+}
+
+/***********************************************************************
+ *		The scrollbars
+ ***********************************************************************/
+
+/*
+ * UpdateViewVarData: the "leave room for scrollbar" hint (hint) of view
+ * added when bit is set in attrs, removed when not.  If that changed
+ * anything, a usable view is set not usable and usable again (the hint is
+ * looked at only when the view opens), its links cleared meanwhile so it
+ * does not scroll them.  The ruler views (BottomRowView, RightColumnView)
+ * get RVA_NO_SCROLLBAR set when the hint goes and cleared at the end.
+ * Returns TRUE if the state changed.
+ */
+static Boolean
+UpdateViewVarData(optr view, VardataKey hint, GenViewControlAttrs bit,
+		  GenViewControlAttrs attrs)
+{
+    Boolean changed;
+    Boolean isRuler;
+    GenViewInstance *gv;
+    optr hLink, vLink;
+
+    isRuler = (OptrToChunk(view) == OptrToChunk(@BottomRowView) ||
+	       OptrToChunk(view) == OptrToChunk(@RightColumnView));
+    changed = (ObjVarFindData(view, hint) != NULL);
+    if (bit & attrs) {
+	if (changed)
+	    changed = FALSE;
+	else {
+	    (void) ObjVarAddData(view, hint, 0);
+	    changed = TRUE;
+	}
+    } else {
+	if (changed) {
+	    (void) ObjVarDeleteData(view, hint);
+	    changed = TRUE;
+	    if (isRuler)
+		((RulerViewInstance *) ObjDerefGen(view))->RVI_attrs |=
+							RVA_NO_SCROLLBAR;
+	}
+    }
+    if (!changed)
+	return FALSE;
+
+    gv = (GenViewInstance *) ObjDerefGen(view);
+    if (gv->GI_states & GS_USABLE) {
+	hLink = gv->GVI_horizLink;
+	vLink = gv->GVI_vertLink;
+	gv->GVI_horizLink = 0;
+	gv->GVI_vertLink = 0;
+	@call view::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call view::MSG_GEN_SET_USABLE(VUM_NOW);
+	gv = (GenViewInstance *) ObjDerefGen(view);
+	gv->GVI_vertLink = vLink;
+	gv->GVI_horizLink = hLink;
+    }
+    if (isRuler)
+	((RulerViewInstance *) ObjDerefGen(view))->RVI_attrs &=
+						~RVA_NO_SCROLLBAR;
+    return TRUE;
+}
+
+/*
+ * GeoCalcViewSetControlledAttrs: the main view (BottomRightView) passes
+ * its scrollbars on to the ruler views; in split view mode MidRightView
+ * and BottomLeftView update their own hints and never show scrollbars
+ * themselves.
+ */
+@extern method GeoCalcViewClass, MSG_GEN_VIEW_SET_CONTROLLED_ATTRS
+{
+    GenViewControlAttrs attrs = controlAttrs;
+    ChunkHandle ch = OptrToChunk(oself);
+
+    (void) pself;
+    if (ch == OptrToChunk(@BottomRightView)) {
+	(void) UpdateViewVarData(VIEW_OBJ(oself, @RightColumnView),
+				 HINT_VIEW_LEAVE_ROOM_FOR_VERT_SCROLLER,
+				 GVCA_SHOW_VERTICAL, attrs);
+	(void) UpdateViewVarData(VIEW_OBJ(oself, @BottomRowView),
+				 HINT_VIEW_LEAVE_ROOM_FOR_HORIZ_SCROLLER,
+				 GVCA_SHOW_HORIZONTAL, attrs);
+    } else {
+	if (ch == OptrToChunk(@MidRightView))
+	    (void) UpdateViewVarData(oself,
+				     HINT_VIEW_LEAVE_ROOM_FOR_VERT_SCROLLER,
+				     GVCA_SHOW_VERTICAL, attrs);
+	if (ch == OptrToChunk(@BottomLeftView))
+	    (void) UpdateViewVarData(oself,
+				     HINT_VIEW_LEAVE_ROOM_FOR_HORIZ_SCROLLER,
+				     GVCA_SHOW_HORIZONTAL, attrs);
+	attrs &= ~(GVCA_SHOW_VERTICAL | GVCA_SHOW_HORIZONTAL);
+    }
+    controlAttrs = attrs;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		The document bounds
+ ***********************************************************************/
+
+/*
+ * GeoCalcViewSetDocBounds: with GCVA_DONT_PROPAGATE_DOC_BOUNDS the linked
+ * views get the bounds with the left and top at 0, and the view itself
+ * the whole bounds with its links cleared meanwhile.
+ */
+@extern method GeoCalcViewClass, MSG_GEN_VIEW_SET_DOC_BOUNDS
+{
+    sdword oldLeft, oldTop;
+    optr hLink, vLink;
+
+    if (!(pself->GCVI_attrs & GCVA_DONT_PROPAGATE_DOC_BOUNDS)) {
+	@callsuper();
+	return;
+    }
+    oldLeft = left;
+    oldTop = top;
+    left = 0;
+    top = 0;
+    @callsuper();
+    top = oldTop;
+    left = oldLeft;
+
+    pself = ObjDerefGen(oself);
+    hLink = pself->GVI_horizLink;
+    vLink = pself->GVI_vertLink;
+    pself->GVI_horizLink = 0;
+    pself->GVI_vertLink = 0;
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->GVI_vertLink = vLink;
+    pself->GVI_horizLink = hLink;
+}

@@ -297,8 +297,8 @@ Boolean GrGetMaskBounds(GStateHandle gstate, Rectangle *bounds)
 }
 
 /* TRRT_IN, TRRT_PARTIAL or TRRT_OUT: the rectangle (document
- * coordinates) against the mask; TRRT_OUT without a window (a
- * graphics string, not kept yet, would be TRRT_IN) */
+ * coordinates) against the mask; TRRT_IN for a graphics string (it
+ * keeps everything), TRRT_OUT without a window */
 TestRectReturnType GrTestRectInMask(GStateHandle gstate, sword left,
 				    sword top, sword right, sword bottom)
 {
@@ -307,7 +307,9 @@ TestRectReturnType GrTestRectInMask(GStateHandle gstate, sword left,
     sword l, t, rr, b;
 
     GrEnterGraphics(gstate, &d);
-    if (d.GD_w && !(d.GD_w->W_grFlags & WGF_MASK_NULL) &&
+    if (d.GD_gs->GS_gstring)
+	r = TRRT_IN;
+    else if (d.GD_w && !(d.GD_w->W_grFlags & WGF_MASK_NULL) &&
 	     GrTransDev(&d, left, top, &l, &t) &&
 	     GrTransDev(&d, right, bottom, &rr, &b))
 	r = GrTestRectInReg(WinReg(d.GD_win, d.GD_w->W_maskReg), l, t, rr,

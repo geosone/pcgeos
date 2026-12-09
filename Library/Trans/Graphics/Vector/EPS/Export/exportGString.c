@@ -849,6 +849,10 @@ GSRetType TranslateGString(TGSLocals *tgs, GStateHandle gstring,
     tgs->TGS_elemBlock = MemAlloc(256, HF_DYNAMIC, HAF_STANDARD_NO_ERR);
     tgs->TGS_elemSize = 256;
     tgs->TGS_elem = MemLock(tgs->TGS_elemBlock);
+    tgs->TGS_pathElemBlock = MemAlloc(256, HF_DYNAMIC,
+				      HAF_STANDARD_NO_ERR);
+    tgs->TGS_pathElemSize = 256;
+    tgs->TGS_pathElem = MemLock(tgs->TGS_pathElemBlock);
     ResetBuffer(tgs);
     InitPageFonts(tgs);
 
@@ -903,6 +907,7 @@ GSRetType TranslateGString(TGSLocals *tgs, GStateHandle gstring,
 done:
     FreePageFonts(tgs);
     MemFree(tgs->TGS_elemBlock);
+    MemFree(tgs->TGS_pathElemBlock);
     GrDestroyState(tgs->TGS_gstate);
     if (ret != GSRT_FAULT && tgs->TGS_writeErr)
 	ret = GSRT_FAULT;

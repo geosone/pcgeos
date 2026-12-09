@@ -1,0 +1,2 @@
+# The applications in C (each beside its asm).  Port32/ABI.md 13br.
+add_subdirectory(GeoCalc)

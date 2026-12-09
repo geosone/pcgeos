@@ -1,0 +1,761 @@
+/*
+ * uiGeoCalcApplication.goc -- after uiGeoCalcApplication.asm: the
+ * application object (GeoCalcApplicationClass): the target layer and
+ * its chart tools, the dialogs up (page setup, print, import, export)
+ * kept in step with the document, user levels and fine tuning, the tool
+ * bars, the features' usability tables, the .ini category by interface
+ * level, options loaded and reset.  Build as local.mk: _CHARTS,
+ * _TOOL_BAR, _USE_IMPEX, _PT_SIZE, _TEXT_OPTS, _BORDER_C, _HEADER_FOOTER,
+ * _CELL_NOTE, _VIEW_CTRL, _WIN_MENU, _LEVELS on; GPC, GPC_ONLY,
+ * _BITMAP_EDITING and FULL_EXECUTE_IN_PLACE off.
+ */
+@include "geocalcInt.goh"
+@include "geocalcObjs.goh"
+
+/***********************************************************************
+ *		The target layer
+ ***********************************************************************/
+
+/*
+ * GeoCalcApplicationSetTargetLayer: the layer kept; the chart tool
+ * usable for it (make a chart for the spreadsheet, the chart type for
+ * the grobj layer), the other one not.
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEOCALC_APPLICATION_SET_TARGET_LAYER
+{
+    optr on, off;
+
+    pself->GAI_targetLayer = layer;
+    if (layer == GCTL_SPREADSHEET) {
+	on = @MakeChartTools;
+	off = @ChartTypeTools;
+    } else {
+	on = @ChartTypeTools;
+	off = @MakeChartTools;
+    }
+    @send on::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @send off::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* GeoCalcApplicationGetTargetLayer: the layer with the target */
+@extern method GeoCalcApplicationClass,
+		MSG_GEOCALC_APPLICATION_GET_TARGET_LAYER
+{
+    return pself->GAI_targetLayer;
+}
+
+/***********************************************************************
+ *		Import and export: the map controller's notification
+ ***********************************************************************/
+
+/*
+ * SendNotification: the data block (reference count set) to the
+ * application's GCN list listType as notification notifType, as status
+ */
+static void
+SendNotification(word listType, word notifType, MemHandle block)
+{
+    EventHandle ev;
+
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS, notifType, block);
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+		MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(GCNLSF_SET_STATUS, ev,
+				block, listType, MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * CreateColumnNamesDataBlock: the map controller's data block (an
+ * ImpexMapFileInfoHeader LMem block, sharable): for import only the
+ * header (no fields, "Column" names); for export a chunk array of the
+ * field names "Column A", "Column B", ... of the columns begColNum to
+ * endColNum.
+ */
+static MemHandle
+CreateColumnNamesDataBlock(GeoCalcGroupsVisible groups, word begColNum,
+			   word endColNum)
+{
+    MemHandle block, strings;
+    ImpexMapFileInfoHeader *hdr;
+    ChunkHandle chunk;
+    TCHAR buffer[COL_NAME_BUF / sizeof(TCHAR)];
+    const TCHAR *col;
+    word off, curColNum, size;
+    void *elt;
+
+    GC_EC_ERROR_IF(begColNum > endColNum, ILLEGAL_COLUMN_NUMBER);
+    GC_EC_ERROR_IF(endColNum > GEOCALC_MAX_COLUMN, ILLEGAL_COLUMN_NUMBER);
+
+    block = MemAllocLMem(LMEM_TYPE_GENERAL, sizeof(ImpexMapFileInfoHeader));
+    MemModifyFlags(block, HF_SHARABLE, 0);
+    hdr = MemLock(block);
+    if (!(groups & GCGV_EXPORT)) {
+	/* import: the controller only needs IMFIH_flag */
+	hdr->IMFIH_fieldChunk = 0;
+	hdr->IMFIH_numFields = 0;
+	hdr->IMFIH_flag = DFNU_COLUMN;
+	MemUnlock(block);
+	return block;
+    }
+
+    chunk = ChunkArrayCreate(block, 0, 0, 0);
+    hdr = MemDeref(block);
+    hdr->IMFIH_fieldChunk = chunk;
+    hdr->IMFIH_numFields = endColNum - begColNum + 1;
+    hdr->IMFIH_flag = DFNU_COLUMN;
+
+    /* "Column " into the buffer */
+    strings = OptrToHandle(@DefaultColumn);
+    MemLock(strings);
+    col = LMemDerefHandles(strings, OptrToChunk(@DefaultColumn));
+    for (off = 0; col[off] != 0; off++)
+	buffer[off] = col[off];
+    buffer[off++] = C_SPACE;
+    MemUnlock(strings);
+
+    /* then each column's letters after it */
+    curColNum = begColNum;
+    do {
+	(void) ParserFormatColumnReference(curColNum, &buffer[off],
+					   COL_NAME_BUF);
+	size = LocalStringSize(buffer) + sizeof(TCHAR);
+	elt = ChunkArrayAppend(ConstructOptr(block, chunk), size);
+	memcpy(elt, buffer, size);
+	curColNum++;
+    } while ((sword) curColNum <= (sword) endColNum);
+    MemUnlock(block);
+    return block;
+}
+
+/*
+ * GeoCalcUpdateImportExportUI: the map controller told the field names
+ * (the columns begColNum to endColNum for export)
+ */
+static void
+GeoCalcUpdateImportExportUI(GeoCalcGroupsVisible groups, word begColNum,
+			    word endColNum)
+{
+    MemHandle block;
+
+    block = CreateColumnNamesDataBlock(groups, begColNum, endColNum);
+    MemInitRefCount(block, 1);
+    SendNotification(GAGCNLT_APP_TARGET_NOTIFY_APP_CHANGE,
+		     GWNT_MAP_APP_CHANGE, block);
+}
+
+/***********************************************************************
+ *		The dialogs up and the document's state
+ ***********************************************************************/
+
+/*
+ * GeoCalcUpdateDocumentUI: the dialogs of groups brought up to date: page
+ * setup from the document's state (and not applyable), import with the
+ * map controller's notification, print and export by having the target
+ * spreadsheet send its data range notification again.
+ */
+static void
+GeoCalcUpdateDocumentUI(optr oself, GeoCalcGroupsVisible groups)
+{
+    GeoCalcApplicationInstance *app;
+    sword startPage;
+    SpreadsheetPrintFlags flags;
+    EventHandle ev;
+
+    if (groups & GCGV_PAGE_SETUP) {
+	app = ObjDerefGen(oself);
+	startPage = app->GAI_documentState.GCDUD_pageSetup.CPSD_startPage;
+	flags = app->GAI_documentState.GCDUD_pageSetup.CPSD_flags;
+	@send GCPrintStartPage::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+						(word) startPage, FALSE);
+	@send GCSetupOptionsGroup::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+								flags, 0);
+	@send GCPageSetup::MSG_GEN_MAKE_NOT_APPLYABLE();
+    }
+    if (groups & GCGV_IMPORT) {
+	GeoCalcUpdateImportExportUI(GCGV_IMPORT, 0, 0);
+	return;
+    }
+    if (!(groups & (GCGV_EXPORT | GCGV_PRINT)))
+	return;
+    ev = @record SpreadsheetClass::MSG_META_UI_FORCE_CONTROLLER_UPDATE(
+			MANUFACTURER_ID_GEOWORKS,
+			GWNT_SPREADSHEET_DATA_RANGE_CHANGE);
+    @call oself::MSG_META_SEND_CLASSED_EVENT(ev,
+					     (TravelOption) TO_APP_TARGET);
+}
+
+/*
+ * GeoCalcApplicationVisibilityNotification: a dialog of the
+ * GeoCalcGroupsVisible bit (the handle half of its
+ * ATTR_GEN_VISIBILITY_DATA) opens (brought up to date) or closes.
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEN_APPLICATION_VISIBILITY_NOTIFICATION
+{
+    GeoCalcGroupsVisible bits = (GeoCalcGroupsVisible) OptrToHandle(obj);
+
+    if (opening) {
+	pself->GAI_visibility |= bits;
+	GeoCalcUpdateDocumentUI(oself, bits);
+    } else
+	pself->GAI_visibility &= ~bits;
+}
+
+/*
+ * GeoCalcApplicationSetDocumentState: a changed document state kept and
+ * the dialogs up updated.
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEOCALC_APPLICATION_SET_DOCUMENT_STATE
+{
+    GeoCalcGroupsVisible groups = pself->GAI_visibility;
+
+    if (!memcmp(&pself->GAI_documentState, data,
+		sizeof(GeoCalcDocumentUpdateData)))
+	return;
+    memcpy(&pself->GAI_documentState, data,
+	   sizeof(GeoCalcDocumentUpdateData));
+    GeoCalcUpdateDocumentUI(oself, groups);
+}
+
+/*
+ * GetDataRangeOrSelection: the range of a data range notification for
+ * a dialog: export always the data range, otherwise the selection when
+ * it is more than one cell; the data range, or the selection if there is
+ * no data.  Returns TRUE if there is a data range.
+ */
+static Boolean
+GetDataRangeOrSelection(MemHandle data, GeoCalcGroupsVisible groups,
+			CellRange *range)
+{
+    NotifySSheetDataRangeChange *n = MemLock(data);
+    Boolean useData;
+    Boolean hasData;
+
+    if (groups & GCGV_EXPORT)
+	useData = TRUE;
+    else
+	useData = (n->NSSDRC_selection.CR_start.CR_row ==
+		   n->NSSDRC_selection.CR_end.CR_row &&
+		   n->NSSDRC_selection.CR_start.CR_column ==
+		   n->NSSDRC_selection.CR_end.CR_column);
+    if (useData && n->NSSDRC_range.CR_start.CR_row != (word) -1)
+	*range = n->NSSDRC_range;
+    else
+	*range = n->NSSDRC_selection;
+    hasData = (n->NSSDRC_range.CR_start.CR_row != (word) -1);
+    MemUnlock(data);
+    return hasData;
+}
+
+/*
+ * GeoCalcApplicationNotifyWithDataBlock: a data range notification
+ * updates the export dialog's field names and the print dialog's range
+ * when they are up; every notification goes on to the superclass.
+ */
+@extern method GeoCalcApplicationClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    GeoCalcGroupsVisible groups;
+    CellRange r;
+    TCHAR buffer[MAX_RANGE_REF_SIZE / sizeof(TCHAR)];
+    word length;
+
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_SPREADSHEET_DATA_RANGE_CHANGE && data) {
+	groups = pself->GAI_visibility;
+	if (groups & GCGV_EXPORT) {
+	    if (GetDataRangeOrSelection(data, groups, &r))
+		GeoCalcUpdateImportExportUI(groups, r.CR_start.CR_column,
+					    r.CR_end.CR_column);
+	}
+	groups &= ~GCGV_EXPORT;
+	if (groups & GCGV_PRINT) {
+	    (void) GetDataRangeOrSelection(data, groups, &r);
+	    length = ParserFormatRangeReference(r.CR_start.CR_row,
+						r.CR_start.CR_column,
+						r.CR_end.CR_row,
+						r.CR_end.CR_column, buffer);
+	    @call GCPrintRange::MSG_VIS_TEXT_REPLACE_ALL_PTR(buffer, length);
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		Attach: the edit menu, the interface level, .ini category
+ ***********************************************************************/
+
+/*
+ * SendBitmapNotification: a null current tool notification (the tool
+ * class -1), so the bitmap tool controller can be enabled before the
+ * grobj tools are shown
+ */
+static void
+SendBitmapNotification(void)
+{
+    MemHandle block;
+    VisBitmapNotifyCurrentTool *n;
+
+    block = MemAlloc(sizeof(VisBitmapNotifyCurrentTool),
+		     HF_SWAPABLE | HF_SHARABLE,
+		     HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+    n = MemDeref(block);
+    n->VBNCT_toolClass = (ClassStruct *) -1;
+    MemUnlock(block);
+    MemInitRefCount(block, 1);
+    SendNotification(GAGCNLT_APP_TARGET_NOTIFY_BITMAP_CURRENT_TOOL_CHANGE,
+		     GWNT_BITMAP_CURRENT_TOOL_CHANGE, block);
+}
+
+/*
+ * GeoCalcApplicationAttach: the edit menu's UI generated once (so the
+ * added UI can make its tools); without the options menu option it goes,
+ * at the introductory level the user level dialog; the .ini category is
+ * "geocalc" ("geocalc0" at the introductory level); the bitmap tool
+ * notification; then the superclass.
+ */
+@extern method GeoCalcApplicationClass, MSG_META_ATTACH_OBJECT
+{
+    char *cat;
+
+    (void) pself;
+    if (!ObjVarFindData(oself, GCAC_UI_ALREADY_BUILT)) {
+	(void) ObjVarAddData(oself, GCAC_UI_ALREADY_BUILT, 1);
+	@send GCEditControl::MSG_GEN_CONTROL_GENERATE_UI();
+    }
+    if (!(UserGetInterfaceOptions() & UIIO_OPTIONS_MENU))
+	@send OptionsMenu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY)
+	@send SetUserLevelDialog::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+
+    /* "geocalc" + null, or "geocalc0" + null */
+    cat = ObjVarAddData(oself, ATTR_GEN_INIT_FILE_CATEGORY, 9);
+    memcpy(cat, "geocalc", 8);
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY)
+	memcpy(cat + 7, "0", 2);
+
+    SendBitmapNotification();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		User levels and tool bars
+ ***********************************************************************/
+
+/* the tool bars and features of each UIInterfaceLevel */
+static const SettingTableEntry settingsTable[] = {
+    { INTRODUCTORY_BAR_STATES, INTRODUCTORY_FEATURES },
+    { BEGINNING_BAR_STATES, BEGINNING_FEATURES },
+    { INTERMEDIATE_BAR_STATES, INTERMEDIATE_FEATURES },
+    { ADVANCED_BAR_STATES, ADVANCED_FEATURES }
+};
+
+#define NUM_SETTINGS	(sizeof(settingsTable) / sizeof(settingsTable[0]))
+
+static const char featuresKey[] = "features";
+
+/*
+ * SetBarState: the show bars list set to bars (modified and applied)
+ * unless it has them already
+ */
+static void
+SetBarState(GeoCalcToolbarStates bars)
+{
+    word changed;
+
+    changed = @call ShowBarList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS()
+	      ^ bars;
+    if (!changed)
+	return;
+    @send ShowBarList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(bars, 0);
+    @send ShowBarList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(
+								changed, 0);
+    @send ShowBarList::MSG_GEN_APPLY();
+}
+
+/*
+ * GeoCalcApplicationLoadOptions (MSG_META_LOAD_OPTIONS,
+ * MSG_META_RESET_OPTIONS): the superclass; without "features" in the .ini
+ * category the user level list and the tool bars are set for the
+ * system's launch level.
+ */
+static void
+GeoCalcApplicationLoadOptions(optr oself)
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    word value;
+    const SettingTableEntry *ste;
+
+    @call oself::MSG_META_GET_INI_CATEGORY(cat);
+    if (!InitFileReadInteger(cat, featuresKey, &value))
+	return;
+    ste = &settingsTable[UserGetDefaultLaunchLevel()];
+    if (@call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION() !=
+	ste->STE_features) {
+	@send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+						ste->STE_features, FALSE);
+	@send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send UserLevelList::MSG_GEN_APPLY();
+    }
+    SetBarState(ste->STE_showBars);
+}
+
+@extern method GeoCalcApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    GeoCalcApplicationLoadOptions(oself);
+}
+
+@extern method GeoCalcApplicationClass, MSG_META_RESET_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    GeoCalcApplicationLoadOptions(oself);
+}
+
+/*
+ * updateToolbarState: the tool bar usable or not (VUM_NOW while
+ * attaching, else delayed via the application queue)
+ */
+static void
+updateToolbarState(optr oself, optr bar, Boolean usable)
+{
+    VisUpdateMode mode;
+
+    if (((GenApplicationInstance *) ObjDerefGen(oself))->GAI_states &
+	AS_ATTACHING)
+	mode = VUM_NOW;
+    else
+	mode = VUM_DELAYED_VIA_APP_QUEUE;
+    if (usable)
+	@send bar::MSG_GEN_SET_USABLE(mode);
+    else
+	@send bar::MSG_GEN_SET_NOT_USABLE(mode);
+}
+
+/*
+ * GeoCalcApplicationUpdateBars: the tool bars kept and each changed one
+ * shown or hidden; the options changed unless attaching.
+ */
+@extern method GeoCalcApplicationClass, MSG_GEOCALC_APPLICATION_UPDATE_BARS
+{
+    (void) indeterminateBooleans;
+    pself->GAI_toolbarStates = selectedBooleans;
+    if (modifiedBooleans & GCTS_SHOW_STYLE_BAR)
+	updateToolbarState(oself, @GCStyleBar,
+			   (selectedBooleans & GCTS_SHOW_STYLE_BAR) != 0);
+    if (modifiedBooleans & GCTS_SHOW_FUNCTION_BAR)
+	updateToolbarState(oself, @GCFunctionBar,
+			   (selectedBooleans & GCTS_SHOW_FUNCTION_BAR) != 0);
+    if (modifiedBooleans & GCTS_SHOW_GRAPHICS_BAR)
+	updateToolbarState(oself, @GCGraphicsBar,
+			   (selectedBooleans & GCTS_SHOW_GRAPHICS_BAR) != 0);
+    if (modifiedBooleans & GCTS_SHOW_DRAWING_TOOLS)
+	updateToolbarState(oself, @GCDrawingToolsBar,
+			   (selectedBooleans & GCTS_SHOW_DRAWING_TOOLS) != 0);
+    pself = ObjDerefGen(oself);
+    if (!(pself->GAI_states & AS_ATTACHING))
+	@call oself::MSG_GEN_APPLICATION_OPTIONS_CHANGED();
+}
+
+/***********************************************************************
+ *		The features' usability tables
+ ***********************************************************************/
+
+#define UT(o)		{ GAUC_USABILITY, o }
+#define UT_RECALC(o)	{ GAUC_RECALC_CONTROLLER, o }
+#define UT_POPUP(o)	{ GAUC_POPUP, o }
+#define UT_TOOLBAR(o)	{ GAUC_TOOLBAR, o }
+#define UT_RESTART(o)	{ GAUC_RESTART, o }
+#define UT_END(o)	{ GAUTF_END_OF_LIST | GAUC_USABILITY, o }
+#define UT_RECALC_END(o) \
+	{ GAUTF_END_OF_LIST | GAUC_RECALC_CONTROLLER, o }
+
+static const GenAppUsabilityTuple chartingList[] = {
+    UT(@ChartMenu),
+    UT_END(@MakeChartTools)
+};
+
+static const GenAppUsabilityTuple simpleOptionsList[] = {
+    UT(@ShowToolsPopup),
+    UT(@RulerSubMenu),
+    UT(@GCRulerShowControl),
+    UT_RECALC_END(@GCSSOptionsControl)
+};
+
+static const GenAppUsabilityTuple clearList[] = {
+    UT_RECALC_END(@GCSSEditControl)
+};
+
+static const GenAppUsabilityTuple pageSetupList[] = {
+    UT_RECALC(@GCSSOptionsControl),
+    UT_POPUP(@GCOptionsFoo),
+    UT(@GCHeaderFooterControl),
+    UT_END(@GCPageSetup)
+};
+
+static const GenAppUsabilityTuple namesList[] = {
+    UT(@GCDefineNameControl),
+    UT_END(@GCChooseNameControl)
+};
+
+static const GenAppUsabilityTuple notesList[] = {
+    UT_RECALC(@GCSSOptionsControl),
+    UT_END(@GCNoteControl)
+};
+
+static const GenAppUsabilityTuple advancedSpreadsheetList[] = {
+    UT(@GCToolControl),
+    UT_RECALC(@GCSSOptionsControl),
+    UT(@GCSortControl),
+    UT(@GCRowHeightControl),
+    UT_END(@GCRecalcControl)
+};
+
+static const GenAppUsabilityTuple simpleCellAttributesList[] = {
+    UT_RECALC(@GCTextStyleControl),
+    UT(@GCTextFontControl),
+    UT(@GCTextSizeControl),
+    UT_POPUP(@GCTextStyleControl),
+    UT_POPUP(@GCTextJustificationControl),
+    UT(@GCTextFGColorControl),
+    UT(@TextStyleTools),
+    UT(@TextFontTools),
+    UT(@TextSizeTools),
+    UT(@TextJustificationTools),
+    UT_END(@TextColorTools)
+};
+
+static const GenAppUsabilityTuple complexCellAttributesList[] = {
+    UT_RECALC(@GCColumnWidthControl),
+    UT_RECALC(@GCTextStyleControl),
+    UT_RECALC(@GCTextFontControl),
+    UT_RECALC(@GCTextSizeControl),
+    UT(@GCSSBorderControl),
+    UT(@GCSSBorderAttrInteraction),
+    UT_RECALC(@GCTextFGColorControl),
+    UT_END(@GCTextBGColorControl)
+};
+
+static const GenAppUsabilityTuple searchList[] = {
+    UT_END(@GCSearchControl)
+};
+
+static const GenAppUsabilityTuple graphicsList[] = {
+    UT_POPUP(@RulerSubMenu),
+    UT(@GCRulerTypeControl),
+    UT_TOOLBAR(@ShowGraphicBarEntry),
+    UT_TOOLBAR(@ShowDrawingToolsEntry),
+    UT_TOOLBAR(@ShowBitmapToolsEntry),
+    UT_RESTART(@GCGrObjToolControl),
+    UT_END(@GraphicsMenu)
+};
+
+static const GenAppUsabilityTuple complexGraphicsList[] = {
+    UT(@GCFontAttrControl),
+    UT(@ParagraphMenu),
+    UT_RECALC(@GCGrObjToolControl),
+    UT(@GradientDialog),
+    UT(@GCGrObjStyleSheetControl),
+    UT(@PolylinePopup),
+    UT(@GrOptionsPopup),
+    UT(@GCTransformControl),
+    UT(@GCArcControl),
+    UT(@PasteInsidePopup),
+    UT(@GCHideShowControl),
+    UT(@GCCustomDuplicateControl),
+    UT(@AttributesPopup),
+    UT(@GCSkewControl),
+    UT(@GCConvertControl),
+    UT(@GCHandleControl),
+    UT_END(@GCInstructionPopup)
+};
+
+/* the lists of the GeoCalcFeatures bits, from the top bit down */
+static const GenAppUsabilityTuple * const usabilityTable[] = {
+    chartingList,			/* GCF_CHARTING */
+    simpleOptionsList,			/* GCF_SIMPLE_OPTIONS */
+    clearList,				/* GCF_CLEAR */
+    pageSetupList,			/* GCF_PAGE_SETUP */
+    namesList,				/* GCF_NAMES */
+    notesList,				/* GCF_NOTES */
+    advancedSpreadsheetList,		/* GCF_ADVANCED_SSHEET */
+    simpleCellAttributesList,		/* GCF_SIMPLE_CELL_ATTRIBUTES */
+    complexCellAttributesList,		/* GCF_COMPLEX_CELL_ATTRIBUTES */
+    searchList,				/* GCF_SEARCH */
+    graphicsList,			/* GCF_GRAPHICS */
+    complexGraphicsList			/* GCF_COMPLEX_GRAPHICS */
+};
+
+#define USABILITY_TABLE_LENGTH \
+    (sizeof(usabilityTable) / sizeof(usabilityTable[0]))
+
+/* the controllers to recalculate when the level changes */
+static const GenAppUsabilityTuple gcLevelTable[] = {
+    UT_RECALC(@GCViewControl),
+    UT_RECALC(@GCGrObjToolControl),
+    UT_RECALC(@GCSearchControl),
+    UT_RECALC(@GCDisplayControl),
+    UT_RECALC(@GCDocumentControl),
+    UT_RECALC(@GCFloatFormatControl),
+    UT_RECALC_END(@GCSSOptionsControl)
+};
+
+/*
+ * GeoCalcApplicationUpdateAppFeatures: the general routine with our
+ * tables.
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEN_APPLICATION_UPDATE_APP_FEATURES
+{
+    (void) pself;
+    (void) levelTable;
+    (void) tableLength;
+    (void) table;
+    @call oself::MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE(
+		unReparentObject, reparentObject,
+		(GenAppUsabilityTuple *) gcLevelTable, USABILITY_TABLE_LENGTH,
+		(void *) usabilityTable, appOpeningFlag, oldLevel, level,
+		featuresChanged, featuresOn);
+}
+
+/*
+ * GeoCalcApplicationSetUserLevel: the features set, and the level of
+ * the table entry with exactly these features (then its tool bars too,
+ * and the "Show Rulers" submenu's moniker fixed), else the level of the
+ * entry closest in bits (the later one on a tie).
+ */
+@extern method GeoCalcApplicationClass, MSG_GEOCALC_APPLICATION_SET_USER_LEVEL
+{
+    GeoCalcFeatures features = (GeoCalcFeatures) selection;
+    word i, bits, n, best = 16, bestEntry = 0;
+    UIInterfaceLevel level = UIIL_INTRODUCTORY, bestLevel = UIIL_INTRODUCTORY;
+    Boolean exact = FALSE;
+    GenInteractionVisibility giv;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    for (i = 0; i < NUM_SETTINGS; i++, level++) {
+	if (features == settingsTable[i].STE_features) {
+	    exact = TRUE;
+	    break;
+	}
+	bits = features ^ settingsTable[i].STE_features;
+	for (n = 0; bits; bits >>= 1)
+	    n += bits & 1;
+	if (n <= best) {
+	    best = n;
+	    bestLevel = level;
+	    bestEntry = i;
+	}
+    }
+    if (!exact) {
+	level = bestLevel;
+	i = bestEntry;
+    }
+    @call oself::MSG_GEN_APPLICATION_SET_APP_FEATURES(features);
+    @call oself::MSG_GEN_APPLICATION_SET_APP_LEVEL(level);
+    if (!exact)
+	return;
+    SetBarState(settingsTable[i].STE_showBars);
+
+    /* hack to fix 'R' mnemonic for 'Show Rulers' on user level 2 */
+    giv = @call RulerSubMenu::MSG_GEN_INTERACTION_GET_VISIBILITY();
+    @call RulerSubMenu::MSG_GEN_USE_VIS_MONIKER(
+		giv == GIV_POPUP ? OptrToChunk(@RulerSubMenuPopupMoniker) : 0,
+		VUM_NOW);
+}
+
+/*
+ * GeoCalcApplicationSetTemplateUserLevel: the features of the level set
+ * as the user level, and the level list shows it.
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEN_APPLICATION_SET_TEMPLATE_USER_LEVEL
+{
+    GeoCalcFeatures features;
+
+    (void) pself;
+    if (level == UIIL_INTRODUCTORY)
+	features = INTRODUCTORY_FEATURES;
+    else if (level == UIIL_BEGINNING)
+	features = BEGINNING_FEATURES;
+    else if (level == UIIL_INTERMEDIATE)
+	features = INTERMEDIATE_FEATURES;
+    else
+	features = ADVANCED_FEATURES;
+    @call oself::MSG_GEOCALC_APPLICATION_SET_USER_LEVEL(features, 1, 0);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(features,
+								 FALSE);
+}
+
+/* GeoCalcApplicationChangeUserLevel: the user level dialog applied */
+@extern method GeoCalcApplicationClass,
+		MSG_GEOCALC_APPLICATION_CHANGE_USER_LEVEL
+{
+    (void) pself;
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+}
+
+/*
+ * GeoCalcApplicationCancelUserLevel: the level list back at the features
+ * and the dialog dismissed
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEOCALC_APPLICATION_CANCEL_USER_LEVEL
+{
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+					pself->GAI_appFeatures, FALSE);
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/*
+ * GeoCalcApplicationQueryResetOptions: the options reset if the user
+ * says yes
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEOCALC_APPLICATION_QUERY_RESET_OPTIONS
+{
+    (void) pself;
+    if (UserStandardDialogOptr((char *) 0, (void *) 0, NullOptr, NullOptr,
+			       @ResetOptionsQueryString,
+			       (CustomDialogBoxFlags)
+			       ((CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				(GIT_AFFIRMATION <<
+				 CDBF_INTERACTION_TYPE_OFFSET))) == IC_YES)
+	@call oself::MSG_META_RESET_OPTIONS();
+}
+
+/*
+ * GeoCalcApplicationInitiateFineTune: the features list set from the
+ * level list and the fine tune dialog brought up
+ */
+@extern method GeoCalcApplicationClass,
+		MSG_GEOCALC_APPLICATION_INITIATE_FINE_TUNE
+{
+    word features;
+
+    (void) pself;
+    features = @call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send FeaturesList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(features, 0);
+    @send FineTuneDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * GeoCalcApplicationFineTune: the fine tuned features into the level
+ * list (modified)
+ */
+@extern method GeoCalcApplicationClass, MSG_GEOCALC_APPLICATION_FINE_TUNE
+{
+    word features;
+
+    (void) pself;
+    features =
+	@call FeaturesList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(features,
+								 FALSE);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+}

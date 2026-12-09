@@ -1017,17 +1017,20 @@ static void DownloadFieldChars(TGSLocals *tgs, const byte *e, word size)
 void EmitTextField(TGSLocals *tgs, word op)
 {
     const byte *e;
+    word len;
 
     /* Port32: the element first, for the characters to download before
-     * the object (the asm took it after EmitStartObject) */
+     * the object (the asm took it after EmitStartObject); its size kept
+     * (the object's clip path is extracted after it) */
     e = ExtractElement(tgs);
     if (!e)
 	return;
-    DownloadFieldChars(tgs, e, tgs->TGS_elemLen);
+    len = tgs->TGS_elemLen;
+    DownloadFieldChars(tgs, e, len);
     EmitStartObject(tgs, op);
     EmitTransform(tgs);
     tgs->TGS_locmot = 0;
     tgs->TGS_width = 0;
     tgs->TGS_gpos = WBF(e, ODTF_X);
-    HandleStyleGroup(tgs, e, tgs->TGS_elemLen);
+    HandleStyleGroup(tgs, e, len);
 }

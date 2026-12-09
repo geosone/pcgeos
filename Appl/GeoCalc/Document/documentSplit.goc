@@ -1,0 +1,400 @@
+/*
+ * documentSplit.goc -- after documentSplit.asm: the split views ("lock
+ * rows and columns").  Splitting at the active cell makes the left
+ * column, mid row and their views usable with a fixed size of the locked
+ * part, sets their origins and the spreadsheet's document origin, and
+ * keeps the split in the map item (SplitViewInfo, CalcMapBlock grown to
+ * its full size for older documents); a document opened or rescaled is
+ * split again from the map item; unsplitting reverses it.  Also
+ * CallErrorDialog.  The views are in the display's block (the document's
+ * VCNI_view block, a DisplayUI copy).
+ */
+@include "geocalcInt.goh"
+@include "geocalcObjs.goh"
+
+/* HINT_FIXED_SIZE without a count (GadgetSizeHintArgs' size) */
+typedef struct {
+    SpecWidth	FSA_width;
+    SpecHeight	FSA_height;
+} FixedSizeArgs;
+
+/* an object of the display's block */
+#define VIEW_OBJ(viewHandle, obj) \
+	ConstructOptr((viewHandle), OptrToChunk(obj))
+
+/* the document's VisContent part */
+#define DocVis(doc)	((VisContentInstance *) ObjDerefVis(doc))
+
+/* the document's GenDocument part (and GeoCalc's instance data) */
+#define DocGen(doc)	((GeoCalcDocumentInstance *) ObjDerefGen(doc))
+
+/***********************************************************************
+ *		CallErrorDialog
+ ***********************************************************************/
+
+/*
+ * CallErrorDialog: a system modal error box of the StringsUI chunk
+ * message, arg (or NULL) as its first argument
+ */
+void
+CallErrorDialog(ChunkHandle message, const TCHAR *arg)
+{
+    MemHandle strings = OptrToHandle(@activeCellNotVisible);
+    TCHAR *s;
+
+    MemLock(strings);
+    s = LMemDerefHandles(strings, message);
+    (void) UserStandardDialog((char *) 0, (char *) 0, (char *) 0,
+			      (char *) arg, s,
+			      (CustomDialogBoxFlags)
+			      (CDBF_SYSTEM_MODAL |
+			       (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+			       (GIT_NOTIFICATION <<
+				CDBF_INTERACTION_TYPE_OFFSET)));
+    MemUnlock(strings);
+}
+
+/***********************************************************************
+ *		The views
+ ***********************************************************************/
+
+/* SetUsableStateCommon: the object (not) usable, VUM_NOW */
+static void
+GCDocumentSetUsable(optr obj)
+{
+    @call obj::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+static void
+GCDocumentSetNotUsable(optr obj)
+{
+    @call obj::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+/*
+ * TurnOffTrackScrolling: the main view stops tracking scrolling, its
+ * updates and the ruler views' are suspended
+ */
+static void
+TurnOffTrackScrolling(MemHandle viewHandle)
+{
+    VisUpdateModeAsWord vum = {VUM_NOW, 0};
+
+    @send VIEW_OBJ(viewHandle, @BottomRightView)::MSG_GEN_VIEW_SET_ATTRS(0,
+						GVA_TRACK_SCROLLING, vum);
+    @send VIEW_OBJ(viewHandle, @BottomRightView)::
+						MSG_GEN_VIEW_SUSPEND_UPDATE();
+    @send VIEW_OBJ(viewHandle, @RightColumnView)::
+						MSG_GEN_VIEW_SUSPEND_UPDATE();
+    @send VIEW_OBJ(viewHandle, @BottomRowView)::
+						MSG_GEN_VIEW_SUSPEND_UPDATE();
+}
+
+/*
+ * TurnOnTrackScrolling: the main view tracks scrolling again; the
+ * updates unsuspended through the queue
+ */
+static void
+TurnOnTrackScrolling(MemHandle viewHandle)
+{
+    VisUpdateModeAsWord vum = {VUM_NOW, 0};
+
+    @send VIEW_OBJ(viewHandle, @BottomRightView)::MSG_GEN_VIEW_SET_ATTRS(
+						GVA_TRACK_SCROLLING, 0, vum);
+    @send ,forceQueue VIEW_OBJ(viewHandle, @BottomRightView)::
+					MSG_GEN_VIEW_UNSUSPEND_UPDATE();
+    @send ,forceQueue VIEW_OBJ(viewHandle, @RightColumnView)::
+					MSG_GEN_VIEW_UNSUSPEND_UPDATE();
+    @send ,forceQueue VIEW_OBJ(viewHandle, @BottomRowView)::
+					MSG_GEN_VIEW_UNSUSPEND_UPDATE();
+}
+
+/* addVarData: HINT_FIXED_SIZE (saved to state) of fsa onto the view */
+static void
+addVarData(optr view, FixedSizeArgs *fsa)
+{
+    @call view::MSG_META_ADD_VAR_DATA(HINT_FIXED_SIZE | VDF_SAVE_TO_STATE,
+				      sizeof(*fsa), fsa);
+}
+
+/*
+ * GCDocumentSetViewSizes: HINT_FIXED_SIZE (saved to state) on the views
+ * of the locked part: the left column views get the corner's width, the
+ * mid view group its height, both in screen coordinates (the document's
+ * scale factor applied unless it is not set yet; the integer part).
+ */
+static void
+GCDocumentSetViewSizes(optr doc, MemHandle viewHandle, sword cornerX,
+		       sword cornerY)
+{
+    VisContentInstance *vis = DocVis(doc);
+    WWFixedAsDWord scale;
+    FixedSizeArgs fsa;
+    word x = (word) cornerX, y = (word) cornerY;
+
+    /* doMul */
+    scale = ((dword) vis->VCNI_scaleFactor.PF_y.WWF_int << 16) |
+	    vis->VCNI_scaleFactor.PF_y.WWF_frac;
+    if (scale)
+	y = (word) (GrMulWWFixed((WWFixedAsDWord) y << 16, scale) >> 16);
+    scale = ((dword) vis->VCNI_scaleFactor.PF_x.WWF_int << 16) |
+	    vis->VCNI_scaleFactor.PF_x.WWF_frac;
+    if (scale)
+	x = (word) (GrMulWWFixed((WWFixedAsDWord) x << 16, scale) >> 16);
+
+    if (x) {
+	fsa.FSA_width = (SpecWidth) (SST_PIXELS | x);
+	fsa.FSA_height = 0;
+	addVarData(VIEW_OBJ(viewHandle, @LeftColumnView), &fsa);
+	addVarData(VIEW_OBJ(viewHandle, @MidLeftView), &fsa);
+	addVarData(VIEW_OBJ(viewHandle, @BottomLeftView), &fsa);
+    }
+    if (y) {
+	fsa.FSA_height = (SpecHeight) (SST_PIXELS | y);
+	fsa.FSA_width = 0;
+	addVarData(VIEW_OBJ(viewHandle, @MidViewGroup), &fsa);
+    }
+}
+
+/*
+ * GCDocumentSetViewsUsable: track scrolling off; the left views usable
+ * when columns are locked; when rows are, the mid row view's origin set
+ * to (0, 0) first (else it keeps its old y, by the order the views
+ * become usable in) and the mid view group usable.  The corner size in
+ * document coordinates.
+ */
+static void
+GCDocumentSetViewsUsable(MemHandle viewHandle, sword cornerX, sword cornerY)
+{
+    TurnOffTrackScrolling(viewHandle);
+    if (cornerX) {
+	GCDocumentSetUsable(VIEW_OBJ(viewHandle, @LeftColumnView));
+	GCDocumentSetUsable(VIEW_OBJ(viewHandle, @MidLeftView));
+	GCDocumentSetUsable(VIEW_OBJ(viewHandle, @BottomLeftView));
+    }
+    if (cornerY) {
+	@send VIEW_OBJ(viewHandle, @MidRowView)::MSG_GEN_VIEW_SET_ORIGIN(0,
+									 0);
+	GCDocumentSetUsable(VIEW_OBJ(viewHandle, @MidViewGroup));
+    }
+}
+
+/*
+ * GCDocumentSetOrigins: the four views' origins (the locked corner at the
+ * document origin, the others moved by the corner size), track scrolling
+ * on again, then the spreadsheet's document origin: that of the bottom
+ * right view.  svi->SVI_docOrigin is left at it (as the asm's frame).
+ */
+static void
+GCDocumentSetOrigins(optr doc, MemHandle viewHandle, SplitViewInfo *svi)
+{
+    sdword x0;
+    PointDWord origin;
+
+    @send VIEW_OBJ(viewHandle, @MidLeftView)::MSG_GEN_VIEW_SET_ORIGIN(
+			svi->SVI_docOrigin.PD_y, svi->SVI_docOrigin.PD_x);
+    x0 = svi->SVI_docOrigin.PD_x;
+    svi->SVI_docOrigin.PD_x += (word) svi->SVI_cornerSize.P_x;
+    @send VIEW_OBJ(viewHandle, @MidRightView)::MSG_GEN_VIEW_SET_ORIGIN(
+			svi->SVI_docOrigin.PD_y, svi->SVI_docOrigin.PD_x);
+    svi->SVI_docOrigin.PD_x = x0;
+    svi->SVI_docOrigin.PD_y += (word) svi->SVI_cornerSize.P_y;
+    @send VIEW_OBJ(viewHandle, @BottomLeftView)::MSG_GEN_VIEW_SET_ORIGIN(
+			svi->SVI_docOrigin.PD_y, svi->SVI_docOrigin.PD_x);
+    svi->SVI_docOrigin.PD_x += (word) svi->SVI_cornerSize.P_x;
+    @send VIEW_OBJ(viewHandle, @BottomRightView)::MSG_GEN_VIEW_SET_ORIGIN(
+			svi->SVI_docOrigin.PD_y, svi->SVI_docOrigin.PD_x);
+
+    TurnOnTrackScrolling(viewHandle);
+
+    origin = svi->SVI_docOrigin;
+    @send GetDocSpreadsheet(doc)::MSG_SPREADSHEET_SET_DOC_ORIGIN(&origin);
+}
+
+/***********************************************************************
+ *		The map item
+ ***********************************************************************/
+
+/*
+ * GeoCalcDocumentReAllocMapBlock: the map item of an older document grown
+ * to the whole CalcMapBlock, the reserved bytes and the flags zero
+ */
+static void
+GeoCalcDocumentReAllocMapBlock(VMFileHandle file)
+{
+    CalcMapBlock *map;
+
+    DBReAllocUngrouped(file, DBGetMap(file), sizeof(CalcMapBlock));
+    map = DBLockMap(file);
+    memset(map->CMB_reserved, 0,
+	   sizeof(map->CMB_reserved) + sizeof(map->CMB_flags));
+    DBUnlock(map);
+}
+
+/*
+ * StoreSplitInfo: GCMF_SPLIT and the split view information into the map
+ * item (grown first if it has the old size)
+ */
+static void
+StoreSplitInfo(optr doc, const SplitViewInfo *svi)
+{
+    VMFileHandle file = DocGen(doc)->GDI_fileHandle;
+    CalcMapBlock *map;
+
+    map = DBLockMap(file);
+    if (LMemGetChunkSizePtr(map) != sizeof(CalcMapBlock)) {
+	DBUnlock(map);
+	GeoCalcDocumentReAllocMapBlock(file);
+	map = DBLockMap(file);
+    }
+    map->CMB_flags |= GCMF_SPLIT;
+    map->CMB_splitInfo = *svi;
+    DBDirty(map);
+    DBUnlock(map);
+}
+
+/***********************************************************************
+ *		The methods
+ ***********************************************************************/
+
+/*
+ * GeoCalcDocumentSplitViews: split at the active cell (it must be
+ * visible, and not the top left one): the corner is the selection's top
+ * left from the document origin, under 1024 points each way (the
+ * SpecWidth limit); nothing if the views are split already.
+ */
+@extern method GeoCalcDocumentClass, MSG_GEOCALC_DOCUMENT_SPLIT_VIEWS
+{
+    SpreadsheetRangeParams srp;
+    RectDWord rangeBounds;
+    SplitViewInfo svi;
+    MemHandle viewHandle;
+    VisContentInstance *vis;
+    optr ssheet;
+    sdword d;
+
+    vis = DocVis(oself);
+    viewHandle = OptrToHandle(vis->VCNI_view);
+    svi.SVI_docOrigin.PD_x = vis->VCNI_docOrigin.PD_x;
+    svi.SVI_docOrigin.PD_y = vis->VCNI_docOrigin.PD_y;
+
+    ssheet = GetDocSpreadsheet(oself);
+    if (!@call ssheet::MSG_GEOCALC_SPREADSHEET_IS_ACTIVE_CELL_VISIBLE()) {
+	CallErrorDialog(OptrToChunk(@activeCellNotVisible), NULL);
+	return;
+    }
+    @call ssheet::MSG_SPREADSHEET_GET_SELECTION(&srp);
+    @call ssheet::MSG_SPREADSHEET_GET_RANGE_BOUNDS(&srp.SRP_selection,
+						   &rangeBounds);
+
+    d = rangeBounds.RD_left - svi.SVI_docOrigin.PD_x;
+    if (d < 0 || (d >> 16))
+	return;
+    svi.SVI_cornerSize.P_x = (sword) d;
+    d = rangeBounds.RD_top - svi.SVI_docOrigin.PD_y;
+    if (d < 0 || (d >> 16))
+	return;
+    svi.SVI_cornerSize.P_y = (sword) d;
+    if (!svi.SVI_cornerSize.P_x && !svi.SVI_cornerSize.P_y) {
+	CallErrorDialog(OptrToChunk(@cantFreezeCellA1), NULL);
+	return;
+    }
+    if ((word) svi.SVI_cornerSize.P_x >= 1024 ||
+	(word) svi.SVI_cornerSize.P_y >= 1024)
+	return;
+
+    pself = DocGen(oself);
+    if (pself->GCDI_flags & GCDF_SPLIT)
+	return;
+    pself->GCDI_flags |= GCDF_SPLIT;
+    StoreSplitInfo(oself, &svi);
+
+    GCDocumentSetViewSizes(oself, viewHandle, svi.SVI_cornerSize.P_x,
+			   svi.SVI_cornerSize.P_y);
+    GCDocumentSetViewsUsable(viewHandle, svi.SVI_cornerSize.P_x,
+			     svi.SVI_cornerSize.P_y);
+    GCDocumentSetOrigins(oself, viewHandle, &svi);
+}
+
+/*
+ * GeoCalcDocumentSplitFromMap: split as the map item says (nothing for a
+ * document of an older version or one not split).
+ */
+@extern method GeoCalcDocumentClass, MSG_GEOCALC_DOCUMENT_SPLIT_FROM_MAP
+{
+    SplitViewInfo svi;
+    MemHandle viewHandle;
+    CalcMapBlock *map;
+
+    viewHandle = OptrToHandle(DocVis(oself)->VCNI_view);
+    map = DBLockMap(pself->GDI_fileHandle);
+    if (LMemGetChunkSizePtr(map) != sizeof(CalcMapBlock) ||
+	!(map->CMB_flags & GCMF_SPLIT)) {
+	DBUnlock(map);
+	return;
+    }
+    svi = map->CMB_splitInfo;
+    DBUnlock(map);
+    DocGen(oself)->GCDI_flags |= GCDF_SPLIT;
+
+    GCDocumentSetViewSizes(oself, viewHandle, svi.SVI_cornerSize.P_x,
+			   svi.SVI_cornerSize.P_y);
+    GCDocumentSetViewsUsable(viewHandle, svi.SVI_cornerSize.P_x,
+			     svi.SVI_cornerSize.P_y);
+    GCDocumentSetOrigins(oself, viewHandle, &svi);
+}
+
+/*
+ * GeoCalcDocumentUnsplitViews: the split flag cleared in the document and
+ * the map item (nothing if they disagree), the locked part's views made
+ * not usable (the mid left one too, else it would come back with the mid
+ * view group), the spreadsheet's origin cleared and its offset and the
+ * main view's origin back at the old document origin.
+ */
+@extern method GeoCalcDocumentClass, MSG_GEOCALC_DOCUMENT_UNSPLIT_VIEWS
+{
+    PointDWord docOrigin, zero = {0, 0};
+    MemHandle viewHandle;
+    CalcMapBlock *map;
+    optr ssheet;
+
+    if (!(pself->GCDI_flags & GCDF_SPLIT))
+	return;
+    pself->GCDI_flags &= ~GCDF_SPLIT;
+    map = DBLockMap(pself->GDI_fileHandle);
+    if (!(map->CMB_flags & GCMF_SPLIT)) {
+	DBUnlock(map);
+	return;
+    }
+    map->CMB_flags &= ~GCMF_SPLIT;
+    docOrigin = map->CMB_splitInfo.SVI_docOrigin;
+    DBDirty(map);
+    DBUnlock(map);
+
+    viewHandle = OptrToHandle(DocVis(oself)->VCNI_view);
+    TurnOffTrackScrolling(viewHandle);
+    GCDocumentSetNotUsable(VIEW_OBJ(viewHandle, @LeftColumnView));
+    GCDocumentSetNotUsable(VIEW_OBJ(viewHandle, @BottomLeftView));
+    GCDocumentSetNotUsable(VIEW_OBJ(viewHandle, @MidLeftView));
+    GCDocumentSetNotUsable(VIEW_OBJ(viewHandle, @MidViewGroup));
+
+    ssheet = GetDocSpreadsheet(oself);
+    @send ssheet::MSG_SPREADSHEET_SET_DOC_ORIGIN(&zero);
+    @send ssheet::MSG_GEOCALC_SPREADSHEET_SET_OFFSET(&docOrigin);
+
+    @send ,forceQueue VIEW_OBJ(viewHandle, @BottomRightView)::
+		MSG_GEN_VIEW_SET_ORIGIN(docOrigin.PD_y, docOrigin.PD_x);
+    TurnOnTrackScrolling(viewHandle);
+}
+
+/*
+ * GeoCalcDocumentScaleFactorChanged: the superclass, then split again
+ * from the map item (the locked part's sizes are in screen coordinates).
+ */
+@extern method GeoCalcDocumentClass,
+		MSG_META_CONTENT_VIEW_SCALE_FACTOR_CHANGED
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_GEOCALC_DOCUMENT_SPLIT_FROM_MAP();
+}

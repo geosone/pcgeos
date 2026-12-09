@@ -604,6 +604,34 @@ EspCondition(const char *args, int alen)
     return v != 0;
 }
 
+/*
+ * The '<' not yet closed by a '>' in text (outside of quotes): a
+ * structure that goes on on the next line
+ */
+static int
+AngleDepth(const char *text, int len)
+{
+    int	 d = 0, i;
+    char q = 0;
+
+    for (i = 0; i < len; i++) {
+	if (q) {
+	    if (text[i] == '\\' && i + 1 < len) {
+		i++;
+	    } else if (text[i] == q) {
+		q = 0;
+	    }
+	} else if (text[i] == '"' || text[i] == '\'') {
+	    q = text[i];
+	} else if (text[i] == '<') {
+	    d++;
+	} else if (text[i] == '>') {
+	    d--;
+	}
+    }
+    return d;
+}
+
 /***********************************************************************
  *				EspIncludes
  ***********************************************************************
@@ -738,7 +766,12 @@ EspData(const char *in, int *count, int bytes)
 	    p++;
 	}
 	wlen = p - word;
-	if (lastWord != NULL &&
+	q = p;
+	while (q < eol && isspace((unsigned char)*q)) {
+	    q++;
+	}
+	if (lastWord != NULL && !(lastComma && wlen > 0 && q < eol && *q == '<' &&
+				  isalpha((unsigned char)*word)) &&
 	    (lastComma || isdigit((unsigned char)*word) || *word == '"' ||
 	     *word == '\'' || *word == '-' || *word == '(')) {
 	    /* more operands of the line before (it ended with a comma:
@@ -782,10 +815,11 @@ EspData(const char *in, int *count, int bytes)
 		args = t;
 	    }
 	}
-	if (alen > 0 && *args == '<' && memchr(args, '>', alen) == NULL) {
+	if (alen > 0 && *args == '<' && AngleDepth(args, alen) > 0) {
 	    /* a structure over more lines (PointerDef <...> with a
-	     * comment a field): its lines joined, without the comments,
-	     * up to the line with the '>' */
+	     * comment a field; a list of them, "<a,\n b>,<\n c, d>"):
+	     * its lines joined, without the comments, up to the line that
+	     * closes the last '<' */
 	    const char *l = eol, *ls, *le;
 	    int more = 1;
 
@@ -800,7 +834,7 @@ EspData(const char *in, int *count, int bytes)
 		}
 		StrAdd(&joined, " ", 1);
 		StrAdd(&joined, ls, le - ls);
-		more = memchr(ls, '>', le - ls) == NULL;
+		more = AngleDepth(joined.text, joined.len) > 0;
 		eol = le;
 		for (l = le; *l != '\0' && *l != '\n'; l++) {
 		}
@@ -812,6 +846,13 @@ EspData(const char *in, int *count, int bytes)
 	    }
 	}
 	lastComma = alen > 0 && args[alen - 1] == ',';
+	if (lastComma) {
+	    /* (the comma goes between this line's data and the next's) */
+	    alen--;
+	    while (alen > 0 && isspace((unsigned char)args[alen - 1])) {
+		alen--;
+	    }
+	}
 	if (wlen > 0 && (WordIs(word, wlen, "if") || WordIs(word, wlen, "elif") ||
 			 WordIs(word, wlen, "else") ||
 			 WordIs(word, wlen, "endif"))) {
@@ -1133,7 +1174,55 @@ EspData(const char *in, int *count, int bytes)
 			StrAdd(&s, ", \"\"}", 5);
 		    }
 		} else {
-		    EspExprTo(&s, args, alen);
+		    /* one structure or a list of them (<a>, <b>): each
+		     * its own initializer, the commas between them as the
+		     * other operands' (a trailing comma continues the data
+		     * on the next line) */
+		    const char *a = args, *e = args + alen;
+		    int	       first = 1;
+
+		    while (a < e) {
+			const char *c = a;
+			int	   d = 0;
+			char	   qc = 0;
+
+			for (; c < e; c++) {
+			    if (qc) {
+				if (*c == '\\' && c + 1 < e) {
+				    c++;
+				} else if (*c == qc) {
+				    qc = 0;
+				}
+			    } else if (*c == '"' || *c == '\'') {
+				qc = *c;
+			    } else if (*c == '<' || *c == '(') {
+				d++;
+			    } else if (*c == '>' || *c == ')') {
+				d--;
+			    } else if (*c == ',' && d == 0) {
+				break;
+			    }
+			}
+			{
+			    const char *b = a, *f = c;
+
+			    while (b < f && isspace((unsigned char)*b)) {
+				b++;
+			    }
+			    while (f > b && isspace((unsigned char)f[-1])) {
+				f--;
+			    }
+			    if (f > b) {
+				if (!first) {
+				    StrAdd(&s, ", ", 2);
+				    n++;
+				}
+				first = 0;
+				EspExprTo(&s, b, f - b);
+			    }
+			}
+			a = c < e ? c + 1 : e;
+		    }
 		}
 	    } else {
 		/* the operands, at the commas outside of <>, () and quotes */
@@ -1252,6 +1341,14 @@ EspData(const char *in, int *count, int bytes)
 			/* (a word that names a chunk is its handle) */
 			int ch = isChunk || !isOptr;
 
+			if (ch && olen > 7 && strncmp(op, "offset", 6) == 0 &&
+			    isspace((unsigned char)op[6])) {
+			    /* (lptr offset X: the chunk X) */
+			    op += 7, olen -= 7;
+			    while (olen > 0 && isspace((unsigned char)*op)) {
+				op++, olen--;
+			    }
+			}
 			if (olen == 1 && *op == '0') {
 			    StrAdd(&s, "0", 1);
 			} else {
@@ -1643,6 +1740,16 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 	case VARIANT_PTR_SYM:
 	    /* (goc resolves the variant superclass) */
 	    break;
+	case STRUCTURE_COMP_SYM:
+	    /* the class's default is goc's (ColorSelector's color,
+	     * VisText's washColor); a value of the object is not written
+	     * yet */
+	    if (explicit && field != NullObjectField) {
+		uicerror(object, "uic -g: component <%s> of %s: a structure "
+			 "set by the object is not written as goc yet",
+			 comp->name, class->name);
+	    }
+	    break;
 	case HINT_COMP_SYM:
 	    /* (variable data, see OutputVarData) */
 	    break;
@@ -1664,7 +1771,7 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
  */
 typedef struct {
     const char	*class;
-    const char	*fields[24];
+    const char	*fields[40];
 } CompMap;
 
 static const CompMap compMaps[] = {
@@ -1679,6 +1786,47 @@ static const CompMap compMaps[] = {
 		      "contentAttrs", "", "", "prePassiveMouseGrabList", "",
 		      "", "postPassiveMouseGrabList", "", "", "", "", "",
 		      "", NULL } },
+    /* (PCI_docSizeInfo: a PageSizeReport, its margins flat: only for
+     * an object that sets none of them, or C warns of the braces) */
+    { "PrintControl", { "printAttributes", "fromPage", "toPage",
+			"firstPage", "lastPage", "defaultPrinter",
+			"docWidth docHeight docLayout marginLeft marginTop "
+			"marginRight marginBottom", "printOutput",
+			"docNameOutput", NULL } },
+    /* (VTI_cursorPos and VTI_height are two components each) */
+    { "VisText", { "text", "charAttrRuns", "paraAttrRuns", "vmFile", "",
+		   "storage", "features", "states", "", "", "", "", "",
+		   "selectStart", "selectEnd", "", "", "", "", "", "", "",
+		   "", "lrMargin", "tbMargin", "washColor", "maxLength",
+		   "filters", "output", "", "", "", "", NULL } },
+    { "VisRuler", { "rulerAttrs", "type", "constrainStrategy",
+		    "minIncrement", "scale", "origin", "referenceX referenceY",
+		    "mouseMark", "gWin", "slaveRuler", "gridX gridY",
+		    "vector", "guideArray", "guideInfluence", "desiredSize",
+		    "reserved", "invalOD", "transformGState", NULL } },
+    { "RulerShowControl", { "rulerAttrs", "gcnManuf gcnType", "message",
+			    NULL } },
+    { "GenDocumentControl", { "documentTokenChars documentTokenID",
+			      "selectorType", "dcAttributes", "features",
+			      "docAttrs", "docType", "docFileHandle",
+			      "emptyExists", "defaultExists",
+			      "enableDisableList", "openGroup", "importGroup",
+			      "useTemplateGroup", "saveAsGroup", "exportGroup",
+			      "dialogGroup", "userLevelDialog", "noNameText",
+			      "defaultFile", "templateDir", "appDC",
+			      "targetDocName", "dialogNewText",
+			      "dialogTemplateText", "dialogOpenDefaultText",
+			      "dialogImportText", "dialogOpenText",
+			      "dialogUserLevelText", "dialogNewMoniker",
+			      "dialogTemplateMoniker",
+			      "dialogOpenDefaultMoniker", "dialogImportMoniker",
+			      "dialogOpenMoniker", "dialogUserLevelMoniker",
+			      NULL } },
+    { "GrObjBody", { "boundsLeft boundsTop boundsRight boundsBottom", "",
+		     "", "", "", "", "", "", "", "defaultOptions", "", "",
+		     "bodyFlags", "drawFlags", "fileStatus", "", "head", "oam",
+		     "ruler", "", "desiredHandleSize", "", "", "", "", "", "",
+		     "", "", "", "", "", "", NULL } },
 };
 
 static Symbol *
@@ -1708,7 +1856,12 @@ OutputMember(Symbol *class, Symbol *comp, Symbol *object)
 	case BYTE_COMP_SYM: case WORD_COMP_SYM: case DWORD_COMP_SYM:
 	    c = field != NullObjectField ?
 		EspExpr(field->data.fieldByte.value) : NULL;
-	    Output("%s", c ? c : "0");
+	    if (c != NULL && strchr(c, ',') != NULL) {
+		/* bytes (GeodeToken's chars): an array */
+		Output("{ %s }", c);
+	    } else {
+		Output("%s", c ? c : "0");
+	    }
 	    free(c);
 	    break;
 	case TYPE_COMP_SYM:
@@ -1866,6 +2019,47 @@ OutputClassData(Symbol *class, Symbol *object)
     }
 }
 
+/*
+ * Whether the data (EspData's) is structures only: each operand
+ * (at the commas outside of braces, parentheses and quotes) in braces
+ */
+static int
+AllBraced(const char *c)
+{
+    int	 d = 0, start = 1;
+    char q = 0;
+
+    for (; *c != '\0'; c++) {
+	if (q) {
+	    if (*c == '\\' && c[1] != '\0') {
+		c++;
+	    } else if (*c == q) {
+		q = 0;
+	    }
+	    continue;
+	}
+	if (start) {
+	    if (isspace((unsigned char)*c)) {
+		continue;
+	    }
+	    if (*c != '{') {
+		return 0;
+	    }
+	    start = 0;
+	}
+	if (*c == '"' || *c == '\'') {
+	    q = *c;
+	} else if (*c == '{' || *c == '(') {
+	    d++;
+	} else if (*c == '}' || *c == ')') {
+	    d--;
+	} else if (*c == ',' && d == 0) {
+	    start = 1;
+	}
+    }
+    return 1;
+}
+
 static void
 OutputVarData(Symbol *object)
 {
@@ -1899,6 +2093,23 @@ OutputVarData(Symbol *object)
 			/* (word segment XClass, word offset XClass) */
 			name = "ATTR_GEN_TRIGGER_ACTION_CLASS";
 		    }
+		}
+		if (strcmp(name, "ATTR_GEN_VISIBILITY_DATA") == 0 && n == 2) {
+		    /* word a, b: the optr of the asm's cx:dx (genC.goh) */
+		    char *comma = strchr(c, ',');
+
+		    *comma = '\0';
+		    Output("    %s = ConstructOptr(%s, %s);\n", name, comma + 1,
+			   c);
+		    free(c);
+		    continue;
+		}
+		if (n > 1 && AllBraced(c)) {
+		    /* structures one after the other: an array of them
+		     * (HINT_GEN_CONTROL_SCALABLE_UI_DATA) */
+		    Output("    %s [%d] = { %s };\n", name, n, c);
+		    free(c);
+		    continue;
 		}
 		if (n <= 2 && (strcmp(name, "HINT_FIXED_SIZE") == 0 ||
 			       strcmp(name, "HINT_INITIAL_SIZE") == 0 ||

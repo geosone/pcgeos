@@ -7883,7 +7883,10 @@ the modules of the asm; what is there:
   region of the same section; the asm would run past the regions. A
   change of the total height sends `MSG_VIS_TEXT_HEIGHT_NOTIFY`, which
   sets the content's document bounds. Drawing, inverting and the
-  cursor move the gstate to each region (`TR_RegionMoveGState`).
+  cursor move the gstate to each region (`TR_RegionMoveGState`,
+  between `GrSaveState` and `GrRestoreState`); a small object's gstate
+  that `TR_RegionTransformGState` left at its region (showing the
+  selection, the notifications) is not moved a second time.
   Unlike the asm, all the lines are calculated again after a change,
   not only up to where they meet the old ones. When lines before the
   one that did not fit have to go along, the region (or the region
@@ -11239,6 +11242,165 @@ Integrated: all groups are C (one `.goc` per asm file), the geode
   again. The spreadsheet is a child of a test VisComp on a bitmap
   (`TParentClass`), no window system; the dialogs (search wrap, paste
   conflicts, quick paste, transfer size) are not reached.
+
+## 13br. Applications; GeoCalc (`Appl/GeoCalc`)
+
+GeoCalc is the first application in C: every asm file of the 16-bit
+build has its `.goc` (documents, UI classes, process, names, split
+views, charts, printing); `geocalc` builds and links without warnings
+on amd64 (make) and i686 (ninja), and the ctest `app.geocalc` runs it
+(below).
+
+- **How an application is built.** `Appl/CMakeLists.txt` (after
+  `Library` in the top-level `CMakeLists.txt`) has one
+  `add_subdirectory` per application. An application is a geode like a
+  library (13bq's pattern): `geos_uic(<app>Objs <main>.ui PROLOG
+  <app>UIClasses.goh ...)` writes its whole UI (application, primary,
+  menus, tool bars, the document/display/content templates, the
+  strings and monikers) as goc, and `geos_geode(<app> GP <app>32.gp
+  ...)` builds it with `type appl, process`, `class` (the process
+  class), `appobj`, `stack`, `heapspace` and the libraries as the
+  16-bit `.gp` (gpgeode reads them all). The moniker resources are
+  `lmem read-only shared` (the asm declared them `ui-object`); the
+  `.gp` lists every resource of the uic output (GeoCalc also has the
+  `AppTC`/`AppTM`/`AppTCGA` moniker resources `geocalc.gp` did not
+  name). The classes are exported in the 16-bit order (the state
+  file and the documents name them).
+- **How an application is started.** There is no run tree yet: an
+  application is started by a ctest harness that registers the
+  embedded geode image (`GeodeRegisterImage`) and names it in
+  `[ui] execOnStartup` or launches it with `UserLoadApplication` (the
+  `library.ui.app` harness: `uahost`/`uiapp`). Its ui-object resources
+  run on the process thread: the kernel has no UI thread per
+  application (`GC_uiThread` is unused, 13x).
+- **The GeoCalc contract.** `geocalcInt.goh` (build flags, fatal
+  errors, constants, the tool bar and feature bits, the document
+  structures, the nine classes with their messages and instance data),
+  `geocalcProto.goh` (the routines across files: `GetDocSpreadsheet`,
+  `GetSpreadsheetFile`/`Map`, `GetGrObjBodyOD`, `GetGrObjOAMOD`, the
+  body's create/init/add/remove, `IsPtrTool`, `SetTargetLayer` with
+  `SetTargetLayerOpt`, `UpdateDocumentState`, `DocumentMessage`,
+  `CallErrorDialog`, `GrabParserError`, the EC check with its no-op
+  macro, interface notes), `geocalcUIClasses.goh` (the uic prolog),
+  `geocalc32.gp`, and the managers `Document/documentManager.goc`
+  (GeoCalcDocumentClass, GeoCalcGrObjHeadClass), `Main/mainManager.goc`
+  (GeoCalcProcessClass, `neverSaved`: the asm's process instance adds
+  nothing) and `UI/uiManager.goc` (the other seven). Build as
+  `local.mk`: no GPC, no `_SUPER_IMPEX` (no GeoCalcDocCtrlClass), no
+  Jedi/Nike. Routines that had the document in ds:si take `optr doc`
+  first; the asm's `VisCallFirstChild` on the document is a call to
+  its spreadsheet (`GetDocSpreadsheet`); `GrSetAreaMask` is
+  `GrSetAreaMaskSys`. No C files for `documentCtrl.asm` (all
+  `_SUPER_IMPEX`), `documentChart.asm`, `uiTarget.asm`,
+  `uiNotifyGroup.asm` (no code), `uiGeoCalcChartBody.asm` and
+  `impex.asm` (`if 0`), `mainDocument.asm`, `mainHeader.asm`,
+  `uiList.asm`, `uiFormat.asm` (not included).
+- **What GeoCalc does with the spreadsheet** (13bq): its document file
+  gets `VMA_OBJECT_RELOC | VMA_SYNC_UPDATE | VMA_NOTIFY_DIRTY` (the
+  asm's) and `VMA_NO_DISCARD_IF_IN_USE` (GrObjBody's EC check); its
+  process has an undo context (it ignores undo actions until
+  `OPEN_APPLICATION` is through); the geode imports `text` (the
+  attribute manager's text objects in the document) and exports its
+  classes (GeoCalcGrObjHeadClass and the rest). A new file:
+  `SpreadsheetInitFile`, the grobj body (`GrObjBodyUI` duplicated,
+  attached to the file, `VMPreserveBlocksHandle`) in the map item.
+  Each open: the spreadsheet block (`ContentUI`) duplicated,
+  `READ_CACHED_DATA`, `ATTACH_UI` with a `SpreadsheetSetupData` block
+  naming the body, `VIS_OPEN`, the body added as the document's last
+  VM child. Each close: `WRITE_CACHED_DATA`, `VIS_REMOVE`, the body's
+  `GB_DETACH_UI` and `VIS_REMOVE_NON_DISCARDABLE`, save, then
+  `MSG_META_BLOCK_FREE` queued to the spreadsheet block.
+  GeoCalcSpreadsheetClass handles `MSG_SPREADSHEET_ERROR`,
+  `MSG_SPREADSHEET_DISPLAY_NOTE` and the application-function messages.
+- **Data compatibility.** The document is the spreadsheet's (13bq) plus
+  GeoCalc's map item `CalcMapBlock` (`GEOCALC_PACKED`): two VM block
+  handles, the page setup (`CalcPageSetupData`), 16 reserved bytes,
+  the flags and the split views' `SplitViewInfo`, 38 bytes as DOS16;
+  documents before protocol 6.0 have the short map item
+  (`CALC_MAP_BLOCK_OLD_SIZE`). Memory only, Port32 layout: the instance
+  data, `GeoCalcDocumentUpdateData`, the print parameters.
+- **UI from uic.** The corner trigger's action data (a whole-sheet
+  `SpreadsheetRangeParams` for `MSG_SPREADSHEET_SET_SELECTION`) has no
+  name of `ATTR_GEN_TRIGGER_ACTION_DATA` in C: it is left out of the
+  uic output (`OMIT_VARDATA CornerTrigger:...`) and `uiDisplay.goc`
+  adds it. The dialogs' `ATTR_GEN_VISIBILITY_DATA` (`word 0, mask
+  GCGV_IMPORT`: the asm's cx:dx) is an optr in Port32 (`genC.goh`,
+  as `copenButtonClass.goc` reads it): the GeoCalcGroupsVisible bit is
+  its handle half. `mask GOAACFeatures` / `mask
+  GrObjObscureAttrControlFeatures` (all features) are defined by the
+  prolog as the asm records' masks, as Spreadsheet's `FunctionType`.
+- **Tools and headers changed for it** (the other 23 uic outputs are
+  byte-identical; the 16-bit goc output of the headers is unchanged
+  but for blank lines; the ui, spool and uic ctests pass): uic writes
+  a structure component's default as goc's (an object setting one is
+  an error), joins a list of structures over several lines and writes
+  each as its initializer, starts a new structure at `Type <...>`
+  after a trailing comma, writes vardata that is only structures as an
+  array (`HINT_GEN_CONTROL_SCALABLE_UI_DATA [n] = {...}`),
+  `ATTR_GEN_VISIBILITY_DATA` as `ConstructOptr`, `lptr offset X` as the
+  chunk X, a byte component with several values as an array, and maps
+  the components of VisText, VisRuler, RulerShowControl,
+  GenDocumentControl, GrObjBody and PrintControl to their C instance
+  variables (several components in one variable, statics without one).
+  Port32 parts of `CInclude` (CRLF kept): `genC.goh`
+  (`ATTR_GEN_VISIBILITY_DATA` optr), `grobj.goh`
+  (`GOC_GOAM_BODY_LIST_CHUNK_ARRAY_HEADER(count)` for a template's body
+  list, 8-byte optrs), `spool.goh` (`PCI_docSizeInfo`'s union braces),
+  `Objects/Text/tCtrlC.goh` (`TCI_tabList = {{0}}`; also silences
+  uiboot's TabControl warnings).
+- **The test** (`Port32/Tests/Appl/test_geocalc.c`, DISPLAY; the
+  driver `Port32/Tests/Geode/gctest.goc`, a process of its own that
+  sends GeoCalc's objects what the user would): boot with Motif on the
+  host video driver, `[ui] execOnStartup = geocalc` (GeoCalc's New/Open
+  dialog, menus and tool bars checked), a new document, numbers, text
+  and formulas typed into cells, recalculation after a change, a chart
+  made of a range, save, close, reopen (cells, formula and chart
+  objects checked again), the document's display and model, printing
+  to a PostScript file through the print dialog (`[printer]` "PS
+  File", the file's pages and the cells' text checked), quit. GeoCalc
+  quitting ends the UI (no app left: the system shuts down by itself),
+  then spool and motif are unloaded. `SYSTEM/spool.geo` and
+  `PRIVDATA/STATE` must exist as files (the spooler is loaded by name;
+  the state file needs its directory). `GEOCALC_SHOT` writes the
+  screen; step 1 (the New/Open dialog) differs from the DOS16 build
+  (`geosrun.sh`, the ensemble target with GeoCalc as
+  `defaultLauncher`) only in the dither phase of disabled tools (the
+  host driver aligns the draw mask to the screen as VGA8/VGA24, the
+  DOS16 run's VGA16 to the bitmap) and the mouse pointer.
+- **Fixed below the application for it:** `GrTestRectInMask` is
+  `TRRT_IN` while drawing to a graphics string (cells were missing in
+  the print); the EPS export extracts path elements into a buffer of
+  their own (the asm's `TGS_pathchunk`; text was corrupted) and keeps
+  the element length over `EmitStartObject`; `MakeExitAppMoniker`
+  tests `LMemReAlloc` for TRUE on failure ("Exit GeoCalc"); dialogs
+  and menued windows leave the custom spacing hints to their gadget
+  area (`WinSpacing`); the C video drivers start with the full
+  256-entry default palette (`vidPalette`, as `currentPalette`; 8-bit
+  monikers were black) and draw every bitmap pixel through the area's
+  draw mask (disabled tools are dimmed); `OLMenuWinClass` converts a
+  popup list's size hint at its button plus the down mark (the font
+  list's width); the text library's uic and C have local.mk's
+  `GPC_TEXT_STYLE GPC_SPELL GPC_ART GPC_DOS_LONG_NAME` (the GPC tool
+  monikers, the long font list, the spell selection at the top, the
+  file name filter) and a large text object takes column breaks.
+  Earlier in the integration: `VMOpen` sets the file's exec thread
+  (the opening thread runs its object blocks); GenControl and the
+  view, ruler, text ruler and help controllers handle
+  `MSG_META_ATTACH` under its object alias (the document control
+  reads the launch block); `CombinationMoniker` (window list) and the
+  field's fill bitmap test read the gstring elements packed (the C
+  structures have a pad byte after the opcode); the display grabs the
+  model at its document; a view sends to its vertical ring with
+  itself as originator; the edit bar is marked not modified before
+  its data goes to the spreadsheet (no UI thread, 13x); a small text
+  object's gstate already moved to its region is not moved again.
+- **Open:** a UI thread per application (GeoCalc runs on its process
+  thread) and a launcher for applications outside ctest; the DOS16
+  reference shows GeoCalc only as `defaultLauncher` (its
+  `execOnStartup` fails in the ensemble target), so screens after the
+  New/Open dialog are compared by hand; the EC warning
+  `SPREADSHEET_SCROLL_RETURNING_BAD_OFFSET` is given as the asm gives
+  it.
 
 ## 14. Open
 

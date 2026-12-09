@@ -227,6 +227,9 @@ VMFileHandle VMOpen(char *name, VMAccessFlags flags, VMOpenType mode,
 	return 0;
     }
     HandleEntryOf(f->VF_handle)->HE_addr = f;
+    /* the thread that opens the file runs its object blocks
+     * (CreateVMHandle: HVM_execThread, until VMSetExecThread) */
+    f->VF_execThread = KernelThisThread();
     e = create ? VMCreateHeader(f) : VMReadHeader(f);
     if (e) {
 	FreeVM(f);

@@ -6,6 +6,7 @@
 #   Uic/       uic -g
 #   Kernel/    the C kernel              Driver/   the drivers
 #   Library/   the libraries: the UI, text, printing
+#   Appl/      the applications (GeoCalc)
 #   Common/    what several tests share (the stand-in for CUPS)
 #
 # The programs all land in this binary directory and run there, wherever
@@ -124,3 +125,4 @@ add_subdirectory(Uic)
 add_subdirectory(Kernel)
 add_subdirectory(Driver)
 add_subdirectory(Library)
+add_subdirectory(Appl)

@@ -222,6 +222,8 @@ typedef ByteEnum ParserScannerEvaluatorError;
 #define PSEE_TOO_MANY_DEPENDENCIES  	    30
 
 #define PSEE_SSHEET_BASE 	0xc0
+/* applications define their errors from here on (parse.def) */
+#define PSEE_FIRST_APPLICATION_ERROR	0xc0
 #define PSEE_FLOAT_BASE 	250
 #define PSEE_APP_BASE		230
 

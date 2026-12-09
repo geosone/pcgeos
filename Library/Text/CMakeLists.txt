@@ -27,7 +27,8 @@ add_subdirectory(UI)
 geos_get_sources(_text_goc text_goc)
 # The objects of the controllers' UI (UI/uiManager.ui, uic -g): those of
 # the controllers in C so far.  The binary directory first: "Art/mkr*.ui"
-# are then the pictures cvtpcx made (Art/CMakeLists.txt).
+# are then the pictures cvtpcx made (Art/CMakeLists.txt).  The GPC
+# definitions are local.mk's (textInt.goh has them for the C code).
 geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
          PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManagerUI.goh
          RESOURCES TextStyleSheetControlUI TextStyleControlUI
@@ -45,6 +46,7 @@ geos_uic(textUI ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
                    AppTCMonikerResource AppTMMonikerResource
                    AppTCGAMonikerResource ControlStrings
          INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/UI
+         DEFINITIONS GPC_TEXT_STYLE GPC_SPELL GPC_ART GPC_DOS_LONG_NAME
          DEPENDS text_art
          # (uiBorder.ui gives the sides' boolean group an item group's
          # status message: esp made it BGROUP_UNUSED, never sent)

@@ -1,0 +1,629 @@
+/*
+ * uiGeoCalcSpreadsheet.goc -- after uiGeoCalcSpreadsheet.asm: GeoCalc's
+ * spreadsheet subclass (GeoCalcSpreadsheetClass): focus and target, the
+ * errors and notes the library leaves to the application, the special
+ * functions (FILENAME, PAGE, PAGES), chart and fill errors, references
+ * put into the edit bar by clicking cells while the edit bar has the
+ * focus, pen input passed to the edit bar, and the split views' locked
+ * areas.  Defines currentPage and totalPageCount (set while printing).
+ */
+@include "geocalcInt.goh"
+@include "geocalcObjs.goh"
+
+/* the page printed and the number of pages (PAGE(), PAGES()) */
+word currentPage = 0;
+word totalPageCount = DEFAULT_TOTAL_PAGE_COUNT;
+
+/* the spreadsheet's instance (its master part; the class is a master
+ * under VisComp) */
+#define GCSpreadsheetInstOf(o)	((GeoCalcSpreadsheetInstance *) ObjDeref2(o))
+
+/* an object of the spreadsheet's ContentUI copy */
+#define CONTENT_OBJ(oself, obj) \
+	ConstructOptr(OptrToHandle(oself), OptrToChunk(obj))
+
+/* GetFile: the spreadsheet's VM file */
+static VMFileHandle
+GetFile(optr oself)
+{
+    return GCSpreadsheetInstOf(oself)->SSI_cellParams.CFP_file;
+}
+
+/* the document's flags (the spreadsheet's vis parent; the asm's
+ * VisCallParent: 0 without a parent) */
+static GeoCalcDocumentFlags
+GetDocumentFlags(optr oself)
+{
+    optr doc = VisFindParent(oself);
+
+    if (!doc)
+	return 0;
+    return @call doc::MSG_GEOCALC_DOCUMENT_GET_FLAGS();
+}
+
+/***********************************************************************
+ *		The active cell
+ ***********************************************************************/
+
+/*
+ * GeoCalcSpreadsheetIsActiveCellVisible: TRUE if the active cell is in
+ * the visible range.
+ */
+@extern method GeoCalcSpreadsheetClass,
+		MSG_GEOCALC_SPREADSHEET_IS_ACTIVE_CELL_VISIBLE
+{
+    word row = pself->SSI_active.CR_row;
+    word column = pself->SSI_active.CR_column;
+
+    if (row < pself->SSI_visible.CR_start.CR_row ||
+	row > pself->SSI_visible.CR_end.CR_row ||
+	column < pself->SSI_visible.CR_start.CR_column ||
+	column > pself->SSI_visible.CR_end.CR_column)
+	return FALSE;
+    return TRUE;
+}
+
+/* GeoCalcSpreadsheetGetActiveCell: the active cell */
+@extern method GeoCalcSpreadsheetClass,
+		MSG_GEOCALC_SPREADSHEET_GET_ACTIVE_CELL
+{
+    cell->CR_row = pself->SSI_active.CR_row;
+    cell->CR_column = pself->SSI_active.CR_column;
+}
+
+/***********************************************************************
+ *		Focus and target
+ ***********************************************************************/
+
+/*
+ * GeoCalcSpreadsheetMakeFocus: the superclass, then the focus to the
+ * display area (so the edit bar has let it go) and the focus and target
+ * to the display group, the top of the spreadsheet's tree; the
+ * application told the spreadsheet is the target layer, and the grobj
+ * head's tool made the pointer.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_MAKE_FOCUS
+{
+    (void) pself;
+    @callsuper();
+    @send GCDisplayArea::MSG_META_GRAB_FOCUS_EXCL();
+    @send GCDisplayGroup::MSG_META_GRAB_FOCUS_EXCL();
+    @send GCDisplayGroup::MSG_META_GRAB_TARGET_EXCL();
+    @call application::MSG_GEOCALC_APPLICATION_SET_TARGET_LAYER(
+							GCTL_SPREADSHEET);
+    @send GCGrObjHead::MSG_GH_SET_CURRENT_TOOL(&PointerClass, 0);
+}
+
+/***********************************************************************
+ *		Errors, notes, special functions
+ ***********************************************************************/
+
+/* GeoCalcSpreadsheetError: the parser error's text in an error box */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_ERROR
+{
+    TCHAR buffer[ERROR_BUFFER_SIZE / sizeof(TCHAR)];
+
+    (void) pself;
+    (void) GrabParserError(error, buffer);
+    DocumentMessage(GetFile(oself), OptrToChunk(@GenericMessage), buffer);
+}
+
+/*
+ * FilenameHandler: the document's file name (the document found by the
+ * spreadsheet's file) into buffer; returns its length without the null
+ */
+static word
+FilenameHandler(optr oself, TCHAR *buffer)
+{
+    optr doc;
+
+    doc = @call GCDocumentGroup::MSG_GEN_DOCUMENT_GROUP_GET_DOC_BY_FILE(
+							GetFile(oself));
+    @call doc::MSG_GEN_DOCUMENT_GET_FILE_NAME(buffer);
+    return LocalStringLength(buffer);
+}
+
+/*
+ * GeoCalcSpreadsheetHandleSpecialFunction: SF_FILENAME (the length of
+ * the name put into bufferPtr), SF_PAGE (the current page), SF_PAGES
+ * (the number of pages); the asm's specialFunctionHandlers.
+ */
+@extern method GeoCalcSpreadsheetClass,
+		MSG_SPREADSHEET_HANDLE_SPECIAL_FUNCTION
+{
+    (void) pself;
+    switch (specialFunction) {
+    case SF_FILENAME:
+	return FilenameHandler(oself, bufferPtr);
+    case SF_PAGE:
+	return currentPage;
+    case SF_PAGES:
+	return totalPageCount;
+    }
+    return 0;
+}
+
+/*
+ * GeoCalcSpreadsheetDisplayNote: the note controller's box brought up
+ * when the cell has a note.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_DISPLAY_NOTE
+{
+    (void) pself;
+    if ((byte) data & SDCF_NOTE_EXISTS)
+	@call GCNoteControl::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		Charts, fill, insert
+ ***********************************************************************/
+
+/*
+ * chartErrorMessages: the error message of a ChartReturnType (a switch:
+ * the optrs are the resources' at run time); 0 for CRT_OK and
+ * CRT_OTHER_ERROR
+ */
+static optr
+chartErrorMessages(ChartReturnType crt)
+{
+    switch (crt) {
+    case CRT_NO_SERIES:
+	return @noSeriesString;
+    case CRT_NEED_2_SERIES:
+	return @need2SeriesString;
+    case CRT_NO_CATEGORIES:
+	return @noCategoryString;
+    case CRT_TOO_MANY_SERIES:
+	return @tooManySeriesString;
+    case CRT_TOO_MANY_CATEGORIES:
+	return @tooManyCategoriesString;
+    }
+    return 0;
+}
+
+/* spreadsheetChartErrorMessages: the message of a
+ * SpreadsheetChartReturnType */
+static optr
+spreadsheetChartErrorMessages(SpreadsheetChartReturnType scrt)
+{
+    switch (scrt) {
+    case SCRT_TOO_MANY_CHARTS:
+	return @tooManyCharts;
+    case SCRT_INSUFFICIENT_MEMORY:
+	return @notEnoughMemoryToChart;
+    case SCRT_NO_DATA:
+	return @noDataToChart;
+    }
+    return 0;
+}
+
+/*
+ * GeoCalcSpreadsheetChartRange: the superclass makes the chart; made, the
+ * target goes to the grobj layer, else the user is told why.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_CHART_RANGE
+{
+    word ret;
+    ChartReturnType crt;
+    optr doc, msg;
+
+    (void) pself;
+    ret = @callsuper();
+    crt = (ChartReturnType) ret;
+    if (crt == CRT_OK) {
+	doc = VisFindParent(oself);
+	if (doc)
+	    @call doc::MSG_GEOCALC_DOCUMENT_SET_TARGET(GCTL_GROBJ);
+	return ret;
+    }
+    if (crt == CRT_OTHER_ERROR)
+	msg = spreadsheetChartErrorMessages(
+				(SpreadsheetChartReturnType) (ret >> 8));
+    else
+	msg = chartErrorMessages(crt);
+    DocumentMessage(GetFile(oself), OptrToChunk(msg), NULL);
+    return ret;
+}
+
+/* fillErrorMessages: the message of a SpreadsheetFillError (0: none) */
+static optr
+fillErrorMessages(SpreadsheetFillError err)
+{
+    switch (err) {
+    case SFE_NOT_DATE_NUMBER:
+	return @notDateNumberString;
+    case SFE_DATE_STEP_TOO_LARGE:
+	return @stepTooLargeString;
+    }
+    return 0;
+}
+
+/* GeoCalcSpreadsheetFillSeries: the superclass; an error reported */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_FILL_SERIES
+{
+    SpreadsheetFillError err;
+    optr msg;
+
+    (void) pself;
+    err = @callsuper();
+    msg = fillErrorMessages(err);
+    if (msg)
+	DocumentMessage(GetFile(oself), OptrToChunk(msg), NULL);
+    return err;
+}
+
+/*
+ * GeoCalcSpreadsheetInsertSpace: inserted or deleted unless that would
+ * push data rows or columns off the sheet (then the user is told).
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_INSERT_SPACE
+{
+    SpreadsheetInsertSpaceError err;
+
+    (void) pself;
+    err = @call oself::MSG_SPREADSHEET_CHECK_INSERT_SPACE(ssInsertFlags);
+    if (err == SISE_TOO_MANY_ROWS || err == SISE_TOO_MANY_COLUMNS) {
+	DocumentMessage(GetFile(oself),
+			OptrToChunk(@tooManyRowsColumnsForInsertString),
+			NULL);
+	return;
+    }
+    @callsuper();
+}
+
+/*
+ * GeoCalcSpreadsheetReplaceTextSelection: to the edit bar (the text block
+ * is freed there)
+ */
+@extern method GeoCalcSpreadsheetClass,
+		MSG_SPREADSHEET_REPLACE_TEXT_SELECTION
+{
+    (void) pself;
+    @call GCEditBarControl::MSG_SPREADSHEET_REPLACE_TEXT_SELECTION(length,
+							text,
+							cursorAndFlags);
+}
+
+/***********************************************************************
+ *		The split views
+ ***********************************************************************/
+
+/*
+ * GeoCalcSpreadsheetCompleteRedraw: the superclass; with split views the
+ * other contents (the locked areas) are redrawn too.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_COMPLETE_REDRAW
+{
+    (void) pself;
+    @callsuper();
+    if (!(GetDocumentFlags(oself) & GCDF_SPLIT))
+	return;
+    @call CONTENT_OBJ(oself, @MidLeftContent)::MSG_VIS_INVALIDATE();
+    @call CONTENT_OBJ(oself, @MidRightContent)::MSG_VIS_INVALIDATE();
+    @call CONTENT_OBJ(oself, @BottomLeftContent)::MSG_VIS_INVALIDATE();
+}
+
+/*
+ * GeoCalcSpreadsheetSetOffset: the offset of the unlocked part (one
+ * less, "to account for strangeness"), and the first visible column and
+ * row at it.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_GEOCALC_SPREADSHEET_SET_OFFSET
+{
+    SpreadsheetRowColumnAtPosition at;
+    sdword pos;
+
+    pos = offset->PD_x - 1;
+    pself->SSI_offset.PD_x = pos;
+    @call oself::MSG_SPREADSHEET_GET_COLUMN_AT_POSITION(&at, pos);
+    pself = GCSpreadsheetInstOf(oself);
+    pself->SSI_visible.CR_start.CR_column = at.SRCAP_rowColumn;
+
+    pos = offset->PD_y - 1;
+    pself->SSI_offset.PD_y = pos;
+    @call oself::MSG_SPREADSHEET_GET_ROW_AT_POSITION(&at, pos);
+    pself = GCSpreadsheetInstOf(oself);
+    pself->SSI_visible.CR_start.CR_row = at.SRCAP_rowColumn;
+}
+
+/*
+ * GeoCalcSpreadsheetLockedCellRecalc: a locked cell was recalculated:
+ * the content showing it is redrawn (above the origin row: the mid left
+ * or mid right one by its column; below it: the bottom left one).
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_SPREADSHEET_LOCKED_CELL_RECALC
+{
+    SpreadsheetDocOrigin *sdo;
+    optr content;
+
+    (void) pself;
+    if (!(GetDocumentFlags(oself) & GCDF_SPLIT)) {
+	GC_EC_ERROR_IF(TRUE, SPLIT_VIEW_LOGIC_ERROR);
+	return;
+    }
+    sdo = ObjVarFindData(oself, TEMP_SPREADSHEET_DOC_ORIGIN);
+    GC_EC_ERROR_IF(!sdo, SPLIT_VIEW_LOGIC_ERROR);
+    if (!sdo)
+	return;
+    if (row < sdo->SDO_rowCol.CR_row) {
+	if (column < sdo->SDO_rowCol.CR_column)
+	    content = CONTENT_OBJ(oself, @MidLeftContent);
+	else
+	    content = CONTENT_OBJ(oself, @MidRightContent);
+    } else {
+	GC_EC_ERROR_IF(column > sdo->SDO_rowCol.CR_column,
+		       SPLIT_VIEW_LOGIC_ERROR);
+	content = CONTENT_OBJ(oself, @BottomLeftContent);
+    }
+    @call content::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		Cell references by mouse
+ ***********************************************************************/
+
+/*
+ * CheckMouseCellRef: TRUE if a click should put a cell reference into the
+ * edit bar: the spreadsheet does not have the focus and the edit bar has.
+ */
+static Boolean
+CheckMouseCellRef(optr oself)
+{
+    SSEditBarControlFlags flags;
+
+    if (GCSpreadsheetInstOf(oself)->SSI_flags & SF_IS_SYS_FOCUS)
+	return FALSE;
+    flags = @call GCEditBarControl::MSG_SSEBC_GET_FLAGS();
+    return (flags & SSEBCF_IS_FOCUS) != 0;
+}
+
+/*
+ * CalcMouseCellRef: the cell under the mouse in *row, *column; TRUE if it
+ * is not the start of the reference made so far (or there is none).
+ */
+static Boolean
+CalcMouseCellRef(optr oself, const LargeMouseData *lmd, word *row,
+		 word *column)
+{
+    SpreadsheetRowColumnAtPosition at;
+    CellRange *ref;
+
+    @call oself::MSG_SPREADSHEET_GET_COLUMN_AT_POSITION(&at,
+					lmd->LMD_location.PDF_x.DWF_int);
+    *column = at.SRCAP_rowColumn;
+    @call oself::MSG_SPREADSHEET_GET_ROW_AT_POSITION(&at,
+					lmd->LMD_location.PDF_y.DWF_int);
+    *row = at.SRCAP_rowColumn;
+    ref = ObjVarFindData(oself, TEMP_GC_MOUSE_CELL_REF);
+    if (ref && ref->CR_start.CR_row == *row &&
+	ref->CR_start.CR_column == *column)
+	return FALSE;
+    return TRUE;
+}
+
+/*
+ * AllocCellText: a locked, sharable block for a reference's text (0 if
+ * there is no memory); *text its address
+ */
+static MemHandle
+AllocCellText(TCHAR **text)
+{
+    MemHandle mh;
+
+    mh = MemAlloc(MAX_RANGE_REF_SIZE, HF_SWAPABLE | HF_SHARABLE, HAF_LOCK);
+    if (mh)
+	*text = MemDeref(mh);
+    return mh;
+}
+
+/*
+ * SetCellText: the text block (length characters) replaces the edit bar's
+ * selection; select non-zero selects the new text, the mouse's
+ * UIFunctionsActive go along in the high byte.
+ */
+static void
+SetCellText(byte select, MemHandle text, word length,
+	    const LargeMouseData *lmd)
+{
+    @call GCEditBarControl::MSG_SPREADSHEET_REPLACE_TEXT_SELECTION(length,
+			text,
+			select | ((word) lmd->LMD_uiFunctionsActive << 8));
+}
+
+/*
+ * AddMouseCellRef: the cell under the mouse becomes the reference (saved
+ * in TEMP_GC_MOUSE_CELL_REF, so a drag can make it a range) and its text
+ * is put into the edit bar, selected.  Nothing if it is the same cell.
+ */
+static void
+AddMouseCellRef(optr oself, const LargeMouseData *lmd)
+{
+    CellRange *ref;
+    word row, column, length;
+    MemHandle mh;
+    TCHAR *text;
+
+    if (!CalcMouseCellRef(oself, lmd, &row, &column))
+	return;
+    ref = ObjVarAddData(oself, TEMP_GC_MOUSE_CELL_REF, sizeof(CellRange));
+    ref->CR_start.CR_row = row;
+    ref->CR_start.CR_column = column;
+    ref->CR_end.CR_row = (word) -1;
+    mh = AllocCellText(&text);
+    if (!mh)
+	return;
+    length = ParserFormatCellReference(row, column, text);
+    MemUnlock(mh);
+    SetCellText(1, mh, length, lmd);
+}
+
+/*
+ * AddMouseRangeRef: the reference from its start cell to the cell under
+ * the mouse (a cell when they are the same, or when <Shift> is down) put
+ * into the edit bar; select non-zero selects the text.  While the text is
+ * selected and the reference is unchanged nothing is done; without
+ * selecting (the end select) the text is set again, not selected, so the
+ * next click does something useful.  The range keeps the first cell as
+ * the anchor and is sorted only for its text.
+ */
+static void
+AddMouseRangeRef(optr oself, const LargeMouseData *lmd, byte select)
+{
+    CellRange *ref;
+    word mouseRow, mouseCol, startRow, startCol, length, t;
+    MemHandle mh;
+    TCHAR *text;
+
+    (void) CalcMouseCellRef(oself, lmd, &mouseRow, &mouseCol);
+    mh = AllocCellText(&text);
+    if (!mh)
+	return;
+    ref = ObjVarFindData(oself, TEMP_GC_MOUSE_CELL_REF);
+    GC_EC_ERROR_IF(!ref, GEOCALC_ASSERTION_FAILED);
+    startRow = ref->CR_start.CR_row;
+    startCol = ref->CR_start.CR_column;
+
+    if ((mouseRow == startRow && mouseCol == startCol) ||
+	(lmd->LMD_uiFunctionsActive & UIFA_EXTEND)) {
+	/* doCell */
+	if (ref->CR_end.CR_row == (word) -1 &&
+	    mouseRow == ref->CR_start.CR_row &&
+	    mouseCol == ref->CR_start.CR_column && select)
+	    goto noRefExit;
+	/* formatCell */
+	ref->CR_start.CR_row = mouseRow;
+	ref->CR_start.CR_column = mouseCol;
+	ref->CR_end.CR_row = (word) -1;
+	length = ParserFormatCellReference(mouseRow, mouseCol, text);
+    } else {
+	/* doRange */
+	if (ref->CR_end.CR_row != (word) -1 &&
+	    startRow == ref->CR_start.CR_row &&
+	    startCol == ref->CR_start.CR_column &&
+	    mouseRow == ref->CR_end.CR_row &&
+	    mouseCol == ref->CR_end.CR_column && select)
+	    goto noRefExit;
+	/* formatRange */
+	ref->CR_start.CR_row = startRow;
+	ref->CR_start.CR_column = startCol;
+	ref->CR_end.CR_row = mouseRow;
+	ref->CR_end.CR_column = mouseCol;
+	if (mouseRow > startRow) {
+	    t = mouseRow;
+	    mouseRow = startRow;
+	    startRow = t;
+	}
+	if (mouseCol > startCol) {
+	    t = mouseCol;
+	    mouseCol = startCol;
+	    startCol = t;
+	}
+	length = ParserFormatRangeReference(mouseRow, mouseCol, startRow,
+					    startCol, text);
+    }
+    /* gotText */
+    MemUnlock(mh);
+    SetCellText(select, mh, length, lmd);
+    return;
+
+noRefExit:
+    MemFree(mh);
+}
+
+/*
+ * GeoCalcSpreadsheetStartSelect: while the edit bar has the focus, a
+ * click puts the cell's reference there and grabs the mouse.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_META_LARGE_START_SELECT
+{
+    (void) pself;
+    if (!CheckMouseCellRef(oself)) {
+	@callsuper();
+	return;
+    }
+    AddMouseCellRef(oself, largeMouseDataStruct);
+    VisGrabLargeMouse(oself);
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+}
+
+/* GeoCalcSpreadsheetPtr: dragging makes the reference a range */
+@extern method GeoCalcSpreadsheetClass, MSG_META_LARGE_PTR
+{
+    (void) pself;
+    if (!CheckMouseCellRef(oself)) {
+	@callsuper();
+	return;
+    }
+    if (ObjVarFindData(oself, TEMP_GC_MOUSE_CELL_REF))
+	AddMouseRangeRef(oself, largeMouseDataStruct, 1);
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+}
+
+/*
+ * GeoCalcSpreadsheetEndSelect: the text set a last time (not selected),
+ * the reference forgotten and the mouse released.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_META_LARGE_END_SELECT
+{
+    (void) pself;
+    if (!CheckMouseCellRef(oself)) {
+	@callsuper();
+	return;
+    }
+    AddMouseRangeRef(oself, largeMouseDataStruct, 0);
+    if (ObjVarDeleteData(oself, TEMP_GC_MOUSE_CELL_REF))
+	VisReleaseMouse(oself);
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+}
+
+/***********************************************************************
+ *		Pen input: passed to the edit bar
+ ***********************************************************************/
+
+/*
+ * GeoCalcSpreadsheetNotifiedWithDataBlock: GWNT_TEXT_REPLACE_WITH_HWR
+ * goes to the edit bar, every other notification to the superclass.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    (void) pself;
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_TEXT_REPLACE_WITH_HWR) {
+	@call GCEditBarControl::MSG_META_NOTIFY_WITH_DATA_BLOCK(manufID,
+						notificationType, data);
+	return;
+    }
+    @callsuper();
+}
+
+/* GeoCalcSpreadsheetContextNotif: to the edit bar */
+@extern method GeoCalcSpreadsheetClass,
+		MSG_META_GENERATE_CONTEXT_NOTIFICATION
+{
+    (void) pself;
+    @call GCEditBarControl::MSG_META_GENERATE_CONTEXT_NOTIFICATION(position,
+					location, numCharsToGet, replyObj);
+}
+
+/*
+ * GeoCalcSpreadsheetGainedFocusExcl: the superclass (which tells an
+ * editable text has the focus), then the edit bar asked for a context
+ * if anyone wants one.
+ */
+@extern method GeoCalcSpreadsheetClass, MSG_META_GAINED_FOCUS_EXCL
+{
+    (void) pself;
+    @callsuper();
+    if (!UserCheckIfContextUpdateDesired())
+	return;
+    @call GCEditBarControl::MSG_META_GENERATE_CONTEXT_NOTIFICATION(0,
+				CL_CENTERED_AROUND_SELECTION_START,
+				MAX_CONTEXT_CHARS, 0);
+}
+
+/* GeoCalcSpreadsheetDeleteRangeOfChars: to the edit bar */
+@extern method GeoCalcSpreadsheetClass, MSG_META_DELETE_RANGE_OF_CHARS
+{
+    (void) pself;
+    @call GCEditBarControl::MSG_META_DELETE_RANGE_OF_CHARS(rangeToDelete);
+}

@@ -64,6 +64,14 @@ geos_geode(chartobj GP chartobj.gp GOC chartobj.goc
 # header)
 geos_geode(ssheetobj GP ssheetobj.gp GOC ssheetobj.goc
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Spreadsheet)
+# the driver of app.geocalc: GeoCalc's objects by the resource and chunk
+# constants of its build directory, its messages by its header
+if(TARGET geode_geocalc)
+  geos_geode(gctest GP gctest.gp GOC gctest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoCalc
+                      ${CMAKE_BINARY_DIR}/Appl/GeoCalc/goc/geocalc32)
+  add_dependencies(geode_gctest geode_geocalc)
+endif()
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the flow object between the input manager and two geodes

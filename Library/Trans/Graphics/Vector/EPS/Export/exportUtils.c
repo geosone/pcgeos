@@ -478,10 +478,17 @@ void EmitColor(TGSLocals *tgs, RGBColorAsDWord c)
  * ------------------------------------------------------------------- */
 
 /* ExtractElement: the next element of TGS_src, past which the position
- * moves (GrCopyGString with GSC_ONE in the asm); NULL if none */
+ * moves (GrCopyGString with GSC_ONE in the asm); NULL if none.  One of
+ * a path has its own buffer (the asm's TGS_pathchunk): the clip path
+ * an object starts with is emitted while its element is in use */
 byte *ExtractElement(TGSLocals *tgs)
 {
     word size = 0;
+    MemHandle *blk = tgs->TGS_pathgs ? &tgs->TGS_pathElemBlock
+				     : &tgs->TGS_elemBlock;
+    word *bsize = tgs->TGS_pathgs ? &tgs->TGS_pathElemSize
+				  : &tgs->TGS_elemSize;
+    byte **elem = tgs->TGS_pathgs ? &tgs->TGS_pathElem : &tgs->TGS_elem;
 
     (void) GrGetGStringElement(tgs->TGS_gstate, tgs->TGS_src, 0, NULL,
 			       &size);
@@ -489,20 +496,20 @@ byte *ExtractElement(TGSLocals *tgs)
 	tgs->TGS_emitRetType = GSRT_COMPLETE;
 	return NULL;
     }
-    if (size > tgs->TGS_elemSize) {
-	MemUnlock(tgs->TGS_elemBlock);
-	if (!MemReAlloc(tgs->TGS_elemBlock, size, 0)) {
-	    tgs->TGS_elem = MemLock(tgs->TGS_elemBlock);
+    if (size > *bsize) {
+	MemUnlock(*blk);
+	if (!MemReAlloc(*blk, size, 0)) {
+	    *elem = MemLock(*blk);
 	    tgs->TGS_emitRetType = GSRT_FAULT;
 	    return NULL;
 	}
-	tgs->TGS_elem = MemLock(tgs->TGS_elemBlock);
-	tgs->TGS_elemSize = size;
+	*elem = MemLock(*blk);
+	*bsize = size;
     }
     (void) GrGetGStringElement(tgs->TGS_gstate, tgs->TGS_src, size,
-			       tgs->TGS_elem, &size);
+			       *elem, &size);
     tgs->TGS_elemLen = size;
     GrSetGStringPos(tgs->TGS_src, GSSPT_SKIP_1, 0);
     tgs->TGS_emitRetType = GSRT_ONE;
-    return tgs->TGS_elem;
+    return *elem;
 }

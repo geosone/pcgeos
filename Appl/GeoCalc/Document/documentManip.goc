@@ -1,0 +1,671 @@
+/*
+ * documentManip.goc -- after documentManip.asm: printing a document
+ * (MSG_PRINT_VERIFY_PRINT_REQUEST, MSG_PRINT_START_PRINTING): the
+ * print range and options, the page areas (header, footer, body), the
+ * pages of the spreadsheet with the grobj layer over them, then the
+ * cell notes.  The page count comes from a first pass that only
+ * measures (SPF_SKIP_DRAW on a gstate without a window).
+ *
+ * The asm's routines shared the GeoCalcPrintParams frame (ss:bp), the
+ * spreadsheet (^lbx:si), the PrintControl (^lcx:dx) and the gstate
+ * (di): here a GeoCalcPrintParams pointer (memory only, Port32 layout)
+ * and the spreadsheet; the PrintControl is GCPP_pc, the gstate
+ * SDP_gstate.
+ */
+@include "geocalcInt.goh"
+@include "geocalcObjs.goh"
+
+typedef struct {
+    /* the SpreadsheetDrawParams set up for each range drawn */
+    SpreadsheetDrawParams	GCPP_sdp;
+    /* set up once, then only read; each area with its range */
+    RectDWord			GCPP_headerArea;	/* the header's */
+    CellRange			GCPP_headerRange;
+    RectDWord			GCPP_footerArea;	/* the footer's */
+    CellRange			GCPP_footerRange;
+    RectDWord			GCPP_bodyArea;		/* the body's */
+    CellRange			GCPP_bodyRange;
+    CellReference		GCPP_topLeft;	/* the body's next cell */
+    RectDWord			GCPP_pageRect;	/* the printed page */
+    RectDWord			GCPP_rangeRect;	/* the whole range */
+    optr			GCPP_pc;	/* the PrintControl */
+    VMFileHandle		GCPP_file;	/* the document's file */
+    word			GCPP_page;	/* the current page */
+    word			GCPP_notePos;	/* the next note's y */
+    optr			GCPP_grobj;	/* the grobj body */
+} GeoCalcPrintParams;
+
+/* the flags cleared to draw the header or footer, and the body */
+#define HDR_FTR_FLAGS_TO_CLEAR	((word) ~(SPF_PRINT_GRID | \
+					  SPF_SCALE_TO_FIT | \
+					  SPF_PRINT_ROW_COLUMN_TITLES | \
+					  SPF_CENTER_VERTICALLY | \
+					  SPF_CENTER_HORIZONTALLY))
+#define BODY_FLAGS_TO_CLEAR	((word) ~(SPF_PRINT_HEADER | \
+					  SPF_PRINT_FOOTER))
+
+/* DrawSpreadsheetRange's check flags: always draw */
+#define DRAW_ALWAYS		((word) -1)
+
+/* points between notes */
+#define NOTE_PADDING		4
+/* the notes are inset for their cell's reference ("XX:#####"): an inch
+ * is enough in the font and size used */
+#define NOTES_TEXT_MARGIN	54
+
+static Boolean FigureAreas(GeoCalcPrintParams *p, optr sheet);
+
+/*
+ * GetPrintOptionsCommon: the options the user chose to print
+ * (SpreadsheetPrintFlags of GCPrintOptionsGroup).
+ */
+static word
+GetPrintOptionsCommon(void)
+{
+    return @call GCPrintOptionsGroup::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+}
+
+/*
+ * GetPrintRangeCommon: the print range's text parsed by the
+ * spreadsheet into *range (filled also on an error, as the asm loaded
+ * the registers); TRUE if it is not a valid range.  A text too long
+ * for the parameters' buffer is not one (the asm overran its stack
+ * frame).
+ */
+static Boolean
+GetPrintRangeCommon(optr sheet, CellRange *range)
+{
+    SpreadsheetFormatParseRangeParams params;
+    Boolean err;
+
+    memset(&params, 0, sizeof(params));
+    if ((@call GCPrintRange::MSG_VIS_TEXT_GET_TEXT_SIZE() + 1) *
+	sizeof(TCHAR) > sizeof(params.SSFPRP_text))
+	err = TRUE;
+    else {
+	(void) @call GCPrintRange::MSG_VIS_TEXT_GET_ALL_PTR(
+		    params.SSFPRP_text);
+	err = @call sheet::MSG_SPREADSHEET_PARSE_RANGE_REFERENCE(&params);
+    }
+    *range = params.SSFPRP_range;
+    return err;
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentVerifyPrintRequest
+ ***********************************************************************
+ * Printing goes on if the print range is valid and something is to be
+ * printed; else an error box.  The PrintControl is told either way.
+ */
+@extern method GeoCalcDocumentClass, MSG_PRINT_VERIFY_PRINT_REQUEST
+{
+    optr sheet = ConstructOptr(pself->GCDI_spreadsheet,
+			       OptrToChunk(@ContentSpreadsheet));
+    CellRange range;
+    Boolean cont;
+
+    if (GetPrintRangeCommon(sheet, &range)) {
+	DocumentMessage(GetSpreadsheetFile(oself),
+			OptrToChunk(@invalidPrintRangeMessage), NULL);
+	cont = FALSE;
+    } else if (!GetPrintOptionsCommon()) {
+	DocumentMessage(GetSpreadsheetFile(oself),
+			OptrToChunk(@nothingToPrintMessage), NULL);
+	cont = FALSE;
+    } else
+	cont = TRUE;
+    @send printCtrlOD::MSG_PRINT_CONTROL_VERIFY_COMPLETED(cont);
+}
+
+/*
+ * GetPrintOptions: the print flags and the first page saved with the
+ * document, with the user's options added.
+ */
+static void
+GetPrintOptions(GeoCalcPrintParams *p)
+{
+    CalcMapBlock *map = DBLockMap(p->GCPP_file);
+
+    p->GCPP_sdp.SDP_flags = map->CMB_pageSetup.CPSD_flags;
+    p->GCPP_page = map->CMB_pageSetup.CPSD_startPage;
+    DBUnlock(map);
+    p->GCPP_sdp.SDP_flags |= GetPrintOptionsCommon();
+}
+
+/* GetPrintRange: the range to print (verified before: no error) */
+static void
+GetPrintRange(GeoCalcPrintParams *p, optr sheet)
+{
+    CellRange range;
+    Boolean err;
+
+    err = GetPrintRangeCommon(sheet, &range);
+    GC_EC_ERROR_IF(err, FAILED_ASSERTION_IN_PRINTING);
+    (void) err;
+    p->GCPP_bodyRange = range;
+}
+
+/*
+ * CheckSideways: the user's sideways printing goes to the PrintControl
+ * directly (PCA_FORCE_ROTATION).
+ */
+static void
+CheckSideways(GeoCalcPrintParams *p)
+{
+    PrintControlAttrs bits, attrs;
+
+    bits = (p->GCPP_sdp.SDP_flags & SPF_PRINT_SIDEWAYS) ?
+	   PCA_FORCE_ROTATION : 0;
+    attrs = @call p->GCPP_pc::MSG_PRINT_CONTROL_GET_ATTRS();
+    attrs = (attrs & ~PCA_FORCE_ROTATION) | bits;
+    @call p->GCPP_pc::MSG_PRINT_CONTROL_SET_ATTRS(attrs);
+}
+
+/* GetHeaderRange: the header's range if it is printed (else start row
+ * -1: none) */
+static void
+GetHeaderRange(GeoCalcPrintParams *p, optr sheet)
+{
+    p->GCPP_headerRange.CR_start.CR_row = (word) -1;
+    if (p->GCPP_sdp.SDP_flags & SPF_PRINT_HEADER)
+	@call sheet::MSG_SPREADSHEET_GET_HEADER_RANGE(&p->GCPP_headerRange);
+}
+
+/* GetFooterRange: the footer's, the same way */
+static void
+GetFooterRange(GeoCalcPrintParams *p, optr sheet)
+{
+    p->GCPP_footerRange.CR_start.CR_row = (word) -1;
+    if (p->GCPP_sdp.SDP_flags & SPF_PRINT_FOOTER)
+	@call sheet::MSG_SPREADSHEET_GET_FOOTER_RANGE(&p->GCPP_footerRange);
+}
+
+/*
+ * InitPrintParameters: options, range, gstate, sideways, header and
+ * footer ranges, the areas, the body's first cell.  TRUE if the page
+ * has no room for the body.
+ */
+static Boolean
+InitPrintParameters(GeoCalcPrintParams *p, optr sheet,
+		    GStateHandle gstate)
+{
+    /* (EC: nothing valid looking left in the draw parameters) */
+    GC_EC(memset(&p->GCPP_sdp, 0xcc, sizeof(p->GCPP_sdp));)
+    GetPrintOptions(p);
+    GetPrintRange(p, sheet);
+    p->GCPP_sdp.SDP_gstate = gstate;
+    CheckSideways(p);
+    GetHeaderRange(p, sheet);
+    GetFooterRange(p, sheet);
+    if (FigureAreas(p, sheet))
+	return TRUE;
+    p->GCPP_topLeft = p->GCPP_bodyRange.CR_start;
+    return FALSE;
+}
+
+/*
+ * GetRangeHeight: the height of a header or footer range; 0 if there is
+ * none (start row -1).  dword arithmetic as the asm.
+ */
+static sdword
+GetRangeHeight(optr sheet, const CellRange *range)
+{
+    CellRange r = *range;
+    RectDWord bounds;
+
+    if (r.CR_start.CR_row == (word) -1)
+	return 0;
+    @call sheet::MSG_SPREADSHEET_GET_RANGE_BOUNDS(&r, &bounds);
+    return bounds.RD_bottom - bounds.RD_top;
+}
+
+static sdword
+GetHeaderHeight(GeoCalcPrintParams *p, optr sheet)
+{
+    return GetRangeHeight(sheet, &p->GCPP_headerRange);
+}
+
+static sdword
+GetFooterHeight(GeoCalcPrintParams *p, optr sheet)
+{
+    return GetRangeHeight(sheet, &p->GCPP_footerRange);
+}
+
+/*
+ * SetPageToRange: the page as large as the range needs (with the
+ * header, footer and titles), at least the paper's; the PrintControl
+ * gets the new document size (with the margins on both sides).
+ */
+static void
+SetPageToRange(GeoCalcPrintParams *p, optr sheet)
+{
+    dword rangeSize, pageSize;
+    PCDocSizeParams size;
+
+    p->GCPP_rangeRect.RD_bottom += GetHeaderHeight(p, sheet) +
+				   GetFooterHeight(p, sheet);
+    if (p->GCPP_sdp.SDP_flags & SPF_PRINT_ROW_COLUMN_TITLES) {
+	p->GCPP_rangeRect.RD_right += SPREADSHEET_RULER_WIDTH;
+	p->GCPP_rangeRect.RD_bottom += SPREADSHEET_RULER_HEIGHT;
+    }
+    /* the height: max(range, page), unsigned */
+    rangeSize = (dword) (p->GCPP_rangeRect.RD_bottom -
+			 p->GCPP_rangeRect.RD_top);
+    pageSize = (dword) (p->GCPP_pageRect.RD_bottom -
+			p->GCPP_pageRect.RD_top);
+    if (rangeSize < pageSize)
+	rangeSize = pageSize;
+    p->GCPP_pageRect.RD_bottom = (sdword) rangeSize;
+    /* the width the same way */
+    rangeSize = (dword) (p->GCPP_rangeRect.RD_right -
+			 p->GCPP_rangeRect.RD_left);
+    pageSize = (dword) (p->GCPP_pageRect.RD_right -
+			p->GCPP_pageRect.RD_left);
+    if (rangeSize < pageSize)
+	rangeSize = pageSize;
+    p->GCPP_pageRect.RD_right = (sdword) rangeSize;
+    p->GCPP_pageRect.RD_top = 0;
+    p->GCPP_pageRect.RD_left = 0;
+    /* the document's size with the margins on both sides (16 bits) */
+    size.PCDSP_height = (dword) (word) (p->GCPP_sdp.SDP_margins.P_y << 1) +
+			(dword) p->GCPP_pageRect.RD_bottom;
+    size.PCDSP_width = (dword) (word) (p->GCPP_sdp.SDP_margins.P_x << 1) +
+		       (dword) p->GCPP_pageRect.RD_right;
+    @call p->GCPP_pc::MSG_PRINT_CONTROL_SET_EXTENDED_DOC_SIZE(&size);
+}
+
+/*
+ * FigureHeaderArea: the header at the top of the page, as high as its
+ * range.
+ */
+static void
+FigureHeaderArea(GeoCalcPrintParams *p, optr sheet)
+{
+    p->GCPP_headerArea = p->GCPP_pageRect;
+    p->GCPP_headerArea.RD_bottom = GetHeaderHeight(p, sheet) +
+				   p->GCPP_headerArea.RD_top;
+}
+
+/* FigureFooterArea: the footer at the bottom of the page */
+static void
+FigureFooterArea(GeoCalcPrintParams *p, optr sheet)
+{
+    p->GCPP_footerArea = p->GCPP_pageRect;
+    p->GCPP_footerArea.RD_top = p->GCPP_footerArea.RD_bottom -
+				GetFooterHeight(p, sheet);
+}
+
+/*
+ * FigureBodyArea: the body between the header and the footer; TRUE if
+ * there is no room (the header's bottom at or below the footer's top,
+ * unsigned).
+ */
+static Boolean
+FigureBodyArea(GeoCalcPrintParams *p)
+{
+    p->GCPP_bodyArea = p->GCPP_pageRect;
+    p->GCPP_bodyArea.RD_top = p->GCPP_headerArea.RD_bottom;
+    p->GCPP_bodyArea.RD_bottom = p->GCPP_footerArea.RD_top;
+    return (dword) p->GCPP_headerArea.RD_bottom >=
+	   (dword) p->GCPP_footerArea.RD_top;
+}
+
+/*
+ * FigureAreas: the page (the paper less the printer's margins, which
+ * are kept as SDP_margins), the range's bounds, the page as large as
+ * the range when printing continuously without scale-to-fit, then the
+ * header, footer and body areas.  TRUE if there is no room for the
+ * body.
+ */
+static Boolean
+FigureAreas(GeoCalcPrintParams *p, optr sheet)
+{
+    PageSizeReport psr;
+
+    /* GetDocDimensionsAndMargins */
+    memset(&psr, 0, sizeof(psr));
+    @call p->GCPP_pc::MSG_PRINT_CONTROL_CALC_DOC_DIMENSIONS(&psr);
+    /* SetPageRectAndMargin: the low words of the size */
+    p->GCPP_pageRect.RD_left = 0;
+    p->GCPP_pageRect.RD_top = 0;
+    p->GCPP_pageRect.RD_right = (word) psr.PSR_width;
+    p->GCPP_pageRect.RD_bottom = (word) psr.PSR_height;
+    p->GCPP_sdp.SDP_margins.P_x = psr.PSR_margins.PCMP_left;
+    p->GCPP_sdp.SDP_margins.P_y = psr.PSR_margins.PCMP_top;
+    @call sheet::MSG_SPREADSHEET_GET_RANGE_BOUNDS(&p->GCPP_bodyRange,
+						  &p->GCPP_rangeRect);
+    if (!(p->GCPP_sdp.SDP_flags & SPF_SCALE_TO_FIT) &&
+	(p->GCPP_sdp.SDP_flags & SPF_CONTINUOUS))
+	SetPageToRange(p, sheet);
+    FigureHeaderArea(p, sheet);
+    FigureFooterArea(p, sheet);
+    return FigureBodyArea(p);
+}
+
+/* SignalPrintingPage: the PrintControl shows the page printed (not
+ * while only measuring) */
+static void
+SignalPrintingPage(GeoCalcPrintParams *p)
+{
+    if (p->GCPP_sdp.SDP_flags & SPF_SKIP_DRAW)
+	return;
+    (void) @call p->GCPP_pc::MSG_PRINT_CONTROL_REPORT_PROGRESS(PCPT_PAGE,
+							       p->GCPP_page);
+}
+
+/*
+ * DrawGraphicsLayer: the grobj body over the range just printed, with
+ * the spreadsheet's translation and scale (centering, scale to fit)
+ * and its titles' translation, clipped to the range's area unless that
+ * is too large for the graphics system.  Only when printing graphics
+ * and drawing.
+ */
+static void
+DrawGraphicsLayer(GeoCalcPrintParams *p)
+{
+    SpreadsheetDrawParams *sdp = &p->GCPP_sdp;
+    GStateHandle gstate;
+    WWFixedAsDWord scale;
+    sdword width, height;
+
+    if (!(sdp->SDP_flags & SPF_PRINT_GRAPHICS) ||
+	(sdp->SDP_flags & SPF_SKIP_DRAW))
+	return;
+    gstate = sdp->SDP_gstate;
+    GrSaveState(gstate);
+    GrApplyTranslationDWord(gstate, sdp->SDP_translation.PD_x,
+			    sdp->SDP_translation.PD_y);
+    scale = ((dword) sdp->SDP_scale.WWF_int << 16) |
+	    sdp->SDP_scale.WWF_frac;
+    GrApplyScale(gstate, scale, scale);
+    GrApplyTranslationDWord(gstate, sdp->SDP_titleTrans.PD_x,
+			    sdp->SDP_titleTrans.PD_y);
+    /* the clip rectangle from (0,0): the area is translated there */
+    width = sdp->SDP_rangeArea.RD_right - sdp->SDP_rangeArea.RD_left;
+    height = sdp->SDP_rangeArea.RD_bottom - sdp->SDP_rangeArea.RD_top;
+    if (!((dword) width >> 16) && !((dword) height >> 16) &&
+	(word) width < MAX_COORD / 5 && (word) height < MAX_COORD / 5)
+	GrSetClipRect(gstate, PCT_REPLACE, 0, 0, (sword) (word) width,
+		      (sword) (word) height);
+    GrApplyTranslationDWord(gstate, -sdp->SDP_rangeArea.RD_left,
+			    -sdp->SDP_rangeArea.RD_top);
+    @call p->GCPP_grobj::MSG_VIS_DRAW(DF_PRINT, gstate);
+    GrRestoreState(gstate);
+}
+
+/*
+ * DrawSpreadsheetRange: an area with its range from its top left cell,
+ * if a flag of check is set (DRAW_ALWAYS: always) and the top left
+ * cell exists; the flags not in keep are cleared meanwhile, SPF_DONE
+ * is kept from the draw.  Printing graphics but not the spreadsheet:
+ * the spreadsheet only measures (SPF_SKIP_DRAW).  Then the graphics.
+ */
+static void
+DrawSpreadsheetRange(GeoCalcPrintParams *p, optr sheet, word check,
+		     word keep, const RectDWord *area,
+		     const CellRange *range, const CellReference *topLeft)
+{
+    SpreadsheetPrintFlags saved, cur;
+
+    if (check != DRAW_ALWAYS && !(p->GCPP_sdp.SDP_flags & check))
+	return;
+    p->GCPP_sdp.SDP_drawArea = *area;
+    p->GCPP_sdp.SDP_limit = *range;
+    p->GCPP_sdp.SDP_topLeft = *topLeft;
+    if (p->GCPP_sdp.SDP_topLeft.CR_row == (word) -1)
+	return;
+    saved = p->GCPP_sdp.SDP_flags;
+    p->GCPP_sdp.SDP_flags &= keep;
+    if (!(p->GCPP_sdp.SDP_flags & SPF_PRINT_DOCUMENT)) {
+	if (!(p->GCPP_sdp.SDP_flags & SPF_PRINT_GRAPHICS))
+	    goto skipPrint;
+	p->GCPP_sdp.SDP_flags |= SPF_SKIP_DRAW;
+    }
+    @call sheet::MSG_SPREADSHEET_DRAW_RANGE(&p->GCPP_sdp);
+skipPrint:
+    cur = p->GCPP_sdp.SDP_flags;
+    p->GCPP_sdp.SDP_flags = saved | (cur & SPF_DONE);
+    DrawGraphicsLayer(p);
+}
+
+static void
+DrawHeader(GeoCalcPrintParams *p, optr sheet)
+{
+    DrawSpreadsheetRange(p, sheet, SPF_PRINT_HEADER, HDR_FTR_FLAGS_TO_CLEAR,
+			 &p->GCPP_headerArea, &p->GCPP_headerRange,
+			 &p->GCPP_headerRange.CR_start);
+}
+
+static void
+DrawFooter(GeoCalcPrintParams *p, optr sheet)
+{
+    DrawSpreadsheetRange(p, sheet, SPF_PRINT_FOOTER, HDR_FTR_FLAGS_TO_CLEAR,
+			 &p->GCPP_footerArea, &p->GCPP_footerRange,
+			 &p->GCPP_footerRange.CR_start);
+}
+
+/* DrawBody: the body from its next cell, which the draw returns */
+static void
+DrawBody(GeoCalcPrintParams *p, optr sheet)
+{
+    CellReference topLeft = p->GCPP_topLeft;
+
+    DrawSpreadsheetRange(p, sheet, DRAW_ALWAYS, BODY_FLAGS_TO_CLEAR,
+			 &p->GCPP_bodyArea, &p->GCPP_bodyRange, &topLeft);
+    p->GCPP_topLeft = p->GCPP_sdp.SDP_topLeft;
+}
+
+/*
+ * PrintNextPage: a page: header, footer (either may set SPF_DONE,
+ * which is cleared: we are not done), body.
+ */
+static void
+PrintNextPage(GeoCalcPrintParams *p, optr sheet)
+{
+    SignalPrintingPage(p);
+    DrawHeader(p, sheet);
+    DrawFooter(p, sheet);
+    p->GCPP_sdp.SDP_flags &= ~SPF_DONE;
+    DrawBody(p, sheet);
+}
+
+/*
+ * CopyNoteIntoTextObject, PositionNote: the note's text into the print
+ * text object, placed at the next note's position (right of the cell
+ * reference's room).
+ */
+static void
+CopyNoteIntoTextObject(const TCHAR *noteText)
+{
+    @call PrintTextObject::MSG_VIS_TEXT_REPLACE_ALL_PTR(noteText, 0);
+}
+
+static void
+PositionNote(GeoCalcPrintParams *p)
+{
+    word x = (word) p->GCPP_bodyArea.RD_left +
+	     p->GCPP_sdp.SDP_margins.P_x + NOTES_TEXT_MARGIN;
+    word y = p->GCPP_notePos + p->GCPP_sdp.SDP_margins.P_y;
+
+    @call PrintTextObject::MSG_VIS_SET_POSITION((sword) x, (sword) y);
+}
+
+/*
+ * CheckNoteFits: the text object sized to the body's width (less the
+ * reference's room) and its text's height; *bottom the note's bottom.
+ * TRUE if that is below the body's bottom (unsigned).
+ */
+static Boolean
+CheckNoteFits(GeoCalcPrintParams *p, word *bottom)
+{
+    word width = (word) p->GCPP_bodyArea.RD_right -
+		 (word) p->GCPP_bodyArea.RD_left - NOTES_TEXT_MARGIN;
+    word height;
+
+    height = @call PrintTextObject::MSG_VIS_TEXT_CALC_HEIGHT(width, FALSE);
+    @call PrintTextObject::MSG_VIS_SET_SIZE((sword) width, (sword) height);
+    @call PrintTextObject::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    *bottom = height + p->GCPP_notePos;
+    return *bottom > (word) p->GCPP_bodyArea.RD_bottom;
+}
+
+/*
+ * DrawOneNote: the cell's reference underlined in the notes' font,
+ * then the text object.
+ */
+static void
+DrawOneNote(GeoCalcPrintParams *p, word row, word column)
+{
+    TCHAR ref[MAX_RANGE_REF_SIZE / sizeof(TCHAR)];
+    GStateHandle gstate = p->GCPP_sdp.SDP_gstate;
+
+    (void) ParserFormatCellReference(row, column, (char *) ref);
+    GrSetFont(gstate, NOTES_FONT, MakeWWFixed(NOTES_PTSIZE));
+    GrSetTextStyle(gstate, TS_UNDERLINE, (TextStyle) 0xff);
+    GrDrawText(gstate,
+	       (sword) ((word) p->GCPP_bodyArea.RD_left +
+			p->GCPP_sdp.SDP_margins.P_x),
+	       (sword) (p->GCPP_notePos + p->GCPP_sdp.SDP_margins.P_y),
+	       (const char *) ref, 0);
+    @call PrintTextObject::MSG_VIS_DRAW(DF_EXPOSED | DF_PRINT, gstate);
+}
+
+/*
+ * PrintNotesCallback: a cell's note.  The first note of a page starts
+ * it (progress, header) and is drawn whatever its size; a later one
+ * that does not fit ends the page (footer, new page) and is not
+ * printed (the asm's).  Always on to the next cell.
+ */
+static Boolean _pascal
+PrintNotesCallback(word row, word column, const TCHAR *noteText,
+		   optr spreadsheet, void *data)
+{
+    GeoCalcPrintParams *p = data;
+    word bottom;
+
+    CopyNoteIntoTextObject(noteText);
+    PositionNote(p);
+    if ((word) p->GCPP_bodyArea.RD_top == p->GCPP_notePos) {
+	/* a new page */
+	SignalPrintingPage(p);
+	DrawHeader(p, spreadsheet);
+	(void) CheckNoteFits(p, &bottom);	/* (the height) */
+    } else if (CheckNoteFits(p, &bottom)) {
+	/* the last note that fits was on this page */
+	DrawFooter(p, spreadsheet);
+	p->GCPP_notePos = (word) p->GCPP_bodyArea.RD_top;
+	p->GCPP_page++;
+	currentPage++;
+	GrNewPage(p->GCPP_sdp.SDP_gstate, PEC_FORM_FEED);
+	return FALSE;
+    }
+    if (!(p->GCPP_sdp.SDP_flags & SPF_SKIP_DRAW))
+	DrawOneNote(p, row, column);
+    p->GCPP_notePos = bottom + NOTE_PADDING;
+    return FALSE;
+}
+
+/*
+ * PrintNotes: the cell notes, if printed: on pages of the paper's size
+ * (no scale-to-fit or continuous printing), each page ended with its
+ * footer and a new page.
+ */
+static void
+PrintNotes(GeoCalcPrintParams *p, optr sheet)
+{
+    if (!(p->GCPP_sdp.SDP_flags & SPF_PRINT_NOTES))
+	return;
+    /* SetNotePageAndDocSize */
+    p->GCPP_sdp.SDP_flags &= ~(SPF_SCALE_TO_FIT | SPF_CONTINUOUS);
+    (void) FigureAreas(p, sheet);
+    p->GCPP_notePos = (word) p->GCPP_bodyArea.RD_top;
+    @call sheet::MSG_SPREADSHEET_NOTES_ENUM(PrintNotesCallback, p);
+    if (p->GCPP_notePos == (word) p->GCPP_bodyArea.RD_top)
+	return;				/* a page just finished */
+    DrawFooter(p, sheet);
+    p->GCPP_page++;
+    currentPage++;
+    GrNewPage(p->GCPP_sdp.SDP_gstate, PEC_FORM_FEED);
+}
+
+/*
+ * PrintPagesAndNotes: the pages of the spreadsheet (if the document or
+ * the graphics are printed: notes only would never be done), then the
+ * notes.  Returns the number of pages printed.
+ */
+static word
+PrintPagesAndNotes(GeoCalcPrintParams *p, optr sheet)
+{
+    if (p->GCPP_sdp.SDP_flags & (SPF_PRINT_DOCUMENT | SPF_PRINT_GRAPHICS))
+	do {
+	    PrintNextPage(p, sheet);
+	    p->GCPP_page++;
+	    currentPage++;
+	    GrNewPage(p->GCPP_sdp.SDP_gstate, PEC_FORM_FEED);
+	} while (!(p->GCPP_sdp.SDP_flags & SPF_DONE));
+    PrintNotes(p, sheet);
+    return p->GCPP_page - 1;
+}
+
+/*
+ * CalcNumberOfPages: the pages counted by printing without drawing on
+ * a gstate without a window (from page 1); the PrintControl gets the
+ * page range.
+ */
+static word
+CalcNumberOfPages(GeoCalcPrintParams *p, optr sheet)
+{
+    GStateHandle gstate = p->GCPP_sdp.SDP_gstate;
+    SpreadsheetPrintFlags flags = p->GCPP_sdp.SDP_flags;
+    GStateHandle measure;
+    word pages;
+
+    p->GCPP_sdp.SDP_flags |= SPF_SKIP_DRAW;
+    measure = GrCreateState(0);
+    p->GCPP_sdp.SDP_gstate = measure;
+    p->GCPP_page = 1;
+    pages = PrintPagesAndNotes(p, sheet);
+    p->GCPP_sdp.SDP_flags = flags;
+    p->GCPP_sdp.SDP_gstate = gstate;
+    GrDestroyState(measure);
+    @call p->GCPP_pc::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(1, pages);
+    return pages;
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentStartPrinting
+ ***********************************************************************
+ * The pages counted (totalPageCount, for PAGES()), then printed from
+ * the first page (currentPage, for PAGE()); the PrintControl told the
+ * printing completed, or cancelled with an error box when the header
+ * and footer leave no room.
+ */
+@extern method GeoCalcDocumentClass, MSG_PRINT_START_PRINTING
+{
+    GeoCalcPrintParams p;
+    optr sheet;
+    Boolean err;
+
+    (void) pself;
+    memset(&p, 0, sizeof(p));
+    p.GCPP_pc = printCtrlOD;
+    p.GCPP_grobj = GetGrObjBodyOD(oself);
+    p.GCPP_file = GetSpreadsheetFile(oself);
+    sheet = GetDocSpreadsheet(oself);
+    err = InitPrintParameters(&p, sheet, gstate);
+    if (!err) {
+	totalPageCount = CalcNumberOfPages(&p, sheet);
+	(void) InitPrintParameters(&p, sheet, gstate);
+	currentPage = p.GCPP_page;
+	(void) PrintPagesAndNotes(&p, sheet);
+    }
+    if (err) {
+	@call printCtrlOD::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+	DocumentMessage(p.GCPP_file,
+			OptrToChunk(@PrintHdrFtrTooLargeMessage), NULL);
+    } else
+	@call printCtrlOD::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+    currentPage = 0;
+    totalPageCount = DEFAULT_TOTAL_PAGE_COUNT;
+}

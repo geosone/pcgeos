@@ -1,0 +1,485 @@
+/*
+ * geocalcInt.goh -- GeoCalc, the spreadsheet application, in C (Port32):
+ * what its files share (geocalcGeode.def, geocalcConstant.def,
+ * geocalcMacros.def, geocalcLevel.def and the class definitions
+ * geocalcProcess.def, geocalcApplication.def, geocalcDocument.def,
+ * geocalcSpreadsheet.def, geocalcContent.def, geocalcView.def,
+ * geocalcDisplay.def, geocalcDisplayGroup.def, geocalcEditBar.def,
+ * geocalcGrObjHead.def).  geocalcProto.goh, @included at the end, has
+ * the routines called across files.  The 16-bit build keeps the asm;
+ * nothing here is seen by it.  Port32/ABI.md 13br.
+ *
+ * The build is the one of geocalc.gp and local.mk: the features of
+ * geocalcGeode.def (_CHARTS, _USE_IMPEX, _PT_SIZE, _CELL_NOTE,
+ * _HEADER_FOOTER, _VIEW_CTRL, _TEXT_OPTS, _BORDER_C, _TOOL_BAR, _LEVELS,
+ * _WIN_MENU, _SPLIT_VIEWS, _PROTECT_CELL, _SAVE_TO_STATE) are on; GPC,
+ * GPC_ONLY, SUPER_IMPEX, _USE_FEP, _JEDI, _NIKE, _DOVE, _BITMAP_EDITING
+ * and DBCS are off (local.mk has them commented out, the reference 16-bit
+ * build Local/gbuild/localpc/ensemble/world/geocalc.geo has none of them).
+ * So there is no C for: Document/documentCtrl.asm (all SUPER_IMPEX:
+ * GeoCalcDocCtrlClass), Document/documentChart.asm,
+ * UI/uiGeoCalcChartBody.asm ("if 0": GeoCalcChartBodyClass),
+ * Impex/impex.asm ("if 0"), UI/uiTarget.asm and UI/uiNotifyGroup.asm (no
+ * code), Main/mainDocument.asm, Main/mainHeader.asm, UI/uiList.asm and
+ * UI/uiFormat.asm (not included by their managers), Impex/impexManager.asm
+ * and Name/nameManager.asm (they include only the files above).
+ *
+ * The asm's register model and its C counterpart:
+ *   *ds:si  the object of a method        optr oself (pself as goc gives
+ *                                          it; ObjDerefGen/ObjDerefVis
+ *                                          again after anything that may
+ *                                          move the block)
+ *   *ds:si  the document in a routine      optr doc (first parameter)
+ *   ^lbx:si an object                      optr
+ *   bx      the document's VM file         VMFileHandle file
+ *   cl      GeoCalcTargetLayer             GeoCalcTargetLayer layer
+ *   carry   result                         Boolean, TRUE = set
+ *   ss:bp   a structure of the caller      a pointer to it
+ * Routines that called "ObjMessage" on an object in a duplicated block
+ * (the spreadsheet's ContentUI copy, the display's DisplayUI copy, the
+ * grobj body's GrObjBodyUI copy) build the optr with ConstructOptr(block,
+ * OptrToChunk(@Object)): the chunk is the template's.
+ *
+ * Threads: Port32 runs the application's objects (the asm's "ui-object"
+ * resources too) on the process thread; there is no separate UI thread
+ * yet (Port32/ABI.md 13x "Not yet").  Nothing in GeoCalc depends on the
+ * second thread: the asm sends with MF_CALL to objects of either.
+ *
+ * Data compatibility (decided per structure):
+ * - The document is a VM file of the spreadsheet library's (13bq): its
+ *   DB map item is CalcMapBlock below, in the DOS16 bytes (GEOCALC_PACKED,
+ *   38 bytes; documents of older versions have the 26 bytes up to
+ *   CMB_flags, StoreSplitInfo grows them); CMB_spreadsheetMap is the
+ *   spreadsheet's map block (SpreadsheetMapBlock, 13bq), CMB_grObjBody
+ *   the grobj body's VM block (an object block in the file: GrObjBody /
+ *   ChartBodyClass, 13bo, 13bp).  The cells, styles, names, notes and
+ *   charts are the spreadsheet library's.
+ * - The page setup (CalcPageSetupData) and the split view information
+ *   (SplitViewInfo) are inside the map item: DOS16 bytes.
+ * - Memory only, Port32 layout: the instance data, GeoCalcPrintParams
+ *   (documentManip.goc), GeoCalcDocumentUpdateData (sent to the
+ *   application), the notification blocks (impex's ImpexMapFileInfoHeader,
+ *   the bitmap tool notification: the libraries' structures).
+ */
+#ifndef __GEOCALCINT_GOH
+#define __GEOCALCINT_GOH
+
+@include <stdapp.goh>
+@include <ssheet.goh>
+@include <Objects/SSheet/sCtrlC.goh>
+@include <ruler.goh>
+@include <grobj.goh>
+@include <chart.goh>
+@include <Objects/splineC.goh>
+@include <Objects/bitmapC.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/Text/tCtrlC.goh>
+@include <Objects/colorC.goh>
+@include <impex.goh>
+@include <spool.goh>
+@include <math.goh>
+@include <Objects/gToolCC.goh>
+@include <Objects/gViewCC.goh>
+#include <geos.h>
+#include <object.h>
+#include <vm.h>
+#include <dbase.h>
+#include <lmem.h>
+#include <chunkarr.h>
+#include <char.h>
+#include <localize.h>
+#include <initfile.h>
+#include <token.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <parse.h>
+#include <Ansi/string.h>
+
+/* the structures of the document's map item: the DOS16 bytes */
+#define GEOCALC_PACKED	__attribute__((packed))
+
+/* ERROR_CHECK checks (geocalcMacros.def's ECMakeSureZero and the
+ * Assert lines) */
+#if ERROR_CHECK
+#define GC_EC(x)		x
+#define GC_EC_ERROR_IF(c, e)	do { if (c) FatalError(e); } while (0)
+#else
+#define GC_EC(x)
+#define GC_EC_ERROR_IF(c, e)	((void) 0)
+#endif
+
+/***********************************************************************
+ *		Fatal errors (enum FatalErrors from 0, in the asm's order:
+ *		geocalcConstant.def, then geocalcDocument.def)
+ ***********************************************************************/
+
+enum {
+    EMPTY_CELL_MUST_BE_WRONG_SIZE,
+    UNABLE_TO_CREATE_CELL,
+    NUM_FORMAT_ASSERTION_FAILED,
+    NOTE_HEADER_TEXT_IS_TOO_LARGE,
+    OPTIONS_FLAG_DOES_NOT_MATCH_TABLE_ENTRY,
+    BAD_COLOR_FLAG,
+    BAD_PARSER_TOKEN_FOR_VALUE,
+    EXPECTED_A_ZERO_VALUE,
+    COULD_NOT_CREATE_NEW_DOCUMENT,
+    FAILED_ASSERTION_IN_PRINTING,
+    UNEXPECTED_NOTIFICATION_TYPE,
+    ILLEGAL_COLUMN_NUMBER,
+    MAP_ITEM_NOT_FOUND,
+    INVALID_SPLIT_DATA,
+    SPLIT_VIEW_LOGIC_ERROR,
+    GRAPHIC_BODY_BLOCK_NOT_FOUND,
+    DS_SI_NOT_POINTING_TO_GRAPHIC_DOCUMENT_OBJECT
+};
+
+/* the asm's "ERROR_NE -1" and "ERROR_NC -1" */
+#define GEOCALC_ASSERTION_FAILED	((word) -1)
+
+/***********************************************************************
+ *		Constants (geocalcConstant.def, geocalcDocument.def)
+ ***********************************************************************/
+
+#define GEOCALC_MAX_ROW		8191		/* rows are 0..MAX */
+#define GEOCALC_MAX_COLUMN	255		/* columns are 0..MAX */
+#define GEOCALC_NUM_ROWS	(GEOCALC_MAX_ROW + 1)
+#define GEOCALC_NUM_COLUMNS	(GEOCALC_MAX_COLUMN + 1)
+
+#define DOCUMENT_PROTOCOL_MAJOR	6
+#define DOCUMENT_PROTOCOL_MINOR	0
+
+#define DOC_OPEN_WIDTH		550
+#define DOC_OPEN_HEIGHT		300
+#define ROW_HEIGHT		15
+#define HEADER_HEIGHT		13
+#define HEADER_WIDTH		40
+#define DOCUMENT_WIDTH		(GEOCALC_MAX_COLUMN * 64)
+#define DOCUMENT_HEIGHT		(GEOCALC_MAX_ROW * 15)
+
+#define NOTES_FONT		FID_DTC_URW_ROMAN
+#define NOTES_PTSIZE		12
+
+/* PAGES() when not printing */
+#define DEFAULT_TOTAL_PAGE_COUNT	9999
+
+#define GEOCALC_DEFAULT_START_PAGE	1
+#define GEOCALC_DEFAULT_PRINT_FLAGS	(SPF_PRINT_HEADER | \
+					 SPF_PRINT_FOOTER | \
+					 SPF_PRINT_ROW_COLUMN_TITLES | \
+					 SPF_PRINT_GRID)
+
+/* the buffers of the asm (SBCS sizes; the build has no DBCS) */
+#define MESSAGE_BUFFER_SIZE	(256 * sizeof(TCHAR))	/* documentMessages */
+#define ERROR_BUFFER_SIZE	(256 * sizeof(TCHAR))	/* uiGeoCalcSpreadsheet */
+#define COL_NAME_BUF		(32 * sizeof(TCHAR))	/* uiGeoCalcApplication */
+#define MAX_CONTEXT_CHARS	500			/* uiGeoCalcSpreadsheet */
+
+/***********************************************************************
+ *		User levels (geocalcLevel.def, not GPC)
+ ***********************************************************************/
+
+/* GeoCalcToolbarStates: the tool bars shown */
+typedef WordFlags GeoCalcToolbarStates;
+#define GCTS_SHOW_STYLE_BAR		0x0010
+#define GCTS_SHOW_FUNCTION_BAR		0x0008
+#define GCTS_SHOW_GRAPHICS_BAR		0x0004
+#define GCTS_SHOW_DRAWING_TOOLS		0x0002
+#define GCTS_SHOW_BITMAP_TOOLS		0x0001
+
+#define INTRODUCTORY_BAR_STATES	0
+#define BEGINNING_BAR_STATES	GCTS_SHOW_STYLE_BAR
+#define INTERMEDIATE_BAR_STATES	(BEGINNING_BAR_STATES | \
+				 GCTS_SHOW_DRAWING_TOOLS)
+#define ADVANCED_BAR_STATES	INTERMEDIATE_BAR_STATES
+#define DEFAULT_BAR_STATES	ADVANCED_BAR_STATES
+
+/* GeoCalcFeatures: the features of a user level (GAI_appFeatures) */
+typedef WordFlags GeoCalcFeatures;
+#define GCF_CHARTING			0x8000
+#define GCF_SIMPLE_OPTIONS		0x4000
+#define GCF_CLEAR			0x2000
+#define GCF_PAGE_SETUP			0x1000
+#define GCF_NAMES			0x0800
+#define GCF_NOTES			0x0400
+#define GCF_ADVANCED_SSHEET		0x0200
+#define GCF_SIMPLE_CELL_ATTRIBUTES	0x0100
+#define GCF_COMPLEX_CELL_ATTRIBUTES	0x0080
+#define GCF_SEARCH			0x0040
+#define GCF_GRAPHICS			0x0020
+#define GCF_COMPLEX_GRAPHICS		0x0010
+
+#define INTRODUCTORY_FEATURES	0
+#define BEGINNING_FEATURES	(INTRODUCTORY_FEATURES | GCF_CHARTING | \
+				 GCF_SIMPLE_OPTIONS | \
+				 GCF_SIMPLE_CELL_ATTRIBUTES | GCF_SEARCH)
+#define INTERMEDIATE_FEATURES	(BEGINNING_FEATURES | GCF_PAGE_SETUP | \
+				 GCF_COMPLEX_CELL_ATTRIBUTES | GCF_NAMES | \
+				 GCF_NOTES | GCF_GRAPHICS | GCF_CLEAR)
+#define ADVANCED_FEATURES	(INTERMEDIATE_FEATURES | \
+				 GCF_ADVANCED_SSHEET | GCF_COMPLEX_GRAPHICS)
+#define DEFAULT_FEATURES	ADVANCED_FEATURES
+
+/***********************************************************************
+ *		Types of the classes
+ ***********************************************************************/
+
+/* GeoCalcGroupsVisible: the dialogs up (ATTR_GEN_VISIBILITY_DATA of the
+ * import, export, print and page setup boxes) */
+typedef WordFlags GeoCalcGroupsVisible;
+#define GCGV_IMPORT		0x0008
+#define GCGV_EXPORT		0x0004
+#define GCGV_PAGE_SETUP		0x0002
+#define GCGV_PRINT		0x0001
+
+/* the layer with the target */
+typedef ByteEnum GeoCalcTargetLayer;
+#define GCTL_SPREADSHEET	0
+#define GCTL_GROBJ		1
+
+/* GeoCalcDocumentFlags (not saved with the document) */
+typedef ByteFlags GeoCalcDocumentFlags;
+#define GCDF_SPLIT		0x02	/* the views are split */
+#define GCDF_IS_FOCUS		0x01	/* the document has the focus */
+
+/* GeoCalcMapFlags (CMB_flags) */
+typedef WordFlags GeoCalcMapFlags;
+#define GCMF_SPLIT		0x8000
+
+/* GeoCalcViewAttrs */
+typedef ByteFlags GeoCalcViewAttrs;
+#define GCVA_NEVER_SHOW_SCROLLBAR	0x80	/* overrides the view control */
+#define GCVA_DONT_PROPAGATE_DOC_BOUNDS	0x40	/* not to the linked views */
+
+/* what a GeoCalcContent draws (GCCI_type) */
+typedef ByteEnum GeoCalcContentType;
+#define GCCT_RULER		0	/* a ruler: draws its master */
+#define GCCT_DOCUMENT		1	/* a split view: the document's range */
+
+/***********************************************************************
+ *		Structures of the document (DOS16 bytes)
+ ***********************************************************************/
+
+/* the page setup */
+typedef struct GEOCALC_PACKED {
+    sword			CPSD_startPage;	/* the first page's number */
+    SpreadsheetPrintFlags	CPSD_flags;
+} CalcPageSetupData;
+
+/* the split view: the top left corner of the top left window and the
+ * size of the locked part, document coordinates */
+typedef struct GEOCALC_PACKED {
+    PointDWord		SVI_docOrigin;
+    Point		SVI_cornerSize;
+} SplitViewInfo;
+
+/* the DB map item of the document.  Older versions: only the bytes up to
+ * CMB_reserved (CALC_MAP_BLOCK_OLD_SIZE), the reserved bytes undefined;
+ * newer ones the whole structure with the reserved bytes zero. */
+typedef struct GEOCALC_PACKED {
+    VMBlockHandle	CMB_spreadsheetMap;	/* the spreadsheet's map */
+    VMBlockHandle	CMB_grObjBody;		/* the grobj body */
+    CalcPageSetupData	CMB_pageSetup;
+    byte		CMB_reserved[16];
+    GeoCalcMapFlags	CMB_flags;
+    SplitViewInfo	CMB_splitInfo;
+} CalcMapBlock;
+
+#define CALC_MAP_BLOCK_OLD_SIZE	8	/* offset of CMB_reserved */
+
+GEOS_DOS16_SIZE(CalcPageSetupData, 4);
+GEOS_DOS16_SIZE(SplitViewInfo, 12);
+GEOS_DOS16_SIZE(CalcMapBlock, 38);
+
+/***********************************************************************
+ *		Structures in memory (Port32 layout)
+ ***********************************************************************/
+
+/* what the document tells the application (SET_DOCUMENT_STATE) */
+typedef struct {
+    CalcPageSetupData	GCDUD_pageSetup;
+} GeoCalcDocumentUpdateData;
+
+/* uiGeoCalcApplication's table of the user levels (settingsTable) */
+typedef struct {
+    GeoCalcToolbarStates	STE_showBars;
+    GeoCalcFeatures		STE_features;
+} SettingTableEntry;
+
+/***********************************************************************
+ *		Global data
+ ***********************************************************************/
+
+/* the page printed and the number of pages, for PAGE() and PAGES()
+ * (uiGeoCalcSpreadsheet.goc; set by documentManip.goc while printing) */
+extern word currentPage;
+extern word totalPageCount;
+
+/***********************************************************************
+ *		The classes
+ ***********************************************************************/
+
+/*
+ * The process (geocalcProcess.def; Main/mainManager.goc).  Its state is
+ * GenProcess's only: the asm's procVars added nothing, so OPEN and CLOSE
+ * keep no state block.
+ */
+@class GeoCalcProcessClass, GenProcessClass;
+    /* (no handlers in this build: Impex/impex.asm is "if 0") */
+    @message void MSG_GEOCALC_DOCUMENT_IMPORT_FROM_TRANSFER_ITEM();
+    @message void MSG_GEOCALC_DOCUMENT_EXPORT_FROM_TRANSFER_ITEM();
+    /* the protection list's apply message: the selection is the
+     * SpreadsheetProtectionOptions put as action data on the protect
+     * and unprotect triggers */
+    @message (GEN_ITEM_GROUP_APPLY_MSG)
+		MSG_GEOCALC_PROCESS_SET_PROTECTION_TRIG_VAL;
+@endc
+
+/*
+ * The application (geocalcApplication.def; UI/uiGeoCalcApplication.goc).
+ * The four variables are the .uih's four components (uiGeoCalc.uih:
+ * visibility, document state, toolstate, target layer), in order.
+ */
+@class GeoCalcApplicationClass, GenApplicationClass;
+    /* the document's state (and the dialogs up updated) */
+    @message void MSG_GEOCALC_APPLICATION_SET_DOCUMENT_STATE(
+			const GeoCalcDocumentUpdateData *data);
+    /* ShowBarList's apply: the tool bars (GeoCalcToolbarStates) */
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_GEOCALC_APPLICATION_UPDATE_BARS;
+    /* UserLevelList's apply: the selection is the GeoCalcFeatures */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_GEOCALC_APPLICATION_SET_USER_LEVEL;
+    @message void MSG_GEOCALC_APPLICATION_CHANGE_USER_LEVEL();
+    @message void MSG_GEOCALC_APPLICATION_CANCEL_USER_LEVEL();
+    @message void MSG_GEOCALC_APPLICATION_INITIATE_FINE_TUNE();
+    @message void MSG_GEOCALC_APPLICATION_FINE_TUNE();
+    @message void MSG_GEOCALC_APPLICATION_SET_TARGET_LAYER(
+			GeoCalcTargetLayer layer);
+    @message GeoCalcTargetLayer MSG_GEOCALC_APPLICATION_GET_TARGET_LAYER();
+    @message void MSG_GEOCALC_APPLICATION_QUERY_RESET_OPTIONS();
+    /* UserLevelList's status message (no handler, as the asm) */
+    @message (GEN_ITEM_GROUP_STATUS_MSG)
+		MSG_GEOCALC_APPLICATION_USER_LEVEL_STATUS;
+
+    /* set once the edit menu is built (not saved to state) */
+    @vardata void GCAC_UI_ALREADY_BUILT;
+
+    @instance GeoCalcGroupsVisible	GAI_visibility = 0;
+    @instance GeoCalcDocumentUpdateData	GAI_documentState = {{0, 0}};
+    @instance GeoCalcToolbarStates	GAI_toolbarStates = DEFAULT_BAR_STATES;
+    @instance GeoCalcTargetLayer	GAI_targetLayer = GCTL_SPREADSHEET;
+    @default GAI_appFeatures = DEFAULT_FEATURES;
+@endc
+
+/*
+ * The document (geocalcDocument.def; Document/).  A GenDocument whose
+ * specific part (OLDocument) is a VisContent: the content of the
+ * document's view, with the spreadsheet (first child) and the grobj
+ * body (second child, a VM child) below it.  The three variables are
+ * the .uih's three components (uiGeoCalcDocument.uih).
+ */
+@class GeoCalcDocumentClass, GenDocumentClass;
+    @uses VisContentClass;
+    /* the target from the grobj head's current tool */
+    @message void MSG_GEOCALC_DOCUMENT_SET_TARGET_BASED_ON_TOOL();
+    /* the page setup dialog applied */
+    @message void MSG_GEOCALC_DOCUMENT_CHANGE_PAGE_SETUP();
+    @message void MSG_GEOCALC_DOCUMENT_SET_TARGET(GeoCalcTargetLayer layer);
+    @message GeoCalcDocumentFlags MSG_GEOCALC_DOCUMENT_GET_FLAGS();
+    /* split the views at the selection, from the map item, unsplit */
+    @message void MSG_GEOCALC_DOCUMENT_SPLIT_VIEWS();
+    @message void MSG_GEOCALC_DOCUMENT_SPLIT_FROM_MAP();
+    @message void MSG_GEOCALC_DOCUMENT_UNSPLIT_VIEWS();
+    /* draw an area of the document for a split view (as MSG_VIS_DRAW) */
+    @message void MSG_GEOCALC_DOCUMENT_DRAW_RANGE(DrawFlags drawFlags,
+						  GStateHandle gstate);
+    /* (no handler in this build: the chart body subclass is "if 0") */
+    @message void MSG_GEOCALC_DOCUMENT_INVALIDATE_LOCKED_AREAS();
+
+    /* the copy of ContentUI with the spreadsheet and the rulers */
+    @instance MemHandle			GCDI_spreadsheet = 0;
+    /* the document's bounds (MSG_VIS_DRAW's gray area) */
+    @instance RectDWord			GCDI_bounds = {0, 0, 0, 0};
+    @instance GeoCalcDocumentFlags	GCDI_flags = 0;
+@endc
+
+/*
+ * The spreadsheet (geocalcSpreadsheet.def; UI/uiGeoCalcSpreadsheet.goc):
+ * the application's part of the spreadsheet library's object (the
+ * messages the library leaves to it: MSG_SPREADSHEET_ERROR,
+ * _DISPLAY_NOTE, _HANDLE_SPECIAL_FUNCTION, ...).
+ */
+@class GeoCalcSpreadsheetClass, SpreadsheetClass;
+    /* TRUE when the active cell is in the visible range */
+    @message Boolean MSG_GEOCALC_SPREADSHEET_IS_ACTIVE_CELL_VISIBLE();
+    /* the offset of the unlocked part while splitting or unsplitting */
+    @message void MSG_GEOCALC_SPREADSHEET_SET_OFFSET(
+			PointDWord *offset = ss:bp);
+    /* the active cell (the asm returned (ax, cx) = (row, column)) */
+    @message void MSG_GEOCALC_SPREADSHEET_GET_ACTIVE_CELL(
+			CellReference *cell);
+
+    /* the cell reference put into the edit bar by clicking (CR_end.CR_row
+     * -1 for a single cell) */
+    @vardata CellRange TEMP_GC_MOUSE_CELL_REF;
+@endc
+
+/*
+ * The contents of the rulers and the split views (geocalcContent.def;
+ * UI/uiGeoCalcContent.goc): input and drawing go to the master.  The
+ * two variables are the .uih's two components.
+ */
+@class GeoCalcContentClass, VisContentClass;
+    @message void MSG_GEOCALC_CONTENT_SET_MASTER(optr master);
+
+    @instance optr		GCCI_master = 0;
+    @instance GeoCalcContentType GCCI_type = GCCT_RULER;
+@endc
+
+/*
+ * The views of the display (geocalcView.def; UI/uiGeoCalcView.goc).  One
+ * variable, the .uih's component.
+ */
+@class GeoCalcViewClass, GenViewClass;
+    /* (no handler, as the asm) */
+    @message void MSG_GEOCALC_VIEW_SET_ATTRS(GeoCalcViewAttrs set,
+					     GeoCalcViewAttrs clear);
+
+    @instance GeoCalcViewAttrs	GCVI_attrs = 0;
+@endc
+
+/* the document's display (geocalcDisplay.def; UI/uiDisplay.goc) */
+@class GeoCalcDisplayClass, GenDisplayClass;
+    /* the views' contents set from the spreadsheet's ContentUI copy */
+    @message void MSG_DISPLAY_ATTACH_UI(MemHandle ssheetBlock);
+    /* RulerShowControl's message (RSCI_message): the rulers shown */
+    @message void MSG_GEOCALC_DISPLAY_UPDATE_RULERS(
+			RulerShowControlAttributes attrs);
+@endc
+
+/* the display group (geocalcDisplayGroup.def;
+ * UI/uiGeoCalcDisplayGroup.goc).  One variable, the .uih's component. */
+@class GeoCalcDisplayGroupClass, GenDisplayGroupClass;
+    /* non-zero: focusable also on systems without a keyboard */
+    @message void MSG_GEOCALC_DISPLAY_GROUP_SET_FOCUSABLE(word focusable);
+
+    @instance word	GCDGI_focusable = 0;
+@endc
+
+/* the edit bar (geocalcEditBar.def; UI/uiGeoCalcEditBar.goc) */
+@class GeoCalcSSEditBarControlClass, SSEditBarControlClass;
+@endc
+
+/* the grobj head (geocalcGrObjHead.def; Document/documentHead.goc) */
+@class GeoCalcGrObjHeadClass, GrObjHeadClass;
+@endc
+
+/*
+ * The objects, monikers and chunks of the .ui files come from the uic
+ * output (geocalcObjs.goh: @include "geocalcObjs.goh" after this file
+ * in every .goc that names one).  Objects of the templates (DisplayUI,
+ * ContentUI, GrObjBodyUI) are in their copies: ConstructOptr(copy,
+ * OptrToChunk(@Object)).
+ */
+
+@include "geocalcProto.goh"
+
+#endif /* __GEOCALCINT_GOH */

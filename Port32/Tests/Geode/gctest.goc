@@ -1,0 +1,647 @@
+/*
+ * gctest.goc -- the driver of the app.geocalc test
+ * (Port32/Tests/Library/test_geocalc.c): a process of its own that sends
+ * GeoCalc's objects (Appl/GeoCalc, the application of "[ui]
+ * execOnStartup") what the user would.  GeoCalc's objects are found by
+ * their resource (GeodeGetGeodeResourceHandle of GeoCalc's geode) and
+ * chunk (the constants of GeoCalc's uic and goc output, geocalc32_res.h
+ * and geocalc32_objs.h of its build directory); its messages are those
+ * of its header (geocalcInt.goh).  The checks made here count in
+ * gctState; the test prints them.
+ */
+@include <stdapp.goh>
+@include <ssheet.goh>
+@include <spool.goh>
+@include "geocalcInt.goh"
+#include "geocalc32_res.h"
+#include "geocalc32_objs.h"
+#include <math.h>
+#include <cell.h>
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	GCTS_process;
+    word	GCTS_attached;
+    word	GCTS_checks, GCTS_fails, GCTS_failLine;
+    word	GCTS_failLines[32];
+    word	GCTS_vals[16];		/* of the last step, to print */
+    char	GCTS_text[64];		/* of the last step, to print */
+} GCTState;
+
+GCTState gctState;
+
+#define CHECK(c) \
+    do { gctState.GCTS_checks++; if (!(c)) { \
+	if (gctState.GCTS_fails < 32) \
+	    gctState.GCTS_failLines[gctState.GCTS_fails] = __LINE__; \
+	gctState.GCTS_fails++; \
+	if (!gctState.GCTS_failLine) gctState.GCTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(gctState.GCTS_vals[i] = (word) (v))
+
+@class GCTProcessClass, GenProcessClass;
+    @message void MSG_GCT_STEP(word step);
+@endc
+@classdecl GCTProcessClass, neverSaved;
+
+/* GeoCalc's geode */
+static GeodeHandle gc;
+
+/* an object of GeoCalc's by its name in the .ui files */
+#define GC(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(gc, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method GCTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    gctState.GCTS_process = GeodeGetProcessHandle();
+    gctState.GCTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call GC(GCDocumentGroup)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call GC(GCDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* the document's spreadsheet: ContentSpreadsheet in its copy of
+ * ContentUI (GetDocSpreadsheet) */
+static optr Sheet(optr doc)
+{
+    MemHandle mh;
+
+    if (!doc)
+	return 0;
+    ObjLockObjBlock(OptrToHandle(doc));
+    mh = ((GeoCalcDocumentInstance *) ObjDerefGen(doc))->GCDI_spreadsheet;
+    MemUnlock(OptrToHandle(doc));
+    return mh ? ConstructOptr(mh, __goc_xch_ContentSpreadsheet) : 0;
+}
+
+/* GeoCalc's queue worked off (what the messages sent there queued:
+ * a call from this thread goes through the queue) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call GC(GCAppObj)::MSG_GEN_APPLICATION_GET_STATE();
+	TimerSleep(2);
+    }
+}
+
+/* a key as the keyboard gives it, to the application (its focus) */
+static void Key(word c)
+{
+    @call GC(GCAppObj)::MSG_META_KBD_CHAR(c, CF_FIRST_PRESS, 0);
+    @call GC(GCAppObj)::MSG_META_KBD_CHAR(c, CF_RELEASE, 0);
+}
+
+/* text typed, ended with Enter */
+static void TypeIn(const char *s)
+{
+    while (*s)
+	Key((byte) *s++);
+    Key((VC_ISCTRL << 8) | VC_ENTER);
+    Sync();
+}
+
+/* the selection (r1,c1)-(r2,c2), active cell (r1,c1), as a drag */
+static void Select(optr ss, word r1, word c1, word r2, word c2)
+{
+    SpreadsheetRangeParams p;
+
+    p.SRP_selection.CR_start.CR_row = r1;
+    p.SRP_selection.CR_start.CR_column = c1;
+    p.SRP_selection.CR_end.CR_row = r2;
+    p.SRP_selection.CR_end.CR_column = c2;
+    p.SRP_active.CR_row = r1;
+    p.SRP_active.CR_column = c1;
+    @call ss::MSG_SPREADSHEET_SET_SELECTION(&p);
+    Sync();
+}
+
+
+/* ---------------------------------------------------------------------
+ * The cells (read as library.ssheet's test reads them; GeoCalc's thread
+ * is idle then: Sync)
+ * ------------------------------------------------------------------- */
+
+static CellCommon *CellAt(optr ss, word row, word column)
+{
+    (void) ObjLockObjBlock(OptrToHandle(ss));
+    return CellLock(&((SpreadsheetInstance *) ObjDeref2(ss))->SSI_cellParams,
+		    row, column);
+}
+
+static void CellDone(optr ss, void *c)
+{
+    if (c)
+	CellUnlock(c);
+    MemUnlock(OptrToHandle(ss));
+}
+
+/* the cell's type (0xff: none) */
+static byte Type(optr ss, word row, word column)
+{
+    CellCommon *c = CellAt(ss, row, column);
+    byte t = c ? c->CC_type : 0xff;
+
+    CellDone(ss, c);
+    return t;
+}
+
+/* a number times 100, rounded */
+static sdword F100(const FloatNum *f)
+{
+    FloatNum c;
+
+    memcpy(&c, f, sizeof(c));
+    FloatPushNumber(&c);
+    FloatWordToFloat(100);
+    FloatMultiply();
+    FloatRound(0);
+    return FloatFloatToDword();
+}
+
+#define NO_VALUE	((sdword) 0x7fffff01)
+
+/* a constant's or a formula's value times 100 (NO_VALUE: none) */
+static sdword Val(optr ss, word row, word column)
+{
+    byte *c = (byte *) CellAt(ss, row, column);
+    sdword v = NO_VALUE;
+    FloatNum f;
+
+    if (c) {
+	CellCommon *cc = (CellCommon *) c;
+
+	if (cc->CC_type == CT_CONSTANT) {
+	    memcpy(&f, c + offsetof(CellConstant, CC_current), sizeof(f));
+	    v = F100(&f);
+	} else if ((cc->CC_type == CT_FORMULA ||
+		    cc->CC_type == CT_DISPLAY_FORMULA) &&
+		   ((CellFormula *) c)->CF_return == RT_VALUE) {
+	    memcpy(&f, c + offsetof(CellFormula, CF_current), sizeof(f));
+	    v = F100(&f);
+	}
+    }
+    CellDone(ss, c);
+    return v;
+}
+
+/* the text of a text cell */
+static void Text(optr ss, word row, word column, char *buf, word size)
+{
+    byte *c = (byte *) CellAt(ss, row, column);
+
+    buf[0] = 0;
+    if (c && ((CellCommon *) c)->CC_type == CT_TEXT) {
+	word l = (word) (LMemGetChunkSizePtr(c) - sizeof(CellText));
+
+	if (l >= size)
+	    l = (word) (size - 1);
+	memcpy(buf, c + sizeof(CellText), l);
+	buf[l] = 0;
+    }
+    CellDone(ss, c);
+}
+
+/* the edit bar's text (the last of the edit bar's tools) */
+static void EditBarText(char *buf, word size)
+{
+    char tmp[256];
+    word n;
+    optr t;
+
+    buf[0] = 0;
+    n = @call GC(EditBarTools)::MSG_GEN_COUNT_CHILDREN();
+    if (!n)
+	return;
+    t = @call GC(EditBarTools)::MSG_GEN_FIND_CHILD_AT_POSITION(n - 1);
+    tmp[0] = 0;
+    n = (word) @call t::MSG_VIS_TEXT_GET_ALL_PTR(tmp);
+    if (n >= size)
+	n = (word) (size - 1);
+    memcpy(buf, tmp, n);
+    buf[n] = 0;
+}
+
+/* the active cell */
+static void Active(optr ss, word *row, word *column)
+{
+    SpreadsheetInstance *ssi;
+
+    (void) ObjLockObjBlock(OptrToHandle(ss));
+    ssi = (SpreadsheetInstance *) ObjDeref2(ss);
+    *row = ssi->SSI_active.CR_row;
+    *column = ssi->SSI_active.CR_column;
+    MemUnlock(OptrToHandle(ss));
+}
+
+/* the chart's objects after it was made (to find them again) */
+/* the print dialog of GeoCalc's PrintControl (its current summons) */
+static optr Summons(void)
+{
+    optr pc = GC(GCPrintControl), o = 0;
+    TempPrintCtrlInstance *t;
+
+    (void) ObjLockObjBlock(OptrToHandle(pc));
+    t = ObjVarFindData(pc, TEMP_PRINT_CONTROL_INSTANCE);
+    if (t)
+	o = t->TPCI_currentSummons;
+    MemUnlock(OptrToHandle(pc));
+    return o;
+}
+
+/* a generic child down a path of positions (0xffff ends it) */
+static optr Child(optr o, word a, word b, word c)
+{
+    word path[3], i;
+
+    path[0] = a;
+    path[1] = b;
+    path[2] = c;
+    for (i = 0; i < 3 && o && path[i] != 0xffff; i++)
+	o = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(path[i]);
+    return o;
+}
+
+static word chartObjs;
+
+/* the grobjs of the spreadsheet's chart body (a chart is several: its
+ * group, its parts) */
+static word Charts(optr ss)
+{
+    optr body;
+    word n;
+
+    (void) ObjLockObjBlock(OptrToHandle(ss));
+    body = ((SpreadsheetInstance *) ObjDeref2(ss))->SSI_chartBody;
+    MemUnlock(OptrToHandle(ss));
+    if (!body)
+	return 0xffff;
+    (void) ObjLockObjBlock(OptrToHandle(body));
+    n = ((GrObjBodyInstance *) ObjDerefVis(body))->GBI_childCount;
+    MemUnlock(OptrToHandle(body));
+    return n;
+}
+
+/* a file in DOCUMENT: open by none (deny-write open works) */
+static Boolean DocFree(const char *name)
+{
+    FileHandle fh;
+
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileOpen(name, FILE_ACCESS_R | FILE_DENY_RW);
+    if (fh)
+	FileClose(fh, FALSE);
+    FilePopDir();
+    return fh != 0;
+}
+
+/* the document's parameters: DOCUMENT\GCTest */
+static void DocParams(DocumentCommonParams *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->DCP_diskHandle = SP_DOCUMENT;
+    memcpy(p->DCP_name, "GCTest", 7);
+}
+
+/* the contents checked: the cells and the chart */
+static void CheckContents(optr ss)
+{
+    char t[32];
+
+    CHECK(Val(ss, 0, 0) == 2050 && Val(ss, 1, 0) == 3000 &&
+	  Val(ss, 2, 0) == 5050 && Val(ss, 0, 2) == 78900);
+    CHECK(Type(ss, 2, 0) == CT_FORMULA);
+    Text(ss, 0, 1, t, sizeof(t));
+    CHECK(StrIs(t, "Price"));
+    CHECK(Charts(ss) == chartObjs);
+}
+
+@method GCTProcessClass, MSG_GCT_STEP
+{
+    optr doc, ss, o;
+
+    memset(gctState.GCTS_vals, 0, sizeof(gctState.GCTS_vals));
+    gctState.GCTS_text[0] = 0;
+    if (!gc)
+	gc = GeodeFind("geocalc ", GEODE_NAME_SIZE, 0, 0);
+    if (!gc) {
+	CHECK(gc != 0);
+	return;
+    }
+    switch (step) {
+    case 1:
+	/* (polled) GeoCalc up: its primary on the screen, the New/Open
+	 * dialog of the document control up (modal), no document */
+	VAL(0, @call GC(GCAppObj)::MSG_GEN_APPLICATION_GET_STATE());
+	VAL(1, @call GC(GCDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, Realized(GC(GeoCalcPrimary)));
+	o = @call GC(GCAppObj)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(3, o != 0 && Realized(o));
+	break;
+    case 2:
+	/* the primary's children (the menus, the tool bars, the edit
+	 * bar, the display area), the edit bar's UI made */
+	VAL(0, @call GC(GeoCalcPrimary)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(gctState.GCTS_vals[0] == 15);
+	VAL(1, @call GC(EditBarTools)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(gctState.GCTS_vals[1] != 0);
+	break;
+    case 5:
+	/* (polled) the File menu on the screen */
+	VAL(0, Realized(GC(FileMenu)));
+	break;
+    case 6:
+	(void) @call GC(FileMenu)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    case 7:
+	/* (polled) the File menu gone */
+	VAL(0, !Realized(GC(FileMenu)));
+	break;
+    case 10: {
+	/* data typed into the spreadsheet (the keys go to the focus, the
+	 * spreadsheet, which starts the edit bar; Enter enters it): A1
+	 * 12, A2 30, A3 =A1+A2, B1 Price */
+	word r, c;
+
+	ss = Sheet(Doc());
+	Select(ss, 0, 0, 0, 0);
+	TypeIn("12");
+	Active(ss, &r, &c);
+	VAL(0, r);
+	VAL(1, c);
+	Select(ss, 1, 0, 1, 0);
+	TypeIn("30");
+	Select(ss, 2, 0, 2, 0);
+	TypeIn("=A1+A2");
+	Select(ss, 0, 1, 0, 1);
+	TypeIn("Price");
+	break;
+    }
+    case 13:
+	/* typing in C1, not yet entered: the edit bar shows it (the first
+	 * key through the spreadsheet, the rest to the edit bar, which has
+	 * the focus then) */
+	ss = Sheet(Doc());
+	Select(ss, 0, 2, 0, 2);
+	Key('7');
+	Sync();
+	Key('8');
+	Key('9');
+	Sync();
+	EditBarText(gctState.GCTS_text, sizeof(gctState.GCTS_text));
+	CHECK(StrIs(gctState.GCTS_text, "789"));
+	break;
+    case 14:
+	/* entered */
+	ss = Sheet(Doc());
+	Key((VC_ISCTRL << 8) | VC_ENTER);
+	Sync();
+	VAL(0, Val(ss, 0, 2) / 100);
+	CHECK(Val(ss, 0, 2) == 78900);
+	break;
+    case 15:
+	/* a chart of A1:A3 through the chart controller (its column
+	 * trigger) */
+	ss = Sheet(Doc());
+	VAL(0, Charts(ss));
+	Select(ss, 0, 0, 2, 0);
+	{
+	    ChartVariation v;
+
+	    memset(&v, 0, sizeof(v));
+	    @call GC(GCChartControl)::MSG_SSCC_CHART(CT_COLUMN, v);
+	}
+	Sync();
+	chartObjs = Charts(ss);
+	VAL(1, chartObjs);
+	CHECK(gctState.GCTS_vals[0] == 0 && chartObjs != 0 &&
+	      chartObjs != 0xffff);
+	break;
+    case 16: {
+	/* saved as DOCUMENT\GCTest */
+	DocumentCommonParams p;
+	DocFileOrError fe;
+	FileLongName name;
+	optr doc = Doc();
+
+	DocParams(&p);
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE_AS(&fe, &p));
+	CHECK(gctState.GCTS_vals[0]);
+	Sync();
+	doc = Doc();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(gctState.GCTS_vals[1] & (GDA_UNTITLED | GDA_DIRTY)));
+	memset(name, 0, sizeof(name));
+	@call doc::MSG_GEN_DOCUMENT_GET_FILE_NAME(name);
+	memcpy(gctState.GCTS_text, name, sizeof(gctState.GCTS_text) - 1);
+	CHECK(StrIs(name, "GCTest"));
+	break;
+    }
+    case 17:
+	/* closed: no document, the file not held open */
+	VAL(0, @call Doc()::MSG_GEN_DOCUMENT_CLOSE(0));
+	CHECK(gctState.GCTS_vals[0] == DQS_OK);
+	Sync();
+	VAL(1, @call GC(GCDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, DocFree("GCTest"));
+	CHECK(!gctState.GCTS_vals[1] && gctState.GCTS_vals[2]);
+	/* (the New/Open dialog again, as when it started) */
+	o = @call GC(GCAppObj)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(3, o != 0 && Realized(o));
+	CHECK(gctState.GCTS_vals[3]);
+	break;
+    case 18: {
+	/* opened again: the cells and the chart as they were */
+	DocumentCommonParams p;
+	optr doc;
+
+	DocParams(&p);
+	doc = @call GC(GCDocumentGroup)::MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	VAL(0, @call GC(GCDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(gctState.GCTS_vals[0] == 1);
+	if (!doc)
+	    break;
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(gctState.GCTS_vals[1] & (GDA_UNTITLED | GDA_DIRTY)));
+	ss = Sheet(doc);
+	CHECK(ss != 0);
+	if (!ss)
+	    break;
+	VAL(2, Val(ss, 0, 0) / 100);
+	VAL(3, Val(ss, 2, 0) / 100);
+	VAL(4, Val(ss, 0, 2) / 100);
+	VAL(5, Charts(ss));
+	CheckContents(ss);
+	/* the document the model (its name in the title), its display
+	 * named after the file */
+	{
+	    optr model = 0, proto, disp;
+	    MemHandle dh;
+	    ChunkHandle mc;
+
+	    (void) @call GC(GCDocumentGroup)::MSG_META_GET_MODEL_EXCL(&model);
+	    VAL(6, model == doc);
+	    CHECK(model == doc);
+	    proto = @call GC(GCDocumentGroup)::
+		MSG_GEN_DOCUMENT_GROUP_GET_DISPLAY();
+	    (void) ObjLockObjBlock(OptrToHandle(doc));
+	    dh = ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_display;
+	    MemUnlock(OptrToHandle(doc));
+	    disp = ConstructOptr(dh, OptrToChunk(proto));
+	    mc = @call disp::MSG_GEN_GET_VIS_MONIKER();
+	    gctState.GCTS_text[0] = 0;
+	    if (mc) {
+		VisMoniker *vm;
+
+		(void) ObjLockObjBlock(dh);
+		vm = LMemDeref(ConstructOptr(dh, mc));
+		if (!(vm->VM_type & (VMT_GSTRING | VMT_MONIKER_LIST)))
+		    memcpy(gctState.GCTS_text, (char *) vm + VMWT_text,
+			   sizeof(gctState.GCTS_text) - 1);
+		MemUnlock(dh);
+	    }
+	    CHECK(StrIs(gctState.GCTS_text, "GCTest"));
+	}
+	break;
+    }
+    case 19:
+	/* (polled) the dialog of the document control gone */
+	o = @call GC(GCAppObj)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(0, o == 0 || !Realized(o));
+	break;
+    case 21:
+	/* File > Print: the print dialog of the PrintControl */
+	@send GC(GCPrintControl)::MSG_PRINT_CONTROL_INITIATE_PRINT();
+	break;
+    case 22:
+	/* (polled) the print dialog up */
+	o = Summons();
+	VAL(0, o != 0 && Realized(o));
+	break;
+    case 23: {
+	/* its "Print to File", the file's name typed, its "Print to File":
+	 * the dialog's last children are its trigger group and its file
+	 * box (after them GeoCalc's options, its application UI) */
+	optr ss = Summons();
+	word n = ss ? @call ss::MSG_GEN_COUNT_CHILDREN() : 0;
+
+	o = n >= 2 ? Child(ss, n - 2, 1, 0xffff) : 0;
+	VAL(0, o != 0);
+	if (!o)
+	    break;
+	@call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	o = Child(ss, n - 1, 1, 0xffff);
+	VAL(1, o != 0);
+	if (!o)
+	    break;
+	@call o::MSG_VIS_TEXT_REPLACE_ALL_PTR("GCPRINT.PS", 0);
+	o = Child(ss, n - 1, 2, 0);
+	VAL(2, o != 0);
+	if (o)
+	    @call o::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    }
+    case 24: {
+	/* (polled) the dialog down, the job printed (the queue empty) */
+	SpoolInfoParams sip;
+
+	o = Summons();
+	VAL(0, o == 0 || !Realized(o));
+	memset(&sip, 0, sizeof(sip));
+	sip.SIP_queueParams.SIQP_activityQuery = TRUE;
+	VAL(1, SpoolInfo(SIT_QUEUE_INFO, &sip) == SPOOL_QUEUE_EMPTY);
+	break;
+    }
+    case 20:
+	/* quit (File > Exit) */
+	@send GC(GCAppObj)::MSG_META_QUIT();
+	break;
+    case 11:
+	/* the cells: two constants, the formula's sum, the text */
+	ss = Sheet(Doc());
+	VAL(0, Type(ss, 0, 0));
+	VAL(1, Type(ss, 1, 0));
+	VAL(2, Type(ss, 2, 0));
+	VAL(3, Type(ss, 0, 1));
+	VAL(4, Val(ss, 0, 0) / 100);
+	VAL(5, Val(ss, 1, 0) / 100);
+	VAL(6, Val(ss, 2, 0) / 100);
+	Text(ss, 0, 1, gctState.GCTS_text, sizeof(gctState.GCTS_text));
+	CHECK(gctState.GCTS_vals[0] == CT_CONSTANT &&
+	      gctState.GCTS_vals[1] == CT_CONSTANT);
+	CHECK(gctState.GCTS_vals[2] == CT_FORMULA);
+	CHECK(gctState.GCTS_vals[3] == CT_TEXT);
+	CHECK(Val(ss, 0, 0) == 1200 && Val(ss, 1, 0) == 3000 &&
+	      Val(ss, 2, 0) == 4200);
+	CHECK(StrIs(gctState.GCTS_text, "Price"));
+	break;
+    case 12:
+	/* A1 changed: A3 recalculated */
+	ss = Sheet(Doc());
+	Select(ss, 0, 0, 0, 0);
+	TypeIn("20.5");
+	VAL(0, Val(ss, 0, 0));
+	VAL(1, Val(ss, 2, 0));
+	CHECK(Val(ss, 0, 0) == 2050 && Val(ss, 2, 0) == 5050);
+	/* the edit bar shows the active cell (A2) */
+	EditBarText(gctState.GCTS_text, sizeof(gctState.GCTS_text));
+	CHECK(StrIs(gctState.GCTS_text, "30"));
+	break;
+    case 3:
+	/* (polled) a new document: untitled, with its spreadsheet */
+	doc = Doc();
+	VAL(0, @call GC(GCDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	if (!doc)
+	    break;
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	ss = Sheet(doc);
+	VAL(2, ss != 0 && Realized(GC(GeoCalcPrimary)));
+	o = @call GC(GCAppObj)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(3, o == 0);
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void GCTStep(word step)
+{
+    @call ConstructOptr(gctState.GCTS_process, 0)::MSG_GCT_STEP(step);
+}

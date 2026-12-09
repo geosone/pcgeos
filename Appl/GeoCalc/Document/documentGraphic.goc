@@ -1,0 +1,367 @@
+/*
+ * documentGraphic.goc -- after documentGraphic.asm: the document's
+ * grobj body (made, initialized, added and removed), the document's
+ * bounds (the view's scrollable area, the body's), drawing (the
+ * "mystery gray area" beyond the document, the children, a range for
+ * a split view) and the target from the current tool.
+ */
+@include "geocalcInt.goh"
+@include "geocalcObjs.goh"
+
+/***********************************************************************
+ *		GeoCalcDocumentCreateGrObjBody
+ ***********************************************************************
+ * A copy of GrObjBodyUI (owned by this geode, run by the template's
+ * thread) attached to the file as a new VM block whose memory handle
+ * is kept (so messages can always be sent to the body); the VM block
+ * goes into the map item.
+ */
+VMBlockHandle
+GeoCalcDocumentCreateGrObjBody(optr doc, VMFileHandle file)
+{
+    MemHandle bodyBlock;
+    VMBlockHandle bodyVM;
+    CalcMapBlock *map;
+
+    (void) doc;
+    bodyBlock = ObjDuplicateResource(OptrToHandle(@GrObjBodyObject), 0,
+				     (ThreadHandle) -1);
+    bodyVM = VMAttach(file, 0, bodyBlock);
+    VMPreserveBlocksHandle(file, bodyVM);
+    map = DBLockMap(file);
+    map->CMB_grObjBody = bodyVM;
+    DBDirty(map);
+    DBUnlock(map);
+    return bodyVM;
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentInitGrObjBody
+ ***********************************************************************
+ * The body's bounds: the whole sheet at the default column width and
+ * row height (the asm did not ask the spreadsheet: "it ain't worth
+ * it"); the attribute manager makes its arrays.
+ */
+void
+GeoCalcDocumentInitGrObjBody(optr doc)
+{
+    RectDWord bounds;
+
+    bounds.RD_left = 0;
+    bounds.RD_top = 0;
+    bounds.RD_right = GEOCALC_NUM_COLUMNS * 64;
+    bounds.RD_bottom = GEOCALC_NUM_ROWS * 15;
+    @call GetGrObjBodyOD(doc)::MSG_GB_SET_BOUNDS(&bounds);
+    @send GetGrObjOAMOD(doc)::MSG_GOAM_CREATE_ALL_ARRAYS();
+}
+
+/***********************************************************************
+ *		GetGrObjOAMOD
+ ***********************************************************************
+ * The body's attribute manager (OAMObject in the body's block: the
+ * asm's SendToOAM).
+ */
+optr
+GetGrObjOAMOD(optr doc)
+{
+    return ConstructOptr(OptrToHandle(GetGrObjBodyOD(doc)),
+			 OptrToChunk(@OAMObject));
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentAddBodyToDocument
+ ***********************************************************************
+ * The body as the document's last, non-discardable VM child.
+ */
+void
+GeoCalcDocumentAddBodyToDocument(optr doc, optr body)
+{
+    ECGeoCalcDocument(doc);
+    @call doc::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_LAST);
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentRemoveBodyFromDocument
+ ***********************************************************************
+ * The body detached from the UI and removed from the document.
+ */
+void
+GeoCalcDocumentRemoveBodyFromDocument(optr doc, optr body)
+{
+    ECGeoCalcDocument(doc);
+    @send body::MSG_GB_DETACH_UI();
+    @send GetGrObjBodyOD(doc)::MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_MANUAL);
+}
+
+/***********************************************************************
+ *		GetGrObjBodyOD
+ ***********************************************************************
+ * GrObjBodyObject in the block of the map item's CMB_grObjBody; a body
+ * is made first if the map item has none (not initialized: the asm's).
+ */
+optr
+GetGrObjBodyOD(optr doc)
+{
+    VMFileHandle file;
+    CalcMapBlock *map;
+    VMBlockHandle bodyVM;
+
+    ECGeoCalcDocument(doc);
+    file = GetSpreadsheetFile(doc);
+    map = DBLockMap(file);
+    bodyVM = map->CMB_grObjBody;
+    if (!bodyVM)
+	bodyVM = GeoCalcDocumentCreateGrObjBody(doc, file);
+    DBUnlock(map);
+    return ConstructOptr(VMVMBlockToMemBlock(file, bodyVM),
+			 OptrToChunk(@GrObjBodyObject));
+}
+
+#if ERROR_CHECK
+/***********************************************************************
+ *		ECGeoCalcDocument
+ ***********************************************************************/
+void
+ECGeoCalcDocument(optr doc)
+{
+    if (!ObjIsObjectInClass(doc, &GeoCalcDocumentClass))
+	FatalError(DS_SI_NOT_POINTING_TO_GRAPHIC_DOCUMENT_OBJECT);
+}
+#endif
+
+/***********************************************************************
+ *		GeoCalcDocumentTrackScrolling
+ ***********************************************************************
+ * The spreadsheet does the scrolling.
+ */
+@extern method GeoCalcDocumentClass, MSG_META_CONTENT_TRACK_SCROLLING
+{
+    (void) pself;
+    @call GetDocSpreadsheet(oself)::MSG_META_CONTENT_TRACK_SCROLLING(args);
+}
+
+/***********************************************************************
+ *		GeoCalcViewSizeChanged
+ ***********************************************************************
+ * The spreadsheet's bounds become the document's
+ * (MSG_VIS_CONTENT_SET_DOC_BOUNDS: ours, the body's and the view's).
+ */
+@extern method GeoCalcDocumentClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    RectDWord bounds;
+
+    (void) pself;
+    @callsuper();
+    @call GetDocSpreadsheet(oself)::MSG_VIS_LAYER_GET_DOC_BOUNDS(&bounds);
+    @call oself::MSG_VIS_CONTENT_SET_DOC_BOUNDS(bounds.RD_bottom,
+						bounds.RD_right,
+						bounds.RD_top,
+						bounds.RD_left);
+}
+
+/*
+ * SetViewDocSize: the view's scrollable area: the bounds with the
+ * view's width and height added to the right and bottom.
+ */
+static void
+SetViewDocSize(optr doc, sdword bottom, sdword right, sdword top,
+	       sdword left)
+{
+    VisContentInstance *vci = ObjDerefVis(doc);
+    optr view = vci->VCNI_view;
+
+    right += (dword) vci->VCNI_viewWidth;
+    bottom += (dword) vci->VCNI_viewHeight;
+    @call view::MSG_GEN_VIEW_SET_DOC_BOUNDS(bottom, right, top, left);
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentSetDocBounds
+ ***********************************************************************
+ * The bounds kept (GCDI_bounds, for the gray area), the body's from
+ * (0,0) to the bounds' bottom right, the view's.
+ */
+@extern method GeoCalcDocumentClass, MSG_VIS_CONTENT_SET_DOC_BOUNDS
+{
+    pself->GCDI_bounds.RD_left = left;
+    pself->GCDI_bounds.RD_top = top;
+    pself->GCDI_bounds.RD_right = right;
+    pself->GCDI_bounds.RD_bottom = bottom;
+    @call GetGrObjBodyOD(oself)::MSG_VIS_LAYER_SET_DOC_BOUNDS(bottom, right,
+							      0, 0);
+    SetViewDocSize(oself, bottom, right, top, left);
+}
+
+/*
+ * FillGrayRect: the window's area translated by (x, y), at least the
+ * window's size plus two points, filled 50% black.  Nothing if the
+ * window's bounds are inverted.
+ */
+static void
+FillGrayRect(GStateHandle gstate, sdword x, sdword y,
+	     const RectDWord *win)
+{
+    sdword width, height = 0;
+
+    GrSaveState(gstate);
+    GrApplyTranslationDWord(gstate, x, y);
+    width = win->RD_right - win->RD_left;
+    if (width >= 0) {
+	GC_EC_ERROR_IF((dword) width >> 16, EXPECTED_A_ZERO_VALUE);
+	height = win->RD_bottom - win->RD_top;
+    }
+    if (width >= 0 && height >= 0) {
+	GC_EC_ERROR_IF((dword) height >> 16, EXPECTED_A_ZERO_VALUE);
+	GrSetMixMode(gstate, MM_COPY);
+	GrSetAreaMaskSys(gstate, SDM_50);
+	GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+	/* a liiitttllleee bigger */
+	GrFillRect(gstate, 0, 0, (sword) (word) (width + 2),
+		   (sword) (word) (height + 2));
+    }
+    GrRestoreState(gstate);
+}
+
+/*
+ * DrawRightGrayArea: the gray right of the document, unless the
+ * document's right edge is right of the window's.
+ */
+static void
+DrawRightGrayArea(optr doc, GStateHandle gstate)
+{
+    GeoCalcDocumentInstance *gdi = ObjDerefGen(doc);
+    sdword right = gdi->GCDI_bounds.RD_right;
+    RectDWord win;
+
+    GrGetWinBoundsDWord(gstate, &win);
+    if (right > win.RD_right)
+	return;
+    FillGrayRect(gstate, right, win.RD_top, &win);
+}
+
+/*
+ * DrawBottomGrayArea: the gray below the document, unless the
+ * document's bottom edge is below the window's.
+ */
+static void
+DrawBottomGrayArea(optr doc, GStateHandle gstate)
+{
+    GeoCalcDocumentInstance *gdi = ObjDerefGen(doc);
+    sdword bottom = gdi->GCDI_bounds.RD_bottom;
+    RectDWord win;
+
+    GrGetWinBoundsDWord(gstate, &win);
+    if (bottom > win.RD_bottom)
+	return;
+    FillGrayRect(gstate, win.RD_left, bottom, &win);
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentDraw
+ ***********************************************************************
+ * The gray area, the children, then the spreadsheet's inverted
+ * selection (the spreadsheet is always the first child).
+ */
+@extern method GeoCalcDocumentClass, MSG_VIS_DRAW
+{
+    struct { DrawFlags f; GStateHandle gs; } p;
+
+    (void) pself;
+    DrawRightGrayArea(oself, gstate);
+    DrawBottomGrayArea(oself, gstate);
+    p.f = drawFlags;
+    p.gs = gstate;
+    VisSendToChildren(oself, MSG_VIS_DRAW, &p, sizeof(p));
+    @call GetDocSpreadsheet(oself)::MSG_SPREADSHEET_INVERT_RANGE_LAST(gstate);
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentDrawRange
+ ***********************************************************************
+ * A split view's area: the gray area, the cells from the window's top
+ * left cell to its bottom right one (inclusive: the draw area grows to
+ * the bottom right cell's edges; the top left one moves up and left
+ * by one so no border is drawn there), with the grid if the sheet has
+ * it, then the body.
+ */
+@extern method GeoCalcDocumentClass, MSG_GEOCALC_DOCUMENT_DRAW_RANGE
+{
+    SpreadsheetDrawParams sdp;
+    SpreadsheetRowColumnAtPosition at;
+    RectDWord rangeBounds;
+    optr sheet;
+
+    (void) pself;
+    DrawRightGrayArea(oself, gstate);
+    DrawBottomGrayArea(oself, gstate);
+    memset(&sdp, 0, sizeof(sdp));
+    sdp.SDP_gstate = gstate;
+    GrGetWinBoundsDWord(gstate, &sdp.SDP_drawArea);
+    sheet = GetDocSpreadsheet(oself);
+    /* the top left cell (+1: a last-minute hack) */
+    @call sheet::MSG_SPREADSHEET_GET_ROW_AT_POSITION(&at,
+					sdp.SDP_drawArea.RD_top + 1);
+    sdp.SDP_topLeft.CR_row = at.SRCAP_rowColumn;
+    sdp.SDP_limit.CR_start.CR_row = at.SRCAP_rowColumn;
+    @call sheet::MSG_SPREADSHEET_GET_COLUMN_AT_POSITION(&at,
+					sdp.SDP_drawArea.RD_left + 1);
+    sdp.SDP_topLeft.CR_column = at.SRCAP_rowColumn;
+    sdp.SDP_limit.CR_start.CR_column = at.SRCAP_rowColumn;
+    /* the bottom right cell */
+    @call sheet::MSG_SPREADSHEET_GET_ROW_AT_POSITION(&at,
+					sdp.SDP_drawArea.RD_bottom);
+    sdp.SDP_limit.CR_end.CR_row = at.SRCAP_rowColumn;
+    @call sheet::MSG_SPREADSHEET_GET_COLUMN_AT_POSITION(&at,
+					sdp.SDP_drawArea.RD_right);
+    sdp.SDP_limit.CR_end.CR_column = at.SRCAP_rowColumn;
+    @call sheet::MSG_SPREADSHEET_GET_RANGE_BOUNDS(&sdp.SDP_limit,
+						  &rangeBounds);
+    sdp.SDP_drawArea.RD_right = rangeBounds.RD_right;
+    sdp.SDP_drawArea.RD_bottom = rangeBounds.RD_bottom;
+    /* (the draw flags masked with the print flag of the same bit) */
+    sdp.SDP_flags = (@call sheet::MSG_SPREADSHEET_GET_DRAW_FLAGS() &
+		     SPF_PRINT_GRID) | SPF_PRINT_TO_SCREEN;
+    sdp.SDP_margins.P_x = 0;
+    sdp.SDP_margins.P_y = 0;
+    sdp.SDP_drawArea.RD_top--;
+    sdp.SDP_drawArea.RD_left--;
+    @call sheet::MSG_SPREADSHEET_DRAW_RANGE(&sdp);
+    @send GetGrObjBodyOD(oself)::MSG_VIS_DRAW(drawFlags, gstate);
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentSetTargetBasedOnTool
+ ***********************************************************************
+ * A tool other than the pointer: the target to the grobj layer (the
+ * document's child at the layer's position: the spreadsheet is #0, the
+ * body #1).  The pointer leaves the target as it is.
+ */
+@extern method GeoCalcDocumentClass,
+		MSG_GEOCALC_DOCUMENT_SET_TARGET_BASED_ON_TOOL
+{
+    GeoCalcTargetLayer layer;
+    optr child;
+
+    (void) pself;
+    layer = IsPtrTool();
+    if (layer == GCTL_SPREADSHEET)
+	return;
+    child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(layer);
+    SetTargetLayerOpt(child, layer);
+}
+
+/***********************************************************************
+ *		IsPtrTool
+ ***********************************************************************
+ * GCTL_SPREADSHEET if the grobj head's current tool is the pointer,
+ * GCTL_GROBJ for any other tool.
+ */
+GeoCalcTargetLayer
+IsPtrTool(void)
+{
+    CurrentToolValues ctv;
+
+    @call GCGrObjHead::MSG_GH_GET_CURRENT_TOOL(&ctv);
+    return (ctv.CTV_toolClass == &PointerClass) ? GCTL_SPREADSHEET
+						 : GCTL_GROBJ;
+}

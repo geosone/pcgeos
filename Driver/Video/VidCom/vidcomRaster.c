@@ -20,7 +20,7 @@
  *   BMF_24BIT  red, green, blue
  * An index goes through the bitmap's palette (BMT_PALETTE, RGB
  * entries) or the driver's (DR_VID_SET_PALETTE).  The GState's mix mode
- * applies.
+ * and the area's draw mask apply.
  *
  * MOVBITS moves ax, bx to cx, dx, si wide and bp high, on the screen;
  * where the destination is visible in the window's mask.  What it
@@ -114,14 +114,16 @@ void VidPutBitmapPixel(const VidPutState *c, sword x, sword y, word bx,
 {
     dword color;
 
+    /* the area's draw mask applies to every pixel (lineMask) */
+    if (c->VPS_fill.VDS_mask &&
+	!(c->VPS_fill.VDS_mask[y & 7] & (0x80 >> (x & 7))))
+	return;
     switch (VidBitmapPixel(c->VPS_pba, bx, by, &color)) {
     case VBP_COLOR:
 	VidDevPutPixel(x, y, color, c->VPS_mix);
 	break;
     case VBP_FILL:
-	if (!c->VPS_fill.VDS_mask ||
-	    (c->VPS_fill.VDS_mask[y & 7] & (0x80 >> (x & 7))))
-	    VidDevPutPixel(x, y, c->VPS_fill.VDS_color, c->VPS_fill.VDS_mix);
+	VidDevPutPixel(x, y, c->VPS_fill.VDS_color, c->VPS_fill.VDS_mix);
 	break;
     }
 }

@@ -1,0 +1,402 @@
+/*
+ * documentClass.goc -- after documentClass.asm: GeoCalcDocumentClass,
+ * the open and close of a document (its spreadsheet block duplicated,
+ * attached, removed and freed; the grobj body added and taken off),
+ * the cached data, save as, the classed events (paste and the events
+ * for the grobj head, the ruler, the attribute manager and the body)
+ * and the target.  (The asm's MSG_META_DETACH handler is for builds
+ * without _SAVE_TO_STATE; the open, save as and DOS file routines are
+ * _SUPER_IMPEX: none in this build.)
+ */
+@include "geocalcInt.goh"
+@include "geocalcObjs.goh"
+
+/***********************************************************************
+ *		GetDocSpreadsheet
+ ***********************************************************************
+ * The document's spreadsheet: ContentSpreadsheet in the GCDI_spreadsheet
+ * copy of ContentUI.
+ */
+optr
+GetDocSpreadsheet(optr doc)
+{
+    GeoCalcDocumentInstance *gdi;
+
+    GC_EC(ECGeoCalcDocument(doc);)
+    gdi = ObjDerefGen(doc);
+    return ConstructOptr(gdi->GCDI_spreadsheet,
+			 OptrToChunk(@ContentSpreadsheet));
+}
+
+/* MessageToRuler's ruler: GCColumnRuler in the spreadsheet block */
+static optr
+DocColumnRuler(optr doc)
+{
+    GeoCalcDocumentInstance *gdi = ObjDerefGen(doc);
+
+    return ConstructOptr(gdi->GCDI_spreadsheet,
+			 OptrToChunk(@GCColumnRuler));
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentCreateUI
+ ***********************************************************************
+ * The document's vis part with unmanaged geometry, and a copy of the
+ * block with the spreadsheet and the rulers (owned by this geode, run
+ * by the template's thread).
+ */
+@extern method GeoCalcDocumentClass, MSG_GEN_DOCUMENT_CREATE_UI_FOR_DOCUMENT
+{
+    VisInstance *vis;
+    MemHandle ssBlock;
+
+    @callsuper();
+    ObjInitializePart(oself, word_offsetof(VisBase, Vis_offset));
+    vis = ObjDerefVis(oself);
+    vis->VI_attrs &= ~VA_MANAGED;
+    vis->VI_optFlags &= ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+    ssBlock = ObjDuplicateResource(OptrToHandle(@ContentSpreadsheet), 0,
+				   (ThreadHandle) -1);
+    pself = ObjDerefGen(oself);
+    pself->GCDI_spreadsheet = ssBlock;
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentDestroyUI
+ ***********************************************************************
+ * The spreadsheet block freed (queued), then the superclass (last).
+ */
+@extern method GeoCalcDocumentClass, MSG_GEN_DOCUMENT_DESTROY_UI_FOR_DOCUMENT
+{
+    (void) pself;
+    @send ,forceQueue GetDocSpreadsheet(oself)::MSG_META_BLOCK_FREE();
+    @callsuper();
+}
+
+/*
+ * GeoCalcDocumentAttachSplitViews: the split views' contents
+ * (MidLeftContent, MidRightContent, BottomLeftContent in the
+ * spreadsheet block) get the document as their master.
+ */
+static void
+GeoCalcDocumentAttachSplitViews(optr doc, MemHandle ssBlock)
+{
+    @send ConstructOptr(ssBlock, OptrToChunk(@MidLeftContent))::
+	MSG_GEOCALC_CONTENT_SET_MASTER(doc);
+    @send ConstructOptr(ssBlock, OptrToChunk(@MidRightContent))::
+	MSG_GEOCALC_CONTENT_SET_MASTER(doc);
+    @send ConstructOptr(ssBlock, OptrToChunk(@BottomLeftContent))::
+	MSG_GEOCALC_CONTENT_SET_MASTER(doc);
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentAttachUI
+ ***********************************************************************
+ * A new or existing document attached: mouse events in window
+ * coordinates of a large document; the spreadsheet attached (a
+ * SpreadsheetSetupData block naming the grobj body as the chart body)
+ * and added as the first vis child; the display attaches its UI to the
+ * spreadsheet block; the body added as the last (VM) child and attached
+ * to the grobj head and the column ruler; the split views' contents;
+ * the target from the current tool.
+ */
+@extern method GeoCalcDocumentClass, MSG_GEN_DOCUMENT_ATTACH_UI_TO_DOCUMENT
+{
+    VisContentInstance *vci;
+    SpreadsheetSetupData *ssd;
+    MemHandle setup, ssBlock, display;
+    VMFileHandle file;
+    optr body;
+
+    @callsuper();
+    ObjInitializePart(oself, word_offsetof(VisBase, Vis_offset));
+    vci = ObjDerefVis(oself);
+    vci->VCNI_attrs |= VCNA_LARGE_DOCUMENT_MODEL |
+		       VCNA_WINDOW_COORDINATE_MOUSE_EVENTS;
+    /* the spreadsheet's internal and external UI */
+    setup = MemAlloc(sizeof(SpreadsheetSetupData), HF_DYNAMIC,
+		     HAF_STANDARD_NO_ERR_LOCK | HAF_ZERO_INIT);
+    ssd = MemDeref(setup);
+    ssd->SSD_chartBody = GetGrObjBodyOD(oself);
+    MemUnlock(setup);
+    pself = ObjDerefGen(oself);
+    file = pself->GDI_fileHandle;
+    @call GetDocSpreadsheet(oself)::MSG_SPREADSHEET_ATTACH_UI(setup, file);
+    /* the spreadsheet as our child */
+    pself = ObjDerefGen(oself);
+    ssBlock = pself->GCDI_spreadsheet;
+    @call oself::MSG_VIS_ADD_CHILD(GetDocSpreadsheet(oself), CCO_FIRST);
+    /* the display attaches its UI to the spreadsheet block */
+    pself = ObjDerefGen(oself);
+    display = pself->GDI_display;
+    @call ConstructOptr(display, OptrToChunk(@DisplayDisplay))::
+	MSG_DISPLAY_ATTACH_UI(ssBlock);
+    /* the body to the document and the head */
+    body = GetGrObjBodyOD(oself);
+    GeoCalcDocumentAddBodyToDocument(oself, body);
+    @send GetGrObjBodyOD(oself)::MSG_GB_ATTACH_UI(@GCGrObjHead);
+    /* the rulers to the body */
+    @send GetGrObjBodyOD(oself)::MSG_GB_ATTACH_RULER(
+		ConstructOptr(ssBlock, OptrToChunk(@GCColumnRuler)));
+    GeoCalcDocumentAttachSplitViews(oself, ssBlock);
+    @call oself::MSG_GEOCALC_DOCUMENT_SET_TARGET_BASED_ON_TOOL();
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentDetachUI
+ ***********************************************************************
+ * The spreadsheet out of the visual tree, the body taken off the
+ * document.
+ */
+@extern method GeoCalcDocumentClass, MSG_GEN_DOCUMENT_DETACH_UI_FROM_DOCUMENT
+{
+    (void) pself;
+    @callsuper();
+    @send GetDocSpreadsheet(oself)::MSG_VIS_REMOVE(VUM_MANUAL);
+    GeoCalcDocumentRemoveBodyFromDocument(oself, GetGrObjBodyOD(oself));
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentReadCachedData
+ ***********************************************************************
+ * The spreadsheet reads its cached data from the file; the rulers are
+ * redrawn (after a revert the column widths may differ).
+ */
+@extern method GeoCalcDocumentClass,
+		MSG_GEN_DOCUMENT_READ_CACHED_DATA_FROM_FILE
+{
+    (void) pself;
+    @call GetDocSpreadsheet(oself)::MSG_SPREADSHEET_READ_CACHED_DATA(
+		GetSpreadsheetFile(oself), GetSpreadsheetMap(oself));
+    @call DocColumnRuler(oself)::MSG_VIS_RULER_INVALIDATE_WITH_SLAVES();
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentWriteCachedData
+ ***********************************************************************/
+@extern method GeoCalcDocumentClass,
+		MSG_GEN_DOCUMENT_WRITE_CACHED_DATA_TO_FILE
+{
+    (void) pself;
+    (void) isSave;
+    @call GetDocSpreadsheet(oself)::MSG_SPREADSHEET_WRITE_CACHED_DATA(
+		GetSpreadsheetFile(oself));
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentSaveAsCompleted
+ ***********************************************************************
+ * The file handle changed: the spreadsheet attached to the new file
+ * and redrawn (for =FILENAME()).
+ */
+@extern method GeoCalcDocumentClass, MSG_GEN_DOCUMENT_SAVE_AS_COMPLETED
+{
+    (void) pself;
+    @call GetDocSpreadsheet(oself)::MSG_SPREADSHEET_ATTACH_FILE(
+		GetSpreadsheetMap(oself), GetSpreadsheetFile(oself));
+    @call GetDocSpreadsheet(oself)::MSG_SPREADSHEET_COMPLETE_REDRAW();
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentUpdateCompatibleDocument
+ ***********************************************************************
+ * A compatible earlier document: nothing to do, its protocol goes up
+ * (the asm's ax -1).
+ */
+@extern method GeoCalcDocumentClass,
+		MSG_GEN_DOCUMENT_UPDATE_EARLIER_COMPATIBLE_DOCUMENT
+{
+    (void) pself;
+    (void) oself;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentUpdateIncompatibleDocument
+ ***********************************************************************
+ * An incompatible earlier document: an error (the protocol stays).
+ */
+@extern method GeoCalcDocumentClass,
+		MSG_GEN_DOCUMENT_UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT
+{
+    (void) pself;
+    (void) oself;
+    return TRUE;
+}
+
+/*
+ * GetAppTargetLayer: the application's target layer (the asm's
+ * getTargetLayer, UserCallApplication).
+ */
+static GeoCalcTargetLayer
+GetAppTargetLayer(void)
+{
+    return @call GeodeGetAppObject(0)::
+	MSG_GEOCALC_APPLICATION_GET_TARGET_LAYER();
+}
+
+/* TRUE if the clipboard item of header has the format type */
+static Boolean
+ItemHasFormat(TransferBlockID header, ClipboardItemFormat type)
+{
+    return !ClipboardTestItemFormat(header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						type));
+}
+
+/*
+ * DocumentDoPaste: a paste to the spreadsheet (spreadsheet data,
+ * unless the grobj has the target and the item also has text), the
+ * grobj (it has the target, or the item has grobj data and no text)
+ * or the edit bar (text, or nothing anyone knows); the spreadsheet and
+ * the grobj get the target first.
+ */
+static void
+DocumentDoPaste(optr doc)
+{
+    ClipboardQueryArgs qa;
+    optr dest;
+    GeoCalcTargetLayer layer;
+
+    ClipboardQueryItem(0, &qa);
+    if (!qa.CQA_numFormats)
+	goto sendToSpreadsheet;		/* no item (why?) */
+    if (!ItemHasFormat(qa.CQA_header, CIF_SPREADSHEET))
+	goto sendToEditBarOrGrObj;
+    /* spreadsheet data: to the spreadsheet unless the grobj is the
+     * target, in which case we guess */
+    if (GetAppTargetLayer() != GCTL_GROBJ)
+	goto sendToSpreadsheet;
+    if (ItemHasFormat(qa.CQA_header, CIF_TEXT))
+	goto sendToGrObj;
+sendToSpreadsheet:
+    ClipboardDoneWithItem(qa.CQA_header);
+    dest = GetDocSpreadsheet(doc);
+    layer = GCTL_SPREADSHEET;
+    goto sendToLayer;
+
+sendToEditBarOrGrObj:
+    /* no spreadsheet data: the grobj if it is the target, the edit bar
+     * if there is text, the grobj if there is grobj data */
+    if (GetAppTargetLayer() == GCTL_GROBJ)
+	goto sendToGrObj;
+    if (ItemHasFormat(qa.CQA_header, CIF_TEXT))
+	goto sendToEditBar;
+    if (OptrToHandle(GrObjTestSupportedTransferFormats(0)))
+	goto sendToGrObj;
+    /* no grobj data, no spreadsheet data: the edit bar, and pray */
+sendToEditBar:
+    ClipboardDoneWithItem(qa.CQA_header);
+    @call GCEditBarControl::MSG_META_CLIPBOARD_PASTE();
+    return;
+
+sendToGrObj:
+    ClipboardDoneWithItem(qa.CQA_header);
+    dest = GetGrObjBodyOD(doc);
+    layer = GCTL_GROBJ;
+sendToLayer:
+    SetTargetLayerOpt(dest, layer);
+    @call dest::MSG_META_CLIPBOARD_PASTE();
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentSendClassedEvent
+ ***********************************************************************
+ * Where an event goes: a paste (handled here, the event freed), the
+ * grobj head, the column ruler, the attribute manager, the body (for
+ * GrObjClass and GrObjBodyClass), else the superclass.
+ */
+@extern method GeoCalcDocumentClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+    ClassStruct *cls;
+    Message msg;
+
+    (void) pself;
+    msg = ObjGetMessageInfo(event, &dest);
+    cls = (ClassStruct *) (uintptr_t) dest;
+    if (msg == MSG_META_CLIPBOARD_PASTE) {
+	DocumentDoPaste(oself);
+	ObjFreeMessage(event);
+	return;
+    }
+    if (cls == &GrObjHeadClass) {
+	@send GCGrObjHead::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
+	return;
+    }
+    if (cls == &VisRulerClass) {
+	@send DocColumnRuler(oself)::MSG_META_SEND_CLASSED_EVENT(event,
+								  whereTo);
+	return;
+    }
+    if (cls == &GrObjAttributeManagerClass) {
+	@send GetGrObjOAMOD(oself)::MSG_META_SEND_CLASSED_EVENT(event,
+								 whereTo);
+	return;
+    }
+    if (cls == &GrObjClass || cls == &GrObjBodyClass) {
+	@send GetGrObjBodyOD(oself)::MSG_META_SEND_CLASSED_EVENT(event,
+								  whereTo);
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentGainedTargetExcl
+ ***********************************************************************
+ * The ruler is told (redraws go to the document), the application
+ * gets the document's state, and the layer the application has as the
+ * target gets it (no optimization).
+ */
+@extern method GeoCalcDocumentClass, MSG_META_GAINED_TARGET_EXCL
+{
+    GeoCalcTargetLayer layer;
+    optr target;
+
+    (void) pself;
+    @callsuper();
+    @send DocColumnRuler(oself)::MSG_VIS_RULER_GAINED_SELECTION(oself);
+    UpdateDocumentState(oself);
+    layer = GetAppTargetLayer();
+    target = (layer == GCTL_SPREADSHEET) ? GetDocSpreadsheet(oself)
+					 : GetGrObjBodyOD(oself);
+    SetTargetLayer(target, layer, TRUE);
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentLostTargetExcl
+ ***********************************************************************/
+@extern method GeoCalcDocumentClass, MSG_META_LOST_TARGET_EXCL
+{
+    (void) pself;
+    @send DocColumnRuler(oself)::MSG_VIS_RULER_LOST_SELECTION();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentVupCreateGState
+ ***********************************************************************
+ * The superclass's gstate, its text dithered.
+ */
+@extern method GeoCalcDocumentClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    gstate = @callsuper();
+    GrSetTextColorMap(gstate, CMT_DITHER);
+    return gstate;
+}
+
+/***********************************************************************
+ *		GeoCalcDocumentSaveAs
+ ***********************************************************************
+ * (Without _SUPER_IMPEX only the superclass.)
+ */
+@extern method GeoCalcDocumentClass, MSG_GEN_DOCUMENT_SAVE_AS,
+		MSG_GEN_DOCUMENT_SAVE_AS_TEMPLATE
+{
+    (void) pself;
+    return @callsuper();
+}

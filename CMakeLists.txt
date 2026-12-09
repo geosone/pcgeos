@@ -116,6 +116,7 @@ add_subdirectory(Ghal)
 add_subdirectory(Gapi)
 add_subdirectory(Driver)
 add_subdirectory(Library)
+add_subdirectory(Appl)
 add_subdirectory(Loader)
 add_subdirectory(Port32/Tests)
 

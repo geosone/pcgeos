@@ -63,6 +63,10 @@ typedef struct TGSLocals {
     MemHandle       TGS_elemBlock;      /* the element being emitted */
     word            TGS_elemSize;
     byte           *TGS_elem;
+    MemHandle       TGS_pathElemBlock;  /* one of a path emitted meanwhile
+                                           (the asm's TGS_pathchunk) */
+    word            TGS_pathElemSize;
+    byte           *TGS_pathElem;
     EPSArc3         TGS_arc;
     EPSNewArc       TGS_newArc;
     byte            TGS_bmType;         /* zero width line with a mask */
