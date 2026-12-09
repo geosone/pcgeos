@@ -68,6 +68,20 @@ extern const unsigned char eps_geode[];
 extern const unsigned long eps_geode_size;
 extern const unsigned char pscript_geode[];
 extern const unsigned long pscript_geode_size;
+extern const unsigned char pdf_geode[];
+extern const unsigned long pdf_geode_size;
+extern const unsigned char pdfdrv_geode[];
+extern const unsigned long pdfdrv_geode_size;
+/* the Nimbus TrueType fonts of driver.pdf */
+#define PDF_FONTS(X) X(nromre) X(nrombo) X(nsansre) X(nsansri) X(nmonore)
+#define PDF_FONT_DECL(n) extern const unsigned char n##_ttf[]; \
+    extern const unsigned long n##_ttf_size;
+PDF_FONTS(PDF_FONT_DECL)
+/* (pdf.lib imports ansic, ansic math) */
+extern const unsigned char ansic_geode[];
+extern const unsigned long ansic_geode_size;
+extern const unsigned char math_geode[];
+extern const unsigned long math_geode_size;
 extern const unsigned char vidmem_geode[];
 extern const unsigned long vidmem_geode_size;
 extern const unsigned char truetype_geode[];
@@ -438,6 +452,58 @@ static void TestPaper(void)
 }
 
 /* a spool file of two pages; its name into name */
+/* a page of text: the PostScript fonts in their styles, colored text,
+ * Cooper Black (an outline font no printer has) and a 24-bit bitmap */
+static void DrawTextPage(GStateHandle gs, FontID roman, FontID sans,
+			 FontID mono)
+{
+    GrSetFont(gs, roman, (WWFixedAsDWord) 24 << 16);
+    GrSetTextStyle(gs, TS_BOLD, 0);
+    GrDrawText(gs, 72, 72, "PC/GEOS on Port32", 0);
+    GrSetTextStyle(gs, 0, TS_BOLD);
+    GrSetFont(gs, sans, (WWFixedAsDWord) 12 << 16);
+    GrDrawText(gs, 72, 120, "Printed through spool.geo, pscript.geo "
+	       "and cups.geo.", 0);
+    GrSetTextStyle(gs, TS_ITALIC, 0);
+    GrDrawText(gs, 72, 140, "Helvetica Oblique", 0);
+    GrSetTextStyle(gs, TS_UNDERLINE, TS_ITALIC);
+    GrSetFont(gs, mono, (WWFixedAsDWord) 12 << 16);
+    GrDrawText(gs, 72, 160, "Courier, underlined: Gr\x9f" "\xa7" "e", 0);
+    GrSetTextStyle(gs, 0, TS_UNDERLINE);
+    GrSetTextColor(gs, CF_RGB, 0xcc, 0, 0);
+    GrSetFont(gs, roman, (WWFixedAsDWord) 14 << 16);
+    GrDrawText(gs, 72, 190, "Red Times", 0);
+    /* Cooper Black, which the printer lacks: a Type 3 font */
+    {
+	FontID coop = GrCheckFontAvailName(FEF_OUTLINES, 0,
+					   "Cooper* Black");
+	if (coop != FID_INVALID) {
+	    GrSetTextColor(gs, CF_RGB, 0, 0, 0);
+	    GrSetFont(gs, coop, (WWFixedAsDWord) 24 << 16);
+	    GrDrawText(gs, 200, 210, "Cooper Black", 0);
+	}
+    }
+    /* a bitmap: 48 by 24, 24 bits, a color ramp (grey on a level 1
+     * device) */
+    {
+	static struct { Bitmap b; byte d[48 * 24 * 3]; } ramp;
+	word bx, by;
+
+	ramp.b.B_width = 48;
+	ramp.b.B_height = 24;
+	ramp.b.B_compact = BMC_UNCOMPACTED;
+	ramp.b.B_type = BMF_24BIT;
+	for (by = 0; by < 24; by++)
+	    for (bx = 0; bx < 48; bx++) {
+		byte *px = ramp.d + 3 * (by * 48 + bx);
+		px[0] = (byte) (bx * 5);
+		px[1] = (byte) (by * 10);
+		px[2] = (byte) (255 - bx * 5);
+	    }
+	GrDrawBitmap(gs, 72, 210, &ramp.b, NULL);
+    }
+}
+
 static void MakeSpoolFile(char *name)
 {
     FileHandle fh;
@@ -2907,6 +2973,151 @@ static void TestRealPorts(void)
 }
 #endif
 
+/* ---------------------------------------------------------------------
+ * The native PDF driver (Driver/Printer/PDF with pdf.lib)
+ * ------------------------------------------------------------------- */
+
+#ifdef __linux__
+/* a host tool on the file: 1 if it exits 0, 0 if not, -1 if it is not
+ * there; its output in out (at most size - 1 bytes) */
+static int HostTool(const char *tool, const char *args, const char *file,
+		    char *out, size_t size)
+{
+    char cmd[700];
+    FILE *p;
+    size_t n = 0, r;
+
+    snprintf(cmd, sizeof(cmd), "command -v %s >/dev/null 2>&1", tool);
+    if (system(cmd) != 0)
+	return -1;
+    snprintf(cmd, sizeof(cmd), "%s %s '%s' 2>&1", tool, args, file);
+    p = popen(cmd, "r");
+    if (!p)
+	return -1;
+    while (n + 1 < size && (r = fread(out + n, 1, size - 1 - n, p)) > 0)
+	n += r;
+    out[n] = 0;
+    return pclose(p) == 0;
+}
+#endif
+
+/* TestPdf: two pages, text (the PostScript fonts in their styles, color,
+ * Cooper Black) and a bitmap, then figures (a dashed line, a hatched
+ * rectangle, a filled ellipse, an arc, a rounded rectangle, a polygon,
+ * rotated text), printed through the PDF driver to DOCUMENT/out: one PDF
+ * of two pages with a sound cross reference; on Linux qpdf finds no
+ * error and pdftotext finds the text.  The text is in the URW faces, the
+ * Nimbus TrueType fonts, which pdf.lib writes as Times, Helvetica and
+ * Courier; Cooper Black is embedded.  (The hatch is 300 dpi tiles, as
+ * pdf.lib draws system hatches.) */
+static void TestPdf(const char *out)
+{
+    static const Point star[5] = {
+	{ 300, 520 }, { 360, 700 }, { 210, 590 }, { 390, 590 }, { 240, 700 }
+    };
+    /* (the dash pairs are bytes, on and off, as the kernel keeps them) */
+    static const byte dashes[2] = { 6, 3 };
+    GraphicPattern hatch = { PT_SYSTEM_HATCH, SH_45_DEGREE };
+    char name[13], rel[40], *pdf, *x = NULL, *s;
+    JobParameters jp;
+    FileHandle fh;
+    GStateHandle gs;
+    size_t len = 0;
+    unsigned long off = 0;
+    word ch;
+
+    fh = pSpoolCreateSpoolFile(name);
+    CHECK(fh != 0);
+    if (!fh)
+	return;
+    gs = GrCreateGString(fh, GST_STREAM, &ch);
+    /* the URW faces, as the applications use them: the Nimbus
+     * TrueType fonts by [FontMapping] */
+    DrawTextPage(gs, FID_DTC_URW_ROMAN, FID_DTC_URW_SANS, FID_DTC_URW_MONO);
+    GrNewPage(gs, PEC_FORM_FEED);
+    GrSetLineWidth(gs, (WWFixedAsDWord) 2 << 16);
+    GrSetLineStyle(gs, LS_CUSTOM, 0, (const DashPairArray *) dashes, 1);
+    GrDrawLine(gs, 72, 72, 540, 72);
+    GrSetLineStyle(gs, LS_SOLID, 0, NULL, 0);
+    GrSetAreaPattern(gs, hatch);
+    GrFillRect(gs, 72, 100, 250, 200);
+    hatch.HP_type = PT_SOLID;
+    hatch.HP_data = 0;
+    GrSetAreaPattern(gs, hatch);
+    GrSetAreaColor(gs, CF_RGB, 0, 0x80, 0);
+    GrFillEllipse(gs, 300, 100, 540, 200);
+    GrDrawArc(gs, 72, 250, 250, 400, 0, 90, ACT_PIE);
+    GrDrawRoundRect(gs, 300, 250, 540, 400, 20);
+    GrSetAreaColor(gs, CF_RGB, 0, 0, 0xc0);
+    GrFillPolygon(gs, ODD_EVEN, star, 5);
+    GrSaveState(gs);
+    GrApplyTranslation(gs, (WWFixedAsDWord) 72 << 16,
+		       (WWFixedAsDWord) 600 << 16);
+    GrApplyRotation(gs, (WWFixedAsDWord) 30 << 16);
+    GrSetFont(gs, FID_DTC_URW_SANS, (WWFixedAsDWord) 18 << 16);
+    GrDrawText(gs, 0, 0, "Rotated", 0);
+    GrRestoreState(gs);
+    GrNewPage(gs, PEC_FORM_FEED);
+    CHECK(GrEndGString(gs) == GSET_NO_ERROR);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    FileClose(fh, FALSE);
+
+    FillJob(&jp, name, "PDF File", PPT_FILE, out);
+    strcpy(jp.JP_deviceName, "PDF (Native)");
+    CHECK(pSpoolAddJob(&jp) != 0xffff);
+    CHECK(WaitIdle());
+
+    snprintf(rel, sizeof(rel), "DOCUMENT/%s", out);
+    pdf = Get(rel, &len);
+    CHECK(pdf != NULL);
+    if (!pdf)
+	return;
+    printf("%s: %lu bytes, pages %d, fonts %d, text runs %d\n", rel,
+	   (unsigned long) len, Count(pdf, len, "/Type /Page /Parent"),
+	   Count(pdf, len, "/Type /Font"), Count(pdf, len, " Tj"));
+    CHECK(len > 1000 && !memcmp(pdf, "%PDF-1.5\n", 9));
+    CHECK(len > 7 && !memcmp(pdf + len - 7, "\n%%EOF\n", 7));
+    CHECK(Count(pdf, len, "/Type /Page /Parent") == 2);
+    CHECK(Count(pdf, len, "/Type /Pages /Count 2") == 1);
+    CHECK(Count(pdf, len, "/Type /Font") >= 3);
+    for (s = pdf; s + 10 < pdf + len; s++)
+	if (!memcmp(s, "startxref\n", 10))
+	    x = s + 10;
+    if (x)
+	off = strtoul(x, NULL, 10);
+    CHECK(x && off + 4 < len && !memcmp(pdf + off, "xref", 4));
+    free(pdf);
+#ifdef __linux__
+    {
+	char path[300], text[8192];
+	int r;
+
+	HostPath(path, sizeof(path), rel);
+	r = HostTool("qpdf", "--check", path, text, sizeof(text));
+	if (r < 0)
+	    printf("no qpdf: not run\n");
+	else {
+	    if (!r)
+		printf("qpdf: %s", text);
+	    CHECK(r == 1);
+	}
+	r = HostTool("pdftotext", "-layout", path, text, sizeof(text));
+	if (r < 0)
+	    printf("no pdftotext: not run\n");
+	else {
+	    HostPath(path, sizeof(path), "DOCUMENT/out50.txt");
+	    r = HostTool("cat", "", path, text, sizeof(text));
+	    printf("pdftotext:\n%s", text);
+	    /* (the rotated text comes out a letter at a time) */
+	    CHECK(r == 1 && strstr(text, "PC/GEOS on Port32") &&
+		  strstr(text, "Helvetica Oblique") &&
+		  strstr(text, "Red Times") && strstr(text, "Cooper Black") &&
+		  strstr(text, "Gr\xc3\xbc\xc3\x9f" "e"));
+	}
+    }
+#endif
+}
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -2963,6 +3174,11 @@ int main(int argc, char **argv)
 	"[Oki9 File]\r\ndriver = oki9.geo\r\ndevice = Okidata ML 92\r\n"
 	"[Citoh9 File]\r\ndriver = citoh9.geo\r\ndevice = C.Itoh 8510\r\n"
 	"[Tosh24 File]\r\ndriver = tosh24.geo\r\ndevice = Toshiba P321\r\n"
+	"[PDF File]\r\ndriver = pdf.geo\r\ndevice = PDF (Native)\r\n"
+	/* the Nimbus TrueType fonts as the URW faces (as the product's
+	 * geos.ini; driver.pdf installs them) */
+	"[FontMapping]\r\nNimbusRoman = 20480\r\nNimbusSans = 20992\r\n"
+	"NimbusMono = 23040\r\n"
 	"[spool]\r\nhostPrinters = false\r\n";
     static const char patch[] = "% devpatch\r\n";
     GeodeLoadError e;
@@ -3045,6 +3261,11 @@ int main(int argc, char **argv)
 	Put("SYSTEM/serial.geo", tport_geode, tport_geode_size);
     }
     Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
+    /* the PDF driver and its library: both pdf.geo */
+    Put("SYSTEM/PRINTER/pdf.geo", pdfdrv_geode, pdfdrv_geode_size);
+    Put("SYSTEM/pdf.geo", pdf_geode, pdf_geode_size);
+    Put("SYSTEM/ansic.geo", ansic_geode, ansic_geode_size);
+    Put("SYSTEM/math.geo", math_geode, math_geode_size);
     Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
     Put("SYSTEM/PRINTER/epson24.geo", epson24_geode, epson24_geode_size);
     Put("SYSTEM/PRINTER/deskjet.geo", deskjet_geode, deskjet_geode_size);
@@ -3080,6 +3301,20 @@ int main(int argc, char **argv)
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
     Put("USERDATA/FONT/TTF", NULL, 0);
     Put("USERDATA/FONT/TTF/cooper.ttf", cooper_ttf, cooper_ttf_size);
+    /* driver.pdf: the Nimbus fonts, in its run only (the other drivers'
+     * output stays as it was) */
+#define PDF_FONT_PUT(n) \
+    Put("USERDATA/FONT/TTF/" #n ".ttf", n##_ttf, n##_ttf_size);
+    if (argc > 1 && !strcmp(argv[1], "pdf")) {
+	PDF_FONTS(PDF_FONT_PUT)
+    } else {
+	char path[300];
+
+#define PDF_FONT_DEL(n) \
+	HostPath(path, sizeof(path), "USERDATA/FONT/TTF/" #n ".ttf"); \
+	remove(path);
+	PDF_FONTS(PDF_FONT_DEL)
+    }
     Put("SYSTEM/FONT", NULL, 0);
     Put("SYSTEM/FONT/truetype.geo", truetype_geode, truetype_geode_size);
     Put("SYSTEM/IMPEX/eps.geo", eps_geode, eps_geode_size);
@@ -3230,6 +3465,13 @@ int main(int argc, char **argv)
 	    TestBjc(216, "BJC File", "Canon BJC-2000", 4);
 	} else
 	    CHECK(!"a color driver");
+	GeodeFreeLibrary(spool);
+	printf("%s: %d failure(s)\n", fails ? "FAILED" : "OK", fails);
+	return fails != 0;
+    }
+    /* "test_spool pdf": the native PDF driver only (driver.pdf) */
+    if (argc > 1 && !strcmp(argv[1], "pdf")) {
+	TestPdf("out50.pdf");
 	GeodeFreeLibrary(spool);
 	printf("%s: %d failure(s)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
@@ -3548,51 +3790,8 @@ int main(int argc, char **argv)
 
 	    CHECK(fh != 0);
 	    gs = GrCreateGString(fh, GST_STREAM, &ch);
-	    GrSetFont(gs, FID_PS_TIMES_ROMAN, (WWFixedAsDWord) 24 << 16);
-	    GrSetTextStyle(gs, TS_BOLD, 0);
-	    GrDrawText(gs, 72, 72, "PC/GEOS on Port32", 0);
-	    GrSetTextStyle(gs, 0, TS_BOLD);
-	    GrSetFont(gs, FID_PS_HELVETICA, (WWFixedAsDWord) 12 << 16);
-	    GrDrawText(gs, 72, 120, "Printed through spool.geo, pscript.geo "
-		       "and cups.geo.", 0);
-	    GrSetTextStyle(gs, TS_ITALIC, 0);
-	    GrDrawText(gs, 72, 140, "Helvetica Oblique", 0);
-	    GrSetTextStyle(gs, TS_UNDERLINE, TS_ITALIC);
-	    GrSetFont(gs, FID_PS_COURIER, (WWFixedAsDWord) 12 << 16);
-	    GrDrawText(gs, 72, 160, "Courier, underlined: Gr\x9f" "\xa7" "e", 0);
-	    GrSetTextStyle(gs, 0, TS_UNDERLINE);
-	    GrSetTextColor(gs, CF_RGB, 0xcc, 0, 0);
-	    GrSetFont(gs, FID_PS_TIMES_ROMAN, (WWFixedAsDWord) 14 << 16);
-	    GrDrawText(gs, 72, 190, "Red Times", 0);
-	    /* Cooper Black, which the printer lacks: a Type 3 font */
-	    {
-		FontID coop = GrCheckFontAvailName(FEF_OUTLINES, 0,
-						   "Cooper* Black");
-		if (coop != FID_INVALID) {
-		    GrSetTextColor(gs, CF_RGB, 0, 0, 0);
-		    GrSetFont(gs, coop, (WWFixedAsDWord) 24 << 16);
-		    GrDrawText(gs, 200, 210, "Cooper Black", 0);
-		}
-	    }
-	    /* a bitmap: 48 by 24, 24 bits, a color ramp (grey on
-		 * this level 1 device) */
-	    {
-		static struct { Bitmap b; byte d[48 * 24 * 3]; } ramp;
-		word bx, by;
-
-		ramp.b.B_width = 48;
-		ramp.b.B_height = 24;
-		ramp.b.B_compact = BMC_UNCOMPACTED;
-		ramp.b.B_type = BMF_24BIT;
-		for (by = 0; by < 24; by++)
-		    for (bx = 0; bx < 48; bx++) {
-			byte *px = ramp.d + 3 * (by * 48 + bx);
-			px[0] = (byte) (bx * 5);
-			px[1] = (byte) (by * 10);
-			px[2] = (byte) (255 - bx * 5);
-		    }
-		GrDrawBitmap(gs, 72, 210, &ramp.b, NULL);
-	    }
+	    DrawTextPage(gs, FID_PS_TIMES_ROMAN, FID_PS_HELVETICA,
+			 FID_PS_COURIER);
 	    GrNewPage(gs, PEC_FORM_FEED);
 	    CHECK(GrEndGString(gs) == GSET_NO_ERROR);
 	    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);

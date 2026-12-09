@@ -207,9 +207,15 @@ set(_dotmatrix epmx9 eplx9 eprx9 bchip9 diconix9 star9 grpr9 nec24 epshi24
 # the Canon CaPSL lasers (Driver/Printer/HP/Lbp), the text only ones
 # (Driver/Printer/Ascii)
 set(_color dj500c mercury canonbjc quietjet lbp dumb diablo)
+# the Nimbus TrueType fonts, which pdf.lib writes as the standard PDF
+# fonts (Times, Helvetica, Courier): for driver.pdf
+foreach(_f nromre nrombo nsansre nsansri nmonore)
+  geos_test_embed(${_f} ${PROJECT_SOURCE_DIR}/FontData/Ttf/${_f}.ttf ${_f}_ttf)
+endforeach()
 geos_test_program(test_spool
   EMBED spool ui filestr tport eps pscript epson9 epson24 deskjet pcl4
-        ${_dotmatrix} ${_color} vidmem berkeley truetype cooper
+        ${_dotmatrix} ${_color} vidmem berkeley truetype cooper pdf pdfdrv
+        ansic math nromre nrombo nsansre nsansri nmonore
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
            ${GEOS_TESTS_SRC}/Common)
 if(GEOS_HOST STREQUAL "linux")
@@ -240,6 +246,9 @@ geos_add_test(driver.deskjet test_spool deskjet)
 foreach(_d ${_color})
   geos_add_test(driver.${_d} test_spool color ${_d})
 endforeach()
+# the native PDF driver (Driver/Printer/PDF, Library/Trans/Graphics/
+# Vector/PDF): text, fonts, a bitmap, figures; qpdf and pdftotext on it
+geos_add_test(driver.pdf test_spool pdf)
 # the PCL 4 driver (Driver/Printer/HP/Pcl4): rasters, soft fonts
 geos_add_test(driver.pcl4 test_spool pcl4)
 # the other Epson style drivers (Driver/Printer/DotMatrix), a test each
