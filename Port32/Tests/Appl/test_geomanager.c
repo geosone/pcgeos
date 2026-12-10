@@ -21,11 +21,14 @@
 
 #include <stdio.h>
 
-/* of cdesktopInt.goh: the folder's states and view modes */
+/* of cdesktopInt.goh: the folder's states and view modes, the tree's
+ * display mode */
 #define FOS_SCANNED	0x1000
 #define FOS_BOGUS	0x0800
 #define FIDM_SHORT	0x08
 #define FIDM_FULL	0x04
+#define TIDM_OUTLINE 0x8000
+#define TIDM_SCANNED 0x2000
 #define FIDM_LICON	0x02
 #include <stdlib.h>
 #include <string.h>
@@ -380,6 +383,31 @@ int main(int argc, char **argv)
     step(9);
     POLL(10, !V(0));
     printf("folder closed: window %u\n", V(0));
+    CHECK(!V(0));
+
+    /* 11.-12. Tree > Show Tree Window: the tree of the drive, scanned
+     * one level below the root (DOCUMENT, WORLD; not yet SUB) */
+    step(11);
+    POLL(12, V(0) && V(2) && (V(1) & TIDM_SCANNED));
+    printf("tree: window %u, mode %#x, entries %u, names %#x, "
+	   "DOCUMENT level %u\n", V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0));
+    CHECK(V(1) & TIDM_OUTLINE);
+    CHECK((V(3) & 3) == 3);
+    CHECK(!(V(3) & 4));
+    CHECK(V(4) == 1);
+    Shot(12);
+
+    /* 13. Tree > Expand All: SUB (in DOCUMENT) too */
+    step(13);
+    printf("expand all: entries %u, names %#x\n", V(2), V(3));
+    CHECK(V(3) == 7);
+    Shot(13);
+
+    /* 14.-15. the tree window closed */
+    step(14);
+    POLL(15, !V(0));
+    printf("tree closed: window %u\n", V(0));
     CHECK(!V(0));
 
     /* 20.-22. quit (File > Exit): asked to confirm, GeoManager goes */
