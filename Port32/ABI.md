@@ -8296,6 +8296,10 @@ the test as the hardware would; the master volume.
   the source as an `optr` (the C header said `dword`).
   `ClipboardFreeItem` and `ClipboardFreeItemsNotInUse`, exported by the
   asm without a C prototype, have one.
+- **`ClipboardTestItemFormat` is TRUE when the item has the format**,
+  as the SDK's C binding (`userC.asm`), so C applications written for
+  16-bit GEOS keep working; the asm routine's carry is set when it is
+  missing. Code translated from the asm tests it with the sense turned.
 - **The clipboard file** (`SP_PRIVATE_DATA` "Clipboard") keeps the
   normal item from one session to the next, without its owner and
   source. The UI opens it when it starts the system (truncated when
@@ -11747,9 +11751,8 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   low word); a deleted parent of the old selection falls back to the
   root in `MSG_UPDATE_TREE`; the recover box's cancel frees its FQT
   block.
-- **`ClipboardTestItemFormat`** is FALSE when the item has the format
-  in Port32 (the asm's carry; the 16-bit C binding returned TRUE): the
-  Tree's drop test had it the SDK's way round.
+- **`ClipboardTestItemFormat`** is TRUE when the item has the format,
+  as the SDK's C binding (section on the clipboard).
 - **Meta-based classes**: ShellObject, DeskVis, Folder and Tree come
   from MetaClass and have no master part, so their instance data is
   reached with `ObjDerefMeta` (`ObjDeref(o, 0)`), not `ObjDerefGen`
