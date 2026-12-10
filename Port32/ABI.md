@@ -2735,8 +2735,9 @@ GEOS file (created without `FCF_NATIVE`) starts with the 256-byte
 signature, the GEOS name, type, flags, release, protocol, token,
 creator, user notes, notice, creation date, password and desktop info.
 The same file therefore works on DOS16, dos32 and Linux, copied either
-way. Host extended attributes (xattrs) are not used: they would be lost
-on the way to a FAT disk.
+way. Host extended attributes (xattrs) are not used for it: they would
+be lost on the way to a FAT disk (only the DOS attribute bits use one,
+see below).
 
 - **Data.** A handle of a GEOS file reads and writes the data after the
   header (`KFile.KF_base`). `FilePos`, `FileSize` and `FileTruncate`
@@ -2803,6 +2804,17 @@ on the way to a FAT disk.
 - ctest `kernel.file.geos` covers all of this on every host, DOS
   included (DOS names, with and without LFN, are tested on Linux too;
   the QEMU DOS has no LFN).
+- The DOS attribute bits (`FileAttrs`) on POSIX (`Ghal/Posix`):
+  read-only is "no write permission for anybody", a directory is a
+  directory. Hidden, system and archive go into the one-byte xattr
+  `user.geos.dosattr`, the only xattr the port writes. Those three bits
+  are lost on the way to a FAT disk, as they would be on a copy by a
+  DOS tool that drops them. Archive is kept as DOS keeps it: a file
+  without the xattr has it (one made by the host, or never given other
+  bits), it is off only once `FileSetAttributes` takes it away, and
+  writing to or truncating the file puts it back. A directory never
+  has it. GeoManager's Get Info therefore shows a new file as Archive,
+  as on DOS. ctest `ghal.fs` covers it, DOS included.
 
 Links are records in the `@DIRNAME.000` of their directory after its
 header, in the format of the DOS driver (`dosLink.asm`,

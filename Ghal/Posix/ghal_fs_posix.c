@@ -5,7 +5,10 @@
  * "user.geos.<name>" (Linux xattrs).  The DOS attribute bits are mapped
  * as far as POSIX has them: READONLY is "no write permission for
  * anybody", DIR is a directory; HIDDEN, SYSTEM and ARCHIVE are kept in
- * the attribute "user.geos.dosattr" when the file system can.
+ * the attribute "user.geos.dosattr" when the file system can.  As DOS
+ * gives ARCHIVE to every file it makes or changes until a backup takes
+ * it away, a file without the attribute (made by the host, or never
+ * given other bits) has ARCHIVE, and writing to a file puts it back.
  */
 #define _GNU_SOURCE 1
 #define _FILE_OFFSET_BITS 64
@@ -27,6 +30,7 @@
 
 struct ghal_file {
     int fd;
+    int changed;    /* ARCHIVE put back since the open */
 };
 
 struct ghal_dir {
@@ -77,23 +81,46 @@ static void ToDatetime(time_t t, ghal_datetime *dt)
     dt->weekday = (uint8_t)tm.tm_wday;
 }
 
-static unsigned DosAttrOfPath(const char *path)
+/* the kept bits of the attribute; -1 without it */
+static int DosAttrOfPath(const char *path)
 {
     unsigned char a;
     ssize_t n = getxattr(path, XATTR_PREFIX DOSATTR_XATTR, &a, 1);
 
-    return n == 1 ? (a & DOSATTR_KEPT) : 0;
+    return n == 1 ? (int)(a & DOSATTR_KEPT) : -1;
 }
 
-static void ToInfo(const struct stat *st, unsigned dosattr, ghal_fs_info *info)
+static void ToInfo(const struct stat *st, int dosattr, ghal_fs_info *info)
 {
     info->size = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
     ToDatetime(st->st_mtime, &info->mtime);
-    info->attrs = dosattr;
+    if (dosattr >= 0)
+        info->attrs = (unsigned)dosattr;
+    else
+        info->attrs = S_ISDIR(st->st_mode) ? 0 : GHAL_FS_ATTR_ARCHIVE;
     if (S_ISDIR(st->st_mode))
         info->attrs |= GHAL_FS_ATTR_DIR;
     if (!(st->st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)))
         info->attrs |= GHAL_FS_ATTR_READONLY;
+}
+
+/* the file changed: ARCHIVE back on, as DOS does (the attribute goes
+   away when only ARCHIVE would be left in it) */
+static void Changed(ghal_file *f)
+{
+    unsigned char a;
+
+    if (f->changed)
+        return;
+    f->changed = 1;
+    if (fgetxattr(f->fd, XATTR_PREFIX DOSATTR_XATTR, &a, 1) != 1 ||
+        (a & GHAL_FS_ATTR_ARCHIVE))
+        return;
+    a = (unsigned char)((a & DOSATTR_KEPT) | GHAL_FS_ATTR_ARCHIVE);
+    if (a == GHAL_FS_ATTR_ARCHIVE)
+        (void)fremovexattr(f->fd, XATTR_PREFIX DOSATTR_XATTR);
+    else
+        (void)fsetxattr(f->fd, XATTR_PREFIX DOSATTR_XATTR, &a, 1, 0);
 }
 
 ghal_status ghal_fs_open(const char *path, unsigned flags, ghal_file **out)
@@ -126,6 +153,9 @@ ghal_status ghal_fs_open(const char *path, unsigned flags, ghal_file **out)
         return GHAL_ERR_NOMEM;
     }
     f->fd = fd;
+    f->changed = 0;
+    if (flags & GHAL_FS_TRUNCATE)
+        Changed(f);
     *out = f;
     return GHAL_OK;
 }
@@ -168,6 +198,8 @@ ghal_status ghal_fs_write(ghal_file *f, const void *buf, size_t n,
 {
     size_t total = 0;
 
+    if (n)
+        Changed(f);
     while (total < n) {
         ssize_t r = write(f->fd, (const char *)buf + total, n - total);
         if (r < 0) {
@@ -200,7 +232,10 @@ ghal_status ghal_fs_seek(ghal_file *f, int64_t offset, int whence,
 
 ghal_status ghal_fs_truncate(ghal_file *f, uint64_t size)
 {
-    return ftruncate(f->fd, (off_t)size) == 0 ? GHAL_OK : Err(errno);
+    if (ftruncate(f->fd, (off_t)size) != 0)
+        return Err(errno);
+    Changed(f);
+    return GHAL_OK;
 }
 
 ghal_status ghal_fs_sync(ghal_file *f)
@@ -217,7 +252,7 @@ ghal_status ghal_fs_fstat(ghal_file *f, ghal_fs_info *info)
     if (fstat(f->fd, &st) != 0)
         return Err(errno);
     n = fgetxattr(f->fd, XATTR_PREFIX DOSATTR_XATTR, &a, 1);
-    ToInfo(&st, n == 1 ? (a & DOSATTR_KEPT) : 0, info);
+    ToInfo(&st, n == 1 ? (int)(a & DOSATTR_KEPT) : -1, info);
     return GHAL_OK;
 }
 
@@ -247,10 +282,11 @@ ghal_status ghal_fs_set_attrs(const char *path, unsigned attrs)
         mode |= S_IWUSR;
     if (chmod(path, mode) != 0)
         return Err(errno);
-    if (a)
-        (void)setxattr(path, XATTR_PREFIX DOSATTR_XATTR, &a, 1, 0);
-    else
+    /* without the attribute a file has ARCHIVE (a directory nothing) */
+    if (a == (S_ISDIR(st.st_mode) ? 0 : GHAL_FS_ATTR_ARCHIVE))
         (void)removexattr(path, XATTR_PREFIX DOSATTR_XATTR);
+    else
+        (void)setxattr(path, XATTR_PREFIX DOSATTR_XATTR, &a, 1, 0);
     return GHAL_OK;
 }
 

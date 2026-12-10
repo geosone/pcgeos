@@ -35,6 +35,8 @@ static void Cleanup(void)
     ghal_fs_set_attrs(P("GFSTEST/B.DAT"), 0);
     ghal_fs_delete(P("GFSTEST/A.DAT"));
     ghal_fs_delete(P("GFSTEST/B.DAT"));
+    ghal_fs_set_attrs(P("GFSTEST/N.DAT"), 0);
+    ghal_fs_delete(P("GFSTEST/N.DAT"));
     ghal_fs_delete(P("GFSTEST/SUB/C.DAT"));
     ghal_fs_rmdir(P("GFSTEST/SUB"));
     ghal_fs_rmdir(P("GFSTEST"));
@@ -127,6 +129,28 @@ int main(int argc, char **argv)
     CHECK(ghal_fs_set_attrs(P("GFSTEST/B.DAT"), 0) == GHAL_OK);
     CHECK(ghal_fs_stat(P("GFSTEST/B.DAT"), &info) == GHAL_OK &&
           !(info.attrs & GHAL_FS_ATTR_READONLY));
+    /* ARCHIVE as DOS keeps it: on a file that was made, off when taken
+       away, back on when the file is written; never on a directory */
+    CHECK(ghal_fs_open(P("GFSTEST/N.DAT"), GHAL_FS_WRITE | GHAL_FS_CREATE,
+                       &f) == GHAL_OK);
+    CHECK(ghal_fs_close(f) == GHAL_OK);
+    CHECK(ghal_fs_stat(P("GFSTEST/N.DAT"), &info) == GHAL_OK &&
+          (info.attrs & GHAL_FS_ATTR_ARCHIVE));
+    CHECK(ghal_fs_set_attrs(P("GFSTEST/N.DAT"), GHAL_FS_ATTR_HIDDEN) ==
+          GHAL_OK);
+    CHECK(ghal_fs_stat(P("GFSTEST/N.DAT"), &info) == GHAL_OK &&
+          (info.attrs & (GHAL_FS_ATTR_ARCHIVE | GHAL_FS_ATTR_HIDDEN)) ==
+          GHAL_FS_ATTR_HIDDEN);
+    CHECK(ghal_fs_open(P("GFSTEST/N.DAT"), GHAL_FS_WRITE, &f) == GHAL_OK);
+    CHECK(ghal_fs_write(f, "x", 1, NULL) == GHAL_OK);
+    CHECK(ghal_fs_close(f) == GHAL_OK);
+    CHECK(ghal_fs_stat(P("GFSTEST/N.DAT"), &info) == GHAL_OK &&
+          (info.attrs & (GHAL_FS_ATTR_ARCHIVE | GHAL_FS_ATTR_HIDDEN)) ==
+          (GHAL_FS_ATTR_ARCHIVE | GHAL_FS_ATTR_HIDDEN));
+    CHECK(ghal_fs_set_attrs(P("GFSTEST/N.DAT"), 0) == GHAL_OK);
+    CHECK(ghal_fs_delete(P("GFSTEST/N.DAT")) == GHAL_OK);
+    CHECK(ghal_fs_stat(P("GFSTEST"), &info) == GHAL_OK &&
+          !(info.attrs & GHAL_FS_ATTR_ARCHIVE));
     CHECK(ghal_fs_open(P("GFSTEST"), GHAL_FS_READ, &f) == GHAL_ERR_ISDIR);
     CHECK(ghal_fs_delete(P("GFSTEST")) == GHAL_ERR_ISDIR);
 
