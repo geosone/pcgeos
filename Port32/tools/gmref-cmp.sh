@@ -8,7 +8,8 @@
 # file selected by its first letter, opened by the File menu's shortcut:
 # rename (ALPHA.TXT), duplicate (BETA.TXT), copy (BETA.TXT), move
 # (ALPHA.TXT), delete (BETA.TXT: the question), info (BETA.TXT, Get
-# Info).  The port's copy, move
+# Info), or a menu of the bar opened with BETA.TXT selected: file,
+# view, options, disk, tree, utilities, window.  The port's copy, move
 # and delete act on BETA~.TXT, GAMMA.TXT and BETA~.TXT (app.geomanager's
 # rename and duplicate), so the names differ there.  Results: gmref-WHAT.png,
 # gmport-WHAT.png, gmcmp-WHAT.png.
@@ -38,6 +39,13 @@ copy)      key=b; fkey=f8;           at=35 ;;
 move)      key=a; fkey=f7;           at=135 ;;
 delete)    key=b; fkey=shift-delete; at=39 ;;
 info)      key=b; fkey=ctrl-g;       at=41 ;;
+file)      key=b; fkey=alt-f;        at=50 ;;
+view)      key=b; fkey=alt-v;        at=51 ;;
+options)   key=b; fkey=alt-o;        at=52 ;;
+disk)      key=b; fkey=alt-d;        at=53 ;;
+tree)      key=b; fkey=alt-t;        at=54 ;;
+utilities) key=b; fkey=alt-u;        at=55 ;;
+window)    key=b; fkey=alt-w;        at=56 ;;
 *) echo "gmref-cmp: unknown WHAT $what" >&2; exit 2 ;;
 esac
 : "${DOSRUN_BASE_IMG:=$main/Local/dosbase.img}"

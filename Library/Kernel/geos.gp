@@ -2621,3 +2621,10 @@ export CObjCallClassP
 #
 incminor GeodeGetUIThread
 export GeodeGetUIThread
+
+#
+# An optr read from static data of a geode, resolved with that geode's
+# resource handles (Port32: a tool library's table read by GeoManager).
+#
+incminor GeodeResolveOptrAt
+export GeodeResolveOptrAt

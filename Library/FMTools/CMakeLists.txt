@@ -2,3 +2,4 @@
 # Utilities menu offers (Appl/FileMgrs2/CommonDesktop/CTool).
 add_subdirectory(FolderEd)
 add_subdirectory(OpenWith)
+add_subdirectory(Linktool)

@@ -35,7 +35,8 @@ if(TARGET geode_manager)
   geos_test_program(test_geomanager
                     EMBED ui motif hostvid vidmem styles text ruler color spool
                           math compress ansic shell
-                          manager gmtest berkeley university tokenseed
+                          manager gmtest foldered openwith linktool berkeley
+                          university tokenseed
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geomanager test_geomanager DISPLAY)
 endif()

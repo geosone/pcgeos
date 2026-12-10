@@ -11778,7 +11778,12 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
 - **Tools and the Tree**: the Tools menu finds its libraries by FileEnum
   in `SP_SYSTEM\FILEMGR` and builds the triggers with a local
   instantiate (`GenInstantiateIgnoreDirty` is not exported to Port32
-  applications); `MSG_TM_REBUILD_IF_ON_DISK` does nothing.  The drive
+  applications); `MSG_TM_REBUILD_IF_ON_DISK` does nothing.  A tool's
+  moniker is an optr in the tool library's static table, resolved with
+  `GeodeResolveOptrAt` (kernel, `geodesC.c`, now exported).  The tool
+  libraries are C: FolderEd and OpenWith (goc as in the 16-bit build),
+  Linktool (from asm: `linktool*.goc`); CvtTool needs the convert
+  library.  The drive
   tools build their gstring monikers byte by byte (the packed
   `GR_DRAW_BITMAP_OPTR` element).  The tree buffer's entries are named
   by offset (`TREE_ENTRY(tb, off)`); the drag regions are chunks of

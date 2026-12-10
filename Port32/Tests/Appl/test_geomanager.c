@@ -36,7 +36,7 @@
 #define GM_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(compress) X(ansic) \
-    X(shell) X(manager) X(gmtest)
+    X(shell) X(manager) X(gmtest) X(foldered) X(openwith) X(linktool)
 #define GM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 GM_EMBEDDED(GM_DECL)
@@ -325,6 +325,11 @@ int main(int argc, char **argv)
     Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
     /* the spooler, loaded by the UI as an application from SP_SYSTEM */
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
+    /* GeoManager's tools (its Utilities menu): found by their token */
+    Put("SYSTEM/FILEMGR", NULL, 0);
+    Put("SYSTEM/FILEMGR/foldered.geo", foldered_geode, foldered_geode_size);
+    Put("SYSTEM/FILEMGR/openwith.geo", openwith_geode, openwith_geode_size);
+    Put("SYSTEM/FILEMGR/linktool.geo", linktool_geode, linktool_geode_size);
     Put("PRIVDATA", NULL, 0);
     /* the product's token database (folder and file icons), as a new
      * installation has it (Loader/CMakeLists.txt) */
@@ -554,6 +559,20 @@ int main(int argc, char **argv)
     POLL(43, !V(0));
     printf("get info: box gone %u\n", !V(0));
     CHECK(!V(0));
+
+    /* 44.-46. the menus of the bar opened and closed, BETA.TXT selected */
+    for (m = 0; m < 7; m++) {
+	POLL(45 | (m << 8), !V(0));
+	step(44 | (m << 8));
+	POLL(45 | (m << 8), V(0));
+	printf("menu %d: up %u\n", m, V(0));
+	CHECK(V(0));
+	Shot(50 + m);
+	step(46 | (m << 8));
+	POLL(45 | (m << 8), !V(0));
+	printf("menu %d: gone %u\n", m, !V(0));
+	CHECK(!V(0));
+    }
 
     /* 9.-10. the folder window closed */
     step(9);
