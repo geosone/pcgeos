@@ -459,6 +459,7 @@ int main(int argc, char **argv)
     printf("rename: box %u, old name %u, Rename enabled %u\n", V(0), V(1),
 	   V(2));
     CHECK(V(0) && V(1) && !V(2));
+    Shot(26);
     POLL(27, V(0) && V(1));
     printf("rename: new name %u, Rename enabled %u\n", V(0), V(1));
     CHECK(V(0) && V(1));
@@ -481,6 +482,7 @@ int main(int argc, char **argv)
     printf("duplicate: box %u, new name BETA~.TXT %u, Duplicate enabled "
 	   "%u\n", V(0), V(1), V(2));
     CHECK(V(0) && V(1) && V(2));
+    Shot(31);
     step(32);
     POLL(33, !V(0));
     printf("duplicate: box gone %u\n", !V(0));
@@ -503,6 +505,8 @@ int main(int argc, char **argv)
 	printf("%s: selected %u (names %#x)\n", what[m], V(0), V(1));
 	CHECK(V(0) == 1 && V(1) == bit[m]);
 	step(34 | (m << 8));
+	POLL(35 | ((m | 2) << 8), V(0));
+	Shot(35 + 100 * m);
 	POLL(35 | (m << 8), V(0) && V(1));
 	printf("%s: box %u, to SUB %u\n", what[m], V(0), V(1));
 	CHECK(V(0) && V(1));
@@ -525,6 +529,7 @@ int main(int argc, char **argv)
     POLL(39, V(0));
     printf("delete: question %u\n", V(0));
     CHECK(V(0));
+    Shot(39);
     step(39 | (1 << 8));
     POLL(39, !V(0));
     printf("delete: question gone %u\n", !V(0));
