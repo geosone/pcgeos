@@ -478,6 +478,41 @@ int main(int argc, char **argv)
 	CHECK(FileDelete(buf) == 0 && FileDelete(tmp) == 0);
     }
 
+    /* a VM file of PC/GEOS 1.X: named by its old header, GFT_OLD_VM,
+     * its data from byte 0; renaming writes the old header */
+    {
+	unsigned char old[80];
+	word type = 0;
+	char nm[FILE_LONGNAME_BUFFER_SIZE], tk[6];
+
+	memset(old, 0, sizeof(old));
+	old[0] = 'G' | 0x80; old[1] = 'E'; old[2] = 'O' | 0x80; old[3] = 'S';
+	old[4] = 1;				/* GFTO_VM */
+	strcpy((char *) old + 32, "Old Document");
+	CHECK(FileSetCurrentPath((DiskHandle) SP_DOCUMENT, "") != 0);
+	f = FileCreate("OLD.000", FCF_NATIVE | FILE_CREATE_ONLY |
+		       FILE_ACCESS_RW, 0);
+	CHECK(f && FileWrite(f, old, sizeof(old), FALSE) == sizeof(old) &&
+	      FileClose(f, FALSE) == 0);
+	CHECK(FileGetPathExtAttributes("Old Document", FEA_FILE_TYPE, &type,
+				       2) == 0 && type == GFT_OLD_VM);
+	CHECK(FileGetPathExtAttributes("Old Document", FEA_TOKEN, tk, 6) ==
+	      ERROR_ATTR_NOT_FOUND);
+	f = FileOpen("Old Document", FILE_ACCESS_R);
+	CHECK(f && FileSize(f) == sizeof(old) &&
+	      FileRead(f, buf, 4, FALSE) == 4 && !memcmp(buf, old, 4) &&
+	      FileClose(f, FALSE) == 0);
+	CHECK(FileRename("Old Document", "Renamed Old") == 0);
+	CHECK(FileGetPathExtAttributes("Renamed Old", FEA_NAME, nm,
+				       sizeof(nm)) == 0 &&
+	      !strcmp(nm, "Renamed Old"));
+	f = FileOpen("Renamed Old", FILE_ACCESS_R);
+	CHECK(f && FileRead(f, buf, 48, FALSE) == 48 &&
+	      !memcmp(buf, old, 32) && !strcmp(buf + 32, "Renamed Old") &&
+	      FileClose(f, FALSE) == 0);
+	CHECK(FileDelete("Renamed Old") == 0);
+    }
+
     /* every handle is gone again (the child thread's too) */
     f = FileOpen("\\SYSTEM\\FS\\D.TXT", FILE_ACCESS_R);
     CHECK(f != 0);

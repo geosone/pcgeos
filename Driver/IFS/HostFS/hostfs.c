@@ -110,6 +110,41 @@ ghal_status HostFSReadHeader(const char *hostPath, unsigned char *hdr)
                                                    : GHAL_ERR_NOTFOUND;
 }
 
+int HostFSIsOldHeader(const unsigned char *hdr)
+{
+    return hdr[0] == ('G' | 0x80) && hdr[1] == 'E' &&
+           hdr[2] == ('O' | 0x80) && hdr[3] == 'S' &&
+           hdr[GFHO_TYPE] == GFTO_VM && hdr[GFHO_TYPE + 1] == 0;
+}
+
+/* the old header of a host file: GHAL_OK if it is a 1.X VM file */
+static ghal_status ReadOldHeader(const char *hostPath, unsigned char *hdr)
+{
+    ghal_file *f;
+    size_t done = 0;
+    ghal_status s = ghal_fs_open(hostPath, GHAL_FS_READ, &f);
+
+    if (s != GHAL_OK)
+        return s;
+    s = ghal_fs_read(f, hdr, GFHO_HEADER_MIN, &done);
+    ghal_fs_close(f);
+    if (s != GHAL_OK)
+        return s;
+    return done == GFHO_HEADER_MIN && HostFSIsOldHeader(hdr)
+               ? GHAL_OK : GHAL_ERR_NOTFOUND;
+}
+
+ghal_status HostFSReadOldName(const char *hostPath, char *name, size_t size)
+{
+    unsigned char hdr[GFHO_HEADER_MIN];
+    ghal_status s = ReadOldHeader(hostPath, hdr);
+
+    if (s == GHAL_OK)
+        snprintf(name, size, "%.*s", GFH_LONG_NAME_SIZE - 1,
+                 (const char *)hdr + GFHO_LONG_NAME);
+    return s;
+}
+
 ghal_status HostFSWriteDirName(const char *dirPath, const char *name,
                                uint32_t created)
 {
@@ -133,19 +168,23 @@ ghal_status HostFSWriteDirName(const char *dirPath, const char *name,
 
 ghal_status HostFSSetName(const char *hostPath, const char *name)
 {
-    unsigned char field[GFH_LONG_NAME_SIZE];
+    unsigned char field[GFHO_HEADER_MIN];
     ghal_file *f;
     size_t done;
     ghal_status s;
+    /* a 1.X VM file keeps it in its old header (dosPath.asm
+     * DOSPathRenameGeosFile) */
+    long at = ReadOldHeader(hostPath, field) == GHAL_OK ? GFHO_LONG_NAME
+                                                         : GFH_LONG_NAME;
 
-    memset(field, 0, sizeof(field));
-    strncpy((char *)field, name, sizeof(field) - 1);
+    memset(field, 0, GFH_LONG_NAME_SIZE);
+    strncpy((char *)field, name, GFH_LONG_NAME_SIZE - 1);
     s = ghal_fs_open(hostPath, GHAL_FS_WRITE, &f);
     if (s != GHAL_OK)
         return s;
-    s = ghal_fs_seek(f, GFH_LONG_NAME, GHAL_FS_SEEK_SET, NULL);
+    s = ghal_fs_seek(f, at, GHAL_FS_SEEK_SET, NULL);
     if (s == GHAL_OK)
-        s = ghal_fs_write(f, field, sizeof(field), &done);
+        s = ghal_fs_write(f, field, GFH_LONG_NAME_SIZE, &done);
     ghal_fs_close(f);
     return s;
 }
@@ -294,7 +333,7 @@ ghal_status HostFSNewName(const char *dir, const char *name, int kind,
 }
 
 /* the GEOS name in the header of an entry (a file, or the @DIRNAME.000
- * of a directory) */
+ * of a directory), or in the old header of a 1.X VM file */
 static int HeaderName(const char *dir, const char *entry, char *out,
                       size_t size)
 {
@@ -310,9 +349,10 @@ static int HeaderName(const char *dir, const char *entry, char *out,
             return 0;
         strcpy(path, dn);
     } else if (info.size < GFH_SIZE)
-        return 0;
+        return HostFSReadOldName(path, out, size) == GHAL_OK;
     if (HostFSReadHeader(path, hdr) != GHAL_OK)
-        return 0;
+        return !(info.attrs & GHAL_FS_ATTR_DIR) &&
+               HostFSReadOldName(path, out, size) == GHAL_OK;
     snprintf(out, size, "%.*s", GFH_LONG_NAME_SIZE - 1,
              (const char *)hdr + GFH_LONG_NAME);
     return 1;

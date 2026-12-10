@@ -25,6 +25,10 @@
  * without a header (a native file) has none: getting one is
  * ERROR_ATTR_NOT_FOUND, setting one ERROR_ATTR_NOT_SUPPORTED.  A geode
  * file (a module of the host) has those of its __geos_module (ReadGeode).
+ * A VM file of PC/GEOS 1.X is named by the long name in its old header
+ * and is GFT_OLD_VM, with no other GEOS attributes and its data from
+ * byte 0, as on DOS16 (dosVirtual.asm); renaming it writes its old
+ * header (HostFSSetName).
  *
  * A link is a record in the @DIRNAME.000 of its directory, after the
  * header, as the DOS driver keeps it (dosLink.asm): the attributes it was
@@ -853,6 +857,8 @@ typedef struct {
     GeodeToken	geodeToken;
     GeodeAttrs	geodeAttrs;
     ProtocolNumber geodeProtocol;
+    Boolean	oldVM;		/* a 1.X VM file: its name below */
+    char	oldName[GFH_LONG_NAME_SIZE];
 } EATarget;
 
 /* attributes read and written in part, as DOS16 GEOS (dosVirtual.asm:
@@ -979,6 +985,9 @@ static word Load(EATarget *t)
 	if (!t->hf->base) {
 	    t->geos = FALSE;
 	    ReadGeode(t, t->hf->f);
+	    if (!t->geode)
+		t->oldVM = HostFSReadOldName(t->host, t->oldName,
+					      sizeof(t->oldName)) == GHAL_OK;
 	    return 0;
 	}
 	return ReadFileHdr(t->hf->f, t->hdr, &t->geos);
@@ -998,6 +1007,9 @@ static word Load(EATarget *t)
 		  HostFSReadHeader(t->host, t->hdr) == GHAL_OK;
 	if (!t->geos)
 	    ReadGeodePath(t);
+	if (!t->geos && !t->geode)
+	    t->oldVM = HostFSReadOldName(t->host, t->oldName,
+					  sizeof(t->oldName)) == GHAL_OK;
     }
     return 0;
 }
@@ -1190,10 +1202,12 @@ static word GetOne(EATarget *t, FileExtendedAttribute attr, void *buf,
 	    n = sizeof(ProtocolNumber);
 	} else if (attr == FEA_FILE_TYPE) {
 	    v.w = t->dir ? GFT_DIRECTORY :
-		  t->geode ? GFT_EXECUTABLE : GFT_NOT_GEOS_FILE;
+		  t->geode ? GFT_EXECUTABLE : 
+		  t->oldVM ? GFT_OLD_VM : GFT_NOT_GEOS_FILE;
 	    n = 2;
 	} else if (attr == FEA_NAME) {
-	    strncpy(v.s, BaseName(t->host), FILE_LONGNAME_BUFFER_SIZE - 1);
+	    strncpy(v.s, t->oldVM ? t->oldName : BaseName(t->host),
+		    FILE_LONGNAME_BUFFER_SIZE - 1);
 	    v.s[FILE_LONGNAME_BUFFER_SIZE - 1] = 0;
 	    n = FILE_LONGNAME_BUFFER_SIZE;
 	    string = TRUE;
@@ -1463,6 +1477,12 @@ static word Rename(FSDDisk *disk, const char *path, const char *newPath)
 				   HOSTFS_DIRNAME_FILE) &&
 		 ghal_fs_stat(dirName, NULL) == GHAL_OK;
     geos = !dir && HasHeader(from);
+    /* a 1.X VM file is renamed as a GEOS file: in its old header */
+    if (!dir && !geos) {
+	char oldName[GFH_LONG_NAME_SIZE];
+
+	geos = HostFSReadOldName(from, oldName, sizeof(oldName)) == GHAL_OK;
+    }
     t = ghal_mem_alloc(sizeof(Target), 0);
     if (!t)
 	return ERROR_INSUFFICIENT_MEMORY;

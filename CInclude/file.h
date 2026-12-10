@@ -185,7 +185,8 @@ typedef enum /* word */ {
     GFT_VM,
     GFT_DATA,
     GFT_DIRECTORY,
-    GFT_LINK
+    GFT_OLD_VM,		/* a VM file of PC/GEOS 1.X */
+    GFT_LINK = GFT_OLD_VM	/* the SDK's name of that value */
 } GeosFileType;
 
 

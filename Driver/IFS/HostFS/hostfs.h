@@ -67,6 +67,19 @@ void        HostFSInitHeader(unsigned char *hdr, const char *geosName,
                              unsigned type, uint32_t created);
 /* the header of a host file; GHAL_ERR_NOTFOUND if it is no GEOS file */
 ghal_status HostFSReadHeader(const char *hostPath, unsigned char *hdr);
+/* PC/GEOS 1.X: a VM file of 1.X starts with a GeosFileHeaderOld (its
+ * long name at GFHO_LONG_NAME).  DOS16 GEOS showed it by that name as
+ * GFT_OLD_VM, with no other GEOS attributes, its data from byte 0
+ * (dosVirtual.asm DOSVirtReadFileHeader); the convert library makes a
+ * 2.0 file of it. */
+#define GFHO_TYPE		4	/* 2: GeosFileTypeOld */
+#define GFHO_LONG_NAME		32	/* 36 */
+#define GFHO_HEADER_MIN		(GFHO_LONG_NAME + GFH_LONG_NAME_SIZE)
+#define GFTO_VM			1
+int         HostFSIsOldHeader(const unsigned char *hdr);
+/* the GEOS name of a 1.X VM file; GHAL_ERR_NOTFOUND if it is none */
+ghal_status HostFSReadOldName(const char *hostPath, char *name,
+                              size_t size);
 
 /* `dir'/`name' into out */
 int         HostFSJoin(char *out, size_t size, const char *dir,
