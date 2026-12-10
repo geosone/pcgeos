@@ -1,0 +1,132 @@
+/***********************************************************************
+ * convertGeoDex.goc -- convertGeoDex.asm in C: a 1.X GeoDex document
+ * converted.
+ *
+ * The DB items of GeoDex are DOS16 bytes (their DB ids were already
+ * converted by ConvertVMFile): the map item becomes a 2.0 MapData
+ * (convertGeoDex.def; offsets below), and the phone type name block is
+ * rebuilt with room for MAX_NEW_PHONE_TYPE_NAME names.
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Internal/convert.goh>
+#include "convertInt.h"
+#include <dbase.h>
+#include <localize.h>
+#include <string.h>
+
+/* SortFlag */
+#define SF_IGNORE_SPACE			0x02
+
+#define DIAL_OPTION_TEXT_SIZE		10
+#define MAX_NEW_PHONE_TYPE_NAME		245
+
+/* MapData (2.0, Appl/GeoDex/File/fileVariable.def) */
+#define MD_TOTAL_PHONE_NAMES		16
+#define MD_PHONE_TYPE_BLK		26
+#define MD_SORT_OPTION			30
+#define MD_CUR_LANGUAGE			31
+#define MD_PREFIX			33
+#define MD_ASSUMED_AREA_CODE		(MD_PREFIX + 2 * (DIAL_OPTION_TEXT_SIZE + 1))
+#define MD_SIZE				(MD_PREFIX + 3 * (DIAL_OPTION_TEXT_SIZE + 1))
+
+/* the phone type name block: its size, then the offsets of the names */
+#define PHONE_BLK_OFFSET(n)		(2 + 2 * (n))
+
+/***********************************************************************
+ *		ConvertOldGeoDexDocument
+ ***********************************************************************
+ * SYNOPSIS:	Convert a 1.X GeoDex document.
+ * PASS:	file - VM file
+ * STRATEGY:	Make the map item a 2.0 MapData: the sort option, the
+ *		prefix and area code moved down by the new language word,
+ *		no assumed area code, the current language.  Copy the
+ *		phone type names into a new, larger block, free the old
+ *		one and store the new one in the map.
+ * NOTES:	The asm kept the old phone block locked while the new one
+ *		grew; here it is locked again after each DBReAlloc.  The
+ *		changed items are marked dirty (DBDirty), which the asm
+ *		left to DBReAlloc.  The asm's copy loop ran while the
+ *		name number was not the count; here while it is below.
+ ***********************************************************************/
+void _pascal _export
+ConvertOldGeoDexDocument(VMFileHandle file)
+{
+    DBGroupAndItem map;
+    DBGroup groupID;
+    DBItem mapBlk, oldPhoneBlk, newPhoneBlk;
+    word curSize, counter, dx, offsetToStr, size, dest;
+    byte *p, *o;
+
+    map = DBGetMap(file);
+    groupID = DBGroupFromGroupAndItem(map);	/* save group ID */
+    mapBlk = DBItemFromGroupAndItem(map);	/* save map item */
+
+    /* resize the map block */
+    DBReAlloc(file, groupID, mapBlk, MD_SIZE);	/* make map block bigger */
+    p = DBLock(file, groupID, mapBlk);
+
+    /* default sort option is ignore spaces and punctuations */
+    p[MD_SORT_OPTION] = SF_IGNORE_SPACE;
+
+    /* now recover prefix and area code from old map block: move the
+     * prefix and current area code strings down by one word */
+    memmove(p + MD_PREFIX, p + MD_CUR_LANGUAGE,
+	    2 * (DIAL_OPTION_TEXT_SIZE + 1));
+
+    /* there is no assumed area code */
+    p[MD_ASSUMED_AREA_CODE] = 0;
+
+    /* get current language value */
+    CvtSet16(p + MD_CUR_LANGUAGE, (word) LocalGetLanguage());
+
+    /* get old phone block handle & total number of phone type names;
+     * the actual number of names in the block is one less */
+    oldPhoneBlk = CvtGet16(p + MD_PHONE_TYPE_BLK);
+    counter = CvtGet16(p + MD_TOTAL_PHONE_NAMES) - 1;
+    DBDirty(p);
+    DBUnlock(p);				/* unlock the map block */
+
+    /* allocate new phone type block: its size, the offset of the
+     * blank default phone type name, then that name */
+    curSize = (MAX_NEW_PHONE_TYPE_NAME + 7) * 2;
+    newPhoneBlk = DBAlloc(file, groupID, curSize);
+    p = DBLock(file, groupID, newPhoneBlk);
+    CvtSet16(p, curSize);
+    CvtSet16(p + 2, (MAX_NEW_PHONE_TYPE_NAME + 6) * 2);
+    CvtSet16(p + (MAX_NEW_PHONE_TYPE_NAME + 6) * 2, 0);
+    DBDirty(p);
+    DBUnlock(p);
+
+    /* now copy the phone type names from the old block to the new one */
+    for (dx = 1; dx < counter; dx++) {
+	/* locate the phone type name string to copy */
+	o = DBLock(file, groupID, oldPhoneBlk);
+	offsetToStr = CvtGet16(o + PHONE_BLK_OFFSET(dx));
+	size = LocalStringSize((char *) o + offsetToStr) + 1;
+	DBUnlock(o);
+
+	/* resize the new phone type block for this string */
+	curSize += size;
+	DBReAlloc(file, groupID, newPhoneBlk, curSize);
+	p = DBLock(file, groupID, newPhoneBlk);
+	dest = CvtGet16(p);			/* offset to copy string to */
+	CvtSet16(p, curSize);			/* save new block size */
+	CvtSet16(p + PHONE_BLK_OFFSET(dx), dest); /* the new offset */
+
+	/* copy the string */
+	o = DBLock(file, groupID, oldPhoneBlk);
+	memcpy(p + dest, o + offsetToStr, size);
+	DBUnlock(o);
+	DBDirty(p);
+	DBUnlock(p);
+    }
+
+    /* now free the old phone type block */
+    DBFree(file, groupID, oldPhoneBlk);
+
+    /* update the map block with new phone block ID */
+    p = DBLock(file, groupID, mapBlk);
+    CvtSet16(p + MD_PHONE_TYPE_BLK, newPhoneBlk);
+    DBDirty(p);
+    DBUnlock(p);
+}

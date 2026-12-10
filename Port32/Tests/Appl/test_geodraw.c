@@ -28,7 +28,7 @@
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(spline) X(bitmap) X(grobj) X(impex) X(ansic) \
     X(spell) X(draw) X(gdtest) X(pscript) X(filestr) X(eps) X(compress) \
-    X(pdf)
+    X(pdf) X(convert)
 #define GD_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 GD_EMBEDDED(GD_DECL)
@@ -47,6 +47,7 @@ typedef struct {
     word	GDTS_failLines[32];
     word	GDTS_vals[16];
     char	GDTS_text[64];
+    char	GDTS_open[40];
 } GDTState;
 static int fails;
 
@@ -319,6 +320,61 @@ static void CheckPDF(const char *name)
     free(pdf);
 }
 
+/* 26-27: a 1.X GeoDraw document of GeoWorks Ensemble 1.2 ($GEOS12_DOCS,
+ * by default ~/mars/.tmptest/geos12/inst/GEOWORKS/DOCUMENT; never in the
+ * repository), CLIP_ART/OFFICE.000, copied to DOCUMENT, made a 2.0 VM
+ * file by the convert library (ConvertVMFile), opened in GeoDraw, which
+ * converts its graphics (ConvertDrawDocument), and closed */
+static void Open1X(GDTState *st, void (*step)(word))
+{
+    const char *dir = getenv("GEOS12_DOCS");
+    char path[400];
+    static unsigned char buf[0x40000];
+    ghal_file *f;
+    size_t n = 0;
+    GeodeHandle lib;
+    GeodeLoadError e;
+    word (_pascal *convertVMFile)(const char *, DiskHandle);
+
+    if (dir)
+	snprintf(path, sizeof(path), "%s/CLIP_ART/OFFICE.000", dir);
+    else
+	snprintf(path, sizeof(path), "%s/mars/.tmptest/geos12/inst/GEOWORKS/"
+		 "DOCUMENT/CLIP_ART/OFFICE.000",
+		 getenv("HOME") ? getenv("HOME") : "");
+    if (ghal_fs_open(path, GHAL_FS_READ, &f) != GHAL_OK) {
+	printf("1.X document: none (%s), skipped\n", path);
+	return;
+    }
+    ghal_fs_read(f, buf, sizeof(buf), &n);
+    ghal_fs_close(f);
+    Put("DOCUMENT/OFFICE.000", buf, (unsigned long) n);
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    lib = GeodeUseLibrary("convert.geo", 1, 0, &e);
+    CHECK(lib != 0);
+    FileSetStandardPath(SP_DOCUMENT);
+    if (lib) {
+	convertVMFile = ProcGetLibraryEntry(lib, 0);
+	CHECK(convertVMFile("Office", 0) == 0);
+	GeodeFreeLibrary(lib);
+    }
+    FilePopDir();
+
+    strcpy(st->GDTS_open, "Office");
+    step(26);
+    printf("1.X document: documents %u, grobjs %u, attrs %#x\n",
+	   st->GDTS_vals[0], st->GDTS_vals[1], st->GDTS_vals[2]);
+    CHECK(st->GDTS_vals[0] == 2 && st->GDTS_vals[1] > 0 &&
+	  st->GDTS_vals[1] != 0xffff);
+    Shot(26);
+    step(27);
+    printf("1.X document saved %u, closed: %u, documents %u\n",
+	   st->GDTS_vals[2], st->GDTS_vals[0], st->GDTS_vals[1]);
+    CHECK(st->GDTS_vals[2] && st->GDTS_vals[1] == 1);
+}
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -390,6 +446,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/IMPEX", NULL, 0);
     Put("SYSTEM/IMPEX/eps.geo", eps_geode, eps_geode_size);
     Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
+    /* the 1.X document converter, loaded by GeoDraw from SP_SYSTEM */
+    Put("SYSTEM/convert.geo", convert_geode, convert_geode_size);
     /* the spooler, loaded by the UI as an application from SP_SYSTEM */
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     Put("PRIVDATA", NULL, 0);
@@ -513,6 +571,8 @@ int main(int argc, char **argv)
     printf("printed: dialog gone %u, queue empty %u\n", V(0), V(1));
     CHECK(V(0) && V(1));
     CheckPDF("GDPRINT.PDF");
+    /* 26-27. a real 1.X GeoDraw document, if there is one */
+    Open1X(st, step);
     /* 20. quit (File > Exit): GeoDraw goes */
     step(20);
     WAIT_FOR(!Find("draw    "));

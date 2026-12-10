@@ -36,7 +36,8 @@
 #define GM_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(compress) X(ansic) \
-    X(shell) X(manager) X(gmtest) X(foldered) X(openwith) X(linktool)
+    X(shell) X(manager) X(gmtest) X(foldered) X(openwith) X(linktool) \
+    X(cvttool)
 #define GM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 GM_EMBEDDED(GM_DECL)
@@ -327,6 +328,9 @@ int main(int argc, char **argv)
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     /* GeoManager's tools (its Utilities menu): found by their token */
     Put("SYSTEM/FILEMGR", NULL, 0);
+    ClearDir("SYSTEM/FILEMGR");
+    /* (in the order of the 16-bit install: the menu takes them so) */
+    Put("SYSTEM/FILEMGR/cvttool.geo", cvttool_geode, cvttool_geode_size);
     Put("SYSTEM/FILEMGR/foldered.geo", foldered_geode, foldered_geode_size);
     Put("SYSTEM/FILEMGR/openwith.geo", openwith_geode, openwith_geode_size);
     Put("SYSTEM/FILEMGR/linktool.geo", linktool_geode, linktool_geode_size);

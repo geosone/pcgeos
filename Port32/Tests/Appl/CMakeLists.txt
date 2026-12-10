@@ -24,7 +24,7 @@ if(TARGET geode_draw)
                     EMBED ui motif hostvid vidmem styles text ruler color
                           spool math spline bitmap grobj impex ansic spell
                           draw gdtest pscript filestr eps compress pdf
-                          pdfdrv berkeley
+                          pdfdrv convert berkeley
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geodraw test_geodraw DISPLAY)
 endif()
@@ -35,7 +35,8 @@ if(TARGET geode_manager)
   geos_test_program(test_geomanager
                     EMBED ui motif hostvid vidmem styles text ruler color spool
                           math compress ansic shell
-                          manager gmtest foldered openwith linktool berkeley
+                          manager gmtest foldered openwith linktool cvttool
+                          berkeley
                           university tokenseed
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geomanager test_geomanager DISPLAY)

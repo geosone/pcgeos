@@ -56,6 +56,13 @@ geos_test_program(test_grobj EMBED ui ruler styles color text spline bitmap
                   grobj grobjobj berkeley vidmem)
 geos_add_test(library.grobj test_grobj)
 
+# the 1.X document conversion library (Library/Convert): 1.X VM files
+# made 2.0 ones in place, one made by the test and, where there are any,
+# real ones ($GEOS12_DOCS, never in the repository)
+geos_test_program(test_convert EMBED ui ruler styles color text spline bitmap
+                  grobj convert berkeley vidmem)
+geos_add_test(library.convert test_convert)
+
 # the chart library (Library/Chart): a ChartBody with its attribute
 # manager in a VM file, charts of every type made from chart data
 # blocks, drawn, updated, changed, selected, copied, saved

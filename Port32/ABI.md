@@ -11621,11 +11621,11 @@ assemble and has none. The ctest `app.geodraw` runs it (below).
   `GEOCALC_SHOT` does. The screens match the DOS16 reference (the
   ensemble target's GeoDraw under `geosrun.sh`) but for the width: at
   640 pixels the text tool bar wraps to a second row.
-- **Not yet:** the convert library (`Library/Convert`, "1.X Document
-  Converter"): `documentConvert.goc` loads it by its file name only to
-  open a GeoDraw 1.X document, which fails until it is ported; the
-  templates of the Design Assistant (`USERDATA/TEMPLATE`) are not in
-  the run tree.
+- **1.X documents:** `documentConvert.goc` loads the convert library
+  (13bx) by its file name to bring a 1.X document, which CvtTool has
+  made a 2.0 VM file, to the 2.0 format (`ConvertDrawDocument`).
+- **Not yet:** the templates of the Design Assistant
+  (`USERDATA/TEMPLATE`) are not in the run tree.
 
 ## 13bu. The native PDF printer (`Library/Trans/Graphics/Vector/PDF`, `Driver/Printer/PDF`)
 
@@ -11782,8 +11782,8 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   moniker is an optr in the tool library's static table, resolved with
   `GeodeResolveOptrAt` (kernel, `geodesC.c`, now exported).  The tool
   libraries are C: FolderEd and OpenWith (goc as in the 16-bit build),
-  Linktool (from asm: `linktool*.goc`); CvtTool needs the convert
-  library.  The drive
+  Linktool and CvtTool (from asm: `linktool*.goc`, `cvttool*.goc`;
+  CvtTool, "Upgrade 1.X Document", 13bx).  The drive
   tools build their gstring monikers byte by byte (the packed
   `GR_DRAW_BITMAP_OPTR` element).  The tree buffer's entries are named
   by offset (`TREE_ENTRY(tb, off)`); the drag regions are chunks of
@@ -11879,6 +11879,65 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   `GEOSRUN_MONITOR` mouse moves): the folder's content is the same
   pixel for pixel but for the RGB565 rounding of the original's 64K
   colours; the drives, the volume and the desktop around are the host's.
+
+## 13bx. 1.X documents: the convert library (`Library/Convert`) and CvtTool (`Library/FMTools/CvtTool`)
+
+The 1.X Document Converter (`convert.geo`) is in C beside the asm
+(`convert32.gp`, one C file per asm file). Its entries keep the order of
+`convert.gp`; their prototypes and numbers (`CONVERT_ENTRY_*`) are in
+`CInclude/Internal/convert.goh`, which GeoDraw's `documentConvert.goc`
+and CvtTool now share. A Port32 geode is loaded by its host file name,
+so `CONVERT_LIB_PATH` is `convert.geo` in SP_SYSTEM there.
+
+- **HostFS**: a file whose 200-byte header has the 1.X signature
+  (`'G'|0x80 'E' 'O'|0x80 'S'`, `GFTO_VM`) is a GEOS file of type
+  `GFT_OLD_VM` (`file.h`; the SDK's `GFT_LINK` is the same value),
+  as on DOS16: FEA_FILE_TYPE says so, FEA_NAME is the old header's
+  long name (at 32), a rename writes it there, and the data begin at
+  byte 0 (the converter reads the old header itself). Other attributes
+  are not there (ATTR_NOT_FOUND). GeoManager's `cmainFileOps` and the
+  kernel's `fileIO` take the name from `file.h`.
+- **ConvertVMFile**: as the asm: the new file a temporary one in the
+  same directory; its 2.0 attributes (token, creator, protocol,
+  release, notes, flags, type) from the old header in one
+  FEA_MULTIPLE; the 24-byte VMFileHeader; the blocks copied in 32K
+  pieces with the header moved by 184 bytes (`CVM_POS_ADJUST`); the
+  DB ids of 1.X (0x1111 ...) the ones of 2.0; `VMHO_mapExtra` the DB
+  map block; the old file deleted (made writable first) and the new
+  one given its name. The old `VMAO_PRESERVE_HANDLES` is 0x10 (the
+  asm record has a pad bit first). Added: a sanity check of the old
+  header's `lastHandle`. Memory from `MemAlloc`, not the C library
+  (the library imports no ansic).
+- **The rest** (`ConvertDrawDocument`, `ConvertGString`, the text,
+  GeoWrite, Scrapbook and GeoDex conversions) is ported by the 1.X
+  offsets of the asm structures (`OLD_*` in the sources). 1.X objects
+  are DOS16 LMem chunks: a chunk handle is moved by
+  `CONVERT_LMEM_DOS16_DELTA` and an unrelocated DOS16 handle
+  (`ConvertOldRelocHandle`) becomes a VM block by its resource index.
+  The asm's join sent with `MSG_GO_SET_LINE_END` is kept. The GString
+  conversion is table driven like the asm (one routine per 1.X
+  opcode, `convertGStringTables.goc`), with bounds checks the asm did
+  not have; a damaged string gives `GSCS_DAMAGED_GSTRING`. Graphics in
+  an old text transfer item are lost (as with
+  `TextFinishWithClipboardObject` of the port). The text library
+  exports `TextMapDefaultCharAttr` / `TextMapDefaultParaAttr` for it
+  (the asm got them by glue).
+- **CvtTool** ("Upgrade 1.X Document" in GeoManager's Utilities menu):
+  the selected files, folders recursively (FileEnum of `GFT_OLD_VM`),
+  converted one by one with a box that can stop it; an error box per
+  file that fails. The menu order of the tools is the directory order
+  of SYSTEM/FILEMGR, as on DOS.
+- **Test**: `library.convert` (`Port32/Tests/Library/test_convert.c`)
+  builds a 1.X VM file by hand (two blocks, a free one, a DB map; old
+  attributes) and checks the type, the conversion of a read-only file,
+  every attribute, the bytes of the new file, VMOpen, the block list
+  and its deletion, and that a converted file is refused. Its step 4
+  converts and opens every 1.X VM file of a real GeoWorks Ensemble 1.2
+  DOCUMENT tree (`$GEOS12_DOCS`, by default
+  `~/mars/.tmptest/geos12/inst/GEOWORKS/DOCUMENT`: 51 files, skipped
+  when absent; these files are never in the repository).
+  `app.geodraw` opens a converted 1.2 GeoDraw document
+  (`CLIP_ART/OFFICE.000`) in GeoDraw, which converts its graphics.
 
 ## 14. Open
 

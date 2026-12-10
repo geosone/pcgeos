@@ -1,0 +1,192 @@
+/***********************************************************************
+ * convertGeoWrite.goc -- convertGeoWrite.asm in C: a 1.X GeoWrite
+ * document converted: its page setup into a PageSetupInfo, its text
+ * (header, footer and the columns of every page) appended to 2.0 text
+ * objects with ConvertOldTextObject.
+ *
+ * The map block and the page blocks are 1.X LMem blocks of the file
+ * (DOS16 chunks, file chunk handles, unrelocated objects; convertInt.h):
+ * they are read at the offsets of convertGeoWrite.def below.
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Internal/convert.goh>
+#include "convertInt.h"
+#include <print.h>
+
+/* chunk handles of the map block (file ones) */
+#define GW12_PAGE_ARRAY_CHUNK		(22 + 4)
+#define GW12_DOCUMENT_DATA_CHUNK	(22 + 8)
+
+/* the chunk of the page content in a page block */
+#define GW12_PageContent		0x22
+
+/* GW12_ChunkArrayHeader */
+#define GW12_CAH_COUNT			0
+#define GW12_CAH_FIRST_ELEMENT		4
+
+/* GW12_PageArrayElement */
+#define GW12_PAE_VM_BLOCK		0
+#define GW12_PAGE_ARRAY_ELEMENT_SIZE	30
+
+/* GW12_WriteDocumentData: GW12_PageSetupAttributes first */
+#define GW12_PSA_OLD_PAGE_SIZE		0
+#define GW12_PSA_ORIENTATION		2
+#define GW12_PSA_NUM_COLUMNS		3
+#define GW12_PSA_COLUMN_SPACING		4
+#define GW12_PSA_RULE_WIDTH		5
+#define GW12_PSA_MARGINS_LEFT		10
+#define GW12_PSA_MARGINS_TOP		12
+#define GW12_PSA_MARGINS_RIGHT		14
+#define GW12_PSA_MARGINS_BOTTOM		16
+#define GW12_WDD_ATTRS			18
+#define GW12_WDD_EXTENDED_PAGE_WIDTH	31
+#define GW12_WDD_EXTENDED_PAGE_HEIGHT	33
+
+#define GW12_WDA_USES_EXTENDED_SIZE	0x4000
+#define GW12_PO_PORTRAIT		0
+#define GW12_PO_LANDSCAPE		1
+
+/* the 1.X objects (DOS16; Vis and VisComp are the same in 1.X and 2.0):
+ * MetaBase/VisBase, VisInstance, VisCompInstance */
+#define OLD_VIS_OFFSET			4
+#define OLD_VI_LINK_CHUNK		13	/* VI_link.LP_next.offset */
+#define OLD_VI_LINK_HANDLE		15	/* VI_link.LP_next.handle */
+#define OLD_VCI_FIRST_CHILD_CHUNK	17	/* VCI_comp.CP_firstChild */
+#define OLD_LP_IS_PARENT		1
+
+/* the Vis part of the 1.X object of file chunk ch in block mh */
+static byte *
+OldVisDeref(MemHandle mh, word ch)
+{
+    byte *p = ConvertOldDeref(mh, ch);
+
+    return p ? p + CvtGet16(p + OLD_VIS_OFFSET) : NULL;
+}
+
+/* points * 8 */
+static word
+convertPointsWord(word w)
+{
+    return (word) (w << 3);
+}
+
+/***********************************************************************
+ *		ConvertOldGeoWriteDocument
+ ***********************************************************************
+ * SYNOPSIS:	Convert a 1.X GeoWrite document.
+ * PASS:	file - VM file
+ *		map - the 1.2 map block
+ *		pageSetup - PageSetupInfo to fill in
+ *		params - the 2.0 text objects and their styles
+ * STRATEGY:	The page setup comes from the document data chunk of the
+ *		map block.  The pages are a 1.2 chunk array in the map
+ *		block; each page block has a content object whose first
+ *		child is the header, followed by the footer and the
+ *		columns (possibly in other blocks).  The header and the
+ *		footer are taken from the first page only.
+ ***********************************************************************/
+void _pascal _export
+ConvertOldGeoWriteDocument(VMFileHandle file, VMBlockHandle map,
+			   PageSetupInfo *pageSetup,
+			   ConvertOldGWParams *params)
+{
+    Boolean gotHeaderFooterFlag = FALSE;
+    MemHandle mapBlockMemHandle, vmMemHandle;
+    byte *dd, *pa, *vis;
+    word width, height, count, i, si, nextHandle;
+
+    /* lock the map block */
+    VMLock(file, map, &mapBlockMemHandle);
+    pageSetup->PSI_meta.VMC_next = 0;
+
+    /* ----------- get the page setup info ---------------- */
+
+    /* get the page size -- deal with the hack (there might be an
+     * extended page size, there might not be one) */
+    dd = ConvertOldDeref(mapBlockMemHandle, GW12_DOCUMENT_DATA_CHUNK);
+    if (CvtGet16(dd + GW12_WDD_ATTRS) & GW12_WDA_USES_EXTENDED_SIZE) {
+	width = CvtGet16(dd + GW12_WDD_EXTENDED_PAGE_WIDTH);
+	height = CvtGet16(dd + GW12_WDD_EXTENDED_PAGE_HEIGHT);
+    } else {
+	/* old style page size: bytes in units of 9 points */
+	width = dd[GW12_PSA_OLD_PAGE_SIZE] * 9;
+	height = dd[GW12_PSA_OLD_PAGE_SIZE + 1] * 9;
+    }
+    if (dd[GW12_PSA_ORIENTATION] != GW12_PO_PORTRAIT) {
+	word t = width;
+	width = height;
+	height = t;
+    }
+    pageSetup->PSI_page.XYS_width = width;
+    pageSetup->PSI_page.XYS_height = height;
+
+    if (dd[GW12_PSA_ORIENTATION] == GW12_PO_LANDSCAPE)
+	pageSetup->PSI_layout.PL_paper = PT_PAPER |
+	    (PO_LANDSCAPE << 3);	/* offset PLP_ORIENTATION */
+    else
+	pageSetup->PSI_layout.PL_paper = PT_PAPER | (PO_PORTRAIT << 3);
+
+    pageSetup->PSI_numColumns = dd[GW12_PSA_NUM_COLUMNS];
+    pageSetup->PSI_columnSpacing = convertPointsWord(dd[GW12_PSA_COLUMN_SPACING]);
+    pageSetup->PSI_ruleWidth = convertPointsWord(dd[GW12_PSA_RULE_WIDTH]);
+    pageSetup->PSI_leftMargin =
+	convertPointsWord(CvtGet16(dd + GW12_PSA_MARGINS_LEFT));
+    pageSetup->PSI_topMargin =
+	convertPointsWord(CvtGet16(dd + GW12_PSA_MARGINS_TOP));
+    pageSetup->PSI_rightMargin =
+	convertPointsWord(CvtGet16(dd + GW12_PSA_MARGINS_RIGHT));
+    pageSetup->PSI_bottomMargin =
+	convertPointsWord(CvtGet16(dd + GW12_PSA_MARGINS_BOTTOM));
+
+    /* ------------- get the text -------------------- */
+
+    /* there is an array of pages using the 1.2 chunk array mechanism */
+    pa = ConvertOldDeref(mapBlockMemHandle, GW12_PAGE_ARRAY_CHUNK);
+    count = CvtGet16(pa + GW12_CAH_COUNT);
+
+    for (i = 0; i < count; i++) {
+	pa = ConvertOldDeref(mapBlockMemHandle, GW12_PAGE_ARRAY_CHUNK) +
+	     GW12_CAH_FIRST_ELEMENT + i * GW12_PAGE_ARRAY_ELEMENT_SIZE;
+	VMLock(file, CvtGet16(pa + GW12_PAE_VM_BLOCK), &vmMemHandle);
+
+	/* luckily Vis and VisComp are the same in 1.X and 2.0 */
+	vis = OldVisDeref(vmMemHandle, GW12_PageContent);
+	si = CvtGet16(vis + OLD_VCI_FIRST_CHILD_CHUNK);	/* header */
+
+	/* if this is the first page then copy text from the header and
+	 * footer */
+	if (!gotHeaderFooterFlag)
+	    ConvertOldTextObject(ConstructOptr(vmMemHandle,
+					       ConvertOldChunk(si)),
+				 params->COGWP_headerObj,
+				 params->COGWP_headerStyle, file);
+
+	vis = OldVisDeref(vmMemHandle, si);
+	si = CvtGet16(vis + OLD_VI_LINK_CHUNK);			/* footer */
+	if (!gotHeaderFooterFlag)
+	    ConvertOldTextObject(ConstructOptr(vmMemHandle,
+					       ConvertOldChunk(si)),
+				 params->COGWP_footerObj,
+				 params->COGWP_footerStyle, file);
+	gotHeaderFooterFlag = TRUE;
+
+	/* get the main text: the siblings after the footer, up to the
+	 * link back to the parent */
+	for (;;) {
+	    vis = OldVisDeref(vmMemHandle, si);
+	    nextHandle = CvtGet16(vis + OLD_VI_LINK_HANDLE);
+	    si = CvtGet16(vis + OLD_VI_LINK_CHUNK);
+	    VMUnlock(vmMemHandle);			/* unlock old */
+	    if (si & OLD_LP_IS_PARENT)
+		break;
+	    VMLock(file, ConvertOldRelocToVMBlock(nextHandle),
+		   &vmMemHandle);			/* the column */
+	    ConvertOldTextObject(ConstructOptr(vmMemHandle,
+					       ConvertOldChunk(si)),
+				 params->COGWP_mainObj,
+				 params->COGWP_mainStyle, file);
+	}
+    }
+
+    VMUnlock(mapBlockMemHandle);
+}

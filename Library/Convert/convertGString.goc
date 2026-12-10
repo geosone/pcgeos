@@ -1,0 +1,1441 @@
+/***********************************************************************
+ * convertGString.goc -- convertGString.asm in C: a VM-based 1.X
+ * graphics string played into a new 2.0 (HugeArray) graphics string.
+ *
+ * The 1.X string is a chain of VM blocks of the converted file.  Each
+ * block starts with a 4-byte header: the VM handle of the next block
+ * (0 in the last) and the offset just past the last element; the
+ * elements follow, an opcode byte and its data.  An element never
+ * crosses a block, except a complex bitmap, whose slices may be in the
+ * next blocks.  The blocks are raw DOS16 bytes: every field is read
+ * little endian at the offsets of the .def files (convertGString.def,
+ * Include/graphics.def), never through a C structure.
+ *
+ * Unsupported, as in the asm: embedded graphics and tab leaders in
+ * text fields, gstring parameters, arcs and rounded rectangles.
+ *
+ * The asm passed the arguments of the kernel routines in registers and
+ * called them through KernRoutTable (CallKernel).  Here the element
+ * routines fill a GSRegs the same way, and CallKernel turns it into
+ * the arguments of the C routine of KernRoutTable.
+ ***********************************************************************/
+#include <geos.h>
+#include <heap.h>
+#include <vm.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <font.h>
+#include <ec.h>
+@include <Internal/convert.goh>
+#include "convertInt.h"
+
+/* 1.X opcodes the element routines test (convertGString.def) */
+#define GR12X_COMMENT		1
+#define GR12X_DRAW_HLINE	17
+#define GR12X_DRAW_HLINE_TO	18
+#define GR12X_DRAW_VLINE_TO	20
+#define GR12X_DRAW_BITMAP_CP	26
+#define GR12X_DRAW_CHAR_CP	30
+#define GR12X_DRAW_TEXT_CP	32
+#define GR12X_DRAW_POLYLINE	35
+#define GR12X_DRAW_POLYGON	39
+
+/* the header of a 1.X gstring block */
+#define GSB_NEXT		0	/* VM handle of the next block */
+#define GSB_END			2	/* offset past the last element */
+#define GSB_DATA		4
+
+/* Bitmap (graphics.def): its B_type */
+#define BM_TYPE			5
+#define BM_SIZE			6
+
+/* OldTransMatrix (convertGString.def) */
+#define OTM_SIZE		24
+
+/* OldTextAttr (convertGString.def) */
+#define OTA_COLOR_FLAG		0
+#define OTA_COLOR		1	/* RGBValue: red, green, blue */
+#define OTA_MASK		4
+#define OTA_MAP_MODE		5
+#define OTA_STYLE_SET		6
+#define OTA_STYLE_CLEAR		7
+#define OTA_MODE_SET		8
+#define OTA_MODE_CLEAR		9
+#define OTA_SPACE_PAD		10	/* WBFixed */
+#define OTA_FONT		13
+#define OTA_SIZE		15	/* WBFixed */
+#define OTA_TRACK_KERN		18
+#define OTA_STRUCT_SIZE		20
+
+/* OldTFStyleRun */
+#define OTFSR_COUNT		0
+#define OTFSR_ATTR		2
+#define OTFSR_SIZE		(2 + OTA_STRUCT_SIZE)
+
+/* OldGDF_saved: OldFieldInfo (13 bytes), OTab (4 bytes, convertText.def),
+ * then the words below (OGDFS_lineJust is a byte) */
+#define OFI_POSITION		5
+#define OGDFS_FIELD		0
+#define OGDFS_AREA_LEFT		17
+#define OGDFS_ADJUSTMENT	19
+#define OGDFS_LINE_JUST		21
+#define OGDFS_TEXT_LEFT		22
+#define OGDFS_Y_POS		24
+#define OGDFS_BASE_LINE		26
+#define OGDFS_SIZE		28
+
+/* the state of a conversion (the asm's GSFrame) */
+typedef struct {
+    GSConvertOptions	GSF_options;
+    VMFileHandle	GSF_sourceVMfile;
+    GStateHandle	GSF_targetGString;
+    VMBlockHandle	GSF_thisVMblock;
+    MemHandle		GSF_memVMblock;		/* 0 if none is locked */
+    byte		*GSF_block;		/* the locked block (ds) */
+    dword		GSF_blockSize;
+    word		GSF_si;			/* offset in it (si) */
+    word		GSF_sliceStart;		/* start of last bitmap slice */
+    byte		GSF_kernRoutine;	/* GSKernRout */
+    GSConvertStatus	GSF_errorCode;
+    word		GSF_dataSize;
+    word		GSF_styleRunPtr;	/* first run of a text field */
+    word		GSF_styleRunEnd;	/* past its last run */
+    word		GSF_textPtr;		/* its text */
+} GSFrame;
+
+/* the registers the asm loaded for a kernel routine: ax..dx, ds:si
+ * (ptr) and the bitmap callback (dx:cx) */
+typedef struct {
+    word		ax, bx, cx, dx;
+    const void		*ptr;
+    Bitmap		*(*cb)(Bitmap *bm);
+} GSRegs;
+
+#define LOB(w)	((byte) (w))
+#define HIB(w)	((byte) ((w) >> 8))
+
+/* the frame of the bitmap being drawn, for PEBitmapCB (the asm kept
+ * its frame pointer in the slice's size word) */
+static GSFrame *bitmapFrame;
+
+/***********************************************************************
+ *		GSPtr
+ ***********************************************************************
+ * The current position in the locked block (ds:si).
+ */
+static const byte *GSPtr(GSFrame *gsf)
+{
+    return gsf->GSF_block + gsf->GSF_si;
+}
+
+/***********************************************************************
+ *		GSNeed
+ ***********************************************************************
+ * TRUE (and GSCS_DAMAGED_GSTRING) if n bytes at the current position
+ * are not all in the block.  Not in the asm, which read on.
+ */
+static Boolean GSNeed(GSFrame *gsf, dword n)
+{
+    if ((dword) gsf->GSF_si + n <= gsf->GSF_blockSize)
+	return FALSE;
+    gsf->GSF_errorCode = GSCS_DAMAGED_GSTRING;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GSLockBlock
+ ***********************************************************************
+ * Locks block of the 1.X string and points past its header.  TRUE (and
+ * GSCS_DAMAGED_GSTRING) if the header does not fit the block.
+ */
+static Boolean GSLockBlock(GSFrame *gsf, VMBlockHandle block)
+{
+    MemHandle mh;
+
+    gsf->GSF_thisVMblock = block;
+    gsf->GSF_block = VMLock(gsf->GSF_sourceVMfile, block, &mh);
+    gsf->GSF_memVMblock = mh;
+    gsf->GSF_blockSize = MemGetInfo(mh, MGIT_SIZE);
+    gsf->GSF_si = GSB_DATA;
+    if (gsf->GSF_blockSize >= GSB_DATA &&
+	CvtGet16(gsf->GSF_block + GSB_END) <= gsf->GSF_blockSize)
+	return FALSE;
+    gsf->GSF_errorCode = GSCS_DAMAGED_GSTRING;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GSReleaseBlock
+ ***********************************************************************
+ * Done with the current block: freed with GSCO_FREE_ORIG_GSTRING, else
+ * unlocked.  Returns its link to the next block.
+ */
+static VMBlockHandle GSReleaseBlock(GSFrame *gsf)
+{
+    VMBlockHandle next = CvtGet16(gsf->GSF_block + GSB_NEXT);
+
+    VMUnlock(gsf->GSF_memVMblock);
+    if (gsf->GSF_options & GSCO_FREE_ORIG_GSTRING)
+	VMFree(gsf->GSF_sourceVMfile, gsf->GSF_thisVMblock);
+    gsf->GSF_memVMblock = 0;
+    gsf->GSF_block = NULL;
+    gsf->GSF_blockSize = 0;
+    return next;
+}
+
+/***********************************************************************
+ *		CallKernel
+ ***********************************************************************
+ * Calls the kernel routine of the element (GSF_kernRoutine) with the
+ * arguments the asm passed in registers (r), as the 2.0 asm routine
+ * took them.
+ */
+static void CallKernel(GSFrame *gsf, const GSRegs *r)
+{
+    GStateHandle gs = gsf->GSF_targetGString;
+    sword ax = (sword) r->ax, bx = (sword) r->bx;
+    sword cx = (sword) r->cx, dx = (sword) r->dx;
+
+    switch (gsf->GSF_kernRoutine) {
+    case KR_END_GSTRING:
+	(void) GrEndGString(gs);
+	break;
+    case KR_COMMENT:				/* ds:si data, cx size */
+	GrComment(gs, r->ptr, r->cx);
+	break;
+    case KR_NULL_OP:
+	/* the asm called GrComment, with whatever cx held, for this
+	 * element without data: a null op is meant */
+	GrNullOp(gs);
+	break;
+    case KR_ESCAPE:				/* ax code, cx size */
+	GrEscape(gs, r->ax, r->ptr, r->cx);
+	break;
+    case KR_SAVE_STATE:
+	GrSaveState(gs);
+	break;
+    case KR_RESTORE_STATE:
+	GrRestoreState(gs);
+	break;
+    case KR_NEW_PAGE:				/* al PageEndCommand */
+	GrNewPage(gs, LOB(r->ax));
+	break;
+    case KR_APPLY_ROTATION:			/* dx.cx angle */
+	GrApplyRotation(gs, ((dword) r->dx << 16) | r->cx);
+	break;
+    case KR_APPLY_SCALE:			/* dx.cx x, bx.ax y */
+	GrApplyScale(gs, ((dword) r->dx << 16) | r->cx,
+		     ((dword) r->bx << 16) | r->ax);
+	break;
+    case KR_APPLY_TRANSLATION:
+	GrApplyTranslation(gs, ((dword) r->dx << 16) | r->cx,
+			   ((dword) r->bx << 16) | r->ax);
+	break;
+    case KR_SET_TRANSFORM:			/* ds:si TransMatrix */
+	GrSetTransform(gs, r->ptr);
+	break;
+    case KR_APPLY_TRANSFORM:
+	GrApplyTransform(gs, r->ptr);
+	break;
+    case KR_SET_NULL_TRANSFORM:
+	GrSetNullTransform(gs);
+	break;
+    case KR_DRAW_LINE:				/* (ax, bx) - (cx, dx) */
+	GrDrawLine(gs, ax, bx, cx, dx);
+	break;
+    case KR_DRAW_LINE_TO:			/* (cx, dx) */
+	GrDrawLineTo(gs, cx, dx);
+	break;
+    case KR_DRAW_RECT:
+	GrDrawRect(gs, ax, bx, cx, dx);
+	break;
+    case KR_DRAW_RECT_TO:
+	GrDrawRectTo(gs, cx, dx);
+	break;
+    case KR_DRAW_HLINE:				/* ax x1, bx y, cx x2 */
+	GrDrawHLine(gs, ax, bx, cx);
+	break;
+    case KR_DRAW_HLINE_TO:			/* cx x2 */
+	GrDrawHLineTo(gs, cx);
+	break;
+    case KR_DRAW_VLINE:				/* ax x, bx y1, dx y2 */
+	GrDrawVLine(gs, ax, bx, dx);
+	break;
+    case KR_DRAW_VLINE_TO:			/* dx y2 */
+	GrDrawVLineTo(gs, dx);
+	break;
+    case KR_DRAW_POINT:				/* (ax, bx) */
+	GrDrawPoint(gs, ax, bx);
+	break;
+    case KR_DRAW_POINT_AT_CP:
+	GrDrawPointAtCP(gs);
+	break;
+    case KR_DRAW_BITMAP:			/* (ax, bx), ds:si */
+	GrDrawBitmap(gs, ax, bx, r->ptr, r->cb);
+	break;
+    case KR_DRAW_BITMAP_AT_CP:
+	GrDrawBitmapAtCP(gs, r->ptr, r->cb);
+	break;
+    case KR_DRAW_CHAR:				/* (ax, bx), dl char */
+	GrDrawChar(gs, ax, bx, LOB(r->dx));
+	break;
+    case KR_DRAW_CHAR_AT_CP:
+	GrDrawCharAtCP(gs, LOB(r->dx));
+	break;
+    case KR_DRAW_TEXT:				/* (ax, bx), ds:si, cx */
+	GrDrawText(gs, ax, bx, r->ptr, r->cx);
+	break;
+    case KR_DRAW_TEXT_AT_CP:
+	GrDrawTextAtCP(gs, r->ptr, r->cx);
+	break;
+    case KR_DRAW_POLYLINE:			/* ds:si points, cx count */
+	GrDrawPolyline(gs, r->ptr, r->cx);
+	break;
+    case KR_DRAW_ELLIPSE:
+	GrDrawEllipse(gs, ax, bx, cx, dx);
+	break;
+    case KR_DRAW_SPLINE:
+	GrDrawSpline(gs, r->ptr, r->cx);
+	break;
+    case KR_DRAW_POLYGON:
+	GrDrawPolygon(gs, r->ptr, r->cx);
+	break;
+    case KR_FILL_RECT:
+	GrFillRect(gs, ax, bx, cx, dx);
+	break;
+    case KR_FILL_RECT_TO:
+	GrFillRectTo(gs, cx, dx);
+	break;
+    case KR_FILL_POLYGON:			/* al RegionFillRule */
+	GrFillPolygon(gs, LOB(r->ax), r->ptr, r->cx);
+	break;
+    case KR_FILL_ELLIPSE:
+	GrFillEllipse(gs, ax, bx, cx, dx);
+	break;
+    case KR_SET_MIX_MODE:			/* al */
+	GrSetMixMode(gs, LOB(r->ax));
+	break;
+    case KR_REL_MOVE_TO:
+	/* PEOneCoord loads ax = x, bx = y, as 1.X GrRelMoveTo took them;
+	 * the 2.0 routine takes WWFixed dx.cx and bx.ax, which the asm
+	 * left as they were.  The integer displacement is meant. */
+	GrRelMoveTo(gs, (dword) r->ax << 16, (dword) r->bx << 16);
+	break;
+    case KR_MOVE_TO:				/* (ax, bx) */
+	GrMoveTo(gs, ax, bx);
+	break;
+    case KR_SET_LINE_COLOR:			/* ah flag, al, bl, bh */
+	GrSetLineColor(gs, HIB(r->ax), LOB(r->ax), LOB(r->bx), HIB(r->bx));
+	break;
+    case KR_SET_LINE_MASK:			/* al, SDM_CUSTOM: ds:si */
+	if (LOB(r->ax) == SDM_CUSTOM)
+	    GrSetLineMaskCustom(gs, r->ptr);
+	else
+	    GrSetLineMaskSys(gs, LOB(r->ax));
+	break;
+    case KR_SET_LINE_COLOR_MAP:			/* al */
+	GrSetLineColorMap(gs, LOB(r->ax));
+	break;
+    case KR_SET_LINE_WIDTH:			/* dx.ax */
+	GrSetLineWidth(gs, ((dword) r->dx << 16) | r->ax);
+	break;
+    case KR_SET_LINE_JOIN:			/* al */
+	GrSetLineJoin(gs, LOB(r->ax));
+	break;
+    case KR_SET_LINE_END:
+	GrSetLineEnd(gs, LOB(r->ax));
+	break;
+    case KR_SET_LINE_ATTR:			/* ds:si LineAttr */
+	GrSetLineAttr(gs, r->ptr);
+	break;
+    case KR_SET_MITER_LIMIT:			/* bx.ax */
+	GrSetMiterLimit(gs, ((dword) r->bx << 16) | r->ax);
+	break;
+    case KR_SET_LINE_STYLE:			/* al style, bl skip */
+	GrSetLineStyle(gs, LOB(r->ax), LOB(r->bx), r->ptr, HIB(r->ax));
+	break;
+    case KR_SET_AREA_COLOR:
+	GrSetAreaColor(gs, HIB(r->ax), LOB(r->ax), LOB(r->bx), HIB(r->bx));
+	break;
+    case KR_SET_AREA_MASK:
+	if (LOB(r->ax) == SDM_CUSTOM)
+	    GrSetAreaMaskCustom(gs, r->ptr);
+	else
+	    GrSetAreaMaskSys(gs, LOB(r->ax));
+	break;
+    case KR_SET_AREA_COLOR_MAP:
+	GrSetAreaColorMap(gs, LOB(r->ax));
+	break;
+    case KR_SET_AREA_ATTR:			/* ds:si AreaAttr */
+	GrSetAreaAttr(gs, r->ptr);
+	break;
+    case KR_SET_TEXT_COLOR:
+	GrSetTextColor(gs, HIB(r->ax), LOB(r->ax), LOB(r->bx), HIB(r->bx));
+	break;
+    case KR_SET_TEXT_MASK:
+	if (LOB(r->ax) == SDM_CUSTOM)
+	    GrSetTextMaskCustom(gs, r->ptr);
+	else
+	    GrSetTextMaskSys(gs, LOB(r->ax));
+	break;
+    case KR_SET_TEXT_COLOR_MAP:
+	GrSetTextColorMap(gs, LOB(r->ax));
+	break;
+    case KR_SET_TEXT_STYLE:			/* al set, ah clear */
+	GrSetTextStyle(gs, LOB(r->ax), HIB(r->ax));
+	break;
+    case KR_SET_TEXT_MODE:
+	GrSetTextMode(gs, LOB(r->ax), HIB(r->ax));
+	break;
+    case KR_SET_TEXT_SPACE_PAD:			/* dx.bl */
+	GrSetTextSpacePad(gs, ((dword) r->dx << 16) |
+			  ((dword) LOB(r->bx) << 8));
+	break;
+    case KR_SET_TEXT_ATTR:			/* ds:si TextAttr */
+	GrSetTextAttr(gs, r->ptr);
+	break;
+    case KR_SET_FONT:				/* cx font, dx.ah size */
+	GrSetFont(gs, r->cx, ((dword) r->dx << 16) |
+		  ((dword) HIB(r->ax) << 8));
+	break;
+    case KR_SET_GSTRING_BOUNDS:
+	/* PENoArgs: the asm passed whatever the registers held as the
+	 * bounds; writing bounds made up so is left out */
+	break;
+    case KR_CREATE_PALETTE:
+	(void) GrCreatePalette(gs);
+	break;
+    case KR_DESTROY_PALETTE:
+	GrDestroyPalette(gs);
+	break;
+    case KR_SET_PALETTE_ENTRY:			/* ah index, al, bl, bh */
+	/* PEWordAttr loads only ax: bx is still opcode * 2, as the asm
+	 * passed it */
+	GrSetPaletteEntry(gs, HIB(r->ax), LOB(r->ax), LOB(r->bx),
+			  HIB(r->bx));
+	break;
+    case KR_SET_PALETTE:
+	/* the asm passed a buffer (dx:si) and count (cx) that the
+	 * element does not have; left out */
+	break;
+    case KR_SET_TRACK_KERN:			/* ax */
+	GrSetTrackKern(gs, r->ax);
+	break;
+    case KR_INIT_DEFAULT_TRANSFORM:
+	GrInitDefaultTransform(gs);
+	break;
+    case KR_SET_DEFAULT_TRANSFORM:
+	GrSetDefaultTransform(gs);
+	break;
+    case KR_SET_CLIP_RECT:			/* PEClipRect calls none */
+    case KR_SET_WIN_CLIP_RECT:
+    case KR_DRAW_TEXT_FIELD:			/* PETextField calls it */
+    default:
+	break;
+    }
+}
+
+/***********************************************************************
+ *		PEEndString
+ ***********************************************************************
+ * GR_END_STRING: ends the new string and frees or unlocks the last
+ * block.  Always TRUE (done); a link in the last block is not followed
+ * (background bitmap files have a bad one there).
+ */
+static Boolean PEEndString(GSFrame *gsf, const GSRegs *r)
+{
+    CallKernel(gsf, r);
+    (void) GSReleaseBlock(gsf);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PENoArgs
+ ***********************************************************************
+ * Elements without data: GrSaveState, GrRestoreState, GrNewPage,
+ * GrSetNullTransform, GrDrawPointAtCP, GrNullOp, GrSetGStringBounds,
+ * GrInitDefaultTransform, GrSetDefaultTransform.
+ */
+static Boolean PENoArgs(GSFrame *gsf, const GSRegs *r)
+{
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEError
+ ***********************************************************************
+ * An element the converter does not support (arcs, rounded
+ * rectangles).  The EC asm died here (CONVERT_GSTRING_ELEMENT_NOT_-
+ * SUPPORTED); both versions return GSCS_UNSUPPORTED_OPCODE now.
+ */
+static Boolean PEError(GSFrame *gsf)
+{
+    gsf->GSF_errorCode = GSCS_UNSUPPORTED_OPCODE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PEOneCoord
+ ***********************************************************************
+ * One coordinate in ax, bx: GrDrawPoint, GrMoveTo, GrRelMoveTo.
+ */
+static Boolean PEOneCoord(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 4))
+	return TRUE;
+    r->ax = CvtGet16(p);
+    r->bx = CvtGet16(p + 2);
+    gsf->GSF_si += 4;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEOneCoordTo
+ ***********************************************************************
+ * One coordinate in cx, dx, for the "To" routines: GrDrawLineTo,
+ * GrDrawRectTo, GrFillRectTo.
+ */
+static Boolean PEOneCoordTo(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 4))
+	return TRUE;
+    r->cx = CvtGet16(p);
+    r->dx = CvtGet16(p + 2);
+    gsf->GSF_si += 4;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PETwoCoords
+ ***********************************************************************
+ * Two coordinates in ax, bx, cx, dx: GrDrawLine, GrDrawRect,
+ * GrFillRect, GrDrawEllipse, GrFillEllipse.
+ */
+static Boolean PETwoCoords(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 8))
+	return TRUE;
+    r->ax = CvtGet16(p);
+    r->bx = CvtGet16(p + 2);
+    r->cx = CvtGet16(p + 4);
+    r->dx = CvtGet16(p + 6);
+    gsf->GSF_si += 8;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEByteAttr
+ ***********************************************************************
+ * A byte attribute in al (ah 0, so a color index has CF_INDEX):
+ * GrSetMixMode, line end and join, the color maps, the system masks,
+ * the index colors.
+ */
+static Boolean PEByteAttr(GSFrame *gsf, GSRegs *r)
+{
+    if (GSNeed(gsf, 1))
+	return TRUE;
+    r->ax = *GSPtr(gsf);
+    gsf->GSF_si += 1;
+    r->ptr = GSPtr(gsf);	/* (ds:si, for a mask of SDM_CUSTOM) */
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEWordAttr
+ ***********************************************************************
+ * A word attribute in ax: GrSetTextStyle, GrSetTextMode,
+ * GrSetTrackKern and the palette elements.
+ */
+static Boolean PEWordAttr(GSFrame *gsf, GSRegs *r)
+{
+    if (GSNeed(gsf, 2))
+	return TRUE;
+    r->ax = CvtGet16(GSPtr(gsf));
+    gsf->GSF_si += 2;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PELineWidth
+ ***********************************************************************
+ * An integer line width, made WWFixed (dx.ax): GrSetLineWidth (line
+ * and border width).
+ */
+static Boolean PELineWidth(GSFrame *gsf, GSRegs *r)
+{
+    if (GSNeed(gsf, 2))
+	return TRUE;
+    r->dx = CvtGet16(GSPtr(gsf));
+    r->ax = 0;
+    gsf->GSF_si += 2;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PELineStyle
+ ***********************************************************************
+ * GR_SET_LINE_STYLE: the style byte, then the skip distance.
+ */
+static Boolean PELineStyle(GSFrame *gsf)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 2))
+	return TRUE;
+    gsf->GSF_si += 2;
+    GrSetLineStyle(gsf->GSF_targetGString, p[0], p[1], NULL, 0);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PE3ByteAttr
+ ***********************************************************************
+ * An RGB color: GrSetLineColor, GrSetAreaColor, GrSetTextColor.
+ */
+static Boolean PE3ByteAttr(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 3))
+	return TRUE;
+    r->ax = (word) (p[0] | (CF_RGB << 8));	/* al R, ah CF_RGB */
+    r->bx = CvtGet16(p + 1);			/* bl G, bh B */
+    gsf->GSF_si += 3;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PESpacePad
+ ***********************************************************************
+ * GR_SET_TEXT_SPACE_PAD: a WBFixed (fraction byte, integer word).
+ */
+static Boolean PESpacePad(GSFrame *gsf)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 3))
+	return TRUE;
+    gsf->GSF_si += 3;
+    GrSetTextSpacePad(gsf->GSF_targetGString,
+		      ((dword) CvtGet16(p + 1) << 16) | ((dword) p[0] << 8));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEDWordAttr
+ ***********************************************************************
+ * A WWFixed in bx.ax: GrSetMiterLimit.
+ */
+static Boolean PEDWordAttr(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 4))
+	return TRUE;
+    r->ax = CvtGet16(p);
+    r->bx = CvtGet16(p + 2);
+    gsf->GSF_si += 4;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PESetFont
+ ***********************************************************************
+ * GR_SET_FONT: the point size (WBFixed), then the FontID.
+ */
+static Boolean PESetFont(GSFrame *gsf)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 5))
+	return TRUE;
+    gsf->GSF_si += 5;
+    GrSetFont(gsf->GSF_targetGString, CvtGet16(p + 3),
+	      ((dword) CvtGet16(p + 1) << 16) | ((dword) p[0] << 8));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEDrawChar
+ ***********************************************************************
+ * GR_DRAW_CHAR (char, x, y) and GR_DRAW_CHAR_CP (char).
+ */
+static Boolean PEDrawChar(GSFrame *gsf, GSRegs *r, byte opcode)
+{
+    const byte *p = GSPtr(gsf);
+    word size = (opcode == GR12X_DRAW_CHAR_CP) ? 1 : 5;
+
+    if (GSNeed(gsf, size))
+	return TRUE;
+    r->dx = p[0];
+    if (opcode != GR12X_DRAW_CHAR_CP) {
+	r->ax = CvtGet16(p + 1);
+	r->bx = CvtGet16(p + 3);
+    }
+    gsf->GSF_si += size;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PETMatrix
+ ***********************************************************************
+ * GR_SET_TRANSFORM, GR_APPLY_TRANSFORM: an OldTransMatrix, six WWFixed;
+ * the translations become DWFixed.
+ */
+static Boolean PETMatrix(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+    TransMatrix tm;
+
+    if (GSNeed(gsf, OTM_SIZE))
+	return TRUE;
+    tm.TM_e11.WWF_frac = CvtGet16(p + 0);
+    tm.TM_e11.WWF_int = (sword) CvtGet16(p + 2);
+    tm.TM_e12.WWF_frac = CvtGet16(p + 4);
+    tm.TM_e12.WWF_int = (sword) CvtGet16(p + 6);
+    tm.TM_e21.WWF_frac = CvtGet16(p + 8);
+    tm.TM_e21.WWF_int = (sword) CvtGet16(p + 10);
+    tm.TM_e22.WWF_frac = CvtGet16(p + 12);
+    tm.TM_e22.WWF_int = (sword) CvtGet16(p + 14);
+    tm.TM_e31.DWF_frac = CvtGet16(p + 16);
+    tm.TM_e31.DWF_int = (sword) CvtGet16(p + 18);	/* (cwd) */
+    tm.TM_e32.DWF_frac = CvtGet16(p + 20);
+    tm.TM_e32.DWF_int = (sword) CvtGet16(p + 22);
+    gsf->GSF_si += OTM_SIZE;
+    r->ptr = &tm;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEClipRect
+ ***********************************************************************
+ * GR_SET_CLIP_RECT, GR_SET_DOC_CLIP_RECT: skipped (jim 3/5/93: the
+ * clip rectangles were only used by the text object, which did not
+ * need them, and their conversion had bugs).
+ */
+static Boolean PEClipRect(GSFrame *gsf)
+{
+    if (GSNeed(gsf, 10))
+	return TRUE;
+    gsf->GSF_si += 10;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEDrawText
+ ***********************************************************************
+ * GR_DRAW_TEXT (x, y, count, text) and GR_DRAW_TEXT_CP (count, text).
+ */
+static Boolean PEDrawText(GSFrame *gsf, GSRegs *r, byte opcode)
+{
+    const byte *p = GSPtr(gsf);
+    word size = (opcode == GR12X_DRAW_TEXT_CP) ? 2 : 6;
+
+    if (GSNeed(gsf, size))
+	return TRUE;
+    if (opcode == GR12X_DRAW_TEXT_CP)
+	r->cx = CvtGet16(p);
+    else {
+	r->ax = CvtGet16(p);
+	r->bx = CvtGet16(p + 2);
+	r->cx = CvtGet16(p + 4);
+    }
+    gsf->GSF_si += size;
+    if (GSNeed(gsf, r->cx))
+	return TRUE;
+    r->ptr = GSPtr(gsf);
+    CallKernel(gsf, r);
+    gsf->GSF_si += r->cx;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEDrawHalfLine
+ ***********************************************************************
+ * Horizontal and vertical lines: GR_DRAW_HLINE (x1, y, x2),
+ * GR_DRAW_VLINE (x, y1, y2), GR_DRAW_HLINE_TO (x2), GR_DRAW_VLINE_TO
+ * (y2).
+ */
+static Boolean PEDrawHalfLine(GSFrame *gsf, GSRegs *r, byte opcode)
+{
+    const byte *p = GSPtr(gsf);
+    Boolean to = (Boolean) (opcode == GR12X_DRAW_VLINE_TO ||
+			    opcode == GR12X_DRAW_HLINE_TO);
+    word size = to ? 2 : 6;
+
+    if (GSNeed(gsf, size))
+	return TRUE;
+    if (to)
+	r->cx = CvtGet16(p);
+    else {
+	r->ax = CvtGet16(p);
+	r->bx = CvtGet16(p + 2);
+	r->cx = CvtGet16(p + 4);
+    }
+    if (opcode != GR12X_DRAW_HLINE && opcode != GR12X_DRAW_HLINE_TO)
+	r->dx = r->cx;				/* vertical: in dx */
+    gsf->GSF_si += size;
+    CallKernel(gsf, r);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEPolyCoord
+ ***********************************************************************
+ * A list of points: GR_DRAW_POLYLINE, GR_DRAW_POLYGON (count, points),
+ * GR_DRAW_SPLINE, GR_FILL_POLYGON (a flag byte first: the fill rule).
+ * No points: nothing is drawn.
+ */
+static Boolean PEPolyCoord(GSFrame *gsf, GSRegs *r, byte opcode)
+{
+    const byte *p;
+    Point *pts;
+    MemHandle mh;
+    word i, n;
+
+    if (opcode != GR12X_DRAW_POLYLINE && opcode != GR12X_DRAW_POLYGON) {
+	if (GSNeed(gsf, 1))
+	    return TRUE;
+	r->ax = *GSPtr(gsf);			/* the flag, in al */
+	gsf->GSF_si += 1;
+    }
+    if (GSNeed(gsf, 2))
+	return TRUE;
+    n = CvtGet16(GSPtr(gsf));
+    gsf->GSF_si += 2;
+    if (!n)
+	return FALSE;
+    if (GSNeed(gsf, (dword) n * 4))
+	return TRUE;
+    mh = MemAlloc((word) (n * sizeof(Point)), HF_DYNAMIC, HAF_STANDARD_LOCK);
+    if (!mh) {
+	gsf->GSF_errorCode = GSCS_DAMAGED_GSTRING;
+	return TRUE;
+    }
+    pts = MemDeref(mh);
+    p = GSPtr(gsf);
+    for (i = 0; i < n; i++) {
+	pts[i].P_x = (sword) CvtGet16(p + 4 * i);
+	pts[i].P_y = (sword) CvtGet16(p + 4 * i + 2);
+    }
+    r->cx = n;
+    r->ptr = pts;
+    CallKernel(gsf, r);
+    MemFree(mh);
+    gsf->GSF_si += (word) (n * 4);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PERotate
+ ***********************************************************************
+ * GR_APPLY_ROTATION: the angle, a WWFixed in dx.cx.
+ */
+static Boolean PERotate(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 4))
+	return TRUE;
+    r->cx = CvtGet16(p);
+    r->dx = CvtGet16(p + 2);
+    CallKernel(gsf, r);
+    gsf->GSF_si += 4;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PETransScale
+ ***********************************************************************
+ * GR_APPLY_SCALE, GR_APPLY_TRANSLATION: x (dx.cx) and y (bx.ax), both
+ * WWFixed.
+ */
+static Boolean PETransScale(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+
+    if (GSNeed(gsf, 8))
+	return TRUE;
+    r->cx = CvtGet16(p);
+    r->dx = CvtGet16(p + 2);
+    r->ax = CvtGet16(p + 4);
+    r->bx = CvtGet16(p + 6);
+    CallKernel(gsf, r);
+    gsf->GSF_si += 8;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEComment
+ ***********************************************************************
+ * GR_COMMENT (size, data) and GR_ESCAPE (code, size, data).
+ */
+static Boolean PEComment(GSFrame *gsf, GSRegs *r, byte opcode)
+{
+    const byte *p = GSPtr(gsf);
+    word size = (opcode == GR12X_COMMENT) ? 2 : 4;
+
+    if (GSNeed(gsf, size))
+	return TRUE;
+    if (opcode == GR12X_COMMENT)
+	r->cx = CvtGet16(p);
+    else {
+	r->ax = CvtGet16(p);
+	r->cx = CvtGet16(p + 2);
+    }
+    gsf->GSF_si += size;
+    if (GSNeed(gsf, r->cx))
+	return TRUE;
+    r->ptr = GSPtr(gsf);
+    CallKernel(gsf, r);
+    gsf->GSF_si += r->cx;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PECustomMask
+ ***********************************************************************
+ * GR_SET_CUSTOM_LINE/AREA/TEXT_MASK: an 8-byte DrawMask (al SDM_CUSTOM).
+ */
+static Boolean PECustomMask(GSFrame *gsf, GSRegs *r)
+{
+    if (GSNeed(gsf, 8))
+	return TRUE;
+    r->ax = SDM_CUSTOM;
+    r->ptr = GSPtr(gsf);
+    CallKernel(gsf, r);
+    gsf->GSF_si += 8;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PECustomStyle
+ ***********************************************************************
+ * GR_SET_CUSTOM_LINE_STYLE: the skip distance (index) byte, the number
+ * of dash pairs (word), then the pairs (two bytes each).
+ */
+static Boolean PECustomStyle(GSFrame *gsf)
+{
+    const byte *p = GSPtr(gsf);
+    word count;
+
+    if (GSNeed(gsf, 3))
+	return TRUE;
+    count = CvtGet16(p + 1);
+    gsf->GSF_si += 3;
+    if (GSNeed(gsf, (dword) count * 2))
+	return TRUE;
+    /* the asm passed the count's low byte (ah) as the number of pairs */
+    GrSetLineStyle(gsf->GSF_targetGString, LS_CUSTOM, p[0],
+		   (const DashPairArray *) (p + 3), LOB(count));
+    gsf->GSF_si += (word) (count * 2);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ConvertOldMapMode
+ ***********************************************************************
+ * The 1.X ColorMapMode of a line or area attribute element in the 2.0
+ * one (the asm's shr/jnc/or/and in PELineAttr and PEAreaAttr).
+ */
+static ColorMapMode ConvertOldMapMode(byte old)
+{
+    byte m = (byte) (old >> 1);
+
+    if (old & 1)
+	return (ColorMapMode) (m | 1);
+    return (ColorMapMode) (m & 0x2);		/* CMT_CLOSEST */
+}
+
+/***********************************************************************
+ *		PELineAttr
+ ***********************************************************************
+ * GR_SET_LINE_ATTR: color flag, RGB, map mode, mask, width (word), end,
+ * join (10 bytes); the style becomes LS_SOLID.
+ */
+static Boolean PELineAttr(GSFrame *gsf)
+{
+    const byte *p = GSPtr(gsf);
+    LineAttr la;
+
+    if (GSNeed(gsf, 10))
+	return TRUE;
+    la.LA_colorFlag = p[0];
+    la.LA_color.RGB_red = p[1];
+    la.LA_color.RGB_green = p[2];
+    la.LA_color.RGB_blue = p[3];
+    la.LA_mapMode = ConvertOldMapMode(p[4]);
+    la.LA_mask = p[5];
+    la.LA_width.WWF_int = (sword) CvtGet16(p + 6);
+    la.LA_width.WWF_frac = 0;
+    la.LA_end = p[8];
+    la.LA_join = p[9];
+    la.LA_style = LS_SOLID;
+    gsf->GSF_si += 10;
+    GrSetLineAttr(gsf->GSF_targetGString, &la);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEAreaAttr
+ ***********************************************************************
+ * GR_SET_AREA_ATTR: color flag, RGB, map mode, mask (6 bytes).
+ */
+static Boolean PEAreaAttr(GSFrame *gsf)
+{
+    const byte *p = GSPtr(gsf);
+    AreaAttr aa;
+
+    if (GSNeed(gsf, 6))
+	return TRUE;
+    aa.AA_colorFlag = p[0];
+    aa.AA_color.RGB_red = p[1];
+    aa.AA_color.RGB_green = p[2];
+    aa.AA_color.RGB_blue = p[3];
+    aa.AA_mapMode = ConvertOldMapMode(p[4]);
+    aa.AA_mask = p[5];
+    gsf->GSF_si += 6;
+    GrSetAreaAttr(gsf->GSF_targetGString, &aa);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PETextAttr
+ ***********************************************************************
+ * GR_SET_TEXT_ATTR, 19 bytes as the asm read them: color flag, RGB,
+ * mask, style set/clear, mode set/clear, space pad (WBFixed), font,
+ * size (WBFixed), track kerning.  (OldTextAttr has a map mode byte
+ * after the mask; the asm read the element without one.)
+ */
+static Boolean PETextAttr(GSFrame *gsf)
+{
+    const byte *p = GSPtr(gsf);
+    TextAttr ta;
+
+    if (GSNeed(gsf, 19))
+	return TRUE;
+    ta.TA_color.CQ_info = p[0];
+    ta.TA_color.CQ_redOrIndex = p[1];
+    ta.TA_color.CQ_green = p[2];
+    ta.TA_color.CQ_blue = p[3];
+    ta.TA_mask = p[4];
+    ta.TA_styleSet = p[5];
+    ta.TA_styleClear = p[6];
+    ta.TA_modeSet = p[7];
+    ta.TA_modeClear = p[8];
+    ta.TA_spacePad.WBF_frac = p[9];
+    ta.TA_spacePad.WBF_int = (sword) CvtGet16(p + 10);
+    ta.TA_font = CvtGet16(p + 12);
+    ta.TA_size.WBF_frac = p[14];
+    ta.TA_size.WBF_int = (sword) CvtGet16(p + 15);
+    ta.TA_trackKern = (sword) CvtGet16(p + 17);
+    ta.TA_fontWeight = FW_NORMAL;
+    ta.TA_fontWidth = FWI_MEDIUM;
+    ta.TA_pattern.HP_type = PT_SOLID;
+    ta.TA_pattern.HP_data = 0;
+    gsf->GSF_si += 19;
+    GrSetTextAttr(gsf->GSF_targetGString, &ta);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEBitmapCB
+ ***********************************************************************
+ * The kernel's callback for the next slice of a complex bitmap: the
+ * slice after the last one, in the next block of the string if the
+ * last one ended its block.  NULL (GSCS_DAMAGED_GSTRING) if there is
+ * no next block; the EC asm died there (CONVERT_GSTRING_BAD_LINKAGE).
+ */
+static Bitmap *PEBitmapCB(Bitmap *bm)
+{
+    GSFrame *gsf = bitmapFrame;
+    VMBlockHandle next;
+
+    (void) bm;
+    gsf->GSF_si = (word) (gsf->GSF_sliceStart + gsf->GSF_dataSize);
+    if (gsf->GSF_si >= CvtGet16(gsf->GSF_block + GSB_END)) {
+	next = GSReleaseBlock(gsf);
+	if (!next) {
+	    gsf->GSF_errorCode = GSCS_DAMAGED_GSTRING;
+	    return NULL;
+	}
+	if (GSLockBlock(gsf, next))
+	    return NULL;
+    }
+    if (GSNeed(gsf, 2))
+	return NULL;
+    gsf->GSF_dataSize = CvtGet16(GSPtr(gsf));
+    gsf->GSF_si += 2;
+    gsf->GSF_sliceStart = gsf->GSF_si;
+    if (GSNeed(gsf, gsf->GSF_dataSize > BM_SIZE ? gsf->GSF_dataSize
+						 : BM_SIZE))
+	return NULL;
+    return (Bitmap *) GSPtr(gsf);
+}
+
+/***********************************************************************
+ *		PEBitmap
+ ***********************************************************************
+ * GR_DRAW_BITMAP (x, y, slice) and GR_DRAW_BITMAP_CP (slice).  A slice
+ * is its size (word) and the bitmap; a complex bitmap has more slices
+ * after it, read by PEBitmapCB.  A monochrome bitmap is filled
+ * (GrFillBitmap), as the asm did.  The Bitmap and CBitmap headers are
+ * all bytes and words, the same in the port as in DOS16, so the kernel
+ * reads them in place.
+ */
+static Boolean PEBitmap(GSFrame *gsf, GSRegs *r, byte opcode)
+{
+    GSFrame *saved = bitmapFrame;
+    const byte *bm;
+
+    if (opcode != GR12X_DRAW_BITMAP_CP) {
+	if (GSNeed(gsf, 4))
+	    return TRUE;
+	r->ax = CvtGet16(GSPtr(gsf));
+	r->bx = CvtGet16(GSPtr(gsf) + 2);
+	gsf->GSF_si += 4;
+    }
+    if (GSNeed(gsf, 2))
+	return TRUE;
+    gsf->GSF_dataSize = CvtGet16(GSPtr(gsf));
+    gsf->GSF_si += 2;
+    gsf->GSF_sliceStart = gsf->GSF_si;
+    if (GSNeed(gsf, gsf->GSF_dataSize > BM_SIZE ? gsf->GSF_dataSize
+						: BM_SIZE))
+	return TRUE;
+    bm = GSPtr(gsf);
+    r->ptr = bm;
+    r->cb = NULL;
+    if (bm[BM_TYPE] & BMT_COMPLEX)
+	r->cb = PEBitmapCB;
+    bitmapFrame = gsf;
+    if (bm[BM_TYPE] & BMT_FORMAT)
+	CallKernel(gsf, r);
+    else if (gsf->GSF_kernRoutine == KR_DRAW_BITMAP)
+	GrFillBitmap(gsf->GSF_targetGString, (sword) r->ax, (sword) r->bx,
+		     r->ptr, r->cb);
+    else
+	GrFillBitmapAtCP(gsf->GSF_targetGString, r->ptr, r->cb);
+    bitmapFrame = saved;
+    /* the slice may be in another block now */
+    if (gsf->GSF_errorCode != GSCS_NO_ERROR)
+	return TRUE;
+    gsf->GSF_si = (word) (gsf->GSF_sliceStart + gsf->GSF_dataSize);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEDataPtr
+ ***********************************************************************
+ * GR_DRAW_BITMAP_PTR, GR_DRAW_TEXT_PTR: x, y and the offset of the
+ * data, which the asm took in the segment of the string, that is the
+ * block (text: null-terminated, count 0).  An offset outside the block
+ * is GSCS_DAMAGED_GSTRING.
+ */
+static Boolean PEDataPtr(GSFrame *gsf, GSRegs *r)
+{
+    const byte *p = GSPtr(gsf);
+    word off;
+
+    if (GSNeed(gsf, 6))
+	return TRUE;
+    r->ax = CvtGet16(p);
+    r->bx = CvtGet16(p + 2);
+    off = CvtGet16(p + 4);
+    if (off >= gsf->GSF_blockSize) {
+	gsf->GSF_errorCode = GSCS_DAMAGED_GSTRING;
+	return TRUE;
+    }
+    r->ptr = gsf->GSF_block + off;
+    r->cx = 0;
+    r->dx = 0;
+    r->cb = NULL;
+    CallKernel(gsf, r);
+    gsf->GSF_si += 6;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PEDataOptr
+ ***********************************************************************
+ * GR_DRAW_BITMAP_OPTR: x, y, chunk and resource handle of the bitmap.
+ * The asm locked the 1.X memory handle stored in the string; that
+ * handle means nothing after the file was saved, and less in the port,
+ * so the element is skipped.
+ */
+static Boolean PEDataOptr(GSFrame *gsf)
+{
+    if (GSNeed(gsf, 8))
+	return TRUE;
+    gsf->GSF_si += 8;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TextFieldCB
+ ***********************************************************************
+ * The style callback of PETextField: fills attr from the style run
+ * that holds character offset of the field and returns the characters
+ * left in the run, *text pointing at the character.  (The asm walked
+ * the runs in the order the kernel asked for them, swapping back to the
+ * first run for the kernel's second pass; the port's kernel passes the
+ * offset, so the run is looked up.)
+ */
+static word TextFieldCB(GDF_vars *vars, TextAttr *attr, word offset,
+			Boolean first, const char **text)
+{
+    GSFrame *gsf = vars->GDFV_other;
+    const byte *run = NULL, *a;
+    word r, start = 0, count = 0;
+    Boolean found = FALSE;
+
+    (void) first;
+    for (r = gsf->GSF_styleRunPtr; r < gsf->GSF_styleRunEnd;
+	 r += OTFSR_SIZE) {
+	run = gsf->GSF_block + r;
+	count = CvtGet16(run + OTFSR_COUNT);
+	if (offset < (word) (start + count)) {
+	    found = TRUE;
+	    break;
+	}
+	start = (word) (start + count);
+    }
+    if (!run)
+	return 0;
+    a = run + OTFSR_ATTR;
+    attr->TA_color.CQ_redOrIndex = a[OTA_COLOR];
+    attr->TA_color.CQ_info = a[OTA_COLOR_FLAG];
+    attr->TA_color.CQ_green = a[OTA_COLOR + 1];
+    attr->TA_color.CQ_blue = a[OTA_COLOR + 2];
+    attr->TA_mask = a[OTA_MASK];
+    attr->TA_styleSet = a[OTA_STYLE_SET];
+    attr->TA_styleClear = a[OTA_STYLE_CLEAR];
+    attr->TA_modeSet = a[OTA_MODE_SET];
+    attr->TA_modeClear = a[OTA_MODE_CLEAR];
+    attr->TA_spacePad.WBF_frac = 0;
+    attr->TA_spacePad.WBF_int = 0;
+    attr->TA_size.WBF_frac = a[OTA_SIZE];
+    attr->TA_size.WBF_int = (sword) CvtGet16(a + OTA_SIZE + 1);
+    attr->TA_font = CvtGet16(a + OTA_FONT);
+    attr->TA_trackKern = (sword) CvtGet16(a + OTA_TRACK_KERN);
+    attr->TA_fontWeight = FW_NORMAL;
+    attr->TA_fontWidth = FWI_MEDIUM;
+    attr->TA_pattern.HP_type = PT_SOLID;
+    attr->TA_pattern.HP_data = 0;
+    *text = (const char *) gsf->GSF_block + gsf->GSF_textPtr + offset;
+    if (!found)
+	return 0;			/* past the last run */
+    return (word) (start + count - offset);
+}
+
+/***********************************************************************
+ *		PETextField
+ ***********************************************************************
+ * GR_DRAW_TEXT_FIELD: the size (word) of what follows up to the end of
+ * the first style run, an OldGDF_saved, the text, then the style runs
+ * (OldTFStyleRun), as many as it takes to cover the text.  Drawn with
+ * GrDrawTextField at the field's position, the runs given by
+ * TextFieldCB.
+ */
+static Boolean PETextField(GSFrame *gsf)
+{
+    const byte *saved;
+    GDF_vars v;
+    word size, start, nChars, end;
+    sword left;
+
+    if (GSNeed(gsf, 2))
+	return TRUE;
+    size = CvtGet16(GSPtr(gsf));
+    gsf->GSF_si += 2;
+    start = gsf->GSF_si;
+    if (size < OGDFS_SIZE + OTFSR_SIZE || GSNeed(gsf, size)) {
+	gsf->GSF_errorCode = GSCS_DAMAGED_GSTRING;
+	return TRUE;
+    }
+    gsf->GSF_styleRunPtr = (word) (start + size - OTFSR_SIZE);
+    gsf->GSF_textPtr = (word) (start + OGDFS_SIZE);
+    nChars = (word) (gsf->GSF_styleRunPtr - gsf->GSF_textPtr);
+
+    /* the runs that cover the text (the asm counted down GSF_dataSize
+     * by the runs until it was not above 0) */
+    end = gsf->GSF_styleRunPtr;
+    left = (sword) nChars;
+    do {
+	gsf->GSF_si = end;
+	if (GSNeed(gsf, OTFSR_SIZE))
+	    return TRUE;
+	left = (sword) (left - CvtGet16(gsf->GSF_block + end + OTFSR_COUNT));
+	end = (word) (end + OTFSR_SIZE);
+    } while (left > 0);
+    gsf->GSF_styleRunEnd = end;
+
+    saved = gsf->GSF_block + start;
+    v.GDFV_saved.GDFS_nChars = nChars;
+    v.GDFV_saved.GDFS_drawPos.PWBF_x.WBF_int =
+	(sword) (CvtGet16(saved + OGDFS_FIELD + OFI_POSITION) +
+		 CvtGet16(saved + OGDFS_TEXT_LEFT) +
+		 CvtGet16(saved + OGDFS_ADJUSTMENT));
+    v.GDFV_saved.GDFS_drawPos.PWBF_x.WBF_frac = 0;
+    v.GDFV_saved.GDFS_drawPos.PWBF_y.WBF_int =
+	(sword) CvtGet16(saved + OGDFS_Y_POS);
+    v.GDFV_saved.GDFS_drawPos.PWBF_y.WBF_frac = 0;
+    v.GDFV_saved.GDFS_baseline.WBF_int = 0;
+    v.GDFV_saved.GDFS_baseline.WBF_frac = 0;
+    v.GDFV_saved.GDFS_limit = 0;
+    v.GDFV_saved.GDFS_flags = 0;
+    v.GDFV_styleCallback = TextFieldCB;
+    v.GDFV_textOffset = 0;
+    v.GDFV_other = gsf;
+    v.GDFV_textPointer = NULL;
+    GrDrawTextField(gsf->GSF_targetGString, &v);
+
+    gsf->GSF_si = end;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PlayElement
+ ***********************************************************************
+ * Plays the element at the current position and moves past it, to the
+ * next block of the string when the block is done.  TRUE when the
+ * string is done: its end, the last block, or an error
+ * (GSF_errorCode).  An opcode past the tables (the asm read past them)
+ * is GSCS_UNSUPPORTED_OPCODE.
+ */
+static Boolean PlayElement(GSFrame *gsf)
+{
+    GSRegs r;
+    byte opcode;
+    Boolean stop;
+    VMBlockHandle next;
+
+    if (GSNeed(gsf, 1))
+	return TRUE;
+    opcode = *GSPtr(gsf);
+    gsf->GSF_si += 1;
+    if (opcode >= GS12X_NUM_OPCODES) {
+	gsf->GSF_errorCode = GSCS_UNSUPPORTED_OPCODE;
+	return TRUE;
+    }
+    gsf->GSF_kernRoutine = KernRoutTable[opcode];
+
+    /* the registers as the element routines found them: bx was the
+     * opcode * 2 */
+    r.ax = 0;
+    r.bx = (word) (opcode * 2);
+    r.cx = 0;
+    r.dx = 0;
+    r.ptr = GSPtr(gsf);
+    r.cb = NULL;
+
+    switch (PlayElemTable[opcode]) {
+    case PE_END_STRING:	    stop = PEEndString(gsf, &r); break;
+    case PE_COMMENT:	    stop = PEComment(gsf, &r, opcode); break;
+    case PE_NO_ARGS:	    stop = PENoArgs(gsf, &r); break;
+    case PE_ROTATE:	    stop = PERotate(gsf, &r); break;
+    case PE_TRANS_SCALE:    stop = PETransScale(gsf, &r); break;
+    case PE_TMATRIX:	    stop = PETMatrix(gsf, &r); break;
+    case PE_TWO_COORDS:	    stop = PETwoCoords(gsf, &r); break;
+    case PE_ONE_COORD_TO:   stop = PEOneCoordTo(gsf, &r); break;
+    case PE_DRAW_HALF_LINE: stop = PEDrawHalfLine(gsf, &r, opcode); break;
+    case PE_ONE_COORD:	    stop = PEOneCoord(gsf, &r); break;
+    case PE_BITMAP:	    stop = PEBitmap(gsf, &r, opcode); break;
+    case PE_DATA_PTR:	    stop = PEDataPtr(gsf, &r); break;
+    case PE_DATA_OPTR:	    stop = PEDataOptr(gsf); break;
+    case PE_DRAW_CHAR:	    stop = PEDrawChar(gsf, &r, opcode); break;
+    case PE_DRAW_TEXT:	    stop = PEDrawText(gsf, &r, opcode); break;
+    case PE_TEXT_FIELD:	    stop = PETextField(gsf); break;
+    case PE_POLY_COORD:	    stop = PEPolyCoord(gsf, &r, opcode); break;
+    case PE_BYTE_ATTR:	    stop = PEByteAttr(gsf, &r); break;
+    case PE_3BYTE_ATTR:	    stop = PE3ByteAttr(gsf, &r); break;
+    case PE_LINE_WIDTH:	    stop = PELineWidth(gsf, &r); break;
+    case PE_LINE_ATTR:	    stop = PELineAttr(gsf); break;
+    case PE_DWORD_ATTR:	    stop = PEDWordAttr(gsf, &r); break;
+    case PE_LINE_STYLE:	    stop = PELineStyle(gsf); break;
+    case PE_AREA_ATTR:	    stop = PEAreaAttr(gsf); break;
+    case PE_WORD_ATTR:	    stop = PEWordAttr(gsf, &r); break;
+    case PE_SPACE_PAD:	    stop = PESpacePad(gsf); break;
+    case PE_TEXT_ATTR:	    stop = PETextAttr(gsf); break;
+    case PE_SET_FONT:	    stop = PESetFont(gsf); break;
+    case PE_CUSTOM_MASK:    stop = PECustomMask(gsf, &r); break;
+    case PE_CUSTOM_STYLE:   stop = PECustomStyle(gsf); break;
+    case PE_CLIP_RECT:	    stop = PEClipRect(gsf); break;
+    case PE_ERROR:
+    default:		    stop = PEError(gsf); break;
+    }
+    if (stop)
+	return TRUE;
+
+    /* past the end of the block: on to the next, if there is one */
+    if (gsf->GSF_si >= CvtGet16(gsf->GSF_block + GSB_END)) {
+	next = GSReleaseBlock(gsf);
+	if (!next)
+	    return TRUE;
+	return GSLockBlock(gsf, next);
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ConvertGString
+ ***********************************************************************
+ * Converts the 1.X VM-based graphics string at file:block (the file
+ * already converted) to a 2.0 HugeArray-based one in destFile, playing
+ * each element into it.  Returns GSCS_NO_ERROR and the new string's
+ * block in *newBlock, or why it failed (the new string is destroyed).
+ * With GSCO_FREE_ORIG_GSTRING the blocks of the 1.X string that were
+ * played are freed.
+ */
+GSConvertStatus _pascal _export ConvertGString(VMFileHandle file,
+					       VMBlockHandle block,
+					       VMFileHandle destFile,
+					       GSConvertOptions options,
+					       VMBlockHandle *newBlock)
+{
+    GSFrame gsf;
+    word target;
+
+    gsf.GSF_options = options;
+    gsf.GSF_sourceVMfile = file;
+    gsf.GSF_errorCode = GSCS_NO_ERROR;
+    gsf.GSF_sliceStart = 0;
+    gsf.GSF_dataSize = 0;
+    gsf.GSF_styleRunPtr = gsf.GSF_styleRunEnd = gsf.GSF_textPtr = 0;
+    gsf.GSF_kernRoutine = KR_END_GSTRING;
+
+    /* the first block of the string, then the string to make */
+    (void) GSLockBlock(&gsf, block);
+    gsf.GSF_targetGString = GrCreateGString(destFile, GST_VMEM, &target);
+
+    if (gsf.GSF_errorCode == GSCS_NO_ERROR)
+	while (!PlayElement(&gsf))
+	    ;
+    if (gsf.GSF_memVMblock)		/* stopped by an error */
+	VMUnlock(gsf.GSF_memVMblock);
+
+    if (gsf.GSF_errorCode != GSCS_NO_ERROR) {
+	GrDestroyGString(gsf.GSF_targetGString, 0, GSKT_KILL_DATA);
+	return gsf.GSF_errorCode;
+    }
+    GrDestroyGString(gsf.GSF_targetGString, 0, GSKT_LEAVE_DATA);
+    *newBlock = target;
+    return GSCS_NO_ERROR;
+}

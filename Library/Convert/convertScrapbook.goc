@@ -1,0 +1,136 @@
+/***********************************************************************
+ * convertScrapbook.goc -- convertScrapbook.asm in C: a 1.X Scrapbook
+ * document converted.
+ *
+ * The map block (a ScrapBookIndexHeader, then a ScrapBookIndexEntry per
+ * scrap) is the same in 1.X and 2.0, DOS16 words.  Each scrap's
+ * OldClipboardItemHeader (DOS16 bytes, convertScrapbook.def) is
+ * replaced by a 2.0 ClipboardItemHeader: the C structure of the port,
+ * as the clipboard keeps it in VM files (Port32/ABI.md 13ab).  Its text
+ * and gstring formats are converted, others dropped.
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Internal/convert.goh>
+@include <Objects/clipbrd.goh>
+#include "convertInt.h"
+#include <geode.h>
+#include <geoworks.h>
+#include <string.h>
+
+/* ScrapBookIndexHeader, ScrapBookIndexEntry */
+#define SBIH_NUM_SCRAPS			0
+#define SBIH_SIZE			2
+#define SBIE_SIZE			2
+
+/* OldClipboardItemHeader (SBCS: CLIPBOARD_ITEM_NAME_LENGTH 32) */
+#define OCIH_FLAGS			4
+#define OCIH_NAME			6
+#define OCIH_NAME_SIZE			(32 + 1)
+#define OCIH_FORMAT_COUNT		(OCIH_NAME + OCIH_NAME_SIZE)
+#define OCIH_FORMATS			(OCIH_FORMAT_COUNT + 2)
+#define OCIH_HANDLES			(OCIH_FORMATS + 2 * CLIPBOARD_MAX_FORMATS)
+
+/* OldClipboardItemHandle */
+#define OCIH_EXTRA1			0
+#define OCIH_EXTRA2			2
+#define OCIH_VM_BLOCK			4
+#define OLD_CLIPBOARD_ITEM_HANDLE_SIZE	6
+
+/***********************************************************************
+ *		ConvertOldScrapbookDocument
+ ***********************************************************************
+ * SYNOPSIS:	Convert a 1.X Scrapbook document.
+ * PASS:	file - VM file
+ * STRATEGY:	For each scrap make a new ClipboardItemHeader from the
+ *		old one, convert its formats, free the old header and
+ *		store the new one in the map block.
+ * NOTES:	The asm gave VMAlloc whatever was in ax as the user ID
+ *		(the old header's segment); here it is 0.  A format
+ *		whose gstring does not convert is dropped, its old chain
+ *		freed, as in the asm.
+ ***********************************************************************/
+void _pascal _export
+ConvertOldScrapbookDocument(VMFileHandle file)
+{
+    MemHandle mapMem, oldMem, newMem;
+    byte *map, *old, *oh;
+    ClipboardItemHeader *cih;
+    ClipboardItemFormatInfo *fi;
+    VMBlockHandle oldHeader, newHeader, oldBlock, newBlock;
+    word numScraps, scrap, formatCount, n;
+
+    /* lock the map block, and make sure we dirty it */
+    map = VMLock(file, VMGetMapBlock(file), &mapMem);
+    VMDirty(mapMem);
+    numScraps = CvtGet16(map + SBIH_NUM_SCRAPS);
+
+    /* convert each scrap */
+    for (scrap = 0; scrap < numScraps; scrap++) {
+	map = MemDeref(mapMem);
+	oldHeader = CvtGet16(map + SBIH_SIZE + scrap * SBIE_SIZE);
+
+	/* create a new ClipboardItemHeader to hold the
+	 * OldClipboardItemHeader contents */
+	VMLock(file, oldHeader, &oldMem);
+	newHeader = VMAlloc(file, sizeof(ClipboardItemHeader), 0);
+	cih = VMLock(file, newHeader, &newMem);
+	old = MemDeref(oldMem);
+	memset(cih, 0, sizeof(*cih));
+
+	cih->CIH_owner = 0;
+	cih->CIH_sourceID = 0;
+	cih->CIH_reserved = 0;
+	cih->CIH_flags = CvtGet16(old + OCIH_FLAGS);
+	memcpy(cih->CIH_name, old + OCIH_NAME, OCIH_NAME_SIZE);
+	formatCount = CvtGet16(old + OCIH_FORMAT_COUNT);
+	if (formatCount > CLIPBOARD_MAX_FORMATS)
+	    formatCount = CLIPBOARD_MAX_FORMATS;
+	cih->CIH_formatCount = formatCount;
+
+	for (n = 0; n < formatCount; n++) {
+	    old = MemDeref(oldMem);
+	    cih = MemDeref(newMem);
+	    fi = &cih->CIH_formats[n];
+	    oh = old + OCIH_HANDLES + n * OLD_CLIPBOARD_ITEM_HANDLE_SIZE;
+
+	    fi->CIFI_format = FormatIDFromManufacturerAndType(
+		MANUFACTURER_ID_GEOWORKS, CvtGet16(old + OCIH_FORMATS + 2 * n));
+	    oldBlock = CvtGet16(oh + OCIH_VM_BLOCK);
+	    fi->CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(oldBlock);
+	    fi->CIFI_extra1 = CvtGet16(oh + OCIH_EXTRA1);
+	    fi->CIFI_extra2 = CvtGet16(oh + OCIH_EXTRA2);
+	    memset(&fi->CIFI_renderer, 0, sizeof(fi->CIFI_renderer));
+
+	    if (TypeFromFormatID(fi->CIFI_format) == CIF_TEXT) {
+		/* convert, freeing the old format */
+		newBlock = ConvertOldTextTransfer(file, oldBlock, TRUE);
+	    } else if (TypeFromFormatID(fi->CIFI_format) ==
+		       CIF_GRAPHICS_STRING &&
+		       ConvertGString(file, oldBlock, file,
+				      GSCO_FREE_ORIG_GSTRING, &newBlock) ==
+		       GSCS_NO_ERROR)
+	    {
+		/* the new chain */
+	    } else {
+		/* unrecognized format (or gstring error), just clear the
+		 * format */
+		newBlock = 0;
+		VMFreeVMChain(file, VMCHAIN_MAKE_FROM_VM_BLOCK(oldBlock));
+	    }
+	    cih = MemDeref(newMem);
+	    cih->CIH_formats[n].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(newBlock);
+	}
+
+	/* move to next scrap */
+	VMDirty(newMem);
+	VMUnlock(newMem);			/* unlock ClipboardItemHeader */
+	VMUnlock(oldMem);		/* unlock OldClipboardItemHeader */
+	VMFree(file, oldHeader);
+
+	/* store new ClipboardItemHeader */
+	map = MemDeref(mapMem);
+	CvtSet16(map + SBIH_SIZE + scrap * SBIE_SIZE, newHeader);
+    }
+
+    VMUnlock(mapMem);			/* unlock updated map block */
+}

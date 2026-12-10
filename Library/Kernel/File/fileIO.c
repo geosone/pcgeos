@@ -384,7 +384,7 @@ static MemHandle AllAttrs_(GetAttrFunc *get, void *what, word *count)
 	if (e)
 	    break;
 	if (i == 2 && (a->AA_type == GFT_NOT_GEOS_FILE ||
-		       a->AA_type == GFT_DIRECTORY + 1)) {	/* GFT_OLD_VM */
+		       a->AA_type == GFT_OLD_VM)) {
 	    n = AA_NON_GEOS;
 	    break;
 	}

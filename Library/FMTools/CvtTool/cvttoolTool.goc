@@ -1,0 +1,285 @@
+/***********************************************************************
+ * cvttoolTool.goc -- cvttoolTool.asm in C: the tool GeoManager's
+ * Utilities menu offers ("Upgrade 1.X Document"), and what it does:
+ * every selected 1.X VM file, and those in the selected folders, made a
+ * 2.0 VM file in place by the convert library (ConvertVMFile).
+ ***********************************************************************/
+@include "cvttool.goh"
+@include "cvttoolUI.goh"
+@include <Internal/convert.goh>
+
+/* the tools GeoManager asks for (cvttoolVariable.def): one, enabled only
+   when something is selected, acting at once; it calls entry 1
+   (ConvertToolActivated) */
+static FMToolStruct tools[] = {
+    { @ConvertToolMoniker, FMTF_SELECTED_ONLY | FMTT_TRIGGER, 1 }
+};
+
+/* what ConvertToolActivatedLow keeps for the conversion */
+typedef struct {
+    optr	feedbackBox;	/* the duplicated feedback box */
+    GeodeHandle	convertLib;	/* the convert library */
+} ConvertToolFrame;
+
+/***********************************************************************
+ *		ConvertFetchTools
+ ***********************************************************************/
+word _pascal _export ConvertFetchTools(FMToolStruct **tablePtr)
+{
+    *tablePtr = tools;
+    return sizeof(tools) / sizeof(tools[0]);
+}
+
+/* the attributes FileEnum returns for a subdirectory, as a
+   FileOperationInfoEntry, and those it matches: 1.X VM files */
+static GeosFileType recurseMatchFileType = GFT_OLD_VM;
+
+/***********************************************************************
+ *		ConvertToolReportError
+ ***********************************************************************
+ * The error box for the file whose full path is path.
+ */
+static void ConvertToolReportError(char *path)
+{
+    char *s;
+
+    MemLock(OptrToHandle(@ConvertErrorString));
+    s = LMemDeref(@ConvertErrorString);
+    UserStandardDialog(NULL, NULL, NULL, path, s,
+		       (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		       (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@ConvertErrorString));
+}
+
+/***********************************************************************
+ *		ConvertToolProcessBlock
+ ***********************************************************************
+ * The files and folders of the FileQuickTransfer block fqth converted
+ * (folders: the 1.X VM files and folders in them, recursively); each
+ * name shown in the feedback box, an error reported and the rest done.
+ * The block is freed.
+ */
+static void ConvertToolProcessBlock(MemHandle fqth, ConvertToolFrame *f)
+{
+    FileQuickTransferHeader *h;
+    FileOperationInfoEntry *e;
+    FileExtAttrDesc returnAttrs[6], matchAttrs[2];
+    FileEnumParams params;
+    ConvertVMFileFunc *convert;
+    char *tail, *p;
+    MemHandle sub;
+    word i, n, count, noFit, err;
+    optr text;
+
+    h = MemLock(fqth);
+    FilePushDir();
+    if (!FileSetCurrentPath(h->FQTH_diskHandle, h->FQTH_pathname))
+	goto done;
+
+    /* FQTH_pathname is free now and just big enough for the full path of
+       each file: the path of the directory, a separator, the name */
+    p = h->FQTH_pathname;
+    FileConstructFullPath(&p, sizeof(h->FQTH_pathname), 0, "", TRUE);
+    if (p == h->FQTH_pathname || p[-1] != '\\')
+	*p++ = '\\';
+    tail = p;
+
+    convert = (ConvertVMFileFunc *)
+	ProcGetLibraryEntry(f->convertLib, CONVERT_ENTRY_VM_FILE);
+    text = ConstructOptr(OptrToHandle(f->feedbackBox),
+			 OptrToChunk(@ConvertText));
+    n = h->FQTH_numFiles;
+    e = (FileOperationInfoEntry *) (h + 1);
+    for (i = 0; i < n && !cancelConvert; i++, e++) {
+	/* the name in the feedback box */
+	{
+	    word room = (word) (sizeof(h->FQTH_pathname) -
+				(tail - h->FQTH_pathname) - 1);
+	    word len = LocalStringSize(e->FOIE_name);
+
+	    if (len > room)
+		len = room;
+	    memcpy(tail, e->FOIE_name, len);
+	    tail[len] = 0;
+	}
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(h->FQTH_pathname, 0);
+
+	if (e->FOIE_type == GFT_OLD_VM) {
+	    err = convert(e->FOIE_name, 0);
+	    if (err)
+		ConvertToolReportError(h->FQTH_pathname);
+	    continue;
+	}
+	if (e->FOIE_type != GFT_DIRECTORY && !(e->FOIE_attrs & FA_SUBDIR))
+	    continue;
+
+	/* a folder: enumerate it and recurse, the block unlocked meanwhile */
+	FilePushDir();
+	if (!FileSetCurrentPath(0, e->FOIE_name)) {
+	    FilePopDir();
+	    continue;
+	}
+	MemUnlock(fqth);
+	memset(returnAttrs, 0, sizeof(returnAttrs));
+	returnAttrs[0].FEAD_attr = FEA_NAME;
+	returnAttrs[0].FEAD_value = (void *) offsetof(FileOperationInfoEntry,
+						      FOIE_name);
+	returnAttrs[0].FEAD_size = sizeof(e->FOIE_name);
+	returnAttrs[1].FEAD_attr = FEA_FILE_TYPE;
+	returnAttrs[1].FEAD_value = (void *) offsetof(FileOperationInfoEntry,
+						      FOIE_type);
+	returnAttrs[1].FEAD_size = sizeof(e->FOIE_type);
+	returnAttrs[2].FEAD_attr = FEA_FILE_ATTR;
+	returnAttrs[2].FEAD_value = (void *) offsetof(FileOperationInfoEntry,
+						      FOIE_attrs);
+	returnAttrs[2].FEAD_size = sizeof(e->FOIE_attrs);
+	returnAttrs[3].FEAD_attr = FEA_FLAGS;
+	returnAttrs[3].FEAD_value = (void *) offsetof(FileOperationInfoEntry,
+						      FOIE_flags);
+	returnAttrs[3].FEAD_size = sizeof(e->FOIE_flags);
+	returnAttrs[4].FEAD_attr = FEA_CREATOR;
+	returnAttrs[4].FEAD_value = (void *) offsetof(FileOperationInfoEntry,
+						      FOIE_creator);
+	returnAttrs[4].FEAD_size = sizeof(e->FOIE_creator);
+	returnAttrs[5].FEAD_attr = FEA_END_OF_LIST;
+	memset(matchAttrs, 0, sizeof(matchAttrs));
+	matchAttrs[0].FEAD_attr = FEA_FILE_TYPE;
+	matchAttrs[0].FEAD_value = &recurseMatchFileType;
+	matchAttrs[0].FEAD_size = sizeof(recurseMatchFileType);
+	matchAttrs[1].FEAD_attr = FEA_END_OF_LIST;
+	memset(&params, 0, sizeof(params));
+	params.FEP_searchFlags = FESF_DIRS | FESF_GEOS_NON_EXECS |
+				 FESF_LEAVE_HEADER;
+	params.FEP_returnAttrs = returnAttrs;
+	params.FEP_returnSize = sizeof(FileOperationInfoEntry);
+	params.FEP_matchAttrs = matchAttrs;
+	params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+	params.FEP_headerSize = sizeof(FileQuickTransferHeader);
+	count = FileEnum(&params, &sub, &noFit);
+	if (sub && count && !ThreadGetError()) {
+	    /* (FileEnum left room for a FileQuickTransferHeader) */
+	    FileQuickTransferHeader *sh = MemLock(sub);
+	    sh->FQTH_numFiles = count;
+	    sh->FQTH_diskHandle = FileGetCurrentPath(sh->FQTH_pathname,
+						     sizeof(sh->FQTH_pathname));
+	    MemUnlock(sub);
+	    FilePopDir();
+	    ConvertToolProcessBlock(sub, f);
+	} else {
+	    if (sub)
+		MemFree(sub);
+	    FilePopDir();
+	}
+	h = MemLock(fqth);
+	e = (FileOperationInfoEntry *) (h + 1) + i;
+    }
+
+done:
+    MemFree(fqth);
+    FilePopDir();
+}
+
+/***********************************************************************
+ *		ConvertToolDestroyFeedback
+ ***********************************************************************
+ * The duplicated feedback box taken down and destroyed.
+ */
+static void ConvertToolDestroyFeedback(ConvertToolFrame *f)
+{
+    @send f->feedbackBox::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(IC_DISMISS);
+    @call f->feedbackBox::MSG_GEN_REMOVE(VUM_NOW, CCF_MARK_DIRTY);
+    @call f->feedbackBox::MSG_META_BLOCK_FREE();
+}
+
+/***********************************************************************
+ *		ConvertToolLoadConverter
+ ***********************************************************************
+ * The convert library loaded from its directory; 0 if it cannot be.
+ */
+static GeodeHandle ConvertToolLoadConverter(void)
+{
+    GeodeHandle lib = 0;
+    GeodeLoadError err;
+
+    FilePushDir();
+    if (FileSetCurrentPath(CONVERT_LIB_DISK_HANDLE, CONVERT_LIB_DIR))
+	lib = GeodeUseLibrary(CONVERT_LIB_PATH, CONVERT_PROTO_MAJOR,
+			      CONVERT_PROTO_MINOR, &err);
+    FilePopDir();
+    return lib;
+}
+
+/***********************************************************************
+ *		ConvertToolActivatedLow
+ ***********************************************************************
+ * Everything in the transfer block fqth converted, with the feedback
+ * box up (duplicated under the application of process); the block is
+ * always freed.
+ */
+static void ConvertToolActivatedLow(MemHandle fqth, GeodeHandle process)
+{
+    ConvertToolFrame f;
+
+    f.convertLib = ConvertToolLoadConverter();
+    if (!f.convertLib) {
+	MemFree(fqth);
+	return;
+    }
+
+    /* the progress box, its Stop not pressed yet */
+    cancelConvert = FALSE;
+    f.feedbackBox = @call ConstructOptr(process, 0)::MSG_FM_DUP_AND_ADD(
+					@ConvertFeedback, FMP_APPLICATION);
+    @send f.feedbackBox::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @call f.feedbackBox::MSG_GEN_INTERACTION_INITIATE();
+
+    /* (many changes, all on the file manager's thread) */
+    FileBatchChangeNotifications();
+    ConvertToolProcessBlock(fqth, &f);
+    FileFlushChangeNotifications();
+
+    ConvertToolDestroyFeedback(&f);
+    GeodeFreeLibrary(f.convertLib);
+}
+
+/***********************************************************************
+ *		ConvertToolActivated
+ ***********************************************************************
+ * "Upgrade 1.X Document" chosen in GeoManager (filemgr): the selected
+ * files fetched and converted.
+ */
+void _pascal _export ConvertToolActivated(GeodeHandle filemgr, word toolNum,
+					  word entryNum)
+{
+    MemHandle fqth;
+
+    (void) toolNum;
+    (void) entryNum;
+    fqth = @call ConstructOptr(filemgr, 0)::MSG_FM_GET_SELECTED_FILES();
+    if (fqth)
+	ConvertToolActivatedLow(fqth, filemgr);
+}
+
+/***********************************************************************
+ *		ConvertToolActivatedNoFileManager
+ ***********************************************************************
+ * The tool activated by Graphical Setup (process), before a file
+ * manager is loaded: the files of the transfer block fqth converted.
+ */
+void _pascal _export ConvertToolActivatedNoFileManager(GeodeHandle process,
+						       MemHandle fqth)
+{
+    ConvertToolActivatedLow(fqth, process);
+}
+
+/***********************************************************************
+ *		CCTStop -- MSG_CCT_STOP
+ ***********************************************************************
+ * The Stop trigger: the conversion stops after the current file.
+ */
+@extern method ConvertCancelTriggerClass, MSG_CCT_STOP
+{
+    (void) oself;
+    (void) pself;
+    cancelConvert = TRUE;
+}

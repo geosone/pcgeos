@@ -1,0 +1,717 @@
+/***********************************************************************
+ * convertText.goc -- convertText.asm in C: 1.X text objects and 1.X
+ * text transfer formats converted to 2.0.
+ *
+ * A 1.X text object is DOS16 bytes in a 1.X object block (not
+ * relocated, convertInt.h): its instance data, its run arrays and its
+ * element arrays are read at the offsets of convertText.def below; its
+ * chunk handles are file ones (ConvertOldDeref).  The text is appended
+ * to a 2.0 text object, then the runs are applied to it with the
+ * messages of the 2.0 text object.
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Internal/convert.goh>
+#include "convertInt.h"
+#include <chunkarr.h>
+#include <char.h>
+#include <color.h>
+#include <graphics.h>
+#include <geode.h>
+#include <geoworks.h>
+#include <string.h>
+
+/* MetaBase / VisBase (DOS16): the offset of the Vis part of an object */
+#define OLD_VIS_OFFSET			4
+
+/* RunArray (convertText.def) */
+#define RA_ELEMENT_ARRAY_CHUNK		0
+#define RA_ELEMENT_ARRAY_HANDLE		2
+#define RA_NAME_ARRAY_CHUNK		4
+#define RA_NAME_ARRAY_HANDLE		6
+#define RA_SIZE				10
+
+/* RunArrayElement */
+#define RAE_POSITION			0
+#define RAE_TOKEN			2
+#define RAE_SIZE			4
+#define RAE_LAST_POSITION		0x8000
+
+/* ElementArray */
+#define EA_SIZE				6
+
+/* OVisTextStyle */
+#define OVTS_FONT			4
+#define OVTS_POINT_SIZE			6	/* WBFixed: frac, then int */
+#define OVTS_TEXT_STYLE			9
+#define OVTS_COLOR			10
+#define OVTS_TRACK_KERNING		14
+
+/* OSetColorParams: red/index, OVisTextColorMapModes, green, blue */
+#define OVTCMM_COLOR_FLAG		0x80
+#define OVTCMM_GRAY_SCREEN		0x60
+#define OVTCMM_GRAY_SCREEN_OFFSET	5
+#define OVTGS_25			0
+#define OVTGS_50			1
+#define OVTGS_75			2
+
+/* OVisTextRuler */
+#define OVTR_TOKEN			4
+#define OVTR_BORDER			6
+#define OVTR_BORDER_COLOR		8
+#define OVTR_ATTRIBUTES			12
+#define OVTR_LEFT_MARGIN		13
+#define OVTR_RIGHT_MARGIN		15
+#define OVTR_PARA_MARGIN		17
+#define OVTR_LINE_SPACING		19
+#define OVTR_LEADING			21
+#define OVTR_SPACE_ON_TOP		23
+#define OVTR_SPACE_ON_BOTTOM		25
+#define OVTR_BG_COLOR			27
+#define OVTR_NUMBER_OF_TABS		31
+#define OVTR_TAB_LIST			36	/* size OVisTextRuler */
+
+/* OVisTextBorderFlags */
+#define OVTBF_DOUBLE			0x0800
+#define OVTBF_WIDTH			0x0380
+#define OVTBF_WIDTH_OFFSET		7
+#define OVTBF_SPACING			0x0070
+#define OVTBF_SPACING_OFFSET		4
+#define OVTBF_SHADOW			0x000c
+#define OVTBF_SHADOW_OFFSET		2
+/* mask VisTextParaBorderFlags (the asm record, Include/Objects/Text) */
+#define VIS_TEXT_PARA_BORDER_FLAGS_MASK	0xfe03
+
+/* OVisTextRulerAttributes */
+#define OVTRA_JUSTIFICATION		0xc0
+#define OVTRA_DEFAULT_TABS		0x30
+#define OVTRA_DEFAULT_TABS_OFFSET	4
+#define OVTDT_NONE			0
+#define OVTDT_HALF_INCH			1
+#define OVTDT_INCH			2
+
+/* OTab */
+#define OT_POSITION			0
+#define OT_ATTR				2
+#define OT_SIZE				4
+#define OTA_LINE_WIDTH			0xc0
+#define OTA_LINE_WIDTH_OFFSET		6
+#define OTA_LINE_SPACING		0x30
+#define OTA_LINE_SPACING_OFFSET		4
+#define OTA_LEADER_AND_TYPE		0x0f
+
+/* OVisTextGraphic */
+#define OVTG_SIZE_WIDTH			4
+#define OVTG_SIZE_HEIGHT		6
+#define OVTG_TYPE			40
+#define OVTG_DATA_VM_BLOCK		44	/* OVTGD_vm.OVTGGVM_block */
+#define OVTGT_GSTRING_METHOD		3
+
+/* OldVisTextTypeFlags */
+#define OVTTF_MULTIPLE_STYLES		0x80
+#define OVTTF_MULTIPLE_RULERS		0x40
+
+/* OldVisTextInstance, from the Vis part */
+#define OVTI_TEXT			17
+#define OVTI_STYLE_RUNS			19
+#define OVTI_RULER_RUNS			21
+#define OVTI_TYPE_RUNS			23
+#define OVTI_GSTRING_RUNS		25
+#define OVTI_TYPE_FLAGS			28
+#define OLD_VIS_TEXT_INSTANCE_SIZE	79
+
+/* OTextTransferBlockHeader, after the LMemBlockHeader */
+#define OTTBH_TEXT			0
+#define OTTBH_STYLE_RUNS		2
+#define OTTBH_RULER_RUNS		4
+#define OTTBH_GSTRING_RUNS		8
+
+/* the locals of ConvertOldTextObject that its routines inherit */
+typedef struct {
+    optr		newObject;
+    word		newStyle;
+    VMFileHandle	file;
+    MemHandle		oldBlock;	/* block of the 1.X object */
+    VisTextRange	refRange;
+    Message		setMessage;
+    union {
+	VisTextCharAttr		charAttr;
+	VisTextMaxParaAttr	paraAttr;
+    } element;
+    VisTextGraphic	graphic;	/* replaceGrParams.RWGP_graphic */
+} ConvertTextFrame;
+
+static void CopyOldRun(ConvertTextFrame *f, word runChunk);
+static void GetOldCharAttr(ConvertTextFrame *f, const byte *array,
+			   word token);
+static void GetOldParaAttr(ConvertTextFrame *f, const byte *array,
+			   word arraySize, word token);
+static void GetOldGraphic(ConvertTextFrame *f, const byte *array,
+			  word token);
+static SystemDrawMask ConvertForegroundColor(const byte *old,
+					     ColorQuad *color);
+static SystemDrawMask ConvertBackgroundColor(const byte *old,
+					     ColorQuad *color);
+
+/***********************************************************************
+ *		copyChunk
+ ***********************************************************************
+ * SYNOPSIS:	Copy a chunk of the 1.X transfer block to the block of
+ *		the made-up 1.X object (part of ConvertOldTextTransfer).
+ * PASS:	src - locked 1.X transfer block, srcChunk its file chunk
+ *		dest - optr of the made-up object (block locked)
+ *		storeOffset - offset in the instance to store the new
+ *			chunk at (0: not stored)
+ *		nullTerm - TRUE to null-terminate the copy
+ * RETURN:	the new chunk (a memory chunk handle).  Stored handles
+ *		are file-style (CONVERT_LMEM_DOS16_DELTA lower), as the
+ *		1.X object read by ConvertOldTextObject has them.
+ ***********************************************************************/
+static ChunkHandle
+copyChunk(MemHandle src, word srcChunk, optr dest, word storeOffset,
+	  Boolean nullTerm)
+{
+    MemHandle mh = OptrToHandle(dest);
+    word size = 0;
+    ChunkHandle ch;
+    byte *s, *d;
+
+    s = ConvertOldDeref(src, srcChunk);
+    if (s)
+	size = LMemGetChunkSize(ConstructOptr(src, ConvertOldChunk(srcChunk)));
+    ch = LMemAlloc(mh, size + (nullTerm ? 1 : 0));
+    if (storeOffset)
+	CvtSet16((byte *) LMemDeref(dest) + storeOffset,
+		 (word) (ch - CONVERT_LMEM_DOS16_DELTA));
+    s = ConvertOldDeref(src, srcChunk);
+    d = LMemDeref(ConstructOptr(mh, ch));
+    if (size)
+	memcpy(d, s, size);
+    if (nullTerm)
+	d[size] = 0;
+    return ch;
+}
+
+/***********************************************************************
+ *		copyRunArray
+ ***********************************************************************
+ * SYNOPSIS:	Copy a 1.X run array and its element and name arrays to
+ *		the made-up 1.X object (part of ConvertOldTextTransfer).
+ * PASS:	as copyChunk
+ ***********************************************************************/
+static void
+copyRunArray(MemHandle src, word srcChunk, optr dest, word storeOffset)
+{
+    MemHandle mh = OptrToHandle(dest);
+    ChunkHandle ra, ch;
+    word old;
+
+    ra = copyChunk(src, srcChunk, dest, storeOffset, FALSE);
+
+    /* copy element array chunk, if any (must be in the same block) */
+    old = CvtGet16((byte *) LMemDeref(ConstructOptr(mh, ra)) +
+		   RA_ELEMENT_ARRAY_CHUNK);
+    ch = old ? copyChunk(src, old, dest, 0, FALSE) : 0;
+    CvtSet16((byte *) LMemDeref(ConstructOptr(mh, ra)) +
+	     RA_ELEMENT_ARRAY_CHUNK,
+	     ch ? (word) (ch - CONVERT_LMEM_DOS16_DELTA) : 0);
+
+    /* copy name array chunk, if any */
+    old = CvtGet16((byte *) LMemDeref(ConstructOptr(mh, ra)) +
+		   RA_NAME_ARRAY_CHUNK);
+    ch = old ? copyChunk(src, old, dest, 0, FALSE) : 0;
+    CvtSet16((byte *) LMemDeref(ConstructOptr(mh, ra)) + RA_NAME_ARRAY_CHUNK,
+	     ch ? (word) (ch - CONVERT_LMEM_DOS16_DELTA) : 0);
+}
+
+/***********************************************************************
+ *		ConvertOldTextTransfer
+ ***********************************************************************
+ * SYNOPSIS:	Convert a 1.X text transfer format to 2.0.
+ * PASS:	file - VM file
+ *		oldTransfer - the 1.X text transfer format
+ *		freeFlag - TRUE to free the 1.X transfer format
+ * RETURN:	the 2.0 text transfer format
+ * STRATEGY:	Make up a 1.X text object in a new LMem block from the
+ *		chunks of the transfer format, convert it with
+ *		ConvertOldTextObject into a clipboard text object and
+ *		return that object's transfer format.
+ ***********************************************************************/
+VMBlockHandle _pascal _export
+ConvertOldTextTransfer(VMFileHandle file, VMBlockHandle oldTransfer,
+		       Boolean freeFlag)
+{
+    VisTextStorageFlags storageFlags = 0;
+    MemHandle mh, vmMemHandle;
+    optr oldObject, newObject;
+    byte *t, *inst;
+    VMBlockHandle ret;
+
+    mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    MemLock(mh);
+    oldObject = ConstructOptr(mh, LMemAlloc(mh, OLD_VIS_TEXT_INSTANCE_SIZE));
+    inst = LMemDeref(oldObject);
+    memset(inst, 0, OLD_VIS_TEXT_INSTANCE_SIZE);
+    inst[OVTI_TYPE_FLAGS] = 0;
+    /* Vis_offset 0, so that ConvertOldTextObject finds the Vis part at
+     * the start of the chunk (no field used overlaps it) */
+    CvtSet16(inst + OLD_VIS_OFFSET, 0);
+
+    /* lock the transfer item and copy the chunks */
+    t = (byte *) VMLock(file, oldTransfer, &vmMemHandle) +
+	sizeof(LMemBlockHeader);
+
+    copyChunk(vmMemHandle, CvtGet16(t + OTTBH_TEXT), oldObject, OVTI_TEXT,
+	      TRUE);
+
+    t = (byte *) MemDeref(vmMemHandle) + sizeof(LMemBlockHeader);
+    if (CvtGet16(t + OTTBH_STYLE_RUNS)) {
+	copyRunArray(vmMemHandle, CvtGet16(t + OTTBH_STYLE_RUNS), oldObject,
+		     OVTI_STYLE_RUNS);
+	inst = LMemDeref(oldObject);
+	inst[OVTI_TYPE_FLAGS] |= OVTTF_MULTIPLE_STYLES;
+	storageFlags |= VTSF_MULTIPLE_CHAR_ATTRS;
+    }
+
+    t = (byte *) MemDeref(vmMemHandle) + sizeof(LMemBlockHeader);
+    if (CvtGet16(t + OTTBH_RULER_RUNS)) {
+	copyRunArray(vmMemHandle, CvtGet16(t + OTTBH_RULER_RUNS), oldObject,
+		     OVTI_RULER_RUNS);
+	inst = LMemDeref(oldObject);
+	inst[OVTI_TYPE_FLAGS] |= OVTTF_MULTIPLE_RULERS;
+	storageFlags |= VTSF_MULTIPLE_PARA_ATTRS;
+    }
+
+    inst = LMemDeref(oldObject);	/* in case no graphic runs */
+    CvtSet16(inst + OVTI_GSTRING_RUNS, 0);
+    t = (byte *) MemDeref(vmMemHandle) + sizeof(LMemBlockHeader);
+    if (CvtGet16(t + OTTBH_GSTRING_RUNS)) {
+	copyRunArray(vmMemHandle, CvtGet16(t + OTTBH_GSTRING_RUNS), oldObject,
+		     OVTI_GSTRING_RUNS);
+	storageFlags |= VTSF_GRAPHICS;
+    }
+
+    /* unlock the transfer item */
+    VMUnlock(vmMemHandle);
+
+    /* copy the text */
+    newObject = TextAllocClipboardObject(file, storageFlags, 0);
+    ConvertOldTextObject(oldObject, newObject, CA_NULL_ELEMENT, file);
+    ret = TextFinishWithClipboardObject(newObject, TCO_RETURN_TRANSFER_FORMAT,
+					0, 0);
+
+    /* free the 1.X transfer item if so directed */
+    if (freeFlag)
+	VMFreeVMChain(file, VMCHAIN_MAKE_FROM_VM_BLOCK(oldTransfer));
+    MemFree(mh);			/* free created old text object */
+    return ret;
+}
+
+/***********************************************************************
+ *		ConvertOldTextObject
+ ***********************************************************************
+ * SYNOPSIS:	Convert a 1.X text object: append its text and its
+ *		attributes to a 2.0 text object.
+ * PASS:	oldText - the 1.X text object (a memory optr; its block
+ *			locked)
+ *		dest - 2.0 text object to append the text to
+ *		style - style for the text to be based on
+ *			(CA_NULL_ELEMENT if dest has no styles)
+ *		file - VM file
+ * NOTES:	The asm borrowed stack space (ThreadBorrowStackSpace);
+ *		Port32 threads have enough.
+ ***********************************************************************/
+void _pascal _export
+ConvertOldTextObject(optr oldText, optr dest, word style, VMFileHandle file)
+{
+    ConvertTextFrame f;
+    byte *chunk, *old;
+    char *text, *p;
+    word runs;
+
+    f.newObject = dest;
+    f.newStyle = style;
+    f.file = file;
+    f.oldBlock = OptrToHandle(oldText);
+
+    chunk = LMemDeref(oldText);
+    old = chunk + CvtGet16(chunk + OLD_VIS_OFFSET);
+
+    /* suspend the new object */
+    @call dest::MSG_META_SUSPEND();
+
+    /* find out how big the new object is */
+    f.refRange.VTR_start = 0;
+    f.refRange.VTR_end = TEXT_ADDRESS_PAST_END;
+    @call dest::MSG_VIS_TEXT_GET_RANGE(&f.refRange, 0);
+
+    /* append the text first, C_GRAPHIC replaced with '.' */
+    text = (char *) ConvertOldDeref(f.oldBlock, CvtGet16(old + OVTI_TEXT));
+    if (text) {
+	for (p = text; *p; p++) {
+	    if (*p == C_GRAPHIC)
+		*p = '.';
+	}
+	@call dest::MSG_VIS_TEXT_APPEND_PTR(text, 0);
+    }
+
+    /* now change the character attributes correctly */
+    if (old[OVTI_TYPE_FLAGS] & OVTTF_MULTIPLE_STYLES) {
+	f.setMessage = MSG_VIS_TEXT_SET_CHAR_ATTR;
+	CopyOldRun(&f, CvtGet16(old + OVTI_STYLE_RUNS));
+    }
+
+    chunk = LMemDeref(oldText);
+    old = chunk + CvtGet16(chunk + OLD_VIS_OFFSET);
+    if (old[OVTI_TYPE_FLAGS] & OVTTF_MULTIPLE_RULERS) {
+	f.setMessage = MSG_VIS_TEXT_SET_PARA_ATTR;
+	CopyOldRun(&f, CvtGet16(old + OVTI_RULER_RUNS));
+    }
+
+    chunk = LMemDeref(oldText);
+    old = chunk + CvtGet16(chunk + OLD_VIS_OFFSET);
+    runs = CvtGet16(old + OVTI_GSTRING_RUNS);
+    if (runs) {
+	f.setMessage = MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC;
+	CopyOldRun(&f, runs);
+    }
+
+    /* move to the start of the text object, then unsuspend it */
+    @call dest::MSG_VIS_TEXT_SELECT_START();
+    @call dest::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		CopyOldRun
+ ***********************************************************************
+ * SYNOPSIS:	Copy the runs of a 1.X run array to the new object (to
+ *		which the text has already been added).
+ * PASS:	f - the frame of ConvertOldTextObject (setMessage: what
+ *			the runs are)
+ *		runChunk - file chunk of the run array in the old block
+ * NOTES:	The element array is in the same block, or in the VM
+ *		block of RA_elementArrayHandle (RelocToVMBlock).
+ ***********************************************************************/
+static void
+CopyOldRun(ConvertTextFrame *f, word runChunk)
+{
+    byte *ra, *rae, *array;
+    VMBlockHandle eb;
+    MemHandle elementArrayHan = 0, arrayBlock;
+    word eaChunk, arraySize = 0;
+    dword start;
+
+    ra = ConvertOldDeref(f->oldBlock, runChunk);
+    if (!ra)
+	return;
+    eb = ConvertOldRelocToVMBlock(CvtGet16(ra + RA_ELEMENT_ARRAY_HANDLE));
+    eaChunk = CvtGet16(ra + RA_ELEMENT_ARRAY_CHUNK);
+    arrayBlock = f->oldBlock;
+    if (eb) {
+	VMLock(f->file, eb, &elementArrayHan);
+	arrayBlock = elementArrayHan;
+    }
+    array = ConvertOldDeref(arrayBlock, eaChunk);
+    if (array)
+	arraySize = LMemGetChunkSize(ConstructOptr(arrayBlock,
+						   ConvertOldChunk(eaChunk)));
+
+    for (rae = ra + RA_SIZE;
+	 array && CvtGet16(rae + RAE_POSITION) != RAE_LAST_POSITION;
+	 rae += RAE_SIZE)
+    {
+	word token = CvtGet16(rae + RAE_TOKEN);
+
+	/* the range: from the run's position after the old text */
+	start = f->refRange.VTR_end + CvtGet16(rae + RAE_POSITION);
+
+	switch (f->setMessage) {
+	case MSG_VIS_TEXT_SET_CHAR_ATTR:
+	    GetOldCharAttr(f, array, token);
+	    @call f->newObject::MSG_VIS_TEXT_SET_CHAR_ATTR(
+		&f->element.charAttr, TEXT_ADDRESS_PAST_END, start);
+	    break;
+	case MSG_VIS_TEXT_SET_PARA_ATTR:
+	    GetOldParaAttr(f, array, arraySize, token);
+	    @call f->newObject::MSG_VIS_TEXT_SET_PARA_ATTR(
+		&f->element.paraAttr.VTMPA_paraAttr, TEXT_ADDRESS_PAST_END,
+		start);
+	    break;
+	default:
+	    GetOldGraphic(f, array, token);
+	    @call f->newObject::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(
+		f->graphic, 0, 0, start + 1, start);
+	    break;
+	}
+	/* the blocks are locked; dereference the array again anyway */
+	array = ConvertOldDeref(arrayBlock, eaChunk);
+    }
+
+    if (elementArrayHan)
+	VMUnlock(elementArrayHan);
+}
+
+/***********************************************************************
+ *		GetOldCharAttr
+ ***********************************************************************
+ * SYNOPSIS:	Get a 2.0 character attribute from a 1.X one.
+ * PASS:	f - frame (result in f->element.charAttr)
+ *		array - the 1.X element array
+ *		token - the element's offset in it
+ ***********************************************************************/
+static void
+GetOldCharAttr(ConvertTextFrame *f, const byte *array, word token)
+{
+    const byte *e = array + token;		/* the old element */
+    VisTextCharAttr *ca = &f->element.charAttr;
+
+    /* load the default character attribute */
+    TextMapDefaultCharAttr(VIS_TEXT_INITIAL_CHAR_ATTR, ca);
+
+    /* set the style to be based on */
+    ca->VTCA_meta.SSEH_style = f->newStyle;
+
+    /* copy attributes */
+    ca->VTCA_fontID = CvtGet16(e + OVTS_FONT);
+    ca->VTCA_pointSize.WBF_frac = e[OVTS_POINT_SIZE];
+    ca->VTCA_pointSize.WBF_int = (sword) CvtGet16(e + OVTS_POINT_SIZE + 1);
+    ca->VTCA_textStyles = e[OVTS_TEXT_STYLE];
+    ca->VTCA_grayScreen = ConvertForegroundColor(e + OVTS_COLOR,
+						 &ca->VTCA_color);
+    ca->VTCA_trackKerning = (sword) CvtGet16(e + OVTS_TRACK_KERNING);
+}
+
+/***********************************************************************
+ *		GetOldParaAttr
+ ***********************************************************************
+ * SYNOPSIS:	Get a 2.0 paragraph attribute from a 1.X ruler.
+ * PASS:	f - frame (result in f->element.paraAttr)
+ *		array - the 1.X ruler array, arraySize its size
+ *		token - the ruler's OVTR_token
+ * NOTES:	The rulers follow each other after the ElementArray
+ *		header.  The asm searched without end until it found the
+ *		token; here the search stops at the end of the chunk,
+ *		and a ruler not found leaves the default attributes.
+ ***********************************************************************/
+static void
+GetOldParaAttr(ConvertTextFrame *f, const byte *array, word arraySize,
+	       word token)
+{
+    VisTextParaAttr *pa = &f->element.paraAttr.VTMPA_paraAttr;
+    const byte *e = array + EA_SIZE;		/* first element */
+    const byte *end = array + arraySize;
+    word border, w, i, numTabs;
+    byte attrs, defTabs;
+
+    /* point at the old element */
+    while (e + OVTR_TAB_LIST <= end && CvtGet16(e + OVTR_TOKEN) != token)
+	e += OVTR_TAB_LIST + e[OVTR_NUMBER_OF_TABS] * OT_SIZE;
+
+    /* load the default paragraph attribute */
+    TextMapDefaultParaAttr(VIS_TEXT_INITIAL_PARA_ATTR, pa);
+
+    /* set the style to be based on */
+    pa->VTPA_meta.SSEH_style = f->newStyle;
+
+    if (e + OVTR_TAB_LIST > end) {
+	EC_WARNING(-1);			/* CONVERT_ERROR: no such ruler */
+	return;
+    }
+
+    /* copy border */
+    border = CvtGet16(e + OVTR_BORDER);
+    if (!border)
+	border = 2 << OVTBF_SPACING_OFFSET;
+    w = border & VIS_TEXT_PARA_BORDER_FLAGS_MASK; /* no spacing, shadow */
+    if ((border & OVTBF_SHADOW) && !(border & OVTBF_DOUBLE))
+	w |= VTPBF_SHADOW;
+    pa->VTPA_borderFlags = w;
+
+    /* widths in points * 8 */
+    pa->VTPA_borderWidth = (byte) (((border & OVTBF_WIDTH) +
+				    (1 << OVTBF_WIDTH_OFFSET)) >>
+				   (OVTBF_WIDTH_OFFSET - 3));
+    pa->VTPA_borderSpacing = (byte) ((border & OVTBF_SPACING) >>
+				     (OVTBF_SPACING_OFFSET - 3));
+    w = (border & OVTBF_SHADOW) << (3 - OVTBF_SHADOW_OFFSET);
+    pa->VTPA_borderShadow = (byte) w ? (byte) w : 1 * 8;
+
+    /* copy border color */
+    pa->VTPA_borderGrayScreen =
+	ConvertForegroundColor(e + OVTR_BORDER_COLOR, &pa->VTPA_borderColor);
+
+    /* copy attributes: the justification is in the same bits */
+    attrs = e[OVTR_ATTRIBUTES];
+    pa->VTPA_attributes = (pa->VTPA_attributes & ~VTPAA_JUSTIFICATION) |
+			  ((word) (attrs & OVTRA_JUSTIFICATION) << 8);
+
+    defTabs = (attrs & OVTRA_DEFAULT_TABS) >> OVTRA_DEFAULT_TABS_OFFSET;
+    if (defTabs == OVTDT_NONE)
+	pa->VTPA_defaultTabs = 0;
+    else if (defTabs == OVTDT_HALF_INCH)
+	pa->VTPA_defaultTabs = (72 * 8) / 2;
+    else if (defTabs == OVTDT_INCH)
+	pa->VTPA_defaultTabs = 72 * 8;
+    else
+	pa->VTPA_defaultTabs = 227;
+
+    /* copy margins */
+    pa->VTPA_leftMargin = (word) (CvtGet16(e + OVTR_LEFT_MARGIN) << 3);
+    pa->VTPA_rightMargin = (word) (CvtGet16(e + OVTR_RIGHT_MARGIN) << 3);
+    pa->VTPA_paraMargin = (word) (CvtGet16(e + OVTR_PARA_MARGIN) << 3);
+
+    /* copy line spacing and stuff (BBFixed to 13.3) */
+    pa->VTPA_lineSpacing = CvtGet16(e + OVTR_LINE_SPACING);
+    pa->VTPA_leading = (word) (CvtGet16(e + OVTR_LEADING) << 3);
+    pa->VTPA_spaceOnTop = CvtGet16(e + OVTR_SPACE_ON_TOP) >> 5;
+    pa->VTPA_spaceOnBottom = CvtGet16(e + OVTR_SPACE_ON_BOTTOM) >> 5;
+
+    /* copy color */
+    pa->VTPA_bgGrayScreen =
+	ConvertBackgroundColor(e + OVTR_BG_COLOR, &pa->VTPA_bgColor);
+
+    /* copy tabs */
+    numTabs = e[OVTR_NUMBER_OF_TABS];
+    if (!numTabs)
+	return;
+    if (numTabs > VIS_TEXT_MAX_TABS)
+	numTabs = VIS_TEXT_MAX_TABS;
+    pa->VTPA_numberOfTabs = (byte) numTabs;
+    for (i = 0; i < numTabs; i++) {
+	const byte *ot = e + OVTR_TAB_LIST + i * OT_SIZE;
+	Tab *nt = &f->element.paraAttr.VTMPA_tabs[i];
+	byte a = ot[OT_ATTR];
+
+	nt->T_position = (word) (CvtGet16(ot + OT_POSITION) << 3);
+	nt->T_attr = a & OTA_LEADER_AND_TYPE;	/* type and leader */
+	nt->T_lineWidth = (byte) ((a & OTA_LINE_WIDTH) >>
+				  (OTA_LINE_WIDTH_OFFSET - 3));
+	nt->T_lineSpacing = (byte) ((a & OTA_LINE_SPACING) >>
+				    (OTA_LINE_SPACING_OFFSET - 3));
+	nt->T_grayScreen = SDM_100;
+	nt->T_anchor = '.';
+    }
+}
+
+/***********************************************************************
+ *		defaultGStringGraphic / defaultPageNumberGraphic
+ ***********************************************************************
+ * SYNOPSIS:	The asm's default graphics: a gstring one (identity
+ *		matrix), or the page number variable one.
+ ***********************************************************************/
+static void
+defaultGStringGraphic(VisTextGraphic *g)
+{
+    memset(g, 0, sizeof(*g));
+    g->VTG_type = VTGT_GSTRING;
+    g->VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e11.WWF_int = 1;
+    g->VTG_data.VTGD_gstring.VTGG_tmatrix.TM_e22.WWF_int = 1;
+}
+
+static void
+defaultPageNumberGraphic(VisTextGraphic *g)
+{
+    memset(g, 0, sizeof(*g));
+    g->VTG_type = VTGT_VARIABLE;
+    g->VTG_flags = VTGF_DRAW_FROM_BASELINE;
+    g->VTG_data.VTGD_variable.VTGV_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    g->VTG_data.VTGD_variable.VTGV_type = VTVT_PAGE_NUMBER;
+    g->VTG_data.VTGD_variable.VTGV_privateData[0] = VTNT_NUMBER;
+}
+
+/***********************************************************************
+ *		GetOldGraphic
+ ***********************************************************************
+ * SYNOPSIS:	Get a 2.0 graphic from a 1.X one.
+ * PASS:	f - frame (result in f->graphic)
+ *		array - the 1.X graphic element array
+ *		token - the element's offset in it
+ * NOTES:	A gstring graphic's 1.X gstring is converted into a new
+ *		VM chain in the same file (ConvertGString, the original
+ *		kept).  The asm died on an error in EC; here the graphic
+ *		then has no gstring.
+ ***********************************************************************/
+static void
+GetOldGraphic(ConvertTextFrame *f, const byte *array, word token)
+{
+    const byte *e = array + token;		/* the old element */
+    VMBlockHandle newBlock = 0;
+
+    /* load the default graphic */
+    if (e[OVTG_TYPE] == OVTGT_GSTRING_METHOD) {
+	defaultPageNumberGraphic(&f->graphic);
+	return;
+    }
+    defaultGStringGraphic(&f->graphic);
+
+    /* this is a gstring based graphic */
+    f->graphic.VTG_size.XYS_width = CvtGet16(e + OVTG_SIZE_WIDTH);
+    f->graphic.VTG_size.XYS_height = CvtGet16(e + OVTG_SIZE_HEIGHT);
+
+    if (ConvertGString(f->file, CvtGet16(e + OVTG_DATA_VM_BLOCK), f->file,
+		       0, &newBlock) != GSCS_NO_ERROR)
+    {
+	EC_WARNING(-1);			/* CONVERT_ERROR */
+	newBlock = 0;
+    }
+    f->graphic.VTG_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(newBlock);
+}
+
+/***********************************************************************
+ *		ConvertForegroundColor
+ ***********************************************************************
+ * SYNOPSIS:	Convert an old color (OSetColorParams) to a new one.
+ * PASS:	old - the 1.X color; color - the ColorQuad to fill in
+ * RETURN:	the gray screen (SystemDrawMask)
+ ***********************************************************************/
+static SystemDrawMask
+ConvertForegroundColor(const byte *old, ColorQuad *color)
+{
+    byte gray = (old[1] & OVTCMM_GRAY_SCREEN) >> OVTCMM_GRAY_SCREEN_OFFSET;
+
+    color->CQ_redOrIndex = old[0];
+    color->CQ_info = old[1] & OVTCMM_COLOR_FLAG;	/* biff unneeded flags */
+    color->CQ_green = old[2];
+    color->CQ_blue = old[3];
+
+    switch (gray) {
+    case OVTGS_25:	return SDM_25;
+    case OVTGS_50:	return SDM_50;
+    case OVTGS_75:	return SDM_75;
+    default:		return SDM_100;
+    }
+}
+
+/***********************************************************************
+ *		ConvertBackgroundColor
+ ***********************************************************************
+ * SYNOPSIS:	Convert an old background color to a new one: the gray
+ *		screens are one step lighter, and 100% white becomes 0%.
+ * PASS:	old - the 1.X color; color - the ColorQuad to fill in
+ * RETURN:	the gray screen (SystemDrawMask)
+ ***********************************************************************/
+static SystemDrawMask
+ConvertBackgroundColor(const byte *old, ColorQuad *color)
+{
+    byte gray = (old[1] & OVTCMM_GRAY_SCREEN) >> OVTCMM_GRAY_SCREEN_OFFSET;
+    SystemDrawMask sdm;
+
+    color->CQ_redOrIndex = old[0];
+    color->CQ_info = old[1] & OVTCMM_COLOR_FLAG;	/* biff unneeded flags */
+    color->CQ_green = old[2];
+    color->CQ_blue = old[3];
+
+    switch (gray) {
+    case OVTGS_25:	sdm = SDM_12_5; break;
+    case OVTGS_50:	sdm = SDM_25; break;
+    case OVTGS_75:	sdm = SDM_50; break;
+    default:		sdm = SDM_100; break;
+    }
+
+    /* a little hack here -- if the color is 100% WHITE, change it to 0% */
+    if (sdm == SDM_100 && color->CQ_info == CF_INDEX &&
+	color->CQ_redOrIndex == C_WHITE)
+    {
+	sdm = SDM_0;
+    }
+    return sdm;
+}

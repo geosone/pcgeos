@@ -1,0 +1,742 @@
+/***********************************************************************
+ * convertDrawDocument.goc -- convertDrawDocument.asm in C: a 1.X
+ * GeoDraw document converted to a 2.0 one in place.
+ *
+ * The document (already a 2.0 VM file, convertVM.c) is initialized as a
+ * new GeoDraw document; its size and orientation come from the 1.X
+ * document data, and every 1.X graphic object of the old body becomes a
+ * 2.0 grobj of the new body.  The old blocks are freed after.
+ *
+ * The 1.X objects are DOS16 bytes (convertInt.h): the offsets are those
+ * of convertDrawDocument.def, from the start of the object's master
+ * part (OLD_GROBJ_MASTER_CLASS_OFFSET).  An optr in them is the chunk
+ * word, then the handle word; the handle is an unrelocated DOS16 one
+ * relative to the block it is in.
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <grobj.goh>
+@include <Objects/splineC.goh>
+@include <Internal/convert.goh>
+#include "convertInt.h"
+#include <print.h>
+#include <string.h>
+
+/* the 2.0 DrawMapBlock (GeoDraw drawInt.goh: packed to DOS16) */
+#define DMB_BODY_RULER_GOAM		0	/* word */
+#define DMB_WIDTH			2	/* dword */
+#define DMB_HEIGHT			6	/* dword */
+#define DMB_ORIENTATION			10	/* PageLayout */
+
+/* DrawDocMap1X and DrawDocData1X */
+#define DDM_1X_DOCUMENT_DATA		0	/* word */
+#define DDM_1X_BODY_BLOCK		2	/* word */
+#define DDD_1X_WIDTH			0	/* word */
+#define DDD_1X_HEIGHT			2	/* word */
+#define DDD_1X_ORIENTATION		4	/* PaperOrientation */
+
+/* the old objects (convertDrawDocument.def) */
+#define OLD_BODY_CHUNK_HANDLE		0x24
+#define OLD_VIS_MASTER_CLASS_OFFSET	4
+#define OLD_GROBJ_MASTER_CLASS_OFFSET	6
+#define OLD_VI_LINK_OFFSET		13
+#define OLD_VCI_FIRST_CHILD_OFFSET	17
+#define FIRST_EXPORTED_POSSIBLE_GROBJ_CLASS 9
+#define THE_REST_OF_OI_CRAP		40
+
+#define SIZE_RECTANGLE			8
+#define SIZE_WWFIXED			4
+#define SIZE_POINT			4
+#define SIZE_POINT_WWFIXED		8
+#define SIZE_LINE_ATTR_1X		12	/* LineAttrStruc1X, aligned */
+#define SIZE_AREA_ATTR_1X		8	/* AreaAttrStruc1X, aligned */
+
+#define OLD_OI_baseBounds	23
+#define OLD_OI_drawPt		(OLD_OI_baseBounds + SIZE_RECTANGLE)
+#define OLD_OI_rotateDegrees	(OLD_OI_drawPt + 4 * SIZE_WWFIXED)
+#define OLD_OI_rotatePtOffset	(OLD_OI_rotateDegrees + 2)
+#define OLD_OI_scaleX		(OLD_OI_rotatePtOffset + SIZE_POINT_WWFIXED + \
+				 4 * SIZE_POINT)
+#define OLD_OI_scaleY		(OLD_OI_scaleX + SIZE_WWFIXED)
+#define OLD_LA_foreAttr		(OLD_OI_scaleY + THE_REST_OF_OI_CRAP)
+#define OLD_LA_backAttr		(OLD_LA_foreAttr + SIZE_LINE_ATTR_1X)
+#define OLD_AA_foreAttr		(OLD_LA_backAttr + SIZE_LINE_ATTR_1X)
+#define OLD_AA_backAttr		(OLD_AA_foreAttr + SIZE_AREA_ATTR_1X)
+#define OLD_PI_baseLMem		(OLD_LA_backAttr + SIZE_LINE_ATTR_1X)
+#define OLD_PI_numPtsInBase	(OLD_PI_baseLMem + 2 + 2)
+#define OLD_PGI_baseLMem	(OLD_AA_backAttr + SIZE_AREA_ATTR_1X)
+#define OLD_PGI_numPtsInBase	(OLD_PGI_baseLMem + 2 + 2)
+#define OLD_GSI_vmemBlockHandle	(OLD_OI_scaleY + THE_REST_OF_OI_CRAP)
+#define OLD_BI_vmemBlockHandle	(OLD_AA_backAttr + SIZE_AREA_ATTR_1X)
+
+/* Rectangle, WWFixed (frac, int) */
+#define R_LEFT		0
+#define R_TOP		2
+#define R_RIGHT		4
+#define R_BOTTOM	6
+
+/* AreaAttrStruc1X / LineAttrStruc1X */
+#define AAS_1X_r		0
+#define AAS_1X_g		2
+#define AAS_1X_b		3
+#define AAS_1X_mask		5
+#define AAS_1X_drawMode		6
+#define AAS_1X_areaInfo		7
+#define AAIR1X_filled		0x80
+#define AAIR1X_transparent	0x40
+#define LAS_1X_r		0
+#define LAS_1X_g		2
+#define LAS_1X_b		3
+#define LAS_1X_end		4
+#define LAS_1X_join		5
+#define LAS_1X_width		6
+#define LAS_1X_mask		9
+#define LAS_1X_style		10
+
+/* a converter: the new grobj in *newObj and TRUE, or FALSE (none) */
+typedef Boolean ConvertRoutine(optr body, MemHandle oldBlock, byte *old,
+			       ChunkHandle oldChunk, VMFileHandle file,
+			       optr *newObj);
+
+/* the master (grobj) part of an old object */
+static byte *OldPart(byte *old)
+{
+    return old + CvtGet16(old + OLD_GROBJ_MASTER_CLASS_OFFSET);
+}
+
+/* a WWFixed of the old data */
+static WWFixed OldWWFixed(const byte *p)
+{
+    WWFixed w;
+
+    w.WWF_frac = CvtGet16(p);
+    w.WWF_int = (sword) CvtGet16(p + 2);
+    return w;
+}
+
+static WWFixedAsDWord AsDWord(WWFixed w)
+{
+    return ((dword) (word) w.WWF_int << 16) | w.WWF_frac;
+}
+
+static WWFixed FromDWord(WWFixedAsDWord d)
+{
+    WWFixed w;
+
+    w.WWF_frac = (word) d;
+    w.WWF_int = (sword) (d >> 16);
+    return w;
+}
+
+/***********************************************************************
+ *		DrawUndoIgnoreActions / DrawUndoAcceptActions
+ ***********************************************************************
+ * MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS (not flushing) / _ACCEPT_ACTIONS
+ * sent to the process.
+ */
+void DrawUndoIgnoreActions(void)
+{
+    @send GeodeGetProcessHandle()::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(FALSE);
+}
+
+void DrawUndoAcceptActions(void)
+{
+    @send GeodeGetProcessHandle()::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
+}
+
+/***********************************************************************
+ *		ConvertObjectCenter
+ ***********************************************************************
+ * The center of the old object: OI_drawPt + OI_rotatePtOffset.
+ */
+static void ConvertObjectCenter(const byte *part, PointDWFixed *center)
+{
+    dword x = CvtGet32(part + OLD_OI_drawPt) +
+	      CvtGet32(part + OLD_OI_rotatePtOffset);
+    dword y = CvtGet32(part + OLD_OI_drawPt + SIZE_WWFIXED) +
+	      CvtGet32(part + OLD_OI_rotatePtOffset + SIZE_WWFIXED);
+
+    center->PDF_x.DWF_frac = (word) x;
+    center->PDF_x.DWF_int = (sword) (x >> 16);
+    center->PDF_y.DWF_frac = (word) y;
+    center->PDF_y.DWF_int = (sword) (y >> 16);
+}
+
+/***********************************************************************
+ *		ConvertTransform
+ ***********************************************************************
+ * The position, size and rotation of the new grobj from the old one's:
+ * the size is the base bounds times the scale.
+ */
+static void ConvertTransform(byte *old, optr grobj)
+{
+    byte *part = OldPart(old);
+    BasicInit bi;
+    sword w, h;
+    WWFixed s;
+    WWFixedAsDWord angle;
+    word degrees;
+
+    memset(&bi, 0, sizeof(bi));
+    ConvertObjectCenter(part, &bi.BI_center);
+
+    w = (sword) (CvtGet16(part + OLD_OI_baseBounds + R_RIGHT) -
+		 CvtGet16(part + OLD_OI_baseBounds + R_LEFT));
+    s = OldWWFixed(part + OLD_OI_scaleX);
+    bi.BI_width = w == 1 ? s
+			 : FromDWord(GrMulWWFixed(AsDWord(s),
+						  (dword) (word) w << 16));
+    h = (sword) (CvtGet16(part + OLD_OI_baseBounds + R_BOTTOM) -
+		 CvtGet16(part + OLD_OI_baseBounds + R_TOP));
+    s = OldWWFixed(part + OLD_OI_scaleY);
+    bi.BI_height = h == 1 ? s
+			  : FromDWord(GrMulWWFixed(AsDWord(s),
+						   (dword) (word) h << 16));
+
+    /*		[cos w	-sin w]
+     * transform = [sin w	 cos w]		w = OI_rotateDegrees */
+    degrees = CvtGet16(part + OLD_OI_rotateDegrees);
+    if (!degrees) {
+	bi.BI_transform.GTM_e11.WWF_int = 1;
+	bi.BI_transform.GTM_e22.WWF_int = 1;
+    } else {
+	angle = (dword) degrees << 16;
+	bi.BI_transform.GTM_e11 = FromDWord(GrQuickCosine(angle));
+	bi.BI_transform.GTM_e22 = bi.BI_transform.GTM_e11;
+	bi.BI_transform.GTM_e21 = FromDWord(GrQuickSine(angle));
+	bi.BI_transform.GTM_e12 =
+	    FromDWord((WWFixedAsDWord) -(sdword) AsDWord(bi.BI_transform.GTM_e21));
+    }
+    @call grobj::MSG_GO_INIT_BASIC_DATA(&bi);
+}
+
+/***********************************************************************
+ *		ReconvertCenter
+ ***********************************************************************
+ * The center of the new grobj set again from the old one's.
+ */
+static void ReconvertCenter(byte *old, optr grobj)
+{
+    PointDWFixed center;
+
+    ConvertObjectCenter(OldPart(old), &center);
+    @call grobj::MSG_GO_MOVE_CENTER_ABS(&center);
+}
+
+/***********************************************************************
+ *		ConvertTransformKeepingScale
+ ***********************************************************************
+ * As ConvertTransform, but the size is the base bounds and the scale
+ * goes into the transform (built in a windowless gstate).
+ */
+static void ConvertTransformKeepingScale(byte *old, optr grobj)
+{
+    byte *part = OldPart(old);
+    BasicInit bi;
+    GStateHandle gs;
+    TransMatrix tm;
+
+    memset(&bi, 0, sizeof(bi));
+    ConvertObjectCenter(part, &bi.BI_center);
+    bi.BI_width.WWF_int = (sword) (CvtGet16(part + OLD_OI_baseBounds +
+					    R_RIGHT) -
+				   CvtGet16(part + OLD_OI_baseBounds + R_LEFT));
+    bi.BI_height.WWF_int = (sword) (CvtGet16(part + OLD_OI_baseBounds +
+					     R_BOTTOM) -
+				    CvtGet16(part + OLD_OI_baseBounds + R_TOP));
+
+    gs = GrCreateState(0);
+    GrApplyRotation(gs, (dword) CvtGet16(part + OLD_OI_rotateDegrees) << 16);
+    GrApplyScale(gs, CvtGet32(part + OLD_OI_scaleX),
+		 CvtGet32(part + OLD_OI_scaleY));
+    GrGetTransform(gs, &tm);
+    bi.BI_transform.GTM_e11 = tm.TM_e11;
+    bi.BI_transform.GTM_e12 = tm.TM_e12;
+    bi.BI_transform.GTM_e21 = tm.TM_e21;
+    bi.BI_transform.GTM_e22 = tm.TM_e22;
+    GrDestroyState(gs);
+    @call grobj::MSG_GO_INIT_BASIC_DATA(&bi);
+}
+
+/***********************************************************************
+ *		InitializeAttributes
+ ***********************************************************************
+ * The new grobj's attributes set to the defaults.
+ */
+static void InitializeAttributes(optr grobj)
+{
+    @call grobj::MSG_GO_INIT_TO_DEFAULT_ATTRS();
+}
+
+/***********************************************************************
+ *		ConvertAreaAttributes
+ ***********************************************************************
+ * The area attributes of the new grobj from the old one's.  The first
+ * 25 DrawMasks of 1.X were patterns: some become hatch patterns.
+ */
+static void ConvertAreaAttributes(byte *old, optr grobj)
+{
+    const byte *aa = OldPart(old) + OLD_AA_foreAttr;
+    byte mask = aa[AAS_1X_mask];
+    GraphicPattern pat;
+
+    @call grobj::MSG_GO_SET_AREA_COLOR(aa[AAS_1X_r], aa[AAS_1X_g],
+				       aa[AAS_1X_b]);
+    /* usable defaults */
+    @call grobj::MSG_GO_SET_AREA_MASK(SDM_100);
+    pat.HP_type = PT_SOLID;
+    pat.HP_data = 0;
+    @call grobj::MSG_GO_SET_AREA_PATTERN(pat);
+
+    if (mask >= 25)
+	@call grobj::MSG_GO_SET_AREA_MASK(mask);
+    else {
+	/* the mask is a pattern (slanted brick and the like) */
+	pat.HP_type = PT_SYSTEM_HATCH;
+	switch (mask) {
+	case 23: pat.HP_data = SH_HORIZONTAL; break;
+	case 24: pat.HP_data = SH_VERTICAL; break;
+	case 4:	 pat.HP_data = SH_45_DEGREE; break;	/* MASK_DIAG_NE */
+	case 5:	 pat.HP_data = SH_135_DEGREE; break;	/* MASK_DIAG_NW */
+	case 8:	 pat.HP_data = SH_BRICK; break;		/* MASK_BRICK */
+	case 9:	 pat.HP_data = SH_SLANTED_BRICK; break;	/* MASK_SLANT_BRICK */
+	default: pat.HP_type = PT_SOLID; break;
+	}
+	if (pat.HP_type == PT_SYSTEM_HATCH)
+	    @call grobj::MSG_GO_SET_AREA_PATTERN(pat);
+    }
+
+    @call grobj::MSG_GO_SET_AREA_DRAW_MODE(aa[AAS_1X_drawMode]);
+    if (!(aa[AAS_1X_areaInfo] & AAIR1X_filled)) {
+	/* an unfilled 1.X object may still have had an area mask: none,
+	 * and transparent so the background is not drawn either */
+	@call grobj::MSG_GO_SET_AREA_MASK(SDM_0);
+	@call grobj::MSG_GO_SET_TRANSPARENCY(TRUE);
+    } else
+	@call grobj::MSG_GO_SET_TRANSPARENCY(
+		(aa[AAS_1X_areaInfo] & AAIR1X_transparent) ? TRUE : FALSE);
+}
+
+/***********************************************************************
+ *		ConvertLineAttributes
+ ***********************************************************************
+ * The line attributes of the new grobj from the old one's.  2.0 has no
+ * line patterns: a pattern mask becomes SDM_100.  (As in the asm the
+ * join is sent as MSG_GO_SET_LINE_END, so the end the object keeps is
+ * the old join.)
+ */
+static void ConvertLineAttributes(byte *old, optr grobj)
+{
+    const byte *la = OldPart(old) + OLD_LA_foreAttr;
+    byte mask = la[LAS_1X_mask];
+    WWFixed width;
+
+    @call grobj::MSG_GO_SET_LINE_COLOR(la[LAS_1X_r], la[LAS_1X_g],
+				       la[LAS_1X_b]);
+    @call grobj::MSG_GO_SET_LINE_MASK(mask >= 25 ? mask : SDM_100);
+    @call grobj::MSG_GO_SET_LINE_END(la[LAS_1X_end]);
+    @call grobj::MSG_GO_SET_LINE_END(la[LAS_1X_join]);
+    @call grobj::MSG_GO_SET_LINE_STYLE(la[LAS_1X_style]);
+    width.WWF_frac = 0;
+    width.WWF_int = (sword) CvtGet16(la + LAS_1X_width);
+    @call grobj::MSG_GO_SET_LINE_WIDTH(width);
+}
+
+/***********************************************************************
+ *		SetPointsCommon
+ ***********************************************************************
+ * The points of the spline of the guardian grobj set to the passed
+ * (DOS16) ones.
+ */
+static void SetPointsCommon(optr grobj, const byte *points, word count)
+{
+    SplineSetPointParams params;
+    MemHandle mh;
+    Point *p;
+    optr ward;
+    word i;
+
+    mh = MemAlloc((count ? count : 1) * sizeof(Point), HF_DYNAMIC,
+		  HAF_STANDARD_LOCK | HAF_NO_ERR);
+    p = MemDeref(mh);
+    for (i = 0; i < count; i++) {
+	p[i].P_x = (sword) CvtGet16(points + i * SIZE_POINT);
+	p[i].P_y = (sword) CvtGet16(points + i * SIZE_POINT + 2);
+    }
+    ward = @call grobj::MSG_GOVG_GET_VIS_WARD_OD();
+    params.SSPP_points = p;
+    params.SSPP_numPoints = count;
+    params.SSPP_flags = SSPT_POINT << SSPF_TYPE_OFFSET;
+    @call ward::MSG_SPLINE_SET_POINTS(params);
+    MemFree(mh);
+}
+
+/***********************************************************************
+ *		ConvertPolylinePoints / ConvertPolygonPoints
+ ***********************************************************************
+ * The points of the new spline from the old object's; an open curve
+ * for a polyline, a closed one for a polygon.
+ */
+static void ConvertPolylinePoints(MemHandle oldBlock, byte *old, optr grobj)
+{
+    byte *part = OldPart(old);
+    const byte *pts = ConvertOldDeref(oldBlock,
+				      CvtGet16(part + OLD_PI_baseLMem));
+    optr ward;
+
+    SetPointsCommon(grobj, pts, pts ? CvtGet16(part + OLD_PI_numPtsInBase)
+				    : 0);
+    ward = @call grobj::MSG_GOVG_GET_VIS_WARD_OD();
+    @call ward::MSG_SPLINE_OPEN_CURVE();
+}
+
+static void ConvertPolygonPoints(MemHandle oldBlock, byte *old, optr grobj)
+{
+    byte *part = OldPart(old);
+    const byte *pts = ConvertOldDeref(oldBlock,
+				      CvtGet16(part + OLD_PGI_baseLMem));
+    optr ward;
+
+    SetPointsCommon(grobj, pts, pts ? CvtGet16(part + OLD_PGI_numPtsInBase)
+				    : 0);
+    ward = @call grobj::MSG_GOVG_GET_VIS_WARD_OD();
+    @call ward::MSG_SPLINE_CLOSE_CURVE();
+}
+
+/***********************************************************************
+ *		ConvertNothing
+ ***********************************************************************
+ * An arc: nothing (no grobj).
+ */
+static Boolean ConvertNothing(optr body, MemHandle oldBlock, byte *old,
+			      ChunkHandle oldChunk, VMFileHandle file,
+			      optr *newObj)
+{
+    (void) body; (void) oldBlock; (void) old; (void) oldChunk;
+    (void) file; (void) newObj;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ConvertRectangle / ConvertEllipse / ConvertLine
+ ***********************************************************************
+ * A new rectangle / ellipse / line from the old one.
+ */
+static Boolean ConvertShape(optr body, byte *old, ClassStruct *cls,
+			    Boolean area, optr *newObj)
+{
+    optr o = @call body::MSG_GB_INSTANTIATE_GROBJ(cls);
+
+    ConvertTransform(old, o);
+    InitializeAttributes(o);
+    if (area)
+	ConvertAreaAttributes(old, o);
+    ConvertLineAttributes(old, o);
+    *newObj = o;
+    return TRUE;
+}
+
+static Boolean ConvertRectangle(optr body, MemHandle oldBlock, byte *old,
+				ChunkHandle oldChunk, VMFileHandle file,
+				optr *newObj)
+{
+    (void) oldBlock; (void) oldChunk; (void) file;
+    return ConvertShape(body, old, (ClassStruct *) &RectClass, TRUE, newObj);
+}
+
+static Boolean ConvertEllipse(optr body, MemHandle oldBlock, byte *old,
+			      ChunkHandle oldChunk, VMFileHandle file,
+			      optr *newObj)
+{
+    (void) oldBlock; (void) oldChunk; (void) file;
+    return ConvertShape(body, old, (ClassStruct *) &EllipseClass, TRUE,
+			newObj);
+}
+
+static Boolean ConvertLine(optr body, MemHandle oldBlock, byte *old,
+			   ChunkHandle oldChunk, VMFileHandle file,
+			   optr *newObj)
+{
+    (void) oldBlock; (void) oldChunk; (void) file;
+    return ConvertShape(body, old, (ClassStruct *) &LineClass, FALSE,
+			newObj);
+}
+
+/* a spline guardian with its ward, for a polyline or polygon */
+static optr NewGuardianWithWard(optr body, ClassStruct *cls)
+{
+    optr g = @call body::MSG_GB_INSTANTIATE_GROBJ(cls);
+    MemHandle wardBlock = @call body::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+
+    (void) @call g::MSG_GOVG_CREATE_VIS_WARD(wardBlock);
+    return g;
+}
+
+/***********************************************************************
+ *		ConvertPolyline
+ ***********************************************************************
+ * A new spline (open) from the old polyline.
+ */
+static Boolean ConvertPolyline(optr body, MemHandle oldBlock, byte *old,
+			       ChunkHandle oldChunk, VMFileHandle file,
+			       optr *newObj)
+{
+    optr g = NewGuardianWithWard(body, (ClassStruct *) &SplineGuardianClass);
+
+    (void) oldChunk; (void) file;
+    ConvertTransformKeepingScale(old, g);
+    InitializeAttributes(g);
+    ConvertLineAttributes(old, g);
+    ConvertPolylinePoints(oldBlock, old, g);
+    /* again, to undo any repositioning by the points */
+    ReconvertCenter(old, g);
+    *newObj = g;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ConvertPolygon
+ ***********************************************************************
+ * A new spline (closed) from the old polygon.
+ */
+static Boolean ConvertPolygon(optr body, MemHandle oldBlock, byte *old,
+			      ChunkHandle oldChunk, VMFileHandle file,
+			      optr *newObj)
+{
+    optr g = NewGuardianWithWard(body, (ClassStruct *) &SplineGuardianClass);
+
+    (void) oldChunk; (void) file;
+    ConvertTransformKeepingScale(old, g);
+    InitializeAttributes(g);
+    ConvertLineAttributes(old, g);
+    ConvertAreaAttributes(old, g);
+    ConvertPolygonPoints(oldBlock, old, g);
+    ReconvertCenter(old, g);
+    *newObj = g;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ConvertBasicText
+ ***********************************************************************
+ * A new text guardian with the old text object's text.
+ */
+static Boolean ConvertBasicText(optr body, MemHandle oldBlock, byte *old,
+				ChunkHandle oldChunk, VMFileHandle file,
+				optr *newObj)
+{
+    optr g = @call body::MSG_GB_INSTANTIATE_GROBJ(
+				(ClassStruct *) &MultTextGuardianClass);
+    MemHandle wardBlock = @call body::MSG_GB_GET_BLOCK_FOR_ONE_GROBJ();
+    optr ward = @call g::MSG_GOVG_CREATE_VIS_WARD(wardBlock);
+
+    ConvertTransform(old, g);
+    InitializeAttributes(g);
+    ConvertOldTextObject(ConstructOptr(oldBlock, oldChunk), ward, 0, file);
+    *newObj = g;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ConvertGStringCommon
+ ***********************************************************************
+ * A new gstring grobj with the old object's gstring (the VM block at
+ * blockOffset in its master part) converted.  FALSE if the gstring
+ * could not be converted (no grobj to add).
+ */
+static Boolean ConvertGStringCommon(optr body, byte *old, VMFileHandle file,
+				    word blockOffset, optr *newObj)
+{
+    optr o = @call body::MSG_GB_INSTANTIATE_GROBJ(
+				(ClassStruct *) &GStringClass);
+    VMBlockHandle gs;
+
+    ConvertTransformKeepingScale(old, o);
+    InitializeAttributes(o);
+    if (ConvertGString(file, CvtGet16(OldPart(old) + blockOffset), file, 0,
+		       &gs) != GSCS_NO_ERROR)
+	return FALSE;
+    /* (the gstring is already in the file) */
+    @call o::MSG_GSO_SET_GSTRING_FOR_1X_CONVERT(0, gs);
+    *newObj = o;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ConvertGStringObject / ConvertBitmap
+ ***********************************************************************
+ * A new gstring grobj from the old gstring / bitmap object.
+ */
+static Boolean ConvertGStringObject(optr body, MemHandle oldBlock, byte *old,
+				    ChunkHandle oldChunk, VMFileHandle file,
+				    optr *newObj)
+{
+    (void) oldBlock; (void) oldChunk;
+    return ConvertGStringCommon(body, old, file, OLD_GSI_vmemBlockHandle,
+				newObj);
+}
+
+static Boolean ConvertBitmap(optr body, MemHandle oldBlock, byte *old,
+			     ChunkHandle oldChunk, VMFileHandle file,
+			     optr *newObj)
+{
+    (void) oldBlock; (void) oldChunk;
+    return ConvertGStringCommon(body, old, file, OLD_BI_vmemBlockHandle,
+				newObj);
+}
+
+/***********************************************************************
+ *		ConvertBitmapGStringCommon
+ ***********************************************************************
+ * The old object's gstring converted and parsed into the body at the
+ * object's center (no grobj of its own).  Not used, as in the asm.
+ */
+static Boolean __attribute__((unused))
+ConvertBitmapGStringCommon(optr body, byte *old, VMFileHandle file,
+			   word blockOffset)
+{
+    byte *part = OldPart(old);
+    VMBlockHandle gs;
+    PointDWFixed center;
+
+    if (ConvertGString(file, CvtGet16(part + blockOffset), file, 0, &gs) ==
+	GSCS_NO_ERROR) {
+	ConvertObjectCenter(part, &center);
+	GrObjBodyParseGString(body, file, gs, &center);
+    }
+    return FALSE;
+}
+
+/* by old class number, from FIRST_EXPORTED_POSSIBLE_GROBJ_CLASS */
+static ConvertRoutine *const grObjClassConversionRoutineTable[] = {
+    ConvertRectangle,
+    ConvertEllipse,
+    ConvertLine,
+    ConvertNothing,		/* arc */
+    ConvertBitmap,		/* bitmap */
+    ConvertPolyline,		/* polyline */
+    ConvertPolygon,		/* polygon */
+    ConvertBasicText,		/* basic text */
+    ConvertGStringObject	/* gstring */
+};
+
+/***********************************************************************
+ *		DoConvert
+ ***********************************************************************
+ * The old grobj *link (an unrelocated optr relative to *block)
+ * converted and added to the body; *link and *block become those of
+ * the next old grobj (its VI_link).
+ */
+static void DoConvert(optr body, word *linkChunk, word *linkHandle,
+		      MemHandle *block, VMFileHandle file)
+{
+    MemHandle oldBlock;
+    byte *old, *vis;
+    word index, chunk = *linkChunk;
+    optr o;
+
+    oldBlock = ConvertOldRelocHandle(*linkHandle, *block, file);
+    old = oldBlock ? (MemLock(oldBlock),
+		      ConvertOldDeref(oldBlock, chunk)) : NULL;
+    if (!old) {
+	if (oldBlock)
+	    MemUnlock(oldBlock);
+	*linkHandle = 0;		/* (damaged: no more) */
+	return;
+    }
+    /* the next one */
+    vis = old + CvtGet16(old + OLD_VIS_MASTER_CLASS_OFFSET);
+    *linkChunk = CvtGet16(vis + OLD_VI_LINK_OFFSET);
+    *linkHandle = CvtGet16(vis + OLD_VI_LINK_OFFSET + 2);
+
+    /* the class number is the segment of the class pointer */
+    index = (word) (CvtGet16(old + 2) - FIRST_EXPORTED_POSSIBLE_GROBJ_CLASS);
+    if (index < sizeof(grObjClassConversionRoutineTable) /
+		sizeof(grObjClassConversionRoutineTable[0]) &&
+	grObjClassConversionRoutineTable[index](body, oldBlock, old,
+						ConvertOldChunk(chunk), file, &o)) {
+	@call o::MSG_GO_NOTIFY_GROBJ_VALID();
+	@call body::MSG_GB_ADD_GROBJ(o, GOBAGOR_LAST |
+					GOBAGOF_DRAW_LIST_POSITION);
+    }
+    MemUnlock(oldBlock);
+    *block = oldBlock;
+}
+
+/***********************************************************************
+ *		DrawDocumentConvert1XBodyTo20Body
+ ***********************************************************************
+ * Every old grobj from the first child (an unrelocated optr relative
+ * to block) on converted and added to the new body.
+ */
+static void DrawDocumentConvert1XBodyTo20Body(optr body, word chunk,
+					      word handle, MemHandle block,
+					      VMFileHandle file)
+{
+    while (handle && !(chunk & LP_IS_PARENT))
+	DoConvert(body, &chunk, &handle, &block, file);
+}
+
+/***********************************************************************
+ *		ConvertDrawDocument
+ ***********************************************************************
+ * The 1.X GeoDraw document (opened as a 2.0 VM file) converted in
+ * place: initialized as a new document, its size and orientation from
+ * the old document data, its graphics from the old body, the old
+ * blocks freed, object relocation turned back on.  FALSE (no error).
+ */
+Boolean _pascal _export ConvertDrawDocument(optr document, ChunkHandle body)
+{
+    VMFileHandle file;
+    MemHandle list, mh, bodyMem, oldBodyMem;
+    byte *map, *data, *ob, *vis;
+    VMBlockHandle bodyBlock, newBodyBlock;
+    word width, height, chunk, handle;
+    byte orientation;
+
+    file = @call document::MSG_GEN_DOCUMENT_GET_FILE_HANDLE();
+    list = ConvertGetVMBlockList(file);
+    DrawUndoIgnoreActions();
+
+    /* the old map block: the old body and the document data */
+    map = VMLock(file, VMGetMapBlock(file), &mh);
+    bodyBlock = CvtGet16(map + DDM_1X_BODY_BLOCK);
+    data = VMLock(file, CvtGet16(map + DDM_1X_DOCUMENT_DATA), &bodyMem);
+    orientation = data[DDD_1X_ORIENTATION];
+    width = CvtGet16(data + DDD_1X_WIDTH);
+    height = CvtGet16(data + DDD_1X_HEIGHT);
+    VMUnlock(bodyMem);
+    VMUnlock(mh);
+
+    /* the new objects, the size and orientation in the new map block
+     * (a paper page layout is assumed) */
+    (void) @call document::MSG_GEN_DOCUMENT_INITIALIZE_DOCUMENT_FILE();
+    map = VMLock(file, VMGetMapBlock(file), &mh);
+    CvtSet32(map + DMB_HEIGHT, height);
+    CvtSet32(map + DMB_WIDTH, width);
+    CvtSet16(map + DMB_ORIENTATION,
+	     (word) ((orientation << 3) | PT_PAPER));	/* PLP_ORIENTATION */
+    newBodyBlock = CvtGet16(map + DMB_BODY_RULER_GOAM);
+    VMUnlock(mh);
+    VMLock(file, newBodyBlock, &bodyMem);
+
+    /* the first child of the old body */
+    ob = VMLock(file, bodyBlock, &oldBodyMem);
+    ob = ConvertOldDeref(oldBodyMem, OLD_BODY_CHUNK_HANDLE);
+    chunk = handle = 0;
+    if (ob) {
+	vis = ob + CvtGet16(ob + OLD_VIS_MASTER_CLASS_OFFSET);
+	chunk = CvtGet16(vis + OLD_VCI_FIRST_CHILD_OFFSET);
+	handle = CvtGet16(vis + OLD_VCI_FIRST_CHILD_OFFSET + 2);
+    }
+    VMUnlock(oldBodyMem);
+
+    DrawDocumentConvert1XBodyTo20Body(ConstructOptr(bodyMem, body), chunk,
+				      handle, oldBodyMem, file);
+    VMUnlock(bodyMem);
+    DrawUndoAcceptActions();
+
+    /* the old blocks go; relocation on again */
+    ConvertDeleteViaBlockList(file, list);
+    VMSetAttributes(file, VMA_OBJECT_ATTRS, 0);
+    return FALSE;
+}

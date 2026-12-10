@@ -94,3 +94,6 @@ export SearchReplaceControlClass
 export TextSetSpellLibrary
 export TextSetHyphenationCall
 export NoGraphicsTextClass
+# the defaults of the text attributes, for the convert library
+export TextMapDefaultCharAttr
+export TextMapDefaultParaAttr
