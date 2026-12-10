@@ -4,14 +4,14 @@
  * SP_IMPORT_EXPORT_DRIVERS: a chunk array of ImpexLibraryDescriptors
  * and one of ImpexFormatDescriptors, sorted by name.
  *
- * Port32: the asm found the libraries with FileEnum (GEOS executables
- * whose token matched tokenTable) and read each one's
- * TranslationLibraryHeader and format strings from its geode file
- * without loading it.  A Port32 geode file is a host module, so here
- * each "*.geo" of the directory is loaded (ImpexLoadLibrary), its token
- * checked (GeodeGetInfo), its TransLibraryHeader found by name
- * (GeodeFindExport) and its format table read from its strings
- * resource, then the library is freed again.
+ * The libraries are found as the asm found them: FileEnum of the GEOS
+ * executables whose token is one of tokenTable for a data class asked
+ * for (the kernel reads a Port32 geode file's token from its module).
+ * The asm then read each one's TranslationLibraryHeader and format
+ * strings from its geode file without loading it; a Port32 geode file
+ * is a host module, so here the library is loaded (ImpexLoadLibrary),
+ * its TransLibraryHeader found by name (GeodeFindExport) and its format
+ * table read from its strings resource, then it is freed again.
  */
 @include "impexInt.goh"
 
@@ -24,26 +24,59 @@ static const TokenTableStruct tokenTable[NUMBER_IMPEX_DATA_CLASSES] = {
     { IDC_FONT, XLAT_TOKEN_FONT_12, XLAT_TOKEN_FONT_34 }
 };
 
-/* the pattern of the libraries' files (the asm: FESF_GEOS_EXECS) */
-#define IMPEX_LIBRARY_PATTERN	"*.geo"
+/***********************************************************************
+ *		ImpexCheckLibraryType
+ ***********************************************************************
+ * SYNOPSIS:	Called during FileEnum: whether the library's token is
+ *		one of tokenTable for a data class asked for
+ *		(FEP_cbData1)
+ * RETURN:	non-zero to take it (the asm: carry clear)
+ ***********************************************************************/
+static word _pascal
+ImpexCheckLibraryType(struct _FileEnumParams *params,
+		      FileEnumCallbackData *fecd, word frame)
+{
+    const GeodeToken *token = FileEnumLocateAttr(fecd, FEA_TOKEN, NULL);
+    ImpexDataClasses dataClasses = (ImpexDataClasses) params->FEP_cbData1;
+    word w1, w2, i;
+
+    (void) frame;
+    if (!token)
+	return FALSE;
+    w1 = (word) ((byte) token->GT_chars[0] | (byte) token->GT_chars[1] << 8);
+    w2 = (word) ((byte) token->GT_chars[2] | (byte) token->GT_chars[3] << 8);
+    for (i = 0; i < NUMBER_IMPEX_DATA_CLASSES; i++)
+	if ((dataClasses & tokenTable[i].TTS_type) &&
+	    w1 == tokenTable[i].TTS_tokenWord1 &&
+	    w2 == tokenTable[i].TTS_tokenWord2)
+	    return TRUE;
+    return FALSE;
+}
+
+/* the attribute ImpexCheckLibraryType looks at */
+static const FileExtAttrDesc impexCBAttrs[] = {
+    { FEA_TOKEN, 0, sizeof(GeodeToken), 0 },
+    { FEA_END_OF_LIST, 0, 0, 0 }
+};
 
 /***********************************************************************
  *		LocateLibraries
  ***********************************************************************
- * SYNOPSIS:	The names of the library files in the current directory
+ * SYNOPSIS:	The names of the translation libraries in the current
+ *		directory for the data classes asked for
  * RETURN:	the count; *names = the block of ImpexFileNames (0: none)
  ***********************************************************************/
 static word
-LocateLibraries(MemHandle *names)
+LocateLibraries(ImpexDataClasses dataClasses, MemHandle *names)
 {
     FileEnumParams fep;
 
     memset(&fep, 0, sizeof(fep));
-    fep.FEP_searchFlags = FILE_ENUM_ALL_FILE_TYPES | FESF_CALLBACK;
+    fep.FEP_searchFlags = FESF_GEOS_EXECS | FESF_CALLBACK;
     fep.FEP_matchAttrs = NULL;
-    fep.FEP_callback = (void *) FESC_WILDCARD;
-    fep.FEP_cbData1 = (uintptr_t) IMPEX_LIBRARY_PATTERN;
-    fep.FEP_cbData2 = TRUE;			/* without case */
+    fep.FEP_callback = ImpexCheckLibraryType;
+    fep.FEP_callbackAttrs = (FileExtAttrDesc *) impexCBAttrs;
+    fep.FEP_cbData1 = dataClasses;
     fep.FEP_skipCount = 0;
     fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
     fep.FEP_returnSize = sizeof(ImpexFileName);
@@ -52,29 +85,6 @@ LocateLibraries(MemHandle *names)
     return FileEnum(&fep, names, NULL);
 }
 
-/***********************************************************************
- *		ImpexCheckLibraryType
- ***********************************************************************
- * SYNOPSIS:	Whether the library's token is one of tokenTable for a
- *		data class asked for
- * RETURN:	TRUE if not (the asm: carry set)
- ***********************************************************************/
-static Boolean
-ImpexCheckLibraryType(GeodeHandle lib, ImpexDataClasses dataClasses)
-{
-    GeodeToken token;
-    word w1, w2, i;
-
-    (void) GeodeGetInfo(lib, GGIT_TOKEN_ID, &token);
-    w1 = (word) ((byte) token.GT_chars[0] | (byte) token.GT_chars[1] << 8);
-    w2 = (word) ((byte) token.GT_chars[2] | (byte) token.GT_chars[3] << 8);
-    for (i = 0; i < NUMBER_IMPEX_DATA_CLASSES; i++)
-	if ((dataClasses & tokenTable[i].TTS_type) &&
-	    w1 == tokenTable[i].TTS_tokenWord1 &&
-	    w2 == tokenTable[i].TTS_tokenWord2)
-	    return FALSE;
-    return TRUE;
-}
 
 /* the state of ProcessLibrary (the asm's locals) */
 typedef struct {
@@ -132,13 +142,12 @@ AllocFormatDescriptor(ProcessLibraryState *pls,
  ***********************************************************************
  * SYNOPSIS:	Add the formats of a library (with the capability asked
  *		for) to the FormatInfo block
- * RETURN:	0 if all is well or the library is not of a data class
- *		asked for; else the ImpexError + 1 (the asm: carry set,
+ * RETURN:	0 if all is well; else the ImpexError + 1 (the asm: carry set,
  *		ax = the error)
  ***********************************************************************/
 static word
 ProcessLibrary(MemHandle fi, const TCHAR *fileName,
-	       ImpexFormatInfo capability, ImpexDataClasses dataClasses)
+	       ImpexFormatInfo capability)
 {
     const TranslationLibraryHeader *tlh;
     const ImpexFormatGeodeInfo *table;
@@ -155,8 +164,6 @@ ProcessLibrary(MemHandle fi, const TCHAR *fileName,
     lib = ImpexLoadLibrary(&desc, &gerr);
     if (!lib)
 	return IE_COULD_NOT_OPEN_XLIB + 1;
-    if (ImpexCheckLibraryType(lib, dataClasses))
-	goto done;			/* not one asked for: skip it */
 
     pls.PLS_formatInfo = fi;
     pls.PLS_libraryChunk = LMemAlloc(fi, sizeof(ImpexLibraryDescriptor));
@@ -259,11 +266,11 @@ FormatEnum(MemHandle reportBlock, ImpexFormatInfo capability,
 
     ImpexChangeToImpexDir();
     *numFormats = 0;
-    count = LocateLibraries(&names);
+    count = LocateLibraries(dataClasses, &names);
     if (count) {
 	name = MemLock(names);
 	for (i = 0; i < count; i++) {
-	    error = ProcessLibrary(fi, name, capability, dataClasses);
+	    error = ProcessLibrary(fi, name, capability);
 	    if (error && reportBlock)
 		FormatListShowError(reportBlock, (ImpexError) (error - 1),
 				    name);

@@ -264,7 +264,16 @@ ghal_status ghal_module_load(const void *image, size_t size,
                              ghal_module **out);
 /* Address of a name the module exports, or NULL. */
 void       *ghal_module_symbol(const ghal_module *m, const char *name);
-/* Run the module's finalizers and release it. */
+/* Lay out a module from image[0..size) only to read its data: no import
+ * is resolved, no initializer runs, and the addresses it holds stay
+ * those of the module (its first byte is address 0).  ghal_module_symbol
+ * gives where a name is in the copy.  For the attributes of a geode file
+ * without loading it (FileEnum).  Released with ghal_module_unload. */
+ghal_status ghal_module_inspect(const void *image, size_t size,
+                                ghal_module **out);
+/* Whether addr is in the module (its code, data or bss). */
+int         ghal_module_contains(const ghal_module *m, const void *addr);
+/* Run the module's finalizers (not of an inspected one) and release it. */
 void        ghal_module_unload(ghal_module *m);
 /* "elf" or "dxe3" */
 const char *ghal_module_format(void);

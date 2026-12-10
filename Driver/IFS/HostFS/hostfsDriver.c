@@ -23,7 +23,8 @@
  * GEOS name) are the fields of the header, a directory's those of its
  * @DIRNAME.000 (as the DOS driver keeps them: dosVirtual.asm).  A file
  * without a header (a native file) has none: getting one is
- * ERROR_ATTR_NOT_FOUND, setting one ERROR_ATTR_NOT_SUPPORTED.
+ * ERROR_ATTR_NOT_FOUND, setting one ERROR_ATTR_NOT_SUPPORTED.  A geode
+ * file (a module of the host) has those of its __geos_module (ReadGeode).
  *
  * A link is a record in the @DIRNAME.000 of its directory, after the
  * header, as the DOS driver keeps it (dosLink.asm): the attributes it was
@@ -31,13 +32,14 @@
  * path through a link returns ERROR_LINK_ENCOUNTERED and the target
  * (FSDLinkEncountered); the kernel follows it.
  *
- * Not yet: deny modes, record locks, FEA_GEODE_ATTR, FEA_CUSTOM,
+ * Not yet: deny modes, record locks, FEA_CUSTOM,
  * FEA_PATH_INFO, FEA_DISK, FEA_DRIVE_STATUS (the kernel's in FileEnum),
  * FEA_OWNER, FEA_RIGHTS, volume names.
  */
 #include <Internal/fsDriver.h>
 #include "hostfs.h"
 #include "ghal.h"
+#include "geosmod.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -847,6 +849,10 @@ typedef struct {
     Boolean	hdrDirty;
     char	hdrPath[HPATH];	/* a directory's @DIRNAME.000 */
     unsigned char hdr[GFH_SIZE];
+    Boolean	geode;		/* a geode file: the fields below */
+    GeodeToken	geodeToken;
+    GeodeAttrs	geodeAttrs;
+    ProtocolNumber geodeProtocol;
 } EATarget;
 
 /* attributes read and written in part, as DOS16 GEOS (dosVirtual.asm:
@@ -889,6 +895,72 @@ static word ReadFileHdr(ghal_file *f, unsigned char *hdr, Boolean *geos)
     return ErrorOf(s, NULL);
 }
 
+/*
+ * A geode file is a module of the host (Port32/ABI.md section 7) without
+ * a GEOS header: what glue put into the header is in its __geos_module.
+ * Its type (GFT_EXECUTABLE), token, creator, protocol and geode
+ * attributes come from there (ghal_module_inspect: the module is not
+ * loaded); its GEOS name stays its host name, by which the kernel finds
+ * libraries.  f is read from the start, its position kept.
+ */
+#define GEODE_FILE_MAX	(16ul << 20)
+
+static void ReadGeode(EATarget *t, ghal_file *f)
+{
+    unsigned char magic[4];
+    uint64_t pos = 0;
+    size_t done = 0, size = (size_t) t->info.size;
+    unsigned char *img;
+    ghal_module *m;
+    const GeosModuleInfo *gm;
+
+    t->geode = FALSE;
+    if (t->dir || t->info.size < sizeof(magic) ||
+	t->info.size > GEODE_FILE_MAX ||
+	ghal_fs_seek(f, 0, GHAL_FS_SEEK_CUR, &pos) != GHAL_OK)
+	return;
+    if (ghal_fs_seek(f, 0, GHAL_FS_SEEK_SET, NULL) != GHAL_OK ||
+	ghal_fs_read(f, magic, sizeof(magic), &done) != GHAL_OK ||
+	done != sizeof(magic) ||
+	(memcmp(magic, "\177ELF", 4) && memcmp(magic, "DXE1", 4)))
+	goto out;
+    img = ghal_mem_alloc(size, 0);
+    if (!img)
+	goto out;
+    memcpy(img, magic, sizeof(magic));
+    if (ghal_fs_read(f, img + sizeof(magic), size - sizeof(magic),
+		     &done) == GHAL_OK &&
+	done == size - sizeof(magic) &&
+	ghal_module_inspect(img, size, &m) == GHAL_OK) {
+	gm = ghal_module_symbol(m, "__geos_module");
+	if (gm && gm->GM_magic == GEOS_MODULE_MAGIC &&
+	    gm->GM_version == GEOS_MODULE_VERSION) {
+	    t->geode = TRUE;
+	    t->geodeToken = gm->GM_token;
+	    t->geodeAttrs = gm->GM_attrs;
+	    t->geodeProtocol.PN_major = gm->GM_protoMajor;
+	    t->geodeProtocol.PN_minor = gm->GM_protoMinor;
+	}
+	ghal_module_unload(m);
+    }
+    ghal_mem_free(img);
+out:
+    ghal_fs_seek(f, (int64_t) pos, GHAL_FS_SEEK_SET, NULL);
+}
+
+/* ReadGeode on the file of a path */
+static void ReadGeodePath(EATarget *t)
+{
+    ghal_file *f;
+
+    t->geode = FALSE;
+    if (t->dir || t->info.size < 4 || t->info.size > GEODE_FILE_MAX ||
+	ghal_fs_open(t->host, GHAL_FS_READ, &f) != GHAL_OK)
+	return;
+    ReadGeode(t, f);
+    ghal_fs_close(f);
+}
+
 static word Load(EATarget *t)
 {
     ghal_status s;
@@ -906,6 +978,7 @@ static word Load(EATarget *t)
 	    t->info.attrs = byPath.attrs;
 	if (!t->hf->base) {
 	    t->geos = FALSE;
+	    ReadGeode(t, t->hf->f);
 	    return 0;
 	}
 	return ReadFileHdr(t->hf->f, t->hdr, &t->geos);
@@ -923,6 +996,8 @@ static word Load(EATarget *t)
 	strcpy(t->hdrPath, t->host);
 	t->geos = t->info.size >= GFH_SIZE &&
 		  HostFSReadHeader(t->host, t->hdr) == GHAL_OK;
+	if (!t->geos)
+	    ReadGeodePath(t);
     }
     return 0;
 }
@@ -1104,8 +1179,18 @@ static word GetOne(EATarget *t, FileExtendedAttribute attr, void *buf,
 	    src = t->hdr + hdrAttrs[i].off;
 	    n = hdrAttrs[i].size;
 	    string = hdrAttrs[i].string;
+	} else if (t->geode && attr == FEA_TOKEN) {
+	    src = &t->geodeToken;
+	    n = sizeof(GeodeToken);
+	} else if (t->geode && attr == FEA_CREATOR) {
+	    memcpy(v.s, "GEOS\0", 6);	/* as glue: GEOS, manufacturer 0 */
+	    n = 6;
+	} else if (t->geode && attr == FEA_PROTOCOL) {
+	    src = &t->geodeProtocol;
+	    n = sizeof(ProtocolNumber);
 	} else if (attr == FEA_FILE_TYPE) {
-	    v.w = t->dir ? GFT_DIRECTORY : GFT_NOT_GEOS_FILE;
+	    v.w = t->dir ? GFT_DIRECTORY :
+		  t->geode ? GFT_EXECUTABLE : GFT_NOT_GEOS_FILE;
 	    n = 2;
 	} else if (attr == FEA_NAME) {
 	    strncpy(v.s, BaseName(t->host), FILE_LONGNAME_BUFFER_SIZE - 1);
@@ -1141,7 +1226,11 @@ static word GetOne(EATarget *t, FileExtendedAttribute attr, void *buf,
 	string = TRUE;
 	break;
     case FEA_GEODE_ATTR:
-	return ERROR_ATTR_NOT_FOUND;
+	if (!t->geode)
+	    return ERROR_ATTR_NOT_FOUND;
+	src = &t->geodeAttrs;
+	n = sizeof(GeodeAttrs);
+	break;
     default:
 	return ERROR_ATTR_NOT_SUPPORTED;
     }

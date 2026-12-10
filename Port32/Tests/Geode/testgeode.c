@@ -6,7 +6,8 @@
  * kernel: it provides the imports KernelAdd, kernelCounter and
  * kernelName.  Covers calls and data references to imports, pointers in
  * data, a function pointer, bss, initializers and finalizers, and 64-bit
- * division (libgcc on 32-bit hosts).  No host C library.
+ * division (libgcc on 32-bit hosts).  Read without loading too
+ * (inspectPtrs).  No host C library.
  */
 
 /* imports from the kernel */
@@ -18,6 +19,10 @@ static int initRan;
 static int bssZero[64];
 int dataValue = 42;
 static const char *const strings[] = { "alpha", "beta" };
+/* read without loading (ghal_module_inspect): pointers in data stay
+ * addresses of the module */
+const char inspectTextA[] = "gamma", inspectTextB[] = "delta";
+const char *const inspectPtrs[] = { inspectTextA, inspectTextB };
 
 static int Twice(int x)
 {

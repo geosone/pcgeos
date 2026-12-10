@@ -434,6 +434,13 @@ from their modules:
   is closed again (DOS16 kept it open to load resources from it). A
   geode file is a native file (no GEOS header): what the header held is
   in `__geos_module`.
+  For the file's attributes HostFS reads the module without loading it
+  (`ghal_module_inspect`: laid out, no imports resolved, no
+  initializers; addresses stay those of the module): `FEA_FILE_TYPE` is
+  `GFT_EXECUTABLE`, `FEA_TOKEN`, `FEA_PROTOCOL` and `FEA_GEODE_ATTR`
+  are those of `__geos_module`, `FEA_CREATOR` is `GEOS` (as glue set
+  it). The GEOS name stays the host name, by which libraries are found;
+  release, notice and the other header fields are not there.
 - **Libraries.** A library not loaded yet is the file of its permanent
   name, up to the first blank, plus `.geo`, in `SP_SYSTEM` (and so at
   every place of `SP_SYSTEM`, §13a), as `TryOpenLib` did. There are no
@@ -2379,6 +2386,11 @@ where it is with `FileSetTopHostPath`.
     renaming and the attributes work on the link itself, as on DOS16.
   - `FileSetCurrentPath` through a link makes the target the current
     path (its standard path and the path below it).
+  - `FileSetCurrentPath` under a standard path (given as the disk, or
+    the current path's with disk 0): a path that starts with a
+    backslash starts at that standard path, not at the top, as the asm
+    skipped the backslash (`FileSetCurrentPathReal`); GeoManager finds
+    its tools at `SP_SYSTEM`, `"\\FILEMGR"`.
   - `FileReadLink` (the target's disk, 0 for a path with a drive name;
     the path in a `PATH_BUFFER_SIZE` buffer), `FileGetLinkExtraData`,
     `FileSetLinkExtraData`, `FileConstructActualPath` (links and the
@@ -2985,6 +2997,10 @@ drive names of up to 32 characters (`DRIVE_NAME_MAX_LENGTH`) and up to
   `FEA_NAME`.
   - They go into the `FileEnumCallbackData`, an array of
     `FileExtAttrDesc`.
+  - An attribute of a fixed size (`extAttrSizes`: a token, a protocol,
+    the dates, ...) is asked of the driver whole, even if a descriptor
+    names fewer bytes; such a descriptor (GeoManager matches the four
+    characters of a token) compares or returns the first bytes.
   - An attribute the entry does not have has a null `FEAD_value`.
   - The kernel fills in `FEA_PATH_INFO`, `FEA_DISK` and
     `FEA_DRIVE_STATUS` itself.
@@ -10933,9 +10949,10 @@ covered: the controllers' UI and fatbits in a real window.
   their `TR_*` entry numbers; the library exports its
   `TranslationLibraryHeader` as the variable `TransLibraryHeader`,
   which impex finds with the new kernel routine `GeodeFindExport`.
-  FileEnum has no `FEA_TOKEN` for Port32 geodes yet, so `FormatEnum`
-  loads each `*.geo` of `SP_IMPORT_EXPORT_DRIVERS` and checks its token
-  with `GeodeGetInfo` (interim). A library that cannot be loaded shows
+  `FormatEnum` finds the libraries as the asm did: `FileEnum` of the
+  GEOS executables whose token (from the module, section 7) is one of
+  a data class asked for; each is then loaded for its header and
+  format strings. A library that cannot be loaded shows
   `IE_COULD_NOT_OPEN_XLIB`, a missing header `IE_ERROR_READING_XLIB`.
 - **The impex thread** is made with plain `MSG_PROCESS_CREATE_EVENT_
   THREAD` through `@callsuper` on the application's process (the

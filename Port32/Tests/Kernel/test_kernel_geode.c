@@ -34,6 +34,7 @@
 #include <win.h>
 #include "ghal.h"
 #include <geosdriver.h>
+#include <fileEnum.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -156,6 +157,66 @@ int main(int argc, char **argv)
     FileDelete("KGSTATE.VM");		/* none from an earlier run */
     GeodeRegisterImage("kglib", kglib_geode, kglib_geode_size);
     GeodeRegisterImage("kgapp", kgapp_geode, kgapp_geode_size);
+    {
+	/* a geode file has the attributes of its module (HostFS) */
+	FileHandle f = FileCreate("KGFILE.GEO", FCF_NATIVE |
+				  FILE_CREATE_TRUNCATE | FILE_ACCESS_RW, 0);
+	word type = 0;
+	GeodeToken tok;
+	ProtocolNumber fpn;
+	GeodeAttrs ga = 0;
+
+	Check(f && FileWrite(f, kglib_geode, kglib_geode_size, FALSE) ==
+	      kglib_geode_size && FileClose(f, FALSE) == 0, "geode file");
+	Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_FILE_TYPE, &type,
+				       2) == 0 && type == GFT_EXECUTABLE,
+	      "geode file: GFT_EXECUTABLE");
+	Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_TOKEN, &tok, 6) ==
+	      0 && !memcmp(tok.GT_chars, "KGLB", 4) && tok.GT_manufID == 0,
+	      "geode file: token");
+	Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_PROTOCOL, &fpn,
+				       4) == 0 && fpn.PN_major == 2 &&
+	      fpn.PN_minor == 3, "geode file: protocol");
+	Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_GEODE_ATTR, &ga,
+				       sizeof(ga)) == 0 &&
+	      (ga & (GA_LIBRARY | GA_PROCESS)) == GA_LIBRARY,
+	      "geode file: geode attributes");
+	f = FileCreate("KGFILE.TXT", FCF_NATIVE | FILE_CREATE_TRUNCATE |
+		       FILE_ACCESS_RW, 0);
+	Check(f && FileWrite(f, "\177ELF", 4, FALSE) == 4 &&
+	      FileClose(f, FALSE) == 0 &&
+	      FileGetPathExtAttributes("KGFILE.TXT", FEA_FILE_TYPE, &type,
+				       2) == 0 && type == GFT_NOT_GEOS_FILE,
+	      "not a geode: a native file");
+	{
+	    /* as GeoManager finds its tools: GEOS executables by the
+	     * characters of their token only */
+	    FileExtAttrDesc match[2];
+	    FileEnumParams params;
+	    MemHandle block = 0;
+	    word noFit, count;
+
+	    memset(match, 0, sizeof(match));
+	    match[0].FEAD_attr = FEA_TOKEN;
+	    match[0].FEAD_value = (void *) "KGLB";
+	    match[0].FEAD_size = 4;
+	    match[1].FEAD_attr = FEA_END_OF_LIST;
+	    memset(&params, 0, sizeof(params));
+	    params.FEP_searchFlags = FESF_GEOS_EXECS;
+	    params.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME;
+	    params.FEP_returnSize = sizeof(FileLongName);
+	    params.FEP_matchAttrs = match;
+	    params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+	    count = FileEnum(&params, &block, &noFit);
+	    Check(count == 1 && block &&
+		  !strcmp(MemLock(block), "KGFILE.GEO"),
+		  "FileEnum: the geode file by its token");
+	    if (block)
+		MemFree(block);
+	}
+	FileDelete("KGFILE.GEO");
+	FileDelete("KGFILE.TXT");
+    }
     base = HandleCountUsed();
 
     /* errors */

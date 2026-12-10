@@ -129,6 +129,27 @@ int main(void)
     CHECK(m == NULL);
     refuse = NULL;
 
+    /* read without loading: no import, no initializer, no finalizer;
+     * pointers in data are addresses of the module (from 0) */
+    imports = 0;
+    st = ghal_module_inspect(image, testgeode_image_size, &m);
+    CHECK(st == GHAL_OK);
+    if (st == GHAL_OK) {
+        const char *a = SYM(m, const char *, "inspectTextA");
+        const char *b = SYM(m, const char *, "inspectTextB");
+        const uintptr_t *p = SYM(m, const uintptr_t *, "inspectPtrs");
+
+        CHECK(imports == 0 && kernelCounter == 2200);
+        CHECK(*SYM(m, int *, "dataValue") == 42);
+        CHECK(a && b && p && !strcmp(a, "gamma") && !strcmp(b, "delta"));
+        if (a && b && p) {
+            CHECK(p[0] < testgeode_image_size * 2);
+            CHECK(p[1] - p[0] == (uintptr_t)(b - a));
+        }
+        ghal_module_unload(m);
+        CHECK(kernelCounter == 2200);
+    }
+
     /* not a module */
     image[0] ^= 0xff;
     CHECK(ghal_module_load(image, testgeode_image_size, Import, NULL, &m)

@@ -159,8 +159,20 @@ int main(int argc, char **argv)
 	  !strcmp(buf, "SYSTEM"));
     CHECK(FileSetCurrentPath(0, "..\\..") == 0 &&
 	  ThreadGetError() == ERROR_PATH_NOT_FOUND);
+    /* a leading backslash under a standard path starts at it (the
+       asm skipped it), not at the top */
     CHECK(FileSetCurrentPath((DiskHandle) SP_DOCUMENT, "\\") ==
-	  (DiskHandle) SP_TOP);
+	  (DiskHandle) SP_DOCUMENT);
+    CHECK(FileGetCurrentPath(buf, sizeof(buf)) == (DiskHandle) SP_DOCUMENT &&
+	  !buf[0]);
+    CHECK(FileSetCurrentPath((DiskHandle) SP_DOCUMENT, "\\SUB") ==
+	  (DiskHandle) SP_DOCUMENT);
+    CHECK(FileGetCurrentPath(buf, sizeof(buf)) == (DiskHandle) SP_DOCUMENT &&
+	  !strcmp(buf, "SUB"));
+    /* and so does it from the current path under one */
+    CHECK(FileSetCurrentPath(0, "\\") == (DiskHandle) SP_DOCUMENT);
+    CHECK(FileGetCurrentPath(buf, sizeof(buf)) == (DiskHandle) SP_DOCUMENT &&
+	  !buf[0]);
     CHECK(FileSetCurrentPath((DiskHandle) 0x1230, "") == 0 &&
 	  ThreadGetError() == ERROR_INVALID_VOLUME);
     FilePopDir();

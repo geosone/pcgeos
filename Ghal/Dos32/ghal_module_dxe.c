@@ -47,6 +47,8 @@ struct ghal_module {
     unsigned char *exports;     /* copy of the export table */
     uint32_t       exp_size, n_exp;
     int32_t        fini;
+    uint32_t       sec_size;
+    int            inspect;     /* ghal_module_inspect: base is address 0 */
 };
 
 typedef void (*init_fn)(void);
@@ -64,9 +66,9 @@ static int fix_ok(const ghal_module *m, uint32_t sec_size, int32_t off)
     return off >= 0 && (uint32_t)off <= sec_size - 4;
 }
 
-ghal_status ghal_module_load(const void *image, size_t size,
-                             ghal_module_import import, void *ctx,
-                             ghal_module **out)
+static ghal_status layout(const void *image, size_t size, int inspect,
+                          ghal_module_import import, void *ctx,
+                          ghal_module **out)
 {
     const unsigned char *img = image, *p, *end;
     dxe3_header h;
@@ -89,7 +91,8 @@ ghal_status ghal_module_load(const void *image, size_t size,
     m = ghal_mem_alloc(sizeof(*m), GHAL_MEM_ZERO);
     if (!m)
         return GHAL_ERR_NOMEM;
-    m->section = ghal_mem_alloc(h.sec_size, GHAL_MEM_PAGED | GHAL_MEM_ZERO);
+    m->section = ghal_mem_alloc(h.sec_size,
+                               (inspect ? 0 : GHAL_MEM_PAGED) | GHAL_MEM_ZERO);
     m->exports = ghal_mem_alloc(h.exp_size ? h.exp_size : 1, 0);
     if (!m->section || !m->exports)
         goto nomem;
@@ -98,6 +101,8 @@ ghal_status ghal_module_load(const void *image, size_t size,
     m->exp_size = h.exp_size;
     m->n_exp = h.n_exp_syms;
     m->fini = h.fini;
+    m->sec_size = h.sec_size;
+    m->inspect = inspect;
 
     /* imports: absolute places get the address added, relative places
      * get the displacement from the end of the field */
@@ -121,6 +126,10 @@ ghal_status ghal_module_load(const void *image, size_t size,
         fix = p + 4 + len + 1;
         if (name[0] == '_')
             name++;             /* COFF name -> C name */
+        if (inspect) {          /* imports stay unresolved */
+            p = fix + 4 * ((size_t)n_rel + n_abs);
+            continue;
+        }
         addr = import ? import(ctx, name) : NULL;
         if (!addr) {
             ghal_log(GHAL_LOG_ERROR, "ghal_module: unresolved import %s",
@@ -146,8 +155,8 @@ ghal_status ghal_module_load(const void *image, size_t size,
         p = fix + 4 * ((size_t)n_rel + n_abs);
     }
 
-    /* base relocations */
-    for (i = 0; i < h.nrelocs; i++) {
+    /* base relocations (none for an inspected module: its base is 0) */
+    for (i = 0; !inspect && i < h.nrelocs; i++) {
         int32_t off = get32(img + h.reloc_table + 4 * i), v;
         if (!fix_ok(m, h.sec_size, off))
             goto bad_format;
@@ -155,7 +164,7 @@ ghal_status ghal_module_load(const void *image, size_t size,
         memcpy(m->section + off, &v, 4);
     }
 
-    if (h.init != -1)
+    if (!inspect && h.init != -1)
         ((init_fn)(m->section + h.init))();
     *out = m;
     return GHAL_OK;
@@ -170,6 +179,19 @@ nomem:
     ghal_mem_free(m->section);
     ghal_mem_free(m);
     return GHAL_ERR_NOMEM;
+}
+
+ghal_status ghal_module_load(const void *image, size_t size,
+                             ghal_module_import import, void *ctx,
+                             ghal_module **out)
+{
+    return layout(image, size, 0, import, ctx, out);
+}
+
+ghal_status ghal_module_inspect(const void *image, size_t size,
+                                ghal_module **out)
+{
+    return layout(image, size, 1, NULL, NULL, out);
 }
 
 void *ghal_module_symbol(const ghal_module *m, const char *name)
@@ -192,11 +214,18 @@ void *ghal_module_symbol(const ghal_module *m, const char *name)
     return NULL;
 }
 
+int ghal_module_contains(const ghal_module *m, const void *addr)
+{
+    const unsigned char *a = addr;
+
+    return m && a >= m->section && a < m->section + m->sec_size;
+}
+
 void ghal_module_unload(ghal_module *m)
 {
     if (!m)
         return;
-    if (m->fini != -1)
+    if (!m->inspect && m->fini != -1)
         ((init_fn)(m->section + m->fini))();
     ghal_mem_free(m->exports);
     ghal_mem_free(m->section);

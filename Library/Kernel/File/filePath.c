@@ -744,6 +744,16 @@ DiskHandle FileSetCurrentPath(DiskHandle disk, const char *path)
     for (;;) {
 	base = disk ? disk : cur->KP_disk;
 	tail = disk ? "" : cur->KP_tail;
+	/* under a standard path (passed, or the current path's) a path
+	 * that starts with a backslash starts at the standard path, not
+	 * at the top: the asm skipped the backslash
+	 * (FileSetCurrentPathReal, FileConstructFullPathCommon); GeoManager
+	 * finds its tools at SP_SYSTEM "\FILEMGR" */
+	if ((base & DISK_IS_STD_PATH_MASK) && (*path == '\\' || *path == '/')) {
+	    while (*path == '\\' || *path == '/')
+		path++;
+	    tail = "";
+	}
 	d = ResolveFrom(&base, &tail, &path, &full, 0, &end);
 	if (!d)
 	    return 0;

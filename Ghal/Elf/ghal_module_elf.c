@@ -150,6 +150,7 @@ struct ghal_module {
     uint32_t       nsyms;
     Addr           fini_array;
     size_t         fini_count;
+    int            inspect;     /* ghal_module_inspect: base is address 0 */
 };
 
 typedef void (*init_fn)(void);
@@ -208,7 +209,9 @@ static uintptr_t sym_value(ghal_module *m, uint32_t index,
         return 0;
     s = &m->symtab[index];
     if (s->st_shndx != SHN_UNDEF)
-        return (uintptr_t)m->base + s->st_value;
+        return (m->inspect ? 0 : (uintptr_t)m->base) + s->st_value;
+    if (m->inspect)
+        return 0;                       /* imports stay unresolved */
     name = m->strtab + s->st_name;
     p = import ? import(ctx, name) : NULL;
     if (!p && ST_BIND(s->st_info) != STB_WEAK) {
@@ -234,7 +237,7 @@ static int relocate(ghal_module *m, Addr off, Xword info, Sxword addend,
     if (type == 0)
         return 1;                       /* R_*_NONE */
     if ((int)type == R_RELATIVE) {
-        *where = (uintptr_t)m->base + (uintptr_t)addend;
+        *where = (m->inspect ? 0 : (uintptr_t)m->base) + (uintptr_t)addend;
         return 1;
     }
     s = sym_value(m, R_SYM(info), import, ctx, &ok);
@@ -244,6 +247,8 @@ static int relocate(ghal_module *m, Addr off, Xword info, Sxword addend,
         *where = s;                     /* the addend is ignored */
     else if ((int)type == R_ABS)
         *where = s + (uintptr_t)addend;
+    else if (m->inspect)
+        ;                               /* only absolute values matter */
     else if ((int)type == R_PC)
         *where = s + (uintptr_t)addend - (uintptr_t)where;
     else {
@@ -378,18 +383,19 @@ void ghal_module_debug_print(void)
                     debug_modules[i].base);
 }
 
-ghal_status ghal_module_load(const void *image, size_t size,
-                             ghal_module_import import, void *ctx,
-                             ghal_module **out)
+/* lay out the segments of image in a new module and relocate them;
+ * *ph is the program header table of image */
+static ghal_status layout(const void *image, size_t size, int inspect,
+                          ghal_module_import import, void *ctx,
+                          ghal_module **out, const Phdr **php,
+                          const Dyn **dynp)
 {
     const unsigned char *img = image;
     const Ehdr *eh = image;
     const Phdr *ph;
     const Dyn *dyn = NULL;
     ghal_module *m;
-    ghal_mem_info info;
-    size_t span = 0, page;
-    Xword init_arr, init_n;
+    size_t span = 0;
     unsigned i;
 
     if (!image || !out || size < sizeof(Ehdr))
@@ -421,21 +427,29 @@ ghal_status ghal_module_load(const void *image, size_t size,
     m = ghal_mem_alloc(sizeof(*m), GHAL_MEM_ZERO);
     if (!m)
         return GHAL_ERR_NOMEM;
-    m->base = ghal_mem_alloc(span, GHAL_MEM_PAGED | GHAL_MEM_ZERO);
+    /* an inspected module is only read: no pages of its own */
+    m->base = ghal_mem_alloc(span, (inspect ? 0 : GHAL_MEM_PAGED) |
+                                   GHAL_MEM_ZERO);
     if (!m->base) {
         ghal_mem_free(m);
         return GHAL_ERR_NOMEM;
     }
     m->span = span;
+    m->inspect = inspect;
     for (i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type == PT_LOAD)
             memcpy(m->base + ph[i].p_vaddr, img + ph[i].p_offset,
                    ph[i].p_filesz);
-        else if (ph[i].p_type == PT_DYNAMIC && ph[i].p_vaddr < span)
+        else if (ph[i].p_type == PT_DYNAMIC &&
+                 ph[i].p_vaddr <= span - sizeof(Dyn))
             dyn = (const Dyn *)(m->base + ph[i].p_vaddr);
     }
-    if (!dyn || dyn_find(dyn, DT_NEEDED))
-        goto bad_format;
+    if (!dyn || dyn_find(dyn, DT_NEEDED) ||
+        dyn_val(dyn, DT_SYMTAB) >= span || dyn_val(dyn, DT_STRTAB) >= span) {
+        ghal_mem_free(m->base);
+        ghal_mem_free(m);
+        return GHAL_ERR_FORMAT;
+    }
     m->symtab = (const Sym *)(m->base + dyn_val(dyn, DT_SYMTAB));
     m->strtab = (const char *)(m->base + dyn_val(dyn, DT_STRTAB));
     m->nsyms = count_syms(m->base, dyn);
@@ -449,11 +463,37 @@ ghal_status ghal_module_load(const void *image, size_t size,
                         dyn_val(dyn, DT_PLTREL) == DT_RELA, import, ctx)) {
         ghal_mem_free(m->base);
         ghal_mem_free(m);
-        return GHAL_ERR_UNRESOLVED;
+        return inspect ? GHAL_ERR_FORMAT : GHAL_ERR_UNRESOLVED;
     }
+    *out = m;
+    *php = ph;
+    *dynp = dyn;
+    return GHAL_OK;
+}
+
+ghal_status ghal_module_load(const void *image, size_t size,
+                             ghal_module_import import, void *ctx,
+                             ghal_module **out)
+{
+    const Ehdr *eh = image;
+    const Phdr *ph;
+    const Dyn *dyn;
+    ghal_module *m;
+    ghal_mem_info info;
+    size_t page;
+    Xword init_arr, init_n;
+    unsigned i;
+    ghal_status st;
+
+    if (!out)
+        return GHAL_ERR_INVAL;
+    *out = NULL;
+    st = layout(image, size, 0, import, ctx, &m, &ph, &dyn);
+    if (st != GHAL_OK)
+        return st;
 
 #if defined(__aarch64__) || defined(__arm__)
-    __builtin___clear_cache((char *)m->base, (char *)m->base + span);
+    __builtin___clear_cache((char *)m->base, (char *)m->base + m->span);
 #endif
     page = (ghal_mem_get_info(&info) == GHAL_OK && info.page_size)
                ? info.page_size : 4096;
@@ -479,11 +519,15 @@ ghal_status ghal_module_load(const void *image, size_t size,
     }
     *out = m;
     return GHAL_OK;
+}
 
-bad_format:
-    ghal_mem_free(m->base);
-    ghal_mem_free(m);
-    return GHAL_ERR_FORMAT;
+ghal_status ghal_module_inspect(const void *image, size_t size,
+                                ghal_module **out)
+{
+    const Phdr *ph;
+    const Dyn *dyn;
+
+    return layout(image, size, 1, NULL, NULL, out, &ph, &dyn);
 }
 
 void *ghal_module_symbol(const ghal_module *m, const char *name)
@@ -500,12 +544,24 @@ void *ghal_module_symbol(const ghal_module *m, const char *name)
     return NULL;
 }
 
+int ghal_module_contains(const ghal_module *m, const void *addr)
+{
+    const unsigned char *a = addr;
+
+    return m && a >= m->base && a < m->base + m->span;
+}
+
 void ghal_module_unload(ghal_module *m)
 {
     size_t i;
 
     if (!m)
         return;
+    if (m->inspect) {
+        ghal_mem_free(m->base);
+        ghal_mem_free(m);
+        return;
+    }
     for (i = m->fini_count; m->fini_array && i > 0; i--) {
         init_fn f = ((const init_fn *)(m->base + m->fini_array))[i - 1];
         if (f && (uintptr_t)f != (uintptr_t)-1)

@@ -122,13 +122,43 @@ static Boolean IsString(FileExtendedAttribute a)
 	   a == FEA_RIGHTS;
 }
 
-/* an attribute into the FECD, with the larger of its sizes */
+/* the size of an attribute of a fixed size, 0 for the others
+ * (extAttrSizes): the file system driver is asked for all of it, a
+ * shorter descriptor (a token's characters only) compares or returns
+ * its first bytes */
+static word FixedSize(FileExtendedAttribute a)
+{
+    switch (a) {
+    case FEA_MODIFICATION:
+    case FEA_CREATION:		return sizeof(FileDateAndTime);
+    case FEA_FILE_ATTR:		return sizeof(FileAttrs);
+    case FEA_SIZE:		return sizeof(dword);
+    case FEA_FILE_TYPE:		return sizeof(word);	/* GeosFileType */
+    case FEA_FLAGS:		return sizeof(GeosFileHeaderFlags);
+    case FEA_RELEASE:		return sizeof(ReleaseNumber);
+    case FEA_PROTOCOL:		return sizeof(ProtocolNumber);
+    case FEA_TOKEN:
+    case FEA_CREATOR:		return sizeof(GeodeToken);
+    case FEA_GEODE_ATTR:	return sizeof(GeodeAttrs);
+    case FEA_PATH_INFO:		return sizeof(DirPathInfo);
+    case FEA_FILE_ID:
+    case FEA_TARGET_FILE_ID:	return sizeof(FileID);
+    case FEA_DRIVE_STATUS:	return sizeof(word);
+    case FEA_DISK:		return sizeof(DiskHandle);
+    default:			return 0;
+    }
+}
+
+/* an attribute into the FECD, with the larger of its sizes, at least
+ * its fixed size */
 static Boolean AddAttr(FEState *st, FileExtendedAttribute a, word size)
 {
     word i;
 
     if (a == FEA_CUSTOM)
 	return TRUE;
+    if (size < FixedSize(a))
+	size = FixedSize(a);
     for (i = 0; i < st->nAttrs; i++)
 	if (st->fecd[i].FEAD_attr == a) {
 	    if (size > st->fecd[i].FEAD_size)
