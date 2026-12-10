@@ -14,11 +14,12 @@
 # With GP it is a GEOS geode: the .goc files go through goc -cg
 # (GeosGoc.cmake) and gpgeode (Tools/gpres) writes the GEOS data of
 # the module (__geos_module, CInclude/geosmod.h) from the .gp file and
-# the .rev file (default: <geode>.rev next to the .gp file, if there is
-# one).  PROTOCOL gives the protocol where the .rev
-# file does not have it (drivers: glue took theirs from the .ldf file of
-# their protocol, e.g. kbd.ldf for KEYBOARD_PROTO).  The format is the host's own (Port32/GHAL-Concept.md
-# section 4.4, loaded by ghal_module):
+# the .rev file (default: the one of the .gp file's name next to it, else
+# <name>.rev there, as for a <name>32.gp beside the 16-bit <name>.gp).
+# PROTOCOL gives the protocol where the .rev file does not have it
+# (drivers: glue took theirs from the .ldf file of their protocol, e.g.
+# kbd.ldf for KEYBOARD_PROTO).  The format is the host's own
+# (Port32/GHAL-Concept.md section 4.4, loaded by ghal_module):
 #
 #   linux (later gonware): ELF shared object, -shared -nostdlib -z now
 #   dos32 (DJGPP):         DXE3, made by dxe3gen -U from the objects;
@@ -92,6 +93,10 @@ function(geos_geode name)
     endif()
     if(NOT rev AND EXISTS ${gp_dir}/${geode}.rev)
       set(rev ${gp_dir}/${geode}.rev)
+    endif()
+    # a <name>32.gp beside the 16-bit <name>.gp: the .rev of the geode
+    if(NOT rev AND EXISTS ${gp_dir}/${name}.rev)
+      set(rev ${gp_dir}/${name}.rev)
     endif()
     set(rev_args)
     if(rev)
