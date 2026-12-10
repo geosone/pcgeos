@@ -379,6 +379,36 @@ int main(int argc, char **argv)
 	Shot(i);
     }
 
+    /* 16.-19. File > Create Folder: the box, a name, Create; the box
+     * goes, the folder is on the disk and (the file change
+     * notification) in the window */
+    step(16);
+    printf("create folder: menu item enabled %u\n", V(0));
+    CHECK(V(0));
+    POLL(17, V(0));
+    printf("create folder: box %u, Create enabled %u\n", V(0), V(1));
+    CHECK(V(0) && !V(1));
+    POLL(23, V(3) == 6 && V(2));
+    printf("create folder: name of %u bytes, Create enabled %u\n", V(3),
+	   V(2));
+    CHECK(V(3) == 6 && V(2));
+    step(18);
+    POLL(19, !V(0));
+    {
+	char path[300];
+	ghal_dir *dir;
+
+	snprintf(path, sizeof(path), "%s%cDOCUMENT%cNEWDIR", top, sep, sep);
+	i = ghal_fs_opendir(path, &dir) == GHAL_OK;
+	if (i)
+	    ghal_fs_closedir(dir);
+	printf("create folder: box gone %u, on the disk %d\n", !V(0), i);
+	CHECK(!V(0) && i);
+    }
+    POLL(4, V(1) == 4);
+    printf("create folder: files in the window %u\n", V(1));
+    CHECK(V(1) == 4);
+
     /* 9.-10. the folder window closed */
     step(9);
     POLL(10, !V(0));

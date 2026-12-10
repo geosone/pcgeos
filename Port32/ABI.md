@@ -11818,7 +11818,10 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   driver `Geode/gmtest.goc`) starts GeoManager as the UI does, opens
   the DOCUMENT folder (Quick View), checks its window, state, select
   all (three files by name, `Sub` a folder) and the three view modes,
-  closes it; opens the tree window (Tree > Show Tree Window: the
+  creates a folder (File > Create Folder: the box, a name enabling
+  Create through `ATTR_GEN_TEXT_SET_OBJECT_ENABLED_WHEN_TEXT_EXISTS`,
+  the directory on the disk and, by the file change notification, a
+  fourth item in the window), closes it; opens the tree window (Tree > Show Tree Window: the
   drive one level deep, DOCUMENT and WORLD at level 1), expands all
   (SUB appears) and closes it; then quits through the confirm box and checks GeoManager
   and the UI are gone. `GEOMANAGER_SHOT` / `GEOMANAGER_SHOT_AT` take
