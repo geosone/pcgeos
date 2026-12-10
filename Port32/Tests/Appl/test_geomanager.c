@@ -541,6 +541,19 @@ int main(int argc, char **argv)
     printf("file operations: files in the window %u\n", V(1));
     CHECK(V(1) == 3);
 
+    /* 40.-43. File > Get Info of BETA.TXT, Cancel */
+    POLL(24 | ('b' << 8), V(0) == 1 && V(1) == 2);
+    printf("get info: selected %u (names %#x)\n", V(0), V(1));
+    CHECK(V(0) == 1 && V(1) == 2);
+    step(40);
+    POLL(41, V(0) && V(1));
+    printf("get info: box %u, name BETA.TXT %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    Shot(41);
+    step(42);
+    POLL(43, !V(0));
+    printf("get info: box gone %u\n", !V(0));
+    CHECK(!V(0));
 
     /* 9.-10. the folder window closed */
     step(9);
