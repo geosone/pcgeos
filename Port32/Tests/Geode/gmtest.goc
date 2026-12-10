@@ -115,30 +115,136 @@ static Boolean Realized(optr o)
 }
 
 /* the target folder window of the display group, its folder (the
- * content of its view) */
+ * content of its view): the documents' (not the WORLD window that
+ * GeoManager opens at the start, the target until the other comes up) */
 static optr folderWin, folder;
 
 static Boolean FindFolder(void)
 {
-    optr win = NullOptr;
+    optr win = NullOptr, f;
+    GenFilePath *gfp;
+    Boolean doc;
 
     (void) @call GM(FileSystemDisplayGroup)::MSG_META_GET_TARGET_EXCL(&win);
     if (!OptrToHandle(win) || OptrToChunk(win) != __goc_xch_FolderWindow)
 	return FALSE;
-    folderWin = win;
-    folder = @call ConstructOptr(OptrToHandle(win), __goc_xch_FolderView)::
+    f = @call ConstructOptr(OptrToHandle(win), __goc_xch_FolderView)::
 	MSG_GEN_VIEW_GET_CONTENT();
-    return OptrToHandle(folder) != 0;
+    if (!OptrToHandle(f))
+	return FALSE;
+    (void) ObjLockObjBlock(OptrToHandle(f));
+    gfp = ObjVarFindData(f, ATTR_FOLDER_PATH_DATA);
+    doc = gfp && gfp->GFP_disk == SP_DOCUMENT;
+    MemUnlock(OptrToHandle(f));
+    if (!doc)
+	return FALSE;
+    folderWin = win;
+    folder = f;
+    return TRUE;
+}
+
+
+/* the names the test knows, as bits: ALPHA.TXT 1, BETA.TXT 2, SUB 4,
+ * GAMMA.TXT 8, BETA~.TXT 16, NEWDIR 32 (0x8000 another) */
+static word NameBit(const char *name)
+{
+    static const char *const names[] = {
+	"alpha.txt", "beta.txt", "sub", "gamma.txt", "beta~.txt", "newdir"
+    };
+    word i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+	if (!LocalCmpStringsNoCase(name, names[i], 0))
+	    return 1 << i;
+    return 0x8000;
+}
+
+/* the folder's selection: its number of files (0) and their names (1) */
+static void SelVals(void)
+{
+    MemHandle sel = @call folder::MSG_META_APP_GET_SELECTION();
+    FileQuickTransferHeader *fqt;
+    FileOperationInfoEntry *e;
+    word i, names = 0;
+
+    if (!sel)
+	return;
+    fqt = MemLock(sel);
+    VAL(0, fqt->FQTH_numFiles);
+    e = (FileOperationInfoEntry *) (fqt + 1);
+    for (i = 0; i < fqt->FQTH_numFiles; i++, e++)
+	names |= NameBit(e->FOIE_name);
+    VAL(1, names);
+    MemFree(sel);
+}
+
+/* whether a text object's text is s (without case) */
+static Boolean TextIs(optr t, const char *s)
+{
+    char buf[64];
+    word n = @call t::MSG_VIS_TEXT_GET_TEXT_SIZE();
+
+    if (n >= sizeof(buf))
+	return FALSE;
+    (void) @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    buf[n] = 0;
+    return !LocalCmpStringsNoCase(buf, s, 0);
+}
+
+/* the text of a text object replaced by s as typing does it: a change
+ * by the user (MSG_META_TEXT_USER_MODIFIED to its destination) */
+static void TypeText(optr t, const char *s)
+{
+    VisTextReplaceParameters p;
+
+    memset(&p, 0, sizeof(p));
+    p.VTRP_range.VTR_start = 0;
+    p.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
+    p.VTRP_insCount = LocalStringLength(s);
+    p.VTRP_textReference.TR_type = TRT_POINTER;
+    p.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = (char *) s;
+    p.VTRP_flags = VTRF_USER_MODIFICATION;
+    (void) @call t::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+}
+
+/* the box of a question (UserStandardDialog: a multiple response
+ * interaction the application builds as its child) on the screen */
+static optr QuestionBox(void)
+{
+    optr app = GM(Desktop), c;
+    word n = @call app::MSG_GEN_COUNT_CHILDREN(), i;
+
+    for (i = 0; i < n; i++) {
+	c = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(c) && ObjIsObjectInClass(c, &GenInteractionClass) &&
+	    @call c::MSG_GEN_INTERACTION_GET_TYPE() == GIT_MULTIPLE_RESPONSE &&
+	    Realized(c))
+	    return c;
+    }
+    return NullOptr;
+}
+
+/* the Copy (0) or Move (1) box, its destination and its trigger */
+static optr MoveCopy(word move, word which)
+{
+    switch (which) {
+    case 0:  return move ? GM(MoveBox) : GM(CopyBox);
+    case 1:  return move ? GM(MoveToEntry) : GM(CopyToEntry);
+    default: return move ? GM(MoveOK) : GM(CopyOK);
+    }
 }
 
 @method GMTProcessClass, MSG_GMT_STEP
 {
+    word arg;
+
     if (!gm)
 	gm = GeodeFind("manager ", GEODE_NAME_SIZE, 0, 0);
     memset(gmtState.GMTS_vals, 0, sizeof(gmtState.GMTS_vals));
     if (!gm)
 	return;
-    switch (step) {
+    arg = step >> 8;
+    switch (step & 0xff) {
     case 1:
 	/* up: the application's state, the primary on the screen */
 	VAL(0, @call GM(Desktop)::MSG_GEN_APPLICATION_GET_STATE());
@@ -203,7 +309,9 @@ static Boolean FindFolder(void)
 	@send folder::MSG_CLOSE_FOLDER_WIN();
 	break;
     case 10:
-	VAL(0, Realized(folderWin));
+	/* (its block is freed: whether it is still in the display group) */
+	VAL(0, @call GM(FileSystemDisplayGroup)::MSG_GEN_FIND_CHILD(folderWin)
+	       != (word) -1);
 	break;
     case 16:
 	/* File > Create Folder (enabled with a folder the target) */
@@ -250,6 +358,107 @@ static Boolean FindFolder(void)
     case 15:
 	VAL(0, Realized(GM(TreeWindow)));
 	break;
+    case 24:
+	/* a key to the folder (arg): the next file starting with it
+	 * selected; the selection, Rename enabled */
+	@call folder::MSG_META_KBD_CHAR(arg, CF_FIRST_PRESS, 0);
+	SelVals();
+	VAL(2, @call GM(FileMenuRename)::MSG_GEN_GET_ENABLED());
+	break;
+    case 25:
+	/* File > Rename */
+	@send GM(FileMenuRename)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 26:
+	/* the box up with the old name, Rename not enabled until the
+	 * user changes it */
+	(void) @call folder::MSG_FOLDER_GET_STATE();	/* (set up) */
+	VAL(0, Realized(GM(RenameBox)));
+	VAL(1, TextIs(GM(RenameToEntry), "alpha.txt"));
+	VAL(2, @call GM(RenameCtrlRename)::MSG_GEN_GET_ENABLED());
+	break;
+    case 27:
+	/* the new name typed */
+	if (!TextIs(GM(RenameToEntry), "GAMMA.TXT"))
+	    TypeText(GM(RenameToEntry), "GAMMA.TXT");
+	VAL(0, TextIs(GM(RenameToEntry), "GAMMA.TXT"));
+	VAL(1, @call GM(RenameCtrlRename)::MSG_GEN_GET_ENABLED());
+	break;
+    case 28:
+	/* Rename clicked */
+	@send GM(RenameCtrlRename)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 29:
+	VAL(0, Realized(GM(RenameBox)));
+	break;
+    case 30:
+	/* File > Duplicate */
+	@send GM(FileMenuDuplicate)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 31:
+	/* the box up with a new name made from the old one */
+	(void) @call folder::MSG_FOLDER_GET_STATE();
+	VAL(0, Realized(GM(DuplicateBox)));
+	VAL(1, TextIs(GM(DuplicateToEntry), "BETA~.TXT"));
+	VAL(2, @call GM(DuplicateCtrlDuplicate)::MSG_GEN_GET_ENABLED());
+	break;
+    case 32:
+	/* Duplicate clicked */
+	@send GM(DuplicateCtrlDuplicate)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 33:
+	VAL(0, Realized(GM(DuplicateBox)));
+	break;
+    case 34: {
+	/* File > Copy (arg 0) or Move (1): GeoManager waits in the box */
+	optr t = arg ? GM(FileMenuMove) : GM(FileMenuCopy);
+
+	@send t::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    }
+    case 35: {
+	/* the box up; its folder list set to SUB of the documents */
+	char path[PATH_BUFFER_SIZE];
+	optr list = MoveCopy(arg, 1);
+	word n;
+
+	if (!VAL(0, Realized(MoveCopy(arg, 0))))
+	    break;
+	path[0] = 0;
+	if (@call list::MSG_GEN_FILE_SELECTOR_GET_DESTINATION_PATH(path,
+							       sizeof(path)))
+	    break;
+	n = LocalStringLength(path);
+	if (n < 3 || LocalCmpStringsNoCase(path + n - 3, "SUB", 0))
+	    (void) @call list::MSG_GEN_PATH_SET("SUB", SP_DOCUMENT);
+	else
+	    VAL(1, 1);
+	break;
+    }
+    case 36:
+	/* its trigger clicked */
+	{
+	    optr t = MoveCopy(arg, 2);
+
+	    @send t::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	}
+	break;
+    case 37:
+	VAL(0, Realized(MoveCopy(arg, 0)));
+	break;
+    case 38:
+	/* File > Delete: GeoManager asks first */
+	@send GM(FileMenuDelete)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 39: {
+	/* the question up; Yes answered (arg) */
+	optr q = QuestionBox();
+
+	VAL(0, OptrToHandle(q) != 0);
+	if (OptrToHandle(q) && arg)
+	    @send q::MSG_GEN_GUP_INTERACTION_COMMAND(IC_YES);
+	break;
+    }
     case 20:
 	/* quit (File > Exit) */
 	@send GM(Desktop)::MSG_META_QUIT();

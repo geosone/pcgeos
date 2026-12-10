@@ -95,8 +95,8 @@ static void Put(const char *rel, const void *data, unsigned long size)
 }
 
 /* the files of an earlier run gone from a directory of the top (the
- * runs share it): the documents (and their empty directories), the
- * state files */
+ * runs share it): the documents (and their directories, emptied
+ * first), the state files */
 static void ClearDir(const char *dirName)
 {
     char path[300], name[260], file[600];
@@ -110,13 +110,40 @@ static void ClearDir(const char *dirName)
 	if (name[0] == '.')
 	    continue;
 	snprintf(file, sizeof(file), "%s%c%s", path, sep, name);
-	if (info.attrs & GHAL_FS_ATTR_DIR)
-	    (void) ghal_fs_rmdir(file);	/* (empty ones: the test's) */
-	else
+	if (info.attrs & GHAL_FS_ATTR_DIR) {
+	    char sub[600];
+
+	    snprintf(sub, sizeof(sub), "%s%c%s", dirName, sep, name);
+	    ClearDir(sub);
+	    (void) ghal_fs_rmdir(file);
+	} else
 	    (void) ghal_fs_delete(file);
     }
     ghal_fs_closedir(dir);
 }
+
+/* whether a file or directory of the documents is there on the host
+ * (want 1) or not (0), waited for: GeoManager's process thread changes
+ * the disk after its boxes are gone */
+static int OnDisk(const char *rel, int want)
+{
+    char path[300], *p;
+    ghal_fs_info info;
+    int n, there = 0;
+
+    snprintf(path, sizeof(path), "%s%cDOCUMENT%c%s", top, sep, sep, rel);
+    for (p = path + strlen(top); *p; p++)
+	if (*p == '/')
+	    *p = sep;
+    for (n = 0; n < 200; n++) {
+	there = ghal_fs_stat(path, &info) == GHAL_OK;
+	if (there == want)
+	    break;
+	TimerSleep(5);
+    }
+    return there;
+}
+
 
 static GeodeHandle Find(const char *name)
 {
@@ -338,9 +365,12 @@ int main(int argc, char **argv)
     step = (void (*)(word)) ProcGetLibraryEntry(drv, 1);
     WAIT_FOR(st->GMTS_attached);
 
+/* step s run (at least once: the values are its own) until cond holds */
 #define POLL(s, cond) \
-    do { for (i = 0; i < 200 && !(cond); i++) { \
-	TimerSleep(5); step(s); } } while (0)
+    do { for (i = 0; ; i++) { \
+	step(s); \
+	if ((cond) || i >= 200) break; \
+	TimerSleep(5); } } while (0)
 #define V(i)	(st->GMTS_vals[i])
 
     /* 1. up: the primary on the screen */
@@ -416,6 +446,96 @@ int main(int argc, char **argv)
     POLL(4, V(1) == 4);
     printf("create folder: files in the window %u\n", V(1));
     CHECK(V(1) == 4);
+
+    /* 24.-29. File > Rename: ALPHA.TXT selected by its first letter,
+     * the box with its name, Rename enabled once the user types a new
+     * one; the file renamed on the disk */
+    POLL(24 | ('a' << 8), V(0) == 1 && V(1) == 1 && V(2));
+    printf("rename: selected %u (names %#x), menu item enabled %u\n", V(0),
+	   V(1), V(2));
+    CHECK(V(0) == 1 && V(1) == 1 && V(2));
+    step(25);
+    POLL(26, V(0) && V(1));
+    printf("rename: box %u, old name %u, Rename enabled %u\n", V(0), V(1),
+	   V(2));
+    CHECK(V(0) && V(1) && !V(2));
+    POLL(27, V(0) && V(1));
+    printf("rename: new name %u, Rename enabled %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    step(28);
+    POLL(29, !V(0));
+    printf("rename: box gone %u\n", !V(0));
+    CHECK(!V(0));
+    i = OnDisk("GAMMA.TXT", 1);
+    m = OnDisk("ALPHA.TXT", 0);
+    printf("rename: GAMMA.TXT on the disk %d, ALPHA.TXT %d\n", i, m);
+    CHECK(i && !m);
+
+    /* 30.-33. File > Duplicate: BETA.TXT, the new name BETA~.TXT that
+     * GeoManager makes */
+    POLL(24 | ('b' << 8), V(0) == 1 && V(1) == 2);
+    printf("duplicate: selected %u (names %#x)\n", V(0), V(1));
+    CHECK(V(0) == 1 && V(1) == 2);
+    step(30);
+    POLL(31, V(0) && V(1));
+    printf("duplicate: box %u, new name BETA~.TXT %u, Duplicate enabled "
+	   "%u\n", V(0), V(1), V(2));
+    CHECK(V(0) && V(1) && V(2));
+    step(32);
+    POLL(33, !V(0));
+    printf("duplicate: box gone %u\n", !V(0));
+    CHECK(!V(0));
+    i = OnDisk("BETA~.TXT", 1);
+    printf("duplicate: BETA~.TXT on the disk %d\n", i);
+    CHECK(i);
+
+    /* 34.-37. File > Copy of BETA~.TXT and File > Move of GAMMA.TXT,
+     * both to SUB (the box's folder list set to it) */
+    for (m = 0; m < 2; m++) {
+	static const char *const what[] = { "copy", "move" };
+	static const word bit[] = { 16, 8 };
+	static const char key[] = { 'b', 'g' };
+	static const char *const file[] = { "BETA~.TXT", "GAMMA.TXT" };
+	char sub[40];
+	int j, k;
+
+	POLL(24 | (key[m] << 8), V(0) == 1 && V(1) == bit[m]);
+	printf("%s: selected %u (names %#x)\n", what[m], V(0), V(1));
+	CHECK(V(0) == 1 && V(1) == bit[m]);
+	step(34 | (m << 8));
+	POLL(35 | (m << 8), V(0) && V(1));
+	printf("%s: box %u, to SUB %u\n", what[m], V(0), V(1));
+	CHECK(V(0) && V(1));
+	step(36 | (m << 8));
+	POLL(37 | (m << 8), !V(0));
+	printf("%s: box gone %u\n", what[m], !V(0));
+	CHECK(!V(0));
+	snprintf(sub, sizeof(sub), "SUB/%s", file[m]);
+	j = OnDisk(sub, 1);
+	k = OnDisk(file[m], !m);
+	printf("%s: in SUB %d, still in DOCUMENT %d\n", what[m], j, k);
+	CHECK(j && k == !m);
+    }
+
+    /* 38.-39. File > Delete of BETA~.TXT: the question, Yes */
+    POLL(24 | ('b' << 8), V(0) == 1 && V(1) == 16);
+    printf("delete: selected %u (names %#x)\n", V(0), V(1));
+    CHECK(V(0) == 1 && V(1) == 16);
+    step(38);
+    POLL(39, V(0));
+    printf("delete: question %u\n", V(0));
+    CHECK(V(0));
+    step(39 | (1 << 8));
+    POLL(39, !V(0));
+    printf("delete: question gone %u\n", !V(0));
+    CHECK(!V(0));
+    i = OnDisk("BETA~.TXT", 0);
+    printf("delete: BETA~.TXT on the disk %d\n", i);
+    CHECK(!i);
+    POLL(4, V(1) == 3);
+    printf("file operations: files in the window %u\n", V(1));
+    CHECK(V(1) == 3);
+
 
     /* 9.-10. the folder window closed */
     step(9);
