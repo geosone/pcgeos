@@ -32,7 +32,9 @@
 #
 # DOSRUN_ENGINE=qemu-hd|qemu|dosbox forces one, DOSRUN_QEMU_ACCEL=kvm|tcg the qemu
 # accelerator.  DOSRUN_TIMEOUT (seconds, default
-# 120).  No DOS files are part of this repository; bring your own image.
+# 120). A run that KVM stops with an internal error (its emulation
+# failed, now and then at a DJGPP stub's first DPMI call) is run once
+# more. No DOS files are part of this repository; bring your own image.
 set -eu
 [ $# -ge 1 ] || { echo "usage: $0 program.exe [args...]" >&2; exit 2; }
 prog=$1; shift
@@ -210,6 +212,22 @@ esac
 
 [ -f "$out" ] && tr -d '\r' < "$out"
 if [ ! -f "$rc" ]; then
+    # KVM failed to emulate an instruction of the guest ("KVM internal
+    # error", seen now and then at the first DPMI call of a DJGPP
+    # program's stub): qemu stops the machine and waits for the timeout.
+    # That is the host's, not the program's; once more (not for a tree,
+    # which the program may have changed).
+    if grep -q "KVM internal error" "$work/engine.log" 2>/dev/null; then
+        echo "dosrun: KVM internal error (the host's emulation, not the" \
+             "program):" >&2
+        grep -A1 "KVM internal error" "$work/engine.log" >&2
+        if [ -z "${DOSRUN_KVM_RETRIED:-}" ] && [ -z "${DOSRUN_TREE:-}" ]; then
+            echo "dosrun: running it once more" >&2
+            rm -rf "$work"
+            trap - EXIT
+            DOSRUN_KVM_RETRIED=1 exec sh "$0" "$prog" "$@"
+        fi
+    fi
     echo "dosrun: program did not finish under $engine (timeout or crash); log:" >&2
     tail -20 "$work/engine.log" >&2
     exit 125
