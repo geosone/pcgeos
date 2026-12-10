@@ -268,7 +268,7 @@ int main(int argc, char **argv)
     GMTState *st;
     void (*step)(word);
     struct { word callerID; optr ackOD; } dp = { 0, 0 };
-    int i;
+    int i, m;
 
     (void) argc;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -362,21 +362,21 @@ int main(int argc, char **argv)
     Shot(3);
 
     /* 4. all selected: the three entries */
-    step(4);
+    POLL(4, V(0) && V(1) == 3 && V(3) == 7);
     printf("select all: block %u, files %u, document %u, names %#x, "
 	   "Sub a folder %u\n", V(0), V(1), V(2), V(3), V(4));
     CHECK(V(0) && V(1) == 3 && V(2) && V(3) == 7 && V(4));
 
     /* 5.-7. the view modes */
-    for (i = 5; i <= 7; i++) {
+    for (m = 5; m <= 7; m++) {
 	static const word modes[] = { FIDM_FULL, FIDM_SHORT, FIDM_LICON };
 
-	step(i);
-	printf("view mode %#x: mode %#x, state %#x\n", modes[i - 5], V(0),
+	POLL(m, V(0) == modes[m - 5]);
+	printf("view mode %#x: mode %#x, state %#x\n", modes[m - 5], V(0),
 	       V(1));
-	CHECK(V(0) == modes[i - 5]);
+	CHECK(V(0) == modes[m - 5]);
 	CHECK(!(V(1) & FOS_BOGUS));
-	Shot(i);
+	Shot(m);
     }
 
     /* 16.-19. File > Create Folder: the box, a name, Create; the box
@@ -394,16 +394,24 @@ int main(int argc, char **argv)
     CHECK(V(3) == 6 && V(2));
     step(18);
     POLL(19, !V(0));
+    printf("create folder: box gone %u\n", !V(0));
+    CHECK(!V(0));
+    /* the process thread makes the directory after the box is gone */
     {
 	char path[300];
 	ghal_dir *dir;
+	int n;
 
 	snprintf(path, sizeof(path), "%s%cDOCUMENT%cNEWDIR", top, sep, sep);
-	i = ghal_fs_opendir(path, &dir) == GHAL_OK;
-	if (i)
-	    ghal_fs_closedir(dir);
-	printf("create folder: box gone %u, on the disk %d\n", !V(0), i);
-	CHECK(!V(0) && i);
+	for (n = 0; n < 200; n++) {
+	    if (ghal_fs_opendir(path, &dir) == GHAL_OK) {
+		ghal_fs_closedir(dir);
+		break;
+	    }
+	    TimerSleep(5);
+	}
+	printf("create folder: on the disk %d\n", n < 200);
+	CHECK(n < 200);
     }
     POLL(4, V(1) == 4);
     printf("create folder: files in the window %u\n", V(1));
