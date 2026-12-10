@@ -6221,6 +6221,17 @@ visual classes of `Library/User/Vis`:
   `FileGetHandleExtAttributes`, alone or among `FEA_MULTIPLE`, is
   answered by the kernel (`Library/Kernel/File/fileEA.c`); the asm's
   file system drivers did that from the disk they were passed.
+- **`FEA_PATH_INFO`** by `FileGetPathExtAttributes` is answered by the
+  kernel too: where the path was found (`FileLocateInfo` of
+  `filePath.c`), `DPI_EXISTS_LOCALLY` at the first directory of a
+  standard path, else that directory's number. The asm's DOS driver had
+  it from the current path of the path operation
+  (`DOSAllocFileGetExtAttrData`) and set `DPI_EXISTS_LOCALLY` the same
+  way (`DOSVirtGetExtAttrsProcessLoop`). The standard path in it is
+  only known for a name in a current path that is a standard path
+  itself. By handle it stays the driver's (the asm had no path info
+  there). Without it GeoManager took a file it had just made for a
+  remote one and asked whether to treat it as read-only.
 - `ObjLockObjBlock` takes any block, as the asm (its error check looks
   at object blocks alone): the text library locks the lmem block of a
   string so (`MSG_VIS_TEXT_REPLACE_ALL_OPTR` with a chunk of a strings

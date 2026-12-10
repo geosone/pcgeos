@@ -300,7 +300,7 @@ static word ByHandle(FileHandle fh, FileExtendedAttribute attr, void *buffer,
     MemHandle mh = 0;
     word e;
 
-    if (!set && FileDiskAttr(d, attr, &buffer, &bufSize, rest, &mh, &e))
+    if (!set && FileDiskAttr(d, 0, attr, &buffer, &bufSize, rest, &mh, &e))
 	return FileEADone(e);
     e = FSD_OF(d)->FSD_handleExtAttrs(&kf->KF_file, attr, buffer, bufSize,
 				      set);

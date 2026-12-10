@@ -575,23 +575,45 @@ word FileOpOnPlacesN(DiskHandle base, const char *tail, const char *path,
  * finds it missing).  Links on the way are followed, with `final' one
  * at the end too. */
 static FSDDisk *LocateN(DiskHandle disk, const char *path, char *out,
-			size_t size, Boolean final, word depth);
+			size_t size, Boolean final, word depth, word *place);
 
 FSDDisk *FileLocate(DiskHandle disk, const char *path, char *out,
 		    size_t size)
 {
-    return LocateN(disk, path, out, size, FALSE, 0);
+    return LocateN(disk, path, out, size, FALSE, 0, NULL);
+}
+
+/* the DirPathInfo of where FileLocate found path, as the current path
+ * of a path operation has it (FP_pathInfo; the DOS driver's
+ * DOSAllocFileGetExtAttrData): the place, or DPI_EXISTS_LOCALLY at the
+ * first (DOSVirtGetExtAttrsProcessLoop); the standard path when the
+ * file's directory is one (only known here for a name in a current
+ * path that is a standard path itself) */
+FSDDisk *FileLocateInfo(DiskHandle disk, const char *path, char *out,
+			size_t size, DirPathInfo *info)
+{
+    word place = 0;
+    FSDDisk *d = LocateN(disk, path, out, size, FALSE, 0, &place);
+    KPath *cur = FileCurPath();
+
+    *info = place ? (DirPathInfo) ((place << DPI_ENTRY_NUMBER_IN_PATH_OFFSET)
+				   & DPI_ENTRY_NUMBER_IN_PATH)
+		  : DPI_EXISTS_LOCALLY;
+    if (!disk && (cur->KP_disk & DISK_IS_STD_PATH_MASK) && !cur->KP_tail[0] &&
+	!strchr(path, '\\') && !strchr(path, ':'))
+	*info |= cur->KP_disk & DPI_STD_PATH;
+    return d;
 }
 
 FSDDisk *FileLocateTarget(DiskHandle disk, const char *path, char *out,
 			  size_t size)
 {
-    return LocateN(disk, path, out, size, TRUE, 0);
+    return LocateN(disk, path, out, size, TRUE, 0, NULL);
 }
 
 /* d, out: a link on the way, or one at the end if final */
 static FSDDisk *LocateFollow(FSDDisk *d, char *out, size_t size,
-			     Boolean final, word depth)
+			     Boolean final, word depth, word *place)
 {
     char path[FILE_DISK_PATH_SIZE];
     DiskHandle target;
@@ -609,12 +631,13 @@ static FSDDisk *LocateFollow(FSDDisk *d, char *out, size_t size,
 	return NULL;
     }
     target = FileGetLinkDataCommon(path, sizeof(path));
-    return target ? LocateN(target, path, out, size, final, depth + 1)
+    return target ? LocateN(target, path, out, size, final, depth + 1,
+			    place)
 		  : NULL;
 }
 
 static FSDDisk *LocateN(DiskHandle disk, const char *path, char *out,
-			size_t size, Boolean final, word depth)
+			size_t size, Boolean final, word depth, word *place)
 {
     KPath *cur = FileCurPath();
     DiskHandle base = disk ? disk : cur->KP_disk;
@@ -644,11 +667,15 @@ static FSDDisk *LocateN(DiskHandle disk, const char *path, char *out,
 	    e = FSD_OF(d)->FSD_getAttrs(d, dp, &a);
 	    if ((!e || e == ERROR_LINK_ENCOUNTERED) && strlen(dp) < size) {
 		strcpy(out, dp);
-		return LocateFollow(d, out, size, final, depth);
+		if (place)
+		    *place = n;
+		return LocateFollow(d, out, size, final, depth, place);
 	    }
 	}
     }
-    return LocateFollow(d0, out, size, final, depth);
+    if (place)
+	*place = 0;
+    return LocateFollow(d0, out, size, final, depth, place);
 }
 
 /* ---------------------------------------------------------------------

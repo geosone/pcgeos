@@ -422,14 +422,15 @@ static word ByPath(const TCHAR *path, FileExtendedAttribute attr,
 		   void *buffer, word bufSize, Boolean set)
 {
     char dp[FILE_DISK_PATH_SIZE];
-    FSDDisk *d = FileLocate(0, path, dp, sizeof(dp));
+    DirPathInfo info;
+    FSDDisk *d = FileLocateInfo(0, path, dp, sizeof(dp), &info);
     FileExtAttrDesc rest[EA_REST];
     MemHandle mh = 0;
     word e;
 
     if (!d)
 	return ThreadGetError();
-    if (!set && FileDiskAttr(d, attr, &buffer, &bufSize, rest, &mh, &e))
+    if (!set && FileDiskAttr(d, info, attr, &buffer, &bufSize, rest, &mh, &e))
 	return FileEADone(e);
     e = FSD_OF(d)->FSD_pathExtAttrs(d, dp, attr, buffer, bufSize, set);
     if (mh)

@@ -997,6 +997,9 @@ void FileNotify(FileChangeNotificationType type, FSDDisk *d, FileID id);
  * current path) where it exists, else place 0 */
 FSDDisk *FileLocate(DiskHandle disk, const char *path, char *out,
 		    size_t size);
+/* the same, with the DirPathInfo of where it is (FEA_PATH_INFO) */
+FSDDisk *FileLocateInfo(DiskHandle disk, const char *path, char *out,
+			size_t size, DirPathInfo *info);
 /* FSPathLinkData: the target of the link a file system driver met
  * (FSDLinkEncountered), per thread */
 typedef struct KLink {
@@ -1174,7 +1177,7 @@ extern byte autoCenterBoolean;
 
 /* fileEA.c and fileFile.c */
 word FileEADone(word e);
-Boolean FileDiskAttr(FSDDisk *d, FileExtendedAttribute attr,
+Boolean FileDiskAttr(FSDDisk *d, DirPathInfo info, FileExtendedAttribute attr,
 	void **bufferP, word *sizeP, FileExtAttrDesc *rest,
 	MemHandle *mhP, word *e);
 
