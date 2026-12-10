@@ -24,6 +24,7 @@ add_subdirectory(GrObj)
 add_subdirectory(Chart)
 add_subdirectory(Spreadsheet)
 add_subdirectory(Shell)
+add_subdirectory(FMTools)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in
 # C yet; those in C add their own.
