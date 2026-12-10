@@ -11820,7 +11820,15 @@ build it; `mkmf.lst` keeps the C out of the DOS16 build.
   all (three files by name, `Sub` a folder) and the three view modes,
   closes it, then quits through the confirm box and checks GeoManager
   and the UI are gone. `GEOMANAGER_SHOT` / `GEOMANAGER_SHOT_AT` take
-  screenshots of the steps.
+  screenshots of the steps. Its tree has the reference's settings: the
+  fonts (University, GeoManager's font of the names, embedded beside
+  Berkeley), the product's token database and the `[fileManager]`
+  `filenameTokens` (the TXT icon), upper case names as DOS shows them.
+  `Port32/tools/gmref-cmp.sh` puts step 3 beside the original 16-bit
+  GeoManager (geosrun.sh in QEMU; the Document button clicked with
+  `GEOSRUN_MONITOR` mouse moves): the folder's content is the same
+  pixel for pixel but for the RGB565 rounding of the original's 64K
+  colours; the drives, the volume and the desktop around are the host's.
 
 ## 14. Open
 

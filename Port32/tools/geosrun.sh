@@ -31,6 +31,9 @@
 # GEOSRUN_KEEP=DIR keeps the GEOS tree after the run and, with qemu, a
 # screenshot (screen.png) and the exchange disk; GEOSRUN_SHOT=1 stays at
 # the DOS prompt after GEOS ends, so the screenshot shows its messages.
+# GEOSRUN_MONITOR (qemu): QEMU monitor commands at given seconds after the
+# start, "SEC:COMMAND" separated by ";", e.g. "30:mouse_move 5 5;31:
+# mouse_button 1;31:mouse_button 0" (input to drive an application).
 set -eu
 [ $# -ge 2 ] || { echo "usage: $0 TARGET_DIR RESULT [APP.GEO ...]" >&2; exit 2; }
 target=$1; result=$2; shift 2
@@ -148,6 +151,15 @@ qemu)
     t=0
     while kill -0 $qpid 2>/dev/null && [ $t -lt "${GEOSRUN_TIMEOUT:-180}" ]; do
         sleep 1; t=$((t + 1))
+        # GEOSRUN_MONITOR: the monitor commands due at this second
+        if [ -n "${GEOSRUN_MONITOR:-}" ]; then
+            printf '%s\n' "$GEOSRUN_MONITOR" | tr ';' '\n' |
+            while IFS= read -r m; do
+                case $m in
+                "$t:"*) echo "${m#*:}" | socat - "UNIX-CONNECT:$work/mon.sock" >/dev/null 2>&1 || true ;;
+                esac
+            done
+        fi
     done
     if kill -0 $qpid 2>/dev/null; then
         echo "geosrun: GEOS did not end within ${t}s" >&2

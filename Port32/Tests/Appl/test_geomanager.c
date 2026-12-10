@@ -39,6 +39,8 @@
 GM_EMBEDDED(GM_DECL)
 extern const unsigned char berkeley_fnt[];
 extern const unsigned long berkeley_fnt_size;
+extern const unsigned char university_fnt[];
+extern const unsigned long university_fnt_size;
 extern const unsigned char token_seed[];
 extern const unsigned long token_seed_size;
 
@@ -90,7 +92,8 @@ static void Put(const char *rel, const void *data, unsigned long size)
 }
 
 /* the files of an earlier run gone from a directory of the top (the
- * runs share it): the documents, the state files */
+ * runs share it): the documents (and their empty directories), the
+ * state files */
 static void ClearDir(const char *dirName)
 {
     char path[300], name[260], file[600];
@@ -104,7 +107,10 @@ static void ClearDir(const char *dirName)
 	if (name[0] == '.')
 	    continue;
 	snprintf(file, sizeof(file), "%s%c%s", path, sep, name);
-	(void) ghal_fs_delete(file);
+	if (info.attrs & GHAL_FS_ATTR_DIR)
+	    (void) ghal_fs_rmdir(file);	/* (empty ones: the test's) */
+	else
+	    (void) ghal_fs_delete(file);
     }
     ghal_fs_closedir(dir);
 }
@@ -210,8 +216,12 @@ static void Shot(int step)
 int main(int argc, char **argv)
 {
     static const char ini[] =
+	/* the fonts of the DOS reference */
+	"[system]\r\nfontid = berkeley\r\nfontsize = 12\r\n"
 	"[ui]\r\ngeneric = ui\r\nspecific = motif\r\n"
 	"execOnStartup = manager\r\n"
+	"fontid = berkeley\r\nfontsize = 10\r\n"
+	"editableTextFontID = berkeley\r\neditableTextFontsize = 10\r\n"
 	"[screen 0]\r\ndriver = hostvid\r\n"
 	"device = Host Display: 640x480\r\n"
 	"[input]\r\nkeyboardOnly = false\r\n"
@@ -226,6 +236,28 @@ int main(int argc, char **argv)
 	"activetitlebarcolor = 8\r\nclickSounds = false\r\n"
 	"rightClickHelp = true\r\ngadgetRepeatDelay = 18\r\n"
 	"scrollArrowSize = 12\r\nhelpbgColor = 254\r\nselectColor = 135\r\n"
+	"[fileManager]\r\nfeatures = 16385\r\nstartupDrivesLocation = 0\r\n"
+	"filenameTokens = {\r\n"
+	"  *.EXE = \"gDOS\",0\r\n"
+	"  *.COM = \"gDOS\",0\r\n"
+	"  *.BAT = \"gDOS\",0\r\n"
+	"  *.TXT = \"dTXT\",0,\"TeEd\",0\r\n"
+	"  *.GIF = \"dGIF\",0,\"GrVr\",16431\r\n"
+	"  *.JPG = \"dJPG\",0,\"GrVr\",16431\r\n"
+	"  *.JPE = \"dJPG\",0,\"GrVr\",16431\r\n"
+	"  *.JPEG = \"dJPG\",0,\"GrVr\",16431\r\n"
+	"  *.PNG = \"dPNG\",0,\"GrVr\",16431\r\n"
+	"  *.WEB = \"dWEB\",0,\"WMK3\",16431\r\n"
+	"  *.BMP = \"FILE\",0,\"GrVr\",16431\r\n"
+	"  *.CSV = \"GCDa\",0,\"GCAL\",0\r\n"
+	"  *.WKS = \"GCDa\",0,\"GCAL\",0\r\n"
+	"  *.HTM = \"dHTM\",0,\"WMK3\",16431\r\n"
+	"  *.HTML = \"dHTM\",0,\"WMK3\",16431\r\n"
+	"  *.URL = \"GLOB\",5,\"WMK3\",16431\r\n"
+	"  *.ZIP = \"dZIP\",0,\"GZip\",16431\r\n"
+	"  *.PDF = \"dPDF\",0,\"PDFV\",0\r\n"
+	"  *.* = \"FILE\",0,\"TeEd\",0\r\n"
+	"}\r\n"
 	"[spool]\r\nhostPrinters = false\r\n";
     GeodeLoadError e;
     char *slash;
@@ -273,11 +305,14 @@ int main(int argc, char **argv)
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
+    Put("USERDATA/FONT/Universi.fnt", university_fnt, university_fnt_size);
     Put("WORLD", NULL, 0);
     Put("DOCUMENT", NULL, 0);
-    Put("DOCUMENT/alpha.txt", "alpha\r\n", 7);
-    Put("DOCUMENT/beta.txt", "beta, longer\r\n", 14);
-    Put("DOCUMENT/Sub", NULL, 0);
+    ClearDir("DOCUMENT");
+    /* (upper case: the names as the DOS reference shows them) */
+    Put("DOCUMENT/ALPHA.TXT", "alpha\r\n", 7);
+    Put("DOCUMENT/BETA.TXT", "beta, longer\r\n", 14);
+    Put("DOCUMENT/SUB", NULL, 0);
     Put("geos.ini", ini, sizeof(ini) - 1);
 #define GM_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     GM_EMBEDDED(GM_REG)

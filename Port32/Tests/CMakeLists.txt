@@ -103,6 +103,9 @@ if(GEOS_BUILD_GEODES)
   # the TrueType font driver, which no printer has
   geos_test_embed(berkeley ${PROJECT_SOURCE_DIR}/FontData/Berkeley.fnt
                   berkeley_fnt)
+  # University: GeoManager's font of the file names
+  geos_test_embed(university ${PROJECT_SOURCE_DIR}/FontData/Universi.fnt
+                  university_fnt)
   geos_test_embed(cooper ${PROJECT_SOURCE_DIR}/FontData/Ttf/cooper.ttf
                   cooper_ttf)
   # the token database seed of the product (DOS16 GEOS), the local
