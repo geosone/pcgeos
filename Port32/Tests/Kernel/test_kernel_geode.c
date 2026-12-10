@@ -166,8 +166,20 @@ int main(int argc, char **argv)
 	ProtocolNumber fpn;
 	GeodeAttrs ga = 0;
 
-	Check(f && FileWrite(f, kglib_geode, kglib_geode_size, FALSE) ==
-	      kglib_geode_size && FileClose(f, FALSE) == 0, "geode file");
+	unsigned long done = 0;
+
+	/* FileWrite takes a word: in pieces (64K pages make it larger on
+	 * arm64) */
+	while (f && done < kglib_geode_size) {
+	    word n = kglib_geode_size - done > 0x8000 ? 0x8000 :
+		     (word) (kglib_geode_size - done);
+
+	    if (FileWrite(f, kglib_geode + done, n, FALSE) != n)
+		break;
+	    done += n;
+	}
+	Check(f && done == kglib_geode_size && FileClose(f, FALSE) == 0,
+	      "geode file");
 	Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_FILE_TYPE, &type,
 				       2) == 0 && type == GFT_EXECUTABLE,
 	      "geode file: GFT_EXECUTABLE");
