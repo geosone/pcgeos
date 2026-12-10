@@ -1,0 +1,468 @@
+/*
+ * documentVariable.goc -- after documentVariable.asm: WriteDocumentClass:
+ * the variables of the text (page and section numbers, dates and times,
+ * the page and section of a context, _INDEX_NUMBERS) and the context
+ * list of the "Insert Context Number" dialog.  Port32/ABI.md 13bt
+ * (GeoDraw, the model).
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's arrays (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+@extern chunk ArticleArray;
+
+/* the variable of the graphic: a word of its private data at offset */
+static word
+PrivateWord(const VisTextGraphic *graphic, word offset)
+{
+    word w;
+
+    memcpy(&w, &graphic->VTG_data.VTGD_variable.VTGV_privateData[offset],
+	   sizeof(w));
+    return w;
+}
+
+static Boolean GetContextInfo(GenDocumentGetVariableParams *params,
+			      MapBlockHeader *map, word *section,
+			      word *page);
+
+/***********************************************************************
+ *		GetUserPageNumber
+ ***********************************************************************
+ * The number the user sees for the page of the section: the section's
+ * starting page number plus the page, plus the pages of the sections
+ * before it as long as each follows the last one's numbering.
+ */
+word
+GetUserPageNumber(MapBlockHeader *map, word section, word page)
+{
+    SectionArrayElement *e;
+
+    e = SectionArrayEToP(map, section, NULL);
+    while (e->SAE_flags & SF_PAGE_NUMBER_FOLLOWS_LAST_SECTION) {
+	section--;
+	e = SectionArrayEToP(map, section, NULL);
+	page += e->SAE_numPages;
+    }
+    return page + e->SAE_startingPageNum;
+}
+
+/***********************************************************************
+ *		FormatTimeStamp
+ ***********************************************************************
+ * The date and time in the buffer, in the graphic's DateTimeFormat (the
+ * first word of its private data).
+ */
+static void
+FormatTimeStamp(GenDocumentGetVariableParams *params, FileDateAndTime fdat)
+{
+    LocalFormatFileDateTime(params->GDGVP_buffer,
+			    (DateTimeFormat) PrivateWord(params->GDGVP_graphic,
+							 0),
+			    &fdat);
+}
+
+/***********************************************************************
+ *		WriteDocumentGetVariable
+ ***********************************************************************
+ * A variable of Geoworks: the numbers (of the page, its section, the
+ * totals; the page and section of a context with _INDEX_NUMBERS)
+ * formatted in the graphic's VisTextNumberType (the first word of its
+ * private data), the dates and times in its DateTimeFormat.  Others go
+ * to the superclass.
+ *
+ * The asm got the x position in cx, which the text object's recorded
+ * message held: the high word of the graphic's x (CalculatePositionIn-
+ * Space returned cx:bx).  FindPageAndSection gets that word here too.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_GET_VARIABLE
+{
+    VisTextGraphic *graphic = params->GDGVP_graphic;
+    word type, section, page, relPage, number;
+    MapBlockHeader *map;
+    FileDateAndTime fdat;
+    Boolean error;
+
+    (void) pself;
+    if (graphic->VTG_data.VTGD_variable.VTGV_manufacturerID !=
+						MANUFACTURER_ID_GEOWORKS) {
+	@callsuper();
+	return;
+    }
+    type = graphic->VTG_data.VTGD_variable.VTGV_type;
+
+    if (type <= VTVT_NUMBER_OF_SECTIONS) {
+	/* the page (absolute, then in its section) of the position */
+	map = LockMapBlock(oself);
+	error = FindPageAndSection(map,
+				   (word) (params->GDGVP_position.PD_x >> 16),
+				   (dword) params->GDGVP_position.PD_y,
+				   &section, &page);
+	EC_ERROR_IF(error, FIND_PAGE_RETURNED_ERROR);
+	(void) error;
+	section = MapPageToSectionPage(map, page, &relPage);
+
+	/* numberRoutines */
+	switch (type) {
+	case VTVT_PAGE_NUMBER:
+	    number = GetUserPageNumber(map, section, relPage);
+	    break;
+	case VTVT_PAGE_NUMBER_IN_SECTION:
+	    number = relPage + 1;
+	    break;
+	case VTVT_NUMBER_OF_PAGES:
+	    number = map->MBH_totalPages;
+	    break;
+	case VTVT_NUMBER_OF_PAGES_IN_SECTION:
+	    number = SectionArrayEToP(map, section, NULL)->SAE_numPages;
+	    break;
+	case VTVT_SECTION_NUMBER:
+	    number = section + map->MBH_startingSectionNum;
+	    break;
+	default:	/* VTVT_NUMBER_OF_SECTIONS */
+	    number = ChunkArrayGetCount(
+			ConstructOptr(map->MBH_meta.LMBH_handle,
+				      OptrToChunk(@SectionArray)));
+	    break;
+	}
+    } else if (type <= VTVT_STORED_DATE_TIME) {
+	/* dateTimeRoutines */
+	switch (type) {
+	case VTVT_CREATION_DATE_TIME:
+	    /* (GetCreationTime: the file's creation attribute) */
+	    fdat = 0;
+	    (void) FileGetHandleExtAttributes(
+			((GenDocumentInstance *)
+			 ObjDerefGen(oself))->GDI_fileHandle,
+			FEA_CREATION, &fdat, sizeof(fdat));
+	    break;
+	case VTVT_MODIFICATION_DATE_TIME:
+	    /* (GetModificationTime: the revision stamp) */
+	    map = LockMapBlock(oself);
+	    fdat = map->MBH_revisionStamp;
+	    WriteVMUnlock(map);
+	    break;
+	case VTVT_CURRENT_DATE_TIME:
+	    fdat = GetNowAsTimeStamp();
+	    break;
+	default:	/* VTVT_STORED_DATE_TIME */
+	    /* (GetStoredTime: the date and time words after the format) */
+	    fdat = (FileDateAndTime) PrivateWord(graphic, 2) |
+		   ((FileDateAndTime) PrivateWord(graphic, 4) << 16);
+	    break;
+	}
+	FormatTimeStamp(params, fdat);
+	return;
+    } else if (type <= VTVT_CONTEXT_SECTION) {
+	/* contextRoutines (_INDEX_NUMBERS): the section and the page in
+	 * it of the context's text */
+	map = LockMapBlock(oself);
+	(void) GetContextInfo(params, map, &section, &relPage);
+	switch (type) {
+	case VTVT_CONTEXT_PAGE:
+	    number = GetUserPageNumber(map, section, relPage);
+	    break;
+	case VTVT_CONTEXT_PAGE_IN_SECTION:
+	    number = relPage + 1;
+	    break;
+	default:	/* VTVT_CONTEXT_SECTION */
+	    number = section + map->MBH_startingSectionNum;
+	    break;
+	}
+    } else {
+	@callsuper();
+	return;
+    }
+
+    /* formatNumber */
+    WriteVMUnlock(map);
+    VisTextFormatNumber(params->GDGVP_buffer, (dword) number,
+			(VisTextNumberType) PrivateWord(graphic, 0));
+}
+
+/***********************************************************************
+ *		DVFindRegionByOffset
+ ***********************************************************************
+ * The region of the large text object (its block locked) that holds the
+ * text position.  A position at the end of a region that is not the
+ * last is in the next region if that is of the same section, or of the
+ * next section with text (lines); else in this one.  Past the end: the
+ * last region.  (The asm also returned the region's number, which no
+ * caller used.)
+ */
+static VisLargeTextRegionArrayElement *
+DVFindRegionByOffset(optr text, dword position)
+{
+    optr regions;
+    word count, i, size;
+    sdword pos = (sdword) position;
+    VisLargeTextRegionArrayElement *r, *next;
+
+    regions = ConstructOptr(OptrToHandle(text),
+			    ((VisLargeTextInstance *)
+			     ObjDerefVis(text))->VLTI_regionArray);
+    count = ChunkArrayGetCount(regions);
+    r = NULL;
+    for (i = 0; i < count; i++) {
+	r = ChunkArrayElementToPtr(regions, i, &size);
+	pos -= (sdword) r->VLTRAE_charCount;
+	if (pos < 0)
+	    return r;
+	if (pos > 0)
+	    continue;
+
+	/* at the end of this region */
+	if (i == count - 1)
+	    return r;		/* the last one */
+	next = ChunkArrayElementToPtr(regions, i + 1, &size);
+	if (r->VLTRAE_section == next->VLTRAE_section)
+	    return next;
+	/* the last region of its section: the first of the next section
+	 * if that has text */
+	return next->VLTRAE_lineCount ? next : r;
+    }
+    return r;
+}
+
+/***********************************************************************
+ *		GetContextInfoCallback
+ ***********************************************************************
+ * A type run of the run array: TRUE (stop) if its type element has the
+ * context, the run's position kept.  The asm computed the element's
+ * address from its fixed 10-byte size; ChunkArrayElementToPtr here.
+ */
+typedef struct {
+    optr	GCID_elements;	/* the type element array */
+    word	GCID_context;	/* the name token searched */
+    dword	GCID_position;	/* out: the run's text position */
+} GetContextInfoData;
+
+static Boolean
+GetContextInfoCallback(void *element, void *enumData)
+{
+    GetContextInfoData *d = enumData;
+    TextRunArrayElement *run = element;
+    VisTextType *t;
+    word size;
+
+    t = ChunkArrayElementToPtr(d->GCID_elements, run->TRAE_token, &size);
+    if (t->VTT_context != d->GCID_context)
+	return FALSE;
+    /* the position (the high byte zero-extended, as the asm) */
+    d->GCID_position = ((dword) (byte) run->TRAE_position.WAAH_high << 16) |
+		       (word) run->TRAE_position.WAAH_low;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		FindContextRun
+ ***********************************************************************
+ * The type run of the text object (its block locked) with the
+ * graphic's context (the second word of its private data); TRUE if
+ * found, *section and *page (in the section) of the region that holds
+ * it.  A large text object with type runs in which the context is not
+ * found gives section 0, page 0 (and FALSE); one without type runs, or
+ * a small one (no section and page), leaves them alone.
+ */
+static Boolean
+FindContextRun(optr text, GenDocumentGetVariableParams *params,
+	       MapBlockHeader *map, word *section, word *page)
+{
+    word *runsVar, runArray, absPage;
+    VMFileHandle file;
+    MemHandle mem;
+    TextLargeRunArrayHeader *dir;
+    LMemBlockHeader *elements;
+    word elementBlock;
+    GetContextInfoData d;
+    Boolean found;
+    VisLargeTextRegionArrayElement *region;
+
+    runsVar = ObjVarFindData(text, ATTR_VIS_TEXT_TYPE_RUNS);
+    if (runsVar == NULL)
+	return FALSE;	/* no type runs: nowhere to look */
+    runArray = *runsVar;
+
+    /* only a large object has sections and pages */
+    if (!(((VisTextInstance *) ObjDerefVis(text))->VTI_storageFlags &
+								VTSF_LARGE))
+	return FALSE;
+
+    d.GCID_context = PrivateWord(params->GDGVP_graphic, 2);
+
+    /* the element array: the first chunk of the element block of the run
+     * array */
+    file = (VMFileHandle) MemGetInfo(OptrToHandle(text),
+				     MGIT_OWNER_OR_VM_FILE_HANDLE);
+    dir = VMLock(file, runArray, &mem);
+    elementBlock = dir->TLRAH_elementVMBlock;
+    VMUnlock(mem);
+    elements = VMLock(file, elementBlock, &mem);
+    d.GCID_elements = ConstructOptr(mem, elements->LMBH_offset);
+
+    found = HugeArrayEnum(file, runArray, GetContextInfoCallback, 0,
+			  0xffffffff, &d);
+    VMUnlock(mem);
+    if (!found) {
+	/* not found: section 0, page 0 */
+	*section = 0;
+	*page = 0;
+	return FALSE;
+    }
+
+    /* the run's region, its position to the page and section */
+    region = DVFindRegionByOffset(text, d.GCID_position);
+    FindPageAndSectionAbs(map, (word) region->VLTRAE_spatialPosition.PD_x,
+			  (dword) region->VLTRAE_spatialPosition.PD_y,
+			  section, &absPage);
+    *section = MapPageToSectionPage(map, absPage, page);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GetContextInfo
+ ***********************************************************************
+ * The section and the page in it of the graphic's context: looked for
+ * in the object that asks first, then in the document's articles
+ * (GetContextInfoArticleCallback).  Not found anywhere: what the last
+ * search left (the asm's registers; 0, 0 to begin with here, where the
+ * asm had what its caller left).
+ */
+typedef struct {
+    GenDocumentGetVariableParams *GCIAD_params;
+    MapBlockHeader		*GCIAD_map;
+    word			GCIAD_section;
+    word			GCIAD_page;
+} GetContextInfoArticleData;
+
+static Boolean
+GetContextInfoArticleCallback(void *element, void *enumData)
+{
+    GetContextInfoArticleData *d = enumData;
+    MemHandle mem;
+    Boolean found;
+
+    mem = VMBlockToMemBlockRef(d->GCIAD_map->MBH_meta.LMBH_handle,
+			       ((ArticleArrayElement *) element)->
+							AAE_articleBlock);
+    (void) ObjLockObjBlock(mem);
+    found = FindContextRun(ConstructOptr(mem, OptrToChunk(@ArticleText)),
+			   d->GCIAD_params, d->GCIAD_map, &d->GCIAD_section,
+			   &d->GCIAD_page);
+    MemUnlock(mem);
+    return found;
+}
+
+static Boolean
+GetContextInfo(GenDocumentGetVariableParams *params, MapBlockHeader *map,
+	       word *section, word *page)
+{
+    GetContextInfoArticleData d;
+    optr obj = params->GDGVP_object;
+    Boolean found;
+
+    d.GCIAD_params = params;
+    d.GCIAD_map = map;
+    d.GCIAD_section = 0;
+    d.GCIAD_page = 0;
+
+    /* the object doing the query first */
+    (void) ObjLockObjBlock(OptrToHandle(obj));
+    found = FindContextRun(obj, params, map, &d.GCIAD_section,
+			   &d.GCIAD_page);
+    MemUnlock(OptrToHandle(obj));
+
+    /* then the articles */
+    if (!found)
+	found = ChunkArrayEnum(ConstructOptr(map->MBH_meta.LMBH_handle,
+					     OptrToChunk(@ArticleArray)),
+			       &d, GetContextInfoArticleCallback);
+
+    *section = d.GCIAD_section;
+    *page = d.GCIAD_page;
+    return found;
+}
+
+/***********************************************************************
+ *		WriteDocumentTOCListCommon
+ ***********************************************************************
+ * The context list's message (MSG_VIS_TEXT_GET_NAME_LIST_MONIKER or
+ * MSG_VIS_TEXT_UPDATE_NAME_LIST) to the article being edited, for the
+ * contexts of the current file.
+ */
+static void
+WriteDocumentTOCListCommon(optr doc, Message msg, optr list, word index)
+{
+    MapBlockHeader *map;
+    optr article;
+    VisTextNameCommonParams params;
+
+    map = LockMapBlock(doc);
+    article = LockArticleBeingEdited(map);
+
+    memset(&params, 0, sizeof(params));
+    params.VTNCP_object = list;
+    params.VTNCP_index = index;
+    params.VTNCP_data.VTND_type = VTNT_CONTEXT;
+    params.VTNCP_data.VTND_file = 0;		/* the current file */
+    if (msg == MSG_VIS_TEXT_GET_NAME_LIST_MONIKER)
+	@call article::MSG_VIS_TEXT_GET_NAME_LIST_MONIKER(&params);
+    else
+	@call article::MSG_VIS_TEXT_UPDATE_NAME_LIST(&params);
+
+    MemUnlock(OptrToHandle(article));
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		WriteDocumentGetTOCContextMoniker
+ ***********************************************************************
+ * The moniker of an entry of the context list.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_GET_TOC_CONTEXT_MONIKER
+{
+    (void) pself;
+    WriteDocumentTOCListCommon(oself, MSG_VIS_TEXT_GET_NAME_LIST_MONIKER,
+			       list, item);
+}
+
+/***********************************************************************
+ *		WriteDocumentTOCContextListVisible
+ ***********************************************************************
+ * The context list filled.  (The asm's index was the visibility flag
+ * the process got, which the update does not read: 0 here.)
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_TOC_CONTEXT_LIST_VISIBLE
+{
+    (void) pself;
+    WriteDocumentTOCListCommon(oself, MSG_VIS_TEXT_UPDATE_NAME_LIST, list,
+			       0);
+}
+
+/***********************************************************************
+ *		WriteDocumentGetTokenForContext
+ ***********************************************************************
+ * The name token of the context of the list's index (the article being
+ * edited, the current file), kept in the graphic so the type run can be
+ * found later.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_GET_TOKEN_FOR_CONTEXT
+{
+    MapBlockHeader *map;
+    optr article;
+    NameArrayMaxElement name;
+    word token;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    article = LockArticleBeingEdited(map);
+
+    token = @call article::MSG_VIS_TEXT_FIND_NAME_BY_INDEX((char *) &name, 0,
+							   VTNT_CONTEXT,
+							   context);
+
+    MemUnlock(OptrToHandle(article));
+    WriteVMUnlock(map);
+    return token;
+}

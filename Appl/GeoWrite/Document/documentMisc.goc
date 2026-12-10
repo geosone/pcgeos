@@ -1,0 +1,316 @@
+/*
+ * documentMisc.goc -- after documentMisc.asm: miscellaneous methods of
+ * WriteDocumentClass: the cached gstates, the starting section, the
+ * display mode, the paged object messages (next, previous, go to page),
+ * loading a style sheet and the print dialog's notification.  (The
+ * _VS150 parts and its MSG_PRINT_NOTIFY_PRINT_DB variant have no C.)
+ * Port32/ABI.md 13bt (GeoDraw, the model).
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/***********************************************************************
+ *		DocSTUFF
+ ***********************************************************************/
+
+/*
+ * WriteDocumentRecreateCachedGStates: to the vis children (the main
+ * body), then, as a classed event to the target, to the body of every
+ * open master page (sent to its content)
+ */
+@extern method WriteDocumentClass, MSG_VIS_RECREATE_CACHED_GSTATES
+{
+    EventHandle event;
+    optr omps;
+    word count, i, size;
+
+    (void) pself;
+    event = @record VisClass::MSG_VIS_RECREATE_CACHED_GSTATES();
+    @call oself::MSG_VIS_SEND_TO_CHILDREN(event);
+
+    /* all open master pages */
+    omps = ConstructOptr(OptrToHandle(oself),
+			 OptrToChunk(@OpenMasterPageArray));
+    count = ChunkArrayGetCount(omps);
+    for (i = 0; i < count; i++) {
+	OpenMasterPage *omp = ChunkArrayElementToPtr(omps, i, &size);
+	optr content = ConstructOptr(omp->OMP_content,
+				     OptrToChunk(@MasterPageContent));
+
+	event = @record GrObjBodyClass::MSG_VIS_RECREATE_CACHED_GSTATES();
+	@send content::MSG_META_SEND_CLASSED_EVENT(event,
+						   (TravelOption) TO_TARGET);
+    }
+}
+
+/*
+ * WriteDocumentSetStartingSection: SetFirstSectionValue's value (the
+ * integer) is the new starting section number; all notifications, the
+ * document redrawn
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SET_STARTING_SECTION
+{
+    MapBlockHeader *map;
+
+    (void) pself;
+    (void) stateFlags;
+    IgnoreUndoAndFlush();
+    map = LockMapBlock(oself);
+    map->MBH_startingSectionNum = IntegerOf(value);
+    SendNotification(oself, map,
+		     NF_PAGE | NF_SECTION | NF_TOTAL_PAGES | NF_DOCUMENT);
+    WriteVMDirty(map);
+    WriteVMUnlock(map);
+    @call oself::MSG_VIS_INVALIDATE();
+    AcceptUndo();
+}
+
+/*
+ * WriteDocumentSetDisplayMode: ViewTypeList's selection is the new
+ * VisLargeTextDisplayModes: the document invalidated, the mode set, the
+ * draft font and size (the default moniker font's) stored, the view set
+ * for the mode and the size sent; the GeoWrite tool if the document is
+ * the target and not in page mode
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SET_DISPLAY_MODE
+{
+    VisLargeTextDisplayModes oldMode;
+    MapBlockHeader *map;
+    FontID font;
+    word pointSize;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    MarkBusy();
+    IgnoreUndoAndFlush();
+    @call oself::MSG_VIS_INVALIDATE();
+    oldMode = @call oself::MSG_WRITE_DOCUMENT_SET_DISPLAY_MODE_LOW(
+				(VisLargeTextDisplayModes) selection);
+
+    /* the font and point size as well */
+    map = LockMapBlock(oself);
+    UserGetDefaultMonikerFont(&font, &pointSize);
+    map->MBH_draftFont = font;
+    map->MBH_draftPointSize = pointSize;
+    WriteVMDirty(map);
+    SetViewForDisplayMode(oself, map, oldMode);
+    SendDocumentSizeToView(oself, map);
+    SendNotification(oself, map, NF_DOCUMENT);
+    WriteVMUnlock(map);
+
+    /* the GeoWrite tool selected */
+    pself = ObjDerefGen(oself);
+    if (pself->WDI_state & WDS_TARGET)
+	SetGeoWriteToolIfNotPageMode(oself);
+    AcceptUndo();
+    MarkNotBusy();
+}
+
+/*
+ * WriteDocumentSetDisplayModeLow: the new mode stored and given to the
+ * (first) article; returns the old mode
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SET_DISPLAY_MODE_LOW
+{
+    MapBlockHeader *map;
+    VisLargeTextDisplayModes oldMode;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    oldMode = (VisLargeTextDisplayModes) map->MBH_displayMode;
+    map->MBH_displayMode = (word) mode;
+    WriteVMDirty(map);
+    SendToFirstArticle(oself, map,
+		@record null::MSG_VIS_LARGE_TEXT_SET_DISPLAY_MODE(mode));
+    WriteVMUnlock(map);
+    return oldMode;
+}
+
+/***********************************************************************
+ *		DocNotify
+ ***********************************************************************/
+
+static void GotoPageCommon(optr oself, word page);
+
+/* WriteDocumentNextPage */
+@extern method WriteDocumentClass, MSG_META_PAGED_OBJECT_NEXT_PAGE
+{
+    GotoPageCommon(oself, pself->WDI_currentPage + 1);
+}
+
+/* WriteDocumentPreviousPage: nothing on the first page */
+@extern method WriteDocumentClass, MSG_META_PAGED_OBJECT_PREVIOUS_PAGE
+{
+    if (!pself->WDI_currentPage)
+	return;
+    GotoPageCommon(oself, pself->WDI_currentPage - 1);
+}
+
+/* WriteDocumentGotoPage: page is the number the user sees (the first
+ * section's starting page number is page 0) */
+@extern method WriteDocumentClass, MSG_META_PAGED_OBJECT_GOTO_PAGE
+{
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    section = SectionArrayEToP(map, 0, NULL);
+    page -= section->SAE_startingPageNum;
+    WriteVMUnlock(map);
+    GotoPageCommon(oself, page);
+}
+
+/*
+ * GotoPageCommon: page (absolute, from 0; limited to the last page)
+ * becomes the current page: the view scrolls to it (in the draft modes
+ * to the article's region at that position) and the notifications go
+ * out.  Nothing if it is the current page already.
+ */
+static void
+GotoPageCommon(optr oself, word page)
+{
+    WriteDocumentInstance *pself;
+    MapBlockHeader *map;
+    word section, pageInSection;
+    NotifyFlags flags;
+    sdword y;
+
+    map = LockMapBlock(oself);
+    /* (unsigned: a page "below 0" is limited to the last too) */
+    if (page >= map->MBH_totalPages)
+	page = map->MBH_totalPages - 1;
+    pself = ObjDerefGen(oself);
+    if (page == pself->WDI_currentPage) {
+	WriteVMUnlock(map);
+	return;
+    }
+    section = MapPageToSectionPage(map, page, &pageInSection);
+
+    /* the notification flags */
+    flags = NF_PAGE;
+    if (section != pself->WDI_currentSection)
+	flags |= NF_SECTION;
+    pself->WDI_currentSection = section;
+    pself->WDI_currentPage = page;
+
+    /* the position to scroll to (the asm's dxcx; mul is 16 x 16 bits) */
+    y = (sdword) (FindSectionPosition(map, section) +
+		  (dword) pageInSection * map->MBH_pageSize.XYS_height);
+
+    /* not in page mode: the position of the region of the article being
+     * edited that the page position falls in (the last one if none) */
+    if (map->MBH_displayMode != VLTDM_PAGE) {
+	optr article = LockArticleBeingEdited(map);
+	optr regions = ConstructOptr(OptrToHandle(article),
+				     OptrToChunk(@ArticleRegionArray));
+	word count = ChunkArrayGetCount(regions);
+	word region, size;
+	VisLargeTextGetRegionPosReturnStruct pos;
+
+	for (region = 0; region < count; region++) {
+	    ArticleRegionArrayElement *e =
+		ChunkArrayElementToPtr(regions, region, &size);
+
+	    if ((dword) y <= (dword) e->ARAE_meta.VLTRAE_spatialPosition.PD_y)
+		break;
+	}
+	if (region == count)
+	    region--;			/* none found: back up */
+	@call ConstructOptr(OptrToHandle(article),
+			    OptrToChunk(@ArticleText))::
+		MSG_VIS_LARGE_TEXT_GET_REGION_POS(&pos, region);
+	y = pos.VLTGRPRS_yPosition;
+	MemUnlock(OptrToHandle(article));
+    }
+
+    pself = ObjDerefGen(oself);
+    @send ConstructOptr(pself->GDI_display, OptrToChunk(@MainView))::
+		MSG_GEN_VIEW_SCROLL_SET_Y_ORIGIN(y);
+
+    /* the notification(s) */
+    SendNotification(oself, map, flags);
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		DocMiscFeatures
+ ***********************************************************************/
+
+/* the StyleSheetParams of the style file's arrays (all three of file,
+ * the VM_ELEMENT_ARRAY_CHUNK of the VM blocks) */
+static void
+InitStyleSheetParams(StyleSheetParams *ssp, VMFileHandle file,
+		     word styles, word attrs0, word attrs1)
+{
+    memset(ssp, 0, sizeof(*ssp));
+    ssp->SSP_xferStyleArray.SCD_vmFile = file;
+    ssp->SSP_xferAttrArrays[0].SCD_vmFile = file;
+    ssp->SSP_xferAttrArrays[1].SCD_vmFile = file;
+    ssp->SSP_xferStyleArray.SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    ssp->SSP_xferAttrArrays[0].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    ssp->SSP_xferAttrArrays[1].SCD_chunk = VM_ELEMENT_ARRAY_CHUNK;
+    ssp->SSP_xferStyleArray.SCD_vmBlockOrMemHandle = styles;
+    ssp->SSP_xferAttrArrays[0].SCD_vmBlockOrMemHandle = attrs0;
+    ssp->SSP_xferAttrArrays[1].SCD_vmBlockOrMemHandle = attrs1;
+}
+
+/*
+ * WriteDocumentLoadStyleSheet: the styles of another GeoWrite document:
+ * its graphic styles (with the area and line attributes) to the
+ * attribute manager, its text styles (with the character and paragraph
+ * attributes) to the first article; no undo for it
+ */
+@extern method WriteDocumentClass, MSG_META_STYLED_OBJECT_LOAD_STYLE_SHEET
+{
+    VMFileHandle file;
+    MemHandle mh;
+    MapBlockHeader *styleMap, *map;
+    StyleSheetParams ssp;
+    optr goam;
+
+    (void) pself;
+    IgnoreUndoAndFlush();
+    file = StyleSheetOpenFileForImport(params);
+    if (file) {
+	styleMap = VMLock(file, VMGetMapBlock(file), &mh);
+
+	/* first the graphic styles */
+	InitStyleSheetParams(&ssp, file, styleMap->MBH_graphicStyles,
+			     styleMap->MBH_areaAttrElements,
+			     styleMap->MBH_lineAttrElements);
+	map = LockMapBlock(oself);
+	goam = ConstructOptr(WriteVMBlockToMemBlock(oself,
+						    map->MBH_grobjBlock),
+			     OptrToChunk(@AttributeManager));
+	WriteVMUnlock(map);
+	@call goam::MSG_GOAM_LOAD_STYLE_SHEET(&ssp);
+
+	/* now the text styles */
+	InitStyleSheetParams(&ssp, file, styleMap->MBH_textStyles,
+			     styleMap->MBH_charAttrElements,
+			     styleMap->MBH_paraAttrElements);
+	@call GetFirstArticle(oself)::MSG_VIS_TEXT_LOAD_STYLE_SHEET(&ssp);
+
+	VMUnlock(mh);
+	VMClose(file, FILE_NO_ERRORS);
+    }
+    AcceptUndo();
+}
+
+/*
+ * WDPrintNotifyPrintDb: as the print dialog comes up, the application
+ * checks the clipboard again (the merge triggers are disabled when it
+ * has nothing)
+ */
+@extern method WriteDocumentClass, MSG_PRINT_NOTIFY_PRINT_DB
+{
+    (void) pself;
+    (void) printCtrlOD;
+    if (pcs != PCS_PRINT_BOX_VISIBLE)
+	return;
+    @call GeodeGetAppObject(0)::
+		MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED();
+}

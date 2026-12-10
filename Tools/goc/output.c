@@ -864,6 +864,13 @@ OutputObjectData(Symbol *class,
 	    } else {
 		if (iptr->data.symRegInstance.defaultValue != NULL) {
 		    strcpy(OOD_buf, iptr->data.symRegInstance.defaultValue);
+		} else if (compiler == COM_GCC &&
+			   iptr->type == REG_INSTANCE_SYM &&
+			   iptr->data.symRegInstance.typeSuffix != NULL &&
+			   iptr->data.symRegInstance.typeSuffix[0] == '[') {
+		    /* an array without a default (ThesControl's
+		     * TCI_lastWord): C wants its braces */
+		    strcpy(OOD_buf, "{0}");
 		} else {
 		    strcpy(OOD_buf, "0");
 		}

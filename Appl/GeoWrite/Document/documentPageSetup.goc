@@ -1,0 +1,992 @@
+/*
+ * documentPageSetup.goc -- after documentPageSetup.asm:
+ * WriteDocumentClass: the page setup (size, columns, margins) and
+ * recalculating the sections, master pages and flow regions for it.
+ * Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * The parts under _REGION_LIMIT (WarnUserAndRevertDocument,
+ * WriteDocumentRevertToAutoSave, WriteDocumentPhysicalRevertToAutoSave,
+ * ForceAutoSave, EnableAutoSave, WriteDocumentEnableAutoSave) and _LABELS
+ * are off in this build and have no C.  The asm's DPS_ObjMessageNoFlags
+ * and DPS_ObjMessageFixupDS are @send.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/*
+ * The map block's section and article arrays (documentData.goc's
+ * MapBlockTemp, the asm's "offset SectionArray", "offset ArticleArray")
+ */
+@extern chunk SectionArray;
+@extern chunk ArticleArray;
+
+/* "mask GrObjLocks": all the locks */
+#define ALL_GROBJ_LOCKS		((GrObjLocks) 0xffff)
+
+/* the section array of the (locked) map block */
+static optr
+MapSectionArray(MapBlockHeader *map)
+{
+    return ConstructOptr(map->MBH_meta.LMBH_handle,
+			 OptrToChunk(@SectionArray));
+}
+
+/*
+ * ConvertToPixelsAX/CX/DX: a distance in points * 8 rounded to points
+ * (pixels)
+ */
+static word
+ConvertToPixels(word v)
+{
+    return (word) ((word) (v + 4) >> 3);
+}
+
+/* the VM block (high word) and chunk of an object, as data stores it */
+static dword
+ObjToVMRef(optr obj)
+{
+    return ((dword) MemBlockToVMBlock(OptrToHandle(obj)) << 16) |
+	   OptrToChunk(obj);
+}
+
+/***********************************************************************
+ *		DocEditMP
+ ***********************************************************************/
+
+/* WriteDocumentMPBodySuspend: a master page body was suspended */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_MP_BODY_SUSPEND
+{
+    pself->WDI_mpBodySuspendCount++;
+}
+
+/*
+ * WriteDocumentMPBodyUnsuspend: a master page body was unsuspended; when
+ * the last one is, a recalculation aborted meanwhile is done
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_MP_BODY_UNSUSPEND
+{
+    if (--pself->WDI_mpBodySuspendCount != 0)
+	return;
+    if (!(pself->WDI_state & WDS_RECALC_ABORTED))
+	return;
+    pself->WDI_state &= ~WDS_RECALC_ABORTED;
+    @call oself::MSG_WRITE_DOCUMENT_RECALC_LAYOUT();
+}
+
+/***********************************************************************
+ *		DocPageSetup
+ ***********************************************************************/
+
+/*
+ * ValidateTopBottomMarginForHeaderFooter: will the new top (bottom)
+ * margin still hold a header (footer)?  If not and the first master page
+ * has one, the user is asked whether to go on and lose it.  TRUE if the
+ * user does not want to go on.
+ */
+static Boolean
+HeaderFooterLost(optr doc, word vmBlock, Boolean footer)
+{
+    MemHandle mem;
+    MasterPageBlockHeader *hdr;
+    dword ref;
+
+    /* checkExistingHeaderFooter: does the master page have one? */
+    mem = WriteVMBlockToMemBlock(doc, vmBlock);
+    hdr = ObjLockObjBlock(mem);
+    ref = footer ? hdr->MPBH_footer : hdr->MPBH_header;
+    MemUnlock(mem);
+    if (!(ref >> 16))
+	return FALSE;
+    /* we are going to delete the header or footer: better warn the
+     * user */
+    return DisplayQuestion(footer ? @FooterDataLostString
+				  : @HeaderDataLostString) != IC_YES;
+}
+
+static Boolean
+ValidateTopBottomMarginForHeaderFooter(optr doc,
+				       SectionArrayElement *section,
+				       word bottomMargin, word topMargin)
+{
+    word vmBlock = section->SAE_masterPages[0];
+    sword minMargin = HEADER_FOOTER_INSET_Y + HEADER_FOOTER_SPACING +
+		      MINIMUM_HEADER_FOOTER_HEIGHT;
+
+    /* the header first (then on to the bottom margin), then the
+     * footer */
+    if ((sword) ConvertToPixels(topMargin) < minMargin &&
+	HeaderFooterLost(doc, vmBlock, FALSE))
+	return TRUE;
+    if ((sword) ConvertToPixels(bottomMargin) < minMargin &&
+	HeaderFooterLost(doc, vmBlock, TRUE))
+	return TRUE;
+    return FALSE;
+}
+
+/*
+ * ValidateNewPageSetup: is the new page setup (newSetup) legal for the
+ * section with the page size?  The error told if not (TRUE).
+ */
+static Boolean
+ValidateNewPageSetup(optr doc, MapBlockHeader *map,
+		     SectionArrayElement *section,
+		     const SectionArrayElement *newSetup)
+{
+    word bx, ax;
+    optr error;
+
+    /* will the new top and bottom margins hold the existing header and
+     * footer? */
+    if (ValidateTopBottomMarginForHeaderFooter(doc, section,
+					       newSetup->SAE_bottomMargin,
+					       newSetup->SAE_topMargin))
+	return TRUE;
+
+    /* to be legal in Y the columns must be at least
+     * MINIMUM_COLUMN_HEIGHT high */
+    bx = (word) ((word) (newSetup->SAE_topMargin +
+			 newSetup->SAE_bottomMargin) >> 3);	/* points */
+    if (map->MBH_pageSize.XYS_height <= bx ||
+	(word) (map->MBH_pageSize.XYS_height - bx) < MINIMUM_COLUMN_HEIGHT) {
+	error = @ColumnTooShortString;
+	goto err;
+    }
+
+    /* to be legal in X the column width must be OK:
+     * totalColumnSpacing = (numColumns-1) * columnSpacing,
+     * column width = (pageWidth - totalSpacing) / numColumns */
+    ax = (word) ((newSetup->SAE_numColumns - 1) * newSetup->SAE_columnSpacing);
+    ax = (word) (ax + newSetup->SAE_leftMargin + newSetup->SAE_rightMargin);
+    bx = (word) (ax >> 3);
+    if (map->MBH_pageSize.XYS_width >= bx &&
+	(word) (map->MBH_pageSize.XYS_width - bx) /
+	newSetup->SAE_numColumns >= MINIMUM_COLUMN_WIDTH)
+	return FALSE;
+    error = @ColumnTooNarrowString;
+err:
+    DisplayError(error);
+    return TRUE;
+}
+
+/*
+ * The value of a GenValue: its integer (callValueGetValue) or a distance
+ * in points * 8 (callValueGetDistance: the WWFixed shifted left by 3)
+ */
+static word
+GetValueInteger(optr value)
+{
+    return IntegerOf(@call value::MSG_GEN_VALUE_GET_VALUE());
+}
+
+static word
+GetValueDistance(optr value)
+{
+    return (word) (@call value::MSG_GEN_VALUE_GET_VALUE() >> 13);
+}
+
+/*
+ * WriteDocumentChangePageSetup: the page setup from the Page Setup
+ * dialog into the section (the current one or the one the user picks),
+ * checked first; recalculated if anything but the page numbering
+ * changed.
+ *
+ * The asm called GetSectionToOperateOn twice: for the check with the
+ * registers (the query's string, table and flags) left over from the
+ * dialog's values, then for the change with the title page query.  The
+ * C asks once (the second query) and uses the answer for both.  The asm
+ * did not look at the carry: a dismissed query gave the section of the
+ * InteractionCommand's value (IC_NULL 0, IC_DISMISS 1); the C leaves the
+ * page setup unchanged then.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_CHANGE_PAGE_SETUP
+{
+    SectionArrayElement ns;
+    SectionArrayElement *section;
+    MapBlockHeader *map;
+    word sectionNum, size;
+    Boolean recalc;
+
+    (void) pself;
+
+    /* the data from the dialog box */
+    memset(&ns, 0, sizeof(ns));
+    ns.SAE_startingPageNum = GetValueInteger(@LayoutFirstPageValue);
+    ns.SAE_flags = @call LayoutFirstBooleanGroup::
+				MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    ns.SAE_numColumns = GetValueInteger(@LayoutColumnsValue);
+    ns.SAE_columnSpacing = GetValueDistance(@LayoutColumnSpacingDistance);
+    ns.SAE_ruleWidth = GetValueDistance(@LayoutColumnRuleWidthDistance);
+    ns.SAE_numMasterPages = (word) (@call LayoutMasterPageList::
+				    MSG_GEN_ITEM_GROUP_GET_SELECTION() + 1);
+    ns.SAE_leftMargin = GetValueDistance(@LayoutMarginLeftDistance);
+    ns.SAE_topMargin = GetValueDistance(@LayoutMarginTopDistance);
+    ns.SAE_rightMargin = GetValueDistance(@LayoutMarginRightDistance);
+    ns.SAE_bottomMargin = GetValueDistance(@LayoutMarginBottomDistance);
+
+    map = LockMapBlock(oself);
+
+    if (GetSectionToOperateOn(oself, map, @PageSetupTitlePageString,
+			      &EditHeaderTitlePageTable,
+			      (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+			      (GIT_MULTIPLE_RESPONSE <<
+			       CDBF_INTERACTION_TYPE_OFFSET),
+			      &sectionNum))
+	goto done;
+
+    /* is this new page setup legal, given the page size? */
+    section = SectionArrayEToP(map, sectionNum, &size);
+    if (ValidateNewPageSetup(oself, map, section, &ns))
+	goto done;
+
+    IgnoreUndoAndFlush();
+    WriteVMDirty(map);
+
+    SuspendDocument(oself, map);
+
+    /* has anything changed that requires recalculation? */
+    section = SectionArrayEToP(map, sectionNum, &size);
+    recalc = ns.SAE_numMasterPages != section->SAE_numMasterPages ||
+	     ns.SAE_numColumns != section->SAE_numColumns ||
+	     ns.SAE_ruleWidth != section->SAE_ruleWidth ||
+	     ns.SAE_columnSpacing != section->SAE_columnSpacing ||
+	     ns.SAE_leftMargin != section->SAE_leftMargin ||
+	     ns.SAE_topMargin != section->SAE_topMargin ||
+	     ns.SAE_rightMargin != section->SAE_rightMargin ||
+	     ns.SAE_bottomMargin != section->SAE_bottomMargin;
+
+    /* the page setup into the section array */
+    memcpy((byte *) section + SAE_START_COPY_VARS,
+	   (const byte *) &ns + SAE_START_COPY_VARS,
+	   SAE_END_COPY_VARS - SAE_START_COPY_VARS);
+
+    if (recalc)
+	RecalculateSection(oself, map, section);
+    else
+	@call oself::MSG_VIS_INVALIDATE();
+
+    UnsuspendDocument(oself, map);
+
+    SendNotification(oself, map, NF_PAGE | NF_SECTION | NF_TOTAL_PAGES);
+
+    AcceptUndo();
+
+done:
+    WriteVMUnlock(map);
+}
+
+/*
+ * RecalculateSection: the master pages of the section (new ones made,
+ * their flow regions recalculated, open ones renamed, extra ones
+ * deleted), then its article regions.
+ *
+ * The asm passed SetMPDisplayName the master page's VM block where the
+ * section's number goes (it was left in ax), so it named the display
+ * after the section element of that number, read beyond the array; the
+ * C passes the section's number.
+ */
+void
+RecalculateSection(optr doc, MapBlockHeader *map,
+		   SectionArrayElement *section)
+{
+    word i, mp, count, sectionNum;
+    MemHandle display, content;
+    word offset;
+
+    AssertIsWriteDocument(doc);
+
+    sectionNum = ChunkArrayPtrToElement(MapSectionArray(map), section);
+
+    /* the master pages of the section */
+    count = section->SAE_numMasterPages;
+    for (i = 0; i < count; i++) {
+	mp = section->SAE_masterPages[i];
+	if (!mp) {
+	    /* a new master page */
+	    mp = DuplicateMasterPage(doc, map, section);
+	    section->SAE_masterPages[i] = mp;
+	}
+	RecalcMPFlowRegions(doc, map, section, i, mp);
+
+	if (FindOpenMasterPage(doc, mp, &display, &content, &offset))
+	    SetMPDisplayName(doc, sectionNum, i, display, map);
+    }
+
+    /* extra (unneeded) master pages at the end */
+    for (; i < MAX_MASTER_PAGES; i++) {
+	mp = section->SAE_masterPages[i];
+	section->SAE_masterPages[i] = 0;
+	if (!mp)
+	    break;
+	WriteVMDirty(map);
+	DeleteMasterPage(doc, mp);
+    }
+
+    /* now the article regions of the section */
+    RecalculateArticleRegions(doc, map, section);
+}
+
+/*
+ * RecalculateArticleRegions: the article regions of the section now if
+ * the layout is recalculated automatically and no master page body is
+ * suspended (else after: WDS_RECALC_ABORTED); else the section is marked
+ * SF_NEEDS_RECALC
+ */
+void
+RecalculateArticleRegions(optr doc, MapBlockHeader *map,
+			  SectionArrayElement *section)
+{
+    WriteDocumentInstance *pself;
+
+    AssertIsWriteDocument(doc);
+
+    if (miscSettings & WMS_AUTOMATIC_LAYOUT_RECALC) {
+	pself = ObjDerefGen(doc);
+	if (!pself->WDI_mpBodySuspendCount) {
+	    RecalculateArticleRegionsLow(doc, map, section);
+	    return;
+	}
+	pself->WDI_state |= WDS_RECALC_ABORTED;
+    }
+
+    section->SAE_flags |= SF_NEEDS_RECALC;
+    WriteVMDirty(map);
+}
+
+/*
+ * DeleteArticleRegionsInSectionCallback: the regions of the article (an
+ * element of the map's ArticleArray) in the section deleted
+ */
+static void
+DeleteArticleRegionsInSectionCallback(MapBlockHeader *map,
+				      const ArticleArrayElement *article,
+				      VMFileHandle file, word sectionNum)
+{
+    MemHandle mem;
+    optr array;
+    ArticleRegionArrayElement *region;
+    word count, i;
+
+    mem = VMVMBlockToMemBlock(file, article->AAE_articleBlock);
+    ObjLockObjBlock(mem);
+    array = ConstructOptr(mem, OptrToChunk(@ArticleRegionArray));
+
+    count = ChunkArrayGetCount(array);
+    for (i = 0; i < count; i++) {
+	region = ChunkArrayElementToPtr(array, i, NULL);
+	if (region->ARAE_meta.VLTRAE_section == sectionNum) {
+	    DeleteArticleRegion(array, region, map);
+	    /* the next region is at the same index now (the asm's
+	     * count of the regions as they were runs on) */
+	    i--;
+	    count--;
+	}
+    }
+
+    MemUnlock(mem);
+}
+
+/*
+ * RecalculateArticleRegionsLow: the article regions of the section
+ * recalculated whether automatic or not: the master pages' text flow
+ * regions, then the section's regions of every article deleted and
+ * created again for each page
+ */
+void
+RecalculateArticleRegionsLow(optr doc, MapBlockHeader *map,
+			     SectionArrayElement *section)
+{
+    optr articles;
+    VMFileHandle file;
+    word i, count, numPages, sectionNum;
+
+    AssertIsWriteDocument(doc);
+
+    SuspendFlowRegionNotifications();
+    SuspendDocument(doc, map);
+
+    @call doc::MSG_VIS_INVALIDATE();
+
+    /* the paths stored with the flow regions of each master page */
+    count = section->SAE_numMasterPages;
+    for (i = 0; i < count; i++)
+	RecalculateMPTextFlowRegions(doc, section->SAE_masterPages[i]);
+
+    numPages = section->SAE_numPages;
+    sectionNum = ChunkArrayPtrToElement(MapSectionArray(map), section);
+
+    file = GetFileHandle(doc);
+
+    /* all the old flow regions deleted */
+    articles = ConstructOptr(map->MBH_meta.LMBH_handle,
+			     OptrToChunk(@ArticleArray));
+    count = ChunkArrayGetCount(articles);
+    for (i = 0; i < count; i++)
+	DeleteArticleRegionsInSectionCallback(map,
+			ChunkArrayElementToPtr(articles, i, NULL),
+			file, sectionNum);
+
+    /* flow regions for all the pages ("create only", not a direct
+     * action of the user) */
+    for (i = 0; i < numPages; i++)
+	AddDeletePageToSection(doc, map, sectionNum, i, FALSE, TRUE, FALSE);
+
+    UnsuspendDocument(doc, map);
+
+    UnsuspendFlowRegionNotifications();
+}
+
+/*
+ * ValidateSectionForNewPageSize: is the section legal for the new page
+ * size?  NullOptr if so, else the error's string.
+ */
+static optr
+ValidateSectionForNewPageSize(const SectionArrayElement *section,
+			      word newWidth, word newHeight)
+{
+    word bx, ax;
+
+    /* to be legal in Y the columns must be at least
+     * MINIMUM_COLUMN_HEIGHT high */
+    bx = (word) ((word) (section->SAE_topMargin +
+			 section->SAE_bottomMargin) >> 3);	/* points */
+    if (newHeight <= bx || (word) (newHeight - bx) < MINIMUM_COLUMN_HEIGHT)
+	return @PageSizeColumnTooShortString;
+
+    /* to be legal in X the column width must be OK */
+    ax = (word) ((section->SAE_numColumns - 1) * section->SAE_columnSpacing);
+    ax = (word) (ax + section->SAE_leftMargin + section->SAE_rightMargin);
+    bx = (word) (ax >> 3);
+    if (newWidth >= bx &&
+	(word) (newWidth - bx) / section->SAE_numColumns >=
+	MINIMUM_COLUMN_WIDTH)
+	return NullOptr;
+    return @PageSizeColumnTooNarrowString;
+}
+
+/*
+ * ValidateNewPageSize: are all the sections legal for the new page size?
+ * The (first) error told if not (TRUE).
+ */
+static Boolean
+ValidateNewPageSize(MapBlockHeader *map, word newWidth, word newHeight)
+{
+    optr sections = MapSectionArray(map), error;
+    word count, i;
+
+    count = ChunkArrayGetCount(sections);
+    for (i = 0; i < count; i++) {
+	error = ValidateSectionForNewPageSize(
+			ChunkArrayElementToPtr(sections, i, NULL),
+			newWidth, newHeight);
+	if (error) {
+	    DisplayError(error);
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/* MSG_VIS_LAYER_INSERT_OR_DELETE_SPACE's parameters (the asm's
+ * InsertDeleteSpaceParams) */
+typedef struct {
+    InsertDeleteSpaceTypes	IDS_type;
+    DWFixed			IDS_spaceY;
+    DWFixed			IDS_spaceX;
+    DWFixed			IDS_positionY;
+    DWFixed			IDS_positionX;
+} InsertDeleteSpace;
+
+/* callSpace: the space inserted or deleted in a body */
+static void
+CallSpace(optr body, const InsertDeleteSpace *ids)
+{
+    @send body::MSG_VIS_LAYER_INSERT_OR_DELETE_SPACE(ids->IDS_type,
+				ids->IDS_spaceY, ids->IDS_spaceX,
+				ids->IDS_positionY, ids->IDS_positionX);
+}
+
+/*
+ * ChangeSectionPageSizeCallback: the bounds of the section's master
+ * pages changed (the space in ids), then the section recalculated
+ */
+static void
+ChangeSectionPageSizeCallback(optr doc, MapBlockHeader *map,
+			      SectionArrayElement *section,
+			      VMFileHandle file, const InsertDeleteSpace *ids)
+{
+    word i;
+
+    /* each master page's body */
+    for (i = 0; i < section->SAE_numMasterPages; i++)
+	CallSpace(ConstructOptr(VMVMBlockToMemBlock(file,
+					section->SAE_masterPages[i]),
+				OptrToChunk(@MasterPageBody)),
+		  ids);
+
+    /* and the master pages recalculated */
+    RecalculateSection(doc, map, section);
+}
+
+/*
+ * WriteDocumentReportPageSize: a new page size: the document's graphics
+ * moved and resized page by page (space inserted or deleted at the right
+ * and bottom of each page), each section's master pages changed and
+ * recalculated, the views told
+ */
+@extern method WriteDocumentClass, MSG_PRINT_REPORT_PAGE_SIZE
+{
+    word newWidth = (word) psr->PSR_width;
+    word newHeight = (word) psr->PSR_height;
+    PageLayout layout = psr->PSR_layout;
+    dword oldWidth, oldHeight;
+    sdword widthChange, heightChange;
+    VMFileHandle file;
+    MapBlockHeader *map;
+    InsertDeleteSpace ids;
+    optr mainBody, sections, omps;
+    OpenMasterPage *omp;
+    word count, i;
+    dword y;
+
+    map = LockMapBlock(oself);
+
+    /* is the new page size legal for the page setup? */
+    if (ValidateNewPageSize(map, newWidth, newHeight))
+	goto done;
+
+    pself = ObjDerefGen(oself);
+    pself->WDI_pageHeight = newHeight;
+    /* (only the low word, as the asm) */
+    pself->WDI_size.PD_x = (pself->WDI_size.PD_x & 0xffff0000) | newWidth;
+    IgnoreUndoAndFlush();
+    WriteVMDirty(map);
+
+    /*
+     * The flow region notifications are NOT suspended: deleting space may
+     * delete flow regions, and the document must hear of it to clean up
+     * its ArticleArrayElements (a multi-page document converted to
+     * 1-inch high labels).  -chrisb 5/94
+     */
+
+    /* the common parameters */
+    ids.IDS_type = IDST_MOVE_OBJECTS_BELOW_AND_RIGHT_OF_INSERT_POINT_OR_DELETED_SPACE |
+		   IDST_RESIZE_OBJECTS_INTERSECTING_SPACE |
+		   IDST_DELETE_OBJECTS_SHRUNK_TO_ZERO_SIZE;
+    ids.IDS_positionX.DWF_frac = 0;
+    ids.IDS_spaceX.DWF_frac = 0;
+    ids.IDS_positionY.DWF_frac = 0;
+    ids.IDS_spaceY.DWF_frac = 0;
+
+    /* first the variables in the map block */
+    map->MBH_pageInfo = layout;
+    oldWidth = map->MBH_pageSize.XYS_width;
+    oldHeight = map->MBH_pageSize.XYS_height;
+    map->MBH_pageSize.XYS_width = newWidth;
+    map->MBH_pageSize.XYS_height = newHeight;
+
+    SendPageSizeToView(oself, map);
+
+    widthChange = (sword) (newWidth - (word) oldWidth);
+    heightChange = (sword) (newHeight - (word) oldHeight);
+
+    file = GetFileHandle(oself);
+
+    /* the width of the main body changed */
+    ids.IDS_positionX.DWF_int = (sdword) oldWidth;
+    ids.IDS_spaceX.DWF_int = widthChange;
+    ids.IDS_positionY.DWF_int = 0;
+    ids.IDS_spaceY.DWF_int = 0;
+
+    MarkBusy();
+    SuspendDocument(oself, map);
+
+    mainBody = ConstructOptr(WriteVMBlockToMemBlock(oself,
+						    map->MBH_grobjBlock),
+			     OptrToChunk(@MainBody));
+    CallSpace(mainBody, &ids);
+
+    /*
+     * Now all the pages, moving the graphics as needed.  This is O(N^2),
+     * since for each page the space added makes the grobj send a message
+     * to every grobj object -- sigh.
+     */
+    count = map->MBH_totalPages;
+    y = 0;
+    for (i = 0; i < count; i++) {
+	ids.IDS_positionY.DWF_int = (sdword) (y + oldHeight);
+	ids.IDS_spaceY.DWF_int = heightChange;
+	ids.IDS_positionX.DWF_int = 0;
+	ids.IDS_spaceX.DWF_int = 0;
+	y += newHeight;
+	CallSpace(mainBody, &ids);
+    }
+
+    /* each section: the bounds of the master pages changed and the page
+     * setup recalculated */
+    ids.IDS_positionX.DWF_int = (sdword) oldWidth;
+    ids.IDS_spaceX.DWF_int = widthChange;
+    ids.IDS_positionY.DWF_int = (sdword) oldHeight;
+    ids.IDS_spaceY.DWF_int = heightChange;
+
+    sections = MapSectionArray(map);
+    count = ChunkArrayGetCount(sections);
+    for (i = 0; i < count; i++)
+	ChangeSectionPageSizeCallback(oself, map,
+				      ChunkArrayElementToPtr(sections, i,
+							     NULL),
+				      file, &ids);
+
+    UnsuspendDocument(oself, map);
+    MarkNotBusy();
+
+    /* the size stored in the views */
+    SendDocumentSizeToView(oself, map);
+
+    omps = ConstructOptr(OptrToHandle(oself),
+			 OptrToChunk(@OpenMasterPageArray));
+    count = ChunkArrayGetCount(omps);
+    for (i = 0; i < count; i++) {
+	omp = ChunkArrayElementToPtr(omps, i, NULL);
+	SendMPSizeToView(oself, omp->OMP_vmBlock, omp->OMP_display,
+			 omp->OMP_content);
+    }
+
+    AcceptUndo();
+
+done:
+    WriteVMUnlock(map);
+}
+
+/*
+ * CreateMPFlowRegion: a flow region (left, top, right, bottom) of the
+ * master page (the block of regionArray, its FlowRegionArray) for the
+ * article (VM block, 0: the main one), with a rule in the gutter to its
+ * right if rule
+ */
+static void
+CreateMPFlowRegion(optr regionArray, sword left, sword top, sword right,
+		   sword bottom, const SectionArrayElement *section,
+		   word article, Boolean rule)
+{
+    MemHandle mem = OptrToHandle(regionArray);
+    optr body = ConstructOptr(mem, OptrToChunk(@MasterPageBody));
+    FlowRegionArrayElement *e;
+    sword width, height, x;
+    word ruleWidth;
+    optr flow, line;
+    WWFixed lw;
+
+    /* an element of the master page's array of flow regions */
+    width = (sword) (right - left);
+    height = (sword) (bottom - top);
+    e = ChunkArrayAppend(regionArray, 0);
+    e->FRAE_article = article;
+    e->FRAE_position.XYO_x = left;
+    e->FRAE_position.XYO_y = top;
+    e->FRAE_size.XYS_width = (word) width;
+    e->FRAE_size.XYS_height = (word) height;
+
+    /* a GrObj object for the flow region */
+    flow = CreateGrObj((word) left, (word) top, (word) width, (word) height,
+		       body, (ClassStruct *) &FlowRegionClass,
+		       GRAPHIC_STYLE_FLOW_REGION, CA_NULL_ELEMENT,
+		       MASTER_PAGE_FLOW_REGION_LOCKS);
+
+    /* the flow region told its master page block (and no article) */
+    SetFlowRegionAssociation(flow, MemBlockToVMBlock(mem), 0);
+
+    e = ChunkArrayElementToPtr(regionArray,
+			       (word) (ChunkArrayGetCount(regionArray) - 1),
+			       NULL);
+    e->FRAE_flowObject = ObjToVMRef(flow);
+
+    if (!rule)
+	return;
+
+    /* the rule: the gutter from top to bottom, at the right side of the
+     * region + spacing/2 */
+    ruleWidth = ConvertToPixels(section->SAE_ruleWidth);
+    x = (sword) (left + width +
+		 (ConvertToPixels(section->SAE_columnSpacing) >> 1));
+    line = CreateGrObj((word) x, (word) top, 0, (word) height, body,
+		       (ClassStruct *) &LineClass, GRAPHIC_STYLE_RULE,
+		       CA_NULL_ELEMENT, RULE_LOCKS);
+
+    lw.WWF_frac = 0;
+    lw.WWF_int = (sword) ruleWidth;
+    @send line::MSG_GO_SET_LINE_WIDTH(lw);
+
+    e = ChunkArrayElementToPtr(regionArray,
+			       (word) (ChunkArrayGetCount(regionArray) - 1),
+			       NULL);
+    e->FRAE_ruleObject = ObjToVMRef(line);
+}
+
+/*
+ * CreateDeleteHeaderFooter (RecalcMPFlowRegions's
+ * createDeleteHeaderFooter): the header (footer) of the master page
+ * block mem at (left, top, right, bottom) moved there or created; deleted
+ * if it would be too low
+ */
+static void
+CreateDeleteHeaderFooter(MemHandle mem, Boolean footer, sword left,
+			 sword top, sword right, sword bottom)
+{
+    MasterPageBlockHeader *hdr;
+    dword ref;
+    optr obj;
+
+    if ((sword) (bottom - top) < MINIMUM_HEADER_FOOTER_HEIGHT) {
+	/* no header/footer: delete the old one */
+	hdr = MemDeref(mem);
+	if (footer) {
+	    ref = hdr->MPBH_footer;
+	    hdr->MPBH_footer = 0;
+	} else {
+	    ref = hdr->MPBH_header;
+	    hdr->MPBH_header = 0;
+	}
+	if (ref >> 16) {
+	    obj = ConstructOptr(VMBlockToMemBlockRef(mem, (word) (ref >> 16)),
+				(ChunkHandle) (word) ref);
+	    /* all the locks cleared, so that it can be deleted */
+	    @send obj::MSG_GO_CHANGE_LOCKS(0, ALL_GROBJ_LOCKS);
+	    @send obj::MSG_GO_CLEAR();
+	}
+	return;
+    }
+
+    hdr = MemDeref(mem);
+    ref = footer ? hdr->MPBH_footer : hdr->MPBH_header;
+    if (ref >> 16) {
+	/* move the existing header/footer */
+	obj = ConstructOptr(VMBlockToMemBlockRef(mem, (word) (ref >> 16)),
+			    (ChunkHandle) (word) ref);
+	MoveGrObj(obj, (word) left, (word) top, (word) (right - left),
+		  (word) (bottom - top));
+	return;
+    }
+
+    /* create a new header/footer */
+    obj = CreateGrObj((word) left, (word) top, (word) (right - left),
+		      (word) (bottom - top),
+		      ConstructOptr(mem, OptrToChunk(@MasterPageBody)),
+		      (ClassStruct *) &WriteHdrFtrGuardianClass,
+		      GRAPHIC_STYLE_HEADER_FOOTER,
+		      footer ? TEXT_STYLE_FOOTER : TEXT_STYLE_HEADER,
+		      HEADER_FOOTER_LOCKS);
+    hdr = MemDeref(mem);
+    if (footer)
+	hdr->MPBH_footer = ObjToVMRef(obj);
+    else
+	hdr->MPBH_header = ObjToVMRef(obj);
+}
+
+/*
+ * DeleteFlowRegionAccessories: a flow region's rule object (its locks
+ * cleared first) and its text and draw regions deleted
+ */
+void
+DeleteFlowRegionAccessories(optr regionArray, FlowRegionArrayElement *region)
+{
+    MemHandle mem = OptrToHandle(regionArray);
+    word element = ChunkArrayPtrToElement(regionArray, region);
+    dword ref = region->FRAE_ruleObject;
+    optr rule;
+
+    if (ref >> 16) {
+	rule = ConstructOptr(VMBlockToMemBlockRef(mem, (word) (ref >> 16)),
+			     (ChunkHandle) (word) ref);
+	/* all the locks cleared, so that it can be deleted */
+	@send rule::MSG_GO_CHANGE_LOCKS(0, ALL_GROBJ_LOCKS);
+	@send rule::MSG_GO_CLEAR();
+	region = ChunkArrayElementToPtr(regionArray, element, NULL);
+    }
+
+    /* the region DB items freed */
+    DBFreeRef(mem, region->FRAE_textRegion);
+    DBFreeRef(mem, region->FRAE_drawRegion);
+}
+
+/*
+ * DBFreeRef (DBFreeRefDS): a DB item (0: none) freed in the VM file that
+ * owns block
+ */
+void
+DBFreeRef(MemHandle block, dword item)
+{
+    VMFileHandle file;
+
+    if (!(item >> 16))
+	return;
+    file = (VMFileHandle) MemGetInfo(block, MGIT_OWNER_OR_VM_FILE_HANDLE);
+    DBFreeUngrouped(file, item);
+}
+
+/*
+ * RecalcMPFlowRegions: the flow regions of a master page (number
+ * masterPage of the section, VM block mpBlock) made again for the page
+ * setup: one per column (the rules between them), the header and footer
+ * moved, created or deleted.  The asm borrowed stack space for it; C
+ * needs none.
+ */
+void
+RecalcMPFlowRegions(optr doc, MapBlockHeader *map,
+		    SectionArrayElement *section, word masterPage,
+		    word mpBlock)
+{
+    MemHandle mem;
+    optr array, flow;
+    FlowRegionArrayElement *e;
+    word count, element;
+    word spacing, liveWidth, columnWidth, remainder, left, right;
+    word top, bottom, column;
+    sword hfLeft, hfRight, hfTop, hfBottom;
+    dword ref;
+    Boolean rule;
+
+    AssertIsWriteDocument(doc);
+
+    IgnoreUndoAndFlush();
+
+    SuspendFlowRegionNotifications();
+
+    /* the master page block locked */
+    mem = WriteVMBlockToMemBlock(doc, mpBlock);
+    ObjLockObjBlock(mem);
+    array = ConstructOptr(mem, OptrToChunk(@FlowRegionArray));
+
+    /* the old flow regions of the page deleted (DeleteFlowRegionCallback:
+     * the GrObj object, then the accessories) */
+    count = ChunkArrayGetCount(array);
+    for (element = 0; element < count; element++) {
+	e = ChunkArrayElementToPtr(array, element, NULL);
+	ref = e->FRAE_flowObject;
+	flow = ConstructOptr(VMBlockToMemBlockRef(mem, (word) (ref >> 16)),
+			     (ChunkHandle) (word) ref);
+	@send flow::MSG_GO_CLEAR();
+	DeleteFlowRegionAccessories(array,
+				    ChunkArrayElementToPtr(array, element,
+							   NULL));
+    }
+    ChunkArrayZero(array);
+
+    /* the new flow regions of the page for the page setup:
+     * totalColumnSpacing = (numColumns-1) * columnSpacing */
+    spacing = (word) ((section->SAE_numColumns - 1) *
+		      ConvertToPixels(section->SAE_columnSpacing));
+
+    /* the column width = (pageWidth - totalSpacing) / numColumns */
+    liveWidth = (word) (map->MBH_pageSize.XYS_width -
+			ConvertToPixels(section->SAE_leftMargin) -
+			ConvertToPixels(section->SAE_rightMargin));
+    EC_ERROR_IF(map->MBH_pageSize.XYS_width <
+		ConvertToPixels(section->SAE_leftMargin) +
+		ConvertToPixels(section->SAE_rightMargin) + spacing,
+		BAD_COLUMN_WIDTH);
+    liveWidth = (word) (liveWidth - spacing);
+    columnWidth = liveWidth / section->SAE_numColumns;
+    remainder = liveWidth % section->SAE_numColumns;
+    EC_ERROR_IF(columnWidth < MINIMUM_COLUMN_WIDTH, BAD_COLUMN_WIDTH);
+
+    /* the left of the columns (the right margin on the right page of
+     * two) */
+    left = (section->SAE_numMasterPages != 1 && masterPage != 0) ?
+	   section->SAE_rightMargin : section->SAE_leftMargin;
+    left = ConvertToPixels(left);
+
+    /* the columns (the extra pixels of the remainder spread from the
+     * left) */
+    for (column = section->SAE_numColumns; column != 0; column--) {
+	/* a rule after every column but the last, if there are rules */
+	rule = column != 1 && section->SAE_ruleWidth != 0;
+
+	right = (word) (left + columnWidth);
+	if (remainder) {
+	    right++;
+	    remainder--;
+	}
+	top = ConvertToPixels(section->SAE_topMargin);
+	bottom = (word) (map->MBH_pageSize.XYS_height -
+			 ConvertToPixels(section->SAE_bottomMargin));
+	CreateMPFlowRegion(array, (sword) left, (sword) top, (sword) right,
+			   (sword) bottom, section, 0, rule);
+
+	/* new left = old right + spacing */
+	left = (word) (right + ConvertToPixels(section->SAE_columnSpacing));
+    }
+
+    /*
+     * The header and footer, created or moved.  They are made one pixel
+     * larger on each edge than they really should be because the text is
+     * inset one pixel.
+     */
+    hfLeft = HEADER_FOOTER_INSET_X - 1;
+    hfTop = HEADER_FOOTER_INSET_Y - 1;
+    hfRight = (sword) (map->MBH_pageSize.XYS_width - hfLeft + 1);
+    hfBottom = (sword) (ConvertToPixels(section->SAE_topMargin) -
+			HEADER_FOOTER_SPACING + 1);
+    CreateDeleteHeaderFooter(mem, FALSE, hfLeft, hfTop, hfRight, hfBottom);
+
+    hfBottom = (sword) (map->MBH_pageSize.XYS_height -
+			HEADER_FOOTER_INSET_Y + 1);
+    hfTop = (sword) (map->MBH_pageSize.XYS_height -
+		     ConvertToPixels(section->SAE_bottomMargin) +
+		     HEADER_FOOTER_SPACING - 1);
+    CreateDeleteHeaderFooter(mem, TRUE, hfLeft, hfTop, hfRight, hfBottom);
+
+    MemUnlock(mem);
+
+    UnsuspendFlowRegionNotifications();
+
+    AcceptUndo();
+}
+
+/*
+ * ReapplyCommon: the current section's master pages reset and applied
+ * again (reset: RecalculateSection) or only applied again
+ * (RecalculateArticleRegions)
+ */
+static void
+ReapplyCommon(optr oself, Boolean reset)
+{
+    WriteDocumentInstance *pself = ObjDerefGen(oself);
+    word sectionNum = pself->WDI_currentSection, size;
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+
+    @call oself::MSG_VIS_INVALIDATE();
+
+    map = LockMapBlock(oself);
+
+    IgnoreUndoNoFlush();
+    SuspendDocument(oself, map);
+
+    section = SectionArrayEToP(map, sectionNum, &size);
+    if (reset)
+	RecalculateSection(oself, map, section);
+    else
+	RecalculateArticleRegions(oself, map, section);
+
+    UnsuspendDocument(oself, map);
+    AcceptUndo();
+
+    SendNotification(oself, map, NF_PAGE | NF_TOTAL_PAGES);
+
+    WriteVMUnlock(map);
+}
+
+@extern method WriteDocumentClass,
+	       MSG_WRITE_DOCUMENT_RESET_REAPPLY_MASTER_PAGE
+{
+    (void) pself;
+    ReapplyCommon(oself, TRUE);
+}
+
+@extern method WriteDocumentClass,
+	       MSG_WRITE_DOCUMENT_REAPPLY_EXISTING_MASTER_PAGE
+{
+    (void) pself;
+    ReapplyCommon(oself, FALSE);
+}

@@ -1,0 +1,464 @@
+/*
+ * documentPrint.goc -- after documentPrint.asm: WriteDocumentClass:
+ * printing (and merging, documentMerge.goc), the shared WritePrintLocals.
+ * Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * MSG_PRINT_START_PRINTING queues MSG_WRITE_DOCUMENT_CONTINUE_PRINTING
+ * with its parameters; that one prints the selected pages in page mode,
+ * once or (merging) once a data record, and tells the print control
+ * through the queue.  The asm's locals of WriteDocumentContinuePrinting,
+ * reached by its routines with ".enter inherit", are the
+ * WritePrintLocals (writeInt.goh) passed by pointer.  _SINGLE_PAGE_SPOOLING
+ * (the recursive single page printing, CheckIfFaxing,
+ * DispatchEventsUntilPagePrinted, MSG_PRINT_NOTIFY_PRINT_JOB_CREATED and
+ * the other handlers of it) and _DWP are off: no C.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+
+/* the section array of the map block (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+
+/* Include/Internal/prodFeatures.def's NewDealFeatures ([configure]
+ * ndOptions), which has no C header: calculate the margins in Write
+ * for printing (ND-000224) */
+#define NDF_CALC_WRITE_MARGINS	0x0001
+
+/***********************************************************************
+ *		WriteDocumentStartPrinting
+ ***********************************************************************
+ * MSG_WRITE_DOCUMENT_CONTINUE_PRINTING queued with the same parameters
+ * (behind the detach).
+ */
+@extern method WriteDocumentClass, MSG_PRINT_START_PRINTING
+{
+    (void) pself;
+    @send , forceQueue oself::MSG_WRITE_DOCUMENT_CONTINUE_PRINTING(
+						printCtrlOD, gstate);
+}
+
+/***********************************************************************
+ *		CallPrintControl and the progress reports
+ ***********************************************************************/
+
+/* ReportPagePrintingProgress: the page being printed; FALSE to cancel */
+static Boolean ReportPagePrintingProgress(WritePrintLocals *locals)
+{
+    return @call locals->WPL_printControl::MSG_PRINT_CONTROL_REPORT_PROGRESS(
+				PCPT_PAGE, locals->WPL_pageNumber);
+}
+
+/* ReportMergePrintingProgress: the number of records left to merge at
+ * the end of the feedback string; FALSE to cancel */
+static Boolean ReportMergePrintingProgress(WritePrintLocals *locals)
+{
+    /* (the asm's 16-bit increment) */
+    UtilHex32ToAscii(locals->WPL_mergeFeedbackBuffer +
+		     locals->WPL_mergeFeedbackNumberBase,
+		     (word) (locals->WPL_mergeCount + 1),
+		     UHTAF_NULL_TERMINATE);
+    return @call locals->WPL_printControl::MSG_PRINT_CONTROL_REPORT_STRING(
+				PCPT_TEXT, locals->WPL_mergeFeedbackBuffer);
+}
+
+/* QueueForFinishPrinting: msg (MSG_PRINT_CONTROL_PRINTING_COMPLETED or
+ * _CANCELLED) to the print control through the queue (behind the
+ * detach) */
+static void QueueForFinishPrinting(WritePrintLocals *locals, Message msg)
+{
+    if (msg == MSG_PRINT_CONTROL_PRINTING_COMPLETED)
+	@send , forceQueue locals->WPL_printControl::
+		MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+    else
+	@send , forceQueue locals->WPL_printControl::
+		MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+}
+
+/***********************************************************************
+ *		SetDisplayMode, CheckForMerge
+ ***********************************************************************/
+
+/* the document's display mode; returns the old one */
+static VisLargeTextDisplayModes SetDisplayMode(optr doc,
+					       VisLargeTextDisplayModes mode)
+{
+    return @call doc::MSG_WRITE_DOCUMENT_SET_DISPLAY_MODE_LOW(mode);
+}
+
+/* the merge the user selected in the print dialog's MergeList (a routine
+ * of its own in the asm so that the merge code is not loaded when not
+ * merging) */
+static MergeType CheckForMerge(void)
+{
+    word sel = @call MergeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (sel == GIGS_NONE)
+	return MT_NONE;		/* we're not merging */
+    return sel;
+}
+
+/***********************************************************************
+ *		SectionInPageRange
+ ***********************************************************************
+ * Whether any page of the section (starting at *page) is within
+ * WPL_firstPage..WPL_lastPage: TRUE if NOT (the asm's carry).  *page is
+ * the starting page of the next section after.
+ */
+static Boolean SectionInPageRange(WritePrintLocals *locals,
+				  const SectionArrayElement *section,
+				  word *page)
+{
+    word first = *page;
+
+    *page += section->SAE_numPages;
+    if (first > locals->WPL_lastPage)
+	return TRUE;
+    if ((word) (*page - 1) < locals->WPL_firstPage)
+	return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DoesHeaderFooterContainText
+ ***********************************************************************
+ * TRUE if a header or footer of a master page of a section printed has
+ * text.  page: the starting page of the first section.
+ */
+typedef struct {
+    WritePrintLocals	*locals;
+    MemHandle		mapBlock;	/* the map block (a block of the file) */
+    word		page;		/* the starting page of the section */
+} SectionEnumData;
+
+/* containsText: TRUE if the header or footer object (VM block in the
+ * high word, chunk in the low word; none if no block) has text */
+static Boolean ContainsText(MemHandle ref, dword hdrFtr)
+{
+    optr guardian, ward;
+    VMBlockHandle vmBlock = (VMBlockHandle) (hdrFtr >> 16);
+
+    if (vmBlock == 0)
+	return FALSE;
+    guardian = ConstructOptr(VMBlockToMemBlockRef(ref, vmBlock),
+			     (ChunkHandle) (hdrFtr & 0xffff));
+    ward = @call guardian::MSG_GOVG_GET_VIS_WARD_OD();
+    return @call ward::MSG_VIS_TEXT_GET_TEXT_SIZE() != 0;
+}
+
+/* ContainsTextCallback: TRUE (stop) if a header or footer of the
+ * section's master pages has text; sections not printed skipped */
+static Boolean _pascal ContainsTextCallback(void *element, void *enumData)
+{
+    SectionArrayElement *section = element;
+    SectionEnumData *data = enumData;
+    MasterPageBlockHeader *mp;
+    MemHandle mpBlock;
+    Boolean found;
+    word i;
+
+    if (SectionInPageRange(data->locals, section, &data->page))
+	return FALSE;
+
+    /* each master page */
+    for (i = 0; i < section->SAE_numMasterPages; i++) {
+	mpBlock = VMBlockToMemBlockRef(data->mapBlock,
+				       section->SAE_masterPages[i]);
+	mp = ObjLockObjBlock(mpBlock);
+	found = ContainsText(mpBlock, mp->MPBH_header) ||
+	    ContainsText(mpBlock, mp->MPBH_footer);
+	MemUnlock(mpBlock);
+	if (found)
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+static Boolean DoesHeaderFooterContainText(MapBlockHeader *map,
+					   WritePrintLocals *locals,
+					   word page)
+{
+    SectionEnumData data;
+
+    data.locals = locals;
+    data.mapBlock = map->MBH_meta.LMBH_handle;
+    data.page = page;
+    return ChunkArrayEnumHandles(data.mapBlock, OptrToChunk(@SectionArray),
+				 &data, ContainsTextCallback);
+}
+
+/***********************************************************************
+ *		CalcMinimumMargins
+ ***********************************************************************
+ * WPL_pageMargins: the smallest margins of the sections printed (page:
+ * the starting page of the first section), in points.  The margins are
+ * compared as unsigned words, as in the asm: if no section is printed
+ * they stay 0xffff (0x2000 points).
+ */
+
+/* CalcMinimumMarginsCallback: this section's margins if smaller */
+static Boolean _pascal CalcMinimumMarginsCallback(void *element,
+						  void *enumData)
+{
+    SectionArrayElement *section = element;
+    SectionEnumData *data = enumData;
+    Rectangle *m = &data->locals->WPL_pageMargins;
+
+    /* don't include sections that are not being printed */
+    if (SectionInPageRange(data->locals, section, &data->page))
+	return FALSE;
+
+    if ((word) m->R_left > section->SAE_leftMargin)
+	m->R_left = section->SAE_leftMargin;
+    if ((word) m->R_top > section->SAE_topMargin)
+	m->R_top = section->SAE_topMargin;
+    if ((word) m->R_right > section->SAE_rightMargin)
+	m->R_right = section->SAE_rightMargin;
+    if ((word) m->R_bottom > section->SAE_bottomMargin)
+	m->R_bottom = section->SAE_bottomMargin;
+    return FALSE;
+}
+
+/* convertToPoints: points * 8 to points, rounded */
+static sword ConvertToPoints(sword value)
+{
+    return (word) ((((word) value >> 2) + 1) >> 1);
+}
+
+static void CalcMinimumMargins(MapBlockHeader *map, WritePrintLocals *locals,
+			       word page)
+{
+    SectionEnumData data;
+    Rectangle *m = &locals->WPL_pageMargins;
+
+    /* initialize the margins to very large values */
+    m->R_left = m->R_top = m->R_right = m->R_bottom = (sword) 0xffff;
+
+    data.locals = locals;
+    data.mapBlock = map->MBH_meta.LMBH_handle;
+    data.page = page;
+    ChunkArrayEnumHandles(data.mapBlock, OptrToChunk(@SectionArray), &data,
+			  CalcMinimumMarginsCallback);
+
+    m->R_left = ConvertToPoints(m->R_left);
+    m->R_top = ConvertToPoints(m->R_top);
+    m->R_right = ConvertToPoints(m->R_right);
+    m->R_bottom = ConvertToPoints(m->R_bottom);
+}
+
+/***********************************************************************
+ *		SetDisplayModeMarginsSizeAndPages
+ ***********************************************************************
+ * Page mode for printing; WPL_firstPage, WPL_lastPage (the range the
+ * user set), WPL_firstDocPage, WPL_pageMargins (told to the print
+ * control) and WPL_pageSize set.  Returns the old display mode.
+ */
+static VisLargeTextDisplayModes SetDisplayModeMarginsSizeAndPages(
+					optr doc, WritePrintLocals *locals)
+{
+    MapBlockHeader *map = LockMapBlock(doc);
+    VisLargeTextDisplayModes oldMode =
+	(VisLargeTextDisplayModes) map->MBH_displayMode;
+    PCPageRange range;
+    SectionArrayElement *section;
+    word size, ndOptions;
+    Boolean useMinimum;
+    Rectangle *m = &locals->WPL_pageMargins;
+
+    /* if not in page mode then change to PAGE mode for printing */
+    if (oldMode != VLTDM_PAGE)
+	SetDisplayMode(doc, VLTDM_PAGE);
+
+    /* the page range to print (the range that the user set) */
+    range = @call locals->WPL_printControl::
+		MSG_PRINT_CONTROL_GET_SELECTED_PAGE_RANGE();
+    locals->WPL_firstPage = range.PCPR_firstPage;
+    locals->WPL_lastPage = range.PCPR_lastPage;
+
+    /* the starting page number */
+    section = SectionArrayEToP(map, 0, &size);
+    locals->WPL_firstDocPage = section->SAE_startingPageNum;
+
+    /* (_ENABLE_CALC_MARGINS_KEY) the minimum margins unless [configure]
+     * ndOptions says to calculate them */
+    ndOptions = 0;
+    InitFileReadInteger("configure", "ndOptions", &ndOptions);
+    useMinimum = TRUE;
+    if (ndOptions & NDF_CALC_WRITE_MARGINS) {
+	/* the document's margins: the minimum of all sections printed */
+	CalcMinimumMargins(map, locals, locals->WPL_firstDocPage);
+	/* a non-empty header or footer: the minimum margin values all the
+	 * way around */
+	useMinimum = DoesHeaderFooterContainText(map, locals,
+						 locals->WPL_firstDocPage);
+    }
+    if (useMinimum) {
+	/* 1/28/97: just use the minimum margins (ND-000224) */
+	m->R_left = m->R_top = m->R_right = m->R_bottom =
+	    PIXELS_PER_INCH / 4;
+    }
+
+    /* set the actual margins (Rectangle and PCMarginParams: the same
+     * four words, left, top, right, bottom) */
+    @call locals->WPL_printControl::MSG_PRINT_CONTROL_SET_DOC_MARGINS(
+					(PCMarginParams *) m);
+
+    /* the page size from the document */
+    locals->WPL_pageSize = map->MBH_pageSize;
+    WriteVMUnlock(map);
+    return oldMode;
+}
+
+/***********************************************************************
+ *		SetPageClipRect, TranslateToPage, ComputePositiveTranslation
+ ***********************************************************************/
+
+/* all drawing clipped to the current page (set before any translation,
+ * so the clip area is always on the part of the page being printed) */
+static void SetPageClipRect(GStateHandle gstate, WritePrintLocals *locals)
+{
+    GrSetClipRect(gstate, PCT_REPLACE, 0, 0,
+		  locals->WPL_pageSize.XYS_width,
+		  locals->WPL_pageSize.XYS_height);
+}
+
+/* the position of the top of the current page: *y (the page in the
+ * document times the page height, an unsigned 16x16 multiply), *x 0 */
+static void ComputePositiveTranslation(WritePrintLocals *locals, dword *y,
+				       dword *x)
+{
+    word page = locals->WPL_pageNumber - locals->WPL_firstDocPage;
+
+    *y = (dword) page * locals->WPL_pageSize.XYS_height;
+    *x = 0;
+}
+
+/* the drawing translated to the current page */
+static void TranslateToPage(GStateHandle gstate, WritePrintLocals *locals)
+{
+    dword x, y;
+
+    ComputePositiveTranslation(locals, &y, &x);
+    GrApplyTranslationDWord(gstate, (sdword) x, -(sdword) y);
+}
+
+/***********************************************************************
+ *		WriteDocumentContinuePrinting
+ ***********************************************************************
+ * The selected pages printed in page mode (the old mode restored after),
+ * merging: once for each record, the merge undone after each.  The
+ * print control told it is completed or cancelled through the queue.
+ * A document that was clean before is reverted after, so that printing
+ * does not leave it dirty.  (Mail merge used to revert the document;
+ * it uses the undo mechanism now.)
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_CONTINUE_PRINTING
+{
+    WritePrintLocals locals;
+    VisLargeTextDisplayModes oldMode = VLTDM_PAGE;
+    Message finishMsg;
+    word count;
+
+    (void) pself;
+    memset(&locals, 0, sizeof locals);
+    locals.WPL_printControl = printControl;
+
+    /* a clean document is reverted when done, to avoid the side effect
+     * of marking it dirty */
+    locals.WPL_wasDirty = 0;
+    if (!(@call oself::MSG_GEN_DOCUMENT_GET_ATTRS() & GDA_DIRTY))
+	locals.WPL_wasDirty--;
+
+    /* merge setup if required */
+    locals.WPL_merging = CheckForMerge();
+    if (locals.WPL_merging != MT_NONE) {
+	if (SetupForMerge(oself, &locals)) {
+	    /* abortPrintingAfterMergeSetup */
+	    locals.WPL_merging = MT_NONE;
+	    goto cancelPrinting;
+	}
+	/* invalidate the articles so they don't redraw each time we
+	 * merge the data in */
+	@call oself::MSG_VIS_INVALIDATE();
+    }
+
+    /* page mode for printing, the page size and margins */
+    oldMode = SetDisplayModeMarginsSizeAndPages(oself, &locals);
+
+    /*
+     * The merge loop
+     */
+    for (;;) {
+	/* merge the next record */
+	if (locals.WPL_merging != MT_NONE) {
+	    if (MergeNextEntry(oself, &locals))
+		break;			/* no more to do */
+	    if (!ReportMergePrintingProgress(&locals)) {
+		/* the user cancelled: undo the changes we just made */
+		RevertToOriginalDocument(oself, &locals);
+		goto userAbortedBetweenDocs;
+	    }
+	}
+
+	/*
+	 * The print loop: the pages firstPage..lastPage (a count of 0, a
+	 * last page before the first, is 65536 pages as the asm's loop)
+	 */
+	locals.WPL_pageNumber = locals.WPL_firstPage;
+	count = locals.WPL_lastPage - locals.WPL_firstPage + 1;
+	do {
+	    /* tell the print control that we are printing this page */
+	    if (!ReportPagePrintingProgress(&locals)) {
+		/* userAbortedPrinting */
+		if (locals.WPL_merging != MT_NONE)
+		    RevertToOriginalDocument(oself, &locals);
+		goto userAbortedBetweenDocs;
+	    }
+
+	    /* the page self-describing */
+	    GrSaveState(gstate);
+	    /* only this page drawn */
+	    SetPageClipRect(gstate, &locals);
+	    /* to the position of the page */
+	    TranslateToPage(gstate, &locals);
+	    /* the default transformation, so that the text object
+	     * translates for its regions relative to this */
+	    GrInitDefaultTransform(gstate);
+	    @call oself::MSG_VIS_DRAW(DF_PRINT, gstate);
+	    GrRestoreState(gstate);
+
+	    /* move down a page */
+	    GrNewPage(gstate, PEC_FORM_FEED);
+	    locals.WPL_pageNumber++;
+	} while (--count);
+
+	if (locals.WPL_merging == MT_NONE)
+	    break;
+	/* back to the document before this record */
+	RevertToOriginalDocument(oself, &locals);
+    }
+
+    /* the old display mode */
+    if (oldMode != VLTDM_PAGE)
+	SetDisplayMode(oself, oldMode);
+    finishMsg = MSG_PRINT_CONTROL_PRINTING_COMPLETED;
+
+quit:
+    QueueForFinishPrinting(&locals, finishMsg);
+
+    /* clean up after merging */
+    if (locals.WPL_merging != MT_NONE)
+	CleanupAfterMerge(oself, &locals);
+
+    /* a document that was not dirty before is reverted */
+    if (locals.WPL_wasDirty)
+	@call oself::MSG_GEN_DOCUMENT_REVERT_NO_PROMPT();
+    return;
+
+userAbortedBetweenDocs:
+    if (oldMode != VLTDM_PAGE)
+	SetDisplayMode(oself, oldMode);
+cancelPrinting:
+    /* abort the printing: tell the print control */
+    finishMsg = MSG_PRINT_CONTROL_PRINTING_CANCELLED;
+    goto quit;
+}

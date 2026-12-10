@@ -1,0 +1,183 @@
+/*
+ * documentNotify.goc -- after documentNotify.asm: the notifications of
+ * WriteDocumentClass: the page state to the page controllers, the
+ * document state to the application (UIUpdateData), the page info to
+ * the page setup controllers.  Port32/ABI.md 13bt (GeoDraw, the model).
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the section array of the map block (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+
+/***********************************************************************
+ *		DocNotify
+ ***********************************************************************/
+
+/* LockAndSendNotification: SendNotification with the map block locked
+ * here */
+void
+LockAndSendNotification(optr doc, NotifyFlags flags)
+{
+    MapBlockHeader *map = LockMapBlock(doc);
+
+    SendNotification(doc, map, flags);
+    WriteVMUnlock(map);
+}
+
+/*
+ * GenSendToProcessStack: the data block's notification (event) to the
+ * application's GCN list listType through the process that owns the
+ * document (sent, as status with sendFlags)
+ */
+static void
+GenSendToProcessStack(optr doc, GCNListSendFlags sendFlags,
+		      EventHandle event, MemHandle block, word listType)
+{
+    @send ConstructOptr(MemOwner(OptrToHandle(doc)), 0)::
+		MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(sendFlags, event, block,
+					listType, MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * SendNotification: the notifications of flags (NotifyFlags; 0 if the
+ * document loses the target: the page state is cleared, nothing else).
+ * Nothing while flags are given and the document is not the model.
+ */
+void
+SendNotification(optr doc, MapBlockHeader *map, NotifyFlags flags)
+{
+    WriteDocumentInstance *pself;
+    UIUpdateData data;
+    MemHandle block;
+    EventHandle event;
+    SectionArrayElement *section;
+    word size;
+
+    AssertIsWriteDocument(doc);
+    pself = ObjDerefGen(doc);
+    if (flags && !(pself->WDI_state & WDS_MODEL))
+	return;
+    /* (the asm's frame was not cleared: the bytes after the section
+     * name's terminator were whatever the stack held; zeros here) */
+    memset(&data, 0, sizeof(data));
+    data.UIUD_updateFlags = flags;
+
+    /*
+     * The NotifyPageStateChange (none, clearing the status, when the
+     * target is lost)
+     */
+    block = 0;
+    if (!flags || (flags & NF_PAGE)) {
+	if (flags) {
+	    NotifyPageStateChange *n;
+	    word first, total;
+
+	    section = SectionArrayEToP(map, 0, NULL);
+	    first = section->SAE_startingPageNum;
+	    total = map->MBH_totalPages;
+	    block = MemAlloc(sizeof(NotifyPageStateChange),
+			     HF_DYNAMIC | HF_SHARABLE,
+			     HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+	    n = MemDeref(block);
+	    pself = ObjDerefGen(doc);
+	    n->NPSC_currentPage = pself->WDI_currentPage + first;
+	    n->NPSC_firstPage = first;
+	    n->NPSC_lastPage = total + first - 1;
+	    MemUnlock(block);
+	    MemInitRefCount(block, 1);
+	}
+	event = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS,
+				GWNT_PAGE_STATE_CHANGE, block);
+	/* clearing the status (the target is lost): to be skipped if a new
+	 * target updates the status anyway */
+	GenSendToProcessStack(doc, block ? GCNLSF_SET_STATUS :
+			      GCNLSF_SET_STATUS |
+			      GCNLSF_IGNORE_IF_STATUS_TRANSITIONING,
+			      event, block,
+			      GAGCNLT_APP_TARGET_NOTIFY_PAGE_STATE_CHANGE);
+    }
+
+    /* losing the target: nothing more */
+    if (!flags)
+	return;
+
+    /*
+     * The document's state to the application
+     */
+    pself = ObjDerefGen(doc);
+    data.UIUD_flags = 0;
+    if (pself->WDI_state & WDS_TARGET)
+	data.UIUD_flags |= UIUF_DOCUMENT_IS_TARGET;
+    if (DoesTitlePageExist(map))
+	data.UIUD_flags |= UIUF_TITLE_PAGE_EXISTS;
+    data.UIUD_startingSectionNum = map->MBH_startingSectionNum;
+    section = SectionArrayEToP(map, 0, NULL);
+    data.UIUD_startingPageNum = section->SAE_startingPageNum;
+    data.UIUD_totalPages = map->MBH_totalPages;
+    data.UIUD_currentPage = pself->WDI_currentPage;
+    data.UIUD_pageSize = map->MBH_pageSize;
+    data.UIUD_pageInfo = map->MBH_pageInfo;
+    data.UIUD_displayMode = map->MBH_displayMode;
+    data.UIUD_totalSections = ChunkArrayGetCount(
+		ConstructOptr(map->MBH_meta.LMBH_handle,
+			      OptrToChunk(@SectionArray)));
+    data.UIUD_currentSection = pself->WDI_currentSection;
+
+    /* the current section, the element and its name in one (the name
+     * follows UIUD_section directly), null-terminated */
+    section = SectionArrayEToP(map, pself->WDI_currentSection, &size);
+    memcpy(&data.UIUD_section, section, size);
+    ((char *) &data.UIUD_section)[size] = '\0';
+
+    @call GeodeGetAppObject(0)::MSG_WRITE_APPLICATION_SET_DOCUMENT_STATE(
+								&data, flags);
+
+    /*
+     * The NotifyPageInfoChange (GWNT_PAGE_INFO_STATE_CHANGE)
+     */
+    {
+	NotifyPageInfoChange *n;
+
+	block = MemAlloc(sizeof(NotifyPageInfoChange),
+			 HF_DYNAMIC | HF_SHARABLE,
+			 HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+	n = MemDeref(block);
+	n->NPIC_width = data.UIUD_pageSize.XYS_width;
+	n->NPIC_height = data.UIUD_pageSize.XYS_height;
+	n->NPIC_rightMargin = data.UIUD_section.SAE_rightMargin;
+	n->NPIC_leftMargin = data.UIUD_section.SAE_leftMargin;
+	n->NPIC_topMargin = data.UIUD_section.SAE_topMargin;
+	n->NPIC_bottomMargin = data.UIUD_section.SAE_bottomMargin;
+	MemUnlock(block);
+	MemInitRefCount(block, 1);
+	event = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS,
+				GWNT_PAGE_INFO_STATE_CHANGE, block);
+	GenSendToProcessStack(doc, GCNLSF_SET_STATUS, event, block,
+			GAGCNLT_APP_TARGET_NOTIFY_PAGE_INFO_STATE_CHANGE);
+    }
+}
+
+/*
+ * DoesTitlePageExist: TRUE if the section array has more than one
+ * section and one of them is named TitlePageSectionName
+ */
+Boolean
+DoesTitlePageExist(MapBlockHeader *map)
+{
+    optr sections = ConstructOptr(map->MBH_meta.LMBH_handle,
+				  OptrToChunk(@SectionArray));
+    MemHandle strings;
+    Boolean found;
+
+    if (ChunkArrayGetCount(sections) == 1)
+	return FALSE;
+    strings = OptrToHandle(@TitlePageSectionName);
+    MemLock(strings);
+    found = NameArrayFind(sections, LMemDeref(@TitlePageSectionName), 0,
+			  NULL) != CA_NULL_ELEMENT;
+    MemUnlock(strings);
+    return found;
+}

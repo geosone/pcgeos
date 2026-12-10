@@ -1,0 +1,796 @@
+/*
+ * mainAppUI.goc -- after mainAppUI.asm: WriteApplicationClass: attach,
+ * detach, options, the tool bars, the user levels and features.
+ * Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * The application runs on the UI thread, with the menus, tool bars and
+ * controllers.  The asm's AIE_ObjMessageSend (ObjMessage without
+ * MF_CALL) is a send, AIE_ObjMessageCall a call; ObjCallInstanceNoLock
+ * and UserCallApplication (the application is this object) a call to
+ * self.  The reparent routines sent MSG_GEN_FIND_CHILD without MF_CALL
+ * and read its carry: a send to an object of the same thread is
+ * delivered at once in GEOS, so it worked as a call; here it is one.
+ *
+ * Not in this build: _REGION_LIMIT (regionLimit, regionWarning and their
+ * .ini keys), FULL_EXECUTE_IN_PLACE (the usability tables in their own
+ * block; the tables here are those of the non-XIP build, which differ),
+ * GPC (ReparentCharColorControllers, the paragraph color rebuild),
+ * _BITMAP_EDITING (GrObjBitmapTools); WriteApplicationUserLevelStatus
+ * and the graphics warning of WriteApplicationUpdateBars are "if 0".
+ * PRODUCT_NDO2000 is not set: the options are saved after a user level
+ * change and after fine tuning.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the application is attaching: no options changed, the tool bars left
+ * as the user set them */
+#define ATTACHING(oself) \
+	(((GenApplicationInstance *) ObjDerefGen(oself))->GAI_states & \
+	 AS_ATTACHING)
+
+/* the features are being changed (MSG_GEN_APPLICATION_UPDATE_APP_
+ * FEATURES): the tool bars that go away then do not change the bar
+ * states (idata) */
+static Boolean changingLevels = FALSE;
+
+/***********************************************************************
+ *		Attach and detach
+ ***********************************************************************/
+
+static const char configureCategory[] = "configure";
+static const char helpEditorKey[] = "helpEditor";
+static const char noThesaurusKey[] = "noThesaurus";
+
+/*
+ * SendBitmapToolNotification: a null current tool notification (the
+ * tool class -1) to the application's GCN list, so the bitmap tool
+ * controller can be enabled before the grobj tools are shown.
+ */
+static void
+SendBitmapToolNotification(void)
+{
+    MemHandle block;
+    VisBitmapNotifyCurrentTool *n;
+    EventHandle ev;
+
+    block = MemAlloc(sizeof(VisBitmapNotifyCurrentTool),
+		     HF_SWAPABLE | HF_SHARABLE,
+		     HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+    n = MemDeref(block);
+    n->VBNCT_toolClass = (ClassStruct *) -1;
+    MemUnlock(block);
+    MemInitRefCount(block, 1);
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+			MANUFACTURER_ID_GEOWORKS,
+			GWNT_BITMAP_CURRENT_TOOL_CHANGE, block);
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+		MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(GCNLSF_SET_STATUS, ev,
+			block,
+			GAGCNLT_APP_TARGET_NOTIFY_BITMAP_CURRENT_TOOL_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * WriteApplicationAttach: the edit control's UI generated; without the
+ * options menu option the options menu goes, at the introductory level
+ * the user level dialog; the .ini category is "write" ("write0" at the
+ * introductory level).  After the superclass: miscSettings from the
+ * misc settings list, the application on the clipboard's notification
+ * list (for the merge entries of the print dialog), the help editor
+ * unless "[configure] helpEditor" is true, the thesaurus unless
+ * "[configure] noThesaurus" is true, and the bitmap tool notification.
+ */
+@extern method WriteApplicationClass, MSG_META_ATTACH_OBJECT
+{
+    char *cat;
+    Boolean value;
+
+    (void) pself;
+    @send WriteEditControl::MSG_GEN_CONTROL_GENERATE_UI();
+
+    /* what depends on the UI state only */
+    if (!(UserGetInterfaceOptions() & UIIO_OPTIONS_MENU))
+	@send OptionsMenu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY)
+	@send SetUserLevelDialog::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+
+    /* "write" + null, or "write0" + null */
+    cat = ObjVarAddData(oself, ATTR_GEN_INIT_FILE_CATEGORY, 7);
+    memcpy(cat, "write", 6);
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY)
+	memcpy(cat + 5, "0", 2);
+
+    @callsuper();
+
+    miscSettings = @call MiscSettingsList::
+				MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    ClipboardAddToNotificationList(oself);
+
+    if (InitFileReadBoolean(configureCategory, helpEditorKey, &value) ||
+	!value)
+	@send HelpEditorEntry::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+
+    if (!InitFileReadBoolean(configureCategory, noThesaurusKey, &value) &&
+	value)
+	@send WriteThesaurusControl::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+
+    SendBitmapToolNotification();
+}
+
+/* WriteApplicationDetach: off the clipboard's list, then the superclass */
+@extern method WriteApplicationClass, MSG_META_DETACH
+{
+    (void) pself;
+    (void) ClipboardRemoveFromNotificationList(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		Options and the tool bars
+ ***********************************************************************/
+
+/* the bar states and features of each UIInterfaceLevel (SettingTableEntry) */
+typedef struct {
+    WriteBarStates	STE_showBars;
+    WriteFeatures	STE_features;
+} SettingTableEntry;
+
+static const SettingTableEntry settingsTable[] = {
+    { INTRODUCTORY_BAR_STATES, INTRODUCTORY_FEATURES },
+    { BEGINNING_BAR_STATES, BEGINNING_FEATURES },
+    { INTERMEDIATE_BAR_STATES, INTERMEDIATE_FEATURES },
+    { ADVANCED_BAR_STATES, ADVANCED_FEATURES }
+};
+
+#define NUM_SETTINGS	(sizeof(settingsTable) / sizeof(settingsTable[0]))
+
+static const char featuresKey[] = "features";
+
+/*
+ * SetBarState: the show bar list set to the states (modified, applied:
+ * MSG_WRITE_APPLICATION_UPDATE_BARS does the rest) unless it has them.
+ */
+static void
+SetBarState(WriteBarStates states)
+{
+    word changed;
+
+    changed = @call ShowBarList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS()
+	      ^ states;
+    if (!changed)
+	return;
+    @send ShowBarList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(states, 0);
+    @send ShowBarList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(changed,
+									0);
+    @send ShowBarList::MSG_GEN_APPLY();
+}
+
+/*
+ * WriteApplicationLoadOptions (MSG_META_LOAD_OPTIONS,
+ * MSG_META_RESET_OPTIONS), after the superclass: without "features" in
+ * the .ini category the user level list is set (modified and applied)
+ * for the system's launch level unless it has it already, and the bars
+ * of that level are set.  Then the head is asked for the notification
+ * of the current tool (the asm meant MF_FORCE_QUEUE, which its
+ * AIE_ObjMessageSend replaced by MF_FIXUP_DS; the head runs on the
+ * process thread, so the message is queued either way).
+ */
+static void
+WriteApplicationLoadOptions(optr oself)
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    word value;
+    const SettingTableEntry *entry;
+
+    @call oself::MSG_META_GET_INI_CATEGORY(cat);
+    if (InitFileReadInteger(cat, featuresKey, &value)) {
+	/* no .ini setting: the objects set for the level */
+	entry = &settingsTable[UserGetDefaultLaunchLevel()];
+	if (@call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION() !=
+	    entry->STE_features) {
+	    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+						entry->STE_features, FALSE);
+	    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	    @send UserLevelList::MSG_GEN_APPLY();
+	}
+	SetBarState(entry->STE_showBars);
+    }
+    @send WriteHead::MSG_GH_SEND_NOTIFY_CURRENT_TOOL();
+}
+
+@extern method WriteApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    WriteApplicationLoadOptions(oself);
+}
+
+@extern method WriteApplicationClass, MSG_META_RESET_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    WriteApplicationLoadOptions(oself);
+}
+
+/* WriteApplicationSetBarState */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_SET_BAR_STATE
+{
+    (void) pself;
+    (void) oself;
+    SetBarState(states);
+}
+
+/* WriteApplicationForceDrawingToolsVisible: the drawing tools shown */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_FORCE_DRAWING_TOOLS_VISIBLE
+{
+    (void) oself;
+    if (!(pself->WAI_barStates & WBS_SHOW_DRAWING_TOOLS))
+	SetBarState(pself->WAI_barStates | WBS_SHOW_DRAWING_TOOLS);
+}
+
+/* WriteApplicationGraphicsWarn: the notification about graphics */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_GRAPHICS_WARN
+{
+    (void) pself;
+    (void) oself;
+    (void) ComplexQuery(@GraphicsWarnString, NULL,
+			(CustomDialogBoxFlags)
+			((CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+			 (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET)));
+}
+
+/*
+ * updateToolbarUsability (of WriteApplicationUpdateBars): the tool bar
+ * usable or not (now while attaching, else via the UI queue).  One that
+ * becomes usable is popped in (its parent if parentIsPopout) unless
+ * avoidPopout.
+ */
+static void
+UpdateToolbarUsability(optr oself, optr toolbar, Boolean usable,
+		       Boolean avoidPopout, Boolean parentIsPopout)
+{
+    VisUpdateMode mode = ATTACHING(oself) ? VUM_NOW :
+					     VUM_DELAYED_VIA_UI_QUEUE;
+
+    if (!usable) {
+	@send toolbar::MSG_GEN_SET_NOT_USABLE(mode);
+	return;
+    }
+    @send toolbar::MSG_GEN_SET_USABLE(mode);
+    if (avoidPopout)
+	return;
+    if (parentIsPopout)
+	toolbar = @call toolbar::MSG_GEN_FIND_PARENT();
+    @send toolbar::MSG_GEN_INTERACTION_POP_IN();
+}
+
+/*
+ * WriteApplicationUpdateBars: the show bar list applied.  The new states
+ * kept; each bar that changed made usable or not (the drawing tools pop
+ * in their parent, the popout, unless the bitmap tools changed too);
+ * drawing tools that go make the GeoWrite tool (EditTextGuardian) the
+ * current one.  The options changed unless attaching.
+ */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_UPDATE_BARS
+{
+    WriteBarStates states = selectedBooleans;
+    WriteBarStates changed = modifiedBooleans;
+
+    (void) indeterminateBooleans;
+    pself->WAI_barStates = states;
+
+    if (changed & WBS_SHOW_STYLE_BAR)
+	UpdateToolbarUsability(oself, @StyleToolbar,
+			       (states & WBS_SHOW_STYLE_BAR) != 0,
+			       FALSE, FALSE);
+    if (changed & WBS_SHOW_FUNCTION_BAR)
+	UpdateToolbarUsability(oself, @FunctionToolbar,
+			       (states & WBS_SHOW_FUNCTION_BAR) != 0,
+			       FALSE, FALSE);
+    if (changed & WBS_SHOW_GRAPHIC_BAR)
+	UpdateToolbarUsability(oself, @GraphicsToolbar,
+			       (states & WBS_SHOW_GRAPHIC_BAR) != 0,
+			       FALSE, FALSE);
+    if (changed & WBS_SHOW_DRAWING_TOOLS) {
+	UpdateToolbarUsability(oself, @GrObjDrawingTools,
+			       (states & WBS_SHOW_DRAWING_TOOLS) != 0,
+			       (changed & WBS_SHOW_BITMAP_TOOLS) != 0, TRUE);
+	if (!(states & WBS_SHOW_DRAWING_TOOLS))
+	    @send WriteHead::MSG_GH_SET_CURRENT_TOOL(&EditTextGuardianClass,
+						     0);
+    }
+
+    if (!ATTACHING(oself))
+	@call oself::MSG_GEN_APPLICATION_OPTIONS_CHANGED();
+}
+
+/*
+ * WriteApplicationToolbarVisibility: a tool bar (WriteBarStates in the
+ * handle half of the optr) that the user closes is taken out of the bar
+ * states, unless the application is detaching, the features are being
+ * changed or the primary is minimized; queued to self.
+ */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_TOOLBAR_VISIBILITY
+{
+    WriteBarStates states;
+
+    if ((pself->GAI_states & AS_DETACHING) || changingLevels || opening)
+	return;
+    states = pself->WAI_barStates & ~(WriteBarStates) OptrToHandle(obj);
+    if (states == pself->WAI_barStates)
+	return;
+    if (@call WritePrimary::MSG_GEN_DISPLAY_GET_MINIMIZED())
+	return;
+    @send ,forceQueue oself::MSG_WRITE_APPLICATION_SET_BAR_STATE(states);
+}
+
+/*
+ * WriteApplicationUpdateMiscSettings: the misc settings list applied.
+ * miscSettings set; "show invisibles" changed: the documents' cached
+ * gstates recreated; it or "display section and page" changed: the
+ * views redrawn; "automatic layout recalc" changed: the recalc trigger
+ * enabled when it goes off, the documents' layout recalculated when it
+ * goes on.  (The asm never disables the trigger when the recalc goes
+ * on: its MSG_GEN_SET_NOT_ENABLED is skipped by the same branch; kept.)
+ * The options changed unless attaching.
+ */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_UPDATE_MISC_SETTINGS
+{
+    EventHandle event;
+
+    (void) pself;
+    (void) indeterminateBooleans;
+    miscSettings = selectedBooleans;
+
+    if (modifiedBooleans & WMS_SHOW_INVISIBLES) {
+	event = @record GenDocumentClass::MSG_VIS_RECREATE_CACHED_GSTATES();
+	@send WriteDocumentGroup::MSG_GEN_SEND_TO_CHILDREN(event);
+    }
+
+    if (modifiedBooleans & (WMS_DISPLAY_SECTION_AND_PAGE |
+			    WMS_SHOW_INVISIBLES))
+	@send WriteViewControl::MSG_GVC_REDRAW();
+
+    if (modifiedBooleans & WMS_AUTOMATIC_LAYOUT_RECALC) {
+	if (!(selectedBooleans & WMS_AUTOMATIC_LAYOUT_RECALC))
+	    @send RecalcTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else {
+	    event = @record GenDocumentClass::
+				MSG_WRITE_DOCUMENT_RECALC_LAYOUT();
+	    @send WriteDocumentGroup::MSG_GEN_SEND_TO_CHILDREN(event);
+	}
+    }
+
+    if (!ATTACHING(oself))
+	@call oself::MSG_GEN_APPLICATION_OPTIONS_CHANGED();
+}
+
+/***********************************************************************
+ *		The features' usability tables (the non-XIP build's)
+ ***********************************************************************/
+
+#define UT(o)		{ GAUC_USABILITY, o }
+#define UT_REV_REPARENT(o) \
+	{ GAUTF_OFF_IF_BIT_ON | GAUC_REPARENT, o }
+#define UT_RECALC(o)	{ GAUC_RECALC_CONTROLLER, o }
+#define UT_POPUP(o)	{ GAUC_POPUP, o }
+#define UT_TOOLBAR(o)	{ GAUC_TOOLBAR, o }
+#define UT_RESTART(o)	{ GAUC_RESTART, o }
+#define UT_END(o)	{ GAUTF_END_OF_LIST | GAUC_USABILITY, o }
+#define UT_RECALC_END(o) \
+	{ GAUTF_END_OF_LIST | GAUC_RECALC_CONTROLLER, o }
+#define UT_RESTART_END(o) \
+	{ GAUTF_END_OF_LIST | GAUC_RESTART, o }
+
+/* (not GPC: the thesaurus always) */
+static const GenAppUsabilityTuple editFeaturesEntry[] = {
+    UT(@WriteSearchReplaceControl),
+    UT(@WriteTextCountControl),
+    UT_END(@WriteThesaurusControl)
+};
+
+static const GenAppUsabilityTuple simpleTextAttributesList[] = {
+    UT_RECALC(@WriteTextStyleControl),
+    UT(@InsertSubMenu),
+    UT(@WriteMarginControl),
+    UT(@WriteTabControl),
+    UT(@BorderSubMenu),
+    UT(@ShowToolsPopup),
+    UT(@ShowStyleBarEntry),
+    UT_POPUP(@WriteJustificationControl),
+    UT_POPUP(@WriteLineSpacingControl),
+    UT(@WritePageControl),
+    UT_END(@WriteTextStyleSheetControl)
+};
+
+static const GenAppUsabilityTuple simplePageLayoutList[] = {
+    UT(@InnerPrintGroup),
+    UT(@LayoutMenu),
+    UT(@WritePageSizeControl),
+    UT_END(@WritePageSetupDialog)
+};
+
+static const GenAppUsabilityTuple simpleGraphicsLayerList[] = {
+    UT_END(@ShowDrawingToolsEntry)
+};
+
+/* (not GPC) */
+static const GenAppUsabilityTuple characterMenuList[] = {
+    UT_REV_REPARENT(@WriteTextStyleControl),
+    UT(@CharacterMenu),
+    UT_RESTART_END(@StyleToolbar)
+};
+
+static const GenAppUsabilityTuple colorList[] = {
+    UT(@WriteParaBGColorControl),
+    UT(@WriteCharFGColorControl),
+    UT(@WriteCharBGColorControl),
+    UT(@WriteBorderColorControl),
+    UT_END(@WriteAreaColorControl)
+};
+
+/* (no ShowBitmapToolsEntry: _BITMAP_EDITING) */
+static const GenAppUsabilityTuple graphicLayerList[] = {
+    UT(@WriteInstructionPopup),
+    UT_TOOLBAR(@ShowGraphicBarEntry),
+    UT_END(@GraphicsMenu)
+};
+
+static const GenAppUsabilityTuple miscOptionsList[] = {
+    UT_TOOLBAR(@ShowFunctionBarEntry),
+    UT(@MiscSettingsPopup),
+    UT_END(@WriteToolControl)
+};
+
+static const GenAppUsabilityTuple complexTextAttributeList[] = {
+    UT(@ViewTypeSubGroup),
+    UT(@InsertNumberMenu),
+    UT(@InsertDateMenu),
+    UT(@InsertTimeMenu),
+    UT(@WriteFontAttrControl),
+    UT(@WriteDefaultTabsControl),
+    UT(@WriteParaAttrControl),
+    UT_RECALC(@WriteTextStyleControl),
+    UT_RECALC(@WriteLineSpacingControl),
+    UT(@WriteParaSpacingControl),
+    UT_RECALC(@WriteBorderControl),
+    UT(@WriteHyphenationControl),
+    UT_RECALC(@WritePageControl),
+    UT_RECALC_END(@WriteTextStyleSheetControl)
+};
+
+static const GenAppUsabilityTuple rulerControlList[] = {
+    UT(@RulerPopup),
+    UT(@RulerSubGroup),
+    UT(@WriteTextRulerControl),
+    UT(@WriteRulerShowControl),
+    UT_END(@WriteRulerTypeControl)
+};
+
+static const GenAppUsabilityTuple complexPageLayoutList[] = {
+    UT_POPUP(@HeaderFooterSubGroup),
+    UT_POPUP(@TitlePageSubGroup),
+    UT(@PageSubMenu),
+    UT(@SectionSubMenu),
+    UT(@EditMasterPageTrigger),
+    UT(@ConfirmationEntry),
+    UT(@AutomaticLayoutRecalcEntry),
+    UT(@DoNotDeletePagesWithGraphicsEntry),
+    UT(@DTPModeEntry),
+    UT(@DisplaySectionNameEntry),
+    UT(@PasteGraphicsToCurrentLayerEntry),
+    UT(@WriteGrObjObscureAttrControl),
+    UT_END(@RecalcTrigger)
+};
+
+static const GenAppUsabilityTuple complexGraphicsList[] = {
+    UT(@GradientDialog),
+    UT(@WriteGrObjStyleSheetControl),
+    UT(@PolylinePopup),
+    UT(@GrOptionsPopup),
+    UT(@WriteTransformControl),
+    UT(@WriteArcControl),
+    UT(@PasteInsidePopup),
+    UT(@WriteHideShowControl),
+    UT(@WriteCustomDuplicateControl),
+    UT(@AttributesPopup),
+    UT(@WriteSkewControl),
+    UT_END(@WriteConvertControl)
+};
+
+static const GenAppUsabilityTuple helpEditorList[] = {
+    UT_END(@HelpEditMenu)
+};
+
+/* the lists of the WriteFeatures bits, from the top bit down */
+static const GenAppUsabilityTuple * const usabilityTable[] = {
+    editFeaturesEntry,		/* WF_EDIT_FEATURES */
+    simpleTextAttributesList,	/* WF_SIMPLE_TEXT_ATTRIBUTES */
+    simplePageLayoutList,	/* WF_SIMPLE_PAGE_LAYOUT */
+    simpleGraphicsLayerList,	/* WF_SIMPLE_GRAPHICS_LAYER */
+    characterMenuList,		/* WF_CHARACTER_MENU */
+    colorList,			/* WF_COLOR */
+    graphicLayerList,		/* WF_GRAPHICS_LAYER */
+    miscOptionsList,		/* WF_MISC_OPTIONS */
+    complexTextAttributeList,	/* WF_COMPLEX_TEXT_ATTRIBUTES */
+    rulerControlList,		/* WF_RULER_CONTROL */
+    complexPageLayoutList,	/* WF_COMPLEX_PAGE_LAYOUT */
+    complexGraphicsList,	/* WF_COMPLEX_GRAPHICS */
+    helpEditorList		/* WF_HELP_EDITOR */
+};
+
+#define USABILITY_TABLE_LENGTH \
+    (sizeof(usabilityTable) / sizeof(usabilityTable[0]))
+
+/* the controllers to restart or recalculate when the level changes */
+static const GenAppUsabilityTuple levelTable[] = {
+    UT_RESTART(@WriteSearchReplaceControl),
+    UT_RESTART(@WriteSpellControl),
+    UT_RESTART(@SpellTools),
+    UT_RESTART(@SearchReplaceTools),
+    UT_RECALC(@WriteViewControl),
+    UT_RECALC(@WriteDisplayControl),
+    UT_RECALC(@WriteGrObjToolControl),
+    UT_RECALC_END(@WriteDocumentControl)
+};
+
+/***********************************************************************
+ *		Reparenting
+ ***********************************************************************/
+
+/* MSG_GEN_FIND_CHILD's "not a child" */
+#define NOT_A_CHILD	0xffff
+
+/*
+ * ReparentFontPointSizeMenus: the font and point size controls go to
+ * the character menu when it comes (charMenuOn), else to the hidden
+ * dialog; nothing if they are there already.  (Done by hand: the
+ * automatic unreparenting would put them under the wrong parent, while
+ * the styles menu must be unreparented automatically.)
+ */
+static void
+ReparentFontPointSizeMenus(Boolean charMenuOn)
+{
+    optr current = charMenuOn ? @HiddenDialog : @CharacterMenu;
+    optr newParent;
+
+    if (@call current::MSG_GEN_FIND_CHILD(@WriteFontControl) == NOT_A_CHILD)
+	return;
+
+    /* not usable before they are removed */
+    @send WriteFontControl::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @send WritePointSizeControl::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @send current::MSG_GEN_REMOVE_CHILD(@WriteFontControl, CCF_MARK_DIRTY);
+    @send current::MSG_GEN_REMOVE_CHILD(@WritePointSizeControl,
+					CCF_MARK_DIRTY);
+
+    /* first the point size, then the font before it */
+    newParent = (current == @CharacterMenu) ? @HiddenDialog : @CharacterMenu;
+    @send newParent::MSG_GEN_ADD_CHILD(@WritePointSizeControl, CCO_FIRST);
+    @send newParent::MSG_GEN_ADD_CHILD(@WriteFontControl, CCO_FIRST);
+    @send WriteFontControl::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @send WritePointSizeControl::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*
+ * WriteApplicationUpdateAppFeatures: the usability updated by the
+ * general routine with our tables (the character menu the reparent
+ * object, the unreparenting automatic), the font and point size
+ * controls reparented by hand first if the character menu changes;
+ * changingLevels set meanwhile.
+ */
+@extern method WriteApplicationClass, MSG_GEN_APPLICATION_UPDATE_APP_FEATURES
+{
+    (void) pself;
+    (void) levelTable;
+    (void) tableLength;
+    (void) table;
+    (void) reparentObject;
+    (void) unReparentObject;
+    changingLevels = TRUE;
+    if (featuresChanged & WF_CHARACTER_MENU)
+	ReparentFontPointSizeMenus((featuresOn & WF_CHARACTER_MENU) != 0);
+    @call oself::MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE(
+		NullOptr, @CharacterMenu,
+		(GenAppUsabilityTuple *) levelTable,
+		USABILITY_TABLE_LENGTH, (void *) usabilityTable,
+		appOpeningFlag, oldLevel, level, featuresChanged, featuresOn);
+    changingLevels = FALSE;
+}
+
+/* ReparentGrObjTools: where the drawing tools go */
+#define REPARENT_STYLE_BAR	0
+#define REPARENT_DRAWING_TOOLS	1
+
+/*
+ * ReparentGrObjTools: the drawing tools (the GrObjToolControl's bar)
+ * into the style bar (REPARENT_STYLE_BAR: the drawing tools dismissed)
+ * or to the left of the document under GrObjToolsToolbar
+ * (REPARENT_DRAWING_TOOLS); nothing if they are there already.
+ */
+static void
+ReparentGrObjTools(word where)
+{
+    optr current = (where == REPARENT_STYLE_BAR) ? @GrObjToolsToolbar :
+						    @StyleToolbar;
+    optr newParent;
+
+    if (@call current::MSG_GEN_FIND_CHILD(@GrObjDrawingTools) ==
+	NOT_A_CHILD)
+	return;
+
+    /* not usable before it is removed */
+    @send GrObjDrawingTools::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @send current::MSG_GEN_REMOVE_CHILD(@GrObjDrawingTools, CCF_MARK_DIRTY);
+    newParent = (current == @StyleToolbar) ? @GrObjToolsToolbar :
+					      @StyleToolbar;
+    @send newParent::MSG_GEN_ADD_CHILD(@GrObjDrawingTools, CCO_LAST);
+    @send GrObjDrawingTools::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*
+ * UpdateRulerVisibility: the horizontal ruler from the beginning level
+ * on, no rulers at the introductory level.
+ */
+static void
+UpdateRulerVisibility(UIInterfaceLevel level)
+{
+    @send WriteRulerShowControl::MSG_RSCC_CHANGE_STATE(
+	(level <= UIIL_INTRODUCTORY) ? 0 : RSCA_SHOW_HORIZONTAL, 0, 0);
+}
+
+/***********************************************************************
+ *		User levels and fine tuning
+ ***********************************************************************/
+
+/*
+ * WriteApplicationSetUserLevel: the features set, and the level of the
+ * table entry with exactly these features, else of the entry closest in
+ * bits (the later one on a tie); the rulers and the drawing tools'
+ * place follow the level.  Unless attaching, the bars of the entry are
+ * set and the options saved.
+ */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_SET_USER_LEVEL
+{
+    WriteFeatures features = (WriteFeatures) selection;
+    word i, bits, n, best = 16, bestEntry = 0;
+    UIInterfaceLevel level = UIIL_INTRODUCTORY;
+    UIInterfaceLevel bestLevel = UIIL_INTRODUCTORY;
+    Boolean exact = FALSE;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    for (i = 0; i < NUM_SETTINGS; i++, level++) {
+	if (features == settingsTable[i].STE_features) {
+	    exact = TRUE;
+	    break;
+	}
+	bits = features ^ settingsTable[i].STE_features;
+	for (n = 0; bits; bits >>= 1)
+	    n += bits & 1;
+	if (n <= best) {
+	    best = n;
+	    bestLevel = level;
+	    bestEntry = i;
+	}
+    }
+    if (!exact) {
+	level = bestLevel;
+	i = bestEntry;
+    }
+
+    @call oself::MSG_GEN_APPLICATION_SET_APP_FEATURES(features);
+    @call oself::MSG_GEN_APPLICATION_SET_APP_LEVEL(level);
+    UpdateRulerVisibility(level);
+
+    /* the drawing tools: in the style bar up to the beginning level, on
+     * the left of the document above it (the 2<->3 level change) */
+    ReparentGrObjTools((level <= UIIL_BEGINNING) ? REPARENT_STYLE_BAR :
+						   REPARENT_DRAWING_TOOLS);
+
+    /* attaching: the tool bars stay as the user set them */
+    if (ATTACHING(oself))
+	return;
+    SetBarState(settingsTable[i].STE_showBars);
+    @call oself::MSG_META_SAVE_OPTIONS();
+}
+
+/*
+ * WriteApplicationSetTemplateUserLevel: the features of the level set as
+ * the user level, and the level list shows them.
+ */
+@extern method WriteApplicationClass,
+	MSG_GEN_APPLICATION_SET_TEMPLATE_USER_LEVEL
+{
+    WriteFeatures features;
+
+    (void) pself;
+    if (level == UIIL_INTRODUCTORY)
+	features = INTRODUCTORY_FEATURES;
+    else if (level == UIIL_BEGINNING)
+	features = BEGINNING_FEATURES;
+    else if (level == UIIL_INTERMEDIATE)
+	features = INTERMEDIATE_FEATURES;
+    else
+	features = ADVANCED_FEATURES;
+    @call oself::MSG_WRITE_APPLICATION_SET_USER_LEVEL(features, 1, 0);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(features,
+								 FALSE);
+}
+
+/* WriteApplicationChangeUserLevel: the user level dialog applied */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_CHANGE_USER_LEVEL
+{
+    (void) pself;
+    (void) oself;
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+}
+
+/*
+ * WriteApplicationCancelUserLevel: the level list back at the features
+ * and the dialog dismissed
+ */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_CANCEL_USER_LEVEL
+{
+    (void) oself;
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+					pself->GAI_appFeatures, FALSE);
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/*
+ * WriteApplicationQueryResetOptions: the options reset if the user says
+ * yes
+ */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_QUERY_RESET_OPTIONS
+{
+    (void) pself;
+    if (UserStandardDialogOptr((char *) 0, (void *) 0, NullOptr, NullOptr,
+			       @ResetOptionsQueryString,
+			       (CustomDialogBoxFlags)
+			       ((CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				(GIT_AFFIRMATION <<
+				 CDBF_INTERACTION_TYPE_OFFSET))) == IC_YES)
+	@call oself::MSG_META_RESET_OPTIONS();
+}
+
+/*
+ * WriteApplicationInitiateFineTune: the features list set from the level
+ * list and the fine tune dialog brought up
+ */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_INITIATE_FINE_TUNE
+{
+    word features;
+
+    (void) pself;
+    (void) oself;
+    features = @call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send FeaturesList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(features, 0);
+    @send FineTuneDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * WriteApplicationFineTune: the fine tuned features into the level list
+ * (modified); the options saved unless attaching.
+ */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_FINE_TUNE
+{
+    word features;
+
+    (void) pself;
+    features =
+	@call FeaturesList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(features,
+								 FALSE);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    if (!ATTACHING(oself))
+	@call oself::MSG_META_SAVE_OPTIONS();
+}

@@ -4,7 +4,8 @@
 #
 #   geos_uic(<name> <file.ui> [PROLOG <file.goh>...] [RESOURCES <name>...]
 #            [INCLUDES <dir>...] [DEFINITIONS <def>...]
-#            [DEPENDS <target or file>...] [OMIT_VARDATA <name>...])
+#            [DEPENDS <target or file>...] [OMIT_VARDATA <name>...]
+#            [HEADERS <resource>:<type>[=<init>]...])
 #
 # Makes, in ${CMAKE_CURRENT_BINARY_DIR}/uic:
 #   <name>.goc	the goc source, a file of the geode: add ${<name>_UI_GOC}
@@ -23,12 +24,15 @@
 # does not write (uic -N): goc takes no vardata of another class on an
 # object, as a specific UI's on a generic one; the code adds it.  As
 # <class>:<vardata> or <object>:<vardata> (that object only).
+# HEADERS: a resource whose block header is a structure of its own
+# (goc's @header; uic -H): <init> the fields after the LMem or object
+# block header (else 0), as an asm .rdef user wrote them after uic's.
 include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/GeosHostTools.cmake)
 
 function(geos_uic name ui_file)
   cmake_parse_arguments(PARSE_ARGV 2 U "" ""
-                        "PROLOG;RESOURCES;INCLUDES;DEFINITIONS;DEPENDS;OMIT_VARDATA")
+                        "PROLOG;RESOURCES;INCLUDES;DEFINITIONS;DEPENDS;OMIT_VARDATA;HEADERS")
   get_filename_component(ui_file ${ui_file} ABSOLUTE)
   get_filename_component(ui_dir ${ui_file} DIRECTORY)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/uic)
@@ -49,6 +53,9 @@ function(geos_uic name ui_file)
   endforeach()
   foreach(v IN LISTS U_OMIT_VARDATA)
     list(APPEND args -N ${v})
+  endforeach()
+  foreach(h IN LISTS U_HEADERS)
+    list(APPEND args -H ${h})
   endforeach()
   set(prologs)
   foreach(p IN LISTS U_PROLOG)

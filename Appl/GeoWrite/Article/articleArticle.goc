@@ -1,0 +1,229 @@
+/*
+ * articleArticle.goc -- after articleArticle.asm: WriteArticleClass, the
+ * text of an article: its regions (append, last, current), attribute
+ * token substitution, search and spell, cross-section replace.
+ *
+ * An article is a VisLargeText whose vis parent is the document's
+ * content (set by MSG_WRITE_ARTICLE_SET_VIS_PARENT, a one-way link); it
+ * runs on the process thread like the document.  The asm's VisCallParent
+ * is an @call to VisFindParent (nothing without a parent, as the
+ * kernel's VisCallParent, whose reply is zeroed).
+ *
+ * Not ported: WriteArticleSelectAll (ifdef GPC, off).  Port32/ABI.md
+ * 13bt (GeoDraw, the model).
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/***********************************************************************
+ *		Helpers
+ ***********************************************************************/
+
+/*
+ * GetRegionPos: the position of a region of the article (its element of
+ * ArticleRegionArray, in the article's own block): *x the low word of
+ * the x position, *y the y position
+ */
+static void
+GetRegionPos(optr oself, word region, word *x, dword *y)
+{
+    VisLargeTextRegionArrayElement *e;
+
+    e = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(oself),
+					OptrToChunk(@ArticleRegionArray)),
+			       region, NULL);
+    *x = (word) e->VLTRAE_spatialPosition.PD_x;
+    *y = (dword) e->VLTRAE_spatialPosition.PD_y;
+}
+
+/*
+ * ToAttrMgrCommon: the recorded event (for the attribute manager) sent
+ * to the target through the vis parent (the asm's ToAttrMgrCommon, which
+ * recorded it itself)
+ */
+static void
+ToAttrMgrCommon(optr oself, EventHandle event)
+{
+    optr parent = VisFindParent(oself);
+
+    if (parent)
+	@call parent::MSG_META_SEND_CLASSED_EVENT(event,
+						  (TravelOption) TO_TARGET);
+}
+
+/*
+ * AppendDeleteCommon: the document told to append pages for the region
+ * (MSG_WRITE_DOCUMENT_APPEND_PAGES_VIA_POSITION) or to delete the pages
+ * after it (MSG_WRITE_DOCUMENT_DELETE_PAGES_AFTER_POSITION), with the
+ * article suspended meanwhile; the suspend data is cleared before the
+ * unsuspend, so that the suspend/unsuspend of the region changes has no
+ * ill effects.  (_REGION_LIMIT, off: the append's carry ends it early.)
+ */
+static void
+AppendDeleteCommon(optr oself, word region, Boolean append)
+{
+    optr parent;
+    word x;
+    dword y;
+    VisTextSuspendData *vtsd;
+
+    /* first suspend ourselves (so that the suspend/unsuspend from
+     * inserting regions has no ill effects) */
+    @call oself::MSG_META_SUSPEND();
+
+    /* now the pages added or deleted */
+    GetRegionPos(oself, region, &x, &y);
+    parent = VisFindParent(oself);
+    if (parent) {
+	if (append)
+	    @call parent::MSG_WRITE_DOCUMENT_APPEND_PAGES_VIA_POSITION(x, y);
+	else
+	    @call parent::MSG_WRITE_DOCUMENT_DELETE_PAGES_AFTER_POSITION(x,
+									  y);
+    }
+
+    /* now nuke the suspend data, so the MSG_META_UNSUSPEND won't do
+     * anything.  Port32: nothing to clear without it (the asm: EC
+     * error, non-EC wrote through a garbage pointer). */
+    vtsd = ObjVarFindData(oself, ATTR_VIS_TEXT_SUSPEND_DATA);
+    EC_ERROR_IF(!vtsd, -1);
+    if (vtsd) {
+	vtsd->VTSD_recalcRange.VTR_start = 0;
+	vtsd->VTSD_recalcRange.VTR_end = 0;
+	vtsd->VTSD_showSelectionPos = 0xffffffff;
+	vtsd->VTSD_notifications = 0;
+	vtsd->VTSD_needsRecalc = 0;
+    }
+
+    @call oself::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		WriteArticleClass
+ ***********************************************************************/
+
+/*
+ * WriteArticleCurrentRegionChanged: the document's position (rulers,
+ * page) set to the region's
+ */
+@extern method WriteArticleClass, MSG_VIS_LARGE_TEXT_CURRENT_REGION_CHANGED
+{
+    optr parent;
+    word x;
+    dword y;
+
+    (void) pself;
+    GetRegionPos(oself, region, &x, &y);
+    parent = VisFindParent(oself);
+    if (parent)
+	@call parent::MSG_WRITE_DOCUMENT_SET_POSITION_ABS(x, y);
+}
+
+/*
+ * WriteArticleRegionIsLast: the region is the last one: the pages after
+ * it deleted (not in draft mode)
+ */
+@extern method WriteArticleClass, MSG_VIS_LARGE_TEXT_REGION_IS_LAST
+{
+    /* in draft mode we want to bail completely and not delete regions */
+    if (pself->VLTI_displayMode >= VLTDM_DRAFT_WITH_STYLES)
+	return;
+    AppendDeleteCommon(oself, region, FALSE);
+}
+
+/*
+ * WriteArticleAppendRegion: another region after the region: the
+ * document appends pages (the asm returned the carry clear)
+ */
+@extern method WriteArticleClass, MSG_VIS_LARGE_TEXT_APPEND_REGION
+{
+    (void) pself;
+    AppendDeleteCommon(oself, region, TRUE);
+}
+
+/*
+ * WriteArticleSubstAttrToken: not yet relayed: to the attribute manager,
+ * which relays it to all text objects sharing the attribute arrays;
+ * relayed: the superclass
+ */
+@extern method WriteArticleClass, MSG_VIS_TEXT_SUBST_ATTR_TOKEN
+{
+    VisTextSubstAttrTokenParams params;
+
+    (void) pself;
+    if (relayed) {
+	@callsuper();
+	return;
+    }
+
+    /* send to attribute manager to take care of (the event carries a
+     * copy of the parameters, MF_STACK) */
+    params.VTSATP_recalcFlag = recalcFlag;
+    params.VTSATP_relayedToLikeTextObjects = relayed;
+    params.VTSATP_updateRefFlag = updateRefFlag;
+    params.VTSATP_runOffset = runOffset;
+    params.VTSATP_newToken = newToken;
+    params.VTSATP_oldToken = oldToken;
+    ToAttrMgrCommon(oself,
+	@record GrObjAttributeManagerClass::MSG_GOAM_SUBST_TEXT_ATTR_TOKEN(
+								&params));
+}
+
+/*
+ * WriteArticleRecalcForAttrChange: not yet relayed: to the attribute
+ * manager (which relays it to all like text objects); relayed: the
+ * superclass
+ */
+@extern method WriteArticleClass, MSG_VIS_TEXT_RECALC_FOR_ATTR_CHANGE
+{
+    (void) pself;
+    if (relayed) {
+	@callsuper();
+	return;
+    }
+    /* (the asm passed its cx, zero) */
+    ToAttrMgrCommon(oself,
+	@record GrObjAttributeManagerClass::
+		MSG_GOAM_RECALC_FOR_TEXT_ATTR_CHANGE(relayed));
+}
+
+/*
+ * WriteArticleGetObjectForSearchSpell: the document (vis parent) knows
+ * the next object for search/spell
+ */
+@extern method WriteArticleClass, MSG_META_GET_OBJECT_FOR_SEARCH_SPELL
+{
+    optr parent = VisFindParent(oself);
+
+    (void) pself;
+    if (!parent)
+	return 0;
+    return @call parent::MSG_META_GET_OBJECT_FOR_SEARCH_SPELL(option,
+							      curObject);
+}
+
+/*
+ * WriteArticleSetVisParent: the vis parent (the content) set as the
+ * one-way parent link
+ */
+@extern method WriteArticleClass, MSG_WRITE_ARTICLE_SET_VIS_PARENT
+{
+    pself->VI_link.LP_next = parent | LP_IS_PARENT;
+}
+
+/* WriteArticleDisplayObjectForSearchSpell: the article made editable */
+@extern method WriteArticleClass, MSG_META_DISPLAY_OBJECT_FOR_SEARCH_SPELL
+{
+    (void) pself;
+    MakeContentEditable(oself);
+}
+
+/*
+ * WriteArticleCrossSectionReplaceAborted: a replace across sections was
+ * refused: the user told
+ */
+@extern method WriteArticleClass, MSG_VIS_TEXT_CROSS_SECTION_REPLACE_ABORTED
+{
+    (void) pself;
+    DisplayError(@CrossSectionReplaceAbortedString);
+}

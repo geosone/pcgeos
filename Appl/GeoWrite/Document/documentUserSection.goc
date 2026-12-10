@@ -1,0 +1,294 @@
+/*
+ * documentUserSection.goc -- after documentUserSection.asm:
+ * WriteDocumentClass: the user's section operations (the section list,
+ * insert, append, delete, rename) and the title page.  Port32/ABI.md 13bt
+ * (GeoDraw, the model).
+ *
+ * The dialogs' lists and texts run on the UI thread, the document on
+ * the process thread: what the asm called with MF_CALL is @call'ed
+ * (pointer parameters always), the rest sent.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's chunks (documentData.goc, MapBlockTemp) */
+@extern chunk SectionArray;
+
+#define MAP_SECTIONS(map) \
+	ConstructOptr((map)->MBH_meta.LMBH_handle, OptrToChunk(@SectionArray))
+
+/* chunkarr.def's EA_FREE_ELEMENT (the high byte of a free element's
+ * reference count), which the C headers lack */
+#ifndef EA_FREE_ELEMENT
+#define EA_FREE_ELEMENT		0xff
+#endif
+
+/*
+ * The name of a section (the section array's element section) and its
+ * length (bytes): after the element's data (NAH_dataSize).
+ */
+static char *
+SectionName(optr sections, word section, word *length)
+{
+    byte *element;
+    word size, offset;
+
+    element = ChunkArrayElementToPtr(sections, section, &size);
+    EC_ERROR_IF(((NameArrayElement *) element)->NAE_meta.REH_refCount.WAAH_high
+		== EA_FREE_ELEMENT, BAD_SECTION_NUMBER);
+    offset = ((NameArrayHeader *) LMemDeref(sections))->NAH_dataSize +
+	sizeof(NameArrayElement);
+    *length = size - offset;
+    return (char *) element + offset;
+}
+
+/***********************************************************************
+ *		WriteDocumentInitSectionList
+ ***********************************************************************
+ * A section list told the number of sections, the current one selected
+ * and its status sent.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_INIT_SECTION_LIST
+{
+    word current = pself->WDI_currentSection;
+    MapBlockHeader *map;
+    word count;
+
+    map = LockMapBlock(oself);
+    count = ElementArrayGetUsedCount(MAP_SECTIONS(map), 0, NULL);
+    WriteVMUnlock(map);
+
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(current, FALSE);
+    @send list::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+/***********************************************************************
+ *		WriteDocumentQuerySectionList
+ ***********************************************************************
+ * A section list's moniker: the section's name.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_QUERY_SECTION_LIST
+{
+    MapBlockHeader *map;
+    char *name;
+    word length;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    name = SectionName(MAP_SECTIONS(map), item, &length);
+    /* (the asm left the height and width of the frame unset; text
+     * monikers do not read them) */
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER(item, 0, 0, 0,
+				length, VMDT_TEXT, VMST_FPTR,
+				(VisMonikerSource) (uintptr_t) name);
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		WriteDocumentInsertSection
+ ***********************************************************************
+ * A section inserted before the one selected in InsertSectionList, its
+ * name from InsertSectionText (an error if it exists).
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_INSERT_SECTION
+{
+    word section;
+
+    (void) pself;
+    section = @call InsertSectionList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (InsertOrAppendSection(oself, section, @InsertSectionText, NullOptr,
+			      FALSE))
+	DisplayError(@SectionSameNameString);
+}
+
+/***********************************************************************
+ *		WriteDocumentAppendSection
+ ***********************************************************************
+ * A section appended after the one selected in AppendSectionList, its
+ * name from AppendSectionText (an error if it exists).
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_APPEND_SECTION
+{
+    word section;
+
+    (void) pself;
+    section = @call AppendSectionList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (InsertOrAppendSection(oself, section, @AppendSectionText, NullOptr,
+			      TRUE))
+	DisplayError(@SectionSameNameString);
+}
+
+/***********************************************************************
+ *		WriteDocumentCreateTitlePage
+ ***********************************************************************
+ * A title page (a section before the first) created after the user's
+ * confirmation, then shown.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_CREATE_TITLE_PAGE
+{
+    MapBlockHeader *map;
+    Boolean exists;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    exists = DoesTitlePageExist(map);
+    WriteVMUnlock(map);
+    if (exists)
+	return;
+
+    if (ConfirmIfNeeded(@CreateTitlePageString) != IC_YES)
+	return;
+
+    (void) InsertOrAppendSection(oself, 0, NullOptr, @TitlePageSectionName,
+				 FALSE);
+    @send, forceQueue oself::MSG_WRITE_DOCUMENT_GOTO_TITLE_PAGE();
+}
+
+/***********************************************************************
+ *		WriteDocumentDeleteTitlePage
+ ***********************************************************************
+ * The title page (section 0) deleted after the user's confirmation.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_DELETE_TITLE_PAGE
+{
+    MapBlockHeader *map;
+    Boolean exists;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    exists = DoesTitlePageExist(map);
+    WriteVMUnlock(map);
+    if (!exists)
+	return;
+
+    if (ConfirmIfNeeded(@DeleteTitlePageString) != IC_YES)
+	return;
+
+    (void) DeleteSection(oself, 0);
+}
+
+/***********************************************************************
+ *		WriteDocumentGotoTitlePage
+ ***********************************************************************
+ * The start of the first article (the title page) selected and shown.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_GOTO_TITLE_PAGE
+{
+    MapBlockHeader *map;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    if (DoesTitlePageExist(map)) {
+	SendToFirstArticle(oself, map,
+			   @record null::MSG_VIS_TEXT_SELECT_START());
+	SendToFirstArticle(oself, map,
+			   @record null::MSG_VIS_TEXT_SHOW_POSITION(0));
+    }
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		WriteDocumentUpdateRenameSection
+ ***********************************************************************
+ * The rename dialog's text set to the name of the section selected in
+ * RenameSectionList, all of it selected.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_UPDATE_RENAME_SECTION
+{
+    MapBlockHeader *map;
+    char *name;
+    word length;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == GIGS_NONE)
+	return;
+
+    IgnoreUndoAndFlush();
+    map = LockMapBlock(oself);
+    name = SectionName(MAP_SECTIONS(map), selection, &length);
+    @call RenameSectionText::MSG_VIS_TEXT_REPLACE_ALL_PTR(name, length);
+    @send RenameSectionText::MSG_VIS_TEXT_SELECT_ALL();
+    WriteVMUnlock(map);
+    AcceptUndo();
+}
+
+/***********************************************************************
+ *		WriteDocumentDeleteSection
+ ***********************************************************************
+ * The section selected in DeleteSectionList deleted.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_DELETE_SECTION
+{
+    word section;
+
+    (void) pself;
+    section = @call DeleteSectionList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    (void) DeleteSection(oself, section);
+}
+
+/***********************************************************************
+ *		WriteDocumentRenameSection
+ ***********************************************************************
+ * The section selected in RenameSectionList renamed to the text of
+ * RenameSectionText (an error if the name exists); the titles of its
+ * open master page displays updated, the document redrawn (section
+ * names may be shown).
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_RENAME_SECTION
+{
+    /* (the asm's buffer had MAX_SECTION_NAME_SIZE characters; one more
+     * here for the null that MSG_VIS_TEXT_GET_ALL_PTR adds) */
+    char sectionName[MAX_SECTION_NAME_SIZE + 1];
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+    MemHandle display, content;
+    word sectionNum, length, size, offset, i, count;
+    optr sections;
+    Boolean error;
+
+    (void) pself;
+
+    /* the name and its length */
+    sectionNum = @call RenameSectionList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    length = @call RenameSectionText::MSG_VIS_TEXT_GET_ALL_PTR(sectionName);
+    if (length == 0 || sectionNum == GIGS_NONE)
+	return;
+
+    map = LockMapBlock(oself);
+    sections = MAP_SECTIONS(map);
+
+    /* a section of this name already: an error */
+    if (NameArrayFind(sections, sectionName, length, NULL) !=
+	CA_NULL_ELEMENT) {
+	DisplayError(@SectionSameNameString);
+	error = TRUE;
+    } else {
+	NameArrayChangeName(sections, sectionNum, sectionName, length);
+	error = FALSE;
+    }
+    map = MemDeref(OptrToHandle(sections));
+    WriteVMDirty(map);
+    WriteVMUnlock(map);
+    if (error)
+	return;
+
+    /* the titles of the section's open master page displays */
+    map = LockMapBlock(oself);
+    section = SectionArrayEToP(map, sectionNum, &size);
+    count = section->SAE_numMasterPages;
+    for (i = 0; i < count; i++) {
+	section = SectionArrayEToP(map, sectionNum, &size);
+	if (FindOpenMasterPage(oself, section->SAE_masterPages[i], &display,
+			       &content, &offset))
+	    SetMPDisplayName(oself, sectionNum, i, display, map);
+    }
+    SendNotification(oself, map, NF_SECTION);
+    WriteVMUnlock(map);
+
+    /* redrawn in case section names are shown */
+    @call oself::MSG_VIS_INVALIDATE();
+}

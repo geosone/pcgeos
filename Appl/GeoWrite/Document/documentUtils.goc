@@ -1,0 +1,446 @@
+/*
+ * documentUtils.goc -- after documentUtils.asm: the document's utilities:
+ * creating and moving grobj objects, duplicating blocks into the file,
+ * the dialogs, busy and undo, the map block, VM and memory blocks,
+ * the section array.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * The asm's ObjMessage wrappers (DP_ObjMessageNoFlags,
+ * DP_ObjMessageFixupDS, DPS_ObjMessageNoFlags, DC_ObjMessageFixup,
+ * DC_ObjMessageNoFlags, DC_ObjMessage, DS_ObjMessageNoFlags) are plain
+ * @send/@call in C; VMUnlockDS/ES and VMDirtyDS/ES are the macros
+ * WriteVMUnlock/WriteVMDirty (writeProto.goh); WriteGetDGroupDS/ES have
+ * no C (the variables are C globals).  The XIP variant of ComplexQuery
+ * (_FXIP) is not built; the copy of the trigger table it made is done
+ * here for another reason (see ComplexQuery).
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's section array (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+
+/***********************************************************************
+ *		CreateGrObj
+ ***********************************************************************
+ * A grobj object of class oclass at (left, top) with the size, made by
+ * body: initialized, given the line and area attributes of graphicStyle
+ * and (unless textStyle is CA_NULL_ELEMENT) the character and paragraph
+ * attributes of textStyle for all its text, the locks, made valid and
+ * added at the end of the body's draw list.  The attribute tokens come
+ * from the document (MSG_WRITE_DOCUMENT_GET_*_TOKENS_FOR_STYLE, called
+ * up the vis tree from the body: queryUpwardToDoc).
+ */
+optr
+CreateGrObj(word left, dword top, word width, word height, optr body,
+	    ClassStruct *oclass, word graphicStyle, word textStyle,
+	    GrObjLocks locks)
+{
+    GrObjInitializeData createData;
+    word lineAttr, areaAttr, charAttr = 0, paraAttr = 0;
+    EventHandle event;
+    optr obj;
+
+    /* the frame for MSG_GO_INITIALIZE */
+    createData.GOID_position.PDF_x.DWF_int = (sdword) left;
+    createData.GOID_position.PDF_x.DWF_frac = 0;
+    createData.GOID_position.PDF_y.DWF_int = (sdword) top;
+    createData.GOID_position.PDF_y.DWF_frac = 0;
+    createData.GOID_width.WWF_int = width;
+    createData.GOID_width.WWF_frac = 0;
+    createData.GOID_height.WWF_int = height;
+    createData.GOID_height.WWF_frac = 0;
+
+    /* the attributes of the styles (queryUpwardToDoc) */
+    event = @record GenDocumentClass::
+	MSG_WRITE_DOCUMENT_GET_GRAPHIC_TOKENS_FOR_STYLE(graphicStyle,
+							&lineAttr, &areaAttr);
+    @call body::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+
+    if (textStyle != CA_NULL_ELEMENT) {
+	event = @record GenDocumentClass::
+	    MSG_WRITE_DOCUMENT_GET_TEXT_TOKENS_FOR_STYLE(textStyle,
+							 &charAttr,
+							 &paraAttr);
+	@call body::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+    }
+
+    /* the object, in a block the body manages */
+    obj = @call body::MSG_GB_INSTANTIATE_GROBJ(oclass);
+
+    /* its instance data and attributes */
+    @send obj::MSG_GO_INITIALIZE(&createData);
+    @send obj::MSG_GO_SET_GROBJ_LINE_TOKEN(lineAttr);
+    @send obj::MSG_GO_SET_GROBJ_AREA_TOKEN(areaAttr);
+
+    if (textStyle != CA_NULL_ELEMENT) {
+	/* to the text object (sendClassedStackEventToText: a classed
+	 * event to VisTextClass, TO_SELF of the new object, which hands
+	 * it to its ward) */
+	event = @record VisTextClass::MSG_VIS_TEXT_SET_CHAR_ATTR_BY_TOKEN(
+					charAttr, TEXT_ADDRESS_PAST_END, 0);
+	@send obj::MSG_META_SEND_CLASSED_EVENT(event, TO_SELF);
+	event = @record VisTextClass::MSG_VIS_TEXT_SET_PARA_ATTR_BY_TOKEN(
+					paraAttr, TEXT_ADDRESS_PAST_END, 0);
+	@send obj::MSG_META_SEND_CLASSED_EVENT(event, TO_SELF);
+
+	/* more for text objects: the desired heights enforced (the asm
+	 * reset "not mask TextGuardianFlags", the bits outside the
+	 * record's five: nothing) */
+	@send obj::MSG_TG_SET_TEXT_GUARDIAN_FLAGS(
+			TGF_ENFORCE_DESIRED_MIN_HEIGHT |
+			TGF_ENFORCE_DESIRED_MAX_HEIGHT,
+			(TextGuardianFlags) ~0x1f);
+	@send obj::MSG_TG_CALC_DESIRED_MIN_HEIGHT();
+	@send obj::MSG_TG_CALC_DESIRED_MAX_HEIGHT();
+    }
+
+    (void) @call obj::MSG_GO_CHANGE_LOCKS(locks, 0);
+    @send obj::MSG_GO_NOTIFY_GROBJ_VALID();
+
+    /* added at the end of the draw list */
+    @send body::MSG_GB_ADD_GROBJ(obj,
+				 GOBAGOR_LAST | GOBAGOF_DRAW_LIST_POSITION);
+    return obj;
+}
+
+/***********************************************************************
+ *		MoveGrObj
+ ***********************************************************************
+ * The object moved to (left, top) and given the size.
+ */
+void
+MoveGrObj(optr grobj, word left, dword top, word width, word height)
+{
+    PointDWFixed positionData;
+    PointWWFixed sizeData;
+
+    positionData.PDF_x.DWF_int = (sdword) left;
+    positionData.PDF_x.DWF_frac = 0;
+    positionData.PDF_y.DWF_int = (sdword) top;
+    positionData.PDF_y.DWF_frac = 0;
+
+    sizeData.PF_x.WWF_int = width;
+    sizeData.PF_x.WWF_frac = 0;
+    sizeData.PF_y.WWF_int = height;
+    sizeData.PF_y.WWF_frac = 0;
+
+    @send grobj::MSG_GO_SET_POSITION(&positionData);
+    @send grobj::MSG_GO_SET_SIZE(&sizeData);
+}
+
+/***********************************************************************
+ *		DuplicateAndAttachData, DuplicateAndAttachObj
+ ***********************************************************************
+ * A copy of the block attached to the document's VM file (one routine
+ * for data blocks, the other for object blocks); returns the VM block,
+ * *mem the memory handle.
+ */
+
+/* the copy attached to the file (AttachCommon) */
+static word
+AttachCommon(optr doc, MemHandle mem)
+{
+    return VMAttach(GetFileHandle(doc), 0, mem);
+}
+
+word
+DuplicateAndAttachData(optr doc, MemHandle block, MemHandle *mem)
+{
+    AssertIsWriteDocument(doc);
+    *mem = GeodeDuplicateResource(block);
+    return AttachCommon(doc, *mem);
+}
+
+word
+DuplicateAndAttachObj(optr doc, MemHandle templateBlock, MemHandle *mem)
+{
+    word vmBlock;
+
+    AssertIsWriteDocument(doc);
+    /* owned by this geode, run by the template's thread (-1) */
+    *mem = ObjDuplicateResource(templateBlock, 0, (ThreadHandle) -1);
+    vmBlock = AttachCommon(doc, *mem);
+    /* the handle kept (the objects' optrs name it) */
+    VMPreserveBlocksHandle(GetFileHandle(doc), vmBlock);
+    return vmBlock;
+}
+
+/***********************************************************************
+ *		DoUserStandardDialog
+ ***********************************************************************
+ * A standard dialog with the string (of StringsUI) and the flags;
+ * returns the InteractionCommand.
+ */
+static word
+DoUserStandardDialog(optr string, CustomDialogBoxFlags flags)
+{
+    return UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr, string,
+				  flags);
+}
+
+/* CustomDialogBoxFlags <0, type, interaction, 0> */
+#define WRITE_CDBF(type, interaction) \
+	((CustomDialogBoxFlags) (((type) << CDBF_DIALOG_TYPE_OFFSET) | \
+				 ((interaction) << \
+				  CDBF_INTERACTION_TYPE_OFFSET)))
+
+/***********************************************************************
+ *		DisplayError, DisplayQuestion, DisplayWarning
+ ***********************************************************************
+ * An error, a question (IC_YES, IC_NO), a warning with the string.
+ */
+void
+DisplayError(optr string)
+{
+    (void) DoUserStandardDialog(string,
+				WRITE_CDBF(CDT_ERROR, GIT_NOTIFICATION));
+}
+
+word
+DisplayQuestion(optr string)
+{
+    return DoUserStandardDialog(string,
+				WRITE_CDBF(CDT_QUESTION, GIT_AFFIRMATION));
+}
+
+word
+DisplayWarning(optr string)
+{
+    return DoUserStandardDialog(string,
+				WRITE_CDBF(CDT_WARNING, GIT_NOTIFICATION));
+}
+
+/***********************************************************************
+ *		ConfirmIfNeeded
+ ***********************************************************************
+ * A confirmation dialog if the user wants them (WMS_CONFIRM), else
+ * IC_YES at once.
+ */
+word
+ConfirmIfNeeded(optr string)
+{
+    if (!(miscSettings & WMS_CONFIRM))
+	return IC_YES;
+    return ComplexQuery(string, NULL,
+			WRITE_CDBF(CDT_NOTIFICATION, GIT_AFFIRMATION));
+}
+
+/***********************************************************************
+ *		ComplexQuery
+ ***********************************************************************
+ * A dialog with the string, the flags and, if table is not NULL, the
+ * response triggers of the table (one of the tables below); returns
+ * the InteractionCommand.
+ *
+ * The tables are static data, whose moniker optrs goc keeps unrelocated
+ * (ABI.md 6); the specific UI gives them to MSG_GEN_REPLACE_VIS_MONIKER_
+ * OPTR as they are.  So the table is copied (as the asm's XIP version
+ * copied it to the stack) and its monikers resolved in this geode.  All
+ * tables have three triggers.
+ */
+word
+ComplexQuery(optr string, const void *table, CustomDialogBoxFlags flags)
+{
+    StandardDialog3ResponseTriggerTable copy;
+
+    if (table == NULL)
+	return UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+				      string, flags);
+
+    copy = *(const StandardDialog3ResponseTriggerTable *) table;
+    copy.SD3RTT_trigger1.SDRTE_moniker =
+	GOCR_RESOLVE(copy.SD3RTT_trigger1.SDRTE_moniker);
+    copy.SD3RTT_trigger2.SDRTE_moniker =
+	GOCR_RESOLVE(copy.SD3RTT_trigger2.SDRTE_moniker);
+    copy.SD3RTT_trigger3.SDRTE_moniker =
+	GOCR_RESOLVE(copy.SD3RTT_trigger3.SDRTE_moniker);
+    return UserStandardDialogOptr(NULL, &copy, NullOptr, NullOptr, string,
+				  flags);
+}
+
+const StandardDialog3ResponseTriggerTable EditWhichMasterPageTable = {
+    3,
+    {@EditLeftMasterPageMoniker, IC_YES},
+    {@EditRightMasterPageMoniker, IC_NO},
+    {@CancelMoniker, IC_DISMISS}
+};
+
+const StandardDialog3ResponseTriggerTable DeleteGraphicsOnPageTable = {
+    3,
+    {@DeleteGraphicsMoniker, IC_YES},
+    {@MoveGraphicsMoniker, IC_NO},
+    {@CancelDeleteMoniker, IC_DISMISS}
+};
+
+const StandardDialog3ResponseTriggerTable PasteToWhereTable = {
+    3,
+    {@PasteGraphicMoniker, IC_YES},
+    {@PasteTextMoniker, IC_NO},
+    {@PasteCancelMoniker, IC_DISMISS}
+};
+
+const StandardDialog3ResponseTriggerTable EditHeaderTitlePageTable = {
+    3,
+    {@TitlePageMoniker, IC_YES},
+    {@MainSectionMoniker, IC_NO},
+    {@CancelMoniker, IC_DISMISS}
+};
+
+/***********************************************************************
+ *		MarkBusy, MarkNotBusy
+ ***********************************************************************
+ * The application marked busy / not busy (called: BusyCommon's
+ * UserCallApplication).
+ */
+void
+MarkBusy(void)
+{
+    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_MARK_BUSY();
+}
+
+void
+MarkNotBusy(void)
+{
+    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/***********************************************************************
+ *		IgnoreUndoAndFlush, IgnoreUndoNoFlush, AcceptUndo
+ ***********************************************************************
+ * The process starts ignoring undo actions (flushing them or not) /
+ * accepts them again (UndoCommon: sent to the process).
+ */
+static optr
+UndoProcess(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+void
+IgnoreUndoAndFlush(void)
+{
+    @send UndoProcess()::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(TRUE);
+}
+
+void
+IgnoreUndoNoFlush(void)
+{
+    @send UndoProcess()::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(FALSE);
+}
+
+void
+AcceptUndo(void)
+{
+    @send UndoProcess()::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
+}
+
+/***********************************************************************
+ *		GetAppFeatures
+ ***********************************************************************/
+WriteFeatures
+GetAppFeatures(void)
+{
+    AppFeaturesInfo afi;
+
+    afi = @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_GET_APP_FEATURES();
+    return (WriteFeatures) GET_APP_FEATURES(afi);
+}
+
+/***********************************************************************
+ *		GetFileHandle
+ ***********************************************************************
+ * The document's VM file (GDI_fileHandle).
+ */
+VMFileHandle
+GetFileHandle(optr doc)
+{
+    AssertIsWriteDocument(doc);
+    return ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_fileHandle;
+}
+
+/***********************************************************************
+ *		LockMapBlock (LockMapBlockDS, LockMapBlockES)
+ ***********************************************************************
+ * The document's map block, locked.
+ */
+MapBlockHeader *
+LockMapBlock(optr doc)
+{
+    VMFileHandle file;
+    MemHandle mem;
+
+    AssertIsWriteDocument(doc);
+    file = GetFileHandle(doc);
+    return (MapBlockHeader *) VMLock(file, VMGetMapBlock(file), &mem);
+}
+
+/***********************************************************************
+ *		MemBlockToVMBlock (MemBlockToVMBlockCX)
+ ***********************************************************************
+ * The VM block of a memory block of a VM file.
+ */
+word
+MemBlockToVMBlock(MemHandle mem)
+{
+    VMFileHandle file;
+
+    return VMMemBlockToVMBlock(mem, &file);
+}
+
+/***********************************************************************
+ *		VMBlockToMemBlockRef (VMBlockToMemBlockRefDS)
+ ***********************************************************************
+ * The memory block of a VM block of the file that owns ref (a block of
+ * that file).
+ */
+MemHandle
+VMBlockToMemBlockRef(MemHandle ref, word vmBlock)
+{
+    VMFileHandle file;
+
+    file = (VMFileHandle) MemGetInfo(ref, MGIT_OWNER_OR_VM_FILE_HANDLE);
+    return VMVMBlockToMemBlock(file, vmBlock);
+}
+
+/***********************************************************************
+ *		WriteVMBlockToMemBlock
+ ***********************************************************************
+ * The memory block of a VM block of the document's file.
+ */
+MemHandle
+WriteVMBlockToMemBlock(optr doc, word vmBlock)
+{
+    AssertIsWriteDocument(doc);
+    return VMVMBlockToMemBlock(GetFileHandle(doc), vmBlock);
+}
+
+/***********************************************************************
+ *		SectionArrayEToP (SectionArrayEToP_ES)
+ ***********************************************************************
+ * The section's element in the map block's SectionArray; *size its
+ * size (NULL: not wanted).
+ */
+SectionArrayElement *
+SectionArrayEToP(MapBlockHeader *map, word section, word *size)
+{
+    word dummy;
+
+    return (SectionArrayElement *) ChunkArrayElementToPtr(
+		ConstructOptr(map->MBH_meta.LMBH_handle,
+			      OptrToChunk(@SectionArray)),
+		section, size ? size : &dummy);
+}
+
+/***********************************************************************
+ *		AssertIsWriteDocument
+ ***********************************************************************
+ * Fatal (OBJECT_NOT_A_WRITE_DOCUMENT) unless doc is a WriteDocument.
+ */
+#if ERROR_CHECK
+void
+AssertIsWriteDocument(optr doc)
+{
+    if (!ObjIsObjectInClass(doc, &WriteDocumentClass))
+	FatalError(OBJECT_NOT_A_WRITE_DOCUMENT);
+}
+#endif

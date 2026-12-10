@@ -1,0 +1,232 @@
+/*
+ * documentSearchSp.goc -- after documentSearchSp.asm: WriteDocumentClass:
+ * search and spell across the text objects of the document: the
+ * articles, the main body's text objects, then those of each master
+ * page.  (The GPC parts, the search wrap check and the controllers
+ * WSpellControlClass and WSearchReplaceControlClass, are not built.)
+ * Port32/ABI.md 13bt (GeoDraw, the model).
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the section array of the map block (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+
+/* the document's vis children (the articles, then the main body), the
+ * asm's ObjCompFindChild with VI_link, Vis_offset, VCI_comp */
+#define DOC_VIS_MASTER	word_offsetof(VisBase, Vis_offset)
+#define DOC_VIS_COMP	word_offsetof(VisCompInstance, VCI_comp)
+#define DOC_VIS_LINK	word_offsetof(VisInstance, VI_link)
+
+/* isInClass: TRUE if obj is of class cls (asked of the object, which
+ * may be in another block; a null optr is of none) */
+static Boolean
+IsInClass(optr obj, ClassStruct *cls)
+{
+    return @call obj::MSG_META_IS_OBJECT_IN_CLASS(cls);
+}
+
+/*
+ * getGrObjObject: the object of type (GetSearchSpellObjectOption) in
+ * the body, the body asked as relayed; TRUE and *obj the object if it
+ * has one, else FALSE and *obj the body
+ */
+static Boolean
+GetGrObjObject(optr body, GetSearchSpellObjectOption type, optr *obj)
+{
+    optr o = @call body::MSG_META_GET_OBJECT_FOR_SEARCH_SPELL(
+				type | GSSOP_RELAYED_FLAG, body);
+
+    if (!OptrToHandle(o)) {
+	*obj = body;
+	return FALSE;
+    }
+    *obj = o;
+    return TRUE;
+}
+
+/*
+ * FindMasterCallback: the section with master page mpBlock (VM block):
+ * *index its number, *before / *after the master pages of the section
+ * before and after it.  FALSE if there is none.
+ */
+static Boolean
+FindMaster(MapBlockHeader *map, word mpBlock, word *index, word *before,
+	   word *after)
+{
+    optr sections = ConstructOptr(map->MBH_meta.LMBH_handle,
+				  OptrToChunk(@SectionArray));
+    word count = ChunkArrayGetCount(sections);
+    word i, n, size;
+
+    for (i = 0; i < count; i++) {
+	SectionArrayElement *s = ChunkArrayElementToPtr(sections, i, &size);
+
+	/* (the asm counted the low byte of SAE_numMasterPages down) */
+	for (n = 0; n < (byte) s->SAE_numMasterPages; n++) {
+	    if (s->SAE_masterPages[n] == mpBlock) {
+		*index = i;
+		*before = n;
+		*after = (byte) s->SAE_numMasterPages - n - 1;
+		return TRUE;
+	    }
+	}
+    }
+    return FALSE;
+}
+
+/*
+ * WriteDocumentGetObjectForSearchSpell: the object for search and spell
+ * relative to curObject (option: GetSearchSpellObjectOption), in this
+ * order: the articles, the main body's text objects, each master page's
+ * (by section); NullOptr if there is none.  The asm's jumps are the
+ * labels here.
+ */
+@extern method WriteDocumentClass, MSG_META_GET_OBJECT_FOR_SEARCH_SPELL
+{
+    MapBlockHeader *map;
+    optr sections, cur = curObject, body;
+    GetSearchSpellObjectOption type = option;
+    SectionArrayElement *section;
+    word sectionNum, before, after, mpBlock, child, size;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    sections = ConstructOptr(map->MBH_meta.LMBH_handle,
+			     OptrToChunk(@SectionArray));
+
+    /* the first object: the first article, our first vis child */
+    if (type == GSSOT_FIRST_OBJECT) {
+	cur = ((VisCompInstance *) ObjDerefVis(oself))->VCI_comp.CP_firstChild;
+	goto done;
+    }
+
+    /* the last object: the last text object of the last master page */
+    if (type == GSSOT_LAST_OBJECT) {
+	sectionNum = ChunkArrayGetCount(sections) - 1;
+	section = ChunkArrayElementToPtr(sections, sectionNum, &size);
+	goto lastMasterPageInSection;
+    }
+
+    /* the next or previous object: what is the current object? */
+    if (!IsInClass(cur, (ClassStruct *) &WriteArticleClass))
+	goto notArticle;
+
+treatAsArticle:
+    /* an article (or the main body): its child number */
+    child = ObjCompFindChildByOptr(oself, cur, DOC_VIS_MASTER, DOC_VIS_COMP,
+				   DOC_VIS_LINK);
+    if (type == GSSOT_NEXT_OBJECT) {
+	/* the next article or the main body (the first object in it) */
+	cur = ObjCompFindChildByNumber(oself, child + 1, DOC_VIS_MASTER,
+				       DOC_VIS_COMP, DOC_VIS_LINK);
+	if (IsInClass(cur, (ClassStruct *) &WriteArticleClass))
+	    goto done;
+	type = GSSOT_FIRST_OBJECT;
+	if (GetGrObjObject(cur, type, &cur))
+	    goto done;
+	goto firstMasterPage;
+    }
+    /* the previous article */
+    if (!child || child == (word) -1)
+	goto returnNone;
+    cur = ObjCompFindChildByNumber(oself, child - 1, DOC_VIS_MASTER,
+				   DOC_VIS_COMP, DOC_VIS_LINK);
+    goto done;
+
+notArticle:
+    /* a grobj text object: its body, asked as relayed */
+    {
+	optr found;
+
+	body = @call cur::MSG_VIS_FIND_PARENT();
+	found = @call body::MSG_META_GET_OBJECT_FOR_SEARCH_SPELL(
+				type | GSSOP_RELAYED_FLAG, cur);
+	cur = body;
+	if (OptrToHandle(found)) {
+	    cur = found;
+	    goto done;
+	}
+    }
+    /* the body needs help: NEXT becomes FIRST, PREV LAST */
+    type = (type == GSSOT_NEXT_OBJECT) ? GSSOT_FIRST_OBJECT :
+					 GSSOT_LAST_OBJECT;
+    if (IsInClass(cur, (ClassStruct *) &WriteMasterPageGrObjBodyClass))
+	goto masterPage;
+
+mainBodyCommon:
+    /* the main body: after it the first master page, before it the last
+     * article */
+    if (type == GSSOT_FIRST_OBJECT)
+	goto firstMasterPage;
+    type = GSSOT_PREV_OBJECT;
+    goto treatAsArticle;
+
+firstMasterPage:
+    section = ChunkArrayElementToPtr(sections, 0, &size);
+    mpBlock = section->SAE_masterPages[0];
+    goto gotMasterPageBlock;
+
+masterPage:
+    /* a master page body: its place in the section array */
+    {
+	VMFileHandle file;
+
+	mpBlock = VMMemBlockToVMBlock(OptrToHandle(cur), &file);
+    }
+    if (!FindMaster(map, mpBlock, &sectionNum, &before, &after)) {
+	EC_ERROR(MASTER_PAGE_NOT_FOUND);
+	goto returnNone;
+    }
+    section = ChunkArrayElementToPtr(sections, sectionNum, &size);
+    if (type == GSSOT_LAST_OBJECT)
+	goto prevMasterPage;
+
+    /* the next master page, or the first of the next section */
+    if (after) {
+	mpBlock = section->SAE_masterPages[before + 1];
+	goto gotMasterPageBlock;
+    }
+    if (sectionNum + 1 >= ChunkArrayGetCount(sections))
+	goto returnNone;
+    section = ChunkArrayElementToPtr(sections, sectionNum + 1, &size);
+    mpBlock = section->SAE_masterPages[0];
+    goto gotMasterPageBlock;
+
+prevMasterPage:
+    /* the previous master page, or the last of the previous section,
+     * or the main body before the first section */
+    if (before) {
+	mpBlock = section->SAE_masterPages[before - 1];
+	goto gotMasterPageBlock;
+    }
+    if (!sectionNum) {
+	cur = ConstructOptr(WriteVMBlockToMemBlock(oself,
+						   map->MBH_grobjBlock),
+			    OptrToChunk(@MainBody));
+	type = GSSOT_LAST_OBJECT;
+	if (GetGrObjObject(cur, type, &cur))
+	    goto done;
+	goto mainBodyCommon;
+    }
+    section = ChunkArrayElementToPtr(sections, sectionNum - 1, &size);
+
+lastMasterPageInSection:
+    mpBlock = section->SAE_masterPages[section->SAE_numMasterPages - 1];
+
+gotMasterPageBlock:
+    /* the first / last object of the master page's body; none: on to
+     * the next / previous master page */
+    cur = ConstructOptr(WriteVMBlockToMemBlock(oself, mpBlock),
+			OptrToChunk(@MasterPageBody));
+    if (GetGrObjObject(cur, type, &cur))
+	goto done;
+    goto masterPage;
+
+returnNone:
+    cur = NullOptr;
+done:
+    AssertIsWriteDocument(oself);
+    WriteVMUnlock(map);
+    return cur;
+}

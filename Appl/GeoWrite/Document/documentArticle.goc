@@ -1,0 +1,194 @@
+/*
+ * documentArticle.goc -- after documentArticle.asm: the articles of
+ * WriteDocumentClass: creating one (an ArticleTempUI copy in the VM
+ * file, on the map block's ArticleArray) and sending encapsulated
+ * messages to all of them or the first.  The articles run on the
+ * process thread with the document.  Port32/ABI.md 13bt (GeoDraw, the
+ * model).
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the article array of the map block (MapBlockTemp, documentData.goc) */
+@extern chunk ArticleArray;
+
+/* the name array storage flag of MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY
+ * (tCommon.def's VTSF_NAMES, which tCommon.h lacks) */
+#ifndef VTSF_NAMES
+#define VTSF_NAMES	VTSF_DEFAULT_CHAR_ATTR
+#endif
+
+/* the article array of the locked map block */
+#define MAP_ARTICLE_ARRAY(map) \
+	ConstructOptr((map)->MBH_meta.LMBH_handle, OptrToChunk(@ArticleArray))
+
+/***********************************************************************
+ *		DocCreate
+ ***********************************************************************/
+
+/* ChangeElementArray: the text's element array of storage flag to the
+ * VM block of the document's file, with the token of the default */
+static void
+ChangeElementArray(optr text, VisTextStorageFlags flag, word vmBlock,
+		   word token)
+{
+    VisTextChangeElementArrayParams p;
+
+    p.VTCEAP_storageFlags = flag;
+    p.VTCEAP_blockOrChunk = 1;		/* a VM block */
+    @send text::MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY(p, vmBlock, token);
+}
+
+/*
+ * CreateNewArticle: a new article named name (null-terminated): an
+ * entry of the article array and a copy of ArticleTempUI whose text is
+ * made large, with multiple attributes, styles, graphics, types and
+ * names in the document's element arrays.  TRUE (nothing created) if
+ * the name exists; *article: the article's number.
+ */
+Boolean
+CreateNewArticle(optr doc, const char *name, word *article)
+{
+    MapBlockHeader *map;
+    optr articles;
+    ArticleArrayElement *element;
+    word size;
+    MemHandle mem;
+    optr text;
+    /* the element's data after the NameArrayElement (the asm passed
+     * dx:ax = 0:CA_NULL_ELEMENT, low memory; zeros here) */
+    byte data[sizeof(ArticleArrayElement) - sizeof(NameArrayElement)];
+
+    AssertIsWriteDocument(doc);
+
+    map = LockMapBlock(doc);
+    articles = MAP_ARTICLE_ARRAY(map);
+
+    /* is the name there already? */
+    if (NameArrayFind(articles, name, 0, NULL) != CA_NULL_ELEMENT) {
+	WriteVMUnlock(map);
+	return TRUE;
+    }
+    memset(data, 0, sizeof(data));
+    *article = NameArrayAdd(articles, name, 0, 0, data);
+    element = ChunkArrayElementToPtr(articles, *article, &size);
+
+    /* the article's block */
+    element->AAE_articleBlock = DuplicateAndAttachObj(doc,
+					OptrToHandle(@ArticleText), &mem);
+    text = ConstructOptr(mem, OptrToChunk(@ArticleText));
+
+    /* the text object made large, with its runs and attribute arrays in
+     * the document's element blocks */
+    @send text::MSG_VIS_LARGE_TEXT_CREATE_DATA_STRUCTURES();
+    @send text::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_CHAR_ATTRS |
+					    VTSF_MULTIPLE_PARA_ATTRS |
+					    VTSF_STYLES | VTSF_GRAPHICS |
+					    VTSF_TYPES, 0);
+    ChangeElementArray(text, VTSF_MULTIPLE_CHAR_ATTRS,
+		       map->MBH_charAttrElements, CHAR_ATTR_NORMAL);
+    ChangeElementArray(text, VTSF_MULTIPLE_PARA_ATTRS,
+		       map->MBH_paraAttrElements, PARA_ATTR_NORMAL);
+    /* (the asm left bp = PARA_ATTR_NORMAL for the styles and graphics) */
+    ChangeElementArray(text, VTSF_STYLES, map->MBH_textStyles,
+		       PARA_ATTR_NORMAL);
+    ChangeElementArray(text, VTSF_GRAPHICS, map->MBH_graphicElements,
+		       PARA_ATTR_NORMAL);
+    ChangeElementArray(text, VTSF_TYPES, map->MBH_typeElements,
+		       TYPE_ATTR_NORMAL);
+    ChangeElementArray(text, VTSF_NAMES, map->MBH_nameElements, 0);
+
+    WriteVMDirty(map);
+    WriteVMUnlock(map);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DocSTUFF
+ ***********************************************************************/
+
+/* WriteDocumentSendToAllArticles: the encapsulated message to all
+ * articles (freed) */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SEND_TO_ALL_ARTICLES
+{
+    MapBlockHeader *map = LockMapBlock(oself);
+
+    (void) pself;
+    SendToAllArticles(oself, map, event);
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		DocPageCreDest
+ ***********************************************************************/
+
+/* WriteDocumentSendToFirstArticle: the encapsulated message to the
+ * first article (freed) */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SEND_TO_FIRST_ARTICLE
+{
+    MapBlockHeader *map = LockMapBlock(oself);
+
+    (void) pself;
+    SendToFirstArticle(oself, map, event);
+    WriteVMUnlock(map);
+}
+
+/* the data of SendToAllCallback */
+typedef struct {
+    optr	STAD_doc;
+    EventHandle	STAD_event;
+} SendToAllData;
+
+/*
+ * SendToAllCallback: the event to the text of the article (dispatched,
+ * not freed; a direct call on the process thread)
+ */
+static Boolean _pascal
+SendToAllCallback(void *element, void *enumData)
+{
+    const SendToAllData *d = enumData;
+    MemHandle mem = WriteVMBlockToMemBlock(d->STAD_doc,
+			((ArticleArrayElement *) element)->AAE_articleBlock);
+
+    MessageSetDestination(d->STAD_event,
+			  ConstructOptr(mem, OptrToChunk(@ArticleText)));
+    (void) CMessageDispatchP(d->STAD_event, MF_DISPATCH_DONT_FREE, NULL, 0);
+    return FALSE;
+}
+
+/*
+ * SendToAllArticles: the encapsulated message to every article, then
+ * freed (the asm's SendToAllArticlesLow; its SendToAllArticles, which
+ * recorded the message first, is the caller's @record)
+ */
+void
+SendToAllArticles(optr doc, MapBlockHeader *map, EventHandle event)
+{
+    SendToAllData d;
+
+    AssertIsWriteDocument(doc);
+    d.STAD_doc = doc;
+    d.STAD_event = event;
+    (void) ChunkArrayEnum(MAP_ARTICLE_ARRAY(map), &d, SendToAllCallback);
+    ObjFreeMessage(event);
+}
+
+/***********************************************************************
+ *		DocSTUFF
+ ***********************************************************************/
+
+/* SendToFirstArticle: the encapsulated message to the first article,
+ * then freed */
+void
+SendToFirstArticle(optr doc, MapBlockHeader *map, EventHandle event)
+{
+    SendToAllData d;
+    word size;
+
+    AssertIsWriteDocument(doc);
+    d.STAD_doc = doc;
+    d.STAD_event = event;
+    (void) SendToAllCallback(ChunkArrayElementToPtr(MAP_ARTICLE_ARRAY(map),
+						    0, &size), &d);
+    ObjFreeMessage(event);
+}

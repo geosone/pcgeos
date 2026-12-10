@@ -1,0 +1,379 @@
+/*
+ * documentFlow.goc -- after documentFlow.asm: FlowRegionClass, the
+ * master page's regions into which text flows.  Port32/ABI.md 13bt
+ * (GeoDraw, the model).
+ */
+@include "writeInt.goh"
+
+/***********************************************************************
+ *		DocDrawScroll
+ ***********************************************************************/
+
+/*
+ * FlowRegionBecomeSelected (MSG_GO_BECOME_SELECTED, MSG_GO_INVERT_HANDLES;
+ * one handler each): a flow region can be selected (and shows its
+ * handles) only with the complex page layout features
+ */
+@extern method FlowRegionClass, MSG_GO_BECOME_SELECTED
+{
+    (void) pself;
+    if (GetAppFeatures() & WF_COMPLEX_PAGE_LAYOUT)
+	@callsuper();
+}
+
+@extern method FlowRegionClass, MSG_GO_INVERT_HANDLES
+{
+    (void) pself;
+    if (GetAppFeatures() & WF_COMPLEX_PAGE_LAYOUT)
+	@callsuper();
+}
+
+/*
+ * The state of FlowRegionDrawFG its drawing routines share (the asm's
+ * locals nudgeX, nudgeY and bounds)
+ */
+typedef struct {
+    sword	FDS_nudgeX;
+    sword	FDS_nudgeY;
+    Rectangle	FDS_bounds;
+} FlowDrawState;
+
+/*
+ * LoadHoriz: the ends and the y of a horizontal command in the object's
+ * coordinates, each end out by a nudge (or in by one if the command says
+ * so)
+ */
+static void
+LoadHoriz(const FlowDrawState *s, const FlowDrawRegionElement *e,
+	  sword *x1, sword *y, sword *x2)
+{
+    sword ax, bx, cx;
+
+    ax = (sword) (e->FDRE_coords.FDRC_horiz.FDHC_x1 + s->FDS_bounds.R_left);
+    cx = (sword) (e->FDRE_coords.FDRC_horiz.FDHC_x2 + s->FDS_bounds.R_left);
+    bx = (sword) (e->FDRE_coords.FDRC_horiz.FDHC_y + s->FDS_bounds.R_top);
+    ax = (sword) (ax - s->FDS_nudgeX);
+    if (e->FDRE_command & FDRC_BUMP_START_IN)
+	ax = (sword) (ax + 2 * s->FDS_nudgeX);
+    cx = (sword) (cx + s->FDS_nudgeX);
+    if (e->FDRE_command & FDRC_BUMP_END_IN)
+	cx = (sword) (cx - 2 * s->FDS_nudgeX);
+    *x1 = ax;
+    *y = bx;
+    *x2 = cx;
+}
+
+/* LoadVert: the same for a vertical command */
+static void
+LoadVert(const FlowDrawState *s, const FlowDrawRegionElement *e,
+	 sword *x, sword *y1, sword *y2)
+{
+    sword ax, bx, dx;
+
+    bx = (sword) (e->FDRE_coords.FDRC_vert.FDVC_y1 + s->FDS_bounds.R_top);
+    dx = (sword) (e->FDRE_coords.FDRC_vert.FDVC_y2 + s->FDS_bounds.R_top);
+    ax = (sword) (e->FDRE_coords.FDRC_vert.FDVC_x + s->FDS_bounds.R_left);
+    bx = (sword) (bx - s->FDS_nudgeY);
+    if (e->FDRE_command & FDRC_BUMP_START_IN)
+	bx = (sword) (bx + 2 * s->FDS_nudgeY);
+    dx = (sword) (dx + s->FDS_nudgeY);
+    if (e->FDRE_command & FDRC_BUMP_END_IN)
+	dx = (sword) (dx - 2 * s->FDS_nudgeY);
+    *x = ax;
+    *y1 = bx;
+    *y2 = dx;
+}
+
+/*
+ * The four commands (the asm's flowDrawRoutines).  The lines bumped down
+ * or right go out one less: the graphics system draws them one further
+ * out by itself.
+ */
+static void
+FlowDrawCommand(GStateHandle gstate, const FlowDrawState *s,
+		const FlowDrawRegionElement *e)
+{
+    sword a, b, c;
+
+    switch ((e->FDRE_command & FDRC_OP) >> FDRC_OP_OFFSET) {
+    case FDRO_HORIZ_LINE_BUMPED_UP:
+	LoadHoriz(s, e, &a, &b, &c);
+	GrDrawHLine(gstate, a, (sword) (b - s->FDS_nudgeY), c);
+	break;
+    case FDRO_HORIZ_LINE_BUMPED_DOWN:
+	LoadHoriz(s, e, &a, &b, &c);
+	GrDrawHLine(gstate, a, (sword) (b - 1 + s->FDS_nudgeY), c);
+	break;
+    case FDRO_VERT_LINE_BUMPED_LEFT:
+	LoadVert(s, e, &a, &b, &c);
+	GrDrawVLine(gstate, (sword) (a - s->FDS_nudgeX), b, c);
+	break;
+    default:	/* FDRO_VERT_LINE_BUMPED_RIGHT */
+	LoadVert(s, e, &a, &b, &c);
+	GrDrawVLine(gstate, (sword) (a - 1 + s->FDS_nudgeX), b, c);
+	break;
+    }
+}
+
+/*
+ * FlowRegionDrawFG (MSG_GO_DRAW_FG_LINE, MSG_GO_DRAW_FG_LINE_HI_RES; one
+ * handler each): the outline of the flow region, out by the nudge units
+ * (rounded to pixels); with a draw region (FRI_drawRegion, the outline
+ * of the text's region, CalculateDrawRegion of documentRegion.goc) its
+ * commands, else the rectangle of the object
+ */
+static void
+FlowRegionDrawFG(optr oself, GStateHandle gstate)
+{
+    FlowRegionInstance *pself;
+    FlowDrawState s;
+    NudgeUnits nu;
+    WWFixed width, height;
+    DBGroupAndItem item;
+    VMFileHandle file;
+    FlowDrawRegionElement e;
+    const byte *base, *p;
+    optr ref;
+    word size;
+
+    nu = GrObjGetCurrentNudgeUnits(OptrToHandle(oself));
+    /* the BBFixed nudges rounded to their integers */
+    s.FDS_nudgeX = (sword) (((word) (nu.NU_x + 0x80) >> 8) & 0xff);
+    s.FDS_nudgeY = (sword) (((word) (nu.NU_y + 0x80) >> 8) & 0xff);
+
+    /* the bounds (from the center) */
+    GrObjGetNormalOBJECTDimensions(oself, &width, &height);
+    GrObjCalcCorners(width, height, &s.FDS_bounds.R_left,
+		     &s.FDS_bounds.R_top, &s.FDS_bounds.R_right,
+		     &s.FDS_bounds.R_bottom, gstate);
+
+    pself = ObjDerefGrObj(oself);
+    item = pself->FRI_drawRegion;
+    if (!(item >> 16)) {
+	/* no draw region: the bounds out by the nudges, the right and
+	 * bottom one less (the graphics system draws them one further
+	 * out by itself) */
+	GrDrawRect(gstate,
+		   (sword) (s.FDS_bounds.R_left - s.FDS_nudgeX),
+		   (sword) (s.FDS_bounds.R_top - s.FDS_nudgeY),
+		   (sword) (s.FDS_bounds.R_right - 1 + s.FDS_nudgeX),
+		   (sword) (s.FDS_bounds.R_bottom - 1 + s.FDS_nudgeY));
+	return;
+    }
+
+    /* the draw region (a DB item of the document's file) command by
+     * command */
+    file = (VMFileHandle) MemGetInfo(OptrToHandle(oself),
+				     MGIT_OWNER_OR_VM_FILE_HANDLE);
+    base = p = DBLockGetRefUngrouped(file, item, &ref);
+    size = LMemGetChunkSize(ref);
+    /* (the asm's loop ran at least once and to a size of 0; the item
+     * is a whole number of commands) */
+    while (size >= sizeof(FlowDrawRegionElement)) {
+	memcpy(&e, p, sizeof(e));
+	FlowDrawCommand(gstate, &s, &e);
+	p += sizeof(FlowDrawRegionElement);
+	size = (word) (size - sizeof(FlowDrawRegionElement));
+    }
+    DBUnlock((void *) base);
+}
+
+@extern method FlowRegionClass, MSG_GO_DRAW_FG_LINE
+{
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    FlowRegionDrawFG(oself, gstate);
+}
+
+@extern method FlowRegionClass, MSG_GO_DRAW_FG_LINE_HI_RES
+{
+    (void) pself;
+    (void) drawFlags;
+    (void) grobjDrawFlags;
+    FlowRegionDrawFG(oself, gstate);
+}
+
+/*
+ * FlowRegionGetBoundingRectDWFixed: the superclass's bounds out by
+ * FLOW_REGION_BOUNDS_BUMP on each side (the outline is drawn outside the
+ * object)
+ */
+@extern method FlowRegionClass, MSG_GO_GET_BOUNDING_RECTDWFIXED
+{
+    (void) pself;
+    @callsuper();
+    retValue->BRD_rect.RDWF_left.DWF_int -= FLOW_REGION_BOUNDS_BUMP;
+    retValue->BRD_rect.RDWF_top.DWF_int -= FLOW_REGION_BOUNDS_BUMP;
+    retValue->BRD_rect.RDWF_right.DWF_int += FLOW_REGION_BOUNDS_BUMP;
+    retValue->BRD_rect.RDWF_bottom.DWF_int += FLOW_REGION_BOUNDS_BUMP;
+}
+
+/***********************************************************************
+ *		DocPageCreDest
+ ***********************************************************************/
+
+/* FlowRegionInitialize: the superclass, then the object wants
+ * MSG_GO_NOTIFY_ACTION */
+@extern method FlowRegionClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = ObjDerefGrObj(oself);
+    pself->GOI_msgOptFlags |= GOMOF_NOTIFY_ACTION;
+}
+
+/* FlowRegionInitToDefaultAttrs: the defaults, but text does not wrap
+ * around a flow region (GOWTT_DONT_WRAP is 0) */
+@extern method FlowRegionClass, MSG_GO_INIT_TO_DEFAULT_ATTRS
+{
+    @callsuper();
+    pself = ObjDerefGrObj(oself);
+    pself->GOI_attrFlags &= ~GOAF_WRAP;
+}
+
+/*
+ * FlowRegionNotifyAction: the document is told of a deletion, a paste, a
+ * move or a resize of the region (the undo/redo actions as what they
+ * do), and asked before a deletion, unless the notifications are
+ * suspended (suspendNotification).  Returns the document's answer
+ * (GOANT_QUERY_DELETE: 0 to abort the deletion).
+ *
+ * The asm sent MSG_WRITE_DOCUMENT_FLOW_REGION_CHANGED as a classed event
+ * (GenDocumentClass) up from the block's output with
+ * MSG_VIS_VUP_CALL_OBJECT_OF_CLASS and returned what came back in bp;
+ * Port32's MSG_VIS_VUP_CALL_OBJECT_OF_CLASS returns nothing, so the
+ * document is found with MSG_VIS_VUP_FIND_OBJECT_OF_CLASS (the same
+ * search) and called.  The asm borrowed stack space for it; C needs
+ * none.  What the asm left in bp when nothing was sent is returned as
+ * it was: the action if suspended, GOANT_RESIZED (its xchg left that)
+ * for the actions it does not pass on.
+ */
+@extern method FlowRegionClass, MSG_GO_NOTIFY_ACTION
+{
+    FlowRegionChangedParams params;
+    GrObjActionNotificationType send;
+    optr out, doc;
+
+    if (suspendNotification)
+	return action;
+
+    switch (action) {
+    case GOANT_REDO_DELETE:
+	send = GOANT_DELETED;
+	break;
+    case GOANT_UNDO_DELETE:
+	send = GOANT_PASTED;
+	break;
+    case GOANT_UNDO_GEOMETRY:
+	send = GOANT_RESIZED;
+	break;
+    case GOANT_DELETED:
+    case GOANT_PASTED:
+    case GOANT_QUERY_DELETE:
+    case GOANT_MOVED:
+    case GOANT_RESIZED:
+	send = action;
+	break;
+    default:
+	return GOANT_RESIZED;
+    }
+
+    params.FRCP_action = send;
+    params.FRCP_object = oself;
+    params.FRCP_masterPage = pself->FRI_masterPage;
+    params.FRCP_article = pself->FRI_article;
+
+    out = ObjBlockGetOutput(OptrToHandle(oself));
+    doc = out ? @call out::MSG_VIS_VUP_FIND_OBJECT_OF_CLASS(
+					(ClassStruct *) &GenDocumentClass)
+	      : NullOptr;
+    if (!doc)
+	/* (the event was destroyed unhandled; bp kept the stack
+	 * address, never 0) */
+	return action;
+    return @call doc::MSG_WRITE_DOCUMENT_FLOW_REGION_CHANGED(&params);
+}
+
+/* FlowRegionSetAssociation: the master page and article (VM blocks) */
+@extern method FlowRegionClass, MSG_FLOW_REGION_SET_ASSOCIATION
+{
+    pself->FRI_masterPage = masterPage;
+    pself->FRI_article = article;
+    ObjMarkDirty(oself);
+}
+
+/* FlowRegionSetDrawRegion: the draw region (a DB item) */
+@extern method FlowRegionClass, MSG_FLOW_REGION_SET_DRAW_REGION
+{
+    pself->FRI_drawRegion = drawRegion;
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		DocRegion
+ ***********************************************************************/
+
+/*
+ * FlowRegionWriteInstanceToTransfer: after the superclass's data, the
+ * master page and the article (FlowRegionTransferData, two
+ * little-endian words) at GTP_curPos of the transfer's DB item
+ */
+@extern method FlowRegionClass, MSG_GO_WRITE_INSTANCE_TO_TRANSFER
+{
+    FlowRegionTransferData data;
+    byte *p;
+
+    data.FRTD_masterPage = pself->FRI_masterPage;
+    data.FRTD_article = pself->FRI_article;
+
+    @callsuper();
+
+    params->GTP_curSize += sizeof(FlowRegionTransferData);
+    DBReAllocUngrouped(params->GTP_vmFile, params->GTP_id,
+		       params->GTP_curSize);
+    p = DBLockUngrouped(params->GTP_vmFile, params->GTP_id);
+    memcpy(p + params->GTP_curPos, &data, sizeof(data));
+    DBDirty(p);
+    DBUnlock(p);
+
+    params->GTP_curPos += sizeof(FlowRegionTransferData);
+}
+
+/* FlowRegionReadInstanceFromTransfer: the same read back */
+@extern method FlowRegionClass, MSG_GO_READ_INSTANCE_FROM_TRANSFER
+{
+    FlowRegionTransferData data;
+    byte *p;
+
+    @callsuper();
+
+    p = DBLockUngrouped(params->GTP_vmFile, params->GTP_id);
+    memcpy(&data, p + params->GTP_curPos, sizeof(data));
+    DBUnlock(p);
+    pself = ObjDerefGrObj(oself);
+    pself->FRI_masterPage = data.FRTD_masterPage;
+    pself->FRI_article = data.FRTD_article;
+
+    params->GTP_curPos += sizeof(FlowRegionTransferData);
+}
+
+/* FlowRegionClearNoNotify: MSG_GO_CLEAR without telling the document */
+@extern method FlowRegionClass, MSG_FLOW_REGION_CLEAR_NO_NOTIFY
+{
+    (void) pself;
+    SuspendFlowRegionNotifications();
+    @call oself::MSG_GO_CLEAR();
+    UnsuspendFlowRegionNotifications();
+}
+
+/***********************************************************************
+ *		DocCreate
+ ***********************************************************************/
+
+/* FlowRegionChangeLocks: the SHOW lock is never set */
+@extern method FlowRegionClass, MSG_GO_CHANGE_LOCKS
+{
+    (void) pself;
+    setBits &= ~GOL_SHOW;
+    return @callsuper();
+}

@@ -1,0 +1,259 @@
+/*
+ * mainProcess.goc -- after mainProcess.asm: WriteProcessClass: the
+ * token, the process's insert messages (column break, variables,
+ * date and time, context numbers), miscSettings.  Port32/ABI.md 13bt
+ * (GeoDraw, the model).
+ *
+ * Not in this build: WriteProcessOpenApplication (GPC), the _VS150
+ * print dialog, merge file and launch routines, SetImportStyleSheet
+ * (PRODUCT_TOOLS) and the batch import/export of _BATCH_RTF (with the
+ * batchInfo variable): no C.
+ *
+ * The insert messages run on the process thread; the lists they read
+ * are UI objects (called across threads), the text that gets the
+ * insertion is reached through the application's target (queued).
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+
+/* the options of MiscSettingsList (idata; set at attach and by
+ * MSG_WRITE_APPLICATION_UPDATE_MISC_SETTINGS, mainAppUI.goc) */
+WriteMiscSettings miscSettings;
+
+/***********************************************************************
+ *		The token
+ ***********************************************************************/
+
+/*
+ * WriteProcessUIInstallToken: the superclass first (the application's
+ * token), then the document's token ("WDAT", Geoworks) from
+ * DatafileMonikerList unless the token database has it.  The moniker
+ * list is in a data resource: already relocated.
+ */
+@extern method WriteProcessClass, MSG_GEN_PROCESS_INSTALL_TOKEN
+{
+    @callsuper();
+    if (TokenGetTokenInfo(TOKEN_CHARS('W', 'D', 'A', 'T'),
+			  MANUFACTURER_ID_GEOWORKS, NULL))
+	return;
+    (void) TokenDefineToken(TOKEN_CHARS('W', 'D', 'A', 'T'),
+			    MANUFACTURER_ID_GEOWORKS,
+			    @DatafileMonikerList, 0);
+}
+
+/***********************************************************************
+ *		To the target text
+ ***********************************************************************/
+
+/*
+ * EncapsulateToTargetVisText: event (recorded for VisTextClass) queued
+ * to the application's target.  The model hierarchy need not match the
+ * target hierarchy (while a master page is edited the WriteDocument
+ * keeps the model, but the WriteMasterPageContent has the target), so
+ * it goes to the target; queued (MF_FORCE_QUEUE: "keep that stack usage
+ * down"), which rules out anything that must be synchronous.
+ */
+static void
+EncapsulateToTargetVisText(EventHandle event)
+{
+    @send ,forceQueue GeodeGetAppObject(0)::MSG_META_SEND_CLASSED_EVENT(
+					event, (TravelOption) TO_APP_TARGET);
+}
+
+/*
+ * WriteProcessInsertColumnBreak: a column break is Ctrl-Enter, sent to
+ * the target text as a keypress.
+ */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_INSERT_COLUMN_BREAK
+{
+    EncapsulateToTargetVisText(@record VisTextClass::MSG_META_KBD_CHAR(
+		(VC_ISCTRL << 8) | VC_ENTER, SS_LCTRL << 8, 0));
+}
+
+/***********************************************************************
+ *		The date and time
+ ***********************************************************************/
+
+/*
+ * GetNowAsTimeStamp: now as a FileDateAndTime (the asm's ax = FileDate,
+ * bx = FileTime; FileDate in the low word, FileTime in the high word):
+ * the year from 1980, the seconds halved.
+ */
+FileDateAndTime
+GetNowAsTimeStamp(void)
+{
+    TimerDateAndTime now;
+    word date, time;
+
+    TimerGetDateAndTime(&now);
+    date = (word) ((((now.TDAT_year - 1980) & 0x7f) << FDAT_YEAR_OFFSET) |
+		   ((now.TDAT_month & 0x0f) << FDAT_MONTH_OFFSET) |
+		   (now.TDAT_day & 0x1f));
+    time = (word) (((now.TDAT_hours & 0x1f) << (FDAT_HOUR_OFFSET - 16)) |
+		   ((now.TDAT_minutes & 0x3f) <<
+		    (FDAT_MINUTE_OFFSET - 16)) |
+		   ((now.TDAT_seconds >> 1) & 0x1f));
+    return ((FileDateAndTime) time << 16) | date;
+}
+
+/*
+ * WriteProcessInsertTextualDateTime: now as text in the format, put in
+ * place of the target text's selection.  The text goes in a block (the
+ * call cannot be synchronous) whose reference count is 1: the text
+ * object gets the block, then a second queued event decrements the
+ * count so the block goes once the text object is done with it.
+ */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_INSERT_TEXTUAL_DATE_TIME
+{
+    MemHandle block;
+    TimerDateAndTime now;
+    word len;
+
+    block = MemAlloc(DATE_TIME_BUFFER_SIZE, HF_SWAPABLE, HAF_LOCK);
+    if (!block)
+	return;
+    TimerGetDateAndTime(&now);
+    len = LocalFormatDateTime(MemDeref(block), (DateTimeFormat) format,
+			      &now);
+    MemUnlock(block);
+    MemInitRefCount(block, 1);
+    EncapsulateToTargetVisText(
+	@record VisTextClass::MSG_VIS_TEXT_REPLACE_SELECTION_BLOCK(block,
+								  len));
+    EncapsulateToTargetVisText(
+	@record VisTextClass::MSG_META_DEC_BLOCK_REF_COUNT(block, 0));
+}
+
+/***********************************************************************
+ *		Context numbers (_INDEX_NUMBERS)
+ ***********************************************************************/
+
+/*
+ * WriteProcessTOCContextListVisible: when the context list opens, the
+ * model document fills it (MSG_WRITE_DOCUMENT_TOC_CONTEXT_LIST_VISIBLE
+ * through the document group).
+ */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_TOC_CONTEXT_LIST_VISIBLE
+{
+    EventHandle event;
+
+    if (!opening)
+	return;
+    event = @record WriteDocumentClass::
+			MSG_WRITE_DOCUMENT_TOC_CONTEXT_LIST_VISIBLE(obj);
+    @call WriteDocumentGroup::MSG_META_SEND_CLASSED_EVENT(event,
+						(TravelOption) TO_MODEL);
+}
+
+/***********************************************************************
+ *		Variable graphics: numbers, dates, times, contexts
+ ***********************************************************************/
+
+/* a word into the variable's private data at offset (DOS16 order: the
+ * graphic is stored in the document's element arrays) */
+static void
+SetPrivateWord(VisTextGraphic *graphic, word offset, word value)
+{
+    graphic->VTG_data.VTGD_variable.VTGV_privateData[offset] =
+							(byte) value;
+    graphic->VTG_data.VTGD_variable.VTGV_privateData[offset + 1] =
+							(byte) (value >> 8);
+}
+
+/*
+ * InsertVariableGraphic (the body of MSG_WRITE_PROCESS_INSERT_VARIABLE_
+ * GRAPHIC, which WriteProcessInsertVariableCommon fell into): a variable
+ * graphic of the manufacturer's type with data (the first word of the
+ * private data), drawn from the baseline, in place of the target text's
+ * selection.  Geoworks' stored date and time keep now in the second and
+ * third words; the context types (_INDEX_NUMBERS) keep in the second
+ * word the type run token of the context selected in the context list,
+ * which the model document maps from the list's index.
+ */
+static void
+InsertVariableGraphic(ManufacturerID manufID, word type, word data)
+{
+    VisTextGraphic graphic;
+    FileDateAndTime stamp;
+    word index, token;
+    optr model = NullOptr;
+
+    memset(&graphic, 0, sizeof(graphic));
+    graphic.VTG_type = VTGT_VARIABLE;
+    graphic.VTG_flags = VTGF_DRAW_FROM_BASELINE;
+    graphic.VTG_data.VTGD_variable.VTGV_manufacturerID = manufID;
+    graphic.VTG_data.VTGD_variable.VTGV_type = type;
+    SetPrivateWord(&graphic, 0, data);
+
+    if (manufID == MANUFACTURER_ID_GEOWORKS) {
+	if (type == VTVT_STORED_DATE_TIME) {
+	    stamp = GetNowAsTimeStamp();
+	    SetPrivateWord(&graphic, 2, (word) stamp);		/* date */
+	    SetPrivateWord(&graphic, 4, (word) (stamp >> 16));	/* time */
+	} else if (type >= VTVT_CONTEXT_PAGE &&
+		   type <= VTVT_CONTEXT_SECTION) {
+	    index = @call InsertContextNumberContextList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	    (void) @call WriteDocumentGroup::MSG_META_GET_MODEL_EXCL(&model);
+	    /* (without a model document the asm's message went to handle
+	     * 0, which left the index in cx: the index is kept) */
+	    token = model ?
+		@call model::MSG_WRITE_DOCUMENT_GET_TOKEN_FOR_CONTEXT(index) :
+		index;
+	    SetPrivateWord(&graphic, 2, token);
+	}
+    }
+
+    /* the selection: the range's high words VIS_TEXT_RANGE_SELECTION,
+     * the low words 0 */
+    EncapsulateToTargetVisText(
+	@record VisTextClass::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(graphic, 0, 0,
+				VIS_TEXT_RANGE_SELECTION,
+				VIS_TEXT_RANGE_SELECTION));
+}
+
+/*
+ * WriteProcessInsertVariableCommon: the type from typeList and the
+ * format (the variable's data) from formatList, Geoworks' variable
+ * graphic of them inserted.
+ */
+static void
+InsertVariableCommon(optr typeList, optr formatList)
+{
+    word type, format;
+
+    type = @call typeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    format = @call formatList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    InsertVariableGraphic(MANUFACTURER_ID_GEOWORKS, type, format);
+}
+
+/* WriteProcessInsertContextNumber (_INDEX_NUMBERS) */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_INSERT_CONTEXT_NUMBER
+{
+    InsertVariableCommon(@InsertContextNumberNumberList,
+			 @InsertContextNumberFormatList);
+}
+
+/* WriteProcessInsertNumber */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_INSERT_NUMBER
+{
+    InsertVariableCommon(@NumberTypeList, @NumberFormatList);
+}
+
+/* WriteProcessInsertDate */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_INSERT_DATE
+{
+    InsertVariableCommon(@DateTypeList, @DateFormatList);
+}
+
+/* WriteProcessInsertTime */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_INSERT_TIME
+{
+    InsertVariableCommon(@TimeTypeList, @TimeFormatList);
+}
+
+/* WriteProcessInsertVariableGraphic (the triggers' action data) */
+@extern method WriteProcessClass, MSG_WRITE_PROCESS_INSERT_VARIABLE_GRAPHIC
+{
+    InsertVariableGraphic(manufID, type, data);
+}

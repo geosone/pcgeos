@@ -29,6 +29,19 @@ if(TARGET geode_draw)
   geos_add_test(app.geodraw test_geodraw DISPLAY)
 endif()
 
+# GeoWrite (Appl/GeoWrite) the same way, driven by gwtest: up, a new
+# document, its text replaced and typed, saved, closed and opened again,
+# printed to a PostScript file, a 1.X document converted, quit
+if(TARGET geode_write)
+  geos_test_program(test_geowrite
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math spline bitmap grobj impex ansic spell
+                          write gwtest pscript filestr eps compress convert
+                          ssmeta berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.geowrite test_geowrite DISPLAY)
+endif()
+
 # GeoManager (Appl/FileMgrs2/GeoManager) the same way, driven by gmtest:
 # up, quit
 if(TARGET geode_manager)

@@ -1,4 +1,5 @@
 # The applications in C (each beside its asm).  Port32/ABI.md 13br.
 add_subdirectory(GeoCalc)
 add_subdirectory(GeoDraw)
+add_subdirectory(GeoWrite)
 add_subdirectory(FileMgrs2/GeoManager)

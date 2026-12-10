@@ -79,6 +79,13 @@ if(TARGET geode_draw)
                       ${CMAKE_BINARY_DIR}/Appl/GeoDraw/goc/draw32)
   add_dependencies(geode_gdtest geode_draw)
 endif()
+# the driver of app.geowrite, as gdtest GeoDraw's
+if(TARGET geode_write)
+  geos_geode(gwtest GP gwtest.gp GOC gwtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoWrite
+                      ${CMAKE_BINARY_DIR}/Appl/GeoWrite/goc/write32)
+  add_dependencies(geode_gwtest geode_write)
+endif()
 # the driver of app.geomanager, as gdtest GeoDraw's
 if(TARGET geode_manager)
   geos_geode(gmtest GP gmtest.gp GOC gmtest.goc

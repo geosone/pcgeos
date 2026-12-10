@@ -1,0 +1,787 @@
+/*
+ * documentHelp.goc -- after documentHelp.asm: WriteDocumentClass:
+ * generating a help file (the help editor).  Port32/ABI.md 13bt (GeoDraw,
+ * the model).
+ *
+ * The help file (a VM file in SP_HELP_FILES with the document's name) is
+ * data read by the help library on every host: its map item is
+ * HelpFileMapBlock and its names HelpFileNameArrayElement (writeInt.goh,
+ * DOS16 bytes); the element arrays are copies of the document's (the
+ * text library's formats); a page's text is a DB item as
+ * MSG_VIS_TEXT_SAVE_TO_DB_ITEM writes it or, compressed, its size
+ * uncompressed (a little-endian word) and the compressed bytes (as the
+ * help library reads it, Library/User/Help/helpTextUtils.goc).
+ *
+ * The asm's register returns are C results; its locals of
+ * WriteDocumentGenerateHelpFile (inherited by the enumeration callbacks)
+ * are a HelpLocals passed by pointer.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's article array (MapBlockTemp, documentData.goc) */
+@extern chunk ArticleArray;
+
+/* (chunkarr.def, Objects/helpCC.def: not in CInclude) */
+#ifndef EA_FREE_ELEMENT
+#define EA_FREE_ELEMENT		((sbyte) 0xff)
+#endif
+#ifndef MAX_CONTEXT_NAME_LENGTH
+#define MAX_CONTEXT_NAME_LENGTH	20
+#endif
+
+/* compress.def's CL_COMP_BUFFER_TO_BUFFER, CL_DECOMP_BUFFER_TO_BUFFER */
+#define CL_COMP_BUFFER_TO_BUFFER	(CLF_DEST_IS_BUFFER | CLF_SOURCE_IS_BUFFER)
+#define CL_DECOMP_BUFFER_TO_BUFFER	(CLF_DECOMPRESS | CLF_DEST_IS_BUFFER | \
+					 CLF_SOURCE_IS_BUFFER)
+
+/* the compress library: its long name (the asm's non-EC one; Port32 has
+ * no EC geode names) and, as the help library tries next, its file */
+#define COMPRESS_LIB_NAME	"PKware Compression Library"
+#define COMPRESS_LIB_FILE	"compress.geo"
+
+/* CompressDecompress, entry 0 of the library (compress32.gp) */
+typedef word _pascal CompressRoutine(CompLibFlags flags,
+				     FileHandle sourceFileHandle,
+				     void *sourceBuffer, word sourceBufferSize,
+				     FileHandle destFileHandle,
+				     void *destBuffer);
+
+typedef struct HelpLocals HelpLocals;
+typedef Boolean PageCallback(void *element, void *enumData);
+
+/* the asm's locals of WriteDocumentGenerateHelpFile */
+struct HelpLocals {
+    optr		documentObj;	/* the document */
+    optr		articleObj;	/* the article being copied */
+    PageCallback	*pageCallback;	/* for each page */
+    dword		charCount;	/* characters seen so far */
+    word		nameArrayVM;	/* VM block of the help file's names */
+    VMFileHandle	writeFile;	/* the GeoWrite file */
+    VMFileHandle	helpFile;	/* the help file */
+    optr		tempText;	/* the temporary text object */
+    GeodeHandle		compressLib;
+    HelpCompressType	compressType;
+    FileLongName	filename;
+};
+
+/***********************************************************************
+ *		PutupHelpBox
+ ***********************************************************************
+ * The standard dialog with a string of StringsUI; its
+ * InteractionCommand.
+ */
+static word
+PutupHelpBox(CustomDialogBoxFlags flags, optr string)
+{
+    return UserStandardDialogOptr(NULL, NULL, 0, 0, string, flags);
+}
+
+/***********************************************************************
+ *		LoadCompressLibrary
+ ***********************************************************************
+ * The compress library loaded (from SP_SYSTEM) into *lib; TRUE (and the
+ * user told) if it cannot be.
+ */
+static Boolean
+LoadCompressLibrary(GeodeHandle *lib)
+{
+    GeodeLoadError err;
+
+    FilePushDir();
+    (void) FileSetStandardPath(SP_SYSTEM);
+    *lib = GeodeUseLibrary(COMPRESS_LIB_NAME, COMPRESS_PROTO_MAJOR,
+			   COMPRESS_PROTO_MINOR, &err);
+    if (!*lib)
+	*lib = GeodeUseLibrary(COMPRESS_LIB_FILE, COMPRESS_PROTO_MAJOR,
+			       COMPRESS_PROTO_MINOR, &err);
+    FilePopDir();
+    if (*lib)
+	return FALSE;
+    (void) PutupHelpBox((CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+			(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET),
+			@NoCompressLibraryString);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		GetHelpOptions
+ ***********************************************************************/
+static HelpOptions
+GetHelpOptions(void)
+{
+    return @call HelpOptionsList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+}
+
+/***********************************************************************
+ *		LockElementArray
+ ***********************************************************************
+ * The element (or name) array of a VM block of a file locked: its optr
+ * (*mem the block's memory handle).
+ */
+static optr
+LockElementArray(VMFileHandle file, word vmBlock, MemHandle *mem)
+{
+    (void) VMLock(file, vmBlock, mem);
+    return ConstructOptr(*mem, VM_ELEMENT_ARRAY_CHUNK);
+}
+
+/***********************************************************************
+ *		CheckOneHelpName
+ ***********************************************************************
+ * TRUE if a name (in use) is longer than allowed (a file name:
+ * FILE_LONGNAME_LENGTH, a context: MAX_CONTEXT_NAME_LENGTH); then the
+ * element, the name's length and the maximum in the HelpNameCheck.
+ */
+typedef struct {
+    optr	HNC_array;	/* the name array (the asm's *ds:si) */
+    word	HNC_element;	/* ax */
+    word	HNC_length;	/* cx */
+    word	HNC_max;	/* dx */
+    TCHAR	HNC_nameBuffer[NAME_ARRAY_MAX_NAME_SIZE + 1];
+				/* (FixOneHelpName's local; the asm's had no
+				 * room for the null of a name of the
+				 * maximum size) */
+} HelpNameCheck;
+
+static Boolean
+CheckOneHelpName(void *element, void *enumData)
+{
+    VisTextNameArrayElement *e = element;
+    HelpNameCheck *c = enumData;
+    word size;
+
+    if (e->VTNAE_meta.NAE_meta.REH_refCount.WAAH_high == EA_FREE_ELEMENT)
+	return FALSE;
+    c->HNC_max = (e->VTNAE_data.VTND_type == VTNT_FILE) ?
+		 (FILE_LONGNAME_LENGTH) : MAX_CONTEXT_NAME_LENGTH;
+    c->HNC_element = ChunkArrayPtrToElement(c->HNC_array, element);
+    (void) ChunkArrayElementToPtr(c->HNC_array, c->HNC_element, &size);
+    c->HNC_length = (word) ((size - sizeof(VisTextNameArrayElement)) /
+			    sizeof(TCHAR));
+    return c->HNC_length > c->HNC_max;
+}
+
+/***********************************************************************
+ *		CheckTruncatedHelpName
+ ***********************************************************************
+ * TRUE if a name (in use, not the one being truncated) conflicts with
+ * the truncated one: a name not shorter than the maximum whose first
+ * characters (its length of them) are the full name's.
+ */
+static Boolean
+CheckTruncatedHelpName(void *element, void *enumData)
+{
+    VisTextNameArrayElement *e = element;
+    HelpNameCheck *c = enumData;
+    word size, len, i;
+
+    if (e->VTNAE_meta.NAE_meta.REH_refCount.WAAH_high == EA_FREE_ELEMENT)
+	return FALSE;
+    i = ChunkArrayPtrToElement(c->HNC_array, element);
+    if (i == c->HNC_element)		/* the name itself */
+	return FALSE;
+    (void) ChunkArrayElementToPtr(c->HNC_array, i, &size);
+    len = (word) ((size - sizeof(VisTextNameArrayElement)) / sizeof(TCHAR));
+    if (len < c->HNC_max)
+	return FALSE;
+    /* (the name buffer is null-terminated: LocalCmpStrings stops
+     * there) */
+    return LocalCmpStrings((const char *) (e + 1), c->HNC_nameBuffer,
+			   len) == 0;
+}
+
+/***********************************************************************
+ *		FixOneHelpName
+ ***********************************************************************
+ * A name too long truncated to the maximum, unless that conflicts with
+ * another name: then the user is told which name cannot be.
+ */
+static Boolean
+FixOneHelpName(void *element, void *enumData)
+{
+    HelpNameCheck *c = enumData;
+    MemHandle strings;
+
+    if (!CheckOneHelpName(element, c))
+	return FALSE;
+
+    /* the name (not null-terminated in the array) to the buffer */
+    memcpy(c->HNC_nameBuffer, (VisTextNameArrayElement *) element + 1,
+	   c->HNC_length * sizeof(TCHAR));
+    c->HNC_nameBuffer[c->HNC_length] = 0;
+
+    if (!ChunkArrayEnum(c->HNC_array, c, CheckTruncatedHelpName)) {
+	/* no conflict: truncated (the buffer's first max characters) */
+	NameArrayChangeName(c->HNC_array, c->HNC_element, c->HNC_nameBuffer,
+			    c->HNC_max);
+	return FALSE;
+    }
+
+    /* it cannot be truncated: the user is told which name */
+    strings = OptrToHandle(@NameCannotTruncateString);
+    (void) MemLock(strings);
+    (void) UserStandardDialog(NULL, NULL, NULL, c->HNC_nameBuffer,
+			      LMemDeref(@NameCannotTruncateString),
+			      (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+			      (GIT_NOTIFICATION <<
+			       CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(strings);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CheckFixHelpNames
+ ***********************************************************************
+ * The document's names checked; if any is too long for help the user
+ * (AndrewC) may have them truncated.
+ */
+static void
+CheckFixHelpNames(optr doc)
+{
+    VMFileHandle file = GetFileHandle(doc);
+    MapBlockHeader *map = LockMapBlock(doc);
+    word names = map->MBH_nameElements;
+    MemHandle mem;
+    HelpNameCheck c;
+
+    WriteVMUnlock(map);
+    c.HNC_array = LockElementArray(file, names, &mem);
+    if (ChunkArrayEnum(c.HNC_array, &c, CheckOneHelpName) &&
+	PutupHelpBox((CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		     (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET),
+		     @HelpNamesTooLongString) == IC_YES) {
+	(void) ChunkArrayEnum(c.HNC_array, &c, FixOneHelpName);
+	VMDirty(mem);
+    }
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		CreateHelpFile
+ ***********************************************************************
+ * The help file (the document's name, in SP_HELP_FILES) created with
+ * its token and creator and a zeroed map item.  TRUE on an error, else
+ * *file the file and *map the locked map item.  (As in the asm a file
+ * whose attributes cannot be set stays open.)
+ */
+static const GeodeToken helpFileToken = {
+    { 'h', 'l', 'p', 'f' }, MANUFACTURER_ID_GEOWORKS
+};
+static const GeodeToken helpFileCreator = {
+    { 'h', 'l', 'p', 'v' }, MANUFACTURER_ID_GEOWORKS
+};
+
+static Boolean
+CreateHelpFile(optr doc, VMFileHandle *file, HelpFileMapBlock **map)
+{
+    FileLongName filename;
+    VMFileHandle f;
+    DBGroupAndItem item;
+    Boolean err = TRUE;
+
+    FilePushDir();
+    (void) FileSetStandardPath(SP_HELP_FILES);
+    /* (the asm called the superclass; WriteDocumentClass has no handler
+     * of its own) */
+    @call doc::MSG_GEN_DOCUMENT_GET_FILE_NAME(filename);
+    f = VMOpen(filename, VMAF_FORCE_DENY_WRITE, VMO_CREATE_TRUNCATE, 0);
+    if (!f)
+	goto quit;
+    if (FileSetHandleExtAttributes(f, FEA_TOKEN, &helpFileToken,
+				   sizeof(GeodeToken)))
+	goto quit;
+    if (FileSetHandleExtAttributes(f, FEA_CREATOR, &helpFileCreator,
+				   sizeof(GeodeToken)))
+	goto quit;
+    /* the map item */
+    item = DBAllocUngrouped(f, sizeof(HelpFileMapBlock));
+    DBSetMapUngrouped(f, item);
+    *map = DBLockMap(f);
+    DBDirty(*map);
+    memset(*map, 0, sizeof(HelpFileMapBlock));
+    *file = f;
+    err = FALSE;
+quit:
+    FilePopDir();
+    return err;
+}
+
+/***********************************************************************
+ *		NukeOneStyleSheetRef, NukeStyleSheetRefs
+ ***********************************************************************
+ * The style sheet references of an element array of the help file
+ * taken out.  The reference counts become large: a hack - look away if
+ * you're the squeamish sort.  MSG_VIS_TEXT_LOAD_FROM_DB_ITEM does not
+ * deal quite properly with reference counts; destroying the text
+ * object's storage before it is connected to a new file's arrays
+ * decrements them as the runs go, down to zero, deleting the element
+ * while the text object may still redraw with it (in random colours and
+ * patterns).  So they are set to a nice big number.
+ */
+static Boolean
+NukeOneStyleSheetRef(void *element, void *enumData)
+{
+    StyleSheetElementHeader *e = element;
+
+    (void) enumData;
+    if (e->SSEH_meta.REH_refCount.WAAH_high != EA_FREE_ELEMENT) {
+	e->SSEH_style = CA_NULL_ELEMENT;
+	e->SSEH_meta.REH_refCount.WAAH_high = 0;
+	e->SSEH_meta.REH_refCount.WAAH_low = 0xeca;
+    }
+    return FALSE;
+}
+
+static void
+NukeStyleSheetRefs(VMFileHandle helpFile, word vmBlock)
+{
+    MemHandle mem;
+    optr array = LockElementArray(helpFile, vmBlock, &mem);
+
+    (void) ChunkArrayEnum(array, NULL, NukeOneStyleSheetRef);
+    VMDirty(mem);
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		CopyGraphicData
+ ***********************************************************************
+ * The graphics' data (the VM chains of the graphic elements in use)
+ * copied to the help file, its graphic elements (copies of the
+ * document's) changed to them.
+ */
+static void
+CopyGraphicData(VMFileHandle writeFile, VMFileHandle helpFile,
+		MapBlockHeader *map, HelpFileMapBlock *hmap)
+{
+    MemHandle hmem, wmem;
+    optr harr, warr;
+    word i, count;
+    VisTextGraphic *src, *dst;
+
+    harr = LockElementArray(helpFile, hmap->HFMB_graphics, &hmem);
+    EC_ERROR_IF(((ChunkArrayHeader *) LMemDeref(harr))->CAH_elementSize !=
+		sizeof(VisTextGraphic), FAILED_ASSERTION_GENERATING_HELP_FILE);
+    if (!ChunkArrayGetCount(harr)) {
+	VMUnlock(hmem);			/* no graphics */
+	return;
+    }
+    warr = LockElementArray(writeFile, map->MBH_graphicElements, &wmem);
+    count = ChunkArrayGetCount(warr);
+    EC_ERROR_IF(count != ChunkArrayGetCount(harr),
+		FAILED_ASSERTION_GENERATING_HELP_FILE);
+    EC_ERROR_IF(((ChunkArrayHeader *) LMemDeref(warr))->CAH_elementSize !=
+		sizeof(VisTextGraphic), FAILED_ASSERTION_GENERATING_HELP_FILE);
+
+    for (i = 0; i < count; i++) {
+	src = ChunkArrayElementToPtr(warr, i, NULL);
+	dst = ChunkArrayElementToPtr(harr, i, NULL);
+	if (src->VTG_meta.REH_refCount.WAAH_high == EA_FREE_ELEMENT)
+	    continue;
+	/* a chain (its VM block, the high word)? */
+	if (!(src->VTG_vmChain >> 16))
+	    continue;
+	dst->VTG_vmChain = VMCopyVMChain(writeFile, src->VTG_vmChain,
+					 helpFile);
+    }
+    VMUnlock(wmem);
+    VMDirty(hmem);
+    VMUnlock(hmem);
+}
+
+/***********************************************************************
+ *		AllocTempText, FreeTempText
+ ***********************************************************************
+ * A temporary text object (in a block of its own, run by this thread)
+ * of the storage flags (regions: regionFlag non-zero) on the help
+ * file's element arrays.
+ *
+ * NOTE: connecting the object to the help file's element arrays is
+ * important: else the tokens of the runs of the text copied would be
+ * made relative to the transfer item and would not match the arrays
+ * copied to the help file.  And it is the help file's arrays, not the
+ * document's, because pasting into the object increments the reference
+ * counts (deleting the text after would waste time and dirty the
+ * document).  The names go first (vTextC.def).
+ */
+static void
+ChangeElementArray(optr text, VisTextStorageFlags flag, word vmBlock)
+{
+    VisTextChangeElementArrayParams p;
+
+    p.VTCEAP_storageFlags = flag;
+    p.VTCEAP_blockOrChunk = TRUE;		/* VM blocks */
+    @send text::MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY(p, vmBlock, 0);
+}
+
+static optr
+AllocTempText(VisTextStorageFlags flags, byte regionFlag,
+	      VMFileHandle helpFile, HelpFileMapBlock *hmap)
+{
+    MemHandle block;
+    optr text;
+
+    block = UserAllocObjBlock(ThreadGetInfo(0, TGIT_THREAD_HANDLE));
+    text = ObjInstantiate(block, &VisTextClass);
+    @send text::MSG_VIS_TEXT_SET_VM_FILE(helpFile);
+    @send text::MSG_VIS_TEXT_CREATE_STORAGE(flags, regionFlag);
+    ChangeElementArray(text, VTSF_NAMES, hmap->HFMB_names);
+    ChangeElementArray(text, VTSF_MULTIPLE_CHAR_ATTRS, hmap->HFMB_charAttrs);
+    ChangeElementArray(text, VTSF_MULTIPLE_PARA_ATTRS, hmap->HFMB_paraAttrs);
+    ChangeElementArray(text, VTSF_GRAPHICS, hmap->HFMB_graphics);
+    ChangeElementArray(text, VTSF_TYPES, hmap->HFMB_types);
+    return text;
+}
+
+static void
+FreeTempText(optr text)
+{
+    MemFree(OptrToHandle(text));
+}
+
+/***********************************************************************
+ *		CompressData
+ ***********************************************************************
+ * size bytes of source compressed to dest, then checked to uncompress;
+ * the compressed size, 0 on an error (the user told).
+ */
+static word
+CompressData(void *source, void *dest, word size, GeodeHandle lib)
+{
+    CompressRoutine *compress = (CompressRoutine *) ProcGetLibraryEntry(lib,
+									0);
+    word comp, n;
+    MemHandle check;
+    optr error;
+
+    comp = compress(CL_COMP_BUFFER_TO_BUFFER | CLF_MOSTLY_ASCII, 0, source,
+		    size, 0, dest);
+    if (!comp) {
+	error = @CompressMemoryErrorString;
+	goto errorCommon;
+    }
+    /* make sure that the data uncompress OK */
+    check = MemAlloc(size, HF_DYNAMIC, HAF_NO_ERR | HAF_LOCK);
+    n = compress(CL_DECOMP_BUFFER_TO_BUFFER | CLF_MOSTLY_ASCII, 0, dest,
+		 comp, 0, MemDeref(check));
+    MemFree(check);
+    if (n)
+	return comp;
+    error = @BadDecompressErrorString;
+errorCommon:
+    (void) PutupHelpBox((CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+			(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET),
+			error);
+    return 0;
+}
+
+/***********************************************************************
+ *		CompressDBItem
+ ***********************************************************************
+ * A DB item of the file replaced by a compressed copy (its size
+ * uncompressed, a little-endian word, then the data); the new item, 0
+ * on an error.  The new item is allocated 1.5 times the size (the
+ * compressed data are assumed no larger; the compressor cannot work in
+ * place), then shrunk to fit.  (The asm allocated it with the old item
+ * locked; here the old one is locked again after the allocation, which
+ * may move the group's block.)
+ */
+static DBGroupAndItem
+CompressDBItem(VMFileHandle file, GeodeHandle lib, DBGroupAndItem oldItem)
+{
+    byte *old, *new;
+    word size, comp;
+    DBGroupAndItem newItem;
+
+    old = DBLockUngrouped(file, oldItem);
+    size = LMemGetChunkSizePtr(old);
+    DBUnlock(old);
+    newItem = DBAllocUngrouped(file, (word) (size + (size >> 1)));
+    old = DBLockUngrouped(file, oldItem);
+    new = DBLockUngrouped(file, newItem);
+    new[0] = (byte) size;
+    new[1] = (byte) (size >> 8);
+    comp = CompressData(old, new + 2, size, lib);
+    /* the compressed copy made: the old item freed */
+    DBUnlock(new);
+    DBUnlock(old);
+    DBFreeUngrouped(file, oldItem);
+    if (!comp) {
+	DBFreeUngrouped(file, newItem);
+	return 0;
+    }
+    /* exactly as large as the compressed data with the size word */
+    DBReAllocUngrouped(file, newItem, (word) (comp + 2));
+    return newItem;
+}
+
+/***********************************************************************
+ *		StoreDBItemForPage
+ ***********************************************************************
+ * The DB item of a page's text stored in the page's name (context)
+ * entry.  The asm's check for a DB item already set (a context used
+ * twice: an error box naming the context, carry set) is disabled there
+ * ("due to bug 6091") and its code unreachable: not translated.  No
+ * error.
+ */
+static Boolean
+StoreDBItemForPage(HelpLocals *l, DBGroupAndItem item, word token)
+{
+    MemHandle mem;
+    optr array = LockElementArray(l->helpFile, l->nameArrayVM, &mem);
+    VisTextNameArrayElement *e = ChunkArrayElementToPtr(array, token, NULL);
+
+    e->VTNAE_data.VTND_helpText = item;
+    VMDirty(mem);
+    VMUnlock(mem);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CopyOneHelpPage
+ ***********************************************************************
+ * One page (region) of the article copied to the help file: a page that
+ * is empty or does not start with a context is skipped.  The page's
+ * text (without a column break that ends it) goes through a transfer
+ * item into the temporary text object, which saves it to a DB item
+ * (compressed if wanted), stored in the context's name entry.  TRUE to
+ * abort (a compression error).
+ */
+static Boolean
+CopyOneHelpPage(void *element, void *enumData)
+{
+    ArticleRegionArrayElement *region = element;
+    HelpLocals *l = enumData;
+    dword start = l->charCount;
+    VisLargeTextRegionFlags flags = region->ARAE_meta.VLTRAE_flags;
+    VisTextType type;
+    VisTextTypeDiffs diffs;
+    word context;
+    dword end;
+    VMBlockHandle transfer;
+    DBGroupAndItem item;
+    optr article = l->articleObj, temp = l->tempText;
+
+    l->charCount += region->ARAE_meta.VLTRAE_charCount;
+    if (flags & VLTRF_EMPTY)
+	return FALSE;
+
+    /* the type at the start of the page: no context, skipped */
+    (void) @call article::MSG_VIS_TEXT_GET_TYPE(0, &diffs, &type, start,
+						start);
+    context = type.VTT_context;
+    if (context == CA_NULL_ELEMENT)
+	return FALSE;
+
+    /* the page's text, a column break at its end not copied */
+    end = l->charCount;
+    if (flags & VLTRF_ENDED_BY_COLUMN_BREAK)
+	end--;
+    transfer = @call article::MSG_VIS_TEXT_CREATE_TRANSFER_FORMAT(0,
+						l->helpFile, 0, end, start);
+    /* pasted into the temporary text object */
+    @call temp::MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT(transfer,
+				l->helpFile, 0, TEXT_ADDRESS_PAST_END, 0);
+    /* the transfer item freed, lest the file fill with cruft */
+    VMFreeVMChain(l->helpFile, VMCHAIN_MAKE_FROM_VM_BLOCK(transfer));
+
+    /* the text and runs stored in the help file */
+    item = @call temp::MSG_VIS_TEXT_SAVE_TO_DB_ITEM(0,
+		VTSDBF_TEXT |
+		(VTST_RUNS_ONLY << VTSDBF_CHAR_ATTR_OFFSET) |
+		(VTST_RUNS_ONLY << VTSDBF_PARA_ATTR_OFFSET) |
+		(VTST_RUNS_ONLY << VTSDBF_TYPE_OFFSET) |
+		(VTST_RUNS_ONLY << VTSDBF_GRAPHIC_OFFSET));
+    if (l->compressLib) {
+	item = CompressDBItem(l->helpFile, l->compressLib, item);
+	/* (the asm's jcxz: the group 0 is an error) */
+	if (!DBGroupFromGroupAndItem(item))
+	    return TRUE;
+    }
+    return StoreDBItemForPage(l, item, context);
+}
+
+/***********************************************************************
+ *		EnumPagesForArticle, EnumArticlesForDocumentPages
+ ***********************************************************************
+ * For each article (there is one), for each of its pages (regions) the
+ * page callback.  TRUE if aborted.
+ */
+static Boolean
+EnumPagesForArticle(void *element, void *enumData)
+{
+    ArticleArrayElement *a = element;
+    HelpLocals *l = enumData;
+    MemHandle mem;
+    Boolean aborted;
+
+    mem = VMVMBlockToMemBlock(l->writeFile, a->AAE_articleBlock);
+    (void) ObjLockObjBlock(mem);
+    l->articleObj = ConstructOptr(mem, OptrToChunk(@ArticleText));
+    aborted = ChunkArrayEnum(ConstructOptr(mem,
+					   OptrToChunk(@ArticleRegionArray)),
+			     l, l->pageCallback);
+    MemUnlock(mem);
+    return aborted;
+}
+
+static Boolean
+EnumArticlesForDocumentPages(MapBlockHeader *map, HelpLocals *l)
+{
+    l->charCount = 0;
+    return ChunkArrayEnum(ConstructOptr(map->MBH_meta.LMBH_handle,
+					OptrToChunk(@ArticleArray)),
+			  l, EnumPagesForArticle);
+}
+
+/***********************************************************************
+ *		AddSpaceToNameArray
+ ***********************************************************************
+ * The help file's names given the room help wants
+ * (HelpFileNameArrayElement) but the document's names did not allow:
+ * the header's data size, then the extra (zeroed) bytes inserted after
+ * each name's data in use, the offsets of the elements after it moved.
+ * Not with ChunkArrayEnum: the elements before the current one have
+ * their new size already, and LMemInsertAt within it confuses it.
+ */
+
+/* (AddSpaceToOneName) FALSE if the element is free (nothing done) */
+static Boolean
+AddSpaceToOneName(optr array, void *element, word change)
+{
+    byte *chunk = LMemDeref(array);
+    NameArrayElement *e = element;
+    word offset;
+
+    if (e->NAE_meta.REH_refCount.WAAH_high == EA_FREE_ELEMENT)
+	return FALSE;
+    /* past the existing data (the header's data size is the new one) */
+    offset = (word) ((byte *) element - chunk +
+		     ((NameArrayHeader *) chunk)->NAH_dataSize - change +
+		     sizeof(NameArrayElement));
+    (void) LMemInsertAt(array, offset, change);
+    return TRUE;
+}
+
+/* (FixChunkArraySizes) the offsets of the elements after element moved
+ * by change */
+static void
+FixChunkArraySizes(optr array, word element, word change)
+{
+    ChunkArrayHeader *h = LMemDeref(array);
+    word *table = (word *) ((byte *) h + h->CAH_offset);
+
+    while (++element != h->CAH_count)
+	table[element] = (word) (table[element] + change);
+}
+
+static void
+AddSpaceToNameArray(HelpLocals *l)
+{
+    MemHandle mem;
+    optr array = LockElementArray(l->helpFile, l->nameArrayVM, &mem);
+    NameArrayHeader *h = LMemDeref(array);
+    word change, i, count;
+
+    change = (word) (sizeof(HelpFileNameArrayElement) -
+		     sizeof(NameArrayElement) - h->NAH_dataSize);
+    h->NAH_dataSize = (word) (h->NAH_dataSize + change);
+    count = h->NAH_meta.EAH_meta.CAH_count;
+    for (i = 0; i < count; i++) {
+	if (AddSpaceToOneName(array, ChunkArrayElementToPtr(array, i, NULL),
+			      change))
+	    FixChunkArraySizes(array, i, change);
+    }
+    VMDirty(mem);
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		WriteDocumentGenerateHelpFile
+ ***********************************************************************
+ * A help file from the document: the compress library if compression is
+ * wanted, the names checked, the file created, the element arrays (char
+ * and para attributes without style references, graphics with their
+ * data, types, names) copied, each page with a context copied through a
+ * temporary text object, room added to the names, the file closed - and
+ * deleted again if copying failed (10/30/00).
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_GENERATE_HELP_FILE
+{
+    HelpLocals l;
+    GeodeHandle lib = 0;
+    MapBlockHeader *map;
+    HelpFileMapBlock *hmap;
+    Boolean error;
+
+    (void) pself;
+    l.compressType = HCT_NONE;
+    if (GetHelpOptions() & HO_COMPRESS) {
+	if (LoadCompressLibrary(&lib))
+	    return;
+	l.compressType = HCT_PKZIP;
+    }
+    l.compressLib = lib;
+    l.documentObj = oself;
+
+    /* the names reasonable (fixed if possible) */
+    CheckFixHelpNames(oself);
+
+    if (CreateHelpFile(oself, &l.helpFile, &hmap))
+	goto quit;
+
+    l.writeFile = GetFileHandle(oself);
+    map = LockMapBlock(oself);
+
+    /* the character, paragraph, graphic and type elements copied */
+    hmap->HFMB_charAttrs = VMCopyVMBlock(l.writeFile,
+					 map->MBH_charAttrElements,
+					 l.helpFile);
+    NukeStyleSheetRefs(l.helpFile, hmap->HFMB_charAttrs);
+    hmap->HFMB_paraAttrs = VMCopyVMBlock(l.writeFile,
+					 map->MBH_paraAttrElements,
+					 l.helpFile);
+    NukeStyleSheetRefs(l.helpFile, hmap->HFMB_paraAttrs);
+    hmap->HFMB_graphics = VMCopyVMBlock(l.writeFile,
+					map->MBH_graphicElements,
+					l.helpFile);
+    /* the graphics' data (VM chains of the elements) too */
+    CopyGraphicData(l.writeFile, l.helpFile, map, hmap);
+    hmap->HFMB_types = VMCopyVMBlock(l.writeFile, map->MBH_typeElements,
+				     l.helpFile);
+    hmap->HFMB_names = VMCopyVMBlock(l.writeFile, map->MBH_nameElements,
+				     l.helpFile);
+    hmap->HFMB_protocolMajor = HELP_FILE_PROTO_MAJOR;
+    hmap->HFMB_protocolMinor = HELP_FILE_PROTO_MINOR;
+    hmap->HFMB_compressType = l.compressType;
+    l.nameArrayVM = hmap->HFMB_names;
+
+    /* the temporary text object for copying the text (no regions) */
+    l.tempText = AllocTempText(VTSF_MULTIPLE_CHAR_ATTRS |
+			       VTSF_MULTIPLE_PARA_ATTRS | VTSF_TYPES |
+			       VTSF_GRAPHICS, 0, l.helpFile, hmap);
+    DBUnlock(hmap);
+
+    /* each page of each article (there is only one) */
+    l.pageCallback = CopyOneHelpPage;
+    error = EnumArticlesForDocumentPages(map, &l);
+
+    FreeTempText(l.tempText);
+    AddSpaceToNameArray(&l);
+    (void) VMClose(l.helpFile, FILE_NO_ERRORS);
+    WriteVMUnlock(map);
+
+    if (error) {
+	/* the help file deleted again */
+	FilePushDir();
+	(void) FileSetStandardPath(SP_HELP_FILES);
+	@call l.documentObj::MSG_GEN_DOCUMENT_GET_FILE_NAME(l.filename);
+	(void) FileDelete(l.filename);
+	FilePopDir();
+    }
+quit:
+    if (l.compressLib)
+	GeodeFreeLibrary(l.compressLib);
+}

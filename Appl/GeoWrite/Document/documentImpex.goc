@@ -1,0 +1,243 @@
+/*
+ * documentImpex.goc -- after documentImpex.asm: WriteDocumentClass:
+ * import and export.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * The transfer format is the text library's (TextTransferBlockHeader in
+ * the transfer VM file), with the page setup of the first section in a
+ * PageSetupInfo block hung on TTBH_pageSetup.  The _DWP text transfer
+ * limit (DisableTextTransferLimit, ReEnableTextTransferLimit) has no C.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the article array of the map block (MapBlockTemp, documentData.goc) */
+@extern chunk ArticleArray;
+
+/***********************************************************************
+ *		WriteDocumentImport
+ ***********************************************************************
+ * The imported text (a text transfer item) replaces the first
+ * article's text, the page setup of its PageSetupInfo becomes the first
+ * section's.  The superclass is told through the queue
+ * (MSG_WRITE_DOCUMENT_FINISH_IMPORT): latent messages still on the
+ * queue would otherwise dirty the document after the save.  Never an
+ * error.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_IMPORT
+{
+    MapBlockHeader *map;
+    TextTransferBlockHeader *tt;
+    PageSetupInfo *psi;
+    MemHandle mh;
+    VMFileHandle tfile = params->ITP_transferVMFile;
+    VMBlockHandle tblock = VMCHAIN_GET_VM_BLOCK(params->ITP_transferVMChain);
+    VMBlockHandle psBlock;
+    optr article;
+    EventHandle event;
+
+    (void) pself;
+    IgnoreUndoAndFlush();
+    map = LockMapBlock(oself);
+    SuspendDocument(oself, map);
+    WriteVMUnlock(map);
+
+    /* first the page setup of the section: the transfer header gives the
+     * page setup block (not checked for 0, as in the asm) */
+    tt = VMLock(tfile, tblock, &mh);
+    psBlock = VMCHAIN_GET_VM_BLOCK(tt->TTBH_pageSetup);
+    VMUnlock(mh);
+
+    psi = VMLock(tfile, psBlock, &mh);
+    UpdateFromPSI(oself, psi);
+    VMUnlock(mh);
+
+    /* then the text pasted (the article is on this thread: a direct
+     * call, as the asm's ObjMessage without MF_FORCE_QUEUE) */
+    article = GetFirstArticle(oself);
+    @call article::MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT(tblock,
+			tfile, 0, TEXT_ADDRESS_PAST_END, 0);
+
+    /* the superclass through the queue, the parameters copied into the
+     * event */
+    event = @record oself::MSG_WRITE_DOCUMENT_FINISH_IMPORT(params);
+    @send , forceQueue oself::MSG_META_DISPATCH_EVENT(event, 0);
+
+    map = LockMapBlock(oself);
+    UnsuspendDocument(oself, map);
+    WriteVMUnlock(map);
+
+    /* the selection at the start of the text, the article dirtied so
+     * that the selection is saved */
+    article = GetFirstArticle(oself);
+    @send article::MSG_VIS_TEXT_SELECT_START();
+    ObjLockObjBlock(OptrToHandle(article));
+    ObjMarkDirty(article);
+    MemUnlock(OptrToHandle(article));
+
+    AcceptUndo();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GetFirstArticle
+ ***********************************************************************
+ * The text object of the first article of the article array.
+ */
+optr GetFirstArticle(optr doc)
+{
+    MapBlockHeader *map = LockMapBlock(doc);
+    ArticleArrayElement *aae;
+    word size, block;
+
+    aae = ChunkArrayElementToPtrHandles(map->MBH_meta.LMBH_handle,
+					OptrToChunk(@ArticleArray), 0, &size);
+    block = aae->AAE_articleBlock;
+    WriteVMUnlock(map);
+
+    return ConstructOptr(WriteVMBlockToMemBlock(doc, block),
+			 OptrToChunk(@ArticleText));
+}
+
+/***********************************************************************
+ *		UpdateFromPSI
+ ***********************************************************************
+ * The page size (through MSG_PRINT_REPORT_PAGE_SIZE) and the columns
+ * and margins of the first section from a PageSetupInfo, each forced
+ * into its legal range; the section recalculated.
+ */
+
+/* forceMarginLegal: between MINIMUM_MARGIN_SIZE and MAXIMUM_MARGIN_SIZE
+ * (unsigned, as the asm's jae/jbe) */
+static word ForceMarginLegal(word value)
+{
+    if (value < MINIMUM_MARGIN_SIZE)
+	value = MINIMUM_MARGIN_SIZE;
+    if (value > MAXIMUM_MARGIN_SIZE)
+	value = MAXIMUM_MARGIN_SIZE;
+    return value;
+}
+
+/* forcePageDimensionLegal: the page width limits for both dimensions */
+static word ForcePageDimensionLegal(word value)
+{
+    if (value < MINIMUM_PAGE_WIDTH_VALUE)
+	value = MINIMUM_PAGE_WIDTH_VALUE;
+    if (value > MAXIMUM_PAGE_WIDTH_VALUE)
+	value = MAXIMUM_PAGE_WIDTH_VALUE;
+    return value;
+}
+
+void UpdateFromPSI(optr doc, const PageSetupInfo *psi)
+{
+    PageSizeReport psr;
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+    word size, value;
+
+    /* the page size; the margins of the report are not read by
+     * MSG_PRINT_REPORT_PAGE_SIZE (the asm left them as they were on the
+     * stack: zero here) */
+    memset(&psr, 0, sizeof psr);
+    psr.PSR_width = ForcePageDimensionLegal(psi->PSI_page.XYS_width);
+    psr.PSR_height = ForcePageDimensionLegal(psi->PSI_page.XYS_height);
+    psr.PSR_layout = psi->PSI_layout;
+    @call doc::MSG_PRINT_REPORT_PAGE_SIZE(&psr);
+
+    map = LockMapBlock(doc);
+    section = SectionArrayEToP(map, 0, &size);
+
+    value = psi->PSI_numColumns;
+    if (value == 0)
+	value++;
+    if (value > MAXIMUM_NUMBER_OF_COLUMNS)
+	value = MAXIMUM_NUMBER_OF_COLUMNS;
+    section->SAE_numColumns = value;
+
+    value = psi->PSI_columnSpacing;
+    if (value < MINIMUM_COLUMN_SPACING)
+	value = MINIMUM_COLUMN_SPACING;
+    if (value > MAXIMUM_COLUMN_SPACING)
+	value = MAXIMUM_COLUMN_SPACING;
+    section->SAE_columnSpacing = value;
+
+    section->SAE_leftMargin = ForceMarginLegal(psi->PSI_leftMargin);
+    section->SAE_topMargin = ForceMarginLegal(psi->PSI_topMargin);
+    section->SAE_rightMargin = ForceMarginLegal(psi->PSI_rightMargin);
+    section->SAE_bottomMargin = ForceMarginLegal(psi->PSI_bottomMargin);
+
+    RecalculateSection(doc, map, section);
+    WriteVMDirty(map);
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		WriteDocumentFinishImport
+ ***********************************************************************
+ * Queued by the import: now the superclass's MSG_GEN_DOCUMENT_IMPORT.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_FINISH_IMPORT
+{
+    (void) pself;
+    (void) @callsuper oself::WriteDocumentClass::MSG_GEN_DOCUMENT_IMPORT(
+		itParams);
+}
+
+/***********************************************************************
+ *		WriteDocumentExport
+ ***********************************************************************
+ * The first article's text as a text transfer item in the transfer
+ * file, with a PageSetupInfo block of the first section (the document's
+ * page size and layout, the section's columns and margins); the export
+ * control told, then the superclass.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_EXPORT
+{
+    VMFileHandle file = params->ITP_transferVMFile;
+    VMBlockHandle ttBlock, psBlock;
+    TextTransferBlockHeader *tt;
+    PageSetupInfo *psi;
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+    MemHandle mh;
+    word size;
+
+    (void) pself;
+    ttBlock = @call GetFirstArticle(oself)::
+		MSG_VIS_TEXT_CREATE_TRANSFER_FORMAT(0, file, 0,
+						    TEXT_ADDRESS_PAST_END, 0);
+
+    /* a block for the PageSetupInfo, hung on the transfer header */
+    tt = VMLock(file, ttBlock, &mh);
+    psBlock = VMAlloc(file, sizeof(PageSetupInfo), 0);
+    tt->TTBH_pageSetup = VMCHAIN_MAKE_FROM_VM_BLOCK(psBlock);
+    VMDirty(mh);
+    VMUnlock(mh);
+
+    /* the first section's setup into it (the rule width is not set: the
+     * block is as VMAlloc gives it, as in the asm) */
+    psi = VMLock(file, psBlock, &mh);
+    psi->PSI_meta.VMC_next = 0;
+
+    map = LockMapBlock(oself);
+    section = SectionArrayEToP(map, 0, &size);
+    psi->PSI_page = map->MBH_pageSize;
+    psi->PSI_layout = map->MBH_pageInfo;
+    psi->PSI_numColumns = section->SAE_numColumns;
+    psi->PSI_columnSpacing = section->SAE_columnSpacing;
+    psi->PSI_leftMargin = section->SAE_leftMargin;
+    psi->PSI_topMargin = section->SAE_topMargin;
+    psi->PSI_rightMargin = section->SAE_rightMargin;
+    psi->PSI_bottomMargin = section->SAE_bottomMargin;
+    WriteVMUnlock(map);
+
+    VMDirty(mh);
+    VMUnlock(mh);
+
+    /* the export control told that we are done */
+    params->ITP_transferVMChain = VMCHAIN_MAKE_FROM_VM_BLOCK(ttBlock);
+    params->ITP_clipboardFormat = CIF_TEXT;
+    params->ITP_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    ImpexImportExportCompleted(params);
+
+    @callsuper();
+}

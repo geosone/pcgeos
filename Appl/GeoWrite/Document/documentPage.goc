@@ -1,0 +1,727 @@
+/*
+ * documentPage.goc -- after documentPage.asm: WriteDocumentClass: adding
+ * and deleting pages of a section, the article regions and flow regions
+ * of a page, the attribute tokens of the styles.  Port32/ABI.md 13bt
+ * (GeoDraw, the model).
+ *
+ * The asm's AddDeletePageToSection kept its state in locals that its
+ * callback CreateArticleRegionCallback reached with ".enter inherit";
+ * here they are a structure (AddDeletePageLocals) passed to the
+ * routine of each flow region.  An article region is found again by its
+ * number after anything that may move the article block.  The
+ * _REGION_LIMIT code (MSG_WRITE_DOCUMENT_DO_REGION_LIMIT_WARNING,
+ * CountArticleRegionsCallback, the limit checks) is off and not here.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's chunks (documentData.goc, MapBlockTemp) */
+@extern chunk ArticleArray;
+
+#define MAP_ARTICLES(map) \
+	ConstructOptr((map)->MBH_meta.LMBH_handle, OptrToChunk(@ArticleArray))
+
+/* WBFixed dest += src (the asm's addwbf; fields of packed structures,
+ * so no pointers) */
+#define ADD_WBFIXED(dest, src) \
+	do { \
+	    word _f = (word) (dest).WBF_frac + (src).WBF_frac; \
+	    (dest).WBF_frac = (byte) _f; \
+	    (dest).WBF_int += (src).WBF_int + (_f >> 8); \
+	} while (0)
+
+/* the asm's AddDeletePageToSection locals that its callback shares */
+typedef struct {
+    word		ADPL_section;
+    word		ADPL_pageNum;
+    optr		ADPL_doc;
+    MapBlockHeader	*ADPL_map;
+    dword		ADPL_position;	/* the page's y position */
+    VMFileHandle	ADPL_vmFile;
+    word		ADPL_numRegions;
+    word		ADPL_insertPos;	/* the region to insert after
+					 * (CA_NULL_ELEMENT: search) */
+} AddDeletePageLocals;
+
+/***********************************************************************
+ *		WriteDocumentAppendPagesViaPosition
+ ***********************************************************************
+ * Pages appended after the page of the position.  This comes from an
+ * article's APPEND_REGION: the document is partly suspended (its size
+ * not sent to the view) until the article's IS_LAST
+ * (MSG_WRITE_DOCUMENT_DELETE_PAGES_AFTER_POSITION).
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_APPEND_PAGES_VIA_POSITION
+{
+    MapBlockHeader *map;
+    word section, page, pageInSection;
+
+    pself->WDI_state |= WDS_SUSPENDED_FOR_APPENDING_REGIONS;
+
+    /* the page number */
+    map = LockMapBlock(oself);
+    FindPageAndSectionAbs(map, x, y, &section, &page);
+    section = MapPageToSectionPage(map, page, &pageInSection);
+    WriteVMUnlock(map);
+
+    @call oself::MSG_WRITE_DOCUMENT_INSERT_APPEND_PAGES_LOW(section,
+				MSG_WRITE_DOCUMENT_APPEND_PAGE, pageInSection);
+}
+
+/***********************************************************************
+ *		WriteDocumentDeletePagesAfterPosition
+ ***********************************************************************
+ * All pages of the section after the page of the position deleted.
+ * This comes from an article's IS_LAST: the pending document size goes
+ * to the view now.
+ */
+@extern method WriteDocumentClass,
+		MSG_WRITE_DOCUMENT_DELETE_PAGES_AFTER_POSITION
+{
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+    word sectionNum, page, size, count;
+
+    pself->WDI_state |= WDS_SUSPENDED_FOR_APPENDING_REGIONS;
+
+    /* the page number */
+    map = LockMapBlock(oself);
+    FindPageAndSectionAbs(map, x, y, &sectionNum, &page);
+    sectionNum = MapPageToSectionPage(map, page, &page);
+    page++;				/* the first page to nuke */
+
+    /* all pages *after* this page */
+    section = SectionArrayEToP(map, sectionNum, &size);
+    count = section->SAE_numPages - page;
+    if (count != 0) {
+	while (count--)
+	    (void) AddDeletePageToSection(oself, map, sectionNum, page,
+					  TRUE, FALSE, FALSE);
+
+	@call oself::MSG_VIS_INVALIDATE();
+
+	/* an invalid area (in automatic recalculation) means something
+	 * unusual happened (wrap around graphics moved from a deleted
+	 * page, say) */
+	if ((miscSettings & WMS_AUTOMATIC_LAYOUT_RECALC) &&
+	    map->MBH_invalidRect.RD_bottom != 0)
+	    @send, forceQueue oself::MSG_WRITE_DOCUMENT_RECALC_INVAL();
+    }
+
+    /* the pending suspends taken care of */
+    AssertIsWriteDocument(oself);
+    pself = ObjDerefGen(oself);
+    pself->WDI_state &= ~WDS_SUSPENDED_FOR_APPENDING_REGIONS;
+    if (pself->WDI_state & WDS_SEND_SIZE_PENDING) {
+	pself->WDI_state &= ~WDS_SEND_SIZE_PENDING;
+	ReallySendDocumentSizeToView(oself, map);
+    }
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		WriteDocumentInsertAppendPagesLow
+ ***********************************************************************
+ * The pages of one master page set inserted before the set of page (in
+ * the section) or appended after it; appending at the end of the
+ * section adds one page.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_INSERT_APPEND_PAGES_LOW
+{
+    MapBlockHeader *map;
+    SectionArrayElement *element;
+    word count, size, mode;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+
+    /* the number of pages to insert and where */
+    element = SectionArrayEToP(map, section, &size);
+    count = element->SAE_numMasterPages;
+    page = (page / count) * count;		/* the set's first page */
+    if (insertOrAppend != MSG_WRITE_DOCUMENT_INSERT_PAGE) {
+	/* append: one set further; at the end one page at a time */
+	page += count;
+	if (page >= element->SAE_numPages) {
+	    page = element->SAE_numPages;
+	    count = 1;
+	}
+    }
+
+    for (; count != 0; count--)
+	(void) AddDeletePageToSection(oself, map, section, page++, FALSE,
+				      FALSE, FALSE);
+
+    WriteVMDirty(map);
+
+    /* redraw the document (not in galley or draft mode) */
+    mode = map->MBH_displayMode;
+    WriteVMUnlock(map);
+    if (mode < VLTDM_GALLEY)
+	@call oself::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		DoesSpaceContainGraphics
+ ***********************************************************************
+ * TRUE if the main body has graphics (other than flow regions) in the
+ * space (space: signed, negative to delete) at position.
+ */
+static Boolean
+DoesSpaceContainGraphics(optr doc, MapBlockHeader *map, dword position,
+			 sdword space)
+{
+    WriteGrObjBodyGraphicsInSpaceParams params;
+    optr body;
+
+    AssertIsWriteDocument(doc);
+    params.WGBGISP_position = position;
+    params.WGBGISP_size = (dword) -space;
+    body = ConstructOptr(WriteVMBlockToMemBlock(doc, map->MBH_grobjBlock),
+			 OptrToChunk(@MainBody));
+    return @call body::MSG_WRITE_GROBJ_BODY_GRAPHICS_IN_SPACE(&params);
+}
+
+/***********************************************************************
+ *		InsDelSpaceInArticleCallback
+ ***********************************************************************
+ * The regions of an article at or below position moved by space; a
+ * region that ends up at or above position (inside deleted space) is
+ * deleted.
+ */
+static void
+InsDelSpaceInArticleCallback(VMFileHandle file, word articleBlock,
+			     MapBlockHeader *map, sdword position,
+			     sdword space)
+{
+    MemHandle mem;
+    optr regions;
+    ArticleRegionArrayElement *region;
+    word count, i;
+
+    /* the article block locked */
+    mem = VMVMBlockToMemBlock(file, articleBlock);
+    (void) ObjLockObjBlock(mem);
+    regions = ConstructOptr(mem, OptrToChunk(@ArticleRegionArray));
+
+    /* the regions that need to be moved: the text region is moved here
+     * (the grobj body moves the grobj object) */
+    i = 0;
+    for (count = ChunkArrayGetCount(regions); count != 0; count--) {
+	region = ChunkArrayElementToPtr(regions, i, NULL);
+	if (position > region->ARAE_meta.VLTRAE_spatialPosition.PD_y) {
+	    i++;
+	    continue;
+	}
+	region->ARAE_meta.VLTRAE_spatialPosition.PD_y += space;
+	if (position < region->ARAE_meta.VLTRAE_spatialPosition.PD_y) {
+	    i++;
+	    continue;
+	}
+	/* deleted (the next region is number i now) */
+	DeleteArticleRegion(regions, region, map);
+    }
+
+    MemUnlock(mem);
+}
+
+/***********************************************************************
+ *		InsertOrDeleteSpace
+ ***********************************************************************
+ * Vertical space (signed: negative to delete) inserted at position: in
+ * the article regions and in the main body (type: the
+ * InsertDeleteSpaceTypes), then the document size to the view.
+ */
+static void
+InsertOrDeleteSpace(optr doc, MapBlockHeader *map, dword position,
+		    sdword space, InsertDeleteSpaceTypes type)
+{
+    DWFixed spaceY, spaceX, positionY, positionX;
+    VMFileHandle file;
+    optr articles, body;
+    ArticleArrayElement *article;
+    word i, count;
+
+    AssertIsWriteDocument(doc);
+
+    spaceY.DWF_int = space;
+    spaceY.DWF_frac = 0;
+    positionY.DWF_int = (sdword) position;
+    positionY.DWF_frac = 0;
+    spaceX.DWF_int = positionX.DWF_int = 0;
+    spaceX.DWF_frac = positionX.DWF_frac = 0;
+
+    /* for each article: each text region moved if needed */
+    file = GetFileHandle(doc);
+    articles = MAP_ARTICLES(map);
+    count = ChunkArrayGetCount(articles);
+    for (i = 0; i < count; i++) {
+	article = ChunkArrayElementToPtr(articles, i, NULL);
+	InsDelSpaceInArticleCallback(file, article->AAE_articleBlock, map,
+				     (sdword) position, space);
+    }
+
+    body = ConstructOptr(WriteVMBlockToMemBlock(doc, map->MBH_grobjBlock),
+			 OptrToChunk(@MainBody));
+    @send body::MSG_VIS_LAYER_INSERT_OR_DELETE_SPACE(type, spaceY, spaceX,
+						     positionY, positionX);
+
+    SendDocumentSizeToView(doc, map);
+}
+
+/***********************************************************************
+ *		ClearArticleTextCachedRegion
+ ***********************************************************************
+ * Meant to clear the gstate region the article's text is translated for
+ * (VTI_gstateRegion to -1); the asm only compares it with -1 and
+ * changes nothing, so this does nothing either.
+ */
+static void
+ClearArticleTextCachedRegion(MemHandle article)
+{
+    (void) article;
+}
+
+/***********************************************************************
+ *		CreateArticleRegionCallback
+ ***********************************************************************
+ * The article region of a flow region of the master page (one call per
+ * flow region of the page being created): the region inserted in the
+ * article's region array in its place (by section and position), the
+ * characters, lines and space deleted from the section before given
+ * back to it, its text region copied, a flow region (grobj) created in
+ * the main body for it, its text flow region calculated, the article
+ * told.
+ */
+static void
+CreateArticleRegionCallback(AddDeletePageLocals *l,
+			    FlowRegionArrayElement *flow)
+{
+    MapBlockHeader *map = l->ADPL_map;
+    ArticleArrayElement *article;
+    ArticleRegionArrayElement *region, *other;
+    SectionArrayElement *section;
+    MemHandle mem, bodyMem;
+    optr regions, text, body, flowRegion;
+    dword y, textRegion;
+    word x, count, remaining, idx, flags, size, articleVM;
+    XYSize regionSize;
+    WriteGrObjBodyFlags bodyFlags;
+
+    /* the article block locked */
+    article = ChunkArrayElementToPtr(MAP_ARTICLES(map), flow->FRAE_article,
+				     NULL);
+    mem = WriteVMBlockToMemBlock(l->ADPL_doc, article->AAE_articleBlock);
+    (void) ObjLockObjBlock(mem);
+    regions = ConstructOptr(mem, OptrToChunk(@ArticleRegionArray));
+    text = ConstructOptr(mem, OptrToChunk(@ArticleText));
+
+    /* what is needed of the flow region (the asm pushed it) */
+    y = l->ADPL_position + (word) flow->FRAE_position.XYO_y;
+    x = (word) flow->FRAE_position.XYO_x;
+    textRegion = flow->FRAE_textRegion;
+    regionSize = flow->FRAE_size;
+
+    count = ChunkArrayGetCount(regions);
+    l->ADPL_numRegions = count;
+
+    if (l->ADPL_insertPos != CA_NULL_ELEMENT) {
+	/* a subsequent region of the same page: after the last one */
+	idx = ++l->ADPL_insertPos;
+	remaining = count - idx;
+    } else {
+	/*
+	 * The place to insert in the region array: before the first
+	 * region of a later section, or one in this section below (or at
+	 * the same height and not left of) the new one.
+	 */
+	idx = 0;
+	for (remaining = count; remaining != 0; remaining--, idx++) {
+	    region = ChunkArrayElementToPtr(regions, idx, NULL);
+	    if (l->ADPL_section < region->ARAE_meta.VLTRAE_section)
+		break;
+	    if (y < (dword) region->ARAE_meta.VLTRAE_spatialPosition.PD_y)
+		break;
+	    if (y > (dword) region->ARAE_meta.VLTRAE_spatialPosition.PD_y)
+		continue;
+	    if (x <= (word) region->ARAE_meta.VLTRAE_spatialPosition.PD_x)
+		break;
+	}
+	l->ADPL_insertPos = idx;
+    }
+
+    /*
+     * The flags of the new region (inserted before number idx):
+     * 1) the first (and only) region in the section: none (IS_LAST is
+     *    not used any more)
+     * 2) after the last region of the section: EMPTY
+     * 3) before an EMPTY region: EMPTY
+     * otherwise none.
+     */
+    flags = 0;
+    if (remaining != l->ADPL_numRegions) {
+	other = ChunkArrayElementToPtr(regions, idx - 1, NULL);
+	if (l->ADPL_section == other->ARAE_meta.VLTRAE_section) {
+	    /* not the first region of the section */
+	    if (remaining == 0) {
+		flags = VLTRF_EMPTY;
+	    } else {
+		other = ChunkArrayElementToPtr(regions, idx, NULL);
+		if (l->ADPL_section != other->ARAE_meta.VLTRAE_section ||
+		    (other->ARAE_meta.VLTRAE_flags & VLTRF_EMPTY))
+		    flags = VLTRF_EMPTY;
+	    }
+	}
+    }
+
+    if (remaining == 0)
+	region = ChunkArrayAppend(regions, sizeof(ArticleRegionArrayElement));
+    else
+	region = ChunkArrayInsertAt(regions,
+				    ChunkArrayElementToPtr(regions, idx, NULL),
+				    sizeof(ArticleRegionArrayElement));
+    ClearArticleTextCachedRegion(mem);
+
+    /* the new element's data (the text region is the grobj's size) */
+    region->ARAE_meta.VLTRAE_spatialPosition.PD_y = (sdword) y;
+    region->ARAE_meta.VLTRAE_spatialPosition.PD_x = x;
+    region->ARAE_meta.VLTRAE_flags = flags;
+    region->ARAE_meta.VLTRAE_size = regionSize;
+    region->ARAE_meta.VLTRAE_section = l->ADPL_section;
+
+    /* the characters, lines and space deleted from the section before
+     * are reclaimed now */
+    WriteVMDirty(map);
+    section = SectionArrayEToP(map, l->ADPL_section, &size);
+    region->ARAE_meta.VLTRAE_charCount = section->SAE_charsDeleted;
+    section->SAE_charsDeleted = 0;
+    region->ARAE_meta.VLTRAE_lineCount = section->SAE_linesDeleted;
+    section->SAE_linesDeleted = 0;
+    region->ARAE_meta.VLTRAE_calcHeight = section->SAE_spaceDeleted;
+    section->SAE_spaceDeleted.WBF_int = 0;
+    section->SAE_spaceDeleted.WBF_frac = 0;
+
+    /* the flow region's text region (if any) copied */
+    if (textRegion != 0)
+	region->ARAE_inheritedTextRegion =
+	    DBRawCopyDBItem(l->ADPL_vmFile, textRegion, l->ADPL_vmFile,
+			    DB_UNGROUPED);
+
+    /* a grobj flow region for the article region */
+    bodyMem = VMVMBlockToMemBlock(l->ADPL_vmFile, map->MBH_grobjBlock);
+    body = ConstructOptr(bodyMem, OptrToChunk(@MainBody));
+    flowRegion = CreateGrObj(
+		(word) region->ARAE_meta.VLTRAE_spatialPosition.PD_x,
+		(dword) region->ARAE_meta.VLTRAE_spatialPosition.PD_y,
+		region->ARAE_meta.VLTRAE_size.XYS_width,
+		region->ARAE_meta.VLTRAE_size.XYS_height,
+		body, &FlowRegionClass, GRAPHIC_STYLE_FLOW_REGION,
+		CA_NULL_ELEMENT, DOCUMENT_FLOW_REGION_LOCKS);
+
+    /* the flow region told its article (no master page) */
+    articleVM = MemBlockToVMBlock(mem);
+    SetFlowRegionAssociation(flowRegion, 0, articleVM);
+    region = ChunkArrayElementToPtr(regions, idx, NULL);
+    region->ARAE_object =
+	((dword) MemBlockToVMBlock(OptrToHandle(flowRegion)) << 16) |
+	OptrToChunk(flowRegion);
+
+    /* the text flow region calculated, unless there are no wrap objects
+     * and no inherited text region */
+    bodyFlags = @call body::MSG_WRITE_GROBJ_BODY_GET_FLAGS();
+    region = ChunkArrayElementToPtr(regions, idx, NULL);
+    if ((bodyFlags & WGOBF_WRAP_AREA_NON_NULL) ||
+	region->ARAE_inheritedTextRegion != 0)
+	(void) RecalcOneFlowRegion(regions, region, l->ADPL_vmFile, body);
+
+    MemUnlock(mem);
+
+    /*
+     * The text recalculated.  A region the text object asked for needs
+     * no recalculation (it is doing just that); one the user added is in
+     * a new article (lines to create) or not (a recalculation).
+     */
+    @send text::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    @send text::MSG_VIS_LARGE_TEXT_REGION_CHANGED(idx);
+}
+
+/***********************************************************************
+ *		AddDeletePageToSection
+ ***********************************************************************
+ * A page of a section added before page (in the section), or deleted.
+ * createOnly: the page's article regions only (no space inserted);
+ * userAction: a direct action of the user (no question about graphics
+ * on a page to delete).  TRUE if aborted.
+ */
+Boolean
+AddDeletePageToSection(optr doc, MapBlockHeader *map, word sectionNum,
+		       word pageNum, Boolean delete, Boolean createOnly,
+		       Boolean userAction)
+{
+    AddDeletePageLocals l;
+    InsertDeleteSpaceTypes insDelParam;
+    SectionArrayElement *section;
+    FlowRegionArrayElement *flow;
+    RectDWord invalRect;
+    MemHandle mp;
+    optr flowRegions;
+    word pageHeight, size, i, count, answer;
+    sdword space;
+    Boolean aborted = FALSE;
+
+    AssertIsWriteDocument(doc);
+    IgnoreUndoNoFlush();
+    SuspendFlowRegionNotifications();
+
+    l.ADPL_section = sectionNum;
+    l.ADPL_pageNum = pageNum;
+    l.ADPL_doc = doc;
+    l.ADPL_map = map;
+    l.ADPL_vmFile = GetFileHandle(doc);
+    l.ADPL_numRegions = 0;
+    /* the region to insert AFTER: searched in the article for the first
+     * region, the following regions of the page go after it in order
+     * (the order of the master page) */
+    l.ADPL_insertPos = CA_NULL_ELEMENT;
+
+    /* assume objects are biffed */
+    insDelParam =
+	IDST_MOVE_OBJECTS_BELOW_AND_RIGHT_OF_INSERT_POINT_OR_DELETED_SPACE |
+	IDST_RESIZE_OBJECTS_INTERSECTING_SPACE |
+	IDST_DELETE_OBJECTS_SHRUNK_TO_ZERO_SIZE;
+
+    /* the space to add to the document */
+    section = SectionArrayEToP(map, sectionNum, &size);
+    pageHeight = map->MBH_pageSize.XYS_height;
+    l.ADPL_position = (dword) pageHeight * pageNum +
+	FindSectionPosition(map, sectionNum);
+    space = pageHeight;
+
+    if (!createOnly) {
+	if (delete) {
+	    space = -space;
+	    if (!userAction) {
+		/* deleting for the text: not in DTP mode, and graphics on
+		 * the page may keep it */
+		if (miscSettings & WMS_DTP_MODE)
+		    goto done;
+		if (DoesSpaceContainGraphics(doc, map, l.ADPL_position,
+					     space)) {
+		    /* "do not delete pages with graphics" honored */
+		    if (miscSettings & WMS_DO_NOT_DELETE_PAGES_WITH_GRAPHICS)
+			goto done;
+		    answer = ComplexQuery(@DeleteGraphicsOnPageString,
+				&DeleteGraphicsOnPageTable,
+				(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				(GIT_MULTIPLE_RESPONSE <<
+				 CDBF_INTERACTION_TYPE_OFFSET));
+		    if (answer == IC_NULL || answer == IC_DISMISS) {
+			/* Cancel */
+			aborted = TRUE;
+			goto done;
+		    }
+		    if (answer == IC_NO) {
+			/* Move (YES is Delete): the objects moved, the
+			 * area recalculated */
+			insDelParam =
+	IDST_MOVE_OBJECTS_BELOW_AND_RIGHT_OF_INSERT_POINT_OR_DELETED_SPACE |
+	IDST_MOVE_OBJECTS_INTERSECTING_DELETED_SPACE |
+	IDST_MOVE_OBJECTS_INSIDE_DELETED_SPACE_BY_AMOUNT_DELETED;
+			invalRect.RD_bottom = (sdword) l.ADPL_position;
+			invalRect.RD_top = (sdword) l.ADPL_position + space;
+			invalRect.RD_left = 0;
+			invalRect.RD_right = map->MBH_pageSize.XYS_width;
+			AddRectToInval(map, &invalRect);
+		    }
+		}
+	    }
+	}
+
+	InsertOrDeleteSpace(doc, map, l.ADPL_position, space, insDelParam);
+
+	/* the number of pages */
+	section = SectionArrayEToP(map, sectionNum, &size);
+	section->SAE_numPages += delete ? -1 : 1;
+	map->MBH_totalPages += delete ? -1 : 1;
+	WriteVMDirty(map);
+    }
+
+    if (!delete) {
+	/* suspend all articles */
+	SuspendDocument(doc, map);
+
+	/* the master page of the page, its flow regions */
+	section = SectionArrayEToP(map, sectionNum, &size);
+	mp = WriteVMBlockToMemBlock(doc, section->SAE_masterPages[
+					pageNum % section->SAE_numMasterPages]);
+	(void) ObjLockObjBlock(mp);
+	flowRegions = ConstructOptr(mp, OptrToChunk(@FlowRegionArray));
+	count = ChunkArrayGetCount(flowRegions);
+	for (i = 0; i < count; i++) {
+	    flow = ChunkArrayElementToPtr(flowRegions, i, NULL);
+	    CreateArticleRegionCallback(&l, flow);
+	}
+	MemUnlock(mp);
+
+	/* unsuspend all articles (causes redraw) */
+	UnsuspendDocument(doc, map);
+    }
+
+    /* updates (a page has been added) */
+    SendNotification(doc, map, NF_PAGE | NF_TOTAL_PAGES);
+
+done:
+    UnsuspendFlowRegionNotifications();
+    AcceptUndo();
+    return aborted;
+}
+
+/***********************************************************************
+ *		SetFlowRegionAssociation
+ ***********************************************************************
+ * The master page and article (VM blocks) a flow region belongs to.
+ */
+void
+SetFlowRegionAssociation(optr flowRegion, word masterPage, word article)
+{
+    @send flowRegion::MSG_FLOW_REGION_SET_ASSOCIATION(masterPage, article);
+}
+
+/***********************************************************************
+ *		DeleteArticleRegion
+ ***********************************************************************
+ * An article region deleted (its grobj object cleared, the article
+ * told).  What it held (characters, lines, height) goes to the region
+ * before it in the section, else to the next one in the section if that
+ * is not empty, else to the section (SAE_charsDeleted ...), which gives
+ * it to its next new region.
+ */
+void
+DeleteArticleRegion(optr regionArray, ArticleRegionArrayElement *region,
+		    MapBlockHeader *map)
+{
+    MemHandle mem = OptrToHandle(regionArray);
+    ArticleRegionArrayElement *dest = NULL, *next;
+    SectionArrayElement *section;
+    optr obj;
+    word num, sectionNum, count, size;
+
+    num = ChunkArrayPtrToElement(regionArray, region);
+    obj = ConstructOptr(VMBlockToMemBlockRef(mem,
+					(word) (region->ARAE_object >> 16)),
+			(ChunkHandle) region->ARAE_object);
+    @send obj::MSG_GO_CLEAR();
+    @call ConstructOptr(mem, OptrToChunk(@ArticleText))::
+	MSG_VIS_LARGE_TEXT_REGION_CHANGED(num);
+
+    /* the gstate region the text is translated for */
+    ClearArticleTextCachedRegion(mem);
+    region = ChunkArrayElementToPtr(regionArray, num, NULL);
+    sectionNum = region->ARAE_meta.VLTRAE_section;
+    count = ChunkArrayGetCount(regionArray);
+
+    /* not the first region and the one before in the same section:
+     * that one */
+    if (num != 0) {
+	dest = ChunkArrayElementToPtr(regionArray, num - 1, NULL);
+	if (dest->ARAE_meta.VLTRAE_section != sectionNum)
+	    dest = NULL;
+    }
+    /* else the next one, if it is in the same section and not empty */
+    if (dest == NULL && num + 1 < count) {
+	next = ChunkArrayElementToPtr(regionArray, num + 1, NULL);
+	if (next->ARAE_meta.VLTRAE_section == sectionNum &&
+	    !(next->ARAE_meta.VLTRAE_flags & VLTRF_EMPTY))
+	    dest = next;
+    }
+    region = ChunkArrayElementToPtr(regionArray, num, NULL);
+
+    if (dest == NULL) {
+	/* the last region in the section: the amounts kept safe in the
+	 * section */
+	section = SectionArrayEToP(map, sectionNum, &size);
+	section->SAE_charsDeleted += region->ARAE_meta.VLTRAE_charCount;
+	section->SAE_linesDeleted += region->ARAE_meta.VLTRAE_lineCount;
+	ADD_WBFIXED(section->SAE_spaceDeleted,
+		    region->ARAE_meta.VLTRAE_calcHeight);
+	WriteVMDirty(map);
+    } else {
+	dest->ARAE_meta.VLTRAE_charCount += region->ARAE_meta.VLTRAE_charCount;
+	dest->ARAE_meta.VLTRAE_lineCount += region->ARAE_meta.VLTRAE_lineCount;
+	ADD_WBFIXED(dest->ARAE_meta.VLTRAE_calcHeight,
+		    region->ARAE_meta.VLTRAE_calcHeight);
+    }
+
+    ChunkArrayDelete(regionArray, region);
+}
+
+/***********************************************************************
+ *		Suspend/UnsuspendFlowRegionNotifications
+ ***********************************************************************/
+
+void
+SuspendFlowRegionNotifications(void)
+{
+    suspendNotification++;
+}
+
+void
+UnsuspendFlowRegionNotifications(void)
+{
+    suspendNotification--;
+}
+
+/***********************************************************************
+ *		WriteDocumentGetGraphicTokensForStyle
+ ***********************************************************************
+ * The line and area attribute tokens of a graphic style.
+ */
+@extern method WriteDocumentClass,
+		MSG_WRITE_DOCUMENT_GET_GRAPHIC_TOKENS_FOR_STYLE
+{
+    VMFileHandle file;
+    MapBlockHeader *map;
+    MemHandle mem;
+    word block;
+    GrObjStyleElement *element;
+
+    (void) pself;
+    file = GetFileHandle(oself);
+    map = LockMapBlock(oself);
+    block = map->MBH_graphicStyles;
+    WriteVMUnlock(map);
+
+    (void) VMLock(file, block, &mem);
+    element = ChunkArrayElementToPtrHandles(mem, VM_ELEMENT_ARRAY_CHUNK,
+					    style, NULL);
+    *lineAttr = element->GSE_lineAttrToken;
+    *areaAttr = element->GSE_areaAttrToken;
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		WriteDocumentGetTextTokensForStyle
+ ***********************************************************************
+ * The character and paragraph attribute tokens of a text style.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_GET_TEXT_TOKENS_FOR_STYLE
+{
+    VMFileHandle file;
+    MapBlockHeader *map;
+    MemHandle mem;
+    word block;
+    TextStyleElementHeader *element;
+
+    (void) pself;
+    file = GetFileHandle(oself);
+    map = LockMapBlock(oself);
+    block = map->MBH_textStyles;
+    WriteVMUnlock(map);
+
+    (void) VMLock(file, block, &mem);
+    element = ChunkArrayElementToPtrHandles(mem, VM_ELEMENT_ARRAY_CHUNK,
+					    style, NULL);
+    *charAttr = element->TSEH_charAttrToken;
+    *paraAttr = element->TSEH_paraAttrToken;
+    VMUnlock(mem);
+}

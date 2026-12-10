@@ -1,0 +1,172 @@
+/*
+ * documentConvert.goc -- after documentConvert.asm: WriteDocumentClass:
+ * converting documents of earlier versions.  Port32/ABI.md 13bt (GeoDraw,
+ * the model).
+ *
+ * A 1.X document (protocol 1.x) is converted by the convert library ("1.X
+ * Document Converter", Library/Convert), loaded only for this from the
+ * top of SP_SYSTEM and freed again (CInclude/Internal/convert.goh: its
+ * protocol, file name and entry numbers; GeoDraw's documentConvert.goc
+ * the model): the old blocks are listed, a new document is made in the
+ * same file, the old text, header and footer go into the new article,
+ * header and footer objects, the old blocks are freed.  A later
+ * incompatible document keeps a text transfer item in its map block,
+ * which replaces the new article's text.  Under DBCS the library is not
+ * loaded (an error); the DBCS build has no C.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the article array of the map block (MapBlockTemp, documentData.goc) */
+@extern chunk ArticleArray;
+
+/*
+ * getHdrFtr: the text object of a header or footer (hdrFtr: VM block in
+ * the high word, chunk in the low word, as MPBH_header) of the file
+ */
+static optr GetHdrFtr(VMFileHandle file, dword hdrFtr)
+{
+    optr guardian = ConstructOptr(VMVMBlockToMemBlock(file,
+						      (VMBlockHandle)
+						      (hdrFtr >> 16)),
+				  (ChunkHandle) (hdrFtr & 0xffff));
+
+    return @call guardian::MSG_GOVG_GET_VIS_WARD_OD();
+}
+
+/*
+ * createLockSuspendGetParams: the new document made in the file, its map
+ * block locked (returned) and the document suspended; the articles get
+ * their upward link to the document (the conversion needs it) and
+ * params the first article's text object, the first master page's
+ * header and footer text objects and the text styles.
+ */
+static MapBlockHeader *CreateLockSuspendGetParams(optr doc,
+						  VMFileHandle file,
+						  ConvertOldGWParams *params)
+{
+    MapBlockHeader *map;
+    ArticleArrayElement *aae;
+    SectionArrayElement *section;
+    MasterPageBlockHeader *mp;
+    MemHandle mh;
+    word size;
+
+    (void) @call doc::MSG_GEN_DOCUMENT_INITIALIZE_DOCUMENT_FILE();
+
+    map = LockMapBlock(doc);
+    SuspendDocument(doc, map);
+
+    /* for this to work at all we need upward linkage from the article to
+     * the document */
+    SendToAllArticles(doc, map,
+		      @record NullOptr::MSG_WRITE_ARTICLE_SET_VIS_PARENT(doc));
+
+    /* the first article */
+    aae = ChunkArrayElementToPtrHandles(map->MBH_meta.LMBH_handle,
+					OptrToChunk(@ArticleArray), 0, &size);
+    params->COGWP_mainObj = ConstructOptr(
+		WriteVMBlockToMemBlock(doc, aae->AAE_articleBlock),
+		OptrToChunk(@ArticleText));
+
+    /* the header and footer of the first section's first master page */
+    section = SectionArrayEToP(map, 0, &size);
+    mp = VMLock(file, section->SAE_masterPages[0], &mh);
+    params->COGWP_headerObj = GetHdrFtr(file, mp->MPBH_header);
+    params->COGWP_footerObj = GetHdrFtr(file, mp->MPBH_footer);
+    VMUnlock(mh);
+
+    params->COGWP_mainStyle = TEXT_STYLE_NORMAL;
+    params->COGWP_headerStyle = TEXT_STYLE_HEADER;
+    params->COGWP_footerStyle = TEXT_STYLE_FOOTER;
+    return map;
+}
+
+/***********************************************************************
+ *		WriteDocumentUpdateEarlierIncompatibleDocument
+ ***********************************************************************
+ * A 1.X document converted to the current format (or a later
+ * incompatible one's transfer item taken in).  FALSE on success (the
+ * asm also returned ax = TRUE, "update the protocol": the document
+ * control updates it unless told to keep it), TRUE on an error (the
+ * protocol unreadable, the library not found).
+ */
+@extern method WriteDocumentClass,
+	MSG_GEN_DOCUMENT_UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT
+{
+    VMFileHandle file = pself->GDI_fileHandle;
+    VMBlockHandle mapBlock;
+    ProtocolNumber oldProtocol;
+    ConvertOldGWParams convertParams;
+    PageSetupInfo psetup;
+    MapBlockHeader *map;
+    GeodeHandle lib;
+    GeodeLoadError err;
+    MemHandle blockList;
+
+    IgnoreUndoAndFlush();
+
+    mapBlock = VMGetMapBlock(file);
+
+    /* the old protocol: 1.x is a 1.X document, else the map block is a
+     * text transfer item */
+    if (FileGetHandleExtAttributes(file, FEA_PROTOCOL, &oldProtocol,
+				   sizeof oldProtocol)) {
+	AcceptUndo();
+	return TRUE;
+    }
+
+    if (oldProtocol.PN_major != 1) {
+	/* the transfer item replaces the new article's text, then is
+	 * freed (the asm sent the message without MF_STACK, its
+	 * parameters in its locals: as the article is run by this thread
+	 * the send was a direct call; here a call with the parameters) */
+	map = CreateLockSuspendGetParams(oself, file, &convertParams);
+	@call convertParams.COGWP_mainObj::
+		MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT(mapBlock, file,
+				0, TEXT_ADDRESS_PAST_END, 0);
+	VMFreeVMChain(file, VMCHAIN_MAKE_FROM_VM_BLOCK(mapBlock));
+    } else {
+	/* load the conversion library (the current path stays where it
+	 * was set, as in the asm) */
+	if (FileSetCurrentPath(CONVERT_LIB_DISK_HANDLE, CONVERT_LIB_DIR) ==
+	    NullHandle) {
+	    AcceptUndo();
+	    return TRUE;
+	}
+	lib = GeodeUseLibrary(CONVERT_LIB_PATH, CONVERT_PROTO_MAJOR,
+			      CONVERT_PROTO_MINOR, &err);
+	if (!lib) {
+	    AcceptUndo();
+	    return TRUE;
+	}
+
+	/* save a list of the blocks in the file */
+	blockList = ((ConvertGetVMBlockListFunc *)
+		     ProcGetLibraryEntry(lib,
+				CONVERT_ENTRY_GET_VM_BLOCK_LIST))(file);
+
+	/* create a new document, the old one's contents into it */
+	map = CreateLockSuspendGetParams(oself, file, &convertParams);
+	((ConvertOldGeoWriteDocumentFunc *)
+	 ProcGetLibraryEntry(lib, CONVERT_ENTRY_OLD_GEOWRITE_DOCUMENT))
+		(file, mapBlock, &psetup, &convertParams);
+
+	/* the old blocks freed */
+	((ConvertDeleteViaBlockListFunc *)
+	 ProcGetLibraryEntry(lib, CONVERT_ENTRY_DELETE_VIA_BLOCK_LIST))
+		(file, blockList);
+
+	VMSetAttributes(file, VMA_OBJECT_ATTRS, 0);
+
+	UpdateFromPSI(oself, &psetup);
+
+	GeodeFreeLibrary(lib);
+    }
+
+    UnsuspendDocument(oself, map);
+    WriteVMUnlock(map);
+
+    AcceptUndo();
+    return FALSE;
+}

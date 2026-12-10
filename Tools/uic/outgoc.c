@@ -28,6 +28,11 @@
  *			written to <file>, for the .goc files that use it
  *	-i <file>	begin the output with @include <<file>> (repeated:
  *			in this order): the headers of the classes
+ *	-H <resource>:<type>[=<init>]
+ *			the resource's block header is a <type> (goc's
+ *			@header), whose own fields after the LMem or
+ *			object block header <init> gives (else 0): the
+ *			header an asm .rdef user wrote after uic's
  *
  ***********************************************************************/
 #include    <config.h>
@@ -54,6 +59,9 @@ static int  numOnlyResources = 0;
 static char *includes[MAX_GOC_OPTIONS];
 static int  numIncludes = 0;
 static char *externFile = NULL;
+/* -H: <resource>:<type>[=<init>], the header of a resource */
+static char *headers[MAX_GOC_OPTIONS];
+static int  numHeaders = 0;
 /* -N: vardata not written (goc takes no vardata of another class, such
  * as a specific UI's on a generic object: the code adds it).  As
  * <class>:<vardata> (the class as the .ui names it) only on objects of
@@ -106,6 +114,8 @@ GocOption(int option, char *arg)
 	includes[numIncludes++] = arg;
     } else if (option == 'x') {
 	externFile = arg;
+    } else if (option == 'H' && numHeaders < MAX_GOC_OPTIONS) {
+	headers[numHeaders++] = arg;
     } else if (option == 'N' && numOmitVarData < MAX_GOC_OPTIONS) {
 	omitVarData[numOmitVarData++] = arg;
     } else if (option == 'S') {
@@ -1250,6 +1260,8 @@ EspData(const char *in, int *count, int bytes)
 		}
 	    } else {
 		/* the operands, at the commas outside of <>, () and quotes */
+		int	afterProcess = 0;
+
 		q = args;
 		while (q < args + alen) {
 		    const char	*op = q;
@@ -1300,6 +1312,21 @@ EspData(const char *in, int *count, int bytes)
 			 * with the segment) */
 			continue;
 		    }
+		    if (!bytes && isOptr && olen == 7 &&
+			strncmp(op, "process", 7) == 0) {
+			/* (UN_OPTR process[, 0]: the geode's process) */
+			if (n++ > 0) {
+			    StrAdd(&s, ", ", 2);
+			}
+			StrAdd(&s, "GOCR_PROCESS_OPTR", -1);
+			afterProcess = 1;
+			continue;
+		    }
+		    if (afterProcess && olen == 1 && *op == '0') {
+			afterProcess = 0;	/* (its chunk) */
+			continue;
+		    }
+		    afterProcess = 0;
 		    if (n++ > 0) {
 			StrAdd(&s, ", ", 2);
 		    }
@@ -1664,6 +1691,11 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 		       strlen(c)) {
 		/* a class (VisBitmapToolItem's toolClass): its address */
 		Output("&%s;\n", c);
+	    } else if (comp->type == DWORD_COMP_SYM && isdigit((unsigned char) c[0])) {
+		/* a number for a dword, which may be an optr in C
+		 * (TextRuler's tabControl): goc takes an optr's value
+		 * only as @<object>, a name or (<expression>) */
+		Output("(%s);\n", c);
 	    } else {
 		Output("%s;\n", c);
 	    }
@@ -1841,6 +1873,10 @@ static const CompMap compMaps[] = {
 		   "selectStart", "selectEnd", "", "", "", "", "", "", "",
 		   "", "lrMargin", "tbMargin", "washColor", "maxLength",
 		   "filters", "output", "", "", "", "", NULL } },
+    /* (VLTI_draftRegionSize: an XYSize) */
+    { "VisLargeText", { "regionArray", "displayMode", "regionSpacing",
+			"draftRegionWidth draftRegionHeight", "totalHeight",
+			"displayModeWidth", "flags", "attrs", NULL } },
     { "VisRuler", { "rulerAttrs", "type", "constrainStrategy",
 		    "minIncrement", "scale", "origin", "referenceX referenceY",
 		    "mouseMark", "gWin", "slaveRuler", "gridX gridY",
@@ -2143,6 +2179,19 @@ OutputVarData(Symbol *object)
 		    *comma = '\0';
 		    Output("    %s = ConstructOptr(%s, %s);\n", name, comma + 1,
 			   c);
+		    free(c);
+		    continue;
+		}
+		while (isspace((unsigned char) *c)) {
+		    memmove(c, c + 1, strlen(c));
+		}
+		if (n == 2 && strncmp(c, "OptrToChunk(@", 13) == 0 &&
+		    strlen(c) > 17 && strcmp(c + strlen(c) - 4, "), 0") == 0) {
+		    /* word offset X, 0: an optr in the asm's order, the
+		     * chunk and handle 0 (the object's block): @X
+		     * (ATTR_GEN_TEXT_SET_OBJECT_ENABLED_WHEN_TEXT_EXISTS) */
+		    Output("    %s = @%.*s;\n", name, (int)(strlen(c) - 17),
+			   c + 13);
 		    free(c);
 		    continue;
 		}
@@ -2738,6 +2787,37 @@ OutputGocChunk(Symbol *sym)
 }
 
 /***********************************************************************
+ *				OutputGocHeader
+ ***********************************************************************
+ * SYNOPSIS:	    The @header line of a resource given with -H (goc
+ *		    must have it before the resource's chunks).
+ * CALLED BY:	    DoGocOutput
+ ***********************************************************************/
+static void
+OutputGocHeader(Symbol *resource)
+{
+    size_t  len = strlen(resource->name);
+    int	    i;
+
+    for (i = 0; i < numHeaders; i++) {
+	const char  *h = headers[i];
+	const char  *type, *init;
+
+	if (strncmp(h, resource->name, len) != 0 || h[len] != ':') {
+	    continue;
+	}
+	type = h + len + 1;
+	init = strchr(type, '=');
+	if (init == NULL) {
+	    Output("@header %s = 0;\n", type);
+	} else {
+	    Output("@header %.*s = %s;\n", (int)(init - type), type, init + 1);
+	}
+	return;
+    }
+}
+
+/***********************************************************************
  *				DoGocOutput
  ***********************************************************************
  * SYNOPSIS:	    Write everything the file defines as goc source.
@@ -2776,6 +2856,7 @@ DoGocOutput(void)
 	    Output(", notDetachable");
 	}
 	Output(";\n");
+	OutputGocHeader(resource);
 	MarkInlineMonikers(resource);
 	/* the monikers first: goc wants one defined where it is used */
 	for (sym = resource->data.symResource.firstObject;

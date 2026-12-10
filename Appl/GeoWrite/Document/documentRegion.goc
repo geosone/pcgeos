@@ -1,0 +1,974 @@
+/*
+ * documentRegion.goc -- after documentRegion.asm: WriteDocumentClass:
+ * recalculating the layout, the text flow regions of the master pages
+ * and the article regions.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * A flow region's text region is the shape the text flows in: the
+ * region's rectangle, less what the graphics that wrap around cover
+ * ("flow around"), cut to what the graphics that wrap inside cover
+ * ("flow through"), and to an inherited region (an article region's, from
+ * its master page); then cut down to one band per line and one swath
+ * (MungeRegion).  Its outline is the draw region, the commands
+ * FlowRegionClass draws (CalculateDrawRegion).  Both are DB items of the
+ * document's file.
+ *
+ * Regions are the kernel's (Internal/grWinInt.h): words of a band's
+ * bottom y, its on/off x pairs, EOREGREC, one more EOREGREC at the end;
+ * GrGetPathRegion's block has the bounds (a Rectangle) first.  The asm
+ * walked them with pointers into chunks whose blocks do not move on a
+ * resize in place; the C walks them by word index and dereferences the
+ * chunk again after each LMem call.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+#include <Internal/grWinInt.h>
+
+/*
+ * The map block's section and article arrays (documentData.goc's
+ * MapBlockTemp, the asm's "offset SectionArray", "offset ArticleArray")
+ */
+@extern chunk SectionArray;
+@extern chunk ArticleArray;
+
+/*
+ * RECALC_LOCALS: what the routines that calculate a flow region's text
+ * region share.  The destinations of the regions (the asm's fptrs
+ * destTextRegion, destDrawRegion) are an element of a chunk array
+ * (FlowRegionArray of a master page block, ArticleRegionArray of an
+ * article block; the block locked) and the offsets of the two DB items
+ * in it: the element is found again for each store.
+ */
+typedef struct {
+    PointDWord		RL_flowPosition;
+    XYSize		RL_flowSize;
+    dword		RL_flowObject;		/* VM block, chunk handle */
+    DBGroupAndItem	RL_inheritedTextRegion;
+    optr		RL_destArray;
+    word		RL_destElement;
+    word		RL_destTextOffset;	/* in the element */
+    word		RL_destDrawOffset;
+    optr		RL_grobjBody;
+    VMFileHandle	RL_fileHandle;
+    Boolean		RL_masterPageFlag;
+} RecalcLocals;
+
+/* the DB item at offset of the destination element / stored there */
+static DBGroupAndItem
+GetDestItem(const RecalcLocals *l, word offset)
+{
+    DBGroupAndItem item;
+    byte *e = ChunkArrayElementToPtr(l->RL_destArray, l->RL_destElement,
+				     NULL);
+
+    memcpy(&item, e + offset, sizeof(item));
+    return item;
+}
+
+static void
+SetDestItem(const RecalcLocals *l, word offset, DBGroupAndItem item)
+{
+    byte *e = ChunkArrayElementToPtr(l->RL_destArray, l->RL_destElement,
+				     NULL);
+
+    memcpy(e + offset, &item, sizeof(item));
+}
+
+static Boolean CalculateRegionForFlowRegion(RecalcLocals *l);
+
+/***********************************************************************
+ *		DocPageSetup
+ ***********************************************************************/
+
+static void RecalculateMPTextFlowRegions_int(RecalcLocals *l,
+					     MemHandle mpBlock);
+
+/*
+ * RecalculateMPTextFlowRegions: the regions stored with each flow region
+ * of the master page (VM block mpBlock), if anything in its body wraps
+ */
+void
+RecalculateMPTextFlowRegions(optr doc, word mpBlock)
+{
+    RecalcLocals l;
+    MemHandle mem;
+    optr body;
+    WriteGrObjBodyFlags flags;
+
+    AssertIsWriteDocument(doc);
+
+    IgnoreUndoNoFlush();
+
+    l.RL_fileHandle = GetFileHandle(doc);
+
+    /* first the "flow inside" and the "flow around" paths of the body
+     * are needed */
+    mem = WriteVMBlockToMemBlock(doc, mpBlock);
+    body = ConstructOptr(mem, OptrToChunk(@MasterPageBody));
+    flags = @call body::MSG_WRITE_GROBJ_BODY_GET_FLAGS();
+    if (flags & WGOBF_WRAP_AREA_NON_NULL) {
+	l.RL_grobjBody = body;
+	RecalculateMPTextFlowRegions_int(&l, mem);
+    }
+
+    AcceptUndo();
+}
+
+/***********************************************************************
+ *		DocRegion
+ ***********************************************************************/
+
+static void
+RecalculateMPTextFlowRegions_int(RecalcLocals *l, MemHandle mpBlock)
+{
+    optr array = ConstructOptr(mpBlock, OptrToChunk(@FlowRegionArray));
+    FlowRegionArrayElement *e;
+    word count, i;
+    dword fo;
+    optr flow;
+
+    l->RL_inheritedTextRegion = 0;
+
+    ObjLockObjBlock(mpBlock);
+    ObjMarkDirty(array);
+    count = ChunkArrayGetCount(array);
+
+    for (i = 0; i < count; i++) {
+	e = ChunkArrayElementToPtr(array, i, NULL);
+	/* (the high words 0, also for negative positions) */
+	l->RL_flowPosition.PD_x = (word) e->FRAE_position.XYO_x;
+	l->RL_flowPosition.PD_y = (word) e->FRAE_position.XYO_y;
+	l->RL_flowSize = e->FRAE_size;
+	l->RL_flowObject = e->FRAE_flowObject;
+	l->RL_destArray = array;
+	l->RL_destElement = i;
+	l->RL_destTextOffset = offsetof(FlowRegionArrayElement,
+					FRAE_textRegion);
+	l->RL_destDrawOffset = offsetof(FlowRegionArrayElement,
+					FRAE_drawRegion);
+	l->RL_masterPageFlag = TRUE;
+	if (CalculateRegionForFlowRegion(l)) {
+	    /* the flow region changed: invalidate it */
+	    fo = l->RL_flowObject;
+	    flow = ConstructOptr(VMVMBlockToMemBlock(l->RL_fileHandle,
+						     (word) (fo >> 16)),
+				 (ChunkHandle) (word) fo);
+	    @send flow::MSG_GO_INVALIDATE();
+	}
+    }
+
+    MemUnlock(OptrToHandle(l->RL_grobjBody));
+}
+
+/*
+ * RecalcOneFlowRegionLow: the text region of the article region (element
+ * of array) for its flow region; TRUE if it changed (a recalculation is
+ * needed)
+ */
+static Boolean
+RecalcOneFlowRegionLow(RecalcLocals *l, optr array, word element)
+{
+    ArticleRegionArrayElement *e = ChunkArrayElementToPtr(array, element,
+							  NULL);
+
+    l->RL_inheritedTextRegion = e->ARAE_inheritedTextRegion;
+    l->RL_flowPosition = e->ARAE_meta.VLTRAE_spatialPosition;
+    l->RL_flowSize = e->ARAE_meta.VLTRAE_size;
+    l->RL_flowObject = e->ARAE_object;
+    l->RL_destArray = array;
+    l->RL_destElement = element;
+    l->RL_destTextOffset = offsetof(ArticleRegionArrayElement,
+				    ARAE_meta.VLTRAE_region);
+    l->RL_destDrawOffset = offsetof(ArticleRegionArrayElement,
+				    ARAE_drawRegion);
+    l->RL_masterPageFlag = FALSE;
+    return CalculateRegionForFlowRegion(l);
+}
+
+/*
+ * RecalcInvalidCallback: the regions of the article (an element of the
+ * map's ArticleArray) in the map's invalid area recalculated; the text
+ * told of each that changed (the document invalidated the first time:
+ * *invalidated)
+ */
+static void
+RecalcInvalidCallback(RecalcLocals *l, optr doc, MapBlockHeader *map,
+		      const ArticleArrayElement *article,
+		      Boolean *invalidated)
+{
+    MemHandle mem;
+    optr array, text;
+    ArticleRegionArrayElement *e;
+    word count, i;
+    dword pos;
+
+    mem = VMVMBlockToMemBlock(l->RL_fileHandle, article->AAE_articleBlock);
+    ObjLockObjBlock(mem);
+    array = ConstructOptr(mem, OptrToChunk(@ArticleRegionArray));
+    text = ConstructOptr(mem, OptrToChunk(@ArticleText));
+
+    count = ChunkArrayGetCount(array);
+    for (i = 0; i < count; i++) {
+	e = ChunkArrayElementToPtr(array, i, NULL);
+
+	/* is the region in the invalid area?  (unsigned, as the asm
+	 * compared) */
+	pos = (dword) e->ARAE_meta.VLTRAE_spatialPosition.PD_x;
+	if (pos > (dword) map->MBH_invalidRect.RD_right)
+	    continue;
+	pos += e->ARAE_meta.VLTRAE_size.XYS_width;
+	if (pos < (dword) map->MBH_invalidRect.RD_left)
+	    continue;
+	pos = (dword) e->ARAE_meta.VLTRAE_spatialPosition.PD_y;
+	if (pos > (dword) map->MBH_invalidRect.RD_bottom)
+	    continue;
+	pos += e->ARAE_meta.VLTRAE_size.XYS_height;
+	if (pos < (dword) map->MBH_invalidRect.RD_top)
+	    continue;
+
+	/* in the invalid area: recalculate */
+	if (!RecalcOneFlowRegionLow(l, array, i))
+	    continue;
+
+	/* the region changed: the text recalculates it */
+	if (!*invalidated) {
+	    *invalidated = TRUE;
+	    @call doc::MSG_VIS_INVALIDATE();
+	}
+	@call text::MSG_VIS_LARGE_TEXT_REGION_CHANGED(i);
+    }
+
+    MemUnlock(mem);
+}
+
+/*
+ * RecalculateInvalidArticleRegions: the text flow regions of the article
+ * regions in the map's invalid area (MBH_invalidRect), then the area
+ * emptied
+ */
+void
+RecalculateInvalidArticleRegions(optr doc)
+{
+    RecalcLocals l;
+    Boolean invalidated = FALSE;
+    MapBlockHeader *map;
+    optr articles;
+    word count, i;
+
+    IgnoreUndoNoFlush();
+
+    AssertIsWriteDocument(doc);
+
+    l.RL_fileHandle = GetFileHandle(doc);
+
+    map = LockMapBlock(doc);
+
+    /* if the invalid region is null then bail */
+    if (map->MBH_invalidRect.RD_bottom != 0) {
+	SuspendDocument(doc, map);
+
+	l.RL_grobjBody = ConstructOptr(
+			VMVMBlockToMemBlock(l.RL_fileHandle,
+					    map->MBH_grobjBlock),
+			OptrToChunk(@MainBody));
+
+	/* all the articles */
+	articles = ConstructOptr(map->MBH_meta.LMBH_handle,
+				 OptrToChunk(@ArticleArray));
+	count = ChunkArrayGetCount(articles);
+	for (i = 0; i < count; i++)
+	    RecalcInvalidCallback(&l, doc, map,
+				  ChunkArrayElementToPtr(articles, i, NULL),
+				  &invalidated);
+
+	/* zero the invalid region */
+	memset(&map->MBH_invalidRect, 0, sizeof(map->MBH_invalidRect));
+	WriteVMDirty(map);
+
+	UnsuspendDocument(doc, map);
+    }
+
+    WriteVMUnlock(map);
+
+    AcceptUndo();
+}
+
+/*
+ * WriteDocumentRecalcLayout: the article regions of each section marked
+ * SF_NEEDS_RECALC (RecalcLayoutCallback), then those in the invalid area
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_RECALC_LAYOUT
+{
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+    word count, i, size;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    SuspendDocument(oself, map);
+
+    count = ChunkArrayGetCount(ConstructOptr(map->MBH_meta.LMBH_handle,
+				OptrToChunk(@SectionArray)));
+    for (i = 0; i < count; i++) {
+	section = SectionArrayEToP(map, i, &size);
+	if (section->SAE_flags & SF_NEEDS_RECALC) {
+	    WriteVMDirty(map);
+	    section->SAE_flags &= ~SF_NEEDS_RECALC;
+	    RecalculateArticleRegionsLow(oself, map, section);
+	}
+    }
+
+    RecalculateInvalidArticleRegions(oself);
+
+    UnsuspendDocument(oself, map);
+    WriteVMUnlock(map);
+}
+
+/* WriteDocumentRecalcInval: the article regions in the invalid area */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_RECALC_INVAL
+{
+    MapBlockHeader *map;
+
+    (void) pself;
+    IgnoreUndoNoFlush();
+    map = LockMapBlock(oself);
+    SuspendDocument(oself, map);
+    RecalculateInvalidArticleRegions(oself);
+    UnsuspendDocument(oself, map);
+    WriteVMUnlock(map);
+    AcceptUndo();
+}
+
+/*
+ * RecalcOneFlowRegion: the text region of one article region (region, an
+ * element of regionArray, its block locked) for its flow region, with
+ * the document's file and main body; TRUE if a recalculation is needed
+ */
+Boolean
+RecalcOneFlowRegion(optr regionArray, ArticleRegionArrayElement *region,
+		    VMFileHandle file, optr body)
+{
+    RecalcLocals l;
+
+    l.RL_fileHandle = file;
+    l.RL_grobjBody = body;
+    return RecalcOneFlowRegionLow(&l, regionArray,
+				  ChunkArrayPtrToElement(regionArray, region));
+}
+
+/*
+ * ConstructRegion (CalculateRegionForFlowRegion's constructRegion): the
+ * region (a block, bounds first; 0 if none) of what the body draws with
+ * flags (GrObjDrawFlags) into the flow region's rectangle, in its
+ * coordinates.
+ *
+ * Port32: GrGetPathRegion returns 0 for a gstate without a window
+ * (graphicsPath.c, DevRegion), which this one is (the asm's kernel made
+ * the region in the gstate's own coordinates): no region comes back, so
+ * the text flows into the plain rectangles until the kernel does.
+ */
+static MemHandle
+ConstructRegion(const RecalcLocals *l, GrObjDrawFlags flags)
+{
+    GStateHandle gstate;
+    MemHandle reg;
+    optr body = l->RL_grobjBody;
+
+    /* a gstate clipped to the region's bounds */
+    gstate = GrCreateState(0);
+    GrSetClipRect(gstate, PCT_REPLACE, 0, 0,
+		  (sword) l->RL_flowSize.XYS_width,
+		  (sword) l->RL_flowSize.XYS_height);
+    GrApplyTranslationDWord(gstate,
+			    -(sdword) l->RL_flowPosition.PD_x,
+			    -(sdword) l->RL_flowPosition.PD_y);
+    GrInitDefaultTransform(gstate);
+
+    /* all the grobj objects drawn into the path */
+    GrBeginPath(gstate, PCT_REPLACE);
+    @call body::MSG_GB_DRAW(gstate, 0, flags);
+    GrEndPath(gstate);
+
+    /* the path as a region */
+    reg = GrGetPathRegion(gstate, WINDING);
+    GrDestroyState(gstate);
+    return reg;
+}
+
+/*
+ * AllocRectRegion: a block with the bounds and the rectangular region
+ * (left, top, right - 1, bottom) as the asm made it
+ */
+static MemHandle
+AllocRectRegion(sword left, sword top, sword right, sword bottom)
+{
+    MemHandle mh;
+    byte *p;
+    Rectangle *r;
+    RectRegion *rr;
+
+    mh = MemAlloc(sizeof(Rectangle) + sizeof(RectRegion), HF_DYNAMIC,
+		  HAF_NO_ERR | HAF_LOCK);
+    p = MemDeref(mh);
+    r = (Rectangle *) p;
+    rr = (RectRegion *) (p + sizeof(Rectangle));
+
+    right = (sword) (right - 1);
+    r->R_left = left;
+    r->R_top = top;
+    r->R_right = right;
+    r->R_bottom = bottom;
+    rr->RR_y1M1 = (word) (top - 1);
+    rr->RR_eo1 = EOREGREC;
+    rr->RR_y2 = (word) bottom;
+    rr->RR_x1 = (word) left;
+    rr->RR_x2 = (word) right;
+    rr->RR_eo2 = EOREGREC;
+    rr->RR_eo3 = EOREGREC;
+
+    MemUnlock(mh);
+    return mh;
+}
+
+/*
+ * CopyRegionToChunk: the region of block reg (after its bounds) copied
+ * into a new chunk of the LMem block lblock (locked); reg is freed
+ */
+static ChunkHandle
+CopyRegionToChunk(MemHandle lblock, MemHandle reg)
+{
+    byte *src;
+    Rectangle bounds;
+    word size;
+    ChunkHandle ch;
+
+    src = MemLock(reg);
+    size = GrGetPtrRegBounds((const Region *) (src + sizeof(Rectangle)),
+			     &bounds);
+
+    ch = LMemAlloc(lblock, size);
+    memcpy(LMemDeref(ConstructOptr(lblock, ch)), src + sizeof(Rectangle),
+	   size);
+
+    MemUnlock(reg);
+    MemFree(reg);
+    return ch;
+}
+
+/* CopyChunkToDB: a new (ungrouped) DB item of the document's file with
+ * the chunk */
+static DBGroupAndItem
+CopyChunkToDB(const RecalcLocals *l, optr chunk)
+{
+    word size = LMemGetChunkSize(chunk);
+    DBGroupAndItem item;
+    void *p;
+
+    item = DBAllocUngrouped(l->RL_fileHandle, size);
+    p = DBLockUngrouped(l->RL_fileHandle, item);
+    memcpy(p, LMemDeref(chunk), size);
+    DBDirty(p);
+    DBUnlock(p);
+    return item;
+}
+
+/***********************************************************************
+ *		CalculateDrawRegion
+ ***********************************************************************/
+
+/* the state of CalculateDrawRegion (the asm's locals) */
+typedef struct {
+    optr		DR_source;
+    optr		DR_dest;
+    Boolean		DR_nonEmpty;
+    word		DR_x1;
+    word		DR_x1Start;	/* y where this x1 started */
+    Boolean		DR_x1BumpIn;	/* bump the vertical line for x1
+					 * in at the top */
+    word		DR_x2;
+    word		DR_x2Start;
+    Boolean		DR_x2BumpIn;
+    FlowDrawRegionElement DR_command;
+} DrawRegionState;
+
+/* addCommand: DR_command appended to the draw region */
+static void
+AddCommand(DrawRegionState *s)
+{
+    word size = LMemGetChunkSize(s->DR_dest);
+
+    LMemReAlloc(s->DR_dest, (word) (size + sizeof(FlowDrawRegionElement)));
+    memcpy((byte *) LMemDeref(s->DR_dest) + size, &s->DR_command,
+	   sizeof(FlowDrawRegionElement));
+}
+
+static void
+SetVert(DrawRegionState *s, FlowDrawRegionCommand c, word y1, word y2,
+	word x)
+{
+    s->DR_command.FDRE_command = c;
+    s->DR_command.FDRE_coords.FDRC_vert.FDVC_y1 = y1;
+    s->DR_command.FDRE_coords.FDRC_vert.FDVC_y2 = y2;
+    s->DR_command.FDRE_coords.FDRC_vert.FDVC_x = x;
+    AddCommand(s);
+}
+
+static void
+SetHoriz(DrawRegionState *s, FlowDrawRegionCommand c, word x1, word x2,
+	 word y)
+{
+    s->DR_command.FDRE_command = c;
+    s->DR_command.FDRE_coords.FDRC_horiz.FDHC_x1 = x1;
+    s->DR_command.FDRE_coords.FDRC_horiz.FDHC_x2 = x2;
+    s->DR_command.FDRE_coords.FDRC_horiz.FDHC_y = y;
+    AddCommand(s);
+}
+
+/*
+ * nonEmptyToEmpty: the lines that close the shape at y: the left and the
+ * right side down to y, the bottom.  (The right side's START_IN comes
+ * from x1BumpIn, as in the asm.)
+ */
+static void
+NonEmptyToEmpty(DrawRegionState *s, word y)
+{
+    SetVert(s, FDRO_VERT_LINE_BUMPED_LEFT |
+	       (s->DR_x1BumpIn ? FDRC_BUMP_START_IN : 0),
+	    s->DR_x1Start, y, s->DR_x1);
+    SetVert(s, FDRO_VERT_LINE_BUMPED_RIGHT |
+	       (s->DR_x1BumpIn ? FDRC_BUMP_START_IN : 0),
+	    s->DR_x2Start, y, s->DR_x2);
+    SetHoriz(s, FDRO_HORIZ_LINE_BUMPED_DOWN, s->DR_x1, s->DR_x2, y);
+
+    s->DR_nonEmpty = FALSE;
+    s->DR_x1Start = y;
+    s->DR_x2Start = y;
+}
+
+/*
+ * CalculateDrawRegion: the draw region (a new chunk of the block, a
+ * list of FlowDrawRegionElement) of the text region chunk (bounds first,
+ * one band per line): the region is scanned, something done at each new
+ * band
+ */
+static ChunkHandle
+CalculateDrawRegion(MemHandle block, ChunkHandle source)
+{
+    DrawRegionState s;
+    const word *r;
+    word i, ax, bx, cx, old;
+    /* (the asm left it uninitialized: the first band's top) */
+    word nextBandStart = 0;
+
+    memset(&s, 0, sizeof(s));
+    s.DR_source = ConstructOptr(block, source);
+    s.DR_dest = ConstructOptr(block, LMemAlloc(block, 0));
+
+    i = sizeof(Rectangle) / sizeof(word);
+    for (;;) {
+	r = LMemDeref(s.DR_source);
+	ax = r[i++];			/* the end of this band */
+	if (ax == EOREGREC)
+	    break;
+	bx = nextBandStart;		/* the start of this band */
+	nextBandStart = ax;
+	ax = r[i++];			/* x1 or EOREGREC */
+	if (ax == EOREGREC) {
+	    /* the band is empty: from non-empty to empty? */
+	    if (s.DR_nonEmpty)
+		NonEmptyToEmpty(&s, bx);
+	    continue;
+	}
+
+	cx = ax;			/* x1 */
+	ax = r[i++];			/* x2 */
+
+	if (!s.DR_nonEmpty) {
+	    /* from empty to non-empty: a horizontal line */
+	    s.DR_x1 = cx;
+	    s.DR_x2 = ax;
+	    s.DR_x1Start = bx;
+	    s.DR_x2Start = bx;
+	    s.DR_x1BumpIn = FALSE;
+	    s.DR_x2BumpIn = FALSE;
+	    s.DR_nonEmpty = TRUE;
+	    SetHoriz(&s, FDRO_HORIZ_LINE_BUMPED_UP, cx, ax, bx);
+	} else {
+	    /* a new x1: down (to here) and across */
+	    if (cx != s.DR_x1) {
+		old = s.DR_x1;
+		s.DR_x1 = cx;
+		/* the vertical line from x1Start (moved left), its end
+		 * bumped in if OLD >= NEW */
+		SetVert(&s, FDRO_VERT_LINE_BUMPED_LEFT |
+			    (s.DR_x1BumpIn ? FDRC_BUMP_START_IN : 0) |
+			    ((sword) old < (sword) s.DR_x1 ?
+			     0 : FDRC_BUMP_END_IN),
+			s.DR_x1Start, bx, old);
+		/* the horizontal line from old to new x1, bumped down if
+		 * new > old */
+		if ((sword) s.DR_x1 > (sword) old) {
+		    s.DR_x1BumpIn = TRUE;
+		    SetHoriz(&s, FDRO_HORIZ_LINE_BUMPED_DOWN |
+				 FDRC_BUMP_END_IN, old, s.DR_x1, bx);
+		} else {
+		    s.DR_x1BumpIn = FALSE;
+		    SetHoriz(&s, FDRO_HORIZ_LINE_BUMPED_UP |
+				 FDRC_BUMP_END_IN, s.DR_x1, old, bx);
+		}
+		s.DR_x1Start = bx;
+	    }
+
+	    /* a new x2: the same on the right */
+	    if (ax != s.DR_x2) {
+		old = s.DR_x2;
+		s.DR_x2 = ax;
+		/* (moved right; the end bumped in if OLD <= NEW) */
+		SetVert(&s, FDRO_VERT_LINE_BUMPED_RIGHT |
+			    (s.DR_x2BumpIn ? FDRC_BUMP_START_IN : 0) |
+			    ((sword) old > (sword) s.DR_x2 ?
+			     0 : FDRC_BUMP_END_IN),
+			s.DR_x2Start, bx, old);
+		/* bumped up if new > old */
+		if ((sword) s.DR_x2 > (sword) old) {
+		    s.DR_x2BumpIn = FALSE;
+		    SetHoriz(&s, FDRO_HORIZ_LINE_BUMPED_UP |
+				 FDRC_BUMP_START_IN, old, s.DR_x2, bx);
+		} else {
+		    s.DR_x2BumpIn = TRUE;
+		    SetHoriz(&s, FDRO_HORIZ_LINE_BUMPED_DOWN |
+				 FDRC_BUMP_START_IN, s.DR_x2, old, bx);
+		}
+		s.DR_x2Start = bx;
+	    }
+	}
+
+	/* skip the rest of the line */
+	r = LMemDeref(s.DR_source);
+	while (r[i++] != EOREGREC)
+	    i++;
+    }
+
+    /* (whether the shape is still open or not, as the asm) */
+    NonEmptyToEmpty(&s, nextBandStart);
+
+    return OptrToChunk(s.DR_dest);
+}
+
+/***********************************************************************
+ *		MungeRegion
+ ***********************************************************************/
+
+#define MINIMUM_BAND_WIDTH	(PIXELS_PER_INCH / 2)
+
+/* MungeRegion's state (the asm's locals; offsets are word indexes in
+ * the chunk) */
+typedef struct {
+    word	MR_nextBandAfterNonEmptyStart;
+    word	MR_nextBandAfterNonEmptyOffset;
+    word	MR_currentSwathStart;
+    word	MR_currentSwathOffset;
+    word	MR_tallestSwathStart;
+    word	MR_tallestSwathHeight;
+    word	MR_tallestSwathOffset;
+    word	MR_tallestSwathSize;
+    word	MR_swathCount;
+    Boolean	MR_realDataExistsForSwath;
+    word	MR_swathWithRealDataExists;
+} MungeState;
+
+/* checkTallestSwath: is the swath that ended the tallest one so far? */
+static void
+CheckTallestSwath(MungeState *m)
+{
+    word height;
+
+    if (m->MR_currentSwathStart == EOREGREC || !m->MR_realDataExistsForSwath)
+	return;
+    m->MR_swathWithRealDataExists++;
+    height = (word) (m->MR_nextBandAfterNonEmptyStart -
+		     m->MR_currentSwathStart);
+    if (height <= m->MR_tallestSwathHeight)
+	return;
+    m->MR_tallestSwathStart = m->MR_currentSwathStart;
+    m->MR_tallestSwathHeight = height;
+    m->MR_tallestSwathOffset = m->MR_currentSwathOffset;
+    m->MR_tallestSwathSize = (word) (m->MR_nextBandAfterNonEmptyOffset -
+				     m->MR_currentSwathOffset);
+}
+
+/*
+ * MungeRegion: the flow region's region made what the text wants: in
+ * document coordinates (one more than the device ones: the bands' ends
+ * and the right edges), each line only its widest band (none if that is
+ * narrower than MINIMUM_BAND_WIDTH), and only the tallest swath (run of
+ * non-empty lines) left.  TRUE (the asm's carry) if nothing is left.
+ */
+static Boolean
+MungeRegion(optr reg)
+{
+    MungeState m;
+    word *r;
+    word i, ax, bx, cx, width, bandCount, bandStartOffset;
+    word widestBandStart = 0, widestBandWidth;
+    word nextBandStart = EOREGREC;
+
+    memset(&m, 0, sizeof(m));
+    m.MR_currentSwathStart = EOREGREC;
+
+    i = 0;
+    for (;;) {
+	r = LMemDeref(reg);
+	ax = r[i++];			/* the start of the next band */
+	if (ax == EOREGREC)
+	    break;
+	r[i - 1]++;			/* to document coordinates */
+	ax++;
+	bx = nextBandStart;		/* the top */
+	nextBandStart = ax;
+	widestBandWidth = 0;
+	bandCount = 0;
+
+	if (r[i] == EOREGREC) {
+	    /* no bands: did the tallest swath end? */
+	    i++;
+	    CheckTallestSwath(&m);
+	    m.MR_currentSwathStart = EOREGREC;
+	    continue;
+	}
+
+	if (m.MR_currentSwathStart == EOREGREC) {
+	    m.MR_swathCount++;
+	    m.MR_realDataExistsForSwath = FALSE;
+	    m.MR_currentSwathStart = bx;
+	    m.MR_currentSwathOffset = (word) (i - 1);	/* at the y */
+	}
+	bandStartOffset = i;
+
+	for (;;) {
+	    ax = r[i++];		/* x1 */
+	    if (ax == EOREGREC)
+		break;
+	    r[i]++;			/* to document coordinates */
+	    cx = r[i++];		/* x2 */
+	    /* the new widest band? */
+	    width = (word) (cx - ax);
+	    if (width > widestBandWidth) {
+		widestBandStart = ax;
+		widestBandWidth = width;
+	    }
+	    bandCount++;
+	}
+
+	if (widestBandWidth < MINIMUM_BAND_WIDTH) {
+	    /* no band wide enough: delete them all */
+	    LMemDeleteAt(reg, (word) (bandStartOffset * sizeof(word)),
+			 (word) (bandCount * 2 * sizeof(word)));
+	    i = (word) (bandStartOffset + 1);
+	    CheckTallestSwath(&m);
+	    m.MR_currentSwathStart = EOREGREC;
+	    continue;
+	}
+
+	/* more than one band: all but the widest deleted */
+	m.MR_realDataExistsForSwath = TRUE;
+	if (bandCount > 1) {
+	    LMemDeleteAt(reg, (word) (bandStartOffset * sizeof(word)),
+			 (word) ((bandCount - 1) * 2 * sizeof(word)));
+	    r = LMemDeref(reg);
+	    i = bandStartOffset;
+	    r[i] = widestBandStart;
+	    r[i + 1] = (word) (widestBandStart + widestBandWidth);
+	    i += 3;
+	}
+	m.MR_nextBandAfterNonEmptyStart = nextBandStart;
+	m.MR_nextBandAfterNonEmptyOffset = i;
+    }
+
+    CheckTallestSwath(&m);
+
+    if (!m.MR_swathWithRealDataExists)
+	return TRUE;
+    if (m.MR_swathCount == 1)
+	return FALSE;
+
+    /* more than one swath: all but the tallest deleted (the empty line
+     * before it kept, its y the swath's start) */
+    cx = (word) (m.MR_tallestSwathOffset * sizeof(word));
+    if (cx != 0) {
+	LMemDeleteAt(reg, 0, (word) (cx - 2 * sizeof(word)));
+	r = LMemDeref(reg);
+	r[0] = m.MR_tallestSwathStart;
+    }
+    cx = (word) (m.MR_tallestSwathSize * sizeof(word) + 3 * sizeof(word));
+    LMemReAlloc(reg, cx);
+    r = LMemDeref(reg);
+    r[cx / sizeof(word) - 1] = EOREGREC;
+    return FALSE;
+}
+
+/*
+ * ContinueToMungeRegion: the bands' y made relative to the top of the
+ * region's bounds (the chunk's Rectangle)
+ */
+static void
+ContinueToMungeRegion(optr reg)
+{
+    word *r = LMemDeref(reg);
+    word top = (word) ((Rectangle *) r)->R_top;
+    word i = sizeof(Rectangle) / sizeof(word);
+
+    while (r[i] != EOREGREC) {
+	r[i++] -= top;
+	while (r[i++] != EOREGREC)
+	    ;
+    }
+}
+
+/***********************************************************************
+ *		CalculateRegionForFlowRegion
+ ***********************************************************************/
+
+/*
+ * CalculateRegionForFlowRegion: the text flow region (and its draw
+ * region) of the flow region the locals describe, stored in the
+ * destination; the flow object told of the draw region.  TRUE if the
+ * region changed.
+ */
+static Boolean
+CalculateRegionForFlowRegion(RecalcLocals *l)
+{
+    DBGroupAndItem item, drawItem = 0, textItem;
+    Boolean existed = FALSE, changed, hasFlowThrough;
+    MemHandle around, through, block;
+    ChunkHandle throughChunk, aroundChunk, tempChunk, result, clip, draw;
+    Rectangle bounds;
+    word *r;
+    optr flow, inherited;
+    void *ip;
+
+    /* the old regions deleted (whether they existed kept) */
+    item = GetDestItem(l, l->RL_destTextOffset);
+    SetDestItem(l, l->RL_destTextOffset, 0);
+    if (item >> 16) {
+	DBFreeUngrouped(l->RL_fileHandle, item);
+	item = GetDestItem(l, l->RL_destDrawOffset);
+	SetDestItem(l, l->RL_destDrawOffset, 0);
+	/* (the asm freed it unchecked: it exists with the text region) */
+	if (item >> 16)
+	    DBFreeUngrouped(l->RL_fileHandle, item);
+	existed = TRUE;
+    }
+
+    /* "flow around", "flow through" */
+    around = ConstructRegion(l, GODF_DRAW_WRAP_TEXT_AROUND_ONLY |
+				GODF_DRAW_OBJECTS_ONLY);
+    through = ConstructRegion(l, GODF_DRAW_WRAP_TEXT_INSIDE_ONLY |
+				 GODF_DRAW_OBJECTS_ONLY);
+
+    if (!through && !l->RL_inheritedTextRegion && !around) {
+	changed = existed;
+	goto done;
+    }
+
+    /* the flow-through region is the start; without one the text flows
+     * into the rectangle of the flow region */
+    hasFlowThrough = (through != 0);
+    if (!through)
+	through = AllocRectRegion(0, 0, (sword) l->RL_flowSize.XYS_width,
+				  (sword) l->RL_flowSize.XYS_height);
+
+    /* an LMem block with the regions */
+    block = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    MemLock(block);
+    throughChunk = CopyRegionToChunk(block, through);
+    tempChunk = LMemAlloc(block, 0);
+
+    /* without a flow-around region the flow-through one is it */
+    result = throughChunk;
+    if (around) {
+	aroundChunk = CopyRegionToChunk(block, around);
+	/* result = THROUGH - AROUND = THROUGH and (not AROUND) */
+	GrChunkRegOp(ROF_NOT_OP, ConstructOptr(block, aroundChunk), NullOptr,
+		     ConstructOptr(block, tempChunk));	/* TEMP = not AROUND */
+	GrChunkRegOp(ROF_AND_OP, ConstructOptr(block, tempChunk),
+		     ConstructOptr(block, throughChunk),
+		     ConstructOptr(block, aroundChunk));/* AROUND = TEMP and
+							 * THROUGH */
+	result = aroundChunk;
+	/* the memory of what is not needed any more */
+	LMemFree(ConstructOptr(block, throughChunk));
+	LMemReAlloc(ConstructOptr(block, tempChunk), 0);
+    }
+
+    /* an inherited region ANDed in */
+    if (l->RL_inheritedTextRegion >> 16) {
+	ip = DBLockGetRefUngrouped(l->RL_fileHandle,
+				   l->RL_inheritedTextRegion, &inherited);
+	GrChunkRegOp(ROF_AND_OP, inherited, ConstructOptr(block, result),
+		     ConstructOptr(block, tempChunk));
+	DBUnlock(ip);
+	LMemFree(ConstructOptr(block, result));
+	result = tempChunk;
+    }
+
+    /* with a flow-through region (not the rectangle) the result is cut
+     * to the rectangle of the flow region */
+    if (hasFlowThrough) {
+	clip = CopyRegionToChunk(block,
+			AllocRectRegion(0, 0,
+					(sword) l->RL_flowSize.XYS_width,
+					(sword) l->RL_flowSize.XYS_height));
+	tempChunk = LMemAlloc(block, 0);
+	GrChunkRegOp(ROF_AND_OP, ConstructOptr(block, clip),
+		     ConstructOptr(block, result),
+		     ConstructOptr(block, tempChunk));
+	LMemFree(ConstructOptr(block, result));
+	result = tempChunk;
+    }
+
+    /* munge the region */
+    if (MungeRegion(ConstructOptr(block, result))) {
+	MemFree(block);
+	changed = existed;
+	goto done;
+    }
+
+    /* its bounds before it (to document coordinates: top and bottom one
+     * less) */
+    LMemInsertAt(ConstructOptr(block, result), 0, sizeof(Rectangle));
+    r = LMemDeref(ConstructOptr(block, result));
+    GrGetPtrRegBounds((const Region *) (r + sizeof(Rectangle) / sizeof(word)),
+		      &bounds);
+    bounds.R_top--;
+    bounds.R_bottom--;
+    memcpy(r, &bounds, sizeof(bounds));
+
+    /* the draw region */
+    draw = CalculateDrawRegion(block, result);
+    drawItem = CopyChunkToDB(l, ConstructOptr(block, draw));
+    SetDestItem(l, l->RL_destDrawOffset, drawItem);
+
+    if (!l->RL_masterPageFlag) {
+	/* the swaths' y relative to the top of the region's rectangle */
+	ContinueToMungeRegion(ConstructOptr(block, result));
+    } else {
+	/* a master page's region goes to GrChunkRegOp (the inherited
+	 * region): no bounds before it */
+	LMemDeleteAt(ConstructOptr(block, result), 0, sizeof(Rectangle));
+    }
+
+    /* the result to a DB item */
+    textItem = CopyChunkToDB(l, ConstructOptr(block, result));
+    SetDestItem(l, l->RL_destTextOffset, textItem);
+
+    MemFree(block);
+    changed = TRUE;
+
+done:
+    /* the flow object told what the draw region is */
+    flow = ConstructOptr(VMVMBlockToMemBlock(l->RL_fileHandle,
+					     (word) (l->RL_flowObject >> 16)),
+			 (ChunkHandle) (word) l->RL_flowObject);
+    @send flow::MSG_FLOW_REGION_SET_DRAW_REGION(drawItem);
+    return changed;
+}

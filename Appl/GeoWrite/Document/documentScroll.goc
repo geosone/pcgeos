@@ -1,0 +1,593 @@
+/*
+ * documentScroll.goc -- after documentScroll.asm: WriteDocumentClass:
+ * track scrolling (the page boundaries).  Port32/ABI.md 13bt (GeoDraw,
+ * the model).
+ *
+ * The asm's TRACK_SCROLLING_LOCALS (shared by the two handlers and the
+ * routines through ".enter inherit") are a ScrollLocals here, passed by
+ * pointer; the asm's cl (0: horizontal, else vertical) is "vertical",
+ * its ch (WriteScrollFlags) "flags".  Positions are signed 32 bits; where
+ * the asm compared or added unsigned (jb after subdw, adc of a word) the
+ * C does it unsigned too.  The Redwood (_VS150) part of
+ * TrackScrollingCommon (WDS_GOTO_PAGE) is not in this build.
+ */
+@include "writeInt.goh"
+
+/* the document's instance data (WriteDocument's / VisContent's part) */
+#define DocGen(doc)	((WriteDocumentInstance *) ObjDerefGen(doc))
+#define DocVis(doc)	((VisContentInstance *) ObjDerefVis(doc))
+
+typedef struct {
+    TrackScrollingParams *args;		/* the asm's ss:[bp] */
+    Rectangle		margins;
+    word		pageHeight;
+    RectDWord		docBounds;
+    word		mode;		/* VisLargeTextDisplayModes */
+    sdword		viewSize;
+    sdword		oldPos;
+    sdword		newPos;
+    sdword		docLeft;
+    sdword		pageLeft;
+    sdword		liveTextLeft;
+    sdword		liveTextRight;
+    sdword		pageRight;
+    sdword		docRight;
+} ScrollLocals;
+
+/* WriteScrollClass: the kinds of scroll actions */
+typedef ByteEnum WriteScrollClass;
+#define WSC_DO_NOTHING	0	/* what the view sent: unknown types and
+				 * panning */
+#define WSC_RESIZE	1	/* the view or content resized: as asked
+				 * unless it crosses an edge it should not */
+#define WSC_LIVE_TEXT	2	/* restricted to the live text area */
+#define WSC_GOTO_EDGE	3	/* to the beginning or end: the next logical
+				 * edge (live text, page or content edge) */
+#define WSC_INCREMENT	4	/* up or down some: stopped at an edge it
+				 * would cross */
+#define WSC_PAGE	5	/* (as WSC_INCREMENT) */
+
+typedef ByteFlags WriteScrollFlags;
+#define WSF_BOTH_DIMENSIONS	0x02
+#define WSF_FORWARD		0x01
+
+typedef struct {
+    WriteScrollClass	WSA_class;
+    WriteScrollFlags	WSA_flags;
+} WriteScrollAction;
+
+/* the ScrollActions mapped to ours */
+static const WriteScrollAction scrollTable[] = {
+    { WSC_DO_NOTHING, 0 },			/* SA_NOTHING */
+    { WSC_GOTO_EDGE, 0 },			/* SA_TO_BEGINNING */
+    { WSC_PAGE, 0 },				/* SA_PAGE_BACK */
+    { WSC_INCREMENT, 0 },			/* SA_INC_BACK */
+    { WSC_INCREMENT, WSF_FORWARD },		/* SA_INC_FWD */
+    { WSC_DO_NOTHING, 0 },			/* SA_DRAGGING */
+    { WSC_PAGE, WSF_FORWARD },			/* SA_PAGE_FWD */
+    { WSC_GOTO_EDGE, WSF_FORWARD },		/* SA_TO_END */
+    { WSC_DO_NOTHING, WSF_BOTH_DIMENSIONS },	/* SA_SCROLL */
+    { WSC_LIVE_TEXT, WSF_BOTH_DIMENSIONS },	/* SA_SCROLL_INTO */
+    { WSC_RESIZE, WSF_BOTH_DIMENSIONS },	/* SA_INITIAL_POS */
+    { WSC_RESIZE, WSF_BOTH_DIMENSIONS },	/* SA_SCALE */
+    { WSC_DO_NOTHING, WSF_BOTH_DIMENSIONS },	/* SA_PAN */
+    { WSC_LIVE_TEXT, WSF_BOTH_DIMENSIONS },	/* SA_DRAG_SCROLL */
+    { WSC_RESIZE, WSF_BOTH_DIMENSIONS }		/* SA_SCROLL_FOR_SIZE_CHANGE */
+};
+
+static void TrackScrollingCommon(optr oself, ScrollLocals *l);
+
+/***********************************************************************
+ *		ClearMargins
+ ***********************************************************************
+ * No margins; the document's left and top edge (the page border's in
+ * page mode).
+ */
+static void
+ClearMargins(ScrollLocals *l, word mode)
+{
+    sdword edge = (mode == VLTDM_PAGE) ? -PAGE_BORDER_SIZE : 0;
+
+    l->mode = mode;
+    l->margins.R_left = l->margins.R_top = 0;
+    l->margins.R_right = l->margins.R_bottom = 0;
+    l->docBounds.RD_left = edge;
+    l->docBounds.RD_top = edge;
+}
+
+/***********************************************************************
+ *		WriteDocumentTrackScrolling
+ ***********************************************************************
+ * The document's bounds (with the page border in page mode) and, in page
+ * mode with an article (not the body) the target, the current section's
+ * margins, kicked out a pixel so that the dotted line just shows.
+ */
+@extern method WriteDocumentClass, MSG_META_CONTENT_TRACK_SCROLLING
+{
+    ScrollLocals l;
+    MapBlockHeader *map;
+    word mode;
+    sdword border;
+    optr target;
+    Boolean article;
+    SectionArrayElement *section;
+
+    l.args = args;
+    map = LockMapBlock(oself);
+    mode = map->MBH_displayMode;
+    WriteVMUnlock(map);
+    pself = DocGen(oself);
+    l.pageHeight = pself->WDI_pageHeight;
+    ClearMargins(&l, mode);
+
+    /* the document's bounds */
+    border = (mode == VLTDM_PAGE) ? PAGE_BORDER_SIZE : 0;
+    l.docBounds.RD_right = pself->WDI_size.PD_x + border;
+    l.docBounds.RD_bottom = pself->WDI_size.PD_y + border;
+
+    if (mode == VLTDM_PAGE) {
+	word sectionNum = pself->WDI_currentSection;
+
+	map = LockMapBlock(oself);
+	/* with the body the target no margins; no target: as if an
+	 * article were */
+	target = DocVis(oself)->VCNI_targetExcl.FTVMC_OD;
+	if (!OptrToHandle(target))
+	    article = TRUE;
+	else {
+	    (void) ObjLockObjBlock(OptrToHandle(target));
+	    article = ObjIsObjectInClass(target, &VisTextClass);
+	    MemUnlock(OptrToHandle(target));
+	}
+	if (article) {
+	    /* points*8 to pixels (rounded), one pixel out */
+	    section = SectionArrayEToP(map, sectionNum, NULL);
+	    l.margins.R_left = (sword) (((word) (section->SAE_leftMargin + 4)
+					 >> 3) - SCROLLING_MARGIN_INSET);
+	    l.margins.R_top = (sword) (((word) (section->SAE_topMargin + 4)
+					>> 3) - SCROLLING_MARGIN_INSET);
+	    l.margins.R_right = (sword) (((word) (section->SAE_rightMargin +
+						  4) >> 3) -
+					 SCROLLING_MARGIN_INSET);
+	    l.margins.R_bottom = (sword) (((word) (section->SAE_bottomMargin +
+						   4) >> 3) -
+					  SCROLLING_MARGIN_INSET);
+	}
+	WriteVMUnlock(map);
+    }
+    TrackScrollingCommon(oself, &l);
+}
+
+/***********************************************************************
+ *		WriteMasterPageContentTrackScrolling
+ ***********************************************************************
+ * Master pages are always in page mode, without margins; the bounds and
+ * page height from the content's.
+ */
+@extern method WriteMasterPageContentClass, MSG_META_CONTENT_TRACK_SCROLLING
+{
+    ScrollLocals l;
+    word right, bottom;
+
+    l.args = args;
+    ClearMargins(&l, VLTDM_PAGE);
+    right = (word) (pself->VI_bounds.R_right + PAGE_BORDER_SIZE);
+    bottom = (word) (pself->VI_bounds.R_bottom + PAGE_BORDER_SIZE);
+    l.docBounds.RD_right = (sdword) right;	/* (zero extended) */
+    l.docBounds.RD_bottom = (sdword) bottom;
+    l.pageHeight = (word) (bottom + PAGE_BORDER_SIZE);
+    TrackScrollingCommon(oself, &l);
+}
+
+/***********************************************************************
+ *		LoadDimension
+ ***********************************************************************
+ * The locals of a dimension: the view's size, the old and new position,
+ * the document's, page's and live text's edges.
+ */
+static void
+LoadDimension(ScrollLocals *l, Boolean vertical)
+{
+    TrackScrollingParams *a = l->args;
+    sdword v;
+
+    /* (copyTSPWord: the size zero extended) */
+    l->viewSize = (sdword) (word) (vertical ? a->TSP_viewHeight
+					    : a->TSP_viewWidth);
+    l->oldPos = vertical ? a->TSP_oldOrigin.PD_y : a->TSP_oldOrigin.PD_x;
+    l->newPos = vertical ? a->TSP_newOrigin.PD_y : a->TSP_newOrigin.PD_x;
+
+    v = l->docLeft = vertical ? l->docBounds.RD_top : l->docBounds.RD_left;
+    if (l->mode == VLTDM_PAGE)
+	v += PAGE_BORDER_SIZE;
+    l->pageLeft = v;
+    /* (add, adc 0: the margin added as an unsigned word) */
+    l->liveTextLeft = (sdword) ((dword) v +
+		(word) (vertical ? l->margins.R_top : l->margins.R_left));
+
+    v = l->docRight = vertical ? l->docBounds.RD_bottom
+			       : l->docBounds.RD_right;
+    if (l->mode == VLTDM_PAGE)
+	v -= PAGE_BORDER_SIZE;
+    l->pageRight = v;
+    l->liveTextRight = (sdword) ((dword) v -
+		(word) (vertical ? l->margins.R_bottom : l->margins.R_right));
+}
+
+/***********************************************************************
+ *		StoreDimension
+ ***********************************************************************
+ * The new position of the dimension.
+ */
+static void
+StoreDimension(ScrollLocals *l, Boolean vertical)
+{
+    if (vertical)
+	l->args->TSP_newOrigin.PD_y = l->newPos;
+    else
+	l->args->TSP_newOrigin.PD_x = l->newPos;
+}
+
+/***********************************************************************
+ *		LoadSide, ConvertNewPos, StoreSide
+ ***********************************************************************
+ * Forward (WSF_FORWARD): the right (bottom) edges mirrored into the
+ * "left" variables, which the handlers then work on alone; StoreSide
+ * mirrors the new position back.
+ */
+static void
+ConvertNewPos(ScrollLocals *l)
+{
+    l->newPos = l->docRight - l->newPos - l->viewSize;
+}
+
+static void
+LoadSide(ScrollLocals *l, WriteScrollFlags flags)
+{
+    if (!(flags & WSF_FORWARD))
+	return;
+    l->docLeft = 0;
+    l->pageLeft = l->docRight - l->pageRight;
+    l->liveTextLeft = l->docRight - l->liveTextRight;
+    ConvertNewPos(l);
+    l->oldPos = l->docRight - l->oldPos - l->viewSize;
+}
+
+static void
+StoreSide(ScrollLocals *l, WriteScrollFlags flags)
+{
+    if (flags & WSF_FORWARD)
+	ConvertNewPos(l);
+}
+
+/***********************************************************************
+ *		LiveTextCommon
+ ***********************************************************************
+ * The new position forced into the live text area.
+ */
+static void
+LiveTextCommon(ScrollLocals *l)
+{
+    sdword right;
+
+    if (l->liveTextLeft >= l->newPos) {
+	l->newPos = l->liveTextLeft;
+	return;
+    }
+    right = l->liveTextRight - l->viewSize;
+    if (right > l->newPos)
+	return;
+    l->newPos = right;
+}
+
+/*
+ * (viewNotWider) TRUE if the view is narrower than the live text area:
+ * the borrow of viewSize + liveTextLeft - liveTextRight, unsigned as in
+ * the asm (jb after subdw)
+ */
+static Boolean
+ViewNotWider(ScrollLocals *l)
+{
+    return (dword) l->viewSize + (dword) l->liveTextLeft <
+	   (dword) l->liveTextRight;
+}
+
+/***********************************************************************
+ *		HandleScaleToFit
+ ***********************************************************************
+ * In scale to fit mode, vertically: the new position rounded to a page.
+ * Paging: the page whose more than half is past the position, rounded
+ * up.  Scaling (SA_SCALE, SA_SCROLL_FOR_SIZE_CHANGE): the page at the
+ * top of the view, or the one at its bottom if more of that shows.
+ * Above the first page: unchanged.
+ */
+static void
+HandleScaleToFit(optr oself, ScrollLocals *l, Boolean vertical)
+{
+    TrackScrollingParams *a = l->args;
+    sdword rel;
+    word page, topPage, topOff, bottomPage, bottomOff;
+    dword viewHeight;
+    RectDWord rect;
+    GetScaleParams scale;
+    sdword h;
+    optr view;
+
+    if (!(a->TSP_flags & SF_SCALE_TO_FIT) || !vertical)
+	return;
+    rel = l->newPos - l->pageLeft;
+    if (rel < 0)
+	return;		/* (zero: rel + pageLeft, the position as it was) */
+
+    if (a->TSP_action != SA_SCROLL_FOR_SIZE_CHANGE &&
+	a->TSP_action != SA_SCALE) {
+	/* paging: up to the next page if half of it or more is past */
+	page = (word) ((dword) rel / l->pageHeight);
+	if ((sword) ((word) ((dword) rel % l->pageHeight) << 1) >=
+	    (sword) l->pageHeight)
+	    page++;
+    } else {
+	/* the view's visible height, scaled back to screen units */
+	view = DocVis(oself)->VCNI_view;
+	@call view::MSG_GEN_VIEW_GET_VISIBLE_RECT(&rect);
+	h = rect.RD_bottom - rect.RD_top;
+	@call view::MSG_GEN_VIEW_GET_SCALE_FACTOR(&scale);
+	/* (GrMulWWFixed of the height's low word as the integer and its
+	 * high word as the fraction, as the asm passed it; the integer of
+	 * the result) */
+	viewHeight = (word) (GrMulWWFixed(((dword) (word) h << 16) |
+					  (word) ((dword) h >> 16),
+					  scale.GSP_yScaleFactor) >> 16);
+
+	/* the pages and offsets of the view's top and bottom */
+	topPage = (word) ((dword) rel / l->pageHeight);
+	topOff = (word) ((dword) rel % l->pageHeight);
+	bottomPage = (word) (((dword) rel + viewHeight) / l->pageHeight);
+	bottomOff = (word) (((dword) rel + viewHeight) % l->pageHeight);
+
+	/* the top page if the view is in one page or more of it shows */
+	if (topPage == bottomPage ||
+	    (sword) (l->pageHeight - topOff) >= (sword) bottomOff)
+	    page = topPage;
+	else
+	    page = bottomPage;
+    }
+    l->newPos = (sdword) ((dword) page * l->pageHeight) + l->pageLeft;
+}
+
+/***********************************************************************
+ *		ScrollDoNothing
+ ***********************************************************************/
+static void
+ScrollDoNothing(optr oself, ScrollLocals *l, Boolean vertical,
+		WriteScrollFlags flags)
+{
+    (void) oself;
+    (void) l;
+    (void) vertical;
+    (void) flags;
+}
+
+/***********************************************************************
+ *		ScrollResize
+ ***********************************************************************
+ * The view or content resized: a view wider than the live text area
+ * centred on it; else the position kept in the live text area and, in
+ * scale to fit mode, rounded to a page.
+ */
+static void
+ResizeDimension(optr oself, ScrollLocals *l, Boolean vertical)
+{
+    dword d;
+
+    LoadDimension(l, vertical);
+    if (!ViewNotWider(l)) {
+	d = (dword) l->viewSize + (dword) l->liveTextLeft -
+	    (dword) l->liveTextRight;
+	/* (shrdw: unsigned, then negated) */
+	l->newPos = -(sdword) (d >> 1) + l->liveTextLeft;
+    } else {
+	LiveTextCommon(l);
+	HandleScaleToFit(oself, l, vertical);
+    }
+    StoreDimension(l, vertical);
+}
+
+static void
+ScrollResize(optr oself, ScrollLocals *l, Boolean vertical,
+	     WriteScrollFlags flags)
+{
+    if (flags & WSF_BOTH_DIMENSIONS) {
+	ResizeDimension(oself, l, FALSE);
+	vertical = TRUE;
+    }
+    ResizeDimension(oself, l, vertical);
+}
+
+/***********************************************************************
+ *		ScrollLiveText
+ ***********************************************************************
+ * Scrolling restricted to the live text area: no change in a dimension
+ * the view does not move in; a view wider than the live text area shows
+ * all of it (it does not move if it does already); else the position is
+ * kept in the area.
+ */
+static void
+LiveTextDimension(ScrollLocals *l, Boolean vertical)
+{
+    sdword pos, right;
+
+    LoadDimension(l, vertical);
+    if (l->oldPos == l->newPos)
+	return;
+    if (!ViewNotWider(l)) {
+	/* not past the live text's left edge */
+	pos = l->newPos;
+	if (pos > l->liveTextLeft)
+	    pos = l->liveTextLeft;
+	/* too far left: moved right, unless all of the area shows
+	 * already (then the old position) */
+	right = l->liveTextRight - l->viewSize;
+	if (pos >= right)
+	    pos = l->oldPos;
+	else
+	    pos = right;
+	l->newPos = pos;
+    } else
+	LiveTextCommon(l);
+    StoreDimension(l, vertical);
+}
+
+static void
+ScrollLiveText(optr oself, ScrollLocals *l, Boolean vertical,
+	       WriteScrollFlags flags)
+{
+    (void) oself;
+    if (flags & WSF_BOTH_DIMENSIONS) {
+	LiveTextDimension(l, FALSE);
+	vertical = TRUE;
+    }
+    LiveTextDimension(l, vertical);
+}
+
+/***********************************************************************
+ *		ScrollGotoEdge (GotoEdgeCommon)
+ ***********************************************************************
+ * To the next edge: the live text's if past it, else the page's if past
+ * it, else the document's.
+ */
+static void
+GotoEdgeCommon(ScrollLocals *l)
+{
+    if (l->oldPos > l->liveTextLeft)
+	l->newPos = l->liveTextLeft;
+    else if (l->oldPos > l->pageLeft)
+	l->newPos = l->pageLeft;
+    else
+	l->newPos = l->docLeft;
+}
+
+static void
+ScrollGotoEdge(optr oself, ScrollLocals *l, Boolean vertical,
+	       WriteScrollFlags flags)
+{
+    (void) oself;
+    LoadDimension(l, vertical);
+    LoadSide(l, flags);
+    GotoEdgeCommon(l);
+    StoreSide(l, flags);
+    StoreDimension(l, vertical);
+}
+
+/***********************************************************************
+ *		ScrollIncrement
+ ***********************************************************************
+ * Up or down some: as asked unless it goes past the live text's edge,
+ * then to the next edge.
+ */
+static void
+ScrollIncrement(optr oself, ScrollLocals *l, Boolean vertical,
+		WriteScrollFlags flags)
+{
+    (void) oself;
+    LoadDimension(l, vertical);
+    LoadSide(l, flags);
+    if (l->newPos > l->liveTextLeft)
+	return;
+    GotoEdgeCommon(l);
+    StoreSide(l, flags);
+    StoreDimension(l, vertical);
+}
+
+/***********************************************************************
+ *		ScrollPage
+ ***********************************************************************
+ * A page up or down: in scale to fit mode (vertically) a page height
+ * back (not before the document's edge), rounded to a page; else as
+ * ScrollIncrement.
+ */
+static void
+ScrollPage(optr oself, ScrollLocals *l, Boolean vertical,
+	   WriteScrollFlags flags)
+{
+    sdword pos;
+
+    LoadDimension(l, vertical);
+    LoadSide(l, flags);
+    if ((l->args->TSP_flags & SF_SCALE_TO_FIT) && vertical) {
+	pos = (sdword) ((dword) l->oldPos - l->pageHeight);
+	if (pos < l->docLeft)
+	    pos = l->docLeft;
+	l->newPos = pos;
+	HandleScaleToFit(oself, l, vertical);
+    } else {
+	if (l->newPos > l->liveTextLeft)
+	    goto done;
+	GotoEdgeCommon(l);
+    }
+done:
+    StoreSide(l, flags);
+    StoreDimension(l, vertical);
+}
+
+typedef void ScrollHandler(optr oself, ScrollLocals *l, Boolean vertical,
+			   WriteScrollFlags flags);
+
+static ScrollHandler * const scrollHandlers[] = {
+    ScrollDoNothing,	/* WSC_DO_NOTHING */
+    ScrollResize,	/* WSC_RESIZE */
+    ScrollLiveText,	/* WSC_LIVE_TEXT */
+    ScrollGotoEdge,	/* WSC_GOTO_EDGE */
+    ScrollIncrement,	/* WSC_INCREMENT */
+    ScrollPage		/* WSC_PAGE */
+};
+
+/***********************************************************************
+ *		TrackScrollingCommon
+ ***********************************************************************
+ * Track scrolling for the document and the master pages: the view's
+ * ScrollAction is mapped to one of our classes of actions
+ * (WriteScrollClass), whose handler fills in the absolute new position;
+ * the relative change follows from it and the view gets the arguments
+ * back.  With the selection to be shown at the top (the first child has
+ * TEMP_VIS_TEXT_SHOW_SELECTION_AT_TOP, taken away here) scrolling is
+ * free (SA_SCROLL).
+ */
+static void
+TrackScrollingCommon(optr oself, ScrollLocals *l)
+{
+    TrackScrollingParams *a = l->args;
+    Boolean vertical;
+    ScrollAction action;
+    optr child;
+    Boolean freeScroll = FALSE;
+    const WriteScrollAction *wsa;
+
+    GenSetupTrackingArgs(a);
+    vertical = (a->TSP_flags & SF_VERTICAL) != 0;
+    action = a->TSP_action;
+
+    /* showing the selection at the top: free scrolling */
+    child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+    if (OptrToHandle(child)) {
+	(void) ObjLockObjBlock(OptrToHandle(child));
+	if (ObjVarFindData(child, TEMP_VIS_TEXT_SHOW_SELECTION_AT_TOP_LEFT)) {
+	    (void) ObjVarDeleteData(child,
+				    TEMP_VIS_TEXT_SHOW_SELECTION_AT_TOP_LEFT);
+	    freeScroll = TRUE;
+	}
+	MemUnlock(OptrToHandle(child));
+    }
+    if (freeScroll)
+	action = SA_SCROLL;
+
+    wsa = &scrollTable[action];
+    scrollHandlers[wsa->WSA_class](oself, l, vertical, wsa->WSA_flags);
+
+    /* the relative moves */
+    a->TSP_change.PD_x = a->TSP_newOrigin.PD_x - a->TSP_oldOrigin.PD_x;
+    a->TSP_change.PD_y = a->TSP_newOrigin.PD_y - a->TSP_oldOrigin.PD_y;
+
+    /* the view is told we are finished */
+    GenReturnTrackingArgs(a);
+}

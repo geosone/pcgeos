@@ -459,11 +459,11 @@ ParseArgs(int argc, char **argv)
 		    outgoc = 1;
 		    break;
 		}
-		case 'G' : case 'x' : case 'i' : case 'N' :{
+		case 'G' : case 'x' : case 'i' : case 'N' : case 'H' :{
 		    /* for -g: a resource to write (all without -G), the
 		     * file for the @extern declarations, a file the output
 		     * is to @include first, a vardata not to write (-N:
-		     * the code adds it) */
+		     * the code adds it), a resource's header type */
 		    extern void GocOption(int option, char *arg);
 
 		    if (ac + 1 == argc) {

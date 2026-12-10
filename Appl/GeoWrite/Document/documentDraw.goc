@@ -1,0 +1,244 @@
+/*
+ * documentDraw.goc -- after documentDraw.asm: WriteDocumentClass: drawing
+ * the document (page borders, the section name in the draft modes).
+ * Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * Port32: GrGetMaskBoundsDWord returns FALSE for a null mask (the asm's
+ * carry set) and, for a gstate without a window (a print gstring), the
+ * whole coordinate space where the 16-bit kernel took the bounds of the
+ * clip paths.  The divisions of DrawMasterCallback are done in 32 bits
+ * so such bounds do not overflow them (the asm's 16-bit div would trap);
+ * within 16 bits the results are the asm's.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's section array (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+
+/* the document's instance data (WriteDocument's part) */
+#define DocGen(doc)	((WriteDocumentInstance *) ObjDerefGen(doc))
+
+/* the asm's locals of WriteDocumentDraw, which DrawMasterPages and its
+ * callback inherited */
+typedef struct {
+    DrawFlags		flags;
+    RectDWord		bounds;		/* the mask bounds */
+    dword		sectionPos;	/* the current section's position */
+    VMFileHandle	vmfile;
+    GStateHandle	gstate;
+} DrawLocals;
+
+/* (ApplyTransY) the gstate moved down by y */
+static void
+ApplyTransY(GStateHandle gstate, sdword y)
+{
+    GrApplyTranslationDWord(gstate, 0, y);
+}
+
+/***********************************************************************
+ *		DrawMasterCallback
+ ***********************************************************************
+ * The visible pages of a section: each translated to its place, in the
+ * draft modes (not printing) with the section name and the page number
+ * the user sees (if wanted) and the page frame, then its master page
+ * drawn (as for printing).  TRUE to end the enumeration (the section
+ * below the window).
+ */
+static Boolean
+DrawMasterCallback(MapBlockHeader *map, SectionArrayElement *section,
+		   word sectionNum, word sectionSize, DrawLocals *l)
+{
+    word height = map->MBH_pageSize.XYS_height;
+    dword sectionHeight = (dword) section->SAE_numPages * height;
+    sdword rel;
+    dword first, last, count, avail;
+    word page, masterPage, pageNum;
+    MemHandle mpBlock;
+    sdword pos;
+    char buf[UHTA_NULL_TERM_BUFFER_SIZE];
+    static const char sepString[] = " - ";
+
+    /* is this section visible? */
+    if ((sdword) (sectionHeight + l->sectionPos) > l->bounds.RD_top) {
+	/* the first page visible (the window's top in the section, not
+	 * above it) */
+	rel = l->bounds.RD_top - (sdword) l->sectionPos;
+	if (rel < 0)
+	    rel = 0;
+	first = (dword) rel / height;
+	/* the window's bottom above the section: end */
+	rel = l->bounds.RD_bottom - (sdword) l->sectionPos;
+	if (rel < 0)
+	    return TRUE;
+	last = (dword) rel / height;
+	count = last - first + 1;
+	avail = (dword) section->SAE_numPages - first;
+	if (count > avail)
+	    count = avail;
+
+	/* (a section always has a page: count is not 0, where the asm's
+	 * loop would run 65536 times) */
+	for (page = (word) first; count != 0; page++, count--) {
+	    /* the master page of the page */
+	    masterPage = (word) (page % section->SAE_numMasterPages);
+	    mpBlock = VMVMBlockToMemBlock(l->vmfile,
+				  section->SAE_masterPages[masterPage]);
+
+	    /* the gstate to the page's place */
+	    pos = (sdword) ((dword) page * height + l->sectionPos);
+	    ApplyTransY(l->gstate, pos);
+
+	    /* the page separator (not printing) */
+	    if (!(l->flags & DF_PRINT)) {
+		if (miscSettings & WMS_DISPLAY_SECTION_AND_PAGE) {
+		    /* the section's name and the page number the user
+		     * sees */
+		    pageNum = GetUserPageNumber(map, sectionNum, page);
+		    GrSetTextColor(l->gstate, CF_INDEX, SECTION_NAME_COLOR,
+				   0, 0);
+		    GrSetFont(l->gstate, SECTION_NAME_FONT,
+			      (WWFixedAsDWord) SECTION_NAME_SIZE << 16);
+		    GrDrawText(l->gstate, SECTION_NAME_POS_X,
+			       SECTION_NAME_POS_Y,
+			       (const char *) (section + 1),
+			       (word) (sectionSize -
+				       sizeof(SectionArrayElement)));
+		    GrDrawTextAtCP(l->gstate, sepString, 0);
+		    UtilHex32ToAscii(buf, pageNum, UHTAF_NULL_TERMINATE);
+		    GrDrawTextAtCP(l->gstate, buf, 0);
+		}
+		GrSetLineColor(l->gstate, CF_INDEX, C_BLACK, 0, 0);
+		GrSetLineWidth(l->gstate, 0);	/* zero width: fast */
+		GrDrawRect(l->gstate, 0, 0,
+			   (sword) (map->MBH_pageSize.XYS_width - 1),
+			   (sword) (height - 1));
+	    }
+
+	    /* the master page (the asm: ObjMessage without flags, a
+	     * direct call on this thread; the gstate is moved back after
+	     * it) */
+	    @call ConstructOptr(mpBlock, OptrToChunk(@MasterPageBody))::
+				MSG_VIS_DRAW(DF_PRINT, l->gstate);
+
+	    ApplyTransY(l->gstate, -pos);
+	}
+    }
+
+    /* next: below the window's bottom (unsigned, as the asm) ends it */
+    l->sectionPos += sectionHeight;
+    return l->sectionPos >= (dword) l->bounds.RD_bottom;
+}
+
+/***********************************************************************
+ *		DrawMasterPages
+ ***********************************************************************
+ * The master pages of the visible pages, section by section (the asm's
+ * ChunkArrayEnum of the map block's SectionArray).
+ */
+static void
+DrawMasterPages(MapBlockHeader *map, DrawLocals *l)
+{
+    optr array = ConstructOptr(map->MBH_meta.LMBH_handle,
+			       OptrToChunk(@SectionArray));
+    word i, count, size;
+    SectionArrayElement *section;
+
+    l->sectionPos = 0;
+    count = ChunkArrayGetCount(array);
+    for (i = 0; i < count; i++) {
+	section = ChunkArrayElementToPtr(array, i, &size);
+	if (DrawMasterCallback(map, section, i, size, l))
+	    break;
+    }
+}
+
+/***********************************************************************
+ *		WriteDocumentDraw
+ ***********************************************************************
+ * In page mode (not printing) the page border, 50% black, where the
+ * window shows it (above, below, left and right of the document); the
+ * master pages (page mode or printing); then everything else: page mode
+ * or printing, the children (the superclass); the draft modes only the
+ * target article (the first article).  Nothing with a null mask.
+ */
+static void
+FillRectLR(GStateHandle gstate, const RectDWord *b, sword left, sword right)
+{
+    GrFillRect(gstate, left, 0, right,
+	       (sword) ((word) b->RD_bottom - (word) b->RD_top));
+}
+
+@extern method WriteDocumentClass, MSG_VIS_DRAW
+{
+    DrawLocals l;
+    MapBlockHeader *map;
+    word mode;
+    sdword height;
+    sword docRight;
+    EventHandle event;
+
+    (void) pself;
+    l.flags = drawFlags;
+    l.gstate = gstate;
+    l.vmfile = GetFileHandle(oself);
+    map = LockMapBlock(oself);
+
+    if (!GrGetMaskBoundsDWord(gstate, &l.bounds)) {
+	/* null mask: nothing to draw */
+	WriteVMUnlock(map);
+	return;
+    }
+
+    if (!(drawFlags & DF_PRINT)) {
+	/* *** the page border *** */
+	if (map->MBH_displayMode != VLTDM_PAGE)
+	    goto afterMasterPages;
+	GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+	GrSetAreaMaskSys(gstate, SDM_50);
+
+	/* the top if needed */
+	if (l.bounds.RD_top < 0)
+	    GrFillRect(gstate, (sword) l.bounds.RD_left, -PAGE_BORDER_SIZE,
+		       (sword) l.bounds.RD_right, 0);
+
+	/* the bottom if needed */
+	docRight = (sword) DocGen(oself)->WDI_size.PD_x;
+	height = DocGen(oself)->WDI_size.PD_y;
+	if (l.bounds.RD_bottom > height) {
+	    ApplyTransY(gstate, height);
+	    GrFillRect(gstate, (sword) l.bounds.RD_left, 0,
+		       (sword) l.bounds.RD_right, PAGE_BORDER_SIZE);
+	    ApplyTransY(gstate, -height);
+	}
+
+	/* left and right, translated to the window's top */
+	ApplyTransY(gstate, l.bounds.RD_top);
+	if ((sword) l.bounds.RD_left < 0)
+	    FillRectLR(gstate, &l.bounds, -PAGE_BORDER_SIZE, 0);
+	if ((sword) l.bounds.RD_right > docRight)
+	    FillRectLR(gstate, &l.bounds, docRight,
+		       (sword) (docRight + PAGE_BORDER_SIZE));
+	ApplyTransY(gstate, -l.bounds.RD_top);
+	GrSetAreaMaskSys(gstate, SDM_100);
+    }
+
+    /* *** the master pages: which are visible is found through the
+     * section table *** */
+    DrawMasterPages(map, &l);
+
+afterMasterPages:
+    /* *** everything else *** */
+    mode = map->MBH_displayMode;
+    WriteVMUnlock(map);
+    if ((drawFlags & DF_PRINT) || mode == VLTDM_PAGE) {
+	@callsuper();
+	return;
+    }
+
+    /* a mode other than page: the target article only */
+    map = LockMapBlock(oself);
+    event = @record WriteArticleClass::MSG_VIS_DRAW(drawFlags, gstate);
+    SendToFirstArticle(oself, map, event);
+    WriteVMUnlock(map);
+}

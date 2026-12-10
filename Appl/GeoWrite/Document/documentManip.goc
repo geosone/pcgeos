@@ -1,0 +1,535 @@
+/*
+ * documentManip.goc -- after documentManip.asm: WriteDocumentClass: flow
+ * regions and wrap areas that change, the invalid area.  Port32/ABI.md
+ * 13bt (GeoDraw, the model).
+ *
+ * The flow region arrays hold the flow objects as "VM block, chunk
+ * handle" dwords (FRAE_flowObject, ARAE_object: the VM block in the high
+ * word); a grobj's optr is turned into that form to find its entry.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's arrays (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+@extern chunk ArticleArray;
+
+/* the "VM block, chunk handle" dword of an object of the file */
+static dword
+VMObjDword(optr obj)
+{
+    return ((dword) MemBlockToVMBlock(OptrToHandle(obj)) << 16) |
+	   (word) OptrToChunk(obj);
+}
+
+static void GetGrObjBounds(optr grobj, RectDWord *bounds, XYSize *size);
+static SectionArrayElement *FindSectionByMasterPage(MapBlockHeader *map,
+						    word masterPage);
+static ArticleArrayElement *FindArticleByBlock(MapBlockHeader *map,
+					       word block);
+static void AddCXDXToInvalidRect(optr doc, optr grobj);
+
+/* WBFixed a += b (addwbf: 24 bits, int:frac) */
+static void
+AddWBFixed(WBFixed *a, const WBFixed *b)
+{
+    sdword va = ((sdword) a->WBF_int << 8) | a->WBF_frac;
+    sdword vb = ((sdword) b->WBF_int << 8) | b->WBF_frac;
+
+    va += vb;
+    a->WBF_frac = (byte) va;
+    a->WBF_int = (sword) (va >> 8);
+}
+
+/***********************************************************************
+ *		WriteDocumentFlowRegionChanged
+ ***********************************************************************
+ * A flow region was moved, resized, deleted or pasted, or is to be
+ * deleted (GOANT_QUERY_DELETE: 0 is returned to refuse, for the last
+ * flow region of a master page or the last region of an article in a
+ * section; any other value lets it go).  The entry of the region (in
+ * its master page's flow region array, or in its article's region
+ * array) follows the object: its position and size, or it is deleted
+ * (an article region's text given to the region before it, or the next
+ * one for the first) or inserted (pasted: in position order; a region
+ * of a master page or article that does not exist is cleared, via the
+ * queue).  Then the master page's section is recalculated, or the
+ * article region (with automatic recalculation; else its area made
+ * invalid) and the article told the region changed.  Undo is off
+ * meanwhile (not flushed).
+ *
+ * The asm returned bp: the caller's (non-zero) unless refused; 1 here.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_FLOW_REGION_CHANGED
+{
+    optr grobjObject = params->FRCP_object;
+    GrObjActionNotificationType operation = params->FRCP_action;
+    word masterPage = params->FRCP_masterPage;
+    VMFileHandle fileHandle;
+    optr grobjBody;
+    XYSize grobjSize;
+    RectDWord grobjBounds;
+    MapBlockHeader *map;
+    dword object;
+    MemHandle mpMem, articleMem;
+    optr array, text;
+    FlowRegionArrayElement *flow;
+    ArticleRegionArrayElement *region, *donor;
+    word count, i, size, regionNum, section, n, donateTo;
+    SectionArrayElement *sect;
+    word result = 1;
+    Boolean empty;
+
+    (void) pself;
+    IgnoreUndoNoFlush();
+    fileHandle = GetFileHandle(oself);
+    map = LockMapBlock(oself);
+    grobjBody = ConstructOptr(VMVMBlockToMemBlock(fileHandle,
+						  map->MBH_grobjBlock),
+			      OptrToChunk(@MainBody));
+    WriteVMUnlock(map);
+
+    /* the object's position and size */
+    GetGrObjBounds(grobjObject, &grobjBounds, &grobjSize);
+    object = VMObjDword(grobjObject);
+
+    if (operation == GOANT_PASTED)
+	goto pasteRegion;
+    if (masterPage == 0)
+	goto articleRegion;
+
+    /*** the change happened to a master page: its entry ***/
+    (void) VMLock(fileHandle, masterPage, &mpMem);
+    array = ConstructOptr(mpMem, OptrToChunk(@FlowRegionArray));
+    count = ChunkArrayGetCount(array);
+    flow = NULL;
+    for (i = 0; i < count; i++) {
+	flow = ChunkArrayElementToPtr(array, i, &size);
+	if (flow->FRAE_flowObject == object)
+	    break;
+    }
+    if (i == count) {
+	/* (the asm went on past the array; EC: fatal) */
+	EC_ERROR(FLOW_REGION_NOT_FOUND);
+	VMUnlock(mpMem);
+	goto done;
+    }
+
+    if (operation == GOANT_QUERY_DELETE) {
+	/* the last flow region of the master page stays */
+	if (ChunkArrayGetCount(array) == 1) {
+	    result = 0;
+	    DisplayError(@CannotDeleteLastFlowRegionString);
+	}
+	VMUnlock(mpMem);
+	goto done;
+    }
+
+    if (operation == GOANT_DELETED) {
+	DeleteFlowRegionAccessories(array, flow);
+	flow = ChunkArrayElementToPtr(array, i, &size);
+	ChunkArrayDelete(array, flow);
+	goto recalcCommon;
+    }
+
+setFlowRegionCommon:
+    flow->FRAE_position.XYO_x = (word) grobjBounds.RD_left;
+    flow->FRAE_position.XYO_y = (word) grobjBounds.RD_top;
+    flow->FRAE_size.XYS_width = grobjSize.XYS_width;
+    flow->FRAE_size.XYS_height = grobjSize.XYS_height;
+
+recalcCommon:
+    /* the article regions of the master page's section */
+    VMDirty(mpMem);
+    VMUnlock(mpMem);
+    map = LockMapBlock(oself);
+    sect = FindSectionByMasterPage(map, masterPage);
+    EC_ERROR_IF(sect == NULL, SECTION_NOT_FOUND);
+    if (sect != NULL)
+	RecalculateArticleRegions(oself, map, sect);
+    WriteVMUnlock(map);
+    goto done;
+
+    /*** the change happened in an article region: its entry ***/
+articleRegion:
+    articleMem = VMVMBlockToMemBlock(fileHandle, params->FRCP_article);
+    (void) ObjLockObjBlock(articleMem);
+    array = ConstructOptr(articleMem, OptrToChunk(@ArticleRegionArray));
+    count = ChunkArrayGetCount(array);
+    region = NULL;
+    for (regionNum = 0; regionNum < count; regionNum++) {
+	region = ChunkArrayElementToPtr(array, regionNum, &size);
+	if (region->ARAE_object == object)
+	    break;
+    }
+    if (regionNum == count) {
+	EC_ERROR(ARTICLE_REGION_NOT_FOUND);
+	goto articleDone;
+    }
+
+    if (operation == GOANT_QUERY_DELETE) {
+	/* the last region of the article in its section stays */
+	section = region->ARAE_meta.VLTRAE_section;
+	n = 0;
+	for (i = 0; i < count; i++) {
+	    region = ChunkArrayElementToPtr(array, i, &size);
+	    if (region->ARAE_meta.VLTRAE_section == section)
+		n++;
+	}
+	if (n == 1) {
+	    result = 0;
+	    DisplayError(@CannotDeleteLastArticleRegionString);
+	}
+	goto articleDone;
+    }
+
+    if (operation == GOANT_DELETED) {
+	DeleteArticleRegionAccessories(array, region);
+
+	/* the text goes to the previous region, or to the next one for
+	 * the first; the region to recalculate is that one, which for
+	 * the next one gets this one's number once it is deleted */
+	donateTo = regionNum ? regionNum - 1 : 1;
+	region = ChunkArrayElementToPtr(array, regionNum, &size);
+	donor = ChunkArrayElementToPtr(array, donateTo, &size);
+	donor->ARAE_meta.VLTRAE_charCount += region->ARAE_meta.VLTRAE_charCount;
+	donor->ARAE_meta.VLTRAE_lineCount += region->ARAE_meta.VLTRAE_lineCount;
+	AddWBFixed(&donor->ARAE_meta.VLTRAE_calcHeight,
+		   &region->ARAE_meta.VLTRAE_calcHeight);
+	/* empty only if both were */
+	empty = (donor->ARAE_meta.VLTRAE_flags &
+		 region->ARAE_meta.VLTRAE_flags & VLTRF_EMPTY) != 0;
+	donor->ARAE_meta.VLTRAE_flags &= ~VLTRF_EMPTY;
+	if (empty)
+	    donor->ARAE_meta.VLTRAE_flags |= VLTRF_EMPTY;
+	ChunkArrayDelete(array, region);
+
+	if (regionNum != 0)
+	    regionNum--;	/* donated to the previous one */
+	goto recalcArticleCommon;
+    }
+
+setArticleRegionCommon:
+    region->ARAE_meta.VLTRAE_spatialPosition.PD_x = grobjBounds.RD_left;
+    region->ARAE_meta.VLTRAE_spatialPosition.PD_y = grobjBounds.RD_top;
+    region->ARAE_meta.VLTRAE_size.XYS_width = grobjSize.XYS_width;
+    region->ARAE_meta.VLTRAE_size.XYS_height = grobjSize.XYS_height;
+
+    /* manual layout: the region's area made invalid; automatic: the
+     * region recalculated */
+    if (miscSettings & WMS_AUTOMATIC_LAYOUT_RECALC) {
+	(void) RecalcOneFlowRegion(array, region, fileHandle, grobjBody);
+    } else {
+	AddCXDXToInvalidRect(oself,
+		ConstructOptr(WriteVMBlockToMemBlock(oself,
+				(word) (region->ARAE_object >> 16)),
+			      (ChunkHandle) region->ARAE_object));
+    }
+
+recalcArticleCommon:
+    /* the text object told the region changed */
+    text = ConstructOptr(articleMem, OptrToChunk(@ArticleText));
+    ObjMarkDirty(text);
+    @call text::MSG_VIS_LARGE_TEXT_REGION_CHANGED(regionNum);
+
+articleDone:
+    MemUnlock(articleMem);
+done:
+    AcceptUndo();
+    return result;
+
+    /*** a region has been pasted in (_ALLOW_FLOW_REGION_PASTE) ***/
+pasteRegion:
+    if (masterPage == 0)
+	goto articleRegionPasted;
+
+    /* a master page region: the master page must be one of a section */
+    map = LockMapBlock(oself);
+    if (FindSectionByMasterPage(map, masterPage) == NULL)
+	goto flowRegionNotFound;
+    WriteVMUnlock(map);
+
+    /* its place in the flow region array: before the first region it
+     * is to the left of (or above, at the same x); the asm took the
+     * article from that region's word at VLTRAE_section's offset, the
+     * low word of FRAE_textRegion (0 for a rectangle, so the first
+     * article); its FRAE_article here (the same in that case, a real
+     * article for a region that is not a rectangle) */
+    (void) VMLock(fileHandle, masterPage, &mpMem);
+    array = ConstructOptr(mpMem, OptrToChunk(@FlowRegionArray));
+    count = ChunkArrayGetCount(array);
+    n = 0;
+    for (i = 0; i < count; i++) {
+	flow = ChunkArrayElementToPtr(array, i, &size);
+	n = flow->FRAE_article;
+	if ((word) grobjBounds.RD_left > (word) flow->FRAE_position.XYO_x)
+	    continue;
+	if ((word) grobjBounds.RD_left < (word) flow->FRAE_position.XYO_x)
+	    break;
+	if ((word) grobjBounds.RD_top < (word) flow->FRAE_position.XYO_y)
+	    break;
+    }
+    if (i == count)
+	flow = ChunkArrayAppend(array, 0);
+    else
+	flow = ChunkArrayInsertAt(array, flow, 0);
+    flow->FRAE_article = n;
+    flow->FRAE_flowObject = object;
+    goto setFlowRegionCommon;
+
+flowRegionNotFound:
+    /* no such master page or article: the region cleared via the queue
+     * (not before this is done), without telling the document, which
+     * has no record of it */
+    WriteVMUnlock(map);
+    @send, forceQueue grobjObject::MSG_FLOW_REGION_CLEAR_NO_NOTIFY();
+    goto done;
+
+articleRegionPasted:
+    /* an article region: the article must exist */
+    map = LockMapBlock(oself);
+    if (FindArticleByBlock(map, params->FRCP_article) == NULL)
+	goto flowRegionNotFound;
+    WriteVMUnlock(map);
+
+    articleMem = VMVMBlockToMemBlock(fileHandle, params->FRCP_article);
+    (void) ObjLockObjBlock(articleMem);
+    array = ConstructOptr(articleMem, OptrToChunk(@ArticleRegionArray));
+
+    /* its place: before the first region it is above (or to the left
+     * of, at the same y); the section is that region's */
+    count = ChunkArrayGetCount(array);
+    section = 0;
+    region = NULL;
+    for (i = 0; i < count; i++) {
+	region = ChunkArrayElementToPtr(array, i, &size);
+	section = region->ARAE_meta.VLTRAE_section;
+	if ((dword) grobjBounds.RD_top >
+		(dword) region->ARAE_meta.VLTRAE_spatialPosition.PD_y)
+	    continue;
+	if ((dword) grobjBounds.RD_top <
+		(dword) region->ARAE_meta.VLTRAE_spatialPosition.PD_y)
+	    break;
+	if ((dword) grobjBounds.RD_left <
+		(dword) region->ARAE_meta.VLTRAE_spatialPosition.PD_x)
+	    break;
+    }
+
+    /* empty if the region it goes before is (the asm read past the
+     * array when it went at the end: not empty here) */
+    if (i == count) {
+	empty = FALSE;
+	region = ChunkArrayAppend(array, 0);
+    } else {
+	empty = (region->ARAE_meta.VLTRAE_flags & VLTRF_EMPTY) != 0;
+	region = ChunkArrayInsertAt(array, region, 0);
+    }
+    if (empty)
+	region->ARAE_meta.VLTRAE_flags = VLTRF_EMPTY;
+    regionNum = ChunkArrayPtrToElement(array, region);
+    region->ARAE_meta.VLTRAE_section = section;
+    region->ARAE_object = object;
+    goto setArticleRegionCommon;
+}
+
+/***********************************************************************
+ *		GetGrObjBounds
+ ***********************************************************************
+ * The object's bounds in its parent, made smaller by half its line
+ * width (rounded up; grobj counts the line in) and the flow region's
+ * border on each side, and its size from them.
+ */
+static void
+GetGrObjBounds(optr grobj, RectDWord *bounds, XYSize *size)
+{
+    GStateHandle gstate;
+    WWFixedAsDWord lineWidth;
+    sword half;
+    dword bump;
+
+    @call grobj::MSG_GO_GET_DW_PARENT_BOUNDS(bounds);
+
+    /* half the line width, rounded up */
+    gstate = GrCreateState(0);
+    @call grobj::MSG_GO_APPLY_ATTRIBUTES_TO_GSTATE(gstate);
+    lineWidth = GrGetLineWidth(gstate);
+    GrDestroyState(gstate);
+    lineWidth = (WWFixedAsDWord) ((sdword) lineWidth >> 1);
+    half = (sword) (lineWidth >> 16);
+    if ((word) lineWidth)
+	half++;
+    half += FLOW_REGION_BOUNDS_BUMP;
+    bump = (word) half;			/* the high word is always 0 */
+
+    bounds->RD_left += bump;
+    bounds->RD_top += bump;
+    bounds->RD_right -= bump;
+    bounds->RD_bottom -= bump;
+    size->XYS_width = (word) bounds->RD_right - (word) bounds->RD_left;
+    size->XYS_height = (word) bounds->RD_bottom - (word) bounds->RD_top;
+}
+
+/***********************************************************************
+ *		FindSectionByMasterPage
+ ***********************************************************************
+ * The section whose first or second master page is the VM block, NULL
+ * if none.
+ */
+typedef struct {
+    SectionArrayElement	*FSMPD_found;
+    word		FSMPD_masterPage;
+} FindSectionByMasterPageData;
+
+static Boolean
+FindSectionByMasterPageCallback(void *element, void *enumData)
+{
+    SectionArrayElement *e = element;
+    FindSectionByMasterPageData *d = enumData;
+
+    if (e->SAE_masterPages[0] == d->FSMPD_masterPage ||
+	e->SAE_masterPages[1] == d->FSMPD_masterPage) {
+	d->FSMPD_found = e;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+static SectionArrayElement *
+FindSectionByMasterPage(MapBlockHeader *map, word masterPage)
+{
+    FindSectionByMasterPageData d;
+
+    d.FSMPD_found = NULL;
+    d.FSMPD_masterPage = masterPage;
+    (void) ChunkArrayEnum(ConstructOptr(map->MBH_meta.LMBH_handle,
+					OptrToChunk(@SectionArray)),
+			  &d, FindSectionByMasterPageCallback);
+    return d.FSMPD_found;
+}
+
+/***********************************************************************
+ *		FindArticleByBlock
+ ***********************************************************************
+ * The article of the VM block, NULL if none.
+ */
+typedef struct {
+    ArticleArrayElement	*FABD_found;
+    word		FABD_block;
+} FindArticleByBlockData;
+
+static Boolean
+FindArticleByBlockCallback(void *element, void *enumData)
+{
+    FindArticleByBlockData *d = enumData;
+
+    if (((ArticleArrayElement *) element)->AAE_articleBlock != d->FABD_block)
+	return FALSE;
+    d->FABD_found = element;
+    return TRUE;
+}
+
+static ArticleArrayElement *
+FindArticleByBlock(MapBlockHeader *map, word block)
+{
+    FindArticleByBlockData d;
+
+    d.FABD_found = NULL;
+    d.FABD_block = block;
+    (void) ChunkArrayEnum(ConstructOptr(map->MBH_meta.LMBH_handle,
+					OptrToChunk(@ArticleArray)),
+			  &d, FindArticleByBlockCallback);
+    return d.FABD_found;
+}
+
+/***********************************************************************
+ *		WriteDocumentPreWrapNotification
+ ***********************************************************************
+ * A grobj object of the main body is about to change its wrap area:
+ * its area made invalid.  Nothing for a master page.
+ */
+@extern method WriteDocumentClass,
+	MSG_WRITE_DOCUMENT_GROBJ_PRE_WRAP_NOTIFICATION
+{
+    (void) pself;
+    if (masterPage)
+	return;
+    AddCXDXToInvalidRect(oself, grobj);
+}
+
+/***********************************************************************
+ *		WriteDocumentWrapNotification
+ ***********************************************************************
+ * A grobj object changed its wrap area: in a master page the article
+ * regions of its section recalculated; in the main body its area made
+ * invalid and, with automatic recalculation, the invalid article
+ * regions recalculated.  (The asm borrowed stack space for this; C
+ * needs not.)
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_GROBJ_WRAP_NOTIFICATION
+{
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+
+    (void) pself;
+    if (masterPage) {
+	map = LockMapBlock(oself);
+	section = FindSectionByMasterPage(map, masterPage);
+	EC_ERROR_IF(section == NULL, SECTION_NOT_FOUND);
+	if (section != NULL)
+	    RecalculateArticleRegions(oself, map, section);
+	WriteVMUnlock(map);
+	return;
+    }
+
+    AddCXDXToInvalidRect(oself, grobj);
+    if (miscSettings & WMS_AUTOMATIC_LAYOUT_RECALC)
+	RecalculateInvalidArticleRegions(oself);
+}
+
+/***********************************************************************
+ *		AddCXDXToInvalidRect
+ ***********************************************************************
+ * The object's bounds (as GetGrObjBounds) added to the invalid area.
+ */
+static void
+AddCXDXToInvalidRect(optr doc, optr grobj)
+{
+    XYSize grobjSize;
+    RectDWord grobjBounds;
+    MapBlockHeader *map;
+
+    GetGrObjBounds(grobj, &grobjBounds, &grobjSize);
+    map = LockMapBlock(doc);
+    AddRectToInval(map, &grobjBounds);
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		AddRectToInval
+ ***********************************************************************
+ * The bounds added to the map block's invalid rectangle (copied if it
+ * has none, its bottom 0); the map block dirtied.  The comparisons are
+ * unsigned, as the asm's.
+ */
+void
+AddRectToInval(MapBlockHeader *map, const RectDWord *bounds)
+{
+    RectDWord inval;
+
+    /* (copied: the map block's fields are packed) */
+    memcpy(&inval, &map->MBH_invalidRect, sizeof(inval));
+    if (inval.RD_bottom == 0) {
+	inval = *bounds;
+    } else {
+	if ((dword) bounds->RD_left < (dword) inval.RD_left)
+	    inval.RD_left = bounds->RD_left;
+	if ((dword) bounds->RD_top < (dword) inval.RD_top)
+	    inval.RD_top = bounds->RD_top;
+	if ((dword) bounds->RD_right > (dword) inval.RD_right)
+	    inval.RD_right = bounds->RD_right;
+	if ((dword) bounds->RD_bottom > (dword) inval.RD_bottom)
+	    inval.RD_bottom = bounds->RD_bottom;
+    }
+    memcpy(&map->MBH_invalidRect, &inval, sizeof(inval));
+    WriteVMDirty(map);
+}

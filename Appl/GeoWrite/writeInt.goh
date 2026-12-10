@@ -1,0 +1,1226 @@
+/*
+ * writeInt.goh -- GeoWrite, the word processor, in C (Port32): what its
+ * files share (writeGeode.def, writeConstant.def and the class
+ * definitions writeProcess.def, writeApplication.def,
+ * writeDocument.def, writeDisplay.def, writeArticle.def,
+ * writeGrObjBody.def, writeGrObjHead.def, writeHdrFtr.def,
+ * flowRegion.def, UI/uiGifImage.def; the element tokens of the templates
+ * of Document/documentData.ui and documentData.asm).  writeProto.goh,
+ * @included at the end, has the routines and variables shared between
+ * files.  The 16-bit build keeps the asm; nothing here is seen by it.
+ * Port32/ABI.md 13bt (GeoDraw) for the model.
+ *
+ * The build is the one of write.gp and local.mk: INDEX_NUMBERS
+ * (_INDEX_NUMBERS) and ENABLE_CALC_MARGINS_KEY (_ENABLE_CALC_MARGINS_KEY)
+ * on; SUPER_IMPEX, BATCH_RTF, _FAX_SUPPORT/LIMITED_FAX_SUPPORT, DBCS,
+ * XIP (FULL_EXECUTE_IN_PLACE), GPC, PZ_PCGEOS (DO_PIZZA), _VS150 (_DWP,
+ * _NIKE), LABELS and PRODUCT_TOOLS off; _BITMAP_EDITING off too (neither
+ * local.mk nor product.def sets it for GeoWrite).  writeGeode.def's
+ * fixed choices: _SECTION_SUPPORT on, _ALLOW_FLOW_REGION_PASTE on,
+ * _ABBREVIATED_PHRASE, _USE_SINGLE_WINDOW_FOR_DOC_AND_MASTER_PAGE,
+ * _ALLOW_STARTING_PAGE, _SIMPLIFIED_PAGE_NUMBERING, _REGION_LIMIT and
+ * _SINGLE_PAGE_SPOOLING off.  The parts of the asm under the off
+ * switches (and its "if 0" parts) have no C.  So there is no C for
+ * Main/mainAbbrev.asm (_ABBREVIATED_PHRASE), UI/uiPrint.asm (_DWP),
+ * UI/uiFixed.asm and UI/uiRowColumn.asm (PZ_PCGEOS; writeControls.def
+ * with them), UI/uiSuperIC.asm (all _BATCH_RTF; writeSuperImpex.def and
+ * writeBatchExport.def with it).
+ *
+ * The asm's register model and its C counterpart:
+ *   *ds:si  the object of a method        optr oself (pself as goc gives
+ *                                          it; ObjDeref* again after
+ *                                          anything that may move the
+ *                                          block)
+ *   *ds:si  the document in a routine      optr doc (first parameter)
+ *   es (ds) the locked map block           MapBlockHeader *map
+ *   es:di   a section array element        SectionArrayElement *section
+ *           (in the locked map block)      (with map beside it)
+ *   ds:di   an element of a chunk array    the element's pointer and,
+ *           in another locked block        where the asm needed ds
+ *                                          itself, the block's MemHandle
+ *   ^lbx:si an object                      optr
+ *   bx      the document's VM file         VMFileHandle file
+ *   ax      a chunk of StringsUI           optr (@TheString)
+ *   carry   result                         Boolean, TRUE = set
+ *   ss:bp   a structure of the caller      a pointer to it
+ *   dx.bp / dxax  a 32-bit position        dword (sdword where signed)
+ * Routines that called "ObjMessage" on an object in a duplicated block
+ * (the display's DisplayTempUI/MPDisplayTempUI copy, the document's
+ * BodyRulerTempUI, ArticleTempUI and MasterPageTempUI copies in its VM
+ * file) build the optr with ConstructOptr(block, OptrToChunk(@Object)):
+ * the chunk is the template's.
+ *
+ * Threads: the "ui-object" resources (the application, the primary, the
+ * menus, the dialogs, the controllers, DisplayTempUI/MPDisplayTempUI
+ * copies, the template wizard) run on GeoWrite's UI thread; AppDCUI (the
+ * document group), the documents, their bodies, attribute managers,
+ * rulers, articles and master pages run on its process thread (Port32/
+ * ABI.md 7.1).  Where the asm sent to an object of the other thread
+ * without MF_CALL the C sends too.  A message with a pointer parameter
+ * (not MF_STACK) must be @call'ed: the receiver reads the sender's
+ * memory.
+ *
+ * Data compatibility (decided per structure; Port32/ABI.md 14.2):
+ * - The document is a VM file.  Its map block (MapBlockHeader, an LMem
+ *   block: the kernel writes its LMemBlockHeader in DOS16's 16 bytes)
+ *   with the section and article name arrays, the element array and
+ *   style blocks (the text and grobj libraries' formats) are data:
+ *   packed to the DOS16 bytes (WRITE_PACKED, GEOS_DOS16_SIZE checks):
+ *   MapBlockHeader, SectionArrayElement, ArticleArrayElement,
+ *   ArticleRegionArrayElement (the region array of an article block),
+ *   FlowRegionArrayElement (the flow region array of a master page
+ *   block), FlowDrawRegionElement (the DB items of a flow region's draw
+ *   region), FlowRegionTransferData (transfer items).
+ * - Object blocks in the file (BodyRulerTempUI, ArticleTempUI and
+ *   MasterPageTempUI copies: the bodies, attribute manager, rulers,
+ *   articles, master page bodies, flow regions, wrap frames, headers and
+ *   footers) keep the host layout of their instance data (13d; 16-bit
+ *   object blocks are not read yet).  MasterPageBlockHeader (the header
+ *   of a MasterPageTempUI copy: uic -H, CMakeLists.txt) is so too.
+ * - Chunk handles in data: MPBH_header/MPBH_footer, FRAE_flowObject,
+ *   FRAE_ruleObject and ARAE_object are "VM block, chunk handle" pairs
+ *   (the VM block in the high word).  They live in object blocks, whose
+ *   chunk handles are those of memory as long as object blocks are not
+ *   portable; once they are, these chunks are 4 lower in the file
+ *   (LMEM_DOS16_DELTA, ABI 14.2 option (a)).
+ * - Memory only, Port32 layout: the instance data, OpenMasterPage (the
+ *   document's state), UIUpdateData, FlowRegionChangedParams,
+ *   WriteGrObjBodyGraphicsInSpaceParams, ReplacementTextItem,
+ *   WritePrintLocals, the GIF decoder's buffers.
+ * - The GIF files of the template wizard are read in their own bytes
+ *   (GIFFileHeader and GIFImageHeader packed, little-endian words).
+ */
+#ifndef __WRITEINT_GOH
+#define __WRITEINT_GOH
+
+@include <stdapp.goh>
+@include <ruler.goh>
+@include <grobj.goh>
+@include <Objects/splineC.goh>
+@include <Objects/bitmapC.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/vLTextC.goh>
+@include <Objects/Text/tCtrlC.goh>
+@include <Objects/styles.goh>
+@include <Objects/colorC.goh>
+@include <impex.goh>
+@include <spool.goh>
+@include <spell.goh>
+@include <Objects/gToolCC.goh>
+@include <Objects/gViewCC.goh>
+@include <Objects/gPageCC.goh>
+@include <Internal/convert.goh>
+#include <geos.h>
+#include <object.h>
+#include <vm.h>
+#include <lmem.h>
+#include <chunkarr.h>
+#include <dbase.h>
+#include <char.h>
+#include <localize.h>
+#include <initfile.h>
+#include <token.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <file.h>
+#include <timedate.h>
+#include <system.h>
+#include <library.h>
+#include <uDialog.h>
+#include <ssmeta.h>
+#include <compress.h>
+#include <Ansi/string.h>
+
+/* the structures of the document's data, the transfer items and the GIF
+ * files: their DOS16 bytes */
+#define WRITE_PACKED	__attribute__((packed))
+
+/***********************************************************************
+ *		Features (writeGeode.def; local.mk)
+ ***********************************************************************/
+
+#define _INDEX_NUMBERS			1
+#define _ENABLE_CALC_MARGINS_KEY	1
+#define _SECTION_SUPPORT		1
+#define _ALLOW_FLOW_REGION_PASTE	1
+#define _ABBREVIATED_PHRASE		0
+#define _USE_SINGLE_WINDOW_FOR_DOC_AND_MASTER_PAGE	0
+#define _ALLOW_STARTING_PAGE		0
+#define _SIMPLIFIED_PAGE_NUMBERING	0
+#define _REGION_LIMIT			0
+#define _SINGLE_PAGE_SPOOLING		0
+#define _LABELS				0
+#define _DWP				0
+#define _SUPER_IMPEX			0
+#define _BATCH_RTF			0
+#define _BITMAP_EDITING			0
+
+/***********************************************************************
+ *		GrObj locks for GeoWrite's objects (writeConstant.def)
+ ***********************************************************************/
+
+#define DOCUMENT_FLOW_REGION_LOCKS	(GOL_LOCK | GOL_ROTATE | GOL_SKEW | \
+					 GOL_GROUP | GOL_PRINT | GOL_WRAP)
+#define DOCUMENT_WRAP_FRAME_LOCKS	(GOL_LOCK | GOL_ROTATE | GOL_SKEW | \
+					 GOL_GROUP | GOL_PRINT | GOL_WRAP)
+#define MASTER_PAGE_FLOW_REGION_LOCKS	(GOL_LOCK | GOL_ROTATE | GOL_SKEW | \
+					 GOL_GROUP | GOL_PRINT)
+#define HEADER_FOOTER_LOCKS		(GOL_LOCK | GOL_GROUP | GOL_DELETE)
+#define RULE_LOCKS			(GOL_LOCK | GOL_GROUP | GOL_DELETE)
+
+/***********************************************************************
+ *		Fatal errors (writeConstant.def, UI/uiGifImage.def;
+ *		enum FatalErrors from 0, ERROR_CHECK only in the asm)
+ ***********************************************************************/
+
+enum {
+    GEOWRITE_ERROR,
+    WRITE_INTERNAL_LOGIC_ERROR,
+    OBJECT_NOT_A_WRITE_DOCUMENT,
+    BAD_SECTION_NUMBER,
+    DELETED_COUNTS_SHOULD_BE_ZERO,
+    SEND_SIZE_LOGIC_ERROR,
+    OBJECT_NOT_A_WRITE_APPLICATION,
+    FLOW_REGION_NOT_FOUND,
+    SECTION_NOT_FOUND,
+    ARTICLE_REGION_NOT_FOUND,
+    REGION_SHOULD_HAVE_NO_CHARACTERS_AT_THIS_POINT,
+    SOME_MERGE_OPTION_MUST_BE_SELECTED,
+    UNKNOWN_MERGE_OPTION,
+    MASTER_PAGE_NOT_FOUND,
+    BAD_ASSUMPTION_WHILE_FINDING_PAGE,
+    FIND_PAGE_RETURNED_ERROR,
+    FAILED_ASSERTION_GENERATING_HELP_FILE,
+    BAD_COLUMN_WIDTH,
+    NO_PREVIOUS_NON_EMPTY_REGIONS,
+    NO_SUBSEQUENT_EMPTY_REGIONS,
+    TYPE_ELEMENTS_NOT_10_BYTES_LONG,
+    MUST_HAVE_TYPE_RUNS_TO_USE_CONTEXT_VARS,
+    INVALID_BATCH_SETUP_TYPE_SPECIFIED,
+    ERROR_GIF_IMAGE_SEPARATOR_MISSING
+};
+
+/***********************************************************************
+ *		Constants (writeConstant.def)
+ ***********************************************************************/
+
+#define PAGE_BORDER_SIZE		(PIXELS_PER_INCH / 2)
+#define DISPLAY_MODE_REGION_SPACING	4
+#define DRAFT_REGION_WIDTH		(PIXELS_PER_INCH * 8)
+#define DRAFT_REGION_HEIGHT		(PIXELS_PER_INCH * 11)
+#define SCROLLING_MARGIN_INSET		1
+
+#define MIN_PAGE_WIDTH			(PIXELS_PER_INCH * 1)
+#define MAX_PAGE_WIDTH			(PIXELS_PER_INCH * 45)
+#define MIN_PAGE_HEIGHT			(PIXELS_PER_INCH * 1)
+#define MAX_PAGE_HEIGHT			(PIXELS_PER_INCH * 45)
+
+#define DEFAULT_DOCUMENT_WIDTH		(8 * PIXELS_PER_INCH + \
+					 (PIXELS_PER_INCH / 2))
+#define DEFAULT_DOCUMENT_HEIGHT		(11 * PIXELS_PER_INCH / 2)
+
+#define SECTION_NAME_COLOR		C_BLUE
+#define SECTION_NAME_FONT		FID_DTC_URW_ROMAN
+#define SECTION_NAME_SIZE		12
+#define SECTION_NAME_POS_X		5
+#define SECTION_NAME_POS_Y		5
+
+#define MINIMUM_COLUMN_WIDTH		(PIXELS_PER_INCH / 2)
+#define MINIMUM_COLUMN_HEIGHT		(PIXELS_PER_INCH / 2)
+
+#define DEFAULT_DOCUMENT_FONT		FID_DTC_URW_ROMAN
+
+/* localize.def's end of the date formats (the first time format), which
+ * localize.h lacks; the wizard's date list (UI/uiTemplate.ui) uses it
+ * (as GeoDraw's drawInt.goh) */
+#ifndef DTF_END_DATE_FORMATS
+#define DTF_END_DATE_FORMATS	DTF_HMS
+#endif
+
+/* MergeType: the merge options (the print dialog's MergeList) */
+typedef word MergeType;
+#define MT_NONE		0	/* no merging */
+#define MT_ONE		1	/* merge only the first entry */
+#define MT_ALL		2	/* merge all entries */
+
+/* HelpOptions (the help editor's HelpOptionsList) */
+typedef WordFlags HelpOptions;
+#define HO_COMPRESS			0x8000
+
+/* WriteBarStates: the tool bars shown (WAI_barStates) */
+typedef WordFlags WriteBarStates;
+#define WBS_SHOW_STYLE_BAR		0x8000
+#define WBS_SHOW_FUNCTION_BAR		0x4000
+#define WBS_SHOW_GRAPHIC_BAR		0x2000
+#define WBS_SHOW_DRAWING_TOOLS		0x1000
+#define WBS_SHOW_BITMAP_TOOLS		0x0800
+
+#define INTRODUCTORY_BAR_STATES	(WBS_SHOW_STYLE_BAR | \
+				 WBS_SHOW_DRAWING_TOOLS)
+#define BEGINNING_BAR_STATES	INTRODUCTORY_BAR_STATES
+#define INTERMEDIATE_BAR_STATES	BEGINNING_BAR_STATES
+#define ADVANCED_BAR_STATES	INTERMEDIATE_BAR_STATES
+#define DEFAULT_BAR_STATES	ADVANCED_BAR_STATES
+
+/* WriteMiscSettings: the options of MiscSettingsList (miscSettings) */
+typedef WordFlags WriteMiscSettings;
+#define WMS_CONFIRM				0x8000
+#define WMS_DISPLAY_SECTION_AND_PAGE		0x4000
+#define WMS_SHOW_INVISIBLES			0x2000
+#define WMS_AUTOMATIC_LAYOUT_RECALC		0x1000
+#define WMS_PASTE_GRAPHICS_TO_CURRENT_LAYER	0x0800
+#define WMS_DO_NOT_DELETE_PAGES_WITH_GRAPHICS	0x0400
+#define WMS_DTP_MODE				0x0200
+#define WMS_DISABLE_REPEAT_UP_DOWN_KEYS		0x0100	/* (no UI) */
+
+#define DEFAULT_MISC_SETTINGS	(WMS_CONFIRM | WMS_AUTOMATIC_LAYOUT_RECALC)
+
+/* WriteFeatures: the features of a user level (GAI_appFeatures) */
+typedef WordFlags WriteFeatures;
+#define WF_EDIT_FEATURES		0x8000
+#define WF_SIMPLE_TEXT_ATTRIBUTES	0x4000
+#define WF_SIMPLE_PAGE_LAYOUT		0x2000
+#define WF_SIMPLE_GRAPHICS_LAYER	0x1000
+#define WF_CHARACTER_MENU		0x0800
+#define WF_COLOR			0x0400
+#define WF_GRAPHICS_LAYER		0x0200
+#define WF_MISC_OPTIONS			0x0100
+#define WF_COMPLEX_TEXT_ATTRIBUTES	0x0080
+#define WF_RULER_CONTROL		0x0040
+#define WF_COMPLEX_PAGE_LAYOUT		0x0020
+#define WF_COMPLEX_GRAPHICS		0x0010
+#define WF_HELP_EDITOR			0x0008
+
+#define NUMBER_OF_FEATURES	13
+
+#define INTRODUCTORY_FEATURES	0
+#define BEGINNING_FEATURES	(WF_EDIT_FEATURES | \
+				 WF_SIMPLE_TEXT_ATTRIBUTES | \
+				 WF_SIMPLE_PAGE_LAYOUT | \
+				 WF_SIMPLE_GRAPHICS_LAYER | \
+				 WF_CHARACTER_MENU | \
+				 WF_COLOR)
+#define INTERMEDIATE_FEATURES	(BEGINNING_FEATURES | \
+				 WF_GRAPHICS_LAYER | \
+				 WF_MISC_OPTIONS | \
+				 WF_COMPLEX_TEXT_ATTRIBUTES)
+#define ADVANCED_FEATURES	(INTERMEDIATE_FEATURES | \
+				 WF_RULER_CONTROL | \
+				 WF_COMPLEX_PAGE_LAYOUT | \
+				 WF_COMPLEX_GRAPHICS)
+#define DEFAULT_FEATURES	ADVANCED_FEATURES
+
+/* WriteDocumentFileType (_SUPER_IMPEX only in the asm; the document
+ * control's file type list, UI/uiDocument.ui, names WDFT_WRITE) */
+typedef word WriteDocumentFileType;
+#define WDFT_WRITE	0
+#define WDFT_RTF	1
+#define WDFT_TEXT	2
+
+/***********************************************************************
+ *		The elements of the document's templates
+ *		(documentData.asm, Document/documentData.ui)
+ ***********************************************************************/
+
+/* the line and area attribute elements and the graphic styles
+ * (LineAttrElementTemp, AreaAttrElementTemp, GraphicStyleTemp) */
+#define LINE_ATTR_NORMAL		0
+#define LINE_ATTR_FLOW_REGION		1
+#define LINE_ATTR_RULE			2
+#define LINE_ATTR_HEADER_FOOTER		3
+#define LINE_ATTR_WRAP_FRAME		4
+
+#define AREA_ATTR_NORMAL		0
+#define AREA_ATTR_FLOW_REGION		1
+#define AREA_ATTR_RULE			2
+#define AREA_ATTR_HEADER_FOOTER		3
+#define AREA_ATTR_WRAP_FRAME		4
+
+#define GRAPHIC_STYLE_NORMAL		0
+#define GRAPHIC_STYLE_FLOW_REGION	1
+#define GRAPHIC_STYLE_RULE		2
+#define GRAPHIC_STYLE_HEADER_FOOTER	3
+#define GRAPHIC_STYLE_WRAP_FRAME	4
+
+/* the character and paragraph attribute elements, the text styles and
+ * the type elements (CharAttrElementTemp, ParaAttrElement*Temp,
+ * TextStyleTemp, TypeElementTemp) */
+#define CHAR_ATTR_NORMAL		0
+#define CHAR_ATTR_HEADER		1
+#define CHAR_ATTR_FOOTER		2
+
+#define PARA_ATTR_NORMAL		0
+#define PARA_ATTR_HEADER		1
+#define PARA_ATTR_FOOTER		2
+
+#define TEXT_STYLE_NORMAL		0
+#define TEXT_STYLE_HEADER		1
+#define TEXT_STYLE_FOOTER		2
+
+#define TYPE_ATTR_NORMAL		0
+
+/***********************************************************************
+ *		The document's constants (writeDocument.def)
+ ***********************************************************************/
+
+#define DISTANCE_1_CM			227
+#define DISTANCE_1_2_CM			113
+#define DISTANCE_2_CM			454
+
+#define DOCUMENT_PROTOCOL_MAJOR		3
+#define DOCUMENT_PROTOCOL_MINOR		0
+
+#define DEFAULT_NUMBER_OF_COLUMNS	1
+#define DEFAULT_RULE_WIDTH		0
+
+#define US_DEFAULT_COLUMN_SPACING	((72 / 8) * 8)	/* 1/8 inch */
+#define US_DEFAULT_DOCUMENT_MARGIN	(72 * 8)	/* 1 inch */
+#define US_DEFAULT_LABEL_MARGIN		((72 / 8) * 8)	/* 1/8 inch */
+#define US_DEFAULT_DOCUMENT_LEFT_MARGIN	US_DEFAULT_DOCUMENT_MARGIN
+#define US_DEFAULT_DOCUMENT_TOP_MARGIN	US_DEFAULT_DOCUMENT_MARGIN
+#define US_DEFAULT_DOCUMENT_RIGHT_MARGIN US_DEFAULT_DOCUMENT_MARGIN
+#define US_DEFAULT_DOCUMENT_BOTTOM_MARGIN US_DEFAULT_DOCUMENT_MARGIN
+
+#define METRIC_DEFAULT_COLUMN_SPACING	113		/* 5 mm */
+#define METRIC_DEFAULT_DOCUMENT_MARGIN	454		/* 20 mm */
+#define METRIC_DEFAULT_LABEL_MARGIN	113		/* 5 mm */
+#define METRIC_DEFAULT_DOCUMENT_LEFT_MARGIN METRIC_DEFAULT_DOCUMENT_MARGIN
+#define METRIC_DEFAULT_DOCUMENT_TOP_MARGIN METRIC_DEFAULT_DOCUMENT_MARGIN
+#define METRIC_DEFAULT_DOCUMENT_RIGHT_MARGIN METRIC_DEFAULT_DOCUMENT_MARGIN
+#define METRIC_DEFAULT_DOCUMENT_BOTTOM_MARGIN METRIC_DEFAULT_DOCUMENT_MARGIN
+
+#define MAXIMUM_NUMBER_OF_COLUMNS	32
+#define MINIMUM_COLUMN_SPACING		(9 * 8)
+#define MAXIMUM_COLUMN_SPACING		(72 * 8)
+#define MAXIMUM_RULE_WIDTH		(9 * 8)
+#define MINIMUM_MARGIN_SIZE		(18 * 8)
+#define MINIMUM_LABEL_MARGIN_SIZE	(9 * 8)		/* 1/8" for labels */
+#define MAXIMUM_MARGIN_SIZE		(6 * 72 * 8)
+
+#define HEADER_FOOTER_INSET_X		(72 / 4)
+#define HEADER_FOOTER_INSET_Y		(72 / 4)
+#define HEADER_FOOTER_SPACING		(72 / 4)
+#define MINIMUM_HEADER_FOOTER_HEIGHT	(72 / 4)
+
+#define FLOW_REGION_BOUNDS_BUMP		4
+
+#define MAX_MERGE_FEEDBACK_STRING_SIZE	48
+#define MERGE_FEEDBACK_STRING_NUMBER_LOCATION \
+	(MAX_MERGE_FEEDBACK_STRING_SIZE - UHTA_NULL_TERM_BUFFER_SIZE)
+
+/***********************************************************************
+ *		The document's map block (writeDocument.def): DOS16 bytes
+ ***********************************************************************/
+
+/*
+ * The map block, an LMem block of the VM file (template MapBlockTemp,
+ * documentData.goc) with the chunks SectionArray, ArticleArray and
+ * MainSectionName.  The kernel writes its LMemBlockHeader in the 16
+ * bytes of DOS16 (20 in memory); the rest is packed to the DOS16
+ * offsets.
+ */
+typedef struct WRITE_PACKED {
+    LMemBlockHeader	MBH_meta;
+    word		MBH_charAttrElements;	/* VM blocks: the element */
+    word		MBH_paraAttrElements;	/* arrays */
+    word		MBH_graphicElements;
+    word		MBH_typeElements;
+    word		MBH_nameElements;
+    word		MBH_textStyles;		/* text styles */
+    word		MBH_lineAttrElements;
+    word		MBH_areaAttrElements;
+    word		MBH_graphicStyles;	/* graphic styles */
+    word		MBH_grobjBlock;		/* VM block of the body and
+						 * attribute manager (fixed
+						 * chunks: BodyRulerTempUI) */
+    word		MBH_startingSectionNum;	/* starting section number */
+    word		MBH_totalPages;		/* total pages */
+    XYSize		MBH_pageSize;		/* page size */
+    PageLayout		MBH_pageInfo;		/* page layout */
+    word		MBH_displayMode;	/* VisLargeTextDisplayModes
+						 * (a word, the C enum is not) */
+    FontID		MBH_draftFont;
+    word		MBH_draftPointSize;
+    RectDWord		MBH_invalidRect;
+    FileDateAndTime	MBH_revisionStamp;	/* when last written */
+    byte		MBH_reserved[28];
+} MapBlockHeader;
+GEOS_DOS16_SIZE(MapBlockHeader, sizeof(LMemBlockHeader) + 84);
+
+/* the section array (a name array, the map block's SectionArray) */
+#define MAX_MASTER_PAGES	4
+
+typedef WordFlags SectionFlags;
+#define SF_PAGE_NUMBER_FOLLOWS_LAST_SECTION	0x8000
+#define SF_NEEDS_RECALC				0x4000
+
+typedef struct WRITE_PACKED {
+    NameArrayElement	SAE_meta;
+    /* SAE_startCopyVars: the fields from SAE_flags up to (not with)
+     * SAE_masterPages are copied between sections
+     * (_SECTION_SUPPORT) */
+    SectionFlags	SAE_flags;
+    word		SAE_startingPageNum;	/* starting page number */
+    word		SAE_numMasterPages;
+    word		SAE_numColumns;
+    word		SAE_ruleWidth;		/* points*8, 0: no rules */
+    word		SAE_columnSpacing;	/* points*8 */
+    word		SAE_leftMargin;		/* points*8 */
+    word		SAE_topMargin;		/* points*8 */
+    word		SAE_rightMargin;	/* points*8 */
+    word		SAE_bottomMargin;	/* points*8 */
+    /* SAE_endCopyVars */
+    word		SAE_masterPages[MAX_MASTER_PAGES];	/* VM blocks */
+    /* what deleting regions of the section took away */
+    dword		SAE_charsDeleted;
+    dword		SAE_linesDeleted;
+    WBFixed		SAE_spaceDeleted;
+    word		SAE_numPages;		/* pages in the section */
+    byte		SAE_reserved[16];
+} SectionArrayElement;
+GEOS_DOS16_SIZE(SectionArrayElement, 60);
+
+/* SAE_startCopyVars and SAE_endCopyVars of the asm */
+#define SAE_START_COPY_VARS	offsetof(SectionArrayElement, SAE_flags)
+#define SAE_END_COPY_VARS	offsetof(SectionArrayElement, SAE_masterPages)
+
+#define MAX_SECTION_NAME_SIZE	32
+
+/* the article array (a name array, the map block's ArticleArray) */
+typedef struct WRITE_PACKED {
+    NameArrayElement	AAE_meta;
+    word		AAE_articleBlock;	/* VM block of the article
+						 * (ArticleTempUI copy) */
+    byte		AAE_reserved1[32];
+} ArticleArrayElement;
+GEOS_DOS16_SIZE(ArticleArrayElement, 37);
+
+/***********************************************************************
+ *		The master page block (writeDocument.def)
+ ***********************************************************************/
+
+typedef WordFlags MasterPageFlags;
+#define MPF_USER_MODIFIED	0x8000
+
+/*
+ * The header of a master page block (a MasterPageTempUI copy, an object
+ * block in the file: host layout).  MPBH_header and MPBH_footer: VM
+ * block (high word) and chunk handle (low word) of the header and
+ * footer objects.  The asm wrote the fields after uic's header by hand
+ * (documentManager.asm); here uic -H gives the resource this header.
+ */
+typedef struct {
+    ObjLMemBlockHeader	MPBH_meta;
+    dword		MPBH_header;
+    dword		MPBH_footer;
+    MasterPageFlags	MPBH_flags;
+    byte		MPBH_reserved[32];
+} MasterPageBlockHeader;
+
+/* the flow region array (the master page block's FlowRegionArray): an
+ * entry for each region of the master page into which text can flow */
+typedef struct WRITE_PACKED {
+    XYOffset		FRAE_position;
+    XYSize		FRAE_size;
+    dword		FRAE_textRegion;	/* DB item */
+    dword		FRAE_drawRegion;	/* DB item */
+    dword		FRAE_flowObject;	/* VM block, chunk handle */
+    dword		FRAE_ruleObject;	/* VM block, chunk handle */
+    word		FRAE_article;
+    byte		FRAE_reserved[8];
+} FlowRegionArrayElement;
+GEOS_DOS16_SIZE(FlowRegionArrayElement, 34);
+
+/***********************************************************************
+ *		The article block (writeDocument.def)
+ ***********************************************************************/
+
+/* the region array of an article (ArticleTempUI's ArticleRegionArray) */
+typedef struct WRITE_PACKED {
+    VisLargeTextRegionArrayElement ARAE_meta;
+    dword		ARAE_inheritedTextRegion;	/* DB item */
+    dword		ARAE_drawRegion;		/* DB item */
+    dword		ARAE_object;		/* VM block, chunk handle */
+    byte		ARAE_reserved[8];
+} ArticleRegionArrayElement;
+GEOS_DOS16_SIZE(ArticleRegionArrayElement, 54);
+
+/***********************************************************************
+ *		Other structures of the document (writeDocument.def)
+ ***********************************************************************/
+
+/* WriteDocumentState (WDI_state) */
+typedef WordFlags WriteDocumentState;
+#define WDS_TARGET				0x8000
+#define WDS_MODEL				0x4000
+#define WDS_SEND_SIZE_PENDING			0x2000
+#define WDS_SUSPENDED_FOR_APPENDING_REGIONS	0x1000
+#define WDS_RECALC_ABORTED			0x0800
+#define WDS_REPLAY				0x0400	/* Redwood */
+#define WDS_GOTO_PAGE				0x0200	/* Redwood */
+#define WDS_PRINT_JOB_ABORTED			0x0100	/* Redwood */
+
+/* an open master page: an element of the document's chunk array
+ * OpenMasterPageArray (DocumentTempUI), saved to state only */
+typedef struct {
+    MemHandle		OMP_display;	/* MPDisplayTempUI copy */
+    MemHandle		OMP_content;	/* MasterPageContentUI copy */
+    word		OMP_vmBlock;	/* VM block of the master page */
+} OpenMasterPage;
+
+/* MSG_WRITE_DOCUMENT_FLOW_REGION_CHANGED (on the stack) */
+typedef struct {
+    GrObjActionNotificationType	FRCP_action;
+    optr			FRCP_object;
+    word			FRCP_masterPage;
+    word			FRCP_article;
+} FlowRegionChangedParams;
+
+/***********************************************************************
+ *		The application (writeApplication.def)
+ ***********************************************************************/
+
+/* GeoWriteAppGCNTypes: the application's own GCN lists */
+typedef word GeoWriteAppGCNTypes;
+#define GW_APP_GCN_RULERS	0	/* all the TextRulers */
+
+/* GroupsVisible: the dialogs up (ATTR_GEN_VISIBILITY_DATA, the handle
+ * half of the visibility notification's optr, see writeProto.goh) */
+typedef WordFlags GroupsVisible;
+#define GV_DELETE_PAGE		0x8000
+#define GV_PRINT		0x4000
+#define GV_PAGE_SETUP		0x2000
+#define GV_PAGE_SIZE		0x1000
+#define GV_SET_FIRST_SECTION	0x0800
+#define GV_SECTION_MENU		0x0400
+#define GV_DISPLAY_MODE		0x0200
+#define GV_TITLE_PAGE_MENU	0x0100
+
+typedef WordFlags UIUpdateFlags;
+#define UIUF_DOCUMENT_IS_TARGET	0x8000
+#define UIUF_TITLE_PAGE_EXISTS	0x4000
+
+/* MSG_WRITE_APPLICATION_SET_DOCUMENT_STATE's data (memory only; the
+ * section and its name are copied in one: no gap between them) */
+typedef struct {
+    word			UIUD_updateFlags;	/* for uniqueness */
+    UIUpdateFlags		UIUD_flags;
+    word			UIUD_startingSectionNum;
+    word			UIUD_startingPageNum;	/* page number of
+							 * the first page */
+    word			UIUD_totalPages;
+    word			UIUD_totalSections;
+    word			UIUD_currentPage;
+    word			UIUD_currentSection;
+    SectionArrayElement		UIUD_section;
+    char			UIUD_sectionName[MAX_SECTION_NAME_SIZE + 1];
+    XYSize			UIUD_pageSize;
+    PageLayout			UIUD_pageInfo;	/* page setup control's */
+    word			UIUD_displayMode;	/* VisLargeText-
+							 * DisplayModes */
+} UIUpdateData;
+
+/* NotifyFlags: what SendNotification tells */
+typedef WordFlags NotifyFlags;
+#define NF_PAGE			0x8000
+#define NF_SECTION		0x4000
+#define NF_TOTAL_PAGES		0x2000
+#define NF_DOCUMENT		0x1000
+
+/***********************************************************************
+ *		The body (writeGrObjBody.def)
+ ***********************************************************************/
+
+/* MSG_WRITE_GROBJ_BODY_GRAPHICS_IN_SPACE (on the stack) */
+typedef struct {
+    dword	WGBGISP_position;
+    dword	WGBGISP_size;
+} WriteGrObjBodyGraphicsInSpaceParams;
+
+typedef WordFlags WriteGrObjBodyFlags;
+#define WGOBF_WRAP_AREA_NON_NULL	0x8000
+
+/***********************************************************************
+ *		Flow regions (flowRegion.def)
+ ***********************************************************************/
+
+/*
+ * The draw region of a flow region (FRI_drawRegion, a DB item):
+ * drawing commands that outline the text flow region.
+ */
+typedef ByteEnum FlowDrawRegionOp;
+#define FDRO_HORIZ_LINE_BUMPED_UP	0
+#define FDRO_HORIZ_LINE_BUMPED_DOWN	1
+#define FDRO_VERT_LINE_BUMPED_LEFT	2
+#define FDRO_VERT_LINE_BUMPED_RIGHT	3
+
+typedef ByteFlags FlowDrawRegionCommand;
+#define FDRC_BUMP_START_IN	0x08
+#define FDRC_BUMP_END_IN	0x04
+#define FDRC_OP			0x03	/* FlowDrawRegionOp */
+#define FDRC_OP_OFFSET		0
+
+typedef struct {
+    word	FDHC_x1;
+    word	FDHC_x2;
+    word	FDHC_y;
+} FlowDrawHorizCoords;
+
+typedef struct {
+    word	FDVC_y1;
+    word	FDVC_y2;
+    word	FDVC_x;
+} FlowDrawVertCoords;
+
+typedef union {
+    FlowDrawHorizCoords	FDRC_horiz;
+    FlowDrawVertCoords	FDRC_vert;
+} FlowDrawRegionCoords;
+
+typedef struct WRITE_PACKED {
+    FlowDrawRegionCommand	FDRE_command;
+    FlowDrawRegionCoords	FDRE_coords;
+} FlowDrawRegionElement;
+GEOS_DOS16_SIZE(FlowDrawRegionElement, 7);
+
+/* a flow region's data in a transfer item (after the grobj's) */
+typedef struct {
+    word	FRTD_masterPage;
+    word	FRTD_article;
+} FlowRegionTransferData;
+GEOS_DOS16_SIZE(FlowRegionTransferData, 4);
+
+/* WrapFrameClass */
+#define DEFAULT_WRAP_FRAME_WIDTH	(PIXELS_PER_INCH * 2)
+#define DEFAULT_WRAP_FRAME_HEIGHT	(PIXELS_PER_INCH * 2)
+
+/***********************************************************************
+ *		The template wizard (writeDocument.def)
+ ***********************************************************************/
+
+typedef ByteEnum WriteTemplateWizardDataType;
+#define WTWDT_TEXT		0
+#define WTWDT_DATE		1
+#define WTWDT_USER_NAME		2
+#define WTWDT_USER_ADDRESS	3
+#define WTWDT_USER_PHONE	4
+#define WTWDT_USER_EMAIL	5
+
+/* (an Esp record of five bits: the first field is bit 4) */
+typedef ByteFlags WriteTemplateWizardState;
+#define WTWS_SEARCHING		0x10
+#define WTWS_FINISHED		0x08
+#define WTWS_REPLACING		0x04
+#define WTWS_DESTROYING		0x02
+#define WTWS_DETACHING		0x01
+
+/* an entry of the wizard's text array (memory only) */
+typedef struct {
+    WriteTemplateWizardDataType	RTI_dataType;
+    MemHandle			RTI_dataBlock;
+    word			RTI_extraData;
+} ReplacementTextItem;
+
+/***********************************************************************
+ *		GIF files (UI/uiGifImage.def): their bytes
+ ***********************************************************************/
+
+typedef ByteFlags GIFGlobalFlags;
+#define GIFGF_COLORTABLE		0x80
+#define GIFGF_COLORRESOLUTION		0x70
+#define GIFGF_COLORRESOLUTION_OFFSET	4
+#define GIFGF_SORT			0x08
+#define GIFGF_COLORTABLESIZE		0x07
+
+typedef struct WRITE_PACKED {
+    char		GIFFH_signature[3] GEOS_NONSTRING;	/* "GIF" */
+    char		GIFFH_version[3] GEOS_NONSTRING;	/* "87a" */
+    word		GIFFH_screenWidth;
+    word		GIFFH_screenHeight;
+    GIFGlobalFlags	GIFFH_globalFlags;
+    byte		GIFFH_backgroundColor;
+    byte		GIFFH_aspectRatio;
+    /* GIFFH_globalColorTable: RGBValue[] follows */
+} GIFFileHeader;
+GEOS_DOS16_SIZE(GIFFileHeader, 13);
+
+typedef ByteFlags GIFLocalFlags;
+#define GIFLF_COLORTABLE		0x80
+#define GIFLF_INTERLACE			0x40
+#define GIFLF_SORT			0x20
+#define GIFLF_RESERVED			0x18
+#define GIFLF_COLORTABLESIZE		0x07
+
+typedef struct WRITE_PACKED {
+    byte		GIFIH_separator;	/* GIF_IMAGE_MARKER */
+    word		GIFIH_leftPosition;
+    word		GIFIH_rightPosition;
+    word		GIFIH_width;
+    word		GIFIH_height;
+    GIFLocalFlags	GIFIH_localFlags;
+    /* GIFIH_localColorTable: RGBValue[] follows */
+} GIFImageHeader;
+GEOS_DOS16_SIZE(GIFImageHeader, 10);
+
+/* the LZW decoder's state and buffers (memory only) */
+typedef struct {
+    word	LZWDV_initial_size;
+    word	LZWDV_curr_size;
+    word	LZWDV_clear;
+    word	LZWDV_ending;
+    word	LZWDV_newcodes;
+    word	LZWDV_top_slot;
+    word	LZWDV_slot;
+    word	LZWDV_code;
+    word	LZWDV_stack_ptr;
+    word	LZWDV_fc;
+    word	LZWDV_oc;
+    /* for separating out the codes */
+    word	LZWDV_block_size;
+    word	LZWDV_nbits_left;
+    byte	LZWDV_byte_buff[256 + 2];
+} LZWDecodeVars;
+
+typedef struct {
+    byte	LZWDS_stack[4096];
+    byte	LZWDS_suffix[4096];
+    word	LZWDS_prefix[4096];
+    /* LZWDS_scanline: the scan line follows */
+} LZWDecodeBuffers;
+
+#define MIN_INITIAL_LZW_CODE_SIZE	2
+#define MAX_INITIAL_LZW_CODE_SIZE	9
+#define GIF_IMAGE_MARKER		0x2c
+#define GIF_EXTENSION_MARKER		0x21
+
+/***********************************************************************
+ *		Library structures without a C header
+ ***********************************************************************/
+
+/* GWNT_PAGE_INFO_STATE_CHANGE's notification block (Include/pageInfo.def,
+ * which has no C header; memory only) */
+typedef struct {
+    word	NPIC_width;
+    word	NPIC_height;
+    word	NPIC_rightMargin;	/* 13.3 (8 * the value) */
+    word	NPIC_leftMargin;
+    word	NPIC_topMargin;
+    word	NPIC_bottomMargin;
+} NotifyPageInfoChange;
+
+/* the help file's map block and names (Include/helpFile.def; the help
+ * library's own copy is Library/User/Help/helpConstant.goh, not in
+ * CInclude): DOS16 bytes, help files are read on every host */
+typedef WordFlags HelpFileFlags;
+#define HFF_CREATED_BY_STUDIO	0x8000
+#define HFF_HELP_FILE		0x4000
+
+typedef ByteEnum HelpCompressType;
+#define HCT_NONE		0
+#define HCT_TANG_FULTS		1
+#define HCT_PKZIP		2
+
+#define HELP_FILE_PROTO_MAJOR	2
+#define HELP_FILE_PROTO_MINOR	0
+
+typedef struct WRITE_PACKED {
+    word		HFMB_protocolMajor;
+    word		HFMB_protocolMinor;
+    HelpFileFlags	HFMB_flags;
+    HelpCompressType	HFMB_compressType;
+    word		HFMB_dictionary;	/* VM handle of the dictionary */
+    word		HFMB_names;		/* the names array */
+    word		HFMB_charAttrs;		/* char attributes */
+    word		HFMB_paraAttrs;		/* paragraph attributes */
+    word		HFMB_types;		/* type attributes */
+    word		HFMB_graphics;		/* graphics */
+    byte		HFMB_reserved[32];
+} HelpFileMapBlock;
+GEOS_DOS16_SIZE(HelpFileMapBlock, 51);
+
+typedef struct WRITE_PACKED {
+    VisTextNameArrayElement	HFNE_meta;
+    byte			HFNE_reserved[8];
+} HelpFileNameArrayElement;
+GEOS_DOS16_SIZE(HelpFileNameArrayElement, 19);
+
+/***********************************************************************
+ *		Printing and merging (Document/documentPrint.asm's
+ *		WriteDocumentContinuePrinting locals)
+ ***********************************************************************/
+
+/*
+ * What the print and merge routines of documentPrint.goc,
+ * documentMerge.goc and documentMergeScrap.goc share: the asm's locals
+ * of WriteDocumentContinuePrinting, which the others reached with
+ * ".enter inherit".  The C passes a pointer to it (memory only).
+ */
+typedef struct {
+    optr	WPL_printControl;	/* print control to talk to */
+    XYSize	WPL_pageSize;		/* the document's page size */
+    word	WPL_pageNumber;		/* the current page */
+    Rectangle	WPL_pageMargins;	/* from the print control */
+    word	WPL_firstDocPage;	/* the document's first page */
+    word	WPL_firstPage;		/* the first page to print */
+    word	WPL_lastPage;		/* the last page to print */
+    word	WPL_mergeCount;		/* entries to merge */
+    MergeType	WPL_merging;		/* the merge kind */
+    SSMetaStruc	WPL_ssmetaData;		/* the data to merge with */
+    optr	WPL_fieldNameList;	/* the block of field names */
+    dword	WPL_oldUndoContext;	/* the undo context before */
+    MemHandle	WPL_dataBlock;		/* a block of formatted data (0
+					 * before a lock, freed at unlock) */
+    char	WPL_mergeFeedbackBuffer[MAX_MERGE_FEEDBACK_STRING_SIZE];
+    word	WPL_mergeFeedbackNumberBase;	/* where the number goes in
+						 * the buffer (its end) */
+    GeodeHandle	WPL_scrapLibraryHandle;	/* the scrap library */
+    word	WPL_wasDirty;		/* the dirty state before */
+} WritePrintLocals;
+
+/***********************************************************************
+ *		Classes
+ ***********************************************************************/
+
+/*
+ * The process (writeProcess.def; Main/mainProcess.goc).  The asm's
+ * message list skips the _ABBREVIATED_PHRASE, _VS150, _BATCH_RTF and
+ * PRODUCT_TOOLS ones.
+ */
+@class WriteProcessClass, GenProcessClass;
+    @message void MSG_WRITE_PROCESS_INSERT_COLUMN_BREAK();
+    /* ATTR_GEN_TRIGGER_ACTION_DATA of three words (UI/uiDisplay.ui) */
+    @message void MSG_WRITE_PROCESS_INSERT_VARIABLE_GRAPHIC(
+			ManufacturerID manufID,
+			word type,	/* VisTextVariableType */
+			word data);
+    @message void MSG_WRITE_PROCESS_INSERT_NUMBER();
+    @message void MSG_WRITE_PROCESS_INSERT_DATE();
+    @message void MSG_WRITE_PROCESS_INSERT_TIME();
+    /* ATTR_GEN_TRIGGER_ACTION_DATA of a word (UI/uiEdit.ui) */
+    @message void MSG_WRITE_PROCESS_INSERT_TEXTUAL_DATE_TIME(
+			word format);	/* DateTimeFormat */
+    @message void MSG_WRITE_PROCESS_INSERT_CONTEXT_NUMBER();
+    /* InsertContextNumberContextList's visibility (the list, opening) */
+    @message (GEN_VISIBILITY_OUTPUT) MSG_WRITE_PROCESS_TOC_CONTEXT_LIST_VISIBLE;
+@endc
+
+/*
+ * The application (writeApplication.def; Main/mainApp.goc,
+ * Main/mainAppUI.goc).  The visibility messages with
+ * ATTR_GEN_VISIBILITY_DATA (the toolbars, the dialogs of
+ * GroupsVisible) get the data in the optr's handle half (genC.goh: the
+ * asm's cx is OptrToHandle(obj)).
+ */
+@class WriteApplicationClass, GenApplicationClass;
+    /* (to be @call'ed: the data are the caller's) */
+    @message void MSG_WRITE_APPLICATION_SET_DOCUMENT_STATE(
+			UIUpdateData *data, NotifyFlags flags);
+    @message (GEN_VISIBILITY_OUTPUT) MSG_WRITE_APPLICATION_INIT_SECTION_LIST;
+    @message (GEN_VISIBILITY_OUTPUT) MSG_WRITE_APPLICATION_INIT_TEXT_OBJECT;
+    /* LayoutColumnsValue's status: the integer of the value is the
+     * number of columns (the asm's dx) */
+    @message (GEN_VALUE_STATUS_MSG) MSG_WRITE_APPLICATION_UPDATE_UI_FOR_COLUMNS;
+    @message (GEN_BOOLEAN_GROUP_STATUS_MSG)
+		MSG_WRITE_APPLICATION_UPDATE_UI_FOR_FIRST_PAGE;
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_WRITE_APPLICATION_UPDATE_BARS;
+    @message void MSG_WRITE_APPLICATION_FORCE_DRAWING_TOOLS_VISIBLE();
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG)
+		MSG_WRITE_APPLICATION_UPDATE_MISC_SETTINGS;
+    @message void MSG_WRITE_APPLICATION_INITIATE_FINE_TUNE();
+    @message void MSG_WRITE_APPLICATION_FINE_TUNE();
+    /* UserLevelList's apply: the selection is the WriteFeatures */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_WRITE_APPLICATION_SET_USER_LEVEL;
+    @message void MSG_WRITE_APPLICATION_CHANGE_USER_LEVEL();
+    @message void MSG_WRITE_APPLICATION_CANCEL_USER_LEVEL();
+    /* the toolbars' visibility: WriteBarStates in the handle half */
+    @message (GEN_VISIBILITY_OUTPUT) MSG_WRITE_APPLICATION_TOOLBAR_VISIBILITY;
+    @message void MSG_WRITE_APPLICATION_SET_BAR_STATE(WriteBarStates states);
+    @message void MSG_WRITE_APPLICATION_QUERY_RESET_OPTIONS();
+    @message (GEN_ITEM_GROUP_STATUS_MSG)
+		MSG_WRITE_APPLICATION_USER_LEVEL_STATUS;
+    @message void MSG_WRITE_APPLICATION_CREATE_GRAPHICS_FRAME();
+    @message void MSG_WRITE_APPLICATION_GRAPHICS_WARN();
+    /* DateFormatList's/TimeFormatList's status: the selection is the
+     * DateTimeFormat */
+    @message (GEN_ITEM_GROUP_STATUS_MSG)
+		MSG_WRITE_APPLICATION_UPDATE_DATE_SAMPLE;
+    @message (GEN_ITEM_GROUP_STATUS_MSG)
+		MSG_WRITE_APPLICATION_UPDATE_TIME_SAMPLE;
+    @message (GEN_VISIBILITY_OUTPUT)
+		MSG_WRITE_APPLICATION_INITIALIZE_DATE_SAMPLE;
+    @message (GEN_VISIBILITY_OUTPUT)
+		MSG_WRITE_APPLICATION_INITIALIZE_TIME_SAMPLE;
+
+    @instance GroupsVisible	WAI_visibility = 0;
+    @instance WriteBarStates	WAI_barStates = DEFAULT_BAR_STATES;
+    @instance UIUpdateData	WAI_uiData = {0};
+    @default GAI_appFeatures = DEFAULT_FEATURES;
+@endc
+
+/* the document control (writeDocument.def; UI/uiWriteDC.goc) */
+@class WriteDocumentCtrlClass, GenDocumentControlClass;
+    /* the "File Type" list of the Save As box (_SUPER_IMPEX) */
+    @message WriteDocumentFileType MSG_WRITE_DC_GET_SELECTED_FILE_TYPE();
+    @message (GEN_ITEM_GROUP_STATUS_MSG) MSG_WRITE_DC_FILE_TYPE_CHANGED;
+    /* an import is on: no New/Open dialog until it is done */
+    @message void MSG_WRITE_DC_IMPORT_IN_PROGRESS();
+    /* 1 if GeoWrite ever launched the Design Assistant from here (which
+     * then never quits it), else 0 */
+    @message byte MSG_WRITE_DOCUMENT_CONTROL_LAUNCHED_DA();
+
+    @instance byte		WDCI_importInProgress = 0;	/* BooleanByte */
+    @instance byte		WDCI_DALaunched = 0;
+@endc
+
+/*
+ * The document (writeDocument.def; the Document/document*.goc files).
+ * The asm's message list skips the _VS150 and GPC ones.
+ */
+@class WriteDocumentClass, GenDocumentClass;
+    @uses VisContentClass;
+    /* the current position (notifications if the document is the
+     * target); _ABS takes a page position whatever the display mode */
+    @message void MSG_WRITE_DOCUMENT_SET_POSITION(word x, dword y);
+    @message void MSG_WRITE_DOCUMENT_SET_POSITION_ABS(word x, dword y);
+    @message void MSG_WRITE_DOCUMENT_INSERT_PAGE();	/* before the current */
+    @message void MSG_WRITE_DOCUMENT_APPEND_PAGE();	/* after the current */
+    /* one master page group of pages: insertOrAppend is
+     * MSG_WRITE_DOCUMENT_INSERT_PAGE or MSG_WRITE_DOCUMENT_APPEND_PAGE */
+    @message void MSG_WRITE_DOCUMENT_INSERT_APPEND_PAGES_LOW(word section,
+			Message insertOrAppend, word page);
+    @message void MSG_WRITE_DOCUMENT_DELETE_PAGE();
+    /* SetFirstSectionValue's apply: the integer is the section number */
+    @message (GEN_VALUE_APPLY_MSG) MSG_WRITE_DOCUMENT_SET_STARTING_SECTION;
+    /* ViewTypeList's apply: the selection is the
+     * VisLargeTextDisplayModes */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_WRITE_DOCUMENT_SET_DISPLAY_MODE;
+    /* without the UI; returns the old mode */
+    @message VisLargeTextDisplayModes MSG_WRITE_DOCUMENT_SET_DISPLAY_MODE_LOW(
+			VisLargeTextDisplayModes mode);
+    @message void MSG_WRITE_DOCUMENT_SET_TARGET_BASED_ON_TOOL();
+    /* a flow region changed; returns data by params->FRCP_action
+     * (GOANT_QUERY_DELETE: 0 to abort the deletion) */
+    @message word MSG_WRITE_DOCUMENT_FLOW_REGION_CHANGED(
+			FlowRegionChangedParams *params = ss:bp);
+    /* recalculate the sections that need it / the invalid area */
+    @message void MSG_WRITE_DOCUMENT_RECALC_LAYOUT();
+    @message void MSG_WRITE_DOCUMENT_RECALC_INVAL();
+    /* a grobj object is about to change / has changed its wrap area
+     * (masterPage: the master page's VM block, 0 for the main body) */
+    @message void MSG_WRITE_DOCUMENT_GROBJ_PRE_WRAP_NOTIFICATION(
+			optr grobj, word masterPage);
+    @message void MSG_WRITE_DOCUMENT_GROBJ_WRAP_NOTIFICATION(
+			optr grobj, word masterPage);
+    /* a section list: the number of entries (WriteApplication relays
+     * its visibility notification) */
+    @message void MSG_WRITE_DOCUMENT_INIT_SECTION_LIST(optr list);
+    @message (GEN_DYNAMIC_LIST_QUERY_MSG) MSG_WRITE_DOCUMENT_QUERY_SECTION_LIST;
+    @message void MSG_WRITE_DOCUMENT_INSERT_SECTION();
+    @message void MSG_WRITE_DOCUMENT_APPEND_SECTION();
+    @message void MSG_WRITE_DOCUMENT_DELETE_SECTION();
+    @message void MSG_WRITE_DOCUMENT_RENAME_SECTION();
+    /* RenameSectionList's status: the text of the rename dialog */
+    @message (GEN_ITEM_GROUP_STATUS_MSG) MSG_WRITE_DOCUMENT_UPDATE_RENAME_SECTION;
+    @message void MSG_WRITE_DOCUMENT_CHANGE_PAGE_SETUP();
+    /* the master page of the current section (one method with
+     * _EDIT_HEADER and _EDIT_FOOTER) */
+    @message void MSG_WRITE_DOCUMENT_EDIT_MASTER_PAGE();
+    /* masterPage: the memory handle of the master page's block */
+    @message void MSG_WRITE_DOCUMENT_OPEN_MASTER_PAGE(MemHandle masterPage);
+    @message void MSG_WRITE_DOCUMENT_EDIT_HEADER();
+    @message void MSG_WRITE_DOCUMENT_EDIT_FOOTER();
+    @message void MSG_WRITE_DOCUMENT_CREATE_TITLE_PAGE();
+    @message void MSG_WRITE_DOCUMENT_GOTO_TITLE_PAGE();
+    @message void MSG_WRITE_DOCUMENT_DELETE_TITLE_PAGE();
+    /* mpBody: the master page body's VM block */
+    @message void MSG_WRITE_DOCUMENT_CLOSE_MASTER_PAGE(word mpBody);
+    @message void MSG_WRITE_DOCUMENT_FINISH_IMPORT(
+			ImpexTranslationParams *itParams = ss:bp);
+    /* (no handler in the asm) */
+    @message void MSG_WRITE_DOCUMENT_SET_DOCUMENT_SIZE(
+			RectDWord *size = ss:bp);
+    /* from the articles' APPEND_REGION and REGION_IS_LAST (they rely on
+     * the order of those; send them from nowhere else) */
+    @message void MSG_WRITE_DOCUMENT_APPEND_PAGES_VIA_POSITION(word x,
+			dword y);
+    @message void MSG_WRITE_DOCUMENT_DELETE_PAGES_AFTER_POSITION(word x,
+			dword y);
+    /* an encapsulated message (@record) to all / the first article:
+     * the destination is set for each, the event freed */
+    @message void MSG_WRITE_DOCUMENT_SEND_TO_ALL_ARTICLES(EventHandle event);
+    /* printing goes on (queued by MSG_PRINT_START_PRINTING with its
+     * parameters) */
+    @message void MSG_WRITE_DOCUMENT_CONTINUE_PRINTING(optr printControl,
+			GStateHandle gstate);
+    @message void MSG_WRITE_DOCUMENT_SEND_TO_FIRST_ARTICLE(EventHandle event);
+    @message void MSG_WRITE_DOCUMENT_GENERATE_HELP_FILE();
+    /* the attribute tokens of a graphic / text style (to be @call'ed) */
+    @message void MSG_WRITE_DOCUMENT_GET_GRAPHIC_TOKENS_FOR_STYLE(
+			word style, word *lineAttr, word *areaAttr);
+    @message void MSG_WRITE_DOCUMENT_GET_TEXT_TOKENS_FOR_STYLE(
+			word style, word *charAttr, word *paraAttr);
+    @message void MSG_WRITE_DOCUMENT_RESET_REAPPLY_MASTER_PAGE();
+    @message void MSG_WRITE_DOCUMENT_REAPPLY_EXISTING_MASTER_PAGE();
+    /* a master page body was suspended / unsuspended */
+    @message void MSG_WRITE_DOCUMENT_MP_BODY_SUSPEND();
+    @message void MSG_WRITE_DOCUMENT_MP_BODY_UNSUSPEND();
+    /* (_SINGLE_PAGE_SPOOLING only; defined always) */
+    @message void MSG_WRITE_DOCUMENT_PRINTING_CANCELLED();
+    /* (_INDEX_NUMBERS) InsertContextNumberContextList's query, the
+     * contexts of the current article */
+    @message (GEN_DYNAMIC_LIST_QUERY_MSG)
+		MSG_WRITE_DOCUMENT_GET_TOC_CONTEXT_MONIKER;
+    /* list: InsertContextNumberContextList (the process relays its
+     * visibility) */
+    @message void MSG_WRITE_DOCUMENT_TOC_CONTEXT_LIST_VISIBLE(optr list);
+    /* (_SINGLE_PAGE_SPOOLING only) */
+    @message WriteDocumentState MSG_WRITE_DOCUMENT_GET_STATE();
+    /* (_INDEX_NUMBERS) the type run token of a context index of the
+     * current article (CA_NULL_ELEMENT if invalid) */
+    @message word MSG_WRITE_DOCUMENT_GET_TOKEN_FOR_CONTEXT(word context);
+    /* (_REGION_LIMIT only) */
+    @message void MSG_WRITE_DOCUMENT_DO_REGION_LIMIT_WARNING();
+    /* WinUnSuspend late, once the dirty work is done */
+    @message void MSG_WRITE_DOCUMENT_UNSUSPEND_WIN_UPDATE();
+
+    @instance PointDWord		WDI_size = {0, 0};	/* the
+						 * content's size, without
+						 * the page border */
+    @instance word			WDI_pageHeight = 0;
+    @instance word			WDI_currentPage = 0;	/* from 0 */
+    @instance word			WDI_currentSection = 0;	/* from 0 */
+    @instance WriteDocumentState	WDI_state = 0;
+    @instance word			WDI_mpBodySuspendCount = 0;
+    @instance word			WDI_suspendCount = 0;
+@endc
+
+/* the content of a master page's view (writeDocument.def;
+ * Document/documentContent.goc) */
+@class WriteMasterPageContentClass, VisContentClass;
+    /* document; mpBody: the master page body's VM block */
+    @message void MSG_WRITE_MASTER_PAGE_CONTENT_SET_DOCUMENT_AND_MP(
+			optr document, word mpBody);
+
+    @instance optr	WMPCI_document = 0;
+    @instance word	WMPCI_mpBodyVMBlock = 0;
+@endc
+
+/* the displays (writeDisplay.def; Document/documentDisplay.goc) */
+@class WriteDisplayClass, GenDisplayClass;
+    @message void MSG_WRITE_DISPLAY_UPDATE_RULERS(
+			RulerShowControlAttributes attrs);
+@endc
+
+@class WriteMainDisplayClass, WriteDisplayClass;
+@endc
+
+@class WriteMasterPageDisplayClass, WriteDisplayClass;
+    /* document; mpBody: the master page body's VM block */
+    @message void MSG_WRITE_MASTER_PAGE_DISPLAY_SET_DOCUMENT_AND_MP(
+			optr document, word mpBody);
+
+    @instance optr	WMPDI_document = 0;
+    @instance word	WMPDI_bodyVMBlock = 0;
+@endc
+
+/* the article, the text of the document (writeArticle.def;
+ * Article/articleArticle.goc) */
+@class WriteArticleClass, VisLargeTextClass;
+    @message void MSG_WRITE_ARTICLE_SET_VIS_PARENT(optr parent);
+@endc
+
+/* the bodies (writeGrObjBody.def; Document/documentBody.goc) */
+@class WriteGrObjBodyClass, GrObjBodyClass;
+    /* TRUE if there are graphics (other than flow regions) in the
+     * space */
+    @message Boolean MSG_WRITE_GROBJ_BODY_GRAPHICS_IN_SPACE(
+			WriteGrObjBodyGraphicsInSpaceParams *params = ss:bp);
+    @message WriteGrObjBodyFlags MSG_WRITE_GROBJ_BODY_GET_FLAGS();
+    /* msg (no arguments) to each text object of the body */
+    @message void MSG_WRITE_GROBJ_BODY_SEND_TO_ALL_TEXT_OBJECTS(Message msg);
+
+    @instance WriteGrObjBodyFlags	WGOBI_flags = 0;
+@endc
+
+@class WriteMasterPageGrObjBodyClass, WriteGrObjBodyClass;
+    @instance word	WMPGOBI_mainGrobjBody = 0;
+@endc
+
+/* the head and the attribute manager (writeGrObjHead.def;
+ * Document/documentHead.goc, Document/documentAttrMgr.goc) */
+@class WriteGrObjHeadClass, GrObjHeadClass;
+@endc
+
+@class WriteGrObjAttributeManagerClass, GrObjAttributeManagerClass;
+@endc
+
+/* headers and footers (writeHdrFtr.def; Document/documentHdrFtr.goc) */
+@class WriteHdrFtrGuardianClass, MultTextGuardianClass;
+@endc
+
+@class WriteHdrFtrClass, GrObjTextClass;
+@endc
+
+/* the flow regions and wrap frames (flowRegion.def;
+ * Document/documentFlow.goc, Document/documentFrame.goc) */
+@class FlowRegionClass, RectClass;
+    /* masterPage, article: VM blocks */
+    @message void MSG_FLOW_REGION_SET_ASSOCIATION(word masterPage,
+			word article);
+    /* drawRegion: a DB item (group in the high word) */
+    @message void MSG_FLOW_REGION_SET_DRAW_REGION(dword drawRegion);
+    /* MSG_GO_CLEAR without the notification of the article */
+    @message void MSG_FLOW_REGION_CLEAR_NO_NOTIFY();
+
+    @instance word	FRI_masterPage = 0;	/* VM block of the master
+						 * page */
+    @instance word	FRI_article = 0;	/* VM block of the article */
+    @instance dword	FRI_drawRegion = 0;	/* DB item */
+@endc
+
+@class WrapFrameClass, RectClass;
+@endc
+
+/* the template wizard (writeDocument.def; UI/uiTemplate.goc) */
+@class WriteTemplateWizardClass, GenInteractionClass;
+    @message void MSG_WRITE_TEMPLATE_WIZARD_INITIALIZE(optr document);
+    @message void MSG_WRITE_TEMPLATE_WIZARD_FIND_NEXT_TAG();
+    @message void MSG_WRITE_TEMPLATE_WIZARD_REPLACE_TAG();
+    /* (the block is freed by the method) */
+    @message void MSG_WRITE_TEMPLATE_WIZARD_PARSE_TAGS(MemHandle tags);
+    @message void MSG_WRITE_TEMPLATE_WIZARD_TAG_NOT_FOUND();
+    @message void MSG_WRITE_TEMPLATE_WIZARD_CANCEL_AND_CLOSE();
+    @message void MSG_WRITE_TEMPLATE_WIZARD_UNDO();
+    @message (GEN_ITEM_GROUP_APPLY_MSG)
+		MSG_WRITE_TEMPLATE_WIZARD_DATE_SELECTED;
+    @message (GEN_TEXT_STATUS_MSG)
+		MSG_WRITE_TEMPLATE_WIZARD_FIELD_TEXT_STATUS;
+
+    @instance optr			WTWI_document = 0;
+    @instance WriteTemplateWizardState	WTWI_state = 0;
+    @instance word			WTWI_tagNum = 0;
+    @instance WriteTemplateWizardDataType WTWI_dataType = 0;
+    @instance ChunkHandle		WTWI_textArray = 0;
+@endc
+
+@class WriteTemplateImageClass, GenGlyphClass;
+    /* (to be @call'ed: the strings are the caller's) */
+    @message void MSG_WRITE_TEMPLATE_IMAGE_SET_IMAGE_PATH(
+			const char *path, DiskHandle disk);
+    /* (the asm returned the carry, which no caller reads) */
+    @message void MSG_WRITE_TEMPLATE_IMAGE_OPEN_IMAGE_FILE(
+			const char *fileName);
+    @message void MSG_WRITE_TEMPLATE_IMAGE_CLOSE_IMAGE_FILE();
+
+    @instance PathName		WTI_pathBuffer = "";
+    @instance DiskHandle	WTI_pathDisk = 0;
+    @instance optr		WTI_bitmap = 0;
+    @instance Point		WTI_bitmapSize = {0, 0};
+@endc
+
+@class WriteTemplateFieldTextClass, GenTextClass;
+@endc
+
+@include "writeProto.goh"
+
+#endif /* __WRITEINT_GOH */

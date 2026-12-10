@@ -1,0 +1,558 @@
+/*
+ * documentMasterPage.goc -- after documentMasterPage.asm:
+ * WriteDocumentClass: the master pages (edit, header, footer, open,
+ * close), their UI.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * A master page is a MasterPageTempUI copy in the document's file (its
+ * body, rulers, flow region array; process thread).  Opened for
+ * editing, it gets a MasterPageContent copy (process thread) and a
+ * MasterPageDisplay copy (UI thread, with the views), noted in the
+ * document's OpenMasterPageArray.  The objects of these copies are the
+ * template's chunks in the copy's block (MP_OBJ).  The
+ * _USE_SINGLE_WINDOW_FOR_DOC_AND_MASTER_PAGE code is off and not here.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's chunks (documentData.goc, MapBlockTemp) */
+@extern chunk SectionArray;
+
+#define MAP_SECTIONS(map) \
+	ConstructOptr((map)->MBH_meta.LMBH_handle, OptrToChunk(@SectionArray))
+
+/* an object of a copy (block) of its template */
+#define MP_OBJ(block, obj)	ConstructOptr((block), OptrToChunk(obj))
+
+/* the document's OpenMasterPageArray */
+#define OPEN_MASTER_PAGES(doc) \
+	ConstructOptr(OptrToHandle(doc), OptrToChunk(@OpenMasterPageArray))
+
+/* CustomDialogBoxFlags <0, CDT_QUESTION, GIT_MULTIPLE_RESPONSE, 0> */
+#define QUESTION_MULTIPLE_RESPONSE \
+	((CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) | \
+	 (GIT_MULTIPLE_RESPONSE << CDBF_INTERACTION_TYPE_OFFSET))
+
+/***********************************************************************
+ *		DuplicateMasterPage
+ ***********************************************************************
+ * An empty master page block duplicated and attached to the file, its
+ * body told the main body and attached to the attribute manager, its
+ * bounds the page.  Returns the new block's VM block.
+ */
+word
+DuplicateMasterPage(optr doc, MapBlockHeader *map,
+		    SectionArrayElement *section)
+{
+    MemHandle mem, mainMem;
+    word vmBlock, mainBody;
+    optr body;
+    RectDWord bounds;
+
+    (void) section;
+    AssertIsWriteDocument(doc);
+
+    /* the empty master page block */
+    vmBlock = DuplicateAndAttachObj(doc, OptrToHandle(@MasterPageBody), &mem);
+    body = MP_OBJ(mem, @MasterPageBody);
+
+    /* the body knows the main body (its VM block) */
+    mainBody = map->MBH_grobjBlock;
+    mainMem = WriteVMBlockToMemBlock(doc, mainBody);
+    (void) ObjLockObjBlock(mem);
+    ((WriteMasterPageGrObjBodyInstance *) ObjDerefVis(body))->
+	WMPGOBI_mainGrobjBody = mainBody;
+    MemUnlock(mem);
+
+    /* the body's attribute manager: the main body's */
+    @send body::MSG_GB_ATTACH_GOAM(MP_OBJ(mainMem, @AttributeManager));
+
+    /* the bounds of the body (the asm sent its stack frame; called here:
+     * the body reads the caller's memory) */
+    bounds.RD_left = 0;
+    bounds.RD_top = 0;
+    bounds.RD_right = map->MBH_pageSize.XYS_width;
+    bounds.RD_bottom = map->MBH_pageSize.XYS_height;
+    @call body::MSG_GB_SET_BOUNDS(&bounds);
+
+    return vmBlock;
+}
+
+/***********************************************************************
+ *		GetSectionToOperateOn
+ ***********************************************************************
+ * The section to work on: the current one with complex page layout or
+ * without a title page; else the user picks the title page (YES,
+ * section 0) or the main section (section 1) with ComplexQuery(string,
+ * table, flags).  TRUE to abort.
+ */
+Boolean
+GetSectionToOperateOn(optr doc, MapBlockHeader *map, optr string,
+		      const void *table, CustomDialogBoxFlags flags,
+		      word *section)
+{
+    word answer;
+
+    AssertIsWriteDocument(doc);
+    if ((GetAppFeatures() & WF_COMPLEX_PAGE_LAYOUT) ||
+	!DoesTitlePageExist(map)) {
+	*section = ((WriteDocumentInstance *) ObjDerefGen(doc))->
+	    WDI_currentSection;
+	return FALSE;
+    }
+    answer = ComplexQuery(string, table, flags);
+    if (answer == IC_NULL || answer == IC_DISMISS)
+	return TRUE;
+    *section = (answer == IC_YES) ? 0 : 1;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		WriteDocumentEditMasterPage
+ ***********************************************************************
+ * MSG_WRITE_DOCUMENT_EDIT_MASTER_PAGE, _EDIT_HEADER and _EDIT_FOOTER
+ * (one method in the asm): the master page of the section (asked for
+ * with a title page and no complex page layout) and of the left or
+ * right pages (asked for with two master pages) is opened; for the
+ * header or footer that object becomes editable (an error if the
+ * margins left none).  The asm asks with the footer's string for
+ * EDIT_MASTER_PAGE too; kept.
+ */
+static void
+WriteDocumentEditMasterPage(optr oself, Message msg)
+{
+    MapBlockHeader *map;
+    VMFileHandle file;
+    SectionArrayElement *section;
+    MasterPageBlockHeader *mpHeader;
+    MemHandle mpMem;
+    word sectionNum, size, which, answer, bodyVMBlock;
+    dword hdrFtr = 0;
+    optr obj = NullOptr, ward;
+
+    map = LockMapBlock(oself);
+    file = GetFileHandle(oself);
+
+    /* without complex page layout and with a title page the user picks
+     * the section */
+    if (GetSectionToOperateOn(oself, map,
+			      msg == MSG_WRITE_DOCUMENT_EDIT_HEADER ?
+			      @EditHeaderTitlePageString :
+			      @EditFooterTitlePageString,
+			      &EditHeaderTitlePageTable,
+			      QUESTION_MULTIPLE_RESPONSE, &sectionNum))
+	goto abort;
+
+    /* multiple master pages: the user picks one (YES: left) */
+    section = SectionArrayEToP(map, sectionNum, &size);
+    which = 0;
+    if (section->SAE_numMasterPages != 1) {
+	answer = ComplexQuery(@EditWhichMasterPageString,
+			      &EditWhichMasterPageTable,
+			      QUESTION_MULTIPLE_RESPONSE);
+	if (answer == IC_NULL || answer == IC_DISMISS)	/* cancel */
+	    goto abort;
+	which = (answer == IC_YES) ? 0 : 1;
+	section = SectionArrayEToP(map, sectionNum, &size);
+    }
+    bodyVMBlock = section->SAE_masterPages[which];
+
+    /* the object to make the target/focus (header or footer) */
+    if (msg == MSG_WRITE_DOCUMENT_EDIT_HEADER ||
+	msg == MSG_WRITE_DOCUMENT_EDIT_FOOTER) {
+	mpMem = VMVMBlockToMemBlock(file, bodyVMBlock);
+	mpHeader = ObjLockObjBlock(mpMem);
+	hdrFtr = (msg == MSG_WRITE_DOCUMENT_EDIT_HEADER) ?
+	    mpHeader->MPBH_header : mpHeader->MPBH_footer;
+	/* none (the margins are too small) if the VM block is zero */
+	if ((hdrFtr >> 16) != 0)
+	    obj = ConstructOptr(VMVMBlockToMemBlock(file,
+						    (word) (hdrFtr >> 16)),
+				(ChunkHandle) hdrFtr);
+	MemUnlock(mpMem);
+	if (obj == NullOptr) {
+	    DisplayError(msg == MSG_WRITE_DOCUMENT_EDIT_HEADER ?
+			 @NoHeaderErrorString : @NoFooterErrorString);
+	    goto abort;
+	}
+    }
+
+    /* the master page opened (only with a header/footer to edit, or for
+     * the master page itself) */
+    @call oself::MSG_WRITE_DOCUMENT_OPEN_MASTER_PAGE(
+				WriteVMBlockToMemBlock(oself, bodyVMBlock));
+    if (obj != NullOptr) {
+	@send obj::MSG_GO_BECOME_EDITABLE();
+	ward = @call obj::MSG_GOVG_GET_VIS_WARD_OD();
+	@send ward::MSG_VIS_TEXT_SHOW_POSITION(VIS_TEXT_RANGE_SELECTION);
+	/* the GeoWrite tool forced */
+	SetGeoWriteTool();
+    }
+
+abort:
+    WriteVMUnlock(map);
+}
+
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_EDIT_MASTER_PAGE
+{
+    (void) pself;
+    WriteDocumentEditMasterPage(oself, MSG_WRITE_DOCUMENT_EDIT_MASTER_PAGE);
+}
+
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_EDIT_HEADER
+{
+    (void) pself;
+    WriteDocumentEditMasterPage(oself, MSG_WRITE_DOCUMENT_EDIT_HEADER);
+}
+
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_EDIT_FOOTER
+{
+    (void) pself;
+    WriteDocumentEditMasterPage(oself, MSG_WRITE_DOCUMENT_EDIT_FOOTER);
+}
+
+/***********************************************************************
+ *		FindMasterToOpenCallback
+ ***********************************************************************
+ * TRUE if the section has the master page (VM block): *masterPage its
+ * number in the section.
+ */
+static Boolean
+FindMasterToOpenCallback(SectionArrayElement *section, word mpBody,
+			 word *masterPage)
+{
+    word i;
+
+    for (i = 0; i < section->SAE_numMasterPages; i++) {
+	if (section->SAE_masterPages[i] == mpBody) {
+	    *masterPage = i;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		WriteDocumentOpenMasterPage
+ ***********************************************************************
+ * A master page (the memory handle of its block) opened: brought to the
+ * top if it is open, else its content and display duplicated, noted in
+ * OpenMasterPageArray, the display added to the display group, named,
+ * set usable and attached.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_OPEN_MASTER_PAGE
+{
+    MapBlockHeader *map;
+    optr sections, display;
+    MemHandle displayBlock, contentBlock;
+    word bodyVMBlock, offset, sectionNumber = 0, masterPageNum = 0, i, count;
+    OpenMasterPage *omp;
+    GenControlGetFeaturesReturn features;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    bodyVMBlock = MemBlockToVMBlock(masterPage);
+
+    if (FindOpenMasterPage(oself, bodyVMBlock, &displayBlock, &contentBlock,
+			   &offset)) {
+	/* open: its display to the front */
+	display = MP_OBJ(displayBlock, @MasterPageDisplay);
+	@send display::MSG_GEN_INTERACTION_INITIATE();
+	@send display::MSG_GEN_BRING_TO_TOP();
+	goto done;
+    }
+
+    /* the section number and the master page's number in it */
+    sections = MAP_SECTIONS(map);
+    count = ChunkArrayGetCount(sections);
+    for (i = 0; i < count; i++) {
+	if (FindMasterToOpenCallback(ChunkArrayElementToPtr(sections, i,
+							    NULL),
+				     bodyVMBlock, &masterPageNum)) {
+	    sectionNumber = i;
+	    break;
+	}
+    }
+    EC_ERROR_IF(i == count, MASTER_PAGE_NOT_FOUND);
+
+    /*
+     * The master page is not being edited: its blocks duplicated (owned
+     * by the current process, run by the template's thread).
+     */
+    contentBlock = ObjDuplicateResource(OptrToHandle(@MasterPageContent), 0,
+					(ThreadHandle) -1);
+    @send MP_OBJ(contentBlock, @MasterPageContent)::
+	MSG_WRITE_MASTER_PAGE_CONTENT_SET_DOCUMENT_AND_MP(oself, bodyVMBlock);
+
+    displayBlock = ObjDuplicateResource(OptrToHandle(@MasterPageDisplay), 0,
+					(ThreadHandle) -1);
+    display = MP_OBJ(displayBlock, @MasterPageDisplay);
+    @send display::MSG_WRITE_MASTER_PAGE_DISPLAY_SET_DOCUMENT_AND_MP(oself,
+								bodyVMBlock);
+
+    /* the blocks in the open master page array */
+    omp = ChunkArrayAppend(OPEN_MASTER_PAGES(oself), 0);
+    omp->OMP_display = displayBlock;
+    omp->OMP_content = contentBlock;
+    omp->OMP_vmBlock = bodyVMBlock;
+
+    /* the display added to the display group */
+    @send WriteDisplayGroup::MSG_GEN_ADD_CHILD(display, CCO_LAST);
+
+    SetMPDisplayName(oself, sectionNumber, masterPageNum, displayBlock, map);
+
+    /* no "redraw" without overlapping MDI windows */
+    @call WriteDisplayControl::MSG_GEN_CONTROL_GET_NORMAL_FEATURES(&features);
+    if (features.GCSR_prohibited & GDCF_OVERLAPPING_MAXIMIZED)
+	@send MP_OBJ(displayBlock, @MPRedrawTrigger)::
+	    MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+
+    /* the display usable */
+    @send display::MSG_GEN_SET_USABLE(VUM_NOW);
+
+    AttachUIForMasterPage(oself, bodyVMBlock, displayBlock, contentBlock);
+
+done:
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		SetMPDisplayName
+ ***********************************************************************
+ * The title of a master page display: "Master Page" (or the left/right
+ * one with two master pages, masterPage 0/1) and the section's name.
+ */
+void
+SetMPDisplayName(optr doc, word sectionNum, word masterPage,
+		 MemHandle display, MapBlockHeader *map)
+{
+    char nameBuffer[MAX_SECTION_NAME_SIZE + 100];
+    SectionArrayElement *section;
+    word size, nameSize, strSize;
+    optr string;
+    char *str;
+
+    (void) doc;
+    section = SectionArrayEToP(map, sectionNum, &size);
+    nameSize = size - sizeof(SectionArrayElement);
+
+    if (section->SAE_numMasterPages == 1)
+	string = @MasterPageString;
+    else if (masterPage == 0)
+	string = @LeftMasterPageString;
+    else
+	string = @RightMasterPageString;
+
+    (void) MemLock(OptrToHandle(string));
+    str = LMemDeref(string);
+    strSize = LMemGetChunkSizePtr(str) - 1;	/* no null */
+    memcpy(nameBuffer, str, strSize);
+    memcpy(nameBuffer + strSize, (byte *) section + sizeof(SectionArrayElement),
+	   nameSize);
+    nameBuffer[strSize + nameSize] = 0;
+
+    (void) @call MP_OBJ(display, @MasterPageDisplay)::
+	MSG_GEN_REPLACE_VIS_MONIKER_TEXT(nameBuffer, VUM_NOW);
+    MemUnlock(OptrToHandle(string));
+}
+
+/***********************************************************************
+ *		WriteDocumentCloseMasterPage
+ ***********************************************************************
+ * A master page closed (its UI detached and destroyed) if it is open.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_CLOSE_MASTER_PAGE
+{
+    MemHandle display, content;
+    word offset;
+
+    (void) pself;
+    if (FindOpenMasterPage(oself, mpBody, &display, &content, &offset)) {
+	DetachUIForMasterPage(oself, mpBody, display, content);
+	DestroyUIForMasterPage(oself, mpBody);
+    }
+}
+
+/***********************************************************************
+ *		DestroyUIForMasterPage
+ ***********************************************************************
+ * An open master page's UI destroyed: its entry of OpenMasterPageArray
+ * deleted, the display set not usable and removed from the display
+ * group, the display and content blocks freed.
+ */
+void
+DestroyUIForMasterPage(optr doc, word mpBody)
+{
+    MemHandle display, content;
+    word offset;
+    optr displayObj;
+
+    AssertIsWriteDocument(doc);
+    if (!FindOpenMasterPage(doc, mpBody, &display, &content, &offset))
+	return;
+
+    ChunkArrayDelete(OPEN_MASTER_PAGES(doc),
+		     (byte *) MemDeref(OptrToHandle(doc)) + offset);
+
+    displayObj = MP_OBJ(display, @MasterPageDisplay);
+    @send displayObj::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @send WriteDisplayGroup::MSG_GEN_REMOVE_CHILD(displayObj, 0);
+
+    @send MP_OBJ(display, @MPHorizontalRulerView)::MSG_META_BLOCK_FREE();
+    @send MP_OBJ(content, @MPHorizontalContent)::MSG_META_BLOCK_FREE();
+}
+
+/***********************************************************************
+ *		DetachUIForMasterPage
+ ***********************************************************************
+ * The views of the display let go of their contents, the rulers and
+ * the body removed from their contents, the body detached from the UI.
+ */
+void
+DetachUIForMasterPage(optr doc, word mpBody, MemHandle display,
+		      MemHandle content)
+{
+    MemHandle body;
+
+    (void) content;
+    AssertIsWriteDocument(doc);
+    body = WriteVMBlockToMemBlock(doc, mpBody);
+
+    /* the ruler contents and the content detached from the views */
+    @send MP_OBJ(display, @MPHorizontalRulerView)::
+	MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+    @send MP_OBJ(display, @MPVerticalRulerView)::
+	MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+    @send MP_OBJ(display, @MasterPageView)::MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+
+    /* the rulers and the body removed from the contents */
+    @send MP_OBJ(body, @MPVerticalRuler)::MSG_VIS_REMOVE(VUM_MANUAL);
+    @send MP_OBJ(body, @MPHorizontalRuler)::MSG_VIS_REMOVE(VUM_MANUAL);
+    @send MP_OBJ(body, @MasterPageBody)::
+	MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_MANUAL);
+
+    /* the body told it is out of the content */
+    @send MP_OBJ(body, @MasterPageBody)::MSG_GB_DETACH_UI();
+}
+
+/***********************************************************************
+ *		AttachUIForMasterPage
+ ***********************************************************************
+ * The contents attached to the display's views, the rulers and the body
+ * to the contents, the body to the UI (with the head), the view sized.
+ */
+void
+AttachUIForMasterPage(optr doc, word mpBody, MemHandle display,
+		      MemHandle content)
+{
+    MemHandle body;
+
+    AssertIsWriteDocument(doc);
+    body = WriteVMBlockToMemBlock(doc, mpBody);
+
+    /* the ruler contents and the content to the views */
+    @send MP_OBJ(display, @MPHorizontalRulerView)::
+	MSG_GEN_VIEW_SET_CONTENT(MP_OBJ(content, @MPHorizontalContent));
+    @send MP_OBJ(display, @MPVerticalRulerView)::
+	MSG_GEN_VIEW_SET_CONTENT(MP_OBJ(content, @MPVerticalContent));
+    @send MP_OBJ(display, @MasterPageView)::
+	MSG_GEN_VIEW_SET_CONTENT(MP_OBJ(content, @MasterPageContent));
+
+    /* the rulers to their contents */
+    @send MP_OBJ(content, @MPVerticalContent)::
+	MSG_VIS_ADD_CHILD(MP_OBJ(body, @MPVerticalRuler), CCO_FIRST);
+    @send MP_OBJ(content, @MPHorizontalContent)::
+	MSG_VIS_ADD_CHILD(MP_OBJ(body, @MPHorizontalRuler), CCO_FIRST);
+
+    /*
+     * The body the first child of the content; not marked dirty (the
+     * document is not dirtied on opening), and neither the content nor
+     * the body's parent pointer is saved.
+     */
+    @send MP_OBJ(content, @MasterPageContent)::
+	MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(MP_OBJ(body, @MasterPageBody),
+					     CCO_FIRST);
+
+    /* the ruler's GCN content */
+    @send MP_OBJ(body, @MPHorizontalRuler)::
+	MSG_TEXT_RULER_SET_GCN_CONTENT(MP_OBJ(content, @MasterPageContent));
+
+    /* the body told it is in the content, and the head */
+    @send MP_OBJ(body, @MasterPageBody)::MSG_GB_ATTACH_UI(@WriteHead);
+
+    /* the size of the view */
+    SendMPSizeToView(doc, mpBody, display, content);
+}
+
+/***********************************************************************
+ *		SendMPSizeToView
+ ***********************************************************************
+ * The master page's size (the body's bounds) to its view and content.
+ */
+void
+SendMPSizeToView(optr doc, word mpBody, MemHandle display, MemHandle content)
+{
+    dword width, height;
+
+    AssertIsWriteDocument(doc);
+    SetViewSize(MP_OBJ(WriteVMBlockToMemBlock(doc, mpBody), @MasterPageBody),
+		MP_OBJ(display, @MasterPageView), &width, &height);
+    @send MP_OBJ(content, @MasterPageContent)::
+	MSG_VIS_SET_SIZE((word) width, (word) height);
+}
+
+/***********************************************************************
+ *		DeleteMasterPage
+ ***********************************************************************
+ * A master page block deleted: its UI if it is open, the body detached
+ * from the attribute manager, the block freed.
+ */
+void
+DeleteMasterPage(optr doc, word mpBody)
+{
+    MemHandle display, content, mem;
+    word offset;
+
+    AssertIsWriteDocument(doc);
+    if (FindOpenMasterPage(doc, mpBody, &display, &content, &offset)) {
+	DetachUIForMasterPage(doc, mpBody, display, content);
+	DestroyUIForMasterPage(doc, mpBody);
+    }
+
+    mem = WriteVMBlockToMemBlock(doc, mpBody);
+
+    /* the body detached from the GOAM */
+    @send MP_OBJ(mem, @MasterPageBody)::MSG_GB_CLEAR();
+
+    /* the block with the body freed */
+    ObjFreeObjBlock(mem);
+}
+
+/***********************************************************************
+ *		FindOpenMasterPage
+ ***********************************************************************
+ * TRUE if the master page (VM block) is open: *display and *content its
+ * blocks, *offset its element's offset in the document's block.
+ */
+Boolean
+FindOpenMasterPage(optr doc, word mpBody, MemHandle *display,
+		   MemHandle *content, word *offset)
+{
+    optr array = OPEN_MASTER_PAGES(doc);
+    OpenMasterPage *omp;
+    word i, count;
+
+    AssertIsWriteDocument(doc);
+    count = ChunkArrayGetCount(array);
+    for (i = 0; i < count; i++) {
+	omp = ChunkArrayElementToPtr(array, i, NULL);
+	if (omp->OMP_vmBlock == mpBody) {
+	    *display = omp->OMP_display;
+	    *content = omp->OMP_content;
+	    *offset = (word) ((byte *) omp -
+			      (byte *) MemDeref(OptrToHandle(doc)));
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}

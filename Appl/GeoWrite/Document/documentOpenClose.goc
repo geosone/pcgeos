@@ -1,0 +1,431 @@
+/*
+ * documentOpenClose.goc -- after documentOpenClose.asm: WriteDocumentClass:
+ * the UI attached to and detached from a document (the views, rulers,
+ * articles, the body and the open master pages), the relocation of the
+ * open master pages' handles, the revision stamp, save as and open.
+ * The _SUPER_IMPEX parts (CheckIfNativeFile, ImportDocTransparently,
+ * GetSelectedFileType, ExportDocTransparently and their branches in
+ * WriteDocumentSaveAs and WriteDocumentOpen) are not in this build and
+ * have no C.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * DOC_ObjMessageNoFlags and DOC_ObjMessageFixupDS are @send in C: a
+ * send to an object of this thread (the document's block, its body,
+ * rulers and articles) is a direct call, one to the display's views and
+ * the view control (UI thread) is queued, as in the asm.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's article array (MapBlockTemp, documentData.goc) */
+@extern chunk ArticleArray;
+
+/* an object of the document's block (DocumentTempUI copy) */
+#define DOC_OBJ(doc, obj) \
+	ConstructOptr(OptrToHandle(doc), OptrToChunk(obj))
+
+/* the document's open master pages (an OpenMasterPage chunk array) */
+#define OPEN_MP_ARRAY(doc)	DOC_OBJ(doc, @OpenMasterPageArray)
+
+static void DestroyMasterPages(optr doc);
+static void WriteDocumentSetRevisionStamp(optr doc);
+
+/***********************************************************************
+ *		AttachDetachArticleCallback
+ ***********************************************************************
+ * The article's text object added to the document (as the last vis
+ * child) or, for MSG_VIS_REMOVE_NON_DISCARDABLE, removed (told itself,
+ * VUM_NOW).  The file handle is asked of the document each time, as in
+ * the asm.
+ */
+typedef struct {
+    optr	AADA_document;
+    Message	AADA_message;	/* MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD or
+				 * MSG_VIS_REMOVE_NON_DISCARDABLE */
+} AttachDetachArticleData;
+
+static Boolean
+AttachDetachArticleCallback(void *element, void *enumData)
+{
+    AttachDetachArticleData *d = enumData;
+    ArticleArrayElement *article = element;
+    VMFileHandle file;
+    optr text;
+
+    file = @call d->AADA_document::MSG_GEN_DOCUMENT_GET_FILE_HANDLE();
+    text = ConstructOptr(VMVMBlockToMemBlock(file,
+					     article->AAE_articleBlock),
+			 OptrToChunk(@ArticleText));
+    if (d->AADA_message == MSG_VIS_REMOVE_NON_DISCARDABLE)
+	@send text::MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_NOW);
+    else
+	@send d->AADA_document::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(text,
+								    CCO_LAST);
+    return FALSE;
+}
+
+/* the callback over the map block's articles */
+static void
+AttachDetachArticles(optr doc, MapBlockHeader *map, Message message)
+{
+    AttachDetachArticleData d;
+
+    d.AADA_document = doc;
+    d.AADA_message = message;
+    (void) ChunkArrayEnum(ConstructOptr(map->MBH_meta.LMBH_handle,
+					OptrToChunk(@ArticleArray)),
+			  &d, AttachDetachArticleCallback);
+}
+
+/***********************************************************************
+ *		WriteDocumentAttachUIToDocument
+ ***********************************************************************
+ * The superclass; the document and page size to the view and the view
+ * set for the display mode (it starts in page mode); the ruler contents
+ * (in the document's block) attached to the ruler views and the rulers
+ * (in the body's block) to the contents; each article's text object and
+ * then the body added to the document; the horizontal ruler told the
+ * document for its GCN lists; the body attached to the head.  On a
+ * revert the open master pages are destroyed (they may be old), the
+ * others attached.  The first child (an article) gets the target and
+ * focus, then the target goes by the current tool.  Not in page mode,
+ * the first article is told, via the queue, to send its height and to
+ * show the selection.  Then the notifications.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_ATTACH_UI_TO_DOCUMENT
+{
+    MapBlockHeader *map;
+    MemHandle display, grobjBlock;
+    optr body, child;
+    word count, i, op;
+    OpenMasterPage omp;
+    EventHandle event;
+
+    @callsuper();
+
+    /* the size to the view (only in page mode, the other modes below),
+     * the page size, the view's attributes for the mode */
+    map = LockMapBlock(oself);
+    SendDocumentSizeToView(oself, map);
+    SendPageSizeToView(oself, map);
+    SetViewForDisplayMode(oself, map, VLTDM_PAGE);
+
+    /* the ruler contents to the ruler views */
+    display = ((GenDocumentInstance *) ObjDerefGen(oself))->GDI_display;
+    @send ConstructOptr(display, OptrToChunk(@MainHorizontalRulerView))::
+	MSG_GEN_VIEW_SET_CONTENT(DOC_OBJ(oself, @MainHorizontalContent));
+    @send ConstructOptr(display, OptrToChunk(@MainVerticalRulerView))::
+	MSG_GEN_VIEW_SET_CONTENT(DOC_OBJ(oself, @MainVerticalContent));
+
+    /* the rulers to the contents */
+    grobjBlock = WriteVMBlockToMemBlock(oself, map->MBH_grobjBlock);
+    @send DOC_OBJ(oself, @MainVerticalContent)::
+	MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(
+		ConstructOptr(grobjBlock, OptrToChunk(@MainVerticalRuler)),
+		CCO_FIRST);
+    @send DOC_OBJ(oself, @MainHorizontalContent)::
+	MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(
+		ConstructOptr(grobjBlock, OptrToChunk(@MainHorizontalRuler)),
+		CCO_FIRST);
+
+    /* each article's text object to the document */
+    AttachDetachArticles(oself, map, MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD);
+
+    /* the body as the last child */
+    body = ConstructOptr(grobjBlock, OptrToChunk(@MainBody));
+    @call oself::MSG_VIS_ADD_NON_DISCARDABLE_VM_CHILD(body, CCO_LAST);
+
+    /* the ruler's GCN content */
+    @send ConstructOptr(grobjBlock, OptrToChunk(@MainHorizontalRuler))::
+	MSG_TEXT_RULER_SET_GCN_CONTENT(oself);
+
+    /* the body added to the document, with the head */
+    @send body::MSG_GB_ATTACH_UI(@WriteHead);
+
+    /* on a revert the master pages are not opened (they might be old;
+     * the asm's note: a detach file could be handled better) */
+    op = ((GenDocumentInstance *) ObjDerefGen(oself))->GDI_operation;
+    if (op == GDO_REVERT || op == GDO_REVERT_QUICK)
+	DestroyMasterPages(oself);
+
+    /* the open master pages attached (each element copied: the
+     * document's block may move meanwhile) */
+    count = ChunkArrayGetCount(OPEN_MP_ARRAY(oself));
+    for (i = 0; i < count; i++) {
+	word size;
+
+	omp = *(OpenMasterPage *) ChunkArrayElementToPtr(OPEN_MP_ARRAY(oself),
+							 i, &size);
+	AttachUIForMasterPage(oself, omp.OMP_vmBlock, omp.OMP_display,
+			      omp.OMP_content);
+    }
+
+    /* the target and focus to the first child, then by the tool */
+    child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+    @send child::MSG_META_GRAB_TARGET_EXCL();
+    @send child::MSG_META_GRAB_FOCUS_EXCL();
+    @call oself::MSG_WRITE_DOCUMENT_SET_TARGET_BASED_ON_TOOL();
+
+    /* not in page mode the text object sends its size to the view: on
+     * the queue (dispatchDelayed: the asm queued MSG_META_DISPATCH_EVENT
+     * of the recorded MSG_WRITE_DOCUMENT_SEND_TO_FIRST_ARTICLE to the
+     * document; the same as queueing that message).  The height (dx)
+     * was what the calls before left there: 0 here. */
+    if (map->MBH_displayMode != VLTDM_PAGE) {
+	event = @record WriteArticleClass::MSG_VIS_TEXT_HEIGHT_NOTIFY(0);
+	@send, forceQueue oself::MSG_WRITE_DOCUMENT_SEND_TO_FIRST_ARTICLE(event);
+	event = @record WriteArticleClass::MSG_VIS_TEXT_SHOW_POSITION(
+						VIS_TEXT_RANGE_SELECTION);
+	@send, forceQueue oself::MSG_WRITE_DOCUMENT_SEND_TO_FIRST_ARTICLE(event);
+    }
+
+    /* the notifications, in case the document has the model already */
+    SendNotification(oself, map,
+		     NF_PAGE | NF_SECTION | NF_TOTAL_PAGES | NF_DOCUMENT);
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		SetViewForDisplayMode
+ ***********************************************************************
+ * The main view's horizontal attributes for the map block's display
+ * mode, unless the view is set for it (oldMode): in the draft modes
+ * neither "no larger than content" nor scrollable, else both.  In draft
+ * without styles the view goes to 100% and the view control stops
+ * adjusting the aspect ratio.
+ */
+void
+SetViewForDisplayMode(optr doc, MapBlockHeader *map,
+		      VisLargeTextDisplayModes oldMode)
+{
+    DimensionAttrsToSetClear horiz, vert;
+    VisUpdateModeAsWord update = {VUM_NOW, 0};
+    GenValueStateFlagsAsWord stateFlags = {0, 0};
+    optr view;
+    GenViewDimensionAttrs attrs = GVDA_NO_LARGER_THAN_CONTENT |
+				  GVDA_SCROLLABLE;
+
+    if (oldMode == map->MBH_displayMode)
+	return;
+
+    view = ConstructOptr(((GenDocumentInstance *)
+			  ObjDerefGen(doc))->GDI_display,
+			 OptrToChunk(@MainView));
+
+    /* draft: cleared; else set; no vertical changes */
+    if (map->MBH_displayMode >= VLTDM_DRAFT_WITH_STYLES) {
+	horiz.DATSC_attrsToSet = 0;
+	horiz.DATSC_attrsToClear = attrs;
+    } else {
+	horiz.DATSC_attrsToSet = attrs;
+	horiz.DATSC_attrsToClear = 0;
+    }
+    vert.DATSC_attrsToSet = 0;
+    vert.DATSC_attrsToClear = 0;
+    @send view::MSG_GEN_VIEW_SET_DIMENSION_ATTRS(horiz, vert, update);
+
+    if (map->MBH_displayMode != VLTDM_DRAFT_WITHOUT_STYLES)
+	return;
+
+    /* normal size.  The asm left in cx (the value's fraction) the
+     * dimension attributes and in bp (the state flags) VUM_NOW; here
+     * 100.0 and no flags. */
+    @send WriteViewControl::MSG_GVC_SET_SCALE(MakeWWFixed(100),
+					      stateFlags);
+    @send WriteViewControl::MSG_GEN_VIEW_CONTROL_SET_ATTRS(0,
+						GVCA_ADJUST_ASPECT_RATIO);
+}
+
+/***********************************************************************
+ *		WriteDocumentDetachUIFromDocument
+ ***********************************************************************
+ * The mirror of the attach: the articles' text objects removed, the
+ * body told it is detached, the rulers and the body removed, the ruler
+ * views without contents, the open master pages detached; then the
+ * superclass.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_DETACH_UI_FROM_DOCUMENT
+{
+    MapBlockHeader *map;
+    MemHandle grobjBlock, display;
+    word count, i, size;
+    OpenMasterPage omp;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+
+    /* the articles' text objects removed */
+    AttachDetachArticles(oself, map, MSG_VIS_REMOVE_NON_DISCARDABLE);
+
+    /* the body told it is about to be removed */
+    grobjBlock = WriteVMBlockToMemBlock(oself, map->MBH_grobjBlock);
+    @send ConstructOptr(grobjBlock, OptrToChunk(@MainBody))::
+	MSG_GB_DETACH_UI();
+
+    /* the rulers removed from the contents, the body from the
+     * document */
+    @send ConstructOptr(grobjBlock, OptrToChunk(@MainVerticalRuler))::
+	MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_MANUAL);
+    @send ConstructOptr(grobjBlock, OptrToChunk(@MainHorizontalRuler))::
+	MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_MANUAL);
+    @send ConstructOptr(grobjBlock, OptrToChunk(@MainBody))::
+	MSG_VIS_REMOVE_NON_DISCARDABLE(VUM_MANUAL);
+
+    /* the ruler views without contents */
+    display = ((GenDocumentInstance *) ObjDerefGen(oself))->GDI_display;
+    @send ConstructOptr(display, OptrToChunk(@MainHorizontalRulerView))::
+	MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+    @send ConstructOptr(display, OptrToChunk(@MainVerticalRulerView))::
+	MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+
+    /* the open master pages detached */
+    count = ChunkArrayGetCount(OPEN_MP_ARRAY(oself));
+    for (i = 0; i < count; i++) {
+	omp = *(OpenMasterPage *) ChunkArrayElementToPtr(OPEN_MP_ARRAY(oself),
+							 i, &size);
+	DetachUIForMasterPage(oself, omp.OMP_vmBlock, omp.OMP_display,
+			      omp.OMP_content);
+    }
+
+    WriteVMUnlock(map);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteDocumentReloc
+ ***********************************************************************
+ * The handles of the open master pages' display and content blocks
+ * relocated or unrelocated (the document is saved to state), then the
+ * superclass.
+ */
+@extern method WriteDocumentClass, _reloc
+{
+    MemHandle block = OptrToHandle(oself);
+    word count, i, size;
+    OpenMasterPage *omp;
+
+    (void) pself;
+    (void) vmRelocType;
+    count = ChunkArrayGetCount(OPEN_MP_ARRAY(oself));
+    for (i = 0; i < count; i++) {
+	omp = ChunkArrayElementToPtr(OPEN_MP_ARRAY(oself), i, &size);
+	if (message == MSG_META_RELOCATE) {
+	    (void) ObjDoRelocation(RELOC_RELOC_HANDLE, block,
+				   &omp->OMP_display, &omp->OMP_display);
+	    (void) ObjDoRelocation(RELOC_RELOC_HANDLE, block,
+				   &omp->OMP_content, &omp->OMP_content);
+	} else {
+	    (void) ObjDoUnRelocation(RELOC_RELOC_HANDLE, block,
+				     &omp->OMP_display, &omp->OMP_display);
+	    (void) ObjDoUnRelocation(RELOC_RELOC_HANDLE, block,
+				     &omp->OMP_content, &omp->OMP_content);
+	}
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		WriteDocumentDestroyUIForDocument
+ ***********************************************************************
+ * The open master pages' UI destroyed, then the superclass.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_DESTROY_UI_FOR_DOCUMENT
+{
+    (void) pself;
+    DestroyMasterPages(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DestroyMasterPages
+ ***********************************************************************
+ * The UI of every open master page destroyed (DestroyMPUICallback;
+ * DestroyUIForMasterPage deletes the element, which ChunkArrayEnum
+ * allows).
+ */
+static Boolean
+DestroyMPUICallback(void *element, void *enumData)
+{
+    DestroyUIForMasterPage(*(optr *) enumData,
+			   ((OpenMasterPage *) element)->OMP_vmBlock);
+    return FALSE;
+}
+
+static void
+DestroyMasterPages(optr doc)
+{
+    (void) ChunkArrayEnum(OPEN_MP_ARRAY(doc), &doc, DestroyMPUICallback);
+}
+
+/***********************************************************************
+ *		WriteDocumentWriteCachedDataToFile
+ ***********************************************************************
+ * The revision stamp updated (not on an auto-save), then the
+ * superclass.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_WRITE_CACHED_DATA_TO_FILE
+{
+    (void) pself;
+    if (isSave)
+	WriteDocumentSetRevisionStamp(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteDocumentSetRevisionStamp
+ ***********************************************************************
+ * Now as the map block's revision stamp.
+ */
+static void
+WriteDocumentSetRevisionStamp(optr doc)
+{
+    MapBlockHeader *map;
+
+    map = LockMapBlock(doc);
+    map->MBH_revisionStamp = GetNowAsTimeStamp();
+    WriteVMDirty(map);
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		WriteDocumentSaveAs (MSG_GEN_DOCUMENT_SAVE_AS,
+ *		MSG_GEN_DOCUMENT_SAVE_AS_TEMPLATE)
+ ***********************************************************************
+ * The superclass; without an error the document is marked dirty and
+ * saved, so the revision stamp is set.  The result is the save's; the
+ * file (or error) stays the superclass's (the asm returned the save's
+ * ax, a stale value on success).
+ */
+static Boolean
+SaveAsCommon(optr doc)
+{
+    @call doc::MSG_GEN_DOCUMENT_MARK_DIRTY();
+    return @call doc::MSG_GEN_DOCUMENT_SAVE();
+}
+
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_SAVE_AS
+{
+    (void) pself;
+    if (@callsuper())
+	return TRUE;
+    return SaveAsCommon(oself);
+}
+
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_SAVE_AS_TEMPLATE
+{
+    (void) pself;
+    if (@callsuper())
+	return TRUE;
+    return SaveAsCommon(oself);
+}
+
+/***********************************************************************
+ *		WriteDocumentOpen
+ ***********************************************************************
+ * The superclass (the DOS file import is _SUPER_IMPEX).
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_OPEN
+{
+    (void) pself;
+    return @callsuper();
+}

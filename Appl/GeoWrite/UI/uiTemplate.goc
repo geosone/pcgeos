@@ -1,0 +1,990 @@
+/*
+ * uiTemplate.goc -- after uiTemplate.asm: the Design Assistant (template
+ * wizard).  The wizard (WriteTemplateWizardClass) searches the target
+ * text of the template document for the tags between guillemets, parses
+ * each found tag into its dialog (picture, description, field text,
+ * date choices, user info from the .ini file) and, once the "Finish" tag
+ * was passed, replaces the tags one after the other with what was
+ * entered.  The picture (WriteTemplateImageClass) is a GIF file turned
+ * into a bitmap (uiGifImage.goc); the field text
+ * (WriteTemplateFieldTextClass) tells the wizard when the user changed it.
+ *
+ * The asm is GeoDraw's UI/uiTemplate.asm with other names, so is the C
+ * (GeoDraw's uiTemplate.goc), but for two places where GeoDraw's asm
+ * grew code GeoWrite's has not: "Previous Step" (MSG_WRITE_TEMPLATE_
+ * WIZARD_UNDO) does not keep the entry of the current tag, and
+ * MSG_WRITE_TEMPLATE_WIZARD_PARSE_TAGS has no check for an empty search
+ * result.  The GPC ClearSearchState calls are off (GPC is).
+ *
+ * The wizard, its picture and its field text run on the UI thread; the
+ * document runs on the process thread, so the search and replace events
+ * are sent to it (never called), as the asm did.  The objects of the
+ * wizard are in one duplicated block (TemplateWizardUI): they are named
+ * through the wizard's own handle.  Port32/ABI.md 13bt.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+
+/* an object or chunk of the wizard's block (TemplateWizardUI) */
+#define WIZ_OBJ(oself, obj) \
+	ConstructOptr(OptrToHandle(oself), OptrToChunk(obj))
+
+/* the wizard's array of ReplacementTextItems */
+#define TEXT_ARRAY(oself, p) \
+	ConstructOptr(OptrToHandle(oself), (p)->WTWI_textArray)
+
+/*
+ * The Design Assistant header moniker (uiTemplate.ui): the gstring
+ * GR_SET_TEXT_ATTR, GR_DRAW_BITMAP_OPTR, GR_DRAW_TEXT_OPTR (the shadow),
+ * GR_SET_TEXT_COLOR, GR_DRAW_TEXT_OPTR.  Port32: the elements as bytes
+ * (the C Op structures are not packed; an optr is 8 bytes in a gstring,
+ * Library/Kernel/Graphics/graphicsString.c).
+ */
+#define GS_SET_TEXT_ATTR_SIZE		25
+#define GS_DRAW_BITMAP_OPTR_SIZE	13
+#define GS_DRAW_TEXT_OPTR_SIZE		13
+#define GS_SET_TEXT_COLOR_SIZE		4
+#define OSTA_SIZE_FRAC			17	/* OSTA_attr.TA_size.WBF_frac */
+#define OSTA_SIZE_INT			18	/* OSTA_attr.TA_size.WBF_int */
+#define OSTA_TRACK_KERN			20	/* OSTA_attr.TA_trackKern */
+#define ODTO_Y1				3	/* ODTO_y1 */
+
+#define ASST_HEADER_TEXT_SETTINGS_OFFSET	0
+#define ASST_HEADER_TEXT_DRAW_SHADOW_OFFSET \
+	(ASST_HEADER_TEXT_SETTINGS_OFFSET + GS_DRAW_BITMAP_OPTR_SIZE + \
+	 GS_SET_TEXT_ATTR_SIZE)
+#define SHADOW_OFFSET				2
+
+/* userinfo.def */
+static const char userinfoCategory[] = "userinfo";
+static const char userinfoNameKey[] = "name";
+static const char userinfoAddressKey[] = "address";
+static const char userinfoPhoneKey[] = "homephone";
+static const char userinfoEmailKey[] = "email";
+
+/* what is searched for: a tag between guillemets */
+static const char templateWizardSearchString[] = {
+    C_GUILLEDBLLEFT, WC_MATCH_MULTIPLE_CHARS, WC_MATCH_MULTIPLE_CHARS,
+    C_GUILLEDBLRIGHT, C_NULL
+};
+
+/* a word stored little-endian in a gstring */
+static void
+PutGStringWord(byte *p, word w)
+{
+    p[0] = (byte) w;
+    p[1] = (byte) (w >> 8);
+}
+
+/***********************************************************************
+ *		Helpers of the wizard
+ ***********************************************************************/
+
+/*
+ * ReplacementElement: the ReplacementTextItem of the tag, NULL past the
+ * end of the array (the asm's ChunkArrayElementToPtr carry)
+ */
+static ReplacementTextItem *
+ReplacementElement(optr oself, word tagNum)
+{
+    WriteTemplateWizardInstance *p = ObjDerefGen(oself);
+    optr arr = TEXT_ARRAY(oself, p);
+
+    if (tagNum >= ChunkArrayGetCount(arr))
+	return NULL;
+    return ChunkArrayElementToPtr(arr, tagNum, NULL);
+}
+
+/*
+ * RecordAndSendToAppTarget: the event sent (not called: the document is
+ * on the process thread) to the document to go on to the app target
+ */
+static void
+RecordAndSendToAppTarget(optr oself, EventHandle event)
+{
+    WriteTemplateWizardInstance *p = ObjDerefGen(oself);
+    optr document = p->WTWI_document;
+
+    @send document::MSG_META_SEND_CLASSED_EVENT(event, (TravelOption) TO_APP_TARGET);
+}
+
+/*
+ * AllocSearchReplaceStructBlock: a SearchReplaceStruct block (unlocked)
+ * searching for a tag, with room for a replace string of replaceSize
+ * bytes; the wizard is told if no tag is found
+ */
+static MemHandle
+AllocSearchReplaceStructBlock(optr oself, word replaceSize,
+			      byte options)
+{
+    MemHandle mh;
+    SearchReplaceStruct *srs;
+
+    mh = MemAlloc(replaceSize + sizeof(SearchReplaceStruct) +
+		  sizeof(templateWizardSearchString),
+		  HF_DYNAMIC | HF_SHARABLE, HAF_STANDARD_NO_ERR_LOCK);
+    srs = MemDeref(mh);
+    srs->searchSize = sizeof(templateWizardSearchString);
+    srs->replaceSize = 0;
+    srs->params = options;
+    srs->replyObject = oself;
+    srs->replyMsg = MSG_WRITE_TEMPLATE_WIZARD_TAG_NOT_FOUND;
+    memcpy((byte *) srs + sizeof(SearchReplaceStruct),
+	   templateWizardSearchString, sizeof(templateWizardSearchString));
+    MemUnlock(mh);
+    return mh;
+}
+
+/*
+ * SearchTag: the next (or previous) tag searched for in the target text
+ * and the found text asked for, to be parsed
+ */
+static void
+SearchTag(optr oself, byte options)
+{
+    MemHandle srs = AllocSearchReplaceStructBlock(oself, 0, options);
+
+    RecordAndSendToAppTarget(oself, @record null::MSG_SEARCH(srs));
+    RecordAndSendToAppTarget(oself,
+	@record VisTextClass::MSG_VIS_TEXT_RETURN_SELECTION_BLOCK(oself,
+				    MSG_WRITE_TEMPLATE_WIZARD_PARSE_TAGS));
+}
+
+/*
+ * SaveReplacement: the data type and the field text of the current tag
+ * kept in its ReplacementTextItem (appended if it is not there)
+ */
+static void
+SaveReplacement(optr oself)
+{
+    WriteTemplateWizardInstance *p = ObjDerefGen(oself);
+    WriteTemplateWizardDataType type = p->WTWI_dataType;
+    word tagNum = p->WTWI_tagNum;
+    ReplacementTextItem *rti;
+    MemHandle block;
+
+    rti = ReplacementElement(oself, tagNum);
+    if (!rti)
+	rti = ChunkArrayAppend(TEXT_ARRAY(oself, p), 0);
+    rti->RTI_dataType = type;
+    block = @call WIZ_OBJ(oself, @TemplateWizardFieldText)::
+			MSG_VIS_TEXT_GET_ALL_BLOCK(rti->RTI_dataBlock);
+    /* (the block may have moved) */
+    p = ObjDerefGen(oself);
+    rti = ChunkArrayElementToPtr(TEXT_ARRAY(oself, p),
+			p->WTWI_tagNum, NULL);
+    rti->RTI_dataBlock = block;
+}
+
+/*
+ * WriteTemplateWizardSaveUserInfo: a user name, address, phone number or
+ * email address entered is written to the .ini file
+ */
+static void
+WriteTemplateWizardSaveUserInfo(optr oself)
+{
+    WriteTemplateWizardInstance *p = ObjDerefGen(oself);
+    ReplacementTextItem *rti = ReplacementElement(oself, p->WTWI_tagNum);
+    const char *key;
+    MemHandle block;
+    const char *data;
+
+    if (!rti)
+	return;
+    switch (rti->RTI_dataType) {
+    case WTWDT_USER_NAME:	key = userinfoNameKey;		break;
+    case WTWDT_USER_ADDRESS:	key = userinfoAddressKey;	break;
+    case WTWDT_USER_PHONE:	key = userinfoPhoneKey;		break;
+    case WTWDT_USER_EMAIL:	key = userinfoEmailKey;		break;
+    default:			return;
+    }
+    block = rti->RTI_dataBlock;
+    data = MemLock(block);
+    InitFileWriteData(userinfoCategory, key, data,
+		      (word) (strlen(data) + 1));
+    MemUnlock(block);
+}
+
+/* RemoveFromActiveList: off the active list (no more MSG_META_DETACH) */
+static void
+RemoveFromActiveList(optr oself)
+{
+    (void) @call GeodeGetAppObject(0)::MSG_META_GCN_LIST_REMOVE(oself,
+			MGCNLT_ACTIVE_LIST, MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * DetermineToCloseDocOrExitApp: TRUE to close the template document
+ * (the Design Assistant was launched before, or more documents are
+ * open), FALSE to exit the application (both objects on the UI thread)
+ */
+static Boolean
+DetermineToCloseDocOrExitApp(void)
+{
+    if (@call WriteDocumentControl::MSG_WRITE_DOCUMENT_CONTROL_LAUNCHED_DA())
+	return TRUE;
+    return @call WriteDisplayGroup::MSG_GEN_COUNT_CHILDREN() != 1;
+}
+
+/***********************************************************************
+ *		The strings of the tags
+ ***********************************************************************/
+
+/*
+ * GetDoubleQuoteString: the string inside double quotes (a backslash
+ * escapes the next character, "\r" is a carriage return) copied null
+ * terminated into buf of len bytes; *textp is then after the closing
+ * quote.  TRUE on an error (*textp left as it was).  Port32: a backslash
+ * before the end of the text is an error (the asm read past it).
+ */
+static Boolean
+GetDoubleQuoteString(const char **textp, char *buf, word len)
+{
+    const char *s = *textp;
+    char c;
+
+    do {
+	c = *s++;
+	if (c == C_NULL)
+	    return TRUE;
+    } while (c != C_QUOTE);
+
+    for (;;) {
+	c = *s++;
+	if (c == C_BACKSLASH) {
+	    c = *s++;
+	    if (c == C_NULL)
+		return TRUE;
+	    if (c == C_SMALL_R)
+		c = C_CR;
+	} else if (c == C_QUOTE) {
+	    *buf = C_NULL;
+	    *textp = s;
+	    return FALSE;
+	} else if (c == C_NULL)
+	    return TRUE;
+	*buf++ = c;
+	if (--len == 0)
+	    return TRUE;
+    }
+}
+
+/*
+ * GetDoubleQuoteStringLength: the length of the string inside double
+ * quotes, the null included; TRUE on an error
+ */
+static Boolean
+GetDoubleQuoteStringLength(const char *s, word *length)
+{
+    word count = 0;
+    char c;
+
+    do {
+	c = *s++;
+	if (c == C_NULL)
+	    return TRUE;
+    } while (c != C_QUOTE);
+
+    do {
+	c = *s++;
+	if (c == C_BACKSLASH) {
+	    if (*s++ == C_NULL)
+		return TRUE;
+	    c = C_SPACE;	/* an escaped quote does not end it */
+	} else if (c == C_NULL)
+	    return TRUE;
+	count++;
+    } while (c != C_QUOTE);
+    *length = count;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		The tags
+ ***********************************************************************/
+
+/* "im": the picture (a GIF file of the template directory) */
+static void
+ProcessImageTag(optr oself, const char **textp)
+{
+    PathName imageFile;
+
+    memset(imageFile, 0, sizeof(imageFile));
+    (void) GetDoubleQuoteString(textp, imageFile, sizeof(imageFile));
+    @call WIZ_OBJ(oself, @TemplateWizardDocumentImage)::
+		MSG_WRITE_TEMPLATE_IMAGE_OPEN_IMAGE_FILE(imageFile);
+}
+
+/* "de": the description text */
+static void
+ProcessDescriptionTextTag(optr oself, const char **textp)
+{
+    word length;
+    MemHandle mh;
+    char *buf;
+
+    if (GetDoubleQuoteStringLength(*textp, &length))
+	return;
+    mh = MemAlloc(length, HF_DYNAMIC, HAF_STANDARD_NO_ERR_LOCK);
+    buf = MemDeref(mh);
+    (void) GetDoubleQuoteString(textp, buf, length);
+    @call WIZ_OBJ(oself, @TemplateWizardDescriptionText)::
+		MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+    MemFree(mh);
+}
+
+/* "fn": the moniker of the field text */
+static void
+ProcessFieldTextTag(optr oself, const char **textp)
+{
+    PathName fieldText;
+
+    memset(fieldText, 0, sizeof(fieldText));
+    (void) GetDoubleQuoteString(textp, fieldText, sizeof(fieldText));
+    (void) @call WIZ_OBJ(oself, @TemplateWizardFieldText)::
+		MSG_GEN_REPLACE_VIS_MONIKER_TEXT(fieldText,
+						 VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* "nf": no field text; the focus goes to the "Next" trigger */
+static void
+ProcessNoFieldTextTag(optr oself, const char **textp)
+{
+    *textp += 2;
+    @call WIZ_OBJ(oself, @TemplateWizardFieldText)::
+		MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @call WIZ_OBJ(oself, @TemplateWizardNextTrigger)::
+		MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/*
+ * TextSizeHint: the HINT_FIXED_SIZE of the field text (added if it is
+ * not there)
+ */
+static GadgetSizeHintArgs *
+TextSizeHint(optr oself)
+{
+    optr text = WIZ_OBJ(oself, @TemplateWizardFieldText);
+    GadgetSizeHintArgs *gsha = ObjVarFindData(text, HINT_FIXED_SIZE);
+
+    if (!gsha)
+	gsha = ObjVarAddData(text, HINT_FIXED_SIZE,
+			     sizeof(GadgetSizeHintArgs));
+    return gsha;
+}
+
+/* "fw": the width of the field text in average characters */
+static void
+ProcessFieldTextWidthTag(optr oself, const char **textp)
+{
+    PathName textWidth;
+    sdword value;
+
+    memset(textWidth, 0, sizeof(textWidth));
+    (void) GetDoubleQuoteString(textp, textWidth, sizeof(textWidth));
+    if (UtilAsciiToHex32(textWidth, &value))
+	return;
+    TextSizeHint(oself)->GSHA_width =
+	(SpecWidth) ((word) value | SST_AVG_CHAR_WIDTHS);
+}
+
+/* "fh": the height of the field text in lines (multi-line if > 1) */
+static void
+ProcessFieldTextHeightTag(optr oself, const char **textp)
+{
+    PathName textHeight;
+    sdword value;
+
+    memset(textHeight, 0, sizeof(textHeight));
+    (void) GetDoubleQuoteString(textp, textHeight, sizeof(textHeight));
+    if (UtilAsciiToHex32(textHeight, &value))
+	return;
+    if ((sword) value <= 1)
+	return;
+    TextSizeHint(oself)->GSHA_height =
+	(SpecHeight) ((word) value | SST_LINES_OF_TEXT);
+    @call WIZ_OBJ(oself, @TemplateWizardFieldText)::
+		MSG_GEN_TEXT_SET_ATTRS(GTA_INIT_SCROLLING,
+				       GTA_SINGLE_LINE_TEXT);
+}
+
+/* the date of today in the format as the moniker of a date item */
+static void
+SetDateVisMoniker(optr item, DateTimeFormat format,
+		  const TimerDateAndTime *now)
+{
+    char dateTimeBuffer[DATE_TIME_BUFFER_SIZE];
+
+    LocalFormatDateTime(dateTimeBuffer, format, now);
+    (void) @call item::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(dateTimeBuffer,
+						 VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* "da": a date, with today's date in four formats to choose from */
+static void
+ProcessDateTag(optr oself, const char **textp)
+{
+    WriteTemplateWizardInstance *p;
+    TimerDateAndTime now;
+    optr group = WIZ_OBJ(oself, @TemplateWizardDateGroup);
+
+    *textp += 2;
+    p = ObjDerefGen(oself);
+    p->WTWI_dataType = WTWDT_DATE;
+
+    TimerGetDateAndTime(&now);
+    SetDateVisMoniker(WIZ_OBJ(oself, @TemplateWizardDateLong),
+		      DTF_LONG, &now);
+    SetDateVisMoniker(WIZ_OBJ(oself, @TemplateWizardDateLongNoWeekday),
+		      DTF_LONG_NO_WEEKDAY, &now);
+    SetDateVisMoniker(WIZ_OBJ(oself,
+			      @TemplateWizardDateLongNoWeekdayCondensed),
+		      DTF_LONG_NO_WEEKDAY_CONDENSED, &now);
+    SetDateVisMoniker(WIZ_OBJ(oself, @TemplateWizardDateShort),
+		      DTF_SHORT, &now);
+
+    /* (not applied if the user entered a text) */
+    if (@call group::MSG_GEN_ITEM_GROUP_GET_SELECTION() !=
+	DTF_END_DATE_FORMATS)
+	@call group::MSG_GEN_APPLY();
+    @call group::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* "ti": the title of the dialog */
+static void
+ProcessTitleTag(optr oself, const char **textp)
+{
+    PathName titleText;
+
+    memset(titleText, 0, sizeof(titleText));
+    (void) GetDoubleQuoteString(textp, titleText, sizeof(titleText));
+    (void) @call WIZ_OBJ(oself, @TemplateWizardDialog)::
+		MSG_GEN_REPLACE_VIS_MONIKER_TEXT(titleText,
+						 VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/*
+ * ProcessUserInfoTag: "un", "ua", "up", "ue": the user's name, address,
+ * phone number or email address, from the .ini file
+ */
+static void
+ProcessUserInfoTag(optr oself, const char **textp,
+		   WriteTemplateWizardDataType type, const char *key)
+{
+    WriteTemplateWizardInstance *p;
+    MemHandle block;
+    word size;
+
+    *textp += 2;
+    p = ObjDerefGen(oself);
+    p->WTWI_dataType = type;
+    if (InitFileReadDataBlock(userinfoCategory, key, &block, &size))
+	return;
+    @call WIZ_OBJ(oself, @TemplateWizardFieldText)::
+		MSG_VIS_TEXT_REPLACE_ALL_BLOCK(block, 0);
+    MemFree(block);
+}
+
+/* "fi": the last tag; the "Next" trigger becomes "Finish" */
+static void
+ProcessFinishTag(optr oself, const char **textp)
+{
+    WriteTemplateWizardInstance *p;
+
+    *textp += 2;
+    p = ObjDerefGen(oself);
+    p->WTWI_state |= WTWS_FINISHED;
+    @call WIZ_OBJ(oself, @TemplateWizardNextTrigger)::
+		MSG_GEN_USE_VIS_MONIKER(
+			OptrToChunk(@TemplateWizardFinishMoniker),
+			VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/***********************************************************************
+ *		WriteTemplateWizardClass
+ ***********************************************************************/
+
+/*
+ * WriteTemplateWizardInitialize: on the active list (for
+ * MSG_META_DETACH), the array of replacement texts made, the header
+ * moniker set as the strings say, and the first tag searched for
+ */
+@extern method WriteTemplateWizardClass, MSG_WRITE_TEMPLATE_WIZARD_INITIALIZE
+{
+    ChunkHandle array;
+    byte *gs;
+    WWFixedAsDWord v;
+    word y;
+
+    pself->WTWI_state = 0;
+    pself->WTWI_tagNum = (word) -1;
+    pself->WTWI_document = document;
+
+    (void) @call GeodeGetAppObject(0)::MSG_META_GCN_LIST_ADD(oself,
+			MGCNLT_ACTIVE_LIST, MANUFACTURER_ID_GEOWORKS);
+
+    array = ChunkArrayCreate(OptrToHandle(oself),
+			     sizeof(ReplacementTextItem), 0, 0);
+    pself = ObjDerefGen(oself);
+    pself->WTWI_textArray = array;
+
+    /* the custom settings of the wizard header */
+    gs = (byte *) LMemDeref(WIZ_OBJ(oself, @TemplateWizardHeaderMoniker)) +
+	 VMWGS_gString;
+    v = LocalAsciiToFixed(LMemDeref(WIZ_OBJ(oself,
+				@wizardHeaderFontSize)), NULL);
+    gs[ASST_HEADER_TEXT_SETTINGS_OFFSET + OSTA_SIZE_FRAC] =
+	(byte) (v >> 8);
+    PutGStringWord(gs + ASST_HEADER_TEXT_SETTINGS_OFFSET + OSTA_SIZE_INT,
+		   (word) (v >> 16));
+    v = LocalAsciiToFixed(LMemDeref(WIZ_OBJ(oself,
+				@wizardHeaderKerning)), NULL);
+    PutGStringWord(gs + ASST_HEADER_TEXT_SETTINGS_OFFSET + OSTA_TRACK_KERN,
+		   (word) (v >> 16));
+    v = LocalAsciiToFixed(LMemDeref(WIZ_OBJ(oself, @wizardHeaderY)),
+			  NULL);
+    y = (word) (v >> 16);
+    PutGStringWord(gs + ASST_HEADER_TEXT_DRAW_SHADOW_OFFSET + ODTO_Y1,
+		   (word) (y + SHADOW_OFFSET));
+    PutGStringWord(gs + ASST_HEADER_TEXT_DRAW_SHADOW_OFFSET +
+		   GS_DRAW_TEXT_OPTR_SIZE + GS_SET_TEXT_COLOR_SIZE + ODTO_Y1,
+		   y);
+
+    /* the title reset */
+    (void) @call oself::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
+		WIZ_OBJ(oself, @TemplateWizardDialogMoniker), VUM_MANUAL);
+
+    @call oself::MSG_WRITE_TEMPLATE_WIZARD_FIND_NEXT_TAG();
+}
+
+/* WriteTemplateWizardFindNextTag: the next tag searched for */
+@extern method WriteTemplateWizardClass, MSG_WRITE_TEMPLATE_WIZARD_FIND_NEXT_TAG
+{
+    pself->WTWI_state |= WTWS_SEARCHING;
+    pself->WTWI_tagNum++;
+    SearchTag(oself, 0);
+}
+
+/*
+ * WriteTemplateWizardReplaceTag: "Next Step".  While the tags are parsed
+ * the entry is kept (and with the last one the replacing starts, input
+ * ignored); while they are replaced the selected tag is replaced with
+ * its entry.  Then the next tag.
+ */
+@extern method WriteTemplateWizardClass, MSG_WRITE_TEMPLATE_WIZARD_REPLACE_TAG
+{
+    if (pself->WTWI_state & WTWS_SEARCHING)
+	return;
+
+    if (!(pself->WTWI_state & WTWS_REPLACING)) {
+	SaveReplacement(oself);
+	WriteTemplateWizardSaveUserInfo(oself);
+	pself = ObjDerefGen(oself);
+	if (pself->WTWI_state & WTWS_FINISHED) {
+	    pself->WTWI_state &= ~WTWS_FINISHED;
+	    pself->WTWI_state |= WTWS_REPLACING;
+	    pself->WTWI_tagNum = (word) -1;
+	    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_IGNORE_INPUT();
+	}
+    } else {
+	ReplacementTextItem *rti;
+	MemHandle text, srsBlock;
+	const char *s;
+	word size;
+	SearchReplaceStruct *srs;
+
+	/* (past the end: the last one, as the asm) */
+	rti = ChunkArrayElementToPtr(TEXT_ARRAY(oself, pself),
+				pself->WTWI_tagNum, NULL);
+	text = rti->RTI_dataBlock;
+	s = MemLock(text);
+	size = (word) (strlen(s) + 1);
+	srsBlock = AllocSearchReplaceStructBlock(oself, size, 0);
+	srs = MemLock(srsBlock);
+	srs->replaceSize = size;
+	memcpy((byte *) srs + sizeof(SearchReplaceStruct) +
+	       sizeof(templateWizardSearchString), s, size);
+	MemUnlock(srsBlock);
+	MemUnlock(text);
+	RecordAndSendToAppTarget(oself,
+			@record null::MSG_REPLACE_CURRENT(srsBlock));
+    }
+
+    @call oself::MSG_WRITE_TEMPLATE_WIZARD_FIND_NEXT_TAG();
+}
+
+/*
+ * WriteTemplateWizardTagNotFound: no more tags: the dialog closed and
+ * the windows suspended earlier updated again
+ */
+@extern method WriteTemplateWizardClass, MSG_WRITE_TEMPLATE_WIZARD_TAG_NOT_FOUND
+{
+    WindowHandle win;
+
+    (void) pself;
+    (void) @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    win = @call WritePrimary::MSG_VIS_QUERY_WINDOW();
+    WriteUnSuspendWindowTree(win);
+}
+
+/*
+ * WriteTemplateWizardInteractionCommand: once dismissed, off the active
+ * list, the picture freed, input accepted again (if replacing) and the
+ * dialog destroyed (once)
+ */
+@extern method WriteTemplateWizardClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    Boolean ret = @callsuper();
+
+    if (command != IC_DISMISS)
+	return ret;
+
+    RemoveFromActiveList(oself);
+    @call WIZ_OBJ(oself, @TemplateWizardDocumentImage)::
+		MSG_WRITE_TEMPLATE_IMAGE_CLOSE_IMAGE_FILE();
+
+    pself = ObjDerefGen(oself);
+    if (pself->WTWI_state & WTWS_REPLACING)
+	@call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+
+    pself = ObjDerefGen(oself);
+    if (!(pself->WTWI_state & WTWS_DESTROYING)) {
+	pself->WTWI_state = (pself->WTWI_state & WTWS_DETACHING) |
+			    WTWS_DESTROYING;
+	ret = @call oself::MSG_GEN_DESTROY_AND_FREE_BLOCK();
+    }
+    return ret;
+}
+
+/*
+ * WriteTemplateWizardDetach: the application goes away: the dialog
+ * dismissed and the template closed, then the superclass acks
+ */
+@extern method WriteTemplateWizardClass, MSG_META_DETACH
+{
+    pself->WTWI_state |= WTWS_DETACHING;
+    RemoveFromActiveList(oself);
+    (void) @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @call oself::MSG_WRITE_TEMPLATE_WIZARD_CANCEL_AND_CLOSE();
+    @callsuper();
+}
+
+/*
+ * WriteTemplateWizardCancelAndClose: "Cancel": the template document
+ * closed, or the application left if it was the only document (the
+ * windows suspended meanwhile); the document updates the windows again
+ */
+@extern method WriteTemplateWizardClass,
+		MSG_WRITE_TEMPLATE_WIZARD_CANCEL_AND_CLOSE
+{
+    RemoveFromActiveList(oself);
+    pself = ObjDerefGen(oself);
+    if (pself->WTWI_state & WTWS_DETACHING)
+	return;
+
+    if (DetermineToCloseDocOrExitApp())
+	RecordAndSendToAppTarget(oself,
+		@record GenDocumentClass::MSG_GEN_DOCUMENT_CLOSE(0));
+    else {
+	WindowHandle win;
+
+	RecordAndSendToAppTarget(oself,
+		@record GenApplicationClass::MSG_META_QUIT());
+	win = @call WritePrimary::MSG_VIS_QUERY_WINDOW();
+	WriteSuspendWindowTree(win);
+    }
+    RecordAndSendToAppTarget(oself,
+	@record GenDocumentClass::MSG_WRITE_DOCUMENT_UNSUSPEND_WIN_UPDATE());
+}
+
+/*
+ * WriteTemplateWizardUndo: "Previous Step": the previous tag searched
+ * for (unlike GeoDraw's, the asm does not keep the current entry)
+ */
+@extern method WriteTemplateWizardClass, MSG_WRITE_TEMPLATE_WIZARD_UNDO
+{
+    if (pself->WTWI_state & WTWS_REPLACING)
+	return;
+
+    pself->WTWI_state &= ~WTWS_FINISHED;
+    pself->WTWI_state |= WTWS_SEARCHING;
+    pself->WTWI_tagNum--;
+    SearchTag(oself, SO_BACKWARD_SEARCH);
+}
+
+/*
+ * WriteTemplateWizardDateSelected: the date of today in the chosen
+ * format into the field text (cleared for "other")
+ */
+@extern method WriteTemplateWizardClass, MSG_WRITE_TEMPLATE_WIZARD_DATE_SELECTED
+{
+    char dateTimeBuffer[DATE_TIME_BUFFER_SIZE];
+    TimerDateAndTime now;
+    optr text = WIZ_OBJ(oself, @TemplateWizardFieldText);
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    @call text::MSG_VIS_TEXT_DELETE_ALL();
+    if (selection >= DTF_END_DATE_FORMATS)
+	return;
+    TimerGetDateAndTime(&now);
+    LocalFormatDateTime(dateTimeBuffer, (DateTimeFormat) selection, &now);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(dateTimeBuffer, 0);
+}
+
+/*
+ * WriteTemplateWizardFieldTextStatus: a date changed by the user selects
+ * the "other" item
+ */
+@extern method WriteTemplateWizardClass,
+		MSG_WRITE_TEMPLATE_WIZARD_FIELD_TEXT_STATUS
+{
+    if (!(stateFlags & GTSF_MODIFIED) ||
+	pself->WTWI_dataType != WTWDT_DATE)
+	return;
+    @call WIZ_OBJ(oself, @TemplateWizardDateGroup)::
+		MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(DTF_END_DATE_FORMATS,
+							FALSE);
+}
+
+/*
+ * WriteTemplateWizardParseTags: the found text (freed here).  While
+ * replacing: the tag replaced.  Else the dialog is
+ * set up for the tag: the field text single line and empty (or with the
+ * entry made before), "Next Step", "Previous Step" enabled after the
+ * first tag, then each "/xx" of the text processed and the dialog shown.
+ */
+@extern method WriteTemplateWizardClass, MSG_WRITE_TEMPLATE_WIZARD_PARSE_TAGS
+{
+    const char *p;
+    optr text = WIZ_OBJ(oself, @TemplateWizardFieldText);
+    optr next = WIZ_OBJ(oself, @TemplateWizardNextTrigger);
+    ChunkHandle hack;
+    ReplacementTextItem *rti;
+
+    if (!(pself->WTWI_state & WTWS_SEARCHING)) {
+	MemFree(tags);
+	return;
+    }
+
+    /* (no check for an empty search result here: when no more tag is
+     * found, the search's reply message, TAG_NOT_FOUND, ends it) */
+    pself->WTWI_state &= ~WTWS_SEARCHING;
+    pself->WTWI_dataType = WTWDT_TEXT;
+
+    if (pself->WTWI_state & WTWS_REPLACING) {
+	MemFree(tags);
+	@call oself::MSG_WRITE_TEMPLATE_WIZARD_REPLACE_TAG();
+	return;
+    }
+
+    /* the UI group not usable meanwhile (less flashing) */
+    @call WIZ_OBJ(oself, @TemplateWizardUIGroup)::
+		MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @call WIZ_OBJ(oself, @TemplateWizardDateGroup)::
+		MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @call text::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @call text::MSG_VIS_TEXT_DELETE_ALL();
+    ObjVarDeleteData(text, HINT_FIXED_SIZE);
+    @call text::MSG_GEN_TEXT_SET_ATTRS(GTA_SINGLE_LINE_TEXT,
+				       GTA_INIT_SCROLLING);
+
+    /* "Next Step" (the glyph has the text and bitmap moniker) */
+    hack = @call WIZ_OBJ(oself, @WizardHackGlyph)::MSG_GEN_GET_VIS_MONIKER();
+    if (@call next::MSG_GEN_GET_VIS_MONIKER() != hack)
+	@call next::MSG_GEN_USE_VIS_MONIKER(hack, VUM_MANUAL);
+
+    pself = ObjDerefGen(oself);
+    if ((sword) pself->WTWI_tagNum <= 0)
+	@call WIZ_OBJ(oself, @TemplateWizardPrevTrigger)::
+		MSG_GEN_SET_NOT_ENABLED(VUM_MANUAL);
+    else
+	@call WIZ_OBJ(oself, @TemplateWizardPrevTrigger)::
+		MSG_GEN_SET_ENABLED(VUM_MANUAL);
+
+    /* the entry made before, if any */
+    pself = ObjDerefGen(oself);
+    rti = ReplacementElement(oself, pself->WTWI_tagNum);
+    if (rti)
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_BLOCK(rti->RTI_dataBlock, 0);
+
+    /* the tags */
+    p = MemLock(tags);
+    for (;;) {
+	char c = *p++;
+
+	if (c == C_NULL)
+	    break;
+	if (c != C_SLASH)
+	    continue;
+	if (p[0] == 'i' && p[1] == 'm')
+	    ProcessImageTag(oself, &p);
+	else if (p[0] == 'd' && p[1] == 'e')
+	    ProcessDescriptionTextTag(oself, &p);
+	else if (p[0] == 'f' && p[1] == 'n')
+	    ProcessFieldTextTag(oself, &p);
+	else if (p[0] == 'n' && p[1] == 'f')
+	    ProcessNoFieldTextTag(oself, &p);
+	else if (p[0] == 'f' && p[1] == 'w')
+	    ProcessFieldTextWidthTag(oself, &p);
+	else if (p[0] == 'f' && p[1] == 'h')
+	    ProcessFieldTextHeightTag(oself, &p);
+	else if (p[0] == 'd' && p[1] == 'a')
+	    ProcessDateTag(oself, &p);
+	else if (p[0] == 't' && p[1] == 'i')
+	    ProcessTitleTag(oself, &p);
+	else if (p[0] == 'u' && p[1] == 'n')
+	    ProcessUserInfoTag(oself, &p, WTWDT_USER_NAME, userinfoNameKey);
+	else if (p[0] == 'u' && p[1] == 'a')
+	    ProcessUserInfoTag(oself, &p, WTWDT_USER_ADDRESS,
+			       userinfoAddressKey);
+	else if (p[0] == 'u' && p[1] == 'p')
+	    ProcessUserInfoTag(oself, &p, WTWDT_USER_PHONE,
+			       userinfoPhoneKey);
+	else if (p[0] == 'u' && p[1] == 'e')
+	    ProcessUserInfoTag(oself, &p, WTWDT_USER_EMAIL,
+			       userinfoEmailKey);
+	else if (p[0] == 'f' && p[1] == 'i')
+	    ProcessFinishTag(oself, &p);
+	/* (an unknown tag is skipped) */
+    }
+    MemFree(tags);
+
+    @call WIZ_OBJ(oself, @TemplateWizardUIGroup)::
+		MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @call oself::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* WriteTemplateWizardVisDraw: the dark blue band under the header */
+@extern method WriteTemplateWizardClass, MSG_VIS_DRAW
+{
+    Rectangle r;
+
+    (void) pself;
+    (void) drawFlags;
+    GrSetAreaColor(gstate, CF_RGB, 26, 26, 114);
+    VisGetBounds(oself, &r);
+    GrFillRect(gstate, r.R_left, r.R_top, r.R_right,
+	       81 + 5);			/* height of bitmap + border */
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteTemplateImageClass
+ ***********************************************************************/
+
+/*
+ * WriteTemplateImageSetImagePath: where the pictures are.  Port32: the
+ * path copied up to its null (the asm copied a whole PathName).
+ */
+@extern method WriteTemplateImageClass, MSG_WRITE_TEMPLATE_IMAGE_SET_IMAGE_PATH
+{
+    pself->WTI_pathDisk = disk;
+    strncpy(pself->WTI_pathBuffer, path, sizeof(PathName) - 1);
+    pself->WTI_pathBuffer[sizeof(PathName) - 1] = C_NULL;
+}
+
+/*
+ * WriteTemplateImageOpenImageFile: the GIF file (in the image path) made
+ * the picture; the glyph redrawn, or resized if the size changed
+ */
+@extern method WriteTemplateImageClass,
+		MSG_WRITE_TEMPLATE_IMAGE_OPEN_IMAGE_FILE
+{
+    FileHandle fh;
+    optr bitmap;
+
+    FilePushDir();
+    FileSetCurrentPath(pself->WTI_pathDisk, pself->WTI_pathBuffer);
+    @call oself::MSG_WRITE_TEMPLATE_IMAGE_CLOSE_IMAGE_FILE();
+
+    fh = FileOpen(fileName, FILE_ACCESS_R | FILE_DENY_W);
+    if (fh) {
+	if (!ConvertGifToBitmap(fh, &bitmap)) {
+	    MemHandle mh;
+	    const Bitmap *b;
+	    word width, height;
+	    SizeAsDWord size;
+
+	    b = (const Bitmap *) ((byte *) VMLock(OptrToHandle(bitmap),
+					(VMBlockHandle) OptrToChunk(bitmap),
+					&mh) + sizeof(HugeArrayDirectory));
+	    width = b->B_width;
+	    height = b->B_height;
+	    VMUnlock(mh);
+
+	    pself = ObjDerefGen(oself);
+	    pself->WTI_bitmap = bitmap;
+	    pself->WTI_bitmapSize.P_x = width;
+	    pself->WTI_bitmapSize.P_y = height;
+
+	    size = @call oself::MSG_VIS_GET_SIZE();
+	    if (DWORD_WIDTH(size) == width && DWORD_HEIGHT(size) == height)
+		@call oself::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+	    else {
+		@call oself::MSG_VIS_MARK_INVALID(
+			VOF_GEOMETRY_INVALID | VOF_IMAGE_INVALID, VUM_MANUAL);
+		(void) @call oself::MSG_VIS_VUP_UPDATE_WIN_GROUP(
+			VUM_DELAYED_VIA_APP_QUEUE);
+	    }
+	}
+	FileClose(fh, FALSE);
+    }
+    FilePopDir();
+}
+
+/* WriteTemplateImageCloseImageFile: the picture freed */
+@extern method WriteTemplateImageClass,
+		MSG_WRITE_TEMPLATE_IMAGE_CLOSE_IMAGE_FILE
+{
+    optr bitmap = pself->WTI_bitmap;
+
+    pself->WTI_bitmap = 0;
+    if (OptrToHandle(bitmap))
+	VMFreeVMChain(OptrToHandle(bitmap),
+		VMCHAIN_MAKE_FROM_VM_BLOCK((VMBlockHandle)
+					   OptrToChunk(bitmap)));
+}
+
+/* WriteTemplateImageRecalcSize: the size of the picture */
+@extern method WriteTemplateImageClass, MSG_VIS_RECALC_SIZE
+{
+    (void) width;
+    (void) height;
+    return MAKE_SIZE_DWORD(pself->WTI_bitmapSize.P_x,
+			   pself->WTI_bitmapSize.P_y);
+}
+
+/* WriteTemplateImageVisDraw: the picture (thumbnail) */
+@extern method WriteTemplateImageClass, MSG_VIS_DRAW
+{
+    optr bitmap = pself->WTI_bitmap;
+    Rectangle r;
+
+    (void) drawFlags;
+    if (!OptrToHandle(bitmap))
+	return;
+    VisGetBounds(oself, &r);
+    GrDrawHugeBitmap(gstate, r.R_left, r.R_top, OptrToHandle(bitmap),
+		     (VMBlockHandle) OptrToChunk(bitmap));
+}
+
+/***********************************************************************
+ *		WriteTemplateFieldTextClass
+ ***********************************************************************/
+
+/*
+ * WriteTemplateFieldTextSetModifiedState: marked modified, the wizard is
+ * told the text state
+ */
+@extern method WriteTemplateFieldTextClass, MSG_GEN_TEXT_SET_MODIFIED_STATE
+{
+    @callsuper();
+    if (!modifiedState)
+	return;
+    pself = ObjDerefGen(oself);
+    @call WIZ_OBJ(oself, @TemplateWizardDialog)::
+		MSG_WRITE_TEMPLATE_WIZARD_FIELD_TEXT_STATUS(
+			pself->GTXI_stateFlags);
+}

@@ -1,0 +1,402 @@
+/*
+ * documentBody.goc -- after documentBody.asm: WriteGrObjBodyClass and
+ * WriteMasterPageGrObjBodyClass, the bodies of the document and its
+ * master pages: upward queries for the document when the body is not
+ * in the vis tree, the wrap notifications, the grid and guides, search
+ * and spell, and passing messages to the text objects.  The bodies are
+ * in the document's VM file (BodyRulerTempUI, MasterPageTempUI copies)
+ * and run on the process thread.  Port32/ABI.md 13bt (GeoDraw, the
+ * model).
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the body's draw order list (GBI_drawComp, GOI_drawLink) for
+ * ObjCompProcessChildren, as the grobj library walks it
+ * (Library/GrObj/Body/bodyProcessChildren.goc); the body's master part
+ * is at the place of GrObj_offset */
+#define BODY_MASTER_OFFSET	word_offsetof(GrObjBase, GrObj_offset)
+#define BODY_DRAW_COMP		word_offsetof(GrObjBodyInstance, GBI_drawComp)
+#define GROBJ_DRAW_LINK		word_offsetof(GrObjInstance, GOI_drawLink)
+
+/* a classed event's class (ObjGetMessageInfo's destination) / a class as
+ * the destination of a classed event */
+#define EVENT_CLASS(dest)	((ClassStruct *) (uintptr_t) (dest))
+#define CLASS_DEST(cls)		((optr) (uintptr_t) (cls))
+
+/* the class of the classed event (NULL: none) */
+static ClassStruct *
+EventClass(EventHandle event)
+{
+    optr dest;
+
+    (void) ObjGetMessageInfo(event, &dest);
+    return EVENT_CLASS(dest);
+}
+
+/***********************************************************************
+ *		DocCommon
+ ***********************************************************************/
+
+/*
+ * WriteGrObjBodyVupCallObjectOfClass: a body that is not in the vis tree
+ * (no parent: the document is not on screen) helps an event for
+ * GenDocumentClass along: the document of the body's VM file, found by
+ * the document group, gets it.  Else the superclass.
+ */
+@extern method WriteGrObjBodyClass, MSG_VIS_VUP_CALL_OBJECT_OF_CLASS
+{
+    if (!OptrToHandle(pself->VI_link.LP_next) &&
+	EventClass(event) == (ClassStruct *) &GenDocumentClass)
+    {
+	FileHandle file = (FileHandle) MemGetInfo(OptrToHandle(oself),
+					MGIT_OWNER_OR_VM_FILE_HANDLE);
+	optr doc = @call WriteDocumentGroup::
+				MSG_GEN_DOCUMENT_GROUP_GET_DOC_BY_FILE(file);
+
+	@call doc::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+	return;
+    }
+    @callsuper();
+}
+
+/* SendUpToDocument: event (recorded for GenDocumentClass) up to the
+ * document */
+static void
+SendUpToDocument(optr oself, EventHandle event)
+{
+    @call oself::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+}
+
+/*
+ * WriteGrObjBodyNotification: unless the notifications are suspended
+ * (suspendNotification), a wrap change of a grobj goes up to the
+ * document with the master page's VM block (0 for the main body); the
+ * body now has a wrap area.  Returns the type, as the asm left bp.
+ */
+@extern method WriteGrObjBodyClass, MSG_GROBJ_ACTION_NOTIFICATION
+{
+    word masterPage = 0;
+    EventHandle event;
+
+    if (suspendNotification)
+	return type;
+    if (ObjIsObjectInClass(oself, (ClassStruct *)
+			   &WriteMasterPageGrObjBodyClass))
+    {
+	VMFileHandle file;
+
+	masterPage = VMMemBlockToVMBlock(OptrToHandle(oself), &file);
+    }
+    if (type == GOANT_PRE_WRAP_CHANGE)
+	event = @record GenDocumentClass::
+		MSG_WRITE_DOCUMENT_GROBJ_PRE_WRAP_NOTIFICATION(grobjOD,
+							       masterPage);
+    else if (type == GOANT_WRAP_CHANGED)
+	event = @record GenDocumentClass::
+		MSG_WRITE_DOCUMENT_GROBJ_WRAP_NOTIFICATION(grobjOD,
+							   masterPage);
+    else
+	return type;
+    pself->WGOBI_flags |= WGOBF_WRAP_AREA_NON_NULL;
+    SendUpToDocument(oself, event);
+    return type;
+}
+
+/* WriteGrObjBodySetDocBounds: nothing (the document sets the bounds) */
+@extern method WriteGrObjBodyClass, MSG_VIS_LAYER_SET_DOC_BOUNDS
+{
+    (void) oself;
+    (void) pself;
+    (void) bottom;
+    (void) right;
+    (void) top;
+    (void) left;
+}
+
+/*
+ * WriteMasterPageGrObjBodyVupCallObjectOfClass: an event for
+ * GenDocumentClass goes through the main body (MainBody of the block
+ * WMPGOBI_mainGrobjBody of the same VM file); others to the superclass
+ */
+@extern method WriteMasterPageGrObjBodyClass,
+	MSG_VIS_VUP_CALL_OBJECT_OF_CLASS
+{
+    if (EventClass(event) == (ClassStruct *) &GenDocumentClass) {
+	VMFileHandle file = (VMFileHandle) MemGetInfo(OptrToHandle(oself),
+					MGIT_OWNER_OR_VM_FILE_HANDLE);
+	MemHandle mem = VMVMBlockToMemBlock(file,
+					    pself->WMPGOBI_mainGrobjBody);
+
+	@call ConstructOptr(mem, OptrToChunk(@MainBody))::
+				MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DocDrawScroll
+ ***********************************************************************/
+
+/*
+ * MessageToBodysRuler: event (recorded) to the ruler of the body's
+ * content: the master page content's ruler or the document's
+ */
+static void
+MessageToBodysRuler(optr oself, EventHandle event)
+{
+    optr content = VisFindParent(oself);
+
+    if (ObjIsObjectInClass(content, (ClassStruct *)
+			   &WriteMasterPageContentClass))
+	MessageToMPRuler(content, event);
+    else
+	MessageToRuler(content, event);
+}
+
+/*
+ * WriteGrObjBodyDraw: on screen the grid (light blue) and the guides
+ * (light red) first, with a 50% inverse line mask and the closest
+ * colors; then the superclass draws the objects
+ */
+@extern method WriteGrObjBodyClass, MSG_VIS_DRAW
+{
+    (void) pself;
+    if (!(drawFlags & DF_PRINT)) {
+	word colorMap;
+
+	GrSetLineMaskSys(gstate, SDM_50 | SDM_INVERSE);
+	GrSetLineColor(gstate, CF_INDEX, C_LIGHT_BLUE, 0, 0);
+	colorMap = GrGetLineColorMap(gstate);
+	GrSetLineColorMap(gstate, CMT_CLOSEST);
+	MessageToBodysRuler(oself,
+		@record VisRulerClass::MSG_VIS_RULER_DRAW_GRID(gstate));
+	GrSetLineColor(gstate, CF_INDEX, C_LIGHT_RED, 0, 0);
+	MessageToBodysRuler(oself,
+		@record VisRulerClass::MSG_VIS_RULER_DRAW_GUIDES(gstate));
+	GrSetLineColorMap(gstate, colorMap);
+	GrSetLineMaskSys(gstate, SDM_100);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DocPageCreDest
+ ***********************************************************************/
+
+/* WriteGrObjBodyGetFlags */
+@extern method WriteGrObjBodyClass, MSG_WRITE_GROBJ_BODY_GET_FLAGS
+{
+    (void) oself;
+    return pself->WGOBI_flags;
+}
+
+/*
+ * GraphicsInSpaceCallback: TRUE (stop) if the grobj, not a flow region,
+ * overlaps the vertical space of params (unsigned compares, as the
+ * asm's)
+ */
+static Boolean
+GraphicsInSpaceChild(optr child,
+		     const WriteGrObjBodyGraphicsInSpaceParams *params)
+{
+    RectDWord bounds;
+
+    /* the classes not looked for (the asm's ignoreClassTable) */
+    if (ObjIsObjectInClass(child, (ClassStruct *) &FlowRegionClass))
+	return FALSE;
+    @call child::MSG_GO_GET_DW_PARENT_BOUNDS(&bounds);
+    if (params->WGBGISP_position >= (dword) bounds.RD_bottom)
+	return FALSE;
+    if (params->WGBGISP_position + params->WGBGISP_size <=
+	(dword) bounds.RD_top)
+	return FALSE;
+    return TRUE;
+}
+
+/* (the Port32 kernel does not lock the child's block around the
+ * callback as the asm's did; the callbacks here do, as the grobj
+ * library's GrObjLockedChildCB) */
+static Boolean _pascal
+GraphicsInSpaceCallback(optr parent, optr child, void *cbData)
+{
+    MemHandle block = OptrToHandle(child);
+    Boolean stop;
+
+    (void) parent;
+    ObjLockObjBlock(block);
+    stop = GraphicsInSpaceChild(child, cbData);
+    MemUnlock(block);
+    return stop;
+}
+
+/* WriteGrObjBodyGraphicsInSpace: TRUE if a grobj (other than a flow
+ * region) is in the space */
+@extern method WriteGrObjBodyClass, MSG_WRITE_GROBJ_BODY_GRAPHICS_IN_SPACE
+{
+    (void) pself;
+    return ObjCompProcessChildren(oself, NullOptr,
+				  OCCT_SAVE_PARAMS_DONT_TEST_ABORT, params,
+				  BODY_MASTER_OFFSET, BODY_DRAW_COMP,
+				  GROBJ_DRAW_LINK, GraphicsInSpaceCallback);
+}
+
+/***********************************************************************
+ *		DocSTUFF
+ ***********************************************************************/
+
+/*
+ * WriteGrObjBodyGetObjectForSearchSpell: relayed (by the document), the
+ * superclass without the flag; else the document takes care of it.  The
+ * asm sent it up (SendUpToDocument) and returned the registers the
+ * document left; a dispatched classed event has no reply in Port32, so
+ * the document of the body's VM file (where the upward call ends) is
+ * called directly.
+ */
+@extern method WriteGrObjBodyClass, MSG_META_GET_OBJECT_FOR_SEARCH_SPELL
+{
+    FileHandle file;
+    optr doc;
+
+    (void) pself;
+    if (option & GSSOP_RELAYED_FLAG) {
+	option &= ~GSSOP_RELAYED_FLAG;
+	return @callsuper();
+    }
+    file = (FileHandle) MemGetInfo(OptrToHandle(oself),
+				   MGIT_OWNER_OR_VM_FILE_HANDLE);
+    doc = @call WriteDocumentGroup::MSG_GEN_DOCUMENT_GROUP_GET_DOC_BY_FILE(
+								file);
+    return @call doc::MSG_META_GET_OBJECT_FOR_SEARCH_SPELL(option,
+							     curObject);
+}
+
+/* WriteGrObjMasterPageBodyDisplayObjectForSearchSpell: the document
+ * opens this master page */
+@extern method WriteMasterPageGrObjBodyClass,
+	MSG_META_DISPLAY_OBJECT_FOR_SEARCH_SPELL
+{
+    (void) pself;
+    SendUpToDocument(oself, @record GenDocumentClass::
+		     MSG_WRITE_DOCUMENT_OPEN_MASTER_PAGE(
+						OptrToHandle(oself)));
+}
+
+/* WriteGrObjBodyDisplayObjectForSearchSpell: the main body is made the
+ * editable content */
+@extern method WriteGrObjBodyClass, MSG_META_DISPLAY_OBJECT_FOR_SEARCH_SPELL
+{
+    (void) pself;
+    MakeContentEditable(oself);
+}
+
+/*
+ * WriteGrObjBodyClassAbortSearchSpellMessage: a search or spell message
+ * the body has no text for goes to the target article instead, except
+ * the replace messages (the superclass)
+ */
+@extern method WriteGrObjBodyClass, MSG_GB_ABORT_SEARCH_SPELL_MESSAGE
+{
+    /* (grobj.goh types the event as a Message; the grobj library casts
+     * it back the same way) */
+    EventHandle event = (EventHandle) abortMessage;
+    optr dest;
+    Message msg = ObjGetMessageInfo(event, &dest);
+
+    (void) pself;
+    if (msg == MSG_REPLACE_CURRENT ||
+	msg == MSG_REPLACE_ALL_OCCURRENCES_IN_SELECTION)
+    {
+	@callsuper();
+	return;
+    }
+    MessageSetDestination(event, CLASS_DEST(&WriteArticleClass));
+    @call GeodeGetAppObject(0)::MSG_META_SEND_CLASSED_EVENT(event,
+						(TravelOption) TO_TARGET);
+}
+
+/*
+ * MakeContentEditable: obj gets the focus and the target, then its
+ * display (upward, GenDisplayClass) gets them too and comes to the top
+ */
+void
+MakeContentEditable(optr obj)
+{
+    EventHandle event;
+
+    @call obj::MSG_META_GRAB_FOCUS_EXCL();
+    @call obj::MSG_META_GRAB_TARGET_EXCL();
+    event = @record GenDisplayClass::MSG_META_GRAB_FOCUS_EXCL();
+    @call obj::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+    event = @record GenDisplayClass::MSG_META_GRAB_TARGET_EXCL();
+    @call obj::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+    event = @record GenDisplayClass::MSG_GEN_BRING_TO_TOP();
+    @call obj::MSG_VIS_VUP_CALL_OBJECT_OF_CLASS(event);
+}
+
+/* WriteMasterPageGrObjBodySuspend: the superclass, then the document
+ * counts the suspension */
+@extern method WriteMasterPageGrObjBodyClass, MSG_META_SUSPEND
+{
+    (void) pself;
+    @callsuper();
+    SendUpToDocument(oself, @record GenDocumentClass::
+		     MSG_WRITE_DOCUMENT_MP_BODY_SUSPEND());
+}
+
+/* WriteMasterPageGrObjBodyUnsuspend: the document first, then the
+ * superclass */
+@extern method WriteMasterPageGrObjBodyClass, MSG_META_UNSUSPEND
+{
+    (void) pself;
+    SendUpToDocument(oself, @record GenDocumentClass::
+		     MSG_WRITE_DOCUMENT_MP_BODY_UNSUSPEND());
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DocMerge
+ ***********************************************************************/
+
+/* BodyToAllTOCallback: the event to the ward of each text guardian
+ * (dispatched, not freed) */
+static Boolean _pascal
+BodyToAllTOCallback(optr parent, optr child, void *cbData)
+{
+    EventHandle event = *(EventHandle *) cbData;
+    MemHandle block = OptrToHandle(child);
+    optr ward;
+
+    (void) parent;
+    ObjLockObjBlock(block);
+    if (ObjIsObjectInClass(child, (ClassStruct *) &TextGuardianClass)) {
+	ward = @call child::MSG_GOVG_GET_VIS_WARD_OD();
+	MessageSetDestination(event, ward);
+	(void) CMessageDispatchP(event, MF_DISPATCH_DONT_FREE, NULL, 0);
+    }
+    MemUnlock(block);
+    return FALSE;
+}
+
+/*
+ * WriteGrObjBodySendToAllTextObjects: msg (no arguments) to the text
+ * object of every text grobj.  The asm got the caller's recorded event
+ * (bp) and did not free it; writeInt.goh passes the message number
+ * (documentMerge.goc sends MSG_META_SUSPEND/UNSUSPEND), so the event is
+ * recorded and freed here.
+ */
+@extern method WriteGrObjBodyClass,
+	MSG_WRITE_GROBJ_BODY_SEND_TO_ALL_TEXT_OBJECTS
+{
+    EventHandle event;
+
+    (void) pself;
+    event = @record {MSG_META_SUSPEND} NullOptr::msg();
+    (void) ObjCompProcessChildren(oself, NullOptr,
+				  OCCT_SAVE_PARAMS_DONT_TEST_ABORT, &event,
+				  BODY_MASTER_OFFSET, BODY_DRAW_COMP,
+				  GROBJ_DRAW_LINK, BodyToAllTOCallback);
+    ObjFreeMessage(event);
+}

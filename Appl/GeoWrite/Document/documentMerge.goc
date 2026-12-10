@@ -1,0 +1,482 @@
+/*
+ * documentMerge.goc -- after documentMerge.asm: merging the document
+ * with data records (the scrap, documentMergeScrap.goc), page by page
+ * while printing.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * The routines share the locals of MSG_WRITE_DOCUMENT_CONTINUE_PRINTING
+ * (WritePrintLocals, writeInt.goh; the asm's ".enter inherit").  Each
+ * record is merged by a replace-all of every field name (between the
+ * MergeReplacePrefixString and MergeReplaceSuffixString) by the record's
+ * data, in an undo chain of its own which RevertToOriginalDocument plays
+ * back after the pages are printed.  The GPC search wrap reset
+ * (MSG_WRITE_DOCUMENT_CLEAR_SEARCH_WRAP_CHECK) has no C.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the section array of the map block (MapBlockTemp, documentData.goc) */
+@extern chunk SectionArray;
+
+/***********************************************************************
+ *		Small helpers
+ ***********************************************************************/
+
+/* the process (the undo messages go to it; it runs the document: the
+ * asm's MF_CALL is a direct call) */
+static optr ProcessOptr(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+/* GetNullTermStringChunkSize: the size of the string of a chunk without
+ * its null (the chunk's block locked) */
+static word GetNullTermStringChunkSize(optr chunk)
+{
+    return LMemGetChunkSize(chunk) - sizeof(char);
+}
+
+/***********************************************************************
+ *		SetupMergeFeedbackString
+ ***********************************************************************
+ * MergeFeedbackString into WPL_mergeFeedbackBuffer, without its number
+ * part: WPL_mergeFeedbackNumberBase where the number goes.
+ */
+static void SetupMergeFeedbackString(WritePrintLocals *locals)
+{
+    word size;
+
+    MemLock(OptrToHandle(@MergeFeedbackString));
+    size = LMemGetChunkSize(@MergeFeedbackString);
+#if ERROR_CHECK
+    /* make sure the string isn't too large */
+    if (size >= MAX_MERGE_FEEDBACK_STRING_SIZE)
+	FatalError(GEOWRITE_ERROR);
+#endif
+    /* account for the null at the end: the string ends with room for the
+     * number and its null */
+    size -= (UHTA_NULL_TERM_BUFFER_SIZE) + 1;
+    locals->WPL_mergeFeedbackNumberBase = size;
+    memcpy(locals->WPL_mergeFeedbackBuffer, LMemDeref(@MergeFeedbackString),
+	   size);
+    MemUnlock(OptrToHandle(@MergeFeedbackString));
+}
+
+/***********************************************************************
+ *		ComputeSearchStringSize
+ ***********************************************************************
+ * The size of the search string of a field name of size bytes: the name
+ * between the prefix and the suffix (no null).
+ */
+static word ComputeSearchStringSize(word size)
+{
+    word prefix, suffix;
+
+    MemLock(OptrToHandle(@MergeReplacePrefixString));
+    prefix = GetNullTermStringChunkSize(@MergeReplacePrefixString);
+    suffix = GetNullTermStringChunkSize(@MergeReplaceSuffixString);
+    MemUnlock(OptrToHandle(@MergeReplacePrefixString));
+    return size + prefix + suffix;
+}
+
+/***********************************************************************
+ *		InsertMergeChunk, InsertMergePrefixString,
+ *		InsertMergeSuffixString
+ ***********************************************************************
+ * The string of a chunk of StringsUI (without its null) to dest;
+ * returns the place after it.
+ */
+static char *InsertMergeChunk(optr chunk, char *dest)
+{
+    word size;
+
+    MemLock(OptrToHandle(chunk));
+    size = GetNullTermStringChunkSize(chunk);
+    memcpy(dest, LMemDeref(chunk), size);
+    MemUnlock(OptrToHandle(chunk));
+    return dest + size;
+}
+
+static char *InsertMergePrefixString(char *dest)
+{
+    return InsertMergeChunk(@MergeReplacePrefixString, dest);
+}
+
+static char *InsertMergeSuffixString(char *dest)
+{
+    return InsertMergeChunk(@MergeReplaceSuffixString, dest);
+}
+
+/***********************************************************************
+ *		LockFieldName, ReleaseFieldName
+ ***********************************************************************
+ * The next field name locked (TRUE on an error, told the user), *name
+ * it, *size its size without a null; the scrap on to the next field.
+ */
+static Boolean LockFieldName(WritePrintLocals *locals, void **name,
+			     word *size)
+{
+    if (MergeScrapLockFieldEntry(locals, name, size)) {
+	DisplayError(@ExpectedFieldMessage);
+	return TRUE;
+    }
+    MergeScrapNextField(locals);
+    return FALSE;
+}
+
+static void ReleaseFieldName(WritePrintLocals *locals)
+{
+    MergeScrapUnlockFieldEntry(locals);
+}
+
+/***********************************************************************
+ *		BuildFieldNameList
+ ***********************************************************************
+ * A block with a chunk array of the search strings of the field names
+ * (prefix, name, suffix; variable sized, no null), the scrap then ready
+ * for the data.  TRUE on an error (told the user; the block freed), else
+ * *list the array.
+ */
+static Boolean BuildFieldNameList(WritePrintLocals *locals, optr *list)
+{
+    MemHandle block;
+    ChunkHandle array;
+    word count, nameSize;
+    void *name;
+    char *elem;
+
+    /* an lmem heap for the chunk array of variable sized elements */
+    block = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    MemLock(block);
+    array = ChunkArrayCreate(block, 0, 0, 0);
+
+    count = locals->WPL_ssmetaData.SSMDAS_scrapCols;
+    if (count == 0) {
+	/* no fields */
+	DisplayError(@NoFieldsMessage);
+	MemUnlock(block);
+	MemFree(block);
+	return TRUE;
+    }
+
+    do {
+	/* the next name, its search string appended to the array */
+	if (LockFieldName(locals, &name, &nameSize)) {
+	    MemUnlock(block);
+	    MemFree(block);
+	    return TRUE;
+	}
+	elem = ChunkArrayAppendHandles(block, array,
+				       ComputeSearchStringSize(nameSize));
+	elem = InsertMergePrefixString(elem);
+	memcpy(elem, name, nameSize);
+	InsertMergeSuffixString(elem + nameSize);
+	ReleaseFieldName(locals);
+    } while (--count);
+
+    /* no error: ready to merge the data */
+    MergeScrapResetForData(locals);
+
+    MemUnlock(block);
+    *list = ConstructOptr(block, array);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SetupContextForMergeUndo, RestoreContextAfterMergeUndo
+ ***********************************************************************
+ * The document's own undo context for the merge (WPL_oldUndoContext the
+ * one before, which the user's undo actions keep) and back.
+ */
+static void SetupContextForMergeUndo(optr doc, WritePrintLocals *locals)
+{
+    locals->WPL_oldUndoContext =
+	@call ProcessOptr()::MSG_GEN_PROCESS_UNDO_SET_CONTEXT((dword) doc);
+}
+
+static void RestoreContextAfterMergeUndo(WritePrintLocals *locals)
+{
+    (void) @call ProcessOptr()::
+	MSG_GEN_PROCESS_UNDO_SET_CONTEXT(locals->WPL_oldUndoContext);
+}
+
+/***********************************************************************
+ *		SetupForMerge
+ ***********************************************************************
+ * Ready to merge: the ssmeta library loaded, the scrap claimed, the
+ * number of records to merge (WPL_mergeCount, 1 for MT_ONE), the list of
+ * field names, the undo context and the feedback string.  TRUE on an
+ * error (told the user; the scrap and the library given back).
+ */
+Boolean SetupForMerge(optr doc, WritePrintLocals *locals)
+{
+    word count;
+
+    /* load the ssmeta library */
+    if (MergeScrapLoadLibrary(locals))
+	return TRUE;
+
+    /* claim the scrap */
+    if (MergeScrapInit(doc, locals)) {
+	/* the caller expects the library not loaded on an error */
+	MergeScrapUnloadLibrary(locals);
+	return TRUE;
+    }
+
+    /* the number of entries (the asm's carry of
+     * SSMetaGetNumberOfDataRecords: no rows at all) */
+    count = MergeScrapGetNumberOfEntries(locals);
+    if (locals->WPL_ssmetaData.SSMDAS_scrapRows == 0) {
+	DisplayError(@NoMergeDataMessage);
+	goto scrapError;
+    }
+    locals->WPL_mergeCount = count;
+
+    /* merging only one record */
+    if (locals->WPL_merging == MT_ONE)
+	locals->WPL_mergeCount = 1;
+
+    /* the field name list; the scrap pointer at the first record */
+    if (BuildFieldNameList(locals, &locals->WPL_fieldNameList))
+	goto scrapError;
+
+    SetupContextForMergeUndo(doc, locals);
+    SetupMergeFeedbackString(locals);
+    return FALSE;
+
+scrapError:
+    /* allow someone else to get at the scrap, the library freed */
+    MergeScrapFinish(doc, locals);
+    MergeScrapUnloadLibrary(locals);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SendToAllTextObjects, SuspendAllTextObjects,
+ *		UnsuspendAllTextObjects
+ ***********************************************************************
+ * msg (MSG_META_SUSPEND or MSG_META_UNSUSPEND, no arguments) to all
+ * articles and to the text objects of the main body and of all master
+ * page bodies.  The asm passed the bodies the recorded event (bp);
+ * MSG_WRITE_GROBJ_BODY_SEND_TO_ALL_TEXT_OBJECTS takes the message
+ * (writeInt.goh), the same for a message without arguments.
+ */
+static void SendToAllTextObjects(optr doc, Message msg)
+{
+    MapBlockHeader *map = LockMapBlock(doc);
+    MemHandle mapBlock = map->MBH_meta.LMBH_handle;
+    SectionArrayElement *section;
+    word numSections, i, j, size;
+
+    /* to all articles */
+    SendToAllArticles(doc, map, @record {MSG_META_SUSPEND} NullOptr::msg());
+
+    /* to the main body (on this thread: a direct call) */
+    @send ConstructOptr(WriteVMBlockToMemBlock(doc, map->MBH_grobjBlock),
+			OptrToChunk(@MainBody))::
+	MSG_WRITE_GROBJ_BODY_SEND_TO_ALL_TEXT_OBJECTS(msg);
+
+    /* to all master page bodies of all sections (SendToAllTOCallback) */
+    numSections = ChunkArrayGetCountHandles(mapBlock,
+					    OptrToChunk(@SectionArray));
+    for (i = 0; i < numSections; i++) {
+	section = SectionArrayEToP(map, i, &size);
+	for (j = 0; j < section->SAE_numMasterPages; j++)
+	    @send ConstructOptr(VMBlockToMemBlockRef(mapBlock,
+					section->SAE_masterPages[j]),
+				OptrToChunk(@MasterPageBody))::
+		MSG_WRITE_GROBJ_BODY_SEND_TO_ALL_TEXT_OBJECTS(msg);
+    }
+
+    WriteVMUnlock(map);
+}
+
+static void SuspendAllTextObjects(optr doc)
+{
+    SendToAllTextObjects(doc, MSG_META_SUSPEND);
+}
+
+static void UnsuspendAllTextObjects(optr doc)
+{
+    SendToAllTextObjects(doc, MSG_META_UNSUSPEND);
+}
+
+/***********************************************************************
+ *		StartUndoChain, EndUndoChain, NukeUndoability
+ ***********************************************************************
+ * The process's undo chain of a merge (MergeUndoString, the document
+ * the owner), its end (an empty chain flushed), all undo flushed.
+ */
+static void StartUndoChain(optr doc)
+{
+    @call ProcessOptr()::MSG_GEN_PROCESS_UNDO_START_CHAIN(@MergeUndoString,
+							  doc);
+}
+
+static void EndUndoChain(void)
+{
+    @call ProcessOptr()::MSG_GEN_PROCESS_UNDO_END_CHAIN(TRUE);
+}
+
+static void NukeUndoability(void)
+{
+    @call ProcessOptr()::MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
+}
+
+/***********************************************************************
+ *		CleanupAfterMerge
+ ***********************************************************************
+ * Done with the scrap, nothing left to undo, the user's undo context
+ * back, the library freed.  (The asm's carry was whatever its last
+ * routine left: FALSE.)
+ */
+Boolean CleanupAfterMerge(optr doc, WritePrintLocals *locals)
+{
+    MergeScrapFinish(doc, locals);
+    NukeUndoability();
+    RestoreContextAfterMergeUndo(locals);
+    MergeScrapUnloadLibrary(locals);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CreateSearchReplaceBlock
+ ***********************************************************************
+ * The block of MSG_REPLACE_ALL_OCCURRENCES: a SearchReplaceStruct (no
+ * wildcards, no reply object), the null terminated search string (size
+ * bytes) and replace string (replaceSize bytes, may be empty).
+ */
+static MemHandle CreateSearchReplaceBlock(const char *search, word size,
+					  const char *replace,
+					  word replaceSize)
+{
+    MemHandle block;
+    SearchReplaceStruct *srs;
+    char *p;
+
+    block = MemAlloc(sizeof(SearchReplaceStruct) + size + replaceSize +
+		     2 * sizeof(char), HF_SHARABLE | HF_SWAPABLE,
+		     HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+    srs = MemDeref(block);
+    srs->params = SO_NO_WILDCARDS;
+    srs->replyObject = NullOptr;
+
+    /* the search string (sizes count the null) */
+    p = (char *) (srs + 1);
+    memcpy(p, search, size);
+    p[size] = 0;
+    srs->searchSize = size + 1;
+
+    /* the replace string */
+    p += size + 1;
+    if (replaceSize)
+	memcpy(p, replace, replaceSize);
+    p[replaceSize] = 0;
+    srs->replaceSize = replaceSize + 1;
+
+    MemUnlock(block);
+    return block;
+}
+
+/***********************************************************************
+ *		ReplaceInAllObjects
+ ***********************************************************************
+ * A replace-all of the block's strings, through all text of the first
+ * article (from its beginning); the text object frees the block.
+ */
+static void ReplaceInAllObjects(optr doc, MemHandle block)
+{
+    EventHandle event;
+
+    /* (the asm's cx = -1: search all, from the beginning) */
+    event = @record NullOptr::MSG_REPLACE_ALL_OCCURRENCES(block, TRUE);
+    @call doc::MSG_WRITE_DOCUMENT_SEND_TO_FIRST_ARTICLE(event);
+}
+
+/***********************************************************************
+ *		PointAtSomethingSimilarToData
+ ***********************************************************************
+ * The data of the current field locked (*data, the returned size; 0 and
+ * nothing locked if there is none); the scrap on to the next field.
+ */
+static word PointAtSomethingSimilarToData(WritePrintLocals *locals,
+					  void **data)
+{
+    word size;
+
+    if (MergeScrapLockDataEntry(locals, data, &size))
+	size = 0;		/* the size of an empty string */
+    MergeScrapNextField(locals);
+    return size;
+}
+
+/***********************************************************************
+ *		SubstituteForFieldNames
+ ***********************************************************************
+ * Every field name in the document replaced by the current record's
+ * data (ReplaceFieldNameCallback for each element of the list), the
+ * text objects suspended, in an undo chain of its own.
+ */
+static void SubstituteForFieldNames(optr doc, WritePrintLocals *locals)
+{
+    MemHandle block = OptrToHandle(locals->WPL_fieldNameList);
+    word count, i, nameSize, dataSize;
+    const char *name;
+    void *data;
+
+    /* suspend the objects so they don't recalc for each replace */
+    SuspendAllTextObjects(doc);
+    StartUndoChain(doc);
+
+    MemLock(block);
+    count = ChunkArrayGetCount(locals->WPL_fieldNameList);
+    for (i = 0; i < count; i++) {
+	/* ReplaceFieldNameCallback: the search string and the data */
+	name = ChunkArrayElementToPtr(locals->WPL_fieldNameList, i,
+				      &nameSize);
+	data = NULL;
+	dataSize = PointAtSomethingSimilarToData(locals, &data);
+	ReplaceInAllObjects(doc,
+			    CreateSearchReplaceBlock(name, nameSize,
+						     data, dataSize));
+	/* (the text object frees the block).  The entry released if it
+	 * has a size: the asm tested the size, so data of size 0 stays
+	 * locked as there */
+	if (dataSize)
+	    MergeScrapUnlockDataEntry(locals);
+    }
+    MemUnlock(block);
+
+    EndUndoChain();
+    UnsuspendAllTextObjects(doc);
+}
+
+/***********************************************************************
+ *		MergeNextEntry
+ ***********************************************************************
+ * The next record merged into the document.  TRUE if there is no more
+ * to merge.
+ */
+Boolean MergeNextEntry(optr doc, WritePrintLocals *locals)
+{
+    if (locals->WPL_mergeCount == 0)
+	return TRUE;
+    locals->WPL_mergeCount--;		/* one less after this point */
+
+    SubstituteForFieldNames(doc, locals);
+    MergeScrapNextRecord(locals);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		RevertToOriginalDocument
+ ***********************************************************************
+ * The merge undone by playing back its undo chain (the asm once did a
+ * physical revert), the text objects suspended meanwhile.
+ */
+void RevertToOriginalDocument(optr doc, WritePrintLocals *locals)
+{
+    (void) locals;
+    SuspendAllTextObjects(doc);
+    @call ProcessOptr()::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+    UnsuspendAllTextObjects(doc);
+}

@@ -6792,8 +6792,12 @@ are left out), the constants, the variables and the routines.
     pane's own (in its window) when the application's active or
     implied window is the pane's (`MSG_VIS_CONTENT_TEST_IF_ACTIVE_OR_IMPLIED_WIN`
     returns TRUE, the carry, when it is not). `library.ui.boot` steps
-    438 to 440. Not yet: linked views, panning, ink, floating
-    scrollers.
+    438 to 440. A scroll of a view with links (`GVI_horizLink`,
+    `GVI_vertLink`) goes round them as `MSG_GEN_VIEW_SET_ORIGIN_LOW`,
+    the horizontal part along the vertical links, the vertical part
+    along the horizontal ones (`GenViewSendToLinksIfNeededDirection`;
+    GeoWrite's ruler views, `app.geowrite` step 9). Not yet: the scale
+    passed on to linked views, panning, ink, floating scrollers.
   - **The content** (`CComp/copenContent.goc`, `CSpec/cspecContent.goc`;
     `Internal/SpecUI/olContentClass.goh`): `OLBuildContent` makes a
     GenContent an `OLContentClass` (a VisContent whose visual parent is
@@ -11938,6 +11942,69 @@ so `CONVERT_LIB_PATH` is `convert.geo` in SP_SYSTEM there.
   when absent; these files are never in the repository).
   `app.geodraw` opens a converted 1.2 GeoDraw document
   (`CLIP_ART/OFFICE.000`) in GeoDraw, which converts its graphics.
+
+## 13by. GeoWrite (`Appl/GeoWrite`)
+
+The word processor (`write.geo`) in C beside the asm, as GeoDraw (13bt):
+one .goc per asm file the module managers include with local.mk's
+switches (`INDEX_NUMBERS`, `ENABLE_CALC_MARGINS_KEY`); none for
+`mainAbbrev`, `uiPrint`, `uiFixed`, `uiRowColumn` and `uiSuperIC`, which
+are built only under switches that are off (`_ABBREVIATED_PHRASE`,
+`_DWP`, `PZ_PCGEOS`, `_BATCH_RTF`). `uiWriteDC` is all `_SUPER_IMPEX`:
+its C file has only the class. No mailbox (no fax). `writeInt.goh` has
+the .def files, `writeProto.goh` the routines shared between files
+(their C conventions in its comments), `write32.gp` the parameters.
+
+- **Documents** stay DOS16: the map block, the section, article, flow
+  region and article region arrays and the GIF headers are packed to
+  their DOS16 sizes (`WRITE_PACKED`, checked with `GEOS_DOS16_SIZE`).
+  The map block and the element array templates of `documentData.asm`
+  and `documentData.ui` are written in C in `documentData.goc` (uic -g
+  cannot write the latter); their chunks keep the asm names, which the
+  other files take with `@extern chunk`. Master page numbers are plain
+  (the asm passed them doubled).
+- **uic / goc**: uic got `-H` (a resource's header type, goc's
+  `@header`: `MasterPageTempUI` has `MasterPageBlockHeader`, which the
+  asm wrote by hand), the two halves of VisLargeText's draft region
+  size, a dword optr written as a number, `UN_OPTR process` and
+  `word offset X, 0` vardata (an optr in asm order). goc writes `{0}`
+  for an instance array without a default (gcc only).
+- **Changes against the asm** (comments at each): registers the asm
+  left undefined are zero (the page size report's margins, the text
+  height notify, a context found nowhere); an unchecked free, a 16-bit
+  divide that would trap and loops over a missing element are guarded;
+  messages with pointers are `@call`ed (`MSG_GB_SET_BOUNDS`, the
+  section name, the 1.X text transfer, whose parameters the asm lost);
+  Change Page Setup asks the title page question once (the asm asked
+  first with leftover registers); `RecalculateSection` passes the
+  section to `SetMPDisplayName` (the asm passed a VM block).
+  Kept: the asm's "page == numPages" test in Delete Page, the
+  footer's string in Edit Master Page's question, the recalc trigger
+  not disabled with automatic recalculation, the 16-bit wrap frame
+  centre.
+- **Libraries**: VisText has its relocation handler (`VisTextReloc`:
+  a read object loses its gstate, timer, focus/target and pending
+  flags); `MSG_VIS_CLOSE` stops the cursor notification timer, ends a
+  selection and aborts a quick transfer as the asm; the ruler's region
+  offset adds the gstate translation for small text objects only;
+  linked views follow a scroll (13 CView). ssmeta (merge) and compress
+  (help files) are loaded by host name and called by entry number, as
+  convert (13bx).
+- **Open**: `GrGetPathRegion` of a gstate without a window is empty in
+  Port32, so text does not wrap around graphics yet;
+  `GrGetMaskBoundsDWord` of a window-less gstate is the whole space,
+  so a print draws every section's master pages (clipped).
+- **Test**: `app.geowrite` (`Port32/Tests/Appl/test_geowrite.c`,
+  driver `Geode/gwtest.goc`): GeoWrite up with the New/Open dialog, a
+  new document, the File menu, text replaced and typed through the
+  keyboard, the ruler following the view with its zero on the margin,
+  saved, closed and opened again, 90 lines making a second page and
+  region, printed to PostScript through the print dialog (the text in
+  the file), a converted GeoWorks 1.2 document (`RESUME#1.000` of
+  `$GEOS12_DOCS`, skipped when absent) opened with its text, quit.
+  `GEOWRITE_SHOT` / `GEOWRITE_SHOT_AT` take screenshots. Not yet
+  compared with the 16-bit GeoWrite (the reference run stopped with
+  "cannot load strings file").
 
 ## 14. Open
 

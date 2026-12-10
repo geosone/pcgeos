@@ -1,0 +1,646 @@
+/*
+ * documentSection.goc -- after documentSection.asm: WriteDocumentClass:
+ * sections and pages (insert, append, delete), the section and page of
+ * a position.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * The section array and the article array are chunks of the map block
+ * (documentData.goc's MapBlockTemp); the asm's "*ds:si = SectionArray"
+ * is the optr of the chunk in the locked map block.  A chunk array
+ * element is found again by its number after anything that may move
+ * its block (an LMem allocation in it, a message to an object in it),
+ * as the asm's ds fixups did.
+ */
+@include "writeInt.goh"
+@include "writeDocObjs.goh"
+
+/* the map block's chunks (documentData.goc, MapBlockTemp) */
+@extern chunk SectionArray;
+@extern chunk ArticleArray;
+
+#define MAP_SECTIONS(map) \
+	ConstructOptr((map)->MBH_meta.LMBH_handle, OptrToChunk(@SectionArray))
+#define MAP_ARTICLES(map) \
+	ConstructOptr((map)->MBH_meta.LMBH_handle, OptrToChunk(@ArticleArray))
+
+/* char.def's C_SECTION_BREAK, which the C headers lack */
+#ifndef C_SECTION_BREAK
+#define C_SECTION_BREAK		C_CTRL_K
+#endif
+
+/* WBFixed dest += src (the asm's addwbf; fields of packed structures,
+ * so no pointers) */
+#define ADD_WBFIXED(dest, src) \
+	do { \
+	    word _f = (word) (dest).WBF_frac + (src).WBF_frac; \
+	    (dest).WBF_frac = (byte) _f; \
+	    (dest).WBF_int += (src).WBF_int + (_f >> 8); \
+	} while (0)
+
+/* the flow regions' notifications are off while it is not 0 */
+word suspendNotification = 0;
+
+/***********************************************************************
+ *		WriteDocumentInsertPage
+ ***********************************************************************
+ * MSG_WRITE_DOCUMENT_INSERT_PAGE and MSG_WRITE_DOCUMENT_APPEND_PAGE
+ * (one method in the asm): after the user's confirmation, a group of
+ * pages (one master page set) before / after the current page.
+ */
+static void
+WriteDocumentInsertAppendPage(optr oself, Message msg)
+{
+    MapBlockHeader *map;
+    word section, page;
+
+    IgnoreUndoAndFlush();
+
+    if (ConfirmIfNeeded(msg == MSG_WRITE_DOCUMENT_INSERT_PAGE ?
+			@InsertPageString : @AppendPageString) == IC_YES) {
+	map = LockMapBlock(oself);
+	section = MapPageToSectionPage(map,
+		((WriteDocumentInstance *) ObjDerefGen(oself))->WDI_currentPage,
+		&page);
+	WriteVMUnlock(map);
+	@call oself::MSG_WRITE_DOCUMENT_INSERT_APPEND_PAGES_LOW(section, msg,
+								page);
+    }
+
+    AcceptUndo();
+}
+
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_INSERT_PAGE
+{
+    (void) pself;
+    WriteDocumentInsertAppendPage(oself, MSG_WRITE_DOCUMENT_INSERT_PAGE);
+}
+
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_APPEND_PAGE
+{
+    (void) pself;
+    WriteDocumentInsertAppendPage(oself, MSG_WRITE_DOCUMENT_APPEND_PAGE);
+}
+
+/***********************************************************************
+ *		WriteDocumentDeletePage
+ ***********************************************************************
+ * After the user's confirmation, the current page is deleted, or rather
+ * the set of master pages it belongs to (as many as are left in the
+ * section from the set's first page).  The asm deletes a single page
+ * only if the page equals the section's page count (which a page of the
+ * section never does); kept.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_DELETE_PAGE
+{
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+    word sectionNum, page, count, size, setStart, maxPages;
+
+    (void) pself;
+    IgnoreUndoAndFlush();
+
+    if (ConfirmIfNeeded(@DeletePageString) == IC_YES) {
+	/* redraw the document */
+	@call oself::MSG_VIS_INVALIDATE();
+
+	map = LockMapBlock(oself);
+	SuspendDocument(oself, map);
+
+	sectionNum = MapPageToSectionPage(map,
+		((WriteDocumentInstance *) ObjDerefGen(oself))->WDI_currentPage,
+		&page);
+
+	/* if there are multiple master pages, delete a set of them */
+	section = SectionArrayEToP(map, sectionNum, &size);
+	count = 1;
+	if (page != section->SAE_numPages) {
+	    count = section->SAE_numMasterPages;
+	    setStart = (page / count) * count;
+	    maxPages = section->SAE_numPages - setStart;
+	    if (count > maxPages)
+		count = maxPages;
+	    page = setStart;
+	}
+
+	while (count--)
+	    (void) AddDeletePageToSection(oself, map, sectionNum, page,
+					  TRUE, FALSE, TRUE);
+
+	UnsuspendDocument(oself, map);
+	WriteVMDirty(map);
+	WriteVMUnlock(map);
+    }
+
+    AcceptUndo();
+}
+
+/***********************************************************************
+ *		InsertArticleText
+ ***********************************************************************
+ * MSG_VIS_TEXT_REPLACE_TEXT on the article: the range start..end
+ * replaced by text (insCount characters; NULL with 0 to delete).
+ */
+static void
+ReplaceArticleText(optr article, dword start, dword end, char *text,
+		   dword insCount)
+{
+    VisTextReplaceParameters params;
+
+    memset(&params, 0, sizeof(params));
+    params.VTRP_range.VTR_start = start;
+    params.VTRP_range.VTR_end = end;
+    params.VTRP_insCount = insCount;
+    params.VTRP_textReference.TR_type = TRT_POINTER;
+    params.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = text;
+    params.VTRP_flags = 0;
+    (void) @call article::MSG_VIS_TEXT_REPLACE_TEXT(&params);
+}
+
+/***********************************************************************
+ *		ModifyArticleRegionsSectionCallback
+ ***********************************************************************
+ * For an article (its VM block articleBlock in file): the section
+ * number of each region after section changed by amount, and
+ *  - inserting a section (amount 1): a C_SECTION_BREAK inserted at the
+ *    start of the first region of section (or at the end of the last
+ *    region if section has none);
+ *  - deleting a section (amount -1): the text of each region of section
+ *    deleted and the region with it (its lines and height go to the
+ *    nearest non-empty region before it, or after it if it is the
+ *    first).
+ */
+static void
+ModifyArticleRegionsSectionCallback(VMFileHandle file, word articleBlock,
+				    word section, sword amount)
+{
+    MemHandle mem;
+    optr regions, text;
+    ArticleRegionArrayElement *region, *dest;
+    word count, remaining, i, j, last;
+    sword dir;
+    Boolean foundFirst = FALSE;
+    dword charPosition = 0, start;
+    char insertBuf[2] = {C_SECTION_BREAK, 0};
+
+    mem = VMVMBlockToMemBlock(file, articleBlock);
+    (void) ObjLockObjBlock(mem);
+    regions = ConstructOptr(mem, OptrToChunk(@ArticleRegionArray));
+    text = ConstructOptr(mem, OptrToChunk(@ArticleText));
+
+    count = ChunkArrayGetCount(regions);
+    i = 0;
+    for (remaining = count; remaining != 0; remaining--) {
+	region = ChunkArrayElementToPtr(regions, i, NULL);
+
+	if (section > region->ARAE_meta.VLTRAE_section) {
+	    /* a region before the section */
+	    charPosition += region->ARAE_meta.VLTRAE_charCount;
+	    i++;
+	    continue;
+	}
+	if (section == region->ARAE_meta.VLTRAE_section && amount != 1) {
+	    /*
+	     * Deleting the section: the text of the region is deleted
+	     * (the region is about to be nuked).  If it is the last region
+	     * of the article, the last character of the section before
+	     * (its section break) goes too.
+	     */
+	    last = (i + 1 == ChunkArrayGetCount(regions)) ? 1 : 0;
+	    start = charPosition - last;
+	    charPosition -= last;
+	    ReplaceArticleText(text, start,
+			       start + last +
+			       region->ARAE_meta.VLTRAE_charCount, NULL, 0);
+	    region = ChunkArrayElementToPtr(regions, i, NULL);
+	    EC_ERROR_IF(region->ARAE_meta.VLTRAE_charCount != 0,
+			REGION_SHOULD_HAVE_NO_CHARACTERS_AT_THIS_POINT);
+
+	    /*
+	     * The lines of this region move to the previous (or, for the
+	     * first region, the next) region that is not empty.  The asm
+	     * (non-EC) would run off the array if there is none; here the
+	     * lines are then dropped.
+	     */
+	    dir = (i != 0) ? -1 : 1;
+	    j = i;
+	    dest = NULL;
+	    for (;;) {
+		j += dir;
+		if (j >= ChunkArrayGetCount(regions)) {	/* also below 0 */
+		    EC_ERROR(dir < 0 ? NO_PREVIOUS_NON_EMPTY_REGIONS :
+			     NO_SUBSEQUENT_EMPTY_REGIONS);
+		    break;
+		}
+		dest = ChunkArrayElementToPtr(regions, j, NULL);
+		if (!(dest->ARAE_meta.VLTRAE_flags & VLTRF_EMPTY))
+		    break;
+		dest = NULL;
+	    }
+	    region = ChunkArrayElementToPtr(regions, i, NULL);
+	    if (dest != NULL) {
+		dest->ARAE_meta.VLTRAE_lineCount +=
+		    region->ARAE_meta.VLTRAE_lineCount;
+		ADD_WBFIXED(dest->ARAE_meta.VLTRAE_calcHeight,
+			    region->ARAE_meta.VLTRAE_calcHeight);
+	    }
+	    DeleteArticleRegionAccessories(regions, region);
+	    ChunkArrayDelete(regions, region);
+	    /* the next region is now number i */
+	    continue;
+	}
+
+	if (section == region->ARAE_meta.VLTRAE_section && !foundFirst) {
+	    /* the first region of the section: the section break of the
+	     * new section goes at its start */
+	    ReplaceArticleText(text, charPosition, charPosition, insertBuf, 1);
+	    foundFirst = TRUE;
+	    region = ChunkArrayElementToPtr(regions, i, NULL);
+	}
+	/* a region after the section (or, inserting, in it) */
+	region->ARAE_meta.VLTRAE_section += amount;
+	charPosition += region->ARAE_meta.VLTRAE_charCount;
+	i++;
+    }
+
+    /* appending a section at the end: the section break now */
+    if (count != 0 && !foundFirst && amount == 1)
+	ReplaceArticleText(text, charPosition, charPosition, insertBuf, 1);
+
+    MemUnlock(mem);
+}
+
+/* ModifyArticleRegionsSectionCallback for each article of the map */
+static void
+ModifyArticleRegionsSection(optr doc, MapBlockHeader *map, word section,
+			    sword amount)
+{
+    VMFileHandle file = GetFileHandle(doc);
+    optr articles = MAP_ARTICLES(map);
+    word i, count = ChunkArrayGetCount(articles);
+    ArticleArrayElement *article;
+
+    for (i = 0; i < count; i++) {
+	article = ChunkArrayElementToPtr(articles, i, NULL);
+	ModifyArticleRegionsSectionCallback(file, article->AAE_articleBlock,
+					    section, amount);
+    }
+}
+
+/***********************************************************************
+ *		InsertOrAppendSection
+ ***********************************************************************
+ * A section inserted before / appended after section with the settings
+ * of section, its name from the text object nameText (or the string
+ * nameString if nameText is NullOptr).  TRUE on an error (no name, or
+ * the name exists already).
+ */
+Boolean
+InsertOrAppendSection(optr doc, word sectionNum, optr nameText,
+		      optr nameString, Boolean append)
+{
+    char sectionName[NAME_ARRAY_MAX_NAME_SIZE + 1];
+    word nameSize, elementSize, newSection, size;
+    MapBlockHeader *map;
+    MemHandle mapMem;
+    optr sections;
+    void *ref, *newElement;
+    SectionArrayElement *element;
+    char *str;
+    Boolean error = TRUE;
+
+    IgnoreUndoAndFlush();
+    AssertIsWriteDocument(doc);
+
+    /* the name and its length */
+    if (nameText != NullOptr) {
+	nameSize = @call nameText::MSG_VIS_TEXT_GET_ALL_PTR(sectionName);
+    } else {
+	(void) MemLock(OptrToHandle(nameString));
+	str = LMemDeref(nameString);
+	nameSize = LMemGetChunkSizePtr(str) - 1;	/* no null */
+	memcpy(sectionName, str, nameSize);
+	MemUnlock(OptrToHandle(nameString));
+    }
+    if (nameSize == 0)
+	goto exit;
+
+    map = LockMapBlock(doc);
+    mapMem = map->MBH_meta.LMBH_handle;
+    sections = MAP_SECTIONS(map);
+
+    /* a section of this name already: an error */
+    if (NameArrayFind(sections, sectionName, nameSize, NULL) !=
+	CA_NULL_ELEMENT)
+	goto doneUnlock;
+
+    /* the new element, before section or after it */
+    ref = ChunkArrayElementToPtr(sections, sectionNum, &size);
+    elementSize = nameSize + sizeof(SectionArrayElement);
+    if (!append) {
+	newElement = ChunkArrayInsertAt(sections, ref, elementSize);
+	sectionNum++;
+    } else if (sectionNum + 1 == ChunkArrayGetCount(sections)) {
+	newElement = ChunkArrayAppend(sections, elementSize);
+    } else {
+	ref = ChunkArrayElementToPtr(sections, sectionNum + 1, &size);
+	newElement = ChunkArrayInsertAt(sections, ref, elementSize);
+    }
+    newSection = ChunkArrayPtrToElement(sections, newElement);
+    map = MemDeref(mapMem);
+
+    /* suspend the articles */
+    SuspendDocument(doc, map);
+
+    /* the section data copied from the old element to the new, the
+     * name after it */
+    element = ChunkArrayElementToPtr(sections, newSection, &size);
+    memcpy(element, ChunkArrayElementToPtr(sections, sectionNum, &size),
+	   sizeof(SectionArrayElement));
+    memcpy((byte *) element + sizeof(SectionArrayElement), sectionName,
+	   nameSize);
+    element->SAE_numPages = 0;
+    memset(element->SAE_masterPages, 0, sizeof(element->SAE_masterPages));
+
+    /* the section numbers of the article regions, and a C_SECTION_BREAK
+     * where needed */
+    ModifyArticleRegionsSection(doc, map, newSection, 1);
+
+    /* the new section initialized */
+    InitNewSection(doc, map, newSection);
+    map = MemDeref(mapMem);
+
+    /* unsuspend the articles */
+    UnsuspendDocument(doc, map);
+    error = FALSE;
+
+doneUnlock:
+    WriteVMDirty(map);
+    WriteVMUnlock(map);
+    if (!error) {
+	map = LockMapBlock(doc);
+	SendNotification(doc, map, NF_SECTION | NF_PAGE);
+	WriteVMUnlock(map);
+	@call doc::MSG_VIS_INVALIDATE();
+    }
+exit:
+    AcceptUndo();
+    return error;
+}
+
+/***********************************************************************
+ *		DeleteSection
+ ***********************************************************************
+ * The section deleted with its master pages, pages and text (not the
+ * last section).  TRUE on an error.
+ */
+Boolean
+DeleteSection(optr doc, word sectionNum)
+{
+    MapBlockHeader *map;
+    optr sections;
+    SectionArrayElement *section;
+    word i, count, size;
+    Boolean error = TRUE;
+
+    IgnoreUndoAndFlush();
+    AssertIsWriteDocument(doc);
+
+    map = LockMapBlock(doc);
+    sections = MAP_SECTIONS(map);
+
+    /* there must be more than one section */
+    if (ChunkArrayGetCount(sections) != 1) {
+	/* suspend the articles */
+	SuspendDocument(doc, map);
+
+	/* deleting the first section: the second one's "follows last
+	 * section" flag off */
+	if (sectionNum == 0) {
+	    section = SectionArrayEToP(map, 1, &size);
+	    section->SAE_flags &= ~SF_PAGE_NUMBER_FOLLOWS_LAST_SECTION;
+	}
+
+	/* the section's master pages */
+	section = SectionArrayEToP(map, sectionNum, &size);
+	count = section->SAE_numMasterPages;
+	for (i = 0; i < count; i++) {
+	    section = SectionArrayEToP(map, sectionNum, &size);
+	    DeleteMasterPage(doc, section->SAE_masterPages[i]);
+	}
+
+	/* the section numbers of the article regions; the text of the
+	 * section goes */
+	ModifyArticleRegionsSection(doc, map, sectionNum, -1);
+
+	/* the pages of the section */
+	section = SectionArrayEToP(map, sectionNum, &size);
+	for (count = section->SAE_numPages; count != 0; count--)
+	    (void) AddDeletePageToSection(doc, map, sectionNum, 0, TRUE,
+					  FALSE, TRUE);
+
+	/* the section's element */
+	ChunkArrayDelete(sections, ChunkArrayElementToPtr(sections,
+							  sectionNum, &size));
+	map = MemDeref(OptrToHandle(sections));
+
+	/* unsuspend the articles */
+	UnsuspendDocument(doc, map);
+	error = FALSE;
+    }
+
+    WriteVMDirty(map);
+    WriteVMUnlock(map);
+    if (!error) {
+	map = LockMapBlock(doc);
+	SendNotification(doc, map, NF_SECTION | NF_PAGE);
+	WriteVMUnlock(map);
+	@call doc::MSG_VIS_INVALIDATE();
+    }
+    AcceptUndo();
+    return error;
+}
+
+/***********************************************************************
+ *		DeleteArticleRegionAccessories
+ ***********************************************************************
+ * The DB items of an article region (its text region and draw region)
+ * freed.
+ */
+void
+DeleteArticleRegionAccessories(optr regionArray,
+			       ArticleRegionArrayElement *region)
+{
+    DBFreeRef(OptrToHandle(regionArray), region->ARAE_meta.VLTRAE_region);
+    DBFreeRef(OptrToHandle(regionArray), region->ARAE_drawRegion);
+}
+
+/***********************************************************************
+ *		FindSectionPosition
+ ***********************************************************************
+ * The y position of a section: the height of the pages of the sections
+ * before it (FSPCallback).
+ */
+dword
+FindSectionPosition(MapBlockHeader *map, word section)
+{
+    optr sections = MAP_SECTIONS(map);
+    SectionArrayElement *element;
+    dword pos = 0;
+    word i;
+
+    for (i = 0; i < section; i++) {
+	element = ChunkArrayElementToPtr(sections, i, NULL);
+	pos += (dword) element->SAE_numPages * map->MBH_pageSize.XYS_height;
+    }
+    return pos;
+}
+
+/***********************************************************************
+ *		FindPageAndSection
+ ***********************************************************************
+ * The section and (absolute) page of a window position.  In page mode
+ * that is the absolute position; else the article finds the region
+ * under the point and its page position is used.  TRUE if no region is
+ * there (*section and *page are not set then).
+ */
+Boolean
+FindPageAndSection(MapBlockHeader *map, word x, dword y, word *section,
+		   word *page)
+{
+    optr article;
+    PointDWFixed point;
+    VisLargeTextRegionFromPointParams ret;
+    VisLargeTextRegionArrayElement *region;
+
+    if (map->MBH_displayMode != VLTDM_PAGE) {
+	point.PDF_x.DWF_int = x;
+	point.PDF_x.DWF_frac = 0;
+	point.PDF_y.DWF_int = y;
+	point.PDF_y.DWF_frac = 0;
+
+	/* the text object finds the region under the point */
+	article = LockArticleBeingEdited(map);
+	ret.VLTRFPP_region = CA_NULL_ELEMENT;
+	@call article::MSG_VIS_LARGE_TEXT_REGION_FROM_POINT(&ret, &point);
+	if (ret.VLTRFPP_region != CA_NULL_ELEMENT) {
+	    /* the real position of the region */
+	    region = ChunkArrayElementToPtr(
+			ConstructOptr(OptrToHandle(article),
+				      OptrToChunk(@ArticleRegionArray)),
+			ret.VLTRFPP_region, NULL);
+	    y = region->VLTRAE_spatialPosition.PD_y;
+	}
+	MemUnlock(OptrToHandle(article));
+	if (ret.VLTRFPP_region == CA_NULL_ELEMENT)
+	    return TRUE;
+    }
+    FindPageAndSectionAbs(map, x, y, section, page);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LockArticleBeingEdited
+ ***********************************************************************
+ * The article being edited (the first one), its block locked: the
+ * caller MemUnlock's its handle.
+ */
+optr
+LockArticleBeingEdited(MapBlockHeader *map)
+{
+    ArticleArrayElement *article;
+    MemHandle mem;
+
+    article = ChunkArrayElementToPtr(MAP_ARTICLES(map), 0, NULL);
+    mem = VMBlockToMemBlockRef(map->MBH_meta.LMBH_handle,
+			       article->AAE_articleBlock);
+    (void) ObjLockObjBlock(mem);
+    return ConstructOptr(mem, OptrToChunk(@ArticleText));
+}
+
+/***********************************************************************
+ *		FindPageAndSectionAbs
+ ***********************************************************************
+ * The section and (absolute) page of an absolute position
+ * (FPASCallback): a position above the document is the first page of
+ * the first section, one below it the page after the last of the last
+ * section.
+ */
+void
+FindPageAndSectionAbs(MapBlockHeader *map, word x, dword y, word *section,
+		      word *page)
+{
+    optr sections = MAP_SECTIONS(map);
+    SectionArrayElement *element;
+    word i, count = ChunkArrayGetCount(sections), pages = 0;
+    sdword pos = (sdword) y, sectionSize;
+
+    (void) x;
+    for (i = 0; i < count; i++) {
+	element = ChunkArrayElementToPtr(sections, i, NULL);
+	if (pos < 0)
+	    break;
+	sectionSize = (sdword) ((dword) element->SAE_numPages *
+				map->MBH_pageSize.XYS_height);
+	if (pos - sectionSize < 0) {
+	    /* in this section: the page number */
+	    pages += (word) ((dword) pos / map->MBH_pageSize.XYS_height);
+	    break;
+	}
+	pos -= sectionSize;
+	pages += element->SAE_numPages;
+    }
+    /* past the end: the last section (ChunkArrayEnum's last element) */
+    if (i == count && count != 0)
+	i = count - 1;
+    *section = i;
+    *page = pages;
+}
+
+/***********************************************************************
+ *		MapPageToSectionPage
+ ***********************************************************************
+ * The section of an absolute page and the page in it (MapPageCallback).
+ */
+word
+MapPageToSectionPage(MapBlockHeader *map, word page, word *pageInSection)
+{
+    optr sections = MAP_SECTIONS(map);
+    SectionArrayElement *element;
+    word section, count = ChunkArrayGetCount(sections);
+
+    for (section = 0; section < count; section++) {
+	element = ChunkArrayElementToPtr(sections, section, NULL);
+	if (page < element->SAE_numPages)
+	    break;
+	page -= element->SAE_numPages;
+    }
+    *pageInSection = page;
+    return section;
+}
+
+/***********************************************************************
+ *		InitNewSection
+ ***********************************************************************
+ * A new section: each master page it needs duplicated and its flow
+ * regions calculated, then its first page.
+ */
+void
+InitNewSection(optr doc, MapBlockHeader *map, word sectionNum)
+{
+    SectionArrayElement *section;
+    word i, count, size, mp;
+
+    AssertIsWriteDocument(doc);
+
+    section = SectionArrayEToP(map, sectionNum, &size);
+    count = section->SAE_numMasterPages;
+    for (i = 0; i < count; i++) {
+	section = SectionArrayEToP(map, sectionNum, &size);
+	mp = DuplicateMasterPage(doc, map, section);
+	section = SectionArrayEToP(map, sectionNum, &size);
+	section->SAE_masterPages[i] = mp;
+	RecalcMPFlowRegions(doc, map, section, i, mp);
+    }
+
+    (void) AddDeletePageToSection(doc, map, sectionNum, 0, FALSE, FALSE,
+				  FALSE);
+}

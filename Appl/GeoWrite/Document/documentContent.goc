@@ -1,0 +1,663 @@
+/*
+ * documentContent.goc -- after documentContent.asm: WriteDocumentClass
+ * as the VisContent (the gstate, mouse, the view origin, the position,
+ * the target and model, invalidation, the rulers, the current tool) and
+ * WriteMasterPageContentClass.  Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * The Redwood (_VS150) handlers of the asm (MSG_META_KBD_CHAR,
+ * MSG_POSITION_CURSOR, MSG_POSITION_CURSOR_DELAYED,
+ * MSG_VIS_VUP_CALL_OBJECT_OF_CLASS and GetCursorLeftPos) are not in this
+ * build and have no C.  The asm's ObjMessage wrappers without MF_CALL
+ * (DC_, DN_, DEMP_ObjMessageNoFlags, ..._FIXUP_DS) are @send's: to an
+ * object of this (the process) thread that is a direct call, as
+ * ObjMessage without MF_FORCE_QUEUE.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the document's instance data (WriteDocument's / VisContent's part) */
+#define DocGen(doc)	((WriteDocumentInstance *) ObjDerefGen(doc))
+#define DocVis(doc)	((VisContentInstance *) ObjDerefVis(doc))
+
+/*
+ * DocLastChild: the document's last vis child, the main body (the asm's
+ * two ObjCompFindChild: the count with CCO_LAST, then that child - 1)
+ */
+static optr
+DocLastChild(optr doc)
+{
+    word count = @call doc::MSG_VIS_COUNT_CHILDREN();
+
+    return @call doc::MSG_VIS_FIND_CHILD_AT_POSITION((word) (count - 1));
+}
+
+/***********************************************************************
+ *		WriteDocumentVupCreateGState (CreateGStateCommon)
+ ***********************************************************************
+ * The superclass's gstate, its colours always dithered, control
+ * characters shown if the user wants the invisibles.  (The asm returned
+ * the carry set: the message has a gstate only.)
+ */
+static GStateHandle
+CreateGStateCommon(GStateHandle gstate)
+{
+    GrSetAreaColorMap(gstate, CMT_DITHER);
+    GrSetLineColorMap(gstate, CMT_DITHER);
+    GrSetTextColorMap(gstate, CMT_DITHER);
+    if (miscSettings & WMS_SHOW_INVISIBLES)
+	GrSetTextMode(gstate, TM_DRAW_CONTROL_CHARS, 0);
+    return gstate;
+}
+
+@extern method WriteDocumentClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    (void) pself;
+    return CreateGStateCommon(@callsuper());
+}
+
+@extern method WriteMasterPageContentClass, MSG_VIS_VUP_CREATE_GSTATE
+{
+    (void) pself;
+    return CreateGStateCommon(@callsuper());
+}
+
+/***********************************************************************
+ *		IsTextTool
+ ***********************************************************************
+ * TRUE if WriteHead's current tool is a text tool; *grobjText TRUE if it
+ * is the grobj's (MultTextGuardianClass), FALSE if GeoWrite's
+ * (EditTextGuardianClass).  (The asm: carry and zero flag.)
+ */
+static Boolean
+IsTextTool(optr doc, Boolean *grobjText)
+{
+    CurrentToolValues ctv;
+
+    AssertIsWriteDocument(doc);
+    (void) doc;
+    @call WriteHead::MSG_GH_GET_CURRENT_TOOL(&ctv);
+    *grobjText = FALSE;
+    if (ctv.CTV_toolClass == &MultTextGuardianClass) {
+	*grobjText = TRUE;
+	return TRUE;
+    }
+    return ctv.CTV_toolClass == &EditTextGuardianClass;
+}
+
+/***********************************************************************
+ *		WriteDocumentLargeStartSelect
+ ***********************************************************************
+ * MSG_META_LARGE_START_SELECT and MSG_META_LARGE_START_MOVE_COPY (one
+ * asm handler; LargeStartSelectCommon here with the message): with no
+ * children the superclass handles it.  With GeoWrite's text tool each
+ * child gets it in turn until one does not ask for a replay (none
+ * left: processed); with any other tool the body (the last child) gets
+ * it, and a select also moves the current position to the click.
+ * Returns TRUE where the superclass is to get it.
+ */
+static Boolean
+LargeStartSelectCommon(optr oself, Message msg, MouseReturnParams *retVal,
+		       LargeMouseData *lmd)
+{
+    Boolean grobjText;
+    word child;
+    optr obj;
+
+    if (!OptrToHandle(((VisCompInstance *) ObjDerefVis(oself))->
+		      VCI_comp.CP_firstChild))
+	return TRUE;
+
+    if (!IsTextTool(oself, &grobjText) || grobjText) {
+	obj = DocLastChild(oself);
+	if (msg == MSG_META_LARGE_START_SELECT) {
+	    @call obj::MSG_META_LARGE_START_SELECT(retVal, lmd);
+	    /* x: the low word of the integer; y: the integer */
+	    @call oself::MSG_WRITE_DOCUMENT_SET_POSITION(
+		(word) lmd->LMD_location.PDF_x.DWF_int,
+		(dword) lmd->LMD_location.PDF_y.DWF_int);
+	} else
+	    @call obj::MSG_META_LARGE_START_MOVE_COPY(retVal, lmd);
+	return FALSE;
+    }
+
+    /*
+     * GeoWrite's text tool: to each child until one claims it.  (The asm
+     * set WDS_REPLAY here through the Vis part's pointer, a stray bit in
+     * the Vis instance data at WDI_state's offset; the flag is read only
+     * by the Redwood code.  The C sets it in WDI_state.)
+     */
+    DocGen(oself)->WDI_state |= WDS_REPLAY;
+    for (child = 0; ; child++) {
+	obj = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(child);
+	if (!obj) {
+	    retVal->flags = MRF_PROCESSED;
+	    break;
+	}
+	if (msg == MSG_META_LARGE_START_SELECT)
+	    @call obj::MSG_META_LARGE_START_SELECT(retVal, lmd);
+	else
+	    @call obj::MSG_META_LARGE_START_MOVE_COPY(retVal, lmd);
+	if (!(retVal->flags & MRF_REPLAY))
+	    break;
+    }
+    return FALSE;
+}
+
+@extern method WriteDocumentClass, MSG_META_LARGE_START_SELECT
+{
+    (void) pself;
+    if (LargeStartSelectCommon(oself, MSG_META_LARGE_START_SELECT, retVal,
+			       largeMouseDataStruct))
+	@callsuper();
+}
+
+@extern method WriteDocumentClass, MSG_META_LARGE_START_MOVE_COPY
+{
+    (void) pself;
+    if (LargeStartSelectCommon(oself, MSG_META_LARGE_START_MOVE_COPY, retVal,
+			       largeMouseDataStruct))
+	@callsuper();
+}
+
+/***********************************************************************
+ *		WriteDocumentViewOriginChanged
+ ***********************************************************************
+ * After the superclass: if the user scrolled to another page, the
+ * current page follows - unless the content is in an intermediate state
+ * (its origin not yet the view's) or part of the window is still on the
+ * current page.  If the top or the bottom falls in no section the other
+ * one decides (3/29/94).  The new page is the one at the middle of the
+ * window.
+ */
+
+/* (isSamePage) 0: another page, 1: the current page, 2: out of bounds */
+static word
+IsSamePage(optr doc, MapBlockHeader *map, word x, dword y)
+{
+    word section, page;
+    WriteDocumentInstance *wdi;
+
+    if (FindPageAndSection(map, x, y, &section, &page))
+	return 2;
+    wdi = DocGen(doc);
+    return (section == wdi->WDI_currentSection &&
+	    page == wdi->WDI_currentPage) ? 1 : 0;
+}
+
+@extern method WriteDocumentClass, MSG_META_CONTENT_VIEW_ORIGIN_CHANGED
+{
+    MapBlockHeader *map;
+    PointDWord origin;
+    optr view;
+    word x, height;
+    word same;
+
+    (void) pself;
+    @callsuper();
+    map = LockMapBlock(oself);
+
+    /* bail out unless the content's origin is the view's GVI_origin */
+    origin.PD_x = origin.PD_y = 0;
+    view = VisFindParent(oself);
+    if (view)
+	@call view::MSG_GEN_VIEW_GET_ORIGIN(&origin);
+    if (xOrigin != origin.PD_x || yOrigin != origin.PD_y)
+	goto done;
+
+    /* (loadOrigin: the x origin's low word, the view height read anew
+     * each time) */
+    x = (word) xOrigin;
+
+    /* the top of the window on the same page? */
+    same = IsSamePage(oself, map, x, (dword) yOrigin);
+    if (same == 1)
+	goto done;
+
+    /*
+     * The top is not on the page we had.  A window of height 0 switches
+     * at once; else the bottom - 1 is checked (a fix for scale to fit
+     * mode): same page, no change; out of bounds, change.
+     */
+    height = DocVis(oself)->VCNI_viewHeight;
+    if (height != 0) {
+	same = IsSamePage(oself, map, x,
+			  (dword) yOrigin + (word) (height - 1));
+	if (same == 1)
+	    goto done;
+    }
+
+    /* the page at the middle of the window becomes the current one */
+    height = DocVis(oself)->VCNI_viewHeight;
+    @call oself::MSG_WRITE_DOCUMENT_SET_POSITION(x,
+					(dword) yOrigin + (word) (height / 2));
+done:
+    WriteVMUnlock(map);
+}
+
+/***********************************************************************
+ *		WriteDocumentSetPositionAbs, WriteDocumentSetPosition
+ *		(SetPositionCommon)
+ ***********************************************************************
+ * The current section and page from a position (_ABS: a page position
+ * whatever the display mode); notifications of what changed.
+ */
+static void
+SetPositionCommon(optr doc, MapBlockHeader *map, word section, word page)
+{
+    WriteDocumentInstance *wdi = DocGen(doc);
+    NotifyFlags flags = 0;
+
+    if (section != wdi->WDI_currentSection)
+	flags = NF_SECTION;
+    if (page != wdi->WDI_currentPage)
+	flags |= NF_PAGE;
+    if (flags) {
+	wdi->WDI_currentSection = section;
+	wdi->WDI_currentPage = page;
+	SendNotification(doc, map, flags);
+    }
+    WriteVMUnlock(map);
+}
+
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SET_POSITION_ABS
+{
+    MapBlockHeader *map;
+    word section, page;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    FindPageAndSectionAbs(map, x, y, &section, &page);
+    SetPositionCommon(oself, map, section, page);
+}
+
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SET_POSITION
+{
+    MapBlockHeader *map;
+    word section, page;
+    Boolean err;
+
+    (void) pself;
+    map = LockMapBlock(oself);
+    err = FindPageAndSection(map, x, y, &section, &page);
+    EC_ERROR_IF(err, FIND_PAGE_RETURNED_ERROR);
+    (void) err;
+    SetPositionCommon(oself, map, section, page);
+}
+
+/***********************************************************************
+ *		WriteDocumentSendClassedEvent
+ ***********************************************************************
+ * A classed event goes to the right place: a paste is handled first
+ * (below), then by the event's class (it or a subclass of it):
+ * GrObjHeadClass to WriteHead, VisRulerClass to the main horizontal
+ * ruler, GrObjAttributeManagerClass to the attribute manager, GrObjClass
+ * and GrObjBodyClass to the body (the last child), WriteArticleClass to
+ * the first article; no class and the rest to the superclass.
+ *
+ * A paste goes to the target (the superclass) if graphics are pasted to
+ * the current layer, if there is no graphics layer, if the body is the
+ * target or if the clipboard has no text; else the user is asked: text
+ * (the target), graphics (the body, with the drawing tools shown and
+ * the pointer tool) or cancel (the event freed).
+ */
+
+/* (checkclassAXBP) is cls of class of or below it? */
+#define IsClass(cls, of)	ObjIsClassADescendant((cls), (of))
+
+static void
+ClassedEventToBody(optr doc, EventHandle event, TravelOption whereTo)
+{
+    optr body = DocLastChild(doc);
+
+    @send body::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
+}
+
+/* the object of the document's grobj block (the body, attribute manager
+ * and rulers: BodyRulerTempUI) */
+static optr
+GrObjBlockObj(optr doc, optr tempObj)
+{
+    MapBlockHeader *map = LockMapBlock(doc);
+    MemHandle mem = WriteVMBlockToMemBlock(doc, map->MBH_grobjBlock);
+
+    WriteVMUnlock(map);
+    return ConstructOptr(mem, OptrToChunk(tempObj));
+}
+
+@extern method WriteDocumentClass, MSG_META_SEND_CLASSED_EVENT
+{
+    optr dest;
+    ClassStruct *cls;
+    Message msg;
+    MapBlockHeader *map;
+    GetTargetParams gtp;
+    ClipboardQueryArgs qa;
+    Boolean hasText;
+    word ic;
+
+    (void) pself;
+    msg = ObjGetMessageInfo(event, &dest);
+    cls = (ClassStruct *) (uintptr_t) dest;
+
+    if (msg == MSG_META_CLIPBOARD_PASTE) {
+	if (miscSettings & WMS_PASTE_GRAPHICS_TO_CURRENT_LAYER)
+	    goto toSuper;
+	/* no graphics layer: paste into the text (the target) */
+	if (!(GetAppFeatures() & (WF_SIMPLE_GRAPHICS_LAYER |
+				  WF_GRAPHICS_LAYER)))
+	    goto toSuper;
+	/* the body the target: it gets it */
+	@call oself::MSG_META_GET_TARGET_AT_TARGET_LEVEL(&gtp, TL_TARGET);
+	if (gtp.GTP_class == &WriteGrObjBodyClass)
+	    goto toSuper;
+	/* text on the clipboard: always to the target */
+	ClipboardQueryItem(0, &qa);
+	hasText = ClipboardTestItemFormat(qa.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT));
+	ClipboardDoneWithItem(qa.CQA_header);
+	if (!hasText)
+	    goto toSuper;
+	/* ask the user */
+	ic = ComplexQuery(@PasteToWhereString, &PasteToWhereTable,
+			  (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+			  (GIT_MULTIPLE_RESPONSE <<
+			   CDBF_INTERACTION_TYPE_OFFSET));
+	if (ic == IC_NULL || ic == IC_DISMISS) {	/* cancel */
+	    ObjFreeMessage(event);
+	    return;
+	}
+	if (ic != IC_YES)				/* text */
+	    goto toSuper;
+	/* graphics: the drawing tools shown, the pointer tool, the body */
+	@send WriteHead::MSG_GH_SET_CURRENT_TOOL(&PointerClass, 0);
+	@call GeodeGetAppObject(0)::
+			MSG_WRITE_APPLICATION_FORCE_DRAWING_TOOLS_VISIBLE();
+	ClassedEventToBody(oself, event, whereTo);
+	return;
+    }
+
+    if (!cls)
+	goto toSuper;
+
+    if (IsClass(cls, &GrObjHeadClass)) {
+	@send WriteHead::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
+	return;
+    }
+    if (IsClass(cls, &VisRulerClass)) {
+	dest = GrObjBlockObj(oself, @MainHorizontalRuler);
+	@send dest::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
+	return;
+    }
+    if (IsClass(cls, &GrObjAttributeManagerClass)) {
+	dest = GrObjBlockObj(oself, @AttributeManager);
+	@send dest::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
+	return;
+    }
+    if (IsClass(cls, &GrObjClass) || IsClass(cls, &GrObjBodyClass)) {
+	ClassedEventToBody(oself, event, whereTo);
+	return;
+    }
+    if (IsClass(cls, &WriteArticleClass)) {
+	map = LockMapBlock(oself);
+	SendToFirstArticle(oself, map, event);
+	WriteVMUnlock(map);
+	return;
+    }
+toSuper:
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteDocumentSetTargetBasedOnTool
+ ***********************************************************************
+ * GeoWrite's text tool: the first article (the first child) gets the
+ * focus and target (the asm's check for no target is "if 0"); any other
+ * tool: the body (the last child).
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_SET_TARGET_BASED_ON_TOOL
+{
+    Boolean grobjText;
+    word child;
+    optr obj;
+
+    (void) pself;
+    if (IsTextTool(oself, &grobjText) && !grobjText)
+	child = 0;
+    else
+	child = (word) (@call oself::MSG_VIS_COUNT_CHILDREN() - 1);
+    obj = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(child);
+    @send obj::MSG_META_GRAB_FOCUS_EXCL();
+    @send obj::MSG_META_GRAB_TARGET_EXCL();
+}
+
+/***********************************************************************
+ *		MessageToRuler
+ ***********************************************************************
+ * The event (@record'ed) sent to the document's main horizontal ruler
+ * (the asm's MF_FIXUP_DS only: sent; the event freed).
+ */
+void
+MessageToRuler(optr doc, EventHandle event)
+{
+    MessageSetDestination(event, GrObjBlockObj(doc, @MainHorizontalRuler));
+    (void) CMessageDispatchP(event, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *		WriteDocumentInvalidate
+ ***********************************************************************
+ * The document invalidated, then the content of each open master page.
+ */
+@extern method WriteDocumentClass, MSG_VIS_INVALIDATE
+{
+    optr array = ConstructOptr(OptrToHandle(oself),
+			       OptrToChunk(@OpenMasterPageArray));
+    word i, count;
+    OpenMasterPage *omp;
+    optr content;
+
+    (void) pself;
+    @callsuper();
+    count = ChunkArrayGetCount(array);
+    for (i = 0; i < count; i++) {
+	omp = ChunkArrayElementToPtr(array, i, NULL);
+	content = ConstructOptr(omp->OMP_content,
+				OptrToChunk(@MasterPageContent));
+	@send content::MSG_VIS_INVALIDATE();
+    }
+}
+
+/***********************************************************************
+ *		WriteDocumentGainedTargetExcl
+ ***********************************************************************
+ * The ruler is told; with the model the notifications go out again (the
+ * target may move between the document and a master page); not in page
+ * mode, GeoWrite's text tool.
+ */
+static void SendDocumentNotifyIfModel(optr doc);
+
+@extern method WriteDocumentClass, MSG_META_GAINED_TARGET_EXCL
+{
+    pself->WDI_state |= WDS_TARGET;
+    @callsuper();
+    MessageToRuler(oself,
+		   @record VisRulerClass::MSG_VIS_RULER_GAINED_SELECTION(oself));
+    SendDocumentNotifyIfModel(oself);
+    SetGeoWriteToolIfNotPageMode(oself);
+}
+
+/***********************************************************************
+ *		SetGeoWriteToolIfNotPageMode, SetGeoWriteTool
+ ***********************************************************************
+ * Not in page mode: GeoWrite's text tool (EditTextGuardianClass) the
+ * current tool of WriteHead.
+ */
+void
+SetGeoWriteToolIfNotPageMode(optr doc)
+{
+    MapBlockHeader *map = LockMapBlock(doc);
+
+    if (map->MBH_displayMode != VLTDM_PAGE)
+	SetGeoWriteTool();
+    WriteVMUnlock(map);
+}
+
+void
+SetGeoWriteTool(void)
+{
+    @send WriteHead::MSG_GH_SET_CURRENT_TOOL(&EditTextGuardianClass, 0);
+}
+
+/***********************************************************************
+ *		SendDocumentNotifyIfModel
+ ***********************************************************************
+ * NF_DOCUMENT notified if the document has the model exclusive.
+ */
+static void
+SendDocumentNotifyIfModel(optr doc)
+{
+    AssertIsWriteDocument(doc);
+    if (DocGen(doc)->WDI_state & WDS_MODEL)
+	LockAndSendNotification(doc, NF_DOCUMENT);
+}
+
+/***********************************************************************
+ *		WriteDocumentLostTargetExcl
+ ***********************************************************************/
+@extern method WriteDocumentClass, MSG_META_LOST_TARGET_EXCL
+{
+    pself->WDI_state &= ~WDS_TARGET;
+    MessageToRuler(oself, @record VisRulerClass::MSG_VIS_RULER_LOST_SELECTION());
+    SendDocumentNotifyIfModel(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteDocumentGainedModelExcl
+ ***********************************************************************
+ * Not while closing (then not even the superclass); all notifications.
+ */
+@extern method WriteDocumentClass, MSG_META_GAINED_MODEL_EXCL
+{
+    if (pself->GDI_attrs & GDA_CLOSING)
+	return;
+    pself->WDI_state |= WDS_MODEL;
+    @callsuper();
+    LockAndSendNotification(oself, NF_PAGE | NF_SECTION | NF_TOTAL_PAGES |
+				   NF_DOCUMENT);
+}
+
+/***********************************************************************
+ *		WriteDocumentLostModelExcl
+ ***********************************************************************
+ * With a file, the notifications of no document (flags 0).
+ */
+@extern method WriteDocumentClass, MSG_META_LOST_MODEL_EXCL
+{
+    pself->WDI_state &= ~WDS_MODEL;
+    if (pself->GDI_fileHandle)
+	LockAndSendNotification(oself, 0);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteMasterPageContentSetDocumentAndMP
+ ***********************************************************************/
+@extern method WriteMasterPageContentClass,
+	MSG_WRITE_MASTER_PAGE_CONTENT_SET_DOCUMENT_AND_MP
+{
+    pself->WMPCI_document = document;
+    pself->WMPCI_mpBodyVMBlock = mpBody;
+}
+
+/***********************************************************************
+ *		MessageToMPRuler
+ ***********************************************************************
+ * The event (@record'ed) sent to the master page's horizontal ruler, in
+ * the master page block of the document's file (the event freed).
+ */
+void
+MessageToMPRuler(optr mpContent, EventHandle event)
+{
+    WriteMasterPageContentInstance *wmpci = ObjDerefVis(mpContent);
+    word mpBody = wmpci->WMPCI_mpBodyVMBlock;
+    optr document = wmpci->WMPCI_document;
+    VMFileHandle file;
+    MemHandle mem;
+
+    file = @call document::MSG_GEN_DOCUMENT_GET_FILE_HANDLE();
+    mem = VMVMBlockToMemBlock(file, mpBody);
+    MessageSetDestination(event,
+			  ConstructOptr(mem, OptrToChunk(@MPHorizontalRuler)));
+    (void) CMessageDispatchP(event, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *		WriteMasterPageContentGainedTargetExcl
+ ***********************************************************************
+ * The document gets the model, the ruler is told.
+ */
+@extern method WriteMasterPageContentClass, MSG_META_GAINED_TARGET_EXCL
+{
+    optr document;
+
+    (void) pself;
+    @callsuper();
+    document = ((WriteMasterPageContentInstance *) ObjDerefVis(oself))->
+		WMPCI_document;
+    @send document::MSG_META_GRAB_MODEL_EXCL();
+    MessageToMPRuler(oself,
+		     @record VisRulerClass::MSG_VIS_RULER_GAINED_SELECTION(oself));
+}
+
+/***********************************************************************
+ *		WriteMasterPageContentLostTargetExcl
+ ***********************************************************************/
+@extern method WriteMasterPageContentClass, MSG_META_LOST_TARGET_EXCL
+{
+    (void) pself;
+    MessageToMPRuler(oself,
+		     @record VisRulerClass::MSG_VIS_RULER_LOST_SELECTION());
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteMasterPageContentDraw
+ ***********************************************************************
+ * The page border (50% black around the bounds; the left strip runs to
+ * x 0, the top one to y 0: the content starts at the origin) and a frame
+ * of the bounds, then the master page.
+ */
+@extern method WriteMasterPageContentClass, MSG_VIS_DRAW
+{
+    Rectangle r, e;
+
+    (void) pself;
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrSetLineColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrSetAreaMaskSys(gstate, SDM_50);
+
+    /* (getBoundsExpanded) */
+    VisGetBounds(oself, &r);
+    e.R_left = (sword) (r.R_left - PAGE_BORDER_SIZE);
+    e.R_top = (sword) (r.R_top - PAGE_BORDER_SIZE);
+    e.R_right = (sword) (r.R_right + PAGE_BORDER_SIZE);
+    e.R_bottom = (sword) (r.R_bottom + PAGE_BORDER_SIZE);
+
+    GrFillRect(gstate, e.R_left, e.R_top, 0, e.R_bottom);	/* left */
+    GrFillRect(gstate, e.R_left, e.R_top, e.R_right, 0);	/* top */
+    GrFillRect(gstate, (sword) (e.R_right - PAGE_BORDER_SIZE), e.R_top,
+	       e.R_right, e.R_bottom);				/* right */
+    GrFillRect(gstate, e.R_left, (sword) (e.R_bottom - PAGE_BORDER_SIZE),
+	       e.R_right, e.R_bottom);				/* bottom */
+
+    /* the frame */
+    GrSetAreaMaskSys(gstate, SDM_100);
+    GrSetLineWidth(gstate, 0);		/* zero width: fast */
+    VisGetBounds(oself, &r);
+    GrDrawRect(gstate, r.R_left, r.R_top, r.R_right, r.R_bottom);
+
+    @callsuper();
+}

@@ -1,0 +1,479 @@
+/*
+ * mainApp.goc -- after mainApp.asm: WriteApplicationClass: the document
+ * state, the section and text lists, the columns, the first page, the
+ * date and time samples, the keyboard.  Port32/ABI.md 13bt (GeoDraw,
+ * the model).
+ *
+ * The application runs on the UI thread.  The asm's DN_ObjMessageNoFlags
+ * (ObjMessage without MF_CALL) is a send; a message with a pointer
+ * parameter is called (the receiver reads our memory).  Not in this
+ * build: LIMITED_FAX_SUPPORT (the fax print control), _LABELS (the
+ * margin minimums), _ALLOW_STARTING_PAGE, _BITMAP_EDITING and the
+ * _VS150 parts (MergeOn/MergeOnOff, WriteApplicationMetaQuit).
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+
+/* the application's instance (the Gen part has WriteApplicationClass's
+ * fields) */
+#define WAI(oself)	((WriteApplicationInstance *) ObjDerefGen(oself))
+
+/***********************************************************************
+ *		Graphics frames, section lists, text objects
+ ***********************************************************************/
+
+/*
+ * WriteApplicationCreateGraphicsFrame: the head's current tool is the
+ * wrap frame; the drawing tools are made visible.
+ */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_CREATE_GRAPHICS_FRAME
+{
+    (void) pself;
+    @send WriteHead::MSG_GH_SET_CURRENT_TOOL(&WrapFrameClass, 0);
+    @call oself::MSG_WRITE_APPLICATION_FORCE_DRAWING_TOOLS_VISIBLE();
+}
+
+/*
+ * WriteApplicationInitSectionList: a section list that opens is filled
+ * by the model document (MSG_WRITE_DOCUMENT_INIT_SECTION_LIST).
+ */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_INIT_SECTION_LIST
+{
+    EventHandle event;
+
+    (void) pself;
+    if (!opening)
+	return;
+    event = @record GenDocumentClass::MSG_WRITE_DOCUMENT_INIT_SECTION_LIST(obj);
+    @call oself::MSG_META_SEND_CLASSED_EVENT(event, (TravelOption) TO_MODEL);
+}
+
+/* WriteApplicationInitTextObject: a text object that opens is emptied */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_INIT_TEXT_OBJECT
+{
+    (void) pself;
+    (void) oself;
+    if (opening)
+	@send obj::MSG_VIS_TEXT_DELETE_ALL();
+}
+
+/***********************************************************************
+ *		The page setup dialog
+ ***********************************************************************/
+
+/*
+ * WriteApplicationUpdateUIForFirstPage (_SECTION_SUPPORT): the first
+ * page number is disabled while "follows the last section" is set.
+ */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_UPDATE_UI_FOR_FIRST_PAGE
+{
+    (void) pself;
+    (void) oself;
+    (void) indeterminateBooleans;
+    (void) changedBooleans;
+    if (selectedBooleans & SF_PAGE_NUMBER_FOLLOWS_LAST_SECTION)
+	@send LayoutFirstPageValue::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else
+	@send LayoutFirstPageValue::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/*
+ * WriteApplicationUpdateUIForColumns: the column spacing and rule width
+ * are disabled for one column; the spacing is made applyable.
+ */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_UPDATE_UI_FOR_COLUMNS
+{
+    word columns = IntegerOf(value);
+
+    (void) pself;
+    (void) oself;
+    (void) stateFlags;
+    if (columns == 1) {
+	@send LayoutColumnSpacingDistance::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send LayoutColumnRuleWidthDistance::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    } else {
+	@send LayoutColumnSpacingDistance::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send LayoutColumnRuleWidthDistance::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    /* (the asm's last message went to the rule width, which bx:si named
+     * then) */
+    @send LayoutColumnRuleWidthDistance::MSG_GEN_MAKE_APPLYABLE();
+}
+
+/***********************************************************************
+ *		The document state and the UI that shows it
+ ***********************************************************************/
+
+/* SetEnabledIfNZ / SetEnabledIfZ: obj enabled (now) if the condition
+ * holds, else disabled */
+static void
+SetEnabled(optr obj, Boolean enabled)
+{
+    if (enabled)
+	@send obj::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send obj::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* SendListSetExcl: the item group's single selection, determinate */
+static void
+SendListSetExcl(optr obj, word value)
+{
+    @send obj::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(value, FALSE);
+}
+
+/* SendListSetNonExcl (_SECTION_SUPPORT): the boolean group's state */
+static void
+SendListSetNonExcl(optr obj, word value)
+{
+    @send obj::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(value, 0);
+}
+
+/* SendValueSetValue: the value's integer, determinate */
+static void
+SendValueSetValue(optr obj, word value)
+{
+    @send obj::MSG_GEN_VALUE_SET_INTEGER_VALUE(value, FALSE);
+}
+
+/* SendValueSetDistance: a distance in points*8 as the value's points
+ * (WWFixed: the 13.3 value shifted to 16.16) */
+static void
+SendValueSetDistance(optr obj, word distance)
+{
+    @send obj::MSG_GEN_VALUE_SET_VALUE((WWFixedAsDWord) distance << 13,
+				       FALSE);
+}
+
+/*
+ * UpdateUI: the UI objects of visibility (GroupsVisible: those that are
+ * up and so may need it) brought up to the data of WAI_uiData, for what
+ * notifications (NotifyFlags) tell changed.  The data are read anew for
+ * each object (the asm's derefData), the application's block may move.
+ */
+static void
+UpdateUI(optr oself, GroupsVisible visibility, NotifyFlags notifications)
+{
+    UIUpdateData *d;
+    PageSizeReport psr;
+    char name[MAX_SECTION_NAME_SIZE + 1];
+    word value;
+
+#define DATA()	(&WAI(oself)->WAI_uiData)
+
+    /* the page: "Delete Page" (not for the only page of a section) */
+    if ((notifications & NF_PAGE) && (visibility & GV_DELETE_PAGE)) {
+	d = DATA();
+	SetEnabled(@DeletePageTrigger, d->UIUD_section.SAE_numPages != 1);
+    }
+
+    /* the total number of pages: the print control's page range */
+    if ((notifications & NF_TOTAL_PAGES) && (visibility & GV_PRINT)) {
+	d = DATA();
+	@send WritePrintControl::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(
+		d->UIUD_startingPageNum,
+		d->UIUD_startingPageNum + d->UIUD_totalPages - 1);
+    }
+
+    /* the current section */
+    if (notifications & NF_SECTION) {
+	/* the print control's document size */
+	if (visibility & GV_PRINT) {
+	    d = DATA();
+	    @send WritePrintControl::MSG_PRINT_CONTROL_SET_DOC_SIZE(
+		d->UIUD_pageSize.XYS_width, d->UIUD_pageSize.XYS_height);
+	}
+
+	/* the page setup dialog */
+	if (visibility & GV_PAGE_SETUP) {
+	    /* (_SECTION_SUPPORT) the first page follows the last section
+	     * (not for the first section), else its number */
+	    d = DATA();
+	    SendListSetNonExcl(@LayoutFirstBooleanGroup,
+			       d->UIUD_section.SAE_flags &
+			       SF_PAGE_NUMBER_FOLLOWS_LAST_SECTION);
+	    d = DATA();
+	    SetEnabled(@LayoutFirstBooleanGroup,
+		       d->UIUD_currentSection != 0);
+	    d = DATA();
+	    SendValueSetValue(@LayoutFirstPageValue,
+			      d->UIUD_section.SAE_startingPageNum);
+	    d = DATA();
+	    SetEnabled(@LayoutFirstPageValue,
+		       !(d->UIUD_section.SAE_flags &
+			 SF_PAGE_NUMBER_FOLLOWS_LAST_SECTION));
+
+	    /* the columns: spacing and rule width only for more than one */
+	    d = DATA();
+	    value = d->UIUD_section.SAE_numColumns;
+	    SendValueSetValue(@LayoutColumnsValue, value);
+	    SetEnabled(@LayoutColumnSpacingDistance, value != 1);
+	    SetEnabled(@LayoutColumnRuleWidthDistance, value != 1);
+	    d = DATA();
+	    SendValueSetDistance(@LayoutColumnSpacingDistance,
+				 d->UIUD_section.SAE_columnSpacing);
+	    d = DATA();
+	    SendValueSetDistance(@LayoutColumnRuleWidthDistance,
+				 d->UIUD_section.SAE_ruleWidth);
+
+	    /* one master page or alternating ones */
+	    d = DATA();
+	    SendListSetExcl(@LayoutMasterPageList,
+			    d->UIUD_section.SAE_numMasterPages == 1 ? 0 : 1);
+
+	    /* the margins */
+	    d = DATA();
+	    SendValueSetDistance(@LayoutMarginLeftDistance,
+				 d->UIUD_section.SAE_leftMargin);
+	    d = DATA();
+	    SendValueSetDistance(@LayoutMarginTopDistance,
+				 d->UIUD_section.SAE_topMargin);
+	    d = DATA();
+	    SendValueSetDistance(@LayoutMarginRightDistance,
+				 d->UIUD_section.SAE_rightMargin);
+	    d = DATA();
+	    SendValueSetDistance(@LayoutMarginBottomDistance,
+				 d->UIUD_section.SAE_bottomMargin);
+
+	    /* the section's name (copied: the text reads it after we
+	     * return from the call, our block may move meanwhile) */
+	    d = DATA();
+	    memcpy(name, d->UIUD_sectionName, sizeof(name));
+	    name[MAX_SECTION_NAME_SIZE] = 0;
+	    @call LayoutSectionNameText::MSG_VIS_TEXT_REPLACE_ALL_PTR(name, 0);
+	}
+
+	/* the page size control (the asm left the margins of the report
+	 * as the stack had them: they are 0 here) */
+	if (visibility & GV_PAGE_SIZE) {
+	    d = DATA();
+	    memset(&psr, 0, sizeof(psr));
+	    psr.PSR_width = d->UIUD_pageSize.XYS_width;
+	    psr.PSR_height = d->UIUD_pageSize.XYS_height;
+	    psr.PSR_layout = d->UIUD_pageInfo;
+	    @call WritePageSizeControl::MSG_PZC_SET_PAGE_SIZE(&psr);
+	}
+
+	/* (_SECTION_SUPPORT) "Delete Section" (not for the only one) */
+	if (visibility & GV_SECTION_MENU) {
+	    d = DATA();
+	    SetEnabled(@DeleteSectionDialog, d->UIUD_totalSections != 1);
+	}
+
+	/* the title page: create it if there is none, else go to it or
+	 * delete it */
+	if (visibility & GV_TITLE_PAGE_MENU) {
+	    d = DATA();
+	    value = d->UIUD_flags & UIUF_TITLE_PAGE_EXISTS;
+	    SetEnabled(@CreateTitlePageTrigger, !value);
+	    SetEnabled(@GotoTitlePageTrigger, value != 0);
+	    SetEnabled(@DeleteTitlePageTrigger, value != 0);
+	}
+    }
+
+    /* the document */
+    if (notifications & NF_DOCUMENT) {
+	/* the drawing tools: disabled while the document's text is edited
+	 * (it has the target) outside page mode */
+	d = DATA();
+	SetEnabled(@GrObjDrawingTools,
+		   d->UIUD_displayMode == VLTDM_PAGE ||
+		   !(d->UIUD_flags & UIUF_DOCUMENT_IS_TARGET));
+
+	/* the view control: not in draft mode without styles */
+	d = DATA();
+	SetEnabled(@ViewControlGroup,
+		   d->UIUD_displayMode != VLTDM_DRAFT_WITHOUT_STYLES);
+
+	/* (_SECTION_SUPPORT) "Set First Section" */
+	if (visibility & GV_SET_FIRST_SECTION) {
+	    d = DATA();
+	    SendValueSetValue(@SetFirstSectionValue,
+			      d->UIUD_startingSectionNum);
+	}
+
+	/* the display mode list */
+	if (visibility & GV_DISPLAY_MODE) {
+	    d = DATA();
+	    SendListSetExcl(@ViewTypeList, d->UIUD_displayMode);
+	}
+    }
+#undef DATA
+}
+
+/*
+ * WriteApplicationVisibilityNotification: the group (GroupsVisible, the
+ * handle half of the optr) that comes up is noted and brought up to the
+ * document state in everything; one that goes away is dropped.
+ */
+@extern method WriteApplicationClass,
+	MSG_GEN_APPLICATION_VISIBILITY_NOTIFICATION
+{
+    GroupsVisible group = (GroupsVisible) OptrToHandle(obj);
+
+    if (opening) {
+	pself->WAI_visibility |= group;
+	UpdateUI(oself, group,
+		 NF_PAGE | NF_SECTION | NF_TOTAL_PAGES | NF_DOCUMENT);
+    } else
+	pself->WAI_visibility &= ~group;
+}
+
+/*
+ * WriteApplicationSetDocumentState: the document state (from the
+ * document, to be @call'ed) kept if it changed, and the UI that is up
+ * brought up to it for what flags (NotifyFlags) tell.
+ */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_SET_DOCUMENT_STATE
+{
+    GroupsVisible visibility = pself->WAI_visibility;
+
+    if (!memcmp(&pself->WAI_uiData, data, sizeof(UIUpdateData)))
+	return;
+    memcpy(&pself->WAI_uiData, data, sizeof(UIUpdateData));
+    UpdateUI(oself, visibility, flags);
+}
+
+/***********************************************************************
+ *		The clipboard: merging
+ ***********************************************************************/
+
+/*
+ * CheckForUsableMergeScrap: TRUE if there is NO usable merge scrap (the
+ * asm's carry: no normal item, or one without the spreadsheet format).
+ */
+static Boolean
+CheckForUsableMergeScrap(void)
+{
+    ClipboardQueryArgs query;
+    Boolean none = TRUE;
+
+    ClipboardQueryItem(0, &query);		/* just for pasting */
+    if (query.CQA_numFormats)
+	none = !ClipboardTestItemFormat(query.CQA_header,
+			FormatIDFromManufacturerAndType(
+				MANUFACTURER_ID_GEOWORKS, CIF_SPREADSHEET));
+    ClipboardDoneWithItem(query.CQA_header);
+    return none;
+}
+
+/*
+ * WriteApplicationClipboardNotifyNormalTransferItemChanged: the merge
+ * entries of the print dialog are enabled with a spreadsheet scrap; else
+ * disabled and the merge list set to MT_NONE.
+ */
+@extern method WriteApplicationClass,
+	MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    (void) pself;
+    (void) oself;
+    if (!CheckForUsableMergeScrap()) {
+	@call MergeOneEntry::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@call MergeAllEntry::MSG_GEN_SET_ENABLED(VUM_NOW);
+	return;
+    }
+    @call MergeList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(MT_NONE, FALSE);
+    @call MergeOneEntry::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @call MergeAllEntry::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		The date and time samples
+ ***********************************************************************/
+
+/*
+ * WriteApplicationUpdateSampleCommon: the text shows now in the format
+ * (DateTimeFormat).
+ */
+static void
+UpdateSampleCommon(optr text, word format)
+{
+    char buffer[DATE_TIME_BUFFER_SIZE];
+    TimerDateAndTime now;
+
+    TimerGetDateAndTime(&now);
+    (void) LocalFormatDateTime(buffer, (DateTimeFormat) format, &now);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buffer, 0);
+}
+
+/* WriteApplicationUpdateDateSample: the date list's format */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_UPDATE_DATE_SAMPLE
+{
+    (void) pself;
+    (void) oself;
+    (void) numSelections;
+    (void) stateFlags;
+    UpdateSampleCommon(@InsertDateSampleText, selection);
+}
+
+/* WriteApplicationUpdateTimeSample: the time list's format */
+@extern method WriteApplicationClass, MSG_WRITE_APPLICATION_UPDATE_TIME_SAMPLE
+{
+    (void) pself;
+    (void) oself;
+    (void) numSelections;
+    (void) stateFlags;
+    UpdateSampleCommon(@InsertTimeSampleText, selection);
+}
+
+/*
+ * WriteApplicationInitializeTimeSample: the sample set for the selected
+ * format when the box comes up (the asm did not look at opening)
+ */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_INITIALIZE_TIME_SAMPLE
+{
+    (void) pself;
+    (void) oself;
+    (void) obj;
+    (void) opening;
+    UpdateSampleCommon(@InsertTimeSampleText,
+		       @call TimeFormatList::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+}
+
+/* WriteApplicationInitializeDateSample: as for the time */
+@extern method WriteApplicationClass,
+	MSG_WRITE_APPLICATION_INITIALIZE_DATE_SAMPLE
+{
+    (void) pself;
+    (void) oself;
+    (void) obj;
+    (void) opening;
+    UpdateSampleCommon(@InsertDateSampleText,
+		       @call DateFormatList::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+}
+
+/***********************************************************************
+ *		Keys while the template wizard has the focus
+ ***********************************************************************/
+
+/*
+ * WriteApplicationKbdChar: while the focus is a template wizard, the
+ * menu, Windows and function keys (Express, calculator, F1-F12) and
+ * Ctrl with a letter are eaten; everything else goes to the superclass.
+ */
+@extern method WriteApplicationClass, MSG_META_KBD_CHAR
+{
+    optr focus = NullOptr;
+    byte cs = (byte) (character >> 8), ch = (byte) character;
+    byte ss = (byte) (flags >> 8);
+
+    (void) pself;
+    if (@call oself::MSG_META_GET_FOCUS_EXCL(&focus) &&
+	OptrToHandle(focus) &&
+	@call focus::MSG_META_IS_OBJECT_IN_CLASS(&WriteTemplateWizardClass)) {
+	if (cs == CS_CONTROL) {
+	    if (ch == VC_MENU || ch == VC_LWIN || ch == VC_RWIN ||
+		(ch >= VC_F1 && ch <= VC_F12))
+		return;
+	} else if (ss & (SS_LCTRL | SS_RCTRL)) {
+	    if ((ch >= C_CAP_A && ch <= C_CAP_Z) ||
+		(ch >= C_SMALL_A && ch <= C_SMALL_Z))
+		return;
+	}
+    }
+    @callsuper();
+}

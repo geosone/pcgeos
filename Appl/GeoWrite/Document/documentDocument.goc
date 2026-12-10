@@ -1,0 +1,499 @@
+/*
+ * documentDocument.goc -- after documentDocument.asm: WriteDocumentClass:
+ * a new document file (its map block, the element and style arrays and
+ * the block of the body, the attribute manager and the rulers), the
+ * template wizard, the page and document size sent to the view, the
+ * suspension of the document and of the primary's windows.
+ * Port32/ABI.md 13bt (GeoDraw, the model).
+ *
+ * Threads: the document, its body and articles run on the process
+ * thread, the display, its views, the primary and the template wizard
+ * on the UI thread.  A send to an object of this thread is a direct
+ * call, as the asm's ObjMessage without MF_FORCE_QUEUE.
+ */
+@include "writeInt.goh"
+@include "writeObjs.goh"
+@include "writeDocObjs.goh"
+
+/* the data templates (documentData.goc): a chunk of each names its
+ * block */
+@extern chunk SectionArray;		/* MapBlockTemp */
+@extern chunk CharAttrElements;		/* CharAttrElementTemp */
+@extern chunk TCharAttrElements;	/* CharAttrElementTVTemp */
+@extern chunk ParaAttrElements;		/* ParaAttrElementUSTemp */
+@extern chunk MParaAttrElements;	/* ParaAttrElementMetricTemp */
+@extern chunk GraphicElements;		/* GraphicElementTemp */
+@extern chunk TypeElements;		/* TypeElementTemp */
+@extern chunk NameElements;		/* NameElementTemp */
+@extern chunk TextStyleArray;		/* TextStyleTemp */
+@extern chunk LineAttrElements;		/* LineAttrElementTemp */
+@extern chunk AreaAttrElements;		/* AreaAttrElementTemp */
+@extern chunk GraphicStyleArray;	/* GraphicStyleTemp */
+
+/* the document's instance data (WriteDocument's part is GenDocument's) */
+#define DocInst(doc)	((WriteDocumentInstance *) ObjDerefGen(doc))
+
+/***********************************************************************
+ *		LocalizeNameArray
+ ***********************************************************************
+ * The names of the name array (chunk array) of the VM block: each
+ * element of the template ends in the chunk handle of its name, a
+ * localizable string in the same block; the element is resized and
+ * the handle replaced by the string (without the null)
+ * (LocalizeNameArrayElement).  The asm's ChunkArrayEnum is a loop over
+ * the elements here (the array moves as its elements grow); the string
+ * size is LocalStringSize, where the asm took the chunk's size less the
+ * null (the same for these strings).
+ */
+static void
+LocalizeNameArray(optr doc, word vmBlock, ChunkHandle array)
+{
+    MemHandle mem;
+    optr arr;
+    word count, i, size, strSize;
+    byte *elem;
+    ChunkHandle str;
+
+    (void) VMLock(GetFileHandle(doc), vmBlock, &mem);
+    arr = ConstructOptr(mem, array);
+    count = ChunkArrayGetCount(arr);
+    for (i = 0; i < count; i++) {
+	/* the chunk handle of the string, at the end of the element */
+	elem = ChunkArrayElementToPtr(arr, i, &size);
+	memcpy(&str, elem + size - sizeof(word), sizeof(word));
+	strSize = LocalStringSize(LMemDeref(ConstructOptr(mem, str)));
+
+	/* the element resized to fit the string, which is copied over */
+	ChunkArrayElementResize(arr, i, size - sizeof(word) + strSize);
+	elem = ChunkArrayElementToPtr(arr, i, &size);
+	memcpy(elem + size - strSize, LMemDeref(ConstructOptr(mem, str)),
+	       strSize);
+    }
+
+    VMDirty(mem);
+    VMUnlock(mem);
+}
+
+/***********************************************************************
+ *		GetDefaultWidthHeight
+ ***********************************************************************
+ * The spooler's default page size (the low words of the report).
+ */
+static void
+GetDefaultWidthHeight(word *width, word *height)
+{
+    PageSizeReport psr;
+
+    SpoolGetDefaultPageSizeInfo(&psr);
+    *width = (word) psr.PSR_width;
+    *height = (word) psr.PSR_height;
+}
+
+/* a data template duplicated into the file (its VM block) */
+static word
+DupData(optr doc, optr templateChunk)
+{
+    MemHandle mem;
+
+    return DuplicateAndAttachData(doc, OptrToHandle(templateChunk), &mem);
+}
+
+/***********************************************************************
+ *		WriteDocumentInitializeDocumentFile
+ ***********************************************************************
+ * A new file: the map block (its section names localized), its
+ * revision stamp and the page size of the first section (the metric
+ * margins and column spacing if the application measures in metric),
+ * the element and style arrays (the TV character attributes on a TV,
+ * the metric paragraph attributes in metric), the block of the body,
+ * the attribute manager and the rulers (the body's bounds, the attribute
+ * manager's arrays), the main article and the first section.  Undo is
+ * off meanwhile.  The superclass is not called (as in the asm).  No
+ * error.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_INITIALIZE_DOCUMENT_FILE
+{
+    WholeMeasurementType units;
+    Boolean metric;
+    word vmBlock;
+    MemHandle mem, body;
+    MapBlockHeader *map;
+    SectionArrayElement *section;
+    word width, height;
+    optr charTemp, paraTemp;
+    RectDWord bounds;
+    GrObjAttributeManagerArrayDesc desc;
+    MemHandle strings;
+    word article;
+
+    (void) pself;
+    IgnoreUndoAndFlush();
+
+    /* metric unless the application measures in US units */
+    units = @call GeodeGetAppObject(0)::
+	MSG_GEN_APPLICATION_GET_MEASUREMENT_TYPE();
+    metric = (units.WMT_measurementType != MEASURE_US);
+
+    /* the map block */
+    vmBlock = DuplicateAndAttachData(oself, OptrToHandle(@SectionArray),
+				     &mem);
+    LocalizeNameArray(oself, vmBlock, OptrToChunk(@SectionArray));
+    VMSetMapBlock(GetFileHandle(oself), vmBlock);
+    map = VMLock(GetFileHandle(oself), vmBlock, &mem);
+
+    map->MBH_revisionStamp = GetNowAsTimeStamp();
+
+    /* the page size, the first section metric if need be */
+    section = SectionArrayEToP(map, 0, NULL);
+    GetDefaultWidthHeight(&width, &height);
+    map->MBH_pageSize.XYS_width = width;
+    map->MBH_pageSize.XYS_height = height;
+    if (metric) {
+	section->SAE_columnSpacing = METRIC_DEFAULT_COLUMN_SPACING;
+	section->SAE_leftMargin = METRIC_DEFAULT_DOCUMENT_LEFT_MARGIN;
+	section->SAE_topMargin = METRIC_DEFAULT_DOCUMENT_TOP_MARGIN;
+	section->SAE_rightMargin = METRIC_DEFAULT_DOCUMENT_RIGHT_MARGIN;
+	section->SAE_bottomMargin = METRIC_DEFAULT_DOCUMENT_BOTTOM_MARGIN;
+    }
+
+    /* the attribute and style arrays */
+    charTemp = @CharAttrElements;
+    if (((UserGetDisplayType() >> 8) & DT_DISP_ASPECT_RATIO) ==
+				(DAR_TV << DT_DISP_ASPECT_RATIO_OFFSET))
+	charTemp = @TCharAttrElements;
+    map->MBH_charAttrElements = DupData(oself, charTemp);
+
+    paraTemp = metric ? @MParaAttrElements : @ParaAttrElements;
+    map->MBH_paraAttrElements = DupData(oself, paraTemp);
+
+    map->MBH_graphicElements = DupData(oself, @GraphicElements);
+    map->MBH_typeElements = DupData(oself, @TypeElements);
+    map->MBH_nameElements = DupData(oself, @NameElements);
+
+    map->MBH_textStyles = DupData(oself, @TextStyleArray);
+    LocalizeNameArray(oself, map->MBH_textStyles,
+		      OptrToChunk(@TextStyleArray));
+
+    map->MBH_lineAttrElements = DupData(oself, @LineAttrElements);
+    map->MBH_areaAttrElements = DupData(oself, @AreaAttrElements);
+
+    map->MBH_graphicStyles = DupData(oself, @GraphicStyleArray);
+    LocalizeNameArray(oself, map->MBH_graphicStyles,
+		      OptrToChunk(@GraphicStyleArray));
+
+    /* the block of the body, the attribute manager and the rulers */
+    map->MBH_grobjBlock = DuplicateAndAttachObj(oself,
+					OptrToHandle(@MainBody), &body);
+
+    /* the body's bounds: the default page width; the bottom 0 (the
+     * sections give the height later) */
+    GetDefaultWidthHeight(&width, &height);
+    bounds.RD_right = width;
+    bounds.RD_bottom = 0;
+    bounds.RD_left = 0;
+    bounds.RD_top = 0;
+    @call ConstructOptr(body, OptrToChunk(@MainBody))::
+	MSG_GB_SET_BOUNDS(&bounds);
+
+    /* the attribute manager's arrays */
+    desc.GOAMAD_lineAttrArrayHandle = map->MBH_lineAttrElements;
+    desc.GOAMAD_lineDefaultElement = LINE_ATTR_NORMAL;
+    desc.GOAMAD_areaAttrArrayHandle = map->MBH_areaAttrElements;
+    desc.GOAMAD_areaDefaultElement = AREA_ATTR_NORMAL;
+    desc.GOAMAD_grObjStyleArrayHandle = map->MBH_graphicStyles;
+    desc.GOAMAD_charAttrArrayHandle = map->MBH_charAttrElements;
+    desc.GOAMAD_charDefaultElement = CHAR_ATTR_NORMAL;
+    desc.GOAMAD_paraAttrArrayHandle = map->MBH_paraAttrElements;
+    desc.GOAMAD_paraDefaultElement = PARA_ATTR_NORMAL;
+    desc.GOAMAD_typeArrayHandle = map->MBH_typeElements;
+    desc.GOAMAD_typeDefaultElement = TYPE_ATTR_NORMAL;
+    desc.GOAMAD_graphicArrayHandle = map->MBH_graphicElements;
+    desc.GOAMAD_nameArrayHandle = map->MBH_nameElements;
+    desc.GOAMAD_textStyleArrayHandle = map->MBH_textStyles;
+    @call ConstructOptr(body, OptrToChunk(@AttributeManager))::
+	MSG_GOAM_ATTACH_AND_CREATE_ARRAYS(&desc);
+
+    /* the main article */
+    strings = OptrToHandle(@MainArticleName);
+    MemLock(strings);
+    (void) CreateNewArticle(oself, LMemDeref(@MainArticleName), &article);
+    MemUnlock(strings);
+    /* the map block may have moved (the article's name added) */
+    map = MemDeref(mem);
+
+    /* the first section */
+    InitNewSection(oself, map, 0);
+
+    /* (by the handle: the asm's bp; the block may have moved again) */
+    VMDirty(mem);
+    VMUnlock(mem);
+
+    AcceptUndo();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		WriteDocumentInitiateTemplateWizard
+ ***********************************************************************
+ * Nothing while a modal window is up ("Done" handling).  Else every
+ * window of the primary suspended (a clean look while the wizard finds
+ * out whether the document has one), the wizard's block duplicated
+ * (run by the application's thread), the dialog added to the
+ * application, its image told the document's path, the wizard told the
+ * document and made usable.  MSG_WRITE_DOCUMENT_UNSUSPEND_WIN_UPDATE
+ * resumes the windows.
+ */
+@extern method WriteDocumentClass, MSG_GEN_DOCUMENT_INITIATE_TEMPLATE_WIZARD
+{
+    optr app;
+    WindowHandle win;
+    ThreadHandle thread;
+    MemHandle wizard;
+
+    (void) pself;
+    app = GeodeGetAppObject(0);
+    if (OptrToHandle(@call app::MSG_GEN_APPLICATION_GET_MODAL_WIN()))
+	return;
+
+    win = @call WritePrimary::MSG_VIS_QUERY_WINDOW();
+    WriteSuspendWindowTree(win);
+
+    thread = (ThreadHandle) MemGetInfo(OptrToHandle(app), MGIT_EXEC_THREAD);
+    wizard = ObjDuplicateResource(OptrToHandle(@TemplateWizardDialog), 0,
+				  thread);
+    @call app::MSG_GEN_ADD_CHILD(
+		ConstructOptr(wizard, OptrToChunk(@TemplateWizardDialog)),
+		CCO_LAST | CCF_MARK_DIRTY);
+
+    @call ConstructOptr(wizard, OptrToChunk(@TemplateWizardDocumentImage))::
+	MSG_WRITE_TEMPLATE_IMAGE_SET_IMAGE_PATH(params->DCP_path,
+						params->DCP_diskHandle);
+    @send ConstructOptr(wizard, OptrToChunk(@TemplateWizardDialog))::
+	MSG_WRITE_TEMPLATE_WIZARD_INITIALIZE(oself);
+    @send ConstructOptr(wizard, OptrToChunk(@TemplateWizardDialog))::
+	MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/***********************************************************************
+ *		WriteSuspendWindowTree, WriteUnSuspendWindowTree
+ ***********************************************************************
+ * Window updates suspended (resumed) for win, then for its first child
+ * and that child's next sibling, each the same way (so a window's third
+ * and later children are not reached: the asm's recursion, kept).
+ * 0: nothing.
+ */
+void
+WriteSuspendWindowTree(WindowHandle win)
+{
+    WindowHandle child = 0, sibling = 0;
+
+    if (!win)
+	return;
+    WinSuspendUpdate(win);
+    WinGetInfo(win, WIT_FIRST_CHILD_WIN, &child);
+    if (!child)
+	return;
+    WriteSuspendWindowTree(child);
+    WinGetInfo(child, WIT_NEXT_SIBLING_WIN, &sibling);
+    WriteSuspendWindowTree(sibling);
+}
+
+void
+WriteUnSuspendWindowTree(WindowHandle win)
+{
+    WindowHandle child = 0, sibling = 0;
+
+    if (!win)
+	return;
+    WinUnSuspendUpdate(win);
+    WinGetInfo(win, WIT_FIRST_CHILD_WIN, &child);
+    if (!child)
+	return;
+    WriteUnSuspendWindowTree(child);
+    WinGetInfo(child, WIT_NEXT_SIBLING_WIN, &sibling);
+    WriteUnSuspendWindowTree(sibling);
+}
+
+/***********************************************************************
+ *		SendPageSizeToView
+ ***********************************************************************
+ * The page size (the document's width, the page height) to the main
+ * view as ATTR_GEN_VIEW_PAGE_SIZE (saved to state).  map is not used
+ * (the asm's es was not read either).
+ */
+void
+SendPageSizeToView(optr doc, MapBlockHeader *map)
+{
+    WriteDocumentInstance *inst;
+    XYSize pageSize;
+    MemHandle display;
+
+    (void) map;
+    AssertIsWriteDocument(doc);
+    inst = DocInst(doc);
+    pageSize.XYS_height = inst->WDI_pageHeight;
+    pageSize.XYS_width = (word) inst->WDI_size.PD_x;
+    display = inst->GDI_display;
+
+    @call ConstructOptr(display, OptrToChunk(@MainView))::
+	MSG_META_ADD_VAR_DATA(ATTR_GEN_VIEW_PAGE_SIZE | VDF_SAVE_TO_STATE,
+			      sizeof(XYSize), &pageSize);
+}
+
+/***********************************************************************
+ *		SendDocumentSizeToView
+ ***********************************************************************
+ * The document's size to the view, unless the document is suspended
+ * (or suspended for appending regions): then later (WDS_SEND_SIZE_
+ * PENDING, UnsuspendDocument).
+ */
+void
+SendDocumentSizeToView(optr doc, MapBlockHeader *map)
+{
+    WriteDocumentInstance *inst;
+
+    AssertIsWriteDocument(doc);
+    inst = DocInst(doc);
+    if (inst->WDI_suspendCount ||
+	(inst->WDI_state & WDS_SUSPENDED_FOR_APPENDING_REGIONS)) {
+	inst->WDI_state |= WDS_SEND_SIZE_PENDING;
+	return;
+    }
+    EC_ERROR_IF(inst->WDI_state & WDS_SEND_SIZE_PENDING,
+		SEND_SIZE_LOGIC_ERROR);
+    ReallySendDocumentSizeToView(doc, map);
+}
+
+/***********************************************************************
+ *		ReallySendDocumentSizeToView
+ ***********************************************************************
+ * In page mode the view's size from the body's bounds, the size (without
+ * the page border) kept in WDI_size; in every mode the page height in
+ * WDI_pageHeight.
+ */
+void
+ReallySendDocumentSizeToView(optr doc, MapBlockHeader *map)
+{
+    optr body, view;
+    dword width, height;
+    WriteDocumentInstance *inst;
+
+    AssertIsWriteDocument(doc);
+    if (map->MBH_displayMode == VLTDM_PAGE) {
+	body = ConstructOptr(WriteVMBlockToMemBlock(doc, map->MBH_grobjBlock),
+			     OptrToChunk(@MainBody));
+	view = ConstructOptr(DocInst(doc)->GDI_display,
+			     OptrToChunk(@MainView));
+	SetViewSize(body, view, &width, &height);
+
+	inst = DocInst(doc);
+	inst->WDI_size.PD_x = (sdword) width;
+	inst->WDI_size.PD_y = (sdword) height;
+    }
+
+    DocInst(doc)->WDI_pageHeight = map->MBH_pageSize.XYS_height;
+}
+
+/***********************************************************************
+ *		SetViewSize
+ ***********************************************************************
+ * The body's bounds, with the page border around them, as the view's
+ * document bounds (sent); returns the body's right and bottom (the
+ * size without the border).  display is the view.
+ */
+void
+SetViewSize(optr body, optr display, dword *width, dword *height)
+{
+    RectDWord r;
+
+    @call body::MSG_GB_GET_BOUNDS(&r);
+
+    *width = r.RD_right;
+    *height = r.RD_bottom;
+    r.RD_left -= PAGE_BORDER_SIZE;
+    r.RD_top -= PAGE_BORDER_SIZE;
+    r.RD_right += PAGE_BORDER_SIZE;
+    r.RD_bottom += PAGE_BORDER_SIZE;
+
+    @send display::MSG_GEN_VIEW_SET_DOC_BOUNDS(r.RD_bottom, r.RD_right,
+					       r.RD_top, r.RD_left);
+}
+
+/***********************************************************************
+ *		SuspendDocument
+ ***********************************************************************
+ * The first suspension of the document suspends all articles and the
+ * main body.
+ */
+void
+SuspendDocument(optr doc, MapBlockHeader *map)
+{
+    WriteDocumentInstance *inst;
+
+    AssertIsWriteDocument(doc);
+    inst = DocInst(doc);
+    if (++inst->WDI_suspendCount != 1)
+	return;
+
+    SendToAllArticles(doc, map, @record WriteArticleClass::MSG_META_SUSPEND());
+    @send ConstructOptr(WriteVMBlockToMemBlock(doc, map->MBH_grobjBlock),
+			OptrToChunk(@MainBody))::MSG_META_SUSPEND();
+}
+
+/***********************************************************************
+ *		UnsuspendDocument
+ ***********************************************************************
+ * The last unsuspension sends the size to the view if that is pending
+ * (and the document is not suspended for appending regions), then
+ * unsuspends all articles and the main body.  The document's instance
+ * is dereferenced again after the articles (a revert to the auto-save
+ * may move it).
+ */
+void
+UnsuspendDocument(optr doc, MapBlockHeader *map)
+{
+    WriteDocumentInstance *inst;
+
+    AssertIsWriteDocument(doc);
+    inst = DocInst(doc);
+    if (--inst->WDI_suspendCount != 0)
+	return;
+
+    if (!(inst->WDI_state & WDS_SUSPENDED_FOR_APPENDING_REGIONS) &&
+	(inst->WDI_state & WDS_SEND_SIZE_PENDING)) {
+	inst->WDI_state &= ~WDS_SEND_SIZE_PENDING;
+	ReallySendDocumentSizeToView(doc, map);
+    }
+
+    SendToAllArticles(doc, map,
+		      @record WriteArticleClass::MSG_META_UNSUSPEND());
+    @send ConstructOptr(WriteVMBlockToMemBlock(doc, map->MBH_grobjBlock),
+			OptrToChunk(@MainBody))::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		WriteDocumentSetDocBounds
+ ***********************************************************************
+ * The size (right, bottom) kept in WDI_size, then the superclass.
+ */
+@extern method WriteDocumentClass, MSG_VIS_CONTENT_SET_DOC_BOUNDS
+{
+    pself->WDI_size.PD_x = right;
+    pself->WDI_size.PD_y = bottom;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		WriteDocumentDrawUnSuspend
+ ***********************************************************************
+ * The windows of the primary suspended for the template wizard resumed.
+ */
+@extern method WriteDocumentClass, MSG_WRITE_DOCUMENT_UNSUSPEND_WIN_UPDATE
+{
+    WindowHandle win;
+
+    (void) pself;
+    (void) oself;
+    win = @call WritePrimary::MSG_VIS_QUERY_WINDOW();
+    WriteUnSuspendWindowTree(win);
+}
