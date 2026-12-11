@@ -6796,8 +6796,11 @@ are left out), the constants, the variables and the routines.
     `GVI_vertLink`) goes round them as `MSG_GEN_VIEW_SET_ORIGIN_LOW`,
     the horizontal part along the vertical links, the vertical part
     along the horizontal ones (`GenViewSendToLinksIfNeededDirection`;
-    GeoWrite's ruler views, `app.geowrite` step 9). Not yet: the scale
-    passed on to linked views, panning, ink, floating scrollers.
+    GeoWrite's ruler views, `app.geowrite` step 9). A new scale
+    (`MSG_GEN_VIEW_SCALE_LOW`) goes round all the links the same way, so
+    each linked view scales (a `RulerViewClass` only along its ruler;
+    `app.geowrite` steps 31 to 34). Not yet: panning, ink, floating
+    scrollers.
   - **The content** (`CComp/copenContent.goc`, `CSpec/cspecContent.goc`;
     `Internal/SpecUI/olContentClass.goh`): `OLBuildContent` makes a
     GenContent an `OLContentClass` (a VisContent whose visual parent is
@@ -11990,7 +11993,7 @@ the .def files, `writeProto.goh` the routines shared between files
   flags); `MSG_VIS_CLOSE` stops the cursor notification timer, ends a
   selection and aborts a quick transfer as the asm; the ruler's region
   offset adds the gstate translation for small text objects only;
-  linked views follow a scroll (13 CView). ssmeta (merge) and compress
+  linked views follow a scroll and a new scale (13 CView). ssmeta (merge) and compress
   (help files) are loaded by host name and called by entry number, as
   convert (13bx).
 - **Text wrap** (graphics with a wrap type): GeoWrite makes each
@@ -12013,8 +12016,9 @@ the .def files, `writeProto.goh` the routines shared between files
   keyboard, the ruler following the view with its zero on the margin,
   saved, closed and opened again, 90 lines making a second page and
   region, a rectangle with "wrap around" over the top left that the
-  text flows beside (more lines, fewer again once it is gone), printed
-  to PostScript through the print dialog (the text in the file), a converted GeoWorks 1.2 document (`RESUME#1.000` of
+  text flows beside (more lines, fewer again once it is gone), zoomed
+  to 150% and back with the ruler's view along, printed to PostScript
+  through the print dialog (the text in the file), a converted GeoWorks 1.2 document (`RESUME#1.000` of
   `$GEOS12_DOCS`, skipped when absent) opened with its text, quit.
   `GEOWRITE_SHOT` / `GEOWRITE_SHOT_AT` take screenshots. Not yet
   compared with the 16-bit GeoWrite (the reference run stopped with

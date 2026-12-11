@@ -512,6 +512,19 @@ int main(int argc, char **argv)
     printf("unwrapped: lines %u, saved %u, attrs %#x\n", V(0), V(1),
 	   V(2));
     CHECK(V(0) == 1 && V(1) && !(V(2) & 0x0200));
+    /* 31-34. zoomed to 150% and back: the ruler (a linked view) along */
+    step(31);
+    POLL(32, V(3) == 0x180);
+    printf("zoom: view %#x, ruler view %#x/%#x, ruler %#x\n", V(0), V(1),
+	   V(2), V(3));
+    CHECK(V(0) == 0x180 && V(1) == 0x180 && V(2) == 0x100 &&
+	  V(3) == 0x180);
+    Shot(32);
+    step(33);
+    POLL(34, V(3) == 0x100);
+    printf("unzoomed: view %#x, ruler view %#x, ruler %#x\n", V(0), V(1),
+	   V(3));
+    CHECK(V(0) == 0x100 && V(1) == 0x100 && V(3) == 0x100);
     /* 21-24. print: File > Print, the dialog, to a file in DOCUMENT */
     step(21);
     POLL(22, V(0));
