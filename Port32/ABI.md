@@ -12290,7 +12290,11 @@ class are in the manager that declares it.
   (`DayPlanInsertETEResult` ...).  `MSG_MONTH_DRAW_EVENTS` hands the
   day plan its print range in a static (one print job at a time): the
   asm queued a stack copy, a call from the UI thread would deadlock on
-  the print control.
+  the print control.  `MSG_DP_SCROLL_INTO_SUBVIEW`, which a DayEvent
+  queues, takes its `MakeRectVisibleParams` at `ss:bp`, so the event
+  carries the structure (§5): a pointer to the sender's stack went
+  stale in the queue, and on the 32-bit hosts the view scrolled away
+  and dropped the new event's selection.
 - **Changes against the asm** (comments at each): loops on a zero count
   (`GetDaysEvents`, `BufferFreeMem`) ran 65536 times; DB items changed
   without being dirtied (`MSG_DE_RETRIEVE_TEXT`, `RepeatInitFile`,
