@@ -1,0 +1,749 @@
+/***********************************************************************
+ * tedit.goc -- the Text File Editor (tedit.asm in C): DOS text files in
+ * a large text object.  The document is a native file; it is read into
+ * the text object when its UI is made and written out, converted to
+ * the DOS character set with CR-LF line ends, when it is saved.
+ *
+ * The build is tedit.asm's with SPELL_CONTROL and without FAX_SUPPORT,
+ * SBCS.  Port32/ABI.md 13cd.
+ ***********************************************************************/
+@include "teditInt.goh"
+@include "teditObjs.goh"	/* the UI's objects (uic -g) */
+
+#include <string.h>
+
+/* the default point size of the next document */
+static word defaultPointSize;
+
+@classdecl TEProcessClass, neverSaved;
+@classdecl TEDocumentClass;
+@classdecl TELargeTextClass;
+
+static void WriteDataToFile(optr doc, FileHandle file, Boolean *error);
+static void ReadDataFromFile(optr doc);
+static void DisplayErrorDialog(optr doc, ChunkHandle string);
+
+/* the text object of a document (in its duplicated display block) */
+#define TextOf(display)	ConstructOptr((display), OptrToChunk(@TETextEdit))
+
+/***********************************************************************
+ *		TESendToAppGCNList
+ ***********************************************************************
+ * SYNOPSIS:	Add the process to, or remove it from, a GCN list of the
+ *		application object.
+ ***********************************************************************/
+static void
+TESendToAppGCNList(Boolean add, word listType)
+{
+    optr process = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    if (add)
+	@send application::MSG_META_GCN_LIST_ADD(process, listType,
+						 MANUFACTURER_ID_GEOWORKS);
+    else
+	@send application::MSG_META_GCN_LIST_REMOVE(process, listType,
+						    MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		TEOpenApplication
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_PROCESS_OPEN_APPLICATION: the process on the
+ *		point size notification; the default point size from the
+ *		moniker font's, unless restored from state with one.
+ ***********************************************************************/
+@method TEProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    FontID font;
+    word size;
+
+    @callsuper();
+
+    TESendToAppGCNList(TRUE,
+		       GAGCNLT_APP_TARGET_NOTIFY_TEXT_CHAR_ATTR_CHANGE);
+
+    /* even if restoring from state, set the point size if none is set
+     * yet (GWNT_TEXT_CHAR_ATTR_CHANGE will overwrite it if it wants) */
+    if (defaultPointSize && (attachFlags & AAF_RESTORING_FROM_STATE))
+	return;
+    UserGetDefaultMonikerFont(&font, &size);
+    if ((sword) size <= 10)
+	defaultPointSize = 9;
+    else if ((sword) size <= 13)
+	defaultPointSize = 12;
+    else
+	defaultPointSize = 14;
+}
+
+/***********************************************************************
+ *		TECloseApplication
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_PROCESS_CLOSE_APPLICATION: the process off the
+ *		point size notification; no extra state block.
+ ***********************************************************************/
+@method TEProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    TESendToAppGCNList(FALSE,
+		       GAGCNLT_APP_TARGET_NOTIFY_TEXT_CHAR_ATTR_CHANGE);
+    return 0;
+}
+
+/***********************************************************************
+ *		TENotifyWithDataBlock
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_NOTIFY_WITH_DATA_BLOCK: a character attribute
+ *		change gives the default point size.
+ ***********************************************************************/
+@method TEProcessClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    VisTextNotifyCharAttrChange *n;
+
+    if (data && manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_TEXT_CHAR_ATTR_CHANGE) {
+	n = MemLock(data);
+	defaultPointSize = n->VTNCAC_charAttr.VTCA_pointSize.WBF_int;
+	MemUnlock(data);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		TEProcessTextUserModified
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_TEXT_USER_MODIFIED: the user changed the text;
+ *		the text's document (its block's output, not the model,
+ *		which may not be up to date) is marked dirty.
+ ***********************************************************************/
+@method TEProcessClass, MSG_META_TEXT_USER_MODIFIED
+{
+    EventHandle ev;
+
+    ev = @record GenDocumentClass::MSG_GEN_DOCUMENT_MARK_DIRTY();
+    @send obj::MSG_META_SEND_CLASSED_EVENT(ev, TO_OBJ_BLOCK_OUTPUT);
+}
+
+/***********************************************************************
+ *		TEDocumentAttach
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_ATTACH: the text gets its VM file (the
+ *		clipboard's), so it always has one.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_META_ATTACH
+{
+    @call TextOf(pself->GDI_display)::MSG_VIS_TEXT_SET_VM_FILE(
+					ClipboardGetClipboardFile());
+    @callsuper();
+}
+
+/***********************************************************************
+ *		TEDocumentPhysicalSave
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_DOCUMENT_PHYSICAL_SAVE: the text written to the
+ *		document's file.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_GEN_DOCUMENT_PHYSICAL_SAVE
+{
+    Boolean failed = FALSE;
+
+    WriteDataToFile(oself, pself->GDI_fileHandle, &failed);
+    *error = failed ? ERROR_WRITE_FAULT : 0;
+    return failed;
+}
+
+/***********************************************************************
+ *		TEDocumentPhysicalSaveAsFileHandle
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_DOCUMENT_PHYSICAL_SAVE_AS_FILE_HANDLE: the text
+ *		written to a new file.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_GEN_DOCUMENT_PHYSICAL_SAVE_AS_FILE_HANDLE
+{
+    Boolean failed = FALSE;
+
+    (void) pself;
+    WriteDataToFile(oself, file, &failed);
+    *error = failed ? ERROR_WRITE_FAULT : 0;
+    return failed;
+}
+
+/***********************************************************************
+ *		ConvertBufferToDos
+ ***********************************************************************
+ * SYNOPSIS:	Convert a buffer of GEOS text to the DOS character set
+ *		(unknown characters become '_', which should never
+ *		happen) with each CR followed by an LF; the last block
+ *		ends in CR-LF.
+ * PASS:	buf  = the buffer (READ_WRITE_BLOCK_SIZE bytes)
+ *		size = the bytes of text at its start (at most half)
+ *		last = TRUE if this is the last block
+ * RETURN:	the new size
+ ***********************************************************************/
+static word
+ConvertBufferToDos(char *buf, word size, Boolean last)
+{
+    char *src = buf + READ_WRITE_BLOCK_SIZE / 2;
+    word n, out = 0;
+
+    (void) LocalGeosToDos(buf, size, '_');
+
+    /* move the data to the end of the block, then expand it to the
+     * start */
+    memmove(src, buf, size);
+    for (n = 0; n < size; n++) {
+	if (src[n] == C_CR)
+	    buf[out++] = C_CR, buf[out++] = C_LF;
+	else
+	    buf[out++] = src[n];
+    }
+
+    /* if this is the last block make sure that it ends in a CR-LF */
+    if (last && (out == 0 || buf[out - 1] != C_LF)) {
+	buf[out++] = C_CR;
+	buf[out++] = C_LF;
+    }
+    return out;
+}
+
+/***********************************************************************
+ *		WriteDataToFile
+ ***********************************************************************
+ * SYNOPSIS:	Write the document's text to a file, in blocks converted
+ *		to DOS; an error is reported to the user.
+ * PASS:	doc   = the document
+ *		file  = the file
+ * RETURN:	*error TRUE if the file could not be written
+ ***********************************************************************/
+static void
+WriteDataToFile(optr doc, FileHandle file, Boolean *error)
+{
+    GenDocumentInstance *gdi;
+    MemHandle display, buffer = 0;
+    optr text;
+    VisTextRange range;
+    TextReference ref;
+    dword start, left;
+    word blockSize, size;
+    char *buf;
+
+    gdi = ObjDerefGen(doc);
+    display = gdi->GDI_display;
+    if (!display)
+	return;
+    text = TextOf(display);
+
+    if (FileTruncate(file, 0, FALSE)) {
+	*error = TRUE;
+	goto reportError;
+    }
+
+    /* get the text size (into range.VTR_end) */
+    range.VTR_start = 0;
+    range.VTR_end = TEXT_ADDRESS_PAST_END;
+    @call text::MSG_VIS_TEXT_GET_RANGE(&range, 0);
+
+    buffer = MemAlloc(READ_WRITE_BLOCK_SIZE, HF_DYNAMIC,
+		      HAF_NO_ERR | HAF_LOCK);
+    buf = MemDeref(buffer);
+
+    while (range.VTR_start != range.VTR_end) {
+	/* get a chunk of text (half the buffer: CR-LF expansion) */
+	start = range.VTR_start;
+	left = range.VTR_end - start;
+	if (left > READ_WRITE_BLOCK_SIZE / 2)
+	    left = READ_WRITE_BLOCK_SIZE / 2;
+	blockSize = (word) left;
+	range.VTR_start = start + left;
+
+	memset(&ref, 0, sizeof(ref));
+	ref.TR_type = TRT_POINTER;
+	ref.TR_ref.TRU_pointer.TRP_pointer = buf;
+	(void) @call text::MSG_VIS_TEXT_GET_TEXT_RANGE(0, ref,
+						       start + left, start);
+
+	size = ConvertBufferToDos(buf, blockSize,
+				  range.VTR_start == range.VTR_end);
+	if (FileWrite(file, buf, size, FALSE) != size) {
+	    *error = TRUE;
+	    goto reportError;
+	}
+    }
+
+    @call text::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    MemFree(buffer);
+    FileCommit(file, FALSE);
+    return;
+
+reportError:
+    DisplayErrorDialog(doc, OptrToChunk(@FileWriteErrorString));
+    if (buffer)
+	MemFree(buffer);
+}
+
+/***********************************************************************
+ *		ConvertBufferToGeos
+ ***********************************************************************
+ * SYNOPSIS:	Convert a buffer of DOS text to GEOS: unknown characters
+ *		become C_CTRL_A, linefeeds go, and control characters
+ *		other than tab, CR and page break are removed (a Ctrl-Z
+ *		at the end without a warning: DOS programs often end
+ *		files so).
+ * PASS:	buf  = the buffer
+ *		size = its bytes
+ *		*changed = set non-zero if characters were removed
+ * RETURN:	the new size
+ ***********************************************************************/
+static word
+ConvertBufferToGeos(char *buf, word size, word *changed)
+{
+    word n, out = 0;
+    char c;
+
+    (void) LocalDosToGeos(buf, size, C_CTRL_A);
+    for (n = 0; n < size; n++) {
+	c = buf[n];
+	if (c == C_CTRL_Z) {
+	    if (n + 1 != size)
+		(*changed)++;
+	    continue;
+	}
+	if (c == C_LF)
+	    continue;			/* ignore linefeeds */
+	if (c == C_PAGE_BREAK || c == C_TAB || c == C_CR ||
+	    (byte) c >= ' ') {
+	    buf[out++] = c;
+	    continue;
+	}
+	(*changed)++;			/* another control character */
+    }
+    return out;
+}
+
+/***********************************************************************
+ *		ReadDataFromFile
+ ***********************************************************************
+ * SYNOPSIS:	Read the document's file into its text object (as one
+ *		change: no undo), then the default point size; errors
+ *		and removed characters are reported to the user.
+ ***********************************************************************/
+static void
+ReadDataFromFile(optr doc)
+{
+    GenDocumentInstance *gdi;
+    MemHandle display, buffer;
+    FileHandle file;
+    optr text;
+    dword textSize = 0;
+    word modified = 0, count, err;
+    ChunkHandle message = 0;
+    char *buf;
+    WWFixed size;
+
+    gdi = ObjDerefGen(doc);
+    display = gdi->GDI_display;
+    file = gdi->GDI_fileHandle;
+    text = TextOf(display);
+
+    FilePos(file, 0, FILE_POS_START);
+    @send process::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(TRUE);
+    @send text::MSG_META_SUSPEND();
+    @send text::MSG_VIS_TEXT_DELETE_ALL();
+
+    buffer = MemAlloc(READ_WRITE_BLOCK_SIZE, HF_DYNAMIC,
+		      HAF_NO_ERR | HAF_LOCK);
+    buf = MemDeref(buffer);
+    FilePos(file, 0, FILE_POS_START);
+
+    for (;;) {
+	/* read in the data from the document */
+	count = FileRead(file, buf, READ_WRITE_BLOCK_SIZE, FALSE);
+	err = ThreadGetError();
+	if (err && err != ERROR_SHORT_READ_WRITE) {
+	    message = OptrToChunk(@FileReadErrorString);
+	    break;
+	}
+	if (!count) {
+	    if (modified)
+		message = OptrToChunk(@CharactersFilteredString);
+	    break;
+	}
+	count = ConvertBufferToGeos(buf, count, &modified);
+	if (!count)
+	    continue;
+	textSize += count;
+
+	/* append the data to the text object */
+	@send text::MSG_VIS_TEXT_APPEND_BLOCK(buffer, count);
+	if (@call text::MSG_VIS_TEXT_GET_TEXT_SIZE() != textSize) {
+	    message = OptrToChunk(@FileTooBigString);
+	    break;
+	}
+    }
+    if (message)
+	DisplayErrorDialog(doc, message);
+    MemFree(buffer);
+
+    @send text::MSG_VIS_TEXT_SELECT_START();
+
+    /* change to the default point size (marked user modified first,
+     * so the document is not made dirty) */
+    size.WWF_int = (sword) defaultPointSize;
+    size.WWF_frac = 0;
+    @send text::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    @call text::MSG_VIS_TEXT_SET_POINT_SIZE(
+		size, TEXT_ADDRESS_PAST_END, 0);
+    /* clear the modified bit, so actual changes later will enable the
+     * save trigger */
+    @send text::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+
+    @send text::MSG_META_UNSUSPEND();
+    @send process::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
+}
+
+/***********************************************************************
+ *		DisplayErrorDialog
+ ***********************************************************************
+ * SYNOPSIS:	A notification with a string of StringsUI, the document's
+ *		name its first argument.
+ ***********************************************************************/
+static void
+DisplayErrorDialog(optr doc, ChunkHandle string)
+{
+    GenDocumentInstance *gdi = ObjDerefGen(doc);
+    FileLongName name;
+
+    strcpy(name, gdi->GDI_fileName);
+    MemLock(OptrToHandle(@FileReadErrorString));
+    (void) UserStandardDialog(NULL, NULL, NULL, name,
+		LMemDerefHandles(OptrToHandle(@FileReadErrorString), string),
+		(CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@FileReadErrorString));
+}
+
+/***********************************************************************
+ *		TEDocumentCreateUIForDocument
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_DOCUMENT_CREATE_UI_FOR_DOCUMENT: the text made
+ *		large (the clipboard's VM file), then the file read in.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_GEN_DOCUMENT_CREATE_UI_FOR_DOCUMENT
+{
+    GenDocumentInstance *gdi;
+    optr text;
+
+    @callsuper();
+    gdi = ObjDerefGen(oself);
+    text = TextOf(gdi->GDI_display);
+    @call text::MSG_VIS_TEXT_SET_VM_FILE(ClipboardGetClipboardFile());
+    @call text::MSG_VIS_LARGE_TEXT_CREATE_DATA_STRUCTURES();
+    @call text::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    ReadDataFromFile(oself);
+}
+
+/***********************************************************************
+ *		TEDocumentAttachUIToDocument
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_DOCUMENT_ATTACH_UI_TO_DOCUMENT: the text a visual
+ *		child of the document, with its VM file, the target and
+ *		the focus.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_GEN_DOCUMENT_ATTACH_UI_TO_DOCUMENT
+{
+    GenDocumentInstance *gdi;
+    optr text;
+
+    @callsuper();
+    gdi = ObjDerefGen(oself);
+    text = TextOf(gdi->GDI_display);
+    @call oself::MSG_VIS_ADD_CHILD(text, 0);
+    @call text::MSG_VIS_TEXT_SET_VM_FILE(ClipboardGetClipboardFile());
+    @call text::MSG_META_GRAB_TARGET_EXCL();
+    @call text::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *		TEDocumentDetachUIFromDocument
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_DOCUMENT_DETACH_UI_FROM_DOCUMENT: the text out of
+ *		the visual tree.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_GEN_DOCUMENT_DETACH_UI_FROM_DOCUMENT
+{
+    @call TextOf(pself->GDI_display)::MSG_VIS_REMOVE(VUM_NOW);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		TEDocumentDestroyUIForDocument
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_DOCUMENT_DESTROY_UI_FOR_DOCUMENT: the text's
+ *		storage freed (with its elements), through the queue.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_GEN_DOCUMENT_DESTROY_UI_FOR_DOCUMENT
+{
+    @send, forceQueue TextOf(pself->GDI_display)::
+				MSG_VIS_TEXT_FREE_ALL_STORAGE(TRUE);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		TEDocumentFileChangedReinitializeCreatedUI
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_DOCUMENT_FILE_CHANGED_REINITIALIZE_CREATED_UI
+ *		(revert): the file read in again.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_GEN_DOCUMENT_FILE_CHANGED_REINITIALIZE_CREATED_UI
+{
+    (void) pself;
+    ReadDataFromFile(oself);
+}
+
+/***********************************************************************
+ *		TEDocumentStartPrinting
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PRINT_START_PRINTING: the text printed in 12 point
+ *		URW Mono, one page per region of the paper's size less
+ *		the printer's margins; the text's attributes, region
+ *		size and modified state are restored afterwards.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_PRINT_START_PRINTING
+{
+    optr text = TextOf(pself->GDI_display);
+    optr pc = @TEPrintControl;
+    PCMarginParams margins;
+    PaperDimensions paper;
+    word leftMargin, topMargin, horizMargins, vertMargins;
+    word newWidth, newHeight, counter, regionNum;
+    XYValueAsDWord oldSize;
+    VisTextCharAttr charAttr, saved;
+    VisTextCharAttrDiffs diffs;
+    VisLargeTextGetRegionPosReturnStruct pos;
+    Boolean userModified;
+
+    @call application::MSG_GEN_APPLICATION_MARK_BUSY();
+
+    /* get the margins the printer is using (and set them) */
+    @call pc::MSG_PRINT_CONTROL_GET_PRINTER_MARGINS(&margins, TRUE);
+    leftMargin = margins.PCMP_left;
+    topMargin = margins.PCMP_top;
+    horizMargins = margins.PCMP_right + leftMargin;
+    vertMargins = margins.PCMP_bottom + topMargin;
+
+    /* get and set the paper size the user has selected */
+    @call pc::MSG_PRINT_CONTROL_GET_PAPER_SIZE(&paper);
+    @call pc::MSG_PRINT_CONTROL_SET_DOC_SIZE(paper.PD_widthLow,
+					     paper.PD_height);
+    newWidth = paper.PD_widthLow - horizMargins;
+    newHeight = paper.PD_height - vertMargins;
+
+    /* get the user modified state of the text, then mark it user
+     * modified so that the document is not bogusly marked dirty */
+    userModified = @call text::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE();
+    @call text::MSG_VIS_TEXT_SET_USER_MODIFIED();
+
+    /* change the font and point size to Mono 12 */
+    @call text::MSG_META_SUSPEND();
+    /* (the asm passed the ranges of these two uninitialised: the text has
+     * one character attribute, the range does not matter) */
+    (void) @call text::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &diffs, &charAttr,
+						  0, 0);
+    saved = charAttr;			/* (the attributes to restore) */
+    charAttr.VTCA_fontID = FID_DTC_URW_MONO;
+    charAttr.VTCA_pointSize.WBF_int = 12;
+    charAttr.VTCA_pointSize.WBF_frac = 0;
+    @call text::MSG_VIS_TEXT_SET_CHAR_ATTR(&charAttr,
+					   TEXT_ADDRESS_PAST_END, 0);
+    charAttr.VTCA_fontID = saved.VTCA_fontID;
+    charAttr.VTCA_textStyles = saved.VTCA_textStyles;
+    charAttr.VTCA_pointSize = saved.VTCA_pointSize;
+
+    /* change the page size of the text object */
+    oldSize = @call text::MSG_VIS_LARGE_TEXT_GET_DRAFT_REGION_SIZE(0);
+    @call text::MSG_VIS_LARGE_TEXT_SET_DRAFT_REGION_SIZE(newWidth,
+							 newHeight);
+    @call text::MSG_META_UNSUSPEND();
+
+    /* now loop through printing the regions; tell the print control
+     * how many pages there are */
+    counter = @call text::MSG_VIS_LARGE_TEXT_GET_REGION_COUNT();
+    @call pc::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(1, counter);
+
+    /* each page: the default transform, a clip rectangle so that only
+     * this page's text goes into the spool file, the translation to
+     * the page's place (with the margins), the text drawn */
+    for (regionNum = 0; regionNum < counter; regionNum++) {
+	GrSaveState(gstate);
+	@call text::MSG_VIS_LARGE_TEXT_GET_REGION_POS(&pos, regionNum);
+	GrSetClipRect(gstate, PCT_REPLACE, leftMargin, topMargin,
+		      leftMargin + newWidth, topMargin + pos.VLTGRPRS_height);
+	GrApplyTranslationDWord(gstate, leftMargin,
+				topMargin - pos.VLTGRPRS_yPosition);
+	GrInitDefaultTransform(gstate);
+	@call text::MSG_VIS_DRAW(DF_EXPOSED | DF_PRINT, gstate);
+	GrRestoreState(gstate);
+	GrNewPage(gstate, PEC_FORM_FEED);
+    }
+
+    /* tell the print control that we're done */
+    @call pc::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+
+    @call text::MSG_META_SUSPEND();
+    @call text::MSG_VIS_TEXT_SET_CHAR_ATTR(&charAttr,
+					   TEXT_ADDRESS_PAST_END, 0);
+    @call text::MSG_VIS_LARGE_TEXT_SET_DRAFT_REGION_SIZE(
+				DWORD_X(oldSize), DWORD_Y(oldSize));
+    @call text::MSG_META_UNSUSPEND();
+    if (!userModified)
+	@call text::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+
+    @send, forceQueue application::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+    (void) printCtrlOD;
+}
+
+/***********************************************************************
+ *		TEDocumentSetPointSize
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_TEXT_SET_POINT_SIZE (from the Sizes menu): on to
+ *		the text, which is marked user modified meanwhile so
+ *		that the document is not marked dirty.
+ ***********************************************************************/
+@method TEDocumentClass, MSG_VIS_TEXT_SET_POINT_SIZE
+{
+    optr text = TextOf(pself->GDI_display);
+    Boolean userModified;
+
+    userModified = @call text::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE();
+    @call text::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    @call text::MSG_VIS_TEXT_SET_POINT_SIZE(pointSize, rangeEnd,
+					    rangeStart);
+    if (!userModified)
+	@call text::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+}
+
+/***********************************************************************
+ *		TECleanUpNonDosChars
+ ***********************************************************************
+ * SYNOPSIS:	Make all characters of a buffer DOS characters: smart
+ *		quotes become plain ones, others DOS lacks underscores;
+ *		graphics, section and page breaks underscores too.
+ * RETURN:	FALSE if a character DOS lacks became an underscore
+ ***********************************************************************/
+static Boolean
+TECleanUpNonDosChars(char *buf, word size)
+{
+    Boolean allDos = TRUE;
+    word n;
+    byte c;
+
+    for (n = 0; n < size; n++) {
+	c = (byte) buf[n];
+	if (LocalIsDosChar(c)) {
+	    /* check for some nasty control characters */
+	    if (c < C_SPACE &&
+		(c == C_GRAPHIC || c == C_SECTION_BREAK || c == C_PAGE_BREAK))
+		buf[n] = C_UNDERSCORE;
+	    continue;
+	}
+	if (c == C_QUOTEDBLLEFT || c == C_QUOTEDBLRIGHT)
+	    buf[n] = C_QUOTE;
+	else if (c == C_QUOTESNGLEFT || c == C_QUOTESNGRIGHT)
+	    buf[n] = C_SNG_QUOTE;
+	else {
+	    buf[n] = C_UNDERSCORE;
+	    allDos = FALSE;
+	}
+    }
+    return allDos;
+}
+
+/***********************************************************************
+ *		TELargeTextReplaceWithTextTransferFormat
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT (a
+ *		paste): the transfer item's text, block by block of its
+ *		huge array, cleaned of characters DOS lacks and replaced
+ *		in as one update; the attribute runs are ignored.  The
+ *		user is told if characters became underscores.
+ ***********************************************************************/
+@method TELargeTextClass, MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT
+{
+    VisTextReplaceParameters replace;
+    TextTransferBlockHeader *ttbh;
+    MemHandle mh, temp;
+    VMBlockHandle array;
+    dword remaining, index, count;
+    word elemSize, n;
+    void *elem;
+    char *buf;
+    Boolean allDos = TRUE;
+
+    (void) pself;
+
+    /* suspend the text, so the updates are seen as one */
+    @call oself::MSG_META_SUSPEND();
+
+    /* a quick move removes the old range before the paste */
+    if (@call oself::MSG_VIS_TEXT_PREP_FOR_QUICK_TRANSFER(block, file,
+							   pasteFrame, end,
+							   start))
+	return;			/* (the asm left the text suspended) */
+
+    /* the first replacement is of the range given, the others insert
+     * after it */
+    memset(&replace, 0, sizeof(replace));
+    replace.VTRP_range.VTR_start = start;
+    replace.VTRP_range.VTR_end = end;
+    replace.VTRP_flags = VTRF_USER_MODIFICATION;
+    replace.VTRP_textReference.TR_type = TRT_POINTER;
+
+    /* the huge array of the text (the attribute runs are not used) */
+    ttbh = VMLock(file, block, &mh);
+    array = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    VMUnlock(mh);
+
+    count = HugeArrayGetCount(file, array);
+    if (count > 1) {			/* (one element: the null) */
+	remaining = count - 1;		/* don't count the null */
+	index = 0;
+	while (remaining) {
+	    count = HugeArrayLock(file, array, index, &elem, &elemSize);
+	    count &= 0xffff;		/* the elements after, with this */
+	    EC_ERROR_IF(!count, -1);
+	    if (count > remaining)
+		count = remaining;
+	    n = (word) count;
+
+	    /* copy the elements into a buffer of our own, cleaned up */
+	    temp = MemAlloc(n, HF_SWAPABLE, HAF_LOCK | HAF_NO_ERR);
+	    buf = MemDeref(temp);
+	    memcpy(buf, elem, n);
+	    HugeArrayUnlock(elem);
+	    if (!TECleanUpNonDosChars(buf, n))
+		allDos = FALSE;
+
+	    replace.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = buf;
+	    replace.VTRP_insCount = n;
+	    if (@call oself::MSG_VIS_TEXT_REPLACE_TEXT(&replace)) {
+		MemFree(temp);
+		break;
+	    }
+	    MemFree(temp);
+
+	    /* the start of the next replacement: after this one */
+	    n = (word) replace.VTRP_insCount;
+	    remaining -= n;
+	    index += n;
+	    replace.VTRP_range.VTR_start += n;
+	    replace.VTRP_range.VTR_end = replace.VTRP_range.VTR_start;
+	}
+    }
+
+    /* let the text object update itself */
+    @call oself::MSG_META_UNSUSPEND();
+
+    if (!allDos)
+	(void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+		@nonDosCharsString,
+		(CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}

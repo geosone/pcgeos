@@ -1,0 +1,240 @@
+/*
+ * tetest.goc -- the driver of the app.tedit test
+ * (Port32/Tests/Appl/test_tedit.c): a process of its own that sends the
+ * Text File Editor's objects (Appl/TEdit, the application of "[ui]
+ * execOnStartup") what the user would, as caltest.goc does Calendar's.
+ * The editor's objects are found by their resource and chunk
+ * (tedit32_res.h and tedit32_objs.h of its build directory).  The checks
+ * made here count in tetState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "teditInt.goh"
+#include "tedit32_res.h"
+#include "tedit32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	TETS_process;
+    word	TETS_attached;
+    word	TETS_checks, TETS_fails, TETS_failLine;
+    word	TETS_failLines[32];
+    word	TETS_vals[16];		/* of the last step, to print */
+    char	TETS_text[64];		/* of the last step, to print */
+} TETState;
+
+TETState tetState;
+
+#define CHECK(c) \
+    do { tetState.TETS_checks++; if (!(c)) { \
+	if (tetState.TETS_fails < 32) \
+	    tetState.TETS_failLines[tetState.TETS_fails] = __LINE__; \
+	tetState.TETS_fails++; \
+	if (!tetState.TETS_failLine) tetState.TETS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(tetState.TETS_vals[i] = (word) (v))
+
+@class TETProcessClass, GenProcessClass;
+    @message void MSG_TET_STEP(word step);
+@endc
+@classdecl TETProcessClass, neverSaved;
+
+/* the editor's geode */
+static GeodeHandle te;
+
+/* an object of the editor's by its name in tedit.ui */
+#define TE(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(te, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method TETProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    tetState.TETS_process = GeodeGetProcessHandle();
+    tetState.TETS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the editor's process */
+#define PROCESS		ConstructOptr(te, 0)
+
+/* the editor's queues worked off: its UI thread (the application) and
+ * its process thread (the document group, the documents) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call TE(TEApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call TE(TEDocumentGroup)::MSG_GEN_COUNT_CHILDREN();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the document of a file (0: none open) */
+static optr DocOf(const char *name)
+{
+    word n, i;
+    optr doc;
+    FileLongName docName;
+    GenDocumentInstance *gdi;
+
+    n = @call TE(TEDocumentGroup)::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	doc = @call TE(TEDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	ObjLockObjBlock(OptrToHandle(doc));
+	gdi = ObjDerefGen(doc);
+	strcpy(docName, gdi->GDI_fileName);
+	MemUnlock(OptrToHandle(doc));
+	if (!strcmp(docName, name))
+	    return doc;
+    }
+    return 0;
+}
+
+/* a document's text object (in its display block) */
+static optr TextOf(optr doc)
+{
+    MemHandle display;
+
+    ObjLockObjBlock(OptrToHandle(doc));
+    display = ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_display;
+    MemUnlock(OptrToHandle(doc));
+    return display ? ConstructOptr(display, __goc_xch_TETextEdit) : 0;
+}
+
+/* the size of a document's text, its start in tetState.TETS_text */
+static word TextSize(optr doc)
+{
+    optr text = TextOf(doc);
+    char buf[256];
+    word size;
+
+    tetState.TETS_text[0] = 0;
+    if (!text)
+	return 0;
+    size = (word) @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if (size >= sizeof(buf))
+	return size;
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    memcpy(tetState.TETS_text, buf, sizeof(tetState.TETS_text) - 1);
+    tetState.TETS_text[sizeof(tetState.TETS_text) - 1] = 0;
+    return size;
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+#define FILE_NAME	"readme.txt"
+
+@method TETProcessClass, MSG_TET_STEP
+{
+    optr doc;
+
+    memset(tetState.TETS_vals, 0, sizeof(tetState.TETS_vals));
+    if (!te)
+	te = GeodeFind("tedit   ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen */
+	VAL(0, Realized(TE(TEPrimary)));
+	VAL(1, @call TE(TEDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	break;
+    case 2: {
+	/* File > Open: DOCUMENT\readme.txt */
+	DocumentCommonParams p;
+
+	memset(&p, 0, sizeof(p));
+	p.DCP_diskHandle = SP_DOCUMENT;
+	strcpy(p.DCP_name, FILE_NAME);
+	doc = @call TE(TEDocumentGroup)::MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	break;
+    }
+    case 3:
+	/* (polled) the file's text: GEOS characters, CRs, no LF, no
+	 * control characters; the document clean */
+	doc = DocOf(FILE_NAME);
+	VAL(0, doc != 0);
+	if (!doc)
+	    break;
+	Sync();
+	VAL(1, TextSize(doc));
+	VAL(2, (@call doc::MSG_GEN_DOCUMENT_GET_ATTRS() & GDA_DIRTY) != 0);
+	break;
+    case 4: {
+	/* the user types at the end: the document dirty */
+	VisTextReplaceParameters r;
+	optr text;
+
+	doc = DocOf(FILE_NAME);
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	text = TextOf(doc);
+	memset(&r, 0, sizeof(r));
+	r.VTRP_range.VTR_start = TEXT_ADDRESS_PAST_END;
+	r.VTRP_range.VTR_end = TEXT_ADDRESS_PAST_END;
+	r.VTRP_insCount = 5;
+	r.VTRP_flags = VTRF_USER_MODIFICATION;
+	r.VTRP_textReference.TR_type = TRT_POINTER;
+	r.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = "Bye\x8a\r";
+	(void) @call text::MSG_VIS_TEXT_REPLACE_TEXT(&r);
+	Sync();
+	VAL(0, TextSize(doc));
+	VAL(1, (@call doc::MSG_GEN_DOCUMENT_GET_ATTRS() & GDA_DIRTY) != 0);
+	break;
+    }
+    case 5:
+	/* File > Save: written as DOS text */
+	doc = DocOf(FILE_NAME);
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE());
+	Sync();
+	VAL(1, (@call doc::MSG_GEN_DOCUMENT_GET_ATTRS() & GDA_DIRTY) != 0);
+	break;
+    case 6:
+	/* File > Close */
+	doc = DocOf(FILE_NAME);
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, @call doc::MSG_GEN_DOCUMENT_CLOSE(0));
+	Sync();
+	VAL(1, DocOf(FILE_NAME) == 0);
+	break;
+    case 20:
+	/* quit (File > Exit) */
+	@send TE(TEApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void TETStep(word step)
+{
+    @call ConstructOptr(tetState.TETS_process, 0)::MSG_TET_STEP(step);
+}

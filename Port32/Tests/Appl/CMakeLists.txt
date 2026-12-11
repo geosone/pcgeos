@@ -134,3 +134,12 @@ if(TARGET geode_geoplan)
   # the same from an empty document of the 16-bit Calendar
   geos_add_test(app.calendar.doc16 test_calendar DISPLAY doc16)
 endif()
+# The Text File Editor (Appl/TEdit) the same way, driven by tetest: up,
+# a DOS text file opened, a line typed, saved as DOS text, closed, quit
+if(TARGET geode_tedit)
+  geos_test_program(test_tedit
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic spell tedit tetest compress
+                          berkeley)
+  geos_add_test(app.tedit test_tedit DISPLAY)
+endif()

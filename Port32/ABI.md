@@ -12319,6 +12319,41 @@ class are in the manager that declares it.
   shows the start beside the original's (the window is the same; the
   title of the task bar and the desktop differ).
 
+## 13cd. Text File Editor (`Appl/TEdit`)
+
+The Text File Editor (`tedit.app`, `tedit.geo` in `WORLD/Desk
+Accessories`) in C beside the asm: `tedit.goc` for `tedit.asm`, with
+`SPELL_CONTROL` (local.mk) and without `FAX_SUPPORT` (prodFeatures: no
+mailbox, no `TEMailboxPrintControlClass`), SBCS.  `teditInt.goh` has
+the classes, `tedit32.gp` the parameters; the libraries the asm took
+through `UseLib` (text, spool, spell) are named there.
+
+- **UI**: `tedit.ui` through uic -g.  The prolog
+  (`teditUIClasses.goh`) has the one chunk uic does not write in C, the
+  empty region array of `TETextEdit` (a `ChunkArrayHeader`).
+- **Documents**: DOS text files (native, no GEOS header), read and
+  written in blocks of 4000 bytes as the asm: code page to GEOS with
+  CR-LF to CR, linefeeds and control characters other than tab, CR and
+  page break dropped (a Ctrl-Z at the end without a warning); back to
+  the code page with each CR followed by an LF and a CR-LF at the end.
+  Port32's `FileRead` returns the bytes read and leaves a short read
+  in the thread's error, as the asm's carry with
+  `ERROR_SHORT_READ_WRITE`.
+- **Paste**: `TELargeTextClass` replaces the transfer item's text block
+  by block of its huge array, smart quotes made plain and other
+  characters DOS lacks underscores (with a notification).
+- **Printing**: as the asm (URW Mono 12, one page per region of the
+  paper less the printer's margins); the asm passed the character
+  attribute calls an uninitialised range, the port the whole text (the
+  text has one character attribute).  Not tested yet.
+- **Test**: `app.tedit` (`Port32/Tests/Appl/test_tedit.c`, the driver
+  `Geode/tetest.goc`): up; `DOCUMENT\readme.txt` (code page 437, CR-LF,
+  a closing Ctrl-Z) opened, its GEOS text checked; a line typed through
+  a user replacement, the document dirty (the text's user-modified
+  notification to the process, which marks the text's document);
+  saved, the file's bytes checked on the host; closed; quit.
+  `Port32/tools/teref-cmp.sh` shows the start beside the original's.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
