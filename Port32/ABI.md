@@ -12034,9 +12034,11 @@ the .def files, `writeProto.goh` the routines shared between files
   `Port32/tools/gwref-cmp.sh` puts step 1 beside the original 16-bit
   GeoWrite (geosrun.sh in QEMU without KVM: with KVM the original stops
   with a general protection fault, which Loader32 prints as "cannot
-  load strings file"): the tool column is the same pixel for pixel, the
-  toolbars but for the colours of the 100% zoom icon and the "T" of
-  the text style tools, the dialog but for the focus (the original
+  load strings file"): the tool column and the toolbars are the same pixel for pixel (a
+  tool item, such as the 100% zoom or a text style, draws its picture
+  top left at its insets, not centered, as the asm passes it its
+  `OLItemExtraRecord` for `DrawMonikerFlags`), the dialog but for the
+  focus (the original
   application has none when the screen is dumped). Not yet compared:
   a document; the original says "You cannot have more than 99
   untitled documents" (DC-01) on New in the geosrun.sh tree, although

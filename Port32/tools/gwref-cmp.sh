@@ -16,7 +16,7 @@
 # differing pixels of the dialog and of the toolbars.  The original runs
 # in 64K colours (hence the fuzz); its application has no focus at the
 # time of the dump, so the titles and the dialog's focused button
-# differ.
+# differ; the toolbars and the tool column do not differ at all.
 #
 # Needs DOSRUN_BASE_IMG (default Local/dosbase.img), ImageMagick.
 set -eu
