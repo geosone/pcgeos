@@ -402,6 +402,14 @@ typedef WordFlags VisTextDefaultCharAttr;
 #define VTDCA_SIZE_OFFSET	5
 #define VTDCA_FONT_OFFSET	0
 
+/* the record from its fields (underline, bold, italic, color, size, font),
+ * as a .ui file writes it: VisTextDefaultCharAttr <...> (uic -g) */
+#define GOC_VisTextDefaultCharAttr(u, b, i, c, s, f) \
+	((VisTextDefaultCharAttr) (((u) << 15) | ((b) << 14) | ((i) << 13) | \
+		(((c) & 0x0f) << VTDCA_COLOR_OFFSET) | \
+		(((s) & 0x07) << VTDCA_SIZE_OFFSET) | \
+		(((f) & 0x1f) << VTDCA_FONT_OFFSET)))
+
 /*
  *	The initial CharAttr for a text object
  */

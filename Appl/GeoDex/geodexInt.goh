@@ -1,0 +1,614 @@
+/*
+ * geodexInt.goh -- GeoDex, the address book (geodex.app, "Contacts"), in
+ * C (Port32): what its files share (geodexGeode.def, geodexConstant.def,
+ * geodexGlobal.def, geodexMacro.def and the module variable files
+ * <module>Variable.def, miscConstant.def).  geodexProto.goh, included at the
+ * end, has the routines shared between files.  The 16-bit build keeps
+ * the asm; nothing here is seen by it.  Port32/ABI.md 13bt (GeoDraw) for
+ * the model.
+ *
+ * The build is the one of geodex.gp and local.mk: EXPORT on (Breadbox),
+ * SEND_CONTROL and IMPEX_MERGE (_IMPEX_MERGE) on, _OPTIONS_MENU,
+ * _OPTIONS_MENU_VIEW, _QUICK_DIAL and _PHONE_ICON on; GPC, GPC_ONLY,
+ * PZ_PCGEOS (DO_PIZZA), _NIKE, DBCS, FAX_SUPPORT (_FAX_SUPPORT),
+ * PRODUCT_NDO1998 and the NDO_NEWDEX_* switches off.  The parts of the
+ * asm under the off switches have no C.  So there is no C for
+ * Main/mainClavin.asm (FAX_SUPPORT), the *Pizza.asm bitmaps (PZ_PCGEOS)
+ * and DB/dbInk.asm (its manager does not include it).
+ *
+ * The asm's register model and its C counterpart:
+ *   ds      dgroup                         the globals below
+ *   es:di   a locked DB item (a record)    DB_Record *rec (DBLock; the
+ *                                          item with it where needed)
+ *   si/di   a DB item of the file           DBItem (group: groupHandle,
+ *                                          file: fileHandle)
+ *   bx:si   an object                      optr
+ *   bp      an offset in FieldTable,       word index (TEFO_*: the asm's
+ *           fieldHandles, fieldLengths      word offsets / 2)
+ *   carry   result                         Boolean, TRUE = set
+ *   zero    result                         Boolean, as the routine says
+ *   ss:bp   a structure of the caller      a pointer to it
+ *
+ * Data compatibility (Port32/ABI.md 14.2): the document is a VM file of
+ * DB items.  Its records (DB_Record, then the strings, then the
+ * PhoneEntry array), the map item (GeodexMapBlock), the tables
+ * (TableEntry, QuickViewEntry) and the phone type name item
+ * (PhoneTypeNameItem) are data: packed to the DOS16 bytes
+ * (GEODEX_PACKED, GEOS_DOS16_SIZE checks).  DB items are words (group
+ * and item, the file's own numbers).  The transfer items are the ssmeta
+ * library's (SSMeta*, its own packed structures).  Memory only, Port32
+ * layout: the instance data, the globals.
+ *
+ * Threads: GeoDex's process (GeoDexClass) runs the asm's code; the
+ * "ui-object" resources run on its UI thread (Port32/ABI.md 7.1).  A
+ * message with a pointer parameter must be sent with a call.
+ */
+#ifndef __GEODEXINT_GOH
+#define __GEODEXINT_GOH
+
+@include <stdapp.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/Text/tCtrlC.goh>
+@include <impex.goh>
+@include <spool.goh>
+@include <rolodex.goh>
+@include <calendar.goh>
+@include <Internal/convert.goh>
+#include <geos.h>
+#include <object.h>
+#include <vm.h>
+#include <lmem.h>
+#include <chunkarr.h>
+#include <dbase.h>
+#include <char.h>
+#include <localize.h>
+#include <initfile.h>
+#include <token.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <file.h>
+#include <timer.h>
+#include <timedate.h>
+#include <system.h>
+#include <library.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <streamC.h>
+#include <serialDr.h>
+#include <resource.h>
+#include <uDialog.h>
+#include <ssmeta.h>
+#include <Ansi/string.h>
+
+/* the structures of the document's data: their DOS16 bytes */
+#define GEODEX_PACKED	GEOS_PACKED
+
+/***********************************************************************
+ *		Features (geodexGeode.def; local.mk)
+ ***********************************************************************/
+#define _IMPEX_MERGE		TRUE
+#define _QUICK_DIAL		TRUE
+#define _PHONE_ICON		TRUE
+#define _OPTIONS_MENU		TRUE
+#define _OPTIONS_MENU_VIEW	TRUE
+
+/***********************************************************************
+ *		Constants (geodexConstant.def)
+ ***********************************************************************/
+#define OK	1
+#define CANCEL	2
+
+#define GEODEX_DISPLAY_FONT		FID_BERKELEY
+#define VERTICAL_COMPACT_THRESHOLD	300	/* resolution of CGA */
+#define STANDARD_MEM_BLOCK_SIZE		512
+
+#define MAX_FREQ_ENTRY	10	/* entries in the frequency table */
+#define MAX_HIST_ENTRY	10	/* entries in the history table */
+#define FREQ_TABLE_SIZE	50	/* bytes in the frequency table */
+#define HIST_TABLE_SIZE	50	/* bytes in the history table */
+
+#define NUM_PHONE_TYPE_FIELDS	7
+
+/* the text edit fields (TextEditFieldIndex) */
+typedef enum {
+    TEFI_LASTNAME,
+    TEFI_ADDRESS,
+    TEFI_NOTES,
+    TEFI_PHONE1
+} TextEditFieldIndex;
+#define NUM_TEXT_EDIT_FIELDS	4
+#define TEFI_PHONE_NAME1	(TEFI_PHONE1 + NUM_PHONE_TYPE_FIELDS)
+
+#define PHONE_MONIKER_SIZE	35	/* quick dial button moniker */
+#define SORT_BUFFER_LENGTH	100	/* the index field's buffer */
+#define SORT_BUFFER_SIZE	SORT_BUFFER_LENGTH
+#define ADDR_FIELD_LENGTH	4096
+#define NOTE_FIELD_LENGTH	10240
+#define PHONE_TYPE_LENGTH	10	/* "CAR", "HOME", ... */
+#define PHONE_NO_LENGTH		64
+#define MAX_TAB_LETTER_LENGTH	5	/* letters in a tab */
+
+#define NO_PORT		0xff	/* no com port opened */
+#define SERIAL_IN_SIZE	1024
+#define SERIAL_OUT_SIZE	1024
+
+#define GEODEX_NUM_FIELDS	10
+
+#define MAX_NUM_OF_LETTER_TABS	29
+#define MAX_LETTER_TAB_SETS	2
+
+/* DisplayLetterTabIndex: byte, the rows of tabs, 10 apart */
+#define DLTI_ROW_ONE		0
+#define DLTI_ROW_TWO		10
+#define DLTI_ROW_THREE		20
+#define MAX_NUMBER_OF_LETTER_TABS	30
+
+#define DIAL_OPTION_TEXT_LENGTH	10
+
+/* PhoneTypeIndex: byte, from 1 */
+typedef ByteEnum PhoneTypeIndex;
+#define PTI_BLANK	1
+#define PTI_HOME	2
+#define PTI_OFFICE	3
+#define PTI_CAR		4
+#define PTI_FAX		5
+#define PTI_PAGER	6
+#define PTI_EMAIL	7
+#define NUM_DEFAULT_PHONE_TYPES	7
+#define INDEX_TO_STORE_FIRST_ADDED_PHONE_TYPE	8
+
+#define MAX_PHONE_NO_RECORD	8	/* for any record (one blank) */
+#define MAX_NEW_PHONE_TYPE_NAME	245	/* beyond the predefined */
+#define MAX_TOTAL_PHONE_TYPE_NAMES \
+	(MAX_NEW_PHONE_TYPE_NAME + NUM_DEFAULT_PHONE_TYPES)
+#define COUNT_QUICK_PHONE_NUMBERS	10
+
+/* GeoDexFeatures */
+typedef WordFlags GeoDexFeatures;
+#define GF_NOTES_FEATURE	0x8000
+#define GF_GEOPLANNER		0x4000
+#define GF_UTILS_MENU		0x2000
+#define GF_VIEW_MENU		0x1000
+#define GF_SEARCH_FEATURES	0x0800
+#define GF_SORT_OPTION		0x0400
+#define GF_DIAL_OPTION		0x0200
+
+#define INTRODUCTORY_FEATURES	0
+#define BEGINNING_FEATURES	(GF_NOTES_FEATURE | GF_UTILS_MENU)
+#define INTERMEDIATE_FEATURES	(BEGINNING_FEATURES | GF_GEOPLANNER | \
+				 GF_VIEW_MENU | GF_SEARCH_FEATURES | \
+				 GF_SORT_OPTION | GF_DIAL_OPTION)
+#define DEFAULT_FEATURES	INTERMEDIATE_FEATURES
+
+/* UndoStatus (do not change the order) */
+typedef ByteEnum UndoStatus;
+#define UNDO_DELETE	0
+#define UNDO_NOTHING	1
+#define UNDO_ADD	2
+#define UNDO_NEW	3
+#define UNDO_OLD	4
+#define UNDO_CHANGE	5
+#define UNDO_RESTORE	6
+
+/* TextEditFieldOffset: in the asm word offsets into FieldTable,
+ * fieldHandles and fieldLengths; in C their indices */
+typedef ByteEnum TextEditFieldOffset;
+#define TEFO_INDEX	0
+#define TEFO_ADDR	1
+#define TEFO_NOTE	2
+#define TEFO_PHONE_TYPE	3
+#define TEFO_PHONE_NO	4
+#define NUM_TEFO	5
+
+/* ShowStatus: the current view */
+typedef ByteEnum ShowStatus;
+#define CARD_VIEW	0
+#define BROWSE_VIEW	1
+#define BOTH_VIEW	2
+#define DISABLED_VIEW	3
+
+/* PortStatusFlags */
+#define PORT_OPEN	0
+#define PORT_NOT_OPEN	1
+#define NO_MODEM	2
+
+/* ImpexFlag */
+typedef ByteEnum ImpexFlag;
+#define IE_FILE		0
+#define IE_CLIPBOARD	1
+
+/* PrintFormatFlags (the Print Options dialog): etype byte, from 0, 1
+ * apart */
+typedef ByteEnum PrintFormatFlags;
+#define PFF_CUR_REC		0
+#define PFF_CUR_REC_ADDR	1
+#define PFF_ALL			2
+#define PFF_ALL_ADDR		3
+#define PFF_ALL_PHONES		4
+
+/* ImpexMergeState */
+typedef enum {
+    IMS_HAVENT_ASKED,	/* no duplicate yet, the user not asked */
+    IMS_DUPLICATE,	/* a record with a duplicate index field */
+    IMS_REPLACE,	/* replace the entire record */
+    IMS_UPDATE,		/* the scrap's non-empty data replaces */
+    IMS_AUGMENT		/* the scrap's data only where there was none */
+} ImpexMergeState;
+
+/* RolodexErrorValue: the error messages (ErrorArray) */
+typedef enum {
+    ERROR_NO_MATCH,
+    ERROR_TOO_MANY_NAME,
+    ERROR_NO_MODEM,
+    ERROR_NO_MEMORY,
+    ERROR_NO_CALENDAR,
+    ERROR_NO_RECORD,
+    ERROR_NO_DATA_FILE,
+    ERROR_IN_BROWSE_MODE,
+    ERROR_PORT_IN_USE,
+    ERROR_SERIAL_LOAD,
+    ERROR_NO_SERIAL_DRIVER,
+    ERROR_INDEX_FIELD,
+    ERROR_TEXT_TOO_LARGE,
+    ERROR_NO_PHONE_ENTRY,
+    ERROR_RESORT_WARNING,
+    ERROR_NO_INDEX_IMPORT,
+    ERROR_SEARCH_AT_END,
+    ERROR_SEARCH_AT_BEG,
+    ERROR_NO_EMAIL,
+    ERROR_LAST
+} RolodexErrorValue;
+
+/* the asm's FatalErrors (EC_ERROR codes) */
+typedef enum {
+    MEMORY_BLOCK_DISCARDED = 1,
+    DB_OPEN_BAD_FILE,
+    ROLODEX_UNDO_ERROR,
+    IN_INSERT_RECORD_WITH_PHONE_COUNT,
+    IN_FIND_NEXT_RECORD,
+    NEW_RECORD_FLAG_MUST_BE_SET,
+    DIRECTORY_CREATE_ERROR,
+    NO_FILTER_HAS_BEEN_CREATED_BEFORE,
+    DISPLAY_ERROR_BAD_ERROR_VALUE,
+    ILLEGAL_HIST_TABLE_ENTRY_NUMBER,
+    ILLEGAL_FREQ_TABLE_ENTRY_NUMBER,
+    BOTH_UNDOITEM_AND_CURRECORD_ARE_ZERO,
+    CANNOT_HAVE_LIST_ENTRY_SELECTED_IN_CARD_VIEW,
+    SORT_BUFFER_IS_NOT_CURRENT,
+    CORRUPTED_DATA_FILE,
+    PRINT_LINE_BUFFER_OVERFLOW,
+    BAD_PICTURE_NUMBER,
+    IMPORT_FIELD_MUST_BE_TEN,
+    CHAR_NOT_FOUND_IN_CHAR_SET_TABLES,
+    CORRUPT_IMPORT_FIELD_DATA,
+    LETTER_TAB_STRING_TOO_LONG,
+    CHAR_SET_INDEX_TOO_BIG,
+    SPECIFIC_CONSTANT_WRONG,
+    UNEXPECTED_LACK_OF_CHILDREN
+} GeoDexFatalErrors;
+
+/* RecordStatusFlags (word) */
+typedef WordFlags RecordStatusFlags;
+#define RSF_FILE_SAVE		0x2000	/* called by FileSave */
+#define RSF_INDEX_DIRTY		0x1000	/* the index field is dirty */
+#define RSF_ADDR_DIRTY		0x0800	/* another field is dirty */
+#define RSF_FIND_LETTER		0x0400	/* called by DB_FindLetter */
+#define RSF_UPDATE		0x0200	/* DB_CopyPhone has been called */
+#define RSF_WARNING		0x0100	/* the empty index warning was up */
+#define RSF_DELETE		0x0080	/* called by RolodexDelete */
+#define RSF_NEW			0x0040	/* the record is not inserted yet */
+#define RSF_SORT_EMPTY		0x0020	/* the sort field is empty */
+#define RSF_ADDR_EMPTY		0x0010	/* the address field is empty */
+#define RSF_NOTE_EMPTY		0x0008	/* the notes field is empty */
+#define RSF_PHONE_EMPTY		0x0004	/* the phone type name is empty */
+#define RSF_PHONE_NO_EMPTY	0x0002	/* the phone number is empty */
+#define RSF_EMPTY		0x0001	/* the record is blank */
+
+/* DirtyFieldFlags (byte) */
+typedef ByteFlags DirtyFieldFlags;
+#define DFF_INDEX	0x20
+#define DFF_ADDR	0x10
+#define DFF_NOTE	0x08
+#define DFF_PHONE_TYPE	0x04
+#define DFF_PHONE_NO	0x02
+#define DFF_NOT_USED	0x01
+#define DFF_PHONE	(DFF_PHONE_TYPE | DFF_PHONE_NO)
+
+/* LetterInstanceFlags (word) */
+typedef WordFlags LetterInstanceFlags;
+#define LIF_INVERTED	0x0002
+#define LIF_GRAB	0x0001
+
+/* PhoneFlags (word) */
+typedef WordFlags PhoneFlags;
+#define PF_ENTRY_FOUND			0x0200
+#define PF_AUTO_DIAL			0x0100
+#define PF_TABLE_DIRTY			0x0080
+#define PF_SAVE_RECORD			0x0040
+#define PF_FREQ_TABLE			0x0020
+#define PF_DELETE_ALL			0x0010
+#define PF_DONT_INC_CUR_PHONE_INDEX	0x0008
+#define PF_QUICK_BUTTON			0x0004
+#define PF_DONT_CLEAR			0x0002
+#define PF_CONFIRM			0x0001
+
+/* SearchOptionFlag (word) */
+typedef WordFlags SearchOptionFlag;
+#define SOF_REACHED_END			0x0400
+#define SOF_BACKWARD_SEARCH		0x0200
+#define SOF_NOTE_SEARCH			0x0100
+#define SOF_ADDR_SEARCH			0x0080
+#define SOF_PHONE_SEARCH		0x0040
+#define SOF_CAL_SEARCH			0x0020
+#define SOF_MATCH_FOUND			0x0010
+#define SOF_INDEX_SEARCH		0x0008
+#define SOF_NEW				0x0004
+#define SOF_MATCH_IN_PHONE		0x0002
+#define SOF_CUR_REC_ONE_MORE_TIME	0x0001
+
+/* PrintFlag (byte) */
+typedef ByteFlags PrintFlag;
+#define PF_CUR_ADDRESS	0x80	/* the current address only, envelope */
+#define PF_ADDRESSES	0x40	/* all addresses, for labels */
+#define PF_CUR_REC	0x20	/* the current record, all fields */
+#define PF_ALL		0x10	/* all records, all fields */
+#define PF_PHONES	0x08	/* the phone numbers format */
+#define PF_NOTES	0x04	/* the notes field of each record */
+#define PF_LABELS	0x02	/* address labels (single column) */
+#define PF_TRAY		0x01	/* tray feed labels */
+
+/* SerialFlowFlags (byte) */
+#define SFF_SOFTWARE	0x02
+#define SFF_HARDWARE	0x01
+
+/* SerialSettingChangedFlags (byte) */
+#define SSCF_PORT	0x08
+#define SSCF_BAUD	0x04
+#define SSCF_FORMAT	0x02
+#define SSCF_FLOW	0x01
+
+/* ExportFlag (byte) */
+typedef ByteFlags ExportFlag;
+#define EF_FILE_EXPORT		0x02
+#define EF_CLIPBOARD_COPY	0x01
+
+/* DialingOptionFlag (word) */
+#define DOF_CONFIRM	0x0002
+#define DOF_RESET	0x0001
+
+/* SearchFieldOptionFlag (word) */
+#define SFOF_ADDR	0x0004
+#define SFOF_NOTE	0x0002
+#define SFOF_PHONE	0x0001
+
+/* SortFlag (byte) */
+typedef ByteFlags SortFlag;
+#define SF_IGNORE_SPACE		0x02
+#define SF_DONT_IGNORE_SPACE	0x01
+
+/***********************************************************************
+ *		The document's data (DOS16 bytes)
+ ***********************************************************************/
+/*
+ * A record, a DB item: DB_Record, the index (last name) string at
+ * DBR_toAddr - DBR_indexSize... (see the asm: the index field follows
+ * the header, the address at DBR_toAddr, the phone entries at
+ * DBR_toPhone), the strings with their NUL.
+ */
+typedef struct GEODEX_PACKED {
+    word	DBR_noPhoneNo;	/* number of phone numbers */
+    DBItem	DBR_notes;	/* DB item of the notes text */
+    word	DBR_toPhone;	/* offset to the phone entries */
+    word	DBR_toAddr;	/* offset to the address string */
+    word	DBR_indexSize;	/* size of the index field */
+    word	DBR_addrSize;	/* size of the address field */
+    byte	DBR_phoneDisp;	/* phone number to display */
+} DB_Record;
+GEOS_DOS16_SIZE(DB_Record, 13);
+
+/* a phone number of a record; the string (PE_length bytes) follows */
+typedef struct GEODEX_PACKED {
+    word	PE_count;	/* number of phone calls made */
+    byte	PE_type;	/* phone number type ID */
+    word	PE_length;	/* length of the phone number string */
+} PhoneEntry;
+GEOS_DOS16_SIZE(PhoneEntry, 5);
+#define PE_strings	sizeof(PhoneEntry)
+
+/* an entry of the main table (sorted) */
+typedef struct GEODEX_PACKED {
+    DBItem	TE_item;	/* the record */
+    word	TE_key;		/* the first two chars of its index */
+} TableEntry;
+GEOS_DOS16_SIZE(TableEntry, 4);
+
+/* an entry of the frequency and history tables */
+typedef struct GEODEX_PACKED {
+    DBItem	QVE_item;	/* the record */
+    word	QVE_key;	/* the number of calls */
+    byte	QVE_phoneID;	/* phone number type name ID */
+} QuickViewEntry;
+GEOS_DOS16_SIZE(QuickViewEntry, 5);
+
+/* the phone number type names: offsets into the item, the strings
+ * after them */
+typedef struct GEODEX_PACKED {
+    word	PEI_size;	/* the size of the whole item */
+    word	PEI_offsets[MAX_TOTAL_PHONE_TYPE_NAMES];
+    /* char PEI_stringHeap[] */
+} PhoneTypeNameItem;
+GEOS_DOS16_SIZE(PhoneTypeNameItem, 2 + 2 * MAX_TOTAL_PHONE_TYPE_NAMES);
+#define PEI_stringHeap	sizeof(PhoneTypeNameItem)
+
+/* the map item, the file's first DB item */
+typedef struct GEODEX_PACKED {
+    word	GMB_numMainTab;		/* records in the database */
+    word	GMB_offsetToNonAlpha;	/* offset to non-alphabetic records */
+    word	GMB_numNonAlpha;	/* non-alphabetic records */
+    word	GMB_endOffset;		/* offset to the end of main table */
+    word	GMB_numFreqTab;		/* entries in the frequency table */
+    word	GMB_numHistTab;		/* entries in the history table */
+    word	GMB_offsetFreqTab;	/* one past the last freq entry */
+    word	GMB_offsetHistTab;	/* one past the last hist entry */
+    word	GMB_totalPhoneNames;	/* phone number type names */
+    word	GMB_curPhoneIndex;	/* the phone number shown (1..N) */
+    DBItem	GMB_mainTable;		/* the main table */
+    DBItem	GMB_freqTable;		/* the frequency table */
+    DBItem	GMB_histTable;		/* the history table */
+    DBItem	GMB_phoneTypeBlk;	/* the phone type name item */
+    DBItem	GMB_orgRecord;		/* the record before undo */
+    SortFlag	GMB_sortOption;		/* the sort option */
+    word	GMB_curLanguage;	/* StandardLanguage */
+    char	GMB_prefix[DIAL_OPTION_TEXT_LENGTH + 1];
+    char	GMB_curAreaCode[DIAL_OPTION_TEXT_LENGTH + 1];
+    char	GMB_assumedAreaCode[DIAL_OPTION_TEXT_LENGTH + 1];
+} GeodexMapBlock;
+GEOS_DOS16_SIZE(GeodexMapBlock, 66);
+
+/* the clipboard's database transfer header (memory) */
+typedef struct {
+    char	DBTH_delimiter;
+    char	DBTH_escDelimit;
+    word	DBTH_numFields;
+    word	DBTH_numRecords;
+    word	DBTH_maxSizeField;
+    word	DBTH_maxFields;
+    word	DBTH_maxRecords;
+} DBTransferHeader;
+
+typedef struct {
+    MemHandle	PTS_handle;	/* the text following */
+    word	PTS_size;	/* size of each text element */
+} PhoneTypeStruct;
+
+/***********************************************************************
+ *		Misc constants (Misc/miscConstant.def)
+ ***********************************************************************/
+@include "Misc/miscConstant.goh"
+
+/***********************************************************************
+ *		Classes
+ ***********************************************************************/
+/*
+ * The message parameters follow the asm's registers where the UI sends
+ * them (an apply message of a list: its GEN_ITEM_GROUP_APPLY_MSG
+ * prototype; a trigger's action data: cx); a porter of the handler
+ * keeps them in step with it.
+ */
+
+/* the card with its letter tabs (Misc/miscLetters*.asm); the handles of
+ * the bitmap resources: the class relocates them */
+@class LettersCompClass, GenGadgetClass, master;
+@instance hptr LCI_interface;	/* the Interface block */
+@instance hptr LCI_rolodexApp;	/* the block of RolodexApp */
+@instance hptr LCI_bwMidsect;	/* bitmap blocks */
+@instance hptr LCI_colMidsect;
+@instance hptr LCI_bwBottom;
+@instance hptr LCI_colBottom;
+@instance hptr LCI_cgaMidsect;
+@reloc LCI_interface, handle;
+@reloc LCI_rolodexApp, handle;
+@reloc LCI_bwMidsect, handle;
+@reloc LCI_colMidsect, handle;
+@reloc LCI_bwBottom, handle;
+@reloc LCI_colBottom, handle;
+@reloc LCI_cgaMidsect, handle;
+@endc
+
+/* the letter tabs */
+@class LettersClass, GenGadgetClass, master;
+@instance LetterInstanceFlags LI_flag = 0;
+@instance word LI_letter = -1;	/* the current letter tab */
+@instance hptr LI_rolodexApp;	/* the block of RolodexApp */
+@instance hptr LI_interface;	/* the Interface block */
+@instance hptr LI_menu;		/* MenuResource */
+@instance hptr LI_search;	/* SearchResource */
+@instance hptr LI_bwLetters;	/* bitmap blocks */
+@instance hptr LI_colLetters;
+@instance word LI_numPts = 0;	/* coordinates in a tab */
+@instance word LI_coordBuf[22];	/* x, y pairs to invert a tab */
+@reloc LI_rolodexApp, handle;
+@reloc LI_interface, handle;
+@reloc LI_menu, handle;
+@reloc LI_search, handle;
+@reloc LI_bwLetters, handle;
+@reloc LI_colLetters, handle;
+@message void MSG_LETTERS_INVERT();
+@message void MSG_LETTERS_CLEAR();
+@message void MSG_DRAW_LETTER_TABS();
+@message void MSG_LETTERS_GET_TAB_LETTER();
+@message void MSG_LETTERS_GET_LETTER();
+@endc
+
+/* a trigger with a picture and a title under it */
+@class TitledGenTriggerClass, GenTriggerClass, master;
+@instance ChunkHandle TGTI_title;	/* the title, centered */
+@instance byte TGTI_pictureNumber = 0;	/* the moniker to show */
+@endc
+
+@class NotesDialogClass, GenInteractionClass;
+@message void MSG_ROLODEX_SAVE_AFTER_NOTE_EDIT();
+@endc
+
+@class RolodexApplicationClass, GenApplicationClass;
+@message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ROLODEX_APPLICATION_SET_USER_LEVEL;
+@message void MSG_ROLODEX_APPLICATION_INITIATE_FINE_TUNE();
+@message void MSG_ROLODEX_APPLICATION_FINE_TUNE();
+@message void MSG_ROLODEX_APPLICATION_UPDATE_BARS(word features = cx);
+@message void MSG_ROLODEX_APPLICATION_CHANGE_USER_LEVEL();
+@message void MSG_ROLODEX_APPLICATION_CANCEL_USER_LEVEL();
+@message void MSG_ROLODEX_APPLICATION_QUERY_RESET_OPTIONS();
+@message (GEN_BOOLEAN_GROUP_STATUS_MSG)
+	MSG_ROLODEX_APPLICATION_USER_LEVEL_STATUS;
+@endc
+
+@class BlackBorderClass, GenInteractionClass;
+@endc
+
+@class RolDocumentControlClass, GenDocumentControlClass;
+@endc
+
+@class GeoDexClass, RolodexClass;
+@message void MSG_ROLODEX_AUTO_DIAL();
+@message void MSG_ROLODEX_CR();
+@message void MSG_ROLODEX_PREVIOUS();
+@message void MSG_ROLODEX_NEXT();
+@message void MSG_ROLODEX_NEW();
+@message void MSG_ROLODEX_NOTES();
+@message void MSG_ROLODEX_DELETE();
+@message void MSG_ROLODEX_CLEAR();
+@message void MSG_ROLODEX_COPY_RECORD();
+@message void MSG_ROLODEX_PASTE_RECORD();
+@message void MSG_ROLODEX_UNDO();
+@message void MSG_ROLODEX_FIND_LETTER(word letter = dx);
+@message void MSG_ROLODEX_PHONE_UP();
+@message void MSG_ROLODEX_PHONE_DOWN(word flags = cx);
+@message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ROLODEX_CHANGE_VIEW;
+@message void MSG_ROLODEX_QUICK_DIAL();
+@message void MSG_ROLODEX_QUICK_BUTTON(word button = cx);
+@message void MSG_ROLODEX_LOOKUP();
+@message void MSG_ROLODEX_APPLY_DIAL_OPTIONS();
+@message void MSG_ROLODEX_END_CALL();
+@message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ROLODEX_FIND_RECORD;
+@message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ROLODEX_EXPAND_TO_BOTH_VIEW;
+@message (GEN_DYNAMIC_LIST_QUERY_MSG) MSG_ROLODEX_REQUEST_ENTRY_MONIKER;
+@message void MSG_ROLODEX_PRINT();
+@message void MSG_ROLODEX_CALL_CALENDAR();
+@message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ROLODEX_DIAL_FROM_PHONE_LIST;
+@message void MSG_ROLODEX_DIAL_CUR_NUMBER(MemHandle number = cx);
+@message void MSG_ROLODEX_CREATE_EXPORT_TRANSFER_ITEM(
+				ImpexTranslationParams *itParams = ss:bp);
+@message void MSG_ROLODEX_CREATE_IMPORT_TRANSFER_ITEM(
+				ImpexTranslationParams *itParams = ss:bp);
+@message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ROLODEX_RESORT;
+@message void MSG_ROLODEX_EXPORT_TO_CLIPBOARD();
+@message (GEN_ITEM_GROUP_APPLY_MSG) MSG_ROLODEX_PRINT_OPTION;
+@message void MSG_ROLODEX_DISPATCH_EVENT(EventHandle event = cx);
+@endc
+
+/***********************************************************************
+ *		Shared routines and variables
+ ***********************************************************************/
+@include "geodexProto.goh"
+
+#endif /* __GEODEXINT_GOH */

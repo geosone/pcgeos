@@ -120,6 +120,11 @@ typedef word		VardataKey;
 				 | (optr) (ChunkHandle) (ch))
 #define GOCR_SOPTR(chunk)	GOCR_UNRELOC_OPTR(__goc_rs_##chunk, __goc_ch_##chunk)
 #define GOCR_PROCESS_OPTR	GOCR_UNRELOC_OPTR(GOCR_PROCESS_RES, 0)
+/* an hptr in resource data, the same way: an object's hptr instance
+ * variable that its class relocates (@reloc <var>, handle), as uic -g
+ * writes it for an hptrComp */
+#define GOCR_UNRELOC_HPTR(res)	((Handle) (GOCR_SHADOW_MASK & \
+					   (GOCR_UNRELOCATED | (dword) (res))))
 /*
  * The same for an object or chunk of another file of the geode
  * (@extern): goc -cg -x writes the __goc_xch_/__goc_xrs_ macros of each

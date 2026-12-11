@@ -422,7 +422,7 @@ EspExpr(const char *in)
  *				    ends a string is C's
  *		    lptr nptr	    OptrToChunk(@X)
  *		    optr I_OPTR UN_OPTR	    @X
- *		    hptr I_HPTR UN_HPTR	    the resource's handle
+ *		    hptr I_HPTR UN_HPTR	    not yet (an object's hptr: GOCR_UNRELOC_HPTR)
  *		    UN_DD fptr	    a class, else the expression
  *		    <Type> <...>    { ... }
  *		    "bytes": for a gstring or a chunk of data, which goc
@@ -860,7 +860,19 @@ EspData(const char *in, int *count, int bytes)
 		args = t;
 	    }
 	}
-	if (alen > 0 && *args == '<' && AngleDepth(args, alen) > 0) {
+	if (bytes && wlen > 2 && strncmp(word, "GS", 2) == 0 &&
+	    alen > 0 && *args == '<' && AngleDepth(args, alen) > 0) {
+	    /* a gstring macro's argument that the line does not close
+	     * (GeoDex's "GSFillBitmapAtCP <(EndX-StartX)"): Esp ends it
+	     * at the end of the line */
+	    joined.len = 0;
+	    StrAdd(&joined, args, alen);
+	    while (AngleDepth(joined.text, joined.len) > 0) {
+		StrAdd(&joined, ">", 1);
+	    }
+	    args = joined.text;
+	    alen = joined.len;
+	} else if (alen > 0 && *args == '<' && AngleDepth(args, alen) > 0) {
 	    /* a structure over more lines (PointerDef <...> with a
 	     * comment a field; a list of them, "<a,\n b>,<\n c, d>"):
 	     * its lines joined, without the comments, up to the line that
@@ -1200,10 +1212,13 @@ EspData(const char *in, int *count, int bytes)
 			StrAdd(&s, "0", 1);
 		    }
 		    StrAdd(&s, ")", 1);
-		} else if (WordIs(word, wlen, "keyboardshortcut") && alen > 0) {
+		} else if ((WordIs(word, wlen, "keyboardshortcut") ||
+			    WordIs(word, wlen, "vistextdefaultcharattr")) &&
+			   alen > 0) {
 		    /* a record that is a word in C, of fields of several
-		     * widths: GOC_KeyboardShortcut (input.h) puts them
-		     * together */
+		     * widths: GOC_<Type> puts them together
+		     * (GOC_KeyboardShortcut in input.h,
+		     * GOC_VisTextDefaultCharAttr in Objects/Text/tCommon.h) */
 		    const char *a = args, *e = args + alen;
 
 		    if (a < e && *a == '<') {
@@ -1212,7 +1227,9 @@ EspData(const char *in, int *count, int bytes)
 		    if (e > a && e[-1] == '>') {
 			e--;
 		    }
-		    StrAdd(&s, "GOC_KeyboardShortcut(", -1);
+		    StrAdd(&s, "GOC_", 4);
+		    StrAdd(&s, word, wlen);
+		    StrAdd(&s, "(", 1);
 		    EspExprTo(&s, a, e - a);
 		    StrAdd(&s, ")", 1);
 		} else if (alen == 0) {
@@ -1717,6 +1734,16 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 	    c = EspExpr(field->data.fieldByte.value);
 	    OutputFieldName(class, index, count);
 	    if (comp->type != FPTR_COMP_SYM &&
+		field->data.fieldByte.type != NULL &&
+		(strcmp(field->data.fieldByte.type,
+			"VisTextDefaultCharAttr") == 0 ||
+		 strcmp(field->data.fieldByte.type,
+			"KeyboardShortcut") == 0)) {
+		/* a record that is a word in C (VisText's charAttrRuns
+		 * as ( "VisTextDefaultCharAttr" ) { ... }): GOC_<Type>
+		 * puts its fields together, as in EspData */
+		Output("GOC_%s(%s);\n", field->data.fieldByte.type, c);
+	    } else if (comp->type != FPTR_COMP_SYM &&
 		field->data.fieldByte.type != NULL) {
 		Output("{ %s };\n", c);
 	    } else if (comp->type == FPTR_COMP_SYM && strlen(c) > 5 &&
@@ -1838,14 +1865,30 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 	    Output("OptrToChunk(@%s);\n",
 		   field->data.fieldNptr.target->name);
 	    break;
-	case HPTR_COMP_SYM:
+	case HPTR_COMP_SYM: {
+	    Symbol  	*target;
+	    const char	*cp;
+
 	    if (field == NullObjectField ||
 		field->data.fieldHptr.target == NullSymbol) {
 		break;
 	    }
-	    uicerror(object, "uic -g: component <%s> of %s: a handle is "
-		     "not written as goc yet", comp->name, class->name);
+	    /* the resource's handle, unrelocated: its number from the .gp
+	     * file (GOCR_RES_<NAME>, Tools/gpres) or the process; the class
+	     * relocates the variable (@reloc <var>, handle) */
+	    target = field->data.fieldHptr.target;
+	    OutputFieldName(class, index, count);
+	    if (target == processResource) {
+		Output("GOCR_UNRELOC_HPTR(GOCR_PROCESS_RES);\n");
+	    } else {
+		Output("GOCR_UNRELOC_HPTR(GOCR_RES_");
+		for (cp = target->name; *cp != '\0'; cp++) {
+		    Output("%c", toupper((unsigned char) *cp));
+		}
+		Output(");\n");
+	    }
 	    break;
+	}
 	case VARIANT_PTR_SYM:
 	    /* (goc resolves the variant superclass) */
 	    break;
@@ -2230,9 +2273,15 @@ OutputVarData(Symbol *object)
 		    free(c);
 		    continue;
 		}
-		if (n > 1 && AllBraced(c)) {
+		if (AllBraced(c) &&
+		    (n > 1 || strcmp(name,
+				     "ATTR_GEN_APPLICATION_ADDITIONAL_TOKENS")
+			      == 0)) {
 		    /* structures one after the other: an array of them
-		     * (HINT_GEN_CONTROL_SCALABLE_UI_DATA) */
+		     * (HINT_GEN_CONTROL_SCALABLE_UI_DATA); one structure
+		     * of a vardata that is an array in C (gAppC.goh's
+		     * GeodeToken ATTR_GEN_APPLICATION_ADDITIONAL_TOKENS[]):
+		     * an array of one */
 		    Output("    %s [%d] = { %s };\n", name, n, c);
 		    free(c);
 		    continue;
