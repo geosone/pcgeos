@@ -857,6 +857,7 @@ typedef struct {
     GeodeToken	geodeToken;
     GeodeAttrs	geodeAttrs;
     ProtocolNumber geodeProtocol;
+    ReleaseNumber geodeRelease;
     Boolean	oldVM;		/* a 1.X VM file: its name below */
     char	oldName[GFH_LONG_NAME_SIZE];
 } EATarget;
@@ -946,6 +947,7 @@ static void ReadGeode(EATarget *t, ghal_file *f)
 	    t->geodeAttrs = gm->GM_attrs;
 	    t->geodeProtocol.PN_major = gm->GM_protoMajor;
 	    t->geodeProtocol.PN_minor = gm->GM_protoMinor;
+	    t->geodeRelease = gm->GM_release;
 	}
 	ghal_module_unload(m);
     }
@@ -1197,6 +1199,9 @@ static word GetOne(EATarget *t, FileExtendedAttribute attr, void *buf,
 	} else if (t->geode && attr == FEA_CREATOR) {
 	    memcpy(v.s, "GEOS\0", 6);	/* as glue: GEOS, manufacturer 0 */
 	    n = 6;
+	} else if (t->geode && attr == FEA_RELEASE) {
+	    src = &t->geodeRelease;
+	    n = sizeof(ReleaseNumber);
 	} else if (t->geode && attr == FEA_PROTOCOL) {
 	    src = &t->geodeProtocol;
 	    n = sizeof(ProtocolNumber);

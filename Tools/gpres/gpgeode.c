@@ -24,6 +24,7 @@
  *
  * The protocol comes from --protocol major.minor, else from the first
  * "P major.minor" line of the .rev file (0.0 without one).  The
+ * release is the first "R W.X.Y.Z" line with Z+1 (grev neweng).  The
  * protocol a library needs is 0.0 ("any") for now: glue took it from
  * the library's .ldf file.
  ***********************************************************************/
@@ -529,6 +530,60 @@ ParseGp(const char *text, const GpList *defines)
     }
 }
 
+/*
+ * the release of a .rev file: its first "R W.X.Y.Z" line (the trunk's;
+ * "R<branch>" lines are other branches') with Z+1, as the 16-bit build
+ * got it from "grev neweng" (without saving it) and gave glue -R
+ */
+static void
+RevRelease(const char *rev, long rel[4])
+{
+    char    *text, *p;
+
+    rel[0] = rel[1] = rel[2] = rel[3] = 0;
+    if (rev == NULL || (text = GpReadFile(rev)) == NULL) {
+	return;			/* (RevProtocol says so) */
+    }
+    for (p = text; *p != '\0'; ) {
+	if (p[0] == 'R' && (p[1] == ' ' || p[1] == '\t')) {
+	    long v[4];
+	    char *q = p + 1, *e;
+	    int i;
+
+	    for (i = 0; i < 4; i++) {
+		while (*q == ' ' || *q == '\t') {
+		    q++;
+		}
+		if (!isdigit((unsigned char) *q)) {
+		    break;
+		}
+		v[i] = strtol(q, &e, 10);
+		q = e;
+		if (i < 3) {
+		    if (*q != '.') {
+			break;
+		    }
+		    q++;
+		}
+	    }
+	    if (i == 4) {
+		rel[0] = v[0];
+		rel[1] = v[1];
+		rel[2] = v[2];
+		rel[3] = v[3] + 1;
+		break;
+	    }
+	}
+	while (*p != '\0' && *p != '\n') {
+	    p++;
+	}
+	if (*p == '\n') {
+	    p++;
+	}
+    }
+    free(text);
+}
+
 /* the first "P major.minor" line of a .rev file */
 static void
 RevProtocol(const char *rev, long *major, long *minor)
@@ -634,7 +689,7 @@ main(int argc, char **argv)
     char	*gpText;
     FILE	*f = stdout;
     int		ac = 1, i, j, count, driver;
-    long	major, minor;
+    long	major, minor, release[4];
     size_t	n;
 
     while (ac < argc && argv[ac][0] == '-') {
@@ -870,7 +925,10 @@ main(int argc, char **argv)
     fprintf(f, "    %d, exports,\n", numExports);
     fprintf(f, "    %d, resources,\n", count);
     fprintf(f, "    __goc_resource_handles,\n");
-    fprintf(f, "    %s\n};\n", driver ? "(const void *) &DriverTable" : "0");
+    fprintf(f, "    %s,\n", driver ? "(const void *) &DriverTable" : "0");
+    RevRelease(rev, release);
+    fprintf(f, "    {%ld, %ld, %ld, %ld}\n};\n", release[0], release[1],
+	    release[2], release[3]);
     if (out != NULL && fclose(f) != 0) {
 	perror(out);
 	return 1;

@@ -189,6 +189,14 @@ int main(int argc, char **argv)
 	Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_PROTOCOL, &fpn,
 				       4) == 0 && fpn.PN_major == 2 &&
 	      fpn.PN_minor == 3, "geode file: protocol");
+	{
+	    ReleaseNumber frn;
+
+	    Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_RELEASE, &frn,
+					   sizeof(frn)) == 0 &&
+		  frn.RN_major == 1 && frn.RN_engineering == 5,
+		  "geode file: release");
+	}
 	Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_GEODE_ATTR, &ga,
 				       sizeof(ga)) == 0 &&
 	      (ga & (GA_LIBRARY | GA_PROCESS)) == GA_LIBRARY,
@@ -264,6 +272,13 @@ int main(int argc, char **argv)
 	  (GA_LIBRARY | GA_LIBRARY_INITIALIZED), "library attributes");
     GeodeGetInfo(lib, GGIT_GEODE_PROTOCOL, &pn);
     Check(pn.PN_major == 2 && pn.PN_minor == 3, "library protocol");
+    {
+	ReleaseNumber rn;
+
+	GeodeGetInfo(lib, GGIT_GEODE_RELEASE, &rn);
+	Check(rn.RN_major == 1 && rn.RN_minor == 2 && rn.RN_change == 3 &&
+	      rn.RN_engineering == 5, "library release (kglib.rev)");
+    }
     GeodeGetInfo(lib, GGIT_PERM_NAME_AND_EXT, name);
     Check(memcmp(name, "kglib   lib ", sizeof(name)) == 0, "permanent name");
     Check(GeodeGetInfo(lib, GGIT_GEODE_REF_COUNT, NULL) == 1, "ref count 1");

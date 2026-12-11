@@ -16,7 +16,7 @@
 #include <geode.h>
 
 #define GEOS_MODULE_MAGIC	0x444f4d47u	/* "GMOD" */
-#define GEOS_MODULE_VERSION	2
+#define GEOS_MODULE_VERSION	3
 
 /* a library the geode uses ("library" lines) */
 #define GML_NOLOAD		0x0001	/* "noload": loaded on demand */
@@ -89,6 +89,10 @@ typedef struct {
     /* a driver's DriverInfoStruct: its variable "DriverTable", as glue
      * found it (CInclude/geosdriver.h); 0 for other geodes */
     const void			*GM_driverTable;
+    /* the release (GGIT_GEODE_RELEASE, FEA_RELEASE): the first "R" line of
+     * the .rev file with the next engineering number, as the 16-bit
+     * build's "grev neweng" gave glue; 0.0.0.0 without a .rev file */
+    ReleaseNumber		GM_release;
 } GeosModuleInfo;
 
 #endif /* GEOSMOD_H */

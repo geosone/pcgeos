@@ -324,6 +324,9 @@ int main(int argc, char **argv)
     step(12);
     printf("save and close: saved %u, attrs %#x, close %u, documents %u\n",
 	   V(0), V(1), V(2), V(3));
+    printf("release: GeoDex %u.x.x.%u, the document's the same %u\n", V(4),
+	   V(5), V(6));
+    CHECK(V(4) && V(6));
     /* 32.-34. imported into a new document (the document group, the
      * document, GeoDex's MSG_META_DOC_OUTPUT_IMPORT_FILE): the two
      * records; the name field's selection into a block (the calendar

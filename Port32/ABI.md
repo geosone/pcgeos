@@ -385,6 +385,10 @@ object `__geos_module` (`CInclude/geosmod.h`), written by
   is multi-launchable), protocol from the `.rev` file, `heapspace` (in
   paragraphs, `13k` = 832), `stack`, process class, `appobj` (an
   unrelocated optr, §4), `entry`;
+- the release (`GM_release`, `GEOS_MODULE_VERSION` 3): the `.rev`
+  file's first `R W.X.Y.Z` line with Z+1, as the 16-bit build's `grev
+  neweng` gave glue (GeoDex: 6.0.0.1, as the DOS16 geode); 0.0.0.0
+  without a `.rev` file;
 - the libraries (`library x [noload [fixed]]`);
 - the exported entries in `.gp` order with their names (`export x as y`,
   `publish`, `skip n`, `skip until n` as empty slots), so entry numbers
@@ -437,10 +441,11 @@ from their modules:
   For the file's attributes HostFS reads the module without loading it
   (`ghal_module_inspect`: laid out, no imports resolved, no
   initializers; addresses stay those of the module): `FEA_FILE_TYPE` is
-  `GFT_EXECUTABLE`, `FEA_TOKEN`, `FEA_PROTOCOL` and `FEA_GEODE_ATTR`
-  are those of `__geos_module`, `FEA_CREATOR` is `GEOS` (as glue set
-  it). The GEOS name stays the host name, by which libraries are found;
-  release, notice and the other header fields are not there.
+  `GFT_EXECUTABLE`, `FEA_TOKEN`, `FEA_RELEASE`, `FEA_PROTOCOL` and
+  `FEA_GEODE_ATTR` are those of `__geos_module`, `FEA_CREATOR` is
+  `GEOS` (as glue set it). The GEOS name stays the host name, by which
+  libraries are found; notice and the other header fields are not
+  there.
 - **Libraries.** A library not loaded yet is the file of its permanent
   name, up to the first blank, plus `.geo`, in `SP_SYSTEM` (and so at
   every place of `SP_SYSTEM`, §13a), as `TryOpenLib` did. There are no
@@ -536,7 +541,7 @@ from their modules:
   event had been freed already, because its parameters were in
   registers.
 - **Other routines:** `GeodeGetInfo` (attributes, protocol, token,
-  permanent name, reference count; no release number), `GeodeFind`,
+  permanent name, reference count, release), `GeodeFind`,
   `GeodeGetProcessHandle`, `GeodeGetAppObject` and
   `ProcGetLibraryEntry` (entries in `.gp` order).
 
@@ -660,9 +665,9 @@ typedef Boolean DriverStrategy(word function, DriverRegs *regs); /* carry */
 
 **Driver table.** A driver defines its `DriverInfoStruct` as the
 variable `DriverTable`, as glue required. `gpgeode` puts its address
-into `GM_driverTable` (`GEOS_MODULE_VERSION` 2). `DRIVER_STRATEGY(f)`
-stores a strategy function in it, and `DriverCall(dis, fn, &regs)`
-calls it.
+into `GM_driverTable` (since `GEOS_MODULE_VERSION` 2).
+`DRIVER_STRATEGY(f)` stores a strategy function in it, and
+`DriverCall(dis, fn, &regs)` calls it.
 
 **Load and free.**
 - Once loaded, a driver gets `DR_INIT` with its geode handle in `bx`
@@ -12115,10 +12120,8 @@ asm's register parameters made C parameters; a carry returned is a
   their DOS16 sizes (checked by `GEOS_DOS16_SIZE`): a document of the
   16-bit GeoDex opens in the port, and the original shows the records
   the port added to it (`app.geodex.doc16`, `dxref-cmp.sh` with
-  `DXREF_DOC`). A document the port creates has release 0.0.0.0 in its
-  header (the original: the application's): `GeosModuleInfo` has no
-  release, so every geode of the port is 0.0.0.0; the protocol (2.0) is
-  the original's.
+  `DXREF_DOC`). A new document has GeoDex's release (6.0.0.1, from the
+  `.rev` file, as the original's) and protocol 2.0 in its header.
 - **uic**: an object's `hptr` field (`LettersComp`'s bitmap blocks) is
   written as `GOCR_UNRELOC_HPTR(GOCR_RES_<RESOURCE>)` (`geosport.h`),
   relocated by the class (`@reloc ..., handle`); a
@@ -12173,8 +12176,7 @@ asm's register parameters made C parameters; a carry returned is a
   `Port32/tools/dxref-cmp.sh` puts step 1 beside the original 16-bit
   GeoDex: the window is the same but for the focus and the pointer.
 - **Not yet**: printing and the dial paths are not tested; the
-  calendar lookup itself (IACP to Calendar, which is not ported); the
-  release number of the port's geodes.
+  calendar lookup itself (IACP to Calendar, which is not ported).
 
 ## 14. Open
 

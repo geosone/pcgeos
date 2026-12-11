@@ -42,7 +42,7 @@ word GeodeGetInfo(GeodeHandle gh, GeodeGetInfoType info, void *buf)
 	r = c->GC_attrs;
 	break;
     case GGIT_GEODE_RELEASE:
-	memset(buf, 0, sizeof(ReleaseNumber));
+	memcpy(buf, &INFO(c)->GM_release, sizeof(ReleaseNumber));
 	break;
     case GGIT_GEODE_PROTOCOL: {
 	ProtocolNumber p;
