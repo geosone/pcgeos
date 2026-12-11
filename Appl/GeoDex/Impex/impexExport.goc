@@ -1,2 +1,331 @@
-/* impexExport.goc -- after impexExport.asm: not ported yet */
+/*
+ * impexExport.goc -- after impexExport.asm: the records as an ssmeta
+ * scrap, for the clipboard (Edit menu's export to clipboard) or for the
+ * export control (a transfer item in its VM file).  Each record is a
+ * row of GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS text cells (index,
+ * address, notes, seven phone numbers, their seven type names); the
+ * field names are the DAS_FIELD entries.  The asm's SSMetaStruc in the
+ * caller's frame (.enter inherit) is a pointer passed down.
+ */
 @include "geodexInt.goh"
+@include <ssheet.goh>
+
+@extern chunk DexListArray;
+
+/*
+ * A DAS_FIELD entry (ffile.def's FieldInfoBlock): transfer data, so the
+ * DOS16 bytes, packed.  The C header's FieldInfoBlock is not packed.
+ */
+#define DEX_MAX_FIELD_NAME_LENGTH	40	/* MAX_FIELD_NAME_LENGTH */
+#define DEX_FDT_GENERAL_TEXT		0	/* FDT_GENERAL_TEXT */
+typedef struct GEODEX_PACKED {
+    byte	FIB_fieldNum;
+    char	FIB_fieldName[DEX_MAX_FIELD_NAME_LENGTH + 1];
+    byte	FIB_fieldType;		/* FieldDataType */
+    word	FIB_fieldSize;
+    byte	FIB_minValue[10];	/* FloatNum */
+    byte	FIB_maxValue[10];	/* FloatNum */
+} DexFieldInfoBlock;
+GEOS_DOS16_SIZE(DexFieldInfoBlock, 65);
+
+/***********************************************************************
+ *		InitFieldSize
+ ***********************************************************************
+ * SYNOPSIS:	Clear the largest sizes of the fields (fieldSize).
+ ***********************************************************************/
+void
+InitFieldSize(void)
+{
+    memset(fieldSize, 0, sizeof(fieldSize));
+}
+
+/***********************************************************************
+ *		ReplaceCarriageReturn
+ ***********************************************************************
+ * SYNOPSIS:	Replace the carriage returns of a string with spaces.
+ ***********************************************************************/
+static void
+ReplaceCarriageReturn(char *str)
+{
+    for (; *str; str++) {
+	if (*str == C_CR) {
+	    *str = ' ';
+	}
+    }
+}
+
+/***********************************************************************
+ *		WriteTextField
+ ***********************************************************************
+ * SYNOPSIS:	Add a text cell (the string at src, size bytes with its
+ *		null) at row, col of the scrap; the largest size of the
+ *		field is noted.  A file gets no carriage returns (CSV).
+ * RETURN:	TRUE if out of memory
+ ***********************************************************************/
+static Boolean
+WriteTextField(SSMetaStruc *ssm, const char *src, word size, word row,
+	       word col)
+{
+    MemHandle mh;
+    byte *cell;
+
+    if ((sword) size > (sword) fieldSize[col]) {	/* the biggest yet? */
+	fieldSize[col] = size;
+    }
+    ssm->SSMDAS_dataArraySpecifier = DAS_CELL;
+    ssm->SSMDAS_row = row;
+    ssm->SSMDAS_col = col;
+
+    mh = MemAlloc(size + sizeof(CellCommon), HF_DYNAMIC,
+		  HAF_LOCK | HAF_ZERO_INIT);
+    if (!mh) {
+	return TRUE;
+    }
+    cell = MemDeref(mh);
+    ((CellCommon *) cell)->CC_type = CT_TEXT;
+    memcpy(cell + sizeof(CellCommon), src, size);
+    if (exportFlag != IE_CLIPBOARD) {
+	ReplaceCarriageReturn((char *) cell + sizeof(CellCommon));
+    }
+    SSMetaDataArrayAddEntry(ssm, SSMETA_ADD_TO_END,
+			    size + sizeof(CellCommon), cell);
+    MemFree(mh);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		WritePhoneName
+ ***********************************************************************
+ * SYNOPSIS:	Add the type name of the phone entry pe as a text cell
+ *		at row, col (nothing for a phone entry without a type).
+ * RETURN:	TRUE if out of memory
+ ***********************************************************************/
+static Boolean
+WritePhoneName(SSMetaStruc *ssm, const PhoneEntry *pe, word row, word col)
+{
+    byte *names;
+    word offset;
+    const char *name;
+    Boolean err;
+
+    if (!pe->PE_type) {				/* no type name */
+	return FALSE;
+    }
+    /* the item's word at PE_type * 2 is the name's offset in it */
+    names = DBLockNO(gmb.GMB_phoneTypeBlk);
+    memcpy(&offset, names + pe->PE_type * sizeof(word), sizeof(word));
+    name = (const char *) names + offset;
+    err = WriteTextField(ssm, name, LocalStringSize(name) + sizeof(char),
+			 row, col);
+    DBUnlock(names);
+    return err;
+}
+
+/***********************************************************************
+ *		ExportRecord
+ ***********************************************************************
+ * SYNOPSIS:	Add the fields of the current record (curRecord) as the
+ *		row `row' of the scrap; empty fields get no cell.
+ * RETURN:	TRUE if out of memory
+ ***********************************************************************/
+Boolean
+ExportRecord(SSMetaStruc *ssm, word row)
+{
+    word col;
+
+    for (col = 0; col < GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS; col++) {
+	DB_Record *rec = DBLockNO(curRecord);
+	void *locked = rec;		/* what is unlocked at the end */
+	const char *src = NULL;
+	word size = 0;
+	Boolean err = FALSE;
+
+	if (col == TEFI_LASTNAME) {
+	    size = rec->DBR_indexSize;
+	    src = (const char *) rec + sizeof(DB_Record);
+	} else if (col == TEFI_ADDRESS) {
+	    size = rec->DBR_addrSize;
+	    src = (const char *) rec + rec->DBR_toAddr;
+	} else if (col == TEFI_NOTES) {
+	    DBItem notes = rec->DBR_notes;
+
+	    DBUnlock(rec);
+	    if (!notes) {
+		continue;
+	    }
+	    locked = DBLockNO(notes);
+	    src = locked;
+	    size = LocalStringSize(src) + sizeof(char);
+	} else {
+	    /* the phone entries after the first (blank) one: the numbers
+	     * in the first seven columns, their type names after them */
+	    word n = (col < TEFI_PHONE_NAME1) ?
+		col - (TEFI_PHONE1 - 1) : col - (TEFI_PHONE_NAME1 - 1);
+	    const byte *p;
+
+	    if ((sword) n < (sword) rec->DBR_noPhoneNo) {
+		p = (const byte *) rec + rec->DBR_toPhone;
+		for (; n; n--) {
+		    p += ((const PhoneEntry *) p)->PE_length +
+			sizeof(PhoneEntry);
+		}
+		if (col < TEFI_PHONE_NAME1) {
+		    size = ((const PhoneEntry *) p)->PE_length;
+		    src = (const char *) p + sizeof(PhoneEntry);
+		} else {
+		    err = WritePhoneName(ssm, (const PhoneEntry *) p, row,
+					 col);
+		}
+	    }
+	}
+	if (size && !err) {
+	    err = WriteTextField(ssm, src, size, row, col);
+	}
+	DBUnlock(locked);
+	if (err) {
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ExportFieldName
+ ***********************************************************************
+ * SYNOPSIS:	Add the DAS_FIELD entries: the field names (DexListArray
+ *		in TextResource) and the largest sizes of the fields.
+ ***********************************************************************/
+void
+ExportFieldName(SSMetaStruc *ssm)
+{
+    MemHandle mh;
+    DexFieldInfoBlock *fib;
+    MemHandle strings = OptrToHandle(@DexListArray);
+    word col;
+
+    mh = MemAlloc(sizeof(DexFieldInfoBlock), HF_DYNAMIC,
+		  HAF_NO_ERR | HAF_ZERO_INIT | HAF_LOCK);
+    fib = MemDeref(mh);
+    fib->FIB_fieldType = DEX_FDT_GENERAL_TEXT;	/* a text field */
+
+    for (col = 0; col < GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS; col++) {
+	const word *list;
+	const char *name;
+	word len;
+
+	fib->FIB_fieldSize = fieldSize[col];
+	MemLock(strings);
+	list = LMemDeref(@DexListArray);
+	name = LMemDerefHandles(strings, list[col]);
+	len = LMemGetChunkSizePtr(name) - sizeof(char);	/* no null */
+	if (len > DEX_MAX_FIELD_NAME_LENGTH) {
+	    len = DEX_MAX_FIELD_NAME_LENGTH;		/* too long */
+	}
+	memcpy(fib->FIB_fieldName, name, len);
+	fib->FIB_fieldName[len] = 0;
+	MemUnlock(strings);
+
+	ssm->SSMDAS_dataArraySpecifier = DAS_FIELD;
+	ssm->SSMDAS_row = 0;
+	ssm->SSMDAS_col = col;
+	SSMetaDataArrayAddEntry(ssm, SSMETA_ADD_TO_END,
+				sizeof(DexFieldInfoBlock), fib);
+    }
+    MemFree(mh);
+}
+
+/***********************************************************************
+ *		FileExport
+ ***********************************************************************
+ * SYNOPSIS:	Add all records (the main table's order) as the rows of
+ *		the scrap, then the field names.  curRecord is kept.
+ ***********************************************************************/
+void
+FileExport(SSMetaStruc *ssm)
+{
+    DBItem saved = curRecord;
+    word row;
+
+    InitFieldSize();
+    for (row = 0; row < gmb.GMB_numMainTab; row++) {
+	TableEntry *table = DBLockNO(gmb.GMB_mainTable);
+
+	curRecord = table[row].TE_item;
+	DBUnlock(table);
+	if (ExportRecord(ssm, row)) {
+	    MemAllocErrBox();
+	    curRecord = saved;
+	    return;
+	}
+    }
+    ExportFieldName(ssm);
+    curRecord = saved;
+}
+
+/***********************************************************************
+ *		RolodexExportToClipboard
+ ***********************************************************************
+ * SYNOPSIS:	MSG_ROLODEX_EXPORT_TO_CLIPBOARD: the whole file as an
+ *		ssmeta scrap on the clipboard.
+ ***********************************************************************/
+void
+RolodexExportToClipboard(void)
+{
+    SSMetaStruc ssm;
+
+    SaveCurRecord();
+    if (gmb.GMB_numMainTab == 0) {		/* the file is empty */
+	return;
+    }
+    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_MARK_BUSY();
+    SaveCurRecord();				/* update if modified */
+
+    memset(&ssm, 0, sizeof(ssm));
+    SSMetaInitForCutCopy(&ssm, 0, 0);
+    SSMetaSetScrapSize(&ssm, gmb.GMB_numMainTab,
+		       GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS);
+    exportFlag = IE_CLIPBOARD;			/* a clipboard item */
+    FileExport(&ssm);
+    SSMetaDoneWithCutCopy(&ssm);
+    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_EXPORT_TO_CLIPBOARD
+{
+    RolodexExportToClipboard();
+}
+
+/***********************************************************************
+ *		RolodexExportTransferItem
+ ***********************************************************************
+ * SYNOPSIS:	MSG_ROLODEX_CREATE_EXPORT_TRANSFER_ITEM: the whole file
+ *		as an ssmeta transfer item in the export control's VM
+ *		file; its chain (none for an empty file) and format into
+ *		itParams, then the export control is told.
+ ***********************************************************************/
+void
+RolodexExportTransferItem(ImpexTranslationParams *itParams)
+{
+    SSMetaStruc ssm;
+
+    SaveCurRecord();				/* update if modified */
+    xferFileHandle = itParams->ITP_transferVMFile;
+    memset(&ssm, 0, sizeof(ssm));
+    SSMetaInitForStorage(&ssm, xferFileHandle, 0);
+    SSMetaSetScrapSize(&ssm, gmb.GMB_numMainTab,
+		       GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS);
+    if (gmb.GMB_numMainTab) {
+	exportFlag = IE_FILE;			/* not a clipboard item */
+	FileExport(&ssm);
+    }
+    itParams->ITP_transferVMChain = VMCHAIN_MAKE_FROM_VM_BLOCK(
+		gmb.GMB_numMainTab ? ssm.SSMDAS_hdrBlkVMHan : 0);
+    itParams->ITP_clipboardFormat = CIF_SPREADSHEET;
+    itParams->ITP_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    ImpexImportExportCompleted(itParams);
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_CREATE_EXPORT_TRANSFER_ITEM
+{
+    RolodexExportTransferItem(itParams);
+}

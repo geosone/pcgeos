@@ -1,2 +1,300 @@
-/* mainEdit.goc -- after mainEdit.asm: not ported yet */
+/*
+ * mainEdit.goc -- after mainEdit.asm: the Edit menu: copying the
+ * current record to the clipboard and pasting records from it (the
+ * ssmeta library's transfer format), Delete, Undo, and clearing an
+ * uninserted record.  CheckCurRecord was "if 0" in the asm: no C.
+ */
 @include "geodexInt.goh"
+
+@extern object EditPasteRecord;
+
+static Boolean RolodexDeleteLow(void);
+static void RolodexClear(void);
+
+/*
+ * RolodexCopyRecord (MSG_ROLODEX_COPY_RECORD): the current record (one
+ * row of GEODEX_NUM_FIELDS columns, then the field names) as the
+ * clipboard's transfer item.  Nothing for a blank record.
+ */
+@extern method GeoDexClass, MSG_ROLODEX_COPY_RECORD
+{
+    SSMetaStruc ssm;
+
+    if (!curRecord)
+	return;
+    (void) SaveCurRecord();
+    SSMetaInitForCutCopy(&ssm, 0, NullOptr);
+    SSMetaSetScrapSize(&ssm, 1, GEODEX_NUM_FIELDS);
+    InitFieldSize();
+    exportFlag = IE_CLIPBOARD;
+    (void) ExportRecord(&ssm, 0);
+    ExportFieldName(&ssm);
+    SSMetaDoneWithCutCopy(&ssm);
+}
+
+/*
+ * PasteFromSSMeta: the records of the scrap (at most GEODEX_NUM_FIELDS
+ * fields each) imported; a warning if some had an empty index field,
+ * the first one displayed and the name list updated.  Nothing if the
+ * current record cannot be saved or the empty index warning was up.
+ */
+static void
+PasteFromSSMeta(SSMetaStruc *ssm)
+{
+    Boolean error;
+    DBItem record;
+
+    error = SaveCurRecord();
+    undoAction = UNDO_NOTHING;
+    if (error) {
+	DisableUndo();
+	return;
+    }
+    if (!(recStatus & RSF_WARNING)) {
+	numRecords = ssm->SSMDAS_scrapRows;
+	numFields = ssm->SSMDAS_scrapCols;
+	if (numFields > GEODEX_NUM_FIELDS)
+	    numFields = GEODEX_NUM_FIELDS;
+	ssm->SSMDAS_dataArraySpecifier = DAS_CELL;
+	SSMetaDataArrayResetEntryPointer(ssm);
+	error = ImportMetaFile(ssm);
+	SSMetaDataArrayUnlock(ssm);
+	if (!error) {
+	    CheckEmptyIndex();
+	    record = curRecord;
+	    curRecord = 0;		/* so that it is redisplayed */
+	    if (record)
+		DisplayCurRecord(record);
+	    searchFlag &= ~SOF_NEW;
+	    UpdateNameList();
+	    DisableUndo();
+	    return;
+	}
+    }
+    recStatus &= ~RSF_WARNING;
+    DisableUndo();
+}
+
+/*
+ * RolodexPasteRecord (MSG_ROLODEX_PASTE_RECORD): the clipboard's
+ * transfer item pasted
+ */
+@extern method GeoDexClass, MSG_ROLODEX_PASTE_RECORD
+{
+    SSMetaStruc ssm;
+
+    (void) SSMetaInitForPaste(&ssm, 0);
+    PasteFromSSMeta(&ssm);
+    SSMetaDoneWithPaste(&ssm);
+}
+
+/*
+ * RolodexNotifyNormalTransferItemChanged
+ * (MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED; also called
+ * when a document opens): Paste Record enabled if the clipboard has a
+ * transfer item GeoDex can paste
+ */
+void
+RolodexNotifyNormalTransferItemChanged(void)
+{
+    if (SSMetaSeeIfScrapPresent(0))
+	@call EditPasteRecord::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else
+	@call EditPasteRecord::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+@extern method GeoDexClass,
+		MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    RolodexNotifyNormalTransferItemChanged();
+}
+
+/*
+ * RolodexDelete (MSG_ROLODEX_DELETE): the current record deleted; an
+ * inserted one is saved first and kept for Undo
+ */
+@extern method GeoDexClass, MSG_ROLODEX_DELETE
+{
+    DBItem record;
+
+    if (!(recStatus & RSF_NEW)) {
+	record = curRecord;
+	recStatus |= RSF_DELETE;
+	if (SaveCurRecord())
+	    return;
+	recStatus &= ~RSF_DELETE;
+	undoItem = record;
+    }
+    if (RolodexDeleteLow()) {
+	DisableUndo();
+	undoItem = 0;
+    }
+}
+
+/*
+ * RolodexDeleteLow: the current record out of the main table and the
+ * quick dial tables; the next record is displayed (the new last one if
+ * the last was deleted), or a blank card when none is left.  An
+ * uninserted record is just cleared.  TRUE: error.
+ */
+static Boolean
+RolodexDeleteLow(void)
+{
+    TableEntry *table;
+    DBItem record;
+
+    if (recStatus & RSF_NEW) {
+	RolodexClear();
+	return FALSE;
+    }
+    undoAction = UNDO_DELETE;
+    DeleteFromMainTable();
+    if (DeleteQuickDial())
+	return TRUE;
+    if (UpdateMonikers())
+	return TRUE;
+    if (!gmb.GMB_numMainTab) {
+	ClearRecord();
+	recStatus = RSF_NEW | RSF_EMPTY;
+	EnableUndo();
+	curRecord = 0;
+	return FALSE;
+    }
+    if (curOffset == gmb.GMB_endOffset)
+	curOffset -= sizeof(TableEntry);
+    table = DBLockNO(gmb.GMB_mainTable);
+    record = ((TableEntry *) ((byte *) table + curOffset))->TE_item;
+    DBUnlock(table);
+    DisplayCurRecord(record);
+    searchFlag &= ~SOF_NEW;
+    UpdateNameList();
+    EnableUndo();
+    return FALSE;
+}
+
+/*
+ * RolodexUndo (MSG_ROLODEX_UNDO): the last undoable action undone:
+ *   UNDO_OLD	the record cleared by New shown again
+ *   UNDO_DELETE	the deleted record inserted again
+ *   UNDO_ADD	the added record deleted
+ *   UNDO_CHANGE, UNDO_RESTORE  the record before the changes and the
+ *		changed one swapped
+ * A record modified since is saved first (as a new record unless
+ * CopyPhone has updated it) so that its changes can be undone.
+ */
+@extern method GeoDexClass, MSG_ROLODEX_UNDO
+{
+    DBItem record;
+    RecordStatusFlags status;
+
+    if (undoAction == UNDO_OLD) {
+	DisplayCurRecord(undoItem);
+	searchFlag &= ~SOF_NEW;
+	undoItem = 0;
+	undoAction = UNDO_NEW;
+	recStatus |= RSF_NEW;
+	DisableUndo();
+	goto exit;
+    }
+    if (undoAction == UNDO_DELETE) {
+	DisplayCurRecord(undoItem);
+	searchFlag &= ~SOF_NEW;
+	InsertRecord();
+	InsertAllQuickViewEntry();
+	UpdateNameList();
+	if (UpdateMonikers())
+	    goto exit;
+	undoItem = 0;
+	undoAction = UNDO_ADD;
+	goto exit;
+    }
+    if (CompareRecord(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX)) {
+	/* modified since: save the changes first */
+	if (undoAction == UNDO_NOTHING || undoAction == UNDO_DELETE) {
+	    gmb.GMB_orgRecord = curRecord;
+	    undoAction = UNDO_CHANGE;
+	}
+	if (recStatus & RSF_UPDATE) {
+	    if (UpdateRecord(0))
+		return;
+	} else {
+	    if (undoItem)
+		NewDBFree(undoItem);
+	    undoItem = curRecord;
+	    GetRecord(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX);
+	    if (InitRecord(0))
+		return;
+	}
+	goto restore;
+    }
+    if (undoAction == UNDO_NOTHING)
+	return;
+    if (undoAction == UNDO_ADD) {
+	undoItem = curRecord;
+	if (RolodexDeleteLow()) {
+	    DisableUndo();
+	    undoItem = 0;
+	}
+	goto exit;
+    }
+restore:
+    record = undoItem;
+    undoItem = curRecord;
+    status = recStatus;
+    DisplayCurRecord(record);
+    searchFlag &= ~SOF_NEW;
+    recStatus = status & ~RSF_UPDATE;
+    if (undoAction == UNDO_RESTORE)
+	undoAction = UNDO_CHANGE;
+    else
+	undoAction = UNDO_RESTORE;
+exit:
+    MarkMapDirty();
+}
+
+/*
+ * RolodexClear: an uninserted record cleared (a modified one saved
+ * first and kept for Undo as UNDO_OLD); a pending deleted record is
+ * freed
+ */
+static void
+RolodexClear(void)
+{
+    if (!(recStatus & RSF_NEW))
+	return;
+    if (undoItem) {
+	NewDBFree(undoItem);
+	undoItem = 0;
+    }
+    if (CompareRecord(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX)) {
+	GetRecord(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX);
+	if (curRecord) {
+	    if (recStatus & RSF_EMPTY) {
+		NewDBFree(curRecord);
+		curRecord = 0;
+		goto done;
+	    }
+	    if (UpdateRecord(0))
+		return;
+	    goto setFlag;
+	}
+	if (recStatus & RSF_EMPTY)
+	    goto done;
+	if (InitRecord(0))
+	    return;
+    }
+    if (recStatus & RSF_EMPTY)
+	goto done;
+setFlag:
+    undoItem = curRecord;
+    curRecord = 0;
+    ClearRecord();
+    recStatus = RSF_NEW | RSF_EMPTY;
+    undoAction = UNDO_OLD;
+    EnableUndo();
+    return;
+done:
+    ClearRecord();
+    recStatus = RSF_NEW | RSF_EMPTY;
+    DisableUndo();
+}

@@ -1,2 +1,552 @@
-/* fileDocument.goc -- after fileDocument.asm: not ported yet */
+/*
+ * fileDocument.goc -- after fileDocument.asm: the document output of
+ * GeoDex's document control.  A new file gets its DB group, the map item
+ * (a GeodexMapBlock) and the empty main, frequency and history tables;
+ * an opened file's map item is read into gmb and written back when the
+ * file is saved; the UI is enabled and disabled with the document.  The
+ * handlers of the MSG_META_DOC_OUTPUT_* messages (bound to RolodexClass
+ * in the asm) are on GeoDexClass and call the routines of the same name.
+ */
 @include "geodexInt.goh"
+
+@extern object BothView;
+@extern object EditUndo;
+@extern object EditDeleteRecord;
+@extern object EditCopyRecord;
+@extern object EditPasteRecord;
+@extern object RolPrintControl;
+@extern object ShowCard;
+@extern object ShowBrowse;
+@extern object ShowBoth;
+@extern object QuickDial;
+@extern object QuickDialWindow;
+@extern object SortOptions;
+@extern object SortOptionList;
+@extern object PhoneOptions;
+@extern object PrefixField;
+@extern object CurrentAreaCodeField;
+@extern object AssumedAreaCodeField;
+@extern object SearchList;
+@extern object NotesBox;
+@extern object MyLetters;
+@extern object LastNameField;
+@extern object AddrField;
+@extern object NoteText;
+@extern object PhoneNoTypeField;
+@extern object PhoneNoField;
+
+/***********************************************************************
+ *		ClearPhoneStuff
+ ***********************************************************************
+ * SYNOPSIS:	Clear the text objects of the dial options dialog box.
+ ***********************************************************************/
+static void
+ClearPhoneStuff(void)
+{
+    ClearTextField(@CurrentAreaCodeField);
+    ClearTextField(@PrefixField);
+    ClearTextField(@AssumedAreaCodeField);
+}
+
+/***********************************************************************
+ *		RestorePhoneStuff
+ ***********************************************************************
+ * SYNOPSIS:	Put the prefix and the area codes of the map item (gmb)
+ *		into the dial options dialog box.
+ ***********************************************************************/
+static void
+RestorePhoneStuff(void)
+{
+    @call PrefixField::MSG_VIS_TEXT_REPLACE_ALL_PTR(gmb.GMB_prefix, 0);
+    @call CurrentAreaCodeField::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+					gmb.GMB_curAreaCode, 0);
+    @call AssumedAreaCodeField::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+					gmb.GMB_assumedAreaCode, 0);
+}
+
+/***********************************************************************
+ *		FileInitialize
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_INITIALIZE_DOCUMENT_FILE: set up a new
+ *		data file: the DB group of all records, the map item, the
+ *		main, frequency and history tables and the phone type
+ *		name table; the variables start from a blank record.
+ * RETURN:	FALSE (no error)
+ ***********************************************************************/
+Boolean
+FileInitialize(optr doc, VMFileHandle file)
+{
+    GeodexMapBlock *map;
+
+    (void) doc;
+    fileHandle = file;
+    VMSetAttributes(file, VMA_NOTIFY_DIRTY, 0);	/* notify when dirty */
+    groupHandle = DBGroupAllocNO();		/* the same for all records */
+    DBSetMapNO(DBAllocNO(sizeof(GeodexMapBlock)));
+
+    memset(&gmb, 0, sizeof(gmb));
+    curCharSet = 0;
+    searchFlag = 0;
+    curRecord = 0;			/* no record to display */
+    curOffset = 0;			/* display the 1st record */
+    curLetter[0] = 0;			/* no letter tab to invert */
+    phoneFlag = 0;
+    undoItem = 0;			/* nothing to undo */
+    gmb.GMB_sortOption = SF_IGNORE_SPACE;
+    gmb.GMB_curLanguage = LocalGetLanguage();
+
+    gmb.GMB_mainTable = DBAllocNO(sizeof(TableEntry));
+    gmb.GMB_freqTable = DBAllocNO(sizeof(QuickViewEntry));
+    gmb.GMB_histTable = DBAllocNO(sizeof(QuickViewEntry));
+
+    ClearPhoneStuff();			/* the dial options dialog box */
+    recStatus = RSF_NEW | RSF_EMPTY;	/* a new record */
+    curPhoneType = PTI_HOME;		/* the first phone type: home */
+    CreatePhoneTypeTable();
+
+    map = DBLockMapNO();
+    memcpy(map, &gmb, sizeof(GeodexMapBlock));
+    DBDirty(map);
+    DBUnlock(map);
+    return FALSE;
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_INITIALIZE_DOCUMENT_FILE
+{
+    return FileInitialize(document, file);
+}
+
+/***********************************************************************
+ *		FileCreateUI
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_CREATE_UI_FOR_DOCUMENT: enable the
+ *		view and the menus and clear the twenty quick dial
+ *		buttons.
+ ***********************************************************************/
+void
+FileCreateUI(optr doc, VMFileHandle file)
+{
+    int i;
+
+    (void) doc;
+    (void) file;
+    EnableObject(@BothView);
+    EnableObject(@EditUndo);
+    EnableObject(@EditDeleteRecord);
+    EnableObject(@EditCopyRecord);
+    EnableObject(@RolPrintControl);
+    EnableObject(@ShowCard);
+    EnableObject(@ShowBrowse);
+    EnableObject(@ShowBoth);
+    EnableObject(@QuickDial);
+    EnableObject(@SortOptions);
+    EnableObject(@PhoneOptions);
+
+    /* the asm went down the two tables as one, the history's last
+     * button first */
+    for (i = MAX_HIST_ENTRY - 1; i >= 0; i--) {
+	ClearMoniker(HistoryTable[i]);
+    }
+    for (i = MAX_FREQ_ENTRY - 1; i >= 0; i--) {
+	ClearMoniker(SpeedDialTable[i]);
+    }
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_CREATE_UI_FOR_DOCUMENT
+{
+    FileCreateUI(document, file);
+}
+
+/***********************************************************************
+ *		SetUserModifiedState
+ ***********************************************************************
+ * SYNOPSIS:	Mark the text objects of the dirty fields (dirtyFields)
+ *		user modified: the state file's record was being edited.
+ ***********************************************************************/
+static void
+SetUserModifiedState(void)
+{
+    if (dirtyFields & DFF_INDEX) {
+	@send LastNameField::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    }
+    if (dirtyFields & DFF_ADDR) {
+	@send AddrField::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    }
+    if (dirtyFields & DFF_NOTE) {
+	@send NoteText::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    }
+    if (dirtyFields & DFF_PHONE_TYPE) {
+	@send PhoneNoTypeField::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    }
+    if (dirtyFields & DFF_PHONE_NO) {
+	@send PhoneNoField::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    }
+}
+
+/***********************************************************************
+ *		ReInitIndexList
+ ***********************************************************************
+ * SYNOPSIS:	Unless only the card is shown: redraw the name list
+ *		(SearchList) and select the current record (none if the
+ *		record is blank).
+ ***********************************************************************/
+void
+ReInitIndexList(void)
+{
+    if (displayStatus == CARD_VIEW) {
+	return;
+    }
+    @call SearchList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(gmb.GMB_numMainTab);
+    if (curRecord) {
+	@call SearchList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+				curOffset / sizeof(TableEntry), FALSE);
+    } else {
+	@call SearchList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    }
+}
+
+/***********************************************************************
+ *		FileAttachUI
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_ATTACH_UI_TO_DOCUMENT: bring up the
+ *		file: the menus the file's state allows, then the first
+ *		record (or, coming back from a state file, the record
+ *		that was current) and the name list.
+ ***********************************************************************/
+void
+FileAttachUI(optr doc, VMFileHandle file)
+{
+    (void) doc;
+    fileHandle = file;
+    RolodexNotifyNormalTransferItemChanged();
+
+    if ((sword) startFromScratch >= 0) {
+	if (gmb.GMB_numMainTab == 0) {		/* the file is empty */
+	    ClearRecord();
+	    DisableObject(@RolPrintControl);
+	    DisableObject(@SortOptions);
+	    DisableCopyRecord();
+	} else {
+	    EnableCopyRecord();
+	}
+	/* the quick dial button only if there is something to dial */
+	if (gmb.GMB_numFreqTab + gmb.GMB_numHistTab) {
+	    EnableObject(@QuickDial);
+	} else {
+	    DisableObject(@QuickDial);
+	}
+	if (displayStatus != BROWSE_VIEW) {
+	    FocusSortField();
+	}
+	if (gmb.GMB_numMainTab == 0) {
+	    DisplayPhoneType();
+	    goto drawList;
+	}
+    }
+
+    if ((sword) startFromScratch < 0) {		/* from the state file */
+	if (curRecord) {
+	    GetLastName(curRecord);		/* -> sortBuffer */
+	}
+	UpdateLetterButton();
+	SetUserModifiedState();
+    } else {
+	DisplayCurRecord(FindFirst(gmb.GMB_mainTable));
+	DisplayPhoneType();
+    }
+
+drawList:
+    ReInitIndexList();
+    phoneFlag = 0;
+    searchFlag = 0;
+    startFromScratch = 0;
+    ignoreInput = 0;
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_ATTACH_UI_TO_DOCUMENT
+{
+    FileAttachUI(document, file);
+}
+
+/***********************************************************************
+ *		FileDestroyUI
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_DESTROY_UI_FOR_DOCUMENT: close the
+ *		notes and quick dial boxes, empty the name list and the
+ *		fields and disable the menus and the view.
+ ***********************************************************************/
+void
+FileDestroyUI(optr doc, VMFileHandle file)
+{
+    (void) doc;
+    (void) file;
+    @send NotesBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @send QuickDialWindow::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    if (displayStatus != CARD_VIEW) {
+	@call SearchList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+    }
+    ClearTextFields(NUM_TEXT_EDIT_FIELDS + 1, 0);
+    @call MyLetters::MSG_LETTERS_CLEAR();
+
+    DisableObject(@EditUndo);
+    DisableObject(@EditDeleteRecord);
+    DisableObject(@EditCopyRecord);
+    DisableObject(@EditPasteRecord);
+    DisableObject(@RolPrintControl);
+    DisableObject(@ShowCard);
+    DisableObject(@ShowBrowse);
+    DisableObject(@ShowBoth);
+    DisableObject(@QuickDial);
+    DisableObject(@RolPrintControl);
+    DisableObject(@SortOptions);
+    DisableObject(@PhoneOptions);
+    DisableObject(@BothView);
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_DESTROY_UI_FOR_DOCUMENT
+{
+    FileDestroyUI(document, file);
+}
+
+/***********************************************************************
+ *		FileDetachUI
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_DETACH_UI_FROM_DOCUMENT: no file.
+ ***********************************************************************/
+void
+FileDetachUI(optr doc, VMFileHandle file)
+{
+    (void) doc;
+    (void) file;
+    fileHandle = 0;
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_DETACH_UI_FROM_DOCUMENT
+{
+    FileDetachUI(document, file);
+}
+
+/***********************************************************************
+ *		SetSortOption
+ ***********************************************************************
+ * SYNOPSIS:	Show the file's sort option (gmb.GMB_sortOption) in the
+ *		sort options list: 1 ignores spaces, 0 does not.
+ ***********************************************************************/
+void
+SetSortOption(void)
+{
+    @send SortOptionList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		(gmb.GMB_sortOption & SF_IGNORE_SPACE) ? 1 : 0, FALSE);
+}
+
+/***********************************************************************
+ *		CheckLanguage
+ ***********************************************************************
+ * SYNOPSIS:	A file made under another language is resorted.  The asm
+ *		passed ResortDataFile no selection in cx (what the calls
+ *		before left there); 0 is passed.
+ ***********************************************************************/
+static void
+CheckLanguage(void)
+{
+    if (gmb.GMB_curLanguage != LocalGetLanguage()) {
+	ResortDataFile(0);
+    }
+}
+
+/***********************************************************************
+ *		FileReadData
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_READ_CACHED_DATA_FROM_FILE: read the
+ *		map item into gmb.  The current record of a state file is
+ *		kept if it still is the one at curOffset and the system
+ *		did not crash; else the variables start from a blank
+ *		record.
+ ***********************************************************************/
+void
+FileReadData(optr doc, VMFileHandle file)
+{
+    DBGroupAndItem map;
+    GeodexMapBlock *mp;
+    TableEntry *table;
+    DBItem item;
+
+    (void) doc;
+    fileHandle = file;
+    map = DBGetMap(file);
+    groupHandle = DBGroupFromGroupAndItem(map);
+    mp = DBLockNO(DBItemFromGroupAndItem(map));
+    memcpy(&gmb, mp, sizeof(GeodexMapBlock));
+    RestorePhoneStuff();		/* the area codes and the prefix */
+    DBUnlock(mp);
+
+    CheckLanguage();
+    SetSortOption();
+    DisableUndo();
+    undoItem = 0;			/* nothing to undo */
+
+    /*
+     * Back from a state file after a crash, or with a file changed in
+     * between, the state's record may not be the file's.
+     */
+    if ((sword) startFromScratch < 0 &&
+	!(SysGetConfig() & SCF_CRASHED) &&
+	(sword) curOffset <= (sword) gmb.GMB_endOffset) {
+	if (!curRecord) {
+	    return;
+	}
+	table = DBLockNO(gmb.GMB_mainTable);
+	item = ((TableEntry *) ((byte *) table + curOffset))->TE_item;
+	DBUnlock(table);
+	if (item == curRecord) {
+	    return;
+	}
+    }
+
+    dirtyFields = 0;
+    curRecord = 0;			/* no record to display */
+    curOffset = 0;			/* display the 1st record */
+    curLetter[0] = 0;			/* no letter tab to invert */
+    curLetterLen = 0;
+    curCharSet = 0;
+    recStatus = RSF_NEW | RSF_EMPTY;
+    curPhoneType = PTI_HOME;
+    ClearRecord();
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_READ_CACHED_DATA_FROM_FILE
+{
+    FileReadData(document, file);
+}
+
+/***********************************************************************
+ *		FileSave
+ ***********************************************************************
+ * SYNOPSIS:	Save the current record before the file is saved, and
+ *		update the copy record menu and the dirty fields.
+ * RETURN:	TRUE if the record could not be saved (or the empty
+ *		index warning came up)
+ ***********************************************************************/
+static Boolean
+FileSave(void)
+{
+    Boolean err;
+
+    recStatus &= ~RSF_WARNING;		/* no warning box yet */
+    recStatus |= RSF_FILE_SAVE;
+    err = SaveCurRecord();
+    recStatus &= ~RSF_FILE_SAVE;
+    if (!err) {
+	if (recStatus & RSF_WARNING) {	/* the warning box is up */
+	    err = TRUE;
+	} else {
+	    if (recStatus & RSF_NEW) {
+		DisableCopyRecord();
+	    } else {
+		EnableCopyRecord();
+	    }
+	    CompareRecord(NUM_TEXT_EDIT_FIELDS + 1, 0);	/* -> dirtyFields */
+	}
+    }
+    DisableUndo();
+    return err;
+}
+
+/***********************************************************************
+ *		FileWriteData
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_WRITE_CACHED_DATA_TO_FILE: save the
+ *		current record (not on detach or auto-save), then copy
+ *		gmb into the map item.
+ ***********************************************************************/
+void
+FileWriteData(optr doc, VMFileHandle file)
+{
+    GenDocumentOperation op;
+    GeodexMapBlock *map;
+
+    (void) file;
+    op = @call doc::MSG_GEN_DOCUMENT_GET_OPERATION();
+    if (op != GDO_DETACH && op != GDO_AUTO_SAVE) {
+	(void) FileSave();
+    }
+    map = DBLockMapNO();
+    memcpy(map, &gmb, sizeof(GeodexMapBlock));
+    DBUnlock(map);
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_WRITE_CACHED_DATA_TO_FILE
+{
+    FileWriteData(document, file);
+}
+
+/***********************************************************************
+ *		FileSaveAsDone
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_SAVE_AS_COMPLETED: the new file.
+ ***********************************************************************/
+void
+FileSaveAsDone(optr doc, VMFileHandle file)
+{
+    (void) doc;
+    fileHandle = file;
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_SAVE_AS_COMPLETED
+{
+    FileSaveAsDone(document, file);
+}
+
+/***********************************************************************
+ *		FileIncompatibleDoc
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT:
+ *		a 1.X document, converted by the convert library.
+ * RETURN:	TRUE if the library could not be loaded; else FALSE and
+ *		*upProtocol -1 (raise the protocol)
+ ***********************************************************************/
+Boolean
+FileIncompatibleDoc(optr doc, VMFileHandle file, word *upProtocol)
+{
+    GeodeHandle lib;
+    GeodeLoadError err;
+    ConvertOldGeoDexDocumentFunc *convert;
+
+    (void) doc;
+    *upProtocol = 0;
+    FileSetCurrentPath(CONVERT_LIB_DISK_HANDLE, CONVERT_LIB_DIR);
+    lib = GeodeUseLibrary(CONVERT_LIB_PATH, CONVERT_PROTO_MAJOR,
+			  CONVERT_PROTO_MINOR, &err);
+    if (!lib) {
+	return TRUE;
+    }
+    convert = (ConvertOldGeoDexDocumentFunc *)
+	ProcGetLibraryEntry(lib, CONVERT_ENTRY_OLD_GEODEX_DOCUMENT);
+    convert(file);
+    GeodeFreeLibrary(lib);
+    *upProtocol = (word) -1;
+    return FALSE;
+}
+
+@extern method GeoDexClass,
+	MSG_META_DOC_OUTPUT_UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT
+{
+    return FileIncompatibleDoc(document, file, error);
+}
+
+/***********************************************************************
+ *		FileUpdate
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DOC_OUTPUT_DOCUMENT_HAS_CHANGED: nothing to do.
+ ***********************************************************************/
+void
+FileUpdate(optr doc, VMFileHandle file)
+{
+    (void) doc;
+    (void) file;
+}
+
+@extern method GeoDexClass, MSG_META_DOC_OUTPUT_DOCUMENT_HAS_CHANGED
+{
+    FileUpdate(document, file);
+}

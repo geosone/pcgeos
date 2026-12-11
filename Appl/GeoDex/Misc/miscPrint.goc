@@ -1,2 +1,507 @@
-/* miscPrint.goc -- after miscPrint.asm: not ported yet */
+/*
+ * miscPrint.goc -- after miscPrint.asm: printing (MSG_PRINT_START_PRINTING
+ * from the print controller).  The records are put into the print text
+ * object (PrintTextEdit) one at a time and drawn into the print gstate:
+ * the current record, its address only (envelopes), all records, all
+ * addresses (labels) or the phone numbers in two columns.
+ */
 @include "geodexInt.goh"
+
+@extern object RolPrintControl;
+@extern object PrintTextEdit;
+@extern object PrintNotes;
+@extern object PrintOptionList;
+
+/* the record of a main table offset */
+static DBItem
+MainTableItem(word offset)
+{
+    byte   *table = DBLockNO(gmb.GMB_mainTable);
+    DBItem item = ((TableEntry *) (table + offset))->TE_item;
+
+    DBUnlock(table);
+    return item;
+}
+
+/* GetCR / GetTAB: a carriage return / a tab appended */
+static void
+GetCR(void)
+{
+    @call PrintTextEdit::MSG_VIS_TEXT_APPEND_PTR(CRString, 0);
+}
+
+static void
+GetTAB(void)
+{
+    @call PrintTextEdit::MSG_VIS_TEXT_APPEND_PTR(TABString, 0);
+}
+
+/* the print format is the address only (labels, envelope) */
+static Boolean
+AddressOnly(void)
+{
+    return (printFlag & (PF_ADDRESSES | PF_CUR_ADDRESS)) != 0;
+}
+
+/* a tab of the print text object (at pos, pixels * 8) */
+static void
+SetPrintTab(word pos, byte leader, byte type)
+{
+    Tab tab;
+
+    tab.T_position = pos;
+    tab.T_attr = (leader << TabLeader_OFFSET) | (type << TabType_OFFSET);
+    tab.T_grayScreen = SDM_0;
+    tab.T_lineWidth = 0;
+    tab.T_lineSpacing = 0;
+    tab.T_anchor = C_PERIOD;
+    @call PrintTextEdit::MSG_VIS_TEXT_SET_TAB(tab, TEXT_ADDRESS_PAST_END, 0);
+}
+
+/* all tabs of the print text object cleared */
+static void
+ClearAllTabs(void)
+{
+    @send PrintTextEdit::MSG_VIS_TEXT_CLEAR_ALL_TABS(TEXT_ADDRESS_PAST_END,
+						      0);
+}
+
+/***********************************************************************
+ *		GetAString
+ ***********************************************************************
+ * SYNOPSIS:	Append a field (size bytes with its NULL) to the print
+ *		text, each line after a carriage return tabbed in (unless
+ *		only addresses are printed).
+ ***********************************************************************/
+static void
+GetAString(const char *str, word size)
+{
+    const char *cr;
+    word       n;
+
+    while ((cr = memchr(str, C_CR, size)) != NULL &&
+	   (size -= cr - str + 1) != 0) {
+	n = cr - str;				/* the line without the CR */
+	if (n) {
+	    @call PrintTextEdit::MSG_VIS_TEXT_APPEND_PTR(str, n);
+	}
+	GetCR();
+	if (!AddressOnly()) {
+	    GetTAB();
+	}
+	str = cr + 1;
+    }
+    @call PrintTextEdit::MSG_VIS_TEXT_APPEND_PTR(str, 0);
+}
+
+/***********************************************************************
+ *		GetPhoneEntry
+ ***********************************************************************
+ * SYNOPSIS:	Append a phone entry: the type name, a non-breaking
+ *		space, the number.
+ * RETURN:	the next phone entry
+ ***********************************************************************/
+static PhoneEntry *
+GetPhoneEntry(PhoneEntry *pe)
+{
+    PhoneTypeNameItem *names = DBLockNO(gmb.GMB_phoneTypeBlk);
+    byte type = pe->PE_type;
+
+    /* (type 0, the empty one, uses the first offset) */
+    @call PrintTextEdit::MSG_VIS_TEXT_APPEND_PTR((const char *) names +
+				names->PEI_offsets[type ? type - 1 : 0], 0);
+    DBUnlock(names);
+    @call PrintTextEdit::MSG_VIS_TEXT_APPEND_PTR(SpaceString, 0);
+    @call PrintTextEdit::MSG_VIS_TEXT_APPEND_PTR((const char *) (pe + 1), 0);
+    return (PhoneEntry *) ((byte *) (pe + 1) + pe->PE_length);
+}
+
+/* the phone entry after pe */
+static PhoneEntry *
+NextPhoneEntry(PhoneEntry *pe)
+{
+    return (PhoneEntry *) ((byte *) (pe + 1) + pe->PE_length);
+}
+
+/* the phone entry has a number */
+static Boolean
+HasPhoneNumber(PhoneEntry *pe)
+{
+    return pe->PE_length && *(const char *) (pe + 1);
+}
+
+/***********************************************************************
+ *		GetAnAddress
+ ***********************************************************************
+ * SYNOPSIS:	Put a record into the print text: the index (unless the
+ *		address only), the address, the phone numbers (unless
+ *		the address only), the notes (PF_NOTES).
+ ***********************************************************************/
+static void
+GetAnAddress(DBItem item)
+{
+    DB_Record  *rec = DBLockNO(item);
+    char       *base = (char *) rec;
+    PhoneEntry *pe;
+    word       n;
+    char       *notes;
+
+    if (AddressOnly()) {
+	/* the strings are appended: clear the text now */
+	@call PrintTextEdit::MSG_VIS_TEXT_REPLACE_ALL_PTR("", 0);
+    } else {
+	@call PrintTextEdit::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+					base + sizeof(DB_Record), 0);
+	/* a name over a quarter of the page: the address on the next
+	 * line */
+	if ((sword) @call PrintTextEdit::MSG_VIS_TEXT_GET_ONE_LINE_WIDTH(0) >
+	    (sword) ((printWidth >> 2) - ONE_CHAR_WIDTH)) {
+	    GetCR();
+	}
+	GetTAB();
+    }
+    GetAString(base + rec->DBR_toAddr, rec->DBR_addrSize);
+    if (!AddressOnly()) {
+	pe = (PhoneEntry *) (base + rec->DBR_toPhone);
+	for (n = rec->DBR_noPhoneNo; n; n--) {
+	    if (HasPhoneNumber(pe)) {
+		GetCR();
+		GetTAB();
+		pe = GetPhoneEntry(pe);
+	    } else {
+		pe = NextPhoneEntry(pe);
+	    }
+	}
+    }
+    if ((printFlag & PF_NOTES) && rec->DBR_notes) {
+	GetCR();
+	GetCR();
+	if (!AddressOnly()) {
+	    GetTAB();
+	}
+	notes = DBLockNO(rec->DBR_notes);
+	GetAString(notes, LMemGetChunkSizePtr(notes));
+	DBUnlock(notes);
+    }
+    DBUnlock(rec);
+    GetCR();				/* to separate the records */
+}
+
+/***********************************************************************
+ *		GetPhoneNumbers
+ ***********************************************************************
+ * SYNOPSIS:	Put a record's index and phone numbers into the print
+ *		text, a line each; the first number on a line of its own
+ *		if it does not fit in half the page with the name.
+ ***********************************************************************/
+static void
+GetPhoneNumbers(DBItem item)
+{
+    DB_Record  *rec = DBLockNO(item);
+    PhoneEntry *pe;
+    word       n;
+
+    firstPhone = 0;
+    @call PrintTextEdit::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+				(char *) rec + sizeof(DB_Record), 0);
+    indexSize = rec->DBR_indexSize;
+    pe = (PhoneEntry *) ((byte *) rec + rec->DBR_toPhone);
+    for (n = rec->DBR_noPhoneNo; n; n--) {
+	if (!HasPhoneNumber(pe)) {
+	    pe = NextPhoneEntry(pe);
+	    continue;
+	}
+	if (firstPhone) {
+	    GetCR();			/* between the phone entries */
+	}
+	GetTAB();
+	pe = GetPhoneEntry(pe);
+	if (++firstPhone == 1 &&
+	    (sword) @call PrintTextEdit::MSG_VIS_TEXT_GET_ONE_LINE_WIDTH(0) >
+	    (sword) ((printWidth - SPACE_BETWEEN_PHONE_NUMBER_COLUMNS) >> 1)) {
+	    /* a carriage return after the name */
+	    @call PrintTextEdit::MSG_VIS_TEXT_SELECT_RANGE_SMALL(indexSize - 1,
+							       indexSize - 1);
+	    @call PrintTextEdit::MSG_VIS_TEXT_REPLACE_SELECTION_PTR(CRString,
+								    0);
+	}
+    }
+    DBUnlock(rec);
+}
+
+/* the paper type of the print job */
+static word
+GetPageType(void)
+{
+    PageSizeReport psr;
+
+    @call RolPrintControl::MSG_PRINT_CONTROL_GET_PAPER_SIZE_INFO(&psr);
+    return psr.PSR_layout.PL_paper & PLP_TYPE;
+}
+
+/* the orientation of the envelope (EnvelopeOrientation) */
+static word
+GetEnvelopeOrientation(void)
+{
+    PageSizeReport psr;
+
+    @call RolPrintControl::MSG_PRINT_CONTROL_GET_PAPER_SIZE_INFO(&psr);
+    return (psr.PSR_layout.PL_envelope & PLE_ORIENTATION) >> 3;
+}
+
+/* the clip region: the label without its margins */
+static void
+SetLabelClipRegion(void)
+{
+    GrSetClipRect(printGState, PCT_REPLACE, leftMargin, topMargin,
+		  leftMargin + printWidth, topMargin + printHeight);
+}
+
+/* the gstate translated by x, y */
+static void
+Translate(word x, word y)
+{
+    GrApplyTranslation(printGState, (sdword) (sword) x << 16,
+		       (sdword) (sword) y << 16);
+}
+
+/***********************************************************************
+ *		PageBreak
+ ***********************************************************************
+ * SYNOPSIS:	A form feed; the position back to the top of column one
+ *		(not for labels).
+ ***********************************************************************/
+static void
+PageBreak(void)
+{
+    GrNewPage(printGState, PEC_FORM_FEED);
+    pageCount++;
+    if (!(printFlag & PF_LABELS)) {
+	curYPos = topMargin;
+	columnNo = 0;
+    }
+}
+
+/***********************************************************************
+ *		PrintAnAddress
+ ***********************************************************************
+ * SYNOPSIS:	Draw the print text (a record or an address): indented by
+ *		a quarter of the page, a page break if it does not fit,
+ *		centered and rotated on envelopes.
+ ***********************************************************************/
+static void
+PrintAnAddress(void)
+{
+    word x, y, quarter = (printWidth >> 2) << 3;	/* pixels * 8 */
+
+    SetPrintTab(quarter, TL_NONE, TT_LEFT);
+    @call PrintTextEdit::MSG_VIS_TEXT_SET_LEFT_MARGIN(quarter,
+						TEXT_ADDRESS_PAST_END, 0);
+    @call PrintTextEdit::MSG_VIS_SET_SIZE(printWidth, printHeight);
+    @call PrintTextEdit::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    addrHeight = @call PrintTextEdit::MSG_VIS_TEXT_CALC_HEIGHT(printWidth,
+							      (Boolean) -1);
+    if (GetPageType() == PT_LABEL) {
+	SetLabelClipRegion();		/* print only on one label */
+    } else if ((sword) printHeight <= (sword) (addrHeight + curYPos) &&
+	       firstPage) {
+	PageBreak();			/* at the end of the page */
+    }
+    GrSetNullTransform(printGState);
+    x = leftMargin;
+    y = curYPos;
+    if (GetPageType() == PT_ENVELOPE) {
+	envelopeOrient = GetEnvelopeOrientation();
+	x = (printWidth >> 1) + leftMargin;	/* the envelope's center */
+	y = (printHeight >> 1) + topMargin;
+    }
+    Translate(x, y);
+    if (GetPageType() == PT_ENVELOPE && envelopeOrient != EO_LANDSCAPE) {
+	GrApplyRotation(printGState,
+			(sdword) DEGREES_TO_ROTATE_ENVELOPE << 16);
+    }
+    @call PrintTextEdit::MSG_VIS_DRAW(DF_PRINT, printGState);
+    curYPos += addrHeight;
+}
+
+/***********************************************************************
+ *		PrintPhoneNumbers
+ ***********************************************************************
+ * SYNOPSIS:	Draw the print text (a name and its numbers) in the
+ *		current column, the numbers right-aligned with dots; the
+ *		second column, then a new page, when it does not fit.
+ ***********************************************************************/
+static void
+PrintPhoneNumbers(void)
+{
+    word x;
+
+    addrHeight = @call PrintTextEdit::MSG_VIS_TEXT_CALC_HEIGHT(
+					printWidth >> 1, (Boolean) -1);
+    if (GetPageType() == PT_LABEL) {
+	SetLabelClipRegion();		/* print only on one label */
+    } else if ((sword) printHeight <= (sword) (addrHeight + curYPos)) {
+	if (columnNo) {
+	    PageBreak();
+	} else {
+	    curYPos = topMargin;	/* on to column two */
+	    columnNo++;
+	}
+    }
+    SetPrintTab(((printWidth - SPACE_BETWEEN_PHONE_NUMBER_COLUMNS) >> 1) << 3,
+		TL_DOT, TT_RIGHT);
+    @call PrintTextEdit::MSG_VIS_TEXT_SET_LEFT_MARGIN(0,
+						TEXT_ADDRESS_PAST_END, 0);
+    @send PrintTextEdit::MSG_VIS_SET_SIZE(printWidth >> 1, printHeight);
+    @send PrintTextEdit::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    GrSetDefaultTransform(printGState);
+    x = leftMargin;
+    if (columnNo) {
+	x = (printWidth + leftMargin + leftMargin +
+	     SPACE_BETWEEN_PHONE_NUMBER_COLUMNS) >> 1;
+    }
+    Translate(x, curYPos);
+    @call PrintTextEdit::MSG_VIS_DRAW(DF_PRINT, printGState);
+    curYPos += addrHeight;
+}
+
+/* print all records (or all phone numbers), a page each on labels and
+ * envelopes */
+static void
+PrintAllOrPhones(void)
+{
+    word   i;
+    DBItem item;
+
+    ClearAllTabs();
+    columnNo = 0;
+    firstPage = 0;
+    for (i = 0; i < gmb.GMB_numMainTab; i++) {
+	item = MainTableItem(i * sizeof(TableEntry));
+	if (printFlag & PF_PHONES) {
+	    GetPhoneNumbers(item);
+	    PrintPhoneNumbers();
+	} else {
+	    GetAnAddress(item);
+	    PrintAnAddress();
+	}
+	if (GetPageType() != PT_PAPER) {
+	    PageBreak();		/* for each label or envelope */
+	}
+	firstPage = 1;
+    }
+}
+
+/* print the current record */
+static void
+PrintCurRecord(void)
+{
+    ClearAllTabs();
+    firstPage = 0;
+    if (curRecord) {
+	GetAnAddress(curRecord);
+	PrintAnAddress();
+	PageBreak();
+    }
+}
+
+/***********************************************************************
+ *		RolodexPrint
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PRINT_START_PRINTING: print in the selected format
+ *		(the font by the print mode, 12 point), then tell the
+ *		print controller the page range and that we are done.
+ ***********************************************************************/
+void
+RolodexPrint(optr printControl, GStateHandle gstate)
+{
+    PageSizeReport psr;
+    WWFixed	   size;
+    word	   sel;
+    PrinterMode	   mode;
+
+    (void) printControl;		/* (the asm used RolPrintControl) */
+    SaveCurRecord();			/* update if modified */
+    printGState = gstate;
+    pageCount = 0;
+    printFlag = 0;
+
+    /* the margins and the document size */
+    @call RolPrintControl::MSG_PRINT_CONTROL_CALC_DOC_DIMENSIONS(&psr);
+    printWidth = (word) psr.PSR_width;
+    printHeight = (word) psr.PSR_height;
+    leftMargin = psr.PSR_margins.PCMP_left;
+    topMargin = psr.PSR_margins.PCMP_top;
+    curYPos = topMargin;
+
+    /* mono in text mode, roman in graphics mode */
+    mode = @call RolPrintControl::MSG_PRINT_CONTROL_GET_PRINT_MODE();
+    @send PrintTextEdit::MSG_VIS_TEXT_SET_FONT_ID(
+	mode >= PM_FIRST_TEXT_MODE ? FID_DTC_URW_MONO : FID_DTC_URW_ROMAN,
+	TEXT_ADDRESS_PAST_END, 0);
+    size.WWF_int = 12;
+    size.WWF_frac = 0;
+    @send PrintTextEdit::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+						TEXT_ADDRESS_PAST_END, 0);
+
+    printFlag &= ~PF_NOTES;
+    if (@call PrintNotes::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(1)) {
+	printFlag |= PF_NOTES;
+    }
+
+    sel = @call PrintOptionList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    switch (sel) {
+    case PFF_CUR_REC:
+	printFlag |= PF_CUR_REC;
+	PrintCurRecord();
+	break;
+    case PFF_CUR_REC_ADDR:
+	printFlag = (printFlag | PF_CUR_ADDRESS) & ~PF_NOTES;
+	PrintCurRecord();		/* the address only */
+	break;
+    case PFF_ALL:
+	printFlag |= PF_ALL;
+	PrintAllOrPhones();
+	break;
+    case PFF_ALL_ADDR:
+	printFlag = (printFlag | PF_ADDRESSES) & ~PF_NOTES;
+	PrintAllOrPhones();
+	break;
+    default:
+	printFlag |= PF_PHONES;
+	PrintAllOrPhones();
+	break;
+    }
+
+    @send RolPrintControl::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(1,
+							pageCount + 1);
+    @send RolPrintControl::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+}
+
+@extern method GeoDexClass, MSG_PRINT_START_PRINTING
+{
+    RolodexPrint(printCtrlOD, gstate);
+}
+
+/***********************************************************************
+ *		RolodexPrintOption
+ ***********************************************************************
+ * SYNOPSIS:	MSG_ROLODEX_PRINT_OPTION: "Print Notes" only for the
+ *		formats with the whole records.
+ ***********************************************************************/
+void
+RolodexPrintOption(word selection)
+{
+    if (selection == PFF_CUR_REC || selection == PFF_ALL) {
+	@send PrintNotes::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send PrintNotes::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_PRINT_OPTION
+{
+    (void) numSelections;
+    (void) stateFlags;
+    RolodexPrintOption(selection);
+}

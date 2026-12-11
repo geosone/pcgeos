@@ -1,2 +1,606 @@
-/* dbRecord.goc -- after dbRecord.asm: not ported yet */
+/*
+ * dbRecord.goc -- after dbRecord.asm: the records and the main table:
+ * creating and inserting a record, reading the text fields into
+ * temporary blocks, inserting into and deleting from the sorted main
+ * table (binary search by the index field), finding the first record of
+ * a letter tab and clearing the text fields.  (The GPC parts --
+ * CheckIfRecordExists, SimulateNoRecord, ClearPhoneNumbers,
+ * EnableRecords, DisableRecords -- and the PZ_PCGEOS
+ * ComparePhoneticName have no C.)
+ */
 @include "geodexInt.goh"
+@include "geodexObjs.goh"
+
+static Boolean BinarySearch(byte *table, word start, word count,
+			    word *pos, word *endPos);
+static sword CompareKeys(const TableEntry *entry);
+static sword CompareName(const TableEntry *entry);
+
+/* the main table entry at an offset */
+#define TE_AT(table, offset)	((TableEntry *) ((table) + (offset)))
+
+/***********************************************************************
+ *		BinarySearch
+ ***********************************************************************
+ * SYNOPSIS:	Binary search of a part of the main table for sortBuffer
+ *		(its first curLetterLen chars against the keys, then the
+ *		whole index field).  The current record's own entry
+ *		counts as not equal.
+ * PASS:	table - the locked main table
+ *		start - offset of the part, count - its entries
+ * RETURN:	TRUE (carry) if another record has the same index field;
+ *		*pos the offset of the matching entry or where to insert,
+ *		*endPos the offset of the end of the part
+ ***********************************************************************/
+static Boolean
+BinarySearch(byte *table, word start, word count, word *pos, word *endPos)
+{
+    word top, middle, bottom, endPtr, si, range;
+    sword result;
+    Boolean found = FALSE;
+
+    top = middle = start;
+    range = count * sizeof(TableEntry);
+    si = start + range;
+    endPtr = bottom = si;
+    if (range == 0) {
+	si = start;
+	goto done;
+    }
+
+mainLoop:
+    si = top;
+    range = (range >> 1) & ~(sizeof(TableEntry) - 1);
+    si += range;
+    if (si == endPtr)
+	si -= range;
+    middle = si;
+    result = CompareKeys(TE_AT(table, si));
+    if (result == 0)
+	goto equal;
+    if (result > 0)
+	goto greater;
+
+less:
+    si = middle;
+    if (si == top)
+	goto specialCase;
+    si -= sizeof(TableEntry);
+    bottom = si;
+    if (top >= si)
+	goto specialCase;
+    goto mainLoop;
+
+greater:
+    si = middle;
+    if (si == bottom)
+	goto specialCase;
+    si += sizeof(TableEntry);
+    top = si;
+    if (top >= bottom)
+	goto specialCase;
+    range = bottom - top;
+    goto mainLoop;
+
+equal:
+    if (curRecord == TE_AT(table, si)->TE_item)
+	goto done;
+    result = CompareName(TE_AT(table, si));
+    if (result > 0)
+	goto greater;
+    if (result < 0)
+	goto less;
+    found = TRUE;
+    goto done;
+
+specialCase:
+    /* one entry left: before or after it */
+    if (si == endPtr)
+	goto done;
+    result = CompareKeys(TE_AT(table, si));
+    if (result == 0) {
+	if (curRecord == TE_AT(table, si)->TE_item)
+	    goto done;
+	result = CompareName(TE_AT(table, si));
+	if (result == 0) {
+	    found = TRUE;
+	    goto done;
+	}
+    }
+    if (result > 0)
+	si += sizeof(TableEntry);
+
+done:
+    *pos = si;
+    *endPos = endPtr;
+    return found;
+}
+
+/***********************************************************************
+ *		CompareKeys
+ ***********************************************************************
+ * SYNOPSIS:	Compare sortBuffer (curLetterLen chars) with an entry: a
+ *		single char with its key, more with its record's index
+ *		field (the asm's "length TE_key" is 1 in SBCS).
+ * RETURN:	<0, 0, >0 as sortBuffer sorts before, with, after it
+ ***********************************************************************/
+static sword
+CompareKeys(const TableEntry *entry)
+{
+    byte *rec;
+    word key;
+    sword result;
+
+    if (curLetterLen > 1) {
+	rec = DBLockNO(entry->TE_item);
+	result = CompareUsingSortOptionNoCase(sortBuffer,
+				(char *) rec + sizeof(DB_Record), curLetterLen);
+	DBUnlock(rec);
+	return result;
+    }
+    key = entry->TE_key;
+    keyBuffer[0] = (char) (key >> 8);
+    keyBuffer[1] = (char) key;
+    return CompareUsingSortOptionNoCase(sortBuffer, keyBuffer, curLetterLen);
+}
+
+/***********************************************************************
+ *		CompareName
+ ***********************************************************************
+ * SYNOPSIS:	Compare sortBuffer with the whole index field of an
+ *		entry's record (keys equal).
+ ***********************************************************************/
+static sword
+CompareName(const TableEntry *entry)
+{
+    byte *rec;
+    sword result;
+
+    rec = DBLockNO(entry->TE_item);
+    result = CompareUsingSortOptionNoCase(sortBuffer,
+				(char *) rec + sizeof(DB_Record), 0);
+    DBUnlock(rec);
+    return result;
+}
+
+/***********************************************************************
+ *		DeleteFromMainTable
+ ***********************************************************************
+ * SYNOPSIS:	Delete the current record's entry (at curOffset) from the
+ *		main table (and the index list); with the last record
+ *		gone disable copying, printing and the sort options.
+ ***********************************************************************/
+void
+DeleteFromMainTable(void)
+{
+    TableEntry *table;
+    word key;
+
+    if (displayStatus != CARD_VIEW)
+	DeleteFromNameList();
+    table = DBLockNO(gmb.GMB_mainTable);
+    key = TE_AT((byte *) table, curOffset)->TE_key;
+    DBUnlock(table);
+    DBDeleteAtNO(gmb.GMB_mainTable, curOffset, sizeof(TableEntry));
+    if (CheckForNonAlpha(key))
+	gmb.GMB_numNonAlpha--;
+    else
+	gmb.GMB_offsetToNonAlpha -= sizeof(TableEntry);
+    gmb.GMB_numMainTab--;
+    MarkMapDirty();
+    if (gmb.GMB_numMainTab == 0) {
+	DisableObject(@EditCopyRecord);
+	DisableObject(@RolPrintControl);
+	DisableObject(@SortOptions);
+    }
+    gmb.GMB_endOffset -= sizeof(TableEntry);
+    EC_ERROR_IF(gmb.GMB_numMainTab * sizeof(TableEntry) !=
+		gmb.GMB_endOffset, CORRUPTED_DATA_FILE);
+}
+
+/***********************************************************************
+ *		InsertRecord
+ ***********************************************************************
+ * SYNOPSIS:	Insert the current record into the main table (and the
+ *		index list); it is no longer new.
+ ***********************************************************************/
+void
+InsertRecord(void)
+{
+    DB_Record *rec;
+
+    rec = DBLockNO(curRecord);
+    rec->DBR_phoneDisp = (byte) gmb.GMB_curPhoneIndex;
+    EC_ERROR_IF(rec->DBR_noPhoneNo <= gmb.GMB_curPhoneIndex,
+		IN_INSERT_RECORD_WITH_PHONE_COUNT);
+    DBUnlock(rec);
+    GetLastName(curRecord);
+    InsertIntoMainTable();
+    if (displayStatus != CARD_VIEW)
+	AddToNameList();
+    recStatus &= ~RSF_NEW;
+}
+
+/***********************************************************************
+ *		InitRecord
+ ***********************************************************************
+ * SYNOPSIS:	Create a new record (curRecord) and fill it: the phone
+ *		entries (copied from the undo record or the defaults),
+ *		then the text fields read in.
+ * PASS:	flag - negative: the phone fields only
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+Boolean
+InitRecord(word flag)
+{
+    DB_Record *rec;
+
+    curRecord = DBAllocNO(sizeof(DB_Record));
+    rec = DBLockNO(curRecord);
+    rec->DBR_notes = 0;
+    rec->DBR_noPhoneNo = NUM_DEFAULT_PHONE_TYPES;
+    rec->DBR_toAddr = sizeof(DB_Record);
+    rec->DBR_toPhone = sizeof(DB_Record);
+    rec->DBR_indexSize = 0;
+    rec->DBR_addrSize = 0;
+    rec->DBR_phoneDisp = (byte) gmb.GMB_curPhoneIndex;
+    DBUnlock(rec);
+    if (undoAction >= UNDO_CHANGE && undoItem != 0)
+	CopyPhone();
+    else
+	InitPhone();
+    if ((sword) flag >= 0) {
+	UpdateIndex();
+	UpdateAddr();
+	UpdateNotes();
+    }
+    if (dirtyFields & DFF_PHONE)
+	return UpdatePhone();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		InitPhone
+ ***********************************************************************
+ * SYNOPSIS:	Give the current record the empty entries of the default
+ *		phone types (PTI_BLANK...).
+ ***********************************************************************/
+void
+InitPhone(void)
+{
+    byte *rec;
+    PhoneEntry *pe;
+    byte type;
+
+    DBInsertAtNO(curRecord, sizeof(DB_Record),
+		 sizeof(PhoneEntry) * NUM_DEFAULT_PHONE_TYPES);
+    rec = DBLockNO(curRecord);
+    pe = (PhoneEntry *) (rec + sizeof(DB_Record));
+    for (type = 1; type <= NUM_DEFAULT_PHONE_TYPES; type++, pe++) {
+	pe->PE_count = 0;
+	pe->PE_type = type;
+	pe->PE_length = 0;
+    }
+    DBUnlock(rec);
+}
+
+/***********************************************************************
+ *		CopyPhone
+ ***********************************************************************
+ * SYNOPSIS:	Copy the phone entries of the undo record into the new
+ *		current record.
+ ***********************************************************************/
+void
+CopyPhone(void)
+{
+    DB_Record *src, *dest;
+    byte *p;
+    word size, count;
+
+    src = DBLockNO(undoItem);
+    p = (byte *) src + src->DBR_toPhone;
+    size = 0;
+    for (count = src->DBR_noPhoneNo; count != 0; count--) {
+	size += ((PhoneEntry *) p)->PE_length + sizeof(PhoneEntry);
+	p += ((PhoneEntry *) p)->PE_length + sizeof(PhoneEntry);
+    }
+    DBUnlock(src);
+
+    DBInsertAtNO(curRecord, sizeof(DB_Record), size);
+    src = DBLockNO(undoItem);
+    dest = DBLockNO(curRecord);
+    dest->DBR_noPhoneNo = src->DBR_noPhoneNo;
+    memcpy((byte *) dest + dest->DBR_toPhone,
+	   (byte *) src + src->DBR_toPhone, size);
+    DBUnlock(dest);
+    DBUnlock(src);
+    recStatus |= RSF_UPDATE;
+}
+
+/***********************************************************************
+ *		GetRecord
+ ***********************************************************************
+ * SYNOPSIS:	Read the text of count fields (from fieldIndex on) into
+ *		temporary blocks (fieldHandles, fieldLengths with the
+ *		NULL) and set the empty flags of recStatus.
+ ***********************************************************************/
+void
+GetRecord(word count, word fieldIndex)
+{
+    MemHandle block;
+    word length;
+
+    recStatus &= ~(RSF_PHONE_NO_EMPTY | RSF_PHONE_EMPTY | RSF_EMPTY);
+    if ((sword) count > 2)
+	recStatus &= ~(RSF_SORT_EMPTY | RSF_ADDR_EMPTY | RSF_NOTE_EMPTY);
+    else
+	recStatus |= RSF_SORT_EMPTY | RSF_ADDR_EMPTY | RSF_NOTE_EMPTY;
+
+    for (; count != 0; count--, fieldIndex++) {
+	block = GetTextInMemBlock(FieldOptr(fieldIndex), &length);
+	if (fieldHandles[fieldIndex] != 0) {
+	    MemFree(fieldHandles[fieldIndex]);
+	    fieldHandles[fieldIndex] = 0;
+	}
+	if (length != 0) {
+	    fieldHandles[fieldIndex] = block;
+	    fieldLengths[fieldIndex] = length + 1;
+	} else {
+	    /* the field's empty flag: the count left, as the asm */
+	    fieldHandles[fieldIndex] = 0;
+	    recStatus |= 1 << count;
+	    fieldLengths[fieldIndex] = 0;
+	}
+    }
+    if ((recStatus & RSF_SORT_EMPTY) && (recStatus & RSF_ADDR_EMPTY) &&
+	(recStatus & RSF_NOTE_EMPTY) && (recStatus & RSF_PHONE_NO_EMPTY))
+	recStatus |= RSF_EMPTY;
+}
+
+/***********************************************************************
+ *		InsertIntoMainTable
+ ***********************************************************************
+ * SYNOPSIS:	Insert the current record into the main table (its index
+ *		field in sortBuffer); with the first record enable
+ *		copying, printing and the sort options.
+ * RETURN:	curOffset its entry
+ ***********************************************************************/
+void
+InsertIntoMainTable(void)
+{
+    byte *table;
+    word offset, key;
+    DBItem item;
+
+#if ERROR_CHECK
+    {
+	byte *rec = DBLockNO(curRecord);
+
+	EC_ERROR_IF(memcmp(rec + sizeof(DB_Record), sortBuffer,
+			   ((DB_Record *) rec)->DBR_indexSize) != 0,
+		    SORT_BUFFER_IS_NOT_CURRENT);
+	DBUnlock(rec);
+    }
+#endif
+    FindSortBufInMainTable(&offset, &item, &key);
+    DBInsertAtNO(gmb.GMB_mainTable, offset, sizeof(TableEntry));
+    table = DBLockNO(gmb.GMB_mainTable);
+    TE_AT(table, offset)->TE_item = curRecord;
+    TE_AT(table, offset)->TE_key = key;
+    DBUnlock(table);
+    curOffset = offset;
+    if (CheckForNonAlpha(key))
+	gmb.GMB_numNonAlpha++;
+    else
+	gmb.GMB_offsetToNonAlpha += sizeof(TableEntry);
+    gmb.GMB_numMainTab++;
+    MarkMapDirty();
+    if (gmb.GMB_numMainTab == 1) {
+	EnableObject(@EditCopyRecord);
+	EnableObject(@RolPrintControl);
+	EnableObject(@SortOptions);
+    }
+    gmb.GMB_endOffset += sizeof(TableEntry);
+    EC_ERROR_IF(gmb.GMB_numMainTab * sizeof(TableEntry) !=
+		gmb.GMB_endOffset, CORRUPTED_DATA_FILE);
+}
+
+/***********************************************************************
+ *		FindSortBufInMainTable
+ ***********************************************************************
+ * SYNOPSIS:	Look for the record whose index field is in sortBuffer in
+ *		its part of the main table (alphabetic or not).
+ * RETURN:	TRUE if a record with the identical index field was
+ *		found; *offset its entry (else where to insert), *item
+ *		the record there (0 at the end), *key sortBuffer's key
+ *		(the first char in the high byte); curLetterLen the
+ *		chars of the key
+ ***********************************************************************/
+Boolean
+FindSortBufInMainTable(word *offset, DBItem *item, word *key)
+{
+    byte *table;
+    word start, count, pos, end;
+    Boolean found = FALSE;
+
+    table = DBLockNO(gmb.GMB_mainTable);
+    *key = ((byte) sortBuffer[0] << 8) | (byte) sortBuffer[1];
+    curLetterLen = (sortBuffer[1] != 0) ? 2 : 1;
+    pos = 0;
+    count = gmb.GMB_numMainTab;
+    if (count != 0) {
+	if (CheckForNonAlpha(*key)) {
+	    start = gmb.GMB_offsetToNonAlpha;
+	    count = gmb.GMB_numNonAlpha;
+	} else {
+	    start = 0;
+	    count -= gmb.GMB_numNonAlpha;
+	}
+	found = BinarySearch(table, start, count, &pos, &end);
+    }
+    /* the asm reads the entry at pos even at the end of the table */
+    *item = (pos < gmb.GMB_endOffset) ? TE_AT(table, pos)->TE_item : 0;
+    *offset = pos;
+    DBUnlock(table);
+    return found;
+}
+
+/***********************************************************************
+ *		WarningBoxContinued
+ ***********************************************************************
+ * SYNOPSIS:	Did SaveCurRecord's empty index warning end with "keep
+ *		editing" (the asm's ax = IC_YES after SaveCurRecord)?
+ *		The box was up if SaveCurRecord set RSF_WARNING; "no"
+ *		clears the card (no record, RSF_EMPTY); RSF_WARNING left
+ *		from an earlier box on an empty new card is not a box.
+ *		(A box ended by a system exit (IC_NULL) counts as "yes".)
+ ***********************************************************************/
+static Boolean
+WarningBoxContinued(void)
+{
+    if (!(recStatus & RSF_WARNING))
+	return FALSE;
+    return !(curRecord == 0 && (recStatus & RSF_EMPTY));
+}
+
+/***********************************************************************
+ *		FindLetter
+ ***********************************************************************
+ * SYNOPSIS:	A letter tab was clicked (MSG_ROLODEX_FIND_LETTER): save
+ *		the current record and show the first record of the tab,
+ *		or a blank card if it has none.
+ * PASS:	letterId - the letter tab (0-based)
+ ***********************************************************************/
+void
+FindLetter(byte letterId)
+{
+    DBItem rec;
+
+    SaveCurRecord();
+    if (WarningBoxContinued())
+	goto done;
+    if (gmb.GMB_numMainTab == 0)
+	goto empty;
+    rec = FindEntryInCurTab(letterId);
+    if (rec != 0) {
+	recStatus = RSF_FIND_LETTER;
+	DisplayCurRecord(rec);
+	searchFlag &= ~SOF_NEW;
+	recStatus &= ~RSF_FIND_LETTER;
+	if (displayStatus != CARD_VIEW)
+	    UpdateNameList();
+	EnableCopyRecord();
+	recStatus = 0;
+	goto quit;
+    }
+    ClearRecord();
+    recStatus = RSF_EMPTY | RSF_NEW;
+    curRecord = 0;
+    if (displayStatus != CARD_VIEW)
+	SetNewExclusive();
+empty:
+    DisableCopyRecord();
+    FocusSortField();
+quit:
+    undoItem = 0;
+done:
+    DisableUndo();
+    ignoreInput = 0;
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_FIND_LETTER
+{
+    FindLetter((byte) letter);
+}
+
+/***********************************************************************
+ *		FindEntryInCurTab
+ ***********************************************************************
+ * SYNOPSIS:	The first record of a letter tab: the tab's string into
+ *		sortBuffer (MSG_LETTERS_GET_TAB_LETTER), then a binary
+ *		search of the alphabetic part ('*': the first
+ *		non-alphabetic record).
+ * PASS:	letterId - the letter tab (0-based)
+ * RETURN:	the record (0: none); curOffset where it is or would be
+ ***********************************************************************/
+DBItem
+FindEntryInCurTab(byte letterId)
+{
+    byte *table;
+    DBItem rec = 0, saved;
+    word pos, end;
+    char ch;
+
+    @call MyLetters::MSG_LETTERS_GET_TAB_LETTER(letterId);
+    if (gmb.GMB_numMainTab == 0)
+	return 0;
+    table = DBLockNO(gmb.GMB_mainTable);
+    if (curLetterLen == 1) {
+	ch = sortBuffer[0];
+	if (ch == 0 || ch == ' ')
+	    goto done;
+	if (ch == '*') {
+	    curOffset = gmb.GMB_offsetToNonAlpha;
+	    if (gmb.GMB_numNonAlpha != 0)
+		rec = TE_AT(table, curOffset)->TE_item;
+	    goto done;
+	}
+    }
+    saved = curRecord;
+    curRecord = 0;
+    BinarySearch(table, 0, gmb.GMB_numMainTab - gmb.GMB_numNonAlpha,
+		 &pos, &end);
+    curRecord = saved;
+    curOffset = pos;
+    if (pos != end && CompareKeys(TE_AT(table, pos)) == 0)
+	rec = TE_AT(table, pos)->TE_item;
+done:
+    DBUnlock(table);
+    return rec;
+}
+
+/***********************************************************************
+ *		ClearRecord
+ ***********************************************************************
+ * SYNOPSIS:	Clear all text fields and show the "HOME" phone type.
+ ***********************************************************************/
+void
+ClearRecord(void)
+{
+    curPhoneType = PTI_HOME;
+    gmb.GMB_curPhoneIndex = 1;
+    ClearTextFields(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX);
+    DisplayPhoneType();
+    EnableObject(@ScrollUpTrigger);
+    EnableObject(@ScrollDownTrigger);
+    recStatus |= RSF_EMPTY;
+}
+
+/***********************************************************************
+ *		ClearTextFields
+ ***********************************************************************
+ * SYNOPSIS:	Clear count text fields from fieldIndex on and set their
+ *		empty flags (1 << the count left, as GetRecord).
+ ***********************************************************************/
+void
+ClearTextFields(word count, word fieldIndex)
+{
+    for (; count != 0; count--, fieldIndex++) {
+	@call FieldOptr(fieldIndex)::MSG_VIS_TEXT_REPLACE_ALL_PTR(noText, 0);
+	recStatus |= 1 << count;
+    }
+}
+
+/***********************************************************************
+ *		ClearTextFieldsSelection
+ ***********************************************************************
+ * SYNOPSIS:	Clear the selection of all text fields.
+ ***********************************************************************/
+void
+ClearTextFieldsSelection(void)
+{
+    word i;
+
+    for (i = 0; i < NUM_TEXT_EDIT_FIELDS + 1; i++)
+	@call FieldOptr(i)::MSG_VIS_TEXT_SELECT_RANGE_SMALL(0, 0);
+}

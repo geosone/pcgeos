@@ -1,2 +1,731 @@
-/* miscSearch.goc -- after miscSearch.asm: not ported yet */
+/*
+ * miscSearch.goc -- after miscSearch.asm: the search (MSG_SEARCH from the
+ * search controller) through the records, forward and backward, and the
+ * name list (SearchList) of the browse view.
+ *
+ * The search state is in the globals: searchField (TEFO_*, the field of
+ * the last match), searchOffset (the byte offset of the last match in
+ * it, END_OF_FIELD: from the field's end), searchFlag (SOF_*) and
+ * searchHandle (the controller's SearchReplaceStruct block).  The fields
+ * of a record are searched index, address, phones (type name, then
+ * number), notes; backward the other way round.
+ */
 @include "geodexInt.goh"
+
+@extern object RolodexApp;
+@extern object RolodexPrimary;
+@extern object SearchOptionList;
+@extern object SearchList;
+@extern object NotesBox;
+@extern object LastNameField;
+
+/* the next phone entry of a record */
+static PhoneEntry *
+NextPhoneEntry(PhoneEntry *pe)
+{
+    return (PhoneEntry *) ((byte *) pe + sizeof(PhoneEntry) + pe->PE_length);
+}
+
+/* the phone entry before pe (pe itself if it is the first) */
+static PhoneEntry *
+PrevPhoneEntry(DB_Record *rec, PhoneEntry *pe)
+{
+    PhoneEntry *p = (PhoneEntry *) ((byte *) rec + rec->DBR_toPhone);
+    PhoneEntry *next;
+
+    if (p == pe) {
+	return pe;
+    }
+    while ((next = NextPhoneEntry(p)) != pe) {
+	p = next;
+    }
+    return p;
+}
+
+/* the name of a phone type in the locked phone type name item (type 0,
+ * the empty one, uses the first offset) */
+static const char *
+PhoneTypeName(const PhoneTypeNameItem *names, byte type)
+{
+    return (const char *) names + names->PEI_offsets[type ? type - 1 : 0];
+}
+
+/* the record of a main table offset */
+static DBItem
+MainTableItem(word offset)
+{
+    byte   *table = DBLockNO(gmb.GMB_mainTable);
+    DBItem item = ((TableEntry *) (table + offset))->TE_item;
+
+    DBUnlock(table);
+    return item;
+}
+
+/***********************************************************************
+ *		SearchString
+ ***********************************************************************
+ * SYNOPSIS:	Search the null-terminated string from the byte offset
+ *		(END_OF_FIELD: its last char) for the search string,
+ *		forward or backward as the controller says, ignoring
+ *		case, partial words, no wildcards.
+ * RETURN:	TRUE if found: searchOffset the match's offset,
+ *		*matchLen its length
+ ***********************************************************************/
+Boolean
+SearchString(const char *start, word offset, word *matchLen)
+{
+    SearchReplaceStruct *srs;
+    word	len = strlen(start);
+    const char	*end = start + len - 1;		/* its last char */
+    const char	*cur, *found;
+    word	opts;
+
+    cur = offset == (word) END_OF_FIELD ? end : start + (sword) offset;
+    srs = MemLock(searchHandle);
+    opts = srs->params | SO_IGNORE_CASE | SO_PARTIAL_WORD | SO_NO_WILDCARDS;
+    if (opts & SO_BACKWARD_SEARCH) {
+	end = start;			/* backward: up to the start */
+    }
+    found = TextSearchInString(start, cur, end, len,
+			       (const char *) (srs + 1), 0, opts, matchLen);
+    MemUnlock(searchHandle);
+    if (!found) {
+	return FALSE;
+    }
+    searchOffset = found - start;
+    return TRUE;
+}
+
+/* search a field forward from searchOffset (TRUE: found) */
+static Boolean
+SearchForwardStub(const char *str, word *matchLen)
+{
+    /* (the asm read before the string for a negative offset) */
+    if ((sword) searchOffset < 0) {
+	searchOffset = 0;
+    }
+    if (str[searchOffset] == '\0') {
+	return FALSE;			/* an empty field or beyond it */
+    }
+    return SearchString(str, searchOffset, matchLen);
+}
+
+/* search a field backward from searchOffset (TRUE: found) */
+static Boolean
+SearchBackwardStub(const char *str, word *matchLen)
+{
+    if (str[0] == '\0') {
+	return FALSE;			/* an empty field */
+    }
+    if (searchOffset == (word) -1) {
+	return FALSE;			/* at the start of the field */
+    }
+    return SearchString(str, searchOffset, matchLen);
+}
+
+/* search a phone type name, forward or backward */
+static Boolean
+SearchPhoneType(byte type, Boolean backward, word *matchLen)
+{
+    PhoneTypeNameItem *names = DBLockNO(gmb.GMB_phoneTypeBlk);
+    Boolean found;
+
+    found = backward ? SearchBackwardStub(PhoneTypeName(names, type),
+					  matchLen) :
+	SearchForwardStub(PhoneTypeName(names, type), matchLen);
+    DBUnlock(names);
+    return found;
+}
+
+/***********************************************************************
+ *		SearchPhoneForward
+ ***********************************************************************
+ * SYNOPSIS:	Search the phone entries forward: from the phone type of
+ *		the last match (SOF_MATCH_IN_PHONE) or the first entry,
+ *		each type name then number.
+ * RETURN:	TRUE if found: DBR_phoneDisp the entry
+ ***********************************************************************/
+static Boolean
+SearchPhoneForward(DB_Record *rec, word *matchLen)
+{
+    word	count = rec->DBR_noPhoneNo;
+    PhoneEntry	*pe = (PhoneEntry *) ((byte *) rec + rec->DBR_toPhone);
+
+    if (!count) {
+	return FALSE;
+    }
+    if (searchFlag & SOF_MATCH_IN_PHONE) {
+	while (pe->PE_type != curPhoneType) {
+	    pe = NextPhoneEntry(pe);
+	    if (!--count) {
+		return FALSE;
+	    }
+	}
+    }
+    for (;;) {
+	if (searchField != TEFO_PHONE_NO) {
+	    searchField = TEFO_PHONE_TYPE;
+	    if (SearchPhoneType(pe->PE_type, FALSE, matchLen)) {
+		break;
+	    }
+	    searchField = TEFO_PHONE_NO;
+	    searchOffset = 0;
+	}
+	if (pe->PE_length &&
+	    SearchForwardStub((const char *) (pe + 1), matchLen)) {
+	    break;
+	}
+	searchField = TEFO_PHONE_TYPE;
+	searchOffset = 0;
+	pe = NextPhoneEntry(pe);
+	if (!--count) {
+	    return FALSE;
+	}
+    }
+    rec->DBR_phoneDisp = rec->DBR_noPhoneNo - count;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SearchPhoneBackward
+ ***********************************************************************
+ * SYNOPSIS:	Search the phone entries backward from the last one (or
+ *		the phone type of the last match), each number then type.
+ * RETURN:	TRUE if found: DBR_phoneDisp the entry
+ ***********************************************************************/
+static Boolean
+SearchPhoneBackward(DB_Record *rec, word *matchLen)
+{
+    word	count = rec->DBR_noPhoneNo;
+    PhoneEntry	*pe = (PhoneEntry *) ((byte *) rec + rec->DBR_toPhone);
+    word	i;
+
+    if (!count) {
+	return FALSE;
+    }
+    for (i = 1; i < count; i++) {
+	pe = NextPhoneEntry(pe);		/* the last entry */
+    }
+    if (searchFlag & SOF_MATCH_IN_PHONE) {
+	while (pe->PE_type != curPhoneType) {
+	    pe = PrevPhoneEntry(rec, pe);
+	    if (!--count) {
+		return FALSE;
+	    }
+	}
+    }
+    for (;;) {
+	if (searchField != TEFO_PHONE_TYPE) {
+	    searchField = TEFO_PHONE_NO;
+	    if (pe->PE_length &&
+		SearchBackwardStub((const char *) (pe + 1), matchLen)) {
+		break;
+	    }
+	    searchField = TEFO_PHONE_TYPE;
+	    searchOffset = END_OF_FIELD;
+	}
+	if (SearchPhoneType(pe->PE_type, TRUE, matchLen)) {
+	    break;
+	}
+	searchField = TEFO_PHONE_NO;
+	searchOffset = END_OF_FIELD;
+	pe = PrevPhoneEntry(rec, pe);
+	if (!--count) {
+	    return FALSE;
+	}
+    }
+    rec->DBR_phoneDisp = count - 1;
+    return TRUE;
+}
+
+/* search the notes of a record (TRUE: found) */
+static Boolean
+SearchNotes(DB_Record *rec, Boolean backward, word *matchLen)
+{
+    char    *notes;
+    Boolean found;
+
+    searchField = TEFO_NOTE;
+    notes = DBLockNO(rec->DBR_notes);
+    found = backward ? SearchBackwardStub(notes, matchLen) :
+	SearchForwardStub(notes, matchLen);
+    DBUnlock(notes);
+    return found;
+}
+
+/***********************************************************************
+ *		SearchForward
+ ***********************************************************************
+ * SYNOPSIS:	Search a record forward from searchField/searchOffset.
+ * RETURN:	TRUE if found
+ ***********************************************************************/
+static Boolean
+SearchForward(DBItem item, word *matchLen)
+{
+    DB_Record *rec = DBLockNO(item);
+    Boolean   found = FALSE;
+
+    switch (searchField) {
+    case TEFO_ADDR:
+	goto addr;
+    case TEFO_NOTE:
+	goto notes;
+    case TEFO_INDEX:
+	break;
+    default:
+	goto phones;
+    }
+    if (SearchForwardStub((char *) rec + sizeof(DB_Record), matchLen)) {
+	found = TRUE;
+	goto done;
+    }
+    if (!(searchFlag & SOF_ADDR_SEARCH)) {
+	goto phoneFields;
+    }
+    searchOffset = 0;
+addr:
+    searchField = TEFO_ADDR;
+    if (!(searchFlag & SOF_ADDR_SEARCH)) {
+	goto phoneFields;
+    }
+    if (SearchForwardStub((char *) rec + rec->DBR_toAddr, matchLen)) {
+	found = TRUE;
+	goto done;
+    }
+phoneFields:
+    if (!(searchFlag & SOF_PHONE_SEARCH)) {
+	goto noteField;
+    }
+    searchFlag &= ~SOF_MATCH_IN_PHONE;
+    searchField = TEFO_PHONE_TYPE;
+    searchOffset = 0;
+    goto common;
+phones:
+    if (!(searchFlag & SOF_PHONE_SEARCH)) {
+	goto noteField;
+    }
+    searchFlag |= SOF_MATCH_IN_PHONE;
+common:
+    if (SearchPhoneForward(rec, matchLen)) {
+	found = TRUE;
+	goto done;
+    }
+noteField:
+    if (!(searchFlag & SOF_NOTE_SEARCH)) {
+	goto done;
+    }
+    searchField = TEFO_NOTE;
+    searchOffset = 0;
+notes:
+    if ((searchFlag & SOF_NOTE_SEARCH) && rec->DBR_notes) {
+	found = SearchNotes(rec, FALSE, matchLen);
+    }
+done:
+    DBUnlock(rec);
+    return found;
+}
+
+/***********************************************************************
+ *		SearchBackward
+ ***********************************************************************
+ * SYNOPSIS:	Search a record backward from searchField/searchOffset.
+ * RETURN:	TRUE if found
+ ***********************************************************************/
+static Boolean
+SearchBackward(DBItem item, word *matchLen)
+{
+    DB_Record *rec = DBLockNO(item);
+    Boolean   found = TRUE;
+
+    switch (searchField) {
+    case TEFO_ADDR:
+	goto addr;
+    case TEFO_INDEX:
+	goto index;
+    case TEFO_PHONE_NO:
+    case TEFO_PHONE_TYPE:
+	goto phones;
+    default:
+	break;
+    }
+    if ((searchFlag & SOF_NOTE_SEARCH) && rec->DBR_notes &&
+	SearchNotes(rec, TRUE, matchLen)) {
+	goto done;
+    }
+    if (!(searchFlag & SOF_PHONE_SEARCH)) {
+	goto addrField;
+    }
+    searchFlag &= ~SOF_MATCH_IN_PHONE;
+    searchField = TEFO_PHONE_NO;		/* backward: the number first */
+    searchOffset = END_OF_FIELD;
+    goto common;
+phones:
+    if (!(searchFlag & SOF_PHONE_SEARCH)) {
+	goto addrField;
+    }
+    searchFlag |= SOF_MATCH_IN_PHONE;
+common:
+    if (SearchPhoneBackward(rec, matchLen)) {
+	goto done;
+    }
+addrField:
+    if (!(searchFlag & SOF_ADDR_SEARCH)) {
+	goto indexField;
+    }
+    searchField = TEFO_ADDR;
+    searchOffset = END_OF_FIELD;
+addr:
+    if ((searchFlag & SOF_ADDR_SEARCH) &&
+	SearchBackwardStub((char *) rec + rec->DBR_toAddr, matchLen)) {
+	goto done;
+    }
+indexField:
+    searchField = TEFO_INDEX;
+    searchOffset = END_OF_FIELD;
+index:
+    found = SearchBackwardStub((char *) rec + sizeof(DB_Record), matchLen);
+done:
+    DBUnlock(rec);
+    return found;
+}
+
+/* search a record; not found: the search state set for the next record */
+static Boolean
+SearchRecord(DBItem item, word *matchLen)
+{
+    if (!(searchFlag & SOF_BACKWARD_SEARCH)) {
+	if (SearchForward(item, matchLen)) {
+	    return TRUE;
+	}
+	searchField = TEFO_INDEX;	/* the next record from its start */
+	searchOffset = 0;
+    } else {
+	if (SearchBackward(item, matchLen)) {
+	    return TRUE;
+	}
+	searchField = TEFO_NOTE;	/* the previous one from its end */
+	searchOffset = END_OF_FIELD;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SelectMatchText
+ ***********************************************************************
+ * SYNOPSIS:	Show the match: the target to the text object with it
+ *		(the notes box brought up for the notes), the match
+ *		selected.
+ ***********************************************************************/
+static void
+SelectMatchText(word matchLen)
+{
+    optr text;
+
+    if (searchField == TEFO_NOTE) {
+	@send NotesBox::MSG_GEN_INTERACTION_INITIATE();
+	@send NotesBox::MSG_META_GRAB_TARGET_EXCL();	/* MAKE_TARGET */
+    } else {
+	@send RolodexPrimary::MSG_META_GRAB_TARGET_EXCL();
+    }
+    text = FieldOptr(searchField);
+    @send text::MSG_META_GRAB_TARGET_EXCL();
+    @send, forceQueue text::MSG_VIS_TEXT_SELECT_RANGE_SMALL(searchOffset,
+						searchOffset + matchLen);
+}
+
+/* the search reached the end (or start): continue from the other end?
+ * NOTE: DisplayErrorBox must return the asm's ax, the InteractionCommand
+ * of the box (IC_YES: continue). */
+static Boolean
+SearchWrapAround(RolodexErrorValue error)
+{
+    searchFlag |= SOF_REACHED_END;		/* assume "no" */
+    if ((InteractionCommand) DisplayErrorBox(error) != IC_YES) {
+	return FALSE;
+    }
+    searchFlag &= ~SOF_REACHED_END;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		SearchDatabase
+ ***********************************************************************
+ * SYNOPSIS:	Search the records from the current one (the input held
+ *		up) until a match, wrapping around with the user's
+ *		consent, the current record searched once more at last.
+ ***********************************************************************/
+void
+SearchDatabase(void)
+{
+    word   offset, matchLen = 0;
+    DBItem item;
+
+    searchFlag &= ~SOF_CUR_REC_ONE_MORE_TIME;
+    @send RolodexApp::MSG_GEN_APPLICATION_HOLD_UP_INPUT();
+    offset = curOffset;
+    if (offset == gmb.GMB_endOffset) {
+	offset = gmb.GMB_endOffset - sizeof(TableEntry);
+	searchField = TEFO_NOTE;
+	searchOffset = END_OF_FIELD;
+	if (!(searchFlag & SOF_BACKWARD_SEARCH)) {
+	    offset = 0;				/* forward: from the start */
+	    searchField = TEFO_INDEX;
+	    searchOffset = 0;
+	}
+    }
+    for (;;) {
+	item = MainTableItem(offset);
+	if (SearchRecord(item, &matchLen)) {
+	    curOffset = offset;
+	    searchFlag |= SOF_MATCH_FOUND;
+	    DisplayCurRecord(item);
+	    UpdateNameList();
+	    EnableCopyRecord();
+	    SelectMatchText(matchLen);
+	    break;
+	}
+	if (searchFlag & SOF_CUR_REC_ONE_MORE_TIME) {
+	    break;
+	}
+	if (searchFlag & SOF_BACKWARD_SEARCH) {
+	    if (!offset) {
+		if (!SearchWrapAround(ERROR_SEARCH_AT_BEG) ||
+		    curOffset == gmb.GMB_endOffset) {
+		    break;
+		}
+		offset = gmb.GMB_endOffset;
+	    }
+	    offset -= sizeof(TableEntry);
+	} else {
+	    offset += sizeof(TableEntry);
+	    if (offset == gmb.GMB_endOffset) {
+		if (!SearchWrapAround(ERROR_SEARCH_AT_END) ||
+		    curOffset == gmb.GMB_endOffset) {
+		    break;
+		}
+		offset = 0;
+	    }
+	}
+	if (offset == curOffset) {
+	    searchFlag |= SOF_CUR_REC_ONE_MORE_TIME;
+	}
+    }
+    @send RolodexApp::MSG_GEN_APPLICATION_RESUME_INPUT();
+}
+
+/***********************************************************************
+ *		RolodexSearch
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SEARCH: search for the controller's string from the
+ *		last match on, in the fields the options say (all of
+ *		them at the beginning user level).
+ ***********************************************************************/
+void
+RolodexSearch(MemHandle searchBlock)
+{
+    SearchReplaceStruct *srs;
+
+    if (gmb.GMB_numMainTab) {
+	searchHandle = searchBlock;
+	srs = MemLock(searchHandle);
+	searchFlag &= ~SOF_BACKWARD_SEARCH;
+	if (srs->params & SO_BACKWARD_SEARCH) {
+	    searchFlag |= SOF_BACKWARD_SEARCH;
+	}
+	MemUnlock(searchHandle);
+	if (SaveCurRecord()) {
+	    return;				/* error */
+	}
+	DisableUndo();
+	if (recStatus & RSF_WARNING) {
+	    recStatus &= ~RSF_WARNING;	/* the warning box was up */
+	    return;
+	}
+	searchFlag &= ~(SOF_NOTE_SEARCH | SOF_ADDR_SEARCH | SOF_PHONE_SEARCH);
+	if (GET_UI_INTERFACE_LEVEL(
+		@call RolodexApp::MSG_GEN_APPLICATION_GET_APP_FEATURES()) ==
+	    UIIL_BEGINNING) {
+	    searchFlag |= SOF_NOTE_SEARCH | SOF_ADDR_SEARCH | SOF_PHONE_SEARCH;
+	} else {
+	    searchFlag |=
+		@call SearchOptionList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+	}
+	/* past the last match, or the same one is found again */
+	searchOffset += (searchFlag & SOF_BACKWARD_SEARCH) ? -1 : 1;
+	if (!(searchFlag & SOF_NEW)) {
+	    searchFlag |= SOF_NEW;
+	    searchField = TEFO_INDEX;
+	    searchOffset = 0;
+	    if (searchFlag & SOF_BACKWARD_SEARCH) {
+		searchField = TEFO_NOTE;	/* the note field first */
+		searchOffset = END_OF_FIELD;
+	    }
+	}
+	searchFlag &= ~SOF_MATCH_FOUND;
+	SearchDatabase();
+    }
+    if (!(searchFlag & (SOF_MATCH_FOUND | SOF_REACHED_END))) {
+	DisplayErrorBox(ERROR_NO_MATCH);
+    }
+}
+
+@extern method GeoDexClass, MSG_SEARCH
+{
+    RolodexSearch(searchInfo);
+}
+
+/***********************************************************************
+ *		GetListMoniker
+ ***********************************************************************
+ * SYNOPSIS:	MSG_ROLODEX_REQUEST_ENTRY_MONIKER: the index field of the
+ *		record of a list entry as its moniker.
+ ***********************************************************************/
+void
+GetListMoniker(optr list, word entry)
+{
+    DBItem item;
+    char   *rec;
+
+    if ((sword) entry >= (sword) gmb.GMB_numMainTab || !fileHandle) {
+	return;				/* a blank entry, the file closed */
+    }
+    item = MainTableItem(entry * sizeof(TableEntry));
+    rec = DBLockNO(item);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(entry,
+						rec + sizeof(DB_Record));
+    DBUnlock(rec);
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_REQUEST_ENTRY_MONIKER
+{
+    GetListMoniker(list, item);
+}
+
+/***********************************************************************
+ *		FindRecord
+ ***********************************************************************
+ * SYNOPSIS:	MSG_ROLODEX_FIND_RECORD, MSG_ROLODEX_EXPAND_TO_BOTH_VIEW
+ *		(expand: a double click): show the record of the selected
+ *		list entry, the current one saved first.
+ ***********************************************************************/
+void
+FindRecord(word entry, Boolean expand)
+{
+    DBItem  item;
+    Boolean modified = FALSE;
+    word    sel;
+
+    if (expand) {
+	RolodexBoth();
+    }
+    if (entry & 0x8000) {
+	return;					/* nothing selected */
+    }
+    item = MainTableItem(entry * sizeof(TableEntry));
+    if (item == curRecord) {
+	/* the record is shown: only if its index was changed */
+	modified = @call LastNameField::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE();
+	if (!modified) {
+	    goto exit;
+	}
+    }
+    EC_ERROR_IF(displayStatus == CARD_VIEW,
+		CANNOT_HAVE_LIST_ENTRY_SELECTED_IN_CARD_VIEW);
+    recStatus &= ~RSF_WARNING;
+    /* SaveCurRecord deletes the undo item: the current record then */
+    if (item == undoItem) {
+	item = curRecord;
+    }
+    if (SaveCurRecord()) {
+	return;					/* error */
+    }
+    if (modified) {
+	UpdateNameList();
+    }
+    if (displayStatus != BROWSE_VIEW && (recStatus & RSF_WARNING)) {
+	DisableUndo();
+	@send SearchList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+	recStatus &= ~RSF_WARNING;
+	return;
+    }
+    DisableUndo();
+    recStatus = 0;
+    DisplayCurRecord(item);
+    searchFlag &= ~SOF_NEW;
+    if (displayStatus != CARD_VIEW) {
+	sel = @call SearchList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	if (sel == GIGS_NONE) {
+	    curOffset = 0;
+	} else {
+	    curOffset = sel * sizeof(TableEntry);
+	}
+    }
+exit:
+    EnableCopyRecord();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_FIND_RECORD
+{
+    (void) numSelections;
+    (void) stateFlags;
+    FindRecord(selection, FALSE);
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_EXPAND_TO_BOTH_VIEW
+{
+    (void) numSelections;
+    (void) stateFlags;
+    FindRecord(selection, TRUE);
+}
+
+/***********************************************************************
+ *		UpdateNameList
+ ***********************************************************************
+ * SYNOPSIS:	Select the current record in the name list if it is not.
+ ***********************************************************************/
+void
+UpdateNameList(void)
+{
+    word sel;
+
+    if (displayStatus == CARD_VIEW) {
+	return;
+    }
+    sel = @call SearchList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if ((word) (sel * sizeof(TableEntry)) != curOffset) {
+	SetNewExclusive();
+    }
+}
+
+/***********************************************************************
+ *		SetNewExclusive
+ ***********************************************************************
+ * SYNOPSIS:	Select the current record in the name list (none if the
+ *		record is blank).
+ ***********************************************************************/
+void
+SetNewExclusive(void)
+{
+    if (recStatus & RSF_EMPTY) {
+	@call SearchList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    } else {
+	@call SearchList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+				curOffset / sizeof(TableEntry), FALSE);
+    }
+}
+
+/* AddToNameList / DeleteFromNameList: an entry added to (removed from)
+ * the name list at the current record */
+void
+AddToNameList(void)
+{
+    @send SearchList::MSG_GEN_DYNAMIC_LIST_ADD_ITEMS(
+				curOffset / sizeof(TableEntry), 1);
+}
+
+void
+DeleteFromNameList(void)
+{
+    @send SearchList::MSG_GEN_DYNAMIC_LIST_REMOVE_ITEMS(
+				curOffset / sizeof(TableEntry), 1);
+}

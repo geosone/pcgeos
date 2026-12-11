@@ -1,2 +1,707 @@
-/* impexImport.goc -- after impexImport.asm: not ported yet */
+/*
+ * impexImport.goc -- after impexImport.asm: an ssmeta scrap (from the
+ * import control or the clipboard) read into the file.  Each row is a
+ * record: its text cells go into memory blocks (fieldHandles and
+ * fieldLengths for the index, address and notes, phoneHandles and
+ * phoneLengths for the seven numbers, the phoneTypeHandle block for
+ * their type names), then into a new record.  A record whose index
+ * field is already in the file is merged as the user says
+ * (_IMPEX_MERGE: ImpexMergeDialog).  The asm's SSMetaStruc in the
+ * caller's frame (.enter inherit) is a pointer passed down.
+ */
 @include "geodexInt.goh"
+@include <ssheet.goh>
+
+@extern object ImpexMergeDialog;
+@extern object ImpexMergeRecordName;
+@extern object ImpexMergeActionGroup;
+
+/* record words at byte offsets (the asm's generic field code): the
+ * record is packed, so they are copied */
+static word
+GetRecWord(const DB_Record *rec, word offset)
+{
+    word w;
+
+    memcpy(&w, (const byte *) rec + offset, sizeof(word));
+    return w;
+}
+
+static void
+SetRecWord(DB_Record *rec, word offset, word w)
+{
+    memcpy((byte *) rec + offset, &w, sizeof(word));
+}
+
+/***********************************************************************
+ *		CheckEmptyIndex
+ ***********************************************************************
+ * SYNOPSIS:	Warn if records without an index field were left out.
+ ***********************************************************************/
+void
+CheckEmptyIndex(void)
+{
+    if (indexEmpty) {
+	DisplayErrorBox(ERROR_NO_INDEX_IMPORT);
+    }
+}
+
+/***********************************************************************
+ *		InitBuffers
+ ***********************************************************************
+ * SYNOPSIS:	Clear the handles and sizes of the fields and allocate
+ *		the phone type block (NUM_PHONE_TYPE_FIELDS empty
+ *		PhoneTypeStructs).  The asm cleared only the first
+ *		phoneHandles entry (`length phoneHandle', a single
+ *		handle); all are cleared.
+ * RETURN:	TRUE if out of memory
+ ***********************************************************************/
+static Boolean
+InitBuffers(void)
+{
+    memset(fieldHandles, 0, sizeof(fieldHandles));
+    memset(fieldLengths, 0, sizeof(fieldLengths));
+    memset(phoneHandles, 0, sizeof(phoneHandles));
+    memset(phoneLengths, 0, sizeof(phoneLengths));
+
+    phoneTypeHandle = MemAlloc(NUM_PHONE_TYPE_FIELDS *
+			       sizeof(PhoneTypeStruct), HF_DYNAMIC,
+			       HAF_ZERO_INIT);
+    return phoneTypeHandle == 0;
+}
+
+/***********************************************************************
+ *		ReadFieldData
+ ***********************************************************************
+ * SYNOPSIS:	Copy the text of the cell in column col (len bytes, no
+ *		null) into a new block, null terminated, as that field's:
+ *		the index without leading spaces (all spaces: none), the
+ *		phone numbers into phoneHandles, their type names into
+ *		the phone type block.  Columns beyond the fields are
+ *		ignored.
+ * RETURN:	TRUE if out of memory
+ ***********************************************************************/
+static Boolean
+ReadFieldData(const char *text, word len, word col)
+{
+    MemHandle mh;
+    word size = len + sizeof(char);		/* with the null */
+    char *dest;
+
+    if (col >= GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS) {
+	return FALSE;
+    }
+    mh = MemAlloc(size, HF_DYNAMIC, HAF_STANDARD_LOCK);
+    if (!mh) {
+	return TRUE;
+    }
+
+    if (col == TEFI_LASTNAME) {
+	/* skip the spaces at the beginning */
+	for (;;) {
+	    if (!size || *text == 0) {
+		/* nothing but spaces: a blank field */
+		fieldHandles[col] = 0;
+		fieldLengths[col] = 0;
+		MemFree(mh);
+		return FALSE;
+	    }
+	    if (*text != ' ') {
+		break;
+	    }
+	    text++;
+	    size--;
+	}
+	fieldHandles[col] = mh;
+	fieldLengths[col] = size;
+    } else if (col >= TEFI_PHONE_NAME1) {
+	PhoneTypeStruct *pts = MemLock(phoneTypeHandle);
+
+	if (!pts) {
+	    return TRUE;
+	}
+	pts[col - TEFI_PHONE_NAME1].PTS_handle = mh;
+	pts[col - TEFI_PHONE_NAME1].PTS_size = size;
+	MemUnlock(phoneTypeHandle);
+    } else if (col >= TEFI_PHONE1) {
+	phoneHandles[col - TEFI_PHONE1] = mh;
+	phoneLengths[col - TEFI_PHONE1] = size;
+    } else {
+	fieldHandles[col] = mh;
+	fieldLengths[col] = size;
+    }
+
+    dest = MemDeref(mh);
+    memcpy(dest, text, size - sizeof(char));
+    dest[size - sizeof(char)] = 0;
+    MemUnlock(mh);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TruncateFieldData
+ ***********************************************************************
+ * SYNOPSIS:	Cut the field of column col to what GeoDex holds: the
+ *		index to SORT_BUFFER_LENGTH, a phone number to
+ *		PHONE_NO_LENGTH - 1 characters.  The address and the
+ *		notes may be as large as they are.
+ ***********************************************************************/
+static void
+TruncateFieldData(word col)
+{
+    MemHandle mh;
+    char *text;
+
+    if (col >= GEODEX_NUM_FIELDS ||
+	col == TEFI_ADDRESS || col == TEFI_NOTES) {
+	return;
+    }
+    if (col == TEFI_LASTNAME) {
+	if ((sword) fieldLengths[col] <= SORT_BUFFER_LENGTH + 1) {
+	    return;
+	}
+	fieldLengths[col] = SORT_BUFFER_SIZE + sizeof(char);
+	mh = fieldHandles[col];
+	if (mh) {
+	    text = MemLock(mh);
+	    text[SORT_BUFFER_SIZE] = 0;
+	    MemUnlock(mh);
+	}
+	return;
+    }
+    if ((sword) phoneLengths[col - TEFI_PHONE1] <= PHONE_NO_LENGTH) {
+	return;
+    }
+    phoneLengths[col - TEFI_PHONE1] = PHONE_NO_LENGTH - 1;
+    mh = phoneHandles[col - TEFI_PHONE1];
+    if (mh) {
+	text = MemLock(mh);
+	text[PHONE_NO_LENGTH - 1] = 0;
+	MemUnlock(mh);
+    }
+}
+
+/***********************************************************************
+ *		InsertPhone
+ ***********************************************************************
+ * SYNOPSIS:	Put the phone numbers read (phoneHandles) into the new
+ *		record: the predefined types at theirs, the others as
+ *		new numbers.  GMB_curPhoneIndex is HOME at the end.
+ ***********************************************************************/
+static void
+InsertPhone(void)
+{
+    word i;
+    byte typeId = PTI_HOME;
+
+    for (i = 0; i < MAX_PHONE_NO_RECORD - 1; i++, typeId++) {
+	byte id = typeId;
+
+	if (!phoneHandles[i]) {
+	    continue;
+	}
+	fieldHandles[TEFO_PHONE_NO] = phoneHandles[i];
+	fieldLengths[TEFO_PHONE_NO] = phoneLengths[i];
+	gmb.GMB_curPhoneIndex = typeId - 1;
+	if (gmb.GMB_curPhoneIndex >= PTI_FAX) {
+	    /*
+	     * Anything from PTI_FAX on (the first index of the first
+	     * non-standard number) is added as a new number; index 0
+	     * makes DeletePhoneEntry do nothing, as there is nothing yet.
+	     */
+	    gmb.GMB_curPhoneIndex = 0;
+	    id = 0;
+	}
+	DeletePhoneEntry(id);		/* the old entry out */
+	InsertPhoneEntry(id);		/* the new one in */
+	phoneHandles[i] = 0;
+	phoneLengths[i] = 0;
+    }
+    gmb.GMB_curPhoneIndex = PTI_HOME;	/* display HOME */
+}
+
+/***********************************************************************
+ *		InsertPhoneTypes
+ ***********************************************************************
+ * SYNOPSIS:	Give the phone entries of the new record the type names
+ *		read (new names into the name table); a type name without
+ *		a number gets an empty entry.  Frees the phone type
+ *		block.
+ ***********************************************************************/
+static void
+InsertPhoneTypes(void)
+{
+    word i;
+
+    for (i = 0; i < MAX_PHONE_NO_RECORD - 1; i++) {
+	PhoneTypeStruct *pts = MemLock(phoneTypeHandle);
+	MemHandle mh = pts[i].PTS_handle;
+	word size = pts[i].PTS_size;
+	byte typeId;
+	DB_Record *rec;
+
+	MemUnlock(phoneTypeHandle);
+	if (!mh) {
+	    continue;
+	}
+	fieldHandles[TEFO_PHONE_TYPE] = mh;
+	fieldLengths[TEFO_PHONE_TYPE] = size;
+	typeId = GetPhoneTypeID();
+	if (!typeId) {			/* a new type name */
+	    typeId = (byte) AddPhoneTypeName();
+	}
+
+	/* a number there: just its type; else an empty entry */
+	rec = DBLockNO(curRecord);
+	if (i + 1 >= rec->DBR_noPhoneNo) {
+	    word index = rec->DBR_noPhoneNo;
+
+	    DBUnlock(rec);
+	    fieldHandles[TEFO_PHONE_NO] = 0;	/* no phone number */
+	    fieldLengths[TEFO_PHONE_NO] = 0;
+	    gmb.GMB_curPhoneIndex = index;
+	    InsertPhoneEntry(typeId);
+	} else {
+	    byte *p = (byte *) rec + rec->DBR_toPhone;
+	    word n;
+
+	    for (n = 0; n < i + 1; n++) {
+		p += ((PhoneEntry *) p)->PE_length + sizeof(PhoneEntry);
+	    }
+	    ((PhoneEntry *) p)->PE_type = typeId;
+	    DBDirty(rec);
+	    DBUnlock(rec);
+	}
+    }
+    MemFree(phoneTypeHandle);
+}
+
+/***********************************************************************
+ *		MergeDeleteExisting
+ ***********************************************************************
+ * SYNOPSIS:	Delete the record `existing' (at offset in the main
+ *		table) and its quick dial entries; curRecord and
+ *		curOffset are kept.
+ ***********************************************************************/
+static void
+MergeDeleteExisting(word offset, DBItem existing)
+{
+    word savedOffset = curOffset;
+    DBItem savedRecord = curRecord;
+
+    curOffset = offset;
+    curRecord = existing;
+    DeleteFromMainTable();
+    (void) DeleteQuickDial();		/* the asm checked no error */
+    (void) UpdateMonikers();
+    NewDBFree(curRecord);
+    curOffset = savedOffset;
+    curRecord = savedRecord;
+}
+
+/***********************************************************************
+ *		MergeGetPhoneTypeHandle
+ ***********************************************************************
+ * SYNOPSIS:	The block of the type name read for phone i, *size its
+ *		size; 0 if none.
+ ***********************************************************************/
+static MemHandle
+MergeGetPhoneTypeHandle(word i, word *size)
+{
+    PhoneTypeStruct *pts = MemLock(phoneTypeHandle);
+    MemHandle mh = pts[i].PTS_handle;
+
+    *size = pts[i].PTS_size;
+    MemUnlock(phoneTypeHandle);
+    return mh;
+}
+
+/***********************************************************************
+ *		MergeGetExistingPhoneEntry
+ ***********************************************************************
+ * SYNOPSIS:	Find the phone entry of the type of phone i in the record
+ *		`existing'.  *typeId is the type's PTI (0 if the name is
+ *		not known), *index the entry's index (0 if none),
+ *		*length its number's length.
+ * RETURN:	TRUE if found
+ ***********************************************************************/
+static Boolean
+MergeGetExistingPhoneEntry(word i, DBItem existing, byte *typeId,
+			   word *index, word *length)
+{
+    DB_Record *rec;
+    const byte *p;
+    word size, n;
+
+    fieldHandles[TEFO_PHONE_TYPE] = MergeGetPhoneTypeHandle(i, &size);
+    fieldLengths[TEFO_PHONE_TYPE] = size;
+    *typeId = GetPhoneTypeID();
+    *index = 0;
+    *length = 0;
+    if (!*typeId) {
+	return FALSE;		/* unknown: no number of it in the record */
+    }
+
+    rec = DBLockNO(existing);
+    p = (const byte *) rec + rec->DBR_toPhone;
+    for (n = 0; n < rec->DBR_noPhoneNo; n++) {
+	const PhoneEntry *pe = (const PhoneEntry *) p;
+
+	if (pe->PE_type == *typeId) {
+	    *index = n;
+	    *length = pe->PE_length;
+	    DBUnlock(rec);
+	    return TRUE;
+	}
+	p += pe->PE_length + sizeof(PhoneEntry);
+    }
+    DBUnlock(rec);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MergeUpdateOrAugmentField
+ ***********************************************************************
+ * SYNOPSIS:	Copy a string field of the new record (curRecord) into
+ *		the record `existing': always when updating, only if the
+ *		existing one has none when augmenting; nothing if the
+ *		new one is empty.  The field is given by the offsets of
+ *		its size and its pointer in DB_Record; the existing
+ *		record grows or shrinks at the field and its other
+ *		pointers behind it move along.
+ ***********************************************************************/
+static void
+MergeUpdateOrAugmentField(DBItem existing, ImpexMergeState action,
+			  word sizeOff, word ptrOff)
+{
+    static const word ptrFields[] = {
+	offsetof(DB_Record, DBR_toPhone),
+	offsetof(DB_Record, DBR_toAddr)
+    };
+    DB_Record *rec, *src;
+    word newSize, pos, i;
+    sword diff;
+
+    src = DBLockNO(curRecord);
+    newSize = GetRecWord(src, sizeOff);
+    DBUnlock(src);
+    if (!newSize) {
+	return;				/* no new data */
+    }
+    if (action != IMS_UPDATE) {
+	rec = DBLockNO(existing);
+	i = GetRecWord(rec, sizeOff);
+	DBUnlock(rec);
+	if (i) {
+	    return;			/* the existing one has data */
+	}
+    }
+
+    rec = DBLockNO(existing);
+    diff = (sword) (newSize - GetRecWord(rec, sizeOff));
+    if (diff) {
+	pos = GetRecWord(rec, ptrOff);	/* the insertion/deletion point */
+	DBUnlock(rec);
+	if (diff > 0) {
+	    DBInsertAtNO(existing, pos, diff);
+	} else {
+	    DBDeleteAtNO(existing, pos, -diff);
+	}
+	rec = DBLockNO(existing);
+	for (i = 0; i < sizeof(ptrFields) / sizeof(ptrFields[0]); i++) {
+	    word w = GetRecWord(rec, ptrFields[i]);
+
+	    /* (equal: the field moved was empty before) */
+	    if (ptrFields[i] != ptrOff && w >= pos) {
+		SetRecWord(rec, ptrFields[i], w + diff);
+	    }
+	}
+	SetRecWord(rec, sizeOff, GetRecWord(rec, sizeOff) + diff);
+    }
+
+    /* the data from the new record into the existing one */
+    src = DBLockNO(curRecord);
+    memcpy((byte *) rec + GetRecWord(rec, ptrOff),
+	   (const byte *) src + GetRecWord(src, ptrOff),
+	   GetRecWord(src, sizeOff));
+    DBDirty(rec);
+    DBUnlock(rec);
+    DBUnlock(src);
+}
+
+/***********************************************************************
+ *		MergeUpdateOrAugment
+ ***********************************************************************
+ * SYNOPSIS:	Merge the new record (curRecord) into the record
+ *		`existing' with the same index: the address and the
+ *		notes, then the phone numbers, as `action' says
+ *		(IMS_UPDATE: the new data replaces, IMS_AUGMENT: only
+ *		where there was none).  Frees the phone type block.
+ ***********************************************************************/
+static void
+MergeUpdateOrAugment(DBItem existing, ImpexMergeState action)
+{
+    DB_Record *rec;
+    DBItem notes;
+    DBItem savedRecord;
+    word i;
+
+    MergeUpdateOrAugmentField(existing, action,
+			      offsetof(DB_Record, DBR_addrSize),
+			      offsetof(DB_Record, DBR_toAddr));
+
+    /* the notes: given to the existing record if it has none or when
+     * updating; the handles are swapped, so the old notes go with the
+     * new record when it is freed */
+    rec = DBLockNO(existing);
+    notes = rec->DBR_notes;
+    DBUnlock(rec);
+    if (!notes || action == IMS_UPDATE) {
+	rec = DBLockNO(curRecord);
+	i = rec->DBR_notes;
+	rec->DBR_notes = notes;
+	notes = i;
+	DBDirty(rec);
+	DBUnlock(rec);
+	rec = DBLockNO(existing);
+	rec->DBR_notes = notes;
+	DBDirty(rec);
+	DBUnlock(rec);
+    }
+
+    /* the phone numbers: curRecord is the existing record meanwhile, as
+     * the phone entry routines work on it */
+    savedRecord = curRecord;
+    curRecord = existing;
+    for (i = 0; i < NUM_PHONE_TYPE_FIELDS; i++) {
+	byte typeId;
+	word index, length;
+
+	if (!phoneHandles[i]) {
+	    /* no number, but maybe a type name to free */
+	    MemHandle mh = MergeGetPhoneTypeHandle(i, &length);
+
+	    if (mh) {
+		MemFree(mh);
+	    }
+	    continue;
+	}
+	/* the number for Insert/DeletePhoneEntry */
+	fieldHandles[TEFO_PHONE_NO] = phoneHandles[i];
+	fieldLengths[TEFO_PHONE_NO] = phoneLengths[i];
+
+	/* every record has the predefined types, maybe empty */
+	if (MergeGetExistingPhoneEntry(i, existing, &typeId, &index,
+				       &length)) {
+	    gmb.GMB_curPhoneIndex = index;
+	    if (length) {
+		if (action != IMS_UPDATE) {
+		    continue;		/* augmenting: the old one stays */
+		}
+		DeletePhoneEntry(typeId);
+	    }
+	} else {
+	    gmb.GMB_curPhoneIndex = 0;	/* at the end */
+	}
+	if (!typeId) {
+	    /* a new type name into the table (frees its block) */
+	    typeId = (byte) AddPhoneTypeName();
+	}
+	InsertPhoneEntry(typeId);
+    }
+    MemFree(phoneTypeHandle);
+    curRecord = savedRecord;
+}
+
+/***********************************************************************
+ *		GetMergeFlag
+ ***********************************************************************
+ * SYNOPSIS:	What to do with a record whose index is in the file: the
+ *		answer given for all records, or the user's (the merge
+ *		dialog with the index, in sortBuffer).  "Yes" applies
+ *		the answer to all later duplicates.
+ ***********************************************************************/
+static ImpexMergeState
+GetMergeFlag(void)
+{
+    ImpexMergeState action;
+    word ic;
+
+    if (mergeFlag != IMS_HAVENT_ASKED) {
+	return mergeFlag;
+    }
+    @call ImpexMergeRecordName::MSG_VIS_TEXT_REPLACE_ALL_PTR(sortBuffer, 0);
+    ic = UserDoDialog(@ImpexMergeDialog);
+    action = @call ImpexMergeActionGroup::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (ic == IC_YES) {
+	mergeFlag = action;
+    }
+    return action;
+}
+
+/***********************************************************************
+ *		InsertRecordToDatabase
+ ***********************************************************************
+ * SYNOPSIS:	Make a record of the fields read and insert it, with
+ *		its phone numbers, type names and quick dial entries.  A
+ *		record without an index is left out (indexEmpty); one
+ *		whose index is in the file is merged (GetMergeFlag).
+ ***********************************************************************/
+static void
+InsertRecordToDatabase(void)
+{
+    word offset, key;
+    DBItem existing;
+    ImpexMergeState action;
+
+    if (!fieldHandles[TEFI_LASTNAME]) {
+	indexEmpty = TRUE;
+	return;
+    }
+    (void) InitRecord(0);		/* the entire record, new */
+
+    if (mergeFlag != IMS_DUPLICATE) {
+	/* is there a record with this index already? */
+	GetLastName(curRecord);		/* -> sortBuffer */
+	if (FindSortBufInMainTable(&offset, &existing, &key)) {
+	    action = GetMergeFlag();
+	    if (action == IMS_REPLACE) {
+		MergeDeleteExisting(offset, existing);
+	    } else if (action != IMS_DUPLICATE) {
+		MergeUpdateOrAugment(existing, action);
+		/* the new record is not needed: curRecord is the
+		 * existing one, which still exists */
+		NewDBFree(curRecord);
+		curRecord = existing;
+		return;
+	    }
+	}
+    }
+
+    gmb.GMB_curPhoneIndex = PTI_HOME - 1;	/* phone type 'HOME' */
+    InsertRecord();
+    InsertPhone();
+    InsertPhoneTypes();
+    InsertAllQuickViewEntry();
+}
+
+/***********************************************************************
+ *		ImportMetaFile
+ ***********************************************************************
+ * SYNOPSIS:	Read the cells of the scrap (its DAS_CELL array, the
+ *		entry pointer reset) row by row and insert each row as a
+ *		record.  Empty text cells are skipped.
+ * RETURN:	TRUE if out of memory
+ ***********************************************************************/
+Boolean
+ImportMetaFile(SSMetaStruc *ssm)
+{
+    word row = 0;
+    SSMetaEntry *e = NULL;
+
+    endOfFile = FALSE;
+    endOfRecord = FALSE;
+    indexEmpty = FALSE;
+
+    do {
+	if (InitBuffers()) {
+	    return TRUE;		/* not enough memory */
+	}
+	/* the first cell of this record came with the last one's end */
+	if (endOfRecord) {
+	    endOfRecord = FALSE;
+	} else {
+	    e = NULL;
+	}
+	for (;;) {
+	    const char *text;
+	    MemHandle mh;
+	    word len;
+
+	    if (!e) {
+		e = SSMetaDataArrayGetNextEntry(ssm);
+		if (!e) {
+		    endOfFile = TRUE;
+		    break;
+		}
+		if (e->SSME_coordRow != row) {	/* the next record's */
+		    endOfRecord = TRUE;
+		    break;
+		}
+	    }
+	    if (((CellCommon *) (e + 1))->CC_type == CT_TEXT &&
+		e->SSME_entryDataSize == sizeof(char)) {
+		e = NULL;		/* only a null: empty */
+		continue;
+	    }
+	    text = SSMetaFormatCellText(ssm, e, e->SSME_entryDataSize, &mh,
+					&len);
+	    if (text) {
+		if (ReadFieldData(text, len, e->SSME_coordCol)) {
+		    return TRUE;
+		}
+		if (mh) {
+		    MemFree(mh);
+		}
+		TruncateFieldData(e->SSME_coordCol);
+	    }
+	    e = NULL;
+	}
+	InsertRecordToDatabase();
+	row++;
+    } while (!endOfFile);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		RolodexImportTransferItem
+ ***********************************************************************
+ * SYNOPSIS:	Import the ssmeta transfer item of the import control
+ *		(itParams) into the file, then show its first record.
+ *		The asm bound it to MSG_META_DOC_OUTPUT_IMPORT_FILE,
+ *		which CInclude/ui.goh declares without its parameters;
+ *		here it is MSG_ROLODEX_CREATE_IMPORT_TRANSFER_ITEM's.
+ ***********************************************************************/
+void
+RolodexImportTransferItem(ImpexTranslationParams *itParams)
+{
+    SSMetaStruc ssm;
+    Boolean err;
+
+    xferFileHandle = itParams->ITP_transferVMFile;
+    xferBlockHandle = VMCHAIN_GET_VM_BLOCK(itParams->ITP_transferVMChain);
+    memset(&ssm, 0, sizeof(ssm));
+    SSMetaInitForRetrieval(&ssm, xferFileHandle, xferBlockHandle);
+
+    numRecords = ssm.SSMDAS_scrapRows;
+    numFields = ssm.SSMDAS_scrapCols;
+    if ((sword) numFields > GEODEX_NUM_FIELDS) {
+	numFields = GEODEX_NUM_FIELDS;		/* only 10 fields */
+    }
+
+    /* from the first entry of the DAS_CELL array */
+    ssm.SSMDAS_dataArraySpecifier = DAS_CELL;
+    SSMetaDataArrayResetEntryPointer(&ssm);
+    err = ImportMetaFile(&ssm);
+    SSMetaDataArrayUnlock(&ssm);
+    if (err) {
+	MemAllocErrBox();
+	return;
+    }
+
+    CheckEmptyIndex();
+    /* the first record, the name list updated */
+    {
+	DBItem first = FindFirst(gmb.GMB_mainTable);
+
+	curRecord = 0;			/* so the new one is displayed */
+	DisplayCurRecord(first);
+    }
+    searchFlag &= ~SOF_NEW;
+    UpdateNameList();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_CREATE_IMPORT_TRANSFER_ITEM
+{
+    RolodexImportTransferItem(itParams);
+}

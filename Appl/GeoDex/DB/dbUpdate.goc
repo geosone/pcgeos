@@ -1,2 +1,190 @@
-/* dbUpdate.goc -- after dbUpdate.asm: not ported yet */
+/*
+ * dbUpdate.goc -- after dbUpdate.asm: writing the changed fields of the
+ * current record into the database: the index, address and notes
+ * fields, the phone entry and the record's main table entry.  (The GPC
+ * phone fields -- updateAllPhoneFields -- and the PZ_PCGEOS
+ * UpdatePhonetic and UpdateZip have no C; NearVisTextGetDirt is used
+ * only by them.)
+ */
 @include "geodexInt.goh"
+
+/***********************************************************************
+ *		UpdateMain
+ ***********************************************************************
+ * SYNOPSIS:	Point the main table entry at curOffset to the current
+ *		record (a changed record whose index field did not
+ *		change).
+ ***********************************************************************/
+void
+UpdateMain(void)
+{
+    byte *table;
+
+    table = DBLockNO(gmb.GMB_mainTable);
+    DBDirty(table);
+    ((TableEntry *) (table + curOffset))->TE_item = curRecord;
+    DBUnlock(table);
+}
+
+/***********************************************************************
+ *		UpdateIndex
+ ***********************************************************************
+ * SYNOPSIS:	Replace the index field of the current record by the one
+ *		read in (fieldHandles[TEFO_INDEX]), moving the address
+ *		and phone offsets.
+ ***********************************************************************/
+void
+UpdateIndex(void)
+{
+    DB_Record *rec;
+    word size;
+
+    rec = DBLockNO(curRecord);
+    size = rec->DBR_indexSize;
+    rec->DBR_toAddr -= size;
+    rec->DBR_toPhone -= size;
+    DBUnlock(rec);
+    if (size != 0)
+	DBDeleteAtNO(curRecord, sizeof(DB_Record), size);
+
+    rec = DBLockNO(curRecord);
+    size = fieldLengths[TEFO_INDEX];
+    rec->DBR_indexSize = size;
+    rec->DBR_toAddr += size;
+    rec->DBR_toPhone += size;
+    DBUnlock(rec);
+    DBInsertAtNO(curRecord, sizeof(DB_Record), size);
+    MoveStringToDatabase(sizeof(DB_Record), TEFO_INDEX, size);
+}
+
+/***********************************************************************
+ *		UpdateAddr
+ ***********************************************************************
+ * SYNOPSIS:	Replace the address field of the current record by the
+ *		one read in, moving the phone offset.
+ ***********************************************************************/
+void
+UpdateAddr(void)
+{
+    DB_Record *rec;
+    word size, offset;
+
+    rec = DBLockNO(curRecord);
+    size = rec->DBR_addrSize;
+    rec->DBR_toPhone -= size;
+    offset = rec->DBR_toAddr;
+    DBUnlock(rec);
+    if (size != 0)
+	DBDeleteAtNO(curRecord, offset, size);
+
+    rec = DBLockNO(curRecord);
+    size = fieldLengths[TEFO_ADDR];
+    rec->DBR_addrSize = size;
+    rec->DBR_toPhone += size;
+    DBUnlock(rec);
+    DBInsertAtNO(curRecord, offset, size);
+    MoveStringToDatabase(offset, TEFO_ADDR, size);
+}
+
+/***********************************************************************
+ *		UpdateNotes
+ ***********************************************************************
+ * SYNOPSIS:	Copy the notes read in into a new DB item and store it
+ *		in the current record (0 if there are none).  (The old
+ *		item is not freed here, as in the asm.)
+ ***********************************************************************/
+void
+UpdateNotes(void)
+{
+    DB_Record *rec;
+    DBItem notes = 0;
+    word size = fieldLengths[TEFO_NOTE];
+    MemHandle block;
+    void *text;
+
+    if (size != 0) {
+	block = fieldHandles[TEFO_NOTE];
+	notes = DBAllocNO(size);
+	text = DBLockNO(notes);
+	memcpy(text, MemLock(block), size);
+	DBUnlock(text);
+	MemFree(block);
+    }
+    fieldHandles[TEFO_NOTE] = 0;
+    rec = DBLockNO(curRecord);
+    rec->DBR_notes = notes;
+    DBUnlock(rec);
+}
+
+/***********************************************************************
+ *		UpdateRecord
+ ***********************************************************************
+ * SYNOPSIS:	Write the dirty fields (dirtyFields) of the current
+ *		record into the database.
+ * PASS:	flag - negative: the phone fields only
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+Boolean
+UpdateRecord(word flag)
+{
+    DB_Record *rec;
+
+    rec = DBLockNO(curRecord);
+    DBDirty(rec);
+    rec->DBR_phoneDisp = (byte) gmb.GMB_curPhoneIndex;
+    DBUnlock(rec);
+    if ((sword) flag >= 0) {
+	if (dirtyFields & DFF_INDEX)
+	    UpdateIndex();
+	if (dirtyFields & DFF_ADDR)
+	    UpdateAddr();
+	if (dirtyFields & DFF_NOTE)
+	    UpdateNotes();
+    }
+    if ((dirtyFields & DFF_PHONE) && UpdatePhone())
+	return TRUE;
+    MarkMapDirty();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		UpdatePhone
+ ***********************************************************************
+ * SYNOPSIS:	Write the phone fields read in into the current record:
+ *		a new phone type name is added to the names (at most
+ *		MAX_NEW_PHONE_TYPE_NAME), then the entry at
+ *		curPhoneIndex replaced (or deleted if both fields are
+ *		empty).
+ * RETURN:	TRUE on an error (the too many names box ended by a
+ *		system exit)
+ ***********************************************************************/
+Boolean
+UpdatePhone(void)
+{
+    byte typeId;
+
+    if (fieldHandles[TEFO_PHONE_TYPE] != 0) {
+	typeId = GetPhoneTypeID();
+	if (typeId == 0) {
+	    if (gmb.GMB_totalPhoneNames == MAX_NEW_PHONE_TYPE_NAME)
+		return DisplayErrorBox(ERROR_TOO_MANY_NAME) == IC_NULL;
+	    typeId = (byte) AddPhoneTypeName();
+	}
+    } else if (fieldHandles[TEFO_PHONE_NO] != 0)
+	typeId = 0;			/* a number without a type */
+    else if (gmb.GMB_curPhoneIndex == 0)
+	return FALSE;
+    else {
+	/*
+	 * Both fields empty: delete the entry.  (The asm passes what dl
+	 * held, which only matters if the entry has the current phone
+	 * type; it is shown anew after this.)
+	 */
+	phoneFlag |= PF_DONT_INC_CUR_PHONE_INDEX;
+	typeId = 0;
+    }
+    DeletePhoneEntry(typeId);
+    if (!(phoneFlag & PF_DONT_INC_CUR_PHONE_INDEX))
+	InsertPhoneEntry(typeId);
+    return FALSE;
+}

@@ -42,7 +42,7 @@ extern TimerHandle	timerHandle;
 extern dword		lastModified;		/* geos.ini's counter */
 extern byte		changeFlag;		/* SerialSettingChanged */
 extern GeodeHandle	serialHandle;		/* the serial driver */
-extern MemHandle	phoneNoBlk;		/* the phone number */
+extern char		*phoneNoBlk;		/* phoneHandle, locked */
 extern word		phoneOffset;
 extern MemHandle	phoneHandle;
 extern word		quickButtonNo;
@@ -125,14 +125,14 @@ extern MemHandle	searchHandle;		/* SearchReplaceStruct */
  ***********************************************************************/
 /* dbUtils.goc */
 void MarkMapDirty(void);
-void RolodexVMFileDirty(void);
+void RolodexVMFileDirty(FileHandle file);
 void RolodexTextDirty(optr text);
 void FreeMemChunks(word count, word fieldIndex);
 DBItem FindPrevious(void);
 DBItem FindNext(void);
 void GetLastName(DBItem record);			/* -> sortBuffer */
 DBItem FindFirst(DBItem table);
-Boolean CheckForNonAlpha(word ch);
+Boolean CheckForNonAlpha(word key);		/* TE_key: 1st char high */
 void MoveStringToDatabase(word destOffset, word fieldIndex, word length);
 void DisplayTextFixupDSES(word fieldIndex, const char *text);
 void *DBLockNO(DBItem item);
@@ -142,10 +142,13 @@ void DBInsertAtNO(DBItem item, word offset, word count);
 void DBDeleteAtNO(DBItem item, word offset, word count);
 void *DBLockMapNO(void);				/* NULL: no map */
 void DBSetMapNO(DBItem item);
-DBItem DBGetMapNO(void);
+DBItem DBGetMapNO(DBGroup *group);		/* -> *group the map's group */
 void DBFreeNO(DBItem item);
 void DBReAllocNO(DBItem item, word size);
 void ResortDataFile(word selection);
+/* <0, 0, >0 by the sort option; length 0: to the NULL */
+sword CompareUsingSortOptionNoCase(const char *str1, const char *str2,
+				   word length);
 
 /* dbRecord.goc */
 void FindLetter(byte letterId);
@@ -160,11 +163,16 @@ void DeleteFromMainTable(void);
 Boolean FindSortBufInMainTable(word *offset, DBItem *item, word *key);
 void CopyPhone(void);
 void InitPhone(void);
+DBItem FindEntryInCurTab(byte letterId);		/* 0: none; -> curOffset */
+void ClearTextFieldsSelection(void);
 
 /* dbUpdate.goc */
 Boolean UpdateRecord(word flag);		/* TRUE: error */
 void UpdateMain(void);
 Boolean UpdatePhone(void);			/* TRUE: error */
+void UpdateIndex(void);
+void UpdateAddr(void);
+void UpdateNotes(void);
 
 /* dbDisplay.goc */
 void DisplayCurRecord(DBItem record);
@@ -179,6 +187,7 @@ void DisplayPhoneNoField(DB_Record *rec, byte counter, DBItem record);
  ***********************************************************************/
 /* dialModem.goc */
 void InitComUse(void);
+Boolean LoadSerialDriver(void);			/* TRUE: none (serialHandle) */
 Boolean CloseComPort(void);			/* TRUE: error */
 Boolean OpenComPort(void);			/* TRUE: error */
 void DialUp(void);
@@ -190,7 +199,7 @@ void RolodexPhoneTo(word item);
 void CreatePhoneTypeTable(void);
 void RolodexDial(void);
 void RolodexDialFromPhoneList(word which);
-void RolodexDialCurrentNumber(MemHandle number);
+void RolodexDialCurrentNumber(void);		/* fieldHandles[TEFO_PHONE_NO] */
 void RolodexPhoneDown(word flags);
 void RolodexPhoneUp(void);
 Boolean SaveCurPhone(void);			/* TRUE: error */
@@ -210,12 +219,13 @@ void RolodexApplyDialOptions(void);
 void RolodexQuick(void);
 void RolodexQuickButton(word button);
 word UpdatePhoneCount(byte typeId, DBItem record); /* -> the call count */
-Boolean UpdateFreqTable(DBItem record, word count, byte typeId);
-Boolean UpdateHistTable(DBItem record, byte typeId);
+/* *count the call count (bp), updated as the asm leaves bp */
+Boolean UpdateFreqTable(DBItem record, word *count, byte typeId);
+Boolean UpdateHistTable(DBItem record, word *count, byte typeId);
 void ClearMoniker(ChunkHandle trigger);
 Boolean UpdateMonikers(void);			/* TRUE: error */
 Boolean DeleteQuickViewEntry(DBItem table, word entries, DBItem record,
-			     byte typeId, word count);
+			     byte typeId, word *count);
 void InsertAllQuickViewEntry(void);
 void InsertQuickDial(byte typeId, word count);
 Boolean DeleteQuickDial(void);			/* TRUE: error */
@@ -231,8 +241,8 @@ void FileDestroyUI(optr doc, VMFileHandle file);
 void FileReadData(optr doc, VMFileHandle file);
 void FileWriteData(optr doc, VMFileHandle file);
 void FileSaveAsDone(optr doc, VMFileHandle file);
+void FileUpdate(optr doc, VMFileHandle file);
 /* TRUE: error; *upProtocol non-zero to up the protocol */
-Boolean FileUpdate(optr doc, VMFileHandle file, word *upProtocol);
 Boolean FileIncompatibleDoc(optr doc, VMFileHandle file, word *upProtocol);
 void SetSortOption(void);
 void ReInitIndexList(void);
@@ -243,25 +253,43 @@ void ReInitIndexList(void);
 /* impexExport.goc */
 void RolodexExportToClipboard(void);
 void RolodexExportTransferItem(ImpexTranslationParams *itParams);
-void FileExport(void);
-Boolean ExportRecord(word record);		/* TRUE: error */
+/* the asm's SSMetaStruc in the caller's frame (.enter inherit): ssm */
+void FileExport(SSMetaStruc *ssm);
+/* curRecord as row `row' of the scrap; TRUE: error */
+Boolean ExportRecord(SSMetaStruc *ssm, word row);
 void InitFieldSize(void);
-void ExportFieldName(void);
+void ExportFieldName(SSMetaStruc *ssm);
 
 /* impexImport.goc */
 void RolodexImportTransferItem(ImpexTranslationParams *itParams);
-Boolean ImportMetaFile(void);			/* TRUE: error */
+/* the DAS_CELL array of ssm, its entry pointer reset; TRUE: error */
+Boolean ImportMetaFile(SSMetaStruc *ssm);
 void CheckEmptyIndex(void);
 
 /***********************************************************************
  *		Main (Main/mainExit, mainInit, mainGeoDex, mainUtils, mainEdit)
  ***********************************************************************/
+/* the state block (mainExit.goc writes it, mainInit.goc reads it): the
+ * asm's begStateData..endStateData, Port32 memory */
+typedef struct {
+    DBItem		GSD_curRecord;
+    word		GSD_curOffset;
+    char		GSD_curLetter[MAX_TAB_LETTER_LENGTH];
+    word		GSD_curLetterLen;
+    byte		GSD_curCharSet;
+    RecordStatusFlags	GSD_recStatus;
+    byte		GSD_curPhoneType;
+    ShowStatus		GSD_displayStatus;
+    DirtyFieldFlags	GSD_dirtyFields;
+} GeoDexStateData;
+
 /* mainGeoDex.goc */
 Boolean SaveCurRecord(void);			/* TRUE: error */
 /* TRUE (the asm's zero flag) if a field is modified; -> dirtyFields */
 Boolean CompareRecord(word count, word fieldIndex);
 void UpdateLetterButton(void);
-/* TRUE if found (the asm's zero flag clear); -> *index the set's index */
+/* table: the locked LetterTabCharSetTable; TRUE if found (the asm's zero
+ * flag clear), *index the tab of the current set (the asm's cx) */
 Boolean SearchCharSet(const ChunkHandle *table, byte *index);
 
 /* mainUtils.goc */
@@ -273,11 +301,11 @@ void EnableUndo(void);
 void DisableUndo(void);
 void ClearTextField(optr text);
 void FocusSortField(void);
-/* TRUE if the box was ended by a system exit */
-Boolean DisplayErrorBox(RolodexErrorValue error);
+/* the response (IC_*), IC_NULL if the box was ended by a system exit
+ * (the asm's carry; its callers compared ax) */
+InteractionCommand DisplayErrorBox(RolodexErrorValue error);
 void NewDBFree(DBItem item);
 /* the text in a new block: its handle, *length the chars */
-MemHandle GetTextInPointer(optr text, char *buffer, word *length);
 MemHandle GetTextInMemBlock(optr text, word *length);
 MemHandle GetTextInMemBlockNoFixup(optr text, word *length);
 word GetLexicalValue(word ch);
@@ -291,7 +319,7 @@ void RolodexNotifyNormalTransferItemChanged(void);
  ***********************************************************************/
 /* miscViewMenu.goc */
 void RolodexChangeView(word selection);
-void RolodexBrowse(void);
+void RolodexBrowse(word noDisplay);	/* negative: start, no list */
 void RolodexCard(word noDisplay);		/* 0: show the record */
 void RolodexBoth(void);
 void BringUpBothView(void);
@@ -300,15 +328,14 @@ void DisplayPhoneFields(DBItem record);
 /* miscUtils.goc */
 void MakeObjectUsable(optr obj);
 void MakeObjectNotUsable(optr obj);
-word ScanStrForNull(const char *str);		/* bytes with the NULL */
 
 /* miscSearch.goc */
 void RolodexSearch(MemHandle searchBlock);
 /* TRUE if a match: *matchLen its chars */
-Boolean SearchString(const char *start, const char *pos, word *matchLen);
+Boolean SearchString(const char *start, word offset, word *matchLen);
 void SearchDatabase(void);
 void GetListMoniker(optr list, word entry);
-void FindRecord(word entry);
+void FindRecord(word entry, Boolean expand);
 void UpdateNameList(void);
 void DeleteFromNameList(void);
 void AddToNameList(void);
@@ -317,5 +344,14 @@ void SetNewExclusive(void);
 /* miscPrint.goc */
 void RolodexPrint(optr printControl, GStateHandle gstate);
 void RolodexPrintOption(word selection);
+
+/* miscLetters.goc, miscLettersDraw.goc, miscLetterTabInvert.goc: the
+ * letter tabs of LettersClass (gstate 0: one of their own) */
+void LettersButtonInvert(optr letters, word numRecords, byte letter,
+			 GStateHandle gstate);
+void DrawLetterTabs(optr letters, GStateHandle gstate, byte charSet,
+		    Color textColor);
+/* the tab's polygon -> coordBuffer, inverted; returns its vertices */
+word LettersInvertTab(GStateHandle gstate, word letter, sword x, sword y);
 
 #endif /* __GEODEXPROTO_GOH */

@@ -1,2 +1,733 @@
-/* dbUtils.goc -- after dbUtils.asm: not ported yet */
+/*
+ * dbUtils.goc -- after dbUtils.asm: the utility routines of the DB
+ * module: moving through the main table (previous/next record, letter
+ * tab by letter tab), the "no override" DB calls on the data file
+ * (fileHandle, groupHandle), copying strings between the text objects'
+ * blocks and the records, the dirty handlers and resorting the main
+ * table.  (GetPhoneticName is PZ_PCGEOS: no C.)
+ */
 @include "geodexInt.goh"
+@include "geodexObjs.goh"
+#include <Ansi/ctype.h>
+
+static DBItem FindPrevEntry(void);
+static DBItem FindNextEntry(void);
+static DBItem FindPrevTabLetterWithEntry(word tab);
+static DBItem FindNextTabLetterWithEntry(word tab);
+static DBItem FindLast(DBItem table);
+static DBItem GetEntryFromMainTable(word offset);
+static sword CmpCurAndPrevLetter(void);
+static word GetTabLetterStrOfCurRec(DBItem record);
+static void ResortDatabase(TableEntry *table, word start, word end);
+static sword CompareEntries(const TableEntry *entry1,
+			    const TableEntry *entry2);
+static void SwapEntries(TableEntry *entry1, TableEntry *entry2);
+static void GetSortOption(void);
+static void ReDrawBrowseList(void);
+
+/***********************************************************************
+ *		FindPrevious
+ ***********************************************************************
+ * SYNOPSIS:	The record before the current one (RolodexPrevious): the
+ *		last one if the current is the first, the entry before
+ *		curOffset if no record is current (a blank card), else
+ *		the previous entry by letter tab.
+ * RETURN:	the record; curOffset updated
+ ***********************************************************************/
+DBItem
+FindPrevious(void)
+{
+    if (curOffset == 0)
+	return FindLast(gmb.GMB_mainTable);
+    if (curRecord == 0) {
+	curOffset -= sizeof(TableEntry);
+	return GetEntryFromMainTable(curOffset);
+    }
+    return FindPrevEntry();
+}
+
+/***********************************************************************
+ *		FindPrevEntry
+ ***********************************************************************
+ * SYNOPSIS:	The previous entry, keeping in mind that records of
+ *		different letters can share a tab (a tab can have more
+ *		than one letter) and that the main table is not sorted
+ *		by tab: walk back while the first letter matches, then
+ *		look for the previous tab with an entry.
+ * RETURN:	the record; curOffset (and curCharSet, charSetChanged)
+ *		updated
+ ***********************************************************************/
+static DBItem
+FindPrevEntry(void)
+{
+    word curRecID, offset;
+    DBItem rec;
+    byte charSet;
+
+    curRecID = GetTabLetterStrOfCurRec(curRecord);
+    offset = curOffset;
+    if (offset != 0) {
+	offset -= sizeof(TableEntry);
+	memcpy(prevLetter, curLetter, curLetterLen);
+	rec = GetEntryFromMainTable(offset);
+	GetTabLetterStrOfCurRec(rec);
+	if (CmpCurAndPrevLetter() == 0) {
+	    curOffset = offset;
+	    return rec;
+	}
+	/* the same first letter: keep looking back */
+	while (curLetter[0] == prevLetter[0] && offset != 0) {
+	    offset -= sizeof(TableEntry);
+	    rec = GetEntryFromMainTable(offset);
+	    GetTabLetterStrOfCurRec(rec);
+	    if (CmpCurAndPrevLetter() == 0) {
+		curOffset = offset;
+		return rec;
+	    }
+	}
+    }
+    charSet = curCharSet;
+    rec = FindPrevTabLetterWithEntry(curRecID);
+    charSetChanged = (charSet != curCharSet);
+    return rec;
+}
+
+/***********************************************************************
+ *		FindPrevTabLetterWithEntry
+ ***********************************************************************
+ * SYNOPSIS:	The last entry of the first tab before the passed one
+ *		that has entries, switching the character set at the
+ *		first tab (if there are two); the first entry of the
+ *		table if none.
+ * PASS:	tab - letter tab index (into the character set)
+ * RETURN:	the record; curRecord and curOffset set to it
+ * NOTE:	sets curRecord itself, as the asm.
+ ***********************************************************************/
+static DBItem
+FindPrevTabLetterWithEntry(word tab)
+{
+    byte charSet = curCharSet;
+    DBItem rec, next;
+    word recOffset;
+
+    for (;;) {
+	if ((sword) --tab < 0) {
+	    if (numCharSet == 1)
+		break;
+	    curCharSet = curCharSet ? 0 : 1;
+	    tab = MAX_NUM_OF_LETTER_TABS - 1;
+	    if (charSet == curCharSet)
+		break;
+	}
+	rec = FindEntryInCurTab((byte) tab);
+	if (rec != 0)
+	    goto findLast;
+    }
+    rec = GetEntryFromMainTable(0);
+
+findLast:
+    /* the found entry is the first of its tab: walk to the last */
+    curRecord = rec;
+    recOffset = curOffset;
+    GetTabLetterStrOfCurRec(rec);
+    memcpy(prevLetter, curLetter, curLetterLen);
+    for (;;) {
+	next = FindNextEntry();
+	GetTabLetterStrOfCurRec(next);
+	if (CmpCurAndPrevLetter() != 0) {
+	    curOffset = recOffset;
+	    return curRecord;
+	}
+	curRecord = next;
+	recOffset = curOffset;
+    }
+}
+
+/***********************************************************************
+ *		FindLast
+ ***********************************************************************
+ * SYNOPSIS:	The last record of the passed table.
+ * RETURN:	the record; curOffset set to it
+ ***********************************************************************/
+static DBItem
+FindLast(DBItem table)
+{
+    TableEntry *te;
+    DBItem rec;
+
+    te = DBLockNO(table);
+    curOffset = gmb.GMB_endOffset - sizeof(TableEntry);
+    rec = ((TableEntry *) ((byte *) te + curOffset))->TE_item;
+    DBUnlock(te);
+    return rec;
+}
+
+/***********************************************************************
+ *		FindNext
+ ***********************************************************************
+ * SYNOPSIS:	The record after the current one (RolodexNext): the first
+ *		one past the end, the entry at curOffset for a blank card,
+ *		else the next entry by letter tab.
+ * RETURN:	the record; curOffset updated
+ ***********************************************************************/
+DBItem
+FindNext(void)
+{
+    if (gmb.GMB_endOffset == curOffset)
+	curOffset = 0;
+    else if (!(recStatus & RSF_EMPTY))
+	return FindNextEntry();
+    return GetEntryFromMainTable(curOffset);
+}
+
+/***********************************************************************
+ *		FindNextEntry
+ ***********************************************************************
+ * SYNOPSIS:	The next entry, like FindPrevEntry the other way: walk on
+ *		while the first letter matches, then look for the next
+ *		tab with an entry.
+ * RETURN:	the record; curOffset (and curCharSet, charSetChanged)
+ *		updated
+ ***********************************************************************/
+static DBItem
+FindNextEntry(void)
+{
+    word curRecID, offset;
+    DBItem rec;
+    byte charSet;
+
+    curRecID = GetTabLetterStrOfCurRec(curRecord);
+    offset = curOffset + sizeof(TableEntry);
+    if (offset != gmb.GMB_endOffset) {
+	memcpy(prevLetter, curLetter, curLetterLen);
+	rec = GetEntryFromMainTable(offset);
+	GetTabLetterStrOfCurRec(rec);
+	if (CmpCurAndPrevLetter() == 0) {
+	    curOffset = offset;
+	    return rec;
+	}
+	/* the same first letter: keep looking on */
+	while (curLetter[0] == prevLetter[0]) {
+	    offset += sizeof(TableEntry);
+	    if (offset == gmb.GMB_endOffset)
+		break;
+	    rec = GetEntryFromMainTable(offset);
+	    GetTabLetterStrOfCurRec(rec);
+	    if (CmpCurAndPrevLetter() == 0) {
+		curOffset = offset;
+		return rec;
+	    }
+	}
+    }
+    charSet = curCharSet;
+    rec = FindNextTabLetterWithEntry(curRecID);
+    charSetChanged = (charSet != curCharSet);
+    return rec;
+}
+
+/***********************************************************************
+ *		FindNextTabLetterWithEntry
+ ***********************************************************************
+ * SYNOPSIS:	The first entry of the first tab after the passed one
+ *		that has entries, switching the character set at the
+ *		last tab (if there are two); the first entry of the
+ *		table if none.
+ * PASS:	tab - letter tab index (into the character set)
+ * RETURN:	the record; curOffset set to it
+ ***********************************************************************/
+static DBItem
+FindNextTabLetterWithEntry(word tab)
+{
+    byte charSet = curCharSet;
+    DBItem rec;
+
+    for (;;) {
+	if (++tab == MAX_NUM_OF_LETTER_TABS - 1) {
+	    if (numCharSet == 1)
+		break;
+	    curCharSet = curCharSet ? 0 : 1;
+	    tab = 0;
+	    if (charSet == curCharSet)
+		break;
+	}
+	rec = FindEntryInCurTab((byte) tab);
+	if (rec != 0)
+	    return rec;
+    }
+    curOffset = 0;
+    return GetEntryFromMainTable(0);
+}
+
+/***********************************************************************
+ *		GetEntryFromMainTable
+ ***********************************************************************
+ * SYNOPSIS:	The record of the main table entry at the passed offset.
+ ***********************************************************************/
+static DBItem
+GetEntryFromMainTable(word offset)
+{
+    TableEntry *te;
+    DBItem rec;
+
+    te = DBLockNO(gmb.GMB_mainTable);
+    rec = ((TableEntry *) ((byte *) te + offset))->TE_item;
+    DBUnlock(te);
+    return rec;
+}
+
+/***********************************************************************
+ *		CmpCurAndPrevLetter
+ ***********************************************************************
+ * SYNOPSIS:	Compare curLetter with prevLetter (curLetterLen chars).
+ ***********************************************************************/
+static sword
+CmpCurAndPrevLetter(void)
+{
+    return LocalCmpStringsNoCase(curLetter, prevLetter, curLetterLen);
+}
+
+/***********************************************************************
+ *		GetTabLetterStrOfCurRec
+ ***********************************************************************
+ * SYNOPSIS:	The letter tab string of a record: the lexical values of
+ *		the first (up to four) chars of its index field, matched
+ *		against the tabs of the current character set.
+ * RETURN:	the tab index (0 if none matches); curLetter and
+ *		curLetterLen set to the best matching tab
+ ***********************************************************************/
+static word
+GetTabLetterStrOfCurRec(DBItem record)
+{
+    DB_Record *rec;
+    const char *index;
+    word i;
+    byte tab;
+    Boolean found;
+
+    rec = DBLockNO(record);
+    index = (const char *) rec + sizeof(DB_Record);
+    for (i = 0; i < MAX_TAB_LETTER_LENGTH - 1 && index[i] != 0; i++)
+	curLetter[i] = (char) GetLexicalValue((byte) index[i]);
+    curLetter[i] = 0;
+    DBUnlock(rec);
+
+    MemLock(OptrToHandle(@LetterTabCharSetTable));
+    tab = 0;
+    found = SearchCharSet((const ChunkHandle *)
+			  LMemDeref(@LetterTabCharSetTable), &tab);
+    MemUnlock(OptrToHandle(@LetterTabCharSetTable));
+    return found ? tab : 0;
+}
+
+/***********************************************************************
+ *		FindFirst
+ ***********************************************************************
+ * SYNOPSIS:	The first record of the passed table (main or filter).
+ * RETURN:	the record; curOffset 0
+ ***********************************************************************/
+DBItem
+FindFirst(DBItem table)
+{
+    TableEntry *te;
+    DBItem rec;
+
+    te = DBLockNO(table);
+    rec = te->TE_item;
+    DBUnlock(te);
+    curOffset = 0;
+    return rec;
+}
+
+/***********************************************************************
+ *		MarkMapDirty
+ ***********************************************************************
+ * SYNOPSIS:	Mark the map item dirty.
+ ***********************************************************************/
+void
+MarkMapDirty(void)
+{
+    void *map;
+
+    map = DBLockMapNO();
+    if (map == NULL)
+	return;
+    DBDirty(map);
+    DBUnlock(map);
+}
+
+/***********************************************************************
+ *		RolodexVMFileDirty
+ ***********************************************************************
+ * SYNOPSIS:	The VM code marked the document's file dirty: tell the
+ *		document control (MSG_META_VM_FILE_DIRTY).
+ ***********************************************************************/
+void
+RolodexVMFileDirty(FileHandle file)
+{
+    @send RolAppDocControl::MSG_GEN_DOCUMENT_GROUP_MARK_DIRTY_BY_FILE(file);
+}
+
+@extern method GeoDexClass, MSG_META_VM_FILE_DIRTY
+{
+    RolodexVMFileDirty(file);
+}
+
+/***********************************************************************
+ *		RolodexTextDirty
+ ***********************************************************************
+ * SYNOPSIS:	A text object became dirty (MSG_META_TEXT_USER_MODIFIED):
+ *		mark the map dirty and enable undo, but not for the dial
+ *		option fields and not without a file.
+ ***********************************************************************/
+void
+RolodexTextDirty(optr text)
+{
+    if (fileHandle == 0)
+	return;
+    if (text == @PrefixField || text == @CurrentAreaCodeField ||
+	text == @AssumedAreaCodeField)
+	return;
+    MarkMapDirty();
+    if (!(recStatus & RSF_NEW))
+	EnableUndo();
+}
+
+@extern method GeoDexClass, MSG_META_TEXT_USER_MODIFIED
+{
+    RolodexTextDirty(obj);
+}
+
+/***********************************************************************
+ *		CheckForNonAlpha
+ ***********************************************************************
+ * SYNOPSIS:	Is the first char of a key non-alphabetic?
+ * PASS:	key - a TE_key: the first char in the high byte (SBCS:
+ *		the asm tests ah)
+ * RETURN:	TRUE if non-alphabetic
+ ***********************************************************************/
+Boolean
+CheckForNonAlpha(word key)
+{
+    return !LocalIsAlpha((byte) (key >> 8));
+}
+
+/***********************************************************************
+ *		MoveStringToDatabase
+ ***********************************************************************
+ * SYNOPSIS:	Copy a field's text from its temporary block into the
+ *		current record (the room made by the caller) and free the
+ *		block.  The index field loses its leading spaces and
+ *		tabs.
+ * PASS:	destOffset - offset into the record
+ *		fieldIndex - TEFO_*: fieldHandles[fieldIndex] the block
+ *		length - chars to copy (with the NULL)
+ ***********************************************************************/
+void
+MoveStringToDatabase(word destOffset, word fieldIndex, word length)
+{
+    MemHandle block = fieldHandles[fieldIndex];
+    byte *rec;
+    const char *src;
+
+    if (block == 0)
+	return;
+    rec = DBLockNO(curRecord);
+    src = MemLock(block);
+    if (fieldIndex == TEFO_INDEX)
+	while (*src == ' ' || *src == C_TAB)
+	    src++;
+    /*
+     * The asm copies length chars from where the spaces end, reading
+     * past the NULL if it skipped any; the bytes after the NULL are
+     * zeros here.
+     */
+    strncpy((char *) rec + destOffset, src, length);
+    MemFree(block);
+    fieldHandles[fieldIndex] = 0;
+    DBUnlock(rec);
+}
+
+/***********************************************************************
+ *		FreeMemChunks
+ ***********************************************************************
+ * SYNOPSIS:	Free the temporary text blocks of count fields from the
+ *		passed one on.
+ ***********************************************************************/
+void
+FreeMemChunks(word count, word fieldIndex)
+{
+    for (; count != 0; count--, fieldIndex++)
+	if (fieldHandles[fieldIndex] != 0) {
+	    MemFree(fieldHandles[fieldIndex]);
+	    fieldHandles[fieldIndex] = 0;
+	}
+}
+
+/***********************************************************************
+ *		GetLastName
+ ***********************************************************************
+ * SYNOPSIS:	Copy a record's index field into sortBuffer.
+ ***********************************************************************/
+void
+GetLastName(DBItem record)
+{
+    DB_Record *rec;
+    word size;
+
+    sortBuffer[0] = 0;
+    rec = DBLockNO(record);
+    size = rec->DBR_indexSize;
+    if (size > sizeof(sortBuffer))
+	size = sizeof(sortBuffer);
+    memcpy(sortBuffer, (byte *) rec + sizeof(DB_Record), size);
+    DBUnlock(rec);
+}
+
+/***********************************************************************
+ *		DisplayTextFixupDSES
+ ***********************************************************************
+ * SYNOPSIS:	Set a field's text object to a NULL-terminated string.
+ *		(Also the asm's DisplayTextFixupDS: the two differ only by
+ *		the segments ObjMessage fixes up.)
+ ***********************************************************************/
+void
+DisplayTextFixupDSES(word fieldIndex, const char *text)
+{
+    @call FieldOptr(fieldIndex)::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+/***********************************************************************
+ *		DB*NO
+ ***********************************************************************
+ * SYNOPSIS:	The DB calls on GeoDex's file and group (fileHandle,
+ *		groupHandle), "no overrides".
+ ***********************************************************************/
+void *
+DBLockNO(DBItem item)
+{
+    return DBLock(fileHandle, groupHandle, item);
+}
+
+void
+DBSetMapNO(DBItem item)
+{
+    DBSetMap(fileHandle, groupHandle, item);
+}
+
+/* the map item; *group its group */
+DBItem
+DBGetMapNO(DBGroup *group)
+{
+    DBGroupAndItem map = DBGetMap(fileHandle);
+
+    *group = DBGroupFromGroupAndItem(map);
+    return DBItemFromGroupAndItem(map);
+}
+
+/* NULL if the file has no map */
+void *
+DBLockMapNO(void)
+{
+    if (DBGetMap(fileHandle) == 0)
+	return NULL;
+    return DBLockMap(fileHandle);
+}
+
+DBItem
+DBAllocNO(word size)
+{
+    return DBAlloc(fileHandle, groupHandle, size);
+}
+
+void
+DBReAllocNO(DBItem item, word size)
+{
+    DBReAlloc(fileHandle, groupHandle, item, size);
+}
+
+DBGroup
+DBGroupAllocNO(void)
+{
+    return DBGroupAlloc(fileHandle);
+}
+
+void
+DBInsertAtNO(DBItem item, word offset, word count)
+{
+    DBInsertAt(fileHandle, groupHandle, item, offset, count);
+}
+
+void
+DBFreeNO(DBItem item)
+{
+    DBFree(fileHandle, groupHandle, item);
+}
+
+void
+DBDeleteAtNO(DBItem item, word offset, word count)
+{
+    DBDeleteAt(fileHandle, groupHandle, item, offset, count);
+}
+
+/***********************************************************************
+ *		ResortDataFile
+ ***********************************************************************
+ * SYNOPSIS:	The sort option changed (MSG_ROLODEX_RESORT): after the
+ *		user's OK resort the main table (insertion sort, the
+ *		alphabetic and the non-alphabetic part each), redraw the
+ *		list and show the first record.
+ * PASS:	selection - the item selected (0: don't ignore spaces)
+ ***********************************************************************/
+void
+ResortDataFile(word selection)
+{
+    TableEntry *table;
+    DBItem rec;
+
+    SaveCurRecord();
+    if (selection == 0) {
+	if (gmb.GMB_sortOption & SF_DONT_IGNORE_SPACE)
+	    return;
+    } else if (gmb.GMB_sortOption & SF_IGNORE_SPACE)
+	return;
+
+    if (DisplayErrorBox(ERROR_RESORT_WARNING) != IC_YES) {
+	SetSortOption();			/* back to the old one */
+	return;
+    }
+    GetSortOption();
+    MarkMapDirty();
+    table = DBLockNO(gmb.GMB_mainTable);
+    if ((sword) (gmb.GMB_numMainTab - gmb.GMB_numNonAlpha) > 1)
+	ResortDatabase(table, 0, gmb.GMB_offsetToNonAlpha);
+    if ((sbyte) gmb.GMB_numNonAlpha > 1)
+	ResortDatabase(table, gmb.GMB_offsetToNonAlpha, gmb.GMB_endOffset);
+    DBDirty(table);
+    DBUnlock(table);
+    GetSortOption();
+    curOffset = 0;
+    ReDrawBrowseList();
+    table = DBLockNO(gmb.GMB_mainTable);
+    rec = ((TableEntry *) ((byte *) table + curOffset))->TE_item;
+    DBUnlock(table);
+    DisplayCurRecord(rec);
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_RESORT
+{
+    (void) numSelections;
+    (void) stateFlags;
+    ResortDataFile(selection);
+}
+
+/***********************************************************************
+ *		ReDrawBrowseList
+ ***********************************************************************
+ * SYNOPSIS:	Re-initialize the index list after sorting (not in the
+ *		card view), selecting the current entry.
+ ***********************************************************************/
+static void
+ReDrawBrowseList(void)
+{
+    if (displayStatus == CARD_VIEW)
+	return;
+    @call SearchList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(gmb.GMB_numMainTab);
+    @call SearchList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+				curOffset / sizeof(TableEntry), FALSE);
+}
+
+/***********************************************************************
+ *		ResortDatabase
+ ***********************************************************************
+ * SYNOPSIS:	Insertion sort of the main table entries between two
+ *		offsets, by their records' index fields.
+ * PASS:	table - the locked main table
+ *		start, end - the offsets of the part
+ ***********************************************************************/
+static void
+ResortDatabase(TableEntry *table, word start, word end)
+{
+    TableEntry *base = (TableEntry *) ((byte *) table + start);
+    word count = (end - start) / sizeof(TableEntry);
+    word i, j;
+
+    for (i = 1; i < count; i++)
+	for (j = i; j != 0; j--) {
+	    if (CompareEntries(&base[j], &base[j - 1]) >= 0)
+		break;
+	    SwapEntries(&base[j], &base[j - 1]);
+	}
+}
+
+/***********************************************************************
+ *		CompareEntries
+ ***********************************************************************
+ * SYNOPSIS:	Compare the index fields of two entries' records by the
+ *		sort option.
+ * RETURN:	<0, 0, >0 as entry1 sorts before, with, after entry2
+ ***********************************************************************/
+static sword
+CompareEntries(const TableEntry *entry1, const TableEntry *entry2)
+{
+    byte *rec1, *rec2;
+    sword result;
+
+    rec1 = DBLockNO(entry1->TE_item);
+    rec2 = DBLockNO(entry2->TE_item);
+    if (gmb.GMB_sortOption & SF_IGNORE_SPACE)
+	result = LocalCmpStringsNoSpaceCase(
+			(char *) rec1 + sizeof(DB_Record),
+			(char *) rec2 + sizeof(DB_Record), 0);
+    else
+	result = LocalCmpStringsNoCase(
+			(char *) rec1 + sizeof(DB_Record),
+			(char *) rec2 + sizeof(DB_Record), 0);
+    DBUnlock(rec2);
+    DBUnlock(rec1);
+    return result;
+}
+
+/***********************************************************************
+ *		SwapEntries
+ ***********************************************************************
+ * SYNOPSIS:	Swap two entries of the main table.
+ ***********************************************************************/
+static void
+SwapEntries(TableEntry *entry1, TableEntry *entry2)
+{
+    TableEntry temp;
+
+    temp = *entry1;
+    *entry1 = *entry2;
+    *entry2 = temp;
+}
+
+/***********************************************************************
+ *		CompareUsingSortOptionNoCase
+ ***********************************************************************
+ * SYNOPSIS:	Compare two strings by the sort option (ignoring spaces
+ *		or not), case ignored.
+ * PASS:	length - chars to compare (0: to the NULL)
+ * RETURN:	<0, 0, >0 as str1 sorts before, with, after str2
+ ***********************************************************************/
+sword
+CompareUsingSortOptionNoCase(const char *str1, const char *str2,
+			     word length)
+{
+    if (gmb.GMB_sortOption & SF_IGNORE_SPACE)
+	return LocalCmpStringsNoSpaceCase(str1, str2, length);
+    return LocalCmpStringsNoCase(str1, str2, length);
+}
+
+/***********************************************************************
+ *		GetSortOption
+ ***********************************************************************
+ * SYNOPSIS:	Read the sort option from its list into the map.
+ ***********************************************************************/
+static void
+GetSortOption(void)
+{
+    gmb.GMB_sortOption =
+	@call SortOptionList::MSG_GEN_ITEM_GROUP_GET_SELECTION() ?
+	    SF_IGNORE_SPACE : SF_DONT_IGNORE_SPACE;
+}

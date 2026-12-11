@@ -1,2 +1,689 @@
-/* dialQuickDial.goc -- after dialQuickDial.asm: not ported yet */
+/*
+ * dialQuickDial.goc -- after dialQuickDial.asm (_QUICK_DIAL): the Quick
+ * Dial window (MSG_ROLODEX_QUICK_DIAL, MSG_ROLODEX_QUICK_BUTTON) and its
+ * two tables of QuickViewEntry: the frequency table (sorted by the
+ * number of calls, buttons F0..F9) and the history table (the last
+ * call first, buttons H0..H9).
+ *
+ * The asm passed the call count around in bp, which several routines
+ * change on the way (the count of an entry they delete); the C routines
+ * take it as "word *count".  A table is a DB item of QuickViewEntry
+ * (5 bytes, packed), walked by offsets.
+ */
 @include "geodexInt.goh"
+
+@extern object QuickDialWindow;
+@extern object QuickDial;
+@extern object DialingOptions;
+@extern object ConfirmEditBox2;
+@extern object ConfirmBox2;
+@extern object F0;
+
+/* a quick dial trigger (MenuResource) of SpeedDialTable/HistoryTable */
+#define QuickTrigger(chunk)	ConstructOptr(OptrToHandle(@F0), (chunk))
+
+/* a word of a DB item (packed, DOS16 layout) */
+static word
+ItemWord(const byte *item, word index)
+{
+    word w;
+
+    memcpy(&w, item + index * sizeof(word), sizeof(word));
+    return w;
+}
+
+#ifdef DO_ERROR_CHECKING
+/*
+ * AssertGlobalVars: the counts of the tables in range, the tables there
+ */
+static void
+AssertGlobalVars(void)
+{
+    EC_ERROR_IF(gmb.GMB_numFreqTab > COUNT_QUICK_PHONE_NUMBERS,
+		ILLEGAL_FREQ_TABLE_ENTRY_NUMBER);
+    EC_ERROR_IF(gmb.GMB_numHistTab > COUNT_QUICK_PHONE_NUMBERS,
+		ILLEGAL_HIST_TABLE_ENTRY_NUMBER);
+    DBUnlock(DBLockNO(gmb.GMB_freqTable));
+    DBUnlock(DBLockNO(gmb.GMB_histTable));
+}
+#define ASSERT_GLOBAL_VARS()	AssertGlobalVars()
+#else
+#define ASSERT_GLOBAL_VARS()
+#endif
+
+/*
+ * RolodexQuick: the Quick Dial window up (MSG_ROLODEX_QUICK_DIAL)
+ */
+void
+RolodexQuick(void)
+{
+    if (LoadSerialDriver()) {
+	(void) DisplayErrorBox(ERROR_NO_SERIAL_DRIVER);
+	return;
+    }
+    if (!(gmb.GMB_numFreqTab + gmb.GMB_numHistTab))
+	return;
+    phoneFlag |= PF_TABLE_DIRTY;
+    if (UpdateMonikers())
+	return;
+    @send QuickDialWindow::MSG_GEN_SET_USABLE(VUM_NOW);
+    @send QuickDialWindow::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * UpdatePhoneCount: the call count of the record's number of the type
+ * one up; returns the count before
+ */
+word
+UpdatePhoneCount(byte typeId, DBItem record)
+{
+    byte *rec;
+    PhoneEntry *pe;
+    word n, offset, count = 0;
+
+    rec = DBLockNO(record);
+    offset = ((DB_Record *) rec)->DBR_toPhone;
+    for (n = ((DB_Record *) rec)->DBR_noPhoneNo; n; n--) {
+	pe = (PhoneEntry *) (rec + offset);
+	if (pe->PE_type == typeId) {
+	    count = pe->PE_count++;
+	    DBDirty(rec);
+	    break;
+	}
+	offset += sizeof(PhoneEntry) + pe->PE_length;
+    }
+    DBUnlock(rec);
+    return count;
+}
+
+/*
+ * GetQuickButtonMoniker: the number of the button's entry into a new
+ * block, fieldHandles[TEFO_PHONE_NO] (fieldLengths its length)
+ */
+static void
+GetQuickButtonMoniker(word button)
+{
+    DBItem table = gmb.GMB_freqTable, record;
+    const QuickViewEntry *qve;
+    byte *tab, *rec;
+    PhoneEntry *pe;
+    word n, offset;
+    byte typeId;
+    MemHandle block;
+
+    if (button >= COUNT_QUICK_PHONE_NUMBERS) {
+	table = gmb.GMB_histTable;
+	button -= COUNT_QUICK_PHONE_NUMBERS;
+    }
+    tab = DBLockNO(table);
+    qve = (const QuickViewEntry *) (tab + button * sizeof(QuickViewEntry));
+    record = qve->QVE_item;
+    typeId = qve->QVE_phoneID;
+    DBUnlock(tab);
+
+    /* the record's number of the type (one with a number) */
+    rec = DBLockNO(record);
+    offset = ((DB_Record *) rec)->DBR_toPhone;
+    for (n = ((DB_Record *) rec)->DBR_noPhoneNo; n; n--) {
+	pe = (PhoneEntry *) (rec + offset);
+	if (pe->PE_type == typeId && pe->PE_length) {
+	    fieldLengths[TEFO_PHONE_NO] = pe->PE_length;
+	    block = MemAlloc(pe->PE_length, HF_DYNAMIC,
+			     HAF_STANDARD_NO_ERR_LOCK);
+	    fieldHandles[TEFO_PHONE_NO] = block;
+	    memcpy(MemDeref(block), (byte *) pe + sizeof(PhoneEntry),
+		   pe->PE_length);
+	    MemUnlock(block);
+	    break;
+	}
+	offset += sizeof(PhoneEntry) + pe->PE_length;
+    }
+    DBUnlock(rec);
+}
+
+/*
+ * DeleteQuickViewEntry2: the entry of the button out of the table;
+ * its type, record and call count back
+ */
+static void
+DeleteQuickViewEntry2(DBItem table, word button, byte *typeId,
+		      DBItem *record, word *count)
+{
+    byte *tab;
+    const QuickViewEntry *qve;
+
+    tab = DBLockNO(table);
+    qve = (const QuickViewEntry *) (tab + button * sizeof(QuickViewEntry));
+    *record = qve->QVE_item;
+    *count = qve->QVE_key;
+    *typeId = qve->QVE_phoneID;
+    DBUnlock(tab);
+    DBDeleteAtNO(table, (word) (button * sizeof(QuickViewEntry)),
+		 sizeof(QuickViewEntry));
+}
+
+/*
+ * RolodexQuickButton: a button of the Quick Dial window
+ * (MSG_ROLODEX_QUICK_BUTTON; 0..19, -1 the confirm box's "Dial"): its
+ * number dialed (or put into the confirm box first); the tables
+ * updated
+ */
+void
+RolodexQuickButton(word button)
+{
+    MemHandle text;
+    DBItem record;
+    word len, count;
+    byte typeId;
+    char *s;
+
+    if ((sword) button < 0) {
+	/* the confirm box's number: the user may have changed it */
+	phoneFlag |= PF_CONFIRM;
+	text = GetTextInMemBlock(@ConfirmEditBox2, &len);
+	if (!len) {
+	    if (text)
+		MemFree(text);
+	    return;
+	}
+	phoneHandle = text;
+	phoneOffset = len;
+	s = MemLock(text);
+	s[len] = C_CR;				/* ends with a CR */
+	MemUnlock(text);
+	phoneOffset++;
+    } else {
+	ASSERT_GLOBAL_VARS();
+	quickButtonNo = button;
+	/* a blank button: nothing */
+	if (button < COUNT_QUICK_PHONE_NUMBERS) {
+	    if (button >= gmb.GMB_numFreqTab)
+		return;
+	} else if (button >= gmb.GMB_numHistTab + COUNT_QUICK_PHONE_NUMBERS)
+	    return;
+	if (OpenComPort())
+	    return;
+	GetQuickButtonMoniker(quickButtonNo);
+	phoneFlag &= ~PF_CONFIRM;
+	if (@call DialingOptions::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+		DOF_CONFIRM)) {
+	    /* the number into the confirm box */
+	    if (!fieldHandles[TEFO_PHONE_NO])
+		return;
+	    GetPhoneNumber();
+	    ASSERT_GLOBAL_VARS();
+	    phoneNoBlk[phoneOffset - 1] = C_NULL;
+	    @call ConfirmEditBox2::MSG_VIS_TEXT_REPLACE_ALL_PTR(phoneNoBlk, 0);
+	    @send ConfirmBox2::MSG_GEN_INTERACTION_INITIATE();
+	    MemFree(fieldHandles[TEFO_PHONE_NO]);
+	    fieldHandles[TEFO_PHONE_NO] = 0;
+	    MemFree(phoneHandle);
+	    phoneHandle = 0;
+	    phoneNoBlk = NULL;
+	    return;
+	}
+    }
+
+    DialUp();
+    button = quickButtonNo;
+    phoneFlag |= PF_QUICK_BUTTON;
+    if (button >= COUNT_QUICK_PHONE_NUMBERS) {
+	/* a history button: its entry out, back in at the top */
+	DeleteQuickViewEntry2(gmb.GMB_histTable,
+			      button - COUNT_QUICK_PHONE_NUMBERS, &typeId,
+			      &record, &count);
+	ASSERT_GLOBAL_VARS();
+	gmb.GMB_numHistTab--;
+	EC_ERROR_IF((sword) gmb.GMB_numHistTab < 0,
+		    ILLEGAL_HIST_TABLE_ENTRY_NUMBER);
+	gmb.GMB_offsetHistTab -= sizeof(QuickViewEntry);
+	count = UpdatePhoneCount(typeId, record);
+	ASSERT_GLOBAL_VARS();
+	(void) UpdateHistTable(record, &count, typeId);
+	ASSERT_GLOBAL_VARS();
+	phoneFlag &= ~PF_QUICK_BUTTON;
+	phoneFlag |= PF_DONT_CLEAR;
+	(void) UpdateFreqTable(record, &count, typeId);
+	ASSERT_GLOBAL_VARS();
+    } else {
+	/* a frequency button: its entry out, back in by its count */
+	DeleteQuickViewEntry2(gmb.GMB_freqTable, button, &typeId, &record,
+			      &count);
+	gmb.GMB_numFreqTab--;
+	EC_ERROR_IF((sword) gmb.GMB_numFreqTab < 0,
+		    ILLEGAL_FREQ_TABLE_ENTRY_NUMBER);
+	gmb.GMB_offsetFreqTab -= sizeof(QuickViewEntry);
+	ASSERT_GLOBAL_VARS();
+	count = UpdatePhoneCount(typeId, record);
+	ASSERT_GLOBAL_VARS();
+	(void) UpdateFreqTable(record, &count, typeId);
+	ASSERT_GLOBAL_VARS();
+	phoneFlag &= ~PF_QUICK_BUTTON;
+	phoneFlag |= PF_DONT_CLEAR;
+	(void) UpdateHistTable(record, &count, typeId);
+    }
+    /* the monikers of the window */
+    phoneFlag &= ~PF_DONT_CLEAR;
+    phoneFlag |= PF_TABLE_DIRTY;
+    ASSERT_GLOBAL_VARS();
+    (void) UpdateMonikers();
+    if (fieldHandles[TEFO_PHONE_NO]) {
+	MemFree(fieldHandles[TEFO_PHONE_NO]);
+	fieldHandles[TEFO_PHONE_NO] = 0;
+    }
+}
+
+/*
+ * ClearMoniker: the moniker of a quick dial button (MenuResource) a
+ * space
+ */
+void
+ClearMoniker(ChunkHandle trigger)
+{
+    (void) @call QuickTrigger(trigger)::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(" ",
+								  VUM_MANUAL);
+}
+
+/*
+ * CreateMoniker: the moniker of a button: the entry's index field (at
+ * most PHONE_MONIKER_SIZE - 1 characters), "/" and the phone type
+ * name.  which: 1.. the entry (of the frequency table if
+ * PF_FREQ_TABLE, else the history table)
+ */
+static void
+CreateMoniker(word which)
+{
+    optr trigger;
+    char buf[PHONE_MONIKER_SIZE + 1], *d = buf;
+    const QuickViewEntry *qve;
+    const byte *tab, *rec, *item;
+    const char *s;
+    DBItem table, record;
+    word cx, left;
+    byte typeId;
+    char c;
+
+    table = (phoneFlag & PF_FREQ_TABLE) ? gmb.GMB_freqTable :
+					  gmb.GMB_histTable;
+    tab = DBLockNO(table);
+    qve = (const QuickViewEntry *)
+	(tab + (which - 1) * sizeof(QuickViewEntry));
+    typeId = qve->QVE_phoneID;
+    record = qve->QVE_item;
+    DBUnlock((void *) tab);
+
+    /* the index field */
+    rec = DBLockNO(record);
+    cx = ((const DB_Record *) rec)->DBR_indexSize;
+    if (cx) {
+	cx--;					/* without the NULL */
+	if (cx >= PHONE_MONIKER_SIZE - 1)
+	    cx = PHONE_MONIKER_SIZE - 1;
+    }
+    left = PHONE_MONIKER_SIZE - 1 - cx;
+    memcpy(d, rec + sizeof(DB_Record), cx);
+    d += cx;
+    DBUnlock((void *) rec);
+
+    /* "/" and the phone type name, as far as there is room */
+    if (left) {
+	*d++ = '/';
+	if (--left) {
+	    item = DBLockNO(gmb.GMB_phoneTypeBlk);
+	    s = (const char *) item + ItemWord(item, typeId ? typeId : 1);
+	    while ((c = *s++) != C_NULL) {
+		*d++ = c;
+		if (!--left)
+		    break;
+	    }
+	    DBUnlock((void *) item);
+	}
+    }
+    *d = C_NULL;
+
+    trigger = QuickTrigger((phoneFlag & PF_FREQ_TABLE) ?
+			   SpeedDialTable[which - 1] : HistoryTable[which - 1]);
+    (void) @call trigger::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(buf, VUM_MANUAL);
+}
+
+/*
+ * UpdateMonikers: the monikers of both tables' buttons made again if
+ * the tables changed (PF_TABLE_DIRTY); the window not usable if they
+ * are empty.  TRUE on an error (none)
+ */
+Boolean
+UpdateMonikers(void)
+{
+    word cx;
+
+    if (phoneFlag & PF_TABLE_DIRTY) {
+	if (!(gmb.GMB_numFreqTab + gmb.GMB_numHistTab))
+	    @send QuickDialWindow::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	else {
+	    phoneFlag |= PF_FREQ_TABLE;
+	    for (cx = gmb.GMB_numFreqTab; cx; cx--)
+		CreateMoniker(cx);
+	    phoneFlag &= ~PF_FREQ_TABLE;
+	    for (cx = gmb.GMB_numHistTab; cx; cx--)
+		CreateMoniker(cx);
+	    @send QuickDialWindow::MSG_GEN_UPDATE_VISUAL(VUM_NOW);
+	}
+    }
+    phoneFlag &= ~PF_TABLE_DIRTY;
+    return FALSE;
+}
+
+/*
+ * InsertQuickViewEntry: a new entry into the table at the offset
+ */
+static void
+InsertQuickViewEntry(DBItem table, word offset, DBItem record, word count,
+		     byte typeId)
+{
+    byte *tab;
+    QuickViewEntry *qve;
+
+    DBInsertAtNO(table, offset, sizeof(QuickViewEntry));
+    tab = DBLockNO(table);
+    qve = (QuickViewEntry *) (tab + offset);
+    qve->QVE_item = record;
+    qve->QVE_key = count;
+    qve->QVE_phoneID = typeId;
+    DBDirty(tab);
+    DBUnlock(tab);
+    phoneFlag |= PF_TABLE_DIRTY;		/* the monikers changed */
+}
+
+/*
+ * ClearMonikerAndDeleteQuickDialEntry: the last button's moniker
+ * cleared (not with PF_DONT_CLEAR), the entry at the offset out of the
+ * table (PF_FREQ_TABLE: the frequency table)
+ */
+static void
+ClearMonikerAndDeleteQuickDialEntry(DBItem table, word offset)
+{
+    word n;
+
+    if (!(phoneFlag & PF_DONT_CLEAR)) {
+	phoneFlag |= PF_TABLE_DIRTY;
+	if (phoneFlag & PF_FREQ_TABLE) {
+	    n = gmb.GMB_numFreqTab;
+	    if (n)
+		ClearMoniker(SpeedDialTable[n - 1]);
+	} else {
+	    n = gmb.GMB_numHistTab;
+	    if (n)
+		ClearMoniker(HistoryTable[n - 1]);
+	}
+    }
+    DBDeleteAtNO(table, offset, sizeof(QuickViewEntry));
+    if (phoneFlag & PF_FREQ_TABLE) {
+	gmb.GMB_numFreqTab--;
+	EC_ERROR_IF((sword) gmb.GMB_numFreqTab < 0,
+		    ILLEGAL_FREQ_TABLE_ENTRY_NUMBER);
+	gmb.GMB_offsetFreqTab -= sizeof(QuickViewEntry);
+    } else {
+	gmb.GMB_numHistTab--;
+	EC_ERROR_IF((sword) gmb.GMB_numHistTab < 0,
+		    ILLEGAL_HIST_TABLE_ENTRY_NUMBER);
+	gmb.GMB_offsetHistTab -= sizeof(QuickViewEntry);
+    }
+}
+
+/*
+ * CheckForInsertability: TRUE if an entry with the call count is in
+ * the table (dialing from the card only, PF_AUTO_DIAL)
+ */
+static Boolean
+CheckForInsertability(DBItem table, word count)
+{
+    const byte *tab;
+    word n, offset = 0;
+    Boolean found = FALSE;
+
+    if (!(phoneFlag & PF_AUTO_DIAL))
+	return FALSE;
+    n = (phoneFlag & PF_FREQ_TABLE) ? gmb.GMB_numFreqTab :
+				      gmb.GMB_numHistTab;
+    tab = DBLockNO(table);
+    for (; n; n--, offset += sizeof(QuickViewEntry)) {
+	if (((const QuickViewEntry *) (tab + offset))->QVE_key == count) {
+	    found = TRUE;
+	    break;
+	}
+    }
+    DBUnlock((void *) tab);
+    return found;
+}
+
+/*
+ * DeleteQuickViewEntry: the record's entry of the type out of the
+ * table (PF_DELETE_ALL: all of the record's entries; PF_FREQ_TABLE: the
+ * frequency table); *count the deleted entry's call count.  Not there
+ * and the table full: its last entry goes to make room.  TRUE on an
+ * error (none)
+ */
+Boolean
+DeleteQuickViewEntry(DBItem table, word entries, DBItem record, byte typeId,
+		     word *count)
+{
+    byte *tab;
+    QuickViewEntry *qve;
+    word offset = 0, cur;
+
+    tab = DBLockNO(table);
+    while (entries) {
+	/* no further than the table now is (entries go on the way) */
+	cur = (phoneFlag & PF_FREQ_TABLE) ? gmb.GMB_numFreqTab :
+					    gmb.GMB_numHistTab;
+	if (offset >= cur * sizeof(QuickViewEntry))
+	    break;
+	qve = (QuickViewEntry *) (tab + offset);
+	if (qve->QVE_item == record &&
+	    ((phoneFlag & PF_DELETE_ALL) || qve->QVE_phoneID == typeId)) {
+	    *count = qve->QVE_key;
+	    DBUnlock(tab);
+	    phoneFlag |= PF_ENTRY_FOUND;
+	    ClearMonikerAndDeleteQuickDialEntry(table, offset);
+	    if (!(phoneFlag & PF_DELETE_ALL))
+		goto done;
+	    /* the next entry is at the offset now */
+	    tab = DBLockNO(table);
+	} else
+	    offset += sizeof(QuickViewEntry);
+	entries--;
+    }
+
+    if (!(phoneFlag & (PF_DELETE_ALL | PF_ENTRY_FOUND)) && offset) {
+	/* not there: the last entry out if the table is full */
+	offset -= sizeof(QuickViewEntry);
+	if ((phoneFlag & PF_FREQ_TABLE) &&
+	    (gmb.GMB_numFreqTab < MAX_FREQ_ENTRY ||
+	     !CheckForInsertability(table, *count)))
+	    goto unlock;
+	if (gmb.GMB_numHistTab < MAX_FREQ_ENTRY)
+	    goto unlock;
+	DBUnlock(tab);
+	ClearMonikerAndDeleteQuickDialEntry(table, offset);
+	goto done;
+    }
+unlock:
+    DBUnlock(tab);
+done:
+    phoneFlag &= ~PF_ENTRY_FOUND;
+    return FALSE;
+}
+
+/*
+ * UpdateFreqTable: after a call: the number's entry of the frequency
+ * table moved by its new count (*count one up), or put in
+ */
+Boolean
+UpdateFreqTable(DBItem record, word *count, byte typeId)
+{
+    const byte *tab;
+    word n, offset = 0;
+
+    if (!(phoneFlag & PF_QUICK_BUTTON)) {
+	/* the old entry out (a quick button: done already) */
+	phoneFlag |= PF_FREQ_TABLE;
+	phoneFlag &= ~PF_DELETE_ALL;
+	if (gmb.GMB_numFreqTab &&
+	    DeleteQuickViewEntry(gmb.GMB_freqTable, gmb.GMB_numFreqTab,
+				 record, typeId, count))
+	    return TRUE;
+    }
+    /* where it goes: before the first one called less often */
+    (*count)++;
+    tab = DBLockNO(gmb.GMB_freqTable);
+    for (n = gmb.GMB_numFreqTab; n; n--, offset += sizeof(QuickViewEntry))
+	if ((sword) *count >
+	    (sword) ((const QuickViewEntry *) (tab + offset))->QVE_key)
+	    break;
+    DBUnlock((void *) tab);
+    if (gmb.GMB_numFreqTab == MAX_FREQ_ENTRY)
+	return FALSE;				/* full */
+    InsertQuickViewEntry(gmb.GMB_freqTable, offset, record, *count, typeId);
+    gmb.GMB_numFreqTab++;
+    EC_ERROR_IF(gmb.GMB_numFreqTab > MAX_FREQ_ENTRY,
+		ILLEGAL_FREQ_TABLE_ENTRY_NUMBER);
+    gmb.GMB_offsetFreqTab += sizeof(QuickViewEntry);
+    EnableObject(@QuickDial);
+    return FALSE;
+}
+
+/*
+ * UpdateHistTable: after a call: the number's entry of the history
+ * table moved to the top, or put in there
+ */
+Boolean
+UpdateHistTable(DBItem record, word *count, byte typeId)
+{
+    if (!(phoneFlag & PF_QUICK_BUTTON)) {
+	/* the old entry out (a quick button: done already) */
+	phoneFlag &= ~(PF_FREQ_TABLE | PF_DELETE_ALL);
+	if (gmb.GMB_numHistTab &&
+	    DeleteQuickViewEntry(gmb.GMB_histTable, gmb.GMB_numHistTab,
+				 record, typeId, count))
+	    return TRUE;
+    }
+    InsertQuickViewEntry(gmb.GMB_histTable, 0, record, *count, typeId);
+    gmb.GMB_numHistTab++;
+    EC_ERROR_IF(gmb.GMB_numHistTab > MAX_FREQ_ENTRY,
+		ILLEGAL_HIST_TABLE_ENTRY_NUMBER);
+    gmb.GMB_offsetHistTab += sizeof(QuickViewEntry);
+    EnableObject(@QuickDial);
+    return FALSE;
+}
+
+/*
+ * InsertQuickDial: a number of the current record (its type and call
+ * count) into both tables: the frequency table by its count, the end
+ * of the history table, unless they are full
+ */
+void
+InsertQuickDial(byte typeId, word count)
+{
+    const byte *tab;
+    word n, offset = 0;
+
+    if (gmb.GMB_numFreqTab != MAX_FREQ_ENTRY) {
+	tab = DBLockNO(gmb.GMB_freqTable);
+	for (n = gmb.GMB_numFreqTab; n; n--, offset += sizeof(QuickViewEntry))
+	    if ((sword) count >
+		(sword) ((const QuickViewEntry *) (tab + offset))->QVE_key)
+		break;
+	DBUnlock((void *) tab);
+	InsertQuickViewEntry(gmb.GMB_freqTable, offset, curRecord, count,
+			     typeId);
+	gmb.GMB_numFreqTab++;
+	EC_ERROR_IF(gmb.GMB_numFreqTab > MAX_FREQ_ENTRY,
+		    ILLEGAL_FREQ_TABLE_ENTRY_NUMBER);
+	gmb.GMB_offsetFreqTab += sizeof(QuickViewEntry);
+    }
+    if (gmb.GMB_numHistTab != MAX_FREQ_ENTRY) {
+	InsertQuickViewEntry(gmb.GMB_histTable,
+			     (word) (gmb.GMB_numHistTab *
+				     sizeof(QuickViewEntry)),
+			     curRecord, count, typeId);
+	gmb.GMB_numHistTab++;
+	EC_ERROR_IF(gmb.GMB_numHistTab > MAX_FREQ_ENTRY,
+		    ILLEGAL_HIST_TABLE_ENTRY_NUMBER);
+	gmb.GMB_offsetHistTab += sizeof(QuickViewEntry);
+    }
+}
+
+/*
+ * InsertAllQuickViewEntry: all numbers of the current record into the
+ * quick dial tables
+ */
+void
+InsertAllQuickViewEntry(void)
+{
+    byte *rec;
+    PhoneEntry *pe;
+    word n, offset, count;
+    byte typeId;
+
+    rec = DBLockNO(curRecord);
+    offset = ((DB_Record *) rec)->DBR_toPhone;
+    for (n = ((DB_Record *) rec)->DBR_noPhoneNo; n; n--) {
+	pe = (PhoneEntry *) (rec + offset);
+	if (pe->PE_length) {
+	    count = pe->PE_count;
+	    typeId = pe->PE_type;
+	    DBUnlock(rec);
+	    InsertQuickDial(typeId, count);
+	    rec = DBLockNO(curRecord);
+	    pe = (PhoneEntry *) (rec + offset);
+	}
+	offset += sizeof(PhoneEntry) + pe->PE_length;
+    }
+    DBUnlock(rec);
+    if (phoneFlag & PF_SAVE_RECORD)		/* SaveCurRecord */
+	return;
+    if (gmb.GMB_numFreqTab + gmb.GMB_numHistTab)
+	EnableObject(@QuickDial);
+}
+
+/*
+ * DeleteQuickDial: all entries of the current record (the original
+ * one after a change) out of both tables; TRUE on an error (none)
+ */
+Boolean
+DeleteQuickDial(void)
+{
+    DBItem record;
+    word count = 0;
+
+    record = undoAction < UNDO_CHANGE ? curRecord : gmb.GMB_orgRecord;
+    phoneFlag |= PF_DELETE_ALL | PF_FREQ_TABLE;
+    if (gmb.GMB_numFreqTab &&
+	DeleteQuickViewEntry(gmb.GMB_freqTable, gmb.GMB_numFreqTab, record,
+			     0, &count))
+	return TRUE;
+    phoneFlag &= ~PF_FREQ_TABLE;
+    if (!gmb.GMB_numHistTab)
+	return FALSE;
+    (void) DeleteQuickViewEntry(gmb.GMB_histTable, gmb.GMB_numHistTab, record,
+				0, &count);
+    if (phoneFlag & PF_SAVE_RECORD)		/* SaveCurRecord */
+	return FALSE;
+    if (!(gmb.GMB_numFreqTab + gmb.GMB_numHistTab))
+	DisableObject(@QuickDial);
+    return FALSE;
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_QUICK_DIAL
+{
+    (void) oself;
+    (void) message;
+    RolodexQuick();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_QUICK_BUTTON
+{
+    (void) oself;
+    (void) message;
+    RolodexQuickButton(button);
+}

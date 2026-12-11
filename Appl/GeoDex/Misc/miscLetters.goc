@@ -1,2 +1,471 @@
-/* miscLetters.goc -- after miscLetters.asm: not ported yet */
+/*
+ * miscLetters.goc -- after miscLetters.asm: LettersCompClass, the card
+ * gadget (its geometry), and LettersClass, the letter tabs (a press on
+ * a tab inverts it and shows the first record under it; the recycle tab
+ * switches to the next character set).
+ *
+ * VisCompMakePressesInk, the asm's handler of the card's
+ * MSG_META_QUERY_IF_PRESS_IS_INK (miscVariable.def), has no C in the
+ * UI; LettersCompQueryIfPressIsInk does what it does.
+ */
 @include "geodexInt.goh"
+
+@extern chunk LetterTabCharSetTable;
+
+/***********************************************************************
+ *		LettersCompSpecBuild
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SPEC_BUILD: the size of the card and the geometry of
+ *		its children (the tabs, the record fields).
+ ***********************************************************************/
+@extern method LettersCompClass, MSG_SPEC_BUILD
+{
+    VisCompInstance *vself;
+
+    @callsuper();
+    vself = (VisCompInstance *) ObjDerefVis(oself);
+    vself->VI_bounds.R_left = LEFT_BOUND;
+    vself->VI_bounds.R_top = TOP_BOUND;
+    vself->VI_bounds.R_right = RIGHT_BOUND;
+    vself->VI_bounds.R_bottom = BOTTOM_BOUND;
+    vself->VCI_geoAttrs = VCGA_ORIENT_CHILDREN_VERTICALLY |
+			  VCGA_ONE_PASS_OPTIMIZATION |
+			  VCGA_HAS_MINIMUM_SIZE;
+    vself->VCI_geoDimensionAttrs = VCGDA_EXPAND_HEIGHT_TO_FIT_PARENT |
+				   WJ_CENTER_CHILDREN_HORIZONTALLY;
+}
+
+/***********************************************************************
+ *		LettersCompGetSpacing
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_COMP_GET_CHILD_SPACING: 5 between the children,
+ *		no wrap spacing.
+ ***********************************************************************/
+@extern method LettersCompClass, MSG_VIS_COMP_GET_CHILD_SPACING
+{
+    return MAKE_SPACING_DWORD(5, 0);
+}
+
+/***********************************************************************
+ *		LettersCompGetMargins
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_COMP_GET_MARGINS: 5 at the bottom only.
+ ***********************************************************************/
+@extern method LettersCompClass, MSG_VIS_COMP_GET_MARGINS
+{
+    retValue->R_left = 0;
+    retValue->R_top = 0;
+    retValue->R_right = 0;
+    retValue->R_bottom = 5;
+}
+
+/***********************************************************************
+ *		LettersCompGetMinSize
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_COMP_GET_MINIMUM_SIZE: no width, the height of
+ *		the card (lower on CGA).
+ ***********************************************************************/
+@extern method LettersCompClass, MSG_VIS_COMP_GET_MINIMUM_SIZE
+{
+    return MAKE_SIZE_DWORD(0, (sword) cga < 0 ? CGA_MIN_HEIGHT : MIN_HEIGHT);
+}
+
+/***********************************************************************
+ *		LettersCompQueryIfPressIsInk
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_QUERY_IF_PRESS_IS_INK (VisCompMakePressesInk):
+ *		the child under the press (detectable, realized, not a
+ *		window) answers; if none does, the press is ink.
+ ***********************************************************************/
+@extern method LettersCompClass, MSG_META_QUERY_IF_PRESS_IS_INK
+{
+    word i;
+    optr child;
+
+    for (i = 0;
+	 (child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(i)) != NullOptr;
+	 i++) {
+	if (!(@call child::MSG_VIS_GET_TYPE_FLAGS() & VTF_IS_WINDOW) &&
+	    (@call child::MSG_VIS_GET_ATTRS() & (VA_DETECTABLE | VA_REALIZED))
+		== (VA_DETECTABLE | VA_REALIZED) &&
+	    VisTestPointInBounds(child, xPosition, yPosition)) {
+	    retVal->inkType = IRV_NO_REPLY;
+	    @call child::MSG_META_QUERY_IF_PRESS_IS_INK(retVal, xPosition,
+							yPosition);
+	    if (retVal->inkType != IRV_NO_REPLY) {
+		return;
+	    }
+	    break;
+	}
+    }
+    retVal->inkType = IRV_DESIRES_INK;
+    retVal->destInfo = 0;
+}
+
+/***********************************************************************
+ *		LettersSpecBuild
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SPEC_BUILD: the size of the tabs; the size is only
+ *		recalculated when invalid.
+ ***********************************************************************/
+@extern method LettersClass, MSG_SPEC_BUILD
+{
+    VisInstance *vself;
+
+    @callsuper();
+    vself = ObjDerefVis(oself);
+    vself->VI_bounds.R_left = LETTER_TAB_LEFT_BOUND;
+    vself->VI_bounds.R_top = LETTER_TAB_TOP_BOUND;
+    vself->VI_bounds.R_right = LETTER_TAB_RIGHT_BOUND;
+    vself->VI_bounds.R_bottom = LETTER_TAB_BOTTOM_BOUND;
+    vself->VI_geoAttrs |= VGA_ONLY_RECALC_SIZE_WHEN_INVALID |
+			  VGA_USE_VIS_SET_POSITION;
+}
+
+/* the LettersClass part of the tabs (ObjDeref1 is their Vis part) */
+static LettersInstance *
+LettersDeref(optr letters)
+{
+    return ObjDeref(letters, word_offsetof(LettersBase, Letters_offset));
+}
+
+/***********************************************************************
+ *		LettersGetLetterTabChar
+ ***********************************************************************
+ * SYNOPSIS:	The string of a tab of the current character set ->
+ *		sortBuffer, its chars (without the NULL) -> curLetterLen.
+ ***********************************************************************/
+static void
+LettersGetLetterTabChar(byte letter)
+{
+    MemHandle block = OptrToHandle(@LetterTabCharSetTable);
+    ChunkHandle *table;
+    ChunkHandle *charSet;
+    const TCHAR *str;
+    word len = 0;
+
+    MemLock(block);
+    table = LMemDerefHandles(block, OptrToChunk(@LetterTabCharSetTable));
+    EC_ERROR_IF(curCharSet >= MAX_LETTER_TAB_SETS, CHAR_SET_INDEX_TOO_BIG);
+    charSet = LMemDerefHandles(block, table[curCharSet]);
+    str = LMemDerefHandles(block, charSet[letter]);
+    while ((sortBuffer[len] = str[len]) != C_NULL) {
+	len++;
+    }
+    curLetterLen = len;
+    EC_ERROR_IF(len > MAX_TAB_LETTER_LENGTH, LETTER_TAB_STRING_TOO_LONG);
+    MemUnlock(block);
+}
+
+@extern method LettersClass, MSG_LETTERS_GET_TAB_LETTER
+{
+    LettersGetLetterTabChar(letter);
+}
+
+/***********************************************************************
+ *		LettersGetLetter
+ ***********************************************************************
+ * SYNOPSIS:	MSG_LETTERS_GET_LETTER: the current letter tab (-1 none).
+ ***********************************************************************/
+@extern method LettersClass, MSG_LETTERS_GET_LETTER
+{
+    return pself->LI_letter;
+}
+
+/***********************************************************************
+ *		LettersCheckForBlankTab
+ ***********************************************************************
+ * SYNOPSIS:	TRUE if the tab is blank: with one character set the
+ *		upper right tab (with two it is the recycle tab), or a
+ *		tab whose string starts with a space or is empty.
+ ***********************************************************************/
+static Boolean
+LettersCheckForBlankTab(word letter)
+{
+    if (letter == MAX_NUM_OF_LETTER_TABS) {
+	return numCharSet == 1;
+    }
+    LettersGetLetterTabChar(letter);
+    return sortBuffer[0] == C_SPACE || sortBuffer[0] == C_NULL;
+}
+
+/***********************************************************************
+ *		LettersUninvertTab
+ ***********************************************************************
+ * SYNOPSIS:	Invert the inverted tab back, if there is one.
+ ***********************************************************************/
+static void
+LettersUninvertTab(optr letters, GStateHandle gstate)
+{
+    LettersInstance *lself = LettersDeref(letters);
+
+    if (lself->LI_flag & LIF_INVERTED) {
+	GrSetMixMode(gstate, MM_INVERT);
+	GrFillPolygon(gstate, ODD_EVEN,
+		      (const Point *) lself->LI_coordBuf, lself->LI_numPts);
+	lself->LI_flag &= ~LIF_INVERTED;
+	GrSetMixMode(gstate, MM_COPY);
+    }
+}
+
+/* the polygon of the inverted tab (coordBuffer) -> the instance data */
+static void
+LettersSavePolygon(LettersInstance *lself, word numPts)
+{
+    word i;
+
+    lself->LI_numPts = numPts;
+    for (i = 0; i < numPts * 2; i++) {
+	lself->LI_coordBuf[i] = coordBuffer[i];
+    }
+}
+
+/***********************************************************************
+ *		LettersDisplayRecord
+ ***********************************************************************
+ * SYNOPSIS:	Keep the inverted tab and have GeoDex show the first
+ *		record under it; the recycle tab clears the record and
+ *		draws the next character set.
+ * PASS:	the tabs, gstate, the letter tab, its vertices in
+ *		coordBuffer
+ ***********************************************************************/
+static void
+LettersDisplayRecord(optr letters, GStateHandle gstate, word letter,
+		     word numPts)
+{
+    LettersInstance *lself = LettersDeref(letters);
+
+    LettersSavePolygon(lself, numPts);
+    ignoreInput = -1;			/* no input until it is shown */
+    lself->LI_flag |= LIF_INVERTED;
+    lself->LI_letter = letter;
+    if (letter != MAX_NUM_OF_LETTER_TABS) {
+	@send ConstructOptr(processID, 0)::MSG_ROLODEX_FIND_LETTER(letter);
+    } else {
+	@send ConstructOptr(processID, 0)::MSG_ROLODEX_NEW();
+	ignoreInput = 0;
+	DrawLetterTabs(letters, gstate, curCharSet, C_WHITE);
+	curCharSet++;
+	DrawLetterTabs(letters, gstate, curCharSet, C_RED);
+    }
+}
+
+/***********************************************************************
+ *		LettersButtonCalc
+ ***********************************************************************
+ * SYNOPSIS:	The tab under a press and the top left of its polygon.
+ *		The rows from the top: the third (LTRN_ROW_3), the second,
+ *		the first (LTRN_ROW_1); each row starts further left.
+ * PASS:	the tabs, the press
+ * RETURN:	TRUE if the press is on no tab; else *letter, *x, *y
+ ***********************************************************************/
+static Boolean
+LettersButtonCalc(optr letters, sword xPos, sword yPos, word *letter,
+		  sword *x, sword *y)
+{
+    Rectangle bounds;
+    sword left, right, top, relX, rem;
+    word row, col;
+
+    VisGetBounds(letters, &bounds);
+    left = bounds.R_left;
+    right = bounds.R_right;
+    top = bounds.R_top + HEIGHT_OF_LETTER_TAB;
+
+    if (yPos < top) {				/* the top row */
+	left += FIRST_ROW_LEFT_BOUND_ADJUST;
+	right -= FIRST_ROW_RIGHT_BOUND_ADJUST;
+	if (xPos < left || xPos > right) {
+	    return TRUE;
+	}
+	row = LTRN_ROW_3;
+	top -= HEIGHT_OF_LETTER_TAB - 1;
+    } else if (yPos < (top += HEIGHT_OF_LETTER_TAB)) {	/* the middle */
+	left += SECOND_ROW_LEFT_BOUND_ADJUST;
+	right -= SECOND_ROW_RIGHT_BOUND_ADJUST;
+	if (xPos < left || xPos > right) {
+	    return TRUE;
+	}
+	row = LTRN_ROW_2;
+	top -= HEIGHT_OF_LETTER_TAB;
+    } else {					/* the bottom row */
+	left += THIRD_ROW_LEFT_BOUND_ADJUST;
+	right -= THIRD_ROW_RIGHT_BOUND_ADJUST;
+	if (xPos > right) {
+	    return TRUE;
+	}
+	row = LTRN_ROW_1;
+	top--;
+    }
+    relX = xPos - left;
+
+    /* the column: the first tab of a row is a bit wider */
+    if (relX < WIDTH_OF_LETTER_TAB + 3) {
+	col = 0;
+	rem = relX;
+    } else {
+	col = relX / WIDTH_OF_LETTER_TAB;
+	rem = relX % WIDTH_OF_LETTER_TAB;
+    }
+    *letter = row + col;
+    *x = xPos - rem;
+    *y = top;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LettersButtonProcess
+ ***********************************************************************
+ * SYNOPSIS:	A press on the tabs: invert the tab under it (unless it
+ *		is blank) and show its first record.
+ ***********************************************************************/
+static void
+LettersButtonProcess(optr letters, sword xPos, sword yPos)
+{
+    GStateHandle gstate = @call letters::MSG_VIS_VUP_CREATE_GSTATE();
+    word letter, numPts;
+    sword x, y;
+
+    if (gstate == NullHandle) {
+	return;
+    }
+    if (!LettersButtonCalc(letters, xPos, yPos, &letter, &x, &y) &&
+	!LettersCheckForBlankTab(letter)) {		/* LettersDrawLetterTab */
+	LettersUninvertTab(letters, gstate);
+	numPts = LettersInvertTab(gstate, letter, x, y);
+	LettersDisplayRecord(letters, gstate, letter, numPts);
+    }
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		LettersStartSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_START_SELECT: a press on a tab shows its first
+ *		record; a double press brings up both views (if the View
+ *		menu is on and the database is not empty).
+ ***********************************************************************/
+@extern method LettersClass, MSG_META_START_SELECT
+{
+    if (!(inputState & (UIFA_IN << 8))) {
+	retVal->flags = MRF_REPLAY;		/* not in our bounds */
+	return;
+    }
+    if (!(pself->LI_flag & LIF_GRAB)) {
+	pself->LI_flag |= LIF_GRAB;
+	VisGrabMouse(oself);
+    }
+    if (!(inputState & (UIFA_SELECT << 8))) {
+	retVal->flags = MRF_REPLAY;
+	return;
+    }
+    if (inputState & BI_DOUBLE_PRESS) {
+	VisReleaseMouse(oself);
+	/* not a triple press, records, the View menu */
+	if ((sword) doublePress >= 0 && gmb.GMB_numMainTab != 0 &&
+	    (appFeatures & GF_VIEW_MENU)) {
+	    BringUpBothView();
+	    doublePress = -1;
+	}
+    } else {
+	if ((sword) ignoreInput >= 0) {
+	    LettersButtonProcess(oself, xPosition, yPosition);
+	}
+	VisReleaseMouse(oself);
+    }
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		LettersLostExclusive
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_LOST_GADGET_EXCL: the mouse grab is gone.
+ ***********************************************************************/
+@extern method LettersClass, MSG_VIS_LOST_GADGET_EXCL
+{
+    pself->LI_flag &= ~LIF_GRAB;
+}
+
+/***********************************************************************
+ *		LettersButtonInvert
+ ***********************************************************************
+ * SYNOPSIS:	MSG_LETTERS_INVERT: invert the tab of a letter (the tab
+ *		of the record shown); LettersDraw calls it too.
+ * PASS:	the tabs, the records in the database, the letter tab,
+ *		gstate (0: one of its own)
+ ***********************************************************************/
+void
+LettersButtonInvert(optr letters, word numRecords, byte letter,
+		    GStateHandle gstate)
+{
+    Boolean passed = gstate != NullHandle;
+    LettersInstance *lself;
+    Rectangle bounds;
+    word rem, row, numPts;
+    sword x, y;
+
+    if (!passed) {
+	gstate = @call letters::MSG_VIS_VUP_CREATE_GSTATE();
+	if (gstate == NullHandle) {
+	    return;
+	}
+    }
+    VisGetBounds(letters, &bounds);
+    if (numRecords == 0) {
+	LettersDeref(letters)->LI_letter = -1;	/* (set again below) */
+    }
+
+    /* the top left of the tab's polygon */
+    rem = letter % NUMBER_OF_TABS_IN_ONE_ROW;
+    row = letter - rem;
+    x = bounds.R_left + WIDTH_OF_LETTER_TAB * rem;
+    y = bounds.R_top;
+    if (row == LTRN_ROW_3) {
+	x += X_POS_ADJUST_ROW_ONE;
+	y++;
+    } else if (row == LTRN_ROW_2) {
+	x += X_POS_ADJUST_ROW_TWO;
+	y += Y_POS_ADJUST_ROW_TWO;
+    } else {
+	x += X_POS_ADJUST_ROW_THREE;
+	y += Y_POS_ADJUST_ROW_THREE;
+    }
+
+    numPts = LettersInvertTab(gstate, letter, x, y);
+    lself = LettersDeref(letters);
+    lself->LI_letter = letter;
+    LettersSavePolygon(lself, numPts);
+    lself->LI_flag |= LIF_INVERTED;
+
+    if (!passed) {
+	GrDestroyState(gstate);
+    }
+}
+
+@extern method LettersClass, MSG_LETTERS_INVERT
+{
+    LettersButtonInvert(oself, numRecords, letter, gstate);
+}
+
+/***********************************************************************
+ *		LettersButtonClear
+ ***********************************************************************
+ * SYNOPSIS:	MSG_LETTERS_CLEAR: invert the inverted tab back.
+ ***********************************************************************/
+@extern method LettersClass, MSG_LETTERS_CLEAR
+{
+    GStateHandle gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    if (gstate == NullHandle) {
+	return;
+    }
+    GrSetMixMode(gstate, MM_INVERT);
+    pself = LettersDeref(oself);
+    if (pself->LI_flag & LIF_INVERTED) {
+	GrFillPolygon(gstate, ODD_EVEN,
+		      (const Point *) pself->LI_coordBuf, pself->LI_numPts);
+	pself->LI_flag &= ~LIF_INVERTED;
+    }
+    GrSetMixMode(gstate, MM_COPY);
+    GrDestroyState(gstate);
+}

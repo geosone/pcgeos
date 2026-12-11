@@ -93,6 +93,13 @@ if(TARGET geode_scrapbk)
                       ${CMAKE_BINARY_DIR}/Appl/ScrapBk/goc/scrapbk32)
   add_dependencies(geode_sbtest geode_scrapbk)
 endif()
+# the driver of app.geodex, as sbtest the Scrapbook's
+if(TARGET geode_geodex)
+  geos_geode(dextest GP dextest.gp GOC dextest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoDex
+                      ${CMAKE_BINARY_DIR}/Appl/GeoDex/goc/geodex32)
+  add_dependencies(geode_dextest geode_geodex)
+endif()
 # the driver of app.geomanager, as gdtest GeoDraw's
 if(TARGET geode_manager)
   geos_geode(gmtest GP gmtest.gp GOC gmtest.goc

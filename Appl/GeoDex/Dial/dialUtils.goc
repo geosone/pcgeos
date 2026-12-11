@@ -1,2 +1,286 @@
-/* dialUtils.goc -- after dialUtils.asm: not ported yet */
+/*
+ * dialUtils.goc -- after dialUtils.asm: utilities of the Dial module:
+ * the phone type name table (AddPhoneTypeName, GetPhoneTypeID), the
+ * phone entries of the current record (InsertPhoneEntry,
+ * DeletePhoneEntry) and the dialing options (RolodexApplyDialOptions,
+ * MSG_ROLODEX_APPLY_DIAL_OPTIONS).
+ *
+ * The phone type name item (PhoneTypeNameItem) is read a word at a
+ * time: word 0 is PEI_size, word i (i >= 1) the offset of the name of
+ * type ID i from the start of the item (0: the end of the table), as
+ * the asm indexes it.
+ */
 @include "geodexInt.goh"
+
+@extern object PhoneNoField;
+@extern object PrefixField;
+@extern object CurrentAreaCodeField;
+@extern object AssumedAreaCodeField;
+@extern object PhoneListOption;
+@extern object DialingOptions;
+@extern object PhoneOptions;
+
+/* a word of a DB item (packed, DOS16 layout) */
+static word
+ItemWord(const byte *item, word index)
+{
+    word w;
+
+    memcpy(&w, item + index * sizeof(word), sizeof(word));
+    return w;
+}
+
+static void
+SetItemWord(byte *item, word index, word value)
+{
+    memcpy(item + index * sizeof(word), &value, sizeof(word));
+}
+
+/* the phone entry after "count" entries from the first one */
+static word
+SkipPhoneEntries(const byte *rec, word offset, word count)
+{
+    while (count--)
+	offset += sizeof(PhoneEntry) +
+	    ((const PhoneEntry *) (rec + offset))->PE_length;
+    return offset;
+}
+
+/*
+ * FocusPhoneField: the focus to the phone number field
+ */
+void
+FocusPhoneField(void)
+{
+    @send PhoneNoField::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/*
+ * EnableObjectFixupDSES: MSG_GEN_SET_ENABLED to the object
+ */
+void
+EnableObjectFixupDSES(optr obj)
+{
+    @send obj::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/*
+ * DisableObjectFixupDSES: MSG_GEN_SET_NOT_ENABLED to the object
+ */
+void
+DisableObjectFixupDSES(optr obj)
+{
+    @send obj::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/*
+ * AddPhoneTypeName: the phone type name in fieldHandles[TEFO_PHONE_TYPE]
+ * appended to the phone type name item (the block freed); returns its
+ * type ID, the count of names before it
+ */
+word
+AddPhoneTypeName(void)
+{
+    byte *item;
+    word size, len, id;
+    MemHandle text;
+
+    item = DBLockNO(gmb.GMB_phoneTypeBlk);
+    size = ItemWord(item, 0);
+    DBUnlock(item);
+    len = fieldLengths[TEFO_PHONE_TYPE];
+
+    DBReAllocNO(gmb.GMB_phoneTypeBlk, size + len);
+    item = DBLockNO(gmb.GMB_phoneTypeBlk);
+    id = gmb.GMB_totalPhoneNames;
+    SetItemWord(item, id, size);		/* the new name's offset */
+    SetItemWord(item, 0, size + len);		/* PEI_size */
+
+    text = fieldHandles[TEFO_PHONE_TYPE];
+    memcpy(item + size, MemLock(text), len);
+    MemFree(text);
+    fieldHandles[TEFO_PHONE_TYPE] = 0;
+    DBDirty(item);
+    DBUnlock(item);
+
+    gmb.GMB_totalPhoneNames++;
+    return id;
+}
+
+/*
+ * GetPhoneTypeID: the type ID of the phone type name in
+ * fieldHandles[TEFO_PHONE_TYPE] (PTI_HOME on), 0 if it is not in the
+ * table; if found the block is freed (the name is known)
+ */
+byte
+GetPhoneTypeID(void)
+{
+    const char *name;
+    const byte *item;
+    word id, offset;
+
+    name = MemLock(fieldHandles[TEFO_PHONE_TYPE]);
+    item = DBLockNO(gmb.GMB_phoneTypeBlk);
+    for (id = PTI_HOME; ; id++) {
+	if (id > MAX_TOTAL_PHONE_TYPE_NAMES) {
+	    id = 0;
+	    break;
+	}
+	offset = ItemWord(item, id);
+	if (!offset) {				/* the end of the table */
+	    id = 0;
+	    break;
+	}
+	if (!LocalCmpStringsNoCase((const char *) item + offset, name, 0))
+	    break;
+    }
+    DBUnlock((void *) item);
+    MemUnlock(fieldHandles[TEFO_PHONE_TYPE]);
+    if (id) {
+	MemFree(fieldHandles[TEFO_PHONE_TYPE]);
+	fieldHandles[TEFO_PHONE_TYPE] = 0;
+    }
+    return (byte) id;
+}
+
+/*
+ * InsertPhoneEntry: a new phone entry (the number in
+ * fieldHandles[TEFO_PHONE_NO]) of the type in the current record, at
+ * GMB_curPhoneIndex (a blank one: at the end)
+ */
+void
+InsertPhoneEntry(byte typeId)
+{
+    byte *rec;
+    DB_Record *r;
+    PhoneEntry *pe;
+    word offset, len;
+
+    rec = DBLockNO(curRecord);
+    r = (DB_Record *) rec;
+    if (!gmb.GMB_curPhoneIndex)
+	gmb.GMB_curPhoneIndex = r->DBR_noPhoneNo;
+    r->DBR_noPhoneNo++;
+    offset = SkipPhoneEntries(rec, r->DBR_toPhone, gmb.GMB_curPhoneIndex);
+    DBDirty(rec);
+    DBUnlock(rec);
+
+    len = fieldLengths[TEFO_PHONE_NO];
+    DBInsertAtNO(curRecord, offset, sizeof(PhoneEntry) + len);
+    rec = DBLockNO(curRecord);
+    pe = (PhoneEntry *) (rec + offset);
+    pe->PE_length = len;			/* with the NULL */
+    pe->PE_type = typeId;
+    pe->PE_count = 0;
+    DBDirty(rec);
+    DBUnlock(rec);
+
+    if (len)
+	MoveStringToDatabase(offset + sizeof(PhoneEntry), TEFO_PHONE_NO, len);
+}
+
+/*
+ * DeletePhoneEntry: the phone entry at GMB_curPhoneIndex out of the
+ * current record; if it was of curPhoneType, curPhoneType becomes the
+ * type passed (the new entry's)
+ */
+void
+DeletePhoneEntry(byte typeId)
+{
+    byte *rec;
+    DB_Record *r;
+    PhoneEntry *pe;
+    word offset, size;
+
+    if (!gmb.GMB_curPhoneIndex)
+	return;
+    rec = DBLockNO(curRecord);
+    r = (DB_Record *) rec;
+    if (gmb.GMB_curPhoneIndex == r->DBR_noPhoneNo) {
+	/* not past the last entry */
+	DBUnlock(rec);
+	return;
+    }
+    if (r->DBR_noPhoneNo)
+	r->DBR_noPhoneNo--;
+    /* DBR_phoneDisp no further than the last entry (a signed compare) */
+    if ((sbyte) r->DBR_noPhoneNo <= (sbyte) r->DBR_phoneDisp)
+	r->DBR_phoneDisp = (byte) r->DBR_noPhoneNo ?
+	    (byte) (r->DBR_noPhoneNo - 1) : 0;
+
+    offset = SkipPhoneEntries(rec, r->DBR_toPhone, gmb.GMB_curPhoneIndex);
+    pe = (PhoneEntry *) (rec + offset);
+    if (pe->PE_type == curPhoneType)
+	curPhoneType = typeId;
+    size = sizeof(PhoneEntry) + pe->PE_length;
+    DBDirty(rec);
+    DBUnlock(rec);
+
+    DBDeleteAtNO(curRecord, offset, size);
+}
+
+/*
+ * MemAllocErrBox: the out of memory error box; always TRUE (the carry)
+ */
+Boolean
+MemAllocErrBox(void)
+{
+    (void) DisplayErrorBox(ERROR_NO_MEMORY);
+    return TRUE;
+}
+
+/*
+ * grabIfChanged: the text of the object into the buffer if the user
+ * modified it (then marked not modified); TRUE if so
+ */
+static Boolean
+GrabIfChanged(optr text, char *buffer)
+{
+    if (!@call text::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE())
+	return FALSE;
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(buffer);
+    @send text::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    return TRUE;
+}
+
+/*
+ * SavePhoneStuff: the long distance prefix and the current and assumed
+ * area codes into the map block if modified; TRUE if any was
+ */
+static Boolean
+SavePhoneStuff(void)
+{
+    Boolean modified;
+
+    modified = GrabIfChanged(@PrefixField, gmb.GMB_prefix);
+    modified |= GrabIfChanged(@CurrentAreaCodeField, gmb.GMB_curAreaCode);
+    modified |= GrabIfChanged(@AssumedAreaCodeField,
+			      gmb.GMB_assumedAreaCode);
+    return modified;
+}
+
+/*
+ * RolodexApplyDialOptions: the dialing options applied; the map block
+ * dirty only if the prefix or an area code was modified
+ */
+void
+RolodexApplyDialOptions(void)
+{
+    @send PhoneListOption::MSG_GEN_APPLY();
+    @send DialingOptions::MSG_GEN_APPLY();
+    @send PhoneOptions::MSG_GEN_MAKE_NOT_APPLYABLE();
+
+    if (!SavePhoneStuff())
+	return;
+    MarkMapDirty();
+    @send PrefixField::MSG_GEN_APPLY();
+    @send CurrentAreaCodeField::MSG_GEN_APPLY();
+    @send AssumedAreaCodeField::MSG_GEN_APPLY();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_APPLY_DIAL_OPTIONS
+{
+    (void) oself;
+    (void) message;
+    RolodexApplyDialOptions();
+}

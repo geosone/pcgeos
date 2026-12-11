@@ -1,2 +1,759 @@
-/* dialModem.goc -- after dialModem.asm: not ported yet */
+/*
+ * dialModem.goc -- after dialModem.asm: the modem.  The serial port's
+ * settings from the [modem] category of geos.ini (the modem named by
+ * "modems"), opening and closing the port, dialing (DialUp) and hanging
+ * up (EndPhoneCall, MSG_ROLODEX_END_CALL).
+ *
+ * Port32:
+ *   - geodex.gp imported the serial driver ("driver serial");
+ *     geodex32.gp does not: LoadSerialDriver loads serial.geo
+ *     (GeodeUseDriver, as SerialLoadDriver of the streamc library) the
+ *     first time the user dials; serialHandle stays 0 until then.  Its
+ *     strategy routine (serialDriver) is called as CallSer did, with
+ *     the registers in a DriverRegs (geosdriver.h).
+ *   - offsetInput is an index into inputBuffer (the asm: an offset in
+ *     dgroup), phoneNoBlk the locked phoneHandle (the asm: its segment).
+ *   - TimedOut is a routine timer (TimerRoutineOptr); it gets no handle
+ *     (32 bits) as its data, DialSummons is known.
+ *   - CheckForOK was "if 0", DialPhoneNoGeosToDos DBCS only: no C.
+ */
 @include "geodexInt.goh"
+#include <Internal/serialDrFn.h>
+
+@extern object DialingMsg;
+@extern object InstMsg;
+@extern object DialSummons;
+@extern object DialingOptions;
+@extern object PrefixField;
+@extern object CurrentAreaCodeField;
+@extern object AssumedAreaCodeField;
+@extern chunk DialingText;
+@extern chunk ModemErrorText;
+@extern chunk InstructionText;
+@extern chunk ExtensionString;
+
+/* the modem commands (dialVariable.def) */
+static const char dialCommand[4] = { 'A', 'T', 'D', 'T' };	/* touch */
+static const char dialCommand2[4] = { 'A', 'T', 'D', 'P' };	/* pulse */
+static const char escapeCommand[3] = { '+', '+', '+' };
+static const char hangupCommand[4] = { 'A', 'T', 'H', C_CR };
+static const char resetCommand[4] = { 'A', 'T', 'Z', C_CR };
+
+/* BaudToConst: the baud rate in geos.ini, its constant */
+static const word BaudToConst[][2] = {
+    { 300, SB_300 },
+    { 600, SB_600 },
+    { 1200, SB_1200 },
+    { 2400, SB_2400 },
+    { 4800, SB_4800 },
+    { 9600, SB_9600 },
+    { 19200, SB_19200 }
+};
+
+/* the keys in geos.ini */
+static const char modemString[] = "modem";
+static const char modemKeyString[] = "modems";	/* == string */
+static const char portString[] = "port";	/* com1, com2, com3 */
+static const char toneString[] = "toneDial";	/* boolean */
+static const char baudString[] = "baudRate";	/* 2400, 9600, 19200 */
+static const char handShakeString[] = "handshake"; /* n*, h*, s* */
+static const char parityString[] = "parity";	/* one, none, even, odd */
+static const char wordLenString[] = "wordLength"; /* 5, 6, 7, 8 */
+static const char stopBitsString[] = "stopBits"; /* "", 2 */
+static const char remoteString[] = "stopRemote"; /* "", d* */
+static const char localString[] = "stopLocal";	/* *cts, *dcd, *dsr */
+/* under "stopLocal=" (lower case) */
+static const char ctsString[] = "cts";
+static const char dcdString[] = "dcd";
+static const char dsrString[] = "dsr";
+
+#define INITFILE_DOWNCASE_CHARS	(IFCC_DOWNCASE << IFRF_CHAR_CONVERT_OFFSET)
+#define INITFILE_INTACT_CHARS	(IFCC_INTACT << IFRF_CHAR_CONVERT_OFFSET)
+
+/* the serial driver's strategy routine (CallSer); TRUE: the carry */
+static Boolean
+CallSer(word function, DriverRegs *r)
+{
+    return serialDriver ? serialDriver(function, r) : TRUE;
+}
+
+/* DR_STREAM_WRITE of the bytes to the port, blocking */
+static Boolean
+SerWrite(const void *buf, word count)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_BLOCK;
+    r.DR_bx = serialPort;
+    r.DR_cx = count;
+    r.DR_dsSi = (void *) buf;
+    return CallSer(DR_STREAM_WRITE, &r);
+}
+
+/* DR_STREAM_FLUSH of a side of the port */
+static void
+SerFlush(sword side)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = (word) side;
+    r.DR_bx = serialPort;
+    (void) CallSer(DR_STREAM_FLUSH, &r);
+}
+
+/*
+ * LoadSerialDriver: the serial driver loaded if it is not (geodex.gp's
+ * import); TRUE if there is none
+ */
+Boolean
+LoadSerialDriver(void)
+{
+    GeodeLoadError err;
+    GeodeHandle gh;
+
+    if (serialHandle)
+	return FALSE;
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    gh = GeodeUseDriver("serial.geo", 0, 0, &err);
+    FilePopDir();
+    if (!gh)
+	return TRUE;
+    serialHandle = gh;
+    serialDriver = DriverStrategyOf(GeodeInfoDriver(gh));
+    return FALSE;
+}
+
+/*
+ * InitComUse: the serial variables initialized (RolodexOpenApp)
+ */
+void
+InitComUse(void)
+{
+    lastModified = 0;				/* the time stamp */
+    changeFlag = 0;
+    toneType = (word) -1;			/* touch tone */
+    serialPort = SERIAL_COM1;
+    serialBaud = SB_1200;
+    serialHS = SM_COOKED;
+    serialFlow = SFC_SOFTWARE;
+    serialFormat = (SERIAL_PARITY_NONE << 3) | SERIAL_LENGTH_8;
+    serialModem = SMC_RTS | SMC_DTR;
+    serialModemStatus = SMS_CTS | SMS_DCD | SMS_DSR;
+    portOpen = PORT_NOT_OPEN;
+}
+
+/*
+ * CloseComPort: the port flushed and closed; TRUE on an error
+ */
+Boolean
+CloseComPort(void)
+{
+    DriverRegs r;
+
+    if (!serialHandle || serialPort == NO_PORT ||
+	portOpen == PORT_NOT_OPEN || portOpen == NO_MODEM)
+	return FALSE;
+    SerFlush(STREAM_ROLES_BOTH);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_DISCARD;
+    r.DR_bx = serialPort;
+    portOpen = PORT_NOT_OPEN;
+    return CallSer(DR_STREAM_CLOSE, &r);
+}
+
+/*
+ * CheckInput: the serial driver's data notification (threshold 1): the
+ * character into inputBuffer; taken
+ */
+static word _pascal
+CheckInput(word data, word cxValue, word bpValue)
+{
+    (void) data;
+    (void) bpValue;
+    if (offsetInput < sizeof(inputBuffer))
+	inputBuffer[offsetInput++] = (byte) cxValue;
+    return TRUE;
+}
+
+/*
+ * TimedOut: the dialing timed out: the dialog box down (a routine
+ * timer, interrupt context)
+ */
+static void
+TimedOut(word data, dword tickCount)
+{
+    (void) data;
+    (void) tickCount;
+    @send ,forceQueue DialSummons::MSG_GEN_SET_NOT_USABLE(
+	VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* a string of geos.ini in a locked block (InitFileReadString with a
+ * block), *len its chars; 0 if the key is not there */
+static MemHandle
+ReadIniString(const char *category, const char *key, InitFileReadFlags flags,
+	      word *len)
+{
+    MemHandle block = 0;
+
+    *len = 0;
+    if (InitFileReadStringBlock(category, key, &block, flags, len))
+	return 0;
+    return block;
+}
+
+/* LocalFindChar (repne scasb) for a character among len: cx after it,
+ * non-zero only if found before the last character */
+static word
+FindChar(const char *s, word len, char c)
+{
+    while (len) {
+	len--;
+	if (*s++ == c)
+	    break;
+    }
+    return len;
+}
+
+/*
+ * SearchString2: TRUE if the word (len characters) is in the string
+ */
+static Boolean
+SearchString2(const char *word_, const char *s, word len)
+{
+    for (;;) {
+	if (!LocalCmpStringsNoCase(s, word_, len))
+	    return TRUE;
+	s++;
+	if (!*s)
+	    return FALSE;
+    }
+}
+
+/*
+ * SetSerialPart1: tone dialing, the port, the baud rate, the parity, the
+ * word length and the stop bits of the modem's category
+ */
+static void
+SetSerialPart1(const char *category)
+{
+    Boolean tone;
+    MemHandle block;
+    word len, value, i, port;
+    byte oldFormat = serialFormat, parity;
+    char *s;
+
+    /* touch or pulse tone dialing */
+    if (!InitFileReadBoolean(category, toneString, &tone))
+	toneType = tone ? (word) -1 : 0;
+
+    /* the port number: "comN" */
+    block = ReadIniString(category, portString, 0, &len);
+    if (block) {
+	if (len > 3) {
+	    s = MemLock(block);
+	    port = (word) ((s[3] - '0' - 1) * 2);
+	    if (serialPort != port) {
+		changeFlag |= SSCF_PORT;
+		newPortNum = port;
+	    }
+	}
+	MemFree(block);
+    }
+
+    /* the baud rate */
+    if (!InitFileReadInteger(category, baudString, &value)) {
+	for (i = 0; i < sizeof(BaudToConst) / sizeof(BaudToConst[0]); i++) {
+	    if (BaudToConst[i][0] == value) {
+		if (serialBaud != BaudToConst[i][1]) {
+		    changeFlag |= SSCF_BAUD;
+		    serialBaud = BaudToConst[i][1];
+		}
+		break;
+	    }
+	}
+    }
+
+    /* the parity: the second character of the name */
+    block = ReadIniString(category, parityString, INITFILE_DOWNCASE_CHARS,
+			  &len);
+    if (block) {
+	parity = serialFormat & SF_PARITY;
+	if (len) {
+	    s = MemLock(block);
+	    switch (s[1]) {
+	    case 'o':	parity = SERIAL_PARITY_NONE << 3; break;  /* none */
+	    case 'd':	parity = SERIAL_PARITY_ODD << 3; break;	  /* odd */
+	    case 'v':	parity = SERIAL_PARITY_EVEN << 3; break;  /* even */
+	    case 'n':	parity = SERIAL_PARITY_ONE << 3; break;	  /* one */
+	    default:	parity = SERIAL_PARITY_ZERO << 3; break;
+	    }
+	}
+	MemFree(block);
+	serialFormat = (byte) ((serialFormat & ~SF_PARITY) | parity);
+    }
+
+    /* the word length: 5 => 0, 6 => 1, ... */
+    if (!InitFileReadInteger(category, wordLenString, &value))
+	serialFormat = (byte) ((serialFormat & ~SF_LENGTH) |
+			       ((byte) (value - 5) & SF_LENGTH));
+
+    /* the stop bits: anything but one character, an extra one */
+    block = ReadIniString(category, stopBitsString, INITFILE_INTACT_CHARS,
+			  &len);
+    if (block) {
+	if (len != 1)
+	    serialFormat |= SF_EXTRA_STOP;
+	MemFree(block);
+    }
+
+    if (serialFormat != oldFormat)
+	changeFlag |= SSCF_FORMAT;
+}
+
+/*
+ * SetSerialPart2: the handshake, stop remote and stop local of the
+ * modem's category
+ */
+static void
+SetSerialPart2(const char *category)
+{
+    MemHandle block;
+    word len, flow;
+    byte mode, bits;
+    char *s;
+
+    /* the handshake */
+    block = ReadIniString(category, handShakeString, INITFILE_DOWNCASE_CHARS,
+			  &len);
+    if (!block)
+	return;
+    if (len) {
+	s = MemLock(block);
+	mode = s[0] == 'n' ? SM_RAW : SM_COOKED;	/* "none" */
+	flow = 0;
+	if (FindChar(s, len, 'h'))			/* "hardware" */
+	    flow |= SFC_HARDWARE;
+	if (FindChar(s, len, 's'))			/* "software" */
+	    flow |= SFC_SOFTWARE;
+	serialHS = mode;
+	if (serialFlow != flow) {
+	    changeFlag |= SSCF_FLOW;
+	    serialFlow = flow;
+	}
+    }
+    MemFree(block);
+
+    /* stop remote: "dtr", "rts" or both (two lines) */
+    block = ReadIniString(category, remoteString, INITFILE_DOWNCASE_CHARS,
+			  &len);
+    if (block) {
+	if (len) {
+	    s = MemLock(block);
+	    if (FindChar(s, len, C_CR))
+		bits = SMC_RTS | SMC_DTR;
+	    else if (s[0] == 'd')
+		bits = SMC_DTR;
+	    else
+		bits = SMC_RTS;
+	    serialModem = bits;
+	}
+	MemFree(block);
+    }
+
+    /* stop local: "cts", "dcd", "dsr" */
+    block = ReadIniString(category, localString, INITFILE_DOWNCASE_CHARS,
+			  &len);
+    if (!block)
+	return;
+    if (len) {
+	s = MemLock(block);
+	bits = SMS_CTS | SMS_DCD | SMS_DSR;
+	if (!SearchString2(ctsString, s, 3))
+	    bits &= ~SMS_CTS;
+	if (!SearchString2(dcdString, s, 3))
+	    bits &= ~SMS_DCD;
+	if (!SearchString2(dsrString, s, 3))
+	    bits &= ~SMS_DSR;
+	serialModemStatus = bits;
+    }
+    MemFree(block);
+}
+
+/*
+ * ReadIniFile: the port settings of the modem named in geos.ini; no
+ * modem named: portOpen NO_MODEM
+ */
+static void
+ReadIniFile(void)
+{
+    MemHandle block;
+    word len;
+    char *s, *p;
+
+    block = ReadIniString(modemString, modemKeyString, 0, &len);
+    if (!block || !len) {
+	if (block)
+	    MemFree(block);
+	portOpen = NO_MODEM;
+	return;
+    }
+    /* the first name: up to the end or a carriage return */
+    s = MemLock(block);
+    for (p = s; *p && *p != C_CR; p++)
+	;
+    *p = C_NULL;
+    SetSerialPart1(s);
+    SetSerialPart2(s);
+    MemFree(block);
+    if (portOpen == NO_MODEM)
+	portOpen = PORT_NOT_OPEN;
+}
+
+/*
+ * OpenComPort: the port opened (or kept) and set up as geos.ini says;
+ * TRUE on an error (an error box up)
+ */
+Boolean
+OpenComPort(void)
+{
+    DriverRegs r;
+    dword modified;
+    Boolean error = FALSE;
+
+    /* geos.ini read again if it is modified (or never was) */
+    modified = InitFileGetTimeLastModified();
+    if (modified != lastModified || !modified) {
+	lastModified = modified;
+	ReadIniFile();
+    }
+    if (portOpen == NO_MODEM) {
+	(void) DisplayErrorBox(ERROR_NO_MODEM);
+	error = TRUE;
+	goto exit;
+    }
+
+    if (portOpen == PORT_OPEN) {
+	if (!(changeFlag & SSCF_PORT))
+	    goto checkFormat;
+	(void) CloseComPort();
+	serialPort = newPortNum;
+    } else if (changeFlag & SSCF_PORT)
+	serialPort = newPortNum;
+
+    /* open the port, without blocking if it is in use */
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_OPEN_NO_BLOCK;
+    r.DR_bx = serialPort;
+    r.DR_cx = SERIAL_IN_SIZE;
+    r.DR_dx = SERIAL_OUT_SIZE;
+    if (CallSer(DR_STREAM_OPEN, &r)) {
+	/* in use or another error */
+	(void) DisplayErrorBox(ERROR_PORT_IN_USE);
+	error = TRUE;
+	goto exit;
+    }
+    /* each new character to CheckInput */
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_TYPE_READER |
+	(STREAM_EVENT_DATA << STREAM_TYPE_EVENT_OFFSET) | STREAM_MODE_ROUTINE;
+    r.DR_bx = serialPort;
+    r.DR_farPtr = (void *) CheckInput;
+    (void) CallSer(DR_STREAM_SET_NOTIFY, &r);
+
+checkFormat:
+    if (portOpen != PORT_OPEN ||
+	(changeFlag & (SSCF_BAUD | SSCF_FORMAT | SSCF_FLOW))) {
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = serialFormat | ((word) serialHS << 8);
+	r.DR_bx = serialPort;
+	r.DR_cx = serialBaud;
+	if (CallSer(DR_SERIAL_SET_FORMAT, &r)) {
+	    error = TRUE;
+	    goto exit;
+	}
+	/* DTR and RTS: the serial driver asserts them when it opens */
+	if ((portOpen != PORT_OPEN || (changeFlag & SSCF_FLOW)) &&
+	    (serialFlow & SFC_HARDWARE)) {
+	    memset(&r, 0, sizeof(r));
+	    r.DR_ax = serialFlow;
+	    r.DR_bx = serialPort;
+	    r.DR_cx = serialModem | ((word) serialModemStatus << 8);
+	    (void) CallSer(DR_SERIAL_SET_FLOW_CONTROL, &r);
+	}
+    }
+    portOpen = PORT_OPEN;
+exit:
+    changeFlag = 0;
+    return error;
+}
+
+/* a string of TextResource into a text object (replaced or appended) */
+static void
+SetTextFromChunk(optr text, optr string, Boolean append)
+{
+    const char *s;
+
+    MemLock(OptrToHandle(string));
+    s = LMemDeref(string);
+    if (append)
+	@call text::MSG_VIS_TEXT_APPEND_PTR(s, 0);
+    else
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    MemUnlock(OptrToHandle(string));
+}
+
+/*
+ * PreparePhoneCall: the input flushed; the modem reset if the option
+ * says so; TRUE on an error
+ */
+static Boolean
+PreparePhoneCall(void)
+{
+    SerFlush(STREAM_ROLES_READER);
+    if (!@call DialingOptions::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+	    DOF_RESET))
+	return FALSE;
+    offsetInput = 0;
+    if (SerWrite(resetCommand, sizeof(resetCommand)))
+	return TRUE;
+    TimerSleep(300);				/* for the modem */
+    /* no check for OK - ted 2/21/93 */
+    return FALSE;
+}
+
+/*
+ * DialTheNumber: the dial command and the number to the modem, the
+ * number into the dialog box, the 30 seconds timer started; TRUE on an
+ * error
+ */
+static Boolean
+DialTheNumber(void)
+{
+    inputBuffer[0] = 0;
+    offsetInput = 0;
+    if (SerWrite((sword) toneType < 0 ? dialCommand : dialCommand2,
+		 sizeof(dialCommand)))
+	return TRUE;
+
+    if (phoneFlag & PF_CONFIRM) {
+	/* the number of the confirm box */
+	if (!phoneHandle)
+	    return FALSE;
+	phoneNoBlk = MemLock(phoneHandle);
+    } else
+	GetPhoneNumber();
+
+    if (SerWrite(phoneNoBlk, phoneOffset))
+	return TRUE;
+    @call DialingMsg::MSG_VIS_TEXT_APPEND_PTR(phoneNoBlk, phoneOffset);
+    MemFree(phoneHandle);
+    phoneHandle = 0;
+    phoneNoBlk = NULL;
+
+    SetTextFromChunk(@InstMsg, @InstructionText, FALSE);
+
+    /* the dialog box down in 30 seconds */
+    timerHandle = TimerStart(TIMER_ROUTINE_ONE_SHOT,
+			     TimerRoutineOptr(TimedOut), 1800, 0, 0,
+			     &timerID);
+    return FALSE;
+}
+
+/*
+ * DialUp: the dialog box up and the number dialed (RolodexDial,
+ * RolodexQuickButton); an error into the dialog box
+ */
+void
+DialUp(void)
+{
+    SetTextFromChunk(@DialingMsg, @DialingText, FALSE);
+    ClearTextField(@InstMsg);
+    @send DialSummons::MSG_GEN_SET_USABLE(VUM_NOW);
+    @send DialSummons::MSG_GEN_INTERACTION_INITIATE();
+
+    if (PreparePhoneCall() || DialTheNumber())
+	SetTextFromChunk(@DialingMsg, @ModemErrorText, TRUE);
+}
+
+/*
+ * CheckForNumber: TRUE if the character is not a digit (the carry)
+ */
+static Boolean
+CheckForNumber(char c)
+{
+    return c < '0' || c > '9';
+}
+
+/*
+ * AddOtherNumbers: the text of the block (len characters) appended to
+ * the phone number block; the block freed
+ */
+static void
+AddOtherNumbers(MemHandle text, word len)
+{
+    memcpy(phoneNoBlk + phoneOffset, MemLock(text), len);
+    phoneOffset += len;
+    MemFree(text);
+}
+
+/* the text of an object in a new block, freed and 0 if it is empty */
+static MemHandle
+GetText(optr text, word *len)
+{
+    MemHandle block = GetTextInMemBlockNoFixup(text, len);
+
+    if (!*len && block) {
+	MemFree(block);
+	block = 0;
+    }
+    return block;
+}
+
+/*
+ * CheckIfAssumedSameAsCurrent: TRUE if the assumed area code (the
+ * block) is the current one
+ */
+static Boolean
+CheckIfAssumedSameAsCurrent(MemHandle assumed)
+{
+    MemHandle current;
+    word len;
+    Boolean same;
+
+    current = GetTextInMemBlockNoFixup(@CurrentAreaCodeField, &len);
+    same = !LocalCmpStrings(MemLock(assumed), MemLock(current), 0);
+    MemFree(current);
+    MemUnlock(assumed);
+    return same;
+}
+
+/*
+ * GetAreaCode: the prefix and an area code in front of the number if
+ * it needs them; returns where the number to dial starts in the string
+ */
+static char *
+GetAreaCode(char *number)
+{
+    MemHandle text, prefix;
+    word len, plen, aclen;
+    char *p = number, *start;
+    char c;
+
+    for (;;) {
+	c = *p++;
+	if (!c || !CheckForNumber(c))
+	    goto assumed;			/* no area code */
+	if (c == '+')
+	    return number;			/* international */
+	if (c == '(')
+	    break;				/* the area code */
+    }
+    start = p;
+    do
+	c = *p++;
+    while (c && c != ')');
+    aclen = (word) (p - start - 1);
+
+    /* the area code the same as the current one: dialed without it */
+    text = GetText(@CurrentAreaCodeField, &len);
+    if (!text)
+	return number;
+    if (!LocalCmpStringsNoSpaceCase(start, MemLock(text), aclen)) {
+	MemFree(text);
+	return start + aclen + 1;		/* past the ')' */
+    }
+    /* another one: with the long distance prefix */
+    MemFree(text);
+    prefix = GetText(@PrefixField, &plen);
+    if (prefix)
+	AddOtherNumbers(prefix, plen);
+    return number;
+
+assumed:
+    /* no area code: the assumed one if it is not the current one */
+    text = GetText(@AssumedAreaCodeField, &len);
+    if (!text)
+	return number;
+    if (CheckIfAssumedSameAsCurrent(text)) {
+	MemFree(text);
+	return number;
+    }
+    prefix = GetText(@PrefixField, &plen);
+    if (prefix)
+	AddOtherNumbers(prefix, plen);
+    AddOtherNumbers(text, len);
+    return number;
+}
+
+/*
+ * GetPhoneNumber: the number to dial (fieldHandles[TEFO_PHONE_NO], up
+ * to an extension, with a carriage return) with the prefix and area
+ * code it needs in a new block: phoneHandle, phoneNoBlk (locked),
+ * phoneOffset its bytes
+ */
+void
+GetPhoneNumber(void)
+{
+    const char *ext;
+    char *number, *p;
+    char c;
+    word count;
+
+    phoneHandle = MemAlloc(STANDARD_MEM_BLOCK_SIZE, 0,
+			   HAF_STANDARD_NO_ERR_LOCK);
+    phoneNoBlk = MemDeref(phoneHandle);
+    phoneOffset = 0;
+
+    number = GetAreaCode(MemLock(fieldHandles[TEFO_PHONE_NO]));
+
+    /* up to an "E" or "X": an extension */
+    MemLock(OptrToHandle(@ExtensionString));
+    ext = LMemDeref(@ExtensionString);
+    p = number;
+    do {
+	c = *p++;
+    } while (c != ext[0] && c != ext[1] && c != ext[2] && c != ext[3] && c);
+    MemUnlock(OptrToHandle(@ExtensionString));
+
+    count = (word) (p - number);
+    p[-1] = C_CR;				/* ends with a CR */
+    memcpy(phoneNoBlk + phoneOffset, number, count);
+    phoneOffset += count;
+}
+
+/*
+ * EndPhoneCall: hang up: the escape, hang up and reset commands to the
+ * modem, the port closed (MSG_ROLODEX_END_CALL)
+ */
+void
+EndPhoneCall(void)
+{
+    if (timerHandle) {
+	(void) TimerStop(timerHandle, timerID);
+	timerHandle = 0;
+    }
+
+    offsetInput = 0;
+    if (!SerWrite(escapeCommand, sizeof(escapeCommand))) {
+	TimerSleep(120);			/* command mode */
+	offsetInput = 0;
+	if (!SerWrite(hangupCommand, sizeof(hangupCommand))) {
+	    TimerSleep(60);
+	    /* no check for OK - ted 2/21/93 */
+	    offsetInput = 0;
+	    (void) SerWrite(resetCommand, sizeof(resetCommand));
+	}
+    }
+    (void) CloseComPort();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_END_CALL
+{
+    (void) oself;
+    (void) message;
+    EndPhoneCall();
+}

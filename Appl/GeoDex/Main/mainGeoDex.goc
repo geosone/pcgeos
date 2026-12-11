@@ -1,2 +1,818 @@
-/* mainGeoDex.goc -- after mainGeoDex.asm: not ported yet */
+/*
+ * mainGeoDex.goc -- after mainGeoDex.asm: GeoDex's main commands: the
+ * index field's CR, Previous, Next, New, the notes box, saving the
+ * current record (with the empty index field warning), the letter tab
+ * of the current record (SearchCharSet over the character sets),
+ * comparing the text fields, the Calendar (search requests both ways,
+ * its button following the selection), entries sent by other
+ * applications (MSG_ROLODEX_UPDATE_ENTRY), the dispatch of IACP's
+ * completion messages, BlackBorderClass and RolDocumentControlClass.
+ * The GPC and PZ_PCGEOS parts of the asm (the New Record dialog,
+ * e-mail, the phonetic and zip fields, AddrFieldTextClass) have no C.
+ */
 @include "geodexInt.goh"
+
+@extern object RolodexApp;
+@extern object RolodexPrimary;
+@extern object RolodexSearchControl;
+@extern object NotesBox;
+@extern object QuickDial;
+@extern object LastNameField;
+@extern object AddrField;
+@extern object PhoneNoField;
+@extern object MyLetters;
+@extern object CalendarTrigger;
+@extern chunk LetterTabCharSetTable;
+
+/* the response of the last empty index field warning (the asm's ax
+ * after SaveCurRecord; RolodexNew reads it) */
+static InteractionCommand warningResponse;
+
+/***********************************************************************
+ *		The index field's CR
+ ***********************************************************************/
+
+/*
+ * ModifyIndex: "Last, First" of the index field as "First Last" into
+ * dest (the text after the comma and its blanks, a space, the text up
+ * to the comma); the text unchanged (without leading blanks) if it has
+ * no comma.  Returns the end of dest (not terminated).
+ */
+static char *
+ModifyIndex(const char *src, word length, char *dest)
+{
+    const char *start = src;
+    const char *s = src;
+    char c;
+    word n;
+
+    while ((c = *s++) != 0) {		/* skip leading blanks */
+	if (c == ' ')
+	    continue;
+	start = s - 1;
+	while ((c = *s++) != 0 && c != ',')
+	    ;				/* the last name */
+	if (!c)
+	    break;
+	while ((c = *s++) == ' ')
+	    ;				/* blanks after the comma */
+	if (!c)
+	    break;
+	do {				/* the first name */
+	    *dest++ = c;
+	} while ((c = *s++) != 0);
+	*dest++ = ' ';
+	for (s = start; (c = *s++) != ','; )
+	    *dest++ = c;		/* the last name */
+	return dest;
+    }
+    /* both unchanged: the asm copied the text's length from start */
+    for (n = 0; n < length && start[n]; n++)
+	*dest++ = start[n];
+    return dest;
+}
+
+/*
+ * RolodexHandleCR (MSG_ROLODEX_CR): a CR in the index field of a card
+ * with an empty address field puts the name ("First Last") into the
+ * address field and moves the focus there
+ */
+@extern method GeoDexClass, MSG_ROLODEX_CR
+{
+    MemHandle text, buf;
+    word length;
+    char *dest, *end;
+
+    text = GetTextInMemBlock(FieldOptr(TEFO_ADDR), &length);
+    MemFree(text);
+    if (length)
+	return;
+    text = GetTextInMemBlock(FieldOptr(TEFO_INDEX), &length);
+    if (!length) {
+	MemFree(text);
+	return;
+    }
+    buf = MemAlloc(length + 2, HF_DYNAMIC, HAF_STANDARD_NO_ERR_LOCK);
+    dest = MemDeref(buf);
+    end = ModifyIndex(MemLock(text), length, dest);
+    MemFree(text);
+    *end = 0;
+    DisplayTextFixupDSES(TEFO_ADDR, dest);
+    MemFree(buf);
+    @call AddrField::MSG_META_GRAB_FOCUS_EXCL();	/* MSG_GEN_MAKE_FOCUS */
+    @call AddrField::MSG_META_GRAB_TARGET_EXCL();	/* MSG_GEN_MAKE_TARGET */
+    @call AddrField::MSG_VIS_TEXT_SET_USER_MODIFIED();
+}
+
+/***********************************************************************
+ *		Previous, Next, New, Notes
+ ***********************************************************************/
+
+/*
+ * RolodexPrevious (MSG_ROLODEX_PREVIOUS): the current record saved,
+ * the previous one displayed
+ */
+@extern method GeoDexClass, MSG_ROLODEX_PREVIOUS
+{
+    DBItem record;
+
+    if (SaveCurRecord())
+	return;
+    if (!gmb.GMB_numMainTab) {
+	DisableCopyRecord();
+	recStatus = RSF_EMPTY | RSF_NEW;
+    } else if (recStatus & RSF_WARNING) {
+	recStatus &= ~RSF_WARNING;
+    } else {
+	record = FindPrevious();
+	curRecord = 0;			/* force the redraw */
+	DisplayCurRecord(record);
+	searchFlag &= ~SOF_NEW;
+	UpdateNameList();
+	EnableCopyRecord();
+	recStatus = 0;
+    }
+    DisableUndo();
+}
+
+/*
+ * RolodexNext (MSG_ROLODEX_NEXT): the current record saved, the next
+ * one displayed
+ */
+@extern method GeoDexClass, MSG_ROLODEX_NEXT
+{
+    if (SaveCurRecord())
+	return;
+    if (!gmb.GMB_numMainTab) {
+	DisableCopyRecord();
+	recStatus = RSF_EMPTY | RSF_NEW;
+    } else if (recStatus & RSF_WARNING) {
+	recStatus &= ~RSF_WARNING;
+    } else {
+	DisplayCurRecord(FindNext());
+	searchFlag &= ~SOF_NEW;
+	UpdateNameList();
+	EnableCopyRecord();
+	recStatus = 0;
+    }
+    DisableUndo();
+}
+
+/*
+ * RolodexNew (MSG_ROLODEX_NEW): the current record saved, a blank card
+ * with the focus in the index field.  After the empty index field
+ * warning: blank if the box was ended by the system or cancelled, else
+ * the record stays (a new one is marked UNDO_NEW).
+ */
+@extern method GeoDexClass, MSG_ROLODEX_NEW
+{
+    if (SaveCurRecord())
+	goto quit;
+    if (recStatus & RSF_WARNING) {
+	if (warningResponse != IC_NULL && warningResponse != CANCEL) {
+	    if (!curRecord)
+		undoAction = UNDO_NEW;
+	    goto quit;
+	}
+    } else
+	ClearRecord();
+    FocusSortField();
+    recStatus = RSF_NEW | RSF_EMPTY;
+    gmb.GMB_curPhoneIndex = 1;		/* the phone type is HOME */
+    curRecord = 0;
+    DisableCopyRecord();
+    undoAction = UNDO_NEW;
+    if (displayStatus != CARD_VIEW)
+	SetNewExclusive();		/* deselect the list entry */
+quit:
+    searchFlag &= ~SOF_NEW;
+    DisableUndo();
+}
+
+/*
+ * RolodexNotes (MSG_ROLODEX_NOTES): the notes box made usable and
+ * brought up
+ */
+@extern method GeoDexClass, MSG_ROLODEX_NOTES
+{
+    @send NotesBox::MSG_GEN_SET_USABLE(VUM_NOW);
+    @send NotesBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * RolodexSaveAfterNoteEdit (MSG_ROLODEX_SAVE_AFTER_NOTE_EDIT): the
+ * record saved, the notes box dismissed.  As in the asm the record is
+ * saved from the notes box's thread; the process waits for the user
+ * meanwhile.
+ */
+@extern method NotesDialogClass, MSG_ROLODEX_SAVE_AFTER_NOTE_EDIT
+{
+    (void) pself;
+    (void) SaveCurRecord();
+    (void) @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/***********************************************************************
+ *		Saving the current record
+ ***********************************************************************/
+
+/*
+ * UpdateQuickDialMenu: the quick dial button enabled if the frequency
+ * or history table has an entry
+ */
+static void
+UpdateQuickDialMenu(void)
+{
+    if (gmb.GMB_numFreqTab + gmb.GMB_numHistTab)
+	EnableObject(@QuickDial);
+    else
+	DisableObject(@QuickDial);
+}
+
+/*
+ * HandleWarningBox: the record has an empty index field.  Unless
+ * called by Delete the user is warned (in browse view only told): yes
+ * keeps the record, no (and browse view) deletes it and clears the
+ * card.  warningResponse: the box's response (IC_YES for Delete).
+ * TRUE (the asm's carry): the box was ended by the system, or an error.
+ */
+static Boolean
+HandleWarningBox(void)
+{
+    warningResponse = IC_YES;
+    if (!(recStatus & RSF_DELETE)) {
+	if (displayStatus == BROWSE_VIEW) {
+	    warningResponse = DisplayErrorBox(ERROR_IN_BROWSE_MODE);
+	    goto cancel;
+	}
+	warningResponse = DisplayErrorBox(ERROR_INDEX_FIELD);
+	recStatus |= RSF_WARNING;
+    }
+    if (warningResponse == IC_NULL)
+	return TRUE;
+    if (warningResponse == IC_YES) {
+	DisableUndo();
+	return FALSE;
+    }
+cancel:
+    if (curRecord) {
+	NewDBFree(curRecord);
+	if (!(recStatus & RSF_NEW)) {
+	    if (DeleteQuickDial())
+		return TRUE;
+	    if (UpdateMonikers())
+		return TRUE;
+	    DeleteFromMainTable();
+	}
+	curRecord = 0;
+	DisableUndo();
+    }
+    ClearRecord();
+    recStatus = RSF_NEW | RSF_EMPTY | RSF_WARNING;
+    DisableCopyRecord();
+    return FALSE;
+}
+
+/*
+ * SaveCurRecord: the text fields read in; a modified record updated
+ * (a new one created) and inserted into the main and quick dial tables
+ * (removed first if its index changed); an empty index field brings up
+ * the warning (not when called by FileSave).  TRUE (the asm's carry):
+ * error.  After the warning warningResponse has the response.
+ */
+Boolean
+SaveCurRecord(void)
+{
+    warningResponse = IC_NULL;
+    if (undoItem) {
+	NewDBFree(undoItem);
+	undoItem = 0;
+    }
+    GetRecord(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX);
+    if (!curRecord && (recStatus & RSF_EMPTY))
+	return FALSE;
+    recStatus &= ~RSF_WARNING;
+    if (recStatus & RSF_SORT_EMPTY) {
+	FreeMemChunks(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX);
+	if (recStatus & RSF_FILE_SAVE)
+	    return FALSE;
+	(void) HandleWarningBox();
+	if (recStatus & RSF_SORT_EMPTY)
+	    @call LastNameField::MSG_META_GRAB_FOCUS_EXCL();
+	return FALSE;
+    }
+    if (!CompareRecord(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX)) {
+	if (recStatus & RSF_NEW)
+	    goto insert;
+	if (undoAction >= UNDO_CHANGE)	/* modified through undo */
+	    goto delete;
+	FreeMemChunks(NUM_TEXT_EDIT_FIELDS + 1, TEFO_INDEX);
+	return FALSE;
+    }
+    if (!curRecord) {
+	if (InitRecord(0))
+	    return TRUE;
+	goto insert;
+    }
+    if (UpdateRecord(0))
+	return TRUE;
+    if (recStatus & RSF_NEW)
+	goto insert;
+    if (!(dirtyFields & DFF_INDEX)) {
+	/* the index unchanged: the record stays where it is */
+	UpdateMain();
+	phoneFlag |= PF_SAVE_RECORD;
+	if (DeleteQuickDial())
+	    return TRUE;
+	goto insert2;
+    }
+delete:
+    phoneFlag |= PF_SAVE_RECORD;
+    if (DeleteQuickDial())
+	return TRUE;
+    DeleteFromMainTable();
+insert:
+    InsertRecord();
+insert2:
+    InsertAllQuickViewEntry();
+    if (UpdateMonikers())
+	return TRUE;
+    UpdateQuickDialMenu();
+    phoneFlag &= ~PF_SAVE_RECORD;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		The letter tabs
+ ***********************************************************************/
+
+/*
+ * ChangeCharSet: the tabs of the other set cleared, those of the
+ * current set drawn (the current set changed)
+ */
+static void
+ChangeCharSet(void)
+{
+    @send MyLetters::MSG_LETTERS_CLEAR();
+    @send MyLetters::MSG_DRAW_LETTER_TABS(curCharSet ? 0 : 1, C_WHITE);
+    @send MyLetters::MSG_DRAW_LETTER_TABS(curCharSet, C_RED);
+}
+
+/*
+ * SearchCharSet: the tab of the current character set (table: the
+ * locked LetterTabCharSetTable of TextResource) whose string is the
+ * longest start of curLetter; that string into curLetter and
+ * curLetterLen.  starTabID: the "*" tab of the set (-1: none).
+ * TRUE (the asm's zero flag clear) if found: *index the tab.
+ */
+Boolean
+SearchCharSet(const ChunkHandle *table, byte *index)
+{
+    MemHandle block = OptrToHandle(@LetterTabCharSetTable);
+    const ChunkHandle *letters;
+    const char *tab, *best = NULL;
+    word i, length, bestId = 0;
+    Boolean found = FALSE;
+
+    curLetterLen = 0;
+    starTabID = (word) -1;
+    letters = LMemDerefHandles(block, table[curCharSet]);
+    for (i = 0; i < MAX_NUM_OF_LETTER_TABS; i++) {
+	tab = LMemDerefHandles(block, letters[i]);
+	if (*tab == '*') {
+	    starTabID = i;
+	    curLetterLen = 1;
+	}
+	length = LocalStringLength(tab);
+	if (!LocalCmpStringsNoCase(curLetter, tab, length)) {
+	    found = TRUE;
+	    if (length + 1 > curLetterLen) {
+		curLetterLen = length + 1;	/* with the NULL */
+		best = tab;
+		bestId = i;
+	    }
+	}
+    }
+    if (!found)
+	curLetterLen = 0;
+    *index = 0;
+    if (!curLetterLen || !best)		/* best: the asm had garbage */
+	return FALSE;
+    memcpy(curLetter, best, curLetterLen);
+    *index = (byte) bestId;
+    return TRUE;
+}
+
+/*
+ * SearchCharSetTable: the tab of curLetter: in the current set, else
+ * (with two sets) in the other one, which then is drawn; "*" if in
+ * neither.  Returns the tab.  The asm returned 0 after redrawing a
+ * changed set (ChangeCharSet's cx); the C returns the tab found.
+ */
+static word
+SearchCharSetTable(void)
+{
+    MemHandle block = OptrToHandle(@LetterTabCharSetTable);
+    const ChunkHandle *table;
+    byte index;
+    word id;
+
+    MemLock(block);
+    table = LMemDeref(@LetterTabCharSetTable);
+    if (SearchCharSet(table, &index)) {
+	if (charSetChanged) {
+	    ChangeCharSet();
+	    charSetChanged = 0;
+	}
+	MemUnlock(block);
+	return index;
+    }
+    id = index;
+    if (numCharSet == 1) {
+	curLetter[0] = '*';
+	curLetter[1] = 0;
+	id = starTabID;
+    }
+    /* not in this set: the other one (MAX_LETTER_TAB_SETS is 2) */
+    @send MyLetters::MSG_LETTERS_CLEAR();
+    @send MyLetters::MSG_DRAW_LETTER_TABS(curCharSet, C_WHITE);
+    curCharSet = curCharSet ? 0 : 1;
+    if (SearchCharSet(table, &index))
+	id = index;
+    else {
+	curLetter[0] = '*';
+	curLetter[1] = 0;
+	id = starTabID;
+    }
+    @send MyLetters::MSG_DRAW_LETTER_TABS(curCharSet, C_RED);
+    MemUnlock(block);
+    return id;
+}
+
+/*
+ * UpdateLetterButton: the letters of the index field (sortBuffer, as
+ * their lexical letters) into curLetter, its tab inverted (not when
+ * called by FindLetter)
+ */
+void
+UpdateLetterButton(void)
+{
+    word i;
+    word letter;
+
+    if (!sortBuffer[0])
+	return;
+    for (i = 0; i < MAX_TAB_LETTER_LENGTH - 1 && sortBuffer[i]; i++)
+	curLetter[i] = (char) GetLexicalValue((byte) sortBuffer[i]);
+    curLetter[i] = 0;
+    if (recStatus & RSF_FIND_LETTER)
+	return;
+    @send MyLetters::MSG_LETTERS_CLEAR();
+    letter = SearchCharSetTable();
+    @send MyLetters::MSG_LETTERS_INVERT(gmb.GMB_numMainTab, (byte) letter,
+					0);
+}
+
+/***********************************************************************
+ *		Comparing the text fields
+ ***********************************************************************/
+
+/*
+ * CompareRecord: which of count text fields from fieldIndex (TEFO_*)
+ * the user modified, into dirtyFields (the field count left down to 1
+ * as the bit: the index field of five is DFF_INDEX).  TRUE (the asm's
+ * zero flag clear) if one was.
+ */
+Boolean
+CompareRecord(word count, word fieldIndex)
+{
+    dirtyFields = 0;
+    for (; count; count--, fieldIndex++) {
+	if (@call FieldOptr(fieldIndex)::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE())
+	    dirtyFields |= (DirtyFieldFlags) (1 << count);
+    }
+    return dirtyFields != 0;
+}
+
+/***********************************************************************
+ *		The Calendar
+ ***********************************************************************/
+
+/*
+ * RolodexEnableDisableCalendarButton (RolodexClass,
+ * MSG_META_NOTIFY_WITH_DATA_BLOCK): the Calendar button enabled when
+ * the target's selection can be copied; then the superclass
+ */
+@extern method RolodexClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    NotifySelectStateChange *nssc;
+
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_SELECT_STATE_CHANGE && data) {
+	nssc = MemLock(data);
+	if (nssc->NSSC_clipboardableSelection)
+	    @send CalendarTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send CalendarTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	MemUnlock(data);
+    }
+    @callsuper();
+}
+
+/*
+ * RespondCalendarRequest (MSG_ROLODEX_REQUEST_SEARCH, from Calendar):
+ * not at the introductory level; GeoDex brought to the front, the
+ * current record saved and the text of the block searched for with the
+ * search controller
+ */
+@extern method GeoDexClass, MSG_ROLODEX_REQUEST_SEARCH
+{
+    AppFeaturesInfo info;
+    EventHandle event;
+    const char *text;
+
+    (void) dataLen;
+    info = @call RolodexApp::MSG_GEN_APPLICATION_GET_APP_FEATURES();
+    if (GET_UI_INTERFACE_LEVEL(info) == UIIL_INTRODUCTORY)
+	return;
+    @call RolodexApp::MSG_META_NOTIFY_TASK_SELECTED();
+    @call RolodexApp::MSG_GEN_BRING_TO_TOP();
+    if (displayStatus == DISABLED_VIEW) {
+	(void) DisplayErrorBox(ERROR_NO_DATA_FILE);
+	return;
+    }
+    if (SaveCurRecord())
+	return;
+    DisableUndo();
+    if (!gmb.GMB_numMainTab) {
+	(void) DisplayErrorBox(ERROR_NO_RECORD);
+	return;
+    }
+    if (recStatus & RSF_WARNING)
+	return;
+    searchFlag |= SOF_NEW | SOF_CAL_SEARCH;
+    text = MemLock(dataBlock);
+    event = @record null::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    @send RolodexSearchControl::MSG_GEN_INTERACTION_INITIATE();
+    @send RolodexSearchControl::MSG_SRC_SEND_EVENT_TO_SEARCH_TEXT(event);
+    @call RolodexSearchControl::MSG_SRC_FIND_NEXT();
+    searchFlag &= ~SOF_CAL_SEARCH;
+    MemUnlock(dataBlock);
+}
+
+/* the token of Calendar */
+static const GeodeToken calendarToken = CALENDAR_TOKEN;
+
+/*
+ * CallCalendar: MSG_CALENDAR_REQUEST_SEARCH with the text block sent
+ * to Calendar through IACP (launched if needed, as a desk accessory if
+ * GeoDex is one); the block freed by MSG_META_DEC_BLOCK_REF_COUNT once
+ * every server has it.  TRUE: no connection (the block freed).
+ */
+static Boolean
+CallCalendar(word length, MemHandle block)
+{
+    MemHandle launch;
+    AppLaunchBlock *alb;
+    AppLaunchFlags flags;
+    IACPConnection connection;
+    word servers;
+    EventHandle msg, completion;
+
+    launch = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    flags = @call RolodexApp::MSG_GEN_APPLICATION_GET_LAUNCH_FLAGS() &
+	    ALF_DESK_ACCESSORY;
+    alb = MemLock(launch);
+    alb->ALB_launchFlags |= flags;
+    MemUnlock(launch);
+    connection = IACPConnect((GeodeToken *) &calendarToken,
+			     IACPSM_USER_INTERACTIBLE <<
+			     IACPCF_SERVER_MODE_OFFSET,
+			     launch, NullOptr, &servers);
+    if (connection == IACP_NO_CONNECTION) {
+	MemFree(block);
+	return TRUE;
+    }
+    MemInitRefCount(block, servers);
+    msg = @record null::MSG_CALENDAR_REQUEST_SEARCH(length, block);
+    completion = @record process::MSG_META_DEC_BLOCK_REF_COUNT(0, block);
+    IACPSendMessage(connection, msg, TO_PROCESS, completion, IACPS_CLIENT);
+    IACPShutdown(connection, NullOptr);
+    return FALSE;
+}
+
+/*
+ * RolodexRequestSearch (MSG_ROLODEX_CALL_CALENDAR): the selected text
+ * of the target sent to Calendar to search for; an error box if
+ * Calendar cannot be reached
+ */
+@extern method GeoDexClass, MSG_ROLODEX_CALL_CALENDAR
+{
+    GetTargetParams target;
+    VisTextGetReturnStruct ret;
+
+    @call RolodexPrimary::MSG_META_GET_TARGET_AT_TARGET_LEVEL(&target,
+							       TL_TARGET);
+    if (!target.GTP_target)
+	return;
+    @call target.GTP_target::MSG_VIS_TEXT_GET_SELECTION_BLOCK(&ret, 0);
+    if (CallCalendar(ret.VTGRS_length, (MemHandle) ret.VTGRS_handle))
+	(void) DisplayErrorBox(ERROR_NO_CALENDAR);
+}
+
+/*
+ * RolodexTextEmptyChange (MSG_META_TEXT_EMPTY_STATUS_CHANGED): nothing
+ */
+@extern method GeoDexClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    (void) object;
+    (void) hasTextFlag;
+}
+
+/***********************************************************************
+ *		Entries from other applications
+ ***********************************************************************/
+
+static const char commaSpace[] = ", ";
+
+/*
+ * StoreData: a field's text appended to a text object, as "Last,
+ * First" when it has a space (the last space ends the first name; the
+ * string is changed), the text marked modified
+ */
+static void
+StoreData(optr text, char *data)
+{
+    char *space = strrchr(data, ' ');
+
+    if (space) {
+	*space = 0;
+	@call text::MSG_VIS_TEXT_APPEND_PTR(space + 1, 0);
+	@call text::MSG_VIS_TEXT_APPEND_PTR(commaSpace, 0);
+    }
+    @call text::MSG_VIS_TEXT_APPEND_PTR(data, 0);
+    @call text::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+}
+
+/*
+ * RolodexUpdateEntry (MSG_ROLODEX_UPDATE_ENTRY): a new record from the
+ * fields of the block (RolodexUpdateEntryField, to RUEFT_LAST_FIELD):
+ * the name, the address and the phone numbers (each its phone type);
+ * the e-mail field and unknown ones are skipped.  The block is freed.
+ * The asm sent MSG_ROLODEX_NEW to its own thread, which handles it at
+ * once; the C calls it.
+ */
+@extern method GeoDexClass, MSG_ROLODEX_UPDATE_ENTRY
+{
+    RolodexUpdateEntryField *field;
+    word type;
+
+    @call RolodexApp::MSG_META_NOTIFY_TASK_SELECTED();
+    @call RolodexApp::MSG_GEN_BRING_TO_TOP();
+    if (displayStatus == DISABLED_VIEW) {
+	(void) DisplayErrorBox(ERROR_NO_DATA_FILE);
+	MemFree(dataBlock);
+	return;
+    }
+    if (SaveCurRecord()) {
+	MemFree(dataBlock);
+	return;
+    }
+    DisableUndo();
+    if (recStatus & RSF_WARNING) {
+	MemFree(dataBlock);
+	return;
+    }
+    @call process::MSG_ROLODEX_NEW();
+    field = MemLock(dataBlock);
+    while ((type = field->RUEF_type) != RUEFT_LAST_FIELD) {
+	char *data = (char *) field + RUEF_data;
+
+	switch (type) {
+	case RUEFT_LASTNAME:
+	    StoreData(@LastNameField, data);
+	    break;
+	case RUEFT_ADDRESS:
+	    StoreData(@AddrField, data);
+	    break;
+	case RUEFT_EMAIL:
+	    break;
+	default:
+	    if (type > RUEFT_EMAIL_KEY)
+		break;
+	    /* a phone number: its type (from RUEFT_HOME_PHONE: 1) */
+	    phoneFieldDirty |= GTSF_MODIFIED;
+	    (void) SaveCurPhone();
+	    RolodexPhoneTo(type - (RUEFT_HOME_PHONE - 1));
+	    phoneFieldDirty |= GTSF_MODIFIED;
+	    StoreData(@PhoneNoField, data);
+	    break;
+	}
+	field = (RolodexUpdateEntryField *) (data + field->RUEF_size);
+    }
+    MemFree(dataBlock);
+}
+
+/***********************************************************************
+ *		IACP's completion messages
+ ***********************************************************************/
+
+/*
+ * GeoDexDispatchEvent (MSG_META_DISPATCH_EVENT): the completion message
+ * of CallCalendar (MSG_META_DEC_BLOCK_REF_COUNT) is dispatched later,
+ * through the queue (MSG_ROLODEX_DISPATCH_EVENT); others now
+ */
+@extern method GeoDexClass, MSG_META_DISPATCH_EVENT
+{
+    optr dest;
+
+    if (ObjGetMessageInfo(eventHandle, &dest) ==
+	MSG_META_DEC_BLOCK_REF_COUNT) {
+
+	@send, forceQueue process::MSG_ROLODEX_DISPATCH_EVENT(eventHandle);
+	return;
+    }
+    @callsuper();
+}
+
+/*
+ * RolodexDispatchEvent (MSG_ROLODEX_DISPATCH_EVENT): the event
+ * dispatched by the superclass (the asm passed no MessageFlags: none)
+ */
+@extern method GeoDexClass, MSG_ROLODEX_DISPATCH_EVENT
+{
+    @callsuper oself::GeoDexClass::MSG_META_DISPATCH_EVENT(event, 0);
+}
+
+/***********************************************************************
+ *		BlackBorderClass
+ ***********************************************************************/
+
+#define MINIMUM_BORDER_WIDTH	30	/* minimum black border width */
+#define GREY_BORDER_MARGIN	5	/* margin around the UI drawn grey */
+
+/*
+ * BlackBorderVisDraw (MSG_VIS_DRAW): at the introductory level the
+ * space around the first child is filled black, top and bottom, left
+ * and right, where there is room for borders of at least
+ * MINIMUM_BORDER_WIDTH; then the superclass
+ */
+@extern method BlackBorderClass, MSG_VIS_DRAW
+{
+    optr child;
+    SizeAsDWord size;
+    sword childWidth, childHeight, border;
+    Rectangle bounds;
+
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY) {
+	child = @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	size = @call child::MSG_VIS_GET_SIZE();
+	childWidth = DWORD_WIDTH(size);
+	childHeight = DWORD_HEIGHT(size);
+	@call oself::MSG_VIS_GET_BOUNDS(&bounds);
+	GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+	border = bounds.R_bottom - bounds.R_top - GREY_BORDER_MARGIN * 2 -
+		 childHeight;
+	if (border > 0 && border >= MINIMUM_BORDER_WIDTH * 2 -
+				     GREY_BORDER_MARGIN * 2) {
+	    border >>= 1;
+	    GrFillRect(gstate, bounds.R_left, bounds.R_top, bounds.R_right,
+		       bounds.R_top + border);
+	    GrFillRect(gstate, bounds.R_left, bounds.R_bottom - border,
+		       bounds.R_right, bounds.R_bottom);
+	}
+	border = bounds.R_right - bounds.R_left - GREY_BORDER_MARGIN * 2 -
+		 childWidth;
+	if (border > 0 && border >= MINIMUM_BORDER_WIDTH * 2 -
+				     GREY_BORDER_MARGIN * 2) {
+	    border >>= 1;
+	    GrFillRect(gstate, bounds.R_left, bounds.R_top,
+		       bounds.R_left + border, bounds.R_bottom);
+	    GrFillRect(gstate, bounds.R_right - border, bounds.R_top,
+		       bounds.R_right, bounds.R_bottom);
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		RolDocumentControlClass
+ ***********************************************************************/
+
+/*
+ * RolDocumentControlScanFeatureHints (MSG_GEN_CONTROL_SCAN_FEATURE_HINTS,
+ * EXPORT): the superclass; above the introductory level Export is
+ * always there
+ */
+@extern method RolDocumentControlClass, MSG_GEN_CONTROL_SCAN_FEATURE_HINTS
+{
+    (void) pself;
+    (void) type;
+    @callsuper();
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY)
+	return;
+    info->GCSI_userAdded |= GDCF_EXPORT;
+    info->GCSI_appRequired |= GDCF_EXPORT;
+    info->GCSI_userRemoved &= ~GDCF_EXPORT;
+    info->GCSI_appProhibited &= ~GDCF_EXPORT;
+}

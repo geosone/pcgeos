@@ -1,2 +1,248 @@
-/* miscTitle.goc -- after miscTitle.asm: not ported yet */
+/*
+ * miscTitle.goc -- after miscTitle.asm: TitledGenTriggerClass, a trigger
+ * whose moniker is a gstring of a bitmap (one of the titled bitmaps of
+ * the UI, by picture number and display type) with a title centered
+ * under it (the Previous/Next/New/Notes/Calendar/Dial triggers).
+ *
+ * The moniker: VisMonikerWithGString (Port32's layout, VMWGS_gString)
+ * and the gstring, whose elements are the kernel's packed bytes
+ * (TitledMonikerPrologue: draw/fill bitmap from an optr, set font, draw
+ * text), the title and GR_END_GSTRING.  The optr in the gstring is the
+ * bitmap chunk's relocated optr (the kernel reads it as 8 bytes).
+ */
 @include "geodexInt.goh"
+
+/* the gstring of a titled moniker up to its text (miscTitle.asm's
+ * TitledMonikerPrologue after its TMP_height, the moniker's VMWGS_height) */
+typedef struct GEODEX_PACKED {
+    byte	TMP_drawbitmapOp;	/* GR_{DRAW,FILL}_BITMAP_OPTR */
+    sword	TMP_drawbitmapX;
+    sword	TMP_drawbitmapY;
+    optr	TMP_drawbitmapOptr;
+    byte	TMP_setfontOp;		/* GR_SET_FONT */
+    byte	TMP_setfontPtFrac;
+    word	TMP_setfontPtInt;
+    FontID	TMP_setfontID;
+    byte	TMP_drawtextOp;		/* GR_DRAW_TEXT */
+    sword	TMP_drawtextX;
+    sword	TMP_drawtextY;
+    word	TMP_drawtextLen;	/* the text's bytes follow */
+} TitledMonikerPrologue;
+/* (26 bytes: the optr is the kernel's 8-byte gstring optr) */
+
+/* the bitmaps: Up, Down, New, Note, Calendar, Dial */
+@extern chunk bwUpMoniker;
+@extern chunk bwDownMoniker;
+@extern chunk NewSCMoniker;
+@extern chunk NoteSCMoniker;
+@extern chunk CalendarSCMoniker;
+@extern chunk DialSCMoniker;
+@extern chunk NewSMMoniker;
+@extern chunk NoteSMMoniker;
+@extern chunk CalendarSMMoniker;
+@extern chunk DialSMMoniker;
+@extern chunk NewSCGAMoniker;
+@extern chunk NoteSCGAMoniker;
+@extern chunk CalendarSCGAMoniker;
+@extern object RolodexApp;
+
+#define NUM_TITLED_MONIKERS	6
+
+typedef enum {
+    TMS_EGA,		/* EGA or VGA (and MCGA) */
+    TMS_HGC,		/* monochrome */
+    TMS_CGA
+} TitledMonikerSet;
+
+/* the bitmap of a picture for a display (EGATitledMonikers (also VGA),
+ * HGCTitledMonikers, CGATitledMonikers) */
+static optr
+TitledBitmap(TitledMonikerSet set, word picture)
+{
+    switch (picture) {
+    case 0:
+	return @bwUpMoniker;
+    case 1:
+	return @bwDownMoniker;
+    case 2:
+	return set == TMS_EGA ? @NewSCMoniker :
+	    set == TMS_HGC ? @NewSMMoniker : @NewSCGAMoniker;
+    case 3:
+	return set == TMS_EGA ? @NoteSCMoniker :
+	    set == TMS_HGC ? @NoteSMMoniker : @NoteSCGAMoniker;
+    case 4:
+	return set == TMS_EGA ? @CalendarSCMoniker :
+	    set == TMS_HGC ? @CalendarSMMoniker : @CalendarSCGAMoniker;
+    default:
+	return set == TMS_HGC ? @DialSMMoniker : @DialSCMoniker;
+    }
+}
+
+/* the tables to draw the monikers inside GeoDex's icons */
+static const word MonikerHeightTable[NUM_TITLED_MONIKERS] =
+	{ 24, 24, 30, 33, 39, 36 };
+static const word BitmapWidthTable[NUM_TITLED_MONIKERS] =
+	{ 23, 23, 48, 48, 48, 48 };
+static const word MonikerOffsetTable[NUM_TITLED_MONIKERS] =
+	{ 13, 13, 21, 24, 30, 27 };
+static const word CGAMonikerHeightTable[NUM_TITLED_MONIKERS] =
+	{ 24, 24, 24, 24, 23, 23 };
+static const word CGAMonikerOffsetTable[NUM_TITLED_MONIKERS] =
+	{ 13, 13, 14, 14, 14, 14 };
+
+/* win.def's CGA_DISPLAY_TYPE */
+#define CGA_DISPLAY_TYPE	((DS_TINY << DT_DISP_SIZE_OFFSET) | \
+				 (DAR_VERY_SQUISHED << \
+				  DT_DISP_ASPECT_RATIO_OFFSET) | \
+				 (DC_GRAY_1 << DT_DISP_CLASS_OFFSET))
+
+/***********************************************************************
+ *		GetTitleInfo
+ ***********************************************************************
+ * SYNOPSIS:	Get the size and pixel width of the title and clip it
+ *		(with "...") if it is wider than maxWidth.
+ * RETURN:	the string size with its NULL; *width its pixel width
+ ***********************************************************************/
+static word
+GetTitleInfo(char *str, word maxWidth, FontID font, word pointSize,
+	     word *width)
+{
+    GStateHandle gstate;
+    word	 size, w, dw;
+    char	 *p;
+
+    size = strlen(str) + 1;			/* count the C_NULL */
+    gstate = GrCreateState(0);
+    GrSetFont(gstate, font, MakeWWFixed(pointSize));
+    w = GrTextWidth(gstate, str, 0);		/* trivial reject */
+    if (w > maxWidth) {
+	/* the width of "..." and the chars that fit beside it */
+	w = (word) (GrCharWidth(gstate, '.') >> 16) * 3;
+	size = 0;
+	p = str;
+	do {
+	    size++;
+	    dw = (word) (GrCharWidth(gstate, (byte) *p++) >> 16);
+	    w += dw;
+	} while ((sword) w < (sword) maxWidth);
+	w -= dw;				/* the real width */
+	p--;					/* back one char */
+	strcpy(p, "...");
+	size += 3;
+    }
+    GrDestroyState(gstate);
+    *width = w;
+    return size;
+}
+
+/***********************************************************************
+ *		TitledObjectSetMoniker
+ ***********************************************************************
+ * SYNOPSIS:	Combine the bitmap and the title into the object's moniker.
+ ***********************************************************************/
+static void
+TitledObjectSetMoniker(optr oself, optr bitmap, ChunkHandle titleChunk,
+		       word picture)
+{
+    MemHandle	 block = OptrToHandle(oself);
+    char	 titleStr[TITLE_MAX_LEN + 4];	/* + null + ellipsis */
+    word	 height, bitmapWidth, titleOffset, cgaHeight, cgaOffset;
+    word	 size, width, chunkSize;
+    ChunkHandle	 old, mon;
+    DisplayScheme scheme;
+    VisMonikerWithGString *vm;
+    TitledMonikerPrologue *tmp;
+    byte	 *text;
+
+    height = MonikerHeightTable[picture];
+    titleOffset = MonikerOffsetTable[picture];
+    bitmapWidth = BitmapWidthTable[picture];
+    cgaHeight = CGAMonikerHeightTable[picture];
+    cgaOffset = CGAMonikerOffsetTable[picture];
+
+    /* the title out of its chunk */
+    chunkSize = LMemGetChunkSizeHandles(block, titleChunk);
+    if (chunkSize > TITLE_MAX_LEN + 1) {
+	chunkSize = TITLE_MAX_LEN + 1;
+    }
+    memcpy(titleStr, LMemDerefHandles(block, titleChunk), chunkSize);
+    titleStr[chunkSize] = '\0';
+
+    /* nuke the old moniker */
+    old = @call oself::MSG_GEN_GET_VIS_MONIKER();
+    @call oself::MSG_GEN_USE_VIS_MONIKER(0, VUM_DELAYED_VIA_UI_QUEUE);
+    if (old) {
+	LMemFreeHandles(block, old);
+    }
+
+    /* clip the title if necessary */
+    size = GetTitleInfo(titleStr, TITLED_MONIKER_WIDTH,
+			TITLED_MONIKER_TITLE_FONT, TITLED_MONIKER_TITLE_SIZE,
+			&width);
+
+    /* the moniker chunk, saved to the state file */
+    mon = LMemAlloc(block, VMWGS_gString + sizeof(TitledMonikerPrologue) +
+			   size + sizeof(OpEndGString));
+    ObjSetFlags(ConstructOptr(block, mon), OCF_DIRTY, 0);
+
+    @call RolodexApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+
+    vm = LMemDerefHandles(block, mon);
+    vm->VMWGS_common.VM_width = TITLED_MONIKER_WIDTH;
+    vm->VMWGS_height = height;
+    tmp = (TitledMonikerPrologue *) ((byte *) vm + VMWGS_gString);
+    tmp->TMP_drawtextY = titleOffset;
+    if (scheme.DS_displayType == CGA_DISPLAY_TYPE) {
+	tmp->TMP_drawtextY = cgaOffset;
+	vm->VMWGS_height = cgaHeight;
+    }
+    vm->VMWGS_common.VM_type = VMLET_GSTRING |
+	(DAR_NORMAL << VMLET_GS_ASPECT_RATIO_OFFSET) |
+	(DC_GRAY_1 << VMLET_GS_COLOR_OFFSET);
+    /* the Next and Previous bitmaps are filled, the others drawn */
+    tmp->TMP_drawbitmapOp = picture < 2 ? GR_FILL_BITMAP_OPTR :
+	GR_DRAW_BITMAP_OPTR;
+    tmp->TMP_drawbitmapX = (TITLED_MONIKER_WIDTH - bitmapWidth) / 2;
+    tmp->TMP_drawbitmapY = TITLED_MONIKER_BITMAP_OFFSET;
+    tmp->TMP_drawbitmapOptr = bitmap;
+    tmp->TMP_setfontOp = GR_SET_FONT;
+    tmp->TMP_setfontPtFrac = 0;
+    tmp->TMP_setfontPtInt = TITLED_MONIKER_TITLE_SIZE;
+    tmp->TMP_setfontID = TITLED_MONIKER_TITLE_FONT;
+    tmp->TMP_drawtextX = (word) (TITLED_MONIKER_WIDTH - width) >> 1;
+    tmp->TMP_drawtextOp = GR_DRAW_TEXT;
+    tmp->TMP_drawtextLen = size;		/* (with its NULL, as the asm) */
+    text = (byte *) (tmp + 1);
+    memcpy(text, titleStr, size);
+    text[size] = GR_END_GSTRING;
+
+    @call oself::MSG_GEN_USE_VIS_MONIKER(mon, VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *		MSG_SPEC_BUILD for TitledGenTriggerClass
+ ***********************************************************************
+ * SYNOPSIS:	Create the titled moniker (DoSpecBuildCommon: the bitmap
+ *		set by the display type), then the superclass's build.
+ ***********************************************************************/
+@extern method TitledGenTriggerClass, MSG_SPEC_BUILD
+{
+    ChunkHandle	   title = pself->TGTI_title;
+    word	   picture = pself->TGTI_pictureNumber;
+    DisplayScheme  scheme;
+    TitledMonikerSet set;
+    byte	   aspect;
+
+    EC_ERROR_IF(picture >= NUM_TITLED_MONIKERS, BAD_PICTURE_NUMBER);
+    @call RolodexApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+    aspect = scheme.DS_displayType & DT_DISP_ASPECT_RATIO;
+    if (aspect == (DAR_VERY_SQUISHED << DT_DISP_ASPECT_RATIO_OFFSET)) {
+	set = TMS_CGA;
+    } else if ((scheme.DS_displayType & DT_DISP_CLASS) == DC_GRAY_1) {
+	set = TMS_HGC;				/* VGA, EGA or HGC: mono */
+    } else {
+	set = TMS_EGA;
+    }
+    TitledObjectSetMoniker(oself, TitledBitmap(set, picture), title, picture);
+    @callsuper();
+}

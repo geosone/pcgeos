@@ -1,0 +1,278 @@
+/*
+ * dextest.goc -- the driver of the app.geodex test
+ * (Port32/Tests/Appl/test_geodex.c): a process of its own that sends
+ * GeoDex's objects (Appl/GeoDex, the application of "[ui]
+ * execOnStartup") what the user would, as sbtest.goc does the
+ * Scrapbook's.  GeoDex's objects are found by their resource and chunk
+ * (geodex32_res.h and geodex32_objs.h of its build directory); its
+ * document's records are read from the document's map item
+ * (GeodexMapBlock) and main table.  The checks made here count in
+ * dxtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "geodexInt.goh"
+#include "geodex32_res.h"
+#include "geodex32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	DXTS_process;
+    word	DXTS_attached;
+    word	DXTS_checks, DXTS_fails, DXTS_failLine;
+    word	DXTS_failLines[32];
+    word	DXTS_vals[16];		/* of the last step, to print */
+    char	DXTS_text[64];		/* of the last step, to print */
+} DXTState;
+
+DXTState dxtState;
+
+#define CHECK(c) \
+    do { dxtState.DXTS_checks++; if (!(c)) { \
+	if (dxtState.DXTS_fails < 32) \
+	    dxtState.DXTS_failLines[dxtState.DXTS_fails] = __LINE__; \
+	dxtState.DXTS_fails++; \
+	if (!dxtState.DXTS_failLine) dxtState.DXTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(dxtState.DXTS_vals[i] = (word) (v))
+
+@class DXTProcessClass, GenProcessClass;
+    @message void MSG_DXT_STEP(word step);
+@endc
+@classdecl DXTProcessClass, neverSaved;
+
+/* GeoDex's geode */
+static GeodeHandle dex;
+
+/* an object of GeoDex's by its name in its .ui files */
+#define DX(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(dex, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method DXTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    dxtState.DXTS_process = GeodeGetProcessHandle();
+    dxtState.DXTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call DX(RolAppDocControl)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call DX(RolAppDocControl)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* the document's file (0: none) */
+static VMFileHandle DocFile(void)
+{
+    optr doc = Doc();
+    VMFileHandle fh;
+
+    if (!doc)
+	return 0;
+    (void) ObjLockObjBlock(OptrToHandle(doc));
+    fh = ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_fileHandle;
+    MemUnlock(OptrToHandle(doc));
+    return fh;
+}
+
+/* the document's map item (FALSE: none) */
+static Boolean Map(GeodexMapBlock *gm)
+{
+    VMFileHandle fh = DocFile();
+    GeodexMapBlock *p;
+
+    if (!fh || !DBGetMap(fh))
+	return FALSE;
+    p = DBLockMap(fh);
+    *gm = *p;
+    DBUnlock(p);
+    return TRUE;
+}
+
+/* the number of records: the name list's (GeoDex keeps its map in
+ * memory until the document is saved) */
+static word NumRecords(void)
+{
+    return @call DX(SearchList)::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS();
+}
+
+/* GeoDex's process */
+#define PROCESS		ConstructOptr(dex, 0)
+
+/* GeoDex's queues worked off: its UI thread (the application object),
+ * and its process thread (the document group) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call DX(RolodexApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call DX(RolAppDocControl)::MSG_GEN_COUNT_CHILDREN();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the text of a text object in dxtState.DXTS_text */
+static word TextOf(optr text)
+{
+    dxtState.DXTS_text[0] = 0;
+    return @call text::MSG_VIS_TEXT_GET_ALL_PTR(dxtState.DXTS_text);
+}
+
+/* typed into a field: the text, modified, the process told (as the text
+ * object does when the user types) */
+static void SetText(optr text, const char *s)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    @call text::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+    @send PROCESS::MSG_META_TEXT_USER_MODIFIED(text);
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method DXTProcessClass, MSG_DXT_STEP
+{
+    GeodexMapBlock gm;
+
+    memset(dxtState.DXTS_vals, 0, sizeof(dxtState.DXTS_vals));
+    if (!dex)
+	dex = GeodeFind("geodex  ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen, a document open with its map */
+	VAL(0, Realized(DX(RolodexPrimary)));
+	VAL(1, @call DX(RolAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, Map(&gm));
+	VAL(3, NumRecords());
+	VAL(4, Realized(DX(LastNameField)));
+	VAL(5, Realized(DX(MyLetters)));
+	if (step == 1 && dxtState.DXTS_vals[2]) {
+	    CHECK(gm.GMB_totalPhoneNames >= NUM_DEFAULT_PHONE_TYPES);
+	}
+	break;
+    case 2:
+	/* a record typed: name, address; New saves it */
+	SetText(DX(LastNameField), "Miller, Anne");
+	SetText(DX(AddrField), "1 Main Street\rSpringfield");
+	@send PROCESS::MSG_ROLODEX_NEW();
+	break;
+    case 3:
+	/* New done on the process thread first */
+	Sync();
+	VAL(0, NumRecords());
+	VAL(2, TextOf(DX(LastNameField)));	/* cleared for the new one */
+	break;
+    case 4:
+	/* a second record, sorted before the first */
+	SetText(DX(LastNameField), "Adams, Bob");
+	SetText(DX(AddrField), "2 Oak Road");
+	@send PROCESS::MSG_ROLODEX_NEW();
+	break;
+    case 5:
+	Sync();
+	VAL(1, TextOf(DX(LastNameField)));
+	VAL(0, NumRecords());
+	break;
+    case 6:
+	/* Previous: a record shown */
+	@send PROCESS::MSG_ROLODEX_PREVIOUS();
+	break;
+    case 7:
+	Sync();
+	VAL(0, TextOf(DX(LastNameField)));
+	/* the last of the sorted records */
+	VAL(1, !strcmp(dxtState.DXTS_text, "Miller, Anne"));
+	break;
+    case 8:
+	/* Next */
+	@send PROCESS::MSG_ROLODEX_NEXT();
+	break;
+    case 9:
+	Sync();
+	VAL(0, TextOf(DX(LastNameField)));
+	/* round to the first */
+	VAL(1, !strcmp(dxtState.DXTS_text, "Adams, Bob"));
+	break;
+    case 10:
+	/* View > Both: the card and the name list */
+	@send PROCESS::MSG_ROLODEX_CHANGE_VIEW(BOTH_VIEW, 1, 0);
+	break;
+    case 11:
+	VAL(0, Realized(DX(SearchList)));
+	VAL(1, NumRecords());
+	VAL(2, @call DX(SearchList)::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	break;
+    case 12: {
+	/* saved and closed: no document */
+	optr doc = Doc();
+
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE());
+	Sync();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(dxtState.DXTS_vals[1] & GDA_DIRTY));
+	VAL(2, @call doc::MSG_GEN_DOCUMENT_CLOSE(0));
+	CHECK(dxtState.DXTS_vals[2] == DQS_OK);
+	Sync();
+	VAL(3, @call DX(RolAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(dxtState.DXTS_vals[3] == 0);
+	break;
+    }
+    case 13: {
+	/* opened again: DOCUMENT\My Contacts */
+	DocumentCommonParams p;
+	optr doc;
+
+	memset(&p, 0, sizeof(p));
+	p.DCP_diskHandle = SP_DOCUMENT;
+	strcpy(p.DCP_name, "My Contacts");
+	doc = @call DX(RolAppDocControl)::MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	break;
+    }
+    case 14:
+	/* (polled) the saved map: two records; the list, the card */
+	VAL(0, Map(&gm) ? gm.GMB_numMainTab : 0xffff);
+	VAL(1, NumRecords());
+	VAL(2, TextOf(DX(LastNameField)));
+	break;
+    case 20:
+	/* quit (File > Exit) */
+	@send DX(RolodexApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void DXTStep(word step)
+{
+    @call ConstructOptr(dxtState.DXTS_process, 0)::MSG_DXT_STEP(step);
+}

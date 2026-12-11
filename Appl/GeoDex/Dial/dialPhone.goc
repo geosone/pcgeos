@@ -1,2 +1,696 @@
-/* dialPhone.goc -- after dialPhone.asm: not ported yet */
+/*
+ * dialPhone.goc -- after dialPhone.asm: the phone type name table
+ * (CreatePhoneTypeTable), dialing from the card (RolodexDial,
+ * MSG_ROLODEX_AUTO_DIAL), the phone number list box
+ * (MSG_ROLODEX_DIAL_FROM_PHONE_LIST), the confirm box
+ * (MSG_ROLODEX_DIAL_CUR_NUMBER) and the phone fields' arrows
+ * (MSG_ROLODEX_PHONE_UP, MSG_ROLODEX_PHONE_DOWN, RolodexPhoneTo).
+ *
+ * A record (DB_Record) is walked by offsets from its start; the phone
+ * entries begin at DBR_toPhone, each a PhoneEntry and its number
+ * (PE_length bytes with the NULL).  The phone type name item: word 0
+ * PEI_size, word i the offset of type ID i's name (dialUtils.goc).
+ */
 @include "geodexInt.goh"
+
+@extern object DialingOptions;
+@extern object PhoneListOption;
+@extern object ConfirmEditBox;
+@extern object ConfirmBox;
+@extern object PhoneNumberListBox;
+@extern object NameDisplay;
+@extern object ScrollUpTrigger;
+@extern object ScrollDownTrigger;
+@extern object PhoneNumberListOne;
+@extern object PhoneNumberListTwo;
+@extern object PhoneNumberListThree;
+@extern object PhoneNumberListFour;
+@extern object PhoneNumberListFive;
+@extern object PhoneNumberListSix;
+@extern object PhoneNumberListSeven;
+@extern object PhoneNameOne;
+@extern object PhoneNameTwo;
+@extern object PhoneNameThree;
+@extern object PhoneNameFour;
+@extern object PhoneNameFive;
+@extern object PhoneNameSix;
+@extern object PhoneNameSeven;
+@extern object PhoneNumberOne;
+@extern object PhoneNumberTwo;
+@extern object PhoneNumberThree;
+@extern object PhoneNumberFour;
+@extern object PhoneNumberFive;
+@extern object PhoneNumberSix;
+@extern object PhoneNumberSeven;
+@extern chunk PhoneHomeString;
+@extern chunk PhoneWorkString;
+@extern chunk PhoneCarString;
+@extern chunk PhoneFaxString;
+@extern chunk PhonePagerString;
+@extern chunk EmailString;
+
+/* the rows of the phone number list box (WindowResource) */
+#define NUM_PHONE_LIST_ROWS	(MAX_PHONE_NO_RECORD - 1)
+
+/* PhoneTable: a row */
+static optr
+PhoneListRow(word row)
+{
+    switch (row) {
+    case 0:	return @PhoneNumberListOne;
+    case 1:	return @PhoneNumberListTwo;
+    case 2:	return @PhoneNumberListThree;
+    case 3:	return @PhoneNumberListFour;
+    case 4:	return @PhoneNumberListFive;
+    case 5:	return @PhoneNumberListSix;
+    default:	return @PhoneNumberListSeven;
+    }
+}
+
+/* PhoneNameTable: a row's phone type name trigger */
+static optr
+PhoneListName(word row)
+{
+    switch (row) {
+    case 0:	return @PhoneNameOne;
+    case 1:	return @PhoneNameTwo;
+    case 2:	return @PhoneNameThree;
+    case 3:	return @PhoneNameFour;
+    case 4:	return @PhoneNameFive;
+    case 5:	return @PhoneNameSix;
+    default:	return @PhoneNameSeven;
+    }
+}
+
+/* PhoneNoTable: a row's phone number */
+static optr
+PhoneListNumber(word row)
+{
+    switch (row) {
+    case 0:	return @PhoneNumberOne;
+    case 1:	return @PhoneNumberTwo;
+    case 2:	return @PhoneNumberThree;
+    case 3:	return @PhoneNumberFour;
+    case 4:	return @PhoneNumberFive;
+    case 5:	return @PhoneNumberSix;
+    default:	return @PhoneNumberSeven;
+    }
+}
+
+/* a word of a DB item (packed, DOS16 layout) */
+static word
+ItemWord(const byte *item, word index)
+{
+    word w;
+
+    memcpy(&w, item + index * sizeof(word), sizeof(word));
+    return w;
+}
+
+static void
+SetItemWord(byte *item, word index, word value)
+{
+    memcpy(item + index * sizeof(word), &value, sizeof(word));
+}
+
+/* the phone entry after "count" entries from the first one */
+static word
+SkipPhoneEntries(const byte *rec, word offset, word count)
+{
+    while (count--)
+	offset += sizeof(PhoneEntry) +
+	    ((const PhoneEntry *) (rec + offset))->PE_length;
+    return offset;
+}
+
+/*
+ * CreatePhoneTypeTable: the phone type name item: the default names,
+ * the rest of the offsets 0 (FileInitialize)
+ */
+void
+CreatePhoneTypeTable(void)
+{
+    optr names[6];
+    word i, size, offset;
+    byte *item;
+    MemHandle strings;
+
+    names[0] = @PhoneHomeString;
+    names[1] = @PhoneWorkString;
+    names[2] = @PhoneCarString;
+    names[3] = @PhoneFaxString;
+    names[4] = @PhonePagerString;
+    names[5] = @EmailString;
+
+    strings = OptrToHandle(names[0]);
+    MemLock(strings);
+    size = sizeof(PhoneTypeNameItem) + sizeof(word);
+    for (i = 0; i < 6; i++)
+	size += LocalStringSize(LMemDeref(names[i])) + 1;
+
+    gmb.GMB_phoneTypeBlk = DBAllocNO(size);
+    item = DBLockNO(gmb.GMB_phoneTypeBlk);
+    memset(item, 0, size);
+    SetItemWord(item, 0, size);			/* PEI_size */
+    /* the first name (type ID 1, PTI_BLANK) is empty */
+    offset = PEI_stringHeap;
+    SetItemWord(item, 1, offset);
+    offset += sizeof(word);			/* a word cleared */
+    for (i = 0; i < 6; i++) {
+	const char *s = LMemDeref(names[i]);
+	word n = LocalStringSize(s) + 1;
+
+	SetItemWord(item, (word) (i + 2), offset);
+	memcpy(item + offset, s, n);
+	offset += n;
+    }
+    DBDirty(item);
+    DBUnlock(item);
+    MemUnlock(strings);
+
+    gmb.GMB_totalPhoneNames = INDEX_TO_STORE_FIRST_ADDED_PHONE_TYPE;
+    gmb.GMB_curPhoneIndex = 1;			/* HOME first */
+    MarkMapDirty();
+}
+
+/*
+ * CopyPhoneNumberIntoMemBlock: the number (len bytes) into a new block,
+ * fieldHandles[TEFO_PHONE_NO]
+ */
+static void
+CopyPhoneNumberIntoMemBlock(const byte *number, word len)
+{
+    MemHandle block;
+
+    block = MemAlloc(len, 0, HAF_STANDARD_NO_ERR_LOCK);
+    fieldHandles[TEFO_PHONE_NO] = block;
+    memcpy(MemDeref(block), number, len);
+    MemUnlock(block);
+}
+
+/*
+ * InitiateConfirmBox: the number dialed, or put into the confirm box
+ * first if the option says so.  rec: the locked current record, the
+ * number's PhoneEntry at offset (unlocked here); NULL for a blank
+ * record (fieldHandles[TEFO_PHONE_NO] locked, unlocked here)
+ */
+static void
+InitiateConfirmBox(byte *rec, word offset, word len)
+{
+    if (curRecord && rec) {
+	fieldLengths[TEFO_PHONE_NO] = len;
+	CopyPhoneNumberIntoMemBlock(rec + offset + sizeof(PhoneEntry), len);
+	DBUnlock(rec);
+    } else
+	MemUnlock(fieldHandles[TEFO_PHONE_NO]);
+
+    if (!(phoneFlag & PF_CONFIRM)) {
+	RolodexDialCurrentNumber();
+	return;
+    }
+    /* with a prefix and area code if needed, the CR a NULL */
+    GetPhoneNumber();
+    phoneNoBlk[phoneOffset - 1] = C_NULL;
+    @call ConfirmEditBox::MSG_VIS_TEXT_REPLACE_ALL_PTR(phoneNoBlk, 0);
+    /* the box has the number (the asm kept the block) */
+    MemFree(phoneHandle);
+    phoneHandle = 0;
+    phoneNoBlk = NULL;
+    @send ConfirmBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * UpdatePhoneEntryInRecord: the current record updated if the phone
+ * number was changed; TRUE on an error
+ */
+static Boolean
+UpdatePhoneEntryInRecord(void)
+{
+    GetRecord(1, TEFO_PHONE_NO);
+    if (recStatus & RSF_PHONE_NO_EMPTY)
+	return FALSE;
+    if (recStatus & RSF_NEW) {
+	/* a new record: its phone part */
+	phoneFieldDirty = 0;
+	if (SaveCurPhone())
+	    return FALSE;
+    } else if (SaveCurRecord())
+	goto error;
+    /* the index field left blank: the warning was up */
+    if (!(recStatus & RSF_WARNING))
+	return FALSE;
+    recStatus &= ~RSF_WARNING;
+error:
+    if (fieldHandles[TEFO_PHONE_NO]) {
+	MemFree(fieldHandles[TEFO_PHONE_NO]);
+	fieldHandles[TEFO_PHONE_NO] = 0;
+    }
+    return TRUE;
+}
+
+/*
+ * CheckForNoPhoneEntry: TRUE if the current record has no number to
+ * dial (an error box up if it is not blank)
+ */
+static Boolean
+CheckForNoPhoneEntry(void)
+{
+    byte *rec;
+    word n, offset;
+
+    if (!curRecord)
+	return TRUE;
+    rec = DBLockNO(curRecord);
+    offset = ((DB_Record *) rec)->DBR_toPhone;
+    for (n = ((DB_Record *) rec)->DBR_noPhoneNo; n; n--) {
+	if (((PhoneEntry *) (rec + offset))->PE_length) {
+	    DBUnlock(rec);
+	    return FALSE;
+	}
+	offset += sizeof(PhoneEntry);
+    }
+    DBUnlock(rec);
+    (void) DisplayErrorBox(ERROR_NO_PHONE_ENTRY);
+    return TRUE;
+}
+
+/*
+ * MakePhoneListBoxObjectsNotUsable: all rows of the list box not usable
+ */
+static void
+MakePhoneListBoxObjectsNotUsable(void)
+{
+    word row;
+
+    for (row = 0; row < NUM_PHONE_LIST_ROWS; row++)
+	@send PhoneListRow(row)::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+/*
+ * AddIndexFieldToPhoneListBox: the index field into the list box
+ */
+static void
+AddIndexFieldToPhoneListBox(void)
+{
+    byte *rec = DBLockNO(curRecord);
+
+    @call NameDisplay::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	(const char *) rec + sizeof(DB_Record), 0);
+    DBUnlock(rec);
+}
+
+/*
+ * DrawPhoneMonikers: the phone type name (padded to ten characters)
+ * as the moniker of the row's trigger
+ */
+static void
+DrawPhoneMonikers(byte typeId, word row)
+{
+    char buf[PHONE_MONIKER_SIZE + 1];
+    const byte *item;
+    const char *name;
+    word len;
+
+    item = DBLockNO(gmb.GMB_phoneTypeBlk);
+    name = (const char *) item + ItemWord(item, typeId ? typeId : 1);
+    len = LocalStringSize(name);
+    if (len > PHONE_MONIKER_SIZE)
+	len = PHONE_MONIKER_SIZE;
+    memset(buf, ' ', 10);
+    buf[10] = C_NULL;
+    memcpy(buf, name, len);
+    if (len >= 10)
+	buf[len] = C_NULL;
+    (void) @call PhoneListName(row)::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(buf,
+							       VUM_MANUAL);
+    DBUnlock((void *) item);
+}
+
+/*
+ * DisplayPhoneList: the phone number list box up with the numbers of
+ * the current record
+ */
+static void
+DisplayPhoneList(void)
+{
+    byte *rec;
+    PhoneEntry *pe;
+    word n, offset, row = 0, len;
+    byte type;
+
+    if (UpdatePhoneEntryInRecord())
+	return;
+    if (CheckForNoPhoneEntry())
+	return;
+    MakePhoneListBoxObjectsNotUsable();
+    AddIndexFieldToPhoneListBox();
+
+    rec = DBLockNO(curRecord);
+    offset = ((DB_Record *) rec)->DBR_toPhone;
+    for (n = ((DB_Record *) rec)->DBR_noPhoneNo; n; n--) {
+	pe = (PhoneEntry *) (rec + offset);
+	if (pe->PE_length && row < NUM_PHONE_LIST_ROWS) {
+	    @send PhoneListRow(row)::MSG_GEN_SET_USABLE(VUM_NOW);
+	    /* AddPhoneNumberToPhoneListBox */
+	    @call PhoneListNumber(row)::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+		(const char *) pe + sizeof(PhoneEntry), 0);
+	    type = pe->PE_type;
+	    len = pe->PE_length;
+	    DBUnlock(rec);
+	    DrawPhoneMonikers(type, row);
+	    rec = DBLockNO(curRecord);
+	    offset += len;
+	    row++;
+	} else
+	    offset += pe->PE_length;
+	offset += sizeof(PhoneEntry);
+    }
+    DBUnlock(rec);
+
+    @send PhoneNumberListBox::MSG_GEN_SET_USABLE(VUM_NOW);
+    @send PhoneNumberListBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * RolodexDial: the "Dial" button (MSG_ROLODEX_AUTO_DIAL): the number
+ * shown dialed, or the phone number list box up
+ */
+void
+RolodexDial(void)
+{
+    byte *rec;
+    word offset;
+
+    if (LoadSerialDriver()) {
+	(void) DisplayErrorBox(ERROR_NO_SERIAL_DRIVER);
+	return;
+    }
+    phoneFlag &= ~PF_CONFIRM;
+    if (@call DialingOptions::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+	    DOF_CONFIRM))
+	phoneFlag |= PF_CONFIRM;
+
+    /* the phone list option (0): the list box, unless a blank record */
+    if (!@call PhoneListOption::MSG_GEN_ITEM_GROUP_GET_SELECTION() &&
+	curRecord) {
+	DisplayPhoneList();
+	return;
+    }
+
+    if (UpdatePhoneEntryInRecord())
+	return;
+    if (recStatus & RSF_PHONE_NO_EMPTY)
+	return;
+    if (!curRecord) {
+	/* a blank record: the number of the field */
+	if (!fieldHandles[TEFO_PHONE_NO])
+	    return;
+	(void) MemLock(fieldHandles[TEFO_PHONE_NO]);
+	InitiateConfirmBox(NULL, 0, fieldLengths[TEFO_PHONE_NO]);
+	return;
+    }
+    rec = DBLockNO(curRecord);
+    offset = SkipPhoneEntries(rec, ((DB_Record *) rec)->DBR_toPhone,
+			      gmb.GMB_curPhoneIndex);
+    InitiateConfirmBox(rec, offset,
+		       ((PhoneEntry *) (rec + offset))->PE_length);
+}
+
+/*
+ * RolodexDialFromPhoneList: a number of the phone number list box
+ * (MSG_ROLODEX_DIAL_FROM_PHONE_LIST): "which" counts the entries with
+ * a number
+ */
+void
+RolodexDialFromPhoneList(word which)
+{
+    byte *rec;
+    PhoneEntry *pe;
+    word offset, n;
+
+    rec = DBLockNO(curRecord);
+    offset = ((DB_Record *) rec)->DBR_toPhone;
+    for (n = ((DB_Record *) rec)->DBR_noPhoneNo; n > 1; n--) {
+	pe = (PhoneEntry *) (rec + offset);
+	if (pe->PE_length) {
+	    if (!which)
+		break;
+	    which--;
+	}
+	offset += sizeof(PhoneEntry) + pe->PE_length;
+    }
+    InitiateConfirmBox(rec, offset,
+		       ((PhoneEntry *) (rec + offset))->PE_length);
+}
+
+/*
+ * RolodexDialCurrentNumber: the number in fieldHandles[TEFO_PHONE_NO]
+ * dialed, or the one of the confirm box (MSG_ROLODEX_DIAL_CUR_NUMBER);
+ * the call counted in the quick dial tables
+ */
+void
+RolodexDialCurrentNumber(void)
+{
+    MemHandle text;
+    word len, count;
+    char *s;
+
+    if (phoneFlag & PF_CONFIRM) {
+	/* the number of the confirm box: the user may have changed it */
+	text = GetTextInMemBlock(@ConfirmEditBox, &len);
+	if (!len) {
+	    if (text)
+		MemFree(text);
+	    goto done;
+	}
+	phoneHandle = text;
+	phoneOffset = len;
+	s = MemLock(text);
+	s[len] = C_CR;				/* ends with a CR */
+	MemUnlock(text);
+	phoneOffset++;
+    }
+    if (OpenComPort())
+	goto done;
+    DialUp();
+    if (recStatus & RSF_NEW)			/* not inserted */
+	goto done;
+    count = UpdatePhoneCount(curPhoneType, curRecord);
+    /* the quick dial tables */
+    phoneFlag |= PF_AUTO_DIAL;
+    if (UpdateFreqTable(curRecord, &count, curPhoneType))
+	goto done;
+    if (UpdateHistTable(curRecord, &count, curPhoneType))
+	goto done;
+    (void) UpdateMonikers();
+    phoneFlag &= ~PF_AUTO_DIAL;
+done:
+    if (fieldHandles[TEFO_PHONE_NO]) {
+	MemFree(fieldHandles[TEFO_PHONE_NO]);
+	fieldHandles[TEFO_PHONE_NO] = 0;
+    }
+}
+
+/*
+ * RolodexPhoneDown: the down arrow of the phone fields
+ * (MSG_ROLODEX_PHONE_DOWN; flags 0, or the GenTextStateFlags of the
+ * phone number's apply): the next phone number shown
+ */
+void
+RolodexPhoneDown(word flags)
+{
+    byte *rec;
+    word cx, n;
+
+    phoneFieldDirty = flags;
+    if (SaveCurPhone())
+	return;
+    ClearTextFields(2, TEFO_PHONE_TYPE);
+
+    if (!curRecord) {
+	/* a blank record: the default phone types in turn */
+	cx = gmb.GMB_curPhoneIndex + 1;
+	if (cx == NUM_DEFAULT_PHONE_TYPES)
+	    cx = 0;
+	gmb.GMB_curPhoneIndex = cx;
+	curPhoneType = (byte) (cx + 1);
+	DisplayPhoneType();
+	FocusPhoneField();
+	return;
+    }
+
+    rec = DBLockNO(curRecord);
+    n = ((DB_Record *) rec)->DBR_noPhoneNo;
+    cx = gmb.GMB_curPhoneIndex;
+    if (phoneFlag & PF_DONT_INC_CUR_PHONE_INDEX) {
+	/* a number was deleted: the one now at the index */
+	phoneFlag &= ~PF_DONT_INC_CUR_PHONE_INDEX;
+	if (cx == n)
+	    cx = 0;
+    } else if (n == MAX_PHONE_NO_RECORD) {
+	/* all numbers: an arrow disabled at the end */
+	if (cx == MAX_PHONE_NO_RECORD - 1)
+	    DisableObjectFixupDSES(@ScrollDownTrigger);
+	else {
+	    if (cx == 1)
+		EnableObjectFixupDSES(@ScrollUpTrigger);
+	    cx++;
+	}
+    } else if (++cx >= n)
+	cx = 0;
+
+    gmb.GMB_curPhoneIndex = cx;
+    DisplayPhoneNoField((DB_Record *) rec, (byte) cx, curRecord);
+    DBUnlock(rec);
+    recStatus &= ~RSF_EMPTY;
+    FocusPhoneField();
+}
+
+/*
+ * RolodexPhoneTo: the phone number at the item shown (a default type)
+ */
+void
+RolodexPhoneTo(word item)
+{
+    byte *rec;
+
+    if (item >= NUM_DEFAULT_PHONE_TYPES)
+	return;
+    if (SaveCurPhone())
+	return;
+    ClearTextFields(2, TEFO_PHONE_TYPE);
+    if (!curRecord)
+	return;
+
+    rec = DBLockNO(curRecord);
+    if (item >= ((DB_Record *) rec)->DBR_noPhoneNo)
+	item = 0;
+    gmb.GMB_curPhoneIndex = item;
+    DisplayPhoneNoField((DB_Record *) rec, (byte) item, curRecord);
+    DBUnlock(rec);
+    recStatus &= ~RSF_EMPTY;
+    FocusPhoneField();
+}
+
+/*
+ * RolodexPhoneUp: the up arrow of the phone fields
+ * (MSG_ROLODEX_PHONE_UP): the previous phone number shown
+ */
+void
+RolodexPhoneUp(void)
+{
+    byte *rec;
+    word n;
+
+    phoneFieldDirty = 0;
+    if (SaveCurPhone())
+	return;
+    ClearTextFields(2, TEFO_PHONE_TYPE);
+
+    if (!curRecord) {
+	/* a blank record: the default phone types in turn */
+	if ((sword) --gmb.GMB_curPhoneIndex < 0)
+	    gmb.GMB_curPhoneIndex = NUM_DEFAULT_PHONE_TYPES - 1;
+	curPhoneType = (byte) (gmb.GMB_curPhoneIndex + 1);
+	DisplayPhoneType();
+    } else {
+	rec = DBLockNO(curRecord);
+	n = ((DB_Record *) rec)->DBR_noPhoneNo;
+	if (n == MAX_PHONE_NO_RECORD) {
+	    /* all numbers: an arrow disabled at the end */
+	    if (gmb.GMB_curPhoneIndex == 1)
+		DisableObjectFixupDSES(@ScrollUpTrigger);
+	    else {
+		if (gmb.GMB_curPhoneIndex == MAX_PHONE_NO_RECORD - 1)
+		    EnableObjectFixupDSES(@ScrollDownTrigger);
+		gmb.GMB_curPhoneIndex--;
+	    }
+	} else if ((sword) --gmb.GMB_curPhoneIndex < 0)
+	    gmb.GMB_curPhoneIndex = n - 1;	/* the last one */
+	DisplayPhoneNoField((DB_Record *) rec, (byte) gmb.GMB_curPhoneIndex,
+			    curRecord);
+	DBUnlock(rec);
+	recStatus &= ~RSF_EMPTY;
+    }
+    phoneFlag &= ~PF_DONT_INC_CUR_PHONE_INDEX;
+    FocusPhoneField();
+}
+
+/*
+ * SaveCurPhone: the phone type name and number saved if changed;
+ * TRUE on an error
+ */
+Boolean
+SaveCurPhone(void)
+{
+    DBItem record;
+
+    if (!curRecord && undoItem) {
+	/* an undo was done: its item goes */
+	NewDBFree(undoItem);
+	undoItem = 0;
+	DisableUndo();
+    }
+    GetRecord(2, TEFO_PHONE_TYPE);
+    if (!CompareRecord(2, TEFO_PHONE_TYPE)) {
+	/* a carriage return in the number field: not marked modified,
+	 * but it was */
+	if (!(phoneFieldDirty & GTSF_MODIFIED)) {
+	    FreeMemChunks(2, TEFO_PHONE_TYPE);
+	    return FALSE;
+	}
+	dirtyFields |= DFF_PHONE_NO;
+    }
+    MarkMapDirty();
+    if (!curRecord)
+	return InitRecord((word) -1);		/* only the phone fields */
+    if (recStatus & RSF_UPDATE)			/* CopyPhone was called */
+	return UpdateRecord((word) -1);
+
+    if (undoItem)
+	NewDBFree(undoItem);
+    FreeMemChunks(2, TEFO_PHONE_TYPE);
+    record = curRecord;
+    undoItem = record;
+    if (undoAction < UNDO_CHANGE)
+	gmb.GMB_orgRecord = record;
+    undoAction = UNDO_CHANGE;
+    GetRecord(NUM_TEXT_EDIT_FIELDS + 1, 0);	/* with the notes */
+    return InitRecord(0);
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_AUTO_DIAL
+{
+    (void) oself;
+    (void) message;
+    RolodexDial();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_DIAL_FROM_PHONE_LIST
+{
+    (void) oself;
+    (void) message;
+    RolodexDialFromPhoneList(which);
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_DIAL_CUR_NUMBER
+{
+    (void) oself;
+    (void) message;
+    (void) number;
+    RolodexDialCurrentNumber();
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_PHONE_DOWN
+{
+    (void) oself;
+    (void) message;
+    RolodexPhoneDown(flags);
+}
+
+@extern method GeoDexClass, MSG_ROLODEX_PHONE_UP
+{
+    (void) oself;
+    (void) message;
+    RolodexPhoneUp();
+}

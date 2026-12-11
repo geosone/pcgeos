@@ -12098,6 +12098,66 @@ parameters (ansic for the C library's routines).
   Import dialog, a gstring or bitmap scrap drawn in the view, the page
   list shown in the primary, the user level dialogs.
 
+## 13ca. GeoDex (`Appl/GeoDex`)
+
+GeoDex ("Contacts", `geodex.app` in `WORLD`) in C beside the asm, one
+`.goc` per `.asm` (the module managers hold the variables and the
+`@classdecl`s), built with the switches of local.mk and the ensemble
+target: no `GPC`, `PZ_PCGEOS`, `FAX_SUPPORT` (`mainClavin.asm`), DBCS or
+ink (`dbInk.asm`). `geodexInt.goh` has the constants, structures and
+classes, `geodexProto.goh` the routines that cross the modules (the
+asm's register parameters made C parameters; a carry returned is a
+`Boolean`), `geodex32.gp` the parameters.
+
+- **Documents**: the records are DB items of one group, as DOS16:
+  `DB_Record`, `PhoneEntry`, `TableEntry`, `QuickViewEntry`,
+  `PhoneTypeNameItem` and the map item `GeodexMapBlock` are packed to
+  their DOS16 sizes (checked by `GEOS_DOS16_SIZE`), the layout of a
+  16-bit GeoDex document (opening one is not tested yet).
+- **uic**: an object's `hptr` field (`LettersComp`'s bitmap blocks) is
+  written as `GOCR_UNRELOC_HPTR(GOCR_RES_<RESOURCE>)` (`geosport.h`),
+  relocated by the class (`@reloc ..., handle`); a
+  `VisTextDefaultCharAttr` record as `GOC_VisTextDefaultCharAttr(...)`
+  (`tCommon.h`); `ATTR_GEN_APPLICATION_ADDITIONAL_TOKENS` with one
+  token as an array; a gstring macro argument whose `<` is not closed
+  ends at the end of the line, as Esp's scanner ends it.
+- **Kernel routines**: `localize.h` makes `LocalIsAlpha` a macro for
+  `isalpha`, which a geode cannot import; `geodexInt.goh` takes the
+  kernel's routine (as GeoManager `LocalIsSpace`).
+- **Flags as the asm**: `colorFlag` and `cga` are `TRUE` (-1) or
+  `FALSE`; the card's drawing tests their sign (a 1 drew the black and
+  white bitmaps on a colour screen).
+- **Dialing**: the serial driver is loaded at the first dial
+  (`LoadSerialDriver`, `serial.geo`) and called through `DriverRegs`; no
+  `driver` line in the .gp. Without a modem in geos.ini the dial ends
+  with `ERROR_NO_MODEM`, nothing goes to a port.
+- **Changes against the asm** (comments at each): the phone handles of
+  an import are all cleared (the asm cleared one); `DBDirty` after the
+  items changed in place (phone types, dial tables); empty text blocks
+  and the confirm box's number block are freed; the loops of a zero
+  count run zero times (the asm's `loop` 65536); reads stop at the end
+  of a table or record; `RolodexHandleCR` frees its text blocks;
+  `RolodexDelete` returns on an error without the asm's stray push;
+  `SetViewMode` (UI thread) sends `MSG_ROLODEX_CHANGE_VIEW` to the
+  process; `MSG_GEN_MAKE_FOCUS` is `MSG_META_GRAB_FOCUS_EXCL`.
+  `LettersCompClass` tests ink with `MSG_VIS_FIND_CHILD_AT_POSITION`, as
+  `VisCompMakePressesInk` (not in the port's UI) would.
+- **Test**: `app.geodex` (`Port32/Tests/Appl/test_geodex.c`, driver
+  `Geode/dextest.goc`): GeoDex up with its default document (the card,
+  the letter tabs, the map), two records typed and saved with New,
+  Previous and Next in sorted order, View > Both with the name list,
+  saved, closed and opened again (two records in the map), quit.
+  `GEODEX_SHOT` / `GEODEX_SHOT_AT` take screenshots.
+  `Port32/tools/dxref-cmp.sh` puts step 1 beside the original 16-bit
+  GeoDex: the window is the same but for the focus and the pointer.
+- **Not yet**: the import through the document control
+  (`MSG_META_DOC_OUTPUT_IMPORT_FILE` has no parameters in `ui.goh`, so
+  the handler cannot reach the `ImpexTranslationParams`; the
+  clipboard-style import of `MSG_ROLODEX_CREATE_IMPORT_TRANSFER_ITEM`
+  works); the calendar lookup (`VisTextGetReturnStruct.VTGRS_handle`
+  is a word); the serial driver freed at exit; printing and the dial
+  paths are not tested yet.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

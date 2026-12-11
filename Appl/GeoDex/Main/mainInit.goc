@@ -1,2 +1,551 @@
-/* mainInit.goc -- after mainInit.asm: not ported yet */
+/*
+ * mainInit.goc -- after mainInit.asm: opening the application (the
+ * screen's flags, the start view, the Impex field names on the
+ * GCN list, the clipboard and text select notifications, the serial
+ * port, the letter tab character sets), restoring from state, the
+ * document token, and RolodexApplicationClass: the options menu, the
+ * options of the .ini file and the user levels.
+ * RolodexApplicationUserLevelStatus was "if 0" in the asm and
+ * MSG_ROLODEX_APPLICATION_UPDATE_BARS never had a handler: no C.
+ *
+ * RolodexApplicationClass runs on the UI thread (AppResource is a
+ * ui-object resource); where the asm called process code from it
+ * (SetViewMode) the C sends the process a message.
+ */
 @include "geodexInt.goh"
+
+@extern object RolodexApp;
+@extern object OptionsMenu;
+@extern object UserLevelList;
+@extern object StartUpViewList;
+@extern object PhoneListOption;
+@extern object DialingOptions;
+@extern object SetUserLevelDialog;
+@extern object FeaturesList;
+@extern object FineTuneDialog;
+@extern object PrintNotes;
+@extern object NotesTrigger;
+@extern object CalendarTrigger;
+@extern object UtilMenu;
+@extern object ShowMenu;
+@extern object StartUpViewOption;
+@extern object SearchOptionList;
+@extern object SortOptions;
+@extern object PhoneOptions;
+@extern object RolUIDocControl;
+@extern object RolodexSearchControl;
+@extern chunk ResetOptionsQueryString;
+@extern chunk DexListArray;
+@extern chunk NumberOfCharSet;
+@extern chunk DatafileMonikerList;
+
+/* the .ini keys */
+static const char featuresKey[] = "features";
+static const char viewString[] = "view";
+static const char dial1String[] = "dial1";
+static const char dial2String[] = "dial2";
+
+/* the features of each UIInterfaceLevel (settingsTable) */
+static const GeoDexFeatures settingsTable[] = {
+    INTRODUCTORY_FEATURES,
+    BEGINNING_FEATURES,
+    INTERMEDIATE_FEATURES,
+    INTERMEDIATE_FEATURES
+};
+
+#define NUM_SETTINGS	(sizeof(settingsTable) / sizeof(settingsTable[0]))
+
+/***********************************************************************
+ *		Opening the application (GeoDexClass)
+ ***********************************************************************/
+
+/*
+ * ReadInViewMode: the start view of the .ini file (the application's
+ * category, "view") when the view menu is a feature: the browse or
+ * both view brought up, displayStatus set.  Card view otherwise.
+ */
+static void
+ReadInViewMode(void)
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    word value;
+
+    @call RolodexApp::MSG_META_GET_INI_CATEGORY(cat);
+    if (!InitFileReadInteger(cat, featuresKey, &value) &&
+	!(value & GF_VIEW_MENU))
+	return;
+    displayStatus = CARD_VIEW;
+    @call RolodexApp::MSG_META_GET_INI_CATEGORY(cat);
+    if (InitFileReadInteger(cat, viewString, &value) || value == CARD_VIEW)
+	return;
+    if (value == BOTH_VIEW)
+	RolodexBoth();
+    else
+	RolodexBrowse((word) -1);
+    displayStatus = (ShowStatus) value;
+}
+
+/*
+ * CreateDataBlock: a sharable LMem block with an
+ * ImpexMapFileInfoHeader and a chunk array of the field names
+ * (DexListArray: GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS), for the
+ * Impex field mapping
+ */
+static MemHandle
+CreateDataBlock(void)
+{
+    MemHandle block, strings;
+    ImpexMapFileInfoHeader *header;
+    ChunkHandle array;
+    const ChunkHandle *names;
+    void *name, *element;
+    word i, size;
+
+    block = MemAllocLMem(LMEM_TYPE_GENERAL, sizeof(ImpexMapFileInfoHeader));
+    MemModifyFlags(block, HF_SHARABLE, 0);
+    MemLock(block);
+    array = ChunkArrayCreate(block, 0, 0, 0);
+    header = MemDeref(block);
+    header->IMFIH_fieldChunk = array;
+    header->IMFIH_numFields = GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS;
+    header->IMFIH_flag = DFNU_FIXED;
+    strings = OptrToHandle(@DexListArray);
+    MemLock(strings);
+    for (i = 0; i < GEODEX_NUM_FIELDS + NUM_PHONE_TYPE_FIELDS; i++) {
+	names = LMemDeref(@DexListArray);
+	size = LMemGetChunkSizeHandles(strings, names[i]);
+	element = ChunkArrayAppendHandles(block, array, size);
+	names = LMemDeref(@DexListArray);
+	name = LMemDerefHandles(strings, names[i]);
+	memcpy(element, name, size);
+    }
+    MemUnlock(strings);
+    MemUnlock(block);
+    return block;
+}
+
+/*
+ * SendDataBlockToGCNList: the field names to the application's
+ * GAGCNLT_APP_TARGET_NOTIFY_APP_CHANGE list (GWNT_MAP_APP_CHANGE, as
+ * the status)
+ */
+static void
+SendDataBlockToGCNList(MemHandle block)
+{
+    EventHandle event;
+
+    event = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+			MANUFACTURER_ID_GEOWORKS, GWNT_MAP_APP_CHANGE, block);
+    @send process::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(GCNLSF_SET_STATUS,
+			event, block, GAGCNLT_APP_TARGET_NOTIFY_APP_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * AddToTextSelectGCNList: GeoDex on the application's
+ * GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE list (the Calendar
+ * button follows the selection)
+ */
+static void
+AddToTextSelectGCNList(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    @send app::MSG_META_GCN_LIST_ADD(ConstructOptr(processID, 0),
+		GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE,
+		MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * ReadInNumOfCharSet: the number of letter tab character sets
+ * (NumberOfCharSet, TextResource); 1 if it is no number
+ */
+static void
+ReadInNumOfCharSet(void)
+{
+    MemHandle strings = OptrToHandle(@NumberOfCharSet);
+    sdword value;
+
+    MemLock(strings);
+    numCharSet = 1;
+    if (!UtilAsciiToHex32(LMemDeref(@NumberOfCharSet), &value))
+	numCharSet = (word) value;
+    MemUnlock(strings);
+}
+
+/*
+ * RolodexOpenApp (MSG_GEN_PROCESS_OPEN_APPLICATION): input ignored
+ * until a document opens; the screen's flags (colorFlag: not black and
+ * white, cga: very squished); the start view; the superclass; the field
+ * names to the GCN list; the clipboard's notification list, the serial
+ * port, the character sets, the text select list
+ */
+@extern method GeoDexClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    DisplayScheme scheme;
+    MemHandle block;
+
+    ignoreInput = TRUE;
+    @call RolodexApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+    /* TRUE (-1) as the asm: the drawing tests the sign */
+    colorFlag = (scheme.DS_displayType & DT_DISP_CLASS) != DC_GRAY_1 ?
+		TRUE : FALSE;
+    cga = (scheme.DS_displayType & DT_DISP_ASPECT_RATIO) ==
+	  (DAR_VERY_SQUISHED << DT_DISP_ASPECT_RATIO_OFFSET) ? TRUE : FALSE;
+    ReadInViewMode();
+
+    @callsuper();
+
+    block = CreateDataBlock();
+    MemInitRefCount(block, 1);
+    SendDataBlockToGCNList(block);
+    processID = GeodeGetProcessHandle();
+    ClipboardAddToNotificationList(ConstructOptr(processID, 0));
+    InitComUse();
+    ReadInNumOfCharSet();
+    AddToTextSelectGCNList();
+}
+
+/*
+ * RolodexRestoreState (MSG_GEN_PROCESS_RESTORE_FROM_STATE): no new
+ * file to be opened; the superclass; the state of mainExit.goc's block
+ * read back
+ */
+@extern method GeoDexClass, MSG_GEN_PROCESS_RESTORE_FROM_STATE
+{
+    const GeoDexStateData *state;
+
+    startFromScratch = (word) -1;
+    @callsuper();
+    if (!extraState)
+	return;
+    state = MemLock(extraState);
+    curRecord = state->GSD_curRecord;
+    curOffset = state->GSD_curOffset;
+    memcpy(curLetter, state->GSD_curLetter, sizeof(curLetter));
+    curLetterLen = state->GSD_curLetterLen;
+    curCharSet = state->GSD_curCharSet;
+    recStatus = state->GSD_recStatus;
+    curPhoneType = state->GSD_curPhoneType;
+    displayStatus = state->GSD_displayStatus;
+    dirtyFields = state->GSD_dirtyFields;
+    MemUnlock(extraState);
+}
+
+/*
+ * RolodexInstallToken (MSG_GEN_PROCESS_INSTALL_TOKEN): the superclass,
+ * then the document's token ("adbk", Geoworks) from
+ * DatafileMonikerList unless it is there
+ */
+@extern method GeoDexClass, MSG_GEN_PROCESS_INSTALL_TOKEN
+{
+    @callsuper();
+    if (TokenGetTokenInfo(TOKEN_CHARS('a', 'd', 'b', 'k'),
+			  MANUFACTURER_ID_GEOWORKS, NULL))
+	return;
+    (void) TokenDefineToken(TOKEN_CHARS('a', 'd', 'b', 'k'),
+			    MANUFACTURER_ID_GEOWORKS,
+			    @DatafileMonikerList, 0);
+}
+
+/***********************************************************************
+ *		RolodexApplicationClass
+ ***********************************************************************/
+
+/*
+ * RolodexApplicationAttach (MSG_META_ATTACH; in C the application's
+ * attach is MSG_META_ATTACH_OBJECT): the options menu goes when the
+ * system says so
+ */
+@extern method RolodexApplicationClass, MSG_META_ATTACH_OBJECT
+{
+    (void) pself;
+    (void) flags;
+    (void) appLaunchBlock;
+    (void) extraState;
+    if (!(UserGetInterfaceOptions() & UIIO_OPTIONS_MENU))
+	@call OptionsMenu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @callsuper();
+}
+
+/*
+ * GetIniCategory: an integer of the application's .ini category.
+ * TRUE (the asm's carry): not there.
+ */
+static Boolean
+GetIniCategory(optr oself, const char *key, word *value)
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+
+    @call oself::MSG_META_GET_INI_CATEGORY(cat);
+    return InitFileReadInteger(cat, key, value);
+}
+
+/*
+ * RolodexApplicationLoadOptions (MSG_META_LOAD_OPTIONS,
+ * MSG_META_RESET_OPTIONS): the superclass; then each option missing
+ * from the .ini file gets its default: the user level of the system's
+ * launch level (applied), card view at start up (applied), the phone
+ * list option and the dialing options.  appFeatures: the features read
+ * or the default.
+ */
+static void
+RolodexApplicationLoadOptions(optr oself)
+{
+    word value;
+    GeoDexFeatures features;
+
+    if (GetIniCategory(oself, featuresKey, &value)) {
+	features = settingsTable[UserGetDefaultLaunchLevel()];
+	value = @call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	if (value != features) {
+	    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							features, FALSE);
+	    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	    @send UserLevelList::MSG_GEN_APPLY();
+	    value = features;
+	}
+    }
+    appFeatures = value;
+
+    if (GetIniCategory(oself, viewString, &value)) {
+	if (@call StartUpViewList::MSG_GEN_ITEM_GROUP_GET_SELECTION() !=
+	    CARD_VIEW) {
+	    @send StartUpViewList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							CARD_VIEW, FALSE);
+	    @send StartUpViewList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(
+									TRUE);
+	    @send StartUpViewList::MSG_GEN_APPLY();
+	}
+    }
+
+    if (GetIniCategory(oself, dial1String, &value)) {
+	if (!@call PhoneListOption::MSG_GEN_ITEM_GROUP_GET_SELECTION()) {
+	    @send PhoneListOption::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+								1, FALSE);
+	    @send PhoneListOption::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(
+								FALSE);
+	}
+    }
+
+    if (GetIniCategory(oself, dial2String, &value)) {
+	if (@call DialingOptions::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS()
+	    != DOF_CONFIRM) {
+	    @send DialingOptions::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+							DOF_CONFIRM, 0);
+	    @send DialingOptions::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(
+						0, DOF_RESET | DOF_CONFIRM);
+	}
+    }
+}
+
+@extern method RolodexApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    RolodexApplicationLoadOptions(oself);
+}
+
+@extern method RolodexApplicationClass, MSG_META_RESET_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    RolodexApplicationLoadOptions(oself);
+}
+
+#define UT(o)		{ GAUC_USABILITY, o }
+#define UT_END(o)	{ GAUTF_END_OF_LIST | GAUC_USABILITY, o }
+#define UT_RECALC(o)	{ GAUC_RECALC_CONTROLLER, o }
+#define UT_RECALC_END(o) \
+	{ GAUTF_END_OF_LIST | GAUC_RECALC_CONTROLLER, o }
+
+static const GenAppUsabilityTuple notesFeatureList[] = {
+    UT(@PrintNotes),
+    UT_END(@NotesTrigger)
+};
+
+static const GenAppUsabilityTuple geoPlannerList[] = {
+    UT_END(@CalendarTrigger)
+};
+
+static const GenAppUsabilityTuple utilMenuList[] = {
+    UT_END(@UtilMenu)
+};
+
+static const GenAppUsabilityTuple viewMenuList[] = {
+    UT(@ShowMenu),
+    UT_END(@StartUpViewOption)
+};
+
+static const GenAppUsabilityTuple searchFeatureList[] = {
+    UT_END(@SearchOptionList)
+};
+
+static const GenAppUsabilityTuple sortFeatureList[] = {
+    UT_END(@SortOptions)
+};
+
+static const GenAppUsabilityTuple dialFeatureList[] = {
+    UT_END(@PhoneOptions)
+};
+
+/* the lists of the GeoDexFeatures bits, from the top bit down */
+static const GenAppUsabilityTuple * const usabilityTable[] = {
+    notesFeatureList,		/* GF_NOTES_FEATURE */
+    geoPlannerList,		/* GF_GEOPLANNER */
+    utilMenuList,		/* GF_UTILS_MENU */
+    viewMenuList,		/* GF_VIEW_MENU */
+    searchFeatureList,		/* GF_SEARCH_FEATURES */
+    sortFeatureList,		/* GF_SORT_OPTION */
+    dialFeatureList		/* GF_DIAL_OPTION */
+};
+
+#define USABILITY_TABLE_LENGTH \
+    (sizeof(usabilityTable) / sizeof(usabilityTable[0]))
+
+static const GenAppUsabilityTuple levelTable[] = {
+    UT_RECALC(@RolUIDocControl),
+    UT_RECALC_END(@RolodexSearchControl)
+};
+
+/*
+ * RolodexApplicationUpdateAppFeatures
+ * (MSG_GEN_APPLICATION_UPDATE_APP_FEATURES): the general routine with
+ * our tables
+ */
+@extern method RolodexApplicationClass,
+		MSG_GEN_APPLICATION_UPDATE_APP_FEATURES
+{
+    (void) pself;
+    (void) table;
+    (void) tableLength;
+    (void) levelTable;
+    @call oself::MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE(
+		unReparentObject, reparentObject,
+		(GenAppUsabilityTuple *) levelTable, USABILITY_TABLE_LENGTH,
+		(void *) usabilityTable, appOpeningFlag, oldLevel, level,
+		featuresChanged, featuresOn);
+}
+
+/*
+ * SetViewMode: without the view menu GeoDex shows the card view.  The
+ * asm called RolodexChangeView from here, on the UI thread; the
+ * process is sent MSG_ROLODEX_CHANGE_VIEW instead.
+ */
+static void
+SetViewMode(GeoDexFeatures features)
+{
+    if (!(features & GF_VIEW_MENU))
+	@send process::MSG_ROLODEX_CHANGE_VIEW(CARD_VIEW, 1, 0);
+}
+
+/*
+ * RolodexApplicationSetUserLevel (MSG_ROLODEX_APPLICATION_SET_USER_LEVEL,
+ * the user level list's apply message): the features set, and the
+ * level of the table entry with exactly these features, else of the
+ * entry closest in bits (the first one on a tie); the options saved
+ * unless attaching; the card view without the view menu
+ */
+@extern method RolodexApplicationClass,
+		MSG_ROLODEX_APPLICATION_SET_USER_LEVEL
+{
+    GeoDexFeatures features = (GeoDexFeatures) selection;
+    word i, bits, n, best = 16;
+    UIInterfaceLevel level = UIIL_INTRODUCTORY;
+    UIInterfaceLevel bestLevel = UIIL_INTRODUCTORY;
+
+    (void) numSelections;
+    (void) stateFlags;
+    appFeatures = features;
+    for (i = 0; i < NUM_SETTINGS; i++, level++) {
+	if (features == settingsTable[i])
+	    break;
+	bits = features ^ settingsTable[i];
+	for (n = 0; bits; bits >>= 1)
+	    n += bits & 1;
+	if (n < best) {
+	    best = n;
+	    bestLevel = level;
+	}
+    }
+    if (i == NUM_SETTINGS)
+	level = bestLevel;
+    @call oself::MSG_GEN_APPLICATION_SET_APP_FEATURES(features);
+    @call oself::MSG_GEN_APPLICATION_SET_APP_LEVEL(level);
+    pself = ObjDerefGen(oself);		/* the calls may move the block */
+    if (!(pself->GAI_states & AS_ATTACHING))
+	@call oself::MSG_META_SAVE_OPTIONS();
+    SetViewMode(features);
+}
+
+/*
+ * RolodexApplicationChangeUserLevel: the user level dialog applied
+ */
+@extern method RolodexApplicationClass,
+		MSG_ROLODEX_APPLICATION_CHANGE_USER_LEVEL
+{
+    (void) pself;
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+}
+
+/*
+ * RolodexApplicationCancelUserLevel: the level list back at the
+ * features and the dialog dismissed
+ */
+@extern method RolodexApplicationClass,
+		MSG_ROLODEX_APPLICATION_CANCEL_USER_LEVEL
+{
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+					pself->GAI_appFeatures, FALSE);
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/*
+ * RolodexApplicationQueryResetOptions: the options reset if the user
+ * says yes
+ */
+@extern method RolodexApplicationClass,
+		MSG_ROLODEX_APPLICATION_QUERY_RESET_OPTIONS
+{
+    (void) pself;
+    if (UserStandardDialogOptr((char *) 0, (void *) 0, NullOptr, NullOptr,
+			       @ResetOptionsQueryString,
+			       (CustomDialogBoxFlags)
+			       ((CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				(GIT_AFFIRMATION <<
+				 CDBF_INTERACTION_TYPE_OFFSET))) == IC_YES)
+	@call oself::MSG_META_RESET_OPTIONS();
+}
+
+/*
+ * RolodexApplicationInitiateFineTune: the features list set from the
+ * level list and the fine tune dialog brought up
+ */
+@extern method RolodexApplicationClass,
+		MSG_ROLODEX_APPLICATION_INITIATE_FINE_TUNE
+{
+    word features;
+
+    (void) pself;
+    features = @call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send FeaturesList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(features, 0);
+    @send FineTuneDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * RolodexApplicationFineTune: the fine tuned features into the level
+ * list (modified); the options saved unless attaching
+ */
+@extern method RolodexApplicationClass, MSG_ROLODEX_APPLICATION_FINE_TUNE
+{
+    word features;
+
+    features =
+	@call FeaturesList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(features,
+								 FALSE);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    pself = ObjDerefGen(oself);		/* the calls may move the block */
+    if (!(pself->GAI_states & AS_ATTACHING))
+	@call oself::MSG_META_SAVE_OPTIONS();
+}

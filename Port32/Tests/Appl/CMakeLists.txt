@@ -100,3 +100,14 @@ if(GEOS_HOST STREQUAL "linux" OR GEOS_HOST STREQUAL "dos32")
   set_tests_properties(runtree.boot PROPERTIES FIXTURES_REQUIRED runtree
                        ENVIRONMENT GEOS_AUDIO=null)
 endif()
+# GeoDex (Appl/GeoDex) the same way, driven by dextest: up with its
+# document, two records typed and saved with New, sorted, Previous and
+# Next, quit
+if(TARGET geode_geodex)
+  geos_test_program(test_geodex
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math impex ansic geodex dextest ssmeta
+                          compress convert berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.geodex test_geodex DISPLAY)
+endif()
