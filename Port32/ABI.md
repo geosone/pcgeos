@@ -12014,6 +12014,10 @@ the .def files, `writeProto.goh` the routines shared between files
   the true height and the page-mode top are the path rectangle's, a
   point is tested against the path, and the area below the last line
   is cleared a swath at a time.
+- **Printing master pages**: a graphic on the first section's master
+  page is printed on its page (`app.geowrite` step 25: a rectangle in
+  the top margin, filled and framed in the PostScript; step 35 takes it
+  away again).
 - **Test**: `app.geowrite` (`Port32/Tests/Appl/test_geowrite.c`,
   driver `Geode/gwtest.goc`): GeoWrite up with the New/Open dialog, a
   new document, the File menu, text replaced and typed through the
@@ -12022,8 +12026,10 @@ the .def files, `writeProto.goh` the routines shared between files
   region, a rectangle with "wrap around" over the top left that the
   text flows beside (more lines, fewer again once it is gone), zoomed
   to 150% and back with the ruler's view along, printed to PostScript
-  through the print dialog (the text in the file), a converted GeoWorks 1.2 document (`RESUME#1.000` of
-  `$GEOS12_DOCS`, skipped when absent) opened with its text, quit.
+  through the print dialog (the text and a rectangle of the master
+  page in the file), a converted GeoWorks 1.2 document
+  (`RESUME#1.000` of `$GEOS12_DOCS`, skipped when absent) opened with
+  its text, quit.
   `GEOWRITE_SHOT` / `GEOWRITE_SHOT_AT` take screenshots.
   `Port32/tools/gwref-cmp.sh` puts step 1 beside the original 16-bit
   GeoWrite (geosrun.sh in QEMU without KVM: with KVM the original stops
@@ -12033,7 +12039,9 @@ the .def files, `writeProto.goh` the routines shared between files
   the text style tools, the dialog but for the focus (the original
   application has none when the screen is dumped). Not yet compared:
   a document; the original says "You cannot have more than 99
-  untitled documents" (DC-01) on New in the geosrun.sh tree.
+  untitled documents" (DC-01) on New in the geosrun.sh tree, although
+  a 16-bit test application creates VM files of that name in DOCUMENT
+  there with the document control's access flags.
 
 ## 14. Open
 

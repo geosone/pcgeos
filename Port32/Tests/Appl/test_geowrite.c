@@ -238,7 +238,7 @@ static void Shot(int step)
 }
 
 /* CheckPS: one page of PostScript, its title the document's, the
- * text on it */
+ * text and the master page's rectangle on it */
 static void CheckPS(const char *name)
 {
     char rel[80], *ps;
@@ -256,6 +256,11 @@ static void CheckPS(const char *name)
     CHECK(Count(ps, len, "%%Page: ") == 1);
     /* the article's text, in one string */
     CHECK(Count(ps, len, "(Hello from gwtest. Typed!)") == 1);
+    /* the master page's rectangle (step 25): 200x30 points at 72,20,
+     * filled and framed */
+    CHECK(Count(ps, len, "[0.125 0 0 0.125 72 20] SOT\r\n1600 240 0 0  FR")
+	  == 1);
+    CHECK(Count(ps, len, "1600 240 0 0  DR") == 1);
     free(ps);
 }
 
@@ -525,6 +530,10 @@ int main(int argc, char **argv)
     printf("unzoomed: view %#x, ruler view %#x, ruler %#x\n", V(0), V(1),
 	   V(3));
     CHECK(V(0) == 0x100 && V(1) == 0x100 && V(3) == 0x100);
+    /* 25. a rectangle on the master page (printed below) */
+    step(25);
+    printf("master page: body %u, rectangle %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
     /* 21-24. print: File > Print, the dialog, to a file in DOCUMENT */
     step(21);
     POLL(22, V(0));
@@ -539,6 +548,10 @@ int main(int argc, char **argv)
     printf("printed: dialog gone %u, queue empty %u\n", V(0), V(1));
     CHECK(V(0) && V(1));
     CheckPS("GWPRINT.PS");
+    /* 35. the master page's rectangle gone again, saved */
+    step(35);
+    printf("master page cleared: saved %u, attrs %#x\n", V(0), V(1));
+    CHECK(V(0) && !(V(1) & 0x0200));
     /* 26-27. a real 1.X GeoWrite document, if there is one */
     Open1X(st, step);
     /* 20. quit (File > Exit): GeoWrite goes */
