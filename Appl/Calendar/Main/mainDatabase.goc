@@ -1,0 +1,1032 @@
+/*
+ * mainDatabase.goc -- after mainDatabase.asm: the event database of the
+ * calendar's file.  The map item (YearMapHeader, then a YearMapStruct
+ * per year, sorted) has a group and a YearMap per year; the YearMap
+ * (YearMapSize bytes: the day count, then a word per month and day,
+ * DateToTablePos) has the EventMap item of each day with events; the
+ * EventMap (EventMapHeader, then an EventMapStruct per event, sorted
+ * by time) has the EventStruct items.  The events are also linked by
+ * their alarm times (ES_alarmPrev/Next, two dummy events at the ends:
+ * mainFile.goc), the next alarm cached by the Alarm module.
+ *
+ * The DB items keep the DOS16 layout (calendarInt.goh's CALENDAR_PACKED
+ * structures): a file of the 16-bit Calendar is read and written as
+ * it.  Times and dates compare as the asm's words did: hours << 8 |
+ * minutes and month << 8 | day, signed.
+ *
+ * Under switches this build leaves off (no C): the To Do list (_TODO),
+ * the event IDs (UNIQUE_EVENT_ID, SEARCH_EVENT_BY_ID: GeoPlannerGetNext/
+ * SetNextEventID, UseNextEventID, the event ID array), END_TIMES,
+ * the mailbox's sent-to data, ink events (DBCreateInkEvent,
+ * GP_GetVMFileHanFar).  GP_DBVerify (ERROR_CHECK) is kept as
+ * EC code.
+ *
+ * Changes against the asm (comments at each): a zero event count loops
+ * zero times; DatabaseGetFirstLastDate scans the YearMap's days only;
+ * where the asm kept an item locked across an allocation in its group,
+ * the C locks it again after.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern object YearObject;
+
+/* the EventMapStructs after the EventMapHeader */
+#define EventMapEvents(map) \
+    ((EventMapStruct *) ((byte *) (map) + sizeof(EventMapHeader)))
+/* the YearMapStructs after the YearMapHeader */
+#define YearMapYears(map) \
+    ((YearMapStruct *) ((byte *) (map) + sizeof(YearMapHeader)))
+/* a word of a YearMap at a byte offset (DateToTablePos) */
+#define YearMapWord(map, offset) \
+    (((word *) (map))[(offset) / 2])
+
+/* a time or date pair as the asm's word (high byte, low byte) */
+#define PAIR(high, low)	((word) (((word) (high) << 8) | (low)))
+
+static void DBSearchYear(word year, DBGroup *group, DBItem *yearMap,
+			 word *offset);
+static DBItem DBSearchDay(DBGroup group, DBItem yearMap, byte month,
+			  byte day, word *offset);
+static DBItem DBCreateDay(DBGroup group, DBItem yearMap, word year,
+			  byte month, byte day, word offset);
+static word DBDeleteDay(DBGroup group, DBItem yearMap, word offset,
+			byte month, byte day, word year);
+static DBItem DBCreateYear(word offset, word year, DBGroup *group);
+static word DBDeleteYear(word year, word offset);
+static word DBRemoveEvent(DBGroup group, DBItem item, DBItem eventMap);
+
+#ifdef DO_ERROR_CHECKING
+/*
+ * GP_DBVerify: the security bytes of the map item checked
+ */
+static void
+GP_DBVerify(void)
+{
+    YearMapHeader *map = GP_DBLockMap();
+
+    EC_ERROR_IF(map->YMH_secure1 != SECURITY1, FAILED_SECURITY_TEST);
+    EC_ERROR_IF(map->YMH_secure2 != SECURITY2, FAILED_SECURITY_TEST);
+    DBUnlock(map);
+}
+#else
+#define GP_DBVerify()
+#endif
+
+/***********************************************************************
+ *		Updating events from DayEvents
+ ***********************************************************************/
+
+/*
+ * DBUpdateEventAlarm: the alarm time of the DayEvent into the event
+ */
+static void
+DBUpdateEventAlarm(DBGroup group, DBItem item, const DayEventInstance *de)
+{
+    EventStruct *event = GP_DBLock(group, item);
+
+    event->ES_alarmYear = de->DEI_alarmYear;
+    event->ES_alarmDay = de->DEI_alarmDay;
+    event->ES_alarmMonth = de->DEI_alarmMonth;
+    event->ES_alarmMinute = de->DEI_alarmMinute;
+    event->ES_alarmHour = de->DEI_alarmHour;
+    GP_DBDirtyUnlock(event);
+}
+
+/*
+ * DBUpdateEventFlags: the alarm on/off, normal and alarm sound flags of
+ * the DayEvent into the event
+ */
+static void
+DBUpdateEventFlags(DBGroup group, DBItem item, const DayEventInstance *de)
+{
+    EventStruct *event = GP_DBLock(group, item);
+
+    event->ES_flags = de->DEI_stateFlags &
+		      (EIF_ALARM_ON | EIF_NORMAL | EIF_ALARM_SOUND);
+    GP_DBDirtyUnlock(event);
+}
+
+/*
+ * DBUpdateEventText: the text of the DayEvent's text object into the
+ * event (re-sized; null terminated, ES_dataLength without the null)
+ */
+static void
+DBUpdateEventText(DBGroup group, DBItem item, const DayEventInstance *de)
+{
+    MemHandle block;
+    EventStruct *event;
+    word length;
+
+    block = @call ConstructOptr(de->DEI_block, de->DEI_textHandle)::
+				MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    length = strlen(MemLock(block));
+    MemUnlock(block);
+
+    /* re-size the EventStruct (its size counts the null) */
+    GP_DBReAlloc(group, item, length + sizeof(EventStruct));
+    event = GP_DBLock(group, item);
+    event->ES_dataLength = length;
+    if (length)
+	memcpy(event->ES_data, MemLock(block), length);
+    MemFree(block);
+    event->ES_data[length] = 0;		/* the NULL-terminator */
+    GP_DBDirtyUnlock(event);
+}
+
+/*
+ * DBStuffEvent: a new event (item, in the group of its EventMap
+ * parentMap) filled from the DayEvent: time, repeat ID, alarm, flags,
+ * text
+ */
+static void
+DBStuffEvent(const DayEventInstance *de, DBGroup group, DBItem parentMap,
+	     DBItem item)
+{
+    EventStruct *event = GP_DBLock(group, item);
+
+    event->ES_parentMap = parentMap;
+    event->ES_timeYear = de->DEI_timeYear;
+    event->ES_timeDay = de->DEI_timeDay;
+    event->ES_timeMonth = de->DEI_timeMonth;
+    event->ES_timeMinute = de->DEI_timeMinute;
+    event->ES_timeHour = de->DEI_timeHour;
+    event->ES_repeatID = de->DEI_repeatID;
+    GP_DBDirtyUnlock(event);
+
+    DBUpdateEventAlarm(group, item, de);
+    DBUpdateEventFlags(group, item, de);
+    DBUpdateEventText(group, item, de);
+}
+
+/*
+ * DBGetEventMap: the EventMap of the date, created (and its year) if
+ * needed; returns its item, *group the year's group
+ */
+static DBItem
+DBGetEventMap(word year, byte month, byte day, DBGroup *group)
+{
+    DBItem yearMap, eventMap;
+    word yearOffset, dayOffset;
+
+    DBSearchYear(year, group, &yearMap, &yearOffset);
+    if (!yearMap)
+	yearMap = DBCreateYear(yearOffset, year, group);
+    eventMap = DBSearchDay(*group, yearMap, month, day, &dayOffset);
+    if (!eventMap)
+	eventMap = DBCreateDay(*group, yearMap, year, month, day, dayOffset);
+    return eventMap;
+}
+
+/*
+ * CreateEvent: a new event of the DayEvent's data in the database;
+ * returns it
+ */
+static DBGroupAndItem
+CreateEvent(const DayEventInstance *de)
+{
+    DBGroup group;
+    DBItem eventMap, item;
+
+    eventMap = DBGetEventMap(de->DEI_timeYear, de->DEI_timeMonth,
+			     de->DEI_timeDay, &group);
+    item = GP_DBAlloc(group, sizeof(EventStruct));
+    DBStuffEvent(de, group, eventMap, item);
+    DBInsertEvent(group, eventMap,
+		  PAIR(de->DEI_timeHour, de->DEI_timeMinute), item);
+    return DBCombineGroupAndItem(group, item);
+}
+
+/*
+ * UpdateEvent (MSG_CALENDAR_UPDATE_EVENT): the database updated to the
+ * state of the DayEvent (its instance data, copied by the caller).  A
+ * virgin or repeat DayEvent gets a new event (for DBUF_NEW, DBUF_EVENT
+ * or DBUF_TIME; alarm or flags alone are ignored): returned, group
+ * (high) : item (low) -- the asm's carry set to have the DayEvent
+ * change state.  0 if no event was created (the asm's carry clear).
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_UPDATE_EVENT
+{
+    DBGroup group = event->DEI_DBgroup;
+    DBItem item = event->DEI_DBitem;
+
+    if ((event->DEI_actFlags & DE_VIRGIN) ||
+	(event->DEI_stateFlags & EIF_REPEAT)) {
+	if (flags & (DBUF_NEW | DBUF_EVENT | DBUF_TIME))
+	    return CreateEvent(event);
+	return 0;
+    }
+
+    if (flags & DBUF_FLAGS)
+	DBUpdateEventFlags(group, item, event);
+    else if (flags & DBUF_EVENT)
+	DBUpdateEventText(group, item, event);
+    else if (flags & DBUF_ALARM) {
+	DBDeleteAlarm(group, item);	/* delete the current position */
+	DBUpdateEventAlarm(group, item, event);
+	DBInsertAlarm(group, item);	/* insert it again */
+    } else if (flags & DBUF_TIME)
+	DBUpdateEventTime(group, item,
+			  PAIR(event->DEI_timeHour, event->DEI_timeMinute));
+    else
+	EC_ERROR(DB_UPDATE_UNKNOWN_UPDATE_FLAG);
+    return 0;
+}
+
+/***********************************************************************
+ *		Ranges of events
+ ***********************************************************************/
+
+/*
+ * GetDaysEvents: each event of the EventMap sent to the range's object
+ * (ERS_message: MSG_DP_LOAD_EVENT, at the end, or a message of
+ * MSG_DP_LOAD_REPEAT's form); ERS_curMonthDay set.  TRUE (the asm's
+ * carry) if the object aborted.  (The asm's loop ran 65536 times for a
+ * zero count; the C none.)
+ */
+static Boolean
+GetDaysEvents(EventRangeStruct *range, DBGroup group, DBItem eventMap)
+{
+    EventMapHeader *map = GP_DBLock(group, eventMap);
+    word count, i;
+    Boolean abort = FALSE;
+
+    range->ERS_curMonthDay = PAIR(map->EMH_month, map->EMH_day);
+    count = map->EMH_numEvents;
+    for (i = 0; i < count; i++) {
+	DBItem item = EventMapEvents(map)[i].EMS_event;
+
+	/* the asm passed bp, the range: not zero, at the end */
+	if (range->ERS_message == MSG_DP_LOAD_EVENT)
+	    abort = @call range->ERS_object::MSG_DP_LOAD_EVENT(group, item, 1);
+	else
+	    abort = @call {MSG_DP_LOAD_REPEAT} range->ERS_object::
+			(range->ERS_message)(group, item, range);
+	if (abort)
+	    break;
+    }
+    DBUnlock(map);
+    return abort;
+}
+
+/*
+ * GetRangeOfEvents: the events of the days of the range (one year:
+ * ERS_startYear) sent to its object; ERS_nextOffset lowered to the
+ * table position after the range (or where it aborted) if sooner.  TRUE
+ * (the asm's carry) if aborted early (the search).
+ */
+Boolean
+GetRangeOfEvents(EventRangeStruct *range)
+{
+    word endPos, pos;
+    DBGroup group;
+    DBItem yearMap;
+    word offset;
+    word *map;
+    Boolean abort = FALSE;
+
+    GP_DBVerify();
+    endPos = DateToTablePos(range->ERS_endMonth, range->ERS_endDay);
+    DBSearchYear(range->ERS_startYear, &group, &yearMap, &offset);
+    if (!yearMap)
+	return FALSE;			/* no year */
+    pos = DateToTablePos(range->ERS_startMonth, range->ERS_startDay);
+    map = GP_DBLock(group, yearMap);
+    for (;;) {
+	/* the next day with events (the asm's repz scasw) */
+	while (pos < YearMapSize && YearMapWord(map, pos) == 0)
+	    pos += 2;
+	if ((sword) pos > (sword) endPos)
+	    break;
+	EC_ERROR_IF(YearMapWord(map, pos) == 0,
+		    GET_RANGE_OF_EVENTS_BAD_YEARMAP_ITEM);
+	if (GetDaysEvents(range, group, YearMapWord(map, pos))) {
+	    abort = TRUE;
+	    break;
+	}
+	pos += 2;			/* go to the next day */
+    }
+    if ((sword) pos < (sword) range->ERS_nextOffset)
+	range->ERS_nextOffset = pos;
+    DBUnlock(map);
+    return abort;
+}
+
+/***********************************************************************
+ *		Deleting events
+ ***********************************************************************/
+
+/*
+ * DeleteEvent (also MSG_CALENDAR_DELETE_EVENT): the event deleted.  A
+ * virgin event (group 0) is only told to undo (its time from the
+ * DayEvent).  Else its reminder goes, it leaves the EventMap and the
+ * alarm links and becomes the undo buffer; an emptied day is deleted,
+ * and an emptied year.  Returns the UndoActionValue.
+ */
+UndoActionValue
+DeleteEvent(DBGroup group, DBItem item, ChunkHandle dayEvent)
+{
+    EventStruct *event;
+    word year, monthDay;
+    DBItem parentMap, yearMap, eventMap;
+    word yearOffset, dayOffset, left;
+    DBGroup yearGroup;
+
+    if (group == 0) {
+	DayEventTime time;
+
+	@call ConstructOptr(OptrToHandle(@DayPlanObject), dayEvent)::
+						MSG_DE_GET_TIME(&time);
+	UndoNotifyDeleteVirgin(time.DET_hourMinute, time.DET_monthDay,
+			       time.DET_year);
+	return UNDO_DELETE_VIRGIN;
+    }
+
+    /* the VM file must be updated at this point */
+    systemStatus &= ~SF_CLEAN_VM_FILE;
+    AlarmCheckActive(group, item);	/* nuke an associated reminder */
+    event = GP_DBLock(group, item);
+    monthDay = PAIR(event->ES_timeMonth, event->ES_timeDay);
+    year = event->ES_timeYear;
+    parentMap = event->ES_parentMap;
+    DBUnlock(event);
+
+    /* now delete the event */
+    left = DBRemoveEvent(group, item, parentMap);
+    UndoNotifyDelete(group, item);	/* free me (via undo stuff) */
+    if (left)
+	return UNDO_DELETE_EVENT;
+
+    /* the event count is zero: delete the day and possibly the year */
+    DBSearchYear(year, &yearGroup, &yearMap, &yearOffset);
+    EC_ERROR_IF(yearMap == 0, DB_DELETE_BAD_YEAR);
+    eventMap = DBSearchDay(yearGroup, yearMap, monthDay >> 8,
+			   monthDay & 0xff, &dayOffset);
+    EC_ERROR_IF(eventMap == 0, DB_DELETE_BAD_DAY);
+    (void) eventMap;
+    if (DBDeleteDay(yearGroup, yearMap, dayOffset, monthDay >> 8,
+		    monthDay & 0xff, year) == 0)
+	(void) DBDeleteYear(year, yearOffset);
+    return UNDO_DELETE_EVENT;
+}
+
+@extern method GeoPlannerClass, MSG_CALENDAR_DELETE_EVENT
+{
+    (void) DeleteEvent(group, item, dayEvent);
+}
+
+/***********************************************************************
+ *		Events, times and alarms
+ ***********************************************************************/
+
+/*
+ * DBInsertEvent: the event (item, in the year's group) into the day's
+ * EventMap at the time (after the events of the same time), and into
+ * the alarm links
+ */
+void
+DBInsertEvent(DBGroup yearGroup, DBItem dayMapItem, word hourMinute,
+	      DBItem eventItem)
+{
+    EventMapHeader *map;
+    word count, i, offset;
+    EventMapStruct *ems;
+
+    map = GP_DBLock(yearGroup, dayMapItem);
+    count = map->EMH_numEvents;
+    for (i = 0; i < count; i++)
+	if ((sword) hourMinute < (sword) EventMapEvents(map)[i].EMS_time)
+	    break;
+    offset = sizeof(EventMapHeader) + i * sizeof(EventMapStruct);
+    DBUnlock(map);
+
+    GP_DBInsertAt(yearGroup, dayMapItem, offset, sizeof(EventMapStruct));
+    map = GP_DBLock(yearGroup, dayMapItem);
+    map->EMH_numEvents++;
+    ems = (EventMapStruct *) ((byte *) map + offset);
+    ems->EMS_time = hourMinute;
+    ems->EMS_event = eventItem;
+    GP_DBDirtyUnlock(map);
+
+    DBInsertAlarm(yearGroup, eventItem);
+}
+
+/*
+ * DBUpdateEventTime: the event's time changed; if it is another time
+ * the event is removed from its EventMap and inserted again
+ */
+void
+DBUpdateEventTime(DBGroup group, DBItem item, word hourMinute)
+{
+    EventStruct *event = GP_DBLock(group, item);
+    word old = PAIR(event->ES_timeHour, event->ES_timeMinute);
+    DBItem parentMap = event->ES_parentMap;
+
+    event->ES_timeMinute = hourMinute & 0xff;
+    event->ES_timeHour = hourMinute >> 8;
+    GP_DBDirtyUnlock(event);
+    if (old == hourMinute)
+	return;
+    (void) DBRemoveEvent(group, item, parentMap);
+    DBInsertEvent(group, parentMap, hourMinute, item);
+}
+
+/*
+ * CompareEventsByAlarm: the alarm times of two events compared (the
+ * year, the month/day, the hour/minute words, signed): < 0, 0, > 0
+ */
+static int
+CompareEventsByAlarm(const EventStruct *a, const EventStruct *b)
+{
+    sword x, y;
+
+    x = (sword) a->ES_alarmYear;
+    y = (sword) b->ES_alarmYear;
+    if (x == y) {
+	x = (sword) PAIR(a->ES_alarmMonth, a->ES_alarmDay);
+	y = (sword) PAIR(b->ES_alarmMonth, b->ES_alarmDay);
+	if (x == y) {
+	    x = (sword) PAIR(a->ES_alarmHour, a->ES_alarmMinute);
+	    y = (sword) PAIR(b->ES_alarmHour, b->ES_alarmMinute);
+	}
+    }
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/*
+ * DBInsertAlarm: the event into the alarm time links: searched from
+ * the next alarm backward or forward to its place (after the events of
+ * the same alarm time); then the next alarm searched again
+ */
+void
+DBInsertAlarm(DBGroup group, DBItem item)
+{
+    EventStruct *new, *cur, *other;
+    DBGroup curGroup;
+    DBItem curItem;
+    Boolean after;
+
+    new = GP_DBLock(group, item);
+    GetNextAlarm(&curGroup, &curItem);
+    EC_ERROR_IF(curItem == NIL, DB_INSERT_ALARM_BAD_ALARM);
+    cur = GP_DBLock(curGroup, curItem);
+    if (CompareEventsByAlarm(new, cur) < 0) {
+	/* search backward */
+	for (;;) {
+	    if (cur->ES_alarmPrevGr == NIL) {
+		after = FALSE;
+		break;
+	    }
+	    curGroup = cur->ES_alarmPrevGr;
+	    curItem = cur->ES_alarmPrevIt;
+	    DBUnlock(cur);
+	    cur = GP_DBLock(curGroup, curItem);
+	    if (CompareEventsByAlarm(new, cur) > 0) {
+		after = TRUE;
+		break;
+	    }
+	}
+    } else {
+	/* search forward */
+	for (;;) {
+	    if (cur->ES_alarmNextGr == NIL) {
+		after = TRUE;
+		break;
+	    }
+	    curGroup = cur->ES_alarmNextGr;
+	    curItem = cur->ES_alarmNextIt;
+	    DBUnlock(cur);
+	    cur = GP_DBLock(curGroup, curItem);
+	    if (CompareEventsByAlarm(new, cur) < 0) {
+		after = FALSE;
+		break;
+	    }
+	}
+    }
+
+    if (after) {
+	/* insert the new event AFTER the current one */
+	new->ES_alarmPrevGr = curGroup;
+	new->ES_alarmPrevIt = curItem;
+	new->ES_alarmNextGr = cur->ES_alarmNextGr;
+	new->ES_alarmNextIt = cur->ES_alarmNextIt;
+	cur->ES_alarmNextGr = group;
+	cur->ES_alarmNextIt = item;
+	GP_DBDirtyUnlock(cur);
+	if (new->ES_alarmNextGr != NIL) {
+	    other = GP_DBLock(new->ES_alarmNextGr, new->ES_alarmNextIt);
+	    other->ES_alarmPrevGr = group;
+	    other->ES_alarmPrevIt = item;
+	    GP_DBDirtyUnlock(other);
+	}
+    } else {
+	/* insert the new event BEFORE the current one */
+	new->ES_alarmNextGr = curGroup;
+	new->ES_alarmNextIt = curItem;
+	new->ES_alarmPrevGr = cur->ES_alarmPrevGr;
+	new->ES_alarmPrevIt = cur->ES_alarmPrevIt;
+	cur->ES_alarmPrevGr = group;
+	cur->ES_alarmPrevIt = item;
+	GP_DBDirtyUnlock(cur);
+	if (new->ES_alarmPrevGr != NIL) {
+	    other = GP_DBLock(new->ES_alarmPrevGr, new->ES_alarmPrevIt);
+	    other->ES_alarmNextGr = group;
+	    other->ES_alarmNextIt = item;
+	    GP_DBDirtyUnlock(other);
+	}
+    }
+    GP_DBDirtyUnlock(new);
+    SearchNextAlarm();			/* reset the next alarm ptr */
+}
+
+/*
+ * DBRemoveEvent: the event out of the alarm links and out of its
+ * EventMap (the event item itself stays: objects still refer to it);
+ * returns the number of events left in the day
+ */
+static word
+DBRemoveEvent(DBGroup group, DBItem item, DBItem eventMap)
+{
+    EventMapHeader *map;
+    word left, i;
+
+    DBDeleteAlarm(group, item);
+    map = GP_DBLock(group, eventMap);
+    left = --map->EMH_numEvents;
+    for (i = 0; EventMapEvents(map)[i].EMS_event != item; i++)
+	;
+    GP_DBDirtyUnlock(map);
+    GP_DBDeleteAt(group, eventMap,
+		  sizeof(EventMapHeader) + i * sizeof(EventMapStruct),
+		  sizeof(EventMapStruct));
+    return left;
+}
+
+/*
+ * DBDeleteAlarm: the event out of the alarm links (it has both
+ * neighbours: the dummy events end the list); if it was the next
+ * alarm, its successor is
+ */
+void
+DBDeleteAlarm(DBGroup group, DBItem item)
+{
+    DBGroup alarmGroup, nextGroup, prevGroup;
+    DBItem alarmItem, nextItem, prevItem;
+    EventStruct *event;
+
+    GetNextAlarm(&alarmGroup, &alarmItem);
+    event = GP_DBLock(group, item);
+    nextGroup = event->ES_alarmNextGr;
+    nextItem = event->ES_alarmNextIt;
+    prevGroup = event->ES_alarmPrevGr;
+    prevItem = event->ES_alarmPrevIt;
+    DBUnlock(event);
+
+    event = GP_DBLock(prevGroup, prevItem);
+    event->ES_alarmNextGr = nextGroup;
+    event->ES_alarmNextIt = nextItem;
+    GP_DBDirtyUnlock(event);
+
+    event = GP_DBLock(nextGroup, nextItem);
+    event->ES_alarmPrevGr = prevGroup;
+    event->ES_alarmPrevIt = prevItem;
+    GP_DBDirtyUnlock(event);
+
+    if (alarmGroup == group && alarmItem == item)
+	SetNextAlarm(nextGroup, nextItem);
+}
+
+/***********************************************************************
+ *		Days and years
+ ***********************************************************************/
+
+/*
+ * DBSearchDay: the EventMap item of the day in the YearMap (0 if none);
+ * *offset its offset in the YearMap
+ */
+static DBItem
+DBSearchDay(DBGroup group, DBItem yearMap, byte month, byte day,
+	    word *offset)
+{
+    word pos = DateToTablePos(month, day);
+    word *map = GP_DBLock(group, yearMap);
+    DBItem item = YearMapWord(map, pos);
+
+    *offset = pos;
+    DBUnlock(map);
+    return item;
+}
+
+/*
+ * DBCreateEventMap: an empty EventMap for the month/day in the year's
+ * group; returns its item
+ */
+static DBItem
+DBCreateEventMap(DBGroup group, byte month, byte day)
+{
+    DBItem item = GP_DBAlloc(group, sizeof(EventMapHeader));
+    EventMapHeader *map = GP_DBLock(group, item);
+
+    map->EMH_numEvents = 0;
+    map->EMH_item = item;
+    map->EMH_day = day;
+    map->EMH_month = month;
+    GP_DBDirtyUnlock(map);
+    return item;
+}
+
+/*
+ * DBCreateDay: a new day (an EventMap) at the offset of the YearMap;
+ * the YearObject told the month changed.  Returns the EventMap item.
+ */
+static DBItem
+DBCreateDay(DBGroup group, DBItem yearMap, word year, byte month,
+	    byte day, word offset)
+{
+    DBItem eventMap = DBCreateEventMap(group, month, day);
+    word *map = GP_DBLock(group, yearMap);
+
+    YearMapWord(map, yearMapDayCount)++;	/* the day count */
+    YearMapWord(map, offset) = eventMap;
+    GP_DBDirtyUnlock(map);
+    DBNotifyMonthChange(year, month);
+    return eventMap;
+}
+
+/*
+ * DBDeleteDay: the (empty) EventMap of the day at the offset of the
+ * YearMap freed and cleared; the YearObject told the month changed.
+ * Returns the number of days left in the YearMap.
+ */
+static word
+DBDeleteDay(DBGroup group, DBItem yearMap, word offset, byte month,
+	    byte day, word year)
+{
+    word *map = GP_DBLock(group, yearMap);
+    word left = --YearMapWord(map, yearMapDayCount);
+    DBItem eventMap = YearMapWord(map, offset);
+
+    YearMapWord(map, offset) = 0;
+#ifdef DO_ERROR_CHECKING
+    {
+	EventMapHeader *em;
+
+	EC_ERROR_IF(eventMap == 0, DB_DELETE_INVALID_EVENT_MAP);
+	em = GP_DBLock(group, eventMap);
+	EC_ERROR_IF(em->EMH_numEvents != 0, DB_DELETE_WRONG_EVENT_COUNT);
+	EC_ERROR_IF(em->EMH_day != day || em->EMH_month != month,
+		    DB_DELETE_WRONG_DAY);
+	DBUnlock(em);
+    }
+#else
+    (void) day;
+#endif
+    GP_DBFree(group, eventMap);
+    GP_DBDirtyUnlock(map);
+    DBNotifyMonthChange(year, month);
+    return left;
+}
+
+/*
+ * DBSearchYear: the year's group and YearMap (0, 0 if not there);
+ * *offset the offset of its YearMapStruct in the map item (where to
+ * insert it if not there)
+ */
+static void
+DBSearchYear(word year, DBGroup *group, DBItem *yearMap, word *offset)
+{
+    YearMapHeader *map;
+    YearMapStruct *yms;
+    word n;
+
+    GP_DBVerify();
+    map = GP_DBLockMap();
+    n = map->YMH_numYears;
+    yms = YearMapYears(map);
+    *group = 0;
+    *yearMap = 0;
+    for (; n; n--, yms++) {
+	if ((sword) yms->YMS_year > (sword) year)
+	    break;			/* not found */
+	if (yms->YMS_year == year) {
+	    *group = yms->YMS_group;
+	    *yearMap = yms->YMS_yearMap;
+	    break;
+	}
+    }
+    *offset = (byte *) yms - (byte *) map;
+    DBUnlock(map);
+}
+
+/*
+ * DBCreateYear: a YearMapStruct at the offset of the map item, a new
+ * group and an empty YearMap for the year; returns the YearMap item,
+ * *group the group
+ */
+static DBItem
+DBCreateYear(word offset, word year, DBGroup *group)
+{
+    DBGroupAndItem mapGI;
+    YearMapHeader *map;
+    YearMapStruct *yms;
+    DBItem yearMap;
+    void *days;
+
+    GP_DBVerify();
+    mapGI = GP_DBGetMap();
+    GP_DBInsertAt(DBGroupFromGroupAndItem(mapGI),
+		  DBItemFromGroupAndItem(mapGI), offset,
+		  sizeof(YearMapStruct));
+    map = GP_DBLock(DBGroupFromGroupAndItem(mapGI),
+		    DBItemFromGroupAndItem(mapGI));
+
+    /* allocate the new group and YearMap */
+    *group = GP_DBGroupAlloc();
+    yearMap = GP_DBAlloc(*group, YearMapSize);
+
+    /* fill in the YearMapStruct */
+    map->YMH_numYears++;
+    yms = (YearMapStruct *) ((byte *) map + offset);
+    yms->YMS_year = year;
+    yms->YMS_group = *group;
+    yms->YMS_yearMap = yearMap;
+    GP_DBDirtyUnlock(map);
+
+    /* initialize the new YearMap */
+    days = GP_DBLock(*group, yearMap);
+    ClearSomeBytes(days, YearMapSize);
+    GP_DBDirtyUnlock(days);
+    return yearMap;
+}
+
+/*
+ * DBDeleteYear: the (empty) year at the offset of the map item deleted:
+ * its YearMap freed, its group to go with the undo buffer (the deleted
+ * event in it), its YearMapStruct removed.  Returns the number of years
+ * left.
+ */
+static word
+DBDeleteYear(word year, word offset)
+{
+    DBGroupAndItem mapGI;
+    YearMapHeader *map;
+    YearMapStruct *yms;
+    DBGroup group;
+    DBItem yearMap;
+    word left;
+
+    GP_DBVerify();
+    mapGI = GP_DBGetMap();
+    map = GP_DBLock(DBGroupFromGroupAndItem(mapGI),
+		    DBItemFromGroupAndItem(mapGI));
+    left = --map->YMH_numYears;
+    yms = (YearMapStruct *) ((byte *) map + offset);
+    EC_ERROR_IF(yms->YMS_year != year, DB_DELETE_WRONG_YEAR);
+    (void) year;
+    group = yms->YMS_group;
+    yearMap = yms->YMS_yearMap;
+    GP_DBDirtyUnlock(map);
+
+#ifdef DO_ERROR_CHECKING
+    {
+	word *days = GP_DBLock(group, yearMap);
+
+	EC_ERROR_IF(YearMapWord(days, yearMapDayCount) != 0,
+		    DB_DELETE_NON_EMPTY_DAYMAP);
+	DBUnlock(days);
+    }
+#endif
+    GP_DBFree(group, yearMap);
+    UndoNotifyGroupFree(group);		/* tell undo to remove group */
+
+    GP_DBDeleteAt(DBGroupFromGroupAndItem(mapGI),
+		  DBItemFromGroupAndItem(mapGI), offset,
+		  sizeof(YearMapStruct));
+    return left;
+}
+
+/***********************************************************************
+ *		Month maps
+ ***********************************************************************/
+
+/*
+ * DBNotifyMonthChange: the YearObject told the month of the year
+ * changed (year 0: all of them)
+ */
+void
+DBNotifyMonthChange(word year, byte month)
+{
+    @send YearObject::MSG_YEAR_CHANGE_MONTH_MAP(year, month);
+}
+
+/*
+ * GetMonthMapEvents: the MonthMap of the normal events of the month
+ */
+static dword
+GetMonthMapEvents(word year, byte month)
+{
+    DBGroup group;
+    DBItem yearMap;
+    word offset;
+    const word *days;
+    dword monthMap;
+
+    DBSearchYear(year, &group, &yearMap, &offset);
+    if (!group)
+	return 0;
+    days = GP_DBLock(group, yearMap);
+    monthMap = CreateMonthMap(days, month);
+    DBUnlock((void *) days);
+    return monthMap;
+}
+
+/*
+ * CreateMonthMap: the MonthMap (bit n: day n has events) of the month
+ * of a YearMap or RepeatMap (a word per table position).  As the asm,
+ * day 0 is the table's word before day 1 (January's: the day count).
+ */
+dword
+CreateMonthMap(const word *table, byte month)
+{
+    const word *p = table + DateToTablePos(month, 31) / 2;
+    dword monthMap = 0;
+    word i;
+
+    for (i = 0; i < 32; i++, p--)	/* day 31 down to day 0 */
+	monthMap = (monthMap << 1) | (*p != 0);
+    return monthMap;
+}
+
+/*
+ * DBGetMonthMap (MSG_DB_GET_MONTH_MAP): the MonthMap of the normal and
+ * the repeat events of the month (none without a file) set into the
+ * Month object (a chunk of Interface); returned too
+ */
+@extern method GeoPlannerClass, MSG_DB_GET_MONTH_MAP
+{
+    dword monthMap = 0;
+
+    if (systemStatus & SF_VALID_FILE)
+	monthMap = GetMonthMapEvents(year, month) |
+		   GetMonthMapRepeats(year, month);
+    @send ConstructOptr(OptrToHandle(@YearObject), monthObject)::
+				MSG_MONTH_SET_MONTH_MAP(monthMap);
+    return monthMap;
+}
+
+/***********************************************************************
+ *		Undo and search
+ ***********************************************************************/
+
+/*
+ * RecreateEvent: a copy of a previously existing event (the undo
+ * buffer) inserted into the database (its EventMap made if needed);
+ * returns it.  (The asm stored the new parent map into the buffer too,
+ * not marked dirty, and copied with it locked across the allocations
+ * in its group; the C copies after them.)
+ */
+DBGroupAndItem
+RecreateEvent(DBGroup group, DBItem item)
+{
+    EventStruct *src, *dst;
+    word hourMinute, size, year;
+    byte month, day;
+    DBGroup newGroup;
+    DBItem eventMap, newItem;
+
+    src = GP_DBLock(group, item);
+    hourMinute = PAIR(src->ES_timeHour, src->ES_timeMinute);
+    size = src->ES_dataLength + sizeof(EventStruct);
+    month = src->ES_timeMonth;
+    day = src->ES_timeDay;
+    year = src->ES_timeYear;
+    DBUnlock(src);
+
+    eventMap = DBGetEventMap(year, month, day, &newGroup);
+    newItem = GP_DBAlloc(newGroup, size);
+    dst = GP_DBLock(newGroup, newItem);
+    src = GP_DBLock(group, item);
+    memcpy(dst, src, size);
+    dst->ES_parentMap = eventMap;
+    GP_DBDirtyUnlock(dst);
+    DBUnlock(src);
+
+    DBInsertEvent(newGroup, eventMap, hourMinute, newItem);
+    return DBCombineGroupAndItem(newGroup, newItem);
+}
+
+/*
+ * DatabaseGetFirstLastDate: the date of the first (last FALSE) or the
+ * last day with events; year, month and day 0 if there are none.  (The
+ * asm's scan count was the YearMap's size in bytes, read as words: the
+ * C scans the YearMap's day words only.)
+ */
+void
+DatabaseGetFirstLastDate(Boolean last, word *year, byte *month, byte *day)
+{
+    YearMapHeader *map;
+    YearMapStruct *yms;
+    DBGroup group;
+    DBItem yearMap;
+    const word *days;
+    word n, i;
+
+    *year = 0;
+    *month = 0;
+    *day = 0;
+    GP_DBVerify();
+    map = GP_DBLockMap();
+    n = map->YMH_numYears;
+    if (!n) {
+	DBUnlock(map);
+	return;
+    }
+    yms = YearMapYears(map) + (last ? n - 1 : 0);
+    *year = yms->YMS_year;
+    group = yms->YMS_group;
+    yearMap = yms->YMS_yearMap;
+    DBUnlock(map);
+
+    days = GP_DBLock(group, yearMap);
+    n = YearMapSize / 2 - 1;		/* the words after the day count */
+    for (i = 0; i < n; i++) {
+	word pos = last ? n - i : i + 1;
+
+	if (days[pos]) {
+	    TablePosToDateFar(pos * 2, month, day);
+	    break;
+	}
+    }
+    DBUnlock((void *) days);
+}
+
+/***********************************************************************
+ *		The DB stubs on the calendar's file
+ ***********************************************************************/
+
+DBGroupAndItem
+GP_DBGetMap(void)
+{
+    return DBGetMap(vmFile);
+}
+
+void *
+GP_DBLockMap(void)
+{
+    return DBLockMap(vmFile);
+}
+
+DBGroup
+GP_DBGroupAlloc(void)
+{
+    return DBGroupAlloc(vmFile);
+}
+
+DBItem
+GP_DBAlloc(DBGroup group, word size)
+{
+    return DBAlloc(vmFile, group, size);
+}
+
+void
+GP_DBReAlloc(DBGroup group, DBItem item, word size)
+{
+    DBReAlloc(vmFile, group, item, size);
+}
+
+void
+GP_DBInsertAt(DBGroup group, DBItem item, word offset, word count)
+{
+    DBInsertAt(vmFile, group, item, offset, count);
+}
+
+void
+GP_DBDeleteAt(DBGroup group, DBItem item, word offset, word count)
+{
+    DBDeleteAt(vmFile, group, item, offset, count);
+}
+
+void
+GP_DBGroupFree(DBGroup group)
+{
+    DBGroupFree(vmFile, group);
+}
+
+void
+GP_DBFree(DBGroup group, DBItem item)
+{
+    DBFree(vmFile, group, item);
+}
+
+void *
+GP_DBLock(DBGroup group, DBItem item)
+{
+    return DBLock(vmFile, group, item);
+}
+
+void
+GP_DBDirtyUnlock(void *ptr)
+{
+    DBDirty(ptr);
+    DBUnlock(ptr);
+}

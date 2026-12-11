@@ -1,0 +1,502 @@
+/*
+ * yearYearMouse.goc -- after yearYearMouse.asm: YearClass's input: the
+ * dates selected with the mouse (click, drag; a selection of several
+ * days only with CF_SELECTION) and the arrow keys, the selection drawn
+ * inverted through the month objects.
+ *
+ * Only the code of this build: no PZ_PCGEOS (the holiday setting), DBCS
+ * (the shortcut table), COL_MAJOR_MONTH (the arrows' days), Responder
+ * (BringUpDetailsDialog was only a header).
+ */
+@include "calendarInt.goh"
+
+@extern object YearView;
+
+static Boolean YearCallChildUnderPoint(optr oself, sword x, sword y,
+				       word inputState, word *monthDay,
+				       word *year);
+static void UpdateSelection(optr oself, word update, word monthDay,
+			    word year);
+
+/* the YearClass part of the year object */
+static YearInstance *
+YearDeref(optr year)
+{
+    return ObjDeref(year, word_offsetof(YearBase, Year_offset));
+}
+
+/* a date of the instance data as the asm's word: month high, day low */
+#define YEAR_MD(month, day)	(((word) (month) << 8) | (byte) (day))
+#define MD_MONTH(md)		((byte) ((md) >> 8))
+#define MD_DAY(md)		((byte) (md))
+
+static word
+YearStartMD(const YearInstance *pself)
+{
+    return YEAR_MD(pself->YI_startMonth, pself->YI_startDay);
+}
+
+static word
+YearEndMD(const YearInstance *pself)
+{
+    return YEAR_MD(pself->YI_endMonth, pself->YI_endDay);
+}
+
+static void
+YearSetStartMD(YearInstance *pself, word md)
+{
+    pself->YI_startMonth = MD_MONTH(md);
+    pself->YI_startDay = MD_DAY(md);
+}
+
+static void
+YearSetEndMD(YearInstance *pself, word md)
+{
+    pself->YI_endMonth = MD_MONTH(md);
+    pself->YI_endDay = MD_DAY(md);
+}
+
+/***********************************************************************
+ *		YearStartSelect
+ ***********************************************************************
+ * A new selection (if initialized and not already selecting): the
+ * mouse grabbed until the select is released, the day under it
+ * selected
+ */
+@extern method YearClass, MSG_META_START_SELECT
+{
+    word monthDay, year;
+
+    if (!(pself->YI_flags & (YI_NEEDS_INIT | YI_SELECT))) {
+	pself->YI_flags |= YI_SELECT | YI_CLOSEST;
+	if (!(pself->YI_flags & YI_GRAB_MOUSE)) {
+	    struct { optr child; } p;
+
+	    pself->YI_flags |= YI_GRAB_MOUSE;
+	    p.child = oself;
+	    (void) VisCallParent(oself, MSG_VIS_TAKE_GADGET_EXCL, &p,
+				 sizeof(p), NULL, 0);
+	    VisGrabMouse(oself);
+	}
+	if (YearCallChildUnderPoint(oself, xPosition, yPosition, inputState,
+				    &monthDay, &year)) {
+	    YearDeref(oself)->YI_flags &= ~YI_PIVOT_LAST;
+	    UpdateSelection(oself, 0, monthDay, year);	/* a new one */
+	}
+    }
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		YearDrawSelect, YearPtr
+ ***********************************************************************
+ * Dragging may select now; the mouse moved: over a month the selection
+ * follows it (the current selection drawn again if the mouse was out),
+ * out of the months the old selection is drawn instead
+ */
+static void
+YearPtr(optr oself, MouseReturnParams *retVal, sword x, sword y,
+	word inputState)
+{
+    YearInstance *pself = YearDeref(oself);
+    word monthDay, year;
+
+    pself->YI_flags &= ~YI_CLOSEST;
+    if ((pself->YI_flags & YI_SELECT) && (pself->YI_flags & YI_DRAG_OK)) {
+	if (YearCallChildUnderPoint(oself, x, y, inputState, &monthDay,
+				    &year)) {
+	    pself = YearDeref(oself);
+	    if (pself->YI_flags & YI_OUT_OF_BOUNDS) {
+		pself->YI_flags &= ~YI_OUT_OF_BOUNDS;
+		YearDrawSelection(oself, 0, 1);	/* the old one off */
+		YearDrawSelection(oself, 0, 0);	/* the current one */
+	    }
+	    /* the asm's ax: not zero here (an update) */
+	    UpdateSelection(oself, 1, monthDay, year);
+	} else {
+	    pself = YearDeref(oself);
+	    if (!(pself->YI_flags & YI_OUT_OF_BOUNDS)) {
+		pself->YI_flags |= YI_OUT_OF_BOUNDS;
+		YearDrawSelection(oself, 0, 0);	/* the current one off */
+		YearDrawSelection(oself, 0, 1);	/* the old one */
+	    }
+	}
+    }
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+}
+
+@extern method YearClass, MSG_META_DRAG_SELECT
+{
+    pself->YI_flags |= YI_DRAG_OK;
+    YearPtr(oself, retVal, xPosition, yPosition, inputState);
+}
+
+@extern method YearClass, MSG_META_PTR
+{
+    (void) pself;
+    YearPtr(oself, retVal, xPosition, yPosition, inputState);
+}
+
+/***********************************************************************
+ *		YearEndSelect
+ ***********************************************************************
+ * The mouse released: the selection (updated if dragged over a month)
+ * shows its events; released out of the months, the old selection
+ * comes back and the event is replayed
+ */
+@extern method YearClass, MSG_META_END_SELECT
+{
+    YearInfoFlags flags = pself->YI_flags;
+    word monthDay, year;
+
+    pself->YI_flags &= ~(YI_SELECT | YI_CLOSEST | YI_DRAG_OK |
+			 YI_GRAB_MOUSE);
+    if (flags & YI_SELECT) {
+	VisReleaseMouse(oself);
+	if (flags & YI_DRAG_OK) {
+	    if (!YearCallChildUnderPoint(oself, xPosition, yPosition,
+					 inputState, &monthDay, &year)) {
+		/* the old selection back */
+		pself = YearDeref(oself);
+		if ((pself->YI_flags & YI_SEL_REGION) &&
+		    !(pself->YI_flags & YI_OUT_OF_BOUNDS))
+		    YearDrawSelection(oself, 0, 0);
+		pself = YearDeref(oself);
+		pself->YI_flags |= YI_SEL_REGION;
+		OldRangeToCurrent(pself);
+		if (!(pself->YI_flags & YI_OUT_OF_BOUNDS))
+		    YearDrawSelection(oself, 0, 0);
+		YearDeref(oself)->YI_flags &= ~YI_OUT_OF_BOUNDS;
+		retVal->flags = MRF_REPLAY;
+		return;
+	    }
+	    YearDeref(oself)->YI_flags &= ~YI_OUT_OF_BOUNDS;
+	    UpdateSelection(oself, 1, monthDay, year);
+	}
+	@call oself::MSG_YEAR_COMPLETE_SELECTION();
+	retVal->flags = MRF_PROCESSED;
+	return;
+    }
+    pself->YI_flags &= ~YI_OUT_OF_BOUNDS;
+    retVal->flags = MRF_REPLAY;
+}
+
+/***********************************************************************
+ *		YearCallChildUnderPoint
+ ***********************************************************************
+ * MSG_META_PTR to the month under the point (VisCallChildUnderPoint);
+ * TRUE if there was one: its day (0: before its first day, 63: after
+ * the last) and month in *monthDay, its year in *year (the month's
+ * MSG_META_PTR returns them in ptrImage, yearMonth.goc)
+ */
+static Boolean
+YearCallChildUnderPoint(optr oself, sword x, sword y, word inputState,
+			word *monthDay, word *year)
+{
+    MouseReturnParams ret;
+    Boolean found;
+
+    found = VisCallChildUnderPoint(oself, MSG_META_PTR, x, y, inputState,
+				   &ret);
+    *monthDay = (word) OptrToChunk(ret.ptrImage);
+    *year = (word) OptrToHandle(ret.ptrImage);
+    return found;
+}
+
+/***********************************************************************
+ *		YearSpecNavigationQuery
+ ***********************************************************************
+ * The year takes the focus
+ */
+@extern method YearClass, MSG_SPEC_NAVIGATION_QUERY
+{
+    (void) pself;
+    return VisNavigateCommon(oself, retValue, queryOrigin, navFlags,
+			     NCF_IS_FOCUSABLE, OptrToChunk(oself));
+}
+
+/***********************************************************************
+ *		YearKbdChar
+ ***********************************************************************
+ * The arrow keys move the selection by a day (left, right) or a week
+ * (up, down), with a shift they extend it (from the pivot); the new
+ * dates are shown and their events loaded.  Other keys go to the view.
+ */
+static const KeyboardShortcut yearShortcutTable[] = {
+    GOC_KeyboardShortcut(1, 0, 0, 0, CS_CONTROL, VC_LEFT),
+    GOC_KeyboardShortcut(1, 0, 0, 1, CS_CONTROL, VC_LEFT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, CS_CONTROL, VC_RIGHT),
+    GOC_KeyboardShortcut(1, 0, 0, 1, CS_CONTROL, VC_RIGHT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, CS_CONTROL, VC_UP),
+    GOC_KeyboardShortcut(1, 0, 0, 1, CS_CONTROL, VC_UP),
+    GOC_KeyboardShortcut(1, 0, 0, 0, CS_CONTROL, VC_DOWN),
+    GOC_KeyboardShortcut(1, 0, 0, 1, CS_CONTROL, VC_DOWN)
+};
+#define YEAR_NUM_SHORTCUTS \
+	(sizeof(yearShortcutTable) / sizeof(yearShortcutTable[0]))
+
+/* YearKbdProcessArrow*: the days of each entry (left, right, up, down;
+ * each also with the extend flag) */
+static const sword yearShortcutDays[] = { -1, -1, 1, 1, -7, -7, 7, 7 };
+
+@extern method YearClass, MSG_META_KBD_CHAR
+{
+    byte charFlags = (byte) flags, shiftState = (byte) (flags >> 8);
+    word offset, entry, monthDay, year;
+    byte month, day;
+
+    if ((charFlags & (CF_FIRST_PRESS | CF_REPEAT_PRESS)) &&
+	!(shiftState & ~(SS_LSHIFT | SS_RSHIFT))) {
+	offset = FlowCheckKbdShortcut((KeyboardShortcut *) yearShortcutTable,
+				      YEAR_NUM_SHORTCUTS, character, flags,
+				      state);
+	if (offset != (word) -1) {
+	    entry = offset / sizeof(KeyboardShortcut);
+	    /* the pivot is the first day: the end moves, else the start */
+	    pself = YearDeref(oself);
+	    if (pself->YI_flags & YI_PIVOT_LAST) {
+		monthDay = YearStartMD(pself);
+		year = pself->YI_startYear;
+	    } else {
+		monthDay = YearEndMD(pself);
+		year = pself->YI_endYear;
+	    }
+	    month = MD_MONTH(monthDay);
+	    day = MD_DAY(monthDay);
+	    if (CalcDateAltered(&year, &month, &day, yearShortcutDays[entry]))
+		return;			/* error */
+	    monthDay = YEAR_MD(month, day);
+	    YearSetMonthAndYear(oself, year, month);
+	    UpdateSelection(oself, entry & 1, monthDay, year);
+	    (void) PositionYearDocument(oself);
+	    @call oself::MSG_YEAR_COMPLETE_SELECTION();
+	    return;
+	}
+    }
+    (void) @call YearView::MSG_META_FUP_KBD_CHAR(character, flags, state);
+}
+
+/***********************************************************************
+ *		OldRangeToCurrent, CurrentRangeToOld
+ ***********************************************************************
+ * The old selected range made the current one, or the current one kept
+ * as the old one
+ */
+void
+OldRangeToCurrent(YearInstance *pself)
+{
+    pself->YI_startYear = pself->YI_oldStartYear;
+    pself->YI_endYear = pself->YI_oldEndYear;
+    pself->YI_startDay = pself->YI_oldStartDay;
+    pself->YI_startMonth = pself->YI_oldStartMonth;
+    pself->YI_endDay = pself->YI_oldEndDay;
+    pself->YI_endMonth = pself->YI_oldEndMonth;
+}
+
+void
+CurrentRangeToOld(YearInstance *pself)
+{
+    pself->YI_oldStartYear = pself->YI_startYear;
+    pself->YI_oldEndYear = pself->YI_endYear;
+    pself->YI_oldStartDay = pself->YI_startDay;
+    pself->YI_oldStartMonth = pself->YI_startMonth;
+    pself->YI_oldEndDay = pself->YI_endDay;
+    pself->YI_oldEndMonth = pself->YI_endMonth;
+}
+
+/***********************************************************************
+ *		UpdateSelection
+ ***********************************************************************
+ * The selection changed to or by the date monthDay/year (day 0: a bad
+ * day): update 0, a new selection of that day; else the selection
+ * extended or shrunk to it from its pivot (the first day, or the last
+ * with YI_PIVOT_LAST), only the changed days drawn.  Without
+ * CF_SELECTION the selection is always the one day.
+ */
+static void
+UpdateSelection(optr oself, word update, word monthDay, word year)
+{
+    YearInstance *pself = YearDeref(oself);
+    word cx = monthDay, dx = year, tmp;
+
+    if (!(features & CF_SELECTION)) {
+	/* singleSelection: the old day off (if it changed) */
+	if (pself->YI_flags & YI_SEL_REGION) {
+	    if (year == pself->YI_startYear && monthDay == YearStartMD(pself))
+		return;
+	    YearDrawSelection(oself, 0, 0);
+	    pself = YearDeref(oself);
+	}
+	if (update == 0)
+	    CurrentRangeToOld(pself);
+	pself->YI_flags |= YI_SEL_REGION;
+	pself->YI_curMonth = MD_MONTH(monthDay);
+	YearSetStartMD(pself, monthDay);
+	YearSetEndMD(pself, monthDay);
+	pself->YI_startYear = year;
+	pself->YI_endYear = year;
+	DrawSelection(oself, monthDay, monthDay, 0);
+	return;
+    }
+
+    if (update == 0) {
+	/* the old selection off, the new day on */
+	if (pself->YI_flags & YI_SEL_REGION) {
+	    CurrentRangeToOld(pself);
+	    YearDrawSelection(oself, 0, 0);
+	    pself = YearDeref(oself);
+	}
+	pself->YI_flags |= YI_SEL_REGION;
+	pself->YI_curMonth = MD_MONTH(monthDay);
+	YearSetStartMD(pself, monthDay);
+	YearSetEndMD(pself, monthDay);
+	pself->YI_startYear = year;
+	pself->YI_endYear = year;
+	DrawSelection(oself, monthDay, monthDay, 0);
+	return;
+    }
+
+    pself->YI_flags |= YI_SEL_REGION;
+    if (!(pself->YI_flags & YI_PIVOT_LAST)) {
+	/* the pivot is the start date */
+	if ((sword) dx > (sword) pself->YI_endYear)
+	    goto after;
+	if (dx == pself->YI_endYear) {
+	    if ((sword) cx > (sword) YearEndMD(pself))
+		goto after;
+	    if (cx == YearEndMD(pself))
+		goto done;
+	}
+	/* first2 */
+	if ((sword) dx < (sword) pself->YI_startYear)
+	    goto before1;
+	if (dx == pself->YI_startYear &&
+	    (sword) cx < (sword) YearStartMD(pself))
+	    goto before1;
+	goto inter1;
+    } else {
+	/* the pivot is the end date */
+	if ((sword) dx < (sword) pself->YI_startYear)
+	    goto before2;
+	if (dx == pself->YI_startYear &&
+	    (sword) cx < (sword) YearStartMD(pself))
+	    goto before2;
+	/* last2 */
+	if ((sword) dx > (sword) pself->YI_endYear)
+	    goto after;
+	if (dx == pself->YI_endYear && (sword) cx > (sword) YearEndMD(pself))
+	    goto after;
+	goto inter2;
+    }
+
+inter1:
+    /* between the start and the end, the pivot the start: the days
+     * after the new end off */
+    pself->YI_endYear = dx;
+    dx = YearEndMD(pself);
+    YearSetEndMD(pself, cx);
+    cx = YEAR_MD(MD_MONTH(cx), MD_DAY(cx) + 1);	/* a day over */
+    goto drawAndDone;
+
+inter2:
+    /* between the start and the end, the pivot the end: the days
+     * before the new start off */
+    pself->YI_startYear = dx;
+    dx = cx;
+    tmp = YearStartMD(pself);
+    YearSetStartMD(pself, cx);
+    cx = tmp;
+    dx = YEAR_MD(MD_MONTH(dx), MD_DAY(dx) - 1);	/* a day back */
+    goto drawAndDone;
+
+before1:
+    /* before the start, the pivot the start: the old range off, the
+     * pivot becomes the end */
+    pself->YI_flags |= YI_PIVOT_LAST;
+    tmp = pself->YI_startYear;
+    pself->YI_startYear = dx;
+    pself->YI_endYear = tmp;
+    tmp = YearStartMD(pself);			/* the old start */
+    YearSetStartMD(pself, cx);
+    cx = tmp;
+    dx = YearEndMD(pself);			/* the old end */
+    YearSetEndMD(pself, cx);
+    DrawSelection(oself, cx, dx, 0);
+    pself = YearDeref(oself);
+    dx = cx;
+    cx = YearStartMD(pself);
+    goto drawAndDone;
+
+before2:
+    /* before the start, the pivot the end: the start moves */
+    pself->YI_startYear = dx;
+    dx = YearStartMD(pself);
+    YearSetStartMD(pself, cx);
+    dx = YEAR_MD(MD_MONTH(dx), MD_DAY(dx) - 1);	/* not the old start */
+    goto drawAndDone;
+
+after:
+    /* after the end */
+    if (pself->YI_flags & YI_PIVOT_LAST) {
+	/* the days between the start and the end (the pivot) off, the
+	 * end the start */
+	word start = YearStartMD(pself), end = YearEndMD(pself);
+
+	YearSetStartMD(pself, end);
+	DrawSelection(oself, start, YEAR_MD(MD_MONTH(end), MD_DAY(end) - 1),
+		      0);
+	pself = YearDeref(oself);
+    }
+    /* after2: the end moves, the days between the old and new end on */
+    pself->YI_flags &= ~YI_PIVOT_LAST;
+    pself->YI_endYear = dx;
+    dx = cx;
+    tmp = YearEndMD(pself);
+    YearSetEndMD(pself, cx);
+    cx = YEAR_MD(MD_MONTH(tmp), MD_DAY(tmp) + 1);	/* a day over */
+
+drawAndDone:
+    DrawSelection(oself, cx, dx, 0);
+    pself = YearDeref(oself);
+
+done:
+    /* the start's month is the current month; one day: no pivot */
+    pself->YI_curMonth = pself->YI_startMonth;
+    if (YearStartMD(pself) == YearEndMD(pself) &&
+	pself->YI_startYear == pself->YI_endYear)
+	pself->YI_flags &= ~YI_PIVOT_LAST;
+}
+
+/***********************************************************************
+ *		DrawSelection
+ ***********************************************************************
+ * The dates startMonthDay .. endMonthDay inverted, month by month
+ * (December goes on with January), in gstate or a GState of its own
+ * (gstate 0).  The asm went on with the chunk after Month12 after
+ * December: fixed, January's month object.
+ */
+void
+DrawSelection(optr oself, word startMonthDay, word endMonthDay,
+	      GStateHandle gstate)
+{
+    GStateHandle gs = gstate;
+    byte month = MD_MONTH(startMonthDay), day = MD_DAY(startMonthDay);
+    byte endMonth = MD_MONTH(endMonthDay), endDay = MD_DAY(endMonthDay);
+
+    if (!gs)
+	gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    GrSetMixMode(gs, MM_INVERT);
+    for (;;) {
+	@call YearMonthObject(month)::MSG_MONTH_SELECT_DRAW(gs, day,
+		(byte) (month == endMonth ? endDay : 32));
+	if (month == endMonth)
+	    break;
+	day = 1;			/* after the 1st month, day 1 */
+	month++;
+	if ((sbyte) month > 12)
+	    month = 1;
+    }
+    GrSetMixMode(gs, MM_COPY);
+    if (!gstate)
+	GrDestroyState(gs);
+}

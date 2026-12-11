@@ -1,0 +1,567 @@
+/*
+ * repeatCreate.goc -- after Repeat/repeatCreate.asm: the dialog box that
+ * creates or changes a repeating event (RepeatAddBox in RepeatBlock):
+ * setting it up from the current date or a RepeatStruct, enabling its
+ * gadgets for the kind of event, and reading it back into a RepeatStruct
+ * (DOS16 layout) and its text.  No C for the GPC_ONLY trigger monikers.
+ */
+@include "calendarInt.goh"
+
+@extern object RepeatAddBox;
+@extern object RepeatOKTrigger;
+@extern object RepeatFrequencyList;
+@extern object RepeatSpecifyList;
+@extern object RepeatLongDOW;
+@extern object RepeatInfoPart1;
+@extern object RepeatMonthValue;
+@extern object RepeatDateGroup;
+@extern object RepeatDateList;
+@extern object RepeatDateValue;
+@extern object RepeatShortDOW;
+@extern object RepeatOccurrence;
+@extern object RepeatTimeText;
+@extern object RepeatEventText;
+@extern object RepeatDurationList;
+@extern object RepeatStartText;
+@extern object RepeatEndText;
+@extern visMoniker NewRepeatMoniker;
+@extern visMoniker ChangeRepeatMoniker;
+
+/***********************************************************************
+ *		Small helpers (the asm's RepeatSetState, ObjMessage_repeat_*,
+ *		RepeatSetItemGroupSelection, RepeatSetCustomSpinState,
+ *		RepeatItemGroupGetSelection, RepeatCustomSpinGetIndex)
+ ***********************************************************************/
+
+/* send MSG_GEN_SET_[NOT_]ENABLED (msg) to a RepeatBlock object */
+void
+RepeatSetState(optr obj, Message msg)
+{
+    @send obj::{MSG_GEN_SET_ENABLED}msg(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* set the selection of an item group and have it send its status
+ * message (the asm passed the selection as the modified state, cx) */
+void
+RepeatSetItemGroupSelection(optr itemGroup, word selection)
+{
+    @send itemGroup::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(selection,
+							      FALSE);
+    @send itemGroup::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(selection);
+}
+
+/* set the value of a spin gadget */
+static void
+RepeatSetCustomSpinState(optr obj, byte value)
+{
+    @send obj::MSG_GEN_VALUE_SET_INTEGER_VALUE(value, FALSE);
+}
+
+/* the selection of an item group */
+static word
+RepeatItemGroupGetSelection(optr itemGroup)
+{
+    return @call itemGroup::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* the value of a spin gadget */
+static byte
+RepeatCustomSpinGetIndex(optr obj)
+{
+    return (byte) @call obj::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+}
+
+/***********************************************************************
+ *		RepeatDisplayError
+ ***********************************************************************
+ * SYNOPSIS:	Have the process display a Calendar error box (sent, as
+ *		the asm: it comes up after the handler returns).
+ * RETURN:	TRUE (the asm's carry)
+ ***********************************************************************/
+static Boolean
+RepeatDisplayError(CalErrorValue error)
+{
+    optr dest = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    @send dest::MSG_CALENDAR_DISPLAY_ERROR(error, NULL, NULL);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		RepeatDateToString, RepeatTimeToString
+ ***********************************************************************
+ * SYNOPSIS:	Put a date (short format) or a time into a text object of
+ *		RepeatBlock (the asm's RepeatDateOrTimeToString).
+ ***********************************************************************/
+static void
+RepeatDateToString(optr text, word year, word monthDay)
+{
+    DateToTextObject(text, year, monthDay >> 8, monthDay & 0xff,
+		     DTF_SHORT);
+}
+
+static void
+RepeatTimeToString(optr text, word hourMinute)
+{
+    TimeToTextObject(text, hourMinute);
+}
+
+/***********************************************************************
+ *		ClearTextField
+ ***********************************************************************
+ * SYNOPSIS:	Empty a text object of RepeatBlock.
+ ***********************************************************************/
+static void
+ClearTextField(optr text)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR("", 0);
+}
+
+/***********************************************************************
+ *		RepeatSetupDuration
+ ***********************************************************************
+ * SYNOPSIS:	Set up the duration fields (start and end dates) and, if
+ *		adjust, the duration list (Forever if the end year is
+ *		HIGH_YEAR + 1).
+ ***********************************************************************/
+static void
+RepeatSetupDuration(word startYear, word startMonthDay, word endYear,
+		    word endMonthDay, Boolean adjust)
+{
+    Boolean forever;
+
+    RepeatDateToString(@RepeatStartText, startYear, startMonthDay);
+    forever = (endYear == HIGH_YEAR + 1);
+    RepeatDateToString(@RepeatEndText, endYear, endMonthDay);
+
+    if (adjust) {
+	RepeatSetItemGroupSelection(@RepeatDurationList,
+				    forever ? MSG_GEN_SET_NOT_ENABLED :
+				    MSG_GEN_SET_ENABLED);
+    }
+}
+
+/***********************************************************************
+ *		RepeatSetupCommon
+ ***********************************************************************
+ * SYNOPSIS:	Set the OK trigger's message and the box's moniker, and
+ *		bring the box up.
+ ***********************************************************************/
+static void
+RepeatSetupCommon(Message okMsg, ChunkHandle boxMoniker)
+{
+    @send RepeatOKTrigger::MSG_GEN_TRIGGER_SET_ACTION_MSG(okMsg);
+    @send RepeatAddBox::MSG_GEN_USE_VIS_MONIKER(boxMoniker,
+						VUM_DELAYED_VIA_UI_QUEUE);
+    @send RepeatAddBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		RepeatNewEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_REPEAT_NEW_EVENT: set up the box for a new repeating
+ *		event (from today to December 31, the last time, no text).
+ ***********************************************************************/
+@extern method GeoPlannerClass, MSG_REPEAT_NEW_EVENT
+{
+    TimerDateAndTime now;
+
+    TimerGetDateAndTime(&now);
+    RepeatSetupDuration(now.TDAT_year, (now.TDAT_month << 8) | now.TDAT_day,
+			now.TDAT_year, DEC_31, FALSE);
+
+    /* Clear the event text & reset the time text */
+    RepeatTimeToString(@RepeatTimeText, repeatTime);
+    ClearTextField(@RepeatEventText);
+
+    /* Set up the dialog for use */
+    RepeatSetupCommon(MSG_REPEAT_ADD_NOW, OptrToChunk(@NewRepeatMoniker));
+}
+
+/***********************************************************************
+ *		RepeatSetDayRange
+ ***********************************************************************
+ * SYNOPSIS:	Set the day-of-month list (0: the last day) and value.
+ ***********************************************************************/
+static void
+RepeatSetDayRange(byte day)
+{
+    RepeatSetItemGroupSelection(@RepeatDateList,
+				day ? MSG_GEN_SET_ENABLED :
+				MSG_GEN_SET_NOT_ENABLED);
+    @send RepeatDateValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(day ? day : 1,
+							   FALSE);
+}
+
+/***********************************************************************
+ *		RepeatSetupControlArea
+ ***********************************************************************
+ * SYNOPSIS:	Set the frequency and specify lists of a RepeatStruct.
+ ***********************************************************************/
+static void
+RepeatSetupControlArea(const RepeatStruct *rs)
+{
+    word type = rs->RES_type;
+
+    if (type != RET_WEEKLY) {
+	RepeatSetItemGroupSelection(@RepeatSpecifyList, type & 1);
+	type &= ~1;
+    }
+    RepeatSetItemGroupSelection(@RepeatFrequencyList, type);
+}
+
+/***********************************************************************
+ *		RepeatSetupDateInfo
+ ***********************************************************************
+ * SYNOPSIS:	Set the date gadgets of a RepeatStruct: days of the week,
+ *		month, day of month, day of week, occurrence.
+ ***********************************************************************/
+static void
+RepeatSetupDateInfo(const RepeatStruct *rs)
+{
+    @send RepeatLongDOW::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+						rs->RES_DOWFlags, 0);
+    RepeatSetCustomSpinState(@RepeatMonthValue, rs->RES_month);
+    RepeatSetDayRange(rs->RES_day);
+    RepeatSetCustomSpinState(@RepeatShortDOW, rs->RES_DOW);
+    RepeatSetCustomSpinState(@RepeatOccurrence, rs->RES_occur);
+}
+
+/***********************************************************************
+ *		RepeatChangeEventLow
+ ***********************************************************************
+ * SYNOPSIS:	Set up the box with the values of a RepeatStruct and
+ *		bring it up to change it.
+ ***********************************************************************/
+void
+RepeatChangeEventLow(DBGroup group, DBItem item)
+{
+    RepeatStruct *rs = GP_DBLock(group, item);
+
+    /* Stuff the beginning and ending dates */
+    RepeatSetupDuration(rs->RES_startYear,
+			(rs->RES_startMonth << 8) | rs->RES_startDay,
+			rs->RES_endYear,
+			(rs->RES_endMonth << 8) | rs->RES_endDay, TRUE);
+
+    /* Stuff the time of day and the event text */
+    RepeatTimeToString(@RepeatTimeText, (rs->RES_hour << 8) | rs->RES_minute);
+    @call RepeatEventText::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+				(char *) rs->RES_data, rs->RES_dataLength);
+
+    /* Setup the control area and the additional date information */
+    RepeatSetupControlArea(rs);
+    RepeatSetupDateInfo(rs);
+    DBUnlock(rs);
+
+    RepeatSetupCommon(MSG_REPEAT_CHANGE_NOW,
+		      OptrToChunk(@ChangeRepeatMoniker));
+}
+
+/***********************************************************************
+ *		RepeatSetSpecify
+ ***********************************************************************
+ * SYNOPSIS:	The date (0) or day of week (1) kind of repeating event:
+ *		enable the day-of-week or the date gadgets.
+ ***********************************************************************/
+void
+RepeatSetSpecify(byte dayOfWeek)
+{
+    curRepeatType = (curRepeatType & ~1) | dayOfWeek;
+
+    RepeatSetState(@RepeatShortDOW, (curRepeatType & 1) ?
+		   MSG_GEN_SET_ENABLED : MSG_GEN_SET_NOT_ENABLED);
+    RepeatSetState(@RepeatOccurrence, (curRepeatType & 1) ?
+		   MSG_GEN_SET_ENABLED : MSG_GEN_SET_NOT_ENABLED);
+    RepeatSetState(@RepeatDateGroup, (curRepeatType & 1) ?
+		   MSG_GEN_SET_NOT_ENABLED : MSG_GEN_SET_ENABLED);
+}
+
+@extern method GeoPlannerClass, MSG_REPEAT_SET_SPECIFY
+{
+    (void) numSelections;
+    (void) stateFlags;
+    RepeatSetSpecify((byte) selection);
+}
+
+/***********************************************************************
+ *		RepeatSetFrequency
+ ***********************************************************************
+ * SYNOPSIS:	MSG_REPEAT_SET_FREQUENCY: the kind of repeating event
+ *		(weekly, monthly, yearly): enable its gadgets.
+ ***********************************************************************/
+@extern method GeoPlannerClass, MSG_REPEAT_SET_FREQUENCY
+{
+    Message notWeekly = MSG_GEN_SET_ENABLED;	/* assume not weekly */
+    Message weekly = MSG_GEN_SET_NOT_ENABLED;
+
+    (void) numSelections;
+    (void) stateFlags;
+    curRepeatType = (RepeatEventType) selection;
+    if (curRepeatType == RET_WEEKLY) {
+	notWeekly = MSG_GEN_SET_NOT_ENABLED;	/* swap the messages */
+	weekly = MSG_GEN_SET_ENABLED;
+	RepeatSetState(@RepeatOccurrence, notWeekly);
+	RepeatSetState(@RepeatShortDOW, notWeekly);
+    }
+    RepeatSetState(@RepeatSpecifyList, notWeekly);
+    RepeatSetState(@RepeatInfoPart1, notWeekly);
+
+    /* Enable/disable another group of gadgets */
+    RepeatSetState(@RepeatLongDOW, weekly);
+    if (weekly == MSG_GEN_SET_ENABLED) {
+	return;					/* weekly: we're done */
+    }
+
+    /* Either enable or disable the month field */
+    RepeatSetState(@RepeatMonthValue, curRepeatType == RET_MONTHLY_DATE ?
+		   MSG_GEN_SET_NOT_ENABLED : MSG_GEN_SET_ENABLED);
+
+    /* Finally, set the rest of the fields */
+    RepeatSetSpecify((byte) RepeatItemGroupGetSelection(@RepeatSpecifyList));
+}
+
+/***********************************************************************
+ *		RepeatSetDateExcl, RepeatSetDurationExcl
+ ***********************************************************************
+ * SYNOPSIS:	Enable or disable the day-of-month value, the duration
+ *		dates (the selection is MSG_GEN_SET_[NOT_]ENABLED).
+ ***********************************************************************/
+@extern method GeoPlannerClass, MSG_REPEAT_SET_DATE_EXCL
+{
+    (void) numSelections;
+    (void) stateFlags;
+    RepeatSetState(@RepeatDateValue, selection);
+}
+
+@extern method GeoPlannerClass, MSG_REPEAT_SET_DURATION_EXCL
+{
+    (void) numSelections;
+    (void) stateFlags;
+    RepeatSetState(@RepeatStartText, selection);
+    RepeatSetState(@RepeatEndText, selection);
+}
+
+/***********************************************************************
+ *		CreateWeekly, CreateMonthlyByDate, CreateMonthlyByDOW,
+ *		CreateYearlyByDate, CreateYearlyByDOW
+ ***********************************************************************
+ * SYNOPSIS:	Fill in the RepeatStruct for the kind of event from the
+ *		gadgets.
+ * RETURN:	TRUE if bad input (an error box is up)
+ ***********************************************************************/
+static Boolean
+CreateWeekly(RepeatStruct *rs)
+{
+    byte days = (byte) @call RepeatLongDOW::
+			MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    if (days == 0) {				/* check for no days */
+	return RepeatDisplayError(CAL_ERROR_REPEAT_WEEKLY);
+    }
+    rs->RES_DOWFlags = days;
+    return FALSE;
+}
+
+static Boolean
+CreateMonthlyByDate(RepeatStruct *rs)
+{
+    byte day = 0;				/* "last" */
+
+    if (RepeatItemGroupGetSelection(@RepeatDateList) !=
+	MSG_GEN_SET_NOT_ENABLED) {
+	day = (byte) @call RepeatDateValue::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    }
+    rs->RES_day = day;
+    return FALSE;
+}
+
+static Boolean
+CreateMonthlyByDOW(RepeatStruct *rs)
+{
+    rs->RES_DOW = RepeatCustomSpinGetIndex(@RepeatShortDOW);
+    rs->RES_occur = RepeatCustomSpinGetIndex(@RepeatOccurrence);
+    return FALSE;
+}
+
+static Boolean
+CreateYearlyByDate(RepeatStruct *rs)
+{
+    CreateMonthlyByDate(rs);
+    rs->RES_month = RepeatCustomSpinGetIndex(@RepeatMonthValue);
+
+    /* Now check for a legal day value (1984 is a leap year) */
+    if ((sbyte) CalcDaysInMonth(1984, rs->RES_month) >= (sbyte) rs->RES_day) {
+	return FALSE;
+    }
+    return RepeatDisplayError(CAL_ERROR_REPEAT_DATE_Y);
+}
+
+static Boolean
+CreateYearlyByDOW(RepeatStruct *rs)
+{
+    CreateMonthlyByDOW(rs);
+    rs->RES_month = RepeatCustomSpinGetIndex(@RepeatMonthValue);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		VerifyVisibleString
+ ***********************************************************************
+ * SYNOPSIS:	Whether at least one of the length characters of the text
+ *		block is visible (not a space).  (The asm left the block
+ *		locked; the C unlocks it.)
+ ***********************************************************************/
+static Boolean
+VerifyVisibleString(MemHandle text, word length)
+{
+    const char	*p = MemLock(text);
+    Boolean	visible = FALSE;
+
+    for (; length != 0; length--, p++) {
+	if (!LocalIsSpace((byte) *p)) {
+	    visible = TRUE;
+	    break;
+	}
+    }
+    MemUnlock(text);
+    return visible;
+}
+
+/***********************************************************************
+ *		RepeatNewCommon
+ ***********************************************************************
+ * SYNOPSIS:	Fill a RepeatStruct from the box (Add or Change) and get
+ *		its text; dismiss the box if all is valid.
+ * RETURN:	FALSE if valid: *text = the text block, *textLen = its
+ *		length; TRUE if invalid (an error box is up, no block)
+ ***********************************************************************/
+static Boolean
+RepeatNewCommon(RepeatStruct *rs, MemHandle *text, word *textLen)
+{
+    Boolean	bad;
+    word	hourMinute, year;
+    byte	month, day;
+    MemHandle	block;
+    word	len;
+
+    rs->RES_flags = EIF_REPEAT;
+    rs->RES_type = curRepeatType;		/* store the EventType */
+    rs->RES_DOWFlags = 0;			/* no flags set */
+    rs->RES_day = 1;				/* 1st day */
+    rs->RES_month = 1;				/* January */
+    rs->RES_DOW = 0;				/* Sunday */
+    rs->RES_occur = 0;				/* First */
+    rs->RES_startYear = LOW_YEAR - 1;
+    rs->RES_endYear = HIGH_YEAR + 1;
+    rs->RES_startDay = rs->RES_startMonth = 0xff;
+    rs->RES_endDay = rs->RES_endMonth = 0xff;
+
+    /* Now call the appropriate creation routine */
+    switch (curRepeatType) {
+    case RET_WEEKLY:
+	bad = CreateWeekly(rs);
+	break;
+    case RET_MONTHLY_DATE:
+	bad = CreateMonthlyByDate(rs);
+	break;
+    case RET_MONTHLY_DOW:
+	bad = CreateMonthlyByDOW(rs);
+	break;
+    case RET_YEARLY_DATE:
+	bad = CreateYearlyByDate(rs);
+	break;
+    case RET_YEARLY_DOW:
+	bad = CreateYearlyByDOW(rs);
+	break;
+    default:
+	EC_ERROR(REPEAT_NEW_BAD_REPEAT_EVENT_TYPE);
+	bad = TRUE;
+	break;
+    }
+    if (bad) {
+	return TRUE;
+    }
+
+    /* First get the time, and store it if possible */
+    if (StringToTime(@RepeatTimeText, FALSE, &hourMinute)) {
+	return TRUE;
+    }
+    rs->RES_minute = hourMinute & 0xff;
+    rs->RES_hour = hourMinute >> 8;
+    repeatTime = hourMinute;
+
+    /* Now deal with the dates (unless "forever") */
+    if (RepeatItemGroupGetSelection(@RepeatDurationList) !=
+	MSG_GEN_SET_NOT_ENABLED) {
+	if (StringToDate(@RepeatStartText, &year, &month, &day)) {
+	    return TRUE;
+	}
+	rs->RES_startYear = year;
+	rs->RES_startMonth = month;
+	rs->RES_startDay = day;
+	if (StringToDate(@RepeatEndText, &year, &month, &day)) {
+	    return TRUE;
+	}
+	if ((sword) year < (sword) rs->RES_startYear ||
+	    (year == rs->RES_startYear &&
+	     (sword) ((month << 8) | day) <
+	     (sword) ((rs->RES_startMonth << 8) | rs->RES_startDay))) {
+	    return RepeatDisplayError(CAL_ERROR_REPEAT_DATES);
+	}
+	rs->RES_endYear = year;
+	rs->RES_endMonth = month;
+	rs->RES_endDay = day;
+    }
+
+    /* Finally get the text: at least one visible character */
+    block = @call RepeatEventText::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    len = strlen(MemLock(block));
+    MemUnlock(block);
+    if (len == 0 || !VerifyVisibleString(block, len)) {
+	/* (the asm kept the block; freed) */
+	MemFree(block);
+	@send RepeatEventText::MSG_META_GRAB_FOCUS_EXCL();
+	@send RepeatEventText::MSG_META_GRAB_TARGET_EXCL();
+	return RepeatDisplayError(CAL_ERROR_REPEAT_NOTEXT);
+    }
+
+    /* Dismiss the interaction */
+    @send RepeatAddBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    *text = block;
+    *textLen = len;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		RepeatAddNow
+ ***********************************************************************
+ * SYNOPSIS:	MSG_REPEAT_ADD_NOW: add the repeating event of the box.
+ ***********************************************************************/
+@extern method GeoPlannerClass, MSG_REPEAT_ADD_NOW
+{
+    RepeatStruct	rs;
+    MemHandle		text;
+    word		textLen;
+
+    if (!RepeatNewCommon(&rs, &text, &textLen)) {
+	(void) RepeatStore(&rs, textLen, text);	/* store the event */
+    }
+}
+
+/***********************************************************************
+ *		RepeatChangeNow
+ ***********************************************************************
+ * SYNOPSIS:	MSG_REPEAT_CHANGE_NOW: change the repeating event being
+ *		changed (repeatChangeIndex) to the box's.
+ ***********************************************************************/
+@extern method GeoPlannerClass, MSG_REPEAT_CHANGE_NOW
+{
+    RepeatStruct	rs;
+    MemHandle		text;
+    word		textLen;
+
+    if (!RepeatNewCommon(&rs, &text, &textLen)) {
+	RepeatModify(&rs, textLen, text, repeatChangeIndex);
+    }
+}

@@ -1,0 +1,203 @@
+/*
+ * mainFile.goc -- after mainFile.asm: the document.  The process is the
+ * output of the document group (CalendarDocumentGroup): a new file gets
+ * its map item (YearMapHeader with the security bytes, no years, no
+ * undo buffer), the two dummy events that end the alarm links (the
+ * first at LOW_YEAR, 0/0, the last at HIGH_YEAR, 12/33: the next alarm
+ * points at it) and the RepeatMap; opening, attaching, detaching and
+ * saving keep vmFile, the cached data (undo, repeat events, next alarm)
+ * and the DayPlan and the Year in step.
+ *
+ * The file stays a file of the 16-bit Calendar: the DB items have its
+ * layout (calendarInt.goh's CALENDAR_PACKED structures), the map item
+ * its size.  The To Do list (_TODO) and the event ID array
+ * (SEARCH_EVENT_BY_ID) are off: no C.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern object YearObject;
+@extern object CalendarDocumentGroup;
+
+/*
+ * InitDummyEvent: a dummy event (no parent map, at the date, 0:00,
+ * alarm the same) linked to prev and next (both in the group; nil
+ * ends: that side's group is nil too)
+ */
+static void
+InitDummyEvent(DBGroup group, DBItem item, DBItem prev, DBItem next,
+	       word year, word monthDay)
+{
+    EventStruct *event = GP_DBLock(group, item);
+
+    event->ES_parentMap = NIL;		/* no parent map */
+    event->ES_timeYear = year;
+    event->ES_timeDay = monthDay & 0xff;
+    event->ES_timeMonth = monthDay >> 8;
+    event->ES_timeMinute = 0;
+    event->ES_timeHour = 0;
+    event->ES_alarmYear = year;
+    event->ES_alarmDay = monthDay & 0xff;
+    event->ES_alarmMonth = monthDay >> 8;
+    event->ES_alarmMinute = 0;
+    event->ES_alarmHour = 0;
+
+    /* the alarm linkage */
+    event->ES_alarmPrevGr = group;
+    event->ES_alarmPrevIt = prev;
+    event->ES_alarmNextGr = group;
+    event->ES_alarmNextIt = next;
+    if (prev == NIL)			/* one of the groups is nil */
+	event->ES_alarmPrevGr = NIL;
+    else
+	event->ES_alarmNextGr = NIL;
+    DBUnlock(event);			/* (the asm did not dirty it) */
+}
+
+/*
+ * CalendarInitializeDocumentFile
+ * (MSG_META_DOC_OUTPUT_INITIALIZE_DOCUMENT_FILE): a new file: notify
+ * dirty and synchronous update; the map item and its group, the two
+ * dummy alarm events (the next alarm the second), the RepeatMap.
+ * FALSE: no error (the asm's carry clear).
+ */
+@extern method GeoPlannerClass, MSG_META_DOC_OUTPUT_INITIALIZE_DOCUMENT_FILE
+{
+    DBGroup group;
+    DBItem mapItem, first, second;
+    YearMapHeader *map;
+
+    (void) document;
+    vmFile = file;			/* store the VM file away */
+    VMSetAttributes(file, VMA_NOTIFY_DIRTY | VMA_SYNC_UPDATE, 0);
+
+    /* the header structure */
+    group = DBGroupAlloc(file);
+    mapItem = DBAlloc(file, group, sizeof(YearMapHeader));
+    DBSetMap(file, group, mapItem);
+    second = DBAlloc(file, group, sizeof(EventStruct));
+    first = DBAlloc(file, group, sizeof(EventStruct));
+
+    map = DBLock(file, group, mapItem);
+    map->YMH_secure1 = SECURITY1;
+    map->YMH_secure2 = SECURITY2;
+    map->YMH_numYears = 0;
+    map->YMH_undoBufGr = 0;		/* no initial undo buffer */
+    map->YMH_undoBufIt = 0;
+    map->YMH_undoRmGroup = FALSE;	/* don't delete the group */
+    map->YMH_nextAlarmGr = group;	/* the next alarm */
+    map->YMH_nextAlarmIt = second;
+    DBUnlock(map);			/* (the asm did not dirty it) */
+
+    /* the alarm structures: first <-> second */
+    InitDummyEvent(group, second, first, NIL, HIGH_YEAR, HIGH_MONTH_DAY);
+    InitDummyEvent(group, first, NIL, second, LOW_YEAR, 0);
+
+    /* the repeating events stuff */
+    RepeatInitFile();
+    return FALSE;
+}
+
+/*
+ * CalendarVMFileDirty (MSG_META_VM_FILE_DIRTY): unless no file is
+ * valid, the document is not clean: told to the document group
+ */
+@extern method GeoPlannerClass, MSG_META_VM_FILE_DIRTY
+{
+    (void) file;
+    if (!(systemStatus & SF_VALID_FILE))
+	return;
+    systemStatus &= ~SF_CLEAN_VM_FILE;
+    @send CalendarDocumentGroup::MSG_GEN_DOCUMENT_GROUP_MARK_DIRTY_BY_FILE(
+								vmFile);
+}
+
+/*
+ * CalendarAttachUIToDocument (MSG_META_DOC_OUTPUT_ATTACH_UI_TO_DOCUMENT):
+ * the file valid; the repeat events started; the DayPlan's UI made
+ * available
+ */
+@extern method GeoPlannerClass, MSG_META_DOC_OUTPUT_ATTACH_UI_TO_DOCUMENT
+{
+    (void) document;
+    vmFile = file;
+    systemStatus |= SF_VALID_FILE;
+    RepeatStart();
+    @send DayPlanObject::MSG_DP_FILE_OPEN();
+}
+
+/*
+ * CalendarDetachUIFromDocument
+ * (MSG_META_DOC_OUTPUT_DETACH_UI_FROM_DOCUMENT): no valid file, no
+ * undo; the DayPlan updates its events and closes; the repeat events
+ * stopped; all months update their month maps; then no file (clearing
+ * vmFile earlier made things still using it die: eca 12/15/97)
+ */
+@extern method GeoPlannerClass, MSG_META_DOC_OUTPUT_DETACH_UI_FROM_DOCUMENT
+{
+    (void) document;
+    (void) file;
+    systemStatus &= ~SF_VALID_FILE;
+    UndoNotifyClear();
+    @call DayPlanObject::MSG_DP_FILE_CLOSE();
+    RepeatStop();
+    @send YearObject::MSG_YEAR_CHANGE_MONTH_MAP(0, 0);
+    vmFile = 0;
+}
+
+/*
+ * CalendarDestroyUIForDocument
+ * (MSG_META_DOC_OUTPUT_DESTROY_UI_FOR_DOCUMENT): all reminders
+ * destroyed (they could refer to the old file's data)
+ */
+@extern method GeoPlannerClass, MSG_META_DOC_OUTPUT_DESTROY_UI_FOR_DOCUMENT
+{
+    (void) document;
+    (void) file;
+    AlarmCheckActive((DBGroup) -1, 0);
+}
+
+/*
+ * CalendarReadCachedDataFromFile
+ * (MSG_META_DOC_OUTPUT_READ_CACHED_DATA_FROM_FILE): undo, repeat
+ * events and the alarm clock read from the file; the DayPlan
+ * re-initialized, all months update their month maps
+ */
+@extern method GeoPlannerClass,
+		MSG_META_DOC_OUTPUT_READ_CACHED_DATA_FROM_FILE
+{
+    (void) document;
+    vmFile = file;
+    UndoReset();
+    RepeatReset();
+    AlarmClockReset();
+    @send DayPlanObject::MSG_DP_RESET_UI();
+    @send YearObject::MSG_YEAR_CHANGE_MONTH_MAP(0, 0);
+}
+
+/*
+ * CalendarWriteCachedDataToFile
+ * (MSG_META_DOC_OUTPUT_WRITE_CACHED_DATA_TO_FILE): the next alarm (by
+ * UndoWrite and AlarmClockWrite) and all events of the DayPlan written
+ * back
+ */
+@extern method GeoPlannerClass,
+		MSG_META_DOC_OUTPUT_WRITE_CACHED_DATA_TO_FILE
+{
+    (void) document;
+    (void) file;
+    UndoWrite();
+    AlarmClockWrite();
+    /* BufferUpdateFlags <1, 1, 0>: write back, notify the DayPlan */
+    (void) @call DayPlanObject::MSG_DP_UPDATE_ALL_EVENTS();
+}
+
+/*
+ * CalendarSaveAsCompleted (MSG_META_DOC_OUTPUT_SAVE_AS_COMPLETED): the
+ * new file
+ */
+@extern method GeoPlannerClass, MSG_META_DOC_OUTPUT_SAVE_AS_COMPLETED
+{
+    (void) document;
+    vmFile = file;
+}

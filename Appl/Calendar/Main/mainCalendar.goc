@@ -1,0 +1,614 @@
+/*
+ * mainCalendar.goc -- after mainCalendar.asm: the process (GeoPlannerClass)
+ * opening and closing, its state, the color scheme, the date and time
+ * of the clock (MSG_CALENDAR_SET_DATE), the quick views, the searches
+ * from and to GeoDex, the error box, and the delayed dispatch of IACP's
+ * completion messages.  The variables are in mainManager.goc.
+ *
+ * Under switches this build leaves off (no C): the To Do list (_TODO),
+ * the date on the title bar (_DATE_ON_TITLE_BAR: CalendarSetMoniker),
+ * the time display (_DISPLAY_TIME), the RTCM time change alarm
+ * (USE_RTCM), Responder's quick view selection.
+ */
+@include "calendarInt.goh"
+@include <rolodex.goh>
+#include <token.h>
+
+@extern object CalendarSizeControl;
+@extern object DayPlanObject;
+@extern object YearObject;
+@extern object QuickGotoDateCtrl;
+@extern object CalendarSearch;
+@extern chunk DatafileMonikerList;
+@extern chunk ErrorArray;
+
+/* the date and time of the last MSG_CALENDAR_SET_DATE (the asm's idata) */
+static word currentYear = 0;
+static byte currentDay = 0;
+static byte currentMonth = 0;
+static byte currentMinute = (byte) -1;
+static byte currentHour = (byte) -1;
+
+/*
+ * The state block: the variables of the asm's RestoreStateBegin ..
+ * RestoreStateEnd (the block is the process's own: no DOS16 layout)
+ */
+typedef struct {
+    byte		CS_alarmsUp;
+    CalendarFeatures	CS_features;
+    ShowFlags		CS_showFlags;
+    ViewInfo		CS_viewInfo;
+    RepeatEventType	CS_curRepeatType;
+    word		CS_precedeDay;
+    byte		CS_precedeMinute;
+    byte		CS_precedeHour;
+    word		CS_repeatTime;
+    VMFileHandle	CS_vmFile;
+} CalendarState;
+
+/***********************************************************************
+ *		Color scheme
+ ***********************************************************************/
+
+/*
+ * CalendarColorScheme: the application's display scheme: the system
+ * font size kept; on a monochrome display the event and month
+ * backgrounds are white.  Returns the DisplayType, *font the system's
+ * FontID.
+ */
+DisplayType
+CalendarColorScheme(FontID *font)
+{
+    DisplayScheme scheme;
+
+    @call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(
+								&scheme);
+    sysFontSize = scheme.DS_pointSize;
+    if ((scheme.DS_displayType & DT_DISP_CLASS) == DC_GRAY_1) {
+	eventBGColor.CQ_info = CF_INDEX;
+	eventBGColor.CQ_redOrIndex = C_WHITE;
+	monthBGColor.CQ_info = CF_INDEX;
+	monthBGColor.CQ_redOrIndex = C_WHITE;
+    }
+    *font = scheme.DS_fontID;
+    return scheme.DS_displayType;
+}
+
+/***********************************************************************
+ *		Opening and closing
+ ***********************************************************************/
+
+/*
+ * CalRestoreSavedState: the variables from the state block, or their
+ * defaults if there is none
+ */
+static void
+CalRestoreSavedState(MemHandle extraState)
+{
+    const CalendarState *state;
+
+    if (!extraState) {
+	features = DEFAULT_FEATURES;
+	viewInfo = VI_BOTH | VT_CALENDAR;	/* ViewInfo<0, 1, 0, VT_CALENDAR> */
+	alarmsUp = 0;
+	showFlags = DEFAULT_SHOW_FLAGS;
+	curRepeatType = RET_WEEKLY;
+	repeatTime = (word) -1;
+	return;
+    }
+    state = MemLock(extraState);
+    alarmsUp = state->CS_alarmsUp;
+    features = state->CS_features;
+    showFlags = state->CS_showFlags;
+    viewInfo = state->CS_viewInfo;
+    curRepeatType = state->CS_curRepeatType;
+    precedeDay = state->CS_precedeDay;
+    precedeMinute = state->CS_precedeMinute;
+    precedeHour = state->CS_precedeHour;
+    repeatTime = state->CS_repeatTime;
+    vmFile = state->CS_vmFile;
+    MemUnlock(extraState);
+}
+
+/*
+ * CalendarSendToAppGCNList: the application object added to or removed
+ * from (add FALSE) one of its own GCN lists; returns it
+ */
+static optr
+CalendarSendToAppGCNList(Boolean add, word listType)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (add)
+	@send app::MSG_META_GCN_LIST_ADD(app, listType,
+					 MANUFACTURER_ID_GEOWORKS);
+    else
+	@send app::MSG_META_GCN_LIST_REMOVE(app, listType,
+					    MANUFACTURER_ID_GEOWORKS);
+    return app;
+}
+
+/*
+ * CalendarOpenAsApplication (MSG_GEN_PROCESS_OPEN_APPLICATION): the
+ * state restored and the superclass (CalendarOpenAsEngine); the alarm
+ * clock started; unless restoring from state, the view sizes
+ * initialized; the DayPlan and the Year initialized; the application
+ * on the select state and the date/time GCN lists
+ */
+@extern method GeoPlannerClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    optr app;
+
+    CalRestoreSavedState(extraState);
+    @callsuper();
+    AlarmClockStart();
+    if (!(attachFlags & AAF_RESTORING_FROM_STATE))
+	@send CalendarSizeControl::MSG_SIZE_CONTROL_INIT();
+    @send DayPlanObject::MSG_DP_INIT();
+    /* (the asm passed what its registers held: YearInit ignores it) */
+    @send YearObject::MSG_YEAR_INIT(0, 0, 0);
+    app = CalendarSendToAppGCNList(TRUE,
+			GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE);
+    GCNListAdd(app, MANUFACTURER_ID_GEOWORKS, GCNSLT_DATE_TIME);
+}
+
+/*
+ * CalendarInstallToken (MSG_GEN_PROCESS_INSTALL_TOKEN): the superclass,
+ * then the document's token ("plnr", Geoworks) from
+ * DatafileMonikerList unless it is there
+ */
+@extern method GeoPlannerClass, MSG_GEN_PROCESS_INSTALL_TOKEN
+{
+    @callsuper();
+    if (TokenGetTokenInfo(TOKEN_CHARS('p', 'l', 'n', 'r'),
+			  MANUFACTURER_ID_GEOWORKS, NULL))
+	return;
+    (void) TokenDefineToken(TOKEN_CHARS('p', 'l', 'n', 'r'),
+			    MANUFACTURER_ID_GEOWORKS,
+			    @DatafileMonikerList, 0);
+}
+
+/*
+ * CalendarOpenAsEngine (MSG_GEN_PROCESS_OPEN_ENGINE): the variables'
+ * defaults (an engine gets no state block), the superclass
+ */
+@extern method GeoPlannerClass, MSG_GEN_PROCESS_OPEN_ENGINE
+{
+    CalRestoreSavedState(0);
+    @callsuper();
+}
+
+/*
+ * CalendarCloseEngine: exiting; the state block with the variables
+ * allocated and returned
+ */
+static MemHandle
+CalendarCloseEngine(void)
+{
+    MemHandle block;
+    CalendarState *state;
+
+    systemStatus |= SF_EXITING;
+    block = MemAlloc(sizeof(CalendarState), HF_DYNAMIC | HF_SHARABLE,
+		     HAF_LOCK | HAF_NO_ERR);
+    state = MemDeref(block);
+    state->CS_alarmsUp = alarmsUp;
+    state->CS_features = features;
+    state->CS_showFlags = showFlags;
+    state->CS_viewInfo = viewInfo;
+    state->CS_curRepeatType = curRepeatType;
+    state->CS_precedeDay = precedeDay;
+    state->CS_precedeMinute = precedeMinute;
+    state->CS_precedeHour = precedeHour;
+    state->CS_repeatTime = repeatTime;
+    state->CS_vmFile = vmFile;
+    MemUnlock(block);
+    return block;
+}
+
+/*
+ * CalendarCloseApplication (MSG_GEN_PROCESS_CLOSE_APPLICATION): the
+ * DayPlan quits; off the GCN lists; the state block (returned); the
+ * alarm clock stopped.  (As the asm, no superclass.)
+ */
+@extern method GeoPlannerClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    optr app;
+    MemHandle state;
+
+    @call DayPlanObject::MSG_DP_QUIT();
+    app = CalendarSendToAppGCNList(FALSE,
+			GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE);
+    GCNListRemove(app, MANUFACTURER_ID_GEOWORKS, GCNSLT_DATE_TIME);
+    state = CalendarCloseEngine();
+    AlarmClockStop();
+    return state;
+}
+
+/*
+ * CalendarCloseEngine (MSG_GEN_PROCESS_CLOSE_ENGINE): exiting.  (The
+ * asm, the same code as for the application, allocated the state block
+ * too, which nobody took: the message returns nothing.  Not here.)
+ */
+@extern method GeoPlannerClass, MSG_GEN_PROCESS_CLOSE_ENGINE
+{
+    systemStatus |= SF_EXITING;
+}
+
+/***********************************************************************
+ *		The clock
+ ***********************************************************************/
+
+/*
+ * CalendarSetDate (MSG_CALENDAR_SET_DATE): while visible, a new date
+ * is kept; unless it is the first, the Year redraws (and shows today
+ * if the user wants the new day); a new time is kept
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_SET_DATE
+{
+    if (!(systemStatus & SF_VISIBLE))
+	return;
+    if (currentYear != year || currentMonth != month || currentDay != day) {
+	Boolean first = (currentYear == 0);
+
+	currentYear = year;
+	currentDay = day;
+	currentMonth = month;
+	if (!first) {
+	    @send YearObject::MSG_VIS_MARK_INVALID(VOF_IMAGE_INVALID,
+						   VUM_NOW);
+	    if (showFlags & SF_SHOW_NEW_DAY_ON_DATE_CHANGE)
+		@send YearObject::MSG_YEAR_VIEW_TODAY();
+	}
+    }
+    if (currentMinute != minute || currentHour != hour) {
+	currentMinute = minute;
+	currentHour = hour;
+    }
+}
+
+/***********************************************************************
+ *		Quick views
+ ***********************************************************************/
+
+/* QuickToday: today; returns the number of days */
+static word
+QuickToday(RangeStruct *range, word year, byte month, byte day)
+{
+    range->RS_startDay = range->RS_endDay = day;
+    range->RS_startMonth = range->RS_endMonth = month;
+    range->RS_startYear = range->RS_endYear = year;
+    return 1;
+}
+
+/* QuickWeek: this week, Sunday to Saturday */
+static word
+QuickWeek(RangeStruct *range, word year, byte month, byte day)
+{
+    byte dow = CalcDayOfWeek(year, month, day);
+    word y = year;
+    byte m = month, d = day;
+
+    if (dow)
+	(void) CalcDateAltered(&y, &m, &d, -(sword) dow);
+    range->RS_startDay = d;
+    range->RS_startMonth = m;
+    range->RS_startYear = y;
+    if (dow != 6)
+	(void) CalcDateAltered(&year, &month, &day, 6 - dow);
+    range->RS_endDay = day;
+    range->RS_endMonth = month;
+    range->RS_endYear = year;
+    return 7;
+}
+
+/* QuickWeekend: this (or the coming) weekend, Saturday and Sunday */
+static word
+QuickWeekend(RangeStruct *range, word year, byte month, byte day)
+{
+    byte dow = CalcDayOfWeek(year, month, day);
+    word y = year;
+    byte m = month, d = day;
+
+    if (dow != 6)		/* to Saturday: back from Sunday, else on */
+	(void) CalcDateAltered(&y, &m, &d, dow == 0 ? -1 : 6 - dow);
+    range->RS_startDay = d;
+    range->RS_startMonth = m;
+    range->RS_startYear = y;
+    if (dow)			/* to Sunday, unless it is */
+	(void) CalcDateAltered(&year, &month, &day, 7 - dow);
+    range->RS_endDay = day;
+    range->RS_endMonth = month;
+    range->RS_endYear = year;
+    return 2;
+}
+
+/* QuickMonth: this month */
+static word
+QuickMonth(RangeStruct *range, word year, byte month, byte day)
+{
+    byte days = CalcDaysInMonth(year, month);
+
+    (void) day;
+    range->RS_startDay = 1;
+    range->RS_startMonth = month;
+    range->RS_endDay = days;
+    range->RS_endMonth = month;
+    range->RS_startYear = year;
+    range->RS_endYear = year;
+    return days;
+}
+
+/* QuickQuarter: this quarter (three months) */
+static word
+QuickQuarter(RangeStruct *range, word year, byte month, byte day)
+{
+    byte next = 1;
+    word i, days;
+    byte startDay, startMonth;
+
+    for (i = 0; i < 4; i++) {	/* the first month of the next quarter */
+	next += 3;
+	if ((sbyte) month < (sbyte) next)
+	    break;
+    }
+    month = next - 3;
+    days = QuickMonth(range, year, month, day);
+    startDay = range->RS_startDay;
+    startMonth = range->RS_startMonth;
+    days += QuickMonth(range, year, month + 1, day);
+    days += QuickMonth(range, year, month + 2, day);
+    range->RS_startDay = startDay;
+    range->RS_startMonth = startMonth;
+    return days;
+}
+
+/* QuickYear: this year */
+static word
+QuickYear(RangeStruct *range, word year, byte month, byte day)
+{
+    (void) month;
+    (void) day;
+    range->RS_startDay = JAN_1 & 0xff;
+    range->RS_startMonth = JAN_1 >> 8;
+    range->RS_endDay = DEC_31 & 0xff;
+    range->RS_endMonth = DEC_31 >> 8;
+    range->RS_startYear = year;
+    range->RS_endYear = year;
+    return IsLeapYear(year) ? 366 : 365;
+}
+
+/*
+ * QuickGoto: the date of the date picker.  (The asm loaded the picker's
+ * handle into bx, its RangeStruct pointer, and stored the date at the
+ * handle's offset of the stack; the C stores it into the range.)
+ */
+static word
+QuickGoto(RangeStruct *range, word year, byte month, byte day)
+{
+    dword date = @call QuickGotoDateCtrl::MSG_PTDC_GET_DATE();
+
+    (void) year;
+    (void) month;
+    (void) day;
+    range->RS_startDay = range->RS_endDay = (byte) date;
+    range->RS_startMonth = range->RS_endMonth = (byte) (date >> 8);
+    range->RS_startYear = range->RS_endYear = (word) (date >> 16);
+    return 1;
+}
+
+/* QuickPrevious: the previous selection of the Year (0 days if none) */
+static word
+QuickPrevious(RangeStruct *range, word year, byte month, byte day)
+{
+    word days;
+
+    (void) year;
+    (void) month;
+    (void) day;
+    days = @call YearObject::MSG_YEAR_GET_SELECTION(range, YRT_PREVIOUS);
+    return range->RS_startYear ? days : 0;
+}
+
+/*
+ * QuickView (MSG_CALENDAR_QUICK): the range of the QuickEnum around
+ * today selected in the Year and shown by the DayPlan
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_QUICK
+{
+    static word (* const quickTable[])(RangeStruct *, word, byte, byte) = {
+	QuickToday, QuickWeek, QuickWeekend, QuickMonth,
+	QuickQuarter, QuickYear, QuickGoto, QuickPrevious
+    };
+    TimerDateAndTime now;
+    RangeStruct range;
+
+    TimerGetDateAndTime(&now);
+    EC_ERROR_IF(quick >= QUICK_PREVIOUS + 2 || (quick & 1),
+		QUICK_VIEW_BAD_ENUM);
+    if (!quickTable[quick / 2](&range, now.TDAT_year, now.TDAT_month,
+			       now.TDAT_day))
+	return;
+    @call YearObject::MSG_YEAR_SET_SELECTION(&range);
+    @call DayPlanObject::MSG_DP_SET_RANGE();
+}
+
+/*
+ * CalendarTimeDateControlIgnore (MSG_PTDC_SET_DATE, MSG_PTDC_SET_TIME):
+ * nothing: the system's date and time stay
+ */
+@extern method CalendarTimeDateControlClass, MSG_PTDC_SET_DATE
+{
+}
+
+@extern method CalendarTimeDateControlClass, MSG_PTDC_SET_TIME
+{
+}
+
+/***********************************************************************
+ *		Searches
+ ***********************************************************************/
+
+/*
+ * CalendarRequestSearch (MSG_CALENDAR_REQUEST_SEARCH): a search for the
+ * text of the block (from GeoDex): unless exiting, with a file and the
+ * search feature, the application brought up, the search box opened
+ * with the text and the next match found.  Without a file, an error.
+ * (As the asm, the block stays locked: its sender frees it.)
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_REQUEST_SEARCH
+{
+    const char *text;
+    EventHandle event;
+
+    if (!textBlockHandle || (systemStatus & SF_EXITING))
+	return;
+    if (!(systemStatus & SF_VALID_FILE)) {
+	@send process::MSG_CALENDAR_DISPLAY_ERROR(CAL_ERROR_NO_FILE, NULL,
+						  NULL);
+	return;
+    }
+    if (!(features & CF_DO_SEARCH))
+	return;
+    @call application::MSG_META_NOTIFY_TASK_SELECTED();
+    @call application::MSG_GEN_BRING_TO_TOP();
+    text = MemLock(textBlockHandle);
+    @send CalendarSearch::MSG_GEN_INTERACTION_INITIATE();
+    event = @record CalendarSearch::MSG_VIS_TEXT_REPLACE_ALL_PTR(text,
+								textLength);
+    @send CalendarSearch::MSG_SRC_SEND_EVENT_TO_SEARCH_TEXT(event);
+    @call CalendarSearch::MSG_SRC_FIND_NEXT();
+}
+
+/* the token of GeoDex */
+static const GeodeToken geodexToken =
+    { {'A', 'D', 'B', 'K'}, MANUFACTURER_ID_GEOWORKS };	/* ROLODEX_TOKEN */
+
+/*
+ * CallGeoDex: MSG_ROLODEX_REQUEST_SEARCH with the text block sent to
+ * GeoDex through IACP (launched if needed, as a desk accessory if
+ * Calendar is one); the block freed by MSG_META_DEC_BLOCK_REF_COUNT once
+ * every server has it.  TRUE: no connection (the block freed).
+ */
+static Boolean
+CallGeoDex(word length, MemHandle block)
+{
+    MemHandle launch;
+    AppLaunchBlock *alb;
+    AppLaunchFlags flags;
+    IACPConnection connection;
+    word servers;
+    EventHandle msg, completion;
+
+    launch = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    flags = @call application::MSG_GEN_APPLICATION_GET_LAUNCH_FLAGS() &
+	    ALF_DESK_ACCESSORY;
+    alb = MemLock(launch);
+    alb->ALB_launchFlags |= flags;
+    MemUnlock(launch);
+    connection = IACPConnect((GeodeToken *) &geodexToken,
+			     IACPSM_USER_INTERACTIBLE <<
+			     IACPCF_SERVER_MODE_OFFSET,
+			     launch, NullOptr, &servers);
+    if (connection == IACP_NO_CONNECTION) {
+	MemFree(block);
+	return TRUE;
+    }
+    MemInitRefCount(block, servers);
+    msg = @record null::MSG_ROLODEX_REQUEST_SEARCH(length, block);
+    completion = @record process::MSG_META_DEC_BLOCK_REF_COUNT(0, block);
+    IACPSendMessage(connection, msg, TO_PROCESS, completion, IACPS_CLIENT);
+    IACPShutdown(connection, NullOptr);
+    return FALSE;
+}
+
+/*
+ * CalendarSearchGeoDex (MSG_CALENDAR_SEARCH_GEODEX): the selected text
+ * of the DayPlan's target, if it is an event's text (MyTextClass), sent
+ * to GeoDex to search for; an error box if GeoDex cannot be reached.
+ * (The asm's MSG_VIS_TEXT_GET_TEXT_RANGE of the selection into a new
+ * block is MSG_VIS_TEXT_GET_SELECTION_BLOCK; an empty selection's
+ * block, which the asm left, is freed.)
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_SEARCH_GEODEX
+{
+    optr target = NullOptr;
+    VisTextGetReturnStruct ret;
+
+    (void) @call DayPlanObject::MSG_META_GET_TARGET_EXCL(&target);
+    if (!target)
+	return;
+    if (@call target::MSG_META_GET_CLASS() != &MyTextClass)
+	return;
+    @call target::MSG_VIS_TEXT_GET_SELECTION_BLOCK(&ret, 0);
+    if (!ret.VTGRS_length) {
+	if (ret.VTGRS_handle)
+	    MemFree((MemHandle) ret.VTGRS_handle);
+	return;
+    }
+    if (CallGeoDex(ret.VTGRS_length, (MemHandle) ret.VTGRS_handle))
+	@send process::MSG_CALENDAR_DISPLAY_ERROR(CAL_ERROR_NO_GEODEX, NULL,
+						  NULL);
+}
+
+/***********************************************************************
+ *		The error box
+ ***********************************************************************/
+
+/*
+ * DisplayErrorBox (MSG_CALENDAR_DISPLAY_ERROR): the error's string and
+ * CustomDialogBoxFlags from ErrorArray in a standard dialog, with the
+ * string arguments.  Returns the InteractionCommand; IC_NULL if errors
+ * are not displayed (the asm returned its ax: the message).
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_DISPLAY_ERROR
+{
+    MemHandle block = OptrToHandle(@ErrorArray);
+    const CalErrorArrayEntry *entry;
+    word response;
+
+    if (!(systemStatus & SF_DISPLAY_ERRORS))
+	return IC_NULL;
+    EC_ERROR_IF(error >= CAL_ERROR_LAST, DISPLAY_ERROR_BAD_ERROR_VALUE);
+    MemLock(block);
+    entry = (const CalErrorArrayEntry *)
+	    ((const byte *) LMemDeref(@ErrorArray) + error);
+    response = UserStandardDialog((char *) 0, (char *) 0,
+			(char *) arg2, (char *) arg1,
+			LMemDerefHandles(block, entry->CEAE_text),
+			entry->CEAE_flags);
+    MemUnlock(block);
+    return response;
+}
+
+/***********************************************************************
+ *		IACP's completion messages
+ ***********************************************************************/
+
+/*
+ * GeoPlannerDispatchEvent (MSG_META_DISPATCH_EVENT): the completion
+ * message of CallGeoDex (MSG_META_DEC_BLOCK_REF_COUNT) is dispatched
+ * later, through the queue (MSG_CALENDAR_DISPATCH_EVENT: GeoDex's
+ * password could hold the IACP message back); others now
+ */
+@extern method GeoPlannerClass, MSG_META_DISPATCH_EVENT
+{
+    optr dest;
+
+    if (ObjGetMessageInfo(eventHandle, &dest) ==
+	MSG_META_DEC_BLOCK_REF_COUNT) {
+	@send, forceQueue process::MSG_CALENDAR_DISPATCH_EVENT(eventHandle,
+							       msgFlags);
+	return;
+    }
+    @callsuper();
+}
+
+/*
+ * CalendarDispatchEvent (MSG_CALENDAR_DISPATCH_EVENT): the event
+ * dispatched by the superclass
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_DISPATCH_EVENT
+{
+    @callsuper oself::GeoPlannerClass::MSG_META_DISPATCH_EVENT(event, flags);
+}

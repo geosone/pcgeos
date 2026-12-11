@@ -1,0 +1,406 @@
+/*
+ * alarmReminder.goc -- after alarmReminder.asm: the reminders on the
+ * screen.  Each is a duplicate of the AlarmTemplate resource (its
+ * AlarmBox, a ReminderClass dialog, run by the UI thread) under the
+ * application object; the process puts them up (AlarmToScreen) and
+ * takes them down (AlarmDestroy), snoozes them (AlarmSnooze), and
+ * kills them when their event changes (AlarmCheckActive).  No To Do
+ * code (_TODO), no Responder.
+ */
+@include "calendarInt.goh"
+#include <sound.h>
+
+@extern object Calendar;
+@extern object DayPlanObject;
+@extern object AlarmBox;
+@extern object AlarmMessage;
+@extern object AlarmDate;
+@extern object AlarmTime;
+@extern object AlarmSnoozeTrigger;
+
+#define ALARM_SNOOZE_TIME	5	/* minutes */
+
+/***********************************************************************
+ *		The alarm sounds (by AlarmSound)
+ ***********************************************************************/
+static const word silentAlarmBuffer[] = {
+    General(GE_END_OF_SONG)
+};
+
+static const word quietAlarmBuffer[] = {
+    ChangeEnvelope(0, IP_ACOUSTIC_GRAND_PIANO, IT_STANDARD_TABLE),
+    DeltaTick(1),
+    VoiceOn(0, HIGH_C, DYNAMIC_MF),
+    DeltaTick(7),
+    VoiceOff(0),
+    DeltaTick(1),
+    VoiceOn(0, HIGH_E, DYNAMIC_MF),
+    DeltaTick(7),
+    VoiceOff(0),
+    DeltaTick(1),
+    VoiceOn(0, HIGH_D, DYNAMIC_MF),
+    DeltaTick(7),
+    VoiceOff(0),
+    DeltaTick(1),
+    VoiceOn(0, HIGH_C, DYNAMIC_MF),
+    DeltaTick(7),
+    VoiceOff(0),
+    General(GE_END_OF_SONG)
+};
+
+static const word normalAlarmBuffer[] = {
+    ChangeEnvelope(0, IP_FLUTE, IT_STANDARD_TABLE),
+    DeltaTick(1),
+    VoiceOn(0, HIGH_A, DYNAMIC_F),
+    DeltaTick(8),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_G, DYNAMIC_F),
+    DeltaTick(8),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_F, DYNAMIC_F),
+    DeltaTick(8),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_A, DYNAMIC_F),
+    DeltaTick(8),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_G, DYNAMIC_F),
+    DeltaTick(8),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_F, DYNAMIC_F),
+    DeltaTick(8),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_A, DYNAMIC_F),
+    DeltaTick(8),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_G, DYNAMIC_F),
+    DeltaTick(10),
+    VoiceOff(0),
+    DeltaTick(2),
+    VoiceOn(0, HIGH_F, DYNAMIC_F),
+    DeltaTick(12),
+    VoiceOff(0),
+    General(GE_END_OF_SONG)
+};
+
+/* the low C and D of the panic alarm's trill */
+#define PANIC_TRILL \
+    VoiceOn(0, LOW_C, DYNAMIC_FF), \
+    DeltaTick(5), \
+    VoiceOff(0), \
+    VoiceOn(0, LOW_D, DYNAMIC_FF), \
+    DeltaTick(5), \
+    VoiceOff(0)
+#define PANIC_BELL \
+    VoiceOn(0, LOW_C, DYNAMIC_FF), \
+    DeltaTick(18), \
+    VoiceOff(0), \
+    DeltaTick(6)
+
+static const word panicAlarmBuffer[] = {
+    ChangeEnvelope(0, IP_TINKLE_BELL, IT_STANDARD_TABLE),
+    DeltaTick(1),
+    PANIC_BELL, PANIC_BELL, PANIC_BELL, PANIC_BELL,
+    PANIC_BELL, PANIC_BELL, PANIC_BELL, PANIC_BELL,
+    PANIC_TRILL, PANIC_TRILL, PANIC_TRILL,
+    PANIC_TRILL, PANIC_TRILL, PANIC_TRILL,
+    General(GE_END_OF_SONG)
+};
+
+static const word * const alarmSounds[] = {
+    normalAlarmBuffer,		/* AS_NORMAL */
+    silentAlarmBuffer,		/* AS_SILENT */
+    quietAlarmBuffer,		/* AS_QUIET */
+    panicAlarmBuffer		/* AS_PANIC */
+};
+
+static const word alarmLength[] = {
+    sizeof(normalAlarmBuffer),
+    sizeof(silentAlarmBuffer),
+    sizeof(quietAlarmBuffer),
+    sizeof(panicAlarmBuffer)
+};
+
+/***********************************************************************
+ *		AlarmCheckActive
+ ***********************************************************************
+ * The reminders of the event group:item brought down (group -1: all;
+ * item -1: their snooze disabled), if any is up: MSG_CALENDAR_KILL_
+ * REMINDER to the application's windows list.  On the process thread.
+ */
+void
+AlarmCheckActive(DBGroup group, DBItem item)
+{
+    EventHandle ev;
+
+    if (!alarmsUp)
+	return;
+    ev = @record ReminderClass::MSG_CALENDAR_KILL_REMINDER(group, item);
+    @call Calendar::MSG_META_GCN_LIST_SEND(0, ev, 0, GAGCNLT_WINDOWS,
+					   MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		ReminderAddRemoveAlwaysInteractibleWindowsGCNList
+ ***********************************************************************
+ * The reminder on or off (MSG_META_GCN_LIST_ADD or _REMOVE) the
+ * application's always-interactable windows.
+ */
+static void
+ReminderAddRemoveAlwaysInteractibleWindowsGCNList(Message msg,
+						  optr reminder)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (msg == MSG_META_GCN_LIST_ADD)
+	@send app::MSG_META_GCN_LIST_ADD(reminder,
+					 GAGCNLT_ALWAYS_INTERACTABLE_WINDOWS,
+					 MANUFACTURER_ID_GEOWORKS);
+    else
+	@send app::MSG_META_GCN_LIST_REMOVE(reminder,
+					GAGCNLT_ALWAYS_INTERACTABLE_WINDOWS,
+					MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		AlarmToScreen
+ ***********************************************************************
+ * A reminder of the event group:item on the screen (on the process
+ * thread): the event updated if the DayPlan shows it (it may move); a
+ * copy of AlarmTemplate with the event, its text, date and time; a
+ * child of the application, usable, up, always interactable; then its
+ * sound.  Returns the EventStruct locked (the caller unlocks it).
+ *
+ * Port32: uic did not write the box's ATTR_GEN_WINDOW_CUSTOM_LAYER_ID
+ * (its data is a handle, UN_HPTR AlarmTemplate): the handle of the
+ * AlarmTemplate resource is added to each copy here.
+ */
+EventStruct *
+AlarmToScreen(DBGroup group, DBItem item)
+{
+    MemHandle template = OptrToHandle(@AlarmBox);
+    MemHandle block;
+    optr box, message;
+    EventStruct *es;
+    AlarmSound sound;
+
+    @call DayPlanObject::MSG_DP_ETE_FORCE_UPDATE(group, item);
+
+#if ERROR_CHECK
+    if (alarmsUp == 255)
+	EC_ERROR(ALARM_UP_VALUE_TOO_LARGE);
+#endif
+    alarmsUp++;
+    block = ObjDuplicateResource(template, 0, (ThreadHandle) -1);
+    box = ConstructOptr(block, OptrToChunk(@AlarmBox));
+    message = ConstructOptr(block, OptrToChunk(@AlarmMessage));
+    @call box::MSG_META_ADD_VAR_DATA(ATTR_GEN_WINDOW_CUSTOM_LAYER_ID,
+				     sizeof(template), &template);
+
+    @call box::MSG_REMINDER_STORE_EVENT(group, item);
+    es = GP_DBLock(group, item);
+    @call message::MSG_VIS_TEXT_REPLACE_ALL_PTR((const char *) es->ES_data,
+						es->ES_dataLength);
+    @call box::MSG_REMINDER_STORE_DATE_TIME(es->ES_timeYear,
+			(word) ((es->ES_timeMonth << 8) | es->ES_timeDay),
+			(word) ((es->ES_timeHour << 8) | es->ES_timeMinute));
+    @call box::MSG_CALENDAR_RESET_REMINDER();
+
+    @call GeodeGetAppObject(0)::MSG_GEN_ADD_CHILD(box,
+					CCF_MARK_DIRTY | CCO_LAST);
+    @call box::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call box::MSG_GEN_INTERACTION_INITIATE();
+    ReminderAddRemoveAlwaysInteractibleWindowsGCNList(MSG_META_GCN_LIST_ADD,
+						      box);
+
+    /* some noise to alert the user */
+    sound = (AlarmSound) ((es->ES_flags & EIF_ALARM_SOUND) >>
+			  EIF_ALARM_SOUND_OFFSET);
+    (void) UserStandardSound(SST_CUSTOM_BUFFER, alarmSounds[sound],
+			     alarmLength[sound]);
+    return es;
+}
+
+/***********************************************************************
+ *		MSG_CALENDAR_ALARM_DESTROY (GeoPlannerClass)
+ ***********************************************************************
+ * A reminder (already not usable) goes: off the application, off the
+ * always-interactable windows, its block freed.
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_ALARM_DESTROY
+{
+#if ERROR_CHECK
+    if (alarmsUp == 0)
+	EC_ERROR(ALARM_UP_VALUE_TOO_SMALL);
+#endif
+    alarmsUp--;
+    @send Calendar::MSG_GEN_REMOVE_CHILD(reminder, CCF_MARK_DIRTY);
+    ReminderAddRemoveAlwaysInteractibleWindowsGCNList(
+				MSG_META_GCN_LIST_REMOVE, reminder);
+    @send reminder::MSG_META_BLOCK_FREE();
+}
+
+/***********************************************************************
+ *		MSG_CALENDAR_ALARM_SNOOZE (GeoPlannerClass)
+ ***********************************************************************
+ * The alarm of the event group:item again in five minutes: through the
+ * DayEvent if the DayPlan shows it, else in the database (the alarm
+ * links redone).  Nothing if the file is going.
+ *
+ * Fixed: past 23:55 the asm went to the next day but left the hour at
+ * 24; it is 0.
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_ALARM_SNOOZE
+{
+    TimerDateAndTime now;
+    word year;
+    byte month, day, hour, minute;
+    word monthDay, hourMinute;
+    DayPlanFindEventResult found;
+    EventStruct *es;
+
+    TimerGetDateAndTime(&now);
+    year = now.TDAT_year;
+    month = (byte) now.TDAT_month;
+    day = (byte) now.TDAT_day;
+    hour = (byte) now.TDAT_hours;
+    minute = (byte) (now.TDAT_minutes + ALARM_SNOOZE_TIME);
+    if (minute >= 60) {
+	minute -= 60;
+	if (++hour >= 24) {
+	    hour -= 24;
+	    (void) CalcDateAltered(&year, &month, &day, 1);
+	}
+    }
+    monthDay = (word) ((month << 8) | day);
+    hourMinute = (word) ((hour << 8) | minute);
+
+    if (!(systemStatus & SF_VALID_FILE))
+	return;
+    found.DPFER_offset = 0;
+    found.DPFER_dayEvent = 0;
+    if (@call DayPlanObject::MSG_DP_ETE_FIND_EVENT(group, item, &found) &&
+	found.DPFER_dayEvent != 0) {
+	@send ConstructOptr(OptrToHandle(@DayPlanObject),
+			    found.DPFER_dayEvent)::
+			MSG_DE_SET_ALARM(year, monthDay, hourMinute);
+	return;
+    }
+
+    DBDeleteAlarm(group, item);
+    es = GP_DBLock(group, item);
+    es->ES_alarmYear = year;
+    es->ES_alarmDay = day;
+    es->ES_alarmMonth = month;
+    es->ES_alarmMinute = minute;
+    es->ES_alarmHour = hour;
+    GP_DBDirtyUnlock(es);
+    DBInsertAlarm(group, item);
+}
+
+/***********************************************************************
+ *		MSG_REMINDER_STORE_EVENT
+ ***********************************************************************
+ * The reminder's EventStruct (on the UI thread).
+ */
+@extern method ReminderClass, MSG_REMINDER_STORE_EVENT
+{
+    (void) oself;
+    pself->RCI_group = group;
+    pself->RCI_item = item;
+}
+
+/***********************************************************************
+ *		MSG_REMINDER_STORE_DATE_TIME
+ ***********************************************************************
+ * The date and time the reminder shows.
+ */
+@extern method ReminderClass, MSG_REMINDER_STORE_DATE_TIME
+{
+    (void) oself;
+    pself->RCI_minute = (byte) hourMinute;
+    pself->RCI_hour = (byte) (hourMinute >> 8);
+    pself->RCI_day = (byte) monthDay;
+    pself->RCI_month = (byte) (monthDay >> 8);
+    pself->RCI_year = year;
+}
+
+/***********************************************************************
+ *		MSG_REMINDER_SNOOZE
+ ***********************************************************************
+ * The Snooze trigger: the process (our block's owner) does it, unless
+ * the snooze was disabled (no group).
+ */
+@extern method ReminderClass, MSG_REMINDER_SNOOZE
+{
+    if (pself->RCI_group == 0)
+	return;
+    @send ConstructOptr(MemOwner(OptrToHandle(oself)), 0)::
+		MSG_CALENDAR_ALARM_SNOOZE(pself->RCI_group, pself->RCI_item);
+}
+
+/***********************************************************************
+ *		MSG_GEN_GUP_INTERACTION_COMMAND
+ ***********************************************************************
+ * A dismissed reminder becomes not usable and the process destroys it.
+ */
+@extern method ReminderClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    Boolean ret;
+
+    (void) pself;
+    ret = @callsuper();
+    if (command == IC_DISMISS) {
+	@call oself::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@send ConstructOptr(MemOwner(OptrToHandle(oself)), 0)::
+		MSG_CALENDAR_ALARM_DESTROY(oself);
+    }
+    return ret;
+}
+
+/***********************************************************************
+ *		MSG_CALENDAR_KILL_REMINDER
+ ***********************************************************************
+ * The event group:item changes or goes (AlarmCheckActive): our reminder
+ * dismissed if it is that event's (or group -1: always); item -1: the
+ * snooze disabled (no event any more).
+ */
+@extern method ReminderClass, MSG_CALENDAR_KILL_REMINDER
+{
+    if (group != 0xffff) {
+	if (item == 0xffff) {
+	    pself->RCI_group = 0;
+	    pself->RCI_item = 0;
+	    @call ConstructOptr(OptrToHandle(oself),
+				OptrToChunk(@AlarmSnoozeTrigger))::
+			MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	    return;
+	}
+	if (group != pself->RCI_group || item != pself->RCI_item)
+	    return;
+    }
+    (void) @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/***********************************************************************
+ *		MSG_CALENDAR_RESET_REMINDER
+ ***********************************************************************
+ * The date and time strings again (also after a change of format).
+ */
+@extern method ReminderClass, MSG_CALENDAR_RESET_REMINDER
+{
+    MemHandle block = OptrToHandle(oself);
+    word hourMinute = (word) ((pself->RCI_hour << 8) | pself->RCI_minute);
+
+    DateToTextObject(ConstructOptr(block, OptrToChunk(@AlarmDate)),
+		     pself->RCI_year, pself->RCI_month, pself->RCI_day,
+		     (DateTimeFormat) (DTF_LONG_CONDENSED | USES_DAY_OF_WEEK));
+    TimeToTextObject(ConstructOptr(block, OptrToChunk(@AlarmTime)),
+		     hourMinute);
+}

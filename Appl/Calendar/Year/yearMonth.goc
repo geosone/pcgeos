@@ -1,0 +1,801 @@
+/*
+ * yearMonth.goc -- after yearMonth.asm: MonthClass, one month of the year
+ * view (and the print month): its geometry (the title, the days of the
+ * week, a grid of six rows of seven dates), its drawing, the selected
+ * dates drawn inverted, the month map (a triangle on each day with
+ * events), the day under the mouse and the events drawn into the dates
+ * when printing.
+ *
+ * Only the code of this build: not COL_MAJOR_MONTH (Responder), no
+ * CLAIM_UNUSED_MONTH_SPACE (MonthGetState), HAS_MIN_WEEK_DAY_WIDTH,
+ * WEEK_NUMBERING (MonthDrawWeekNumbers), PZ_PCGEOS (the holidays), DBCS.
+ */
+@include "calendarInt.goh"
+
+@extern chunk suntext;
+@extern chunk montext;
+@extern chunk tuetext;
+@extern chunk wedtext;
+@extern chunk thutext;
+@extern chunk fritext;
+@extern chunk sattext;
+
+#define TITLE_OFFSET_Y		2	/* not COL_MAJOR_MONTH */
+#define DATES_OFFSET		2	/* hor offset for date strings */
+#define TRIANGLE_SIZE		5
+#define TRIANGLE_SIZE_CUI	12
+#define PRINT_BORDERS		2
+
+static void MonthDrawCalculate(optr oself);
+static void MonthCreateTitle(optr oself);
+static void MonthDrawTitle(optr oself, GStateHandle gstate);
+static void MonthDrawGrid(optr oself, GStateHandle gstate);
+static void MonthDrawWeekDays(optr oself, GStateHandle gstate);
+static void MonthDrawDates(optr oself, GStateHandle gstate);
+static void MonthDrawDateBG(const MonthInstance *pself, GStateHandle gstate,
+			    sword x, sword y, sbyte day, sbyte days);
+static void MonthDrawNoteToday(optr oself, GStateHandle gstate);
+static void MonthDrawMonthMap(optr oself, GStateHandle gstate);
+static void MonthDrawMonthMapDay(GStateHandle gstate, sword right,
+				 sword bottom);
+static void MonthSelectCalc(optr oself, byte firstDay, byte *lastDay,
+			    sword *left, sword *top);
+static void MonthSelectRect(const MonthInstance *pself, GStateHandle gstate,
+			    sword x, sword y);
+
+/* the MonthClass part of a month object */
+static MonthInstance *
+MonthDeref(optr month)
+{
+    return ObjDeref(month, word_offsetof(MonthBase, Month_offset));
+}
+
+/* a ColorQuad (the asm's "movdw bxax" of one) as the area color */
+static void
+MonthSetAreaColorQuad(GStateHandle gstate, const ColorQuad *c)
+{
+    GrSetAreaColor(gstate, c->CQ_info, c->CQ_redOrIndex, c->CQ_green,
+		   c->CQ_blue);
+}
+
+/* GrGetAreaColor's or GrGetTextColor's color back */
+static void
+MonthRestoreAreaColor(GStateHandle gstate, RGBColorAsDWord c)
+{
+    GrSetAreaColor(gstate, CF_RGB, RGB_RED(c), RGB_GREEN(c), RGB_BLUE(c));
+}
+
+static void
+MonthRestoreTextColor(GStateHandle gstate, RGBColorAsDWord c)
+{
+    GrSetTextColor(gstate, CF_RGB, RGB_RED(c), RGB_GREEN(c), RGB_BLUE(c));
+}
+
+/***********************************************************************
+ *		MonthDrawCalculate
+ ***********************************************************************
+ * The size of the dates (MI_dateWidth, MI_dateHeight) and the offsets
+ * of the parts of the month from its bounds: the title from
+ * (MONTH_BORDER_HORIZ, MONTH_BORDER_TOP), the days of the week at
+ * MI_offsetDOW, the grid at MI_offsetGrid; a printed month leaves
+ * 1/32 of its height between the months.  Clears MI_NEW_SIZE.
+ */
+static void
+MonthDrawCalculate(optr oself)
+{
+    MonthInstance *pself = MonthDeref(oself);
+    Rectangle r;
+    word ax, bx, cx, height, width;
+    sword room;
+
+    pself->MI_flags &= ~MI_NEW_SIZE;
+
+    /* the title, 25% of its size for descenders (37.5% on screen) */
+    ax = pself->MI_titleFont;
+    bx = MONTH_BORDER_TOP + TITLE_OFFSET_Y + ax;
+    ax = (word) ((sword) ax >> 2);
+    if (!(pself->MI_flags & MI_PRINT)) {
+	bx += ax;
+	ax = (word) ((sword) ax >> 1);
+    }
+    bx += ax;
+    pself->MI_offsetDOW = bx;
+    /* the days of the week, white space and two double-thick lines */
+    cx = pself->MI_datesFont + 5 + bx;
+    pself->MI_offsetGrid = cx;
+
+    /* the width of a date */
+    VisGetBounds(oself, &r);
+    pself = MonthDeref(oself);
+    width = (word) (r.R_right - r.R_left);
+    height = (word) (r.R_bottom - r.R_top);
+    if (pself->MI_flags & MI_PRINT)
+	height -= (word) ((sword) height >> 5);
+    width -= 2 * MONTH_BORDER_HORIZ;
+    ax = width / 7;
+    pself->MI_dateWidth = ax;
+
+    /* the rightmost position of the month */
+    pself->MI_monthRight = (word) (7 * ax + r.R_left + MONTH_BORDER_HORIZ);
+
+    /* the height: always six rows */
+    pself->MI_numberRows = 6;
+    ax = (word) (height - pself->MI_offsetGrid) / 6;
+    pself->MI_dateHeight = ax;
+    pself->MI_monthBottom = (word) (6 * ax);
+
+    /* center the month horizontally (not when printing) */
+    pself->MI_leftMargin = MONTH_BORDER_HORIZ;
+    if (pself->MI_flags & MI_PRINT)
+	return;
+    VisGetBounds(oself, &r);
+    pself = MonthDeref(oself);
+    room = (sword) (r.R_right - pself->MI_monthRight - MONTH_BORDER_HORIZ);
+    if (room <= 0)
+	return;
+    room = (sword) ((word) (room + 1) >> 1);
+    pself->MI_leftMargin += room;
+    pself->MI_monthRight += room;
+}
+
+/***********************************************************************
+ *		MonthSetMonth
+ ***********************************************************************
+ * The month object's month, year and font sizes: a new month or year
+ * sets MI_NEW_MONTH (and finds its first day and its length, clears
+ * the month map), new sizes MI_NEW_SIZE.
+ */
+@extern method MonthClass, MSG_MONTH_SET_MONTH
+{
+    (void) oself;
+    if (month != pself->MI_month || year != pself->MI_year) {
+	pself->MI_flags |= MI_NEW_MONTH;
+	pself->MI_year = year;
+	pself->MI_month = month;
+	pself->MI_firstDayPos = CalcDayOfWeek(year, month, 1);
+	pself->MI_daysThisMonth = CalcDaysInMonth(year, month);
+	pself->MI_monthMap = 0;
+    }
+    if (pself->MI_datesFont != datesSize ||
+	pself->MI_titleFont != titleSize) {
+	pself->MI_flags |= MI_NEW_SIZE;
+	pself->MI_datesFont = datesSize;
+	pself->MI_titleFont = titleSize;
+    }
+}
+
+/***********************************************************************
+ *		MonthSetState
+ ***********************************************************************
+ * MonthInfoFlags cleared and set
+ */
+@extern method MonthClass, MSG_MONTH_SET_STATE
+{
+    (void) oself;
+    pself->MI_flags &= ~clear;
+    pself->MI_flags |= set;
+}
+
+/***********************************************************************
+ *		MonthSetMonthMap
+ ***********************************************************************
+ * The month's map of days with events: the days that newly have events
+ * get their triangle, those that no longer have them lose it (the
+ * triangles are drawn inverted), unless the month has no year yet.
+ */
+@extern method MonthClass, MSG_MONTH_SET_MONTH_MAP
+{
+    dword clearMap;
+    GStateHandle gstate;
+
+    if (pself->MI_year != 0) {
+	clearMap = ~monthMap & pself->MI_monthMap;
+	pself->MI_monthMap = ~pself->MI_monthMap & monthMap;
+	/* the asm called MonthClass's superclass: MonthClass has no
+	 * handler of its own */
+	gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	MonthDrawMonthMap(oself, gstate);
+	MonthDeref(oself)->MI_monthMap = clearMap;
+	MonthDrawMonthMap(oself, gstate);
+	GrDestroyState(gstate);
+	pself = MonthDeref(oself);
+    }
+    pself->MI_monthMap = monthMap;
+}
+
+/***********************************************************************
+ *		MonthInvalidateTitle
+ ***********************************************************************
+ * The title area invalidated in the window, its coordinates made
+ * relative to the view's origin
+ */
+@extern method MonthClass, MSG_MONTH_INVALIDATE_TITLE
+{
+    Rectangle r;
+    sword left, top, right, bottom;
+
+    VisGetBounds(oself, &r);
+    pself = MonthDeref(oself);
+    left = (sword) (r.R_left + pself->MI_leftMargin + 1);
+    top = (sword) (r.R_top + MONTH_BORDER_TOP + 1);
+    right = (sword) (pself->MI_monthRight - 1);
+    bottom = (sword) (r.R_top + pself->MI_offsetDOW - 1);
+    WinInvalReg(window, NULL, (word) (left - originX),
+		(word) (top - originY), (word) (right - originX),
+		(word) (bottom - originY));
+}
+
+/***********************************************************************
+ *		MonthDraw
+ ***********************************************************************
+ * A new month gets its title (and asks for its month map), a new size
+ * its geometry; then the title, the grid, the days of the week, today's
+ * frame, the dates and the month map (printing: the grid again over
+ * the dates' backgrounds, no month map)
+ */
+@extern method MonthClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    if (pself->MI_flags & MI_NEW_MONTH)
+	MonthCreateTitle(oself);
+    pself = MonthDeref(oself);
+    if (pself->MI_flags & MI_NEW_SIZE)
+	MonthDrawCalculate(oself);
+    pself = MonthDeref(oself);
+
+    GrSetFont(gstate, pself->MI_fontID,
+	      (WWFixedAsDWord) pself->MI_titleFont << 16);
+    MonthDrawTitle(oself, gstate);
+    pself = MonthDeref(oself);
+    GrSetFont(gstate, pself->MI_fontID,
+	      (WWFixedAsDWord) pself->MI_datesFont << 16);
+    GrSetLineEnd(gstate, LE_BUTTCAP);
+
+    MonthDrawGrid(oself, gstate);
+    MonthDrawWeekDays(oself, gstate);
+    MonthDrawNoteToday(oself, gstate);
+    MonthDrawDates(oself, gstate);
+    if (MonthDeref(oself)->MI_flags & MI_PRINT)
+	MonthDrawGrid(oself, gstate);
+    else
+	MonthDrawMonthMap(oself, gstate);
+}
+
+/***********************************************************************
+ *		MonthCreateTitle
+ ***********************************************************************
+ * The title string (the month, with the year if MI_YEAR_TITLE) into
+ * MI_titleString; clears MI_NEW_MONTH and asks the process for the
+ * month map.  The asm passed whatever day was in dl: the formats show
+ * no day, 1 here.  The string is made in a buffer of the stack and
+ * copied (at most the instance's 31 characters).
+ */
+static void
+MonthCreateTitle(optr oself)
+{
+    MonthInstance *pself = MonthDeref(oself);
+    TCHAR buf[DATE_BUFFER_SIZE];
+    word year;
+    byte month;
+    DateTimeFormat format;
+
+    pself->MI_flags &= ~MI_NEW_MONTH;
+    year = pself->MI_year;
+    month = pself->MI_month;
+    format = (pself->MI_flags & MI_YEAR_TITLE) ? DTF_MY_LONG : DTF_MONTH;
+    CreateDateString(year, month, 1, format, buf);
+    pself = MonthDeref(oself);
+    strncpy(pself->MI_titleString, buf, sizeof(pself->MI_titleString) - 1);
+    pself->MI_titleString[sizeof(pself->MI_titleString) - 1] = 0;
+
+    @send process::MSG_DB_GET_MONTH_MAP(year, month, OptrToChunk(oself));
+}
+
+/***********************************************************************
+ *		MonthDrawTitle
+ ***********************************************************************
+ * The title centered in the title area: black text, or white text on a
+ * black area if the month has the focus
+ */
+static void
+MonthDrawTitle(optr oself, GStateHandle gstate)
+{
+    MonthInstance *pself;
+    RGBColorAsDWord textColor, areaColor;
+    Rectangle r;
+    sword left, top, right, bottom, center;
+    word width;
+
+    textColor = GrGetTextColor(gstate);
+    areaColor = GrGetAreaColor(gstate);
+    pself = MonthDeref(oself);
+    if (pself->MI_flags & MI_HAS_FOCUS) {
+	GrSetTextColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+	GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    }
+
+    /* the bounds of the title area */
+    VisGetBounds(oself, &r);
+    pself = MonthDeref(oself);
+    left = (sword) (r.R_left + pself->MI_leftMargin);
+    top = (sword) (r.R_top + MONTH_BORDER_TOP);
+    right = (sword) pself->MI_monthRight;
+    bottom = (sword) (r.R_top + pself->MI_offsetDOW);
+    if (pself->MI_flags & MI_HAS_FOCUS)
+	GrFillRect(gstate, left, top, right, bottom);
+
+    /* centered; things look better a bit up (Don 9/30/99) */
+    width = GrTextWidth(gstate, pself->MI_titleString, 0);
+    center = (sword) (right - left - width) >> 1;
+    GrDrawText(gstate, (sword) (left + center),
+	       (sword) (top + TITLE_OFFSET_Y - 1), pself->MI_titleString, 0);
+
+    MonthRestoreAreaColor(gstate, areaColor);
+    MonthRestoreTextColor(gstate, textColor);
+}
+
+/***********************************************************************
+ *		MonthDrawGrid
+ ***********************************************************************
+ * The grid: six vertical lines between the dates (the outer ones are
+ * the rectangle around the month), a double-thick line under the title
+ * and one under the days of the week, a line under each row, then a
+ * 2-pixel rectangle around the month
+ */
+static void
+DrawThickLine(GStateHandle gstate, sword x1, sword y1, sword x2, sword y2)
+{
+    WWFixedAsDWord width = GrGetLineWidth(gstate);
+
+    GrSetLineWidth(gstate, (WWFixedAsDWord) 2 << 16);
+    GrDrawLine(gstate, x1, y1, x2, y2);
+    GrSetLineWidth(gstate, width);
+}
+
+static void
+MonthDrawGrid(optr oself, GStateHandle gstate)
+{
+    MonthInstance *pself;
+    Rectangle r;
+    sword adjLeft, adjTop, x, y, top, bottom, right;
+    sbyte rows;
+    WWFixedAsDWord width;
+
+    VisGetBounds(oself, &r);
+    pself = MonthDeref(oself);
+    adjLeft = (sword) (r.R_left + pself->MI_leftMargin);
+    adjTop = (sword) (r.R_top + MONTH_BORDER_TOP);
+
+    /* the vertical lines */
+    x = adjLeft;
+    top = (sword) (r.R_top + pself->MI_offsetDOW);
+    bottom = (sword) (r.R_top + pself->MI_offsetGrid +
+		      pself->MI_monthBottom);
+    for (rows = 0; rows < 6; rows++) {
+	x = (sword) (x + pself->MI_dateWidth);
+	GrDrawLine(gstate, x, top, x, bottom);
+    }
+
+    /* the line between the title and the days of the week */
+    right = (sword) pself->MI_monthRight;
+    y = (sword) (r.R_top + pself->MI_offsetDOW);
+    DrawThickLine(gstate, adjLeft, y, right, y);
+
+    /* a thick line under the days of the week, then the rows */
+    y = (sword) (r.R_top + pself->MI_offsetGrid);
+    DrawThickLine(gstate, adjLeft, y, right, y);
+    rows = (sbyte) (pself->MI_numberRows - 1);
+    do {
+	y = (sword) (y + pself->MI_dateHeight);
+	GrDrawLine(gstate, adjLeft, y, right, y);
+	rows--;
+    } while (rows >= 0);
+
+    /* the 2-pixel rectangle around the month */
+    width = GrGetLineWidth(gstate);
+    GrSetLineWidth(gstate, (WWFixedAsDWord) 2 << 16);
+    GrDrawRect(gstate, adjLeft, adjTop, (sword) (right + 1),
+	       (sword) (y + 1));
+    GrSetLineWidth(gstate, width);
+}
+
+/***********************************************************************
+ *		MonthDrawWeekDays
+ ***********************************************************************
+ * The days of the week (DataBlock's suntext .. sattext) centered over
+ * the date columns.  The asm drew the chunk's size of characters, its
+ * null included (a character the fonts do not draw); here the string
+ * up to its null.
+ */
+static void
+MonthDrawWeekDays(optr oself, GStateHandle gstate)
+{
+    const optr days[7] = {
+	@suntext, @montext, @tuetext, @wedtext, @thutext, @fritext,
+	@sattext
+    };
+    MonthInstance *pself;
+    Rectangle r;
+    MemHandle block;
+    const TCHAR *str;
+    sword x, y;
+    word dateWidth, center;
+    int i;
+
+    VisGetBounds(oself, &r);
+    pself = MonthDeref(oself);
+    dateWidth = pself->MI_dateWidth;
+    x = (sword) (r.R_left + pself->MI_leftMargin);
+    y = (sword) (r.R_top + pself->MI_offsetDOW + 1);
+
+    block = OptrToHandle(days[0]);
+    MemLock(block);
+    for (i = 0; i < 7; i++) {
+	str = LMemDerefHandles(block, OptrToChunk(days[i]));
+	center = (word) (dateWidth - GrTextWidth(gstate, str, 0)) >> 1;
+	x = (sword) (x + center);
+	GrDrawText(gstate, x, y, str, 0);
+	x = (sword) (x - center + dateWidth);
+    }
+    MemUnlock(block);
+}
+
+/***********************************************************************
+ *		MonthDrawDates
+ ***********************************************************************
+ * The date strings in the grid, each date's background first (the 42
+ * grid positions)
+ */
+static void
+MonthDrawDates(optr oself, GStateHandle gstate)
+{
+    MonthInstance *pself;
+    Rectangle r;
+    sword x, y, left;
+    sbyte day, days;
+    char ones = '1', tens = '0';
+    char *str;
+
+    VisGetBounds(oself, &r);
+    pself = MonthDeref(oself);
+    x = (sword) (r.R_left + pself->MI_leftMargin + DATES_OFFSET);
+    y = (sword) (r.R_top + pself->MI_offsetGrid);
+    day = (sbyte) -pself->MI_firstDayPos;
+    days = (sbyte) pself->MI_daysThisMonth;
+    left = x;
+    pself->MI_lastDayGrid = (byte) (day + 42);
+    str = pself->MI_dateString;
+    str[2] = 0;
+
+    for (;;) {
+	day++;
+	MonthDrawDateBG(pself, gstate, x, y, day, days);
+	if (day > 0 && day <= days) {
+	    if (tens == '0') {
+		str[0] = ones;
+		str[1] = 0;
+	    } else {
+		str[0] = tens;
+		str[1] = ones;
+	    }
+	    GrDrawText(gstate, x, y, str, 0);
+	    if (++ones > '9') {
+		ones = '0';
+		tens++;
+	    }
+	}
+	if ((byte) day == pself->MI_lastDayGrid)
+	    break;
+	x = (sword) (x + pself->MI_dateWidth);
+	if (x >= (sword) pself->MI_monthRight) {
+	    x = left;
+	    y = (sword) (y + pself->MI_dateHeight);
+	}
+    }
+}
+
+/***********************************************************************
+ *		MonthDrawDateBG
+ ***********************************************************************
+ * The background of a date (x, y: its string's position): on screen
+ * only the days of the month; printing, only the grid positions that
+ * are no day (easier to read, saves ink)
+ */
+static void
+MonthDrawDateBG(const MonthInstance *pself, GStateHandle gstate, sword x,
+		sword y, sbyte day, sbyte days)
+{
+    RGBColorAsDWord old;
+    sword left;
+
+    if (!(pself->MI_flags & MI_PRINT)) {
+	if (day <= 0 || day > days)
+	    return;
+    } else if (day > 0 && day <= days)
+	return;
+
+    old = GrGetAreaColor(gstate);
+    MonthSetAreaColorQuad(gstate, &monthBGColor);
+    left = (sword) (x - DATES_OFFSET);
+    GrFillRect(gstate, (sword) (left + 1), (sword) (y + 1),
+	       (sword) (left + pself->MI_dateWidth),
+	       (sword) (y + pself->MI_dateHeight));
+    MonthRestoreAreaColor(gstate, old);
+}
+
+/***********************************************************************
+ *		MonthDrawNoteToday
+ ***********************************************************************
+ * A frame around today's date if the month is today's (not printing)
+ */
+static void
+MonthDrawNoteToday(optr oself, GStateHandle gstate)
+{
+    MonthInstance *pself = MonthDeref(oself);
+    TimerDateAndTime now;
+    byte last;
+    sword left, top;
+
+    if (pself->MI_flags & MI_PRINT)
+	return;
+    TimerGetDateAndTime(&now);
+    if (now.TDAT_year != pself->MI_year || now.TDAT_month != pself->MI_month)
+	return;
+    last = (byte) now.TDAT_day;
+    MonthSelectCalc(oself, (byte) now.TDAT_day, &last, &left, &top);
+    pself = MonthDeref(oself);
+    GrDrawRect(gstate, (sword) (left + 1), (sword) (top + 1),
+	       (sword) (left + pself->MI_dateWidth - 1),
+	       (sword) (top + pself->MI_dateHeight - 1));
+}
+
+/***********************************************************************
+ *		MonthDrawMonthMap
+ ***********************************************************************
+ * The month map: a triangle (inverted) in the lower right corner of
+ * each day whose bit is set (bit 0, day 0, unused), not when printing
+ */
+static void
+MonthDrawMonthMap(optr oself, GStateHandle gstate)
+{
+    MonthInstance *pself;
+    VisInstance *vself;
+    dword map;
+    word bits;
+    byte day, last;
+    sword x, y;
+
+    GrSetMixMode(gstate, MM_INVERT);
+    last = 32;				/* the true last day comes back */
+    MonthSelectCalc(oself, 1, &last, &x, &y);
+    pself = MonthDeref(oself);
+    vself = ObjDerefVis(oself);
+    map = pself->MI_monthMap;
+    if (!(pself->MI_flags & MI_PRINT) && map != 0) {
+	bits = (word) map >> 1;		/* day 0 out */
+	x = (sword) (x + pself->MI_dateWidth - 1);	/* right side */
+	y = (sword) (y + pself->MI_dateHeight - 1);	/* bottom */
+	day = 1;
+	do {
+	    if (bits & 1)
+		MonthDrawMonthMapDay(gstate, x, y);
+	    bits >>= 1;
+	    day++;
+	    if (day == 16)
+		bits = (word) (map >> 16);
+	    x = (sword) (x + pself->MI_dateWidth);
+	    if (x > (sword) pself->MI_monthRight) {
+		x = (sword) (vself->VI_bounds.R_left + pself->MI_leftMargin +
+			     pself->MI_dateWidth - 1);
+		y = (sword) (y + pself->MI_dateHeight);
+	    }
+	} while ((sbyte) day <= (sbyte) last);
+    }
+    GrSetMixMode(gstate, MM_COPY);
+}
+
+/*
+ * MonthDrawMonthMapDay: the triangle of a day with events (right,
+ * bottom: the day's lower right corner); larger in the introductory UI
+ * (the CUI's calendar is maximized, -Don 5/14/00)
+ */
+static void
+MonthDrawMonthMapDay(GStateHandle gstate, sword right, sword bottom)
+{
+    MonthMapDayStruct t;
+
+    right--;
+    bottom--;
+    t.MMDS_point1.P_x = right;
+    t.MMDS_point1.P_y = bottom;
+    t.MMDS_point2.P_x = right;
+    t.MMDS_point2.P_y = bottom;
+    t.MMDS_point3.P_x = right;
+    t.MMDS_point3.P_y = bottom;
+    t.MMDS_point1.P_x -= TRIANGLE_SIZE;
+    t.MMDS_point3.P_y -= TRIANGLE_SIZE;
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY) {
+	t.MMDS_point1.P_x -= TRIANGLE_SIZE_CUI - TRIANGLE_SIZE;
+	t.MMDS_point3.P_y -= TRIANGLE_SIZE_CUI - TRIANGLE_SIZE;
+    }
+    GrFillPolygon(gstate, ODD_EVEN, &t.MMDS_point1, 3);
+}
+
+/***********************************************************************
+ *		MonthSelectDraw
+ ***********************************************************************
+ * The days firstDay .. lastDay of the month filled (the caller has set
+ * the invert mix mode), row by row
+ */
+@extern method MonthClass, MSG_MONTH_SELECT_DRAW
+{
+    sbyte first = (sbyte) firstDay, last = (sbyte) lastDay;
+    byte lastCalc;
+    sword x, y, left;
+    word count;
+
+    if (first > last || last < 1 ||
+	first > (sbyte) pself->MI_daysThisMonth)
+	return;
+    if (first < 1)
+	first = 1;
+    lastCalc = (byte) last;
+    MonthSelectCalc(oself, (byte) first, &lastCalc, &x, &y);
+    pself = MonthDeref(oself);
+    left = (sword) (((VisInstance *) ObjDerefVis(oself))->VI_bounds.R_left +
+		    pself->MI_leftMargin);
+    count = (byte) (lastCalc - (byte) first + 1);
+    while (count--) {
+	MonthSelectRect(pself, gstate, x, y);
+	x = (sword) (x + pself->MI_dateWidth);
+	if (x >= (sword) pself->MI_monthRight) {
+	    x = left;
+	    y = (sword) (y + pself->MI_dateHeight);
+	}
+    }
+}
+
+/***********************************************************************
+ *		MonthSelectCalc
+ ***********************************************************************
+ * The upper left corner (*left, *top) of the day firstDay; *lastDay
+ * limited to the days of the month.  Recalculates the geometry if
+ * MI_NEW_SIZE.
+ */
+static void
+MonthSelectCalc(optr oself, byte firstDay, byte *lastDay, sword *left,
+		sword *top)
+{
+    MonthInstance *pself = MonthDeref(oself);
+    VisInstance *vself;
+    byte pos, row, column;
+
+    if (pself->MI_flags & MI_NEW_SIZE) {
+	MonthDrawCalculate(oself);
+	pself = MonthDeref(oself);
+    }
+    pos = (byte) (firstDay + pself->MI_firstDayPos - 1);
+    row = pos / 7;
+    column = pos % 7;
+    vself = ObjDerefVis(oself);
+    *top = (sword) (row * pself->MI_dateHeight + pself->MI_offsetGrid +
+		    vself->VI_bounds.R_top);
+    *left = (sword) (column * pself->MI_dateWidth + pself->MI_leftMargin +
+		     vself->VI_bounds.R_left);
+    if ((sbyte) *lastDay > (sbyte) pself->MI_daysThisMonth)
+	*lastDay = pself->MI_daysThisMonth;
+}
+
+/*
+ * MonthSelectRect: one date filled (inverted), inside its grid lines
+ */
+static void
+MonthSelectRect(const MonthInstance *pself, GStateHandle gstate, sword x,
+		sword y)
+{
+    GrFillRect(gstate, (sword) (x + 2), (sword) (y + 2),
+	       (sword) (x + pself->MI_dateWidth - 1),
+	       (sword) (y + pself->MI_dateHeight - 1));
+}
+
+/***********************************************************************
+ *		MonthMetaPtr
+ ***********************************************************************
+ * The day under the mouse, for the year object (YearCallChildUnderPoint
+ * in yearYearMouse.goc).  The asm returned cl = day (0: before the
+ * first day, 63: after the last), ch = the month, dx = the year; here
+ * retVal->ptrImage as the asm's dx:cx: the year its handle part, the
+ * month/day word its chunk part.
+ */
+@extern method MonthClass, MSG_META_PTR
+{
+    MonthInstance *mself;
+    VisInstance *vself;
+    word x = (word) xPosition, y = (word) yPosition;
+    byte day, column, row, pos;
+
+    (void) inputState;
+    if (pself->MI_flags & MI_NEW_SIZE)
+	MonthDrawCalculate(oself);
+
+    /* MonthMetaPtrCalc */
+    vself = ObjDerefVis(oself);
+    x -= vself->VI_bounds.R_left;
+    y -= vself->VI_bounds.R_top;
+    mself = MonthDeref(oself);
+    y -= mself->MI_offsetGrid;
+    if ((sword) x < (sword) mself->MI_leftMargin || (sword) y < 0) {
+	day = 0;			/* before the first day */
+    } else {
+	x -= mself->MI_leftMargin;
+	column = (byte) (x / mself->MI_dateWidth);
+	row = (byte) (y / mself->MI_dateHeight);
+	if ((sbyte) column > 6) {
+	    day = 63;			/* after the last day */
+	} else {
+	    pos = (byte) (row * 7 + column);
+	    if ((sbyte) pos < (sbyte) mself->MI_firstDayPos) {
+		day = 0;
+	    } else {
+		day = (byte) (pos - mself->MI_firstDayPos + 1);
+		if ((sbyte) day > (sbyte) mself->MI_daysThisMonth)
+		    day = 63;
+	    }
+	}
+    }
+    retVal->ptrImage = ConstructOptr(mself->MI_year,
+				     ((word) mself->MI_month << 8) | day);
+}
+
+/***********************************************************************
+ *		MonthSetFont
+ ***********************************************************************/
+@extern method MonthClass, MSG_MONTH_SET_FONT
+{
+    (void) oself;
+    pself->MI_fontID = font;
+}
+
+/***********************************************************************
+ *		MonthDrawEvents
+ ***********************************************************************
+ * The events of the month's days drawn into the dates (printing): the
+ * DayPlan draws them from a MonthPrintRangeStruct.
+ *
+ * The asm queued MSG_DP_PRINT_DATES_EVENTS with the structure on the
+ * stack (a copy went with the event) and returned: the DayPlan (the
+ * process thread) prints after the year object's MSG_PRINT_START_PRINTING
+ * (the UI thread) is done and calls the print control itself.  The C
+ * message passes a pointer and so cannot be queued with a copy, and a
+ * call would deadlock (the DayPlan calls the print control, run by the
+ * waiting UI thread): the structure is this module's monthPrintRange,
+ * which lives until the next print (one print job at a time).
+ */
+static MonthPrintRangeStruct monthPrintRange;
+
+@extern method MonthClass, MSG_MONTH_DRAW_EVENTS
+{
+    MonthPrintRangeStruct *m = &monthPrintRange;
+    byte last = 32;
+    sword x, y;
+
+    MonthSelectCalc(oself, 1, &last, &x, &y);
+    pself = MonthDeref(oself);
+    memset(m, 0, sizeof(*m));
+    m->MPRS_struct.PRS_range.RS_startYear = pself->MI_year;
+    m->MPRS_struct.PRS_range.RS_endYear = pself->MI_year;
+    m->MPRS_struct.PRS_range.RS_startMonth = pself->MI_month;
+    m->MPRS_struct.PRS_range.RS_endMonth = pself->MI_month;
+    m->MPRS_dateWidth = pself->MI_dateWidth;
+    m->MPRS_struct.PRS_width = pself->MI_dateWidth - PRINT_BORDERS;
+    m->MPRS_dateHeight = pself->MI_dateHeight;
+    m->MPRS_struct.PRS_height = pself->MI_dateHeight - pself->MI_datesFont;
+    y = (sword) (y + pself->MI_datesFont);	/* below the date */
+    m->MPRS_struct.PRS_gstate = gstate;
+    m->MPRS_struct.PRS_pointSize = 9;
+    m->MPRS_struct.PRS_specialValue = 1;	/* limit to one page */
+    m->MPRS_newXOffset = (word) x;
+    m->MPRS_newYOffset = (word) y;
+    @send dayPlan::MSG_DP_PRINT_DATES_EVENTS(m, pself->MI_firstDayPos,
+					     last);
+}

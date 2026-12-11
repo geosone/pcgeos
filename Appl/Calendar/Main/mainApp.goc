@@ -1,0 +1,507 @@
+/*
+ * mainApp.goc -- after mainApp.asm: the application object
+ * (CalendarAppClass): attaching and detaching (the reminders told), the
+ * date/time and select state notifications, the UI that depends on the
+ * visible dialogs and the document state, the user levels (options,
+ * features, fine tuning).
+ *
+ * Under switches this build leaves off (no C): GPC's single document
+ * control, PZ_PCGEOS's holidays (SetHoliday), PRODUCT_NDO2000's options
+ * change, the RTCM date/time (USE_RTCM: the GCN notification is
+ * handled).  CalendarAppUserLevelStatus is under "if 0" in the asm.
+ */
+@include "calendarInt.goh"
+
+@extern object Calendar;
+@extern object ViewMenu;
+@extern object OptionsMenu;
+@extern object PreferencesEntry;
+@extern object GeoDexTrigger;
+@extern object RepeatDynamicList;
+@extern object CalendarPrintOptions;
+@extern object IncludeEventsList;
+@extern object EventsEntry;
+@extern object PrintOutputType;
+@extern object UserLevelList;
+@extern object QuickWeekTrigger;
+@extern object QuickWeekendTrigger;
+@extern object QuickMonthTrigger;
+@extern object QuickQuarterTrigger;
+@extern object QuickYearTrigger;
+@extern object CalendarPageSetup;
+@extern object EditAlarm;
+@extern object PrecedeValues;
+@extern object ViewBothGroup;
+@extern object ViewModeChoices;
+@extern object ViewDataList;
+@extern object PreferencesBox;
+@extern object QuickSubGroup;
+@extern object RepeatBox;
+@extern object CalendarSearch;
+@extern object CalendarDocumentControl;
+@extern object QuickDayTrigger;
+@extern object DayPlanObject;
+@extern object ViewBothList;
+@extern object PlannerPrimary;
+@extern object UtilitiesMenu;
+@extern object FeaturesList;
+@extern object FineTuneDialog;
+@extern object SetUserLevelDialog;
+@extern chunk ResetOptionsQueryString;
+
+/* the CalendarFeatures of the user levels (UIInterfaceLevel order) */
+static const CalendarFeatures settingsTable[] = {
+    INTRODUCTORY_FEATURES,
+    BEGINNING_FEATURES,
+    INTERMEDIATE_FEATURES,
+    INTERMEDIATE_FEATURES
+};
+#define NUM_SETTINGS	(sizeof(settingsTable) / sizeof(settingsTable[0]))
+
+static const char featuresKey[] = "features";
+
+/*
+ * SendToReminders: the event (of ReminderClass) sent to the windows GCN
+ * list (the reminders), by the superclass
+ */
+static void
+SendToReminders(optr oself, EventHandle event)
+{
+    @callsuper oself::CalendarAppClass::MSG_META_GCN_LIST_SEND(0, event, 0,
+				GAGCNLT_WINDOWS, MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		Attach and detach
+ ***********************************************************************/
+
+/*
+ * CalendarAttach (MSG_META_ATTACH; in C the application's attach is
+ * MSG_META_ATTACH_OBJECT): at the introductory level its own .ini
+ * category ("calendar0") and no view menu; without the system's options
+ * menu no options menu nor preferences; the superclass; then the
+ * reminders reset their date and time strings
+ */
+@extern method CalendarAppClass, MSG_META_ATTACH_OBJECT
+{
+    (void) pself;
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY) {
+	char *cat = ObjVarAddData(oself, ATTR_GEN_INIT_FILE_CATEGORY, 10);
+
+	memcpy(cat, "calendar0", 10);
+	@send ViewMenu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+    if (!(UserGetInterfaceOptions() & UIIO_OPTIONS_MENU)) {
+	@send OptionsMenu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@send PreferencesEntry::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+    @callsuper();
+    SendToReminders(oself,
+		    @record ReminderClass::MSG_CALENDAR_RESET_REMINDER());
+}
+
+/*
+ * CalendarDetach (MSG_META_DETACH): with reminders up, they go (their
+ * snooze off); the superclass
+ */
+@extern method CalendarAppClass, MSG_META_DETACH
+{
+    (void) pself;
+    if (alarmsUp)
+	SendToReminders(oself,
+		@record ReminderClass::MSG_CALENDAR_KILL_REMINDER(0, -1));
+    @callsuper();
+}
+
+/***********************************************************************
+ *		Notifications
+ ***********************************************************************/
+
+/*
+ * CalendarDateTimeChangeNotification (MSG_NOTIFY_DATE_TIME_CHANGE): the
+ * process told (through its queue); the superclass
+ */
+@extern method CalendarAppClass, MSG_NOTIFY_DATE_TIME_CHANGE
+{
+    (void) pself;
+    @send, forceQueue process::MSG_CALENDAR_TIME_CHANGE();
+    @callsuper();
+}
+
+/*
+ * CalendarNotifyWithDataBlock (MSG_META_NOTIFY_WITH_DATA_BLOCK): a
+ * select state change enables the GeoDex lookup if there is a
+ * selection to copy; the superclass
+ */
+@extern method CalendarAppClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    (void) pself;
+    if (data && manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_SELECT_STATE_CHANGE) {
+	const NotifySelectStateChange *nssc = MemLock(data);
+
+	/* (the asm's update mode: the notification type, which is
+	 * VUM_DELAYED_VIA_UI_QUEUE) */
+	if (nssc->NSSC_clipboardableSelection)
+	    @send GeoDexTrigger::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	else
+	    @send GeoDexTrigger::MSG_GEN_SET_NOT_ENABLED(
+						VUM_DELAYED_VIA_UI_QUEUE);
+	MemUnlock(data);
+    }
+    @callsuper();
+}
+
+/*
+ * UpdateSetToDocState: the object enabled or not as the document state
+ */
+static void
+UpdateSetToDocState(optr obj, Message msg)
+{
+    @send {MSG_GEN_SET_ENABLED} obj::(msg)(VUM_NOW);
+}
+
+/*
+ * UpdateUI: the UI of the visible groups that the data changed: the
+ * repeat dialog's list of repeat events; the print dialog's display and
+ * events options (no events output without a document)
+ */
+static void
+UpdateUI(optr oself, VisibilityUIGroups groups, VisibilityUIData data)
+{
+    Message state =
+	((CalendarAppInstance *) ObjDerefGen(oself))->CAI_documentState;
+
+    if ((groups & VUIG_REPEAT_DIALOG_BOX) && (data & VUID_REPEAT_EVENTS)) {
+	@send, forceQueue RepeatDynamicList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+						RepeatGetNumEvents());
+	@send, forceQueue RepeatDynamicList::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(
+								FALSE);
+    }
+    if ((groups & VUIG_PRINT_DIALOG_BOX) && (data & VUID_DOCUMENT_STATE)) {
+	@send CalendarPrintOptions::MSG_MY_PRINT_UPDATE_DISPLAY_DATA();
+	UpdateSetToDocState(@IncludeEventsList, state);
+	UpdateSetToDocState(@EventsEntry, state);
+	if (state == MSG_GEN_SET_NOT_ENABLED &&
+	    @call PrintOutputType::MSG_GEN_ITEM_GROUP_GET_SELECTION() ==
+	    MPOT_EVENTS) {
+	    @send PrintOutputType::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							MPOT_GR_MONTH, FALSE);
+	    @send PrintOutputType::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+	}
+    }
+}
+
+/*
+ * CalendarVisibilityNotification
+ * (MSG_GEN_APPLICATION_VISIBILITY_NOTIFICATION): the groups (the
+ * ATTR_GEN_VISIBILITY_DATA's first word: the optr's handle) that become
+ * visible are added and their UI updated; those that close removed
+ */
+@extern method CalendarAppClass, MSG_GEN_APPLICATION_VISIBILITY_NOTIFICATION
+{
+    VisibilityUIGroups groups = (VisibilityUIGroups) OptrToHandle(obj);
+
+    if (!opening) {
+	pself->CAI_visibilityGroups &= ~groups;
+	return;
+    }
+    pself->CAI_visibilityGroups |= groups;
+    UpdateUI(oself, groups, VUID_DOCUMENT_STATE | VUID_REPEAT_EVENTS);
+}
+
+/*
+ * UpdateVisibilityData: MSG_CALENDAR_APP_SET_VISIBILITY_DATA sent to the
+ * application object
+ */
+void
+UpdateVisibilityData(word cx, word dx, VisibilityUIData which)
+{
+    @send Calendar::MSG_CALENDAR_APP_SET_VISIBILITY_DATA(cx, dx, which);
+}
+
+/*
+ * CalendarSetVisibilityData (MSG_CALENDAR_APP_SET_VISIBILITY_DATA): a
+ * new document state (data1: MSG_GEN_SET_[NOT_]ENABLED) is kept, or the
+ * repeat events changed; the UI of the visible groups updated
+ */
+@extern method CalendarAppClass, MSG_CALENDAR_APP_SET_VISIBILITY_DATA
+{
+    (void) data2;
+    if (type & VUID_DOCUMENT_STATE) {
+	if (data1 == pself->CAI_documentState)
+	    return;
+	pself->CAI_documentState = data1;
+    } else
+	EC_ERROR_IF(!(type & VUID_REPEAT_EVENTS),
+		    CALENDAR_APP_ILLEGAL_NOTIFY_UI_DATA_TYPE_PASSED);
+    UpdateUI(oself, pself->CAI_visibilityGroups, type);
+}
+
+/***********************************************************************
+ *		Options and user levels
+ ***********************************************************************/
+
+/*
+ * CalendarLoadOptions (MSG_META_LOAD_OPTIONS, MSG_META_RESET_OPTIONS):
+ * the superclass; without features in the .ini file, the user level of
+ * the system's launch level (applied)
+ */
+static void
+CalendarLoadOptions(optr oself)
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    word value;
+    CalendarFeatures level;
+
+    @call oself::MSG_META_GET_INI_CATEGORY(cat);
+    if (!InitFileReadInteger(cat, featuresKey, &value))
+	return;
+    level = settingsTable[UserGetDefaultLaunchLevel()];
+    if (@call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION() == level)
+	return;
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(level,
+								  FALSE);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send UserLevelList::MSG_GEN_APPLY();
+}
+
+@extern method CalendarAppClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    CalendarLoadOptions(oself);
+}
+
+@extern method CalendarAppClass, MSG_META_RESET_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    CalendarLoadOptions(oself);
+}
+
+#define UT(o)		{ GAUC_USABILITY, o }
+#define UT_END(o)	{ GAUTF_END_OF_LIST | GAUC_USABILITY, o }
+#define UT_RECALC_END(o) \
+	{ GAUTF_END_OF_LIST | GAUC_RECALC_CONTROLLER, o }
+
+static const GenAppUsabilityTuple selectionList[] = {
+    UT(@QuickWeekTrigger),
+    UT(@QuickWeekendTrigger),
+    UT(@QuickMonthTrigger),
+    UT(@QuickQuarterTrigger),
+    UT_END(@QuickYearTrigger)
+};
+
+static const GenAppUsabilityTuple pageSetupList[] = {
+    UT_END(@CalendarPageSetup)
+};
+
+static const GenAppUsabilityTuple alarmsList[] = {
+    UT(@EditAlarm),
+    UT_END(@PrecedeValues)
+};
+
+static const GenAppUsabilityTuple viewBothList[] = {
+    UT(@ViewBothGroup),
+    UT_END(@ViewModeChoices)
+};
+
+static const GenAppUsabilityTuple viewDataList[] = {
+    UT_END(@ViewDataList)
+};
+
+static const GenAppUsabilityTuple preferencesList[] = {
+    UT_END(@PreferencesBox)
+};
+
+static const GenAppUsabilityTuple quickPreviousList[] = {
+    UT_END(@QuickSubGroup)
+};
+
+static const GenAppUsabilityTuple repeatEventsList[] = {
+    UT_END(@RepeatBox)
+};
+
+static const GenAppUsabilityTuple searchList[] = {
+    UT_END(@CalendarSearch)
+};
+
+static const GenAppUsabilityTuple geodexLookupList[] = {
+    UT_END(@GeoDexTrigger)
+};
+
+/* the lists of the CalendarFeatures bits, from the top bit down */
+static const GenAppUsabilityTuple * const usabilityTable[] = {
+    selectionList,		/* CF_SELECTION */
+    pageSetupList,		/* CF_PAGE_SETUP */
+    alarmsList,			/* CF_ALARMS */
+    viewBothList,		/* CF_VIEW_BOTH */
+    viewDataList,		/* CF_VIEW_DATA */
+    preferencesList,		/* CF_PREFERENCES */
+    quickPreviousList,		/* CF_QUICK_PREVIOUS */
+    repeatEventsList,		/* CF_REPEAT_EVENTS */
+    searchList,			/* CF_DO_SEARCH */
+    geodexLookupList		/* CF_GEODEX_LOOKUP */
+};
+
+#define USABILITY_TABLE_LENGTH \
+    (sizeof(usabilityTable) / sizeof(usabilityTable[0]))
+
+static const GenAppUsabilityTuple levelTable[] = {
+    UT_RECALC_END(@CalendarDocumentControl)
+};
+
+#define UTILITIES_MENU_ITEMS	(CF_REPEAT_EVENTS | CF_GEODEX_LOOKUP)
+
+/*
+ * CalendarUpdateAppFeatures (MSG_GEN_APPLICATION_UPDATE_APP_FEATURES):
+ * the general routine with our tables; then for the features that
+ * changed (as the features now are): no selection shows one day, the
+ * DayPlan redraws its alarms, the view both list follows its feature
+ * (and the primary resizes), without the view data the one month size,
+ * the utilities menu usable if it has an item
+ */
+@extern method CalendarAppClass, MSG_GEN_APPLICATION_UPDATE_APP_FEATURES
+{
+    (void) pself;
+    (void) table;
+    (void) tableLength;
+    (void) levelTable;
+    (void) featuresOn;
+    @call oself::MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE(
+		unReparentObject, reparentObject,
+		(GenAppUsabilityTuple *) levelTable, USABILITY_TABLE_LENGTH,
+		(void *) usabilityTable, appOpeningFlag, oldLevel, level,
+		featuresChanged, featuresOn);
+
+    if ((featuresChanged & CF_SELECTION) && !(features & CF_SELECTION))
+	@send QuickDayTrigger::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    if (featuresChanged & CF_ALARMS)
+	@send DayPlanObject::MSG_VIS_INVALIDATE();
+    if (featuresChanged & CF_VIEW_BOTH) {
+	@send ViewBothList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+			(features & CF_VIEW_BOTH) ? VI_BOTH : 0, 0);
+	@send ViewBothList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(
+							VI_BOTH, 0);
+	@send ViewBothList::MSG_GEN_APPLY();
+	@send PlannerPrimary::MSG_GEN_RESET_TO_INITIAL_SIZE(
+						VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    if ((featuresChanged & CF_VIEW_DATA) && !(features & CF_VIEW_DATA)) {
+	@send ViewDataList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+						YI_ONE_MONTH_SIZE, FALSE);
+	@send ViewDataList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send ViewDataList::MSG_GEN_APPLY();
+    }
+    if (featuresChanged & UTILITIES_MENU_ITEMS) {
+	if (features & UTILITIES_MENU_ITEMS)
+	    @send UtilitiesMenu::MSG_GEN_SET_USABLE(VUM_NOW);
+	else
+	    @send UtilitiesMenu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+}
+
+/*
+ * CalendarSetUserLevel (MSG_CALENDAR_APP_SET_USER_LEVEL, the user level
+ * list's apply message): the features set, and the level of the first
+ * three table entries with exactly these features, else of the one
+ * closest in bits (the last one on a tie, as the asm); the options
+ * saved unless attaching
+ */
+@extern method CalendarAppClass, MSG_CALENDAR_APP_SET_USER_LEVEL
+{
+    CalendarFeatures f = (CalendarFeatures) selection;
+    word i, bits, n, best = 16;
+    UIInterfaceLevel level = UIIL_INTRODUCTORY;
+    UIInterfaceLevel bestLevel = UIIL_INTRODUCTORY;
+
+    (void) numSelections;
+    (void) stateFlags;
+    features = f;
+    for (i = 0; i < NUM_SETTINGS - 1; i++, level++) {
+	if (f == settingsTable[i])
+	    break;
+	bits = f ^ settingsTable[i];
+	for (n = 0; bits; bits >>= 1)
+	    n += bits & 1;
+	if (n <= best) {
+	    best = n;
+	    bestLevel = level;
+	}
+    }
+    if (i == NUM_SETTINGS - 1)
+	level = bestLevel;
+    @call oself::MSG_GEN_APPLICATION_SET_APP_FEATURES(f);
+    @call oself::MSG_GEN_APPLICATION_SET_APP_LEVEL(level);
+    pself = ObjDerefGen(oself);		/* the calls may move the block */
+    if (!(pself->GAI_states & AS_ATTACHING))
+	@call oself::MSG_META_SAVE_OPTIONS();
+}
+
+/*
+ * CalendarFineTuneInit (MSG_CALENDAR_APP_FINE_TUNE_INIT): the features
+ * list set from the level list and the fine tune dialog brought up
+ */
+@extern method CalendarAppClass, MSG_CALENDAR_APP_FINE_TUNE_INIT
+{
+    word f;
+
+    (void) pself;
+    f = @call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send FeaturesList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(f, 0);
+    @send FineTuneDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * CalendarFineTune (MSG_CALENDAR_APP_FINE_TUNE): the fine tuned features
+ * into the level list (modified); the options saved unless attaching
+ */
+@extern method CalendarAppClass, MSG_CALENDAR_APP_FINE_TUNE
+{
+    word f;
+
+    f = @call FeaturesList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(f, FALSE);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    pself = ObjDerefGen(oself);		/* the calls may move the block */
+    if (!(pself->GAI_states & AS_ATTACHING))
+	@call oself::MSG_META_SAVE_OPTIONS();
+}
+
+/*
+ * CalendarAppChangeUserLevel (MSG_CALENDAR_APP_CHANGE_USER_LEVEL): the
+ * user level dialog applied
+ */
+@extern method CalendarAppClass, MSG_CALENDAR_APP_CHANGE_USER_LEVEL
+{
+    (void) pself;
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+}
+
+/*
+ * CalendarAppCancelUserLevel (MSG_CALENDAR_APP_CANCEL_USER_LEVEL): the
+ * level list back at the features and the dialog dismissed
+ */
+@extern method CalendarAppClass, MSG_CALENDAR_APP_CANCEL_USER_LEVEL
+{
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+					pself->GAI_appFeatures, FALSE);
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/*
+ * CalendarAppQueryResetOptions (MSG_CALENDAR_APP_QUERY_RESET_OPTIONS):
+ * the options reset if the user says yes
+ */
+@extern method CalendarAppClass, MSG_CALENDAR_APP_QUERY_RESET_OPTIONS
+{
+    (void) pself;
+    if (UserStandardDialogOptr((char *) 0, (void *) 0, NullOptr, NullOptr,
+			       @ResetOptionsQueryString,
+			       (CustomDialogBoxFlags)
+			       ((CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				(GIT_AFFIRMATION <<
+				 CDBF_INTERACTION_TYPE_OFFSET))) == IC_YES)
+	@call oself::MSG_META_RESET_OPTIONS();
+}

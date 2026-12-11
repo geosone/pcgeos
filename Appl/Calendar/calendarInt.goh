@@ -1,0 +1,1463 @@
+/*
+ * calendarInt.goh -- Calendar (geoplanner.app, "Calendar"), in C
+ * (Port32): what its files share (calendarGeode.def,
+ * calendarConstant.def, calendarMacro.def, data.def and the variables of
+ * calendarGlobal.def).  calendarProto.goh, included at the end, has the
+ * routines shared between files.  The 16-bit build keeps the asm;
+ * nothing here is seen by it.
+ *
+ * The build is the one of geoplan.gp and local.mk (BBXENSEM):
+ * NO_PEN_SUPPORT (no ink: _USE_INK FALSE), _OPTIONS_MENU TRUE; off:
+ * _TODO, HANDLE_MAILBOX_MSG, _PRODUCT_RESPONDER/_RESPONDER, MAIN_MENU,
+ * _REPEAT_DATE_EXCEPTIONS, _VERBOSE_ALARM_WARNING, _LOCAL_SMS,
+ * _REMOTE_CALENDAR, _DATE_ON_TITLE_BAR, _DISPLAY_TIME, _RGB_COLORS,
+ * CALAPI, SEARCH_EVENT_BY_ID, UNIQUE_EVENT_ID, END_TIMES,
+ * WEEK_NUMBERING, USE_RTCM, COL_MAJOR_MONTH, SMALL_DAY_SUMMARY,
+ * CLAIM_UNUSED_MONTH_SPACE, SUPPORT_ONE_LINE_PRINT,
+ * HAS_MIN_WEEK_DAY_WIDTH, GPC, PZ_PCGEOS (DO_PIZZA) and DBCS.  The parts
+ * of the asm under the off switches have no C, their structure fields
+ * and messages are not here: the message numbers are those of this
+ * build's asm.
+ *
+ * The asm's register model and its C counterpart:
+ *   ds      dgroup                         the globals below
+ *   cx:dx   a DB group:item                two words (group, item), or
+ *                                          a dword with the group in
+ *                                          the high word
+ *   bp/dx   year, month/day, hour/minute   words: month/day is
+ *                                          (month << 8) | day,
+ *                                          hour/minute (hour << 8) |
+ *                                          minute, as the asm
+ *   ss:bp   a structure of the caller      a pointer to it
+ *   carry   result                         Boolean, TRUE = set
+ *   several return registers               a structure the caller
+ *                                          passes (named below)
+ * Messages the generic UI sends (apply and status messages of item and
+ * boolean groups, values, dynamic lists) have the UI's prototypes; a
+ * trigger's action data is the first word (cx).  A message with a
+ * pointer parameter must be sent with a call.
+ *
+ * Data compatibility (Port32/ABI.md 13cc): the document is a VM file of
+ * DB items.  The year map (YearMapHeader, YearMapStruct), the day maps
+ * of a year (words), the event maps (EventMapHeader, EventMapStruct),
+ * the events (EventStruct), the repeat map (RepeatMapHeader,
+ * RepeatMapStruct) and the repeating events (RepeatStruct) are data:
+ * packed to the DOS16 bytes (CALENDAR_PACKED, GEOS_DOS16_SIZE checks).
+ * DB group and item numbers are words.  Memory only, Port32 layout: the
+ * instance data, the event and buffer tables, the stack structures,
+ * the globals.
+ */
+#ifndef __CALENDARINT_GOH
+#define __CALENDARINT_GOH
+
+@include <stdapp.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/Text/tCtrlC.goh>
+@include <spool.goh>
+@include <config.goh>
+@include <calendar.goh>
+#include <geos.h>
+#include <object.h>
+#include <vm.h>
+#include <lmem.h>
+#include <dbase.h>
+#include <char.h>
+#include <localize.h>
+#include <initfile.h>
+#include <graphics.h>
+#include <gstring.h>
+#include <fontID.h>
+#include <file.h>
+#include <timer.h>
+#include <timedate.h>
+#include <system.h>
+#include <uDialog.h>
+#include <Ansi/string.h>
+
+/* the structures of the document's data: their DOS16 bytes */
+#define CALENDAR_PACKED	GEOS_PACKED
+
+/***********************************************************************
+ *		Features (calendarGeode.def, calendarConstant.def)
+ ***********************************************************************/
+#define _USE_INK			FALSE
+#define _OPTIONS_MENU			TRUE
+#define _TODO				FALSE
+#define HANDLE_MAILBOX_MSG		FALSE
+#define _REPEAT_DATE_EXCEPTIONS		FALSE
+#define END_TIMES			FALSE
+#define UNIQUE_EVENT_ID			FALSE
+#define SEARCH_EVENT_BY_ID		FALSE
+
+/***********************************************************************
+ *		Colors and fonts (calendarConstant.def)
+ ***********************************************************************/
+#define LIGHT_COLOR		C_LIGHT_CYAN	/* GeoPlanner's light color */
+#define BACK_COLOR		C_WHITE		/* the event back color */
+
+#define MONTH_BG_COLOR_FLAGS	CF_INDEX
+#define MONTH_BG_COLOR_RED	LIGHT_COLOR
+#define MONTH_BG_COLOR_GREEN	0
+#define MONTH_BG_COLOR_BLUE	0
+
+#define MONTH_DAY_COLOR_FLAGS	CF_INDEX
+#define MONTH_DAY_COLOR_RED	BACK_COLOR
+#define MONTH_DAY_COLOR_GREEN	0
+#define MONTH_DAY_COLOR_BLUE	0
+
+#define EVENT_BG_COLOR_FLAGS	CF_INDEX
+#define EVENT_BG_COLOR_RED	BACK_COLOR
+#define EVENT_BG_COLOR_GREEN	0
+#define EVENT_BG_COLOR_BLUE	0
+
+#define TEXT_COLOR		C_BLACK
+#define INK_COLOR		C_BLACK
+
+#define PLANNER_MONTH_FONT		FID_UNIVERSITY
+#define PLANNER_PRINT_MONTH_FONT	FID_DTC_URW_SANS
+#define LG_TITLE_FONT_SIZE		14
+#define LG_DATE_FONT_SIZE		12
+#define SM_TITLE_FONT_SIZE		10
+#define SM_DATE_FONT_SIZE		9
+
+#define VIEW_WIDTH_INITIAL		260
+#define VIEW_HEIGHT_INITIAL		200
+#define VIEW_HEIGHT_MIN			156
+#define VIEW_WIDTH_MIN			174
+#define DAYPLAN_TIME_WIDTH_MIN		100
+
+#define CHANGE_ALARM_MESSAGE_SENTINEL	1
+
+/***********************************************************************
+ *		The document (calendarConstant.def): DOS16 bytes
+ ***********************************************************************/
+
+/* the map item of the file */
+typedef struct CALENDAR_PACKED {
+    byte	YMH_secure1;		/* first security byte */
+    word	YMH_numYears;		/* number of years */
+    word	YMH_nextAlarmGr;	/* group:item of the next alarm */
+    word	YMH_nextAlarmIt;
+    word	YMH_repeatMapGr;	/* group:item of the RepeatMap */
+    word	YMH_repeatMapIt;
+    word	YMH_undoBufGr;		/* group:item of the undo buffer */
+    word	YMH_undoBufIt;
+    byte	YMH_undoRmGroup;	/* remove the group after done? */
+    byte	YMH_secure2;		/* second security byte */
+} YearMapHeader;
+GEOS_DOS16_SIZE(YearMapHeader, 17);
+
+/* after the YearMapHeader in the map item: one per year */
+typedef struct CALENDAR_PACKED {
+    word	YMS_year;		/* the year */
+    word	YMS_group;		/* group for this year */
+    word	YMS_yearMap;		/* item # of the year map */
+} YearMapStruct;
+GEOS_DOS16_SIZE(YearMapStruct, 6);
+
+/* the year map: a word (EventMap item or 0) per month and day */
+#define YearMapSize		(12 * 32 * 2)	/* twelve months, 32 days */
+#define yearMapDayCount		0		/* offset to the day count */
+
+/* an event map: the events of a day */
+typedef struct CALENDAR_PACKED {
+    word	EMH_item;		/* my item number */
+    word	EMH_numEvents;		/* number of events for this day */
+    byte	EMH_day;		/* day */
+    byte	EMH_month;		/* month */
+} EventMapHeader;
+GEOS_DOS16_SIZE(EventMapHeader, 6);
+
+typedef struct CALENDAR_PACKED {
+    word	EMS_time;		/* hour/minute of the event */
+    word	EMS_event;		/* event item # for this time */
+} EventMapStruct;
+GEOS_DOS16_SIZE(EventMapStruct, 4);
+
+/* AlarmSound (byte) */
+typedef ByteEnum AlarmSound;
+#define AS_NORMAL	0		/* must be 0 for backwards compat */
+#define AS_SILENT	1
+#define AS_QUIET	2
+#define AS_PANIC	3
+
+/* EventInfoFlags (byte record) */
+typedef ByteFlags EventInfoFlags;
+#define EIF_ALARM_ON		0x80	/* alarm status (on/off) */
+#define EIF_NORMAL		0x40	/* a "normal" event */
+#define EIF_HEADER		0x20	/* a "header" event */
+#define EIF_REPEAT		0x10	/* a "repeating" event */
+#define EIF_INK			0x04	/* an "ink" event */
+#define EIF_ALARM_SOUND		0x03	/* AlarmSound: sound of the alarm */
+#define EIF_ALARM_SOUND_OFFSET	0
+
+/* an event; ES_data, ES_dataLength bytes, follows (as the asm, the size
+ * of the structure counts its first byte) */
+typedef struct CALENDAR_PACKED {
+    EventInfoFlags ES_flags;
+    word	ES_parentMap;		/* parent EventMap */
+    word	ES_timeYear;		/* year for this event */
+    byte	ES_timeDay;
+    byte	ES_timeMonth;
+    byte	ES_timeMinute;
+    byte	ES_timeHour;
+    word	ES_alarmYear;		/* year for this alarm */
+    byte	ES_alarmDay;
+    byte	ES_alarmMonth;
+    byte	ES_alarmMinute;
+    byte	ES_alarmHour;
+    word	ES_alarmPrevGr;		/* group:item of the previous event
+					 * by alarm */
+    word	ES_alarmPrevIt;
+    word	ES_alarmNextGr;		/* group:item of the next event by
+					 * alarm */
+    word	ES_alarmNextIt;
+    word	ES_repeatID;		/* repeat ID (prev repeat event) */
+    word	ES_dataLength;		/* length (in bytes) of the data */
+    byte	ES_data[1];		/* beginning of the event data */
+} EventStruct;
+GEOS_DOS16_SIZE(EventStruct, 28);
+
+#define INK_DATA_LENGTH		0xffff	/* hack for an ink "event" (-1) */
+
+/* the repeat tables (an lmem block in memory) */
+typedef struct {
+    word	RTH_lastSwap;		/* the last table swapped */
+} RepeatTableHeader;
+
+typedef struct {
+    word	RTS_yearYear;		/* year of this table */
+    optr	RTS_tableOD;		/* the table */
+} RepeatTableStruct;
+
+/* the repeat map item */
+typedef struct CALENDAR_PACKED {
+    word	RMH_item;		/* my item # */
+    word	RMH_size;		/* the size of the table */
+    word	RMH_numItems;		/* number of repeating events */
+    word	RMH_nextValue;		/* next repeat index value */
+} RepeatMapHeader;
+GEOS_DOS16_SIZE(RepeatMapHeader, 8);
+
+typedef struct CALENDAR_PACKED {
+    word	RMS_indexValue;		/* index value for this RS */
+    word	RMS_item;		/* item # of the RepeatStruct */
+} RepeatMapStruct;
+GEOS_DOS16_SIZE(RepeatMapStruct, 4);
+
+/* RepeatEventType (byte, from 1) */
+typedef ByteEnum RepeatEventType;
+#define RET_WEEKLY		1
+#define RET_MONTHLY_DATE	2
+#define RET_MONTHLY_DOW		3
+#define RET_YEARLY_DATE		4
+#define RET_YEARLY_DOW		5
+
+/* DOWFlags (byte record; the order of the .ui file) */
+typedef ByteFlags DOWFlags;
+#define DOWF_Unused		0x80
+#define DOWF_Sunday		0x40
+#define DOWF_Saturday		0x20
+#define DOWF_Friday		0x10
+#define DOWF_Thursday		0x08
+#define DOWF_Wednesday		0x04
+#define DOWF_Tuesday		0x02
+#define DOWF_Monday		0x01
+#define DOWF_SUNDAY		DOWF_Sunday
+#define DOWF_MONDAY		DOWF_Monday
+#define DOWF_TUESDAY		DOWF_Tuesday
+#define DOWF_WEDNESDAY		DOWF_Wednesday
+#define DOWF_THURSDAY		DOWF_Thursday
+#define DOWF_FRIDAY		DOWF_Friday
+#define DOWF_SATURDAY		DOWF_Saturday
+
+#define LAST_DAY_OF_MONTH	0	/* last day or occurrence */
+#define LAST_DOW_OF_MONTH	5	/* value of spin index */
+
+/* a repeating event; RES_data, RES_dataLength bytes, follows (the size
+ * counts its first byte, as the asm) */
+typedef struct CALENDAR_PACKED {
+    EventInfoFlags RES_flags;
+    RepeatEventType RES_type;
+    word	RES_ID;			/* the ID # for this event */
+    word	RES_startYear;		/* start of the repeated event */
+    byte	RES_startDay;
+    byte	RES_startMonth;
+    word	RES_endYear;		/* end of the repeated event */
+    byte	RES_endDay;
+    byte	RES_endMonth;
+    byte	RES_minute;		/* time of this event */
+    byte	RES_hour;
+    DOWFlags	RES_DOWFlags;		/* the DOW flags */
+    byte	RES_day;		/* which day of month */
+    byte	RES_month;		/* which month */
+    byte	RES_DOW;		/* which day of week */
+    byte	RES_occur;		/* which occurrence */
+    word	RES_dataLength;		/* length of the data */
+    byte	RES_data[1];		/* beginning of the repeat data */
+} RepeatStruct;
+GEOS_DOS16_SIZE(RepeatStruct, 22);
+
+/***********************************************************************
+ *		Flags and enumerations (calendarConstant.def)
+ ***********************************************************************/
+
+/* SystemFlags (byte record: systemStatus) */
+typedef ByteFlags SystemFlags;
+#define SF_PRINT_MONTH_EVENTS	0x80	/* printing events in a month */
+#define SF_DOC_TOO_BIG_ERROR	0x40	/* event "document" too long */
+#define SF_DISPLAY_ERRORS	0x20	/* display errors to user */
+#define SF_CLEAN_VM_FILE	0x10	/* document is clean */
+#define SF_VALID_FILE		0x08	/* document is loaded */
+#define SF_IN_UNDO		0x04	/* in the middle of an undo */
+#define SF_VISIBLE		0x02	/* application is uniconified */
+#define SF_EXITING		0x01	/* application is exiting */
+
+/* DataBaseUpdateFlags (byte record) */
+typedef ByteFlags DataBaseUpdateFlags;
+#define DBUF_NEW		0x80	/* a new event */
+#define DBUF_TIME		0x40	/* new time for existing event */
+#define DBUF_ALARM		0x20	/* new alarm for existing event */
+#define DBUF_EVENT		0x10	/* new text for existing event */
+#define DBUF_FLAGS		0x08	/* update the flags */
+#define DBUF_IF_NECESSARY	0x04	/* update only if needed */
+
+/* QuickEnum (word, by 2) */
+typedef word QuickEnum;
+#define QUICK_TODAY		0	/* show today */
+#define QUICK_WEEK		2	/* show this week */
+#define QUICK_WEEKEND		4	/* show this weekend */
+#define QUICK_MONTH		6	/* show this month */
+#define QUICK_QUARTER		8	/* show this quarter */
+#define QUICK_YEAR		10	/* show this year */
+#define QUICK_GOTO		12	/* go to selected date */
+#define QUICK_PREVIOUS		14	/* show previous selection */
+
+/* CalendarFeatures (word record) */
+typedef WordFlags CalendarFeatures;
+#define CF_SELECTION		0x8000	/* selection of multiple days */
+#define CF_PAGE_SETUP		0x4000
+#define CF_ALARMS		0x2000
+#define CF_VIEW_BOTH		0x1000
+#define CF_VIEW_DATA		0x0800
+#define CF_PREFERENCES		0x0400
+#define CF_QUICK_PREVIOUS	0x0200
+#define CF_REPEAT_EVENTS	0x0100
+#define CF_DO_SEARCH		0x0080
+#define CF_GEODEX_LOOKUP	0x0040
+
+#define INTRODUCTORY_FEATURES	(CF_VIEW_BOTH | CF_DO_SEARCH)
+#define BEGINNING_FEATURES	(INTRODUCTORY_FEATURES | CF_PAGE_SETUP | \
+				 CF_ALARMS)
+#define INTERMEDIATE_FEATURES	(BEGINNING_FEATURES | CF_SELECTION | \
+				 CF_VIEW_DATA | CF_PREFERENCES | \
+				 CF_QUICK_PREVIOUS | CF_REPEAT_EVENTS | \
+				 CF_GEODEX_LOOKUP)
+#define DEFAULT_FEATURES	INTERMEDIATE_FEATURES
+
+/* ShowFlags (byte record) */
+typedef ByteFlags ShowFlags;
+#define SF_SHOWING_CALENDAR_WINDOW	0x80
+#define SF_SHOWING_EVENT_WINDOW		0x40
+#define SF_SHOW_TODAY_ON_RELAUNCH	0x20
+#define SF_SHOW_NEW_DAY_ON_DATE_CHANGE	0x10
+#define SF_CHANGE_IMMINENT		0x08
+#define SHOWING_BOTH_WINDOWS	(SF_SHOWING_CALENDAR_WINDOW | \
+				 SF_SHOWING_EVENT_WINDOW)
+#define DEFAULT_SHOW_FLAGS	(SF_SHOWING_CALENDAR_WINDOW | \
+				 SF_SHOWING_EVENT_WINDOW | \
+				 SF_SHOW_TODAY_ON_RELAUNCH | \
+				 SF_SHOW_NEW_DAY_ON_DATE_CHANGE)
+
+/* SearchInfo (byte record) */
+typedef ByteFlags SearchInfo;
+#define SI_RESET		0x08	/* reset search (editing, ...) */
+#define SI_WRAPPED		0x04	/* search has wrapped around */
+#define SI_MATCHED		0x02	/* a match has occurred */
+#define SI_SEARCHING		0x01	/* searching is in progress */
+
+/* BufferUpdateFlags (byte record) */
+typedef ByteFlags BufferUpdateFlags;
+#define BUF_WRITE_BACK		0x80
+#define BUF_NOTIFY_DAYPLAN	0x40
+#define BUF_DELETE		0x20
+
+/* ScreenUpdateFlags (byte record) */
+typedef ByteFlags ScreenUpdateFlags;
+#define SUF_STEAL_FROM_TOP	0x80
+#define SUF_STEAL_FROM_BOTTOM	0x40
+#define SUF_NO_REDRAW		0x20
+#define SUF_NO_INVALIDATE	0x10
+
+/* DateChange (word) */
+typedef word DateChange;
+#define DC_BACKWARD		0
+#define DC_FORWARD		1
+
+/* VisibilityUIGroups (word record) */
+typedef WordFlags VisibilityUIGroups;
+#define VUIG_REPEAT_DIALOG_BOX	0x8000	/* repeat dialog box */
+#define VUIG_PRINT_DIALOG_BOX	0x4000	/* print dialog box */
+#define VUIG_EDIT_MENU		0x2000	/* edit menu */
+
+/* VisibilityUIData (word record) */
+typedef WordFlags VisibilityUIData;
+#define VUID_DOCUMENT_STATE	0x8000	/* is a document open or not */
+#define VUID_REPEAT_EVENTS	0x4000	/* number of repeat events */
+
+/* ViewType (word, by 2) */
+typedef word ViewType;
+#define VT_EVENTS		0	/* event view */
+#define VT_CALENDAR		2	/* calendar view */
+
+/* ViewInfo (byte record) */
+typedef ByteFlags ViewInfo;
+#define VI_PEN_MODE		0x10	/* we're in pen mode */
+#define VI_BOTH			0x08	/* show both views at once */
+#define VI_INK			0x04	/* show ink view */
+#define VI_TYPE			0x03	/* ViewType: the current view */
+#define VI_TYPE_OFFSET		0
+
+/***********************************************************************
+ *		Dates and limits (calendarConstant.def)
+ ***********************************************************************/
+#define JAN_1			((1 << 8) | 1)
+#define DEC_31			((12 << 8) | 31)
+#define NULL_MONTH_DAY		((12 << 8) | 32)
+#define HIGH_MONTH_DAY		((12 << 8) | 33)
+
+#define MAX_NUM_EVENTS		1000
+
+#define DGROUP_CHECK_VALUE	1234	/* the dgroup check value */
+#define NIL			0xffff	/* NIL pointer */
+
+#define BASE_YEAR		1900	/* calendar math relies on this */
+#define BASE_DAY		1	/* day of week of Jan 1, 1900 */
+#define LOW_YEAR		1904	/* the smallest year accessible */
+#define HIGH_YEAR		2099	/* the greatest year accessible */
+
+#define SECURITY1		0xba	/* 10111010b: first security byte */
+#define SECURITY2		0x4d	/* 01001101b: second security byte */
+#define LOW_DAY			0
+#define LOW_MONTH		1
+#define HIGH_DAY		32
+#define HIGH_MONTH		12
+#define LOWEST_MH		0
+
+#define REPEAT_MASK		0x0001	/* used on DB group numbers */
+#define REPEAT_FIRST_ID		2	/* first RepeatID value */
+
+#define MINIMUM_PAGE_WIDTH	200
+#define MAXIMUM_PAGE_WIDTH	2000
+#define MINIMUM_PAGE_HEIGHT	200
+#define MAXIMUM_PAGE_HEIGHT	2000
+
+#define TIME_BUFFER_SIZE	DATE_TIME_BUFFER_SIZE
+#define DATE_BUFFER_SIZE	DATE_TIME_BUFFER_SIZE
+
+#define USES_DAY_OF_WEEK	0x8000	/* need to calculate the DOW */
+
+#define DEFAULT_START_HOUR	6
+#define DEFAULT_START_MINUTE	0
+#define DEFAULT_END_HOUR	23
+#define DEFAULT_END_MINUTE	30
+#define DEFAULT_INTERVAL	30
+#define DEFAULT_START_TIME	((DEFAULT_START_HOUR << 8) | \
+				 DEFAULT_START_MINUTE)
+#define DEFAULT_END_TIME	((DEFAULT_END_HOUR << 8) | \
+				 DEFAULT_END_MINUTE)
+#define DEFAULT_PREF_FLAGS	(PF_TEMPLATE | PF_ALWAYS_TODAY | \
+				 PF_DATE_CHANGE)
+#define DEFAULT_VIEW_INFO	VI_BOTH
+
+/***********************************************************************
+ *		The year and the months (calendarConstant.def)
+ ***********************************************************************/
+
+/* YearInfoFlags (word record) */
+typedef WordFlags YearInfoFlags;
+#define YI_IMAGE_INVALID	0x8000	/* need to mark image invalid */
+#define YI_CLOSEST		0x4000	/* looking for closest date */
+#define YI_GRAB_MOUSE		0x2000	/* the mouse is grabbed */
+#define YI_SELECT		0x1000	/* some dates are selected */
+#define YI_PIVOT_LAST		0x0800	/* select pivot on last M/D */
+#define YI_SEL_REGION		0x0400	/* a selected region is valid */
+#define YI_ONE_MONTH_SIZE	0x0200
+#define YI_SMALL_MONTH_SIZE	0x0100
+#define YI_MANUAL_CHANGE	0x0080
+#define YI_NEEDS_INIT		0x0040	/* needs to be initialized */
+#define YI_OUT_OF_BOUNDS	0x0020
+#define YI_DRAG_OK		0x0010	/* can drag select */
+
+/* YearRangeType (word) */
+typedef word YearRangeType;
+#define YRT_CURRENT		0	/* current selection */
+#define YRT_PREVIOUS		1	/* previous selection */
+
+/* MonthInfoFlags (byte record) */
+typedef ByteFlags MonthInfoFlags;
+#define MI_NEW_MONTH		0x80	/* new month to be displayed */
+#define MI_NEW_SIZE		0x40	/* need to resize month object */
+#define MI_HAS_FOCUS		0x20	/* displayed to show month */
+#define MI_PRINT		0x10	/* the print month object */
+#define MI_YEAR_TITLE		0x08	/* use the year in the title */
+
+#define MONTH_BORDER_TOP	3	/* border for top of month */
+#define MONTH_BORDER_HORIZ	3	/* default horizontal border */
+
+/* MonthMapAlterType (word) */
+typedef word MonthMapAlterType;
+#define MMAT_NEW		0
+#define MMAT_CLEAR		1
+#define MMAT_ADDITION		2
+#define MMAT_SUBTRACTION	3
+
+typedef struct {
+    Point	MMDS_point1;		/* first coordinate pair */
+    Point	MMDS_point2;		/* second coordinate pair */
+    Point	MMDS_point3;		/* third coordinate pair */
+} MonthMapDayStruct;
+
+/***********************************************************************
+ *		The day plan (calendarConstant.def): memory only
+ ***********************************************************************/
+
+/* the event table (an lmem chunk): the header, then the entries */
+typedef struct {
+    word	ETH_last;		/* offset to end of last entry */
+    word	ETH_screenFirst;	/* offset to first ETE on screen */
+    word	ETH_screenLast;		/* offset to last ETE on screen */
+    word	ETH_temp;		/* temporary value used often */
+} EventTableHeader;
+
+typedef struct {
+    word	ETE_year;		/* year of the event */
+    byte	ETE_day;		/* day of the event */
+    byte	ETE_month;		/* month of the event */
+    byte	ETE_minute;		/* minute of the event */
+    byte	ETE_hour;		/* hour of the event */
+    word	ETE_group;		/* group # for the event */
+    word	ETE_item;		/* item # for the event */
+    word	ETE_repeatID;		/* the repeat ID, if any */
+    word	ETE_size;		/* size (in pixels) of the event */
+    ChunkHandle	ETE_handle;		/* the DayEvent, if any */
+} EventTableEntry;
+
+/* special values of an event's time word (minute low, hour high: the
+ * ES_timeMinute and ETE_minute words) */
+#define EVENT_TIME_BLANK	0xffff	/* -1 */
+#define EVENT_TIME_HEADER	0xfffe	/* -2 */
+#define EVENT_TIME_INK		0xfffd	/* -3 */
+
+/* the buffer table (an lmem chunk): the header, then the entries */
+typedef struct {
+    byte	BTH_unused;
+    byte	BTH_buffers;		/* the number of buffers */
+    word	BTH_size;		/* size in bytes of the table */
+} BufferTableHeader;
+
+typedef struct {
+    ChunkHandle	BTE_handle;		/* a DayEvent */
+} BufferTableEntry;
+
+/* DayPlanInfoFlags (byte record) */
+typedef ByteFlags DayPlanInfoFlags;
+#define DP_TEMPLATE		0x80	/* use a template */
+#define DP_HEADERS		0x40	/* use headers for empty days */
+#define DP_FILE_VALID		0x20	/* a valid DB file is open */
+#define DP_RELOAD		0x10	/* allow range to be reloaded */
+#define DP_LOADING		0x08	/* loading the events now */
+#define DP_DIRTY		0x04	/* must reload if switching days */
+#define DP_NEEDS_REDRAW		0x02	/* needs to be redrawn */
+#define DP_DEL_ON_LOAD		0x01	/* delete all if event is loaded */
+
+/* PreferenceFlags (byte record) */
+typedef ByteFlags PreferenceFlags;
+#define PF_TEMPLATE		0x80	/* wants template mode */
+#define PF_HEADERS		0x40	/* wants headers displayed */
+#define PF_ALWAYS_TODAY		0x20	/* always start with today */
+#define PF_DATE_CHANGE		0x10	/* go to today on date change */
+#define PF_SINGLE		0x08	/* affects single day */
+#define PF_RANGE		0x04	/* affects range of days */
+#define PF_GLOBAL		0x02	/* affects global flags */
+
+/* DayPlanPrintFlags (byte record) */
+typedef ByteFlags DayPlanPrintFlags;
+#define DPPF_FORCE_HEADERS	0x01	/* force headers to be displayed */
+
+/* DayPlanInkFlags (byte record) */
+typedef ByteFlags DayPlanInkFlags;
+#define DPIF_INK_DIRTY		0x01	/* ink is currently dirty */
+
+/* DayEventInfoFlags (byte record) */
+typedef ByteFlags DayEventInfoFlags;
+#define DE_GRAB			0x80	/* is the mouse grabbed? */
+#define DE_SELECT		0x40	/* are we the current DayEvent */
+#define DE_FEATURES		0x20	/* want alarm features? */
+#define DE_VIRGIN		0x10	/* a new DayEvent */
+#define DE_TIME_DIRTY		0x08	/* the time is dirty */
+#define DE_TEXT_DIRTY		0x04	/* the text is dirty */
+#define DE_IGNORE_LOST_FOCUS	0x02	/* ignore next lost exclusive */
+
+#define MAX_TIME_FIELD_LENGTH	64	/* plenty of room */
+#define MAX_TEXT_FIELD_LENGTH	8192	/* 8K */
+
+/* DayEventStateChange (word, from 1) */
+typedef word DayEventStateChange;
+#define DESC_NORMAL_TO_VIRGIN		1
+#define DESC_NORMAL_TO_REPEAT		2
+#define DESC_REPEAT_OR_VIRGIN_TO_NORMAL	3
+
+/* MyPrintOutputType (byte) */
+typedef ByteEnum MyPrintOutputType;
+#define MPOT_GR_MONTH		0
+#define MPOT_GR_YEAR		1
+#define MPOT_EVENTS		2
+
+/* MyPrintAttrs (byte record) */
+typedef ByteFlags MyPrintAttrs;
+#define MPA_INITIALIZED		0x08
+#define MPA_INCLUDE_EVENTS	0x04
+#define MPA_OUTPUT_TYPE		0x03	/* MyPrintOutputType */
+#define MPA_OUTPUT_TYPE_OFFSET	0
+
+/* an ini file preference: key, bounds and instance data offset */
+typedef struct {
+    const char	*PRWS_key;		/* the key string */
+    sword	PRWS_lower;		/* lower bounds */
+    sword	PRWS_upper;		/* upper bounds */
+    word	PRWS_offset;		/* offset into instance data */
+} PrefReadWriteStruct;
+
+/***********************************************************************
+ *		Structures of the stack (calendarConstant.def)
+ ***********************************************************************/
+typedef struct {
+    byte	RS_startDay;
+    byte	RS_startMonth;
+    word	RS_startYear;
+    byte	RS_endDay;
+    byte	RS_endMonth;
+    word	RS_endYear;
+} RangeStruct;
+
+typedef struct {
+    byte	ERS_startDay;		/* starting day/month/year */
+    byte	ERS_startMonth;
+    word	ERS_startYear;
+    byte	ERS_endDay;		/* ending day/month/year */
+    byte	ERS_endMonth;
+    word	ERS_endYear;
+    optr	ERS_object;		/* the object to send to */
+    Message	ERS_message;		/* the message to send */
+    word	ERS_curMonthDay;	/* the current month/day */
+    word	ERS_nextOffset;		/* offset to next occupied day */
+} EventRangeStruct;
+
+typedef struct {
+    RangeStruct	PRS_range;		/* range of days to print */
+    word	PRS_width;		/* width to print to */
+    word	PRS_height;		/* height to print to */
+    GStateHandle PRS_gstate;		/* gstate to print with */
+    word	PRS_pointSize;		/* size to use for printing */
+    word	PRS_oneLineHeight;	/* height of one line of text */
+    word	PRS_specialValue;	/* 1 -> from the month */
+    ChunkHandle	PRS_currentSizeObj;	/* the current size object */
+    ChunkHandle	PRS_sizeTextObj;	/* the original object */
+    word	PRS_oneLineText;	/* original text height */
+    word	PRS_timeWidth;		/* original time width */
+    word	PRS_timeOffset;		/* original time offset */
+} PrintRangeStruct;
+
+typedef struct {
+    PrintRangeStruct MPRS_struct;
+    word	MPRS_dateHeight;
+    word	MPRS_dateWidth;
+    word	MPRS_newXOffset;
+    word	MPRS_newYOffset;
+} MonthPrintRangeStruct;
+
+typedef struct {
+    word	PS_totalWidth;
+    word	PS_timeHeight;
+    word	PS_timeLeft;
+    EventInfoFlags PS_flags;
+    byte	PS_hour;
+} PositionStruct;
+
+typedef struct {
+    PositionStruct PPS_posStruct;
+    word	PPS_pageHeight;
+    word	PPS_numPages;
+    word	PPS_nextOffset;
+    byte	PPS_singlePage;
+} PrintPositionStruct;
+
+typedef struct {
+    Message	FSA_message;		/* sent to the selected event */
+    word	FSA_dataCX;		/* data sent with the message */
+    word	FSA_dataDX;
+    word	FSA_dataBP;
+    byte	FSA_callBack;		/* always pass zero initially!! */
+} ForceSelectArgs;
+
+/*
+ * Results of messages that return several registers (no asm names: the
+ * registers of the asm in the comments)
+ */
+typedef struct {			/* MSG_DP_INSERT_ETE */
+    word	DPIER_update;		/* cx: offset to the insertion
+					 * point (update from here) */
+    word	DPIER_event;		/* dx: offset to the actual event */
+} DayPlanInsertETEResult;
+
+typedef struct {			/* MSG_DP_ETE_FIND_EVENT */
+    word	DPFER_offset;		/* bp: offset to the EventTableEntry */
+    ChunkHandle	DPFER_dayEvent;		/* ax: the DayEvent (may be 0) */
+} DayPlanFindEventResult;
+
+typedef struct {			/* MSG_DE_GET_TIME */
+    word	DET_year;		/* bp */
+    word	DET_monthDay;		/* dx */
+    word	DET_hourMinute;		/* cx */
+} DayEventTime;
+
+typedef struct {			/* MSG_MY_PRINT_GET_INFO */
+    FontID	MPGI_fontID;		/* cx: the font to print with */
+    MyPrintAttrs MPGI_attrs;		/* dl */
+    byte	MPGI_month;		/* dh */
+    word	MPGI_year;		/* bp */
+} MyPrintGetInfo;
+
+/***********************************************************************
+ *		Icons, errors and undo (calendarConstant.def)
+ ***********************************************************************/
+#define ICON_WIDTH		13
+#define ICON_HEIGHT		11
+#define ICON_Y_OFFSET		2
+#define EVENT_TB_MARGIN		1
+#define EVENT_LR_MARGIN		2
+#define EVENT_TIME_OFFSET	(ICON_WIDTH + EVENT_LR_MARGIN)
+
+/* SummonsVal (word) */
+typedef word SummonsVal;
+#define NO_EVENT_OK		0
+#define NO_EVENT_CANCEL		1
+
+/* CalErrorValue (word, by 4: the byte offset in ErrorArray) */
+typedef word CalErrorValue;
+#define CAL_ERROR_BAD_TIME		0
+#define CAL_ERROR_BAD_DATE		4
+#define CAL_ERROR_REPEAT_WEEKLY		8
+#define CAL_ERROR_REPEAT_DATE_Y		12
+#define CAL_ERROR_REPEAT_NOTEXT		16
+#define CAL_ERROR_END_OF_DB		20
+#define CAL_ERROR_SEARCH_DONE		24
+#define CAL_ERROR_NO_MATCH		28
+#define CAL_ERROR_NO_GEODEX		32
+#define CAL_ERROR_NO_FILE		36
+#define CAL_ERROR_BAD_YEAR		40
+#define CAL_ERROR_START_GTR_END		44
+#define CAL_ERROR_GETTING_LARGE		48
+#define CAL_ERROR_TOO_LARGE		52
+#define CAL_ERROR_DOC_TOO_LARGE		56
+#define CAL_ERROR_TIME_REVERTED		60
+#define CAL_ERROR_REPEAT_DATES		64
+#define CAL_ERROR_ET_TOO_BIG		68
+#define CAL_ERROR_EVENTS_WONT_FIT	72
+#define CAL_ERROR_YEAR_TOO_SMALL	76
+#define CAL_ERROR_LAST			80	/* (the asm's etype end) */
+
+/* the CustomDialogBoxFlags of the error boxes */
+#define DON_NOTIFY	((CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) | \
+			 (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET))
+#define DON_WARNING	((CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) | \
+			 (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET))
+#define DON_ERROR	((CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) | \
+			 (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET))
+
+/* UndoActionValue (word, by 2) */
+typedef word UndoActionValue;
+#define UNDO_DELETE_EVENT	0
+#define UNDO_DELETE_VIRGIN	2
+#define UNDO_INSERT_EVENT	4
+#define UNDO_STATE_CHANGE	6
+#define UNDO_STATE_RESTORE	8
+#define UNDO_REVERT_TEXT	10
+#define UNDO_REVERT_TIME	12
+
+/* PrintEventInfo (word record) */
+typedef WordFlags PrintEventInfo;
+#define PEI_IN_DATE		0x0001	/* drawn inside a date of a month */
+
+/* the asm's FatalErrors (EC_ERROR codes; calendarConstant.def, then
+ * calendarMacro.def) */
+typedef enum {
+    FAILED_SECURITY_TEST,
+    FAILED_TO_INITIALIZE_DATABASE,
+    CALENDAR_DS_NOT_DGROUP,
+    CALENDAR_ES_NOT_DGROUP,
+    CAL_SEARCH_ROLODEX_BAD_TARGET_BLOCK,
+    DISPLAY_ERROR_BAD_ERROR_VALUE,
+    UNDO_NOTIFY_ACTION_BAD_UNDO_VALUE,
+    UNDO_ACTION_BAD_UNDO_VALUE,
+    UNDO_NOTIFY_GROUP_FREE_BAD_GROUP,
+    DB_START_UP_FAILED,
+    DB_UPDATE_BAD_SIZE,
+    DB_UPDATE_UNKNOWN_UPDATE_FLAG,
+    DB_DELETE_WRONG_EVENT_COUNT,
+    DB_DELETE_WRONG_DAY,
+    DB_DELETE_BAD_DAY,
+    DB_DELETE_WRONG_YEAR,
+    DB_DELETE_BAD_YEAR,
+    DB_DELETE_NON_EMPTY_DAYMAP,
+    DB_DELETE_INVALID_EVENT_MAP,
+    DB_INSERT_ALARM_BAD_ALARM,
+    GET_RANGE_OF_EVENTS_BAD_YEARMAP_ITEM,
+    CHECK_VALID_DAY_MONTH_BAD_DATE,
+    DBL_LOAD_FILE_FAILED,
+    DBDUMP_EVENT_BAD_EVENT_TABLE,
+    MONTH_BLOCK_COULD_NOT_LOCK,
+    MONTH_SET_MONTH_MAP_BAD_ALTER_TYPE,
+    DRAW_YEARS_SELECTION_SHOULD_NOT_HAPPEN,
+    YEAR_ILLEGAL_CURRENT_MONTH,
+    YEAR_ILLEGAL_YEAR_RANGE_TYPE,
+    DP_UPDATE_ETE_HANDLE_NOT_FOUND,
+    DP_REUSE_BUFFER_HANDLE_NOT_FOUND,
+    DP_BUFFER_FREE_BAD_HANDLE,
+    DP_SCREEN_NEW_ALLOC_FAILED,
+    DP_SCREEN_NEW_OFFSET_TOO_BIG,
+    DP_POSITION_RANGE_BAD_HANDLE,
+    DP_SCREEN_INSERT_BAD_HANDLE,
+    DP_STUFF_DAY_EVENT_BAD_HANDLE,
+    DP_FORCE_EVENT_BAD_HANDLE_IN_ETE,
+    DP_ADD_HEADER_DATE_OUT_OF_ORDER,
+    DP_SELECT_IF_POSSIBLE_BAD_OFFSET,
+    DP_ETE_HEIGHT_NOTIFY_EVENT_NOT_FOUND,
+    DP_SCROLL_BAD_OFFSET,
+    DP_DELETE_RANGE_DELETE_FLAG_NOT_SET,
+    DP_ALTER_RANGE_INVALID_FLAG,
+    DP_UNDO_COULD_NOT_FIND_SELECT_EVENT,
+    DP_ADD_TEMPLATE_BAD_INTERVAL,
+    DP_CCP_BAD_TARGET_BLOCK,
+    DP_CREATE_PRINT_EVENT_WRONG_RESOURCE,
+    DP_TEST_IN_BOUNDS_TOP_SHOULD_ALWAYS_FIT,
+    DP_QUICK_ADD_SELECT_EVENT_NOT_FOUND,
+    DP_VERIFY_INVALID_EVENT_TABLE,
+    BUFFER_BAD_UPDATE_FLAGS,
+    BUFFER_ALLOC_NO_ERR_BAD_BUFFER,
+    BUFFER_ALLOC_NO_ERR_NO_STEAL_FLAG_SET,
+    BUFFER_VERIFY_BUFFER_NOT_FOUND,
+    BUFFER_VERIFY_NOT_FREE,
+    BUFFER_VERIFY_NOT_USED,
+    DELT_COULD_NOT_LOCK_BLOCK,
+    DEST_COULD_NOT_LOCK_BLOCK,
+    DE_FEATURES_BAD_TEXT_BLOCK,
+    EXTRACT_ALARM_BAD_BLOCK,
+    DE_SELECT_ALREADY_SELECTED,
+    DE_SELECT_NOT_SELECTED,
+    DE_SELECT_TEXT_COULD_NOT_FIND_VIEW,
+    DE_SET_DMY_NOT_VIRGIN,
+    DE_MY_TEXT_OBJECT_MUST_BE_IN_SAME_BLOCK,
+    REPEAT_NEW_BAD_REPEAT_EVENT_TYPE,
+    REPEAT_LOAD_EVENT_BAD_ID,
+    REPEAT_GET_EVENTS_DIFFERENT_YEARS,
+    GET_RANGE_OF_REPEATS_BAD_MAP_ITEM,
+    REPEAT_GET_OVERFLOW_BAD_OFFSET,
+    REPEAT_ID_UNKNOWN_FOR_EXCEPTION_DATE,
+    REPEAT_ILLEGAL_EXCEPTION_STRUCTURE,
+    REPEAT_EVENT_ILLEGAL_STRUCTURE,
+    WEEKLY_REPEAT_EVENT_MUST_HAVE_DOW_SET,
+    CREATE_TIME_STRING_BAD_TIME,
+    QUICK_VIEW_BAD_ENUM,
+    MARK_DAY_WRONG_YEAR,
+    TABLE_POS_TO_DATE_OFFSET_TOO_BIG,
+    GENERATE_BAD_REPEAT_TYPE,
+    DELETE_REPEAT_ITEM_INVALID_ID,
+    DELETE_REPEAT_ITEM_IS_ZERO,
+    REMOVE_EVENT_REPEAT_ID_NOT_FOUND,
+    ENTER_REPEAT_BAD_YEAR,
+    GET_REPEAT_EVENT_MONIKER_BAD_EVENT_NUM,
+    GET_REPEAT_EVENT_MONIKER_BAD_SIZE,
+    REPEAT_DYNAMIC_CHANGE_BAD_SIZE,
+    REPEAT_DYNAMIC_COMMON_BAD_SIZE,
+    VERIFY_REPEAT_DYNAMIC_WRONG_OD,
+    CUSTOM_SPIN_NEGATIVE_INDEX,
+    CUSTOM_SPIN_INDEX_TOO_BIG,
+    UI_SEARCH_TEXT_DIRTY_WRONG_RESOURCE,
+    UI_SEARCH_GET_FLAG_UNKNOWN_TRIGGER,
+    MY_PRINT_SPC_IN_DIFFERENT_RESOURCE,
+    ALARM_UP_VALUE_TOO_LARGE,
+    ALARM_UP_VALUE_TOO_SMALL,
+    CALENDAR_APP_ILLEGAL_NOTIFY_UI_DATA_TYPE_PASSED,
+    INVALID_EVENT_DATE,
+    INVALID_EVENT_TIME,
+    CALENDAR_CORRUPTED_EVENT_MAP_HEADER,
+    CALENDAR_EVENT_ERROR_NORMAL_WITH_CARRY_SET,
+    CALENDAR_EVENT_ERROR_NON_NORMAL_WITH_CARRY_CLEAR
+} CalendarFatalErrors;
+
+/***********************************************************************
+ *		What the files of a module share
+ ***********************************************************************/
+
+/* calendarConstant.def's nil: the end of the alarm links and "no next
+ * alarm" (0; not NIL) */
+#define nil	0
+
+/* dayplanManager.asm */
+#define LARGE_BLOCK_SIZE	0xA000		/* 40K */
+#define OFF_SCREEN_TOP		0xffff		/* (-1) the initial values */
+#define OFF_SCREEN_BOTTOM	0		/* of ETH_screenFirst/Last */
+#define DO_NOT_INSERT_VALUE	0xffff		/* StuffDayEvent: not into
+						 * the visual tree */
+/* the day plan must leave room for an icon to get drawn, else it may
+ * go outside of the graphics bounds */
+#define DP_MAX_COORD	((word) (MAX_COORD - (ICON_Y_OFFSET - ICON_HEIGHT)))
+
+/* repeatManager.asm */
+#define NUM_REPEAT_TABLES	5	/* number of cached year tables */
+#define REPEAT_TABLE_INCREMENT	20	/* RepeatMap growth, in bytes */
+#define REPEAT_OVERFLOW		0x0001	/* a year table word: an overflow
+					 * chunk (or'ed), else a repeat ID */
+/* AddNewEvent or RemoveEvent: the repeat ID at the table position pos
+ * (a byte offset, DateToTablePos) of the year table block:table (the
+ * block locked) */
+typedef void RepeatGenProc(MemHandle block, ChunkHandle table, word pos,
+			   word repeatID);
+
+/* an entry of the error table (ErrorArray, UI/uiStrings.ui): the
+ * string's chunk and the CustomDialogBoxFlags; CalErrorValue / 4 is
+ * its index */
+typedef struct {
+    word	CEAE_text;		/* the string's chunk (nptr) */
+    word	CEAE_flags;		/* CustomDialogBoxFlags */
+} CalErrorArrayEntry;
+
+/* localize.h makes LocalIsSpace a macro for isspace, which a geode
+ * cannot import: the kernel's routine (the asm's), as geodexInt.goh
+ * does for LocalIsAlpha */
+#undef LocalIsSpace
+extern Boolean LocalIsSpace(wchar ch);
+
+/***********************************************************************
+ *		Classes (calendarConstant.def, UI/uiManager.ui)
+ *
+ * The instance data is in the order of the asm (and of the class
+ * declarations of uiManager.ui, which uic -g writes by position).
+ ***********************************************************************/
+
+@class YearClass, GenGadgetClass, master;
+    @message void MSG_YEAR_INIT(word year, byte month, byte day);
+    @message void MSG_YEAR_VIEW_TODAY();
+    @message void MSG_YEAR_CHANGE_MONTH_MAP(word year, byte month);
+    /* the year value's status message; the asm's code sends it with
+     * the year in dx (the integer part) */
+    @message (GEN_VALUE_STATUS_MSG) MSG_YEAR_CHANGE_YEAR;
+    @message void MSG_YEAR_CHANGE_NOW();
+    /* year 0 / month 0: not changed */
+    @message void MSG_YEAR_SET_MONTH_AND_YEAR(word year, byte month);
+    /* the month and year shown: the year in the high word, the month in
+     * the low byte (the asm: dx, ch) */
+    @message dword MSG_YEAR_GET_MONTH_AND_YEAR();
+    /* the selection: YI_ONE_MONTH_SIZE or YI_SMALL_MONTH_SIZE */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_YEAR_SET_MONTH_SIZE;
+    @message void MSG_YEAR_COMPLETE_SELECTION();
+    @message void MSG_YEAR_SET_SELECTION(RangeStruct *range);
+    /* fills *range; returns the number of days in the range */
+    @message word MSG_YEAR_GET_SELECTION(RangeStruct *range,
+					  YearRangeType type);
+    /* the month list's apply message: the month (1-based) */
+    @message (GEN_VALUE_APPLY_MSG) MSG_YEAR_SWITCH_TO_MONTH;
+
+    @instance word YI_curYear = 0;		/* year of selected month */
+    @instance byte YI_curMonth = 0;		/* selected month */
+    @instance word YI_changeYear = 0;		/* the year to change to */
+    @instance byte YI_changeMonth = 0;		/* the month to change to */
+    @instance word YI_viewWidth = 0;		/* width of view */
+    @instance word YI_viewHeight = 0;		/* height of the view */
+    @instance word YI_minWidth = 0;		/* minimum width of year */
+    @instance word YI_minHeight = 0;		/* minimum height of year */
+    @instance word YI_minMonthWidth = 0;
+    @instance word YI_minMonthHeight = 0;
+    @instance word YI_maxMonthWidth = 0;
+    @instance word YI_maxMonthHeight = 0;
+    @instance word YI_monthWidth = 0;		/* width of the month(s) */
+    @instance word YI_monthHeight = 0;		/* height of the month(s) */
+    @instance byte YI_smallFontSize = 0;	/* the small font size */
+    @instance byte YI_largeFontSize = 0;	/* the large font size */
+    @instance byte YI_startDay = 0;		/* first date (select) */
+    @instance byte YI_startMonth = 0;
+    @instance word YI_startYear = 0;
+    @instance byte YI_endDay = 0;		/* last date (select) */
+    @instance byte YI_endMonth = 0;
+    @instance word YI_endYear = 0;
+    @instance byte YI_oldStartDay = 0;		/* first date (old) */
+    @instance byte YI_oldStartMonth = 0;
+    @instance word YI_oldStartYear = 0;
+    @instance byte YI_oldEndDay = 0;		/* last date (old) */
+    @instance byte YI_oldEndMonth = 0;
+    @instance word YI_oldEndYear = 0;
+    @instance word YI_printYear = 0;		/* year to print */
+    @instance byte YI_printMonth = 0;		/* month to print */
+    @instance word YI_printMonthWidth = 0;
+    @instance word YI_printMonthHeight = 0;
+    @instance word YI_printFontSizes = 0;
+    @instance YearInfoFlags YI_flags = YI_NEEDS_INIT;
+@endc
+
+@class MonthClass, GenGadgetClass, master;
+    /* titleSize, datesSize: the point sizes of the title and the dates */
+    @message void MSG_MONTH_SET_MONTH(word year, byte month,
+				      byte titleSize, byte datesSize);
+    @message void MSG_MONTH_SET_STATE(MonthInfoFlags clear,
+				      MonthInfoFlags set);
+    @message void MSG_MONTH_SET_FONT(FontID font);
+    /* the month map: bit n is day n (the asm's cx:dx, cx the high
+     * word) */
+    @message void MSG_MONTH_SET_MONTH_MAP(dword monthMap);
+    @message void MSG_MONTH_SELECT_DRAW(GStateHandle gstate,
+					byte firstDay, byte lastDay);
+    @message void MSG_MONTH_DRAW_EVENTS(GStateHandle gstate,
+					optr dayPlan);
+    @message void MSG_MONTH_INVALIDATE_TITLE(sword originX,
+					     sword originY,
+					     WindowHandle window);
+
+    @instance byte MI_month = 0;		/* displayed month */
+    @instance word MI_year = 0;			/* displayed year */
+    @instance FontID MI_fontID = 0;		/* font to use */
+    @instance byte MI_datesFont = 0;		/* size of dates font */
+    @instance byte MI_titleFont = 0;		/* size of title font */
+    @instance byte MI_firstDayPos = 0;		/* first day position */
+    @instance byte MI_numberRows = 0;		/* number of rows */
+    @instance byte MI_daysThisMonth = 0;	/* number of days */
+    @instance byte MI_lastDayGrid = 0;		/* used to draw the dates */
+    @instance word MI_offsetDOW = 0;		/* Y offset to days of week */
+    @instance word MI_offsetGrid = 0;		/* Y offset to the grid */
+    @instance word MI_dateWidth = 0;		/* width of a single date */
+    @instance word MI_dateHeight = 0;		/* height of a single date */
+    @instance word MI_leftMargin = 0;		/* left margin */
+    @instance word MI_monthRight = 0;		/* right of actual month */
+    @instance word MI_monthBottom = 0;		/* bottom (offset from
+						 * MI_offsetGrid) */
+    @instance MonthInfoFlags MI_flags = MI_YEAR_TITLE | MI_NEW_MONTH;
+    @instance dword MI_monthMap = 0;		/* 32 bit map of days */
+    @instance char MI_dateString[3];		/* date title string */
+    @instance char MI_titleString[32];		/* window title string */
+@endc
+
+@class DayEventClass, VisCompClass, master;
+    @message void MSG_DE_SET_HANDLES();
+    @message void MSG_DE_FREE_MEM();
+    @message void MSG_DE_INIT(word group, word item);
+    @message void MSG_DE_INIT_REPEAT(word eteOffset, ChunkHandle table);
+    @message void MSG_DE_INIT_VIRGIN(word year, word monthDay,
+				     word hourMinute);
+    @message void MSG_DE_INIT_HEADER(word year, word monthDay);
+    @message void MSG_DE_HEIGHT_NOTIFY(ChunkHandle text, word height);
+    @message void MSG_DE_TEXT_LOST_TARGET(ChunkHandle text);
+    @message void MSG_DE_TEXT_GAINED_TARGET();
+    @message void MSG_DE_FORCE_VISIBLE();
+    /* stores the text in group:item; returns its length */
+    @message word MSG_DE_RETRIEVE_TEXT(word group, word item);
+    /* returns the old hour/minute */
+    @message word MSG_DE_REDISPLAY(word hourMinute);
+    @message word MSG_DE_SELECT();		/* see DayEventSelectCommon */
+    @message word MSG_DE_DESELECT();
+    @message void MSG_DE_SET_DMY(word year, word monthDay);
+    @message void MSG_DE_SET_TIME(word hourMinute);
+    @message void MSG_DE_GET_TIME(DayEventTime *time);
+    /* *hourMinute: the new time; TRUE if an error (time reverted) */
+    @message Boolean MSG_DE_PARSE_TIME(word *hourMinute);
+    @message Boolean MSG_DE_UPDATE_TIME();	/* TRUE: time invalid */
+    @message void MSG_DE_SELECT_TIME();
+    @message void MSG_DE_SELECT_TEXT(word start, word end);
+    @message void MSG_DE_SET_ALARM(word year, word monthDay,
+				   word hourMinute);
+    /* the EventStruct or RepeatStruct: group (high) : item (low) */
+    @message dword MSG_DE_GET_DATABASE();
+    @message void MSG_DE_DRAW_SELECT(GStateHandle gstate,
+				     DrawFlags flags);
+    @message void MSG_DE_SET_CLEAN();
+    /* returns 0 if something was updated */
+    @message word MSG_DE_UPDATE(DataBaseUpdateFlags flags);
+    @message void MSG_DE_CHANGE_STATE(word group, word item,
+				      DayEventStateChange change);
+    @message void MSG_DE_STUFF_ALARM();
+    @message void MSG_DE_EXTRACT_ALARM();
+    @message word MSG_DE_GET_REPEAT_TYPE();	/* (no handler in this
+						 * build) */
+
+    @instance word DEI_timeYear = 0;		/* event year */
+    @instance byte DEI_timeDay = 0;		/* event day */
+    @instance byte DEI_timeMonth = 0;		/* event month */
+    @instance byte DEI_timeMinute = 0;		/* event minute */
+    @instance byte DEI_timeHour = 0;		/* event hour */
+    @instance word DEI_alarmYear = 0;		/* alarm year */
+    @instance byte DEI_alarmDay = 0;		/* alarm day */
+    @instance byte DEI_alarmMonth = 0;		/* alarm month */
+    @instance byte DEI_alarmMinute = 0;		/* alarm minute */
+    @instance byte DEI_alarmHour = 0;		/* alarm hour */
+    @instance EventInfoFlags DEI_stateFlags = 0;
+    @instance DayEventInfoFlags DEI_actFlags = 0;
+    @instance word DEI_repeatID = 0;		/* the repeat ID (if any) */
+    @instance word DEI_DBgroup = 0;		/* DB group of the event */
+    @instance word DEI_DBitem = 0;		/* DB item of the event */
+    @instance MemHandle DEI_block = 0;		/* block of the DayEvent */
+    @instance ChunkHandle DEI_eventHandle = 0;	/* the DayEvent object */
+    @instance ChunkHandle DEI_timeHandle = 0;	/* the time text object */
+    @instance ChunkHandle DEI_textHandle = 0;	/* the text text object */
+@endc
+
+@class PrintEventClass, DayEventClass;
+    @message void MSG_PE_SET_FONT_AND_SIZE(FontID font, word pointSize,
+					   PrintEventInfo info);
+    @message void MSG_PE_PRINT_ENABLE();
+
+    @instance PrintEventInfo PEI_printInfo = 0;
+@endc
+
+@class DayPlanClass, VisContentClass, master;
+    @message void MSG_DP_INIT();
+    @message void MSG_DP_QUIT();
+    @message void MSG_DP_FILE_OPEN();
+    @message void MSG_DP_FILE_CLOSE();
+    @message void MSG_DP_RESET_UI();
+    /* the height of a line (high word, the asm's dx) and the minimum
+     * width of the time string (low word, cx), in points */
+    @message dword MSG_DP_CALC_ONE_LINE_HEIGHT();
+    @message void MSG_DP_CLEAN_INK();
+    @message word MSG_DP_LOAD_INK(EventTableEntry *ete);
+    @message void MSG_DP_STORE_INK();
+    @message void MSG_DP_INK_DIRTY();
+    @message void MSG_DP_SET_RANGE();
+    /* the displayed range (the asm's ax, cx, dx, bp) */
+    @message void MSG_DP_GET_RANGE(RangeStruct *range);
+    @message void MSG_DP_DELETE_RANGE(BufferUpdateFlags flags);
+    /* returns the offset to the next date with any sort of event */
+    @message word MSG_DP_SEARCH_DAY(RangeStruct *range,
+				    ChunkHandle table);
+    @message void MSG_DP_SET_TITLE(optr text);
+    @message void MSG_DP_SET_SELECT(ChunkHandle dayEvent);
+    @message ChunkHandle MSG_DP_GET_SELECT();	/* may be 0 */
+    @message void MSG_DP_SELECT_FIRST();
+    @message void MSG_DP_SELECT_NEXT();
+    @message void MSG_DP_SELECT_PREVIOUS();
+    @message void MSG_DP_FORCE_SELECT(word eteOffset,
+				      ForceSelectArgs *args);
+    /* atEnd 0: calculate the insertion point, else insert at the end;
+     * TRUE if the event couldn't be loaded (too many) */
+    @message Boolean MSG_DP_LOAD_EVENT(word group, word item, word atEnd);
+    @message Boolean MSG_DP_LOAD_REPEAT(word group, word item,
+					EventRangeStruct *range);
+    @message void MSG_DP_ADD_REPEAT_EVENT();
+    @message void MSG_DP_DELETE_REPEAT_EVENT(word group, word item);
+    /* atEnd as MSG_DP_LOAD_EVENT; TRUE if too many events are now
+     * loaded */
+    @message Boolean MSG_DP_INSERT_ETE(EventTableEntry *ete, word atEnd,
+				       DayPlanInsertETEResult *result);
+    /* returns the offset to the first on-screen event */
+    @message word MSG_DP_RECALC_HEIGHT();
+    @message void MSG_DP_SCREEN_UPDATE(word eteOffset,
+				       ScreenUpdateFlags flags);
+    @message void MSG_DP_POSITION_RANGE(word top, word eteOffset,
+					ScreenUpdateFlags flags);
+    /* returns 0 if any changes were written back */
+    @message word MSG_DP_UPDATE_ALL_EVENTS();
+    @message void MSG_DP_SCROLL_INTO_SUBVIEW(MakeRectVisibleParams *params);
+    @message void MSG_DP_ENSURE_EVENTS_VISIBLE();
+    @message void MSG_DP_ETE_UPDATE(word group, word item,
+				    ChunkHandle dayEvent);
+    @message void MSG_DP_ETE_HEIGHT_NOTIFY(word top, word height,
+					   ChunkHandle dayEvent);
+    @message void MSG_DP_ETE_TIME_NOTIFY(word hourMinute,
+					 ChunkHandle dayEvent);
+    @message void MSG_DP_ETE_LOST_BUFFER(ChunkHandle dayEvent);
+    @message void MSG_DP_ETE_FORCE_UPDATE(word group, word item);
+    /* TRUE if found */
+    @message Boolean MSG_DP_ETE_FIND_EVENT(word group, word item,
+					   DayPlanFindEventResult *result);
+    @message void MSG_DP_QUICK_ADD();
+    /* *dayEvent: the DayEvent if on-screen; TRUE if an error */
+    @message Boolean MSG_DP_NEW_EVENT(word year, word monthDay,
+				      word hourMinute,
+				      ChunkHandle *dayEvent);
+    /* the UndoActionValue if an event was deleted, -1 if not */
+    @message word MSG_DP_DELETE_EVENT();
+    @message void MSG_DP_ALARM_SETTINGS();
+    @message void MSG_DP_ALTER_RANGE(DateChange change);
+    @message void MSG_DP_ALTER_RANGE_NOW();
+    @message void MSG_DP_UNDO();
+    @message void MSG_DP_FREE_MEM();
+    /* firstDOW: day of week of the 1st; lastDay: last day in the month */
+    @message void MSG_DP_PRINT_DATES_EVENTS(MonthPrintRangeStruct *range,
+					    byte firstDOW, byte lastDay);
+    @message void MSG_DP_PRINT_ENGINE(PrintRangeStruct *range,
+				      DayPlanInfoFlags flags,
+				      DayPlanPrintFlags printFlags);
+    /* start, end: minute (low) : hour (high) as the asm's cx/dx */
+    @message void MSG_DP_CHANGE_PREFERENCES(word start, word end,
+					    DayPlanInfoFlags flags,
+					    byte interval);
+    @message void MSG_PREF_VERIFY_OPTIONS();
+    @message void MSG_PREF_RESET_OPTIONS();
+    @message (GEN_VALUE_APPLY_MSG) MSG_PREF_SET_INTERVAL;
+    @message (GEN_VALUE_APPLY_MSG) MSG_PREF_SET_PRECEDE_MINUTE;
+    @message (GEN_VALUE_APPLY_MSG) MSG_PREF_SET_PRECEDE_HOUR;
+    @message (GEN_VALUE_APPLY_MSG) MSG_PREF_SET_PRECEDE_DAY;
+    /* the selection: 0, 1 or 2 (the order of the View menu) */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_PREF_SET_STARTUP_CHOICES;
+    @message (GEN_BOOLEAN_GROUP_STATUS_MSG) MSG_PREF_UPDATE_EVENT_CHOICES;
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_PREF_SET_EVENT_CHOICES;
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_PREF_SET_DATE_CHOICES;
+
+    @instance ChunkHandle DPI_eventTable = 0;	/* the ETE table */
+    @instance ChunkHandle DPI_bufferTable = 0;	/* the BTE table */
+    @instance word DPI_rangeLength = 0;		/* # of days displayed */
+    @instance word DPI_newRangeOff = 0;		/* total of day offsets */
+    @instance byte DPI_startDay = 0;		/* start of display */
+    @instance byte DPI_startMonth = 0;
+    @instance word DPI_startYear = 0;
+    @instance byte DPI_endDay = 0;		/* end of display */
+    @instance byte DPI_endMonth = 0;
+    @instance word DPI_endYear = 0;
+    @instance DayPlanInfoFlags DPI_flags = 0;
+    @instance DayPlanPrintFlags DPI_printFlags = 0;
+    @instance word DPI_textHeight = 0;		/* height of a text line */
+    @instance word DPI_viewWidth = 0;		/* width of the view */
+    @instance word DPI_viewHeight = 0;		/* height of the view */
+    @instance word DPI_docOffset = 0;		/* visible doc offset */
+    @instance word DPI_docHeight = 0;		/* the document height */
+    @instance ChunkHandle DPI_selectEvent = 0;	/* the selected event */
+    @instance byte DPI_beginMinute = 0;		/* begin of template */
+    @instance byte DPI_beginHour = 0;
+    @instance byte DPI_endMinute = 0;		/* end of template */
+    @instance byte DPI_endHour = 0;
+    @instance byte DPI_interval = 0;		/* minutes between events */
+    @instance PreferenceFlags DPI_prefFlags = 0;	/* preference state */
+    @instance ViewInfo DPI_startup = 0;		/* start-up value */
+    @instance DayPlanInkFlags DPI_inkFlags = 0;
+    @instance word DPI_inkGroup = 0;		/* group of the ink data */
+    @instance word DPI_inkItem = 0;		/* item of the ink data */
+@endc
+
+@class MyTextClass, VisTextClass;
+@endc
+
+@class CustomSpinClass, GenValueClass;
+    @instance ChunkHandle CS_firstMoniker = 0;	/* the first moniker */
+    @instance byte CS_maxTextLen = 100;		/* max chars to type */
+@endc
+
+@class DateArrowsClass, GenValueClass;
+@endc
+
+@class MonthValueClass, GenValueClass;
+@endc
+
+@class MyPrintClass, GenInteractionClass;
+    @message void MSG_MY_PRINT_UPDATE_DISPLAY_DATA();
+    /* the selection: a MyPrintOutputType */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_MY_PRINT_SET_OUTPUT_TYPE;
+    /* selected booleans: MPA_INCLUDE_EVENTS or 0 */
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_MY_PRINT_SET_INCLUDE_EVENTS;
+    @message void MSG_MY_PRINT_GET_INFO(MyPrintGetInfo *info);
+
+    @instance MyPrintAttrs MPI_attrs = 0;
+    @instance FontID MPI_fontID = 0;
+@endc
+
+@class MySearchClass, MetaClass, master;
+    @instance MemHandle MSI_searchData = 0;	/* SearchReplaceStruct */
+    @instance ChunkHandle MSI_eventTable = 0;	/* the table */
+    @instance word MSI_eventOffset = 0;		/* the event in the table */
+    @instance word MSI_matchOffset = 0;		/* the match in the text */
+    @instance word MSI_firstMonthDay = 0;
+    @instance word MSI_firstYear = 0;
+    @instance word MSI_startMonthDay = 0;
+    @instance word MSI_startYear = 0;
+    @instance word MSI_lastMonthDay = 0;
+    @instance word MSI_lastYear = 0;
+    @instance word MSI_currentMonthDay = 0;
+    @instance word MSI_currentYear = 0;
+    @instance word MSI_nextMonthDay = 0;
+    @instance word MSI_nextYear = 0;
+@endc
+
+@class SizeControlClass, GenGadgetClass;
+    @message void MSG_SIZE_CONTROL_INIT();
+    /* the selection: a ViewType */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_SIZE_CONTROL_SET_VIEW_TYPE;
+    /* selected booleans: VI_BOTH or 0 */
+    @message (GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_SIZE_CONTROL_SET_VIEW_BOTH;
+    @message void MSG_SIZE_CONTROL_SET_VIEW_INK(ViewInfo info);
+@endc
+
+@class ReminderClass, GenInteractionClass, master;
+    @message void MSG_REMINDER_STORE_EVENT(word group, word item);
+    @message void MSG_REMINDER_STORE_DATE_TIME(word year, word monthDay,
+					       word hourMinute);
+    @message void MSG_REMINDER_SNOOZE();
+
+    @instance word RCI_group = 0;		/* EventStruct group */
+    @instance word RCI_item = 0;		/* EventStruct item */
+    @instance byte RCI_minute = 0;
+    @instance byte RCI_hour = 0;
+    @instance byte RCI_day = 0;
+    @instance byte RCI_month = 0;
+    @instance word RCI_year = 0;
+@endc
+
+@class CalendarPrimaryClass, GenPrimaryClass;
+@endc
+
+@class CalendarAppClass, GenApplicationClass;
+    @message void MSG_CALENDAR_APP_SET_VISIBILITY_DATA(word data1,
+						       word data2,
+						       VisibilityUIData type);
+    /* the selection: the CalendarFeatures of the level */
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_CALENDAR_APP_SET_USER_LEVEL;
+    @message void MSG_CALENDAR_APP_FINE_TUNE_INIT();
+    @message void MSG_CALENDAR_APP_FINE_TUNE();
+    @message void MSG_CALENDAR_APP_CHANGE_USER_LEVEL();
+    @message void MSG_CALENDAR_APP_CANCEL_USER_LEVEL();
+    @message void MSG_CALENDAR_APP_QUERY_RESET_OPTIONS();
+    @message (GEN_ITEM_GROUP_STATUS_MSG) MSG_CALENDAR_APP_USER_LEVEL_STATUS;
+
+    @instance VisibilityUIGroups CAI_visibilityGroups = 0;
+    @instance Message CAI_documentState = 0;	/* MSG_GEN_SET_[NOT_]ENABLED */
+@endc
+
+@class CalendarSRCClass, SearchReplaceControlClass;
+@endc
+
+@class CalendarTimeDateControlClass, PrefTimeDateControlClass;
+@endc
+
+/*
+ * The process.  MSG_CALENDAR_KILL_REMINDER and MSG_CALENDAR_RESET_REMINDER
+ * are of the MetaApplicationMessages range (sent to the application's
+ * active list).
+ */
+@importMessage MetaApplicationMessages, void MSG_CALENDAR_KILL_REMINDER(
+			word group, word item);
+	/* group:item of the EventStruct whose reminders go; group -1:
+	 * always destroy the reminder, item -1: disable the snooze
+	 * trigger */
+@importMessage MetaApplicationMessages, void MSG_CALENDAR_RESET_REMINDER();
+
+@class GeoPlannerClass, CalendarClass;
+    @message void MSG_CALENDAR_SEARCH_GEODEX();
+    @message void MSG_CALENDAR_SET_DATE(word year, byte month, byte day,
+					byte hour, byte minute);
+    @message void MSG_CALENDAR_CLOCK_TICK();
+    /* the error box (must run on the calendar's thread); arg1, arg2: the
+     * string arguments (may be NULL); returns the InteractionCommand */
+    @message word MSG_CALENDAR_DISPLAY_ERROR(CalErrorValue error,
+					     const char *arg1,
+					     const char *arg2);
+    @message void MSG_CALENDAR_UNDO();
+    /* creates or updates the EventStruct of a DayEvent's instance data;
+     * returns the new EventStruct, group (high) : item (low), if
+     * appropriate */
+    @message dword MSG_CALENDAR_UPDATE_EVENT(DataBaseUpdateFlags flags,
+					     DayEventInstance *event);
+    /* group 0: dayEvent holds the data */
+    @message void MSG_CALENDAR_DELETE_EVENT(word group, word item,
+					    ChunkHandle dayEvent);
+    @message void MSG_CALENDAR_ALARM_DESTROY(optr reminder);
+    @message void MSG_CALENDAR_ALARM_SNOOZE(word group, word item);
+    /* the triggers' action data */
+    @message void MSG_CALENDAR_QUICK(QuickEnum quick = cx);
+    /* returns the month map (bit n: day n) */
+    @message dword MSG_DB_GET_MONTH_MAP(word year, byte month,
+					ChunkHandle monthObject);
+    @message void MSG_CALENDAR_TIME_CHANGE();
+    @message (GEN_DYNAMIC_LIST_QUERY_MSG) MSG_REPEAT_GET_EVENT_MONIKER;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_REPEAT_SELECT_EVENT;
+    @message void MSG_REPEAT_NEW_EVENT();
+    @message void MSG_REPEAT_CHANGE_EVENT();
+    @message void MSG_REPEAT_DELETE_EVENT();
+    /* the selection: a RepeatEventType */
+    @message (GEN_ITEM_GROUP_STATUS_MSG) MSG_REPEAT_SET_FREQUENCY;
+    /* the selection: 0 (date) or 1 (day of week) */
+    @message (GEN_ITEM_GROUP_STATUS_MSG) MSG_REPEAT_SET_SPECIFY;
+    /* the selection: MSG_GEN_SET_[NOT_]ENABLED */
+    @message (GEN_ITEM_GROUP_STATUS_MSG) MSG_REPEAT_SET_DATE_EXCL;
+    @message (GEN_ITEM_GROUP_STATUS_MSG) MSG_REPEAT_SET_DURATION_EXCL;
+    @message void MSG_REPEAT_ADD_NOW();
+    @message void MSG_REPEAT_CHANGE_NOW();
+    @message void MSG_REPEAT_CANCEL();
+    /* dispatches the event (delayed past a UserDoDialog) */
+    @message void MSG_CALENDAR_DISPATCH_EVENT(EventHandle event,
+					      MessageFlags flags);
+@endc
+
+/***********************************************************************
+ *		Variables (calendarGlobal.def; defined by the files of
+ *		the asm that defines them)
+ ***********************************************************************/
+extern word nextAlarmGroup;		/* Alarm/alarmAlarm */
+extern word nextAlarmItem;
+extern ChunkHandle SizeTextObject;	/* DayPlan/dayplanManager */
+extern word timeWidth;
+extern word yIconOffset;
+extern VMFileHandle vmFile;		/* Main/mainCalendar */
+extern SystemFlags systemStatus;
+extern word calendarDGroup;
+extern ColorQuad eventBGColor;
+extern ColorQuad monthBGColor;
+extern word sysFontSize;
+extern byte alarmsUp;			/* alarm windows up */
+extern CalendarFeatures features;
+extern ShowFlags showFlags;
+extern ViewInfo viewInfo;
+extern byte precedeMinute;
+extern byte precedeHour;
+extern word precedeDay;
+extern RepeatEventType curRepeatType;
+extern word repeatTime;
+extern SearchInfo searchInfo;		/* Misc/miscSearch */
+extern word printWidth;			/* Misc/miscManager */
+extern word printHeight;
+extern word printMarginLeft;
+extern word printMarginTop;
+extern word repeatMapGroup;		/* Repeat/repeatManager */
+
+/* data.def (Main/mainCalc): days per month (index 1-12; February 28)
+ * and the day-of-week offsets of the months */
+extern const byte monthLengths[13];
+extern const byte monthOffsets[13];
+
+/* calendarMacro.def: IsEventRepeatEvent -- a repeating event's group is
+ * the repeat map's */
+#define IsEventRepeatEvent(group)	((group) == repeatMapGroup)
+
+extern word timeOffset;			/* DayPlan/dayplanManager */
+extern word oneLineTextHeight;
+extern TimerHandle timerHandle;		/* Alarm/alarmManager */
+extern RepeatTableHeader repeatTableHeader;	/* Repeat/repeatManager */
+extern RepeatTableStruct repeatTableStructs[NUM_REPEAT_TABLES];
+extern byte		GenDayArray[7];		/* GenerateWeekly */
+extern word		weeklyYear;		/* GenerateWeekly */
+extern word		repeatMapItem;		/* item # of the RepeatMap */
+extern MemHandle	tableHandle;		/* current RepeatTable */
+extern ChunkHandle	tableChunk;
+extern word		repeatLoadID;		/* load only this ID (0 all) */
+extern RepeatGenProc	*repeatGenProc;		/* AddNewEvent, RemoveEvent */
+extern byte		newYear;		/* TRUE if a new year */
+extern word		RDCurrentSelect;	/* Repeat/repeatDynamic: the
+						 * list's selection */
+extern word		repeatChangeIndex;	/* the ID being changed */
+extern byte		repeatEvents;		/* TRUE if any events */
+
+/* the DayEvent master part of an object (as ObjDerefVis) */
+#define ObjDerefDayEvent(o) \
+	((DayEventInstance *) ObjDeref((o), offsetof(DayEventBase, \
+						     DayEvent_offset)))
+
+
+@include "calendarProto.goh"
+
+#endif /* __CALENDARINT_GOH */

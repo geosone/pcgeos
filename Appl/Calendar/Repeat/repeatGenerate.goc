@@ -1,0 +1,306 @@
+/*
+ * repeatGenerate.goc -- after Repeat/repeatGenerate.asm: generating the
+ * occurrences of a repeating event in a year table (weekly, monthly or
+ * yearly by date or by day of week), and inserting or removing an event
+ * in all the cached year tables.  No C for GenerateFixupException and
+ * GenerateExceptionDates (_REPEAT_DATE_EXCEPTIONS), nor for SkipOneWeek
+ * and CheckValidBiweeklyDate (the asm has only their headers).
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+
+/***********************************************************************
+ *		GenerateInsert
+ ***********************************************************************
+ * SYNOPSIS:	Insert a repeating event (group:item) into all the current
+ *		year tables (or remove it: repeatGenProc).
+ ***********************************************************************/
+void
+GenerateInsert(DBGroup group, DBItem item)
+{
+    word i;
+
+    for (i = 0; i < NUM_REPEAT_TABLES; i++) {
+	if (OptrToHandle(repeatTableStructs[i].RTS_tableOD) == 0) {
+	    continue;				/* no valid handle */
+	}
+	tableHandle = OptrToHandle(repeatTableStructs[i].RTS_tableOD);
+	tableChunk = OptrToChunk(repeatTableStructs[i].RTS_tableOD);
+	GenerateParse(group, item, repeatTableStructs[i].RTS_yearYear);
+    }
+}
+
+/***********************************************************************
+ *		GenerateUninsert
+ ***********************************************************************
+ * SYNOPSIS:	Remove a repeating event from all the current year tables
+ *		and its occurrences from the DayPlan.
+ ***********************************************************************/
+void
+GenerateUninsert(DBGroup group, DBItem item)
+{
+    repeatGenProc = RemoveEvent;		/* call delete routine */
+    GenerateInsert(group, item);		/* remove the event */
+    repeatGenProc = AddNewEvent;		/* back to normal routine */
+
+    @call DayPlanObject::MSG_DP_DELETE_REPEAT_EVENT(group, item);
+}
+
+/***********************************************************************
+ *		CompareStartEnd
+ ***********************************************************************
+ * SYNOPSIS:	Whether the date is outside the event's start-end period.
+ * RETURN:	TRUE if not in the range
+ ***********************************************************************/
+static Boolean
+CompareStartEnd(const RepeatStruct *rs, word year, byte month, byte day)
+{
+    word md = (month << 8) | day;
+
+    if ((sword) year < (sword) rs->RES_startYear) {
+	return TRUE;
+    }
+    if (year == rs->RES_startYear &&
+	(sword) md < (sword) ((rs->RES_startMonth << 8) | rs->RES_startDay)) {
+	return TRUE;
+    }
+    if (rs->RES_endYear != year) {
+	return rs->RES_endYear < year;
+    }
+    return ((rs->RES_endMonth << 8) | rs->RES_endDay) < md;
+}
+
+/***********************************************************************
+ *		WeeklyInitArray
+ ***********************************************************************
+ * SYNOPSIS:	Fill GenDayArray: per day of the week (0 = Sunday) the
+ *		number of days to the next day of the event's DOWFlags
+ *		(bit 0 Monday ... bit 6 Sunday), 1 to 7.  The asm built it
+ *		with a counting loop; the values are the same.
+ ***********************************************************************/
+static void
+WeeklyInitArray(const RepeatStruct *rs)
+{
+    byte flags = rs->RES_DOWFlags & 0x7f;
+    word dow, step;
+
+    for (dow = 0; dow < 7; dow++) {
+	for (step = 1; step <= 7; step++) {
+	    /* day of week d (0 = Sunday) is the flag bit (d + 6) % 7 */
+	    if (flags & (1 << ((dow + step + 6) % 7))) {
+		break;
+	    }
+	}
+	GenDayArray[dow] = (byte) step;
+    }
+}
+
+/***********************************************************************
+ *		GenerateWeekly
+ ***********************************************************************
+ * SYNOPSIS:	Generate the weekly occurrences of the year.
+ ***********************************************************************/
+static void
+GenerateWeekly(const RepeatStruct *rs, word year)
+{
+    byte	month = 1, day = 1;		/* January 1 */
+    byte	dow, inc;
+
+    if ((sword) year < (sword) rs->RES_startYear) {
+	return;
+    }
+    if (year == rs->RES_startYear) {
+	month = rs->RES_startMonth;
+	day = rs->RES_startDay;
+    }
+
+    /* initialize the week array, and find the first day of week match */
+    weeklyYear = year;
+    if ((rs->RES_DOWFlags & 0x7f) == 0) {
+	/* (the asm's stack went wrong here; the dialog never stores
+	 * a weekly event without a day) */
+	EC_ERROR(WEEKLY_REPEAT_EVENT_MUST_HAVE_DOW_SET);
+	return;
+    }
+    WeeklyInitArray(rs);
+    dow = CalcDayOfWeek(year, month, day);	/* 0 - 6 */
+    if (rs->RES_DOWFlags & (1 << ((dow + 6) % 7))) {
+	goto weekLoopMid;
+    }
+    for (;;) {
+	/* go to the next day of week */
+	inc = GenDayArray[dow];
+	dow += inc;
+	if (dow >= 7) {
+	    dow -= 7;
+	}
+	CalcDateAltered(&year, &month, &day, inc);
+	if (year != weeklyYear) {
+	    return;				/* to the next year */
+	}
+weekLoopMid:
+	if (CompareStartEnd(rs, year, month, day)) {
+	    return;				/* out of bounds */
+	}
+	GenerateAddEvent(rs, month, day);
+    }
+}
+
+/***********************************************************************
+ *		MonthDateGuts
+ ***********************************************************************
+ * SYNOPSIS:	The day of the event in the month (RES_day; 0 = the last
+ *		day).
+ * RETURN:	TRUE if not a valid day of this month
+ ***********************************************************************/
+static Boolean
+MonthDateGuts(const RepeatStruct *rs, word year, byte month, byte *day)
+{
+    byte days = CalcDaysInMonth(year, month);
+
+    if (rs->RES_day == LAST_DAY_OF_MONTH) {
+	*day = days;
+	return FALSE;
+    }
+    *day = rs->RES_day;
+    return days < rs->RES_day;
+}
+
+/***********************************************************************
+ *		MonthDOWGuts
+ ***********************************************************************
+ * SYNOPSIS:	The day of the event's occurrence (RES_occur, 0 = first,
+ *		LAST_DOW_OF_MONTH = last) of its day of the week (RES_DOW)
+ *		in the month.
+ * RETURN:	TRUE if not a valid occurrence
+ ***********************************************************************/
+static Boolean
+MonthDOWGuts(const RepeatStruct *rs, word year, byte month, byte *day)
+{
+    byte	days = CalcDaysInMonth(year, month);
+    sbyte	diff, occur;
+    byte	d;
+
+    if (rs->RES_occur == LAST_DOW_OF_MONTH) {
+	d = days;				/* last day */
+	diff = (sbyte) (CalcDayOfWeek(year, month, d) - rs->RES_DOW);
+	if (diff < 0) {
+	    diff += 7;
+	}
+	*day = (byte) (d - diff);
+	return FALSE;
+    }
+
+    /* Find the 1st day of week in this month */
+    d = 1;
+    diff = (sbyte) (rs->RES_DOW - CalcDayOfWeek(year, month, d));
+    if (diff < 0) {
+	diff += 7;
+    }
+    d += diff;
+
+    /* Now find the nth day of week in this month */
+    for (occur = (sbyte) rs->RES_occur; occur > 0; occur--) {
+	d += 7;
+    }
+    *day = d;
+    return days < d;
+}
+
+/***********************************************************************
+ *		GenerateMonthlyDate, GenerateMonthlyDOW
+ ***********************************************************************
+ * SYNOPSIS:	Generate the monthly occurrences of the year, by date or
+ *		by day of week.
+ ***********************************************************************/
+static void
+GenerateMonthlyDate(const RepeatStruct *rs, word year)
+{
+    byte month, day;
+
+    for (month = 1; month <= 12; month++) {
+	if (!MonthDateGuts(rs, year, month, &day) &&
+	    !CompareStartEnd(rs, year, month, day)) {
+	    GenerateAddEvent(rs, month, day);
+	}
+    }
+}
+
+static void
+GenerateMonthlyDOW(const RepeatStruct *rs, word year)
+{
+    byte month, day;
+
+    for (month = 1; month <= 12; month++) {
+	if (!MonthDOWGuts(rs, year, month, &day) &&
+	    !CompareStartEnd(rs, year, month, day)) {
+	    GenerateAddEvent(rs, month, day);
+	}
+    }
+}
+
+/***********************************************************************
+ *		GenerateYearlyDate, GenerateYearlyDOW
+ ***********************************************************************
+ * SYNOPSIS:	Generate the yearly occurrence (RES_month), by date or by
+ *		day of week.
+ ***********************************************************************/
+static void
+GenerateYearlyDate(const RepeatStruct *rs, word year)
+{
+    byte day;
+
+    if (!MonthDateGuts(rs, year, rs->RES_month, &day) &&
+	!CompareStartEnd(rs, year, rs->RES_month, day)) {
+	GenerateAddEvent(rs, rs->RES_month, day);
+    }
+}
+
+static void
+GenerateYearlyDOW(const RepeatStruct *rs, word year)
+{
+    byte day;
+
+    if (!MonthDOWGuts(rs, year, rs->RES_month, &day) &&
+	!CompareStartEnd(rs, year, rs->RES_month, day)) {
+	GenerateAddEvent(rs, rs->RES_month, day);
+    }
+}
+
+/***********************************************************************
+ *		GenerateParse
+ ***********************************************************************
+ * SYNOPSIS:	Generate the occurrences of a repeating event (group:item)
+ *		in the current year table for the year.
+ ***********************************************************************/
+void
+GenerateParse(DBGroup group, DBItem item, word year)
+{
+    const RepeatStruct *rs = GP_DBLock(group, item);
+
+    if ((sword) rs->RES_startYear <= (sword) year &&
+	(sword) rs->RES_endYear >= (sword) year) {
+	switch (rs->RES_type) {
+	case RET_WEEKLY:
+	    GenerateWeekly(rs, year);
+	    break;
+	case RET_MONTHLY_DATE:
+	    GenerateMonthlyDate(rs, year);
+	    break;
+	case RET_MONTHLY_DOW:
+	    GenerateMonthlyDOW(rs, year);
+	    break;
+	case RET_YEARLY_DATE:
+	    GenerateYearlyDate(rs, year);
+	    break;
+	case RET_YEARLY_DOW:
+	    GenerateYearlyDOW(rs, year);
+	    break;
+	default:
+	    EC_ERROR(GENERATE_BAD_REPEAT_TYPE);
+	    break;
+	}
+    }
+    DBUnlock((void *) rs);
+}

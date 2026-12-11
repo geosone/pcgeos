@@ -1,0 +1,431 @@
+/*
+ * repeatDatabase.goc -- after Repeat/repeatDatabase.asm: the repeating
+ * events in the document.  The RepeatMap (a DB item of its own group,
+ * repeatMapGroup:repeatMapItem; RepeatMapHeader, then RepeatMapStructs:
+ * ID and item, RMS_item 0 = a free slot) lists the RepeatStructs, items
+ * of the same group.  Both keep their DOS16 layout (calendarInt.goh).
+ * A repeating event in the DayPlan is its group or'ed with REPEAT_MASK
+ * and its item.  No C for RepeatInsertDeleteEventIDArray
+ * (SEARCH_EVENT_BY_ID), RepeatAddExceptionDate and
+ * RepeatDeleteExceptionDate (_REPEAT_DATE_EXCEPTIONS), nor for the
+ * sent-to cleanup of RepeatDeleteCommon (HANDLE_MAILBOX_MSG).
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern object RepeatDynamicList;
+
+/* the RepeatMapStruct at the byte offset of the RepeatMap */
+#define RMS_AT(map, off)	((RepeatMapStruct *) ((byte *) (map) + (off)))
+
+/* the list entry of a RepeatMap offset (size RepeatMapStruct = 4) */
+#define RMS_ENTRY(off)	(((off) - sizeof(RepeatMapHeader)) / \
+			 sizeof(RepeatMapStruct))
+
+/***********************************************************************
+ *		RepeatInitFile
+ ***********************************************************************
+ * SYNOPSIS:	Make the RepeatMap of a new file (a new group) and store
+ *		it in the map item.  (The asm unlocked the new items
+ *		without DBDirty; they are dirty as new, the C says so.)
+ ***********************************************************************/
+void
+RepeatInitFile(void)
+{
+    YearMapHeader	*ymh;
+    RepeatMapHeader	*rmh;
+    DBGroup		group;
+    DBItem		item;
+
+    ymh = GP_DBLockMap();			/* get the map block */
+    group = GP_DBGroupAlloc();			/* allocate a group */
+    item = GP_DBAlloc(group, REPEAT_TABLE_INCREMENT); /* the RepeatMap */
+    ymh->YMH_repeatMapGr = group;		/* store the map group */
+    ymh->YMH_repeatMapIt = item;		/* and the map item */
+    GP_DBDirtyUnlock(ymh);
+
+    /* Initialize the RepeatMap */
+    rmh = GP_DBLock(group, item);
+    rmh->RMH_item = item;
+    rmh->RMH_size = REPEAT_TABLE_INCREMENT;	/* the initial size */
+    rmh->RMH_numItems = 0;			/* zero items initially */
+    rmh->RMH_nextValue = REPEAT_FIRST_ID;
+    ClearSomeBytes(rmh + 1,
+		   REPEAT_TABLE_INCREMENT - sizeof(RepeatMapHeader));
+    GP_DBDirtyUnlock(rmh);
+}
+
+/***********************************************************************
+ *		RepeatReInitializeList
+ ***********************************************************************
+ * SYNOPSIS:	Have the repeat list's monikers re-loaded (if visible).
+ ***********************************************************************/
+static void
+RepeatReInitializeList(void)
+{
+    UpdateVisibilityData(RepeatGetNumEvents(), 0, VUID_REPEAT_EVENTS);
+}
+
+/***********************************************************************
+ *		RepeatStart
+ ***********************************************************************
+ * SYNOPSIS:	Start the repeating events of the open file.  (The asm
+ *		stored the RepeatBlock handle here: see repeatManager.)
+ ***********************************************************************/
+void
+RepeatStart(void)
+{
+    RepeatReInitializeList();			/* display the monikers */
+}
+
+/***********************************************************************
+ *		RepeatReset
+ ***********************************************************************
+ * SYNOPSIS:	Reset the repeating events' cached data and read the
+ *		RepeatMap of the file.
+ ***********************************************************************/
+void
+RepeatReset(void)
+{
+    YearMapHeader *ymh;
+
+    RepeatStop();				/* nuke any existing data */
+
+    ymh = GP_DBLockMap();
+    repeatMapItem = ymh->YMH_repeatMapIt;
+    repeatMapGroup = ymh->YMH_repeatMapGr;
+    repeatGenProc = AddNewEvent;
+    repeatLoadID = 0;
+    newYear = 0;
+    DBUnlock(ymh);
+}
+
+/***********************************************************************
+ *		RepeatStop
+ ***********************************************************************
+ * SYNOPSIS:	Delete all the year tables.
+ ***********************************************************************/
+void
+RepeatStop(void)
+{
+    word i;
+    optr table;
+
+    for (i = 0; i < NUM_REPEAT_TABLES; i++) {
+	repeatTableStructs[i].RTS_yearYear = 0;
+	table = repeatTableStructs[i].RTS_tableOD;
+	repeatTableStructs[i].RTS_tableOD = NullOptr;
+	if (OptrToHandle(table) != 0) {
+	    DestroyRepeatYearTable(table);
+	}
+    }
+
+    /* Clean up some global variables */
+    repeatTableHeader.RTH_lastSwap = NUM_REPEAT_TABLES;
+    repeatMapItem = 0;
+    repeatMapGroup = 0;
+    RepeatReInitializeList();			/* purge the list's monikers */
+}
+
+/***********************************************************************
+ *		RepeatFindRepeatMap
+ ***********************************************************************
+ * SYNOPSIS:	Find the RepeatMapStruct of a repeat ID.
+ * RETURN:	the RepeatMap, locked (the caller unlocks it);
+ *		*rms = the RepeatMapStruct, NULL if not found
+ ***********************************************************************/
+static RepeatMapHeader *
+RepeatFindRepeatMap(DBGroup group, DBItem item, word repeatID,
+		    RepeatMapStruct **rms)
+{
+    RepeatMapHeader *map = GP_DBLock(group, item);
+    word off;
+
+    *rms = NULL;
+    for (off = sizeof(RepeatMapHeader); off < map->RMH_size;
+	 off += sizeof(RepeatMapStruct)) {
+	if (RMS_AT(map, off)->RMS_indexValue == repeatID) {
+	    *rms = RMS_AT(map, off);
+	    break;
+	}
+    }
+    return map;
+}
+
+/***********************************************************************
+ *		RepeatLoadEvent
+ ***********************************************************************
+ * SYNOPSIS:	Send a repeating event (its ID, at the table position) to
+ *		the range's ERS_object with ERS_message (cx:dx =
+ *		group | REPEAT_MASK:item, ss:bp = the range; the
+ *		MSG_DP_LOAD_REPEAT form), unless repeatLoadID restricts
+ *		the loading to another ID.
+ * RETURN:	the message's result: TRUE = abort the loading
+ ***********************************************************************/
+Boolean
+RepeatLoadEvent(word pos, word repeatID, EventRangeStruct *range)
+{
+    RepeatMapHeader	*map;
+    RepeatMapStruct	*rms;
+    byte		month, day;
+    optr		dest;
+    Message		msg;
+    DBItem		item;
+    Boolean		result = FALSE;
+
+    if (repeatLoadID != 0 && repeatLoadID != repeatID) {
+	return FALSE;				/* don't abort the loading */
+    }
+
+    map = RepeatFindRepeatMap(repeatMapGroup, repeatMapItem, repeatID,
+			      &rms);
+    if (rms != NULL) {
+	TablePosToDate(pos, &month, &day);	/* calculate the date */
+	range->ERS_curMonthDay = (month << 8) | day;
+	item = rms->RMS_item;
+	dest = range->ERS_object;
+	msg = range->ERS_message;
+	result = @call dest::{MSG_DP_LOAD_REPEAT}msg(
+					repeatMapGroup | REPEAT_MASK,
+					item, range);
+    }
+    DBUnlock(map);				/* unlock the map group */
+    return result;
+}
+
+/***********************************************************************
+ *		RepeatIDStillExist
+ ***********************************************************************
+ * SYNOPSIS:	Whether the repeat ID still exists (as a current repeating
+ *		event).
+ * RETURN:	TRUE: *hourMinute = its time, *group:*item = its
+ *		RepeatStruct; FALSE: they are not set
+ ***********************************************************************/
+Boolean
+RepeatIDStillExist(word repeatID, word *hourMinute, DBGroup *group,
+		   DBItem *item)
+{
+    RepeatMapHeader	*map;
+    RepeatMapStruct	*rms;
+    RepeatStruct	*rs;
+
+    map = RepeatFindRepeatMap(repeatMapGroup, repeatMapItem, repeatID,
+			      &rms);
+    if (rms == NULL) {
+	DBUnlock(map);
+	return FALSE;
+    }
+    *group = repeatMapGroup;
+    *item = rms->RMS_item;
+    DBUnlock(map);
+    rs = GP_DBLock(*group, *item);
+    *hourMinute = (rs->RES_hour << 8) | rs->RES_minute;
+    DBUnlock(rs);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		RepeatStuff
+ ***********************************************************************
+ * SYNOPSIS:	Fill the RepeatStruct item (big enough) with the new
+ *		RepeatStruct and the text (textLen bytes, the block freed),
+ *		null-terminated.
+ ***********************************************************************/
+static void
+RepeatStuff(DBGroup group, DBItem item, const RepeatStruct *src,
+	    word textLen, MemHandle text)
+{
+    RepeatStruct *rs = GP_DBLock(group, item);
+
+    memcpy(rs, src, sizeof(RepeatStruct));	/* copy the struct */
+    rs->RES_dataLength = textLen;		/* store the data length */
+    memcpy(rs->RES_data, MemLock(text), textLen); /* copy the text */
+    rs->RES_data[textLen] = 0;			/* null termination */
+    MemFree(text);				/* free up the text block */
+    GP_DBDirtyUnlock(rs);
+}
+
+/***********************************************************************
+ *		RepeatAddToTable
+ ***********************************************************************
+ * SYNOPSIS:	Enter a new RepeatStruct item into the RepeatMap (a free
+ *		slot, or REPEAT_TABLE_INCREMENT more bytes) and the list.
+ * RETURN:	its repeat ID
+ ***********************************************************************/
+static word
+RepeatAddToTable(DBGroup group, DBItem newItem, DBItem mapItem)
+{
+    RepeatMapHeader	*map = GP_DBLock(group, mapItem);
+    word		off, size, repeatID, entry;
+
+    /* Search for an empty spot in the table */
+    for (off = sizeof(RepeatMapHeader); off < map->RMH_size;
+	 off += sizeof(RepeatMapStruct)) {
+	if (RMS_AT(map, off)->RMS_item == 0) {
+	    goto insert;
+	}
+    }
+
+    /* Need to insert some more space */
+    size = off + REPEAT_TABLE_INCREMENT;
+    map->RMH_size = size;
+    GP_DBDirtyUnlock(map);
+    GP_DBReAlloc(group, mapItem, size);
+    map = GP_DBLock(group, mapItem);
+    ClearSomeBytes(RMS_AT(map, off), REPEAT_TABLE_INCREMENT);
+
+insert:
+    RMS_AT(map, off)->RMS_item = newItem;
+    repeatID = map->RMH_nextValue;
+    RMS_AT(map, off)->RMS_indexValue = repeatID;
+    map->RMH_nextValue += 2;			/* calculate the next one */
+    map->RMH_numItems++;			/* increment the RS count */
+    GP_DBDirtyUnlock(map);
+
+    /* Update the RepeatDynamicList */
+    entry = RMS_ENTRY(off);
+    repeatEvents = TRUE;			/* events will now exist! */
+    if (entry != 0) {
+	@send RepeatDynamicList::MSG_GEN_DYNAMIC_LIST_ADD_ITEMS(entry, 1);
+    } else {
+	@send RepeatDynamicList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(1);
+    }
+    RepeatSetItemGroupSelection(@RepeatDynamicList, entry);
+    return repeatID;
+}
+
+/***********************************************************************
+ *		RepeatStoreCommon
+ ***********************************************************************
+ * SYNOPSIS:	Tell the rest of the world about a new or changed
+ *		repeating event: the year tables, the DayPlan (loading
+ *		this ID only), the year view.
+ ***********************************************************************/
+static void
+RepeatStoreCommon(DBGroup group, DBItem item, word repeatID)
+{
+    GenerateInsert(group, item);		/* add to all current tables */
+    repeatLoadID = repeatID;			/* initialize the ID */
+
+    @call DayPlanObject::MSG_DP_ADD_REPEAT_EVENT();
+
+    DBNotifyMonthChange(0, 0);			/* affects all months */
+    repeatLoadID = 0;				/* clear the ID value */
+}
+
+/***********************************************************************
+ *		RepeatStore
+ ***********************************************************************
+ * SYNOPSIS:	Add a repeating event (the RepeatStruct, the text block of
+ *		textLen bytes, freed) to the database.
+ * RETURN:	the new repeat ID
+ ***********************************************************************/
+word
+RepeatStore(RepeatStruct *rs, word textLen, MemHandle text)
+{
+    DBGroup		group;
+    DBItem		item;
+    word		repeatID;
+    RepeatStruct	*stored;
+
+    repeatEvents = TRUE;			/* we must now have events */
+    group = repeatMapGroup;
+    item = GP_DBAlloc(group, textLen + sizeof(RepeatStruct));
+    RepeatStuff(group, item, rs, textLen, text);
+
+    /* Now add this Repeat event to the table */
+    repeatID = RepeatAddToTable(group, item, repeatMapItem);
+    stored = GP_DBLock(group, item);
+    stored->RES_ID = repeatID;			/* store the ID # */
+    GP_DBDirtyUnlock(stored);
+
+    /* Update the cached year data & UI */
+    RepeatStoreCommon(group, item, repeatID);
+    return repeatID;
+}
+
+/***********************************************************************
+ *		RepeatDeleteCommon
+ ***********************************************************************
+ * SYNOPSIS:	Find the RepeatStruct of a repeat ID and remove its
+ *		occurrences (year tables, DayPlan).  (The asm returned the
+ *		RepeatMap locked; the callers lock it again.)
+ * RETURN:	its item; *mapOffset = the offset of its RepeatMapStruct
+ ***********************************************************************/
+static DBItem
+RepeatDeleteCommon(word repeatID, word *mapOffset)
+{
+    RepeatMapHeader	*map;
+    RepeatMapStruct	*rms;
+    DBItem		item;
+
+    map = RepeatFindRepeatMap(repeatMapGroup, repeatMapItem, repeatID,
+			      &rms);
+    EC_ERROR_IF(rms == NULL, DELETE_REPEAT_ITEM_INVALID_ID);
+    item = rms->RMS_item;
+    EC_ERROR_IF(item == 0, DELETE_REPEAT_ITEM_IS_ZERO);
+    *mapOffset = (byte *) rms - (byte *) map;
+    DBUnlock(map);
+    GenerateUninsert(repeatMapGroup, item);	/* remove all references */
+    return item;
+}
+
+/***********************************************************************
+ *		RepeatDelete
+ ***********************************************************************
+ * SYNOPSIS:	Delete a repeating event from the database.
+ ***********************************************************************/
+void
+RepeatDelete(word repeatID)
+{
+    DBGroup		group = repeatMapGroup;
+    DBItem		mapItem = repeatMapItem;
+    RepeatMapHeader	*map;
+    word		off, entry, remaining;
+
+    GP_DBFree(group, RepeatDeleteCommon(repeatID, &off));
+
+    /* Now remove the RepeatStruct from the RepeatMap */
+    map = GP_DBLock(group, mapItem);
+    remaining = --map->RMH_numItems;		/* decrease the count */
+    map->RMH_size -= sizeof(RepeatMapStruct);	/* account for size change */
+    GP_DBDirtyUnlock(map);
+    GP_DBDeleteAt(group, mapItem, off, sizeof(RepeatMapStruct));
+
+    /* Update the RepeatDynamicList */
+    entry = RMS_ENTRY(off);
+    if (remaining != 0) {
+	@send RepeatDynamicList::MSG_GEN_DYNAMIC_LIST_REMOVE_ITEMS(entry, 1);
+    } else {
+	@send RepeatDynamicList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(1);
+	repeatEvents = FALSE;			/* events will now not exist */
+	RepeatSelectEvent((word) -1);		/* reset the trigger stuff */
+    }
+    DBNotifyMonthChange(0, 0);			/* affects all months */
+}
+
+/***********************************************************************
+ *		RepeatModify
+ ***********************************************************************
+ * SYNOPSIS:	Change an existing repeating event (its ID) to the new
+ *		RepeatStruct and text (textLen bytes, the block freed).
+ ***********************************************************************/
+void
+RepeatModify(RepeatStruct *rs, word textLen, MemHandle text, word repeatID)
+{
+    DBItem	item;
+    word	off;
+
+    rs->RES_ID = repeatID;			/* initialize the ID */
+    item = RepeatDeleteCommon(repeatID, &off);
+
+    /* Re-allocate the existing repeating event, and stuff it */
+    GP_DBReAlloc(repeatMapGroup, item, textLen + sizeof(RepeatStruct));
+    RepeatStuff(repeatMapGroup, item, rs, textLen, text);
+
+    /* Generate the "insertion", to update the Calendar & Event windows */
+    RepeatStoreCommon(repeatMapGroup, item, repeatID);
+
+    /* Finally, reset the moniker of its item in the dynamic list */
+    RepeatGetEventMoniker(@RepeatDynamicList, RMS_ENTRY(off));
+}

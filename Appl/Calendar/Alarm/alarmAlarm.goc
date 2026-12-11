@@ -1,0 +1,253 @@
+/*
+ * alarmAlarm.goc -- after alarmAlarm.asm: the alarm clock.  A continual
+ * timer sends MSG_CALENDAR_CLOCK_TICK to the process each minute; the
+ * events are linked by their alarm times (ES_alarmPrev/Next), and
+ * nextAlarmGroup/nextAlarmItem (cached in the map item) is the next one
+ * to go off.  The asm's nil (calendarConstant.def) ends the links.  No
+ * RTCM in this build.
+ */
+@include "calendarInt.goh"
+
+static optr
+ProcessOptr(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+/***********************************************************************
+ *		AlarmClockStart
+ ***********************************************************************
+ * The timer started (to go off at the next full minute, then each
+ * minute), and a tick now (CalendarAttach).
+ */
+void
+AlarmClockStart(void)
+{
+    TimerDateAndTime now;
+    word id;
+
+    TimerGetDateAndTime(&now);
+    timerHandle = TimerStart(TIMER_EVENT_CONTINUAL, ProcessOptr(),
+			     (word) (60 * (60 - (byte) now.TDAT_seconds)),
+			     MSG_CALENDAR_CLOCK_TICK, 3600, &id);
+    @call ProcessOptr()::MSG_CALENDAR_CLOCK_TICK();
+}
+
+/***********************************************************************
+ *		AlarmClockStop
+ ***********************************************************************
+ * The timer stopped (before detaching); 0 is the ID of a continual
+ * timer.
+ */
+void
+AlarmClockStop(void)
+{
+    (void) TimerStop(timerHandle, 0);
+}
+
+/***********************************************************************
+ *		AlarmClockReset
+ ***********************************************************************
+ * The next alarm cached in the map item read (a new file), then
+ * searched again.
+ */
+void
+AlarmClockReset(void)
+{
+    YearMapHeader *map = GP_DBLockMap();
+
+    nextAlarmGroup = map->YMH_nextAlarmGr;
+    nextAlarmItem = map->YMH_nextAlarmIt;
+    DBUnlock(map);
+    SearchNextAlarm();
+}
+
+/***********************************************************************
+ *		AlarmClockWrite
+ ***********************************************************************
+ * The next alarm written into the map item.
+ */
+void
+AlarmClockWrite(void)
+{
+    YearMapHeader *map = GP_DBLockMap();
+
+    map->YMH_nextAlarmGr = nextAlarmGroup;
+    map->YMH_nextAlarmIt = nextAlarmItem;
+    GP_DBDirtyUnlock(map);
+}
+
+/***********************************************************************
+ *		GetNextAlarm, SetNextAlarm
+ ***********************************************************************
+ * The next alarm's event (group:item); set absolutely (no check that it
+ * is the next).
+ */
+void
+GetNextAlarm(DBGroup *group, DBItem *item)
+{
+    *group = nextAlarmGroup;
+    *item = nextAlarmItem;
+}
+
+void
+SetNextAlarm(DBGroup group, DBItem item)
+{
+    nextAlarmGroup = group;
+    nextAlarmItem = item;
+}
+
+/***********************************************************************
+ *		CompareAlarmTime
+ ***********************************************************************
+ * The event's alarm time against the time (year, month/day,
+ * hour/minute): < 0 earlier, 0 the same, > 0 later (the asm's flags of
+ * a signed subtraction).
+ */
+static int
+CompareAlarmTime(const EventStruct *es, word year, word monthDay,
+		 word hourMinute)
+{
+    int d;
+
+    d = (sword) es->ES_alarmYear - (sword) year;
+    if (d != 0)
+	return d;
+    d = (sword) ((es->ES_alarmMonth << 8) | es->ES_alarmDay) -
+	(sword) monthDay;
+    if (d != 0)
+	return d;
+    return (sword) ((es->ES_alarmHour << 8) | es->ES_alarmMinute) -
+	   (sword) hourMinute;
+}
+
+/***********************************************************************
+ *		SearchNextAlarm
+ ***********************************************************************
+ * The next alarm searched from the current one along the links: the
+ * first event whose alarm is not before now.  After an alarm was added
+ * or the time changed.
+ */
+void
+SearchNextAlarm(void)
+{
+    TimerDateAndTime now;
+    word year, monthDay, hourMinute;
+    DBGroup group;
+    DBItem item;
+    EventStruct *es;
+
+    if (!(systemStatus & SF_VALID_FILE))
+	return;
+    TimerGetDateAndTime(&now);
+    year = now.TDAT_year;
+    monthDay = (word) ((now.TDAT_month << 8) | (byte) now.TDAT_day);
+    hourMinute = (word) ((now.TDAT_hours << 8) | (byte) now.TDAT_minutes);
+
+    GetNextAlarm(&group, &item);
+    if (item != 0) {
+	es = GP_DBLock(group, item);
+	if (CompareAlarmTime(es, year, monthDay, hourMinute) <= 0) {
+	    /* forward to the first alarm not before now */
+	    while (es->ES_alarmNextGr != nil) {
+		group = es->ES_alarmNextGr;
+		item = es->ES_alarmNextIt;
+		DBUnlock(es);
+		es = GP_DBLock(group, item);
+		if (CompareAlarmTime(es, year, monthDay, hourMinute) >= 0)
+		    break;
+	    }
+	} else {
+	    /* backward past the alarms not before now, then one forward */
+	    while (es->ES_alarmPrevGr != nil) {
+		group = es->ES_alarmPrevGr;
+		item = es->ES_alarmPrevIt;
+		DBUnlock(es);
+		es = GP_DBLock(group, item);
+		if (CompareAlarmTime(es, year, monthDay, hourMinute) < 0) {
+		    group = es->ES_alarmNextGr;
+		    item = es->ES_alarmNextIt;
+		    break;
+		}
+	    }
+	}
+	DBUnlock(es);
+    }
+    SetNextAlarm(group, item);
+}
+
+/***********************************************************************
+ *		AlarmClockTick
+ ***********************************************************************
+ * Each minute: the date and time to the process (the year and the
+ * display); with a file open, the reminders of the events whose alarm
+ * is now (and on) put up, and the next alarm set past them.  An alarm
+ * found in the past means the next alarm was stale: searched again,
+ * and all over.
+ */
+static void
+AlarmClockTick(void)
+{
+    TimerDateAndTime now;
+    word year, monthDay, hourMinute;
+    DBGroup group;
+    DBItem item;
+    EventStruct *es;
+    int cmp;
+
+start:
+    TimerGetDateAndTime(&now);
+    year = now.TDAT_year;
+    monthDay = (word) ((now.TDAT_month << 8) | (byte) now.TDAT_day);
+    hourMinute = (word) ((now.TDAT_hours << 8) | (byte) now.TDAT_minutes);
+    @send ProcessOptr()::MSG_CALENDAR_SET_DATE(year, (byte) now.TDAT_month,
+					       (byte) now.TDAT_day,
+					       (byte) now.TDAT_hours,
+					       (byte) now.TDAT_minutes);
+
+    /* no file yet: the tick comes again after it is opened */
+    if (!(systemStatus & SF_VALID_FILE))
+	return;
+
+    GetNextAlarm(&group, &item);
+    while (item != nil) {
+	es = GP_DBLock(group, item);
+	cmp = CompareAlarmTime(es, year, monthDay, hourMinute);
+	if (cmp > 0) {
+	    DBUnlock(es);
+	    break;
+	}
+	if (cmp < 0) {
+	    DBUnlock(es);
+	    SearchNextAlarm();
+	    goto start;
+	}
+	if (es->ES_flags & EIF_ALARM_ON) {
+	    DBUnlock(es);
+	    es = AlarmToScreen(group, item);
+	}
+	group = es->ES_alarmNextGr;
+	item = es->ES_alarmNextIt;
+	DBUnlock(es);
+    }
+    SetNextAlarm(group, item);
+}
+
+/***********************************************************************
+ *		MSG_CALENDAR_CLOCK_TICK (GeoPlannerClass)
+ ***********************************************************************/
+@extern method GeoPlannerClass, MSG_CALENDAR_CLOCK_TICK
+{
+    AlarmClockTick();
+}
+
+/***********************************************************************
+ *		MSG_CALENDAR_TIME_CHANGE (GeoPlannerClass)
+ ***********************************************************************
+ * The user changed the clock: the next alarm searched, then a tick.
+ */
+@extern method GeoPlannerClass, MSG_CALENDAR_TIME_CHANGE
+{
+    SearchNextAlarm();
+    AlarmClockTick();
+}

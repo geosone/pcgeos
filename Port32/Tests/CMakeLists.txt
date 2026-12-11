@@ -103,7 +103,8 @@ if(GEOS_BUILD_GEODES)
   # the TrueType font driver, which no printer has
   geos_test_embed(berkeley ${PROJECT_SOURCE_DIR}/FontData/Berkeley.fnt
                   berkeley_fnt)
-  # University: GeoManager's font of the file names
+  # University: GeoManager's font of the file names, Calendar's of
+  # the month
   geos_test_embed(university ${PROJECT_SOURCE_DIR}/FontData/Universi.fnt
                   university_fnt)
   geos_test_embed(cooper ${PROJECT_SOURCE_DIR}/FontData/Ttf/cooper.ttf

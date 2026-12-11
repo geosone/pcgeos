@@ -1,0 +1,393 @@
+/*
+ * dayplanPreference.goc -- after dayplanPreference.asm: the preferences.
+ * The DayPlan keeps the preference state (the template's begin and end
+ * times and interval, the PreferenceFlags, the start-up view) and the
+ * alarm's precede values; the begin and end times go to and come from
+ * the .INI file (the other values the dialog box's gadgets keep), the
+ * preferences dialog box is reset from the state and verified into it.
+ */
+@include "calendarInt.goh"
+
+@extern object ViewViewList;
+@extern object ViewBothList;
+@extern object Calendar;
+@extern object PreferencesBox;
+@extern object DisplayChoicesList;
+@extern object DayInterval;
+@extern object PrecedeMinutes;
+@extern object PrecedeHours;
+@extern object PrecedeDays;
+@extern object ViewModeChoices;
+@extern object DateChangeChoices;
+@extern object StartDayTime;
+@extern object EndDayTime;
+
+#define DayPlanDeref(o) \
+    ((DayPlanInstance *) ObjDeref((o), \
+				  word_offsetof(DayPlanBase, DayPlan_offset)))
+/* the asm's {word} DPI_beginMinute and {word} DPI_endMinute */
+#define DP_BEGIN_TIME(p) ((word) (((p)->DPI_beginHour << 8) | \
+				  (p)->DPI_beginMinute))
+#define DP_END_TIME(p)	((word) (((p)->DPI_endHour << 8) | \
+				 (p)->DPI_endMinute))
+
+typedef void PrefReadWriteCallback(DayPlanInstance *dp, const char *category,
+				   const PrefReadWriteStruct *entry);
+
+static void PreferenceReadWrite(DayPlanInstance *dp,
+				PrefReadWriteCallback *callback);
+static PrefReadWriteCallback PrefReadInteger;
+static PrefReadWriteCallback PrefWriteInteger;
+static void PreferenceResetTimes(optr dayPlan);
+
+/***********************************************************************
+ *		PreferenceLoadOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_LOAD_OPTIONS: load all of the preference
+ *		settings (the times from the .INI file), let them take
+ *		effect, and switch to the start-up view (unless both).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_META_LOAD_OPTIONS
+{
+    ViewInfo startup;
+
+    /* load all the options not stored in UI "gadgets" */
+    PreferenceReadWrite(pself, PrefReadInteger);
+    PreferenceResetTimes(oself);		/* the time strings */
+
+    /* now set up all of the dialog box gadgetry, and mark myself dirty */
+    @call oself::MSG_DP_CHANGE_PREFERENCES(0, 0, 0, 0);
+    ObjSetFlags(oself, OCF_DIRTY, 0);
+
+    /* set the default start-up mode; if it's both, do nothing */
+    startup = DayPlanDeref(oself)->DPI_startup;
+    if (startup == VI_BOTH)
+	return;
+
+    /* switch to the correct view (calendar or events) (the asm's
+     * SelectAndSendApply) */
+    @send ViewViewList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(startup,
+								 FALSE);
+    @send ViewViewList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send ViewViewList::MSG_GEN_APPLY();
+
+    /* turn off View->Both */
+    @send ViewBothList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(0, 0);
+    @send ViewBothList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(
+								VI_BOTH, 0);
+    @send ViewBothList::MSG_GEN_APPLY();
+}
+
+/***********************************************************************
+ *		PreferenceSaveOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_SAVE_OPTIONS: write the options not stored in
+ *		gadgets, and commit the .INI file.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_META_SAVE_OPTIONS
+{
+    (void) oself;
+    PreferenceReadWrite(pself, PrefWriteInteger);
+    InitFileCommit();			/* update the file to disk */
+}
+
+/***********************************************************************
+ *		PreferenceResetOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_RESET_OPTIONS: reset the preference options to
+ *		the defaults, as if the application had just been started
+ *		(the .UI defaults and any .INI file changes).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_META_RESET_OPTIONS
+{
+    /* restore the default Preference settings */
+    pself->DPI_beginMinute = (byte) DEFAULT_START_TIME;
+    pself->DPI_beginHour = (byte) (DEFAULT_START_TIME >> 8);
+    pself->DPI_endMinute = (byte) DEFAULT_END_TIME;
+    pself->DPI_endHour = (byte) (DEFAULT_END_TIME >> 8);
+    pself->DPI_interval = DEFAULT_INTERVAL;
+    pself->DPI_prefFlags = DEFAULT_PREF_FLAGS | PF_GLOBAL | PF_SINGLE;
+    pself->DPI_startup = DEFAULT_VIEW_INFO;
+    precedeMinute = 0;
+    precedeHour = 0;
+    precedeDay = 0;
+
+    /* reset the UI in the Preferences dialog box to match these */
+    PreferenceReadWrite(pself, PrefReadInteger);
+    @call oself::MSG_PREF_RESET_OPTIONS();
+
+    /* ask the UI to reload any default (network or ROM) .INI values */
+    @call PreferencesBox::MSG_META_LOAD_OPTIONS();
+
+    /*
+     * Finally, queue a message for ourselves, to re-display the
+     * EventView with our option changes: queued, so that all of the
+     * notifications of any .INI default value changes will have been
+     * received by the time we update the display.
+     */
+    @send ,forceQueue oself::MSG_DP_CHANGE_PREFERENCES(0, 0, 0, 0);
+}
+
+/***********************************************************************
+ *		PreferencePrefResetOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_RESET_OPTIONS: reset all of the gadgets of the
+ *		preferences dialog box from the state.  (The asm passed
+ *		the start-up item with the high byte of precedeDay.)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_RESET_OPTIONS
+{
+    @send DisplayChoicesList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	pself->DPI_prefFlags & (PF_TEMPLATE | PF_HEADERS), 0);
+    @send DayInterval::MSG_GEN_VALUE_SET_INTEGER_VALUE(pself->DPI_interval,
+						       FALSE);
+    @send PrecedeMinutes::MSG_GEN_VALUE_SET_INTEGER_VALUE(precedeMinute,
+							  FALSE);
+    @send PrecedeHours::MSG_GEN_VALUE_SET_INTEGER_VALUE(precedeHour, FALSE);
+    @send PrecedeDays::MSG_GEN_VALUE_SET_INTEGER_VALUE(precedeDay, FALSE);
+    pself = DayPlanDeref(oself);
+    @send ViewModeChoices::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	pself->DPI_startup, FALSE);
+    @send DateChangeChoices::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	pself->DPI_prefFlags & (PF_ALWAYS_TODAY | PF_DATE_CHANGE), 0);
+
+    /* now reset all of the time strings */
+    PreferenceResetTimes(oself);
+
+    /* finally, disable the OK button */
+    @send EndDayTime::MSG_GEN_MAKE_NOT_APPLYABLE();
+}
+
+/***********************************************************************
+ *		PreferenceResetTimes
+ ***********************************************************************
+ * SYNOPSIS:	The begin and end times into their text objects (the
+ *		asm's PrefTimeToTextObject).
+ ***********************************************************************/
+static void
+PreferenceResetTimes(optr dayPlan)
+{
+    DayPlanInstance *dp = DayPlanDeref(dayPlan);
+    word end = DP_END_TIME(dp);
+
+    TimeToTextObject(@StartDayTime, DP_BEGIN_TIME(dp));
+    TimeToTextObject(@EndDayTime, end);
+}
+
+/***********************************************************************
+ *		PreferenceVerifyOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_VERIFY_OPTIONS: check the times before the dialog
+ *		box goes off screen (valid, the start before the end);
+ *		then apply and dismiss the box, and let the changes take
+ *		effect (through the queue).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_VERIFY_OPTIONS
+{
+    word time;
+
+    /* mark the chunk as dirty */
+    ObjSetFlags(oself, OCF_DIRTY, 0);
+
+    /* now get the time fields (the asm's PrefStringToTime) */
+    if (StringToTime(@StartDayTime, TRUE, &time))
+	return;				/* an invalid time */
+    pself = DayPlanDeref(oself);
+    if (DP_BEGIN_TIME(pself) != time) {
+	pself->DPI_beginMinute = (byte) time;
+	pself->DPI_beginHour = (byte) (time >> 8);
+	pself->DPI_prefFlags |= PF_SINGLE;	/* affects one day display */
+    }
+    if (StringToTime(@EndDayTime, TRUE, &time))
+	return;
+    pself = DayPlanDeref(oself);
+    if (DP_END_TIME(pself) != time) {
+	pself->DPI_endMinute = (byte) time;
+	pself->DPI_endHour = (byte) (time >> 8);
+	pself->DPI_prefFlags |= PF_SINGLE;
+    }
+
+    /* start time must be before end time */
+    if ((sword) time < (sword) DP_BEGIN_TIME(pself)) {
+	@send process::MSG_CALENDAR_DISPLAY_ERROR(CAL_ERROR_START_GTR_END,
+						  NULL, NULL);
+	return;
+    }
+
+    /* bring down the box, & tell ourselves to notify the other objects */
+    @call PreferencesBox::MSG_GEN_APPLY();
+    (void) @call PreferencesBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    PreferenceResetTimes(oself);		/* re-stuff the times */
+    @send ,forceQueue oself::MSG_DP_CHANGE_PREFERENCES(0, 0, 0, 0);
+
+    /* also tell the application that we have options to be saved */
+    @send Calendar::MSG_GEN_APPLICATION_OPTIONS_CHANGED();
+}
+
+/***********************************************************************
+ *		PreferenceReadWrite
+ ***********************************************************************
+ * SYNOPSIS:	Read or write the values that the UI gadgets cannot
+ *		handle from or to the .INI file (the category "calendar0"
+ *		at the introductory UI level, else "calendar").
+ ***********************************************************************/
+static const PrefReadWriteStruct prefReadWrite[] = {
+    { "beginHour",	0, 23, offsetof(DayPlanInstance, DPI_beginHour) },
+    { "beginMinute",	0, 59, offsetof(DayPlanInstance, DPI_beginMinute) },
+    { "endHour",	0, 23, offsetof(DayPlanInstance, DPI_endHour) },
+    { "endMinute",	0, 59, offsetof(DayPlanInstance, DPI_endMinute) },
+};
+#define NUM_READ_WRITE_ENTRIES \
+    (sizeof(prefReadWrite) / sizeof(prefReadWrite[0]))
+
+static void
+PreferenceReadWrite(DayPlanInstance *dp, PrefReadWriteCallback *callback)
+{
+    const char *category = "calendar";
+    word i;
+
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY)
+	category = "calendar0";
+    for (i = 0; i < NUM_READ_WRITE_ENTRIES; i++)
+	callback(dp, category, &prefReadWrite[i]);
+}
+
+/*
+ * PrefReadInteger: read an integer from the .INI file, kept if within
+ * its bounds
+ */
+static void
+PrefReadInteger(DayPlanInstance *dp, const char *category,
+		const PrefReadWriteStruct *entry)
+{
+    word value;
+
+    if (InitFileReadInteger(category, entry->PRWS_key, &value))
+	return;
+    if ((sword) value < entry->PRWS_lower ||
+	(sword) value > entry->PRWS_upper)
+	return;
+    ((byte *) dp)[entry->PRWS_offset] = (byte) value;
+}
+
+/* PrefWriteInteger: write an integer to the .INI file */
+static void
+PrefWriteInteger(DayPlanInstance *dp, const char *category,
+		 const PrefReadWriteStruct *entry)
+{
+    InitFileWriteInteger(category, entry->PRWS_key,
+			 ((byte *) dp)[entry->PRWS_offset]);
+}
+
+/***********************************************************************
+ *		PreferenceSetPrecedeMinute, -Hour, -Day
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_SET_PRECEDE_MINUTE, _HOUR, _DAY: the user set a
+ *		precede value (the alarm's).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_SET_PRECEDE_MINUTE
+{
+    (void) pself;
+    (void) oself;
+    (void) stateFlags;
+    precedeMinute = (byte) IntegerOf(value);
+}
+
+@extern method DayPlanClass, MSG_PREF_SET_PRECEDE_HOUR
+{
+    (void) pself;
+    (void) oself;
+    (void) stateFlags;
+    precedeHour = (byte) IntegerOf(value);
+}
+
+@extern method DayPlanClass, MSG_PREF_SET_PRECEDE_DAY
+{
+    (void) pself;
+    (void) oself;
+    (void) stateFlags;
+    precedeDay = IntegerOf(value);
+}
+
+/***********************************************************************
+ *		PreferenceSetInterval
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_SET_INTERVAL: the interval between template
+ *		events (in minutes); the one day display is affected.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_SET_INTERVAL
+{
+    (void) oself;
+    (void) stateFlags;
+    pself->DPI_interval = (byte) IntegerOf(value);
+    pself->DPI_prefFlags |= PF_SINGLE;
+}
+
+/***********************************************************************
+ *		PreferenceSetStartupChoices
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_SET_STARTUP_CHOICES: the start-up mode (the
+ *		ViewInfo of the calendar, the events or both).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_SET_STARTUP_CHOICES
+{
+    (void) oself;
+    (void) numSelections;
+    (void) stateFlags;
+    pself->DPI_startup = (ViewInfo) selection;
+}
+
+/***********************************************************************
+ *		PreferenceUpdateEventChoices
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_UPDATE_EVENT_CHOICES: the interval is enabled
+ *		only with the template.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_UPDATE_EVENT_CHOICES
+{
+    (void) pself;
+    (void) oself;
+    (void) indeterminateBooleans;
+    (void) changedBooleans;
+    if (selectedBooleans & PF_TEMPLATE)
+	@send DayInterval::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send DayInterval::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		PreferenceSetEventChoices
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_SET_EVENT_CHOICES: the template and header
+ *		flags; a changed template affects the one day display, a
+ *		changed header the range display.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_SET_EVENT_CHOICES
+{
+    PreferenceFlags set = (PreferenceFlags) selectedBooleans;
+
+    (void) oself;
+    (void) indeterminateBooleans;
+    if (modifiedBooleans & PF_TEMPLATE)
+	set |= PF_SINGLE;
+    if (modifiedBooleans & PF_HEADERS)
+	set |= PF_RANGE;
+    /* (the asm's PrefUpdateBooleans) */
+    pself->DPI_prefFlags &= ~(PF_HEADERS | PF_TEMPLATE);
+    pself->DPI_prefFlags |= set;
+}
+
+/***********************************************************************
+ *		PreferenceSetDateChoices
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PREF_SET_DATE_CHOICES: the date flags (a "global"
+ *		change).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PREF_SET_DATE_CHOICES
+{
+    (void) oself;
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    pself->DPI_prefFlags &= ~(PF_ALWAYS_TODAY | PF_DATE_CHANGE);
+    pself->DPI_prefFlags |= (PreferenceFlags) selectedBooleans | PF_GLOBAL;
+}

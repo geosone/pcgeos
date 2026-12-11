@@ -1,0 +1,315 @@
+/*
+ * dayplanBuffer.goc -- after dayplanBuffer.asm: the DayEvent buffers of
+ * the DayPlan.  A buffer is a DayEvent (with its time and text MyText
+ * objects) in DPResource; the buffer table (DPI_bufferTable) has one
+ * BufferTableEntry per buffer, its chunk handle with BUFFER_USED set
+ * while an event of the EventTable shows in it.  There are enough
+ * buffers for a screen full of one-line events (BufferEnsureEnough).
+ *
+ * The EC routines BufferVerifyUsedBuffer and BufferFindBuffer (and the
+ * "if 0" BufferVerifyFreeBuffer) have no C.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+
+#define BUFFER_USED	0x0001		/* the low bit of a BTE_handle */
+
+static Boolean BufferWriteBack(ChunkHandle dayEvent,
+			       BufferUpdateFlags flags);
+
+/* the DayPlan's instance data, the buffer table and the event table */
+#define DayPlanDeref(o) \
+    ((DayPlanInstance *) ObjDeref((o), \
+				  word_offsetof(DayPlanBase, DayPlan_offset)))
+#define DP_BLOCK	OptrToHandle(@DayPlanObject)
+
+static byte *
+BufferTableDeref(void)
+{
+    return LMemDeref(ConstructOptr(DP_BLOCK,
+		DayPlanDeref(@DayPlanObject)->DPI_bufferTable));
+}
+
+static byte *
+EventTableDeref(void)
+{
+    return LMemDeref(ConstructOptr(DP_BLOCK,
+		DayPlanDeref(@DayPlanObject)->DPI_eventTable));
+}
+
+#define BTH(t)		((BufferTableHeader *) (t))
+#define BTE(t, off)	((BufferTableEntry *) ((t) + (off)))
+#define ETH(t)		((EventTableHeader *) (t))
+#define ETE(t, off)	((EventTableEntry *) ((t) + (off)))
+
+/***********************************************************************
+ *		BufferAllocNoErr
+ ***********************************************************************
+ * SYNOPSIS:	Allocate a buffer.  If none is free, steal one from the
+ *		top or the bottom of the screen (the event's contents are
+ *		written back, the DayEvent visually removed).
+ * PASS:	flags	  = ScreenUpdateFlags (SUF_STEAL_FROM_BOTTOM or
+ *			    SUF_STEAL_FROM_TOP)
+ *		eteOffset = the EventTable offset the buffer is for
+ * RETURN:	the DayEvent
+ ***********************************************************************/
+static Boolean BufferAlloc(ChunkHandle *dayEvent);
+
+ChunkHandle
+BufferAllocNoErr(ScreenUpdateFlags flags, word eteOffset)
+{
+    ChunkHandle dayEvent;
+    byte *table;
+    word off;
+
+    if (!BufferAlloc(&dayEvent))
+	return dayEvent;
+
+    /* else steal from the top or the bottom */
+    table = EventTableDeref();
+    if ((flags & SUF_STEAL_FROM_BOTTOM) &&
+	eteOffset <= ETH(table)->ETH_screenLast) {
+	off = ETH(table)->ETH_screenLast;
+	ETH(table)->ETH_screenLast -= sizeof(EventTableEntry);
+    } else {
+	EC_ERROR_IF(!(flags & (SUF_STEAL_FROM_BOTTOM | SUF_STEAL_FROM_TOP)),
+		    BUFFER_ALLOC_NO_ERR_NO_STEAL_FLAG_SET);
+	off = ETH(table)->ETH_screenFirst;
+	ETH(table)->ETH_screenFirst += sizeof(EventTableEntry);
+    }
+    dayEvent = ETE(table, off)->ETE_handle;
+    ETE(table, off)->ETE_handle = 0;
+    (void) BufferWriteBack(dayEvent, BUF_WRITE_BACK | BUF_DELETE);
+    return dayEvent;
+}
+
+/***********************************************************************
+ *		BufferAlloc
+ ***********************************************************************
+ * SYNOPSIS:	Allocate a DayEvent buffer.
+ * RETURN:	TRUE if no buffer is available, else *dayEvent = the
+ *		DayEvent (now in use)
+ ***********************************************************************/
+static Boolean
+BufferAlloc(ChunkHandle *dayEvent)
+{
+    byte *table = BufferTableDeref();
+    word off = sizeof(BufferTableHeader);
+
+    do {
+	if (!(BTE(table, off)->BTE_handle & BUFFER_USED)) {
+	    *dayEvent = BTE(table, off)->BTE_handle;
+	    BTE(table, off)->BTE_handle |= BUFFER_USED;
+	    return FALSE;
+	}
+	off += sizeof(BufferTableEntry);
+    } while ((sword) off < (sword) BTH(table)->BTH_size);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		BufferFree (BufferFreeFar)
+ ***********************************************************************
+ * SYNOPSIS:	Free a DayEvent buffer: it is written back to the
+ *		database, the DayPlan told and the DayEvent visually
+ *		removed.
+ ***********************************************************************/
+void
+BufferFree(ChunkHandle dayEvent)
+{
+    byte *table = BufferTableDeref();
+    word off;
+
+    for (off = sizeof(BufferTableHeader);
+	 off < BTH(table)->BTH_size;
+	 off += sizeof(BufferTableEntry)) {
+	if (BTE(table, off)->BTE_handle == (dayEvent | BUFFER_USED)) {
+	    BTE(table, off)->BTE_handle = dayEvent;
+	    (void) BufferWriteBack(dayEvent, BUF_WRITE_BACK |
+				   BUF_NOTIFY_DAYPLAN | BUF_DELETE);
+	    return;
+	}
+    }
+    /* (the asm went on past the table) */
+    EC_ERROR(DP_BUFFER_FREE_BAD_HANDLE);
+}
+
+/***********************************************************************
+ *		BufferAllWriteAndFree
+ ***********************************************************************
+ * SYNOPSIS:	Write back (and, with BUF_DELETE, free) all the buffers
+ *		in use.
+ * PASS:	flags	= BufferUpdateFlags
+ * RETURN:	0 if something was updated, else non-zero
+ ***********************************************************************/
+word
+BufferAllWriteAndFree(BufferUpdateFlags flags)
+{
+    byte *table = BufferTableDeref();
+    word off;
+    word result = 1;			/* assume no changes */
+    ChunkHandle dayEvent;
+
+    EC_ERROR_IF(flags & ~(BUF_WRITE_BACK | BUF_NOTIFY_DAYPLAN | BUF_DELETE),
+		BUFFER_BAD_UPDATE_FLAGS);
+    for (off = sizeof(BufferTableHeader);
+	 (sword) off < (sword) BTH(table)->BTH_size;
+	 off += sizeof(BufferTableEntry)) {
+	if (!(BTE(table, off)->BTE_handle & BUFFER_USED))
+	    continue;
+	if (flags & BUF_DELETE)
+	    BTE(table, off)->BTE_handle &= ~BUFFER_USED;
+	dayEvent = BTE(table, off)->BTE_handle & ~BUFFER_USED;
+	if (BufferWriteBack(dayEvent, flags))
+	    result = 0;			/* an update */
+	table = BufferTableDeref();
+    }
+
+    /* now the ink (no handler without ink) */
+    @call DayPlanObject::MSG_DP_STORE_INK();
+    return result;
+}
+
+/***********************************************************************
+ *		BufferWriteBack
+ ***********************************************************************
+ * SYNOPSIS:	Write back and visually remove the DayEvent.
+ * PASS:	dayEvent = the DayEvent (in DPResource)
+ *		flags	 = BufferUpdateFlags
+ * RETURN:	TRUE if the event was updated
+ ***********************************************************************/
+static Boolean
+BufferWriteBack(ChunkHandle dayEvent, BufferUpdateFlags flags)
+{
+    optr event = ConstructOptr(DP_BLOCK, dayEvent);
+    Boolean updated = FALSE;
+
+    /* update the database */
+    if (flags & BUF_WRITE_BACK) {
+	if (@call event::MSG_DE_UPDATE(DBUF_IF_NECESSARY) == 0)
+	    updated = TRUE;
+    }
+
+    /* remove the "pointer" to the buffer in the EventTable */
+    if (flags & BUF_NOTIFY_DAYPLAN)
+	@call DayPlanObject::MSG_DP_ETE_LOST_BUFFER(dayEvent);
+
+    /* visually close and remove the event */
+    if (flags & BUF_DELETE) {
+	@call event::MSG_VIS_CLOSE();
+	@call DayPlanObject::MSG_VIS_REMOVE_CHILD(event, 0);
+    }
+    return updated;
+}
+
+/***********************************************************************
+ *		BufferFreeMem
+ ***********************************************************************
+ * SYNOPSIS:	Tell all free buffers (DayEvents) to free as much memory
+ *		as possible.
+ * PASS:	dayPlan	= the DayPlan
+ ***********************************************************************/
+void
+BufferFreeMem(optr dayPlan)
+{
+    ChunkHandle tableChunk = DayPlanDeref(dayPlan)->DPI_bufferTable;
+    optr tableOptr = ConstructOptr(OptrToHandle(dayPlan), tableChunk);
+    byte *table = LMemDeref(tableOptr);
+    word count = BTH(table)->BTH_buffers;
+    word off = sizeof(BufferTableHeader);
+    optr event;
+
+    /* (a count of 0 ran the asm's loop 65536 times) */
+    for (; count != 0; count--, off += sizeof(BufferTableEntry)) {
+	if (BTE(table, off)->BTE_handle & BUFFER_USED)
+	    continue;
+	event = ConstructOptr(OptrToHandle(dayPlan),
+			      BTE(table, off)->BTE_handle);
+	@call event::MSG_DE_FREE_MEM();
+	table = LMemDeref(tableOptr);
+    }
+}
+
+/***********************************************************************
+ *		BufferEnsureEnough
+ ***********************************************************************
+ * SYNOPSIS:	Make certain there are enough buffers for the height of
+ *		the screen: one per line of text, one more for a partial
+ *		line, one more for safety.
+ * PASS:	dayPlan	= the DayPlan
+ ***********************************************************************/
+void
+BufferEnsureEnough(optr dayPlan)
+{
+    DayPlanInstance *pself = DayPlanDeref(dayPlan);
+    optr tableOptr = ConstructOptr(OptrToHandle(dayPlan),
+				   pself->DPI_bufferTable);
+    byte *table = LMemDeref(tableOptr);
+    byte lineHeight = (byte) pself->DPI_textHeight;	/* (div cl) */
+    word needed;
+    sword more;
+    word oldSize, newSize;
+    optr event;
+
+    /* determine if there are enough buffers */
+    needed = pself->DPI_viewHeight / lineHeight;
+    if (pself->DPI_viewHeight % lineHeight)
+	needed++;			/* add a fractional buffer */
+    needed++;				/* add one for safety */
+    more = (sword) (byte) needed - BTH(table)->BTH_buffers;
+    if (more <= 0)
+	return;
+
+    /* first resize the buffer table */
+    BTH(table)->BTH_buffers += more;
+    newSize = BTH(table)->BTH_size + more * sizeof(BufferTableEntry);
+    (void) LMemReAlloc(tableOptr, newSize);
+    table = LMemDeref(tableOptr);
+    oldSize = BTH(table)->BTH_size;
+    BTH(table)->BTH_size = newSize;
+
+    /* now create the buffers */
+    for (; more > 0; more--, oldSize += sizeof(BufferTableEntry)) {
+	event = BufferCreate(OptrToHandle(dayPlan), &DayEventClass);
+	table = LMemDeref(tableOptr);
+	BTE(table, oldSize)->BTE_handle = OptrToChunk(event);
+    }
+}
+
+/***********************************************************************
+ *		BufferCreate
+ ***********************************************************************
+ * SYNOPSIS:	Create a new DayEvent (the DayEvent, its time and its
+ *		text MyText objects).
+ * PASS:	block	   = the block to create it in
+ *		eventClass = DayEventClass or PrintEventClass
+ * RETURN:	the new DayEvent
+ ***********************************************************************/
+static optr
+ObjInstantiateAndIgnoreDirty(MemHandle block, ClassStruct *class)
+{
+    optr obj = ObjInstantiate(block, class);
+
+    ObjSetFlags(obj, OCF_IGNORE_DIRTY, 0);
+    return obj;
+}
+
+optr
+BufferCreate(MemHandle block, ClassStruct *eventClass)
+{
+    optr first, second, event;
+
+    /* create the event text and time MyText objects */
+    first = ObjInstantiateAndIgnoreDirty(block, &MyTextClass);
+    second = ObjInstantiateAndIgnoreDirty(block, &MyTextClass);
+    event = ObjInstantiateAndIgnoreDirty(block, eventClass);
+
+    /* now set up the children */
+    @call event::MSG_VIS_ADD_CHILD(second, CCO_FIRST);
+    @call event::MSG_VIS_ADD_CHILD(first, CCO_LAST);
+
+    /* set up the text handles of the DayEvent */
+    @call event::MSG_DE_SET_HANDLES();
+    return event;
+}

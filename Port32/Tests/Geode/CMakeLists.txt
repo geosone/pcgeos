@@ -100,6 +100,13 @@ if(TARGET geode_geodex)
                       ${CMAKE_BINARY_DIR}/Appl/GeoDex/goc/geodex32)
   add_dependencies(geode_dextest geode_geodex)
 endif()
+# the driver of app.calendar, as dextest GeoDex's
+if(TARGET geode_geoplan)
+  geos_geode(caltest GP caltest.gp GOC caltest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calendar
+                      ${CMAKE_BINARY_DIR}/Appl/Calendar/goc/calendar32)
+  add_dependencies(geode_caltest geode_geoplan)
+endif()
 # the driver of app.geomanager, as gdtest GeoDraw's
 if(TARGET geode_manager)
   geos_geode(gmtest GP gmtest.gp GOC gmtest.goc

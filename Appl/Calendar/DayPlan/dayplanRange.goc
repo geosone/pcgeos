@@ -1,0 +1,1166 @@
+/*
+ * dayplanRange.goc -- after dayplanRange.asm: the range of days the
+ * DayPlan shows.  A file opened or closed, the range set (from the year
+ * object's selection) and loaded (events, repeating events, template
+ * events, headers), the title, the selection of an event (forced onto
+ * the screen by scrolling, through the queue), moving the range forward
+ * or backward, a new repeating event loaded, a day loaded for the
+ * search, memory freed.
+ *
+ * The month/day pairs the asm compared and moved as words are
+ * (month << 8) | day here; its signed and unsigned comparisons are
+ * kept.  The ink handling (VI_PEN_MODE: MSG_DP_STORE_INK,
+ * MSG_DP_CLEAN_INK) has no handlers in this build; the messages are
+ * still sent as the asm did.
+ */
+@include "calendarInt.goh"
+#include <Ansi/stdlib.h>
+
+@extern object DayPlanObject;
+@extern chunk EventTable;
+@extern object CalendarRight;
+@extern object DayRangeDisplay;
+@extern object EventView;
+@extern object YearObject;
+@extern object EditDelete;
+@extern object EditAlarm;
+@extern object Calendar;
+@extern chunk hyphen;
+
+#define DayPlanDeref(o) \
+    ((DayPlanInstance *) ObjDeref((o), \
+				  word_offsetof(DayPlanBase, DayPlan_offset)))
+#define DP_BLOCK	OptrToHandle(@DayPlanObject)
+
+#define ETH(t)		((EventTableHeader *) (t))
+#define ETE(t, off)	((EventTableEntry *) ((t) + (off)))
+#define ETE_SIZE	((word) sizeof(EventTableEntry))
+#define ETH_SIZE	((word) sizeof(EventTableHeader))
+#define ETE_MONTH_DAY(e)	((word) (((e)->ETE_month << 8) | (e)->ETE_day))
+#define ETE_HOUR_MINUTE(e)	((word) (((e)->ETE_hour << 8) | \
+					 (e)->ETE_minute))
+#define SET_ETE_MONTH_DAY(e, md) \
+    ((e)->ETE_month = (byte) ((md) >> 8), (e)->ETE_day = (byte) (md))
+#define SET_ETE_HOUR_MINUTE(e, hm) \
+    ((e)->ETE_hour = (byte) ((hm) >> 8), (e)->ETE_minute = (byte) (hm))
+#define TableDeref(chunk)	((byte *) LMemDeref(ConstructOptr(DP_BLOCK, \
+								 (chunk))))
+/* the DayPlan's start and end month/day as the asm's words */
+#define DP_START_MD(p)	((word) (((p)->DPI_startMonth << 8) | \
+				 (p)->DPI_startDay))
+#define DP_END_MD(p)	((word) (((p)->DPI_endMonth << 8) | (p)->DPI_endDay))
+
+static void DayPlanSetActionStatus(Message message);
+static void DayPlanAddTemplate(optr dayPlan);
+static void DayPlanAddHeaders(optr dayPlan);
+static void DayPlanCallApplication(Message message);
+static void DayPlanForceSelectComplete(ChunkHandle dayEvent,
+				       const ForceSelectArgs *args);
+static void DayPlanSelectFailed(optr dayPlan, Boolean next);
+
+/***********************************************************************
+ *		DayPlanFileOpen
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_FILE_OPEN: we now have a valid DB file.  Enable
+ *		everything, and request that the events be loaded.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_FILE_OPEN
+{
+    pself->DPI_flags |= DP_RELOAD | DP_FILE_VALID | DP_NEEDS_REDRAW;
+    @send ,forceQueue ,checkDuplicate ,replace oself::MSG_DP_SET_RANGE();
+
+    /* enable the appropriate UI */
+    @send CalendarRight::MSG_GEN_SET_ENABLED(VUM_NOW);
+    DayPlanSetActionStatus(MSG_GEN_SET_ENABLED);
+}
+
+/***********************************************************************
+ *		DayPlanFileClose
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_FILE_CLOSE: a file goes away.  Remove all the
+ *		events (and update all of them), and set the DayPlan
+ *		stuff not enabled.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_FILE_CLOSE
+{
+    pself->DPI_flags &= ~DP_FILE_VALID;
+    @call oself::MSG_DP_DELETE_RANGE(BUF_DELETE);
+    @call oself::MSG_DP_SCREEN_UPDATE(sizeof(EventTableHeader), 0);
+
+    /* clear any displayed ink */
+    if (viewInfo & VI_PEN_MODE)
+	@call oself::MSG_DP_CLEAN_INK();
+
+    /* set everything disabled */
+    @send CalendarRight::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    DayPlanSetActionStatus(MSG_GEN_SET_NOT_ENABLED);
+}
+
+/***********************************************************************
+ *		DayPlanSetActionStatus
+ ***********************************************************************
+ * SYNOPSIS:	Set up the EditNew trigger's enabled status: the
+ *		application object is told the document state (the
+ *		message to send to the trigger(s)).
+ ***********************************************************************/
+static void
+DayPlanSetActionStatus(Message message)
+{
+    UpdateVisibilityData(message, VUM_NOW, VUID_DOCUMENT_STATE);
+}
+
+/***********************************************************************
+ *		DayPlanResetUI
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_RESET_UI: delete all of the current events, then
+ *		load new ones (MSG_DP_SET_RANGE).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_RESET_UI
+{
+    pself->DPI_flags |= DP_RELOAD;
+    @call oself::MSG_DP_DELETE_RANGE(BUF_DELETE);
+    @call oself::MSG_DP_SET_RANGE();
+}
+
+/***********************************************************************
+ *		DayPlanSetRange
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SET_RANGE: show the range selected in the year
+ *		object.  If it changed (or a reload is forced), the old
+ *		events go if needed, the title is set and, with a file,
+ *		the events of the range are loaded and shown.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SET_RANGE
+{
+    RangeStruct range;
+    word length;
+    Boolean fileValid;
+
+    /* the current selection of the year object */
+    length = @call YearObject::MSG_YEAR_GET_SELECTION(&range, YRT_CURRENT);
+
+    /* let's see if we need to do any work */
+    pself = DayPlanDeref(oself);
+    if (!(pself->DPI_flags & DP_RELOAD) &&
+	DP_START_MD(pself) == ((range.RS_startMonth << 8) | range.RS_startDay) &&
+	DP_END_MD(pself) == ((range.RS_endMonth << 8) | range.RS_endDay) &&
+	pself->DPI_startYear == range.RS_startYear &&
+	pself->DPI_endYear == range.RS_endYear)
+	return;				/* we're done */
+
+    /* delete the old events if necessary */
+    {
+	word old = pself->DPI_rangeLength;
+
+	pself->DPI_rangeLength = length;
+	if ((pself->DPI_flags & DP_DIRTY) ||
+	    ((pself->DPI_flags & DP_TEMPLATE) && old != length && old == 1))
+	    @call oself::MSG_DP_DELETE_RANGE(BUF_WRITE_BACK |
+					     BUF_NOTIFY_DAYPLAN | BUF_DELETE);
+    }
+
+    if (viewInfo & VI_PEN_MODE) {
+	@call oself::MSG_DP_STORE_INK();	/* store any dirty ink */
+	@call oself::MSG_DP_CLEAN_INK();	/* delete displayed ink */
+    }
+
+    /* now set up our own structure */
+    pself = DayPlanDeref(oself);
+    fileValid = (pself->DPI_flags & DP_FILE_VALID) != 0;
+    if (pself->DPI_flags & (DP_TEMPLATE | DP_RELOAD))
+	pself->DPI_flags |= DP_DEL_ON_LOAD;
+    pself->DPI_flags |= DP_LOADING;
+
+    /* store the new range of events */
+    pself->DPI_startDay = range.RS_startDay;
+    pself->DPI_startMonth = range.RS_startMonth;
+    pself->DPI_startYear = range.RS_startYear;
+    pself->DPI_endDay = range.RS_endDay;
+    pself->DPI_endMonth = range.RS_endMonth;
+    pself->DPI_endYear = range.RS_endYear;
+
+    /* now set up the title & events */
+    @call oself::MSG_DP_SET_TITLE(@DayRangeDisplay);
+    if (fileValid) {
+	/* add the events, after marking ourselves busy */
+	DayPlanCallApplication(MSG_GEN_APPLICATION_MARK_BUSY);
+	DayPlanLoadEvents(oself, &range);
+
+	/* finally call for the screen update */
+	pself = DayPlanDeref(oself);
+	pself->DPI_flags &= ~(DP_LOADING | DP_RELOAD | DP_DEL_ON_LOAD);
+	if (pself->DPI_flags & DP_NEEDS_REDRAW) {
+	    systemStatus &= ~SF_DOC_TOO_BIG_ERROR;
+	    @call oself::MSG_DP_SCREEN_UPDATE(sizeof(EventTableHeader), 0);
+	}
+	DayPlanCallApplication(MSG_GEN_APPLICATION_MARK_NOT_BUSY);
+    }
+    UndoNotifyClear();			/* clear the undo action */
+}
+
+/***********************************************************************
+ *		DayPlanLoadEvents
+ ***********************************************************************
+ * SYNOPSIS:	Load all possible events of the range: the events, the
+ *		template and the headers as appropriate.
+ ***********************************************************************/
+void
+DayPlanLoadEvents(optr dayPlan, RangeStruct *range)
+{
+    DayPlanInstance *dp;
+
+    (void) DayPlanAddRange(dayPlan, range);
+    dp = DayPlanDeref(dayPlan);
+    if (dp->DPI_flags & DP_TEMPLATE) {
+	DayPlanAddTemplate(dayPlan);
+	dp = DayPlanDeref(dayPlan);
+    }
+    if ((dp->DPI_flags & DP_HEADERS) ||
+	(dp->DPI_printFlags & DPPF_FORCE_HEADERS))
+	DayPlanAddHeaders(dayPlan);
+}
+
+/***********************************************************************
+ *		DayPlanGetRange
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_GET_RANGE: the range of days displayed.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_GET_RANGE
+{
+    (void) oself;
+    range->RS_startDay = pself->DPI_startDay;
+    range->RS_startMonth = pself->DPI_startMonth;
+    range->RS_startYear = pself->DPI_startYear;
+    range->RS_endDay = pself->DPI_endDay;
+    range->RS_endMonth = pself->DPI_endMonth;
+    range->RS_endYear = pself->DPI_endYear;
+}
+
+/***********************************************************************
+ *		DayPlanSetTitle
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SET_TITLE: the title of the DayPlan window, in the
+ *		text object: the long date of a single day, else
+ *		"MMM DD - MMM DD, YYYY" (the user's format without the
+ *		year for the start) or "MMM DD, YYYY - MMM DD, YYYY".
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SET_TITLE
+{
+    char buf[DATE_BUFFER_SIZE];
+    char format[DATE_BUFFER_SIZE];
+    char custom[DATE_BUFFER_SIZE];
+    char *p;
+    word length;
+    TimerDateAndTime date;
+
+    if ((sword) pself->DPI_rangeLength <= 1) {
+	/* range is one day only */
+	DateToTextObject(text, pself->DPI_startYear, pself->DPI_startMonth,
+			 pself->DPI_startDay,
+			 DTF_LONG_CONDENSED | USES_DAY_OF_WEEK);
+	return;
+    }
+
+    /*
+     * Actual range of days.  The same year: we cannot just construct
+     * our own date format - we need the user's, without the year.  We
+     * only look for the two year tokens at the end of the string, and
+     * if we find either we back up until we find a delimiter and call
+     * that our format string.  Otherwise, we give up.  (The asm took
+     * the short year for "not found" and anything else for found.)
+     */
+    if (pself->DPI_startYear == pself->DPI_endYear) {
+	LocalGetDateTimeFormat(format, DTF_LONG_NO_WEEKDAY_CONDENSED);
+	length = LocalStringSize(format);
+	if (length >= 3) {
+	    length -= 3;		/* length of token + delimiter */
+	    if (!strncmp(&format[length], TOKEN_LONG_YEAR, 2) ||
+		!strncmp(&format[length], TOKEN_SHORT_YEAR, 2)) {
+		/* found the year at the end: back up until we find an
+		 * *ending* token delimiter */
+		length--;		/* skip the starting delimiter */
+		do {
+		    length--;
+		    if (length == 0)
+			goto longRange;
+		} while (format[length] != TOKEN_DELIMITER);
+
+		/* now format our string */
+		memcpy(custom, format, length + 1);
+		custom[length + 1] = '\0';
+		date.TDAT_year = pself->DPI_startYear;
+		date.TDAT_month = pself->DPI_startMonth;
+		date.TDAT_day = pself->DPI_startDay;
+		date.TDAT_dayOfWeek = 0;
+		date.TDAT_hours = 0;
+		date.TDAT_minutes = 0;
+		date.TDAT_seconds = 0;
+		p = buf + LocalCustomFormatDateTime(buf, custom, &date);
+		goto rangeCommon;
+	    }
+	}
+    }
+
+longRange:
+    p = CreateDateString(pself->DPI_startYear, pself->DPI_startMonth,
+			 pself->DPI_startDay, DTF_LONG_NO_WEEKDAY_CONDENSED,
+			 buf);
+rangeCommon:
+    p = WriteLocalizedString(p, OptrToChunk(@hyphen));
+    pself = DayPlanDeref(oself);
+    (void) CreateDateString(pself->DPI_endYear, pself->DPI_endMonth,
+			    pself->DPI_endDay, DTF_LONG_NO_WEEKDAY_CONDENSED,
+			    p);
+
+    /* now simply set the text */
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/***********************************************************************
+ *		DayPlanAddRange
+ ***********************************************************************
+ * SYNOPSIS:	Add the events (and the repeating events) of the range to
+ *		the EventTable, year by year.
+ * RETURN:	the offset to the next date with events
+ ***********************************************************************/
+word
+DayPlanAddRange(optr dayPlan, RangeStruct *range)
+{
+    EventRangeStruct ers;
+    word year = range->RS_startYear;
+    byte month = range->RS_startMonth;
+    byte day = range->RS_startDay;
+
+    ers.ERS_object = dayPlan;
+    ers.ERS_curMonthDay = 0;
+    for (;;) {
+	ers.ERS_nextOffset = YearMapSize;
+	ers.ERS_endYear = year;		/* must loop year by year */
+	ers.ERS_startYear = year;
+	ers.ERS_startDay = day;
+	ers.ERS_startMonth = month;
+	if (year == range->RS_endYear) {
+	    ers.ERS_endDay = range->RS_endDay;
+	    ers.ERS_endMonth = range->RS_endMonth;
+	} else {
+	    ers.ERS_endDay = 31;	/* the last day is Dec 31 */
+	    ers.ERS_endMonth = 12;
+	}
+	ers.ERS_message = MSG_DP_LOAD_EVENT;
+	if (GetRangeOfEvents(&ers))
+	    break;			/* aborted: load no more */
+	ers.ERS_message = MSG_DP_LOAD_REPEAT;
+	if (GetRangeOfRepeats(&ers))
+	    break;
+	if ((sword) year >= (sword) range->RS_endYear)
+	    break;
+	year++;				/* go to the next year */
+	month = 1;
+	day = 1;
+    }
+    return ers.ERS_nextOffset;
+}
+
+/***********************************************************************
+ *		DayPlanDeleteRange
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_DELETE_RANGE: delete all the events in the DayPlan
+ *		(the buffers written back as the flags say).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_DELETE_RANGE
+{
+    optr table;
+    EventTableHeader *header;
+
+    @call oself::MSG_DP_SET_SELECT(0);	/* reset the triggers */
+    pself = DayPlanDeref(oself);
+    pself->DPI_flags &= ~DP_DIRTY;
+    pself->DPI_flags |= DP_NEEDS_REDRAW;
+    pself->DPI_docHeight = 0;
+
+    /* resize the EventTable & reset the data */
+    table = ConstructOptr(OptrToHandle(oself), pself->DPI_eventTable);
+    (void) LMemReAlloc(table, sizeof(EventTableHeader));
+    header = LMemDeref(table);
+    header->ETH_last = sizeof(EventTableHeader);
+    header->ETH_screenFirst = OFF_SCREEN_TOP;
+    header->ETH_screenLast = OFF_SCREEN_BOTTOM;
+
+    /* update & free all of the DayEvent buffers */
+    (void) BufferAllWriteAndFree(flags & ~BUF_NOTIFY_DAYPLAN);
+}
+
+/***********************************************************************
+ *		DayPlanAddTemplate
+ ***********************************************************************
+ * SYNOPSIS:	Add the template events (one day only): an empty event
+ *		every interval from the begin to the end time, where no
+ *		event is at that time.  Entries of another day get the
+ *		day (TemplateResetDMY).
+ ***********************************************************************/
+static void TemplateCreateEvent(optr dayPlan, ChunkHandle table, word off,
+				word year, word monthDay, word time);
+static void TemplateResetDMY(optr dayPlan, ChunkHandle table, word off,
+			     word year, word monthDay);
+
+static void
+DayPlanAddTemplate(optr dayPlan)
+{
+    DayPlanInstance *dp = DayPlanDeref(dayPlan);
+    word year, monthDay, endTime;
+    byte hour, minute;
+    ChunkHandle tableChunk;
+    byte *table;
+    word off;
+
+    if (dp->DPI_rangeLength != 1)
+	return;				/* one day only */
+    year = dp->DPI_startYear;
+    monthDay = DP_START_MD(dp);
+    hour = dp->DPI_beginHour;
+    minute = dp->DPI_beginMinute;
+    tableChunk = dp->DPI_eventTable;
+    table = TableDeref(tableChunk);
+
+    for (off = ETH_SIZE; ; off += ETE_SIZE) {
+	if (off != ETH(table)->ETH_last) {
+	    if (ETE_MONTH_DAY(ETE(table, off)) != monthDay ||
+		ETE(table, off)->ETE_year != year) {
+		TemplateResetDMY(dayPlan, tableChunk, off, year, monthDay);
+		table = TableDeref(tableChunk);
+	    }
+	    if ((sword) ((hour << 8) | minute) >
+		(sword) ETE_HOUR_MINUTE(ETE(table, off)))
+		continue;		/* case 1: go to the next ETE */
+	    if (((hour << 8) | minute) != ETE_HOUR_MINUTE(ETE(table, off)))
+		goto insert;		/* case 3 */
+	    goto nextTemplate;		/* case 2: go to both next */
+	}
+
+    insert:
+	(void) LMemInsertAt(ConstructOptr(DP_BLOCK, tableChunk), off,
+			    ETE_SIZE);
+	TemplateCreateEvent(dayPlan, tableChunk, off, year, monthDay,
+			    (hour << 8) | minute);
+	table = TableDeref(tableChunk);
+
+    nextTemplate:
+	/* calculate the next template time */
+	dp = DayPlanDeref(dayPlan);
+	minute += dp->DPI_interval;
+	if ((sbyte) minute >= 60) {
+	    hour++;
+	    minute -= 60;
+	}
+	endTime = (dp->DPI_endHour << 8) | dp->DPI_endMinute;
+	if ((sword) ((hour << 8) | minute) > (sword) endTime)
+	    break;
+    }
+}
+
+/***********************************************************************
+ *		TemplateCreateEvent
+ ***********************************************************************
+ * SYNOPSIS:	Create a template EventTableEntry (its room is there).
+ ***********************************************************************/
+static void
+TemplateCreateEvent(optr dayPlan, ChunkHandle table, word off, word year,
+		    word monthDay, word time)
+{
+    DayPlanInstance *dp = DayPlanDeref(dayPlan);
+    byte *t = TableDeref(table);
+    EventTableEntry *ete = ETE(t, off);
+
+    ETH(t)->ETH_last += ETE_SIZE;
+    dp->DPI_flags |= DP_NEEDS_REDRAW;
+    ete->ETE_year = year;
+    SET_ETE_MONTH_DAY(ete, monthDay);
+    SET_ETE_HOUR_MINUTE(ete, time);
+    dp->DPI_docHeight += oneLineTextHeight;	/* the document height */
+    ete->ETE_size = oneLineTextHeight;
+    ete->ETE_group = 0;			/* no group # */
+    ete->ETE_item = 0;			/* no item # */
+    ete->ETE_handle = 0;
+    /* (the asm left ETE_repeatID as LMemInsertAt made it: zero) */
+    ete->ETE_repeatID = 0;
+}
+
+/***********************************************************************
+ *		TemplateResetDMY
+ ***********************************************************************
+ * SYNOPSIS:	Reset the day/month/year of an EventTableEntry (and its
+ *		DayEvent).
+ ***********************************************************************/
+static void
+TemplateResetDMY(optr dayPlan, ChunkHandle table, word off, word year,
+		 word monthDay)
+{
+    byte *t = TableDeref(table);
+    ChunkHandle dayEvent;
+    optr event;
+
+    ETE(t, off)->ETE_year = year;
+    SET_ETE_MONTH_DAY(ETE(t, off), monthDay);
+    dayEvent = ETE(t, off)->ETE_handle;
+    if (dayEvent) {
+	event = ConstructOptr(OptrToHandle(dayPlan), dayEvent);
+	@call event::MSG_DE_SET_DMY(year, monthDay);
+    }
+}
+
+/***********************************************************************
+ *		DayPlanAddHeaders
+ ***********************************************************************
+ * SYNOPSIS:	Add headers to the EventTable for the days of the range
+ *		holding no events (not for one day, unless forced).
+ ***********************************************************************/
+static void AddLastHeader(optr dayPlan, ChunkHandle table, word off);
+static word AddRangeOfHeaders(optr dayPlan, ChunkHandle table, word off,
+			      word *year, byte *month, byte *day);
+
+static void
+DayPlanAddHeaders(optr dayPlan)
+{
+    DayPlanInstance *dp = DayPlanDeref(dayPlan);
+    ChunkHandle tableChunk;
+    byte *table;
+    word year, off, md, eteMd;
+    byte month, day;
+
+    if (!(dp->DPI_printFlags & DPPF_FORCE_HEADERS) &&
+	dp->DPI_rangeLength == 1)
+	return;
+    tableChunk = dp->DPI_eventTable;
+    year = dp->DPI_startYear;
+    month = dp->DPI_startMonth;
+    day = dp->DPI_startDay;
+    off = ETH_SIZE;
+
+    for (;; off += ETE_SIZE) {
+	dp = DayPlanDeref(dayPlan);
+	md = (month << 8) | day;
+	if ((sword) year > (sword) dp->DPI_endYear)
+	    break;
+	if (year == dp->DPI_endYear && (sword) md > (sword) DP_END_MD(dp))
+	    break;
+
+	/* case 2 */
+	table = TableDeref(tableChunk);
+	if ((sword) off >= (sword) ETH(table)->ETH_last) {
+	    AddLastHeader(dayPlan, tableChunk, off);
+	} else {
+	    if ((sword) year > (sword) ETE(table, off)->ETE_year)
+		continue;		/* next entry */
+	    if (year == ETE(table, off)->ETE_year) {
+		eteMd = ETE_MONTH_DAY(ETE(table, off));
+		if (md == eteMd)
+		    goto nextDay;
+		if ((sword) md > (sword) eteMd)
+		    continue;		/* next entry */
+	    }
+	}
+
+	/* add the headers here */
+	off = AddRangeOfHeaders(dayPlan, tableChunk, off, &year, &month,
+				&day);
+    nextDay:
+	(void) CalcDateAltered(&year, &month, &day, 1);
+    }
+}
+
+/***********************************************************************
+ *		AddLastHeader
+ ***********************************************************************
+ * SYNOPSIS:	Add the header of the last day onto the end of the
+ *		EventTable.
+ ***********************************************************************/
+static void
+AddLastHeader(optr dayPlan, ChunkHandle table, word off)
+{
+    DayPlanInstance *dp = DayPlanDeref(dayPlan);
+    byte *t;
+    EventTableEntry *ete;
+
+    dp->DPI_flags |= DP_DIRTY | DP_NEEDS_REDRAW;
+    (void) LMemInsertAt(ConstructOptr(DP_BLOCK, table), off, ETE_SIZE);
+    t = TableDeref(table);
+    ETH(t)->ETH_last += ETE_SIZE;
+    dp = DayPlanDeref(dayPlan);
+    ete = ETE(t, off);
+    ete->ETE_year = dp->DPI_endYear;
+    ete->ETE_day = dp->DPI_endDay;
+    ete->ETE_month = dp->DPI_endMonth;
+    SET_ETE_HOUR_MINUTE(ete, 0);
+    ete->ETE_group = 0;
+    ete->ETE_item = 1;			/* denotes a header event */
+    ete->ETE_repeatID = 0;
+    ete->ETE_handle = 0;
+    ete->ETE_size = oneLineTextHeight;
+    dp->DPI_docHeight += oneLineTextHeight;
+}
+
+/***********************************************************************
+ *		AddRangeOfHeaders
+ ***********************************************************************
+ * SYNOPSIS:	Add headers for the days from the current date up to the
+ *		date of an entry.
+ * PASS:	off		  = the entry
+ *		year, month, day  = the current date (updated)
+ * RETURN:	the offset of the same entry
+ ***********************************************************************/
+static word
+AddRangeOfHeaders(optr dayPlan, ChunkHandle table, word off, word *year,
+		  byte *month, byte *day)
+{
+    byte *t;
+    EventTableEntry *ete;
+    word height = 0;
+
+    DayPlanDeref(dayPlan)->DPI_flags |= DP_DIRTY | DP_NEEDS_REDRAW;
+    t = TableDeref(table);
+    while ((sword) *year < (sword) ETE(t, off)->ETE_year ||
+	   (sword) ((*month << 8) | *day) <
+	   (sword) ETE_MONTH_DAY(ETE(t, off))) {
+	(void) LMemInsertAt(ConstructOptr(DP_BLOCK, table), off, ETE_SIZE);
+	t = TableDeref(table);
+	ETH(t)->ETH_last += ETE_SIZE;
+	ete = ETE(t, off);
+	ete->ETE_year = *year;
+	ete->ETE_day = *day;
+	ete->ETE_month = *month;
+	SET_ETE_HOUR_MINUTE(ete, EVENT_TIME_HEADER);  /* before no time */
+	ete->ETE_group = 0;
+	ete->ETE_item = 1;		/* denotes a header event */
+	ete->ETE_repeatID = 0;
+	ete->ETE_handle = 0;
+	ete->ETE_size = oneLineTextHeight;
+	height += oneLineTextHeight;
+
+	/* go to the next day */
+	(void) CalcDateAltered(year, month, day, 1);
+	off += ETE_SIZE;		/* go to the original ETE */
+    }
+    DayPlanDeref(dayPlan)->DPI_docHeight += height;
+    return off;
+}
+
+/***********************************************************************
+ *		DayPlanUpdateAllEvents
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_UPDATE_ALL_EVENTS: write back all the events on
+ *		screen to the database.
+ * RETURN:	0 if any changes
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_UPDATE_ALL_EVENTS
+{
+    (void) pself;
+    (void) oself;
+    return BufferAllWriteAndFree(BUF_WRITE_BACK);
+}
+
+/***********************************************************************
+ *		DayPlanGainedTargetExcl
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_GAINED_TARGET_EXCL: the View menu shows the
+ *		events view.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_META_GAINED_TARGET_EXCL
+{
+    (void) pself;
+    UpdateViewType(VT_EVENTS);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DayPlanNavigationQuery
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_CONTENT_NAVIGATION_QUERY: undo the current
+ *		selection, then select the first interactable event.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_META_CONTENT_NAVIGATION_QUERY
+{
+    (void) pself;
+    (void) queryOrigin;
+    (void) navFlags;
+    @call oself::MSG_DP_SET_SELECT(0);
+    @call oself::MSG_DP_SELECT_NEXT();
+}
+
+/***********************************************************************
+ *		DayPlanSetSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SET_SELECT: set the selected DayEvent (0 for
+ *		none); the Delete and Alarm triggers are enabled as the
+ *		DayEvent says.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SET_SELECT
+{
+    ChunkHandle old = pself->DPI_selectEvent;
+    Message enable = MSG_GEN_SET_NOT_ENABLED;
+    optr event;
+
+    pself->DPI_selectEvent = dayEvent;
+    if (!old || dayEvent != old) {
+	/* unselect the old DayEvent (if necessary) */
+	if (old) {
+	    event = ConstructOptr(OptrToHandle(oself), old);
+	    (void) @call event::MSG_DE_DESELECT();
+	}
+	UndoNotifyClear();		/* reset the undoAction */
+    }
+
+    /* select the new DayEvent (if necessary) */
+    if (dayEvent) {
+	event = ConstructOptr(OptrToHandle(oself), dayEvent);
+	enable = @call event::MSG_DE_SELECT();
+    }
+
+    /* set the triggers' state */
+    if (enable == MSG_GEN_SET_ENABLED) {
+	@send EditDelete::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send EditAlarm::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send EditDelete::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send EditAlarm::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		DayPlanGetSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_GET_SELECT: the selected DayEvent, or 0.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_GET_SELECT
+{
+    (void) oself;
+    return pself->DPI_selectEvent;
+}
+
+/***********************************************************************
+ *		DayPlanSelectFirst
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SELECT_FIRST: select the first event unless one is
+ *		selected.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SELECT_FIRST
+{
+    if (pself->DPI_selectEvent)
+	return;
+    @call oself::MSG_DP_SELECT_NEXT();
+}
+
+/***********************************************************************
+ *		DayPlanSelectNext
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SELECT_NEXT: select the next event (its text), if
+ *		there is one, else navigate out of the view.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SELECT_NEXT
+{
+    word off;
+    byte *table;
+    ForceSelectArgs args;
+
+    if (!pself->DPI_selectEvent ||
+	!DayPlanSearchByBuffer(pself->DPI_selectEvent, &off))
+	off = ETH_SIZE - ETE_SIZE;	/* use the first */
+    off += ETE_SIZE;
+    table = TableDeref(DayPlanDeref(oself)->DPI_eventTable);
+    if (off >= ETH(table)->ETH_last) {
+	DayPlanSelectFailed(oself, TRUE);
+	return;
+    }
+
+    /*
+     * Force the selection, and call the event when we're done (the text:
+     * what the user most likely wants).  (The asm left FSA_dataCX,
+     * FSA_dataDX and FSA_dataBP as the stack had them.)
+     */
+    args.FSA_message = MSG_DE_SELECT_TEXT;
+    args.FSA_dataCX = 0;
+    args.FSA_dataDX = 0;
+    args.FSA_dataBP = 0;
+    args.FSA_callBack = 0;
+    @call oself::MSG_DP_FORCE_SELECT(off, &args);
+}
+
+/***********************************************************************
+ *		DayPlanSelectFailed
+ ***********************************************************************
+ * SYNOPSIS:	We have no object to navigate to: no selection, and
+ *		navigate out of the view.
+ ***********************************************************************/
+static void
+DayPlanSelectFailed(optr dayPlan, Boolean next)
+{
+    @call dayPlan::MSG_DP_SET_SELECT(0);
+    if (next)
+	@send EventView::MSG_GEN_NAVIGATE_TO_NEXT_FIELD();
+    else
+	@send EventView::MSG_GEN_NAVIGATE_TO_PREVIOUS_FIELD();
+}
+
+/***********************************************************************
+ *		DayPlanSelectPrevious
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SELECT_PREVIOUS: select the previous event, if
+ *		there is one, else navigate out of the view.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SELECT_PREVIOUS
+{
+    word off;
+    byte *table;
+    ForceSelectArgs args;
+
+    if (!pself->DPI_selectEvent ||
+	!DayPlanSearchByBuffer(pself->DPI_selectEvent, &off)) {
+	table = TableDeref(DayPlanDeref(oself)->DPI_eventTable);
+	off = ETH(table)->ETH_last;	/* use the last */
+    }
+    off -= ETE_SIZE;
+    if (off == (word) (ETH_SIZE - ETE_SIZE)) {
+	DayPlanSelectFailed(oself, FALSE);
+	return;
+    }
+
+    /* force the selection, and call the event when we're done */
+    args.FSA_message = MSG_DE_SELECT_TEXT;
+    args.FSA_dataCX = 0;
+    args.FSA_dataDX = 0;
+    args.FSA_dataBP = 0;		/* (not set in the asm) */
+    args.FSA_callBack = 0;
+    @call oself::MSG_DP_FORCE_SELECT(off, &args);
+}
+
+/***********************************************************************
+ *		DayPlanForceSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_FORCE_SELECT: select an EventTableEntry, by
+ *		either grabbing its buffer, or scrolling it onto the
+ *		screen first: the view is told, input is held up, and the
+ *		message comes back through the queue (FSA_callBack
+ *		counts the rounds); once selected, the args' message goes
+ *		to the DayEvent.
+ * PASS:	eteOffset = the offset into the EventTable
+ *		args	  = the ForceSelectArgs (FSA_callBack 0 when
+ *			    initially called)
+ *
+ * The asm queued its ForceSelectArgs with MF_STACK; the C message has a
+ * pointer to them, which would not live through the queue: the queued
+ * rounds get a copy on the heap, which the last round frees.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_FORCE_SELECT
+{
+    byte *table;
+    ChunkHandle dayEvent;
+    word top, count, off;
+    ForceSelectArgs *queued;
+    struct {
+	word		eteOffset;
+	ForceSelectArgs	*args;
+    } params;
+
+    table = TableDeref(pself->DPI_eventTable);
+    dayEvent = ETE(table, eteOffset)->ETE_handle;
+    if (dayEvent) {
+	/* get the handle */
+	@call oself::MSG_DP_SET_SELECT(dayEvent);
+	if (args->FSA_callBack)		/* did we perform a callback ?? */
+	    DayPlanCallApplication(MSG_GEN_APPLICATION_RESUME_INPUT);
+	DayPlanForceSelectComplete(dayEvent, args);
+	if (args->FSA_callBack)
+	    free(args);			/* our queued copy */
+	return;
+    }
+
+    /* else calculate the position of the event, and scroll it into view */
+    if (!args->FSA_callBack)		/* have we looped before ?? */
+	DayPlanCallApplication(MSG_GEN_APPLICATION_HOLD_UP_INPUT);
+    table = TableDeref(DayPlanDeref(oself)->DPI_eventTable);
+    top = 0;
+    off = ETH_SIZE;
+    for (count = eteOffset >> 4; count != 0; count--, off += ETE_SIZE)
+	top += ETE(table, off)->ETE_size;	/* ETEs are 16 bytes long */
+    if (top >= DP_MAX_COORD) {
+	/* beyond the ability of the view (the document length): abort */
+	DayPlanCallApplication(MSG_GEN_APPLICATION_RESUME_INPUT);
+	if (args->FSA_callBack)
+	    free(args);
+	return;
+    }
+
+    /* now scroll appropriately (the asm left the flags unset) */
+    @call EventView::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(
+	0, MRVM_50_PERCENT, 0, MRVM_50_PERCENT,
+	(sdword) (word) (top + ETE(table, eteOffset)->ETE_size - 1),
+	1, (sdword) top, 0);
+
+    /*
+     * Send a message back to ourself (through the queue) to select, to
+     * allow the scrolling to happen.
+     */
+    if (args->FSA_callBack)
+	queued = (ForceSelectArgs *) args;
+    else {
+	queued = malloc(sizeof(ForceSelectArgs));
+	if (!queued) {
+	    DayPlanCallApplication(MSG_GEN_APPLICATION_RESUME_INPUT);
+	    return;
+	}
+	*queued = *args;
+    }
+    queued->FSA_callBack++;		/* we must perform a callback */
+    params.eteOffset = eteOffset;
+    params.args = queued;
+    (void) CObjMessageP(MF_FORCE_QUEUE, oself, MSG_DP_FORCE_SELECT,
+			&params, sizeof(params), NULL, 0);
+}
+
+/***********************************************************************
+ *		DayPlanCallApplication
+ ***********************************************************************
+ * SYNOPSIS:	Call the GenApplication object (Calendar) with the
+ *		message.
+ ***********************************************************************/
+static void
+DayPlanCallApplication(Message message)
+{
+    (void) CObjMessageP(MF_CALL, @Calendar, message, NULL, 0, NULL, 0);
+}
+
+/***********************************************************************
+ *		DayPlanForceSelectComplete
+ ***********************************************************************
+ * SYNOPSIS:	Finish the force selection: the args' message, with its
+ *		data (the asm's cx, dx, bp), to the DayEvent.
+ ***********************************************************************/
+static void
+DayPlanForceSelectComplete(ChunkHandle dayEvent, const ForceSelectArgs *args)
+{
+    optr event = ConstructOptr(DP_BLOCK, dayEvent);
+    struct {
+	word	cx;
+	word	dx;
+	word	bp;
+    } data;
+
+    switch (args->FSA_message) {
+    case MSG_DE_SELECT_TEXT:
+	@call event::MSG_DE_SELECT_TEXT(args->FSA_dataCX, args->FSA_dataDX);
+	break;
+    case MSG_DE_SELECT_TIME:
+	@call event::MSG_DE_SELECT_TIME();
+	break;
+    default:
+	data.cx = args->FSA_dataCX;
+	data.dx = args->FSA_dataDX;
+	data.bp = args->FSA_dataBP;
+	(void) CObjMessageP(MF_CALL, event, args->FSA_message, &data,
+			    sizeof(data), NULL, 0);
+	break;
+    }
+}
+
+/***********************************************************************
+ *		DayPlanAlterRange
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ALTER_RANGE: request a change of the displayed
+ *		range by its length, forward or backward (accumulated
+ *		until MSG_DP_ALTER_RANGE_NOW comes through the queue).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ALTER_RANGE
+{
+    word length = pself->DPI_rangeLength;
+
+    if (change != DC_FORWARD)
+	length = -length;
+    pself->DPI_newRangeOff += length;
+    @send ,forceQueue oself::MSG_DP_ALTER_RANGE_NOW();
+}
+
+/***********************************************************************
+ *		DayPlanAlterRangeNow
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ALTER_RANGE_NOW: move the displayed range by the
+ *		accumulated offset: the year object's selection, then the
+ *		range (through the queue).  A year out of bounds gets the
+ *		warning box.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ALTER_RANGE_NOW
+{
+    sword days = (sword) pself->DPI_newRangeOff;
+    RangeStruct range;
+    word year;
+    byte month, day;
+
+    if (!days)
+	return;
+    pself->DPI_newRangeOff = 0;
+
+    /* alter the starting MM/DD/YY */
+    year = pself->DPI_startYear;
+    month = pself->DPI_startMonth;
+    day = pself->DPI_startDay;
+    if (CalcDateAltered(&year, &month, &day, days))
+	goto badYear;
+    range.RS_startDay = day;
+    range.RS_startMonth = month;
+    range.RS_startYear = year;
+
+    /* alter the ending MM/DD/YY */
+    pself = DayPlanDeref(oself);
+    year = pself->DPI_endYear;
+    month = pself->DPI_endMonth;
+    day = pself->DPI_endDay;
+    if (CalcDateAltered(&year, &month, &day, days))
+	goto badYear;
+    range.RS_endDay = day;
+    range.RS_endMonth = month;
+    range.RS_endYear = year;
+
+    /* notify the year of the change, then get the new events */
+    @call YearObject::MSG_YEAR_SET_SELECTION(&range);
+    @send ,forceQueue ,checkDuplicate ,replace oself::MSG_DP_SET_RANGE();
+    return;
+
+badYear:
+    /* display the bad year warning box */
+    (void) @call process::MSG_CALENDAR_DISPLAY_ERROR(CAL_ERROR_BAD_YEAR,
+						     NULL, NULL);
+}
+
+/***********************************************************************
+ *		DayPlanAddRepeatEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ADD_REPEAT_EVENT: load the occurrences of a new
+ *		repeating event in the displayed range (in two parts if
+ *		it spans two years), then redraw the screen.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ADD_REPEAT_EVENT
+{
+    EventRangeStruct ers;
+    RangeStruct range;
+    word endYear;
+    byte *table;
+
+    pself->DPI_flags |= DP_LOADING;	/* don't update right away! */
+    ers.ERS_object = oself;
+    ers.ERS_curMonthDay = 0;
+    ers.ERS_nextOffset = 0;
+    @call oself::MSG_DP_GET_RANGE(&range);
+    ers.ERS_startDay = range.RS_startDay;
+    ers.ERS_startMonth = range.RS_startMonth;
+    ers.ERS_startYear = range.RS_startYear;
+    ers.ERS_endDay = range.RS_endDay;
+    ers.ERS_endMonth = range.RS_endMonth;
+    ers.ERS_endYear = range.RS_endYear;
+    ers.ERS_message = MSG_DP_LOAD_REPEAT;
+
+    /* load the events as necessary (possibly two different years) */
+    endYear = range.RS_startYear;
+    if (range.RS_endYear != range.RS_startYear) {
+	ers.ERS_endYear = range.RS_startYear;	/* load one year... */
+	ers.ERS_endDay = 31;
+	ers.ERS_endMonth = 12;
+	endYear = range.RS_endYear;
+    }
+    if (!GetRangeOfRepeats(&ers) && endYear != ers.ERS_startYear) {
+	ers.ERS_startDay = 1;
+	ers.ERS_startMonth = 1;
+	ers.ERS_startYear = endYear;
+	ers.ERS_endDay = range.RS_endDay;
+	ers.ERS_endMonth = range.RS_endMonth;
+	ers.ERS_endYear = endYear;
+	(void) GetRangeOfRepeats(&ers);	/* the second year */
+    }
+
+    /* clean up by forcing the screen to re-draw */
+    (void) BufferAllWriteAndFree(BUF_WRITE_BACK | BUF_NOTIFY_DAYPLAN |
+				 BUF_DELETE);
+    pself = DayPlanDeref(oself);
+    pself->DPI_flags &= ~DP_LOADING;
+    table = TableDeref(pself->DPI_eventTable);
+    ETH(table)->ETH_screenFirst = OFF_SCREEN_TOP;
+    ETH(table)->ETH_screenLast = OFF_SCREEN_BOTTOM;
+    @call oself::MSG_DP_SCREEN_UPDATE(sizeof(EventTableHeader),
+				      SUF_STEAL_FROM_BOTTOM);
+}
+
+/***********************************************************************
+ *		DayPlanSearchDay
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SEARCH_DAY: load the events of a range into the
+ *		search table (in place of the EventTable, without
+ *		heights, headers or redraws), so they can be searched.
+ *		(DPI_rangeLength stays 1, as in the asm.)
+ * RETURN:	the offset to the next date with events (repeat or
+ *		normal)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SEARCH_DAY
+{
+    ChunkHandle eventTable = pself->DPI_eventTable;
+    DayPlanInfoFlags flags = pself->DPI_flags;
+    DayPlanPrintFlags printFlags = pself->DPI_printFlags;
+    optr tableOptr;
+    word next;
+
+    searchInfo |= SI_SEARCHING;
+    pself->DPI_eventTable = table;	/* store the new EventTable */
+    pself->DPI_flags = DP_LOADING;	/* to avoid re-draw requests */
+    pself->DPI_rangeLength = 1;		/* no header! */
+
+    /* initialize the SearchTable */
+    tableOptr = ConstructOptr(OptrToHandle(oself), table);
+    (void) LMemReAlloc(tableOptr, sizeof(EventTableHeader));
+    ((EventTableHeader *) LMemDeref(tableOptr))->ETH_last =
+	sizeof(EventTableHeader);
+
+    /* load the events & clean up */
+    next = DayPlanAddRange(oself, range);
+    searchInfo &= ~SI_SEARCHING;
+    pself = DayPlanDeref(oself);
+    pself->DPI_flags = flags;
+    pself->DPI_printFlags = printFlags;
+    pself->DPI_eventTable = eventTable;
+    return next;
+}
+
+/***********************************************************************
+ *		DayPlanFreeMem
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_FREE_MEM: free as much memory as possible in
+ *		DPResource: the buffers of the events that are not (or
+ *		will not be) visible are freed, and the unused buffers
+ *		free their memory.  (The asm tested ETH_screenFirst
+ *		through the table's chunk handle, not the table.)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_FREE_MEM
+{
+    word first, last, off;
+    ChunkHandle tableChunk = pself->DPI_eventTable;
+    byte *table;
+
+    /* find the offsets to the top and bottom events in the window */
+    first = DayPlanSearchByPosition(oself, pself->DPI_docOffset);
+    pself = DayPlanDeref(oself);
+    last = DayPlanSearchByPosition(oself, pself->DPI_docOffset +
+				   pself->DPI_viewHeight - 1);
+
+    /* now free all events that are not (or will not be) visible */
+    table = TableDeref(tableChunk);
+    if (ETH(table)->ETH_screenFirst != OFF_SCREEN_TOP) {
+	off = ETH_SIZE;
+	do {
+	    if ((off < first || off > last) && ETE(table, off)->ETE_handle) {
+		BufferFree(ETE(table, off)->ETE_handle);
+		table = TableDeref(tableChunk);
+	    }
+	    off += ETE_SIZE;
+	} while (off < ETH(table)->ETH_last);
+	ETH(table)->ETH_screenFirst = first;
+	ETH(table)->ETH_screenLast = last;
+    }
+
+    /* finally, free the memory of all unused buffers */
+    BufferFreeMem(oself);
+}

@@ -1,0 +1,559 @@
+/*
+ * dayplanPrint.goc -- after dayplanPrint.asm: printing the events.  The
+ * DayPlan prints the displayed range (MSG_PRINT_START_PRINTING from the
+ * print control), or one month's dates (MSG_DP_PRINT_DATES_EVENTS from
+ * the month object, a date's events clipped into its box).  The engine
+ * loads the range into a table of its own in place of the EventTable
+ * and draws each event with a PrintEvent (a DayEvent of its own, not
+ * in the visual tree), whose text object measures the events meanwhile.
+ *
+ * MSG_DP_PRINT_ENGINE returns nothing in C; the asm returned the number
+ * of pages in ax, which its callers here used: they call the engine
+ * routine, DayPlanPrintEngine, which the method wraps.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern object CalendarPrintControl;
+@extern object CalendarPrintOptions;
+
+#define DayPlanDeref(o) \
+    ((DayPlanInstance *) ObjDeref((o), \
+				  word_offsetof(DayPlanBase, DayPlan_offset)))
+#define DayEventDeref(o) \
+    ((DayEventInstance *) ObjDeref((o), \
+				   word_offsetof(DayEventBase, DayEvent_offset)))
+
+#define TEXT_INDENT_LEVEL		2	/* basic text indentation */
+#define MAX_SPACE_AT_BOTTOM_OF_PAGE	36	/* up to 3 lines of 12pt */
+
+/* an integer as a WWFixed */
+#define WWFIXED_INT(i)	((WWFixedAsDWord) ((dword) (word) (i) << 16))
+
+static void InitPagePosition(GStateHandle gstate);
+static word DayPlanPrintEngine(optr dayPlan, PrintRangeStruct *range,
+			       DayPlanInfoFlags flags,
+			       DayPlanPrintFlags printFlags);
+static Boolean DayPlanCreatePrintEvent(optr dayPlan,
+				       PrintRangeStruct *range,
+				       PrintEventInfo info,
+				       ChunkHandle *printEvent);
+static void DayPlanNukePrintEvent(optr dayPlan, PrintRangeStruct *range,
+				  ChunkHandle printEvent);
+static word DayPlanPrintAllEvents(optr dayPlan, PrintRangeStruct *range,
+				  ChunkHandle printEvent);
+static Boolean DayPlanPrintOneEvent(optr dayPlan, ChunkHandle printEvent,
+				    word eteOffset, PrintPositionStruct *pps,
+				    GStateHandle gstate, word *y);
+static word DayPlanPrintPrepareDateEvent(optr dayPlan,
+					 ChunkHandle printEvent,
+					 PrintPositionStruct *pps);
+static Boolean DayPlanPrintEventCrossesPage(PrintPositionStruct *pps,
+					    word *y, word height,
+					    GStateHandle gstate);
+static void DayPlanPrintCalcNextOffset(PrintPositionStruct *pps,
+				       word pageHeight, word y,
+				       GStateHandle gstate);
+
+/***********************************************************************
+ *		DayPlanStartPrinting
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PRINT_START_PRINTING: print the displayed range (a
+ *		header for a single day), then the page range and the end
+ *		of the job to the print control.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_PRINT_START_PRINTING
+{
+    PrintRangeStruct range;
+    DayPlanPrintFlags printFlags;
+    word pages;
+
+    /* some set-up work */
+    InitPagePosition(gstate);		/* account for the page borders */
+    memset(&range, 0, sizeof(range));
+    range.PRS_width = printWidth;
+    range.PRS_height = printHeight;
+    range.PRS_gstate = gstate;
+    range.PRS_pointSize = 12;		/* twelve point text */
+    range.PRS_specialValue = 2;		/* normal event printing */
+    pself = DayPlanDeref(oself);
+    range.PRS_range.RS_startYear = pself->DPI_startYear;
+    range.PRS_range.RS_endYear = pself->DPI_endYear;
+    range.PRS_range.RS_startDay = pself->DPI_startDay;
+    range.PRS_range.RS_startMonth = pself->DPI_startMonth;
+    range.PRS_range.RS_endDay = pself->DPI_endDay;
+    range.PRS_range.RS_endMonth = pself->DPI_endMonth;
+    range.PRS_currentSizeObj = 0;	/* no handle allocated */
+
+    /* perform the actual printing */
+    printFlags = pself->DPI_printFlags;
+    if (pself->DPI_rangeLength == 1)
+	printFlags |= DPPF_FORCE_HEADERS;	/* one day: a header */
+    pages = DayPlanPrintEngine(oself, &range, pself->DPI_flags, printFlags);
+
+    /* end the page properly, and clean up */
+    GrNewPage(gstate, PEC_FORM_FEED);
+    @send printCtrlOD::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(1, pages);
+    @send printCtrlOD::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+}
+
+/***********************************************************************
+ *		DayPlanPrintDatesEvents
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_PRINT_DATES_EVENTS: print the events of a month's
+ *		dates, each into its box; if the boxes are too narrow,
+ *		the user says whether to print the month empty.  Then the
+ *		page ends and the print control is told.
+ * PASS:	range	 = the MonthPrintRangeStruct
+ *		firstDOW = the day of the week of the 1st
+ *		lastDay	 = the last day in the month
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_PRINT_DATES_EVENTS
+{
+    word rangeLength = pself->DPI_rangeLength;
+    PrintRangeStruct *prs = &range->MPRS_struct;
+    ChunkHandle printEvent;
+    Boolean completed = TRUE;
+    byte column, day;
+    word x, y;
+
+    pself->DPI_rangeLength = 1;		/* to avoid header events */
+    systemStatus |= SF_PRINT_MONTH_EVENTS;
+    column = 7 - firstDOW;		/* seven columns, from the DOW */
+    day = 1;				/* start with the 1st */
+    if (DayPlanCreatePrintEvent(oself, prs, PEI_IN_DATE, &printEvent)) {
+	/* else ask the user what to do: print the empty month? */
+	prs->PRS_currentSizeObj = printEvent;
+	if (@call process::MSG_CALENDAR_DISPLAY_ERROR(
+					CAL_ERROR_EVENTS_WONT_FIT,
+					NULL, NULL) != IC_YES)
+	    completed = FALSE;
+    } else {
+	/* draw the events, day by day */
+	prs->PRS_currentSizeObj = printEvent;
+	x = range->MPRS_newXOffset;
+	y = range->MPRS_newYOffset;
+	do {
+	    range->MPRS_newXOffset = x;
+	    range->MPRS_newYOffset = y;
+	    prs->PRS_range.RS_startDay = day;
+	    prs->PRS_range.RS_endDay = day;
+
+	    /* print this date: translate, clip, print */
+	    GrSetNullTransform(prs->PRS_gstate);
+	    GrApplyTranslation(prs->PRS_gstate,
+			       WWFIXED_INT(x + printMarginLeft + 1),
+			       WWFIXED_INT(y + printMarginTop));
+	    GrSetClipRect(prs->PRS_gstate, PCT_REPLACE, 0, 0,
+			  (sword) prs->PRS_width, (sword) prs->PRS_height);
+	    (void) DayPlanPrintEngine(oself, prs, 0, 0);  /* no template
+							   * or headers */
+
+	    x += range->MPRS_dateWidth;	/* move over one date */
+	    if (--column == 0) {
+		y += range->MPRS_dateHeight;	/* down one row */
+		x = MONTH_BORDER_HORIZ;	/* and to the left column */
+		column = 7;
+	    }
+	    day++;
+	} while ((sbyte) day <= (sbyte) lastDay);
+    }
+
+    /* clean up */
+    DayPlanDeref(oself)->DPI_rangeLength = rangeLength;
+    systemStatus &= ~SF_PRINT_MONTH_EVENTS;
+    DayPlanNukePrintEvent(oself, prs, prs->PRS_currentSizeObj);
+
+    /* end the page properly, and tell the print control we're done */
+    GrNewPage(prs->PRS_gstate, PEC_FORM_FEED);
+    if (completed)
+	@call CalendarPrintControl::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+    else
+	@call CalendarPrintControl::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+}
+
+/***********************************************************************
+ *		DayPlanPrintEngine
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_PRINT_ENGINE: print the events of the range.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_PRINT_ENGINE
+{
+    (void) pself;
+    (void) DayPlanPrintEngine(oself, range, flags, printFlags);
+}
+
+/*
+ * DayPlanPrintEngine: everything written back first, the events of the
+ * range loaded into a print table (with a template and headers as the
+ * flags say) and printed.
+ * PASS:	range	   = the PrintRangeStruct
+ *		flags	   = DayPlanInfoFlags (DP_TEMPLATE, DP_HEADERS)
+ *		printFlags = DayPlanPrintFlags
+ * RETURN:	the number of pages that were printed
+ */
+static word
+DayPlanPrintEngine(optr dayPlan, PrintRangeStruct *range,
+		   DayPlanInfoFlags flags, DayPlanPrintFlags printFlags)
+{
+    MemHandle block = OptrToHandle(dayPlan);
+    LMemBlockHeader *header;
+    ChunkHandle tableChunk, printEvent;
+    EventTableHeader *table;
+    DayPlanInstance *dp;
+    ChunkHandle savedTable;
+    DayPlanInfoFlags savedFlags;
+    DayPlanPrintFlags savedPrintFlags;
+    word savedTextHeight, savedViewWidth, savedDocHeight;
+    word pages;
+
+    /* first call for everything to be updated */
+    if (!(systemStatus & SF_VALID_FILE))
+	return 1;			/* no file: do nothing */
+    (void) @call dayPlan::MSG_DP_UPDATE_ALL_EVENTS();
+    header = MemDeref(block);
+    if (header->LMBH_blockSize >= LARGE_BLOCK_SIZE)
+	@call dayPlan::MSG_DP_FREE_MEM();	/* free memory now */
+
+    /* allocate an EventTable, and initialize it */
+    tableChunk = LMemAlloc(block, sizeof(EventTableHeader));
+    ObjSetFlags(ConstructOptr(block, tableChunk), OCF_IGNORE_DIRTY,
+		OCF_DIRTY);
+    table = LMemDeref(ConstructOptr(block, tableChunk));
+    table->ETH_last = sizeof(EventTableHeader);
+    table->ETH_screenFirst = OFF_SCREEN_TOP;
+    table->ETH_screenLast = OFF_SCREEN_BOTTOM;
+
+    /* save some important values, and reload them */
+    dp = DayPlanDeref(dayPlan);
+    savedTable = dp->DPI_eventTable;
+    savedFlags = dp->DPI_flags;
+    savedPrintFlags = dp->DPI_printFlags;
+    savedTextHeight = dp->DPI_textHeight;
+    savedViewWidth = dp->DPI_viewWidth;
+    savedDocHeight = dp->DPI_docHeight;
+    dp->DPI_eventTable = tableChunk;
+    dp->DPI_flags = flags | DP_LOADING;	/* to avoid re-draw requests */
+    dp->DPI_printFlags = printFlags;
+    dp->DPI_viewWidth = range->PRS_width;
+    printEvent = range->PRS_currentSizeObj;
+    if (!printEvent)
+	(void) DayPlanCreatePrintEvent(dayPlan, range, 0, &printEvent);
+    timeOffset = 0;			/* no time offset! */
+
+    /* load the events, and then print them out */
+    DayPlanLoadEvents(dayPlan, &range->PRS_range);
+    pages = DayPlanPrintAllEvents(dayPlan, range, printEvent);
+
+    /* clean up */
+    if (!range->PRS_currentSizeObj)
+	DayPlanNukePrintEvent(dayPlan, range, printEvent);
+    dp = DayPlanDeref(dayPlan);
+    tableChunk = dp->DPI_eventTable;
+    dp->DPI_docHeight = savedDocHeight;
+    dp->DPI_viewWidth = savedViewWidth;
+    dp->DPI_textHeight = savedTextHeight;
+    dp->DPI_flags = savedFlags;
+    dp->DPI_printFlags = savedPrintFlags;
+    dp->DPI_eventTable = savedTable;
+    LMemFree(ConstructOptr(block, tableChunk));	/* the print table */
+    return pages;
+}
+
+/***********************************************************************
+ *		DayPlanCreatePrintEvent
+ ***********************************************************************
+ * SYNOPSIS:	Create a DayEvent to use only for printing; its text
+ *		object is the size object meanwhile, so that all the text
+ *		heights are correctly calculated (the module's values are
+ *		saved in the PrintRangeStruct).
+ * RETURN:	TRUE if there is not room enough to print events (the
+ *		width is less than the time's); *printEvent = the
+ *		PrintEvent (in DPResource)
+ ***********************************************************************/
+static Boolean
+DayPlanCreatePrintEvent(optr dayPlan, PrintRangeStruct *range,
+			PrintEventInfo info, ChunkHandle *printEvent)
+{
+    MyPrintGetInfo printInfo;
+    optr event, text;
+    dword size;
+
+    /* store some important information */
+    range->PRS_sizeTextObj = SizeTextObject;
+    range->PRS_oneLineText = oneLineTextHeight;
+    range->PRS_timeWidth = timeWidth;
+    range->PRS_timeOffset = timeOffset;
+
+    /* query the MyPrint for the output mode */
+    @call CalendarPrintOptions::MSG_MY_PRINT_GET_INFO(&printInfo);
+    event = BufferCreate(OptrToHandle(dayPlan), &PrintEventClass);
+    *printEvent = OptrToChunk(event);
+
+    /* now tell the DayEvent to set a new font & size */
+    @call event::MSG_PE_SET_FONT_AND_SIZE(printInfo.MPGI_fontID,
+					   range->PRS_pointSize, info);
+
+    /* set up the event text for multiple rulers */
+    SizeTextObject = DayEventDeref(event)->DEI_textHandle;
+    text = ConstructOptr(OptrToHandle(dayPlan), SizeTextObject);
+    @call text::MSG_VIS_TEXT_CREATE_STORAGE(VTSF_MULTIPLE_PARA_ATTRS, 0);
+    @call text::MSG_VIS_TEXT_SET_MAX_LENGTH(MAX_TEXT_FIELD_LENGTH + 1);
+
+    /* finally, calculate the one line height */
+    size = @call dayPlan::MSG_DP_CALC_ONE_LINE_HEIGHT();
+    range->PRS_oneLineHeight = (word) (size >> 16);
+
+    /* check to see if there is sufficient room to print events */
+    return range->PRS_width < timeWidth;
+}
+
+/***********************************************************************
+ *		DayPlanNukePrintEvent
+ ***********************************************************************
+ * SYNOPSIS:	Destroy the PrintEvent, after restoring the values the
+ *		module had.
+ ***********************************************************************/
+static void
+DayPlanNukePrintEvent(optr dayPlan, PrintRangeStruct *range,
+		      ChunkHandle printEvent)
+{
+    optr event = ConstructOptr(OptrToHandle(dayPlan), printEvent);
+
+    SizeTextObject = range->PRS_sizeTextObj;
+    oneLineTextHeight = range->PRS_oneLineText;
+    timeWidth = range->PRS_timeWidth;
+    timeOffset = range->PRS_timeOffset;
+    @call event::MSG_VIS_DESTROY(VUM_NOW);	/* the entire branch */
+}
+
+/***********************************************************************
+ *		DayPlanPrintAllEvents
+ ***********************************************************************
+ * SYNOPSIS:	Print all of the events of the (print) EventTable.
+ * RETURN:	the number of pages printed
+ ***********************************************************************/
+static word
+DayPlanPrintAllEvents(optr dayPlan, PrintRangeStruct *range,
+		      ChunkHandle printEvent)
+{
+    PrintPositionStruct pps;
+    word off, y = 0;			/* start at the top! */
+    EventTableHeader *table;
+
+    pps.PPS_posStruct.PS_totalWidth = range->PRS_width;
+    pps.PPS_posStruct.PS_timeLeft = 0;	/* never draw the icons */
+    pps.PPS_posStruct.PS_timeHeight = range->PRS_oneLineHeight;
+    pps.PPS_posStruct.PS_flags = 0;
+    pps.PPS_posStruct.PS_hour = 0;
+    pps.PPS_pageHeight = range->PRS_height;
+    pps.PPS_singlePage = (byte) range->PRS_specialValue;  /* 1 or 2 */
+    pps.PPS_numPages = 1;		/* initially, one page */
+    pps.PPS_nextOffset = 0;		/* no next offset */
+
+    for (off = sizeof(EventTableHeader); ; off += sizeof(EventTableEntry)) {
+	table = LMemDeref(ConstructOptr(OptrToHandle(dayPlan),
+				DayPlanDeref(dayPlan)->DPI_eventTable));
+	if ((sword) off >= (sword) table->ETH_last)
+	    break;
+	if (DayPlanPrintOneEvent(dayPlan, printEvent, off, &pps,
+				 range->PRS_gstate, &y))
+	    break;			/* abort */
+    }
+    return pps.PPS_numPages;
+}
+
+/***********************************************************************
+ *		DayPlanPrintOneEvent
+ ***********************************************************************
+ * SYNOPSIS:	Print the event of an EventTableEntry with the PrintEvent
+ *		(on as many pages as it takes, unless printing in a
+ *		month's date).
+ * PASS:	eteOffset = the EventTableEntry
+ *		pps	  = the PrintPositionStruct
+ *		y	  = the Y position (updated)
+ * RETURN:	TRUE to stop printing this range
+ ***********************************************************************/
+static Boolean
+DayPlanPrintOneEvent(optr dayPlan, ChunkHandle printEvent, word eteOffset,
+		     PrintPositionStruct *pps, GStateHandle gstate, word *y)
+{
+    optr event = ConstructOptr(OptrToHandle(dayPlan), printEvent);
+    EventTableEntry *ete;
+    word height;
+    Boolean again = FALSE;
+
+    /* first stuff the event (not into the visual tree) */
+    ete = (EventTableEntry *) ((byte *) LMemDeref(ConstructOptr(
+		OptrToHandle(dayPlan),
+		DayPlanDeref(dayPlan)->DPI_eventTable)) + eteOffset);
+    height = ete->ETE_size;
+    StuffDayEvent(printEvent, DO_NOT_INSERT_VALUE, 0, eteOffset);
+    if (pps->PPS_singlePage == 1)	/* printing events in a month? */
+	height = DayPlanPrintPrepareDateEvent(dayPlan, printEvent, pps);
+
+    /* now position it (possibly on a new page) */
+    if ((sword) pps->PPS_pageHeight < (sword) (*y + height))
+	again = DayPlanPrintEventCrossesPage(pps, y, height, gstate);
+    for (;;) {
+	(void) PositionDayEvent(printEvent, &pps->PPS_posStruct, *y, height);
+	*y += height;			/* update the document position */
+
+	/* enable the event for printing, and draw it */
+	@call event::MSG_PE_PRINT_ENABLE();
+	@call event::MSG_VIS_DRAW(DF_PRINT, gstate);
+	if (pps->PPS_singlePage == 1)
+	    return again;		/* print to a single page only */
+	if (!again)
+	    return FALSE;
+	again = DayPlanPrintEventCrossesPage(pps, y, height, gstate);
+    }
+}
+
+/***********************************************************************
+ *		DayPlanPrintPrepareDateEvent
+ ***********************************************************************
+ * SYNOPSIS:	Set the margins of the event's text to use the space
+ *		inside a date fully: the text indented, its first line
+ *		after the time (or, if that leaves too little room, the
+ *		text begins with a carriage return).
+ * RETURN:	the height of the event
+ ***********************************************************************/
+static word
+DayPlanPrintPrepareDateEvent(optr dayPlan, ChunkHandle printEvent,
+			     PrintPositionStruct *pps)
+{
+    optr text = ConstructOptr(OptrToHandle(dayPlan), SizeTextObject);
+    optr event = ConstructOptr(OptrToHandle(dayPlan), printEvent);
+    DayEventTime time;
+    VisTextReplaceParameters params;
+    static char crString[] = "\r";	/* a carriage return */
+
+    /* set the default margin */
+    @call text::MSG_VIS_TEXT_SET_LEFT_AND_PARA_MARGIN(
+	TEXT_INDENT_LEVEL * 8, TEXT_ADDRESS_PAST_END, 0);
+
+    /* do we have any time? */
+    @call event::MSG_DE_GET_TIME(&time);
+    if (time.DET_hourMinute != (word) -1) {
+	/*
+	 * Check if the space between the time and the border is wide
+	 * enough to hold some text.  If it is not, insert a CR at the
+	 * front of the text, else set the paragraph margin of the first
+	 * paragraph.
+	 */
+	if ((sword) (pps->PPS_posStruct.PS_totalWidth - timeWidth) <
+	    VIS_TEXT_MIN_TEXT_FIELD_WIDTH) {
+	    params.VTRP_flags = 0;
+	    params.VTRP_range.VTR_start = 0;
+	    params.VTRP_range.VTR_end = 0;
+	    params.VTRP_insCount = 1;	/* insert one character */
+	    params.VTRP_textReference.TR_type = TRT_POINTER;
+	    params.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer =
+		crString;
+	    (void) @call text::MSG_VIS_TEXT_REPLACE_TEXT(&params);
+	} else
+	    @call text::MSG_VIS_TEXT_SET_PARA_MARGIN(timeWidth * 8, 0, 0);
+    }
+
+    /*
+     * Calculate the final size.  (A horrible hack: a field of the text
+     * object is cleared, so that the actual height of the text is
+     * returned, rather than the height of the first text drawn.)
+     */
+    ((VisTextInstance *) ObjDerefVis(text))->VTI_lastWidth = 0;
+    return @call text::MSG_VIS_TEXT_CALC_HEIGHT(
+				pps->PPS_posStruct.PS_totalWidth, FALSE);
+}
+
+/***********************************************************************
+ *		DayPlanPrintEventCrossesPage
+ ***********************************************************************
+ * SYNOPSIS:	An event does not fit on the page: determine where to
+ *		print it (a new page, or split across pages, or clipped
+ *		in a month's date).
+ * PASS:	y	= the offset in the page to the top of the event
+ *			  (updated)
+ *		height	= the length of the event
+ * RETURN:	TRUE to print this event again (on the next page)
+ ***********************************************************************/
+static Boolean
+DayPlanPrintEventCrossesPage(PrintPositionStruct *pps, word *y,
+			     word height, GStateHandle gstate)
+{
+    word pageHeight = pps->PPS_pageHeight;
+
+    if (pps->PPS_singlePage != 1) {
+	if (pps->PPS_nextOffset) {
+	    /* in the middle of a multi-page event */
+	    *y = pps->PPS_nextOffset;
+	} else if ((sword) (pageHeight - *y) > MAX_SPACE_AT_BOTTOM_OF_PAGE)
+	    goto nextPageCalc;		/* split on two pages */
+	else
+	    *y = 0;			/* at 0 on a new page */
+
+	/* create a new page */
+	pps->PPS_numPages++;
+	GrNewPage(gstate, PEC_FORM_FEED);
+	InitPagePosition(gstate);
+
+    nextPageCalc:
+	/* see if it will now fit on the rest of this page */
+	pps->PPS_nextOffset = 0;
+	if ((sword) pageHeight >= (sword) (*y + height))
+	    return FALSE;
+    }
+
+    /* force the event to be clipped */
+    DayPlanPrintCalcNextOffset(pps, pageHeight, *y, gstate);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DayPlanPrintCalcNextOffset
+ ***********************************************************************
+ * SYNOPSIS:	The offset of the event's text on the next page, so that
+ *		the text there starts with a complete line; the clip
+ *		rectangle cuts the current page after the last complete
+ *		line.
+ * PASS:	pageHeight = the page length
+ *		y	   = the offset of the event text
+ ***********************************************************************/
+static void
+DayPlanPrintCalcNextOffset(PrintPositionStruct *pps, word pageHeight,
+			   word y, GStateHandle gstate)
+{
+    word space, line, remainder;
+
+    pps->PPS_nextOffset = y - pageHeight;	/* the raw offset */
+
+    /* see if we break between lines */
+    space = pageHeight - y - EVENT_TB_MARGIN;	/* space left on page */
+    line = oneLineTextHeight - 2 * EVENT_TB_MARGIN;	/* space per line */
+    remainder = space % line;
+    if (!remainder)
+	return;
+
+    /* else we must set a clip rectangle, and adjust the next offset */
+    pps->PPS_nextOffset += remainder;
+    GrSetClipRect(gstate, PCT_REPLACE, 0, 0,
+		  (sword) pps->PPS_posStruct.PS_totalWidth,
+		  (sword) (pageHeight - remainder));
+}
+
+/***********************************************************************
+ *		InitPagePosition
+ ***********************************************************************
+ * SYNOPSIS:	Account for the page borders by translating the page
+ *		down and right by the border amount; solid colors; a clip
+ *		rectangle for the entire page.
+ ***********************************************************************/
+static void
+InitPagePosition(GStateHandle gstate)
+{
+    GrApplyTranslation(gstate, WWFIXED_INT(printMarginLeft),
+		       WWFIXED_INT(printMarginTop));
+    GrSetAreaColorMap(gstate, CMM_ON_BLACK | CMT_CLOSEST);
+    GrSetClipRect(gstate, PCT_REPLACE, 0, 0, (sword) printWidth,
+		  (sword) printHeight);
+}

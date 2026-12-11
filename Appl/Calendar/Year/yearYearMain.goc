@@ -1,0 +1,849 @@
+/*
+ * yearYearMain.goc -- after yearYearMain.asm: YearClass, the calendar
+ * view's year: its initialization, its geometry (one month or twelve,
+ * the months placed in rows), the target, scrolling month by month in
+ * the one-month view, drawing (the months, then the selection), the
+ * month and year shown and the selected dates.
+ *
+ * Only the code of this build: no _TODO, CLAIM_UNUSED_MONTH_SPACE
+ * (ResetYearViewSize), PZ_PCGEOS (the holiday setting), Responder
+ * (YearGetDate).
+ */
+@include "calendarInt.goh"
+
+@extern object YearView;
+@extern object YearValue;
+@extern object MonthValueObject;
+@extern object DayPlanObject;
+@extern object MonthObject1;
+@extern object MonthObject2;
+@extern object MonthObject3;
+@extern object MonthObject4;
+@extern object MonthObject5;
+@extern object MonthObject6;
+@extern object MonthObject7;
+@extern object MonthObject8;
+@extern object MonthObject9;
+@extern object MonthObject10;
+@extern object MonthObject11;
+@extern object MonthObject12;
+@extern visMoniker YearValueMonikerFake;
+@extern visMoniker YearValueMonikerReal;
+
+static void SetAllMonths(optr oself);
+static void YearNameDisplay(optr oself);
+static void MonthNameDisplay(optr oself);
+static void GetYearViewOrigin(word *x, word *y);
+static void StartMonthsBoundsCalc(optr oself);
+static void InvalidateMonthTitles(optr oself, MonthInfoFlags clear,
+				  MonthInfoFlags set);
+
+/* the YearClass part of the year object */
+static YearInstance *
+YearDeref(optr year)
+{
+    return ObjDeref(year, word_offsetof(YearBase, Year_offset));
+}
+
+/*
+ * YearMonthObject: the month object of a month (1 .. 12; the asm's
+ * Month1 + 2 * (month - 1) chunk), NullOptr for another value
+ */
+optr
+YearMonthObject(byte month)
+{
+    const optr months[12] = {
+	@MonthObject1, @MonthObject2, @MonthObject3, @MonthObject4,
+	@MonthObject5, @MonthObject6, @MonthObject7, @MonthObject8,
+	@MonthObject9, @MonthObject10, @MonthObject11, @MonthObject12
+    };
+
+    if (month < 1 || month > 12)
+	return NullOptr;
+    return months[month - 1];
+}
+
+/***********************************************************************
+ *		YearInit
+ ***********************************************************************
+ * Takes the target; at the first start (or if the preferences say so)
+ * today is shown and selected, else the selection already there is
+ * loaded.  The date parameters are not used (as in the asm).
+ */
+@extern method YearClass, MSG_YEAR_INIT
+{
+    (void) year;
+    (void) month;
+    (void) day;
+    @call oself::MSG_META_GRAB_TARGET_EXCL();
+    ObjMarkDirty(oself);
+    pself = YearDeref(oself);
+    if (!(pself->YI_flags & YI_NEEDS_INIT) &&
+	!(showFlags & SF_SHOW_TODAY_ON_RELAUNCH)) {
+	pself->YI_flags |= YI_SEL_REGION | YI_MANUAL_CHANGE;
+	YearNameDisplay(oself);
+	MonthNameDisplay(oself);
+	YearDeref(oself)->YI_flags &= ~YI_MANUAL_CHANGE;
+	@call oself::MSG_YEAR_COMPLETE_SELECTION();
+	return;
+    }
+    @call oself::MSG_YEAR_VIEW_TODAY();
+}
+
+/***********************************************************************
+ *		YearClassSpecBuild
+ ***********************************************************************
+ * The superclass, then the year manages its children itself and always
+ * recalculates its size (it depends on the view's size); on a TV the
+ * months draw in the system font
+ */
+@extern method YearClass, MSG_SPEC_BUILD
+{
+    VisCompInstance *vself;
+    FontID font;
+    DisplayType display;
+
+    (void) pself;
+    @callsuper();
+    vself = ObjDerefVis(oself);
+    vself->VCI_geoAttrs |= VCGA_CUSTOM_MANAGE_CHILDREN;
+    vself->VI_geoAttrs |= VGA_ALWAYS_RECALC_SIZE;
+
+    display = CalendarColorScheme(&font);
+    if ((display & DT_DISP_ASPECT_RATIO) ==
+	(DAR_TV << DT_DISP_ASPECT_RATIO_OFFSET)) {
+	struct { FontID f; } p;
+
+	p.f = font;
+	GenSendToChildren(oself, MSG_MONTH_SET_FONT, &p, sizeof(p));
+    }
+}
+
+/***********************************************************************
+ *		YearViewToday
+ ***********************************************************************
+ * Today selected and shown, its events loaded
+ */
+@extern method YearClass, MSG_YEAR_VIEW_TODAY
+{
+    TimerDateAndTime now;
+    word year;
+    byte month;
+
+    TimerGetDateAndTime(&now);
+    pself->YI_startYear = now.TDAT_year;
+    pself->YI_startMonth = (byte) now.TDAT_month;
+    pself->YI_startDay = (byte) now.TDAT_day;
+    pself->YI_endYear = now.TDAT_year;
+    pself->YI_endMonth = (byte) now.TDAT_month;
+    pself->YI_endDay = (byte) now.TDAT_day;
+
+    /* the current month and year zero: the display is set again */
+    pself->YI_flags |= YI_MANUAL_CHANGE | YI_IMAGE_INVALID;
+    month = (byte) now.TDAT_month;
+    year = now.TDAT_year;
+    pself->YI_curMonth = 0;
+    pself->YI_curYear = 0;
+    @call oself::MSG_YEAR_SET_MONTH_AND_YEAR(year, month);
+
+    pself = YearDeref(oself);
+    pself->YI_flags &= ~(YI_MANUAL_CHANGE | YI_NEEDS_INIT);
+    pself->YI_flags |= YI_SEL_REGION;
+    @call oself::MSG_YEAR_COMPLETE_SELECTION();
+}
+
+/***********************************************************************
+ *		YearRecalcSize
+ ***********************************************************************
+ * The size of the year from the view's: the months of the one-month
+ * view as large as the view, of the twelve-month view a fourth of its
+ * width and a third of its height (each within the limits); the year
+ * twelve months wide (one month), or four wide and three high
+ */
+#define MIN_CHAR_POINT_SIZE	9
+#define MIN_DATE_WIDTH		20
+#define MIN_MONTH_WIDTH		((2 * MONTH_BORDER_HORIZ) + \
+				 (7 * MIN_DATE_WIDTH) + 1)
+#define MIN_DATE_HEIGHT		(MIN_CHAR_POINT_SIZE + 5)
+#define MIN_MONTH_HEIGHT	((2 * MONTH_BORDER_TOP) + \
+				 (8 * MIN_DATE_HEIGHT) + 3)
+/* the graphics system supports a size of 4000h: 4000h / 12 = 1365.33 */
+#define MAX_MONTH_WIDTH		1350
+#define MAX_MONTH_HEIGHT	1350
+
+static word
+YearCheckWidthMinMax(word width)
+{
+    if ((sword) MIN_MONTH_WIDTH > (sword) width)
+	return MIN_MONTH_WIDTH;
+    if ((sword) MAX_MONTH_WIDTH < (sword) width)
+	return MAX_MONTH_WIDTH;
+    return width;
+}
+
+static word
+YearCheckHeightMinMax(word height)
+{
+    if ((sword) MIN_MONTH_HEIGHT > (sword) height)
+	return MIN_MONTH_HEIGHT;
+    if ((sword) MAX_MONTH_HEIGHT < (sword) height)
+	return MAX_MONTH_HEIGHT;
+    return height;
+}
+
+@extern method YearClass, MSG_VIS_RECALC_SIZE
+{
+    SizeAsDWord size = 0;
+    word viewWidth, viewHeight, monthWidth, monthHeight, w, h;
+
+    (void) width;
+    (void) height;
+    (void) VisCallParent(oself, MSG_VIS_CONTENT_GET_WIN_SIZE, NULL, 0,
+			 &size, sizeof(size));
+    viewWidth = DWORD_WIDTH(size);
+    viewHeight = DWORD_HEIGHT(size);
+    pself = YearDeref(oself);
+    pself->YI_viewWidth = viewWidth;
+    pself->YI_viewHeight = viewHeight;
+
+    /* the one-month size, then the small (twelve-month) size */
+    pself->YI_maxMonthWidth = YearCheckWidthMinMax(viewWidth);
+    pself->YI_maxMonthHeight = YearCheckHeightMinMax(viewHeight);
+    pself->YI_minMonthWidth = YearCheckWidthMinMax(viewWidth >> 2);
+    pself->YI_minMonthHeight = YearCheckHeightMinMax(viewHeight / 3);
+
+    if (pself->YI_flags & YI_ONE_MONTH_SIZE) {
+	monthWidth = pself->YI_maxMonthWidth;
+	monthHeight = pself->YI_maxMonthHeight;
+    } else {
+	monthWidth = pself->YI_minMonthWidth;
+	monthHeight = pself->YI_minMonthHeight;
+    }
+    pself->YI_monthWidth = monthWidth;
+    pself->YI_monthHeight = monthHeight;
+    if (pself->YI_flags & YI_ONE_MONTH_SIZE) {
+	w = (word) (12 * monthWidth);
+	h = monthHeight;
+    } else {
+	w = (word) (4 * monthWidth);
+	h = (word) (3 * monthHeight);
+    }
+    return MAKE_SIZE_DWORD(w, h);
+}
+
+/***********************************************************************
+ *		StartMonthsBoundsCalc
+ ***********************************************************************
+ * The view scrolls by a month across, half a month down; the bounds of
+ * the months from the year's upper left corner, twelve or four in a
+ * row (each told its size changed); then the months' month, year and
+ * sizes.  The asm went through the year's children with
+ * ObjCompProcessChildren up to Month12: its children are the twelve
+ * month objects, in order.
+ */
+static void
+StartMonthsBoundsCalc(optr oself)
+{
+    YearInstance *pself = YearDeref(oself);
+    VisInstance *vmonth;
+    Rectangle r;
+    optr month;
+    sword left, top;
+    byte count, perRow, m;
+
+    @call YearView::MSG_GEN_VIEW_SET_INCREMENT(
+		(sdword) (pself->YI_monthHeight >> 1),
+		(sdword) pself->YI_monthWidth);
+
+    VisGetBounds(oself, &r);
+    left = r.R_left;
+    top = r.R_top;
+    count = 0;
+    for (m = 1; m <= 12; m++) {		/* YearSetMonthsBounds */
+	month = YearMonthObject(m);
+	@call month::MSG_MONTH_SET_STATE(0, MI_NEW_SIZE);
+	pself = YearDeref(oself);
+	vmonth = ObjDerefVis(month);
+	vmonth->VI_bounds.R_left = left;
+	vmonth->VI_bounds.R_top = top;
+	vmonth->VI_bounds.R_right = (sword) (left + pself->YI_monthWidth - 1);
+	vmonth->VI_bounds.R_bottom = (sword) (top + pself->YI_monthHeight - 1);
+
+	count++;
+	left = (sword) (left + pself->YI_monthWidth);
+	perRow = (pself->YI_flags & YI_ONE_MONTH_SIZE) ? 12 : 4;
+	if (count >= perRow) {
+	    count = 0;
+	    top = (sword) (top + pself->YI_monthHeight);
+	    left = ((VisInstance *) ObjDerefVis(oself))->VI_bounds.R_left;
+	}
+    }
+    SetAllMonths(oself);
+}
+
+/***********************************************************************
+ *		YearPosition
+ ***********************************************************************
+ * The months placed, the document moved to the current month (the
+ * year's own position is not changed, as in the asm)
+ */
+@extern method YearClass, MSG_VIS_POSITION_BRANCH
+{
+    (void) pself;
+    (void) xOrigin;
+    (void) yOrigin;
+    StartMonthsBoundsCalc(oself);
+    (void) PositionYearDocument(oself);
+}
+
+/***********************************************************************
+ *		YearSetMonthSize
+ ***********************************************************************
+ * The one-month or the twelve-month view (YI_ONE_MONTH_SIZE or
+ * YI_SMALL_MONTH_SIZE): the months' size and fonts; the view's
+ * scrollbars, the month value and the year value's moniker shown in the
+ * one-month view, not in the other
+ */
+@extern method YearClass, MSG_YEAR_SET_MONTH_SIZE
+{
+    GenViewDimensionAttrs set, clear;
+    DimensionAttrsToSetClear attrs;
+    VisUpdateModeAsWord mode;
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (pself->YI_flags & selection)
+	return;				/* already set */
+    pself->YI_flags &= ~(YI_SMALL_MONTH_SIZE | YI_ONE_MONTH_SIZE);
+    pself->YI_flags |= selection;
+
+    if (selection == YI_ONE_MONTH_SIZE) {
+	pself->YI_monthWidth = pself->YI_maxMonthWidth;
+	pself->YI_monthHeight = pself->YI_maxMonthHeight;
+	pself->YI_smallFontSize = LG_DATE_FONT_SIZE;
+	pself->YI_largeFontSize = LG_TITLE_FONT_SIZE;
+	set = GVDA_DONT_DISPLAY_SCROLLBAR;
+	clear = 0;
+    } else {
+	pself->YI_monthWidth = pself->YI_minMonthWidth;
+	pself->YI_monthHeight = pself->YI_minMonthHeight;
+	pself->YI_smallFontSize = SM_DATE_FONT_SIZE;
+	pself->YI_largeFontSize = SM_TITLE_FONT_SIZE;
+	set = 0;
+	clear = GVDA_DONT_DISPLAY_SCROLLBAR;
+    }
+
+    attrs.DATSC_attrsToSet = set;
+    attrs.DATSC_attrsToClear = clear;
+    mode.VUMAW_mode = VUM_DELAYED_VIA_UI_QUEUE;
+    mode.VUMAW_unused = 0;
+    @call YearView::MSG_GEN_VIEW_SET_DIMENSION_ATTRS(attrs, attrs, mode);
+    if (selection == YI_ONE_MONTH_SIZE) {
+	@call YearValue::MSG_GEN_USE_VIS_MONIKER(
+		OptrToChunk(@YearValueMonikerFake), VUM_DELAYED_VIA_UI_QUEUE);
+	@call MonthValueObject::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	@call YearValue::MSG_GEN_USE_VIS_MONIKER(
+		OptrToChunk(@YearValueMonikerReal), VUM_DELAYED_VIA_UI_QUEUE);
+	@call MonthValueObject::MSG_GEN_SET_NOT_USABLE(
+		VUM_DELAYED_VIA_UI_QUEUE);
+    }
+
+    /* the document's size, then its origin */
+    VisMarkInvalid(oself, VOF_GEOMETRY_INVALID, VUM_NOW);
+    (void) PositionYearDocument(oself);
+    MonthNameDisplay(oself);
+}
+
+/***********************************************************************
+ *		YearGainedTargetExcl, YearLostTargetExcl
+ ***********************************************************************
+ * The months' titles show the target (MI_HAS_FOCUS); gaining it, the
+ * DayPlan's selected event is deselected and the view type is the
+ * calendar
+ */
+@extern method YearClass, MSG_META_GAINED_TARGET_EXCL
+{
+    (void) pself;
+    @callsuper();
+    InvalidateMonthTitles(oself, 0, MI_HAS_FOCUS);
+    @send DayPlanObject::MSG_DP_SET_SELECT(0);
+    UpdateViewType(VT_CALENDAR);
+}
+
+@extern method YearClass, MSG_META_LOST_TARGET_EXCL
+{
+    (void) pself;
+    InvalidateMonthTitles(oself, MI_HAS_FOCUS, 0);
+    @callsuper();
+}
+
+/*
+ * InvalidateMonthTitles: the months' state changed, their titles
+ * invalidated if there is a window
+ */
+static void
+InvalidateMonthTitles(optr oself, MonthInfoFlags clear, MonthInfoFlags set)
+{
+    struct { MonthInfoFlags c; MonthInfoFlags s; } state;
+    struct { sword x; sword y; WindowHandle w; } inval;
+    word x, y;
+    WindowHandle window;
+
+    state.c = clear;
+    state.s = set;
+    VisSendToChildren(oself, MSG_MONTH_SET_STATE, &state, sizeof(state));
+    GetYearViewOrigin(&x, &y);
+    window = VisQueryWindow(oself);
+    if (window) {
+	inval.x = (sword) x;
+	inval.y = (sword) y;
+	inval.w = window;
+	VisSendToChildren(oself, MSG_MONTH_INVALIDATE_TITLE, &inval,
+			  sizeof(inval));
+    }
+}
+
+/***********************************************************************
+ *		YearTrackScrolling
+ ***********************************************************************
+ * In the one-month view the scrolling is normalized to whole months
+ * (the current month follows); a change of the document's size scrolls
+ * to the current month
+ */
+@extern method YearClass, MSG_META_CONTENT_TRACK_SCROLLING
+{
+    word x, monthWidth, quotient, half;
+    sword remainder;
+    byte month;
+
+    GenSetupTrackingArgs(args);
+    pself = YearDeref(oself);
+    if (!(pself->YI_flags & (YI_SMALL_MONTH_SIZE | YI_NEEDS_INIT))) {
+	if (args->TSP_flags & SF_DOC_SIZE_CHANGE) {
+	    /* the new origin: the current month.  The asm cleared dl
+	     * (the month) instead of dh and multiplied by garbage: fixed,
+	     * monthWidth * (curMonth - 1) */
+	    x = (word) (pself->YI_monthWidth * (pself->YI_curMonth - 1));
+	    args->TSP_newOrigin.PD_x =
+		(sdword) (((dword) args->TSP_newOrigin.PD_x & 0xffff0000) | x);
+	    args->TSP_newOrigin.PD_y =
+		(sdword) ((dword) args->TSP_newOrigin.PD_y & 0xffff0000);
+	    args->TSP_flags |= SF_ABSOLUTE;
+	} else {
+	    monthWidth = pself->YI_monthWidth;
+	    if (monthWidth != 0) {	/* not before it is visible */
+		x = (word) args->TSP_newOrigin.PD_x;
+		quotient = x / monthWidth;
+		remainder = (sword) (x % monthWidth);
+		month = (byte) (quotient + 1);
+		half = monthWidth >> 1;
+		if (remainder >= (sword) half) {
+		    remainder = (sword) (remainder - monthWidth);
+		    month++;		/* round to the next month */
+		}
+#if ERROR_CHECK
+		if ((sbyte) month < 1 || (sbyte) month > 12)
+		    EC_ERROR(YEAR_ILLEGAL_CURRENT_MONTH);
+#endif
+		pself->YI_curMonth = month;
+		args->TSP_change.PD_x -= remainder;
+		args->TSP_newOrigin.PD_x -= remainder;
+	    }
+	}
+    }
+    GenReturnTrackingArgs(args);
+}
+
+/***********************************************************************
+ *		YearDraw
+ ***********************************************************************
+ * The background, the months (the superclass), then the selection (not
+ * when printing)
+ */
+@extern method YearClass, MSG_VIS_DRAW
+{
+    Rectangle r;
+
+    if (pself->YI_flags & YI_NEEDS_INIT)
+	return;
+    GrSaveState(gstate);
+    GrSetAreaColor(gstate, monthBGColor.CQ_info, monthBGColor.CQ_redOrIndex,
+		   monthBGColor.CQ_green, monthBGColor.CQ_blue);
+    GrSetLineColor(gstate, CF_INDEX, TEXT_COLOR, 0, 0);
+    GrSetTextColor(gstate, CF_INDEX, TEXT_COLOR, 0, 0);
+    VisGetBounds(oself, &r);
+    GrFillRect(gstate, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    @callsuper();
+
+    if (!(drawFlags & DF_PRINT)) {
+	pself = YearDeref(oself);
+	if (pself->YI_flags & YI_SEL_REGION)
+	    YearDrawSelection(oself, gstate,
+			      (pself->YI_flags & YI_OUT_OF_BOUNDS) ? 1 : 0);
+    }
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		YearDrawSelection
+ ***********************************************************************
+ * The part of the current (which 0) or the old (which 1) selection that
+ * is in the current year drawn inverted (gstate 0: a GState of its own)
+ */
+void
+YearDrawSelection(optr oself, GStateHandle gstate, word which)
+{
+    YearInstance *pself = YearDeref(oself);
+    word startYear, endYear, start, end;
+
+    if (which == 0) {
+	startYear = pself->YI_startYear;
+	endYear = pself->YI_endYear;
+	start = ((word) pself->YI_startMonth << 8) | pself->YI_startDay;
+	end = ((word) pself->YI_endMonth << 8) | pself->YI_endDay;
+    } else {
+	startYear = pself->YI_oldStartYear;
+	endYear = pself->YI_oldEndYear;
+	start = ((word) pself->YI_oldStartMonth << 8) | pself->YI_oldStartDay;
+	end = ((word) pself->YI_oldEndMonth << 8) | pself->YI_oldEndDay;
+    }
+    if ((sword) startYear > (sword) pself->YI_curYear)
+	return;
+    if (startYear != pself->YI_curYear)
+	start = JAN_1;
+    if ((sword) endYear < (sword) pself->YI_curYear)
+	return;
+    if (endYear != pself->YI_curYear)
+	end = DEC_31;
+    DrawSelection(oself, start, end, gstate);
+}
+
+/***********************************************************************
+ *		YearChangeMonthMap
+ ***********************************************************************
+ * Days with events added or removed: the process asked for the month
+ * maps of the month (year 0: of all months) if it is in the current year
+ */
+@extern method YearClass, MSG_YEAR_CHANGE_MONTH_MAP
+{
+    byte which = 0, m;
+    word curYear;
+
+    if (year != 0) {
+	if (year != pself->YI_curYear)
+	    return;
+	which = month;
+    }
+    curYear = pself->YI_curYear;
+    for (m = 1; m <= 12; m++) {
+	if (which == 0 || which == m)
+	    @send process::MSG_DB_GET_MONTH_MAP(curYear, m,
+				OptrToChunk(YearMonthObject(m)));
+    }
+}
+
+/***********************************************************************
+ *		YearChangeYear, YearChangeNow
+ ***********************************************************************
+ * The year value changed: the year is changed by a queued
+ * MSG_YEAR_CHANGE_NOW (once for several changes)
+ */
+@extern method YearClass, MSG_YEAR_CHANGE_YEAR
+{
+    (void) stateFlags;
+    pself->YI_changeYear = IntegerOf(value);
+    @send, forceQueue, checkDuplicate oself::MSG_YEAR_CHANGE_NOW();
+}
+
+@extern method YearClass, MSG_YEAR_CHANGE_NOW
+{
+    byte month = pself->YI_changeMonth;
+    word year = pself->YI_changeYear;
+
+    if (month == 0 && year == 0)
+	return;
+    pself->YI_changeMonth = 0;
+    pself->YI_changeYear = 0;
+    YearSetMonthAndYear(oself, year, month);
+}
+
+/***********************************************************************
+ *		YearSetMonthAndYear
+ ***********************************************************************
+ * The month and year shown (0: not changed): the month and year values
+ * show them, the months are set to the new year; a manual change moves
+ * the document to the month; the image is invalidated if needed
+ */
+void
+YearSetMonthAndYear(optr oself, word newYear, byte newMonth)
+{
+    YearInstance *pself = YearDeref(oself);
+
+    if (newMonth != 0 && newMonth != pself->YI_curMonth) {
+	pself->YI_flags |= YI_MANUAL_CHANGE;
+	pself->YI_curMonth = newMonth;
+	MonthNameDisplay(oself);
+	pself = YearDeref(oself);
+    }
+    if (newYear != 0 && newYear != pself->YI_curYear) {
+	pself->YI_curYear = newYear;
+	pself->YI_flags |= YI_IMAGE_INVALID;
+	YearNameDisplay(oself);
+	SetAllMonths(oself);
+	pself = YearDeref(oself);
+	pself->YI_flags &= ~YI_NEEDS_INIT;
+    }
+    if (pself->YI_flags & YI_MANUAL_CHANGE) {
+	Boolean moved = PositionYearDocument(oself);
+
+	pself = YearDeref(oself);
+	if (moved)
+	    pself->YI_flags |= YI_IMAGE_INVALID;
+    }
+    if (pself->YI_flags & YI_IMAGE_INVALID) {
+	pself->YI_flags &= ~(YI_IMAGE_INVALID | YI_MANUAL_CHANGE);
+	@call oself::MSG_VIS_MARK_INVALID(VOF_IMAGE_INVALID, VUM_NOW);
+    }
+}
+
+@extern method YearClass, MSG_YEAR_SET_MONTH_AND_YEAR
+{
+    (void) pself;
+    YearSetMonthAndYear(oself, year, month);
+}
+
+/***********************************************************************
+ *		SetAllMonths
+ ***********************************************************************
+ * The twelve months set to the current year and the font sizes
+ */
+static void
+SetAllMonths(optr oself)
+{
+    YearInstance *pself = YearDeref(oself);
+    word year = pself->YI_curYear;
+    byte dates = pself->YI_smallFontSize, title = pself->YI_largeFontSize;
+    byte m;
+
+    for (m = 1; m <= 12; m++)
+	@call YearMonthObject(m)::MSG_MONTH_SET_MONTH(year, m, title, dates);
+}
+
+/***********************************************************************
+ *		PositionYearDocument
+ ***********************************************************************
+ * The document moved so that the current month is visible (if it is
+ * not entirely in the view); TRUE if it was moved.  The month must be
+ * visually built and the month sizes correct.  (A current month 0, the
+ * asm's chunk before Month1, does not move anything.)
+ */
+Boolean
+PositionYearDocument(optr oself)
+{
+    YearInstance *pself;
+    VisInstance *vmonth;
+    optr month;
+    word x, y;
+    sword left, top;
+
+    GetYearViewOrigin(&x, &y);
+    pself = YearDeref(oself);
+    if (pself->YI_flags & YI_NEEDS_INIT)
+	return FALSE;
+    month = YearMonthObject(pself->YI_curMonth);
+    if (month == NullOptr || !VisCheckIfVisGrown(month))
+	return FALSE;
+    vmonth = ObjDerefVis(month);
+    if (!((sword) x > vmonth->VI_bounds.R_left ||
+	  (sword) y > vmonth->VI_bounds.R_top)) {
+	x = (word) (x + pself->YI_viewWidth);
+	y = (word) (y + pself->YI_viewHeight);
+	if (!((sword) x < vmonth->VI_bounds.R_right) &&
+	    (sword) y >= vmonth->VI_bounds.R_bottom)
+	    return FALSE;
+    }
+    left = vmonth->VI_bounds.R_left;
+    top = vmonth->VI_bounds.R_top;
+    @call YearView::MSG_GEN_VIEW_SET_ORIGIN((sdword) (word) top,
+					    (sdword) (word) left);
+    return TRUE;
+}
+
+/* GetYearViewOrigin: the view's origin (the low words) */
+static void
+GetYearViewOrigin(word *x, word *y)
+{
+    PointDWord origin;
+
+    @call YearView::MSG_GEN_VIEW_GET_ORIGIN(&origin);
+    *x = (word) origin.PD_x;
+    *y = (word) origin.PD_y;
+}
+
+/***********************************************************************
+ *		YearNameDisplay, MonthNameDisplay
+ ***********************************************************************
+ * The year and the month values show the current year and month
+ */
+static void
+YearNameDisplay(optr oself)
+{
+    @call YearValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+		YearDeref(oself)->YI_curYear, FALSE);
+}
+
+static void
+MonthNameDisplay(optr oself)
+{
+    @call MonthValueObject::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+		YearDeref(oself)->YI_curMonth, FALSE);
+}
+
+/***********************************************************************
+ *		YearCompleteSelection
+ ***********************************************************************
+ * The selected dates to the DayPlan: the start and end corrected (day 0
+ * or 63, before or after the month's days, become the 1st or the last
+ * day), a start after the end and no selection draw the old selection
+ * again
+ */
+@extern method YearClass, MSG_YEAR_COMPLETE_SELECTION
+{
+    word startYear, endYear;
+    byte startMonth, startDay, endMonth, endDay;
+
+    if (pself->YI_flags & YI_SEL_REGION) {
+	startDay = pself->YI_startDay;
+	startMonth = pself->YI_startMonth;
+	startYear = pself->YI_startYear;
+	endDay = pself->YI_endDay;
+	endMonth = pself->YI_endMonth;
+	endYear = pself->YI_endYear;
+
+	/* the start date */
+	if (startDay == 0) {
+	    startDay = 1;		/* the 1st of the month */
+	} else if (startDay == 63) {
+	    startDay = 1;		/* the 1st of the next month */
+	    startMonth++;
+	    if ((sbyte) startMonth > 12) {
+		startMonth = 1;
+		startYear++;
+	    }
+	}
+	/* the end date */
+	if (endDay == 0) {
+	    endMonth--;			/* the last of the month before */
+	    if ((sbyte) endMonth <= 0) {
+		endMonth = 12;
+		endYear--;
+	    }
+	    endDay = CalcDaysInMonth(endYear, endMonth);
+	} else if (endDay == 63) {
+	    endDay = CalcDaysInMonth(endYear, endMonth);
+	}
+
+	/* the end of one month to the beginning of the next */
+	if ((sword) startYear < (sword) endYear ||
+	    (startYear == endYear &&
+	     (sword) (((word) startMonth << 8) | startDay) <=
+	     (sword) (((word) endMonth << 8) | endDay))) {
+	    pself->YI_startDay = startDay;
+	    pself->YI_startMonth = startMonth;
+	    pself->YI_endDay = endDay;
+	    pself->YI_endMonth = endMonth;
+	    pself->YI_startYear = startYear;
+	    pself->YI_endYear = endYear;
+	    @send, forceQueue, checkDuplicate, replace
+		DayPlanObject::MSG_DP_SET_RANGE();
+	    return;
+	}
+    }
+    /* no region: the old selection again */
+    OldRangeToCurrent(YearDeref(oself));
+    YearDrawSelection(oself, 0, 0);
+}
+
+/***********************************************************************
+ *		YearSetSelection
+ ***********************************************************************
+ * The selected dates set (the old selection undrawn, kept as the old
+ * range), their month and year shown, then drawn
+ */
+@extern method YearClass, MSG_YEAR_SET_SELECTION
+{
+    if (pself->YI_flags & YI_SEL_REGION)
+	YearDrawSelection(oself, 0, 0);
+    pself = YearDeref(oself);
+    pself->YI_flags &= ~YI_SEL_REGION;
+    CurrentRangeToOld(pself);
+    pself->YI_endYear = range->RS_endYear;
+    pself->YI_endDay = range->RS_endDay;
+    pself->YI_endMonth = range->RS_endMonth;
+    pself->YI_startYear = range->RS_startYear;
+    pself->YI_startDay = range->RS_startDay;
+    pself->YI_startMonth = range->RS_startMonth;
+
+    pself->YI_flags |= YI_MANUAL_CHANGE;
+    YearSetMonthAndYear(oself, range->RS_startYear, range->RS_startMonth);
+    pself = YearDeref(oself);
+    pself->YI_flags |= YI_SEL_REGION;
+    pself->YI_flags &= ~YI_MANUAL_CHANGE;
+    YearDrawSelection(oself, 0, 0);
+}
+
+/***********************************************************************
+ *		YearGetSelection
+ ***********************************************************************
+ * The current or previous selection; the number of days in it
+ */
+@extern method YearClass, MSG_YEAR_GET_SELECTION
+{
+    (void) oself;
+#if ERROR_CHECK
+    if (type > YRT_PREVIOUS)
+	EC_ERROR(YEAR_ILLEGAL_YEAR_RANGE_TYPE);
+#endif
+    if (type == YRT_PREVIOUS) {
+	range->RS_startDay = pself->YI_oldStartDay;
+	range->RS_startMonth = pself->YI_oldStartMonth;
+	range->RS_startYear = pself->YI_oldStartYear;
+	range->RS_endDay = pself->YI_oldEndDay;
+	range->RS_endMonth = pself->YI_oldEndMonth;
+	range->RS_endYear = pself->YI_oldEndYear;
+    } else {
+	range->RS_startDay = pself->YI_startDay;
+	range->RS_startMonth = pself->YI_startMonth;
+	range->RS_startYear = pself->YI_startYear;
+	range->RS_endDay = pself->YI_endDay;
+	range->RS_endMonth = pself->YI_endMonth;
+	range->RS_endYear = pself->YI_endYear;
+    }
+    return CalcDaysInRange(range);
+}
+
+/***********************************************************************
+ *		YearSwitchToMonth
+ ***********************************************************************
+ * The month value: always shown again (the user may have scrolled the
+ * month away)
+ */
+@extern method YearClass, MSG_YEAR_SWITCH_TO_MONTH
+{
+    (void) stateFlags;
+    pself->YI_curMonth = 0;		/* force the change */
+    @call oself::MSG_YEAR_SET_MONTH_AND_YEAR(0, (byte) IntegerOf(value));
+}
+
+/***********************************************************************
+ *		YearGetMonthAndYear
+ ***********************************************************************
+ * SYNOPSIS:	Get the month & year that are currently displayed
+ * CALLED BY:	MSG_YEAR_GET_MONTH_AND_YEAR
+ * RETURN:	the year in the high word, the month in the low byte
+ ***********************************************************************/
+@extern method YearClass, MSG_YEAR_GET_MONTH_AND_YEAR
+{
+    return ((dword) pself->YI_curYear << 16) | pself->YI_curMonth;
+}

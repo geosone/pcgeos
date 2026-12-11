@@ -12249,6 +12249,72 @@ and `ansic` (the C string routines).
   year; the device list's category of `MVID` made from `SYSTEM\VIDEO`
   with `vidmem.geo` in it. `CONFIG_SHOT` takes a screenshot.
 
+## 13cc. Calendar (`Appl/Calendar`)
+
+Calendar (`geoplanner.app`, `geoplan.geo` in `WORLD`) in C beside the
+asm, one `.goc` per `.asm` that its module managers include in this
+build (geoplan.gp and local.mk: `NO_PEN_SUPPORT`, no ink).  No C file
+for the files whose code is all under switches the build leaves off:
+the mailbox and SMS files (`HANDLE_MAILBOX_MSG`), the Calendar API
+(`CALAPI`; `mainApi.goc` keeps the API messages' empty handlers), the
+main menu (`MAIN_MENU`), `dayplanUtils.asm`, the Holiday module
+(`PZ_PCGEOS`), the Week module and CDPlayer (no code in this build).
+`calendarInt.goh` has the model (constants, the classes with their
+messages in the asm's order and their instance data in the order uic
+-g writes it, the variables), `calendarProto.goh` the routines that
+cross files, `calendar32.gp` the parameters.  The module managers have
+the variables and the `@classdecl`s; the `@extern method` lists of a
+class are in the manager that declares it.
+
+- **UI**: `UI/uiManager.ui` through uic -g.  The prolog
+  (`calendarUIClasses.goh`) has the chunks uic does not write: the
+  three `EventTableHeader`s of the day plan and the search, and the
+  error table (`ErrorArray`: its `CustomDialogBoxFlags` records).
+  Omitted from the objects: a GenItemGroup attribute the asm put on
+  `MonthValueObject` (a GenValue; goc refuses it) and the alarm box's
+  layer ID (`UN_HPTR AlarmTemplate`, a handle), which `AlarmToScreen`
+  adds at run time.  The month's font is University (`Universi.fnt`).
+- **Documents**: a VM file of DB items, as DOS16's: the year map, the
+  day maps, the events, the repeat map and the repeating events, with
+  their DOS16 bytes (`CALENDAR_PACKED`, a `GEOS_DOS16_SIZE` check each:
+  `EventStruct` 28, `RepeatStruct` 22 ...).  A document of the 16-bit
+  Calendar opens, and the original shows the events the port wrote
+  (`Port32/tools/calref-cmp.sh`, `CALREF_DOC`).
+- **Messages**: register parameters became C parameters in the asm's
+  meaning (date words `(month << 8) | day`, times `(hour << 8) |
+  minute`, group and item words); a carry is a `Boolean`; two returned
+  registers a `dword` with the first in the high word
+  (`MSG_CALENDAR_UPDATE_EVENT`: 0 when no event was made, else
+  group:item; `MSG_YEAR_GET_MONTH_AND_YEAR`: the year high, the month
+  low).  A few results without asm names have structures
+  (`DayPlanInsertETEResult` ...).  `MSG_MONTH_DRAW_EVENTS` hands the
+  day plan its print range in a static (one print job at a time): the
+  asm queued a stack copy, a call from the UI thread would deadlock on
+  the print control.
+- **Changes against the asm** (comments at each): loops on a zero count
+  (`GetDaysEvents`, `BufferFreeMem`) ran 65536 times; DB items changed
+  without being dirtied (`MSG_DE_RETRIEVE_TEXT`, `RepeatInitFile`,
+  `RepeatStore`, `RepeatDelete`); a stale segment after `LMemReAlloc`
+  (`AddOverflowEvent`); reads past a table (`QuickAdd`, `DeleteHeader`,
+  `RemoveOverflowEvent`); `QuickGoto` wrote the date to the stack at an
+  offset of a handle; uninitialised make-rect-visible flags; leaked
+  blocks (the engine's state block, empty selections, empty repeat
+  texts); the snooze past 23:55 kept hour 24; `YearTrackScrolling`
+  cleared the month instead of the day; a selection from December to
+  January took the chunk after `Month12`; `DisplayErrorBox` returned
+  the message number when errors are off.  Kept for the original's
+  behaviour: `DayEventFupKbdChar` takes only key releases.
+- **Not ported (switches off)**: to-do list, ink, date on the title bar,
+  time display, RTCM alarms, GPC, holidays, event IDs, mailbox and SMS.
+- **Test**: `app.calendar` (`Port32/Tests/Appl/test_calendar.c`, the
+  driver `Geode/caltest.goc`): up with its document, the year on today,
+  the day plan; Edit > New Event, "Dentist" typed and written to the
+  database; saved, closed, opened again with the event; quit.
+  `app.calendar.doc16` the same on an empty document the 16-bit
+  Calendar wrote (`Data/schedule16.000`).  `Port32/tools/calref-cmp.sh`
+  shows the start beside the original's (the window is the same; the
+  title of the task bar and the desktop differ).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

@@ -1,0 +1,301 @@
+/*
+ * yearYearPrint.goc -- after yearYearPrint.asm: YearClass's printing of
+ * the graphic month (with the events in its dates if asked) or year
+ * (twelve months in the rows and columns that fit the page best, the
+ * year above them), drawn by the print month object (MonthPrintObj).
+ */
+@include "calendarInt.goh"
+
+@extern object MonthPrintObj;
+@extern object CalendarPrintOptions;
+@extern object DayPlanObject;
+
+/* the YearClass part of the year object */
+static YearInstance *
+YearDeref(optr year)
+{
+    return ObjDeref(year, word_offsetof(YearBase, Year_offset));
+}
+
+static Message YearPrintOneMonth(optr oself, GStateHandle gstate,
+				 word width, word height, MyPrintAttrs attrs,
+				 Boolean *noReply);
+static Message YearPrintOneYear(optr oself, GStateHandle gstate,
+				word width, word height, MyPrintAttrs attrs,
+				Boolean *noReply);
+
+/***********************************************************************
+ *		YearStartPrinting
+ ***********************************************************************
+ * The print options (font, output type, month and year) read, the
+ * print month set up (the year in its title for a month), the page's
+ * margins applied; the month or the year printed, then the page ended
+ * and the print control told (unless the DayPlan does that after the
+ * events)
+ */
+@extern method YearClass, MSG_PRINT_START_PRINTING
+{
+    MyPrintGetInfo info;
+    MonthInfoFlags clear, set;
+    Message reply;
+    Boolean noReply = FALSE;
+    Message (*print)(optr, GStateHandle, word, word, MyPrintAttrs,
+		     Boolean *);
+
+    @call CalendarPrintOptions::MSG_MY_PRINT_GET_INFO(&info);
+    pself = YearDeref(oself);
+    pself->YI_printYear = info.MPGI_year;
+    pself->YI_printMonth = info.MPGI_month;
+
+    /* a month or a year */
+    if ((info.MPGI_attrs & MPA_OUTPUT_TYPE) == 0) {
+	clear = 0;
+	set = MI_YEAR_TITLE;		/* the year in the title */
+	print = YearPrintOneMonth;
+    } else {
+	clear = MI_YEAR_TITLE;
+	set = 0;
+	print = YearPrintOneYear;
+    }
+    @call MonthPrintObj::MSG_MONTH_SET_FONT(info.MPGI_fontID);
+    GrSetFont(gstate, info.MPGI_fontID, (WWFixedAsDWord) 12 << 16);
+    @call MonthPrintObj::MSG_MONTH_SET_STATE(clear, set);
+
+    /* the initial translation */
+    GrApplyTranslation(gstate, (WWFixedAsDWord) printMarginLeft << 16,
+		       (WWFixedAsDWord) printMarginTop << 16);
+
+    reply = print(oself, gstate, printWidth, printHeight, info.MPGI_attrs,
+		  &noReply);
+    if (noReply)
+	return;
+    GrNewPage(gstate, PEC_FORM_FEED);
+    if (reply == MSG_PRINT_CONTROL_PRINTING_COMPLETED)
+	@call printCtrlOD::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+    else
+	@call printCtrlOD::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+}
+
+/***********************************************************************
+ *		DisplayTooSmallErrorMessage
+ ***********************************************************************
+ * The error that the month or year is too small for the page (queued
+ * to the process); returns MSG_PRINT_CONTROL_PRINTING_CANCELLED.  The
+ * asm left whatever its registers held as the string arguments; the
+ * message has none.
+ */
+static Message
+DisplayTooSmallErrorMessage(void)
+{
+    @send, forceQueue process::MSG_CALENDAR_DISPLAY_ERROR(
+		CAL_ERROR_YEAR_TOO_SMALL, NULL, NULL);
+    return MSG_PRINT_CONTROL_PRINTING_CANCELLED;
+}
+
+/***********************************************************************
+ *		YearPrintCalcTitleFontSize
+ ***********************************************************************
+ * The point size of the year's title: 3/64 of the height
+ */
+static word
+YearPrintCalcTitleFontSize(word height)
+{
+    height >>= 5;			/* divide by 32 */
+    return (word) (height + (height >> 1));
+}
+
+/***********************************************************************
+ *		YearPrintCalcFontSize
+ ***********************************************************************
+ * The font sizes of the printed months (YI_printFontSizes: the title's
+ * high, the dates' low) from the smaller side of a month (two inches
+ * less if it is not square and over six inches) in thirds of an inch:
+ * 1.5 x 1.5 => 9, 12; 2.5 x 2.5 => 12, 18; 3.5 => 15, 24.  TRUE if the
+ * month is smaller than MIN_PRINTABLE_DIMMENSION (the asm's carry).
+ * The asm compared 24 with half the remainder, so it always rounds up:
+ * kept (the sizes of the table above, and of the 16-bit build).
+ */
+#define MIN_PRINTABLE_DIMMENSION	90	/* 1.125 inches */
+
+static Boolean
+YearPrintCalcFontSize(YearInstance *pself)
+{
+    word width = pself->YI_printMonthWidth;
+    word height = pself->YI_printMonthHeight;
+    word side = width;
+    byte thirds;
+
+    if (width > height)
+	side = height;
+    if (width != height && (sword) side > 6 * 72)
+	side -= 2 * 72;
+    if ((sword) side < MIN_PRINTABLE_DIMMENSION)
+	return side < MIN_PRINTABLE_DIMMENSION;
+    thirds = (byte) (side / 24 + 1);
+    pself->YI_printFontSizes = ((word) (byte) (thirds * 2 + 2) << 8) |
+			       (byte) (thirds + 4);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		YearPrintOneMonthLow
+ ***********************************************************************
+ * One month (of YI_printYear) drawn by the month object at left, top in
+ * the size of a printed month
+ */
+static void
+YearPrintOneMonthLow(optr oself, optr month, GStateHandle gstate,
+		     byte monthNum, sword left, sword top)
+{
+    YearInstance *pself = YearDeref(oself);
+
+    @call month::MSG_MONTH_SET_MONTH(pself->YI_printYear, monthNum,
+				     (byte) (pself->YI_printFontSizes >> 8),
+				     (byte) pself->YI_printFontSizes);
+    @call month::MSG_VIS_POSITION_BRANCH(left, top);
+    pself = YearDeref(oself);
+    @call month::MSG_VIS_SET_SIZE(pself->YI_printMonthWidth,
+				  pself->YI_printMonthHeight);
+    /* the month recalculates its cached sizes */
+    @call month::MSG_MONTH_SET_STATE(0, MI_NEW_SIZE);
+    @call month::MSG_VIS_DRAW(DF_PRINT, gstate);
+}
+
+/***********************************************************************
+ *		YearPrintOneMonth
+ ***********************************************************************
+ * The month of the page's size, its events if MPA_INCLUDE_EVENTS (then
+ * the DayPlan ends the job: *noReply TRUE); returns the message for the
+ * print control
+ */
+static Message
+YearPrintOneMonth(optr oself, GStateHandle gstate, word width, word height,
+		  MyPrintAttrs attrs, Boolean *noReply)
+{
+    YearInstance *pself = YearDeref(oself);
+
+    pself->YI_printMonthWidth = width;
+    pself->YI_printMonthHeight = height;
+    if (YearPrintCalcFontSize(pself))
+	return DisplayTooSmallErrorMessage();
+
+    YearPrintOneMonthLow(oself, @MonthPrintObj, gstate,
+			 YearDeref(oself)->YI_printMonth, 0, 0);
+    if (attrs & MPA_INCLUDE_EVENTS) {
+	@call MonthPrintObj::MSG_MONTH_DRAW_EVENTS(gstate, @DayPlanObject);
+	*noReply = TRUE;		/* the DayPlan replies */
+    }
+    return MSG_PRINT_CONTROL_PRINTING_COMPLETED;
+}
+
+/***********************************************************************
+ *		YearPrintOneYearLow
+ ***********************************************************************
+ * The year centered at the top of the page, then the twelve months in
+ * rows of `columns', below it (the asm counted the rows down too,
+ * without using them)
+ */
+static void
+YearPrintOneYearLow(optr oself, GStateHandle gstate, byte columns,
+		    word width)
+{
+    YearInstance *pself = YearDeref(oself);
+    TCHAR buf[DATE_BUFFER_SIZE];
+    WWFixedAsDWord pointSize;
+    sword left, top;
+    byte month, column;
+
+    /* the year, centered */
+    CreateDateString(pself->YI_printYear, 1, 1, DTF_YEAR, buf);
+    GrDrawText(gstate,
+	       (sword) (width - GrTextWidth(gstate, buf, 0)) >> 1, 0,
+	       buf, 0);
+
+    /* the rest of the year below it */
+    (void) GrGetFont(gstate, &pointSize);
+    GrApplyTranslation(gstate, 0,
+		       (WWFixedAsDWord) IntegerOf(pointSize) << 16);
+
+    left = 0;
+    top = 0;
+    column = columns;
+    for (month = 1; ; ) {
+	YearPrintOneMonthLow(oself, @MonthPrintObj, gstate, month, left,
+			     top);
+	if (++month > 12)
+	    break;
+	pself = YearDeref(oself);
+	left = (sword) (left + pself->YI_printMonthWidth);
+	if (--column != 0)
+	    continue;
+	left = 0;			/* the next row */
+	top = (sword) (top + pself->YI_printMonthHeight);
+	column = columns;
+    }
+}
+
+/***********************************************************************
+ *		YearPrintOneYear
+ ***********************************************************************
+ * The year: its title's font, then the columns and rows of months by
+ * the page's width/height ratio (12x1, 6x2, 4x3, 3x4, 2x6 or 1x12) and
+ * the size of a month; returns the message for the print control
+ */
+#define DIMENSION_12x1	8		/* mid between 12 & 3 */
+#define DIMENSION_6x2	2		/* mid between 1.3333 & 3 */
+#define DIMENSION_4x3	1		/* mid between .75 & 1.3333 */
+#define DIMENSION_3x4	0x7000		/* mid between .125 & .75 */
+#define DIMENSION_2x6	0x1aaa		/* mid between .0833 & .125 */
+
+static Message
+YearPrintOneYear(optr oself, GStateHandle gstate, word width, word height,
+		 MyPrintAttrs attrs, Boolean *noReply)
+{
+    YearInstance *pself;
+    WWFixedAsDWord pointSize, ratio;
+    word titleSize, ratioInt, ratioFrac;
+    FontID font;
+    byte columns, rows;
+
+    (void) attrs;
+    (void) noReply;
+    titleSize = YearPrintCalcTitleFontSize(height);
+    font = GrGetFont(gstate, &pointSize);
+    GrSetFont(gstate, font, (WWFixedAsDWord) titleSize << 16);
+    height -= titleSize;			/* room for the title */
+
+    /* the geometry of the printout */
+    ratio = GrUDivWWFixed((WWFixedAsDWord) width << 16,
+			  (WWFixedAsDWord) height << 16);
+    ratioInt = IntegerOf(ratio);
+    ratioFrac = (word) ratio;
+    if (ratioInt >= DIMENSION_12x1) {
+	columns = 12;
+	rows = 1;
+    } else if (ratioInt >= DIMENSION_6x2) {
+	columns = 6;
+	rows = 2;
+    } else if (ratioInt >= DIMENSION_4x3) {
+	columns = 4;
+	rows = 3;
+    } else if (ratioFrac >= DIMENSION_3x4) {
+	columns = 3;
+	rows = 4;
+    } else if (ratioFrac >= DIMENSION_2x6) {
+	columns = 2;
+	rows = 6;
+    } else {
+	columns = 1;
+	rows = 12;
+    }
+
+    /* the size of each month */
+    pself = YearDeref(oself);
+    pself->YI_printMonthHeight = height / rows;
+    pself->YI_printMonthWidth = width / columns;
+
+    if (YearPrintCalcFontSize(pself))
+	return DisplayTooSmallErrorMessage();
+    YearPrintOneYearLow(oself, gstate, columns, width);
+    return MSG_PRINT_CONTROL_PRINTING_COMPLETED;
+}

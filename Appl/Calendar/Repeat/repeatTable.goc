@@ -1,0 +1,334 @@
+/*
+ * repeatTable.goc -- after Repeat/repeatTable.asm: the year tables of
+ * the repeating events (one lmem block a year: a word per month and day,
+ * DateToTablePos, holding a repeat ID or an overflow chunk or'ed with
+ * REPEAT_OVERFLOW; an overflow chunk is a size word, in bytes, then
+ * repeat IDs, 0 = free), generating them, and handing their events to
+ * the DayPlan and the search.
+ */
+@include "calendarInt.goh"
+
+/* the words of the year table block:chunk (the block locked) */
+static word *
+RepeatTableDeref(MemHandle block, ChunkHandle chunk)
+{
+    return (word *) LMemDerefHandles(block, chunk);
+}
+
+/* the first table position from pos with an event; YearMapSize if none
+ * (the asm's repz scasw) */
+static word
+RepeatTableScan(const word *table, word pos)
+{
+    while (pos < YearMapSize && table[pos / 2] == 0) {
+	pos += 2;
+    }
+    return pos;
+}
+
+/***********************************************************************
+ *		GetMonthMapRepeats
+ ***********************************************************************
+ * SYNOPSIS:	The MonthMap of the repeating events of the month.
+ * RETURN:	the MonthMap (bit n = day n)
+ ***********************************************************************/
+dword
+GetMonthMapRepeats(word year, byte month)
+{
+    MemHandle block;
+    dword map;
+
+    GenerateRepeat(year);			/* events for this year */
+    block = tableHandle;
+    MemLock(block);
+    map = CreateMonthMap(RepeatTableDeref(block, tableChunk), month);
+    MemUnlock(block);
+    return map;
+}
+
+/***********************************************************************
+ *		GetOverflowEvents
+ ***********************************************************************
+ * SYNOPSIS:	Load all the repeating events of an overflow chunk.
+ * RETURN:	TRUE if aborted
+ ***********************************************************************/
+static Boolean
+GetOverflowEvents(MemHandle block, ChunkHandle overflow, word pos,
+		  EventRangeStruct *range)
+{
+    word off, id;
+
+    for (off = 2; off < RepeatTableDeref(block, overflow)[0]; off += 2) {
+	id = RepeatTableDeref(block, overflow)[off / 2];
+	if (id != 0 && RepeatLoadEvent(pos, id, range)) {
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		GetRangeOfRepeats
+ ***********************************************************************
+ * SYNOPSIS:	Send the repeating events of the range (one year) to its
+ *		ERS_object with its ERS_message; ERS_nextOffset becomes
+ *		the position of the next day with an event if sooner.
+ * RETURN:	TRUE if aborted
+ ***********************************************************************/
+Boolean
+GetRangeOfRepeats(EventRangeStruct *range)
+{
+    MemHandle	block;
+    ChunkHandle	chunk;
+    word	pos, last, value;
+    Boolean	aborted = FALSE;
+
+    EC_ERROR_IF(range->ERS_startYear != range->ERS_endYear,
+		REPEAT_GET_EVENTS_DIFFERENT_YEARS);
+    GenerateRepeat(range->ERS_startYear);	/* generate the events */
+
+    /* Now send the repeat events to the DayPlan */
+    block = tableHandle;
+    chunk = tableChunk;
+    MemLock(block);
+    last = DateToTablePos(range->ERS_endMonth, range->ERS_endDay);
+    pos = DateToTablePos(range->ERS_startMonth, range->ERS_startDay);
+    pos = RepeatTableScan(RepeatTableDeref(block, chunk), pos);
+    while ((sword) pos <= (sword) last) {
+	value = RepeatTableDeref(block, chunk)[pos / 2];
+	EC_ERROR_IF(value == 0, GET_RANGE_OF_REPEATS_BAD_MAP_ITEM);
+	if (value & REPEAT_OVERFLOW) {
+	    aborted = GetOverflowEvents(block, value & ~REPEAT_OVERFLOW, pos,
+					range);
+	} else {
+	    aborted = RepeatLoadEvent(pos, value, range);
+	}
+	if (aborted) {
+	    break;
+	}
+	pos = RepeatTableScan(RepeatTableDeref(block, chunk), pos + 2);
+    }
+
+    if ((sword) pos < (sword) range->ERS_nextOffset) {
+	range->ERS_nextOffset = pos;		/* the next offset */
+    }
+    MemUnlock(block);
+    return aborted;
+}
+
+/***********************************************************************
+ *		GenerateRepeat
+ ***********************************************************************
+ * SYNOPSIS:	Generate all the repeating events of a year into its
+ *		table, unless the table has them already.
+ ***********************************************************************/
+void
+GenerateRepeat(word year)
+{
+    byte	*map;
+    word	size, off;
+    DBItem	item;
+
+    if (!EnterRepeat(year)) {
+	return;					/* events already generated */
+    }
+    map = GP_DBLock(repeatMapGroup, repeatMapItem);
+    size = ((RepeatMapHeader *) map)->RMH_size;
+    for (off = sizeof(RepeatMapHeader); off < size;
+	 off += sizeof(RepeatMapStruct)) {
+	item = ((RepeatMapStruct *) (map + off))->RMS_item;
+	if (item != 0) {
+	    GenerateParse(repeatMapGroup, item, year);
+	}
+    }
+    DBUnlock(map);
+}
+
+/***********************************************************************
+ *		RepeatInitTable
+ ***********************************************************************
+ * SYNOPSIS:	Make the locked block an lmem heap with an empty table
+ *		chunk, and unlock it.
+ * RETURN:	the table
+ ***********************************************************************/
+static optr
+RepeatInitTable(MemHandle block)
+{
+    ChunkHandle table;
+
+    LMemInitHeap(block, LMEM_TYPE_GENERAL, 0, sizeof(LMemBlockHeader), 10,
+		 YearMapSize + 30);
+    table = LMemAlloc(block, YearMapSize);
+    ClearSomeBytes(LMemDerefHandles(block, table), YearMapSize);
+    MemUnlock(block);
+    return ConstructOptr(block, table);
+}
+
+/***********************************************************************
+ *		CreateRepeatYearTable
+ ***********************************************************************
+ * SYNOPSIS:	Create a year table.
+ ***********************************************************************/
+optr
+CreateRepeatYearTable(void)
+{
+    return RepeatInitTable(MemAlloc(YearMapSize + 50, HF_SWAPABLE,
+				    HAF_LOCK | HAF_NO_ERR));
+}
+
+/***********************************************************************
+ *		ClearRepeatYearTable
+ ***********************************************************************
+ * SYNOPSIS:	Clear a year table (restart its heap).
+ ***********************************************************************/
+optr
+ClearRepeatYearTable(optr table)
+{
+    MemLock(OptrToHandle(table));
+    return RepeatInitTable(OptrToHandle(table));
+}
+
+/***********************************************************************
+ *		GenerateAddEvent
+ ***********************************************************************
+ * SYNOPSIS:	Add the repeating event at the month and day of the
+ *		current year table (or remove it: repeatGenProc).
+ ***********************************************************************/
+void
+GenerateAddEvent(const RepeatStruct *rs, byte month, byte day)
+{
+    MemHandle block = tableHandle;
+
+    MemLock(block);
+    repeatGenProc(block, tableChunk, DateToTablePos(month, day), rs->RES_ID);
+    MemUnlock(block);
+}
+
+/***********************************************************************
+ *		AddOverflowEvent
+ ***********************************************************************
+ * SYNOPSIS:	Add a repeat ID to an overflow chunk, in a free word or in
+ *		ten more bytes.  (The asm scanned the size word too: it is
+ *		never zero.)
+ ***********************************************************************/
+static void
+AddOverflowEvent(MemHandle block, ChunkHandle overflow, word repeatID)
+{
+    word *ov = RepeatTableDeref(block, overflow);
+    word size = ov[0], i;
+
+    for (i = 0; i < size / 2; i++) {
+	if (ov[i] == 0) {
+	    ov[i] = repeatID;			/* store the RepeatID */
+	    return;
+	}
+    }
+
+    /* Add some open space */
+    LMemReAllocHandles(block, overflow, size + 10);
+    ov = RepeatTableDeref(block, overflow);
+    ov[0] = size + 10;				/* store the new size */
+    ClearSomeBytes(ov + size / 2, 10);
+    ov[size / 2] = repeatID;
+}
+
+/***********************************************************************
+ *		AddNewEvent
+ ***********************************************************************
+ * SYNOPSIS:	Add the repeat ID at the table position: in the word if it
+ *		is free, else in the overflow chunk (made on the second
+ *		event of a day).
+ ***********************************************************************/
+void
+AddNewEvent(MemHandle block, ChunkHandle table, word pos, word repeatID)
+{
+    word	old = RepeatTableDeref(block, table)[pos / 2];
+    ChunkHandle	overflow;
+    word	*ov;
+
+    if (old == 0) {
+	RepeatTableDeref(block, table)[pos / 2] = repeatID; /* the first */
+	return;
+    }
+    if (old & REPEAT_OVERFLOW) {
+	AddOverflowEvent(block, old & ~REPEAT_OVERFLOW, repeatID);
+	return;
+    }
+
+    /* Must add a new overflow chunk */
+    overflow = LMemAlloc(block, 10);
+    RepeatTableDeref(block, table)[pos / 2] = overflow | REPEAT_OVERFLOW;
+    ov = RepeatTableDeref(block, overflow);
+    ClearSomeBytes(ov, 10);
+    ov[0] = 10;					/* its size */
+    ov[1] = old;				/* the old RepeatID */
+    ov[2] = repeatID;				/* the new RepeatID */
+}
+
+/***********************************************************************
+ *		RemoveOverflowEvent
+ ***********************************************************************
+ * SYNOPSIS:	Remove a repeat ID from an overflow chunk; free the chunk
+ *		if no ID is left.  (The asm scanned one word past the
+ *		chunk's IDs for the ID; fixed: the IDs only.)
+ * RETURN:	TRUE if the chunk was freed
+ ***********************************************************************/
+static Boolean
+RemoveOverflowEvent(MemHandle block, ChunkHandle overflow, word repeatID)
+{
+    word *ov = RepeatTableDeref(block, overflow);
+    word n = ov[0] / 2, i;
+
+    for (i = 1; i < n && ov[i] != repeatID; i++) {
+	;
+    }
+#if !_REPEAT_DATE_EXCEPTIONS
+    EC_ERROR_IF(i >= n, REMOVE_EVENT_REPEAT_ID_NOT_FOUND);
+#endif
+    if (i >= n) {
+	return FALSE;
+    }
+    ov[i] = 0;					/* remove the repeat ID */
+
+    /* Any events left in the table ?? */
+    for (i = 1; i < n; i++) {
+	if (ov[i] != 0) {
+	    return FALSE;
+	}
+    }
+    LMemFreeHandles(block, overflow);		/* nuke the useless chunk */
+    return TRUE;
+}
+
+/***********************************************************************
+ *		RemoveEvent
+ ***********************************************************************
+ * SYNOPSIS:	Remove the repeat ID from the table position.
+ ***********************************************************************/
+void
+RemoveEvent(MemHandle block, ChunkHandle table, word pos, word repeatID)
+{
+    word value = RepeatTableDeref(block, table)[pos / 2];
+
+    if (value & REPEAT_OVERFLOW) {
+	if (RemoveOverflowEvent(block, value & ~REPEAT_OVERFLOW, repeatID)) {
+	    RepeatTableDeref(block, table)[pos / 2] = 0;
+	}
+	return;
+    }
+#if !_REPEAT_DATE_EXCEPTIONS
+    EC_ERROR_IF(value != repeatID, REMOVE_EVENT_REPEAT_ID_NOT_FOUND);
+#endif
+    RepeatTableDeref(block, table)[pos / 2] = 0;
+}
+
+/***********************************************************************
+ *		DestroyRepeatYearTable
+ ***********************************************************************
+ * SYNOPSIS:	Destroy a year table.
+ ***********************************************************************/
+void
+DestroyRepeatYearTable(optr table)
+{
+    MemFree(OptrToHandle(table));
+}

@@ -1,0 +1,448 @@
+/*
+ * mainUndo.goc -- after mainUndo.asm: undo.  The changes that can be
+ * undone (an event deleted, a virgin event deleted, an event inserted,
+ * a state change, a text or a time change) are told to the process's
+ * undo (an undo chain with one UADT_FLAGS action: the UndoActionValue),
+ * with what the undo needs in undoWord1 .. undoWord4 and the undo
+ * buffer, a DB item of the file (the deleted event, or the old text)
+ * whose group:item the map item keeps (YMH_undoBufGr/It, and
+ * YMH_undoRmGroup: free its group with it).  MSG_META_UNDO
+ * (CalendarUndo) performs the action, which returns the action that
+ * undoes it (redo), or -1.
+ *
+ * The asm's GP_DBVerify calls (ERROR_CHECK) are dropped.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern chunk undoDeleteEventStr;
+@extern chunk undoInsertEventStr;
+@extern chunk undoRevertTextStr;
+@extern chunk undoRevertTimeStr;
+
+/* the asm's udata */
+static byte undoRemoveGroup;		/* TRUE or FALSE */
+static word undoBufferGroup;		/* buffer - group */
+static word undoBufferItem;		/* buffer - item */
+static word undoWord1;			/* check for specific usage */
+static word undoWord2;
+static word undoWord3;
+static word undoWord4;
+
+static void UndoNotifyAction(UndoActionValue action);
+
+/* a DayEvent (a chunk of the DayPlan's block) */
+#define DayEventOptr(chunk) \
+    ConstructOptr(OptrToHandle(@DayPlanObject), (ChunkHandle) (chunk))
+
+/***********************************************************************
+ *		The file
+ ***********************************************************************/
+
+/*
+ * UndoReset: the undo buffer of the map item read; nothing to undo
+ */
+void
+UndoReset(void)
+{
+    YearMapHeader *map = GP_DBLockMap();
+
+    undoRemoveGroup = map->YMH_undoRmGroup;
+    undoBufferGroup = map->YMH_undoBufGr;
+    undoBufferItem = map->YMH_undoBufIt;
+    DBUnlock(map);
+    UndoNotifyClear();
+}
+
+/*
+ * UndoWrite: the cached next alarm written back into the map item
+ */
+void
+UndoWrite(void)
+{
+    YearMapHeader *map = GP_DBLockMap();
+
+    map->YMH_nextAlarmGr = nextAlarmGroup;
+    map->YMH_nextAlarmIt = nextAlarmItem;
+    GP_DBDirtyUnlock(map);
+}
+
+/***********************************************************************
+ *		The notifications
+ ***********************************************************************/
+
+/*
+ * UndoNotifyClear: nothing to undo (unless undoing)
+ */
+void
+UndoNotifyClear(void)
+{
+    if (systemStatus & SF_IN_UNDO)
+	return;
+    @send process::MSG_GEN_PROCESS_UNDO_FLUSH_ACTIONS();
+}
+
+/*
+ * UndoUpdateMapBlock: the undo buffer's state into the map item
+ */
+static void
+UndoUpdateMapBlock(void)
+{
+    YearMapHeader *map = GP_DBLockMap();
+
+    map->YMH_undoRmGroup = undoRemoveGroup;
+    map->YMH_undoBufGr = undoBufferGroup;
+    map->YMH_undoBufIt = undoBufferItem;
+    GP_DBDirtyUnlock(map);
+}
+
+/*
+ * UndoNotifyDelete: the event group:item (removed from the database)
+ * is deleted: it becomes the undo buffer, the old buffer is freed (and
+ * its group, if that was to go)
+ */
+void
+UndoNotifyDelete(DBGroup group, DBItem item)
+{
+    DBGroup oldGroup;
+    DBItem oldItem;
+
+    UndoNotifyAction(UNDO_DELETE_EVENT);
+    oldGroup = undoBufferGroup;
+    oldItem = undoBufferItem;
+    undoBufferGroup = group;
+    undoBufferItem = item;
+    if (oldGroup) {
+	GP_DBFree(oldGroup, oldItem);
+	if (undoRemoveGroup == (byte) TRUE) {
+	    undoRemoveGroup = FALSE;
+	    GP_DBGroupFree(oldGroup);
+	}
+    }
+    UndoUpdateMapBlock();
+}
+
+/*
+ * UndoNotifyDeleteVirgin: a virgin event at the time is deleted
+ */
+void
+UndoNotifyDeleteVirgin(word hourMinute, word monthDay, word year)
+{
+    undoWord1 = hourMinute;
+    undoWord2 = monthDay;
+    undoWord3 = year;
+    UndoNotifyAction(UNDO_DELETE_VIRGIN);
+}
+
+/*
+ * UndoNotifyInsertEvent: an event is about to be inserted
+ */
+void
+UndoNotifyInsertEvent(void)
+{
+    UndoNotifyAction(UNDO_INSERT_EVENT);
+}
+
+/*
+ * UndoNotifyStateChange: the virgin or repeat event group:item of the
+ * DayEvent, at the time, becomes a normal event
+ */
+void
+UndoNotifyStateChange(ChunkHandle dayEvent, DBGroup group, DBItem item,
+		      word hourMinute)
+{
+    undoWord1 = group;
+    undoWord2 = item;
+    undoWord3 = dayEvent;
+    undoWord4 = hourMinute;
+    UndoNotifyAction(UNDO_STATE_CHANGE);
+}
+
+/*
+ * UndoGetBuffer: the undo buffer, allocated in the group if there is
+ * none
+ */
+static void
+UndoGetBuffer(DBGroup group)
+{
+    if (undoBufferGroup)
+	return;
+    undoBufferItem = GP_DBAlloc(group, sizeof(EventStruct));
+    undoBufferGroup = group;
+    UndoUpdateMapBlock();
+}
+
+/*
+ * UndoNotifyText: the text of the event group:item of the DayEvent
+ * changes.  A normal event's text is copied to the undo buffer
+ * (undoWord4: its size); nothing is told for a virgin (group 0) or a
+ * repeat event.  (The asm copied with the source locked across the
+ * buffer's re-allocation; the C locks the two after it.)
+ */
+void
+UndoNotifyText(DBGroup group, DBItem item, ChunkHandle dayEvent)
+{
+    EventStruct *event;
+    void *buffer;
+    word size;
+
+    undoWord1 = group;
+    undoWord2 = item;
+    undoWord3 = dayEvent;
+    if (group == 0 || (group & REPEAT_MASK))
+	return;
+
+    event = GP_DBLock(group, item);
+    size = event->ES_dataLength;	/* total size */
+    DBUnlock(event);
+    UndoGetBuffer(group);
+    undoWord4 = size;			/* store the text size */
+    GP_DBReAlloc(undoBufferGroup, undoBufferItem, size);
+    buffer = GP_DBLock(undoBufferGroup, undoBufferItem);
+    event = GP_DBLock(group, item);
+    memcpy(buffer, event->ES_data, size);
+    DBUnlock(buffer);
+    DBUnlock(event);
+    UndoNotifyAction(UNDO_REVERT_TEXT);
+}
+
+/*
+ * UndoNotifyTime: the time of the event group:item of the DayEvent
+ * changes.  A normal event's time goes to undoWord4; nothing is told
+ * for a virgin (group 0) or a repeat event.
+ */
+void
+UndoNotifyTime(DBGroup group, DBItem item, ChunkHandle dayEvent)
+{
+    EventStruct *event;
+
+    undoWord1 = group;
+    undoWord2 = item;
+    undoWord3 = dayEvent;
+    if (group == 0 || (group & REPEAT_MASK))
+	return;
+    event = GP_DBLock(group, item);
+    undoWord4 = ((word) event->ES_timeHour << 8) | event->ES_timeMinute;
+    DBUnlock(event);
+    UndoNotifyAction(UNDO_REVERT_TIME);
+}
+
+/*
+ * UndoNotifyGroupFree: the group (of the undo buffer) is no longer
+ * used: free it with the buffer
+ */
+void
+UndoNotifyGroupFree(DBGroup group)
+{
+    EC_ERROR_IF(group != undoBufferGroup, UNDO_NOTIFY_GROUP_FREE_BAD_GROUP);
+    (void) group;
+    undoRemoveGroup = (byte) TRUE;
+    UndoUpdateMapBlock();
+}
+
+/*
+ * UndoNotifyAction: an undo chain (titled by the action's string of
+ * DataBlock) with the action, unless undoing
+ */
+static void
+UndoNotifyAction(UndoActionValue action)
+{
+    static const optr undoStrings[] = {
+	@undoDeleteEventStr,		/* UNDO_DELETE_EVENT */
+	@undoDeleteEventStr,		/* UNDO_DELETE_VIRGIN */
+	@undoInsertEventStr,		/* UNDO_INSERT_EVENT */
+	@undoRevertTextStr,		/* UNDO_STATE_CHANGE */
+	@undoRevertTextStr,		/* UNDO_STATE_RESTORE */
+	@undoRevertTextStr,		/* UNDO_REVERT_TEXT */
+	@undoRevertTimeStr		/* UNDO_REVERT_TIME */
+    };
+    optr owner;
+    AddUndoActionStruct add;
+
+    if (systemStatus & SF_IN_UNDO)
+	return;
+    EC_ERROR_IF((action & 1) || action > UNDO_REVERT_TIME,
+		UNDO_NOTIFY_ACTION_BAD_UNDO_VALUE);
+
+    owner = ConstructOptr(GeodeGetProcessHandle(), 0);
+    @call process::MSG_GEN_PROCESS_UNDO_START_CHAIN(undoStrings[action / 2],
+						     owner);
+    memset(&add, 0, sizeof(add));
+    add.AUAS_data.UAS_dataType = UADT_FLAGS;
+    add.AUAS_data.UAS_data.UADU_flags.UADF_flags = action;
+    add.AUAS_output = owner;
+    add.AUAS_flags = 0;			/* no notification needed */
+    (void) @call process::MSG_GEN_PROCESS_UNDO_ADD_ACTION(&add);
+    @send process::MSG_GEN_PROCESS_UNDO_END_CHAIN(TRUE);
+}
+
+/***********************************************************************
+ *		The undo
+ ***********************************************************************/
+
+/*
+ * UndoActionDelete: the deleted event (the buffer) re-inserted, and
+ * loaded into the DayPlan
+ */
+static word
+UndoActionDelete(void)
+{
+    DBGroupAndItem gi = RecreateEvent(undoBufferGroup, undoBufferItem);
+
+    undoWord1 = DBGroupFromGroupAndItem(gi);
+    undoWord2 = DBItemFromGroupAndItem(gi);
+    (void) @call DayPlanObject::MSG_DP_LOAD_EVENT(undoWord1, undoWord2, 0);
+    return UNDO_INSERT_EVENT;
+}
+
+/*
+ * UndoActionDeleteVirgin: the virgin event made again
+ */
+static word
+UndoActionDeleteVirgin(void)
+{
+    ChunkHandle dayEvent;
+
+    (void) @call DayPlanObject::MSG_DP_NEW_EVENT(undoWord3, undoWord2,
+						  undoWord1, &dayEvent);
+    return UNDO_INSERT_EVENT;
+}
+
+/*
+ * UndoActionInsert: the inserted event deleted by the DayPlan
+ */
+static word
+UndoActionInsert(void)
+{
+    return @call DayPlanObject::MSG_DP_DELETE_EVENT();
+}
+
+/*
+ * UndoActionStateChange: the event the DayEvent became is updated and
+ * deleted, the DayEvent goes back to a virgin (undoWord1 0) or a repeat
+ * event, its time back to undoWord4 (the time it has now stored).  -1
+ * if the time was invalid (no redo).
+ */
+static word
+UndoActionStateChange(void)
+{
+    optr dayEvent = DayEventOptr(undoWord3);
+    Boolean badTime;
+    dword gi;
+
+    systemStatus &= ~SF_DISPLAY_ERRORS;
+    badTime = @call dayEvent::MSG_DE_UPDATE_TIME();
+    (void) @call dayEvent::MSG_DE_UPDATE(DBUF_IF_NECESSARY);
+
+    /* the current EventStruct out of the database */
+    gi = @call dayEvent::MSG_DE_GET_DATABASE();
+    (void) DeleteEvent(DBGroupFromGroupAndItem(gi),
+		       DBItemFromGroupAndItem(gi), (ChunkHandle) undoWord3);
+
+    @call dayEvent::MSG_DE_CHANGE_STATE(undoWord1, undoWord2,
+				undoWord1 ? DESC_NORMAL_TO_REPEAT :
+					    DESC_NORMAL_TO_VIRGIN);
+    undoWord4 = @call dayEvent::MSG_DE_REDISPLAY(undoWord4);
+
+    systemStatus |= SF_DISPLAY_ERRORS;
+    return badTime ? (word) -1 : UNDO_STATE_RESTORE;
+}
+
+/*
+ * UndoActionStateRestore: the event (the buffer) re-inserted, and the
+ * DayEvent a normal event of it again, its time back to undoWord4
+ */
+static word
+UndoActionStateRestore(void)
+{
+    optr dayEvent = DayEventOptr(undoWord3);
+    DBGroupAndItem gi = RecreateEvent(undoBufferGroup, undoBufferItem);
+    dword current;
+    word group = DBGroupFromGroupAndItem(gi);
+    word item = DBItemFromGroupAndItem(gi);
+
+    /* the DayEvent's virgin or repeat event is kept for the redo */
+    current = @call dayEvent::MSG_DE_GET_DATABASE();
+    undoWord1 = DBGroupFromGroupAndItem(current);
+    undoWord2 = DBItemFromGroupAndItem(current);
+    @call dayEvent::MSG_DE_CHANGE_STATE(group, item,
+					DESC_REPEAT_OR_VIRGIN_TO_NORMAL);
+    undoWord4 = @call dayEvent::MSG_DE_REDISPLAY(undoWord4);
+    return UNDO_STATE_CHANGE;
+}
+
+/*
+ * UndoActionRevertText: the buffer's text into the event, then the
+ * DayEvent's text into the buffer (undoWord4: its size) and shown.
+ * (The asm re-allocated the event with the buffer locked; the C locks
+ * the two after it.)
+ */
+static word
+UndoActionRevertText(void)
+{
+    word size = undoWord4;
+    EventStruct *event;
+    const void *buffer;
+
+    GP_DBReAlloc(undoWord1, undoWord2, size + sizeof(EventStruct));
+    buffer = GP_DBLock(undoBufferGroup, undoBufferItem);
+    event = GP_DBLock(undoWord1, undoWord2);
+    event->ES_dataLength = size;
+    memcpy(event->ES_data, buffer, size);
+    event->ES_data[size] = 0;		/* the NULL termination */
+    DBUnlock(event);
+    DBUnlock((void *) buffer);
+
+    undoWord4 = @call DayEventOptr(undoWord3)::MSG_DE_RETRIEVE_TEXT(
+					undoBufferGroup, undoBufferItem);
+    return UNDO_REVERT_TEXT;
+}
+
+/*
+ * UndoActionRevertTime: the DayEvent's time and undoWord4 swapped, the
+ * event's time in the database changed.  -1 if the DayEvent's time was
+ * invalid (no redo).
+ */
+static word
+UndoActionRevertTime(void)
+{
+    optr dayEvent = DayEventOptr(undoWord3);
+    Boolean badTime;
+    word hourMinute, old;
+
+    systemStatus &= ~SF_DISPLAY_ERRORS;
+    badTime = @call dayEvent::MSG_DE_PARSE_TIME(&hourMinute);
+    systemStatus |= SF_DISPLAY_ERRORS;
+
+    old = undoWord4;			/* swap the times */
+    undoWord4 = hourMinute;
+    @call dayEvent::MSG_DE_SET_TIME(old);
+    DBUpdateEventTime(undoWord1, undoWord2, old);
+    return badTime ? (word) -1 : UNDO_REVERT_TIME;
+}
+
+/*
+ * CalendarUndo (MSG_META_UNDO): the stored action performed, with undo
+ * notifications off; then the action that undoes it, if any
+ */
+@extern method GeoPlannerClass, MSG_META_UNDO
+{
+    word action = (word) undoData->UAS_data.UADU_flags.UADF_flags;
+    word next;
+
+    systemStatus |= SF_IN_UNDO;
+    EC_ERROR_IF((action & 1) || action > UNDO_REVERT_TIME,
+		UNDO_ACTION_BAD_UNDO_VALUE);
+    switch (action) {
+    case UNDO_DELETE_EVENT:	next = UndoActionDelete(); break;
+    case UNDO_DELETE_VIRGIN:	next = UndoActionDeleteVirgin(); break;
+    case UNDO_INSERT_EVENT:	next = UndoActionInsert(); break;
+    case UNDO_STATE_CHANGE:	next = UndoActionStateChange(); break;
+    case UNDO_STATE_RESTORE:	next = UndoActionStateRestore(); break;
+    case UNDO_REVERT_TEXT:	next = UndoActionRevertText(); break;
+    default:			next = UndoActionRevertTime(); break;
+    }
+    systemStatus &= ~SF_IN_UNDO;
+    if (next != (word) -1)
+	UndoNotifyAction(next);
+}

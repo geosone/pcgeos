@@ -1,0 +1,262 @@
+/*
+ * caltest.goc -- the driver of the app.calendar test
+ * (Port32/Tests/Appl/test_calendar.c): a process of its own that sends
+ * Calendar's objects (Appl/Calendar, the application of "[ui]
+ * execOnStartup") what the user would, as dextest.goc does GeoDex's.
+ * Calendar's objects are found by their resource and chunk
+ * (calendar32_res.h and calendar32_objs.h of its build directory).  The
+ * checks made here count in cltState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "calendarInt.goh"
+#include "calendar32_res.h"
+#include "calendar32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	CLTS_process;
+    word	CLTS_attached;
+    word	CLTS_checks, CLTS_fails, CLTS_failLine;
+    word	CLTS_failLines[32];
+    word	CLTS_vals[16];		/* of the last step, to print */
+    char	CLTS_text[64];		/* of the last step, to print */
+} CLTState;
+
+CLTState cltState;
+
+#define CHECK(c) \
+    do { cltState.CLTS_checks++; if (!(c)) { \
+	if (cltState.CLTS_fails < 32) \
+	    cltState.CLTS_failLines[cltState.CLTS_fails] = __LINE__; \
+	cltState.CLTS_fails++; \
+	if (!cltState.CLTS_failLine) cltState.CLTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(cltState.CLTS_vals[i] = (word) (v))
+
+@class CLTProcessClass, GenProcessClass;
+    @message void MSG_CLT_STEP(word step);
+@endc
+@classdecl CLTProcessClass, neverSaved;
+
+/* Calendar's geode */
+static GeodeHandle cal;
+
+/* an object of Calendar's by its name in its .ui files */
+#define CL(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(cal, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method CLTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    cltState.CLTS_process = GeodeGetProcessHandle();
+    cltState.CLTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the year object's current year and month */
+static void YearMonth(word *year, byte *month)
+{
+    YearInstance *yi;
+
+    ObjLockObjBlock(OptrToHandle(CL(YearObject)));
+    /* (YearClass is a master class: its own part) */
+    yi = ObjDeref(CL(YearObject), offsetof(YearBase, Year_offset));
+    *year = yi->YI_curYear;
+    *month = yi->YI_curMonth;
+    MemUnlock(OptrToHandle(CL(YearObject)));
+}
+
+/* Calendar's process */
+#define PROCESS		ConstructOptr(cal, 0)
+
+/* Calendar's queues worked off: its UI thread (the application object)
+ * and its process thread (the document group, the day plan) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call CL(Calendar)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call CL(CalendarDocumentGroup)::MSG_GEN_COUNT_CHILDREN();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call CL(CalendarDocumentGroup)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call CL(CalendarDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* the day plan's events: the number of them in the database (a group)
+ * and the text of the first in cltState.CLTS_text */
+static word Events(void)
+{
+    optr dp = CL(DayPlanObject);
+    DayPlanInstance *dpi;
+    EventTableHeader *eth;
+    EventTableEntry *ete;
+    word n = 0, off;
+    ChunkHandle first = 0;
+    MemHandle block = OptrToHandle(dp);
+
+    cltState.CLTS_text[0] = 0;
+    ObjLockObjBlock(block);
+    dpi = ObjDeref(dp, offsetof(DayPlanBase, DayPlan_offset));
+    eth = LMemDerefHandles(block, dpi->DPI_eventTable);
+    for (off = sizeof(EventTableHeader); off < eth->ETH_last;
+	 off += sizeof(EventTableEntry)) {
+	ete = (EventTableEntry *) ((byte *) eth + off);
+	if (ete->ETE_group) {
+	    if (!n)
+		first = ete->ETE_handle;
+	    n++;
+	}
+    }
+    if (first) {
+	DayEventInstance *dei = ObjDeref(ConstructOptr(block, first),
+				offsetof(DayEventBase, DayEvent_offset));
+	optr text = ConstructOptr(block, dei->DEI_textHandle);
+
+	MemUnlock(block);
+	(void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(cltState.CLTS_text);
+	return n;
+    }
+    MemUnlock(block);
+    return n;
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method CLTProcessClass, MSG_CLT_STEP
+{
+    word year;
+    byte month;
+
+    memset(cltState.CLTS_vals, 0, sizeof(cltState.CLTS_vals));
+    if (!cal)
+	cal = GeodeFind("geoplann", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen, a document open, the year on
+	 * today's month, the day plan */
+	VAL(0, Realized(CL(PlannerPrimary)));
+	VAL(1, @call CL(CalendarDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	YearMonth(&year, &month);
+	VAL(2, year);
+	VAL(3, month);
+	{
+	    TimerDateAndTime now;
+
+	    TimerGetDateAndTime(&now);
+	    VAL(5, now.TDAT_year);
+	    VAL(6, now.TDAT_month);
+	}
+	VAL(4, Realized(CL(DayPlanObject)));
+	break;
+    case 2:
+	/* Edit > New Event (Quick Add): an empty event, selected */
+	@send CL(DayPlanObject)::MSG_DP_QUICK_ADD();
+	break;
+    case 3: {
+	/* text typed into the new event: the event's text object, its
+	 * DayEvent told (as the text object does when the user types) */
+	ChunkHandle de;
+	optr text;
+	DayEventInstance *dei;
+
+	Sync();
+	de = @call CL(DayPlanObject)::MSG_DP_GET_SELECT();
+	VAL(0, de != 0);
+	if (!de)
+	    break;
+	ObjLockObjBlock(OptrToHandle(CL(DayPlanObject)));
+	dei = ObjDeref(ConstructOptr(OptrToHandle(CL(DayPlanObject)), de),
+		       offsetof(DayEventBase, DayEvent_offset));
+	text = ConstructOptr(OptrToHandle(CL(DayPlanObject)),
+			     dei->DEI_textHandle);
+	MemUnlock(OptrToHandle(CL(DayPlanObject)));
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR("Dentist", 0);
+	@call ConstructOptr(OptrToHandle(CL(DayPlanObject)), de)::
+				MSG_META_TEXT_USER_MODIFIED(text);
+	break;
+    }
+    case 4:
+	/* written to the database: one event of the day, its text */
+	(void) @call CL(DayPlanObject)::MSG_DP_UPDATE_ALL_EVENTS();
+	Sync();
+	VAL(0, Events());
+	break;
+    case 5: {
+	/* saved and closed: no document */
+	optr doc = Doc();
+
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE());
+	Sync();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(cltState.CLTS_vals[1] & GDA_DIRTY));
+	VAL(2, @call doc::MSG_GEN_DOCUMENT_CLOSE(0));
+	CHECK(cltState.CLTS_vals[2] == DQS_OK);
+	Sync();
+	VAL(3, @call CL(CalendarDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	break;
+    }
+    case 6: {
+	/* opened again: DOCUMENT\My Schedule */
+	DocumentCommonParams p;
+	optr doc;
+
+	memset(&p, 0, sizeof(p));
+	p.DCP_diskHandle = SP_DOCUMENT;
+	strcpy(p.DCP_name, "My Schedule");
+	doc = @call CL(CalendarDocumentGroup)::
+				MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	break;
+    }
+    case 7:
+	/* (polled) the event from the file: the day's one, its text */
+	VAL(0, @call CL(CalendarDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(1, Events());
+	break;
+    case 20:
+	/* quit (File > Exit) */
+	@send CL(Calendar)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void CLTStep(word step)
+{
+    @call ConstructOptr(cltState.CLTS_process, 0)::MSG_CLT_STEP(step);
+}

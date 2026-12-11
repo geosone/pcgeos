@@ -1,0 +1,239 @@
+/*
+ * mainGeometry.goc -- after mainGeometry.asm: the geometry of the two
+ * views (SizeControlClass: the calendar and the events side by side,
+ * sharing the width, or one of them), which view is shown and has the
+ * focus (ViewInfo), and the primary's visibility (CalendarPrimaryClass:
+ * SF_VISIBLE, the date set when it opens).
+ *
+ * Without pen support (NO_PEN_SUPPORT: _USE_INK off) there is no ink
+ * view: no C for SizeControlSetViewInk and the pen mode's ink setup;
+ * the time display (_DISPLAY_TIME) is off too.
+ */
+@include "calendarInt.goh"
+
+@extern object CalendarLeft;
+@extern object CalendarRight;
+@extern object EventView;
+@extern object YearView;
+@extern object DayPlanObject;
+@extern object YearObject;
+@extern object ViewViewList;
+
+#define SPACING_BETWEEN_VIEWS	3
+
+/* the sides of SizeControlRecalcSize that are usable */
+#define SCRS_LEFT		0x1
+#define SCRS_RIGHT		0x2
+
+/*
+ * SizeControlInit (MSG_SIZE_CONTROL_INIT): not in pen mode.  (With ink,
+ * the pen mode would set up the ink view.)
+ */
+@extern method SizeControlClass, MSG_SIZE_CONTROL_INIT
+{
+    (void) pself;
+    viewInfo &= ~VI_PEN_MODE;
+    (void) SysGetPenMode();		/* (no ink: nothing to do) */
+}
+
+/*
+ * CalendarPrimaryVisOpenAndClose (MSG_VIS_OPEN, MSG_VIS_CLOSE): the
+ * superclass; visible while open, and then the process told the date
+ * and time
+ */
+static void
+CalendarPrimaryVisible(Boolean open)
+{
+    TimerDateAndTime now;
+
+    systemStatus &= ~SF_VISIBLE;
+    if (!open)
+	return;
+    systemStatus |= SF_VISIBLE;
+    TimerGetDateAndTime(&now);
+    @send process::MSG_CALENDAR_SET_DATE(now.TDAT_year, now.TDAT_month,
+					 now.TDAT_day, now.TDAT_hours,
+					 now.TDAT_minutes);
+}
+
+@extern method CalendarPrimaryClass, MSG_VIS_OPEN
+{
+    (void) pself;
+    @callsuper();
+    CalendarPrimaryVisible(TRUE);
+}
+
+@extern method CalendarPrimaryClass, MSG_VIS_CLOSE
+{
+    (void) pself;
+    @callsuper();
+    CalendarPrimaryVisible(FALSE);
+}
+
+/*
+ * SizeControlRecalcSize (MSG_VIS_RECALC_SIZE): the usable views (its
+ * children, of its block) sized: with both, each of them half of a
+ * suggested width (less the spacing); the width the sum (and the
+ * spacing), the height the right one's, at least the height it was
+ * suggested (the left one's, if there is one)
+ */
+@extern method SizeControlClass, MSG_VIS_RECALC_SIZE
+{
+    GenInstance *gen;
+    word sides = 0;
+    word leftWidth = 0, rightWidth = 0;
+    word w = width, h = height;
+    SizeAsDWord size;
+
+    (void) pself;
+    gen = ObjDerefGen(@CalendarLeft);
+    if (gen->GI_states & GS_USABLE)
+	sides |= SCRS_LEFT;
+    gen = ObjDerefGen(@CalendarRight);
+    if (gen->GI_states & GS_USABLE)
+	sides |= SCRS_RIGHT;
+
+    if (!(w & RSA_CHOOSE_OWN_SIZE) && sides == (SCRS_LEFT | SCRS_RIGHT))
+	w = (word) ((sword) (w - SPACING_BETWEEN_VIEWS) >> 1);
+
+    if (sides & SCRS_LEFT) {
+	size = VisRecalcSizeAndInvalIfNeeded(@CalendarLeft, w, h);
+	VisSetSize(@CalendarLeft, DWORD_WIDTH(size), DWORD_HEIGHT(size));
+	leftWidth = DWORD_WIDTH(size);
+	h = DWORD_HEIGHT(size);
+    }
+    if (sides & SCRS_RIGHT) {
+	word suggested = h;
+
+	size = VisRecalcSizeAndInvalIfNeeded(@CalendarRight, w, h);
+	VisSetSize(@CalendarRight, DWORD_WIDTH(size), DWORD_HEIGHT(size));
+	rightWidth = DWORD_WIDTH(size);
+	h = DWORD_HEIGHT(size);
+	if (!(suggested & RSA_CHOOSE_OWN_SIZE) && h < suggested)
+	    h = suggested;
+    }
+    w = rightWidth + leftWidth;
+    if (sides == (SCRS_LEFT | SCRS_RIGHT))
+	w += SPACING_BETWEEN_VIEWS;
+    return MAKE_SIZE_DWORD(w, h);
+}
+
+/*
+ * SizeControlGetSpacing (MSG_VIS_COMP_GET_CHILD_SPACING): the spacing
+ * between the views; no wrapping
+ */
+@extern method SizeControlClass, MSG_VIS_COMP_GET_CHILD_SPACING
+{
+    (void) pself;
+    return MAKE_SPACING_DWORD(SPACING_BETWEEN_VIEWS, 0);
+}
+
+/*
+ * UpdateViewInfo: viewInfo with the bits outside keep (a mask) set to
+ * set; TRUE (the asm's carry) if it changed
+ */
+static Boolean
+UpdateViewInfo(ViewInfo keep, ViewInfo set)
+{
+    ViewInfo info = (viewInfo & keep) | set;
+    Boolean changed = (info != viewInfo);
+
+    viewInfo = info;
+    return changed;
+}
+
+/*
+ * ViewSwapUsable: one object (of the views' block) not usable, another
+ * usable (each may be none)
+ */
+static void
+ViewSwapUsable(optr notUsable, optr usable)
+{
+    if (notUsable)
+	@call notUsable::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    if (usable)
+	@call usable::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*
+ * ViewMakeVisible: the side of the ViewType usable, the other not (both
+ * usable with VI_BOTH)
+ */
+static void
+ViewMakeVisible(ViewInfo info)
+{
+    optr usable = @CalendarRight;
+    optr notUsable = @CalendarLeft;
+
+    if (info & VI_TYPE) {
+	usable = @CalendarLeft;
+	notUsable = @CalendarRight;
+    }
+    if (info & VI_BOTH)
+	notUsable = NullOptr;
+    ViewSwapUsable(notUsable, usable);
+}
+
+/*
+ * ViewGrabFocusAndTarget: the view of the ViewType gets the focus and
+ * the target; then the DayPlan selects its first event, or the Year
+ * takes the target
+ */
+static void
+ViewGrabFocusAndTarget(ViewInfo info)
+{
+    optr view;
+
+    /* the asm's viewList: EventView, YearView, (ink) YearView */
+    view = (info & (VI_TYPE | VI_INK)) ? @YearView : @EventView;
+    @call view::MSG_META_GRAB_FOCUS_EXCL();
+    @call view::MSG_META_GRAB_TARGET_EXCL();
+    if (view == @EventView)
+	@send DayPlanObject::MSG_DP_SELECT_FIRST();
+    else
+	@send, forceQueue YearObject::MSG_META_GRAB_TARGET_EXCL();
+}
+
+/*
+ * SizeControlSetViewType (MSG_SIZE_CONTROL_SET_VIEW_TYPE): the ViewType
+ * set; the views made visible if it changed; its view gets the focus
+ */
+@extern method SizeControlClass, MSG_SIZE_CONTROL_SET_VIEW_TYPE
+{
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    if (UpdateViewInfo(~VI_TYPE, (ViewInfo) selection))
+	ViewMakeVisible(viewInfo);
+    ViewGrabFocusAndTarget(viewInfo);
+}
+
+/*
+ * SizeControlSetViewBoth (MSG_SIZE_CONTROL_SET_VIEW_BOTH): VI_BOTH set;
+ * if it changed the views made visible (with both, as if the other
+ * ViewType were shown: both get usable)
+ */
+@extern method SizeControlClass, MSG_SIZE_CONTROL_SET_VIEW_BOTH
+{
+    ViewInfo info;
+
+    (void) pself;
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    if (!UpdateViewInfo(~VI_BOTH, (ViewInfo) selectedBooleans))
+	return;
+    info = viewInfo;
+    if (info & VI_BOTH)
+	info ^= VT_CALENDAR;
+    ViewMakeVisible(info);
+}
+
+/*
+ * UpdateViewType: the ViewType into viewInfo and the view list
+ */
+void
+UpdateViewType(ViewType type)
+{
+    viewInfo = (viewInfo & ~VI_TYPE) | (ViewInfo) type;
+    @send ViewViewList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(type, FALSE);
+}

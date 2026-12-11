@@ -1,0 +1,361 @@
+/*
+ * miscSearch.goc -- after Misc/miscSearch.asm: the search through the
+ * events (MSG_SEARCH from the search controller, CalendarSearch, to
+ * MySearchObject in DPResource, run by the process).
+ *
+ * The search goes day by day: the DayPlan loads a day's events, normal
+ * and repeating, into the search's event table (MSI_eventTable,
+ * MSG_DP_SEARCH_DAY), which also says the next day with any event, and
+ * MySearch goes through the table.  It starts on the first day of the
+ * event view and runs to one year past the last normal event; then it
+ * asks whether to wrap around from one year before the first one, up to
+ * the day it started.  searchInfo (miscManager.goc) holds the state:
+ * SI_RESET (start anew: set when the search text is edited, in the UI
+ * thread, and when a search ends), SI_WRAPPED, SI_MATCHED.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern object YearObject;
+@extern object CalendarSearch;
+
+/* the instance data of the MySearch object (MySearchClass is a master
+ * class of its own) */
+static MySearchInstance *
+MySearchDeref(optr obj)
+{
+    return ObjDeref(obj, offsetof(MySearchBase, MySearch_offset));
+}
+
+/***********************************************************************
+ *		CalendarSRCMetaTextUserModified
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_TEXT_USER_MODIFIED: the search text changed, so
+ *		the next search starts anew.
+ ***********************************************************************/
+@extern method CalendarSRCClass, MSG_META_TEXT_USER_MODIFIED
+{
+    (void) pself;
+    searchInfo |= SI_RESET;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MySearchDisplayMessage
+ ***********************************************************************
+ * SYNOPSIS:	Have the process display a Calendar error box (arg: its
+ *		string argument, or NULL).
+ * RETURN:	the InteractionCommand
+ ***********************************************************************/
+static word
+MySearchDisplayMessage(CalErrorValue error, const char *arg)
+{
+    optr dest = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    return @call dest::MSG_CALENDAR_DISPLAY_ERROR(error, arg, NULL);
+}
+
+/***********************************************************************
+ *		SearchInit
+ ***********************************************************************
+ * SYNOPSIS:	Start a search anew: from the first day of the event view,
+ *		between one year before the first and one year after the
+ *		last normal event (or the start day if there are none).
+ ***********************************************************************/
+static void
+SearchInit(optr oself)
+{
+    MySearchInstance	*pself = MySearchDeref(oself);
+    EventHandle		event;
+    RangeStruct		range;
+    word		year;
+    byte		month, day;
+
+    pself->MSI_eventOffset = sizeof(EventTableHeader);
+    pself->MSI_matchOffset = 0;
+    searchInfo &= ~(SI_WRAPPED | SI_MATCHED | SI_RESET);
+
+    /* Have the controller's text object clean, so we'll know if the
+     * user changes the search text */
+    event = @record VisTextClass::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    @call CalendarSearch::MSG_SRC_SEND_EVENT_TO_SEARCH_TEXT(event);
+
+    /* Force all the event data to be written back to the database */
+    (void) @call DayPlanObject::MSG_DP_UPDATE_ALL_EVENTS();
+
+    /* Get the current date from the DayPlan */
+    @call DayPlanObject::MSG_DP_GET_RANGE(&range);
+    pself = MySearchDeref(oself);
+    pself->MSI_startYear = range.RS_startYear;
+    pself->MSI_currentYear = range.RS_startYear;
+    pself->MSI_startMonthDay = (range.RS_startMonth << 8) |
+	range.RS_startDay;
+    pself->MSI_currentMonthDay = pself->MSI_startMonthDay;
+
+    /* The first & last dates of the normal events.  As we may have only
+     * repeating events, we always search at least one year from the
+     * current date. */
+    DatabaseGetFirstLastDate(FALSE, &year, &month, &day);
+    if (year != 0) {
+	pself->MSI_firstMonthDay = (month << 8) | day;
+    } else {
+	pself->MSI_firstMonthDay = pself->MSI_startMonthDay;
+	year = pself->MSI_startYear;
+    }
+    pself->MSI_firstYear = year - 1;		/* go to prior year */
+
+    DatabaseGetFirstLastDate(TRUE, &year, &month, &day);
+    if (year != 0) {
+	pself->MSI_lastMonthDay = (month << 8) | day;
+    } else {
+	pself->MSI_lastMonthDay = pself->MSI_startMonthDay;
+	year = pself->MSI_startYear;
+    }
+    pself->MSI_lastYear = year + 1;		/* go to next year */
+}
+
+/***********************************************************************
+ *		SearchLoadEvents
+ ***********************************************************************
+ * SYNOPSIS:	Have the DayPlan load the current day's events into the
+ *		event table; the next day with events becomes MSI_next*
+ *		(January 1 of the next year if none this year).
+ * RETURN:	the event table
+ ***********************************************************************/
+static EventTableHeader *
+SearchLoadEvents(optr oself)
+{
+    MySearchInstance	*pself = MySearchDeref(oself);
+    RangeStruct		range;
+    word		next;
+    byte		month, day;
+
+    pself->MSI_nextYear = pself->MSI_currentYear;
+    range.RS_startYear = range.RS_endYear = pself->MSI_currentYear;
+    range.RS_startMonth = range.RS_endMonth = pself->MSI_currentMonthDay >> 8;
+    range.RS_startDay = range.RS_endDay = pself->MSI_currentMonthDay & 0xff;
+    next = @call DayPlanObject::MSG_DP_SEARCH_DAY(&range,
+						  pself->MSI_eventTable);
+    TablePosToDateFar(next, &month, &day);
+
+    pself = MySearchDeref(oself);
+    pself->MSI_nextMonthDay = (month << 8) | day;
+    if (month >= 13) {				/* past the year table */
+	pself->MSI_nextMonthDay = JAN_1;
+	pself->MSI_nextYear++;
+    }
+    return LMemDerefHandles(OptrToHandle(oself), pself->MSI_eventTable);
+}
+
+/***********************************************************************
+ *		SearchSingleEvent
+ ***********************************************************************
+ * SYNOPSIS:	Search the text of an event (group, or'ed with
+ *		REPEAT_MASK for a repeating event, and item) from the
+ *		offset start for the search string.
+ * RETURN:	TRUE if found: *matchPos = its offset in the text,
+ *		*matchLen = the number of characters matched
+ ***********************************************************************/
+static Boolean
+SearchSingleEvent(MemHandle searchData, word start, word group, DBItem item,
+		  word *matchPos, word *matchLen)
+{
+    byte		*ev = GP_DBLock(group & ~REPEAT_MASK, item);
+    SearchReplaceStruct	*srs = MemDeref(searchData);
+    const char		*str, *match;
+    word		length;
+    Boolean		found = FALSE;
+
+    if (group & REPEAT_MASK) {			/* really a repeat event */
+	str = (const char *) ((RepeatStruct *) ev)->RES_data;
+	length = ((RepeatStruct *) ev)->RES_dataLength;
+    } else {
+	str = (const char *) ((EventStruct *) ev)->ES_data;
+	length = ((EventStruct *) ev)->ES_dataLength;
+    }
+
+    /* (skip an empty event and an ink event) */
+    if (length != 0 && length != INK_DATA_LENGTH) {
+	match = TextSearchInString(str, str + start, str + length - 1, length,
+				   (const char *) (srs + 1), 0,
+				   srs->params | SO_NO_WILDCARDS |
+				   SO_IGNORE_CASE | SO_PARTIAL_WORD,
+				   matchLen);
+	if (match != NULL) {
+	    *matchPos = match - str;
+	    found = TRUE;
+	}
+    }
+    DBUnlock(ev);				/* unlock the event */
+    return found;
+}
+
+/***********************************************************************
+ *		SearchSuccessful
+ ***********************************************************************
+ * SYNOPSIS:	A match: show its day in the year and the event view,
+ *		and select the matching text of the event.
+ ***********************************************************************/
+static void
+SearchSuccessful(optr oself, const EventTableEntry *ete, word matchLen)
+{
+    word			year = ete->ETE_year;
+    byte			month = ete->ETE_month, day = ete->ETE_day;
+    word			group = ete->ETE_group, item = ete->ETE_item;
+    RangeStruct			range;
+    DayPlanFindEventResult	found;
+    ForceSelectArgs		fsa;
+    MySearchInstance		*pself;
+
+    searchInfo |= SI_MATCHED;
+
+    /* Ensure all the events are visible */
+    @call DayPlanObject::MSG_DP_ENSURE_EVENTS_VISIBLE();
+
+    /* Bring up the day holding the matched event */
+    range.RS_startDay = range.RS_endDay = day;
+    range.RS_startMonth = range.RS_endMonth = month;
+    range.RS_startYear = range.RS_endYear = year;
+    @call YearObject::MSG_YEAR_SET_SELECTION(&range);
+    @call DayPlanObject::MSG_DP_SET_RANGE();
+
+    /* Find the selected event, and select the matching text.  (The asm
+     * sent MSG_DP_FORCE_SELECT with its ForceSelectArgs on the stack
+     * but without MF_STACK; its pointer is passed with a call.) */
+    if (@call DayPlanObject::MSG_DP_ETE_FIND_EVENT(group, item, &found)) {
+	pself = MySearchDeref(oself);
+	fsa.FSA_callBack = 0;			/* must zero this out */
+	fsa.FSA_message = MSG_DE_SELECT_TEXT;
+	fsa.FSA_dataCX = pself->MSI_matchOffset; /* start select */
+	fsa.FSA_dataDX = pself->MSI_matchOffset + matchLen; /* end select */
+	fsa.FSA_dataBP = 0;
+	@call DayPlanObject::MSG_DP_FORCE_SELECT(found.DPFER_offset, &fsa);
+    }
+}
+
+/***********************************************************************
+ *		SearchCurrentDay
+ ***********************************************************************
+ * SYNOPSIS:	Continue the search in the current day from where it last
+ *		left off.
+ * RETURN:	TRUE if a match was found
+ ***********************************************************************/
+static Boolean
+SearchCurrentDay(optr oself)
+{
+    EventTableHeader	*table = SearchLoadEvents(oself);
+    MySearchInstance	*pself = MySearchDeref(oself);
+    EventTableEntry	ete;
+    word		off, start, matchPos, matchLen;
+
+    off = pself->MSI_eventOffset;		/* our last offset */
+    pself->MSI_eventOffset = sizeof(EventTableHeader);	/* reset it */
+    for (; off < table->ETH_last; off += sizeof(EventTableEntry)) {
+	ete = *(EventTableEntry *) ((byte *) table + off);
+	start = pself->MSI_matchOffset;		/* offset to start search */
+	pself->MSI_matchOffset = 0;		/* reset match offset */
+	if (SearchSingleEvent(pself->MSI_searchData, start, ete.ETE_group,
+			      ete.ETE_item, &matchPos, &matchLen)) {
+	    /* A match! Store some important information */
+	    pself->MSI_eventOffset = off;	/* store the last event */
+	    pself->MSI_matchOffset = matchPos;	/* store the match offset */
+	    SearchSuccessful(oself, &ete, matchLen);
+	    pself = MySearchDeref(oself);
+	    pself->MSI_matchOffset++;		/* go to the next offset */
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SearchUpdateNext
+ ***********************************************************************
+ * SYNOPSIS:	Go to the next day to search; at the end of the data ask
+ *		whether to wrap around, at the start day after wrapping
+ *		end the search (telling the controller if nothing
+ *		matched).
+ * RETURN:	TRUE to stop searching
+ ***********************************************************************/
+static Boolean
+SearchUpdateNext(optr oself)
+{
+    MySearchInstance	*pself = MySearchDeref(oself);
+    word		nextMD = pself->MSI_nextMonthDay;
+    word		nextYear = pself->MSI_nextYear;
+    word		limitMD = pself->MSI_lastMonthDay;
+    word		limitYear = pself->MSI_lastYear;
+    SearchReplaceStruct	*srs;
+    optr		replyObj;
+    Message		replyMsg;
+    char		yearString[DATE_TIME_BUFFER_SIZE];
+
+    if (searchInfo & SI_WRAPPED) {
+	limitMD = pself->MSI_startMonthDay - 1;	/* not the first day */
+	limitYear = pself->MSI_startYear;
+    }
+    if ((sword) nextYear < (sword) limitYear ||
+	(nextYear == limitYear && (sword) nextMD <= (sword) limitMD)) {
+	goto setNext;
+    }
+
+    /* We're past the end of time: wrap, or truly done searching? */
+    if (!(searchInfo & SI_WRAPPED)) {
+	/* Ask the user if we should wrap around or not */
+	searchInfo |= SI_WRAPPED;
+	CreateDateString(pself->MSI_lastYear, 1, 1, DTF_YEAR, yearString);
+	if (MySearchDisplayMessage(CAL_ERROR_END_OF_DB, yearString) ==
+	    IC_YES) {
+	    pself = MySearchDeref(oself);
+	    nextMD = pself->MSI_firstMonthDay;
+	    nextYear = pself->MSI_firstYear;
+	    goto setNext;
+	}
+    } else if (searchInfo & SI_MATCHED) {
+	/* We're done searching, and at least one match was found */
+	(void) MySearchDisplayMessage(CAL_ERROR_SEARCH_DONE, NULL);
+    } else {
+	/* We're done searching, and we didn't match */
+	srs = MemLock(pself->MSI_searchData);
+	replyMsg = srs->replyMsg;
+	replyObj = srs->replyObject;
+	MemUnlock(pself->MSI_searchData);
+	@send replyObj::{MSG_META_DUMMY}replyMsg();
+    }
+    searchInfo |= SI_RESET;			/* reset search next time */
+    return TRUE;
+
+setNext:
+    pself->MSI_currentMonthDay = nextMD;
+    pself->MSI_currentYear = nextYear;
+    return FALSE;				/* keep searching */
+}
+
+/***********************************************************************
+ *		MySearchStartSearch
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SEARCH: search on from the current day (from the start
+ *		if reset) until a match or the end; free the
+ *		SearchReplaceStruct block.
+ ***********************************************************************/
+static void
+MySearchStartSearch(optr oself, MemHandle searchData)
+{
+    MemLock(searchData);			/* lock the search data */
+    MySearchDeref(oself)->MSI_searchData = searchData;
+    if (searchInfo & SI_RESET) {
+	SearchInit(oself);
+    }
+    while (!SearchCurrentDay(oself)) {		/* successful: done */
+	if (SearchUpdateNext(oself)) {		/* the end */
+	    break;
+	}
+    }
+    MemFree(MySearchDeref(oself)->MSI_searchData);
+}
+
+@extern method MySearchClass, MSG_SEARCH
+{
+    (void) pself;
+    MySearchStartSearch(oself, searchInfo);	/* (the message's block) */
+}

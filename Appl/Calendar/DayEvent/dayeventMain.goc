@@ -1,0 +1,1338 @@
+/*
+ * dayeventMain.goc -- after dayeventMain.asm: DayEventClass (one event of
+ * the day plan: an icon, a time text and an event text, MyTextClass
+ * objects that are its visual children) and MyTextClass.  Only the code
+ * of this build: no Responder, To Do, end times, memos, unique IDs or
+ * sent-to lists (their messages are not in calendarInt.goh).
+ *
+ * The DayEvents and the DayPlan are in the same block (DPResource or its
+ * duplicate): the asm addressed DayPlanObject in the DayEvent's own
+ * block, so does DayPlanOf().  The asm's DayEventCode and UndoActionCode
+ * routines are all here.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern object EditAlarm;
+
+/* the event's time and date as the asm's words */
+#define DE_TIME(de)	((word) (((de)->DEI_timeHour << 8) | \
+				 (de)->DEI_timeMinute))
+#define DE_DATE(de)	((word) (((de)->DEI_timeMonth << 8) | \
+				 (de)->DEI_timeDay))
+#define DE_ALARM_TIME(de) ((word) (((de)->DEI_alarmHour << 8) | \
+				   (de)->DEI_alarmMinute))
+#define DE_ALARM_DATE(de) ((word) (((de)->DEI_alarmMonth << 8) | \
+				   (de)->DEI_alarmDay))
+
+/* the DayPlan of the DayEvent's block */
+static optr
+DayPlanOf(optr dayEvent)
+{
+    return ConstructOptr(OptrToHandle(dayEvent),
+			 OptrToChunk(@DayPlanObject));
+}
+
+/* a chunk of the DayEvent's block (its text children) */
+static optr
+ChildOf(optr dayEvent, ChunkHandle chunk)
+{
+    return ConstructOptr(OptrToHandle(dayEvent), chunk);
+}
+
+static optr
+ProcessOptr(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+static void DayEventChangeState(optr oself, word group, word item,
+				DayEventStateChange change);
+static void DayEventRedrawIcon(optr oself);
+static void DayEventToggleAlarm(optr oself);
+
+/***********************************************************************
+ *		StuffTextUtility
+ ***********************************************************************
+ * The text (length 0: null-terminated) into the text object.
+ */
+static void
+StuffTextUtility(optr text, const char *str, word length)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(str, length);
+}
+
+/***********************************************************************
+ *		StuffTimeString
+ ***********************************************************************
+ * The event's time string into its time text object, which is returned
+ * (the asm's ds:*di).
+ */
+static optr
+StuffTimeString(optr oself)
+{
+    char buf[TIME_BUFFER_SIZE];
+    DayEventInstance *de = ObjDerefDayEvent(oself);
+    optr time = ChildOf(oself, de->DEI_timeHandle);
+
+    CreateTimeString(DE_TIME(de), buf);
+    StuffTextUtility(time, buf, 0);
+    return time;
+}
+
+/***********************************************************************
+ *		StuffTextString
+ ***********************************************************************
+ * The event's text (of the EventStruct, or the RepeatStruct, or none for
+ * a virgin event) into its event text object.
+ */
+static void
+StuffTextString(optr oself)
+{
+    DayEventInstance *de = ObjDerefDayEvent(oself);
+    optr text = ChildOf(oself, de->DEI_textHandle);
+    word group = de->DEI_DBgroup;
+    word item = de->DEI_DBitem;
+
+    if (de->DEI_actFlags & DE_VIRGIN) {
+	StuffTextUtility(text, "", 0);
+    } else if (de->DEI_stateFlags & EIF_REPEAT) {
+	RepeatStruct *rs = GP_DBLock(group & ~REPEAT_MASK, item);
+
+	StuffTextUtility(text, (const char *) rs->RES_data,
+			 rs->RES_dataLength);
+	DBUnlock(rs);
+    } else {
+	EventStruct *es = GP_DBLock(group, item);
+
+	StuffTextUtility(text, (const char *) es->ES_data,
+			 es->ES_dataLength);
+	DBUnlock(es);
+    }
+}
+
+/***********************************************************************
+ *		StuffHeaderString
+ ***********************************************************************
+ * A header event: the date (day of week, month day, year) in the time
+ * text object, the event text cleared.
+ */
+static void
+StuffHeaderString(optr oself, word year, word monthDay)
+{
+    char buf[DATE_BUFFER_SIZE];
+    DayEventInstance *de = ObjDerefDayEvent(oself);
+    ChunkHandle text = de->DEI_textHandle;
+    optr time = ChildOf(oself, de->DEI_timeHandle);
+
+    (void) CreateDateString(year, (byte) (monthDay >> 8), (byte) monthDay,
+			    (DateTimeFormat) (DTF_LONG_CONDENSED |
+					      USES_DAY_OF_WEEK), buf);
+    StuffTextUtility(time, buf, 0);
+    StuffTextUtility(ChildOf(oself, text), "", 0);
+}
+
+/***********************************************************************
+ *		CalculateAlarmTime
+ ***********************************************************************
+ * The alarm time of an event at *year/*monthDay/*hourMinute: the
+ * precede values (precedeMinute, precedeHour, precedeDay) before it.
+ * An event without a time (-1) has its alarm at midnight of its day.
+ */
+static void
+CalculateAlarmTime(word *year, word *monthDay, word *hourMinute)
+{
+    int minute, hour, days;
+    byte month, day;
+
+    if (*hourMinute == 0xffff) {
+	*hourMinute = 0;
+	return;
+    }
+    days = 0;
+    minute = (*hourMinute & 0xff) - precedeMinute;
+    hour = *hourMinute >> 8;
+    if (minute < 0) {
+	minute += 60;
+	if (--hour < 0) {
+	    hour += 24;
+	    days--;
+	}
+    }
+    hour -= precedeHour;
+    if (hour < 0) {
+	hour += 24;
+	days--;
+    }
+    *hourMinute = (word) (((hour & 0xff) << 8) | (minute & 0xff));
+    days -= precedeDay;
+    if (days == 0)
+	return;
+    month = (byte) (*monthDay >> 8);
+    day = (byte) *monthDay;
+    (void) CalcDateAltered(year, &month, &day, (sword) days);
+    *monthDay = (word) ((month << 8) | day);
+}
+
+/***********************************************************************
+ *		DayEventMarkInvalid
+ ***********************************************************************
+ * A text child's geometry invalid, its window not (so that it and its
+ * parent get a MSG_VIS_OPEN: the bit may be left from the DayEvent's
+ * last use), the VisTextStates clear/set; then invalid through the
+ * queue.
+ */
+static void
+DayEventMarkInvalid(optr text, byte stateClear, byte stateSet)
+{
+    VisTextInstance *vt = ObjDerefVis(text);
+
+    vt->VI_optFlags |= VOF_GEOMETRY_INVALID;
+    vt->VI_optFlags &= ~VOF_WINDOW_INVALID;
+    vt->VTI_state &= stateClear;
+    vt->VTI_state |= stateSet;
+    VisMarkInvalid(text, VOF_WINDOW_INVALID, VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/***********************************************************************
+ *		DayEventInvalidate
+ ***********************************************************************
+ * The text children after a (re)initialization: a header is neither
+ * editable nor selectable, its date underlined and left; an event's
+ * time is right-justified and filtered as a time.  A PrintEvent is not
+ * editable, its header bold too, the time right unless in a month's
+ * date (PEI_IN_DATE).
+ */
+#define EDITABLE_AND_SELECTABLE	(VTS_EDITABLE | VTS_SELECTABLE)
+
+static void
+DayEventInvalidate(optr oself)
+{
+    DayEventInstance *de = ObjDerefDayEvent(oself);
+    byte stateClear = (byte) ~EDITABLE_AND_SELECTABLE;
+    byte stateSet = 0;
+    word attrSet = VTDCA_UNDERLINE;
+    word attrClear = 0;
+    word just = J_LEFT << VTDPA_JUSTIFICATION_OFFSET;
+    word swap;
+    ChunkHandle time, text;
+    VisTextInstance *vt;
+
+    if (((MetaBase *) LMemDeref(oself))->MB_class ==
+	(ClassStruct *) &PrintEventClass) {
+	attrSet |= VTDCA_BOLD;
+	if (!(de->DEI_stateFlags & EIF_HEADER)) {
+	    swap = attrSet; attrSet = attrClear; attrClear = swap;
+	    if (!(((PrintEventInstance *) de)->PEI_printInfo &
+		  PEI_IN_DATE))
+		just = J_RIGHT << VTDPA_JUSTIFICATION_OFFSET;
+	}
+    } else if (!(de->DEI_stateFlags & EIF_HEADER)) {
+	swap = attrSet; attrSet = attrClear; attrClear = swap;
+	stateSet = EDITABLE_AND_SELECTABLE;
+	just = J_RIGHT << VTDPA_JUSTIFICATION_OFFSET;
+    }
+    time = de->DEI_timeHandle;
+    text = de->DEI_textHandle;
+    DayEventMarkInvalid(ChildOf(oself, text), stateClear, stateSet);
+    DayEventMarkInvalid(ChildOf(oself, time), stateClear, stateSet);
+
+    /* the time object's default attributes and filter */
+    vt = ObjDerefVis(ChildOf(oself, time));
+    vt->VTI_charAttrRuns &= ~attrClear;
+    vt->VTI_charAttrRuns |= attrSet;
+    vt->VTI_paraAttrRuns &= ~VTDPA_JUSTIFICATION;
+    vt->VTI_paraAttrRuns |= just;
+    vt->VTI_filters &= ~VTF_FILTER_CLASS;
+    if (just == (J_RIGHT << VTDPA_JUSTIFICATION_OFFSET))
+	vt->VTI_filters |= VTFC_TIME;
+}
+
+/***********************************************************************
+ *		MSG_DE_FREE_MEM
+ ***********************************************************************
+ * Both text children emptied (as little memory as possible).
+ */
+@extern method DayEventClass, MSG_DE_FREE_MEM
+{
+    ChunkHandle time = pself->DEI_timeHandle;
+    ChunkHandle text = pself->DEI_textHandle;
+
+    StuffTextUtility(ChildOf(oself, time), "", 0);
+    StuffTextUtility(ChildOf(oself, text), "", 0);
+}
+
+/***********************************************************************
+ *		MSG_DE_INIT
+ ***********************************************************************
+ * The DayEvent shows the EventStruct group:item.
+ */
+@extern method DayEventClass, MSG_DE_INIT
+{
+    EventStruct *es = GP_DBLock(group, item);
+
+    pself = ObjDerefDayEvent(oself);
+    pself->DEI_timeYear = es->ES_timeYear;
+    pself->DEI_timeDay = es->ES_timeDay;
+    pself->DEI_timeMonth = es->ES_timeMonth;
+    pself->DEI_timeMinute = es->ES_timeMinute;
+    pself->DEI_timeHour = es->ES_timeHour;
+    pself->DEI_alarmYear = es->ES_alarmYear;
+    pself->DEI_alarmDay = es->ES_alarmDay;
+    pself->DEI_alarmMonth = es->ES_alarmMonth;
+    pself->DEI_alarmMinute = es->ES_alarmMinute;
+    pself->DEI_alarmHour = es->ES_alarmHour;
+    pself->DEI_stateFlags = es->ES_flags;
+    pself->DEI_actFlags = 0;
+    pself->DEI_repeatID = es->ES_repeatID;
+    pself->DEI_DBitem = item;
+    pself->DEI_DBgroup = group;
+    DBUnlock(es);
+
+    DayEventInvalidate(oself);
+    (void) StuffTimeString(oself);
+    StuffTextString(oself);
+}
+
+/***********************************************************************
+ *		MSG_DE_INIT_VIRGIN
+ ***********************************************************************
+ * A new (virgin) event at the date and time; its alarm by the precede
+ * values.
+ */
+@extern method DayEventClass, MSG_DE_INIT_VIRGIN
+{
+    pself->DEI_timeYear = year;
+    pself->DEI_timeDay = (byte) monthDay;
+    pself->DEI_timeMonth = (byte) (monthDay >> 8);
+    pself->DEI_timeMinute = (byte) hourMinute;
+    pself->DEI_timeHour = (byte) (hourMinute >> 8);
+    pself->DEI_stateFlags = EIF_NORMAL;
+    pself->DEI_actFlags = DE_VIRGIN;
+    pself->DEI_repeatID = 0;
+    pself->DEI_DBgroup = 0;
+    pself->DEI_DBitem = 0;
+
+    CalculateAlarmTime(&year, &monthDay, &hourMinute);
+    pself->DEI_alarmYear = year;
+    pself->DEI_alarmDay = (byte) monthDay;
+    pself->DEI_alarmMonth = (byte) (monthDay >> 8);
+    pself->DEI_alarmMinute = (byte) hourMinute;
+    pself->DEI_alarmHour = (byte) (hourMinute >> 8);
+
+    DayEventInvalidate(oself);
+    (void) StuffTimeString(oself);
+    StuffTextString(oself);
+}
+
+/***********************************************************************
+ *		MSG_DE_INIT_HEADER
+ ***********************************************************************
+ * A header event (an empty day) of the date.
+ */
+@extern method DayEventClass, MSG_DE_INIT_HEADER
+{
+    pself->DEI_timeYear = year;
+    pself->DEI_timeDay = (byte) monthDay;
+    pself->DEI_timeMonth = (byte) (monthDay >> 8);
+    pself->DEI_timeMinute = 0;
+    pself->DEI_timeHour = 0;
+    pself->DEI_stateFlags = EIF_HEADER;
+    pself->DEI_actFlags = DE_VIRGIN;
+    pself->DEI_repeatID = 0;
+    pself->DEI_DBgroup = 0;
+    pself->DEI_DBitem = 0;
+    pself->DEI_alarmYear = 0;
+    pself->DEI_alarmDay = 0;
+    pself->DEI_alarmMonth = 0;
+    pself->DEI_alarmMinute = 0;
+    pself->DEI_alarmHour = 0;
+
+    DayEventInvalidate(oself);
+    StuffHeaderString(oself, year, monthDay);
+}
+
+/***********************************************************************
+ *		MSG_DE_INIT_REPEAT
+ ***********************************************************************
+ * A repeating event: the EventTableEntry at eteOffset of the table (a
+ * chunk of the DayEvent's block) has its RepeatStruct (group with
+ * REPEAT_MASK) and its date and time.
+ */
+@extern method DayEventClass, MSG_DE_INIT_REPEAT
+{
+    EventTableEntry *ete;
+    RepeatStruct *rs;
+    word group, item, year, monthDay, hourMinute;
+
+    ete = (EventTableEntry *) ((byte *) LMemDerefHandles(
+				OptrToHandle(oself), table) + eteOffset);
+    group = ete->ETE_group;
+    item = ete->ETE_item;
+    pself->DEI_DBgroup = group;
+    pself->DEI_DBitem = item;
+    rs = GP_DBLock(group & ~REPEAT_MASK, item);
+    pself->DEI_stateFlags = rs->RES_flags;
+    pself->DEI_actFlags = 0;
+    pself->DEI_repeatID = rs->RES_ID;
+    DBUnlock(rs);
+
+    year = ete->ETE_year;
+    monthDay = (word) ((ete->ETE_month << 8) | ete->ETE_day);
+    hourMinute = (word) ((ete->ETE_hour << 8) | ete->ETE_minute);
+    pself->DEI_timeYear = year;
+    pself->DEI_timeDay = ete->ETE_day;
+    pself->DEI_timeMonth = ete->ETE_month;
+    pself->DEI_timeMinute = ete->ETE_minute;
+    pself->DEI_timeHour = ete->ETE_hour;
+    CalculateAlarmTime(&year, &monthDay, &hourMinute);
+    pself->DEI_alarmYear = year;
+    pself->DEI_alarmDay = (byte) monthDay;
+    pself->DEI_alarmMonth = (byte) (monthDay >> 8);
+    pself->DEI_alarmMinute = (byte) hourMinute;
+    pself->DEI_alarmHour = (byte) (hourMinute >> 8);
+
+    DayEventInvalidate(oself);
+    (void) StuffTimeString(oself);
+    StuffTextString(oself);
+}
+
+/***********************************************************************
+ *		MSG_DE_SET_TIME
+ ***********************************************************************
+ * The event's time (no longer dirty): a new time sets the alarm by the
+ * precede values and notifies the DayPlan.  The time string restuffed
+ * and scrolled into view: the object is not targetable meanwhile, or
+ * the text object's TextCallShowSelection would not scroll (the asm's
+ * hack).
+ */
+@extern method DayEventClass, MSG_DE_SET_TIME
+{
+    word year, monthDay, alarmTime;
+    optr time;
+    VisTextInstance *vt;
+
+    pself->DEI_actFlags &= ~DE_TIME_DIRTY;
+    if (DE_TIME(pself) != hourMinute) {
+	pself->DEI_timeMinute = (byte) hourMinute;
+	pself->DEI_timeHour = (byte) (hourMinute >> 8);
+	monthDay = DE_DATE(pself);
+	year = pself->DEI_timeYear;
+	alarmTime = hourMinute;
+	CalculateAlarmTime(&year, &monthDay, &alarmTime);
+	@call oself::MSG_DE_SET_ALARM(year, monthDay, alarmTime);
+	@call DayPlanOf(oself)::MSG_DP_ETE_TIME_NOTIFY(hourMinute,
+						       OptrToChunk(oself));
+    }
+    time = StuffTimeString(oself);
+    vt = ObjDerefVis(time);
+    vt->VTI_state &= ~VTS_TARGETABLE;
+    @call time::MSG_VIS_TEXT_SELECT_START();
+    vt = ObjDerefVis(time);
+    vt->VTI_state |= VTS_TARGETABLE;
+}
+
+/***********************************************************************
+ *		MSG_DE_SET_DMY
+ ***********************************************************************
+ * A virgin DayEvent changes its date (and its alarm) without leaving the
+ * screen or being updated.
+ */
+@extern method DayEventClass, MSG_DE_SET_DMY
+{
+    word hourMinute;
+
+#if ERROR_CHECK
+    if (!(pself->DEI_actFlags & DE_VIRGIN))
+	EC_ERROR(DE_SET_DMY_NOT_VIRGIN);
+#endif
+    pself->DEI_timeYear = year;
+    pself->DEI_timeDay = (byte) monthDay;
+    pself->DEI_timeMonth = (byte) (monthDay >> 8);
+    hourMinute = DE_TIME(pself);
+    CalculateAlarmTime(&year, &monthDay, &hourMinute);
+    pself->DEI_alarmYear = year;
+    pself->DEI_alarmDay = (byte) monthDay;
+    pself->DEI_alarmMonth = (byte) (monthDay >> 8);
+    pself->DEI_alarmMinute = (byte) hourMinute;
+    pself->DEI_alarmHour = (byte) (hourMinute >> 8);
+}
+
+/***********************************************************************
+ *		MSG_DE_GET_TIME
+ ***********************************************************************/
+@extern method DayEventClass, MSG_DE_GET_TIME
+{
+    (void) oself;
+    time->DET_hourMinute = DE_TIME(pself);
+    time->DET_monthDay = DE_DATE(pself);
+    time->DET_year = pself->DEI_timeYear;
+}
+
+/***********************************************************************
+ *		MSG_DE_PARSE_TIME
+ ***********************************************************************
+ * The time of the time text (errors not displayed by StringToTime).
+ * An invalid time: the error box with the text and the old time, which
+ * is returned (TRUE: reverted).
+ */
+@extern method DayEventClass, MSG_DE_PARSE_TIME
+{
+    char buf[TIME_BUFFER_SIZE];
+    SystemFlags saved = systemStatus;
+    word oldTime = DE_TIME(pself);
+    optr time = ChildOf(oself, pself->DEI_timeHandle);
+    word newTime;
+    Boolean bad;
+    MemHandle block;
+
+    systemStatus &= ~SF_DISPLAY_ERRORS;
+    bad = StringToTime(time, FALSE, &newTime);
+    systemStatus = saved;
+    if (!bad) {
+	*hourMinute = newTime;
+	return FALSE;
+    }
+
+    CreateTimeString(oldTime, buf);
+    block = @call time::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    (void) @call ProcessOptr()::MSG_CALENDAR_DISPLAY_ERROR(
+				CAL_ERROR_TIME_REVERTED,
+				(const char *) MemLock(block), buf);
+    MemFree(block);
+    *hourMinute = oldTime;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_DE_UPDATE_TIME
+ ***********************************************************************
+ * A dirty time parsed and set (reset if invalid, after the warning);
+ * the database is not touched.  TRUE: the time was invalid.
+ */
+@extern method DayEventClass, MSG_DE_UPDATE_TIME
+{
+    word hourMinute;
+    Boolean bad;
+
+    if (!(pself->DEI_actFlags & DE_TIME_DIRTY))
+	return FALSE;
+    bad = @call oself::MSG_DE_PARSE_TIME(&hourMinute);
+    @call oself::MSG_DE_SET_TIME(hourMinute);
+    return bad;
+}
+
+/***********************************************************************
+ *		DESelectCommon
+ ***********************************************************************
+ * The range of the text object selected, and the target and focus to
+ * it.
+ */
+static void
+DESelectCommon(optr text, word start, word end)
+{
+    @call text::MSG_VIS_TEXT_SELECT_RANGE_SMALL(start, end);
+    @call text::MSG_META_GRAB_TARGET_EXCL();
+    @call text::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *		EnsureEventViewIsTarget
+ ***********************************************************************
+ * The GenView above the DayPlan (asked from the DayPlan, past its own
+ * class) gets the target, and the focus if grabFocus.  The asm's
+ * MSG_GEN_MAKE_TARGET and MSG_GEN_MAKE_FOCUS are the META grabs.
+ */
+static void
+EnsureEventViewIsTarget(optr oself, Boolean grabFocus)
+{
+    optr dayPlan = DayPlanOf(oself);
+    optr view;
+
+    view = @callsuper dayPlan::DayPlanClass::
+			MSG_VIS_VUP_FIND_OBJECT_OF_CLASS(&GenViewClass);
+    if (view == NullOptr)
+	return;
+    @call view::MSG_META_GRAB_TARGET_EXCL();
+    if (grabFocus)
+	@call view::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *		MSG_DE_SELECT_TIME
+ ***********************************************************************
+ * All of the time text selected, with the focus and the target (the
+ * view's too).
+ */
+@extern method DayEventClass, MSG_DE_SELECT_TIME
+{
+    ChunkHandle time = pself->DEI_timeHandle;
+
+    EnsureEventViewIsTarget(oself, TRUE);
+    DESelectCommon(ChildOf(oself, time), 0, TEXT_ADDRESS_PAST_END_LOW);
+}
+
+/***********************************************************************
+ *		MSG_DE_SELECT_TEXT
+ ***********************************************************************
+ * A range of the event text selected: our window and the view get the
+ * target (not the focus), then the text the target and the focus.
+ */
+@extern method DayEventClass, MSG_DE_SELECT_TEXT
+{
+    ChunkHandle text = pself->DEI_textHandle;
+    optr dayPlan = DayPlanOf(oself);
+    EventHandle ev;
+
+    ev = @record GenClass::MSG_META_GRAB_TARGET_EXCL();
+    @callsuper dayPlan::DayPlanClass::MSG_VIS_VUP_CALL_WIN_GROUP(ev);
+    EnsureEventViewIsTarget(oself, FALSE);
+    DESelectCommon(ChildOf(oself, text), start, end);
+}
+
+/***********************************************************************
+ *		MSG_DE_SET_ALARM
+ ***********************************************************************
+ * The alarm time.  A change goes to the database (MSG_DE_UPDATE), but
+ * not for a repeating or a virgin event (the change to a normal event,
+ * or an undo, does it).
+ */
+@extern method DayEventClass, MSG_DE_SET_ALARM
+{
+    if (pself->DEI_alarmYear == year && DE_ALARM_DATE(pself) == monthDay &&
+	DE_ALARM_TIME(pself) == hourMinute)
+	return;
+    pself->DEI_alarmYear = year;
+    pself->DEI_alarmDay = (byte) monthDay;
+    pself->DEI_alarmMonth = (byte) (monthDay >> 8);
+    pself->DEI_alarmMinute = (byte) hourMinute;
+    pself->DEI_alarmHour = (byte) (hourMinute >> 8);
+    if (pself->DEI_stateFlags & EIF_REPEAT)
+	return;
+    if (pself->DEI_actFlags & DE_VIRGIN)
+	return;
+    (void) @call oself::MSG_DE_UPDATE(DBUF_ALARM);
+}
+
+/***********************************************************************
+ *		DayEventUpdateIfNecessary
+ ***********************************************************************
+ * The time (child = the time text) or the event text written to the
+ * database if dirty; the dirty flag then cleared.
+ */
+static void
+DayEventUpdateIfNecessary(optr oself, ChunkHandle child)
+{
+    DayEventInstance *de = ObjDerefDayEvent(oself);
+    DataBaseUpdateFlags update = DBUF_TIME;
+    DayEventInfoFlags dirty = DE_TIME_DIRTY;
+
+    if (child != de->DEI_timeHandle) {
+	update = DBUF_EVENT;
+	dirty = DE_TEXT_DIRTY;
+    }
+    if (!(de->DEI_actFlags & dirty))
+	return;
+    /* (the asm returned on a carry, which MSG_DE_UPDATE never sets) */
+    (void) @call oself::MSG_DE_UPDATE(update);
+    de = ObjDerefDayEvent(oself);
+    de->DEI_actFlags &= ~dirty;
+}
+
+/***********************************************************************
+ *		MSG_META_TEXT_USER_MODIFIED
+ ***********************************************************************
+ * A text child was made dirty: the search reset, the undo told; a
+ * repeating or virgin event becomes a normal one, else any reminder of
+ * the event goes.  If we are not selected, the update is done now.
+ */
+@extern method DayEventClass, MSG_META_TEXT_USER_MODIFIED
+{
+    word group = pself->DEI_DBgroup;
+    word item = pself->DEI_DBitem;
+    ChunkHandle me = OptrToChunk(oself);
+    DayEventInstance *de;
+
+    searchInfo |= SI_RESET;
+    if (OptrToChunk(obj) == pself->DEI_textHandle) {
+	pself->DEI_actFlags |= DE_TEXT_DIRTY;
+	UndoNotifyText(group, item, me);
+    } else {
+	pself->DEI_actFlags |= DE_TIME_DIRTY;
+	UndoNotifyTime(group, item, me);
+    }
+
+    de = ObjDerefDayEvent(oself);
+    if ((de->DEI_stateFlags & EIF_REPEAT) || (de->DEI_actFlags & DE_VIRGIN)) {
+	UndoNotifyStateChange(me, group, item, DE_TIME(de));
+	(void) @call oself::MSG_DE_UPDATE(DBUF_NEW);
+    } else {
+	AlarmCheckActive(group, item);
+    }
+
+    de = ObjDerefDayEvent(oself);
+    if (!(de->DEI_actFlags & DE_SELECT)) {
+	/*
+	 * As the asm: the child compared with the time text is our own
+	 * chunk (bp = si), so only a dirty event text is written here.
+	 */
+	DayEventUpdateIfNecessary(oself, me);
+    }
+}
+
+/***********************************************************************
+ *		MSG_DE_SET_CLEAN
+ ***********************************************************************
+ * No dirty bits; the event text clean too.
+ */
+@extern method DayEventClass, MSG_DE_SET_CLEAN
+{
+    ChunkHandle text = pself->DEI_textHandle;
+
+    pself->DEI_actFlags &= ~(DE_TEXT_DIRTY | DE_TIME_DIRTY);
+    @call ChildOf(oself, text)::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+}
+
+/***********************************************************************
+ *		MSG_VIS_TEXT_HEIGHT_NOTIFY (MyTextClass)
+ ***********************************************************************
+ * The height of a text child changed: to the DayEvent (not for the
+ * DayPlan's size text object).
+ */
+@extern method MyTextClass, MSG_VIS_TEXT_HEIGHT_NOTIFY
+{
+    (void) pself;
+    if (OptrToChunk(oself) == SizeTextObject)
+	return;
+    @call @visParent::MSG_DE_HEIGHT_NOTIFY(OptrToChunk(oself), newHeight);
+}
+
+/***********************************************************************
+ *		MSG_DE_HEIGHT_NOTIFY
+ ***********************************************************************
+ * The event text's new height to the DayPlan, through the front of the
+ * queue (with our top).
+ */
+@extern method DayEventClass, MSG_DE_HEIGHT_NOTIFY
+{
+    word top;
+
+    if (text != pself->DEI_textHandle)
+	return;
+    top = (word) ((VisInstance *) ObjDerefVis(oself))->VI_bounds.R_top;
+    @send, forceQueue, insertAtFront DayPlanOf(oself)::
+		MSG_DP_ETE_HEIGHT_NOTIFY(top, height, OptrToChunk(oself));
+}
+
+/***********************************************************************
+ *		MSG_META_LOST_MOUSE_EXCL (MyTextClass)
+ ***********************************************************************
+ * No longer selecting text: after a bad date in one event, a press on
+ * another and an error box, the END_SELECT never comes.
+ */
+@extern method MyTextClass, MSG_META_LOST_MOUSE_EXCL
+{
+    VisTextInstance *vt;
+
+    (void) pself;
+    @callsuper();
+    vt = ObjDerefVis(oself);
+    vt->VTI_intSelFlags &= ~VTISF_DOING_SELECTION;
+}
+
+/***********************************************************************
+ *		MSG_META_LOST_TARGET_EXCL (MyTextClass)
+ ***********************************************************************
+ * Clean, and the DayEvent told (not for the size text object).
+ */
+@extern method MyTextClass, MSG_META_LOST_TARGET_EXCL
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    if (OptrToChunk(oself) == SizeTextObject)
+	return;
+    @call @visParent::MSG_DE_TEXT_LOST_TARGET(OptrToChunk(oself));
+}
+
+/***********************************************************************
+ *		MSG_META_GAINED_TARGET_EXCL (MyTextClass)
+ ***********************************************************************/
+@extern method MyTextClass, MSG_META_GAINED_TARGET_EXCL
+{
+    (void) pself;
+    @callsuper();
+    if (OptrToChunk(oself) == SizeTextObject)
+	return;
+    @call @visParent::MSG_DE_TEXT_GAINED_TARGET();
+}
+
+/***********************************************************************
+ *		DayEventTextGainedTarget
+ ***********************************************************************
+ * The DayPlan selects selected (0: nothing) unless we are selected
+ * already.
+ */
+static void
+DayEventTextGainedTarget(optr oself, ChunkHandle selected)
+{
+    if (ObjDerefDayEvent(oself)->DEI_actFlags & DE_SELECT)
+	return;
+    @call DayPlanOf(oself)::MSG_DP_SET_SELECT(selected);
+}
+
+/***********************************************************************
+ *		MSG_DE_TEXT_LOST_TARGET
+ ***********************************************************************
+ * The child lost the target: updated if dirty; if we are not selected,
+ * nothing is (the asm's fall-through into DayEventTextGainedTarget with
+ * no DayEvent).
+ */
+@extern method DayEventClass, MSG_DE_TEXT_LOST_TARGET
+{
+    (void) pself;
+    DayEventUpdateIfNecessary(oself, text);
+    DayEventTextGainedTarget(oself, 0);
+}
+
+/***********************************************************************
+ *		MSG_DE_TEXT_GAINED_TARGET
+ ***********************************************************************/
+@extern method DayEventClass, MSG_DE_TEXT_GAINED_TARGET
+{
+    (void) pself;
+    DayEventTextGainedTarget(oself, OptrToChunk(oself));
+}
+
+/***********************************************************************
+ *		DayEventProcessShortcut
+ ***********************************************************************
+ * The offset of the matching shortcut in dayEventShortcutTable (presses
+ * only), or -1: <Tab>, <Shift><Tab>, <Enter>, <Shift><Enter>; an odd
+ * entry goes backwards.
+ */
+static KeyboardShortcut dayEventShortcutTable[] = {
+    GOC_KeyboardShortcut(1, 0, 0, 0, CS_CONTROL & 0x0f, VC_TAB),
+    GOC_KeyboardShortcut(1, 0, 0, 1, CS_CONTROL & 0x0f, VC_TAB),
+    GOC_KeyboardShortcut(1, 0, 0, 0, CS_CONTROL & 0x0f, VC_ENTER),
+    GOC_KeyboardShortcut(1, 0, 0, 1, CS_CONTROL & 0x0f, VC_ENTER)
+};
+#define DAY_EVENT_NUM_SHORTCUTS \
+	(sizeof(dayEventShortcutTable) / sizeof(KeyboardShortcut))
+
+static word
+DayEventProcessShortcut(word character, word flags, word state)
+{
+    if (!(flags & (CF_FIRST_PRESS | CF_REPEAT_PRESS)))
+	return (word) -1;
+    return FlowCheckKbdShortcut(dayEventShortcutTable,
+				DAY_EVENT_NUM_SHORTCUTS, character, flags,
+				state);
+}
+
+/***********************************************************************
+ *		MSG_META_FUP_KBD_CHAR
+ ***********************************************************************
+ * <Ctrl> up and down select the previous and next event; the Tab and CR
+ * shortcuts are swallowed (MSG_META_TEXT_TAB_FILTERED has handled them,
+ * but the text object passes the character up too); the rest to the
+ * superclass.
+ *
+ * As the asm (and so the 16-bit Calendar): its "test dl, mask
+ * CF_RELEASE; jz done" takes only the releases and drops the presses
+ * without passing them on, against its own comment ("we only want to
+ * handle key presses, not key releases", a Responder fix).  Kept, for
+ * the original's behaviour.
+ */
+@extern method DayEventClass, MSG_META_FUP_KBD_CHAR
+{
+    (void) pself;
+    if (!(flags & CF_RELEASE))
+	return FALSE;
+    if (character == ((CS_CONTROL << 8) | VC_UP)) {
+	@call DayPlanOf(oself)::MSG_DP_SELECT_PREVIOUS();
+	return TRUE;
+    }
+    if (character == ((CS_CONTROL << 8) | VC_DOWN)) {
+	@call DayPlanOf(oself)::MSG_DP_SELECT_NEXT();
+	return TRUE;
+    }
+    if (DayEventProcessShortcut(character, flags, state) != (word) -1)
+	return TRUE;
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_META_TEXT_TAB_FILTERED, MSG_META_TEXT_CR_FILTERED
+ ***********************************************************************
+ * A Tab or CR (shifted: backwards) in a text child:
+ *	Tab:		time -> text, text -> next time, header -> next time
+ *	Shift-Tab:	text -> time, time -> previous text,
+ *			header -> previous text
+ */
+@extern method DayEventClass, MSG_META_TEXT_TAB_FILTERED,
+				MSG_META_TEXT_CR_FILTERED
+{
+    word off, end;
+    EventInfoFlags stateFlags;
+    ChunkHandle first, swap, other;
+    optr dayPlan = DayPlanOf(oself);
+    optr target = NullOptr;
+    Message msg;
+
+    off = DayEventProcessShortcut(character,
+		(word) ((params.MTFP_shiftState << 8) | params.MTFP_charFlags),
+		(word) ((params.MTFP_scanCode << 8) | params.MTFP_toggleState));
+    if (off == (word) -1)
+	return;
+
+    pself = ObjDerefDayEvent(oself);
+    stateFlags = pself->DEI_stateFlags;
+    first = pself->DEI_textHandle;
+    other = pself->DEI_timeHandle;
+    (void) @call dayPlan::MSG_META_GET_TARGET_EXCL(&target);
+#if ERROR_CHECK
+    if (OptrToHandle(target) != OptrToHandle(oself))
+	EC_ERROR(DE_MY_TEXT_OBJECT_MUST_BE_IN_SAME_BLOCK);
+#endif
+
+    if ((off / sizeof(KeyboardShortcut)) & 1) {
+	msg = MSG_DP_SELECT_PREVIOUS;
+	swap = first; first = other; other = swap;
+	end = TEXT_ADDRESS_PAST_END_LOW;
+    } else {
+	msg = MSG_DP_SELECT_NEXT;
+	end = 0;
+    }
+    if ((stateFlags & EIF_HEADER) || OptrToChunk(target) == first) {
+	/* the focus and target to the next (previous) event */
+	if (msg == MSG_DP_SELECT_NEXT)
+	    @call dayPlan::MSG_DP_SELECT_NEXT();
+	else
+	    @call dayPlan::MSG_DP_SELECT_PREVIOUS();
+	return;
+    }
+    /* to the other text object of this event */
+    DESelectCommon(ChildOf(oself, first), 0, end);
+}
+
+/***********************************************************************
+ *		MSG_DE_UPDATE
+ ***********************************************************************
+ * The database record of the event updated by the process
+ * (MSG_CALENDAR_UPDATE_EVENT with a copy of the instance data).  With
+ * DBUF_IF_NECESSARY only what is dirty is written (the time if both
+ * are, as the asm).  A virgin or repeating event becomes a normal one
+ * (the process created the EventStruct).  Returns 0 if something was
+ * updated, else nonzero (the asm left the message in ax).
+ */
+@extern method DayEventClass, MSG_DE_UPDATE
+{
+    DataBaseUpdateFlags update = flags;
+    DayEventInstance copy;
+    dword newEvent;
+
+    if (pself->DEI_stateFlags & EIF_HEADER)
+	return (word) message;
+    if (update & DBUF_IF_NECESSARY) {
+	if (pself->DEI_actFlags & DE_TEXT_DIRTY)
+	    update = DBUF_EVENT;
+	if (pself->DEI_actFlags & DE_TIME_DIRTY)
+	    update = DBUF_TIME;
+	if (update & DBUF_IF_NECESSARY)
+	    return (word) message;
+    }
+    if (update & DBUF_TIME)
+	(void) @call oself::MSG_DE_UPDATE_TIME();
+
+    copy = *ObjDerefDayEvent(oself);
+    /*
+     * The process returns the new EventStruct (group:item) where the
+     * asm set the carry (a virgin or repeating event now normal), else
+     * 0.
+     */
+    newEvent = @call ProcessOptr()::MSG_CALENDAR_UPDATE_EVENT(update, &copy);
+    if (newEvent != 0)
+	DayEventChangeState(oself, (word) (newEvent >> 16), (word) newEvent,
+			    DESC_REPEAT_OR_VIRGIN_TO_NORMAL);
+    if (update & DBUF_EVENT)
+	@call oself::MSG_DE_SET_CLEAN();
+    return 0;
+}
+
+/***********************************************************************
+ *		DayEventChangeState (MSG_DE_CHANGE_STATE)
+ ***********************************************************************
+ * The DayEvent's EventStruct (group:item) and state change:
+ *	NORMAL => VIRGIN, NORMAL => REPEAT, REPEAT or VIRGIN => NORMAL;
+ * the DayPlan told, the icon redrawn and the flags to the database.
+ */
+static void
+DayEventChangeState(optr oself, word group, word item,
+		    DayEventStateChange change)
+{
+    DayEventInstance *de = ObjDerefDayEvent(oself);
+
+    de->DEI_DBgroup = group;
+    de->DEI_DBitem = item;
+    if (change == DESC_REPEAT_OR_VIRGIN_TO_NORMAL) {
+	de->DEI_stateFlags &= ~EIF_REPEAT;
+	de->DEI_actFlags &= ~DE_VIRGIN;
+	de->DEI_stateFlags |= EIF_NORMAL;
+    } else if (change == DESC_NORMAL_TO_REPEAT) {
+	de->DEI_stateFlags &= ~EIF_NORMAL;
+	de->DEI_stateFlags |= EIF_REPEAT;
+	de->DEI_actFlags &= ~(DE_TEXT_DIRTY | DE_TIME_DIRTY);
+    } else {
+	de->DEI_actFlags |= DE_VIRGIN;
+	de->DEI_actFlags &= ~(DE_TEXT_DIRTY | DE_TIME_DIRTY);
+    }
+    @call DayPlanOf(oself)::MSG_DP_ETE_UPDATE(group, item,
+					      OptrToChunk(oself));
+    DayEventRedrawIcon(oself);
+    (void) @call oself::MSG_DE_UPDATE(DBUF_FLAGS);
+}
+
+@extern method DayEventClass, MSG_DE_CHANGE_STATE
+{
+    (void) pself;
+    DayEventChangeState(oself, group, item, change);
+}
+
+/***********************************************************************
+ *		DayEventSelectCommon
+ ***********************************************************************
+ * The select box drawn in the color (TEXT_COLOR: selected; the event
+ * background: deselected).  Returns MSG_GEN_SET_ENABLED if the event
+ * can be deleted with the "Delete Event" trigger (a normal event that
+ * is not virgin), else MSG_GEN_SET_NOT_ENABLED.
+ */
+static word
+DayEventSelectCommon(optr oself, ColorQuad color)
+{
+    DayEventInstance *de = ObjDerefDayEvent(oself);
+    word enable = MSG_GEN_SET_NOT_ENABLED;
+    GStateHandle gstate;
+
+    if ((de->DEI_stateFlags & EIF_NORMAL) &&
+	!(de->DEI_actFlags & DE_VIRGIN))
+	enable = MSG_GEN_SET_ENABLED;
+    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    GrSetLineColor(gstate, color.CQ_info, color.CQ_redOrIndex,
+		   color.CQ_green, color.CQ_blue);
+    @call oself::MSG_DE_DRAW_SELECT(gstate, 0);
+    GrDestroyState(gstate);
+    return enable;
+}
+
+/***********************************************************************
+ *		MSG_DE_SELECT, MSG_DE_DESELECT
+ ***********************************************************************
+ * Select or deselect this DayEvent (the box drawn or erased); the
+ * enable message of the Delete trigger returned.
+ */
+@extern method DayEventClass, MSG_DE_SELECT
+{
+    ColorQuad color = { TEXT_COLOR, CF_INDEX, 0, 0 };
+
+    pself->DEI_actFlags |= DE_SELECT;
+    return DayEventSelectCommon(oself, color);
+}
+
+@extern method DayEventClass, MSG_DE_DESELECT
+{
+    pself->DEI_actFlags &= ~DE_SELECT;
+    return DayEventSelectCommon(oself, eventBGColor);
+}
+
+/***********************************************************************
+ *		MSG_VIS_TEXT_SHOW_SELECTION (MyTextClass)
+ ***********************************************************************
+ * The selection made visible by the DayPlan (scrolling), if we are the
+ * target and not drag-selecting (the port window does that); through
+ * the queue, so that the DayPlan's height is updated after a text
+ * object's height changed.
+ */
+@extern method MyTextClass, MSG_VIS_TEXT_SHOW_SELECTION
+{
+    MakeRectVisibleParams p;
+
+    (void) flags;
+    if (!(pself->VTI_intSelFlags & VTISF_IS_TARGET))
+	return;
+    if (pself->VTI_intSelFlags & VTISF_DOING_DRAG_SELECTION)
+	return;
+    p.MRVP_bounds.RD_left = left;
+    p.MRVP_bounds.RD_top = top;
+    p.MRVP_bounds.RD_right = right;
+    p.MRVP_bounds.RD_bottom = bottom;
+    p.MRVP_xMargin = (word) xMargin;
+    p.MRVP_xFlags = xFlags;
+    p.MRVP_yMargin = (word) yMargin;
+    p.MRVP_yFlags = yFlags;
+    /* (the DayPlan's message must take the structure at ss:bp to be
+     * queued: see calendarInt.goh) */
+    @send, forceQueue DayPlanOf(oself)::MSG_DP_SCROLL_INTO_SUBVIEW(&p);
+}
+
+/***********************************************************************
+ *		MSG_VIS_TEXT_SHOW_POSITION (MyTextClass)
+ ***********************************************************************
+ * Not targetable while the superclass shows the position (else the time
+ * object may not be redrawn after a change of justification).
+ */
+@extern method MyTextClass, MSG_VIS_TEXT_SHOW_POSITION
+{
+    Boolean targetable = (pself->VTI_state & VTS_TARGETABLE) != 0;
+
+    (void) position;
+    pself->VTI_state &= ~VTS_TARGETABLE;
+    @callsuper();
+    if (targetable) {
+	pself = ObjDerefVis(oself);
+	pself->VTI_state |= VTS_TARGETABLE;
+    }
+}
+
+/***********************************************************************
+ *		MSG_VIS_TEXT_SCROLL_ONE_LINE (MyTextClass)
+ ***********************************************************************
+ * A one-line text object in a scrolling view: the text object sends
+ * this instead of MSG_VIS_TEXT_SHOW_SELECTION, so we send that to
+ * ourselves with our bounds (as the asm, zero-extended), then the
+ * superclass.
+ */
+@extern method MyTextClass, MSG_VIS_TEXT_SCROLL_ONE_LINE
+{
+    Rectangle b = pself->VI_bounds;
+
+    @call oself::MSG_VIS_TEXT_SHOW_SELECTION(0, 0, MRVM_50_PERCENT, 0,
+			MRVM_50_PERCENT,
+			(sdword) (word) b.R_bottom, (sdword) (word) b.R_right,
+			(sdword) (word) b.R_top, (sdword) (word) b.R_left);
+    @callsuper();
+    (void) position;
+}
+
+/***********************************************************************
+ *		MouseOverIcon
+ ***********************************************************************
+ * TRUE if the mouse (x, y) is over the bell's box (alarms on).  The icon
+ * is centered vertically by yIconOffset, so the test is not exact.
+ */
+static Boolean
+MouseOverIcon(optr oself, sword x, sword y)
+{
+    VisInstance *vis;
+    sword left, top;
+
+    if (!(features & CF_ALARMS))
+	return FALSE;
+    vis = ObjDerefVis(oself);
+    left = vis->VI_bounds.R_left;
+    top = (sword) (vis->VI_bounds.R_top + yIconOffset);
+    if (y < top || y >= top + ICON_HEIGHT)
+	return FALSE;
+    left += EVENT_LR_MARGIN;
+    if (left >= x || x >= left + ICON_WIDTH)
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_META_START_SELECT, MSG_META_START_FEATURES
+ ***********************************************************************
+ * A press on the bell: a repeating event becomes a real one, we take the
+ * gadget exclusive, the mouse, the focus and the target (FEATURES
+ * remembered); a virgin event ignores it.  Elsewhere the superclass.
+ * Selected by the DayPlan if the press was processed.
+ */
+@extern method DayEventClass, MSG_META_START_SELECT, MSG_META_START_FEATURES
+{
+    DayEventInstance *de;
+
+    (void) pself;
+    if (!MouseOverIcon(oself, xPosition, yPosition)) {
+	@callsuper();
+	if (retVal->flags != MRF_PROCESSED)
+	    return;
+    } else {
+	UndoNotifyClear();
+	de = ObjDerefDayEvent(oself);
+	if (de->DEI_actFlags & DE_VIRGIN) {
+	    retVal->flags = MRF_PROCESSED;
+	    return;
+	}
+	if (de->DEI_stateFlags & EIF_REPEAT) {
+	    (void) @call oself::MSG_DE_UPDATE(DBUF_NEW);
+	    de = ObjDerefDayEvent(oself);
+	}
+	if (de->DEI_actFlags & DE_GRAB) {
+	    retVal->flags = MRF_PROCESSED;
+	    return;
+	}
+	de->DEI_actFlags |= DE_GRAB;
+	if (inputState & (UIFA_FEATURES << 8))
+	    de->DEI_actFlags |= DE_FEATURES;
+	@call @visParent::MSG_VIS_TAKE_GADGET_EXCL(oself);
+	VisGrabMouse(oself);
+	MetaGrabFocusExclLow(oself);
+	MetaGrabTargetExclLow(oself);
+    }
+    de = ObjDerefDayEvent(oself);
+    if (!(de->DEI_actFlags & DE_SELECT))
+	@call DayPlanOf(oself)::MSG_DP_SET_SELECT(OptrToChunk(oself));
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_META_END_SELECT, MSG_META_END_FEATURES
+ ***********************************************************************
+ * The release of our press over the bell: SELECT toggles the alarm,
+ * FEATURES sends the EditAlarm trigger's action (the alarm dialog);
+ * elsewhere the superclass.  The gadget exclusive is released.
+ */
+@extern method DayEventClass, MSG_META_END_SELECT, MSG_META_END_FEATURES
+{
+    if (!(pself->DEI_actFlags & DE_GRAB)) {
+	retVal->flags = MRF_REPLAY;
+	return;
+    }
+    if (pself->DEI_actFlags & DE_FEATURES) {
+	if (inputState & (UIFA_FEATURES << 8)) {
+	    retVal->flags = MRF_REPLAY;
+	    return;
+	}
+    } else if (inputState & (UIFA_SELECT << 8)) {
+	retVal->flags = MRF_REPLAY;
+	return;
+    }
+
+    if (!MouseOverIcon(oself, xPosition, yPosition)) {
+	@callsuper();
+	return;
+    }
+    if (ObjDerefDayEvent(oself)->DEI_actFlags & DE_FEATURES) {
+	/* (the asm passed the low byte of the mouse's x as the double
+	 * press flag) */
+	@call EditAlarm::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    } else {
+	DayEventToggleAlarm(oself);
+    }
+    @call oself::MSG_VIS_LOST_GADGET_EXCL();
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_META_DRAG_SELECT
+ ***********************************************************************
+ * Buried while we have the grab (until a UI fix).
+ */
+@extern method DayEventClass, MSG_META_DRAG_SELECT
+{
+    if (pself->DEI_actFlags & DE_GRAB) {
+	retVal->flags = MRF_PROCESSED;
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_VIS_LOST_GADGET_EXCL
+ ***********************************************************************/
+@extern method DayEventClass, MSG_VIS_LOST_GADGET_EXCL
+{
+    pself->DEI_actFlags &= ~(DE_GRAB | DE_FEATURES);
+    VisReleaseMouse(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DayEventRedrawIcon
+ ***********************************************************************
+ * The icon redrawn (a draw of ourselves clipped to the icon).
+ */
+static void
+DayEventRedrawIcon(optr oself)
+{
+    GStateHandle gstate;
+    Rectangle r;
+
+    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    VisGetBounds(oself, &r);
+    r.R_left += EVENT_LR_MARGIN;
+    GrSetClipRect(gstate, PCT_REPLACE, r.R_left, (sword) (r.R_top + 1),
+		  (sword) (r.R_left + ICON_WIDTH - 1),
+		  (sword) (r.R_bottom - 1));
+    @call oself::MSG_VIS_DRAW(0, gstate);
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		DayEventToggleAlarm, DayEventUpdateAlarm
+ ***********************************************************************
+ * The alarm turned on or off; then (DayEventUpdateAlarm, also after the
+ * alarm dialog) the flags to the database and the icon redrawn.
+ */
+void
+DayEventUpdateAlarm(optr dayEvent)
+{
+    (void) @call dayEvent::MSG_DE_UPDATE(DBUF_FLAGS);
+    DayEventRedrawIcon(dayEvent);
+}
+
+static void
+DayEventToggleAlarm(optr oself)
+{
+    ObjDerefDayEvent(oself)->DEI_stateFlags ^= EIF_ALARM_ON;
+    DayEventUpdateAlarm(oself);
+}
+
+/***********************************************************************
+ *		MSG_DE_GET_DATABASE
+ ***********************************************************************
+ * The EventStruct (or RepeatStruct): group (high) : item (low).
+ */
+@extern method DayEventClass, MSG_DE_GET_DATABASE
+{
+    (void) oself;
+    return ((dword) pself->DEI_DBgroup << 16) | pself->DEI_DBitem;
+}
+
+/***********************************************************************
+ *		MSG_DE_RETRIEVE_TEXT
+ ***********************************************************************
+ * The event text (null-terminated) stored in the DB item group:item
+ * (resized); the text restuffed from the event.  Returns the length.
+ * The item is marked dirty (the asm only unlocked it after writing:
+ * its resize had dirtied the block).
+ */
+@extern method DayEventClass, MSG_DE_RETRIEVE_TEXT
+{
+    optr text = ChildOf(oself, pself->DEI_textHandle);
+    word length;
+    char *buf;
+
+    length = (word) @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    GP_DBReAlloc(group, item, (word) (length + 1));
+    buf = GP_DBLock(group, item);
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    GP_DBDirtyUnlock(buf);
+    StuffTextString(oself);
+    return length;
+}
+
+/***********************************************************************
+ *		MSG_DE_REDISPLAY
+ ***********************************************************************
+ * The time and the text shown again after a state change (undo); the
+ * old time returned.
+ */
+@extern method DayEventClass, MSG_DE_REDISPLAY
+{
+    word old = DE_TIME(pself);
+
+    @call oself::MSG_DE_SET_TIME(hourMinute);
+    StuffTextString(oself);
+    return old;
+}

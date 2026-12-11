@@ -118,3 +118,19 @@ if(TARGET geode_geodex)
   # the same from an empty document of the 16-bit GeoDex
   geos_add_test(app.geodex.doc16 test_geodex DISPLAY doc16)
 endif()
+# Calendar (Appl/Calendar) the same way, driven by caltest: up with its
+# document, the year on today and the day plan, an event typed and
+# written, saved, closed and opened again, quit
+if(TARGET geode_geoplan)
+  # an empty document of the 16-bit Calendar (app.calendar.doc16)
+  geos_test_embed(schedule16 ${CMAKE_CURRENT_SOURCE_DIR}/Data/schedule16.000
+                  schedule16_doc)
+  geos_test_program(test_calendar
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic config geoplan caltest compress
+                          berkeley university
+                          schedule16)
+  geos_add_test(app.calendar test_calendar DISPLAY)
+  # the same from an empty document of the 16-bit Calendar
+  geos_add_test(app.calendar.doc16 test_calendar DISPLAY doc16)
+endif()

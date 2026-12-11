@@ -1,0 +1,303 @@
+/*
+ * mainUtils.goc -- after mainUtils.asm: times and dates to strings and
+ * text objects (CreateTimeString, CreateDateString, TimeToTextObject,
+ * DateToTextObject, WriteLocalizedString), and text objects' times and
+ * dates parsed (ParseTime, ParseDate, StringToTime, StringToDate) with
+ * an error box that shows the format expected.  TimeToMoniker is
+ * _DISPLAY_TIME only, GetNum and GetTwoDigitNum were "if 0": no C.
+ * CheckValidDayMonth (ERROR_CHECK) is not kept: DateToTablePos's
+ * caller checks.
+ *
+ * A time is a word hours << 8 | minutes, -1 for no time; a month/day is
+ * month << 8 | day, -1 for no date (the asm's registers).
+ *
+ * MSG_VIS_TEXT_GET_ALL_BLOCK returns the block only in C (the asm had
+ * the length in ax too): the length is the string's.
+ */
+@include "calendarInt.goh"
+
+@extern chunk suntext;			/* a chunk of DataBlock */
+
+/***********************************************************************
+ *		To strings and text objects
+ ***********************************************************************/
+
+/*
+ * TimeToTextObject: the time (none for -1) as the text of the text
+ * object
+ */
+void
+TimeToTextObject(optr text, word hourMinute)
+{
+    char buf[DATE_TIME_BUFFER_SIZE];
+
+    CreateTimeString(hourMinute, buf);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/*
+ * DateToTextObject: the date (none for month/day -1) in the format
+ * (USES_DAY_OF_WEEK may be or-ed in) as the text of the text object
+ */
+void
+DateToTextObject(optr text, word year, byte month, byte day,
+		 DateTimeFormat format)
+{
+    char buf[DATE_TIME_BUFFER_SIZE];
+
+    (void) CreateDateString(year, month, day, format, buf);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/*
+ * CreateTimeString: the time as a string (DTF_HM) into buf; an empty
+ * string for no time (-1)
+ */
+void
+CreateTimeString(word hourMinute, TCHAR *buf)
+{
+    TimerDateAndTime t;
+
+    buf[0] = 0;
+    if (hourMinute == (word) -1)
+	return;
+    memset(&t, 0, sizeof(t));
+    t.TDAT_hours = hourMinute >> 8;
+    t.TDAT_minutes = hourMinute & 0xff;
+    (void) LocalFormatDateTime(buf, DTF_HM, &t);
+}
+
+/*
+ * CreateDateString: the date as a string into buf, in the format; with
+ * USES_DAY_OF_WEEK or-ed into the format the day of the week is
+ * calculated (else the format's low byte is passed as it, as the
+ * asm's cl; formats without it don't look at it).  An empty string for
+ * no date (month/day -1).  Returns the end of the string (its null).
+ */
+TCHAR *
+CreateDateString(word year, byte month, byte day, DateTimeFormat format,
+		 TCHAR *buf)
+{
+    TimerDateAndTime t;
+    word f = (word) format;
+
+    buf[0] = 0;
+    if ((((word) month << 8) | day) == (word) -1)
+	return buf;
+    memset(&t, 0, sizeof(t));
+    t.TDAT_dayOfWeek = (DayOfTheWeek) (f & 0xff);
+    if (f & USES_DAY_OF_WEEK)
+	t.TDAT_dayOfWeek = (DayOfTheWeek) CalcDayOfWeek(year, month, day);
+    t.TDAT_year = year;
+    t.TDAT_month = month;
+    t.TDAT_day = day;
+    return buf + LocalFormatDateTime(buf,
+			(DateTimeFormat) (f & ~USES_DAY_OF_WEEK), &t);
+}
+
+/*
+ * WriteLocalizedString: the string of the chunk of DataBlock into buf,
+ * followed by a space; returns the position after the space (the asm
+ * wrote no null)
+ */
+TCHAR *
+WriteLocalizedString(TCHAR *buf, ChunkHandle string)
+{
+    MemHandle block = OptrToHandle(@suntext);
+    const char *s;
+    word size;
+
+    MemLock(block);
+    s = LMemDerefHandles(block, string);
+    size = LMemGetChunkSizeHandles(block, string);
+    memcpy(buf, s, size - 1);		/* don't include the final null */
+    buf += size - 1;
+    *buf++ = ' ';
+    MemUnlock(block);
+    return buf;
+}
+
+/***********************************************************************
+ *		Parsing
+ ***********************************************************************/
+
+/* hours and minutes without AM or PM */
+static const char customTimeTokenStr[] = "|HH|:|mm|";
+
+/*
+ * SkipSpaces: the first character of the text (length characters) that
+ * is no space; NULL (the asm's carry) if there is none
+ */
+static const char *
+SkipSpaces(const char *text, word length)
+{
+    while (length--) {
+	if (*text != ' ')
+	    return text;
+	text++;
+    }
+    return NULL;
+}
+
+/*
+ * ParseTime: the time in the text block (length characters; the block
+ * is freed).  Accepted: blank (no time: -1), DTF_HM, DTF_H, and hours
+ * and minutes without the AM/PM postfix: then an hour before 7 is
+ * taken as PM.  TRUE (the asm's carry) if it is no time.
+ */
+Boolean
+ParseTime(MemHandle textBlock, word length, word *hourMinute)
+{
+    const char *text;
+    TimerDateAndTime t;
+    byte hours = 0xff, minutes = 0xff;	/* ch, dl: assume no time */
+    Boolean valid = TRUE;
+
+    text = SkipSpaces(MemLock(textBlock), length);
+    if (text) {
+	memset(&t, 0, sizeof(t));
+	if (LocalParseDateTime(text, DTF_HM, &t)) {
+	    hours = t.TDAT_hours;
+	    minutes = t.TDAT_minutes;
+	} else if (LocalParseDateTime(text, DTF_H, &t)) {
+	    hours = t.TDAT_hours;
+	    minutes = 0;		/* no minutes, obviously */
+	} else if (LocalCustomParseDateTime(text, customTimeTokenStr, &t)
+		   == 0xffff) {
+	    /*
+	     * the user failed to append the postfix (AM or PM): an
+	     * intelligent choice as to what side of noon the event
+	     * falls, based upon the hour
+	     */
+	    hours = t.TDAT_hours;
+	    minutes = t.TDAT_minutes;
+	    if (hours < 7)		/* cmp ch, 7; cmc: 7 or more stays */
+		hours += 12;		/* go to PM */
+	} else {
+	    /* failed (the minutes the DTF_H attempt cleared) */
+	    hours = t.TDAT_hours;
+	    minutes = 0;
+	    valid = FALSE;
+	}
+    }
+    MemFree(textBlock);
+    *hourMinute = ((word) hours << 8) | minutes;
+    return (Boolean) !valid;
+}
+
+/*
+ * ParseDate: the date in the text block (length characters; the block
+ * is freed), DTF_SHORT or DTF_ZERO_PADDED_SHORT, its day valid in its
+ * month.  TRUE (the asm's carry) if it is no valid date.
+ */
+static Boolean
+ParseDate(MemHandle textBlock, word length, word *year, byte *month,
+	  byte *day)
+{
+    TimerDateAndTime t;
+    Boolean valid = FALSE;
+
+    if (length) {
+	const char *text = MemLock(textBlock);
+
+	memset(&t, 0, sizeof(t));
+	if (LocalParseDateTime(text, DTF_SHORT, &t) ||
+	    LocalParseDateTime(text, DTF_ZERO_PADDED_SHORT, &t)) {
+	    *year = t.TDAT_year;
+	    *month = (byte) t.TDAT_month;
+	    *day = (byte) t.TDAT_day;
+	    valid = (Boolean) (*day < (byte) (CalcDaysInMonth(*year, *month)
+					      + 1));
+	}
+    }
+    MemFree(textBlock);
+    return (Boolean) !valid;
+}
+
+/*
+ * StringToCommonError: if errors are displayed, the error box with an
+ * example of the format (November 18, 1999, 3:45:32 pm, a Thursday),
+ * then the text selected and given the focus and the target.  Returns
+ * TRUE (the asm's carry, always set).
+ */
+static Boolean
+StringToCommonError(optr text, CalErrorValue error, DateTimeFormat format)
+{
+    char buf[DATE_BUFFER_SIZE];
+    TimerDateAndTime t;
+
+    if (systemStatus & SF_DISPLAY_ERRORS) {
+	t.TDAT_year = 1999;
+	t.TDAT_month = 11;
+	t.TDAT_day = 18;
+	t.TDAT_dayOfWeek = DOTW_THURSDAY;
+	t.TDAT_hours = 15;
+	t.TDAT_minutes = 45;
+	t.TDAT_seconds = 32;
+	(void) LocalFormatDateTime(buf, format, &t);
+	(void) @call process::MSG_CALENDAR_DISPLAY_ERROR(error, buf, NULL);
+
+	/* reset the focus & target to this object & select the text
+	 * (MSG_GEN_MAKE_FOCUS and _TARGET are the META grabs) */
+	@send text::MSG_VIS_TEXT_SELECT_ALL();
+	@send text::MSG_META_GRAB_FOCUS_EXCL();
+	@send text::MSG_META_GRAB_TARGET_EXCL();
+    }
+    return TRUE;
+}
+
+/*
+ * TextObjectToBlock: the text of the text object in a new block, and
+ * its length
+ */
+static MemHandle
+TextObjectToBlock(optr text, word *length)
+{
+    MemHandle block = @call text::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+
+    *length = strlen(MemLock(block));
+    MemUnlock(block);
+    return block;
+}
+
+/*
+ * StringToDate: the date of the text object.  TRUE (the asm's carry) if
+ * it is no valid date (CAL_ERROR_BAD_DATE) or before LOW_YEAR
+ * (CAL_ERROR_BAD_YEAR): the error box shown.
+ */
+Boolean
+StringToDate(optr text, word *year, byte *month, byte *day)
+{
+    MemHandle block;
+    word length;
+    CalErrorValue error = CAL_ERROR_BAD_DATE;
+
+    block = TextObjectToBlock(text, &length);
+    if (!ParseDate(block, length, year, month, day)) {
+	if ((sword) *year >= LOW_YEAR)
+	    return FALSE;
+	error = CAL_ERROR_BAD_YEAR;
+    }
+    return StringToCommonError(text, error, DTF_SHORT);
+}
+
+/*
+ * StringToTime: the time of the text object; with forceTime a time must
+ * be there.  TRUE (the asm's carry) if it is no time: the error box
+ * shown (CAL_ERROR_BAD_TIME).
+ */
+Boolean
+StringToTime(optr text, Boolean forceTime, word *hourMinute)
+{
+    MemHandle block;
+    word length;
+
+    block = TextObjectToBlock(text, &length);
+    if (!ParseTime(block, length, hourMinute)) {
+	if (!forceTime)
+	    return FALSE;		/* all times are OK */
+	if (*hourMinute != (word) -1)
+	    return FALSE;		/* the time is valid */
+    }
+    return StringToCommonError(text, CAL_ERROR_BAD_TIME, DTF_HM);
+}

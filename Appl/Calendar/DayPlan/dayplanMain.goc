@@ -1,0 +1,1687 @@
+/*
+ * dayplanMain.goc -- after dayplanMain.asm: the main bulk of the DayPlan.
+ * The EventTable (DPI_eventTable; an EventTableHeader, then an
+ * EventTableEntry per event, header or template event, in date and time
+ * order) is the document of the event view: its entries' heights make
+ * the DayPlan's height.  The entries on screen have a DayEvent buffer
+ * (ETE_handle), from ETH_screenFirst to ETH_screenLast; the screen update
+ * gives buffers to the entries that come on screen and positions them.
+ *
+ * The asm's offsets into the EventTable are byte offsets (the first
+ * entry at sizeof(EventTableHeader)); so are the C ones.  The asm's word
+ * accesses to an entry's month/day (ETE_day) and hour/minute
+ * (ETE_minute) are ETE_MONTH_DAY and ETE_HOUR_MINUTE; its signed and
+ * unsigned comparisons (jl/jg against jb/ja) are kept (a time of -1 is
+ * no time, -2 a header, before every real time).
+ *
+ * No C for the parts under switches this build leaves off (_TODO's
+ * priorities and completion, the Responder's key strokes, narrow mode
+ * and week view, PZ_PCGEOS's font) nor for the ink handlers (_USE_INK):
+ * MSG_DP_LOAD_INK and MSG_DP_STORE_INK go unhandled, as in the asm.
+ */
+@include "calendarInt.goh"
+
+@extern object DayPlanObject;
+@extern chunk EventTable;
+@extern chunk NoEventsString;
+@extern object EventView;
+@extern object ViewViewList;
+
+#define DayPlanDeref(o) \
+    ((DayPlanInstance *) ObjDeref((o), \
+				  word_offsetof(DayPlanBase, DayPlan_offset)))
+#define DayEventDeref(o) \
+    ((DayEventInstance *) ObjDeref((o), \
+				   word_offsetof(DayEventBase, DayEvent_offset)))
+#define DP_BLOCK	OptrToHandle(@DayPlanObject)
+
+#define ETH(t)		((EventTableHeader *) (t))
+#define ETE(t, off)	((EventTableEntry *) ((t) + (off)))
+#define ETE_SIZE	((word) sizeof(EventTableEntry))
+#define ETH_SIZE	((word) sizeof(EventTableHeader))
+/* the asm's {word} ETE_day and {word} ETE_minute */
+#define ETE_MONTH_DAY(e)	((word) (((e)->ETE_month << 8) | (e)->ETE_day))
+#define ETE_HOUR_MINUTE(e)	((word) (((e)->ETE_hour << 8) | \
+					 (e)->ETE_minute))
+#define SET_ETE_MONTH_DAY(e, md) \
+    ((e)->ETE_month = (byte) ((md) >> 8), (e)->ETE_day = (byte) (md))
+#define SET_ETE_HOUR_MINUTE(e, hm) \
+    ((e)->ETE_hour = (byte) ((hm) >> 8), (e)->ETE_minute = (byte) (hm))
+
+/* an EventTable chunk of DPResource */
+#define TableDeref(chunk)	((byte *) LMemDeref(ConstructOptr(DP_BLOCK, \
+								 (chunk))))
+
+/* the largest table, in bytes */
+#define LARGEST_EVENT_TABLE	(sizeof(EventTableHeader) + \
+				 (MAX_NUM_EVENTS * sizeof(EventTableEntry)))
+
+static Boolean RepeatExistAlready(optr dayPlan, word repeatID,
+				  word monthDay, word year);
+static void DayPlanAbortSearch(void);
+static sword EventCompare(byte *table, word eteOffset,
+			  const EventTableEntry *ete);
+static word DayPlanDeleteCommon(optr dayPlan, ChunkHandle table,
+				word eteOffset, word *group, word *item);
+static word DayPlanInsertHeader(ChunkHandle table,
+				const EventTableEntry *ete, word eteOffset);
+static word DayPlanDeleteHeader(optr dayPlan, ChunkHandle table,
+				word eteOffset);
+static void InsertETEAndUpdate(ChunkHandle table, word eteOffset);
+static void DeleteETEAndUpdate(ChunkHandle table, word eteOffset);
+static word EventCalcHeight(word group, word item, word width);
+static Boolean DayPlanSearchByEvent(word group, word item,
+				    word *eteOffset, ChunkHandle *dayEvent);
+static void DayPlanRemoveBuffers(ChunkHandle table, word first,
+				 word last);
+static word CheckScreenPosition(byte *table, word eteOffset, word pos,
+				word limit);
+static void InsertAndStuffEvent(optr dayPlan, ChunkHandle dayEvent,
+				word eteOffset);
+static Boolean DayPlanDisplayTooBigError(void);
+static word CalcAverageTime(word time1, word time2);
+
+/***********************************************************************
+ *		DayPlanViewSize
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_RECALC_SIZE: keep track of the view's size.  A
+ *		taller view gets more buffers, a new width new event
+ *		heights; either updates the screen.
+ * RETURN:	the size (the DayPlan's own)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_VIS_RECALC_SIZE
+{
+    SizeAsDWord win;
+    word oldWidth, oldHeight;
+    word offset = 0;
+    Boolean update = FALSE;
+
+    (void) width;
+    (void) height;
+
+    /* store the event view's size */
+    win = @callsuper oself::DayPlanClass::MSG_VIS_CONTENT_GET_WIN_SIZE();
+    pself = DayPlanDeref(oself);
+    oldWidth = pself->DPI_viewWidth;
+    pself->DPI_viewWidth = DWORD_WIDTH(win);
+    oldHeight = pself->DPI_viewHeight;
+    pself->DPI_viewHeight = DWORD_HEIGHT(win);
+
+    /* the screen is now longer: allocate sufficient buffers */
+    if ((sword) oldHeight < (sword) pself->DPI_viewHeight) {
+	offset = ETH(TableDeref(pself->DPI_eventTable))->ETH_screenLast;
+	BufferEnsureEnough(oself);
+	update = TRUE;			/* must re-draw the screen */
+    }
+
+    /* now check to see if the width has changed */
+    if (oldWidth != DWORD_WIDTH(win)) {
+	offset = @call oself::MSG_DP_RECALC_HEIGHT();	/* every event */
+	update = TRUE;
+    }
+
+    /* finally, update the screen (if necessary) */
+    if (update)
+	@call oself::MSG_DP_SCREEN_UPDATE(offset, SUF_STEAL_FROM_TOP |
+					  SUF_NO_REDRAW | SUF_NO_INVALIDATE);
+    return VisGetSize(oself);
+}
+
+/***********************************************************************
+ *		DayPlanRecalcHeight
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_RECALC_HEIGHT: recalculate the height of every
+ *		event (and the document's).  (The asm no longer updated
+ *		the selected event's text first: it made the database
+ *		look dirty after a view change.)
+ * RETURN:	the offset to the first event on screen (the top)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_RECALC_HEIGHT
+{
+    ChunkHandle tableChunk = pself->DPI_eventTable;
+    word width;
+    word off, height;
+    byte *table;
+
+    width = pself->DPI_viewWidth - timeOffset - timeWidth;
+    table = TableDeref(tableChunk);
+    ETH(table)->ETH_temp = 0;		/* the document height */
+    for (off = ETH_SIZE; (sword) off < (sword) ETH(table)->ETH_last;
+	 off += ETE_SIZE) {
+	height = EventCalcHeight(ETE(table, off)->ETE_group,
+				 ETE(table, off)->ETE_item, width);
+	table = TableDeref(tableChunk);
+	ETE(table, off)->ETE_size = height;
+	ETH(table)->ETH_temp += height;
+    }
+
+    /* store the new document size */
+    height = ETH(table)->ETH_temp;
+    DayPlanDeref(oself)->DPI_docHeight = height;
+    return ETH_SIZE;			/* start the update from the top */
+}
+
+/***********************************************************************
+ *		DayPlanDraw
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_DRAW: the superclass draws, then "No Events" is
+ *		shown, centered near the top, if there are no events.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_VIS_DRAW
+{
+    const char *str;
+    word width;
+
+    @callsuper();
+    pself = DayPlanDeref(oself);
+    if ((sword) ETH(TableDeref(pself->DPI_eventTable))->ETH_last >
+	(sword) ETH_SIZE)
+	return;				/* there are events */
+    str = LMemDeref(@NoEventsString);
+    width = GrTextWidth(gstate, str, 0);
+    GrDrawText(gstate, (sword) ((word) (pself->DPI_viewWidth - width) >> 1),
+	       5, str, 0);
+}
+
+/***********************************************************************
+ *		DayPlanLoadEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_LOAD_EVENT: load an event of the database into the
+ *		DayPlan; unless loading a range, onto the screen and
+ *		selected.
+ * PASS:	group, item = the event
+ *		atEnd	    = 0 to calculate the insertion point, 1 to
+ *			      insert at the end
+ * RETURN:	TRUE if an error (too many events)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_LOAD_EVENT
+{
+    EventTableEntry ete;
+    DayPlanInsertETEResult result;
+    ForceSelectArgs args;
+    EventStruct *event;
+    word length;
+
+    /* stuff the EventTableEntry */
+    ete.ETE_group = group;
+    ete.ETE_item = item;
+    event = GP_DBLock(group, item);
+    ete.ETE_year = event->ES_timeYear;
+    ete.ETE_day = event->ES_timeDay;
+    ete.ETE_month = event->ES_timeMonth;
+    ete.ETE_minute = event->ES_timeMinute;
+    ete.ETE_hour = event->ES_timeHour;
+    ete.ETE_repeatID = event->ES_repeatID;
+    ete.ETE_size = 0;
+    ete.ETE_handle = 0;
+    length = event->ES_dataLength;
+    DBUnlock(event);
+
+    /*
+     * Ink (a hack): MSG_DP_LOAD_INK has no handler in this build.  (The
+     * asm went on with the registers the unhandled call left.)
+     */
+    if (length == INK_DATA_LENGTH) {
+	(void) @call oself::MSG_DP_LOAD_INK(&ete);
+	return FALSE;
+    }
+
+    /* insert the EventTableEntry */
+    if (@call oself::MSG_DP_INSERT_ETE(&ete, atEnd, &result))
+	return TRUE;			/* too many events */
+
+    /* do we need to insert it into the screen? */
+    if (DayPlanDeref(oself)->DPI_flags & DP_LOADING)
+	return FALSE;
+    @call oself::MSG_DP_SCREEN_UPDATE(result.DPIER_update,
+				      SUF_STEAL_FROM_BOTTOM);
+
+    /* force the event to be selected */
+    args.FSA_message = MSG_META_DUMMY;
+    args.FSA_dataCX = 0;
+    args.FSA_dataDX = 0;
+    args.FSA_dataBP = 0;
+    args.FSA_callBack = 0;		/* must zero this out */
+    @call oself::MSG_DP_FORCE_SELECT(result.DPIER_event, &args);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DayPlanLoadRepeat
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_LOAD_REPEAT: load an occurrence of a repeating
+ *		event (once: not if its repeat ID is already there on
+ *		that day).
+ * PASS:	group, item = the RepeatStruct
+ *		range	    = the EventRangeStruct (the date: ERS_startYear,
+ *			      ERS_curMonthDay)
+ * RETURN:	TRUE if an error (too many events)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_LOAD_REPEAT
+{
+    EventTableEntry ete;
+    DayPlanInsertETEResult result;
+    RepeatStruct *repeat;
+
+    (void) pself;
+
+    /* stuff the EventTableEntry structure */
+    ete.ETE_group = group;
+    ete.ETE_item = item;
+    ete.ETE_year = range->ERS_startYear;
+    SET_ETE_MONTH_DAY(&ete, range->ERS_curMonthDay);
+    repeat = GP_DBLock(group & ~REPEAT_MASK, item);
+    ete.ETE_minute = repeat->RES_minute;
+    ete.ETE_hour = repeat->RES_hour;
+    ete.ETE_repeatID = repeat->RES_ID;
+    ete.ETE_size = 0;
+    ete.ETE_handle = 0;
+    DBUnlock(repeat);
+
+    /* insert the EventTableEntry (if not already there) */
+    if (RepeatExistAlready(oself, ete.ETE_repeatID, range->ERS_curMonthDay,
+			   ete.ETE_year))
+	return FALSE;
+    if (@call oself::MSG_DP_INSERT_ETE(&ete, 0, &result))
+	return TRUE;			/* no room */
+
+    /* do we need to insert it into the screen? */
+    if (DayPlanDeref(oself)->DPI_flags & DP_LOADING)
+	return FALSE;
+    @call oself::MSG_DP_SCREEN_UPDATE(result.DPIER_update,
+				      SUF_STEAL_FROM_BOTTOM);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		RepeatExistAlready
+ ***********************************************************************
+ * SYNOPSIS:	Check if a repeat ID has already been loaded for a day.
+ * RETURN:	TRUE if found
+ ***********************************************************************/
+static Boolean
+RepeatExistAlready(optr dayPlan, word repeatID, word monthDay, word year)
+{
+    byte *table = TableDeref(DayPlanDeref(dayPlan)->DPI_eventTable);
+    word off;
+
+    for (off = ETH_SIZE; off != ETH(table)->ETH_last; off += ETE_SIZE) {
+	if (year == ETE(table, off)->ETE_year &&
+	    monthDay == ETE_MONTH_DAY(ETE(table, off)) &&
+	    repeatID == ETE(table, off)->ETE_repeatID)
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DayPlanNewEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_NEW_EVENT: add a new (virgin) event at the date and
+ *		time; it is selected, its time selected.
+ * RETURN:	TRUE if the load failed; *dayEvent = the new DayEvent if on
+ *		screen, else 0.  (The asm documented the DayEvent in bp
+ *		but left bp the stack address of its ForceSelectArgs.)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_NEW_EVENT
+{
+    EventTableEntry ete;
+    DayPlanInsertETEResult result;
+    ForceSelectArgs args;
+
+    if (dayEvent)
+	*dayEvent = 0;
+
+    /* stuff the EventTableEntry */
+    SET_ETE_HOUR_MINUTE(&ete, hourMinute);
+    SET_ETE_MONTH_DAY(&ete, monthDay);
+    ete.ETE_year = year;
+    ete.ETE_group = 0;
+    ete.ETE_item = 0;
+    ete.ETE_size = 0;
+    ete.ETE_handle = 0;
+    ete.ETE_repeatID = 0;
+    if (@call oself::MSG_DP_INSERT_ETE(&ete, 0, &result))
+	return TRUE;			/* no space */
+
+    /* now handle the screen update */
+    @call oself::MSG_DP_SCREEN_UPDATE(result.DPIER_update,
+				      SUF_STEAL_FROM_BOTTOM);
+
+    /* now make it the selected item, and select the time */
+    args.FSA_message = MSG_DE_SELECT_TIME;
+    args.FSA_dataCX = 0;
+    args.FSA_dataDX = 0;
+    args.FSA_dataBP = 0;
+    args.FSA_callBack = 0;		/* must zero this out */
+    @call oself::MSG_DP_FORCE_SELECT(result.DPIER_event, &args);
+    UndoNotifyInsertEvent();
+
+    if (dayEvent) {
+	pself = DayPlanDeref(oself);
+	*dayEvent = ETE(TableDeref(pself->DPI_eventTable),
+			result.DPIER_event)->ETE_handle;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DayPlanDeleteEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_DELETE_EVENT: remove the selected event from the
+ *		DayPlan and the database.  Not a repeating event; the
+ *		descendant of a repeating event that still exists makes
+ *		the repeating event reappear.
+ * RETURN:	the UndoActionValue if an event was deleted, else -1
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_DELETE_EVENT
+{
+    ChunkHandle select = pself->DPI_selectEvent;
+    word off, repeatID, hourMinute;
+    DBGroup group;
+    DBItem item;
+    word eteGroup, eteItem;
+    byte *table;
+    UndoActionValue undo;
+
+    if (!select)
+	return (word) -1;		/* nothing selected */
+    if (!DayPlanSearchByBuffer(select, &off))
+	return (word) -1;		/* not found */
+
+    /* make certain we're not deleting a repeating event */
+    table = LMemDeref(@EventTable);
+    if (ETE(table, off)->ETE_group & REPEAT_MASK)
+	return (word) -1;
+
+    /*
+     * If we are deleting the descendant of a repeating event that still
+     * exists, we want to re-display the repeating event: we say we are
+     * about to change its state from repeat to normal, and undo that
+     * change at once, which makes the repeating event appear.
+     */
+    repeatID = ETE(table, off)->ETE_repeatID;
+    if (repeatID && RepeatIDStillExist(repeatID, &hourMinute, &group, &item)) {
+	UndoNotifyStateChange(select, group, item, hourMinute);
+	@call process::MSG_GEN_PROCESS_UNDO_PLAYBACK_CHAIN();
+	return (word) -1;		/* can't UNDO this */
+    }
+
+    /* clear the selection (sets the triggers' status) */
+    @call oself::MSG_DP_SET_SELECT(0);
+
+    /*
+     * Remove the EventTableEntry and the DayEvent from the visual tree,
+     * and ensure the DayEvent's data is updated (no error boxes for an
+     * invalid time meanwhile)
+     */
+    systemStatus &= ~SF_DISPLAY_ERRORS;
+    BufferFree(select);
+    off = DayPlanDeleteCommon(oself, OptrToChunk(@EventTable), off,
+			      &eteGroup, &eteItem);
+    systemStatus |= SF_DISPLAY_ERRORS;
+
+    /* now delete it from the database (also sets the undo action);
+     * the process's MSG_CALENDAR_DELETE_EVENT is DeleteEvent */
+    undo = DeleteEvent(eteGroup, eteItem, select);
+
+    /* finally, update the screen */
+    @call oself::MSG_DP_SCREEN_UPDATE(off, SUF_STEAL_FROM_TOP);
+    DayPlanAbortSearch();
+    return undo;
+}
+
+/***********************************************************************
+ *		DayPlanDeleteRepeatEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_DELETE_REPEAT_EVENT: remove all occurrences of the
+ *		repeating event from the DayPlan.
+ * PASS:	group, item = the RepeatStruct
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_DELETE_REPEAT_EVENT
+{
+    word first = 0;			/* the first delete offset */
+    word off;
+    ChunkHandle dayEvent;
+    word g, i;
+    byte *table;
+
+    (void) pself;
+    group |= REPEAT_MASK;
+    while (DayPlanSearchByEvent(group, item, &off, &dayEvent)) {
+	if (dayEvent)
+	    BufferFree(dayEvent);	/* it was on screen */
+	off = DayPlanDeleteCommon(oself, OptrToChunk(@EventTable), off,
+				  &g, &i);
+	if (!first)
+	    first = off;
+    }
+
+    /* finish by re-drawing the screen */
+    if (!first)
+	return;				/* no events deleted */
+    DayPlanAbortSearch();
+    table = LMemDeref(@EventTable);
+    ETH(table)->ETH_screenFirst = OFF_SCREEN_TOP;
+    ETH(table)->ETH_screenLast = OFF_SCREEN_BOTTOM;
+    (void) BufferAllWriteAndFree(BUF_WRITE_BACK | BUF_NOTIFY_DAYPLAN |
+				 BUF_DELETE);
+    @call oself::MSG_DP_SCREEN_UPDATE(first, 0);
+}
+
+/***********************************************************************
+ *		DayPlanAbortSearch
+ ***********************************************************************
+ * SYNOPSIS:	The next search starts from the beginning.
+ ***********************************************************************/
+static void
+DayPlanAbortSearch(void)
+{
+    searchInfo |= SI_RESET;
+}
+
+/***********************************************************************
+ *		DayPlanInsertETE
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_INSERT_ETE: insert an event into the EventTable at
+ *		its place (with a header for its day, if needed); its
+ *		height is calculated.
+ * PASS:	ete	= the EventTableEntry
+ *		atEnd	= 0 to calculate the insertion point, 1 to insert
+ *			  at the end
+ * RETURN:	TRUE if too many events are loaded (an error box), else
+ *		*result = the insertion point (update from there) and the
+ *		event's offset
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_INSERT_ETE
+{
+    ChunkHandle tableChunk;
+    word width, off, orig, height;
+    byte *table;
+    EventTableEntry *entry;
+
+    /* set some update flags, see if we need to delete events */
+    pself->DPI_flags |= DP_NEEDS_REDRAW;
+    if (pself->DPI_flags & DP_DEL_ON_LOAD) {
+	pself->DPI_flags &= ~DP_DEL_ON_LOAD;
+	@call oself::MSG_DP_DELETE_RANGE(BUF_WRITE_BACK | BUF_DELETE);
+	pself = DayPlanDeref(oself);	/* (the template goes) */
+    }
+
+    /* go to the beginning of the table */
+    pself->DPI_flags |= DP_DIRTY;
+    width = pself->DPI_viewWidth;
+    tableChunk = pself->DPI_eventTable;
+    table = TableDeref(tableChunk);
+    off = ETH(table)->ETH_last;
+    if (off >= LARGEST_EVENT_TABLE) {
+	/* too many events: the error */
+	(void) @call process::MSG_CALENDAR_DISPLAY_ERROR(CAL_ERROR_ET_TOO_BIG,
+							 NULL, NULL);
+	return TRUE;
+    }
+    if (atEnd != 1) {
+	/* search for the insertion point */
+	for (off = ETH_SIZE; off != ETH(table)->ETH_last; off += ETE_SIZE)
+	    if (EventCompare(table, off, ete) < 0)
+		break;			/* until the time is less */
+    }
+
+    /* perform the insertion */
+    orig = off;
+    off = DayPlanInsertHeader(tableChunk, ete, off);
+    InsertETEAndUpdate(tableChunk, off);
+    table = TableDeref(tableChunk);
+    entry = ETE(table, off);
+    entry->ETE_year = ete->ETE_year;
+    entry->ETE_day = ete->ETE_day;
+    entry->ETE_month = ete->ETE_month;
+    entry->ETE_minute = ete->ETE_minute;
+    entry->ETE_hour = ete->ETE_hour;
+    entry->ETE_repeatID = ete->ETE_repeatID;
+    entry->ETE_group = ete->ETE_group;
+    entry->ETE_item = ete->ETE_item;
+    entry->ETE_handle = 0;		/* not currently displayed */
+
+    /* calculate the correct size */
+    height = EventCalcHeight(ete->ETE_group, ete->ETE_item,
+			     width - timeOffset - timeWidth);
+    table = TableDeref(tableChunk);
+    ETE(table, off)->ETE_size = height;
+    DayPlanDeref(oself)->DPI_docHeight += height;
+    result->DPIER_update = orig;
+    result->DPIER_event = off;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		EventCompare
+ ***********************************************************************
+ * SYNOPSIS:	Compare an event with the one of the table by the date
+ *		and the time.  At the same time, two repeating events (or
+ *		descendants of one) are ordered by repeat ID, so that a
+ *		modified repeating event shows in its place at once.
+ * RETURN:	< 0, 0, > 0: the event is before, at, after the table's
+ *		(the asm's signed flags)
+ ***********************************************************************/
+static sword
+EventCompare(byte *table, word eteOffset, const EventTableEntry *ete)
+{
+    EventTableEntry *entry = ETE(table, eteOffset);
+
+    if (ete->ETE_year != entry->ETE_year)
+	return ((sword) ete->ETE_year < (sword) entry->ETE_year) ? -1 : 1;
+    if (ETE_MONTH_DAY(ete) != ETE_MONTH_DAY(entry))
+	return ((sword) ETE_MONTH_DAY(ete) < (sword) ETE_MONTH_DAY(entry)) ?
+	    -1 : 1;
+    if (ETE_HOUR_MINUTE(ete) != ETE_HOUR_MINUTE(entry))
+	return ((sword) ETE_HOUR_MINUTE(ete) <
+		(sword) ETE_HOUR_MINUTE(entry)) ? -1 : 1;
+
+    /* the times are the same: by repeat ID, if both are repeating */
+    if (!ete->ETE_repeatID || !entry->ETE_repeatID ||
+	ete->ETE_repeatID == entry->ETE_repeatID)
+	return 0;
+    return ((sword) ete->ETE_repeatID < (sword) entry->ETE_repeatID) ?
+	-1 : 1;
+}
+
+/***********************************************************************
+ *		DayPlanDeleteCommon
+ ***********************************************************************
+ * SYNOPSIS:	Remove an EventTableEntry: the document height updated,
+ *		the header of its day removed if no longer needed, then
+ *		the entry.
+ * PASS:	table	  = the EventTable chunk
+ *		eteOffset = the entry to remove
+ * RETURN:	the updated offset (a header before it went too); *group,
+ *		*item = the removed entry's
+ ***********************************************************************/
+static word
+DayPlanDeleteCommon(optr dayPlan, ChunkHandle table, word eteOffset,
+		    word *group, word *item)
+{
+    byte *t = TableDeref(table);
+    DayPlanInstance *dp;
+
+    /* update the document height */
+    *group = ETE(t, eteOffset)->ETE_group;
+    *item = ETE(t, eteOffset)->ETE_item;
+    dp = DayPlanDeref(dayPlan);
+    dp->DPI_flags |= DP_NEEDS_REDRAW | DP_DIRTY;
+    dp->DPI_docHeight -= ETE(t, eteOffset)->ETE_size;
+
+    /* delete the header event (if any), and this EventTableEntry */
+    eteOffset = DayPlanDeleteHeader(dayPlan, table, eteOffset);
+    DeleteETEAndUpdate(table, eteOffset);
+    return eteOffset;
+}
+
+/***********************************************************************
+ *		DayPlanInsertHeader
+ ***********************************************************************
+ * SYNOPSIS:	Insert a header event into the EventTable before a new
+ *		entry, if its day has none yet (not for a one day range,
+ *		unless printing forces headers).
+ * PASS:	table	  = the EventTable chunk
+ *		ete	  = the new entry
+ *		eteOffset = where it goes
+ * RETURN:	the adjusted offset
+ ***********************************************************************/
+static word
+DayPlanInsertHeader(ChunkHandle table, const EventTableEntry *ete,
+		    word eteOffset)
+{
+    DayPlanInstance *dp = DayPlanDeref(@DayPlanObject);
+    word off = eteOffset - ETE_SIZE;	/* go backward one entry */
+    byte *t;
+    EventTableEntry *entry;
+
+    /* first check the header flag */
+    if (!(dp->DPI_printFlags & DPPF_FORCE_HEADERS) &&
+	dp->DPI_rangeLength == 1)
+	return off + ETE_SIZE;		/* one day: no headers */
+
+    /* is the prior ETE of the same day? */
+    t = TableDeref(table);
+    if ((sword) off >= (sword) ETH_SIZE &&
+	ETE_MONTH_DAY(ete) == ETE_MONTH_DAY(ETE(t, off)) &&
+	ete->ETE_year == ETE(t, off)->ETE_year)
+	return off + ETE_SIZE;		/* yes: no header */
+
+    /* insert the header */
+    off += ETE_SIZE;
+    InsertETEAndUpdate(table, off);
+    t = TableDeref(table);
+    entry = ETE(t, off);
+    entry->ETE_year = ete->ETE_year;
+    entry->ETE_day = ete->ETE_day;
+    entry->ETE_month = ete->ETE_month;
+    SET_ETE_HOUR_MINUTE(entry, EVENT_TIME_HEADER);  /* before a blank */
+    entry->ETE_repeatID = 0;
+    entry->ETE_group = 0;
+    entry->ETE_item = 1;
+    entry->ETE_handle = 0;
+    entry->ETE_size = oneLineTextHeight;
+    DayPlanDeref(@DayPlanObject)->DPI_docHeight += oneLineTextHeight;
+    return off + ETE_SIZE;
+}
+
+/***********************************************************************
+ *		DayPlanDeleteHeader
+ ***********************************************************************
+ * SYNOPSIS:	Delete the header event before an entry that will be
+ *		deleted, if no other event of its day remains (and the
+ *		header is not wanted for all days).
+ * PASS:	table	  = the EventTable chunk
+ *		eteOffset = the entry that will be deleted
+ * RETURN:	the updated offset of that entry
+ ***********************************************************************/
+static word
+DayPlanDeleteHeader(optr dayPlan, ChunkHandle table, word eteOffset)
+{
+    DayPlanInstance *dp = DayPlanDeref(dayPlan);
+    byte *t;
+    word monthDay, year, off;
+    ChunkHandle dayEvent;
+
+    if (dp->DPI_rangeLength == 1)
+	return eteOffset;		/* one day: no header */
+    if (dp->DPI_flags & DP_HEADERS)
+	return eteOffset;		/* all headers are wanted */
+    t = TableDeref(table);
+    monthDay = ETE_MONTH_DAY(ETE(t, eteOffset));
+    year = ETE(t, eteOffset)->ETE_year;
+
+    /* check for an event of the same date after us */
+    off = eteOffset + ETE_SIZE;
+    if ((sword) off < (sword) ETH(t)->ETH_last &&
+	monthDay == ETE_MONTH_DAY(ETE(t, off)) &&
+	year == ETE(t, off)->ETE_year)
+	return eteOffset;		/* a match: keep the header */
+
+    /*
+     * Check for a header before us.  (The asm looked before the table at
+     * the first entry.)
+     */
+    if (eteOffset <= ETH_SIZE)
+	return eteOffset;
+    off = eteOffset - ETE_SIZE;
+    if (ETE(t, off)->ETE_group != 0 || ETE(t, off)->ETE_item != 1)
+	return eteOffset;		/* not a header */
+
+    /* we have a header: remove it */
+    dayEvent = ETE(t, off)->ETE_handle;
+    dp->DPI_docHeight -= ETE(t, off)->ETE_size;
+    DeleteETEAndUpdate(table, off);
+    if (dayEvent)
+	BufferFree(dayEvent);		/* free its buffer */
+    return off;
+}
+
+/***********************************************************************
+ *		InsertETEAndUpdate
+ ***********************************************************************
+ * SYNOPSIS:	Insert an EventTableEntry's room into the EventTable,
+ *		and update the header.
+ ***********************************************************************/
+static void
+InsertETEAndUpdate(ChunkHandle table, word eteOffset)
+{
+    byte *t;
+
+    (void) LMemInsertAt(ConstructOptr(DP_BLOCK, table), eteOffset,
+			ETE_SIZE);
+    t = TableDeref(table);
+    ETH(t)->ETH_last += ETE_SIZE;
+    if (ETH(t)->ETH_screenLast == OFF_SCREEN_BOTTOM)
+	return;				/* no previous events */
+    if (eteOffset > ETH(t)->ETH_screenLast)
+	return;
+    ETH(t)->ETH_screenLast += ETE_SIZE;
+    if (eteOffset > ETH(t)->ETH_screenFirst)
+	return;
+    ETH(t)->ETH_screenFirst += ETE_SIZE;
+}
+
+/***********************************************************************
+ *		DeleteETEAndUpdate
+ ***********************************************************************
+ * SYNOPSIS:	Delete an EventTableEntry from the EventTable, and update
+ *		the header.
+ ***********************************************************************/
+static void
+DeleteETEAndUpdate(ChunkHandle table, word eteOffset)
+{
+    byte *t;
+
+    LMemDeleteAt(ConstructOptr(DP_BLOCK, table), eteOffset, ETE_SIZE);
+    t = TableDeref(table);
+    ETH(t)->ETH_last -= ETE_SIZE;
+    if (ETH(t)->ETH_screenLast == ETH(t)->ETH_screenFirst) {
+	/* no more buffers are used */
+	ETH(t)->ETH_screenFirst = OFF_SCREEN_TOP;
+	ETH(t)->ETH_screenLast = OFF_SCREEN_BOTTOM;
+	return;
+    }
+    if (eteOffset > ETH(t)->ETH_screenLast)
+	return;
+    ETH(t)->ETH_screenLast -= ETE_SIZE;
+    if (eteOffset >= ETH(t)->ETH_screenFirst)
+	return;
+    ETH(t)->ETH_screenFirst -= ETE_SIZE;
+}
+
+/***********************************************************************
+ *		EventCalcHeight (EventCalcHeightFar)
+ ***********************************************************************
+ * SYNOPSIS:	The height of an event: its text in the size text object,
+ *		at the width of the event's text field.  One line for a
+ *		header or virgin event, and while searching.
+ * PASS:	group, item = the event (an EventStruct, or a RepeatStruct
+ *			      for a repeat group)
+ *		width	    = the width of the event's text field
+ ***********************************************************************/
+static word
+EventCalcHeight(word group, word item, word width)
+{
+    optr text;
+    void *ptr;
+    const char *data;
+    word length;
+
+    /* handle the header and virgin events */
+    if (!group)
+	return oneLineTextHeight;
+    if (searchInfo & SI_SEARCHING)
+	return oneLineTextHeight;	/* searching needs no height */
+
+    if (group & REPEAT_MASK) {
+	RepeatStruct *repeat = GP_DBLock(group & ~REPEAT_MASK, item);
+
+	ptr = repeat;
+	length = repeat->RES_dataLength;
+	data = (const char *) repeat->RES_data;
+    } else {
+	EventStruct *event = GP_DBLock(group, item);
+
+	ptr = event;
+	length = event->ES_dataLength;
+	data = (const char *) event->ES_data;
+    }
+
+    /* set the text and call for the size */
+    text = ConstructOptr(DP_BLOCK, SizeTextObject);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(data, length);
+    DBUnlock(ptr);
+    return @call text::MSG_VIS_TEXT_CALC_HEIGHT(width, FALSE);
+}
+
+/***********************************************************************
+ *		DayPlanETEUpdate
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ETE_UPDATE: an event's group and item are new (its
+ *		DayEvent wrote it to the database).  The selection is set
+ *		again if it is the selected event.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ETE_UPDATE
+{
+    word off;
+    byte *table;
+
+    pself->DPI_flags |= DP_DIRTY;	/* the DayPlan is now dirty */
+    if (!DayPlanSearchByBuffer(dayEvent, &off))
+	return;
+    table = LMemDeref(@EventTable);
+    ETE(table, off)->ETE_group = group;
+    ETE(table, off)->ETE_item = item;
+
+    /* are we the selection? */
+    if (@call oself::MSG_DP_GET_SELECT() == dayEvent)
+	@call oself::MSG_DP_SET_SELECT(dayEvent);
+}
+
+/***********************************************************************
+ *		DayPlanETEHeightNotify
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ETE_HEIGHT_NOTIFY: an event's text changed height;
+ *		its size and the document's change, the screen is updated
+ *		from it.
+ * PASS:	top	 = the DayEvent's top
+ *		height	 = the new height
+ *		dayEvent = the DayEvent
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ETE_HEIGHT_NOTIFY
+{
+    word off;
+    byte *table;
+    word diff;
+
+    (void) top;
+    if (!DayPlanSearchByBuffer(dayEvent, &off))
+	return;
+
+    /* compare the sizes */
+    table = LMemDeref(@EventTable);
+    diff = height - ETE(table, off)->ETE_size;
+    if (!diff)
+	return;
+    ETE(table, off)->ETE_size += diff;
+    DayPlanDeref(oself)->DPI_docHeight += diff;
+
+    /* the geometry is invalid; re-position everything (and redraw) */
+    VisMarkInvalid(oself, VOF_GEOMETRY_INVALID, VUM_MANUAL);
+    @call oself::MSG_DP_SCREEN_UPDATE(off, SUF_STEAL_FROM_TOP);
+    (void) pself;
+}
+
+/***********************************************************************
+ *		DayPlanTimeNotify
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ETE_TIME_NOTIFY: an event's time changed.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ETE_TIME_NOTIFY
+{
+    word off;
+
+    (void) pself;
+    if (!DayPlanSearchByBuffer(dayEvent, &off))
+	return;
+    SET_ETE_HOUR_MINUTE(ETE((byte *) LMemDeref(@EventTable), off),
+			hourMinute);
+}
+
+/***********************************************************************
+ *		DayPlanETELostBuffer
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ETE_LOST_BUFFER: an EventTableEntry no longer has
+ *		its DayEvent.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ETE_LOST_BUFFER
+{
+    word off;
+
+    (void) pself;
+    if (!DayPlanSearchByBuffer(dayEvent, &off))
+	return;
+    ETE((byte *) LMemDeref(@EventTable), off)->ETE_handle = 0;
+}
+
+/***********************************************************************
+ *		DayPlanETEForceUpdate
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ETE_FORCE_UPDATE: an event on screen writes itself
+ *		to the database, if needed.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ETE_FORCE_UPDATE
+{
+    word off;
+    ChunkHandle dayEvent;
+    optr event;
+
+    (void) pself;
+    if (!DayPlanSearchByEvent(group, item, &off, &dayEvent))
+	return;
+    if (!dayEvent)
+	return;
+    event = ConstructOptr(OptrToHandle(oself), dayEvent);
+    (void) @call event::MSG_DE_UPDATE(DBUF_IF_NECESSARY);
+}
+
+/***********************************************************************
+ *		DayPlanETEFindEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ETE_FIND_EVENT: is the event loaded?
+ * RETURN:	TRUE if found: *result = its offset in the EventTable and
+ *		its DayEvent (0 if none)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ETE_FIND_EVENT
+{
+    Boolean found;
+
+    (void) pself;
+    found = DayPlanSearchByEvent(group, item, &result->DPFER_offset,
+				 &result->DPFER_dayEvent);
+    if (!found)
+	result->DPFER_dayEvent = 0;
+    return found;
+}
+
+/***********************************************************************
+ *		DayPlanSearchByBuffer
+ ***********************************************************************
+ * SYNOPSIS:	Look for the entry of a DayEvent in the EventTable (the
+ *		chunk EventTable).
+ * RETURN:	TRUE if found; *eteOffset = its offset (if not found, the
+ *		end of the table)
+ ***********************************************************************/
+Boolean
+DayPlanSearchByBuffer(ChunkHandle dayEvent, word *eteOffset)
+{
+    byte *table = LMemDeref(@EventTable);
+    word off;
+
+    for (off = ETH_SIZE; (sword) off < (sword) ETH(table)->ETH_last;
+	 off += ETE_SIZE) {
+	if (ETE(table, off)->ETE_handle == dayEvent) {
+	    *eteOffset = off;
+	    return TRUE;
+	}
+    }
+    *eteOffset = off;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DayPlanSearchByEvent
+ ***********************************************************************
+ * SYNOPSIS:	Look for an event by its group and item in the
+ *		EventTable (the chunk EventTable).
+ * RETURN:	TRUE if found; *eteOffset = its offset, *dayEvent = its
+ *		DayEvent (or 0)
+ ***********************************************************************/
+static Boolean
+DayPlanSearchByEvent(word group, word item, word *eteOffset,
+		     ChunkHandle *dayEvent)
+{
+    byte *table = LMemDeref(@EventTable);
+    word off;
+
+    for (off = ETH_SIZE; (sword) off < (sword) ETH(table)->ETH_last;
+	 off += ETE_SIZE) {
+	if (ETE(table, off)->ETE_item == item &&
+	    ETE(table, off)->ETE_group == group) {
+	    *eteOffset = off;
+	    *dayEvent = ETE(table, off)->ETE_handle;
+	    return TRUE;
+	}
+    }
+    *eteOffset = off;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DayPlanSearchByPosition
+ ***********************************************************************
+ * SYNOPSIS:	The EventTableEntry at a document position.
+ * PASS:	y	= the position (a document offset)
+ * RETURN:	the offset of the entry (the end of the table if past the
+ *		last)
+ ***********************************************************************/
+word
+DayPlanSearchByPosition(optr dayPlan, word y)
+{
+    byte *table = TableDeref(DayPlanDeref(dayPlan)->DPI_eventTable);
+    word off = ETH_SIZE - ETE_SIZE;
+    word pos = 0;
+
+    for (;;) {
+	off += ETE_SIZE;
+	if (off == ETH(table)->ETH_last)
+	    break;
+	pos += ETE(table, off)->ETE_size;
+	if ((sword) pos >= (sword) y)
+	    break;
+    }
+    return off;
+}
+
+/***********************************************************************
+ *		DayPlanScreenUpdate
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SCREEN_UPDATE: update the screen after a change
+ *		from an entry on: the entries that are on screen get
+ *		buffers (all are freed first if none of the old screen
+ *		stays), the buffers past the screen go, then the range is
+ *		positioned.  A DPResource grown too large frees memory
+ *		(through the queue).
+ * PASS:	eteOffset = the EventTableEntry to start the update at
+ *		flags	  = ScreenUpdateFlags
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SCREEN_UPDATE
+{
+    LMemBlockHeader *block = MemDeref(OptrToHandle(oself));
+    ChunkHandle tableChunk;
+    byte *table;
+    word pos, off;			/* the screen and table offsets */
+    word savedPos, savedOff;		/* (the asm's stack) */
+    word cur, doc, limit, last;
+    ChunkHandle dayEvent;
+
+    /* see if memory is a problem */
+    if ((word) (block->LMBH_blockSize - block->LMBH_totalFree) >=
+	LARGE_BLOCK_SIZE)
+	@send ,forceQueue oself::MSG_DP_FREE_MEM();
+
+    /* access the event table */
+    pself = DayPlanDeref(oself);
+    pself->DPI_flags &= ~DP_NEEDS_REDRAW;
+    tableChunk = pself->DPI_eventTable;
+    table = TableDeref(tableChunk);
+
+    /* find the upper screen position of the first buffer */
+    pos = 0;
+    for (off = ETH_SIZE; (sword) off < (sword) eteOffset; off += ETE_SIZE)
+	pos += ETE(table, off)->ETE_size;
+    savedPos = pos;
+    savedOff = off;
+    if (off == ETH(table)->ETH_last)
+	goto position;			/* the very last one was deleted */
+
+    /*
+     * At this point, we need to know if any portion of the original
+     * screen will still be displayed.  If so, the buffers are allocated
+     * as needed, else all are freed (to keep the buffers allocated
+     * contiguously).
+     */
+    cur = off - ETE_SIZE;		/* can actually be one past */
+    if ((sword) cur > (sword) ETH(table)->ETH_screenLast)
+	goto freeAll;
+    ETH(table)->ETH_temp = pos;
+    doc = pself->DPI_docOffset;
+    if ((sword) (pos + ETE(table, off)->ETE_size) < (sword) doc)
+	goto freeAll;			/* not on screen */
+    limit = doc + pself->DPI_viewHeight;
+    /* (the asm passed the bottom of this event, so it counts twice) */
+    if ((sword) CheckScreenPosition(table, off,
+				    pos + ETE(table, off)->ETE_size,
+				    limit) >=
+	(sword) ETH(table)->ETH_screenFirst)
+	goto stuffLoop;			/* last >= the original first */
+
+freeAll:
+    /* free all the current buffers and re-stuff the visible events */
+    (void) BufferAllWriteAndFree(BUF_WRITE_BACK | BUF_NOTIFY_DAYPLAN |
+				 BUF_DELETE);
+    pself = DayPlanDeref(oself);
+    table = TableDeref(tableChunk);
+    ETH(table)->ETH_screenFirst = OFF_SCREEN_TOP;
+    ETH(table)->ETH_screenLast = OFF_SCREEN_BOTTOM;
+    pos = 0;				/* start at the top of the screen */
+    off = ETH_SIZE;			/* with the first event */
+    savedPos = pos;
+    savedOff = off;
+
+stuffLoop:
+    /* allocate and stuff the events on screen as needed */
+    while (off < ETH(table)->ETH_last) {
+	doc = pself->DPI_docOffset;
+	pos += ETE(table, off)->ETE_size;
+	if ((sword) pos >= (sword) doc) {
+	    limit = doc + pself->DPI_viewHeight + ETE(table, off)->ETE_size;
+	    if ((sword) pos >= (sword) limit)
+		break;			/* past the bottom */
+	    if (!ETE(table, off)->ETE_handle) {
+		/* on screen: needs a buffer */
+		dayEvent = BufferAllocNoErr(flags, off);
+		InsertAndStuffEvent(oself, dayEvent, off);
+	    }
+	}
+	pself = DayPlanDeref(oself);
+	table = TableDeref(tableChunk);
+	off += ETE_SIZE;
+    }
+
+    /*
+     * Remove any buffers between the current position and
+     * ETH_screenLast, if at least one EventTableEntry there has no
+     * buffer
+     */
+    if (ETH(table)->ETH_screenFirst != OFF_SCREEN_TOP) {
+	for (; off < ETH(table)->ETH_screenLast; off += ETE_SIZE) {
+	    if (!ETE(table, off)->ETE_handle) {
+		last = ETH(table)->ETH_screenLast;
+		ETH(table)->ETH_screenLast = off - ETE_SIZE;
+		DayPlanRemoveBuffers(tableChunk, off, last);
+		break;
+	    }
+	}
+    }
+
+position:
+    /* now position the events */
+    @call oself::MSG_DP_POSITION_RANGE(savedPos, savedOff, flags);
+}
+
+/***********************************************************************
+ *		DayPlanRemoveBuffers
+ ***********************************************************************
+ * SYNOPSIS:	Free the buffers of a range of EventTableEntries.
+ * PASS:	table	= the EventTable chunk
+ *		first	= the first entry
+ *		last	= the last entry
+ ***********************************************************************/
+static void
+DayPlanRemoveBuffers(ChunkHandle table, word first, word last)
+{
+    byte *t = TableDeref(table);
+    word off;
+
+    for (off = first; off <= last; off += ETE_SIZE) {
+	if (ETE(t, off)->ETE_handle) {
+	    BufferFree(ETE(t, off)->ETE_handle);
+	    t = TableDeref(table);
+	}
+    }
+}
+
+/***********************************************************************
+ *		CheckScreenPosition
+ ***********************************************************************
+ * SYNOPSIS:	Find the first entry whose end exceeds a screen offset.
+ * PASS:	eteOffset = the entry to begin with
+ *		pos	  = the initial screen offset
+ *		limit	  = the limit screen offset
+ * RETURN:	the offset of that entry
+ ***********************************************************************/
+static word
+CheckScreenPosition(byte *table, word eteOffset, word pos, word limit)
+{
+    for (; eteOffset < ETH(table)->ETH_last; eteOffset += ETE_SIZE) {
+	pos += ETE(table, eteOffset)->ETE_size;
+	if ((sword) pos >= (sword) limit)
+	    break;
+    }
+    return eteOffset;
+}
+
+/***********************************************************************
+ *		InsertAndStuffEvent
+ ***********************************************************************
+ * SYNOPSIS:	Give an entry its buffer: the screen range is updated, the
+ *		DayEvent stuffed and inserted into the visual tree (after
+ *		the previous entry's DayEvent, or first).
+ ***********************************************************************/
+static void
+InsertAndStuffEvent(optr dayPlan, ChunkHandle dayEvent, word eteOffset)
+{
+    byte *table = TableDeref(DayPlanDeref(dayPlan)->DPI_eventTable);
+    ChunkHandle reference = 0;
+    InsertChildFlags flags = ICO_FIRST;	/* assume the first child */
+
+    ETE(table, eteOffset)->ETE_handle = dayEvent;
+
+    /* update the header */
+    if (eteOffset < ETH(table)->ETH_screenFirst)
+	ETH(table)->ETH_screenFirst = eteOffset;
+    if (eteOffset > ETH(table)->ETH_screenLast)
+	ETH(table)->ETH_screenLast = eteOffset;
+
+    /* three cases: the true first, the first in the window, other */
+    if (eteOffset != ETH_SIZE) {
+	reference = ETE(table, eteOffset - ETE_SIZE)->ETE_handle;
+	if (reference)
+	    flags = ICO_AFTER_REFERENCE;
+    }
+    StuffDayEvent(dayEvent, reference, flags, eteOffset);
+}
+
+/***********************************************************************
+ *		DayPlanScreenScroll
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_CONTENT_TRACK_SCROLLING: the view scrolls; the
+ *		new document offset is kept and the screen updated from
+ *		the event at the new top.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_META_CONTENT_TRACK_SCROLLING
+{
+    word newOffset, oldOffset, off;
+    ScreenUpdateFlags flags;
+
+    GenSetupTrackingArgs(args);
+    pself = DayPlanDeref(oself);
+    newOffset = (word) args->TSP_newOrigin.PD_y;
+    oldOffset = pself->DPI_docOffset;
+    pself->DPI_docOffset = newOffset;
+    if (newOffset != oldOffset) {
+	/* store the new offset and request a screen update */
+	flags = ((sword) newOffset > (sword) oldOffset) ?
+	    SUF_STEAL_FROM_TOP : SUF_STEAL_FROM_BOTTOM;
+	off = ETH_SIZE;			/* assume the worst */
+	if (pself->DPI_flags & DP_FILE_VALID)
+	    off = DayPlanSearchByPosition(oself, newOffset);
+	@call oself::MSG_DP_SCREEN_UPDATE(off, flags | SUF_NO_REDRAW);
+    }
+    GenReturnTrackingArgs(args);
+}
+
+/***********************************************************************
+ *		DayPlanScrollIntoSubview
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_SCROLL_INTO_SUBVIEW: a scroll into the subview
+ *		(delayed through the queue by a MyText object, so the
+ *		DayPlan's height is right), on to the EventView.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_SCROLL_INTO_SUBVIEW
+{
+    (void) pself;
+    @send EventView::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(
+	params->MRVP_yFlags, params->MRVP_yMargin,
+	params->MRVP_xFlags, params->MRVP_xMargin,
+	params->MRVP_bounds.RD_bottom, params->MRVP_bounds.RD_right,
+	params->MRVP_bounds.RD_top, params->MRVP_bounds.RD_left);
+}
+
+/***********************************************************************
+ *		StuffDayEvent
+ ***********************************************************************
+ * SYNOPSIS:	Stuff a DayEvent with an entry's event (a normal, repeat,
+ *		virgin or header event) and insert it into the visual
+ *		tree.
+ * PASS:	dayEvent    = the DayEvent (in DPResource)
+ *		reference   = the DayEvent to insert after (with
+ *			      ICO_AFTER_REFERENCE), or DO_NOT_INSERT_VALUE
+ *			      not to insert it into the tree
+ *		insertFlags = InsertChildFlags
+ *		eteOffset   = the entry (of DPI_eventTable)
+ ***********************************************************************/
+void
+StuffDayEvent(ChunkHandle dayEvent, ChunkHandle reference,
+	      InsertChildFlags insertFlags, word eteOffset)
+{
+    optr dayPlan = @DayPlanObject;
+    optr event = ConstructOptr(DP_BLOCK, dayEvent);
+    ChunkHandle tableChunk = DayPlanDeref(dayPlan)->DPI_eventTable;
+    EventTableEntry *ete = ETE(TableDeref(tableChunk), eteOffset);
+    word group = ete->ETE_group;
+    word item = ete->ETE_item;
+    word year, monthDay, hourMinute;
+    word position;
+    CompChildFlags flags;
+
+    /* initialize the event */
+    if (!group) {
+	/* a virgin event, or a header */
+	year = ete->ETE_year;
+	monthDay = ETE_MONTH_DAY(ete);
+	hourMinute = ETE_HOUR_MINUTE(ete);
+	if (item)
+	    @call event::MSG_DE_INIT_HEADER(year, monthDay);
+	else
+	    @call event::MSG_DE_INIT_VIRGIN(year, monthDay, hourMinute);
+    } else if (group & REPEAT_MASK)
+	@call event::MSG_DE_INIT_REPEAT(eteOffset, tableChunk);
+    else
+	@call event::MSG_DE_INIT(group, item);
+
+    /* insert the event into the visual tree (the asm's VisInsertChild) */
+    if (reference == DO_NOT_INSERT_VALUE)
+	return;
+    switch (insertFlags & ICF_OPTIONS) {
+    case ICO_FIRST:
+	flags = CCO_FIRST;
+	break;
+    case ICO_LAST:
+	flags = CCO_LAST;
+	break;
+    default:
+	position = @call dayPlan::MSG_VIS_FIND_CHILD(
+					ConstructOptr(DP_BLOCK, reference));
+	if (position == (word) -1)
+	    flags = CCO_LAST;		/* no reference: add as last */
+	else if ((insertFlags & ICF_OPTIONS) == ICO_BEFORE_REFERENCE)
+	    flags = position;
+	else
+	    flags = position + 1;
+	break;
+    }
+    @call dayPlan::MSG_VIS_ADD_CHILD(event, flags);
+}
+
+/***********************************************************************
+ *		DayPlanPositionRange
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_POSITION_RANGE: position the DayEvents from an
+ *		entry on; the DayPlan gets the document's size, and is
+ *		invalidated (and the visible part redrawn) unless the
+ *		flags say not.  Out of coordinate space, the buffers
+ *		below go.
+ * PASS:	top	  = the Y position of the first entry
+ *		eteOffset = the entry to start at
+ *		flags	  = ScreenUpdateFlags (SUF_NO_REDRAW,
+ *			    SUF_NO_INVALIDATE)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_POSITION_RANGE
+{
+    PositionStruct ps;
+    ChunkHandle tableChunk;
+    byte *table;
+    word y = top;
+    word off = eteOffset;
+    word size;
+    ChunkHandle dayEvent;
+    VisInstance *vself;
+    word width, height, oldWidth, oldHeight;
+    GStateHandle gstate;
+
+    /* set up the PositionStruct */
+    ps.PS_totalWidth = pself->DPI_viewWidth;
+    ps.PS_timeHeight = pself->DPI_textHeight;
+    ps.PS_timeLeft = EVENT_TIME_OFFSET;
+    tableChunk = pself->DPI_eventTable;
+
+    /* position the DayEvents (until the end of the table) */
+    for (;;) {
+	table = TableDeref(tableChunk);
+	if (off >= ETH(table)->ETH_last)
+	    break;
+	size = ETE(table, off)->ETE_size;
+	dayEvent = ETE(table, off)->ETE_handle;
+	if (dayEvent && PositionDayEvent(dayEvent, &ps, y, size)) {
+	    /*
+	     * We ran out of screen space: all the buffers below this one
+	     * go, and it is the bottom of the screen
+	     */
+	    table = TableDeref(tableChunk);
+	    ETH(table)->ETH_screenLast = off;
+	    DayPlanRemoveBuffers(tableChunk, off + ETE_SIZE,
+				 ETH(table)->ETH_last - ETE_SIZE);
+	    break;
+	}
+	y += size;
+	off += ETE_SIZE;
+    }
+
+    /* reset my geometry; resize if necessary */
+    vself = ObjDerefVis(oself);
+    vself->VI_optFlags &= ~VOF_GEO_UPDATE_PATH;
+    pself = DayPlanDeref(oself);
+    width = pself->DPI_viewWidth;
+    height = pself->DPI_docHeight;
+    oldHeight = vself->VI_bounds.R_bottom - vself->VI_bounds.R_top + 1;
+    oldWidth = vself->VI_bounds.R_right - vself->VI_bounds.R_left + 1;
+    if (height != oldHeight || width != oldWidth) {
+	if (height > DP_MAX_COORD) {
+	    height = DP_MAX_COORD;	/* the maximum value */
+	    (void) DayPlanDisplayTooBigError();
+	}
+	vself = ObjDerefVis(oself);
+	vself->VI_optFlags |= VOF_GEO_UPDATE_PATH;
+	VisSetSize(oself, width, height);	/* the document size */
+    }
+
+    /* now update the children's geometry flags and possibly the image */
+    if (flags & SUF_NO_INVALIDATE)
+	return;
+    VisMarkInvalid(oself, VOF_WINDOW_INVALID, VUM_NOW);
+    if (flags & SUF_NO_REDRAW)
+	return;				/* one is pending */
+
+    /* invalidate only what is visible, to prevent needless redraws */
+    if (!VisQueryWindow(oself))
+	return;
+    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    vself = ObjDerefVis(oself);
+    pself = DayPlanDeref(oself);
+    GrInvalRect(gstate, 0, top, vself->VI_bounds.R_right,
+		pself->DPI_docOffset + pself->DPI_viewHeight + 1);
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		PositionDayEvent
+ ***********************************************************************
+ * SYNOPSIS:	Position a DayEvent and its time and text objects.  Past
+ *		the coordinate space, the document is too long (the error
+ *		box, once) and the event ends at DP_MAX_COORD.
+ * PASS:	dayEvent = the DayEvent (in DPResource)
+ *		ps	 = the PositionStruct (PS_flags and PS_hour are
+ *			   set here)
+ *		top	 = the Y document position
+ *		height	 = the DayEvent's height
+ * RETURN:	TRUE if the event did not fit
+ ***********************************************************************/
+Boolean
+PositionDayEvent(ChunkHandle dayEvent, PositionStruct *ps, word top,
+		 word height)
+{
+    optr event = ConstructOptr(DP_BLOCK, dayEvent);
+    DayEventInstance *de = DayEventDeref(event);
+    optr timeObj, textObj;
+    VisInstance *vis;
+    word bottom, left, right, timeBottom;
+    Boolean tooBig = FALSE;
+
+    /* first position the composite */
+    ps->PS_flags = de->DEI_stateFlags;
+    ps->PS_hour = de->DEI_timeHour;
+    timeObj = ConstructOptr(DP_BLOCK, de->DEI_timeHandle);
+    textObj = ConstructOptr(DP_BLOCK, de->DEI_textHandle);
+    bottom = top + height;
+    if (bottom > DP_MAX_COORD) {
+	/* the event window is getting too long: tell the user */
+	tooBig = DayPlanDisplayTooBigError();
+	bottom = DP_MAX_COORD;		/* reset the bottom boundary */
+    }
+    right = ps->PS_totalWidth;
+    vis = ObjDerefVis(event);
+    vis->VI_bounds.R_left = 0;
+    vis->VI_bounds.R_right = right;
+    vis->VI_bounds.R_top = top;
+    vis->VI_bounds.R_bottom = bottom;
+    vis->VI_optFlags &= ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+
+    /* now position the event's time object */
+    left = ps->PS_timeLeft;
+    timeBottom = top + ps->PS_timeHeight;
+    if (!(ps->PS_flags & EIF_HEADER))
+	right = left + timeWidth;
+    vis = ObjDerefVis(timeObj);
+    vis->VI_bounds.R_left = left;
+    vis->VI_bounds.R_right = right;
+    vis->VI_bounds.R_top = top;
+    vis->VI_bounds.R_bottom = timeBottom;
+    vis->VI_optFlags &= ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+    @call timeObj::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+
+    /* now position the event's text object (one pixel right of the
+     * time; always at 0 printing events in a month) */
+    left = right + 1;
+    if (systemStatus & SF_PRINT_MONTH_EVENTS)
+	left = 0;
+    vis = ObjDerefVis(textObj);
+    vis->VI_attrs |= VA_DRAWABLE | VA_DETECTABLE;
+    if (ps->PS_flags & EIF_HEADER)
+	vis->VI_attrs &= ~(VA_DRAWABLE | VA_DETECTABLE);
+    vis->VI_bounds.R_left = left;
+    vis->VI_bounds.R_right = ps->PS_totalWidth;
+    vis->VI_bounds.R_top = top;
+    vis->VI_bounds.R_bottom = bottom;
+    vis->VI_optFlags &= ~(VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH);
+    @call textObj::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    return tooBig;
+}
+
+/***********************************************************************
+ *		DayPlanDisplayTooBigError
+ ***********************************************************************
+ * SYNOPSIS:	The "document too large" error box (once).
+ * RETURN:	TRUE (the asm's carry: a bad size)
+ ***********************************************************************/
+static Boolean
+DayPlanDisplayTooBigError(void)
+{
+
+    if (!(systemStatus & SF_DOC_TOO_BIG_ERROR)) {
+	systemStatus |= SF_DOC_TOO_BIG_ERROR;
+	@send process::MSG_CALENDAR_DISPLAY_ERROR(CAL_ERROR_DOC_TOO_LARGE,
+						  NULL, NULL);
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		DayPlanChangePreferences
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_CHANGE_PREFERENCES: the preference flags take
+ *		effect: the template and header flags; the displayed
+ *		range is reloaded if the change affects it (one day or a
+ *		range); the global flags go to showFlags.  (The handler
+ *		uses the instance data, not the parameters.)
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_CHANGE_PREFERENCES
+{
+    PreferenceFlags pref = pself->DPI_prefFlags;
+    PreferenceFlags affects;
+
+    (void) start;
+    (void) end;
+    (void) flags;
+    (void) interval;
+    pself->DPI_prefFlags &= ~(PF_SINGLE | PF_RANGE | PF_GLOBAL);
+    pself->DPI_flags &= ~(DP_HEADERS | DP_TEMPLATE);
+    pself->DPI_flags |= pref & (DP_HEADERS | DP_TEMPLATE);  /* = PF_ */
+    affects = (pself->DPI_rangeLength == 1) ? PF_SINGLE : PF_RANGE;
+
+    /* check if we need to change the event window display */
+    if (pref & affects) {
+	pself->DPI_flags |= DP_RELOAD | DP_DIRTY;
+	@call oself::MSG_DP_SET_RANGE();
+    }
+
+    /* check if the globals have changed */
+    if (!(pref & PF_GLOBAL))
+	return;
+    showFlags |= SF_SHOW_TODAY_ON_RELAUNCH | SF_SHOW_NEW_DAY_ON_DATE_CHANGE;
+    if (!(pref & PF_ALWAYS_TODAY))
+	showFlags &= ~SF_SHOW_TODAY_ON_RELAUNCH;
+    if (!(pref & PF_DATE_CHANGE))
+	showFlags &= ~SF_SHOW_NEW_DAY_ON_DATE_CHANGE;
+}
+
+/***********************************************************************
+ *		DayPlanUndo
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_UNDO: undo an action (MSG_CALENDAR_UNDO to the
+ *		process, which has no handler for it in this build).  The
+ *		asm passed the selected event's group and item, which the
+ *		message has no parameters for in C.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_UNDO
+{
+
+    (void) pself;
+    (void) oself;
+    @call process::MSG_CALENDAR_UNDO();
+}
+
+/***********************************************************************
+ *		DayPlanQuickAdd
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_QUICK_ADD: add an empty event: after the selected
+ *		event (at the average of its time and the next event's of
+ *		the day), or at the first template time of the first day.
+ *		Nothing if the selected event's time is not valid.
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_QUICK_ADD
+{
+    ChunkHandle select;
+    optr event;
+    word hourMinute, year, monthDay, next, off;
+    byte *table;
+    ChunkHandle dayEvent;
+
+    /* see if the current event's time is valid */
+    @call oself::MSG_DP_ENSURE_EVENTS_VISIBLE();
+    select = @call oself::MSG_DP_GET_SELECT();
+    pself = DayPlanDeref(oself);
+    hourMinute = (pself->DPI_beginHour << 8) | pself->DPI_beginMinute;
+    if (select) {
+	event = ConstructOptr(OptrToHandle(oself), select);
+	if (@call event::MSG_DE_UPDATE_TIME())
+	    return;			/* an error: no event added */
+
+	/* update the event times being edited now */
+	(void) @call oself::MSG_DP_UPDATE_ALL_EVENTS();
+
+	/* get the event's date and time.  (The asm read the entry at the
+	 * end of the table if the selection was not found, and the next
+	 * entry's past the end for the last entry.) */
+	if (DayPlanSearchByBuffer(select, &off)) {
+	    table = LMemDeref(@EventTable);
+	    year = ETE(table, off)->ETE_year;
+	    monthDay = ETE_MONTH_DAY(ETE(table, off));
+	    if (ETE(table, off)->ETE_item != 1) {
+		/* not a header: at its time, or between it and the next */
+		hourMinute = ETE_HOUR_MINUTE(ETE(table, off));
+		if (hourMinute != EVENT_TIME_BLANK) {
+		    off += ETE_SIZE;
+		    if (off != ETH(table)->ETH_last &&
+			year == ETE(table, off)->ETE_year &&
+			monthDay == ETE_MONTH_DAY(ETE(table, off))) {
+			next = ETE_HOUR_MINUTE(ETE(table, off));
+			if ((sword) next >= (sword) hourMinute)
+			    hourMinute = CalcAverageTime(hourMinute, next);
+		    }
+		}
+	    }
+	    goto common;
+	}
+	pself = DayPlanDeref(oself);
+    }
+
+    /* else add an event to the top */
+    monthDay = (pself->DPI_startMonth << 8) | pself->DPI_startDay;
+    year = pself->DPI_startYear;
+
+common:
+    /* quickly add an event to the DayPlan */
+    (void) @call oself::MSG_DP_NEW_EVENT(year, monthDay, hourMinute,
+					 &dayEvent);
+}
+
+/***********************************************************************
+ *		DayPlanEnsureEventsVisible
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ENSURE_EVENTS_VISIBLE: in the calendar view, switch
+ *		to the events view (the View menu's list, as the user
+ *		would).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ENSURE_EVENTS_VISIBLE
+{
+    (void) pself;
+    (void) oself;
+    if (viewInfo & VT_CALENDAR) {
+	@send ViewViewList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							VT_EVENTS, FALSE);
+	@send ViewViewList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send ViewViewList::MSG_GEN_APPLY();
+    }
+    /* (the ink view: nothing) */
+}
+
+/***********************************************************************
+ *		CalcAverageTime
+ ***********************************************************************
+ * SYNOPSIS:	The average of two times (hours << 8 | minutes), rounded
+ *		up; time2 -1 (empty) gives time1.
+ ***********************************************************************/
+static word
+CalcAverageTime(word time1, word time2)
+{
+    word minutes;
+
+    if (time2 == EVENT_TIME_BLANK)
+	return time1;			/* no average */
+    minutes = (time2 >> 8) * 60 + (time2 & 0xff) +
+	(time1 >> 8) * 60 + (time1 & 0xff);
+    minutes = (minutes >> 1) + (minutes & 1);	/* always round up */
+    return (word) (((minutes / 60) << 8) | (minutes % 60));
+}
+
+/***********************************************************************
+ *		DayPlanAlarmSettings
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DP_ALARM_SETTINGS: bring up the alarm settings of the
+ *		selected event (updated first).
+ ***********************************************************************/
+@extern method DayPlanClass, MSG_DP_ALARM_SETTINGS
+{
+    optr event;
+
+    if (!pself->DPI_selectEvent)
+	return;
+    event = ConstructOptr(OptrToHandle(oself), pself->DPI_selectEvent);
+    (void) @call event::MSG_DE_UPDATE(DBUF_IF_NECESSARY);
+    @call event::MSG_DE_STUFF_ALARM();
+}
