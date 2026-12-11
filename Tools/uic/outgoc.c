@@ -76,6 +76,12 @@ static int  numOmitVarData = 0;
 /* -I: the include directories (char.def for monikers of data) */
 static char *incDirs[MAX_GOC_OPTIONS];
 static int  numIncDirs = 0;
+/* -C: data chunks the prolog has in C (GOC_CHUNK_TYPE_<chunk>, the
+ * type, and GOC_CHUNK_<chunk>, the initializer): data C cannot be made
+ * of as the .ui writes it (label arithmetic across a structure's macro,
+ * a structure whose C size is not the DOS16 one) */
+static char *prologChunks[MAX_GOC_OPTIONS];
+static int  numPrologChunks = 0;
 
 static int
 VarDataOmitted(const char *name, const char *className,
@@ -122,7 +128,22 @@ GocOption(int option, char *arg)
 	sourceFile = arg;
     } else if (option == 'I' && numIncDirs < MAX_GOC_OPTIONS) {
 	incDirs[numIncDirs++] = arg;
+    } else if (option == 'C' && numPrologChunks < MAX_GOC_OPTIONS) {
+	prologChunks[numPrologChunks++] = arg;
     }
+}
+
+static int
+PrologChunk(const char *name)
+{
+    int i;
+
+    for (i = 0; i < numPrologChunks; i++) {
+	if (strcmp(name, prologChunks[i]) == 0) {
+	    return 1;
+	}
+    }
+    return 0;
 }
 
 static int
@@ -234,6 +255,7 @@ GfpDiskOnly(const char *args, int alen)
  *		    or and xor not shl shr mod	the C operators
  *		    eq ne lt le gt ge		the C operators
  *		    12h 0ffh 101b 10d		C numbers (101b in hex)
+ *		    'scbk'	    's', 'c', 'b', 'k' (a char array's)
  *		    < a, b >	    { a, b } (a structure's values)
  *		    the rest as it is
  ***********************************************************************/
@@ -349,6 +371,19 @@ EspExprTo(Str *out, const char *in, int len)
 	    }
 	    if (p < end) {
 		p++;
+	    }
+	    if (c == '\'' && p - start > 3 &&
+		memchr(start, '\\', p - start) == NULL) {
+		/* 'scbk': Esp's characters, one by one in C */
+		const char *q;
+
+		for (q = start + 1; q < p - 1; q++) {
+		    char ch[8];
+
+		    sprintf(ch, "%s'%c'", q == start + 1 ? "" : ", ", *q);
+		    StrAdd(out, ch, -1);
+		}
+		continue;
 	    }
 	    StrAdd(out, start, p - start);
 	} else if (c == '<') {
@@ -2735,7 +2770,10 @@ OutputMonikerListExterns(void)
 static void
 OutputGocChunk(Symbol *sym)
 {
-    if (sym->flags & SYM_CHUNK_IS_EMPTY) {
+    if (PrologChunk(sym->name)) {
+	Output("@chunk GOC_CHUNK_TYPE_%s %s = GOC_CHUNK_%s;\n", sym->name,
+	       sym->name, sym->name);
+    } else if (sym->flags & SYM_CHUNK_IS_EMPTY) {
 	Output("@chunk byte %s[] = {};\n", sym->name);
     } else if (sym->flags & SYM_CHUNK_IS_STRUCTURE) {
 	uicerror(sym, "uic -g: a chunk of a structure is not written as goc "

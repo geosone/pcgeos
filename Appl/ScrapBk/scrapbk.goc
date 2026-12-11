@@ -1,0 +1,2046 @@
+/***********************************************************************
+ * scrapbk.goc -- scrapbk.asm in C: the Scrapbook, a document of scraps
+ * (transfer items), shown one at a time, cut, copied, pasted and
+ * imported.
+ *
+ * The build is scrapbk.asm's without GPC and SLIDE_SHOW_FEATURE
+ * (scrapbkInt.goh): no NO_BACKUP code (ScrapBookDocumentClass, the
+ * compression), no _REMEMBER_LAST_SCRAP (ScrapBookMetaQuit,
+ * ScrapbookRemember), no slide show (SlideShowClass,
+ * ScrapBookDrawSlideShow, ScrapbookApplicationQuit).
+ *
+ * A document's map block is a ScrapBookIndexHeader and a
+ * ScrapBookIndexEntry per scrap: the VM block of the scrap's
+ * ClipboardItemHeader, the C structure of the port as the clipboard
+ * keeps it in VM files (Port32/ABI.md 13ab, 13bz).
+ *
+ * Port32 (Port32/ABI.md 13bz): the block of
+ * MSG_SCRAPBOOK_PASTE_APPEND_TO_FILE is a ScrapBookAppendFileInfo (the
+ * disk handle a DiskHandle); the name block of a renamed scrap is
+ * freed (the asm kept it); a paste without a file lets the clipboard
+ * item go.
+ ***********************************************************************/
+@include "scrapbkInt.goh"
+@include "scrapbkObjs.goh"
+@include <Internal/convert.goh>
+#include <initfile.h>
+#include <library.h>
+#include <resource.h>
+#include <token.h>
+#include <gstring.h>
+#include <hugearr.h>
+#include <chunkarr.h>
+#include <file.h>
+#include <geode.h>
+#include <char.h>
+#include <string.h>
+
+@classdecl ScrapBookClass, neverSaved;
+@classdecl ScrapbookApplicationClass;
+@classdecl ScrapBookListClass;
+
+/***********************************************************************
+ *		Variables (idata, udata)
+ ***********************************************************************/
+
+static const char scrapMaxCat[] = "scrapbook";
+static const char warningSizeKey[] = "warningSize";
+static const char errorSizeKey[] = "errorSize";
+
+/* the open document: its VM file (0: none) and its GenDocument (0 in
+ * engine mode, MSG_SCRAPBOOK_PASTE_APPEND_TO_FILE) */
+static VMFileHandle currentScrapFile;
+static optr currentDoc;
+/* the scrap shown (0-based) and the format it is shown as */
+static word currentScrap;
+static word currentFormat;
+/* the window of the view of gstrings and bitmaps */
+static WindowHandle gStringWindow;
+/* "20000. scrap-name" */
+static TCHAR scrapNameMonikerBuffer[7 + CLIPBOARD_ITEM_NAME_LENGTH + 1];
+/* whether paste is possible (a document is open) */
+static Boolean canPaste;
+/* the page shown across a shutdown: 0 when the application opens, the
+ * extra state's when restoring, the current scrap's when the document
+ * is detached, 0 when it is closed */
+static word lastViewedPage;
+/* the application the Scrapbook was started by (its ALB_dataFile) */
+static char callerAppName[GEODE_NAME_SIZE + GEODE_NAME_EXT_SIZE + 1];
+static GeodeHandle callerAppToken;
+/* the text format pasted last (MSG_SCRAPBOOK_PASTE_APPEND_TO_FILE) */
+static VMChain pastedTextFormat;
+static word warningSize, errorSize;
+
+static void ShowCurrentScrap(void);
+static Boolean SaveCurrentScrapName(void);
+static void ResetScrapNameList(void);
+static void ClearScrapView(void);
+static void EnableScrapBook(void);
+static void DisableScrapBook(void);
+static void DisableNoScrapItems(void);
+static void ScrapError(optr string);
+static void PasteCommon(Boolean atEnd);
+static void ScrapbookChangeIcon(optr string);
+static void ScrapbookAddGCNList(void);
+static void ScrapbookRemoveGCNList(void);
+
+/***********************************************************************
+ *		The user levels (AppInitExit)
+ ***********************************************************************/
+
+/*
+ * ScrapbookApplicationAttach: the options menu goes when the system
+ * says so
+ */
+@method ScrapbookApplicationClass, MSG_META_ATTACH_OBJECT
+{
+    (void) flags;
+    (void) appLaunchBlock;
+    (void) extraState;
+    if (!(UserGetInterfaceOptions() & UIIO_OPTIONS_MENU))
+	@call OptionsMenu::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @callsuper();
+}
+
+static const char featuresKey[] = "features";
+
+/* the features of each UIInterfaceLevel */
+static const ScrapbookFeatures featuresTable[] = {
+    INTRODUCTORY_FEATURES,
+    BEGINNING_FEATURES,
+    INTERMEDIATE_FEATURES,
+    ADVANCED_FEATURES
+};
+
+#define NUM_LEVELS	(sizeof(featuresTable) / sizeof(featuresTable[0]))
+
+/*
+ * ScrapbookApplicationLoadOptions (MSG_META_LOAD_OPTIONS,
+ * MSG_META_RESET_OPTIONS): the superclass; without "features" in the
+ * .ini category the user level list is set for the system's launch
+ * level.
+ */
+static void
+ScrapbookApplicationLoadOptions(optr oself)
+{
+    char cat[INI_CATEGORY_BUFFER_SIZE];
+    word value;
+    ScrapbookFeatures features;
+
+    @call oself::MSG_META_GET_INI_CATEGORY(cat);
+    if (!InitFileReadInteger(cat, featuresKey, &value))
+	return;
+    features = featuresTable[UserGetDefaultLaunchLevel()];
+    if (@call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION() == features)
+	return;
+    @call UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(features,
+								 FALSE);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send UserLevelList::MSG_GEN_APPLY();
+}
+
+@method ScrapbookApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    ScrapbookApplicationLoadOptions(oself);
+}
+
+@method ScrapbookApplicationClass, MSG_META_RESET_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    ScrapbookApplicationLoadOptions(oself);
+}
+
+#define UT(o)		{ GAUC_USABILITY, o }
+#define UT_END(o)	{ GAUTF_END_OF_LIST | GAUC_USABILITY, o }
+#define UT_RECALC_END(o) \
+	{ GAUTF_END_OF_LIST | GAUC_RECALC_CONTROLLER, o }
+
+static const GenAppUsabilityTuple gotoPageDialogList[] = {
+    UT(@ScrapNameBox),
+    UT_END(@ScrapNameBoxTrigger)
+};
+
+static const GenAppUsabilityTuple pasteAtEndList[] = {
+    UT_END(@PasteAtEndTrigger)
+};
+
+static const GenAppUsabilityTuple importingList[] = {
+    UT_END(@ScrapBookImporter)
+};
+
+/* the lists of the ScrapbookFeatures bits, from the top bit down */
+static const GenAppUsabilityTuple * const usabilityTable[] = {
+    gotoPageDialogList,			/* SF_GOTO_PAGE_DIALOG */
+    pasteAtEndList,			/* SF_PASTE_AT_END */
+    importingList			/* SF_IMPORTING */
+};
+
+#define USABILITY_TABLE_LENGTH \
+    (sizeof(usabilityTable) / sizeof(usabilityTable[0]))
+
+static const GenAppUsabilityTuple levelTable[] = {
+    UT_RECALC_END(@ScrapUIDocControl)
+};
+
+/*
+ * ScrapbookApplicationUpdateAppFeatures: the general routine with our
+ * tables
+ */
+@method ScrapbookApplicationClass, MSG_GEN_APPLICATION_UPDATE_APP_FEATURES
+{
+    (void) pself;
+    (void) table;
+    (void) tableLength;
+    (void) levelTable;
+    @call oself::MSG_GEN_APPLICATION_UPDATE_FEATURES_VIA_TABLE(
+		unReparentObject, reparentObject,
+		(GenAppUsabilityTuple *) levelTable, USABILITY_TABLE_LENGTH,
+		(void *) usabilityTable, appOpeningFlag, oldLevel, level,
+		featuresChanged, featuresOn);
+}
+
+/*
+ * ScrapbookApplicationSetUserLevel: the features set, and the level of
+ * the table entry with exactly these features, else the level of the
+ * entry closest in bits (the first one on a tie)
+ */
+@method ScrapbookApplicationClass, MSG_SCRAPBOOK_APPLICATION_SET_USER_LEVEL
+{
+    ScrapbookFeatures features = (ScrapbookFeatures) selection;
+    word i, bits, n, best = 16;
+    UIInterfaceLevel level = UIIL_INTRODUCTORY;
+    UIInterfaceLevel bestLevel = UIIL_INTRODUCTORY;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    for (i = 0; i < NUM_LEVELS; i++, level++) {
+	if (features == featuresTable[i])
+	    break;
+	bits = features ^ featuresTable[i];
+	for (n = 0; bits; bits >>= 1)
+	    n += bits & 1;
+	if (n < best) {
+	    best = n;
+	    bestLevel = level;
+	}
+    }
+    if (i == NUM_LEVELS)
+	level = bestLevel;
+    @call oself::MSG_GEN_APPLICATION_SET_APP_FEATURES(features);
+    @call oself::MSG_GEN_APPLICATION_SET_APP_LEVEL(level);
+}
+
+/* ScrapbookApplicationChangeUserLevel: the user level dialog applied */
+@method ScrapbookApplicationClass,
+		MSG_SCRAPBOOK_APPLICATION_CHANGE_USER_LEVEL
+{
+    (void) pself;
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+}
+
+/*
+ * ScrapbookApplicationCancelUserLevel: the level list back at the
+ * features and the dialog dismissed
+ */
+@method ScrapbookApplicationClass,
+		MSG_SCRAPBOOK_APPLICATION_CANCEL_USER_LEVEL
+{
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+					pself->GAI_appFeatures, FALSE);
+    @send SetUserLevelDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/*
+ * ScrapbookApplicationQueryResetOptions: the options reset if the user
+ * says yes
+ */
+@method ScrapbookApplicationClass,
+		MSG_SCRAPBOOK_APPLICATION_QUERY_RESET_OPTIONS
+{
+    (void) pself;
+    if (UserStandardDialogOptr((char *) 0, (void *) 0, NullOptr, NullOptr,
+			       @ResetOptionsQueryString,
+			       (CustomDialogBoxFlags)
+			       ((CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				(GIT_AFFIRMATION <<
+				 CDBF_INTERACTION_TYPE_OFFSET))) == IC_YES)
+	@call oself::MSG_META_RESET_OPTIONS();
+}
+
+/*
+ * ScrapbookApplicationInitiateFineTune: the features list set from the
+ * level list and the fine tune dialog brought up
+ */
+@method ScrapbookApplicationClass,
+		MSG_SCRAPBOOK_APPLICATION_INITIATE_FINE_TUNE
+{
+    word features;
+
+    (void) pself;
+    features = @call UserLevelList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send FeaturesList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(features, 0);
+    @send FineTuneDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * ScrapbookApplicationFineTune: the fine tuned features into the level
+ * list (modified)
+ */
+@method ScrapbookApplicationClass, MSG_SCRAPBOOK_APPLICATION_FINE_TUNE
+{
+    word features;
+
+    (void) pself;
+    features =
+	@call FeaturesList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(features,
+								 FALSE);
+    @send UserLevelList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+}
+
+/***********************************************************************
+ *		Opening and closing (AppInitExit)
+ ***********************************************************************/
+
+/* the header size limits of the .ini file (the defaults without) */
+static void
+ReadSizeLimits(void)
+{
+    word value;
+
+    warningSize = HEADER_WARNING_SIZE;
+    if (!InitFileReadInteger(scrapMaxCat, warningSizeKey, &value))
+	warningSize = value;
+    errorSize = HEADER_ERROR_SIZE;
+    if (!InitFileReadInteger(scrapMaxCat, errorSizeKey, &value))
+	errorSize = value;
+}
+
+/* the process as an optr (the clipboard's and the GCN list's) */
+static optr
+ProcessOptr(void)
+{
+    return ConstructOptr(GeodeGetProcessHandle(), 0);
+}
+
+/* ScrapbookCopyCallerApp: the caller's geode name kept and looked up */
+static void
+ScrapbookCopyCallerApp(const char *name)
+{
+    memcpy(callerAppName, name, GEODE_NAME_SIZE + GEODE_NAME_EXT_SIZE);
+    callerAppToken = GeodeFind(callerAppName,
+			       GEODE_NAME_SIZE + GEODE_NAME_EXT_SIZE, 0, 0);
+}
+
+static Boolean SetScrapViewContent(word manufacturer, word type);
+
+/*
+ * ScrapBookOpenApplication: the limits read, the page of the extra
+ * state, the caller of the launch block (its name after a null in
+ * ALB_dataFile: the Scrapbook opens its document itself); the
+ * superclass; the text object on the clipboard file, notified of the
+ * clipboard, everything disabled until a document opens
+ */
+@method ScrapBookClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    ReadSizeLimits();
+    lastViewedPage = 0;
+    if (extraState) {
+	ScrapBookExtraState *es = MemLock(extraState);
+
+	lastViewedPage = es->SBES_currentPage;
+	MemUnlock(extraState);
+    }
+    if (launchBlock) {
+	AppLaunchBlock *alb = MemLock(launchBlock);
+
+	if (!alb->ALB_dataFile[0] && alb->ALB_dataFile[1]) {
+	    ScrapbookCopyCallerApp(&alb->ALB_dataFile[1]);
+	    ScrapbookChangeIcon(@NewMonikerString);
+	    ScrapbookAddGCNList();
+	}
+	MemUnlock(launchBlock);
+    }
+    currentScrapFile = 0;
+    currentFormat = CIF_TEXT;
+    gStringWindow = 0;
+    canPaste = FALSE;
+
+    @callsuper();
+
+    @call ScrapText::MSG_VIS_TEXT_SET_VM_FILE(ClipboardGetClipboardFile());
+    (void) SetScrapViewContent(MANUFACTURER_ID_GEOWORKS, CIF_TEXT);
+    ClipboardAddToNotificationList(ProcessOptr());
+    DisableScrapBook();
+}
+
+/*
+ * ScrapBookCloseApplication: no more clipboard notices; the superclass;
+ * the page shown saved in an extra state block of our own
+ */
+@method ScrapBookClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle mh;
+
+    ClipboardRemoveFromNotificationList(ProcessOptr());
+    (void) @callsuper();
+    mh = MemAlloc(sizeof(ScrapBookExtraState), HF_DYNAMIC | HF_SHARABLE,
+		  HAF_LOCK);
+    if (mh) {
+	ScrapBookExtraState *es = MemDeref(mh);
+
+	es->SBES_currentPage = lastViewedPage;
+	MemUnlock(mh);
+    }
+    if (callerAppName[0])
+	ScrapbookRemoveGCNList();
+    return mh;
+}
+
+/*
+ * ScrapBookInstallToken: the superclass, then the document's token
+ * ("scbk", Geoworks) from DatafileMonikerList unless it is there
+ */
+@method ScrapBookClass, MSG_GEN_PROCESS_INSTALL_TOKEN
+{
+    @callsuper();
+    if (TokenGetTokenInfo(TOKEN_CHARS('s', 'c', 'b', 'k'),
+			  MANUFACTURER_ID_GEOWORKS, NULL))
+	return;
+    (void) TokenDefineToken(TOKEN_CHARS('s', 'c', 'b', 'k'),
+			    MANUFACTURER_ID_GEOWORKS,
+			    @DatafileMonikerList, 0);
+}
+
+/***********************************************************************
+ *		Small helpers
+ ***********************************************************************/
+
+/* SendAbleMessage: an object enabled or not, now */
+static void
+SetEnabled(optr o, Boolean on)
+{
+    if (on)
+	@call o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* the map block locked: the header (the entries follow it) */
+static ScrapBookIndexHeader *
+ScrapBookLockMap(MemHandle *mh)
+{
+    return VMLock(currentScrapFile, VMGetMapBlock(currentScrapFile), mh);
+}
+
+/* the entries of a locked map block */
+#define ENTRIES(h)	((ScrapBookIndexEntry *) ((h) + 1))
+
+/* GetNumScraps: the scraps of the document (0 without one) */
+static word
+GetNumScraps(void)
+{
+    ScrapBookIndexHeader *h;
+    MemHandle mh;
+    word n;
+
+    if (!currentScrapFile)
+	return 0;
+    h = ScrapBookLockMap(&mh);
+    n = h->SBIH_numScraps;
+    VMUnlock(mh);
+    return n;
+}
+
+/* ASCIIizeWordAX: the number in decimal at p; past its last digit */
+static TCHAR *
+ASCIIizeWord(word value, TCHAR *p)
+{
+    TCHAR digits[6];
+    int n = 0;
+
+    do {
+	digits[n++] = (TCHAR) ('0' + value % 10);
+	value /= 10;
+    } while (value);
+    while (n > 0)
+	*p++ = digits[--n];
+    return p;
+}
+
+/* ScrapError: an error box with the string */
+static void
+ScrapError(optr string)
+{
+    (void) UserStandardDialogOptr((char *) 0, (void *) 0, NullOptr,
+				  NullOptr, string,
+				  (CustomDialogBoxFlags)
+				  ((CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+				   (GIT_NOTIFICATION <<
+				    CDBF_INTERACTION_TYPE_OFFSET)));
+}
+
+/* ScrapQuery: a warning box asking yes or no; the answer */
+static word
+ScrapQuery(optr string)
+{
+    return UserStandardDialogOptr((char *) 0, (void *) 0, NullOptr,
+				  NullOptr, string,
+				  (CustomDialogBoxFlags)
+				  ((CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+				   (GIT_AFFIRMATION <<
+				    CDBF_INTERACTION_TYPE_OFFSET)));
+}
+
+/***********************************************************************
+ *		The clipboard and the view (CommonCode)
+ ***********************************************************************/
+
+/*
+ * ScrapBookNotifyNormalTransferItemChanged: with a document open, the
+ * paste triggers enabled if there is an item to paste
+ */
+@method ScrapBookClass, MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    ClipboardQueryArgs qa;
+    Boolean any;
+
+    if (canPaste != TRUE)
+	return;
+    ClipboardQueryItem(TIF_NORMAL, &qa);
+    any = qa.CQA_numFormats != 0;
+    ClipboardDoneWithItem(qa.CQA_header);
+    SetEnabled(@PasteTrigger, any);
+    SetEnabled(@PasteAtEndTrigger, any);
+}
+
+/*
+ * DrawScrap: the current scrap's bitmap or gstring (the first of its
+ * Geoworks formats; a gstring moved so that its bounds start at 0, 0:
+ * GeoDraw's scraps are centered on 0, 0) into the window
+ */
+static void
+DrawScrap(WindowHandle win)
+{
+    GStateHandle gs = GrCreateState(win);
+    ScrapBookIndexHeader *h;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    VMBlockHandle item;
+    word i;
+
+    GrBeginUpdate(gs);
+    if (GetNumScraps() > currentScrap && currentScrapFile) {
+	h = ScrapBookLockMap(&mh);
+	item = ENTRIES(h)[currentScrap].SBIE_vmBlock;
+	VMUnlock(mh);
+	cih = VMLock(currentScrapFile, item, &mh);
+	for (i = 0; i < cih->CIH_formatCount; i++) {
+	    ClipboardItemFormatInfo *fi = &cih->CIH_formats[i];
+	    VMBlockHandle block = VMCHAIN_GET_VM_BLOCK(fi->CIFI_vmChain);
+
+	    if (ManufacturerFromFormatID(fi->CIFI_format) !=
+		MANUFACTURER_ID_GEOWORKS)
+		continue;
+	    if (TypeFromFormatID(fi->CIFI_format) == CIF_GRAPHICS_STRING) {
+		GStateHandle gstr;
+		Rectangle b;
+		word last;
+
+		VMUnlock(mh);
+		gstr = GrLoadGString(currentScrapFile, GST_VMEM, block);
+		GrGetGStringBounds(gstr, gs, 0, &b);
+		GrSetGStringPos(gstr, GSSPT_BEGINNING, 0);
+		(void) GrDrawGString(gs, gstr, (sword) -b.R_left,
+				     (sword) -b.R_top, 0, &last);
+		/* only the header: the VM blocks stay */
+		GrDestroyGString(gstr, gs, GSKT_LEAVE_DATA);
+		goto done;
+	    }
+	    if (TypeFromFormatID(fi->CIFI_format) == CIF_BITMAP) {
+		VMUnlock(mh);
+		GrDrawHugeBitmap(gs, 0, 0, currentScrapFile, block);
+		goto done;
+	    }
+	}
+	VMUnlock(mh);
+    }
+done:
+    GrEndUpdate(gs);
+    GrDestroyState(gs);
+}
+
+/* ScrapBookExposed: the window kept, the scrap drawn */
+@method ScrapBookClass, MSG_META_EXPOSED
+{
+    gStringWindow = win;
+    DrawScrap(win);
+}
+
+/* ScrapBookViewWinClosed: no window any more */
+@method ScrapBookClass, MSG_META_CONTENT_VIEW_WIN_CLOSED
+{
+    gStringWindow = 0;
+    @callsuper();
+}
+
+/* ScrapBookNameBox: the name saved, the "Go to Page" box up */
+@method ScrapBookClass, MSG_SCRAPBOOK_NAMEBOX
+{
+    (void) SaveCurrentScrapName();
+    @send ScrapNameBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* ScrapBookShowScrap: the scrap selected in the list shown */
+static void
+ShowSelectedScrap(void)
+{
+    word sel = @call ScrapNameList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (sel == GIGS_NONE)
+	return;
+    (void) SaveCurrentScrapName();
+    currentScrap = sel;
+    ShowCurrentScrap();
+}
+
+@method ScrapBookClass, MSG_SCRAPBOOK_SHOW_SCRAP
+{
+    ShowSelectedScrap();
+}
+
+/* ScrapBookShowScrapStatus: shown at once when the list is in the
+ * primary, not when it is in the dialog */
+@method ScrapBookClass, MSG_SCRAPBOOK_SHOW_SCRAP_STATUS
+{
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    if (@call ScrapBody::MSG_GEN_FIND_CHILD(@ScrapNameList) == (word) -1)
+	return;
+    ShowSelectedScrap();
+}
+
+/*
+ * ScrapBookRequestMoniker: the list's entry "n. name", cut with an
+ * ellipsis to the list's 25 average characters; the current scrap's
+ * selected
+ */
+static void SetCurrentScrapInScrapNameList(void);
+
+@method ScrapBookClass, MSG_SCRAPBOOK_SCRAP_LIST_REQUEST_ENTRY_MONIKER
+{
+    ScrapBookIndexHeader *h;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    VMBlockHandle block;
+    GStateHandle gs;
+    TCHAR *p;
+
+    (void) list;
+    if (!currentScrapFile)
+	return;
+    h = ScrapBookLockMap(&mh);
+    if (item >= h->SBIH_numScraps) {
+	VMUnlock(mh);
+	return;
+    }
+    block = ENTRIES(h)[item].SBIE_vmBlock;
+    VMUnlock(mh);
+    cih = VMLock(currentScrapFile, block, &mh);
+
+    p = ASCIIizeWord(item + 1, scrapNameMonikerBuffer);
+    *p++ = '.';
+    *p++ = ' ';
+    strncpy(p, cih->CIH_name, CLIPBOARD_ITEM_NAME_LENGTH + 1);
+    p[CLIPBOARD_ITEM_NAME_LENGTH] = '\0';
+
+    gs = @call ScrapNameList::MSG_VIS_VUP_CREATE_GSTATE();
+    if (gs) {
+	word len = LocalStringLength(scrapNameMonikerBuffer);
+	word width = GrTextWidth(gs, scrapNameMonikerBuffer, len);
+	word avail = 25 * (byte) GrFontMetrics(gs,
+					GFMI_AVERAGE_WIDTH_ROUNDED);
+
+	if (width > avail) {
+	    word target = avail -
+		(word) (GrCharWidth(gs, C_ELLIPSIS) >> 16);
+
+	    /* (as the asm: no shorter than one character) */
+	    for (len--; len > 0; len--)
+		if (GrTextWidth(gs, scrapNameMonikerBuffer, len) <= target)
+		    break;
+	    scrapNameMonikerBuffer[len] = C_ELLIPSIS;
+	    scrapNameMonikerBuffer[len + 1] = '\0';
+	}
+	GrDestroyState(gs);
+    }
+    @call ScrapNameList::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item,
+						scrapNameMonikerBuffer);
+    if (item == currentScrap)
+	SetCurrentScrapInScrapNameList();
+    VMUnlock(mh);
+}
+
+/* ScrapBookNext: the next scrap (after the last the first) */
+@method ScrapBookClass, MSG_SCRAPBOOK_NEXT
+{
+    ScrapBookIndexHeader *h;
+    MemHandle mh;
+
+    (void) SaveCurrentScrapName();
+    if (!currentScrapFile)
+	return;
+    h = ScrapBookLockMap(&mh);
+    if (h->SBIH_numScraps) {
+	currentScrap++;
+	if (currentScrap == h->SBIH_numScraps)
+	    currentScrap = 0;
+    }
+    VMUnlock(mh);
+    ShowCurrentScrap();
+}
+
+/* ScrapBookPrevious: the previous scrap (before the first the last) */
+@method ScrapBookClass, MSG_SCRAPBOOK_PREVIOUS
+{
+    ScrapBookIndexHeader *h;
+    MemHandle mh;
+
+    (void) SaveCurrentScrapName();
+    if (!currentScrapFile)
+	return;
+    h = ScrapBookLockMap(&mh);
+    if (h->SBIH_numScraps) {
+	if (currentScrap == 0)
+	    currentScrap = h->SBIH_numScraps;
+	currentScrap--;
+    }
+    VMUnlock(mh);
+    ShowCurrentScrap();
+}
+
+/* ScrapBookVMFileDirty: the document group told (not in engine mode) */
+@method ScrapBookClass, MSG_META_VM_FILE_DIRTY
+{
+    if (!currentDoc)
+	return;
+    @send ScrapAppDocControl::MSG_GEN_DOCUMENT_GROUP_MARK_DIRTY_BY_FILE(file);
+}
+
+/*
+ * ScrapBookTextUserModified: a name typed dirties the document (its map
+ * block: the dirty notice comes back as MSG_META_VM_FILE_DIRTY); not
+ * the SET_TEXT and SET_CLEAN of showing a scrap
+ */
+@method ScrapBookClass, MSG_META_TEXT_USER_MODIFIED
+{
+    MemHandle mh;
+
+    if (obj != @ScrapName)
+	return;
+    if (!@call ScrapName::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE())
+	return;
+    if (!currentScrapFile)
+	return;
+    (void) ScrapBookLockMap(&mh);
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		The document
+ ***********************************************************************/
+
+/*
+ * InitializeDocumentFile: the new file used, told of dirty blocks and
+ * updated asynchronously; an empty map block, saved; with a GenDocument
+ * (not in engine mode) the view cleared and the controls enabled
+ */
+static void
+InitializeDocumentFile(optr document, VMFileHandle file)
+{
+    ScrapBookIndexHeader *h;
+    VMBlockHandle block;
+    MemHandle mh;
+
+    currentScrapFile = file;
+    currentDoc = document;
+    VMSetAttributes(file, VMA_NOTIFY_DIRTY, VMA_SYNC_UPDATE);
+    block = VMAlloc(file, sizeof(ScrapBookIndexHeader), 0);
+    VMSetMapBlock(file, block);
+    h = VMLock(file, block, &mh);
+    h->SBIH_numScraps = 0;
+    VMDirty(mh);
+    VMUnlock(mh);
+    (void) VMSave(file);
+    if (!currentDoc)
+	return;
+    currentScrap = 0;
+    ClearScrapView();
+    EnableScrapBook();
+}
+
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_INITIALIZE_DOCUMENT_FILE
+{
+    InitializeDocumentFile(document, file);
+    return FALSE;
+}
+
+/*
+ * ScrapBookDocOutputAttachUItoDocument: the file used; without a map
+ * block it is no Scrapbook document; else the last page viewed shown
+ */
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_ATTACH_UI_TO_DOCUMENT
+{
+    currentScrapFile = file;
+    currentDoc = document;
+    if (!VMGetMapBlock(file)) {
+	currentScrap = 0;
+	currentScrapFile = 0;
+	ScrapError(@InvalidScrapBookFileString);
+	return;
+    }
+    currentScrap = lastViewedPage;
+    ShowCurrentScrap();
+    EnableScrapBook();
+    ResetScrapNameList();
+}
+
+/* ScrapBookDocOutputWriteCachedDataToFile: the name typed saved */
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_WRITE_CACHED_DATA_TO_FILE
+{
+    (void) document;
+    (void) file;
+    (void) SaveCurrentScrapName();
+}
+
+/* ScrapBookDocOutputSaveAsCompleted: the new file used */
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_SAVE_AS_COMPLETED
+{
+    (void) document;
+    currentScrapFile = file;
+}
+
+/*
+ * ScrapBookDocOutputReadCachedDataFromFile: (a revert) the name saved,
+ * the view cleared: the file is opened again later
+ */
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_READ_CACHED_DATA_FROM_FILE
+{
+    (void) document;
+    (void) file;
+    (void) SaveCurrentScrapName();
+    currentScrapFile = 0;
+    currentScrap = 0;
+    ClearScrapView();
+}
+
+/*
+ * ScrapBookDocOutputDestroyUIForDocument: the page kept when the
+ * application detaches (else the first next time); no document
+ */
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_DESTROY_UI_FOR_DOCUMENT
+{
+    (void) document;
+    (void) file;
+    lastViewedPage = 0;
+    if (@call ScrapBookApp::MSG_GEN_APPLICATION_GET_STATE() & AS_DETACHING)
+	lastViewedPage = currentScrap;
+    currentScrapFile = 0;
+    currentScrap = 0;
+    ClearScrapView();
+    DisableScrapBook();
+}
+
+/* ScrapBookDocOutputDetachUI: the page kept; no document */
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_DETACH_UI_FROM_DOCUMENT
+{
+    (void) document;
+    (void) file;
+    lastViewedPage = currentScrap;
+    currentScrapFile = 0;
+    currentScrap = 0;
+    ClearScrapView();
+    DisableScrapBook();
+}
+
+/*
+ * ScrapBookDocOutputUpdateEarlierIncompatibleDocument: a 1.X document
+ * converted by the convert library (the protocol raised)
+ */
+@method ScrapBookClass, MSG_META_DOC_OUTPUT_UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT
+{
+    GeodeHandle lib;
+    GeodeLoadError err;
+    ConvertOldScrapbookDocumentFunc *convert;
+
+    (void) document;
+    *error = 0;
+    FileSetCurrentPath(CONVERT_LIB_DISK_HANDLE, CONVERT_LIB_DIR);
+    lib = GeodeUseLibrary(CONVERT_LIB_PATH, CONVERT_PROTO_MAJOR,
+			  CONVERT_PROTO_MINOR, &err);
+    if (!lib)
+	return TRUE;
+    convert = (ConvertOldScrapbookDocumentFunc *)
+	ProcGetLibraryEntry(lib, CONVERT_ENTRY_OLD_SCRAPBOOK_DOCUMENT);
+    convert(file);
+    GeodeFreeLibrary(lib);
+    *error = (word) -1;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		The scrap's name
+ ***********************************************************************/
+
+/* SaveNameInScrap: the name (a block, 0: none) into the current
+ * scrap's header */
+static void
+SaveNameInScrap(MemHandle name)
+{
+    ScrapBookIndexHeader *h;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    VMBlockHandle block;
+
+    h = ScrapBookLockMap(&mh);
+    block = ENTRIES(h)[currentScrap].SBIE_vmBlock;
+    VMUnlock(mh);
+    cih = VMLock(currentScrapFile, block, &mh);
+    VMDirty(mh);
+    cih->CIH_name[0] = '\0';
+    if (name) {
+	strncpy(cih->CIH_name, MemLock(name), CLIPBOARD_ITEM_NAME_LENGTH + 1);
+	cih->CIH_name[CLIPBOARD_ITEM_NAME_LENGTH] = '\0';
+	MemUnlock(name);
+	MemFree(name);
+    }
+    VMUnlock(mh);
+}
+
+/*
+ * SaveCurrentScrapName: a name typed in ScrapName saved in the scrap
+ * (the field clean again, the list's names anew); TRUE if one was
+ */
+static Boolean
+SaveCurrentScrapName(void)
+{
+    MemHandle name;
+
+    if (!GetNumScraps())
+	return FALSE;
+    if (!@call ScrapName::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE())
+	return FALSE;
+    name = @call ScrapName::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    SaveNameInScrap(name);
+    @call ScrapName::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    ResetScrapNameList();
+    return TRUE;
+}
+
+/* ResetScrapNameList: the list as many entries as scraps, the current
+ * one selected */
+static void
+ResetScrapNameList(void)
+{
+    @call ScrapNameList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(GetNumScraps());
+    if (currentScrap != (word) -1)
+	@call ScrapNameList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							currentScrap, FALSE);
+}
+
+/* ScrapBookScrapNameCR: the name typed saved */
+@method ScrapBookClass, MSG_SCRAPBOOK_SCRAPNAME_CR
+{
+    (void) stateFlags;
+    (void) SaveCurrentScrapName();
+}
+
+/***********************************************************************
+ *		Enabling and disabling
+ ***********************************************************************/
+
+/* AbleCommon: the controls of a document */
+static void
+AbleCommon(Boolean on)
+{
+    SetEnabled(@ScrapNext, on);
+    SetEnabled(@ScrapPrevious, on);
+    SetEnabled(@ScrapNameBox, on);
+    SetEnabled(@ScrapNameBoxTrigger, on);
+    SetEnabled(@ScrapNameControlShow, on);
+    SetEnabled(@ScrapName, on);
+    SetEnabled(@ScrapNumber, on);
+    SetEnabled(@CutTrigger, on);
+    SetEnabled(@DeleteTrigger, on);
+    SetEnabled(@CopyTrigger, on);
+    SetEnabled(@ScrapBody, on);
+    SetEnabled(@ScrapBookImporter, on);
+}
+
+/* DisableNoScrapItems: what needs a scrap */
+static void
+DisableNoScrapItems(void)
+{
+    SetEnabled(@ScrapName, FALSE);
+    SetEnabled(@DeleteTrigger, FALSE);
+    SetEnabled(@CutTrigger, FALSE);
+    SetEnabled(@CopyTrigger, FALSE);
+    SetEnabled(@ScrapNameControlShow, FALSE);
+    SetEnabled(@ScrapPrevious, FALSE);
+    SetEnabled(@ScrapNext, FALSE);
+    SetEnabled(@ScrapNameBoxTrigger, FALSE);
+}
+
+/* DisableOneScrapItems: what needs more than one scrap */
+static void
+DisableOneScrapItems(void)
+{
+    SetEnabled(@ScrapPrevious, FALSE);
+    SetEnabled(@ScrapNext, FALSE);
+    SetEnabled(@ScrapNameBoxTrigger, FALSE);
+}
+
+/* EnableScrapBook: a document open: the controls on but those its
+ * scraps do not allow; paste if there is something to paste */
+static void
+EnableScrapBook(void)
+{
+    word n;
+
+    canPaste = TRUE;
+    AbleCommon(TRUE);
+    n = GetNumScraps();
+    if (n == 1)
+	DisableOneScrapItems();
+    else if (n == 0)
+	DisableNoScrapItems();
+    @call process::MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED();
+}
+
+/* DisableScrapBook: no document */
+static void
+DisableScrapBook(void)
+{
+    canPaste = FALSE;
+    AbleCommon(FALSE);
+    SetEnabled(@PasteTrigger, FALSE);
+    SetEnabled(@PasteAtEndTrigger, FALSE);
+}
+
+/***********************************************************************
+ *		Showing a scrap
+ ***********************************************************************/
+
+/* InvalViewWindow: the view's window redrawn */
+static void
+InvalViewWindow(void)
+{
+    if (gStringWindow)
+	WinInvalReg(gStringWindow, NULL, 0, 0, MAX_COORD, MAX_COORD);
+}
+
+/* ClearTextArea: the text gone, its rulers and styles the defaults */
+static void
+ClearTextArea(void)
+{
+    @call ScrapText::MSG_VIS_TEXT_REPLACE_ALL_PTR("", 0);
+    @call ScrapText::MSG_VIS_TEXT_SET_PARA_ATTR_BY_DEFAULT(
+			VIS_TEXT_INITIAL_PARA_ATTR, TEXT_ADDRESS_PAST_END, 0);
+    @call ScrapText::MSG_VIS_TEXT_SET_CHAR_ATTR_BY_DEFAULT(
+			(VTDS_10 << VTDCA_SIZE_OFFSET) | VTDF_BERKELEY,
+			TEXT_ADDRESS_PAST_END, 0);
+}
+
+/* ClearScrapView: no scrap shown: the view or the text cleared, the
+ * number "Page 1 of 1 (Empty)", no name, an empty list */
+static void
+ClearScrapView(void)
+{
+    SetEnabled(@ScrapName, FALSE);
+    if (currentFormat == CIF_TEXT)
+	ClearTextArea();
+    else
+	InvalViewWindow();
+    @call ScrapNumber::MSG_VIS_TEXT_REPLACE_ALL_OPTR(@EmptyScrapbookString,
+						      0);
+    @call ScrapName::MSG_VIS_TEXT_REPLACE_ALL_PTR("", 0);
+    @call ScrapNameList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+}
+
+/* SetCurrentScrapInScrapNameList: the current scrap selected */
+static void
+SetCurrentScrapInScrapNameList(void)
+{
+    @call ScrapNameList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							currentScrap, FALSE);
+}
+
+/*
+ * ScrapbookSetPreviousAndNext: with one scrap no previous, next or "Go
+ * to Page"; with two (one just added) they are enabled; with more they
+ * already are
+ */
+static void
+ScrapbookSetPreviousAndNext(void)
+{
+    word n = GetNumScraps();
+
+    if (n > 2)
+	return;
+    SetEnabled(@ScrapNameBoxTrigger, n == 2);
+    SetEnabled(@ScrapPrevious, n == 2);
+    SetEnabled(@ScrapNext, n == 2);
+}
+
+/* the buffer of ShowScrapNumber (without the null) */
+#define FORMAT_BUFFER_LENGTH	38
+
+/*
+ * ShowScrapNumber: "Page \1 of \2" (PageNumberString) with the scrap's
+ * number and the number of scraps; the scrap selected in the list, the
+ * previous and next triggers set
+ */
+static void
+ShowScrapNumber(word numScraps)
+{
+    TCHAR buf[FORMAT_BUFFER_LENGTH + 2];
+    TCHAR *d = buf;
+    const TCHAR *s;
+    word n = 0;
+
+    MemLock(OptrToHandle(@PageNumberString));
+    for (s = LMemDeref(@PageNumberString); *s; s++) {
+	if (*s == 1 || *s == 2) {
+	    /* (6: the length of "65536") */
+	    if (n > FORMAT_BUFFER_LENGTH - 6)
+		continue;
+	    d = ASCIIizeWord(*s == 1 ? currentScrap + 1 : numScraps, d);
+	    n += 6;
+	} else if (n <= FORMAT_BUFFER_LENGTH) {
+	    *d++ = *s;
+	    n++;
+	}
+    }
+    *d = '\0';
+    MemUnlock(OptrToHandle(@PageNumberString));
+    @call ScrapNumber::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+    SetCurrentScrapInScrapNameList();
+    ScrapbookSetPreviousAndNext();
+}
+
+/* ShowScrapName: the scrap's name in ScrapName, at its start */
+static void
+ShowScrapName(ClipboardItemHeader *cih)
+{
+    @call ScrapName::MSG_VIS_TEXT_REPLACE_ALL_PTR(cih->CIH_name, 0);
+    @call ScrapName::MSG_VIS_TEXT_SELECT_START();
+}
+
+/* GrabFocusIfNone: the object takes the focus if the primary has none */
+static void
+GrabFocusIfNone(optr o)
+{
+    optr focus = NullOptr;
+
+    if (@call ScrapBookPrimary::MSG_META_GET_FOCUS_EXCL(&focus) && focus)
+	return;
+    @call o::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* SetTifText: the text shown (the view hidden), on the clipboard file */
+static void
+SetTifText(void)
+{
+    if (currentFormat != CIF_TEXT) {
+	currentFormat = CIF_TEXT;
+	gStringWindow = 0;
+	@call ScrapGString::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	@call ScrapText::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	@call ScrapText::MSG_VIS_TEXT_SET_VM_FILE(
+					ClipboardGetClipboardFile());
+    }
+    GrabFocusIfNone(@ScrapText);
+}
+
+/*
+ * SetScrapViewContent: the text or the view for the format; a format
+ * not shown reported and named in the text.  TRUE if not shown.
+ */
+static Boolean
+SetScrapViewContent(word manufacturer, word type)
+{
+    optr string;
+
+    if (manufacturer == MANUFACTURER_ID_GEOWORKS) {
+	if (type == CIF_TEXT) {
+	    SetTifText();
+	    return FALSE;
+	}
+	if (type == CIF_GRAPHICS_STRING || type == CIF_BITMAP) {
+	    currentFormat = type;
+	    @send ScrapText::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	    @send ScrapGString::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	    @send ScrapGString::MSG_META_GRAB_TARGET_EXCL();
+	    GrabFocusIfNone(@ScrapGString);
+	    InvalViewWindow();
+	    return FALSE;
+	}
+    }
+    ScrapError(@UnsupportedScrapFormatString);
+    SetTifText();
+    string = @UnsupportedTypeString;
+    if (manufacturer == MANUFACTURER_ID_GEOWORKS) {
+	if (type == CIF_SPREADSHEET)
+	    string = @SpreadsheetTypeString;
+	else if (type == CIF_INK)
+	    string = @InkTypeString;
+	else if (type == CIF_GROBJ)
+	    string = @GrObjTypeString;
+	else if (type == CIF_GEODEX)
+	    string = @GeodexTypeString;
+    }
+    @send ScrapText::MSG_VIS_TEXT_REPLACE_ALL_OPTR(string, 0);
+    return TRUE;
+}
+
+/* the format's index in the header, -1 if it has none */
+static int
+FindFormat(ClipboardItemHeader *cih, word type)
+{
+    word i;
+
+    for (i = 0; i < cih->CIH_formatCount; i++)
+	if (cih->CIH_formats[i].CIFI_format ==
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, type))
+	    return i;
+    return -1;
+}
+
+/* the text scrap shown: all of a small one with its attributes, of a
+ * large one the first characters plain and a reminder */
+static void
+ShowText(VMBlockHandle block)
+{
+    TextTransferBlockHeader *ttbh;
+    MemHandle mh;
+    VMBlockHandle text;
+    dword count;
+
+    ClearTextArea();
+    ttbh = VMLock(currentScrapFile, block, &mh);
+    text = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    count = HugeArrayGetCount(currentScrapFile, text);
+    VMUnlock(mh);
+    if (count > SHOWABLE_TEXT_SIZE_THRESHOLD) {
+	void *p;
+	word size;
+	dword n = HugeArrayLock(currentScrapFile, text, 0, &p, &size);
+
+	@call ScrapText::MSG_VIS_TEXT_REPLACE_ALL_PTR(p, (word) n);
+	HugeArrayUnlock(p);
+	@call ScrapText::MSG_VIS_TEXT_APPEND_OPTR(@TextOverflowString, 0);
+	return;
+    }
+    @call ScrapText::MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT(
+		block, currentScrapFile, 0, TEXT_ADDRESS_PAST_END, 0);
+}
+
+/*
+ * ShowCurrentScrap: the current scrap (the first if it is out of range)
+ * shown: its number and name, then its bitmap, gstring or text (the
+ * first that it has); an item with none of them named as unsupported.
+ * The view's bounds are the bitmap's or the gstring's size (at most
+ * 32767).
+ */
+static void
+ShowCurrentScrap(void)
+{
+    ScrapBookIndexHeader *h;
+    ClipboardItemHeader *cih;
+    MemHandle mapMem, mh;
+    word numScraps, type;
+    int f;
+    VMBlockHandle block;
+    word width, height;
+
+    h = ScrapBookLockMap(&mapMem);
+    numScraps = h->SBIH_numScraps;
+    if (!numScraps) {
+	VMUnlock(mapMem);
+	return;
+    }
+    if (currentScrap >= numScraps)
+	currentScrap = 0;
+    cih = VMLock(currentScrapFile, ENTRIES(h)[currentScrap].SBIE_vmBlock,
+		 &mh);
+    ShowScrapNumber(numScraps);
+    ShowScrapName(cih);
+
+    type = CIF_BITMAP;
+    f = FindFormat(cih, type);
+    if (f < 0) {
+	type = CIF_GRAPHICS_STRING;
+	f = FindFormat(cih, type);
+    }
+    if (f < 0) {
+	type = CIF_TEXT;
+	f = FindFormat(cih, type);
+    }
+    if (f < 0) {
+	(void) SetScrapViewContent(
+		ManufacturerFromFormatID(cih->CIH_formats[0].CIFI_format),
+		TypeFromFormatID(cih->CIH_formats[0].CIFI_format));
+	goto done;
+    }
+    (void) SetScrapViewContent(MANUFACTURER_ID_GEOWORKS, type);
+    block = VMCHAIN_GET_VM_BLOCK(cih->CIH_formats[f].CIFI_vmChain);
+    if (type == CIF_TEXT) {
+	ShowText(block);
+	goto done;
+    }
+    if (type == CIF_GRAPHICS_STRING) {
+	width = cih->CIH_formats[f].CIFI_extra1;
+	height = cih->CIH_formats[f].CIFI_extra2;
+    } else {
+	XYValueAsDWord size = GrGetHugeBitmapSize(currentScrapFile, block);
+
+	width = DWORD_X(size);
+	height = DWORD_Y(size);
+    }
+    if (width > 0x7fff)
+	width = 0x7fff;
+    if (height > 0x7fff)
+	height = 0x7fff;
+    /* GenViewSetSimpleBounds */
+    @call ScrapGString::MSG_GEN_VIEW_SET_DOC_BOUNDS(height, width, 0, 0);
+done:
+    VMUnlock(mh);
+    VMUnlock(mapMem);
+}
+
+/***********************************************************************
+ *		Cut, copy, delete
+ ***********************************************************************/
+
+/*
+ * FileSizeWarning: TRUE to stop an operation: no file; a VM header
+ * larger than the error size, or (in engine mode) the warning size;
+ * a header larger than the warning size unless the user goes on
+ */
+static Boolean
+FileSizeWarning(void)
+{
+    VMHeaderInfoStruct info;
+
+    if (!currentScrapFile)
+	return TRUE;
+    VMGetHeaderInfo(currentScrapFile, &info);
+    if (info.headerSize < warningSize)
+	return FALSE;
+    if (info.headerSize > errorSize || !currentDoc) {
+	ScrapError(@ScrapTooBigError);
+	return TRUE;
+    }
+    return ScrapQuery(@ScrapSizeWarning) != IC_YES;
+}
+
+/* FreeTransferItem: a scrap's header and the chains of its formats */
+static void
+FreeTransferItem(VMFileHandle file, VMBlockHandle block)
+{
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    word i;
+
+    cih = VMLock(file, block, &mh);
+    for (i = 0; i < cih->CIH_formatCount; i++)
+	VMFreeVMChain(file, cih->CIH_formats[i].CIFI_vmChain);
+    VMUnlock(mh);
+    VMFree(file, block);
+}
+
+/* DeleteCurrentScrap: the current scrap out of the map block and freed */
+static void
+DeleteCurrentScrap(void)
+{
+    ScrapBookIndexHeader *h;
+    ScrapBookIndexEntry *e;
+    MemHandle mh;
+    VMBlockHandle block;
+    word n;
+
+    h = ScrapBookLockMap(&mh);
+    VMDirty(mh);
+    e = ENTRIES(h);
+    n = h->SBIH_numScraps;
+    block = e[currentScrap].SBIE_vmBlock;
+    memmove(&e[currentScrap], &e[currentScrap + 1],
+	    (n - currentScrap - 1) * sizeof(ScrapBookIndexEntry));
+    h->SBIH_numScraps = n - 1;
+    (void) MemReAlloc(mh, sizeof(ScrapBookIndexHeader) +
+		      (n - 1) * sizeof(ScrapBookIndexEntry), 0);
+    VMUnlock(mh);
+    FreeTransferItem(currentScrapFile, block);
+}
+
+/*
+ * DeleteCutCommon: the current scrap (copied to the clipboard first
+ * for cut) deleted, the one after it shown (the new last one if it was
+ * the last), the list anew
+ */
+static void
+DeleteCutCommon(Boolean copy)
+{
+    word n;
+
+    if (FileSizeWarning())
+	return;
+    if (!GetNumScraps())
+	return;
+    if (copy)
+	@call process::MSG_META_CLIPBOARD_COPY();
+    DeleteCurrentScrap();
+    n = GetNumScraps();
+    if (n) {
+	if (n == currentScrap)
+	    currentScrap--;
+	ShowCurrentScrap();
+    } else {
+	ClearScrapView();
+	DisableNoScrapItems();
+    }
+    ResetScrapNameList();
+}
+
+@method ScrapBookClass, MSG_META_DELETE
+{
+    DeleteCutCommon(FALSE);
+}
+
+@method ScrapBookClass, MSG_META_CLIPBOARD_CUT
+{
+    DeleteCutCommon(TRUE);
+}
+
+/* a format's info: a Geoworks format, no renderer */
+static void
+InitializeFormatInfo(ClipboardItemHeader *cih, word i, word type,
+		     word extra1, word extra2)
+{
+    ClipboardItemFormatInfo *fi = &cih->CIH_formats[i];
+
+    fi->CIFI_extra1 = extra1;
+    fi->CIFI_extra2 = extra2;
+    memset(fi->CIFI_renderer.GT_chars, 0, sizeof(fi->CIFI_renderer.GT_chars));
+    fi->CIFI_format = FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						      type);
+}
+
+/*
+ * ScrapBookCopyBitmapToGString: an item of a bitmap alone gets a gstring
+ * of it as well (in the clipboard file), for those that take no bitmap
+ */
+static void
+ScrapBookCopyBitmapToGString(ClipboardItemHeader *cih, VMFileHandle clip)
+{
+    GStateHandle gs;
+    VMBlockHandle gsBlock, bitmap;
+    XYValueAsDWord size;
+
+    if (cih->CIH_formatCount != 1 ||
+	cih->CIH_formats[0].CIFI_format !=
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_BITMAP))
+	return;
+    bitmap = VMCHAIN_GET_VM_BLOCK(cih->CIH_formats[0].CIFI_vmChain);
+    gs = GrCreateGString(clip, GST_VMEM, &gsBlock);
+    cih->CIH_formats[1].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(gsBlock);
+    GrDrawHugeBitmap(gs, 0, 0, clip, bitmap);
+    (void) GrEndGString(gs);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    size = GrGetHugeBitmapSize(clip, bitmap);
+    InitializeFormatInfo(cih, 1, CIF_GRAPHICS_STRING, DWORD_X(size),
+			 DWORD_Y(size));
+    cih->CIH_formatCount++;
+}
+
+/*
+ * ScrapBookCopy: the current scrap copied into the clipboard file (its
+ * header and each format's chain), ours, not quick, and registered
+ */
+@method ScrapBookClass, MSG_META_CLIPBOARD_COPY
+{
+    ScrapBookIndexHeader *h;
+    ClipboardItemHeader *cih;
+    MemHandle mapMem, mh;
+    VMFileHandle clip;
+    VMBlockHandle item;
+    ClipboardItemFlags flags;
+    word i;
+
+    (void) SaveCurrentScrapName();
+    if (!currentScrapFile)
+	return;
+    h = ScrapBookLockMap(&mapMem);
+    if (!h->SBIH_numScraps) {
+	VMUnlock(mapMem);
+	return;
+    }
+    clip = ClipboardGetClipboardFile();
+    item = VMCopyVMBlock(currentScrapFile,
+			 ENTRIES(h)[currentScrap].SBIE_vmBlock, clip);
+    cih = VMLock(clip, item, &mh);
+    cih->CIH_owner = ProcessOptr();
+    cih->CIH_sourceID = NullOptr;
+    for (i = 0; i < cih->CIH_formatCount; i++)
+	cih->CIH_formats[i].CIFI_vmChain =
+	    VMCopyVMChain(currentScrapFile, cih->CIH_formats[i].CIFI_vmChain,
+			  clip);
+    ScrapBookCopyBitmapToGString(cih, clip);
+    flags = cih->CIH_flags & ~CIF_QUICK;
+    VMDirty(mh);
+    VMUnlock(mh);
+    if (ClipboardRegisterItem(BlockIDFromFileAndBlock(clip, item), flags))
+	ScrapError(@NoCopyErrorString);
+    VMUnlock(mapMem);
+}
+
+/***********************************************************************
+ *		Paste
+ ***********************************************************************/
+
+/*
+ * AddItemToMapBlock: the scrap into the map block, at the end or before
+ * the current scrap (which it becomes); TRUE if there is no memory (the
+ * scrap freed)
+ */
+static Boolean
+AddItemToMapBlock(VMBlockHandle block, Boolean atEnd)
+{
+    ScrapBookIndexHeader *h;
+    ScrapBookIndexEntry *e;
+    MemHandle mh;
+    word n, pos;
+
+    h = ScrapBookLockMap(&mh);
+    VMDirty(mh);
+    n = h->SBIH_numScraps;
+    if (!MemReAlloc(mh, sizeof(ScrapBookIndexHeader) +
+		    (n + 1) * sizeof(ScrapBookIndexEntry), 0)) {
+	VMUnlock(mh);
+	FreeTransferItem(currentScrapFile, block);
+	return TRUE;
+    }
+    h = MemDeref(mh);
+    e = ENTRIES(h);
+    pos = atEnd ? n : currentScrap;
+    memmove(&e[pos + 1], &e[pos], (n - pos) * sizeof(ScrapBookIndexEntry));
+    e[pos].SBIE_vmBlock = block;
+    h->SBIH_numScraps = n + 1;
+    VMUnlock(mh);
+    return FALSE;
+}
+
+/*
+ * PostPaste: an error reported; else (with a GenDocument) the document
+ * auto-saved (it is updated asynchronously: the time it is
+ * inconsistent on disk shorter), the new scrap shown, the list anew and
+ * the controls of a scrap enabled
+ */
+static void
+PostPaste(Boolean error)
+{
+    if (error) {
+	ScrapError(@NoPasteErrorString);
+	return;
+    }
+    if (!currentDoc)
+	return;
+    @send currentDoc::MSG_GEN_DOCUMENT_AUTO_SAVE();
+    ShowCurrentScrap();
+    ResetScrapNameList();
+    SetEnabled(@ScrapName, TRUE);
+    SetEnabled(@DeleteTrigger, TRUE);
+    SetEnabled(@CutTrigger, TRUE);
+    SetEnabled(@CopyTrigger, TRUE);
+    SetEnabled(@ScrapNameControlShow, TRUE);
+}
+
+/*
+ * PasteCommon: the clipboard's item copied into the document (its
+ * header and each format's chain; the text format kept for
+ * MSG_SCRAPBOOK_PASTE_APPEND_TO_FILE) at the end or before the current
+ * scrap
+ */
+static void
+PasteCommon(Boolean atEnd)
+{
+    ClipboardQueryArgs qa;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    VMFileHandle src;
+    VMBlockHandle block;
+    Boolean error;
+    word i;
+
+    if (FileSizeWarning())
+	return;
+    if (currentDoc)
+	(void) SaveCurrentScrapName();
+    ClipboardQueryItem(TIF_NORMAL, &qa);
+    if (!qa.CQA_numFormats)
+	return;
+    if (!currentScrapFile) {
+	ClipboardDoneWithItem(qa.CQA_header);
+	return;
+    }
+    src = FileFromTransferBlockID(qa.CQA_header);
+    block = VMCopyVMBlock(src, BlockFromTransferBlockID(qa.CQA_header),
+			  currentScrapFile);
+    cih = VMLock(currentScrapFile, block, &mh);
+    for (i = 0; i < cih->CIH_formatCount; i++) {
+	ClipboardItemFormatInfo *fi = &cih->CIH_formats[i];
+
+	fi->CIFI_vmChain = VMCopyVMChain(src, fi->CIFI_vmChain,
+					 currentScrapFile);
+	if (fi->CIFI_format ==
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					    CIF_TEXT))
+	    pastedTextFormat = fi->CIFI_vmChain;
+    }
+    VMDirty(mh);
+    VMUnlock(mh);
+    error = AddItemToMapBlock(block, atEnd);
+    ClipboardDoneWithItem(qa.CQA_header);
+    PostPaste(error);
+}
+
+@method ScrapBookClass, MSG_META_CLIPBOARD_PASTE
+{
+    PasteCommon(FALSE);
+}
+
+@method ScrapBookClass, MSG_SCRAPBOOK_PASTE_AT_END
+{
+    PasteCommon(TRUE);
+}
+
+/*
+ * SetFileAttrs: a new document's protocol, release, token and creator
+ * (as the document control sets them)
+ */
+static void
+SetFileAttrs(FileHandle fh)
+{
+    ProtocolNumber protocol;
+    ReleaseNumber release;
+    GeodeToken token, creator;
+    FileExtAttrDesc d[4];
+    dword p;
+
+    p = @call ScrapAppDocControl::MSG_GEN_DOCUMENT_GROUP_GET_PROTOCOL();
+    protocol.PN_major = (word) (p >> 16);
+    protocol.PN_minor = (word) p;
+    GeodeGetInfo(0, GGIT_GEODE_RELEASE, &release);
+    @call ScrapAppDocControl::MSG_GEN_DOCUMENT_GROUP_GET_TOKEN(&token);
+    @call ScrapAppDocControl::MSG_GEN_DOCUMENT_GROUP_GET_CREATOR(&creator);
+    memset(d, 0, sizeof(d));
+    d[0].FEAD_attr = FEA_PROTOCOL;
+    d[0].FEAD_value = &protocol;
+    d[0].FEAD_size = sizeof(protocol);
+    d[1].FEAD_attr = FEA_RELEASE;
+    d[1].FEAD_value = &release;
+    d[1].FEAD_size = sizeof(release);
+    d[2].FEAD_attr = FEA_TOKEN;
+    d[2].FEAD_value = &token;
+    d[2].FEAD_size = sizeof(token);
+    d[3].FEAD_attr = FEA_CREATOR;
+    d[3].FEAD_value = &creator;
+    d[3].FEAD_size = sizeof(creator);
+    (void) FileSetHandleExtAttributes(fh, FEA_MULTIPLE, d, 4);
+}
+
+/* fixElementVMBlock: the runs' header names the element block */
+/* a free element (its refCount.WAAH_high) */
+#ifndef EA_FREE_ELEMENT
+#define EA_FREE_ELEMENT	((sbyte) 0xff)
+#endif
+
+static void
+FixElementVMBlock(VMChain runs, VMChain els)
+{
+    TextLargeRunArrayHeader *h;
+
+    if (!runs)
+	return;
+    HugeArrayLockDir(currentScrapFile, VMCHAIN_GET_VM_BLOCK(runs),
+		     (void **) &h);
+    if (h->TLRAH_elementVMBlock != VMCHAIN_GET_VM_BLOCK(els)) {
+	h->TLRAH_elementVMBlock = VMCHAIN_GET_VM_BLOCK(els);
+	HugeArrayDirty(h);
+    }
+    HugeArrayUnlockDir(h);
+}
+
+/*
+ * TT_RelocateGraphics: each graphic element (not free) takes the next
+ * of the chains after the transfer header; one without a chain keeps
+ * none but uses up its entry too (cassie 7/94)
+ */
+static void
+TT_RelocateGraphics(VMChain els, const byte *chains)
+{
+    MemHandle mh;
+    optr a;
+    word n, i;
+    VMChain chain;
+
+    if (!els)
+	return;
+    (void) VMLock(currentScrapFile, VMCHAIN_GET_VM_BLOCK(els), &mh);
+    a = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    n = (word) ChunkArrayGetCount(a);
+    for (i = 0; i < n; i++) {
+	VisTextGraphic *g = ChunkArrayElementToPtr(a, i, NULL);
+
+	if (g->VTG_meta.REH_refCount.WAAH_high == EA_FREE_ELEMENT)
+	    continue;
+	if (g->VTG_vmChain) {
+	    memcpy(&chain, chains, sizeof(chain));
+	    if (g->VTG_vmChain != chain) {
+		g->VTG_vmChain = chain;
+		VMDirty(mh);
+	    }
+	}
+	chains += sizeof(chain);
+    }
+    VMUnlock(mh);
+}
+
+/*
+ * FixupTextFormat: the text format pasted last fixed as the text object
+ * does: VMCopyVMChain gave its run arrays' elements and its graphics
+ * new blocks
+ */
+static void
+FixupTextFormat(void)
+{
+    TextTransferBlockHeader *t;
+    MemHandle mh;
+
+    t = VMLock(currentScrapFile, VMCHAIN_GET_VM_BLOCK(pastedTextFormat),
+	       &mh);
+    FixElementVMBlock(t->TTBH_charAttrRuns, t->TTBH_charAttrElements);
+    FixElementVMBlock(t->TTBH_paraAttrRuns, t->TTBH_paraAttrElements);
+    FixElementVMBlock(t->TTBH_typeRuns, t->TTBH_typeElements);
+    FixElementVMBlock(t->TTBH_graphicRuns, t->TTBH_graphicElements);
+    TT_RelocateGraphics(t->TTBH_graphicElements, (const byte *) (t + 1));
+    VMUnlock(mh);
+}
+
+/*
+ * ScrapBookPasteAppendToFile: the clipboard's item pasted at the end
+ * of the file named: the open document's if it is that one, else the
+ * file opened (created and initialized if new) in engine mode, the
+ * text format fixed, saved and closed
+ */
+@method ScrapBookClass, MSG_SCRAPBOOK_PASTE_APPEND_TO_FILE
+{
+    ScrapBookAppendFileInfo *fi;
+    DocumentCommonParams dcp;
+    VMFileHandle saveFile, fh;
+    optr saveDoc;
+    word status;
+
+    ReadSizeLimits();
+    fi = MemLock(fileInfo);
+    memset(&dcp, 0, sizeof(dcp));
+    memcpy(dcp.DCP_name, fi->SBAFI_name, sizeof(dcp.DCP_name));
+    dcp.DCP_diskHandle = fi->SBAFI_disk;
+    memcpy(dcp.DCP_path, fi->SBAFI_path, sizeof(dcp.DCP_path));
+    MemUnlock(fileInfo);
+    if (@call ScrapAppDocControl::MSG_GEN_DOCUMENT_GROUP_SEARCH_FOR_DOC(
+								&dcp)) {
+	MemFree(fileInfo);
+	PasteCommon(TRUE);
+	return;
+    }
+
+    saveFile = currentScrapFile;
+    saveDoc = currentDoc;
+    FilePushDir();
+    fi = MemLock(fileInfo);
+    if (FileSetCurrentPath(fi->SBAFI_disk, fi->SBAFI_path)) {
+	fh = VMOpen(fi->SBAFI_name, 0, VMO_CREATE, 0);
+	status = ThreadGetError();
+	if (fh) {
+	    currentScrapFile = fh;
+	    currentDoc = NullOptr;
+	    if (status == VM_CREATE_OK) {
+		SetFileAttrs(fh);
+		InitializeDocumentFile(NullOptr, fh);
+	    }
+	    pastedTextFormat = 0;
+	    PasteCommon(TRUE);
+	    if (pastedTextFormat)
+		FixupTextFormat();
+	    (void) VMSave(fh);
+	    (void) VMClose(fh, FALSE);
+	}
+    }
+    MemFree(fileInfo);
+    FilePopDir();
+    currentDoc = saveDoc;
+    currentScrapFile = saveFile;
+}
+
+/***********************************************************************
+ *		Import
+ ***********************************************************************/
+
+/*
+ * ScrapBookCreateAndInitClipboardItemHeader: a header in the document,
+ * no formats yet, the default name; locked (*mh)
+ */
+static VMBlockHandle
+CreateClipboardItemHeader(ClipboardItemHeader **cih, MemHandle *mh)
+{
+    VMBlockHandle block;
+
+    block = VMAlloc(currentScrapFile, sizeof(ClipboardItemHeader), 0);
+    *cih = VMLock(currentScrapFile, block, mh);
+    memset(*cih, 0, sizeof(ClipboardItemHeader));
+    MemLock(OptrToHandle(@DefaultScrapName));
+    strncpy((*cih)->CIH_name, LMemDeref(@DefaultScrapName),
+	    CLIPBOARD_ITEM_NAME_LENGTH + 1);
+    MemUnlock(OptrToHandle(@DefaultScrapName));
+    (*cih)->CIH_name[CLIPBOARD_ITEM_NAME_LENGTH] = '\0';
+    VMDirty(*mh);
+    return block;
+}
+
+/* the import's chain copied into the document as format i */
+static void
+CopyImportedChain(ClipboardItemHeader *cih, word i,
+		  ImpexTranslationParams *itp)
+{
+    cih->CIH_formats[i].CIFI_vmChain =
+	VMCopyVMChain(itp->ITP_transferVMFile, itp->ITP_transferVMChain,
+		      currentScrapFile);
+    cih->CIH_formatCount++;
+}
+
+/*
+ * ScrapBookImport: the imported text, gstring (its size from its
+ * bounds) or bitmap made a scrap before the current one; the import
+ * told it is done
+ */
+@method ScrapBookClass, MSG_SCRAPBOOK_IMPORT
+{
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    VMBlockHandle block;
+    Boolean error;
+
+    (void) SaveCurrentScrapName();
+    if (FileSizeWarning())
+	return;
+    @call ScrapBookApp::MSG_GEN_APPLICATION_MARK_BUSY();
+    block = CreateClipboardItemHeader(&cih, &mh);
+    if (itParams->ITP_clipboardFormat == CIF_GRAPHICS_STRING) {
+	GStateHandle gstr;
+	Rectangle b;
+
+	gstr = GrLoadGString(itParams->ITP_transferVMFile, GST_VMEM,
+		     VMCHAIN_GET_VM_BLOCK(itParams->ITP_transferVMChain));
+	GrGetGStringBounds(gstr, 0, 0, &b);
+	InitializeFormatInfo(cih, 0, CIF_GRAPHICS_STRING,
+			     b.R_right - b.R_left, b.R_bottom - b.R_top);
+	CopyImportedChain(cih, 0, itParams);
+	GrDestroyGString(gstr, 0, GSKT_LEAVE_DATA);
+    } else if (itParams->ITP_clipboardFormat == CIF_BITMAP) {
+	InitializeFormatInfo(cih, 0, CIF_BITMAP, 0, 0);
+	CopyImportedChain(cih, 0, itParams);
+    } else {
+	InitializeFormatInfo(cih, 0, CIF_TEXT, 0, 0);
+	CopyImportedChain(cih, 0, itParams);
+    }
+    VMUnlock(mh);
+    ImpexImportExportCompleted(itParams);
+    error = AddItemToMapBlock(block, FALSE);
+    PostPaste(error);
+    @call ScrapBookApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/***********************************************************************
+ *		The page list
+ ***********************************************************************/
+
+/* the list's fixed size: width average characters, count entries */
+static void
+SetListSize(SpecWidth width, SpecHeight height, word count)
+{
+    CompSizeHintArgs args;
+
+    args.CSHA_width = width;
+    args.CSHA_height = height;
+    args.CSHA_count = count;
+    @call ScrapNameList::MSG_META_ADD_VAR_DATA(HINT_FIXED_SIZE,
+					      sizeof(args), &args);
+}
+
+/*
+ * ShowPageListOnScreen: the list moved from the "Go to Page" box into
+ * the scrap body (nine entries 25 characters wide); no "Go to Page"
+ * trigger, no previous and next
+ */
+static void
+ShowPageListOnScreen(void)
+{
+    @call ScrapNameBoxTrigger::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call ScrapPreviousAndNext::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call ScrapNameList::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call ScrapNameBox::MSG_GEN_REMOVE_CHILD(@ScrapNameList,
+					     CCF_MARK_DIRTY);
+    @call ScrapBody::MSG_GEN_ADD_CHILD(@ScrapNameList, CCF_MARK_DIRTY);
+    SetListSize(SST_AVG_CHAR_WIDTHS | 25, 0, 9);
+    @call ScrapNameList::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/*
+ * HidePageListToTrigger: the list back in the "Go to Page" box (five
+ * lines 32 characters wide); the trigger, previous and next back
+ */
+static void
+HidePageListToTrigger(void)
+{
+    @call ScrapNameList::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call ScrapBody::MSG_GEN_REMOVE_CHILD(@ScrapNameList, CCF_MARK_DIRTY);
+    @call ScrapNameBox::MSG_GEN_ADD_CHILD(@ScrapNameList, CCF_MARK_DIRTY);
+    @call ScrapNameList::MSG_GEN_SET_USABLE(VUM_NOW);
+    SetListSize(SST_AVG_CHAR_WIDTHS | 32, SST_LINES_OF_TEXT | 5, 5);
+    @call ScrapNameBoxTrigger::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call ScrapPreviousAndNext::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/* ScrapBookTogglePageList: "Hide Page List" on: the list in the dialog */
+@method ScrapBookClass, MSG_SCRAPBOOK_TOGGLE_PAGE_LIST
+{
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    if (@call ViewPageToggle::MSG_GEN_ITEM_GROUP_GET_SELECTION() ==
+	GIGS_NONE)
+	ShowPageListOnScreen();
+    else
+	HidePageListToTrigger();
+}
+
+/* ScrapBookSetSelection: the scrap chosen in the list shown */
+@method ScrapBookClass, MSG_SCRAPBOOK_SET_SELECTION
+{
+    (void) SaveCurrentScrapName();
+    if (!currentScrapFile)
+	return;
+    currentScrap = selection;
+    ShowCurrentScrap();
+}
+
+/*
+ * MyDynamicListSetSelection: Enter (its release) in the list shows the
+ * scrap selected
+ */
+@method ScrapBookListClass, MSG_META_FUP_KBD_CHAR
+{
+    Boolean ret = @callsuper();
+    word sel;
+
+    if ((character & 0xff) == C_ENTER && (flags & 0xff) == CF_RELEASE) {
+	sel = @call ScrapNameList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	@send, forceQueue process::MSG_SCRAPBOOK_SET_SELECTION(sel);
+    }
+    return ret;
+}
+
+/***********************************************************************
+ *		The caller application
+ ***********************************************************************/
+
+/*
+ * ScrapBookSendPaste: the scrap copied to the clipboard; with a caller
+ * still there, pasted into its target and the Scrapbook quits
+ */
+@method ScrapBookClass, MSG_SCRAPBOOK_SEND_PASTE
+{
+    GeodeHandle gh;
+    optr app;
+    EventHandle ev;
+
+    @call process::MSG_META_CLIPBOARD_COPY();
+    if (!callerAppName[0])
+	return;
+    gh = GeodeFind(callerAppName, GEODE_NAME_SIZE + GEODE_NAME_EXT_SIZE,
+		   0, 0);
+    if (!gh)
+	return;
+    app = GeodeGetAppObject(gh);
+    ev = @record NullOptr::MSG_META_CLIPBOARD_PASTE();
+    /* it stays when we are gone (the asm gave it to the ui; Port32:
+     * to the caller, the owner of its application object) */
+    HandleModifyOwner(ev, MemOwner(OptrToHandle(app)));
+    @call app::MSG_META_SEND_CLASSED_EVENT(ev, (TravelOption) TO_TARGET);
+    @call ScrapBookApp::MSG_META_QUIT();
+}
+
+/* ScrapbookChangeIcon: ScrapInsert's moniker the string's ("Insert
+ * into Document", or back "Copy to Clipboard") */
+static void
+ScrapbookChangeIcon(optr string)
+{
+    MemLock(OptrToHandle(string));
+    (void) @call ScrapInsert::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(LMemDeref(string),
+							VUM_NOW);
+    MemUnlock(OptrToHandle(string));
+}
+
+/* ScrapbookAddGCNList: told when an application quits (the caller) */
+static void
+ScrapbookAddGCNList(void)
+{
+    GCNListAdd(ProcessOptr(), MANUFACTURER_ID_GEOWORKS, GCNSLT_APPLICATION);
+}
+
+static void
+ScrapbookRemoveGCNList(void)
+{
+    GCNListRemove(ProcessOptr(), MANUFACTURER_ID_GEOWORKS,
+		  GCNSLT_APPLICATION);
+}
+
+/* ScrapBookNotifyExit: the caller gone: no more notices, the trigger
+ * "Copy to Clipboard" again */
+@method ScrapBookClass, MSG_NOTIFY_APP_EXITED
+{
+    if (appExited != callerAppToken)
+	return;
+    ScrapbookRemoveGCNList();
+    callerAppName[0] = '\0';
+    ScrapbookChangeIcon(@OldMonikerString);
+}
+
+/* ScrapBookKbdChar: the view sends all characters: back up from it */
+@method ScrapBookClass, MSG_META_KBD_CHAR
+{
+    (void) @call ScrapGString::MSG_META_FUP_KBD_CHAR(character, flags, state);
+}
+
+/* ScrapBookBringUpHelp: the primary brings up the contents */
+@method ScrapBookClass, MSG_META_BRING_UP_HELP
+{
+    @call ScrapBookPrimary::MSG_META_BRING_UP_HELP();
+}

@@ -12045,6 +12045,59 @@ the .def files, `writeProto.goh` the routines shared between files
   a 16-bit test application creates VM files of that name in DOCUMENT
   there with the document control's access flags.
 
+## 13bz. The Scrapbook (`Appl/ScrapBk`)
+
+The Scrapbook (`scrapbk.app`, installed in `WORLD/Desk Accessories` as
+the filetree's `layoutWorldDeskAcc`) in C beside the asm: `scrapbk.goc`
+for `scrapbk.asm`, built as local.mk without `GPC` and
+`SLIDE_SHOW_FEATURE` (no `ScrapBookDocumentClass` and compression of
+`NO_BACKUP`, no `_REMEMBER_LAST_SCRAP`, no slide show).
+`scrapbkInt.goh` has its classes and structures, `scrapbk32.gp` the
+parameters (ansic for the C library's routines).
+
+- **Documents**: the map block is a `ScrapBookIndexHeader` and a word
+  VM block per scrap, as DOS16; a scrap is a `ClipboardItemHeader` and
+  its formats' chains as the clipboard keeps them in VM files (13ab).
+  That header holds optrs and is the port's, so a scrapbook written by
+  the port is the port's. A 1.X scrapbook is converted by the convert
+  library (`ConvertOldScrapbookDocument`, 13bx).
+- **uic**: `-C <chunk>` (`geos_uic(... CHUNKS ...)`) takes a data chunk
+  from the prolog, which defines `GOC_CHUNK_TYPE_<chunk>` and
+  `GOC_CHUNK_<chunk>`: ScrapText's element arrays (`ScrapCharAttrElements`,
+  `ScrapParaAttrElements`, `ScrapStyles`) have label arithmetic across
+  the macros of their headers and a `StyleElementHeader` whose C size
+  is not the DOS16 one, which uic cannot write as C.
+  `scrapbkUIClasses.goh` writes them, packed, with the element macros
+  of `CInclude/Objects/Text/tElements.h` (generic.uih and tCommon.def
+  in C; also used by GeoWrite's `documentData.goc` and the text
+  library's UI). An Esp character constant of several characters
+  (`documentTokenChars = "'scbk'"`) becomes one C character each.
+- **Changes against the asm** (comments at each): the block of
+  `MSG_SCRAPBOOK_PASTE_APPEND_TO_FILE` is a `ScrapBookAppendFileInfo`
+  (name, `DiskHandle`, path: the browser's `FileInfo`); the name block of
+  a renamed scrap is freed (the asm kept it); a paste with no open file
+  lets the clipboard item go; the paste event sent to the caller
+  application is owned by the caller (the asm gave it to the UI).
+- **Specific UI**: a reply bar not under a dialog (the Scrapbook's
+  "Copy to Clipboard" and "Close" in the primary) has one more line of
+  top margin (`DoReplyBarMargins`, `OLRBF_UNDER_DIALOG`).
+- **Test**: `app.scrapbook` (`Port32/Tests/Appl/test_scrapbook.c`,
+  driver `Geode/sbtest.goc`): the Scrapbook up with its new default
+  document ("Page 1 of 1 (Empty)"), the paste triggers enabled by text
+  on the clipboard, Paste, a second text with Paste at End, Next, a
+  scrap renamed and kept on Previous, Copy (the clipboard item the
+  Scrapbook's, with the scrap's text), Delete, saved, closed and opened
+  again, quit. `SCRAPBOOK_SHOT` / `SCRAPBOOK_SHOT_AT` take
+  screenshots. `Port32/tools/sbref-cmp.sh` puts step 1 beside the
+  original 16-bit Scrapbook: the window is the same but for the focus
+  (the original application has none when the screen is dumped); the
+  reference's task bar shows the application's name, as it was built
+  before the task bar showed document titles.
+- **Not yet**: 16-bit 2.x scrapbook documents (their
+  `ClipboardItemHeader` with 16-bit optrs), the import through the
+  Import dialog, a gstring or bitmap scrap drawn in the view, the page
+  list shown in the primary, the user level dialogs.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

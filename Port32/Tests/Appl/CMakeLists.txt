@@ -42,6 +42,19 @@ if(TARGET geode_write)
   geos_add_test(app.geowrite test_geowrite DISPLAY)
 endif()
 
+# the Scrapbook (Appl/ScrapBk) the same way, driven by sbtest: up with
+# its default document, text pasted from the clipboard (paste, paste at
+# end), next, a scrap renamed, previous, copy, delete, saved, closed and
+# opened again, quit
+if(TARGET geode_scrapbk)
+  geos_test_program(test_scrapbook
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math impex ansic scrapbk sbtest compress
+                          convert berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.scrapbook test_scrapbook DISPLAY)
+endif()
+
 # GeoManager (Appl/FileMgrs2/GeoManager) the same way, driven by gmtest:
 # up, quit
 if(TARGET geode_manager)

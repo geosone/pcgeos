@@ -86,6 +86,13 @@ if(TARGET geode_write)
                       ${CMAKE_BINARY_DIR}/Appl/GeoWrite/goc/write32)
   add_dependencies(geode_gwtest geode_write)
 endif()
+# the driver of app.scrapbook, as gwtest GeoWrite's
+if(TARGET geode_scrapbk)
+  geos_geode(sbtest GP sbtest.gp GOC sbtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/ScrapBk
+                      ${CMAKE_BINARY_DIR}/Appl/ScrapBk/goc/scrapbk32)
+  add_dependencies(geode_sbtest geode_scrapbk)
+endif()
 # the driver of app.geomanager, as gdtest GeoDraw's
 if(TARGET geode_manager)
   geos_geode(gmtest GP gmtest.gp GOC gmtest.goc

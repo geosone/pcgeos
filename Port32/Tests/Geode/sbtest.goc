@@ -1,0 +1,445 @@
+/*
+ * sbtest.goc -- the driver of the app.scrapbook test
+ * (Port32/Tests/Appl/test_scrapbook.c): a process of its own that sends
+ * the Scrapbook's objects (Appl/ScrapBk, the application of "[ui]
+ * execOnStartup") what the user would, as gwtest.goc does GeoWrite's.
+ * The Scrapbook's objects are found by their resource and chunk (the
+ * constants of its uic and goc output, scrapbk32_res.h and
+ * scrapbk32_objs.h of its build directory); its document's scraps are
+ * read from the document's map block.  The checks made here count in
+ * sbtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "scrapbkInt.goh"
+#include "scrapbk32_res.h"
+#include "scrapbk32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	SBTS_process;
+    word	SBTS_attached;
+    word	SBTS_checks, SBTS_fails, SBTS_failLine;
+    word	SBTS_failLines[32];
+    word	SBTS_vals[16];		/* of the last step, to print */
+    char	SBTS_text[64];		/* of the last step, to print */
+} SBTState;
+
+SBTState sbtState;
+
+#define CHECK(c) \
+    do { sbtState.SBTS_checks++; if (!(c)) { \
+	if (sbtState.SBTS_fails < 32) \
+	    sbtState.SBTS_failLines[sbtState.SBTS_fails] = __LINE__; \
+	sbtState.SBTS_fails++; \
+	if (!sbtState.SBTS_failLine) sbtState.SBTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(sbtState.SBTS_vals[i] = (word) (v))
+
+@class SBTProcessClass, GenProcessClass;
+    @message void MSG_SBT_STEP(word step);
+@endc
+@classdecl SBTProcessClass, neverSaved;
+
+/* the Scrapbook's geode */
+static GeodeHandle sb;
+
+/* an object of the Scrapbook's by its name in scrapbk.ui */
+#define SB(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(sb, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method SBTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    sbtState.SBTS_process = GeodeGetProcessHandle();
+    sbtState.SBTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call SB(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call SB(ScrapAppDocControl)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* the document's file (0: none) */
+static VMFileHandle DocFile(void)
+{
+    optr doc = Doc();
+    VMFileHandle fh;
+
+    if (!doc)
+	return 0;
+    (void) ObjLockObjBlock(OptrToHandle(doc));
+    fh = ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_fileHandle;
+    MemUnlock(OptrToHandle(doc));
+    return fh;
+}
+
+/* the document's number of scraps (0xffff: no map block) */
+static word NumScraps(void)
+{
+    VMFileHandle fh = DocFile();
+    ScrapBookIndexHeader *h;
+    MemHandle mh;
+    word n;
+
+    if (!fh || !VMGetMapBlock(fh))
+	return 0xffff;
+    h = VMLock(fh, VMGetMapBlock(fh), &mh);
+    n = h->SBIH_numScraps;
+    VMUnlock(mh);
+    return n;
+}
+
+/* scrap i's name (its ClipboardItemHeader's) in sbtState.SBTS_text;
+ * its number of formats */
+static word ScrapName(word i)
+{
+    VMFileHandle fh = DocFile();
+    ScrapBookIndexHeader *h;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    VMBlockHandle b;
+    word n;
+
+    sbtState.SBTS_text[0] = 0;
+    if (!fh || i >= NumScraps())
+	return 0;
+    h = VMLock(fh, VMGetMapBlock(fh), &mh);
+    b = ((ScrapBookIndexEntry *) (h + 1))[i].SBIE_vmBlock;
+    VMUnlock(mh);
+    cih = VMLock(fh, b, &mh);
+    strncpy(sbtState.SBTS_text, cih->CIH_name,
+	    sizeof(sbtState.SBTS_text) - 1);
+    n = cih->CIH_formatCount;
+    VMUnlock(mh);
+    return n;
+}
+
+/* a text object's text (its first 63 characters) in sbtState.SBTS_text,
+ * its size */
+static word Text(optr o)
+{
+    static char buf[1024];
+    word n;
+
+    sbtState.SBTS_text[0] = 0;
+    n = (word) @call o::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if (n >= sizeof(buf))
+	return n;
+    buf[0] = 0;
+    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    strncpy(sbtState.SBTS_text, buf, sizeof(sbtState.SBTS_text) - 1);
+    sbtState.SBTS_text[sizeof(sbtState.SBTS_text) - 1] = 0;
+    return n;
+}
+
+/* the Scrapbook's queues worked off: its UI thread (the application
+ * object) and its process thread (the document group) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call SB(ScrapBookApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call SB(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN();
+	TimerSleep(2);
+    }
+}
+
+/* the text as the normal clipboard item, named */
+static void ToClipboard(const char *text, const char *name)
+{
+    optr t = TextAllocClipboardObject(0, 0, 0);
+
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    (void) TextFinishWithClipboardObject(t, TCO_COPY,
+				ConstructOptr(GeodeGetProcessHandle(), 0),
+				name);
+}
+
+/* the normal clipboard item's text format's first characters in
+ * sbtState.SBTS_text; the item's owner is the Scrapbook's process */
+static Boolean ClipboardText(void)
+{
+    ClipboardQueryArgs qa;
+    ClipboardItemHeader *cih;
+    TextTransferBlockHeader *tt;
+    MemHandle mh, th;
+    VMFileHandle f;
+    Boolean ours = FALSE;
+    word i;
+
+    sbtState.SBTS_text[0] = 0;
+    ClipboardQueryItem(TIF_NORMAL, &qa);
+    if (!qa.CQA_numFormats) {
+	ClipboardDoneWithItem(qa.CQA_header);
+	return FALSE;
+    }
+    f = FileFromTransferBlockID(qa.CQA_header);
+    cih = VMLock(f, BlockFromTransferBlockID(qa.CQA_header), &mh);
+    ours = OptrToHandle(cih->CIH_owner) == ProcInfo(sb) ||
+	OptrToHandle(cih->CIH_owner) == sb;
+    for (i = 0; i < cih->CIH_formatCount; i++) {
+	if (cih->CIH_formats[i].CIFI_format !=
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					    CIF_TEXT))
+	    continue;
+	tt = VMLock(f, VMCHAIN_GET_VM_BLOCK(cih->CIH_formats[i].CIFI_vmChain),
+		    &th);
+	{
+	    void *p;
+	    word size;
+	    dword n = HugeArrayLock(f, VMCHAIN_GET_VM_BLOCK(tt->TTBH_text),
+				    0, &p, &size);
+
+	    if (n > sizeof(sbtState.SBTS_text) - 1)
+		n = sizeof(sbtState.SBTS_text) - 1;
+	    memcpy(sbtState.SBTS_text, p, (word) n);
+	    sbtState.SBTS_text[n] = 0;
+	    HugeArrayUnlock(p);
+	}
+	VMUnlock(th);
+    }
+    VMUnlock(mh);
+    ClipboardDoneWithItem(qa.CQA_header);
+    return ours;
+}
+
+/* a trigger of the Scrapbook's pressed (when enabled) */
+static Boolean Press(optr trigger)
+{
+    if (!@call trigger::MSG_GEN_GET_ENABLED())
+	return FALSE;
+    @call trigger::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    return TRUE;
+}
+
+/* the document's parameters: DOCUMENT\Default Scrapbook */
+static void DocParams(DocumentCommonParams *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->DCP_diskHandle = SP_DOCUMENT;
+    strcpy(p->DCP_name, "Default Scrapbook");
+}
+
+static const char text1[] = "Hello from sbtest.";
+static const char text2[] = "The second scrap.";
+
+@method SBTProcessClass, MSG_SBT_STEP
+{
+    memset(sbtState.SBTS_vals, 0, sizeof(sbtState.SBTS_vals));
+    sbtState.SBTS_text[0] = 0;
+    if (!sb)
+	sb = GeodeFind("scrapbk ", GEODE_NAME_SIZE, 0, 0);
+    if (!sb) {
+	CHECK(sb != 0);
+	return;
+    }
+    switch (step) {
+    case 1:
+	/* (polled) up: the primary on the screen, the default document
+	 * open (new: no scraps), "Page 1 of 1 (Empty)" */
+	VAL(0, @call SB(ScrapBookApp)::MSG_GEN_APPLICATION_GET_STATE());
+	VAL(1, @call SB(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, Realized(SB(ScrapBookPrimary)));
+	VAL(3, NumScraps());
+	VAL(4, Text(SB(ScrapNumber)));
+	VAL(5, StrIs(sbtState.SBTS_text, "Page 1 of 1 (Empty)"));
+	break;
+    case 2:
+	/* the threads: the UI thread runs the ui-object resources, the
+	 * process thread the document group; the paste triggers off
+	 * (nothing on the clipboard yet), cut and copy too */
+	CHECK(GeodeGetUIThread(sb) != 0 &&
+	      GeodeGetUIThread(sb) != ProcInfo(sb));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(SB(ScrapBookPrimary)),
+					MGIT_OTHER_INFO) ==
+	      GeodeGetUIThread(sb));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(
+					    SB(ScrapAppDocControl)),
+					MGIT_OTHER_INFO) == ProcInfo(sb));
+	VAL(0, @call SB(CutTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(1, @call SB(CopyTrigger)::MSG_GEN_GET_ENABLED());
+	CHECK(!sbtState.SBTS_vals[0] && !sbtState.SBTS_vals[1]);
+	break;
+    case 3:
+	/* the first text to the clipboard: the paste triggers come on
+	 * (the clipboard's notification) */
+	ToClipboard(text1, "First");
+	break;
+    case 4:
+	/* (polled) the paste triggers enabled */
+	VAL(0, @call SB(PasteTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(1, @call SB(PasteAtEndTrigger)::MSG_GEN_GET_ENABLED());
+	break;
+    case 5:
+	/* Edit > Paste: the first scrap */
+	VAL(0, Press(SB(PasteTrigger)));
+	CHECK(sbtState.SBTS_vals[0]);
+	Sync();
+	break;
+    case 6:
+	/* (polled) the scrap shown: its text, its name and number, the
+	 * document dirty; cut and copy on, previous and next off */
+	VAL(0, NumScraps());
+	VAL(1, Text(SB(ScrapText)));
+	VAL(2, StrIs(sbtState.SBTS_text, text1));
+	VAL(3, Text(SB(ScrapName)));
+	VAL(4, StrIs(sbtState.SBTS_text, "First"));
+	VAL(5, Text(SB(ScrapNumber)));
+	VAL(6, StrIs(sbtState.SBTS_text, "Page 1 of 1"));
+	VAL(7, @call SB(CopyTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(8, @call SB(ScrapNext)::MSG_GEN_GET_ENABLED());
+	break;
+    case 7:
+	/* the second text, Edit > Paste at End: the second scrap */
+	ToClipboard(text2, "Second");
+	Sync();
+	VAL(0, Press(SB(PasteAtEndTrigger)));
+	CHECK(sbtState.SBTS_vals[0]);
+	Sync();
+	break;
+    case 8:
+	/* (polled) two scraps, the first shown ("Page 1 of 2"), next on;
+	 * the second's name */
+	VAL(0, NumScraps());
+	VAL(1, Text(SB(ScrapNumber)));
+	VAL(2, StrIs(sbtState.SBTS_text, "Page 1 of 2"));
+	VAL(3, @call SB(ScrapNext)::MSG_GEN_GET_ENABLED());
+	VAL(4, @call SB(ScrapPrevious)::MSG_GEN_GET_ENABLED());
+	(void) ScrapName(1);
+	VAL(5, StrIs(sbtState.SBTS_text, "Second"));
+	break;
+    case 9:
+	/* next: the second scrap */
+	VAL(0, Press(SB(ScrapNext)));
+	CHECK(sbtState.SBTS_vals[0]);
+	Sync();
+	break;
+    case 10:
+	/* (polled) the second scrap shown */
+	VAL(0, Text(SB(ScrapText)));
+	VAL(1, StrIs(sbtState.SBTS_text, text2));
+	VAL(2, Text(SB(ScrapNumber)));
+	VAL(3, StrIs(sbtState.SBTS_text, "Page 2 of 2"));
+	break;
+    case 11:
+	/* its name typed anew, then previous: the name saved in the
+	 * scrap (SaveCurrentScrapName), the first scrap shown */
+	@call SB(ScrapName)::MSG_VIS_TEXT_REPLACE_ALL_PTR("Renamed", 0);
+	@call SB(ScrapName)::MSG_VIS_TEXT_SET_USER_MODIFIED();
+	VAL(0, Press(SB(ScrapPrevious)));
+	CHECK(sbtState.SBTS_vals[0]);
+	Sync();
+	break;
+    case 12:
+	/* (polled) the name in the second scrap, the first shown */
+	(void) ScrapName(1);
+	VAL(0, StrIs(sbtState.SBTS_text, "Renamed"));
+	VAL(1, Text(SB(ScrapText)));
+	VAL(2, StrIs(sbtState.SBTS_text, text1));
+	break;
+    case 13:
+	/* Edit > Copy: the first scrap the clipboard's item, the
+	 * Scrapbook's */
+	VAL(0, Press(SB(CopyTrigger)));
+	CHECK(sbtState.SBTS_vals[0]);
+	Sync();
+	VAL(1, ClipboardText());
+	VAL(2, StrIs(sbtState.SBTS_text, text1));
+	break;
+    case 14:
+	/* Edit > Delete: the first scrap gone, the second shown */
+	VAL(0, Press(SB(DeleteTrigger)));
+	CHECK(sbtState.SBTS_vals[0]);
+	Sync();
+	break;
+    case 15:
+	/* (polled) one scrap, the second's text, previous and next off */
+	VAL(0, NumScraps());
+	VAL(1, Text(SB(ScrapText)));
+	VAL(2, StrIs(sbtState.SBTS_text, text2));
+	VAL(3, Text(SB(ScrapNumber)));
+	VAL(4, StrIs(sbtState.SBTS_text, "Page 1 of 1"));
+	VAL(5, @call SB(ScrapNext)::MSG_GEN_GET_ENABLED());
+	break;
+    case 16: {
+	/* saved and closed: no document */
+	optr doc = Doc();
+
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE());
+	Sync();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(sbtState.SBTS_vals[1] & GDA_DIRTY));
+	VAL(2, @call doc::MSG_GEN_DOCUMENT_CLOSE(0));
+	CHECK(sbtState.SBTS_vals[2] == DQS_OK);
+	Sync();
+	VAL(3, @call SB(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(sbtState.SBTS_vals[3] == 0);
+	break;
+    }
+    case 17: {
+	/* opened again: the scrap as it was, its new name */
+	DocumentCommonParams p;
+	optr doc;
+
+	DocParams(&p);
+	doc = @call SB(ScrapAppDocControl)::
+	    MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	break;
+    }
+    case 18:
+	/* (polled) the reopened document shown */
+	VAL(0, NumScraps());
+	VAL(1, Text(SB(ScrapText)));
+	VAL(2, StrIs(sbtState.SBTS_text, text2));
+	(void) ScrapName(0);
+	VAL(3, StrIs(sbtState.SBTS_text, "Renamed"));
+	break;
+    case 20:
+	/* quit (File > Exit) */
+	@send SB(ScrapBookApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void SBTStep(word step)
+{
+    @call ConstructOptr(sbtState.SBTS_process, 0)::MSG_SBT_STEP(step);
+}
