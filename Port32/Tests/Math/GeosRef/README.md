@@ -101,12 +101,13 @@ GEOSRUN_ENGINE=dosbox GEOSRUN_INI="math:coprocessor=none.geo" \
     Local/geosref/mathref/mathref.geo > Port32/Tests/Math/GeosRef/mathref.txt
 ```
 
-The run takes about ten seconds in DOSBox-X. Under QEMU this application
-does not get through yet (once GEOS stopped with "cannot load strings file
-(geos.str)"), so use DOSBox-X here. `test_mathref -p` prints the port's
-lines for a `diff`. Cases the original cannot run are left out: formatting
-the largest and smallest numbers (10^4932 overflows, the original loops
-forever).
+The run takes about ten seconds in DOSBox-X. Under QEMU with KVM the
+16-bit GEOS can stop with a general protection fault, which Loader32 prints
+as "cannot load strings file (geos.str)"; without KVM
+(`DOSRUN_QEMU_ACCEL=tcg`) GeoWrite gets through. DOSBox-X is used here.
+`test_mathref -p` prints the port's lines for a `diff`. Cases the original
+cannot run are left out: formatting the largest and smallest numbers
+(10^4932 overflows, the original loops forever).
 
 The comparison found three differences, all fixed:
 the port's `tableDoArcSin` had a mistyped coefficient (`054ch` for `54ach`), the

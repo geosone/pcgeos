@@ -6664,8 +6664,12 @@ are left out), the constants, the variables and the routines.
     "changed" is the value compared before and after;
     `MSG_GEN_VALUE_GET_MAX_TEXT_LEN` is not asked, the longest text's
     length is taken. `OLCtrlDoHints` (the control's geometry hints) is
-    exported for the subclass. Not yet: a value that runs an item
-    group, the toolbox's ways, ink.
+    exported for the subclass. In a toolbox the gadget grows to the
+    height the toolbar passes, by less than
+    `TOOLBAR_EXPAND_HEIGHT_THRESHOLD` (12) only, to line up with the
+    other tools (GeoWrite's page number, `gwref-cmp.sh`). Not yet: a
+    value that runs an item group, the toolbox's pre-passive button,
+    ink.
   - **The slider** (`CGadget/copenSlider.goc`,
     `Internal/SpecUI/olSliderClass.goh`; the slider's side of the spin
     gadget and the value): `OLSliderClass` is an `OLScrollbar` without
@@ -12020,9 +12024,16 @@ the .def files, `writeProto.goh` the routines shared between files
   to 150% and back with the ruler's view along, printed to PostScript
   through the print dialog (the text in the file), a converted GeoWorks 1.2 document (`RESUME#1.000` of
   `$GEOS12_DOCS`, skipped when absent) opened with its text, quit.
-  `GEOWRITE_SHOT` / `GEOWRITE_SHOT_AT` take screenshots. Not yet
-  compared with the 16-bit GeoWrite (the reference run stopped with
-  "cannot load strings file").
+  `GEOWRITE_SHOT` / `GEOWRITE_SHOT_AT` take screenshots.
+  `Port32/tools/gwref-cmp.sh` puts step 1 beside the original 16-bit
+  GeoWrite (geosrun.sh in QEMU without KVM: with KVM the original stops
+  with a general protection fault, which Loader32 prints as "cannot
+  load strings file"): the tool column is the same pixel for pixel, the
+  toolbars but for the colours of the 100% zoom icon and the "T" of
+  the text style tools, the dialog but for the focus (the original
+  application has none when the screen is dumped). Not yet compared:
+  a document; the original says "You cannot have more than 99
+  untitled documents" (DC-01) on New in the geosrun.sh tree.
 
 ## 14. Open
 
