@@ -3709,16 +3709,16 @@ objectField :
     	| VARDATA_SYM ';'
  	{
 	    if ($1->data.symVardata.ctype != String_EnterZT("void")) {
-		yyerror("Initializer cannot be given for void vardata %s",
-			$1->name);
+		yyerror("No initializer given for vardata %s (type %s)",
+			$1->name, $1->data.symVardata.ctype);
 	    }
 	    AddVarData($1, String_EnterZT(""),NULL);
 	}
     	| VARDATA_SYM optionalArraySize '='
  	{
 	    if ($1->data.symVardata.ctype == String_EnterZT("void")) {
-		yyerror("No initializer given for vardata %s (type %s)",
-			$1->name, $1->data.symVardata.ctype);
+		yyerror("Initializer cannot be given for void vardata %s",
+			$1->name);
 	    }
 	    SWITCH_CONTEXT( LC_STRING_SEMI_COLON);
 	}

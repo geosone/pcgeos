@@ -136,6 +136,7 @@ extern void Parse_LastChunkWarning (char *fmt, ...);
 extern void DoSemanticChecks(void);
 extern void DoOutput(void);
 extern ObjectField *FindDefault(Symbol *class, Symbol *comp);
+extern Symbol *FindVariantSuperclass(Symbol *class, Symbol *object);
 
 extern int  yyparse (void);
 extern int  yylex   (void);

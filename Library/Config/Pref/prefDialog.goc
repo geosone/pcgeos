@@ -1,0 +1,181 @@
+/*
+ * prefDialog.goc -- after prefDialog.asm: PrefDialogClass, the dialog of
+ * Pref objects: on apply it asks for a restart if a child's change
+ * needs one, tells the objects on its PDGCNLT_DIALOG_CHANGE list when it
+ * opens, closes, goes away or restarts, and loads its options when
+ * attached.
+ */
+@include "configInt.goh"
+
+/* the Strings resource (prefManager.goc) */
+@extern chunk parameterChangeConfirmation;
+
+/*
+ * PrefDialogNotifyChange: MSG_PREF_NOTIFY_DIALOG_CHANGE sent over our
+ * PDGCNLT_DIALOG_CHANGE list, only to subclasses of PrefClass
+ */
+static void
+PrefDialogNotifyChange(optr oself, PrefDialogChangeType type)
+{
+    EventHandle event;
+
+    event = @record PrefClass::MSG_PREF_NOTIFY_DIALOG_CHANGE(type);
+    @call oself::MSG_META_GCN_LIST_SEND(0, event, 0, PDGCNLT_DIALOG_CHANGE,
+					MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * PrefDialogGupInteractionCommand: IC_INTERACTION_COMPLETE is dropped if
+ * an object of the tree wants to restart the system: the apply handler
+ * deals with it (and sends it to the superclass itself)
+ */
+@extern method PrefDialogClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    (void) pself;
+    if (command == IC_INTERACTION_COMPLETE &&
+	OptrToHandle(@call oself::MSG_PREF_GET_REBOOT_INFO()))
+	return TRUE;
+    return @callsuper();
+}
+
+/*
+ * PrefDialogApply: if a change needs a restart, the user is asked; "no"
+ * ends here, "yes" queues MSG_PREF_DIALOG_REBOOT (the options are saved
+ * first).  Then the superclass applies (saves the options).
+ */
+@extern method PrefDialogClass, MSG_GEN_APPLY
+{
+    optr string;
+
+    (void) pself;
+    string = @call oself::MSG_PREF_GET_REBOOT_INFO();
+    if (OptrToHandle(string)) {
+	if (!@call oself::MSG_PREF_DIALOG_CONFIRM_REBOOT(string))
+	    return;
+	@send ,forceQueue oself::MSG_PREF_DIALOG_REBOOT();
+    }
+    @callsuper();
+}
+
+/*
+ * PrefDialogReboot: the kernel asked whether a shutdown is fine now; it
+ * answers with MSG_PREF_DIALOG_RESTART_ACK after the others had their say
+ */
+@extern method PrefDialogClass, MSG_PREF_DIALOG_REBOOT
+{
+    (void) pself;
+    (void) SysShutdown(SST_CLEAN, oself, MSG_PREF_DIALOG_RESTART_ACK);
+}
+
+/*
+ * PrefDialogRestartAck: IC_INTERACTION_COMPLETE straight to the
+ * superclass; if the shutdown was allowed, the dialog's objects are told
+ * of the restart and the system goes down (SST_RESTART, or the type of
+ * ATTR_PREF_DIALOG_SYS_SHUTDOWN_TYPE).  Denied: nothing.
+ */
+@extern method PrefDialogClass, MSG_PREF_DIALOG_RESTART_ACK
+{
+    word *sst;
+
+    (void) pself;
+    (void) @callsuper oself::PrefDialogClass::MSG_GEN_GUP_INTERACTION_COMMAND(
+						IC_INTERACTION_COMPLETE);
+    if (!restart)
+	return;
+    PrefDialogNotifyChange(oself, PDCT_RESTART);
+    sst = ObjVarFindData(oself, ATTR_PREF_DIALOG_SYS_SHUTDOWN_TYPE);
+    if (sst) {
+	/* no acknowledgement object */
+	(void) SysShutdown((SysShutdownType) *sst, (optr) 0, (Message) 0);
+    } else {
+	(void) SysShutdown(SST_RESTART);
+    }
+}
+
+/*
+ * PrefDialogConfirmReboot: "The system software will shut down and
+ * restart to change the <string>.  Do you wish to proceed?"; TRUE (the
+ * asm's carry) for yes
+ */
+@extern method PrefDialogClass, MSG_PREF_DIALOG_CONFIRM_REBOOT
+{
+    word answer;
+
+    (void) pself;
+    (void) oself;
+    answer = UserStandardDialogOptr(NULL, NULL, (optr) 0, string,
+				    @parameterChangeConfirmation,
+				    (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				    (GIT_AFFIRMATION <<
+				     CDBF_INTERACTION_TYPE_OFFSET));
+    return answer == IC_YES ? TRUE : FALSE;
+}
+
+/* PrefDialogVisOpen: the objects on the list told, then opened */
+@extern method PrefDialogClass, MSG_VIS_OPEN
+{
+    (void) pself;
+    PrefDialogNotifyChange(oself, PDCT_OPEN);
+    @callsuper();
+}
+
+/* PrefDialogVisClose: the objects on the list told, then closed */
+@extern method PrefDialogClass, MSG_VIS_CLOSE
+{
+    (void) pself;
+    PrefDialogNotifyChange(oself, PDCT_CLOSE);
+    @callsuper();
+}
+
+/* PrefDialogBlockFree: the objects on the list told we go away */
+@extern method PrefDialogClass, MSG_META_BLOCK_FREE
+{
+    (void) pself;
+    PrefDialogNotifyChange(oself, PDCT_DESTROY);
+    @callsuper();
+}
+
+/*
+ * PrefDialogMakeApplyable: inside another PrefDialog (cascaded), the
+ * parent is made applyable too, which the superclass does not do
+ */
+@extern method PrefDialogClass, MSG_GEN_MAKE_APPLYABLE
+{
+    (void) pself;
+    @callsuper();
+    if (@call @genParent::MSG_GEN_GUP_TEST_FOR_OBJECT_OF_CLASS(
+						(ClassStruct *) &PrefDialogClass))
+	@call @genParent::MSG_GEN_MAKE_APPLYABLE();
+}
+
+/*
+ * PrefDialogAttach: so a PrefDialog on an application's active list
+ * initializes itself and loads its options when the application comes
+ * up
+ */
+@extern method PrefDialogClass, MSG_META_ATTACH
+{
+    AppFeaturesInfo afi;
+
+    (void) pself;
+    @callsuper();
+    /*
+     * (the asm passed what cx and dx held after the superclass; here the
+     * application's features and interface level, as PrefMgr passes)
+     */
+    afi = @call application::MSG_GEN_APPLICATION_GET_APP_FEATURES();
+    @call oself::MSG_PREF_INIT((PrefMgrFeatures) (afi >> 16),
+			       (UIInterfaceLevel) (word) afi);
+    @call oself::MSG_META_LOAD_OPTIONS();
+}
+
+/*
+ * PrefDialogLoadOptions: not applyable after loading (gadgets that make
+ * the dialog applyable when the loaded value is not their default)
+ */
+@extern method PrefDialogClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_GEN_MAKE_NOT_APPLYABLE();
+}

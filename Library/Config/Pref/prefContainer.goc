@@ -1,0 +1,384 @@
+/*
+ * prefContainer.goc -- after prefContainer.asm: PrefContainerClass, a
+ * GenInteraction that shows the UI tree of a file as its only generic
+ * child.  Setting its path (MSG_GEN_PATH_SET with directory and file
+ * name) opens the file read-only, a VM file whose map block holds the
+ * root of the tree (PrefVMMapBlock), or failing that loads it as a pref
+ * module library whose PMET_FETCH_UI entry gives a UI resource, which
+ * is duplicated.  The file is closed when another one is set or the
+ * PrefDialog it is in goes away.
+ */
+@include "configInt.goh"
+
+/* the PMET_FETCH_UI entry of a pref module: the root of its UI tree */
+typedef optr _pascal PrefModuleFetchUIFunc(void);
+
+/* PCI_dupRoot with this handle: the open handle is a library */
+#define PC_LIBRARY_MARKER	ConstructOptr(1, 0)
+
+/*
+ * PrefContainerReloc: on unrelocation no handle is kept (so a restore is
+ * not confused) and the path made unrelocated too
+ */
+@extern method PrefContainerClass, _reloc
+{
+    (void) vmRelocType;
+    if (message == MSG_META_UNRELOCATE) {
+	pself->PCI_handle = 0;
+	GenPathUnrelocObjectPath(oself, ATTR_GEN_PATH_DATA,
+				 TEMP_GEN_PATH_SAVED_DISK_HANDLE);
+    }
+    return @callsuper();
+}
+
+/*
+ * PrefContainerManipGCNList: the message (recorded for PrefDialogClass)
+ * that adds us to the PDGCNLT_DIALOG_CHANGE list of the dialog we are
+ * in, sent up the tree, so we close the file before it goes away
+ */
+static void
+PrefContainerManipGCNList(optr oself)
+{
+    EventHandle event;
+
+    event = @record PrefDialogClass::MSG_META_GCN_LIST_ADD(oself,
+					PDGCNLT_DIALOG_CHANGE,
+					MANUFACTURER_ID_GEOWORKS);
+    @call @genParent::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(event);
+}
+
+/* GetVMRoot: the root of the tree from the map block of a VM file */
+static optr
+GetVMRoot(VMFileHandle file)
+{
+    MemHandle mh;
+    PrefVMMapBlock *map;
+    dword root;
+
+    map = VMLock(file, VMGetMapBlock(file), &mh);
+    root = map->PVMMB_root;		/* VM block (high), chunk (low) */
+    VMUnlock(mh);
+    return ConstructOptr(VMVMBlockToMemBlock(file, (VMBlockHandle)
+					     (root >> 16)),
+			 (ChunkHandle) root);
+}
+
+/*
+ * PrefContainerCloseActiveFile: if a file is open, its tree taken out of
+ * ours (a library's duplicated tree also freed) and, after the input
+ * queues are flushed, the handle closed by MSG_PC_CLOSE_HANDLE: even if
+ * our block is going away, the BLOCK_FREE of the dialog passes the same
+ * queues, so the close comes first
+ */
+static void
+PrefContainerCloseActiveFile(optr oself)
+{
+    PrefContainerInstance *pci;
+    Handle h;
+    optr root;
+    Boolean isLibrary;
+    EventHandle event;
+
+    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+    h = pci->PCI_handle;
+    pci->PCI_handle = 0;
+    if (!h)
+	return;
+    root = pci->PCI_dupRoot;
+    if (OptrToHandle(root)) {
+	/* so the next thing loaded is not taken for a library */
+	pci->PCI_dupRoot = 0;
+	isLibrary = TRUE;
+	@call root::MSG_GEN_REMOVE(VUM_NOW, 0);
+	@call root::MSG_META_BLOCK_FREE();
+    } else {
+	isLibrary = FALSE;
+	root = GetVMRoot((VMFileHandle) h);
+	/* not marked dirty */
+	@call root::MSG_GEN_REMOVE(VUM_NOW, 0);
+    }
+    event = @record oself::MSG_PC_CLOSE_HANDLE(h, isLibrary);
+    @call oself::MSG_META_OBJ_FLUSH_INPUT_QUEUE(event, OFIQNS_SYSTEM_INPUT_OBJ,
+						OptrToHandle(oself));
+}
+
+/*
+ * PrefContainerCloseHandle: a VM file closed (without errors), a
+ * library freed
+ */
+@extern method PrefContainerClass, MSG_PC_CLOSE_HANDLE
+{
+    (void) pself;
+    (void) oself;
+    if (isLibrary)
+	GeodeFreeLibrary((GeodeHandle) fileOrLibHandle);
+    else
+	VMClose((VMFileHandle) fileOrLibHandle, TRUE);
+}
+
+/*
+ * PrefContainerSplitAndComparePath: path split at its last backslash
+ * into the directory (into pathBuf; a backslash of the root kept) and
+ * the file name (returned).  *same is TRUE if that is the file we have
+ * open already (no flashing).
+ */
+static const char *
+PrefContainerSplitAndComparePath(optr oself, const char *path,
+				 DiskHandle disk, char *pathBuf,
+				 Boolean *same)
+{
+    const char *fileName;
+    const char *sep;
+    GenFilePath *gfp;
+    DiskHandle curDisk;
+    PrefContainerInstance *pci;
+    word n;
+
+    *same = FALSE;
+    sep = strrchr(path, '\\');
+    fileName = sep ? sep + 1 : path;
+    /* (the asm copied the whole path; the directory is all it needs) */
+    n = (word) (sep ? (sep == path ? 1 : sep - path) : 0);
+    if (n >= PATH_BUFFER_SIZE)
+	n = PATH_BUFFER_SIZE - 1;
+    memcpy(pathBuf, path, n);
+    pathBuf[n] = 0;
+
+    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+    if (!pci->PCI_handle)
+	return fileName;		/* nothing open to compare with */
+    if (sep) {
+	/* the directory against the one bound to us */
+	curDisk = GenPathFetchDiskHandleAndDerefPath(oself,
+				ATTR_GEN_PATH_DATA,
+				TEMP_GEN_PATH_SAVED_DISK_HANDLE, &gfp);
+	if (!curDisk)
+	    return fileName;
+	if (FileComparePaths(gfp->GFP_path, curDisk, pathBuf, disk) !=
+	    PCT_EQUAL)
+	    return fileName;
+    }
+    /* (no backslash: the asm compared only the file names) */
+    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+    if (!strcmp(pci->PCI_fileName, fileName))
+	*same = TRUE;
+    return fileName;
+}
+
+/*
+ * PrefContainerOpenNewFile: the name copied into PCI_fileName (even if
+ * the open fails: PCI_handle stays 0 then), the file opened read-only in
+ * our directory; a VM file must have protocol PREFVM_DOC_PROTO (major
+ * equal, minor not greater); not a VM file at all: loaded as a pref
+ * module library.  TRUE on error.  On success we are on the dialog's
+ * list.
+ */
+static Boolean
+PrefContainerOpenNewFile(optr oself, const char *fileName)
+{
+    PrefContainerInstance *pci;
+    char name[sizeof(FileLongName)];
+    VMFileHandle file;
+    GeodeHandle lib;
+    GeodeLoadError lerr;
+    ProtocolNumber proto;
+    Handle h;
+    Boolean err = TRUE;
+
+    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+    if (strlen(fileName) >= sizeof(pci->PCI_fileName)) {
+	/* name too long (ERROR_INVALID_NAME); the asm kept what fit */
+	memcpy(pci->PCI_fileName, fileName, sizeof(pci->PCI_fileName));
+	return TRUE;
+    }
+    strcpy(pci->PCI_fileName, fileName);
+    strcpy(name, fileName);
+
+    FilePushDir();
+    (void) GenPathSetCurrentPathFromObjectPath(oself, ATTR_GEN_PATH_DATA,
+					TEMP_GEN_PATH_SAVED_DISK_HANDLE);
+    file = VMOpen(name, VMAF_FORCE_READ_ONLY | VMAF_FORCE_DENY_WRITE,
+		  VMO_OPEN, 0);
+    if (file) {
+	/* the protocol must be fine (ERROR_FILE_FORMAT_MISMATCH) */
+	if (FileGetHandleExtAttributes(file, FEA_PROTOCOL, &proto,
+				       sizeof(proto)) ||
+	    proto.PN_major != PREFVM_DOC_PROTO_MAJOR ||
+	    proto.PN_minor > PREFVM_DOC_PROTO_MINOR) {
+	    VMClose(file, TRUE);
+	    goto done;
+	}
+	h = file;
+    } else {
+	/*
+	 * the kernel did not think much of it as a VM file: maybe it loads
+	 * as a library.  (Other errors the asm mapped to FileErrors; the
+	 * port's MSG_GEN_PATH_SET returns no error code.)
+	 */
+	if (ThreadGetError() != VM_OPEN_INVALID_VM_FILE)
+	    goto done;
+	lib = GeodeUseLibrary(name, PREF_MODULE_PROTO_MAJOR,
+			      PREF_MODULE_PROTO_MINOR, &lerr);
+	if (!lib)
+	    goto done;
+	/* a library: its tree is fetched, not the map block's */
+	((PrefContainerInstance *) ObjDerefGen(oself))->PCI_dupRoot =
+	    PC_LIBRARY_MARKER;
+	h = lib;
+    }
+    ((PrefContainerInstance *) ObjDerefGen(oself))->PCI_handle = h;
+    PrefContainerManipGCNList(oself);
+    err = FALSE;
+done:
+    FilePopDir();
+    return err;
+}
+
+/*
+ * PrefContainerBuildMoniker: with a template moniker (PCI_templateMon)
+ * a copy of it, a \1 in its text replaced by the file name, becomes our
+ * moniker; the old one is freed
+ */
+static void
+PrefContainerBuildMoniker(optr oself)
+{
+    MemHandle mh = OptrToHandle(oself);
+    PrefContainerInstance *pci;
+    ChunkHandle tmpl, mon, old;
+    word size, nameLen, textLen, offset;
+    VisMoniker *vm;
+    char *text, *p;
+
+    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+    tmpl = pci->PCI_templateMon;
+    if (!tmpl)
+	return;
+    /* the template duplicated */
+    size = LMemGetChunkSizeHandles(mh, tmpl);
+    mon = LMemAlloc(mh, size);
+    ObjSetFlags(ConstructOptr(mh, mon), OCF_DIRTY, 0);
+    memcpy(LMemDerefHandles(mh, mon), LMemDerefHandles(mh, tmpl), size);
+
+    vm = LMemDerefHandles(mh, mon);
+    if (!(vm->VM_type & VMT_GSTRING)) {
+	vm->VM_width = 0;		/* the cached width is wrong now */
+	text = (char *) vm + VMWT_text;
+	textLen = (word) (size - VMWT_text);
+	p = memchr(text, 1, textLen);
+	if (p) {
+	    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+	    nameLen = (word) strlen(pci->PCI_fileName);
+	    offset = (word) (p - (char *) vm);
+	    /* room for the name, over the \1 */
+	    if (nameLen > 1)
+		LMemInsertAt(ConstructOptr(mh, mon), offset, nameLen - 1);
+	    else if (nameLen == 0)
+		LMemDeleteAt(ConstructOptr(mh, mon), offset, 1);
+	    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+	    memcpy((char *) LMemDerefHandles(mh, mon) + offset,
+		   pci->PCI_fileName, nameLen);
+	}
+    }
+    /* the new moniker set, the old one freed */
+    old = ((GenInstance *) ObjDerefGen(oself))->GI_visMoniker;
+    @call oself::MSG_GEN_USE_VIS_MONIKER(mon, VUM_NOW);
+    if (old)
+	LMemFreeHandles(mh, old);
+}
+
+/*
+ * PrefContainerLoadTree: the root of the tree (from the VM file's map
+ * block, or the library's UI resource duplicated, run by this thread)
+ * added as our first child, initialized, its options loaded, and set
+ * usable last (so it can put its controllers on GCN lists first)
+ */
+static void
+PrefContainerLoadTree(optr oself)
+{
+    PrefContainerInstance *pci;
+    PrefModuleFetchUIFunc *fetch;
+    optr root;
+    AppFeaturesInfo afi;
+
+    pci = (PrefContainerInstance *) ObjDerefGen(oself);
+    if (OptrToHandle(pci->PCI_dupRoot)) {
+	fetch = (PrefModuleFetchUIFunc *)
+	    ProcGetLibraryEntry((GeodeHandle) pci->PCI_handle, PMET_FETCH_UI);
+	root = fetch();
+	root = ConstructOptr(ObjDuplicateResource(OptrToHandle(root),
+						  GeodeGetProcessHandle(), 0),
+			     OptrToChunk(root));
+	/* so we destroy it when we go away */
+	((PrefContainerInstance *) ObjDerefGen(oself))->PCI_dupRoot = root;
+    } else {
+	root = GetVMRoot((VMFileHandle) pci->PCI_handle);
+    }
+    @call oself::MSG_GEN_ADD_CHILD(root, CCO_FIRST);
+    /*
+     * (the asm passed what cx and dx held after the add; here the
+     * application's features and interface level, as PrefMgr passes)
+     */
+    afi = @call application::MSG_GEN_APPLICATION_GET_APP_FEATURES();
+    @call root::MSG_PREF_INIT((PrefMgrFeatures) (afi >> 16),
+			      (UIInterfaceLevel) (word) afi);
+    @call root::MSG_META_LOAD_OPTIONS();
+    @call root::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/*
+ * PrefContainerGenPathSet: a path to another file: the superclass gets
+ * the directory, the old file is closed, the new one opened, our moniker
+ * built and the tree hooked in.  TRUE (the asm's carry) if the path
+ * cannot be set.  The same file again: nothing.
+ */
+@extern method PrefContainerClass, MSG_GEN_PATH_SET
+{
+    char pathBuf[PATH_BUFFER_SIZE];
+    char fileName[sizeof(FileLongName)];
+    const char *name;
+    Boolean same;
+
+    (void) pself;
+    name = PrefContainerSplitAndComparePath(oself, path, disk, pathBuf,
+					    &same);
+    if (same)
+	return FALSE;			/* already open */
+    /* (copied: the path may point into a block that moves) */
+    strncpy(fileName, name, sizeof(fileName) - 1);
+    fileName[sizeof(fileName) - 1] = 0;
+    if (strlen(name) >= sizeof(fileName))
+	fileName[0] = 0;		/* too long: fails to open below */
+    if (@callsuper oself::PrefContainerClass::MSG_GEN_PATH_SET(pathBuf, disk))
+	return TRUE;
+    /* pretty much committed now */
+    PrefContainerCloseActiveFile(oself);
+    if (!fileName[0] || PrefContainerOpenNewFile(oself, fileName))
+	return TRUE;
+    PrefContainerBuildMoniker(oself);
+    PrefContainerLoadTree(oself);
+    return FALSE;
+}
+
+/*
+ * PrefContainerNotifyDialogChange: the dialog goes away, shuts down or
+ * restarts (PDCT_DESTROY and up): the file closed and its tree uprooted
+ */
+@extern method PrefContainerClass, MSG_PREF_NOTIFY_DIALOG_CHANGE
+{
+    (void) pself;
+    if (type >= PDCT_DESTROY)
+	PrefContainerCloseActiveFile(oself);
+}
+
+/*
+ * PrefContainerMakeApplyable: a container that is a dialog passes the
+ * message on to its parent itself, as the superclass does not
+ */
+@extern method PrefContainerClass, MSG_GEN_MAKE_APPLYABLE
+{
+    @callsuper();
+    if (((GenInteractionInstance *) ObjDerefGen(oself))->GII_visibility ==
+	GIV_DIALOG)
+	@call @genParent::MSG_GEN_MAKE_APPLYABLE();
+    (void) pself;
+}

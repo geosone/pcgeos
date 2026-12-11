@@ -1,0 +1,719 @@
+/*
+ * prefTocList.goc -- after prefTocList.asm: PrefTocListClass, a dynamic
+ * list of the files of one category of the device list file (Toc/):
+ * the files of a directory with the category's token chars, or for
+ * extended device drivers (TUCF_EXTENDED_DEVICE_DRIVERS) the devices of
+ * those drivers.  ATTR_PREF_TOC_LIST_EXTRA_ENTRY_1 / _2 put entries of
+ * their own before the ones of the file.
+ *
+ * The list's items: first the extra entries (in the order of the
+ * object's variable data), then the elements of the category's sorted
+ * name array (TCS_devices for device lists, TCS_files otherwise; the
+ * low word of the dbptr is the array's VM block).  A device's driver is
+ * an element of the TCS_files name array (a DB item).
+ *
+ * The asm's EC checks of the object's class (ECCheckPrefTocListDSSI)
+ * are not here.
+ */
+@include "configInt.goh"
+#include <Internal/videoDr.h>
+
+#define PTL(o)	((PrefTocListInstance *) ObjDerefPref(o))
+
+/* the "driver" key of a device list (driverKey of prefVideo.asm) */
+static const char driverKey[] = "driver";
+
+/***********************************************************************
+ *		Extra entries
+ ***********************************************************************
+ * The asm walked the variable data with ObjVarScanData and a handler
+ * for each of the two attributes; here, too, one handler that does
+ * what its caller wants.
+ */
+typedef enum {
+    PTLES_COUNT,		/* count them */
+    PTLES_FIND_NUMBER,		/* find the one of PTLESD_number */
+    PTLES_FIND_STRING		/* find the one whose item is PTLESD_string */
+} PTLExtraScan;
+
+typedef struct {
+    PTLExtraScan	PTLESD_what;
+    word		PTLESD_number;	/* the count, or the number */
+    const char		*PTLESD_string;
+    Boolean		PTLESD_found;
+    PrefTocExtraEntry	PTLESD_entry;	/* the one found */
+} PTLExtraScanData;
+
+static void _pascal
+ListExtraHandler(MemHandle mh, ChunkHandle chnk, VarDataEntry *extraData,
+		 word dataType, void *handlerData)
+{
+    PTLExtraScanData *d = handlerData;
+    PrefTocExtraEntry *ee = (PrefTocExtraEntry *) extraData;
+
+    (void) chnk;
+    (void) dataType;
+    if (d->PTLESD_found)
+	return;			/* (no way to stop the scan early) */
+    switch (d->PTLESD_what) {
+    case PTLES_COUNT:
+	d->PTLESD_number++;
+	break;
+    case PTLES_FIND_NUMBER:
+	if (d->PTLESD_number == 0) {
+	    d->PTLESD_entry = *ee;
+	    d->PTLESD_found = TRUE;
+	} else
+	    d->PTLESD_number--;
+	break;
+    case PTLES_FIND_STRING:
+	/* CompareStringESDXWithExtraEntry: LocalCmpStrings, whole */
+	if (LocalCmpStrings(d->PTLESD_string,
+			    LMemDerefHandles(mh, ee->PTEE_item), 0) == 0)
+	    d->PTLESD_found = TRUE;
+	else
+	    d->PTLESD_number++;
+	break;
+    }
+}
+
+static VarDataCHandler extraHandlers[] = {
+    {ATTR_PREF_TOC_LIST_EXTRA_ENTRY_1, ListExtraHandler},
+    {ATTR_PREF_TOC_LIST_EXTRA_ENTRY_2, ListExtraHandler}
+};
+
+static void
+ScanExtraEntries(optr oself, PTLExtraScanData *d)
+{
+    ObjVarScanData(oself, sizeof(extraHandlers) / sizeof(extraHandlers[0]),
+		   extraHandlers, d);
+}
+
+/***********************************************************************
+ *		PrefTocListGetNumExtraEntries
+ ***********************************************************************
+ * The number of extra entries.
+ */
+static word
+PrefTocListGetNumExtraEntries(optr oself)
+{
+    PTLExtraScanData d;
+
+    memset(&d, 0, sizeof(d));
+    d.PTLESD_what = PTLES_COUNT;
+    ScanExtraEntries(oself, &d);
+    return d.PTLESD_number;
+}
+
+/***********************************************************************
+ *		PrefTocListCheckExtraEntry
+ ***********************************************************************
+ * TRUE if *item is an extra entry (its data in *ee); else FALSE and
+ * *item is made the number of the element of the array.
+ */
+static Boolean
+PrefTocListCheckExtraEntry(optr oself, word *item, PrefTocExtraEntry *ee)
+{
+    word n;
+    PTLExtraScanData d;
+
+    if (*item == GIGS_NONE)
+	return FALSE;
+    n = PrefTocListGetNumExtraEntries(oself);
+    if ((sword) *item >= (sword) n) {	/* (the asm's jl) */
+	*item -= n;
+	return FALSE;
+    }
+    memset(&d, 0, sizeof(d));
+    d.PTLESD_what = PTLES_FIND_NUMBER;
+    d.PTLESD_number = *item;
+    ScanExtraEntries(oself, &d);
+    *ee = d.PTLESD_entry;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PrefTocListGetItemArray
+ ***********************************************************************
+ * The VM block of the list's sorted name array: the devices of a device
+ * list, the files otherwise.
+ */
+static VMBlockHandle
+PrefTocListGetItemArray(optr oself)
+{
+    PrefTocListInstance *p = PTL(oself);
+
+    return DBItemFromGroupAndItem(
+		(p->PTLI_flags & TUCF_EXTENDED_DEVICE_DRIVERS) ?
+		p->PTLI_tocInfo.TCS_devices : p->PTLI_tocInfo.TCS_files);
+}
+
+/***********************************************************************
+ *		PrefTocListGetItemPtr
+ ***********************************************************************
+ * Lock an element of the array: TRUE if there is no such element (and
+ * nothing to unlock); else *ptr and *size (the caller unlocks it with
+ * HugeArrayUnlock).
+ */
+static Boolean
+PrefTocListGetItemPtr(optr oself, word item, void **ptr, word *size)
+{
+    dword r;
+
+    r = HugeArrayLock(TocGetFileHandle(), PrefTocListGetItemArray(oself),
+		      item, ptr, size);
+    return HAL_COUNT(r) == 0;
+}
+
+/***********************************************************************
+ *		CopyStringDSDIToESDX
+ ***********************************************************************
+ * Copy size bytes and a null into dest of destLen characters: the
+ * number of characters copied, 0 if they do not fit.  The asm also
+ * wrote the null when size was destLen (one past the buffer); here
+ * that does not fit.
+ */
+static word
+CopyString(const void *src, word size, char *dest, word destLen)
+{
+    if (size >= destLen)
+	return 0;
+    memcpy(dest, src, size);
+    dest[size] = 0;
+    return size;
+}
+
+/***********************************************************************
+ *		CopyChunkString
+ ***********************************************************************
+ * The extra entries' strings are chunks with a null: copied with it,
+ * their length without it (the asm returned the chunk's size).
+ */
+static word
+CopyChunkString(optr chunk, char *dest, word destLen)
+{
+    const char *s = LMemDeref(chunk);
+    word size = LMemGetChunkSize(chunk);
+
+    if (size >= destLen)
+	return 0;
+    memcpy(dest, s, size);
+    dest[size] = 0;
+    return (word) strlen(dest);
+}
+
+/***********************************************************************
+ *		PrefTocListGetItemName
+ ***********************************************************************
+ * The name of an item into buf (len characters): its length without
+ * the null, 0 (and an empty string if not in the array) if none.
+ */
+static word
+PrefTocListGetItemName(optr oself, word item, char *buf, word len)
+{
+    PrefTocExtraEntry ee;
+    TocUpdateCategoryFlags flags;
+    void *p;
+    word size, off, n;
+
+    if (PrefTocListCheckExtraEntry(oself, &item, &ee))
+	return CopyChunkString(ConstructOptr(OptrToHandle(oself),
+					     ee.PTEE_item), buf, len);
+    flags = PTL(oself)->PTLI_flags;
+    if (PrefTocListGetItemPtr(oself, item, &p, &size)) {
+	/* not in the array for some reason: an empty string */
+	buf[0] = 0;
+	return 0;
+    }
+    off = (flags & TUCF_EXTENDED_DEVICE_DRIVERS) ?
+	offsetof(TocDeviceStruct, TDS_name) :
+	offsetof(TocFileStruct, TFS_name);
+    n = CopyString((byte *) p + off, size - off, buf, len);
+    HugeArrayUnlock(p);
+    return n;
+}
+
+/***********************************************************************
+ *		PrefTocListBuildArray
+ ***********************************************************************
+ * Bring the category up to date (the directory of the object's path;
+ * if it cannot be entered, the category is only read), cache its arrays
+ * in the instance data, and initialize the list with the number of its
+ * items, keeping a selection the .ui gave.
+ */
+@extern method PrefTocListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY
+{
+    TocUpdateCategoryParams params;
+    TocCategoryStruct cat;
+    word count, sel;
+
+    @call application::MSG_GEN_APPLICATION_MARK_BUSY();
+    FilePushDir();
+    memset(&params, 0, sizeof(params));
+    params.TUCP_flags = pself->PTLI_flags;
+    if (GenPathSetCurrentPathFromObjectPath(oself, ATTR_GEN_PATH_DATA,
+					    TEMP_GEN_PATH_SAVED_DISK_HANDLE))
+	params.TUCP_flags |= TUCF_DIRECTORY_NOT_FOUND;
+    pself = PTL(oself);
+    memcpy(params.TUCP_tokenChars, pself->PTLI_tocInfo.TCS_tokenChars,
+	   sizeof(TokenChars));
+    TocUpdateCategory(&params);
+
+    /* find the category and cache its arrays */
+    pself = PTL(oself);
+    cat = pself->PTLI_tocInfo;
+    (void) TocFindCategory(&cat);
+    pself = PTL(oself);
+    pself->PTLI_tocInfo = cat;
+
+    count = (word) HugeArrayGetCount(TocGetFileHandle(),
+				     PrefTocListGetItemArray(oself)) +
+	    PrefTocListGetNumExtraEntries(oself);
+
+    /* keep the selection the .ui may have given (usually an extra
+     * entry) */
+    sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    if (sel != GIGS_NONE)
+	@call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+    FilePopDir();
+    @call application::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/***********************************************************************
+ *		PrefTocListQueryItemMoniker
+ ***********************************************************************
+ * The moniker of an item is its name.
+ */
+@extern method PrefTocListClass, MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER
+{
+    char name[NAME_ARRAY_MAX_NAME_SIZE];
+
+    (void) pself;
+    (void) list;
+    (void) PrefTocListGetItemName(oself, item, name, sizeof(name));
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, name);
+}
+
+/***********************************************************************
+ *		PrefTocListSaveOptions
+ ***********************************************************************
+ * With ATTR_PREF_TOC_LIST_STORE_DOS_NAME, only the DOS name of the
+ * selected file is written to the key.  Else a device list writes the
+ * info word (ATTR_PREF_TOC_LIST_INFO_KEY) and the "driver" key, then
+ * the superclass writes the device.
+ */
+@extern method PrefTocListClass, MSG_GEN_SAVE_OPTIONS
+{
+    char buf[TOC_ELEMENT_BUFFER_SIZE];
+    char *key;
+    word info;
+
+    if (ObjVarFindData(oself, ATTR_PREF_TOC_LIST_STORE_DOS_NAME)) {
+	DosDotFileName dosName;
+
+	@call oself::MSG_PREF_TOC_LIST_GET_DOS_NAME(dosName);
+	InitFileWriteString(params->GOP_category, params->GOP_key, dosName);
+	return;
+    }
+    if (pself->PTLI_flags & TUCF_EXTENDED_DEVICE_DRIVERS) {
+	if (ObjVarFindData(oself, ATTR_PREF_TOC_LIST_INFO_KEY) &&
+	    !@call oself::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_INFO(&info)) {
+	    char k[INI_CATEGORY_BUFFER_SIZE];
+
+	    /* the vardata again, in case it moved */
+	    key = ObjVarFindData(oself, ATTR_PREF_TOC_LIST_INFO_KEY);
+	    strncpy(k, key, sizeof(k) - 1);
+	    k[sizeof(k) - 1] = 0;
+	    InitFileWriteInteger(params->GOP_category, k, info);
+	}
+	if (@call oself::MSG_PREF_TOC_LIST_GET_SELECTED_DRIVER_NAME(buf,
+							sizeof(buf)))
+	    InitFileWriteString(params->GOP_category, driverKey, buf);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		PrefTocListLoadOptions
+ ***********************************************************************
+ * With ATTR_PREF_TOC_LIST_STORE_DOS_NAME the key has the DOS name of
+ * the file: the item of the file's long name is selected.  Else the
+ * superclass.
+ */
+@extern method PrefTocListClass, MSG_GEN_LOAD_OPTIONS
+{
+    FileLongName dosName, longName;
+    word size, item;
+
+    (void) pself;
+    if (!ObjVarFindData(oself, ATTR_PREF_TOC_LIST_STORE_DOS_NAME)) {
+	@callsuper();
+	return;
+    }
+    if (InitFileReadStringBuffer(params->GOP_category, params->GOP_key,
+				 dosName, sizeof(FileLongName), &size))
+	return;
+    longName[0] = 0;
+    FilePushDir();
+    (void) GenPathSetCurrentPathFromObjectPath(oself, ATTR_GEN_PATH_DATA,
+					   TEMP_GEN_PATH_SAVED_DISK_HANDLE);
+    (void) FileGetPathExtAttributes(dosName, FEA_NAME, longName,
+				    sizeof(FileLongName));
+    FilePopDir();
+    if (!@call oself::MSG_PREF_DYNAMIC_LIST_FIND_ITEM(&item, longName, FALSE))
+	@call oself::MSG_PREF_ITEM_GROUP_SET_ORIGINAL_SELECTION(item);
+}
+
+/***********************************************************************
+ *		PrefTocListGetSelectedItemInfo
+ ***********************************************************************
+ * The info word of the selected device: FALSE (carry clear) and
+ * *infoPtr, or TRUE if nothing is selected or it is not in the array.
+ */
+@extern method PrefTocListClass, MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_INFO
+{
+    PrefTocExtraEntry ee;
+    word item;
+    void *p;
+    word size;
+
+    (void) pself;
+    item = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (item == GIGS_NONE)
+	return TRUE;
+    if (PrefTocListCheckExtraEntry(oself, &item, &ee)) {
+	*infoPtr = ee.PTEE_info;
+	return FALSE;
+    }
+    if (PrefTocListGetItemPtr(oself, item, &p, &size)) {
+	*infoPtr = 0;
+	return TRUE;
+    }
+    *infoPtr = ((TocDeviceStruct *) p)->TDS_info;
+    HugeArrayUnlock(p);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PrefTocListGetSelectedDriverName
+ ***********************************************************************
+ * The file name of the selected device's driver into buf (bufSize
+ * characters): its length, 0 if none.
+ */
+@extern method PrefTocListClass, MSG_PREF_TOC_LIST_GET_SELECTED_DRIVER_NAME
+{
+    PrefTocExtraEntry ee;
+    word item, driver, n = 0, esize;
+    void *p;
+    word size;
+    optr ref;
+    byte *elem;
+    DBGroupAndItem files;
+
+#if ERROR_CHECK
+    if (!(pself->PTLI_flags & TUCF_EXTENDED_DEVICE_DRIVERS))
+	EC_ERROR(NOT_A_DEVICE_LIST);
+#else
+    (void) pself;
+#endif
+    item = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (item == GIGS_NONE)
+	return 0;
+    if (PrefTocListCheckExtraEntry(oself, &item, &ee))
+	return CopyChunkString(ConstructOptr(OptrToHandle(oself),
+					     ee.PTEE_driver), buf, bufSize);
+    if (PrefTocListGetItemPtr(oself, item, &p, &size))
+	return 0;
+    driver = ((TocDeviceStruct *) p)->TDS_driver;
+    HugeArrayUnlock(p);
+
+    /* the driver's element in the file name array */
+    files = PTL(oself)->PTLI_tocInfo.TCS_files;
+    p = TocDBLockGetRef(files, &ref);
+    if (driver < ChunkArrayGetCount(ref)) {
+	elem = ChunkArrayElementToPtr(ref, driver, &esize);
+	n = CopyString(elem + sizeof(NameArrayElement) +
+		       offsetof(TocFileStruct, TFS_name),
+		       esize - sizeof(NameArrayElement) -
+		       offsetof(TocFileStruct, TFS_name), buf, bufSize);
+    }
+#if ERROR_CHECK
+    else
+	EC_ERROR(ELEMENT_NUMBER_OUT_OF_BOUNDS);
+#endif
+    DBUnlock(p);
+    return n;
+}
+
+/***********************************************************************
+ *		PrefTocListGetItemMoniker
+ ***********************************************************************
+ * The name of an item: its length, 0 if the buffer is too short.
+ */
+@extern method PrefTocListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER
+{
+    (void) pself;
+    return PrefTocListGetItemName(oself, identifier, buffer, bufSize);
+}
+
+/***********************************************************************
+ *		PrefTocListFindItem
+ ***********************************************************************
+ * The item of the given name: an extra entry of that name, else where
+ * it is (or would be) in the sorted name array, after the extra
+ * entries.  The asm returned the carry of its last addition, clear:
+ * FALSE ("found") here too, also for the place where the name would be.
+ */
+@extern method PrefTocListClass, MSG_PREF_DYNAMIC_LIST_FIND_ITEM
+{
+    PTLExtraScanData d;
+    word elem = 0;
+
+    (void) pself;
+    memset(&d, 0, sizeof(d));
+    d.PTLESD_what = PTLES_FIND_STRING;
+    d.PTLESD_string = str;
+    ScanExtraEntries(oself, &d);
+    if (d.PTLESD_found) {
+	*itemPtr = d.PTLESD_number;
+	return FALSE;
+    }
+    (void) TocSortedNameArrayFind(PrefTocListGetItemArray(oself), str,
+				  ignoreCase ? SNAFF_IGNORE_CASE : 0, NULL,
+				  &elem);
+    *itemPtr = d.PTLESD_number + elem;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PrefTocListBuildPath
+ ***********************************************************************
+ * The full path of a file of the list's directory: the list's path,
+ * a backslash and the name in nameBlock (freed).  A locked block;
+ * *disk its disk.
+ */
+static MemHandle
+PrefTocListBuildPath(optr oself, MemHandle nameBlock, DiskHandle *disk)
+{
+    MemHandle path = 0;
+    char *p, *name;
+    word len;
+
+    (void) GenPathGetObjectPath(oself, ATTR_GEN_PATH_DATA,
+				TEMP_GEN_PATH_SAVED_DISK_HANDLE, NULL, 0,
+				disk, &path);
+    if (!path)
+	path = MemAlloc(1, HF_SWAPABLE | HF_SHARABLE, HAF_ZERO_INIT);
+    len = (word) MemGetInfo(path, MGIT_SIZE);
+    path = MemReAlloc(path, len + sizeof(FileLongName) + 1,
+		      HAF_LOCK | HAF_NO_ERR);
+    p = MemDeref(path);
+    len = (word) strlen(p);
+    /* a backslash, if the path does not end in one */
+    if (len == 0 || p[len - 1] != '\\')
+	p[len++] = '\\';
+    name = MemLock(nameBlock);
+    strncpy(p + len, name, sizeof(FileLongName));
+    p[len + sizeof(FileLongName)] = 0;
+    MemFree(nameBlock);
+    return path;
+}
+
+/***********************************************************************
+ *		PrefTocListSendSelectionToContainer
+ ***********************************************************************
+ * Give the PrefContainer the path of the file (preferences VM file or
+ * library) that goes with the selection: the file of the list's
+ * directory whose FEA_NOTICE is the selected driver's (or file's) long
+ * name without an "EC " in front.  Without one the container is made
+ * not usable.
+ */
+static void
+PrefTocListSendSelectionToContainer(optr oself, optr container)
+{
+    FileLongName driverName;
+    FileExtAttrDesc matchAttrs[2];
+    FileEnumParams fep;
+    MemHandle names = 0, path;
+    word count, noFit, n;
+    DiskHandle disk;
+
+    memset(driverName, 0, sizeof(driverName));
+    if (PTL(oself)->PTLI_flags & TUCF_EXTENDED_DEVICE_DRIVERS)
+	n = @call oself::MSG_PREF_TOC_LIST_GET_SELECTED_DRIVER_NAME(
+				driverName, sizeof(driverName));
+    else
+	n = @call oself::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+				driverName, sizeof(driverName));
+    if (!n)
+	goto noSpecialPrefs;
+
+    /* an "EC " in front: the prefs are those of the non-EC one */
+    if (driverName[0] == 'E' && driverName[1] == 'C' &&
+	driverName[2] == ' ')
+	memmove(driverName, driverName + 3, sizeof(driverName) - 3);
+
+    FilePushDir();
+    (void) GenPathSetCurrentPathFromObjectPath(oself, ATTR_GEN_PATH_DATA,
+					   TEMP_GEN_PATH_SAVED_DISK_HANDLE);
+    memset(matchAttrs, 0, sizeof(matchAttrs));
+    matchAttrs[0].FEAD_attr = FEA_NOTICE;
+    matchAttrs[0].FEAD_value = driverName;
+    matchAttrs[0].FEAD_size = sizeof(driverName);
+    matchAttrs[1].FEAD_attr = FEA_END_OF_LIST;
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FESF_GEOS_NON_EXECS | FESF_GEOS_EXECS;
+    fep.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME;
+    fep.FEP_returnSize = sizeof(FileLongName);
+    fep.FEP_matchAttrs = matchAttrs;
+    fep.FEP_bufSize = 1;
+    fep.FEP_skipCount = 0;
+    count = FileEnum(&fep, &names, &noFit);
+    FilePopDir();
+    if (!count || !names)
+	goto noSpecialPrefs;
+
+    /* the full path of the file, to the container */
+    path = PrefTocListBuildPath(oself, names, &disk);
+    if (@call container::MSG_GEN_PATH_SET(MemDeref(path), disk)) {
+	MemFree(path);		/* a bad path: the container not usable */
+	goto noSpecialPrefs;
+    }
+    @call container::MSG_GEN_SET_USABLE(VUM_NOW);
+    MemFree(path);
+    return;
+
+noSpecialPrefs:
+    @call container::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+/***********************************************************************
+ *		PrefTocListSendStatusMessage
+ ***********************************************************************
+ * A new selection: the container of ATTR_PREF_TOC_LIST_CONTAINER gets
+ * its file; then the superclass.
+ */
+@extern method PrefTocListClass, MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG
+{
+    optr *c;
+
+    (void) pself;
+    c = ObjVarFindData(oself, ATTR_PREF_TOC_LIST_CONTAINER);
+    if (c)
+	PrefTocListSendSelectionToContainer(oself, *c);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		PrefTocListGetSelectedItemPath
+ ***********************************************************************
+ * The full path of the selected item (the driver of a device): a
+ * locked block, its disk.
+ */
+@extern method PrefTocListClass, MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_PATH
+{
+    MemHandle name;
+    char *buf;
+    DiskHandle disk = 0;
+
+    name = MemAlloc(sizeof(FileLongName), HF_DYNAMIC,
+		    HAF_STANDARD_NO_ERR_LOCK | HAF_ZERO_INIT);
+    buf = MemDeref(name);
+    if (pself->PTLI_flags & TUCF_EXTENDED_DEVICE_DRIVERS)
+	(void) @call oself::MSG_PREF_TOC_LIST_GET_SELECTED_DRIVER_NAME(buf,
+						sizeof(FileLongName));
+    else
+	(void) @call oself::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(buf,
+						sizeof(FileLongName));
+    MemUnlock(name);
+    retValue->TIP_pathBlock = PrefTocListBuildPath(oself, name, &disk);
+    retValue->TIP_path = MemDeref(retValue->TIP_pathBlock);
+    retValue->TIP_disk = disk;
+}
+
+/***********************************************************************
+ *		PrefTocListCheckDeviceAvailable
+ ***********************************************************************
+ * Load the driver of the selected device and ask it (DRE_TEST_DEVICE)
+ * whether the device is there.  TRUE if it is (or it cannot tell):
+ * *retvalPtr the DisplayType of a video driver (0 for others).  FALSE
+ * if not: *retvalPtr 0, or the GeodeLoadError + 1 if the driver could
+ * not be loaded.
+ */
+@extern method PrefTocListClass, MSG_PREF_TOC_LIST_CHECK_DEVICE_AVAILABLE
+{
+    char deviceName[NAME_ARRAY_MAX_NAME_SIZE];
+    char driverName[NAME_ARRAY_MAX_NAME_SIZE];
+    GeodeHandle gh;
+    GeodeLoadError err = 0;
+    DriverInfoStruct *dis;
+    DriverRegs r;
+    word dt = 0;
+
+    (void) pself;
+    deviceName[0] = driverName[0] = 0;
+    (void) @call oself::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+				deviceName, sizeof(deviceName));
+    (void) @call oself::MSG_PREF_TOC_LIST_GET_SELECTED_DRIVER_NAME(
+				driverName, sizeof(driverName));
+
+    /* load the driver from the list's directory (no protocol numbers) */
+    FilePushDir();
+    (void) GenPathSetCurrentPathFromObjectPath(oself, ATTR_GEN_PATH_DATA,
+					   TEMP_GEN_PATH_SAVED_DISK_HANDLE);
+    gh = GeodeUseDriver(driverName, 0, 0, &err);
+    FilePopDir();
+    if (!gh) {
+	*retvalPtr = (word) err + 1;
+	return FALSE;
+    }
+    dis = GeodeInfoDriver(gh);
+    if (dis->DIS_driverType == DRIVER_TYPE_VIDEO)
+	dt = ((VideoDriverInfo *) dis)->VDI_displayType;
+    memset(&r, 0, sizeof(r));
+    r.DR_dsSi = deviceName;		/* dx:si: the device name */
+    (void) DriverCall(dis, DRE_TEST_DEVICE, &r);
+    GeodeFreeDriver(gh);
+    if ((word) r.DR_ax == DP_PRESENT || (word) r.DR_ax == DP_CANT_TELL) {
+	*retvalPtr = dt;
+	return TRUE;
+    }
+    *retvalPtr = 0;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PrefTocListSetTokenChars
+ ***********************************************************************
+ * Set the category's token chars and build the list again.
+ */
+@extern method PrefTocListClass, MSG_PREF_TOC_LIST_SET_TOKEN_CHARS
+{
+    memcpy(pself->PTLI_tocInfo.TCS_tokenChars, chars, sizeof(TokenChars));
+    ObjMarkDirty(oself);
+    @call oself::MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY();
+}
+
+/***********************************************************************
+ *		PrefTocListGetDosName
+ ***********************************************************************
+ * The DOS name of the selected file into buf (a DosDotFileName); an
+ * empty string if there is none.
+ */
+@extern method PrefTocListClass, MSG_PREF_TOC_LIST_GET_DOS_NAME
+{
+    FileLongName longName;
+
+    (void) pself;
+    FilePushDir();
+    (void) GenPathSetCurrentPathFromObjectPath(oself, ATTR_GEN_PATH_DATA,
+					   TEMP_GEN_PATH_SAVED_DISK_HANDLE);
+    longName[0] = 0;
+    (void) @call oself::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(longName,
+						(FILE_LONGNAME_LENGTH));
+    if (FileGetPathExtAttributes(longName, FEA_DOS_NAME, buf,
+				 sizeof(DosDotFileName)))
+	buf[0] = 0;
+    FilePopDir();
+}

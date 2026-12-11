@@ -325,3 +325,11 @@ geos_test_program(test_ssmeta EMBED ssmeta math ui)
 geos_add_test(library.ssmeta test_ssmeta)
 set_source_files_properties(test_ssmeta.c PROPERTIES
                             COMPILE_OPTIONS -fno-builtin)
+
+# The configuration library (config.geo): Pref objects of an application
+# (Geode/cfgtest.goc) loaded from and saved to the ini file, reset, a
+# PrefTimeDateControl, the device list's video driver category.
+geos_test_program(test_config
+                  EMBED ui motif hostvid vidmem styles text ruler color
+                        config cfgtest ansic math berkeley)
+geos_add_test(library.config test_config DISPLAY)

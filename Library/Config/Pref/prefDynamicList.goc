@@ -1,0 +1,219 @@
+/*
+ * prefDynamicList.goc -- after prefDynamicList.asm: PrefDynamicListClass,
+ * a dynamic list whose subclasses keep the array of item strings
+ * (MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY, _FIND_ITEM).  It loads and saves
+ * the selected item's text, and selects items as the user types their
+ * first characters.
+ *
+ * Its MSG_META_RESOLVE_VARIANT_SUPERCLASS is in prefClass.goc, as in the
+ * asm.
+ *
+ * MSG_PREF_DYNAMIC_LIST_FIND_ITEM returns the carry of the asm: FALSE
+ * (carry clear) if the item was found.
+ */
+@include "configInt.goh"
+
+/***********************************************************************
+ *		PrefDynamicListInit
+ ***********************************************************************
+ * After the superclass, build the array of items.
+ */
+@extern method PrefDynamicListClass, MSG_PREF_INIT
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY();
+}
+
+/***********************************************************************
+ *		PrefDynamicListLoadOptions
+ ***********************************************************************
+ * Read the init file string and select the item of that text, as the
+ * original selection.
+ */
+@extern method PrefDynamicListClass, MSG_GEN_LOAD_OPTIONS
+{
+    MemHandle block;
+    word size;
+    word item;
+
+    (void) pself;
+    if (InitFileReadStringBlock(params->GOP_category, params->GOP_key,
+				&block, 0, &size))
+	return;
+    /* look for this string, exactly (ignoreCase FALSE: the asm's bp 0) */
+    if (!@call oself::MSG_PREF_DYNAMIC_LIST_FIND_ITEM(&item,
+						      MemLock(block), FALSE))
+	@call oself::MSG_PREF_ITEM_GROUP_SET_ORIGINAL_SELECTION(item);
+    MemFree(block);
+}
+
+/***********************************************************************
+ *		PrefDynamicListSaveOptions
+ ***********************************************************************
+ * Write the selected item's text to the init file, or delete the key if
+ * nothing is selected.
+ */
+@extern method PrefDynamicListClass, MSG_GEN_SAVE_OPTIONS
+{
+    TCHAR buffer[PREF_ITEM_GROUP_STRING_BUFFER_SIZE];
+
+    (void) pself;
+    if (@call oself::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(buffer,
+						sizeof(buffer) / sizeof(TCHAR)))
+	InitFileWriteString(params->GOP_category, params->GOP_key, buffer);
+    else
+	InitFileDeleteEntry(params->GOP_category, params->GOP_key);
+}
+
+/***********************************************************************
+ *		PDLStopTimer
+ ***********************************************************************
+ * Stop the timer of the keyboard data, if one runs.
+ */
+static void
+PDLStopTimer(PDLKbdData *kd)
+{
+    TimerHandle th = kd->PDLKD_timerHandle;
+    word id = kd->PDLKD_timerID;
+
+    kd->PDLKD_timerHandle = 0;
+    kd->PDLKD_timerID = 0;
+    if (th)
+	TimerStop(th, id);
+}
+
+/***********************************************************************
+ *		PrefDynamicListKbdChar
+ ***********************************************************************
+ * A printable character (no modifier but shift) is added to the
+ * buffer of characters typed so far, and the first item that starts
+ * with them, ignoring case, is selected, modified, and its status sent.
+ * A timer empties the buffer after PDL_TIMER_INTERVAL.  Other keys go
+ * to the superclass.  TRUE if the key was taken (for
+ * MSG_META_FUP_KBD_CHAR).
+ */
+static Boolean
+PrefDynamicListKbdChar(optr oself, word character, word flags)
+{
+    PDLKbdData *kd;
+    TimerHandle th;
+    word id;
+    word item;
+
+    if (((flags >> 8) & ~(SS_LSHIFT | SS_RSHIFT)) ||
+	(character >> 8) != CS_BSW)
+	return FALSE;			/* to the superclass */
+    if (flags & CF_RELEASE)
+	return TRUE;			/* presses only */
+
+    /* the data is made by MSG_META_INITIALIZE_VAR_DATA if not there */
+    kd = ObjVarDerefData(oself, TEMP_PDL_KBD_DATA);
+    PDLStopTimer(kd);
+    th = TimerStart(TIMER_EVENT_ONE_SHOT, oself, PDL_TIMER_INTERVAL,
+		    MSG_PREF_DYNAMIC_LIST_TIMER, 0, &id);
+    kd = ObjVarDerefData(oself, TEMP_PDL_KBD_DATA);
+    kd->PDLKD_timerHandle = th;
+    kd->PDLKD_timerID = id;
+
+    /* if the buffer is already full, do nothing */
+    if (kd->PDLKD_count == PDL_CHAR_MAX_COUNT)
+	return TRUE;
+    kd->PDLKD_buffer[kd->PDLKD_count] = (char) character;
+    kd->PDLKD_buffer[kd->PDLKD_count + 1] = 0;
+    kd->PDLKD_count++;
+
+    /* (the buffer is in the object's block: the message may move it, so
+     * a copy) */
+    {
+	char buf[PDL_CHAR_BUFFER_SIZE];
+
+	strcpy(buf, kd->PDLKD_buffer);
+	(void) @call oself::MSG_PREF_DYNAMIC_LIST_FIND_ITEM(&item, buf, TRUE);
+    }
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(item, FALSE);
+    @call oself::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @call oself::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(TRUE);
+    return TRUE;
+}
+
+@extern method PrefDynamicListClass, MSG_META_KBD_CHAR
+{
+    (void) pself;
+    if (!PrefDynamicListKbdChar(oself, character, flags))
+	@callsuper();
+}
+
+@extern method PrefDynamicListClass, MSG_META_FUP_KBD_CHAR
+{
+    (void) pself;
+    if (!PrefDynamicListKbdChar(oself, character, flags))
+	return @callsuper();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		PDLTimer
+ ***********************************************************************
+ * Empty the buffer of typed characters.
+ */
+@extern method PrefDynamicListClass, MSG_PREF_DYNAMIC_LIST_TIMER
+{
+    PDLKbdData *kd;
+
+    (void) pself;
+    kd = ObjVarFindData(oself, TEMP_PDL_KBD_DATA);
+    if (kd)
+	kd->PDLKD_count = 0;
+}
+
+/***********************************************************************
+ *		PDLVisClose
+ ***********************************************************************
+ * Stop the timer, then the superclass.
+ */
+@extern method PrefDynamicListClass, MSG_VIS_CLOSE
+{
+    PDLKbdData *kd;
+
+    (void) pself;
+    kd = ObjVarFindData(oself, TEMP_PDL_KBD_DATA);
+    if (kd)
+	PDLStopTimer(kd);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		PDLInitializeVarData
+ ***********************************************************************
+ * TEMP_PDL_KBD_DATA starts empty (ObjVarAddData zeroes it).
+ */
+@extern method PrefDynamicListClass, MSG_META_INITIALIZE_VAR_DATA
+{
+    void *p;
+
+    (void) pself;
+    if (dataType != TEMP_PDL_KBD_DATA)
+	return @callsuper();
+    p = ObjVarAddData(oself, TEMP_PDL_KBD_DATA, sizeof(PDLKbdData));
+    return (word) ((byte *) p - (byte *) MemDeref(OptrToHandle(oself)));
+}
+
+/***********************************************************************
+ *		PrefDynamicListQueryItemMoniker
+ ***********************************************************************
+ * The moniker of an item is its text, which every PrefDynamicList
+ * subclass returns for MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER.
+ */
+@extern method PrefDynamicListClass, MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER
+{
+    TCHAR buffer[MAX_STRING_SIZE];
+
+    (void) pself;
+    (void) list;
+    buffer[0] = 0;
+    (void) @call oself::MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER(buffer,
+							      MAX_STRING_SIZE,
+							      item);
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, buffer);
+}

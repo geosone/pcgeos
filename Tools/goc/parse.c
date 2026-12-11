@@ -6587,8 +6587,8 @@ yyreduce:
 
     {
 	    if ((yyvsp[-1].sym)->data.symVardata.ctype != String_EnterZT("void")) {
-		yyerror("Initializer cannot be given for void vardata %s",
-			(yyvsp[-1].sym)->name);
+		yyerror("No initializer given for vardata %s (type %s)",
+			(yyvsp[-1].sym)->name, (yyvsp[-1].sym)->data.symVardata.ctype);
 	    }
 	    AddVarData((yyvsp[-1].sym), String_EnterZT(""),NULL);
 	}
@@ -6599,8 +6599,8 @@ yyreduce:
 
     {
 	    if ((yyvsp[-2].sym)->data.symVardata.ctype == String_EnterZT("void")) {
-		yyerror("No initializer given for vardata %s (type %s)",
-			(yyvsp[-2].sym)->name, (yyvsp[-2].sym)->data.symVardata.ctype);
+		yyerror("Initializer cannot be given for void vardata %s",
+			(yyvsp[-2].sym)->name);
 	    }
 	    SWITCH_CONTEXT( LC_STRING_SEMI_COLON);
 	}

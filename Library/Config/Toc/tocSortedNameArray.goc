@@ -1,0 +1,169 @@
+/*
+ * tocSortedNameArray.goc -- after tocSortedNameArray.asm: sorted name
+ * arrays, huge arrays of the TOC file whose elements are a fixed-size
+ * data part (SNA_dataSize in the header) followed by a name without its
+ * null, in name order.
+ */
+@include "configInt.goh"
+
+/*
+ * TocAllocSortedNameArray: create a sorted name array whose elements
+ * have dataSize bytes of data before the name.  Returned as the asm's
+ * ax:di: group 0, the huge array's VM block in the low word.
+ */
+DBGroupAndItem TocAllocSortedNameArray(word dataSize)
+{
+    VMFileHandle fh = TocGetFileHandle();
+    VMBlockHandle arr = HugeArrayCreate(fh, 0, TOC_SNA_HEADER_SIZE);
+    MemHandle mh;
+    SortedNameArray *sna = VMLock(fh, arr, &mh);
+
+    sna->SNA_dataSize = dataSize;
+    /* (the asm did not dirty the block: HugeArrayCreate had left it
+     * dirty) */
+    VMDirty(mh);
+    VMUnlock(mh);
+    return DBCombineGroupAndItem(0, arr);
+}
+
+/* TocSortedNameArrayGetDataSize: SNA_dataSize of the array */
+word TocSortedNameArrayGetDataSize(VMBlockHandle arr)
+{
+    MemHandle mh;
+    SortedNameArray *sna = VMLock(TocGetFileHandle(), arr, &mh);
+    word size = sna->SNA_dataSize;
+
+    VMUnlock(mh);
+    return size;
+}
+
+/*
+ * TocSortedNameArrayFind (TOCSORTEDNAMEARRAYFIND): find a name in a
+ * sorted name array by binary search; the element's data go to buffer
+ * if buffer is not NULL.  Returns TRUE if found, with its number in
+ * *elementNum; otherwise FALSE, with the number where it would be
+ * inserted.  SNAFF_IGNORE_CASE compares without case.
+ */
+Boolean _pascal TocSortedNameArrayFind(word arr, const char *nameToFind,
+				       SortedNameArrayFindFlags flags,
+				       void *buffer, word *elementNum)
+{
+    VMFileHandle fh = TocGetFileHandle();
+    word strLen = LocalStringLength(nameToFind);
+    word dataSize = TocSortedNameArrayGetDataSize(arr);
+    word lower = 0, upper, cur;
+    dword count = HugeArrayGetCount(fh, arr);
+    Boolean found = FALSE;
+
+    if (count == 0) {
+	cur = 0;
+	goto done;
+    }
+    upper = (word) (count - 1);
+    cur = upper >> 1;
+    for (;;) {
+	byte *elem;
+	word size, len;
+	sword cmp;
+
+	(void) HugeArrayLock(fh, arr, cur, (void **) &elem, &size);
+	EC_ERROR_IF(elem == NULL, SORTED_NAME_ARRAY_ELEMENT_NOT_FOUND);
+	len = size - dataSize;
+	/* the element's name (len chars) against the passed one, then,
+	 * if equal so far, the lengths */
+	if (len == 0)
+	    cmp = 0;		/* (a count of 0 would compare to a null) */
+	else
+	    cmp = (flags & SNAFF_IGNORE_CASE)
+		? LocalCmpStringsNoCase((const char *) elem + dataSize,
+					nameToFind, len)
+		: LocalCmpStrings((const char *) elem + dataSize, nameToFind,
+				  len);
+	if (cmp == 0)
+	    cmp = len > strLen ? 1 : len < strLen ? -1 : 0;
+	if (cmp == 0) {
+	    if (buffer)
+		memcpy(buffer, elem, dataSize);
+	    HugeArrayUnlock(elem);
+	    found = TRUE;
+	    break;
+	}
+	HugeArrayUnlock(elem);
+	if (cmp > 0) {
+	    /* the element is after the name: look before it */
+	    if (cur == 0)
+		break;
+	    upper = cur - 1;
+	    if (upper < lower)
+		break;
+	    cur = (word) ((upper + lower) >> 1);
+	} else {
+	    /* the name is after the element */
+	    cur++;
+	    if (cur > upper)
+		break;
+	    lower = cur;
+	    cur = (word) ((lower + upper) >> 1);
+	}
+    }
+done:
+    if (elementNum)
+	*elementNum = cur;
+    return found;
+}
+
+/*
+ * AddItemLow: insert an element of the data (zeros if data is NULL; the
+ * asm left that part of its stack buffer as it was) and the name before
+ * element `before` (appended if it is past the end).
+ */
+static void AddItemLow(VMBlockHandle arr, const char *name,
+		       const void *data, word before)
+{
+    VMFileHandle fh = TocGetFileHandle();
+    word len = LocalStringLength(name);
+    word dataSize = TocSortedNameArrayGetDataSize(arr);
+    word total = dataSize + len;
+    MemHandle mh = MemAlloc(total ? total : 1, HF_DYNAMIC,
+			    HAF_ZERO_INIT | HAF_LOCK);
+    byte *buf = MemDeref(mh);
+
+    if (data)
+	memcpy(buf, data, dataSize);
+    memcpy(buf + dataSize, name, len);
+    if (before >= HugeArrayGetCount(fh, arr))
+	(void) HugeArrayAppend(fh, arr, total, buf);
+    else
+	HugeArrayInsert(fh, arr, total, before, buf);
+    MemFree(mh);
+}
+
+/*
+ * TocSortedNameArrayAdd: add a name (and its data, if data is not
+ * NULL) in its place.  If the name is there already, its data are set
+ * if flags has NAAF_SET_DATA_ON_REPLACE.  Returns the element's number.
+ */
+word _pascal TocSortedNameArrayAdd(word arr, const char *nameToAdd,
+				   NameArrayAddFlags flags, const void *data)
+{
+    word elem;
+
+    if (TocSortedNameArrayFind(arr, nameToAdd, 0, NULL, &elem)) {
+	if ((flags & NAAF_SET_DATA_ON_REPLACE) && data) {
+	    VMFileHandle fh = TocGetFileHandle();
+	    word dataSize = TocSortedNameArrayGetDataSize(arr);
+	    byte *p;
+	    word size;
+
+	    (void) HugeArrayLock(fh, arr, elem, (void **) &p, &size);
+	    EC_ERROR_IF(p == NULL, ELEMENT_NUMBER_OUT_OF_BOUNDS);
+	    memcpy(p, data, dataSize);
+	    /* (the asm did not dirty the block, so the change could be
+	     * lost) */
+	    HugeArrayDirty(p);
+	    HugeArrayUnlock(p);
+	}
+    } else
+	AddItemLow(arr, nameToAdd, data, elem);
+    return elem;
+}

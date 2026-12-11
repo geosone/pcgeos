@@ -12178,6 +12178,77 @@ asm's register parameters made C parameters; a carry returned is a
 - **Not yet**: printing and the dial paths are not tested; the
   calendar lookup itself (IACP to Calendar, which is not ported).
 
+## 13cb. The configuration library (`Library/Config`)
+
+`config.geo` (the Pref classes and the device lists of Preferences and
+its modules, the Calendar, the savers) in C beside the asm, one `.goc`
+per `.asm` assembled by the managers, built as `config.gp` without
+`TOC_ONLY`, `DO_DOVE` (no `PrefValueZeroPadClass`), DBCS or the GPC/NDO
+switches. `configInt.goh` has the constants, the fatal errors and the
+internal classes `PrefMonthListClass` and `PrefDayPickerClass`;
+`Pref/prefInt.goh` and `Toc/tocInt.goh` the routines that cross files;
+`Pref/prefManager.goc` the `@classdecl`s, the `Strings` resource and the
+list of the methods. `config32.gp` keeps the entry numbers of
+`config.gp`; the asm's register routines and their C stubs
+(`TocFindCategory`/`TOCFINDCATEGORY` ...) are one C routine under both
+names. It imports `color` (the 16-bit glue took it from `colorC.def`'s
+`UseLib`: `PrefColorSelectorClass`'s Pref level is `ColorSelectorClass`)
+and `ansic` (the C string routines).
+
+- **`config.goh`**: `MSG_PTDC_GET_MONTH_YEAR` was missing (so the GPC
+  messages after it had numbers one too low, in the 16-bit build too);
+  `PrefColorSelectorClass`, `PrefBooleanClass` and
+  `PrefTimeDateControlFeatures` were missing; `PIDLI_array` is a
+  `ChunkHandle` (it was an `optr`, two bytes too many against the
+  asm's); `MSG_PTDC_MONTH_CHANGE`/`_YEAR_CHANGE` are the status
+  messages they are sent as, `MSG_PTDC_GET_DATE` returns the date,
+  `MSG_PREF_PORT_ITEM_FREE_DRIVER` takes the driver, `ATTR_PREF_VALUE_WRAP`
+  is `void` (only its presence counts). Handles are `Handle`,
+  `TimerHandle`, `DiskHandle`, `VMFileHandle` (the same words in the
+  16-bit build); `PTDCI_timer` is a handle and an ID in Port32.
+  `TocUpdateAddCallback` gets the name and the files array and returns
+  the element (Port32 only). The 16-bit goc output of the C modules of
+  `Library/Pref` differs only there.
+- **Device lists**: "GEOS device driver list" in `PRIVDATA\PREF`, a VM
+  file of protocol 7.0 as DOS16's: the map, the disks (a name array),
+  the categories (a chunk array of `TocCategoryStruct`), the files of a
+  category (a sorted name array: a huge array of `TocFileStruct` data
+  and names), with the data's DOS16 bytes (`GEOS_DOS16_SIZE`,
+  `Toc/tocInt.goh`). `ConfigEntry` opens it (makes it if it is missing,
+  old or `[pref] forceDeleteTocOnceOnly` says so) and closes it.
+- **Not yet**: the devices of extended device drivers
+  (`TocLoadExtendedInfo`, `TocMapPrinterInfo`): the asm read the
+  driver's `DriverExtendedInfoTable` resource from its file
+  (`GeodeSnatchResource`), which the port's geodes cannot give without
+  being loaded; their categories get the files only. The Pref modules
+  `PrefContainerClass` loads are C routines (`PMET_FETCH_UI` returns the
+  optr); none is ported yet. The UI of `PrefTimeDateControl` is not
+  compared with the original yet (Preferences' date and time module is
+  not ported).
+- **Changes against the asm** (comments at each): string list buffers
+  (`RemoveStringFromBuffer` moved the end back two bytes short;
+  overrunning strings skipped), selections copied before they are
+  stored back into the object's own block, old chunks of the original
+  state freed, `PrefStringItem` keeps its string in its own instance
+  data (the asm wrote through `Pref_offset`), `PrefInteraction`'s
+  swallowed `IC_INTERACTION_COMPLETE` returns FALSE, `PrefContainer`
+  and `PrefDialog` send `MSG_PREF_INIT` the application's features and
+  level, the TOC's changed huge array elements are dirtied and its map
+  item unlocked, `PrefPortItem` checks the mouse port number.
+- **Tools**: `uic -g` writes the fields of a variant superclass
+  (PrefValue's minimum and maximum, `GenValue`'s), as the asm output
+  did, and `VisTextDefaultParaAttr` records
+  (`GOC_VisTextDefaultParaAttr`); goc's two vardata initializer errors
+  had each other's text.
+- **Test**: `library.config` (`Port32/Tests/Library/test_config.c`, the
+  application `Geode/cfgtest.goc`): a PrefValue, two PrefItemGroups (of
+  GenItems and of PrefStringItems, `PIFF_USE_ITEM_STRINGS`), a
+  PrefBooleanGroup and a PrefText of the category `cfgtest` loaded from
+  the ini file, changed and saved (the ini file has the new values),
+  a change reset; a PrefTimeDateControl built with today's month and
+  year; the device list's category of `MVID` made from `SYSTEM\VIDEO`
+  with `vidmem.geo` in it. `CONFIG_SHOT` takes a screenshot.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

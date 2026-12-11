@@ -84,7 +84,7 @@ FindDefault(Symbol *class, Symbol *comp)
  *	ardeb	5/ 9/92		Initial Revision
  *
  ***********************************************************************/
-static Symbol *
+Symbol *
 FindVariantSuperclass(Symbol	*class,	    /* The variant class */
 		      Symbol	*object)    /* The object to search */
 {

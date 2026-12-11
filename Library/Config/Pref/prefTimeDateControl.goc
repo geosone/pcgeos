@@ -1,0 +1,1089 @@
+/*
+ * prefTimeDateControl.goc -- after prefTimeDateControl.asm:
+ * PrefTimeDateControlClass, the controller that shows and sets the
+ * system's date (a month list, a year value and a day picker), time
+ * (hours, minutes, seconds, AM/PM) and time zone; PrefMonthListClass,
+ * its month list; PrefDayPickerClass, its calendar of the month's days.
+ * Its UI is prefTimeDateControl.ui (TimeDateControlUI, the time zone
+ * names in StringData).
+ *
+ * DO_DOVE (the 12/24 hour group, the [localization] time24Hour key,
+ * MSG_PTDC_TOGGLE_24_HOURS ...) and NIKE_EUROPE are off: no C for them.
+ *
+ * The child objects are reached as the asm did (PrefObjMessage): in the
+ * child block of TEMP_GEN_CONTROL_INSTANCE, nothing sent without one.
+ */
+@include "configInt.goh"
+@include "prefTimeDateControlUI.goh"
+
+/***********************************************************************
+ *		The controller's build information
+ ***********************************************************************/
+static const GCNListType ptdcGcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_NOTIFY_DOC_SIZE_CHANGE }
+};
+
+static const NotificationType ptdcNotifyList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SPOOL_DOC_OR_PAPER_SIZE }
+};
+
+static GenControlChildInfo ptdcChildList[2];
+static GenControlFeaturesInfo ptdcFeaturesList[2];	/* bit 0 first */
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    ptdcChildList[0].GCCI_object = OptrToChunk(@DateInteraction);
+    ptdcChildList[0].GCCI_featureMask = PTDCF_DATE;
+    ptdcChildList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    ptdcChildList[1].GCCI_object = OptrToChunk(@TimeInteraction);
+    ptdcChildList[1].GCCI_featureMask = PTDCF_TIME;
+    ptdcChildList[1].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    ptdcFeaturesList[0].GCFI_object = OptrToChunk(@TimeInteraction);
+    ptdcFeaturesList[0].GCFI_name = NullOptr;
+    ptdcFeaturesList[0].GCFI_flags = 0;
+    ptdcFeaturesList[1].GCFI_object = OptrToChunk(@DateInteraction);
+    ptdcFeaturesList[1].GCFI_name = NullOptr;
+    ptdcFeaturesList[1].GCFI_flags = 0;
+}
+
+/*
+ * PrefTimeDateControlGetInfo: the PTDC_dupInfo of the asm
+ */
+@extern method PrefTimeDateControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    (void) oself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_initFileKey = "prefTimeDateControl";
+    info->GCBI_gcnList = ptdcGcnList;
+    info->GCBI_gcnCount = ARRAY_LEN(ptdcGcnList, GCNListType);
+    info->GCBI_notificationList = ptdcNotifyList;
+    info->GCBI_notificationCount = ARRAY_LEN(ptdcNotifyList,
+					     NotificationType);
+    info->GCBI_controllerName = NullOptr;
+    info->GCBI_dupBlock = OptrToHandle(@DateInteraction);
+    info->GCBI_childList = ptdcChildList;
+    info->GCBI_childCount = ARRAY_LEN(ptdcChildList, GenControlChildInfo);
+    info->GCBI_featuresList = ptdcFeaturesList;
+    info->GCBI_featuresCount = ARRAY_LEN(ptdcFeaturesList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = PTDC_DEFAULT_FEATURES;
+    info->GCBI_helpContext = "dbDate&Time";
+}
+
+/***********************************************************************
+ *		Utility routines
+ ***********************************************************************/
+
+/*
+ * PrefGetChildBlock: the block of the controller's child UI; 0 if it
+ * has none (the asm's carry set).  (The asm took TGCI_childBlock as it
+ * was; a block of 0 is taken as none here.)
+ */
+static MemHandle
+PrefGetChildBlock(optr oself)
+{
+    TempGenControlInstance *t = ObjVarFindData(oself,
+					       TEMP_GEN_CONTROL_INSTANCE);
+
+    return t ? t->TGCI_childBlock : 0;
+}
+
+/*
+ * PrefTDCChild: an object of the child UI (PrefObjMessage's target);
+ * NullOptr if there is no child UI
+ */
+static optr
+PrefTDCChild(optr oself, optr child)
+{
+    MemHandle block = PrefGetChildBlock(oself);
+
+    return block ? ConstructOptr(block, OptrToChunk(child)) : NullOptr;
+}
+
+/*
+ * PrefTDCGetFeatures: the PrefTimeDateControlFeatures; 0 without UI
+ */
+static WordFlags
+PrefTDCGetFeatures(optr oself)
+{
+    TempGenControlInstance *t = ObjVarFindData(oself,
+					       TEMP_GEN_CONTROL_INSTANCE);
+
+    return t ? t->TGCI_features : 0;
+}
+
+/*
+ * GenValueSend / GenValueSendByte: set the integer value of a GenValue
+ * of the child UI
+ */
+static void
+GenValueSend(optr oself, optr child, word value)
+{
+    optr o = PrefTDCChild(oself, child);
+
+    if (o)
+	@send o::MSG_GEN_VALUE_SET_INTEGER_VALUE(value, FALSE);
+}
+
+/*
+ * GenValueGetValue: the integer value of a GenValue of the child UI
+ */
+static word
+GenValueGetValue(optr oself, optr child)
+{
+    optr o = PrefTDCChild(oself, child);
+
+    return o ? IntegerOf(@call o::MSG_GEN_VALUE_GET_VALUE()) : 0;
+}
+
+/*
+ * TimerCheckIfMilitaryTime: TRUE (the asm's carry set) if the time is
+ * shown in 24 hour format: if the text of TimeCurrent has no 'M' (as
+ * in AM/PM).  The asm searched backwards from the null for the
+ * length, so the first character was not looked at; so here.  (The asm
+ * had a buffer of 15 characters on the stack for the text; here it is
+ * DATE_TIME_BUFFER_SIZE, the size of what DateTimeToTextObject puts
+ * there.)
+ */
+static Boolean
+TimerCheckIfMilitaryTime(optr oself)
+{
+    TCHAR timeText[DATE_TIME_BUFFER_SIZE];
+    optr o = PrefTDCChild(oself, @TimeCurrent);
+    word len, i;
+
+    if (!o)
+	return TRUE;
+    len = @call o::MSG_VIS_TEXT_GET_ALL_PTR(timeText);
+    for (i = len; i > 0; i--) {
+	if (timeText[i] == 'M')
+	    return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * TimerSetTimeAMPM: the range of TimeHours (1-12 or 0-23) and TimeAMPM
+ * usable or not, by the time format
+ */
+static void
+TimerSetTimeAMPM(optr oself)
+{
+    Boolean military = TimerCheckIfMilitaryTime(oself);
+    optr hours = PrefTDCChild(oself, @TimeHours);
+    optr ampm = PrefTDCChild(oself, @TimeAMPM);
+
+    if (!hours)
+	return;
+    @call hours::MSG_GEN_VALUE_SET_MAXIMUM(
+	(WWFixedAsDWord) (military ? 23 : 12) << 16);
+    @call hours::MSG_GEN_VALUE_SET_MINIMUM(
+	(WWFixedAsDWord) (military ? 0 : 1) << 16);
+    if (military)
+	@call ampm::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    else
+	@call ampm::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/*
+ * DateTimeToTextObject: the current date or time in a format
+ * (DateTimeFormat) into a text object of the child UI
+ */
+static void
+DateTimeToTextObject(optr oself, optr text, DateTimeFormat format)
+{
+    TCHAR buf[DATE_TIME_BUFFER_SIZE];
+    TimerDateAndTime t;
+    optr o = PrefTDCChild(oself, text);
+
+    TimerGetDateAndTime(&t);
+    LocalFormatDateTime(buf, format, &t);
+    /* StuffTextObject: null-terminated */
+    if (o)
+	@call o::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/*
+ * TimeSetHours: the hours (0-23) into TimeHours and TimeAMPM; in 12
+ * hour format 0 is 12 AM, 12 is 12 PM, 13-23 are 1-11 PM
+ */
+static void
+TimeSetHours(optr oself, word hours)
+{
+    word value, ampm;
+    optr o;
+
+    if (TimerCheckIfMilitaryTime(oself)) {
+	value = hours;
+	ampm = hours < 12 ? 0 : 12;
+    } else if (hours == 0) {
+	value = 12;
+	ampm = 0;
+    } else if (hours < 12) {
+	value = hours;
+	ampm = 0;
+    } else {
+	value = hours == 12 ? 12 : hours - 12;
+	ampm = 12;
+    }
+    GenValueSend(oself, @TimeHours, value);
+    o = PrefTDCChild(oself, @TimeAMPM);
+    if (o)
+	@send o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(ampm, FALSE);
+}
+
+/*
+ * TimeGetHours: the hours (0-23) the user set
+ */
+static word
+TimeGetHours(optr oself)
+{
+    word ampm, hours;
+    optr o;
+
+    if (TimerCheckIfMilitaryTime(oself))
+	return GenValueGetValue(oself, @TimeHours);
+    o = PrefTDCChild(oself, @TimeAMPM);
+    ampm = o ? @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION() : 0;
+    hours = GenValueGetValue(oself, @TimeHours);
+    if (hours >= 12)
+	hours = 0;			/* 12 AM = 0, 12 PM = 12 */
+    return hours + ampm;
+}
+
+/***********************************************************************
+ *		Time zones
+ ***********************************************************************/
+
+/* QTZStruct: the name (in StringData), the offset to GMT in minutes,
+ * the QTZFlags */
+typedef struct {
+    sword	QTZS_offset;
+    QTZFlags	QTZS_flags;
+} QTZStruct;
+
+#define QTZ(dst, zone)	((QTZFlags) (((dst) ? QTZF_DAYLIGHT_TIME : 0) | (zone)))
+
+static const QTZStruct qtzTab[] = {
+    { -12*60, QTZ(1, QTZ_MINUS_12) },
+    { -11*60, QTZ(1, QTZ_MINUS_11) },
+    { -10*60, QTZ(1, QTZ_ALASKA) },
+    { -9*60, QTZ(0, QTZ_HAWAII) },
+    { -8*60, QTZ(1, QTZ_PACIFIC) },
+    { -7*60, QTZ(1, QTZ_MOUNTAIN) },
+    { -7*60, QTZ(0, QTZ_ARIZONA) },
+    { -6*60, QTZ(1, QTZ_CENTRAL) },
+    { -5*60, QTZ(1, QTZ_EASTERN) },
+    { -5*60, QTZ(0, QTZ_INDIANA) },
+    { -4*60, QTZ(1, QTZ_ATLANTIC) },
+    { -(3*60+30), QTZ(1, QTZ_NEWFOUNDLAND) },
+    { -3*60, QTZ(1, QTZ_MINUS_3) },
+    { -2*60, QTZ(1, QTZ_MINUS_2) },
+    { -1*60, QTZ(1, QTZ_MINUS_1) },
+    { 0, QTZ(1, QTZ_GMT) },
+    { +1*60, QTZ(1, QTZ_WESTERN_EUROPE) },
+    { +2*60, QTZ(1, QTZ_PLUS_2) },
+    { +3*60, QTZ(1, QTZ_PLUS_3) },
+    { +(3*60+30), QTZ(1, QTZ_IRAN) },
+    { +4*60, QTZ(1, QTZ_PLUS_4) },
+    { +(4*60+30), QTZ(1, QTZ_AFGHANISTAN) },
+    { +5*60, QTZ(1, QTZ_PLUS_5) },
+    { +(5*60+30), QTZ(0, QTZ_INDIA) },
+    { +6*60, QTZ(1, QTZ_PLUS_6) },
+    { +(6*60+30), QTZ(1, QTZ_MYANMAR) },
+    { +7*60, QTZ(1, QTZ_PLUS_7) },
+    { +8*60, QTZ(1, QTZ_PLUS_8) },
+    { +9*60, QTZ(1, QTZ_PLUS_9) },
+    { +(9*60+30), QTZ(1, QTZ_CENTRAL_AUSTRALIA) },
+    { +10*60, QTZ(1, QTZ_PLUS_10) },
+    { +11*60, QTZ(1, QTZ_PLUS_11) },
+    { +12*60, QTZ(1, QTZ_PLUS_12) }
+};
+#define QTZ_COUNT	ARRAY_LEN(qtzTab, QTZStruct)
+
+/* the QTZS_moniker of the asm's table, in its order */
+static optr
+QTZMoniker(word item)
+{
+    static optr names[QTZ_COUNT];
+
+    if (!names[0]) {
+	names[0] = @gmtM12Str;
+	names[1] = @gmtM11Str;
+	names[2] = @gmtM10Str;
+	names[3] = @gmtM9Str;
+	names[4] = @gmtM8Str;
+	names[5] = @gmtM7Str;
+	names[6] = @gmtAZStr;
+	names[7] = @gmtM6Str;
+	names[8] = @gmtM5Str;
+	names[9] = @gmtINStr;
+	names[10] = @gmtM4Str;
+	names[11] = @gmtNewfStr;
+	names[12] = @gmtM3Str;
+	names[13] = @gmtM2Str;
+	names[14] = @gmtM1Str;
+	names[15] = @gmtGMTStr;
+	names[16] = @gmtP1Str;
+	names[17] = @gmtP2Str;
+	names[18] = @gmtP3Str;
+	names[19] = @gmtIranStr;
+	names[20] = @gmtP4Str;
+	names[21] = @gmtKabulStr;
+	names[22] = @gmtP5Str;
+	names[23] = @gmtIndiaStr;
+	names[24] = @gmtP6Str;
+	names[25] = @gmtMyanmarStr;
+	names[26] = @gmtP7Str;
+	names[27] = @gmtP8Str;
+	names[28] = @gmtP9Str;
+	names[29] = @gmtCentralAusStr;
+	names[30] = @gmtP10Str;
+	names[31] = @gmtP11Str;
+	names[32] = @gmtP12Str;
+    }
+    return names[item];
+}
+
+static const char localizationCat[] = "localization";
+static const char timezoneIndexKey[] = "tzindex";
+
+/*
+ * InitTimezone: the time zone list, its selection from the .ini's
+ * [localization] tzindex (a QTimeZone, so that the list can change),
+ * DST enabled by the list's status message, DST set as the kernel has it
+ */
+static void
+InitTimezone(optr oself)
+{
+    optr list = PrefTDCChild(oself, @TimezoneList);
+    optr dst = PrefTDCChild(oself, @TimezoneDST);
+    word value, i;
+    Boolean useDST;
+
+    if (!list)
+	return;
+    @call list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(QTZ_COUNT);
+    if (!InitFileReadInteger(localizationCat, timezoneIndexKey, &value)) {
+	/* (the asm compared the low byte) */
+	for (i = 0; i < QTZ_COUNT; i++) {
+	    if ((qtzTab[i].QTZS_flags & QTZF_INDEX) == (byte) value)
+		break;
+	}
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    i < QTZ_COUNT ? i : GIGS_NONE, FALSE);
+    }
+    @call list::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+    (void) LocalGetTimezone(&useDST);
+    @call dst::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	useDST ? QTZF_DAYLIGHT_TIME : 0, 0);
+}
+
+/*
+ * PrefTimeDateControlQueryTimezone: the name of a time zone for the list
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_QUERY_TIMEZONE
+{
+    (void) pself;
+    (void) oself;
+    if (item >= QTZ_COUNT)
+	return;
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER(
+	item, 0, 0, 0, 0, VMDT_TEXT, VMST_OPTR, QTZMoniker(item));
+}
+
+/*
+ * PrefTimeDateControlTimezoneSelected: DST enabled if the zone has it
+ * (or none is selected)
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_TIMEZONE_SELECTED
+{
+    optr dst = PrefTDCChild(oself, @TimezoneDST);
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    if (!dst)
+	return;
+    if (selection != GIGS_NONE && selection < QTZ_COUNT &&
+	!(qtzTab[selection].QTZS_flags & QTZF_DAYLIGHT_TIME))
+	@call dst::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+    else
+	@call dst::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/*
+ * PrefTimeDateControlSetTimezone: the selected zone (and DST, an hour
+ * more) into the kernel and its QTimeZone into the .ini.  (Without a
+ * selection or without the time feature the asm read past its table;
+ * here nothing is set.)
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_SET_TIMEZONE
+{
+    optr list, dst;
+    word sel, adjust = 0;
+
+    (void) pself;
+    if (!(PrefTDCGetFeatures(oself) & PTDCF_TIME))
+	return;
+    list = PrefTDCChild(oself, @TimezoneList);
+    dst = PrefTDCChild(oself, @TimezoneDST);
+    if (!list)
+	return;
+    sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel >= QTZ_COUNT)
+	return;
+    if ((qtzTab[sel].QTZS_flags & QTZF_DAYLIGHT_TIME) &&
+	(@call dst::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS() &
+	 QTZF_DAYLIGHT_TIME))
+	adjust = 60;
+    LocalSetTimezone(qtzTab[sel].QTZS_offset + adjust,
+		     adjust ? TRUE : FALSE);
+    InitFileWriteInteger(localizationCat, timezoneIndexKey,
+			 qtzTab[sel].QTZS_flags & QTZF_INDEX);
+}
+
+/***********************************************************************
+ *		PrefTimeDateControlClass
+ ***********************************************************************/
+
+/*
+ * PrefTimeDateControlUpdateGenValues: the values to the current date
+ * and time
+ */
+static void
+PrefTimeDateControlUpdateGenValues(optr oself)
+{
+    TimerDateAndTime t;
+    PrefTimeDateControlInstance *p;
+    optr o;
+    word year;
+
+    TimerGetDateAndTime(&t);
+    if (PrefTDCGetFeatures(oself) & PTDCF_TIME) {
+	GenValueSend(oself, @TimeSeconds, (byte) t.TDAT_seconds);
+	GenValueSend(oself, @TimeMinutes, (byte) t.TDAT_minutes);
+	TimeSetHours(oself, (byte) t.TDAT_hours);
+    }
+    p = ObjDerefPref(oself);
+    p->PTDCI_month = (byte) t.TDAT_month;
+    o = PrefTDCChild(oself, @MonthList);
+    if (o)
+	@send o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    (byte) (t.TDAT_month - 1), FALSE);
+    GenValueSend(oself, @DateYear, t.TDAT_year);
+    /* the year set, which the minimum and maximum may have changed */
+    year = GenValueGetValue(oself, @DateYear);
+    p = ObjDerefPref(oself);
+    p->PTDCI_year = year;
+    /* the day last, checked against the month and year */
+    o = PrefTDCChild(oself, @DayPicker);
+    if (o)
+	@call o::MSG_PDP_SET_DAY((byte) t.TDAT_day);
+}
+
+/*
+ * PrefTimeDateControlVisOpen: the month list built, the year's range
+ * from the vardata, a timer of a second started (unless there is one),
+ * the current date and time, the hour format and the time zone
+ */
+@extern method PrefTimeDateControlClass, MSG_VIS_OPEN
+{
+    static const VardataKey keys[2] = {
+	ATTR_PREF_TIME_DATE_CONTROL_MINIMUM_YEAR,
+	ATTR_PREF_TIME_DATE_CONTROL_MAXIMUM_YEAR
+    };
+    optr o;
+    word *year, id, i;
+
+    o = PrefTDCChild(oself, @MonthList);
+    if (o)
+	@send o::MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY();
+    for (i = 0; i < 2; i++) {
+	year = ObjVarFindData(oself, keys[i]);
+	if (year && *year >= 1904 && *year <= 2099) {
+	    o = PrefTDCChild(oself, @DateYear);
+	    if (!o)
+		continue;
+	    if (i == 0)
+		@send o::MSG_GEN_VALUE_SET_MINIMUM(
+		    (WWFixedAsDWord) *year << 16);
+	    else
+		@send o::MSG_GEN_VALUE_SET_MAXIMUM(
+		    (WWFixedAsDWord) *year << 16);
+	}
+    }
+    pself = ObjDerefPref(oself);
+    if (!pself->PTDCI_timer) {
+	TimerHandle th;
+
+	id = 0;
+	th = TimerStart(TIMER_EVENT_CONTINUAL, oself, 60,
+			MSG_PTDC_TIMER_TICK, 60, &id);
+	pself = ObjDerefPref(oself);
+	pself->PTDCI_timer = th;
+	pself->PTDCI_timerID = id;
+	@call oself::MSG_PTDC_TIMER_TICK();
+	if (PrefTDCGetFeatures(oself) & PTDCF_TIME) {
+	    TimerSetTimeAMPM(oself);
+	    InitTimezone(oself);
+	}
+	PrefTimeDateControlUpdateGenValues(oself);
+    }
+    @callsuper();
+}
+
+/*
+ * PrefTimeDateControlReset: the values back to the system's
+ */
+@extern method PrefTimeDateControlClass, MSG_GEN_RESET
+{
+    (void) pself;
+    PrefTimeDateControlUpdateGenValues(oself);
+}
+
+/*
+ * PrefTimeDateControlVisClose: the timer stopped
+ */
+@extern method PrefTimeDateControlClass, MSG_VIS_CLOSE
+{
+    TimerHandle th = pself->PTDCI_timer;
+    word id = pself->PTDCI_timerID;
+
+    pself->PTDCI_timer = 0;
+    pself->PTDCI_timerID = 0;
+    if (th)
+	TimerStop(th, id);
+    @callsuper();
+}
+
+/*
+ * PrefTimeDateControlTimerTick: the current time shown (a second has
+ * gone by)
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_TIMER_TICK
+{
+    (void) pself;
+    if (PrefTDCGetFeatures(oself) & PTDCF_TIME)
+	DateTimeToTextObject(oself, @TimeCurrent, DTF_HMS);
+}
+
+/*
+ * PrefTimeDateControlChangeCommon: the days of the month and year; the
+ * day picker's day kept if it is still valid (redrawn), else the last
+ * day
+ */
+static void
+PrefTimeDateControlChangeCommon(optr oself)
+{
+    PrefTimeDateControlInstance *p = ObjDerefPref(oself);
+    optr o;
+    byte maxDays, day;
+
+    maxDays = (byte) LocalCalcDaysInMonth(p->PTDCI_year, p->PTDCI_month);
+    p->PTDCI_maxDays = maxDays;
+    o = PrefTDCChild(oself, @DayPicker);
+    if (!o)
+	return;
+    day = @call o::MSG_PDP_GET_DAY();
+    if (day <= maxDays)
+	@send o::MSG_VIS_INVALIDATE();
+    else
+	@send o::MSG_PDP_SET_DAY(maxDays);
+}
+
+/*
+ * PrefTimeDateControlMonthChange: the user changed the month (0-11)
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_MONTH_CHANGE
+{
+    byte month = (byte) (selection + 1);
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (pself->PTDCI_month == month)
+	return;
+    pself->PTDCI_month = month;
+    PrefTimeDateControlChangeCommon(oself);
+}
+
+/*
+ * PrefTimeDateControlYearChange: the user changed the year
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_YEAR_CHANGE
+{
+    word year = IntegerOf(value);
+
+    (void) stateFlags;
+    if (pself->PTDCI_year == year)
+	return;
+    pself->PTDCI_year = year;
+    PrefTimeDateControlChangeCommon(oself);
+}
+
+/*
+ * PrefTimeDateControlSetTime: the system time set to the values
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_SET_TIME
+{
+    TimerDateAndTime t;
+
+    (void) pself;
+    if (PrefTDCGetFeatures(oself) & PTDCF_TIME) {
+	memset(&t, 0, sizeof(t));
+	t.TDAT_minutes = (byte) GenValueGetValue(oself, @TimeMinutes);
+	t.TDAT_seconds = (byte) GenValueGetValue(oself, @TimeSeconds);
+	t.TDAT_hours = (byte) TimeGetHours(oself);
+	TimerSetDateAndTime(TIME_SET_TIME, &t);
+    }
+    @call oself::MSG_PTDC_TIMER_TICK();
+}
+
+/*
+ * The date the user selected: the year, the month (1-12), the day
+ */
+static void
+PrefTDCGetSelectedDate(optr oself, word *year, byte *month, byte *day)
+{
+    optr o;
+
+    *year = GenValueGetValue(oself, @DateYear);
+    o = PrefTDCChild(oself, @MonthList);
+    *month = (byte) ((o ? @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION() : 0) +
+		     1);
+    o = PrefTDCChild(oself, @DayPicker);
+    *day = o ? @call o::MSG_PDP_GET_DAY() : 0;
+}
+
+/*
+ * PrefTimeDateControlSetDate: the system date set to the values
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_SET_DATE
+{
+    TimerDateAndTime t;
+    byte month, day;
+
+    (void) pself;
+    memset(&t, 0, sizeof(t));
+    PrefTDCGetSelectedDate(oself, &t.TDAT_year, &month, &day);
+    t.TDAT_month = month;
+    t.TDAT_day = day;
+    TimerSetDateAndTime(TIME_SET_DATE, &t);
+    @call oself::MSG_PTDC_TIMER_TICK();
+}
+
+/*
+ * PrefTimeDateControlGetDate: the date the user selected (the asm's cl
+ * day, ch month, dx year)
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_GET_DATE
+{
+    word year;
+    byte month, day;
+
+    (void) pself;
+    PrefTDCGetSelectedDate(oself, &year, &month, &day);
+    return ((dword) year << 16) | ((word) month << 8) | day;
+}
+
+/*
+ * PrefTimeDateControlGetMonthYear: the month and year (the asm's ax
+ * year, cl month)
+ */
+@extern method PrefTimeDateControlClass, MSG_PTDC_GET_MONTH_YEAR
+{
+    (void) oself;
+    return ((dword) pself->PTDCI_month << 16) | pself->PTDCI_year;
+}
+
+/*
+ * PrefTimeDateControlApply: the date, time and time zone set
+ */
+@extern method PrefTimeDateControlClass, MSG_GEN_APPLY
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_PTDC_SET_DATE();
+    @call oself::MSG_PTDC_SET_TIME();
+    @call oself::MSG_PTDC_SET_TIMEZONE();
+}
+
+/***********************************************************************
+ *		PrefMonthListClass
+ ***********************************************************************/
+
+/*
+ * PrefMonthListBuild: twelve months
+ */
+@extern method PrefMonthListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY
+{
+    (void) pself;
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(12);
+}
+
+/*
+ * PrefMonthListFindItem: never found (item 0 after it)
+ */
+@extern method PrefMonthListClass, MSG_PREF_DYNAMIC_LIST_FIND_ITEM
+{
+    (void) pself;
+    (void) oself;
+    (void) str;
+    (void) ignoreCase;
+    *itemPtr = 0;
+    return TRUE;
+}
+
+/*
+ * PrefMonthListGetItemMoniker: the name of the month (item 0-11); its
+ * length
+ */
+@extern method PrefMonthListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER
+{
+    TimerDateAndTime t;
+
+    (void) pself;
+    (void) oself;
+    (void) bufSize;
+    memset(&t, 0, sizeof(t));
+    t.TDAT_month = (byte) (identifier + 1);
+    LocalFormatDateTime(buffer, DTF_MONTH, &t);
+    return LocalStringLength(buffer);
+}
+
+/***********************************************************************
+ *		PrefDayPickerClass
+ ***********************************************************************/
+
+#define PDP_TOP_MARGIN	3
+#define PDP_LEFT_MARGIN	9
+
+/*
+ * CallController: the month and year of the controller, the block's
+ * output (the asm's OLMBH_output)
+ */
+static void
+PDPGetMonthYear(optr oself, word *year, byte *month)
+{
+    optr out = ObjBlockGetOutput(OptrToHandle(oself));
+    dword my = @call out::MSG_PTDC_GET_MONTH_YEAR();
+
+    *year = (word) my;
+    *month = (byte) (my >> 16);
+}
+
+/*
+ * MakeDayValid: a day (1-31, or less than 1 as a signed byte) made
+ * valid for the controller's month and year
+ */
+static byte
+MakeDayValid(optr oself, byte day)
+{
+    word year, days;
+    byte month;
+
+    PDPGetMonthYear(oself, &year, &month);
+    if ((sbyte) day < 1)
+	return 1;
+    days = LocalCalcDaysInMonth(year, month);
+    return day <= (byte) days ? day : (byte) days;
+}
+
+/*
+ * DayToPos: the position of a day index (0-6 the SMTWTFS line, then
+ * the days shifted by the first's day of the week)
+ */
+static void
+DayToPos(const Rectangle *bounds, word index, sword *x, sword *y)
+{
+    byte row = (byte) (index / 7), col = (byte) (index % 7);
+
+    *y = row * (PREF_DAY_PICKER_HEIGHT / 7) + PDP_TOP_MARGIN + bounds->R_top;
+    *x = col * (PREF_DAY_PICKER_WIDTH / 7) + PDP_LEFT_MARGIN +
+	bounds->R_left;
+}
+
+/*
+ * GetLineColorScheme: the line color the dark color of the display
+ * scheme
+ */
+static void
+GetLineColorScheme(GStateHandle gs)
+{
+    DisplayScheme ds;
+    optr app = GeodeGetAppObject(0);
+
+    memset(&ds, 0, sizeof(ds));
+    @call app::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    GrSetLineColor(gs, CF_INDEX, ds.DS_darkColor, 0, 0);
+}
+
+/*
+ * DrawBevel: dark at the left and top, white at the right and bottom
+ */
+static void
+DrawBevel(GStateHandle gs, const Rectangle *b)
+{
+    GetLineColorScheme(gs);
+    GrDrawVLine(gs, b->R_left, b->R_top, b->R_bottom);
+    GrDrawHLine(gs, b->R_left, b->R_top, b->R_right);
+    GrSetLineColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrDrawVLine(gs, b->R_right, b->R_top, b->R_bottom);
+    GrDrawHLine(gs, b->R_left, b->R_bottom, b->R_right);
+}
+
+@extern method PrefDayPickerClass, MSG_VIS_RECALC_SIZE
+{
+    (void) pself;
+    (void) oself;
+    (void) width;
+    (void) height;
+    return MAKE_SIZE_DWORD(PREF_DAY_PICKER_WIDTH, PREF_DAY_PICKER_HEIGHT);
+}
+
+/*
+ * PrefDayPickerNav: focusable; a query it started goes on
+ */
+@extern method PrefDayPickerClass, MSG_SPEC_NAVIGATION_QUERY
+{
+    (void) pself;
+    if (queryOrigin == oself)
+	return @callsuper();
+    memset(retValue, 0, sizeof(*retValue));
+    retValue->NQP_navFlags = navFlags;
+    retValue->NQP_backtrackFlag = NCF_IS_FOCUSABLE;
+    retValue->NQP_nextObject = oself;
+    return TRUE;
+}
+
+/* the keys of the day picker, in the order of dayPickerKbdActions */
+static KeyboardShortcut dayPickerKbdShortcuts[] = {
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_TAB),	/* <Tab> */
+    GOC_KeyboardShortcut(0, 0, 0, 1, 0xf, VC_TAB),	/* <Shift><Tab> */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_DOWN),	/* <down arrow> */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_UP),	/* <up arrow> */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_RIGHT),	/* <right arrow> */
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_LEFT)	/* <left arrow> */
+};
+
+/*
+ * DayPickerSetDayCommon: the day set and the controller applyable
+ */
+static void
+DayPickerSetDayCommon(optr oself, byte day)
+{
+    @call oself::MSG_PDP_SET_DAY(day);
+    @call oself::MSG_GEN_MAKE_APPLYABLE();
+}
+
+/*
+ * PrefDayPickerKbdChar: Tab and Shift-Tab to the next or previous
+ * field, the arrows a day or a week; releases are taken
+ */
+@extern method PrefDayPickerClass, MSG_META_KBD_CHAR
+{
+    word i;
+    byte day;
+
+    (void) pself;
+    if (flags & CF_RELEASE)
+	return;
+    i = FlowCheckKbdShortcut(dayPickerKbdShortcuts,
+			     ARRAY_LEN(dayPickerKbdShortcuts,
+				       KeyboardShortcut),
+			     character, flags, state);
+    if (i == (word) -1) {
+	@callsuper();
+	return;
+    }
+    day = @call oself::MSG_PDP_GET_DAY();
+    switch (i / sizeof(KeyboardShortcut)) {
+    case 0:			/* DayPickerNavNext */
+	@call oself::MSG_GEN_NAVIGATE_TO_NEXT_FIELD();
+	break;
+    case 1:			/* DayPickerNavPrev */
+	@call oself::MSG_GEN_NAVIGATE_TO_PREVIOUS_FIELD();
+	break;
+    case 2:			/* DayPickerNextWeek */
+	DayPickerSetDayCommon(oself, (byte) (day + 7));
+	break;
+    case 3:			/* DayPickerPrevWeek: stops at 1 */
+	DayPickerSetDayCommon(oself, day > 7 ? (byte) (day - 7) : 1);
+	break;
+    case 4:			/* DayPickerNextDay */
+	DayPickerSetDayCommon(oself, (byte) (day + 1));
+	break;
+    case 5:			/* DayPickerPrevDay */
+	DayPickerSetDayCommon(oself, (byte) (day - 1));
+	break;
+    }
+}
+
+/*
+ * PrefDayPickerDraw: the bevel, the first letters of the weekdays, a
+ * separator, the days of the controller's month (MonthList and DateYear
+ * of the same block) and the current day inverted
+ */
+@extern method PrefDayPickerClass, MSG_VIS_DRAW
+{
+    TCHAR stringBuffer[MAX_WEEKDAY_LENGTH + 1];
+    TimerDateAndTime t;
+    Rectangle bounds;
+    MemHandle block = OptrToHandle(oself);
+    optr o;
+    byte today = pself->PDPI_currentDay, month, numDays, dow;
+    word dayOffset, curDay, year, i;
+    sword x, y;
+
+    (void) drawFlags;
+    GrSaveState(gstate);
+    VisGetBounds(oself, &bounds);
+    DrawBevel(gstate, &bounds);
+
+    /* the days of the week */
+    GrSetFont(gstate, 0, (WWFixedAsDWord) 9 << 16);
+    memset(&t, 0, sizeof(t));
+    for (i = 0; i < 7; i++) {
+	DayToPos(&bounds, i, &x, &y);
+	t.TDAT_dayOfWeek = (DayOfTheWeek) i;
+	LocalFormatDateTime(stringBuffer, DTF_WEEKDAY, &t);
+	GrDrawText(gstate, x, y, stringBuffer, 1);
+    }
+
+    /* a separator: the bevel's white, then dark */
+    y += 13;
+    GrDrawHLine(gstate, bounds.R_left, y, bounds.R_right);
+    y++;
+    GetLineColorScheme(gstate);
+    GrDrawHLine(gstate, bounds.R_left, y, bounds.R_right);
+
+    /* the month and year: its days and the first's day of the week */
+    o = ConstructOptr(block, OptrToChunk(@MonthList));
+    month = (byte) (@call o::MSG_GEN_ITEM_GROUP_GET_SELECTION() + 1);
+    o = ConstructOptr(block, OptrToChunk(@DateYear));
+    year = IntegerOf(@call o::MSG_GEN_VALUE_GET_VALUE());
+    numDays = (byte) LocalCalcDaysInMonth(year, month);
+    dow = (byte) LocalCalcDayOfWeek(year, month, 1);
+    dayOffset = (byte) (dow + 6);
+
+    /* the days */
+    curDay = 1;
+    do {
+	DayToPos(&bounds, curDay + dayOffset, &x, &y);
+	UtilHex32ToAscii(stringBuffer, curDay, UHTAF_NULL_TERMINATE);
+	GrDrawText(gstate, x, y, stringBuffer, 0);
+	curDay++;
+    } while ((byte) curDay <= numDays);
+
+    /* the current day */
+    GrSetMixMode(gstate, MM_INVERT);
+    DayToPos(&bounds, today + dayOffset, &x, &y);
+    GrFillRect(gstate, x - 2, y - 2, x - 2 + 19, y - 2 + 14);
+    GrRestoreState(gstate);
+}
+
+@extern method PrefDayPickerClass, MSG_PDP_GET_DAY
+{
+    (void) oself;
+    return pself->PDPI_currentDay;
+}
+
+/*
+ * PrefDayPickerSetDay: the day (made valid), redrawn if it changed
+ */
+@extern method PrefDayPickerClass, MSG_PDP_SET_DAY
+{
+    day = MakeDayValid(oself, day);
+    pself = (PrefDayPickerInstance *) ObjDerefGen(oself);
+    if (pself->PDPI_currentDay == day)
+	return;
+    pself->PDPI_currentDay = day;
+    @call oself::MSG_VIS_INVALIDATE();
+}
+
+/*
+ * PosToDay: the day (1-31, maybe invalid) at a position; FALSE (the
+ * asm's carry set) if it is left of or above the days.  The weekday
+ * line counts as the first week.
+ */
+static Boolean
+PosToDay(optr oself, sword x, sword y, byte *day)
+{
+    Rectangle b;
+    word year;
+    byte month, row, d;
+
+    VisGetBounds(oself, &b);
+    x -= b.R_left + PDP_LEFT_MARGIN;
+    y -= b.R_top + PDP_TOP_MARGIN;
+    if (x < 0 || y < 0)
+	return FALSE;
+    row = (byte) (y / (PREF_DAY_PICKER_HEIGHT / 7));
+    if (row)
+	row--;
+    d = (byte) (row * 7);
+    d += (byte) (x / (PREF_DAY_PICKER_WIDTH / 7)) + 1;
+    PDPGetMonthYear(oself, &year, &month);
+    d -= (byte) LocalCalcDayOfWeek(year, month, 1);
+    *day = d;
+    return TRUE;
+}
+
+/*
+ * RedrawSelection: the old day's and the new day's places inverted
+ */
+static void
+RedrawSelection(optr oself, byte oldDay, byte newDay)
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    Rectangle b;
+    word year;
+    byte month, dow, days[2];
+    sword x, y;
+    int i;
+
+    GrSetMixMode(gs, MM_INVERT);
+    PDPGetMonthYear(oself, &year, &month);
+    dow = (byte) LocalCalcDayOfWeek(year, month, 1);
+    days[0] = (byte) (oldDay + dow);
+    days[1] = (byte) (newDay + dow);
+    for (i = 0; i < 2; i++) {
+	/* the index is 0-based, but skips the SMTWTFS week */
+	VisGetBounds(oself, &b);
+	DayToPos(&b, days[i] + (7 - 1), &x, &y);
+	GrFillRect(gs, x - 2, y - 2, x - 2 + 19, y - 2 + 14);
+    }
+    GrDestroyState(gs);
+}
+
+/*
+ * PrefDayPickerStartSelect: a press (or a move with the button down)
+ * on a day selects it, applyable.  (As the asm, a day not valid yet
+ * may be kept until the end of the selection.)
+ */
+@extern method PrefDayPickerClass, MSG_META_START_SELECT, MSG_META_PTR
+{
+    byte day, old;
+
+    VisGrabMouse(oself);
+    if ((GET_BUTTON_INFO(inputState) & BI_B0_DOWN) &&
+	PosToDay(oself, xPosition, yPosition, &day)) {
+	day = MakeDayValid(oself, day);
+	pself = (PrefDayPickerInstance *) ObjDerefGen(oself);
+	old = pself->PDPI_currentDay;
+	pself->PDPI_currentDay = day;
+	RedrawSelection(oself, old, day);
+	@call oself::MSG_GEN_MAKE_APPLYABLE();
+    }
+    retVal->flags = MRF_PROCESSED;
+    VisReleaseMouse(oself);
+}

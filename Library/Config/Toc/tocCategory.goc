@@ -1,0 +1,506 @@
+/*
+ * tocCategory.goc -- after tocCategory.asm: the categories of the TOC
+ * file.  A category is identified by its token characters; updating it
+ * scans the current directory for the files with that token and keeps
+ * its files array (and, for extended device drivers, its devices array)
+ * up to date.
+ *
+ * The asm's TocUpdateCategory frame (the locals its helpers inherited)
+ * is the TocUpdateVars structure here.
+ *
+ * Changes against the asm (each commented where it is):
+ *   - the arrays are walked by hand where the asm used ChunkArrayEnum /
+ *     HugeArrayEnum, because elements are deleted on the way and the
+ *     callbacks of the C routines get no element size; free elements of
+ *     the drivers' element array are skipped (the asm read a free
+ *     element's data as a TocFileStruct);
+ *   - the caller's TocUpdateCategoryParams is not changed (the asm
+ *     stored its default callback in it);
+ *   - an element whose release and source disk were set is dirtied;
+ *     the unused parts of the new TocFileStruct, TocCategoryStruct and
+ *     TocDeviceStruct are zeros, not what was on the stack;
+ *   - the device names of a driver: the asm read them from the driver
+ *     file's extended info resource (GeodeSnatchResource).  A Port32
+ *     driver file is a module (ELF / DXE3) with no resources to read
+ *     without loading it, and loading runs its DR_INIT; so
+ *     TocLoadExtendedInfo says "no extended info" for now: a driver
+ *     category gets its driver files, without devices.
+ */
+@include "configInt.goh"
+
+/* a free element of an element array (the kernel's EA_FREE_ELEMENT,
+ * lmemElementArray.c) */
+#define TOC_EA_FREE_ELEMENT	((sbyte) 0xff)
+
+/* the attributes FileEnum returns for each file (memory only) */
+typedef struct {
+    FileLongName	TFRA_name;
+    ReleaseNumber	TFRA_release;
+} TocFileReturnAttrs;
+
+/* the asm's TocUpdateCategory locals */
+typedef struct {
+    const TocUpdateCategoryParams *params;
+    TocUpdateCategoryFlags flags;
+    TocUpdateAddCallback *addCallback;
+    TocCategoryStruct categoryBuf;
+    TocFileStruct	fileBuf;
+    TocDeviceStruct	deviceBuf;
+    word		printerInfo;	/* the cached printer info resource */
+    byte		printerConn;	/* its PrinterConnections */
+    FileHandle		fileHandle;	/* the driver file */
+    word		driverType;
+    MemHandle		fileEnumBuffer;
+    word		fileEnumCount;
+    TocFileReturnAttrs	*fileEnum;	/* the locked FileEnum buffer */
+    optr		array;		/* drivers: the files name array */
+} TocUpdateVars;
+
+/*
+ * TocLockCategoryArray: lock the category array (a chunk array of
+ * TocCategoryStruct); *ref gets its optr.
+ */
+void *TocLockCategoryArray(optr *ref)
+{
+    optr mref;
+    TocMap *map = TocDBLockMap(&mref);
+    DBGroupAndItem cats = map->TM_categories;
+
+    TocDBUnlock(map);
+    return TocDBLockGetRef(cats, ref);
+}
+
+/*
+ * TocFindCategory (TOCFINDCATEGORY): find the category of
+ * cat->TCS_tokenChars and fill in *cat.  Returns TRUE if it was found
+ * (the asm's register routine returned the carry set if it was not).
+ */
+Boolean _pascal TocFindCategory(TocCategoryStruct *cat)
+{
+    optr ref;
+    word i, n;
+    Boolean found = FALSE;
+
+    (void) TocLockCategoryArray(&ref);
+    n = ChunkArrayGetCount(ref);
+    for (i = 0; i < n; i++) {
+	word size;
+	TocCategoryStruct *c = ChunkArrayElementToPtr(ref, i, &size);
+
+	if (!memcmp(c->TCS_tokenChars, cat->TCS_tokenChars,
+		    TOKEN_CHARS_LENGTH)) {
+	    *cat = *c;
+	    found = TRUE;
+	    break;
+	}
+    }
+    TocDBUnlock(LMemDeref(ref));
+    return found;
+}
+
+/*
+ * TocAddFileCB: the standard way to add a file to a sorted name array
+ * of files: the name, no data (the caller stores them).  Returns the
+ * new element's number.
+ */
+static word _pascal TocAddFileCB(const char *filename, VMBlockHandle array)
+{
+    return TocSortedNameArrayAdd(array, filename, 0, NULL);
+}
+
+/*
+ * TocCreateCategory: create the category of v->categoryBuf's token:
+ * for extended device drivers a sorted name array of devices and a name
+ * array of files, otherwise a sorted name array of files (elements of
+ * TocFileStruct, or of TUCP_fileArrayElementSize with
+ * TUCF_CUSTOM_FILES); and add it to the category array.
+ */
+static void TocCreateCategory(TocUpdateVars *v)
+{
+    optr ref;
+    TocCategoryStruct *c;
+
+    /* (the asm left TCS_devices of a files-only category as it was on
+     * the stack) */
+    v->categoryBuf.TCS_devices = 0;
+    if (v->flags & TUCF_EXTENDED_DEVICE_DRIVERS) {
+	v->categoryBuf.TCS_devices =
+	    TocAllocSortedNameArray(TOC_DEVICE_DATA_SIZE);
+	v->categoryBuf.TCS_files = TocAllocNameArray(TOC_FILE_DATA_SIZE);
+    } else
+	v->categoryBuf.TCS_files = TocAllocSortedNameArray(
+	    (v->flags & TUCF_CUSTOM_FILES)
+		? v->params->TUCP_fileArrayElementSize
+		: TOC_FILE_DATA_SIZE);
+    (void) TocLockCategoryArray(&ref);
+    c = ChunkArrayAppend(ref, 0);
+    *c = v->categoryBuf;
+    TocDBDirty(c);
+    TocDBUnlock(c);
+}
+
+/*
+ * TocLocateFiles: FileEnum of the GEOS files of the current directory
+ * with the token characters (all GEOS files if token is NULL), their
+ * names and releases.  Returns the number found; *buf gets the buffer
+ * (0 if none), which the caller frees.
+ */
+static word TocLocateFiles(const TokenChars *token, MemHandle *buf)
+{
+    FileExtAttrDesc returnAttrs[3], tokenAttr[2];
+    FileEnumParams ep;
+    word numNoFit;
+
+    memset(returnAttrs, 0, sizeof(returnAttrs));
+    returnAttrs[0].FEAD_attr = FEA_NAME;
+    returnAttrs[0].FEAD_value = (void *) offsetof(TocFileReturnAttrs,
+						  TFRA_name);
+    returnAttrs[0].FEAD_size = sizeof(FileLongName);
+    returnAttrs[1].FEAD_attr = FEA_RELEASE;
+    returnAttrs[1].FEAD_value = (void *) offsetof(TocFileReturnAttrs,
+						  TFRA_release);
+    returnAttrs[1].FEAD_size = sizeof(ReleaseNumber);
+    returnAttrs[2].FEAD_attr = FEA_END_OF_LIST;
+
+    memset(&ep, 0, sizeof(ep));
+    if (token) {
+	/* only the TOKEN_CHARS_LENGTH characters are compared */
+	memset(tokenAttr, 0, sizeof(tokenAttr));
+	tokenAttr[0].FEAD_attr = FEA_TOKEN;
+	tokenAttr[0].FEAD_value = (void *) token;
+	tokenAttr[0].FEAD_size = TOKEN_CHARS_LENGTH;
+	tokenAttr[1].FEAD_attr = FEA_END_OF_LIST;
+	ep.FEP_matchAttrs = tokenAttr;
+    }
+    ep.FEP_searchFlags = FESF_GEOS_EXECS | FESF_GEOS_NON_EXECS;
+    ep.FEP_returnAttrs = returnAttrs;
+    ep.FEP_returnSize = sizeof(TocFileReturnAttrs);
+    ep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    ep.FEP_skipCount = 0;
+    *buf = 0;
+    return FileEnum(&ep, buf, &numNoFit);
+}
+
+/*
+ * StoreTocFileStructInfo: the source disk (unknown) and the release of
+ * the file (major, minor and change, as the asm) into a TocFileStruct
+ * of the file (dest may be unaligned: a name array's data).
+ */
+static void StoreTocFileStructInfo(void *dest, const TocFileReturnAttrs *fra)
+{
+    TocFileStruct tfs;
+
+    memcpy(&tfs, dest, TOC_FILE_DATA_SIZE);
+    tfs.TFS_sourceDisk = (word) DT_UNKNOWN;
+    tfs.TFS_release.RN_major = fra->TFRA_release.RN_major;
+    tfs.TFS_release.RN_minor = fra->TFRA_release.RN_minor;
+    tfs.TFS_release.RN_change = fra->TFRA_release.RN_change;
+    memcpy(dest, &tfs, TOC_FILE_DATA_SIZE);
+}
+
+/*
+ * TocReleaseDiffers: the asm's CheckReleaseNumber without its delete:
+ * TRUE if the major, minor or change number of the array's
+ * TocFileStruct differs from the file's ("engineering" changes too
+ * often).
+ */
+static Boolean TocReleaseDiffers(const void *tfs,
+				 const TocFileReturnAttrs *fra)
+{
+    return memcmp((const byte *) tfs + offsetof(TocFileStruct, TFS_release),
+		  &fra->TFRA_release, 3 * sizeof(word)) != 0;
+}
+
+/*
+ * TocDeleteFileFromArray: delete element `element` from the files
+ * array; for device drivers (an element array: the element is freed)
+ * also the devices that refer to it.
+ */
+static void TocDeleteFileFromArray(TocUpdateVars *v, word element)
+{
+    VMFileHandle fh = TocGetFileHandle();
+
+    if (!(v->flags & TUCF_EXTENDED_DEVICE_DRIVERS)) {
+	HugeArrayDelete(fh, DBItemFromGroupAndItem(v->categoryBuf.TCS_files),
+			1, element);
+    } else {
+	VMBlockHandle devs = DBItemFromGroupAndItem(v->categoryBuf.TCS_devices);
+	dword i = 0;
+
+	ElementArrayDelete(v->array, element);
+	TocDBDirty(LMemDeref(v->array));
+	/* the devices of this driver (HugeArrayEnum cannot delete, as
+	 * the asm said: by hand) */
+	for (;;) {
+	    TocDeviceStruct *d;
+	    word size, drv;
+
+	    if (!HugeArrayLock(fh, devs, i, (void **) &d, &size))
+		break;
+	    drv = d->TDS_driver;
+	    HugeArrayUnlock(d);
+	    if (drv == element)
+		HugeArrayDelete(fh, devs, 1, i);
+	    else
+		i++;
+	}
+    }
+}
+
+/*
+ * TocFileInEnum: TRUE if the name (len chars, no null) is one of the
+ * files FileEnum found; that entry's name is then cleared, so that it
+ * is not looked at again (TocRemoveExtraFilesCB).
+ */
+static Boolean TocFileInEnum(TocUpdateVars *v, const char *name, word len)
+{
+    word i;
+
+    for (i = 0; i < v->fileEnumCount; i++) {
+	char *f = v->fileEnum[i].TFRA_name;
+
+	if (f[0] && !memcmp(f, name, len) && f[len] == 0) {
+	    f[0] = 0;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/*
+ * TocMapPrinterInfo: the PrinterConnections of a printer device, from
+ * the PI_connect field of the PrinterInfo resource `info` of the driver
+ * file, cached for the last resource read.  The resource is read with
+ * GeodeFindResource, which the port's kernel does not have for its
+ * module files: Port32: not yet (unreached, see TocLoadExtendedInfo).
+ */
+static word TocMapPrinterInfo(TocUpdateVars *v, word info)
+{
+    if (v->printerInfo != info) {
+	v->printerInfo = info;
+	v->printerConn = 0;
+    }
+    return v->printerConn;
+}
+
+/*
+ * TocLoadExtendedInfo: the DriverExtendedInfoTable of the driver file
+ * (fh), locked, with its DriverType in *driverType; NULL (the carry) if
+ * the driver has none, and the file is then closed, as the asm did.
+ * The asm read the file's driver table (GH_driverTabOff) and snatched
+ * its DEIS_resource.  Port32: no way yet to read a module file's driver
+ * table without loading the driver (see the top of this file).
+ */
+static DriverExtendedInfoTable *TocLoadExtendedInfo(FileHandle fh,
+						    MemHandle *table,
+						    word *driverType)
+{
+    *table = 0;
+    *driverType = 0;
+    FileClose(fh, TRUE);
+    return NULL;
+}
+
+/*
+ * TocProcessDriver: add the devices of the driver file `name` to the
+ * devices array, each with its driver (v->deviceBuf.TDS_driver) and its
+ * info word (a printer's PrinterConnections), setting the data of a
+ * device that is there already.
+ */
+static void TocProcessDriver(TocUpdateVars *v, const char *name)
+{
+    FileHandle fh;
+    MemHandle tmh;
+    DriverExtendedInfoTable *t;
+    word i, *names, *infos;
+
+    v->printerInfo = 0xffff;		/* nothing cached */
+    fh = FileOpen(name, FILE_DENY_W | FILE_ACCESS_R);
+    if (!fh)
+	return;
+    v->fileHandle = fh;
+    t = TocLoadExtendedInfo(fh, &tmh, &v->driverType);
+    if (!t)
+	return;
+    names = LMemDerefHandles(tmh, t->DEIT_ChunkHandle);
+    infos = (word *) ((byte *) t + t->DEIT_infoTable);
+    for (i = 0; i < t->DEIT_numDevices; i++) {
+	word info = infos[i];
+	const char *dev = LMemDerefHandles(tmh, names[i]);
+
+	if (v->driverType == DRIVER_TYPE_PRINTER)
+	    info = TocMapPrinterInfo(v, info);
+	v->deviceBuf.TDS_info = info;
+	(void) TocSortedNameArrayAdd(
+	    DBItemFromGroupAndItem(v->categoryBuf.TCS_devices), dev,
+	    NAAF_SET_DATA_ON_REPLACE, &v->deviceBuf);
+    }
+    MemFree(tmh);
+    FileClose(fh, TRUE);
+}
+
+/*
+ * TocUpdateDeviceDrivers: the files array of a driver category is a
+ * name array of TocFileStruct.  Add each file found that is not there
+ * (or whose release changed: deleted and added again) with its devices;
+ * then delete the files that are not in the directory and have no
+ * source disk.
+ */
+static void TocUpdateDeviceDrivers(TocUpdateVars *v)
+{
+    word i, n;
+
+    (void) TocDBLockGetRef(v->categoryBuf.TCS_files, &v->array);
+    for (i = 0; i < v->fileEnumCount; i++) {
+	const TocFileReturnAttrs *fra = &v->fileEnum[i];
+	word tok = NameArrayFind(v->array, fra->TFRA_name, 0, NULL);
+
+	if (tok != CA_NULL_ELEMENT) {
+	    word size;
+	    byte *e = ChunkArrayElementToPtr(v->array, tok, &size);
+
+	    if (!TocReleaseDiffers(e + sizeof(NameArrayElement), fra))
+		continue;
+	    TocDeleteFileFromArray(v, tok);
+	}
+	memset(&v->fileBuf, 0, sizeof(v->fileBuf));
+	StoreTocFileStructInfo(&v->fileBuf, fra);
+	tok = NameArrayAdd(v->array, fra->TFRA_name, 0, 0, &v->fileBuf);
+	TocDBDirty(LMemDeref(v->array));
+	/* now all the devices of the driver */
+	memset(&v->deviceBuf, 0, sizeof(v->deviceBuf));
+	v->deviceBuf.TDS_driver = tok;
+	TocProcessDriver(v, fra->TFRA_name);
+    }
+    /* second pass (TocRemoveExtraFilesCB): the files of the array that
+     * are not in the directory and have no source disk.  Freed elements
+     * keep their numbers, so the count stays. */
+    n = ChunkArrayGetCount(v->array);
+    for (i = 0; i < n; i++) {
+	word size, dataSize, srcDisk;
+	byte *e = ChunkArrayElementToPtr(v->array, i, &size);
+	NameArrayHeader *nah = LMemDeref(v->array);
+
+	if (((RefElementHeader *) e)->REH_refCount.WAAH_high ==
+	    TOC_EA_FREE_ELEMENT)
+	    continue;
+	dataSize = nah->NAH_dataSize;
+	memcpy(&srcDisk, e + sizeof(NameArrayElement), sizeof(word));
+	if (srcDisk != (word) DT_UNKNOWN)
+	    continue;
+	if (!TocFileInEnum(v, (const char *) e + sizeof(NameArrayElement) +
+			   dataSize,
+			   size - sizeof(NameArrayElement) - dataSize))
+	    TocDeleteFileFromArray(v, i);
+    }
+    TocDBUnlock(LMemDeref(v->array));
+}
+
+/*
+ * TocUpdateNormalFiles: the files array is a sorted name array.  Add
+ * each file found that is not there (or whose release changed) through
+ * the add callback and store its release; then delete the files that
+ * are not in the directory and have no source disk.
+ */
+static void TocUpdateNormalFiles(TocUpdateVars *v)
+{
+    VMFileHandle fh = TocGetFileHandle();
+    VMBlockHandle files = DBItemFromGroupAndItem(v->categoryBuf.TCS_files);
+    word i, dataSize;
+    dword e;
+
+    for (i = 0; i < v->fileEnumCount; i++) {
+	const TocFileReturnAttrs *fra = &v->fileEnum[i];
+	word elem, size;
+	byte *p;
+
+	if (TocSortedNameArrayFind(files, fra->TFRA_name, 0, NULL, &elem)) {
+	    Boolean differs;
+
+	    (void) HugeArrayLock(fh, files, elem, (void **) &p, &size);
+	    differs = TocReleaseDiffers(p, fra);
+	    HugeArrayUnlock(p);
+	    if (!differs)
+		continue;
+	    TocDeleteFileFromArray(v, elem);
+	}
+	/* flush the file before the callback, so that a crash does not
+	 * leave the TOC file corrupt */
+	VMUpdate(fh);
+	elem = v->addCallback(fra->TFRA_name, files);
+	if (elem == CA_NULL_ELEMENT)
+	    continue;			/* the add was aborted */
+	(void) HugeArrayLock(fh, files, elem, (void **) &p, &size);
+	EC_ERROR_IF(p == NULL, INVALID_ELEMENT_NUMBER_RETURNED_BY_CALLBACK);
+	if (!p)
+	    continue;
+	StoreTocFileStructInfo(p, fra);
+	/* (the asm did not dirty the block) */
+	HugeArrayDirty(p);
+	HugeArrayUnlock(p);
+    }
+    /* second pass (TocRemoveExtraFilesCB through TocHugeArrayEnum):
+     * a deleted element's number is the next one's */
+    dataSize = TocSortedNameArrayGetDataSize(files);
+    for (e = 0; ; ) {
+	byte *p;
+	word size, srcDisk;
+	Boolean keep;
+
+	if (!HugeArrayLock(fh, files, e, (void **) &p, &size))
+	    break;
+	memcpy(&srcDisk, p, sizeof(word));	/* TFS_sourceDisk */
+	keep = srcDisk != (word) DT_UNKNOWN ||
+	    TocFileInEnum(v, (const char *) p + dataSize, size - dataSize);
+	HugeArrayUnlock(p);
+	if (keep)
+	    e++;
+	else
+	    TocDeleteFileFromArray(v, (word) e);
+    }
+}
+
+/*
+ * TocUpdateFiles: update the files of the category from the files of
+ * the current directory with its token.
+ */
+static void TocUpdateFiles(TocUpdateVars *v)
+{
+    v->fileEnumCount = TocLocateFiles(&v->categoryBuf.TCS_tokenChars,
+				      &v->fileEnumBuffer);
+    v->fileEnum = v->fileEnumBuffer ? MemLock(v->fileEnumBuffer) : NULL;
+    if (!v->fileEnum)
+	v->fileEnumCount = 0;
+    if (v->flags & TUCF_EXTENDED_DEVICE_DRIVERS)
+	TocUpdateDeviceDrivers(v);
+    else
+	TocUpdateNormalFiles(v);
+    if (v->fileEnumBuffer)
+	MemFree(v->fileEnumBuffer);
+}
+
+/*
+ * TocUpdateCategory (TOCUPDATECATEGORY): create the category of
+ * params->TUCP_tokenChars if it is not there, and update its files from
+ * the current directory (unless TUCF_DIRECTORY_NOT_FOUND).  The file is
+ * flushed afterwards.
+ */
+void _pascal TocUpdateCategory(TocUpdateCategoryParams *params)
+{
+    TocUpdateVars v;
+
+    memset(&v, 0, sizeof(v));
+    ThreadPSem(tocFileSem);
+    v.params = params;
+    v.flags = params->TUCP_flags;
+    v.addCallback = (v.flags & TUCF_ADD_CALLBACK) ? params->TUCP_addCallback
+						  : TocAddFileCB;
+    memcpy(v.categoryBuf.TCS_tokenChars, params->TUCP_tokenChars,
+	   TOKEN_CHARS_LENGTH);
+    if (!TocFindCategory(&v.categoryBuf))
+	TocCreateCategory(&v);
+    if (!(v.flags & TUCF_DIRECTORY_NOT_FOUND))
+	TocUpdateFiles(&v);
+    VMUpdate(TocGetFileHandle());
+    ThreadVSem(tocFileSem);
+}

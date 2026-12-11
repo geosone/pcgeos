@@ -1,0 +1,171 @@
+/*
+ * prefValue.goc -- after prefValue.asm: PrefValueClass, a GenValue that
+ * remembers its integer value at the last load (MSG_GEN_RESET,
+ * MSG_PREF_HAS_STATE_CHANGED), rounds to ATTR_PREF_VALUE_ROUND and wraps
+ * around with ATTR_PREF_VALUE_WRAP.
+ *
+ * Not here: PrefValueZeroPadClass (DO_DOVE, off) and the DBCS handlers
+ * of MSG_GEN_LOAD_OPTIONS / MSG_GEN_SAVE_OPTIONS (DBCS_PCGEOS, off).  The
+ * variant resolution of PrefValueClass is in prefClass.goc.
+ */
+@include "configInt.goh"
+
+/* PrefValueHasStateChanged: TRUE if the integer value is not the original */
+@extern method PrefValueClass, MSG_PREF_HAS_STATE_CHANGED
+{
+    WWFixedAsDWord v;
+
+    (void) pself;
+    v = @call oself::MSG_GEN_VALUE_GET_VALUE();
+    return IntegerOf(v) !=
+	((PrefValueInstance *) ObjDerefPref(oself))->PVI_originalValue ?
+	TRUE : FALSE;
+}
+
+/*
+ * PrefValueSetOriginalValue: the value set (and constrained by the
+ * superclass) and what came of it kept as the original; indeterminate
+ * kept in ATTR_PREF_VALUE_ORIG_IS_INDETERMINATE
+ */
+@extern method PrefValueClass, MSG_PREF_VALUE_SET_ORIGINAL_VALUE
+{
+    WWFixedAsDWord v;
+
+    (void) pself;
+    if (indeterminate)
+	(void) ObjVarAddData(oself, ATTR_PREF_VALUE_ORIG_IS_INDETERMINATE |
+				    VDF_SAVE_TO_STATE, 0);
+    else
+	(void) ObjVarDeleteData(oself, ATTR_PREF_VALUE_ORIG_IS_INDETERMINATE);
+    /*
+     * FIRST the value to the superclass, which may constrain it; then
+     * fetched back as the original (only its integer, as the asm)
+     */
+    @call oself::MSG_GEN_VALUE_SET_INTEGER_VALUE(orig, indeterminate);
+    v = @call oself::MSG_GEN_VALUE_GET_VALUE();
+    ((PrefValueInstance *) ObjDerefPref(oself))->PVI_originalValue =
+	IntegerOf(v);
+}
+
+/*
+ * PrefValueLoadOptions: loaded by the superclass; its indeterminate
+ * state noted and the value kept as the original
+ */
+@extern method PrefValueClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    if (@call oself::MSG_GEN_VALUE_IS_INDETERMINATE())
+	(void) ObjVarAddData(oself, ATTR_PREF_VALUE_ORIG_IS_INDETERMINATE |
+				    VDF_SAVE_TO_STATE, 0);
+    else
+	(void) ObjVarDeleteData(oself, ATTR_PREF_VALUE_ORIG_IS_INDETERMINATE);
+    @call oself::MSG_PREF_SET_ORIGINAL_STATE();
+}
+
+/* PrefValueReset: back to the original value (and indeterminate state) */
+@extern method PrefValueClass, MSG_GEN_RESET
+{
+    Boolean indeterminate =
+	ObjVarFindData(oself, ATTR_PREF_VALUE_ORIG_IS_INDETERMINATE) ?
+	TRUE : FALSE;
+
+    @call oself::MSG_GEN_VALUE_SET_INTEGER_VALUE(pself->PVI_originalValue,
+						 indeterminate);
+}
+
+/*
+ * RoundValue: with ATTR_PREF_VALUE_ROUND (R) the value rounded to a
+ * multiple of R: (v + R/2) / R * R, unsigned as the asm's div and mul
+ */
+static word
+RoundValue(optr oself, word v)
+{
+    word *r = ObjVarFindData(oself, ATTR_PREF_VALUE_ROUND);
+    word round;
+
+    if (!r)
+	return v;
+    round = *r;
+    return (word) (((word) (v + (round >> 1))) / round * round);
+}
+
+/*
+ * PrefValueSetValue: with ATTR_PREF_VALUE_ROUND the integer part rounded
+ * and the fraction dropped, then on to the superclass
+ */
+@extern method PrefValueClass, MSG_GEN_VALUE_SET_VALUE
+{
+    (void) pself;
+    if (ObjVarFindData(oself, ATTR_PREF_VALUE_ROUND))
+	value = (WWFixedAsDWord) RoundValue(oself, IntegerOf(value)) << 16;
+    @callsuper oself::PrefValueClass::MSG_GEN_VALUE_SET_VALUE(value,
+							      indeterminate);
+}
+
+/* PrefValueSetIntegerValue: rounded, then on to the superclass */
+@extern method PrefValueClass, MSG_GEN_VALUE_SET_INTEGER_VALUE
+{
+    (void) pself;
+    @callsuper oself::PrefValueClass::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+				RoundValue(oself, value), indeterminate);
+}
+
+/* PrefValueSetOriginalState: the current integer value is the original */
+@extern method PrefValueClass, MSG_PREF_SET_ORIGINAL_STATE
+{
+    WWFixedAsDWord v;
+
+    (void) pself;
+    v = @call oself::MSG_GEN_VALUE_GET_VALUE();
+    ((PrefValueInstance *) ObjDerefPref(oself))->PVI_originalValue =
+	IntegerOf(v);
+}
+
+/*
+ * CheckWrap: with ATTR_PREF_VALUE_WRAP the value set to the minimum or
+ * maximum (the message given asks for it)
+ */
+static void
+CheckWrap(optr oself, Boolean toMinimum)
+{
+    WWFixedAsDWord v;
+
+    if (!ObjVarFindData(oself, ATTR_PREF_VALUE_WRAP))
+	return;
+    if (toMinimum)
+	v = @call oself::MSG_GEN_VALUE_GET_MINIMUM();
+    else
+	v = @call oself::MSG_GEN_VALUE_GET_MAXIMUM();
+    @call oself::MSG_GEN_VALUE_SET_VALUE(v, FALSE);
+}
+
+/*
+ * PrefValueIncrement, PrefValueDecrement: the superclass steps the value;
+ * if that did not change it (it is at the end of its range: the asm
+ * tested the carry of the superclass's MSG_GEN_VALUE_SET_VALUE, "value
+ * changed"), it wraps around with ATTR_PREF_VALUE_WRAP
+ */
+@extern method PrefValueClass, MSG_GEN_VALUE_INCREMENT
+{
+    WWFixedAsDWord before, after;
+
+    (void) pself;
+    before = @call oself::MSG_GEN_VALUE_GET_VALUE();
+    @callsuper();
+    after = @call oself::MSG_GEN_VALUE_GET_VALUE();
+    if (after == before)
+	CheckWrap(oself, TRUE);
+}
+
+@extern method PrefValueClass, MSG_GEN_VALUE_DECREMENT
+{
+    WWFixedAsDWord before, after;
+
+    (void) pself;
+    before = @call oself::MSG_GEN_VALUE_GET_VALUE();
+    @callsuper();
+    after = @call oself::MSG_GEN_VALUE_GET_VALUE();
+    if (after == before)
+	CheckWrap(oself, FALSE);
+}

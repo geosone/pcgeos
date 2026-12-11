@@ -1,0 +1,333 @@
+/*
+ * prefInitFile.goc -- after prefInitFile.asm: a PrefItemGroup with
+ * PIFF_USE_ITEM_STRINGS or PIFF_USE_ITEM_MONIKERS keeps its selection in
+ * the init file as one string: the strings of the selected items (their
+ * PSII_initFileString, or their monikers), one per line.
+ *
+ * The asm's stack frame (PrefItemGroupStringVars, "inherit"ed by the
+ * routines) is a PrefItemGroupStringVars passed by pointer; its buffer
+ * pointers are pointers into PIGSV_buffer.  The DBCS parts
+ * (PIFF_NUMERIC_MONIKERS) have no C.
+ */
+@include "configInt.goh"
+
+/* what the children callbacks get: the variables and the item group */
+typedef struct {
+    PrefItemGroupStringVars	*SLD_vars;
+} StringListData;
+
+/***********************************************************************
+ *		CheckStringInBuffer
+ ***********************************************************************
+ * TRUE if the string is one of the lines of the buffer (followed by the
+ * null or a CR there).  *len: the string's length, *where: its place in
+ * the buffer.
+ */
+Boolean CheckStringInBuffer(PrefItemGroupStringVars *vars, const TCHAR *str,
+			    word *len, TCHAR **where)
+{
+    word n = (word) strlen(str);
+    TCHAR *p = vars->PIGSV_buffer;
+
+    *len = n;
+    while (*p) {
+	if (strncmp(p, str, n) == 0 &&
+	    (p[n] == 0 || p[n] == C_CTRL_M)) {
+	    if (where)
+		*where = p;
+	    return TRUE;
+	}
+	/* the next line: after the LF */
+	while (*p && *p != C_LF)
+	    p++;
+	if (!*p)
+	    break;
+	p++;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CopyStringToBuffer
+ ***********************************************************************
+ * The string added at the end of the buffer (after a CR/LF unless the
+ * buffer is empty), unless it is there already.  (A string that does not
+ * fit is a fatal error in EC; without EC it is left out, where the asm
+ * ran over the buffer.)
+ */
+static void CopyStringToBuffer(PrefItemGroupStringVars *vars,
+			       const TCHAR *str)
+{
+    word len;
+    TCHAR *p = vars->PIGSV_endPtr;
+    word used, need;
+
+    if (CheckStringInBuffer(vars, str, &len, NULL))
+	return;
+#if ERROR_CHECK
+    ECCheckAsciiString(str);
+#endif
+    used = (word) (p - vars->PIGSV_buffer);
+    need = len + (p != vars->PIGSV_buffer ? 2 : 0);
+    if (used + need >= PREF_ITEM_GROUP_STRING_BUFFER_SIZE) {
+	EC_ERROR(OVERRAN_STRING_ITEM_BUFFER);
+	return;
+    }
+    if (p != vars->PIGSV_buffer) {
+	*p++ = C_CTRL_M;
+	*p++ = C_LF;
+    }
+    strcpy(p, str);
+    /* the end pointer on the null, so the next string overwrites it */
+    vars->PIGSV_endPtr = p + len;
+}
+
+/***********************************************************************
+ *		RemoveStringFromBuffer
+ ***********************************************************************
+ * The string's line taken out of the buffer, with its CR/LF.  (The asm
+ * moved the end pointer back by the string's length only, two bytes
+ * short when the string was not the last line: the next string added
+ * then went behind the null.  Here by the length and the CR/LF.)
+ */
+static void RemoveStringFromBuffer(PrefItemGroupStringVars *vars,
+				   const TCHAR *str)
+{
+    word len;
+    TCHAR *where, *after;
+
+#if ERROR_CHECK
+    ECCheckAsciiString(str);
+#endif
+    if (!CheckStringInBuffer(vars, str, &len, &where))
+	return;
+    after = where + len;
+    if (*after == 0) {
+	/* the last line: cut it with the CR/LF before it */
+	if (where != vars->PIGSV_buffer)
+	    where -= 2;
+	*where = 0;
+	vars->PIGSV_endPtr = where;
+	return;
+    }
+    EC_ERROR_IF(after[0] != C_CTRL_M || after[1] != C_LF,
+		ILLEGAL_CHARS_IN_BUFFER);
+    after += 2;
+    memmove(where, after,
+	    (size_t) (vars->PIGSV_endPtr - after + 1) * sizeof(TCHAR));
+    vars->PIGSV_endPtr -= (after - where);
+}
+
+/***********************************************************************
+ *		CheckIfItemSelected
+ ***********************************************************************
+ * TRUE if the item group has the child selected.
+ */
+static Boolean CheckIfItemSelected(optr parent, optr child)
+{
+    word id = @call child::MSG_GEN_ITEM_GET_IDENTIFIER();
+
+    return @call parent::MSG_GEN_ITEM_GROUP_IS_ITEM_SELECTED(id);
+}
+
+/***********************************************************************
+ *		AddOrRemoveStringBasedOnSelection
+ ***********************************************************************
+ * The child's string in the buffer if it is selected, else out of it.
+ * (The string is copied first: it is in the child's block.)
+ */
+static void AddOrRemoveStringBasedOnSelection(optr parent, optr child,
+					      PrefItemGroupStringVars *vars,
+					      const TCHAR *str)
+{
+    TCHAR copy[PREF_ITEM_GROUP_STRING_BUFFER_SIZE];
+
+    strncpy(copy, str, PREF_ITEM_GROUP_STRING_BUFFER_SIZE - 1);
+    copy[PREF_ITEM_GROUP_STRING_BUFFER_SIZE - 1] = 0;
+    if (CheckIfItemSelected(parent, child))
+	CopyStringToBuffer(vars, copy);
+    else
+	RemoveStringFromBuffer(vars, copy);
+}
+
+/***********************************************************************
+ *		PrefItemGroupSaveStringsCB / PrefItemGroupSaveMonikersCB
+ ***********************************************************************
+ * The child's init file string (a PrefStringItem's), or the text of its
+ * moniker, added or removed.
+ */
+static Boolean PrefItemGroupSaveStringsCB(optr parent, optr child,
+					  void *data)
+{
+    StringListData *d = data;
+    ChunkHandle s =
+	((PrefStringItemInstance *) ObjDerefGen(child))->PSII_initFileString;
+
+    if (s)
+	AddOrRemoveStringBasedOnSelection(parent, child, d->SLD_vars,
+			LMemDeref(ConstructOptr(OptrToHandle(child), s)));
+    return FALSE;
+}
+
+static Boolean PrefItemGroupSaveMonikersCB(optr parent, optr child,
+					   void *data)
+{
+    StringListData *d = data;
+    ChunkHandle m = ((GenInstance *) ObjDerefGen(child))->GI_visMoniker;
+
+    if (m)
+	AddOrRemoveStringBasedOnSelection(parent, child, d->SLD_vars,
+	    (TCHAR *) ((byte *) LMemDeref(ConstructOptr(OptrToHandle(child),
+							m)) + VMWT_text));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PrefItemGroupProcessChildren
+ ***********************************************************************
+ * The callback for each child, the selections counted from 0.
+ */
+static void PrefItemGroupProcessChildren(optr oself,
+					 PrefChildCallback *cb,
+					 PrefItemGroupStringVars *vars)
+{
+    StringListData d;
+
+    vars->PIGSV_numSelections = 0;
+    d.SLD_vars = vars;
+    (void) PrefProcessChildren(oself, cb, &d);
+}
+
+/***********************************************************************
+ *		StringListSaveOptions
+ ***********************************************************************
+ * The buffer built from the selection (with PIFF_APPEND_TO_KEY from what
+ * the key has already, and with the extra string section) and written
+ * to the init file.
+ */
+void StringListSaveOptions(optr oself, GenOptionsParams *params)
+{
+    PrefItemGroupStringVars vars;
+    PrefInitFileFlags flags =
+	((PrefItemGroupInstance *) ObjDerefPref(oself))->PIGI_initFileFlags;
+    const TCHAR *extra;
+
+    vars.PIGSV_buffer[0] = 0;
+    vars.PIGSV_endPtr = vars.PIGSV_buffer;
+    if (flags & PIFF_APPEND_TO_KEY) {
+	/* what the key has, other strings than ours among them */
+	word n = 0;
+
+	if (!InitFileReadStringBuffer(params->GOP_category, params->GOP_key,
+				      vars.PIGSV_buffer,
+				      sizeof(vars.PIGSV_buffer), &n)) {
+	    EC_ERROR_IF(n >= PREF_ITEM_GROUP_STRING_BUFFER_SIZE,
+			OVERRAN_STRING_ITEM_BUFFER);
+	    vars.PIGSV_endPtr += n;
+	} else {
+	    vars.PIGSV_buffer[0] = 0;
+	}
+    }
+    /* the "extra" string section, if any */
+    extra = ObjVarFindData(oself, ATTR_PREF_ITEM_GROUP_EXTRA_STRING_SECTION);
+    if (extra) {
+	TCHAR copy[PREF_ITEM_GROUP_STRING_BUFFER_SIZE];
+
+	strncpy(copy, extra, PREF_ITEM_GROUP_STRING_BUFFER_SIZE - 1);
+	copy[PREF_ITEM_GROUP_STRING_BUFFER_SIZE - 1] = 0;
+	CopyStringToBuffer(&vars, copy);
+    }
+    PrefItemGroupProcessChildren(oself,
+				 (flags & PIFF_USE_ITEM_STRINGS) ?
+				 PrefItemGroupSaveStringsCB :
+				 PrefItemGroupSaveMonikersCB, &vars);
+    InitFileWriteString(params->GOP_category, params->GOP_key,
+			vars.PIGSV_buffer);
+}
+
+/***********************************************************************
+ *		SelectItem
+ ***********************************************************************
+ * The child's identifier added to the selections.
+ */
+static void SelectItem(optr child, PrefItemGroupStringVars *vars)
+{
+    word id = @call child::MSG_GEN_ITEM_GET_IDENTIFIER();
+
+    if (vars->PIGSV_numSelections >= PREF_ITEM_GROUP_MAX_SELECTIONS) {
+	EC_ERROR(TOO_MANY_SELECTIONS);
+	return;
+    }
+    vars->PIGSV_selections[vars->PIGSV_numSelections++] = id;
+}
+
+/***********************************************************************
+ *		StringListLoadMonikersCB / StringListLoadStringsCB
+ ***********************************************************************
+ * The child selected if its moniker is a line of the buffer / if it
+ * says its string is in the key (MSG_PREF_STRING_ITEM_
+ * CHECK_IF_IN_INIT_FILE_KEY, which subclasses may change).
+ */
+static Boolean StringListLoadMonikersCB(optr parent, optr child, void *data)
+{
+    StringListData *d = data;
+    ChunkHandle m = @call child::MSG_GEN_GET_VIS_MONIKER();
+    word len;
+
+    (void) parent;
+    if (!m)
+	return FALSE;
+    if (CheckStringInBuffer(d->SLD_vars,
+		(TCHAR *) ((byte *) LMemDeref(ConstructOptr(OptrToHandle(child),
+							    m)) + VMWT_text),
+		&len, NULL))
+	SelectItem(child, d->SLD_vars);
+    return FALSE;
+}
+
+static Boolean StringListLoadStringsCB(optr parent, optr child, void *data)
+{
+    StringListData *d = data;
+
+    (void) parent;
+    EC_ERROR_IF(!ObjIsObjectInClass(child, &PrefStringItemClass),
+		CHILD_MUST_BE_PREF_STRING_ITEM);
+    if (@call child::MSG_PREF_STRING_ITEM_CHECK_IF_IN_INIT_FILE_KEY(
+							    d->SLD_vars))
+	SelectItem(child, d->SLD_vars);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		StringListLoadOptions
+ ***********************************************************************
+ * The key read, the items whose strings are in it selected.  An absent
+ * key leaves the selection, unless PIFF_ABSENT_KEY_OVERRIDES_DEFAULTS:
+ * then the children are asked with an empty buffer (with the strings'
+ * callback, as the asm, whatever the flags).
+ */
+void StringListLoadOptions(optr oself, GenOptionsParams *params)
+{
+    PrefItemGroupStringVars vars;
+    PrefInitFileFlags flags;
+    word n;
+    PrefChildCallback *cb;
+
+    vars.PIGSV_endPtr = vars.PIGSV_buffer;
+    flags = ((PrefItemGroupInstance *) ObjDerefPref(oself))->
+							PIGI_initFileFlags;
+    if (InitFileReadStringBuffer(params->GOP_category, params->GOP_key,
+				 vars.PIGSV_buffer,
+				 PREF_ITEM_GROUP_STRING_BUFFER_SIZE, &n)) {
+	vars.PIGSV_buffer[0] = 0;
+	if (!(flags & PIFF_ABSENT_KEY_OVERRIDES_DEFAULTS))
+	    return;
+	cb = StringListLoadStringsCB;
+    } else {
+	cb = (flags & PIFF_USE_ITEM_STRINGS) ? StringListLoadStringsCB :
+					       StringListLoadMonikersCB;
+    }
+    PrefItemGroupProcessChildren(oself, cb, &vars);
+    @call oself::MSG_GEN_ITEM_GROUP_SET_MULTIPLE_SELECTIONS(
+				vars.PIGSV_selections, vars.PIGSV_numSelections);
+}

@@ -111,6 +111,8 @@ endif()
 geos_geode(rtcheck GP rtcheck.gp GOC rtcheck.goc)
 # the ink database of the pen library in a VM file
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
+# the application of library.config: Pref objects, a PrefTimeDateControl
+geos_geode(cfgtest GP cfgtest.gp GOC cfgtest.goc)
 # the flow object between the input manager and two geodes
 geos_geode(uiflow GP uiflow.gp GOC uiflow.goc)
 # the generic classes, built by a specific UI library of the test

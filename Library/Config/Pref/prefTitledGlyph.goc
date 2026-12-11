@@ -1,0 +1,272 @@
+/*
+ * prefTitledGlyph.goc -- after prefTitledGlyph.asm: TitledGlyphClass, a
+ * GenGlyph whose moniker list becomes one gstring moniker of the icon
+ * with its title centered below, and the routines that build such
+ * monikers: ConfigBuildTitledMoniker (from a moniker list) and
+ * ConfigBuildTitledMonikerUsingToken (from the token database).  The
+ * asm's C stubs (CONFIGBUILDTITLEDMONIKER ...) are the same routines,
+ * exported under those names by config32.gp.
+ *
+ * The moniker chunk has the Port32 layout (VisMonikerWithGString, the
+ * gstring at VMWGS_gString); the gstring elements are bytes as in
+ * DOS16 (OpRelMoveTo, OpSetFont, OpDrawText of the asm, written byte by
+ * byte: the C structures of gstring.h are not packed).  PZ_PCGEOS (the
+ * Kanji title font) is off.
+ */
+@include "configInt.goh"
+#include <font.h>
+
+#define TITLE_MAX_LEN			32
+
+#define TITLED_MONIKER_TITLE_FONT	FID_BERKELEY	/* title font */
+#define TITLED_MONIKER_TITLE_SIZE	10		/* 10 point */
+
+#define TITLED_MONIKER_WIDTH		75
+#define TITLED_MONIKER_HEIGHT		53
+#define TITLED_BITMAP_WIDTH		64
+#define TITLED_BITMAP_HEIGHT		40
+#define TITLED_MONIKER_MAX_FONT_SIZE	11
+
+#define TITLED_MONIKER_BITMAP_X_OFFSET	((TITLED_MONIKER_WIDTH - \
+					  TITLED_BITMAP_WIDTH) / 2)
+#define TITLED_MONIKER_BITMAP_Y_OFFSET	2
+
+#define CGA_TITLED_MONIKER_WIDTH	TITLED_MONIKER_WIDTH
+#define CGA_TITLED_MONIKER_HEIGHT	30
+#define CGA_TITLED_BITMAP_WIDTH		TITLED_BITMAP_WIDTH
+#define CGA_TITLED_BITMAP_HEIGHT	18
+
+/* the bytes of the DOS16 gstring elements */
+#define OP_REL_MOVE_TO_SIZE	9	/* opcode, WWFixed x, WWFixed y */
+#define OP_SET_FONT_SIZE	6	/* opcode, WBFixed size, FontID */
+#define OP_DRAW_TEXT_SIZE	7	/* opcode, x, y, length */
+#define TITLED_MONIKER_STRUCT_SIZE (OP_SET_FONT_SIZE + OP_DRAW_TEXT_SIZE)
+
+/* a word little-endian at p (the gstring's byte order) */
+static void
+PutWord(byte *p, word w)
+{
+    p[0] = (byte) w;
+    p[1] = (byte) (w >> 8);
+}
+
+/*
+ * GetTitleInfo: the width of the null-terminated title in the font; if
+ * it is wider than maxWidth it is cut and ended with "..." (in place:
+ * the buffer has room for the ellipsis).  Returns the pixel width; the
+ * length with the null in *length.
+ */
+static word
+GetTitleInfo(char *str, word maxWidth, FontID font, word pointSize,
+	     word *length)
+{
+    GStateHandle gs;
+    word len, width, i, w;
+
+    len = (word) (strlen(str) + 1);		/* with the null */
+    gs = GrCreateState(0);
+    GrSetFont(gs, font, MakeWWFixed(pointSize));
+    width = GrTextWidth(gs, str, 0);		/* the whole string fits? */
+    if ((sword) width > (sword) maxWidth) {
+	/* three dots, then characters until the width is reached */
+	width = (word) (3 * (GrCharWidth(gs, '.') >> 16));
+	i = 0;
+	do {
+	    w = (word) (GrCharWidth(gs, (byte) str[i]) >> 16);
+	    i++;
+	    width += w;
+	    /* (the asm ran on without looking for the end of the string;
+	     * the sum of the widths could stay short of the string's) */
+	} while ((sword) width < (sword) maxWidth && i < len - 1);
+	width -= w;				/* the real width */
+	/* the last character replaced by "..." and the null */
+	str[i - 1] = '.';
+	str[i] = '.';
+	str[i + 1] = '.';
+	str[i + 2] = 0;
+	len = (word) (i + 3);
+    }
+    GrDestroyState(gs);
+    *length = len;
+    return width;
+}
+
+/*
+ * CombineTextAndGraphicsMonikers: the gstring moniker gs (a chunk of a
+ * locked block) gets a move to center the picture and the title below
+ * it, the text of the text moniker (copied first: the block may move).
+ */
+static void
+CombineTextAndGraphicsMonikers(optr gs, const char *text,
+			       DisplayType displayType)
+{
+    char titleStr[TITLE_MAX_LEN + 4];	/* title, null, room for "..." */
+    word textLength, textWidth, size, height;
+    sword textYPos;
+    byte *m, *p;
+
+    /* the text onto the stack, so it can be cut */
+    memset(titleStr, 0, sizeof(titleStr));
+    strncpy(titleStr, text, TITLE_MAX_LEN);
+
+    /*
+     * a GrRelMoveTo at the start of the gstring: the picture moved over
+     * and down (LMemInsertAt zeroes the fractions)
+     */
+    LMemInsertAt(gs, VMWGS_gString, OP_REL_MOVE_TO_SIZE);
+    m = LMemDeref(gs);
+    p = m + VMWGS_gString;
+    p[0] = GR_REL_MOVE_TO;
+    PutWord(p + 3, TITLED_MONIKER_BITMAP_X_OFFSET);	/* x1.WWF_int */
+    PutWord(p + 7, TITLED_MONIKER_BITMAP_Y_OFFSET);	/* y1.WWF_int */
+    ((VisMoniker *) m)->VM_width = TITLED_MONIKER_WIDTH;
+
+    /* the title's width, cut if need be */
+    textWidth = GetTitleInfo(titleStr, TITLED_MONIKER_WIDTH,
+			     TITLED_MONIKER_TITLE_FONT,
+			     TITLED_MONIKER_TITLE_SIZE, &textLength);
+
+    /* room for the text at the end */
+    size = LMemGetChunkSize(gs);
+    LMemReAlloc(gs, (word) (size + textLength + TITLED_MONIKER_STRUCT_SIZE));
+    /* a VisMoniker: not dirty again, it is not saved to state */
+    ObjSetFlags(gs, 0, OCF_DIRTY);
+
+    /*
+     * the old height is where the text goes; the new one is
+     * TITLED_MONIKER_HEIGHT but for DS_TINY with DAR_VERY_SQUISHED (so
+     * the Zoomer can use larger art on its small screen)
+     */
+    m = LMemDeref(gs);
+    textYPos = (sword) ((VisMonikerWithGString *) m)->VMWGS_height;
+    height = TITLED_MONIKER_HEIGHT;
+    if ((displayType & DT_DISP_SIZE) == (DS_TINY << DT_DISP_SIZE_OFFSET) &&
+	(displayType & DT_DISP_ASPECT_RATIO) ==
+	(DAR_VERY_SQUISHED << DT_DISP_ASPECT_RATIO_OFFSET))
+	height = CGA_TITLED_MONIKER_HEIGHT;
+    ((VisMonikerWithGString *) m)->VMWGS_height = height;
+
+    /* over the GR_END_GSTRING of the old gstring */
+    p = m + size - 1;
+#if ERROR_CHECK
+    if (*p != GR_END_GSTRING)
+	FatalError(CONFIG_INVALID_GSTRING);
+#endif
+    /* OpSetFont: the title font and size */
+    p[0] = GR_SET_FONT;
+    p[1] = 0;					/* OSF_size.WBF_frac */
+    PutWord(p + 2, TITLED_MONIKER_TITLE_SIZE);	/* OSF_size.WBF_int */
+    PutWord(p + 4, TITLED_MONIKER_TITLE_FONT);	/* OSF_id */
+    /* "bottom justify" (really center) the text */
+    textYPos -= TITLED_MONIKER_TITLE_SIZE - TITLED_MONIKER_MAX_FONT_SIZE;
+    p += OP_SET_FONT_SIZE;
+    /* OpDrawText: centered, its length with the null (as the asm) */
+    p[0] = GR_DRAW_TEXT;
+    PutWord(p + 1, (word) (TITLED_MONIKER_WIDTH - textWidth) >> 1);
+    PutWord(p + 3, (word) textYPos);
+    PutWord(p + 5, textLength);
+    p += OP_DRAW_TEXT_SIZE;
+    memcpy(p, titleStr, textLength);
+    p[textLength] = GR_END_GSTRING;
+}
+
+/*
+ * ConfigBuildTitledMoniker: a moniker list (not a list: nothing) replaced
+ * by its icon moniker with the text of its text moniker as the title
+ */
+void _pascal
+ConfigBuildTitledMoniker(optr monikerList)
+{
+    MemHandle mh = OptrToHandle(monikerList);
+    MemHandle th;
+    DisplayType displayType;
+    optr textMoniker, picture;
+    const VisMoniker *vm;
+
+    (void) ObjLockObjBlock(mh);			/* as the C stub */
+    vm = LMemDeref(monikerList);
+    if (!(vm->VM_type & VMT_MONIKER_LIST)) {
+	MemUnlock(mh);
+	return;
+    }
+    displayType = (DisplayType) (UserGetDisplayType() >> 8);
+    textMoniker = VisFindMoniker(monikerList,
+				 VMS_TEXT << VMSF_STYLE_OFFSET, mh,
+				 displayType);
+    /* the picture moniker replaces the list */
+    picture = VisFindMoniker(monikerList,
+			     VMSF_REPLACE_LIST | VMSF_GSTRING |
+			     (VMS_ICON << VMSF_STYLE_OFFSET), mh,
+			     displayType);
+    /* (the asm went on without a text or a picture moniker) */
+    if (textMoniker && picture) {
+	th = OptrToHandle(textMoniker);
+	(void) ObjLockObjBlock(th);
+	CombineTextAndGraphicsMonikers(picture,
+				       (const char *) LMemDeref(textMoniker) +
+				       VMWT_text, displayType);
+	MemUnlock(th);
+    }
+    MemUnlock(mh);
+}
+
+/*
+ * ConfigBuildTitledMonikerUsingToken: a titled moniker of a token of the
+ * token database: its icon moniker copied into destBlock with the text
+ * of its text moniker as the title.  Returns the new chunk, 0 if the
+ * token is not in the database.
+ */
+ChunkHandle _pascal
+ConfigBuildTitledMonikerUsingToken(GeodeToken *token, MemHandle destBlock)
+{
+    DisplayType displayType;
+    dword chars;
+    ManufacturerID manuf;
+    word size;
+    ChunkHandle gsChunk = 0;
+    TokenMonikerInfo tmi;
+    void *textMoniker;
+
+    chars = TOKEN_CHARS(token->GT_chars[0], token->GT_chars[1],
+			token->GT_chars[2], token->GT_chars[3]);
+    manuf = token->GT_manufID;
+    (void) ObjLockObjBlock(destBlock);		/* as the C stub */
+    displayType = (DisplayType) (UserGetDisplayType() >> 8);
+    /* the picture moniker, copied into the block */
+    if (!TokenLoadMonikerChunk(chars, manuf, displayType,
+			       (VMS_ICON << VMSF_STYLE_OFFSET) |
+			       VMSF_COPY_CHUNK | VMSF_GSTRING,
+			       destBlock, &size, &gsChunk)) {
+	MemUnlock(destBlock);
+	return 0;
+    }
+    /* the text moniker, locked */
+    if (!TokenLookupMoniker(chars, manuf, displayType,
+			    VMS_TEXT << VMSF_STYLE_OFFSET, &tmi)) {
+	/* (the asm returned "not found" and left the picture chunk) */
+	MemUnlock(destBlock);
+	return 0;
+    }
+    textMoniker = TokenLockTokenMoniker(tmi);
+    CombineTextAndGraphicsMonikers(ConstructOptr(destBlock, gsChunk),
+				   (const char *) textMoniker + VMWT_text,
+				   displayType);
+    TokenUnlockTokenMoniker(textMoniker);
+    MemUnlock(destBlock);
+    return gsChunk;
+}
+
+/*
+ * TitledGlyphSpecBuild: the moniker made a titled one before the glyph
+ * is built
+ */
+@extern method TitledGlyphClass, MSG_SPEC_BUILD
+{
+    ChunkHandle mon = ((GenInstance *) ObjDerefGen(oself))->GI_visMoniker;
+
+    (void) pself;
+    /* (the asm took chunk 0 too) */
+    if (mon)
+	ConfigBuildTitledMoniker(ConstructOptr(OptrToHandle(oself), mon));
+    @callsuper();
+}

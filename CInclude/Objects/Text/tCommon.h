@@ -618,6 +618,15 @@ typedef WordFlags VisTextDefaultParaAttr;
 #define VTDPA_PARA_MARGIN_OFFSET	4
 #define VTDPA_RIGHT_MARGIN_OFFSET	0
 
+/* a VisTextDefaultParaAttr of its fields, in the order of the asm's record
+ * (uic -g writes a <...> of the record as this) */
+#define GOC_VisTextDefaultParaAttr(j, t, l, p, r) \
+	((VisTextDefaultParaAttr) ((((j) & 0x03) << VTDPA_JUSTIFICATION_OFFSET) | \
+		(((t) & 0x03) << VTDPA_DEFAULT_TABS_OFFSET) | \
+		(((l) & 0x0f) << VTDPA_LEFT_MARGIN_OFFSET) | \
+		(((p) & 0x0f) << VTDPA_PARA_MARGIN_OFFSET) | \
+		(((r) & 0x0f) << VTDPA_RIGHT_MARGIN_OFFSET)))
+
 
 /*
  *	Structure of a ParaAttr

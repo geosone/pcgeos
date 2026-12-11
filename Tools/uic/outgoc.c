@@ -1213,12 +1213,14 @@ EspData(const char *in, int *count, int bytes)
 		    }
 		    StrAdd(&s, ")", 1);
 		} else if ((WordIs(word, wlen, "keyboardshortcut") ||
-			    WordIs(word, wlen, "vistextdefaultcharattr")) &&
+			    WordIs(word, wlen, "vistextdefaultcharattr") ||
+			    WordIs(word, wlen, "vistextdefaultparaattr")) &&
 			   alen > 0) {
 		    /* a record that is a word in C, of fields of several
 		     * widths: GOC_<Type> puts them together
 		     * (GOC_KeyboardShortcut in input.h,
-		     * GOC_VisTextDefaultCharAttr in Objects/Text/tCommon.h) */
+		     * GOC_VisTextDefaultCharAttr and GOC_VisTextDefaultParaAttr in
+		     * Objects/Text/tCommon.h) */
 		    const char *a = args, *e = args + alen;
 
 		    if (a < e && *a == '<') {
@@ -1738,6 +1740,8 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 		(strcmp(field->data.fieldByte.type,
 			"VisTextDefaultCharAttr") == 0 ||
 		 strcmp(field->data.fieldByte.type,
+			"VisTextDefaultParaAttr") == 0 ||
+		 strcmp(field->data.fieldByte.type,
 			"KeyboardShortcut") == 0)) {
 		/* a record that is a word in C (VisText's charAttrRuns
 		 * as ( "VisTextDefaultCharAttr" ) { ... }): GOC_<Type>
@@ -2144,7 +2148,12 @@ OutputClassData(Symbol *class, Symbol *object)
     int		index, count;
 
     if (class->data.symClass.superclass != NullSymbol) {
-	OutputClassData(class->data.symClass.superclass, object);
+	/* a variant class (PrefValue's Pref): the superclass the object
+	 * or its class's "default Pref = GenValue" names, as the asm
+	 * output (PrintClassData) */
+	OutputClassData((class->flags & SYM_CLASS_VARIANT) ?
+			FindVariantSuperclass(class, object) :
+			class->data.symClass.superclass, object);
     }
     if (OutputMappedClassData(class, object)) {
 	return;

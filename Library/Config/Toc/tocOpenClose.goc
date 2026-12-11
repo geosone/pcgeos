@@ -1,0 +1,130 @@
+/*
+ * tocOpenClose.goc -- after tocOpenClose.asm: open, create and close
+ * the TOC file (PRIVDATA/PREF/"GEOS device driver list").
+ *
+ * The asm borrowed 500 bytes of stack for VMOpen
+ * (ThreadBorrowStackSpace); the threads of the port have their own
+ * stacks, so that is not done.
+ */
+@include "configInt.goh"
+
+/* the .ini key that has the file deleted once (PJC 1/23/95) */
+static const char deleteTocFileCategory[] = "pref";
+static const char deleteTocFileKey[] = "forceDeleteTocOnceOnly";
+
+static const ProtocolNumber tocProtocol = {
+    TOC_FILE_MAJOR_PROTOCOL, TOC_FILE_MINOR_PROTOCOL
+};
+
+/*
+ * TocCreateFile: create a new TOC file of the name in the current
+ * directory with its map item and the "disks" and "categories" arrays.
+ * Its handle goes to tocFileHandle.  Returns the handle, 0 on an error.
+ */
+static VMFileHandle TocCreateFile(const char *name)
+{
+    VMFileHandle fh;
+    TocMap tocMap, *map;
+    optr ref;
+
+    fh = VMOpen((char *) name, VMAF_FORCE_READ_WRITE, VMO_CREATE_TRUNCATE,
+		0);
+    if (!fh) {
+	EC_WARNING(CANNOT_CREATE_TOC_FILE);
+	return 0;
+    }
+    /* (TocAllocNameArray needs it, as the asm said) */
+    tocFileHandle = fh;
+    (void) FileSetHandleExtAttributes(fh, FEA_PROTOCOL, &tocProtocol,
+				      sizeof(tocProtocol));
+    tocMap.TM_disks = TocAllocNameArray(TOC_DISK_DATA_SIZE);
+    tocMap.TM_categories = TocAllocChunkArray(sizeof(TocCategoryStruct));
+    /* the map item */
+    DBSetMapUngrouped(fh, TocAllocDBItem(sizeof(TocMap), &ref));
+    map = LMemDeref(ref);
+    *map = tocMap;
+    DBDirty(map);
+    DBUnlock(map);
+    return fh;
+}
+
+/*
+ * TocOpenFile: open the TOC file, creating PRIVDATA/PREF and the file
+ * if they are not there, or recreating the file if the .ini says so
+ * ([pref] forceDeleteTocOnceOnly, deleted after it is read) or if its
+ * major protocol is not TOC_FILE_MAJOR_PROTOCOL.  Returns TRUE (the
+ * carry) on an error: the directory or the file could not be made.
+ */
+Boolean TocOpenFile(void)
+{
+    VMFileHandle fh;
+    Boolean err = TRUE;
+
+    tocFileHandle = 0;
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    if (FileSetCurrentPath(0, tocPath) == 0) {
+	/* the directory is not there: make it (which may fail on a
+	 * read-only file system) */
+	if (FileCreateDir(tocPath) != 0 ||
+	    FileSetCurrentPath(0, tocPath) == 0)
+	    goto done;
+    }
+    fh = VMOpen((char *) tocFileName, VMAF_FORCE_READ_WRITE, VMO_OPEN, 0);
+    if (fh) {
+	Boolean nuke = FALSE;
+	ProtocolNumber pn;
+
+	(void) InitFileReadBoolean(deleteTocFileCategory, deleteTocFileKey,
+				   &nuke);
+	InitFileDeleteEntry(deleteTocFileCategory, deleteTocFileKey);
+	memset(&pn, 0, sizeof(pn));
+	(void) FileGetHandleExtAttributes(fh, FEA_PROTOCOL, &pn, sizeof(pn));
+	if (nuke || pn.PN_major != TOC_FILE_MAJOR_PROTOCOL) {
+	    /* an old file, or one to be deleted: make a new one */
+	    VMClose(fh, TRUE);	/* (FILE_NO_ERRORS) */
+	    (void) FileDelete(tocFileName);
+	    fh = 0;
+	}
+    }
+    if (!fh)
+	fh = TocCreateFile(tocFileName);
+    if (fh) {
+	/* flush it, in case GEOS crashes soon; the library owns it */
+	VMUpdate(fh);
+	tocFileHandle = fh;
+	HandleModifyOwner(fh, GeodeGetCodeProcessHandle());
+	err = FALSE;
+    }
+done:
+    FilePopDir();
+    return err;
+}
+
+/* TocCloseFile: close the TOC file, if it is open */
+void TocCloseFile(void)
+{
+    VMFileHandle fh = tocFileHandle;
+
+    tocFileHandle = 0;
+    if (fh)
+	VMClose(fh, TRUE);	/* (FILE_NO_ERRORS) */
+}
+
+/*
+ * TocCreateNewFile (TOCCREATENEWFILE): close the TOC file and create a
+ * new one in the current directory, which the Toc routines use from
+ * then on (the diskmaker).  Returns TRUE if that worked.
+ */
+Boolean _pascal TocCreateNewFile(void)
+{
+    VMFileHandle fh;
+
+    TocCloseFile();
+    fh = TocCreateFile(tocFileName);
+    if (!fh)
+	return FALSE;
+    VMUpdate(fh);
+    HandleModifyOwner(fh, GeodeGetCodeProcessHandle());
+    return TRUE;
+}

@@ -1,0 +1,452 @@
+/*
+ * prefItemGroup.goc -- after prefItemGroup.asm: PrefItemGroupClass, a
+ * GenItemGroup that remembers its original selection (reset, "has it
+ * changed"), keeps its selection in the init file as strings
+ * (prefInitFile.goc), selects an override item when none is, enables or
+ * disables objects by its selection (ATTR_PREF_ITEM_GROUP_ENABLE) and
+ * shows the selected item's text in a text object.
+ *
+ * PIGI_originalSelection is the selected identifier when one is
+ * selected, else (several) the chunk of the identifiers, in the object's
+ * block.
+ */
+@include "configInt.goh"
+
+#define PIG(o)	((PrefItemGroupInstance *) ObjDerefPref(o))
+
+static void UpdateText(optr oself);
+
+/***********************************************************************
+ *		PrefItemGroupHasStateChanged
+ ***********************************************************************
+ * TRUE if the selections differ from the original ones.  (The asm asked
+ * for as many selections as its frame pointer said; here
+ * PREF_ITEM_GROUP_MAX_SELECTIONS, and only those are compared.)
+ */
+@extern method PrefItemGroupClass, MSG_PREF_HAS_STATE_CHANGED
+{
+    word buffer[PREF_ITEM_GROUP_MAX_SELECTIONS];
+    word n, orig;
+    PrefItemGroupInstance *p;
+
+    (void) pself;
+    n = @call oself::MSG_GEN_ITEM_GROUP_GET_MULTIPLE_SELECTIONS(buffer,
+					    PREF_ITEM_GROUP_MAX_SELECTIONS);
+    p = PIG(oself);
+    orig = p->PIGI_originalNumSelections;
+    if (n != orig)
+	return TRUE;
+    if (orig == 0)
+	return FALSE;
+    if (orig == 1)
+	return p->PIGI_originalSelection != buffer[0];
+    if (n > PREF_ITEM_GROUP_MAX_SELECTIONS)
+	n = PREF_ITEM_GROUP_MAX_SELECTIONS;
+    return memcmp(LMemDeref(ConstructOptr(OptrToHandle(oself),
+					  p->PIGI_originalSelection)),
+		  buffer, n * sizeof(word)) != 0;
+}
+
+/***********************************************************************
+ *		PrefItemGroupReset
+ ***********************************************************************
+ * The original selections back (copied from their chunk first: the item
+ * group may change its block), the text updated.
+ */
+@extern method PrefItemGroupClass, MSG_GEN_RESET
+{
+    word n = pself->PIGI_originalNumSelections;
+
+    if (n == 0) {
+	@call oself::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    } else if (n == 1) {
+	@call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+					pself->PIGI_originalSelection, FALSE);
+    } else {
+	MemHandle mh = MemAlloc(n * sizeof(word), HF_DYNAMIC, HAF_LOCK);
+	word *list = MemDeref(mh);
+
+	memcpy(list, LMemDeref(ConstructOptr(OptrToHandle(oself),
+					     pself->PIGI_originalSelection)),
+	       n * sizeof(word));
+	@call oself::MSG_GEN_ITEM_GROUP_SET_MULTIPLE_SELECTIONS(list, n);
+	MemFree(mh);
+    }
+    UpdateText(oself);
+}
+
+/***********************************************************************
+ *		PrefItemGroupGenLoadOptions
+ ***********************************************************************
+ * The strings or monikers from the init file (prefInitFile.goc); other
+ * kinds of item groups as GenItemGroup does it.
+ */
+@extern method PrefItemGroupClass, MSG_GEN_LOAD_OPTIONS
+{
+#if ERROR_CHECK
+    ECCheckGenOptionsParams(params);
+#endif
+    if (pself->PIGI_initFileFlags &
+	(PIFF_USE_ITEM_STRINGS | PIFF_USE_ITEM_MONIKERS))
+	StringListLoadOptions(oself, params);
+    else
+	@callsuper();
+}
+
+/***********************************************************************
+ *		SelectOverrideIfNoneSelected
+ ***********************************************************************
+ * The ATTR_PREF_ITEM_GROUP_OVERRIDE item selected if none is.
+ */
+static void SelectOverrideIfNoneSelected(optr oself)
+{
+    word *o = ObjVarFindData(oself, ATTR_PREF_ITEM_GROUP_OVERRIDE);
+    word id;
+
+    if (!o)
+	return;
+    id = *o;
+    if (@call oself::MSG_GEN_ITEM_GROUP_GET_NUM_SELECTIONS() == 0)
+	@call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id, FALSE);
+}
+
+/***********************************************************************
+ *		PrefItemGroupMetaLoadOptions
+ ***********************************************************************
+ * (Suspended with PIFF_SUSPEND_ON_LOAD_OPTIONS) the superclass, the
+ * override, the original state, the status message (not modified), the
+ * text.
+ */
+@extern method PrefItemGroupClass, MSG_META_LOAD_OPTIONS
+{
+    Boolean suspend = (pself->PIGI_initFileFlags &
+		       PIFF_SUSPEND_ON_LOAD_OPTIONS) != 0;
+
+    if (suspend)
+	@call oself::MSG_META_SUSPEND();
+    @callsuper();
+    SelectOverrideIfNoneSelected(oself);
+    @call oself::MSG_PREF_SET_ORIGINAL_STATE();
+    @call oself::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+    UpdateText(oself);
+    if (PIG(oself)->PIGI_initFileFlags & PIFF_SUSPEND_ON_LOAD_OPTIONS)
+	@call oself::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		PrefItemGroupSetOriginalState
+ ***********************************************************************
+ * The present selections as the original ones: GIGS_NONE, the one
+ * identifier, or a chunk of them.  (The asm left the chunk of a former
+ * multiple selection in the block; it is freed here.)
+ */
+@extern method PrefItemGroupClass, MSG_PREF_SET_ORIGINAL_STATE
+{
+    word n = @call oself::MSG_GEN_ITEM_GROUP_GET_NUM_SELECTIONS();
+    word orig = GIGS_NONE;
+    PrefItemGroupInstance *p = PIG(oself);
+
+    if (p->PIGI_originalNumSelections > 1 && p->PIGI_originalSelection) {
+	LMemFree(ConstructOptr(OptrToHandle(oself),
+			       p->PIGI_originalSelection));
+	p = PIG(oself);
+	p->PIGI_originalNumSelections = 0;
+	p->PIGI_originalSelection = GIGS_NONE;
+    }
+    (void) pself;
+    if (n == 1) {
+	orig = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    } else if (n > 1) {
+	ChunkHandle c = LMemAlloc(OptrToHandle(oself), n * sizeof(word));
+	MemHandle mh = MemAlloc(n * sizeof(word), HF_DYNAMIC, HAF_LOCK);
+	word *list = MemDeref(mh);
+
+	(void) @call oself::MSG_GEN_ITEM_GROUP_GET_MULTIPLE_SELECTIONS(list,
+									n);
+	memcpy(LMemDeref(ConstructOptr(OptrToHandle(oself), c)), list,
+	       n * sizeof(word));
+	MemFree(mh);
+	orig = c;
+    }
+    p = PIG(oself);
+    p->PIGI_originalNumSelections = n;
+    p->PIGI_originalSelection = orig;
+}
+
+/***********************************************************************
+ *		PrefItemGroupOverride
+ ***********************************************************************
+ * With ATTR_PREF_ITEM_GROUP_OVERRIDE: selecting the override item
+ * deselects all others, selecting another deselects the override item,
+ * and a deselection leaves at least the override item selected.
+ */
+static void PrefItemGroupOverride(optr oself, word override,
+				  word identifier, Boolean state)
+{
+    if (!state) {
+	SelectOverrideIfNoneSelected(oself);
+    } else if (override == identifier) {
+	@call oself::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+	SelectOverrideIfNoneSelected(oself);
+    } else {
+	/* comes back here, harmlessly */
+	@call oself::MSG_GEN_ITEM_GROUP_SET_ITEM_STATE(override, FALSE);
+    }
+}
+
+/***********************************************************************
+ *		PrefItemGroupSetItemState
+ ***********************************************************************/
+@extern method PrefItemGroupClass, MSG_GEN_ITEM_GROUP_SET_ITEM_STATE
+{
+    word *o;
+
+    (void) pself;
+    @callsuper();
+    o = ObjVarFindData(oself, ATTR_PREF_ITEM_GROUP_OVERRIDE);
+    if (o)
+	PrefItemGroupOverride(oself, *o, identifier, state);
+}
+
+/***********************************************************************
+ *		EnableOrDisableObjects / UpdateTextCommon
+ ***********************************************************************
+ * The vardata handlers of PrefItemGroupScanVarData:
+ * ATTR_PREF_ITEM_GROUP_ENABLE (the object enabled or disabled by the
+ * selection of its item, or by none being selected) and
+ * ATTR_PREF_ITEM_GROUP_STATUS_TEXT (the text object updated).
+ */
+static void EnableOrDisableObjects(MemHandle mh, ChunkHandle chnk,
+				   VarDataEntry *extra, word dataType,
+				   void *handlerData)
+{
+    optr oself = ConstructOptr(mh, chnk);
+    PrefEnableData e = *(PrefEnableData *) extra;
+    Boolean enable;
+
+    (void) dataType;
+    (void) handlerData;
+    if (e.PED_flags & PEF_DISABLE_IF_NONE) {
+	enable = @call oself::MSG_GEN_ITEM_GROUP_GET_NUM_SELECTIONS() != 0;
+    } else {
+	enable = @call oself::MSG_GEN_ITEM_GROUP_IS_ITEM_SELECTED(
+							e.PED_item) != 0;
+	if (e.PED_flags & PEF_DISABLE_IF_SELECTED)
+	    enable = !enable;
+    }
+    if (enable)
+	@call ConstructOptr(mh, e.PED_lptr)::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call ConstructOptr(mh, e.PED_lptr)::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+static void UpdateTextCommon(optr oself, ChunkHandle text)
+{
+    if (PIG(oself)->PIGI_suspendCount)
+	return;
+    @call oself::MSG_PREF_ITEM_GROUP_UPDATE_TEXT(text);
+}
+
+static void UpdateTextHandler(MemHandle mh, ChunkHandle chnk,
+			      VarDataEntry *extra, word dataType,
+			      void *handlerData)
+{
+    (void) dataType;
+    (void) handlerData;
+    UpdateTextCommon(ConstructOptr(mh, chnk), *(ChunkHandle *) extra);
+}
+
+static VarDataCHandler prefItemGroupVarDataHandlers[] = {
+    { ATTR_PREF_ITEM_GROUP_ENABLE, EnableOrDisableObjects },
+    { ATTR_PREF_ITEM_GROUP_STATUS_TEXT, UpdateTextHandler },
+};
+
+/***********************************************************************
+ *		PrefItemGroupSendStatusMsg
+ ***********************************************************************
+ * The superclass, then (unless suspended) the enable and status text
+ * vardata acted on (PrefItemGroupScanVarData).
+ */
+@extern method PrefItemGroupClass, MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG
+{
+    (void) pself;
+    @callsuper();
+    if (PIG(oself)->PIGI_suspendCount)
+	return;
+    ObjVarScanData(oself, sizeof(prefItemGroupVarDataHandlers) /
+		   sizeof(prefItemGroupVarDataHandlers[0]),
+		   prefItemGroupVarDataHandlers, NULL);
+}
+
+/***********************************************************************
+ *		PrefItemGroupSaveOptions
+ ***********************************************************************
+ * The strings or monikers to the init file (prefInitFile.goc); other
+ * kinds of item groups as GenItemGroup does it.
+ */
+@extern method PrefItemGroupClass, MSG_GEN_SAVE_OPTIONS
+{
+#if ERROR_CHECK
+    ECCheckGenOptionsParams(params);
+#endif
+    if (pself->PIGI_initFileFlags &
+	(PIFF_USE_ITEM_STRINGS | PIFF_USE_ITEM_MONIKERS))
+	StringListSaveOptions(oself, params);
+    else
+	@callsuper();
+}
+
+/***********************************************************************
+ *		PrefItemGroupSetOriginalSelection
+ ***********************************************************************
+ * One original selection, and the item group set to it.  (A chunk of a
+ * former multiple selection is freed, as in
+ * MSG_PREF_SET_ORIGINAL_STATE.)
+ */
+@extern method PrefItemGroupClass, MSG_PREF_ITEM_GROUP_SET_ORIGINAL_SELECTION
+{
+    if (pself->PIGI_originalNumSelections > 1 &&
+	pself->PIGI_originalSelection) {
+	LMemFree(ConstructOptr(OptrToHandle(oself),
+			       pself->PIGI_originalSelection));
+	pself = PIG(oself);
+    }
+    pself->PIGI_originalSelection = selection;
+    pself->PIGI_originalNumSelections = 1;
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(selection, FALSE);
+}
+
+/***********************************************************************
+ *		PrefItemGroupApply
+ ***********************************************************************
+ * Nothing while suspended; else the text, then the superclass.
+ */
+@extern method PrefItemGroupClass, MSG_GEN_APPLY
+{
+    if (pself->PIGI_suspendCount)
+	return;
+    UpdateText(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		UpdateText
+ ***********************************************************************
+ * The ATTR_PREF_ITEM_GROUP_TEXT_DISPLAY text object updated.
+ */
+static void UpdateText(optr oself)
+{
+    ChunkHandle *t = ObjVarFindData(oself, ATTR_PREF_ITEM_GROUP_TEXT_DISPLAY);
+
+    if (t)
+	UpdateTextCommon(oself, *t);
+}
+
+/***********************************************************************
+ *		PrefItemGroupUpdateText
+ ***********************************************************************
+ * The text object (a chunk of this block) set to the selected item's
+ * text, and its status message sent.
+ */
+@extern method PrefItemGroupClass, MSG_PREF_ITEM_GROUP_UPDATE_TEXT
+{
+    TCHAR textBuf[MAX_TEXT_BUFFER_SIZE];
+    optr text = ConstructOptr(OptrToHandle(oself), textObject);
+
+    (void) pself;
+    textBuf[0] = 0;
+    (void) @call oself::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(textBuf,
+							MAX_TEXT_BUFFER_SIZE);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(textBuf, 0);
+    @call text::MSG_GEN_TEXT_SEND_STATUS_MSG(FALSE);
+}
+
+/***********************************************************************
+ *		PrefItemGroupGetSelectedItemText
+ ***********************************************************************
+ * The selected item's moniker text into the buffer; its length, 0 if
+ * none is selected.
+ */
+@extern method PrefItemGroupClass, MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT
+{
+    word sel;
+
+    (void) pself;
+    sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE)
+	return 0;
+    return @call oself::MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER(buffer, bufSize,
+							     sel);
+}
+
+/***********************************************************************
+ *		PrefItemGroupInit
+ ***********************************************************************
+ * The superclass, then MSG_PREF_INIT to the Pref children, unless this
+ * is a dynamic list.
+ */
+@extern method PrefItemGroupClass, MSG_PREF_INIT
+{
+    PrefSendData d;
+
+    (void) pself;
+    @callsuper();
+    if (ObjIsObjectInClass(oself, &PrefDynamicListClass))
+	return;
+    d.PSD_msg = MSG_PREF_INIT;
+    d.PSD_features = features;
+    d.PSD_level = level;
+    (void) PrefProcessChildren(oself, PrefSendToPrefClassCB, &d);
+}
+
+/***********************************************************************
+ *		PrefItemGroupGetItemMoniker
+ ***********************************************************************
+ * The text of the item's moniker (with its null) into the buffer if it
+ * fits; the number of characters copied, 0 if not (or no such item).
+ */
+@extern method PrefItemGroupClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER
+{
+    optr item;
+    ChunkHandle m;
+    word n;
+    byte *mk;
+
+    (void) pself;
+    item = @call oself::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(identifier);
+    if (!item)
+	return 0;
+    (void) ObjLockObjBlock(OptrToHandle(item));
+    m = @call item::MSG_GEN_GET_VIS_MONIKER();
+    n = 0;
+    if (m) {
+	optr mo = ConstructOptr(OptrToHandle(item), m);
+
+	mk = LMemDeref(mo);
+	n = (word) ((LMemGetChunkSize(mo) - VMWT_text) / sizeof(TCHAR));
+	if (n <= bufSize)
+	    memcpy(buffer, mk + VMWT_text, n * sizeof(TCHAR));
+	else
+	    n = 0;
+    }
+    MemUnlock(OptrToHandle(item));
+    return n;
+}
+
+/***********************************************************************
+ *		PrefItemGroupSuspend / PrefItemGroupUnSuspend
+ ***********************************************************************/
+@extern method PrefItemGroupClass, MSG_META_SUSPEND
+{
+    pself->PIGI_suspendCount++;
+    EC_ERROR_IF(pself->PIGI_suspendCount == 0, INVALID_SUSPEND_COUNT);
+    @callsuper();
+}
+
+@extern method PrefItemGroupClass, MSG_META_UNSUSPEND
+{
+    pself->PIGI_suspendCount--;
+    EC_ERROR_IF(pself->PIGI_suspendCount == (byte) -1,
+		INVALID_SUSPEND_COUNT);
+    @callsuper();
+}
