@@ -37,7 +37,8 @@
  * from WinValWinStruct), recalculated when one changes.
  *
  * GrGetPathRegion and GrGetClipRegion return the region in device
- * coordinates with its bounds first (NULL if empty or no window);
+ * coordinates with its bounds first (NULL if empty; without a window
+ * in the GState's own coordinates, as the asm);
  * GrTestPointInPath tests a document point against it.  GrGetPath
  * returns a path as a graphics string.  GrSetStrokePath and
  * GrGetPathPoints do nothing, as in the asm.
@@ -1236,19 +1237,44 @@ void GrClipMask(GStateHandle gh, WindowHandle wh, ChunkHandle mask)
  * Asking about paths
  * ------------------------------------------------------------------- */
 
+/* NoWindow: a stand-in for the window of a GState without one, so
+ * that its paths come out in the GState's own coordinates as the asm's
+ * did (PathBuildRegionSlow used the GState's matrix alone): the whole
+ * coordinate space, no transformation of its own.  GrComposeMatrix
+ * adds the window's position to the matrix, so the window's matrix
+ * takes it off again. */
+static void NoWindow(GrDraw *d, Window *w)
+{
+    memset(w, 0, sizeof(*w));
+    w->W_winRect.R_left = w->W_winRect.R_top = (sword) MIN_COORD;
+    w->W_winRect.R_right = w->W_winRect.R_bottom = (sword) MAX_COORD;
+    w->W_maskRect = w->W_winRect;
+    w->W_TMatrix.TM_11.WWF_int = 1;
+    w->W_TMatrix.TM_22.WWF_int = 1;
+    GrSetDWF(&w->W_TMatrix.TM_31, -(int64_t) (sword) MIN_COORD * 65536);
+    GrSetDWF(&w->W_TMatrix.TM_32, -(int64_t) (sword) MIN_COORD * 65536);
+    w->W_TMatrix.TM_flags = TF_TRANSLATED;
+    GrComposeMatrix(d->GD_gstate, d->GD_gs, w);
+    d->GD_w = w;
+}
+
 /* the region (rows, device coordinates, C heap) of a path of the
- * GState through its window; NULL: no path, no window or empty */
+ * GState through its window, or in the GState's own coordinates
+ * without one (NoWindow); NULL: no path or empty */
 static word *DevRegion(GStateHandle gstate, GetPathType ptype,
 		       RegionFillRule rule, GrDraw *d)
 {
     PathWalk w;
     PathSaved saved;
+    Window none;
     byte *path;
     word size, *reg = NULL;
 
     if (!(path = CopyPath(gstate, ptype, &size)))
 	return NULL;
-    if (d->GD_w && !(d->GD_gs->GS_pathFlags & (PF_FILL | PF_STROKE))) {
+    if (!d->GD_w)
+	NoWindow(d, &none);
+    if (!(d->GD_gs->GS_pathFlags & (PF_FILL | PF_STROKE))) {
 	memset(&w, 0, sizeof(w));
 	w.PW_d = d;
 	Save(d, &saved, PF_FILL);
@@ -1257,6 +1283,8 @@ static word *DevRegion(GStateHandle gstate, GetPathType ptype,
 	FreeSubs(&w);
 	free(w.PW_subs);
     }
+    if (d->GD_w == &none)
+	d->GD_w = NULL;
     free(path);
     if (reg && *reg == EOREGREC) {
 	free(reg);
@@ -1329,9 +1357,12 @@ Boolean GrTestPointInPath(GStateHandle gstate, word xPos, word yPos,
     word *reg;
     sword x, y;
     Rectangle b;
+    Window none;
     Boolean in = FALSE;
 
     GrEnterGraphics(gstate, &d);
+    if (!d.GD_w)				/* the GState's own coordinates */
+	NoWindow(&d, &none);
     reg = DevRegion(gstate, GPT_CURRENT, rule, &d);
     if (reg && GrTransDev(&d, (sword) xPos, (sword) yPos, &x, &y))
 	in = GrTestPointInReg((const Region *) reg, (word) x, (word) y, &b);

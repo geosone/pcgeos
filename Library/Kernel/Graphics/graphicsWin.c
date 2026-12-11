@@ -266,9 +266,35 @@ Boolean GrGetMaskBoundsDWord(GStateHandle gstate, RectDWord *bounds)
     Boolean ok = TRUE;
 
     GrEnterGraphics(gstate, &d);
-    if (!d.GD_w) {				/* no clip paths yet */
-	bounds->RD_left = bounds->RD_top = (sdword) 0x80000000UL;
-	bounds->RD_right = bounds->RD_bottom = 0x7fffffffL;
+    if (!d.GD_w) {
+	/* the asm's bogusWindow: the bounds of the window clip path
+	 * and the clip path intersected, the one there is alone, the
+	 * whole space without either; FALSE when they do not meet */
+	RectDWord win;
+	Boolean noWin, noClip;
+
+	GrExitGraphics(&d);
+	noWin = GrGetPathBoundsDWord(gstate, GPT_WIN_CLIP, &win);
+	noClip = GrGetPathBoundsDWord(gstate, GPT_CLIP, bounds);
+	if (noClip && noWin) {
+	    bounds->RD_left = bounds->RD_top = (sdword) 0x80000000UL;
+	    bounds->RD_right = bounds->RD_bottom = 0x7fffffffL;
+	} else if (noClip)
+	    *bounds = win;
+	else if (!noWin) {
+	    if (win.RD_left > bounds->RD_left)
+		bounds->RD_left = win.RD_left;
+	    if (win.RD_right < bounds->RD_right)
+		bounds->RD_right = win.RD_right;
+	    if (win.RD_top > bounds->RD_top)
+		bounds->RD_top = win.RD_top;
+	    if (win.RD_bottom < bounds->RD_bottom)
+		bounds->RD_bottom = win.RD_bottom;
+	    if (bounds->RD_left > bounds->RD_right ||
+		bounds->RD_top > bounds->RD_bottom)
+		ok = FALSE;
+	}
+	return ok;
     } else if (d.GD_w->W_grFlags & WGF_MASK_NULL)
 	ok = FALSE;
     else

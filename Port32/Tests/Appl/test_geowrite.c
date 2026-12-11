@@ -496,6 +496,22 @@ int main(int argc, char **argv)
     POLL(13, V(0) == 1);
     printf("pages %u, saved %u, attrs %#x\n", V(0), V(1), V(2));
     CHECK(V(0) == 1 && V(1) && !(V(2) & 0x0200));	/* GDA_DIRTY */
+    /* 28-30. text wrap around a rectangle at the top left */
+    step(28);
+    printf("wrap: lines %u, rectangle %u\n", V(0), V(1));
+    CHECK(V(1) && V(0) >= 3);
+    {
+	word plain = V(0);
+
+	POLL(29, V(0) > plain + 1);
+	printf("wrapped: lines %u (were %u)\n", V(0), plain);
+	CHECK(V(0) > plain + 1);
+    }
+    Shot(29);
+    step(30);
+    printf("unwrapped: lines %u, saved %u, attrs %#x\n", V(0), V(1),
+	   V(2));
+    CHECK(V(0) == 1 && V(1) && !(V(2) & 0x0200));
     /* 21-24. print: File > Print, the dialog, to a file in DOCUMENT */
     step(21);
     POLL(22, V(0));

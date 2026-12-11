@@ -2095,6 +2095,46 @@ int main(int argc, char **argv)
 	    }
 	}
 
+	/* a GState without a window (GeoWrite's wrap regions, print
+	 * gstrings): the path region in its own coordinates, the mask
+	 * bounds those of its clip paths */
+	{
+	    GStateHandle n = GrCreateState(0);
+	    MemHandle rh;
+	    RectDWord md;
+	    word *rp;
+
+	    CHECK(GrGetMaskBoundsDWord(n, &md) &&
+		  md.RD_left == (sdword) 0x80000000UL &&
+		  md.RD_bottom == 0x7fffffffL);
+	    GrSetClipRect(n, PCT_REPLACE, 5, 6, 200, 300);
+	    CHECK(GrGetMaskBoundsDWord(n, &md) && md.RD_left == 5 &&
+		  md.RD_top == 6 && md.RD_right == 200 &&
+		  md.RD_bottom == 300);
+	    GrSetWinClipRect(n, PCT_REPLACE, 100, 0, 400, 50);
+	    CHECK(GrGetMaskBoundsDWord(n, &md) && md.RD_left == 100 &&
+		  md.RD_top == 6 && md.RD_right == 200 &&
+		  md.RD_bottom == 50);
+	    GrSetWinClipRect(n, PCT_REPLACE, 300, 0, 400, 50);
+	    CHECK(!GrGetMaskBoundsDWord(n, &md));
+
+	    GrApplyTranslation(n, 5L << 16, 0);
+	    GrBeginPath(n, PCT_REPLACE);
+	    GrFillRect(n, 10, 20, 40, 60);
+	    GrEndPath(n);
+	    rh = GrGetPathRegion(n, WINDING);
+	    CHECK(rh != 0);
+	    if (rh) {
+		rp = MemLock(rh);
+		CHECK(rp[0] == 15 && rp[1] == 20 && rp[2] >= 43 &&
+		      rp[2] <= 45 && rp[3] >= 58 && rp[3] <= 60);
+		MemFree(rh);
+	    }
+	    CHECK(GrTestPointInPath(n, 12, 30, WINDING) &&
+		  !GrTestPointInPath(n, 50, 30, WINDING));
+	    GrDestroyState(n);
+	}
+
 	SetCol(g, WHITE);
 	GrFillRect(g, 0, 0, 80, 80);
 	GrBeginPath(g, PCT_REPLACE);

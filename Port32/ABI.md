@@ -7953,8 +7953,11 @@ the modules of the asm; what is there:
   its own spatial position. Condensed mode stacks the regions by their
   size; galley and draft mode stack them by their calculated height and
   `VLTI_regionSpacing`. In the draft modes the regions are
-  `VLTI_draftRegionSize`. The calculation (`Text/textCalcObject.goc`)
-  fills the regions one after another. A line that does not fit below
+  `VLTI_draftRegionSize`. A region may have a path (`VLTRAE_region`, a
+  DB item: its rectangle, then the region relative to that rectangle's
+  top); a line is as wide as the path beside it (GeoWrite's text wrap,
+  13by), not in the draft modes. The calculation
+  (`Text/textCalcObject.goc`) fills the regions one after another. A line that does not fit below
   the lines before it starts the next region, and so does a paragraph
   with `VTPAA_COLUMN_BREAK_BEFORE`. The lines that are to stay with it
   go along, as in the asm's `HandleGroupedLines`: the last lines of a
@@ -11990,17 +11993,28 @@ the .def files, `writeProto.goh` the routines shared between files
   linked views follow a scroll (13 CView). ssmeta (merge) and compress
   (help files) are loaded by host name and called by entry number, as
   convert (13bx).
-- **Open**: `GrGetPathRegion` of a gstate without a window is empty in
-  Port32, so text does not wrap around graphics yet;
-  `GrGetMaskBoundsDWord` of a window-less gstate is the whole space,
-  so a print draws every section's master pages (clipped).
+- **Text wrap** (graphics with a wrap type): GeoWrite makes each
+  article region's path from what the body draws (a window-less gstate:
+  `GrGetPathRegion` now works in the gstate's own coordinates, as the
+  asm, through a stand-in window; `GrGetMaskBoundsDWord` without a
+  window is the bounds of the clip paths) and tells the text
+  (`MSG_VIS_LARGE_TEXT_REGION_CHANGED`, now in C with
+  `MSG_VIS_TEXT_INVALIDATE_RANGE`). The text library uses the path
+  (`VLTRAE_region`, 13z): `LargeRegionLeftRight` scans its swaths for
+  each line (y and height), `TA_GetParaAttrForLine` keeps the margins
+  inside them, `T_EnsureCorrectParaAttr` fetches them for every line
+  of such a region and the height callback again when a line grows;
+  the true height and the page-mode top are the path rectangle's, a
+  point is tested against the path, and the area below the last line
+  is cleared a swath at a time.
 - **Test**: `app.geowrite` (`Port32/Tests/Appl/test_geowrite.c`,
   driver `Geode/gwtest.goc`): GeoWrite up with the New/Open dialog, a
   new document, the File menu, text replaced and typed through the
   keyboard, the ruler following the view with its zero on the margin,
   saved, closed and opened again, 90 lines making a second page and
-  region, printed to PostScript through the print dialog (the text in
-  the file), a converted GeoWorks 1.2 document (`RESUME#1.000` of
+  region, a rectangle with "wrap around" over the top left that the
+  text flows beside (more lines, fewer again once it is gone), printed
+  to PostScript through the print dialog (the text in the file), a converted GeoWorks 1.2 document (`RESUME#1.000` of
   `$GEOS12_DOCS`, skipped when absent) opened with its text, quit.
   `GEOWRITE_SHOT` / `GEOWRITE_SHOT_AT` take screenshots. Not yet
   compared with the 16-bit GeoWrite (the reference run stopped with

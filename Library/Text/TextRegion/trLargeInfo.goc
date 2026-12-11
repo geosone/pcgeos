@@ -18,10 +18,17 @@
  * (VLTDM_CONDENSED), VLTI_regionSpacing between them; the draft modes
  * make them VLTI_draftRegionSize.
  *
+ * A region may have a path (VLTRAE_region, a DB item of the object's
+ * file: its bounding rectangle, then the region relative to that
+ * rectangle's top, which is where its lines start): the text wraps
+ * around what is not in it (GeoWrite's graphics).  Its lines are as
+ * wide as the region is beside them (LargeRegionLeftRight), its height
+ * is the rectangle's, in page mode the lines start at the rectangle's
+ * top, a point is in it if it is in the path.  Not in the draft modes.
+ *
  * Port32 (Port32/ABI.md section 13z): no caching of the scans
- * (VLTA_CACHE_REGION_CALCS); the regions are rectangles (a region's
- * path in VLTRAE_region is not used yet); not yet regions in a huge
- * array (VLTA_REGIONS_IN_HUGE_ARRAY).
+ * (VLTA_CACHE_REGION_CALCS); not yet regions in a huge array
+ * (VLTA_REGIONS_IN_HUGE_ARRAY).
  */
 @include "textInt.goh"
 #include <chunkarr.h>
@@ -60,12 +67,63 @@ static word Ceil(WBFixed w)
     return (word) (w.WBF_int + (w.WBF_frac ? 1 : 0));
 }
 
+/* GetFillRegion: the region's path (a DB item), 0 if it has none or in
+ * a draft mode */
+DBGroupAndItem LargeRegionPath(optr o, word region)
+{
+    DBGroupAndItem item;
+
+    if (Draft(o))
+	return 0;
+    item = LargeRegionPtr(o, region)->VLTRAE_region;
+    return (item >> 16) ? item : 0;
+}
+
+/* DBLockToDSSI: the path's bounding rectangle, the region after it
+ * (DBUnlock the rectangle) */
+Rectangle *LargeRegionLockPath(optr o, DBGroupAndItem item)
+{
+    return DBLockUngrouped(T_GetVMFile(o), item);
+}
+
+/* the height of a path's rectangle */
+static word PathHeight(optr o, DBGroupAndItem item)
+{
+    Rectangle *r = LargeRegionLockPath(o, item);
+    word h = (word) (r->R_bottom - r->R_top);
+
+    DBUnlock(r);
+    return h;
+}
+
+/* the top of a path's rectangle */
+static sword PathTop(optr o, DBGroupAndItem item)
+{
+    Rectangle *r = LargeRegionLockPath(o, item);
+    sword t = r->R_top;
+
+    DBUnlock(r);
+    return t;
+}
+
+/* addCondensed: a region's height in condensed mode, its path's
+ * rectangle's if it has one */
+static word CondensedHeight(optr o, const VisLargeTextRegionArrayElement *e)
+{
+    DBGroupAndItem item = e->VLTRAE_region;
+
+    if (item >> 16)
+	return PathHeight(o, item);
+    return e->VLTRAE_size.XYS_height;
+}
+
 /* LargeRegionGetRegionTopLeft */
 void LargeRegionGetRegionTopLeft(optr o, word region, PointDWord *p)
 {
     VisLargeTextInstance *t = VLT(o);
     VisLargeTextDisplayModes mode = t->VLTI_displayMode;
     word spacing = t->VLTI_regionSpacing, i;
+    DBGroupAndItem item;
 
     p->PD_x = 0;
     p->PD_y = 0;
@@ -73,13 +131,16 @@ void LargeRegionGetRegionTopLeft(optr o, word region, PointDWord *p)
 	const VisLargeTextRegionArrayElement *e = LargeRegionPtr(o, region);
 
 	*p = e->VLTRAE_spatialPosition;
+	/* the lines start at the top of the path's rectangle */
+	if ((item = LargeRegionPath(o, region)) != 0)
+	    p->PD_y += PathTop(o, item);
 	return;
     }
     for (i = 0; i < region; i++) {
 	const VisLargeTextRegionArrayElement *e = LargeRegionPtr(o, i);
 
 	/* addCondensed, addGalleyOrDraft */
-	p->PD_y += (mode == VLTDM_CONDENSED ? e->VLTRAE_size.XYS_height
+	p->PD_y += (mode == VLTDM_CONDENSED ? CondensedHeight(o, e)
 					    : Ceil(e->VLTRAE_calcHeight)) +
 		   spacing;
     }
@@ -108,15 +169,65 @@ dword LargeRegionGetCharCount(optr o, word region)
     return LargeRegionPtr(o, region)->VLTRAE_charCount;
 }
 
-/* LargeRegionLeftRight: the region's left and right edge (a rectangle:
- * at every height) */
-void LargeRegionLeftRight(optr o, word region, sword *left, sword *right)
+/*
+ * LargeRegionLeftRight: the region's left and right edge for a line
+ * from y as high as height: without a path 0 and its width; with one
+ * the swath at y narrowed by those the line reaches into, as long as
+ * they overlap it (a swath beside it is a discontinuity the line does
+ * not go into); 0, 0 below the path or beside nothing
+ */
+void LargeRegionLeftRight(optr o, word region, sword y, word height,
+			  sword *left, sword *right)
 {
+    DBGroupAndItem item = LargeRegionPath(o, region);
+    Rectangle *rect;
+    const sword *p;
+    sword bottom, swath, l, r, v;
     word w, h;
 
-    RegionSize(o, region, &w, &h);
-    *left = 0;
-    *right = (sword) w;
+    if (!item) {
+	RegionSize(o, region, &w, &h);
+	*left = 0;
+	*right = (sword) w;
+	return;
+    }
+    rect = LargeRegionLockPath(o, item);
+    p = (const sword *) (rect + 1);
+    bottom = (sword) (y + height);
+    *left = *right = 0;
+    /* the swath at y */
+    for (;;) {
+	v = *p++;
+	if (v > y)
+	    break;
+	if ((word) v == EOREGREC)
+	    goto done;
+	while ((word) *p++ != EOREGREC)
+	    ;
+    }
+    swath = v;
+    if ((word) (l = *p++) == EOREGREC)
+	goto done;
+    r = *p++;
+    /* the ones below it that the line reaches */
+    while (swath <= bottom) {
+	while ((word) *p++ != EOREGREC)
+	    ;
+	if ((word) (v = *p++) == EOREGREC)
+	    break;
+	if (p[0] >= r || p[1] <= l)
+	    break;
+	swath = v;
+	if (p[0] > l)
+	    l = p[0];
+	if (p[1] < r)
+	    r = p[1];
+	p += 2;
+    }
+    *left = l;
+    *right = r;
+done:
+    DBUnlock(rect);
 }
 
 /*
@@ -187,6 +298,31 @@ word LargeRegionFromLine(optr o, dword line)
     return LargeRegionFromLineGetStartLineAndOffset(o, line, NULL, NULL);
 }
 
+/* regionExists: TRUE if a point (relative to the region) is in its path
+ * or it has none; the y relative to the rectangle's top but in
+ * condensed mode (the lines are pushed up to the top there) */
+static Boolean InPath(optr o, word region, VisLargeTextDisplayModes mode,
+		      sdword x, sdword y)
+{
+    DBGroupAndItem item;
+    Rectangle *rect, b;
+    Boolean in;
+
+    if (mode >= VLTDM_DRAFT_WITH_STYLES ||
+	!((item = LargeRegionPtr(o, region)->VLTRAE_region) >> 16))
+	return TRUE;
+    rect = LargeRegionLockPath(o, item);
+    /* (one more each: the routine deals with device coordinates) */
+    x++;
+    y++;
+    if (mode != VLTDM_CONDENSED)
+	y -= rect->R_top;
+    in = GrTestPointInReg((const Region *) (rect + 1), (word) x, (word) y,
+			  &b);
+    DBUnlock(rect);
+    return in;
+}
+
 /*
  * LargeRegionFromPoint: the region at a point of the document, or
  * CA_NULL_ELEMENT; *relX, *relY (if not NULL) the point relative to the
@@ -228,10 +364,9 @@ word LargeRegionFromPoint(optr o, sdword x, sdword y, sword *relX,
 		h = Ceil(LargeRegionPtr(o, i)->VLTRAE_calcHeight);
 	}
 	e = LargeRegionPtr(o, i);
-	/* (Port32: the regions are rectangles, VLTRAE_region is not
-	 * tested with GrTestPointInReg: see the head of the file) */
 	if (sp.PD_x <= x && (sdword) (sp.PD_x + w) >= x &&
-	    sp.PD_y <= y && (sdword) (sp.PD_y + h + spacing) > y) {
+	    sp.PD_y <= y && (sdword) (sp.PD_y + h + spacing) > y &&
+	    InPath(o, i, mode, x - sp.PD_x, y - sp.PD_y)) {
 	    if (e->VLTRAE_flags & VLTRF_EMPTY)
 		return CA_NULL_ELEMENT;
 	    if (relX) {
@@ -273,11 +408,15 @@ WBFixed LargeRegionGetHeight(optr o, word region)
     return LargeRegionPtr(o, region)->VLTRAE_calcHeight;
 }
 
-/* LargeRegionGetTrueHeight: the height of its rectangle */
+/* LargeRegionGetTrueHeight: the height of its rectangle (of its path's
+ * if it has one) */
 word LargeRegionGetTrueHeight(optr o, word region)
 {
+    DBGroupAndItem item = LargeRegionPath(o, region);
     word w, h;
 
+    if (item)
+	return PathHeight(o, item);
     RegionSize(o, region, &w, &h);
     return h;
 }
