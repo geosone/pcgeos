@@ -20,6 +20,9 @@
 # task bar shows "Contacts" there: the reference build predates the task
 # bar's document titles.
 #
+# DXREF_DOC=<file>: that document (one the port wrote) is the original's
+# default document, so its records show in the original.
+#
 # Needs DOSRUN_BASE_IMG (default Local/dosbase.img), ImageMagick.
 set -eu
 top=$(cd "$(dirname "$0")/../.." && pwd)
@@ -34,6 +37,8 @@ rm -rf "$work"
 mkdir -p "$work"
 cp -r "$main/Local/gbuild/localpc/ensemble" "$work/t"
 rm -rf "$work/t/document/"*
+# DXREF_DOC: a document opened as the default one (MY_CONTA.000)
+[ -z "${DXREF_DOC:-}" ] || cp "$DXREF_DOC" "$work/t/document/MY_CONTA.000"
 DOSRUN_QEMU_ACCEL=tcg GEOSRUN_TIMEOUT=${DXREF_WAIT:-60} \
 GEOSRUN_KEEP=$work/run \
 GEOSRUN_VIDEO="VESA Compatible SuperVGA: 640x480 64K-color" \

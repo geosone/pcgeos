@@ -38,6 +38,7 @@ DXTState dxtState;
 
 @class DXTProcessClass, GenProcessClass;
     @message void MSG_DXT_STEP(word step);
+    @message void MSG_DXT_EXPORT_DONE(ImpexTranslationParams *itp = ss:bp);
 @endc
 @classdecl DXTProcessClass, neverSaved;
 
@@ -48,6 +49,18 @@ static GeodeHandle dex;
 #define DX(name) \
     ConstructOptr(GeodeGetGeodeResourceHandle(dex, __goc_xrs_##name), \
 		  __goc_xch_##name)
+
+/* the export: GeoDex's transfer file and its item (the export control's
+ * part), done when GeoDex sent the completion back */
+static VMFileHandle xferFile;
+static VMChain xferChain;
+static Boolean exportDone;
+
+@method DXTProcessClass, MSG_DXT_EXPORT_DONE
+{
+    xferChain = itp->ITP_transferVMChain;
+    exportDone = TRUE;
+}
 
 @method DXTProcessClass, MSG_META_ATTACH_PROCESS
 {
@@ -264,6 +277,95 @@ static void SetText(optr text, const char *s)
 	VAL(1, NumRecords());
 	VAL(2, TextOf(DX(LastNameField)));
 	break;
+    case 30: {
+	/* exported (as the export control asks): an ssmeta item of the
+	 * two records in a VM file of the driver's */
+	ImpexTranslationParams itp;
+
+	FilePushDir();
+	FileSetStandardPath(SP_PRIVATE_DATA);
+	xferFile = VMOpen("dextest.vm", VMAF_FORCE_READ_WRITE,
+			  VMO_CREATE_TRUNCATE, 0);
+	FilePopDir();
+	CHECK(xferFile != 0);
+	memset(&itp, 0, sizeof(itp));
+	itp.ITP_impexOD = ConstructOptr(dxtState.DXTS_process, 0);
+	itp.ITP_returnMsg = MSG_DXT_EXPORT_DONE;
+	itp.ITP_dataClass = IDC_SPREADSHEET;
+	itp.ITP_transferVMFile = xferFile;
+	exportDone = FALSE;
+	/* (sent: the completion calls back to this thread) */
+	@send PROCESS::MSG_ROLODEX_CREATE_EXPORT_TRANSFER_ITEM(&itp);
+	break;
+    }
+    case 31:
+	/* (polled) the item back */
+	VAL(0, exportDone);
+	VAL(1, xferChain != 0);
+	break;
+    case 32: {
+	/* imported into a new document (Import, "new document"): the
+	 * document group makes it, the document sends GeoDex
+	 * MSG_META_DOC_OUTPUT_IMPORT_FILE */
+	ImpexTranslationParams itp;
+	optr doc;
+
+	memset(&itp, 0, sizeof(itp));
+	itp.ITP_dataClass = IDC_SPREADSHEET;
+	itp.ITP_transferVMFile = xferFile;
+	itp.ITP_transferVMChain = xferChain;
+	itp.ITP_clipboardFormat = CIF_SPREADSHEET;
+	itp.ITP_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+	doc = @call DX(RolAppDocControl)::
+	    MSG_GEN_DOCUMENT_GROUP_IMPORT_NEW_DOC(&itp);
+	CHECK(doc != 0);
+	Sync();
+	break;
+    }
+    case 33: {
+	/* (polled) the imported records; the name field's text as the
+	 * calendar lookup gets it (the selection into a new block) */
+	VisTextGetReturnStruct ret;
+	char *p;
+
+	Sync();
+	VAL(0, @call DX(RolAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	VAL(1, NumRecords());
+	VAL(2, TextOf(DX(LastNameField)));
+	@call DX(LastNameField)::MSG_VIS_TEXT_SELECT_ALL();
+	memset(&ret, 0, sizeof(ret));
+	@call DX(LastNameField)::MSG_VIS_TEXT_GET_SELECTION_BLOCK(&ret, 0);
+	VAL(3, ret.VTGRS_length);
+	if (ret.VTGRS_handle) {
+	    p = MemLock((MemHandle) ret.VTGRS_handle);
+	    VAL(4, !strcmp(p, dxtState.DXTS_text));
+	    MemFree((MemHandle) ret.VTGRS_handle);
+	}
+	break;
+    }
+    case 34: {
+	/* the imported document saved and closed; the transfer file
+	 * gone */
+	optr doc = Doc();
+
+	CHECK(doc != 0);
+	if (doc) {
+	    VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE());
+	    Sync();
+	    VAL(1, @call doc::MSG_GEN_DOCUMENT_CLOSE(0));
+	    Sync();
+	}
+	VAL(2, @call DX(RolAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	if (xferFile) {
+	    VMClose(xferFile, FALSE);
+	    xferFile = 0;
+	    FilePushDir();
+	    FileSetStandardPath(SP_PRIVATE_DATA);
+	    (void) FileDelete("dextest.vm");
+	    FilePopDir();
+	}
+	break;
+    }
     case 20:
 	/* quit (File > Exit) */
 	@send DX(RolodexApp)::MSG_META_QUIT();

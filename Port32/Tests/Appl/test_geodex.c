@@ -4,11 +4,22 @@
  * the Motif specific UI on the host video driver, "[ui] execOnStartup =
  * geodex".  The test driver dextest (Geode/dextest.goc), a process of its
  * own, sends GeoDex's objects what the user would: two records typed and
- * saved with New, sorted, Previous and Next, quit.
+ * saved with New, sorted, Previous and Next, View > Both, the records
+ * exported and imported into a new document, saved, closed, opened
+ * again, quit.
  *
  * GEODEX_SHOT=<file with %d>: the screen (640x480) as a PPM at the steps
  * of GEODEX_SHOT_AT (several separated by commas, "all": every step that
  * has a shot).
+ *
+ * "doc16" (app.geodex.doc16): the same on an empty document the 16-bit
+ * GeoDex wrote (Data/contacts16.000): read, the records added, saved
+ * as the 16-bit format (dxref-cmp.sh DXREF_DOC shows them in the
+ * original).
+ *
+ * GEODEX_DOC=<file>: that document (e.g. one the 16-bit GeoDex wrote)
+ * opened instead of a new one; the records it has come before the
+ * test's two.
  */
 #define _GNU_SOURCE		/* (setenv) */
 #include "kernelC.h"
@@ -29,6 +40,9 @@
     extern const unsigned long n##_geode_size;
 DX_EMBEDDED(DX_DECL)
 extern const unsigned char berkeley_fnt[];
+/* an empty "My Contacts" as the 16-bit GeoDex wrote it (Data/) */
+extern const unsigned char contacts16_doc[];
+extern const unsigned long contacts16_doc_size;
 extern const unsigned long berkeley_fnt_size;
 
 /* as dextest.goc */
@@ -96,6 +110,26 @@ static void ClearDir(const char *dirName)
 	(void) ghal_fs_delete(file);
     }
     ghal_fs_closedir(dir);
+}
+
+/* GEODEX_DOC: a document (with its GEOS header, as a 16-bit GEOS
+ * wrote it) as DOCUMENT\My Contacts, the default document GeoDex opens */
+static void PutDoc(const char *file)
+{
+    static char buf[65536];
+    FILE *f;
+    size_t n;
+
+    if (!file || !*file)
+	return;
+    f = fopen(file, "rb");
+    CHECK(f != NULL);
+    if (!f)
+	return;
+    n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    CHECK(n > 0 && n < sizeof(buf));
+    Put("DOCUMENT/My Contacts", buf, n);
 }
 
 static GeodeHandle Find(const char *name)
@@ -173,7 +207,6 @@ int main(int argc, char **argv)
     struct { word callerID; optr ackOD; } dp = { 0, 0 };
     int i;
 
-    (void) argc;
     setvbuf(stdout, NULL, _IONBF, 0);
 #ifdef __linux__
     /* a screen of 640x480 whatever the X server's size (as the DOS
@@ -216,6 +249,10 @@ int main(int argc, char **argv)
     Put("WORLD", NULL, 0);
     Put("DOCUMENT", NULL, 0);
     ClearDir("DOCUMENT");
+    if (argc > 1 && !strcmp(argv[1], "doc16"))
+	Put("DOCUMENT/My Contacts", contacts16_doc, contacts16_doc_size);
+    else
+	PutDoc(getenv("GEODEX_DOC"));
     Put("geos.ini", ini, sizeof(ini) - 1);
 #define DX_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     DX_EMBEDDED(DX_REG)
@@ -278,10 +315,30 @@ int main(int argc, char **argv)
 	   V(2));
     CHECK(V(0) && V(1) == 2 && V(2) == 0);
     Shot(11);
+    /* 30.-31. exported as the export control asks: an ssmeta item */
+    step(30);
+    POLL(31, V(0));
+    printf("export: done %u, item %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
     /* 12. saved and closed */
     step(12);
     printf("save and close: saved %u, attrs %#x, close %u, documents %u\n",
 	   V(0), V(1), V(2), V(3));
+    /* 32.-34. imported into a new document (the document group, the
+     * document, GeoDex's MSG_META_DOC_OUTPUT_IMPORT_FILE): the two
+     * records; the name field's selection into a block (the calendar
+     * lookup's MSG_VIS_TEXT_GET_SELECTION_BLOCK); saved and closed */
+    step(32);
+    step(33);
+    POLL(33, V(0) == 1 && V(1) == 2 && V(2));
+    printf("import: documents %u, records %u, card \"%s\", selection "
+	   "length %u, same %u\n", V(0), V(1), st->DXTS_text, V(3), V(4));
+    CHECK(V(0) == 1 && V(1) == 2 && V(2) && V(3) == V(2) && V(4));
+    Shot(33);
+    step(34);
+    printf("import closed: saved %u, close %u, documents %u\n", V(0),
+	   V(1), V(2));
+    CHECK(V(0) && V(1) == 0 && V(2) == 0);	/* (close: DQS_OK) */
     /* 13.-14. opened again: the two records from the file */
     step(13);
     POLL(14, V(0) == 2 && V(1) == 2 && V(2));

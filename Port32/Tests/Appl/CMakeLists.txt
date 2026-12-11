@@ -102,12 +102,19 @@ if(GEOS_HOST STREQUAL "linux" OR GEOS_HOST STREQUAL "dos32")
 endif()
 # GeoDex (Appl/GeoDex) the same way, driven by dextest: up with its
 # document, two records typed and saved with New, sorted, Previous and
-# Next, quit
+# Next, View > Both, exported and imported into a new document, saved,
+# closed and opened again, quit
 if(TARGET geode_geodex)
+  # an empty document of the 16-bit GeoDex (app.geodex.doc16)
+  geos_test_embed(contacts16 ${CMAKE_CURRENT_SOURCE_DIR}/Data/contacts16.000
+                  contacts16_doc)
   geos_test_program(test_geodex
                     EMBED ui motif hostvid vidmem styles text ruler color
                           spool math impex ansic geodex dextest ssmeta
                           compress convert berkeley
+                          contacts16
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geodex test_geodex DISPLAY)
+  # the same from an empty document of the 16-bit GeoDex
+  geos_add_test(app.geodex.doc16 test_geodex DISPLAY doc16)
 endif()

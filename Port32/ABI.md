@@ -12112,8 +12112,13 @@ asm's register parameters made C parameters; a carry returned is a
 - **Documents**: the records are DB items of one group, as DOS16:
   `DB_Record`, `PhoneEntry`, `TableEntry`, `QuickViewEntry`,
   `PhoneTypeNameItem` and the map item `GeodexMapBlock` are packed to
-  their DOS16 sizes (checked by `GEOS_DOS16_SIZE`), the layout of a
-  16-bit GeoDex document (opening one is not tested yet).
+  their DOS16 sizes (checked by `GEOS_DOS16_SIZE`): a document of the
+  16-bit GeoDex opens in the port, and the original shows the records
+  the port added to it (`app.geodex.doc16`, `dxref-cmp.sh` with
+  `DXREF_DOC`). A document the port creates has release 0.0.0.0 in its
+  header (the original: the application's): `GeosModuleInfo` has no
+  release, so every geode of the port is 0.0.0.0; the protocol (2.0) is
+  the original's.
 - **uic**: an object's `hptr` field (`LettersComp`'s bitmap blocks) is
   written as `GOCR_UNRELOC_HPTR(GOCR_RES_<RESOURCE>)` (`geosport.h`),
   relocated by the class (`@reloc ..., handle`); a
@@ -12129,8 +12134,19 @@ asm's register parameters made C parameters; a carry returned is a
   white bitmaps on a colour screen).
 - **Dialing**: the serial driver is loaded at the first dial
   (`LoadSerialDriver`, `serial.geo`) and called through `DriverRegs`; no
-  `driver` line in the .gp. Without a modem in geos.ini the dial ends
-  with `ERROR_NO_MODEM`, nothing goes to a port.
+  `driver` line in the .gp; freed when the application closes
+  (`FreeSerialDriver`), as the asm's imported driver went with it.
+  Without a modem in geos.ini the dial ends with `ERROR_NO_MODEM`,
+  nothing goes to a port.
+- **Import and export**: `ui.goh` declares
+  `MSG_META_DOC_OUTPUT_IMPORT_FILE` and `_EXPORT_FILE` with their
+  `ImpexTranslationParams` (ss:bp, `ieCommon.h`); GeoDex imports on the
+  first, as the asm. `MSG_ROLODEX_CREATE_EXPORT_TRANSFER_ITEM` exports.
+- **Calendar lookup**: the text library has
+  `MSG_VIS_TEXT_GET_SELECTION_OPTR`, `_BLOCK`, `_VM_BLOCK` and
+  `_DB_ITEM` in C; `VisTextGetReturnStruct.VTGRS_handle` is a dword in
+  Port32 (a MemHandle), the block parameter a `MemHandle`. The OPTR
+  message had its parameters' types and names swapped in `vTextC.goh`.
 - **Changes against the asm** (comments at each): the phone handles of
   an import are all cleared (the asm cleared one); `DBDirty` after the
   items changed in place (phone types, dial tables); empty text blocks
@@ -12146,17 +12162,19 @@ asm's register parameters made C parameters; a carry returned is a
   `Geode/dextest.goc`): GeoDex up with its default document (the card,
   the letter tabs, the map), two records typed and saved with New,
   Previous and Next in sorted order, View > Both with the name list,
-  saved, closed and opened again (two records in the map), quit.
+  exported (the completion back to the driver), saved, closed,
+  imported into a new document through the document group
+  (`MSG_GEN_DOCUMENT_GROUP_IMPORT_NEW_DOC`: two records; the name
+  field's selection into a block), opened again (two records in the
+  map), quit. `app.geodex.doc16` does the same from an empty document
+  of the 16-bit GeoDex (`Data/contacts16.000`); `GEODEX_DOC` takes
+  another.
   `GEODEX_SHOT` / `GEODEX_SHOT_AT` take screenshots.
   `Port32/tools/dxref-cmp.sh` puts step 1 beside the original 16-bit
   GeoDex: the window is the same but for the focus and the pointer.
-- **Not yet**: the import through the document control
-  (`MSG_META_DOC_OUTPUT_IMPORT_FILE` has no parameters in `ui.goh`, so
-  the handler cannot reach the `ImpexTranslationParams`; the
-  clipboard-style import of `MSG_ROLODEX_CREATE_IMPORT_TRANSFER_ITEM`
-  works); the calendar lookup (`VisTextGetReturnStruct.VTGRS_handle`
-  is a word); the serial driver freed at exit; printing and the dial
-  paths are not tested yet.
+- **Not yet**: printing and the dial paths are not tested; the
+  calendar lookup itself (IACP to Calendar, which is not ported); the
+  release number of the port's geodes.
 
 ## 14. Open
 
