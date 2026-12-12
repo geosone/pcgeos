@@ -48,6 +48,9 @@ static const char *const port32LateExports[] = {
     /* variable-sized elements (the text library's paragraph
      * attributes: CInclude/chunkarr.h) */
     "ElementArrayAddElementSized",
+    /* a driver file's device table without loading it (the TOC:
+     * CInclude/geosdriver.h) */
+    "DriverFileDeviceTable",
     NULL
 };
 /* GHAL host services the drivers on the GHAL use (Port32/GHAL-Concept.md
@@ -91,6 +94,12 @@ static const char *const ghalExports[] = {
     "ghal_dos_mem_alloc", "ghal_dos_mem_free", "ghal_phys_map",
     "ghal_phys_unmap", "ghal_io_in16", "ghal_io_out16", "ghal_io_in32",
     "ghal_io_out32",
+    /* drivers that change the host (the video mode): given back at the
+     * end; DOS mouse drivers calling back from real mode */
+    "ghal_cleanup_add", "ghal_cleanup_remove",
+    "ghal_dos_callback_alloc", "ghal_dos_callback_free",
+    /* the power drivers of dos32 (Driver/Power): HLT in real mode */
+    "ghal_dos_call",
     NULL
 };
 /* gcc and clang require these of a freestanding environment */

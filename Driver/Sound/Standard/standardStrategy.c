@@ -3,13 +3,12 @@
  * driver and its device (the C port of standardStrategy.asm).
  *
  * The device table (SoundExtendedInfoSegment: "Standard PC Speaker
- * (PC/AT)", SoundWordOfData timer 2 and synth) is the driver's own
- * data: Port32 has no device tables in resources yet
- * (DriverExtendedInfoStruct's DEIS_resource 0, as the printer drivers);
- * DRE_TEST_DEVICE and DRE_SET_DEVICE look the name up in it as the
- * asm's EnumerateDevice did.  The functions from the mixer's on
- * (DRE_SOUND_MIXER_GET_MASTER_VOLUME) are not the driver's: nothing
- * done, no error.
+ * (PC/AT)", SoundWordOfData timer 2 and synth) is DriverDevices, of
+ * which the kernel makes the resource in DEIS_resource
+ * (CInclude/geosdriver.h); DRE_TEST_DEVICE and DRE_SET_DEVICE look the
+ * name up in it as the asm's EnumerateDevice did.  The functions from
+ * the mixer's on (DRE_SOUND_MIXER_GET_MASTER_VOLUME) are not the
+ * driver's: nothing done, no error.
  */
 #include "standard.h"
 
@@ -18,10 +17,15 @@ static const char *const soundChipNames[] = {
 };
 #define NUM_CHIPS	(sizeof(soundChipNames) / sizeof(soundChipNames[0]))
 
-/* SoundChipInfoTable: SoundWordOfData <1,1,0> (unused in Port32: there
- * is no table for the preferences yet) */
+/* SoundChipInfoTable: SoundWordOfData <1,1,0> */
 const word soundChipInfoTable[NUM_CHIPS] = {
     SWOD_USES_TIMER_2 | SWOD_IS_SYNTH_DEVICE
+};
+
+/* the SoundExtendedInfoSegment of the asm, made by the kernel
+ * (CInclude/geosdriver.h) */
+const DriverDeviceTable DriverDevices = {
+    NUM_CHIPS, soundChipNames, soundChipInfoTable
 };
 
 /* EnumerateDevice: the name in DR_dsSi compared with each device's, as

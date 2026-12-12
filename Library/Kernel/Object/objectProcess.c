@@ -18,8 +18,11 @@
  * MSG_PROCESS_OBJ_BLOCK_DISCARD discards an object resource; its next
  * lock loads it again from the geode (GeodeReloadResource).
  *
- * Not yet: MSG_PROCESS_CALL_ROUTINE, the copy-chunk messages and VM
- * blocks.
+ * MSG_PROCESS_CALL_ROUTINE calls a routine in the thread (Port32/ABI.md
+ * section 7.7): routine(ax, bx, cx, dx, si, di) with the words of the
+ * message, as the asm handed them over in registers.
+ *
+ * Not yet: the copy-chunk messages and VM blocks.
  */
 #include "kernelC.h"
 #include <vm.h>
@@ -60,6 +63,25 @@ static void ProcessFinalBlockFree(void *pself, optr oself, Message m,
 	return;
     }
     MemFree(mh);
+}
+
+/* MSG_PROCESS_CALL_ROUTINE: the @stack parameters in declaration order
+ * (section 5 of Port32/ABI.md) */
+typedef void ProcessCalledRoutine(word ax, word bx, word cx, word dx,
+				  word si, word di);
+
+static void ProcessCallRoutine(void *pself, optr oself, Message m,
+			       void *params, void *reply)
+{
+    struct {
+	word di, si, dx, cx, bx, ax;
+	void (*routine)();
+    } *p = params;
+
+    (void) pself; (void) oself; (void) m; (void) reply;
+    if (p->routine)
+	((ProcessCalledRoutine *) p->routine)(p->ax, p->bx, p->cx, p->dx,
+					      p->si, p->di);
 }
 
 /* MSG_PROCESS_OBJ_BLOCK_DISCARD: an object resource of this geode that
@@ -191,6 +213,7 @@ static const Message processMessages[] = {
     KMSG_PROCESS_CREATE_EVENT_THREAD_WITH_OWNER,
     KMSG_PROCESS_INSTANTIATE,
     KMSG_PROCESS_FINAL_BLOCK_FREE,
+    KMSG_PROCESS_CALL_ROUTINE,
     KMSG_PROCESS_INSTANTIATE_FOR_THREAD,
     KMSG_PROCESS_OBJ_BLOCK_DISCARD,
     KMSG_PROCESS_STARTUP_UI_THREAD,
@@ -204,6 +227,7 @@ static GocMethodThunk *const processMethods[] = {
     ProcessCreateEventThread,
     ProcessInstantiate,
     ProcessFinalBlockFree,
+    ProcessCallRoutine,
     ProcessInstantiateForThread,
     ProcessBlockDiscard,
     ProcessStartupUIThread,

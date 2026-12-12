@@ -27,6 +27,23 @@
 
 MOUSE_DRIVER_TABLE(3, 0);		/* MOUSE_NUM_BUTTONS */
 
+/* the device names of the asm's MouseExtendedInfoSeg, all serial; the
+ * kernel makes the resource of them (CInclude/geosdriver.h) */
+static const char *const mouseNames[] = {
+    "Logitech C-7, 3-button Serial",
+    "Logitech Series 9, 3-button Serial",
+    "Logitech Serial Trackball",
+    "Logitech Hi-Rez Serial",
+    "NewIdea Beetle Mouse (Serial)"
+};
+#define NUM_NAMES	(sizeof(mouseNames) / sizeof(mouseNames[0]))
+static const word mouseInfo[NUM_NAMES] = {
+    MEI_SERIAL, MEI_SERIAL, MEI_SERIAL, MEI_SERIAL, MEI_SERIAL
+};
+const DriverDeviceTable DriverDevices = {
+    NUM_NAMES, mouseNames, mouseInfo, 0
+};
+
 #define DEF_PORT	SERIAL_COM1
 #define DEF_FORMAT	SERIAL_FORMAT(SERIAL_PARITY_ODD, 1, SL_8BITS)
 #define INIT_FORMAT	DEF_FORMAT

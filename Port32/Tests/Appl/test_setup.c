@@ -43,6 +43,7 @@
     extern const unsigned long n##_geode_size;
 SU_EMBEDDED(SU_DECL)
 SU_DECL(setup)
+SU_DECL(hostmse)
 extern const unsigned char berkeley_fnt[];
 extern const unsigned long berkeley_fnt_size;
 
@@ -296,6 +297,7 @@ int main(int argc, char **argv)
     Put("SYSTEM/SYSAPPL", NULL, 0);
     Put("SYSTEM/SYSAPPL/setup.geo", setup_geode, setup_geode_size);
     Put("SYSTEM/MOUSE", NULL, 0);
+    Put("SYSTEM/MOUSE/hostmse.geo", hostmse_geode, hostmse_geode_size);
     Put("SYSTEM/PRINTER", NULL, 0);
     Put("PRIVDATA", NULL, 0);
     Put("PRIVDATA/SPOOL", NULL, 0);
@@ -344,7 +346,10 @@ int main(int argc, char **argv)
     CHECK(Up(S_COLOR_TEST, "color test", 3));
     Key(ENTER);
     CHECK(Up(S_MOUSE_SELECT, "mouse list", 4));
-    printf("mouse list: selection %u\n", V(2));
+    printf("mouse list: selection %u, %u entries, Host Pointer at %u\n",
+	   V(2), V(5), V(6));
+    /* (the host mouse driver's device listed, ABI.md 7.2) */
+    CHECK(V(6) != 0xffff);
     if (V(2) != 0) {
 	/* (none chosen: the list's first entry) */
 	step(4);

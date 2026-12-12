@@ -16,9 +16,11 @@ void ghal_irq_raise(int source);
  * stderr (a fatal error's backtrace, GEOS_FATAL_ABORT). */
 void ghal_module_debug_print(void);
 
-/* dos32: fn runs when the GHAL cleans up, at exit and after a fatal
- * fault, before the interrupts are given back (the display back to text
- * mode, ...).  Up to eight; each may run more than once. */
-void ghal_dos32_at_cleanup(void (*fn)(void));
+/* Run the ghal_cleanup functions (Common/ghal_cleanup.c): last added
+ * first, each once; returns how many ran.  The backends call it at
+ * ghal_exit, after a fault no handler took and at exit. */
+int  ghal_cleanup_run(void);
+/* nonzero while a ghal_cleanup function is registered */
+int  ghal_cleanup_pending(void);
 
 #endif /* GHAL_INTERNAL_H */

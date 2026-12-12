@@ -46,3 +46,11 @@ const Vga16Device vga16Devices[] = {
     { "Basebox: 120 DPI 64K-color", 0, 0 }
 };
 const word vga16NumDevices = sizeof(vga16Devices) / sizeof(vga16Devices[0]);
+
+/* the device table resource of the asm (DriverExtendedInfoTable,
+ * VGA16StringTable, no info table), made by the kernel
+ * (CInclude/geosdriver.h) */
+const DriverDeviceTable DriverDevices = {
+    sizeof(vga16Devices) / sizeof(vga16Devices[0]), &vga16Devices[0].VDE_name,
+    NULL, sizeof(vga16Devices[0])
+};

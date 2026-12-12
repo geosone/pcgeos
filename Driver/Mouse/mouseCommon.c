@@ -19,6 +19,11 @@
  * The options of the asm that are compiled in (DEFINITIONS of a geode):
  *   MOUSE_HAS_RATES         the device can set its report rate
  *   MIDDLE_IS_DOUBLE_PRESS  the middle button double-clicks the left one
+ *   MOUSE_DONT_ACCELERATE   relative motion is sent as it comes (the device
+ *                           part accelerates, with MouseAccelerate)
+ *
+ * MOUSE_COMBINE_DISCARD of the asm has no counterpart: the C kernel does
+ * not combine in the driver (above).
  *
  * Not yet: ImSetPtrFlags (MOUSE_PTR_FLAGS), calibration, the coordinate
  * buffer escapes, wheel keys (MOUSE_HAS_WHEEL_KEYS).
@@ -30,16 +35,19 @@
 #include <string.h>
 
 static Boolean mouseOn;
+Boolean mouseSuspending;
 static Handle mouseOutputHandle;
 static byte mouseButtons = MOUSE_BUTTONS_UP;
 static word mouseAccelThreshold = 5;
 static word mouseAccelMultiplier = 1;
 static Boolean mouseNaturalScroll;
 static MouseCombineMode mouseCombineMode = MCM_COMBINE;
+#ifndef MOUSE_DONT_ACCELERATE
 /* MousePreparePtrEvent */
 static word mouseLastTime;
 static sword mouseRawDeltaX, mouseRawDeltaY;
 static sword mouseAccDeltaX, mouseAccDeltaY;
+#endif
 /* absolute devices */
 static sword mouseLastX = -1, mouseLastY = -1;
 
@@ -60,7 +68,7 @@ static void ToIM(Message m, word cx, word dx, word bp)
 }
 
 /* MouseAccelerate: past the threshold, the motion is multiplied */
-static sword MouseAccelerate(sword v)
+sword MouseAccelerate(sword v)
 {
     sword t = (sword) mouseAccelThreshold;
 
@@ -71,6 +79,7 @@ static sword MouseAccelerate(sword v)
     return (sword) ((v - t) * (sword) mouseAccelMultiplier + t);
 }
 
+#ifndef MOUSE_DONT_ACCELERATE
 /* MousePreparePtrEvent: motion close in time is accelerated together */
 static void MousePreparePtrEvent(sword *cx, sword *cy, word time)
 {
@@ -93,6 +102,7 @@ static void MousePreparePtrEvent(sword *cx, sword *cy, word time)
 	*cy = mouseAccDeltaY = MouseAccelerate(*cy);
     }
 }
+#endif
 
 /* MouseSendButtonEvent: button b now down or up, with the time */
 static void MouseSendButtonEvent(byte b, Boolean down)
@@ -116,7 +126,9 @@ void MouseSendEvents(byte buttons, sword x, sword y, Boolean absolute)
 	    ToIM(MSG_IM_PTR_CHANGE, (word) x, (word) y,
 		 (word) (time | PI_absX | PI_absY));
 	} else {
+#ifndef MOUSE_DONT_ACCELERATE
 	    MousePreparePtrEvent(&x, &y, time);
+#endif
 	    ToIM(MSG_IM_PTR_CHANGE, (word) x, (word) y, time);
 	}
     }
@@ -198,6 +210,7 @@ Boolean MouseStrategy(word function, DriverRegs *r)
 #endif
     DriverRegs u;
     Handle old;
+    Boolean b;
 
     switch (function) {
     case DR_INIT:
@@ -205,7 +218,10 @@ Boolean MouseStrategy(word function, DriverRegs *r)
     case DR_EXIT:
 	return MouseExit();
     case DR_SUSPEND:			/* MouseSuspend */
-	return MouseExit();
+	mouseSuspending = TRUE;		/* MOUSE_SUSPENDING */
+	b = MouseExit();
+	mouseSuspending = FALSE;
+	return b;
     case DR_UNSUSPEND:			/* MouseUnsuspend */
 	if (MouseInit())
 	    return TRUE;

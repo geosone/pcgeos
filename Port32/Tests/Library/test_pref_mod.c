@@ -30,7 +30,7 @@
     X(color) X(config) X(pfmbtest) X(ansic) X(math)
 #define PM_FILES(X) \
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
-    X(prefbg) X(preflo) X(saver) X(svtest)
+    X(prefbg) X(preflo) X(saver) X(svtest) X(hostmse) X(msser)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -210,6 +210,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/MOUSE", NULL, 0);
     Put("SYSTEM/SAVERS", NULL, 0);
 #define PM_PUT(n) Put(!strncmp(#n, "pref", 4) ? "SYSTEM/PREF/" #n ".geo" : \
+		      !strcmp(#n, "hostmse") || !strcmp(#n, "msser") ? \
+		      "SYSTEM/MOUSE/" #n ".geo" : \
 		      !strcmp(#n, "svtest") ? "SYSTEM/SAVERS/" #n ".geo" : \
 		      "SYSTEM/" #n ".geo", n##_geode, n##_geode_size);
     PM_FILES(PM_PUT)
@@ -288,6 +290,9 @@ int main(int argc, char **argv)
 	step(33);
 	printf("medium, reset: selected %u, input manager %u\n", V(0),
 	       V(1));
+	step(34);
+	printf("mouse list: %u entries, Host Pointer %u, Microsoft Serial %u\n",
+	       V(0), V(1), V(2));
     }
     if (!strcmp(m, "prefbg")) {
 	step(41);

@@ -453,18 +453,31 @@ void ghal_ctx_destroy(ghal_ctx *c)
     free(c);
 }
 
-/* No GEOS thread can run: let interrupts in for a moment.  (hlt is
- * privileged under DPMI.) */
+/* the power driver's idle (ghal_idle_set_hook) */
+static void (*volatile idle_hook)(void);
+
+void ghal_idle_set_hook(void (*hook)(void))
+{
+    idle_hook = hook;
+}
+
+/* No GEOS thread can run: let interrupts in for a moment, or call the
+ * hook, which may halt the CPU until the next one (hlt is privileged
+ * under DPMI: the power drivers halt in real mode, ghal_dos_call). */
 void ghal_idle(void)
 {
     volatile int i;
     unsigned d = crit_depth;
     int rif = crit_restore_if;
+    void (*hook)(void) = idle_hook;
 
     crit_depth = 0;
     _enable();
-    for (i = 0; i < 1000; i++)
-        ;
+    if (hook)
+        hook();
+    else
+        for (i = 0; i < 1000; i++)
+            ;
     _disable();
     crit_depth = d;
     crit_restore_if = rif;
@@ -632,29 +645,38 @@ static void fault_uninstall(void);
 
 static void hw_cleanup(void);
 
-static void (*cleanup_fns[8])(void);
-static int cleanup_count;
+/* error lines logged while a ghal_cleanup function was registered: the
+ * screen was in a mode of a driver then, so they are written again once
+ * the functions gave the text mode back */
+#define LOG_KEEP 8
+static char log_kept[LOG_KEEP][160];
+static int log_kept_count;
 
-static void ensure_cleanup(void);
-
-void ghal_dos32_at_cleanup(void (*fn)(void))
+static void log_keep(const char *line)
 {
     int i;
 
-    for (i = 0; i < cleanup_count; i++)
-        if (cleanup_fns[i] == fn)
-            return;
-    if (cleanup_count < (int) (sizeof cleanup_fns / sizeof cleanup_fns[0]))
-        cleanup_fns[cleanup_count++] = fn;
-    ensure_cleanup();
+    if (log_kept_count == LOG_KEEP) {
+        for (i = 1; i < LOG_KEEP; i++)
+            memcpy(log_kept[i - 1], log_kept[i], sizeof log_kept[0]);
+        log_kept_count--;
+    }
+    strncpy(log_kept[log_kept_count], line, sizeof log_kept[0] - 1);
+    log_kept[log_kept_count][sizeof log_kept[0] - 1] = 0;
+    log_kept_count++;
 }
+
+static void callback_cleanup(void);
 
 static void dos32_cleanup(void)
 {
     int i;
 
-    for (i = cleanup_count; i-- > 0; )
-        cleanup_fns[i]();
+    if (ghal_cleanup_run() > 0)
+        for (i = 0; i < log_kept_count; i++)
+            fprintf(stderr, "geos[error]: %s\n", log_kept[i]);
+    log_kept_count = 0;
+    callback_cleanup();
     fault_uninstall();
     hw_cleanup();
     irq0_unhook();
@@ -1043,6 +1065,116 @@ ghal_status ghal_time_get_local(ghal_datetime *dt)
 }
 
 /* ------------------------------------------------------------------ */
+/* ghal_dos_callback: real-mode callbacks (DPMI 0303h)                */
+/*                                                                    */
+/* DJGPP's RETF wrapper gives each callback its own register buffer   */
+/* and calls one C function with it; the slot is found by the buffer. */
+/* The wrapper pops the caller's CS:IP from the real-mode stack, so   */
+/* the callback returns as from a far call.                           */
+/* ------------------------------------------------------------------ */
+
+#ifdef __DJGPP__
+#define MAX_CALLBACKS 4
+
+static struct {
+    ghal_dos_callback_fn fn;
+    void *ctx;
+    _go32_dpmi_seginfo info;
+    __dpmi_regs regs;
+    uint16_t seg, off;
+} callbacks[MAX_CALLBACKS];
+
+static void callback_entry(__dpmi_regs *r)
+{
+    int i;
+
+    crit_depth++;                   /* entered with interrupts off */
+    irq_depth++;
+    for (i = 0; i < MAX_CALLBACKS; i++)
+        if (&callbacks[i].regs == r) {
+            if (callbacks[i].fn)
+                callbacks[i].fn((ghal_dos_regs *) r, callbacks[i].ctx);
+            break;
+        }
+    irq_depth--;
+    crit_depth--;
+}
+
+static void callback_cleanup(void)
+{
+    int i;
+
+    for (i = 0; i < MAX_CALLBACKS; i++)
+        if (callbacks[i].fn) {
+            callbacks[i].fn = NULL;
+            _go32_dpmi_free_real_mode_callback(&callbacks[i].info);
+        }
+}
+#else
+static void callback_cleanup(void)
+{
+}
+#endif
+
+ghal_status ghal_dos_callback_alloc(ghal_dos_callback_fn fn, void *ctx,
+                                    uint16_t *seg, uint16_t *off)
+{
+#ifdef __DJGPP__
+    int i;
+
+    if (!fn || !seg || !off)
+        return GHAL_ERR_INVAL;
+    ensure_cleanup();
+    for (i = 0; i < MAX_CALLBACKS; i++)
+        if (!callbacks[i].fn)
+            break;
+    if (i == MAX_CALLBACKS)
+        return GHAL_ERR_NOMEM;
+    memset(&callbacks[i].info, 0, sizeof callbacks[i].info);
+    memset(&callbacks[i].regs, 0, sizeof callbacks[i].regs);
+    callbacks[i].info.pm_offset = (unsigned long) callback_entry;
+    callbacks[i].info.pm_selector = _go32_my_cs();
+    if (_go32_dpmi_allocate_real_mode_callback_retf(&callbacks[i].info,
+                                                    &callbacks[i].regs)
+        != 0)
+        return GHAL_ERR_HOST;
+    callbacks[i].ctx = ctx;
+    callbacks[i].seg = callbacks[i].info.rm_segment;
+    callbacks[i].off = callbacks[i].info.rm_offset;
+    callbacks[i].fn = fn;           /* last: the slot is live now */
+    *seg = callbacks[i].seg;
+    *off = callbacks[i].off;
+    return GHAL_OK;
+#else
+    (void) fn;
+    (void) ctx;
+    if (seg)
+        *seg = 0;
+    if (off)
+        *off = 0;
+    return GHAL_ERR_UNSUPPORTED;
+#endif
+}
+
+void ghal_dos_callback_free(uint16_t seg, uint16_t off)
+{
+#ifdef __DJGPP__
+    int i;
+
+    for (i = 0; i < MAX_CALLBACKS; i++)
+        if (callbacks[i].fn && callbacks[i].seg == seg &&
+            callbacks[i].off == off) {
+            callbacks[i].fn = NULL;
+            _go32_dpmi_free_real_mode_callback(&callbacks[i].info);
+            return;
+        }
+#else
+    (void) seg;
+    (void) off;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
 /* ghal_fault                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1260,6 +1392,13 @@ void ghal_log(int level, const char *fmt, ...)
     va_list ap;
     if (level < GHAL_LOG_DEBUG || level > GHAL_LOG_ERROR)
         level = GHAL_LOG_ERROR;
+    if (level == GHAL_LOG_ERROR && ghal_cleanup_pending()) {
+        char msg[160];
+        va_start(ap, fmt);
+        vsnprintf(msg, sizeof msg, fmt, ap);
+        va_end(ap);
+        log_keep(msg);
+    }
     if (log_sink) {
         char msg[1024];
         va_start(ap, fmt);

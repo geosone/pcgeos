@@ -20,6 +20,8 @@
 #include "threadVariable.h"
 #include "ghal.h"
 #include <sysstats.h>
+#include <geosdriver.h>
+#include <Internal/powerDr.h>
 
 #include <string.h>
 
@@ -138,6 +140,35 @@ static void Reap(void)
     }
 }
 
+/* The power driver's part of the idle loop (Idle of threadThread.asm):
+ * DR_POWER_IDLE of the default power driver, which may halt the CPU
+ * until the next interrupt; ghal_idle calls it with interrupts on
+ * (ghal_idle_set_hook, set by the boot when it loads the driver). */
+void KernelPowerIdle(void)
+{
+    GeodeHandle pwr = GeodeGetDefaultDriver(GDDT_POWER_MANAGEMENT);
+    DriverRegs r;
+
+    if (pwr) {
+	memset(&r, 0, sizeof(r));
+	(void) DriverCall(GeodeInfoDriver(pwr), DR_POWER_IDLE, &r);
+    }
+}
+
+/* the end of an idle spell: DR_POWER_NOT_IDLE, which the asm sent from
+ * the interrupt that readied a thread (timerInit.asm, sysInterrupt.asm;
+ * a driver that slowed the CPU speeds it up again) */
+static void PowerNotIdle(void)
+{
+    GeodeHandle pwr = GeodeGetDefaultDriver(GDDT_POWER_MANAGEMENT);
+    DriverRegs r;
+
+    if (pwr) {
+	memset(&r, 0, sizeof(r));
+	(void) DriverCall(GeodeInfoDriver(pwr), DR_POWER_NOT_IDLE, &r);
+    }
+}
+
 /* Run the best ready thread; the running thread has been queued, blocked
  * or ended already.  Inside ghal_crit.  Returns when the caller runs
  * again (never for an ended thread). */
@@ -145,6 +176,7 @@ static void Dispatch(void)
 {
     Handle prev = currentThread, next;
     KThread *pt = ThreadOf(prev), *nt;
+    Boolean idled = FALSE;
 
     for (;;) {
 	CheckTimeouts();
@@ -156,10 +188,13 @@ static void Dispatch(void)
 	    uint64_t t0 = ghal_time_monotonic_ns();
 
 	    ghal_idle();
+	    idled = TRUE;
 	    curStats.SS_idleCount +=
 		(dword) ((ghal_time_monotonic_ns() - t0) / 1000u);
 	}
     }
+    if (idled)
+	PowerNotIdle();
     next = QueuePop(&runQueue);
     nt = ThreadOf(next);
     nt->T_state = TS_RUNNING;

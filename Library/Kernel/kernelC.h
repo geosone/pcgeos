@@ -363,6 +363,9 @@ void  ThreadDecay(void);
 void  KernelGetStatistics(void *sysStats);
 /* ticks (1/60 s) since the start, from the GHAL clock */
 dword KernelTicks(void);
+/* DR_POWER_IDLE of the default power driver: ghal_idle's hook
+ * (ghal_idle_set_hook), set by the boot with the driver */
+void  KernelPowerIdle(void);
 
 /* ---------------------------------------------------------------------
  * Timer (Timer/timerList.c, timerInt.c).  Port32/ABI.md section 11.
@@ -493,6 +496,7 @@ KEvent *EventOf(EventHandle ev);
 #define KMSG_PROCESS_EXIT			8198
 #define KMSG_PROCESS_STARTUP_UI_THREAD		8199
 #define KMSG_PROCESS_FINAL_BLOCK_FREE		8204
+#define KMSG_PROCESS_CALL_ROUTINE		8205
 #define KMSG_PROCESS_CREATE_EVENT_THREAD_WITH_OWNER 8206
 #define KMSG_PROCESS_OBJ_BLOCK_DISCARD		8207
 #define KMSG_PROCESS_INSTANTIATE_FOR_THREAD	8208

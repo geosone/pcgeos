@@ -29,6 +29,50 @@ static word ProcessThread(word unused)
 }
 
 static ThreadHandle t2;
+
+/* MSG_PROCESS_CALL_ROUTINE: the routine runs in the process thread with
+ * the words of the message */
+static word callArgs[6];
+static ThreadHandle callThread;
+static int calls;
+
+static void Called(word ax, word bx, word cx, word dx, word si, word di)
+{
+    callArgs[0] = ax; callArgs[1] = bx; callArgs[2] = cx;
+    callArgs[3] = dx; callArgs[4] = si; callArgs[5] = di;
+    callThread = ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+    calls++;
+}
+
+static int CallRoutine(optr proc)
+{
+    struct {
+	word di, si, dx, cx, bx, ax;
+	void (*routine)();
+    } p = { 6, 5, 4, 3, 2, 1, (void (*)()) Called };
+    int fails = 0;
+
+    (void) CObjMessageP(MF_CALL, proc, KMSG_PROCESS_CALL_ROUTINE, &p,
+			sizeof(p), NULL, 0);
+    if (calls != 1 || callArgs[0] != 1 || callArgs[1] != 2 ||
+	callArgs[2] != 3 || callArgs[3] != 4 || callArgs[4] != 5 ||
+	callArgs[5] != 6 || callThread != OptrToHandle(proc)) {
+	fails++;
+	printf("FAIL call routine: %d calls, ax %u di %u\n", calls,
+	       callArgs[0], callArgs[5]);
+    }
+    p.ax = 9;
+    (void) CObjMessageP(MF_FORCE_QUEUE, proc, KMSG_PROCESS_CALL_ROUTINE, &p,
+			sizeof(p), NULL, 0);
+    p.routine = NULL;			/* nothing to call: nothing happens */
+    (void) CObjMessageP(MF_CALL, proc, KMSG_PROCESS_CALL_ROUTINE, &p,
+			sizeof(p), NULL, 0);
+    if (calls != 2 || callArgs[0] != 9) {
+	fails++;
+	printf("FAIL call routine queued: %d calls\n", calls);
+    }
+    return fails;
+}
 static word Quitter(word code)
 {
     ThreadDestroy(code, ConstructOptr(t2, 0), 0x55);
@@ -60,6 +104,7 @@ int main(void)
     fails += KMsgRemote(ConstructOptr(t2, 0), ConstructOptr(remote, KRemote));
     fails += KMsgTimer(ConstructOptr(t2, 0));
     fails += KMsgFlush(ConstructOptr(t2, 0), ConstructOptr(objects, KButton));
+    fails += CallRoutine(ConstructOptr(t2, 0));
     LMemValidate(remote);
 
     /* ThreadDestroy acknowledges to the process thread */

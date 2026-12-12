@@ -159,6 +159,37 @@ ghal_status ghal_dos_int(unsigned vector, ghal_dos_regs *r)
     return GHAL_OK;
 }
 
+ghal_status ghal_dos_call(ghal_dos_regs *r)
+{
+    if (!r || !r->cs)
+        return GHAL_ERR_INVAL;
+#ifdef __DJGPP__
+    {
+        __dpmi_regs d;
+
+        memset(&d, 0, sizeof(d));
+        memcpy(&d, r, 50);
+        if (__dpmi_simulate_real_mode_procedure_retf(&d) != 0)
+            return GHAL_ERR_HOST;
+        memcpy(r, &d, 50);
+    }
+#else
+    {
+        union REGS g;
+        struct SREGS s;
+
+        segread(&s);
+        memset(&g, 0, sizeof(g));
+        g.w.ax = 0x0301;
+        s.es = s.ds;
+        g.x.edi = (unsigned)r;
+        if (!Dpmi(&g, &s))
+            return GHAL_ERR_HOST;
+    }
+#endif
+    return GHAL_OK;
+}
+
 void *ghal_dos_ptr(uint32_t linear)
 {
     if (!linear || linear > 0xfffff)

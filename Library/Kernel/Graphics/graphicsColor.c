@@ -14,8 +14,8 @@
  * They do not reach the device: WinRealizePalette does (winState.c).
  * Graphics strings store them (not paths).
  *
- * Not yet: devices of 16 colors or fewer, where the asm searched only
- * the first 16 entries.
+ * On a device of 16 colors or fewer (the VGA driver) an RGB color is
+ * mapped to the first 16 entries only, as SetColor did.
  */
 #include "graphicsInt.h"
 #include "../Win/winInt.h"
@@ -220,6 +220,32 @@ void GrUnlockPalette(Handle win)
 	MemUnlock(win);
 }
 
+/* SetColor of graphicsState.asm: a device of 4 bits a pixel or fewer
+ * (VDI_nColors) maps an RGB color to the first 16 entries only.  The
+ * device is asked through DR_VID_INFO of the window's driver; a
+ * bitmap's window (the memory driver) is not asked, it maps its pixels
+ * by RGB itself (vidmemUtils.c). */
+static word ColorsOfDevice(const GState *gs, word last)
+{
+    Window *w;
+    DriverRegs r;
+
+    if (gs->GS_gstring || !gs->GS_window)
+	return last;
+    w = MemLock(gs->GS_window);
+    if (!w)
+	return last;
+    if (!OptrToHandle(w->W_bitmap) && w->W_driverStrategy) {
+	memset(&r, 0, sizeof(r));
+	WinCallVidDriver(w, DR_VID_INFO, &r);
+	if (r.DR_dsSi &&
+	    ((const VideoDriverInfo *) r.DR_dsSi)->VDI_nColors <= 4)
+	    last = 15;
+    }
+    MemUnlock(gs->GS_window);
+    return last;
+}
+
 void GrSetColorIn(const GState *gs, CommonAttr *ca, ColorFlag flag,
 		  byte redOrIndex, byte green, byte blue)
 {
@@ -240,7 +266,8 @@ void GrSetColorIn(const GState *gs, CommonAttr *ca, ColorFlag flag,
     pal = GrLockPalette(gs, &last, &win);
     ca->CA_flags |= AO_USE_INDEX;
     if (flag == CF_RGB) {
-	index = GrMapRGBtoIndex(pal, last, redOrIndex, green, blue);
+	index = GrMapRGBtoIndex(pal, ColorsOfDevice(gs, last), redOrIndex,
+				green, blue);
 	e = pal + 3 * index;
 	if (e[0] != redOrIndex || e[1] != green || e[2] != blue)
 	    ca->CA_flags &= (AttrOpts) ~AO_USE_INDEX;

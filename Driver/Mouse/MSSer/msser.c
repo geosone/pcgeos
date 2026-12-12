@@ -25,6 +25,55 @@
 
 MOUSE_DRIVER_TABLE(2, 0);		/* MOUSE_NUM_BUTTONS */
 
+/* the device names of the asm's MouseExtendedInfoSeg (not PZ_PCGEOS), all
+ * serial; the kernel makes the resource of them (CInclude/geosdriver.h) */
+static const char *const mouseNames[] = {
+    "Microsoft Serial",
+    "Kraft Serial Mouse (Microsoft Mode)",
+    "Genius Serial (Microsoft Mode)",
+    "Acer Serial",
+    "Tandy Serial",
+    "Dexxa Serial",
+    "Microsoft-compatible Serial",
+    "Other 2-button Serial",
+    "Logitech 2-button Serial",
+    "Mouse Systems 2-button Serial",
+    "Mouse Systems Serial Trackball",
+    "Kensington Serial Trackball",
+    "Laser 3-button (Microsoft Mode)",
+    "Artec AM-21 Plus (Microsoft Mode)",
+    "CH Products RollerMouse",
+    "Commax Witty Mouse (Microsoft Mode)",
+    "Commax Fancy Mouse (Microsoft Mode)",
+    "Commax Witty Ball (Microsoft Mode)",
+    "Dell Serial Mouse",
+    "DMS-200 Mouse (Microsoft Mode)",
+    "DMS-200H Mouse (Microsoft Mode)",
+    "Focus FT-100 Tracker (Microsoft Mode)",
+    "Fulcrum Trackball Plus (Microsoft Mode)",
+    "IMCS The MousePen (Serial)",
+    "IMSI Mechanical Mouse (Microsoft Mode)",
+    "ITAC Mouse-trak Serial (Microsoft Mode)",
+    "Marconi Marcus RB2-305",
+    "Marconi Marcus RB2-306",
+    "MicroSpeed PC-Trac Serial (Microsoft Mode)",
+    "MicroSpeed FastTRAP Serial (Microsoft Mode)",
+    "Mouse Systems OmniMouse II Serial",
+    "The White Mouse Serial (Microsoft Mode)",
+    "Mouse Systems PC Trackball Serial",
+    "Logitech MouseMan (Serial)",
+    "Logitech TrackMan Portable (Serial)",
+    "Logitech First Mouse (Serial)",
+    "Philips Serial"
+};
+#define NUM_NAMES	(sizeof(mouseNames) / sizeof(mouseNames[0]))
+static const word mouseInfo[NUM_NAMES] = {
+    [0 ... NUM_NAMES - 1] = MEI_SERIAL
+};
+const DriverDeviceTable DriverDevices = {
+    NUM_NAMES, mouseNames, mouseInfo, 0
+};
+
 #define DEF_PORT	SERIAL_COM1
 #define DEF_FORMAT	SERIAL_FORMAT(SERIAL_PARITY_NONE, 0, SL_7BITS)
 #define MOUSE_INBUF_SIZE	16

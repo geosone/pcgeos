@@ -46,6 +46,11 @@ Boolean MouseStrategy(word function, DriverRegs *r);
 void MouseSendEvents(byte buttons, sword x, sword y, Boolean absolute);
 /* the wheel: < 0 up, > 0 down (MouseSendWheelEventNative) */
 void MouseSendWheel(sbyte turns);
+/* the acceleration of [input] on one relative delta (for the device parts
+ * that accelerate themselves, MOUSE_DONT_ACCELERATE) */
+sword MouseAccelerate(sword v);
+/* TRUE while DR_SUSPEND turns the device off (MOUSE_SUSPENDING) */
+extern Boolean mouseSuspending;
 
 /*
  * The device part.  MouseDevInit runs at DR_INIT, before the device is

@@ -318,16 +318,31 @@ static void crit_restore(unsigned d)
         ghal_crit_enter();
 }
 
+/* the power driver's idle (ghal_idle_set_hook) */
+static void (*volatile idle_hook)(void);
+
+void ghal_idle_set_hook(void (*hook)(void))
+{
+    idle_hook = hook;
+}
+
 void ghal_idle(void)
 {
     struct timespec t;
     unsigned d = crit_depth;
+    void (*hook)(void) = idle_hook;
 
     if (d == 0) {                       /* misuse; do not spin */
         ghal_crit_enter();
         ghal_idle();
         ghal_crit_leave();
         return;
+    }
+    if (hook) {                         /* outside ghal_crit */
+        unsigned r = crit_release();
+
+        hook();
+        crit_restore(r);
     }
     /* cond_wait needs the recursive lock held exactly once */
     while (crit_depth > 1)
@@ -765,6 +780,7 @@ static void fault_entry(int sig, siginfo_t *si, void *uc)
         if (n > 0)
             (void)!write(2, msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1);
     }
+    (void)ghal_cleanup_run();
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -894,6 +910,7 @@ void ghal_exit(int how)
 {
     /* GHAL_EXIT_RESTART: the process exits with status 2; the start
      * script (or ghal_boot, once it exists) runs GEOS again. */
+    (void)ghal_cleanup_run();
     fflush(NULL);
     exit(how == GHAL_EXIT_NORMAL ? 0 : how == GHAL_EXIT_RESTART ? 2 : 1);
 }

@@ -19,6 +19,24 @@
 
 MOUSE_DRIVER_TABLE(2, 0);		/* MOUSE_NUM_BUTTONS */
 
+/* the device names of the asm's MouseExtendedInfoSeg (not PZ_PCGEOS),
+ * MouseExtendedInfo 0 each; the kernel makes the resource of them
+ * (CInclude/geosdriver.h) */
+static const char *const mouseNames[] = {
+    "IBM PS/2 Mouse",
+    "Interrupt-12-type Mouse",
+    "Auxiliary Port Mouse",
+    "PS/2-style Mouse",
+    "Logitech PS/2 Mouse",
+    "Logitech Series 2 Mouse",
+    "Microsoft PS/2 Mouse",
+    "Logitech TrackMan Portable (PS/2-style)"
+};
+static const word mouseInfo[] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+const DriverDeviceTable DriverDevices = {
+    sizeof(mouseNames) / sizeof(mouseNames[0]), mouseNames, mouseInfo, 0
+};
+
 const byte mouseRates[] = { 10, 20, 40, 60, 80, 100, 200, 255 };
 const word mouseNumRates = sizeof(mouseRates);
 static const byte mouseRateCmds[] = {

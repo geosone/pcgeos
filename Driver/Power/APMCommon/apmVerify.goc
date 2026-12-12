@@ -1,0 +1,118 @@
+/*
+ * apmVerify.goc -- asking the user before a suspend the BIOS requested
+ * while a restricted device is on (apmVerify.asm), and the messages to
+ * the UI the APM drivers send.
+ *
+ * APMVerifySuspendWithUser: "<why> Do you still wish to shut down?"
+ * (yes/no), the answer to the driver's response queue.  The poll looks
+ * for it (APMLookForResponse, in the UI thread): none yet, an APM 1.1
+ * BIOS is told the request is being processed (5307h, all devices,
+ * APMS_REQUEST_PROCESSING); yes: suspend at the next idle; no: 1.1
+ * rejects the request (APMS_REQUEST_REJECTED).
+ */
+@include <stdapp.goh>
+#include "apm.h"
+#include <initfile.h>
+#include <sysstats.h>
+#include <uDialog.h>
+#include <Internal/im.h>
+#include <string.h>
+
+@importMessage MetaApplicationMessages,
+    void MSG_META_APP_VERIFY_SUSPEND_DIALOG_RESPONDED(
+	InteractionCommand response);
+
+optr APMGetUIAppObject(void)
+{
+    GeodeHandle ui = (GeodeHandle) SysGetInfo(SGIT_UI_PROCESS);
+
+    return ui ? GeodeGetAppObject(ui) : NullOptr;
+}
+
+void APMHoldUpInput(Boolean hold)
+{
+    optr app = APMGetUIAppObject();
+
+    if (!app)
+	return;
+    if (hold)
+	@send app::MSG_GEN_APPLICATION_HOLD_UP_INPUT();
+    else
+	@send app::MSG_GEN_APPLICATION_RESUME_INPUT();
+}
+
+/* the screen saver's timer from the start again (APMRecoverFromSuspend) */
+void APMRestartScreenSaver(void)
+{
+    ThreadHandle im = ImInfoInputProcess();
+
+    if (!im)
+	return;
+    (void) CObjMessageP(0, ConstructOptr(im, 0), MSG_IM_DISABLE_SCREEN_SAVER,
+			NULL, 0, NULL, 0);
+    (void) CObjMessageP(0, ConstructOptr(im, 0), MSG_IM_ENABLE_SCREEN_SAVER,
+			NULL, 0, NULL, 0);
+}
+
+void APMVerifySuspendWithUser(word reason)
+{
+    optr custom = PowerString(APMS_STR_POWER_OFF_CUSTOM);
+    optr why = PowerString(reason);
+    optr app = APMGetUIAppObject();
+    MemHandle strings = OptrToHandle(custom);
+
+    if (verifyDialog || !app)
+	return;				/* one is up already */
+    verifyDialog = TRUE;
+    MemLock(strings);
+    @call app::MSG_GEN_APPLICATION_DO_STANDARD_DIALOG(
+	MSG_META_APP_VERIFY_SUSPEND_DIALOG_RESPONDED,
+	ConstructOptr(responseQueue, 0), NULL, NULL, NULL,
+	(char *) LMemDeref(why), (char *) LMemDeref(custom),
+	CDBF_SYSTEM_MODAL | (CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET));
+    waitingForResponse++;
+    MemUnlock(strings);
+}
+
+static void SetAllDevices(word state)
+{
+#if APM_VERSION >= 0x0101
+    ghal_dos_regs r;
+
+    memset(&r, 0, sizeof(r));
+    r.ebx = APMDID_ALL_BIOS_DEVICES;
+    r.ecx = state;
+    APMLockBIOS();
+    (void) CallAPM(APMSC_SET_DEVICE_STATE, &r);
+    APMUnlockBIOS();
+#else
+    (void) state;
+#endif
+}
+
+void APMLookForResponse(void)
+{
+    EventHandle ev;
+    const InteractionCommand *p;
+    dword size;
+    InteractionCommand response = IC_NULL;
+
+    if (!responseQueue)
+	return;
+    if (!GeodeInfoQueue(responseQueue)) {
+	SetAllDevices(APMS_REQUEST_PROCESSING);	/* still asking */
+	return;
+    }
+    waitingForResponse--;
+    ev = QueueGetMessage(responseQueue);
+    p = ObjGetMessageParams(ev, &size);
+    if (p && size >= sizeof(*p))
+	response = *p;
+    ObjFreeMessage(ev);
+    verifyDialog = FALSE;
+    if (response == IC_YES)
+	APMForceSuspend();
+    else
+	SetAllDevices(APMS_REQUEST_REJECTED);
+}

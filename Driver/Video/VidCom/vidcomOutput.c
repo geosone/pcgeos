@@ -61,6 +61,10 @@ void VidSetupDraw(const GState *gs, const CommonAttr *ca, const Window *w,
     ds->VDS_color = ((dword) ca->CA_colorRGB.RGB_red << 16) |
 		    ((dword) ca->CA_colorRGB.RGB_green << 8) |
 		    ca->CA_colorRGB.RGB_blue;
+    ds->VDS_index = ca->CA_colorIndex;
+    ds->VDS_map = (byte) ca->CA_mapMode;
+    ds->VDS_flags = (byte) ca->CA_flags;
+    ds->VDS_pattPos = w->W_pattPos;
     if ((ca->CA_flags & AO_MASK_1_COPY) && !(w->W_color & WCF_MASKED)) {
 	ds->VDS_mix = MM_COPY;
 	ds->VDS_mask = NULL;

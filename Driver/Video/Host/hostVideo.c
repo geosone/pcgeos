@@ -22,6 +22,33 @@ VIDEO_DRIVER_TABLE(24, 24, BMF_24BIT,
 		   (DS_STANDARD << DT_DISP_SIZE_OFFSET) |
 		   (DAR_NORMAL << DT_DISP_ASPECT_RATIO_OFFSET) | DC_CF_RGB);
 
+/*
+ * The devices for the Video module and the Setup: the usual sizes of a
+ * window or a screen (no asm original; any "...: WxH" is taken as
+ * well).  The kernel makes the DOS16 device table resource of them
+ * (CInclude/geosdriver.h).
+ */
+static const char *const hostDeviceNames[] = {
+    "Host Display: 640x480",
+    "Host Display: 800x600",
+    "Host Display: 1024x768",
+    "Host Display: 1152x864",
+    "Host Display: 1280x720",
+    "Host Display: 1280x800",
+    "Host Display: 1280x1024",
+    "Host Display: 1366x768",
+    "Host Display: 1440x900",
+    "Host Display: 1600x900",
+    "Host Display: 1600x1200",
+    "Host Display: 1680x1050",
+    "Host Display: 1920x1080",
+    "Host Display: 1920x1200"
+};
+const DriverDeviceTable DriverDevices = {
+    sizeof(hostDeviceNames) / sizeof(hostDeviceNames[0]), hostDeviceNames,
+    NULL, 0
+};
+
 ghal_surface hostSurf;
 static Boolean hostOpen, screenOn = TRUE;
 static sword dirtyL, dirtyT, dirtyR = -1, dirtyB = -1;

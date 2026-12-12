@@ -57,14 +57,27 @@ void VidGetBits(DriverRegs *r)
 }
 
 /* PUTBITS */
+
+/* the device's pixel format of the PUTBITS going on (VidPutSetup): a
+ * device of 4 bits gets a palette of indices packed two a byte */
+static Boolean putDev4;
+
 static dword PaletteColor(const PutBitsArgs *pba, byte index)
 {
     const byte *e;
 
-    if ((pba->PBA_bm.B_type & BMT_PALETTE) && pba->PBA_pal &&
-	!(pba->PBA_flags & PBF_PAL_TYPE)) {
-	e = pba->PBA_pal + 3 * index;
-	return ((dword) e[0] << 16) | ((dword) e[1] << 8) | e[2];
+    if ((pba->PBA_bm.B_type & BMT_PALETTE) && pba->PBA_pal) {
+	if (pba->PBA_flags & PBF_PAL_TYPE) {
+	    /* BMPT_INDEX: the kernel mapped the bitmap's palette to the
+	     * device's indices (InitBitmapPalette; 4 bits: two a byte,
+	     * the low nibble the pixel's own) */
+	    index = pba->PBA_pal[index];
+	    if (putDev4)
+		index &= 0x0f;
+	} else {
+	    e = pba->PBA_pal + 3 * index;
+	    return ((dword) e[0] << 16) | ((dword) e[1] << 8) | e[2];
+	}
     }
     return ((dword) vidPalette[index].RGB_red << 16) |
 	   ((dword) vidPalette[index].RGB_green << 8) |
@@ -136,8 +149,23 @@ void VidPutSetup(const GState *gs, const Window *w, const PutBitsArgs *pba,
     c->VPS_fill.VDS_color = 0;
     c->VPS_fill.VDS_mix = MM_COPY;
     c->VPS_fill.VDS_mask = NULL;
+    c->VPS_fill.VDS_index = VID_NO_INDEX;
+    c->VPS_fill.VDS_map = 0;
+    c->VPS_fill.VDS_flags = 0;
+    c->VPS_fill.VDS_pattPos = 0;
     if (gs)
 	VidSetupDraw(gs, &gs->GS_areaAttr, w, &c->VPS_fill);
+    /* the format the kernel asked for (GrBitmapDraw: DR_VID_INFO) */
+    {
+	DriverRegs r;
+	const VideoDriverInfo *vdi;
+
+	memset(&r, 0, sizeof(r));
+	r.DR_esDi = (void *) w;
+	vdi = VidDevInfo(&r);
+	putDev4 = (Boolean) (vdi &&
+			     (vdi->VDI_bmFormat & BMT_FORMAT) == BMF_4BIT);
+    }
 }
 
 typedef struct {

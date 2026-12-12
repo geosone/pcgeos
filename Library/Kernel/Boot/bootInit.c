@@ -69,6 +69,7 @@
  */
 #include "kernelC.h"
 #include "gapi.h"
+#include "ghal.h"
 
 #include <initfile.h>
 #include <system.h>
@@ -127,8 +128,11 @@ static void LoadPowerDriver(void)
 				  &n)) {
 	gh = BootLoadDriver(name, SP_POWER_DRIVERS, POWER_PROTO_MAJOR,
 			POWER_PROTO_MINOR);
-	if (gh)
+	if (gh) {
 	    GeodeSetDefaultDriver(GDDT_POWER_MANAGEMENT, gh);
+	    /* the idle loop calls its DR_POWER_IDLE (Idle of the asm) */
+	    ghal_idle_set_hook(KernelPowerIdle);
+	}
     }
     /* a driver that wants them has hooked them */
     (void) SysIgnoreNotification(SST_DEVICE_POWER);

@@ -27,10 +27,15 @@
 #include "geodesConstant.h"
 #include "geosmod.h"
 #include <geosdriver.h>
+#include "ghal.h"
+
+#include <stdint.h>
 
 #include <string.h>
 
 static word systemDriverCount;
+
+static void GeodeDriverDeviceTable(GeodeHandle gh);
 
 DriverInfoStruct *GeodeDriverTable(GeodeHandle gh)
 {
@@ -48,6 +53,7 @@ GeodeLoadError GeodeInitDriver(GeodeHandle gh, dword appInfo)
 
     if (!dis || !dis->DIS_strategy)
 	return GLE_NOT_GEOS_EXECUTABLE_FILE;
+    GeodeDriverDeviceTable(gh);
     memset(&r, 0, sizeof(r));
     r.DR_bx = gh;
     r.DR_cx = appInfo >> 16;
@@ -134,4 +140,142 @@ void GeodeSetDefaultDriver(GeodeDefaultDriverType type, GeodeHandle gh)
     if ((type & 1) || type > GDDT_TASK)
 	KernelFatal(GEODE_SET_DEF_DRIVER_BAD_TYPE);
     defaultDrivers[type / 2] = gh;
+}
+
+/* ---------------------------------------------------------------------
+ * Device tables (Port32/ABI.md 7.2).  The asm's extended drivers had a
+ * DriverExtendedInfoTable resource, its handle in DEIS_resource; a C
+ * driver has the variable DriverDevices (a DriverDeviceTable), of which
+ * the kernel makes that resource.
+ * ------------------------------------------------------------------- */
+
+/* p, a pointer held in the module's data, as an address: + base for an
+ * inspected module (whose data hold addresses from 0) */
+#define DEV_AT(p, base)	((const void *) ((uintptr_t) (p) + (base)))
+
+/*
+ * The DOS16 resource of a device table: an LMem block with a
+ * DriverExtendedInfoTable header, a chunk with the chunk handles of the
+ * names (a 0 after the last, as the asm's tables had), a chunk per name
+ * and the info words (DEIT_infoTable: their offset in the block, 0 if
+ * the driver has none), unlocked, owned by `owner'.
+ */
+static MemHandle DeviceTableBlock(const DriverDeviceTable *t, uintptr_t base,
+				  GeodeHandle owner)
+{
+    const byte *names = DEV_AT(t->DDT_names, base);
+    word stride = t->DDT_stride ? t->DDT_stride : sizeof(const char *);
+    MemHandle mh;
+    DriverExtendedInfoTable *h;
+    ChunkHandle tab, info = 0;
+    word i, n = t->DDT_numDevices;
+
+    mh = MemAllocLMem(LMEM_TYPE_GENERAL, sizeof(DriverExtendedInfoTable));
+    if (!mh)
+	return 0;
+    MemLock(mh);
+    tab = LMemAlloc(mh, (word) ((n + 1) * sizeof(word)));
+    for (i = 0; i < n; i++) {
+	const char *s = DEV_AT(*(const char *const *) (names + i * stride),
+			       base);
+	word len = (word) (strlen(s) + 1);
+	ChunkHandle ch = LMemAlloc(mh, len);
+
+	memcpy(LMemDerefHandles(mh, ch), s, len);
+	((word *) LMemDerefHandles(mh, tab))[i] = ch;
+    }
+    ((word *) LMemDerefHandles(mh, tab))[n] = 0;
+    if (t->DDT_info) {
+	info = LMemAlloc(mh, (word) (n * sizeof(word)));
+	memcpy(LMemDerefHandles(mh, info), DEV_AT(t->DDT_info, base),
+	       n * sizeof(word));
+    }
+    h = MemDeref(mh);
+    h->DEIT_numDevices = n;
+    h->DEIT_ChunkHandle = tab;
+    h->DEIT_infoTable = info ?
+	(word) ((byte *) LMemDerefHandles(mh, info) - (byte *) h) : 0;
+    MemUnlock(mh);
+    HandleModifyOwner(mh, owner);
+    return mh;
+}
+
+/*
+ * GeodeInitDriver, before DR_INIT: an extended driver's device table as
+ * the resource in DEIS_resource (what glue's relocation of the
+ * resource's ID did), owned by the driver and freed with it.
+ */
+static void GeodeDriverDeviceTable(GeodeHandle gh)
+{
+    GeodeCore *c = GeodeCoreOf(gh);
+    DriverExtendedInfoStruct *dis =
+	(DriverExtendedInfoStruct *) GeodeDriverTable(gh);
+    const DriverDeviceTable *t;
+
+    if (!c || !dis ||
+	!(dis->DEIS_common.DIS_driverAttributes & DA_HAS_EXTENDED_INFO) ||
+	dis->DEIS_resource)
+	return;
+    t = ghal_module_symbol(c->GC_module, "DriverDevices");
+    if (t)
+	dis->DEIS_resource = DeviceTableBlock(t, 0, gh);
+}
+
+/* the whole of a file (ghal_mem), *size its length; NULL if unreadable */
+static byte *ReadWholeFile(FileHandle fh, dword *size)
+{
+    dword n = FileSize(fh), done;
+    byte *buf;
+    word chunk;
+
+    if (!n || n > (16ul << 20))
+	return NULL;
+    buf = ghal_mem_alloc(n, 0);
+    if (!buf)
+	return NULL;
+    FilePos(fh, 0, FILE_POS_START);
+    for (done = 0; done < n; done += chunk) {
+	chunk = n - done > 0x8000 ? 0x8000 : (word) (n - done);
+	if (FileRead(fh, buf + done, chunk, TRUE) != chunk) {
+	    ghal_mem_free(buf);
+	    return NULL;
+	}
+    }
+    *size = n;
+    return buf;
+}
+
+MemHandle DriverFileDeviceTable(FileHandle fh, word *driverType)
+{
+    dword size;
+    byte *img = ReadWholeFile(fh, &size);
+    ghal_module *m;
+    const GeosModuleInfo *gm;
+    const DriverExtendedInfoStruct *dis;
+    const DriverDeviceTable *t;
+    uintptr_t base;
+    MemHandle mh = 0;
+
+    *driverType = 0;
+    if (!img)
+	return 0;
+    if (ghal_module_inspect(img, size, &m) == GHAL_OK) {
+	gm = ghal_module_symbol(m, "__geos_module");
+	dis = ghal_module_symbol(m, "DriverTable");
+	t = ghal_module_symbol(m, "DriverDevices");
+	/* the data hold addresses from 0: where the module's 0 is, from
+	 * DriverTable's address and what __geos_module holds of it */
+	if (gm && gm->GM_magic == GEOS_MODULE_MAGIC &&
+	    gm->GM_version == GEOS_MODULE_VERSION && dis && t &&
+	    (gm->GM_attrs & GA_DRIVER) &&
+	    (uintptr_t) gm->GM_driverTable <= (uintptr_t) dis &&
+	    (dis->DEIS_common.DIS_driverAttributes & DA_HAS_EXTENDED_INFO)) {
+	    base = (uintptr_t) dis - (uintptr_t) gm->GM_driverTable;
+	    *driverType = dis->DEIS_common.DIS_driverType;
+	    mh = DeviceTableBlock(t, base, GeodeGetProcessHandle());
+	}
+	ghal_module_unload(m);
+    }
+    ghal_mem_free(img);
+    return mh;
 }

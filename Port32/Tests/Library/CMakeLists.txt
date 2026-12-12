@@ -341,7 +341,7 @@ geos_test_program(test_pref_mod
                   EMBED ui motif hostvid vidmem styles text ruler color
                         config pfmbtest ansic math berkeley stream serial
                         parallel prefcomp prefvid prefmous prefbg
-                        preflo saver svtest)
+                        preflo saver svtest hostmse msser)
 geos_add_test(library.pref.prefcomp test_pref_mod DISPLAY prefcomp)
 geos_add_test(library.pref.prefvid test_pref_mod DISPLAY prefvid)
 geos_add_test(library.pref.prefmous test_pref_mod DISPLAY prefmous)

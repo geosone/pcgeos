@@ -26,7 +26,11 @@
  * read from the frame buffer of the mode it set, the expected colors as
  * 5:6:5 keeps them (Q).  TEST_VGA16_WIN (driver.video.vga16.window)
  * makes the driver draw through the VESA window ([screen0] vesaLinear
- * false) as on a VBE 1.2 BIOS.
+ * false) as on a VBE 1.2 BIOS.  TEST_VGA (driver.video.vga, vga.geo) and
+ * TEST_SVGA (driver.video.svga, svga.geo) read the four planes and
+ * expect a color as the nearest of the 16, TEST_VGA8 (driver.video.vga8,
+ * vga8.geo) reads the indices and expects the nearest of the default
+ * palette; they check the dithering too.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -53,6 +57,46 @@ extern const unsigned long vga16_geode_size;
 #define DRIVER_NAME	"vga16.geo"
 #define DEVICE_NAME	"VESA Compatible SuperVGA: 800x600 64K-color"
 #define Q(c)		((unsigned long) (c) & 0xf8fcf8UL)
+#elif defined(TEST_VGA8)
+/* the VESA 256-color driver on the PC's video BIOS and frame buffer
+ * (dos32, ctest driver.video.vga8): 640x480, the pixels read from the
+ * frame buffer as indices of the default palette, a color as the
+ * nearest of the palette (Q) */
+extern const unsigned char vga8_geode[];
+extern const unsigned long vga8_geode_size;
+#define DRIVER_GEODE	vga8_geode
+#define DRIVER_SIZE	vga8_geode_size
+#define DRIVER_NAME	"vga8.geo"
+#define DEVICE_NAME	"VESA Compatible SuperVGA: 640x480 256-color"
+static unsigned long Q(unsigned long c);
+static byte QIndex(unsigned long c);
+#elif defined(TEST_VGA)
+/* the standard VGA driver on the PC's video BIOS and planes (dos32,
+ * ctest driver.video.vga): 640x480 in 16 colors, the pixels read from
+ * the four planes, a color as the nearest of the 16 (Q) */
+#ifdef TEST_SVGA
+/* (with TEST_SVGA: the Super VGA 16-color driver, svga.geo, ctest
+ * driver.video.svga: 800x600, the same planes) */
+extern const unsigned char svga_geode[];
+extern const unsigned long svga_geode_size;
+#define DRIVER_GEODE	svga_geode
+#define DRIVER_SIZE	svga_geode_size
+#define DRIVER_NAME	"svga.geo"
+#define DEVICE_NAME	"VESA Compatible Super VGA: 800x600 16-color"
+#define VGA_W		800
+#define VGA_H		600
+#else
+extern const unsigned char vga_geode[];
+extern const unsigned long vga_geode_size;
+#define DRIVER_GEODE	vga_geode
+#define DRIVER_SIZE	vga_geode_size
+#define DRIVER_NAME	"vga.geo"
+#define DEVICE_NAME	"VGA: 640x480 16-color"
+#define VGA_W		640
+#define VGA_H		480
+#endif
+static unsigned long Q(unsigned long c);
+static byte QIndex(unsigned long c);
 #else
 extern const unsigned char hostvid_geode[];
 extern const unsigned long hostvid_geode_size;
@@ -76,6 +120,13 @@ static GState gs;
 #define WHITE	Q(0xffffffUL)
 #define RED	Q(0xff0000UL)
 #define BLUE	Q(0x0000ffUL)
+#ifdef TEST_VGA8
+/* the pointer inverts by XOR 0Fh of the index (vga8Pointer.asm) */
+#define PTRINV(c)	Entry((byte) (QIndex(c) ^ 0x0f))
+static unsigned long Entry(byte i);
+#else
+#define PTRINV(c)	Q(~(c) & 0xffffff)
+#endif
 
 static void Put(const char *rel, const void *data, unsigned long size)
 {
@@ -98,7 +149,16 @@ static void Put(const char *rel, const void *data, unsigned long size)
     ghal_fs_close(f);
 }
 
-#ifdef TEST_VGA16
+#if defined(TEST_VGA16) || defined(TEST_VGA8)
+#ifdef TEST_VGA8
+#define FB_W	640
+#define FB_H	480
+#define FB_BITS	8
+#else
+#define FB_W	800
+#define FB_H	600
+#define FB_BITS	16
+#endif
 static const uint16_t *fb;
 static const byte *vesaWin;			/* no linear buffer: the window */
 static unsigned fbScan, winNum, winGran;
@@ -127,14 +187,14 @@ static void MapFrameBuffer(void)
     b = m.ptr;
     printf("mode %lx: %ux%u, %u bits\n", (unsigned long) r.ecx,
 	   b[0x12] | b[0x13] << 8, b[0x14] | b[0x15] << 8, b[0x19]);
-    CHECK((b[0x12] | b[0x13] << 8) == 800 && b[0x19] == 16);
+    CHECK((b[0x12] | b[0x13] << 8) == FB_W && b[0x19] == FB_BITS);
     fbScan = (unsigned) (b[0x10] | b[0x11] << 8);
     lfb = (uint32_t) b[0x28] | (uint32_t) b[0x29] << 8 |
 	  (uint32_t) b[0x2a] << 16 | (uint32_t) b[0x2b] << 24;
-#ifndef TEST_VGA16_WIN
+#if !defined(TEST_VGA16_WIN) && !defined(TEST_VGA8_WIN)
     if ((b[0] & 0x80) && lfb) {
 	printf("linear frame buffer at %lx\n", (unsigned long) lfb);
-	CHECK(ghal_phys_map(lfb, fbScan * 600, &p) == GHAL_OK);
+	CHECK(ghal_phys_map(lfb, fbScan * FB_H, &p) == GHAL_OK);
 	fb = p;
     } else
 #endif
@@ -167,7 +227,11 @@ static uint16_t WinRead(uint32_t off)
     r.ebx = winNum;
     r.edx = off / winGran;
     ghal_dos_int(0x10, &r);
+#ifdef TEST_VGA8
+    v = vesaWin[off % winGran];
+#else
     v = *(const uint16_t *) (vesaWin + off % winGran);
+#endif
     memset(&r, 0, sizeof(r));
     r.eax = 0x4f05;
     r.ebx = winNum;
@@ -176,6 +240,42 @@ static uint16_t WinRead(uint32_t off)
     return v;
 }
 
+#ifdef TEST_VGA8
+/* the kernel's default palette and its MapRGBtoIndex (graphicsInt.h) */
+extern const byte grDefaultPalette[256 * 3];
+byte GrMapRGBtoIndex(const byte *palette, word last, byte red, byte green,
+		     byte blue);
+
+static byte QIndex(unsigned long c)
+{
+    return GrMapRGBtoIndex(grDefaultPalette, 255, (byte) (c >> 16),
+			   (byte) (c >> 8), (byte) c);
+}
+
+static unsigned long Entry(byte i)
+{
+    const byte *e = &grDefaultPalette[i * 3];
+
+    return (unsigned long) e[0] << 16 | (unsigned long) e[1] << 8 | e[2];
+}
+
+static unsigned long Q(unsigned long c)
+{
+    return Entry(QIndex(c));
+}
+
+/* an index of the default palette */
+static unsigned long Pixel(int x, int y)
+{
+    uint32_t off = (uint32_t) y * fbScan + (uint32_t) x;
+
+    if (fb)
+	return Entry(((const byte *) fb)[off]);
+    if (vesaWin)
+	return Entry((byte) WinRead(off));
+    return 0xdeadbe;
+}
+#else
 /* CLR24GetPixel of vga16Macro.def */
 static unsigned long Pixel(int x, int y)
 {
@@ -190,6 +290,63 @@ static unsigned long Pixel(int x, int y)
 	return 0xdeadbe;
     return (unsigned long) (v & 0xf800) << 8 | (unsigned long) (v & 0x07e0) << 5 |
 	   (unsigned long) (v & 0x001f) << 3;
+}
+#endif
+#elif defined(TEST_VGA)
+/* the 16 colors of the default palette (vgacomPalette.asm) */
+static const unsigned long vgaColors[16] = {
+    0x000000, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xaa5500,
+    0xaaaaaa, 0x555555, 0x5555ff, 0x55ff55, 0x55ffff, 0xff5555, 0xff55ff,
+    0xffff55, 0xffffff
+};
+static const byte *planes;
+
+/* the nearest of the 16 as the kernel's MapRGBtoIndex finds it */
+static byte QIndex(unsigned long c)
+{
+    unsigned best = 0xffff, d, i, k, m, x[3];
+    byte index = 0;
+
+    for (i = 0; i < 16; i++) {
+	m = 0;
+	d = 0;
+	for (k = 0; k < 3; k++) {
+	    unsigned a = (unsigned) (c >> (16 - 8 * k)) & 0xff;
+	    unsigned b = (unsigned) (vgaColors[i] >> (16 - 8 * k)) & 0xff;
+
+	    x[k] = a > b ? a - b : b - a;
+	    d += x[k];
+	    if (x[k] >= m)
+		m = x[k];
+	}
+	if (d + m < best) {
+	    best = d + m;
+	    index = (byte) i;
+	}
+    }
+    return index;
+}
+
+static unsigned long Q(unsigned long c)
+{
+    return vgaColors[QIndex(c)];
+}
+
+/* the four planes at A0000h, a plane at a time (read map select) */
+static unsigned long Pixel(int x, int y)
+{
+    unsigned p, i = 0;
+    byte bit = (byte) (0x80 >> (x & 7));
+
+    if (!planes)
+	return 0xdeadbe;
+    for (p = 0; p < 4; p++) {
+	ghal_io_out16(0x3ce, (uint16_t) (0x04 | p << 8));
+	if (planes[(unsigned) y * (VGA_W / 8) + (unsigned) x / 8] & bit)
+	    i |= 1u << p;
+    }
+    ghal_io_out16(0x3ce, 0x0004);
+    return vgaColors[i];
 }
 #else
 static unsigned long Pixel(int x, int y)
@@ -215,6 +372,10 @@ static void SetColor(unsigned long rgb)
     gs.GS_areaAttr.CA_colorRGB.RGB_red = (byte) (rgb >> 16);
     gs.GS_areaAttr.CA_colorRGB.RGB_green = (byte) (rgb >> 8);
     gs.GS_areaAttr.CA_colorRGB.RGB_blue = (byte) rgb;
+#if defined(TEST_VGA) || defined(TEST_VGA8)
+    /* GrSetColor's index: the nearest of the palette (no dithering) */
+    gs.GS_areaAttr.CA_colorIndex = QIndex(rgb);
+#endif
 }
 
 static Boolean Rect(int l, int t, int r, int b)
@@ -338,7 +499,7 @@ int main(int argc, char **argv)
     CHECK(DriverCall(dis, DR_VID_INFO, &r));
     CHECK(vdi->VDI_device == 0xffff);
     memset(&r, 0, sizeof(r));
-#ifdef TEST_VGA16_WIN
+#if defined(TEST_VGA16_WIN) || defined(TEST_VGA8_WIN)
     InitFileWriteBoolean("screen0", "vesaLinear", FALSE);
 #endif
     r.DR_dsSi = DEVICE_NAME;
@@ -346,8 +507,29 @@ int main(int argc, char **argv)
     CHECK(!DriverCall(dis, DRE_SET_DEVICE, &r) && r.DR_ax == DP_PRESENT);
     memset(&r, 0, sizeof(r));
     CHECK(!DriverCall(dis, DR_VID_INFO, &r) && r.DR_dsSi == vdi);
+#ifdef TEST_VGA
+    CHECK(vdi->VDI_device == 0 && vdi->VDI_bmFormat == BMF_4BIT &&
+	  vdi->VDI_nColors == 4);
+    CHECK(vdi->VDI_pageW == VGA_W && vdi->VDI_pageH == VGA_H);
+    {
+	void *p;
+
+	CHECK(ghal_phys_map(0xa0000, 0x10000, &p) == GHAL_OK);
+	planes = p;
+    }
+#elif defined(TEST_VGA16)
+    /* the second device of the table (VideoDevice 2) */
+    CHECK(vdi->VDI_device == 2 && vdi->VDI_bmFormat == BMF_24BIT);
+#elif defined(TEST_VGA8)
+    CHECK(vdi->VDI_device == 0 && vdi->VDI_bmFormat == BMF_8BIT &&
+	  vdi->VDI_nColors == 8);
+    CHECK(vdi->VDI_pageW == 640 && vdi->VDI_pageH == 480);
+    MapFrameBuffer();
+#else
     CHECK(vdi->VDI_device == 0 && vdi->VDI_bmFormat == BMF_24BIT);
-#ifdef TEST_VGA16
+#endif
+#if defined(TEST_VGA) || defined(TEST_VGA8)
+#elif defined(TEST_VGA16)
     CHECK(vdi->VDI_pageW == 800 && vdi->VDI_pageH == 600);
     MapFrameBuffer();
 #else
@@ -482,7 +664,7 @@ int main(int argc, char **argv)
 	r.DR_dsSi = (void *) ptr;
 	CHECK(!DriverCall(dis, DR_VID_SETPTR, &r));
 	CHECK(Pixel(149, 119) == 0 && Pixel(150, 119) == WHITE &&
-	      Pixel(149, 120) == Q(~RED & 0xffffff) && Pixel(151, 121) == RED);
+	      Pixel(149, 120) == PTRINV(RED) && Pixel(151, 121) == RED);
 	Call(DR_VID_HIDEPTR, 0, 0);
 	CHECK(Pixel(149, 119) == RED && Pixel(149, 120) == RED);
     }
@@ -584,6 +766,27 @@ int main(int argc, char **argv)
 	PutBits(30, 150, &pba);
 	CHECK(Pixel(30, 150) == Q(0xaa0000) && Pixel(31, 150) == WHITE &&
 	      Pixel(30, 151) == Q(0x0000aa) && Pixel(31, 151) == 0);
+#if defined(TEST_VGA) || defined(TEST_VGA8)
+	/* a palette of the device's indices (BMPT_INDEX, as the kernel's
+	 * InitBitmapPalette makes it for a palette device): pixel 4 is
+	 * index 1 (blue), pixel 15 index 4 (red) */
+	{
+	    static byte map[256];
+
+	    map[0x04] = 1;
+	    map[0x0f] = 4;
+	    map[0x01] = 0;
+	    map[0x00] = 15;
+	    pba.PBA_bm.B_type = BMF_4BIT | BMT_PALETTE;
+	    pba.PBA_pal = map;
+	    pba.PBA_flags = PBF_PAL_TYPE;
+	    PutBits(30, 150, &pba);
+	    CHECK(Pixel(30, 150) == Q(0x0000aa) && Pixel(31, 150) == Q(0xaa0000) &&
+		  Pixel(31, 151) == WHITE);
+	    pba.PBA_pal = NULL;
+	    pba.PBA_flags = 0;
+	}
+#endif
 	/* with a mask: only the masked-in pixels */
 	SetColor(WHITE);
 	Rect(40, 150, 49, 151);
@@ -840,6 +1043,51 @@ int main(int argc, char **argv)
 	      Pixel(64, 50) == WHITE);
 	MemFree(mh);
     }
+
+#ifdef TEST_VGA
+    /* SetDither: a grey of 128 is level 8 in all four planes, a
+     * checkerboard of white and black; turned by the pattern position */
+    gs.GS_mixMode = MM_COPY;
+    gs.GS_areaAttr.CA_flags = AO_MASK_1 | AO_MASK_1_COPY;
+    SetColor(0x808080UL);
+    gs.GS_areaAttr.CA_colorIndex = 7;
+    gs.GS_areaAttr.CA_mapMode = CMT_DITHER;
+    CHECK(!Rect(300, 100, 307, 103));
+    CHECK(Pixel(300, 100) == WHITE && Pixel(301, 100) == 0 &&
+	  Pixel(300, 101) == 0 && Pixel(301, 101) == WHITE &&
+	  Pixel(307, 103) == WHITE);
+    win.w.W_pattPos = 1;
+    CHECK(!Rect(300, 100, 307, 103));
+    CHECK(Pixel(300, 100) == 0 && Pixel(301, 100) == WHITE);
+    win.w.W_pattPos = 0;
+    /* AO_USE_INDEX: the index, not dithered */
+    gs.GS_areaAttr.CA_flags = AO_MASK_1 | AO_MASK_1_COPY | AO_USE_INDEX;
+    CHECK(!Rect(300, 100, 307, 103));
+    CHECK(Pixel(300, 100) == 0xaaaaaaUL && Pixel(301, 100) == 0xaaaaaaUL);
+    gs.GS_areaAttr.CA_mapMode = 0;
+#endif
+#ifdef TEST_VGA8
+    /* SetDither: a grey of 128 is step 2 (66h) of the cube with 26 over
+     * it: step 3 (99h) where the cutoff is below 26; turned by the
+     * pattern position */
+    gs.GS_mixMode = MM_COPY;
+    gs.GS_areaAttr.CA_flags = AO_MASK_1 | AO_MASK_1_COPY;
+    SetColor(0x808080UL);
+    gs.GS_areaAttr.CA_colorIndex = 7;
+    gs.GS_areaAttr.CA_mapMode = CMT_DITHER;
+    CHECK(!Rect(300, 100, 307, 103));
+    CHECK(Pixel(300, 100) == 0x999999UL && Pixel(301, 100) == 0x666666UL &&
+	  Pixel(302, 100) == 0x999999UL && Pixel(300, 101) == 0x666666UL &&
+	  Pixel(301, 101) == 0x999999UL);
+    win.w.W_pattPos = 1;
+    CHECK(!Rect(300, 100, 307, 103));
+    CHECK(Pixel(300, 100) == 0x666666UL && Pixel(301, 100) == 0x999999UL);
+    win.w.W_pattPos = 0;
+    gs.GS_areaAttr.CA_flags = AO_MASK_1 | AO_MASK_1_COPY | AO_USE_INDEX;
+    CHECK(!Rect(300, 100, 307, 103));
+    CHECK(Pixel(300, 100) == 0xaaaaaaUL && Pixel(301, 100) == 0xaaaaaaUL);
+    gs.GS_areaAttr.CA_mapMode = 0;
+#endif
 
     /* the palette */
     {

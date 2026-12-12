@@ -163,6 +163,12 @@ void        ghal_ctx_destroy(ghal_ctx *c);
  * asynchronous event (a ghal_irq handler) with the critical section
  * released, return inside it.  May return early. */
 void        ghal_idle(void);
+/* A routine ghal_idle calls first, with the critical section released
+ * and interrupts on (NULL: none): the kernel's call of the power
+ * driver's DR_POWER_IDLE, which may halt the CPU until the next
+ * interrupt (dos32: hltpwr, APM's CPU idle), as the asm kernel's Idle
+ * did.  It returns after an interrupt at the latest. */
+void        ghal_idle_set_hook(void (*hook)(void));
 
 /* ---------------------------------------------------------------------
  * ghal_hostlock -- serialize calls into non-reentrant host services;
@@ -397,6 +403,25 @@ __attribute__((noreturn))
 void        ghal_exit(int how);
 
 /* ---------------------------------------------------------------------
+ * ghal_cleanup -- what a driver changed in the host, given back when the
+ * program ends without the driver having done it: ghal_exit (a fatal
+ * error), a fault no handler took, exit or the end of main.  The
+ * functions run last added first, each once, before the GHAL's own
+ * restoring (dos32: the interrupt vectors and the timer).  A driver adds
+ * one when it changes the host (the video mode) and removes it when it
+ * gives the host back itself.  The pair (fn, ctx) names the entry; adding
+ * it again does nothing.  Up to 16 (GHAL_ERR_NOMEM).  fn may run in a
+ * fault's context: keep it short.
+ *
+ * dos32: error lines logged while a cleanup function is registered are
+ * written again after the functions ran (the graphics mode hid them).
+ * ------------------------------------------------------------------- */
+
+typedef void (*ghal_cleanup_fn)(void *ctx);
+ghal_status ghal_cleanup_add(ghal_cleanup_fn fn, void *ctx);
+void        ghal_cleanup_remove(ghal_cleanup_fn fn, void *ctx);
+
+/* ---------------------------------------------------------------------
  * ghal_caps -- what this host offers.
  * ------------------------------------------------------------------- */
 
@@ -603,6 +628,12 @@ typedef struct ghal_dos_regs {
  * driver ...) with r in and out. */
 ghal_status ghal_dos_int(unsigned vector, ghal_dos_regs *r);
 
+/* Far call of a real-mode procedure at r->cs:r->ip that returns with
+ * RETF (DPMI 0301h), r in and out: code in conventional memory, e.g.
+ * the power driver's "sti; hlt; retf" (HLT is privileged in protected
+ * mode under DPMI, not in real mode). */
+ghal_status ghal_dos_call(ghal_dos_regs *r);
+
 /* A pointer to a linear address of the first megabyte (1 .. 0xfffff;
  * the BIOS data area is at 0x400, VGA memory at 0xa0000), or NULL. */
 void       *ghal_dos_ptr(uint32_t linear);
@@ -629,6 +660,20 @@ void        ghal_dos_mem_free(ghal_dos_mem *m);
  * above it a DPMI mapping (0800h).  Unmap with the same pointer. */
 ghal_status ghal_phys_map(uint32_t phys, uint32_t size, void **out);
 void        ghal_phys_unmap(void *p, uint32_t size);
+
+/* A real-mode callback (DPMI 0303h): a far address seg:off that
+ * real-mode code (a DOS mouse driver's event handler, INT 33h 000Ch)
+ * calls with a far CALL; fn runs then as an interrupt handler would
+ * (interrupts off, inside ghal_crit, ghal_irq_active() true) with r the
+ * real-mode registers of the call; what it leaves in r goes back, and
+ * the callback returns with RETF.  The caller's stack is at
+ * ghal_dos_ptr(r->ss * 16 + r->sp).  Up to four.  Whoever handed the
+ * address to real-mode code takes it back there before the free (and in
+ * a ghal_cleanup function, for a crash). */
+typedef void (*ghal_dos_callback_fn)(ghal_dos_regs *r, void *ctx);
+ghal_status ghal_dos_callback_alloc(ghal_dos_callback_fn fn, void *ctx,
+                                    uint16_t *seg, uint16_t *off);
+void        ghal_dos_callback_free(uint16_t seg, uint16_t off);
 
 /* ---------------------------------------------------------------------
  * ghal_serial -- a serial port of the host (GHAL-Concept.md section 5),

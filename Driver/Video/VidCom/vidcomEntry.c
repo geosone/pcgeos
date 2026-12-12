@@ -28,7 +28,8 @@
 #include <sem.h>
 
 sword vidPtrX, vidPtrY;
-const VidDrawState vidInvertState = { 0, MM_INVERT, NULL, { 0 } };
+const VidDrawState vidInvertState = { 0, MM_INVERT, NULL, { 0 },
+				      VID_NO_INDEX, 0, 0, 0 };
 static Handle exclusiveGState;
 static Boolean exclusiveCausedAbort;
 

@@ -147,12 +147,48 @@ static void CheckFormat(DriverRegs *r, Boolean set)
     }
 }
 
+/*
+ * The device for the Sound module (no asm original: the host's audio,
+ * whatever it is: synth and samples, no timer 2); the kernel
+ * makes the device table resource of it (CInclude/geosdriver.h).
+ */
+static const char *const hostDeviceNames[] = { "Host Sound" };
+static const word hostDeviceInfo[] = {
+    SWOD_IS_SYNTH_DEVICE | SWOD_IS_SAMPLE_DEVICE
+};
+const DriverDeviceTable DriverDevices = {
+    1, hostDeviceNames, hostDeviceInfo, 0
+};
+
+/* EnumerateDevice of the asm drivers: FALSE if the name in DR_dsSi is
+ * (the start of) the device's, else DP_INVALID_DEVICE in ax */
+static Boolean HostEnumerateDevice(DriverRegs *r)
+{
+    const char *a = r->DR_dsSi, *b = hostDeviceNames[0];
+
+    if (a)
+	for (; *a && *a == *b; a++, b++)
+	    ;
+    if (!a || *a) {
+	r->DR_ax = (word) DP_INVALID_DEVICE;
+	return TRUE;
+    }
+    return FALSE;
+}
+
 static Boolean Strategy(word fn, DriverRegs *r)
 {
     HostDAC *d;
     Boolean err = FALSE;
 
     switch (fn) {
+    case DRE_TEST_DEVICE:
+	if (HostEnumerateDevice(r))
+	    return TRUE;
+	r->DR_ax = DP_PRESENT;
+	return FALSE;
+    case DRE_SET_DEVICE:
+	return HostEnumerateDevice(r);
     case DR_INIT:
 	return Init();
     case DR_EXIT:
@@ -250,6 +286,9 @@ static Boolean Strategy(word fn, DriverRegs *r)
     return err;
 }
 
-DriverInfoStruct DriverTable = {
-    DRIVER_STRATEGY(Strategy), DA_CHARACTER, DRIVER_TYPE_SOUND
+/* an extended driver, as the DOS sound drivers, for the Sound module's
+ * list (DriverDevices) */
+DriverExtendedInfoStruct DriverTable = {
+    { DRIVER_STRATEGY(Strategy), DA_HAS_EXTENDED_INFO, DRIVER_TYPE_SOUND },
+    0
 };

@@ -22,6 +22,41 @@
 
 MOUSE_DRIVER_TABLE(3, 0);		/* MOUSE_NUM_BUTTONS */
 
+/* the device names of the asm's MouseExtendedInfoSeg (the bus mice are
+ * commented out there too), all serial; the kernel makes the resource of
+ * them (CInclude/geosdriver.h) */
+static const char *const mouseNames[] = {
+    "Mouse Systems Serial",
+    "PC-Mouse Serial",
+    "Mouse Systems-compatible Serial",
+    "Other 3-button Serial",
+    "IMSI OptiMouse",
+    "Artec AM-21 Plus (Mouse Systems Mode)",
+    "CMS Mini Mouse Serial",
+    "CMS Hi-res Mini Mouse Serial",
+    "Commax Witty Mouse (Mouse Systems Mode)",
+    "Commax Fancy Mouse (Mouse Systems Mode)",
+    "Commax Witty Ball (Mouse Systems Mode)",
+    "DFI DMS-200 Mouse (Mouse Systems Mode)",
+    "DFI DMS-200H Mouse (Mouse Systems Mode)",
+    "Focus FT-100 Tracker (Mouse Systems Mode)",
+    "Fulcrum Trackball Plus (Mouse Systems Mode)",
+    "ITAC Mouse-trak Serial (Mouse Systems Mode)",
+    "Genius Serial (Mouse Systems Mode)",
+    "MicroSpeed PC-Trac Serial (Mouse Systems Mode)",
+    "MicroSpeed FastTRAP Serial (Mouse Systems Mode)",
+    "The White Mouse Serial (Mouse Systems Mode)",
+    "Laser 3-button Serial (Mouse Systems Mode)",
+    "Qtronix Mighty Cat"
+};
+#define NUM_NAMES	(sizeof(mouseNames) / sizeof(mouseNames[0]))
+static const word mouseInfo[NUM_NAMES] = {
+    [0 ... NUM_NAMES - 1] = MEI_SERIAL
+};
+const DriverDeviceTable DriverDevices = {
+    NUM_NAMES, mouseNames, mouseInfo, 0
+};
+
 #define DEF_PORT	SERIAL_COM1
 #define DEF_FORMAT	SERIAL_FORMAT(SERIAL_PARITY_NONE, 0, SL_8BITS)
 #define DEF_MODEM	SMC_OUT2

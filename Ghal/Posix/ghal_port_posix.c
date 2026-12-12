@@ -71,6 +71,12 @@ ghal_status ghal_dos_int(unsigned vector, ghal_dos_regs *r)
     return GHAL_ERR_UNSUPPORTED;
 }
 
+ghal_status ghal_dos_call(ghal_dos_regs *r)
+{
+    (void)r;
+    return GHAL_ERR_UNSUPPORTED;
+}
+
 void *ghal_dos_ptr(uint32_t linear)
 {
     (void)linear;
@@ -99,6 +105,24 @@ ghal_status ghal_phys_map(uint32_t phys, uint32_t size, void **out)
 }
 
 void ghal_phys_unmap(void *p, uint32_t size) { (void)p; (void)size; }
+
+ghal_status ghal_dos_callback_alloc(ghal_dos_callback_fn fn, void *ctx,
+                                    uint16_t *seg, uint16_t *off)
+{
+    (void)fn;
+    (void)ctx;
+    if (seg)
+        *seg = 0;
+    if (off)
+        *off = 0;
+    return GHAL_ERR_UNSUPPORTED;
+}
+
+void ghal_dos_callback_free(uint16_t seg, uint16_t off)
+{
+    (void)seg;
+    (void)off;
+}
 
 /* ------------------------------------------------------------------ */
 /* rings                                                              */

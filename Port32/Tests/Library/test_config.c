@@ -8,7 +8,8 @@
  * the objects, change and save them (the ini file has the new values),
  * reset a change, read the date control's month and year, and make the
  * device list's category of the memory video drivers (MVID) from
- * SYSTEM/VIDEO.
+ * SYSTEM/VIDEO, and the video drivers' category with the devices of
+ * their device tables (hostvid's, ABI.md 7.2).
  *
  * CONFIG_SHOT=<file with %d>: the screen (640x480) as a PPM after the
  * load (step 2).
@@ -178,6 +179,7 @@ int main(int argc, char **argv)
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/VIDEO", NULL, 0);
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
+    Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
     Put("PRIVDATA", NULL, 0);
     Put("PRIVDATA/PREF", NULL, 0);
     ClearDir("PRIVDATA/PREF");
@@ -237,6 +239,9 @@ int main(int argc, char **argv)
     step(6);
     printf("device list: file %u, category %u, vidmem.geo element %u (of "
 	   "%u, the first \"%s\")\n", V(0), V(1), V(2), V(3), st->CFTS_text);
+    step(7);
+    printf("video devices: category %u, %u devices, \"Host Display: "
+	   "640x480\" %u\n", V(0), V(1), V(2));
 
     printf("geode checks: %u, failed %u (first at cfgtest.goc line %u)\n",
 	   st->CFTS_checks, st->CFTS_fails, st->CFTS_failLine);

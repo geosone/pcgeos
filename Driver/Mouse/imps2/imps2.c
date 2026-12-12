@@ -25,6 +25,14 @@
 
 MOUSE_DRIVER_TABLE(3, 0);		/* MOUSE_NUM_BUTTONS */
 
+/* the device names of the asm's MouseExtendedInfoSeg (MOUSE_HAS_WHEEL);
+ * the kernel makes the resource of them (CInclude/geosdriver.h) */
+static const char *const mouseNames[] = {
+    "Intellimouse-compatible PS/2 Wheel Mouse"
+};
+static const word mouseInfo[] = { MEI_WHEEL };
+const DriverDeviceTable DriverDevices = { 1, mouseNames, mouseInfo, 0 };
+
 const byte mouseRates[] = { 10, 20, 40, 60, 80, 100, 200, 255 };
 const word mouseNumRates = sizeof(mouseRates);
 static const byte mouseRateCmds[] = {

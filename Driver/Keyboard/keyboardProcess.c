@@ -515,8 +515,16 @@ static Boolean KbdStrategy(word function, DriverRegs *r)
     }
 }
 
-DriverInfoStruct DriverTable = {
-    DRIVER_STRATEGY(KbdStrategy), 0, DRIVER_TYPE_INPUT
+/*
+ * An extended driver, as the asm (keyboardGeode.def): the device table
+ * (KbdExtendedInfoSeg, the name of the keyboard map) is DriverDevices,
+ * in the geode's own file made by CMake (geos_keyboard); the kernel makes
+ * the resource of it (CInclude/geosdriver.h).  As the asm, the driver
+ * has no DRE_TEST_DEVICE or DRE_SET_DEVICE.
+ */
+DriverExtendedInfoStruct DriverTable = {
+    { DRIVER_STRATEGY(KbdStrategy), DA_HAS_EXTENDED_INFO, DRIVER_TYPE_INPUT },
+    0
 };
 
 /* ---------------------------------------------------------------------

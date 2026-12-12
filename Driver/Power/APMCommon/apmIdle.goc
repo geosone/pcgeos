@@ -1,0 +1,198 @@
+/*
+ * apmIdle.goc -- idle, suspend and resume of the APM power drivers
+ * (apmIdle.asm).
+ *
+ * DR_POWER_IDLE: when a suspend is pending (AOIS_SUSPEND: the long term
+ * idle away from the mains, a BIOS request, POWER_ESC_SUSPEND, the user
+ * said yes) the machine is suspended (5307h, all devices, suspend) and
+ * recovered when the BIOS returns; otherwise the CPU idles (5305h: the
+ * BIOS may halt or slow it until the next interrupt; with
+ * APMSF_CPU_IDLE_SLOWS_PROCESSOR, DR_POWER_NOT_IDLE asks for the full
+ * speed again, 5306h).  The kernel calls DR_POWER_IDLE from its idle
+ * loop with interrupts on (Port32/ABI.md 7.7).
+ *
+ * DR_POWER_LONG_TERM_IDLE (the screen saver's time): with no restricted
+ * device on and the AC adapter off, the next idle suspends (carry set:
+ * done); otherwise the screen saver goes on (carry clear).
+ *
+ * The recovery: the on/off routines, the devices set again, the warnings
+ * cleared, the password asked for, the screen saver restarted when it
+ * is on ("[ui] screenBlanker").  The asm set the clock from APMReadRTC
+ * (empty for a PC: TimerSetDateAndTime got what was in the registers);
+ * the C kernel's clock comes from the host (GHAL) and is right after a
+ * suspend, so the time is not set here.
+ */
+@include <stdapp.goh>
+@include <gcnlist.goh>
+#include "apm.h"
+#include <initfile.h>
+#include <sysstats.h>
+#include <geoworks.h>
+#include <Internal/im.h>
+#include <string.h>
+
+void APMSendSuspendResumeGCN(word type)
+{
+    EventHandle ev = @record null::MSG_META_NOTIFY(
+	MANUFACTURER_ID_GEOWORKS, GWNT_INSTANT_SUSPEND_RESUME_NOTIFICATION,
+	type);
+
+    (void) GCNListSend(MANUFACTURER_ID_GEOWORKS,
+		       GCNSLT_INSTANT_SUSPEND_RESUME_NOTIFICATIONS, ev, 0,
+		       GCNLSF_FORCE_QUEUE);
+}
+
+/* APMUpdateClocks: see above; the RTC is the host's */
+static void APMUpdateClocks(void)
+{
+    APMReadRTC();
+}
+
+void APMRecoverFromSuspend(PowerNotifyChange change)
+{
+    Boolean blanker;
+
+    suspendRecover = TRUE;
+    APMUpdateClocks();
+    APMEnforceWorldView();
+    APMCallPowerNotifyCallbacks(change);
+    currentWarnings = reportedWarnings = 0;
+    PowerPromptForPassword();
+    if (!InitFileReadBoolean("ui", "screenBlanker", &blanker) && blanker)
+	APMRestartScreenSaver();
+    suspendRecover = FALSE;
+}
+
+/* APMSuspendMachine */
+static void APMSuspendMachine(void)
+{
+    ghal_dos_regs r;
+
+    suspendRequestCountdown = MAX_SUSPEND_REQUEST_LIMIT;
+    APMCallPowerNotifyCallbacks(PNC_POWER_SHUTTING_OFF);
+    APMHoldUpInput(TRUE);
+    memset(&r, 0, sizeof(r));
+    r.ebx = APMDID_ALL_BIOS_DEVICES;
+    r.ecx = APMS_SUSPEND;
+    APMLockBIOS();
+    (void) CallAPM(APMSC_SET_DEVICE_STATE, &r);	/* back on resume */
+    APMUnlockBIOS();
+    APMInstallPasswordMonitor();
+    APMRecoverFromSuspend(PNC_POWER_TURNING_ON);
+    APMHoldUpInput(FALSE);
+}
+
+/* the suspend of APMIdle, in the UI thread (see APMIdle) */
+static Boolean suspendPosted;
+
+static void APMSuspendInUI(word ax, word bx, word cx, word dx, word si,
+			   word di)
+{
+    (void) ax; (void) bx; (void) cx; (void) dx; (void) si; (void) di;
+    powerDownOnIdle &= ~AOIS_ON_STAND_BY;
+    APMSuspendMachine();
+    powerDownOnIdle &= ~AOIS_SUSPEND;
+    APMSendSuspendResumeGCN(APM_ISRT_RESUME);
+    currentWarnings &= ~PW_APM_BIOS_STAND_BY_REQUEST;
+    suspendPosted = FALSE;
+}
+
+/*
+ * APMIdle.  The asm suspended from the idle call itself.  The C kernel
+ * calls DR_POWER_IDLE on the stack of the thread that blocked last, with
+ * no thread to run: the suspend and its recovery (on/off routines that
+ * may block, the init file, GCN lists, messages) cannot run there, so
+ * the idle hands them to the UI thread, which runs next.
+ */
+void APMIdle(void)
+{
+    ghal_dos_regs r;
+
+    if (powerDownOnIdle & AOIS_SUSPEND) {
+	/* without a UI it stays pending */
+	if (!suspendPosted && SysGetInfo(SGIT_UI_PROCESS)) {
+	    suspendPosted = TRUE;
+	    CallRoutineInUI(APMSuspendInUI, 0, 0, 0, 0, 0);
+	}
+	return;
+    }
+    if (supportFlags & APMSF_CPU_IDLE_SLOWS_PROCESSOR)
+	powerDownOnIdle |= AOIS_ON_STAND_BY;
+    memset(&r, 0, sizeof(r));
+    APMLockBIOS();
+    (void) CallAPM(APMSC_CPU_IDLE, &r);
+    APMUnlockBIOS();
+    currentWarnings &= ~PW_APM_BIOS_STAND_BY_REQUEST;
+}
+
+void APMNotIdle(void)
+{
+    ghal_dos_regs r;
+
+    if (!(supportFlags & APMSF_CPU_IDLE_SLOWS_PROCESSOR) ||
+	!(powerDownOnIdle & AOIS_ON_STAND_BY))
+	return;
+    memset(&r, 0, sizeof(r));
+    APMLockBIOS();
+    (void) CallAPM(APMSC_CPU_BUSY, &r);
+    APMUnlockBIOS();
+    powerDownOnIdle &= ~AOIS_ON_STAND_BY;
+}
+
+Boolean APMLongTermIdle(void)
+{
+    DriverRegs r;
+    word reason;
+
+    if (APMVerifyLongTermIdleOK(&reason))
+	return TRUE;			/* a device is in use */
+    memset(&r, 0, sizeof(r));
+    if (!APMGetStatusACLine(&r) && ((word) r.DR_ax & PS_AC_ADAPTER_CONNECTED))
+	return FALSE;			/* on the mains: the screen saver */
+    powerDownOnIdle |= AOIS_SUSPEND;
+    APMSendSuspendResumeGCN(APM_ISRT_SUSPEND);
+    InitFileCommit();
+    return TRUE;
+}
+
+/* the string of each device in the order of the status arrays */
+static word DeviceString(word i)
+{
+    if (i < NUM_SERIAL_PORTS)
+	return APMS_STR_SERIAL_ON;
+    if (i < NUM_SERIAL_PORTS + NUM_PARALLEL_PORTS)
+	return APMS_STR_PARALLEL_ON;
+    return APMS_STR_DISPLAY_ON;
+}
+
+/* APMVerifyLongTermIdleOK: TRUE (with *reason, the string of the last
+ * one) if a restricted device is on */
+Boolean APMVerifyLongTermIdleOK(word *reason)
+{
+    const byte *status[NUM_OF_DEVICES];
+    word i, n = 0, errors = 0;
+
+    for (i = 0; i < NUM_SERIAL_PORTS; i++)
+	status[n++] = &serialPowerStatus[i];
+    for (i = 0; i < NUM_PARALLEL_PORTS; i++)
+	status[n++] = &parallelPowerStatus[i];
+    for (i = 0; i < NUM_DISPLAY_CONTROLS; i++)
+	status[n++] = &displayPowerStatus[i];
+    for (i = 0; i < n; i++)
+	if (*status[i] == (SR_RESTRICTED | SR_DEVICE_ON)) {
+	    *reason = DeviceString(i);
+	    errors++;
+	}
+    return errors != 0;
+}
+
+/* APMRecoverFromCriticalSuspend: the BIOS suspended without asking (a
+ * critical suspend) and is back; FALSE: show the dialog */
+Boolean APMRecoverFromCriticalSuspend(void)
+{
+    suspendRequestCountdown = MAX_SUSPEND_REQUEST_LIMIT;
+    APMInstallPasswordMonitor();
+    APMRecoverFromSuspend(PNC_POWER_TURNED_OFF_AND_ON);
+    APMEnforceWorldView();
+    return FALSE;
+}

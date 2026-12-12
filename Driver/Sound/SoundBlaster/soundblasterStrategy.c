@@ -3,11 +3,11 @@
  * driver, its devices and capabilities (the C port of
  * soundblasterStrategy.asm).
  *
- * The device table (SoundExtendedInfoSegment) is the driver's own data:
- * Port32 has no device tables in resources yet (DEIS_resource 0, as the
- * printer drivers).  The asm's jump table ends with
- * DRE_SOUND_DAC_FLUSH_DAC; the functions from the mixer's on do
- * nothing, DRE_SOUND_DAC_IS_DAC_EMPTY too (the asm jumped past its
+ * The device table (SoundExtendedInfoSegment) is DriverDevices, of which
+ * the kernel makes the resource in DEIS_resource (CInclude/geosdriver.h);
+ * the driver looks names up in its own arrays.  The asm's jump table
+ * ends with DRE_SOUND_DAC_FLUSH_DAC; the functions from the mixer's on
+ * do nothing, DRE_SOUND_DAC_IS_DAC_EMPTY too (the asm jumped past its
  * table; the sound library does not call it).
  */
 #include "soundblaster.h"
@@ -20,12 +20,17 @@ const char *const soundBoardNames[] = {
 const word soundNumBoards = sizeof(soundBoardNames) /
     sizeof(soundBoardNames[0]);
 
-/* SoundBoardInfoTable: SoundWordOfData <1,1,1> (for the preferences,
- * which have no table yet) */
+/* SoundBoardInfoTable: SoundWordOfData <1,1,1> */
 const word soundBoardInfoTable[] = {
     SWOD_USES_TIMER_2 | SWOD_IS_SYNTH_DEVICE | SWOD_IS_SAMPLE_DEVICE,
     SWOD_USES_TIMER_2 | SWOD_IS_SYNTH_DEVICE | SWOD_IS_SAMPLE_DEVICE,
     SWOD_USES_TIMER_2 | SWOD_IS_SYNTH_DEVICE | SWOD_IS_SAMPLE_DEVICE
+};
+
+/* the SoundExtendedInfoSegment of the asm (CInclude/geosdriver.h) */
+const DriverDeviceTable DriverDevices = {
+    sizeof(soundBoardNames) / sizeof(soundBoardNames[0]), soundBoardNames,
+    soundBoardInfoTable
 };
 
 /* SBDDeviceQuery: the voices and DACs found, SBI instruments, ADSR

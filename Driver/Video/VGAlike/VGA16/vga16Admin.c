@@ -235,11 +235,25 @@ static void Unmap(void)
     vgaOpen = FALSE;
 }
 
+/* GEOS ends without DR_EXIT (a fatal error, a fault): the video mode
+ * before GEOS back, so that DOS and the error lines can be read (Port32:
+ * the asm left that to the loader, which the C kernel does not have) */
+static void VidRestoreAtEnd(void *ctx)
+{
+    ghal_dos_regs r;
+
+    (void) ctx;
+    memset(&r, 0, sizeof(r));
+    r.eax = prevVideoMode;		/* SET_VMODE */
+    ghal_dos_int(VIDEO_BIOS, &r);
+}
+
 void VidDevExit(void)
 {
     ghal_dos_regs r;
 
     if (curDevice != 0xffff) {
+	ghal_cleanup_remove(VidRestoreAtEnd, NULL);
 	Unmap();
 	memset(&r, 0, sizeof(r));
 	r.eax = prevVideoMode;		/* SET_VMODE */
@@ -329,6 +343,7 @@ Boolean VidDevSet(const char *name)
     if (VidSetVESA(d))
 	return TRUE;
     curDevice = d;
+    (void) ghal_cleanup_add(VidRestoreAtEnd, NULL);
     videoEnabled = 1;			/* video is ON */
     return FALSE;
 }

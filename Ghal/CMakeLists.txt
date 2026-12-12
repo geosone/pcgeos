@@ -5,7 +5,8 @@ add_library(ghal STATIC)
 target_include_directories(ghal PUBLIC ${PROJECT_SOURCE_DIR}/CInclude
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # the same on every host
-target_sources(ghal PRIVATE Common/ghal_input.c Common/ghal_hid_linux.c)
+target_sources(ghal PRIVATE Common/ghal_input.c Common/ghal_hid_linux.c
+                            Common/ghal_cleanup.c)
 
 if(GEOS_HOST STREQUAL "linux")
   target_sources(ghal PRIVATE Posix/ghal_posix.c Posix/ghal_fs_posix.c

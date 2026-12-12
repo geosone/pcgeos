@@ -669,6 +669,39 @@ into `GM_driverTable` (since `GEOS_MODULE_VERSION` 2).
 `DRIVER_STRATEGY(f)` stores a strategy function in it, and
 `DriverCall(dis, fn, &regs)` calls it.
 
+**Device tables.** A DOS16 extended driver (`DA_HAS_EXTENDED_INFO`)
+named an lmem resource in `DEIS_resource`: a `DriverExtendedInfoTable`
+with the device names and, optionally, an info word per device. The
+Preferences modules, Setup and the TOC (`Library/Config/Toc`) read it.
+In Port32 the driver defines the names as a C table
+(`CInclude/geosdriver.h`):
+
+```c
+const DriverDeviceTable DriverDevices = {
+    count, names, info /* or NULL */, stride /* 0: sizeof(char *) */
+};
+```
+
+- The stride takes the names out of an array of structures, as
+  `&vga16Devices[0].VDE_name` does.
+- The `DriverTable` is writable and has `DEIS_resource` 0. Before
+  `DR_INIT` the kernel makes the DOS16 block of `DriverDevices`, owned
+  by the driver, and stores its handle there. So the consumers read it
+  as in DOS16.
+- `DriverFileDeviceTable(fh, &type)` makes the same block from a
+  driver file without loading it (`ghal_module_inspect`), owned by the
+  caller, for the TOC. It returns 0 for a file that is not an extended
+  driver or has no table.
+- vidcom's `DRE_SET_DEVICE` sets `VDI_device` (index * 2) from the
+  table, as the asm's `EnumerateDevice`. An unknown name keeps the
+  device that was set, or 0.
+- Tables: vga16 (36, as the asm), hostvid (`Host Display: WxH`), the
+  mice (ps2, imps2, msser, logiser, msys as the asm; hostmse
+  `Host Pointer`), standard and sblaster as the asm, hostsnd (`Host
+  Sound`, now extended with `DRE_TEST_DEVICE`/`DRE_SET_DEVICE`) and the
+  keyboards (one name per map, `geos_keyboard`). The printer drivers
+  have none yet.
+
 **Load and free.**
 - Once loaded, a driver gets `DR_INIT` with its geode handle in `bx`
   and the appInfo words in `cx` and `dx`.
@@ -1463,11 +1496,26 @@ an error.
 ### 7.7 The power management driver (`Driver/Power`, P4)
 
 The interface is `Internal/powerDr.h`, the C form of `powerDr.def`, with
-the function numbers and records of DOS16. DOS16 called the driver when
-the CPU had nothing to do (`DR_POWER_IDLE`) and after interrupts; in
-Port32 the host schedules the CPU, and those calls are not made. The
+the function numbers and records of DOS16. DOS16's kernel called the
+driver when the CPU had nothing to do (`DR_POWER_IDLE`, from `Idle`) and
+after the interrupt that ended it (`DR_POWER_NOT_IDLE`). The C kernel
+does the same: the boot, when it has loaded the default power driver,
+sets `ghal_idle_set_hook(KernelPowerIdle)`, and `ghal_idle` calls the
+hook with the critical section released and interrupts on, before it
+waits (dos32: instead of its short spin; elsewhere before the condition
+wait). `KernelPowerIdle` calls `DR_POWER_IDLE` of the default driver;
+`Dispatch` (`Thread/threadThread.c`) calls `DR_POWER_NOT_IDLE` once a
+thread can run again after an idle spell. The hook runs on the stack of
+the thread that blocked last with no thread to run: a driver's idle must
+not block (no semaphores, no init file, no calls to other threads). The
 screen saver still offers it the long term idle (§13j).
 
+`MSG_PROCESS_CALL_ROUTINE` (`Object/objectProcess.c`, the drivers'
+`CallRoutineInUI`): the `@stack` parameters in declaration order
+(`dataDI` ... `dataAX`, `routine`, §5); the process thread calls
+`routine(ax, bx, cx, dx, si, di)` with the words (the asm passed them in
+registers). Words only: a handle does not fit (32-bit handles), so the
+power drivers pass their strings by index.
 `hostpwr.geo` (`Driver/Power/Host/hostPower.c`) is the host's, new in
 Port32. DOS16 had a driver per machine: APM BIOSes, palmtops, and
 NoPower as the template. On a host the power is the host's, and
@@ -1515,6 +1563,48 @@ Linux, a stand-in for `/sys/class/power_supply` (`$GAPI_POWER_SUPPLY`):
 It also checks the eight on/off routines, the long term idle,
 unsupported calls, and that `GeodeFreeDriver` unhooks. The test covers
 the notifications too (§13u).
+
+**The DOS power drivers in C** (2026-12-12), one C file beside each asm
+file; the 16-bit build keeps the asm:
+
+- `Common/`: `powerCode.c` (`PowerInit`: the battery poll timer and the
+  `SST_DEVICE_POWER` hook; `PowerExit` also unhooks it),
+  `powerBattery.c` (the poll, a warning dialog per bit),
+  `powerUtils.goc` (`CallRoutineInUI` on `MSG_PROCESS_CALL_ROUTINE`,
+  `DisplayMessage` on `MSG_GEN_APPLICATION_DO_STANDARD_DIALOG`, one
+  dialog at a time, the responses to a queue of the driver's). The asm's
+  assembly flags are a `PowerCommonConfig`; the driver supplies
+  `PowerStrategy` and `PowerString(index)` (its `StringsUI` chunks by
+  index). PCMCIA is not ported: there is no PCMCIA library.
+- `NoPower/` (`nopower.geo`, every host): no warnings, no status; the
+  long term idle asks for the password; "[power] showDevices" notes the
+  first opening of a port.
+- `hltpwr/` (`hltpwr.geo`, dos32): `DR_POWER_IDLE` runs `sti; int 28h;
+  hlt; retf` in conventional memory in real mode (`ghal_dos_call`, DPMI
+  0301h): HLT is privileged in protected mode under DPMI.
+- `APMCommon/` with `APM11/` (`apm11.geo`) and `APM10/` (`apmpwr.geo`,
+  `APM_MINOR_VERSION` 0 and the same `apm10Poll.c`), dos32: the real
+  mode APM interface through `ghal_dos_int` (int 15h, 53xxh) under
+  `ghal_hostlock` (the asm's `SysLockBIOS`). The suspend the asm did in
+  the idle call is handed to the UI thread (`CallRoutineInUI`): the idle
+  hook must not block. Without a UI it stays pending.
+
+Fixed asm bugs (each named in its C file): NoPower's passive serial
+ports used the active table (non-EC); APM's battery time in seconds left
+the remainder in dx; an eleventh on/off routine was taken into a table
+of ten; an escape command one past the table was called; the device
+units were not checked (a passive serial unit indexed far off).
+Kept: every BIOS suspend request counts as a press of the on/off button
+(`APMCheckForOnOffPress` has no code for a PC); `APMReadRTC` is empty,
+and the clock after a suspend is the host's.
+
+ctest `driver.power.nopower` (every host), `driver.power.hltpwr`,
+`driver.power.apm11`, `driver.power.apm10` (dos32, `test_pwrdrv.c`):
+QEMU's SeaBIOS has APM 1.2, so APM10 refuses it as the asm did; APM11
+connects, reads the version, the AC line and the events, keeps the
+devices and stops the long term idle while a restricted one is on. The
+suspend is only asked for: the test machine is never suspended.
+`kernel.msg` checks `MSG_PROCESS_CALL_ROUTINE`.
 
 ### 7.8 The stream driver (`Driver/Stream/stream.c`, P4)
 
@@ -13016,10 +13106,9 @@ built (no TV gadgets of `prefvidGadgets.asm`).
   driver is saved (`PrefSaveVideo`), `[system] continueSetup` and
   `setupMode` = `MODE_AFTER_PM_VIDEO_CHANGE` (2) written and the system
   restarted.  `PrefVidDeviceListClass` selects the default driver's
-  device when the ini file names none.  Port32: the video drivers have
-  no device table (`DEIS_resource` 0) and the TOC reads none from a
-  driver file (`Library/Config/Toc/tocCategory.goc`), so the list is
-  empty and nothing is selected; the module copes with it.
+  device when the ini file names none.  The device tables come from
+  the drivers' `DriverDevices` (§7.2); a driver without one is not
+  listed and nothing is selected; the module copes with it.
 - **Mouse**: the dialog sets the double-click time (`ImSetDoubleClick`)
   and the acceleration (`DR_MOUSE_SET_ACCELERATION`) as they are
   chosen; the driver dialog saves, unloads and loads the mouse driver
@@ -13363,6 +13452,7 @@ return `GHAL_ERR_UNSUPPORTED` (`ghal_dos_ptr`: `NULL`).
 | DOS memory block (DPMI 0100h/0101h) | `ghal_dos_mem_alloc(size, flags, &m)` / `ghal_dos_mem_free`: `ptr`, `segment`, `phys`; `GHAL_DOS_MEM_DMA`: no 64K boundary in it |
 | physical memory (DPMI 0800h) | `ghal_phys_map(phys, size, &p)` / `ghal_phys_unmap` |
 | `in ax, dx` / `in eax, dx` | `ghal_io_in16/32`, `ghal_io_out16/32` |
+| real-mode callback (DPMI 0303h; the event handler of `int 33h` 000Ch) | `ghal_dos_callback_alloc(fn, ctx, &seg, &off)` / `ghal_dos_callback_free(seg, off)`: up to four; DJGPP only (Watcom: `GHAL_ERR_UNSUPPORTED`) |
 
 - Pointers are plain C pointers. DJGPP reaches memory outside the
   program through near pointers: the first call switches them on
@@ -13370,9 +13460,23 @@ return `GHAL_ERR_UNSUPPORTED` (`ghal_dos_ptr`: `NULL`).
   address *a* is *a* + `__djgpp_conventional_base`, which does not move
   (`_CRT0_FLAG_NONMOVE_SBRK`). Watcom under DOS/32A is flat and
   zero-based.
-- `ghal_dos32_at_cleanup(fn)` (`Ghal/ghal_internal.h`) runs `fn` at exit
-  and after a fatal fault, before the interrupts are given back, e.g. to
-  set text mode again.
+- A callback's `fn(ghal_dos_regs *, ctx)` runs like a `GHAL_IRQ_HW`
+  handler (in the IRQ context, no blocking); the registers are the
+  real-mode caller's, the callback returns with RETF (DJGPP's
+  `_go32_dpmi_allocate_real_mode_callback_retf`). Freed at exit.
+- `ghal_cleanup_add(fn, ctx)` / `ghal_cleanup_remove(fn, ctx)` (`ghal.h`,
+  every host, up to 16) undo what a driver did to the machine when GEOS
+  ends without the driver's exit: at `ghal_exit`, after a fault no handler
+  took, at `exit()`. Last added runs first, each once. vga16 sets the
+  video mode it found again this way, the INT 33h mice reset the DOS
+  mouse driver. On dos32 the error lines written while one is pending are
+  written once more after them, as the mode switch clears the screen.
+- ctest `ghal.dos` also calls a callback through a real-mode stub (a far
+  call at an interrupt vector) and checks the cleanup order.
+- The INT 33h mouse drivers (`Driver/Mouse/GenMouse`, `ctm`, `ctmabs`)
+  share `Driver/Mouse/mouseInt33.c`; ctest `driver.mouse.int33` runs them
+  on the DOS mouse driver of the dosrun image (MOUSE.EXE on QEMU's PS/2
+  mouse, packets put into the 8042).
 - ctest `ghal.dos`: int 12h against the BIOS data area, a real-mode
   buffer filled by int 10h/1017h, DMA buffers, the text screen and the
   VESA frame buffer of QEMU's VGA mapped, the PCI host bridge's IDs by

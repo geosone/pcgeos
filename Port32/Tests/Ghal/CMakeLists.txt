@@ -9,6 +9,10 @@ geos_add_test(ghal.input test_ghal_input)
 # the DOS host services (dos32; elsewhere unsupported)
 geos_test_program(test_ghal_dos LIBS ghal)
 geos_add_test(ghal.dos test_ghal_dos)
+# the cleanup functions print after "ok", at the exit
+set_tests_properties(ghal.dos PROPERTIES
+  PASS_REGULAR_EXPRESSION "ok[\r\n]+cleanup B[\r\n]+cleanup A[\r\n]"
+  FAIL_REGULAR_EXPRESSION "FAIL|removed")
 geos_test_program(test_ghal_display LIBS ghal)
 if(GHAL_HAVE_X11 AND GEOS_LINUX_DISPLAY STREQUAL "x11")
   target_compile_definitions(test_ghal_display PRIVATE GHAL_TEST_X11)

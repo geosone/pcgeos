@@ -42,7 +42,32 @@ typedef struct {
     MixMode	VDS_mix;
     const byte	*VDS_mask;	/* 8 bytes, a byte a line (y & 7) */
     byte	VDS_maskBuf[8];	/* a masked window's: VDS_mask there */
+    /* for the drivers of 4 and 8 bits a pixel (CheckSetDither of
+     * vidcomMacro.def): the attributes' palette index (CA_colorIndex;
+     * VID_NO_INDEX: none, the device maps VDS_color), their map mode
+     * and flags (CA_mapMode, CA_flags: AO_USE_INDEX), the window's
+     * pattern position (W_pattPos: x in the low byte, y in the high) */
+    word	VDS_index;
+    byte	VDS_map;
+    byte	VDS_flags;
+    word	VDS_pattPos;
 } VidDrawState;
+#define VID_NO_INDEX	0xffff
+
+/* vidcomUtils.c: the color of a palette device's span (CheckSetDither,
+ * SetDither): an index, or a dither matrix turned by the pattern
+ * position */
+typedef struct {
+    Boolean	VCS_dither;
+    byte	VCS_index;		/* no dither: the index */
+    byte	VCS_matrix[16];		/* the device's ditherMatrix */
+    byte	VCS_rotX, VCS_rotY;	/* RotateDither's amounts */
+} VidColorState;
+/* the nearest of the first last + 1 palette entries (MapRGBtoIndex) */
+byte VidMapRGB(dword c, byte last);
+/* VGAlike 4 bits: four planes of a 4x4 pattern; the index at x, y */
+void VidColor4(const VidDrawState *ds, VidColorState *c);
+byte VidColor4At(const VidColorState *c, sword x, sword y);
 
 /* vidcomPalette.c */
 extern RGBValue vidPalette[256];

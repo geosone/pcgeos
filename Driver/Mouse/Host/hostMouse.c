@@ -21,6 +21,13 @@
 
 MOUSE_DRIVER_TABLE(3, 0);
 
+/* the device for the Mouse module and the Setup (no asm original: the
+ * host's pointer, whatever it is); the kernel makes the device table
+ * resource of it (CInclude/geosdriver.h) */
+static const char *const mouseNames[] = { "Host Pointer" };
+static const word mouseInfo[] = { MEI_WHEEL };
+const DriverDeviceTable DriverDevices = { 1, mouseNames, mouseInfo, 0 };
+
 static ghal_irq_source *irq;
 static byte buttons = MOUSE_BUTTONS_UP;
 
