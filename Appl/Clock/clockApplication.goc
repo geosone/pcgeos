@@ -1,0 +1,317 @@
+/***********************************************************************
+ * clockApplication.goc -- after clockApplication.asm: the Clock's
+ * application object, which keeps the current clock face, its fixed
+ * position and interval, switches faces and sends to the current face
+ * (TO_CUR_CLOCK).  Port32/ABI.md 13ce.
+ ***********************************************************************/
+@include "clockInt.goh"
+@include <Objects/gSysC.goh>
+@include "clockObjs.goh"
+#include <string.h>
+
+@classdecl ClockAppClass;
+
+/***********************************************************************
+ *		CAAddOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CAPP_ADD_OPTIONS: add a clock's tree of options at the
+ *		end of FaceOptions and set it usable, unless it is there
+ *		already (restored from state).
+ ***********************************************************************/
+@method ClockAppClass, MSG_CAPP_ADD_OPTIONS
+{
+    (void) pself;
+    if (@call FaceOptions::MSG_GEN_FIND_CHILD(tree) != (word) -1) {
+	return;
+    }
+    @call FaceOptions::MSG_GEN_ADD_CHILD(tree, CCF_MARK_DIRTY | CCO_LAST);
+    @call tree::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/***********************************************************************
+ *		CASetFaceOptionsMoniker
+ ***********************************************************************
+ * SYNOPSIS:	Give FaceOptions the template moniker ("\1 Options") with
+ *		the \1 replaced by the moniker text of the selected face
+ *		in ModeList (localizable), and free its old moniker.
+ ***********************************************************************/
+static void
+CASetFaceOptionsMoniker(void)
+{
+    MemHandle mh = OptrToHandle(@FaceOptions);
+    ChunkHandle template = OptrToChunk(@FaceOptionsTemplateMoniker);
+    ChunkHandle newMkr, itemMkr, oldMkr;
+    optr item;
+    word size, len, offset;
+    word sel;
+    char *text, *p;
+
+    sel = @call ModeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    item = @call ModeList::MSG_GEN_ITEM_GROUP_GET_ITEM_OPTR(sel);
+    EC_ERROR_IF(OptrToHandle(item) != mh,
+		-1 /* MODE_LIST_ENTRY_NOT_IN_SAME_RESOURCE_AS_FACE_OPTIONS */);
+    itemMkr = @call item::MSG_GEN_GET_VIS_MONIKER();
+
+    (void) ObjLockObjBlock(mh);
+    /* a copy of the template */
+    size = LMemGetChunkSizeHandles(mh, template);
+    newMkr = LMemAlloc(mh, size);
+    ObjSetFlagsHandles(mh, newMkr, OCF_DIRTY, 0);
+    memcpy(LMemDerefHandles(mh, newMkr), LMemDerefHandles(mh, template),
+	   size);
+    /* the length of the list entry's moniker text */
+    text = (char *) LMemDerefHandles(mh, itemMkr) + VMWT_text;
+    len = strlen(text);
+    /* the \1 in the template */
+    p = memchr((char *) LMemDerefHandles(mh, newMkr) + VMWT_text, 1,
+	       size - VMWT_text);
+    if (p != NULL && len > 0) {
+	/* room for the text in place of the \1 */
+	offset = p - (char *) LMemDerefHandles(mh, newMkr);
+	LMemInsertAt(ConstructOptr(mh, newMkr), offset, len - 1);
+	memcpy((char *) LMemDerefHandles(mh, newMkr) + offset,
+	       (char *) LMemDerefHandles(mh, itemMkr) + VMWT_text, len);
+	/* the length changed: the cached width is wrong */
+	((VisMoniker *) LMemDerefHandles(mh, newMkr))->VM_width = 0;
+    }
+    MemUnlock(mh);
+
+    /* use the new moniker, then free the old one */
+    oldMkr = @call FaceOptions::MSG_GEN_GET_VIS_MONIKER();
+    @call FaceOptions::MSG_GEN_USE_VIS_MONIKER(newMkr, VUM_NOW);
+    if (oldMkr != 0) {
+	LMemFreeHandles(mh, oldMkr);
+    }
+}
+
+/***********************************************************************
+ *		CASetClock
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CAPP_SET_CLOCK: make clock face selection (ClockFaces)
+ *		the current one: disconnect the current face, attach the
+ *		new one and name the options box after it.
+ ***********************************************************************/
+@method ClockAppClass, MSG_CAPP_SET_CLOCK
+{
+    optr *clocks, clock;
+
+    (void) numSelections;
+    (void) stateFlags;
+    EC_ERROR_IF((selection + 1) * sizeof(optr) >
+		LMemGetChunkSizeHandles(OptrToHandle(oself),
+					pself->CAI_clockOptrs),
+		-1 /* CAPP_CLOCK_NUMBER_TOO_LARGE */);
+    clocks = LMemDerefHandles(OptrToHandle(oself), pself->CAI_clockOptrs);
+    clock = clocks[selection];
+    if (clock == pself->CAI_curClock) {
+	return;
+    }
+    /* the change goes to state */
+    ObjMarkDirty(oself);
+    /* the current clock detaches and removes its options */
+    @call pself->CAI_curClock::MSG_VC_DISCONNECT();
+    /* the new one attaches */
+    @call clock::MSG_META_ATTACH_OBJECT(0, 0, 0);
+    pself = (ClockAppInstance *) ObjDerefGen(oself);
+    pself->CAI_curClock = clock;
+    CASetFaceOptionsMoniker();
+}
+
+/***********************************************************************
+ *		CAAttach
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_ATTACH: make sure there is a current clock face:
+ *		the one selected in ModeList.
+ ***********************************************************************/
+@method ClockAppClass, MSG_META_ATTACH_OBJECT
+{
+    word face;
+
+    @callsuper();
+    pself = (ClockAppInstance *) ObjDerefGen(oself);
+    if (OptrToHandle(pself->CAI_curClock) != 0) {
+	return;
+    }
+    face = @call ModeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (face == GIGS_NONE) {
+	return;
+    }
+    @call oself::MSG_CAPP_SET_CLOCK(face, 1, 0);
+}
+
+/***********************************************************************
+ *		CASetInterval
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CAPP_SET_INTERVAL: keep the interval (seconds) for the
+ *		next clock and pass it to the current one.
+ ***********************************************************************/
+@method ClockAppClass, MSG_CAPP_SET_INTERVAL
+{
+    (void) numSelections;
+    (void) stateFlags;
+    pself->CAI_interval = selection;
+    @send pself->CAI_curClock::MSG_VC_SET_INTERVAL(selection);
+}
+
+/***********************************************************************
+ *		CASetFixedPosition
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CAPP_SET_FIXED_POSITION: move the current clock to a
+ *		fixed position (ClockFixedPosition).  The left or right
+ *		(top or bottom) edge is 0 or VC_RIGHT_EDGE (VC_BOTTOM_EDGE),
+ *		which does not depend on the display; centered takes the
+ *		middle of the field.  Its size comes from the field
+ *		window, not from a VUP query to the primary, which may be
+ *		off the screen.
+ ***********************************************************************/
+@method ClockAppClass, MSG_CAPP_SET_FIXED_POSITION
+{
+    GenReturnParams ret;
+    SizeAsDWord size;
+    sword x, y;
+    byte hj = selection & 0xff, vj = selection >> 8;
+
+    (void) numSelections;
+    (void) stateFlags;
+    memset(&ret, 0, sizeof(ret));
+    (void) @call oself::MSG_GEN_GUP_QUERY(&ret, GUQT_FIELD);
+    size = @call ConstructOptr(ret.GRP_cx, ret.GRP_dx)::MSG_VIS_GET_SIZE();
+
+    if (hj == J_CENTER) {
+	x = DWORD_WIDTH(size) >> 1;
+    } else if (hj == J_LEFT) {
+	x = 0;
+    } else {
+	x = VC_RIGHT_EDGE;
+    }
+    if (vj == J_CENTER) {
+	y = DWORD_HEIGHT(size) >> 1;
+    } else if (vj == J_LEFT) {
+	y = 0;
+    } else {
+	y = VC_BOTTOM_EDGE;
+    }
+
+    pself = (ClockAppInstance *) ObjDerefGen(oself);
+    pself->CAI_fixedPosition.P_x = x;
+    pself->CAI_fixedPosition.P_y = y;
+    pself->CAI_horizJust = hj;
+    pself->CAI_vertJust = vj;
+    ObjMarkDirty(oself);
+    @send pself->CAI_curClock::
+	MSG_VC_SET_FIXED_POSITION(x, y, selection);
+}
+
+/***********************************************************************
+ *		CAUpdateFixedPosition
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CAPP_UPDATE_FIXED_POSITION: the user moved the clock;
+ *		keep its position for the next clock and set the location
+ *		list indeterminate (the asm does not look for one of the
+ *		points).
+ ***********************************************************************/
+@method ClockAppClass, MSG_CAPP_UPDATE_FIXED_POSITION
+{
+    pself->CAI_fixedPosition.P_x = x;
+    pself->CAI_fixedPosition.P_y = y;
+    pself->CAI_horizJust = just & 0xff;
+    pself->CAI_vertJust = just >> 8;
+    ObjMarkDirty(oself);
+    @call LocationList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(just, TRUE);
+}
+
+/***********************************************************************
+ *		CAGetInitialInfo
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CAPP_GET_INITIAL_INFO: the interval and fixed position
+ *		a newly attached clock takes.
+ ***********************************************************************/
+@method ClockAppClass, MSG_CAPP_GET_INITIAL_INFO
+{
+    info->CII_interval = pself->CAI_interval;
+    info->CII_fixedPosition = pself->CAI_fixedPosition;
+    info->CII_horizJust = pself->CAI_horizJust;
+    info->CII_vertJust = pself->CAI_vertJust;
+}
+
+/***********************************************************************
+ *		CABringToTop
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_NOTIFY_TASK_SELECTED (the express menu, or a click
+ *		on the clock): bring the primary back if it was banished,
+ *		make the application focusable and targetable again and
+ *		raise the geode.
+ ***********************************************************************/
+@method ClockAppClass, MSG_META_NOTIFY_TASK_SELECTED
+{
+    if ((pself->GI_states & GS_USABLE) &&
+	!@call ClockPrimary::MSG_GEN_GET_USABLE()) {
+	@send ClockPrimary::MSG_GEN_SET_USABLE(VUM_NOW);
+	@send ClockPrimary::MSG_GEN_INTERACTION_INITIATE();
+	@call oself::MSG_GEN_SET_ATTRS(GA_TARGETABLE, 0);
+	@call oself::MSG_GEN_APPLICATION_SET_STATE(
+					AS_FOCUSABLE | AS_MODELABLE, 0);
+	/* now focusable: raise the geode (may bring us out of nowhere) */
+	@call UserGetSystemObject()::MSG_GEN_SYSTEM_BRING_GEODE_TO_TOP(
+	    GeodeGetProcessHandle(), 0, 0);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		CASaveOptions, CARestoreOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_SAVE_OPTIONS, MSG_GEN_LOAD_OPTIONS: the fixed
+ *		position and the justifications (the word of both, as the
+ *		asm wrote it) in the category passed.
+ ***********************************************************************/
+static const char fixedXString[] = "fixed x";
+static const char fixedYString[] = "fixed y";
+static const char justString[] = "justification";
+
+@method ClockAppClass, MSG_GEN_SAVE_OPTIONS
+{
+    InitFileWriteInteger(params->GOP_category, fixedXString,
+			 (word) pself->CAI_fixedPosition.P_x);
+    InitFileWriteInteger(params->GOP_category, fixedYString,
+			 (word) pself->CAI_fixedPosition.P_y);
+    InitFileWriteInteger(params->GOP_category, justString,
+			 pself->CAI_horizJust |
+			 ((word) pself->CAI_vertJust << 8));
+}
+
+@method ClockAppClass, MSG_GEN_LOAD_OPTIONS
+{
+    word value;
+
+    if (!InitFileReadInteger(params->GOP_category, fixedXString, &value)) {
+	pself->CAI_fixedPosition.P_x = (sword) value;
+    }
+    if (!InitFileReadInteger(params->GOP_category, fixedYString, &value)) {
+	pself->CAI_fixedPosition.P_y = (sword) value;
+    }
+    if (!InitFileReadInteger(params->GOP_category, justString, &value)) {
+	pself->CAI_horizJust = value & 0xff;
+	pself->CAI_vertJust = value >> 8;
+    }
+}
+
+/***********************************************************************
+ *		CASendClassedEvent
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_SEND_CLASSED_EVENT: TO_CUR_CLOCK goes to the
+ *		current clock face (destroyed if there is none); the rest
+ *		to the superclass.
+ ***********************************************************************/
+@method ClockAppClass, MSG_META_SEND_CLASSED_EVENT
+{
+    if (whereTo != TO_CUR_CLOCK) {
+	@callsuper();
+	return;
+    }
+    if (OptrToHandle(pself->CAI_curClock) == 0) {
+	ObjFreeMessage(event);
+	return;
+    }
+    @send pself->CAI_curClock::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
+}

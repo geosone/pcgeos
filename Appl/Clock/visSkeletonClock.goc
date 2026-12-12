@@ -1,0 +1,176 @@
+/***********************************************************************
+ * visSkeletonClock.goc -- after visSkeletonClock.asm: the skeleton
+ * clock, a digital clock whose window is only the shape of its text
+ * (the window's color is the text color).  Port32/ABI.md 13ce.
+ ***********************************************************************/
+@include "clockInt.goh"
+#include <Internal/window.h>
+
+@classdecl VisSkeletonClockClass;
+
+/***********************************************************************
+ *		VSCCalcWindowRegion
+ ***********************************************************************
+ * SYNOPSIS:	For MSG_VIS_OPEN_WIN and MSG_VIS_MOVE_RESIZE_WIN: our
+ *		region made anew from the text of the current time (drawn
+ *		by the digital clock into a ClockRegion, in white so it
+ *		shows even if the text color is black).
+ ***********************************************************************/
+static void
+VSCCalcWindowRegion(optr oself)
+{
+    VisSkeletonClockInstance *vsc = (VisSkeletonClockInstance *)
+	ObjDerefVisClock(oself);
+    MemHandle mh = OptrToHandle(oself);
+    ColorQuad text;
+    SizeAsDWord size;
+    GStateHandle gstate;
+    ChunkHandle region;
+
+    if (vsc->VCI_region != 0) {
+	LMemFreeHandles(mh, vsc->VCI_region);
+	vsc->VCI_region = 0;
+    }
+    text = vsc->VDCI_colors[VDCC_TEXT];
+    vsc->VDCI_colors[VDCC_TEXT].CQ_redOrIndex = C_WHITE;
+    vsc->VDCI_colors[VDCC_TEXT].CQ_info = CF_INDEX;
+
+    size = VisGetSize(oself);
+    gstate = CRCreate(DWORD_WIDTH(size), DWORD_HEIGHT(size));
+    /* map colors to solid */
+    GrSetAreaColorMap(gstate, CMM_ON_BLACK | CMT_CLOSEST);
+    GrSetLineColorMap(gstate, CMM_ON_BLACK | CMT_CLOSEST);
+    GrSetTextColorMap(gstate, CMM_ON_BLACK | CMT_CLOSEST);
+    @callsuper oself::VisSkeletonClockClass::MSG_VIS_DRAW(DF_PRINT, gstate);
+    region = CRConvert(mh, gstate, CRCM_PARAMETERIZE);
+    CRDestroy(gstate);
+
+    vsc = (VisSkeletonClockInstance *) ObjDerefVisClock(oself);
+    vsc->VCI_region = region;
+    vsc->VDCI_colors[VDCC_TEXT] = text;
+}
+
+@method VisSkeletonClockClass, MSG_VIS_OPEN_WIN
+{
+    (void) pself;
+    VSCCalcWindowRegion(oself);
+    @callsuper();
+}
+
+@method VisSkeletonClockClass, MSG_VIS_MOVE_RESIZE_WIN
+{
+    (void) pself;
+    VSCCalcWindowRegion(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		VSCWindowColor
+ ***********************************************************************
+ * SYNOPSIS:	The window's color for a text color: plain (no exposures),
+ *		mapped to solid, on black if the color is black.
+ ***********************************************************************/
+static dword
+VSCWindowColor(const ColorQuad *c)
+{
+    byte flags = WCF_PLAIN | (CMT_CLOSEST << WCF_MAP_MODE_OFFSET);
+
+    if (c->CQ_info != CF_INDEX) {
+	flags |= WCF_RGB;
+	if ((c->CQ_redOrIndex | c->CQ_green | c->CQ_blue) == 0) {
+	    flags |= CMM_ON_BLACK << WCF_MAP_MODE_OFFSET;
+	}
+    } else if (c->CQ_redOrIndex == C_BLACK) {
+	flags |= CMM_ON_BLACK << WCF_MAP_MODE_OFFSET;
+    }
+    return VC_WINDOW_COLOR(flags, c->CQ_redOrIndex, c->CQ_green,
+			   c->CQ_blue);
+}
+
+/***********************************************************************
+ *		VSCGetWindowColor
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_GET_WINDOW_COLOR: the text color.
+ ***********************************************************************/
+@method VisSkeletonClockClass, MSG_VC_GET_WINDOW_COLOR
+{
+    (void) oself;
+    return VSCWindowColor(&pself->VDCI_colors[VDCC_TEXT]);
+}
+
+/***********************************************************************
+ *		VSCClockTick
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_CLOCK_TICK: a new region for the current time,
+ *		unless the window is obscured (the screen saver is on, or
+ *		the user is in another field: a new region would unsave
+ *		the screen, or be wasted).  Then the window gets
+ *		exposures, so we update when it shows again.
+ ***********************************************************************/
+@method VisSkeletonClockClass, MSG_VC_CLOCK_TICK
+{
+    WindowHandle win;
+    Window *w;
+    word first;
+    WinColorFlags wcolor;
+    dword color;
+
+    (void) pself;
+    win = VisQueryWindow(oself);
+    if (win == 0) {
+	return;
+    }
+    w = MemPLock(win);
+    first = *(const word *) LMemDerefHandles(win, w->W_visReg);
+    wcolor = w->W_color;
+    MemUnlockV(win);
+    if (first != EOREGREC) {
+	/* MOVE_RESIZE_WIN sets the region for the current time */
+	@call oself::MSG_VIS_MOVE_RESIZE_WIN();
+	return;
+    }
+    if (wcolor & WCF_PLAIN) {
+	color = @call oself::MSG_VC_GET_WINDOW_COLOR();
+	color &= ~((dword) WCF_PLAIN << 8);
+	WinSetInfo(win, WIT_COLOR, color);
+    }
+}
+
+/***********************************************************************
+ *		VSCExposed
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_EXPOSED: the screen is back (saver off, or our
+ *		field again): plain again, the update region cleared, and
+ *		the region for the current time.
+ ***********************************************************************/
+@method VisSkeletonClockClass, MSG_META_EXPOSED
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    WinSetInfo(win, WIT_COLOR, @call oself::MSG_VC_GET_WINDOW_COLOR());
+    gstate = GrCreateState(win);
+    GrBeginUpdate(gstate);
+    GrEndUpdate(gstate);
+    GrDestroyState(gstate);
+    @call oself::MSG_VIS_MOVE_RESIZE_WIN();
+}
+
+/***********************************************************************
+ *		VSCSetPartColor
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_COLORED_OBJECT_SET_COLOR: the only part is the
+ *		text, the window's color: set it, then the superclass
+ *		stores it and redraws.
+ ***********************************************************************/
+@method VisSkeletonClockClass, MSG_META_COLORED_OBJECT_SET_COLOR
+{
+    WindowHandle win;
+
+    (void) pself;
+    win = VisQueryWindow(oself);
+    if (win != 0) {
+	WinSetInfo(win, WIT_COLOR, VSCWindowColor(&colorQuad));
+    }
+    @callsuper();
+}

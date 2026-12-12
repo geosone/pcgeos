@@ -114,6 +114,20 @@ if(TARGET geode_tedit)
                       ${CMAKE_BINARY_DIR}/Appl/TEdit/goc/tedit32)
   add_dependencies(geode_tetest geode_tedit)
 endif()
+# the driver of app.clock, as tetest the Text File Editor's
+if(TARGET geode_clock)
+  geos_geode(clktest GP clktest.gp GOC clktest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Clock
+                      ${CMAKE_BINARY_DIR}/Appl/Clock/goc/clock32)
+  add_dependencies(geode_clktest geode_clock)
+endif()
+# the driver of app.bigcalc, as tetest the Text File Editor's
+if(TARGET geode_bigcalc)
+  geos_geode(bctest GP bctest.gp GOC bctest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/BigCalc
+                      ${CMAKE_BINARY_DIR}/Appl/BigCalc/goc/bigcalc32)
+  add_dependencies(geode_bctest geode_bigcalc)
+endif()
 # the driver of app.geomanager, as gdtest GeoDraw's
 if(TARGET geode_manager)
   geos_geode(gmtest GP gmtest.gp GOC gmtest.goc

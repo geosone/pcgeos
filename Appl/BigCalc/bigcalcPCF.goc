@@ -1,0 +1,197 @@
+/*
+ * bigcalcPCF.goc -- after bigcalcPCF.asm: what the worksheets (the
+ * pre-canned functions, PCFs) have in common: the chooser's
+ * descriptions, the evaluation of a formula by the parse library, the
+ * result shown and kept, closing.
+ */
+@include "bigcalcInt.goh"
+@include "bigcalcObjs.goh"
+
+/* PCFChooserChangeDecscription: the description of the worksheet
+ * selected */
+@extern method PCFChooserClass, MSG_PCF_CHOOSER_CHANGE_DESCRIPTION
+{
+    (void) numSelections;
+    (void) stateFlags;
+
+    const optr descriptions[PCFID_COUNT] = {
+	@PCFAverageDescription,
+	@PCFCtermDescription,
+	@PCFDblDeclBalanceDescription,
+	@PCFFutureValueDescription,
+	@PCFPaymentDescription,
+	@PCFPresentValueDescription,
+	@PCFRateDescription,
+	@PCFStandardDeviationDescription,
+	@PCFStraightLineDepDescription,
+	@PCFSumDescription,
+	@PCFSumOfYearDepDecription,
+	@PCFTermDescrpition,
+	@PCFVarianceDescription,
+	@PCFSalesTaxDescription,
+	@PCFSalesTotalDescription,
+	@PCFProfitMarginDescription,
+	@PCFMarkupCostDescription,
+	@PCFMarkupProfitDescription,
+	@PCFDiscountDescription,
+	@PCFBreakEvenDescription,
+	@PCFBreakevenProfitDescription,
+	@PCFHomeLoanDescription,
+	@PCFCarLoanDescription,
+	@PCFCollegeDescription,
+	@PCFSavingsGoalDescription,
+	@PCFCarMilageDescription,
+	@PCFCarLeaseDescription,
+	@PCFLoanAmountDescription,
+	@PCFLoanPmtDescription,
+	@PCFLoanInterestDescription,
+	@PCFHomeSaleDescription,
+	@PCFHomePurLoanDescription
+    };
+    optr text = pself->PCFCI_description;
+
+    if (selection >= PCFID_COUNT)
+	return;
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_OPTR(descriptions[selection], 0);
+}
+
+/* the asm's scratch space: at least this, else the formula's size */
+#define MINIMUM_SCRATCH_BUFFER_SIZE	1024
+
+/* PCFCallback: the parse library's callback (names and cells: none) */
+static void _pascal PCFCallback(C_CallbackStruct *cb)
+{
+    (void) cb;
+}
+
+/*
+ * BigCalcProcessPCFEvalString: the formula parsed and evaluated, the
+ * result on the float stack; TRUE on an error (of the parser, the
+ * evaluator or the result)
+ */
+static Boolean BigCalcProcessPCFEvalString(char *formula, word size)
+{
+    CParserStruct parseArgs;
+    CParserReturnStruct ret;
+    CEvalStruct evalArgs;
+    MemHandle mh;
+    byte *tokens, *scratch, *results;
+    Boolean error = TRUE;
+
+    /* the tokens, the scratch space and the result (the asm had the
+     * first two in the formula's block, doubled) */
+    mh = MemAlloc(3 * size, HF_SWAPABLE, HAF_ZERO_INIT | HAF_LOCK);
+    if (!mh)
+	return TRUE;
+    tokens = MemDeref(mh);
+    scratch = tokens + size;
+    results = scratch + size;
+    memset(&parseArgs, 0, sizeof(parseArgs));
+    parseArgs.C_parameters.PP_parserBufferSize = size;
+    parseArgs.C_parameters.PP_flags = PF_NUMBERS | PF_FUNCTIONS |
+				      PF_OPERATORS;
+    parseArgs.C_callbackPtr = PCFCallback;
+    if (ParserParseString(formula, tokens, &parseArgs, &ret))
+	goto done;
+    memset(&evalArgs, 0, sizeof(evalArgs));
+    evalArgs.CE_callbackPtr = PCFCallback;
+    if (ParserEvalExpression(tokens, scratch, results, size - 1,
+			     &evalArgs))
+	goto done;
+    error = (((ArgumentStackElement *) results)->ASE_type & ESAT_ERROR)
+	    != 0;
+done:
+    MemFree(mh);
+    return error;
+}
+
+/*
+ * BigCalcProcessPrintPCFResult: the result on the float stack shown in
+ * the worksheet (in its format) and kept; the error string on an error
+ */
+static void BigCalcProcessPrintPCFResult(optr pcf, Boolean error)
+{
+    PreCannedFunctionInstance *p;
+    FloatFloatToAsciiFormatFlags flags = 0;
+    word digits, len;
+
+    if (error) {
+	MemLock(OptrToHandle(@EvalErrorString));
+	@call pcf::MSG_PCF_DISPLAY_PCF_RESULT(LMemDeref(@EvalErrorString));
+	MemUnlock(OptrToHandle(@EvalErrorString));
+	return;
+    }
+    BigCalcProcessPreFloatDup();
+    FloatDup();
+    p = ObjDerefGen(pcf);
+    switch (p->PCFI_resultFormat) {
+    case PCFRF_GLOBAL_SETTINGS:
+	flags = @call CustomizeBox::MSG_CUST_BOX_GET_SETTINGS(&digits);
+	break;
+    case PCFRF_DOLLARS_AND_CENTS:
+	digits = 2 | (DECIMAL_PRECISION << 8);
+	break;
+    default:
+	digits = 0 | (DECIMAL_PRECISION << 8);
+	break;
+    }
+    len = FloatFloatToAscii_StdFormat(textBuffer, NULL, flags,
+				      digits >> 8, digits & 0xff);
+    if (len == 0)
+	BigCalcProcessConvertToUpper(textBuffer);
+    @call pcf::MSG_PCF_DISPLAY_PCF_RESULT(textBuffer);
+    @call pcf::MSG_PCF_SET_RESULT();
+}
+
+/*
+ * BigCalcProcessPCFParseEval: the formula (the block, freed) evaluated
+ * and its result shown in the PCF
+ */
+void BigCalcProcessPCFParseEval(MemHandle formula, optr pcf)
+{
+    word size = (word) MemGetInfo(formula, MGIT_SIZE);
+    Boolean error;
+
+    if (size < MINIMUM_SCRATCH_BUFFER_SIZE)
+	size = MINIMUM_SCRATCH_BUFFER_SIZE;
+    error = BigCalcProcessPCFEvalString(MemLock(formula), size);
+    MemFree(formula);
+    BigCalcProcessPrintPCFResult(pcf, error);
+}
+
+/* PreCannedFunctionInitFormula: the formula (a chunk of DataResource)
+ * copied into the PCF's formula chunk.  (The asm left the null to the
+ * zeroed chunk.) */
+void PreCannedFunctionInitFormula(const byte *data, ChunkHandle formula,
+				  optr pcf)
+{
+    strcpy(LMemDerefHandles(OptrToHandle(pcf), formula),
+	   (const char *) data);
+}
+
+/* PreCannedFunctionSetResult: the result (on top) kept and put in the
+ * calculator */
+@extern method PreCannedFunctionClass, MSG_PCF_SET_RESULT
+{
+    BigCalcProcessPreFloatDup();
+    FloatDup();
+    FloatPopNumber(&pself->PCFI_resultFloat);
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_BC_PROCESS_DISPLAY_CONSTANT_TOP_OF_STACK(0);
+}
+
+/* PCFClose: the worksheet dismissed, or destroyed if the number of
+ * worksheets is limited ([bigcalc] numberWS) */
+@extern method PreCannedFunctionClass, MSG_PCF_CLOSE
+{
+    word limit = 0;
+
+    (void) InitFileReadInteger("bigcalc", "numberWS", &limit);
+    @send BigCalcPCFHolder::MSG_PCF_HOLDER_CLOSE_PCF(oself, limit != 0);
+}
+
+@extern method PCFResultDisplayClass, MSG_SPEC_BUILD
+{
+    BigCalcLEDDisplaySetColors(oself);
+    @callsuper();
+}

@@ -143,3 +143,31 @@ if(TARGET geode_tedit)
                           berkeley)
   geos_add_test(app.tedit test_tedit DISPLAY)
 endif()
+# The Clock (Appl/Clock) the same way, driven by clktest: up with the
+# digital clock, the faces switched, seconds shown, the options
+# banished, quit
+if(TARGET geode_clock)
+  # URW Sans of the digital faces: the Nimbus TrueType fonts, as the
+  # product has them
+  foreach(_f nsansre nsansbo)
+    geos_test_embed(${_f} ${PROJECT_SOURCE_DIR}/FontData/Ttf/${_f}.ttf
+                    ${_f}_ttf)
+  endforeach()
+  geos_test_program(test_clock
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic clock clktest compress
+                          berkeley truetype nsansre nsansbo)
+  geos_add_test(app.clock test_clock DISPLAY)
+endif()
+# The Calculator (Appl/BigCalc) the same way, driven by bctest: up,
+# sums typed and clicked, percent, the memory, the paper tape, RPN,
+# quit; its displays in the LED font, its paper tape in Bison
+if(TARGET geode_bigcalc)
+  geos_test_embed(led ${PROJECT_SOURCE_DIR}/FontData/LED.fnt led_fnt)
+  geos_test_embed(bison ${PROJECT_SOURCE_DIR}/FontData/Bison.fnt bison_fnt)
+  geos_test_program(test_bigcalc
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math parse cell ansic bigcalc bctest compress
+                          berkeley led bison)
+  geos_add_test(app.bigcalc test_bigcalc DISPLAY)
+endif()

@@ -1,0 +1,535 @@
+/*
+ * bigcalcInt.goh -- the Calculator (bigcalc.app), in C (Port32): what
+ * its files share (bigcalcMain.def, bigcalcProcess.def, bigcalcCalc.def,
+ * bigcalcMath.def, bigcalcPCF.def and the variables of the asm files).
+ * The classes are in the order of bigcalcMainCode.asm's
+ * BigCalcClassStructures, their instance data in the order of the .uih
+ * files (uic -g writes it by position).  The 16-bit build keeps the
+ * asm; nothing here is seen by it.
+ *
+ * The build is the one of bigcalc.gp and bigcalcMain.def: _NIKE,
+ * _PENELOPE, _DOVE, _RESPONDER, _NIKE_GERMAN, _ENGLISH_GALLONS,
+ * _NEW_CONVERSIONS_IN_PENELOPE, _NEW_CONVERSIONS_FOR_GENERAL and
+ * DO_PIZZA off; _RPN_CAPABILITY, _SCIENTIFIC_REP and _STATISTICAL_FORMS
+ * on; SBCS.  The parts of the asm under the off switches have no C
+ * (the pen flags and the last key hit of Penelope, its keyboard
+ * handling, its conversions), their messages are not here.
+ * bigcalcDCtrl.asm has no code in this build: no C file.
+ *
+ * The asm's register model and its C counterpart:
+ *   ds      dgroup            the globals below
+ *   es:di   textBuffer        textBuffer (the asm's dgroup buffer)
+ *   carry   result            Boolean, TRUE = set
+ *   fp stack                  the math library's (Float*), 80-bit
+ * Messages the generic UI sends (apply messages of item groups, values,
+ * texts) have the UI's prototypes; a trigger's action data is the first
+ * word (cx).  The operation messages of the process and of the engines
+ * are numbered alike (MSG_BC_PROCESS_PLUS - MSG_BC_PROCESS_CLEAR_ALL is
+ * MSG_CE_PLUS - MSG_CE_CLEAR_ALL): the process passes one on by its
+ * number, as the asm.  Port32/ABI.md 13cf.
+ */
+@include <stdapp.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/gValueC.goh>
+@include <Objects/gBoolC.goh>
+@include <Objects/gBoolGC.goh>
+@include <Objects/gItemC.goh>
+@include <Objects/gItemGC.goh>
+@include <Objects/gEditCC.goh>
+#include <math.h>
+#include <parse.h>
+#include <initfile.h>
+#include <localize.h>
+#include <char.h>
+#include <input.h>
+#include <gstring.h>
+#include <string.h>
+#include <stddef.h>
+
+/* ------------------------------------------------------------------ */
+/* bigcalcMain.def */
+
+#define MAX_LENGTH_PAPER_ROLL	4000	/* max chars on paper roll */
+#define FP_STACK_LENGTH		50
+#define FP_STACK_SIZE		(FP_STACK_LENGTH * FPSIZE)
+
+/* ExtensionType record (EXT_MATH:1, EXT_SCIENTIFIC:1, :14) */
+typedef WordFlags ExtensionType;
+#define EXT_MATH		0x8000	/* '(', ')', Sqr, Sqrt, etc. */
+#define EXT_SCIENTIFIC		0x4000	/* SciKeyPad, DegreeItemGroup */
+
+typedef word CalculatorMode;
+#define CM_RPN			0
+#define CM_INFIX		1
+
+/* a text moniker built on the stack (SetConvertCurrencyMenuItems) */
+typedef struct {
+    VisMonikerWithText	TMS_moniker;
+    char		TMS_data[50];	/* enough for two labels */
+} TextMonikerStruct;
+
+/* ------------------------------------------------------------------ */
+/* bigcalcProcess.def */
+
+#define MAX_DISPLAYABLE_LENGTH	(DECIMAL_PRECISION - 2)
+
+/* ------------------------------------------------------------------ */
+/* bigcalcCalc.def */
+
+#define NUMBER_DISPLAY_WIDTH	18
+#define NUMBER_NUM_CHARS	20
+
+typedef ByteEnum InputToken;
+#define IT_ZERO			0
+#define IT_DIGIT		1
+#define IT_SIGN			2
+#define IT_EXP			3
+#define IT_DECIMAL		4
+#define INPUT_TOKEN_COUNT	5
+
+/*
+ * CalcInputFieldAttributes record (unaryOpDone, inRecursion, enter,
+ * operationDone, :12).  (The .uih names 16 bits, clear and inputDone
+ * among them: its default, "operationDone", is bit 11, which the code
+ * does not use.  The display starts with that bit, as the asm, and the
+ * application's clear-all sets CIFA_operationDone.)
+ */
+typedef WordFlags CalcInputFieldAttributes;
+#define CIFA_unaryOpDone	0x8000	/* after a unary op (infix only) */
+#define CIFA_inRecursion	0x4000	/* replacing the whole display */
+#define CIFA_enter		0x2000	/* RPN: Enter was just pressed */
+#define CIFA_operationDone	0x1000	/* after an operation; reset by
+					 * editing the display */
+
+/* ------------------------------------------------------------------ */
+/* bigcalcMath.def */
+
+#define INFIX_OPERATOR_STACK_SIZE	100
+
+typedef word DegreeUnit;
+#define DU_DEGREES		0
+#define DU_RADIANS		1
+#define DU_GRADIANS		2
+#define DU_SCIENTIFIC		3
+#define DU_REGULAR		4
+
+typedef ByteEnum InfixOperator;
+#define IO_LEFT_PAREN		0x01
+#define IO_RIGHT_PAREN		0x02
+#define IO_EQUALS		0x03
+#define IO_PLUS			0x04
+#define IO_MINUS		0x05
+#define IO_DIVIDE		0x06
+#define IO_TIMES		0x07
+#define IO_Y_TO_X		0x08
+
+typedef ByteEnum InfixOperatorPriority;
+#define IOP_Y_TO_X		0x30
+#define IOP_DIVIDE		0x25
+#define IOP_TIMES		0x25
+#define IOP_PLUS		0x20
+#define IOP_MINUS		0x20
+#define IOP_RIGHT_PAREN		0x10
+#define IOP_EQUALS		0x10
+#define IOP_LEFT_PAREN		0x05
+
+/* an operator on the infix engine's stack: the operator in the low
+ * byte, its priority in the high one (the asm's cl/ch, bl/bh) */
+#define INFIX_OP(op, pri)	((word) ((op) | ((pri) << 8)))
+#define INFIX_OP_OPERATOR(w)	((byte) (w))
+#define INFIX_OP_PRIORITY(w)	((byte) ((w) >> 8))
+
+typedef word ConvertOperator;
+#define CO_IN_2_CM		0
+#define CO_CM_2_IN		1
+#define CO_FT_2_M		2
+#define CO_M_2_FT		3
+#define CO_MI_2_KM		4
+#define CO_KM_2_MI		5
+#define CO_GAL_2_LI		6
+#define CO_LI_2_GAL		7
+#define CO_LBS_2_KG		8
+#define CO_KG_2_LBS		9
+#define CO_F_2_C		10
+#define CO_C_2_F		11
+#define CO_DEG_2_RAD		12
+#define CO_RAD_2_DEG		13
+#define CO_L_R_CURRENCY		14
+#define CO_R_L_CURRENCY		15
+
+typedef ByteEnum CalcEngineError;
+#define CEE_STACK_EMPTY		1
+#define CEE_BAD_FLOAT		2
+#define CEE_MATH_ERROR		3
+
+/* geos.def's BooleanByte (the C headers have none) */
+typedef byte BooleanByte;
+#define BB_FALSE		0
+#define BB_TRUE			0xff
+#define GOC_BooleanByte(b)	(b)
+
+/* ------------------------------------------------------------------ */
+/* bigcalcPCF.def */
+
+#define MAX_LENGTH_FORMULA_STRING	400
+
+/* a line of a fixed-arguments PCF (the chunk handles of its texts) */
+typedef struct {
+    word	FALS_description;
+    word	FALS_defaultValue;
+    word	FALS_unit;
+} FixedArgsLineStruct;
+#define GOC_FixedArgsLineStruct(d, v, u)	{ (d), (v), (u) }
+
+typedef word PreCannedFunctionID;
+#define PCFID_AVERAGE			0
+#define PCFID_CTERM			1
+#define PCFID_DBL_DECL_BALANCE		2
+#define PCFID_FUTURE_VALUE		3
+#define PCFID_PAYMENT			4
+#define PCFID_PRESENT_VALUE		5
+#define PCFID_RATE			6
+#define PCFID_STANDARD_DEVIATION	7
+#define PCFID_STRAIGHT_LINE_DEP		8
+#define PCFID_SUM			9
+#define PCFID_SUM_OF_YEAR_DEP		10
+#define PCFID_TERM			11
+#define PCFID_VARIANCE			12
+#define PCFID_SALES_TAX			13
+#define PCFID_SALES_TOTAL		14
+#define PCFID_PROFIT			15
+#define PCFID_MARKUP_COST		16
+#define PCFID_MARKUP_PROFIT		17
+#define PCFID_DISCOUNT			18
+#define PCFID_BREAK_EVEN		19
+#define PCFID_BREAKEVEN_PROFIT		20
+#define PCFID_HOME_LOAN			21
+#define PCFID_CAR_LOAN			22
+#define PCFID_COLLEGE			23
+#define PCFID_SAVINGS_GOAL		24
+#define PCFID_CAR_MILAGE		25
+#define PCFID_CAR_LEASE			26
+#define PCFID_LOAN_AMOUNT		27
+#define PCFID_LOAN_PMT			28
+#define PCFID_LOAN_INTEREST		29
+#define PCFID_HOME_SALE			30
+#define PCFID_HOME_PUR_LOAN		31
+#define PCFID_COUNT			32
+
+typedef ByteEnum PreCannedFunctionType;
+#define PCFT_VARIABLE_ARGS	0
+#define PCFT_FIXED_ARGS		1
+
+typedef ByteEnum PreCannedFunctionResultFormat;
+#define PCFRF_DOLLARS_AND_CENTS	0
+#define PCFRF_GLOBAL_SETTINGS	1
+#define PCFRF_INTEGER		2
+
+/* the most arguments of a variable-arguments PCF
+ * (bigcalcVariableArgsPCF.asm) */
+#define MAX_NUMBER_OF_VARIABLE_ARGUMENTS	25
+
+/* ------------------------------------------------------------------ */
+/* the classes, in the order of BigCalcClassStructures */
+
+/* the operation messages of the process and the engines: an argument
+ * in cx (the conversion's ConvertOperator; a trigger's action data) */
+@prototype void BC_OPERATION_MSG(word data = cx);
+
+@class BigCalcProcessClass, GenProcessClass;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_BC_PROCESS_CHANGE_MODE;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_BC_PROCESS_CHANGE_EXTENSIONS_STATE;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_BC_PROCESS_CHANGE_WORKSHEETS_STATE;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_BC_PROCESS_CHANGE_PAPER_ROLL_STATE;
+    @message void MSG_BC_PROCESS_UPDATE_NUMBER();
+    @message void MSG_BCP_PROCESS_CLOSE();
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_CLEAR_ALL;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_PLUS;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_CLEAR;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_Y_TO_X;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_MINUS;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_ONE_OVER;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_TIMES;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_SQUARE;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_DIVIDE;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_SQUARE_ROOT;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_ENTER;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_PERCENT;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_PLUSMINUS;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_INVERSE;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_SINE;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_COSINE;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_TANGENT;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_LN;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_LOG;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_PI;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_E;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_FACTORIAL;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_ARC_SINE;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_ARC_COSINE;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_ARC_TANGENT;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_E_TO_X;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_TEN_TO_X;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_PI_OVER_TWO;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_LEFT_PAREN;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_RIGHT_PAREN;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_SWAP;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_ROLL_DOWN;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_DISPLAY_CONSTANT_TOP_OF_STACK;
+    @message (BC_OPERATION_MSG) MSG_BC_PROCESS_CONVERT;
+@endc;
+
+@class BigCalcApplicationClass, GenApplicationClass;
+@endc;
+
+/* the holder of the PCF dialogs (the worksheets) */
+@class PCFHolderClass, GenInteractionClass;
+    /* the PCF of that ID made usable and brought up: its optr, or 0 if
+     * there is none (the asm's carry clear) */
+    @message optr MSG_PCF_HOLDER_BRING_PCF_TO_TOP(PreCannedFunctionID id);
+    /* the PCF dismissed, or destroyed if destroy */
+    @message void MSG_PCF_HOLDER_CLOSE_PCF(optr pcf, word destroy);
+@endc;
+
+@class InputFieldClass, GenTextClass;
+    @message void MSG_IF_GET_FROM_CALC();
+    @message void MSG_IF_SEND_TO_CALC();
+    /* a key of the calculator's key pad: as MSG_META_KBD_CHAR */
+    @message void MSG_IF_INTERNAL_KBD_CHAR(word character, word flags,
+					   word state);
+    @message void MSG_IF_CURRENCY_LEFT_TO_RIGHT();
+    @message void MSG_IF_CURRENCY_RIGHT_TO_LEFT();
+@endc;
+
+/* the display of the calculator */
+@class CalcInputFieldClass, InputFieldClass;
+    @message void MSG_CALC_IF_SET_OP_DONE_BIT();
+    @message void MSG_CALC_IF_CLEAR_OP_DONE_BIT();
+    @message Boolean MSG_CALC_IF_CHECK_OP_DONE_BIT() = carry;
+    @message Boolean MSG_CALC_IF_CHECK_ENTER_BIT() = carry;
+    @message void MSG_CALC_IF_SET_ENTER_BIT();
+    @message void MSG_CALC_IF_CLEAR_ENTER_BIT();
+    @message Boolean MSG_CALC_IF_CHECK_UNARY_OP_DONE() = carry;
+    @message void MSG_CALC_IF_SET_UNARY_OP_DONE();
+    @message void MSG_CALC_IF_CLEAR_UNARY_OP_DONE();
+    @instance CalcInputFieldAttributes CIFI_attributes = 0;
+    @instance word CIFI_replaceLength = 0;
+@endc;
+
+/* a memory register */
+@class MemoryInputFieldClass, InputFieldClass;
+    @message void MSG_MEM_IF_MEMORY_PLUS();
+    @message void MSG_MEM_IF_MEMORY_MINUS();
+    /* the box's command (IC_DISMISS), then its options saved; the box
+     * is the chunk (in this block) of the trigger's action data */
+    @message void MSG_MEM_IF_SAVE_OPTIONS_AND_SEND_IC(word command,
+						      word box);
+    @instance FloatNum MIFI_fpMemory = {0, 0, 0, 0, 0};
+@endc;
+
+@class PaperRollClass, GenTextClass;
+    @message void MSG_PAPER_ROLL_CLEAR_PAPERROLL();
+    @message void MSG_PAPER_ROLL_CHECK_LENGTH();
+@endc;
+
+@class CustBoxClass, GenInteractionClass;
+    /* the format of the numbers: the FloatFloatToAsciiFormatFlags; the
+     * digits after the point (low byte) and in all (high byte) in
+     * *digits (the asm's ax, cx) */
+    @message FloatFloatToAsciiFormatFlags MSG_CUST_BOX_GET_SETTINGS(
+							word *digits);
+@endc;
+
+@class CalcEngineClass, MetaClass;
+    @message void MSG_CE_SET_RPN_MODE();
+    @message void MSG_CE_SET_INFIX_MODE();
+    @message (BC_OPERATION_MSG) MSG_CE_CLEAR_ALL;
+    @message (BC_OPERATION_MSG) MSG_CE_PLUS;
+    @message (BC_OPERATION_MSG) MSG_CE_CLEAR;
+    @message (BC_OPERATION_MSG) MSG_CE_Y_TO_X;
+    @message (BC_OPERATION_MSG) MSG_CE_MINUS;
+    @message (BC_OPERATION_MSG) MSG_CE_ONE_OVER;
+    @message (BC_OPERATION_MSG) MSG_CE_TIMES;
+    @message (BC_OPERATION_MSG) MSG_CE_SQUARE;
+    @message (BC_OPERATION_MSG) MSG_CE_DIVIDE;
+    @message (BC_OPERATION_MSG) MSG_CE_SQUARE_ROOT;
+    @message (BC_OPERATION_MSG) MSG_CE_ENTER;
+    @message (BC_OPERATION_MSG) MSG_CE_PERCENT;
+    @message (BC_OPERATION_MSG) MSG_CE_PLUSMINUS;
+    @message (BC_OPERATION_MSG) MSG_CE_INVERSE;
+    @message (BC_OPERATION_MSG) MSG_CE_SINE;
+    @message (BC_OPERATION_MSG) MSG_CE_COSINE;
+    @message (BC_OPERATION_MSG) MSG_CE_TANGENT;
+    @message (BC_OPERATION_MSG) MSG_CE_LN;
+    @message (BC_OPERATION_MSG) MSG_CE_LOG;
+    @message (BC_OPERATION_MSG) MSG_CE_PI;
+    @message (BC_OPERATION_MSG) MSG_CE_E;
+    @message (BC_OPERATION_MSG) MSG_CE_FACTORIAL;
+    @message (BC_OPERATION_MSG) MSG_CE_ARC_SINE;
+    @message (BC_OPERATION_MSG) MSG_CE_ARC_COSINE;
+    @message (BC_OPERATION_MSG) MSG_CE_ARC_TANGENT;
+    @message (BC_OPERATION_MSG) MSG_CE_E_TO_X;
+    @message (BC_OPERATION_MSG) MSG_CE_TEN_TO_X;
+    @message (BC_OPERATION_MSG) MSG_CE_PI_OVER_TWO;
+    @message (BC_OPERATION_MSG) MSG_CE_LEFT_PAREN;
+    @message (BC_OPERATION_MSG) MSG_CE_RIGHT_PAREN;
+    @message (BC_OPERATION_MSG) MSG_CE_SWAP;
+    @message (BC_OPERATION_MSG) MSG_CE_ROLL_DOWN;
+    @message (BC_OPERATION_MSG) MSG_CE_DISPLAY_CONSTANT_TOP_OF_STACK;
+    @message (BC_OPERATION_MSG) MSG_CE_CONVERT;
+@endc;
+
+@class RPNEngineClass, CalcEngineClass;
+@endc;
+
+@class InfixEngineClass, CalcEngineClass;
+    @message void MSG_INFIX_CE_INIT_INSTANCE_DATA();
+    /* the operations, numbered as the InfixOperators from
+     * MSG_INFIX_CE_LEFT_PAREN on (IO_LEFT_PAREN) */
+    @message void MSG_INFIX_CE_LEFT_PAREN();
+    @message void MSG_INFIX_CE_RIGHT_PAREN();
+    @message void MSG_INFIX_CE_EQUALS();
+    @message void MSG_INFIX_CE_PLUS();
+    @message void MSG_INFIX_CE_MINUS();
+    @message void MSG_INFIX_CE_DIVIDE();
+    @message void MSG_INFIX_CE_TIMES();
+    @message void MSG_INFIX_CE_Y_TO_X();
+    /* the last operation again (from MSG_INFIX_CE_REPEAT_PLUS on, as
+     * IO_PLUS) */
+    @message void MSG_INFIX_CE_REPEAT_PLUS();
+    @message void MSG_INFIX_CE_REPEAT_MINUS();
+    @message void MSG_INFIX_CE_REPEAT_DIVIDE();
+    @message void MSG_INFIX_CE_REPEAT_TIMES();
+    @message void MSG_INFIX_CE_REPEAT_Y_TO_X();
+    @instance MemHandle ICEI_operatorStackHandle = NullHandle;
+    @instance word ICEI_operatorStackIndex = 0;	/* byte offset of the top */
+    @instance word ICEI_lastOperator = 0;	/* INFIX_OP() */
+    @instance FloatNum ICEI_lastFloatingPointNumber = {0, 0, 0, 0, 0};
+@endc;
+
+@class PreCannedFunctionClass, GenInteractionClass;
+    @message void MSG_PCF_CALCULATE();
+    @message void MSG_PCF_SEND_TO_CALCULATOR();
+    @message void MSG_PCF_SET_RESULT();
+    /* the PCF made from its data (a chunk of DataResource) */
+    @message void MSG_PCF_INIT_INST_DATA(ChunkHandle data);
+    @message void MSG_PCF_DISPLAY_PCF_RESULT(const char *text);
+    @message void MSG_PCF_MAKE_FOCUS();
+    @message void MSG_PCF_CLOSE();
+    @instance ChunkHandle PCFI_formula = NullChunk;
+    @instance PreCannedFunctionID PCFI_ID = 0;
+    @instance PreCannedFunctionType PCFI_type = 0;
+    @instance PreCannedFunctionResultFormat PCFI_resultFormat = 0;
+    @instance FloatNum PCFI_resultFloat = {0, 0, 0, 0, 0};
+@endc;
+
+@class PCFChooserClass, GenInteractionClass;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_PCF_CHOOSER_CHANGE_DESCRIPTION;
+    @message void MSG_PCF_CHOOSER_NEW_PCF_FROM_LIST();
+    @instance optr PCFCI_chooserList = 0;
+    @instance optr PCFCI_description = 0;
+@endc;
+
+@class FixedArgsPCFClass, PreCannedFunctionClass;
+    @instance byte FAPI_numberArgs = 0;
+@endc;
+
+@class VariableArgsPCFClass, PreCannedFunctionClass;
+    @message void MSG_VARIABLE_ARGS_PCF_ADD_TO_LIST();
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_VARIABLE_ARGS_PCF_ITEM_SELECTED;
+    @message void MSG_VARIABLE_ARGS_PCF_DELETE_ITEM();
+    @instance byte VAPI_minimumNumberArgs = 0;
+@endc;
+
+@class FAPCFInputFieldClass, InputFieldClass;
+@endc;
+
+@class VAPCFInputFieldClass, InputFieldClass;
+@endc;
+
+@class PCFResultDisplayClass, GenTextClass;
+@endc;
+
+@class VAItemGroupClass, GenItemGroupClass;
+    /* the arguments, "a,b,c)", written at *end (the end of the
+     * formula); *end returned past them */
+    @message void MSG_VA_ITEM_GROUP_FILL_IN_ARGS(char **end);
+    @message void MSG_VA_ITEM_GROUP_RESET_LIST();
+@endc;
+
+@class VAItemClass, GenItemClass;
+@endc;
+
+@class SetExchangeRateClass, GenInteractionClass;
+@endc;
+
+/* the keys: their text monikers drawn as white Berkeley 14 gstrings */
+@class CalcTriggerClass, GenTriggerClass;
+@endc;
+
+@class CalcBooleanClass, GenBooleanClass;
+@endc;
+
+@class CalcWorksheetListClass, GenItemGroupClass;
+@endc;
+
+/* ------------------------------------------------------------------ */
+/* the variables */
+
+/* bigcalcProcess.asm */
+extern byte restoringFromState;		/* udata */
+extern ExtensionType extensionState;	/* idata: EXT_MATH */
+extern CalculatorMode calculatorMode;	/* idata: CM_INFIX */
+extern BooleanByte inverse;		/* idata: BB_FALSE */
+
+/* bigcalcCalc.asm */
+#define TEXT_BUFFER_SIZE	100
+extern char textBuffer[TEXT_BUFFER_SIZE];
+extern char listSeparator;
+
+/* bigcalcMath.asm: the engine in use (the asm's engineOffset, its
+ * chunk in CalcResource) */
+extern ChunkHandle engineOffset;
+
+/* ------------------------------------------------------------------ */
+/* the routines that cross the files */
+
+/* bigcalcProcess.goc */
+void BigCalcProcessSetUsable(optr obj);
+void BigCalcProcessSetNotUsable(optr obj);
+void BigCalcProcessPreFloatDup(void);
+void BigCalcProcessConvertToUpper(char *text);
+optr BigCalcEngine(void);
+
+/* bigcalcCalc.goc */
+void BigCalcLEDDisplaySetColors(optr obj);
+
+/* bigcalcFiniteState.goc */
+Boolean InputFieldCheckIfValidFPNumber(const char *text,
+				       VisTextReplaceParameters *params,
+				       char *first, word *cursor);
+
+/* bigcalcMath.goc */
+word CEDisplayTopOfStack(void);
+void CEDisplayOnPaperTapeWithText(word length);
+void InfixEngineCalcInputFieldSetUnaryOpDone(void);
+Boolean InfixEngineCalcInputFieldCheckUnaryOpDone(void);
+
+/* bigcalcPCF.goc */
+void BigCalcProcessPCFParseEval(MemHandle formula, optr pcf);
+void PreCannedFunctionInitFormula(const byte *data, ChunkHandle formula,
+				  optr pcf);
+
+/* bigcalcBuildPCF.goc */
+void BigCalcProcessBuildPCF(PreCannedFunctionID id);
+void BigCalcCheckNumberOfPCFs(void);
+void BigCalcDestroyPCF(optr pcf);
+/* DataResource locked (made metric and of the local currency the
+ * first time): its handle, for MemUnlock */
+MemHandle BigCalcLockDataResource(void);
+
+/* bigcalcVariableArgsPCF.goc */
+void VAPCFSetResultFieldToUnknown(optr text);
+
+/* a word of the data chunks, unaligned (they are bytes, as the asm's) */
+#define BC_WORD(p)	((word) ((p)[0] | ((p)[1] << 8)))

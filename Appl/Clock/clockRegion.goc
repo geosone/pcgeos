@@ -1,0 +1,130 @@
+/***********************************************************************
+ * clockRegion.goc -- after clockRegion.asm: a ClockRegion, the shape
+ * of a clock's window drawn as a path into a gstate and made into a
+ * region (parameterized for WinOpen, or with its bounds for
+ * GrDrawRegion).  Port32/ABI.md 13ce.
+ ***********************************************************************/
+@include "clockInt.goh"
+
+/***********************************************************************
+ *		CRCreate
+ ***********************************************************************
+ * SYNOPSIS:	A gstate to no window that collects a path (the private
+ *		data says it is still open), with the null transformation
+ *		as its default.  width, height: of the final region (as
+ *		the asm, unused).
+ ***********************************************************************/
+GStateHandle
+CRCreate(word width, word height)
+{
+    GStateHandle gstate;
+
+    (void) width;
+    (void) height;
+    gstate = GrCreateState(0);
+    GrBeginPath(gstate, PCT_REPLACE);
+    GrSetPrivateData(gstate, FALSE, 0, 0, 0);
+    GrInitDefaultTransform(gstate);
+    return gstate;
+}
+
+/***********************************************************************
+ *		CREndPath
+ ***********************************************************************
+ * SYNOPSIS:	Close the path of the gstate, if not closed already.
+ ***********************************************************************/
+static void
+CREndPath(GStateHandle gstate)
+{
+    word data[4];
+
+    GrGetInfo(gstate, GIT_PRIVATE_DATA, data);
+    if (data[0] == FALSE) {
+	GrEndPath(gstate);
+	GrSetPrivateData(gstate, TRUE, 0, 0, 0);
+    }
+}
+
+/***********************************************************************
+ *		CRDestroy
+ ***********************************************************************
+ * SYNOPSIS:	Free a ClockRegion.
+ ***********************************************************************/
+void
+CRDestroy(GStateHandle gstate)
+{
+    CREndPath(gstate);
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		CRParameterize
+ ***********************************************************************
+ * SYNOPSIS:	Shift a coordinate so the region's bounds start at (0,0)
+ *		and parameterize it (PARAM_0 for x, PARAM_1 for y) if
+ *		asked to.
+ ***********************************************************************/
+static word
+CRParameterize(word v, sword origin, word param, CRConvertMode mode)
+{
+    v = (word) (v - origin);
+    if (mode & CRCM_PARAMETERIZE) {
+	v = (word) (v + param);
+    }
+    return v;
+}
+
+/***********************************************************************
+ *		CRConvert
+ ***********************************************************************
+ * SYNOPSIS:	Make the path of the ClockRegion a region in a new chunk
+ *		of the LMem block mh (marked dirty), shifted so its bounds
+ *		are anchored at (0,0); a null region if the path has none.
+ ***********************************************************************/
+ChunkHandle
+CRConvert(MemHandle mh, GStateHandle gstate, CRConvertMode mode)
+{
+    static const word nullRegion[5] = {0, 0, 0, 0, EOREGREC};
+    MemHandle regBlock;
+    const word *src;
+    word *dst;
+    Rectangle bounds, b;
+    word size;
+    ChunkHandle ch;
+
+    CREndPath(gstate);
+    regBlock = GrGetPathRegion(gstate, ODD_EVEN);
+    src = regBlock ? MemLock(regBlock) : nullRegion;
+    bounds = *(const Rectangle *) src;
+    /* the bytes of the region, with or without its bounds */
+    size = GrGetPtrRegBounds(src + 4, &b);
+    if (mode & CRCM_WITH_BOUNDING_BOX) {
+	size += sizeof(Rectangle);
+    }
+    ch = LMemAlloc(mh, size);
+    ObjSetFlagsHandles(mh, ch, OCF_DIRTY, 0);
+    dst = LMemDerefHandles(mh, ch);
+
+    if (mode & CRCM_WITH_BOUNDING_BOX) {
+	*dst++ = CRParameterize(bounds.R_left, bounds.R_left, PARAM_0, mode);
+	*dst++ = CRParameterize(bounds.R_top, bounds.R_top, PARAM_1, mode);
+	*dst++ = CRParameterize(bounds.R_right, bounds.R_left, PARAM_0, mode);
+	*dst++ = CRParameterize(bounds.R_bottom, bounds.R_top, PARAM_1, mode);
+    }
+    /* the lines, parameterized and shifted */
+    src += 4;
+    while (*src != EOREGREC) {
+	*dst++ = CRParameterize(*src++, bounds.R_top, PARAM_1, mode);
+	while (*src != EOREGREC) {
+	    *dst++ = CRParameterize(*src++, bounds.R_left, PARAM_0, mode);
+	    *dst++ = CRParameterize(*src++, bounds.R_left, PARAM_0, mode);
+	}
+	*dst++ = *src++;		/* EOREGREC of the line */
+    }
+    *dst = EOREGREC;			/* of the region */
+
+    if (regBlock) {
+	MemFree(regBlock);
+    }
+    return ch;
+}

@@ -12354,6 +12354,134 @@ through `UseLib` (text, spool, spell) are named there.
   saved, the file's bytes checked on the host; closed; quit.
   `Port32/tools/teref-cmp.sh` shows the start beside the original's.
 
+## 13ce. Clock (`Appl/Clock`)
+
+The Clock (`clock.app`, `clock.geo` in `WORLD/Desk Accessories`) in C
+beside the asm, one `.goc` per asm file: `clock.goc` (the process),
+`clockApplication.goc`, `clockLocationList.goc`, `clockRegion.goc` and
+`visClock.goc` with the faces `visDigitalClock.goc`,
+`visSkeletonClock.goc`, `visHermanClock.goc` and `visAnalogClock.goc`.
+`clockInt.goh` has the classes of `clock.def` and the `.def` files it
+includes, `clock32.gp` the parameters (the color library, which the
+asm took through `UseLib`, for the color selector).
+
+- **UI**: `clock.ui` (with the faces' `.ui` files and the monikers of
+  `Art/`) through uic -g.  The prolog (`clockUIClasses.goh`) declares
+  the classes with their instance variables in the order of the `.ui`
+  (uic writes them by position); the part counts the `.ui` uses as
+  array sizes (`VisDigitalClockColor`, `VisHermanBodyPart`,
+  `VisAnalogClockColor`) are macros beside anonymous enums.  The
+  analog face's pattern and hands are gstrings in chunks
+  (`BoundedGString`), their colors set by an escape
+  (`GR_CLOCK_COLOR_ESCAPE`) the drawing answers from the instance.
+- **Windows**: each face opens a window of its own on the field, on
+  top (`LAYER_PRIO_ON_TOP`, `WIN_PRIO_ON_TOP`), owned by the process.
+  Analog and skeleton are shaped by a parameterized region made by
+  drawing into a path (`clockRegion.goc`: `GrGetPathRegion`, odd-even)
+  and stored in the clock's block; the skeleton's is the text of the
+  current time, made anew each tick unless the window is obscured
+  (screen saver, another field), and its window's color is the text
+  color.  Moving goes through `ImStartMoveResize` with a copy of the
+  region.
+- **Herman**: the regions of the face are static tables with their
+  bounds; the pupils a 5x5 monochrome bitmap placed with
+  `GrQuickSine`/`GrQuickCosine`, not a transformation.
+- **Color parts**: the entries of a face's part list are text monikers
+  made from the part strings (`MSG_GEN_REPLACE_VIS_MONIKER`, `VMST_OPTR`,
+  `VMDT_TEXT`, as the asm), not copies of the strings as monikers.
+- **Attach**: the faces and the application handle
+  `MSG_META_ATTACH_OBJECT` (the active list's attach with its
+  parameters); `MSG_CAPP_SET_CLOCK` attaches the new face with zeros.
+- **uic**: a size hint written as one structure of its type
+  (`CompSizeHintArgs <<SST_..., n>, <...>, n>`, ModeList) gives its
+  fields with the `SpecWidth`/`SpecHeight` records; a `typeComp` value
+  of several structures (Herman's `colors`) is an array in braces of
+  its own.  The prolog defines `GOC_Rectangle` and `GOC_Point` for the
+  analog face's gstring chunks.
+- **Color selector**: `CS_DEFAULT_FEATURES` of `colorC.goh` is
+  `colorC.def`'s (all features but the filled list, so with the
+  Custom... trigger); the header had the filled list instead of
+  `CSF_OTHER`.
+- **Test**: `app.clock` (`Port32/Tests/Appl/test_clock.c`, the driver
+  `Geode/clktest.goc`): up with the options and the digital clock (a
+  minute interval); the faces switched (Herman 72x68 with its color
+  parts named, analog 36 across with a region, skeleton with a
+  region), each in its window and the one before gone; digital again
+  with seconds (the interval a second, the format with seconds shown);
+  the options banished: the Clock is not focusable any more and, the
+  test having no launcher, the field has no focus and the UI shuts
+  down with the Clock (as GEOS does without a launcher).  The digital
+  faces' URW Sans is the Nimbus TrueType font as the product has it
+  (`nsansre`, `nsansbo`, `[FontMapping]`).
+  `Port32/tools/clkref-cmp.sh` shows the start beside the original's:
+  the options box the same; the rest of the screen differs by the
+  desktop of the original's launcher (both put the digital clock at
+  the lower right, under the task bar).
+
+## 13cf. Calculator (`Appl/BigCalc`)
+
+The Calculator (`bigcalc.app`, `bigcalc.geo` in `WORLD/Desk
+Accessories`) in C beside the asm, one `.goc` per asm file of
+`bigcalcMainCode.asm`: the manager `bigcalcMainCode.goc` (the
+`@classdecl` lines, the engines `discardOnSave`, and the `@extern
+method` lines), `bigcalcProcess.goc`, `bigcalcCalc.goc`,
+`bigcalcMath.goc`, `bigcalcApplication.goc`, `bigcalcFiniteState.goc`,
+`bigcalcPCF.goc`, `bigcalcHolder.goc`, `bigcalcMemory.goc`,
+`bigcalcUnaryCvt.goc`, `bigcalcBuildPCF.goc`,
+`bigcalcBuildFixedArgsPCF.goc`, `bigcalcBuildVariableArgsPCF.goc`,
+`bigcalcFixedArgsPCF.goc` and `bigcalcVariableArgsPCF.goc`
+(`bigcalcDCtrl.asm` has no code in this build).  `bigcalcInt.goh` has
+the model, `bigcalcUIClasses.goh` the uic prolog, `bigcalc32.gp` the
+parameters (math, parse; the test embeds cell, which parse uses).  The build is the PC one:
+`_RPN_CAPABILITY`, `_SCIENTIFIC_REP`, `_STATISTICAL_FORMS` on; Nike,
+Penelope, Dove, Responder, `DO_PIZZA` and the new conversions off.
+
+- **Numbers**: all arithmetic on the math library's stack (`FloatNum`,
+  80-bit software float as section 13 math), never a host double; the
+  display formats with `FloatFloatToAscii_StdFormat` from the stack.
+  The decimal places of Options > Customize (default 2; 0 is as many
+  as fit, `DECIMAL_PRECISION - 2` = 13, without trailing zeros).
+- **Engines**: the infix, RPN and unary engines are objects
+  (`CalcEngineClass` and subclasses); the process passes the
+  operations on by their number (`MSG_BC_PROCESS_PLUS -
+  MSG_BC_PROCESS_CLEAR_ALL` = `MSG_CE_PLUS - MSG_CE_CLEAR_ALL`) through
+  `CObjMessageP`, as the asm did.  The infix engine's operator stack is
+  an LMem chunk of `INFIX_OPERATOR_STACK_SIZE` + 2 words (below).
+- **Worksheets** (the pre-canned functions): a template resource
+  duplicated (`ObjDuplicateResource`) and filled from the data chunks
+  of `bigcalcData.ui` (fixed arguments: lines of description, number,
+  unit; variable arguments: a list); the formula with `$n` replaced by
+  the line's number goes through the parse library
+  (`ParserParseString`, `ParserEvalExpression`) and the result back
+  into the calculator.
+- **uic**: rules added for this `.ui` (`Tools/uic/outgoc.c`): a
+  trigger's action data of 4 or 6 bytes is `TRIGGER_ACTION_DATA` of
+  two or three words; a data chunk `<n> dup(0)` is a zeroed byte
+  array; a joined multi-line `<...>` structure ends at `|` (the Esp
+  line separator); a bare chunk name in a `word` list is
+  `OptrToChunk(@Name)`.
+- **Text filter**: `MSG_VIS_TEXT_FILTER_VIA_BEFORE_AFTER` takes the
+  `VisTextReplaceParameters` as a pointer on Port32, no registers
+  (`CInclude/Objects/vTextC.goh`; goc takes `ss:bp` only alone), the
+  calculator's display and memory filters subclass it.
+- **asm bugs fixed** (each commented): the infix operator stack could
+  write one word past its block (two words more); the conversion
+  moniker's text length (the whole structure, not the string); the
+  variable arguments list compared its count without the new item
+  (Calculate stayed off with just the least number of arguments); the
+  formula copy without its
+  NUL.  The filter's beep on a refused key never sounded in the asm;
+  kept silent.
+- **Test**: `app.bigcalc` (`Port32/Tests/Appl/test_bigcalc.c`, the
+  driver `Geode/bctest.goc`, typing and clicking as the user): up on
+  0 with the paper tape (`[bigcalc] papertape`); 12+30= is 42.00; 1/3
+  is 0.33, with all places 0.3333333333333; 50% is 0.5; STO, C/CE,
+  RCL; the tape holds 12.00 and 42.00; the tape off; RPN (Enter and
+  Swap usable, = not; 6 Enter 7 x is 42); infix (2+3== is 8); the
+  Sales Tax worksheet (5 children; 200 at 8.25% is 16.50, the display
+  16.5) and Close; quit.  The test embeds the LED and Bison fonts.
+  `Port32/tools/bcref-cmp.sh` shows the start beside the original's.
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

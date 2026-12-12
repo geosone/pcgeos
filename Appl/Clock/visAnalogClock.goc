@@ -1,0 +1,361 @@
+/***********************************************************************
+ * visAnalogClock.goc -- after visAnalogClock.asm: the analog clock, a
+ * window shaped by its pattern gstring (scaled to the diameter, with
+ * the aspect ratio of the display), with hands drawn as gstrings
+ * rotated round its center.  The gstrings set their colors with an
+ * escape (GR_CLOCK_COLOR_ESCAPE) the user's colors answer.
+ * Port32/ABI.md 13ce.
+ ***********************************************************************/
+@include "clockInt.goh"
+#include <Internal/videoDr.h>
+#include <geosdriver.h>
+#include <string.h>
+
+@classdecl VisAnalogClockClass;
+
+#define WWF_ONE		((WWFixedAsDWord) 1 << 16)
+#define WWF_DWORD(w)	(((WWFixedAsDWord) (word) (w).WWF_int << 16) | \
+			 (w).WWF_frac)
+
+static void
+SetWWFixed(WWFixed *w, WWFixedAsDWord v)
+{
+    w->WWF_int = (sword) (v >> 16);
+    w->WWF_frac = (word) v;
+}
+
+/* the area, line and text colors */
+static void
+VACSetColors(GStateHandle gstate, const ColorQuad *c)
+{
+    GrSetAreaColor(gstate, c->CQ_info, c->CQ_redOrIndex, c->CQ_green,
+		   c->CQ_blue);
+    GrSetLineColor(gstate, c->CQ_info, c->CQ_redOrIndex, c->CQ_green,
+		   c->CQ_blue);
+    GrSetTextColor(gstate, c->CQ_info, c->CQ_redOrIndex, c->CQ_green,
+		   c->CQ_blue);
+}
+
+/* a BoundedGString of our block */
+static const BoundedGString *
+VACGString(optr oself, ChunkHandle ch)
+{
+    EC_ERROR_IF(ch == 0, -1 /* ANALOG_CLOCK_PATTERN_MUST_BE_SUPPLIED */);
+    return LMemDerefHandles(OptrToHandle(oself), ch);
+}
+
+/***********************************************************************
+ *		VACAttach
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_ATTACH: then the aspect ratio of the field's
+ *		display (vertical over horizontal resolution).
+ ***********************************************************************/
+@method VisAnalogClockClass, MSG_META_ATTACH_OBJECT
+{
+    GenReturnParams ret;
+    void *strategy = NULL;
+    DriverRegs r;
+    const VideoDriverInfo *vdi;
+    WWFixedAsDWord aspect = WWF_ONE;
+
+    (void) pself;
+    @callsuper();
+    memset(&ret, 0, sizeof(ret));
+    (void) @call application::MSG_GEN_GUP_QUERY(&ret, GUQT_FIELD);
+    if (ret.GRP_bp != 0) {
+	WinGetInfo(ret.GRP_bp, WIT_STRATEGY, &strategy);
+    }
+    if (strategy != NULL) {
+	memset(&r, 0, sizeof(r));
+	(void) ((DriverStrategy *) strategy)(DR_VID_INFO, &r);
+	vdi = (const VideoDriverInfo *) r.DR_dsSi;
+	if (vdi != NULL && vdi->VDI_hRes != vdi->VDI_vRes) {
+	    aspect = GrUDivWWFixed((WWFixedAsDWord) vdi->VDI_vRes << 16,
+				   (WWFixedAsDWord) vdi->VDI_hRes << 16);
+	}
+    }
+    pself = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+    SetWWFixed(&pself->VACI_aspectRatio, aspect);
+}
+
+/***********************************************************************
+ *		VACDrawGString
+ ***********************************************************************
+ * SYNOPSIS:	Draw a BoundedGString, with its color escapes set from
+ *		VACI_colors if useColors (else they are skipped).
+ ***********************************************************************/
+static void
+VACDrawGString(optr oself, GStateHandle gstate, ChunkHandle ch,
+	       Boolean useColors)
+{
+    const BoundedGString *bgs = VACGString(oself, ch);
+    GStateHandle gs;
+    GSRetType rt;
+    word last = 0, elSize;
+    /* the escape and its byte of data */
+    byte buf[(5 + 1 + 1) & ~1];
+    const ColorQuad *colors;
+
+    gs = GrLoadGStringPtr(bgs + 1);
+    GrSaveState(gstate);
+    rt = GrDrawGString(gstate, gs, 0, 0, GSC_ESCAPE, &last);
+    while (rt == GSRT_ESCAPE) {
+	if (last == GR_CLOCK_COLOR_ESCAPE && useColors) {
+	    elSize = 0;
+	    (void) GrGetGStringElement(gstate, gs, sizeof(buf), buf, &elSize);
+	    if (elSize <= sizeof(buf)) {	/* else malformed: skip */
+		colors = ((VisAnalogClockInstance *)
+			  ObjDerefVisClock(oself))->VACI_colors;
+		VACSetColors(gstate, &colors[buf[5]]);
+	    }
+	}
+	rt = GrDrawGString(gstate, gs, 0, 0, GSC_ESCAPE, &last);
+    }
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		VACRecalcSize
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_RECALC_SIZE: the diameter, the height times the
+ *		aspect ratio (rounded).
+ ***********************************************************************/
+@method VisAnalogClockClass, MSG_VIS_RECALC_SIZE
+{
+    word w = pself->VACI_diameter, h = w;
+    WWFixedAsDWord aspect = WWF_DWORD(pself->VACI_aspectRatio);
+
+    (void) oself;
+    (void) width;
+    (void) height;
+    if (aspect != WWF_ONE) {
+	h = (word) ((GrMulWWFixed((WWFixedAsDWord) h << 16, aspect) +
+		     0x8000) >> 16);
+    }
+    return MAKE_SIZE_DWORD(w, h);
+}
+
+/***********************************************************************
+ *		VACDivideIfNotEqual
+ ***********************************************************************
+ * SYNOPSIS:	The scale from a pattern of size divisorMinus1 + 1 to
+ *		dividend (1.0 if the same).
+ ***********************************************************************/
+static WWFixedAsDWord
+VACDivideIfNotEqual(word dividend, word divisorMinus1)
+{
+    word divisor = divisorMinus1 + 1;
+
+    if (dividend == divisor) {
+	return WWF_ONE;
+    }
+    return GrSDivWWFixed((WWFixedAsDWord) dividend << 16,
+			 (WWFixedAsDWord) divisor << 16);
+}
+
+/***********************************************************************
+ *		VACApplyScale
+ ***********************************************************************
+ * SYNOPSIS:	Apply our scale, unless both are 1.0.
+ ***********************************************************************/
+static void
+VACApplyScale(GStateHandle gstate, const VisAnalogClockInstance *vac)
+{
+    WWFixedAsDWord x = WWF_DWORD(vac->VACI_xScale);
+    WWFixedAsDWord y = WWF_DWORD(vac->VACI_yScale);
+
+    if (x != WWF_ONE || y != WWF_ONE) {
+	GrApplyScale(gstate, x, y);
+    }
+}
+
+/***********************************************************************
+ *		VACCalcPatternRegion
+ ***********************************************************************
+ * SYNOPSIS:	For MSG_VIS_OPEN_WIN and MSG_VIS_MOVE_RESIZE_WIN: the scale
+ *		from the pattern's bounds to ours, and the region of the
+ *		pattern drawn in white with it (its upper left at (0,0)).
+ ***********************************************************************/
+static void
+VACCalcPatternRegion(optr oself)
+{
+    VisAnalogClockInstance *vac = (VisAnalogClockInstance *)
+	ObjDerefVisClock(oself);
+    MemHandle mh = OptrToHandle(oself);
+    const BoundedGString *pattern;
+    SizeAsDWord size;
+    GStateHandle gstate;
+    ChunkHandle region;
+    static const ColorQuad white = {C_WHITE, CF_INDEX, 0, 0};
+
+    if (vac->VCI_region != 0) {
+	LMemFreeHandles(mh, vac->VCI_region);
+	vac->VCI_region = 0;
+    }
+    size = VisGetSize(oself);
+    gstate = CRCreate(DWORD_WIDTH(size), DWORD_HEIGHT(size));
+    GrSetAreaColorMap(gstate, CMM_ON_BLACK | CMT_CLOSEST);
+    GrSetLineColorMap(gstate, CMM_ON_BLACK | CMT_CLOSEST);
+    GrSetTextColorMap(gstate, CMM_ON_BLACK | CMT_CLOSEST);
+
+    vac = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+    pattern = VACGString(oself, vac->VACI_pattern);
+    SetWWFixed(&vac->VACI_xScale,
+	       VACDivideIfNotEqual(DWORD_WIDTH(size),
+				   pattern->BGS_bounds.R_right -
+				   pattern->BGS_bounds.R_left));
+    SetWWFixed(&vac->VACI_yScale,
+	       VACDivideIfNotEqual(DWORD_HEIGHT(size),
+				   pattern->BGS_bounds.R_bottom -
+				   pattern->BGS_bounds.R_top));
+    VACApplyScale(gstate, vac);
+    /* (left, top) of the pattern to (0,0) */
+    if (pattern->BGS_bounds.R_left != 0 || pattern->BGS_bounds.R_top != 0) {
+	GrApplyTranslation(gstate,
+		(WWFixedAsDWord) -pattern->BGS_bounds.R_left << 16,
+		(WWFixedAsDWord) -pattern->BGS_bounds.R_top << 16);
+    }
+    GrInitDefaultTransform(gstate);
+    /* not black, or the region would say little */
+    VACSetColors(gstate, &white);
+    VACDrawGString(oself, gstate, vac->VACI_pattern, FALSE);
+    region = CRConvert(mh, gstate, CRCM_PARAMETERIZE);
+    CRDestroy(gstate);
+    vac = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+    vac->VCI_region = region;
+}
+
+@method VisAnalogClockClass, MSG_VIS_OPEN_WIN
+{
+    (void) pself;
+    VACCalcPatternRegion(oself);
+    @callsuper();
+}
+
+@method VisAnalogClockClass, MSG_VIS_MOVE_RESIZE_WIN
+{
+    (void) pself;
+    VACCalcPatternRegion(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		VACDrawHand
+ ***********************************************************************
+ * SYNOPSIS:	Draw a hand (its gstring at 12 o'clock round the center)
+ *		turned angle degrees clockwise from 12; erase it in the
+ *		background color if not draw.
+ ***********************************************************************/
+static void
+VACDrawHand(optr oself, GStateHandle gstate, ChunkHandle hand, word angle,
+	    Boolean draw)
+{
+    VisAnalogClockInstance *vac = (VisAnalogClockInstance *)
+	ObjDerefVisClock(oself);
+    const BoundedGString *pattern = VACGString(oself, vac->VACI_pattern);
+    sword cx, cy;
+
+    cx = (pattern->BGS_bounds.R_right - pattern->BGS_bounds.R_left + 1) >> 1;
+    cy = (pattern->BGS_bounds.R_bottom - pattern->BGS_bounds.R_top + 1) >> 1;
+    GrApplyTranslation(gstate, (WWFixedAsDWord) cx << 16,
+		       (WWFixedAsDWord) cy << 16);
+    /* counterclockwise from 12 */
+    GrApplyRotation(gstate, (WWFixedAsDWord) (360 - angle) << 16);
+    if (!draw) {
+	VACSetColors(gstate, &vac->VACI_colors[VACC_BACKGROUND]);
+    }
+    VACDrawGString(oself, gstate, hand, draw);
+    GrSetDefaultTransform(gstate);
+}
+
+/***********************************************************************
+ *		VACDraw
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_DRAW: with our scale as the default transform, the
+ *		pattern when exposed (else the hands of the last draw
+ *		erased), then the minute, hour and (with a one-second
+ *		interval) second hands for the current time.
+ ***********************************************************************/
+@method VisAnalogClockClass, MSG_VIS_DRAW
+{
+    TimerDateAndTime dt;
+    word hourAngle, minuteAngle, secondAngle;
+
+    /* XXX (asm): what about translation? */
+    VACApplyScale(gstate, pself);
+    GrInitDefaultTransform(gstate);
+    GrSetLineColorMap(gstate, CMT_DITHER);
+    GrSetAreaColorMap(gstate, CMT_DITHER);
+    GrSetTextColorMap(gstate, CMT_DITHER);
+
+    if (drawFlags & DF_EXPOSED) {
+	VACDrawGString(oself, gstate, pself->VACI_pattern, TRUE);
+	pself = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+	pself->VACI_lastSecondAngle = 0xffff;
+	pself->VACI_lastMinuteAngle = 0xffff;
+	pself->VACI_lastHourAngle = 0xffff;
+    } else {
+	if ((sword) pself->VACI_lastSecondAngle >= 0) {
+	    VACDrawHand(oself, gstate, pself->VACI_secondHand,
+			pself->VACI_lastSecondAngle, FALSE);
+	}
+	pself = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+	if ((sword) pself->VACI_lastMinuteAngle >= 0) {
+	    VACDrawHand(oself, gstate, pself->VACI_minuteHand,
+			pself->VACI_lastMinuteAngle, FALSE);
+	}
+	pself = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+	if ((sword) pself->VACI_lastHourAngle >= 0) {
+	    VACDrawHand(oself, gstate, pself->VACI_hourHand,
+			pself->VACI_lastHourAngle, FALSE);
+	}
+    }
+
+    TimerGetDateAndTime(&dt);
+    minuteAngle = dt.TDAT_minutes * 6;
+    /* 30 degrees an hour, and half a degree a minute */
+    hourAngle = (dt.TDAT_hours % 12) * 30 + dt.TDAT_minutes / 2;
+    pself = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+    pself->VACI_lastHourAngle = hourAngle;
+    pself->VACI_lastMinuteAngle = minuteAngle;
+    /* the minute hand first, usually below; the hour hand on it */
+    VACDrawHand(oself, gstate, pself->VACI_minuteHand, minuteAngle, TRUE);
+    pself = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+    VACDrawHand(oself, gstate, pself->VACI_hourHand, hourAngle, TRUE);
+    pself = (VisAnalogClockInstance *) ObjDerefVisClock(oself);
+    if (pself->VCI_interval == 60) {
+	secondAngle = dt.TDAT_seconds * 6;
+	pself->VACI_lastSecondAngle = secondAngle;
+	VACDrawHand(oself, gstate, pself->VACI_secondHand, secondAngle,
+		    TRUE);
+    }
+}
+
+/***********************************************************************
+ *		VACSetInterval
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_SET_INTERVAL: then redrawn, to start or stop the
+ *		second hand at once.
+ ***********************************************************************/
+@method VisAnalogClockClass, MSG_VC_SET_INTERVAL
+{
+    (void) pself;
+    (void) interval;
+    @callsuper();
+    VisClockMarkInvalid(oself, VOF_IMAGE_INVALID, VUM_NOW);
+}
+
+/***********************************************************************
+ *		VACSetDiameter
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VAC_SET_CLOCK_DIAMETER: the diameter (points); the
+ *		geometry recalculated.
+ ***********************************************************************/
+@method VisAnalogClockClass, MSG_VAC_SET_CLOCK_DIAMETER
+{
+    (void) stateFlags;
+    pself->VACI_diameter = IntegerOf(value);
+    ObjMarkDirty(oself);
+    VisClockMarkInvalid(oself, VOF_GEOMETRY_INVALID, VUM_NOW);
+}

@@ -1,0 +1,233 @@
+/*
+ * clktest.goc -- the driver of the app.clock test
+ * (Port32/Tests/Appl/test_clock.c): a process of its own that sends the
+ * Clock's objects (Appl/Clock, the application of "[ui] execOnStartup")
+ * what the user would, as tetest.goc does the Text File Editor's.  The
+ * Clock's objects are found by their resource and chunk (clock32_res.h
+ * and clock32_objs.h of its build directory).  The checks made here
+ * count in cktState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "clockInt.goh"
+#include "clock32_res.h"
+#include "clock32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	CKTS_process;
+    word	CKTS_attached;
+    word	CKTS_checks, CKTS_fails, CKTS_failLine;
+    word	CKTS_failLines[32];
+    word	CKTS_vals[16];		/* of the last step, to print */
+} CKTState;
+
+CKTState cktState;
+
+#define CHECK(c) \
+    do { cktState.CKTS_checks++; if (!(c)) { \
+	if (cktState.CKTS_fails < 32) \
+	    cktState.CKTS_failLines[cktState.CKTS_fails] = __LINE__; \
+	cktState.CKTS_fails++; \
+	if (!cktState.CKTS_failLine) cktState.CKTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(cktState.CKTS_vals[i] = (word) (v))
+
+@class CKTProcessClass, GenProcessClass;
+    @message void MSG_CKT_STEP(word step);
+@endc
+@classdecl CKTProcessClass, neverSaved;
+
+/* the Clock's geode */
+static GeodeHandle ck;
+
+/* an object of the Clock's by its name in clock.ui */
+#define CK(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(ck, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method CKTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    cktState.CKTS_process = GeodeGetProcessHandle();
+    cktState.CKTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the Clock's queues worked off: its UI thread (the application and
+ * the faces) and its process thread */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call CK(ClockAppObj)::MSG_GEN_APPLICATION_GET_STATE();
+	@call ConstructOptr(ck, 0)::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the current clock (CAI_curClock) */
+static optr CurClock(void)
+{
+    optr o = CK(ClockAppObj), cur;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    cur = ((ClockAppInstance *) ObjDerefGen(o))->CAI_curClock;
+    MemUnlock(OptrToHandle(o));
+    return cur;
+}
+
+/* a clock's state: in vals from i: on the screen, its window, width,
+ * height, interval (ticks), region */
+static void ClockVals(word i, optr o)
+{
+    VisClockInstance *vc;
+    VisInstance *vis;
+    VisCompInstance *comp;
+
+    VAL(i, Realized(o));
+    ObjLockObjBlock(OptrToHandle(o));
+    vis = ObjDerefVis(o);
+    comp = (VisCompInstance *) vis;
+    VAL(i + 1, comp->VCI_window != 0);
+    VAL(i + 2, vis->VI_bounds.R_right - vis->VI_bounds.R_left);
+    VAL(i + 3, vis->VI_bounds.R_bottom - vis->VI_bounds.R_top);
+    vc = (VisClockInstance *) ObjDerefVisClock(o);
+    VAL(i + 4, vc->VCI_interval);
+    VAL(i + 5, vc->VCI_region != 0);
+    MemUnlock(OptrToHandle(o));
+}
+
+/* the first entry of a clock's color part list: a text moniker with
+ * the part's name */
+static Boolean FirstPartIs(optr o, const char *name)
+{
+    optr group, list, item;
+    ChunkHandle mkr;
+    const VisMoniker *m;
+    Boolean ok;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    group = ((VisClockInstance *) ObjDerefVisClock(o))->VCI_colorGroup;
+    MemUnlock(OptrToHandle(o));
+    if (!OptrToHandle(group))
+	return FALSE;
+    /* the part list: the group's first child (the color selector the
+     * second) */
+    list = @call group::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    if (!OptrToHandle(list))
+	return FALSE;
+    item = @call list::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    if (!OptrToHandle(item))
+	return FALSE;
+    mkr = @call item::MSG_GEN_GET_VIS_MONIKER();
+    if (!mkr)
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(item));
+    m = LMemDerefHandles(OptrToHandle(item), mkr);
+    ok = !(m->VM_type & VMT_GSTRING) &&
+	!strcmp((const char *) m + VMWT_text, name);
+    MemUnlock(OptrToHandle(item));
+    return ok;
+}
+
+/* the user picks a face in the Clock Face list */
+static void SetFace(word face)
+{
+    @call CK(ClockAppObj)::MSG_CAPP_SET_CLOCK(face, 1, 0);
+    Sync();
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method CKTProcessClass, MSG_CKT_STEP
+{
+    optr o;
+
+    memset(cktState.CKTS_vals, 0, sizeof(cktState.CKTS_vals));
+    if (!ck)
+	ck = GeodeFind("clock   ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary (the options) and the digital clock */
+	VAL(0, Realized(CK(ClockPrimary)));
+	VAL(1, CurClock() == CK(DigitalClock));
+	ClockVals(2, CK(DigitalClock));
+	break;
+    case 2:
+	/* Herman */
+	SetFace(CF_HERMAN);
+	VAL(0, CurClock() == CK(HermanClock));
+	ClockVals(1, CK(HermanClock));
+	VAL(7, Realized(CK(DigitalClock)));
+	VAL(8, FirstPartIs(CK(HermanClock), "Left Eyebrow (A.M.)"));
+	break;
+    case 3:
+	/* analog: a region of the pattern */
+	SetFace(CF_ANALOG);
+	VAL(0, CurClock() == CK(AnalogClock));
+	ClockVals(1, CK(AnalogClock));
+	VAL(7, Realized(CK(HermanClock)));
+	break;
+    case 4:
+	/* skeleton: a region of the text */
+	SetFace(CF_SKELETON);
+	VAL(0, CurClock() == CK(SkeletonClock));
+	ClockVals(1, CK(SkeletonClock));
+	VAL(7, Realized(CK(AnalogClock)));
+	break;
+    case 5: {
+	/* digital again, Show Seconds: Yes: the format with seconds */
+	VisDigitalClockInstance *vdc;
+
+	SetFace(CF_DIGITAL);
+	@call CK(ClockAppObj)::MSG_CAPP_SET_INTERVAL(1, 1, 0);
+	Sync();
+	o = CK(DigitalClock);
+	VAL(0, CurClock() == o);
+	ClockVals(1, o);
+	ObjLockObjBlock(OptrToHandle(o));
+	vdc = (VisDigitalClockInstance *) ObjDerefVisClock(o);
+	VAL(7, vdc->VDCI_format);
+	VAL(8, vdc->VDCI_display);
+	MemUnlock(OptrToHandle(o));
+	break;
+    }
+    case 6:
+	/* the options banished (the Clock is not focusable any more and
+	 * goes with the UI, the test runs without a launcher: no Sync) */
+	@send ConstructOptr(ck, 0)::MSG_CLOCK_BANISH_PRIMARY();
+	break;
+    case 20:
+	/* quit */
+	@send CK(ClockAppObj)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void CKTStep(word step)
+{
+    @call ConstructOptr(cktState.CKTS_process, 0)::MSG_CKT_STEP(step);
+}

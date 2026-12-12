@@ -887,7 +887,9 @@ EspData(const char *in, int *count, int bytes)
 	    }
 	    while (more && *l == '\n') {
 		ls = l + 1;
-		for (le = ls; *le != '\0' && *le != '\n' && *le != ';'; le++) {
+		/* (Esp's '|' ends a line as well: "<a,\n b>|\n c") */
+		for (le = ls; *le != '\0' && *le != '\n' && *le != ';' &&
+			 *le != '|'; le++) {
 		}
 		StrAdd(&joined, " ", 1);
 		StrAdd(&joined, ls, le - ls);
@@ -1454,6 +1456,13 @@ EspData(const char *in, int *count, int bytes)
 			if (bytes) {
 			    off += olen - 3;	/* (one counted above) */
 			}
+		    } else if (bytes && isPlain && width == 2 &&
+			       ChunkSym(op, olen) != NullSymbol) {
+			/* (a word that names a chunk is its handle, as
+			 * "offset X": BigCalc's "word CarMilageDescription") */
+			StrAdd(&s, "GOC_WORD(OptrToChunk(@", -1);
+			StrAdd(&s, op, olen);
+			StrAdd(&s, "))", 2);
 		    } else if (bytes && isPlain && width > 1) {
 			StrAdd(&s, width == 2 ? "GOC_WORD(" : "GOC_SDW(", -1);
 			EspExprTo(&s, op, olen);
@@ -1530,6 +1539,37 @@ EspData(const char *in, int *count, int bytes)
     free(included);
     *count = n;
     return espNumLabels > 0 ? EspLabels(s.text) : s.text;
+}
+
+static int AllBraced(const char *c);
+
+/*
+ * Whether c has a comma outside of braces, parentheses and quotes
+ */
+static int
+TopLevelComma(const char *c)
+{
+    int	 d = 0;
+    char q = 0;
+
+    for (; *c != '\0'; c++) {
+	if (q) {
+	    if (*c == '\\' && c[1] != '\0') {
+		c++;
+	    } else if (*c == q) {
+		q = 0;
+	    }
+	} else if (*c == '"' || *c == '\'') {
+	    q = *c;
+	} else if (*c == '{' || *c == '(') {
+	    d++;
+	} else if (*c == '}' || *c == ')') {
+	    d--;
+	} else if (*c == ',' && d == 0) {
+	    return 1;
+	}
+    }
+    return 0;
 }
 
 /*
@@ -1777,7 +1817,20 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 	    }
 	    c = EspExpr(field->data.fieldType.value);
 	    OutputFieldName(class, index, count);
-	    Output("{ %s };\n", c);
+	    {
+		/* the value is inside the type's <>: several structures
+		 * ("a, b>, <c, d", Clock's VHCI_colors) are an array of
+		 * them, in braces of its own */
+		char *t = malloc(strlen(c) + 5);
+
+		sprintf(t, "{ %s }", c);
+		if (AllBraced(t) && TopLevelComma(t)) {
+		    Output("{ %s };\n", t);
+		} else {
+		    Output("%s;\n", t);
+		}
+		free(t);
+	    }
 	    free(c);
 	    break;
 	}
@@ -2225,6 +2278,163 @@ AllBraced(const char *c)
     return 1;
 }
 
+/*
+ * A size hint given as one structure of its type (Clock's ModeList:
+ * "CompSizeHintArgs <<SST_AVG_CHAR_WIDTHS, 10>, <SST_LINES_OF_TEXT, 3>,
+ * 3>", in braces as "{ {SST_AVG_CHAR_WIDTHS, 10}, ..., 3 }"): its fields
+ * without the outer braces, each SpecWidth/SpecHeight in braces the
+ * record ((type) | (size)) as the fields written without the type.
+ * NULL if c is not that.
+ */
+static char *
+SizeHintFields(const char *c)
+{
+    const char *open, *close, *p;
+    Str s = {NULL, 0, 0};
+
+    while (isspace((unsigned char) *c)) {
+	c++;
+    }
+    if (*c != '{') {
+	return NULL;
+    }
+    close = c + strlen(c);
+    while (close > c && isspace((unsigned char) close[-1])) {
+	close--;
+    }
+    if (close <= c + 1 || close[-1] != '}') {
+	return NULL;
+    }
+    StrAdd(&s, "", 0);
+    for (p = c + 1; p < close - 1; p++) {
+	if (*p == '{') {
+	    const char *comma = NULL, *end;
+
+	    for (end = p + 1; end < close - 1 && *end != '}'; end++) {
+		if (*end == ',' && comma == NULL) {
+		    comma = end;
+		}
+		if (*end == '{') {
+		    break;
+		}
+	    }
+	    if (end >= close - 1 || *end != '}' || comma == NULL) {
+		free(s.text);
+		return NULL;
+	    }
+	    StrAdd(&s, "((", 2);
+	    StrAdd(&s, p + 1, (int) (comma - p - 1));
+	    StrAdd(&s, ") | (", 5);
+	    StrAdd(&s, comma + 1, (int) (end - comma - 1));
+	    StrAdd(&s, "))", 2);
+	    p = end;
+	} else if (*p == '\t') {
+	    StrAdd(&s, " ", 1);
+	} else {
+	    StrAdd(&s, p, 1);
+	}
+    }
+    return s.text;
+}
+
+/*
+ * A trigger's action data of words and bytes as words (BigCalc's keys:
+ * "word C_ONE, byte mask CF_FIRST_PRESS, byte 0, word 0", the three
+ * words of MSG_META_KBD_CHAR): the bytes of the data (EspData's byte
+ * form) paired, low byte first.  NULL unless that makes two or three
+ * words; *count the words.
+ */
+static char *
+ActionDataWords(const char *data, int *count)
+{
+    int	    	n, nb = 0, i, d = 0;
+    char	*c = EspData(data, &n, 1);
+    char	*p, *start, q = 0;
+    char	*b[6];			/* the bytes, as C expressions */
+    Str	    	s = {NULL, 0, 0};
+    char	buf[512];
+
+    if (c == NULL || espDataError != NULL) {
+	free(c);
+	return NULL;
+    }
+    for (p = start = c; ; p++) {
+	if (q) {
+	    if (*p == '\\' && p[1] != '\0') {
+		p++;
+	    } else if (*p == q) {
+		q = 0;
+	    }
+	    continue;
+	}
+	if (*p == '"' || *p == '\'') {
+	    q = *p;
+	} else if (*p == '(' || *p == '{') {
+	    d++;
+	} else if (*p == ')' || *p == '}') {
+	    d--;
+	} else if ((*p == ',' && d == 0) || *p == '\0') {
+	    char *e = p, end = *p;
+
+	    while (isspace((unsigned char)*start)) {
+		start++;
+	    }
+	    while (e > start && isspace((unsigned char)e[-1])) {
+		e--;
+	    }
+	    *e = '\0';
+	    if (strncmp(start, "GOC_WORD(", 9) == 0 && e[-1] == ')') {
+		e[-1] = '\0';
+		if (nb + 2 > 6) {
+		    nb = 7;
+		    break;
+		}
+		if (nb % 2 == 0) {
+		    /* a whole word: as it is (NULL its high byte) */
+		    b[nb++] = strdup(start + 9);
+		    b[nb++] = NULL;
+		} else {
+		    snprintf(buf, sizeof buf, "((%s)&0xff)", start + 9);
+		    b[nb++] = strdup(buf);
+		    snprintf(buf, sizeof buf, "(((%s)>>8)&0xff)", start + 9);
+		    b[nb++] = strdup(buf);
+		}
+	    } else if (*start != '\0') {
+		if (nb + 1 > 6) {
+		    nb = 7;
+		    break;
+		}
+		b[nb++] = strdup(start);
+	    }
+	    if (end == '\0') {
+		break;
+	    }
+	    start = p + 1;
+	}
+    }
+    free(c);
+    if (nb != 4 && nb != 6) {
+	for (i = 0; i < nb && i < 6; i++) {
+	    free(b[i]);
+	}
+	return NULL;
+    }
+    StrAdd(&s, "", 0);
+    for (i = 0; i < nb; i += 2) {
+	if (b[i + 1] == NULL) {
+	    snprintf(buf, sizeof buf, "%s%s", i ? ", " : "", b[i]);
+	} else {
+	    snprintf(buf, sizeof buf, "%s(%s) | ((%s) << 8)", i ? ", " : "",
+		     b[i], b[i + 1]);
+	}
+	StrAdd(&s, buf, strlen(buf));
+	free(b[i]);
+	free(b[i + 1]);
+    }
+    *count = nb / 2;
+    return s.text;
+}
+
 static void
 OutputVarData(Symbol *object)
 {
@@ -2249,6 +2459,15 @@ OutputVarData(Symbol *object)
 		 * takes: C has a name for each number of them (gTrigC.goh).
 		 */
 		if (strcmp(name, "ATTR_GEN_TRIGGER_ACTION_DATA") == 0) {
+		    char *w;
+
+		    if (n > 3 &&
+			(w = ActionDataWords(hint->data.fieldHintEntry.data,
+					     &n)) != NULL) {
+			/* words and bytes: paired into words */
+			free(c);
+			c = w;
+		    }
 		    if (n == 2) {
 			name = "ATTR_GEN_TRIGGER_ACTION_TWO_WORDS";
 		    } else if (n == 3) {
@@ -2294,6 +2513,21 @@ OutputVarData(Symbol *object)
 		    Output("    %s [%d] = { %s };\n", name, n, c);
 		    free(c);
 		    continue;
+		}
+		if (n == 1 && (strcmp(name, "HINT_FIXED_SIZE") == 0 ||
+			       strcmp(name, "HINT_INITIAL_SIZE") == 0 ||
+			       strcmp(name, "HINT_MINIMUM_SIZE") == 0 ||
+			       strcmp(name, "HINT_MAXIMUM_SIZE") == 0) &&
+		    AllBraced(c)) {
+		    /* the whole CompSizeHintArgs as one structure */
+		    char *f = SizeHintFields(c);
+
+		    if (f != NULL) {
+			Output("    %s = { %s };\n", name, f);
+			free(f);
+			free(c);
+			continue;
+		    }
 		}
 		if (n <= 2 && (strcmp(name, "HINT_FIXED_SIZE") == 0 ||
 			       strcmp(name, "HINT_INITIAL_SIZE") == 0 ||
@@ -2825,6 +3059,57 @@ OutputMonikerListExterns(void)
     free(seen.text);
 }
 
+/*
+ * ZeroDup: TRUE if the data is "<count> dup(0)" (or dup(?)), the count
+ * (allocated) in *count
+ */
+static int
+ZeroDup(const char *data, char **count)
+{
+    const char *d = strstr(data, "dup");
+    const char *e, *v;
+    size_t len;
+
+    if (d == NULL || d == data ||
+	!(d[-1] == ' ' || d[-1] == '\t')) {
+	return 0;
+    }
+    v = d + 3;
+    while (*v == ' ' || *v == '\t') {
+	v++;
+    }
+    if (*v++ != '(') {
+	return 0;
+    }
+    while (*v == ' ' || *v == '\t') {
+	v++;
+    }
+    if (*v != '0' && *v != '?') {
+	return 0;
+    }
+    v++;
+    while (*v == ' ' || *v == '\t') {
+	v++;
+    }
+    if (*v++ != ')') {
+	return 0;
+    }
+    for (e = v; *e == ' ' || *e == '\t' || *e == '\n'; e++) {
+	;
+    }
+    if (*e != '\0') {
+	return 0;
+    }
+    for (len = d - data; len > 0 && (data[len - 1] == ' ' ||
+				      data[len - 1] == '\t'); len--) {
+	;
+    }
+    *count = malloc(len + 1);
+    memcpy(*count, data, len);
+    (*count)[len] = '\0';
+    return 1;
+}
+
 static void
 OutputGocChunk(Symbol *sym)
 {
@@ -2851,6 +3136,7 @@ OutputGocChunk(Symbol *sym)
 	int	n;
 	char	*c = EspData(sym->data.symChunk.data.chunkText, &n, 1);
 	char	*t = c;
+	char	*dupCount;
 	int	tlen = 0, lower = 0;
 
 	if (espDataError != NULL) {
@@ -2875,6 +3161,10 @@ OutputGocChunk(Symbol *sym)
 	}
 	if (tlen > 0 && lower && t[4 + tlen] == '(') {
 	    Output("@chunk %.*s %s = %s;\n", tlen, t + 4, sym->name, t);
+	} else if (n == 1 && ZeroDup(t, &dupCount)) {
+	    /* <count> dup(0) alone: that many zero bytes */
+	    Output("@chunk byte %s[%s] = {0};\n", sym->name, dupCount);
+	    free(dupCount);
 	} else {
 	    Output("@chunk byte %s[] = {\n    %s\n};\n", sym->name, c);
 	}

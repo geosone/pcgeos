@@ -1,0 +1,258 @@
+/*
+ * bigcalcFiniteState.goc -- after bigcalcFiniteState.asm: the finite
+ * state machine that makes a legal floating point number of what was
+ * typed into a display ("-.5" becomes "-0.5", "e" "1e0", a second
+ * point is dropped).
+ */
+@include "bigcalcInt.goh"
+
+/* the output of the machine: where it writes, where the number starts */
+typedef struct {
+    char	*out;
+    char	*start;
+} FSMOutput;
+
+/* a rule: TRUE if it inserted a character (the cursor moves on) */
+typedef Boolean FSMRule(FSMOutput *o, char c);
+
+static word CalcGetDecimalChar(void)
+{
+    LocalNumericFormat nf;
+
+    LocalGetNumericFormat(&nf);
+    return nf.decimalSeparator;
+}
+
+/* RuleAccept: the character */
+static Boolean RuleAccept(FSMOutput *o, char c)
+{
+    *o->out++ = c;
+    return FALSE;
+}
+
+/* RuleDiscard: nothing */
+static Boolean RuleDiscard(FSMOutput *o, char c)
+{
+    (void) o;
+    (void) c;
+
+    return FALSE;
+}
+
+/* RuleAcceptPlus0: the character and a 0 */
+static Boolean RuleAcceptPlus0(FSMOutput *o, char c)
+{
+    *o->out++ = c;
+    *o->out++ = '0';
+    return TRUE;
+}
+
+/* RuleMakeZeroPoint: the number so far becomes "0." */
+static Boolean RuleMakeZeroPoint(FSMOutput *o, char c)
+{
+    (void) c;
+
+    o->out = o->start;
+    *o->out++ = '0';
+    *o->out++ = (char) CalcGetDecimalChar();
+    return TRUE;
+}
+
+/* RuleBack1Accept: the character in place of the last one */
+static Boolean RuleBack1Accept(FSMOutput *o, char c)
+{
+    o->out[-1] = c;
+    return FALSE;
+}
+
+/* RuleBack1AcceptPlus0: the character in place of the last one, and
+ * a 0 */
+static Boolean RuleBack1AcceptPlus0(FSMOutput *o, char c)
+{
+    o->out[-1] = c;
+    *o->out++ = '0';
+    return TRUE;
+}
+
+/* RuleBack2AcceptInc2: the character in place of the one before the
+ * last (the sign before the exponent's 0) */
+static Boolean RuleBack2AcceptInc2(FSMOutput *o, char c)
+{
+    o->out[-2] = c;
+    return FALSE;
+}
+
+/* RuleMake1E0: the number so far becomes "1e0" (the case of the e
+ * typed) */
+static Boolean RuleMake1E0(FSMOutput *o, char c)
+{
+    o->out = o->start;
+    *o->out++ = '1';
+    *o->out++ = c;
+    *o->out++ = '0';
+    return TRUE;
+}
+
+/* RuleBack1Plus1E0: the last character (a sign) becomes "1e0" */
+static Boolean RuleBack1Plus1E0(FSMOutput *o, char c)
+{
+    o->out--;
+    *o->out++ = '1';
+    *o->out++ = c;
+    *o->out++ = '0';
+    return FALSE;
+}
+
+typedef struct {
+    word	FSTES_destination;
+    FSMRule	*FSTES_rule;
+} FiniteStateTableEntryStruct;
+
+/* per state, per InputToken (0, 1..9, +/-, E/e, '.') */
+static const FiniteStateTableEntryStruct
+FiniteStateTable[][INPUT_TOKEN_COUNT] = {
+    {	{1, RuleAccept},		/* state 0 */
+	{2, RuleAccept},
+	{8, RuleAcceptPlus0},
+	{4, RuleMake1E0},
+	{3, RuleMakeZeroPoint} },
+    {	{1, RuleDiscard},		/* state 1 */
+	{2, RuleBack1Accept},
+	{8, RuleBack1Accept},
+	{4, RuleMake1E0},
+	{3, RuleAccept} },
+    {	{2, RuleAccept},		/* state 2 */
+	{2, RuleAccept},
+	{2, RuleDiscard},
+	{4, RuleAcceptPlus0},
+	{3, RuleAccept} },
+    {	{5, RuleAccept},		/* state 3 */
+	{5, RuleAccept},
+	{3, RuleDiscard},
+	{4, RuleAcceptPlus0},
+	{3, RuleDiscard} },
+    {	{4, RuleDiscard},		/* state 4 */
+	{6, RuleBack1Accept},
+	{7, RuleBack1AcceptPlus0},
+	{4, RuleDiscard},
+	{4, RuleDiscard} },
+    {	{5, RuleAccept},		/* state 5 */
+	{5, RuleAccept},
+	{5, RuleDiscard},
+	{4, RuleAcceptPlus0},
+	{5, RuleDiscard} },
+    {	{9, RuleAccept},		/* state 6 */
+	{9, RuleAccept},
+	{6, RuleDiscard},
+	{6, RuleDiscard},
+	{6, RuleDiscard} },
+    {	{7, RuleDiscard},		/* state 7 */
+	{6, RuleBack1Accept},
+	{7, RuleBack2AcceptInc2},
+	{7, RuleDiscard},
+	{7, RuleDiscard} },
+    {	{8, RuleDiscard},		/* state 8 */
+	{2, RuleBack1Accept},
+	{8, RuleBack2AcceptInc2},
+	{4, RuleBack1Plus1E0},
+	{3, RuleAccept} },
+    {	{10, RuleAccept},		/* state 9 */
+	{10, RuleAccept},
+	{9, RuleDiscard},
+	{9, RuleDiscard},
+	{9, RuleDiscard} },
+    {	{10, RuleDiscard},		/* state 10 */
+	{10, RuleDiscard},
+	{10, RuleDiscard},
+	{10, RuleDiscard},
+	{10, RuleDiscard} }
+};
+
+/* GetInputToken: the token of a character */
+static InputToken GetInputToken(char c)
+{
+    if (c == '0')
+	return IT_ZERO;
+    if ((byte) c == (byte) CalcGetDecimalChar())
+	return IT_DECIMAL;
+    if (c == '-' || c == '+')
+	return IT_SIGN;
+    if (c == 'e' || c == 'E')
+	return IT_EXP;
+    return IT_DIGIT;
+}
+
+/*
+ * StateHandler: the characters through the machine; TRUE if the rule of
+ * the last one inserted a character
+ */
+static Boolean StateHandler(const char *text, FSMOutput *o)
+{
+    word state = 0;
+    Boolean inserted = FALSE;
+    char c;
+
+    while ((c = *text++) != '\0') {
+	const FiniteStateTableEntryStruct *e =
+	    &FiniteStateTable[state][GetInputToken(c)];
+
+	inserted = e->FSTES_rule(o, c);
+	state = e->FSTES_destination;
+    }
+    return inserted;
+}
+
+/*
+ * FiniteStateMachineForLegalFPNumbers: the legal number of the text in
+ * buffer; its first character in *first (0: empty); TRUE if the cursor
+ * must move on
+ */
+static Boolean FiniteStateMachineForLegalFPNumbers(const char *text,
+						   char *buffer,
+						   char *first)
+{
+    FSMOutput o;
+    Boolean inserted;
+
+    o.out = o.start = buffer;
+    inserted = StateHandler(text, &o);
+    *o.out = '\0';			/* terminate `could be' string */
+    *first = buffer[0];
+    return inserted;
+}
+
+/*
+ * InputFieldCheckIfValidFPNumber: TRUE if the text has a character
+ * that is not one of a number (digits, signs, the decimal point, e);
+ * else the legal number in textBuffer, its first character in *first
+ * and where the cursor goes in *cursor (after what was inserted, one
+ * on for a character the machine inserted and one for an exponent
+ * "e0")
+ */
+Boolean InputFieldCheckIfValidFPNumber(const char *text,
+				       VisTextReplaceParameters *params,
+				       char *first, word *cursor)
+{
+    const char *p;
+    word cx = (word) params->VTRP_range.VTR_start +
+	      (word) params->VTRP_insCount;
+    char c;
+
+    for (p = text; (c = *p) != '\0'; p++) {
+	if (c == 'e' || c == 'E')
+	    continue;
+	if (!LocalIsNumChar((byte) c))
+	    return TRUE;
+    }
+    if (FiniteStateMachineForLegalFPNumbers(text, textBuffer, first))
+	cx++;
+    for (p = textBuffer; (c = *p++) != '\0'; ) {
+	if (c == 'e' || c == 'E') {
+	    if (*p++ == '0')
+		cx++;
+	    break;
+	}
+    }
+    *cursor = cx;
+    return FALSE;
+}

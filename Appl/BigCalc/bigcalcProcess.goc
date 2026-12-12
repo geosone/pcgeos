@@ -1,0 +1,383 @@
+/*
+ * bigcalcProcess.goc -- after bigcalcProcess.asm: the process (opening
+ * and closing the application, the state it keeps, the operations it
+ * hands to the engine in use, the modes and the extensions) and the
+ * customize box's settings.
+ */
+@include "bigcalcInt.goh"
+@include "bigcalcObjs.goh"
+
+/* udata */
+byte restoringFromState = FALSE;
+
+/* idata */
+ExtensionType extensionState = EXT_MATH;
+CalculatorMode calculatorMode = CM_INFIX;
+BooleanByte inverse = BB_FALSE;
+
+/* the extra state block of the application (CloseApplication) */
+#define BC_STATE_SIZE	5
+
+/* the engine in use (CalcResource:engineOffset) */
+optr BigCalcEngine(void)
+{
+    return ConstructOptr(OptrToHandle(@BigCalcInfixEngine), engineOffset);
+}
+
+static void BigCalcProcessCheckForAvailableFeatures(void);
+static void BigCalcProcessLocalize(void);
+static void BigCalcProcessSetEngineOffset(void);
+static void BigCalcProcessBringUpAllDescriptions(void);
+static void BigCalcProcessDisplayLineOnPaperTape(void);
+static void BigCalcNotifyOptionsChange(void);
+
+/*
+ * BigCalcProcessOpenApplication: the features of the .ini file (not
+ * when restoring), the decimal point of the system, the float stack
+ * and a cleared engine; the options and the descriptions of the
+ * worksheets unless restoring from state
+ */
+@extern method BigCalcProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    if (!(attachFlags & AAF_RESTORING_FROM_STATE))
+	BigCalcProcessCheckForAvailableFeatures();
+    BigCalcProcessLocalize();
+    @callsuper();
+    BigCalcProcessSetEngineOffset();
+    FloatInit(FP_STACK_LENGTH, FLOAT_STACK_WRAP);
+    Float0();
+    @send BigCalcInfixEngine::MSG_CE_CLEAR_ALL(0);
+    if (restoringFromState)
+	return;
+    @send OptionsMenu::MSG_META_LOAD_OPTIONS();
+    BigCalcProcessBringUpAllDescriptions();
+}
+
+/*
+ * BigCalcProcessCheckForAvailableFeatures: [bigcalc] papertape (off by
+ * default) and worksheets (on by default)
+ */
+static void BigCalcProcessCheckForAvailableFeatures(void)
+{
+    Boolean paperRoll = FALSE, worksheets = TRUE;
+
+    (void) InitFileReadBoolean("bigcalc", "papertape", &paperRoll);
+    (void) InitFileReadBoolean("bigcalc", "worksheets", &worksheets);
+    if (!worksheets) {
+	BigCalcProcessSetNotUsable(@WorksheetsGroup);
+	@call ConstructOptr(GeodeGetProcessHandle(), 0)::
+	    MSG_BC_PROCESS_CHANGE_WORKSHEETS_STATE(FALSE, 1, 0);
+    }
+    if (paperRoll) {
+	BigCalcProcessSetUsable(@PaperRollGroup);
+	@call ConstructOptr(GeodeGetProcessHandle(), 0)::
+	    MSG_BC_PROCESS_CHANGE_PAPER_ROLL_STATE(TRUE, 1, 0);
+    }
+}
+
+/*
+ * BigCalcProcessLocalize: the list separator kept; a decimal point
+ * other than '.' becomes the point key's character and moniker
+ */
+static void BigCalcProcessLocalize(void)
+{
+    LocalNumericFormat nf;
+    ThreeWordArgs data;
+    char text[2];
+
+    LocalGetNumericFormat(&nf);
+    listSeparator = (char) nf.listSeparator;
+    if (nf.decimalSeparator == '.')		/* U.S. default? */
+	return;
+    /* the action data: the character, CF_FIRST_PRESS (and no shift
+     * state), 0 */
+    data.foo = (word) nf.decimalSeparator;
+    data.foo2 = CF_FIRST_PRESS;
+    data.foo3 = 0;
+    @call ButtonPoint::MSG_META_ADD_VAR_DATA(ATTR_GEN_TRIGGER_ACTION_DATA,
+					      sizeof(data), &data);
+    text[0] = (char) nf.decimalSeparator;
+    text[1] = '\0';
+    (void) @call ButtonPoint::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(text,
+						VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* BigCalcProcessSetEngineOffset: the engine of the mode selected */
+static void BigCalcProcessSetEngineOffset(void)
+{
+    if (@call ModeItemGroup::MSG_GEN_ITEM_GROUP_GET_SELECTION() == CM_RPN)
+	engineOffset = OptrToChunk(@BigCalcRPNEngine);
+    else
+	engineOffset = OptrToChunk(@BigCalcInfixEngine);
+}
+
+/* BigCalcProcessBringUpAllDescriptions: the first description of each
+ * worksheet chooser */
+static void BigCalcProcessBringUpAllDescriptions(void)
+{
+    @send SalesChooser::MSG_PCF_CHOOSER_CHANGE_DESCRIPTION(
+						PCFID_SALES_TAX, 1, 0);
+    @send SSheetChooser::MSG_PCF_CHOOSER_CHANGE_DESCRIPTION(
+						PCFID_CTERM, 1, 0);
+    @send StatsChooser::MSG_PCF_CHOOSER_CHANGE_DESCRIPTION(
+						PCFID_SUM, 1, 0);
+    @send ConsumerChooser::MSG_PCF_CHOOSER_CHANGE_DESCRIPTION(
+						PCFID_CAR_MILAGE, 1, 0);
+}
+
+/*
+ * BigCalcProcessRestoreFromState: the extensions, the mode and the
+ * inverse state of the extra state block; the display a 0
+ */
+@extern method BigCalcProcessClass, MSG_GEN_PROCESS_RESTORE_FROM_STATE
+{
+    byte *p = MemLock(extraState);
+
+    extensionState = BC_WORD(p);
+    calculatorMode = BC_WORD(p + 2);
+    inverse = p[4];
+    MemUnlock(extraState);
+    restoringFromState = TRUE;
+    @callsuper();
+    textBuffer[0] = '0';
+    @call BigCalcNumberDisplay::MSG_VIS_TEXT_REPLACE_ALL_PTR(textBuffer, 1);
+}
+
+/*
+ * BigCalcProcessCloseApplication: the float stack freed; the extra
+ * state block (the extensions, the mode and the inverse state, the
+ * DOS16 layout)
+ */
+@extern method BigCalcProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle mh;
+    byte *p;
+
+    FloatExit();
+    mh = MemAlloc(BC_STATE_SIZE, HF_SWAPABLE,
+		  HAF_ZERO_INIT | HAF_LOCK | HAF_NO_ERR);
+    p = MemDeref(mh);
+    p[0] = (byte) extensionState;
+    p[1] = (byte) (extensionState >> 8);
+    p[2] = (byte) calculatorMode;
+    p[3] = (byte) (calculatorMode >> 8);
+    p[4] = inverse;
+    MemUnlock(mh);
+    return mh;
+}
+
+/*
+ * BigCalcProcessOperation: the engine in use does it (the engine's
+ * message of the same number); unless it was +/-, a line on the paper
+ * tape, the result displayed (and on the tape) and the display's
+ * operation done
+ */
+@extern method BigCalcProcessClass, MSG_BC_PROCESS_CLEAR_ALL,
+				    MSG_BC_PROCESS_PLUS,
+				    MSG_BC_PROCESS_Y_TO_X,
+				    MSG_BC_PROCESS_MINUS,
+				    MSG_BC_PROCESS_ONE_OVER,
+				    MSG_BC_PROCESS_TIMES,
+				    MSG_BC_PROCESS_SQUARE,
+				    MSG_BC_PROCESS_DIVIDE,
+				    MSG_BC_PROCESS_SQUARE_ROOT,
+				    MSG_BC_PROCESS_ENTER,
+				    MSG_BC_PROCESS_PERCENT,
+				    MSG_BC_PROCESS_PLUSMINUS,
+				    MSG_BC_PROCESS_INVERSE,
+				    MSG_BC_PROCESS_SINE,
+				    MSG_BC_PROCESS_COSINE,
+				    MSG_BC_PROCESS_TANGENT,
+				    MSG_BC_PROCESS_LN,
+				    MSG_BC_PROCESS_LOG,
+				    MSG_BC_PROCESS_PI,
+				    MSG_BC_PROCESS_E,
+				    MSG_BC_PROCESS_FACTORIAL,
+				    MSG_BC_PROCESS_ARC_SINE,
+				    MSG_BC_PROCESS_ARC_COSINE,
+				    MSG_BC_PROCESS_ARC_TANGENT,
+				    MSG_BC_PROCESS_E_TO_X,
+				    MSG_BC_PROCESS_TEN_TO_X,
+				    MSG_BC_PROCESS_PI_OVER_TWO,
+				    MSG_BC_PROCESS_LEFT_PAREN,
+				    MSG_BC_PROCESS_RIGHT_PAREN,
+				    MSG_BC_PROCESS_SWAP,
+				    MSG_BC_PROCESS_ROLL_DOWN,
+				    MSG_BC_PROCESS_DISPLAY_CONSTANT_TOP_OF_STACK,
+				    MSG_BC_PROCESS_CONVERT
+{
+    Message ce = message + (MSG_CE_PLUS - MSG_BC_PROCESS_PLUS);
+    word length;
+
+    @call BigCalcNumberDisplay::MSG_CALC_IF_CLEAR_ENTER_BIT();
+    (void) CObjMessageP(MF_CALL, BigCalcEngine(), ce, &data, sizeof(data),
+			NULL, 0);
+    if (ce == MSG_CE_PLUSMINUS)
+	return;
+    BigCalcProcessDisplayLineOnPaperTape();
+    length = CEDisplayTopOfStack();
+    CEDisplayOnPaperTapeWithText(length);
+    @call BigCalcNumberDisplay::MSG_CALC_IF_SET_OP_DONE_BIT();
+}
+
+/* BigCalcProcessDisplayLineOnPaperTape: the line of PaperRollLine, if
+ * the paper tape is there */
+static void BigCalcProcessDisplayLineOnPaperTape(void)
+{
+    if (!@call BigCalcPaperRoll::MSG_GEN_GET_USABLE())
+	return;
+    @call BigCalcPaperRoll::MSG_VIS_TEXT_APPEND_OPTR(@PaperRollLine, 0);
+    @send BigCalcPaperRoll::MSG_PAPER_ROLL_CHECK_LENGTH();
+}
+
+/* BigCalcProcessClear: the engine in use clears */
+@extern method BigCalcProcessClass, MSG_BC_PROCESS_CLEAR
+{
+    (void) CObjMessageP(MF_CALL, BigCalcEngine(), MSG_CE_CLEAR, &data,
+			sizeof(data), NULL, 0);
+}
+
+/* BigCalcProcessChangeMode: RPN or infix, the engine in use told */
+@extern method BigCalcProcessClass, MSG_BC_PROCESS_CHANGE_MODE
+{
+    optr engine = BigCalcEngine();
+
+    (void) numSelections;
+    (void) stateFlags;
+
+    calculatorMode = selection;
+    if (selection == CM_RPN)
+	@send engine::MSG_CE_SET_RPN_MODE();
+    else
+	@send engine::MSG_CE_SET_INFIX_MODE();
+    BigCalcNotifyOptionsChange();
+}
+
+/* BigCalcProcessUpdateNumber: the display in the new format */
+@extern method BigCalcProcessClass, MSG_BC_PROCESS_UPDATE_NUMBER
+{
+    (void) CEDisplayTopOfStack();
+    BigCalcNotifyOptionsChange();
+}
+
+/*
+ * BigCalcProcessChangeExtensionsState: the keys of the math and the
+ * scientific extensions usable or not; the primary back to its initial
+ * size when there are fewer extensions now
+ */
+@extern method BigCalcProcessClass, MSG_BC_PROCESS_CHANGE_EXTENSIONS_STATE
+{
+    Boolean fewer = selection < extensionState;
+
+    (void) numSelections;
+    (void) stateFlags;
+
+    void (*set)(optr);
+
+    extensionState = selection;
+    set = (selection & EXT_MATH) ? BigCalcProcessSetUsable
+				 : BigCalcProcessSetNotUsable;
+    set(@ButtonOneOver);
+    set(@ButtonPercent);
+    set(@ButtonSquare);
+    set(@ButtonSquareRoot);
+    if (calculatorMode != CM_RPN) {
+	set(@ButtonLeftParen);
+	set(@ButtonRightParen);
+    }
+    set = (selection & EXT_SCIENTIFIC) ? BigCalcProcessSetUsable
+				       : BigCalcProcessSetNotUsable;
+    set(@DegreeItemGroup);
+    set(@SciKeyPad);
+    if (fewer)
+	@send, forceQueue, checkDuplicate BigCalcPrimary::
+	    MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_DELAYED_VIA_APP_QUEUE);
+    BigCalcNotifyOptionsChange();
+}
+
+/* BigCalcProcessChangeWorksheetsState: the bottom row (the worksheets'
+ * triggers) usable or not */
+@extern method BigCalcProcessClass, MSG_BC_PROCESS_CHANGE_WORKSHEETS_STATE
+{
+    void (*set)(optr) = selection ? BigCalcProcessSetUsable
+				  : BigCalcProcessSetNotUsable;
+
+    (void) numSelections;
+    (void) stateFlags;
+
+    set(@BigCalcBottomRowInteraction);
+    set(@BigCalcBottomRowSeparator);
+    @send, forceQueue, checkDuplicate BigCalcPrimary::
+	MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_DELAYED_VIA_APP_QUEUE);
+    BigCalcNotifyOptionsChange();
+}
+
+/* BigCalcProcessChangePaperRollState: the paper tape and its clear
+ * trigger usable or not */
+@extern method BigCalcProcessClass, MSG_BC_PROCESS_CHANGE_PAPER_ROLL_STATE
+{
+    void (*set)(optr) = selection ? BigCalcProcessSetUsable
+				  : BigCalcProcessSetNotUsable;
+
+    (void) numSelections;
+    (void) stateFlags;
+
+    set(@BigCalcPaperRoll);
+    set(@ClearPaperRollButton);
+    @send, forceQueue, checkDuplicate BigCalcPrimary::
+	MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_DELAYED_VIA_APP_QUEUE);
+    BigCalcNotifyOptionsChange();
+}
+
+void BigCalcProcessSetUsable(optr obj)
+{
+    @send obj::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+void BigCalcProcessSetNotUsable(optr obj)
+{
+    @send obj::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* BigCalcNotifyOptionsChange: the application told (its save options
+ * trigger) */
+static void BigCalcNotifyOptionsChange(void)
+{
+    @send BigCalculatorAppObj::MSG_GEN_APPLICATION_OPTIONS_CHANGED();
+}
+
+/*
+ * CustBoxGetSettings: the decimal places (0: as many as fit, without
+ * trailing zeros) and the notation
+ */
+@extern method CustBoxClass, MSG_CUST_BOX_GET_SETTINGS
+{
+    word places = IntegerOf(@call DecimalPlacesRange::
+			    MSG_GEN_VALUE_GET_VALUE());
+    FloatFloatToAsciiFormatFlags flags = 0;
+
+    if (@call NotationItemGroup::MSG_GEN_ITEM_GROUP_GET_SELECTION() ==
+	DU_SCIENTIFIC)
+	flags = FFAF_SCIENTIFIC;
+    places &= 0xff;
+    if (places == 0) {
+	places = MAX_DISPLAYABLE_LENGTH;
+	flags |= FFAF_NO_TRAIL_ZEROS;
+    }
+    *digits = (word) (places | (DECIMAL_PRECISION << 8));
+    return flags;
+}
+
+/* BigCalcProcessPreFloatDup: a 0 on an empty float stack, so that
+ * FloatDup has a number */
+void BigCalcProcessPreFloatDup(void)
+{
+    if (FloatDepth() == 0)
+	Float0();
+}
+
+/* BigCalcProcessConvertToUpper: a number in capitals ("1E+10") */
+void BigCalcProcessConvertToUpper(char *text)
+{
+    LocalUpcaseString(text, 0);
+}

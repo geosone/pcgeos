@@ -1,0 +1,765 @@
+/***********************************************************************
+ * visClock.goc -- after visClock.asm: VisClock, the base of the clock
+ * faces: a window group of its own on the field, shaped by a region,
+ * kept at a fixed position with a justification, updated by a timer,
+ * moved by dragging it, with a color for each part the user can set.
+ * Port32/ABI.md 13ce.
+ ***********************************************************************/
+@include "clockInt.goh"
+@include "clockObjs.goh"
+#include <Internal/im.h>
+#include <string.h>
+
+@classdecl VisClockClass;
+
+/* the size of the field window, for positioning (set by MSG_VIS_OPEN_WIN) */
+static sword fieldWinWidth = 0;
+static sword fieldWinHeight = 0;
+
+/***********************************************************************
+ *		VCAddRemoveToFromGCNList
+ ***********************************************************************
+ * SYNOPSIS:	Have the application object add us to or remove us from
+ *		one of its GeoWorks lists (GeoWorksGenAppGCNListType).
+ ***********************************************************************/
+static void
+VCAddRemoveToFromGCNList(optr oself, Boolean add, word type)
+{
+    if (add) {
+	(void) @call ClockAppObj::MSG_META_GCN_LIST_ADD(oself, type,
+						MANUFACTURER_ID_GEOWORKS);
+    } else {
+	(void) @call ClockAppObj::MSG_META_GCN_LIST_REMOVE(oself, type,
+						MANUFACTURER_ID_GEOWORKS);
+    }
+}
+
+/***********************************************************************
+ *		VCCreateColorListChildren
+ ***********************************************************************
+ * SYNOPSIS:	Give the part list (the first child of the color group) a
+ *		GenItem for each part of the clock, named by the strings
+ *		from VCI_firstPartString on, and select the current part.
+ ***********************************************************************/
+static void
+VCCreateColorListChildren(optr oself, optr group)
+{
+    VisClockInstance *vc = ObjDerefVisClock(oself);
+    word selected = vc->VCI_selectedPart, numParts = vc->VCI_numParts;
+    ChunkHandle string = vc->VCI_firstPartString;
+    optr list, item;
+    word id;
+
+    list = @call group::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    for (id = 0; id < numParts; id++, string += 2) {
+	item = ObjInstantiate(OptrToHandle(list),
+			      (ClassStruct *) &GenItemClass);
+	/* a text moniker from the part's string (null-terminated, the
+	 * size figured by the UI); not usable: no update */
+	(void) @call item::MSG_GEN_REPLACE_VIS_MONIKER(VUM_MANUAL, 0, 0, 0,
+			VMDT_TEXT, VMST_OPTR,
+			ConstructOptr(OptrToHandle(oself), string));
+	@call item::MSG_GEN_ITEM_SET_IDENTIFIER(id);
+	@call list::MSG_GEN_ADD_CHILD(item, CCO_LAST);
+	@call item::MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(selected, FALSE);
+}
+
+/***********************************************************************
+ *		VCEnsureColorGroup
+ ***********************************************************************
+ * SYNOPSIS:	A clock with colors needs an option tree (a copy of
+ *		TemplateOptions if it has none) and in it a copy of
+ *		TemplateColorGroup, whose second child is the color list.
+ ***********************************************************************/
+static void
+VCEnsureColorGroup(optr oself)
+{
+    VisClockInstance *vc = ObjDerefVisClock(oself);
+    optr tree, group, list;
+
+    if (vc->VCI_colorsPtr == 0) {
+	return;
+    }
+    if (OptrToHandle(vc->VCI_optionTree) == 0) {
+	tree = @call TemplateOptions::MSG_GEN_COPY_TREE(
+			OptrToHandle(oself), 0, CCF_MARK_DIRTY);
+	vc = ObjDerefVisClock(oself);
+	vc->VCI_optionTree = tree;
+	ObjMarkDirty(oself);
+    }
+    if (OptrToHandle(vc->VCI_colorGroup) != 0) {
+	return;
+    }
+    tree = vc->VCI_optionTree;
+    group = @call TemplateColorGroup::MSG_GEN_COPY_TREE(
+			OptrToHandle(tree), OptrToChunk(tree),
+			CCO_FIRST | CCF_MARK_DIRTY);
+    list = @call group::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+    EC_ERROR_IF(list == NullOptr, -1 /* VIS_CLOCK_COULD_NOT_FIND_COLOR_LIST */);
+    vc = ObjDerefVisClock(oself);
+    vc->VCI_colorGroup = group;
+    vc->VCI_colorList = list;
+    ObjMarkDirty(oself);
+    VCCreateColorListChildren(oself, group);
+    /* "set" the selected part so the color list shows its color */
+    vc = ObjDerefVisClock(oself);
+    @call oself::MSG_VC_SET_PART(vc->VCI_selectedPart, 1, 0);
+}
+
+/***********************************************************************
+ *		VCAttach
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_ATTACH: take the application's position and
+ *		interval, become a visible child of the application, add
+ *		the options and come up on the screen.
+ ***********************************************************************/
+@method VisClockClass, MSG_META_ATTACH_OBJECT
+{
+    ClockInitialInfo info;
+
+    (void) pself;
+    (void) flags;
+    (void) appLaunchBlock;
+    (void) extraState;
+    VCEnsureColorGroup(oself);
+    memset(&info, 0, sizeof(info));
+    @call application::MSG_CAPP_GET_INITIAL_INFO(&info);
+    pself = ObjDerefVisClock(oself);
+    pself->VCI_fixedPosition = info.CII_fixedPosition;
+    pself->VCI_horizJust = info.CII_horizJust;
+    pself->VCI_vertJust = info.CII_vertJust;
+    pself->VCI_interval = info.CII_interval * 60;	/* to ticks */
+
+    /* a visible child of the application (not marked dirty: the
+     * composite is generic) */
+    @call application::MSG_VIS_ADD_CHILD(oself, CCO_FIRST);
+    pself = ObjDerefVisClock(oself);
+    if (OptrToHandle(pself->VCI_optionTree) != 0) {
+	@call application::MSG_CAPP_ADD_OPTIONS(pself->VCI_optionTree);
+    }
+    /* the app sends us no LOAD_OPTIONS (we are on no list yet) */
+    @send, forceQueue oself::MSG_META_LOAD_OPTIONS();
+    /* up onto the screen, the geometry recalculated via the UI queue */
+    @call oself::MSG_VIS_SET_ATTRS(VA_VISIBLE, 0, VUM_MANUAL);
+    VisClockMarkInvalid(oself, VOF_GEOMETRY_INVALID,
+			VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *		VCDetach
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DETACH: leave the field and take the options out
+ *		of the options box.  The detach completes after a queued
+ *		MSG_META_ACK, behind any timer event in the queue.
+ ***********************************************************************/
+@method VisClockClass, MSG_META_DETACH
+{
+    optr tree, parent;
+    EventHandle event;
+
+    (void) pself;
+    ObjInitDetach(MSG_META_DETACH, oself, callerID, caller);
+    /* not visible: VIS_REMOVE leaves VA_VISIBLE, and a delayed update
+     * would try to realize us again, without a parent */
+    @call oself::MSG_VIS_SET_ATTRS(0, VA_VISIBLE, VUM_NOW);
+    @call oself::MSG_VIS_REMOVE(VUM_NOW);
+
+    pself = ObjDerefVisClock(oself);
+    tree = pself->VCI_optionTree;
+    if (OptrToHandle(tree) != 0) {
+	@call tree::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	parent = @call tree::MSG_GEN_FIND_PARENT();
+	@call parent::MSG_GEN_REMOVE_CHILD(tree, CCF_MARK_DIRTY);
+	/* the former parent's geometry */
+	event = @record VisClass::MSG_VIS_RESET_TO_INITIAL_SIZE(
+						VUM_DELAYED_VIA_UI_QUEUE);
+	@call parent::MSG_VIS_VUP_CALL_WIN_GROUP(event);
+    }
+    ObjIncDetach(oself);
+    @send, forceQueue oself::MSG_META_ACK(0, NullOptr);
+    ObjEnableDetach(oself);
+}
+
+/***********************************************************************
+ *		VCDisconnect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_DISCONNECT: another clock becomes current: off the
+ *		application's lists, then detach.
+ ***********************************************************************/
+@method VisClockClass, MSG_VC_DISCONNECT
+{
+    (void) pself;
+    VCAddRemoveToFromGCNList(oself, FALSE, GAGCNLT_SELF_LOAD_OPTIONS);
+    VCAddRemoveToFromGCNList(oself, FALSE, MGCNLT_ACTIVE_LIST);
+    @call oself::MSG_META_DETACH(0, NullOptr);
+}
+
+/***********************************************************************
+ *		VCStartTimer, VCStopTimer
+ ***********************************************************************
+ * SYNOPSIS:	A continual timer sending MSG_VC_CLOCK_TICK every
+ *		VCI_interval ticks; stop it.
+ ***********************************************************************/
+static void
+VCStartTimer(optr oself)
+{
+    VisClockInstance *vc = ObjDerefVisClock(oself);
+    word interval = vc->VCI_interval, id = 0;
+    TimerHandle timer;
+
+    timer = TimerStart(TIMER_EVENT_CONTINUAL, oself, interval,
+		       MSG_VC_CLOCK_TICK, interval, &id);
+    vc = ObjDerefVisClock(oself);
+    vc->VCI_timerID = id;
+    vc->VCI_timer = timer;
+}
+
+static void
+VCStopTimer(optr oself)
+{
+    VisClockInstance *vc = ObjDerefVisClock(oself);
+    TimerHandle timer = vc->VCI_timer;
+
+    vc->VCI_timer = 0;
+    if (timer != 0) {
+	(void) TimerStop(timer, vc->VCI_timerID);
+    }
+}
+
+/***********************************************************************
+ *		VCVisOpen
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_OPEN: on the application's lists, on the date and
+ *		time list (another program may set the time), the timer
+ *		started.
+ ***********************************************************************/
+@method VisClockClass, MSG_VIS_OPEN
+{
+    (void) pself;
+    @callsuper();
+    VCAddRemoveToFromGCNList(oself, TRUE, GAGCNLT_SELF_LOAD_OPTIONS);
+    VCAddRemoveToFromGCNList(oself, TRUE, MGCNLT_ACTIVE_LIST);
+    (void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_DATE_TIME);
+    VCStartTimer(oself);
+}
+
+/***********************************************************************
+ *		VCFixUpPosition
+ ***********************************************************************
+ * SYNOPSIS:	Move our bounds to the fixed position (kept on the field)
+ *		with the justifications, keeping the size.
+ ***********************************************************************/
+static void
+VCFixUpPosition(optr oself)
+{
+    VisClockInstance *vc = ObjDerefVisClock(oself);
+    VisInstance *vis = ObjDerefVis(oself);
+    sword x = vc->VCI_fixedPosition.P_x, y = vc->VCI_fixedPosition.P_y;
+    sword w = vis->VI_bounds.R_right - vis->VI_bounds.R_left;
+    sword h = vis->VI_bounds.R_bottom - vis->VI_bounds.R_top;
+
+    /* on the field */
+    if (x >= fieldWinWidth) {
+	x = fieldWinWidth;
+    }
+    if (x < 0) {
+	x = 0;
+    }
+    if (y >= fieldWinHeight) {
+	y = fieldWinHeight;
+    }
+    if (y < 0) {
+	y = 0;
+    }
+
+    if (vc->VCI_horizJust == J_RIGHT) {
+	vis->VI_bounds.R_right = x;
+	vis->VI_bounds.R_left = x - w;
+    } else if (vc->VCI_horizJust == J_CENTER) {
+	vis->VI_bounds.R_left = x - (w >> 1);
+	vis->VI_bounds.R_right = vis->VI_bounds.R_left + w;
+    } else {
+	vis->VI_bounds.R_left = x;
+	vis->VI_bounds.R_right = x + w;
+    }
+
+    if (vc->VCI_vertJust == J_BOTTOM) {
+	vis->VI_bounds.R_bottom = y;
+	vis->VI_bounds.R_top = y - h;
+    } else if (vc->VCI_vertJust == J_CENTER) {
+	vis->VI_bounds.R_top = y - (h >> 1);
+	vis->VI_bounds.R_bottom = vis->VI_bounds.R_top + h;
+    } else {
+	vis->VI_bounds.R_top = y;
+	vis->VI_bounds.R_bottom = y + h;
+    }
+}
+
+/***********************************************************************
+ *		VCOpenWin
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_OPEN_WIN: note the field's size, place ourselves,
+ *		and open our window (on top, owned by our process, with
+ *		our region and color, input and exposures to us).
+ ***********************************************************************/
+@method VisClockClass, MSG_VIS_OPEN_WIN
+{
+    Rectangle bounds, params;
+    dword color;
+    const Region *reg = NULL;
+    WindowHandle win;
+
+    EC_ERROR_IF(parentWindow == 0, -1 /* VC_FIELD_WINDOW_NOT_PASSED */);
+    WinGetWinScreenBounds(parentWindow, &bounds);
+    fieldWinWidth = bounds.R_right - bounds.R_left + 1;
+    fieldWinHeight = bounds.R_bottom - bounds.R_top + 1;
+    VCFixUpPosition(oself);
+
+    @call oself::MSG_VC_GET_REGION_PARAMS(&params);
+    color = @call oself::MSG_VC_GET_WINDOW_COLOR();
+    pself = ObjDerefVisClock(oself);
+    if (pself->VCI_region != 0) {
+	reg = LMemDerefHandles(OptrToHandle(oself), pself->VCI_region);
+    }
+    win = WinOpen(parentWindow, oself, oself, VC_WC_FLAGS(color),
+		  VC_WC_RED(color), VC_WC_GREEN(color), VC_WC_BLUE(color),
+		  (LAYER_PRIO_ON_TOP << WPF_LAYER_PRIORITY_OFFSET) |
+		  (WIN_PRIO_ON_TOP << WPF_WIN_PRIORITY_OFFSET),
+		  0, GeodeGetProcessHandle(), reg, params.R_left,
+		  params.R_top, params.R_right, params.R_bottom);
+    ((VisCompInstance *) ObjDerefVis(oself))->VCI_window = win;
+}
+
+/***********************************************************************
+ *		VCGetWindowColor
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_GET_WINDOW_COLOR: black, with exposures, mapped to
+ *		solid colors on black.
+ ***********************************************************************/
+@method VisClockClass, MSG_VC_GET_WINDOW_COLOR
+{
+    (void) pself;
+    (void) oself;
+    return VC_WINDOW_COLOR((CMM_ON_BLACK | CMT_CLOSEST) <<
+			   WCF_MAP_MODE_OFFSET, C_BLACK, 0, 0);
+}
+
+/***********************************************************************
+ *		VCMoveResizeWin
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_MOVE_RESIZE_WIN: keep the justification (for a
+ *		size change; END_SELECT sets up the user's position) and
+ *		move and size the window with our region.
+ ***********************************************************************/
+@method VisClockClass, MSG_VIS_MOVE_RESIZE_WIN
+{
+    Rectangle params;
+    const Region *reg = NULL;
+    WindowHandle win;
+
+    (void) pself;
+    VCFixUpPosition(oself);
+    @call oself::MSG_VC_GET_REGION_PARAMS(&params);
+    pself = ObjDerefVisClock(oself);
+    win = ((VisCompInstance *) ObjDerefVis(oself))->VCI_window;
+    if (pself->VCI_region != 0) {
+	reg = LMemDerefHandles(OptrToHandle(oself), pself->VCI_region);
+    }
+    WinResize(win, reg, params.R_left, params.R_top, params.R_right,
+	      params.R_bottom, WPF_ABS);
+}
+
+/***********************************************************************
+ *		VCGetRegionParams
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_GET_REGION_PARAMS: our vis bounds.
+ ***********************************************************************/
+@method VisClockClass, MSG_VC_GET_REGION_PARAMS
+{
+    (void) pself;
+    VisGetBounds(oself, params);
+}
+
+/***********************************************************************
+ *		VCSetInterval
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_SET_INTERVAL: the seconds between ticks; the timer
+ *		restarted if we are on the screen.
+ ***********************************************************************/
+@method VisClockClass, MSG_VC_SET_INTERVAL
+{
+    VCStopTimer(oself);
+    pself = ObjDerefVisClock(oself);
+    pself->VCI_interval = interval * 60;
+    ObjMarkDirty(oself);
+    if (((VisInstance *) ObjDerefVis(oself))->VI_attrs & VA_REALIZED) {
+	VCStartTimer(oself);
+    }
+}
+
+/***********************************************************************
+ *		VCVisClose
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_CLOSE: stop the timer, leave the date and time
+ *		list.
+ ***********************************************************************/
+@method VisClockClass, MSG_VIS_CLOSE
+{
+    (void) pself;
+    VCStopTimer(oself);
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_DATE_TIME);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		VCClockTick
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_CLOCK_TICK: draw ourselves through a new gstate
+ *		(none: we are not on the screen).
+ ***********************************************************************/
+@method VisClockClass, MSG_VC_CLOCK_TICK
+{
+    GStateHandle gstate;
+
+    (void) pself;
+    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    if (gstate == 0) {
+	return;
+    }
+    /* (DrawFlags 0: MSG_META_EXPOSED sets no display type either) */
+    @call oself::MSG_VIS_DRAW(0, gstate);
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		VCNotifyDateTimeChange
+ ***********************************************************************
+ * SYNOPSIS:	MSG_NOTIFY_DATE_TIME_CHANGE: as if the timer had fired.
+ ***********************************************************************/
+@method VisClockClass, MSG_NOTIFY_DATE_TIME_CHANGE
+{
+    (void) pself;
+    @call oself::MSG_VC_CLOCK_TICK();
+}
+
+/***********************************************************************
+ *		VCStartSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_START_SELECT, MSG_META_START_MOVE_COPY: not
+ *		moving (only a drag starts that); note the point and grab
+ *		the mouse (no pointer events).
+ ***********************************************************************/
+@method VisClockClass, MSG_META_START_SELECT, MSG_META_START_MOVE_COPY
+{
+    (void) inputState;
+    pself->VCI_flags &= ~VCF_MOVING;
+    pself->VCI_clickPoint.P_x = xPosition;
+    pself->VCI_clickPoint.P_y = yPosition;
+    VisGrabMouse(oself);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		VCEndSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_END_SELECT, MSG_META_END_MOVE_COPY: a click
+ *		brings the application to the top (and the primary back,
+ *		if banished); the end of a move places the clock where the
+ *		user left it, with the justification of the nearer edges,
+ *		and tells the application.
+ ***********************************************************************/
+@method VisClockClass, MSG_META_END_SELECT, MSG_META_END_MOVE_COPY
+{
+    VisInstance *vis;
+    MemHandle copy;
+    sword x, y;
+    word just;
+
+    (void) inputState;
+    if (!(pself->VCI_flags & VCF_MOVING)) {
+	@call application::MSG_META_NOTIFY_TASK_SELECTED();
+	VisReleaseMouse(oself);
+	retVal->flags = MRF_PROCESSED;
+	return;
+    }
+    pself->VCI_flags &= ~VCF_MOVING;
+    /* stop the xor; the region copy is no longer the video driver's */
+    ImStopMoveResize();
+    pself = ObjDerefVisClock(oself);
+    copy = pself->VCI_regionCopy;
+    pself->VCI_regionCopy = 0;
+    if (copy != 0) {
+	MemFree(copy);
+    }
+
+    /* there: the distance moved plus our current (left, top) */
+    vis = ObjDerefVis(oself);
+    x = xPosition - pself->VCI_clickPoint.P_x + vis->VI_bounds.R_left;
+    y = yPosition - pself->VCI_clickPoint.P_y + vis->VI_bounds.R_top;
+    @call oself::MSG_VIS_POSITION_BRANCH(x, y);
+
+    /* past the middle of the field: justified to the right (bottom) */
+    pself = ObjDerefVisClock(oself);
+    vis = ObjDerefVis(oself);
+    if (vis->VI_bounds.R_right > (fieldWinWidth >> 1)) {
+	pself->VCI_fixedPosition.P_x = vis->VI_bounds.R_right;
+	pself->VCI_horizJust = J_RIGHT;
+    } else {
+	pself->VCI_fixedPosition.P_x = vis->VI_bounds.R_left;
+	pself->VCI_horizJust = J_LEFT;
+    }
+    if (vis->VI_bounds.R_bottom > (fieldWinHeight >> 1)) {
+	pself->VCI_fixedPosition.P_y = vis->VI_bounds.R_bottom;
+	pself->VCI_vertJust = J_BOTTOM;
+    } else {
+	pself->VCI_fixedPosition.P_y = vis->VI_bounds.R_top;
+	pself->VCI_vertJust = J_TOP;
+    }
+    ObjMarkDirty(oself);
+    just = pself->VCI_horizJust | ((word) pself->VCI_vertJust << 8);
+    @call application::MSG_CAPP_UPDATE_FIXED_POSITION(
+			pself->VCI_fixedPosition.P_x,
+			pself->VCI_fixedPosition.P_y, just);
+    /* setting the position does not move the window */
+    @call oself::MSG_VIS_MOVE_RESIZE_WIN();
+    VisReleaseMouse(oself);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		VCDragSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DRAG_SELECT, MSG_META_DRAG_MOVE_COPY: start
+ *		moving the clock: the input manager xors the outline (a
+ *		copy of our region with its bounds in a block of its own,
+ *		or a parameterized rectangle) until the button goes up.
+ ***********************************************************************/
+@method VisClockClass, MSG_META_DRAG_SELECT, MSG_META_DRAG_MOVE_COPY
+{
+    StartMoveResizeParams smrp;
+    Rectangle params, winBounds;
+    MemHandle copy;
+    word *r, size;
+    SizeAsDWord vsize;
+    WindowHandle win;
+
+    (void) xPosition;
+    (void) yPosition;
+    pself->VCI_flags |= VCF_MOVING;
+    memset(&smrp, 0, sizeof(smrp));
+    smrp.SMRP_xPos = pself->VCI_clickPoint.P_x;
+    smrp.SMRP_yPos = pself->VCI_clickPoint.P_y;
+
+    if (pself->VCI_region != 0) {
+	/* a copy: the chunk may move, and the IM takes a block */
+	size = LMemGetChunkSizeHandles(OptrToHandle(oself),
+				       pself->VCI_region);
+	copy = MemAlloc(size + sizeof(Rectangle), HF_DYNAMIC | HF_SHARABLE,
+			HAF_LOCK);
+	pself = ObjDerefVisClock(oself);
+	pself->VCI_regionCopy = copy;
+	r = MemDeref(copy);
+	memcpy(r + 4, LMemDerefHandles(OptrToHandle(oself),
+				       pself->VCI_region), size);
+	vsize = VisGetSize(oself);
+	r[0] = 0;
+	r[1] = 0;
+	r[2] = DWORD_WIDTH(vsize) - 1;
+	r[3] = DWORD_HEIGHT(vsize) - 1;
+    } else {
+	/* the input manager does no rectangle: a rectangular region and
+	 * its bounds of our own */
+	copy = MemAlloc(sizeof(RectRegion) + sizeof(Rectangle),
+			HF_DYNAMIC | HF_SHARABLE, HAF_LOCK);
+	r = MemDeref(copy);
+	r[0] = PARAM_0;
+	r[1] = PARAM_1;
+	r[2] = PARAM_2;
+	r[3] = PARAM_3;
+	r[4] = PARAM_1 - 1;
+	r[5] = EOREGREC;
+	r[6] = PARAM_3;
+	r[7] = PARAM_0;
+	r[8] = PARAM_2;
+	r[9] = EOREGREC;
+	r[10] = EOREGREC;
+    }
+    MemUnlock(copy);
+    smrp.SMRP_regionHandle = copy;
+    smrp.SMRP_regionOffset = 0;
+
+    /* the parameters relative to the window (not the vis bounds: the
+     * window's origin is not theirs if the region does not start at
+     * its left or top edge) */
+    @call oself::MSG_VC_GET_REGION_PARAMS(&params);
+    win = VisQueryWindow(oself);
+    WinGetWinScreenBounds(win, &winBounds);
+    smrp.SMRP_bounds.R_left = params.R_left - winBounds.R_left;
+    smrp.SMRP_bounds.R_top = params.R_top - winBounds.R_top;
+    smrp.SMRP_bounds.R_right = params.R_right - winBounds.R_left;
+    smrp.SMRP_bounds.R_bottom = params.R_bottom - winBounds.R_top;
+
+    smrp.SMRP_win = ((VisCompInstance *) ObjDerefVis(oself))->VCI_window;
+    smrp.SMRP_boxFlags = XF_END_MATCH_ACTION;
+    smrp.SMRP_releaseFlags = inputState & BI_BUTTON;
+    (void) ImStartMoveResize(&smrp);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		VCSetFixedPosition
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_SET_FIXED_POSITION: the new position (to state),
+ *		and move there if we are on the screen.
+ ***********************************************************************/
+@method VisClockClass, MSG_VC_SET_FIXED_POSITION
+{
+    pself->VCI_fixedPosition.P_x = x;
+    pself->VCI_fixedPosition.P_y = y;
+    pself->VCI_horizJust = just & 0xff;
+    pself->VCI_vertJust = just >> 8;
+    ObjMarkDirty(oself);
+    if (((VisInstance *) ObjDerefVis(oself))->VI_attrs & VA_REALIZED) {
+	@call oself::MSG_VIS_MOVE_RESIZE_WIN();
+    }
+}
+
+/***********************************************************************
+ *		VCSaveOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_SAVE_OPTIONS: the colors, in our category.
+ ***********************************************************************/
+static const char colorsString[] = "colors";
+
+@method VisClockClass, MSG_META_SAVE_OPTIONS
+{
+    if (pself->VCI_category == 0 || pself->VCI_colorsPtr == 0) {
+	return;
+    }
+    InitFileWriteData(LMemDerefHandles(OptrToHandle(oself),
+				       pself->VCI_category),
+		      colorsString, VisClockColors(pself),
+		      pself->VCI_numParts * sizeof(ColorQuad));
+}
+
+/***********************************************************************
+ *		VCSetPartColorList
+ ***********************************************************************
+ * SYNOPSIS:	"Set" the selected part again so the color list shows its
+ *		color (the controllers have no state of their own).
+ ***********************************************************************/
+static void
+VCUpdateColor(optr oself)
+{
+    @call oself::MSG_VC_SET_PART(ObjDerefVisClock(oself)->VCI_selectedPart,
+				 1, 0);
+}
+
+/***********************************************************************
+ *		VCRestoreOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_LOAD_OPTIONS: the colors from our category, not
+ *		when restored from state (then only the color list is
+ *		updated); and on to the option tree.
+ ***********************************************************************/
+@method VisClockClass, MSG_META_LOAD_OPTIONS
+{
+    ColorQuad colors[VisHermanBodyPart];
+    word size, got = 0;
+    optr tree;
+
+    if ((pself->VCI_flags & VCF_RESTORED) || pself->VCI_category == 0) {
+	pself->VCI_flags &= ~VCF_RESTORED;
+	VCUpdateColor(oself);
+	return;
+    }
+    if (pself->VCI_colorsPtr != 0) {
+	size = pself->VCI_numParts * sizeof(ColorQuad);
+	if (size > sizeof(colors)) {
+	    size = sizeof(colors);
+	}
+	if (!InitFileReadDataBuffer(LMemDerefHandles(OptrToHandle(oself),
+						     pself->VCI_category),
+				    colorsString, colors, size, &got)) {
+	    pself = ObjDerefVisClock(oself);
+	    memcpy(VisClockColors(pself), colors, got < size ? got : size);
+	    /* redrawn with the new colors */
+	    VisClockMarkInvalid(oself, VOF_IMAGE_INVALID,
+				VUM_DELAYED_VIA_UI_QUEUE);
+	}
+	VCUpdateColor(oself);
+    }
+    tree = ObjDerefVisClock(oself)->VCI_optionTree;
+    if (OptrToHandle(tree) != 0) {
+	@call tree::MSG_META_LOAD_OPTIONS();
+    }
+}
+
+/***********************************************************************
+ *		VCSetPart
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VC_SET_PART: the part the next colors apply to; the
+ *		color list (once built) shows its color.
+ ***********************************************************************/
+@method VisClockClass, MSG_VC_SET_PART
+{
+    optr list;
+
+    (void) numSelections;
+    (void) stateFlags;
+    EC_ERROR_IF(selection >= pself->VCI_numParts,
+		-1 /* VIS_CLOCK_PART_OUT_OF_BOUNDS */);
+    pself->VCI_selectedPart = selection;
+    list = pself->VCI_colorList;
+    if (OptrToHandle(list) != 0) {
+	@send list::MSG_COLOR_SELECTOR_UPDATE_COLOR(
+				VisClockColors(pself)[selection], FALSE);
+    }
+}
+
+/***********************************************************************
+ *		VCSetPartColor
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_COLORED_OBJECT_SET_COLOR: the color of the
+ *		selected part; all of the clock redrawn.
+ ***********************************************************************/
+@method VisClockClass, MSG_META_COLORED_OBJECT_SET_COLOR
+{
+    EC_ERROR_IF(pself->VCI_colorsPtr == 0,
+		-1 /* VIS_CLOCK_CANNOT_SET_COLOR_IF_NO_COLOR_ARRAY_DEFINED */);
+    VisClockColors(pself)[pself->VCI_selectedPart] = colorQuad;
+    VisClockMarkInvalid(oself, VOF_IMAGE_INVALID, VUM_NOW);
+}
+
+/***********************************************************************
+ *		VCRelocOrUnReloc
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_RELOCATE / MSG_META_UNRELOCATE: going to state,
+ *		note that we were restored, so the options are not loaded
+ *		again when we come back.
+ ***********************************************************************/
+@method VisClockClass, _reloc
+{
+    (void) vmRelocType;
+    if (message != MSG_META_RELOCATE) {
+	pself->VCI_flags |= VCF_RESTORED;
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		VisClockMarkInvalid
+ ***********************************************************************
+ * SYNOPSIS:	Invalidate part of the clock if it is visible, always
+ *		via the UI queue (as the asm, whatever mode is passed).
+ ***********************************************************************/
+void
+VisClockMarkInvalid(optr oself, VisOptFlags flags, VisUpdateMode mode)
+{
+    (void) mode;
+    if (((VisInstance *) ObjDerefVis(oself))->VI_attrs & VA_VISIBLE) {
+	VisMarkInvalid(oself, flags, VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}

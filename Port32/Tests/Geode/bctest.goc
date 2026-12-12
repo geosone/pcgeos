@@ -1,0 +1,304 @@
+/*
+ * bctest.goc -- the driver of the app.bigcalc test
+ * (Port32/Tests/Appl/test_bigcalc.c): a process of its own that sends
+ * the Calculator's objects (Appl/BigCalc, the application of "[ui]
+ * execOnStartup") what the user would, as tetest.goc does the Text File
+ * Editor's: keys typed into the display, the keys of the key pad
+ * pressed, the options applied.  The Calculator's objects are found by
+ * their resource and chunk (bigcalc32_res.h and bigcalc32_objs.h of its
+ * build directory).  The checks made here count in bctState, the test
+ * prints them.
+ */
+@include <stdapp.goh>
+@include "bigcalcInt.goh"
+#include "bigcalc32_res.h"
+#include "bigcalc32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	BCTS_process;
+    word	BCTS_attached;
+    word	BCTS_checks, BCTS_fails, BCTS_failLine;
+    word	BCTS_failLines[32];
+    word	BCTS_vals[16];		/* of the last step, to print */
+    char	BCTS_display[64];	/* the display after the last step */
+    char	BCTS_text[128];		/* another text of the last step */
+} BCTState;
+
+BCTState bctState;
+
+#define CHECK(c) \
+    do { bctState.BCTS_checks++; if (!(c)) { \
+	if (bctState.BCTS_fails < 32) \
+	    bctState.BCTS_failLines[bctState.BCTS_fails] = __LINE__; \
+	bctState.BCTS_fails++; \
+	if (!bctState.BCTS_failLine) bctState.BCTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(bctState.BCTS_vals[i] = (word) (v))
+
+@class BCTProcessClass, GenProcessClass;
+    @message void MSG_BCT_STEP(word step);
+@endc
+@classdecl BCTProcessClass, neverSaved;
+
+/* the Calculator's geode */
+static GeodeHandle bc;
+
+/* an object of the Calculator's by its name in bigcalc*.ui */
+#define BC(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(bc, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method BCTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    bctState.BCTS_process = GeodeGetProcessHandle();
+    bctState.BCTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the Calculator's process (it runs its objects as well) */
+#define PROCESS		ConstructOptr(bc, 0)
+
+/* the Calculator's queue worked off (the keys' activation is delayed
+ * by the specific UI, the usable states via the application queue) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 4; i++) {
+	(void) @call BC(BigCalculatorAppObj)::MSG_GEN_APPLICATION_GET_STATE();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(3);
+    }
+}
+
+/* the display's text in bctState.BCTS_display */
+static void ReadDisplay(void)
+{
+    char buf[128];
+    word len;
+
+    len = @call BC(BigCalcNumberDisplay)::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    buf[len < sizeof(buf) ? len : sizeof(buf) - 1] = '\0';
+    strncpy(bctState.BCTS_display, buf, sizeof(bctState.BCTS_display) - 1);
+    bctState.BCTS_display[sizeof(bctState.BCTS_display) - 1] = '\0';
+}
+
+/* a text's text in bctState.BCTS_text: its length */
+static word ReadText(optr o)
+{
+    static char buf[MAX_LENGTH_PAPER_ROLL * 2];
+    word len = @call o::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    word start = len >= sizeof(bctState.BCTS_text) ?
+		 len - (sizeof(bctState.BCTS_text) - 1) : 0;
+
+    strcpy(bctState.BCTS_text, buf + start);
+    return len;
+}
+
+/* a key typed into the display (its shortcut presses its key) */
+static void Type(const char *keys)
+{
+    for (; *keys; keys++) {
+	@call BC(BigCalcNumberDisplay)::MSG_META_KBD_CHAR(
+		(byte) *keys, CF_FIRST_PRESS, 0);
+	Sync();
+    }
+}
+
+/* a key of the key pad clicked */
+#define Press(name) \
+    do { @call BC(name)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE); Sync(); } \
+    while (0)
+
+/* an option of an item group chosen and applied */
+static void Choose(optr group, word id)
+{
+    @call group::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id, FALSE);
+    @call group::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @call group::MSG_GEN_APPLY();
+    Sync();
+}
+
+static Boolean Usable(optr o)
+{
+    return @call o::MSG_GEN_GET_USABLE();
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method BCTProcessClass, MSG_BCT_STEP
+{
+    memset(bctState.BCTS_vals, 0, sizeof(bctState.BCTS_vals));
+    bctState.BCTS_text[0] = '\0';
+    if (!bc)
+	bc = GeodeFind("bigcalc ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary and the display on the screen, the paper tape
+	 * there ([bigcalc] papertape) */
+	VAL(0, Realized(BC(BigCalcPrimary)));
+	VAL(1, Realized(BC(BigCalcNumberDisplay)));
+	VAL(2, Usable(BC(BigCalcPaperRoll)));
+	ReadDisplay();
+	break;
+    case 2:
+	/* 12 + 30 =: the digits and = typed, + clicked */
+	Type("12");
+	Press(ButtonPlus);
+	Type("30=");
+	ReadDisplay();
+	break;
+    case 3:
+	/* 1 / 3 =: clicked; to two decimal places (the default), then
+	 * to all */
+	Press(ButtonOne);
+	Press(ButtonDivide);
+	Press(ButtonThree);
+	Press(ButtonEquals);
+	ReadDisplay();
+	strcpy(bctState.BCTS_text, bctState.BCTS_display);
+	/* Options > Customize: decimal places 0 (as many as there are) */
+	@call BC(DecimalPlacesRange)::MSG_GEN_VALUE_SET_INTEGER_VALUE(0, FALSE);
+	@call BC(DecimalPlacesRange)::MSG_GEN_VALUE_SET_MODIFIED_STATE(TRUE);
+	@call BC(DecimalPlacesRange)::MSG_GEN_APPLY();
+	Sync();
+	ReadDisplay();
+	break;
+    case 4:
+	/* 50 %: 0.5 */
+	Type("50");
+	Press(ButtonPercent);
+	ReadDisplay();
+	break;
+    case 5:
+	/* STO, C, RCL: the memory's number back in the display */
+	Press(ButtonStore);
+	(void) ReadText(BC(MemoryNumber0));
+	Press(ButtonClear);
+	ReadDisplay();
+	VAL(0, bctState.BCTS_display[0] == '0' &&
+	       bctState.BCTS_display[1] == '\0');
+	Press(ButtonRecall);
+	ReadDisplay();
+	break;
+    case 6:
+	/* the paper tape: 12 and the sum 42 of step 2 (two decimal
+	 * places then) */
+	VAL(0, ReadText(BC(BigCalcPaperRoll)));
+	{
+	    static char tape[MAX_LENGTH_PAPER_ROLL * 2];
+	    word len = @call BC(BigCalcPaperRoll)::
+			MSG_VIS_TEXT_GET_ALL_PTR(tape);
+
+	    tape[len] = '\0';
+	    VAL(1, strstr(tape, "42.00\r") != NULL);
+	    VAL(2, strstr(tape, "12.00") != NULL);
+	}
+	break;
+    case 7:
+	/* Options > Paper tape: off */
+	Choose(BC(PaperRollGroup), FALSE);
+	VAL(0, Usable(BC(BigCalcPaperRoll)));
+	break;
+    case 8:
+	/* Options > Appearance: RPN; its keys there, = gone */
+	Choose(BC(ModeItemGroup), CM_RPN);
+	VAL(0, Usable(BC(ButtonEnter)));
+	VAL(1, Usable(BC(ButtonEquals)));
+	VAL(2, Usable(BC(ButtonSwap)));
+	ReadDisplay();
+	break;
+    case 9:
+	/* 6 Enter 7 x: 42 */
+	Type("6");
+	Press(ButtonEnter);
+	Type("7");
+	Press(ButtonTimes);
+	ReadDisplay();
+	break;
+    case 10:
+	/* Options > Appearance: infix again; 2 + 3 = = (the last
+	 * operation repeated): 8 */
+	Choose(BC(ModeItemGroup), CM_INFIX);
+	VAL(0, Usable(BC(ButtonEquals)));
+	VAL(1, Usable(BC(ButtonEnter)));
+	Type("2");
+	Press(ButtonPlus);
+	Type("3==");
+	ReadDisplay();
+	break;
+    case 11: {
+	/* Worksheets > Sales > Sales Tax: a worksheet of the fixed
+	 * arguments template, up */
+	optr pcf;
+
+	@call BC(SalesList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+						PCFID_SALES_TAX, FALSE);
+	@call BC(SalesChooser)::MSG_PCF_CHOOSER_NEW_PCF_FROM_LIST();
+	Sync();
+	VAL(0, @call BC(BigCalcPCFHolder)::MSG_GEN_COUNT_CHILDREN());
+	pcf = @call BC(BigCalcPCFHolder)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	VAL(1, pcf && Realized(pcf));
+	/* its children: the notes, the two arguments, the result, Close */
+	VAL(2, pcf ? @call pcf::MSG_GEN_COUNT_CHILDREN() : 0);
+	break;
+    }
+    case 12: {
+	/* the taxable amount 200 (at the tax rate of 8.25%): Calculate
+	 * gives 16.50, and the calculator the result */
+	optr pcf = @call BC(BigCalcPCFHolder)::
+			MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	optr line, number;
+
+	CHECK(pcf != 0);
+	if (!pcf)
+	    break;
+	line = @call pcf::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+	number = @call line::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+	@call number::MSG_VIS_TEXT_REPLACE_ALL_PTR("200", 0);
+	@call pcf::MSG_PCF_CALCULATE();
+	Sync();
+	(void) ReadText(ConstructOptr(OptrToHandle(pcf),
+				      __goc_xch_GenericFAPCFResultNumber));
+	ReadDisplay();
+	/* Close: the worksheet dismissed (kept: no [bigcalc] numberWS) */
+	@call pcf::MSG_PCF_CLOSE();
+	Sync();
+	VAL(0, Usable(pcf));
+	break;
+    }
+    case 20:
+	/* quit (File > Exit) */
+	@send BC(BigCalculatorAppObj)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void BCTStep(word step)
+{
+    @call ConstructOptr(bctState.BCTS_process, 0)::MSG_BCT_STEP(step);
+}
